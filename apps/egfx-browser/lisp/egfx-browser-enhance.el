@@ -499,8 +499,9 @@ return true;}\n"
               ((eq obj 'unspecified) nil)
               ((stringp obj) obj)
               ((symbolp obj) (symbol-name obj))
-              ((fontp obj) (let ((f (font-get obj :family)))
-                             (if (symbolp f) (symbol-name f) (and (stringp f) f))))
+              ((and (fboundp 'fontp) (fontp obj))
+               (let ((f (and (fboundp 'font-get) (font-get obj :family))))
+                 (if (symbolp f) (symbol-name f) (and (stringp f) f))))
               (t nil))))
     (when (and (stringp raw)
                (not (string-empty-p (string-trim raw)))
@@ -519,10 +520,12 @@ return true;}\n"
                   "PragmataPro"))
          (cjk (or (ignore-errors
                     (and (window-live-p win)
+                         (fboundp 'font-at)
                          (egfx-browser--font-family-name (font-at 0 win "中"))))
                   (ignore-errors
                     (let* ((fs (frame-parameter f 'font))
-                           (spec (and fs (fontset-font fs ?中))))
+                           (spec (and fs (fboundp 'fontset-font)
+                                      (fontset-font fs ?中))))
                       (cond
                        ((vectorp spec) (egfx-browser--font-family-name (aref spec 0)))
                        ((consp spec) (egfx-browser--font-family-name (car spec)))
