@@ -1,0 +1,504 @@
+;;; egfx-game-host.el --- Fixed-timestep game host, scene stack & live hot-reload -*- lexical-binding: t; -*-
+
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Commentary:
+;; Hosts interactive 60 FPS GPU games inside Emacs buffers using `egfx-wgpu'
+;; 2D Sprite Batch + `egfx-audio' mixer.  Provides a deterministic fixed
+;; timestep loop, push/pop scene stack, live-coding file-save hot-reload,
+;; GPU Post-FX toggle (None / CRT / Bloom), and global Boss Key mute.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'subr-x)
+(require 'egfx)
+(require 'egfx-game-guide)
+(require 'egfx-game-keys)
+(require 'egfx-game-input)
+(require 'egfx-game-assets)
+(require 'egfx-game-world)
+(require 'egfx-game-draw)
+
+(declare-function egfx-wgpu-canvas "egfx-wgpu" (&rest args))
+(declare-function egfx-wgpu-set-postfx "egfx-wgpu" (canvas mode &optional strength))
+(declare-function egfx-audio-start "egfx-audio" (&optional sample-rate))
+(declare-function egfx-audio-stop-all "egfx-audio" ())
+(declare-function egfx-audio-set-mute "egfx-audio" (muted &optional broadcast))
+
+(defgroup egfx-game nil
+  "Universal L1 game development framework for Emacs."
+  :group 'games
+  :prefix "egfx-game-")
+
+(define-error 'egfx-game-error "EGFX Game error")
+
+(cl-defstruct (egfx-game-app (:constructor egfx-game-app--create))
+  "Live runtime context for an `egfx-game' session."
+  id title buffer canvas audio input camera batch
+  (virtual-w 320.0) (virtual-h 180.0)
+  (fixed-dt (/ 1.0 60.0))
+  (accumulator 0.0)
+  (last-time 0.0)
+  (elapsed 0.0)
+  (ticks 0)
+  (fps 0.0)
+  (fps-frames 0)
+  (fps-win-start 0.0)
+  (paused nil)
+  (focused nil)
+  (muted nil)
+  (postfx 'none)
+  (scenes nil)
+  (timer nil)
+  (watches nil)
+  (goal nil)
+  (on-restart nil)
+  (user-data nil))
+
+(defvar-local egfx-game--app nil "Active `egfx-game-app' for this buffer.")
+(defvar egfx-game--live-apps nil "List of currently active `egfx-game-app' instances.")
+
+(defun egfx-game--ensure-app ()
+  "Return active `egfx-game-app' for current buffer or signal `user-error'."
+  (unless (and egfx-game--app (egfx-game-app-p egfx-game--app))
+    (user-error "Current buffer is not a live `egfx-game' session"))
+  egfx-game--app)
+
+;; ---------------------------------------------------------------------------
+;; Scene Stack
+;; ---------------------------------------------------------------------------
+
+(defun egfx-game-current-scene (app)
+  "Return top scene plist on APP's scene stack, or nil."
+  (car (egfx-game-app-scenes app)))
+
+(defun egfx-game-push-scene (app scene)
+  "Push SCENE plist onto APP's scene stack and invoke its `:on-enter'."
+  (push scene (egfx-game-app-scenes app))
+  (when-let* ((fn (plist-get scene :on-enter)))
+    (funcall fn app))
+  scene)
+
+(defun egfx-game-pop-scene (app)
+  "Pop top scene from APP's stack, invoking its `:on-exit'."
+  (when-let* ((old (pop (egfx-game-app-scenes app))))
+    (when-let* ((fn (plist-get old :on-exit)))
+      (funcall fn app))
+    old))
+
+(defun egfx-game-replace-scene (app scene)
+  "Replace top scene of APP with SCENE."
+  (egfx-game-pop-scene app)
+  (egfx-game-push-scene app scene))
+
+;; ---------------------------------------------------------------------------
+;; Live-Coding File-Save Hot-Reload
+;; ---------------------------------------------------------------------------
+
+(defun egfx-game-watch-file (app path callback)
+  "Register hot-reload CALLBACK when file at PATH is saved in Emacs for APP."
+  (let ((abs (file-truename (expand-file-name path))))
+    (setf (egfx-game-app-watches app)
+          (cons (cons abs callback)
+                (assoc-delete-all abs (egfx-game-app-watches app))))
+    abs))
+
+(defun egfx-game--on-after-save ()
+  "Trigger hot-reload callbacks for any live `egfx-game' watching saved file."
+  (when buffer-file-name
+    (let ((saved (ignore-errors (file-truename buffer-file-name))))
+      (when saved
+        (dolist (app egfx-game--live-apps)
+          (when (buffer-live-p (egfx-game-app-buffer app))
+            (when-let* ((entry (assoc saved (egfx-game-app-watches app))))
+              (condition-case err
+                  (progn
+                    (funcall (cdr entry) app saved)
+                    (message "egfx-game [%s]: hot-reloaded %s"
+                             (egfx-game-app-title app)
+                             (file-name-nondirectory saved)))
+                (error
+                 (message "egfx-game hot-reload error: %s" (error-message-string err)))))))))))
+
+(add-hook 'after-save-hook #'egfx-game--on-after-save)
+
+;; ---------------------------------------------------------------------------
+;; Fixed-Timestep Tick & Render
+;; ---------------------------------------------------------------------------
+
+(defun egfx-game-step-once (app &optional dt)
+  "Run one deterministic simulation step (default `fixed-dt') and draw APP."
+  (let* ((step-dt (float (or dt (egfx-game-app-fixed-dt app))))
+         (scene (egfx-game-current-scene app)))
+    (egfx-game-input-step (egfx-game-app-input app))
+    (when (egfx-game-action-pressed-p (egfx-game-app-input app) 'pause)
+      (setf (egfx-game-app-paused app) (not (egfx-game-app-paused app))))
+    (unless (egfx-game-app-paused app)
+      (cl-incf (egfx-game-app-ticks app))
+      (cl-incf (egfx-game-app-elapsed app) step-dt)
+      (when-let* ((upd (and scene (plist-get scene :on-update))))
+        (funcall upd app step-dt)))
+    (when (and (egfx-game-app-canvas app) (egfx-live-p (egfx-game-app-canvas app)))
+      (let ((batch (egfx-game-app-batch app)))
+        (egfx-game-batch-begin batch)
+        (when-let* ((drw (and scene (plist-get scene :on-draw))))
+          (funcall drw app batch))
+        (egfx-game-flush-frame (egfx-game-app-canvas app)
+                               batch
+                               (egfx-game-app-camera app))))))
+
+(defun egfx-game--timer-tick (app)
+  "Fixed-timestep accumulator tick driven by timer for APP."
+  (let ((buf (egfx-game-app-buffer app)))
+    (if (not (and (buffer-live-p buf)
+                  (egfx-game-app-canvas app)
+                  (egfx-live-p (egfx-game-app-canvas app))))
+        (egfx-game--stop-timer app)
+      ;; Auto-idle at 0% CPU when buffer is not visible in any window
+      (when (get-buffer-window buf t)
+        (let* ((now (float-time))
+               (raw-dt (min 0.08 (max 0.0 (- now (egfx-game-app-last-time app)))))
+               (fdt (egfx-game-app-fixed-dt app))
+               (steps 0))
+          (setf (egfx-game-app-last-time app) now)
+          (cl-incf (egfx-game-app-accumulator app) raw-dt)
+          (while (and (>= (egfx-game-app-accumulator app) fdt) (< steps 3))
+            (cl-decf (egfx-game-app-accumulator app) fdt)
+            (setq steps (1+ steps))
+            (let ((scene (egfx-game-current-scene app)))
+              (egfx-game-input-step (egfx-game-app-input app))
+              (unless (egfx-game-app-paused app)
+                (cl-incf (egfx-game-app-ticks app))
+                (cl-incf (egfx-game-app-elapsed app) fdt)
+                (when-let* ((upd (and scene (plist-get scene :on-update))))
+                  (funcall upd app fdt)))))
+          (when (> steps 0)
+            (let ((scene (egfx-game-current-scene app))
+                  (batch (egfx-game-app-batch app)))
+              (egfx-game-batch-begin batch)
+              (when-let* ((drw (and scene (plist-get scene :on-draw))))
+                (funcall drw app batch))
+              (egfx-game-flush-frame (egfx-game-app-canvas app)
+                                     batch
+                                     (egfx-game-app-camera app)))
+            (cl-incf (egfx-game-app-fps-frames app))
+            (let ((wdt (- now (egfx-game-app-fps-win-start app))))
+              (when (>= wdt 0.5)
+                (setf (egfx-game-app-fps app) (/ (float (egfx-game-app-fps-frames app)) wdt)
+                      (egfx-game-app-fps-frames app) 0
+                      (egfx-game-app-fps-win-start app) now)
+                (with-current-buffer buf (force-mode-line-update))))))))))
+
+(defun egfx-game--stop-timer (app)
+  "Cancel APP's frame timer cleanly."
+  (when (timerp (egfx-game-app-timer app))
+    (cancel-timer (egfx-game-app-timer app))
+    (setf (egfx-game-app-timer app) nil)))
+
+;; ---------------------------------------------------------------------------
+;; Buffer Mode, Header-Line HUD & Boss Key
+;; ---------------------------------------------------------------------------
+
+(defun egfx-game--hl-btn (label help fn &optional face)
+  "Build clickable header-line button LABEL running FN with tooltip HELP.
+Optional FACE customizes appearance."
+  (let ((map (make-sparse-keymap)))
+    (define-key map [header-line mouse-1]
+                (lambda (ev)
+                  (interactive "e")
+                  (let ((win (posn-window (event-start ev))))
+                    (when (window-live-p win)
+                      (with-selected-window win (funcall fn))))))
+    (propertize label
+                'face (or face 'default)
+                'mouse-face 'highlight
+                'help-echo help
+                'local-map map)))
+
+(defun egfx-game--guide-spec (app)
+  "Build dynamic `egfx-game-guide-show' spec plist for live APP."
+  (let* ((k (lambda (act) (egfx-game-keys-action-label 'game act)))
+         (buf (egfx-game-app-buffer app)))
+    (list :title (egfx-game-app-title app)
+          :goal (or (egfx-game-app-goal app)
+                    "使用方向键移动、空格跳跃，畅玩 60 FPS GPU 游戏。")
+          :controls (list (cons (format "%s / %s" (funcall k 'left) (funcall k 'right)) "左右移动")
+                          (cons (format "%s / %s" (funcall k 'jump) (funcall k 'jump-alt)) "跳跃（轻按小跳，长按高跳）")
+                          (cons (funcall k 'fire) "互动 / 攻击")
+                          (cons (funcall k 'dash) "冲刺 / 加速")
+                          (cons "ESC" "释放游戏键盘焦点，切回 Emacs 控制"))
+          :gamepad "十字键/左摇杆 移动 · A 跳跃 · B 冲刺 · Start 暂停"
+          :emacs-keys '(("Enter" . "回到游戏") ("p" . "暂停") ("r" . "重开")
+                        ("x" . "切滤镜") ("m" . "静音") ("K" . "改键")
+                        ("?" . "隐/显说明") ("b" . "大厅") ("q" . "退出"))
+          :key-profile 'game
+          :owner buf
+          :focus-fn (lambda ()
+                      (when (buffer-live-p buf)
+                        (with-current-buffer buf
+                          (egfx-game--focus-canvas)))))))
+
+(defun egfx-game--focus-canvas ()
+  "Grab OS raw keyboard focus for the active `egfx-game' canvas."
+  (when (and egfx-game--app
+             (egfx-game-app-canvas egfx-game--app)
+             (egfx-live-p (egfx-game-app-canvas egfx-game--app)))
+    (if (egfx-grab-focus (egfx-game-app-canvas egfx-game--app))
+        (progn
+          (setf (egfx-game-app-focused egfx-game--app) t)
+          (force-mode-line-update)
+          t)
+      (message "点击游戏画面即可开始操控（方向键移动、Space 跳跃、ESC 退回 Emacs）")
+      nil)))
+
+(defun egfx-game--toggle-guide ()
+  "Toggle the centered controls & gameplay popup for current `egfx-game'."
+  (let ((app (egfx-game--ensure-app)))
+    (egfx-game-guide-show (egfx-game--guide-spec app) t)))
+
+(defun egfx-game--open-keybindings ()
+  "Open centered keybinding customizer for `egfx-game'."
+  (egfx-game-keys-customize 'game))
+
+(defun egfx-game--restart-current ()
+  "Restart current `egfx-game' session if it provides `:on-restart'."
+  (let ((app (egfx-game--ensure-app)))
+    (when (functionp (egfx-game-app-on-restart app))
+      (funcall (egfx-game-app-on-restart app) app)
+      (message "%s：已重新开始当前关卡" (egfx-game-app-title app)))))
+
+(defun egfx-game--return-hub ()
+  "Return from `egfx-game' to the registered hub or close window."
+  (egfx-game-open-hub))
+
+(defun egfx-game--render-header-line ()
+  "Render clean Chinese/bilingual game HUD header-line with instant key hints."
+  (if (not (egfx-game-app-p egfx-game--app))
+      " egfx-game"
+    (let* ((app egfx-game--app)
+           (sep (propertize " │ " 'face 'shadow))
+           (fps-str (if (egfx-game-app-paused app)
+                        "已暂停"
+                      (format "%.0f fps" (egfx-game-app-fps app))))
+           (fx (capitalize (symbol-name (egfx-game-app-postfx app))))
+           (kl (egfx-game-keys-action-label 'game 'left))
+           (kr (egfx-game-keys-action-label 'game 'right))
+           (kj (egfx-game-keys-action-label 'game 'jump))
+           (badge (if (egfx-game-app-focused app)
+                      (propertize (format "● 操控中 · %s%s移动 %s跳 · ESC 菜单" kl kr kj)
+                                  'face '(:weight bold :foreground "#34d399"))
+                    (egfx-game--hl-btn
+                     (format "○ 按 Enter 或点画面开始 · %s%s移动 %s跳" kl kr kj)
+                     "点击或按 Enter 切入游戏操控"
+                     #'egfx-game--focus-canvas
+                     '(:weight bold :foreground "#fbbf24")))))
+      (concat
+       " "
+       (propertize (egfx-game-app-title app) 'face '(:weight bold :foreground "#34d399"))
+       " "
+       (propertize fps-str 'face (if (egfx-game-app-paused app) 'warning 'shadow))
+       sep
+       badge
+       sep
+       (egfx-game--hl-btn "? 玩法与按键" "弹出/关闭玩法与按键说明 (?)" #'egfx-game--toggle-guide
+                          '(:weight bold :foreground "#38bdf8"))
+       "  "
+       (egfx-game--hl-btn "⚙ 改键" "自定义游戏按键 (K)" #'egfx-game--open-keybindings
+                          '(:foreground "#fbbf24"))
+       sep
+       (egfx-game--hl-btn (if (egfx-game-app-paused app) "继续" "暂停")
+                          "暂停/继续 (p)" #'egfx-game-toggle-pause
+                          (if (egfx-game-app-paused app) 'warning 'default))
+       " "
+       (egfx-game--hl-btn (format "滤镜:%s" fx)
+                          "切换 CRT/Bloom GPU 滤镜 (x)" #'egfx-game-cycle-postfx 'default)
+       " "
+       (egfx-game--hl-btn (if (egfx-game-app-muted app) "静音中" "音效")
+                          "静音切换 (m)" #'egfx-game-toggle-mute
+                          (if (egfx-game-app-muted app) 'warning 'default))
+       (if (functionp egfx-game-hub-function)
+           (concat " " (egfx-game--hl-btn "大厅" "返回游戏大厅 (b)" #'egfx-game--return-hub 'shadow))
+         "")))))
+
+(defun egfx-game--cleanup-buffer ()
+  "Tear down timer, audio mixer, and GPU canvas when game buffer is killed."
+  (when-let* ((app egfx-game--app))
+    (egfx-game--stop-timer app)
+    (while (egfx-game-app-scenes app)
+      (egfx-game-pop-scene app))
+    (when (egfx-game-app-audio app)
+      (ignore-errors (egfx-audio-stop-all))
+      (setf (egfx-game-app-audio app) nil))
+    (when (and (egfx-game-app-canvas app) (egfx-live-p (egfx-game-app-canvas app)))
+      (ignore-errors (egfx-close (egfx-game-app-canvas app)))
+      (setf (egfx-game-app-canvas app) nil))
+    (setq egfx-game--live-apps (delq app egfx-game--live-apps))
+    (setq egfx-game--app nil)))
+
+(defvar-keymap egfx-game-mode-map
+  :doc "Keymap for `egfx-game-mode' when Emacs holds focus."
+  "RET" (lambda () (interactive) (egfx-game--focus-canvas))
+  "<left>" (lambda () (interactive) (egfx-game--focus-canvas))
+  "<right>" (lambda () (interactive) (egfx-game--focus-canvas))
+  "<up>" (lambda () (interactive) (egfx-game--focus-canvas))
+  "<down>" (lambda () (interactive) (egfx-game--focus-canvas))
+  "SPC" (lambda () (interactive) (egfx-game--focus-canvas))
+  "?" (lambda () (interactive) (egfx-game--toggle-guide))
+  "h" (lambda () (interactive) (egfx-game--toggle-guide))
+  "K" (lambda () (interactive) (egfx-game--open-keybindings))
+  "r" (lambda () (interactive) (egfx-game--restart-current))
+  "b" (lambda () (interactive) (egfx-game--return-hub))
+  "p" #'egfx-game-toggle-pause
+  "x" #'egfx-game-cycle-postfx
+  "m" #'egfx-game-toggle-mute
+  "q" #'quit-window
+  "Q" #'kill-current-buffer)
+
+(define-derived-mode egfx-game-mode special-mode "EGFX-Game"
+  "Major mode hosting an `egfx-game' 60 FPS GPU game."
+  :group 'egfx-game
+  (setq-local buffer-read-only t
+              cursor-type nil
+              truncate-lines t
+              show-trailing-whitespace nil
+              header-line-format '(:eval (egfx-game--render-header-line)))
+  (add-hook 'kill-buffer-hook #'egfx-game--cleanup-buffer nil t))
+
+(defun egfx-game--on-global-mute (muted)
+  "Apply global Boss Key MUTED state across all live `egfx-game' buffers."
+  (dolist (app egfx-game--live-apps)
+    (setf (egfx-game-app-muted app) (and muted t))
+    (when (egfx-game-app-audio app)
+      (ignore-errors (egfx-audio-set-mute (and muted t))))
+    (when (buffer-live-p (egfx-game-app-buffer app))
+      (with-current-buffer (egfx-game-app-buffer app)
+        (force-mode-line-update)))))
+
+(with-eval-after-load 'egfx-audio
+  (add-hook 'egfx-audio-mute-hook #'egfx-game--on-global-mute))
+
+(defun egfx-game--on-keys-changed (profile)
+  "Apply updated `'game' keybindings live to all active `egfx-game' sessions."
+  (when (eq profile 'game)
+    (let ((eff (egfx-game--effective-bindings)))
+      (dolist (app egfx-game--live-apps)
+        (setf (egfx-game-input-bindings (egfx-game-app-input app)) (copy-tree eff))
+        (when (buffer-live-p (egfx-game-app-buffer app))
+          (with-current-buffer (egfx-game-app-buffer app)
+            (force-mode-line-update)))))))
+
+(add-hook 'egfx-game-keys-change-hook #'egfx-game--on-keys-changed)
+
+(cl-defun egfx-game-start
+    (&key id title (virtual-w 320) (virtual-h 180) (fps 60)
+          (postfx 'none) (bindings nil) initial-scene (start-loop t)
+          (goal nil) (on-restart nil))
+  "Launch a new `egfx-game' buffer and return its `egfx-game-app' instance.
+ID identifies save slots; TITLE names the buffer; VIRTUAL-W x VIRTUAL-H sets
+logical canvas resolution; INITIAL-SCENE is pushed immediately."
+  (require 'egfx-wgpu)
+  (require 'egfx-audio nil t)
+  (let* ((gid (or id "game"))
+         (gtitle (or title (format "%s" gid)))
+         (buf (get-buffer-create (generate-new-buffer-name (format "*egfx-game: %s*" gtitle))))
+         (win (progn (pop-to-buffer-same-window buf) (selected-window)))
+         (use-mock (eq egfx-default-backend 'mock))
+         (audio (unless use-mock
+                  (when (fboundp 'egfx-audio-start)
+                    (ignore-errors (egfx-audio-start 48000)))))
+         (inp (egfx-game-input-make bindings))
+         (cam (egfx-game-camera-make virtual-w virtual-h))
+         (batch (egfx-game-batch-make))
+         (app (egfx-game-app--create
+               :id gid :title gtitle :buffer buf :audio audio :input inp
+               :camera cam :batch batch
+               :virtual-w (float virtual-w) :virtual-h (float virtual-h)
+               :fixed-dt (/ 1.0 (float (max 15 fps)))
+               :last-time (float-time) :fps-win-start (float-time)
+               :postfx postfx :goal goal :on-restart on-restart)))
+    (with-current-buffer buf
+      (egfx-game-mode)
+      (setq egfx-game--app app)
+      (let ((cv (condition-case err
+                    (egfx-wgpu-canvas
+                     :in win
+                     :preset 'sprite2d
+                     :key-mode 'raw
+                     :pacing 'on-demand
+                     :fps fps
+                     :background "#0d1322"
+                     :on-event (lambda (ev)
+                                 (egfx-game-input-feed-event (egfx-game-app-input app) ev)
+                                 (pcase (plist-get ev :type)
+                                   ((or 'focus-gained 'focus-in)
+                                    (setf (egfx-game-app-focused app) t)
+                                    (when (buffer-live-p buf)
+                                      (with-current-buffer buf (force-mode-line-update))))
+                                   ((or 'focus-lost 'focus-out)
+                                    (setf (egfx-game-app-focused app) nil)
+                                    (when (buffer-live-p buf)
+                                      (with-current-buffer buf (force-mode-line-update)))))))
+                  (error
+                   (when (and audio (fboundp 'egfx-audio-stop-all))
+                     (ignore-errors (egfx-audio-stop-all)))
+                   (kill-buffer buf)
+                   (signal (car err) (cdr err))))))
+        (setf (egfx-game-app-canvas app) cv)
+        (unless (eq postfx 'none)
+          (ignore-errors (egfx-wgpu-set-postfx cv postfx 0.65)))
+        (push app egfx-game--live-apps)
+        (when initial-scene
+          (egfx-game-push-scene app initial-scene))
+        (egfx-game-step-once app 0.0)
+        (when (and start-loop (not noninteractive))
+          (setf (egfx-game-app-timer app)
+                (run-at-time 0.016 (/ 1.0 (float (max 15 fps)))
+                             #'egfx-game--timer-tick app))
+          (if (and (not use-mock) egfx-game-guide-auto-open)
+              (egfx-game-guide-show (egfx-game--guide-spec app))
+            (run-at-time 0.06 nil
+                         (lambda (b)
+                           (when (and (buffer-live-p b) (eq (current-buffer) b))
+                             (with-current-buffer b (egfx-game--focus-canvas))))
+                         buf)))
+        (force-mode-line-update)))
+    app))
+
+(defun egfx-game-toggle-pause (&optional state)
+  "Toggle pause in the current `egfx-game' buffer, or set explicit STATE."
+  (interactive)
+  (require 'egfx-wgpu)
+  (let* ((app (egfx-game--ensure-app))
+         (want (if (null state) (not (egfx-game-app-paused app)) (and state t))))
+    (setf (egfx-game-app-paused app) want)
+    (force-mode-line-update)
+    want))
+
+(defun egfx-game-toggle-mute ()
+  "Toggle audio mute in the current `egfx-game' buffer."
+  (interactive)
+  (require 'egfx-wgpu)
+  (let* ((app (egfx-game--ensure-app))
+         (next (not (egfx-game-app-muted app))))
+    (setf (egfx-game-app-muted app) next)
+    (when (egfx-game-app-audio app)
+      (ignore-errors (egfx-audio-set-mute next)))
+    (force-mode-line-update)
+    next))
+
+(defun egfx-game-cycle-postfx ()
+  "Cycle GPU Post-FX (`none' -> `crt' -> `bloom' -> `vignette') in current game."
+  (interactive)
+  (require 'egfx-wgpu)
+  (let* ((app (egfx-game--ensure-app))
+         (ring '(none crt bloom vignette))
+         (idx (or (cl-position (egfx-game-app-postfx app) ring) 0))
+         (next (nth (mod (1+ idx) (length ring)) ring)))
+    (egfx-wgpu-set-postfx (egfx-game-app-canvas app) next 0.65)
+    (setf (egfx-game-app-postfx app) next)
+    (force-mode-line-update)
+    next))
+
+(provide 'egfx-game-host)
+;;; egfx-game-host.el ends here

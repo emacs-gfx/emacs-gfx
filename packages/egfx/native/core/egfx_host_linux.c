@@ -2447,3 +2447,40 @@ egfx_host_set_cursor (egfx_host_t *h, int cursor_kind)
 	}
 	pthread_mutex_unlock(&h->mu);
 }
+
+typedef struct {
+	egfx_host_t *h;
+	bool focused;
+} lx_focus_req_t;
+
+static bool
+lx_set_focus_cb (void *arg)
+{
+	lx_focus_req_t *req = (lx_focus_req_t *) arg;
+	egfx_host_t *h = req->h;
+	if (!h || !h->xdpy || !g_lx.XSetInputFocus)
+		return false;
+	if (req->focused) {
+		if (!h->x_win)
+			return false;
+		egfx_gamepad_mark_focused(h->surf);
+		g_lx.XSetInputFocus(h->xdpy, h->x_win, LX_REVERT_PARENT, 0UL);
+		if (g_lx.XFlush) g_lx.XFlush(h->xdpy);
+		return true;
+	}
+	if (h->x_parent) {
+		g_lx.XSetInputFocus(h->xdpy, h->x_parent, LX_REVERT_PARENT, 0UL);
+		if (g_lx.XFlush) g_lx.XFlush(h->xdpy);
+		return true;
+	}
+	return false;
+}
+
+bool
+egfx_host_set_focus (egfx_host_t *h, bool focused)
+{
+	if (!h || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+		return false;
+	lx_focus_req_t req = { h, focused };
+	return egfx_host_run_on_gpu(h, lx_set_focus_cb, &req);
+}

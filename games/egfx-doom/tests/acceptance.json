@@ -3,6 +3,7 @@
   "load_path": [
     ".",
     "tests",
-    "../../packages/egfx"
+    "../../packages/egfx",
+    "../egfx-game"
   ]
 }

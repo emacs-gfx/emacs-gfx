@@ -487,5 +487,11 @@
                  "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-linux-x86_64.so"))
   (should-error (egfx-native-module-url 'nonexistent-module) :type 'user-error))
 
+(ert-deftest egfx-test-grab-focus-safe-on-mock ()
+  ;; egfx-grab-focus is a generic OS focus primitive safe on mock canvases.
+  (egfx-with-canvas (cv :in 'detached :backend 'mock :key-mode 'raw)
+    (should-not (egfx-grab-focus cv))
+    (should-not (egfx-grab-focus cv t))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

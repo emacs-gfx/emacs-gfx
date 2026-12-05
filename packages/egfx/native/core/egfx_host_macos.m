@@ -428,6 +428,9 @@ egfx_macos_restore_emacs_focus (NSView *view)
 
 - (void)rightMouseDown:(NSEvent *)ev
 {
+	if (_host && (_host->last_keyboard_mode == EGFX_KEYBOARD_RAW
+	              || _host->last_pointer_mode == EGFX_POINTER_LOCK) && self.window)
+		[self.window makeFirstResponder:self];
 	[self egfxEmitPointer:EGFX_EV_POINTER_DOWN event:ev button:3];
 }
 
@@ -1309,6 +1312,43 @@ egfx_host_set_cursor (egfx_host_t *h, int cursor_kind)
 				[cur set];
 		}
 	}
+}
+
+bool
+egfx_host_set_focus (egfx_host_t *h, bool focused)
+{
+	if (!h || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+		return false;
+	__block bool ok = false;
+	void (^work)(void) = ^{
+		@autoreleasepool {
+			if (atomic_load_explicit(&h->destroyed, memory_order_acquire))
+				return;
+			NSView *view = (__bridge NSView *) h->host_view_ref;
+			if (!view || !view.window)
+				return;
+			if (focused) {
+				if (!atomic_load_explicit(&h->visible, memory_order_acquire))
+					return;
+				if (!view.window.isKeyWindow)
+					return;
+				if (h->last_keyboard_mode != EGFX_KEYBOARD_RAW
+				    && h->last_pointer_mode != EGFX_POINTER_LOCK)
+					return;
+				ok = ([view.window makeFirstResponder:view] != NO);
+			} else {
+				if (h->pointer_locked)
+					egfx_macos_set_pointer_lock(h, false);
+				egfx_macos_restore_emacs_focus(view);
+				ok = true;
+			}
+		}
+	};
+	if ([NSThread isMainThread])
+		work();
+	else
+		dispatch_sync(dispatch_get_main_queue(), work);
+	return ok;
 }
 
 bool

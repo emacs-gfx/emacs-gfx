@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "note": "Emacs GFX Monorepo: packages/ holds core graphics engine libraries; apps/ holds standalone native-host applications; games/ holds native-accelerated games. Packages with project=true automatically project to github.com/emacs-gfx/<pkg> on push to main.",
+  "note": "Emacs GFX Monorepo: packages/ holds pure core infrastructure (egfx, egfx-audio, egfx-wgpu); apps/ holds non-game graphical apps (egfx-browser); games/ holds the entire game ecosystem (L1 egfx-game, L2 orthogonal native backends egfx-retro/egfx-doom/egfx-bevy, L3 egfx-arcade hub + WebGL runner).",
   "packages": {
     "egfx": {
       "path": "packages/egfx",
@@ -26,14 +26,6 @@
       "url": "https://github.com/emacs-gfx/egfx-wgpu.git",
       "project": false
     },
-    "egfx-game": {
-      "path": "packages/egfx-game",
-      "role": "library",
-      "branch": "main",
-      "repo": "emacs-gfx/egfx-game",
-      "url": "https://github.com/emacs-gfx/egfx-game.git",
-      "project": false
-    },
     "egfx-browser": {
       "path": "apps/egfx-browser",
       "role": "application",
@@ -42,52 +34,44 @@
       "url": "https://github.com/emacs-gfx/egfx-browser.git",
       "project": true
     },
+    "egfx-game": {
+      "path": "games/egfx-game",
+      "role": "game-core",
+      "branch": "main",
+      "repo": "emacs-gfx/egfx-game",
+      "url": "https://github.com/emacs-gfx/egfx-game.git",
+      "project": false
+    },
     "egfx-retro": {
-      "path": "apps/egfx-retro",
-      "role": "application",
+      "path": "games/egfx-retro",
+      "role": "game-backend",
       "branch": "main",
       "repo": "emacs-gfx/egfx-retro",
       "url": "https://github.com/emacs-gfx/egfx-retro.git",
       "project": false
     },
-    "egfx-webgame": {
-      "path": "apps/egfx-webgame",
-      "role": "application",
-      "branch": "main",
-      "repo": "emacs-gfx/egfx-webgame",
-      "url": "https://github.com/emacs-gfx/egfx-webgame.git",
-      "project": false
-    },
-    "egfx-arcade": {
-      "path": "apps/egfx-arcade",
-      "role": "application",
-      "branch": "main",
-      "repo": "emacs-gfx/egfx-arcade",
-      "url": "https://github.com/emacs-gfx/egfx-arcade.git",
-      "project": false
-    },
     "egfx-doom": {
       "path": "games/egfx-doom",
-      "role": "game",
+      "role": "game-backend",
       "branch": "main",
       "repo": "emacs-gfx/egfx-doom",
       "url": "https://github.com/emacs-gfx/egfx-doom.git",
       "project": false
     },
-    "egfx-platformer": {
-      "path": "games/egfx-platformer",
-      "role": "game",
-      "branch": "main",
-      "repo": "emacs-gfx/egfx-platformer",
-      "url": "https://github.com/emacs-gfx/egfx-platformer.git",
-      "project": false
-    },
     "egfx-bevy": {
       "path": "games/egfx-bevy",
-      "role": "game",
+      "role": "game-backend",
       "branch": "main",
       "repo": "emacs-gfx/egfx-bevy",
       "url": "https://github.com/emacs-gfx/egfx-bevy.git",
+      "project": false
+    },
+    "egfx-arcade": {
+      "path": "games/egfx-arcade",
+      "role": "game-hub",
+      "branch": "main",
+      "repo": "emacs-gfx/egfx-arcade",
+      "url": "https://github.com/emacs-gfx/egfx-arcade.git",
       "project": false
     }
   }

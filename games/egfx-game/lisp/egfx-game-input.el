@@ -1,0 +1,185 @@
+;;; egfx-game-input.el --- Unified frame-edge keyboard & gamepad action input -*- lexical-binding: t; -*-
+
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Commentary:
+;; Maps canonical USB HID physical keys (`EGFX_KEY_*') and native Gamepad
+;; buttons/axes (`EGFX_GP_BTN_*') to semantic game actions (`left', `right',
+;; `up', `down', `jump', `fire', `dash', `pause') with deterministic per-tick
+;; `held', `pressed', and `released' edge queries.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'egfx)
+(require 'egfx-game-keys)
+
+(egfx-game-keys-register
+ 'game
+ :title "原生 2D 游戏"
+ :actions '((left     "向左 / 左移"     left)
+            (right    "向右 / 右移"     right)
+            (up       "向上 / 上移"     up)
+            (down     "向下 / 下移"     down)
+            (jump     "跳跃（主按键）"  space)
+            (jump-alt "跳跃（备用按键）" up)
+            (fire     "攻击 / 互动"     z)
+            (dash     "冲刺 / 加速"     lshift)
+            (pause    "暂停 / 继续"     p)))
+
+(defconst egfx-game--hid-codes
+  '((a . 4) (b . 5) (c . 6) (d . 7) (e . 8) (f . 9) (g . 10) (h . 11)
+    (i . 12) (j . 13) (k . 14) (l . 15) (m . 16) (n . 17) (o . 18) (p . 19)
+    (q . 20) (r . 21) (s . 22) (t . 23) (u . 24) (v . 25) (w . 26) (x . 27)
+    (y . 28) (z . 29)
+    (1 . 30) (2 . 31) (3 . 32) (4 . 33) (5 . 34) (6 . 35) (7 . 36) (8 . 37)
+    (9 . 38) (0 . 39)
+    (return . 40) (escape . 41) (backspace . 42) (tab . 43) (space . 44)
+    (right . 79) (left . 80) (down . 81) (up . 82)
+    (lctrl . 224) (lshift . 225) (lalt . 226) (rctrl . 228) (rshift . 229))
+  "Canonical USB HID Usage Page 0x07 key codes matching `egfx_abi.h'.")
+
+(defconst egfx-game--gp-buttons
+  '((gp-south . 0) (gp-east . 1) (gp-west . 2) (gp-north . 3)
+    (gp-l1 . 4) (gp-r1 . 5) (gp-l2 . 6) (gp-r2 . 7)
+    (gp-select . 8) (gp-start . 9) (gp-l3 . 10) (gp-r3 . 11)
+    (gp-up . 12) (gp-down . 13) (gp-left . 14) (gp-right . 15))
+  "Canonical Standard Gamepad button codes matching `egfx_abi.h'.")
+
+(defcustom egfx-game-default-bindings
+  '((left  . (left gp-left))
+    (right . (right gp-right))
+    (up    . (up gp-up))
+    (down  . (down gp-down))
+    (jump  . (space up z gp-south))
+    (fire  . (z x gp-west gp-r2))
+    (dash  . (lshift rshift gp-east gp-r1))
+    (pause . (p return gp-start)))
+  "Default arrow-key-first alist mapping actions to HID/gamepad symbols."
+  :type '(alist :key-type symbol :value-type (repeat symbol))
+  :group 'egfx-game)
+
+(defun egfx-game--effective-bindings ()
+  "Build live action bindings from `egfx-game-keys' `'game' profile + gamepad."
+  (let* ((km (egfx-game-keys-get 'game))
+         (g (lambda (act) (cdr (assq act km)))))
+    (list (cons 'left  (delq nil (list (funcall g 'left) 'gp-left)))
+          (cons 'right (delq nil (list (funcall g 'right) 'gp-right)))
+          (cons 'up    (delq nil (list (funcall g 'up) 'gp-up)))
+          (cons 'down  (delq nil (list (funcall g 'down) 'gp-down)))
+          (cons 'jump  (delq nil (list (funcall g 'jump) (funcall g 'jump-alt) 'gp-south)))
+          (cons 'fire  (delq nil (list (funcall g 'fire) 'gp-west 'gp-r2)))
+          (cons 'dash  (delq nil (list (funcall g 'dash) 'gp-east 'gp-r1)))
+          (cons 'pause (delq nil (list (funcall g 'pause) 'return 'gp-start))))))
+
+(cl-defstruct (egfx-game-input (:constructor egfx-game-input--create))
+  "Per-game frame-edge input state."
+  (bindings (copy-tree egfx-game-default-bindings))
+  (hid-down (make-hash-table :test #'eql))
+  (gp-down  (make-hash-table :test #'eql))
+  (axes     (vector 0.0 0.0 0.0 0.0 0.0 0.0))
+  (curr     (make-hash-table :test #'eq))
+  (prev     (make-hash-table :test #'eq)))
+
+(defun egfx-game-input-make (&optional bindings)
+  "Create a fresh `egfx-game-input' instance with optional custom BINDINGS."
+  (egfx-game-input--create
+   :bindings (copy-tree (or bindings (egfx-game--effective-bindings)))))
+
+(defun egfx-game-input-reset (inp)
+  "Clear all currently held keys, gamepad buttons, and axes in INP."
+  (clrhash (egfx-game-input-hid-down inp))
+  (clrhash (egfx-game-input-gp-down inp))
+  (fillarray (egfx-game-input-axes inp) 0.0)
+  (clrhash (egfx-game-input-curr inp))
+  (clrhash (egfx-game-input-prev inp))
+  inp)
+
+(defun egfx-game-input-feed-event (inp ev)
+  "Feed a native `egfx' / `egfx-wgpu' event plist EV into INP."
+  (pcase (plist-get ev :type)
+    ('key
+     (let ((code (plist-get ev :code))
+           (down (plist-get ev :down)))
+       (when (integerp code)
+         (if down
+             (puthash code t (egfx-game-input-hid-down inp))
+           (remhash code (egfx-game-input-hid-down inp))))))
+    ('gamepad-button
+     (let ((code (plist-get ev :code))
+           (down (plist-get ev :down)))
+       (when (integerp code)
+         (if down
+             (puthash code t (egfx-game-input-gp-down inp))
+           (remhash code (egfx-game-input-gp-down inp))))))
+    ('gamepad-axis
+     (let ((code (plist-get ev :code))
+           (val (float (or (plist-get ev :value) 0.0))))
+       (when (and (integerp code) (<= 0 code 5))
+         (aset (egfx-game-input-axes inp) code (if (< (abs val) 0.18) 0.0 val)))))
+    ((or 'focus-out 'focus-lost)
+     (egfx-game-input-reset inp))))
+
+(defun egfx-game-input-step (inp)
+  "Advance INP by one fixed simulation tick, latching pressed/released edges."
+  (let ((prev (egfx-game-input-prev inp))
+        (curr (egfx-game-input-curr inp))
+        (hids (egfx-game-input-hid-down inp))
+        (gps  (egfx-game-input-gp-down inp))
+        (axes (egfx-game-input-axes inp)))
+    (clrhash prev)
+    (maphash (lambda (k v) (when v (puthash k t prev))) curr)
+    (clrhash curr)
+    (dolist (entry (egfx-game-input-bindings inp))
+      (let* ((act (car entry))
+             (keys (cdr entry))
+             (active nil))
+        (dolist (k keys)
+          (unless active
+            (cond
+             ((assq k egfx-game--hid-codes)
+              (when (gethash (cdr (assq k egfx-game--hid-codes)) hids)
+                (setq active t)))
+             ((assq k egfx-game--gp-buttons)
+              (when (gethash (cdr (assq k egfx-game--gp-buttons)) gps)
+                (setq active t))))))
+        ;; Analog stick digital fallback for cardinal directions
+        (unless active
+          (pcase act
+            ('left  (when (< (aref axes 0) -0.35) (setq active t)))
+            ('right (when (> (aref axes 0)  0.35) (setq active t)))
+            ('up    (when (< (aref axes 1) -0.35) (setq active t)))
+            ('down  (when (> (aref axes 1)  0.35) (setq active t)))))
+        (when active
+          (puthash act t curr)))))
+  inp)
+
+(defun egfx-game-action-held-p (inp action)
+  "Return non-nil if ACTION is held down during the current tick in INP."
+  (and (gethash action (egfx-game-input-curr inp)) t))
+
+(defun egfx-game-action-pressed-p (inp action)
+  "Return non-nil if ACTION transitioned from up to down on this tick in INP."
+  (and (gethash action (egfx-game-input-curr inp))
+       (not (gethash action (egfx-game-input-prev inp)))
+       t))
+
+(defun egfx-game-action-released-p (inp action)
+  "Return non-nil if ACTION transitioned from down to up on this tick in INP."
+  (and (not (gethash action (egfx-game-input-curr inp)))
+       (gethash action (egfx-game-input-prev inp))
+       t))
+
+(defun egfx-game-axis (inp neg-action pos-action)
+  "Return analog or digital axis value in -1.0..+1.0 from INP."
+  (let* ((axes (egfx-game-input-axes inp))
+         (analog (cond
+                  ((and (eq neg-action 'left) (eq pos-action 'right)) (aref axes 0))
+                  ((and (eq neg-action 'up)   (eq pos-action 'down))  (aref axes 1))
+                  (t 0.0)))
+         (dig (+ (if (egfx-game-action-held-p inp pos-action) 1.0 0.0)
+                 (if (egfx-game-action-held-p inp neg-action) -1.0 0.0))))
+    (if (> (abs analog) 0.2) analog dig)))
+
+(provide 'egfx-game-input)
+;;; egfx-game-input.el ends here

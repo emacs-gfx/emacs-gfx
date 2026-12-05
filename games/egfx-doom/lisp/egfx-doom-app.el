@@ -12,8 +12,24 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'egfx)
+(require 'egfx-game)
 (require 'egfx-doom-backend)
 (require 'egfx-doom-iwad)
+
+(egfx-game-keys-register
+ 'doom
+ :title "Freedoom 3D 射击"
+ :actions '((forward      "前进"        up)
+            (backward     "后退"        down)
+            (turn-left    "左转"        left)
+            (turn-right   "右转"        right)
+            (strafe-left  "左平移"      comma)
+            (strafe-right "右平移"      period)
+            (fire         "开火射击"    lctrl)
+            (use          "开门 / 交互" space)
+            (run          "奔跑加速"    lshift)
+            (map          "开关小地图"  tab)
+            (menu         "游戏内菜单"  grave)))
 
 (defcustom egfx-doom-default-fit 'contain
   "Default GPU aspect-fit policy for `egfx-doom' surfaces."
@@ -77,47 +93,129 @@ Optional FACE overrides default button styling."
                 'help-echo help
                 'local-map map)))
 
+(defun egfx-doom--encode-keymap ()
+  "Encode current `egfx-game-keys' `'doom' bindings into \"HID:ACTION,...\"."
+  (mapconcat
+   (lambda (pair)
+     (let* ((act (car pair))
+            (ksym (cdr pair))
+            (hid (egfx-game-keys-hid-code ksym)))
+       (if hid (format "%d:%s" hid (symbol-name act)) "")))
+   (egfx-game-keys-get 'doom)
+   ","))
+
+(defun egfx-doom--sync-live-keymaps (profile)
+  "Apply updated `'doom' keybindings live to all active `egfx-doom' sessions."
+  (when (eq profile 'doom)
+    (let ((spec (egfx-doom--encode-keymap)))
+      (dolist (buf (buffer-list))
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (when (and (derived-mode-p 'egfx-doom-mode)
+                       egfx-doom--canvas
+                       (egfx-live-p egfx-doom--canvas))
+              (ignore-errors (egfx-doom--call egfx-doom--canvas 'set-keymap spec))
+              (force-mode-line-update))))))))
+
+(add-hook 'egfx-game-keys-change-hook #'egfx-doom--sync-live-keymaps)
+
+(defun egfx-doom--focus-canvas ()
+  "Grab OS raw keyboard focus for the active `egfx-doom' canvas."
+  (when (and egfx-doom--canvas (egfx-live-p egfx-doom--canvas))
+    (if (egfx-grab-focus egfx-doom--canvas)
+        (progn
+          (setq egfx-doom--focused t)
+          (force-mode-line-update)
+          t)
+      (message "点击游戏画面即可开玩（方向键移动转向，左键/Ctrl 开火，Space 开门，ESC 释放鼠标）")
+      nil)))
+
+(defun egfx-doom--guide-spec ()
+  "Build dynamic `egfx-game-guide-show' spec for current `egfx-doom' session."
+  (let* ((k (lambda (act) (egfx-game-keys-action-label 'doom act)))
+         (buf (current-buffer)))
+    (list :title "Freedoom: Phase 1 (3D FPS)"
+          :goal "经典 36 关第一人称 3D 射击战役：按 Enter 开始新游戏，消灭恶魔、拾取钥匙开门、抵达每关出口。"
+          :controls (list (cons (format "%s / %s / %s / %s"
+                                        (funcall k 'forward) (funcall k 'backward)
+                                        (funcall k 'turn-left) (funcall k 'turn-right))
+                                "前进 / 后退 / 左转 / 右转")
+                          (cons (format "%s / %s" (funcall k 'strafe-left) (funcall k 'strafe-right))
+                                "左右平移（也可点击画面启用鼠标 360° 转向）")
+                          (cons (format "鼠标左键 / %s" (funcall k 'fire)) "开火射击")
+                          (cons (funcall k 'use) "开门 / 启动机关（Use）")
+                          (cons (format "%s · 1-7 · %s" (funcall k 'run) (funcall k 'map))
+                                "奔跑 · 切武器 · 开关小地图")
+                          (cons (format "%s / ESC" (funcall k 'menu))
+                                "游戏内菜单 / 释放鼠标退回 Emacs"))
+          :gamepad "手柄：左摇杆移动 · 右摇杆转向 · RT 开火 · A 开门"
+          :emacs-keys '(("Enter" . "回到游戏") ("p" . "暂停") ("g" . "游戏菜单")
+                        ("l" . "鼠标锁定") ("m" . "静音") ("K" . "改键")
+                        ("?" . "隐/显说明") ("b" . "大厅") ("q" . "退出"))
+          :key-profile 'doom
+          :owner buf
+          :focus-fn (lambda ()
+                      (when (buffer-live-p buf)
+                        (with-current-buffer buf (egfx-doom--focus-canvas)))))))
+
+(defun egfx-doom--toggle-guide ()
+  "Toggle centered controls popup for `egfx-doom'."
+  (egfx-doom--ensure-buffer)
+  (egfx-game-guide-show (egfx-doom--guide-spec) t))
+
+(defun egfx-doom--open-keybindings ()
+  "Open centered keybinding customizer for `egfx-doom'."
+  (egfx-game-keys-customize 'doom))
+
+(defun egfx-doom--return-hub ()
+  "Return from `egfx-doom' to the registered game hub or close window."
+  (egfx-game-open-hub))
+
 (defun egfx-doom--render-header-line ()
-  "Render clean FPS HUD in `header-line'."
-  (let ((sep (propertize "  │  " 'face 'shadow))
-        (fps-str (if egfx-doom--paused "Paused" (format "%.0f fps" egfx-doom--fps)))
-        (badge (propertize
-                (if egfx-doom--focused
-                    (if egfx-doom--pointer-lock
-                        "Mouse Locked · ESC Emacs · ` Game Menu"
-                      "Playing · ESC Emacs · ` Game Menu")
-                  "Click to Play · WASD + Mouse / Gamepad")
-                'face (if egfx-doom--focused 'success 'shadow))))
+  "Render clean Chinese/bilingual FPS HUD in `header-line'."
+  (let* ((sep (propertize " │ " 'face 'shadow))
+         (fps-str (if egfx-doom--paused "已暂停" (format "%.0f fps" egfx-doom--fps)))
+         (ku (egfx-game-keys-action-label 'doom 'use))
+         (kf (egfx-game-keys-action-label 'doom 'fire))
+         (badge (if egfx-doom--focused
+                    (propertize (format "● 操控中 · ↑↓←→移动 %s开火 %s开门 · ESC释放" kf ku)
+                                'face '(:weight bold :foreground "#34d399"))
+                  (egfx-doom--hl-btn
+                   (format "○ 按 Enter 或点画面开玩 · ↑↓←→移动 %s开火" kf)
+                   "点击或按 Enter 切入游戏操控"
+                   #'egfx-doom--focus-canvas
+                   '(:weight bold :foreground "#fbbf24")))))
     (concat
-     "  "
+     " "
      (propertize (or egfx-doom--title "DOOM") 'face '(:weight bold :foreground "#f97316"))
-     "  "
-     (propertize (format "640×400 · %s" fps-str)
-                 'face (if egfx-doom--paused 'warning 'shadow))
+     " "
+     (propertize fps-str 'face (if egfx-doom--paused 'warning 'shadow))
      sep
-     (egfx-doom--hl-btn (if egfx-doom--paused "Resume" "Pause")
-                        "Toggle pause (p)" #'egfx-doom-pause
+     badge
+     sep
+     (egfx-doom--hl-btn "? 玩法与按键" "显示/隐藏玩法与按键说明 (?)" #'egfx-doom--toggle-guide
+                        '(:weight bold :foreground "#38bdf8"))
+     "  "
+     (egfx-doom--hl-btn "⚙ 改键" "自定义游戏按键 (K)" #'egfx-doom--open-keybindings
+                        '(:foreground "#fbbf24"))
+     sep
+     (egfx-doom--hl-btn (if egfx-doom--paused "继续" "暂停")
+                        "暂停/继续 (p)" #'egfx-doom-pause
                         (if egfx-doom--paused 'warning 'default))
-     "  "
-     (egfx-doom--hl-btn "Game Menu" "Send ESC to Doom's in-game menu (g)"
+     " "
+     (egfx-doom--hl-btn "游戏菜单" "打开 Doom 内置菜单 (g)"
                         #'egfx-doom-in-game-menu 'default)
-     "  "
-     (egfx-doom--hl-btn (if egfx-doom--pointer-lock "Lock:On" "Lock:Off")
-                        "Toggle Pointer Lock FPS mouse turning (l)"
-                        #'egfx-doom-toggle-pointer-lock
+     " "
+     (egfx-doom--hl-btn (if egfx-doom--pointer-lock "鼠锁:开" "鼠锁:关")
+                        "开关鼠标锁定转向 (l)" #'egfx-doom-toggle-pointer-lock
                         (if egfx-doom--pointer-lock 'success 'shadow))
-     "  "
-     (egfx-doom--hl-btn (if egfx-doom--muted "Muted" "SFX")
-                        "Toggle audio mute (m)" #'egfx-doom-toggle-mute
+     " "
+     (egfx-doom--hl-btn (if egfx-doom--muted "静音中" "音效")
+                        "静音切换 (m)" #'egfx-doom-toggle-mute
                         (if egfx-doom--muted 'warning 'default))
-     "  "
-     (egfx-doom--hl-btn (capitalize (symbol-name egfx-doom--fit))
-                        "Cycle fit mode (f)" #'egfx-doom-cycle-fit 'default)
-     "  "
-     (egfx-doom--hl-btn (capitalize (symbol-name egfx-doom--filter))
-                        "Toggle filter (n)" #'egfx-doom-cycle-filter 'default)
-     sep
-     badge)))
+     (if (functionp egfx-game-hub-function)
+         (concat " " (egfx-doom--hl-btn "大厅" "返回游戏大厅 (b)" #'egfx-doom--return-hub 'shadow))
+       ""))))
 
 (defun egfx-doom--handle-event (buffer ev)
   "Handle native provider event EV for `egfx-doom' BUFFER."
@@ -144,6 +242,15 @@ Optional FACE overrides default button styling."
 
 (defvar-keymap egfx-doom-mode-map
   :doc "Keymap for `egfx-doom-mode' when Emacs holds keyboard focus."
+  "RET" (lambda () (interactive) (egfx-doom--focus-canvas))
+  "<up>" (lambda () (interactive) (egfx-doom--focus-canvas))
+  "<down>" (lambda () (interactive) (egfx-doom--focus-canvas))
+  "<left>" (lambda () (interactive) (egfx-doom--focus-canvas))
+  "<right>" (lambda () (interactive) (egfx-doom--focus-canvas))
+  "?" (lambda () (interactive) (egfx-doom--toggle-guide))
+  "h" (lambda () (interactive) (egfx-doom--toggle-guide))
+  "K" (lambda () (interactive) (egfx-doom--open-keybindings))
+  "b" (lambda () (interactive) (egfx-doom--return-hub))
   "p" #'egfx-doom-pause
   "SPC" #'egfx-doom-pause
   "g" #'egfx-doom-in-game-menu
@@ -193,8 +300,9 @@ Optional WAD specifies an IWAD file path.  When nil, uses the first WAD in
            ((eq egfx-default-backend 'mock)
             (expand-file-name "freedoom1.wad" egfx-doom-wads-directory))
            (wads
-            (if (= (length wads) 1)
-                (car wads)
+            (if (or (= (length wads) 1) (not (called-interactively-p 'any)))
+                (or (cl-find-if (lambda (p) (string-match-p "freedoom1\\.wad\\'" p)) wads)
+                    (car wads))
               (let* ((alist (mapcar (lambda (p) (cons (file-name-nondirectory p) p)) wads))
                      (pick (completing-read "Select DOOM IWAD: " (mapcar #'car alist) nil t)))
                 (cdr (assoc pick alist)))))
@@ -233,6 +341,7 @@ Optional WAD specifies an IWAD file path.  When nil, uses the first WAD in
             (make-directory egfx-doom-saves-directory t))
           (condition-case err
               (progn
+                (ignore-errors (egfx-doom--call cv 'set-keymap (egfx-doom--encode-keymap)))
                 (egfx-doom--call cv 'set-volume (float egfx-doom-default-volume))
                 (egfx-doom--call cv 'set-mouse-sens (float egfx-doom-mouse-sensitivity))
                 (egfx-doom--call cv 'load chosen (expand-file-name egfx-doom-saves-directory)))
@@ -241,7 +350,15 @@ Optional WAD specifies an IWAD file path.  When nil, uses the first WAD in
              (setq egfx-doom--canvas nil)
              (kill-buffer buf)
              (signal (car err) (cdr err))))
-          (force-mode-line-update)))
+          (force-mode-line-update)
+          (unless (or noninteractive (eq (plist-get (egfx-canvas-info cv) :backend) 'mock))
+            (if egfx-game-guide-auto-open
+                (egfx-game-guide-show (egfx-doom--guide-spec))
+              (run-at-time 0.08 nil
+                           (lambda (b)
+                             (when (and (buffer-live-p b) (eq (current-buffer) b))
+                               (with-current-buffer b (egfx-doom--focus-canvas))))
+                           buf)))))
       buf)))
 
 (defun egfx-doom-pause (&optional state)

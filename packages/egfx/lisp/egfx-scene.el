@@ -19,6 +19,7 @@
 
 (declare-function egfx--native-measure-text "egfx-core" (text size &optional family flags))
 (declare-function egfx--native-surface-set-cursor "egfx-core" (handle cursor))
+(declare-function egfx--native-surface-set-focus "egfx-core" (handle &optional focused))
 
 (defconst egfx--scene-op-clear          1)
 (defconst egfx--scene-op-set-bg         2)
@@ -91,6 +92,31 @@ CURSOR is one of `default', `hand', `text', `ew-resize', `ns-resize', or `move'.
       (when (and handle (fboundp 'egfx--native-surface-set-cursor))
         (egfx--native-surface-set-cursor handle (or cursor 'default))
         t))))
+
+(defun egfx--has-visible-child-frame-p ()
+  "Return non-nil if the active top-level frame has a visible child-frame."
+  (let ((top (selected-frame)))
+    (while (and (frame-live-p top) (frame-parent top))
+      (setq top (frame-parent top)))
+    (and (frame-live-p top)
+         (cl-some (lambda (f)
+                    (and (frame-live-p f)
+                         (eq (frame-parent f) top)
+                         (eq (frame-visible-p f) t)))
+                  (frame-list)))))
+
+(defun egfx-grab-focus (canvas &optional release)
+  "Give OS raw keyboard focus to live CANVAS, or release it back to Emacs.
+Only takes focus when the host Emacs frame is already the active OS window
+and no visible child-frame currently floats above it.
+When RELEASE is non-nil, return keyboard focus back to Emacs."
+  (when (and (egfx-canvas-p canvas) (egfx-live-p canvas))
+    (let* ((surf (egfx-canvas-surface canvas))
+           (handle (and (eq (egfx-surface-backend surf) 'native-gpu)
+                        (egfx-surface-native-handle surf))))
+      (when (and handle (fboundp 'egfx--native-surface-set-focus)
+                 (or release (not (egfx--has-visible-child-frame-p))))
+        (egfx--native-surface-set-focus handle (not release))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Fast Little-Endian Binary Packer for Single-Call `scene-apply'

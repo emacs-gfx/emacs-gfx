@@ -131,6 +131,9 @@ typedef struct {
 	bool has_frame;
 	jmp_buf fatal_jmp;
 	bool jmp_armed;
+	/* Dynamic HID (0..255) -> Doom key table (protected by input_mu) */
+	unsigned char hid_map[256];
+	bool hid_map_inited;
 } doom_singleton_t;
 
 static doom_singleton_t g_doom;
@@ -180,62 +183,127 @@ doom_push_key (int pressed, unsigned char key)
 	doom_mutex_unlock(&g_doom.input_mu);
 }
 
+static void
+doom_init_default_keymap_locked (void)
+{
+	memset(g_doom.hid_map, 0, sizeof g_doom.hid_map);
+	/* Arrow-key-first movement defaults (no WASD forced) */
+	g_doom.hid_map[EGFX_KEY_UP]        = KEY_UPARROW;
+	g_doom.hid_map[EGFX_KEY_DOWN]      = KEY_DOWNARROW;
+	g_doom.hid_map[EGFX_KEY_LEFT]      = KEY_LEFTARROW;
+	g_doom.hid_map[EGFX_KEY_RIGHT]     = KEY_RIGHTARROW;
+	g_doom.hid_map[EGFX_KEY_COMMA]     = KEY_STRAFE_L;
+	g_doom.hid_map[EGFX_KEY_PERIOD]    = KEY_STRAFE_R;
+	/* Core actions */
+	g_doom.hid_map[EGFX_KEY_SPACE]     = KEY_USE;
+	g_doom.hid_map[EGFX_KEY_LCTRL]     = KEY_FIRE;
+	g_doom.hid_map[EGFX_KEY_RCTRL]     = KEY_FIRE;
+	g_doom.hid_map[EGFX_KEY_LSHIFT]    = KEY_RSHIFT;
+	g_doom.hid_map[EGFX_KEY_RSHIFT]    = KEY_RSHIFT;
+	g_doom.hid_map[EGFX_KEY_LALT]      = KEY_LALT;
+	g_doom.hid_map[EGFX_KEY_RALT]      = KEY_LALT;
+	g_doom.hid_map[EGFX_KEY_ENTER]     = KEY_ENTER;
+	g_doom.hid_map[EGFX_KEY_TAB]       = KEY_TAB;
+	g_doom.hid_map[EGFX_KEY_BACKSPACE] = KEY_BACKSPACE;
+	g_doom.hid_map[EGFX_KEY_GRAVE]     = KEY_ESCAPE;
+	g_doom.hid_map[EGFX_KEY_MINUS]     = KEY_MINUS;
+	g_doom.hid_map[EGFX_KEY_EQUAL]     = KEY_EQUALS;
+	/* Weapons 1..0, Y/N confirmations, F1..F11 */
+	g_doom.hid_map[EGFX_KEY_1]  = '1';
+	g_doom.hid_map[EGFX_KEY_2]  = '2';
+	g_doom.hid_map[EGFX_KEY_3]  = '3';
+	g_doom.hid_map[EGFX_KEY_4]  = '4';
+	g_doom.hid_map[EGFX_KEY_5]  = '5';
+	g_doom.hid_map[EGFX_KEY_6]  = '6';
+	g_doom.hid_map[EGFX_KEY_7]  = '7';
+	g_doom.hid_map[EGFX_KEY_8]  = '8';
+	g_doom.hid_map[EGFX_KEY_9]  = '9';
+	g_doom.hid_map[EGFX_KEY_0]  = '0';
+	g_doom.hid_map[EGFX_KEY_Y]  = 'y';
+	g_doom.hid_map[EGFX_KEY_N]  = 'n';
+	g_doom.hid_map[EGFX_KEY_P]  = KEY_PAUSE;
+	g_doom.hid_map[EGFX_KEY_F1] = KEY_F1;
+	g_doom.hid_map[EGFX_KEY_F2] = KEY_F2;
+	g_doom.hid_map[EGFX_KEY_F3] = KEY_F3;
+	g_doom.hid_map[EGFX_KEY_F4] = KEY_F4;
+	g_doom.hid_map[EGFX_KEY_F5] = KEY_F5;
+	g_doom.hid_map[EGFX_KEY_F6] = KEY_F6;
+	g_doom.hid_map[EGFX_KEY_F7] = KEY_F7;
+	g_doom.hid_map[EGFX_KEY_F8] = KEY_F8;
+	g_doom.hid_map[EGFX_KEY_F9] = KEY_F9;
+	g_doom.hid_map[EGFX_KEY_F10] = KEY_F10;
+	g_doom.hid_map[EGFX_KEY_F11] = KEY_F11;
+	g_doom.hid_map_inited = true;
+}
+
+static unsigned char
+doom_action_to_key (const char *act)
+{
+	if (!act) return 0;
+	if (strcmp(act, "forward") == 0)      return KEY_UPARROW;
+	if (strcmp(act, "backward") == 0)     return KEY_DOWNARROW;
+	if (strcmp(act, "turn-left") == 0)    return KEY_LEFTARROW;
+	if (strcmp(act, "turn-right") == 0)   return KEY_RIGHTARROW;
+	if (strcmp(act, "strafe-left") == 0)  return KEY_STRAFE_L;
+	if (strcmp(act, "strafe-right") == 0) return KEY_STRAFE_R;
+	if (strcmp(act, "fire") == 0)         return KEY_FIRE;
+	if (strcmp(act, "use") == 0)          return KEY_USE;
+	if (strcmp(act, "run") == 0)          return KEY_RSHIFT;
+	if (strcmp(act, "map") == 0)          return KEY_TAB;
+	if (strcmp(act, "menu") == 0)         return KEY_ESCAPE;
+	return 0;
+}
+
+static void
+doom_apply_keymap (const char *spec)
+{
+	doom_mutex_lock(&g_doom.input_mu);
+	doom_init_default_keymap_locked();
+	if (spec && spec[0]) {
+		for (int i = 0; i < 256; i++) {
+			unsigned char k = g_doom.hid_map[i];
+			if (k == KEY_UPARROW || k == KEY_DOWNARROW
+			    || k == KEY_LEFTARROW || k == KEY_RIGHTARROW
+			    || k == KEY_STRAFE_L || k == KEY_STRAFE_R
+			    || k == KEY_FIRE || k == KEY_USE
+			    || k == KEY_RSHIFT || k == KEY_TAB || k == KEY_ESCAPE)
+				g_doom.hid_map[i] = 0;
+		}
+		const char *p = spec;
+		while (*p) {
+			while (*p == ' ' || *p == ',' || *p == ';') p++;
+			if (!*p) break;
+			char *end1 = NULL;
+			long hid = strtol(p, &end1, 10);
+			if (!end1 || *end1 != ':') {
+				while (*p && *p != ',' && *p != ';') p++;
+				continue;
+			}
+			p = end1 + 1;
+			char act[32];
+			size_t alen = 0;
+			while (*p && *p != ',' && *p != ';' && *p != ' ' && alen + 1 < sizeof act)
+				act[alen++] = *p++;
+			act[alen] = '\0';
+			unsigned char dk = doom_action_to_key(act);
+			if (hid >= 0 && hid < 256 && dk != 0)
+				g_doom.hid_map[hid] = dk;
+		}
+	}
+	doom_mutex_unlock(&g_doom.input_mu);
+}
+
 static unsigned char
 doom_hid_to_key (uint32_t hid)
 {
-	switch (hid) {
-	/* Modern FPS WASD + Classic Arrows */
-	case EGFX_KEY_W:
-	case EGFX_KEY_UP:        return KEY_UPARROW;
-	case EGFX_KEY_S:
-	case EGFX_KEY_DOWN:      return KEY_DOWNARROW;
-	case EGFX_KEY_A:         return KEY_STRAFE_L;
-	case EGFX_KEY_D:         return KEY_STRAFE_R;
-	case EGFX_KEY_LEFT:      return KEY_LEFTARROW;
-	case EGFX_KEY_RIGHT:     return KEY_RIGHTARROW;
-	/* Actions: Use (Space/E), Fire (Ctrl/F), Run (Shift), Menu (Backquote/F1) */
-	case EGFX_KEY_SPACE:
-	case EGFX_KEY_E:         return KEY_USE;
-	case EGFX_KEY_LCTRL:
-	case EGFX_KEY_RCTRL:
-	case EGFX_KEY_F:         return KEY_FIRE;
-	case EGFX_KEY_LSHIFT:
-	case EGFX_KEY_RSHIFT:    return KEY_RSHIFT;
-	case EGFX_KEY_LALT:
-	case EGFX_KEY_RALT:      return KEY_LALT;
-	case EGFX_KEY_ENTER:     return KEY_ENTER;
-	case EGFX_KEY_TAB:       return KEY_TAB;
-	case EGFX_KEY_BACKSPACE: return KEY_BACKSPACE;
-	case EGFX_KEY_GRAVE:     return KEY_ESCAPE;
-	case EGFX_KEY_MINUS:     return KEY_MINUS;
-	case EGFX_KEY_EQUAL:     return KEY_EQUALS;
-	/* Weapons 1..9 & Y/N/P/Q */
-	case EGFX_KEY_1:         return '1';
-	case EGFX_KEY_2:         return '2';
-	case EGFX_KEY_3:         return '3';
-	case EGFX_KEY_4:         return '4';
-	case EGFX_KEY_5:         return '5';
-	case EGFX_KEY_6:         return '6';
-	case EGFX_KEY_7:         return '7';
-	case EGFX_KEY_8:         return '8';
-	case EGFX_KEY_9:         return '9';
-	case EGFX_KEY_0:         return '0';
-	case EGFX_KEY_Y:         return 'y';
-	case EGFX_KEY_N:         return 'n';
-	case EGFX_KEY_P:         return KEY_PAUSE;
-	case EGFX_KEY_F1:        return KEY_F1;
-	case EGFX_KEY_F2:        return KEY_F2;
-	case EGFX_KEY_F3:        return KEY_F3;
-	case EGFX_KEY_F4:        return KEY_F4;
-	case EGFX_KEY_F5:        return KEY_F5;
-	case EGFX_KEY_F6:        return KEY_F6;
-	case EGFX_KEY_F7:        return KEY_F7;
-	case EGFX_KEY_F8:        return KEY_F8;
-	case EGFX_KEY_F9:        return KEY_F9;
-	case EGFX_KEY_F10:       return KEY_F10;
-	case EGFX_KEY_F11:       return KEY_F11;
-	default:                 return 0;
-	}
+	if (hid >= 256u)
+		return 0;
+	doom_mutex_lock(&g_doom.input_mu);
+	if (!g_doom.hid_map_inited)
+		doom_init_default_keymap_locked();
+	unsigned char k = g_doom.hid_map[hid];
+	doom_mutex_unlock(&g_doom.input_mu);
+	return k;
 }
 
 /* -------------------------------------------------------------------------
@@ -841,6 +909,14 @@ doom_call (void *user, const char *method,
 		doom_mutex_unlock(&g_doom.input_mu);
 		out->kind = EGFX_VAL_DOUBLE;
 		out->as.d = s;
+		return true;
+	}
+
+	if (strcmp(method, "set-keymap") == 0) {
+		const char *spec = doom_arg_str(args, nargs, 0);
+		doom_apply_keymap(spec);
+		out->kind = EGFX_VAL_BOOL;
+		out->as.b = true;
 		return true;
 	}
 

@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "load_path": [
+    ".",
+    "tests",
+    "../../packages/egfx",
+    "../../packages/egfx-audio",
+    "../../apps/egfx-browser",
+    "../egfx-game",
+    "../egfx-retro",
+    "../egfx-doom"
+  ]
+}

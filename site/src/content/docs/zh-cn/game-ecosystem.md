@@ -9,10 +9,10 @@ Emacs GFX 为原版 **GNU Emacs 29.1+** 提供完整的跨平台原生游戏生�
 
 | 层级 | 核心包 | 职责 |
 | --- | --- | --- |
-| **L0 图形内核** | `egfx` | 原生 GPU 合成器、子视图容器、相对位移 Pointer Lock、原生手柄（`GCController` / `XInput` / Linux `evdev`）、`< 1 ms` 管道事件、`egfx_abi.h` v3 与 `egfx-install-native` 预编译下载器。 |
-| **L1 通用引擎** | `egfx-audio`、`egfx-wgpu`、`egfx-game` | 零外部依赖 32 声道 BGM/SFX 混音器（CoreAudio / WinMM / PulseAudio）；Rust `wgpu` 2.0 直连 GPU 管线（PNG 纹理、16K 硬件实例化 2D Sprite Batch、3D 深度网格、CRT/Bloom/Vignette 全屏后处理）；通用 60 Hz Elisp 游戏开发框架。 |
-| **L2 四大内容源** | `egfx-retro`、`egfx-webgame`、`egfx-doom`、`egfx-bevy`、`egfx-platformer` | 四条互不冲突的内容供给路线，让成熟引擎与海量现有游戏直接进入 Emacs 窗口。 |
-| **L3 统一大厅** | `egfx-arcade` | GPU 渲染响应式封面墙，聚合全部四大内容源，提供分类筛选、搜索、收藏、游玩历史、手柄导航与一键老板键。 |
+| **L0 纯底层底座（`packages/`）** | `egfx`、`egfx-audio`、`egfx-wgpu` | 与游戏无关的通用基础设施：原生 GPU 合成器、子视图容器、焦点接管（`egfx-grab-focus`）、Pointer Lock、原生手柄、32 声道混音器与 Rust `wgpu` 2.0 后端。 |
+| **L1 游戏公共底座（`games/`）** | `egfx-game` | 纯 Elisp 游戏公共层：居中浮动 child-frame 玩法说明弹窗（`egfx-game-guide-show`）、注册制方向键优先改键引擎（`egfx-game-keys-register` / `egfx-game-keys-customize`）、60 Hz 2D 游戏引擎（按需加载 `egfx-wgpu` 与 `egfx-audio`），内置 3 世界作品 *Starlight Meadow*（`egfx-game-starlight-play`）。 |
+| **L2 正交原生后端（`games/`）** | `egfx-retro`、`egfx-doom`、`egfx-bevy` | 三套互不依赖的原生 C / Rust 引擎宿主，各自携带独立动态库并向 `egfx-game` 注册按键与玩法信息。 |
+| **L3 统一玩家大厅（`games/`）** | `egfx-arcade` | 顶层 16:9 高清封面墙大厅，内置基于可选 `egfx-browser` 的 WebGL/HTML5 托管器（含 COOP/COEP 本地服）、收藏统计与一键老板键。 |
 
 ## 四大内容源
 
@@ -20,12 +20,12 @@ Emacs GFX 为原版 **GNU Emacs 29.1+** 提供完整的跨平台原生游戏生�
 
 通过 `egfx_abi.h` v3 与 `egfx-audio` 在 Emacs 窗口内直接托管标准 **Libretro** 核心：
 
-- **一键安装核心与开源游戏**：直接拉取 Libretro 官方 Buildbot 核心（`mGBA`、`Snes9x`、`FCEUmm`、`TIC-80`、`WASM-4`、`2048`）与合法开源卡带（如 *Celeste Classic GBA*、*WASM-4 Antcopter / Watris / Snake / Minesweeper*、*TIC-80 Bunny*）。
+- **一键安装核心与精选掌机作品**：直接拉取 Libretro 官方 Buildbot 核心（`mGBA`、`Snes9x`、`FCEUmm`、`TIC-80`、`WASM-4`、`2048`）与精选开源 GBA 作品（*Celeste Classic* 与 *Apotris*），支持鼠标与指针输入扩展。
 - **主机级体验**：支持 4 路原生手柄、带 TIFF 可视化缩略图的即时存档槽位，内置 C 内存环形倒带缓冲。
 
-### 2. HTML5、WebGL2、WASM 与 PICO-8（`egfx-webgame`）
+### 2. HTML5、WebGL2 与 WASM（`egfx-arcade-webgame-*`）
 
-基于无边框原生 WebView（`WKWebView` / `WebView2` / `WebKitGTK`）直接运行网页游戏、Godot 4 / Unity WebGL 导出包与 PICO-8 网页作品：
+内置在 `egfx-arcade` 中，基于可选 `egfx-browser` 的无边框原生 WebView（`WKWebView` / `WebView2` / `WebKitGTK`）直接运行网页游戏与本地离线包：
 
 - **内置纯 Elisp COOP/COEP 本地服务器**：在 `127.0.0.1` 自动附带 `Cross-Origin-Opener-Policy: same-origin`、`Cross-Origin-Embedder-Policy: require-corp` 与 `application/wasm` 响应头，开箱启用 `SharedArrayBuffer` 与多线程 WASM。
 
@@ -36,21 +36,21 @@ Emacs GFX 为原版 **GNU Emacs 29.1+** 提供完整的跨平台原生游戏生�
 - **`egfx-doom`**：基于可移植 `doomgeneric` 的原生 3D FPS 引擎，集成相对鼠标转向（Pointer Lock）、原生手柄、16 声道 DMX 数字音效（经 `egfx-audio`），支持一键下载 *Freedoom Phase 1* 开源 WAD。
 - **`egfx-bevy`**：链接真实 **Bevy 0.15 ECS**（`World` / `Schedule` / `Query`）与 `egfx-wgpu-core` Rust `rlib`，零拷贝输出 3D Metal / D3D12 / Vulkan 画面，配套侧边窗口 `*egfx-bevy ECS Inspector*` 实时查看世界实体并从 Elisp 动态生成 3D 物体。
 
-### 4. Emacs 实时热重载 60 FPS GPU 游戏（`egfx-game`、`egfx-platformer`）
+### 4. Emacs 实时热重载 60 FPS GPU 游戏（`egfx-game`）
 
-用 Emacs Lisp 配合硬件实例化 Sprite Batch、Tiled `.tmj` 关卡与 GPU 后处理直接写 60 FPS 游戏，保存文件即实时热重载生效。开发教程见 [用 `egfx-game` 开发 GPU 游戏](/zh-cn/egfx-game/)，运行 `M-x egfx-platformer-play` 可直接试玩内置的 Kenney CC0 像素平台跳跃示范游戏。
+用 Emacs Lisp 配合硬件实例化 Sprite Batch、Tiled `.tmj` 关卡与 GPU 后处理直接写 60 FPS 游戏，保存文件即实时热重载生效。开发教程见 [用 `egfx-game` 开发 GPU 游戏](/zh-cn/egfx-game/)，运行 `M-x egfx-game-starlight-play` 可直接畅玩内置 3 大主题世界（阳光草甸、暮色峡谷、星光雪峰）的 Kenney CC0 像素平台跳跃游戏 *Starlight Meadow*。
 
 ## 统一游戏大厅（`egfx-arcade`）
 
-通过统一 GPU 封面墙浏览、安装并启动全部四个来源的作品：
+通过 16:9 实拍高清封面墙浏览、一键安装并启动 10 款精选离线与 WebGL 精品（*Starlight Meadow*、*Freedoom: Phase 1*、*Celeste Classic*、*Apotris*、*Slow Roads*、*Townscaper*、*shapez*、*TETR.IO*、*Lichess*、*2048*）：
 
 ```elisp
 M-x egfx-arcade
 ```
 
-- **全方式导航**：支持方向键 / `hjkl`、鼠标悬停点击滚轮、原生手柄十字键 + `A` 启动 / `B` 返回。
-- **管理能力**：按来源分类过滤（全部、已安装、收藏、复古主机、WebGL、原生 3D、Elisp GPU）、标题与标签即时检索，本地 JSON 持久记录收藏与游玩次数。
-- **全局老板键**：调用 `egfx-arcade-boss-key` 一键静音、暂停全部活动游戏渲染并将游戏 buffer 切回代码窗口。
+- **全方式导航与居中浮动弹窗**：支持方向键 / `hjkl`、鼠标悬停点击滚轮、原生手柄十字键 + `A` 启动。底部常驻预览栏在进入游戏前即可查看玩法目标与实时按键，进入游戏时在画面正中央弹出精致的浮动 child-frame 玩法卡片（按 `Enter` / `ESC` 瞬间关闭并切入游戏操控）。
+- **方向键优先与注册制改键**：所有本地游戏引擎（`egfx-game`、`egfx-retro`、`egfx-doom`）各自向 `egfx-game-keys` 注册默认方向键方案，按 `K`（或 `M-x egfx-game-keys-customize`）打开居中浮动改键弹窗，按任意新键立即生效并保存到 `~/.emacs.d/egfx-game/keybindings.json`。
+- **筛选收藏与一键老板键**：支持按分类过滤（全部精品、本地离线、WebGL 精品、我的收藏）、按名称与玩法即时检索（`/`）、收藏（`f`）与游玩统计，按 `B`（`egfx-arcade-boss-key`）一键静音暂停全部活动游戏并切回代码窗口。
 
 ## 零编译环境预编译分发
 

@@ -1775,6 +1775,19 @@ f_surface_set_cursor (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *
 }
 
 static emacs_value
+f_surface_set_focus (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) data;
+	if (nargs < 1)
+		return g_syms.Qnil;
+	egfx_surface_t *s = e_get_surf(env, args[0]);
+	if (!s || !s->host || atomic_load_explicit(&s->destroyed, memory_order_acquire))
+		return g_syms.Qnil;
+	bool focused = (nargs < 2) ? true : env->is_not_nil(env, args[1]);
+	return egfx_host_set_focus(s->host, focused) ? g_syms.Qt : g_syms.Qnil;
+}
+
+static emacs_value
 f_encode_tiff (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 {
 	(void) data;
@@ -1835,6 +1848,7 @@ emacs_module_init (struct emacs_runtime *runtime)
 		{ "egfx--native-surface-snapshot-tiff", 3, 3,  f_surface_snapshot_tiff },
 		{ "egfx--native-surface-frame-count",   1, 1,  f_surface_frame_count },
 		{ "egfx--native-surface-set-cursor",    2, 2,  f_surface_set_cursor },
+		{ "egfx--native-surface-set-focus",     1, 2,  f_surface_set_focus },
 		{ "egfx--native-surface-destroy",       1, 1,  f_surface_destroy },
 		{ "egfx--native-measure-text",          2, 4,  f_measure_text },
 		{ "egfx--native-canvas-blit",           4, 4,  f_canvas_blit },

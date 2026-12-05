@@ -208,6 +208,10 @@
 ;; Set the native OS pointer CURSOR shape on live CANVAS.
 ;;;###autoload (autoload 'egfx-set-cursor "egfx" nil nil)
 ;;
+;; Function: egfx-grab-focus (canvas &optional release)
+;; Give OS raw keyboard focus to live CANVAS, or release it back to Emacs.
+;;;###autoload (autoload 'egfx-grab-focus "egfx" nil nil)
+;;
 ;; Function: egfx-scene-apply (canvas ops)
 ;; Apply incremental delta OPS to CANVAS's native retained GPU scene in one call.
 ;;;###autoload (autoload 'egfx-scene-apply "egfx" nil nil)
@@ -269,7 +273,7 @@
 (require 'egfx-surface)
 (require 'egfx-2d)
 
-;; Public pure-Elisp canvas, retained scene & prebuilt native installer API
+;; Public pure-Elisp canvas, retained scene & installer API
 (require 'egfx-canvas)
 (require 'egfx-scene)
 (require 'egfx-install)

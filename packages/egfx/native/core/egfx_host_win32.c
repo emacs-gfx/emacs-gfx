@@ -1478,3 +1478,39 @@ egfx_host_set_cursor (egfx_host_t *h, int cursor_kind)
 			             MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
 	}
 }
+
+typedef struct {
+	egfx_host_t *h;
+	bool focused;
+} w32_focus_req_t;
+
+static bool
+w32_set_focus_cb (void *arg)
+{
+	w32_focus_req_t *req = (w32_focus_req_t *) arg;
+	egfx_host_t *h = req->h;
+	if (!h || !h->hwnd)
+		return false;
+	if (req->focused) {
+		if (!IsWindowVisible(h->hwnd) || !h->parent_hwnd)
+			return false;
+		HWND root = GetAncestor(h->parent_hwnd, GA_ROOT);
+		if (GetForegroundWindow() != (root ? root : h->parent_hwnd))
+			return false;
+		SetFocus(h->hwnd);
+		return GetFocus() == h->hwnd;
+	}
+	if (h->pointer_locked)
+		w32_set_pointer_lock(h, h->hwnd, false);
+	w32_restore_emacs_focus(h);
+	return true;
+}
+
+bool
+egfx_host_set_focus (egfx_host_t *h, bool focused)
+{
+	if (!h || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+		return false;
+	w32_focus_req_t req = { h, focused };
+	return egfx_host_run_on_gpu(h, w32_set_focus_cb, &req);
+}

@@ -2,7 +2,7 @@
 EMACS ?= emacs
 PYTHON ?= python3
 
-PACKAGES := packages/egfx packages/egfx-audio packages/egfx-wgpu packages/egfx-game apps/egfx-browser apps/egfx-retro apps/egfx-webgame apps/egfx-arcade games/egfx-doom games/egfx-platformer games/egfx-bevy
+PACKAGES := packages/egfx packages/egfx-audio packages/egfx-wgpu apps/egfx-browser games/egfx-game games/egfx-retro games/egfx-doom games/egfx-bevy games/egfx-arcade
 
 .PHONY: all check compile test native clean autoloads site-build site-dev
 
@@ -31,7 +31,7 @@ native:
 	$(MAKE) -C packages/egfx-audio native EMACS="$(EMACS)"
 	$(MAKE) -C packages/egfx-wgpu native EMACS="$(EMACS)"
 	$(MAKE) -C apps/egfx-browser native EMACS="$(EMACS)"
-	$(MAKE) -C apps/egfx-retro native EMACS="$(EMACS)"
+	$(MAKE) -C games/egfx-retro native EMACS="$(EMACS)"
 	$(MAKE) -C games/egfx-doom native EMACS="$(EMACS)"
 	$(MAKE) -C games/egfx-bevy native EMACS="$(EMACS)"
 
