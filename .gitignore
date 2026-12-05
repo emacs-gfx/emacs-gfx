@@ -1,10 +1,12 @@
 *.elc
 *.eln
 *.o
+*.a
 *.so
 *.dylib
 *.dll
-native/build/
+**/native/build/
+**/native/target/
 site/dist/
 site/.astro/
 site/node_modules/

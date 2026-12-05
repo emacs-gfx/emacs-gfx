@@ -1,0 +1,22 @@
+[package]
+name = "egfx-wgpu-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Zero-copy Rust wgpu direct-GPU provider bridge for Emacs egfx ABI v3"
+
+[lib]
+name = "egfx_wgpu_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+wgpu = "24"
+raw-window-handle = "0.6"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
