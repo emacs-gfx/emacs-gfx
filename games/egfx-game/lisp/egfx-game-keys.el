@@ -241,7 +241,7 @@ Re-registering PROFILE replaces its schema while preserving user overrides."
 (defun egfx-game-keys--ui-rebind-action (profile action)
   "Interactively prompt for a new key for ACTION in PROFILE."
   (let* ((desc (egfx-game-keys--action-desc profile action))
-         (prompt (format "▶ 请按下「%s」的新按键（方向键/字母/数字/空格/回车；S=Shift / C=Ctrl，C-g 取消）"
+         (prompt (format "按下「%s」的新按键（支持方向键、字母、数字、空格、回车；S=Shift / C=Ctrl，C-g 取消）"
                          desc)))
     (setq egfx-game-keys--ui-prompt prompt)
     (egfx-game-keys--ui-render)
@@ -254,13 +254,13 @@ Re-registering PROFILE replaces its schema while preserving user overrides."
                      (t (egfx-game-keys--event-to-sym ev)))))
           (if (not sym)
               (setq egfx-game-keys--ui-prompt
-                    (format "✕ 暂不支持按键 %S，请改用方向键、字母、数字、空格或回车" ev))
+                    (format "不支持按键 %S，请改用方向键、字母、数字、空格或回车" ev))
             (egfx-game-keys-set profile action sym)
             (setq egfx-game-keys--ui-prompt
-                  (format "✓ 已将「%s」改为 [%s] 并自动保存生效"
+                  (format "✓ 「%s」已设为 %s"
                           desc (egfx-game-keys-key-label sym)))))
       (unless (or (string-prefix-p "✓" (or egfx-game-keys--ui-prompt ""))
-                  (string-prefix-p "✕" (or egfx-game-keys--ui-prompt "")))
+                  (string-prefix-p "不" (or egfx-game-keys--ui-prompt "")))
         (setq egfx-game-keys--ui-prompt nil))
       (egfx-game-keys--ui-render))))
 
@@ -282,15 +282,15 @@ Re-registering PROFILE replaces its schema while preserving user overrides."
          (meta (cdr (assq profile egfx-game-keys--registry)))
          (title (or egfx-game-keys--ui-title (plist-get meta :title) (symbol-name profile)))
          (status egfx-game-keys--ui-prompt)
-         (rule (propertize (make-string 68 ?─) 'face '(:foreground "#1e293b")))
+         (rule (propertize (make-string 52 ?─) 'face '(:foreground "#1e293b")))
          (line (line-number-at-pos))
          (idx 0))
     (erase-buffer)
     (insert "\n"
-            (propertize (format "⚙ 按键自定义 · %s" title)
+            (propertize (format "按键设置  ·  %s" title)
                         'face '(:weight bold :height 1.18 :foreground "#f8fafc"))
             "\n" rule "\n"
-            (propertize "上下选择功能后按 Enter 或点 [修改按键]，按任意新键即刻保存生效。"
+            (propertize "选择操作项后按 Enter 或点击右侧修改，设置实时保存生效。"
                         'face '(:foreground "#94a3b8"))
             "\n\n")
     ;; Dynamic profile tabs from registered runtimes (zero hardcoded profiles!)
@@ -300,19 +300,19 @@ Re-registering PROFILE replaces its schema while preserving user overrides."
              (ptit (plist-get (cdr reg) :title)))
         (when (> idx 1) (insert "   "))
         (insert (egfx-game-keys--ui-btn
-                 (format "[%d %s]" idx ptit)
+                 (format "  %s  " ptit)
                  (let ((p psym))
                    (lambda () (egfx-game-keys-customize p)))
                  (if (eq psym profile)
-                     '(:weight bold :foreground "#34d399")
-                   '(:foreground "#64748b"))))))
+                     '(:weight bold :foreground "#0b0f17" :background "#e2e8f0")
+                   '(:foreground "#94a3b8" :background "#161f30"))))))
     (insert "\n\n")
     (dolist (pair (egfx-game-keys-get profile))
       (let* ((act (car pair))
              (ksym (cdr pair))
              (desc (egfx-game-keys--action-desc profile act))
-             (kstr (format "[%s]" (egfx-game-keys-key-label ksym)))
-             (pad (max 2 (- 26 (string-width desc))))
+             (kstr (format " %s " (egfx-game-keys-key-label ksym)))
+             (pad (max 2 (- 22 (string-width desc))))
              (kpad (max 2 (- 14 (string-width kstr))))
              (rebind-fn (let ((p profile) (a act))
                           (lambda () (egfx-game-keys--ui-rebind-action p a))))
@@ -320,30 +320,30 @@ Re-registering PROFILE replaces its schema while preserving user overrides."
         (insert "  "
                 (propertize desc 'face '(:foreground "#e2e8f0"))
                 (make-string pad ?\s)
-                (propertize kstr 'face '(:weight bold :foreground "#38bdf8"))
+                (propertize kstr 'face '(:weight semi-bold :foreground "#f8fafc" :background "#243146"))
                 (make-string kpad ?\s)
-                (egfx-game-keys--ui-btn "[修改按键]" rebind-fn '(:foreground "#fbbf24"))
+                (egfx-game-keys--ui-btn "  修改  " rebind-fn '(:foreground "#cbd5e1" :background "#1c2638"))
                 "\n")
         (put-text-property bol (point) 'egfx-game-keys-action act)))
     (insert "\n")
     (when (and (stringp status) (not (string-empty-p status)))
       (insert (propertize status
                           'face (cond
-                                 ((string-prefix-p "✓" status) '(:weight bold :foreground "#34d399"))
-                                 ((string-prefix-p "✕" status) '(:weight bold :foreground "#fb7185"))
-                                 (t '(:weight bold :foreground "#fbbf24"))))
+                                 ((string-prefix-p "✓" status) '(:weight semi-bold :foreground "#34d399"))
+                                 ((string-prefix-p "不" status) '(:weight semi-bold :foreground "#fb7185"))
+                                 (t '(:weight semi-bold :foreground "#fbbf24"))))
               "\n"))
-    (insert rule "\n"
-            (egfx-game-keys--ui-btn "[↺ 恢复默认方向键 (R)]"
+    (insert rule "\n\n"
+            (egfx-game-keys--ui-btn "  恢复默认  "
                                     (lambda ()
                                       (egfx-game-keys-reset profile)
-                                      (setq egfx-game-keys--ui-prompt "✓ 已恢复默认方向键配置")
+                                      (setq egfx-game-keys--ui-prompt "✓ 已恢复默认按键配置")
                                       (egfx-game-keys--ui-render))
-                                    '(:weight bold :foreground "#f97316"))
-            "     "
-            (egfx-game-keys--ui-btn "[完成关闭 (q / ESC)]"
+                                    '(:foreground "#e2e8f0" :background "#1c2638"))
+            "   "
+            (egfx-game-keys--ui-btn "  完成  "
                                     #'egfx-game-keys--ui-close
-                                    '(:foreground "#94a3b8"))
+                                    '(:weight bold :foreground "#0b0f17" :background "#f1f5f9"))
             "\n\n")
     (indent-rigidly (point-min) (point-max) 3)
     (goto-char (point-min))
@@ -406,7 +406,7 @@ Optional TITLE overrides the profile's registered display title."
                                     (egfx-game-keys--ui-render)))
         (use-local-map map))
       (egfx-game-keys--ui-render)
-      (let ((mw 64)
+      (let ((mw 52)
             (lc 0))
         (save-excursion
           (goto-char (point-min))
@@ -416,9 +416,9 @@ Optional TITLE overrides the profile's registered display title."
                                             (line-end-position))))
                   lc (1+ lc))
             (forward-line 1)))
-        (setq cols (min 86 (+ mw 3))
+        (setq cols (min 64 (+ mw 2))
               rows (max 14 lc))))
-    (egfx-game--modal-show 'keys buf parent cols rows "#38bdf8" "#0f172a" 'box)
+    (egfx-game--modal-show 'keys buf parent cols rows "#334155" "#0f1522" 'box)
     buf))
 
 (provide 'egfx-game-keys)

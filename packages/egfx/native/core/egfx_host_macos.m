@@ -240,6 +240,16 @@ egfx_macos_restore_emacs_focus (NSView *view)
 - (BOOL)acceptsFirstResponder { return NO; }
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 
+- (BOOL)acceptsFirstMouse:(NSEvent *)ev
+{
+	(void) ev;
+	egfx_host_t *h = _host;
+	return h && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
+		&& (h->last_pointer_mode == EGFX_POINTER_CAPTURE
+		    || h->last_pointer_mode == EGFX_POINTER_LOCK
+		    || h->last_keyboard_mode == EGFX_KEYBOARD_RAW);
+}
+
 @end
 
 /* -------------------------------------------------------------------------
@@ -346,6 +356,16 @@ egfx_macos_restore_emacs_focus (NSView *view)
 }
 
 - (BOOL)mouseDownCanMoveWindow { return NO; }
+
+- (BOOL)acceptsFirstMouse:(NSEvent *)ev
+{
+	(void) ev;
+	egfx_host_t *h = _host;
+	return h && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
+		&& (h->last_pointer_mode == EGFX_POINTER_CAPTURE
+		    || h->last_pointer_mode == EGFX_POINTER_LOCK
+		    || h->last_keyboard_mode == EGFX_KEYBOARD_RAW);
+}
 
 - (void)cursorUpdate:(NSEvent *)ev
 {
@@ -1330,12 +1350,21 @@ egfx_host_set_focus (egfx_host_t *h, bool focused)
 			if (focused) {
 				if (!atomic_load_explicit(&h->visible, memory_order_acquire))
 					return;
-				if (!view.window.isKeyWindow)
+				/* Never steal OS activation from another app when Emacs is in the
+				   background, but allow focus handoff inside an active Emacs app
+				   (including right after a child-frame popup closes). */
+				if (![NSApp isActive])
+					return;
+				NSWindow *win = view.window;
+				NSWindow *kw = [NSApp keyWindow];
+				if (!win.isVisible || win.isMiniaturized)
+					return;
+				if (!win.isKeyWindow && kw != nil && kw != win)
 					return;
 				if (h->last_keyboard_mode != EGFX_KEYBOARD_RAW
 				    && h->last_pointer_mode != EGFX_POINTER_LOCK)
 					return;
-				ok = ([view.window makeFirstResponder:view] != NO);
+				ok = ([win makeFirstResponder:view] != NO);
 			} else {
 				if (h->pointer_locked)
 					egfx_macos_set_pointer_lock(h, false);

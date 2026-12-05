@@ -74,6 +74,7 @@ Recognized symbols are `crystal', `nebula', and `terrain'."
           (key-mode 'emacs)
           (occlusion nil)
           (multi-window 'active-only)
+          (on-key nil)
           (on-event nil)
           (backend nil))
   "Create and mount a zero-copy `egfx-canvas' driven directly by Rust `wgpu'.
@@ -121,6 +122,7 @@ or `terrain'); SHADER optionally compiles custom WGSL immediately on mount."
                :fallback (if use-mock '(mock) '(ascii))
                :on-drag #'ignore
                :on-wheel #'ignore
+               :on-key on-key
                :on-native-event on-event
                :native-renderer 'egfx-wgpu
                :native-args (symbol-name eff-preset))))
@@ -231,16 +233,23 @@ Returns `(:id N :width W :height H)'."
         t
       (egfx-wgpu--call canvas 'destroy-texture id))))
 
-(defun egfx-wgpu-sprite-frame (canvas frame-vector)
+(defun egfx-wgpu-sprite-frame (canvas frame-vector &optional sprite-count)
   "Submit a hardware-instanced 2D sprite batch FRAME-VECTOR to CANVAS.
 FRAME-VECTOR is a flat vector of floats: 8-float header
 `[clear-r clear-g clear-b cam-x cam-y cam-zoom virtual-w virtual-h]' followed
-by 14 floats per sprite `[tex-id x y w h u0 v0 u1 v1 r g b a rot-rad]'."
+by 14 floats per sprite `[tex-id x y w h u0 v0 u1 v1 r g b a rot-rad]'.
+Optional SPRITE-COUNT limits submission to the first SPRITE-COUNT sprites so
+callers can reuse one pre-allocated vector across frames with zero GC churn."
   (unless (and (vectorp frame-vector) (>= (length frame-vector) 8))
     (user-error "sprite-frame requires a float vector of length >= 8"))
-  (if (eq (plist-get (egfx-canvas-info canvas) :backend) 'mock)
-      (/ (- (length frame-vector) 8) 14)
-    (egfx-wgpu--call canvas 'sprite-frame frame-vector)))
+  (let ((n (if (integerp sprite-count)
+               (max 0 (min sprite-count (/ (- (length frame-vector) 8) 14)))
+             (/ (- (length frame-vector) 8) 14))))
+    (if (eq (plist-get (egfx-canvas-info canvas) :backend) 'mock)
+        n
+      (if (integerp sprite-count)
+          (egfx-wgpu--call canvas 'sprite-frame frame-vector n)
+        (egfx-wgpu--call canvas 'sprite-frame frame-vector)))))
 
 (defun egfx-wgpu-set-mesh (canvas vertices indices)
   "Upload a 3D lit triangle mesh (VERTICES and INDICES float vectors) to CANVAS.

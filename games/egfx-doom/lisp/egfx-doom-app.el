@@ -18,17 +18,17 @@
 
 (egfx-game-keys-register
  'doom
- :title "Freedoom 3D 射击"
+ :title "第一人称射击"
  :actions '((forward      "前进"        up)
             (backward     "后退"        down)
             (turn-left    "左转"        left)
             (turn-right   "右转"        right)
             (strafe-left  "左平移"      comma)
             (strafe-right "右平移"      period)
-            (fire         "开火射击"    lctrl)
+            (fire         "开火"        lctrl)
             (use          "开门 / 交互" space)
-            (run          "奔跑加速"    lshift)
-            (map          "开关小地图"  tab)
+            (run          "奔跑"        lshift)
+            (map          "小地图"      tab)
             (menu         "游戏内菜单"  grave)))
 
 (defcustom egfx-doom-default-fit 'contain
@@ -119,15 +119,25 @@ Optional FACE overrides default button styling."
 
 (add-hook 'egfx-game-keys-change-hook #'egfx-doom--sync-live-keymaps)
 
-(defun egfx-doom--focus-canvas ()
-  "Grab OS raw keyboard focus for the active `egfx-doom' canvas."
+(defun egfx-doom--focus-canvas (&optional quiet retry)
+  "Grab OS raw keyboard focus for the active `egfx-doom' canvas.
+When RETRY is non-nil and the immediate grab fails, retry once after 30 ms."
   (when (and egfx-doom--canvas (egfx-live-p egfx-doom--canvas))
     (if (egfx-grab-focus egfx-doom--canvas)
         (progn
           (setq egfx-doom--focused t)
           (force-mode-line-update)
           t)
-      (message "点击游戏画面即可开玩（方向键移动转向，左键/Ctrl 开火，Space 开门，ESC 释放鼠标）")
+      (when retry
+        (let ((buf (current-buffer)))
+          (run-at-time 0.03 nil
+                       (lambda (b)
+                         (when (and (buffer-live-p b) (eq (current-buffer) b))
+                           (with-current-buffer b
+                             (egfx-doom--focus-canvas t nil))))
+                       buf)))
+      (unless quiet
+        (message "点击游戏画面即可切入低延迟操控，按 ESC 释放鼠标并返回 Emacs"))
       nil)))
 
 (defun egfx-doom--guide-spec ()
@@ -172,49 +182,46 @@ Optional FACE overrides default button styling."
   (egfx-game-open-hub))
 
 (defun egfx-doom--render-header-line ()
-  "Render clean Chinese/bilingual FPS HUD in `header-line'."
-  (let* ((sep (propertize " │ " 'face 'shadow))
+  "Render restrained product-grade FPS HUD in `header-line'."
+  (let* ((sep (propertize "  │  " 'face 'shadow))
          (fps-str (if egfx-doom--paused "已暂停" (format "%.0f fps" egfx-doom--fps)))
-         (ku (egfx-game-keys-action-label 'doom 'use))
-         (kf (egfx-game-keys-action-label 'doom 'fire))
          (badge (if egfx-doom--focused
-                    (propertize (format "● 操控中 · ↑↓←→移动 %s开火 %s开门 · ESC释放" kf ku)
-                                'face '(:weight bold :foreground "#34d399"))
+                    (propertize "● 操控中"
+                                'face '(:weight medium :foreground "#34d399")
+                                'help-echo "键盘已接管游戏，按 ESC 释放鼠标并返回 Emacs")
                   (egfx-doom--hl-btn
-                   (format "○ 按 Enter 或点画面开玩 · ↑↓←→移动 %s开火" kf)
-                   "点击或按 Enter 切入游戏操控"
-                   #'egfx-doom--focus-canvas
-                   '(:weight bold :foreground "#fbbf24")))))
+                   "○ 点击操控"
+                   "点击画面或按 Enter 切入游戏操控（按 ESC 返回 Emacs）"
+                   (lambda () (egfx-doom--focus-canvas nil t))
+                   '(:weight medium :foreground "#fbbf24")))))
     (concat
-     " "
-     (propertize (or egfx-doom--title "DOOM") 'face '(:weight bold :foreground "#f97316"))
-     " "
+     "  "
+     (propertize (or egfx-doom--title "DOOM") 'face '(:weight bold :foreground "#f8fafc"))
+     "  "
      (propertize fps-str 'face (if egfx-doom--paused 'warning 'shadow))
      sep
      badge
      sep
-     (egfx-doom--hl-btn "? 玩法与按键" "显示/隐藏玩法与按键说明 (?)" #'egfx-doom--toggle-guide
-                        '(:weight bold :foreground "#38bdf8"))
-     "  "
-     (egfx-doom--hl-btn "⚙ 改键" "自定义游戏按键 (K)" #'egfx-doom--open-keybindings
-                        '(:foreground "#fbbf24"))
-     sep
      (egfx-doom--hl-btn (if egfx-doom--paused "继续" "暂停")
-                        "暂停/继续 (p)" #'egfx-doom-pause
+                        "暂停 / 继续 (p)" #'egfx-doom-pause
                         (if egfx-doom--paused 'warning 'default))
-     " "
-     (egfx-doom--hl-btn "游戏菜单" "打开 Doom 内置菜单 (g)"
+     "  "
+     (egfx-doom--hl-btn "菜单" "打开 Doom 内置菜单 (g)"
                         #'egfx-doom-in-game-menu 'default)
-     " "
-     (egfx-doom--hl-btn (if egfx-doom--pointer-lock "鼠锁:开" "鼠锁:关")
-                        "开关鼠标锁定转向 (l)" #'egfx-doom-toggle-pointer-lock
-                        (if egfx-doom--pointer-lock 'success 'shadow))
-     " "
-     (egfx-doom--hl-btn (if egfx-doom--muted "静音中" "音效")
-                        "静音切换 (m)" #'egfx-doom-toggle-mute
+     "  "
+     (egfx-doom--hl-btn (if egfx-doom--pointer-lock "鼠标转向:开" "鼠标转向:关")
+                        "切换鼠标锁定转向 (l)" #'egfx-doom-toggle-pointer-lock
+                        (if egfx-doom--pointer-lock 'default 'shadow))
+     "  "
+     (egfx-doom--hl-btn (if egfx-doom--muted "静音" "声音")
+                        "切换静音 (m)" #'egfx-doom-toggle-mute
                         (if egfx-doom--muted 'warning 'default))
+     sep
+     (egfx-doom--hl-btn "按键" "按键设置 (K)" #'egfx-doom--open-keybindings 'default)
+     "  "
+     (egfx-doom--hl-btn "说明" "操作说明 (?)" #'egfx-doom--toggle-guide 'default)
      (if (functionp egfx-game-hub-function)
-         (concat " " (egfx-doom--hl-btn "大厅" "返回游戏大厅 (b)" #'egfx-doom--return-hub 'shadow))
+         (concat "  " (egfx-doom--hl-btn "返回" "返回游戏库 (b)" #'egfx-doom--return-hub 'shadow))
        ""))))
 
 (defun egfx-doom--handle-event (buffer ev)
@@ -354,11 +361,8 @@ Optional WAD specifies an IWAD file path.  When nil, uses the first WAD in
           (unless (or noninteractive (eq (plist-get (egfx-canvas-info cv) :backend) 'mock))
             (if egfx-game-guide-auto-open
                 (egfx-game-guide-show (egfx-doom--guide-spec))
-              (run-at-time 0.08 nil
-                           (lambda (b)
-                             (when (and (buffer-live-p b) (eq (current-buffer) b))
-                               (with-current-buffer b (egfx-doom--focus-canvas))))
-                           buf)))))
+              (egfx-refresh cv)
+              (egfx-doom--focus-canvas t t)))))
       buf)))
 
 (defun egfx-doom-pause (&optional state)

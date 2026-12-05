@@ -520,7 +520,15 @@ unsafe extern "C" fn wgpu_create(
         })
         .unwrap_or(caps.alpha_modes[0]);
 
-    let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+    /* Prefer non-blocking present modes so Emacs's main thread never stalls
+       inside nextDrawable/present when paced externally at 60 Hz. */
+    let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+        wgpu::PresentMode::Immediate
+    } else if caps.present_modes.contains(&wgpu::PresentMode::AutoNoVsync) {
+        wgpu::PresentMode::AutoNoVsync
+    } else if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
         wgpu::PresentMode::Fifo
     } else {
         wgpu::PresentMode::AutoVsync
@@ -1113,7 +1121,13 @@ unsafe extern "C" fn wgpu_call(
                     write_err(err_buf, err_cap, "sprite-frame requires float vector");
                     return false;
                 };
-                match st.sprite2d.submit_frame(floats) {
+                let slice = if let Some(cnt_f) = arg_as_f64(args, nargs, 1) {
+                    let want = 8usize.saturating_add((cnt_f.max(0.0) as usize).saturating_mul(14));
+                    &floats[..want.min(floats.len())]
+                } else {
+                    floats
+                };
+                match st.sprite2d.submit_frame(slice) {
                     Ok(cnt) => {
                         st.mode = RenderMode::Sprite2d;
                         st.preset_name = "sprite2d".to_string();

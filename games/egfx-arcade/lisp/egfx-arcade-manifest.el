@@ -80,7 +80,7 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
   (when (memq profile (egfx-game-keys-profiles))
     (pcase profile
       ('game
-       (format "%s/%s 移动 · %s/%s 跳跃 · %s 冲刺 · %s 暂停"
+       (format "%s %s 移动   %s / %s 跳跃   %s 冲刺   %s 暂停"
                (egfx-game-keys-action-label 'game 'left)
                (egfx-game-keys-action-label 'game 'right)
                (egfx-game-keys-action-label 'game 'jump)
@@ -88,7 +88,7 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
                (egfx-game-keys-action-label 'game 'dash)
                (egfx-game-keys-action-label 'game 'pause)))
       ('doom
-       (format "%s/%s 前后 · %s/%s 转向 · %s 开火 · %s 开门 · %s 疾跑"
+       (format "%s %s %s %s 移动与转向   %s 开火   %s 交互   %s 奔跑"
                (egfx-game-keys-action-label 'doom 'forward)
                (egfx-game-keys-action-label 'doom 'backward)
                (egfx-game-keys-action-label 'doom 'turn-left)
@@ -99,7 +99,7 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
       ('retro
        (cond
         ((equal game-id "retro/apotris-gba")
-         (format "%s/%s 移动 · %s 硬降 · %s 软降 · %s/%s 旋转 · %s/%s 暂存 · %s 确认"
+         (format "%s %s 移动   %s 硬降   %s 软降   %s / %s 旋转   %s / %s 暂存   %s 确认"
                  (egfx-game-keys-action-label 'retro 'left)
                  (egfx-game-keys-action-label 'retro 'right)
                  (egfx-game-keys-action-label 'retro 'up)
@@ -110,7 +110,7 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
                  (egfx-game-keys-action-label 'retro 'r)
                  (egfx-game-keys-action-label 'retro 'start)))
         (t
-         (format "%s%s%s%s 移动 · %s 跳跃/B · %s 冲刺/A · %s 开始"
+         (format "%s%s%s%s 移动   %s 跳跃   %s 冲刺   %s 开始"
                  (egfx-game-keys-action-label 'retro 'up)
                  (egfx-game-keys-action-label 'retro 'down)
                  (egfx-game-keys-action-label 'retro 'left)
@@ -128,14 +128,14 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
                 :title "Starlight Meadow"
                 :engine 'game
                 :offline t
-                :genre "3 世界像素跳跃"
+                :genre "平台跳跃"
                 :accent "#34d399" :accent2 "#065f46"
-                :badge "本地离线 · 像素平台"
+                :badge "本地 · 平台跳跃"
                 :cover (egfx-arcade--cover-path "starlight-meadow")
                 :installed t
                 :key-profile 'game
-                :summary "阳光草甸 / 暮色峡谷 / 星光雪峰 3 大主题世界 · 60 FPS"
-                :goal "穿越 3 大主题世界，收集金币宝石、踩踏怪物、借弹簧跳上高台并躲避尖刺，抵达终点红旗通关。"
+                :summary "三座主题世界的横版像素跳跃，收集金币宝石、借弹簧跨越地形抵达终点"
+                :goal "三座主题世界的横版像素跳跃，收集金币宝石、借弹簧跨越地形抵达终点。"
                 :launch-fn (lambda () (egfx-game-starlight-play t)))
           out)
     ;; Freedoom: Phase 1 — Optional L2 C 3D FPS backend
@@ -147,14 +147,14 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
                     :title "Freedoom: Phase 1"
                     :engine 'doom
                     :offline t
-                    :genre "经典 3D 射击"
+                    :genre "第一人称射击"
                     :accent "#f97316" :accent2 "#7c2d12"
-                    :badge "本地离线 · 3D FPS"
+                    :badge "本地 · 第一人称射击"
                     :cover (egfx-arcade--cover-path "freedoom")
                     :installed inst
                     :key-profile 'doom
-                    :summary "原生 C 引擎 3D 射击 · 方向键/鼠标锁视角 · 原声 DMX 音效"
-                    :goal "探索外星基地迷宫，方向键移动与转向（也可按 l 锁定鼠标），收集武器钥匙卡找到出口通关。"
+                    :summary "经典 36 关第一人称射击战役，原生 3D 渲染与 DMX 音效，支持鼠标转向"
+                    :goal "探索基地迷宫，方向键或锁定鼠标转向，收集武器与钥匙卡找到每关出口。"
                     :install-fn (lambda () (require 'egfx-doom) (egfx-doom-install-freedoom))
                     :launch-fn (lambda ()
                                  (require 'egfx-doom)
@@ -196,14 +196,14 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
                                  (_ gid)))
                    (accent (if (equal gid "apotris-gba") "#a78bfa" "#fb7185"))
                    (accent2 (if (equal gid "apotris-gba") "#3b0764" "#881337"))
-                   (genre (if (equal gid "apotris-gba") "现代方块消除" "像素攀岩动作")))
+                   (genre (if (equal gid "apotris-gba") "现代方块" "像素攀岩")))
               (push (list :id (concat "retro/" gid)
                           :title (plist-get g :title)
                           :engine 'retro
                           :offline t
                           :genre genre
                           :accent accent :accent2 accent2
-                          :badge "本地离线 · GBA 60FPS"
+                          :badge (format "本地 · %s" genre)
                           :cover (egfx-arcade--cover-path cover-slug)
                           :installed (and has-core has-rom t)
                           :key-profile 'retro
@@ -225,22 +225,23 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
              (eng (plist-get g :engine))
              (is-local (and (plist-get g :dir) t))
              (pal (pcase eng
-                    ('webgl     '("#38bdf8" "#0c4a6e" "WebGL 3D"))
-                    ('local-web '("#4ade80" "#14532d" "本地 Web 包"))
-                    (_          '("#60a5fa" "#1e3a8a" "HTML5 精品"))))
+                    ('webgl     '("#38bdf8" "#0c4a6e" "网页"))
+                    ('local-web '("#4ade80" "#14532d" "本地"))
+                    (_          '("#60a5fa" "#1e3a8a" "网页"))))
+             (genre (or (plist-get g :genre) "网页游戏"))
              (controls (plist-get g :controls))
              (ctrl-hint (when (listp controls)
                           (mapconcat (lambda (pair)
                                        (format "%s %s" (car pair) (cdr pair)))
                                      (cl-subseq controls 0 (min 4 (length controls)))
-                                     " · "))))
+                                     "   "))))
         (push (list :id (concat "web/" gid)
                     :title (plist-get g :title)
                     :engine 'webgame
                     :offline is-local
-                    :genre (or (plist-get g :genre) "Web 精品")
+                    :genre genre
                     :accent (nth 0 pal) :accent2 (nth 1 pal)
-                    :badge (nth 2 pal)
+                    :badge (format "%s · %s" (nth 2 pal) genre)
                     :cover (egfx-arcade--cover-path gid)
                     :installed t
                     :summary (plist-get g :summary)

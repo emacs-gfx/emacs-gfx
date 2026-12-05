@@ -94,7 +94,8 @@ CURSOR is one of `default', `hand', `text', `ew-resize', `ns-resize', or `move'.
         t))))
 
 (defun egfx--has-visible-child-frame-p ()
-  "Return non-nil if the active top-level frame has a visible child-frame."
+  "Return non-nil if the top-level frame has a visible focusable child-frame.
+Non-focusable overlays and docks (`no-accept-focus') do not block canvas focus."
   (let ((top (selected-frame)))
     (while (and (frame-live-p top) (frame-parent top))
       (setq top (frame-parent top)))
@@ -102,7 +103,8 @@ CURSOR is one of `default', `hand', `text', `ew-resize', `ns-resize', or `move'.
          (cl-some (lambda (f)
                     (and (frame-live-p f)
                          (eq (frame-parent f) top)
-                         (eq (frame-visible-p f) t)))
+                         (eq (frame-visible-p f) t)
+                         (not (frame-parameter f 'no-accept-focus))))
                   (frame-list)))))
 
 (defun egfx-grab-focus (canvas &optional release)

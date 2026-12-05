@@ -112,11 +112,8 @@
         (unless (or noninteractive (eq (plist-get (egfx-canvas-info cv) :backend) 'mock))
           (if egfx-game-guide-auto-open
               (egfx-game-guide-show (egfx-retro--guide-spec))
-            (run-at-time 0.06 nil
-                         (lambda (b)
-                           (when (and (buffer-live-p b) (eq (current-buffer) b))
-                             (with-current-buffer b (egfx-retro--focus-canvas))))
-                         buf)))))
+            (egfx-refresh cv)
+            (egfx-retro--focus-canvas t t)))))
     buf))
 
 (defun egfx-retro-demo ()

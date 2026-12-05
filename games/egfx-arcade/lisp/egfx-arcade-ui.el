@@ -34,11 +34,11 @@
 (defvar-local egfx-arcade--return-buf nil)
 
 (defconst egfx-arcade--filters
-  '((all       . "全部精品")
-    (offline   . "本地离线")
-    (webgame   . "WebGL 精品")
-    (favorites . "我的收藏"))
-  "Ordered category filter pills shown in the Arcade `header-line'.")
+  '((all       . "全部")
+    (offline   . "本地")
+    (webgame   . "网页")
+    (favorites . "收藏"))
+  "Ordered category filter tabs shown in the Arcade `header-line'.")
 
 (defun egfx-arcade--ensure-buffer ()
   "Signal `user-error' unless current buffer is a live `egfx-arcade' hub."
@@ -157,35 +157,45 @@
       '(("方向键 / 鼠标" . "游戏操控")
         ("ESC" . "归还焦点给 Emacs"))))))
 
+(defun egfx-arcade--filter-label ()
+  "Return display label for the currently active category filter."
+  (or (cdr (assq egfx-arcade--filter egfx-arcade--filters)) "全部"))
+
 (defun egfx-arcade--redraw ()
-  "Redraw the boutique 16:9 HD cover wall and bottom controls preview bar."
+  "Redraw the product-grade 16:9 cover gallery and bottom inspector bar."
   (when (and egfx-arcade--canvas (egfx-live-p egfx-arcade--canvas))
     (let* ((cv egfx-arcade--canvas)
            (sz (or (egfx-canvas-size cv) '(1200 . 720)))
            (vw (float (max 520 (or (car-safe sz) 1200))))
            (vh (float (max 360 (or (cdr-safe sz) 720))))
-           (top-h 56.0)
-           (bar-h 94.0)
+           (top-h 52.0)
+           (bar-h 104.0)
            (grid-h (max 160.0 (- vh top-h bar-h)))
-           (pad 24.0)
-           (gap 16.0)
-           ;; 5 columns on wide screens (>= 1240pt) fits all 10 boutique games in a clean 5x2 gallery!
-           (cols (cond ((>= vw 1220.0) 5)
-                       ((>= vw 940.0)  4)
+           (pad 28.0)
+           (gap 18.0)
+           (cols (cond ((>= vw 1200.0) 5)
+                       ((>= vw 920.0)  4)
                        ((>= vw 680.0)  3)
                        (t 2)))
            (card-w (/ (- vw (* 2.0 pad) (* (1- cols) gap)) (float cols)))
            (img-pad 6.0)
            (img-w (- card-w (* 2.0 img-pad)))
            (img-h (round (* img-w (/ 9.0 16.0))))
-           (footer-h 62.0)
+           (footer-h 58.0)
            (card-h (+ img-pad img-h footer-h))
            (items egfx-arcade--items)
            (n (length items))
            (sel (if (> n 0) (max 0 (min (1- n) egfx-arcade--selected)) -1))
            (sel-game (and (>= sel 0) (nth sel items)))
            (total-rows (if (> n 0) (ceiling (/ (float n) (float cols))) 0))
-           (content-h (+ 20.0 (* total-rows (+ card-h gap)) 12.0))
+           (rows-h (if (> total-rows 0)
+                       (+ (* total-rows card-h) (* (1- total-rows) gap))
+                     0.0))
+           ;; Center gallery vertically with calm breathing room when all rows fit
+           (top-pad (if (and (> total-rows 0) (<= (+ rows-h 40.0) grid-h))
+                        (max 20.0 (floor (* (- grid-h rows-h) 0.44)))
+                      20.0))
+           (content-h (+ top-pad rows-h 24.0))
            (max-scroll (max 0.0 (- content-h grid-h)))
            (rects nil)
            (cmds nil))
@@ -193,27 +203,33 @@
             egfx-arcade--selected (max 0 sel)
             egfx-arcade--scroll-y (max 0.0 (min max-scroll egfx-arcade--scroll-y)))
       ;; Keep selected card comfortably visible inside scrollable grid viewport
-      (when (>= sel 0)
+      (when (and (>= sel 0) (> max-scroll 0.0))
         (let* ((sel-row (/ sel cols))
-               (rel-top (+ 16.0 (* sel-row (+ card-h gap))))
+               (rel-top (+ top-pad (* sel-row (+ card-h gap))))
                (rel-bot (+ rel-top card-h 16.0)))
           (when (< (- rel-top egfx-arcade--scroll-y) 10.0)
             (setq egfx-arcade--scroll-y (max 0.0 (- rel-top 16.0))))
           (when (> (- rel-bot egfx-arcade--scroll-y) grid-h)
             (setq egfx-arcade--scroll-y (min max-scroll (max 0.0 (- rel-bot grid-h)))))))
-      ;; Deep slate backdrop
-      (push `(clear :color "#090d16") cmds)
-      ;; Top hero strip
-      (push `(rect :x 0 :y 0 :w ,vw :h ,top-h :fill "#0d1322") cmds)
-      (push `(rect :x 0 :y ,(- top-h 1.0) :w ,vw :h 1 :fill "#1e293b") cmds)
-      (push `(text :x ,pad :y 17 :text "EMACS GFX 精品游戏厅"
-                   :color "#f8fafc" :size 16 :weight bold)
+      ;; Deep calm obsidian canvas
+      (push '(clear :color "#0b0f17") cmds)
+      ;; Seamless integrated top header bar
+      (push `(rect :x 0 :y 0 :w ,vw :h ,top-h :fill "#0b0f17") cmds)
+      (push `(rect :x 0 :y ,(- top-h 1.0) :w ,vw :h 1 :fill "#1a2232") cmds)
+      (push `(text :x ,pad :y 16 :text "ARCADE"
+                   :color "#f8fafc" :size 15 :weight bold)
             cmds)
-      (push `(text :x ,(+ pad 216) :y 21
-                   :text ,(format "%d 款精选  ·  方向键选游戏  ·  Enter 立即开玩  ·  K 自定义按键  ·  ? 查看玩法" n)
-                   :color "#94a3b8" :size 11)
+      (push `(text :x ,(+ pad 82.0) :y 18
+                   :text ,(if (string-empty-p egfx-arcade--query)
+                              (format "%s  ·  %d" (egfx-arcade--filter-label) n)
+                            (format "搜索「%s」 ·  %d" egfx-arcade--query n))
+                   :color "#64748b" :size 12)
             cmds)
-      ;; Clipped scrollable 16:9 poster gallery
+      (push `(text :x ,(- vw pad) :y 19
+                   :text "Enter 开始    ? 说明    K 按键    f 收藏"
+                   :color "#526078" :size 11 :align right)
+            cmds)
+      ;; Clipped scrollable 16:9 cover gallery
       (push '(save) cmds)
       (push `(clip :x 0 :y ,top-h :w ,vw :h ,grid-h) cmds)
       (cl-loop for idx from 0 below n
@@ -221,7 +237,7 @@
                (let* ((col (mod idx cols))
                       (row (/ idx cols))
                       (x (+ pad (* col (+ card-w gap))))
-                      (y (- (+ top-h 16.0 (* row (+ card-h gap))) egfx-arcade--scroll-y))
+                      (y (- (+ top-h top-pad (* row (+ card-h gap))) egfx-arcade--scroll-y))
                       (selected (= idx sel))
                       (hovered (= idx egfx-arcade--hover-idx))
                       (accent (or (plist-get g :accent) "#38bdf8"))
@@ -229,8 +245,7 @@
                       (cover (plist-get g :cover))
                       (title-max (max 14 (floor (/ (- card-w 34.0) 8.2))))
                       (title (egfx-arcade--truncate (plist-get g :title) title-max))
-                      (genre (or (plist-get g :genre) "精选游戏"))
-                      (offline (plist-get g :offline))
+                      (genre (or (plist-get g :genre) "游戏"))
                       (inst (plist-get g :installed))
                       (st (egfx-arcade-game-stats (plist-get g :id)))
                       (fav (plist-get st :favorite))
@@ -238,125 +253,131 @@
                       (fy (+ y img-pad img-h)))
                  (push (list idx x y card-w card-h) rects)
                  (when (and (> (+ y card-h) (- top-h 4.0)) (< y (+ top-h grid-h 4.0)))
-                   ;; Card container
-                   (push `(rrect :x ,x :y ,y :w ,card-w :h ,card-h :radius 12
-                                 :fill ,(if selected "#162033" "#111827")
-                                 :stroke ,(cond (selected accent)
-                                                (hovered "#475569")
-                                                (t "#1f2937"))
-                                 :line-width ,(if selected 2.5 1.0))
+                   ;; Card container with quiet elevation and cohesive selection ring
+                   (push `(rrect :x ,x :y ,y :w ,card-w :h ,card-h :radius 10
+                                 :fill ,(cond (selected "#161f30")
+                                              (hovered  "#131b29")
+                                              (t        "#101622"))
+                                 :stroke ,(cond (selected "#cbd5e1")
+                                                (hovered  "#334155")
+                                                (t        "#1b2434"))
+                                 :line-width ,(if selected 1.8 1.0))
                          cmds)
-                   ;; Pure unobstructed 16:9 HD gameplay cover art (or gradient fallback for custom games)
+                   ;; 16:9 cover artwork framed with subtle hairline
                    (if (and (stringp cover) (file-readable-p cover))
-                       (push `(image :x ,(+ x img-pad) :y ,(+ y img-pad)
-                                     :w ,img-w :h ,img-h :radius 8
-                                     :file ,cover)
-                             cmds)
+                       (progn
+                         (push `(image :x ,(+ x img-pad) :y ,(+ y img-pad)
+                                       :w ,img-w :h ,img-h :radius 6
+                                       :file ,cover)
+                               cmds)
+                         (push `(rrect :x ,(+ x img-pad) :y ,(+ y img-pad)
+                                       :w ,img-w :h ,img-h :radius 6
+                                       :stroke "#243044" :line-width 1.0 :opacity 0.55)
+                               cmds))
                      (push `(rrect :x ,(+ x img-pad) :y ,(+ y img-pad)
-                                   :w ,img-w :h ,img-h :radius 8
+                                   :w ,img-w :h ,img-h :radius 6
                                    :fill ,accent2
                                    :gradient (:linear (,(+ x img-pad) ,(+ y img-pad)
                                                        ,(+ x img-pad img-w) ,(+ y img-pad img-h))
                                                       :to ,accent))
                            cmds))
-                   ;; Card footer Row 1: Title + optional favorite star
-                   (push `(text :x ,(+ x 12) :y ,(+ fy 11)
+                   ;; Footer Row 1: Crisp title + optional favorite star
+                   (push `(text :x ,(+ x 12) :y ,(+ fy 10)
                                 :text ,title
-                                :color "#f8fafc" :size 13 :weight bold)
+                                :color ,(if selected "#ffffff" "#e2e8f0")
+                                :size 13 :weight bold)
                          cmds)
                    (when fav
-                     (push `(text :x ,(- (+ x card-w) 24) :y ,(+ fy 10)
-                                  :text "★" :color "#fde047" :size 13 :weight bold)
+                     (push `(text :x ,(- (+ x card-w) 22) :y ,(+ fy 10)
+                                  :text "★" :color "#facc15" :size 12 :weight bold)
                            cmds))
-                   ;; Card footer Row 2: Offline/Web tag · Genre + status
-                   (let* ((kind-lbl (if offline "离线" "WebGL"))
-                          (kind-col (if offline "#34d399" "#38bdf8"))
-                          (status-txt (cond
-                                       ((not inst) "一键下载")
-                                       ((> plays 0) (format "已玩 %d 次" plays))
-                                       (t "即点即玩")))
-                          (status-col (cond
-                                       ((not inst) "#fbbf24")
-                                       ((> plays 0) "#94a3b8")
-                                       (t "#6ee7b7"))))
-                     (push `(text :x ,(+ x 12) :y ,(+ fy 35)
-                                  :text ,kind-lbl
-                                  :color ,kind-col :size 10 :weight bold)
+                   ;; Footer Row 2: Quiet genre + meaningful status only
+                   (let* ((meta-txt (cond
+                                     ((not inst) "待下载")
+                                     ((> plays 0) (format "%d 次" plays))
+                                     (t nil)))
+                          (meta-col (if (not inst) "#f59e0b" "#5c6b82")))
+                     (push `(text :x ,(+ x 12) :y ,(+ fy 33)
+                                  :text ,(egfx-arcade--truncate genre (max 8 (floor (/ (- card-w 76.0) 6.5))))
+                                  :color "#7e8ea8" :size 11)
                            cmds)
-                     (push `(text :x ,(+ x (if offline 42 52)) :y ,(+ fy 35)
-                                  :text ,(egfx-arcade--truncate (format "· %s" genre)
-                                                                (max 8 (floor (/ (- card-w 120.0) 6.5))))
-                                  :color "#94a3b8" :size 10)
-                           cmds)
-                     (push `(text :x ,(- (+ x card-w) 12) :y ,(+ fy 35)
-                                  :text ,status-txt
-                                  :color ,status-col :size 10 :align right)
-                           cmds)))))
+                     (when meta-txt
+                       (push `(text :x ,(- (+ x card-w) 12) :y ,(+ fy 33)
+                                    :text ,meta-txt
+                                    :color ,meta-col :size 10 :align right)
+                             cmds))))))
       (when (= n 0)
-        (push `(text :x ,pad :y ,(+ top-h 48.0)
-                     :text "当前筛选条件下没有游戏。按 `a' 显示全部精品，或按 `/' 清除搜索。"
-                     :color "#94a3b8" :size 14)
+        (push `(text :x ,(/ vw 2.0) :y ,(+ top-h (/ grid-h 2.0) -10.0)
+                     :text "没有匹配的游戏"
+                     :color "#94a3b8" :size 14 :weight bold :align center)
+              cmds)
+        (push `(text :x ,(/ vw 2.0) :y ,(+ top-h (/ grid-h 2.0) 14.0)
+                     :text "按 a 返回全部列表，或按 / 清除搜索"
+                     :color "#64748b" :size 11 :align center)
               cmds))
       (push '(restore) cmds)
-      ;; Persistent Bottom Selected-Game Preview & Controls Bar
+      ;; Refined Bottom Inspector Dock
       (let* ((bar-y (- vh bar-h))
-             (accent (or (and sel-game (plist-get sel-game :accent)) "#38bdf8"))
-             (play-w 138.0)
+             (play-w 122.0)
              (play-h 38.0)
+             (aux-w 98.0)
+             (aux-h 38.0)
+             (btn-gap 10.0)
              (play-x (- vw pad play-w))
-             (play-y (+ bar-y 12.0))
-             (aux-w 138.0)
-             (aux-h 28.0)
-             (aux-x play-x)
-             (aux-y (+ play-y play-h 8.0))
-             (text-max-w (max 240.0 (- play-x pad 28.0)))
-             (text-chars (max 30 (floor (/ text-max-w 7.2)))))
-        (push `(rect :x 0 :y ,bar-y :w ,vw :h ,bar-h :fill "#0d1424") cmds)
-        (push `(rect :x 0 :y ,bar-y :w ,vw :h 1 :fill "#26334d") cmds)
-        (push `(rect :x 0 :y ,bar-y :w 4 :h ,bar-h :fill ,accent) cmds)
+             (play-y (+ bar-y (/ (- bar-h play-h) 2.0)))
+             (aux-x (- play-x btn-gap aux-w))
+             (aux-y play-y)
+             (text-max-w (max 240.0 (- aux-x pad 28.0)))
+             (text-chars (max 30 (floor (/ text-max-w 7.4)))))
+        (push `(rect :x 0 :y ,bar-y :w ,vw :h ,bar-h :fill "#0e1420") cmds)
+        (push `(rect :x 0 :y ,bar-y :w ,vw :h 1 :fill "#1d2738") cmds)
         (if sel-game
             (let* ((st (egfx-arcade-game-stats (plist-get sel-game :id)))
                    (plays (plist-get st :plays))
                    (inst (plist-get sel-game :installed))
                    (prof (plist-get sel-game :key-profile))
-                   (goal (or (plist-get sel-game :goal) (plist-get sel-game :summary) ""))
-                   (ctrl (egfx-arcade--controls-hint sel-game)))
+                   (title (plist-get sel-game :title))
+                   (badge (or (plist-get sel-game :badge) (plist-get sel-game :genre) ""))
+                   (meta (concat badge (if (> plays 0) (format "  ·  %d 次" plays) "")))
+                   (desc (or (plist-get sel-game :summary) (plist-get sel-game :goal) ""))
+                   (ctrl (egfx-arcade--controls-hint sel-game))
+                   (title-w (let ((m (ignore-errors (egfx-measure-text title :size 16 :weight 'bold))))
+                              (if (and m (numberp (plist-get m :width)))
+                                  (float (plist-get m :width))
+                                (* (float (string-width title)) 9.5)))))
               (setq egfx-arcade--play-btn-rect (list play-x play-y play-w play-h)
                     egfx-arcade--aux-btn-rect  (list aux-x aux-y aux-w aux-h))
-              (push `(text :x ,pad :y ,(+ bar-y 13.0)
-                           :text ,(format "%s   ·   %s%s"
-                                          (plist-get sel-game :title)
-                                          (or (plist-get sel-game :badge) "精品游戏")
-                                          (if (> plays 0) (format "   ·   已玩 %d 次" plays) ""))
-                           :color "#f8fafc" :size 14 :weight bold)
+              (push `(text :x ,pad :y ,(+ bar-y 16.0)
+                           :text ,title
+                           :color "#f8fafc" :size 16 :weight bold)
                     cmds)
-              (push `(text :x ,pad :y ,(+ bar-y 39.0)
-                           :text ,(egfx-arcade--truncate (format "玩法：%s" goal) text-chars)
-                           :color "#cbd5e1" :size 11)
+              (push `(text :x ,(+ pad title-w 16.0) :y ,(+ bar-y 19.0)
+                           :text ,meta
+                           :color "#64748b" :size 11)
                     cmds)
-              (push `(text :x ,pad :y ,(+ bar-y 62.0)
-                           :text ,(egfx-arcade--truncate
-                                   (format "按键：%s%s"
-                                           ctrl
-                                           (if prof "   （按 K 可自定义）" ""))
-                                   (+ text-chars 6))
-                           :color "#94a3b8" :size 11)
+              (push `(text :x ,pad :y ,(+ bar-y 45.0)
+                           :text ,(egfx-arcade--truncate desc text-chars)
+                           :color "#cbd5e1" :size 12)
                     cmds)
-              ;; Primary CTA: Play / 1-Click Install
-              (push `(rrect :x ,play-x :y ,play-y :w ,play-w :h ,play-h :radius 9
-                            :fill ,accent :opacity 0.92)
+              (push `(text :x ,pad :y ,(+ bar-y 72.0)
+                           :text ,(egfx-arcade--truncate ctrl (+ text-chars 8))
+                           :color "#64748b" :size 11)
+                    cmds)
+              ;; Secondary Ghost Button: Keys / Guide
+              (push `(rrect :x ,aux-x :y ,aux-y :w ,aux-w :h ,aux-h :radius 8
+                            :fill "#161f30" :stroke "#293548" :line-width 1.0)
+                    cmds)
+              (push `(text :x ,(+ aux-x (/ aux-w 2.0)) :y ,(+ aux-y 12.0)
+                           :text ,(if prof "按键设置" "操作说明")
+                           :color "#cbd5e1" :size 12 :align center)
+                    cmds)
+              ;; Primary High-Contrast Product CTA: Start / Install
+              (push `(rrect :x ,play-x :y ,play-y :w ,play-w :h ,play-h :radius 8
+                            :fill "#f1f5f9")
                     cmds)
               (push `(text :x ,(+ play-x (/ play-w 2.0)) :y ,(+ play-y 11.0)
-                           :text ,(if inst "▶ 立即开玩" "⬇ 一键下载开玩")
-                           :color "#080c17" :size 13 :weight bold :align center)
-                    cmds)
-              ;; Secondary CTA: Customize Keys (for local games) or Controls Guide (for web)
-              (push `(rrect :x ,aux-x :y ,aux-y :w ,aux-w :h ,aux-h :radius 7
-                            :fill "#1e293b" :stroke "#334155" :line-width 1)
-                    cmds)
-              (push `(text :x ,(+ aux-x (/ aux-w 2.0)) :y ,(+ aux-y 7.0)
-                           :text ,(if prof "⚙ 自定义按键 (K)" "? 完整玩法说明")
-                           :color "#e2e8f0" :size 11 :align center)
+                           :text ,(if inst "开始游戏" "安装并开始")
+                           :color "#0b0f17" :size 13 :weight bold :align center)
                     cmds))
           (setq egfx-arcade--play-btn-rect nil
                 egfx-arcade--aux-btn-rect nil)))
@@ -378,34 +399,36 @@ Highlight when ACTIVE is non-nil."
                     (when (window-live-p win)
                       (with-selected-window win (funcall fn))))))
     (propertize label
-                'face (if active '(:weight bold :foreground "#38bdf8") 'default)
+                'face (if active
+                          '(:weight bold :foreground "#f8fafc" :underline t)
+                        '(:foreground "#8b9ab0"))
                 'mouse-face 'highlight
                 'help-echo help
                 'local-map map)))
 
 (defun egfx-arcade--render-header-line ()
-  "Render clickable filter, keybind, and Boss Key bar in `header-line'."
-  (let ((sep (propertize "  │  " 'face 'shadow)))
+  "Render restrained product-grade filter & utility bar in `header-line'."
+  (let ((sep (propertize "   │   " 'face 'shadow)))
     (concat
      "  "
      (mapconcat
       (lambda (pair)
         (let ((sym (car pair))
               (lbl (cdr pair)))
-          (egfx-arcade--hl-btn lbl (format "筛选：%s" lbl)
+          (egfx-arcade--hl-btn lbl (format "查看%s" lbl)
                                (lambda () (egfx-arcade-set-filter sym))
                                (eq egfx-arcade--filter sym))))
       egfx-arcade--filters
-      "   ")
+      "    ")
      sep
      (egfx-arcade--hl-btn
-      (if (string-empty-p egfx-arcade--query) "搜索 (/)" (format "搜索: %s" egfx-arcade--query))
-      "按名称或玩法搜索 (/)" #'egfx-arcade-search (not (string-empty-p egfx-arcade--query)))
-     "   "
-     (egfx-arcade--hl-btn "⚙ 按键设置 (K)" "自定义方向键与功能键 (K)"
+      (if (string-empty-p egfx-arcade--query) "搜索" (format "搜索: %s" egfx-arcade--query))
+      "按名称或类型搜索 (/)" #'egfx-arcade-search (not (string-empty-p egfx-arcade--query)))
+     "    "
+     (egfx-arcade--hl-btn "按键" "按键设置 (K)"
                           #'egfx-arcade--open-keys nil)
-     "   "
-     (egfx-arcade--hl-btn "老板键 (B)" "一键静音并暂停全部运行中的游戏 (B)"
+     "    "
+     (egfx-arcade--hl-btn "隐藏" "静音并隐藏所有游戏 (B)"
                           #'egfx-arcade-boss-key nil))))
 
 (defun egfx-arcade--rect-hit-p (rect x y)
@@ -563,7 +586,7 @@ filters `installed', `game', `retro', and `3d'."
                    (buffer-list))))
       (when target
         (switch-to-buffer target)))
-    (message "老板键已触发：已静音并暂停 %d 个运行中的游戏" paused)
+    (message "已静音并暂停 %d 个游戏" paused)
     paused))
 
 (defun egfx-arcade--handle-gamepad (buf ev)
@@ -643,7 +666,7 @@ filters `installed', `game', `retro', and `3d'."
              :in win
              :backend (if use-mock 'mock 'native-gpu)
              :fallback (if use-mock '(mock) '(ascii))
-             :background "#090d16"
+             :background "#0b0f17"
              :multi-window 'active-only
              :on-click (lambda (ev)
                          (when (buffer-live-p buf)

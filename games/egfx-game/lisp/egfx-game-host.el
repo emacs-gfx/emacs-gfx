@@ -43,6 +43,7 @@
   (elapsed 0.0)
   (ticks 0)
   (fps 0.0)
+  (last-disp-fps -1)
   (fps-frames 0)
   (fps-win-start 0.0)
   (paused nil)
@@ -148,47 +149,74 @@
                                batch
                                (egfx-game-app-camera app))))))
 
-(defun egfx-game--timer-tick (app)
-  "Fixed-timestep accumulator tick driven by timer for APP."
+(defun egfx-game--schedule-next-tick (app &optional work-dt)
+  "Schedule the next 1-shot frame tick for APP without timer pile-up.
+Optional WORK-DT subtracts the tick's execution duration to maintain 60 FPS."
   (let ((buf (egfx-game-app-buffer app)))
     (if (not (and (buffer-live-p buf)
                   (egfx-game-app-canvas app)
                   (egfx-live-p (egfx-game-app-canvas app))))
         (egfx-game--stop-timer app)
-      ;; Auto-idle at 0% CPU when buffer is not visible in any window
-      (when (get-buffer-window buf t)
-        (let* ((now (float-time))
-               (raw-dt (min 0.08 (max 0.0 (- now (egfx-game-app-last-time app)))))
-               (fdt (egfx-game-app-fixed-dt app))
-               (steps 0))
-          (setf (egfx-game-app-last-time app) now)
-          (cl-incf (egfx-game-app-accumulator app) raw-dt)
-          (while (and (>= (egfx-game-app-accumulator app) fdt) (< steps 3))
-            (cl-decf (egfx-game-app-accumulator app) fdt)
-            (setq steps (1+ steps))
-            (let ((scene (egfx-game-current-scene app)))
-              (egfx-game-input-step (egfx-game-app-input app))
-              (unless (egfx-game-app-paused app)
-                (cl-incf (egfx-game-app-ticks app))
-                (cl-incf (egfx-game-app-elapsed app) fdt)
-                (when-let* ((upd (and scene (plist-get scene :on-update))))
-                  (funcall upd app fdt)))))
-          (when (> steps 0)
-            (let ((scene (egfx-game-current-scene app))
-                  (batch (egfx-game-app-batch app)))
-              (egfx-game-batch-begin batch)
-              (when-let* ((drw (and scene (plist-get scene :on-draw))))
-                (funcall drw app batch))
-              (egfx-game-flush-frame (egfx-game-app-canvas app)
-                                     batch
-                                     (egfx-game-app-camera app)))
-            (cl-incf (egfx-game-app-fps-frames app))
-            (let ((wdt (- now (egfx-game-app-fps-win-start app))))
-              (when (>= wdt 0.5)
-                (setf (egfx-game-app-fps app) (/ (float (egfx-game-app-fps-frames app)) wdt)
-                      (egfx-game-app-fps-frames app) 0
-                      (egfx-game-app-fps-win-start app) now)
-                (with-current-buffer buf (force-mode-line-update))))))))))
+      (let ((delay (cond
+                    ((not (get-buffer-window buf t)) 0.15)
+                    ((egfx-game-app-paused app) 0.10)
+                    (t (max 0.004 (- (egfx-game-app-fixed-dt app)
+                                     (or work-dt 0.0)))))))
+        (setf (egfx-game-app-timer app)
+              (run-at-time delay nil #'egfx-game--timer-tick app))))))
+
+(defun egfx-game--timer-tick (app)
+  "Fixed-timestep accumulator tick driven by 1-shot timer for APP."
+  (setf (egfx-game-app-timer app) nil)
+  (let ((buf (egfx-game-app-buffer app))
+        (tick-start (float-time)))
+    (if (not (and (buffer-live-p buf)
+                  (egfx-game-app-canvas app)
+                  (egfx-live-p (egfx-game-app-canvas app))))
+        (egfx-game--stop-timer app)
+      (unwind-protect
+          ;; Auto-idle at 0% CPU when buffer is hidden or paused
+          (when (and (get-buffer-window buf t)
+                     (not (egfx-game-app-paused app)))
+            (let* ((now tick-start)
+                   (raw-dt (min 0.05 (max 0.0 (- now (egfx-game-app-last-time app)))))
+                   (fdt (egfx-game-app-fixed-dt app))
+                   (steps 0))
+              (setf (egfx-game-app-last-time app) now)
+              (cl-incf (egfx-game-app-accumulator app) raw-dt)
+              (while (and (>= (egfx-game-app-accumulator app) fdt) (< steps 2))
+                (cl-decf (egfx-game-app-accumulator app) fdt)
+                (setq steps (1+ steps))
+                (let ((scene (egfx-game-current-scene app)))
+                  (egfx-game-input-step (egfx-game-app-input app))
+                  (when (egfx-game-action-pressed-p (egfx-game-app-input app) 'pause)
+                    (setf (egfx-game-app-paused app) t))
+                  (unless (egfx-game-app-paused app)
+                    (cl-incf (egfx-game-app-ticks app))
+                    (cl-incf (egfx-game-app-elapsed app) fdt)
+                    (when-let* ((upd (and scene (plist-get scene :on-update))))
+                      (funcall upd app fdt)))))
+              (when (and (> steps 0) (not (egfx-game-app-paused app)))
+                (let ((scene (egfx-game-current-scene app))
+                      (batch (egfx-game-app-batch app)))
+                  (egfx-game-batch-begin batch)
+                  (when-let* ((drw (and scene (plist-get scene :on-draw))))
+                    (funcall drw app batch))
+                  (egfx-game-flush-frame (egfx-game-app-canvas app)
+                                         batch
+                                         (egfx-game-app-camera app)))
+                (cl-incf (egfx-game-app-fps-frames app))
+                (let ((wdt (- now (egfx-game-app-fps-win-start app))))
+                  (when (>= wdt 0.5)
+                    (let* ((fps (/ (float (egfx-game-app-fps-frames app)) wdt))
+                           (disp (round fps)))
+                      (setf (egfx-game-app-fps app) fps
+                            (egfx-game-app-fps-frames app) 0
+                            (egfx-game-app-fps-win-start app) now)
+                      (unless (eql disp (egfx-game-app-last-disp-fps app))
+                        (setf (egfx-game-app-last-disp-fps app) disp)
+                        (with-current-buffer buf (force-mode-line-update)))))))))
+        (egfx-game--schedule-next-tick app (- (float-time) tick-start))))))
 
 (defun egfx-game--stop-timer (app)
   "Cancel APP's frame timer cleanly."
@@ -239,8 +267,10 @@ Optional FACE customizes appearance."
                         (with-current-buffer buf
                           (egfx-game--focus-canvas)))))))
 
-(defun egfx-game--focus-canvas ()
-  "Grab OS raw keyboard focus for the active `egfx-game' canvas."
+(defun egfx-game--focus-canvas (&optional quiet retry)
+  "Grab OS raw keyboard focus for the active `egfx-game' canvas.
+When RETRY is non-nil and the immediate grab returns nil (e.g. while a
+modal child-frame is still closing), retry once after 30 ms."
   (when (and egfx-game--app
              (egfx-game-app-canvas egfx-game--app)
              (egfx-live-p (egfx-game-app-canvas egfx-game--app)))
@@ -249,8 +279,23 @@ Optional FACE customizes appearance."
           (setf (egfx-game-app-focused egfx-game--app) t)
           (force-mode-line-update)
           t)
-      (message "点击游戏画面即可开始操控（方向键移动、Space 跳跃、ESC 退回 Emacs）")
+      (when retry
+        (let ((buf (current-buffer)))
+          (run-at-time 0.03 nil
+                       (lambda (b)
+                         (when (and (buffer-live-p b) (eq (current-buffer) b))
+                           (with-current-buffer b
+                             (egfx-game--focus-canvas t nil))))
+                       buf)))
+      (unless quiet
+        (message "点击游戏画面即可切入低延迟操控，按 ESC 返回 Emacs"))
       nil)))
+
+(defun egfx-game--emacs-key-pulse (key-sym &optional duration)
+  "Handle Emacs-side gameplay KEY-SYM by grabbing raw focus and pulsing input."
+  (when (and egfx-game--app (egfx-game-app-p egfx-game--app))
+    (egfx-game--input-pulse-key (egfx-game-app-input egfx-game--app) key-sym (or duration 0.16))
+    (egfx-game--focus-canvas t t)))
 
 (defun egfx-game--toggle-guide ()
   "Toggle the centered controls & gameplay popup for current `egfx-game'."
@@ -273,52 +318,51 @@ Optional FACE customizes appearance."
   (egfx-game-open-hub))
 
 (defun egfx-game--render-header-line ()
-  "Render clean Chinese/bilingual game HUD header-line with instant key hints."
+  "Render restrained product-grade game HUD in `header-line'."
   (if (not (egfx-game-app-p egfx-game--app))
       " egfx-game"
     (let* ((app egfx-game--app)
-           (sep (propertize " │ " 'face 'shadow))
+           (sep (propertize "  │  " 'face 'shadow))
            (fps-str (if (egfx-game-app-paused app)
                         "已暂停"
                       (format "%.0f fps" (egfx-game-app-fps app))))
-           (fx (capitalize (symbol-name (egfx-game-app-postfx app))))
-           (kl (egfx-game-keys-action-label 'game 'left))
-           (kr (egfx-game-keys-action-label 'game 'right))
-           (kj (egfx-game-keys-action-label 'game 'jump))
+           (fx (pcase (egfx-game-app-postfx app)
+                 ('none "关") ('crt "CRT") ('bloom "辉光") ('vignette "暗角") (_ "关")))
            (badge (if (egfx-game-app-focused app)
-                      (propertize (format "● 操控中 · %s%s移动 %s跳 · ESC 菜单" kl kr kj)
-                                  'face '(:weight bold :foreground "#34d399"))
+                      (propertize "● 操控中"
+                                  'face '(:weight medium :foreground "#34d399")
+                                  'help-echo "键盘已接管游戏，按 ESC 返回 Emacs")
                     (egfx-game--hl-btn
-                     (format "○ 按 Enter 或点画面开始 · %s%s移动 %s跳" kl kr kj)
-                     "点击或按 Enter 切入游戏操控"
+                     "○ 点击操控"
+                     "点击画面或按 Enter 切入游戏操控（按 ESC 返回 Emacs）"
                      #'egfx-game--focus-canvas
-                     '(:weight bold :foreground "#fbbf24")))))
+                     '(:weight medium :foreground "#fbbf24")))))
       (concat
-       " "
-       (propertize (egfx-game-app-title app) 'face '(:weight bold :foreground "#34d399"))
-       " "
+       "  "
+       (propertize (egfx-game-app-title app) 'face '(:weight bold :foreground "#f8fafc"))
+       "  "
        (propertize fps-str 'face (if (egfx-game-app-paused app) 'warning 'shadow))
        sep
        badge
        sep
-       (egfx-game--hl-btn "? 玩法与按键" "弹出/关闭玩法与按键说明 (?)" #'egfx-game--toggle-guide
-                          '(:weight bold :foreground "#38bdf8"))
-       "  "
-       (egfx-game--hl-btn "⚙ 改键" "自定义游戏按键 (K)" #'egfx-game--open-keybindings
-                          '(:foreground "#fbbf24"))
-       sep
        (egfx-game--hl-btn (if (egfx-game-app-paused app) "继续" "暂停")
-                          "暂停/继续 (p)" #'egfx-game-toggle-pause
+                          "暂停 / 继续 (p)" #'egfx-game-toggle-pause
                           (if (egfx-game-app-paused app) 'warning 'default))
-       " "
+       "  "
+       (egfx-game--hl-btn "重开" "重新开始当前关卡 (r)" #'egfx-game--restart-current 'default)
+       "  "
        (egfx-game--hl-btn (format "滤镜:%s" fx)
-                          "切换 CRT/Bloom GPU 滤镜 (x)" #'egfx-game-cycle-postfx 'default)
-       " "
-       (egfx-game--hl-btn (if (egfx-game-app-muted app) "静音中" "音效")
-                          "静音切换 (m)" #'egfx-game-toggle-mute
+                          "切换画面滤镜 (x)" #'egfx-game-cycle-postfx 'shadow)
+       "  "
+       (egfx-game--hl-btn (if (egfx-game-app-muted app) "静音" "声音")
+                          "切换静音 (m)" #'egfx-game-toggle-mute
                           (if (egfx-game-app-muted app) 'warning 'default))
+       sep
+       (egfx-game--hl-btn "按键" "按键设置 (K)" #'egfx-game--open-keybindings 'default)
+       "  "
+       (egfx-game--hl-btn "说明" "操作说明 (?)" #'egfx-game--toggle-guide 'default)
        (if (functionp egfx-game-hub-function)
-           (concat " " (egfx-game--hl-btn "大厅" "返回游戏大厅 (b)" #'egfx-game--return-hub 'shadow))
+           (concat "  " (egfx-game--hl-btn "返回" "返回游戏库 (b)" #'egfx-game--return-hub 'shadow))
          "")))))
 
 (defun egfx-game--cleanup-buffer ()
@@ -338,12 +382,13 @@ Optional FACE customizes appearance."
 
 (defvar-keymap egfx-game-mode-map
   :doc "Keymap for `egfx-game-mode' when Emacs holds focus."
-  "RET" (lambda () (interactive) (egfx-game--focus-canvas))
-  "<left>" (lambda () (interactive) (egfx-game--focus-canvas))
-  "<right>" (lambda () (interactive) (egfx-game--focus-canvas))
-  "<up>" (lambda () (interactive) (egfx-game--focus-canvas))
-  "<down>" (lambda () (interactive) (egfx-game--focus-canvas))
-  "SPC" (lambda () (interactive) (egfx-game--focus-canvas))
+  "RET" (lambda () (interactive) (egfx-game--focus-canvas nil t))
+  "<left>" (lambda () (interactive) (egfx-game--emacs-key-pulse 'left 0.18))
+  "<right>" (lambda () (interactive) (egfx-game--emacs-key-pulse 'right 0.18))
+  "<up>" (lambda () (interactive) (egfx-game--emacs-key-pulse 'up 0.16))
+  "<down>" (lambda () (interactive) (egfx-game--emacs-key-pulse 'down 0.16))
+  "SPC" (lambda () (interactive) (egfx-game--emacs-key-pulse 'space 0.16))
+  "z" (lambda () (interactive) (egfx-game--emacs-key-pulse 'z 0.14))
   "?" (lambda () (interactive) (egfx-game--toggle-guide))
   "h" (lambda () (interactive) (egfx-game--toggle-guide))
   "K" (lambda () (interactive) (egfx-game--open-keybindings))
@@ -428,6 +473,8 @@ logical canvas resolution; INITIAL-SCENE is pushed immediately."
                      :pacing 'on-demand
                      :fps fps
                      :background "#0d1322"
+                     :on-key (lambda (ev)
+                               (egfx-game-input-feed-event (egfx-game-app-input app) ev))
                      :on-event (lambda (ev)
                                  (egfx-game-input-feed-event (egfx-game-app-input app) ev)
                                  (pcase (plist-get ev :type)
@@ -452,16 +499,12 @@ logical canvas resolution; INITIAL-SCENE is pushed immediately."
           (egfx-game-push-scene app initial-scene))
         (egfx-game-step-once app 0.0)
         (when (and start-loop (not noninteractive))
-          (setf (egfx-game-app-timer app)
-                (run-at-time 0.016 (/ 1.0 (float (max 15 fps)))
-                             #'egfx-game--timer-tick app))
+          (egfx-game--schedule-next-tick app)
           (if (and (not use-mock) egfx-game-guide-auto-open)
               (egfx-game-guide-show (egfx-game--guide-spec app))
-            (run-at-time 0.06 nil
-                         (lambda (b)
-                           (when (and (buffer-live-p b) (eq (current-buffer) b))
-                             (with-current-buffer b (egfx-game--focus-canvas))))
-                         buf)))
+            (unless use-mock
+              (egfx-refresh cv)
+              (egfx-game--focus-canvas t t))))
         (force-mode-line-update)))
     app))
 

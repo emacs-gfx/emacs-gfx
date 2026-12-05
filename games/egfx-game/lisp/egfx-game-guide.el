@@ -17,8 +17,10 @@
 
 (declare-function egfx-game-keys-customize "egfx-game-keys" (&optional profile title))
 
-(defcustom egfx-game-guide-auto-open t
-  "When non-nil, show the centered controls popup on launching a game."
+(defcustom egfx-game-guide-auto-open nil
+  "When non-nil, show the centered controls popup automatically on game launch.
+Defaults to nil so games launch directly into active play with immediate focus;
+press `?' at any time to open the controls modal."
   :type 'boolean
   :group 'egfx-game)
 
@@ -92,15 +94,15 @@ frames.  Returns the live child-frame or fallback window."
         (let ((win (display-buffer buf)))
           (when (window-live-p win) (select-window win))
           win)
-      (let* ((bg (or bg-color "#0f172a"))
-             (border (or border-color "#38bdf8"))
+      (let* ((bg (or bg-color "#0f1522"))
+             (border (or border-color "#334155"))
              (cw (max 8 (ceiling (* (frame-char-width top) 1.06))))
              (ch (max 15 (ceiling (* (frame-char-height top) 1.24))))
-             (margin-cols 3)
-             (bdr 2)
+             (margin-cols 0)
+             (bdr 1)
              (max-w (max 420 (- (frame-pixel-width top) 72)))
              (max-h (max 240 (- (frame-pixel-height top) 88)))
-             (want-cols (max 56 (min 96 (+ (or cols 68) (* 2 margin-cols)))))
+             (want-cols (max 48 (min 90 (+ (or cols 62) 3))))
              (want-rows (max 10 (min 28 (or rows 15))))
              (inner-w (min (- max-w (* 2 bdr)) (* want-cols cw)))
              (inner-h (min (- max-h (* 2 bdr)) (* want-rows ch)))
@@ -177,9 +179,11 @@ Optional FACE overrides button styling."
                 'local-map map)))
 
 (defun egfx-game--guide-keycap (key &optional color)
-  "Format KEY as a high-contrast keycap badge using optional COLOR."
-  (propertize (format "[%s]" key)
-              'face (list :weight 'bold :foreground (or color "#38bdf8"))))
+  "Format KEY as a refined keycap pill using optional COLOR."
+  (propertize (format " %s " key)
+              'face (list :weight 'semi-bold
+                          :foreground (or color "#f8fafc")
+                          :background "#243146")))
 
 (defun egfx-game--guide-wrap (text max-cols &optional indent)
   "Wrap TEXT cleanly at display width MAX-COLS with optional INDENT prefix."
@@ -251,7 +255,12 @@ Uses 1 column when descriptions are long so lines never truncate."
         (select-window win))
       (when (functionp focus-fn)
         (with-current-buffer owner
-          (funcall focus-fn))))))
+          (funcall focus-fn))
+        (run-at-time 0.03 nil
+                     (lambda (b fn)
+                       (when (and (buffer-live-p b) (eq (current-buffer) b) (functionp fn))
+                         (with-current-buffer b (funcall fn))))
+                     owner focus-fn)))))
 
 (defun egfx-game--guide-open-keys ()
   "Close the guide popup and open the centered keybinding customizer."
@@ -321,40 +330,47 @@ When TOGGLE is non-nil and the same guide is already visible, hide it."
       (when (buffer-live-p owner)
         (with-current-buffer owner
           (add-hook 'kill-buffer-hook #'egfx-game--guide-on-owner-kill nil t)))
-      (let ((rule (propertize (make-string 70 ?─) 'face '(:foreground "#1e293b")))
-            (max-cols 72)
+      (let ((rule (propertize (make-string 62 ?─) 'face '(:foreground "#1e293b")))
+            (in-arcade (and (buffer-live-p owner)
+                            (with-current-buffer owner
+                              (derived-mode-p 'egfx-arcade-mode))))
+            (max-cols 64)
             (line-count 14))
         (with-current-buffer buf
           (let ((inhibit-read-only t))
             (erase-buffer)
             (insert "\n"
-                    (propertize (format "▸ %s" title)
+                    (propertize title
                                 'face '(:weight bold :height 1.18 :foreground "#f8fafc"))
                     "\n" rule "\n")
             (when (and (stringp goal) (not (string-empty-p goal)))
-              (insert (propertize "玩法目标" 'face '(:weight bold :foreground "#fbbf24"))
+              (insert (propertize "简介" 'face '(:weight semi-bold :foreground "#94a3b8"))
                       "\n"
-                      (egfx-game--guide-wrap goal 66 "  ")
+                      (propertize (egfx-game--guide-wrap goal 60 "  ")
+                                  'face '(:foreground "#cbd5e1"))
                       "\n\n"))
             (when controls
-              (insert (propertize "游戏按键" 'face '(:weight bold :foreground "#38bdf8"))
+              (insert (propertize "按键" 'face '(:weight semi-bold :foreground "#94a3b8"))
                       "\n")
-              (egfx-game--guide-render-pairs controls 2 "#38bdf8")
+              (egfx-game--guide-render-pairs controls 2 "#f8fafc")
               (insert "\n"))
             (when (and (stringp gamepad) (not (string-empty-p gamepad)))
-              (insert (propertize "手柄操作" 'face '(:weight bold :foreground "#a78bfa"))
-                      "  " gamepad "\n\n"))
+              (insert (propertize "手柄" 'face '(:weight semi-bold :foreground "#94a3b8"))
+                      "   "
+                      (propertize gamepad 'face '(:foreground "#cbd5e1"))
+                      "\n\n"))
             (when emacs-keys
-              (insert (propertize "快捷控制" 'face '(:weight bold :foreground "#94a3b8"))
+              (insert (propertize "快捷键" 'face '(:weight semi-bold :foreground "#94a3b8"))
                       "\n")
               (let ((line-w 0)
                     (first t))
                 (insert "  ")
                 (dolist (p emacs-keys)
-                  (let* ((tok (concat (egfx-game--guide-keycap (car p) "#cbd5e1")
-                                      " " (cdr p)))
+                  (let* ((tok (concat (egfx-game--guide-keycap (car p) "#e2e8f0")
+                                      " "
+                                      (propertize (cdr p) 'face '(:foreground "#94a3b8"))))
                          (tw (string-width tok)))
-                    (if (and (not first) (> (+ line-w 3 tw) 64))
+                    (if (and (not first) (> (+ line-w 3 tw) 60))
                         (progn
                           (insert "\n  " tok)
                           (setq line-w tw))
@@ -363,37 +379,38 @@ When TOGGLE is non-nil and the same guide is already visible, hide it."
                       (setq line-w (+ line-w (if first 0 3) tw)
                             first nil))))
                 (insert "\n\n")))
-            (insert rule "\n")
+            (insert rule "\n\n")
             (if (functionp focus-fn)
                 (insert (egfx-game--guide-btn
-                         "[▶ 开始 / 回到游戏 (Enter)]" "关闭弹窗并立即进入游戏操控"
+                         "  继续游戏  " "关闭弹窗并进入游戏操控 (Enter)"
                          #'egfx-game--guide-return-to-game
-                         '(:weight bold :foreground "#34d399")))
+                         '(:weight bold :foreground "#0b0f17" :background "#f1f5f9")))
               (insert (egfx-game--guide-btn
-                       "[✓ 知道了 (Enter / ESC)]" "关闭玩法说明弹窗"
+                       "  关闭  " "关闭说明 (Enter / ESC)"
                        #'egfx-game-guide-hide
-                       '(:weight bold :foreground "#34d399"))))
+                       '(:weight bold :foreground "#0b0f17" :background "#f1f5f9"))))
             (when key-prof
               (insert "   "
                       (egfx-game--guide-btn
-                       "[⚙ 自定义按键 (K)]" "打开按键自定义弹窗"
+                       "  按键设置  " "自定义游戏按键 (K)"
                        #'egfx-game--guide-open-keys
-                       '(:weight bold :foreground "#fbbf24"))))
-            (when (functionp egfx-game-hub-function)
+                       '(:foreground "#e2e8f0" :background "#1c2638"))))
+            (when (and (not in-arcade) (functionp egfx-game-hub-function))
               (insert "   "
                       (egfx-game--guide-btn
-                       "[返回大厅 (b)]" "回到游戏大厅"
+                       "  返回游戏库  " "回到游戏库 (b)"
                        #'egfx-game-open-hub
-                       '(:foreground "#38bdf8"))))
-            (insert "   "
-                    (egfx-game--guide-btn
-                     "[关闭 ?]" "关闭说明弹窗"
-                     #'egfx-game-guide-hide
-                     '(:foreground "#94a3b8"))
-                    "\n\n")
+                       '(:foreground "#cbd5e1" :background "#1c2638"))))
+            (when (functionp focus-fn)
+              (insert "   "
+                      (egfx-game--guide-btn
+                       "  关闭  " "关闭说明 (? / q)"
+                       #'egfx-game-guide-hide
+                       '(:foreground "#94a3b8"))))
+            (insert "\n\n")
             (indent-rigidly (point-min) (point-max) 3)
             (goto-char (point-min))
-            (let ((mw 62)
+            (let ((mw 58)
                   (lc 0))
               (save-excursion
                 (goto-char (point-min))
@@ -404,7 +421,7 @@ When TOGGLE is non-nil and the same guide is already visible, hide it."
                     (setq mw (max mw w)
                           lc (1+ lc)))
                   (forward-line 1)))
-              (setq max-cols (min 84 (+ mw 2))
+              (setq max-cols (min 76 (+ mw 2))
                     line-count (max 11 lc))))
           (when (bound-and-true-p display-line-numbers-mode)
             (display-line-numbers-mode -1))
@@ -437,7 +454,7 @@ When TOGGLE is non-nil and the same guide is already visible, hide it."
             (define-key map (kbd "b") #'egfx-game-open-hub)
             (use-local-map map)))
         (let ((res (egfx-game--modal-show 'guide buf parent max-cols line-count
-                                          "#38bdf8" "#0f172a" nil)))
+                                          "#334155" "#0f1522" nil)))
           (when (framep res)
             (setq egfx-game--guide-frame res))))
       buf)))

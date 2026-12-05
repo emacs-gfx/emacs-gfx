@@ -16,16 +16,16 @@
 
 (egfx-game-keys-register
  'game
- :title "原生 2D 游戏"
- :actions '((left     "向左 / 左移"     left)
-            (right    "向右 / 右移"     right)
-            (up       "向上 / 上移"     up)
-            (down     "向下 / 下移"     down)
-            (jump     "跳跃（主按键）"  space)
-            (jump-alt "跳跃（备用按键）" up)
-            (fire     "攻击 / 互动"     z)
-            (dash     "冲刺 / 加速"     lshift)
-            (pause    "暂停 / 继续"     p)))
+ :title "2D 动作"
+ :actions '((left     "向左移动"   left)
+            (right    "向右移动"   right)
+            (up       "向上"       up)
+            (down     "向下"       down)
+            (jump     "跳跃"       space)
+            (jump-alt "跳跃（备选）" up)
+            (fire     "互动 / 攻击" z)
+            (dash     "冲刺"       lshift)
+            (pause    "暂停"       p)))
 
 (defconst egfx-game--hid-codes
   '((a . 4) (b . 5) (c . 6) (d . 7) (e . 8) (f . 9) (g . 10) (h . 11)
@@ -76,6 +76,7 @@
   "Per-game frame-edge input state."
   (bindings (copy-tree egfx-game-default-bindings))
   (hid-down (make-hash-table :test #'eql))
+  (hid-pulse (make-hash-table :test #'eql))
   (gp-down  (make-hash-table :test #'eql))
   (axes     (vector 0.0 0.0 0.0 0.0 0.0 0.0))
   (curr     (make-hash-table :test #'eq))
@@ -89,11 +90,20 @@
 (defun egfx-game-input-reset (inp)
   "Clear all currently held keys, gamepad buttons, and axes in INP."
   (clrhash (egfx-game-input-hid-down inp))
+  (clrhash (egfx-game-input-hid-pulse inp))
   (clrhash (egfx-game-input-gp-down inp))
   (fillarray (egfx-game-input-axes inp) 0.0)
   (clrhash (egfx-game-input-curr inp))
   (clrhash (egfx-game-input-prev inp))
   inp)
+
+(defun egfx-game--input-pulse-key (inp key-sym &optional duration)
+  "Briefly hold physical KEY-SYM in INP for DURATION seconds (default 0.16).
+Provides zero-friction immediate movement when Emacs holds keyboard focus and
+auto-clears as soon as real raw OS key-up arrives or DURATION elapses."
+  (when-let* ((code (cdr (assq key-sym egfx-game--hid-codes))))
+    (puthash code (+ (float-time) (float (or duration 0.16)))
+             (egfx-game-input-hid-pulse inp))))
 
 (defun egfx-game-input-feed-event (inp ev)
   "Feed a native `egfx' / `egfx-wgpu' event plist EV into INP."
@@ -102,9 +112,20 @@
      (let ((code (plist-get ev :code))
            (down (plist-get ev :down)))
        (when (integerp code)
+         (remhash code (egfx-game-input-hid-pulse inp))
          (if down
              (puthash code t (egfx-game-input-hid-down inp))
            (remhash code (egfx-game-input-hid-down inp))))))
+    ('key-down
+     (let ((code (or (plist-get ev :scancode) (plist-get ev :code))))
+       (when (integerp code)
+         (remhash code (egfx-game-input-hid-pulse inp))
+         (puthash code t (egfx-game-input-hid-down inp)))))
+    ('key-up
+     (let ((code (or (plist-get ev :scancode) (plist-get ev :code))))
+       (when (integerp code)
+         (remhash code (egfx-game-input-hid-pulse inp))
+         (remhash code (egfx-game-input-hid-down inp)))))
     ('gamepad-button
      (let ((code (plist-get ev :code))
            (down (plist-get ev :down)))
@@ -112,6 +133,14 @@
          (if down
              (puthash code t (egfx-game-input-gp-down inp))
            (remhash code (egfx-game-input-gp-down inp))))))
+    ('gamepad-button-down
+     (let ((code (plist-get ev :code)))
+       (when (integerp code)
+         (puthash code t (egfx-game-input-gp-down inp)))))
+    ('gamepad-button-up
+     (let ((code (plist-get ev :code)))
+       (when (integerp code)
+         (remhash code (egfx-game-input-gp-down inp)))))
     ('gamepad-axis
      (let ((code (plist-get ev :code))
            (val (float (or (plist-get ev :value) 0.0))))
@@ -125,8 +154,19 @@
   (let ((prev (egfx-game-input-prev inp))
         (curr (egfx-game-input-curr inp))
         (hids (egfx-game-input-hid-down inp))
+        (pulses (egfx-game-input-hid-pulse inp))
         (gps  (egfx-game-input-gp-down inp))
-        (axes (egfx-game-input-axes inp)))
+        (axes (egfx-game-input-axes inp))
+        (now nil))
+    (when (> (hash-table-count pulses) 0)
+      (setq now (float-time))
+      (let ((expired nil))
+        (maphash (lambda (code deadline)
+                   (when (<= deadline now)
+                     (push code expired)))
+                 pulses)
+        (dolist (code expired)
+          (remhash code pulses))))
     (clrhash prev)
     (maphash (lambda (k v) (when v (puthash k t prev))) curr)
     (clrhash curr)
@@ -136,13 +176,15 @@
              (active nil))
         (dolist (k keys)
           (unless active
-            (cond
-             ((assq k egfx-game--hid-codes)
-              (when (gethash (cdr (assq k egfx-game--hid-codes)) hids)
-                (setq active t)))
-             ((assq k egfx-game--gp-buttons)
-              (when (gethash (cdr (assq k egfx-game--gp-buttons)) gps)
-                (setq active t))))))
+            (let ((hc (assq k egfx-game--hid-codes)))
+              (cond
+               (hc
+                (let ((code (cdr hc)))
+                  (when (or (gethash code hids) (gethash code pulses))
+                    (setq active t))))
+               ((assq k egfx-game--gp-buttons)
+                (when (gethash (cdr (assq k egfx-game--gp-buttons)) gps)
+                  (setq active t)))))))
         ;; Analog stick digital fallback for cardinal directions
         (unless active
           (pcase act

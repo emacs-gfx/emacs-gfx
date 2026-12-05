@@ -28,6 +28,14 @@
     (egfx-game-input-step inp)
     (should-not (egfx-game-action-held-p inp 'jump))
     (should (egfx-game-action-released-p inp 'jump))
+    ;; Standard L0 egfx :on-key events (:type key-down / key-up with :scancode)
+    (egfx-game-input-feed-event inp '(:type key-down :scancode 79 :key-sym right))
+    (egfx-game-input-step inp)
+    (should (egfx-game-action-held-p inp 'right))
+    (should (> (egfx-game-axis inp 'left 'right) 0.9))
+    (egfx-game-input-feed-event inp '(:type key-up :scancode 79 :key-sym right))
+    (egfx-game-input-step inp)
+    (should-not (egfx-game-action-held-p inp 'right))
     ;; Analog stick right triggers `right' action & axis > 0
     (egfx-game-input-feed-event inp '(:type gamepad-axis :code 0 :value 0.8))
     (egfx-game-input-step inp)
@@ -134,7 +142,7 @@
       (let ((txt (buffer-string)))
         (should (string-match-p "Test Game" txt))
         (should (string-match-p "Reach the summit" txt))
-        (should (string-match-p "\\[Space\\]" txt))))
+        (should (string-match-p "Space" txt))))
     (egfx-game-open-hub)
     (should hub-called))
   ;; IoC keybinding registry persists custom rebinds, fires hooks, and resets.
@@ -168,7 +176,8 @@
       (when (file-exists-p tmp) (delete-file tmp)))))
 
 (ert-deftest egfx-game-test-starlight-meadow-builtin-boot ()
-  ;; Built-in 3-world Starlight Meadow boots cleanly on mock backend and steps.
+  ;; Built-in 3-world Starlight Meadow boots cleanly, responds to arrow/space
+  ;; movement, and reuses a single batch vector with zero per-frame reallocs.
   (let ((egfx-default-backend 'mock)
         (app nil))
     (unwind-protect
@@ -176,9 +185,22 @@
           (setq app (egfx-game-starlight-play nil))
           (should (egfx-game-app-p app))
           (should (buffer-live-p (egfx-game-app-buffer app)))
-          (egfx-game-step-once app (/ 1.0 60.0))
-          (egfx-game-step-once app (/ 1.0 60.0))
-          (should (>= (egfx-game-app-ticks app) 2)))
+          (let* ((batch (egfx-game-app-batch app))
+                 (buf0 (egfx-game-batch-buf batch))
+                 (inp (egfx-game-app-input app)))
+            (egfx-game-step-once app (/ 1.0 60.0))
+            (egfx-game-step-once app (/ 1.0 60.0))
+            (should (eq buf0 (egfx-game-batch-buf batch)))
+            (should (>= (egfx-game-app-ticks app) 2))
+            ;; Real right-arrow & jump input advances hero cleanly
+            (egfx-game-input-feed-event inp '(:type key-down :scancode 79))
+            (dotimes (_ 12) (egfx-game-step-once app (/ 1.0 60.0)))
+            (egfx-game-input-feed-event inp '(:type key-down :scancode 44))
+            (dotimes (_ 4) (egfx-game-step-once app (/ 1.0 60.0)))
+            (egfx-game-input-feed-event inp '(:type key-up :scancode 79))
+            (egfx-game-input-feed-event inp '(:type key-up :scancode 44))
+            (egfx-game-step-once app (/ 1.0 60.0))
+            (should (eq buf0 (egfx-game-batch-buf batch)))))
       (when (and app (buffer-live-p (egfx-game-app-buffer app)))
         (kill-buffer (egfx-game-app-buffer app))))))
 

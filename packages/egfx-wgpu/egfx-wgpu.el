@@ -64,7 +64,7 @@
 ;; Return a plist describing the active `wgpu' GPU adapter, or nil if unavailable.
 ;;;###autoload (autoload 'egfx-wgpu-adapter-info "egfx-wgpu" nil nil)
 ;;
-;; Function: egfx-wgpu-canvas (&key (in 'point) (columns 80) (rows 28) (width nil) (height nil) (margins '(0 0 0 0)) (x 0) (y 0) (background "#06080f") (corner-radius 0) (opacity 1.0) (transparent nil) (z-index 0) (pacing 'vsync) (fps nil) (preset nil) (shader nil) (key-mode 'emacs) (occlusion nil) (multi-window 'active-only) (on-event nil) (backend nil))
+;; Function: egfx-wgpu-canvas (&key (in 'point) (columns 80) (rows 28) (width nil) (height nil) (margins '(0 0 0 0)) (x 0) (y 0) (background "#06080f") (corner-radius 0) (opacity 1.0) (transparent nil) (z-index 0) (pacing 'vsync) (fps nil) (preset nil) (shader nil) (key-mode 'emacs) (occlusion nil) (multi-window 'active-only) (on-key nil) (on-event nil) (backend nil))
 ;; Create and mount a zero-copy `egfx-canvas' driven directly by Rust `wgpu'.
 ;;;###autoload (autoload 'egfx-wgpu-canvas "egfx-wgpu" nil nil)
 ;;
@@ -104,7 +104,7 @@
 ;; Free GPU texture TEX-ID allocated on CANVAS.
 ;;;###autoload (autoload 'egfx-wgpu-destroy-texture "egfx-wgpu" nil nil)
 ;;
-;; Function: egfx-wgpu-sprite-frame (canvas frame-vector)
+;; Function: egfx-wgpu-sprite-frame (canvas frame-vector &optional sprite-count)
 ;; Submit a hardware-instanced 2D sprite batch FRAME-VECTOR to CANVAS.
 ;;;###autoload (autoload 'egfx-wgpu-sprite-frame "egfx-wgpu" nil nil)
 ;;

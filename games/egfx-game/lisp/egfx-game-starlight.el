@@ -530,7 +530,7 @@ Optional START-LOOP overrides loop startup (defaults to t)."
      :virtual-h 180
      :fps 60
      :start-loop loop-p
-     :goal "穿越 3 个主题世界（阳光草甸 → 暮色峡谷 → 星光雪峰）：收集金币宝石、踩踏怪物、借弹簧跳上高台并躲避尖刺，抵达终点红旗通关！"
+     :goal "三座主题世界（阳光草甸、暮色峡谷、星光雪峰）的横版像素跳跃：收集金币与宝石、借弹簧跨越地形、抵达终点红旗过关。"
      :on-restart (lambda (app)
                    (let ((st (egfx-game-app-user-data app)))
                      (egfx-game-starlight--load-world app (egfx-game-starlight--state-level st) t)))

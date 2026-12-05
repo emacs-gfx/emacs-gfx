@@ -22,19 +22,19 @@
 
 (egfx-game-keys-register
  'retro
- :title "复古主机（Retro / GBA）"
- :actions '((up     "向上 / 上移"        up)
-            (down   "向下 / 下移"        down)
-            (left   "向左 / 左移"        left)
-            (right  "向右 / 右移"        right)
+ :title "复古主机"
+ :actions '((up     "向上"       up)
+            (down   "向下"       down)
+            (left   "向左"       left)
+            (right  "向右"       right)
             (b      "B 键（跳跃 / 取消）" z)
             (a      "A 键（确认 / 动作）" x)
             (x      "X 键（副动作）"     c)
             (y      "Y 键（副动作）"     v)
             (l      "L 肩键（暂存 / 左）" q)
             (r      "R 肩键（暂存 / 右）" e)
-            (start  "Start（开始 / 暂停）" return)
-            (select "Select（选择）"     tab)))
+            (start  "开始 / 暂停"        return)
+            (select "选择"               tab)))
 
 (defgroup egfx-retro nil
   "Hardware-accelerated Libretro retro game console inside Emacs."
@@ -176,15 +176,25 @@
              (string-match-p (regexp-quote (downcase (or (plist-get g :title) ""))) ttl)))
        egfx-retro-game-catalog))))
 
-(defun egfx-retro--focus-canvas ()
-  "Grab OS raw keyboard focus for the active `egfx-retro' canvas."
+(defun egfx-retro--focus-canvas (&optional quiet retry)
+  "Grab OS raw keyboard focus for the active `egfx-retro' canvas.
+When RETRY is non-nil and the immediate grab fails, retry once after 30 ms."
   (when (and egfx-retro--canvas (egfx-live-p egfx-retro--canvas))
     (if (egfx-grab-focus egfx-retro--canvas)
         (progn
           (setq egfx-retro--game-focused t)
           (egfx-retro--refresh-hud)
           t)
-      (message "点击游戏画面即可开始操控（方向键移动，Z/X 动作，Enter 开始，ESC 退回 Emacs）")
+      (when retry
+        (let ((buf (current-buffer)))
+          (run-at-time 0.03 nil
+                       (lambda (b)
+                         (when (and (buffer-live-p b) (eq (current-buffer) b))
+                           (with-current-buffer b
+                             (egfx-retro--focus-canvas t nil))))
+                       buf)))
+      (unless quiet
+        (message "点击游戏画面即可切入低延迟操控，按 ESC 返回 Emacs"))
       nil)))
 
 (defun egfx-retro--guide-spec ()
@@ -231,62 +241,58 @@
   (egfx-game-open-hub))
 
 (defun egfx-retro--render-header-line ()
-  "Build clean Chinese/bilingual `header-line' HUD with live key hints."
-  (let* ((sep (propertize " │ " 'face 'shadow))
+  "Render restrained product-grade HUD in `header-line'."
+  (let* ((sep (propertize "  │  " 'face 'shadow))
          (fps-str (if egfx-retro--paused
                       "已暂停"
                     (format "%.0f fps" egfx-retro--fps)))
-         (ka (egfx-game-keys-action-label 'retro 'a))
-         (kb (egfx-game-keys-action-label 'retro 'b))
-         (ks (egfx-game-keys-action-label 'retro 'start))
          (focus-badge
           (if egfx-retro--game-focused
-              (propertize (format "● 操控中 · ↑↓←→移动 %s/%s动作 %s开始 · ESC菜单" kb ka ks)
-                          'face '(:weight bold :foreground "#34d399"))
+              (propertize "● 操控中"
+                          'face '(:weight medium :foreground "#34d399")
+                          'help-echo "键盘已接管游戏，按 ESC 返回 Emacs")
             (egfx-retro--hl-button
-             (format "○ 按 Enter 或点画面开玩 · ↑↓←→移动 %s/%s动作" kb ka)
-             "点击或按 Enter 切入游戏操控"
-             #'egfx-retro--focus-canvas
-             '(:weight bold :foreground "#fbbf24")))))
+             "○ 点击操控"
+             "点击画面或按 Enter 切入游戏操控（按 ESC 返回 Emacs）"
+             (lambda () (egfx-retro--focus-canvas nil t))
+             '(:weight medium :foreground "#fbbf24")))))
     (concat
-     " "
-     (egfx-retro--hl-button "≡" "打开模拟器高级菜单 (M)" #'egfx-retro-menu 'bold)
-     " "
-     (propertize (or egfx-retro--title "egfx-retro") 'face 'bold)
-     " "
+     "  "
+     (egfx-retro--hl-button "≡" "高级菜单 (M)" #'egfx-retro-menu 'shadow)
+     "  "
+     (propertize (or egfx-retro--title "egfx-retro") 'face '(:weight bold :foreground "#f8fafc"))
+     "  "
      (propertize fps-str 'face (if egfx-retro--paused 'warning 'shadow))
      sep
      focus-badge
      sep
-     (egfx-retro--hl-button "? 玩法与按键" "显示/隐藏玩法与按键说明 (?)" #'egfx-retro--toggle-guide
-                            '(:weight bold :foreground "#38bdf8"))
-     "  "
-     (egfx-retro--hl-button "⚙ 改键" "自定义游戏按键 (K)" #'egfx-retro--open-keybindings
-                            '(:foreground "#fbbf24"))
-     sep
      (egfx-retro--hl-button
       (if egfx-retro--paused "继续" "暂停")
-      "暂停/继续 (p)" #'egfx-retro-pause
+      "暂停 / 继续 (p)" #'egfx-retro-pause
       (if egfx-retro--paused 'warning 'default))
-     " "
+     "  "
      (egfx-retro--hl-button "重开" "重新开始 (r)" #'egfx-retro-reset 'default)
-     " "
+     "  "
      (egfx-retro--hl-button
       (format "存%d" egfx-retro--slot)
       "快速存档 (s)" #'egfx-retro-save-state 'default)
-     " "
+     "  "
      (egfx-retro--hl-button
       (format "读%d" egfx-retro--slot)
       "快速读档 (l)" #'egfx-retro-load-state 'default)
-     " "
+     "  "
      (egfx-retro--hl-button "倒带" "时光倒带 (u)" #'egfx-retro-rewind 'default)
-     " "
+     "  "
      (egfx-retro--hl-button
-      (if egfx-retro--muted "静音中" "音效")
-      "静音切换 (m)" #'egfx-retro-toggle-mute
+      (if egfx-retro--muted "静音" "声音")
+      "切换静音 (m)" #'egfx-retro-toggle-mute
       (if egfx-retro--muted 'warning 'default))
+     sep
+     (egfx-retro--hl-button "按键" "按键设置 (K)" #'egfx-retro--open-keybindings 'default)
+     "  "
+     (egfx-retro--hl-button "说明" "操作说明 (?)" #'egfx-retro--toggle-guide 'default)
      (if (functionp egfx-game-hub-function)
-         (concat " " (egfx-retro--hl-button "大厅" "返回游戏大厅 (b)" #'egfx-retro--return-hub 'shadow))
+         (concat "  " (egfx-retro--hl-button "返回" "返回游戏库 (b)" #'egfx-retro--return-hub 'shadow))
        ""))))
 
 (defun egfx-retro--refresh-hud (&optional buffer)

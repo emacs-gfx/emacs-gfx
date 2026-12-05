@@ -40,9 +40,9 @@
      :filename "Celeste-Classic.gba"
      :url "https://github.com/JeffRuLz/Celeste-Classic-GBA/releases/download/v1.2/Celeste.Classic.v1.2.Homebrew.gba"
      :license "Open-source homebrew"
-     :summary "经典像素攀岩神作 GBA 原生 60 FPS 移植版，支持即时存档与时光倒带"
+     :summary "PICO-8 原版像素攀岩动作，精准跳跃与空中冲刺攀登塞莱斯特山"
      :goal "操控 Madeline 攀登塞莱斯特山，用跳跃与八方向冲刺跨越机关、收集草莓到达山顶。"
-     :controls-note "方向键移动 · Z 跳跃 · X 冲刺 · Enter 开始")
+     :controls-note "↑↓←→ 移动   Z 跳跃   X 冲刺   Enter 开始")
     (:id "apotris-gba"
      :title "Apotris"
      :core "mgba"
@@ -50,9 +50,9 @@
      :zip-member "Apotris.gba"
      :url "https://apotrisstorage.blob.core.windows.net/binaries/Apotris-v4.2.0GBA.zip"
      :license "Freeware / Open-source GBA Homebrew"
-     :summary "口碑极佳的现代极简方块消除神作，含 12 种模式、暂存、T-Spin 与完整原声"
-     :goal "左右移动与旋转下落方块拼满整行消除，支持暂存、幽灵落点预览与 40 行竞速等 12 种模式。"
-     :controls-note "←/→ 移动 · ↑ 硬降 · ↓ 软降 · Z/X 旋转 · Q/E 暂存 · Enter 确认"))
+     :summary "面向手柄与键盘优化的现代俄罗斯方块，支持暂存、幽灵落点与多种模式"
+     :goal "左右移动与旋转下落方块拼满整行消除，支持暂存、落点预览与 40 行竞速等 12 种模式。"
+     :controls-note "← → 移动   ↑ 硬降   ↓ 软降   Z / X 旋转   Q / E 暂存   Enter 确认"))
   "Curated boutique catalog of high-aesthetic free/open-source retro games."
   :type '(repeat plist)
   :group 'egfx-retro)

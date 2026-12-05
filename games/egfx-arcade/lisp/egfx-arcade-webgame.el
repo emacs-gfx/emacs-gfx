@@ -45,77 +45,77 @@ Each subdirectory containing an `index.html' is discovered automatically."
   '((:id "slowroads"
      :title "Slow Roads"
      :engine webgl
-     :genre "3D 禅意驾驶"
+     :genre "公路驾驶"
      :url "https://slowroads.io/"
-     :summary "极致氛围感的 3D 无尽风景公路驾驶，Steam 级独立审美"
-     :goal "点击 begin 后沿着程序生成的山谷、海岸与暮色公路自由巡航，也可随时切换天气、时段与载具。"
-     :controls (("↑ / ↓" . "油门加速 / 刹车倒车")
-                ("← / →" . "左右转向")
+     :summary "程序生成的无尽山谷与海岸公路驾驶，可自由切换天气、时段与载具"
+     :goal "点击 begin 后沿山谷、海岸与暮色公路自由巡航，可随时切换天气、时段与载具。"
+     :controls (("↑ / ↓" . "油门 / 刹车")
+                ("← / →" . "转向")
                 ("Space" . "手刹漂移")
-                ("C" . "切换驾驶视角")
-                ("R" . "重置回到公路")
-                ("ESC" . "归还焦点给 Emacs")))
+                ("C" . "切换视角")
+                ("R" . "回到公路")
+                ("ESC" . "返回 Emacs")))
     (:id "townscaper"
      :title "Townscaper"
      :engine webgl
-     :genre "治愈海岛建造"
+     :genre "海岛建造"
      :url "https://oskarstalberg.com/Townscaper/"
-     :summary "Oskar Stålberg 经典治愈系海岛小镇建造，随手点出童话水城"
-     :goal "在平静海面上随心点击建造彩色欧式小屋、拱桥、灯塔与庭院，算法自动生成绝美建筑细节。"
-     :controls (("鼠标左键" . "在海面或屋顶建造房屋")
-                ("鼠标右键" . "拆除当前方块")
-                ("拖拽画面" . "自由旋转俯瞰视角")
+     :summary "在海面上点击砌筑彩色小镇，算法自动衔接屋檐、拱桥与灯塔"
+     :goal "在平静海面上点击建造欧式小屋、拱桥、灯塔与庭院，建筑细节自动生长衔接。"
+     :controls (("左键" . "建造方块")
+                ("右键" . "拆除方块")
+                ("拖拽" . "旋转视角")
                 ("滚轮" . "缩放镜头")
-                ("左侧色盘" . "切换建筑配色")
-                ("ESC" . "归还焦点给 Emacs")))
+                ("色盘" . "切换配色")
+                ("ESC" . "返回 Emacs")))
     (:id "shapez"
      :title "shapez"
      :engine html5
-     :genre "极简工厂自动化"
+     :genre "工厂解谜"
      :url "https://shapez.io/"
-     :summary "Steam 好评如潮的极简几何工厂自动化解谜（右上角可切中文）"
-     :goal "开采几何图形、搭建传送带与切割/旋转/染色流水线，持续向中央枢纽输送目标图形升级。"
-     :controls (("方向键 / 鼠标拖拽" . "平移工厂画布")
-                ("滚轮" . "自由缩放地图")
-                ("鼠标左键 / 右键" . "放置建筑 / 拆除建筑")
-                ("R" . "顺时针旋转建筑方向")
-                ("1 - 9" . "快速切换传送带与机器")
-                ("ESC" . "归还焦点给 Emacs")))
+     :summary "几何图形开采与流水线自动化解谜，搭建传送带与加工机器"
+     :goal "开采几何图形、搭建传送带与切割、旋转、染色流水线，持续向中央枢纽交付目标图形。"
+     :controls (("方向键 / 拖拽" . "平移画布")
+                ("滚轮" . "缩放地图")
+                ("左键 / 右键" . "放置 / 拆除")
+                ("R" . "旋转方向")
+                ("1 - 9" . "切换机器")
+                ("ESC" . "返回 Emacs")))
     (:id "tetrio"
      :title "TETR.IO"
      :engine webgl
-     :genre "现代方块竞技"
+     :genre "方块竞技"
      :url "https://tetr.io/"
-     :summary "极简暗黑美学的顶级现代俄罗斯方块，零广告、支持单人 40 行与禅模式"
-     :goal "点击 JOIN 匿名进入（无需注册），选择 SOLO 单人模式体验 40 LINES 竞速、BLITZ 或 ZEN 无限消除。"
-     :controls (("← / →" . "左右移动方块")
-                ("↓" . "软降加速")
-                ("Space" . "硬降瞬间落底")
+     :summary "低延迟现代方块竞技，支持单人 40 行竞速、限时与禅模式"
+     :goal "点击 JOIN 匿名进入，在 SOLO 单人模式中选择 40 LINES 竞速、BLITZ 或 ZEN 无限模式。"
+     :controls (("← / →" . "左右移动")
+                ("↓" . "软降")
+                ("Space" . "硬降")
                 ("↑ / X" . "顺时针旋转")
                 ("Z" . "逆时针旋转")
-                ("C / Shift" . "暂存方块（Hold）")))
+                ("C / Shift" . "暂存方块")))
     (:id "lichess"
      :title "Lichess"
      :engine html5
      :genre "国际象棋"
      :url "https://lichess.org/"
-     :summary "全球口碑最佳的零广告开源国际象棋，支持 1 秒匹配或挑战 Stockfish AI"
-     :goal "点击右侧 Play against computer 立即人机对弈，或选时间制与全球棋手无广告快棋对战。"
-     :controls (("鼠标左键拖拽/点击" . "选中棋子并落子")
-                ("鼠标右键拖拽" . "在棋盘画战术箭头")
-                ("方向键 ← / →" . "复盘前进/回退着法")
-                ("ESC" . "归还焦点给 Emacs")))
+     :summary "无广告开源国际象棋平台，支持人机对弈、复盘与在线快棋"
+     :goal "选择 Play against computer 与 Stockfish 对弈，或在线匹配快棋与复盘分析。"
+     :controls (("左键" . "选子与落子")
+                ("右键拖拽" . "绘制箭头")
+                ("← / →" . "回退 / 前进着法")
+                ("ESC" . "返回 Emacs")))
     (:id "2048"
      :title "2048"
      :engine html5
-     :genre "数字滑块解谜"
+     :genre "数字滑块"
      :url "https://play2048.co/"
-     :summary "Gabriele Cirulli 原版极简数字滑块，温润配色、丝滑动画、方向键即玩"
-     :goal "用方向键滑动全部数字方块，相同数字相撞合并翻倍，挑战合成 2048 乃至更高分数。"
-     :controls (("↑ / ↓ / ← / →" . "向四个方向滑动合并数字")
-                ("点击 New Game" . "重新开局")
-                ("ESC" . "归还焦点给 Emacs"))))
-  "Curated boutique catalog of high-aesthetic ad-free WebGL/HTML5 games."
+     :summary "经典 4×4 数字滑块合并解谜，方向键滑动合成更高数值"
+     :goal "用方向键滑动数字方块，相同数值相撞合并翻倍，合成 2048 并刷新高分。"
+     :controls (("↑ ↓ ← →" . "滑动合并数字")
+                ("New Game" . "重新开局")
+                ("ESC" . "返回 Emacs"))))
+  "Curated catalog of ad-free WebGL and HTML5 games."
   :type '(repeat plist)
   :group 'egfx-arcade)
 
@@ -206,31 +206,29 @@ Each subdirectory containing an `index.html' is discovered automatically."
   (add-hook 'egfx-audio-mute-hook #'egfx-arcade--wg-mute-all))
 
 (defun egfx-arcade--wg-header-line ()
-  "Render clean Chinese game HUD header-line for WebGL/HTML5 viewport."
+  "Render restrained product-grade HUD in `header-line' for webgame viewport."
   (let ((title (or egfx-arcade--wg-title "WebGame"))
-        (eng (if egfx-arcade--wg-engine (upcase (symbol-name egfx-arcade--wg-engine)) "WEB"))
-        (mute-lbl (if egfx-arcade--wg-muted "静音中" "音效")))
+        (sep (propertize "  │  " 'face 'shadow))
+        (mute-lbl (if egfx-arcade--wg-muted "静音" "声音")))
     (concat
-     " "
-     (propertize title 'face '(:weight bold :foreground "#38bdf8"))
-     (propertize (format " [%s]" eng) 'face 'shadow)
-     (propertize " │ " 'face 'shadow)
-     (egfx-arcade--wg-hl-btn "? 玩法与按键" #'egfx-arcade--wg-toggle-guide "弹出/关闭玩法与按键说明 (?)")
      "  "
-     (egfx-arcade--wg-hl-btn "▶ 聚焦操控" (lambda () (ignore-errors (egfx-browser-focus-web)))
-                             "把键盘/鼠标焦点交给游戏 (ESC 退回 Emacs)")
-     (propertize " │ " 'face 'shadow)
-     (egfx-arcade--wg-hl-btn mute-lbl (lambda () (egfx-arcade--wg-sync-mute (not egfx-arcade--wg-muted)))
-                             "静音切换 (C-c g m)")
-     " "
+     (propertize title 'face '(:weight bold :foreground "#f8fafc"))
+     sep
+     (egfx-arcade--wg-hl-btn "聚焦" (lambda () (ignore-errors (egfx-browser-focus-web)))
+                             "切入网页操控，按 ESC 返回 Emacs (C-c g f)")
+     "  "
      (egfx-arcade--wg-hl-btn "刷新" (lambda () (ignore-errors (egfx-browser-reload t)))
-                             "重新加载游戏 (C-c g r)")
-     " "
-     (egfx-arcade--wg-hl-btn "大厅" #'egfx-game-open-hub "返回游戏大厅 (b)")
-     " "
+                             "重新加载 (C-c g r)")
+     "  "
+     (egfx-arcade--wg-hl-btn mute-lbl (lambda () (egfx-arcade--wg-sync-mute (not egfx-arcade--wg-muted)))
+                             "切换静音 (C-c g m)")
+     sep
+     (egfx-arcade--wg-hl-btn "说明" #'egfx-arcade--wg-toggle-guide "操作说明 (?)")
+     "  "
+     (egfx-arcade--wg-hl-btn "返回" #'egfx-game-open-hub "返回游戏库 (b)")
+     "  "
      (egfx-arcade--wg-hl-btn "关闭" (lambda () (ignore-errors (egfx-browser-close)))
-                             "关闭游戏 (C-c g q)")
-     (propertize " │ ESC 退回 Emacs" 'face 'shadow))))
+                             "关闭游戏 (C-c g q)"))))
 
 (defun egfx-arcade--wg-cleanup ()
   "Release localhost static HTTP server when a local webgame buffer is killed."

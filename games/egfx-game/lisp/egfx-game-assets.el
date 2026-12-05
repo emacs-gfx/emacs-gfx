@@ -15,8 +15,30 @@
 (declare-function egfx-wgpu-load-texture "egfx-wgpu" (canvas path &optional filter))
 
 (cl-defstruct (egfx-game-atlas (:constructor egfx-game-atlas--create))
-  "GPU-resident sprite atlas metadata."
-  tex-id width height tile-w tile-h cols rows margin spacing path)
+  "GPU-resident sprite atlas metadata with precomputed UV lookup table."
+  tex-id width height tile-w tile-h cols rows margin spacing path uv-table)
+
+(defun egfx-game--build-uv-table (w h tile-w tile-h cols rows margin spacing)
+  "Precompute flat float vector of `(u0 v0 u1 v1)' per tile for zero-alloc draw."
+  (let* ((total (* cols rows))
+         (tbl (make-vector (* total 4) 0.0))
+         (aw (float (max 1 w)))
+         (ah (float (max 1 h)))
+         (tw (float tile-w))
+         (th (float tile-h))
+         (eps-u (/ 0.02 aw))
+         (eps-v (/ 0.02 ah)))
+    (dotimes (idx total)
+      (let* ((col (mod idx cols))
+             (row (/ idx cols))
+             (x0 (+ margin (* col (+ tw spacing))))
+             (y0 (+ margin (* row (+ th spacing))))
+             (base (* idx 4)))
+        (aset tbl base       (+ (/ x0 aw) eps-u))
+        (aset tbl (+ base 1) (+ (/ y0 ah) eps-v))
+        (aset tbl (+ base 2) (- (/ (+ x0 tw) aw) eps-u))
+        (aset tbl (+ base 3) (- (/ (+ y0 th) ah) eps-v))))
+    tbl))
 
 (defun egfx-game-atlas-load (canvas png-path tile-w tile-h &optional filter margin spacing)
   "Load PNG-PATH onto CANVAS GPU as a TILE-W x TILE-H grid atlas.
@@ -40,7 +62,8 @@ default to 0."
      :rows rows
      :margin m
      :spacing sp
-     :path (expand-file-name png-path))))
+     :path (expand-file-name png-path)
+     :uv-table (egfx-game--build-uv-table w h tile-w tile-h cols rows m sp))))
 
 (defun egfx-game-atlas-uv (atlas index &optional flip-x flip-y)
   "Return normalized UV list `(u0 v0 u1 v1)' for 0-based tile INDEX in ATLAS.
