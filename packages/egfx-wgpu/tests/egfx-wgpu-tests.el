@@ -33,7 +33,25 @@
             (should (egfx-wgpu-set-params cv :p0 0.25 :p1 0.75 :speed 1.5 :paused t))
             (should-error (egfx-wgpu-set-params cv :speed 20.0) :type 'user-error)
             (should (egfx-wgpu-reset-camera cv))
-            (should (listp (egfx-wgpu-stats cv))))
+            (should (listp (egfx-wgpu-stats cv)))
+            ;; 2.0 Texture, Sprite Batch, 3D Mesh, and Post-FX APIs
+            (let ((tex (egfx-wgpu-upload-texture cv "\xff\xff\xff\xff" 1 1 'nearest)))
+              (should (= (plist-get tex :id) 1))
+              (should (= (egfx-wgpu-sprite-frame
+                          cv [0.0 0.0 0.0 0.0 0.0 1.0 320.0 180.0
+                              1.0 10.0 20.0 16.0 16.0 0.0 0.0 1.0 1.0 1.0 1.0 1.0 1.0 0.0])
+                         1))
+              (should (egfx-wgpu-destroy-texture cv tex)))
+            (should (= (egfx-wgpu-set-mesh
+                        cv [0.0 0.0 0.0 0.0 0.0 1.0 1.0 0.0 0.0
+                            1.0 0.0 0.0 0.0 0.0 1.0 0.0 1.0 0.0
+                            0.0 1.0 0.0 0.0 0.0 1.0 0.0 0.0 1.0]
+                        [0 1 2])
+                       1))
+            (should (egfx-wgpu-set-postfx cv 'crt 0.7))
+            (should (egfx-wgpu-set-postfx cv 'bloom 0.5))
+            (should (egfx-wgpu-set-postfx cv 'none))
+            (should-error (egfx-wgpu-set-postfx cv 'invalid-fx) :type 'user-error))
         (egfx-close cv)))
     (should-error (egfx-wgpu-canvas :in 'detached :preset 'nonexistent)
                   :type 'user-error)))
@@ -53,6 +71,7 @@
             (should (eq (egfx-wgpu-pause) nil))
             (should (eq (egfx-wgpu-cycle-preset) 'nebula))
             (should (eq (egfx-wgpu-cycle-preset) 'terrain))
+            (should (eq (egfx-wgpu-cycle-preset) 'mesh3d))
             (should (eq (egfx-wgpu-cycle-preset) 'crystal))
             (setq ed-buf (egfx-wgpu-live-shader))
             (should (buffer-live-p ed-buf))))

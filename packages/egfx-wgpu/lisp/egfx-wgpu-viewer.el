@@ -105,6 +105,7 @@
   "1" (lambda () (interactive) (egfx-wgpu--switch-preset 'crystal))
   "2" (lambda () (interactive) (egfx-wgpu--switch-preset 'nebula))
   "3" (lambda () (interactive) (egfx-wgpu--switch-preset 'terrain))
+  "4" (lambda () (interactive) (egfx-wgpu--switch-preset 'mesh3d))
   "r" (lambda () (interactive) (egfx-wgpu--ensure-viewer) (egfx-wgpu-reset-camera egfx-wgpu--canvas))
   "e" #'egfx-wgpu-live-shader
   "s" #'egfx-wgpu-snapshot
@@ -143,12 +144,13 @@ WGSL presets, or press `e' to live-edit WGSL shaders with `C-c C-c'."
     want))
 
 (defun egfx-wgpu-cycle-preset ()
-  "Cycle through built-in `egfx-wgpu' WGSL presets.
-Cycles `crystal' -> `nebula' -> `terrain'."
+  "Cycle through built-in `egfx-wgpu' showcase scenes.
+Cycles `crystal' -> `nebula' -> `terrain' -> `mesh3d'."
   (interactive)
   (egfx-wgpu--ensure-viewer)
-  (let* ((idx (or (cl-position egfx-wgpu--preset egfx-wgpu--presets) -1))
-         (next (nth (mod (1+ idx) (length egfx-wgpu--presets)) egfx-wgpu--presets)))
+  (let* ((ring '(crystal nebula terrain mesh3d))
+         (idx (or (cl-position egfx-wgpu--preset ring) -1))
+         (next (nth (mod (1+ idx) (length ring)) ring)))
     (egfx-wgpu--switch-preset next)))
 
 (defun egfx-wgpu-snapshot (&optional file)

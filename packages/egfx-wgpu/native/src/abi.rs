@@ -24,6 +24,11 @@ pub const EGFX_EV_KEY_UP: u32 = 7;
 pub const EGFX_EV_POINTER_LEAVE: u32 = 8;
 pub const EGFX_EV_FOCUS_IN: u32 = 9;
 pub const EGFX_EV_FOCUS_OUT: u32 = 10;
+pub const EGFX_EV_GAMEPAD_CONNECTED: u32 = 11;
+pub const EGFX_EV_GAMEPAD_DISCONNECTED: u32 = 12;
+pub const EGFX_EV_GAMEPAD_BUTTON_DOWN: u32 = 13;
+pub const EGFX_EV_GAMEPAD_BUTTON_UP: u32 = 14;
+pub const EGFX_EV_GAMEPAD_AXIS: u32 = 15;
 
 pub const EGFX_VAL_NIL: u32 = 0;
 pub const EGFX_VAL_BOOL: u32 = 1;
@@ -325,5 +330,48 @@ pub unsafe fn arg_as_bool(args: *const EgfxVal, nargs: usize, idx: usize) -> Opt
         EGFX_VAL_INT => Some(v.as_val.i != 0),
         EGFX_VAL_NIL => Some(false),
         _ => Some(true),
+    }
+}
+
+pub unsafe fn arg_as_f32_slice<'a>(
+    args: *const EgfxVal,
+    nargs: usize,
+    idx: usize,
+) -> Option<&'a [f32]> {
+    if args.is_null() || idx >= nargs {
+        return None;
+    }
+    let v = &*args.add(idx);
+    if v.kind == EGFX_VAL_FLOAT_ARRAY {
+        if v.as_val.f32s.len == 0 || v.as_val.f32s.ptr.is_null() {
+            Some(&[])
+        } else {
+            Some(std::slice::from_raw_parts(
+                v.as_val.f32s.ptr,
+                v.as_val.f32s.len,
+            ))
+        }
+    } else {
+        None
+    }
+}
+
+pub unsafe fn arg_as_bytes<'a>(
+    args: *const EgfxVal,
+    nargs: usize,
+    idx: usize,
+) -> Option<&'a [u8]> {
+    if args.is_null() || idx >= nargs {
+        return None;
+    }
+    let v = &*args.add(idx);
+    match v.kind {
+        EGFX_VAL_BYTES if !v.as_val.bytes.ptr.is_null() => {
+            Some(std::slice::from_raw_parts(v.as_val.bytes.ptr, v.as_val.bytes.len))
+        }
+        EGFX_VAL_STRING if !v.as_val.s.ptr.is_null() => {
+            Some(std::slice::from_raw_parts(v.as_val.s.ptr as *const u8, v.as_val.s.len))
+        }
+        _ => None,
     }
 }

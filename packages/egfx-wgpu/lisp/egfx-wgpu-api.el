@@ -31,8 +31,8 @@ Recognized symbols are `crystal', `nebula', and `terrain'."
   :type 'integer
   :group 'egfx-wgpu)
 
-(defconst egfx-wgpu--presets '(crystal nebula terrain)
-  "Ordered list of built-in WGSL GPU shader presets.")
+(defconst egfx-wgpu--presets '(crystal nebula terrain mesh3d sprite2d)
+  "Ordered list of built-in WGSL / 2D / 3D presets.")
 
 (defun egfx-wgpu-available-p (&optional frame)
   "Return non-nil when zero-copy Rust `wgpu' GPU rendering is usable on FRAME."
@@ -184,6 +184,84 @@ PRESET is one of `crystal', `nebula', or `terrain'."
     (if (stringp raw)
         (egfx-wgpu--parse-kv-lines raw)
       (egfx-canvas-info canvas))))
+
+(defun egfx-wgpu--parse-tex-result (raw)
+  "Parse `<id>:<width>:<height>' texture descriptor RAW into a plist."
+  (if (and (stringp raw)
+           (string-match "\\`\\([0-9]+\\):\\([0-9]+\\):\\([0-9]+\\)\\'" raw))
+      (list :id (string-to-number (match-string 1 raw))
+            :width (string-to-number (match-string 2 raw))
+            :height (string-to-number (match-string 3 raw)))
+    (list :id 1 :width 1 :height 1)))
+
+(defun egfx-wgpu-load-texture (canvas png-path &optional filter)
+  "Load PNG-PATH directly onto the GPU of CANVAS and return texture plist.
+Optional FILTER is `nearest' (default, crisp pixel art) or `linear'.
+Returns `(:id N :width W :height H)'."
+  (unless (and (stringp png-path) (not (string-empty-p png-path)))
+    (user-error "PNG file path must be non-empty"))
+  (let* ((abs (expand-file-name png-path))
+         (flt (if (eq filter 'linear) "linear" "nearest")))
+    (if (eq (plist-get (egfx-canvas-info canvas) :backend) 'mock)
+        (list :id 1 :width 64 :height 64 :path abs)
+      (unless (file-readable-p abs)
+        (signal 'egfx-wgpu-error (list (format "Texture PNG not readable: %s" abs))))
+      (egfx-wgpu--parse-tex-result
+       (egfx-wgpu--call canvas 'load-texture abs flt)))))
+
+(defun egfx-wgpu-upload-texture (canvas rgba-bytes width height &optional filter)
+  "Upload raw RGBA-BYTES (WIDTH x HEIGHT x 4) to GPU of CANVAS.
+Optional FILTER is `nearest' (default) or `linear'.
+Returns `(:id N :width W :height H)'."
+  (unless (and (stringp rgba-bytes) (integerp width) (> width 0)
+               (integerp height) (> height 0))
+    (user-error "Invalid texture upload arguments"))
+  (let ((flt (if (eq filter 'linear) "linear" "nearest")))
+    (if (eq (plist-get (egfx-canvas-info canvas) :backend) 'mock)
+        (list :id 1 :width width :height height)
+      (egfx-wgpu--parse-tex-result
+       (egfx-wgpu--call canvas 'upload-texture rgba-bytes width height flt)))))
+
+(defun egfx-wgpu-destroy-texture (canvas tex-id)
+  "Free GPU texture TEX-ID allocated on CANVAS."
+  (let ((id (if (listp tex-id) (plist-get tex-id :id) tex-id)))
+    (unless (and (integerp id) (> id 0))
+      (user-error "Texture ID must be a positive integer: %S" tex-id))
+    (if (eq (plist-get (egfx-canvas-info canvas) :backend) 'mock)
+        t
+      (egfx-wgpu--call canvas 'destroy-texture id))))
+
+(defun egfx-wgpu-sprite-frame (canvas frame-vector)
+  "Submit a hardware-instanced 2D sprite batch FRAME-VECTOR to CANVAS.
+FRAME-VECTOR is a flat vector of floats: 8-float header
+`[clear-r clear-g clear-b cam-x cam-y cam-zoom virtual-w virtual-h]' followed
+by 14 floats per sprite `[tex-id x y w h u0 v0 u1 v1 r g b a rot-rad]'."
+  (unless (and (vectorp frame-vector) (>= (length frame-vector) 8))
+    (user-error "sprite-frame requires a float vector of length >= 8"))
+  (if (eq (plist-get (egfx-canvas-info canvas) :backend) 'mock)
+      (/ (- (length frame-vector) 8) 14)
+    (egfx-wgpu--call canvas 'sprite-frame frame-vector)))
+
+(defun egfx-wgpu-set-mesh (canvas vertices indices)
+  "Upload a 3D lit triangle mesh (VERTICES and INDICES float vectors) to CANVAS.
+VERTICES packs 9 floats per vertex `[x y z nx ny nz r g b]'; INDICES packs
+triangle vertex indices."
+  (unless (and (vectorp vertices) (>= (length vertices) 9)
+               (vectorp indices) (>= (length indices) 3))
+    (user-error "set-mesh requires non-empty vertex and index vectors"))
+  (if (eq (plist-get (egfx-canvas-info canvas) :backend) 'mock)
+      (/ (length indices) 3)
+    (egfx-wgpu--call canvas 'set-mesh vertices indices)))
+
+(defun egfx-wgpu-set-postfx (canvas mode &optional strength)
+  "Set GPU Post-FX filter MODE (`none', `crt', `bloom', `vignette') on CANVAS.
+Optional STRENGTH is a float in 0.0..1.0 (default 0.65)."
+  (let ((sym (if (stringp mode) (intern mode) mode)))
+    (unless (memq sym '(none crt bloom vignette))
+      (user-error "Invalid postfx mode: %S (valid: none, crt, bloom, vignette)" sym))
+    (if (eq (plist-get (egfx-canvas-info canvas) :backend) 'mock)
+        t
+      (egfx-wgpu--call canvas 'set-postfx (symbol-name sym) (float (or strength 0.65))))))
 
 (provide 'egfx-wgpu-api)
 ;;; egfx-wgpu-api.el ends here

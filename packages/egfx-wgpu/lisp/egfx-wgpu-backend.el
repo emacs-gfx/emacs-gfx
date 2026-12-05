@@ -152,6 +152,10 @@ Return loaded path (or t) on success, or nil on failure."
               ("driver"      (setq out (plist-put out :driver v)))
               ("driver_info" (setq out (plist-put out :driver-info v)))
               ("format"      (setq out (plist-put out :format v)))
+              ("mode"        (setq out (plist-put out :mode v)))
+              ("postfx"      (setq out (plist-put out :postfx v)))
+              ("sprites"     (setq out (plist-put out :sprites (string-to-number v))))
+              ("textures"    (setq out (plist-put out :textures (string-to-number v))))
               ("preset"      (setq out (plist-put out :preset v))))))))
     out))
 

@@ -1,20 +1,46 @@
-//! `egfx-wgpu-core`: Zero-copy Rust `wgpu` direct-GPU provider for `egfx` ABI v3.
+//! `egfx-wgpu-core`: Zero-copy Rust `wgpu` 2.0 direct-GPU engine for `egfx` ABI v3.
 //!
-//! Exports C entrypoints consumed by `csrc/emacs_entry.c` as well as Rust
-//! modules (`abi`, `gpu`, `shaders`) reusable by downstream Rust games/engines.
+//! Provides:
+//!   - Fullscreen hot-reloadable WGSL shader scenes (`crystal`, `nebula`, `terrain`)
+//!   - Hardware-instanced 2D Sprite Batch (`sprite2d`) + GPU Texture Atlas & PNG loader
+//!   - Depth-buffered 3D Lit Mesh pipeline (`mesh3d`) + custom mesh upload
+//!   - Universal GPU Post-FX pass (`none`, `crt`, `bloom`, `vignette`)
+//!   - Raw physical keyboard + native Gamepad event forwarding to Elisp
+//!   - Reusable Rust modules (`abi`, `gpu`, `sprite2d`, `mesh3d`, `shaders`) for Bevy/3D hosts
 
 pub mod abi;
 pub mod gpu;
+pub mod mesh3d;
 pub mod shaders;
+pub mod sprite2d;
 
 use abi::*;
 use gpu::*;
+use mesh3d::*;
 use shaders::*;
+use sprite2d::*;
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::{Arc, Mutex};
 
-const EGFX_WGPU_NATIVE_VERSION: i32 = 1;
+const EGFX_WGPU_NATIVE_VERSION: i32 = 2;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RenderMode {
+    Shader,
+    Sprite2d,
+    Mesh3d,
+}
+
+impl RenderMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Shader => "shader",
+            Self::Sprite2d => "sprite2d",
+            Self::Mesh3d => "mesh3d",
+        }
+    }
+}
 
 struct WgpuState {
     surf: *mut EgfxSurface,
@@ -29,6 +55,14 @@ struct WgpuState {
     program: CompiledProgram,
     preset_name: String,
     active_wgsl: String,
+
+    // 2.0 Pipelines
+    mode: RenderMode,
+    sprite2d: Sprite2dRenderer,
+    mesh3d: Mesh3dRenderer,
+    postfx: PostFxPass,
+    postfx_mode: PostFxMode,
+    postfx_strength: f32,
 
     // Live simulation & interactive 3D camera state
     paused: bool,
@@ -53,8 +87,6 @@ struct WgpuState {
     params: [f32; 4],
 }
 
-// Surface callbacks are always serialized by `egfx` on the active GPU presentation
-// thread or under our per-surface mutex.
 unsafe impl Send for WgpuState {}
 
 struct WgpuSurfaceCtx {
@@ -79,6 +111,157 @@ struct StatsSnapshot {
     height: u32,
 }
 
+enum InputEmit {
+    Key {
+        code: u32,
+        down: bool,
+        repeat: bool,
+        modifiers: u32,
+    },
+    GamepadBtn {
+        pad: u32,
+        code: u32,
+        down: bool,
+    },
+    GamepadAxis {
+        pad: u32,
+        code: u32,
+        value: f64,
+    },
+    Focus(bool),
+}
+
+unsafe fn host_emit_input(host: *const EgfxHostApi, surf: *mut EgfxSurface, ev: InputEmit) {
+    if host.is_null() || surf.is_null() {
+        return;
+    }
+    let Some(emit) = (*host).emit_event else {
+        return;
+    };
+    match ev {
+        InputEmit::Focus(gained) => {
+            let name = if gained {
+                b"focus-gained\0".as_ptr() as *const c_char
+            } else {
+                b"focus-lost\0".as_ptr() as *const c_char
+            };
+            emit(surf, name, std::ptr::null(), 0);
+        }
+        InputEmit::Key {
+            code,
+            down,
+            repeat,
+            modifiers,
+        } => {
+            let kvs = [
+                EgfxKv {
+                    key: b"code\0".as_ptr() as *const c_char,
+                    value: EgfxVal {
+                        kind: EGFX_VAL_INT,
+                        owned: false,
+                        as_val: EgfxValUnion { i: code as i64 },
+                    },
+                },
+                EgfxKv {
+                    key: b"down\0".as_ptr() as *const c_char,
+                    value: EgfxVal {
+                        kind: EGFX_VAL_BOOL,
+                        owned: false,
+                        as_val: EgfxValUnion { b: down },
+                    },
+                },
+                EgfxKv {
+                    key: b"repeat\0".as_ptr() as *const c_char,
+                    value: EgfxVal {
+                        kind: EGFX_VAL_BOOL,
+                        owned: false,
+                        as_val: EgfxValUnion { b: repeat },
+                    },
+                },
+                EgfxKv {
+                    key: b"modifiers\0".as_ptr() as *const c_char,
+                    value: EgfxVal {
+                        kind: EGFX_VAL_INT,
+                        owned: false,
+                        as_val: EgfxValUnion {
+                            i: modifiers as i64,
+                        },
+                    },
+                },
+            ];
+            emit(surf, b"key\0".as_ptr() as *const c_char, kvs.as_ptr(), kvs.len());
+        }
+        InputEmit::GamepadBtn { pad, code, down } => {
+            let kvs = [
+                EgfxKv {
+                    key: b"pad\0".as_ptr() as *const c_char,
+                    value: EgfxVal {
+                        kind: EGFX_VAL_INT,
+                        owned: false,
+                        as_val: EgfxValUnion { i: pad as i64 },
+                    },
+                },
+                EgfxKv {
+                    key: b"code\0".as_ptr() as *const c_char,
+                    value: EgfxVal {
+                        kind: EGFX_VAL_INT,
+                        owned: false,
+                        as_val: EgfxValUnion { i: code as i64 },
+                    },
+                },
+                EgfxKv {
+                    key: b"down\0".as_ptr() as *const c_char,
+                    value: EgfxVal {
+                        kind: EGFX_VAL_BOOL,
+                        owned: false,
+                        as_val: EgfxValUnion { b: down },
+                    },
+                },
+            ];
+            emit(
+                surf,
+                b"gamepad-button\0".as_ptr() as *const c_char,
+                kvs.as_ptr(),
+                kvs.len(),
+            );
+        }
+        InputEmit::GamepadAxis { pad, code, value } => {
+            let kvs = [
+                EgfxKv {
+                    key: b"pad\0".as_ptr() as *const c_char,
+                    value: EgfxVal {
+                        kind: EGFX_VAL_INT,
+                        owned: false,
+                        as_val: EgfxValUnion { i: pad as i64 },
+                    },
+                },
+                EgfxKv {
+                    key: b"code\0".as_ptr() as *const c_char,
+                    value: EgfxVal {
+                        kind: EGFX_VAL_INT,
+                        owned: false,
+                        as_val: EgfxValUnion { i: code as i64 },
+                    },
+                },
+                EgfxKv {
+                    key: b"value\0".as_ptr() as *const c_char,
+                    value: EgfxVal {
+                        kind: EGFX_VAL_DOUBLE,
+                        owned: false,
+                        as_val: EgfxValUnion { d: value },
+                    },
+                },
+            ];
+            emit(
+                surf,
+                b"gamepad-axis\0".as_ptr() as *const c_char,
+                kvs.as_ptr(),
+                kvs.len(),
+            );
+        }
+    }
+}
+
 unsafe fn host_emit_stats(s: &StatsSnapshot) {
     if s.host.is_null() || s.surf.is_null() {
         return;
@@ -86,14 +269,9 @@ unsafe fn host_emit_stats(s: &StatsSnapshot) {
     let Some(emit) = (*s.host).emit_event else {
         return;
     };
-    let k_fps = b"fps\0".as_ptr() as *const c_char;
-    let k_frames = b"frames\0".as_ptr() as *const c_char;
-    let k_paused = b"paused\0".as_ptr() as *const c_char;
-    let k_width = b"width\0".as_ptr() as *const c_char;
-    let k_height = b"height\0".as_ptr() as *const c_char;
     let kvs = [
         EgfxKv {
-            key: k_fps,
+            key: b"fps\0".as_ptr() as *const c_char,
             value: EgfxVal {
                 kind: EGFX_VAL_DOUBLE,
                 owned: false,
@@ -101,7 +279,7 @@ unsafe fn host_emit_stats(s: &StatsSnapshot) {
             },
         },
         EgfxKv {
-            key: k_frames,
+            key: b"frames\0".as_ptr() as *const c_char,
             value: EgfxVal {
                 kind: EGFX_VAL_INT,
                 owned: false,
@@ -109,7 +287,7 @@ unsafe fn host_emit_stats(s: &StatsSnapshot) {
             },
         },
         EgfxKv {
-            key: k_paused,
+            key: b"paused\0".as_ptr() as *const c_char,
             value: EgfxVal {
                 kind: EGFX_VAL_BOOL,
                 owned: false,
@@ -117,7 +295,7 @@ unsafe fn host_emit_stats(s: &StatsSnapshot) {
             },
         },
         EgfxKv {
-            key: k_width,
+            key: b"width\0".as_ptr() as *const c_char,
             value: EgfxVal {
                 kind: EGFX_VAL_INT,
                 owned: false,
@@ -125,7 +303,7 @@ unsafe fn host_emit_stats(s: &StatsSnapshot) {
             },
         },
         EgfxKv {
-            key: k_height,
+            key: b"height\0".as_ptr() as *const c_char,
             value: EgfxVal {
                 kind: EGFX_VAL_INT,
                 owned: false,
@@ -194,6 +372,99 @@ impl WgpuState {
             params: self.params,
         }
     }
+
+    fn render_scene_into(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        dt: f32,
+        use_grab_pipeline: bool,
+    ) {
+        match self.mode {
+            RenderMode::Sprite2d => {
+                self.sprite2d
+                    .render_into(&self.gpu.queue, enc, target_view, w, h, use_grab_pipeline);
+            }
+            RenderMode::Mesh3d => {
+                self.mesh3d.render_into(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    enc,
+                    target_view,
+                    w,
+                    h,
+                    self.cam_yaw,
+                    self.cam_pitch,
+                    self.cam_zoom,
+                    self.elapsed as f32,
+                    use_grab_pipeline,
+                );
+            }
+            RenderMode::Shader => {
+                let uniforms = self.make_uniforms(w, h, dt);
+                self.gpu
+                    .queue
+                    .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+                let clear = self.surface_clear_color();
+                let pipe = if use_grab_pipeline {
+                    &self.program.grab_pipeline
+                } else {
+                    &self.program.screen_pipeline
+                };
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("egfx-wgpu shader pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                rp.set_pipeline(pipe);
+                rp.set_bind_group(0, &self.bind_group, &[]);
+                rp.draw(0..3, 0..1);
+            }
+        }
+    }
+
+    fn encode_full_frame(
+        &mut self,
+        enc: &mut wgpu::CommandEncoder,
+        final_view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+        dt: f32,
+        final_is_grab: bool,
+    ) {
+        if self.postfx_mode == PostFxMode::None {
+            self.render_scene_into(enc, final_view, w, h, dt, final_is_grab);
+        } else {
+            self.postfx.ensure_rt(&self.gpu.device, w, h);
+            // SAFETY: rt_view lives inside self.postfx and is unchanged during this encode.
+            let rt_ptr: *const wgpu::TextureView = self.postfx.rt_view.as_ref().unwrap();
+            unsafe {
+                self.render_scene_into(enc, &*rt_ptr, w, h, dt, true);
+            }
+            self.postfx.apply(
+                &self.gpu.queue,
+                enc,
+                final_view,
+                w,
+                h,
+                self.elapsed as f32,
+                self.postfx_mode,
+                self.postfx_strength,
+                final_is_grab,
+            );
+        }
+    }
 }
 
 unsafe extern "C" fn wgpu_create(
@@ -223,7 +494,6 @@ unsafe extern "C" fn wgpu_create(
     if caps.formats.is_empty() {
         return std::ptr::null_mut();
     }
-    // Prefer non-sRGB Bgra8Unorm so WGSL gamma matches offscreen Rgba8Unorm grab.
     let screen_format = caps
         .formats
         .iter()
@@ -272,13 +542,33 @@ unsafe extern "C" fn wgpu_create(
     } else {
         "crystal"
     };
-    let (preset_name, src) = if let Some(p) = preset_source(preset_arg) {
-        (
-            if preset_arg.is_empty() { "crystal" } else { preset_arg }.to_string(),
-            p.to_string(),
-        )
-    } else {
-        ("crystal".to_string(), SHADER_CRYSTAL.to_string())
+
+    let (mode, preset_name, src) = match preset_arg {
+        "sprite2d" => (
+            RenderMode::Sprite2d,
+            "sprite2d".to_string(),
+            SHADER_CRYSTAL.to_string(),
+        ),
+        "mesh3d" => (
+            RenderMode::Mesh3d,
+            "mesh3d".to_string(),
+            SHADER_CRYSTAL.to_string(),
+        ),
+        other => {
+            if let Some(p) = preset_source(other) {
+                (
+                    RenderMode::Shader,
+                    if other.is_empty() { "crystal" } else { other }.to_string(),
+                    p.to_string(),
+                )
+            } else {
+                (
+                    RenderMode::Shader,
+                    "crystal".to_string(),
+                    SHADER_CRYSTAL.to_string(),
+                )
+            }
+        }
     };
 
     let Ok(program) = compile_wgsl_program(&gpu, &src, screen_format) else {
@@ -300,6 +590,10 @@ unsafe extern "C" fn wgpu_create(
         }],
     });
 
+    let sprite2d = Sprite2dRenderer::new(&gpu.device, &gpu.queue, screen_format);
+    let mesh3d = Mesh3dRenderer::new(&gpu.device, screen_format);
+    let postfx = PostFxPass::new(&gpu.device, screen_format);
+
     let now = if let Some(f) = (*host).now_sec { f() } else { 0.0 };
     let ctx = Box::new(WgpuSurfaceCtx {
         inner: Mutex::new(WgpuState {
@@ -315,6 +609,12 @@ unsafe extern "C" fn wgpu_create(
             program,
             preset_name,
             active_wgsl: src,
+            mode,
+            sprite2d,
+            mesh3d,
+            postfx,
+            postfx_mode: PostFxMode::None,
+            postfx_strength: 0.65,
             paused: false,
             speed: 1.0,
             elapsed: 0.0,
@@ -355,7 +655,13 @@ unsafe extern "C" fn wgpu_needs_redraw(user: *mut c_void) -> bool {
     }
     let ctx = &*(user as *const WgpuSurfaceCtx);
     match ctx.inner.lock() {
-        Ok(st) => !st.paused || st.needs_once,
+        Ok(st) => {
+            if st.mode == RenderMode::Sprite2d {
+                st.needs_once
+            } else {
+                !st.paused || st.needs_once
+            }
+        }
         Err(_) => false,
     }
 }
@@ -400,40 +706,16 @@ unsafe extern "C" fn wgpu_render(
         Err(_) => return false,
     };
 
-    let uniforms = st.make_uniforms(phys_w as u32, phys_h as u32, dt);
-    st.gpu
-        .queue
-        .write_buffer(&st.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-
     let view = frame
         .texture
         .create_view(&wgpu::TextureViewDescriptor::default());
-    let clear = st.surface_clear_color();
     let mut enc = st
         .gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("egfx-wgpu render"),
         });
-    {
-        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("egfx-wgpu main pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        rp.set_pipeline(&st.program.screen_pipeline);
-        rp.set_bind_group(0, &st.bind_group, &[]);
-        rp.draw(0..3, 0..1);
-    }
+    st.encode_full_frame(&mut enc, &view, phys_w as u32, phys_h as u32, dt, false);
     st.gpu.queue.submit(Some(enc.finish()));
     frame.present();
 
@@ -460,7 +742,6 @@ unsafe extern "C" fn wgpu_render(
     if let Some(snap) = emit_snap {
         host_emit_stats(&snap);
     }
-    // Returning `true' tells egfx L0 we presented directly to the native GPU swapchain.
     true
 }
 
@@ -474,24 +755,89 @@ unsafe extern "C" fn wgpu_grab_rgba(
         return false;
     }
     let ctx = &*(user as *const WgpuSurfaceCtx);
-    let Ok(st) = ctx.inner.lock() else {
+    let Ok(mut st) = ctx.inner.lock() else {
         return false;
     };
-    let uniforms = st.make_uniforms(w as u32, h as u32, 0.016);
-    st.gpu
-        .queue
-        .write_buffer(&st.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-    let clear = st.surface_clear_color();
-    let dst = std::slice::from_raw_parts_mut(dst_rgba, (w as usize) * (h as usize) * 4);
-    grab_offscreen_rgba(
-        &st.gpu,
-        &st.program.grab_pipeline,
-        &st.bind_group,
-        clear,
-        w as u32,
-        h as u32,
-        dst,
-    )
+    let uw = w as u32;
+    let uh = h as u32;
+    let tex = st.gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("egfx-wgpu grab rt"),
+        size: wgpu::Extent3d {
+            width: uw,
+            height: uh,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let unpadded_bpr = uw * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_bpr = ((unpadded_bpr + align - 1) / align) * align;
+    let buf_size = (padded_bpr as u64) * (uh as u64);
+    let staging = st.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("egfx-wgpu grab staging"),
+        size: buf_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut enc = st
+        .gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("egfx-wgpu grab encoder"),
+        });
+    st.encode_full_frame(&mut enc, &view, uw, uh, 0.016, true);
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bpr),
+                rows_per_image: Some(uh),
+            },
+        },
+        wgpu::Extent3d {
+            width: uw,
+            height: uh,
+            depth_or_array_layers: 1,
+        },
+    );
+    st.gpu.queue.submit(Some(enc.finish()));
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    st.gpu.device.poll(wgpu::Maintain::Wait);
+    if !matches!(rx.recv(), Ok(Ok(()))) {
+        return false;
+    }
+    let dst = std::slice::from_raw_parts_mut(dst_rgba, (uw as usize) * (uh as usize) * 4);
+    let mapped = slice.get_mapped_range();
+    let row_bytes = unpadded_bpr as usize;
+    let pitch = padded_bpr as usize;
+    for y in 0..(uh as usize) {
+        let src_off = y * pitch;
+        let dst_off = y * row_bytes;
+        dst[dst_off..dst_off + row_bytes].copy_from_slice(&mapped[src_off..src_off + row_bytes]);
+    }
+    drop(mapped);
+    staging.unmap();
+    true
 }
 
 unsafe extern "C" fn wgpu_on_input(user: *mut c_void, ev: *const EgfxInputEvent) {
@@ -503,7 +849,11 @@ unsafe extern "C" fn wgpu_on_input(user: *mut c_void, ev: *const EgfxInputEvent)
     let Ok(mut st) = ctx.inner.lock() else {
         return;
     };
+    let host = st.host;
+    let surf = st.surf;
     let mut dirty = false;
+    let mut emit_ev: Option<InputEmit> = None;
+
     match ev.ev_type {
         EGFX_EV_POINTER_DOWN => {
             if ev.code == 1 {
@@ -515,15 +865,25 @@ unsafe extern "C" fn wgpu_on_input(user: *mut c_void, ev: *const EgfxInputEvent)
                 dirty = true;
             }
         }
-        EGFX_EV_POINTER_UP | EGFX_EV_POINTER_LEAVE | EGFX_EV_FOCUS_OUT => {
+        EGFX_EV_POINTER_UP | EGFX_EV_POINTER_LEAVE => {
             if st.dragging {
                 st.dragging = false;
                 dirty = true;
             }
         }
+        EGFX_EV_FOCUS_IN => {
+            emit_ev = Some(InputEmit::Focus(true));
+        }
+        EGFX_EV_FOCUS_OUT => {
+            if st.dragging {
+                st.dragging = false;
+                dirty = true;
+            }
+            emit_ev = Some(InputEmit::Focus(false));
+        }
         EGFX_EV_POINTER_MOVE => {
             st.mouse_xy = [ev.x as f32, ev.y as f32];
-            if st.dragging {
+            if st.dragging && st.mode != RenderMode::Sprite2d {
                 let dx = (ev.x - st.last_mx) as f32;
                 let dy = (ev.y - st.last_my) as f32;
                 st.last_mx = ev.x;
@@ -534,21 +894,48 @@ unsafe extern "C" fn wgpu_on_input(user: *mut c_void, ev: *const EgfxInputEvent)
             }
         }
         EGFX_EV_WHEEL => {
-            let delta = (ev.dy as f32).clamp(-10.0, 10.0);
-            st.cam_zoom = (st.cam_zoom * (delta * 0.04).exp()).clamp(0.4, 3.0);
-            dirty = true;
+            if st.mode != RenderMode::Sprite2d {
+                let delta = (ev.dy as f32).clamp(-10.0, 10.0);
+                st.cam_zoom = (st.cam_zoom * (delta * 0.04).exp()).clamp(0.4, 3.0);
+                dirty = true;
+            }
         }
         EGFX_EV_PINCH => {
-            let factor = 1.0 + (ev.dy as f32).clamp(-0.5, 0.5);
-            st.cam_zoom = (st.cam_zoom * factor).clamp(0.4, 3.0);
-            dirty = true;
+            if st.mode != RenderMode::Sprite2d {
+                let factor = 1.0 + (ev.dy as f32).clamp(-0.5, 0.5);
+                st.cam_zoom = (st.cam_zoom * factor).clamp(0.4, 3.0);
+                dirty = true;
+            }
+        }
+        EGFX_EV_KEY_DOWN | EGFX_EV_KEY_UP => {
+            emit_ev = Some(InputEmit::Key {
+                code: ev.code,
+                down: ev.ev_type == EGFX_EV_KEY_DOWN,
+                repeat: ev.clicks != 0,
+                modifiers: ev.modifiers,
+            });
+        }
+        EGFX_EV_GAMEPAD_BUTTON_DOWN | EGFX_EV_GAMEPAD_BUTTON_UP => {
+            emit_ev = Some(InputEmit::GamepadBtn {
+                pad: ev.clicks,
+                code: ev.code,
+                down: ev.ev_type == EGFX_EV_GAMEPAD_BUTTON_DOWN,
+            });
+        }
+        EGFX_EV_GAMEPAD_AXIS => {
+            emit_ev = Some(InputEmit::GamepadAxis {
+                pad: ev.clicks,
+                code: ev.code,
+                value: ev.x,
+            });
         }
         _ => {}
     }
+
     let redraw_target = if dirty {
         st.needs_once = true;
         if st.paused {
-            Some((st.host, st.surf))
+            Some((host, surf))
         } else {
             None
         }
@@ -556,8 +943,11 @@ unsafe extern "C" fn wgpu_on_input(user: *mut c_void, ev: *const EgfxInputEvent)
         None
     };
     drop(st);
-    if let Some((host, surf)) = redraw_target {
-        host_request_redraw(host, surf);
+    if let Some(ie) = emit_ev {
+        host_emit_input(host, surf, ie);
+    }
+    if let Some((h, s)) = redraw_target {
+        host_request_redraw(h, s);
     }
 }
 
@@ -579,9 +969,32 @@ unsafe extern "C" fn wgpu_call(
     };
     let ctx = &*(user as *const WgpuSurfaceCtx);
 
-    // Shader compilation runs outside the surface mutex so CADisplayLink never
-    // stalls while Naga compiles WGSL and request_redraw never re-enters locked.
     if m == "set-shader" || m == "set-preset" {
+        if m == "set-preset" {
+            if let Some(name) = arg_as_str(args, nargs, 0) {
+                if name == "sprite2d" || name == "mesh3d" {
+                    let (host, surf) = {
+                        let Ok(mut st) = ctx.inner.lock() else {
+                            write_err(err_buf, err_cap, "wgpu mutex poisoned");
+                            return false;
+                        };
+                        st.mode = if name == "sprite2d" {
+                            RenderMode::Sprite2d
+                        } else {
+                            RenderMode::Mesh3d
+                        };
+                        st.preset_name = name.to_string();
+                        st.needs_once = true;
+                        (st.host, st.surf)
+                    };
+                    host_request_redraw(host, surf);
+                    (*out).kind = EGFX_VAL_BOOL;
+                    (*out).as_val = EgfxValUnion { b: true };
+                    return true;
+                }
+            }
+        }
+
         let (preset_label, src_owned): (String, String) = if m == "set-shader" {
             let Some(src) = arg_as_str(args, nargs, 0) else {
                 write_err(err_buf, err_cap, "set-shader requires WGSL source string");
@@ -597,7 +1010,7 @@ unsafe extern "C" fn wgpu_call(
                 write_err(
                     err_buf,
                     err_cap,
-                    &format!("Unknown preset '{name}' (valid: crystal, nebula, terrain)"),
+                    &format!("Unknown preset '{name}' (valid: crystal, nebula, terrain, mesh3d, sprite2d)"),
                 );
                 return false;
             };
@@ -620,6 +1033,7 @@ unsafe extern "C" fn wgpu_call(
                         return false;
                     };
                     st.program = prog;
+                    st.mode = RenderMode::Shader;
                     st.preset_name = preset_label;
                     st.active_wgsl = src_owned;
                     st.needs_once = true;
@@ -645,6 +1059,129 @@ unsafe extern "C" fn wgpu_call(
         };
 
         match m {
+            "load-texture" => {
+                let Some(path) = arg_as_str(args, nargs, 0) else {
+                    write_err(err_buf, err_cap, "load-texture requires PNG file path");
+                    return false;
+                };
+                let linear = arg_as_str(args, nargs, 1)
+                    .map(|s| s.eq_ignore_ascii_case("linear"))
+                    .unwrap_or(false);
+                let gpu = Arc::clone(&st.gpu);
+                match st.sprite2d.load_png_file(&gpu.device, &gpu.queue, path, linear) {
+                    Ok((id, w, h)) => {
+                        write_owned_string(&mut *out, &format!("{id}:{w}:{h}"));
+                        true
+                    }
+                    Err(e) => {
+                        write_err(err_buf, err_cap, &e);
+                        false
+                    }
+                }
+            }
+            "upload-texture" => {
+                let Some(bytes) = arg_as_bytes(args, nargs, 0) else {
+                    write_err(err_buf, err_cap, "upload-texture requires RGBA byte string");
+                    return false;
+                };
+                let w = arg_as_f64(args, nargs, 1).unwrap_or(0.0) as u32;
+                let h = arg_as_f64(args, nargs, 2).unwrap_or(0.0) as u32;
+                let linear = arg_as_str(args, nargs, 3)
+                    .map(|s| s.eq_ignore_ascii_case("linear"))
+                    .unwrap_or(false);
+                let gpu = Arc::clone(&st.gpu);
+                match st.sprite2d.upload_rgba(&gpu.device, &gpu.queue, bytes, w, h, linear) {
+                    Ok(id) => {
+                        write_owned_string(&mut *out, &format!("{id}:{w}:{h}"));
+                        true
+                    }
+                    Err(e) => {
+                        write_err(err_buf, err_cap, &e);
+                        false
+                    }
+                }
+            }
+            "destroy-texture" => {
+                let id = arg_as_f64(args, nargs, 0).unwrap_or(0.0) as u32;
+                let removed = st.sprite2d.destroy_texture(id);
+                (*out).kind = EGFX_VAL_BOOL;
+                (*out).as_val = EgfxValUnion { b: removed };
+                true
+            }
+            "sprite-frame" => {
+                let Some(floats) = arg_as_f32_slice(args, nargs, 0) else {
+                    write_err(err_buf, err_cap, "sprite-frame requires float vector");
+                    return false;
+                };
+                match st.sprite2d.submit_frame(floats) {
+                    Ok(cnt) => {
+                        st.mode = RenderMode::Sprite2d;
+                        st.preset_name = "sprite2d".to_string();
+                        st.needs_once = true;
+                        redraw_target = Some((st.host, st.surf));
+                        (*out).kind = EGFX_VAL_INT;
+                        (*out).as_val = EgfxValUnion { i: cnt as i64 };
+                        true
+                    }
+                    Err(e) => {
+                        write_err(err_buf, err_cap, &e);
+                        false
+                    }
+                }
+            }
+            "set-mesh" => {
+                let Some(vf) = arg_as_f32_slice(args, nargs, 0) else {
+                    write_err(err_buf, err_cap, "set-mesh requires vertex float vector (9 floats/vert)");
+                    return false;
+                };
+                let Some(idx_f) = arg_as_f32_slice(args, nargs, 1) else {
+                    write_err(err_buf, err_cap, "set-mesh requires index float vector");
+                    return false;
+                };
+                if vf.len() < 9 || idx_f.len() < 3 {
+                    write_err(err_buf, err_cap, "set-mesh requires >= 1 vertex and >= 3 indices");
+                    return false;
+                }
+                let mut verts = Vec::with_capacity(vf.len() / 9);
+                for ch in vf.chunks_exact(9) {
+                    verts.push(MeshVertex {
+                        pos: [ch[0], ch[1], ch[2]],
+                        normal: [ch[3], ch[4], ch[5]],
+                        color: [ch[6], ch[7], ch[8]],
+                    });
+                }
+                let indices: Vec<u32> = idx_f.iter().map(|&x| x.max(0.0) as u32).collect();
+                let gpu = Arc::clone(&st.gpu);
+                st.mesh3d.set_mesh(&gpu.device, &verts, &indices);
+                st.mode = RenderMode::Mesh3d;
+                st.preset_name = "mesh3d".to_string();
+                st.needs_once = true;
+                redraw_target = Some((st.host, st.surf));
+                (*out).kind = EGFX_VAL_INT;
+                (*out).as_val = EgfxValUnion {
+                    i: (indices.len() / 3) as i64,
+                };
+                true
+            }
+            "set-postfx" => {
+                let Some(mode_s) = arg_as_str(args, nargs, 0) else {
+                    write_err(err_buf, err_cap, "set-postfx requires mode (none/crt/bloom/vignette)");
+                    return false;
+                };
+                let Some(pm) = PostFxMode::from_str(mode_s) else {
+                    write_err(err_buf, err_cap, "Invalid postfx mode (valid: none, crt, bloom, vignette)");
+                    return false;
+                };
+                st.postfx_mode = pm;
+                if let Some(str_val) = arg_as_f64(args, nargs, 1) {
+                    st.postfx_strength = (str_val as f32).clamp(0.0, 1.0);
+                }
+                st.needs_once = true;
+                redraw_target = Some((st.host, st.surf));
+                (*out).kind = EGFX_VAL_BOOL;
+                (*out).as_val = EgfxValUnion { b: true };
+                true
+            }
             "get-shader" => {
                 write_owned_string(&mut *out, &st.active_wgsl);
                 true
@@ -691,18 +1228,22 @@ unsafe extern "C" fn wgpu_call(
             "stats" => {
                 let info = &st.gpu.adapter_info;
                 let text = format!(
-                    "adapter={}\nbackend={:?}\ndevice_type={:?}\nformat={:?}\npreset={}\nfps={:.1}\nframes={}\npaused={}\nspeed={:.2}\nwidth={}\nheight={}\n",
+                    "adapter={}\nbackend={:?}\ndevice_type={:?}\nformat={:?}\nmode={}\npostfx={}\npreset={}\nfps={:.1}\nframes={}\npaused={}\nspeed={:.2}\nwidth={}\nheight={}\nsprites={}\ntextures={}\n",
                     info.name,
                     info.backend,
                     info.device_type,
                     st.screen_format,
+                    st.mode.as_str(),
+                    st.postfx_mode.as_str(),
                     st.preset_name,
                     st.measured_fps,
                     st.frames,
                     if st.paused { 1 } else { 0 },
                     st.speed,
                     st.config.width,
-                    st.config.height
+                    st.config.height,
+                    st.sprite2d.instances.len(),
+                    st.sprite2d.textures.len()
                 );
                 write_owned_string(&mut *out, &text);
                 true

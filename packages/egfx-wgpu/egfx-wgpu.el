@@ -92,6 +92,30 @@
 ;; Return a status plist (adapter, backend, fps, frames, resolution) for CANVAS.
 ;;;###autoload (autoload 'egfx-wgpu-stats "egfx-wgpu" nil nil)
 ;;
+;; Function: egfx-wgpu-load-texture (canvas png-path &optional filter)
+;; Load PNG-PATH directly onto the GPU of CANVAS and return texture plist.
+;;;###autoload (autoload 'egfx-wgpu-load-texture "egfx-wgpu" nil nil)
+;;
+;; Function: egfx-wgpu-upload-texture (canvas rgba-bytes width height &optional filter)
+;; Upload raw RGBA-BYTES (WIDTH x HEIGHT x 4) to GPU of CANVAS.
+;;;###autoload (autoload 'egfx-wgpu-upload-texture "egfx-wgpu" nil nil)
+;;
+;; Function: egfx-wgpu-destroy-texture (canvas tex-id)
+;; Free GPU texture TEX-ID allocated on CANVAS.
+;;;###autoload (autoload 'egfx-wgpu-destroy-texture "egfx-wgpu" nil nil)
+;;
+;; Function: egfx-wgpu-sprite-frame (canvas frame-vector)
+;; Submit a hardware-instanced 2D sprite batch FRAME-VECTOR to CANVAS.
+;;;###autoload (autoload 'egfx-wgpu-sprite-frame "egfx-wgpu" nil nil)
+;;
+;; Function: egfx-wgpu-set-mesh (canvas vertices indices)
+;; Upload a 3D lit triangle mesh (VERTICES and INDICES float vectors) to CANVAS.
+;;;###autoload (autoload 'egfx-wgpu-set-mesh "egfx-wgpu" nil nil)
+;;
+;; Function: egfx-wgpu-set-postfx (canvas mode &optional strength)
+;; Set GPU Post-FX filter MODE (`none', `crt', `bloom', `vignette') on CANVAS.
+;;;###autoload (autoload 'egfx-wgpu-set-postfx "egfx-wgpu" nil nil)
+;;
 ;; --- Interactive Viewer, Live Shader Editor & Diagnostics ---
 ;;
 ;; Function: egfx-wgpu-mode ()
