@@ -1,0 +1,2520 @@
+/* egfx_webview_macos.m --- Native macOS WKWebView backend for egfx-browser  -*- objc -*-
+
+   Mounts a system multi-process `WKWebView' inside `egfx''s pure native
+   `EgfxClipView' container (`EGFX_GPU_NONE').  Provides:
+     - Persistent cookies & site storage (`WKWebsiteDataStore')
+     - Dual-mode Emacs/Web focus tracking via KVO on `NSWindow.firstResponder'
+     - Native macOS IME, trackpad smooth scrolling, hardware video & clipboard
+       (`Cmd+C/V/X/A/Z/Shift+Z` routed directly to `WKContentView')
+     - Instant escape back to Emacs on `C-g` or unmodified `Esc` (only when
+       IME is not composing marked text)
+     - Document-start JS bridge (`WKScriptMessageHandler`), counted in-page
+       find, hover URL preview, background-tab clicks, and audio/mute control
+     - Native downloads (`WKDownloadDelegate`), file upload panels
+       (`runOpenPanelWithParameters:` / Emacs minibuffer mode), async JS
+       dialogs, HTTP authentication, media capture permissions, and load/crash
+       error reporting.
+
+   Copyright (C) 2026  ETAF contributors
+   SPDX-License-Identifier: GPL-3.0-or-later  */
+
+#import <Cocoa/Cocoa.h>
+#import <Network/Network.h>
+#import <WebKit/WebKit.h>
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "egfx_webview_internal.h"
+#include "egfx_webview_scripts.h"
+
+static void *kEgfxWvKVOContext   = &kEgfxWvKVOContext;
+static void *kEgfxWvDlKVOContext = &kEgfxWvDlKVOContext;
+
+@class EgfxWKWebView;
+@class EgfxWKDelegate;
+
+/* -------------------------------------------------------------------------
+   Pending async request wrappers (every completionHandler called exactly once)
+   ------------------------------------------------------------------------- */
+
+typedef enum {
+	EGFX_DLG_ALERT   = 1,
+	EGFX_DLG_CONFIRM = 2,
+	EGFX_DLG_PROMPT  = 3
+} egfx_dlg_kind_t;
+
+@interface EgfxWKPendingDialog : NSObject
+@property (nonatomic, assign) egfx_dlg_kind_t kind;
+@property (nonatomic, copy) void (^alertHandler)(void);
+@property (nonatomic, copy) void (^confirmHandler)(BOOL);
+@property (nonatomic, copy) void (^promptHandler)(NSString * _Nullable);
+@property (nonatomic, assign) BOOL completed;
+- (void)completeWithOk:(BOOL)ok text:(NSString * _Nullable)text;
+@end
+
+@implementation EgfxWKPendingDialog
+- (void)completeWithOk:(BOOL)ok text:(NSString * _Nullable)text
+{
+	if (self.completed)
+		return;
+	self.completed = YES;
+	if (self.kind == EGFX_DLG_ALERT && self.alertHandler) {
+		void (^h)(void) = self.alertHandler;
+		self.alertHandler = nil;
+		h();
+	} else if (self.kind == EGFX_DLG_CONFIRM && self.confirmHandler) {
+		void (^h)(BOOL) = self.confirmHandler;
+		self.confirmHandler = nil;
+		h(ok);
+	} else if (self.kind == EGFX_DLG_PROMPT && self.promptHandler) {
+		void (^h)(NSString * _Nullable) = self.promptHandler;
+		self.promptHandler = nil;
+		h(ok ? (text ?: @"") : nil);
+	}
+}
+@end
+
+@interface EgfxWKPendingAuth : NSObject
+@property (nonatomic, copy) void (^handler)(NSURLSessionAuthChallengeDisposition, NSURLCredential * _Nullable);
+@property (nonatomic, assign) BOOL completed;
+- (void)completeWithOk:(BOOL)ok user:(NSString *)user pass:(NSString *)pass;
+@end
+
+@implementation EgfxWKPendingAuth
+- (void)completeWithOk:(BOOL)ok user:(NSString *)user pass:(NSString *)pass
+{
+	if (self.completed)
+		return;
+	self.completed = YES;
+	void (^h)(NSURLSessionAuthChallengeDisposition, NSURLCredential * _Nullable) = self.handler;
+	self.handler = nil;
+	if (!h)
+		return;
+	if (ok) {
+		NSURLCredential *cred = [NSURLCredential credentialWithUser:(user ?: @"")
+		                                                   password:(pass ?: @"")
+		                                                persistence:NSURLCredentialPersistenceForSession];
+		h(NSURLSessionAuthChallengeUseCredential, cred);
+	} else {
+		h(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+	}
+}
+@end
+
+@interface EgfxWKPendingPerm : NSObject
+@property (nonatomic, copy) void (^handler)(BOOL allow);
+@property (nonatomic, assign) BOOL completed;
+- (void)completeWithAllow:(BOOL)allow;
+@end
+
+@implementation EgfxWKPendingPerm
+- (void)completeWithAllow:(BOOL)allow
+{
+	if (self.completed)
+		return;
+	self.completed = YES;
+	void (^h)(BOOL) = self.handler;
+	self.handler = nil;
+	if (h)
+		h(allow);
+}
+@end
+
+@interface EgfxWKPendingFileChooser : NSObject
+@property (nonatomic, copy) void (^handler)(NSArray<NSURL *> * _Nullable);
+@property (nonatomic, assign) BOOL completed;
+- (void)completeWithURLs:(NSArray<NSURL *> * _Nullable)urls;
+@end
+
+@implementation EgfxWKPendingFileChooser
+- (void)completeWithURLs:(NSArray<NSURL *> * _Nullable)urls
+{
+	if (self.completed)
+		return;
+	self.completed = YES;
+	void (^h)(NSArray<NSURL *> * _Nullable) = self.handler;
+	self.handler = nil;
+	if (h)
+		h(urls);
+}
+@end
+
+@interface EgfxWKDownloadItem : NSObject
+@property (nonatomic, assign) int64_t dlId;
+@property (nonatomic, strong) id download; /* WKDownload on macOS 11.3+ */
+@property (nonatomic, copy) NSString *url;
+@property (nonatomic, copy) NSString *filename;
+@property (nonatomic, copy) NSString *path;
+@property (nonatomic, assign) int64_t received;
+@property (nonatomic, assign) int64_t total;
+@property (nonatomic, assign) double lastEmitSec;
+@property (nonatomic, assign) BOOL observingProgress;
+@property (nonatomic, assign) BOOL canceled;
+@end
+
+@implementation EgfxWKDownloadItem
+@end
+
+/* -------------------------------------------------------------------------
+   Core instance struct
+   ------------------------------------------------------------------------- */
+
+struct egfx_wv {
+	egfx_wv_callbacks_t cbs;
+	void               *cb_ctx;
+	__strong EgfxWKWebView  *webview;
+	__strong EgfxWKDelegate *delegate;
+	__strong WKUserScript   *bootstrap_script;
+	__weak NSView           *parent_view;
+	__strong NSMutableDictionary<NSNumber *, EgfxWKDownloadItem *>       *downloads;
+	__strong NSMutableDictionary<NSNumber *, EgfxWKPendingDialog *>      *pending_dialogs;
+	__strong NSMutableDictionary<NSNumber *, EgfxWKPendingAuth *>        *pending_auths;
+	__strong NSMutableDictionary<NSNumber *, EgfxWKPendingPerm *>        *pending_perms;
+	__strong NSMutableDictionary<NSNumber *, EgfxWKPendingFileChooser *> *pending_files;
+	__strong NSURL          *deferred_url;
+	char                    *profile_dir;
+	char                    *download_dir;
+	int64_t                  next_req_id;
+	uint64_t                 rules_gen;
+	int                      cache_flush_pending;
+	bool                     emacs_file_chooser;
+	bool                     ephemeral;
+	bool                     deferred_reload_origin;
+	bool                     allow_web_focus;
+	bool                     last_focused;
+	bool                     muted;
+	bool                     playing_audio;
+	bool                     destroyed;
+};
+
+static NSMutableDictionary<NSString *, id> *g_macos_rule_cache = nil;
+
+static uint64_t
+egfx_fnv1a_64 (const char *s)
+{
+	uint64_t h = 14695981039346656037ULL;
+	if (s) {
+		for (const unsigned char *p = (const unsigned char *) s; *p; p++) {
+			h ^= (uint64_t) *p;
+			h *= 1099511628211ULL;
+		}
+	}
+	return h;
+}
+
+static void
+egfx_macos_apply_proxy (WKWebsiteDataStore *store, const char *proxy_str)
+{
+	if (!store || !proxy_str || !proxy_str[0])
+		return;
+	if (@available(macOS 14.0, *)) {
+		if (![store respondsToSelector:@selector(setProxyConfigurations:)])
+			return;
+		if (strcmp(proxy_str, "direct") == 0) {
+			store.proxyConfigurations = @[];
+			return;
+		}
+		NSString *ns = [NSString stringWithUTF8String:proxy_str];
+		NSURL *u = ns ? [NSURL URLWithString:ns] : nil;
+		if (!u || !u.host || u.host.length == 0)
+			return;
+		NSString *scheme = [u.scheme lowercaseString] ?: @"http";
+		NSInteger port_val = u.port ? [u.port integerValue]
+			: ([scheme isEqualToString:@"socks5"] ? 1080
+			   : ([scheme isEqualToString:@"https"] ? 443 : 8080));
+		char port_buf[16];
+		snprintf(port_buf, sizeof port_buf, "%ld", (long) port_val);
+		const char *host_c = [u.host UTF8String];
+		if (!host_c || !host_c[0])
+			return;
+		nw_endpoint_t ep = nw_endpoint_create_host(host_c, port_buf);
+		if (!ep)
+			return;
+		nw_proxy_config_t pc = nil;
+		if ([scheme isEqualToString:@"socks5"] || [scheme isEqualToString:@"socks5h"]) {
+			pc = nw_proxy_config_create_socksv5(ep);
+		} else if ([scheme isEqualToString:@"https"]) {
+			nw_protocol_options_t tls = nw_tls_create_options();
+			pc = nw_proxy_config_create_http_connect(ep, tls);
+		} else {
+			pc = nw_proxy_config_create_http_connect(ep, nil);
+		}
+		if (pc) {
+			if (u.user && u.user.length > 0) {
+				nw_proxy_config_set_username_and_password(
+					pc, [u.user UTF8String],
+					u.password ? [u.password UTF8String] : "");
+			}
+			store.proxyConfigurations = @[ pc ];
+		}
+	}
+}
+
+static char *
+egfx_nsstr_dup (NSString *s)
+{
+	const char *u = s ? [s UTF8String] : "";
+	if (!u)
+		u = "";
+	size_t n = strlen(u);
+	char *out = malloc(n + 1);
+	if (out)
+		memcpy(out, u, n + 1);
+	return out;
+}
+
+static char *
+egfx_cstr_dup (const char *s)
+{
+	if (!s)
+		return NULL;
+	size_t n = strlen(s) + 1;
+	char *out = malloc(n);
+	if (out)
+		memcpy(out, s, n);
+	return out;
+}
+
+static void
+egfx_macos_restore_emacs_focus (NSView *view)
+{
+	if (!view || !view.window)
+		return;
+	NSWindow *win = view.window;
+	NSResponder *target = win.contentView;
+	id del = win.delegate;
+	if ([del isKindOfClass:[NSView class]]
+	    && [(NSView *) del isDescendantOf:win.contentView])
+		target = (NSResponder *) del;
+	[win makeFirstResponder:target];
+}
+
+static NSUUID *
+egfx_uuid_from_profile (const char *profile_dir)
+{
+	uint64_t h1 = 14695981039346656037ULL;
+	uint64_t h2 = 1099511628211ULL ^ 0x9e3779b97f4a7c15ULL;
+	if (profile_dir) {
+		for (const unsigned char *p = (const unsigned char *) profile_dir; *p; p++) {
+			h1 ^= (uint64_t) *p;
+			h1 *= 1099511628211ULL;
+			h2 ^= (uint64_t) (*p + 31u);
+			h2 *= 1099511628211ULL;
+		}
+	}
+	unsigned char bytes[16];
+	for (int i = 0; i < 8; i++) {
+		bytes[i]     = (unsigned char) ((h1 >> (i * 8)) & 0xffu);
+		bytes[i + 8] = (unsigned char) ((h2 >> (i * 8)) & 0xffu);
+	}
+	bytes[6] = (unsigned char) ((bytes[6] & 0x0fu) | 0x50u); /* UUID v5 */
+	bytes[8] = (unsigned char) ((bytes[8] & 0x3fu) | 0x80u); /* RFC 4122 */
+	return [[NSUUID alloc] initWithUUIDBytes:bytes];
+}
+
+static void egfx_wv_sync_focus_state (egfx_wv_t *wv);
+static void egfx_wv_emit_nav (egfx_wv_t *wv);
+static void egfx_wv_emit_download (egfx_wv_t *wv, EgfxWKDownloadItem *item,
+                                   const char *state, const char *err);
+
+/* -------------------------------------------------------------------------
+   EgfxWKWebView subclass: focus KVO + clipboard & Emacs-escape key routing
+   ------------------------------------------------------------------------- */
+
+@interface EgfxWKWebView : WKWebView
+@property (nonatomic, assign) egfx_wv_t *owner;
+@property (nonatomic, weak) NSWindow *observedWindow;
+@property (nonatomic, assign) BOOL observingWindow;
+- (BOOL)egfxIsFocusedInWindow;
+- (void)egfxDetachWindowObserver;
+@end
+
+static void
+egfx_wv_emit_nav (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview || !wv->cbs.on_nav_changed)
+		return;
+	WKWebView *v = wv->webview;
+	const char *url = v.URL.absoluteString ? [v.URL.absoluteString UTF8String] : "";
+	wv->cbs.on_nav_changed(
+		wv->cb_ctx,
+		url ? url : "",
+		v.isLoading ? true : false,
+		(double) v.estimatedProgress,
+		v.canGoBack ? true : false,
+		v.canGoForward ? true : false);
+}
+
+static void
+egfx_wv_emit_download (egfx_wv_t *wv, EgfxWKDownloadItem *item,
+                       const char *state, const char *err)
+{
+	if (!wv || wv->destroyed || !item || !wv->cbs.on_download)
+		return;
+	const char *u = item.url ? [item.url UTF8String] : "";
+	const char *fn = item.filename ? [item.filename UTF8String] : "";
+	const char *p = item.path ? [item.path UTF8String] : "";
+	wv->cbs.on_download(wv->cb_ctx, item.dlId, state,
+	                    u ? u : "", fn ? fn : "", p ? p : "",
+	                    item.received, item.total, err ? err : "");
+}
+
+static void
+egfx_wv_sync_focus_state (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return;
+	NSWindow *win = wv->webview.window;
+	NSResponder *fr = win ? win.firstResponder : nil;
+	bool focused = false;
+	if (fr) {
+		if (fr == wv->webview)
+			focused = true;
+		else if ([fr isKindOfClass:[NSView class]]
+		         && [(NSView *) fr isDescendantOf:wv->webview])
+			focused = true;
+	}
+	/* Reject programmatic focus hijacks (<input autofocus> / JS el.focus())
+	   while Emacs owns keyboard mode (`allow_web_focus == false'). */
+	if (focused && !wv->allow_web_focus) {
+		NSEvent *cev = [NSApp currentEvent];
+		BOOL user_click = cev && cev.window == win
+		                  && (cev.type == NSEventTypeLeftMouseDown
+		                      || cev.type == NSEventTypeRightMouseDown
+		                      || cev.type == NSEventTypeOtherMouseDown)
+		                  && NSPointInRect(
+		                         [wv->webview convertPoint:cev.locationInWindow
+		                                          fromView:nil],
+		                         wv->webview.bounds);
+		if (user_click) {
+			wv->allow_web_focus = true;
+		} else {
+			EgfxWKWebView *view = wv->webview;
+			dispatch_async(dispatch_get_main_queue(), ^{
+				egfx_wv_t *live = view.owner;
+				if (live && !live->destroyed && !live->allow_web_focus
+				    && [view egfxIsFocusedInWindow]) {
+					egfx_macos_restore_emacs_focus(view);
+				}
+			});
+			return;
+		}
+	}
+	if (!focused)
+		wv->allow_web_focus = false;
+	if (focused != wv->last_focused) {
+		wv->last_focused = focused;
+		if (wv->cbs.on_focus_changed)
+			wv->cbs.on_focus_changed(wv->cb_ctx, focused);
+	}
+}
+
+@implementation EgfxWKWebView
+
+- (BOOL)acceptsFirstResponder
+{
+	if (!self.owner || self.owner->destroyed)
+		return NO;
+	if (self.owner->allow_web_focus)
+		return [super acceptsFirstResponder];
+	NSEvent *cev = [NSApp currentEvent];
+	if (cev && cev.window == self.window
+	    && (cev.type == NSEventTypeLeftMouseDown
+	        || cev.type == NSEventTypeRightMouseDown
+	        || cev.type == NSEventTypeOtherMouseDown)
+	    && NSPointInRect([self convertPoint:cev.locationInWindow fromView:nil],
+	                     self.bounds)) {
+		self.owner->allow_web_focus = true;
+		return [super acceptsFirstResponder];
+	}
+	return NO;
+}
+
+- (NSView *)hitTest:(NSPoint)point
+{
+	NSView *hit = [super hitTest:point];
+	if (hit && self.owner && !self.owner->destroyed) {
+		NSEvent *cev = [NSApp currentEvent];
+		if (cev && cev.window == self.window
+		    && (cev.type == NSEventTypeLeftMouseDown
+		        || cev.type == NSEventTypeRightMouseDown
+		        || cev.type == NSEventTypeOtherMouseDown)) {
+			self.owner->allow_web_focus = true;
+		}
+	}
+	return hit;
+}
+
+- (BOOL)egfxIsFocusedInWindow
+{
+	NSWindow *win = self.window;
+	if (!win)
+		return NO;
+	NSResponder *fr = win.firstResponder;
+	if (!fr)
+		return NO;
+	return fr == self
+		|| ([fr isKindOfClass:[NSView class]]
+		    && [(NSView *) fr isDescendantOf:self]);
+}
+
+- (BOOL)egfxHasMarkedText
+{
+	NSResponder *fr = self.window ? self.window.firstResponder : nil;
+	if (fr && [fr conformsToProtocol:@protocol(NSTextInputClient)]) {
+		if ([(id<NSTextInputClient>) fr hasMarkedText])
+			return YES;
+	}
+	return NO;
+}
+
+- (void)egfxDetachWindowObserver
+{
+	if (self.observingWindow && self.observedWindow) {
+		@try {
+			[self.observedWindow removeObserver:self
+			                         forKeyPath:@"firstResponder"
+			                            context:kEgfxWvKVOContext];
+		} @catch (NSException *ex) {
+			(void) ex;
+		}
+	}
+	self.observingWindow = NO;
+	self.observedWindow = nil;
+}
+
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow
+{
+	[self egfxDetachWindowObserver];
+	[super viewWillMoveToWindow:newWindow];
+}
+
+- (void)viewDidMoveToWindow
+{
+	[super viewDidMoveToWindow];
+	NSWindow *win = self.window;
+	if (win && self.owner && !self.owner->destroyed) {
+		[win addObserver:self
+		      forKeyPath:@"firstResponder"
+		         options:NSKeyValueObservingOptionNew
+		         context:kEgfxWvKVOContext];
+		self.observedWindow = win;
+		self.observingWindow = YES;
+	}
+	if (self.owner)
+		egfx_wv_sync_focus_state(self.owner);
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context
+{
+	if (context == kEgfxWvKVOContext) {
+		if ([keyPath isEqualToString:@"firstResponder"] && self.owner) {
+			egfx_wv_sync_focus_state(self.owner);
+		}
+		return;
+	}
+	[super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+}
+
+- (BOOL)egfxHandleEscapeKey:(NSEvent *)ev
+{
+	if (![self egfxIsFocusedInWindow])
+		return NO;
+	NSEventModifierFlags mods = ev.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+	BOOL has_cmd = (mods & NSEventModifierFlagCommand) != 0;
+	BOOL has_ctrl = (mods & NSEventModifierFlagControl) != 0;
+	BOOL has_opt = (mods & NSEventModifierFlagOption) != 0;
+	BOOL has_shift = (mods & NSEventModifierFlagShift) != 0;
+
+	/* Ctrl+g always escapes back to Emacs immediately and blurs page input. */
+	if (has_ctrl && !has_cmd && !has_opt) {
+		NSString *ch = [ev.charactersIgnoringModifiers lowercaseString];
+		if ([ch isEqualToString:@"g"]) {
+			if (self.owner)
+				self.owner->allow_web_focus = false;
+			[self evaluateJavaScript:
+				@"(function(){try{var a=document.activeElement;if(a&&a!==document.body&&a.blur)a.blur();}catch(e){}})();"
+			       completionHandler:nil];
+			egfx_macos_restore_emacs_focus(self);
+			return YES;
+		}
+	}
+
+	/* Unmodified Esc escapes back to Emacs unless IME is composing text. */
+	if (ev.keyCode == 53 && !has_cmd && !has_ctrl && !has_opt && !has_shift) {
+		if (![self egfxHasMarkedText]) {
+			if (self.owner)
+				self.owner->allow_web_focus = false;
+			[self evaluateJavaScript:
+				@"(function(){try{var a=document.activeElement;if(a&&a!==document.body&&a.blur)a.blur();}catch(e){}})();"
+			       completionHandler:nil];
+			egfx_macos_restore_emacs_focus(self);
+			return YES;
+		}
+	}
+	return NO;
+}
+
+- (BOOL)performKeyEquivalent:(NSEvent *)ev
+{
+	if (ev.type == NSEventTypeKeyDown && [self egfxIsFocusedInWindow]) {
+		if ([self egfxHandleEscapeKey:ev])
+			return YES;
+
+		NSEventModifierFlags mods = ev.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+		BOOL has_cmd = (mods & NSEventModifierFlagCommand) != 0;
+		BOOL has_ctrl = (mods & NSEventModifierFlagControl) != 0;
+		BOOL has_opt = (mods & NSEventModifierFlagOption) != 0;
+		BOOL has_shift = (mods & NSEventModifierFlagShift) != 0;
+
+		/* Route standard macOS editing chords natively to WKContentView
+		   even though Emacs owns the top-level macOS menu bar. */
+		if (has_cmd && !has_ctrl && !has_opt) {
+			NSString *ch = [ev.charactersIgnoringModifiers lowercaseString];
+			SEL act = NULL;
+			if ([ch isEqualToString:@"c"] && !has_shift)
+				act = @selector(copy:);
+			else if ([ch isEqualToString:@"v"] && !has_shift)
+				act = @selector(paste:);
+			else if ([ch isEqualToString:@"x"] && !has_shift)
+				act = @selector(cut:);
+			else if ([ch isEqualToString:@"a"] && !has_shift)
+				act = @selector(selectAll:);
+			else if ([ch isEqualToString:@"z"] && !has_shift)
+				act = @selector(undo:);
+			else if ([ch isEqualToString:@"z"] && has_shift)
+				act = @selector(redo:);
+
+			if (act && [NSApp sendAction:act to:nil from:self])
+				return YES;
+
+			/* Route macOS browser chrome chords (Cmd+L/R/F/T/W/[/]/+/-/0)
+			   back to Emacs so they work seamlessly even inside web inputs. */
+			if (![self egfxHasMarkedText]
+			    && ([ch isEqualToString:@"l"]
+			        || [ch isEqualToString:@"r"]
+			        || [ch isEqualToString:@"f"]
+			        || [ch isEqualToString:@"t"]
+			        || [ch isEqualToString:@"w"]
+			        || [ch isEqualToString:@"["]
+			        || [ch isEqualToString:@"]"]
+			        || [ch isEqualToString:@"="]
+			        || [ch isEqualToString:@"+"]
+			        || [ch isEqualToString:@"-"]
+			        || [ch isEqualToString:@"0"])) {
+				if (self.owner)
+					self.owner->allow_web_focus = false;
+				egfx_macos_restore_emacs_focus(self);
+				return NO;
+			}
+		}
+
+		/* Auto-switch focus back to Emacs on Emacs Ctrl/Option chords
+		   (M-x, C-x, C-h, C-c, etc.) when IME is not actively composing,
+		   so both single-stroke commands and multi-key prefix sequences
+		   (C-x o, C-x b) complete seamlessly without an extra ESC. */
+		if ((has_ctrl || has_opt) && !has_cmd && ![self egfxHasMarkedText]) {
+			if (self.owner)
+				self.owner->allow_web_focus = false;
+			egfx_macos_restore_emacs_focus(self);
+			return NO;
+		}
+	}
+	return [super performKeyEquivalent:ev];
+}
+
+- (void)keyDown:(NSEvent *)ev
+{
+	if ([self egfxHandleEscapeKey:ev])
+		return;
+	[super keyDown:ev];
+}
+
+- (void)cancelOperation:(id)sender
+{
+	(void) sender;
+	if ([self egfxIsFocusedInWindow] && ![self egfxHasMarkedText]) {
+		if (self.owner)
+			self.owner->allow_web_focus = false;
+		[self evaluateJavaScript:
+			@"(function(){try{var a=document.activeElement;if(a&&a!==document.body&&a.blur)a.blur();}catch(e){}})();"
+		       completionHandler:nil];
+		egfx_macos_restore_emacs_focus(self);
+		return;
+	}
+	[super cancelOperation:sender];
+}
+
+@end
+
+/* -------------------------------------------------------------------------
+   Navigation / UI / ScriptMessage / Download / KVO delegate
+   ------------------------------------------------------------------------- */
+
+@interface EgfxWKDelegate : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate>
+@property (nonatomic, assign) egfx_wv_t *owner;
+- (void)detachDownloadProgress:(EgfxWKDownloadItem *)item;
+@end
+
+static BOOL
+egfx_macos_is_tls_error (NSError *err)
+{
+	if (!err || ![err.domain isEqualToString:NSURLErrorDomain])
+		return NO;
+	NSInteger c = err.code;
+	return (c == NSURLErrorSecureConnectionFailed
+	        || c == NSURLErrorServerCertificateHasBadDate
+	        || c == NSURLErrorServerCertificateUntrusted
+	        || c == NSURLErrorServerCertificateHasUnknownRoot
+	        || c == NSURLErrorServerCertificateNotYetValid
+	        || c == NSURLErrorClientCertificateRejected
+	        || c == NSURLErrorClientCertificateRequired);
+}
+
+static BOOL
+egfx_macos_should_ignore_nav_error (NSError *err)
+{
+	if (!err)
+		return YES;
+	if ([err.domain isEqualToString:NSURLErrorDomain] && err.code == NSURLErrorCancelled)
+		return YES;
+	/* WebKitErrorDomain: 102 = FrameLoadInterruptedByPolicyChange (e.g. download),
+	   204 = PlugInWillHandleLoad. */
+	if ([err.domain isEqualToString:@"WebKitErrorDomain"]
+	    && (err.code == 102 || err.code == 204))
+		return YES;
+	return NO;
+}
+
+@implementation EgfxWKDelegate
+
+- (void)detachDownloadProgress:(EgfxWKDownloadItem *)item
+{
+	if (!item || !item.observingProgress)
+		return;
+	if (@available(macOS 11.3, *)) {
+		WKDownload *dl = (WKDownload *) item.download;
+		if (dl && dl.progress) {
+			@try {
+				[dl.progress removeObserver:self
+				                 forKeyPath:@"completedUnitCount"
+				                    context:kEgfxWvDlKVOContext];
+			} @catch (NSException *ex) {
+				(void) ex;
+			}
+		}
+	}
+	item.observingProgress = NO;
+}
+
+- (EgfxWKDownloadItem *)findDownloadItem:(id)download
+{
+	egfx_wv_t *wv = self.owner;
+	if (!wv || !wv->downloads || !download)
+		return nil;
+	for (NSNumber *k in wv->downloads) {
+		EgfxWKDownloadItem *it = wv->downloads[k];
+		if (it.download == download)
+			return it;
+	}
+	return nil;
+}
+
+- (void)attachDownload:(id)download API_AVAILABLE(macos(11.3))
+{
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed || !download)
+		return;
+	WKDownload *dl = (WKDownload *) download;
+	EgfxWKDownloadItem *item = [[EgfxWKDownloadItem alloc] init];
+	item.dlId = ++wv->next_req_id;
+	item.download = dl;
+	item.url = dl.originalRequest.URL.absoluteString ?: @"";
+	item.filename = @"";
+	item.path = @"";
+	item.received = 0;
+	item.total = -1;
+	item.lastEmitSec = 0.0;
+	wv->downloads[@(item.dlId)] = item;
+	dl.delegate = self;
+	if (dl.progress) {
+		[dl.progress addObserver:self
+		              forKeyPath:@"completedUnitCount"
+		                 options:NSKeyValueObservingOptionNew
+		                 context:kEgfxWvDlKVOContext];
+		item.observingProgress = YES;
+	}
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context
+{
+	if (context == kEgfxWvDlKVOContext) {
+		egfx_wv_t *wv = self.owner;
+		if (!wv || wv->destroyed || !wv->downloads)
+			return;
+		if (@available(macOS 11.3, *)) {
+			NSProgress *prog = [object isKindOfClass:[NSProgress class]] ? (NSProgress *) object : nil;
+			if (!prog)
+				return;
+			for (NSNumber *k in [wv->downloads allKeys]) {
+				EgfxWKDownloadItem *it = wv->downloads[k];
+				WKDownload *dl = (WKDownload *) it.download;
+				if (dl && dl.progress == prog) {
+					int64_t rcv = (int64_t) prog.completedUnitCount;
+					int64_t tot = prog.totalUnitCount > 0 ? (int64_t) prog.totalUnitCount : it.total;
+					it.received = rcv;
+					it.total = tot;
+					double now = egfx_wv_now_sec();
+					if (now - it.lastEmitSec >= 0.1 || (tot > 0 && rcv >= tot)) {
+						it.lastEmitSec = now;
+						egfx_wv_emit_download(wv, it, "progress", "");
+					}
+					break;
+				}
+			}
+		}
+		return;
+	}
+	if (context != kEgfxWvKVOContext) {
+		[super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+		return;
+	}
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed || !wv->webview)
+		return;
+	if ([keyPath isEqualToString:@"title"]) {
+		if (wv->cbs.on_title_changed) {
+			const char *t = wv->webview.title ? [wv->webview.title UTF8String] : "";
+			wv->cbs.on_title_changed(wv->cb_ctx, t ? t : "");
+		}
+	} else {
+		egfx_wv_emit_nav(wv);
+	}
+}
+
+/* --- WKScriptMessageHandler --- */
+
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message
+{
+	(void) userContentController;
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed || !message)
+		return;
+	NSString *body = [message.body isKindOfClass:[NSString class]]
+		? (NSString *) message.body
+		: [message.body description];
+	if (!body)
+		return;
+	const char *u = [body UTF8String];
+	if (!u)
+		return;
+
+	if (strncmp(u, "egfx:find:", 10) == 0) {
+		int found = 0, idx = 0, total = 0;
+		if (sscanf(u + 10, "%d:%d:%d", &found, &idx, &total) == 3) {
+			if (wv->cbs.on_find_result)
+				wv->cbs.on_find_result(wv->cb_ctx, found != 0, total, idx);
+		}
+		return;
+	}
+	if (strncmp(u, "egfx:audio:", 11) == 0) {
+		int playing = 0, muted = 0;
+		if (sscanf(u + 11, "%d:%d", &playing, &muted) == 2) {
+			bool pl = playing != 0;
+			bool mu = (muted != 0) || wv->muted;
+			if (pl != wv->playing_audio || mu != wv->muted) {
+				wv->playing_audio = pl;
+				wv->muted = mu;
+				if (wv->cbs.on_audio_changed)
+					wv->cbs.on_audio_changed(wv->cb_ctx, wv->playing_audio, wv->muted);
+			}
+		}
+		return;
+	}
+	if (wv->cbs.on_web_message)
+		wv->cbs.on_web_message(wv->cb_ctx, u);
+}
+
+/* --- WKNavigationDelegate --- */
+
+- (void)webView:(WKWebView *)webView
+decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler
+{
+	(void) webView;
+	if (@available(macOS 11.3, *)) {
+		if (navigationAction.shouldPerformDownload) {
+			decisionHandler(WKNavigationActionPolicyDownload);
+			return;
+		}
+	}
+	NSURL *url = navigationAction.request.URL;
+	NSString *scheme = [url.scheme lowercaseString];
+	if (!scheme || [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]
+	    || [scheme isEqualToString:@"file"] || [scheme isEqualToString:@"about"]
+	    || [scheme isEqualToString:@"data"] || [scheme isEqualToString:@"blob"]) {
+		decisionHandler(WKNavigationActionPolicyAllow);
+		return;
+	}
+	if (url)
+		[[NSWorkspace sharedWorkspace] openURL:url];
+	decisionHandler(WKNavigationActionPolicyCancel);
+}
+
+- (void)webView:(WKWebView *)webView
+decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
+decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler
+{
+	(void) webView;
+	BOOL force_dl = !navigationResponse.canShowMIMEType;
+	if (!force_dl && [navigationResponse.response isKindOfClass:[NSHTTPURLResponse class]]) {
+		NSHTTPURLResponse *hr = (NSHTTPURLResponse *) navigationResponse.response;
+		NSString *cd = hr.allHeaderFields[@"Content-Disposition"]
+			?: hr.allHeaderFields[@"content-disposition"];
+		if ([cd isKindOfClass:[NSString class]]) {
+			NSString *low = [[cd stringByTrimmingCharactersInSet:
+			                  [NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+			if ([low hasPrefix:@"attachment"])
+				force_dl = YES;
+		}
+	}
+	if (force_dl) {
+		if (@available(macOS 11.3, *)) {
+			decisionHandler(WKNavigationResponsePolicyDownload);
+			return;
+		}
+	}
+	decisionHandler(WKNavigationResponsePolicyAllow);
+}
+
+- (void)webView:(WKWebView *)webView
+navigationAction:(WKNavigationAction *)navigationAction
+didBecomeDownload:(WKDownload *)download API_AVAILABLE(macos(11.3))
+{
+	(void) webView; (void) navigationAction;
+	[self attachDownload:download];
+}
+
+- (void)webView:(WKWebView *)webView
+navigationResponse:(WKNavigationResponse *)navigationResponse
+didBecomeDownload:(WKDownload *)download API_AVAILABLE(macos(11.3))
+{
+	(void) webView; (void) navigationResponse;
+	[self attachDownload:download];
+}
+
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation
+{
+	(void) navigation;
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed)
+		return;
+	if (wv->muted) {
+		[webView evaluateJavaScript:@"window.__egfxBridge&&window.__egfxBridge.setMuted(true);"
+		          completionHandler:nil];
+	}
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation
+{
+	(void) navigation;
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed)
+		return;
+	if (wv->muted) {
+		[webView evaluateJavaScript:@"window.__egfxBridge&&window.__egfxBridge.setMuted(true);"
+		          completionHandler:nil];
+	}
+}
+
+- (void)webView:(WKWebView *)webView
+didFailProvisionalNavigation:(WKNavigation *)navigation
+withError:(NSError *)error
+{
+	(void) navigation;
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed || !wv->cbs.on_load_error || egfx_macos_should_ignore_nav_error(error))
+		return;
+	NSString *failUrl = error.userInfo[NSURLErrorFailingURLStringErrorKey];
+	if (!failUrl || failUrl.length == 0)
+		failUrl = webView.URL.absoluteString ?: @"";
+	const char *u = [failUrl UTF8String] ?: "";
+	const char *m = error.localizedDescription ? [error.localizedDescription UTF8String] : "Navigation failed";
+	wv->cbs.on_load_error(wv->cb_ctx, u, (int) error.code, m ? m : "",
+	                      egfx_macos_is_tls_error(error) ? true : false, false);
+}
+
+- (void)webView:(WKWebView *)webView
+didFailNavigation:(WKNavigation *)navigation
+withError:(NSError *)error
+{
+	(void) navigation;
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed || !wv->cbs.on_load_error || egfx_macos_should_ignore_nav_error(error))
+		return;
+	NSString *failUrl = error.userInfo[NSURLErrorFailingURLStringErrorKey];
+	if (!failUrl || failUrl.length == 0)
+		failUrl = webView.URL.absoluteString ?: @"";
+	const char *u = [failUrl UTF8String] ?: "";
+	const char *m = error.localizedDescription ? [error.localizedDescription UTF8String] : "Navigation failed";
+	wv->cbs.on_load_error(wv->cb_ctx, u, (int) error.code, m ? m : "",
+	                      egfx_macos_is_tls_error(error) ? true : false, false);
+}
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView
+{
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed || !wv->cbs.on_load_error)
+		return;
+	NSString *u = webView.URL.absoluteString ?: @"";
+	wv->cbs.on_load_error(wv->cb_ctx, [u UTF8String] ?: "", -1,
+	                      "Web content process terminated", false, true);
+}
+
+- (void)webView:(WKWebView *)webView
+didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge
+completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential * _Nullable))completionHandler
+{
+	(void) webView;
+	egfx_wv_t *wv = self.owner;
+	NSString *method = challenge.protectionSpace.authenticationMethod;
+	if (!wv || wv->destroyed || !wv->cbs.on_auth_request
+	    || !([method isEqualToString:NSURLAuthenticationMethodHTTPBasic]
+	         || [method isEqualToString:NSURLAuthenticationMethodHTTPDigest])) {
+		completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+		return;
+	}
+	int64_t req_id = ++wv->next_req_id;
+	EgfxWKPendingAuth *pa = [[EgfxWKPendingAuth alloc] init];
+	pa.handler = completionHandler;
+	wv->pending_auths[@(req_id)] = pa;
+
+	NSString *host = challenge.protectionSpace.host ?: @"";
+	NSString *realm = challenge.protectionSpace.realm ?: @"";
+	bool is_proxy = challenge.protectionSpace.isProxy ? true : false;
+	wv->cbs.on_auth_request(wv->cb_ctx, req_id,
+	                        [host UTF8String] ?: "",
+	                        [realm UTF8String] ?: "",
+	                        is_proxy);
+}
+
+/* --- WKDownloadDelegate --- */
+
+- (void)download:(WKDownload *)download
+decideDestinationUsingResponse:(NSURLResponse *)response
+suggestedFilename:(NSString *)suggestedFilename
+completionHandler:(void (^)(NSURL * _Nullable destination))completionHandler API_AVAILABLE(macos(11.3))
+{
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed) {
+		completionHandler(nil);
+		return;
+	}
+	EgfxWKDownloadItem *item = [self findDownloadItem:download];
+	if (!item) {
+		[self attachDownload:download];
+		item = [self findDownloadItem:download];
+	}
+	const char *sug = (suggestedFilename && suggestedFilename.length > 0)
+		? [suggestedFilename UTF8String] : "download";
+	char *dest_c = egfx_wv_make_unique_path(wv->download_dir, sug);
+	if (!dest_c) {
+		completionHandler(nil);
+		return;
+	}
+	NSString *dest = [NSString stringWithUTF8String:dest_c];
+	free(dest_c);
+	if (!dest) {
+		completionHandler(nil);
+		return;
+	}
+	if (item) {
+		if (response.URL.absoluteString.length > 0)
+			item.url = response.URL.absoluteString;
+		item.filename = [dest lastPathComponent];
+		item.path = dest;
+		item.total = response.expectedContentLength > 0
+			? (int64_t) response.expectedContentLength : -1;
+		item.received = 0;
+		item.lastEmitSec = egfx_wv_now_sec();
+		egfx_wv_emit_download(wv, item, "started", "");
+	}
+	completionHandler([NSURL fileURLWithPath:dest]);
+}
+
+- (void)downloadDidFinish:(WKDownload *)download API_AVAILABLE(macos(11.3))
+{
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed)
+		return;
+	EgfxWKDownloadItem *item = [self findDownloadItem:download];
+	if (!item)
+		return;
+	[self detachDownloadProgress:item];
+	if (download.progress && download.progress.completedUnitCount > 0)
+		item.received = (int64_t) download.progress.completedUnitCount;
+	if (item.total <= 0 && item.received > 0)
+		item.total = item.received;
+	egfx_wv_emit_download(wv, item, "completed", "");
+	[wv->downloads removeObjectForKey:@(item.dlId)];
+}
+
+- (void)download:(WKDownload *)download
+didFailWithError:(NSError *)error
+resumeData:(NSData *)resumeData API_AVAILABLE(macos(11.3))
+{
+	(void) resumeData;
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed)
+		return;
+	EgfxWKDownloadItem *item = [self findDownloadItem:download];
+	if (!item)
+		return;
+	[self detachDownloadProgress:item];
+	bool is_cancel = item.canceled
+		|| ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled);
+	const char *msg = is_cancel ? ""
+		: (error.localizedDescription ? [error.localizedDescription UTF8String] : "Download failed");
+	egfx_wv_emit_download(wv, item, is_cancel ? "canceled" : "failed", msg ? msg : "");
+	[wv->downloads removeObjectForKey:@(item.dlId)];
+}
+
+/* --- WKUIDelegate --- */
+
+- (WKWebView *)webView:(WKWebView *)webView
+createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+   forNavigationAction:(WKNavigationAction *)navigationAction
+        windowFeatures:(WKWindowFeatures *)windowFeatures
+{
+	(void) webView; (void) configuration; (void) windowFeatures;
+	egfx_wv_t *wv = self.owner;
+	if (wv && !wv->destroyed && wv->cbs.on_new_window) {
+		NSString *u = navigationAction.request.URL.absoluteString;
+		if (u && u.length > 0)
+			wv->cbs.on_new_window(wv->cb_ctx, [u UTF8String]);
+	}
+	return nil;
+}
+
+- (void)webView:(WKWebView *)webView
+runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler
+{
+	(void) frame;
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed) {
+		completionHandler(nil);
+		return;
+	}
+	BOOL allow_multi = parameters.allowsMultipleSelection;
+	BOOL allow_dirs = NO;
+	if ([parameters respondsToSelector:@selector(allowsDirectories)])
+		allow_dirs = parameters.allowsDirectories;
+
+	int64_t req_id = ++wv->next_req_id;
+	EgfxWKPendingFileChooser *pf = [[EgfxWKPendingFileChooser alloc] init];
+	pf.handler = completionHandler;
+	wv->pending_files[@(req_id)] = pf;
+
+	if (wv->emacs_file_chooser && wv->cbs.on_file_chooser) {
+		wv->cbs.on_file_chooser(wv->cb_ctx, req_id,
+		                        allow_multi ? true : false,
+		                        allow_dirs ? true : false);
+		return;
+	}
+
+	NSOpenPanel *panel = [NSOpenPanel openPanel];
+	panel.canChooseFiles = YES;
+	panel.canChooseDirectories = allow_dirs;
+	panel.allowsMultipleSelection = allow_multi;
+	EgfxWKDelegate *del = self;
+	void (^finish)(NSModalResponse) = ^(NSModalResponse resp) {
+		egfx_wv_t *live = del.owner;
+		EgfxWKPendingFileChooser *item = (live && live->pending_files)
+			? live->pending_files[@(req_id)] : pf;
+		if (live && live->pending_files)
+			[live->pending_files removeObjectForKey:@(req_id)];
+		[item completeWithURLs:(resp == NSModalResponseOK ? panel.URLs : nil)];
+	};
+	if (webView.window)
+		[panel beginSheetModalForWindow:webView.window completionHandler:finish];
+	else
+		[panel beginWithCompletionHandler:finish];
+}
+
+- (void)webView:(WKWebView *)webView
+runJavaScriptAlertPanelWithMessage:(NSString *)message
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(void))completionHandler
+{
+	(void) webView; (void) frame;
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed || !wv->cbs.on_js_dialog) {
+		completionHandler();
+		return;
+	}
+	int64_t req_id = ++wv->next_req_id;
+	EgfxWKPendingDialog *pd = [[EgfxWKPendingDialog alloc] init];
+	pd.kind = EGFX_DLG_ALERT;
+	pd.alertHandler = completionHandler;
+	wv->pending_dialogs[@(req_id)] = pd;
+	wv->cbs.on_js_dialog(wv->cb_ctx, req_id, "alert",
+	                     message ? [message UTF8String] : "", "");
+}
+
+- (void)webView:(WKWebView *)webView
+runJavaScriptConfirmPanelWithMessage:(NSString *)message
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(BOOL result))completionHandler
+{
+	(void) webView; (void) frame;
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed || !wv->cbs.on_js_dialog) {
+		completionHandler(NO);
+		return;
+	}
+	int64_t req_id = ++wv->next_req_id;
+	EgfxWKPendingDialog *pd = [[EgfxWKPendingDialog alloc] init];
+	pd.kind = EGFX_DLG_CONFIRM;
+	pd.confirmHandler = completionHandler;
+	wv->pending_dialogs[@(req_id)] = pd;
+	wv->cbs.on_js_dialog(wv->cb_ctx, req_id, "confirm",
+	                     message ? [message UTF8String] : "", "");
+}
+
+- (void)webView:(WKWebView *)webView
+runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt
+    defaultText:(NSString *)defaultText
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(NSString * _Nullable result))completionHandler
+{
+	(void) webView; (void) frame;
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed || !wv->cbs.on_js_dialog) {
+		completionHandler(nil);
+		return;
+	}
+	int64_t req_id = ++wv->next_req_id;
+	EgfxWKPendingDialog *pd = [[EgfxWKPendingDialog alloc] init];
+	pd.kind = EGFX_DLG_PROMPT;
+	pd.promptHandler = completionHandler;
+	wv->pending_dialogs[@(req_id)] = pd;
+	wv->cbs.on_js_dialog(wv->cb_ctx, req_id, "prompt",
+	                     prompt ? [prompt UTF8String] : "",
+	                     defaultText ? [defaultText UTF8String] : "");
+}
+
+- (void)webView:(WKWebView *)webView
+requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin
+initiatedByFrame:(WKFrameInfo *)frame
+type:(WKMediaCaptureType)type
+decisionHandler:(void (^)(WKPermissionDecision decision))decisionHandler API_AVAILABLE(macos(12.0))
+{
+	(void) webView; (void) frame;
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed || !wv->cbs.on_permission_request) {
+		decisionHandler(WKPermissionDecisionDeny);
+		return;
+	}
+	const char *kind = "other";
+	if (type == WKMediaCaptureTypeCamera)
+		kind = "camera";
+	else if (type == WKMediaCaptureTypeMicrophone)
+		kind = "microphone";
+	else if (type == WKMediaCaptureTypeCameraAndMicrophone)
+		kind = "camera-microphone";
+
+	int64_t req_id = ++wv->next_req_id;
+	EgfxWKPendingPerm *pp = [[EgfxWKPendingPerm alloc] init];
+	pp.handler = ^(BOOL allow) {
+		decisionHandler(allow ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
+	};
+	wv->pending_perms[@(req_id)] = pp;
+
+	NSString *orig = [NSString stringWithFormat:@"%@://%@%@",
+	                  origin.protocol ?: @"https",
+	                  origin.host ?: @"",
+	                  origin.port > 0 ? [NSString stringWithFormat:@":%ld", (long) origin.port] : @""];
+	wv->cbs.on_permission_request(wv->cb_ctx, req_id, [orig UTF8String] ?: "", kind);
+}
+
+@end
+
+/* -------------------------------------------------------------------------
+   Public C backend implementation
+   ------------------------------------------------------------------------- */
+
+static NSArray<NSString *> *
+egfx_wv_kvo_keys (void)
+{
+	return @[ @"title", @"URL", @"loading", @"estimatedProgress",
+	          @"canGoBack", @"canGoForward" ];
+}
+
+bool
+egfx_wv_backend_available (void)
+{
+	return true;
+}
+
+const char *
+egfx_wv_backend_name (void)
+{
+	return "wkwebview";
+}
+
+const char *
+egfx_wv_capabilities (void)
+{
+	if (@available(macOS 14.0, *))
+		return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools";
+	return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,user-agent,user-scripts,color-scheme,print,pdf,screenshot,devtools";
+}
+
+static NSSet<NSString *> *
+egfx_macos_cache_data_types (void)
+{
+	NSMutableSet<NSString *> *types = [NSMutableSet setWithObjects:
+		WKWebsiteDataTypeDiskCache,
+		WKWebsiteDataTypeMemoryCache,
+		WKWebsiteDataTypeOfflineWebApplicationCache,
+		nil];
+	if (@available(macOS 11.3, *))
+		[types addObject:WKWebsiteDataTypeFetchCache];
+	return types;
+}
+
+static void
+egfx_macos_write_ua_stamp (NSString *pdir, NSString *eff)
+{
+	if (!pdir || pdir.length == 0 || !eff || eff.length == 0)
+		return;
+	[[NSFileManager defaultManager] createDirectoryAtPath:pdir
+	                          withIntermediateDirectories:YES
+	                                           attributes:nil
+	                                                error:nil];
+	NSString *stamp_path = [pdir stringByAppendingPathComponent:@".ua-cache-stamp"];
+	[eff writeToFile:stamp_path
+	      atomically:YES
+	        encoding:NSUTF8StringEncoding
+	           error:nil];
+}
+
+static void
+egfx_macos_finish_cache_flush (EgfxWKWebView *view)
+{
+	egfx_wv_t *live = view ? view.owner : NULL;
+	if (!live || live->destroyed)
+		return;
+	if (live->cache_flush_pending > 0)
+		live->cache_flush_pending--;
+	if (live->cache_flush_pending > 0)
+		return;
+	NSURL *u = live->deferred_url;
+	live->deferred_url = nil;
+	bool want_reload = live->deferred_reload_origin;
+	live->deferred_reload_origin = false;
+	if (u) {
+		if (u.isFileURL) {
+			NSURL *dir = [u URLByDeletingLastPathComponent];
+			[view loadFileURL:u allowingReadAccessToURL:dir ?: u];
+		} else {
+			NSURLRequest *req = [NSURLRequest requestWithURL:u
+			                                     cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+			                                 timeoutInterval:60.0];
+			[view loadRequest:req];
+		}
+	} else if (want_reload) {
+		[view reloadFromOrigin];
+	}
+}
+
+static NSString *
+egfx_macos_default_safari_app_name (void)
+{
+	static NSString *cached = nil;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		NSString *ver = nil;
+		NSBundle *safari = [NSBundle bundleWithPath:@"/Applications/Safari.app"];
+		if (safari) {
+			id v = [safari objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+			if ([v isKindOfClass:[NSString class]] && [(NSString *) v length] > 0)
+				ver = (NSString *) v;
+		}
+		if (!ver)
+			ver = @"18.0";
+		cached = [NSString stringWithFormat:@"Version/%@ Safari/605.1.15", ver];
+	});
+	return cached;
+}
+
+egfx_wv_t *
+egfx_wv_create (const egfx_raw_window_handle_t *raw,
+                const egfx_wv_config_t *cfg_in,
+                const egfx_wv_callbacks_t *cbs,
+                void *cb_ctx)
+{
+	if (!raw || raw->platform != EGFX_PLATFORM_MACOS || !raw->handle.macos.ns_view)
+		return NULL;
+	@autoreleasepool {
+		NSView *parent = (__bridge NSView *) raw->handle.macos.ns_view;
+		egfx_wv_t *wv = calloc(1, sizeof *wv);
+		if (!wv)
+			return NULL;
+		if (cbs)
+			wv->cbs = *cbs;
+		wv->cb_ctx = cb_ctx;
+		wv->parent_view = parent;
+		wv->downloads       = [[NSMutableDictionary alloc] init];
+		wv->pending_dialogs = [[NSMutableDictionary alloc] init];
+		wv->pending_auths   = [[NSMutableDictionary alloc] init];
+		wv->pending_perms   = [[NSMutableDictionary alloc] init];
+		wv->pending_files   = [[NSMutableDictionary alloc] init];
+
+		const char *profile_dir = (cfg_in && cfg_in->profile_dir) ? cfg_in->profile_dir : NULL;
+		if (profile_dir && profile_dir[0])
+			wv->profile_dir = egfx_cstr_dup(profile_dir);
+		if (cfg_in && cfg_in->download_dir && cfg_in->download_dir[0])
+			wv->download_dir = egfx_cstr_dup(cfg_in->download_dir);
+		if (cfg_in) {
+			wv->emacs_file_chooser = cfg_in->emacs_file_chooser;
+			wv->ephemeral = cfg_in->ephemeral;
+		}
+
+		EgfxWKDelegate *del = [[EgfxWKDelegate alloc] init];
+		del.owner = wv;
+
+		WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+		cfg.applicationNameForUserAgent = egfx_macos_default_safari_app_name();
+		cfg.defaultWebpagePreferences.allowsContentJavaScript = YES;
+		cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+		if ([cfg.preferences respondsToSelector:@selector(setElementFullscreenEnabled:)]) {
+			if (@available(macOS 12.3, *))
+				cfg.preferences.elementFullscreenEnabled = YES;
+		}
+		if (wv->ephemeral) {
+			cfg.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+		} else if (profile_dir && profile_dir[0]) {
+			if (@available(macOS 14.0, *)) {
+				if ([WKWebsiteDataStore respondsToSelector:@selector(dataStoreForIdentifier:)]) {
+					NSUUID *uuid = egfx_uuid_from_profile(profile_dir);
+					cfg.websiteDataStore = [WKWebsiteDataStore dataStoreForIdentifier:uuid];
+				} else {
+					cfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+				}
+			} else {
+				cfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+			}
+		} else {
+			cfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+		}
+		if (cfg_in && cfg_in->proxy && cfg_in->proxy[0])
+			egfx_macos_apply_proxy(cfg.websiteDataStore, cfg_in->proxy);
+
+		/* Register shared document-start JS bridge and message handler. */
+		WKUserContentController *ucc = cfg.userContentController ?: [[WKUserContentController alloc] init];
+		cfg.userContentController = ucc;
+		[ucc addScriptMessageHandler:del name:@"egfx"];
+		NSString *js1 = [NSString stringWithUTF8String:EGFX_WV_BOOTSTRAP_JS_PART1];
+		NSString *js2 = [NSString stringWithUTF8String:EGFX_WV_BOOTSTRAP_JS_PART2];
+		NSString *js3 = [NSString stringWithUTF8String:EGFX_WV_BOOTSTRAP_JS_PART3];
+		NSString *js4 = [NSString stringWithUTF8String:EGFX_WV_BOOTSTRAP_JS_PART4];
+		NSString *js5 = [NSString stringWithUTF8String:EGFX_WV_BOOTSTRAP_JS_PART5];
+		if (js1 && js2 && js3 && js4 && js5) {
+			NSString *full_js = [[[[js1 stringByAppendingString:js2]
+			                       stringByAppendingString:js3]
+			                      stringByAppendingString:js4]
+			                     stringByAppendingString:js5];
+			WKUserScript *us = [[WKUserScript alloc] initWithSource:full_js
+			                                          injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+			                                       forMainFrameOnly:YES];
+			wv->bootstrap_script = us;
+			[ucc addUserScript:us];
+		}
+
+		NSRect bounds = parent.bounds;
+		if (bounds.size.width < 1.0 || bounds.size.height < 1.0)
+			bounds = NSMakeRect(0, 0, 640, 480);
+
+		EgfxWKWebView *view = [[EgfxWKWebView alloc] initWithFrame:bounds configuration:cfg];
+		view.owner = wv;
+		view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+		view.allowsMagnification = YES;
+		view.allowsBackForwardNavigationGestures = YES;
+		if (@available(macOS 13.3, *)) {
+			if ([view respondsToSelector:@selector(setInspectable:)])
+				view.inspectable = YES;
+		}
+		view.navigationDelegate = del;
+		view.UIDelegate = del;
+		if (cfg_in && cfg_in->user_agent && cfg_in->user_agent[0]) {
+			NSString *ua = [NSString stringWithUTF8String:cfg_in->user_agent];
+			if (ua && ua.length > 0)
+				view.customUserAgent = ua;
+		}
+
+		for (NSString *k in egfx_wv_kvo_keys()) {
+			[view addObserver:del
+			       forKeyPath:k
+			          options:NSKeyValueObservingOptionNew
+			          context:kEgfxWvKVOContext];
+		}
+
+		wv->webview = view;
+		wv->delegate = del;
+		[parent addSubview:view];
+
+		/* Automatically invalidate stale HTTP disk/memory cache (preserving
+		   cookies and logins) whenever the profile's effective UA changes
+		   (e.g. upgrading from an older version or macOS Safari update). */
+		if (!wv->ephemeral && profile_dir && profile_dir[0]) {
+			NSString *pdir = [NSString stringWithUTF8String:profile_dir];
+			if (pdir && pdir.length > 0) {
+				NSString *eff = (view.customUserAgent && view.customUserAgent.length > 0)
+					? view.customUserAgent
+					: egfx_macos_default_safari_app_name();
+				NSString *stamp_path = [pdir stringByAppendingPathComponent:@".ua-cache-stamp"];
+				NSString *prev = [NSString stringWithContentsOfFile:stamp_path
+				                                           encoding:NSUTF8StringEncoding
+				                                              error:nil];
+				NSString *prev_trim = prev
+					? [prev stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+					: nil;
+				if (!prev_trim || ![prev_trim isEqualToString:eff]) {
+					WKWebsiteDataStore *store = view.configuration.websiteDataStore;
+					if (store) {
+						wv->cache_flush_pending++;
+						EgfxWKWebView *captured_view = view;
+						[store removeDataOfTypes:egfx_macos_cache_data_types()
+						           modifiedSince:[NSDate dateWithTimeIntervalSince1970:0.0]
+						       completionHandler:^{
+							egfx_macos_write_ua_stamp(pdir, eff);
+							egfx_macos_finish_cache_flush(captured_view);
+						}];
+					}
+				}
+			}
+		}
+		return wv;
+	}
+}
+
+void
+egfx_wv_resize (egfx_wv_t *wv, int phys_w, int phys_h, double scale)
+{
+	(void) phys_w; (void) phys_h; (void) scale;
+	if (!wv || wv->destroyed || !wv->webview)
+		return;
+	@autoreleasepool {
+		NSView *parent = wv->parent_view;
+		if (parent) {
+			NSRect b = parent.bounds;
+			if (b.size.width >= 1.0 && b.size.height >= 1.0)
+				wv->webview.frame = b;
+		}
+	}
+}
+
+void
+egfx_wv_destroy (egfx_wv_t *wv)
+{
+	if (!wv)
+		return;
+	wv->destroyed = true;
+	@autoreleasepool {
+		/* Flush all pending completionHandlers so WebKit never asserts on dealloc. */
+		for (NSNumber *k in [wv->pending_dialogs allKeys])
+			[wv->pending_dialogs[k] completeWithOk:NO text:nil];
+		[wv->pending_dialogs removeAllObjects];
+
+		for (NSNumber *k in [wv->pending_auths allKeys])
+			[wv->pending_auths[k] completeWithOk:NO user:@"" pass:@""];
+		[wv->pending_auths removeAllObjects];
+
+		for (NSNumber *k in [wv->pending_perms allKeys])
+			[wv->pending_perms[k] completeWithAllow:NO];
+		[wv->pending_perms removeAllObjects];
+
+		for (NSNumber *k in [wv->pending_files allKeys])
+			[wv->pending_files[k] completeWithURLs:nil];
+		[wv->pending_files removeAllObjects];
+
+		EgfxWKDelegate *del = wv->delegate;
+		for (NSNumber *k in [wv->downloads allKeys]) {
+			EgfxWKDownloadItem *it = wv->downloads[k];
+			if (del)
+				[del detachDownloadProgress:it];
+			if (@available(macOS 11.3, *)) {
+				WKDownload *dl = (WKDownload *) it.download;
+				if (dl) {
+					dl.delegate = nil;
+					[dl cancel:nil];
+				}
+			}
+		}
+		[wv->downloads removeAllObjects];
+
+		EgfxWKWebView *view = wv->webview;
+		if (view) {
+			if ([view egfxIsFocusedInWindow])
+				egfx_macos_restore_emacs_focus(view);
+			[view egfxDetachWindowObserver];
+			if (del) {
+				for (NSString *k in egfx_wv_kvo_keys()) {
+					@try {
+						[view removeObserver:del
+						          forKeyPath:k
+						             context:kEgfxWvKVOContext];
+					} @catch (NSException *ex) {
+						(void) ex;
+					}
+				}
+			}
+			[view.configuration.userContentController removeScriptMessageHandlerForName:@"egfx"];
+			[view.configuration.userContentController removeAllUserScripts];
+			[view.configuration.userContentController removeAllContentRuleLists];
+			[view stopLoading];
+			view.navigationDelegate = nil;
+			view.UIDelegate = nil;
+			view.owner = NULL;
+			[view removeFromSuperview];
+		}
+		if (del)
+			del.owner = NULL;
+		wv->webview = nil;
+		wv->delegate = nil;
+		wv->bootstrap_script = nil;
+		wv->parent_view = nil;
+		wv->downloads = nil;
+		wv->pending_dialogs = nil;
+		wv->pending_auths = nil;
+		wv->pending_perms = nil;
+		wv->pending_files = nil;
+		wv->deferred_url = nil;
+	}
+	free(wv->profile_dir);
+	free(wv->download_dir);
+	free(wv);
+}
+
+bool
+egfx_wv_load_url (egfx_wv_t *wv, const char *url)
+{
+	if (!wv || wv->destroyed || !wv->webview || !url || !url[0])
+		return false;
+	@autoreleasepool {
+		NSString *str = [NSString stringWithUTF8String:url];
+		NSURL *nsurl = str ? [NSURL URLWithString:str] : nil;
+		if (!nsurl && str) {
+			NSString *enc = [str stringByAddingPercentEncodingWithAllowedCharacters:
+			                 [NSCharacterSet URLFragmentAllowedCharacterSet]];
+			if (enc)
+				nsurl = [NSURL URLWithString:enc];
+		}
+		if (!nsurl)
+			return false;
+		if (wv->cache_flush_pending > 0) {
+			wv->deferred_url = nsurl;
+			return true;
+		}
+		if (nsurl.isFileURL) {
+			NSURL *dir = [nsurl URLByDeletingLastPathComponent];
+			[wv->webview loadFileURL:nsurl allowingReadAccessToURL:dir ?: nsurl];
+		} else {
+			NSURLRequest *req = [NSURLRequest requestWithURL:nsurl];
+			[wv->webview loadRequest:req];
+		}
+		return true;
+	}
+}
+
+bool
+egfx_wv_load_html (egfx_wv_t *wv, const char *html, const char *base_url)
+{
+	if (!wv || wv->destroyed || !wv->webview || !html)
+		return false;
+	@autoreleasepool {
+		NSString *str = [NSString stringWithUTF8String:html];
+		if (!str)
+			return false;
+		NSURL *base = nil;
+		if (base_url && base_url[0]) {
+			NSString *bs = [NSString stringWithUTF8String:base_url];
+			if (bs)
+				base = [NSURL URLWithString:bs];
+		}
+		[wv->webview loadHTMLString:str baseURL:base];
+		return true;
+	}
+}
+
+bool
+egfx_wv_go_back (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		if (!wv->webview.canGoBack)
+			return false;
+		[wv->webview goBack];
+		return true;
+	}
+}
+
+bool
+egfx_wv_go_forward (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		if (!wv->webview.canGoForward)
+			return false;
+		[wv->webview goForward];
+		return true;
+	}
+}
+
+bool
+egfx_wv_reload (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		if (wv->cache_flush_pending > 0) {
+			wv->deferred_reload_origin = true;
+			return true;
+		}
+		[wv->webview reload];
+		return true;
+	}
+}
+
+bool
+egfx_wv_reload_bypass_cache (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		if (wv->cache_flush_pending > 0) {
+			wv->deferred_reload_origin = true;
+			return true;
+		}
+		[wv->webview reloadFromOrigin];
+		return true;
+	}
+}
+
+bool
+egfx_wv_stop (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		[wv->webview stopLoading];
+		return true;
+	}
+}
+
+bool
+egfx_wv_set_zoom (egfx_wv_t *wv, double zoom)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	if (zoom < 0.25) zoom = 0.25;
+	if (zoom > 5.0)  zoom = 5.0;
+	@autoreleasepool {
+		wv->webview.pageZoom = (CGFloat) zoom;
+		return true;
+	}
+}
+
+double
+egfx_wv_get_zoom (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return 1.0;
+	@autoreleasepool {
+		return (double) wv->webview.pageZoom;
+	}
+}
+
+static NSString *
+egfx_js_result_to_nsstr (id res)
+{
+	if (!res || res == [NSNull null])
+		return @"";
+	if ([res isKindOfClass:[NSString class]])
+		return (NSString *) res;
+	if ([res isKindOfClass:[NSNumber class]])
+		return [(NSNumber *) res stringValue];
+	if ([NSJSONSerialization isValidJSONObject:res]) {
+		NSData *data = [NSJSONSerialization dataWithJSONObject:res options:0 error:nil];
+		if (data) {
+			NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+			if (s)
+				return s;
+		}
+	}
+	return [res description] ?: @"";
+}
+
+bool
+egfx_wv_eval_js (egfx_wv_t *wv, int64_t req_id, const char *script)
+{
+	if (!wv || wv->destroyed || !wv->webview || !script)
+		return false;
+	@autoreleasepool {
+		NSString *code = [NSString stringWithUTF8String:script];
+		if (!code)
+			return false;
+		EgfxWKDelegate *del = wv->delegate;
+		[wv->webview evaluateJavaScript:code completionHandler:^(id result, NSError *error) {
+			egfx_wv_t *live = del.owner;
+			if (!live || live->destroyed || !live->cbs.on_js_result)
+				return;
+			if (error) {
+				const char *msg = error.localizedDescription
+					? [error.localizedDescription UTF8String] : "JavaScript error";
+				live->cbs.on_js_result(live->cb_ctx, req_id, false, msg ? msg : "");
+			} else {
+				NSString *s = egfx_js_result_to_nsstr(result);
+				const char *u = [s UTF8String];
+				live->cbs.on_js_result(live->cb_ctx, req_id, true, u ? u : "");
+			}
+		}];
+		return true;
+	}
+}
+
+static NSString *
+egfx_macos_js_quote (NSString *s)
+{
+	NSMutableString *out = [NSMutableString stringWithCapacity:s.length + 8];
+	[out appendString:@"\""];
+	for (NSUInteger i = 0; i < s.length; i++) {
+		unichar c = [s characterAtIndex:i];
+		if (c == '\\' || c == '"')
+			[out appendFormat:@"\\%C", c];
+		else if (c == '\n')
+			[out appendString:@"\\n"];
+		else if (c == '\r')
+			[out appendString:@"\\r"];
+		else if (c < 0x20 || c == 0x2028 || c == 0x2029)
+			[out appendFormat:@"\\u%04x", c];
+		else
+			[out appendFormat:@"%C", c];
+	}
+	[out appendString:@"\""];
+	return out;
+}
+
+bool
+egfx_wv_find (egfx_wv_t *wv, const char *query, bool backward, bool case_sensitive)
+{
+	if (!wv || wv->destroyed || !wv->webview || !query)
+		return false;
+	@autoreleasepool {
+		NSString *q = [NSString stringWithUTF8String:query];
+		if (!q || q.length == 0)
+			return egfx_wv_find_clear(wv);
+		EgfxWKDelegate *del = wv->delegate;
+		NSString *quoted = egfx_macos_js_quote(q);
+		NSString *js = [NSString stringWithFormat:
+			@"(window.__egfxBridge&&window.__egfxBridge.find)?(window.__egfxBridge.find(%@,%s,%s),true):false",
+			quoted, backward ? "true" : "false", case_sensitive ? "true" : "false"];
+		[wv->webview evaluateJavaScript:js completionHandler:^(id res, NSError *err) {
+			egfx_wv_t *live = del.owner;
+			if (!live || live->destroyed)
+				return;
+			BOOL handled = (!err && [res isKindOfClass:[NSNumber class]] && [(NSNumber *) res boolValue]);
+			if (!handled) {
+				if (@available(macOS 11.0, *)) {
+					WKFindConfiguration *fc = [[WKFindConfiguration alloc] init];
+					fc.backwards = backward ? YES : NO;
+					fc.caseSensitive = case_sensitive ? YES : NO;
+					fc.wraps = YES;
+					[live->webview findString:q withConfiguration:fc
+					        completionHandler:^(WKFindResult *fres) {
+						egfx_wv_t *l2 = del.owner;
+						if (!l2 || l2->destroyed || !l2->cbs.on_find_result)
+							return;
+						bool found = fres && fres.matchFound;
+						l2->cbs.on_find_result(l2->cb_ctx, found, found ? 1 : 0, found ? 1 : 0);
+					}];
+				}
+			}
+		}];
+		return true;
+	}
+}
+
+bool
+egfx_wv_find_clear (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		[wv->webview evaluateJavaScript:
+		 @"try{if(window.__egfxBridge)window.__egfxBridge.findClear();"
+		  "var s=window.getSelection();if(s)s.removeAllRanges();}catch(e){}"
+		              completionHandler:nil];
+		return true;
+	}
+}
+
+bool
+egfx_wv_focus (egfx_wv_t *wv, bool focus_web)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		NSWindow *win = wv->webview.window;
+		if (!win)
+			return false;
+		wv->allow_web_focus = focus_web;
+		if (focus_web)
+			[win makeFirstResponder:wv->webview];
+		else
+			egfx_macos_restore_emacs_focus(wv->webview);
+		egfx_wv_sync_focus_state(wv);
+		return true;
+	}
+}
+
+bool
+egfx_wv_is_focused (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		return [wv->webview egfxIsFocusedInWindow] ? true : false;
+	}
+}
+
+char *
+egfx_wv_copy_url (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return egfx_nsstr_dup(@"");
+	@autoreleasepool {
+		return egfx_nsstr_dup(wv->webview.URL.absoluteString ?: @"");
+	}
+}
+
+char *
+egfx_wv_copy_title (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return egfx_nsstr_dup(@"");
+	@autoreleasepool {
+		return egfx_nsstr_dup(wv->webview.title ?: @"");
+	}
+}
+
+bool
+egfx_wv_is_loading (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		return wv->webview.isLoading ? true : false;
+	}
+}
+
+bool
+egfx_wv_can_go_back (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		return wv->webview.canGoBack ? true : false;
+	}
+}
+
+bool
+egfx_wv_can_go_forward (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		return wv->webview.canGoForward ? true : false;
+	}
+}
+
+bool
+egfx_wv_set_download_dir (egfx_wv_t *wv, const char *dir)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	free(wv->download_dir);
+	wv->download_dir = (dir && dir[0]) ? egfx_cstr_dup(dir) : NULL;
+	return true;
+}
+
+bool
+egfx_wv_download_cancel (egfx_wv_t *wv, int64_t dl_id)
+{
+	if (!wv || wv->destroyed || !wv->downloads)
+		return false;
+	@autoreleasepool {
+		EgfxWKDownloadItem *item = wv->downloads[@(dl_id)];
+		if (!item)
+			return false;
+		item.canceled = YES;
+		if (@available(macOS 11.3, *)) {
+			WKDownload *dl = (WKDownload *) item.download;
+			if (dl) {
+				[dl cancel:nil];
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
+bool
+egfx_wv_set_file_chooser_mode (egfx_wv_t *wv, bool use_emacs)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	wv->emacs_file_chooser = use_emacs;
+	return true;
+}
+
+bool
+egfx_wv_file_chooser_respond (egfx_wv_t *wv, int64_t req_id,
+                              bool ok, const char *const *paths, size_t npaths)
+{
+	if (!wv || wv->destroyed || !wv->pending_files)
+		return false;
+	@autoreleasepool {
+		EgfxWKPendingFileChooser *item = wv->pending_files[@(req_id)];
+		if (!item)
+			return false;
+		[wv->pending_files removeObjectForKey:@(req_id)];
+		if (!ok || !paths || npaths == 0) {
+			[item completeWithURLs:nil];
+			return true;
+		}
+		NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:npaths];
+		for (size_t i = 0; i < npaths; i++) {
+			if (!paths[i] || !paths[i][0])
+				continue;
+			NSString *p = [NSString stringWithUTF8String:paths[i]];
+			if (p)
+				[urls addObject:[NSURL fileURLWithPath:p]];
+		}
+		[item completeWithURLs:(urls.count > 0 ? urls : nil)];
+		return true;
+	}
+}
+
+bool
+egfx_wv_permission_respond (egfx_wv_t *wv, int64_t req_id, bool allow)
+{
+	if (!wv || wv->destroyed || !wv->pending_perms)
+		return false;
+	@autoreleasepool {
+		EgfxWKPendingPerm *item = wv->pending_perms[@(req_id)];
+		if (!item)
+			return false;
+		[wv->pending_perms removeObjectForKey:@(req_id)];
+		[item completeWithAllow:(allow ? YES : NO)];
+		return true;
+	}
+}
+
+bool
+egfx_wv_auth_respond (egfx_wv_t *wv, int64_t req_id,
+                      bool ok, const char *user, const char *pass)
+{
+	if (!wv || wv->destroyed || !wv->pending_auths)
+		return false;
+	@autoreleasepool {
+		EgfxWKPendingAuth *item = wv->pending_auths[@(req_id)];
+		if (!item)
+			return false;
+		[wv->pending_auths removeObjectForKey:@(req_id)];
+		NSString *u = user ? [NSString stringWithUTF8String:user] : @"";
+		NSString *p = pass ? [NSString stringWithUTF8String:pass] : @"";
+		[item completeWithOk:(ok ? YES : NO) user:(u ?: @"") pass:(p ?: @"")];
+		return true;
+	}
+}
+
+bool
+egfx_wv_dialog_respond (egfx_wv_t *wv, int64_t req_id, bool ok, const char *text)
+{
+	if (!wv || wv->destroyed || !wv->pending_dialogs)
+		return false;
+	@autoreleasepool {
+		EgfxWKPendingDialog *item = wv->pending_dialogs[@(req_id)];
+		if (!item)
+			return false;
+		[wv->pending_dialogs removeObjectForKey:@(req_id)];
+		NSString *t = text ? [NSString stringWithUTF8String:text] : nil;
+		[item completeWithOk:(ok ? YES : NO) text:t];
+		return true;
+	}
+}
+
+bool
+egfx_wv_set_muted (egfx_wv_t *wv, bool muted)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		wv->muted = muted;
+		NSString *js = muted
+			? @"window.__egfxBridge&&window.__egfxBridge.setMuted(true);"
+			: @"window.__egfxBridge&&window.__egfxBridge.setMuted(false);";
+		[wv->webview evaluateJavaScript:js completionHandler:nil];
+		if (wv->cbs.on_audio_changed)
+			wv->cbs.on_audio_changed(wv->cb_ctx, wv->playing_audio, wv->muted);
+		return true;
+	}
+}
+
+bool
+egfx_wv_is_muted (egfx_wv_t *wv)
+{
+	return wv && !wv->destroyed && wv->muted;
+}
+
+bool
+egfx_wv_is_playing_audio (egfx_wv_t *wv)
+{
+	return wv && !wv->destroyed && wv->playing_audio;
+}
+
+bool
+egfx_wv_set_user_agent (egfx_wv_t *wv, const char *ua)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		if (!ua || !ua[0]) {
+			wv->webview.customUserAgent = nil;
+		} else {
+			NSString *ns = [NSString stringWithUTF8String:ua];
+			wv->webview.customUserAgent = (ns && ns.length > 0) ? ns : nil;
+		}
+		NSString *pdir = (!wv->ephemeral && wv->profile_dir && wv->profile_dir[0])
+			? [NSString stringWithUTF8String:wv->profile_dir] : nil;
+		NSString *eff = (wv->webview.customUserAgent && wv->webview.customUserAgent.length > 0)
+			? wv->webview.customUserAgent
+			: egfx_macos_default_safari_app_name();
+		WKWebsiteDataStore *store = wv->webview.configuration.websiteDataStore;
+		if (store) {
+			wv->cache_flush_pending++;
+			EgfxWKWebView *captured_view = wv->webview;
+			[store removeDataOfTypes:egfx_macos_cache_data_types()
+			           modifiedSince:[NSDate dateWithTimeIntervalSince1970:0.0]
+			       completionHandler:^{
+				egfx_macos_write_ua_stamp(pdir, eff);
+				egfx_macos_finish_cache_flush(captured_view);
+			}];
+		}
+		return true;
+	}
+}
+
+bool
+egfx_wv_set_content_rules (egfx_wv_t *wv, const char *rules_json)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		WKUserContentController *ucc = wv->webview.configuration.userContentController;
+		if (!ucc)
+			return false;
+		uint64_t gen = ++wv->rules_gen;
+		if (!rules_json || !rules_json[0]) {
+			[ucc removeAllContentRuleLists];
+			return true;
+		}
+		NSString *jsonStr = [NSString stringWithUTF8String:rules_json];
+		if (!jsonStr || jsonStr.length == 0) {
+			[ucc removeAllContentRuleLists];
+			return true;
+		}
+		uint64_t hash = egfx_fnv1a_64(rules_json);
+		NSString *ident = [NSString stringWithFormat:@"egfx-rules-%016llx",
+		                   (unsigned long long) hash];
+		if (!g_macos_rule_cache)
+			g_macos_rule_cache = [[NSMutableDictionary alloc] init];
+		WKContentRuleList *cached = (WKContentRuleList *) g_macos_rule_cache[ident];
+		if (cached) {
+			[ucc removeAllContentRuleLists];
+			[ucc addContentRuleList:cached];
+			return true;
+		}
+		WKContentRuleListStore *store = [WKContentRuleListStore defaultStore];
+		if (!store)
+			return false;
+		EgfxWKDelegate *del = wv->delegate;
+		[store compileContentRuleListForIdentifier:ident
+		                    encodedContentRuleList:jsonStr
+		                         completionHandler:^(WKContentRuleList *ruleList, NSError *error) {
+			(void) error;
+			if (!ruleList)
+				return;
+			if (!g_macos_rule_cache)
+				g_macos_rule_cache = [[NSMutableDictionary alloc] init];
+			if (g_macos_rule_cache.count > 16)
+				[g_macos_rule_cache removeAllObjects];
+			g_macos_rule_cache[ident] = ruleList;
+			egfx_wv_t *live = del.owner;
+			if (!live || live->destroyed || !live->webview || live->rules_gen != gen)
+				return;
+			WKUserContentController *lucc = live->webview.configuration.userContentController;
+			if (lucc) {
+				[lucc removeAllContentRuleLists];
+				[lucc addContentRuleList:ruleList];
+			}
+		}];
+		return true;
+	}
+}
+
+bool
+egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoch)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		WKWebsiteDataStore *store = wv->webview.configuration.websiteDataStore;
+		if (!store)
+			return false;
+		NSMutableSet<NSString *> *types = [NSMutableSet set];
+		bool want_all = (!types_csv || !types_csv[0] || strstr(types_csv, "all") != NULL);
+		if (want_all) {
+			[types unionSet:[WKWebsiteDataStore allWebsiteDataTypes]];
+		} else {
+			if (strstr(types_csv, "cookies") != NULL)
+				[types addObject:WKWebsiteDataTypeCookies];
+			if (strstr(types_csv, "cache") != NULL) {
+				[types addObject:WKWebsiteDataTypeDiskCache];
+				[types addObject:WKWebsiteDataTypeMemoryCache];
+				[types addObject:WKWebsiteDataTypeOfflineWebApplicationCache];
+				if (@available(macOS 11.3, *))
+					[types addObject:WKWebsiteDataTypeFetchCache];
+			}
+			if (strstr(types_csv, "storage") != NULL) {
+				[types addObject:WKWebsiteDataTypeLocalStorage];
+				[types addObject:WKWebsiteDataTypeSessionStorage];
+				[types addObject:WKWebsiteDataTypeIndexedDBDatabases];
+				[types addObject:WKWebsiteDataTypeWebSQLDatabases];
+			}
+		}
+		if (types.count == 0)
+			return true;
+		NSDate *since = (since_epoch > 0.0)
+			? [NSDate dateWithTimeIntervalSince1970:since_epoch]
+			: [NSDate dateWithTimeIntervalSince1970:0.0];
+		bool touches_cache = want_all || (types_csv && strstr(types_csv, "cache") != NULL);
+		if (touches_cache) {
+			wv->cache_flush_pending++;
+			EgfxWKWebView *captured_view = wv->webview;
+			[store removeDataOfTypes:types modifiedSince:since completionHandler:^{
+				egfx_macos_finish_cache_flush(captured_view);
+			}];
+		} else {
+			[store removeDataOfTypes:types modifiedSince:since completionHandler:^{}];
+		}
+		return true;
+	}
+}
+
+bool
+egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js, const char *end_js)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		WKUserContentController *ucc = wv->webview.configuration.userContentController;
+		if (!ucc)
+			return false;
+		[ucc removeAllUserScripts];
+		if (wv->bootstrap_script)
+			[ucc addUserScript:wv->bootstrap_script];
+		if (start_js && start_js[0]) {
+			NSString *s = [NSString stringWithUTF8String:start_js];
+			if (s && s.length > 0) {
+				WKUserScript *us = [[WKUserScript alloc]
+					initWithSource:s
+					 injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+				      forMainFrameOnly:YES];
+				[ucc addUserScript:us];
+			}
+		}
+		if (end_js && end_js[0]) {
+			NSString *e = [NSString stringWithUTF8String:end_js];
+			if (e && e.length > 0) {
+				WKUserScript *us = [[WKUserScript alloc]
+					initWithSource:e
+					 injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+				      forMainFrameOnly:YES];
+				[ucc addUserScript:us];
+			}
+		}
+		return true;
+	}
+}
+
+bool
+egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		if (scheme && strcmp(scheme, "dark") == 0) {
+			wv->webview.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+		} else if (scheme && strcmp(scheme, "light") == 0) {
+			wv->webview.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+		} else {
+			wv->webview.appearance = nil;
+		}
+		return true;
+	}
+}
+
+bool
+egfx_wv_print (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		if (@available(macOS 11.0, *)) {
+			if ([wv->webview respondsToSelector:@selector(printOperationWithPrintInfo:)]) {
+				NSPrintInfo *pi = [[NSPrintInfo sharedPrintInfo] copy];
+				NSPrintOperation *op = [wv->webview printOperationWithPrintInfo:pi];
+				if (op) {
+					op.showsPrintPanel = YES;
+					op.showsProgressPanel = YES;
+					if (wv->webview.window) {
+						[op runOperationModalForWindow:wv->webview.window
+						                      delegate:nil
+						                didRunSelector:NULL
+						                   contextInfo:NULL];
+					} else {
+						[op runOperation];
+					}
+					return true;
+				}
+			}
+		}
+		[wv->webview evaluateJavaScript:@"window.print();" completionHandler:nil];
+		return true;
+	}
+}
+
+static void
+egfx_macos_ensure_parent_dir (NSString *path)
+{
+	NSString *dir = [path stringByDeletingLastPathComponent];
+	if (dir && dir.length > 0) {
+		[[NSFileManager defaultManager] createDirectoryAtPath:dir
+		                          withIntermediateDirectories:YES
+		                                           attributes:nil
+		                                                error:nil];
+	}
+}
+
+bool
+egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path)
+{
+	if (!wv || wv->destroyed || !wv->webview || !path || !path[0])
+		return false;
+	@autoreleasepool {
+		NSString *nsPath = [NSString stringWithUTF8String:path];
+		if (!nsPath || nsPath.length == 0)
+			return false;
+		egfx_macos_ensure_parent_dir(nsPath);
+		EgfxWKDelegate *del = wv->delegate;
+		if (@available(macOS 11.0, *)) {
+			if ([wv->webview respondsToSelector:@selector(createPDFWithConfiguration:completionHandler:)]) {
+				WKPDFConfiguration *pc = [[WKPDFConfiguration alloc] init];
+				[wv->webview createPDFWithConfiguration:pc
+				                      completionHandler:^(NSData *pdfData, NSError *error) {
+					egfx_wv_t *live = del.owner;
+					if (!live || live->destroyed || !live->cbs.on_export_result)
+						return;
+					const char *cp = [nsPath UTF8String] ?: "";
+					if (error || !pdfData) {
+						const char *em = error.localizedDescription
+							? [error.localizedDescription UTF8String] : "PDF export failed";
+						live->cbs.on_export_result(live->cb_ctx, req_id, false, "pdf", cp, em ?: "");
+						return;
+					}
+					NSError *werr = nil;
+					BOOL wrote = [pdfData writeToFile:nsPath options:NSDataWritingAtomic error:&werr];
+					if (!wrote) {
+						const char *em = werr.localizedDescription
+							? [werr.localizedDescription UTF8String] : "Failed to write PDF file";
+						live->cbs.on_export_result(live->cb_ctx, req_id, false, "pdf", cp, em ?: "");
+						return;
+					}
+					live->cbs.on_export_result(live->cb_ctx, req_id, true, "pdf", cp, "");
+				}];
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
+static void
+egfx_macos_take_snapshot_rect (egfx_wv_t *wv, int64_t req_id, NSString *nsPath,
+                               BOOL hasRect, CGRect rect)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return;
+	EgfxWKDelegate *del = wv->delegate;
+	NSRect origFrame = wv->webview.frame;
+	BOOL resized = NO;
+	if (hasRect && rect.size.height > origFrame.size.height + 1.0) {
+		/* Temporarily size WKWebView inside its clipping container so WebKit
+		   rasterizes off-screen tiles for full-page snapshots. */
+		wv->webview.frame = NSMakeRect(origFrame.origin.x, origFrame.origin.y,
+		                               MAX(origFrame.size.width, rect.size.width),
+		                               rect.size.height);
+		[wv->webview layoutSubtreeIfNeeded];
+		resized = YES;
+	}
+	void (^doSnap)(void) = ^{
+		egfx_wv_t *cur = del.owner;
+		if (!cur || cur->destroyed || !cur->webview)
+			return;
+		WKSnapshotConfiguration *sc = [[WKSnapshotConfiguration alloc] init];
+		if (hasRect && rect.size.width >= 1.0 && rect.size.height >= 1.0) {
+			sc.rect = rect;
+			sc.snapshotWidth = @(rect.size.width);
+		}
+		[cur->webview takeSnapshotWithConfiguration:sc
+		                          completionHandler:^(NSImage *image, NSError *error) {
+			egfx_wv_t *live = del.owner;
+			if (resized && live && !live->destroyed && live->webview) {
+				NSView *p = live->parent_view;
+				live->webview.frame = (p && p.bounds.size.width >= 1.0 && p.bounds.size.height >= 1.0)
+					? p.bounds : origFrame;
+			}
+			if (!live || live->destroyed || !live->cbs.on_export_result)
+				return;
+			const char *cp = [nsPath UTF8String] ?: "";
+			if (error || !image) {
+				const char *em = error.localizedDescription
+					? [error.localizedDescription UTF8String] : "Screenshot failed";
+				live->cbs.on_export_result(live->cb_ctx, req_id, false, "screenshot", cp, em ?: "");
+				return;
+			}
+			CGImageRef cg = [image CGImageForProposedRect:NULL context:nil hints:nil];
+			NSData *png = nil;
+			if (cg) {
+				NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cg];
+				png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+			} else {
+				NSData *tiff = [image TIFFRepresentation];
+				if (tiff) {
+					NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+					png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+				}
+			}
+			if (!png) {
+				live->cbs.on_export_result(live->cb_ctx, req_id, false, "screenshot", cp,
+				                           "Failed to encode PNG");
+				return;
+			}
+			NSError *werr = nil;
+			BOOL wrote = [png writeToFile:nsPath options:NSDataWritingAtomic error:&werr];
+			if (!wrote) {
+				const char *em = werr.localizedDescription
+					? [werr.localizedDescription UTF8String] : "Failed to write PNG file";
+				live->cbs.on_export_result(live->cb_ctx, req_id, false, "screenshot", cp, em ?: "");
+				return;
+			}
+			live->cbs.on_export_result(live->cb_ctx, req_id, true, "screenshot", cp, "");
+		}];
+	};
+	if (resized) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)),
+		               dispatch_get_main_queue(), doSnap);
+	} else {
+		doSnap();
+	}
+}
+
+bool
+egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_page)
+{
+	if (!wv || wv->destroyed || !wv->webview || !path || !path[0])
+		return false;
+	@autoreleasepool {
+		NSString *nsPath = [NSString stringWithUTF8String:path];
+		if (!nsPath || nsPath.length == 0)
+			return false;
+		egfx_macos_ensure_parent_dir(nsPath);
+		if (!full_page) {
+			egfx_macos_take_snapshot_rect(wv, req_id, nsPath, NO, CGRectNull);
+			return true;
+		}
+		EgfxWKDelegate *del = wv->delegate;
+		NSString *js = @"JSON.stringify({"
+			"w:Math.max(document.documentElement?document.documentElement.scrollWidth:0,"
+			"document.body?document.body.scrollWidth:0,window.innerWidth||800),"
+			"h:Math.min(16384,Math.max(document.documentElement?document.documentElement.scrollHeight:0,"
+			"document.body?document.body.scrollHeight:0,window.innerHeight||600))})";
+		[wv->webview evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
+			(void) error;
+			egfx_wv_t *live = del.owner;
+			if (!live || live->destroyed || !live->webview)
+				return;
+			CGFloat w = live->webview.bounds.size.width;
+			CGFloat h = live->webview.bounds.size.height;
+			if ([result isKindOfClass:[NSString class]]) {
+				NSData *d = [(NSString *) result dataUsingEncoding:NSUTF8StringEncoding];
+				NSDictionary *obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+				if ([obj isKindOfClass:[NSDictionary class]]) {
+					NSNumber *nw = obj[@"w"];
+					NSNumber *nh = obj[@"h"];
+					if ([nw isKindOfClass:[NSNumber class]] && [nw doubleValue] >= 1.0)
+						w = (CGFloat) [nw doubleValue];
+					if ([nh isKindOfClass:[NSNumber class]] && [nh doubleValue] >= 1.0)
+						h = (CGFloat) [nh doubleValue];
+				}
+			}
+			if (w > 8192.0) w = 8192.0;
+			if (h > 16384.0) h = 16384.0;
+			egfx_macos_take_snapshot_rect(live, req_id, nsPath, YES, CGRectMake(0, 0, w, h));
+		}];
+		return true;
+	}
+}
+
+bool
+egfx_wv_open_devtools (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		if (@available(macOS 13.3, *)) {
+			if ([wv->webview respondsToSelector:@selector(setInspectable:)])
+				wv->webview.inspectable = YES;
+		}
+		return true;
+	}
+}

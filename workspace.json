@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "note": "Emacs GFX Monorepo: packages/ holds core graphics engine libraries; apps/ holds standalone native-host applications; games/ holds native-accelerated games. Published packages project individually to github.com/emacs-gfx/<pkg>.",
+  "packages": {
+    "egfx": {
+      "path": "packages/egfx",
+      "role": "engine",
+      "branch": "main",
+      "repo": "emacs-gfx/egfx",
+      "url": "https://github.com/emacs-gfx/egfx.git"
+    },
+    "egfx-browser": {
+      "path": "apps/egfx-browser",
+      "role": "application",
+      "branch": "main",
+      "repo": "emacs-gfx/egfx-browser",
+      "url": "https://github.com/emacs-gfx/egfx-browser.git"
+    }
+  }
+}

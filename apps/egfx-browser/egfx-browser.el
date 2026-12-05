@@ -1,0 +1,857 @@
+;;; egfx-browser.el --- Cross-platform native WebView browser for Emacs -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 ETAF contributors
+
+;; Author: ETAF contributors
+;; Version: 0.6.0
+;; Package-Requires: ((emacs "29.1") (egfx "0.1.0"))
+;; Keywords: hypermedia, web, tools
+;; URL: https://github.com/emacs-gfx/egfx-browser
+
+;; This file is NOT part of GNU Emacs.
+
+;; This program is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+;;
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+;;
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Cross-platform native GUI web browser inside GNU Emacs 29.1+.
+;;
+;; Mounts each operating system's built-in multi-process WebView directly
+;; inside an Emacs window through `egfx''s GPU-less native container host:
+;; - macOS:   `WKWebView' (`WebKit.framework')
+;; - Linux:   `WebKitGTK' (`libwebkit2gtk-4.1.so.0' via runtime `dlopen')
+;; - Windows: Edge `WebView2' (pure C COM + runtime discovery)
+;;
+;; Each web page lives in its own Emacs buffer with a clickable compact
+;; `header-line' (leaving the user's `mode-line' intact), Emacs-first
+;; keyboard navigation, seamless native OS IME / hardware video / smooth
+;; scrolling in web focus mode, instant escape back to Emacs via `ESC' or
+;; `C-g', built-in Emacs 29 SQLite persistence (history with frecency,
+;; bookmarks with Netscape HTML import/export, per-origin zoom and
+;; permissions, downloads, and named sessions), a smart `completing-read'
+;; Omnibar with multi-engine search prefixes, closed-tab undo, tab pinning
+;; and hibernation, lazy session restoration, file uploads, counted in-page
+;; find, hover URL previews, error/crash recovery pages, HTTP auth, async
+;; JavaScript dialogs, audio mute control, ephemeral private mode, named
+;; multi-profile isolation, native content blocking, keyboard Link Hints,
+;; UserScripts/UserStyles, adaptive dark mode, Reader Mode, native print / PDF
+;; export / PNG screenshots, DevTools, live Console REPL, View Source, and
+;; deep Emacs ecosystem integration (`browse-url' routing, `bookmark.el',
+;; `org-mode' link storage & Org/Markdown clipping, and Edit with Emacs).
+;;
+;; Public API
+;;
+;; Load this package with (require 'egfx-browser) after adding this repository
+;; and `egfx' to `load-path'.  Only the interfaces listed below are supported
+;; for use by other packages.  All unlisted symbols and implementation
+;; features are internal, including names without a double hyphen.  Do not
+;; require files below lisp/ from consumers.  This Commentary is the
+;; authoritative export list; implementations and precise docstrings remain
+;; beside their definitions, and docs/manual.md contains workflows.
+;;
+;; --- Configuration, Diagnostics & Modes ---
+;;
+;; Error: egfx-browser-error
+;; Root error signaled when an `egfx-browser' operation fails.
+;;
+;; Variable: egfx-browser-home-url
+;; Default URL opened when `egfx-browser-open' is invoked with no target.
+;;
+;; Variable: egfx-browser-search-url-format
+;; URL template containing `%s' used when navigating to a plain search query.
+;;
+;; Variable: egfx-browser-search-engines
+;; Alist of search engine shortcut prefixes `(PREFIX NAME URL-FORMAT)'.
+;;
+;; Variable: egfx-browser-profile-directory
+;; Local directory storing persistent cookies, SQLite data, and site storage.
+;;
+;; Variable: egfx-browser-profiles-root
+;; Parent directory storing named `egfx-browser' profiles other than "default".
+;;
+;; Variable: egfx-browser-active-profile
+;; Name of the currently active `egfx-browser' profile.
+;;
+;; Variable: egfx-browser-adblock-enabled
+;; When non-nil, enable native content blocking for ads and trackers.
+;;
+;; Variable: egfx-browser-adblock-custom-rules
+;; List of custom content-blocking rules (domains, EasyList, or URL paths).
+;;
+;; Variable: egfx-browser-adblock-allowlist
+;; List of hostnames where `egfx-browser' content blocking is paused.
+;;
+;; Variable: egfx-browser-user-agent
+;; Default User-Agent override for new browser buffers, or nil for default.
+;;
+;; Variable: egfx-browser-user-agent-presets
+;; Alist of `(NAME . USER-AGENT-STRING)' presets for `egfx-browser-set-user-agent'.
+;;
+;; Variable: egfx-browser-proxy
+;; Optional proxy URL ("direct", http://..., socks5://...) for new views.
+;;
+;; Variable: egfx-browser-download-directory
+;; Default directory where `egfx-browser' saves downloaded files.
+;;
+;; Variable: egfx-browser-new-window-in-background
+;; When non-nil, open `target="_blank"' links in background browser buffers.
+;;
+;; Variable: egfx-browser-file-chooser-style
+;; Dialog style (`native' or `emacs') used for web file uploads.
+;;
+;; Variable: egfx-browser-permission-policy
+;; Default policy (`ask', `deny', or `allow') for web site permission requests.
+;;
+;; Variable: egfx-browser-dialog-handler
+;; Optional custom handler for JavaScript `alert', `confirm', and `prompt'.
+;;
+;; Variable: egfx-browser-find-case-sensitive
+;; When non-nil, in-page find defaults to case-sensitive matching.
+;;
+;; Variable: egfx-browser-closed-tabs-max
+;; Maximum number of recently closed tabs kept for `egfx-browser-undo-close'.
+;;
+;; Variable: egfx-browser-auto-save-session
+;; When non-nil, automatically save open `egfx-browser' tabs on Emacs exit.
+;;
+;; Variable: egfx-browser-auto-suspend-minutes
+;; Idle minutes after which hidden browser tabs are suspended, or nil.
+;;
+;; Variable: egfx-browser-zoom-step
+;; Zoom increment or decrement applied by zoom commands.
+;;
+;; Variable: egfx-browser-scroll-step
+;; Vertical scroll step in CSS pixels for line scrolling commands.
+;;
+;; Variable: egfx-browser-external-browser-function
+;; Function called with URL by `egfx-browser-open-external', or nil for `browse-url'.
+;;
+;; Variable: egfx-browser-hint-chars
+;; Alphabet of characters used to generate Link Hints labels.
+;;
+;; Variable: egfx-browser-hints-on-scroll
+;; Policy when scrolling during Link Hints (`reposition' live or `cancel').
+;;
+;; Variable: egfx-browser-auto-focus
+;; When non-nil, switch OS focus automatically based on editable page inputs.
+;;
+;; Variable: egfx-browser-menu-display
+;; Display style for `egfx-browser-menu' (`child-frame' or `side-window').
+;;
+;; Variable: egfx-browser-next-page-patterns
+;; Case-insensitive text patterns matched by `egfx-browser-next-page'.
+;;
+;; Variable: egfx-browser-prev-page-patterns
+;; Case-insensitive text patterns matched by `egfx-browser-prev-page'.
+;;
+;; Variable: egfx-browser-userscripts
+;; List of UserScript plists injected into matching web pages.
+;;
+;; Variable: egfx-browser-userstyles
+;; List of UserStyle plists injected at `document-start' into matching pages.
+;;
+;; Variable: egfx-browser-userscripts-directory
+;; Directory scanned automatically for `*.user.js' and `*.user.css' files.
+;;
+;; Variable: egfx-browser-dark-mode
+;; Dark mode policy (`auto', `always', or `never') for web pages.
+;;
+;; Variable: egfx-browser-dark-mode-stylesheet
+;; When non-nil, apply adaptive dark stylesheet to light-only web pages.
+;;
+;; Variable: egfx-browser-console-max-entries
+;; Maximum number of console log entries retained per `egfx-browser' buffer.
+;;
+;; Variable: egfx-browser-browse-url-rules
+;; Ordered alist of `(REGEXP . ACTION)' URL routing rules for `browse-url'.
+;;
+;; Variable: egfx-browser-browse-url-default-action
+;; Default routing action when no rule in `egfx-browser-browse-url-rules' matches.
+;;
+;; Variable: egfx-browser-browse-url-fallback
+;; External browser function used when routing a URL to `external'.
+;;
+;; Variable: egfx-browser-clip-org-file
+;; Optional Org file path where `egfx-browser-clip-org' appends clipped notes.
+;;
+;; Variable: egfx-browser-edit-default-mode
+;; Major mode function or URL alist used in `egfx-browser-edit-field' buffers.
+;;
+;; Variable: egfx-browser-edit-focus-web-on-commit
+;; When non-nil, hand focus back to the edited web field on `C-c C-c'.
+;;
+;; Variable: egfx-browser-mode-map
+;; Keymap active in `egfx-browser-mode' buffers.
+;;
+;; Variable: egfx-browser-downloads-mode-map
+;; Keymap active in `egfx-browser-downloads-mode' buffers.
+;;
+;; Variable: egfx-browser-bookmarks-mode-map
+;; Keymap active in `egfx-browser-bookmarks-mode' buffers.
+;;
+;; Variable: egfx-browser-history-mode-map
+;; Keymap active in `egfx-browser-history-mode' buffers.
+;;
+;; Variable: egfx-browser-tabs-mode-map
+;; Keymap active in `egfx-browser-tabs-mode' buffers.
+;;
+;; Variable: egfx-browser-console-mode-map
+;; Keymap active in `egfx-browser-console-mode' buffers.
+;;
+;; Variable: egfx-browser-edit-mode-map
+;; Keymap active in `egfx-browser-edit-mode' buffers.
+;;
+;; Hook: egfx-browser-message-hook
+;; Abnormal hook called with `(BUFFER MESSAGE)' on custom page web messages.
+;;
+;; Function: egfx-browser-available-p (&optional frame)
+;; Return non-nil when native WebView hosting is available on FRAME.
+;;;###autoload (autoload 'egfx-browser-available-p "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-capabilities (&optional buffer)
+;; Return the list of capability symbols supported by the active WebView.
+;;;###autoload (autoload 'egfx-browser-capabilities "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-doctor ()
+;; Display an interactive diagnostic report and return structured
+;; capability facts (`:required', `:optional', `:ready') for
+;; `egfx-browser'.
+;;;###autoload (autoload 'egfx-browser-doctor "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-menu ()
+;; Open the interactive `transient' command menu (`?' or `C-c ;') with live status.
+;;;###autoload (autoload 'egfx-browser-menu "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-session-menu ()
+;; Open the `transient' sub-menu for managing named browser tab sessions.
+;;;###autoload (autoload 'egfx-browser-session-menu "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-privacy-menu ()
+;; Open the `transient' sub-menu for privacy, adblock, profiles, and network.
+;;;###autoload (autoload 'egfx-browser-privacy-menu "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-mode ()
+;; Major mode for native cross-platform WebView browser buffers.
+;;;###autoload (autoload 'egfx-browser-mode "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-downloads-mode ()
+;; Major mode for inspecting and managing `egfx-browser' file downloads.
+;;;###autoload (autoload 'egfx-browser-downloads-mode "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-bookmarks-mode ()
+;; Major mode for browsing and managing `egfx-browser' bookmarks.
+;;;###autoload (autoload 'egfx-browser-bookmarks-mode "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-history-mode ()
+;; Major mode for inspecting and searching `egfx-browser' browsing history.
+;;;###autoload (autoload 'egfx-browser-history-mode "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tabs-mode ()
+;; Major mode for inspecting, switching, pinning, and suspending browser tabs.
+;;;###autoload (autoload 'egfx-browser-tabs-mode "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-console-mode ()
+;; Major mode for inspecting web console output and evaluating JavaScript.
+;;;###autoload (autoload 'egfx-browser-console-mode "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-edit-mode (&optional arg)
+;; Minor mode for editing a web page input field inside an Emacs buffer.
+;;;###autoload (autoload 'egfx-browser-edit-mode "egfx-browser" nil t)
+;;
+;; --- Opening & Navigation ---
+;;
+;; Function: egfx-browser-open (&optional url-or-query other-window)
+;; Open URL-OR-QUERY in a new native `egfx-browser' buffer and return it.
+;;;###autoload (autoload 'egfx-browser-open "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-open-background (url-or-query)
+;; Open URL-OR-QUERY in a new lazy background `egfx-browser' buffer and return it.
+;;;###autoload (autoload 'egfx-browser-open-background "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-open-private (&optional url-or-query other-window)
+;; Open URL-OR-QUERY in a new ephemeral private (incognito) browser buffer.
+;;;###autoload (autoload 'egfx-browser-open-private "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-open-html (html &key (title nil) (base-url nil) (other-window nil))
+;; Open raw HTML string in a new native `egfx-browser' buffer and return it.
+;;;###autoload (autoload 'egfx-browser-open-html "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-goto (url-or-query)
+;; Navigate the current `egfx-browser' buffer to URL-OR-QUERY.
+;;;###autoload (autoload 'egfx-browser-goto "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-edit-url ()
+;; Edit the current page's URL in the minibuffer and navigate to it.
+;;;###autoload (autoload 'egfx-browser-edit-url "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-back ()
+;; Navigate backward in the current browser buffer's history.
+;;;###autoload (autoload 'egfx-browser-back "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-forward ()
+;; Navigate forward in the current browser buffer's history.
+;;;###autoload (autoload 'egfx-browser-forward "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-reload (&optional ignore-cache)
+;; Reload the current page (`C-u' bypasses cache), wake a suspended tab, or retry.
+;;;###autoload (autoload 'egfx-browser-reload "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-stop ()
+;; Stop loading the current web page.
+;;;###autoload (autoload 'egfx-browser-stop "egfx-browser" nil t)
+;;
+;; --- Focus, Scrolling, Zoom, Find, Audio & JavaScript ---
+;;
+;; Function: egfx-browser-focus-web ()
+;; Hand OS keyboard focus to the native WebView for page typing and IME.
+;;;###autoload (autoload 'egfx-browser-focus-web "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-focus-emacs ()
+;; Return OS keyboard focus from the native WebView back to Emacs.
+;;;###autoload (autoload 'egfx-browser-focus-emacs "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-toggle-focus ()
+;; Toggle keyboard focus between Emacs browsing and WebView passthrough.
+;;;###autoload (autoload 'egfx-browser-toggle-focus "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-toggle-passthrough ()
+;; Toggle raw-key passthrough mode (`C-z') for web apps with own shortcuts.
+;;;###autoload (autoload 'egfx-browser-toggle-passthrough "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-eval-js (script &optional callback)
+;; Evaluate JavaScript SCRIPT asynchronously in the current browser buffer.
+;;;###autoload (autoload 'egfx-browser-eval-js "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-scroll-down (&optional pixels)
+;; Scroll the current web page down by PIXELS.
+;;;###autoload (autoload 'egfx-browser-scroll-down "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-scroll-up (&optional pixels)
+;; Scroll the current web page up by PIXELS.
+;;;###autoload (autoload 'egfx-browser-scroll-up "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-scroll-page-down ()
+;; Scroll the current web page down by one viewport page.
+;;;###autoload (autoload 'egfx-browser-scroll-page-down "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-scroll-page-up ()
+;; Scroll the current web page up by one viewport page.
+;;;###autoload (autoload 'egfx-browser-scroll-page-up "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-scroll-top ()
+;; Scroll to the top of the current web page.
+;;;###autoload (autoload 'egfx-browser-scroll-top "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-scroll-bottom ()
+;; Scroll to the bottom of the current web page.
+;;;###autoload (autoload 'egfx-browser-scroll-bottom "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-scroll-left (&optional pixels)
+;; Scroll the current web page left by PIXELS.
+;;;###autoload (autoload 'egfx-browser-scroll-left "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-scroll-right (&optional pixels)
+;; Scroll the current web page right by PIXELS.
+;;;###autoload (autoload 'egfx-browser-scroll-right "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-zoom-in ()
+;; Increase the current web page zoom level.
+;;;###autoload (autoload 'egfx-browser-zoom-in "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-zoom-out ()
+;; Decrease the current web page zoom level.
+;;;###autoload (autoload 'egfx-browser-zoom-out "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-zoom-reset ()
+;; Reset the current web page zoom level to 100%.
+;;;###autoload (autoload 'egfx-browser-zoom-reset "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-find (query &optional backward)
+;; Find QUERY inside the current web page.
+;;;###autoload (autoload 'egfx-browser-find "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-find-backward (query)
+;; Find QUERY backward inside the current web page.
+;;;###autoload (autoload 'egfx-browser-find-backward "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-find-next ()
+;; Jump to the next occurrence of the active in-page search.
+;;;###autoload (autoload 'egfx-browser-find-next "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-find-previous ()
+;; Jump to the previous occurrence of the active in-page search.
+;;;###autoload (autoload 'egfx-browser-find-previous "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-find-toggle-case ()
+;; Toggle case-sensitive matching for in-page search in the current buffer.
+;;;###autoload (autoload 'egfx-browser-find-toggle-case "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-find-clear ()
+;; Clear active in-page search highlight and return focus to Emacs.
+;;;###autoload (autoload 'egfx-browser-find-clear "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-quit-or-clear-find ()
+;; Clear active find highlights or web focus, else signal `keyboard-quit'.
+;;;###autoload (autoload 'egfx-browser-quit-or-clear-find "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-toggle-mute ()
+;; Toggle audio mute for the current `egfx-browser' buffer.
+;;;###autoload (autoload 'egfx-browser-toggle-mute "egfx-browser" nil t)
+;;
+;; --- Bookmarks & History ---
+;;
+;; Function: egfx-browser-bookmark-toggle (&optional edit)
+;; Toggle bookmark status for the current `egfx-browser' page.
+;;;###autoload (autoload 'egfx-browser-bookmark-toggle "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-bookmark-add (&optional url title folder tags notes)
+;; Add or update a bookmark with TITLE, FOLDER, TAGS, and NOTES.
+;;;###autoload (autoload 'egfx-browser-bookmark-add "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-bookmark-list (&optional query folder tag)
+;; Return a list of bookmark plists matching optional QUERY, FOLDER, and TAG.
+;;;###autoload (autoload 'egfx-browser-bookmark-list "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-bookmarks ()
+;; Display the interactive `*Browser Bookmarks*' manager buffer.
+;;;###autoload (autoload 'egfx-browser-bookmarks "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-bookmark-open-at-point (&optional other-window)
+;; Open the bookmarked URL on the current line in `egfx-browser'.
+;;;###autoload (autoload 'egfx-browser-bookmark-open-at-point "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-bookmark-open-background-at-point ()
+;; Open the bookmarked URL on the current line in a background buffer.
+;;;###autoload (autoload 'egfx-browser-bookmark-open-background-at-point "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-bookmark-edit-at-point ()
+;; Edit metadata for the bookmark on the current line.
+;;;###autoload (autoload 'egfx-browser-bookmark-edit-at-point "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-bookmark-delete-at-point ()
+;; Delete the bookmark on the current line.
+;;;###autoload (autoload 'egfx-browser-bookmark-delete-at-point "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-bookmark-copy-url-at-point ()
+;; Copy the bookmarked URL on the current line to the kill ring.
+;;;###autoload (autoload 'egfx-browser-bookmark-copy-url-at-point "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-bookmarks-filter (query)
+;; Filter `*Browser Bookmarks*' rows by QUERY.
+;;;###autoload (autoload 'egfx-browser-bookmarks-filter "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-bookmarks-export-html (file)
+;; Export `egfx-browser' bookmarks to FILE in Netscape HTML format.
+;;;###autoload (autoload 'egfx-browser-bookmarks-export-html "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-bookmarks-import-html (file)
+;; Import bookmarks from Netscape HTML FILE into `egfx-browser'.
+;;;###autoload (autoload 'egfx-browser-bookmarks-import-html "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-history ()
+;; Display the interactive `*Browser History*' manager buffer.
+;;;###autoload (autoload 'egfx-browser-history "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-history-list (&optional query limit)
+;; Return browsing history plists matching optional QUERY, newest first.
+;;;###autoload (autoload 'egfx-browser-history-list "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-history-open-at-point (&optional other-window)
+;; Open the history URL on the current line in `egfx-browser'.
+;;;###autoload (autoload 'egfx-browser-history-open-at-point "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-history-open-background-at-point ()
+;; Open the history URL on the current line in a background buffer.
+;;;###autoload (autoload 'egfx-browser-history-open-background-at-point "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-history-delete-at-point ()
+;; Delete the browsing history entry on the current line.
+;;;###autoload (autoload 'egfx-browser-history-delete-at-point "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-history-copy-url-at-point ()
+;; Copy the history URL on the current line to the kill ring.
+;;;###autoload (autoload 'egfx-browser-history-copy-url-at-point "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-history-filter (query)
+;; Filter `*Browser History*' rows by QUERY.
+;;;###autoload (autoload 'egfx-browser-history-filter "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-history-clear (&optional spec)
+;; Clear browsing history entries according to SPEC and return count deleted.
+;;;###autoload (autoload 'egfx-browser-history-clear "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tab-history ()
+;; Jump directly to any visited page in the current browser tab's history.
+;;;###autoload (autoload 'egfx-browser-tab-history "egfx-browser" nil t)
+;;
+;; --- Tabs & Sessions ---
+;;
+;; Function: egfx-browser-undo-close ()
+;; Reopen the most recently closed `egfx-browser' tab and return its buffer.
+;;;###autoload (autoload 'egfx-browser-undo-close "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-duplicate ()
+;; Duplicate the current `egfx-browser' page into a new browser buffer.
+;;;###autoload (autoload 'egfx-browser-duplicate "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-toggle-pin ()
+;; Toggle pinned status for the current `egfx-browser' buffer.
+;;;###autoload (autoload 'egfx-browser-toggle-pin "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-suspend (&optional buffer)
+;; Suspend BUFFER by releasing its native WebView until next displayed.
+;;;###autoload (autoload 'egfx-browser-suspend "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tabs ()
+;; Display the interactive `*Browser Tabs*' overview manager buffer.
+;;;###autoload (autoload 'egfx-browser-tabs "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-switch-tab ()
+;; Switch to an open `egfx-browser' buffer via `completing-read'.
+;;;###autoload (autoload 'egfx-browser-switch-tab "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tab-switch-at-point ()
+;; Switch to the browser buffer on the current line in `*Browser Tabs*'.
+;;;###autoload (autoload 'egfx-browser-tab-switch-at-point "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tab-suspend-at-point ()
+;; Suspend the browser tab on the current line in `*Browser Tabs*'.
+;;;###autoload (autoload 'egfx-browser-tab-suspend-at-point "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tab-pin-at-point ()
+;; Toggle pinned state for the browser tab on the current line.
+;;;###autoload (autoload 'egfx-browser-tab-pin-at-point "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tab-mute-at-point ()
+;; Toggle audio mute for the browser tab on the current line.
+;;;###autoload (autoload 'egfx-browser-tab-mute-at-point "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tab-close-at-point ()
+;; Close the browser tab on the current line in `*Browser Tabs*'.
+;;;###autoload (autoload 'egfx-browser-tab-close-at-point "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-session-save (&optional name)
+;; Save all open `egfx-browser' tabs under session NAME.
+;;;###autoload (autoload 'egfx-browser-session-save "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-session-restore (&optional name)
+;; Restore saved session NAME with lazy background tabs.
+;;;###autoload (autoload 'egfx-browser-session-restore "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-session-list ()
+;; Return the list of saved session names.
+;;;###autoload (autoload 'egfx-browser-session-list "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-session-delete (name)
+;; Delete saved browser session NAME.
+;;;###autoload (autoload 'egfx-browser-session-delete "egfx-browser" nil t)
+;;
+;; --- Downloads ---
+;;
+;; Function: egfx-browser-downloads ()
+;; Display the interactive `*Browser Downloads*' manager buffer.
+;;;###autoload (autoload 'egfx-browser-downloads "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-download-list ()
+;; Return a detached list of `egfx-browser' download status plists.
+;;;###autoload (autoload 'egfx-browser-download-list "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-download-cancel (id)
+;; Cancel the active `egfx-browser' download identified by global ID.
+;;;###autoload (autoload 'egfx-browser-download-cancel "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-download-open ()
+;; Open the downloaded file on the current line in Emacs.
+;;;###autoload (autoload 'egfx-browser-download-open "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-download-dired ()
+;; Open Dired on the containing directory of the downloaded file at point.
+;;;###autoload (autoload 'egfx-browser-download-dired "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-download-cancel-at-point ()
+;; Cancel the active download on the current line.
+;;;###autoload (autoload 'egfx-browser-download-cancel-at-point "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-download-clear ()
+;; Remove finished entries from the `egfx-browser' downloads list.
+;;;###autoload (autoload 'egfx-browser-download-clear "egfx-browser" nil t)
+;;
+;; --- Privacy, Profiles, Content Blocking, Clear Data & Network ---
+;;
+;; Function: egfx-browser-profile-list ()
+;; Return sorted list of available `egfx-browser' profile names.
+;;;###autoload (autoload 'egfx-browser-profile-list "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-profile-create (name)
+;; Create a named `egfx-browser' profile directory for NAME and return its path.
+;;;###autoload (autoload 'egfx-browser-profile-create "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-profile-switch (name)
+;; Switch the active `egfx-browser' profile to NAME.
+;;;###autoload (autoload 'egfx-browser-profile-switch "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-profile-delete (name)
+;; Delete named `egfx-browser' profile NAME and its stored data.
+;;;###autoload (autoload 'egfx-browser-profile-delete "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-open-in-profile (profile &optional url-or-query)
+;; Open URL-OR-QUERY in a new `egfx-browser' buffer isolated to PROFILE.
+;;;###autoload (autoload 'egfx-browser-open-in-profile "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-adblock-status (&optional url)
+;; Return a status plist describing active content-blocking configuration.
+;;;###autoload (autoload 'egfx-browser-adblock-status "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-adblock-toggle ()
+;; Toggle global native content blocking (adblock) across all browser buffers.
+;;;###autoload (autoload 'egfx-browser-adblock-toggle "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-adblock-toggle-site (&optional host)
+;; Pause or resume content blocking for HOST (defaults to current page's host).
+;;;###autoload (autoload 'egfx-browser-adblock-toggle-site "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-adblock-import-file (file)
+;; Import EasyList or hosts-format rules from FILE into the active profile.
+;;;###autoload (autoload 'egfx-browser-adblock-import-file "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-clear-data (&optional types since)
+;; Clear browsing data TYPES from the active profile since SINCE.
+;;;###autoload (autoload 'egfx-browser-clear-data "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-site-cookies ()
+;; Inspect accessible cookies and Web Storage counts for the current page.
+;;;###autoload (autoload 'egfx-browser-site-cookies "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-set-user-agent (user-agent &optional global)
+;; Set USER-AGENT for the current `egfx-browser' buffer or globally.
+;;;###autoload (autoload 'egfx-browser-set-user-agent "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-set-proxy (proxy)
+;; Configure `egfx-browser-proxy' to PROXY for new browser views.
+;;;###autoload (autoload 'egfx-browser-set-proxy "egfx-browser" nil t)
+;;
+;; --- Keyboard Link Hints, Page Enhancement, Export & DevTools ---
+;;
+;; Function: egfx-browser-hint-follow ()
+;; Show keyboard Link Hints to click links or focus inputs in the viewport.
+;;;###autoload (autoload 'egfx-browser-hint-follow "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-hint-follow-background ()
+;; Show keyboard Link Hints to open a link in a lazy background buffer.
+;;;###autoload (autoload 'egfx-browser-hint-follow-background "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-hint-yank ()
+;; Show keyboard Link Hints to copy a target link's URL to the kill ring.
+;;;###autoload (autoload 'egfx-browser-hint-yank "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-focus-input (&optional index)
+;; Focus the primary visible text input (or 1-based INDEX) and enter `[WEB]' mode.
+;;;###autoload (autoload 'egfx-browser-focus-input "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-next-page ()
+;; Follow the next-page pagination link (`rel="next"' or matching label).
+;;;###autoload (autoload 'egfx-browser-next-page "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-prev-page ()
+;; Follow the previous-page pagination link (`rel="prev"' or matching label).
+;;;###autoload (autoload 'egfx-browser-prev-page "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-userscripts ()
+;; Display configured and disk-discovered UserScripts and UserStyles.
+;;;###autoload (autoload 'egfx-browser-userscripts "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-userscripts-reload ()
+;; Re-scan UserScripts/UserStyles and re-sync all open `egfx-browser' tabs.
+;;;###autoload (autoload 'egfx-browser-userscripts-reload "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-userscript-add (name match code &optional run-at)
+;; Register or replace UserScript NAME for MATCH patterns with JavaScript CODE.
+;;;###autoload (autoload 'egfx-browser-userscript-add "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-userstyle-add (name match css)
+;; Register or replace UserStyle NAME for MATCH patterns with CSS rules.
+;;;###autoload (autoload 'egfx-browser-userstyle-add "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-dark-mode-toggle (&optional global)
+;; Toggle adaptive dark mode for the current site, or cycle globally if GLOBAL.
+;;;###autoload (autoload 'egfx-browser-dark-mode-toggle "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-reader-mode (&optional in-emacs)
+;; Toggle distraction-free Reader Mode (or open in Emacs buffer with prefix arg).
+;;;###autoload (autoload 'egfx-browser-reader-mode "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-print ()
+;; Open the native print dialog for the current `egfx-browser' page.
+;;;###autoload (autoload 'egfx-browser-print "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-export-pdf (&optional file callback)
+;; Export the current `egfx-browser' page to PDF FILE.
+;;;###autoload (autoload 'egfx-browser-export-pdf "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-screenshot (&optional file full-page callback)
+;; Save a PNG screenshot of the current `egfx-browser' page to FILE.
+;;;###autoload (autoload 'egfx-browser-screenshot "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-devtools ()
+;; Open developer tools (native inspector or `*Browser Console*') for this page.
+;;;###autoload (autoload 'egfx-browser-devtools "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-console (&optional buffer)
+;; Open the interactive `*Browser Console*' and JS REPL for BUFFER.
+;;;###autoload (autoload 'egfx-browser-console "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-console-logs (&optional buffer)
+;; Return detached list of console log plists for BUFFER, oldest first.
+;;;###autoload (autoload 'egfx-browser-console-logs "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-console-eval (expression)
+;; Evaluate JavaScript EXPRESSION in the linked browser buffer and log result.
+;;;###autoload (autoload 'egfx-browser-console-eval "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-console-clear ()
+;; Clear captured console log entries for the linked browser buffer.
+;;;###autoload (autoload 'egfx-browser-console-clear "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-console-filter (filter)
+;; Filter `*Browser Console*' output by level or substring.
+;;;###autoload (autoload 'egfx-browser-console-filter "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-view-source (&optional live-dom)
+;; Inspect the current page's HTML source in an Emacs `html-mode' buffer.
+;;;###autoload (autoload 'egfx-browser-view-source "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-save-page (&optional file)
+;; Save the current page's serialized HTML source to FILE.
+;;;###autoload (autoload 'egfx-browser-save-page "egfx-browser" nil t)
+;;
+;; --- Emacs Ecosystem Integration (browse-url, bookmark.el, Org & Edit with Emacs) ---
+;;
+;; Function: egfx-browser-browse-url (url &optional new-window)
+;; Open URL according to `egfx-browser-browse-url-rules' (`browse-url' handler).
+;;;###autoload (autoload 'egfx-browser-browse-url "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-browse-url-install (&optional disable)
+;; Install `egfx-browser-browse-url' as `browse-url-browser-function' (or restore).
+;;;###autoload (autoload 'egfx-browser-browse-url-install "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-bookmark-jump (bookmark)
+;; Jump to an `egfx-browser' BOOKMARK created via `bookmark-set' (`C-x r m').
+;;;###autoload (autoload 'egfx-browser-bookmark-jump "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-org-store-link ()
+;; Store an Org link (`[[URL][TITLE]]') and optional page selection.
+;;;###autoload (autoload 'egfx-browser-org-store-link "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-clip-org (&optional full-page)
+;; Clip the current web selection or extracted article as Org syntax.
+;;;###autoload (autoload 'egfx-browser-clip-org "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-clip-markdown (&optional full-page)
+;; Clip the current web selection or extracted article as Markdown.
+;;;###autoload (autoload 'egfx-browser-clip-markdown "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-edit-field ()
+;; Pull the active (or primary) web page text field into an Emacs buffer.
+;;;###autoload (autoload 'egfx-browser-edit-field "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-edit-commit ()
+;; Write edited text back to the web page, close edit buffer, and return.
+;;;###autoload (autoload 'egfx-browser-edit-commit "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-edit-sync ()
+;; Push current Emacs edit buffer text to the web field without closing.
+;;;###autoload (autoload 'egfx-browser-edit-sync "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-edit-abort ()
+;; Cancel editing without modifying the web page field and close buffer.
+;;;###autoload (autoload 'egfx-browser-edit-abort "egfx-browser" nil t)
+;;
+;; --- Info, Permissions, Clipboard, State & Lifecycle ---
+;;
+;; Function: egfx-browser-page-info ()
+;; Display security, navigation, audio, and capability info for the current page.
+;;;###autoload (autoload 'egfx-browser-page-info "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-permissions ()
+;; Display remembered per-origin site permissions and return an alist copy.
+;;;###autoload (autoload 'egfx-browser-permissions "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-reset-permissions (&optional origin)
+;; Clear remembered site permissions for ORIGIN, or all origins when nil.
+;;;###autoload (autoload 'egfx-browser-reset-permissions "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-copy-url ()
+;; Copy the current page's URL to the Emacs kill ring.
+;;;###autoload (autoload 'egfx-browser-copy-url "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-copy-selection ()
+;; Copy the currently selected text from the web page to the Emacs kill ring.
+;;;###autoload (autoload 'egfx-browser-copy-selection "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-open-external ()
+;; Open the current page's URL in the external system browser.
+;;;###autoload (autoload 'egfx-browser-open-external "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-state (&optional buffer)
+;; Return a detached status plist describing `egfx-browser' BUFFER.
+;;;###autoload (autoload 'egfx-browser-state "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-close ()
+;; Close the current `egfx-browser' buffer and release its native WebView.
+;;;###autoload (autoload 'egfx-browser-close "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-close-all (&optional include-pinned)
+;; Close all live `egfx-browser' buffers (preserving pinned unless forced).
+;;;###autoload (autoload 'egfx-browser-close-all "egfx-browser" nil t)
+
+;;; Code:
+
+(eval-and-compile
+  (let ((lisp-dir
+         (catch 'found
+           (dolist (file (list (bound-and-true-p byte-compile-current-file)
+                               (and load-file-name
+                                    (not (string-suffix-p ".eln" load-file-name))
+                                    load-file-name)
+                               (locate-library "egfx-browser")
+                               buffer-file-name))
+             (when (stringp file)
+               (let* ((dir (file-name-directory file))
+                      (sub (and dir (expand-file-name "lisp" dir))))
+                 (when (and sub
+                            (file-directory-p sub)
+                            (or (file-exists-p (expand-file-name "egfx-browser.el" dir))
+                                (file-exists-p (expand-file-name "egfx-browser.elc" dir))))
+                   (throw 'found sub))))))))
+    (when lisp-dir
+      (add-to-list 'load-path lisp-dir))))
+
+(require 'egfx)
+(require 'egfx-browser-backend)
+(require 'egfx-browser-store)
+(require 'egfx-browser-downloads)
+(require 'egfx-browser-privacy)
+(require 'egfx-browser-omnibar)
+(require 'egfx-browser-library)
+(require 'egfx-browser-tabs)
+(require 'egfx-browser-hints)
+(require 'egfx-browser-enhance)
+(require 'egfx-browser-devtools)
+(require 'egfx-browser-integrations)
+(require 'egfx-browser-app)
+(require 'egfx-browser-menu)
+
+
+(provide 'egfx-browser)
+;;; egfx-browser.el ends here

@@ -1,0 +1,344 @@
+;;; egfx-browser-downloads.el --- Download tracking and manager UI for egfx-browser -*- lexical-binding: t; -*-
+
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Commentary:
+;; Tracks native WebView file downloads across all `egfx-browser' buffers,
+;; persists finished download history through `egfx-browser-store', provides
+;; a compact active-download summary for `header-line-format', and implements
+;; the `*Browser Downloads*' `tabulated-list-mode' manager buffer.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'dired)
+(require 'subr-x)
+(require 'tabulated-list)
+(require 'egfx-browser-backend)
+(require 'egfx-browser-store)
+
+(declare-function egfx-browser--refresh-all-chrome "egfx-browser-app" ())
+(declare-function egfx-browser--canvas-of "egfx-browser-app" (buffer))
+
+(defconst egfx-browser--downloads-buffer-name "*Browser Downloads*"
+  "Name of the interactive downloads manager buffer.")
+
+(defvar egfx-browser--download-seq 0
+  "Monotonic global ID counter for tracked downloads.")
+
+(defvar egfx-browser--downloads nil
+  "List of in-session download record plists, newest first.")
+
+(defvar egfx-browser--download-key-map (make-hash-table :test #'equal)
+  "Map `(BUFFER . NATIVE-DL-ID)' to global integer download ID.")
+
+(defvar egfx-browser--downloads-loaded-store nil
+  "Store path whose persisted download history was loaded into memory.")
+
+(defun egfx-browser--downloads-ensure-loaded ()
+  "Hydrate finished downloads from the active profile store once per profile."
+  (let ((path (egfx-browser--store-path)))
+    (unless (equal egfx-browser--downloads-loaded-store path)
+      (setq egfx-browser--downloads-loaded-store path)
+      ;; Keep only active downloads from current session and merge persisted history.
+      (let ((active (cl-remove-if-not
+                     (lambda (d) (memq (plist-get d :state) '(started progress)))
+                     egfx-browser--downloads))
+            (persisted (egfx-browser--store-downloads-list 100)))
+        (setq egfx-browser--downloads
+              (append active
+                      (mapcar (lambda (p)
+                                (let ((rec (copy-sequence p)))
+                                  (plist-put rec :id (cl-incf egfx-browser--download-seq))
+                                  rec))
+                              persisted)))))))
+
+(defun egfx-browser--downloads-format-bytes (bytes)
+  "Format byte count BYTES into a compact human-readable string."
+  (let ((n (float (max 0 (or bytes 0)))))
+    (cond
+     ((>= n (* 1024.0 1024.0 1024.0))
+      (format "%.1f GB" (/ n (* 1024.0 1024.0 1024.0))))
+     ((>= n (* 1024.0 1024.0))
+      (format "%.1f MB" (/ n (* 1024.0 1024.0))))
+     ((>= n 1024.0)
+      (format "%.1f KB" (/ n 1024.0)))
+     (t
+      (format "%d B" (round n))))))
+
+(defun egfx-browser--downloads-find (id)
+  "Return the internal download plist matching global ID, or nil."
+  (cl-find id egfx-browser--downloads :key (lambda (d) (plist-get d :id)) :test #'eql))
+
+(defun egfx-browser--downloads-active-summary ()
+  "Return a compact header-line indicator for active downloads, or \"\"."
+  (let ((active (cl-remove-if-not
+                 (lambda (d) (memq (plist-get d :state) '(started progress)))
+                 egfx-browser--downloads)))
+    (if (null active)
+        ""
+      (let ((count (length active))
+            (first (car active)))
+        (if (= count 1)
+            (let ((rcv (or (plist-get first :received) 0))
+                  (tot (or (plist-get first :total) -1)))
+              (if (> tot 0)
+                  (format " ↓1 %d%%" (min 100 (max 0 (round (* 100.0 (/ (float rcv) (float tot)))))))
+                (format " ↓1 %s" (egfx-browser--downloads-format-bytes rcv))))
+          (format " ↓%d" count))))))
+
+(defun egfx-browser--downloads-progress-text (rec)
+  "Format progress column text for download REC."
+  (let ((rcv (or (plist-get rec :received) 0))
+        (tot (or (plist-get rec :total) -1))
+        (state (plist-get rec :state)))
+    (cond
+     ((eq state 'completed)
+      (egfx-browser--downloads-format-bytes (if (> tot 0) tot rcv)))
+     ((> tot 0)
+      (format "%3d%% (%s / %s)"
+              (min 100 (max 0 (round (* 100.0 (/ (float rcv) (float tot))))))
+              (egfx-browser--downloads-format-bytes rcv)
+              (egfx-browser--downloads-format-bytes tot)))
+     (t
+      (egfx-browser--downloads-format-bytes rcv)))))
+
+(defun egfx-browser--downloads-state-face (state)
+  "Return a theme-native face for download STATE."
+  (pcase state
+    ('completed 'success)
+    ('failed 'error)
+    ('canceled 'shadow)
+    (_ 'warning)))
+
+(defun egfx-browser--downloads-refresh-buffer ()
+  "Refresh the `*Browser Downloads*' buffer if it is currently live."
+  (egfx-browser--downloads-ensure-loaded)
+  (when-let* ((buf (get-buffer egfx-browser--downloads-buffer-name)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when (derived-mode-p 'egfx-browser-downloads-mode)
+          (let ((saved-id (tabulated-list-get-id)))
+            (setq tabulated-list-entries
+                  (mapcar
+                   (lambda (rec)
+                     (let* ((id (plist-get rec :id))
+                            (state (plist-get rec :state))
+                            (st-str (propertize (symbol-name state)
+                                                'face (egfx-browser--downloads-state-face state)))
+                            (prog (egfx-browser--downloads-progress-text rec))
+                            (fname (or (plist-get rec :filename) ""))
+                            (path (or (plist-get rec :path) ""))
+                            (err (or (plist-get rec :error) ""))
+                            (detail (if (and (eq state 'failed) (not (string-empty-p err)))
+                                        (format "%s (%s)" path err)
+                                      (if (string-empty-p path)
+                                          (or (plist-get rec :url) "")
+                                        path))))
+                       (list id (vector (number-to-string id)
+                                        st-str
+                                        prog
+                                        (if (string-empty-p fname) "(pending)" fname)
+                                        detail))))
+                   egfx-browser--downloads))
+            (tabulated-list-print t)
+            (when saved-id
+              (goto-char (point-min))
+              (while (and (not (eobp))
+                          (not (eql (tabulated-list-get-id) saved-id)))
+                (forward-line 1)))))))))
+
+(defun egfx-browser--downloads-record (buffer ev)
+  "Ingest a native `download-updated' event EV originating from BUFFER."
+  (egfx-browser--downloads-ensure-loaded)
+  (let* ((native-id (or (plist-get ev :id) 0))
+         (key (cons buffer native-id))
+         (gid (or (gethash key egfx-browser--download-key-map)
+                  (let ((next (cl-incf egfx-browser--download-seq)))
+                    (puthash key next egfx-browser--download-key-map)
+                    next)))
+         (raw-state (plist-get ev :state))
+         (state (cond
+                 ((symbolp raw-state) raw-state)
+                 ((stringp raw-state) (intern raw-state))
+                 (t 'started)))
+         (url (or (plist-get ev :url) ""))
+         (filename (or (plist-get ev :filename) ""))
+         (path (or (plist-get ev :path) ""))
+         (received (or (plist-get ev :received) 0))
+         (total (or (plist-get ev :total) -1))
+         (err (or (plist-get ev :error) ""))
+         (now (float-time))
+         (is-priv (and (buffer-live-p buffer)
+                       (with-current-buffer buffer
+                         (and (boundp 'egfx-browser--private)
+                              (symbol-value 'egfx-browser--private)
+                              t))))
+         (rec (egfx-browser--downloads-find gid))
+         (prev-state (and rec (plist-get rec :state))))
+    (if rec
+        (progn
+          (when (not (string-empty-p url)) (plist-put rec :url url))
+          (when (not (string-empty-p filename)) (plist-put rec :filename filename))
+          (when (not (string-empty-p path)) (plist-put rec :path path))
+          (plist-put rec :received received)
+          (plist-put rec :total total)
+          (plist-put rec :state state)
+          (plist-put rec :error err)
+          (plist-put rec :updated-at now))
+      (setq rec (list :id gid
+                      :native-id native-id
+                      :buffer buffer
+                      :private is-priv
+                      :url url
+                      :filename filename
+                      :path path
+                      :received received
+                      :total total
+                      :state state
+                      :error err
+                      :started-at now
+                      :updated-at now))
+      (push rec egfx-browser--downloads))
+    (when (and (memq state '(completed failed canceled))
+               (not (memq prev-state '(completed failed canceled))))
+      (remhash key egfx-browser--download-key-map)
+      (unless (or is-priv (plist-get rec :private))
+        (ignore-errors (egfx-browser--store-download-save rec))))
+    (unless (eq prev-state state)
+      (pcase state
+        ('started
+         (message "Downloading %s..." (if (string-empty-p filename) url filename)))
+        ('completed
+         (message "Download complete: %s" (if (string-empty-p path) filename path)))
+        ('failed
+         (message "Download failed (%s): %s" filename err))
+        ('canceled
+         (message "Download canceled: %s" filename))))
+    (when (fboundp 'egfx-browser--refresh-all-chrome)
+      (egfx-browser--refresh-all-chrome))
+    (egfx-browser--downloads-refresh-buffer)
+    rec))
+
+;; ---------------------------------------------------------------------------
+;; Public Downloads API & Manager Mode
+;; ---------------------------------------------------------------------------
+
+(defvar egfx-browser-downloads-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") #'egfx-browser-download-open)
+    (define-key map (kbd "o") #'egfx-browser-download-open)
+    (define-key map (kbd "j") #'next-line)
+    (define-key map (kbd "k") #'previous-line)
+    (define-key map (kbd "d") #'egfx-browser-download-dired)
+    (define-key map (kbd "x") #'egfx-browser-download-cancel-at-point)
+    (define-key map (kbd "c") #'egfx-browser-download-clear)
+    map)
+  "Keymap active in `egfx-browser-downloads-mode' buffers.")
+
+(define-derived-mode egfx-browser-downloads-mode tabulated-list-mode "Browser-Downloads"
+  "Major mode for inspecting and managing `egfx-browser' file downloads."
+  (setq tabulated-list-format [("ID" 5 t)
+                               ("State" 11 t)
+                               ("Progress" 22 nil)
+                               ("File" 28 t)
+                               ("Destination" 0 nil)])
+  (setq tabulated-list-padding 2)
+  (add-hook 'tabulated-list-revert-hook #'egfx-browser--downloads-refresh-buffer nil t)
+  (tabulated-list-init-header))
+
+(defun egfx-browser-download-list ()
+  "Return a detached list of `egfx-browser' download status plists, newest first."
+  (egfx-browser--downloads-ensure-loaded)
+  (mapcar #'copy-sequence egfx-browser--downloads))
+
+(defun egfx-browser-download-cancel (id)
+  "Cancel the active `egfx-browser' download identified by global ID.
+Return non-nil when the cancel request was delivered."
+  (interactive "nCancel download ID: ")
+  (egfx-browser--downloads-ensure-loaded)
+  (let ((rec (egfx-browser--downloads-find id)))
+    (unless rec
+      (user-error "No download with ID %s" id))
+    (unless (memq (plist-get rec :state) '(started progress))
+      (user-error "Download %s is already %s" id (plist-get rec :state)))
+    (let* ((buf (plist-get rec :buffer))
+           (nid (plist-get rec :native-id))
+           (cv (and (buffer-live-p buf)
+                    (fboundp 'egfx-browser--canvas-of)
+                    (egfx-browser--canvas-of buf)))
+           (ok (and cv (egfx-browser--call cv 'download-cancel nid))))
+      (when ok
+        (plist-put rec :state 'canceled)
+        (plist-put rec :updated-at (float-time))
+        (remhash (cons buf nid) egfx-browser--download-key-map)
+        (ignore-errors (egfx-browser--store-download-save rec))
+        (when (fboundp 'egfx-browser--refresh-all-chrome)
+          (egfx-browser--refresh-all-chrome))
+        (egfx-browser--downloads-refresh-buffer))
+      (and ok t))))
+
+(defun egfx-browser-download-open ()
+  "Open the downloaded file on the current line in Emacs."
+  (interactive)
+  (let* ((id (tabulated-list-get-id))
+         (rec (and id (egfx-browser--downloads-find id)))
+         (path (and rec (plist-get rec :path))))
+    (unless (and (stringp path) (not (string-empty-p path)))
+      (user-error "No downloaded file on this line"))
+    (unless (file-exists-p path)
+      (user-error "Downloaded file no longer exists: %s" path))
+    (find-file path)))
+
+(defun egfx-browser-download-dired ()
+  "Open Dired on the containing directory of the downloaded file at point."
+  (interactive)
+  (let* ((id (tabulated-list-get-id))
+         (rec (and id (egfx-browser--downloads-find id)))
+         (path (and rec (plist-get rec :path))))
+    (unless (and (stringp path) (not (string-empty-p path)))
+      (user-error "No downloaded file on this line"))
+    (let ((dir (file-name-directory path)))
+      (unless (and dir (file-directory-p dir))
+        (user-error "Directory does not exist: %s" (or dir path)))
+      (dired dir)
+      (when (file-exists-p path)
+        (dired-goto-file path)))))
+
+(defun egfx-browser-download-cancel-at-point ()
+  "Cancel the active download on the current line."
+  (interactive)
+  (let ((id (tabulated-list-get-id)))
+    (unless id
+      (user-error "No download on this line"))
+    (egfx-browser-download-cancel id)))
+
+(defun egfx-browser-download-clear ()
+  "Remove finished (completed, failed, and canceled) entries from the list."
+  (interactive)
+  (egfx-browser--downloads-ensure-loaded)
+  (let ((before (length egfx-browser--downloads)))
+    (setq egfx-browser--downloads
+          (cl-remove-if-not
+           (lambda (d) (memq (plist-get d :state) '(started progress)))
+           egfx-browser--downloads))
+    (ignore-errors (egfx-browser--store-downloads-clear))
+    (egfx-browser--downloads-refresh-buffer)
+    (let ((removed (- before (length egfx-browser--downloads))))
+      (when (called-interactively-p 'any)
+        (message "Cleared %d finished download(s)" removed))
+      removed)))
+
+(defun egfx-browser-downloads ()
+  "Display the interactive `*Browser Downloads*' manager buffer."
+  (interactive)
+  (let ((buf (get-buffer-create egfx-browser--downloads-buffer-name)))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'egfx-browser-downloads-mode)
+        (egfx-browser-downloads-mode))
+      (egfx-browser--downloads-refresh-buffer))
+    (pop-to-buffer buf)
+    buf))
+
+(provide 'egfx-browser-downloads)
+;;; egfx-browser-downloads.el ends here

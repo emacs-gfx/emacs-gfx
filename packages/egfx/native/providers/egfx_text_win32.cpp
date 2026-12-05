@@ -1,0 +1,697 @@
+/* egfx_text_win32.cpp --- Native DirectWrite + Direct2D + WIC provider  -*- c++ -*-
+
+   Compiled with -fno-exceptions -fno-rtti and zero STL headers so the object
+   carries zero libstdc++ dependency and links cleanly with MinGW gcc.
+   Dynamically loads dwrite.dll and d2d1.dll at runtime so the module loads
+   cleanly even on minimal Windows Server images.
+
+   Supports:
+   - Comma-separated Emacs font stacks ("Primary, Fallback@scale") with
+     automatic CJK family range mapping and system font fallback
+   - Exact DirectWrite baseline metrics (ascent / descent / width / height)
+   - Crisp grayscale antialiasing + full-color Segoe UI Emoji preservation
+   - WIC decoding for PNG/JPEG/GIF/TIFF/BMP/WebP with EGFX_IMAGE_MAX_DIM
+     downsampling via IWICBitmapScaler
+
+   Copyright (C) 2026  ETAF contributors
+   SPDX-License-Identifier: GPL-3.0-or-later */
+
+#ifndef _WIN32_WINNT
+#  define _WIN32_WINNT 0x0601
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#  define NOMINMAX
+#endif
+
+#include <windows.h>
+#include <objbase.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <wincodec.h>
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern "C" {
+#include "egfx_providers_internal.h"
+}
+
+/* Color font draw flag (Windows 8.1+); defined locally for older MinGW headers. */
+#define EGFX_D2D1_DRAW_TEXT_ENABLE_COLOR_FONT ((D2D1_DRAW_TEXT_OPTIONS) 0x00000004u)
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#  define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+#define W32_FMT_CACHE_CAP 32
+
+/* Explicit GUID definitions avoid external -luuid version variance across MinGW builds. */
+static const GUID k_iid_dwrite_factory =
+	{ 0xb859ee5a, 0xd838, 0x4b5b, { 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 } };
+static const GUID k_iid_d2d1_factory =
+	{ 0x06152247, 0x6f50, 0x465a, { 0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07 } };
+static const GUID k_clsid_wic_factory =
+	{ 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
+static const GUID k_iid_wic_factory =
+	{ 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 } };
+static const GUID k_wic_fmt_pbgra32 =
+	{ 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x10 } };
+static const GUID k_wic_fmt_rgba32 =
+	{ 0xf5c7ad2d, 0x6a8d, 0x43dd, { 0xa7, 0xa8, 0xa2, 0x99, 0x35, 0x26, 0x1a, 0xe9 } };
+
+typedef HRESULT (WINAPI *pfn_dwrite_create_factory)(
+	DWRITE_FACTORY_TYPE, REFIID, IUnknown **);
+typedef HRESULT (WINAPI *pfn_d2d1_create_factory)(
+	D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS *, void **);
+
+struct w32_fmt_entry_t {
+	char family_key[192];
+	float size_px;
+	uint32_t flags;
+	WCHAR secondary[128];
+	float primary_scale;
+	float secondary_scale;
+	IDWriteTextFormat *fmt;
+	uint64_t lru;
+};
+
+struct w32_media_t {
+	CRITICAL_SECTION text_mu;
+	CRITICAL_SECTION img_mu;
+	DWORD com_tls;
+	HMODULE mod_dwrite;
+	HMODULE mod_d2d1;
+	IDWriteFactory *dwrite;
+	IDWriteFontCollection *sys_coll;
+	ID2D1Factory *d2d;
+	IWICImagingFactory *wic_text;
+	IWICImagingFactory *wic_img;
+
+	/* Cached IDWriteTextFormat entries (guarded by text_mu). */
+	w32_fmt_entry_t fmt_cache[W32_FMT_CACHE_CAP];
+	uint64_t fmt_clock;
+
+	/* Reusable scratch rasterization target (guarded by text_mu). */
+	IWICBitmap *scratch_bmp;
+	ID2D1RenderTarget *scratch_rt;
+	ID2D1SolidColorBrush *scratch_brush;
+	int scratch_w;
+	int scratch_h;
+};
+
+static INIT_ONCE g_w32_once = INIT_ONCE_STATIC_INIT;
+static w32_media_t g_w32;
+
+static void
+w32_ensure_com_thread (void)
+{
+	if (g_w32.com_tls != TLS_OUT_OF_INDEXES) {
+		if (TlsGetValue(g_w32.com_tls))
+			return;
+		HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+		(void) hr; /* RPC_E_CHANGED_MODE is fine when Emacs already initialized STA. */
+		TlsSetValue(g_w32.com_tls, (LPVOID) 1);
+	} else {
+		HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+		(void) hr;
+	}
+}
+
+static BOOL CALLBACK
+w32_once_init (PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+	(void) once; (void) param; (void) ctx;
+	InitializeCriticalSection(&g_w32.text_mu);
+	InitializeCriticalSection(&g_w32.img_mu);
+	g_w32.com_tls = TlsAlloc();
+	w32_ensure_com_thread();
+
+	CoCreateInstance(k_clsid_wic_factory, NULL, CLSCTX_INPROC_SERVER,
+	                 k_iid_wic_factory, (void **) &g_w32.wic_text);
+	CoCreateInstance(k_clsid_wic_factory, NULL, CLSCTX_INPROC_SERVER,
+	                 k_iid_wic_factory, (void **) &g_w32.wic_img);
+
+	g_w32.mod_dwrite = LoadLibraryExA("dwrite.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+	if (!g_w32.mod_dwrite)
+		g_w32.mod_dwrite = LoadLibraryA("dwrite.dll");
+	if (g_w32.mod_dwrite) {
+		pfn_dwrite_create_factory fn = (pfn_dwrite_create_factory) (void *)
+			GetProcAddress(g_w32.mod_dwrite, "DWriteCreateFactory");
+		if (fn) {
+			IUnknown *unk = NULL;
+			if (SUCCEEDED(fn(DWRITE_FACTORY_TYPE_SHARED, k_iid_dwrite_factory, &unk)) && unk) {
+				g_w32.dwrite = (IDWriteFactory *) unk;
+				g_w32.dwrite->GetSystemFontCollection(&g_w32.sys_coll, FALSE);
+			}
+		}
+	}
+
+	g_w32.mod_d2d1 = LoadLibraryExA("d2d1.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+	if (!g_w32.mod_d2d1)
+		g_w32.mod_d2d1 = LoadLibraryA("d2d1.dll");
+	if (g_w32.mod_d2d1) {
+		pfn_d2d1_create_factory fn = (pfn_d2d1_create_factory) (void *)
+			GetProcAddress(g_w32.mod_d2d1, "D2D1CreateFactory");
+		if (fn) {
+			D2D1_FACTORY_OPTIONS opts;
+			opts.debugLevel = D2D1_DEBUG_LEVEL_NONE;
+			fn(D2D1_FACTORY_TYPE_MULTI_THREADED, k_iid_d2d1_factory,
+			   &opts, (void **) &g_w32.d2d);
+		}
+	}
+	return TRUE;
+}
+
+static int
+w32_utf8_to_wide (const char *utf8, WCHAR *out, int out_cap)
+{
+	if (!utf8 || !utf8[0] || !out || out_cap <= 0)
+		return 0;
+	int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out, out_cap);
+	return n > 0 ? (n - 1) : 0;
+}
+
+static WCHAR *
+w32_utf8_to_wide_alloc (const char *utf8, UINT32 *out_len)
+{
+	if (!utf8 || !utf8[0])
+		return NULL;
+	int needed = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+	if (needed <= 1)
+		return NULL;
+	WCHAR *buf = (WCHAR *) malloc((size_t) needed * sizeof(WCHAR));
+	if (!buf)
+		return NULL;
+	int written = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, buf, needed);
+	if (written <= 1) {
+		free(buf);
+		return NULL;
+	}
+	if (out_len)
+		*out_len = (UINT32) (written - 1);
+	return buf;
+}
+
+static bool
+w32_family_exists (IDWriteFontCollection *coll, const WCHAR *wname)
+{
+	if (!coll || !wname || !wname[0])
+		return false;
+	UINT32 idx = 0;
+	BOOL exists = FALSE;
+	return SUCCEEDED(coll->FindFamilyName(wname, &idx, &exists)) && exists;
+}
+
+static void
+w32_resolve_font_entry (const char *name, WCHAR *out, int cap)
+{
+	if (egfx_font_is_mono_alias(name)) {
+		wcsncpy(out, L"Consolas", (size_t) cap - 1);
+		out[cap - 1] = L'\0';
+	} else if (egfx_font_is_sans_alias(name)) {
+		wcsncpy(out, L"Segoe UI", (size_t) cap - 1);
+		out[cap - 1] = L'\0';
+	} else {
+		w32_utf8_to_wide(name, out, cap);
+	}
+}
+
+static bool
+w32_is_cjk_bmp (WCHAR ch)
+{
+	/* Match CJK Radicals/Symbols/Kana/Unified Ideographs, Hangul Syllables,
+	   CJK Compatibility Ideographs, and Fullwidth Forms without touching
+	   UTF-16 surrogate pairs (Emoji), PUA icons, or variation selectors. */
+	return (ch >= 0x2E80u && ch <= 0x9FFFu)
+		|| (ch >= 0xAC00u && ch <= 0xD7AFu)
+		|| (ch >= 0xF900u && ch <= 0xFAFFu)
+		|| (ch >= 0xFF00u && ch <= 0xFFEFu);
+}
+
+static w32_fmt_entry_t *
+w32_get_cached_format_locked (const char *family, float sz, uint32_t flags)
+{
+	const char *fkey = (family && family[0]) ? family : "";
+	size_t flen = strlen(fkey);
+	bool cacheable = (flen < sizeof(g_w32.fmt_cache[0].family_key));
+	uint32_t style_flags = flags & (EGFX_TEXT_BOLD | EGFX_TEXT_SEMIBOLD | EGFX_TEXT_ITALIC);
+	uint64_t tick = ++g_w32.fmt_clock;
+
+	int victim = 0;
+	uint64_t oldest = ~0ULL;
+	for (int i = 0; i < W32_FMT_CACHE_CAP; i++) {
+		w32_fmt_entry_t *e = &g_w32.fmt_cache[i];
+		if (cacheable && e->fmt && e->flags == style_flags && fabsf(e->size_px - sz) < 0.01f
+		    && strcmp(e->family_key, fkey) == 0) {
+			e->lru = tick;
+			return e;
+		}
+		if (!e->fmt) {
+			victim = i;
+			oldest = 0;
+		} else if (e->lru < oldest) {
+			oldest = e->lru;
+			victim = i;
+		}
+	}
+
+	egfx_font_entry_t stack[EGFX_FONT_STACK_MAX];
+	int nstack = egfx_font_stack_parse(family, stack, EGFX_FONT_STACK_MAX);
+	IDWriteFontCollection *sys_coll = g_w32.sys_coll;
+
+	WCHAR primary[128] = L"Segoe UI";
+	float primary_scale = 1.0f;
+	int primary_idx = -1;
+	for (int i = 0; i < nstack; i++) {
+		WCHAR cand[128] = { 0 };
+		w32_resolve_font_entry(stack[i].name, cand, 128);
+		if (cand[0] && (!sys_coll || w32_family_exists(sys_coll, cand))) {
+			wcsncpy(primary, cand, 127);
+			primary[127] = L'\0';
+			primary_scale = stack[i].scale;
+			primary_idx = i;
+			break;
+		}
+	}
+
+	WCHAR secondary[128] = { 0 };
+	float secondary_scale = 1.0f;
+	for (int i = (primary_idx >= 0 ? primary_idx + 1 : 1); i < nstack; i++) {
+		WCHAR cand[128] = { 0 };
+		w32_resolve_font_entry(stack[i].name, cand, 128);
+		if (cand[0] && (!sys_coll || w32_family_exists(sys_coll, cand))) {
+			wcsncpy(secondary, cand, 127);
+			secondary[127] = L'\0';
+			secondary_scale = stack[i].scale;
+			break;
+		}
+	}
+
+	DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
+	if (style_flags & EGFX_TEXT_BOLD)
+		weight = DWRITE_FONT_WEIGHT_BOLD;
+	else if (style_flags & EGFX_TEXT_SEMIBOLD)
+		weight = DWRITE_FONT_WEIGHT_SEMI_BOLD;
+	DWRITE_FONT_STYLE style = (style_flags & EGFX_TEXT_ITALIC)
+		? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
+
+	IDWriteTextFormat *fmt = NULL;
+	HRESULT hr = g_w32.dwrite->CreateTextFormat(
+		primary, NULL, weight, style, DWRITE_FONT_STRETCH_NORMAL,
+		sz * primary_scale, L"", &fmt);
+	if (FAILED(hr) || !fmt)
+		return NULL;
+	fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+	w32_fmt_entry_t *dst = &g_w32.fmt_cache[victim];
+	if (dst->fmt)
+		dst->fmt->Release();
+	memset(dst, 0, sizeof *dst);
+	if (cacheable) {
+		memcpy(dst->family_key, fkey, flen);
+		dst->family_key[flen] = '\0';
+	}
+	dst->size_px = sz;
+	dst->flags = style_flags;
+	wcsncpy(dst->secondary, secondary, 127);
+	dst->secondary[127] = L'\0';
+	dst->primary_scale = primary_scale;
+	dst->secondary_scale = secondary_scale;
+	dst->fmt = fmt;
+	dst->lru = tick;
+	return dst;
+}
+
+static IDWriteTextLayout *
+w32_create_layout_locked (const char *utf8, float size_px,
+                          const char *family, uint32_t flags)
+{
+	if (!g_w32.dwrite || !utf8 || !utf8[0])
+		return NULL;
+
+	float sz = size_px > 4.0f ? size_px : 4.0f;
+	w32_fmt_entry_t *fe = w32_get_cached_format_locked(family, sz, flags);
+	if (!fe || !fe->fmt)
+		return NULL;
+
+	UINT32 wlen = 0;
+	WCHAR *wstr = w32_utf8_to_wide_alloc(utf8, &wlen);
+	if (!wstr)
+		return NULL;
+
+	IDWriteTextLayout *layout = NULL;
+	HRESULT hr = g_w32.dwrite->CreateTextLayout(wstr, wlen, fe->fmt, 100000.0f, 10000.0f, &layout);
+
+	if (SUCCEEDED(hr) && layout && fe->secondary[0]) {
+		UINT32 i = 0;
+		while (i < wlen) {
+			if (w32_is_cjk_bmp(wstr[i])) {
+				UINT32 start = i;
+				while (i < wlen && w32_is_cjk_bmp(wstr[i]))
+					i++;
+				DWRITE_TEXT_RANGE range = { start, i - start };
+				layout->SetFontFamilyName(fe->secondary, range);
+				if (fabsf(fe->secondary_scale - fe->primary_scale) > 0.01f)
+					layout->SetFontSize(sz * fe->secondary_scale, range);
+			} else {
+				i++;
+			}
+		}
+	}
+
+	free(wstr);
+	return SUCCEEDED(hr) ? layout : NULL;
+}
+
+static bool
+w32_ensure_scratch_locked (int need_w, int need_h)
+{
+	if (g_w32.scratch_bmp && g_w32.scratch_rt && g_w32.scratch_brush
+	    && g_w32.scratch_w >= need_w && g_w32.scratch_h >= need_h)
+		return true;
+
+	int nw = g_w32.scratch_w > 256 ? g_w32.scratch_w : 256;
+	int nh = g_w32.scratch_h > 64 ? g_w32.scratch_h : 64;
+	while (nw < need_w) nw *= 2;
+	while (nh < need_h) nh *= 2;
+	if (nw > 2044) nw = 2044;
+	if (nh > 512) nh = 512;
+	if (nw < need_w) nw = need_w;
+	if (nh < need_h) nh = need_h;
+
+	if (g_w32.scratch_brush) { g_w32.scratch_brush->Release(); g_w32.scratch_brush = NULL; }
+	if (g_w32.scratch_rt)    { g_w32.scratch_rt->Release();    g_w32.scratch_rt = NULL; }
+	if (g_w32.scratch_bmp)   { g_w32.scratch_bmp->Release();   g_w32.scratch_bmp = NULL; }
+	g_w32.scratch_w = g_w32.scratch_h = 0;
+
+	if (FAILED(g_w32.wic_text->CreateBitmap((UINT) nw, (UINT) nh, k_wic_fmt_pbgra32,
+	                                        WICBitmapCacheOnLoad, &g_w32.scratch_bmp))
+	    || !g_w32.scratch_bmp)
+		return false;
+
+	D2D1_RENDER_TARGET_PROPERTIES rt_props;
+	memset(&rt_props, 0, sizeof rt_props);
+	rt_props.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+	rt_props.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+	rt_props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+	rt_props.dpiX = 96.0f;
+	rt_props.dpiY = 96.0f;
+
+	if (FAILED(g_w32.d2d->CreateWicBitmapRenderTarget(
+		    g_w32.scratch_bmp, &rt_props, &g_w32.scratch_rt)) || !g_w32.scratch_rt) {
+		g_w32.scratch_bmp->Release();
+		g_w32.scratch_bmp = NULL;
+		return false;
+	}
+
+	D2D1_COLOR_F white = { 1.0f, 1.0f, 1.0f, 1.0f };
+	if (FAILED(g_w32.scratch_rt->CreateSolidColorBrush(&white, NULL, &g_w32.scratch_brush))
+	    || !g_w32.scratch_brush) {
+		g_w32.scratch_rt->Release();
+		g_w32.scratch_rt = NULL;
+		g_w32.scratch_bmp->Release();
+		g_w32.scratch_bmp = NULL;
+		return false;
+	}
+
+	g_w32.scratch_w = nw;
+	g_w32.scratch_h = nh;
+	return true;
+}
+
+extern "C" bool
+egfx_text_measure (const char *utf8, float size_px, const char *family,
+                   uint32_t flags, float *out_w, float *out_h,
+                   float *out_ascent, float *out_descent)
+{
+	if (!utf8 || !utf8[0]) {
+		if (out_w) *out_w = 0.0f;
+		if (out_h) *out_h = size_px > 4.0f ? size_px * 1.25f : 5.0f;
+		if (out_ascent) *out_ascent = size_px * 0.95f;
+		if (out_descent) *out_descent = size_px * 0.30f;
+		return true;
+	}
+
+	InitOnceExecuteOnce(&g_w32_once, w32_once_init, NULL, NULL);
+	w32_ensure_com_thread();
+	if (!g_w32.dwrite)
+		return false;
+
+	EnterCriticalSection(&g_w32.text_mu);
+	IDWriteTextLayout *layout = w32_create_layout_locked(utf8, size_px, family, flags);
+	if (!layout) {
+		LeaveCriticalSection(&g_w32.text_mu);
+		return false;
+	}
+
+	DWRITE_TEXT_METRICS tm;
+	memset(&tm, 0, sizeof tm);
+	HRESULT hr = layout->GetMetrics(&tm);
+	DWRITE_LINE_METRICS lm;
+	memset(&lm, 0, sizeof lm);
+	UINT32 lc = 0;
+	layout->GetLineMetrics(&lm, 1, &lc);
+	layout->Release();
+	LeaveCriticalSection(&g_w32.text_mu);
+
+	if (FAILED(hr))
+		return false;
+
+	float w = tm.widthIncludingTrailingWhitespace > 0.0f
+		? tm.widthIncludingTrailingWhitespace : tm.width;
+	float h = tm.height > 0.0f ? tm.height : size_px;
+	float asc = (lc > 0 && lm.baseline > 0.0f) ? lm.baseline : (h * 0.80f);
+	float dsc = h > asc ? (h - asc) : 0.0f;
+
+	if (out_w) *out_w = w;
+	if (out_h) *out_h = h;
+	if (out_ascent) *out_ascent = asc;
+	if (out_descent) *out_descent = dsc;
+	return true;
+}
+
+extern "C" bool
+egfx_text_rasterize_ex (const char *utf8, float size_px, const char *family,
+                        uint32_t flags, const float *fg_rgb,
+                        uint8_t **out_rgba, int *out_w, int *out_h,
+                        bool *out_is_color)
+{
+	if (!utf8 || !utf8[0] || !out_rgba || !out_w || !out_h)
+		return false;
+	if (out_is_color) *out_is_color = false;
+
+	InitOnceExecuteOnce(&g_w32_once, w32_once_init, NULL, NULL);
+	w32_ensure_com_thread();
+	if (!g_w32.dwrite || !g_w32.d2d || !g_w32.wic_text)
+		return false;
+
+	EnterCriticalSection(&g_w32.text_mu);
+	IDWriteTextLayout *layout = w32_create_layout_locked(utf8, size_px, family, flags);
+	if (!layout) {
+		LeaveCriticalSection(&g_w32.text_mu);
+		return false;
+	}
+
+	DWRITE_TEXT_METRICS tm;
+	memset(&tm, 0, sizeof tm);
+	HRESULT hr = layout->GetMetrics(&tm);
+	DWRITE_LINE_METRICS lm;
+	memset(&lm, 0, sizeof lm);
+	UINT32 lc = 0;
+	layout->GetLineMetrics(&lm, 1, &lc);
+	if (FAILED(hr)) {
+		layout->Release();
+		LeaveCriticalSection(&g_w32.text_mu);
+		return false;
+	}
+
+	float typo_w = tm.widthIncludingTrailingWhitespace > tm.width
+		? tm.widthIncludingTrailingWhitespace : tm.width;
+	float typo_h = tm.height > 0.0f ? tm.height : size_px;
+	float left_extra = tm.left < 0.0f ? -tm.left : 0.0f;
+	float asc = (lc > 0 && lm.baseline > 0.0f) ? lm.baseline : (typo_h * 0.80f);
+	float dsc = typo_h > asc ? (typo_h - asc) : 0.0f;
+
+	const float pad = 2.0f;
+	int w = (int) ceilf(left_extra + typo_w + pad * 2.0f);
+	int h = (int) ceilf(typo_h + pad * 2.0f);
+	if (w < 1) w = 1;
+	if (h < 1) h = 1;
+	if (w > 2044) w = 2044;
+	if (h > 512) h = 512;
+
+	if (!w32_ensure_scratch_locked(w, h)) {
+		layout->Release();
+		LeaveCriticalSection(&g_w32.text_mu);
+		return false;
+	}
+
+	ID2D1RenderTarget *rt = g_w32.scratch_rt;
+	ID2D1SolidColorBrush *brush = g_w32.scratch_brush;
+	D2D1_COLOR_F fg_col = {
+		fg_rgb ? fg_rgb[0] : 1.0f,
+		fg_rgb ? fg_rgb[1] : 1.0f,
+		fg_rgb ? fg_rgb[2] : 1.0f,
+		1.0f
+	};
+	brush->SetColor(&fg_col);
+
+	D2D1_RECT_F clip_r = { 0.0f, 0.0f, (float) w, (float) h };
+	rt->BeginDraw();
+	rt->PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_ALIASED);
+	D2D1_COLOR_F transparent = { 0.0f, 0.0f, 0.0f, 0.0f };
+	rt->Clear(&transparent);
+	rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+	D2D1_POINT_2F origin = { pad + left_extra, pad };
+	rt->DrawTextLayout(origin, layout, brush, EGFX_D2D1_DRAW_TEXT_ENABLE_COLOR_FONT);
+
+	float thick = size_px >= 24.0f ? 2.0f : 1.0f;
+	if (flags & EGFX_TEXT_UNDERLINE) {
+		float uy = pad + asc + fmaxf(1.5f, dsc * 0.45f);
+		if (uy + thick > (float) h) uy = fmaxf(0.0f, (float) h - thick);
+		D2D1_RECT_F ur = { pad + left_extra, uy, pad + left_extra + typo_w, uy + thick };
+		rt->FillRectangle(&ur, brush);
+	}
+	if (flags & EGFX_TEXT_STRIKE) {
+		float sy = pad + asc - asc * 0.34f;
+		D2D1_RECT_F sr = { pad + left_extra, sy, pad + left_extra + typo_w, sy + thick };
+		rt->FillRectangle(&sr, brush);
+	}
+	rt->PopAxisAlignedClip();
+	hr = rt->EndDraw(NULL, NULL);
+	layout->Release();
+
+	uint8_t *buf = NULL;
+	if (SUCCEEDED(hr)) {
+		WICRect rect = { 0, 0, w, h };
+		IWICBitmapLock *lock = NULL;
+		if (SUCCEEDED(g_w32.scratch_bmp->Lock(&rect, WICBitmapLockRead, &lock)) && lock) {
+			UINT cb = 0, stride = 0;
+			BYTE *ptr = NULL;
+			if (SUCCEEDED(lock->GetStride(&stride)) &&
+			    SUCCEEDED(lock->GetDataPointer(&cb, &ptr)) && ptr) {
+				buf = (uint8_t *) malloc((size_t) w * (size_t) h * 4u);
+				if (buf) {
+					for (int row = 0; row < h; row++)
+						memcpy(buf + (size_t) row * (size_t) w * 4u,
+						       ptr + (size_t) row * (size_t) stride,
+						       (size_t) w * 4u);
+				}
+			}
+			lock->Release();
+		}
+	}
+	LeaveCriticalSection(&g_w32.text_mu);
+
+	if (!buf)
+		return false;
+
+	egfx_text_finalize_pixels(buf, w, h, true, true, fg_rgb, out_is_color);
+	*out_rgba = buf;
+	*out_w = w;
+	*out_h = h;
+	return true;
+}
+
+extern "C" bool
+egfx_image_load_file (const char *path,
+                      uint8_t **out_rgba, int *out_w, int *out_h)
+{
+	if (!path || !path[0] || !out_rgba || !out_w || !out_h)
+		return false;
+
+	WCHAR *wpath = w32_utf8_to_wide_alloc(path, NULL);
+	if (!wpath)
+		return false;
+
+	InitOnceExecuteOnce(&g_w32_once, w32_once_init, NULL, NULL);
+	w32_ensure_com_thread();
+	if (!g_w32.wic_img) {
+		free(wpath);
+		return false;
+	}
+
+	EnterCriticalSection(&g_w32.img_mu);
+	IWICBitmapDecoder *decoder = NULL;
+	HRESULT hr = g_w32.wic_img->CreateDecoderFromFilename(
+		wpath, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
+	free(wpath);
+	if (FAILED(hr) || !decoder) {
+		LeaveCriticalSection(&g_w32.img_mu);
+		return false;
+	}
+
+	IWICBitmapFrameDecode *frame = NULL;
+	hr = decoder->GetFrame(0, &frame);
+	decoder->Release();
+	if (FAILED(hr) || !frame) {
+		LeaveCriticalSection(&g_w32.img_mu);
+		return false;
+	}
+
+	UINT src_w = 0, src_h = 0;
+	hr = frame->GetSize(&src_w, &src_h);
+	if (FAILED(hr) || src_w == 0 || src_h == 0) {
+		frame->Release();
+		LeaveCriticalSection(&g_w32.img_mu);
+		return false;
+	}
+
+	int w = (int) src_w, h = (int) src_h;
+	IWICBitmapSource *source = frame;
+	IWICBitmapScaler *scaler = NULL;
+	if (w > EGFX_IMAGE_MAX_DIM || h > EGFX_IMAGE_MAX_DIM) {
+		egfx_image_fit_bounds(w, h, EGFX_IMAGE_MAX_DIM, &w, &h);
+		if (SUCCEEDED(g_w32.wic_img->CreateBitmapScaler(&scaler)) && scaler) {
+			if (SUCCEEDED(scaler->Initialize(frame, (UINT) w, (UINT) h,
+			                                 WICBitmapInterpolationModeFant))) {
+				source = scaler;
+			} else {
+				scaler->Release();
+				scaler = NULL;
+			}
+		}
+	}
+
+	if (w <= 0 || h <= 0 || w > EGFX_IMAGE_HARD_LIMIT || h > EGFX_IMAGE_HARD_LIMIT) {
+		if (scaler) scaler->Release();
+		frame->Release();
+		LeaveCriticalSection(&g_w32.img_mu);
+		return false;
+	}
+
+	IWICFormatConverter *conv = NULL;
+	hr = g_w32.wic_img->CreateFormatConverter(&conv);
+	uint8_t *buf = NULL;
+	if (SUCCEEDED(hr) && conv) {
+		hr = conv->Initialize(source, k_wic_fmt_rgba32, WICBitmapDitherTypeNone,
+		                      NULL, 0.0, WICBitmapPaletteTypeCustom);
+		if (SUCCEEDED(hr)) {
+			UINT stride = (UINT) w * 4u;
+			UINT total = stride * (UINT) h;
+			buf = (uint8_t *) malloc(total);
+			if (buf) {
+				if (FAILED(conv->CopyPixels(NULL, stride, total, buf))) {
+					free(buf);
+					buf = NULL;
+				}
+			}
+		}
+		conv->Release();
+	}
+
+	if (scaler) scaler->Release();
+	frame->Release();
+	LeaveCriticalSection(&g_w32.img_mu);
+
+	if (!buf)
+		return false;
+
+	egfx_rgba_premultiply(buf, (size_t) w * (size_t) h, false, false);
+	*out_rgba = buf;
+	*out_w = w;
+	*out_h = h;
+	return true;
+}

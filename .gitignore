@@ -1,0 +1,11 @@
+*.elc
+*.eln
+*.o
+*.so
+*.dylib
+*.dll
+native/build/
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/

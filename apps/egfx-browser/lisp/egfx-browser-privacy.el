@@ -1,0 +1,779 @@
+;;; egfx-browser-privacy.el --- Multi-profile, native content blocking, clear-data, proxy & UA -*- lexical-binding: t; -*-
+
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Commentary:
+;; Implements privacy, security, and network controls for `egfx-browser':
+;;   - Named multi-profile isolation (`default' maps to
+;;     `egfx-browser-profile-directory'; additional profiles live under
+;;     `egfx-browser-profiles-root' with separate WebView storage and SQLite DB)
+;;   - Native content blocking (WebKit Content Blocker JSON compiled on macOS
+;;     WKContentRuleListStore & Linux WebKitUserContentFilterStore, and matched
+;;     natively in Windows WebView2 WebResourceRequested) with EasyList / hosts
+;;     import and per-site allowlist persistence
+;;   - Clear browsing data across SQLite and native WebView storage + site
+;;     cookie inspection
+;;   - Per-buffer and global User-Agent presets & per-profile proxy configuration
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'json)
+(require 'subr-x)
+(require 'url-parse)
+(require 'egfx-browser-backend)
+(require 'egfx-browser-store)
+(require 'egfx-browser-downloads)
+
+(defvar egfx-browser-profile-directory)
+(defvar egfx-browser--url)
+(defvar egfx-browser--canvas)
+(defvar egfx-browser--private)
+(defvar egfx-browser--profile-name)
+(defvar egfx-browser--profile-dir)
+(defvar egfx-browser--user-agent)
+
+(declare-function egfx-browser--ensure-buffer "egfx-browser-app" ())
+(declare-function egfx-browser--all-buffers "egfx-browser-app" ())
+(declare-function egfx-browser--refresh-all-chrome "egfx-browser-app" ())
+(declare-function egfx-browser--open-with-options "egfx-browser-app"
+                  (url-or-query &rest opts))
+(declare-function egfx-browser-eval-js "egfx-browser-app" (script &optional callback))
+(declare-function egfx-browser-reload "egfx-browser-app" (&optional ignore-cache))
+(declare-function egfx-browser-state "egfx-browser-app" (&optional buffer))
+
+;; ---------------------------------------------------------------------------
+;; Customization Variables
+;; ---------------------------------------------------------------------------
+
+(defcustom egfx-browser-profiles-root
+  (expand-file-name "egfx-browser/profiles" user-emacs-directory)
+  "Parent directory storing named `egfx-browser' profiles other than \"default\"."
+  :type 'directory
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-active-profile "default"
+  "Name of the currently active `egfx-browser' profile.
+\"default\" uses `egfx-browser-profile-directory'; other profile names map to
+subdirectories under `egfx-browser-profiles-root'."
+  :type 'string
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-adblock-enabled t
+  "When non-nil, enable native content blocking for ads and trackers."
+  :type 'boolean
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-adblock-custom-rules nil
+  "List of custom content-blocking rules (domains, `||domain^', or URL paths).
+Rules starting with `@@' add exceptions; lines starting with `!' are ignored."
+  :type '(repeat string)
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-adblock-allowlist nil
+  "List of hostnames where `egfx-browser' content blocking is paused."
+  :type '(repeat string)
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-user-agent nil
+  "Default User-Agent override for new browser buffers, or nil for default."
+  :type '(choice (const :tag "Engine default" nil)
+                 (string :tag "Custom User-Agent"))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-user-agent-presets
+  '(("default"         . nil)
+    ("chrome-desktop"  . "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+    ("safari-macos"    . "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15")
+    ("firefox-desktop" . "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0")
+    ("iphone-safari"   . "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1")
+    ("android-chrome"  . "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"))
+  "Alist of `(NAME . USER-AGENT-STRING)' presets for `egfx-browser-set-user-agent'."
+  :type '(alist :key-type string
+                :value-type (choice (const :tag "Engine default" nil) string))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-proxy nil
+  "Optional proxy URL for new `egfx-browser' views, or nil for system default.
+Accepts `nil' (OS default), `\"direct\"' (bypass proxy), or a URL such as
+`\"http://127.0.0.1:7890\"' or `\"socks5://127.0.0.1:1080\"'."
+  :type '(choice (const :tag "System default" nil)
+                 (const :tag "Direct (no proxy)" "direct")
+                 (string :tag "Proxy URL"))
+  :group 'egfx-browser)
+
+;; ---------------------------------------------------------------------------
+;; Multi-Profile Isolation
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--profile-valid-name-p (name)
+  "Return non-nil when NAME is a safe profile identifier."
+  (and (stringp name)
+       (string-match-p "\\`[[:alnum:]][[:alnum:]_-]*\\'" name)))
+
+(defun egfx-browser--profile-dir-for (name)
+  "Return the expanded storage directory for profile NAME."
+  (let ((pname (if (and (stringp name) (not (string-empty-p (string-trim name))))
+                   (string-trim name)
+                 "default")))
+    (if (string= pname "default")
+        (expand-file-name
+         (or (and (boundp 'egfx-browser-profile-directory)
+                  (stringp egfx-browser-profile-directory)
+                  (not (string-empty-p egfx-browser-profile-directory))
+                  egfx-browser-profile-directory)
+             (expand-file-name "egfx-browser/profile" user-emacs-directory)))
+      (expand-file-name pname (expand-file-name egfx-browser-profiles-root)))))
+
+(defun egfx-browser--active-profile-name ()
+  "Return the normalized active profile name."
+  (if (and (stringp egfx-browser-active-profile)
+           (not (string-empty-p (string-trim egfx-browser-active-profile))))
+      (string-trim egfx-browser-active-profile)
+    "default"))
+
+(defun egfx-browser--active-profile-dir ()
+  "Return the storage directory of the currently active profile."
+  (egfx-browser--profile-dir-for (egfx-browser--active-profile-name)))
+
+(defun egfx-browser-profile-list ()
+  "Return sorted list of available `egfx-browser' profile names."
+  (interactive)
+  (let ((names (list "default"))
+        (root (expand-file-name egfx-browser-profiles-root)))
+    (when (file-directory-p root)
+      (dolist (entry (directory-files root nil "\\`[^.]"))
+        (when (and (egfx-browser--profile-valid-name-p entry)
+                   (file-directory-p (expand-file-name entry root)))
+          (cl-pushnew entry names :test #'equal))))
+    (let* ((active (egfx-browser--active-profile-name))
+           (all (progn
+                  (cl-pushnew active names :test #'equal)
+                  (cons "default"
+                        (sort (cl-remove "default" names :test #'equal) #'string<)))))
+      (when (called-interactively-p 'any)
+        (message "Profiles (active: %s): %s" active (string-join all ", ")))
+      all)))
+
+(defun egfx-browser-profile-create (name)
+  "Create a named `egfx-browser' profile directory for NAME and return its path."
+  (interactive "sNew browser profile name: ")
+  (let ((pname (string-trim (or name ""))))
+    (unless (egfx-browser--profile-valid-name-p pname)
+      (user-error "Invalid profile name %S (use letters, digits, -, _)" name))
+    (let ((dir (egfx-browser--profile-dir-for pname)))
+      (make-directory dir t)
+      (when (called-interactively-p 'any)
+        (message "Created browser profile \"%s\" (%s)" pname dir))
+      dir)))
+
+(defun egfx-browser-profile-switch (name)
+  "Switch the active `egfx-browser' profile to NAME (creating it if needed).
+New tabs, bookmarks, history, and sessions will use profile NAME."
+  (interactive
+   (list (completing-read
+          (format "Switch browser profile (current: %s): "
+                  (egfx-browser--active-profile-name))
+          (egfx-browser-profile-list) nil nil)))
+  (let ((pname (string-trim (or name ""))))
+    (unless (egfx-browser--profile-valid-name-p pname)
+      (user-error "Invalid profile name %S (use letters, digits, -, _)" name))
+    (let ((dir (egfx-browser--profile-dir-for pname)))
+      (unless (string= pname "default")
+        (make-directory dir t))
+      (setq egfx-browser-active-profile pname)
+      (when (called-interactively-p 'any)
+        (message "Active browser profile: %s (%s)" pname dir))
+      pname)))
+
+(defun egfx-browser-profile-delete (name)
+  "Delete named `egfx-browser' profile NAME and its stored data.
+Refuses to delete \"default\" or a profile with live open browser buffers."
+  (interactive
+   (let ((choices (cl-remove "default" (egfx-browser-profile-list) :test #'equal)))
+     (unless choices
+       (user-error "No removable non-default browser profiles"))
+     (list (completing-read "Delete browser profile: " choices nil t))))
+  (let ((pname (string-trim (or name ""))))
+    (when (string= pname "default")
+      (user-error "Cannot delete the \"default\" profile"))
+    (unless (egfx-browser--profile-valid-name-p pname)
+      (user-error "Invalid profile name %S" name))
+    (when (fboundp 'egfx-browser--all-buffers)
+      (dolist (b (egfx-browser--all-buffers))
+        (when (and (buffer-live-p b)
+                   (with-current-buffer b
+                     (and (boundp 'egfx-browser--profile-name)
+                          (equal egfx-browser--profile-name pname))))
+          (user-error "Close open browser buffers using profile \"%s\" first" pname))))
+    (let ((dir (egfx-browser--profile-dir-for pname)))
+      (egfx-browser--store-close-dir dir)
+      (when (file-directory-p dir)
+        (delete-directory dir t))
+      (when (equal (egfx-browser--active-profile-name) pname)
+        (setq egfx-browser-active-profile "default"))
+      (when (called-interactively-p 'any)
+        (message "Deleted browser profile \"%s\"" pname))
+      t)))
+
+(defun egfx-browser-open-in-profile (profile &optional url-or-query)
+  "Open URL-OR-QUERY in a new `egfx-browser' buffer isolated to PROFILE."
+  (interactive
+   (list (completing-read "Open in browser profile: "
+                          (egfx-browser-profile-list) nil nil)
+         (read-string "URL or search query: ")))
+  (let ((pname (string-trim (or profile ""))))
+    (unless (egfx-browser--profile-valid-name-p pname)
+      (user-error "Invalid profile name %S" profile))
+    (unless (string= pname "default")
+      (make-directory (egfx-browser--profile-dir-for pname) t))
+    (egfx-browser--open-with-options url-or-query :profile-name pname)))
+
+;; ---------------------------------------------------------------------------
+;; Native Content Blocker (Adblock / Tracker Blocking)
+;; ---------------------------------------------------------------------------
+
+(defconst egfx-browser--adblock-builtin-domains
+  '("doubleclick.net"
+    "googlesyndication.com"
+    "googleadservices.com"
+    "google-analytics.com"
+    "googletagmanager.com"
+    "googletagservices.com"
+    "adservice.google.com"
+    "pagead2.googlesyndication.com"
+    "ads.youtube.com"
+    "connect.facebook.net"
+    "an.facebook.com"
+    "ads-twitter.com"
+    "analytics.twitter.com"
+    "ads.linkedin.com"
+    "px.ads.linkedin.com"
+    "bat.bing.com"
+    "amazon-adsystem.com"
+    "adnxs.com"
+    "criteo.com"
+    "criteo.net"
+    "taboola.com"
+    "outbrain.com"
+    "pubmatic.com"
+    "rubiconproject.com"
+    "openx.net"
+    "casalemedia.com"
+    "advertising.com"
+    "adroll.com"
+    "scorecardresearch.com"
+    "quantserve.com"
+    "hotjar.com"
+    "mixpanel.com"
+    "segment.io"
+    "amplitude.com"
+    "fullstory.com"
+    "clarity.ms"
+    "sentry.io"
+    "cpro.baidu.com"
+    "pos.baidu.com"
+    "hm.baidu.com"
+    "eclick.baidu.com"
+    "tanx.com"
+    "mmstat.com")
+  "Compact built-in list of major ad and tracking domains.")
+
+(defconst egfx-browser--adblock-max-rules 25000
+  "Safety cap on compiled content-blocker rules to keep compilation fast.")
+
+(defun egfx-browser--adblock-host-of (url-or-host)
+  "Extract normalized lowercase hostname from URL-OR-HOST, or nil."
+  (let ((s (string-trim (or url-or-host ""))))
+    (cond
+     ((string-empty-p s) nil)
+     ((string-match-p "\\`https?://" s)
+      (let ((h (url-host (url-generic-parse-url s))))
+        (and (stringp h) (not (string-empty-p h)) (downcase h))))
+     ((string-match-p "\\`[[:alnum:].-]+\\'" s)
+      (downcase s))
+     (t nil))))
+
+(defun egfx-browser--adblock-store-allowlist-get (&optional profile-dir)
+  "Read persisted per-profile adblock allowlist from SQLite `meta'."
+  (let ((egfx-browser--store-dir-override
+         (or profile-dir (egfx-browser--active-profile-dir))))
+    (let ((raw (ignore-errors (egfx-browser--store-meta-get "adblock_allowlist"))))
+      (when (and (stringp raw) (not (string-empty-p raw)))
+        (let ((parsed (ignore-errors (json-parse-string raw :array-type 'list))))
+          (cl-remove-if-not #'stringp parsed))))))
+
+(defun egfx-browser--adblock-store-allowlist-set (hosts &optional profile-dir)
+  "Persist per-profile adblock allowlist HOSTS into SQLite `meta'."
+  (let ((egfx-browser--store-dir-override
+         (or profile-dir (egfx-browser--active-profile-dir))))
+    (let ((clean (delete-dups (delq nil (mapcar #'egfx-browser--adblock-host-of hosts)))))
+      (ignore-errors
+        (egfx-browser--store-meta-set
+         "adblock_allowlist"
+         (if clean (json-encode (vconcat clean)) nil)))
+      clean)))
+
+(defun egfx-browser--adblock-effective-allowlist (&optional profile-dir)
+  "Return combined global + per-profile allowlisted hostnames."
+  (let ((all (append
+              (delq nil (mapcar #'egfx-browser--adblock-host-of egfx-browser-adblock-allowlist))
+              (egfx-browser--adblock-store-allowlist-get profile-dir))))
+    (sort (delete-dups all) #'string<)))
+
+(defun egfx-browser--adblock-site-allowed-p (url-or-host &optional profile-dir)
+  "Return non-nil when content blocking is paused for URL-OR-HOST."
+  (when-let* ((host (egfx-browser--adblock-host-of url-or-host)))
+    (let ((allow (egfx-browser--adblock-effective-allowlist profile-dir)))
+      (cl-some (lambda (d)
+                 (or (string= host d)
+                     (string-suffix-p (concat "." d) host)))
+               allow))))
+
+(defun egfx-browser--adblock-rules-file (&optional profile-dir)
+  "Return path to the imported EasyList/hosts filter file for PROFILE-DIR."
+  (expand-file-name "adblock-rules.txt"
+                    (or profile-dir (egfx-browser--active-profile-dir))))
+
+(defun egfx-browser--adblock-regex-escape (str)
+  "Escape regex metacharacters in STR for WebKit Content Blocker `url-filter'."
+  (let ((out ""))
+    (dotimes (i (length str))
+      (let ((ch (aref str i)))
+        (if (memq ch '(?. ?+ ?? ?^ ?$ ?\( ?\) ?\[ ?\] ?\{ ?\} ?| ?\\ ?*))
+            (setq out (concat out "\\" (char-to-string ch)))
+          (setq out (concat out (char-to-string ch))))))
+    out))
+
+(defun egfx-browser--adblock-domain-to-filter (domain)
+  "Convert plain DOMAIN string into a WebKit Content Blocker `url-filter' regex.
+Avoids `|' disjunctions, which WebKit's Content Blocker DFA compiler rejects."
+  (concat "^https?://+([^:/]+\\.)?"
+          (egfx-browser--adblock-regex-escape (downcase domain))
+          "[:/?&#]"))
+
+(defun egfx-browser--adblock-parse-line (line)
+  "Parse one rule LINE (EasyList, hosts, domain, or URL fragment).
+Returns `(block . FILTER-REGEX)', `(allow . HOST)', or nil if ignored."
+  (let ((s (string-trim (or line ""))))
+    (cond
+     ((or (string-empty-p s)
+          (string-prefix-p "!" s)
+          (string-prefix-p "#" s)
+          (string-prefix-p "[" s)
+          (string-match-p "##\\|#@#\\|#\\?#" s))
+      nil)
+     ;; EasyList exception: @@||example.com^
+     ((string-prefix-p "@@" s)
+      (let ((rest (substring s 2)))
+        (when (string-match "\\`\\(?:||\\)?\\([[:alnum:].-]+\\)" rest)
+          (cons 'allow (downcase (match-string 1 rest))))))
+     ;; Hosts-file line: 0.0.0.0 ads.example.com  or  127.0.0.1 ads.example.com
+     ((string-match "\\`\\(?:0\\.0\\.0\\.0\\|127\\.0\\.0\\.1\\)[ \t]+\\([[:alnum:].-]+\\)" s)
+      (let ((host (downcase (match-string 1 s))))
+        (unless (member host '("localhost" "localhost.localdomain" "broadcasthost" "local"))
+          (cons 'block (egfx-browser--adblock-domain-to-filter host)))))
+     ;; EasyList domain anchor: ||ads.example.com^ or ||ads.example.com/path
+     ((string-prefix-p "||" s)
+      (let* ((body (car (split-string (substring s 2) "\\$" t)))
+             (clean (replace-regexp-in-string "\\^\\'" "" body)))
+        (cond
+         ((string-match-p "\\`[[:alnum:].-]+\\'" clean)
+          (cons 'block (egfx-browser--adblock-domain-to-filter clean)))
+         ((and (stringp clean) (> (length clean) 2) (not (string-match-p "[ \t]" clean)))
+          (let* ((escaped (egfx-browser--adblock-regex-escape clean))
+                 (pat (replace-regexp-in-string "\\\\\\*" ".*" escaped t t)))
+            (cons 'block (concat "^https?://+([^:/]+\\.)?" pat)))))))
+     ;; Plain domain name
+     ((string-match-p "\\`[[:alnum:]_-]+\\.[[:alpha:]][[:alnum:].-]*\\'" s)
+      (cons 'block (egfx-browser--adblock-domain-to-filter s)))
+     ;; URL path / substring filter
+     ((and (>= (length s) 3) (not (string-match-p "[ \t]" s)))
+      (let* ((body (car (split-string s "\\$" t)))
+             (escaped (egfx-browser--adblock-regex-escape body))
+             (pat (replace-regexp-in-string "\\\\\\*" ".*" escaped t t)))
+        (cons 'block pat)))
+     (t nil))))
+
+(defun egfx-browser--adblock-unless-entry (host)
+  "Format HOST for WebKit Content Blocker `unless-domain'.
+Prepends `*' for DNS names to cover subdomains, leaving IPv4 literals exact."
+  (if (string-match-p "\\`[0-9.]+\\'" host)
+      host
+    (concat "*" host)))
+
+(defun egfx-browser--adblock-collect-rules (&optional profile-dir)
+  "Collect `(FILTERS . UNLESS-DOMAINS)' for PROFILE-DIR."
+  (if (not egfx-browser-adblock-enabled)
+      (cons nil nil)
+    (let ((filters nil)
+          (seen (make-hash-table :test #'equal))
+          (unless-list (mapcar #'egfx-browser--adblock-unless-entry
+                               (egfx-browser--adblock-effective-allowlist profile-dir)))
+          (count 0))
+      (cl-flet ((ingest (line)
+                  (when (< count egfx-browser--adblock-max-rules)
+                    (when-let* ((parsed (egfx-browser--adblock-parse-line line)))
+                      (if (eq (car parsed) 'allow)
+                          (cl-pushnew (egfx-browser--adblock-unless-entry (cdr parsed))
+                                      unless-list :test #'equal)
+                        (let ((pat (cdr parsed)))
+                          (unless (gethash pat seen)
+                            (puthash pat t seen)
+                            (push pat filters)
+                            (cl-incf count))))))))
+        (dolist (d egfx-browser--adblock-builtin-domains)
+          (ingest d))
+        (dolist (r egfx-browser-adblock-custom-rules)
+          (ingest r))
+        (let ((rfile (egfx-browser--adblock-rules-file profile-dir)))
+          (when (file-readable-p rfile)
+            (with-temp-buffer
+              (insert-file-contents rfile)
+              (goto-char (point-min))
+              (while (and (< count egfx-browser--adblock-max-rules) (not (eobp)))
+                (ingest (buffer-substring-no-properties
+                         (line-beginning-position) (line-end-position)))
+                (forward-line 1))))))
+      (cons (nreverse filters) (delete-dups unless-list)))))
+
+(defun egfx-browser--adblock-compile-json (&optional profile-dir)
+  "Compile active rules for PROFILE-DIR into WebKit Content Blocker JSON.
+Returns \"\" when adblocking is disabled or no rules are active."
+  (let* ((collected (egfx-browser--adblock-collect-rules profile-dir))
+         (filters (car collected))
+         (unless-doms (cdr collected)))
+    (if (null filters)
+        ""
+      (let* ((unless-vec (and unless-doms (vconcat unless-doms)))
+             (entries
+              (mapcar
+               (lambda (pat)
+                 (let ((trigger (if unless-vec
+                                    `((url-filter . ,pat)
+                                      (unless-domain . ,unless-vec))
+                                  `((url-filter . ,pat)))))
+                   `((trigger . ,trigger)
+                     (action . ((type . "block"))))))
+               filters)))
+        (json-encode (vconcat entries))))))
+
+(defun egfx-browser--adblock-apply-to-buffer (buffer)
+  "Push compiled content-blocking rules to BUFFER's live WebView."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (and (derived-mode-p 'egfx-browser-mode)
+                 (boundp 'egfx-browser--canvas)
+                 egfx-browser--canvas)
+        (let* ((pdir (and (boundp 'egfx-browser--profile-dir) egfx-browser--profile-dir))
+               (json-str (egfx-browser--adblock-compile-json pdir)))
+          (egfx-browser--call egfx-browser--canvas 'set-content-rules
+                              (if (string-empty-p json-str) nil json-str)))))))
+
+(defun egfx-browser--adblock-apply-all ()
+  "Push compiled content-blocking rules to all live `egfx-browser' buffers."
+  (when (fboundp 'egfx-browser--all-buffers)
+    (let ((cache (make-hash-table :test #'equal)))
+      (dolist (b (egfx-browser--all-buffers))
+        (when (buffer-live-p b)
+          (with-current-buffer b
+            (when (and (boundp 'egfx-browser--canvas) egfx-browser--canvas)
+              (let* ((pdir (or (and (boundp 'egfx-browser--profile-dir)
+                                    egfx-browser--profile-dir)
+                               (egfx-browser--active-profile-dir)))
+                     (json-str (or (gethash pdir cache)
+                                   (puthash pdir (egfx-browser--adblock-compile-json pdir) cache))))
+                (egfx-browser--call egfx-browser--canvas 'set-content-rules
+                                    (if (string-empty-p json-str) nil json-str))))))))))
+
+(defun egfx-browser-adblock-status (&optional url)
+  "Return a status plist describing active content-blocking configuration.
+Optional URL checks whether that site is currently allowlisted."
+  (interactive)
+  (let* ((pdir (if (and (derived-mode-p 'egfx-browser-mode)
+                        (boundp 'egfx-browser--profile-dir)
+                        egfx-browser--profile-dir)
+                   egfx-browser--profile-dir
+                 (egfx-browser--active-profile-dir)))
+         (target (or url (and (derived-mode-p 'egfx-browser-mode)
+                              (boundp 'egfx-browser--url)
+                              egfx-browser--url)))
+         (collected (egfx-browser--adblock-collect-rules pdir))
+         (allow (egfx-browser--adblock-effective-allowlist pdir))
+         (st (list :enabled (and egfx-browser-adblock-enabled t)
+                   :rule-count (length (car collected))
+                   :allowlist allow
+                   :site-allowed (and target (egfx-browser--adblock-site-allowed-p target pdir) t))))
+    (when (called-interactively-p 'any)
+      (message "Adblock: %s (%d rules, %d allowlisted%s)"
+               (if (plist-get st :enabled) "enabled" "disabled")
+               (plist-get st :rule-count)
+               (length allow)
+               (if (plist-get st :site-allowed) ", paused on this site" "")))
+    st))
+
+(defun egfx-browser-adblock-toggle ()
+  "Toggle global native content blocking (adblock) across all browser buffers."
+  (interactive)
+  (setq egfx-browser-adblock-enabled (not egfx-browser-adblock-enabled))
+  (egfx-browser--adblock-apply-all)
+  (when (fboundp 'egfx-browser--refresh-all-chrome)
+    (egfx-browser--refresh-all-chrome))
+  (when (called-interactively-p 'any)
+    (message "egfx-browser content blocker: %s"
+             (if egfx-browser-adblock-enabled "enabled" "disabled")))
+  egfx-browser-adblock-enabled)
+
+(defun egfx-browser-adblock-toggle-site (&optional host)
+  "Pause or resume content blocking for HOST (defaults to current page's host).
+Returns non-nil when HOST is now allowlisted (paused), nil when blocking."
+  (interactive)
+  (let* ((in-browser (derived-mode-p 'egfx-browser-mode))
+         (pdir (if (and in-browser (boundp 'egfx-browser--profile-dir) egfx-browser--profile-dir)
+                   egfx-browser--profile-dir
+                 (egfx-browser--active-profile-dir)))
+         (h (or (egfx-browser--adblock-host-of host)
+                (and in-browser (boundp 'egfx-browser--url)
+                     (egfx-browser--adblock-host-of egfx-browser--url)))))
+    (unless h
+      (user-error "No valid hostname to allowlist"))
+    (let* ((cur (egfx-browser--adblock-store-allowlist-get pdir))
+           (was-allowed (member h cur))
+           (next (if was-allowed
+                     (cl-remove h cur :test #'equal)
+                   (cons h cur))))
+      (egfx-browser--adblock-store-allowlist-set next pdir)
+      (egfx-browser--adblock-apply-all)
+      (when (fboundp 'egfx-browser--refresh-all-chrome)
+        (egfx-browser--refresh-all-chrome))
+      (when (and in-browser (called-interactively-p 'any))
+        (egfx-browser-reload))
+      (when (called-interactively-p 'any)
+        (message "Content blocker %s on %s"
+                 (if was-allowed "resumed" "paused") h))
+      (not was-allowed))))
+
+(defun egfx-browser-adblock-import-file (file)
+  "Import EasyList or hosts-format rules from FILE into the active profile.
+Returns the count of active parsed blocking rules."
+  (interactive (list (read-file-name "Import adblock filter list (.txt): " nil nil t)))
+  (unless (file-readable-p file)
+    (user-error "Cannot read filter file: %s" file))
+  (let* ((pdir (if (and (derived-mode-p 'egfx-browser-mode)
+                        (boundp 'egfx-browser--profile-dir)
+                        egfx-browser--profile-dir)
+                   egfx-browser--profile-dir
+                 (egfx-browser--active-profile-dir)))
+         (dest (egfx-browser--adblock-rules-file pdir)))
+    (make-directory pdir t)
+    (copy-file file dest t)
+    (egfx-browser--adblock-apply-all)
+    (let ((cnt (length (car (egfx-browser--adblock-collect-rules pdir)))))
+      (when (called-interactively-p 'any)
+        (message "Imported filter list (%d active blocking rules)" cnt))
+      cnt)))
+
+;; ---------------------------------------------------------------------------
+;; Clear Browsing Data & Site Cookies
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--since-to-epoch (since)
+  "Convert SINCE spec (`nil', `hour', `day', `week', or epoch) to Unix seconds."
+  (cond
+   ((null since) 0.0)
+   ((eq since 'all) 0.0)
+   ((eq since 'hour) (- (float-time) 3600.0))
+   ((eq since 'day) (- (float-time) 86400.0))
+   ((eq since 'week) (- (float-time) (* 7.0 86400.0)))
+   ((numberp since) (max 0.0 (float since)))
+   (t 0.0)))
+
+(defun egfx-browser--since-to-days (since)
+  "Convert SINCE spec to days for SQLite history clearing, or nil for all."
+  (cond
+   ((or (null since) (eq since 'all)) nil)
+   ((eq since 'hour) (/ 1.0 24.0))
+   ((eq since 'day) 1.0)
+   ((eq since 'week) 7.0)
+   ((and (numberp since) (> since 0.0))
+    (max 0.0001 (/ (- (float-time) (float since)) 86400.0)))
+   (t nil)))
+
+(defun egfx-browser-clear-data (&optional types since)
+  "Clear browsing data TYPES from the active profile since SINCE.
+TYPES is `all' or a list of symbols from `(history cookies cache storage
+downloads permissions zoom)'.  SINCE is `nil'/`all' (everything), `hour',
+`day', `week', or a Unix epoch timestamp.  Returns a summary plist."
+  (interactive
+   (let* ((scope (completing-read
+                  "Clear browsing data: "
+                  '("all" "history" "cookies" "cache" "storage" "cookies+cache+storage"
+                    "downloads" "permissions" "zoom")
+                  nil t))
+          (range (completing-read
+                  "Time range: "
+                  '("all time" "last hour" "last 24 hours" "last 7 days")
+                  nil t)))
+     (list (pcase scope
+             ("all" 'all)
+             ("cookies+cache+storage" '(cookies cache storage))
+             (s (list (intern s))))
+           (pcase range
+             ("last hour" 'hour)
+             ("last 24 hours" 'day)
+             ("last 7 days" 'week)
+             (_ nil)))))
+  (let* ((want-all (or (null types) (eq types 'all) (memq 'all (if (listp types) types nil))))
+         (tlist (if want-all
+                    '(history cookies cache storage downloads permissions zoom)
+                  (if (listp types) types (list types))))
+         (pdir (if (and (derived-mode-p 'egfx-browser-mode)
+                        (boundp 'egfx-browser--profile-dir)
+                        egfx-browser--profile-dir)
+                   egfx-browser--profile-dir
+                 (egfx-browser--active-profile-dir)))
+         (egfx-browser--store-dir-override pdir)
+         (hist-n 0)
+         (dl-n 0)
+         (perm-n 0)
+         (zoom-n 0)
+         (native-cleared nil))
+    (when (memq 'history tlist)
+      (setq hist-n (egfx-browser--store-history-clear (egfx-browser--since-to-days since))))
+    (when (memq 'downloads tlist)
+      (setq dl-n (egfx-browser-download-clear)))
+    (when (memq 'permissions tlist)
+      (setq perm-n (egfx-browser--store-permissions-clear nil)))
+    (when (memq 'zoom tlist)
+      (setq zoom-n (egfx-browser--store-zoom-clear-all)))
+    ;; Dispatch native OS WebView clear-data for cookies / cache / storage
+    (let ((native-parts
+           (if want-all
+               '("all")
+             (delq nil
+                   (list (and (memq 'cookies tlist) "cookies")
+                         (and (memq 'cache tlist) "cache")
+                         (and (memq 'storage tlist) "storage"))))))
+      (when (and native-parts (fboundp 'egfx-browser--all-buffers))
+        (let ((csv (mapconcat #'identity native-parts ","))
+              (epoch (egfx-browser--since-to-epoch since)))
+          (cl-dolist (b (egfx-browser--all-buffers))
+            (when (buffer-live-p b)
+              (with-current-buffer b
+                (when (and (boundp 'egfx-browser--canvas) egfx-browser--canvas
+                           (not (and (boundp 'egfx-browser--private) egfx-browser--private))
+                           (equal (and (boundp 'egfx-browser--profile-dir) egfx-browser--profile-dir)
+                                  pdir))
+                  (when (egfx-browser--call egfx-browser--canvas 'clear-data csv epoch)
+                    (setq native-cleared t)
+                    (cl-return)))))))))
+    (let ((summary (list :profile-directory pdir
+                         :history hist-n
+                         :downloads dl-n
+                         :permissions perm-n
+                         :zoom zoom-n
+                         :native-cleared (and native-cleared t))))
+      (when (called-interactively-p 'any)
+        (message "Cleared data (history=%d downloads=%d perms=%d zoom=%d native=%s)"
+                 hist-n dl-n perm-n zoom-n (if native-cleared "ok" "skipped")))
+      summary)))
+
+(defun egfx-browser-site-cookies ()
+  "Inspect accessible cookies and Web Storage counts for the current page."
+  (interactive)
+  (egfx-browser--ensure-buffer)
+  (let ((url (or egfx-browser--url "")))
+    (egfx-browser-eval-js
+     "(function(){var c=document.cookie||'';var ls=-1,ss=-1;try{ls=localStorage.length;}catch(e){}try{ss=sessionStorage.length;}catch(e){}return JSON.stringify({cookie:c,localStorage:ls,sessionStorage:ss});})()"
+     (lambda (ok val)
+       (let* ((parsed (and ok (stringp val)
+                           (ignore-errors (json-parse-string val :object-type 'alist))))
+              (raw-c (or (alist-get 'cookie parsed) ""))
+              (ls (alist-get 'localStorage parsed))
+              (ss (alist-get 'sessionStorage parsed))
+              (pairs (if (string-empty-p raw-c) nil (split-string raw-c ";[ \t]*" t))))
+         (with-current-buffer (get-buffer-create "*egfx-browser-cookies*")
+           (let ((inhibit-read-only t))
+             (erase-buffer)
+             (insert "egfx-browser Site Cookies & Storage\n")
+             (insert "===================================\n")
+             (insert (format "URL:            %s\n" url))
+             (insert (format "localStorage:   %s key(s)\n" (if (and (integerp ls) (>= ls 0)) ls "unavailable")))
+             (insert (format "sessionStorage: %s key(s)\n\n" (if (and (integerp ss) (>= ss 0)) ss "unavailable")))
+             (if (null pairs)
+                 (insert "(No document.cookie entries visible to JavaScript; HttpOnly cookies are hidden)\n")
+               (insert (format "Visible cookies (%d):\n" (length pairs)))
+               (dolist (p pairs)
+                 (insert "  " p "\n")))
+             (insert "\nRun `M-x egfx-browser-clear-data' (`X') to clear cookies and site storage.\n"))
+           (special-mode)
+           (goto-char (point-min))
+           (display-buffer (current-buffer))))))))
+
+;; ---------------------------------------------------------------------------
+;; User-Agent & Proxy Switching
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser-set-user-agent (user-agent &optional global)
+  "Set USER-AGENT for the current `egfx-browser' buffer (nil/\"default\" resets).
+With prefix argument GLOBAL, also update `egfx-browser-user-agent' and apply
+to all live browser buffers."
+  (interactive
+   (let* ((names (mapcar #'car egfx-browser-user-agent-presets))
+          (pick (completing-read "User-Agent preset or custom string: "
+                                 names nil nil nil nil "default"))
+          (entry (assoc pick egfx-browser-user-agent-presets))
+          (ua (if entry (cdr entry)
+                (unless (string-empty-p (string-trim pick)) (string-trim pick)))))
+     (list ua current-prefix-arg)))
+  (let* ((norm (cond
+                ((null user-agent) nil)
+                ((assoc user-agent egfx-browser-user-agent-presets)
+                 (cdr (assoc user-agent egfx-browser-user-agent-presets)))
+                ((and (stringp user-agent) (not (string-empty-p (string-trim user-agent))))
+                 (string-trim user-agent))
+                (t nil))))
+    (when global
+      (setq egfx-browser-user-agent norm)
+      (when (fboundp 'egfx-browser--all-buffers)
+        (dolist (b (egfx-browser--all-buffers))
+          (when (buffer-live-p b)
+            (with-current-buffer b
+              (setq egfx-browser--user-agent norm)
+              (when (and (boundp 'egfx-browser--canvas) egfx-browser--canvas)
+                (egfx-browser--call egfx-browser--canvas 'set-user-agent norm)))))))
+    (when (derived-mode-p 'egfx-browser-mode)
+      (setq egfx-browser--user-agent norm)
+      (when (and (boundp 'egfx-browser--canvas) egfx-browser--canvas)
+        (egfx-browser--call egfx-browser--canvas 'set-user-agent norm))
+      (when (called-interactively-p 'any)
+        (egfx-browser-reload t)))
+    (when (called-interactively-p 'any)
+      (message "User-Agent %s: %s"
+               (if global "(global)" "(buffer)")
+               (or norm "engine default")))
+    norm))
+
+(defun egfx-browser-set-proxy (proxy)
+  "Configure `egfx-browser-proxy' to PROXY for new browser views.
+Accepts nil/\"default\"/\"\" (OS default), \"direct\", or an HTTP/HTTPS/SOCKS5
+proxy URL (e.g., \"http://127.0.0.1:7890\" or \"socks5://127.0.0.1:1080\")."
+  (interactive
+   (list (read-string
+          (format "Proxy URL (empty=system default, \"direct\", http://..., socks5://...) [current: %s]: "
+                  (or egfx-browser-proxy "system default")))))
+  (let ((norm (let ((s (string-trim (or proxy ""))))
+                (cond
+                 ((or (string-empty-p s) (string= (downcase s) "default") (string= (downcase s) "system"))
+                  nil)
+                 ((string= (downcase s) "direct") "direct")
+                 ((string-match-p "\\`\\(?:https?\\|socks5h?\\)://[^ \t\n]+\\'" s) s)
+                 (t (user-error "Invalid proxy %S (expected \"direct\", http://host:port, or socks5://host:port)" proxy))))))
+    (setq egfx-browser-proxy norm)
+    (when (called-interactively-p 'any)
+      (message "egfx-browser proxy set to %s (applies to new or reopened tabs)"
+               (or norm "system default")))
+    norm))
+
+(provide 'egfx-browser-privacy)
+;;; egfx-browser-privacy.el ends here

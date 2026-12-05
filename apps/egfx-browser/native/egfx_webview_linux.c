@@ -1,0 +1,2405 @@
+/* egfx_webview_linux.c --- Native Linux WebKitGTK backend (zero -dev headers)  -*- c-file-style: "linux" -*-
+
+   Loads `libwebkit2gtk-4.1.so.0' (fallback `libwebkit2gtk-4.0.so.37'),
+   `libgtk-3.so.0', `libgobject-2.0.so.0', and `libglib-2.0.so.0' via runtime
+   `dlopen', packing a `WebKitWebView' inside `egfx''s pure native `GtkBox'
+   container (`EGFX_PLATFORM_GTK').  Works identically on PGTK Wayland,
+   PGTK X11, and X11-GTK3 Emacs builds with zero GPU/Vulkan requirement.
+
+   Copyright (C) 2026  ETAF contributors
+   SPDX-License-Identifier: GPL-3.0-or-later  */
+
+#ifndef _GNU_SOURCE
+#  define _GNU_SOURCE
+#endif
+
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "egfx_webview_internal.h"
+#include "egfx_webview_scripts.h"
+
+/* -------------------------------------------------------------------------
+   Minimal GDK / GLib / WebKitGTK ABI definitions (zero -dev headers)
+   ------------------------------------------------------------------------- */
+
+enum {
+	EGFX_G_SIGNAL_MATCH_DATA = 1 << 4,
+	EGFX_GDK_CONTROL_MASK    = 1 << 2,
+	EGFX_GDK_MOD1_MASK       = 1 << 3,
+	EGFX_GDK_KEY_ESCAPE      = 0xff1b,
+	EGFX_GDK_KEY_TAB         = 0xff09,
+	EGFX_GDK_KEY_RETURN      = 0xff0d,
+	EGFX_GDK_KEY_F4          = 0xffc1,
+	EGFX_GDK_KEY_SPACE       = 0x0020,
+	EGFX_WK_COOKIE_SQLITE    = 1,
+	EGFX_WK_FIND_CASE_INSENS = 1 << 0,
+	EGFX_WK_FIND_BACKWARDS   = 1 << 3,
+	EGFX_WK_FIND_WRAP        = 1 << 4,
+	EGFX_WK_INJECT_TOP_FRAME = 1,
+	EGFX_WK_INJECT_AT_START  = 0,
+	EGFX_WK_INJECT_AT_END    = 1,
+	EGFX_WK_SNAPSHOT_VISIBLE = 0,
+	EGFX_WK_SNAPSHOT_FULL    = 1,
+	EGFX_WK_POLICY_NAV       = 0,
+	EGFX_WK_POLICY_RESPONSE  = 2,
+	EGFX_WK_CRED_SESSION     = 1,
+	EGFX_WK_DLG_ALERT        = 0,
+	EGFX_WK_DLG_CONFIRM      = 1,
+	EGFX_WK_DLG_PROMPT       = 2,
+	EGFX_WK_DLG_BEFOREUNLOAD = 3,
+	EGFX_WK_ERR_CANCELLED    = 302,
+	EGFX_WK_ERR_POLICY_CHG   = 102,
+	EGFX_WK_PROXY_DEFAULT    = 0,
+	EGFX_WK_PROXY_NO_PROXY   = 1,
+	EGFX_WK_PROXY_CUSTOM     = 2,
+	EGFX_WK_DATA_MEM_CACHE   = 1 << 0,
+	EGFX_WK_DATA_DISK_CACHE  = 1 << 1,
+	EGFX_WK_DATA_OFFLINE_APP = 1 << 2,
+	EGFX_WK_DATA_SESS_STOR   = 1 << 3,
+	EGFX_WK_DATA_LOCAL_STOR  = 1 << 4,
+	EGFX_WK_DATA_WEBSQL      = 1 << 5,
+	EGFX_WK_DATA_INDEXEDDB   = 1 << 6,
+	EGFX_WK_DATA_COOKIES     = 1 << 8,
+	EGFX_WK_DATA_ALL         = 0x3FFF
+};
+
+typedef struct {
+	int      type;
+	void    *window;
+	int8_t   send_event;
+	uint32_t time;
+	uint32_t state;
+	uint32_t keyval;
+	int      length;
+	char    *string;
+	uint16_t hardware_keycode;
+	uint8_t  group;
+	uint32_t is_modifier : 1;
+} egfx_gdk_event_key_t;
+
+typedef struct {
+	uint32_t domain;
+	int      code;
+	char    *message;
+} egfx_gerror_t;
+
+typedef struct {
+	size_t g_type;
+} egfx_gtype_class_t;
+
+typedef struct {
+	egfx_gtype_class_t *g_class;
+} egfx_gtype_instance_t;
+
+typedef void (*egfx_g_async_ready_cb)(void *source_object, void *res, void *user_data);
+
+typedef struct {
+	bool loaded;
+	bool ok;
+	void *lib_wk;
+	void *lib_jsc;
+	void *lib_gtk;
+	void *lib_gobj;
+	void *lib_glib;
+	void *lib_cairo;
+
+	/* GLib / GObject */
+	void          (*g_free)(void *mem);
+	void         *(*g_bytes_new)(const void *data, size_t size);
+	void          (*g_bytes_unref)(void *bytes);
+	void         *(*g_object_ref)(void *obj);
+	void          (*g_object_unref)(void *obj);
+	void          (*g_error_free)(egfx_gerror_t *err);
+	int           (*g_mkdir_with_parents)(const char *path, int mode);
+	char         *(*g_filename_to_uri)(const char *filename, const char *hostname, egfx_gerror_t **err);
+	const char   *(*g_type_name)(size_t type);
+	unsigned long (*g_signal_connect_data)(void *instance, const char *detailed_signal,
+	                                       void *c_handler, void *data,
+	                                       void *destroy_data, int connect_flags);
+	unsigned int  (*g_signal_handlers_disconnect_matched)(void *instance, int mask,
+	                                                      unsigned int signal_id,
+	                                                      uint32_t detail,
+	                                                      void *closure, void *func,
+	                                                      void *data);
+
+	/* GTK3 */
+	void  (*gtk_box_pack_start)(void *box, void *child, int expand, int fill, unsigned int padding);
+	void  (*gtk_widget_show)(void *widget);
+	void  (*gtk_widget_destroy)(void *widget);
+	void  (*gtk_widget_set_can_focus)(void *widget, int can_focus);
+	void  (*gtk_widget_grab_focus)(void *widget);
+	int   (*gtk_widget_has_focus)(void *widget);
+	void *(*gtk_widget_get_parent)(void *widget);
+	void *(*gtk_widget_get_toplevel)(void *widget);
+	void  (*gtk_window_set_focus)(void *window, void *focus);
+	int   (*gtk_widget_event)(void *widget, void *event);
+	int   (*gtk_show_uri_on_window)(void *parent, const char *uri, uint32_t ts, egfx_gerror_t **err);
+	void *(*gtk_print_settings_new)(void);
+	void  (*gtk_print_settings_set)(void *settings, const char *key, const char *value);
+
+	/* Cairo */
+	int   (*cairo_surface_write_to_png)(void *surface, const char *filename);
+	void  (*cairo_surface_destroy)(void *surface);
+
+	/* WebKit2GTK Core */
+	void       *(*wk_data_mgr_new)(const char *first_prop, ...);
+	void       *(*wk_data_mgr_new_ephemeral)(void);
+	void        (*wk_data_mgr_set_proxy)(void *mgr, int mode, void *settings);
+	void        (*wk_data_mgr_clear)(void *mgr, uint32_t types, int64_t timespan,
+	                                 void *cancellable, egfx_g_async_ready_cb cb, void *user_data);
+	void       *(*wk_proxy_settings_new)(const char *default_uri, const char *const *ignore_hosts);
+	void        (*wk_proxy_settings_free)(void *settings);
+	void       *(*wk_ctx_new_with_mgr)(void *mgr);
+	void       *(*wk_ctx_new_ephemeral)(void);
+	void       *(*wk_ctx_get_default)(void);
+	void       *(*wk_ctx_get_mgr)(void *ctx);
+	void       *(*wk_ctx_get_cookie_mgr)(void *ctx);
+	void        (*wk_cookie_set_storage)(void *cm, const char *filename, int storage);
+	void       *(*wk_view_new_with_ctx)(void *ctx);
+	void       *(*wk_view_new)(void);
+	void       *(*wk_view_get_settings)(void *wv);
+	void        (*wk_settings_set_ua)(void *settings, const char *ua);
+	void        (*wk_settings_set_dev_extras)(void *settings, int enabled);
+	void       *(*wk_view_get_inspector)(void *wv);
+	void        (*wk_inspector_show)(void *inspector);
+	void       *(*wk_print_op_new)(void *wv);
+	void        (*wk_print_op_set_settings)(void *op, void *settings);
+	int         (*wk_print_op_run_dialog)(void *op, void *parent);
+	void        (*wk_print_op_print)(void *op);
+	void        (*wk_view_get_snapshot)(void *wv, int region, int opts, void *cancellable,
+	                                    egfx_g_async_ready_cb cb, void *user_data);
+	void       *(*wk_view_get_snapshot_finish)(void *wv, void *res, egfx_gerror_t **err);
+	void       *(*wk_view_get_mgr)(void *wv);
+	void        (*wk_load_uri)(void *wv, const char *uri);
+	void        (*wk_load_html)(void *wv, const char *content, const char *base_uri);
+	void        (*wk_go_back)(void *wv);
+	void        (*wk_go_forward)(void *wv);
+	void        (*wk_reload)(void *wv);
+	void        (*wk_reload_bypass_cache)(void *wv);
+	void        (*wk_stop_loading)(void *wv);
+	int         (*wk_can_go_back)(void *wv);
+	int         (*wk_can_go_forward)(void *wv);
+	int         (*wk_is_loading)(void *wv);
+	const char *(*wk_get_uri)(void *wv);
+	const char *(*wk_get_title)(void *wv);
+	double      (*wk_get_progress)(void *wv);
+	void        (*wk_set_zoom)(void *wv, double zoom);
+	double      (*wk_get_zoom)(void *wv);
+	void       *(*wk_get_find_ctrl)(void *wv);
+	void        (*wk_find_search)(void *fc, const char *text, uint32_t opts, unsigned int max_cnt);
+	void        (*wk_find_next)(void *fc);
+	void        (*wk_find_prev)(void *fc);
+	void        (*wk_find_finish)(void *fc);
+	void       *(*wk_nav_get_request)(void *nav_action);
+	const char *(*wk_req_get_uri)(void *req);
+
+	/* UserContentManager, Script Messages & Content Filters */
+	void *(*wk_get_ucm)(void *wv);
+	void *(*wk_user_script_new)(const char *src, int frames, int time,
+	                            const char *const *allow, const char *const *block);
+	void  (*wk_user_script_unref)(void *script);
+	void  (*wk_ucm_add_script)(void *ucm, void *script);
+	void  (*wk_ucm_remove_all_scripts)(void *ucm);
+	int   (*wk_ucm_reg_handler)(void *ucm, const char *name);
+	void  (*wk_ucm_unreg_handler)(void *ucm, const char *name);
+	void *(*wk_filter_store_new)(const char *storage_path);
+	void  (*wk_filter_store_save)(void *store, const char *ident, void *bytes,
+	                              void *cancellable, egfx_g_async_ready_cb cb, void *user_data);
+	void *(*wk_filter_store_save_finish)(void *store, void *res, egfx_gerror_t **err);
+	void  (*wk_filter_unref)(void *filter);
+	void  (*wk_ucm_add_filter)(void *ucm, void *filter);
+	void  (*wk_ucm_remove_all_filters)(void *ucm);
+
+	/* Policy decisions */
+	void *(*wk_nav_policy_get_action)(void *decision);
+	int   (*wk_resp_policy_is_mime_supported)(void *decision);
+	void  (*wk_policy_download)(void *decision);
+	void  (*wk_policy_ignore)(void *decision);
+
+	/* Downloads */
+	void       *(*wk_dl_get_view)(void *dl);
+	void       *(*wk_dl_get_req)(void *dl);
+	void       *(*wk_dl_get_resp)(void *dl);
+	uint64_t    (*wk_resp_get_content_len)(void *resp);
+	void        (*wk_dl_set_dest)(void *dl, const char *uri);
+	uint64_t    (*wk_dl_get_received)(void *dl);
+	void        (*wk_dl_cancel)(void *dl);
+
+	/* File chooser */
+	int  (*wk_fc_get_multi)(void *req);
+	void (*wk_fc_select_files)(void *req, const char *const *files);
+	void (*wk_fc_cancel)(void *req);
+
+	/* Permissions */
+	void (*wk_perm_allow)(void *req);
+	void (*wk_perm_deny)(void *req);
+	int  (*wk_usermedia_is_audio)(void *req);
+	int  (*wk_usermedia_is_video)(void *req);
+
+	/* HTTP Authentication */
+	const char *(*wk_auth_get_host)(void *req);
+	const char *(*wk_auth_get_realm)(void *req);
+	int         (*wk_auth_is_proxy)(void *req);
+	void       *(*wk_cred_new)(const char *user, const char *pass, int persistence);
+	void        (*wk_cred_free)(void *cred);
+	void        (*wk_auth_authenticate)(void *req, void *cred);
+	void        (*wk_auth_cancel)(void *req);
+
+	/* JS Script Dialogs */
+	void       *(*wk_dlg_ref)(void *dlg);
+	void        (*wk_dlg_unref)(void *dlg);
+	int         (*wk_dlg_get_type)(void *dlg);
+	const char *(*wk_dlg_get_message)(void *dlg);
+	const char *(*wk_dlg_prompt_get_default)(void *dlg);
+	void        (*wk_dlg_confirm_set)(void *dlg, int confirmed);
+	void        (*wk_dlg_prompt_set)(void *dlg, const char *text);
+	void        (*wk_dlg_close)(void *dlg);
+
+	/* Audio / Mute */
+	void (*wk_set_muted)(void *wv, int muted);
+	int  (*wk_get_muted)(void *wv);
+	int  (*wk_is_playing_audio)(void *wv);
+
+	/* JS eval: modern (WebKitGTK 2.40+) + legacy fallback */
+	void  (*wk_eval_js)(void *wv, const char *script, ptrdiff_t len,
+	                    const char *world, const char *src_uri,
+	                    void *cancellable, egfx_g_async_ready_cb cb, void *user_data);
+	void *(*wk_eval_js_finish)(void *wv, void *res, egfx_gerror_t **err);
+	void  (*wk_run_js)(void *wv, const char *script, void *cancellable,
+	                   egfx_g_async_ready_cb cb, void *user_data);
+	void *(*wk_run_js_finish)(void *wv, void *res, egfx_gerror_t **err);
+	void *(*wk_js_res_get_val)(void *js_res);
+	void  (*wk_js_res_unref)(void *js_res);
+	char *(*jsc_value_to_string)(void *val);
+} egfx_wk_api_t;
+
+static egfx_wk_api_t g_wk;
+#define LX_MAX_CTX_CACHE 16
+static struct {
+	char  key[1536];
+	void *ctx;
+} g_ctx_cache[LX_MAX_CTX_CACHE];
+static int g_ctx_cache_count = 0;
+static bool g_default_ctx_dl_connected = false;
+static egfx_wv_t *g_live_wvs = NULL;
+
+static void *
+wk_sym (void *lib1, void *lib2, const char *name)
+{
+	void *p = lib1 ? dlsym(lib1, name) : NULL;
+	if (!p && lib2)
+		p = dlsym(lib2, name);
+	if (!p)
+		p = dlsym(RTLD_DEFAULT, name);
+	return p;
+}
+
+static bool
+wk_ensure_loaded (void)
+{
+	if (g_wk.loaded)
+		return g_wk.ok;
+	g_wk.loaded = true;
+
+	g_wk.lib_wk = dlopen("libwebkit2gtk-4.1.so.0", RTLD_LAZY | RTLD_LOCAL);
+	bool is_41 = (g_wk.lib_wk != NULL);
+	if (!g_wk.lib_wk)
+		g_wk.lib_wk = dlopen("libwebkit2gtk-4.0.so.37", RTLD_LAZY | RTLD_LOCAL);
+	if (!g_wk.lib_wk)
+		return false;
+
+	g_wk.lib_jsc = dlopen(is_41 ? "libjavascriptcoregtk-4.1.so.0"
+	                            : "libjavascriptcoregtk-4.0.so.18",
+	                      RTLD_LAZY | RTLD_LOCAL);
+	g_wk.lib_gtk   = dlopen("libgtk-3.so.0", RTLD_LAZY | RTLD_LOCAL);
+	g_wk.lib_gobj  = dlopen("libgobject-2.0.so.0", RTLD_LAZY | RTLD_LOCAL);
+	g_wk.lib_glib  = dlopen("libglib-2.0.so.0", RTLD_LAZY | RTLD_LOCAL);
+	g_wk.lib_cairo = dlopen("libcairo.so.2", RTLD_LAZY | RTLD_LOCAL);
+
+#define REQ(field, lib1, lib2, sym)                                    \
+	do {                                                           \
+		*(void **) (&g_wk.field) = wk_sym(lib1, lib2, sym);    \
+		if (!g_wk.field)                                       \
+			return false;                                  \
+	} while (0)
+#define OPT(field, lib1, lib2, sym)                                    \
+	(*(void **) (&g_wk.field) = wk_sym(lib1, lib2, sym))
+
+	REQ(g_free, g_wk.lib_glib, NULL, "g_free");
+	OPT(g_bytes_new, g_wk.lib_glib, NULL, "g_bytes_new");
+	OPT(g_bytes_unref, g_wk.lib_glib, NULL, "g_bytes_unref");
+	OPT(g_object_ref, g_wk.lib_gobj, NULL, "g_object_ref");
+	REQ(g_object_unref, g_wk.lib_gobj, NULL, "g_object_unref");
+	REQ(g_error_free, g_wk.lib_glib, NULL, "g_error_free");
+	OPT(g_mkdir_with_parents, g_wk.lib_glib, NULL, "g_mkdir_with_parents");
+	OPT(g_filename_to_uri, g_wk.lib_glib, NULL, "g_filename_to_uri");
+	OPT(g_type_name, g_wk.lib_gobj, NULL, "g_type_name");
+	REQ(g_signal_connect_data, g_wk.lib_gobj, NULL, "g_signal_connect_data");
+	REQ(g_signal_handlers_disconnect_matched, g_wk.lib_gobj, NULL,
+	    "g_signal_handlers_disconnect_matched");
+
+	REQ(gtk_box_pack_start, g_wk.lib_gtk, NULL, "gtk_box_pack_start");
+	REQ(gtk_widget_show, g_wk.lib_gtk, NULL, "gtk_widget_show");
+	REQ(gtk_widget_destroy, g_wk.lib_gtk, NULL, "gtk_widget_destroy");
+	REQ(gtk_widget_set_can_focus, g_wk.lib_gtk, NULL, "gtk_widget_set_can_focus");
+	REQ(gtk_widget_grab_focus, g_wk.lib_gtk, NULL, "gtk_widget_grab_focus");
+	REQ(gtk_widget_has_focus, g_wk.lib_gtk, NULL, "gtk_widget_has_focus");
+	REQ(gtk_widget_get_parent, g_wk.lib_gtk, NULL, "gtk_widget_get_parent");
+	OPT(gtk_widget_get_toplevel, g_wk.lib_gtk, NULL, "gtk_widget_get_toplevel");
+	OPT(gtk_window_set_focus, g_wk.lib_gtk, NULL, "gtk_window_set_focus");
+	OPT(gtk_widget_event, g_wk.lib_gtk, NULL, "gtk_widget_event");
+	OPT(gtk_show_uri_on_window, g_wk.lib_gtk, NULL, "gtk_show_uri_on_window");
+	OPT(gtk_print_settings_new, g_wk.lib_gtk, NULL, "gtk_print_settings_new");
+	OPT(gtk_print_settings_set, g_wk.lib_gtk, NULL, "gtk_print_settings_set");
+	OPT(cairo_surface_write_to_png, g_wk.lib_cairo, NULL, "cairo_surface_write_to_png");
+	OPT(cairo_surface_destroy, g_wk.lib_cairo, NULL, "cairo_surface_destroy");
+
+	OPT(wk_data_mgr_new, g_wk.lib_wk, NULL, "webkit_website_data_manager_new");
+	OPT(wk_data_mgr_new_ephemeral, g_wk.lib_wk, NULL, "webkit_website_data_manager_new_ephemeral");
+	OPT(wk_data_mgr_set_proxy, g_wk.lib_wk, NULL, "webkit_website_data_manager_set_network_proxy_settings");
+	OPT(wk_data_mgr_clear, g_wk.lib_wk, NULL, "webkit_website_data_manager_clear");
+	OPT(wk_proxy_settings_new, g_wk.lib_wk, NULL, "webkit_network_proxy_settings_new");
+	OPT(wk_proxy_settings_free, g_wk.lib_wk, NULL, "webkit_network_proxy_settings_free");
+	OPT(wk_ctx_new_with_mgr, g_wk.lib_wk, NULL, "webkit_web_context_new_with_website_data_manager");
+	OPT(wk_ctx_new_ephemeral, g_wk.lib_wk, NULL, "webkit_web_context_new_ephemeral");
+	OPT(wk_ctx_get_default, g_wk.lib_wk, NULL, "webkit_web_context_get_default");
+	OPT(wk_ctx_get_mgr, g_wk.lib_wk, NULL, "webkit_web_context_get_website_data_manager");
+	OPT(wk_ctx_get_cookie_mgr, g_wk.lib_wk, NULL, "webkit_web_context_get_cookie_manager");
+	OPT(wk_cookie_set_storage, g_wk.lib_wk, NULL, "webkit_cookie_manager_set_persistent_storage");
+	OPT(wk_view_new_with_ctx, g_wk.lib_wk, NULL, "webkit_web_view_new_with_context");
+	REQ(wk_view_new, g_wk.lib_wk, NULL, "webkit_web_view_new");
+	OPT(wk_view_get_settings, g_wk.lib_wk, NULL, "webkit_web_view_get_settings");
+	OPT(wk_settings_set_ua, g_wk.lib_wk, NULL, "webkit_settings_set_user_agent");
+	OPT(wk_settings_set_dev_extras, g_wk.lib_wk, NULL, "webkit_settings_set_enable_developer_extras");
+	OPT(wk_view_get_inspector, g_wk.lib_wk, NULL, "webkit_web_view_get_inspector");
+	OPT(wk_inspector_show, g_wk.lib_wk, NULL, "webkit_web_inspector_show");
+	OPT(wk_print_op_new, g_wk.lib_wk, NULL, "webkit_print_operation_new");
+	OPT(wk_print_op_set_settings, g_wk.lib_wk, NULL, "webkit_print_operation_set_print_settings");
+	OPT(wk_print_op_run_dialog, g_wk.lib_wk, NULL, "webkit_print_operation_run_dialog");
+	OPT(wk_print_op_print, g_wk.lib_wk, NULL, "webkit_print_operation_print");
+	OPT(wk_view_get_snapshot, g_wk.lib_wk, NULL, "webkit_web_view_get_snapshot");
+	OPT(wk_view_get_snapshot_finish, g_wk.lib_wk, NULL, "webkit_web_view_get_snapshot_finish");
+	OPT(wk_view_get_mgr, g_wk.lib_wk, NULL, "webkit_web_view_get_website_data_manager");
+	REQ(wk_load_uri, g_wk.lib_wk, NULL, "webkit_web_view_load_uri");
+	REQ(wk_load_html, g_wk.lib_wk, NULL, "webkit_web_view_load_html");
+	REQ(wk_go_back, g_wk.lib_wk, NULL, "webkit_web_view_go_back");
+	REQ(wk_go_forward, g_wk.lib_wk, NULL, "webkit_web_view_go_forward");
+	REQ(wk_reload, g_wk.lib_wk, NULL, "webkit_web_view_reload");
+	OPT(wk_reload_bypass_cache, g_wk.lib_wk, NULL, "webkit_web_view_reload_bypass_cache");
+	REQ(wk_stop_loading, g_wk.lib_wk, NULL, "webkit_web_view_stop_loading");
+	REQ(wk_can_go_back, g_wk.lib_wk, NULL, "webkit_web_view_can_go_back");
+	REQ(wk_can_go_forward, g_wk.lib_wk, NULL, "webkit_web_view_can_go_forward");
+	REQ(wk_is_loading, g_wk.lib_wk, NULL, "webkit_web_view_is_loading");
+	REQ(wk_get_uri, g_wk.lib_wk, NULL, "webkit_web_view_get_uri");
+	REQ(wk_get_title, g_wk.lib_wk, NULL, "webkit_web_view_get_title");
+	REQ(wk_get_progress, g_wk.lib_wk, NULL, "webkit_web_view_get_estimated_load_progress");
+	REQ(wk_set_zoom, g_wk.lib_wk, NULL, "webkit_web_view_set_zoom_level");
+	REQ(wk_get_zoom, g_wk.lib_wk, NULL, "webkit_web_view_get_zoom_level");
+	OPT(wk_get_find_ctrl, g_wk.lib_wk, NULL, "webkit_web_view_get_find_controller");
+	OPT(wk_find_search, g_wk.lib_wk, NULL, "webkit_find_controller_search");
+	OPT(wk_find_next, g_wk.lib_wk, NULL, "webkit_find_controller_search_next");
+	OPT(wk_find_prev, g_wk.lib_wk, NULL, "webkit_find_controller_search_previous");
+	OPT(wk_find_finish, g_wk.lib_wk, NULL, "webkit_find_controller_search_finish");
+	OPT(wk_nav_get_request, g_wk.lib_wk, NULL, "webkit_navigation_action_get_request");
+	OPT(wk_req_get_uri, g_wk.lib_wk, NULL, "webkit_uri_request_get_uri");
+
+	OPT(wk_get_ucm, g_wk.lib_wk, NULL, "webkit_web_view_get_user_content_manager");
+	OPT(wk_user_script_new, g_wk.lib_wk, NULL, "webkit_user_script_new");
+	OPT(wk_user_script_unref, g_wk.lib_wk, NULL, "webkit_user_script_unref");
+	OPT(wk_ucm_add_script, g_wk.lib_wk, NULL, "webkit_user_content_manager_add_script");
+	OPT(wk_ucm_remove_all_scripts, g_wk.lib_wk, NULL, "webkit_user_content_manager_remove_all_scripts");
+	OPT(wk_ucm_reg_handler, g_wk.lib_wk, NULL, "webkit_user_content_manager_register_script_message_handler");
+	OPT(wk_ucm_unreg_handler, g_wk.lib_wk, NULL, "webkit_user_content_manager_unregister_script_message_handler");
+	OPT(wk_filter_store_new, g_wk.lib_wk, NULL, "webkit_user_content_filter_store_new");
+	OPT(wk_filter_store_save, g_wk.lib_wk, NULL, "webkit_user_content_filter_store_save");
+	OPT(wk_filter_store_save_finish, g_wk.lib_wk, NULL, "webkit_user_content_filter_store_save_finish");
+	OPT(wk_filter_unref, g_wk.lib_wk, NULL, "webkit_user_content_filter_unref");
+	OPT(wk_ucm_add_filter, g_wk.lib_wk, NULL, "webkit_user_content_manager_add_filter");
+	OPT(wk_ucm_remove_all_filters, g_wk.lib_wk, NULL, "webkit_user_content_manager_remove_all_filters");
+
+	OPT(wk_nav_policy_get_action, g_wk.lib_wk, NULL, "webkit_navigation_policy_decision_get_navigation_action");
+	OPT(wk_resp_policy_is_mime_supported, g_wk.lib_wk, NULL, "webkit_response_policy_decision_is_mime_type_supported");
+	OPT(wk_policy_download, g_wk.lib_wk, NULL, "webkit_policy_decision_download");
+	OPT(wk_policy_ignore, g_wk.lib_wk, NULL, "webkit_policy_decision_ignore");
+
+	OPT(wk_dl_get_view, g_wk.lib_wk, NULL, "webkit_download_get_web_view");
+	OPT(wk_dl_get_req, g_wk.lib_wk, NULL, "webkit_download_get_request");
+	OPT(wk_dl_get_resp, g_wk.lib_wk, NULL, "webkit_download_get_response");
+	OPT(wk_resp_get_content_len, g_wk.lib_wk, NULL, "webkit_uri_response_get_content_length");
+	OPT(wk_dl_set_dest, g_wk.lib_wk, NULL, "webkit_download_set_destination");
+	OPT(wk_dl_get_received, g_wk.lib_wk, NULL, "webkit_download_get_received_data_length");
+	OPT(wk_dl_cancel, g_wk.lib_wk, NULL, "webkit_download_cancel");
+
+	OPT(wk_fc_get_multi, g_wk.lib_wk, NULL, "webkit_file_chooser_request_get_select_multiple");
+	OPT(wk_fc_select_files, g_wk.lib_wk, NULL, "webkit_file_chooser_request_select_files");
+	OPT(wk_fc_cancel, g_wk.lib_wk, NULL, "webkit_file_chooser_request_cancel");
+
+	OPT(wk_perm_allow, g_wk.lib_wk, NULL, "webkit_permission_request_allow");
+	OPT(wk_perm_deny, g_wk.lib_wk, NULL, "webkit_permission_request_deny");
+	OPT(wk_usermedia_is_audio, g_wk.lib_wk, NULL, "webkit_user_media_permission_is_for_audio_device");
+	OPT(wk_usermedia_is_video, g_wk.lib_wk, NULL, "webkit_user_media_permission_is_for_video_device");
+
+	OPT(wk_auth_get_host, g_wk.lib_wk, NULL, "webkit_authentication_request_get_host");
+	OPT(wk_auth_get_realm, g_wk.lib_wk, NULL, "webkit_authentication_request_get_realm");
+	OPT(wk_auth_is_proxy, g_wk.lib_wk, NULL, "webkit_authentication_request_is_for_proxy");
+	OPT(wk_cred_new, g_wk.lib_wk, NULL, "webkit_credential_new");
+	OPT(wk_cred_free, g_wk.lib_wk, NULL, "webkit_credential_free");
+	OPT(wk_auth_authenticate, g_wk.lib_wk, NULL, "webkit_authentication_request_authenticate");
+	OPT(wk_auth_cancel, g_wk.lib_wk, NULL, "webkit_authentication_request_cancel");
+
+	OPT(wk_dlg_ref, g_wk.lib_wk, NULL, "webkit_script_dialog_ref");
+	OPT(wk_dlg_unref, g_wk.lib_wk, NULL, "webkit_script_dialog_unref");
+	OPT(wk_dlg_get_type, g_wk.lib_wk, NULL, "webkit_script_dialog_get_dialog_type");
+	OPT(wk_dlg_get_message, g_wk.lib_wk, NULL, "webkit_script_dialog_get_message");
+	OPT(wk_dlg_prompt_get_default, g_wk.lib_wk, NULL, "webkit_script_dialog_prompt_get_default_text");
+	OPT(wk_dlg_confirm_set, g_wk.lib_wk, NULL, "webkit_script_dialog_confirm_set_confirmed");
+	OPT(wk_dlg_prompt_set, g_wk.lib_wk, NULL, "webkit_script_dialog_prompt_set_text");
+	OPT(wk_dlg_close, g_wk.lib_wk, NULL, "webkit_script_dialog_close");
+
+	OPT(wk_set_muted, g_wk.lib_wk, NULL, "webkit_web_view_set_is_muted");
+	OPT(wk_get_muted, g_wk.lib_wk, NULL, "webkit_web_view_get_is_muted");
+	OPT(wk_is_playing_audio, g_wk.lib_wk, NULL, "webkit_web_view_is_playing_audio");
+
+	OPT(wk_eval_js, g_wk.lib_wk, NULL, "webkit_web_view_evaluate_javascript");
+	OPT(wk_eval_js_finish, g_wk.lib_wk, NULL, "webkit_web_view_evaluate_javascript_finish");
+	OPT(wk_run_js, g_wk.lib_wk, NULL, "webkit_web_view_run_javascript");
+	OPT(wk_run_js_finish, g_wk.lib_wk, NULL, "webkit_web_view_run_javascript_finish");
+	OPT(wk_js_res_get_val, g_wk.lib_wk, NULL, "webkit_javascript_result_get_js_value");
+	OPT(wk_js_res_unref, g_wk.lib_wk, NULL, "webkit_javascript_result_unref");
+	OPT(jsc_value_to_string, g_wk.lib_wk, g_wk.lib_jsc, "jsc_value_to_string");
+
+#undef REQ
+#undef OPT
+
+	g_wk.ok = true;
+	return true;
+}
+
+static char *
+egfx_strdup_safe (const char *s)
+{
+	if (!s) s = "";
+	size_t n = strlen(s);
+	char *out = malloc(n + 1);
+	if (out)
+		memcpy(out, s, n + 1);
+	return out;
+}
+
+/* -------------------------------------------------------------------------
+   Pending async request & download records
+   ------------------------------------------------------------------------- */
+
+typedef enum {
+	LX_PEND_FILE = 1,
+	LX_PEND_PERM = 2,
+	LX_PEND_AUTH = 3,
+	LX_PEND_DLG  = 4
+} lx_pend_kind_t;
+
+typedef struct lx_pending {
+	int64_t            id;
+	lx_pend_kind_t     kind;
+	int                dlg_type;
+	void              *obj;
+	struct lx_pending *next;
+} lx_pending_t;
+
+typedef struct lx_download {
+	int64_t             id;
+	egfx_wv_t          *wv;
+	void               *dl;
+	char               *url;
+	char               *filename;
+	char               *path;
+	int64_t             received;
+	int64_t             total;
+	double              last_emit_sec;
+	bool                canceled;
+	bool                failed;
+	struct lx_download *next;
+} lx_download_t;
+
+struct egfx_wv {
+	egfx_wv_callbacks_t cbs;
+	void               *cb_ctx;
+	void               *gtk_box;
+	void               *webview;
+	void               *ucm;
+	void               *bootstrap_script;
+	void               *find_ctrl;
+	void               *ctx;
+	void               *ephemeral_ctx;
+	void               *filter_store;
+	char               *profile_dir;
+	char               *last_find;
+	char               *download_dir;
+	int64_t             next_req_id;
+	uint64_t            rules_gen;
+	lx_pending_t       *pending;
+	lx_download_t      *downloads;
+	bool                emacs_file_chooser;
+	bool                ephemeral;
+	bool                allow_web_focus;
+	bool                restoring_focus;
+	bool                last_focused;
+	bool                muted;
+	bool                playing_audio;
+	bool                destroyed;
+	struct egfx_wv     *next_live;
+};
+
+typedef struct {
+	egfx_wv_t *wv;
+	int64_t    req_id;
+} egfx_js_req_t;
+
+static lx_pending_t *
+lx_pending_add (egfx_wv_t *wv, lx_pend_kind_t kind, void *obj, int dlg_type)
+{
+	lx_pending_t *node = calloc(1, sizeof *node);
+	if (!node)
+		return NULL;
+	node->id = ++wv->next_req_id;
+	node->kind = kind;
+	node->dlg_type = dlg_type;
+	node->obj = obj;
+	node->next = wv->pending;
+	wv->pending = node;
+	return node;
+}
+
+static lx_pending_t *
+lx_pending_take (egfx_wv_t *wv, int64_t id, lx_pend_kind_t kind)
+{
+	lx_pending_t **pp = &wv->pending;
+	while (*pp) {
+		if ((*pp)->id == id && (*pp)->kind == kind) {
+			lx_pending_t *hit = *pp;
+			*pp = hit->next;
+			hit->next = NULL;
+			return hit;
+		}
+		pp = &(*pp)->next;
+	}
+	return NULL;
+}
+
+static void
+lx_pending_cancel_and_free (lx_pending_t *node)
+{
+	if (!node)
+		return;
+	if (node->obj) {
+		switch (node->kind) {
+		case LX_PEND_FILE:
+			if (g_wk.wk_fc_cancel) g_wk.wk_fc_cancel(node->obj);
+			g_wk.g_object_unref(node->obj);
+			break;
+		case LX_PEND_PERM:
+			if (g_wk.wk_perm_deny) g_wk.wk_perm_deny(node->obj);
+			g_wk.g_object_unref(node->obj);
+			break;
+		case LX_PEND_AUTH:
+			if (g_wk.wk_auth_cancel) g_wk.wk_auth_cancel(node->obj);
+			g_wk.g_object_unref(node->obj);
+			break;
+		case LX_PEND_DLG:
+			if (g_wk.wk_dlg_close) g_wk.wk_dlg_close(node->obj);
+			if (g_wk.wk_dlg_unref) g_wk.wk_dlg_unref(node->obj);
+			break;
+		}
+	}
+	free(node);
+}
+
+static void
+lx_dl_emit (lx_download_t *d, const char *state, const char *err)
+{
+	if (!d || !d->wv || d->wv->destroyed || !d->wv->cbs.on_download)
+		return;
+	d->wv->cbs.on_download(
+		d->wv->cb_ctx, d->id, state,
+		d->url ? d->url : "",
+		d->filename ? d->filename : "",
+		d->path ? d->path : "",
+		d->received, d->total, err ? err : "");
+}
+
+static void
+lx_dl_remove_and_free (lx_download_t *d)
+{
+	if (!d)
+		return;
+	if (d->dl) {
+		g_wk.g_signal_handlers_disconnect_matched(
+			d->dl, EGFX_G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, d);
+		g_wk.g_object_unref(d->dl);
+		d->dl = NULL;
+	}
+	if (d->wv) {
+		lx_download_t **pp = &d->wv->downloads;
+		while (*pp) {
+			if (*pp == d) {
+				*pp = d->next;
+				break;
+			}
+			pp = &(*pp)->next;
+		}
+	}
+	free(d->url);
+	free(d->filename);
+	free(d->path);
+	free(d);
+}
+
+static void
+lx_restore_emacs_focus (egfx_wv_t *wv)
+{
+	if (!wv || !wv->gtk_box)
+		return;
+	void *par = g_wk.gtk_widget_get_parent(wv->gtk_box);
+	if (par) {
+		g_wk.gtk_widget_grab_focus(par);
+		return;
+	}
+	if (g_wk.gtk_widget_get_toplevel && g_wk.gtk_window_set_focus) {
+		void *top = g_wk.gtk_widget_get_toplevel(wv->gtk_box);
+		if (top)
+			g_wk.gtk_window_set_focus(top, NULL);
+	}
+}
+
+static void
+lx_emit_nav (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview || !wv->cbs.on_nav_changed)
+		return;
+	const char *uri = g_wk.wk_get_uri(wv->webview);
+	wv->cbs.on_nav_changed(
+		wv->cb_ctx,
+		uri ? uri : "",
+		g_wk.wk_is_loading(wv->webview) != 0,
+		g_wk.wk_get_progress(wv->webview),
+		g_wk.wk_can_go_back(wv->webview) != 0,
+		g_wk.wk_can_go_forward(wv->webview) != 0);
+}
+
+/* -------------------------------------------------------------------------
+   Signal handlers
+   ------------------------------------------------------------------------- */
+
+static void
+sig_notify_title (void *obj, void *pspec, void *data)
+{
+	(void) obj; (void) pspec;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed || !wv->webview || !wv->cbs.on_title_changed)
+		return;
+	const char *title = g_wk.wk_get_title(wv->webview);
+	wv->cbs.on_title_changed(wv->cb_ctx, title ? title : "");
+}
+
+static void
+sig_notify_nav (void *obj, void *pspec, void *data)
+{
+	(void) obj; (void) pspec;
+	lx_emit_nav((egfx_wv_t *) data);
+}
+
+static void
+sig_notify_audio (void *obj, void *pspec, void *data)
+{
+	(void) obj; (void) pspec;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed || !wv->webview)
+		return;
+	bool playing = g_wk.wk_is_playing_audio ? (g_wk.wk_is_playing_audio(wv->webview) != 0) : wv->playing_audio;
+	bool muted = g_wk.wk_get_muted ? (g_wk.wk_get_muted(wv->webview) != 0) : wv->muted;
+	if (playing != wv->playing_audio || muted != wv->muted) {
+		wv->playing_audio = playing;
+		wv->muted = muted;
+		if (wv->cbs.on_audio_changed)
+			wv->cbs.on_audio_changed(wv->cb_ctx, playing, muted);
+	}
+}
+
+static void
+sig_script_message (void *ucm, void *js_res, void *data)
+{
+	(void) ucm;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed || !js_res || !g_wk.wk_js_res_get_val || !g_wk.jsc_value_to_string)
+		return;
+	void *val = g_wk.wk_js_res_get_val(js_res);
+	if (!val)
+		return;
+	char *msg = g_wk.jsc_value_to_string(val);
+	if (!msg)
+		return;
+	if (strncmp(msg, "egfx:find:", 10) == 0) {
+		int found = 0, idx = 0, total = 0;
+		if (sscanf(msg + 10, "%d:%d:%d", &found, &idx, &total) == 3) {
+			if (wv->cbs.on_find_result)
+				wv->cbs.on_find_result(wv->cb_ctx, found != 0, total, idx);
+		}
+	} else if (strncmp(msg, "egfx:audio:", 11) == 0) {
+		if (!g_wk.wk_is_playing_audio) {
+			int pl = 0, mu = 0;
+			if (sscanf(msg + 11, "%d:%d", &pl, &mu) == 2) {
+				wv->playing_audio = pl != 0;
+				wv->muted = mu != 0;
+				if (wv->cbs.on_audio_changed)
+					wv->cbs.on_audio_changed(wv->cb_ctx, wv->playing_audio, wv->muted);
+			}
+		}
+	} else if (wv->cbs.on_web_message) {
+		wv->cbs.on_web_message(wv->cb_ctx, msg);
+	}
+	g_wk.g_free(msg);
+}
+
+static int
+sig_decide_policy (void *obj, void *decision, int decision_type, void *data)
+{
+	(void) obj;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed || !decision)
+		return 0;
+	if (decision_type == EGFX_WK_POLICY_RESPONSE
+	    && g_wk.wk_resp_policy_is_mime_supported && g_wk.wk_policy_download) {
+		if (!g_wk.wk_resp_policy_is_mime_supported(decision)) {
+			g_wk.wk_policy_download(decision);
+			return 1;
+		}
+	}
+	if (decision_type == EGFX_WK_POLICY_NAV
+	    && g_wk.wk_nav_policy_get_action && g_wk.wk_nav_get_request
+	    && g_wk.wk_req_get_uri && g_wk.wk_policy_ignore) {
+		void *act = g_wk.wk_nav_policy_get_action(decision);
+		void *req = act ? g_wk.wk_nav_get_request(act) : NULL;
+		const char *uri = req ? g_wk.wk_req_get_uri(req) : NULL;
+		if (uri && uri[0]
+		    && strncmp(uri, "http:", 5) != 0 && strncmp(uri, "https:", 6) != 0
+		    && strncmp(uri, "file:", 5) != 0 && strncmp(uri, "about:", 6) != 0
+		    && strncmp(uri, "data:", 5) != 0 && strncmp(uri, "blob:", 5) != 0) {
+			if (g_wk.gtk_show_uri_on_window) {
+				void *top = (g_wk.gtk_widget_get_toplevel && wv->gtk_box)
+					? g_wk.gtk_widget_get_toplevel(wv->gtk_box) : NULL;
+				g_wk.gtk_show_uri_on_window(top, uri, 0, NULL);
+			}
+			g_wk.wk_policy_ignore(decision);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int
+sig_load_failed (void *obj, int load_event, const char *failing_uri,
+                 egfx_gerror_t *err, void *data)
+{
+	(void) obj; (void) load_event;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed || !wv->cbs.on_load_error)
+		return 0;
+	int code = err ? err->code : -1;
+	if (code == EGFX_WK_ERR_CANCELLED || code == EGFX_WK_ERR_POLICY_CHG)
+		return 0;
+	const char *msg = (err && err->message) ? err->message : "Navigation failed";
+	wv->cbs.on_load_error(wv->cb_ctx, failing_uri ? failing_uri : "",
+	                      code, msg, false, false);
+	return 1;
+}
+
+static int
+sig_load_failed_tls (void *obj, const char *failing_uri, void *cert,
+                     uint32_t errors, void *data)
+{
+	(void) obj; (void) cert;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed || !wv->cbs.on_load_error)
+		return 0;
+	wv->cbs.on_load_error(wv->cb_ctx, failing_uri ? failing_uri : "",
+	                      (int) errors, "TLS certificate verification failed", true, false);
+	return 1;
+}
+
+static void
+sig_process_terminated (void *obj, int reason, void *data)
+{
+	(void) obj; (void) reason;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed || !wv->cbs.on_load_error)
+		return;
+	const char *uri = wv->webview ? g_wk.wk_get_uri(wv->webview) : "";
+	wv->cbs.on_load_error(wv->cb_ctx, uri ? uri : "", -1,
+	                      "Web content process terminated", false, true);
+}
+
+static int
+sig_run_file_chooser (void *obj, void *req, void *data)
+{
+	(void) obj;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed || !wv->emacs_file_chooser
+	    || !wv->cbs.on_file_chooser || !g_wk.g_object_ref || !g_wk.wk_fc_select_files)
+		return 0;
+	g_wk.g_object_ref(req);
+	lx_pending_t *p = lx_pending_add(wv, LX_PEND_FILE, req, 0);
+	if (!p) {
+		g_wk.g_object_unref(req);
+		return 0;
+	}
+	bool multi = g_wk.wk_fc_get_multi ? (g_wk.wk_fc_get_multi(req) != 0) : false;
+	wv->cbs.on_file_chooser(wv->cb_ctx, p->id, multi, false);
+	return 1;
+}
+
+static int
+sig_permission_request (void *obj, void *req, void *data)
+{
+	(void) obj;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed || !wv->cbs.on_permission_request
+	    || !g_wk.g_object_ref || !g_wk.wk_perm_allow || !g_wk.wk_perm_deny)
+		return 0;
+	const char *kind = "other";
+	if (g_wk.g_type_name && req) {
+		egfx_gtype_instance_t *inst = (egfx_gtype_instance_t *) req;
+		const char *tn = (inst->g_class) ? g_wk.g_type_name(inst->g_class->g_type) : NULL;
+		if (tn) {
+			if (strstr(tn, "UserMedia")) {
+				bool a = g_wk.wk_usermedia_is_audio ? (g_wk.wk_usermedia_is_audio(req) != 0) : false;
+				bool v = g_wk.wk_usermedia_is_video ? (g_wk.wk_usermedia_is_video(req) != 0) : false;
+				if (a && v) kind = "camera-microphone";
+				else if (v) kind = "camera";
+				else if (a) kind = "microphone";
+			} else if (strstr(tn, "Geolocation")) {
+				kind = "geolocation";
+			} else if (strstr(tn, "Notification")) {
+				kind = "notifications";
+			} else if (strstr(tn, "Clipboard")) {
+				kind = "clipboard";
+			}
+		}
+	}
+	g_wk.g_object_ref(req);
+	lx_pending_t *p = lx_pending_add(wv, LX_PEND_PERM, req, 0);
+	if (!p) {
+		g_wk.g_object_unref(req);
+		return 0;
+	}
+	const char *uri = wv->webview ? g_wk.wk_get_uri(wv->webview) : "";
+	wv->cbs.on_permission_request(wv->cb_ctx, p->id, uri ? uri : "", kind);
+	return 1;
+}
+
+static int
+sig_authenticate (void *obj, void *req, void *data)
+{
+	(void) obj;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed || !wv->cbs.on_auth_request
+	    || !g_wk.g_object_ref || !g_wk.wk_auth_authenticate || !g_wk.wk_auth_cancel)
+		return 0;
+	g_wk.g_object_ref(req);
+	lx_pending_t *p = lx_pending_add(wv, LX_PEND_AUTH, req, 0);
+	if (!p) {
+		g_wk.g_object_unref(req);
+		return 0;
+	}
+	const char *host = g_wk.wk_auth_get_host ? g_wk.wk_auth_get_host(req) : "";
+	const char *realm = g_wk.wk_auth_get_realm ? g_wk.wk_auth_get_realm(req) : "";
+	bool is_proxy = g_wk.wk_auth_is_proxy ? (g_wk.wk_auth_is_proxy(req) != 0) : false;
+	wv->cbs.on_auth_request(wv->cb_ctx, p->id, host ? host : "", realm ? realm : "", is_proxy);
+	return 1;
+}
+
+static int
+sig_script_dialog (void *obj, void *dlg, void *data)
+{
+	(void) obj;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed || !wv->cbs.on_js_dialog
+	    || !g_wk.wk_dlg_ref || !g_wk.wk_dlg_close || !g_wk.wk_dlg_get_type)
+		return 0;
+	int dt = g_wk.wk_dlg_get_type(dlg);
+	const char *kind = "alert";
+	if (dt == EGFX_WK_DLG_CONFIRM || dt == EGFX_WK_DLG_BEFOREUNLOAD)
+		kind = "confirm";
+	else if (dt == EGFX_WK_DLG_PROMPT)
+		kind = "prompt";
+
+	g_wk.wk_dlg_ref(dlg);
+	lx_pending_t *p = lx_pending_add(wv, LX_PEND_DLG, dlg, dt);
+	if (!p) {
+		if (g_wk.wk_dlg_unref) g_wk.wk_dlg_unref(dlg);
+		return 0;
+	}
+	const char *msg = g_wk.wk_dlg_get_message ? g_wk.wk_dlg_get_message(dlg) : "";
+	const char *def = (dt == EGFX_WK_DLG_PROMPT && g_wk.wk_dlg_prompt_get_default)
+		? g_wk.wk_dlg_prompt_get_default(dlg) : "";
+	wv->cbs.on_js_dialog(wv->cb_ctx, p->id, kind, msg ? msg : "", def ? def : "");
+	return 1;
+}
+
+/* --- Download signals --- */
+
+static int
+sig_dl_decide_dest (void *dl, const char *suggested, void *data)
+{
+	lx_download_t *d = (lx_download_t *) data;
+	if (!d || !d->wv || d->wv->destroyed)
+		return 0;
+	char *path = egfx_wv_make_unique_path(d->wv->download_dir,
+	                                      (suggested && suggested[0]) ? suggested : "download");
+	if (!path)
+		return 0;
+	free(d->path);
+	d->path = path;
+	const char *base = strrchr(path, '/');
+	free(d->filename);
+	d->filename = egfx_strdup_safe(base ? base + 1 : path);
+
+	if (g_wk.wk_dl_get_resp && g_wk.wk_resp_get_content_len) {
+		void *resp = g_wk.wk_dl_get_resp(dl);
+		if (resp) {
+			uint64_t cl = g_wk.wk_resp_get_content_len(resp);
+			if (cl > 0)
+				d->total = (int64_t) cl;
+		}
+	}
+	if (g_wk.wk_dl_set_dest) {
+		char *uri = g_wk.g_filename_to_uri ? g_wk.g_filename_to_uri(path, NULL, NULL) : NULL;
+		g_wk.wk_dl_set_dest(dl, uri ? uri : path);
+		if (uri) g_wk.g_free(uri);
+	}
+	d->last_emit_sec = egfx_wv_now_sec();
+	lx_dl_emit(d, "started", "");
+	return 1;
+}
+
+static void
+sig_dl_received_data (void *dl, uint64_t data_len, void *data)
+{
+	(void) data_len;
+	lx_download_t *d = (lx_download_t *) data;
+	if (!d || !d->wv || d->wv->destroyed)
+		return;
+	if (g_wk.wk_dl_get_received)
+		d->received = (int64_t) g_wk.wk_dl_get_received(dl);
+	if (d->total <= 0 && g_wk.wk_dl_get_resp && g_wk.wk_resp_get_content_len) {
+		void *resp = g_wk.wk_dl_get_resp(dl);
+		if (resp) {
+			uint64_t cl = g_wk.wk_resp_get_content_len(resp);
+			if (cl > 0)
+				d->total = (int64_t) cl;
+		}
+	}
+	double now = egfx_wv_now_sec();
+	if (now - d->last_emit_sec >= 0.1 || (d->total > 0 && d->received >= d->total)) {
+		d->last_emit_sec = now;
+		lx_dl_emit(d, "progress", "");
+	}
+}
+
+static void
+sig_dl_failed (void *dl, egfx_gerror_t *err, void *data)
+{
+	(void) dl;
+	lx_download_t *d = (lx_download_t *) data;
+	if (!d)
+		return;
+	d->failed = true;
+	const char *msg = (!d->canceled && err && err->message) ? err->message : "";
+	lx_dl_emit(d, d->canceled ? "canceled" : "failed", msg);
+}
+
+static void
+sig_dl_finished (void *dl, void *data)
+{
+	(void) dl;
+	lx_download_t *d = (lx_download_t *) data;
+	if (!d)
+		return;
+	if (!d->failed) {
+		if (g_wk.wk_dl_get_received)
+			d->received = (int64_t) g_wk.wk_dl_get_received(d->dl);
+		if (d->total <= 0 && d->received > 0)
+			d->total = d->received;
+		lx_dl_emit(d, "completed", "");
+	}
+	lx_dl_remove_and_free(d);
+}
+
+static void
+sig_ctx_download_started (void *ctx, void *dl, void *data)
+{
+	(void) ctx; (void) data;
+	if (!dl || !g_wk.g_object_ref)
+		return;
+	void *dl_view = g_wk.wk_dl_get_view ? g_wk.wk_dl_get_view(dl) : NULL;
+	egfx_wv_t *target = NULL;
+	for (egfx_wv_t *it = g_live_wvs; it; it = it->next_live) {
+		if (!it->destroyed && it->webview == dl_view) {
+			target = it;
+			break;
+		}
+	}
+	if (!target)
+		target = g_live_wvs;
+	if (!target || target->destroyed)
+		return;
+
+	lx_download_t *d = calloc(1, sizeof *d);
+	if (!d)
+		return;
+	d->id = ++target->next_req_id;
+	d->wv = target;
+	d->dl = g_wk.g_object_ref(dl);
+	d->total = -1;
+	if (g_wk.wk_dl_get_req && g_wk.wk_req_get_uri) {
+		void *req = g_wk.wk_dl_get_req(dl);
+		d->url = egfx_strdup_safe(req ? g_wk.wk_req_get_uri(req) : "");
+	} else {
+		d->url = egfx_strdup_safe("");
+	}
+	d->next = target->downloads;
+	target->downloads = d;
+
+	g_wk.g_signal_connect_data(dl, "decide-destination",
+	                           (void *) sig_dl_decide_dest, d, NULL, 0);
+	g_wk.g_signal_connect_data(dl, "received-data",
+	                           (void *) sig_dl_received_data, d, NULL, 0);
+	g_wk.g_signal_connect_data(dl, "failed",
+	                           (void *) sig_dl_failed, d, NULL, 0);
+	g_wk.g_signal_connect_data(dl, "finished",
+	                           (void *) sig_dl_finished, d, NULL, 0);
+}
+
+static void *
+sig_create_new_window (void *obj, void *nav_action, void *data)
+{
+	(void) obj;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (wv && !wv->destroyed && wv->cbs.on_new_window
+	    && g_wk.wk_nav_get_request && g_wk.wk_req_get_uri) {
+		void *req = g_wk.wk_nav_get_request(nav_action);
+		const char *uri = req ? g_wk.wk_req_get_uri(req) : NULL;
+		if (uri && uri[0])
+			wv->cbs.on_new_window(wv->cb_ctx, uri);
+	}
+	return NULL;
+}
+
+static int
+sig_button_press (void *widget, void *ev, void *data)
+{
+	(void) widget; (void) ev;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (wv && !wv->destroyed)
+		wv->allow_web_focus = true;
+	return 0;
+}
+
+static int
+sig_focus_in (void *widget, void *ev, void *data)
+{
+	(void) widget; (void) ev;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed)
+		return 0;
+	if (!wv->allow_web_focus) {
+		if (!wv->restoring_focus) {
+			wv->restoring_focus = true;
+			lx_restore_emacs_focus(wv);
+			wv->restoring_focus = false;
+		}
+		return 0;
+	}
+	if (!wv->last_focused) {
+		wv->last_focused = true;
+		if (wv->cbs.on_focus_changed)
+			wv->cbs.on_focus_changed(wv->cb_ctx, true);
+	}
+	return 0;
+}
+
+static int
+sig_focus_out (void *widget, void *ev, void *data)
+{
+	(void) widget; (void) ev;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed)
+		return 0;
+	wv->allow_web_focus = false;
+	if (wv->last_focused) {
+		wv->last_focused = false;
+		if (wv->cbs.on_focus_changed)
+			wv->cbs.on_focus_changed(wv->cb_ctx, false);
+	}
+	return 0;
+}
+
+static int
+sig_key_press (void *widget, void *raw_ev, void *data)
+{
+	(void) widget;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	egfx_gdk_event_key_t *ev = (egfx_gdk_event_key_t *) raw_ev;
+	if (!wv || wv->destroyed || !ev || ev->is_modifier)
+		return 0;
+	uint32_t mods = ev->state & (EGFX_GDK_CONTROL_MASK | EGFX_GDK_MOD1_MASK);
+	if (ev->keyval == EGFX_GDK_KEY_ESCAPE && mods == 0) {
+		wv->allow_web_focus = false;
+		lx_restore_emacs_focus(wv);
+		return 1;
+	}
+	if ((mods == EGFX_GDK_CONTROL_MASK) && (ev->keyval == 'g' || ev->keyval == 'G')) {
+		wv->allow_web_focus = false;
+		lx_restore_emacs_focus(wv);
+		return 1;
+	}
+	bool forward = false;
+	if (mods == EGFX_GDK_MOD1_MASK) {
+		if (ev->keyval != EGFX_GDK_KEY_F4
+		    && ev->keyval != EGFX_GDK_KEY_TAB
+		    && ev->keyval != EGFX_GDK_KEY_SPACE
+		    && ev->keyval != EGFX_GDK_KEY_ESCAPE
+		    && ev->keyval != EGFX_GDK_KEY_RETURN)
+			forward = true;
+	} else if (mods == EGFX_GDK_CONTROL_MASK) {
+		uint32_t k = ev->keyval;
+		if (k >= 'A' && k <= 'Z')
+			k = k - 'A' + 'a';
+		if (k != 'c' && k != 'v' && k != 'x' && k != 'a' && k != 'z' && k != 'y')
+			forward = true;
+	}
+	if (forward && g_wk.gtk_widget_event && wv->gtk_box) {
+		void *par = g_wk.gtk_widget_get_parent(wv->gtk_box);
+		if (par) {
+			wv->allow_web_focus = false;
+			lx_restore_emacs_focus(wv);
+			g_wk.gtk_widget_event(par, raw_ev);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void
+sig_found_text (void *fc, unsigned int match_count, void *data)
+{
+	(void) fc;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (wv && !wv->destroyed && wv->cbs.on_find_result)
+		wv->cbs.on_find_result(wv->cb_ctx, true, (int) match_count, 0);
+}
+
+static void
+sig_failed_find (void *fc, void *data)
+{
+	(void) fc;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (wv && !wv->destroyed && wv->cbs.on_find_result)
+		wv->cbs.on_find_result(wv->cb_ctx, false, 0, 0);
+}
+
+static void
+lx_apply_proxy_to_mgr (void *mgr, const char *proxy)
+{
+	if (!mgr || !proxy || !proxy[0] || !g_wk.wk_data_mgr_set_proxy)
+		return;
+	if (strcmp(proxy, "direct") == 0) {
+		g_wk.wk_data_mgr_set_proxy(mgr, EGFX_WK_PROXY_NO_PROXY, NULL);
+	} else if (g_wk.wk_proxy_settings_new && g_wk.wk_proxy_settings_free) {
+		void *ps = g_wk.wk_proxy_settings_new(proxy, NULL);
+		if (ps) {
+			g_wk.wk_data_mgr_set_proxy(mgr, EGFX_WK_PROXY_CUSTOM, ps);
+			g_wk.wk_proxy_settings_free(ps);
+		}
+	}
+}
+
+static void *
+lx_get_or_create_context (const char *profile_dir, const char *proxy, bool ephemeral, bool *out_owned)
+{
+	*out_owned = false;
+	if (ephemeral) {
+		void *ctx = NULL;
+		if (g_wk.wk_data_mgr_new_ephemeral && g_wk.wk_ctx_new_with_mgr) {
+			void *mgr = g_wk.wk_data_mgr_new_ephemeral();
+			if (mgr) {
+				lx_apply_proxy_to_mgr(mgr, proxy);
+				ctx = g_wk.wk_ctx_new_with_mgr(mgr);
+				g_wk.g_object_unref(mgr);
+			}
+		} else if (g_wk.wk_ctx_new_ephemeral) {
+			ctx = g_wk.wk_ctx_new_ephemeral();
+			if (ctx && proxy && proxy[0] && g_wk.wk_ctx_get_mgr)
+				lx_apply_proxy_to_mgr(g_wk.wk_ctx_get_mgr(ctx), proxy);
+		}
+		if (ctx) {
+			g_wk.g_signal_connect_data(ctx, "download-started",
+			                           (void *) sig_ctx_download_started, NULL, NULL, 0);
+			*out_owned = true;
+			return ctx;
+		}
+	}
+	if (profile_dir && profile_dir[0]
+	    && g_wk.wk_data_mgr_new && g_wk.wk_ctx_new_with_mgr) {
+		char key[1536];
+		snprintf(key, sizeof key, "%s\n%s", profile_dir, (proxy && proxy[0]) ? proxy : "");
+		for (int i = 0; i < g_ctx_cache_count; i++) {
+			if (strcmp(g_ctx_cache[i].key, key) == 0)
+				return g_ctx_cache[i].ctx;
+		}
+
+		char data_dir[1100], cache_dir[1100], cookie_path[1100];
+		snprintf(data_dir, sizeof data_dir, "%s/data", profile_dir);
+		snprintf(cache_dir, sizeof cache_dir, "%s/cache", profile_dir);
+		snprintf(cookie_path, sizeof cookie_path, "%s/cookies.sqlite", profile_dir);
+		if (g_wk.g_mkdir_with_parents) {
+			g_wk.g_mkdir_with_parents(data_dir, 0700);
+			g_wk.g_mkdir_with_parents(cache_dir, 0700);
+		}
+		void *mgr = g_wk.wk_data_mgr_new(
+			"base-data-directory", data_dir,
+			"base-cache-directory", cache_dir,
+			(char *) NULL);
+		if (mgr) {
+			lx_apply_proxy_to_mgr(mgr, proxy);
+			void *ctx = g_wk.wk_ctx_new_with_mgr(mgr);
+			g_wk.g_object_unref(mgr);
+			if (ctx) {
+				if (g_wk.wk_ctx_get_cookie_mgr && g_wk.wk_cookie_set_storage) {
+					void *cm = g_wk.wk_ctx_get_cookie_mgr(ctx);
+					if (cm)
+						g_wk.wk_cookie_set_storage(cm, cookie_path, EGFX_WK_COOKIE_SQLITE);
+				}
+				g_wk.g_signal_connect_data(ctx, "download-started",
+				                           (void *) sig_ctx_download_started, NULL, NULL, 0);
+				if (g_ctx_cache_count < LX_MAX_CTX_CACHE) {
+					snprintf(g_ctx_cache[g_ctx_cache_count].key,
+					         sizeof g_ctx_cache[g_ctx_cache_count].key, "%s", key);
+					g_ctx_cache[g_ctx_cache_count].ctx = ctx;
+					g_ctx_cache_count++;
+				}
+				return ctx;
+			}
+		}
+	}
+	void *def = g_wk.wk_ctx_get_default ? g_wk.wk_ctx_get_default() : NULL;
+	if (def && !g_default_ctx_dl_connected) {
+		g_wk.g_signal_connect_data(def, "download-started",
+		                           (void *) sig_ctx_download_started, NULL, NULL, 0);
+		g_default_ctx_dl_connected = true;
+	}
+	return def;
+}
+
+/* -------------------------------------------------------------------------
+   Public C backend implementation
+   ------------------------------------------------------------------------- */
+
+bool
+egfx_wv_backend_available (void)
+{
+	return wk_ensure_loaded();
+}
+
+const char *
+egfx_wv_backend_name (void)
+{
+	return wk_ensure_loaded() ? "webkitgtk" : "unsupported";
+}
+
+const char *
+egfx_wv_capabilities (void)
+{
+	return wk_ensure_loaded()
+		? "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools"
+		: "";
+}
+
+egfx_wv_t *
+egfx_wv_create (const egfx_raw_window_handle_t *raw,
+                const egfx_wv_config_t *cfg_in,
+                const egfx_wv_callbacks_t *cbs,
+                void *cb_ctx)
+{
+	if (!raw || raw->platform != EGFX_PLATFORM_GTK || !raw->handle.gtk.gtk_widget)
+		return NULL;
+	if (!wk_ensure_loaded())
+		return NULL;
+
+	egfx_wv_t *wv = calloc(1, sizeof *wv);
+	if (!wv)
+		return NULL;
+	if (cbs)
+		wv->cbs = *cbs;
+	wv->cb_ctx = cb_ctx;
+	wv->gtk_box = raw->handle.gtk.gtk_widget;
+	if (cfg_in && cfg_in->download_dir && cfg_in->download_dir[0])
+		wv->download_dir = egfx_strdup_safe(cfg_in->download_dir);
+	if (cfg_in) {
+		wv->emacs_file_chooser = cfg_in->emacs_file_chooser;
+		wv->ephemeral = cfg_in->ephemeral;
+	}
+
+	const char *profile_dir = (cfg_in && cfg_in->profile_dir) ? cfg_in->profile_dir : NULL;
+	const char *proxy = (cfg_in && cfg_in->proxy) ? cfg_in->proxy : NULL;
+	if (profile_dir && profile_dir[0])
+		wv->profile_dir = egfx_strdup_safe(profile_dir);
+	bool owned_ctx = false;
+	void *ctx = lx_get_or_create_context(profile_dir, proxy, wv->ephemeral, &owned_ctx);
+	wv->ctx = ctx;
+	if (owned_ctx)
+		wv->ephemeral_ctx = ctx;
+
+	wv->webview = (ctx && g_wk.wk_view_new_with_ctx)
+		? g_wk.wk_view_new_with_ctx(ctx)
+		: g_wk.wk_view_new();
+	if (!wv->webview) {
+		if (wv->ephemeral_ctx)
+			g_wk.g_object_unref(wv->ephemeral_ctx);
+		free(wv->profile_dir);
+		free(wv->download_dir);
+		free(wv);
+		return NULL;
+	}
+	if (cfg_in && cfg_in->user_agent && cfg_in->user_agent[0]
+	    && g_wk.wk_view_get_settings && g_wk.wk_settings_set_ua) {
+		void *st = g_wk.wk_view_get_settings(wv->webview);
+		if (st)
+			g_wk.wk_settings_set_ua(st, cfg_in->user_agent);
+	}
+
+	/* Link into active instance list for download routing. */
+	wv->next_live = g_live_wvs;
+	g_live_wvs = wv;
+
+	/* Inject shared document-start JS bridge and register message handler. */
+	if (g_wk.wk_get_ucm && g_wk.wk_ucm_reg_handler) {
+		wv->ucm = g_wk.wk_get_ucm(wv->webview);
+		if (wv->ucm) {
+			g_wk.wk_ucm_reg_handler(wv->ucm, "egfx");
+			g_wk.g_signal_connect_data(wv->ucm, "script-message-received::egfx",
+			                           (void *) sig_script_message, wv, NULL, 0);
+			if (g_wk.wk_user_script_new && g_wk.wk_ucm_add_script) {
+				size_t l1 = strlen(EGFX_WV_BOOTSTRAP_JS_PART1);
+				size_t l2 = strlen(EGFX_WV_BOOTSTRAP_JS_PART2);
+				size_t l3 = strlen(EGFX_WV_BOOTSTRAP_JS_PART3);
+				size_t l4 = strlen(EGFX_WV_BOOTSTRAP_JS_PART4);
+				size_t l5 = strlen(EGFX_WV_BOOTSTRAP_JS_PART5);
+				char *full = malloc(l1 + l2 + l3 + l4 + l5 + 1);
+				if (full) {
+					memcpy(full, EGFX_WV_BOOTSTRAP_JS_PART1, l1);
+					memcpy(full + l1, EGFX_WV_BOOTSTRAP_JS_PART2, l2);
+					memcpy(full + l1 + l2, EGFX_WV_BOOTSTRAP_JS_PART3, l3);
+					memcpy(full + l1 + l2 + l3, EGFX_WV_BOOTSTRAP_JS_PART4, l4);
+					memcpy(full + l1 + l2 + l3 + l4, EGFX_WV_BOOTSTRAP_JS_PART5, l5 + 1);
+					void *us = g_wk.wk_user_script_new(
+						full, EGFX_WK_INJECT_TOP_FRAME,
+						EGFX_WK_INJECT_AT_START, NULL, NULL);
+					free(full);
+					if (us) {
+						g_wk.wk_ucm_add_script(wv->ucm, us);
+						wv->bootstrap_script = us;
+					}
+				}
+			}
+		}
+	}
+
+	g_wk.gtk_widget_set_can_focus(wv->webview, 1);
+	g_wk.gtk_box_pack_start(wv->gtk_box, wv->webview, 1, 1, 0);
+	g_wk.gtk_widget_show(wv->webview);
+
+	g_wk.g_signal_connect_data(wv->webview, "notify::title",
+	                           (void *) sig_notify_title, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "notify::uri",
+	                           (void *) sig_notify_nav, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "notify::is-loading",
+	                           (void *) sig_notify_nav, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "notify::estimated-load-progress",
+	                           (void *) sig_notify_nav, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "notify::is-playing-audio",
+	                           (void *) sig_notify_audio, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "notify::is-muted",
+	                           (void *) sig_notify_audio, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "create",
+	                           (void *) sig_create_new_window, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "decide-policy",
+	                           (void *) sig_decide_policy, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "load-failed",
+	                           (void *) sig_load_failed, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "load-failed-with-tls-errors",
+	                           (void *) sig_load_failed_tls, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "web-process-terminated",
+	                           (void *) sig_process_terminated, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "run-file-chooser",
+	                           (void *) sig_run_file_chooser, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "permission-request",
+	                           (void *) sig_permission_request, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "authenticate",
+	                           (void *) sig_authenticate, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "script-dialog",
+	                           (void *) sig_script_dialog, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "button-press-event",
+	                           (void *) sig_button_press, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "focus-in-event",
+	                           (void *) sig_focus_in, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "focus-out-event",
+	                           (void *) sig_focus_out, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "key-press-event",
+	                           (void *) sig_key_press, wv, NULL, 0);
+
+	if (g_wk.wk_get_find_ctrl) {
+		wv->find_ctrl = g_wk.wk_get_find_ctrl(wv->webview);
+		if (wv->find_ctrl) {
+			g_wk.g_signal_connect_data(wv->find_ctrl, "found-text",
+			                           (void *) sig_found_text, wv, NULL, 0);
+			g_wk.g_signal_connect_data(wv->find_ctrl, "failed-to-find-text",
+			                           (void *) sig_failed_find, wv, NULL, 0);
+		}
+	}
+	return wv;
+}
+
+void
+egfx_wv_resize (egfx_wv_t *wv, int phys_w, int phys_h, double scale)
+{
+	(void) wv; (void) phys_w; (void) phys_h; (void) scale;
+}
+
+void
+egfx_wv_destroy (egfx_wv_t *wv)
+{
+	if (!wv)
+		return;
+	wv->destroyed = true;
+
+	/* Unlink from active list. */
+	egfx_wv_t **lp = &g_live_wvs;
+	while (*lp) {
+		if (*lp == wv) {
+			*lp = wv->next_live;
+			break;
+		}
+		lp = &(*lp)->next_live;
+	}
+
+	while (wv->pending) {
+		lx_pending_t *p = wv->pending;
+		wv->pending = p->next;
+		lx_pending_cancel_and_free(p);
+	}
+	while (wv->downloads) {
+		lx_download_t *d = wv->downloads;
+		if (d->dl && g_wk.wk_dl_cancel)
+			g_wk.wk_dl_cancel(d->dl);
+		lx_dl_remove_and_free(d);
+	}
+	if (wv->ucm) {
+		g_wk.g_signal_handlers_disconnect_matched(
+			wv->ucm, EGFX_G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, wv);
+		if (g_wk.wk_ucm_remove_all_scripts)
+			g_wk.wk_ucm_remove_all_scripts(wv->ucm);
+		if (g_wk.wk_ucm_remove_all_filters)
+			g_wk.wk_ucm_remove_all_filters(wv->ucm);
+		if (g_wk.wk_ucm_unreg_handler)
+			g_wk.wk_ucm_unreg_handler(wv->ucm, "egfx");
+		wv->ucm = NULL;
+	}
+	if (wv->bootstrap_script) {
+		if (g_wk.wk_user_script_unref)
+			g_wk.wk_user_script_unref(wv->bootstrap_script);
+		wv->bootstrap_script = NULL;
+	}
+	if (wv->filter_store) {
+		g_wk.g_object_unref(wv->filter_store);
+		wv->filter_store = NULL;
+	}
+	if (wv->find_ctrl) {
+		g_wk.g_signal_handlers_disconnect_matched(
+			wv->find_ctrl, EGFX_G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, wv);
+		wv->find_ctrl = NULL;
+	}
+	if (wv->webview) {
+		if (g_wk.gtk_widget_has_focus(wv->webview))
+			lx_restore_emacs_focus(wv);
+		g_wk.g_signal_handlers_disconnect_matched(
+			wv->webview, EGFX_G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, wv);
+		g_wk.wk_stop_loading(wv->webview);
+		g_wk.gtk_widget_destroy(wv->webview);
+		wv->webview = NULL;
+	}
+	if (wv->ephemeral_ctx) {
+		g_wk.g_object_unref(wv->ephemeral_ctx);
+		wv->ephemeral_ctx = NULL;
+	}
+	free(wv->profile_dir);
+	free(wv->last_find);
+	free(wv->download_dir);
+	free(wv);
+}
+
+bool
+egfx_wv_load_url (egfx_wv_t *wv, const char *url)
+{
+	if (!wv || wv->destroyed || !wv->webview || !url || !url[0])
+		return false;
+	g_wk.wk_load_uri(wv->webview, url);
+	return true;
+}
+
+bool
+egfx_wv_load_html (egfx_wv_t *wv, const char *html, const char *base_url)
+{
+	if (!wv || wv->destroyed || !wv->webview || !html)
+		return false;
+	g_wk.wk_load_html(wv->webview, html, base_url);
+	return true;
+}
+
+bool egfx_wv_go_back (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview || !g_wk.wk_can_go_back(wv->webview))
+		return false;
+	g_wk.wk_go_back(wv->webview);
+	return true;
+}
+
+bool egfx_wv_go_forward (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview || !g_wk.wk_can_go_forward(wv->webview))
+		return false;
+	g_wk.wk_go_forward(wv->webview);
+	return true;
+}
+
+bool egfx_wv_reload (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	g_wk.wk_reload(wv->webview);
+	return true;
+}
+
+bool egfx_wv_reload_bypass_cache (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	if (g_wk.wk_reload_bypass_cache)
+		g_wk.wk_reload_bypass_cache(wv->webview);
+	else
+		g_wk.wk_reload(wv->webview);
+	return true;
+}
+
+bool egfx_wv_stop (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	g_wk.wk_stop_loading(wv->webview);
+	return true;
+}
+
+bool egfx_wv_set_zoom (egfx_wv_t *wv, double zoom)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	if (zoom < 0.25) zoom = 0.25;
+	if (zoom > 5.0)  zoom = 5.0;
+	g_wk.wk_set_zoom(wv->webview, zoom);
+	return true;
+}
+
+double egfx_wv_get_zoom (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return 1.0;
+	return g_wk.wk_get_zoom(wv->webview);
+}
+
+static void
+on_eval_js_done (void *source, void *res, void *user_data)
+{
+	egfx_js_req_t *req = (egfx_js_req_t *) user_data;
+	if (!req)
+		return;
+	egfx_wv_t *wv = req->wv;
+	int64_t req_id = req->req_id;
+	free(req);
+
+	egfx_gerror_t *err = NULL;
+	void *jsc_val = g_wk.wk_eval_js_finish(source, res, &err);
+	if (err) {
+		if (wv && !wv->destroyed && req_id > 0 && wv->cbs.on_js_result)
+			wv->cbs.on_js_result(wv->cb_ctx, req_id, false,
+			                     err->message ? err->message : "JavaScript error");
+		g_wk.g_error_free(err);
+		return;
+	}
+	char *str = (jsc_val && g_wk.jsc_value_to_string)
+		? g_wk.jsc_value_to_string(jsc_val) : NULL;
+	if (wv && !wv->destroyed && req_id > 0 && wv->cbs.on_js_result)
+		wv->cbs.on_js_result(wv->cb_ctx, req_id, true, str ? str : "");
+	if (str)
+		g_wk.g_free(str);
+	if (jsc_val)
+		g_wk.g_object_unref(jsc_val);
+}
+
+static void
+on_run_js_done (void *source, void *res, void *user_data)
+{
+	egfx_js_req_t *req = (egfx_js_req_t *) user_data;
+	if (!req)
+		return;
+	egfx_wv_t *wv = req->wv;
+	int64_t req_id = req->req_id;
+	free(req);
+
+	egfx_gerror_t *err = NULL;
+	void *js_res = g_wk.wk_run_js_finish(source, res, &err);
+	if (err) {
+		if (wv && !wv->destroyed && req_id > 0 && wv->cbs.on_js_result)
+			wv->cbs.on_js_result(wv->cb_ctx, req_id, false,
+			                     err->message ? err->message : "JavaScript error");
+		g_wk.g_error_free(err);
+		return;
+	}
+	char *str = NULL;
+	if (js_res && g_wk.wk_js_res_get_val && g_wk.jsc_value_to_string) {
+		void *val = g_wk.wk_js_res_get_val(js_res);
+		if (val)
+			str = g_wk.jsc_value_to_string(val);
+	}
+	if (wv && !wv->destroyed && req_id > 0 && wv->cbs.on_js_result)
+		wv->cbs.on_js_result(wv->cb_ctx, req_id, true, str ? str : "");
+	if (str)
+		g_wk.g_free(str);
+	if (js_res && g_wk.wk_js_res_unref)
+		g_wk.wk_js_res_unref(js_res);
+}
+
+bool
+egfx_wv_eval_js (egfx_wv_t *wv, int64_t req_id, const char *script)
+{
+	if (!wv || wv->destroyed || !wv->webview || !script)
+		return false;
+	egfx_js_req_t *req = calloc(1, sizeof *req);
+	if (!req)
+		return false;
+	req->wv = wv;
+	req->req_id = req_id;
+	if (g_wk.wk_eval_js && g_wk.wk_eval_js_finish) {
+		g_wk.wk_eval_js(wv->webview, script, -1, NULL, NULL, NULL, on_eval_js_done, req);
+		return true;
+	}
+	if (g_wk.wk_run_js && g_wk.wk_run_js_finish) {
+		g_wk.wk_run_js(wv->webview, script, NULL, on_run_js_done, req);
+		return true;
+	}
+	free(req);
+	return false;
+}
+
+bool
+egfx_wv_find (egfx_wv_t *wv, const char *query, bool backward, bool case_sensitive)
+{
+	if (!wv || wv->destroyed || !wv->webview || !query)
+		return false;
+	if (!query[0])
+		return egfx_wv_find_clear(wv);
+	if (wv->ucm && (g_wk.wk_eval_js || g_wk.wk_run_js)) {
+		size_t n = strlen(query);
+		size_t cap = n * 6 + 160;
+		char *js = malloc(cap);
+		if (js) {
+			size_t pos = (size_t) snprintf(
+				js, cap, "window.__egfxBridge&&window.__egfxBridge.find(\"");
+			for (size_t i = 0; i < n && pos + 8 < cap; i++) {
+				unsigned char c = (unsigned char) query[i];
+				if (c == '\\' || c == '"') {
+					js[pos++] = '\\';
+					js[pos++] = (char) c;
+				} else if (c < 0x20) {
+					pos += (size_t) snprintf(js + pos, cap - pos, "\\u%04x", c);
+				} else {
+					js[pos++] = (char) c;
+				}
+			}
+			snprintf(js + pos, cap - pos, "\",%s,%s);",
+			         backward ? "true" : "false",
+			         case_sensitive ? "true" : "false");
+			bool ok = egfx_wv_eval_js(wv, 0, js);
+			free(js);
+			if (ok)
+				return true;
+		}
+	}
+	if (!wv->find_ctrl || !g_wk.wk_find_search)
+		return false;
+	if (wv->last_find && strcmp(wv->last_find, query) == 0) {
+		if (backward && g_wk.wk_find_prev) {
+			g_wk.wk_find_prev(wv->find_ctrl);
+			return true;
+		}
+		if (!backward && g_wk.wk_find_next) {
+			g_wk.wk_find_next(wv->find_ctrl);
+			return true;
+		}
+	}
+	free(wv->last_find);
+	wv->last_find = egfx_strdup_safe(query);
+	uint32_t opts = EGFX_WK_FIND_WRAP;
+	if (!case_sensitive) opts |= EGFX_WK_FIND_CASE_INSENS;
+	if (backward)        opts |= EGFX_WK_FIND_BACKWARDS;
+	g_wk.wk_find_search(wv->find_ctrl, query, opts, 1000u);
+	return true;
+}
+
+bool
+egfx_wv_find_clear (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	if (wv->ucm)
+		egfx_wv_eval_js(wv, 0, "window.__egfxBridge&&window.__egfxBridge.findClear();");
+	if (wv->find_ctrl && g_wk.wk_find_finish) {
+		free(wv->last_find);
+		wv->last_find = NULL;
+		g_wk.wk_find_finish(wv->find_ctrl);
+	}
+	return true;
+}
+
+bool
+egfx_wv_focus (egfx_wv_t *wv, bool focus_web)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	wv->allow_web_focus = focus_web;
+	if (focus_web)
+		g_wk.gtk_widget_grab_focus(wv->webview);
+	else
+		lx_restore_emacs_focus(wv);
+	return true;
+}
+
+bool
+egfx_wv_is_focused (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	return g_wk.gtk_widget_has_focus(wv->webview) != 0;
+}
+
+char *
+egfx_wv_copy_url (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return egfx_strdup_safe("");
+	return egfx_strdup_safe(g_wk.wk_get_uri(wv->webview));
+}
+
+char *
+egfx_wv_copy_title (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return egfx_strdup_safe("");
+	return egfx_strdup_safe(g_wk.wk_get_title(wv->webview));
+}
+
+bool
+egfx_wv_is_loading (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	return g_wk.wk_is_loading(wv->webview) != 0;
+}
+
+bool
+egfx_wv_can_go_back (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	return g_wk.wk_can_go_back(wv->webview) != 0;
+}
+
+bool
+egfx_wv_can_go_forward (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	return g_wk.wk_can_go_forward(wv->webview) != 0;
+}
+
+bool
+egfx_wv_set_download_dir (egfx_wv_t *wv, const char *dir)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	free(wv->download_dir);
+	wv->download_dir = (dir && dir[0]) ? egfx_strdup_safe(dir) : NULL;
+	return true;
+}
+
+bool
+egfx_wv_download_cancel (egfx_wv_t *wv, int64_t dl_id)
+{
+	if (!wv || wv->destroyed || !g_wk.wk_dl_cancel)
+		return false;
+	for (lx_download_t *d = wv->downloads; d; d = d->next) {
+		if (d->id == dl_id && d->dl) {
+			d->canceled = true;
+			g_wk.wk_dl_cancel(d->dl);
+			return true;
+		}
+	}
+	return false;
+}
+
+bool
+egfx_wv_set_file_chooser_mode (egfx_wv_t *wv, bool use_emacs)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	wv->emacs_file_chooser = use_emacs;
+	return true;
+}
+
+bool
+egfx_wv_file_chooser_respond (egfx_wv_t *wv, int64_t req_id,
+                              bool ok, const char *const *paths, size_t npaths)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	lx_pending_t *p = lx_pending_take(wv, req_id, LX_PEND_FILE);
+	if (!p)
+		return false;
+	if (ok && paths && npaths > 0 && g_wk.wk_fc_select_files) {
+		const char **arr = calloc(npaths + 1, sizeof *arr);
+		if (arr) {
+			for (size_t i = 0; i < npaths; i++)
+				arr[i] = paths[i];
+			arr[npaths] = NULL;
+			g_wk.wk_fc_select_files(p->obj, arr);
+			free(arr);
+		} else if (g_wk.wk_fc_cancel) {
+			g_wk.wk_fc_cancel(p->obj);
+		}
+	} else if (g_wk.wk_fc_cancel) {
+		g_wk.wk_fc_cancel(p->obj);
+	}
+	g_wk.g_object_unref(p->obj);
+	free(p);
+	return true;
+}
+
+bool
+egfx_wv_permission_respond (egfx_wv_t *wv, int64_t req_id, bool allow)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	lx_pending_t *p = lx_pending_take(wv, req_id, LX_PEND_PERM);
+	if (!p)
+		return false;
+	if (allow && g_wk.wk_perm_allow)
+		g_wk.wk_perm_allow(p->obj);
+	else if (g_wk.wk_perm_deny)
+		g_wk.wk_perm_deny(p->obj);
+	g_wk.g_object_unref(p->obj);
+	free(p);
+	return true;
+}
+
+bool
+egfx_wv_auth_respond (egfx_wv_t *wv, int64_t req_id,
+                      bool ok, const char *user, const char *pass)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	lx_pending_t *p = lx_pending_take(wv, req_id, LX_PEND_AUTH);
+	if (!p)
+		return false;
+	if (ok && g_wk.wk_cred_new && g_wk.wk_auth_authenticate) {
+		void *cred = g_wk.wk_cred_new(user ? user : "", pass ? pass : "", EGFX_WK_CRED_SESSION);
+		if (cred) {
+			g_wk.wk_auth_authenticate(p->obj, cred);
+			if (g_wk.wk_cred_free)
+				g_wk.wk_cred_free(cred);
+		} else if (g_wk.wk_auth_cancel) {
+			g_wk.wk_auth_cancel(p->obj);
+		}
+	} else if (g_wk.wk_auth_cancel) {
+		g_wk.wk_auth_cancel(p->obj);
+	}
+	g_wk.g_object_unref(p->obj);
+	free(p);
+	return true;
+}
+
+bool
+egfx_wv_dialog_respond (egfx_wv_t *wv, int64_t req_id, bool ok, const char *text)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	lx_pending_t *p = lx_pending_take(wv, req_id, LX_PEND_DLG);
+	if (!p)
+		return false;
+	if ((p->dlg_type == EGFX_WK_DLG_CONFIRM || p->dlg_type == EGFX_WK_DLG_BEFOREUNLOAD)
+	    && g_wk.wk_dlg_confirm_set) {
+		g_wk.wk_dlg_confirm_set(p->obj, ok ? 1 : 0);
+	} else if (p->dlg_type == EGFX_WK_DLG_PROMPT && g_wk.wk_dlg_prompt_set) {
+		g_wk.wk_dlg_prompt_set(p->obj, ok ? (text ? text : "") : NULL);
+	}
+	if (g_wk.wk_dlg_close)
+		g_wk.wk_dlg_close(p->obj);
+	if (g_wk.wk_dlg_unref)
+		g_wk.wk_dlg_unref(p->obj);
+	free(p);
+	return true;
+}
+
+bool
+egfx_wv_set_muted (egfx_wv_t *wv, bool muted)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	wv->muted = muted;
+	if (g_wk.wk_set_muted) {
+		g_wk.wk_set_muted(wv->webview, muted ? 1 : 0);
+	} else {
+		egfx_wv_eval_js(wv, 0, muted
+			? "window.__egfxBridge&&window.__egfxBridge.setMuted(true);"
+			: "window.__egfxBridge&&window.__egfxBridge.setMuted(false);");
+	}
+	if (wv->cbs.on_audio_changed)
+		wv->cbs.on_audio_changed(wv->cb_ctx, wv->playing_audio, wv->muted);
+	return true;
+}
+
+bool
+egfx_wv_is_muted (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	return g_wk.wk_get_muted ? (g_wk.wk_get_muted(wv->webview) != 0) : wv->muted;
+}
+
+bool
+egfx_wv_is_playing_audio (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	return g_wk.wk_is_playing_audio ? (g_wk.wk_is_playing_audio(wv->webview) != 0) : wv->playing_audio;
+}
+
+bool
+egfx_wv_set_user_agent (egfx_wv_t *wv, const char *ua)
+{
+	if (!wv || wv->destroyed || !wv->webview
+	    || !g_wk.wk_view_get_settings || !g_wk.wk_settings_set_ua)
+		return false;
+	void *st = g_wk.wk_view_get_settings(wv->webview);
+	if (!st)
+		return false;
+	g_wk.wk_settings_set_ua(st, (ua && ua[0]) ? ua : NULL);
+	return true;
+}
+
+typedef struct {
+	egfx_wv_t *wv;
+	uint64_t   gen;
+} lx_filter_req_t;
+
+static void
+on_lx_filter_saved (void *source, void *res, void *user_data)
+{
+	lx_filter_req_t *req = (lx_filter_req_t *) user_data;
+	if (!req)
+		return;
+	egfx_wv_t *wv = req->wv;
+	uint64_t gen = req->gen;
+	free(req);
+
+	egfx_gerror_t *err = NULL;
+	void *filter = g_wk.wk_filter_store_save_finish
+		? g_wk.wk_filter_store_save_finish(source, res, &err) : NULL;
+	if (err) {
+		g_wk.g_error_free(err);
+		return;
+	}
+	if (!filter)
+		return;
+	bool still_live = false;
+	for (egfx_wv_t *it = g_live_wvs; it; it = it->next_live) {
+		if (it == wv && !it->destroyed && it->rules_gen == gen && it->ucm) {
+			still_live = true;
+			break;
+		}
+	}
+	if (still_live && g_wk.wk_ucm_remove_all_filters && g_wk.wk_ucm_add_filter) {
+		g_wk.wk_ucm_remove_all_filters(wv->ucm);
+		g_wk.wk_ucm_add_filter(wv->ucm, filter);
+	}
+	if (g_wk.wk_filter_unref)
+		g_wk.wk_filter_unref(filter);
+}
+
+static uint64_t
+lx_fnv1a_64 (const char *s)
+{
+	uint64_t h = 14695981039346656037ULL;
+	if (s) {
+		for (const unsigned char *p = (const unsigned char *) s; *p; p++) {
+			h ^= (uint64_t) *p;
+			h *= 1099511628211ULL;
+		}
+	}
+	return h;
+}
+
+bool
+egfx_wv_set_content_rules (egfx_wv_t *wv, const char *rules_json)
+{
+	if (!wv || wv->destroyed || !wv->ucm)
+		return false;
+	uint64_t gen = ++wv->rules_gen;
+	if (!rules_json || !rules_json[0]) {
+		if (g_wk.wk_ucm_remove_all_filters)
+			g_wk.wk_ucm_remove_all_filters(wv->ucm);
+		return true;
+	}
+	if (!g_wk.g_bytes_new || !g_wk.g_bytes_unref
+	    || !g_wk.wk_filter_store_new || !g_wk.wk_filter_store_save
+	    || !g_wk.wk_filter_store_save_finish)
+		return false;
+	if (!wv->filter_store) {
+		char fdir[1100];
+		if (wv->profile_dir && wv->profile_dir[0])
+			snprintf(fdir, sizeof fdir, "%s/filters", wv->profile_dir);
+		else
+			snprintf(fdir, sizeof fdir, "/tmp/egfx-browser-filters");
+		if (g_wk.g_mkdir_with_parents)
+			g_wk.g_mkdir_with_parents(fdir, 0700);
+		wv->filter_store = g_wk.wk_filter_store_new(fdir);
+		if (!wv->filter_store)
+			return false;
+	}
+	lx_filter_req_t *req = calloc(1, sizeof *req);
+	if (!req)
+		return false;
+	req->wv = wv;
+	req->gen = gen;
+	char ident[48];
+	snprintf(ident, sizeof ident, "egfx-rules-%016llx",
+	         (unsigned long long) lx_fnv1a_64(rules_json));
+	void *bytes = g_wk.g_bytes_new(rules_json, strlen(rules_json));
+	if (!bytes) {
+		free(req);
+		return false;
+	}
+	g_wk.wk_filter_store_save(wv->filter_store, ident, bytes, NULL,
+	                          on_lx_filter_saved, req);
+	g_wk.g_bytes_unref(bytes);
+	return true;
+}
+
+bool
+egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoch)
+{
+	if (!wv || wv->destroyed || !wv->webview || !g_wk.wk_data_mgr_clear)
+		return false;
+	void *mgr = NULL;
+	if (g_wk.wk_view_get_mgr)
+		mgr = g_wk.wk_view_get_mgr(wv->webview);
+	if (!mgr && wv->ctx && g_wk.wk_ctx_get_mgr)
+		mgr = g_wk.wk_ctx_get_mgr(wv->ctx);
+	if (!mgr)
+		return false;
+	uint32_t mask = 0;
+	bool want_all = (!types_csv || !types_csv[0] || strstr(types_csv, "all") != NULL);
+	if (want_all) {
+		mask = EGFX_WK_DATA_ALL;
+	} else {
+		if (strstr(types_csv, "cookies") != NULL)
+			mask |= EGFX_WK_DATA_COOKIES;
+		if (strstr(types_csv, "cache") != NULL)
+			mask |= EGFX_WK_DATA_MEM_CACHE | EGFX_WK_DATA_DISK_CACHE | EGFX_WK_DATA_OFFLINE_APP;
+		if (strstr(types_csv, "storage") != NULL)
+			mask |= EGFX_WK_DATA_SESS_STOR | EGFX_WK_DATA_LOCAL_STOR
+				| EGFX_WK_DATA_WEBSQL | EGFX_WK_DATA_INDEXEDDB;
+	}
+	if (mask == 0)
+		return true;
+	int64_t timespan = 0;
+	if (since_epoch > 0.0) {
+		double diff = (double) time(NULL) - since_epoch;
+		if (diff < 1.0) diff = 1.0;
+		timespan = (int64_t) (diff * 1000000.0);
+	}
+	g_wk.wk_data_mgr_clear(mgr, mask, timespan, NULL, NULL, NULL);
+	return true;
+}
+
+bool
+egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js, const char *end_js)
+{
+	if (!wv || wv->destroyed || !wv->ucm
+	    || !g_wk.wk_ucm_remove_all_scripts || !g_wk.wk_user_script_new
+	    || !g_wk.wk_ucm_add_script)
+		return false;
+	g_wk.wk_ucm_remove_all_scripts(wv->ucm);
+	if (wv->bootstrap_script)
+		g_wk.wk_ucm_add_script(wv->ucm, wv->bootstrap_script);
+	if (start_js && start_js[0]) {
+		void *us = g_wk.wk_user_script_new(
+			start_js, EGFX_WK_INJECT_TOP_FRAME,
+			EGFX_WK_INJECT_AT_START, NULL, NULL);
+		if (us) {
+			g_wk.wk_ucm_add_script(wv->ucm, us);
+			if (g_wk.wk_user_script_unref)
+				g_wk.wk_user_script_unref(us);
+		}
+	}
+	if (end_js && end_js[0]) {
+		void *us = g_wk.wk_user_script_new(
+			end_js, EGFX_WK_INJECT_TOP_FRAME,
+			EGFX_WK_INJECT_AT_END, NULL, NULL);
+		if (us) {
+			g_wk.wk_ucm_add_script(wv->ucm, us);
+			if (g_wk.wk_user_script_unref)
+				g_wk.wk_user_script_unref(us);
+		}
+	}
+	return true;
+}
+
+bool
+egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
+{
+	(void) scheme;
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	/* WebKitGTK follows the desktop GTK theme; per-page color-scheme and
+	   adaptive dark stylesheet are applied via `window.__egfxBridge'. */
+	return true;
+}
+
+bool
+egfx_wv_print (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	if (g_wk.wk_print_op_new && g_wk.wk_print_op_run_dialog) {
+		void *op = g_wk.wk_print_op_new(wv->webview);
+		if (op) {
+			void *top = (g_wk.gtk_widget_get_toplevel && wv->gtk_box)
+				? g_wk.gtk_widget_get_toplevel(wv->gtk_box) : NULL;
+			g_wk.wk_print_op_run_dialog(op, top);
+			g_wk.g_object_unref(op);
+			return true;
+		}
+	}
+	return egfx_wv_eval_js(wv, 0, "window.print();");
+}
+
+typedef struct {
+	egfx_wv_t *wv;
+	int64_t    req_id;
+	char      *path;
+	void      *op;
+	bool       failed;
+} lx_export_req_t;
+
+static bool
+lx_wv_is_live (egfx_wv_t *wv)
+{
+	for (egfx_wv_t *it = g_live_wvs; it; it = it->next_live) {
+		if (it == wv && !it->destroyed)
+			return true;
+	}
+	return false;
+}
+
+static void
+sig_lx_pdf_failed (void *op, egfx_gerror_t *err, void *data)
+{
+	(void) op;
+	lx_export_req_t *req = (lx_export_req_t *) data;
+	if (!req)
+		return;
+	req->failed = true;
+	if (lx_wv_is_live(req->wv) && req->wv->cbs.on_export_result) {
+		const char *msg = (err && err->message) ? err->message : "PDF export failed";
+		req->wv->cbs.on_export_result(req->wv->cb_ctx, req->req_id, false,
+		                              "pdf", req->path ? req->path : "", msg);
+	}
+}
+
+static void
+sig_lx_pdf_finished (void *op, void *data)
+{
+	(void) op;
+	lx_export_req_t *req = (lx_export_req_t *) data;
+	if (!req)
+		return;
+	if (!req->failed && lx_wv_is_live(req->wv) && req->wv->cbs.on_export_result) {
+		req->wv->cbs.on_export_result(req->wv->cb_ctx, req->req_id, true,
+		                              "pdf", req->path ? req->path : "", "");
+	}
+	if (req->op)
+		g_wk.g_object_unref(req->op);
+	free(req->path);
+	free(req);
+}
+
+bool
+egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path)
+{
+	if (!wv || wv->destroyed || !wv->webview || !path || !path[0])
+		return false;
+	if (!g_wk.wk_print_op_new || !g_wk.wk_print_op_set_settings
+	    || !g_wk.wk_print_op_print || !g_wk.gtk_print_settings_new
+	    || !g_wk.gtk_print_settings_set)
+		return false;
+	const char *slash = strrchr(path, '/');
+	if (slash && slash > path && g_wk.g_mkdir_with_parents) {
+		size_t dlen = (size_t) (slash - path);
+		char *dir = malloc(dlen + 1);
+		if (dir) {
+			memcpy(dir, path, dlen);
+			dir[dlen] = '\0';
+			g_wk.g_mkdir_with_parents(dir, 0755);
+			free(dir);
+		}
+	}
+	void *op = g_wk.wk_print_op_new(wv->webview);
+	if (!op)
+		return false;
+	void *ps = g_wk.gtk_print_settings_new();
+	if (!ps) {
+		g_wk.g_object_unref(op);
+		return false;
+	}
+	char *uri = g_wk.g_filename_to_uri ? g_wk.g_filename_to_uri(path, NULL, NULL) : NULL;
+	g_wk.gtk_print_settings_set(ps, "printer", "Print to File");
+	g_wk.gtk_print_settings_set(ps, "output-file-format", "pdf");
+	g_wk.gtk_print_settings_set(ps, "output-uri", uri ? uri : path);
+	if (uri)
+		g_wk.g_free(uri);
+	g_wk.wk_print_op_set_settings(op, ps);
+	g_wk.g_object_unref(ps);
+
+	lx_export_req_t *req = calloc(1, sizeof *req);
+	if (!req) {
+		g_wk.g_object_unref(op);
+		return false;
+	}
+	req->wv = wv;
+	req->req_id = req_id;
+	req->path = egfx_strdup_safe(path);
+	req->op = op;
+	g_wk.g_signal_connect_data(op, "failed", (void *) sig_lx_pdf_failed, req, NULL, 0);
+	g_wk.g_signal_connect_data(op, "finished", (void *) sig_lx_pdf_finished, req, NULL, 0);
+	g_wk.wk_print_op_print(op);
+	return true;
+}
+
+static void
+on_lx_snapshot_done (void *source, void *res, void *user_data)
+{
+	lx_export_req_t *req = (lx_export_req_t *) user_data;
+	if (!req)
+		return;
+	egfx_gerror_t *err = NULL;
+	void *surf = g_wk.wk_view_get_snapshot_finish
+		? g_wk.wk_view_get_snapshot_finish(source, res, &err) : NULL;
+	bool ok = false;
+	const char *errmsg = "";
+	if (err) {
+		errmsg = err->message ? err->message : "Screenshot failed";
+	} else if (surf && g_wk.cairo_surface_write_to_png) {
+		int st = g_wk.cairo_surface_write_to_png(surf, req->path ? req->path : "");
+		if (st == 0)
+			ok = true;
+		else
+			errmsg = "Failed to write PNG file";
+	} else {
+		errmsg = "Cairo PNG support unavailable";
+	}
+	if (lx_wv_is_live(req->wv) && req->wv->cbs.on_export_result) {
+		req->wv->cbs.on_export_result(req->wv->cb_ctx, req->req_id, ok,
+		                              "screenshot", req->path ? req->path : "", errmsg);
+	}
+	if (surf && g_wk.cairo_surface_destroy)
+		g_wk.cairo_surface_destroy(surf);
+	if (err)
+		g_wk.g_error_free(err);
+	free(req->path);
+	free(req);
+}
+
+bool
+egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_page)
+{
+	if (!wv || wv->destroyed || !wv->webview || !path || !path[0])
+		return false;
+	if (!g_wk.wk_view_get_snapshot || !g_wk.wk_view_get_snapshot_finish
+	    || !g_wk.cairo_surface_write_to_png)
+		return false;
+	const char *slash = strrchr(path, '/');
+	if (slash && slash > path && g_wk.g_mkdir_with_parents) {
+		size_t dlen = (size_t) (slash - path);
+		char *dir = malloc(dlen + 1);
+		if (dir) {
+			memcpy(dir, path, dlen);
+			dir[dlen] = '\0';
+			g_wk.g_mkdir_with_parents(dir, 0755);
+			free(dir);
+		}
+	}
+	lx_export_req_t *req = calloc(1, sizeof *req);
+	if (!req)
+		return false;
+	req->wv = wv;
+	req->req_id = req_id;
+	req->path = egfx_strdup_safe(path);
+	g_wk.wk_view_get_snapshot(wv->webview,
+	                          full_page ? EGFX_WK_SNAPSHOT_FULL : EGFX_WK_SNAPSHOT_VISIBLE,
+	                          0, NULL, on_lx_snapshot_done, req);
+	return true;
+}
+
+bool
+egfx_wv_open_devtools (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	if (g_wk.wk_view_get_settings && g_wk.wk_settings_set_dev_extras) {
+		void *st = g_wk.wk_view_get_settings(wv->webview);
+		if (st)
+			g_wk.wk_settings_set_dev_extras(st, 1);
+	}
+	if (g_wk.wk_view_get_inspector && g_wk.wk_inspector_show) {
+		void *insp = g_wk.wk_view_get_inspector(wv->webview);
+		if (insp) {
+			g_wk.wk_inspector_show(insp);
+			return true;
+		}
+	}
+	return false;
+}

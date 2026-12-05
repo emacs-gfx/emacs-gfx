@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Unified monorepo layout and acceptance discovery for Emacs GFX.
+
+Supports layered directories:
+  - packages/<pkg>  (core graphics engine and libraries)
+  - apps/<pkg>      (native-host applications)
+  - games/<pkg>     (native-accelerated games)
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path, PurePosixPath
+import re
+
+ERT_DEFTEST_RE = re.compile(r'^\(ert-deftest\s+([^\s()]+)', re.M)
+ERT_NAME_RE = re.compile(r'[a-zA-Z][a-zA-Z0-9-]+')
+
+LAYERED_CONTAINERS = ("packages", "apps", "games")
+
+
+def load_workspace(root: Path) -> dict:
+    """Return parsed workspace.json under ROOT, or {} if absent/invalid."""
+    ws = Path(root) / "workspace.json"
+    if not ws.is_file():
+        return {}
+    try:
+        data = json.loads(ws.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def package_containers(root: Path) -> list[Path]:
+    """Return existing package container directories under ROOT."""
+    root = Path(root)
+    return [root / rel for rel in LAYERED_CONTAINERS if (root / rel).is_dir()]
+
+
+def package_dirs(root: Path) -> dict[str, Path]:
+    """Return {package_name: absolute_dir} across all containers under ROOT."""
+    root = Path(root).resolve()
+    found: dict[str, Path] = {}
+    ws = load_workspace(root)
+    registered = ws.get("packages")
+    if isinstance(registered, dict):
+        for name, meta in registered.items():
+            if isinstance(meta, dict) and isinstance(meta.get("path"), str):
+                candidate = root / meta["path"]
+                if candidate.is_dir():
+                    found[name] = candidate
+    for container in package_containers(root):
+        for entry in sorted(container.iterdir()):
+            if entry.is_dir() and not entry.name.startswith("."):
+                found.setdefault(entry.name, entry)
+    return dict(sorted(found.items()))
+
+
+def package_path(root: Path, name: str) -> Path:
+    """Return the directory of package NAME under ROOT (even if missing on disk)."""
+    root = Path(root).resolve()
+    ws = load_workspace(root)
+    registered = ws.get("packages")
+    if isinstance(registered, dict):
+        meta = registered.get(name)
+        if isinstance(meta, dict) and isinstance(meta.get("path"), str):
+            return root / meta["path"]
+    for container in package_containers(root):
+        candidate = container / name
+        if candidate.is_dir():
+            return candidate
+    return root / "packages" / name
+
+
+def package_relpath(root: Path, name: str) -> str | None:
+    """Return POSIX path of package NAME relative to ROOT, or None if absent."""
+    root = Path(root).resolve()
+    path = package_path(root, name)
+    if path.is_dir():
+        try:
+            return path.resolve().relative_to(root).as_posix()
+        except ValueError:
+            return None
+    return None
+
+
+def container_root(pkg_root: Path) -> Path | None:
+    """Return the owning monorepo root when PKG_ROOT lives inside a container."""
+    pkg = Path(pkg_root).resolve()
+    if (pkg.parent.name in LAYERED_CONTAINERS
+            and (pkg.parent.parent / "workspace.json").is_file()):
+        return pkg.parent.parent
+    return None
+
+
+def discover_acceptance_tests(pkg_root: Path) -> tuple[list[str], list[str]]:
+    """Scan tests/**/*.el (excluding fixtures/) for `(ert-deftest ...)` declarations."""
+    pkg_root = Path(pkg_root)
+    tests_dir = pkg_root / "tests"
+    if not tests_dir.is_dir():
+        return [], []
+    files: list[str] = []
+    names: list[str] = []
+    for source in sorted(tests_dir.rglob("*.el")):
+        if "fixtures" in source.relative_to(tests_dir).parts:
+            continue
+        found = ERT_DEFTEST_RE.findall(source.read_text(encoding="utf-8"))
+        if found:
+            files.append(source.relative_to(pkg_root).as_posix())
+            names.extend(found)
+    return files, names
+
+
+def load_acceptance_manifest(pkg_root: Path) -> tuple[dict, list[str], list[str]]:
+    """Load tests/acceptance.json under PKG_ROOT and return (manifest, files, names)."""
+    pkg_root = Path(pkg_root)
+    manifest_path = pkg_root / "tests/acceptance.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing acceptance manifest: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("Acceptance manifest must be a JSON object")
+    support = manifest.get("support", [])
+    if not isinstance(support, list) or not all(isinstance(s, str) for s in support):
+        raise ValueError("Acceptance support must be a list of file paths")
+    for rel in support:
+        if not (pkg_root / rel).is_file():
+            raise ValueError(f"Missing acceptance support file: {rel}")
+    disc_files, names = discover_acceptance_tests(pkg_root)
+    if not names:
+        raise ValueError("Acceptance discovery found no ert-deftest scenarios under tests/")
+    if len(set(names)) != len(names):
+        raise ValueError("Discovered ERT test names must be unique")
+    for name in names:
+        if not ERT_NAME_RE.fullmatch(name):
+            raise ValueError(f"Invalid ERT test name: {name!r}")
+    files = list(dict.fromkeys(support + disc_files))
+    return manifest, files, names
+
+
+def all_package_relpaths(root: Path) -> list[str]:
+    root = Path(root).resolve()
+    return [p.resolve().relative_to(root).as_posix() for p in package_dirs(root).values()]
+
+
+def main() -> int:
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list-paths")
+    p_path = sub.add_parser("path")
+    p_path.add_argument("name")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    if args.cmd == "list-paths":
+        for rel in all_package_relpaths(root):
+            print(rel)
+    elif args.cmd == "path":
+        rel = package_relpath(root, args.name)
+        if not rel:
+            raise SystemExit(f"workspace_layout: unknown package {args.name}")
+        print(rel)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,716 @@
+;;; egfx-browser-integrations.el --- browse-url, bookmark.el, Org & Edit-with-Emacs -*- lexical-binding: t; -*-
+
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Commentary:
+;; Deep Emacs ecosystem integration for `egfx-browser':
+;;   - `browse-url' handler with ordered regexp domain routing (open in
+;;     `egfx-browser', background tab, private tab, named profile, or external
+;;     system browser with recursion protection)
+;;   - `bookmark.el' protocol (`bookmark-make-record-function' &
+;;     `egfx-browser-bookmark-jump') so `C-x r m' / `C-x r b' jumps cleanly
+;;     across source files and web pages
+;;   - `org-mode' integration (`org-link-set-parameters' for `org-store-link'
+;;     plus `egfx-browser:' links, and one-key Org / Markdown clipping of the
+;;     active selection or extracted article)
+;;   - Edit with Emacs (`egfx-browser-edit-field' & `egfx-browser-edit-mode'):
+;;     pull any `<textarea>', text `<input>', or `contenteditable' into a native
+;;     Emacs editing buffer and push changes back with framework-compatible
+;;     `input' / `change' events (`C-c C-c' commit, `C-c C-s' sync, `C-c C-k'
+;;     abort)
+
+;;; Code:
+
+(require 'bookmark)
+(require 'browse-url)
+(require 'cl-lib)
+(require 'json)
+(require 'subr-x)
+(require 'egfx-browser-backend)
+(require 'egfx-browser-privacy)
+(require 'egfx-browser-enhance)
+
+(defvar egfx-browser-external-browser-function)
+(defvar egfx-browser--url)
+(defvar egfx-browser--title)
+(defvar egfx-browser--canvas)
+(defvar egfx-browser--private)
+(defvar egfx-browser--profile-name)
+
+(defvar org-stored-links)
+
+(declare-function org-link-set-parameters "ol" (type &rest parameters))
+(declare-function org-link-store-props "ol" (&rest plist))
+(declare-function org-mode "org" ())
+
+(declare-function egfx-browser--ensure-buffer "egfx-browser-app" ())
+(declare-function egfx-browser--all-buffers "egfx-browser-app" ())
+(declare-function egfx-browser-available-p "egfx-browser-app" (&optional frame))
+(declare-function egfx-browser-eval-js "egfx-browser-app" (script &optional callback))
+(declare-function egfx-browser-focus-emacs "egfx-browser-app" ())
+(declare-function egfx-browser--enter-input-focus "egfx-browser-app" ())
+(declare-function egfx-browser-open "egfx-browser-app" (&optional url-or-query other-window))
+(declare-function egfx-browser--open-with-options "egfx-browser-app"
+                  (url-or-query &rest opts))
+
+;; ---------------------------------------------------------------------------
+;; Customization Variables
+;; ---------------------------------------------------------------------------
+
+(defcustom egfx-browser-browse-url-rules nil
+  "Ordered alist of `(REGEXP . ACTION)' URL routing rules for `browse-url'.
+Each REGEXP is matched against the target URL string.  ACTION may be:
+  `egfx-browser'  Open in a foreground `egfx-browser' buffer
+  `background'    Open in a lazy background `egfx-browser' buffer
+  `private'       Open in an ephemeral private `egfx-browser' buffer
+  `external'      Delegate to `egfx-browser-browse-url-fallback'
+  (:profile NAME) Open inside named `egfx-browser' profile NAME
+  FUNCTION        Custom opener called with `(URL NEW-WINDOW)'"
+  :type '(alist :key-type regexp
+                :value-type (choice (const :tag "egfx-browser" egfx-browser)
+                                    (const :tag "Background tab" background)
+                                    (const :tag "Private tab" private)
+                                    (const :tag "External browser" external)
+                                    (sexp :tag "Profile plist (:profile NAME)")
+                                    (function :tag "Custom handler")))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-browse-url-default-action 'egfx-browser
+  "Default routing action when no rule in `egfx-browser-browse-url-rules' matches."
+  :type '(choice (const :tag "egfx-browser" egfx-browser)
+                 (const :tag "Background tab" background)
+                 (const :tag "Private tab" private)
+                 (const :tag "External browser" external))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-browse-url-fallback nil
+  "External browser function used when routing a URL to `external'.
+When nil, uses `egfx-browser-external-browser-function' if set, otherwise
+`browse-url-default-browser'."
+  :type '(choice (const :tag "Default external browser" nil) function)
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-clip-org-file nil
+  "Optional Org file path where `egfx-browser-clip-org' appends clipped notes.
+When nil, clipped Org content opens in a `*Browser Clip*' buffer and is copied
+to the kill ring."
+  :type '(choice (const :tag "Open in buffer & kill ring" nil)
+                 (file :tag "Append to Org file"))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-edit-default-mode #'text-mode
+  "Major mode used in `egfx-browser-edit-field' editing buffers.
+May be a mode function symbol (such as `text-mode' or `markdown-mode') or an
+alist of `(URL-REGEXP . MODE-FUNCTION)' rules."
+  :type '(choice (function :tag "Major mode function")
+                 (alist :key-type regexp :value-type function))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-edit-focus-web-on-commit t
+  "When non-nil, hand focus back to the edited web field on `C-c C-c'."
+  :type 'boolean
+  :group 'egfx-browser)
+
+;; ---------------------------------------------------------------------------
+;; 1. `browse-url' Native Handler & Domain Routing
+;; ---------------------------------------------------------------------------
+
+(defvar egfx-browser--saved-browse-url-function nil
+  "Previous `browse-url-browser-function' saved before installing.")
+
+(defun egfx-browser--external-open-url (url &rest args)
+  "Open URL in the external OS browser without recursing into `egfx-browser'."
+  (let* ((cand (or egfx-browser-browse-url-fallback
+                   (and (boundp 'egfx-browser-external-browser-function)
+                        egfx-browser-external-browser-function)))
+         (fn (cond
+              ((and (functionp cand) (not (eq cand #'egfx-browser-browse-url)))
+               cand)
+              ((and (functionp browse-url-browser-function)
+                    (not (eq browse-url-browser-function #'egfx-browser-browse-url)))
+               browse-url-browser-function)
+              (t #'browse-url-default-browser))))
+    (apply fn url args)))
+
+(defun egfx-browser--browse-url-decide (url)
+  "Resolve routing action for URL using `egfx-browser-browse-url-rules'."
+  (let ((matched
+         (cl-loop for (re . act) in egfx-browser-browse-url-rules
+                  when (and (stringp re) (string-match-p re (or url "")))
+                  return act)))
+    (or matched egfx-browser-browse-url-default-action 'egfx-browser)))
+
+(defun egfx-browser-browse-url (url &optional new-window)
+  "Open URL according to `egfx-browser-browse-url-rules'.
+Suitable for `browse-url-browser-function'.  NEW-WINDOW opens in another
+window when routing to `egfx-browser'.  Automatically falls back to the
+external OS browser when native `egfx-browser' hosting is unavailable (outside
+`mock' backend tests)."
+  (interactive (browse-url-interactive-arg "URL: "))
+  (let* ((action (egfx-browser--browse-url-decide url))
+         (can-embed (or (eq egfx-default-backend 'mock)
+                        (egfx-browser-available-p))))
+    (cond
+     ((functionp action)
+      (funcall action url new-window))
+     ((or (eq action 'external) (not can-embed))
+      (egfx-browser--external-open-url url new-window))
+     ((eq action 'background)
+      (egfx-browser--open-with-options url :background t))
+     ((eq action 'private)
+      (egfx-browser--open-with-options url :other-window new-window :private t))
+     ((and (consp action) (eq (car action) :profile) (stringp (cadr action)))
+      (egfx-browser-open-in-profile (cadr action) url))
+     ((and (consp action) (equal (car action) "profile") (stringp (cdr action)))
+      (egfx-browser-open-in-profile (cdr action) url))
+     (t
+      (egfx-browser--open-with-options url :other-window new-window)))))
+
+(defun egfx-browser-browse-url-install (&optional disable)
+  "Set `browse-url-browser-function' to `egfx-browser-browse-url'.
+With prefix arg DISABLE, restore the previously configured browser function."
+  (interactive "P")
+  (if disable
+      (progn
+        (setq browse-url-browser-function
+              (or egfx-browser--saved-browse-url-function
+                  #'browse-url-default-browser))
+        (setq egfx-browser--saved-browse-url-function nil)
+        (when (called-interactively-p 'any)
+          (message "Restored browse-url-browser-function to %S"
+                   browse-url-browser-function)))
+    (unless (eq browse-url-browser-function #'egfx-browser-browse-url)
+      (setq egfx-browser--saved-browse-url-function browse-url-browser-function))
+    (setq browse-url-browser-function #'egfx-browser-browse-url)
+    (when (called-interactively-p 'any)
+      (message "Installed egfx-browser-browse-url as browse-url-browser-function")))
+  browse-url-browser-function)
+
+;; ---------------------------------------------------------------------------
+;; 2. `bookmark.el' Protocol Integration (`C-x r m' / `C-x r b')
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--bookmark-make-record ()
+  "Build an Emacs `bookmark.el' record for the current `egfx-browser' buffer."
+  (egfx-browser--ensure-buffer)
+  (let* ((url (or egfx-browser--url ""))
+         (title (string-trim (or egfx-browser--title "")))
+         (name (if (string-empty-p title) url title))
+         (prof (or egfx-browser--profile-name "default")))
+    `(,name
+      (location . ,url)
+      (url . ,url)
+      (profile . ,prof)
+      (handler . egfx-browser-bookmark-jump))))
+
+(defun egfx-browser-bookmark-jump (bookmark)
+  "Jump to an `egfx-browser' BOOKMARK created via `bookmark-set' (`C-x r m').
+Reuses an already-open buffer for the same URL and profile when present;
+otherwise creates a lazy buffer for `bookmark--jump-via' to display and mount."
+  (let* ((url (or (bookmark-prop-get bookmark 'location)
+                  (bookmark-prop-get bookmark 'url)))
+         (prof (or (bookmark-prop-get bookmark 'profile) "default")))
+    (unless (and (stringp url) (not (string-empty-p url)))
+      (user-error "Bookmark has no URL"))
+    (let ((existing
+           (cl-find-if
+            (lambda (b)
+              (and (buffer-live-p b)
+                   (with-current-buffer b
+                     (and (derived-mode-p 'egfx-browser-mode)
+                          (not egfx-browser--private)
+                          (equal egfx-browser--url url)
+                          (equal (or egfx-browser--profile-name "default") prof)))))
+            (egfx-browser--all-buffers))))
+      (if existing
+          (set-buffer existing)
+        ;; Create lazily so `bookmark--jump-via''s display-function displays it
+        ;; in the target window (supporting both `C-x r b' and `C-x 4 r b')
+        ;; before `window-buffer-change-functions' mounts the native WebView.
+        (let ((buf (egfx-browser--open-with-options url
+                                                    :background t
+                                                    :profile-name prof)))
+          (set-buffer buf)))
+      (current-buffer))))
+
+;; ---------------------------------------------------------------------------
+;; 3. `org-mode' Link Storage & Org / Markdown Clipping
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--org-follow (path &optional _arg)
+  "Open an `egfx-browser:' Org link pointing to PATH."
+  (egfx-browser-open path))
+
+(defun egfx-browser--org-store-link (&optional _interactive?)
+  "Store an Org link for the current `egfx-browser-mode' buffer."
+  (when (derived-mode-p 'egfx-browser-mode)
+    (let* ((url (or egfx-browser--url ""))
+           (title (string-trim (or egfx-browser--title "")))
+           (desc (if (string-empty-p title) url title))
+           (scheme (if (string-match "\\`\\([a-zA-Z][a-zA-Z0-9+.-]*\\):" url)
+                       (downcase (match-string 1 url))
+                     "https")))
+      (when (not (string-empty-p url))
+        (org-link-store-props
+         :type scheme
+         :link url
+         :description desc)
+        t))))
+
+(defun egfx-browser--register-org-links ()
+  "Register `egfx-browser' link parameters with Org (`ol.el')."
+  (when (fboundp 'org-link-set-parameters)
+    (org-link-set-parameters
+     "egfx-browser"
+     :follow #'egfx-browser--org-follow
+     :store #'egfx-browser--org-store-link)))
+
+(with-eval-after-load 'ol
+  (egfx-browser--register-org-links))
+(when (featurep 'ol)
+  (egfx-browser--register-org-links))
+
+(defun egfx-browser-org-store-link ()
+  "Store an Org link (`[[URL][TITLE]]') for the current page.
+Pushes the link to `org-stored-links' (when Org is loaded) and copies it to
+the kill ring.  If text is selected on the web page, appends a quote block."
+  (interactive)
+  (egfx-browser--ensure-buffer)
+  (let* ((buf (current-buffer))
+         (url (or egfx-browser--url ""))
+         (title (let ((tl (string-trim (or egfx-browser--title ""))))
+                  (if (string-empty-p tl) url tl)))
+         (org-link (format "[[%s][%s]]" url title)))
+    (when (string-empty-p url)
+      (user-error "No URL in current browser buffer"))
+    (when (boundp 'org-stored-links)
+      (push (list url title) org-stored-links))
+    (if (and egfx-browser--canvas
+             (not (eq (plist-get (and (egfx-live-p egfx-browser--canvas)
+                                      (egfx-canvas-info egfx-browser--canvas))
+                                 :backend)
+                      'mock)))
+        (egfx-browser-eval-js
+         "(window.getSelection?window.getSelection().toString().trim():'')"
+         (lambda (ok sel)
+           (let ((out (if (and ok (stringp sel) (not (string-empty-p sel)))
+                          (format "%s\n#+begin_quote\n%s\n#+end_quote\n" org-link sel)
+                        org-link)))
+             (kill-new out)
+             (when (buffer-live-p buf)
+               (message "Stored Org link%s: %s"
+                        (if (and ok (stringp sel) (not (string-empty-p sel)))
+                            " + selection" "")
+                        org-link)))))
+      (kill-new org-link)
+      (when (called-interactively-p 'any)
+        (message "Stored Org link: %s" org-link)))
+    org-link))
+
+(defun egfx-browser--clip-format-org (data &optional selection)
+  "Format extracted article DATA plist (or SELECTION) as Org syntax."
+  (let* ((title (let ((tl (string-trim (or (plist-get data :title) ""))))
+                  (if (string-empty-p tl) "Untitled" tl)))
+         (url (or (plist-get data :url) ""))
+         (byline (string-trim (or (plist-get data :byline) "")))
+         (blocks (plist-get data :blocks))
+         (ts (format-time-string "[%Y-%m-%d %a %H:%M]"))
+         (lines (list
+                 (if (string-empty-p url)
+                     (format "* %s" title)
+                   (format "* [[%s][%s]]" url title))
+                 ":PROPERTIES:"
+                 (format ":SOURCE: %s" url)
+                 (format ":CLIPPED: %s" ts))))
+    (unless (string-empty-p byline)
+      (setq lines (append lines (list (format ":AUTHOR: %s" byline)))))
+    (setq lines (append lines (list ":END:" "")))
+    (if (and (stringp selection) (not (string-empty-p (string-trim selection))))
+        (setq lines (append lines
+                            (list "#+begin_quote"
+                                  (string-trim selection)
+                                  "#+end_quote")))
+      (dolist (blk blocks)
+        (let ((tag (or (plist-get blk :tag) "p"))
+              (txt (string-trim (or (plist-get blk :text) "")))
+              (links (plist-get blk :links)))
+          (unless (string-empty-p txt)
+            (pcase tag
+              ("h1" (setq lines (append lines (list (concat "** " txt) ""))))
+              ("h2" (setq lines (append lines (list (concat "** " txt) ""))))
+              ("h3" (setq lines (append lines (list (concat "*** " txt) ""))))
+              ("h4" (setq lines (append lines (list (concat "**** " txt) ""))))
+              ("li" (setq lines (append lines (list (concat "- " txt)))))
+              ("blockquote"
+               (setq lines (append lines (list "#+begin_quote" txt "#+end_quote" ""))))
+              ("pre"
+               (setq lines (append lines (list "#+begin_src" txt "#+end_src" ""))))
+              (_
+               (let ((body txt))
+                 (dolist (lk links)
+                   (let ((lt (plist-get lk :text))
+                         (lu (plist-get lk :href)))
+                     (when (and (stringp lt) (not (string-empty-p lt))
+                                (stringp lu) (string-prefix-p "http" lu))
+                       (setq body (replace-regexp-in-string
+                                   (regexp-quote lt)
+                                   (format "[[%s][%s]]" lu lt)
+                                   body t t)))))
+                 (setq lines (append lines (list body ""))))))))))
+    (concat (string-trim-right (mapconcat #'identity lines "\n")) "\n")))
+
+(defun egfx-browser--clip-format-markdown (data &optional selection)
+  "Format extracted article DATA plist (or SELECTION) as Markdown syntax."
+  (let* ((title (let ((tl (string-trim (or (plist-get data :title) ""))))
+                  (if (string-empty-p tl) "Untitled" tl)))
+         (url (or (plist-get data :url) ""))
+         (byline (string-trim (or (plist-get data :byline) "")))
+         (blocks (plist-get data :blocks))
+         (ts (format-time-string "%Y-%m-%d %H:%M"))
+         (lines (list (format "# %s" title) "")))
+    (unless (string-empty-p url)
+      (setq lines (append lines (list (format "- Source: <%s>" url)))))
+    (unless (string-empty-p byline)
+      (setq lines (append lines (list (format "- Author: %s" byline)))))
+    (setq lines (append lines (list (format "- Clipped: %s" ts) "")))
+    (if (and (stringp selection) (not (string-empty-p (string-trim selection))))
+        (setq lines
+              (append lines
+                      (mapcar (lambda (ln) (concat "> " ln))
+                              (split-string (string-trim selection) "\n"))))
+      (dolist (blk blocks)
+        (let ((tag (or (plist-get blk :tag) "p"))
+              (txt (string-trim (or (plist-get blk :text) "")))
+              (links (plist-get blk :links)))
+          (unless (string-empty-p txt)
+            (pcase tag
+              ("h1" (setq lines (append lines (list (concat "## " txt) ""))))
+              ("h2" (setq lines (append lines (list (concat "## " txt) ""))))
+              ("h3" (setq lines (append lines (list (concat "### " txt) ""))))
+              ("h4" (setq lines (append lines (list (concat "#### " txt) ""))))
+              ("li" (setq lines (append lines (list (concat "- " txt)))))
+              ("blockquote"
+               (setq lines (append lines
+                                   (mapcar (lambda (ln) (concat "> " ln))
+                                           (split-string txt "\n"))
+                                   (list ""))))
+              ("pre"
+               (setq lines (append lines (list "```" txt "```" ""))))
+              (_
+               (let ((body txt))
+                 (dolist (lk links)
+                   (let ((lt (plist-get lk :text))
+                         (lu (plist-get lk :href)))
+                     (when (and (stringp lt) (not (string-empty-p lt))
+                                (stringp lu) (string-prefix-p "http" lu))
+                       (setq body (replace-regexp-in-string
+                                   (regexp-quote lt)
+                                   (format "[%s](%s)" lt lu)
+                                   body t t)))))
+                 (setq lines (append lines (list body ""))))))))))
+    (concat (string-trim-right (mapconcat #'identity lines "\n")) "\n")))
+
+(defun egfx-browser--clip-capture (format full-page)
+  "Extract selection or readable article and output in FORMAT.
+FORMAT is `org' or `markdown'; FULL-PAGE ignores active selection."
+  (egfx-browser--ensure-buffer)
+  (let ((buf (current-buffer))
+        (fallback-data (list :title (or egfx-browser--title egfx-browser--url "Untitled")
+                             :url (or egfx-browser--url "")
+                             :byline ""
+                             :blocks nil))
+        (js (concat
+             "(function(fullPage){"
+             "var sel=(!fullPage&&window.getSelection)?window.getSelection().toString().trim():'';"
+             "var raw=" (egfx-browser--reader-extract-script nil '(:bg "#000" :fg "#fff" :muted "#888" :accent "#09f" :border "#333"))
+             "var parsed={};try{parsed=JSON.parse(raw);}catch(e){}"
+             "parsed.selection=sel;"
+             "return JSON.stringify(parsed);"
+             "})(" (if full-page "true" "false") ");")))
+    (egfx-browser-eval-js
+     js
+     (lambda (ok val)
+       (when (buffer-live-p buf)
+         (let* ((data (or (and ok (stringp val) (not (string-empty-p val))
+                               (ignore-errors
+                                 (json-parse-string val
+                                                    :object-type 'plist
+                                                    :array-type 'list)))
+                          fallback-data))
+                (sel (and (not full-page) (plist-get data :selection)))
+                (rendered (if (eq format 'org)
+                              (egfx-browser--clip-format-org data sel)
+                            (egfx-browser--clip-format-markdown data sel)))
+                (title (or (plist-get data :title) "Page"))
+                (ext (if (eq format 'org) "org" "md")))
+           (kill-new rendered)
+           (if (and (eq format 'org)
+                    (stringp egfx-browser-clip-org-file)
+                    (not (string-empty-p egfx-browser-clip-org-file)))
+               (let ((dest (expand-file-name egfx-browser-clip-org-file)))
+                 (make-directory (file-name-directory dest) t)
+                 (with-temp-buffer
+                   (insert "\n" rendered)
+                   (write-region (point-min) (point-max) dest t 'silent))
+                 (message "Clipped Org note to %s (and kill ring)" dest))
+             (let ((cbuf (get-buffer-create (format "*Browser Clip: %s.%s*" title ext))))
+               (with-current-buffer cbuf
+                 (erase-buffer)
+                 (insert rendered)
+                 (goto-char (point-min))
+                 (cond
+                  ((and (eq format 'org) (fboundp 'org-mode)) (org-mode))
+                  ((and (eq format 'markdown) (fboundp 'markdown-mode)) (markdown-mode))
+                  (t (text-mode))))
+               (display-buffer cbuf)
+               (message "Clipped %s (%d chars, copied to kill ring)"
+                        (if (eq format 'org) "Org" "Markdown")
+                        (length rendered))))))))))
+
+(defun egfx-browser-clip-org (&optional full-page)
+  "Clip the current web selection (or extracted article) as Org syntax.
+Copies the result to the kill ring and opens `*Browser Clip: <Title>.org*' (or
+appends to `egfx-browser-clip-org-file' when set).  With prefix arg FULL-PAGE,
+ignores active selection and clips the entire extracted article."
+  (interactive "P")
+  (egfx-browser--clip-capture 'org full-page))
+
+(defun egfx-browser-clip-markdown (&optional full-page)
+  "Clip the current web selection (or extracted article) as Markdown.
+Copies the result to the kill ring and opens `*Browser Clip: <Title>.md*'.
+With prefix arg FULL-PAGE, clips the entire extracted article."
+  (interactive "P")
+  (egfx-browser--clip-capture 'markdown full-page))
+
+;; ---------------------------------------------------------------------------
+;; 4. Edit with Emacs (`egfx-browser-edit-field' & `egfx-browser-edit-mode')
+;; ---------------------------------------------------------------------------
+
+(defvar-local egfx-browser-edit--target-buffer nil
+  "Source `egfx-browser-mode' buffer owning the edited DOM field.")
+
+(defvar-local egfx-browser-edit--field-id nil
+  "Unique token locating the DOM element in `window.__egfxEditTargets'.")
+
+(defvar-local egfx-browser-edit--field-label nil
+  "Human-readable label describing the edited web field.")
+
+(defvar egfx-browser-edit-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c C-c") #'egfx-browser-edit-commit)
+    (define-key map (kbd "C-c C-s") #'egfx-browser-edit-sync)
+    (define-key map (kbd "C-c C-k") #'egfx-browser-edit-abort)
+    map)
+  "Keymap active in `egfx-browser-edit-mode' buffers.")
+
+(define-minor-mode egfx-browser-edit-mode
+  "Minor mode for editing a web page input field inside an Emacs buffer.
+Press `C-c C-c' to write changes back and close, `C-c C-s' to push changes
+live without closing, or `C-c C-k' to abort without modifying the web page."
+  :lighter " WebEdit"
+  :keymap egfx-browser-edit-mode-map
+  (if egfx-browser-edit-mode
+      (setq-local header-line-format
+                  (format " Edit with Emacs (%s)  ·  C-c C-c commit  ·  C-c C-s sync  ·  C-c C-k cancel"
+                          (string-replace "%" "%%"
+                                          (or egfx-browser-edit--field-label "field"))))
+    (kill-local-variable 'header-line-format)))
+
+(defun egfx-browser--edit-resolve-mode (url)
+  "Choose major mode function for editing a field on URL."
+  (cond
+   ((functionp egfx-browser-edit-default-mode)
+    egfx-browser-edit-default-mode)
+   ((listp egfx-browser-edit-default-mode)
+    (or (cl-loop for (re . fn) in egfx-browser-edit-default-mode
+                 when (and (stringp re) (functionp fn) (string-match-p re (or url "")))
+                 return fn)
+        #'text-mode))
+   (t #'text-mode)))
+
+(defun egfx-browser--edit-push-script (field-id text focus-p cleanup-p)
+  "Build framework-compatible JS to write TEXT into tracked FIELD-ID."
+  (format
+   "(function(id,val,doFocus,doClean){
+var map=window.__egfxEditTargets||{};
+var el=map[id];
+if(!el||!document.contains(el))return JSON.stringify({ok:false,reason:'missing'});
+if(el.isContentEditable){
+  el.innerText=val;
+  el.dispatchEvent(new Event('input',{bubbles:true}));
+}else{
+  var proto=(el.tagName==='TEXTAREA')
+    ?window.HTMLTextAreaElement.prototype
+    :window.HTMLInputElement.prototype;
+  var desc=proto&&Object.getOwnPropertyDescriptor(proto,'value');
+  if(desc&&desc.set)desc.set.call(el,val);
+  else el.value=val;
+  el.dispatchEvent(new Event('input',{bubbles:true}));
+  el.dispatchEvent(new Event('change',{bubbles:true}));
+}
+if(doFocus){
+  try{el.scrollIntoView({block:'center',inline:'nearest'});}catch(e){}
+  try{el.focus();}catch(e){}
+  try{if(typeof el.setSelectionRange==='function'&&el.value)el.setSelectionRange(el.value.length,el.value.length);}catch(e){}
+}
+if(doClean)delete map[id];
+return JSON.stringify({ok:true,len:val.length});
+})(%s,%s,%s,%s);"
+   (json-encode field-id)
+   (json-encode text)
+   (if focus-p "true" "false")
+   (if cleanup-p "true" "false")))
+
+(defun egfx-browser--edit-open-buffer (target-buf data)
+  "Open an Emacs editing buffer for DOM field DATA from TARGET-BUF."
+  (let* ((fid (plist-get data :editId))
+         (val (or (plist-get data :value) ""))
+         (label (or (plist-get data :label) "field"))
+         (url (or (plist-get data :url) ""))
+         (mode-fn (egfx-browser--edit-resolve-mode url))
+         (ebuf (generate-new-buffer (format "*Browser Edit: %s*" label))))
+    (with-current-buffer ebuf
+      (insert val)
+      (goto-char (point-max))
+      (when (functionp mode-fn)
+        (funcall mode-fn))
+      (setq egfx-browser-edit--target-buffer target-buf
+            egfx-browser-edit--field-id fid
+            egfx-browser-edit--field-label label)
+      (egfx-browser-edit-mode 1))
+    (pop-to-buffer ebuf)
+    (message "Editing web field \"%s\" (C-c C-c commit, C-c C-s sync, C-c C-k cancel)"
+             label)
+    ebuf))
+
+(defun egfx-browser-edit-field ()
+  "Pull the active (or primary) web page text field into an Emacs buffer.
+Edit with normal Emacs commands, then press `C-c C-c' to commit back to the
+web page, `C-c C-s' to sync live, or `C-c C-k' to cancel."
+  (interactive)
+  (egfx-browser--ensure-buffer)
+  (egfx-browser-focus-emacs)
+  (let ((buf (current-buffer)))
+    (egfx-browser-eval-js
+     "(function(){
+function isEditable(el){
+  if(!el||el.nodeType!==1||el.disabled||el.readOnly)return false;
+  if(el.tagName==='TEXTAREA'||el.isContentEditable)return true;
+  if(el.tagName==='INPUT'){
+    var ty=(el.type||'text').toLowerCase();
+    return ty!=='hidden'&&ty!=='button'&&ty!=='submit'&&ty!=='reset'
+      &&ty!=='checkbox'&&ty!=='radio'&&ty!=='range'&&ty!=='file'
+      &&ty!=='image'&&ty!=='color';
+  }
+  return false;
+}
+var pick=isEditable(document.activeElement)?document.activeElement
+  :(isEditable(window.__egfxLastEditable)&&document.contains(window.__egfxLastEditable)
+    ?window.__egfxLastEditable:null);
+if(!pick){
+  var raw=document.querySelectorAll('textarea,[contenteditable=\"true\"],[contenteditable=\"\"],input:not([type=\"hidden\"])');
+  var bestScore=-1e9;
+  for(var i=0;i<raw.length;i++){
+    var el=raw[i];
+    if(!isEditable(el))continue;
+    var cs=window.getComputedStyle(el);
+    if(!cs||cs.display==='none'||cs.visibility==='hidden')continue;
+    var r=el.getBoundingClientRect();
+    if(r.width<16||r.height<12)continue;
+    var sc=(el.tagName==='TEXTAREA'||el.isContentEditable?1000:200)+Math.min(500,r.width*r.height/500);
+    if(sc>bestScore){bestScore=sc;pick=el;}
+  }
+}
+if(!pick)return JSON.stringify({found:false});
+window.__egfxEditTargets=window.__egfxEditTargets||{};
+var id='edit_'+Date.now()+'_'+Math.floor(Math.random()*1e6);
+window.__egfxEditTargets[id]=pick;
+var val=pick.isContentEditable?(pick.innerText||''):(pick.value||'');
+var lbl=(pick.getAttribute('aria-label')||pick.placeholder||pick.name||pick.id||pick.tagName.toLowerCase()).trim().slice(0,40);
+return JSON.stringify({found:true,editId:id,value:val,label:lbl,tag:pick.tagName.toLowerCase(),contentEditable:!!pick.isContentEditable,url:location.href});
+})();"
+     (lambda (ok val)
+       (when (buffer-live-p buf)
+         (let ((res (and ok (stringp val) (not (string-empty-p val))
+                         (ignore-errors (json-parse-string val :object-type 'plist)))))
+           (if (and (listp res) (eq (plist-get res :found) t))
+               (egfx-browser--edit-open-buffer buf res)
+             (message "No editable textarea or input field found on page"))))))))
+
+(defun egfx-browser-edit-sync ()
+  "Push current Emacs edit buffer text to the web field without closing."
+  (interactive)
+  (unless egfx-browser-edit-mode
+    (user-error "Not in an egfx-browser-edit-mode buffer"))
+  (let ((target egfx-browser-edit--target-buffer)
+        (fid egfx-browser-edit--field-id)
+        (text (buffer-substring-no-properties (point-min) (point-max))))
+    (unless (and (bufferp target) (buffer-live-p target))
+      (user-error "Target browser buffer is no longer open"))
+    (with-current-buffer target
+      (egfx-browser-eval-js
+       (egfx-browser--edit-push-script fid text nil nil)
+       (lambda (ok val)
+         (let ((res (and ok (stringp val)
+                         (ignore-errors (json-parse-string val :object-type 'plist)))))
+           (if (and (listp res) (eq (plist-get res :ok) t))
+               (message "Synced %d chars to web page" (length text))
+             (message "Failed to sync text back to web field"))))))))
+
+(defun egfx-browser-edit-commit ()
+  "Write edited text back to the web page, close edit buffer, and return."
+  (interactive)
+  (unless egfx-browser-edit-mode
+    (user-error "Not in an egfx-browser-edit-mode buffer"))
+  (let ((ebuf (current-buffer))
+        (target egfx-browser-edit--target-buffer)
+        (fid egfx-browser-edit--field-id)
+        (text (buffer-substring-no-properties (point-min) (point-max)))
+        (focus-web egfx-browser-edit-focus-web-on-commit))
+    (unless (and (bufferp target) (buffer-live-p target))
+      (user-error "Target browser buffer is no longer open"))
+    (let ((win (selected-window)))
+      (when (and (window-live-p win) (not (one-window-p t)))
+        (delete-window win)))
+    (when (buffer-live-p ebuf)
+      (kill-buffer ebuf))
+    (pop-to-buffer target)
+    (with-current-buffer target
+      ;; Hand OS focus to WebView BEFORE invoking DOM el.focus() so anti-hijack
+      ;; focus guards never bounce focus back to Emacs.
+      (when focus-web
+        (egfx-browser--enter-input-focus))
+      (egfx-browser-eval-js
+       (egfx-browser--edit-push-script fid text focus-web t)
+       (lambda (ok val)
+         (let ((res (and ok (stringp val)
+                         (ignore-errors (json-parse-string val :object-type 'plist)))))
+           (if (and (listp res) (eq (plist-get res :ok) t))
+               (message "Updated web field (%d chars)" (length text))
+             (message "Web field no longer exists in page"))))))))
+
+(defun egfx-browser-edit-abort ()
+  "Cancel editing without modifying the web page field and close buffer."
+  (interactive)
+  (unless egfx-browser-edit-mode
+    (user-error "Not in an egfx-browser-edit-mode buffer"))
+  (let ((ebuf (current-buffer))
+        (target egfx-browser-edit--target-buffer)
+        (fid egfx-browser-edit--field-id))
+    (when (and (bufferp target) (buffer-live-p target) (stringp fid))
+      (with-current-buffer target
+        (when egfx-browser--canvas
+          (egfx-browser-eval-js
+           (format "window.__egfxEditTargets&&delete window.__egfxEditTargets[%s];"
+                   (json-encode fid))))))
+    (let ((win (selected-window)))
+      (when (and (window-live-p win) (not (one-window-p t)))
+        (delete-window win)))
+    (when (buffer-live-p ebuf)
+      (kill-buffer ebuf))
+    (when (and (bufferp target) (buffer-live-p target))
+      (pop-to-buffer target))
+    (message "Canceled Edit with Emacs")))
+
+(provide 'egfx-browser-integrations)
+;;; egfx-browser-integrations.el ends here
