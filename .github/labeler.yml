@@ -1,0 +1,22 @@
+"pkg:egfx":
+  - changed-files:
+      - any-glob-to-any-file:
+          - packages/egfx/**
+
+"pkg:egfx-browser":
+  - changed-files:
+      - any-glob-to-any-file:
+          - apps/egfx-browser/**
+
+"native-abi":
+  - changed-files:
+      - any-glob-to-any-file:
+          - packages/egfx/native/include/egfx_abi.h
+          - packages/egfx/native/core/**
+
+"site/docs":
+  - changed-files:
+      - any-glob-to-any-file:
+          - site/**
+          - design/**
+          - README*.md

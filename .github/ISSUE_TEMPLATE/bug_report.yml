@@ -1,0 +1,55 @@
+name: Bug report
+description: Report a bug in egfx, egfx-browser, native GPU backends, ABI v3, or docs
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in **Emacs GFX (EGFX)**!
+        Please select the affected package and GPU backend below so maintainers can triage it quickly.
+  - type: dropdown
+    id: package
+    attributes:
+      label: Affected component
+      options:
+        - "egfx (core canvas / scene / host)"
+        - "egfx-browser (WKWebView / WebView2 / WebKitGTK)"
+        - "egfx_abi.h (C / Rust native provider ABI)"
+        - "site / reference manual (emacs-gfx.github.io)"
+        - "monorepo / build / CI"
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: OS & GPU backend
+      options:
+        - "macOS — Metal (CAMetalLayer)"
+        - "Windows — Direct3D 11 + DirectComposition"
+        - "Linux — Vulkan WSI (Wayland / PGTK)"
+        - "Linux — Vulkan WSI (X11 / GTK3)"
+        - "Fallback / non-GPU (image / Kitty / terminal)"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Emacs version, OS version, architecture, display scale (`emacs-version`, `system-type`, `egfx-capabilities`)
+      placeholder: "Emacs 30.2, macOS 15 arm64 (2x Retina), egfx native-gpu"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the actual behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce / backtrace
+      description: Minimal Elisp snippet, build log, or `(egfx-capabilities)` / `*Backtrace*` output.
+      render: text

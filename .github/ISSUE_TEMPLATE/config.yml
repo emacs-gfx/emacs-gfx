@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: EGFX Reference Manual & Website
+    url: https://emacs-gfx.github.io
+    about: Bilingual documentation for egfx-canvas, egfx-scene, egfx_abi.h, and egfx-browser.
+  - name: GitHub Discussions
+    url: https://github.com/emacs-gfx/emacs-gfx/discussions
+    about: Ask questions, share ideas, or showcase native apps and games built on EGFX.
+  - name: Telegram Community Group
+    url: https://t.me/+4X48uOJC0KBkOWY1
+    about: Chat with maintainers and Emacs GFX / ETAF users.

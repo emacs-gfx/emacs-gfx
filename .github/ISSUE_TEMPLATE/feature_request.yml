@@ -1,0 +1,32 @@
+name: Feature request
+description: Suggest an improvement, new native backend capability, ABI addition, or app feature
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: package
+    attributes:
+      label: Target component
+      options:
+        - "egfx (core 2D canvas / retained scene)"
+        - "egfx (OS container host / occlusion / input)"
+        - "egfx_abi.h (C / Rust native provider ABI)"
+        - "egfx-browser"
+        - "New native app or game integration"
+        - "Reference manual / website"
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow, rendering feature, or native integration are you trying to enable?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior or API
+      description: Describe the Elisp API, C ABI hook, or user interaction you envision.
+    validations:
+      required: true
