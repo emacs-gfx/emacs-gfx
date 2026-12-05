@@ -18,3 +18,12 @@ Trigger: when implementing or debugging C/Rust native providers or games in `~/s
 - **Threading boundaries**: `create`, `resize`, `render`, `grab_rgba`, and `destroy` run on the GPU presentation thread; `call` runs on the Emacs main thread (use `host->run_on_gpu` for GPU mutations and never block); `on_input` runs on the OS window event thread (use atomic or lock-free queues only); `destroy` must join all provider worker threads before freeing state.
 - **Pixel-upload fast path vs container path**: returning `false` from `render` after staging pixels via `host->upload_pixels` reuses `egfx`'s native Metal/D3D11/Vulkan blitter and `egfx-snapshot` with zero platform GPU code; set `render = NULL` (`:backend 'native-container`) when an external renderer (`wgpu`, WebView) owns its own swapchain via `host->get_raw_handle`.
 - **Keyboard normalization and bare `ESC`**: `ev->code` carries platform-native scancodes that must be normalized per OS; bare `ESC` automatically returns OS focus to Emacs across all hosts, so pause or open an Emacs `transient` menu rather than trapping `ESC`.
+
+## Website, Brand Assets, and Org Pages
+
+Trigger: when editing `design/`, `site/`, or organization homepages for `emacs-gfx`.
+
+- **Local build**: run `make site-build` (Astro + Starlight in `site/`, outputs to `site/dist/`).
+- **Incremental Pages deploy**: publish to `emacs-gfx/emacs-gfx.github.io` incrementally (`git clone --depth 1` + `rsync -a --delete --exclude .git site/dist/ <tmp>/`), keeping `site/public/.nojekyll` so `_astro/` assets are served on GitHub Pages.
+- **Brand SVG discipline**: convert wordmark and signature typography in `design/*.svg` to pure SVG `<path>` outlines (never rely on `<text>` web fonts that fall back in GitHub/Forgejo SVG sandboxes); use full-bleed `rx="0"` square SVGs (`*-icon-square.svg`) for GitHub/Forgejo org avatars so all four frame corners fill cleanly without double-rounding gaps.
+- **Org homepages**: GitHub reads `emacs-gfx/.github` (`profile/README.md`, `CONTRIBUTING.md`); Forgejo reads `emacs-gfx/.profile` (`README.md`, logo pointing to Forgejo raw URL).
