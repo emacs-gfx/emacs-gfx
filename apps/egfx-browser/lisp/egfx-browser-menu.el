@@ -18,7 +18,6 @@
 (require 'egfx-browser-app)
 
 (defvar transient-display-buffer-action)
-(defvar transient-minimal-frame-width)
 (defvar transient-mode-line-format)
 (defvar transient--prefix)
 (defvar transient--window)
@@ -88,20 +87,17 @@
             (delete-region (max (point-min) (if (> bol (point-min)) (1- bol) bol))
                            (point))))))))
 
-(defun egfx-browser--menu-measure-buffer (buffer)
-  "Return `(COLS . ROWS)' needed to display BUFFER without wrapping."
+(defun egfx-browser--menu-style-buffer (buffer bg)
+  "Apply borderless, non-wrapping child-frame styling to transient BUFFER."
   (with-current-buffer buffer
-    (let ((rows 0)
-          (cols 0))
-      (save-excursion
-        (goto-char (point-min))
-        (while (not (eobp))
-          (let ((len (- (line-end-position) (line-beginning-position))))
-            (when (> len cols)
-              (setq cols len)))
-          (setq rows (1+ rows))
-          (forward-line 1)))
-      (cons (max 32 (+ cols 2)) (max 4 rows)))))
+    (setq-local transient-mode-line-format nil)
+    (setq-local cursor-type nil)
+    (setq-local cursor-in-non-selected-windows nil)
+    (setq-local mode-line-format nil)
+    (setq-local truncate-lines t)
+    (setq-local header-line-format " ")
+    (setq-local face-remapping-alist
+                `((header-line (:background ,bg :foreground ,bg :box nil :underline nil :overline nil :height 0.55))))))
 
 (defun egfx-browser--menu-center-frame (frame)
   "Center floating menu child FRAME inside its parent and sync `egfx' occlusion."
@@ -115,18 +111,81 @@
                (fw (frame-pixel-width frame))
                (fh (frame-pixel-height frame))
                (x (max 8 (/ (- pw fw) 2)))
-               (y (max 8 (/ (- ph fh) 2))))
-          (set-frame-position frame x y)
+               (y (max 8 (/ (- ph fh) 2)))
+               (cur-pos (frame-position frame)))
+          (unless (and (consp cur-pos) (= (car cur-pos) x) (= (cdr cur-pos) y))
+            (set-frame-position frame x y))
           (when (eq (selected-frame) frame)
             (select-frame parent))
           (egfx-refresh))))))
 
-(defun egfx-browser--menu-on-frame-resize (frame)
-  "Re-center menu child FRAME after `transient' fits its buffer."
+(defun egfx-browser--menu-fit-and-show (frame)
+  "Sanitize, pixel-fit, center, and reveal menu child FRAME in one atomic step.
+All sizing and positioning happen before `make-frame-visible' so the popup
+appears once at its final geometry with zero post-map reflow or jitter."
   (when (and (framep frame)
              (frame-live-p frame)
              (frame-parameter frame 'egfx-browser-menu-frame))
-    (egfx-browser--menu-center-frame frame)))
+    (let* ((parent (frame-parent frame))
+           (win (frame-root-window frame))
+           (buf (and (window-live-p win) (window-buffer win))))
+      (when (and (framep parent) (frame-live-p parent) (buffer-live-p buf))
+        (let* ((bg (or (frame-parameter frame 'background-color)
+                       (face-background 'default parent t)))
+               (pw (frame-pixel-width parent))
+               (ph (frame-pixel-height parent))
+               (max-px-w (max 240 (- pw 24)))
+               (max-px-h (max 120 (- ph 24)))
+               (ch (frame-char-height frame))
+               (frame-resize-pixelwise t))
+          (egfx-browser--menu-sanitize-buffer buf)
+          (egfx-browser--menu-style-buffer buf bg)
+          (let* ((hl-h (or (and (fboundp 'window-header-line-height)
+                                (window-header-line-height win))
+                           0))
+                 (top-pad (if (> hl-h 0) hl-h (max 8 (round (* 0.55 ch)))))
+                 ;; Measure true unwrapped pixel bounds (including `(space :align-to N)').
+                 (txt-sz (window-text-pixel-size win nil nil max-px-w max-px-h nil))
+                 (px-w (min max-px-w
+                            (max 240 (if (consp txt-sz) (+ (car txt-sz) 12) 240))))
+                 (px-h (min max-px-h
+                            (if (and (consp txt-sz) (> (cdr txt-sz) 0))
+                                (+ top-pad (cdr txt-sz) top-pad)
+                              (+ top-pad (* 6 ch) top-pad)))))
+            (unless (and (= (frame-text-width frame) px-w)
+                         (= (frame-text-height frame) px-h))
+              (set-frame-size frame px-w px-h t))
+            (let* ((fw (frame-pixel-width frame))
+                   (fh (frame-pixel-height frame))
+                   (x (max 8 (/ (- pw fw) 2)))
+                   (y (max 8 (/ (- ph fh) 2)))
+                   (cur-pos (frame-position frame)))
+              (unless (and (consp cur-pos) (= (car cur-pos) x) (= (cdr cur-pos) y))
+                (set-frame-position frame x y)))
+            (unless (frame-visible-p frame)
+              (make-frame-visible frame))
+            (when (eq (selected-frame) frame)
+              (select-frame parent))
+            (set-window-parameter win 'window-preserved-size
+                                  (list buf (window-body-width win t)
+                                        (window-body-height win t)))
+            (egfx-refresh)))))))
+
+(defun egfx-browser--menu-fit-window-around (orig-fn window)
+  "Own `transient--fit-window-to-buffer' for our floating child frame.
+Prevents upstream `fit-frame-to-buffer' from clobbering pixel padding and
+causing a visible two-pass resize jump after display."
+  (if (and (window-live-p window)
+           (frame-parameter (window-frame window) 'egfx-browser-menu-frame))
+      (egfx-browser--menu-fit-and-show (window-frame window))
+    (funcall orig-fn window)))
+
+(defun egfx-browser--menu-on-frame-resize (frame)
+  "Re-center menu child frame only when its parent Emacs FRAME resizes."
+  (when (and (framep egfx-browser--menu-frame)
+             (frame-live-p egfx-browser--menu-frame)
+             (eq frame (frame-parent egfx-browser--menu-frame)))
+    (egfx-browser--menu-center-frame egfx-browser--menu-frame)))
 
 (defun egfx-browser--menu-cleanup-if-closed ()
   "Delete the floating menu child frame if no `egfx-browser' transient is active."
@@ -140,6 +199,10 @@
     (unless still-shown
       (remove-hook 'window-size-change-functions #'egfx-browser--menu-on-frame-resize)
       (remove-hook 'transient-exit-hook #'egfx-browser--menu-on-exit)
+      (when (advice-member-p #'egfx-browser--menu-fit-window-around
+                             'transient--fit-window-to-buffer)
+        (advice-remove 'transient--fit-window-to-buffer
+                       #'egfx-browser--menu-fit-window-around))
       (when (and (framep egfx-browser--menu-frame)
                  (frame-live-p egfx-browser--menu-frame))
         (let ((parent (frame-parent egfx-browser--menu-frame)))
@@ -164,7 +227,10 @@
     (cl-some (lambda (fn) (funcall fn buffer merged)) fns)))
 
 (defun egfx-browser--menu-display-buffer (buffer alist)
-  "Display `egfx-browser' transient BUFFER in a child frame or side window."
+  "Display `egfx-browser' transient BUFFER in an initially hidden child frame.
+The frame stays invisible until `egfx-browser--menu-fit-window-around' runs
+at the end of `transient--show', measuring final unwrapped pixel bounds,
+centering, and revealing it in a single atomic paint."
   (if (not (and (eq egfx-browser-menu-display 'child-frame)
                 (display-graphic-p)
                 (egfx-browser--menu-active-prefix-p)))
@@ -175,11 +241,8 @@
                        (frame-parent cur)
                        cur))
            (orig-win (frame-selected-window parent))
-           (size (egfx-browser--menu-measure-buffer buffer))
            (max-cols (max 36 (- (frame-width parent) 6)))
            (max-rows (max 6 (- (frame-height parent) 4)))
-           (cols (min (car size) max-cols))
-           (rows (min (cdr size) max-rows))
            (bg (or (face-background 'default parent t)
                    (frame-parameter parent 'background-color)))
            (fg (or (face-foreground 'default parent t)
@@ -226,8 +289,8 @@
                          (background-color . ,bg)
                          (foreground-color . ,fg)
                          (background-mode . ,(frame-parameter parent 'background-mode))
-                         (width . ,cols)
-                         (height . ,rows)
+                         (width . ,max-cols)
+                         (height . ,max-rows)
                          (z-group . above))))))
            (win (frame-root-window frame)))
       (setq egfx-browser--menu-frame frame)
@@ -238,55 +301,22 @@
       (when (facep 'fringe)
         (set-face-background 'fringe bg frame))
       (egfx-browser--menu-sanitize-buffer buffer)
-      (with-current-buffer buffer
-        (setq-local transient-mode-line-format nil)
-        (setq-local cursor-type nil)
-        (setq-local cursor-in-non-selected-windows nil)
-        (setq-local mode-line-format nil)
-        (setq-local header-line-format " ")
-        (setq-local face-remapping-alist
-                    `((header-line (:background ,bg :foreground ,bg :box nil :underline nil :overline nil :height 0.55))))
-        (setq-local transient-minimal-frame-width (min 36 cols)))
-      (let* ((clean-size (egfx-browser--menu-measure-buffer buffer))
-             (clean-cols (min (car clean-size) max-cols))
-             (clean-rows (min (cdr clean-size) max-rows))
-             (fit-exact
-              (lambda ()
-                (when (and (framep frame) (frame-live-p frame))
-                  (let* ((w (frame-root-window frame))
-                         (b (and (window-live-p w) (window-buffer w))))
-                    (when (buffer-live-p b)
-                      (egfx-browser--menu-sanitize-buffer b)
-                      (let* ((cw (frame-char-width frame))
-                             (ch (frame-char-height frame))
-                             (sz (egfx-browser--menu-measure-buffer b))
-                             (cc (min (car sz) max-cols))
-                             (cr (min (cdr sz) max-rows))
-                             (top-pad (max 8 (or (window-header-line-height w) (round (* 0.55 ch)))))
-                             (txt-sz (window-text-pixel-size w nil nil nil nil t))
-                             (px-w (min (- (frame-pixel-width parent) 24)
-                                        (max (* cc cw) (if (consp txt-sz) (+ (car txt-sz) 12) (* cc cw)))))
-                             (px-h (min (- (frame-pixel-height parent) 24)
-                                        (if (and (consp txt-sz) (> (cdr txt-sz) 0))
-                                            (+ top-pad (cdr txt-sz) top-pad)
-                                          (+ top-pad (* cr ch) top-pad)))))
-                        (set-frame-size frame px-w px-h t))))
-                  (egfx-browser--menu-center-frame frame)))))
-        (set-window-buffer win buffer)
-        (set-window-parameter win 'mode-line-format 'none)
-        (set-window-parameter win 'header-line-format " ")
-        (set-window-parameter win 'no-delete-other-windows t)
-        (when (cdr (assq 'dedicated alist))
-          (set-window-dedicated-p win t))
-        (set-frame-size frame clean-cols clean-rows)
-        (add-hook 'window-size-change-functions #'egfx-browser--menu-on-frame-resize)
-        (add-hook 'transient-exit-hook #'egfx-browser--menu-on-exit)
-        (make-frame-visible frame)
-        (select-frame parent)
-        (when (window-live-p orig-win)
-          (select-window orig-win))
-        (funcall fit-exact)
-        (run-at-time 0 nil fit-exact))
+      (egfx-browser--menu-style-buffer buffer bg)
+      (set-window-buffer win buffer)
+      (set-window-parameter win 'mode-line-format 'none)
+      (set-window-parameter win 'header-line-format " ")
+      (set-window-parameter win 'no-delete-other-windows t)
+      (when (cdr (assq 'dedicated alist))
+        (set-window-dedicated-p win t))
+      (unless (advice-member-p #'egfx-browser--menu-fit-window-around
+                               'transient--fit-window-to-buffer)
+        (advice-add 'transient--fit-window-to-buffer :around
+                    #'egfx-browser--menu-fit-window-around))
+      (add-hook 'window-size-change-functions #'egfx-browser--menu-on-frame-resize)
+      (add-hook 'transient-exit-hook #'egfx-browser--menu-on-exit)
+      (select-frame parent)
+      (when (window-live-p orig-win)
+        (select-window orig-win))
       win)))
 
 (defun egfx-browser--menu-setup (prefix)
