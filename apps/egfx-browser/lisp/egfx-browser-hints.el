@@ -211,22 +211,60 @@ var labels=genLabels(cand.length,abc);
 var layer=document.createElement('div');
 layer.id='__egfx_hints_layer';
 layer.style.cssText='position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;';
-var map={},out=[];
+function placePos(placed,x0,y0,w,h,cw,ch){
+  var pad=2;
+  function clamp(x,y){
+    return {x:Math.max(2,Math.min(cw-w-2,Math.round(x))),
+            y:Math.max(2,Math.min(ch-h-2,Math.round(y)))};
+  }
+  function hit(p){
+    for(var j=0;j<placed.length;j++){
+      var q=placed[j];
+      if(p.x<q.x+q.w+pad&&p.x+w+pad>q.x&&p.y<q.y+q.h+pad&&p.y+h+pad>q.y)return q;
+    }
+    return null;
+  }
+  var p=clamp(x0,y0),bl=hit(p);
+  if(!bl){placed.push({x:p.x,y:p.y,w:w,h:h});return p;}
+  var tries=[
+    clamp(bl.x-w-pad,p.y),
+    clamp(bl.x+bl.w+pad,p.y),
+    clamp(p.x,bl.y-h-pad),
+    clamp(p.x,bl.y+bl.h+pad),
+    clamp(bl.x+bl.w+pad,bl.y-h-pad),
+    clamp(bl.x+bl.w+pad,bl.y+bl.h+pad),
+    clamp(bl.x-w-pad,bl.y-h-pad),
+    clamp(bl.x-w-pad,bl.y+bl.h+pad)
+  ];
+  for(var ti=0;ti<tries.length;ti++){
+    if(!hit(tries[ti])){placed.push({x:tries[ti].x,y:tries[ti].y,w:w,h:h});return tries[ti];}
+  }
+  var best=p;
+  for(var step=1;step<=4;step++){
+    var c1=clamp(p.x+step*(w+pad),p.y);
+    if(!hit(c1)){best=c1;break;}
+    var c2=clamp(p.x,p.y+step*(h+pad));
+    if(!hit(c2)){best=c2;break;}
+  }
+  placed.push({x:best.x,y:best.y,w:w,h:h});
+  return best;
+}
+var map={},out=[],placedInit=[];
 for(var i=0;i<cand.length;i++){
   var c=cand[i],lb=labels[i];
   var bd=document.createElement('div');
   bd.className='__egfx_hint_badge';
   bd.dataset.label=lb;
-  var x=Math.max(2,Math.min(vw-32,Math.round(c.r.left)));
-  var y=Math.max(2,Math.min(vh-20,Math.round(c.r.top)));
-  bd.style.cssText='position:fixed;left:'+x+'px;top:'+y+'px;padding:1px 4px;'
+  var bw=Math.max(18,lb.length*7+11),bh=18;
+  var pos=placePos(placedInit,c.r.left,c.r.top,bw,bh,vw,vh);
+  bd.style.cssText='position:fixed;left:'+pos.x+'px;top:'+pos.y+'px;padding:1px 4px;'
     +'background:#fde047;color:#111827;border:1px solid #854d0e;border-radius:3px;'
     +'font:700 11px/1.25 ui-monospace,SFMono-Regular,Menlo,monospace;'
     +'text-transform:uppercase;box-shadow:0 1px 3px rgba(0,0,0,0.35);'
     +'letter-spacing:0.4px;white-space:nowrap;';
   bd.textContent=lb;
   layer.appendChild(bd);
-  map[lb]={el:c.el,badge:bd,href:c.href,edit:c.edit,tag:c.tag,text:c.text};
+  map[lb]={el:c.el,badge:bd,href:c.href,edit:c.edit,tag:c.tag,text:c.text,bw:bw,bh:bh};
   out.push({label:lb,href:c.href,edit:c.edit,tag:c.tag,text:c.text});
 }
 var rafId=0;
@@ -234,11 +272,13 @@ function reposition(){
   rafId=0;
   var cw=window.innerWidth||document.documentElement.clientWidth||800;
   var ch=window.innerHeight||document.documentElement.clientHeight||600;
+  var placed=[];
   for(var k in map){
     var it=map[k],rc=visRect(it.el,cw,ch);
     if(rc){
-      it.badge.style.left=Math.max(2,Math.min(cw-32,Math.round(rc.left)))+'px';
-      it.badge.style.top=Math.max(2,Math.min(ch-20,Math.round(rc.top)))+'px';
+      var pos=placePos(placed,rc.left,rc.top,it.bw||24,it.bh||18,cw,ch);
+      it.badge.style.left=pos.x+'px';
+      it.badge.style.top=pos.y+'px';
       it.badge.style.visibility='visible';
     }else{
       it.badge.style.visibility='hidden';

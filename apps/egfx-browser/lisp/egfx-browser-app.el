@@ -776,15 +776,22 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                     #'egfx-browser-menu nav-hover
                     nil nil (list 'menu fg 28 22)))
          (win-cols (max 28 (window-width)))
+         (gui-p (display-graphic-p))
+         (char-w (if gui-p (max 1 (frame-char-width)) 8))
+         (icon-cols (if gui-p (max 3 (ceiling 28.0 char-w)) 3))
+         (sm-icon-cols (if gui-p (max 3 (ceiling 24.0 char-w)) 3))
          (left-str (concat tb-sp (or sb-part "") back tb-sp fwd tb-sp rld tb-gap))
-         (left-visual-cols (+ 13 (if sb-part 5 0) (if egfx-browser--loading 4 0)))
+         (sb-cols (if sb-part (+ icon-cols (length (number-to-string tab-count)) 2) 0))
+         (left-visual-cols (+ 5 (* 3 icon-cols) sb-cols (if egfx-browser--loading 5 0)))
          (right-str (concat pop-part audio-part zoom-part find-part dl-part tb-sp menu-btn))
-         (right-visual-cols (+ (if (not (string-empty-p pop-part)) 9 0)
-                               (if (not (string-empty-p audio-part)) 5 0)
+         (right-visual-cols (+ (if (not (string-empty-p pop-part))
+                                   (+ sm-icon-cols (length (number-to-string tab-count)) 4)
+                                 0)
+                               (if (not (string-empty-p audio-part)) (+ 1 icon-cols) 0)
                                (string-width zoom-part)
                                (string-width find-part)
                                (string-width dl-part)
-                               5))
+                               1 icon-cols (if gui-p 3 1)))
          (bookmarked (and (not egfx-browser--private)
                           (egfx-browser--store-bookmark-p egfx-browser--url)))
          (bm-btn (egfx-browser--hl-button
@@ -808,7 +815,12 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                    (title-raw (if has-title
                                   (string-trim egfx-browser--title)
                                 (if has-url egfx-browser--url (egfx-browser--short-host egfx-browser--url))))
-                   (inner-budget (max 8 (- budget (string-width (string-replace "%%" "%" tags-str)) 2)))
+                   (badge-tail (if badge (concat badge pl-sp) ""))
+                   (badge-cols (string-width badge-tail))
+                   (pill-pad (+ sm-icon-cols (if gui-p 6 3)))
+                   (inner-budget (max 8 (- budget
+                                           (string-width (string-replace "%%" "%" tags-str))
+                                           badge-cols pill-pad)))
                    (show-url-tail (and has-title has-url (>= inner-budget 36)))
                    (title-cap (if show-url-tail
                                   (min 38 (max 12 (/ (* inner-budget 42) 100)))
@@ -848,14 +860,12 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                                         `(:background ,pbg :foreground ,fg
                                                       :box (:line-width (0 . 4) :color ,pbg)))))
                               (t "")))
-                   (badge-tail (if badge (concat badge pl-sp) ""))
-                   (badge-cols (string-width badge-tail))
                    (pill-head (concat pl-sp pl-sp tags-str pill-title pill-url))
                    (pill-tail (concat badge-tail bm-btn pl-sp))
                    (pill-head-cols (string-width (string-replace "%%" "%" pill-head)))
-                   (used-cols (+ left-visual-cols pill-head-cols badge-cols 5 right-visual-cols 3))
+                   (used-cols (+ left-visual-cols pill-head-cols badge-cols sm-icon-cols 3 right-visual-cols 2))
                    (pill-flex
-                    (if (and expand-p (display-graphic-p) (> (- win-cols used-cols) 2))
+                    (if (and expand-p gui-p (> (- win-cols used-cols) 2))
                         (propertize
                          (egfx-browser--hl-button
                           " "
@@ -863,20 +873,20 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                           "Click or press O / s-l to edit URL"
                           #'egfx-browser-edit-url
                           `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg)))
-                         'display `(space :align-to (- right ,(+ right-visual-cols 7 badge-cols))))
+                         'display `(space :align-to (- right ,(+ right-visual-cols sm-icon-cols 4 badge-cols))))
                       pl-sp)))
               (concat pill-head pill-flex pill-tail)))))
     (if (eq style 'compact)
         (let* ((strip (egfx-browser--header-compact-strip
                        make-addr-pill win-cols left-visual-cols right-visual-cols pal))
-               (trail (if (display-graphic-p)
+               (trail (if gui-p
                           (propertize " "
                                       'face `(:background ,tbg :box (:line-width (0 . 4) :color ,tbg))
-                                      'display `(space :align-to (- right ,(+ right-visual-cols 3))))
+                                      'display `(space :align-to (- right ,(+ right-visual-cols 2))))
                         tb-sp)))
-          (concat left-str strip trail right-str tb-sp))
-      (let ((addr-budget (max 24 (- win-cols left-visual-cols right-visual-cols 2))))
-        (concat left-str (funcall make-addr-pill addr-budget t) tb-gap right-str tb-sp)))))
+          (concat left-str strip trail right-str (if gui-p tb-gap tb-sp)))
+      (let ((addr-budget (max 20 (- win-cols left-visual-cols right-visual-cols 2))))
+        (concat left-str (funcall make-addr-pill addr-budget t) tb-gap right-str (if gui-p tb-gap tb-sp))))))
 
 (defun egfx-browser--refresh-chrome ()
   "Force single-row `header-line' redraw for the current browser buffer."

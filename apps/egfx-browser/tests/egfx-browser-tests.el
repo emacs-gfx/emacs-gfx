@@ -1359,5 +1359,31 @@
       (should (= (length loaded) 1))
       (should (equal (plist-get (car loaded) :profile) "work")))))
 
+(ert-deftest egfx-browser-test-reader-css-hints-collision-and-header-fit ()
+  (egfx-browser-test--with-profile
+    ;; 1. Reader mode strips infobox/navbox clutter and injects theme-scoped CSS
+    (let ((js (egfx-browser--reader-extract-script
+               t '(:bg "#16181d" :fg "#e5e7eb" :dark t
+                   :surface "rgba(255,255,255,0.06)"
+                   :muted "#9ca3af" :accent "#60a5fa"
+                   :border "rgba(255,255,255,0.14)"
+                   :fontBody "sans-serif" :fontMono "monospace"))))
+      (should (string-match-p "__egfx_reader_css" js))
+      (should (string-match-p "\\.infobox" js))
+      (should (string-match-p "float:none!important" js))
+      (should (string-match-p "background:transparent!important" js))
+      (should (string-match-p "color-scheme:" js)))
+    ;; 2. Link Hints script includes deterministic 2D badge collision avoidance
+    (let ((hjs (egfx-browser--hints-collect-script 'follow "asdfghjkl")))
+      (should (string-match-p "function placePos(" hjs))
+      (should (string-match-p "placedInit" hjs)))
+    ;; 3. Split-window header-line keeps bookmark and menu buttons intact
+    (let ((buf (egfx-browser-open "https://emacs-gfx.github.io/zh-cn/egfx-browser/")))
+      (with-current-buffer buf
+        (setq egfx-browser--title "egfx-browser 原生浏览器 | EGFX 参考手册")
+        (let ((hl (eval (cadr header-line-format))))
+          (should (string-match-p "≡" hl))
+          (should (or (string-match-p "☆" hl) (string-match-p "★" hl))))))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

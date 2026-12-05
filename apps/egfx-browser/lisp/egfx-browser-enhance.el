@@ -1207,7 +1207,7 @@ for(var i=0;i<cands.length;i++){
 }
 if(!best)best=document.body||document.documentElement;
 var clone=best.cloneNode(true);
-var junk=clone.querySelectorAll('script,style,noscript,iframe,nav,footer,aside,form,button,input,select,.ad,.ads,[class*=\"sidebar\"],[class*=\"comment\"],[class*=\"share\"],[id*=\"__egfx_\"]');
+var junk=clone.querySelectorAll('script,style,noscript,iframe,nav,footer,aside,form,button,input,select,.ad,.ads,[class*=\"sidebar\"],[class*=\"comment\"],[class*=\"share\"],[id*=\"__egfx_\"],.infobox,.navbox,.vertical-navbox,.ambox,.tmbox,.ombox,.sistersitebox,.mw-editsection,.shortdescription,.mw-jump-link,.mw-empty-elt,.noprint,.vector-dropdown,.vector-page-titlebar,.vector-body-before-content,.mw-indicators,[role=\"navigation\"]');
 for(var i=0;i<junk.length;i++){if(junk[i].parentNode)junk[i].parentNode.removeChild(junk[i]);}
 var h1=document.querySelector('article h1,main h1,h1');
 var title=(h1&&h1.innerText&&h1.innerText.trim())||document.title||location.hostname||'Article';
@@ -1241,8 +1241,37 @@ if(renderOverlay){
   ov.id='__egfx_reader_root';
   ov.style.cssText='position:fixed;inset:0;z-index:2147483640;overflow:auto;'
     +'background:'+theme.bg+';color:'+theme.fg+';'
+    +'color-scheme:'+(theme.dark?'dark':'light')+';'
     +'font:18px/1.72 '+theme.fontBody+';'
     +'padding:42px 24px 80px;box-sizing:border-box;';
+  var rcss=document.createElement('style');
+  rcss.id='__egfx_reader_css';
+  rcss.textContent=''
+    +'#__egfx_reader_root{color-scheme:'+(theme.dark?'dark':'light')+'!important;'
+    +(theme.dark?'scrollbar-color:#546e7a '+theme.bg+'!important;':'')+'}'
+    +'#__egfx_reader_root header,#__egfx_reader_root header *{'
+    +'background:transparent!important;background-image:none!important;border-color:'+theme.border+'!important;box-shadow:none!important;}'
+    +'#__egfx_reader_root header h1{color:'+theme.fg+'!important;}'
+    +'#__egfx_reader_root .__egfx_reader_body,#__egfx_reader_root .__egfx_reader_body *{'
+    +'background:transparent!important;background-color:transparent!important;background-image:none!important;'
+    +'color:inherit!important;border-color:'+theme.border+'!important;'
+    +'box-shadow:none!important;float:none!important;position:static!important;'
+    +'max-width:100%%!important;box-sizing:border-box!important;}'
+    +'#__egfx_reader_root .__egfx_reader_body *::before,#__egfx_reader_root .__egfx_reader_body *::after{'
+    +'background:transparent!important;background-image:none!important;}'
+    +'#__egfx_reader_root .__egfx_reader_body a,#__egfx_reader_root .__egfx_reader_body a *{color:'+theme.accent+'!important;}'
+    +'#__egfx_reader_root .__egfx_reader_body p{margin:0 0 1.05em!important;}'
+    +'#__egfx_reader_root .__egfx_reader_body h2,#__egfx_reader_root .__egfx_reader_body h3{margin:1.5em 0 0.6em!important;line-height:1.3!important;}'
+    +'#__egfx_reader_root .__egfx_reader_body table{width:100%%!important;border-collapse:collapse!important;margin:1.2em 0!important;display:table!important;}'
+    +'#__egfx_reader_root .__egfx_reader_body th,#__egfx_reader_root .__egfx_reader_body td{border:1px solid '+theme.border+'!important;padding:8px 10px!important;text-align:left!important;}'
+    +'#__egfx_reader_root .__egfx_reader_body th{background:'+theme.surface+'!important;}'
+    +'#__egfx_reader_root .__egfx_reader_body pre,#__egfx_reader_root .__egfx_reader_body code{font-family:'+theme.fontMono+'!important;background:'+theme.surface+'!important;border-radius:4px!important;}'
+    +'#__egfx_reader_root .__egfx_reader_body pre{padding:12px 14px!important;overflow-x:auto!important;}'
+    +'#__egfx_reader_root .__egfx_reader_body code{padding:1px 5px!important;}'
+    +'#__egfx_reader_root .__egfx_reader_body pre code{padding:0!important;background:transparent!important;}'
+    +'#__egfx_reader_root .__egfx_reader_body blockquote{margin:1em 0!important;padding:4px 0 4px 16px!important;border-left:3px solid '+theme.accent+'!important;color:'+theme.muted+'!important;}'
+    +'#__egfx_reader_root .__egfx_reader_body img{height:auto!important;border-radius:6px!important;margin:0.8em 0!important;}';
+  ov.appendChild(rcss);
   var inner=document.createElement('article');
   inner.style.cssText='max-width:68ch;margin:0 auto;';
   var hdr=document.createElement('header');
@@ -1259,8 +1288,12 @@ if(renderOverlay){
   var body=document.createElement('div');
   body.className='__egfx_reader_body';
   body.innerHTML=clone.innerHTML;
-  var styled=body.querySelectorAll('[style]');
-  for(var i=0;i<styled.length;i++){styled[i].style.color='';styled[i].style.background='';styled[i].style.backgroundColor='';}
+  var styled=body.querySelectorAll('[style],[bgcolor],[width]');
+  for(var i=0;i<styled.length;i++){
+    styled[i].removeAttribute('bgcolor');
+    if(styled[i].tagName!=='IMG')styled[i].removeAttribute('width');
+    styled[i].style.color='';styled[i].style.background='';styled[i].style.backgroundColor='';styled[i].style.float='';styled[i].style.width='';
+  }
   var imgs=body.querySelectorAll('img');
   for(var i=0;i<imgs.length;i++){imgs[i].style.maxWidth='100%%';imgs[i].style.height='auto';}
   var pres=body.querySelectorAll('pre,code');
@@ -1356,6 +1389,8 @@ IN-EMACS (`C-u R'), extracts the article into a native Emacs buffer."
                (if dark "#e5e7eb" "#1c1917")))
          (theme (list :bg bg
                       :fg fg
+                      :dark (if dark t :json-false)
+                      :surface (if dark "rgba(255,255,255,0.06)" "rgba(0,0,0,0.04)")
                       :muted (if dark "#9ca3af" "#57534e")
                       :accent (if dark "#60a5fa" "#2563eb")
                       :border (if dark "rgba(255,255,255,0.14)" "rgba(0,0,0,0.12)")
