@@ -38,7 +38,7 @@ Emacs GFX 为原版 **GNU Emacs 29.1+** 提供完整的跨平台原生游戏生�
 
 ### 4. Emacs 实时热重载 60 FPS GPU 游戏（`egfx-game`、`egfx-platformer`）
 
-用 Emacs Lisp 配合硬件实例化 Sprite Batch、Tiled `.tmj` 关卡与 GPU 后处理直接写 60 FPS 游戏，保存文件即实时热重载生效。开发教程见 [用 `egfx-game` 开发 GPU 游戏](/zh-cn/egfx-game/)，运行 `M-x egfx-platformer` 可直接试玩内置的 Kenney CC0 像素平台跳跃示范游戏。
+用 Emacs Lisp 配合硬件实例化 Sprite Batch、Tiled `.tmj` 关卡与 GPU 后处理直接写 60 FPS 游戏，保存文件即实时热重载生效。开发教程见 [用 `egfx-game` 开发 GPU 游戏](/zh-cn/egfx-game/)，运行 `M-x egfx-platformer-play` 可直接试玩内置的 Kenney CC0 像素平台跳跃示范游戏。
 
 ## 统一游戏大厅（`egfx-arcade`）
 

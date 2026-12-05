@@ -38,7 +38,7 @@ Demonstrates direct adoption of mature C and Rust game engines over `egfx_abi.h`
 
 ### 4. Live-Coding 60 FPS GPU Games (`egfx-game`, `egfx-platformer`)
 
-Build native 60 FPS 2D games directly in Emacs Lisp with hardware-instanced sprites, Tiled `.tmj` levels, GPU Post-FX, and save-on-edit hot-reload. See the [Building Games with `egfx-game`](/egfx-game/) guide for a complete walkthrough, or run `M-x egfx-platformer` to play the bundled Kenney CC0 pixel platformer.
+Build native 60 FPS 2D games directly in Emacs Lisp with hardware-instanced sprites, Tiled `.tmj` levels, GPU Post-FX, and save-on-edit hot-reload. See the [Building Games with `egfx-game`](/egfx-game/) guide for a complete walkthrough, or run `M-x egfx-platformer-play` to play the bundled Kenney CC0 pixel platformer.
 
 ## Unified Game Hub (`egfx-arcade`)
 
