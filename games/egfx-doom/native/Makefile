@@ -35,9 +35,13 @@ ifeq ($(PLATFORM),macos)
   endif
   DG_PLAT_FLAGS := -DNORMALUNIX -D_DEFAULT_SOURCE
 else ifeq ($(PLATFORM),windows)
+  CC        := gcc
   SHLIB_EXT := dll
-  EMACS_INC ?= $(if $(EMACS_ROOT),$(EMACS_ROOT)/include,/ucrt64/include)
+  EMACS_INC ?= $(if $(EMACS_ROOT),$(EMACS_ROOT)/include,$(shell $(EMACS) -Q --batch --eval '(let ((f (locate-file "emacs-module.h" (list (expand-file-name "../include" invocation-directory) (expand-file-name "../../../include" invocation-directory) (expand-file-name "../include" data-directory) (expand-file-name "../../../../include" data-directory) "/ucrt64/include")))) (when f (princ (directory-file-name (file-name-directory f)))))' 2>/dev/null))
   LDFLAGS   := -shared -lwinmm -lm
+  ifeq ($(PORTABLE),1)
+    LDFLAGS := -static-libgcc $(LDFLAGS)
+  endif
   DG_PLAT_FLAGS := -D_DEFAULT_SOURCE
 else
   SHLIB_EXT := so
@@ -58,7 +62,10 @@ TARGET := egfx-doom-native.$(SHLIB_EXT)
 BUILD_DIR := build
 DG_DIR := doomgeneric
 
-COMMON_CFLAGS := -fPIC -O2 -I. -I$(DG_DIR) -I$(EGFX_INC) -I$(EGFX_AUDIO_INC) -I$(EMACS_INC)
+COMMON_CFLAGS := -O2 -I. -I$(DG_DIR) -I$(EGFX_INC) -I$(EGFX_AUDIO_INC) -I$(EMACS_INC)
+ifneq ($(PLATFORM),windows)
+  COMMON_CFLAGS += -fPIC
+endif
 ifeq ($(PLATFORM),macos)
   ifeq ($(PORTABLE),1)
     COMMON_CFLAGS += -mmacosx-version-min=12.0
