@@ -26,6 +26,14 @@
       "url": "https://github.com/emacs-gfx/egfx-wgpu.git",
       "project": false
     },
+    "egfx-game": {
+      "path": "packages/egfx-game",
+      "role": "library",
+      "branch": "main",
+      "repo": "emacs-gfx/egfx-game",
+      "url": "https://github.com/emacs-gfx/egfx-game.git",
+      "project": false
+    },
     "egfx-browser": {
       "path": "apps/egfx-browser",
       "role": "application",
@@ -56,6 +64,22 @@
       "branch": "main",
       "repo": "emacs-gfx/egfx-doom",
       "url": "https://github.com/emacs-gfx/egfx-doom.git",
+      "project": false
+    },
+    "egfx-platformer": {
+      "path": "games/egfx-platformer",
+      "role": "game",
+      "branch": "main",
+      "repo": "emacs-gfx/egfx-platformer",
+      "url": "https://github.com/emacs-gfx/egfx-platformer.git",
+      "project": false
+    },
+    "egfx-bevy": {
+      "path": "games/egfx-bevy",
+      "role": "game",
+      "branch": "main",
+      "repo": "emacs-gfx/egfx-bevy",
+      "url": "https://github.com/emacs-gfx/egfx-bevy.git",
       "project": false
     }
   }

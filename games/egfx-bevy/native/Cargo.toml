@@ -1,0 +1,23 @@
+[package]
+name = "egfx-bevy-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Bevy ECS 3D engine host prototype mounted directly on Emacs egfx via egfx-wgpu-core"
+
+[lib]
+name = "egfx_bevy_core"
+crate-type = ["staticlib"]
+
+[dependencies]
+egfx-wgpu-core = { path = "../../../packages/egfx-wgpu/native" }
+wgpu = "24"
+bytemuck = "1"
+bevy_ecs = "0.15"
+glam = "0.29"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
