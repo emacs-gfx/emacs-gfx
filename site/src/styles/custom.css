@@ -139,6 +139,10 @@ html {
 
 .sl-markdown-content table { font-size: 0.94em; }
 .sl-markdown-content th { color: var(--egfx-ink); font-weight: 600; }
+:lang(zh-CN) .sl-markdown-content :is(table, th, td, pre, code) {
+  text-align: left;
+  text-justify: auto;
+}
 
 .sidebar-content { font-size: 0.9375rem; }
 .sidebar-content a[aria-current='page'],
