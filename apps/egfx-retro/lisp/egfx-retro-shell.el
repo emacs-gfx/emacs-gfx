@@ -333,6 +333,20 @@ Click the game surface to play with zero-latency raw physical keys; press
     (egfx-retro--refresh-hud)
     next))
 
+(defun egfx-retro--on-global-mute (muted)
+  "Apply global Boss Key MUTED state across all live `egfx-retro' buffers."
+  (dolist (buf (buffer-list))
+    (with-current-buffer buf
+      (when (and (derived-mode-p 'egfx-retro-mode)
+                 egfx-retro--canvas
+                 (egfx-live-p egfx-retro--canvas))
+        (ignore-errors (egfx-retro--call egfx-retro--canvas 'set-mute (and muted t)))
+        (setq egfx-retro--muted (and muted t))
+        (egfx-retro--refresh-hud)))))
+
+(with-eval-after-load 'egfx-audio
+  (add-hook 'egfx-audio-mute-hook #'egfx-retro--on-global-mute))
+
 (defun egfx-retro-set-speed (multiplier)
   "Set emulation speed MULTIPLIER (0.25 to 8.0) in the current buffer."
   (interactive "nSpeed multiplier (e.g. 1, 2, 4): ")

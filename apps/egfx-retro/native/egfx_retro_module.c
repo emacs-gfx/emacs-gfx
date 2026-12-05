@@ -5,8 +5,8 @@
    Communicates with `egfx' purely through `egfx_abi.h' v3 with zero
    cross-library linking:
      - Video: 60 Hz sim thread -> `host->upload_pixels' -> egfx Metal/D3D11/Vulkan blitter
-     - Audio: lock-free SPSC PCM ring -> miniaudio (`egfx_retro_audio.c`)
-     - Input: canonical `EGFX_KEY_*' -> Libretro Joypad bitmask + focus-out zeroing
+     - Audio: lock-free SPSC PCM ring -> shared `egfx-audio` OS-native sink
+     - Input: canonical `EGFX_KEY_*' + native Gamepad (4 ports + analog sticks)
 
    Copyright (C) 2026  ETAF contributors
    SPDX-License-Identifier: GPL-3.0-or-later */
@@ -20,7 +20,7 @@
 #include <emacs-module.h>
 
 #include "egfx_abi.h"
-#include "egfx_retro_audio.h"
+#include "egfx_audio.h"
 #include "egfx_retro_demo.h"
 #include "libretro.h"
 
@@ -149,6 +149,9 @@ typedef struct {
 	atomic_int speed_milli;       /* 1000 = 1.0x */
 	atomic_int fps_milli;         /* measured FPS * 1000 */
 	atomic_uint_least16_t joypad_mask;
+	atomic_uint_least16_t gp_mask[4];
+	atomic_uint_least16_t gp_stick_dpad[4];
+	atomic_int gp_axes[4][4]; /* [port][LX, LY, RX, RY] in -32767..32767 */
 	atomic_uint_fast64_t frame_gen;
 	atomic_uint_fast64_t presented_gen;
 
@@ -179,7 +182,7 @@ typedef struct {
 	size_t rgba_cap;
 	int16_t demo_pcm[EGFX_DEMO_AUDIO_FRAMES * 2u];
 
-	egfx_retro_audio_t *audio;
+	egfx_audio_stream_t *audio;
 	bool muted_pref;
 	float volume_pref;
 } retro_ctx_t;
@@ -266,16 +269,16 @@ retro_ensure_audio (retro_ctx_t *ctx, uint32_t sample_rate)
 {
 	if (sample_rate < 8000u || sample_rate > 192000u)
 		sample_rate = 48000u;
-	if (ctx->audio && egfx_retro_audio_sample_rate(ctx->audio) == sample_rate)
+	if (ctx->audio && egfx_audio_stream_sample_rate(ctx->audio) == sample_rate)
 		return;
 	if (ctx->audio) {
-		egfx_retro_audio_destroy(ctx->audio);
+		egfx_audio_stream_destroy(ctx->audio);
 		ctx->audio = NULL;
 	}
-	ctx->audio = egfx_retro_audio_create(sample_rate);
+	ctx->audio = egfx_audio_stream_create(sample_rate);
 	if (ctx->audio) {
-		egfx_retro_audio_set_mute(ctx->audio, ctx->muted_pref);
-		egfx_retro_audio_set_volume(ctx->audio, ctx->volume_pref);
+		egfx_audio_stream_set_mute(ctx->audio, ctx->muted_pref);
+		egfx_audio_stream_set_volume(ctx->audio, ctx->volume_pref);
 	}
 	ctx->sample_rate = sample_rate;
 }
@@ -463,7 +466,7 @@ retro_audio_sample_cb (int16_t left, int16_t right)
 	if (!ctx || !ctx->audio || ctx->skip_upload_this_frame)
 		return;
 	int16_t pair[2] = { left, right };
-	egfx_retro_audio_push(ctx->audio, pair, 1u);
+	egfx_audio_stream_push(ctx->audio, pair, 1u);
 }
 
 static size_t
@@ -471,7 +474,7 @@ retro_audio_batch_cb (const int16_t *data, size_t frames)
 {
 	retro_ctx_t *ctx = g_tls_ctx;
 	if (ctx && ctx->audio && data && frames > 0 && !ctx->skip_upload_this_frame)
-		egfx_retro_audio_push(ctx->audio, data, frames);
+		egfx_audio_stream_push(ctx->audio, data, frames);
 	return frames;
 }
 
@@ -484,16 +487,23 @@ retro_input_poll_cb (void)
 static int16_t
 retro_input_state_cb (unsigned port, unsigned device, unsigned index, unsigned id)
 {
-	(void) index;
 	retro_ctx_t *ctx = g_tls_ctx;
-	if (!ctx || port != 0)
+	if (!ctx || port >= 4u)
 		return 0;
 	if (device == RETRO_DEVICE_JOYPAD) {
-		uint16_t mask = atomic_load_explicit(&ctx->joypad_mask, memory_order_relaxed);
+		uint16_t mask = atomic_load_explicit(&ctx->gp_mask[port], memory_order_relaxed)
+			| atomic_load_explicit(&ctx->gp_stick_dpad[port], memory_order_relaxed);
+		if (port == 0u)
+			mask |= atomic_load_explicit(&ctx->joypad_mask, memory_order_relaxed);
 		if (id == RETRO_DEVICE_ID_JOYPAD_MASK)
 			return (int16_t) mask;
 		if (id < 16u)
 			return (mask & (1u << id)) ? 1 : 0;
+	} else if (device == RETRO_DEVICE_ANALOG) {
+		if (index == RETRO_DEVICE_INDEX_ANALOG_LEFT && id <= 1u)
+			return (int16_t) atomic_load_explicit(&ctx->gp_axes[port][id], memory_order_relaxed);
+		if (index == RETRO_DEVICE_INDEX_ANALOG_RIGHT && id <= 1u)
+			return (int16_t) atomic_load_explicit(&ctx->gp_axes[port][2u + id], memory_order_relaxed);
 	}
 	return 0;
 }
@@ -560,7 +570,7 @@ retro_unload_locked (retro_ctx_t *ctx)
 	retro_flush_sram_locked(ctx);
 
 	if (ctx->audio)
-		egfx_retro_audio_clear(ctx->audio);
+		egfx_audio_stream_clear(ctx->audio);
 
 	if (ctx->is_demo) {
 		egfx_retro_demo_destroy(ctx->demo);
@@ -591,7 +601,9 @@ retro_step_one_locked (retro_ctx_t *ctx, bool present_av)
 	if (ctx->is_demo && ctx->demo) {
 		if (!retro_ensure_rgba_buf(ctx, EGFX_DEMO_W, EGFX_DEMO_H))
 			return;
-		uint16_t mask = atomic_load_explicit(&ctx->joypad_mask, memory_order_relaxed);
+		uint16_t mask = atomic_load_explicit(&ctx->joypad_mask, memory_order_relaxed)
+			| atomic_load_explicit(&ctx->gp_mask[0], memory_order_relaxed)
+			| atomic_load_explicit(&ctx->gp_stick_dpad[0], memory_order_relaxed);
 		egfx_retro_demo_step(ctx->demo, mask, ctx->rgba_buf,
 		                     present_av ? ctx->demo_pcm : NULL);
 		ctx->frame_w = EGFX_DEMO_W;
@@ -604,7 +616,7 @@ retro_step_one_locked (retro_ctx_t *ctx, bool present_av)
 				atomic_fetch_add_explicit(&ctx->frame_gen, 1, memory_order_release);
 			}
 			if (ctx->audio)
-				egfx_retro_audio_push(ctx->audio, ctx->demo_pcm, EGFX_DEMO_AUDIO_FRAMES);
+				egfx_audio_stream_push(ctx->audio, ctx->demo_pcm, EGFX_DEMO_AUDIO_FRAMES);
 		}
 		return;
 	}
@@ -936,6 +948,12 @@ retro_create (egfx_surface_t *surf, const egfx_host_api_t *host,
 	atomic_init(&ctx->speed_milli, 1000);
 	atomic_init(&ctx->fps_milli, 0);
 	atomic_init(&ctx->joypad_mask, 0u);
+	for (int p = 0; p < 4; p++) {
+		atomic_init(&ctx->gp_mask[p], 0u);
+		atomic_init(&ctx->gp_stick_dpad[p], 0u);
+		for (int a = 0; a < 4; a++)
+			atomic_init(&ctx->gp_axes[p][a], 0);
+	}
 	atomic_init(&ctx->frame_gen, 0u);
 	atomic_init(&ctx->presented_gen, 0u);
 
@@ -975,7 +993,7 @@ retro_render (void *user, int phys_w, int phys_h, bool visible)
 		return false;
 	int prev = atomic_exchange_explicit(&ctx->visible, visible ? 1 : 0, memory_order_acq_rel);
 	if (!visible && prev != 0 && ctx->audio)
-		egfx_retro_audio_clear(ctx->audio);
+		egfx_audio_stream_clear(ctx->audio);
 	if (visible) {
 		uint64_t g = atomic_load_explicit(&ctx->frame_gen, memory_order_acquire);
 		atomic_store_explicit(&ctx->presented_gen, g, memory_order_release);
@@ -983,6 +1001,30 @@ retro_render (void *user, int phys_w, int phys_h, bool visible)
 	/* Always return false so egfx L0's native Metal/D3D11/Vulkan blitter
 	   presents staged pixels honoring :fit and :pixel-filter. */
 	return false;
+}
+
+static int
+retro_gamepad_btn_to_joypad (uint32_t code)
+{
+	switch (code) {
+	case EGFX_GP_BTN_SOUTH:      return RETRO_DEVICE_ID_JOYPAD_B;
+	case EGFX_GP_BTN_EAST:       return RETRO_DEVICE_ID_JOYPAD_A;
+	case EGFX_GP_BTN_WEST:       return RETRO_DEVICE_ID_JOYPAD_Y;
+	case EGFX_GP_BTN_NORTH:      return RETRO_DEVICE_ID_JOYPAD_X;
+	case EGFX_GP_BTN_L1:         return RETRO_DEVICE_ID_JOYPAD_L;
+	case EGFX_GP_BTN_R1:         return RETRO_DEVICE_ID_JOYPAD_R;
+	case EGFX_GP_BTN_L2:         return RETRO_DEVICE_ID_JOYPAD_L2;
+	case EGFX_GP_BTN_R2:         return RETRO_DEVICE_ID_JOYPAD_R2;
+	case EGFX_GP_BTN_SELECT:     return RETRO_DEVICE_ID_JOYPAD_SELECT;
+	case EGFX_GP_BTN_START:      return RETRO_DEVICE_ID_JOYPAD_START;
+	case EGFX_GP_BTN_L3:         return RETRO_DEVICE_ID_JOYPAD_L3;
+	case EGFX_GP_BTN_R3:         return RETRO_DEVICE_ID_JOYPAD_R3;
+	case EGFX_GP_BTN_DPAD_UP:    return RETRO_DEVICE_ID_JOYPAD_UP;
+	case EGFX_GP_BTN_DPAD_DOWN:  return RETRO_DEVICE_ID_JOYPAD_DOWN;
+	case EGFX_GP_BTN_DPAD_LEFT:  return RETRO_DEVICE_ID_JOYPAD_LEFT;
+	case EGFX_GP_BTN_DPAD_RIGHT: return RETRO_DEVICE_ID_JOYPAD_RIGHT;
+	default:                     return -1;
+	}
 }
 
 static void
@@ -1000,6 +1042,57 @@ retro_on_input (void *user, const egfx_input_event_t *ev)
 	if (ev->type == EGFX_EV_FOCUS_IN) {
 		if (ctx->host && ctx->host->emit_event)
 			ctx->host->emit_event(ctx->surf, "focus-gained", NULL, 0u);
+		return;
+	}
+	if (ev->type == EGFX_EV_GAMEPAD_BUTTON_DOWN || ev->type == EGFX_EV_GAMEPAD_BUTTON_UP) {
+		unsigned port = ev->clicks;
+		if (port >= 4u)
+			return;
+		int jid = retro_gamepad_btn_to_joypad(ev->code);
+		if (jid < 0 || jid >= 16)
+			return;
+		uint16_t bit = (uint16_t) (1u << jid);
+		if (ev->type == EGFX_EV_GAMEPAD_BUTTON_DOWN)
+			atomic_fetch_or_explicit(&ctx->gp_mask[port], bit, memory_order_relaxed);
+		else
+			atomic_fetch_and_explicit(&ctx->gp_mask[port], (uint16_t) (~bit), memory_order_relaxed);
+		return;
+	}
+	if (ev->type == EGFX_EV_GAMEPAD_AXIS) {
+		unsigned port = ev->clicks;
+		if (port >= 4u)
+			return;
+		double v = ev->x;
+		if (v < -1.0) v = -1.0;
+		if (v >  1.0) v =  1.0;
+		int iv = (int) llround(v * 32767.0);
+		if (ev->code <= EGFX_GP_AXIS_RIGHT_Y)
+			atomic_store_explicit(&ctx->gp_axes[port][ev->code], iv, memory_order_relaxed);
+		if (ev->code == EGFX_GP_AXIS_LEFT_X) {
+			uint16_t clr = (uint16_t) ~((1u << RETRO_DEVICE_ID_JOYPAD_LEFT)
+			                            | (1u << RETRO_DEVICE_ID_JOYPAD_RIGHT));
+			uint16_t cur = atomic_load_explicit(&ctx->gp_stick_dpad[port], memory_order_relaxed) & clr;
+			if (v < -0.35) cur |= (uint16_t) (1u << RETRO_DEVICE_ID_JOYPAD_LEFT);
+			if (v >  0.35) cur |= (uint16_t) (1u << RETRO_DEVICE_ID_JOYPAD_RIGHT);
+			atomic_store_explicit(&ctx->gp_stick_dpad[port], cur, memory_order_relaxed);
+		} else if (ev->code == EGFX_GP_AXIS_LEFT_Y) {
+			uint16_t clr = (uint16_t) ~((1u << RETRO_DEVICE_ID_JOYPAD_UP)
+			                            | (1u << RETRO_DEVICE_ID_JOYPAD_DOWN));
+			uint16_t cur = atomic_load_explicit(&ctx->gp_stick_dpad[port], memory_order_relaxed) & clr;
+			if (v < -0.35) cur |= (uint16_t) (1u << RETRO_DEVICE_ID_JOYPAD_UP);
+			if (v >  0.35) cur |= (uint16_t) (1u << RETRO_DEVICE_ID_JOYPAD_DOWN);
+			atomic_store_explicit(&ctx->gp_stick_dpad[port], cur, memory_order_relaxed);
+		}
+		return;
+	}
+	if (ev->type == EGFX_EV_GAMEPAD_DISCONNECTED) {
+		unsigned port = ev->clicks;
+		if (port < 4u) {
+			atomic_store_explicit(&ctx->gp_mask[port], 0u, memory_order_relaxed);
+			atomic_store_explicit(&ctx->gp_stick_dpad[port], 0u, memory_order_relaxed);
+			for (int a = 0; a < 4; a++)
+				atomic_store_explicit(&ctx->gp_axes[port][a], 0, memory_order_relaxed);
+		}
 		return;
 	}
 	if (ev->type != EGFX_EV_KEY_DOWN && ev->type != EGFX_EV_KEY_UP)
@@ -1140,7 +1233,7 @@ retro_load_state_locked (retro_ctx_t *ctx, const char *path,
 		return false;
 	}
 	if (ctx->audio)
-		egfx_retro_audio_clear(ctx->audio);
+		egfx_audio_stream_clear(ctx->audio);
 	retro_step_one_locked(ctx, true);
 	return true;
 }
@@ -1171,7 +1264,7 @@ retro_call (void *user, const char *method,
 
 	if (strcmp(method, "pause") == 0) {
 		atomic_store_explicit(&ctx->paused, 1, memory_order_release);
-		if (ctx->audio) egfx_retro_audio_clear(ctx->audio);
+		if (ctx->audio) egfx_audio_stream_clear(ctx->audio);
 		out->kind = EGFX_VAL_BOOL;
 		out->as.b = true;
 		return true;
@@ -1188,7 +1281,7 @@ retro_call (void *user, const char *method,
 		int cur = atomic_load_explicit(&ctx->paused, memory_order_acquire);
 		int next = cur ? 0 : 1;
 		atomic_store_explicit(&ctx->paused, next, memory_order_release);
-		if (next && ctx->audio) egfx_retro_audio_clear(ctx->audio);
+		if (next && ctx->audio) egfx_audio_stream_clear(ctx->audio);
 		out->kind = EGFX_VAL_BOOL;
 		out->as.b = (next != 0);
 		return true;
@@ -1205,7 +1298,7 @@ retro_call (void *user, const char *method,
 			g_tls_ctx = NULL;
 			retro_step_one_locked(ctx, true);
 		}
-		if (ctx->audio) egfx_retro_audio_clear(ctx->audio);
+		if (ctx->audio) egfx_audio_stream_clear(ctx->audio);
 		retro_mutex_unlock(&ctx->core_mu);
 		out->kind = EGFX_VAL_BOOL;
 		out->as.b = true;
@@ -1253,7 +1346,7 @@ retro_call (void *user, const char *method,
 			: !ctx->muted_pref;
 		ctx->muted_pref = mute;
 		if (ctx->audio)
-			egfx_retro_audio_set_mute(ctx->audio, mute);
+			egfx_audio_stream_set_mute(ctx->audio, mute);
 		out->kind = EGFX_VAL_BOOL;
 		out->as.b = mute;
 		return true;
@@ -1265,7 +1358,7 @@ retro_call (void *user, const char *method,
 		if (vol > 1.0f) vol = 1.0f;
 		ctx->volume_pref = vol;
 		if (ctx->audio)
-			egfx_retro_audio_set_volume(ctx->audio, vol);
+			egfx_audio_stream_set_volume(ctx->audio, vol);
 		out->kind = EGFX_VAL_DOUBLE;
 		out->as.d = (double) vol;
 		return true;
@@ -1326,7 +1419,7 @@ retro_destroy (void *user)
 	retro_unload_locked(ctx);
 	retro_mutex_unlock(&ctx->core_mu);
 	if (ctx->audio) {
-		egfx_retro_audio_destroy(ctx->audio);
+		egfx_audio_stream_destroy(ctx->audio);
 		ctx->audio = NULL;
 	}
 	free(ctx->rgba_buf);

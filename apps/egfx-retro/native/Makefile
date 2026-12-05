@@ -37,6 +37,7 @@ CFLAGS := $(BASE_CFLAGS) $(OPT_CFLAGS)
 OBJ_DIR := build
 
 EGFX_INCLUDE ?= $(firstword $(wildcard ../../../packages/egfx/native/include ../../packages/egfx/native/include ../../../libs/egfx/native/include ../../libs/egfx/native/include ../../egfx/native/include ../egfx/native/include))
+EGFX_AUDIO_ROOT ?= $(firstword $(wildcard ../../../packages/egfx-audio/native ../../packages/egfx-audio/native ../../egfx-audio/native ../egfx-audio/native))
 
 ifeq ($(UNAME),Darwin)
     MODULE_EXT := dylib
@@ -75,12 +76,15 @@ INC_FLAGS := -I.
 ifneq ($(strip $(EGFX_INCLUDE)),)
     INC_FLAGS += -I$(EGFX_INCLUDE)
 endif
+ifneq ($(strip $(EGFX_AUDIO_ROOT)),)
+    INC_FLAGS += -I$(EGFX_AUDIO_ROOT)/include
+endif
 ifneq ($(strip $(EMACS_INCLUDE)),)
     INC_FLAGS += -I$(EMACS_INCLUDE)
 endif
 
 MODULE := egfx-retro-native.$(MODULE_EXT)
-OBJS := $(OBJ_DIR)/egfx_retro_audio.o $(OBJ_DIR)/egfx_retro_demo.o $(OBJ_DIR)/egfx_retro_module.o
+OBJS := $(OBJ_DIR)/egfx_audio.o $(OBJ_DIR)/egfx_retro_demo.o $(OBJ_DIR)/egfx_retro_module.o
 
 .PHONY: all clean
 
@@ -89,13 +93,13 @@ all: $(MODULE)
 $(OBJ_DIR):
 	mkdir -p $(OBJ_DIR)
 
-$(OBJ_DIR)/egfx_retro_audio.o: egfx_retro_audio.c egfx_retro_audio.h | $(OBJ_DIR)
+$(OBJ_DIR)/egfx_audio.o: $(EGFX_AUDIO_ROOT)/src/egfx_audio.c $(EGFX_AUDIO_ROOT)/include/egfx_audio.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(INC_FLAGS) -c $< -o $@
 
 $(OBJ_DIR)/egfx_retro_demo.o: egfx_retro_demo.c egfx_retro_demo.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(INC_FLAGS) -c $< -o $@
 
-$(OBJ_DIR)/egfx_retro_module.o: egfx_retro_module.c egfx_retro_audio.h egfx_retro_demo.h libretro.h | $(OBJ_DIR)
+$(OBJ_DIR)/egfx_retro_module.o: egfx_retro_module.c $(EGFX_AUDIO_ROOT)/include/egfx_audio.h egfx_retro_demo.h libretro.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(INC_FLAGS) -c $< -o $@
 
 $(MODULE): $(OBJS)
