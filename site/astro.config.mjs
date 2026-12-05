@@ -53,6 +53,14 @@ export default defineConfig({
             { slug: 'egfx-browser' },
           ],
         },
+        {
+          label: 'Game Ecosystem',
+          translations: { 'zh-CN': '游戏生态' },
+          items: [
+            { slug: 'game-ecosystem' },
+            { slug: 'egfx-game' },
+          ],
+        },
       ],
     }),
   ],

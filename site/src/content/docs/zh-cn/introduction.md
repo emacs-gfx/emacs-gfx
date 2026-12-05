@@ -15,8 +15,20 @@ description: Emacs GFX 生态概览、三端原生图形后端与源码安装步
 
 ## 仓库包清单
 
-- **[`egfx`](https://github.com/emacs-gfx/egfx)**：纯 Elisp 60 FPS GPU 交互画布（`egfx-canvas`）、保留式 SDF 场景引擎（`egfx-scene-apply`）、浮动子 frame 实时挖洞遮挡、零轮询 `< 1 ms` 管道事件通道与版本化 C Provider ABI（`egfx_abi.h` v3）。
+### 核心与引擎层（`packages/`）
+
+- **[`egfx`](https://github.com/emacs-gfx/egfx)**：纯 Elisp 60 FPS GPU 交互画布（`egfx-canvas`）、保留式 SDF 场景引擎（`egfx-scene-apply`）、浮动子 frame 实时挖洞遮挡、相对鼠标锁定（Pointer Lock）、原生手柄、`< 1 ms` 管道事件、版本化 C Provider ABI（`egfx_abi.h` v3）与一键预编译下载器（`egfx-install-native`）。
+- **[`egfx-audio`](https://github.com/emacs-gfx/egfx-audio)**：零外部依赖跨平台低延迟 PCM 与 32 声道 BGM/SFX 混音器（CoreAudio / WinMM / PulseAudio）。
+- **[`egfx-wgpu`](https://github.com/emacs-gfx/egfx-wgpu)**：零拷贝 Rust `wgpu` 2.0 直连 GPU 管线，支持 WGSL 热重载、PNG 纹理、16K 硬件实例化 2D Sprite Batch、3D 深度网格与 CRT/Bloom/Vignette 全屏后处理。
+- **[`egfx-game`](https://github.com/emacs-gfx/egfx-game)**：L1 通用 60 Hz GPU 游戏开发框架，内置 Sprite Atlas、Tiled `.tmj` 地图碰撞、粒子、JSON 存档、保存即热重载与 `M-x egfx-new-game` 项目脚手架。
+
+### 应用与游戏运行层（`apps/` 与 `games/`）
+
 - **[`egfx-browser`](https://github.com/emacs-gfx/egfx-browser)**：基于 `egfx` 纯原生子视图容器（`native-container` / `EGFX_GPU_NONE`）的跨平台原生 GUI 浏览器。
+- **[`egfx-arcade`](https://github.com/emacs-gfx/egfx-arcade)**：统一 GPU 封面墙游戏大厅，聚合全部四大内容源，支持搜索、收藏、手柄导航与全局老板键。
+- **[`egfx-retro`](https://github.com/emacs-gfx/egfx-retro)**：原生 Libretro 复古主机与幻想机宿主（`mGBA`、`Snes9x`、`FCEUmm`、`TIC-80`、`WASM-4`、`2048`），含一键核心/卡带安装、4 路手柄、TIFF 存档缩略图与倒带。
+- **[`egfx-webgame`](https://github.com/emacs-gfx/egfx-webgame)**：无边框 WebGL2 / WASM / PICO-8 运行器，内置纯 Elisp COOP/COEP 本地服务器。
+- **[`egfx-doom`](https://github.com/emacs-gfx/egfx-doom)**、**[`egfx-bevy`](https://github.com/emacs-gfx/egfx-bevy)**、**[`egfx-platformer`](https://github.com/emacs-gfx/egfx-platformer)**：原生 C 3D FPS（*Freedoom* / *DOOM*）、零拷贝 Rust Bevy 0.15 ECS 3D 宿主与实时检视器、Kenney CC0 像素平台跳跃游戏。
 
 ## 与 ETAF 的关系
 
