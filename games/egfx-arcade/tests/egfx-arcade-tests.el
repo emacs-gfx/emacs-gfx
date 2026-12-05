@@ -61,7 +61,7 @@
             (unwind-protect
                 (with-current-buffer buf
                   (should (derived-mode-p 'egfx-arcade-mode))
-                  (should (stringp (format-mode-line header-line-format)))
+                  (should (null header-line-format))
                   (egfx-arcade-set-filter 'offline)
                   (egfx-arcade-set-filter 'webgame)
                   (egfx-arcade-set-filter 'favorites)

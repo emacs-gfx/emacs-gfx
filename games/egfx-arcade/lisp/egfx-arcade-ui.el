@@ -28,9 +28,9 @@
 (defvar-local egfx-arcade--scroll-y 0.0)
 (defvar-local egfx-arcade--cols 5)
 (defvar-local egfx-arcade--card-rects nil)
-(defvar-local egfx-arcade--play-btn-rect nil)
-(defvar-local egfx-arcade--aux-btn-rect nil)
+(defvar-local egfx-arcade--ui-hits nil)
 (defvar-local egfx-arcade--hover-idx -1)
+(defvar-local egfx-arcade--hover-ui nil)
 (defvar-local egfx-arcade--return-buf nil)
 
 (defconst egfx-arcade--filters
@@ -38,7 +38,7 @@
     (offline   . "本地")
     (webgame   . "网页")
     (favorites . "收藏"))
-  "Ordered category filter tabs shown in the Arcade `header-line'.")
+  "Ordered category filter tabs shown in the GPU top navigation bar.")
 
 (defun egfx-arcade--ensure-buffer ()
   "Signal `user-error' unless current buffer is a live `egfx-arcade' hub."
@@ -157,18 +157,30 @@
       '(("方向键 / 鼠标" . "游戏操控")
         ("ESC" . "归还焦点给 Emacs"))))))
 
-(defun egfx-arcade--filter-label ()
-  "Return display label for the currently active category filter."
-  (or (cdr (assq egfx-arcade--filter egfx-arcade--filters)) "全部"))
+(defun egfx-arcade--filter-counts ()
+  "Return alist of `(FILTER . COUNT)' across the full Arcade catalog."
+  (let ((all (egfx-arcade-catalog))
+        (c-all 0) (c-off 0) (c-web 0) (c-fav 0))
+    (dolist (g all)
+      (let ((eng (plist-get g :engine))
+            (st (egfx-arcade-game-stats (plist-get g :id))))
+        (setq c-all (1+ c-all))
+        (when (or (plist-get g :offline) (memq eng '(game retro doom)))
+          (setq c-off (1+ c-off)))
+        (when (eq eng 'webgame)
+          (setq c-web (1+ c-web)))
+        (when (plist-get st :favorite)
+          (setq c-fav (1+ c-fav)))))
+    `((all . ,c-all) (offline . ,c-off) (webgame . ,c-web) (favorites . ,c-fav))))
 
 (defun egfx-arcade--redraw ()
-  "Redraw the product-grade 16:9 cover gallery and bottom inspector bar."
+  "Redraw the unified GPU top bar, 16:9 cover gallery, and bottom inspector."
   (when (and egfx-arcade--canvas (egfx-live-p egfx-arcade--canvas))
     (let* ((cv egfx-arcade--canvas)
            (sz (or (egfx-canvas-size cv) '(1200 . 720)))
            (vw (float (max 520 (or (car-safe sz) 1200))))
            (vh (float (max 360 (or (cdr-safe sz) 720))))
-           (top-h 52.0)
+           (top-h 62.0)
            (bar-h 104.0)
            (grid-h (max 160.0 (- vh top-h bar-h)))
            (pad 28.0)
@@ -191,13 +203,16 @@
            (rows-h (if (> total-rows 0)
                        (+ (* total-rows card-h) (* (1- total-rows) gap))
                      0.0))
-           ;; Center gallery vertically with calm breathing room when all rows fit
-           (top-pad (if (and (> total-rows 0) (<= (+ rows-h 40.0) grid-h))
-                        (max 20.0 (floor (* (- grid-h rows-h) 0.44)))
-                      20.0))
+           ;; Center multi-row gallery vertically; anchor single-row filter/search near top
+           (top-pad (if (and (> total-rows 1) (<= (+ rows-h 40.0) grid-h))
+                        (max 24.0 (floor (* (- grid-h rows-h) 0.42)))
+                      28.0))
            (content-h (+ top-pad rows-h 24.0))
            (max-scroll (max 0.0 (- content-h grid-h)))
+           (counts (egfx-arcade--filter-counts))
+           (has-query (not (string-empty-p (string-trim (or egfx-arcade--query "")))))
            (rects nil)
+           (hits nil)
            (cmds nil))
       (setq egfx-arcade--cols cols
             egfx-arcade--selected (max 0 sel)
@@ -213,22 +228,164 @@
             (setq egfx-arcade--scroll-y (min max-scroll (max 0.0 (- rel-bot grid-h)))))))
       ;; Deep calm obsidian canvas
       (push '(clear :color "#0b0f17") cmds)
-      ;; Seamless integrated top header bar
-      (push `(rect :x 0 :y 0 :w ,vw :h ,top-h :fill "#0b0f17") cmds)
-      (push `(rect :x 0 :y ,(- top-h 1.0) :w ,vw :h 1 :fill "#1a2232") cmds)
-      (push `(text :x ,pad :y 16 :text "ARCADE"
-                   :color "#f8fafc" :size 15 :weight bold)
-            cmds)
-      (push `(text :x ,(+ pad 82.0) :y 18
-                   :text ,(if (string-empty-p egfx-arcade--query)
-                              (format "%s  ·  %d" (egfx-arcade--filter-label) n)
-                            (format "搜索「%s」 ·  %d" egfx-arcade--query n))
-                   :color "#64748b" :size 12)
-            cmds)
-      (push `(text :x ,(- vw pad) :y 19
-                   :text "Enter 开始    ? 说明    K 按键    f 收藏"
-                   :color "#526078" :size 11 :align right)
-            cmds)
+      ;; Unified 62px GPU Top Navigation Bar
+      (push `(rect :x 0 :y 0 :w ,vw :h ,top-h :fill "#0d131f") cmds)
+      (push `(rect :x 0 :y ,(- top-h 1.0) :w ,vw :h 1 :fill "#1b2538") cmds)
+      ;; Left Brand Mark + "EGFX ARCADE"
+      (let* ((mid-y (/ top-h 2.0))
+             (bx pad)
+             (by (- mid-y 11.0))
+             (brand-txt "EGFX ARCADE")
+             (brand-w (let ((m (ignore-errors (egfx-measure-text brand-txt :size 15 :weight 'bold))))
+                        (if (and m (numberp (plist-get m :width)))
+                            (float (plist-get m :width))
+                          118.0)))
+             (brand-end (+ bx 32.0 brand-w))
+             ;; Right utility controls: [Search] [按键] [隐藏]
+             (pill-h 34.0)
+             (pill-y (- mid-y (/ pill-h 2.0)))
+             (util-w 58.0)
+             (util-gap 8.0)
+             (hide-x (- vw pad util-w))
+             (keys-x (- hide-x util-gap util-w))
+             (search-w (cond ((>= vw 1120.0) 196.0)
+                             ((>= vw 860.0)  146.0)
+                             (t 112.0)))
+             (search-x (- keys-x util-gap search-w))
+             ;; Center Segmented Category Bar
+             (seg-pad 3.0)
+             (seg-gap 2.0)
+             (seg-item-w (if (>= vw 980.0) 74.0 64.0))
+             (seg-n (length egfx-arcade--filters))
+             (seg-w (+ (* 2.0 seg-pad) (* seg-n seg-item-w) (* (1- seg-n) seg-gap)))
+             (seg-ideal (/ (- vw seg-w) 2.0))
+             (seg-x (max (+ brand-end 18.0) (min (- search-x seg-w 16.0) seg-ideal))))
+        ;; Geometric 2x2 Arcade Grid Emblem
+        (push `(rrect :x ,bx :y ,by :w 22.0 :h 22.0 :radius 6
+                      :fill "#132035" :stroke "#2b4266" :line-width 1.0)
+              cmds)
+        (push `(rrect :x ,(+ bx 5.5)  :y ,(+ by 5.5)  :w 4.5 :h 4.5 :radius 1.2 :fill "#60a5fa") cmds)
+        (push `(rrect :x ,(+ bx 12.0) :y ,(+ by 5.5)  :w 4.5 :h 4.5 :radius 1.2 :fill "#93c5fd") cmds)
+        (push `(rrect :x ,(+ bx 5.5)  :y ,(+ by 12.0) :w 4.5 :h 4.5 :radius 1.2 :fill "#93c5fd") cmds)
+        (push `(rrect :x ,(+ bx 12.0) :y ,(+ by 12.0) :w 4.5 :h 4.5 :radius 1.2 :fill "#38bdf8") cmds)
+        (push `(text :x ,(+ bx 31.0) :y ,mid-y :valign middle
+                     :text ,brand-txt :color "#f8fafc" :size 15 :weight bold)
+              cmds)
+        ;; Segmented Filter Capsule (rendered when viewport has room)
+        (when (<= (+ seg-x seg-w) (- search-x 8.0))
+          (push `(rrect :x ,seg-x :y ,pill-y :w ,seg-w :h ,pill-h :radius 9
+                        :fill "#080c14" :stroke "#1b2436" :line-width 1.0)
+                cmds)
+          (cl-loop for i from 0
+                   for pair in egfx-arcade--filters do
+                   (let* ((sym (car pair))
+                          (lbl (cdr pair))
+                          (cnt (or (cdr (assq sym counts)) 0))
+                          (active (eq egfx-arcade--filter sym))
+                          (hid (cons 'filter sym))
+                          (hovered (and (not active) (equal egfx-arcade--hover-ui hid)))
+                          (ix (+ seg-x seg-pad (* i (+ seg-item-w seg-gap))))
+                          (iy (+ pill-y seg-pad))
+                          (ih (- pill-h (* 2.0 seg-pad)))
+                          (imy (+ iy (/ ih 2.0))))
+                     (push (list hid ix iy seg-item-w ih) hits)
+                     (when (or active hovered)
+                       (push `(rrect :x ,ix :y ,iy :w ,seg-item-w :h ,ih :radius 6.5
+                                     :fill ,(if active "#1e293b" "#131b2b")
+                                     :stroke ,(if active "#334155" "#1c2638")
+                                     :line-width 1.0)
+                             cmds))
+                     (push `(text :x ,(+ ix 11.0) :y ,imy :valign middle
+                                  :text ,lbl
+                                  :color ,(cond (active "#f8fafc")
+                                                (hovered "#cbd5e1")
+                                                (t "#7e8ea8"))
+                                  :size 12
+                                  :weight ,(if active 'bold 'normal))
+                           cmds)
+                     (push `(text :x ,(- (+ ix seg-item-w) 10.0) :y ,imy :valign middle
+                                  :align right
+                                  :text ,(number-to-string cnt)
+                                  :color ,(cond (active "#94a3b8")
+                                                (hovered "#64748b")
+                                                (t "#4c5b73"))
+                                  :size 11)
+                           cmds))))
+        ;; Interactive Search Pill + Magnifier Icon + '/' Keycap or Clear '×'
+        (let* ((s-hov (eq egfx-arcade--hover-ui 'search))
+               (c-hov (eq egfx-arcade--hover-ui 'search-clear))
+               (icon-col (cond (has-query "#93c5fd") (s-hov "#94a3b8") (t "#64748b")))
+               (cx (+ search-x 15.0))
+               (cy (- mid-y 1.0))
+               (badge-sz 20.0)
+               (badge-x (- (+ search-x search-w) badge-sz 7.0))
+               (badge-y (- mid-y (/ badge-sz 2.0))))
+          (when has-query
+            ;; Register clear button BEFORE search box so hit-testing picks it first
+            (push (list 'search-clear badge-x badge-y badge-sz badge-sz) hits))
+          (push (list 'search search-x pill-y search-w pill-h) hits)
+          (push `(rrect :x ,search-x :y ,pill-y :w ,search-w :h ,pill-h :radius 8
+                        :fill ,(cond (has-query "#131e30")
+                                     (s-hov "#111827")
+                                     (t "#080c14"))
+                        :stroke ,(cond (has-query "#3b5278")
+                                       (s-hov "#334155")
+                                       (t "#1c2638"))
+                        :line-width 1.0)
+                cmds)
+          (push `(circle :cx ,cx :cy ,cy :r 4.2 :stroke ,icon-col :line-width 1.4) cmds)
+          (push `(line :x1 ,(+ cx 3.1) :y1 ,(+ cy 3.1)
+                       :x2 ,(+ cx 6.2) :y2 ,(+ cy 6.2)
+                       :stroke ,icon-col :line-width 1.4)
+                cmds)
+          (push `(text :x ,(+ search-x 28.0) :y ,mid-y :valign middle
+                       :text ,(if has-query
+                                  (egfx-arcade--truncate egfx-arcade--query
+                                                         (max 6 (floor (/ (- search-w 62.0) 7.5))))
+                                "搜索游戏…")
+                       :color ,(if has-query "#f8fafc" "#64748b")
+                       :size 12)
+                cmds)
+          (if has-query
+              (progn
+                (push `(rrect :x ,badge-x :y ,badge-y :w ,badge-sz :h ,badge-sz :radius 5
+                              :fill ,(if c-hov "#293750" "#1b263b"))
+                      cmds)
+                (push `(text :x ,(+ badge-x (/ badge-sz 2.0)) :y ,mid-y
+                             :align center :valign middle
+                             :text "×" :color "#cbd5e1" :size 13 :weight bold)
+                      cmds))
+            (push `(rrect :x ,badge-x :y ,badge-y :w ,badge-sz :h ,badge-sz :radius 5
+                          :fill "#121a29" :stroke "#233044" :line-width 1.0)
+                  cmds)
+            (push `(text :x ,(+ badge-x (/ badge-sz 2.0)) :y ,mid-y
+                         :align center :valign middle
+                         :text "/" :color "#64748b" :size 11)
+                  cmds)))
+        ;; Utility Pill: Keys (按键)
+        (let ((kh (eq egfx-arcade--hover-ui 'keys)))
+          (push (list 'keys keys-x pill-y util-w pill-h) hits)
+          (push `(rrect :x ,keys-x :y ,pill-y :w ,util-w :h ,pill-h :radius 8
+                        :fill ,(if kh "#1a2538" "#121a28")
+                        :stroke ,(if kh "#334155" "#1e293b")
+                        :line-width 1.0)
+                cmds)
+          (push `(text :x ,(+ keys-x (/ util-w 2.0)) :y ,mid-y
+                       :align center :valign middle
+                       :text "按键" :color ,(if kh "#f8fafc" "#cbd5e1") :size 12)
+                cmds))
+        ;; Utility Pill: Hide / Mute All (隐藏)
+        (let ((hh (eq egfx-arcade--hover-ui 'hide)))
+          (push (list 'hide hide-x pill-y util-w pill-h) hits)
+          (push `(rrect :x ,hide-x :y ,pill-y :w ,util-w :h ,pill-h :radius 8
+                        :fill ,(if hh "#1a2538" "#121a28")
+                        :stroke ,(if hh "#334155" "#1e293b")
+                        :line-width 1.0)
+                cmds)
+          (push `(text :x ,(+ hide-x (/ util-w 2.0)) :y ,mid-y
+                       :align center :valign middle
+                       :text "隐藏" :color ,(if hh "#e2e8f0" "#94a3b8") :size 12)
+                cmds)))
       ;; Clipped scrollable 16:9 cover gallery
       (push '(save) cmds)
       (push `(clip :x 0 :y ,top-h :w ,vw :h ,grid-h) cmds)
@@ -322,120 +479,130 @@
              (play-h 38.0)
              (aux-w 98.0)
              (aux-h 38.0)
+             (fav-w 38.0)
              (btn-gap 10.0)
              (play-x (- vw pad play-w))
              (play-y (+ bar-y (/ (- bar-h play-h) 2.0)))
+             (play-my (+ play-y (/ play-h 2.0)))
              (aux-x (- play-x btn-gap aux-w))
              (aux-y play-y)
-             (text-max-w (max 240.0 (- aux-x pad 28.0)))
+             (fav-x (- aux-x btn-gap fav-w))
+             (fav-y play-y)
+             (text-max-w (max 240.0 (- fav-x pad 24.0)))
              (text-chars (max 30 (floor (/ text-max-w 7.4)))))
         (push `(rect :x 0 :y ,bar-y :w ,vw :h ,bar-h :fill "#0e1420") cmds)
         (push `(rect :x 0 :y ,bar-y :w ,vw :h 1 :fill "#1d2738") cmds)
-        (if sel-game
-            (let* ((st (egfx-arcade-game-stats (plist-get sel-game :id)))
-                   (plays (plist-get st :plays))
-                   (inst (plist-get sel-game :installed))
-                   (prof (plist-get sel-game :key-profile))
-                   (title (plist-get sel-game :title))
-                   (badge (or (plist-get sel-game :badge) (plist-get sel-game :genre) ""))
-                   (meta (concat badge (if (> plays 0) (format "  ·  %d 次" plays) "")))
-                   (desc (or (plist-get sel-game :summary) (plist-get sel-game :goal) ""))
-                   (ctrl (egfx-arcade--controls-hint sel-game))
-                   (title-w (let ((m (ignore-errors (egfx-measure-text title :size 16 :weight 'bold))))
-                              (if (and m (numberp (plist-get m :width)))
-                                  (float (plist-get m :width))
-                                (* (float (string-width title)) 9.5)))))
-              (setq egfx-arcade--play-btn-rect (list play-x play-y play-w play-h)
-                    egfx-arcade--aux-btn-rect  (list aux-x aux-y aux-w aux-h))
-              (push `(text :x ,pad :y ,(+ bar-y 16.0)
-                           :text ,title
-                           :color "#f8fafc" :size 16 :weight bold)
-                    cmds)
-              (push `(text :x ,(+ pad title-w 16.0) :y ,(+ bar-y 19.0)
-                           :text ,meta
-                           :color "#64748b" :size 11)
-                    cmds)
-              (push `(text :x ,pad :y ,(+ bar-y 45.0)
-                           :text ,(egfx-arcade--truncate desc text-chars)
-                           :color "#cbd5e1" :size 12)
-                    cmds)
-              (push `(text :x ,pad :y ,(+ bar-y 72.0)
-                           :text ,(egfx-arcade--truncate ctrl (+ text-chars 8))
-                           :color "#64748b" :size 11)
-                    cmds)
-              ;; Secondary Ghost Button: Keys / Guide
-              (push `(rrect :x ,aux-x :y ,aux-y :w ,aux-w :h ,aux-h :radius 8
-                            :fill "#161f30" :stroke "#293548" :line-width 1.0)
-                    cmds)
-              (push `(text :x ,(+ aux-x (/ aux-w 2.0)) :y ,(+ aux-y 12.0)
-                           :text ,(if prof "按键设置" "操作说明")
-                           :color "#cbd5e1" :size 12 :align center)
-                    cmds)
-              ;; Primary High-Contrast Product CTA: Start / Install
-              (push `(rrect :x ,play-x :y ,play-y :w ,play-w :h ,play-h :radius 8
-                            :fill "#f1f5f9")
-                    cmds)
-              (push `(text :x ,(+ play-x (/ play-w 2.0)) :y ,(+ play-y 11.0)
-                           :text ,(if inst "开始游戏" "安装并开始")
-                           :color "#0b0f17" :size 13 :weight bold :align center)
-                    cmds))
-          (setq egfx-arcade--play-btn-rect nil
-                egfx-arcade--aux-btn-rect nil)))
-      (setq egfx-arcade--card-rects (nreverse rects))
+        (when sel-game
+          (let* ((st (egfx-arcade-game-stats (plist-get sel-game :id)))
+                 (plays (plist-get st :plays))
+                 (fav (plist-get st :favorite))
+                 (inst (plist-get sel-game :installed))
+                 (prof (plist-get sel-game :key-profile))
+                 (title (plist-get sel-game :title))
+                 (badge (or (plist-get sel-game :badge) (plist-get sel-game :genre) ""))
+                 (meta (concat badge (if (> plays 0) (format "  ·  %d 次" plays) "")))
+                 (desc (or (plist-get sel-game :summary) (plist-get sel-game :goal) ""))
+                 (ctrl (egfx-arcade--controls-hint sel-game))
+                 (fav-hov (eq egfx-arcade--hover-ui 'fav))
+                 (aux-hov (eq egfx-arcade--hover-ui 'aux))
+                 (play-hov (eq egfx-arcade--hover-ui 'play))
+                 (title-w (let ((m (ignore-errors (egfx-measure-text title :size 16 :weight 'bold))))
+                            (if (and m (numberp (plist-get m :width)))
+                                (float (plist-get m :width))
+                              (* (float (string-width title)) 9.5)))))
+            (push (list 'fav fav-x fav-y fav-w play-h) hits)
+            (push (list 'aux aux-x aux-y aux-w aux-h) hits)
+            (push (list 'play play-x play-y play-w play-h) hits)
+            (push `(text :x ,pad :y ,(+ bar-y 16.0)
+                         :text ,title
+                         :color "#f8fafc" :size 16 :weight bold)
+                  cmds)
+            (push `(text :x ,(+ pad title-w 16.0) :y ,(+ bar-y 19.0)
+                         :text ,meta
+                         :color "#64748b" :size 11)
+                  cmds)
+            (push `(text :x ,pad :y ,(+ bar-y 45.0)
+                         :text ,(egfx-arcade--truncate desc text-chars)
+                         :color "#cbd5e1" :size 12)
+                  cmds)
+            (push `(text :x ,pad :y ,(+ bar-y 72.0)
+                         :text ,(egfx-arcade--truncate ctrl (+ text-chars 8))
+                         :color "#64748b" :size 11)
+                  cmds)
+            ;; Favorite Toggle Square Pill
+            (push `(rrect :x ,fav-x :y ,fav-y :w ,fav-w :h ,play-h :radius 8
+                          :fill ,(if fav-hov "#1d293e" "#161f30")
+                          :stroke ,(cond (fav "#594b21") (fav-hov "#384966") (t "#293548"))
+                          :line-width 1.0)
+                  cmds)
+            (push `(text :x ,(+ fav-x (/ fav-w 2.0)) :y ,play-my
+                         :align center :valign middle
+                         :text ,(if fav "★" "☆")
+                         :color ,(if fav "#facc15" (if fav-hov "#e2e8f0" "#94a3b8"))
+                         :size 15)
+                  cmds)
+            ;; Secondary Ghost Button: Keys / Guide
+            (push `(rrect :x ,aux-x :y ,aux-y :w ,aux-w :h ,aux-h :radius 8
+                          :fill ,(if aux-hov "#1d293e" "#161f30")
+                          :stroke ,(if aux-hov "#3b4c68" "#293548")
+                          :line-width 1.0)
+                  cmds)
+            (push `(text :x ,(+ aux-x (/ aux-w 2.0)) :y ,play-my
+                         :align center :valign middle
+                         :text ,(if prof "按键设置" "操作说明")
+                         :color ,(if aux-hov "#f8fafc" "#cbd5e1") :size 12)
+                  cmds)
+            ;; Primary High-Contrast Product CTA: Start / Install
+            (push `(rrect :x ,play-x :y ,play-y :w ,play-w :h ,play-h :radius 8
+                          :fill ,(if play-hov "#ffffff" "#f1f5f9"))
+                  cmds)
+            (push `(text :x ,(+ play-x (/ play-w 2.0)) :y ,play-my
+                         :align center :valign middle
+                         :text ,(if inst "开始游戏" "安装并开始")
+                         :color "#0b0f17" :size 13 :weight bold)
+                  cmds))))
+      (setq egfx-arcade--card-rects (nreverse rects)
+            egfx-arcade--ui-hits (nreverse hits))
       (egfx-draw cv (nreverse cmds)))))
 
 ;; ---------------------------------------------------------------------------
-;; Interaction, Header-Line & Gamepad Navigation
+;; Interaction, Hit-Testing & Gamepad Navigation
 ;; ---------------------------------------------------------------------------
 
-(defun egfx-arcade--hl-btn (label help fn &optional active)
-  "Build header-line filter button LABEL running FN with tooltip HELP.
-Highlight when ACTIVE is non-nil."
-  (let ((map (make-sparse-keymap)))
-    (define-key map [header-line mouse-1]
-                (lambda (ev)
-                  (interactive "e")
-                  (let ((win (posn-window (event-start ev))))
-                    (when (window-live-p win)
-                      (with-selected-window win (funcall fn))))))
-    (propertize label
-                'face (if active
-                          '(:weight bold :foreground "#f8fafc" :underline t)
-                        '(:foreground "#8b9ab0"))
-                'mouse-face 'highlight
-                'help-echo help
-                'local-map map)))
+(defun egfx-arcade--hit-ui (x y)
+  "Return UI control id at canvas point (X, Y), or nil."
+  (cl-loop for item in egfx-arcade--ui-hits
+           for id = (nth 0 item)
+           for rx = (nth 1 item)
+           for ry = (nth 2 item)
+           for rw = (nth 3 item)
+           for rh = (nth 4 item)
+           when (and (>= x rx) (<= x (+ rx rw))
+                     (>= y ry) (<= y (+ ry rh)))
+           return id))
 
-(defun egfx-arcade--render-header-line ()
-  "Render restrained product-grade filter & utility bar in `header-line'."
-  (let ((sep (propertize "   │   " 'face 'shadow)))
-    (concat
-     "  "
-     (mapconcat
-      (lambda (pair)
-        (let ((sym (car pair))
-              (lbl (cdr pair)))
-          (egfx-arcade--hl-btn lbl (format "查看%s" lbl)
-                               (lambda () (egfx-arcade-set-filter sym))
-                               (eq egfx-arcade--filter sym))))
-      egfx-arcade--filters
-      "    ")
-     sep
-     (egfx-arcade--hl-btn
-      (if (string-empty-p egfx-arcade--query) "搜索" (format "搜索: %s" egfx-arcade--query))
-      "按名称或类型搜索 (/)" #'egfx-arcade-search (not (string-empty-p egfx-arcade--query)))
-     "    "
-     (egfx-arcade--hl-btn "按键" "按键设置 (K)"
-                          #'egfx-arcade--open-keys nil)
-     "    "
-     (egfx-arcade--hl-btn "隐藏" "静音并隐藏所有游戏 (B)"
-                          #'egfx-arcade-boss-key nil))))
-
-(defun egfx-arcade--rect-hit-p (rect x y)
-  "Return non-nil when point (X, Y) lies inside RECT `(RX RY RW RH)'."
-  (and rect
-       (>= x (nth 0 rect)) (<= x (+ (nth 0 rect) (nth 2 rect)))
-       (>= y (nth 1 rect)) (<= y (+ (nth 1 rect) (nth 3 rect)))))
+(defun egfx-arcade--dispatch-ui-hit (id)
+  "Invoke action associated with clickable GPU control ID."
+  (pcase id
+    (`(filter . ,sym)
+     (egfx-arcade-set-filter sym))
+    ('search-clear
+     (egfx-arcade-search ""))
+    ('search
+     (call-interactively #'egfx-arcade-search))
+    ('keys
+     (egfx-arcade--open-keys))
+    ('hide
+     (egfx-arcade-boss-key))
+    ('fav
+     (egfx-arcade-favorite-selected))
+    ('aux
+     (let ((g (nth egfx-arcade--selected egfx-arcade--items)))
+       (if (and g (plist-get g :key-profile))
+           (egfx-arcade--open-keys)
+         (egfx-arcade--show-selected-guide))))
+    ('play
+     (egfx-arcade-launch-selected))))
 
 (defun egfx-arcade--hit-card (x y)
   "Return index of card containing canvas point (X, Y), or -1."
@@ -637,7 +804,7 @@ filters `installed', `game', `retro', and `3d'."
               cursor-type nil
               truncate-lines t
               show-trailing-whitespace nil
-              header-line-format '(:eval (egfx-arcade--render-header-line)))
+              header-line-format nil)
   (add-hook 'kill-buffer-hook #'egfx-arcade--cleanup-buffer nil t)
   (add-hook 'egfx-game-keys-change-hook #'egfx-arcade--on-keys-changed))
 
@@ -661,6 +828,7 @@ filters `installed', `game', `retro', and `3d'."
             egfx-arcade--selected 0
             egfx-arcade--scroll-y 0.0
             egfx-arcade--hover-idx -1
+            egfx-arcade--hover-ui nil
             egfx-arcade--canvas
             (egfx-canvas
              :in win
@@ -671,31 +839,28 @@ filters `installed', `game', `retro', and `3d'."
              :on-click (lambda (ev)
                          (when (buffer-live-p buf)
                            (with-current-buffer buf
-                             (let ((px (float (or (plist-get ev :x) -1)))
-                                   (py (float (or (plist-get ev :y) -1))))
-                               (cond
-                                ((egfx-arcade--rect-hit-p egfx-arcade--play-btn-rect px py)
-                                 (egfx-arcade-launch-selected))
-                                ((egfx-arcade--rect-hit-p egfx-arcade--aux-btn-rect px py)
-                                 (let ((g (nth egfx-arcade--selected egfx-arcade--items)))
-                                   (if (and g (plist-get g :key-profile))
-                                       (egfx-arcade--open-keys)
-                                     (egfx-arcade--show-selected-guide))))
-                                (t
+                             (let* ((px (float (or (plist-get ev :x) -1)))
+                                    (py (float (or (plist-get ev :y) -1)))
+                                    (ui-hit (egfx-arcade--hit-ui px py)))
+                               (if ui-hit
+                                   (egfx-arcade--dispatch-ui-hit ui-hit)
                                  (let ((hit (egfx-arcade--hit-card px py)))
                                    (when (>= hit 0)
                                      (if (= hit egfx-arcade--selected)
                                          (egfx-arcade-launch-selected)
                                        (setq egfx-arcade--selected hit)
-                                       (egfx-arcade--redraw))))))))))
+                                       (egfx-arcade--redraw)))))))))
              :on-hover (lambda (ev)
                          (when (buffer-live-p buf)
                            (with-current-buffer buf
-                             (let ((hit (egfx-arcade--hit-card
-                                         (float (or (plist-get ev :x) -1))
-                                         (float (or (plist-get ev :y) -1)))))
-                               (unless (= hit egfx-arcade--hover-idx)
-                                 (setq egfx-arcade--hover-idx hit)
+                             (let* ((px (float (or (plist-get ev :x) -1)))
+                                    (py (float (or (plist-get ev :y) -1)))
+                                    (ui-hit (egfx-arcade--hit-ui px py))
+                                    (card-hit (if ui-hit -1 (egfx-arcade--hit-card px py))))
+                               (when (or (not (equal ui-hit egfx-arcade--hover-ui))
+                                         (/= card-hit egfx-arcade--hover-idx))
+                                 (setq egfx-arcade--hover-ui ui-hit
+                                       egfx-arcade--hover-idx card-hit)
                                  (egfx-arcade--redraw))))))
              :on-wheel (lambda (ev)
                          (when (buffer-live-p buf)
