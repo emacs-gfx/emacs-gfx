@@ -482,7 +482,7 @@
   (should (equal (egfx-native-module-url 'egfx "darwin-arm64")
                  "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-darwin-arm64.dylib"))
   (should (equal (egfx-native-module-url 'egfx-doom "windows-x86_64")
-                 "https://github.com/emacs-gfx/egfx-doom/releases/download/native-v1/egfx-doom-native-v1-windows-x86_64.dll"))
+                 "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-doom-native-v1-windows-x86_64.dll"))
   (should (equal (egfx-native-module-url 'egfx-wgpu "linux-x86_64")
                  "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-linux-x86_64.so"))
   (should-error (egfx-native-module-url 'nonexistent-module) :type 'user-error))

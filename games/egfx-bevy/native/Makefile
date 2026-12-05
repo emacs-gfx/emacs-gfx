@@ -33,8 +33,9 @@ ifeq ($(PLATFORM),macos)
     LDFLAGS += -arch $(ARCH)
   endif
 else ifeq ($(PLATFORM),windows)
+  CC := gcc
   SHLIB_EXT := dll
-  EMACS_INC ?= $(if $(EMACS_ROOT),$(EMACS_ROOT)/include,/ucrt64/include)
+  EMACS_INC ?= $(if $(EMACS_ROOT),$(EMACS_ROOT)/include,$(shell $(EMACS) -Q --batch --eval '(let ((f (locate-file "emacs-module.h" (list (expand-file-name "../include" invocation-directory) (expand-file-name "../../../include" invocation-directory) (expand-file-name "../include" data-directory) (expand-file-name "../../../../include" data-directory))))) (when f (princ (directory-file-name (file-name-directory f)))))' 2>/dev/null))
   LDFLAGS   := -shared -ld3d12 -ldxgi -ld3dcompiler -luser32 -lgdi32 -lole32 -lws2_32 -luserenv -lbcrypt -lntdll -lm
 else
   SHLIB_EXT := so
@@ -48,7 +49,7 @@ endif
 CARGO_TARGET_DIR ?= target
 export CARGO_TARGET_DIR
 CARGO_FLAGS := --release
-RUST_TRIPLE :=
+RUST_TRIPLE ?=
 ifeq ($(PLATFORM),macos)
   ifneq ($(strip $(ARCH)),)
     ifeq ($(ARCH),x86_64)
@@ -56,6 +57,10 @@ ifeq ($(PLATFORM),macos)
     else ifeq ($(ARCH),arm64)
       RUST_TRIPLE := aarch64-apple-darwin
     endif
+  endif
+else ifeq ($(PLATFORM),windows)
+  ifeq ($(strip $(RUST_TRIPLE)),)
+    RUST_TRIPLE := x86_64-pc-windows-gnu
   endif
 endif
 
@@ -69,7 +74,10 @@ else
 endif
 BUILD_DIR := build
 
-CFLAGS := -std=c11 -Wall -Wextra -fPIC -O2 -I$(EGFX_INC) -I$(EMACS_INC)
+CFLAGS := -std=c11 -Wall -Wextra -O2 -I$(EGFX_INC) -I$(EMACS_INC)
+ifneq ($(PLATFORM),windows)
+  CFLAGS += -fPIC
+endif
 ifeq ($(PLATFORM),macos)
   ifneq ($(strip $(ARCH)),)
     CFLAGS += -arch $(ARCH)

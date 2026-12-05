@@ -1,6 +1,8 @@
 # egfx-audio
 
-Shared zero-dependency OS-native game audio library for the `emacs-gfx` ecosystem.
+> Read-only projection of `packages/egfx-audio/` from [`emacs-gfx/emacs-gfx`](https://github.com/emacs-gfx/emacs-gfx). Open issues and PRs in the monorepo.
+
+Shared zero-dependency OS-native audio library for the `emacs-gfx` ecosystem.
 
 ## Architecture
 
@@ -12,8 +14,8 @@ Uses platform-native audio APIs directly with zero third-party libraries:
 
 Two modes share the same native audio core (`native/include/egfx_audio.h`, `native/src/egfx_audio.c`):
 
-1. **Streaming PCM Sink (`egfx_audio_stream_t`)**: lock-free SPSC stereo `int16` ring buffer consumed directly by emulators (`apps/egfx-retro`) and native C game engines (`egfx-doom`).
-2. **32-Voice Stereo Mixer (`egfx_audio_mixer_t`)**: real-time BGM + concurrent SFX mixer with built-in PCM WAV parser, automatic linear resampling, procedural waveform synthesizer (`sine`, `square`, `triangle`, `saw`, `noise`), stereo panning, pitch rate, and global Boss Key mute (`egfx-audio-mute-hook`).
+1. **Streaming PCM Sink (`egfx_audio_stream_t`)**: lock-free SPSC stereo `int16` ring buffer consumed directly by emulators (`games/egfx-retro`) and native C game engines (`games/egfx-doom`).
+2. **32-Voice Stereo Mixer (`egfx_audio_mixer_t`)**: real-time BGM + concurrent SFX mixer with built-in PCM WAV parser, automatic linear resampling, procedural waveform synthesizer (`sine`, `square`, `triangle`, `saw`, `noise`), stereo panning, pitch rate, and global mute hook (`egfx-audio-mute-hook`).
 
 ## Build & Verify
 

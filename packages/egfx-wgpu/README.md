@@ -1,11 +1,14 @@
 # egfx-wgpu
 
-Zero-copy Rust `wgpu` direct-GPU surface and live WGSL shader bridge for GNU Emacs 29.1+, built on `egfx` ABI v3.
+> Read-only projection of `packages/egfx-wgpu/` from [`emacs-gfx/emacs-gfx`](https://github.com/emacs-gfx/emacs-gfx). Open issues and PRs in the monorepo.
+
+Zero-copy Rust `wgpu` direct-GPU surface, 2D/3D hardware renderer, and live WGSL shader bridge for GNU Emacs 29.1+, built on `egfx` ABI v3.
 
 ## Architecture
 
 - **True Zero-Copy GPU Handover**: Adopts `egfx`'s native OS graphics handle via `host->get_raw_handle` (`CAMetalLayer` on macOS, `HWND` on Windows, X11 / Wayland surface on Linux) and presents directly from `wgpu` (`render() => true`) with zero CPU pixel copies.
-- **Native Hardware VSync**: Uses `egfx`'s `:pacing 'vsync` (`CADisplayLink` on macOS 14+, QPC on Windows, Vulkan FIFO on Linux) with automatic 0% idle CPU when hidden.
+- **Non-Blocking Presentation & On-Demand Pacing**: Prefers `Mailbox` / `Immediate` presentation modes so GPU submits never stall Emacs's main thread, with `vsync` or `on-demand` pacing and 0% idle CPU when hidden.
+- **2D Sprite Batch, 3D Mesh & Post-FX**: Hardware-instanced 2D sprite batching (up to 16,384 quads/frame with zero-allocation slice submission), PNG texture uploads, 3D depth-buffered mesh rendering, and built-in CRT / Bloom / Vignette post-processing.
 - **Full `egfx` Integration**: Inherits window scroll clipping, rounded corners, floating-panel occlusion hole-punching, 0-latency pointer/wheel/pinch camera control, and GPU offscreen `egfx-snapshot` readback (`vtable->grab_rgba`).
 - **Live WGSL Hot-Reload**: Compile custom WGSL fragment shaders at runtime via `egfx-wgpu-set-shader` or `M-x egfx-wgpu-live-shader` (`C-c C-c`) with safe GPU validation error scopes.
 

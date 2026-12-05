@@ -22,9 +22,9 @@
     (egfx-audio   :module "egfx-audio-native"    :version "1" :repo "emacs-gfx/egfx-audio")
     (egfx-wgpu    :module "egfx-wgpu-native"     :version "2" :repo "emacs-gfx/egfx-wgpu")
     (egfx-browser :module "egfx-browser-webview" :version "2" :repo "emacs-gfx/egfx-browser")
-    (egfx-retro   :module "egfx-retro-native"    :version "1" :repo "emacs-gfx/egfx-retro")
-    (egfx-doom    :module "egfx-doom-native"     :version "1" :repo "emacs-gfx/egfx-doom")
-    (egfx-bevy    :module "egfx-bevy-native"     :version "1" :repo "emacs-gfx/egfx-bevy"))
+    (egfx-retro   :module "egfx-retro-native"    :version "1" :repo "emacs-gfx/egfx-games")
+    (egfx-doom    :module "egfx-doom-native"     :version "1" :repo "emacs-gfx/egfx-games")
+    (egfx-bevy    :module "egfx-bevy-native"     :version "1" :repo "emacs-gfx/egfx-games"))
   "Catalog of prebuilt `emacs-gfx' native modules for `egfx-install-native'."
   :type '(alist :key-type symbol :value-type plist)
   :group 'egfx)

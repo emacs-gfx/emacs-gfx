@@ -35,7 +35,7 @@ else
     C_OPT := -O2
 endif
 
-RUST_TRIPLE :=
+RUST_TRIPLE ?=
 ifeq ($(UNAME),Darwin)
     ifneq ($(strip $(ARCH)),)
         ifeq ($(ARCH),x86_64)
@@ -43,6 +43,10 @@ ifeq ($(UNAME),Darwin)
         else ifeq ($(ARCH),arm64)
             RUST_TRIPLE := aarch64-apple-darwin
         endif
+    endif
+else ifeq ($(UNAME),Windows)
+    ifeq ($(strip $(RUST_TRIPLE)),)
+        RUST_TRIPLE := x86_64-pc-windows-gnu
     endif
 endif
 

@@ -13,22 +13,29 @@ Every package in this organization requires only stock GNU Emacs 29.1+ with zero
 | **Windows** | Direct3D 11 + DXGI Flip Model + DirectComposition | DirectWrite + Direct2D + WIC | Edge `WebView2` (pure C COM) |
 | **Linux** | Vulkan 1.0+ WSI (X11 / Wayland, GTK4 & GTK3) | Runtime `dlopen` Pango / Cairo / GdkPixbuf | `WebKitGTK` (runtime `dlopen`) |
 
-## Packages in Emacs GFX
+## Packages & Projected Repositories
 
-### Core & Engine Packages (`packages/`)
+Development takes place in the [`emacs-gfx/emacs-gfx`](https://github.com/emacs-gfx/emacs-gfx) monorepo and projects automatically to five read-only standalone repositories:
+
+### Core Infrastructure (`packages/`)
 
 - **[`egfx`](https://github.com/emacs-gfx/egfx)**: Pure-Elisp 60 FPS GPU canvas (`egfx-canvas`), retained native SDF scene engine (`egfx-scene-apply`), floating child-frame occlusion hole-punching, relative Pointer Lock, native Gamepad, `< 1 ms` OS pipe events, versioned C Provider ABI (`egfx_abi.h` v3), and 1-click prebuilt module downloader (`egfx-install-native`).
 - **[`egfx-audio`](https://github.com/emacs-gfx/egfx-audio)**: Zero-dependency OS-native streaming PCM & 32-voice BGM/SFX audio mixer (CoreAudio, WinMM, PulseAudio).
-- **[`egfx-wgpu`](https://github.com/emacs-gfx/egfx-wgpu)**: Zero-copy Rust `wgpu` 2.0 direct-GPU provider with WGSL shader hot-reload, PNG textures, 16K instanced 2D Sprite Batch, 3D depth mesh pipeline, and CRT/Bloom/Vignette Post-FX.
-- **[`egfx-game`](https://github.com/emacs-gfx/egfx-game)**: Universal L1 60 Hz GPU game framework with Sprite Atlases, Tiled `.tmj` tilemaps, collisions, particles, JSON saves, live-coding hot-reload, and `M-x egfx-new-game` project scaffolder.
+- **[`egfx-wgpu`](https://github.com/emacs-gfx/egfx-wgpu)**: Zero-copy Rust `wgpu` direct-GPU provider with WGSL shader hot-reload, PNG textures, 16K instanced 2D Sprite Batch, 3D depth mesh pipeline, non-blocking presentation, and CRT/Bloom/Vignette Post-FX.
 
-### Applications & Game Runtimes (`apps/` & `games/`)
+### Applications (`apps/`)
 
 - **[`egfx-browser`](https://github.com/emacs-gfx/egfx-browser)**: Cross-platform native GUI web browser mounted inside Emacs windows via `egfx`'s GPU-less native container host.
-- **[`egfx-arcade`](https://github.com/emacs-gfx/egfx-arcade)**: Unified GPU cover-wall game hub aggregating all four content springs with search, favorites, gamepad navigation, and a global Boss Key.
-- **[`egfx-retro`](https://github.com/emacs-gfx/egfx-retro)**: Native Libretro console & fantasy-console host (`mGBA`, `Snes9x`, `FCEUmm`, `TIC-80`, `WASM-4`, `2048`) with 1-click core/ROM installer, 4-port Gamepad, TIFF save thumbnails, and rewind.
-- **[`egfx-webgame`](https://github.com/emacs-gfx/egfx-webgame)**: Chromeless WebGL2 / WASM / PICO-8 runner with a built-in pure-Elisp COOP/COEP localhost server.
-- **[`egfx-doom`](https://github.com/emacs-gfx/egfx-doom)**, **[`egfx-bevy`](https://github.com/emacs-gfx/egfx-bevy)**, **[`egfx-platformer`](https://github.com/emacs-gfx/egfx-platformer)**: Native C 3D FPS (*Freedoom* / *DOOM*), zero-copy Rust Bevy 0.15 ECS 3D host with live Emacs inspector, and CC0 Kenney pixel platformer.
+
+### Game Ecosystem (`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games))
+
+All five layered game packages project together into **[`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games)**:
+
+- **`egfx-game`** (L1): 60 Hz 2D GPU game framework (zero-allocation Sprite Batcher, Sprite Atlases, Tiled `.tmj` tilemaps, collisions, particles, JSON saves, live-coding hot-reload, `M-x egfx-new-game`), shared modal controls & arrow-first keybinding manager (`K`), and built-in 3-world pixel platformer *Starlight Meadow*.
+- **`egfx-retro`** (L2): Native Libretro console host (`mGBA`, `Snes9x`, `FCEUmm`, `TIC-80`, `WASM-4`, `2048`) with 1-click core/game installer (*Celeste Classic*, *Apotris*), 4-port Gamepad, TIFF save thumbnails, and rewind.
+- **`egfx-doom`** (L2): Native C 3D DOOM / *Freedoom* FPS host with Pointer Lock mouse turning, Gamepad, 16-channel DMX digital SFX, and 1-click *Freedoom* WAD download.
+- **`egfx-bevy`** (L2): Zero-copy Rust Bevy 0.15 ECS 3D host linking `egfx-wgpu-core` with a live Emacs ECS entity inspector.
+- **`egfx-arcade`** (L3): **EGFX ARCADE** unified GPU cover-wall launcher with integrated 62 px GPU top navigation bar, category filters, instant search, favorites, built-in WebGL2/WASM runner (over optional `egfx-browser` with pure-Elisp COOP/COEP localhost server), and global mute/hide.
 
 ## Relationship with ETAF
 

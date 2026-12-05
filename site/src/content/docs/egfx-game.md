@@ -73,7 +73,7 @@ All sprites in the frame are packed into a single flat float vector and submitte
 - **Audio (`egfx-audio`)**: Load `.wav` clips (`egfx-audio-load-wav`) or synthesize retro chiptune tones (`egfx-audio-make-tone`) and play up to 32 concurrent voices with `egfx-audio-play` / `egfx-audio-play-bgm`.
 - **Particles**: Allocate a pool with `egfx-game-particles-make`, spawn bursts with `egfx-game-particles-burst`, step with `egfx-game-particles-update`, and draw with `egfx-game-draw-particles`.
 - **Persistent Saves**: Store/load player progress as JSON with `(egfx-game-save-data "my-game" plist 1)` and `(egfx-game-load-data "my-game" 1)`.
-- **Universal GPU Post-FX**: Press `F8` (`M-x egfx-game-cycle-postfx`) at runtime to switch live between `none`, `crt` (scanlines + curvature), `bloom`, and `vignette`.
+- **Universal GPU Post-FX**: Press `x` (`M-x egfx-game-cycle-postfx`) at runtime to switch live between `none`, `crt` (scanlines + curvature), `bloom`, and `vignette`.
 
 ## 5. Live-Coding Hot-Reload in Emacs
 
@@ -96,12 +96,14 @@ Publish your game into the unified GPU cover wall with one call:
 ```elisp
 (when (fboundp 'egfx-arcade-register-game)
   (egfx-arcade-register-game
-   (list :id "my-game"
+   (list :id "custom/my-game"
          :title "My GPU Game"
-         :subtitle "Custom 60 FPS Elisp GPU title"
-         :spring 'elisp
-         :accent "#38bdf8"
-         :tags '("arcade" "custom")
-         :installed-fn (lambda () t)
+         :engine 'game
+         :offline t
+         :genre "2D Action"
+         :installed t
+         :goal "Custom 60 FPS Elisp GPU title"
+         :summary "Built with egfx-game and registered into EGFX ARCADE"
+         :key-profile 'game
          :launch-fn #'my-game)))
 ```

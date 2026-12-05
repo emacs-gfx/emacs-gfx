@@ -63,8 +63,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-apple-darwin
-      - name: Setup Rust stable toolchain
-        if: runner.os != 'macOS'
+      - name: Setup Rust stable toolchain (Windows with MinGW GNU target)
+        if: runner.os == 'Windows'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Setup Rust stable toolchain (Linux)
+        if: runner.os == 'Linux'
         uses: dtolnay/rust-toolchain@stable
       - name: Install Emacs 29.1 (Linux/macOS)
         if: runner.os != 'Windows'

@@ -92,6 +92,8 @@ export function landing(language) {
         { label: '高性能保留式场景协议（egfx-scene）', href: '/zh-cn/scene-protocol/' },
         { label: '原生 C / Rust Provider 开发指南', href: '/zh-cn/native-providers/' },
         { label: 'egfx-browser 原生浏览器手册', href: '/zh-cn/egfx-browser/' },
+        { label: '游戏生态与 EGFX ARCADE', href: '/zh-cn/game-ecosystem/' },
+        { label: '用 egfx-game 开发 60 FPS GPU 游戏', href: '/zh-cn/egfx-game/' },
       ],
     };
   }
@@ -186,6 +188,8 @@ export function landing(language) {
       { label: 'Retained Native Scene Protocol (egfx-scene)', href: '/scene-protocol/' },
       { label: 'Native C & Rust Provider Guide (egfx_abi.h)', href: '/native-providers/' },
       { label: 'egfx-browser User Guide', href: '/egfx-browser/' },
+      { label: 'Game Ecosystem & EGFX ARCADE', href: '/game-ecosystem/' },
+      { label: 'Building Games with egfx-game', href: '/egfx-game/' },
     ],
   };
 }

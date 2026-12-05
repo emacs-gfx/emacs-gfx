@@ -2,8 +2,10 @@
 //! hot-reloadable WGSL pipeline compiler, and GPU offscreen snapshot readback.
 
 use crate::abi::EgfxRawWindowHandle;
-#[cfg(not(target_os = "macos"))]
-use crate::abi::{EGFX_PLATFORM_WAYLAND, EGFX_PLATFORM_WIN32, EGFX_PLATFORM_X11};
+#[cfg(target_os = "windows")]
+use crate::abi::EGFX_PLATFORM_WIN32;
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+use crate::abi::{EGFX_PLATFORM_WAYLAND, EGFX_PLATFORM_X11};
 #[cfg(target_os = "macos")]
 use crate::abi::EGFX_PLATFORM_MACOS;
 use crate::shaders::assemble_wgsl;

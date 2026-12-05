@@ -1,6 +1,6 @@
 ---
-title: Game Ecosystem & Arcade Hub
-description: Full-stack native GPU game engine, audio mixer, four content springs, unified cover-wall launcher, and prebuilt binary distribution for GNU Emacs.
+title: Game Ecosystem & EGFX ARCADE
+description: Full-stack native GPU game engine, audio mixer, four content springs, EGFX ARCADE cover-wall launcher, and prebuilt binary distribution for GNU Emacs.
 ---
 
 Emacs GFX ships a complete native game ecosystem for stock **GNU Emacs 29.1+** across macOS (Metal), Windows (Direct3D 11 / 12), and Linux (Vulkan). Every runtime renders straight into an Emacs window at 60 FPS with hardware audio, native gamepad support, and zero OpenGL.
@@ -12,7 +12,7 @@ Emacs GFX ships a complete native game ecosystem for stock **GNU Emacs 29.1+** a
 | **L0 Core Infrastructure (`packages/`)** | `egfx`, `egfx-audio`, `egfx-wgpu` | Domain-agnostic native GPU compositor, child-view containers, focus handoff (`egfx-grab-focus`), relative Pointer Lock, OS Gamepad, 32-voice hardware audio mixer, and Rust `wgpu` 2.0 GPU provider. Zero game business logic. |
 | **L1 Game Foundation (`games/`)** | `egfx-game` | Shared pure-Elisp game layer: centered floating child-frame controls popup (`egfx-game-guide-show`), IoC schema-registered arrow-first keybindings (`egfx-game-keys-register`, `egfx-game-keys-customize`), 60 Hz 2D game engine (lazy `egfx-wgpu`/`egfx-audio`), and built-in 3-world *Starlight Meadow* (`egfx-game-starlight-play`). |
 | **L2 Orthogonal Engine Backends (`games/`)** | `egfx-retro`, `egfx-doom`, `egfx-bevy` | Independent native C/Rust engine hosts with isolated dynamic modules. Each registers its own key profile and controls into `egfx-game`. |
-| **L3 Unified Hub (`games/`)** | `egfx-arcade` | Top-level 16:9 HD cover-art launcher, curated WebGL/HTML5 runner over optional `egfx-browser` (with built-in COOP/COEP localhost server), favorites, playtime stats, and global Boss Key. |
+| **L3 Unified Hub (`games/`)** | `egfx-arcade` | **EGFX ARCADE** full-window 16:9 cover-art launcher with unified GPU top navigation bar, curated WebGL/HTML5 runner over optional `egfx-browser` (with built-in COOP/COEP localhost server), favorites, playtime stats, and global mute/hide. |
 
 ## Four Content Springs
 
@@ -40,17 +40,18 @@ Demonstrates direct adoption of mature C and Rust game engines over `egfx_abi.h`
 
 Build native 60 FPS 2D games directly in Emacs Lisp with hardware-instanced sprites, Tiled `.tmj` levels, GPU Post-FX, and save-on-edit hot-reload. See the [Building Games with `egfx-game`](/egfx-game/) guide for a complete walkthrough, or run `M-x egfx-game-starlight-play` to play *Starlight Meadow*, the built-in 3-world Kenney CC0 pixel platformer (*Sunny Meadow*, *Sunset Canyon*, and *Starlight Peaks*).
 
-## Unified Game Hub (`egfx-arcade`)
+## EGFX ARCADE (`egfx-arcade`)
 
-Launch curated, visually verified offline and WebGL titles (*Starlight Meadow*, *Freedoom: Phase 1*, *Celeste Classic*, *Apotris*, *Slow Roads*, *Townscaper*, *shapez*, *TETR.IO*, *Lichess*, *2048*) from a real 16:9 HD cover-art gallery:
+All five game packages (`egfx-game`, `egfx-retro`, `egfx-doom`, `egfx-bevy`, `egfx-arcade`) project together to **[`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games)**. Launch curated offline and WebGL titles (*Starlight Meadow*, *Freedoom: Phase 1*, *Celeste Classic*, *Apotris*, *Slow Roads*, *Townscaper*, *shapez*, *TETR.IO*, *Lichess*, *2048*) from the 16:9 cover gallery:
 
 ```elisp
 M-x egfx-arcade
 ```
 
-- **Navigation & Live Controls Preview**: Arrow keys / `hjkl`, mouse hover/click/wheel, or Gamepad D-pad + `A` to launch. A persistent bottom preview bar shows each title's gameplay goal and live keybindings before launch, and every game opens with a centered floating child-frame controls popup (`Enter` / `ESC` dismisses straight into raw game focus).
-- **Arrow-First Customizable Keybindings**: All local engines (`egfx-game`, `egfx-retro`, `egfx-doom`) register their own arrow-first schemas into `egfx-game-keys` with zero hardcoded WASD. Press `K` (or run `M-x egfx-game-keys-customize`) to rebind any action in a centered floating modal with instant live reload and JSON persistence (`~/.emacs.d/egfx-game/keybindings.json`).
-- **Discovery & Global Boss Key**: Filter by category (`All`, `Offline`, `WebGL`, `Favorites`), search by title or genre (`/`), star favorites (`f`), and press `B` (`egfx-arcade-boss-key`) to mute audio, pause every active game, and return straight to code.
+- **Unified GPU Top Bar & Inspector Dock**: A single 62 px GPU navigation bar provides the `EGFX ARCADE` brand mark, segmented category filters (`全部` / `本地` / `网页` / `收藏`) with live counts, an interactive search box with clear button (`/`), and quick `按键` / `隐藏` actions. A persistent bottom dock displays live controls, description, favorite toggle, and launch CTA.
+- **Zero-Friction Startup & On-Demand Controls**: Games launch directly into gameplay with immediate keyboard response; press `?` at any time to toggle the centered controls overlay and `ESC` to return keyboard focus to Emacs.
+- **Arrow-First Customizable Keybindings**: Local engines (`egfx-game`, `egfx-retro`, `egfx-doom`) register their own arrow-first schemas into `egfx-game-keys`. Press `K` (or `M-x egfx-game-keys-customize`) to rebind any action in a centered modal with instant live reload and JSON persistence (`~/.emacs.d/egfx-game/keybindings.json`).
+- **Global Mute & Hide**: Press `B` (`egfx-arcade-boss-key`) or click `隐藏` to mute audio, pause every running game, and return to code.
 
 ## Zero-Compiler Prebuilt Distribution
 

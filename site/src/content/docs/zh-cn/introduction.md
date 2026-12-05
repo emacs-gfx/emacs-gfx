@@ -13,22 +13,29 @@ description: Emacs GFX 生态概览、三端原生图形后端与源码安装步
 | **Windows** | Direct3D 11 + DXGI Flip Model + DirectComposition | DirectWrite + Direct2D + WIC | Edge `WebView2`（纯 C COM） |
 | **Linux** | Vulkan 1.0+ WSI（X11 / Wayland，兼容 GTK4 与 GTK3） | 运行时 `dlopen` Pango / Cairo / GdkPixbuf | `WebKitGTK`（运行时 `dlopen`） |
 
-## 仓库包清单
+## 仓库包清单与独立投影仓
 
-### 核心与引擎层（`packages/`）
+开发在 [`emacs-gfx/emacs-gfx`](https://github.com/emacs-gfx/emacs-gfx) 主仓统一维护，按安装边界自动投影到 5 个只读独立仓库：
 
-- **[`egfx`](https://github.com/emacs-gfx/egfx)**：纯 Elisp 60 FPS GPU 交互画布（`egfx-canvas`）、保留式 SDF 场景引擎（`egfx-scene-apply`）、浮动子 frame 实时挖洞遮挡、相对鼠标锁定（Pointer Lock）、原生手柄、`< 1 ms` 管道事件、版本化 C Provider ABI（`egfx_abi.h` v3）与一键预编译下载器（`egfx-install-native`）。
+### 通用基础设施层（`packages/`）
+
+- **[`egfx`](https://github.com/emacs-gfx/egfx)**：纯 Elisp 60 FPS GPU 交互画布（`egfx-canvas`）、保留式 SDF 场景引擎（`egfx-scene-apply`）、浮动子 frame 实时挖洞遮挡、相对鼠标锁定（Pointer Lock）、原生手柄、`< 1 ms` 管道事件、版本化 C Provider ABI（`egfx_abi.h` v3）与预编译模块下载器（`egfx-install-native`）。
 - **[`egfx-audio`](https://github.com/emacs-gfx/egfx-audio)**：零外部依赖跨平台低延迟 PCM 与 32 声道 BGM/SFX 混音器（CoreAudio / WinMM / PulseAudio）。
-- **[`egfx-wgpu`](https://github.com/emacs-gfx/egfx-wgpu)**：零拷贝 Rust `wgpu` 2.0 直连 GPU 管线，支持 WGSL 热重载、PNG 纹理、16K 硬件实例化 2D Sprite Batch、3D 深度网格与 CRT/Bloom/Vignette 全屏后处理。
-- **[`egfx-game`](https://github.com/emacs-gfx/egfx-game)**：L1 通用 60 Hz GPU 游戏开发框架，内置 Sprite Atlas、Tiled `.tmj` 地图碰撞、粒子、JSON 存档、保存即热重载与 `M-x egfx-new-game` 项目脚手架。
+- **[`egfx-wgpu`](https://github.com/emacs-gfx/egfx-wgpu)**：零拷贝 Rust `wgpu` 直连 GPU 管线，支持 WGSL 热重载、PNG 纹理、16K 硬件实例化 2D Sprite 合批、3D 深度网格、非阻塞呈现与 CRT/Bloom/Vignette 全屏后处理。
 
-### 应用与游戏运行层（`apps/` 与 `games/`）
+### 独立应用层（`apps/`）
 
 - **[`egfx-browser`](https://github.com/emacs-gfx/egfx-browser)**：基于 `egfx` 纯原生子视图容器（`native-container` / `EGFX_GPU_NONE`）的跨平台原生 GUI 浏览器。
-- **[`egfx-arcade`](https://github.com/emacs-gfx/egfx-arcade)**：统一 GPU 封面墙游戏大厅，聚合全部四大内容源，支持搜索、收藏、手柄导航与全局老板键。
-- **[`egfx-retro`](https://github.com/emacs-gfx/egfx-retro)**：原生 Libretro 复古主机与幻想机宿主（`mGBA`、`Snes9x`、`FCEUmm`、`TIC-80`、`WASM-4`、`2048`），含一键核心/卡带安装、4 路手柄、TIFF 存档缩略图与倒带。
-- **[`egfx-webgame`](https://github.com/emacs-gfx/egfx-webgame)**：无边框 WebGL2 / WASM / PICO-8 运行器，内置纯 Elisp COOP/COEP 本地服务器。
-- **[`egfx-doom`](https://github.com/emacs-gfx/egfx-doom)**、**[`egfx-bevy`](https://github.com/emacs-gfx/egfx-bevy)**、**[`egfx-platformer`](https://github.com/emacs-gfx/egfx-platformer)**：原生 C 3D FPS（*Freedoom* / *DOOM*）、零拷贝 Rust Bevy 0.15 ECS 3D 宿主与实时检视器、Kenney CC0 像素平台跳跃游戏。
+
+### 游戏生态层（`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games)）
+
+全部 5 个分层游戏包整体聚合投影到 **[`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games)**：
+
+- **`egfx-game`**（L1）：60 Hz 2D GPU 游戏框架（零每帧分配合批、Sprite Atlas、Tiled `.tmj` 地图碰撞、粒子、JSON 存档、热重载、`M-x egfx-new-game`）、共享居中说明弹窗与方向键优先改键（`K`），内置 3 世界像素平台跳跃游戏 *Starlight Meadow*。
+- **`egfx-retro`**（L2）：原生 Libretro 复古主机宿主（`mGBA`、`Snes9x`、`FCEUmm`、`TIC-80`、`WASM-4`、`2048`），含一键核心与开源 GBA 作品安装（*Celeste Classic*、*Apotris*）、4 路手柄、TIFF 存档缩略图与倒带。
+- **`egfx-doom`**（L2）：原生 C 3D DOOM / *Freedoom* 射击宿主，含 Pointer Lock 鼠标转向、原生手柄、16 声道 DMX 音效与一键下载 *Freedoom* WAD。
+- **`egfx-bevy`**（L2）：零拷贝 Rust Bevy 0.15 ECS 3D 宿主，配套 Emacs 实时实体检视器。
+- **`egfx-arcade`**（L3）：**EGFX ARCADE** 统一 GPU 封面墙启动器，提供一体式 62 px GPU 顶栏、分类筛选、即时搜索、收藏统计、基于可选 `egfx-browser` 的 WebGL2/WASM 运行器（内置纯 Elisp COOP/COEP 本地服务器）与全局静音隐藏。
 
 ## 与 ETAF 的关系
 

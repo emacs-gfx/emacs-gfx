@@ -73,7 +73,7 @@ M-x egfx-new-game RET star-hopper RET ~/games/ RET
 - **多声道音频（`egfx-audio`）**：支持 `egfx-audio-load-wav` 加载音效或 `egfx-audio-make-tone` 合成芯片音效，通过 `egfx-audio-play` / `egfx-audio-play-bgm` 并发混音 32 路声道。
 - **粒子系统**：`egfx-game-particles-make` 建池，`egfx-game-particles-burst` 爆发粒子，`egfx-game-particles-update` 与 `egfx-game-draw-particles` 更新并合批绘制。
 - **JSON 存档**：用 `(egfx-game-save-data "my-game" plist 1)` 与 `(egfx-game-load-data "my-game" 1)` 读写多槽位进度。
-- **全屏 GPU 后处理**：运行中按 `F8`（`M-x egfx-game-cycle-postfx`）即时切换 `none`、`crt`（扫描线 + 曲率）、`bloom` 与 `vignette`。
+- **全屏 GPU 后处理**：运行中按 `x`（`M-x egfx-game-cycle-postfx`）即时切换 `none`、`crt`（扫描线 + 曲率）、`bloom` 与 `vignette`。
 
 ## 5. Emacs 原生实时热重载
 
@@ -96,12 +96,14 @@ M-x egfx-new-game RET star-hopper RET ~/games/ RET
 ```elisp
 (when (fboundp 'egfx-arcade-register-game)
   (egfx-arcade-register-game
-   (list :id "my-game"
+   (list :id "custom/my-game"
          :title "My GPU Game"
-         :subtitle "自制 60 FPS Elisp GPU 作品"
-         :spring 'elisp
-         :accent "#38bdf8"
-         :tags '("arcade" "custom")
-         :installed-fn (lambda () t)
+         :engine 'game
+         :offline t
+         :genre "2D 动作"
+         :installed t
+         :goal "自制 60 FPS Elisp GPU 作品"
+         :summary "基于 egfx-game 编写并注册进 EGFX ARCADE"
+         :key-profile 'game
          :launch-fn #'my-game)))
 ```

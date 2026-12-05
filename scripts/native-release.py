@@ -78,7 +78,7 @@ NATIVE_PACKAGES = {
     "egfx-retro": {
         "module": "egfx-retro-native",
         "version": "1",
-        "repo": "emacs-gfx/egfx-retro",
+        "repo": "emacs-gfx/egfx-games",
         "description": "Libretro console host dynamic module with 4-port Gamepad, rewind ring buffer, and shared egfx-audio sink.",
         "platforms": ("darwin-arm64", "darwin-x86_64", "linux-x86_64", "linux-arm64", "windows-x86_64"),
         "smoke": (
@@ -92,7 +92,7 @@ NATIVE_PACKAGES = {
     "egfx-doom": {
         "module": "egfx-doom-native",
         "version": "1",
-        "repo": "emacs-gfx/egfx-doom",
+        "repo": "emacs-gfx/egfx-games",
         "description": "Native 3D DOOM / Freedoom FPS provider over egfx ABI v3 with Pointer Lock, Gamepad, and DMX digital SFX.",
         "platforms": ("darwin-arm64", "darwin-x86_64", "linux-x86_64", "linux-arm64", "windows-x86_64"),
         "smoke": (
@@ -121,7 +121,7 @@ NATIVE_PACKAGES = {
     "egfx-bevy": {
         "module": "egfx-bevy-native",
         "version": "1",
-        "repo": "emacs-gfx/egfx-bevy",
+        "repo": "emacs-gfx/egfx-games",
         "rust": True,
         "description": "Zero-copy Bevy 0.15 ECS 3D host prototype mounted on egfx via egfx-wgpu-core.",
         "platforms": ("darwin-arm64", "darwin-x86_64", "linux-x86_64", "linux-arm64", "windows-x86_64"),

@@ -3,7 +3,13 @@
 <p align="center">
   <a href="https://github.com/emacs-gfx/emacs-gfx"><img src="https://img.shields.io/badge/monorepo-emacs--gfx-0284c7" alt="Monorepo"></a>
   <a href="https://github.com/emacs-gfx/egfx"><img src="https://img.shields.io/badge/engine-egfx-0ea5e9" alt="Core Engine"></a>
+  <a href="https://github.com/emacs-gfx/egfx-wgpu"><img src="https://img.shields.io/badge/gpu-egfx--wgpu-0ea5e9" alt="wgpu Provider"></a>
+  <a href="https://github.com/emacs-gfx/egfx-audio"><img src="https://img.shields.io/badge/audio-egfx--audio-0ea5e9" alt="Audio Mixer"></a>
   <a href="https://github.com/emacs-gfx/egfx-browser"><img src="https://img.shields.io/badge/app-egfx--browser-0ea5e9" alt="Native Browser"></a>
+  <a href="https://github.com/emacs-gfx/egfx-games"><img src="https://img.shields.io/badge/games-egfx--games-0ea5e9" alt="Games Ecosystem"></a>
+</p>
+
+<p align="center">
   <a href="https://emacs-gfx.github.io"><img src="https://img.shields.io/badge/docs-emacs--gfx.github.io-0284c7" alt="Documentation"></a>
   <img src="https://img.shields.io/badge/Emacs-29.1%2B-0284c7" alt="Emacs 29.1+">
   <a href="https://t.me/vhkdzszh"><img src="https://img.shields.io/badge/Telegram-@vhkdzszh-26A5E4?logo=telegram&logoColor=white" alt="Telegram channel"></a>
@@ -14,22 +20,45 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io">Website &amp; Manual</a>
 </p>
 
-**Emacs GFX (`egfx`)** is the official monorepo for a standalone, hardware-accelerated native graphics engine, zero-copy OS child-view container host, and native GUI applications for stock **GNU Emacs 29.1+**.
+**Emacs GFX (`egfx`)** is the official monorepo for a standalone, hardware-accelerated native graphics engine, zero-copy OS child-view container host, native GUI web browser, and cross-platform 60 FPS game ecosystem for stock **GNU Emacs 29.1+**.
 
-All packages in this organization depend exclusively on stock GNU Emacs 29.1+ (zero external UI framework dependencies) and run natively on modern platform graphics stacks with **zero OpenGL**:
+All packages depend exclusively on stock GNU Emacs 29.1+ (zero external UI framework dependencies) and run natively on modern platform graphics stacks with **zero OpenGL**:
 
-| Platform | Native GPU Pipeline | Text & Image Engine | Native Container (`egfx-browser`) |
+| Platform | Native GPU Pipeline | Text & Image Engine | Native Container (`egfx-browser`) | Native Audio (`egfx-audio`) |
+| --- | --- | --- | --- | --- |
+| **macOS** | Cocoa + Metal (`CAMetalLayer`) | CoreText + ImageIO (sRGB) | `WKWebView` (`WebKit.framework`) | CoreAudio (`AudioQueue`) |
+| **Windows** | Direct3D 11 / 12 + DXGI Flip Model + DirectComposition | DirectWrite + Direct2D + WIC | Edge `WebView2` (pure C COM) | WinMM (`waveOut`) |
+| **Linux** | Vulkan 1.0+ WSI (X11 / Wayland, GTK4 / GTK3) | Runtime `dlopen` Pango / Cairo / GdkPixbuf | `WebKitGTK` (runtime `dlopen`) | PulseAudio (`dlopen`) |
+
+## Repository Layout & Projected Repositories
+
+Development, issues, and pull requests happen in this monorepo (`emacs-gfx/emacs-gfx`). Stable installation surfaces are projected automatically to five read-only GitHub repositories:
+
+### Core Infrastructure (`packages/`)
+
+| Package | Path | Projected Repo | Description |
 | --- | --- | --- | --- |
-| **macOS** | Cocoa + Metal (`CAMetalLayer`) | CoreText + ImageIO (sRGB) | `WKWebView` (`WebKit.framework`) |
-| **Windows** | Direct3D 11 + DXGI Flip Model + DirectComposition | DirectWrite + Direct2D + WIC | Edge `WebView2` (pure C COM) |
-| **Linux** | Vulkan 1.0+ WSI (X11 / Wayland, GTK4 / GTK3) | Runtime `dlopen` Pango / Cairo / GdkPixbuf | `WebKitGTK` (runtime `dlopen`) |
+| **`egfx`** | [`packages/egfx`](packages/egfx) | [emacs-gfx/egfx](https://github.com/emacs-gfx/egfx) | Pure-Elisp 60 FPS GPU canvas, retained SDF scene protocol, floating child-frame occlusion hole-punching, relative Pointer Lock, native Gamepad, `< 1 ms` pipe events, prebuilt installer (`egfx-install-native`), and C/Rust Provider ABI (`egfx_abi.h` v3) |
+| **`egfx-audio`** | [`packages/egfx-audio`](packages/egfx-audio) | [emacs-gfx/egfx-audio](https://github.com/emacs-gfx/egfx-audio) | Zero-dependency OS-native streaming PCM sink and 32-voice stereo BGM/SFX mixer with global mute hook |
+| **`egfx-wgpu`** | [`packages/egfx-wgpu`](packages/egfx-wgpu) | [emacs-gfx/egfx-wgpu](https://github.com/emacs-gfx/egfx-wgpu) | Zero-copy Rust `wgpu` direct-GPU provider with live WGSL hot-reload, PNG textures, 16K instanced 2D sprite batching, 3D depth meshes, and CRT/Bloom/Vignette post-processing |
 
-## Packages
+### Applications (`apps/`)
 
-| Package | Path | Standalone Repo | Description |
+| Package | Path | Projected Repo | Description |
 | --- | --- | --- | --- |
-| **`egfx`** | [`packages/egfx`](packages/egfx) | [emacs-gfx/egfx](https://github.com/emacs-gfx/egfx) | Pure-Elisp 60 FPS GPU canvas, retained SDF scene protocol, floating child-frame occlusion hole-punching, `< 1 ms` pipe events, and C/Rust Provider ABI (`egfx_abi.h` v3) |
-| **`egfx-browser`** | [`apps/egfx-browser`](apps/egfx-browser) | [emacs-gfx/egfx-browser](https://github.com/emacs-gfx/egfx-browser) | Cross-platform native GUI web browser mounted inside Emacs windows via `egfx`'s GPU-less native container host |
+| **`egfx-browser`** | [`apps/egfx-browser`](apps/egfx-browser) | [emacs-gfx/egfx-browser](https://github.com/emacs-gfx/egfx-browser) | Cross-platform native OS WebView browser mounted inside Emacs windows with Link Hints, Edit with Emacs, Reader mode, SQLite history, adblock, and multi-profile isolation |
+
+### Game Ecosystem (`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games))
+
+All five layered game packages project together to **[emacs-gfx/egfx-games](https://github.com/emacs-gfx/egfx-games)** so players and game authors install the complete suite from one repository:
+
+| Layer | Package | Path | Description |
+| --- | --- | --- | --- |
+| **L1 Foundation** | **`egfx-game`** | [`games/egfx-game`](games/egfx-game) | 60 Hz 2D GPU game framework (Sprite Atlases, Tiled `.tmj` tilemaps, collisions, particles, JSON saves, hot-reload, `M-x egfx-new-game`), shared modal guide & arrow-first keybinding customizer, and built-in 3-world platformer *Starlight Meadow* |
+| **L2 Runtime** | **`egfx-retro`** | [`games/egfx-retro`](games/egfx-retro) | Native Libretro console host (`mGBA`, `Snes9x`, `FCEUmm`, `TIC-80`, `WASM-4`, `2048`) with 1-click core/game installer (*Celeste Classic*, *Apotris*), 4-port Gamepad, TIFF save-state thumbnails, and rewind |
+| **L2 Runtime** | **`egfx-doom`** | [`games/egfx-doom`](games/egfx-doom) | Native C 3D DOOM / *Freedoom* FPS host with Pointer Lock mouse turning, Gamepad, 16-channel DMX digital SFX, and 1-click *Freedoom* WAD download |
+| **L2 Runtime** | **`egfx-bevy`** | [`games/egfx-bevy`](games/egfx-bevy) | Zero-copy Rust Bevy 0.15 ECS 3D host linking `egfx-wgpu-core` directly onto `egfx`, paired with a live Emacs ECS entity inspector |
+| **L3 Hub** | **`egfx-arcade`** | [`games/egfx-arcade`](games/egfx-arcade) | **EGFX ARCADE** unified GPU cover-wall launcher with integrated top bar, category filters, instant search, favorites, built-in WebGL2/WASM runner (with pure-Elisp COOP/COEP localhost server over optional `egfx-browser`), and global mute/hide |
 
 ## Quick Start
 
@@ -40,11 +69,22 @@ make native
 make check
 ```
 
+Or install prebuilt native modules directly inside GUI Emacs without a local C/Rust toolchain via `M-x egfx-install-native`.
+
 ```elisp
+;; Core engine + native browser:
 (add-to-list 'load-path "/path/to/emacs-gfx/packages/egfx")
 (add-to-list 'load-path "/path/to/emacs-gfx/apps/egfx-browser")
 (require 'egfx)
 (require 'egfx-browser)
+
+;; Optional: add the game ecosystem and launch EGFX ARCADE:
+(dolist (dir '("packages/egfx-audio" "packages/egfx-wgpu"
+               "games/egfx-game" "games/egfx-retro"
+               "games/egfx-doom" "games/egfx-bevy" "games/egfx-arcade"))
+  (add-to-list 'load-path (expand-file-name dir "/path/to/emacs-gfx")))
+(require 'egfx-arcade)
+;; M-x egfx-arcade
 ```
 
 Run `M-x egfx-doctor` and `M-x egfx-browser-doctor` inside GUI Emacs to verify native backend readiness.
@@ -52,8 +92,9 @@ Run `M-x egfx-doctor` and `M-x egfx-browser-doctor` inside GUI Emacs to verify n
 ## Documentation & Website
 
 - **Online Manual & Showcase**: [https://emacs-gfx.github.io](https://emacs-gfx.github.io) (English & 简体中文)
-- **Website Source**: [`site/`](site) (Astro + Starlight)
+- **Game Ecosystem Guide**: [Game Ecosystem & EGFX ARCADE](https://emacs-gfx.github.io/game-ecosystem/) · [Building Games with `egfx-game`](https://emacs-gfx.github.io/egfx-game/)
 - **Native Provider Guide (C / Rust)**: [Native Providers](https://emacs-gfx.github.io/native-providers/)
+- **Website Source**: [`site/`](site) (Astro + Starlight)
 - **Sibling Ecosystem**: [ETAF](https://etaf.top) optionally consumes `egfx` for GPU surfaces and hardware video overlays while `emacs-gfx` remains 100% standalone.
 
 ## License
