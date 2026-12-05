@@ -27,6 +27,12 @@ ifeq ($(PLATFORM),macos)
   LDFLAGS   := -shared -Wl,-install_name,egfx-doom-native.dylib \
                -framework CoreAudio -framework AudioToolbox -framework CoreFoundation \
                -lpthread -lm
+  ifeq ($(PORTABLE),1)
+    LDFLAGS += -mmacosx-version-min=12.0
+  endif
+  ifneq ($(strip $(ARCH)),)
+    LDFLAGS += -arch $(ARCH)
+  endif
   DG_PLAT_FLAGS := -DNORMALUNIX -D_DEFAULT_SOURCE
 else ifeq ($(PLATFORM),windows)
   SHLIB_EXT := dll
@@ -53,6 +59,14 @@ BUILD_DIR := build
 DG_DIR := doomgeneric
 
 COMMON_CFLAGS := -fPIC -O2 -I. -I$(DG_DIR) -I$(EGFX_INC) -I$(EGFX_AUDIO_INC) -I$(EMACS_INC)
+ifeq ($(PLATFORM),macos)
+  ifeq ($(PORTABLE),1)
+    COMMON_CFLAGS += -mmacosx-version-min=12.0
+  endif
+  ifneq ($(strip $(ARCH)),)
+    COMMON_CFLAGS += -arch $(ARCH)
+  endif
+endif
 OUR_CFLAGS    := -std=c11 -Wall -Wextra $(COMMON_CFLAGS) -DFEATURE_SOUND -DEGFX_DOOM_EMBEDDED
 # Upstream 1993 Doom C core compiled cleanly with noise-free flags (-w works on clang & gcc)
 DG_CFLAGS     := $(COMMON_CFLAGS) -DFEATURE_SOUND -DEGFX_DOOM_EMBEDDED -DSNDSERV $(DG_PLAT_FLAGS) -w

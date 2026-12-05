@@ -215,6 +215,27 @@
 ;; Function: egfx-scene-stats (canvas)
 ;; Return retained scene counters `(:items N :groups G :gen K)' for CANVAS.
 ;;;###autoload (autoload 'egfx-scene-stats "egfx" nil nil)
+;;
+;; --- Prebuilt Native Module Installer ---
+;;
+;; Variable: egfx-native-release-catalog
+;; Catalog of prebuilt `emacs-gfx' native modules downloadable via `egfx-install-native'.
+;;
+;; Function: egfx-native-platform (&optional sys-type sys-config)
+;; Return canonical prebuilt platform tag (e.g. "darwin-arm64").
+;;;###autoload (autoload 'egfx-native-platform "egfx" nil nil)
+;;
+;; Function: egfx-native-cache-dir ()
+;; Return user cache root for prebuilt `emacs-gfx' native modules.
+;;;###autoload (autoload 'egfx-native-cache-dir "egfx" nil nil)
+;;
+;; Function: egfx-native-module-url (package &optional platform)
+;; Return official prebuilt release download URL for PACKAGE on PLATFORM.
+;;;###autoload (autoload 'egfx-native-module-url "egfx" nil nil)
+;;
+;; Function: egfx-install-native (package &optional force expected-sha256)
+;; Download and install the prebuilt native dynamic module for PACKAGE.
+;;;###autoload (autoload 'egfx-install-native "egfx" nil t)
 
 ;;; Code:
 
@@ -248,9 +269,10 @@
 (require 'egfx-surface)
 (require 'egfx-2d)
 
-;; Public pure-Elisp canvas & retained scene API
+;; Public pure-Elisp canvas, retained scene & prebuilt native installer API
 (require 'egfx-canvas)
 (require 'egfx-scene)
+(require 'egfx-install)
 
 (provide 'egfx)
 ;;; egfx.el ends here

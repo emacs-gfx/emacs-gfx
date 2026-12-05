@@ -219,6 +219,10 @@
 ;; Function: egfx-game-cycle-postfx ()
 ;; Cycle GPU Post-FX (`none' -> `crt' -> `bloom' -> `vignette') in current game.
 ;;;###autoload (autoload 'egfx-game-cycle-postfx "egfx-game" nil t)
+;;
+;; Function: egfx-new-game (name directory)
+;; Scaffold a new runnable `egfx-game' project named NAME inside DIRECTORY.
+;;;###autoload (autoload 'egfx-new-game "egfx-game" nil t)
 
 ;;; Code:
 
@@ -250,6 +254,7 @@
 (require 'egfx-game-world)
 (require 'egfx-game-draw)
 (require 'egfx-game-host)
+(require 'egfx-game-scaffold)
 
 (provide 'egfx-game)
 ;;; egfx-game.el ends here

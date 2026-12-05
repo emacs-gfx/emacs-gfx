@@ -61,6 +61,78 @@ NATIVE_PACKAGES = {
             '  (error "egfx-browser--native-register-egfx missing")))'
         ),
     },
+    "egfx-audio": {
+        "module": "egfx-audio-native",
+        "version": "1",
+        "repo": "emacs-gfx/egfx-audio",
+        "description": "Zero-dependency OS-native low-latency streaming PCM & 32-voice BGM/SFX audio mixer (CoreAudio, WinMM waveOut, dlopen PulseAudio).",
+        "platforms": ("darwin-arm64", "darwin-x86_64", "linux-x86_64", "linux-arm64", "windows-x86_64"),
+        "smoke": (
+            '(progn '
+            '(unless (and (fboundp (quote egfx-audio--native-version)) (= (egfx-audio--native-version) 1)) '
+            '  (error "egfx-audio--native-version expected 1")) '
+            '(unless (fboundp (quote egfx-audio--native-status)) '
+            '  (error "egfx-audio--native-status missing")))'
+        ),
+    },
+    "egfx-retro": {
+        "module": "egfx-retro-native",
+        "version": "1",
+        "repo": "emacs-gfx/egfx-retro",
+        "description": "Libretro console host dynamic module with 4-port Gamepad, rewind ring buffer, and shared egfx-audio sink.",
+        "platforms": ("darwin-arm64", "darwin-x86_64", "linux-x86_64", "linux-arm64", "windows-x86_64"),
+        "smoke": (
+            '(progn '
+            '(unless (and (fboundp (quote egfx-retro--native-available-p)) (egfx-retro--native-available-p)) '
+            '  (error "egfx-retro--native-available-p failed")) '
+            '(unless (fboundp (quote egfx-retro--native-register-egfx)) '
+            '  (error "egfx-retro--native-register-egfx missing")))'
+        ),
+    },
+    "egfx-doom": {
+        "module": "egfx-doom-native",
+        "version": "1",
+        "repo": "emacs-gfx/egfx-doom",
+        "description": "Native 3D DOOM / Freedoom FPS provider over egfx ABI v3 with Pointer Lock, Gamepad, and DMX digital SFX.",
+        "platforms": ("darwin-arm64", "darwin-x86_64", "linux-x86_64", "linux-arm64", "windows-x86_64"),
+        "smoke": (
+            '(progn '
+            '(unless (and (fboundp (quote egfx-doom--native-available-p)) (egfx-doom--native-available-p)) '
+            '  (error "egfx-doom--native-available-p failed")) '
+            '(unless (fboundp (quote egfx-doom--native-register-egfx)) '
+            '  (error "egfx-doom--native-register-egfx missing")))'
+        ),
+    },
+    "egfx-wgpu": {
+        "module": "egfx-wgpu-native",
+        "version": "2",
+        "repo": "emacs-gfx/egfx-wgpu",
+        "rust": True,
+        "description": "Zero-copy Rust wgpu 2.0 direct-GPU provider (WGSL hot-reload, PNG textures, 2D sprite batch, 3D depth mesh, CRT/Bloom post-fx).",
+        "platforms": ("darwin-arm64", "darwin-x86_64", "linux-x86_64", "linux-arm64", "windows-x86_64"),
+        "smoke": (
+            '(progn '
+            '(unless (fboundp (quote egfx-wgpu--native-version)) '
+            '  (error "egfx-wgpu--native-version missing")) '
+            '(unless (fboundp (quote egfx-wgpu--native-register-egfx)) '
+            '  (error "egfx-wgpu--native-register-egfx missing")))'
+        ),
+    },
+    "egfx-bevy": {
+        "module": "egfx-bevy-native",
+        "version": "1",
+        "repo": "emacs-gfx/egfx-bevy",
+        "rust": True,
+        "description": "Zero-copy Bevy 0.15 ECS 3D host prototype mounted on egfx via egfx-wgpu-core.",
+        "platforms": ("darwin-arm64", "darwin-x86_64", "linux-x86_64", "linux-arm64", "windows-x86_64"),
+        "smoke": (
+            '(progn '
+            '(unless (fboundp (quote egfx-bevy--native-version)) '
+            '  (error "egfx-bevy--native-version missing")) '
+            '(unless (fboundp (quote egfx-bevy--native-register-egfx)) '
+            '  (error "egfx-bevy--native-register-egfx missing")))'
+        ),
+    },
 }
 
 
@@ -137,23 +209,40 @@ def build_package(package: str, output: Path, emacs: str, arch: str | None = Non
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix=f"egfx-native-{package}-") as tmp:
-        work = Path(tmp) / "native"
-        shutil.copytree(native_src, work, ignore=shutil.ignore_patterns("build", "*.o", "*.so", "*.dylib", "*.dll"))
         env = dict(os.environ)
         env["EMACS"] = emacs
         env["EMACS_INCLUDE"] = emacs_include
-        cmd = ["make", "-C", str(work), "PROFILE=portable",
-               f"EMACS={emacs}", f"EMACS_INCLUDE={emacs_include}"]
-        if package == "egfx-browser":
-            egfx_inc = str(workspace_layout.package_path(ROOT, "egfx") / "native" / "include")
-            cmd.append(f"EGFX_INCLUDE={egfx_inc}")
-        if portable:
-            cmd.append("PORTABLE=1")
-        if arch and sys.platform == "darwin":
-            cmd.append(f"ARCH={arch}")
-
-        res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
-        built = work / f"{module_name}{suffix}"
+        env["EMACS_INC"] = emacs_include
+        egfx_inc = str(workspace_layout.package_path(ROOT, "egfx") / "native" / "include")
+        audio_dir = str(workspace_layout.package_path(ROOT, "egfx-audio") / "native")
+        if spec.get("rust"):
+            # Build in-tree so Cargo workspace/path deps resolve cleanly, with isolated target/obj dirs.
+            work = native_src
+            obj_dir = str(Path(tmp) / "obj")
+            built = Path(tmp) / f"{module_name}{suffix}"
+            env["CARGO_TARGET_DIR"] = str(Path(tmp) / "cargo-target")
+            cmd = ["make", "-C", str(work), f"EMACS={emacs}",
+                   f"EMACS_INCLUDE={emacs_include}", f"EMACS_INC={emacs_include}",
+                   f"EGFX_INCLUDE={egfx_inc}", f"EGFX_INC={egfx_inc}",
+                   f"CARGO_TARGET_DIR={env['CARGO_TARGET_DIR']}",
+                   f"OBJ_DIR={obj_dir}", f"BUILD_DIR={obj_dir}",
+                   f"MODULE={built}", f"TARGET={built}"]
+            if arch and sys.platform == "darwin":
+                cmd.append(f"ARCH={arch}")
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+        else:
+            work = Path(tmp) / "native"
+            shutil.copytree(native_src, work, ignore=shutil.ignore_patterns("build", "target", "*.o", "*.so", "*.dylib", "*.dll"))
+            cmd = ["make", "-C", str(work), "PROFILE=portable",
+                   f"EMACS={emacs}", f"EMACS_INCLUDE={emacs_include}", f"EMACS_INC={emacs_include}",
+                   f"EGFX_INCLUDE={egfx_inc}", f"EGFX_INC={egfx_inc}",
+                   f"EGFX_AUDIO_ROOT={audio_dir}", f"EGFX_AUDIO_DIR={audio_dir}"]
+            if portable:
+                cmd.append("PORTABLE=1")
+            if arch and sys.platform == "darwin":
+                cmd.append(f"ARCH={arch}")
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
+            built = work / f"{module_name}{suffix}"
         if res.returncode != 0 or not built.is_file():
             raise RuntimeError(f"Native build failed for {package} ({plat}):\n{res.stdout}\n{res.stderr}")
         if not skip_smoke and not cross:

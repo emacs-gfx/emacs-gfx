@@ -5,7 +5,7 @@ EGFX_DIR ?= $(if $(wildcard ../egfx/egfx.el),../egfx,../../packages/egfx)
 EGFX_WGPU_DIR ?= $(if $(wildcard ../egfx-wgpu/egfx-wgpu.el),../egfx-wgpu,../../packages/egfx-wgpu)
 EGFX_AUDIO_DIR ?= $(if $(wildcard ../egfx-audio/egfx-audio.el),../egfx-audio,../../packages/egfx-audio)
 LOAD_PATH = -L . -L lisp -L tests -L $(EGFX_DIR) -L $(EGFX_WGPU_DIR) -L $(EGFX_AUDIO_DIR)
-SOURCES = lisp/egfx-game-input.el lisp/egfx-game-assets.el lisp/egfx-game-world.el lisp/egfx-game-draw.el lisp/egfx-game-host.el egfx-game.el
+SOURCES = lisp/egfx-game-input.el lisp/egfx-game-assets.el lisp/egfx-game-world.el lisp/egfx-game-draw.el lisp/egfx-game-host.el lisp/egfx-game-scaffold.el egfx-game.el
 
 .PHONY: compile load check clean acceptance api-check test
 

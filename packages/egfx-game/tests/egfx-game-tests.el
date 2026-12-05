@@ -108,7 +108,12 @@
           (egfx-game-save-data "unit-test-game" '(:score 420 :level 3) 1)
           (let ((loaded (egfx-game-load-data "unit-test-game" 1)))
             (should (= (plist-get loaded :score) 420))
-            (should (= (plist-get loaded :level) 3))))
+            (should (= (plist-get loaded :level) 3)))
+          ;; Project scaffold generates runnable files cleanly
+          (let ((proj (egfx-new-game "star-hopper" tmp-dir)))
+            (should (file-readable-p (expand-file-name "star-hopper.el" proj)))
+            (should (file-readable-p (expand-file-name "assets/tuning.el" proj)))
+            (should (file-readable-p (expand-file-name "tests/star-hopper-tests.el" proj)))))
       (when (and app (buffer-live-p (egfx-game-app-buffer app)))
         (kill-buffer (egfx-game-app-buffer app)))
       (ignore-errors (delete-directory tmp-dir t)))))

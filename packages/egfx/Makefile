@@ -5,7 +5,7 @@ LOAD_PATH := -L . -L lisp -L tests
 SOURCES := lisp/egfx-core.el lisp/egfx-anchor.el lisp/egfx-fallback.el \
            lisp/egfx-occlusion.el lisp/egfx-input.el lisp/egfx-sync.el \
            lisp/egfx-surface.el lisp/egfx-2d.el lisp/egfx-canvas.el \
-           lisp/egfx-scene.el egfx.el
+           lisp/egfx-scene.el lisp/egfx-install.el egfx.el
 
 .PHONY: all compile check clean native-build structure-check setup-hooks acceptance api-check test
 

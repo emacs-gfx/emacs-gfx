@@ -22,19 +22,45 @@ CARGO ?= cargo
 OBJ_DIR := build
 EGFX_INCLUDE ?= $(firstword $(wildcard ../../egfx/native/include ../../../packages/egfx/native/include ../egfx/native/include))
 
+CARGO_TARGET_DIR ?= target
+export CARGO_TARGET_DIR
+
 ifeq ($(PROFILE),debug)
     CARGO_FLAGS :=
-    RUST_OUT_DIR := target/debug
+    RUST_PROFILE_DIR := debug
     C_OPT := -O0 -g3
 else
     CARGO_FLAGS := --release
-    RUST_OUT_DIR := target/release
+    RUST_PROFILE_DIR := release
     C_OPT := -O2
+endif
+
+RUST_TRIPLE :=
+ifeq ($(UNAME),Darwin)
+    ifneq ($(strip $(ARCH)),)
+        ifeq ($(ARCH),x86_64)
+            RUST_TRIPLE := x86_64-apple-darwin
+        else ifeq ($(ARCH),arm64)
+            RUST_TRIPLE := aarch64-apple-darwin
+        endif
+    endif
+endif
+
+ifneq ($(strip $(RUST_TRIPLE)),)
+    CARGO_FLAGS += --target $(RUST_TRIPLE)
+    RUST_OUT_DIR := $(CARGO_TARGET_DIR)/$(RUST_TRIPLE)/$(RUST_PROFILE_DIR)
+else
+    RUST_OUT_DIR := $(CARGO_TARGET_DIR)/$(RUST_PROFILE_DIR)
 endif
 
 CFLAGS := -std=c11 -Wall -Wextra $(C_OPT)
 ifneq ($(UNAME),Windows)
     CFLAGS += -fPIC
+endif
+ifeq ($(UNAME),Darwin)
+    ifneq ($(strip $(ARCH)),)
+        CFLAGS += -arch $(ARCH)
+    endif
 endif
 
 ifeq ($(UNAME),Darwin)
@@ -44,6 +70,9 @@ ifeq ($(UNAME),Darwin)
                -framework Metal -framework QuartzCore -framework CoreGraphics \
                -framework Foundation -framework AppKit -framework IOKit \
                -lobjc -lpthread -lm
+    ifneq ($(strip $(ARCH)),)
+        LDFLAGS += -arch $(ARCH)
+    endif
     EMACS_INCLUDE ?= $(shell $(EMACS) -Q --batch --eval '(let ((f (locate-file "emacs-module.h" (list (expand-file-name "../include" invocation-directory) (expand-file-name "../Resources/include" invocation-directory) (expand-file-name "../../../include" invocation-directory) "/Applications/Emacs.app/Contents/Resources/include" "/opt/homebrew/include" "/usr/local/include" "/usr/include")))) (when f (princ (directory-file-name (file-name-directory f)))))' 2>/dev/null)
 else ifeq ($(UNAME),Linux)
     MODULE_EXT := so
