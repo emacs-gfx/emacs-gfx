@@ -86,8 +86,8 @@
 ;; Launch the built-in HD 960x600 60 FPS Retro Brick Breaker arcade demo.
 ;;;###autoload (autoload 'egfx-retro-demo "egfx-retro" nil t)
 ;;
-;; Function: egfx-retro-open (core rom)
-;; Launch Libretro CORE with ROM file in a new `egfx-retro' buffer.
+;; Function: egfx-retro-open (core &optional rom)
+;; Launch Libretro CORE with optional ROM file in a new `egfx-retro' buffer.
 ;;;###autoload (autoload 'egfx-retro-open "egfx-retro" nil t)
 ;;
 ;; Function: egfx-retro-discover-cores ()

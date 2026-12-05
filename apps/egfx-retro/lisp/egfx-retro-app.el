@@ -37,7 +37,8 @@
   :type '(choice directory (repeat directory))
   :group 'egfx-retro)
 
-(defcustom egfx-retro-roms-directory nil
+(defcustom egfx-retro-roms-directory
+  (expand-file-name "egfx-retro/roms" user-emacs-directory)
   "Optional default directory used when prompting for a ROM in `egfx-retro-open'."
   :type '(choice (const :tag "Current directory" nil) directory)
   :group 'egfx-retro)
@@ -116,10 +117,11 @@ Works out of the box with zero external Libretro cores or ROM files."
   (egfx-retro--launch-session
    egfx-retro--builtin-demo-core nil "Retro Brick Breaker" 'linear))
 
-(defun egfx-retro-open (core rom)
-  "Launch Libretro CORE with ROM file in a new `egfx-retro' buffer.
+(defun egfx-retro-open (core &optional rom)
+  "Launch Libretro CORE with optional ROM file in a new `egfx-retro' buffer.
 When called interactively, discovers installed Libretro cores automatically
-and falls back to prompting for a core shared library path."
+and falls back to prompting for a core shared library path.  Leave ROM empty
+for ROM-less Libretro cores (such as 2048)."
   (interactive
    (let* ((cores (egfx-retro-discover-cores))
           (chosen-core
@@ -128,8 +130,14 @@ and falls back to prompting for a core shared library path."
                       (pick (completing-read "Libretro core: " (mapcar #'car alist) nil nil)))
                  (or (cdr (assoc pick alist)) (expand-file-name pick)))
              (read-file-name "Libretro core library: " nil nil t)))
-          (chosen-rom
-           (read-file-name "ROM file: " egfx-retro-roms-directory nil t)))
+          (rom-dir (and (stringp egfx-retro-roms-directory)
+                        (file-directory-p egfx-retro-roms-directory)
+                        (file-name-as-directory egfx-retro-roms-directory)))
+          (raw-rom (read-file-name "ROM file (empty for none): " rom-dir ""))
+          (chosen-rom (and (stringp raw-rom)
+                           (not (string-empty-p raw-rom))
+                           (not (file-directory-p raw-rom))
+                           raw-rom)))
      (list chosen-core chosen-rom)))
   (let* ((core-abs (if (equal core egfx-retro--builtin-demo-core)
                        core

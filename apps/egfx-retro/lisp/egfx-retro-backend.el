@@ -231,7 +231,7 @@ ON-EVENT receives native stats and focus events."
                :in window
                :backend backend
                :fallback (if use-mock '(mock) '(ascii))
-               :background "#080a0f"
+               :background "#000000"
                :key-mode 'raw
                :fit fit
                :pixel-filter filter

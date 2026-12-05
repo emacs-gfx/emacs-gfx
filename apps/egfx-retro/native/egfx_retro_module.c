@@ -315,8 +315,25 @@ retro_env_cb (unsigned cmd, void *data)
 	case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
 		if (data) *(const char **) data = ctx->system_dir[0] ? ctx->system_dir : NULL;
 		return true;
+	case RETRO_ENVIRONMENT_GET_CORE_ASSETS_DIRECTORY:
+		if (data) *(const char **) data = ctx->system_dir[0] ? ctx->system_dir : NULL;
+		return true;
 	case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
 		if (data) *(const char **) data = ctx->save_dir[0] ? ctx->save_dir : NULL;
+		return true;
+	case RETRO_ENVIRONMENT_GET_OVERSCAN:
+		if (data) *(bool *) data = false;
+		return true;
+	case RETRO_ENVIRONMENT_GET_LANGUAGE:
+		if (data) *(unsigned *) data = RETRO_LANGUAGE_ENGLISH;
+		return true;
+	case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
+		if (data) *(int *) data = 3; /* video (1) | audio (2) */
+		return true;
+	case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
+	case RETRO_ENVIRONMENT_SET_ROTATION:
+	case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
+	case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
 		return true;
 	case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
 		if (data) {

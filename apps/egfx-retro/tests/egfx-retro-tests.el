@@ -75,7 +75,14 @@
           (should (buffer-live-p buf))
           (with-current-buffer buf
             (should (derived-mode-p 'egfx-retro-mode))
-            (should (string-match-p "tetris" (buffer-name buf)))))
+            (should (string-match-p "tetris" (buffer-name buf))))
+          (kill-buffer buf)
+          ;; ROM-less Libretro core launches cleanly with nil ROM.
+          (setq buf (egfx-retro-open core2))
+          (should (buffer-live-p buf))
+          (with-current-buffer buf
+            (should (derived-mode-p 'egfx-retro-mode))
+            (should (string-match-p "mgba_libretro" (buffer-name buf)))))
       (when (buffer-live-p buf)
         (kill-buffer buf))
       (ignore-errors (delete-directory tmp t)))))
