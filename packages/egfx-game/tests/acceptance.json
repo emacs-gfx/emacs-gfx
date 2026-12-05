@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "load_path": [
+    ".",
+    "tests",
+    "../egfx",
+    "../egfx-wgpu",
+    "../egfx-audio"
+  ]
+}
