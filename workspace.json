@@ -1,41 +1,46 @@
 {
   "schema": 1,
-  "note": "Emacs GFX Monorepo: packages/ holds core graphics engine libraries; apps/ holds standalone native-host applications; games/ holds native-accelerated games. Published packages project individually to github.com/emacs-gfx/<pkg>.",
+  "note": "Emacs GFX Monorepo: packages/ holds core graphics engine libraries; apps/ holds standalone native-host applications; games/ holds native-accelerated games. Packages with project=true automatically project to github.com/emacs-gfx/<pkg> on push to main.",
   "packages": {
     "egfx": {
       "path": "packages/egfx",
       "role": "engine",
       "branch": "main",
       "repo": "emacs-gfx/egfx",
-      "url": "https://github.com/emacs-gfx/egfx.git"
+      "url": "https://github.com/emacs-gfx/egfx.git",
+      "project": true
     },
     "egfx-audio": {
       "path": "packages/egfx-audio",
       "role": "library",
       "branch": "main",
       "repo": "emacs-gfx/egfx-audio",
-      "url": "https://github.com/emacs-gfx/egfx-audio.git"
+      "url": "https://github.com/emacs-gfx/egfx-audio.git",
+      "project": false
     },
     "egfx-wgpu": {
       "path": "packages/egfx-wgpu",
       "role": "library",
       "branch": "main",
       "repo": "emacs-gfx/egfx-wgpu",
-      "url": "https://github.com/emacs-gfx/egfx-wgpu.git"
+      "url": "https://github.com/emacs-gfx/egfx-wgpu.git",
+      "project": false
     },
     "egfx-browser": {
       "path": "apps/egfx-browser",
       "role": "application",
       "branch": "main",
       "repo": "emacs-gfx/egfx-browser",
-      "url": "https://github.com/emacs-gfx/egfx-browser.git"
+      "url": "https://github.com/emacs-gfx/egfx-browser.git",
+      "project": true
     },
     "egfx-retro": {
       "path": "apps/egfx-retro",
       "role": "application",
       "branch": "main",
       "repo": "emacs-gfx/egfx-retro",
-      "url": "https://github.com/emacs-gfx/egfx-retro.git"
+      "url": "https://github.com/emacs-gfx/egfx-retro.git",
+      "project": false
     }
   }
 }

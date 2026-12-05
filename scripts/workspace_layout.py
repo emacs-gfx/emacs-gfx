@@ -137,6 +137,64 @@ def load_acceptance_manifest(pkg_root: Path) -> tuple[dict, list[str], list[str]
     return manifest, files, names
 
 
+def projection_targets(root: Path) -> list[dict]:
+    """Return ordered list of enabled projection targets declared in workspace.json.
+
+    Each entry has keys: `id`, `prefix`, `repo`, `branch`.
+    Packages with `"project": false` or `"status": "incubating"` are excluded.
+    """
+    ws = load_workspace(root)
+    targets: list[dict] = []
+    seen: set[str] = set()
+    projections = ws.get("projections")
+    if isinstance(projections, dict):
+        for proj_id, meta in sorted(projections.items()):
+            if not isinstance(meta, dict) or meta.get("project") is False:
+                continue
+            prefix = meta.get("prefix")
+            repo = meta.get("repo")
+            if prefix and repo:
+                targets.append({
+                    "id": proj_id,
+                    "prefix": str(prefix).strip("/"),
+                    "repo": str(repo),
+                    "branch": str(meta.get("branch") or "main"),
+                })
+                seen.add(proj_id)
+    packages = ws.get("packages")
+    if isinstance(packages, dict):
+        for name, meta in sorted(packages.items()):
+            if not isinstance(meta, dict):
+                continue
+            if meta.get("project") is False or meta.get("status") == "incubating":
+                continue
+            if meta.get("projection") in seen or name in seen:
+                continue
+            repo = meta.get("repo")
+            path = meta.get("path")
+            if repo and path:
+                targets.append({
+                    "id": name,
+                    "prefix": str(path).strip("/"),
+                    "repo": str(repo),
+                    "branch": str(meta.get("branch") or "main"),
+                })
+                seen.add(name)
+    return targets
+
+
+def affected_projections(root: Path, changed_paths: list[str]) -> list[dict]:
+    """Return projection targets touched by any POSIX path in CHANGED_PATHS."""
+    normalized = [PurePosixPath(p.strip()).as_posix().lstrip("./")
+                  for p in changed_paths if p and p.strip()]
+    matched: list[dict] = []
+    for target in projection_targets(root):
+        prefix = target["prefix"].rstrip("/") + "/"
+        if any(p == target["prefix"] or p.startswith(prefix) for p in normalized):
+            matched.append(target)
+    return matched
+
+
 def all_package_relpaths(root: Path) -> list[str]:
     root = Path(root).resolve()
     return [p.resolve().relative_to(root).as_posix() for p in package_dirs(root).values()]
