@@ -81,10 +81,109 @@ mode, and `never' disables dark mode overrides."
   :group 'egfx-browser)
 
 (defcustom egfx-browser-dark-mode-stylesheet t
-  "When non-nil, apply an adaptive dark stylesheet to light-only web pages.
-Pages that already render dark backgrounds or native `prefers-color-scheme:
-dark' themes are left untouched."
+  "When non-nil, apply the configured dark engine to light-only web pages.
+Pages that already render native dark themes are left untouched unless
+`egfx-browser-dark-mode-engine' is `force-darkreader'."
   :type 'boolean
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-dark-mode-engine 'darkreader
+  "Dark mode rendering engine used when a page's effective scheme is `dark'.
+- `darkreader': Native-first strategy.  Sites with native `prefers-color-scheme:
+  dark' themes render untouched; light-only sites automatically use the bundled
+  MIT Dark Reader dynamic CSS engine.
+- `native': Send OS `prefers-color-scheme: dark' only (never modify page CSS).
+- `force-darkreader': Always apply Dark Reader even on dark-background pages."
+  :type '(choice (const :tag "Native-first + Dark Reader (recommended)" darkreader)
+                 (const :tag "Native prefers-color-scheme only" native)
+                 (const :tag "Force Dark Reader on all pages" force-darkreader))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-dark-mode-brightness 100
+  "Brightness level (50–150, default 100) for the Dark Reader engine."
+  :type 'integer
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-dark-mode-contrast 100
+  "Contrast level (50–150, default 100) for the Dark Reader engine."
+  :type 'integer
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-dark-mode-sepia 0
+  "Warm eye-comfort sepia tint (0–100, default 0) for the Dark Reader engine."
+  :type 'integer
+  :group 'egfx-browser)
+
+;; ---------------------------------------------------------------------------
+;; Built-in Custom Web Typography / Font Plugin
+;; ---------------------------------------------------------------------------
+
+(defcustom egfx-browser-font-override 'manual
+  "Custom CJK/Latin web font override policy for `egfx-browser'.
+- `manual': Toggle on per site with `egfx-browser-font-toggle' (`a'); choice is
+  persisted per origin in `browser.sqlite'.
+- `always': Apply custom fonts on all websites by default (sites can still opt
+  out individually via `a').
+- `never': Disable custom font overrides globally."
+  :type '(choice (const :tag "Per-site toggle (manual)" manual)
+                 (const :tag "All websites by default (always)" always)
+                 (const :tag "Disabled (never)" never))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-font-latin "PragmataPro"
+  "Primary Latin font family for custom web page body typography."
+  :type 'string
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-font-cjk "LXGW WenKai"
+  "Primary CJK font family for custom web page body typography."
+  :type 'string
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-font-mono-latin "PragmataPro"
+  "Primary Latin monospace font family for web `<pre>' and `<code>' blocks."
+  :type 'string
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-font-mono-cjk "LXGW WenKai Mono"
+  "Primary CJK monospace font family for web `<pre>' and `<code>' blocks."
+  :type 'string
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-font-scale nil
+  "Optional root font-size scale multiplier (e.g. 1.05), or nil for unchanged."
+  :type '(choice (const :tag "Site default" nil)
+                 (number :tag "Scale multiplier"))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-font-line-height nil
+  "Optional body paragraph line-height (e.g. 1.65), or nil for site default."
+  :type '(choice (const :tag "Site default" nil)
+                 (number :tag "Line height"))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-font-presets
+  '(("pragmata-wenkai"
+     :desc "PragmataPro + 霞鹜文楷 (LXGW WenKai)"
+     :latin "PragmataPro" :cjk "LXGW WenKai"
+     :mono-latin "PragmataPro" :mono-cjk "LXGW WenKai Mono")
+    ("emacs-frame"
+     :desc "Follow current Emacs frame Latin + CJK fonts"
+     :dynamic emacs-frame)
+    ("inter-pingfang"
+     :desc "Inter + PingFang SC / JetBrains Mono"
+     :latin "Inter, -apple-system" :cjk "PingFang SC, Noto Sans CJK SC"
+     :mono-latin "JetBrains Mono" :mono-cjk "LXGW WenKai Mono")
+    ("georgia-songti"
+     :desc "Editorial Serif: Georgia + Songti SC"
+     :latin "Georgia, Charter" :cjk "Songti SC, Noto Serif CJK SC"
+     :mono-latin "PragmataPro" :mono-cjk "LXGW WenKai Mono")
+    ("jetbrains-wenkai"
+     :desc "JetBrains Mono + 霞鹜文楷 (LXGW WenKai)"
+     :latin "JetBrains Mono" :cjk "LXGW WenKai"
+     :mono-latin "JetBrains Mono" :mono-cjk "LXGW WenKai Mono"))
+  "Alist of named typography presets for `egfx-browser-font-set'."
+  :type '(alist :key-type string :value-type plist)
   :group 'egfx-browser)
 
 ;; ---------------------------------------------------------------------------
@@ -94,8 +193,20 @@ dark' themes are left untouched."
 (defvar-local egfx-browser--dark-mode-override nil
   "Buffer-local dark mode override (`dark', `light', or nil) for private tabs.")
 
+(defvar-local egfx-browser--font-override-local nil
+  "Buffer-local font override (`on', `off', or nil) for private tabs.")
+
 (defvar-local egfx-browser--reader-active nil
   "Non-nil while the in-place Reader Mode overlay is active in this buffer.")
+
+(defvar-local egfx-browser--last-enhance-sig nil
+  "Last enhancement bundle signature pushed to this WebView.")
+
+(defvar egfx-browser--user-assets-cache nil
+  "Cached plist of discovered UserScripts, UserStyles, and compiled JS bundles.")
+
+(defvar egfx-browser--darkreader-source-cache nil
+  "Lazily loaded cached source of bundled MIT `assets/darkreader.js'.")
 
 ;; ---------------------------------------------------------------------------
 ;; URL Pattern Matching (Elisp + Compiled JS)
@@ -200,8 +311,12 @@ dark' themes are left untouched."
                 :source 'disk
                 :enabled t))))))
 
-(defun egfx-browser--all-userscripts ()
-  "Return combined list of configured and disk-discovered UserScripts."
+(defun egfx-browser--user-assets-invalidate ()
+  "Invalidate cached disk-scanned UserScripts, UserStyles, and JS bundles."
+  (setq egfx-browser--user-assets-cache nil))
+
+(defun egfx-browser--scan-userscripts (dir dir-exists-p)
+  "Read configured and disk-discovered UserScripts from DIR when DIR-EXISTS-P."
   (let ((out nil))
     (dolist (e egfx-browser-userscripts)
       (when (listp e)
@@ -223,16 +338,14 @@ dark' themes are left untouched."
                         :source 'config
                         :enabled (egfx-browser--entry-enabled-p e))
                   out)))))
-    (let ((dir (and (stringp egfx-browser-userscripts-directory)
-                    (expand-file-name egfx-browser-userscripts-directory))))
-      (when (and dir (file-directory-p dir))
-        (dolist (f (sort (directory-files dir t "\\.user\\.js\\'") #'string<))
-          (when-let* ((parsed (egfx-browser--parse-user-file f 'script)))
-            (push parsed out)))))
+    (when dir-exists-p
+      (dolist (f (sort (directory-files dir t "\\.user\\.js\\'") #'string<))
+        (when-let* ((parsed (egfx-browser--parse-user-file f 'script)))
+          (push parsed out))))
     (nreverse out)))
 
-(defun egfx-browser--all-userstyles ()
-  "Return combined list of configured and disk-discovered UserStyles."
+(defun egfx-browser--scan-userstyles (dir dir-exists-p)
+  "Read configured and disk-discovered UserStyles from DIR when DIR-EXISTS-P."
   (let ((out nil))
     (dolist (e egfx-browser-userstyles)
       (when (listp e)
@@ -251,13 +364,43 @@ dark' themes are left untouched."
                         :source 'config
                         :enabled (egfx-browser--entry-enabled-p e))
                   out)))))
-    (let ((dir (and (stringp egfx-browser-userscripts-directory)
-                    (expand-file-name egfx-browser-userscripts-directory))))
-      (when (and dir (file-directory-p dir))
-        (dolist (f (sort (directory-files dir t "\\.user\\.css\\'") #'string<))
-          (when-let* ((parsed (egfx-browser--parse-user-file f 'style)))
-            (push parsed out)))))
+    (when dir-exists-p
+      (dolist (f (sort (directory-files dir t "\\.user\\.css\\'") #'string<))
+        (when-let* ((parsed (egfx-browser--parse-user-file f 'style)))
+          (push parsed out))))
     (nreverse out)))
+
+(defun egfx-browser--user-assets-ensure ()
+  "Return the up-to-date cached UserScripts/UserStyles asset plist."
+  (let* ((dir (and (stringp egfx-browser-userscripts-directory)
+                   (expand-file-name egfx-browser-userscripts-directory)))
+         (attrs (and dir (file-attributes dir)))
+         (is-dir (and attrs (eq (file-attribute-type attrs) t)))
+         (mtime (and is-dir (file-attribute-modification-time attrs))))
+    (unless (and egfx-browser--user-assets-cache
+                 (equal (plist-get egfx-browser--user-assets-cache :dir) dir)
+                 (equal (plist-get egfx-browser--user-assets-cache :mtime) mtime)
+                 (equal (plist-get egfx-browser--user-assets-cache :scripts-cfg)
+                        egfx-browser-userscripts)
+                 (equal (plist-get egfx-browser--user-assets-cache :styles-cfg)
+                        egfx-browser-userstyles))
+      (setq egfx-browser--user-assets-cache
+            (list :dir dir
+                  :mtime mtime
+                  :scripts-cfg (copy-tree egfx-browser-userscripts)
+                  :styles-cfg (copy-tree egfx-browser-userstyles)
+                  :scripts (egfx-browser--scan-userscripts dir is-dir)
+                  :styles (egfx-browser--scan-userstyles dir is-dir)
+                  :bundles nil)))
+    egfx-browser--user-assets-cache))
+
+(defun egfx-browser--all-userscripts ()
+  "Return combined list of configured and disk-discovered UserScripts."
+  (plist-get (egfx-browser--user-assets-ensure) :scripts))
+
+(defun egfx-browser--all-userstyles ()
+  "Return combined list of configured and disk-discovered UserStyles."
+  (plist-get (egfx-browser--user-assets-ensure) :styles))
 
 (defun egfx-browser--js-match-guard (matches excludes)
   "Return a JS expression testing `location.href' against MATCHES and EXCLUDES."
@@ -275,55 +418,247 @@ for(var j=0;j<ex.length;j++){try{if(new RegExp(ex[j]).test(u))return false;}catc
 return true;}\n"
   "Shared JS URL-matching helper prepended to compiled UserScript bundles.")
 
-(defun egfx-browser--compile-user-bundles (&optional dark-mode use-dark-sheet)
+(defun egfx-browser--darkreader-asset-path ()
+  "Return absolute path to bundled `assets/darkreader.js', or nil."
+  (when-let* ((root (egfx-browser--package-root))
+              (f (expand-file-name "assets/darkreader.js" root)))
+    (and (file-readable-p f) f)))
+
+(defun egfx-browser--darkreader-source ()
+  "Return lazily cached Dark Reader JS bundle guarded against double load."
+  (or egfx-browser--darkreader-source-cache
+      (when-let* ((path (egfx-browser--darkreader-asset-path)))
+        (let ((raw (with-temp-buffer
+                     (insert-file-contents path)
+                     (buffer-string))))
+          (setq egfx-browser--darkreader-source-cache
+                (concat "if(!window.DarkReader){\n" raw "\n}\n"))))))
+
+(defun egfx-browser--font-quote-family (family)
+  "Quote CSS font FAMILY names unless generic or already quoted."
+  (let ((generics '("sans-serif" "serif" "monospace" "ui-monospace"
+                    "ui-sans-serif" "ui-serif" "system-ui" "-apple-system"
+                    "BlinkMacSystemFont" "cursive" "fantasy")))
+    (mapconcat
+     (lambda (part)
+       (let ((p (string-trim part)))
+         (cond
+          ((string-empty-p p) "")
+          ((or (member p generics)
+               (string-prefix-p "\"" p)
+               (string-prefix-p "'" p))
+           p)
+          (t (format "\"%s\"" (replace-regexp-in-string "\"" "" p))))))
+     (split-string (or family "") "," t)
+     ", ")))
+
+(defun egfx-browser--font-expand-aliases (family)
+  "Return FAMILY plus common localized aliases (e.g., LXGW WenKai -> 霞鹜文楷)."
+  (let ((s (string-trim (or family ""))))
+    (cond
+     ((string-match-p "\\`LXGW WenKai Mono\\'" s)
+      (list s "霞鹜文楷等宽"))
+     ((string-match-p "\\`LXGW WenKai\\'" s)
+      (list s "霞鹜文楷"))
+     ((string-empty-p s) nil)
+     (t (list s)))))
+
+(defun egfx-browser--font-join-stack (parts)
+  "Build deduplicated CSS font-family stack from PARTS."
+  (let ((seen nil)
+        (out nil))
+    (dolist (raw parts)
+      (dolist (tok (split-string (or raw "") "," t))
+        (let* ((q (egfx-browser--font-quote-family tok))
+               (k (downcase q)))
+          (when (and (not (string-empty-p q))
+                     (not (member k seen)))
+            (push k seen)
+            (push q out)))))
+    (mapconcat #'identity (nreverse out) ", ")))
+
+(defun egfx-browser--font-body-stack ()
+  "Return the active CSS `font-family' stack for custom body text."
+  (egfx-browser--font-join-stack
+   (append (egfx-browser--font-expand-aliases egfx-browser-font-latin)
+           (egfx-browser--font-expand-aliases egfx-browser-font-cjk)
+           '("PingFang SC" "Noto Sans CJK SC" "-apple-system" "sans-serif"
+             "Apple Color Emoji" "Segoe UI Emoji" "Noto Color Emoji"))))
+
+(defun egfx-browser--font-mono-stack ()
+  "Return the active CSS `font-family' stack for custom code/monospace blocks."
+  (egfx-browser--font-join-stack
+   (append (egfx-browser--font-expand-aliases egfx-browser-font-mono-latin)
+           (egfx-browser--font-expand-aliases egfx-browser-font-mono-cjk)
+           '("ui-monospace" "monospace"))))
+
+(defun egfx-browser--font-resolve-emacs-frame ()
+  "Resolve Latin, CJK (`han'), and fixed-pitch families from the live frame."
+  (let* ((f (selected-frame))
+         (lat (or (ignore-errors (font-get (face-attribute 'default :font f) :family))
+                  "PragmataPro"))
+         (cjk (or (ignore-errors
+                    (let* ((fs (frame-parameter f 'font))
+                           (spec (and fs (fontset-font fs ?中))))
+                      (cond
+                       ((vectorp spec) (aref spec 0))
+                       ((and (consp spec) (stringp (car spec))) (car spec))
+                       ((fontp spec) (font-get spec :family)))))
+                  "LXGW WenKai"))
+         (mono (or (ignore-errors
+                     (let ((fp (face-attribute 'fixed-pitch :family f t)))
+                       (and (stringp fp) (not (string= fp "unspecified")) fp)))
+                   lat)))
+    (list :latin (format "%s" lat)
+          :cjk (format "%s" cjk)
+          :mono-latin (format "%s" mono)
+          :mono-cjk (if (string-match-p "LXGW WenKai" (format "%s" cjk))
+                        "LXGW WenKai Mono"
+                      (format "%s" cjk)))))
+
+(defun egfx-browser--font-site-override (url &optional buffer)
+  "Return per-origin custom font override (`on', `off', or nil) for URL."
+  (let* ((buf (or buffer (and (derived-mode-p 'egfx-browser-mode) (current-buffer))))
+         (priv (and buf (buffer-live-p buf)
+                    (buffer-local-value 'egfx-browser--private buf))))
+    (cond
+     (priv
+      (and buf (buffer-live-p buf)
+           (buffer-local-value 'egfx-browser--font-override-local buf)))
+     ((egfx-browser--store-trackable-url-p url)
+      (let* ((egfx-browser--store-dir-override
+              (and buf (buffer-live-p buf)
+                   (buffer-local-value 'egfx-browser--profile-dir buf)))
+             (orig (egfx-browser--origin-of url))
+             (raw (ignore-errors (egfx-browser--store-site-pref-get orig 'font-override))))
+        (cond
+         ((or (eq raw 'on) (equal raw "on") (eq raw t)) 'on)
+         ((or (eq raw 'off) (equal raw "off")) 'off)
+         (t nil))))
+     (t nil))))
+
+(defun egfx-browser--font-override-effective (&optional buffer)
+  "Return non-nil when custom CJK/Latin web fonts are active in BUFFER."
+  (let* ((buf (or buffer (and (derived-mode-p 'egfx-browser-mode) (current-buffer))))
+         (url (and buf (buffer-live-p buf)
+                   (buffer-local-value 'egfx-browser--url buf)))
+         (override (egfx-browser--font-site-override url buf)))
+    (cond
+     ((eq override 'on) t)
+     ((eq override 'off) nil)
+     ((eq egfx-browser-font-override 'always) t)
+     (t nil))))
+
+(defun egfx-browser--font-config-alist (enabled)
+  "Build JSON-encodable font configuration alist for JS `applyFont'."
+  (if (not enabled)
+      '((enabled . :json-false))
+    (append `((enabled . t)
+              (body . ,(egfx-browser--font-body-stack))
+              (mono . ,(egfx-browser--font-mono-stack)))
+            (when (and (numberp egfx-browser-font-scale) (> egfx-browser-font-scale 0))
+              `((scale . ,(float egfx-browser-font-scale))))
+            (when (and (numberp egfx-browser-font-line-height) (> egfx-browser-font-line-height 0))
+              `((lineHeight . ,(float egfx-browser-font-line-height)))))))
+
+(defun egfx-browser--dark-mode-effective-engine ()
+  "Return active dark engine (`darkreader', `native', or `force-darkreader')."
+  (cond
+   ((not egfx-browser-dark-mode-stylesheet) 'native)
+   ((memq egfx-browser-dark-mode-engine '(darkreader native force-darkreader))
+    egfx-browser-dark-mode-engine)
+   (t 'darkreader)))
+
+(defun egfx-browser--dark-mode-opts-alist ()
+  "Build Dark Reader theme options alist from user customization."
+  `((brightness . ,(max 50 (min 150 (or egfx-browser-dark-mode-brightness 100))))
+    (contrast . ,(max 50 (min 150 (or egfx-browser-dark-mode-contrast 100))))
+    (sepia . ,(max 0 (min 100 (or egfx-browser-dark-mode-sepia 0))))))
+
+(defun egfx-browser--compile-user-bundles (&optional dark-mode dark-engine dark-opts font-cfg)
   "Compile `(START-JS . END-JS)' native injection bundles.
-Includes enabled UserStyles, UserScripts, and optional DARK-MODE (`dark',
-`light', or `auto') initialization at `document-start'."
-  (let ((start-parts nil)
-        (end-parts nil)
-        (idx 0))
-    (when (memq dark-mode '(dark light))
-      (push (format "try{if(window.__egfxBridge)window.__egfxBridge.applyDarkMode(%s,%s);}catch(e){}"
-                    (json-encode (symbol-name dark-mode))
-                    (if use-dark-sheet "true" "false"))
-            start-parts))
-    (dolist (st (egfx-browser--all-userstyles))
-      (when (plist-get st :enabled)
-        (cl-incf idx)
-        (push (format "if(%s){try{if(window.__egfxBridge)window.__egfxBridge.setStyle(%s,%s);}catch(e){}}"
-                      (egfx-browser--js-match-guard (plist-get st :match)
-                                                    (plist-get st :exclude))
-                      (json-encode (format "us_%d" idx))
-                      (json-encode (plist-get st :css)))
-              start-parts)))
-    (dolist (sc (egfx-browser--all-userscripts))
-      (when (plist-get sc :enabled)
-        (let ((snippet (format "if(%s){try{(function(){\n%s\n})();}catch(e){console.error('UserScript %s:',e);}}"
-                               (egfx-browser--js-match-guard (plist-get sc :match)
-                                                             (plist-get sc :exclude))
-                               (plist-get sc :code)
-                               (replace-regexp-in-string "['\\\\]" "" (or (plist-get sc :name) "")))))
-          (if (eq (plist-get sc :run-at) 'document-start)
-              (push snippet start-parts)
-            (push snippet end-parts)))))
-    (cons (if start-parts
-              (concat "(function(){\n" egfx-browser--js-match-helper
-                      (mapconcat #'identity (nreverse start-parts) "\n")
-                      "\n})();")
-            "")
-          (if end-parts
-              (concat "(function(){\n" egfx-browser--js-match-helper
-                      (mapconcat #'identity (nreverse end-parts) "\n")
-                      "\n})();")
-            ""))))
+Includes Dark Reader bundle (when needed), UserStyles, UserScripts, dark mode
+initialization, and optional custom font override at `document-start'."
+  (let* ((eng (cond
+               ((eq dark-engine t) 'darkreader)
+               ((or (null dark-engine) (eq dark-engine 'native)) 'native)
+               (t dark-engine)))
+         (need-dr (and (eq dark-mode 'dark)
+                       (memq eng '(darkreader force-darkreader))))
+         (cache (egfx-browser--user-assets-ensure))
+         (bkey (list dark-mode eng dark-opts font-cfg))
+         (hit (assoc bkey (plist-get cache :bundles))))
+    (if hit
+        (cdr hit)
+      (let ((start-parts nil)
+            (end-parts nil)
+            (idx 0))
+        (when need-dr
+          (when-let* ((dr-src (egfx-browser--darkreader-source)))
+            (push dr-src start-parts)))
+        (when (memq dark-mode '(dark light))
+          (push (format "try{if(window.__egfxBridge)window.__egfxBridge.applyDarkMode(%s,%s,%s);}catch(e){}"
+                        (json-encode (symbol-name dark-mode))
+                        (json-encode (symbol-name eng))
+                        (json-encode (or dark-opts (egfx-browser--dark-mode-opts-alist))))
+                start-parts))
+        (when (and font-cfg (eq (alist-get 'enabled font-cfg) t))
+          (push (format "try{if(window.__egfxBridge)window.__egfxBridge.applyFont(%s);}catch(e){}"
+                        (json-encode font-cfg))
+                start-parts))
+        (dolist (st (plist-get cache :styles))
+          (when (plist-get st :enabled)
+            (cl-incf idx)
+            (push (format "if(%s){try{if(window.__egfxBridge)window.__egfxBridge.setStyle(%s,%s);}catch(e){}}"
+                          (egfx-browser--js-match-guard (plist-get st :match)
+                                                        (plist-get st :exclude))
+                          (json-encode (format "us_%d" idx))
+                          (json-encode (plist-get st :css)))
+                  start-parts)))
+        (dolist (sc (plist-get cache :scripts))
+          (when (plist-get sc :enabled)
+            (let ((snippet (format "if(%s){try{(function(){\n%s\n})();}catch(e){console.error('UserScript %s:',e);}}"
+                                   (egfx-browser--js-match-guard (plist-get sc :match)
+                                                                 (plist-get sc :exclude))
+                                   (plist-get sc :code)
+                                   (replace-regexp-in-string "['\\\\]" "" (or (plist-get sc :name) "")))))
+              (if (eq (plist-get sc :run-at) 'document-start)
+                  (push snippet start-parts)
+                (push snippet end-parts)))))
+        (let ((compiled
+               (cons (if start-parts
+                         (concat "(function(){\n" egfx-browser--js-match-helper
+                                 (mapconcat #'identity (nreverse start-parts) "\n")
+                                 "\n})();")
+                       "")
+                     (if end-parts
+                         (concat "(function(){\n" egfx-browser--js-match-helper
+                                 (mapconcat #'identity (nreverse end-parts) "\n")
+                                 "\n})();")
+                       ""))))
+          (plist-put cache :bundles (cons (cons bkey compiled) (plist-get cache :bundles)))
+          compiled)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Adaptive Dark Mode State & Synchronization
 ;; ---------------------------------------------------------------------------
 
-(defun egfx-browser--emacs-dark-p ()
-  "Return non-nil when the current Emacs frame uses a dark background theme."
-  (eq (frame-parameter nil 'background-mode) 'dark))
+(defun egfx-browser--emacs-dark-p (&optional buffer)
+  "Return non-nil when the top-level frame for BUFFER uses a dark theme."
+  (let* ((win (and (bufferp buffer) (buffer-live-p buffer)
+                   (get-buffer-window buffer t)))
+         (fr (or (and (window-live-p win) (window-frame win))
+                 (selected-frame)))
+         (top (or (and (frame-live-p fr) (frame-parent fr)) fr))
+         (mode (and (frame-live-p top) (frame-parameter top 'background-mode))))
+    (cond
+     ((eq mode 'dark) t)
+     ((eq mode 'light) nil)
+     (t
+      (when-let* ((bg (and (frame-live-p top) (face-background 'default top t)))
+                  (rgb (color-name-to-rgb bg)))
+        (< (+ (* 0.299 (nth 0 rgb)) (* 0.587 (nth 1 rgb)) (* 0.114 (nth 2 rgb)))
+           0.5))))))
 
 (defun egfx-browser--dark-mode-site-override (url &optional buffer)
   "Return per-origin dark mode override (`dark', `light', or nil) for URL."
@@ -356,55 +691,110 @@ Includes enabled UserStyles, UserScripts, and optional DARK-MODE (`dark',
      (override override)
      ((eq egfx-browser-dark-mode 'always) 'dark)
      ((eq egfx-browser-dark-mode 'never) 'light)
-     ((egfx-browser--emacs-dark-p) 'dark)
+     ((egfx-browser--emacs-dark-p buf) 'dark)
      (t 'light))))
 
-(defun egfx-browser--enhance-sync-buffer (buffer &optional apply-live)
-  "Push UserScripts, UserStyles, and dark mode configuration to BUFFER.
-When APPLY-LIVE is non-nil, also updates the currently loaded page immediately."
+(defun egfx-browser--enhance-sync-buffer (buffer &optional apply-live force)
+  "Push UserScripts, UserStyles, dark mode, and custom fonts to BUFFER.
+When APPLY-LIVE is non-nil, updates the currently loaded page immediately for
+any setting whose signature changed (or all settings when FORCE is non-nil).
+Unchanged dark-mode settings skip `set-color-scheme' and `applyDarkMode' to
+keep dark pages completely flash-free during font or style updates."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (when (and (derived-mode-p 'egfx-browser-mode) egfx-browser--canvas)
         (let* ((scheme (egfx-browser--dark-mode-effective buffer))
-               (use-sheet (and (eq scheme 'dark) egfx-browser-dark-mode-stylesheet))
-               (bundles (egfx-browser--compile-user-bundles scheme use-sheet)))
-          (egfx-browser--call egfx-browser--canvas 'set-color-scheme (symbol-name scheme))
-          (egfx-browser--call egfx-browser--canvas 'set-user-scripts
-                              (car bundles) (cdr bundles))
+               (engine (if (eq scheme 'dark)
+                           (egfx-browser--dark-mode-effective-engine)
+                         'native))
+               (dk-opts (egfx-browser--dark-mode-opts-alist))
+               (font-on (egfx-browser--font-override-effective buffer))
+               (font-cfg (egfx-browser--font-config-alist font-on))
+               (bundles (egfx-browser--compile-user-bundles scheme engine dk-opts font-cfg))
+               (sig (list egfx-browser--canvas scheme engine dk-opts font-cfg
+                          (car bundles) (cdr bundles)))
+               (prev egfx-browser--last-enhance-sig)
+               (same-canvas (and prev (eq (nth 0 prev) egfx-browser--canvas)))
+               (scheme-changed (or force (not same-canvas) (not (eq (nth 1 prev) scheme))))
+               (dark-changed (or force scheme-changed
+                                 (not (eq (nth 2 prev) engine))
+                                 (not (equal (nth 3 prev) dk-opts))))
+               (font-changed (or force (not same-canvas)
+                                 (not (equal (nth 4 prev) font-cfg))))
+               (scripts-changed (or force (not same-canvas)
+                                    (not (eq (nth 5 prev) (car bundles)))
+                                    (not (eq (nth 6 prev) (cdr bundles))))))
+          (when scheme-changed
+            (egfx-browser--call egfx-browser--canvas 'set-color-scheme (symbol-name scheme)))
+          (when scripts-changed
+            (egfx-browser--call egfx-browser--canvas 'set-user-scripts
+                                (car bundles) (cdr bundles)))
+          (when (or scheme-changed dark-changed font-changed scripts-changed)
+            (setq egfx-browser--last-enhance-sig sig))
           (when apply-live
-            (egfx-browser-eval-js
-             (format "window.__egfxBridge&&window.__egfxBridge.applyDarkMode(%s,%s);"
-                     (json-encode (symbol-name scheme))
-                     (if use-sheet "true" "false")))
+            (when dark-changed
+              (let ((dr-prefix (if (and (eq scheme 'dark)
+                                        (memq engine '(darkreader force-darkreader)))
+                                   (or (egfx-browser--darkreader-source) "")
+                                 "")))
+                (egfx-browser-eval-js
+                 (concat dr-prefix
+                         (format "window.__egfxBridge&&window.__egfxBridge.applyDarkMode(%s,%s,%s);"
+                                 (json-encode (symbol-name scheme))
+                                 (json-encode (symbol-name engine))
+                                 (json-encode dk-opts))))))
+            (when font-changed
+              (egfx-browser-eval-js
+               (format "window.__egfxBridge&&window.__egfxBridge.applyFont(%s);"
+                       (json-encode font-cfg))))
             ;; Re-apply matching UserStyles live without reload.
-            (let ((idx 0))
-              (dolist (st (egfx-browser--all-userstyles))
-                (when (plist-get st :enabled)
-                  (cl-incf idx)
-                  (if (egfx-browser--entry-matches-url-p st egfx-browser--url)
+            (when (or scripts-changed force)
+              (let ((idx 0))
+                (dolist (st (egfx-browser--all-userstyles))
+                  (when (plist-get st :enabled)
+                    (cl-incf idx)
+                    (if (egfx-browser--entry-matches-url-p st egfx-browser--url)
+                        (egfx-browser-eval-js
+                         (format "window.__egfxBridge&&window.__egfxBridge.setStyle(%s,%s);"
+                                 (json-encode (format "us_%d" idx))
+                                 (json-encode (plist-get st :css))))
                       (egfx-browser-eval-js
-                       (format "window.__egfxBridge&&window.__egfxBridge.setStyle(%s,%s);"
-                               (json-encode (format "us_%d" idx))
-                               (json-encode (plist-get st :css))))
-                    (egfx-browser-eval-js
-                     (format "window.__egfxBridge&&window.__egfxBridge.removeStyle(%s);"
-                             (json-encode (format "us_%d" idx)))))))))
-          (egfx-browser--refresh-chrome)
+                       (format "window.__egfxBridge&&window.__egfxBridge.removeStyle(%s);"
+                               (json-encode (format "us_%d" idx))))))))))
+          (when (or scheme-changed dark-changed font-changed scripts-changed)
+            (egfx-browser--refresh-chrome))
           scheme)))))
 
-(defun egfx-browser--enhance-sync-all (&optional apply-live)
+(defun egfx-browser--enhance-sync-all (&optional apply-live force)
   "Synchronize UserScripts, UserStyles, and dark mode across all live tabs."
   (when (fboundp 'egfx-browser--all-buffers)
     (dolist (buf (egfx-browser--all-buffers))
-      (egfx-browser--enhance-sync-buffer buf apply-live))))
+      (egfx-browser--enhance-sync-buffer buf apply-live force))))
 
-(defun egfx-browser--on-theme-change (&rest _args)
-  "Re-sync browser dark mode when Emacs theme polarity changes."
+(defvar egfx-browser--theme-refresh-timer nil
+  "Coalesced deferred timer refreshing chrome after Emacs theme switches.")
+
+(defun egfx-browser--apply-theme-change ()
+  "Invalidate chrome palette cache and repaint toolbar, sidebar, and pages."
+  (setq egfx-browser--theme-refresh-timer nil)
+  (when (boundp 'egfx-browser--chrome-palette-cache)
+    (setq egfx-browser--chrome-palette-cache nil))
+  (when (fboundp 'egfx-browser--refresh-all-chrome)
+    (egfx-browser--refresh-all-chrome))
   (when (eq egfx-browser-dark-mode 'auto)
     (egfx-browser--enhance-sync-all t)))
 
+(defun egfx-browser--on-theme-change (&rest _args)
+  "Re-sync browser chrome, sidebar, popover, and dark mode on theme change."
+  (egfx-browser--apply-theme-change)
+  (unless (timerp egfx-browser--theme-refresh-timer)
+    (setq egfx-browser--theme-refresh-timer
+          (run-at-time 0 nil #'egfx-browser--apply-theme-change))))
+
 (when (boundp 'enable-theme-functions)
   (add-hook 'enable-theme-functions #'egfx-browser--on-theme-change))
+(when (boundp 'disable-theme-functions)
+  (add-hook 'disable-theme-functions #'egfx-browser--on-theme-change))
 
 ;; ---------------------------------------------------------------------------
 ;; Public UserScripts, UserStyles & Dark Mode Commands
@@ -429,6 +819,7 @@ RUN-AT may be `document-start' or `document-end' (default `document-end')."
           (append (cl-remove-if (lambda (e) (equal (plist-get e :name) (plist-get entry :name)))
                                 egfx-browser-userscripts)
                   (list entry)))
+    (egfx-browser--user-assets-invalidate)
     (egfx-browser--enhance-sync-all nil)
     (when (called-interactively-p 'any)
       (message "Added UserScript \"%s\" (%s)" (plist-get entry :name) timing))
@@ -449,6 +840,7 @@ RUN-AT may be `document-start' or `document-end' (default `document-end')."
           (append (cl-remove-if (lambda (e) (equal (plist-get e :name) (plist-get entry :name)))
                                 egfx-browser-userstyles)
                   (list entry)))
+    (egfx-browser--user-assets-invalidate)
     (egfx-browser--enhance-sync-all t)
     (when (called-interactively-p 'any)
       (message "Added UserStyle \"%s\"" (plist-get entry :name)))
@@ -457,9 +849,10 @@ RUN-AT may be `document-start' or `document-end' (default `document-end')."
 (defun egfx-browser-userscripts-reload ()
   "Re-scan UserScripts/UserStyles and re-sync all open `egfx-browser' tabs."
   (interactive)
+  (egfx-browser--user-assets-invalidate)
   (let ((scripts (egfx-browser--all-userscripts))
         (styles (egfx-browser--all-userstyles)))
-    (egfx-browser--enhance-sync-all t)
+    (egfx-browser--enhance-sync-all t t)
     (when (called-interactively-p 'any)
       (message "Reloaded %d UserScript(s) and %d UserStyle(s)"
                (length scripts) (length styles)))
@@ -527,9 +920,182 @@ RUN-AT may be `document-start' or `document-end' (default `document-end')."
            'dark-mode (symbol-name next))))
       (egfx-browser--enhance-sync-buffer (current-buffer) t)
       (when (called-interactively-p 'any)
-        (message "Site dark mode (%s): %s"
-                 (egfx-browser--origin-of egfx-browser--url) next))
+        (message "Site dark mode (%s): %s [%s]"
+                 (egfx-browser--origin-of egfx-browser--url) next
+                 (egfx-browser--dark-mode-effective-engine)))
       next)))
+
+(defun egfx-browser-dark-mode-engine-set (engine)
+  "Switch `egfx-browser-dark-mode-engine' interactively and apply live.
+ENGINE is `darkreader' (native-first + Dark Reader), `native', or
+`force-darkreader'."
+  (interactive
+   (let* ((descs '(("darkreader" . "Native dark first + Dark Reader on light sites (recommended)")
+                   ("native" . "Native prefers-color-scheme only (never alter CSS)")
+                   ("force-darkreader" . "Force Dark Reader on every page")))
+          (cur (symbol-name (egfx-browser--dark-mode-effective-engine)))
+          (table (lambda (str pred action)
+                   (if (eq action 'metadata)
+                       `(metadata
+                         (display-sort-function . identity)
+                         (cycle-sort-function . identity)
+                         (annotation-function
+                          . ,(lambda (cand)
+                               (format "  - %s%s"
+                                       (or (cdr (assoc cand descs)) "")
+                                       (if (string= cand cur) " [current]" "")))))
+                     (complete-with-action action (mapcar #'car descs) str pred)))))
+     (list (intern (completing-read
+                    (format "Dark mode engine (current: %s): " cur)
+                    table nil t)))))
+  (unless (memq engine '(darkreader native force-darkreader))
+    (user-error "Unsupported dark mode engine: %S" engine))
+  (setq egfx-browser-dark-mode-engine engine
+        egfx-browser-dark-mode-stylesheet (not (eq engine 'native)))
+  (egfx-browser--enhance-sync-all t t)
+  (when (called-interactively-p 'any)
+    (message "Browser dark mode engine set to %s" engine))
+  engine)
+
+(defun egfx-browser-font-toggle (&optional global)
+  "Toggle custom CJK/Latin web fonts for the current site.
+With prefix arg GLOBAL (`C-u a'), toggles `egfx-browser-font-override' globally
+between `always' (on for all sites by default) and `manual' (per-site opt-in)."
+  (interactive "P")
+  (if global
+      (let ((next (if (eq egfx-browser-font-override 'always) 'manual 'always)))
+        (setq egfx-browser-font-override next)
+        (egfx-browser--enhance-sync-all t nil)
+        (when (called-interactively-p 'any)
+          (message "Global browser custom fonts: %s [%s + %s]"
+                   next egfx-browser-font-latin egfx-browser-font-cjk))
+        next)
+    (egfx-browser--ensure-buffer)
+    (let* ((cur (egfx-browser--font-override-effective (current-buffer)))
+           (next (if cur 'off 'on)))
+      (if (or egfx-browser--private
+              (not (egfx-browser--store-trackable-url-p egfx-browser--url)))
+          (setq egfx-browser--font-override-local next)
+        (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
+          (egfx-browser--store-site-pref-set
+           (egfx-browser--origin-of egfx-browser--url)
+           'font-override (symbol-name next))))
+      (egfx-browser--enhance-sync-buffer (current-buffer) t nil)
+      (when (called-interactively-p 'any)
+        (message "Site custom font (%s): %s [%s + %s]"
+                 (egfx-browser--origin-of egfx-browser--url)
+                 (if (eq next 'on) "ON" "OFF")
+                 egfx-browser-font-latin egfx-browser-font-cjk))
+      (eq next 'on))))
+
+(defun egfx-browser--font-read-family (prompt families current)
+  "Read a font family name with PROMPT from FAMILIES, marking CURRENT."
+  (let* ((ordered (if (and (stringp current) (not (string-empty-p current)))
+                      (cons current (cl-remove current families :test #'equal))
+                    families))
+         (table (lambda (str pred action)
+                  (if (eq action 'metadata)
+                      `(metadata
+                        (category . font-family)
+                        (display-sort-function . identity)
+                        (cycle-sort-function . identity)
+                        (annotation-function
+                         . ,(lambda (cand)
+                              (if (and (stringp current) (string= cand current))
+                                  "  [current]"
+                                ""))))
+                    (complete-with-action action ordered str pred)))))
+    (completing-read prompt table nil nil nil nil current)))
+
+(defun egfx-browser-font-set (&optional preset latin cjk mono-latin mono-cjk)
+  "Select a font PRESET or configure custom Latin/CJK web fonts live.
+When called interactively, presents presets from `egfx-browser-font-presets'
+plus \"custom\" (with system font completion).  If invoked inside a browser
+buffer where custom fonts are off, activates them on the current site."
+  (interactive
+   (let* ((choices (append (mapcar #'car egfx-browser-font-presets) '("custom")))
+          (table (lambda (str pred action)
+                   (if (eq action 'metadata)
+                       `(metadata
+                         (display-sort-function . identity)
+                         (cycle-sort-function . identity)
+                         (annotation-function
+                          . ,(lambda (cand)
+                               (if (string= cand "custom")
+                                   "  - Pick custom Latin / CJK / Mono font families"
+                                 (format "  - %s"
+                                         (or (plist-get (cdr (assoc cand egfx-browser-font-presets)) :desc)
+                                             ""))))))
+                     (complete-with-action action choices str pred))))
+          (pick (completing-read
+                 (format "Web font preset [%s + %s]: "
+                         egfx-browser-font-latin egfx-browser-font-cjk)
+                 table nil t)))
+     (if (string= pick "custom")
+         (let* ((fams (ignore-errors (sort (cl-remove-duplicates (font-family-list) :test #'equal) #'string<)))
+                (l (egfx-browser--font-read-family
+                    (format "Latin body font [%s]: " egfx-browser-font-latin)
+                    fams egfx-browser-font-latin))
+                (c (egfx-browser--font-read-family
+                    (format "CJK body font [%s]: " egfx-browser-font-cjk)
+                    fams egfx-browser-font-cjk))
+                (ml (egfx-browser--font-read-family
+                     (format "Latin mono font [%s]: " egfx-browser-font-mono-latin)
+                     fams egfx-browser-font-mono-latin))
+                (mc (egfx-browser--font-read-family
+                     (format "CJK mono font [%s]: " egfx-browser-font-mono-cjk)
+                     fams egfx-browser-font-mono-cjk)))
+           (list "custom" l c ml mc))
+       (list pick))))
+  (let* ((entry (and (stringp preset) (cdr (assoc preset egfx-browser-font-presets))))
+         (vals (cond
+                ((eq (plist-get entry :dynamic) 'emacs-frame)
+                 (egfx-browser--font-resolve-emacs-frame))
+                (entry entry)
+                (t (list :latin (or latin egfx-browser-font-latin)
+                         :cjk (or cjk egfx-browser-font-cjk)
+                         :mono-latin (or mono-latin egfx-browser-font-mono-latin)
+                         :mono-cjk (or mono-cjk egfx-browser-font-mono-cjk))))))
+    (when (stringp (plist-get vals :latin))
+      (setq egfx-browser-font-latin (string-trim (plist-get vals :latin))))
+    (when (stringp (plist-get vals :cjk))
+      (setq egfx-browser-font-cjk (string-trim (plist-get vals :cjk))))
+    (when (stringp (plist-get vals :mono-latin))
+      (setq egfx-browser-font-mono-latin (string-trim (plist-get vals :mono-latin))))
+    (when (stringp (plist-get vals :mono-cjk))
+      (setq egfx-browser-font-mono-cjk (string-trim (plist-get vals :mono-cjk))))
+    ;; Auto-enable on current browser page when interactively selecting a font
+    (when (and (called-interactively-p 'any)
+               (derived-mode-p 'egfx-browser-mode)
+               (not (egfx-browser--font-override-effective (current-buffer))))
+      (egfx-browser-font-toggle nil))
+    (egfx-browser--enhance-sync-all t nil)
+    (when (called-interactively-p 'any)
+      (message "Web fonts updated: %s + %s (mono: %s + %s)"
+               egfx-browser-font-latin egfx-browser-font-cjk
+               egfx-browser-font-mono-latin egfx-browser-font-mono-cjk))
+    (list :latin egfx-browser-font-latin
+          :cjk egfx-browser-font-cjk
+          :mono-latin egfx-browser-font-mono-latin
+          :mono-cjk egfx-browser-font-mono-cjk)))
+
+(defun egfx-browser-font-reset-site ()
+  "Clear the persisted custom font preference for the current site."
+  (interactive)
+  (egfx-browser--ensure-buffer)
+  (if (or egfx-browser--private
+          (not (egfx-browser--store-trackable-url-p egfx-browser--url)))
+      (setq egfx-browser--font-override-local nil)
+    (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
+      (egfx-browser--store-site-pref-set
+       (egfx-browser--origin-of egfx-browser--url)
+       'font-override nil)))
+  (egfx-browser--enhance-sync-buffer (current-buffer) t nil)
+  (when (called-interactively-p 'any)
+    (message "Reset site custom font override (%s -> global %s)"
+             (egfx-browser--origin-of egfx-browser--url)
+             egfx-browser-font-override))
+  t)
 
 ;; ---------------------------------------------------------------------------
 ;; Reader Mode (In-Place Theme-Matched Overlay & Emacs Reader Buffer)
@@ -616,7 +1182,7 @@ if(renderOverlay){
   ov.id='__egfx_reader_root';
   ov.style.cssText='position:fixed;inset:0;z-index:2147483640;overflow:auto;'
     +'background:'+theme.bg+';color:'+theme.fg+';'
-    +'font:18px/1.72 \"PragmataPro\",\"LXGW WenKai\",\"PingFang SC\",-apple-system,Georgia,serif;'
+    +'font:18px/1.72 '+theme.fontBody+';'
     +'padding:42px 24px 80px;box-sizing:border-box;';
   var inner=document.createElement('article');
   inner.style.cssText='max-width:68ch;margin:0 auto;';
@@ -637,7 +1203,7 @@ if(renderOverlay){
   var imgs=body.querySelectorAll('img');
   for(var i=0;i<imgs.length;i++){imgs[i].style.maxWidth='100%%';imgs[i].style.height='auto';}
   var pres=body.querySelectorAll('pre,code');
-  for(var i=0;i<pres.length;i++){pres[i].style.fontFamily='\"PragmataPro\",\"LXGW WenKai Mono\",ui-monospace,monospace';pres[i].style.overflowX='auto';}
+  for(var i=0;i<pres.length;i++){pres[i].style.fontFamily=theme.fontMono;pres[i].style.overflowX='auto';}
   var as=body.querySelectorAll('a');
   for(var i=0;i<as.length;i++){as[i].style.color=theme.accent;}
   inner.appendChild(body);
@@ -645,7 +1211,7 @@ if(renderOverlay){
   document.documentElement.setAttribute('data-egfx-reader','1');
   document.documentElement.style.overflow='hidden';
   (document.body||document.documentElement).appendChild(ov);
-  if(window.__egfxBridge)window.__egfxBridge.removeStyle('dark_mode');
+  if(window.__egfxBridge){window.__egfxBridge.applyDarkMode('light','native');}
   return JSON.stringify({active:true,title:title,byline:byline,blocks:blocks.length});
 }
 return JSON.stringify({active:false,title:title,byline:byline,url:location.href,blocks:blocks});
@@ -725,7 +1291,9 @@ IN-EMACS (`C-u R'), extracts the article into a native Emacs buffer."
                            (if dark "#e5e7eb" "#1c1917"))
                       :muted (if dark "#9ca3af" "#57534e")
                       :accent (if dark "#60a5fa" "#2563eb")
-                      :border (if dark "rgba(255,255,255,0.14)" "rgba(0,0,0,0.12)"))))
+                      :border (if dark "rgba(255,255,255,0.14)" "rgba(0,0,0,0.12)")
+                      :fontBody (egfx-browser--font-body-stack)
+                      :fontMono (egfx-browser--font-mono-stack))))
     (egfx-browser-eval-js
      (egfx-browser--reader-extract-script (not in-emacs) theme)
      (lambda (ok val)
@@ -745,7 +1313,7 @@ IN-EMACS (`C-u R'), extracts the article into a native Emacs buffer."
               (t
                (setq egfx-browser--reader-active (eq (plist-get res :active) t))
                (unless egfx-browser--reader-active
-                 (egfx-browser--enhance-sync-buffer buf t))
+                 (egfx-browser--enhance-sync-buffer buf t t))
                (egfx-browser--refresh-chrome)
                (message "Reader Mode %s"
                         (if egfx-browser--reader-active "enabled" "disabled")))))))))))

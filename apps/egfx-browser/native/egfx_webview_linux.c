@@ -109,6 +109,7 @@ typedef struct {
 	void *lib_gobj;
 	void *lib_glib;
 	void *lib_cairo;
+	void *lib_soup;
 
 	/* GLib / GObject */
 	void          (*g_free)(void *mem);
@@ -162,6 +163,14 @@ typedef struct {
 	void       *(*wk_ctx_get_mgr)(void *ctx);
 	void       *(*wk_ctx_get_cookie_mgr)(void *ctx);
 	void        (*wk_cookie_set_storage)(void *cm, const char *filename, int storage);
+	void        (*wk_cookie_add)(void *cm, void *cookie, void *cancellable,
+	                             egfx_g_async_ready_cb cb, void *user_data);
+	void       *(*soup_cookie_new)(const char *name, const char *value,
+	                               const char *domain, const char *path, int max_age);
+	void        (*soup_cookie_set_http_only)(void *cookie, int http_only);
+	void        (*soup_cookie_set_secure)(void *cookie, int secure);
+	void        (*soup_cookie_set_same_site)(void *cookie, int policy);
+	void        (*soup_cookie_free)(void *cookie);
 	void       *(*wk_view_new_with_ctx)(void *ctx);
 	void       *(*wk_view_new)(void);
 	void       *(*wk_view_get_settings)(void *wv);
@@ -322,6 +331,8 @@ wk_ensure_loaded (void)
 	g_wk.lib_gobj  = dlopen("libgobject-2.0.so.0", RTLD_LAZY | RTLD_LOCAL);
 	g_wk.lib_glib  = dlopen("libglib-2.0.so.0", RTLD_LAZY | RTLD_LOCAL);
 	g_wk.lib_cairo = dlopen("libcairo.so.2", RTLD_LAZY | RTLD_LOCAL);
+	g_wk.lib_soup  = dlopen(is_41 ? "libsoup-3.0.so.0" : "libsoup-2.4.so.1",
+	                        RTLD_LAZY | RTLD_LOCAL);
 
 #define REQ(field, lib1, lib2, sym)                                    \
 	do {                                                           \
@@ -373,6 +384,12 @@ wk_ensure_loaded (void)
 	OPT(wk_ctx_get_mgr, g_wk.lib_wk, NULL, "webkit_web_context_get_website_data_manager");
 	OPT(wk_ctx_get_cookie_mgr, g_wk.lib_wk, NULL, "webkit_web_context_get_cookie_manager");
 	OPT(wk_cookie_set_storage, g_wk.lib_wk, NULL, "webkit_cookie_manager_set_persistent_storage");
+	OPT(wk_cookie_add, g_wk.lib_wk, NULL, "webkit_cookie_manager_add_cookie");
+	OPT(soup_cookie_new, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_new");
+	OPT(soup_cookie_set_http_only, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_set_http_only");
+	OPT(soup_cookie_set_secure, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_set_secure");
+	OPT(soup_cookie_set_same_site, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_set_same_site_policy");
+	OPT(soup_cookie_free, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_free");
 	OPT(wk_view_new_with_ctx, g_wk.lib_wk, NULL, "webkit_web_view_new_with_context");
 	REQ(wk_view_new, g_wk.lib_wk, NULL, "webkit_web_view_new");
 	OPT(wk_view_get_settings, g_wk.lib_wk, NULL, "webkit_web_view_get_settings");
@@ -553,6 +570,13 @@ struct egfx_wv {
 	bool                muted;
 	bool                playing_audio;
 	bool                destroyed;
+	char               *last_nav_url;
+	double              last_progress_emit_sec;
+	int                 last_progress_pct;
+	bool                has_nav_state;
+	bool                last_nav_loading;
+	bool                last_nav_can_back;
+	bool                last_nav_can_fwd;
 	struct egfx_wv     *next_live;
 };
 
@@ -683,13 +707,53 @@ lx_emit_nav (egfx_wv_t *wv)
 	if (!wv || wv->destroyed || !wv->webview || !wv->cbs.on_nav_changed)
 		return;
 	const char *uri = g_wk.wk_get_uri(wv->webview);
+	if (!uri)
+		uri = "";
+	bool loading = g_wk.wk_is_loading(wv->webview) != 0;
+	double progress = g_wk.wk_get_progress(wv->webview);
+	bool can_back = g_wk.wk_can_go_back(wv->webview) != 0;
+	bool can_fwd = g_wk.wk_can_go_forward(wv->webview) != 0;
+	int pct = (int) (progress * 100.0 + 0.5);
+	if (pct < 0)
+		pct = 0;
+	if (pct > 100)
+		pct = 100;
+
+	bool state_changed = !wv->has_nav_state
+	                     || loading != wv->last_nav_loading
+	                     || can_back != wv->last_nav_can_back
+	                     || can_fwd != wv->last_nav_can_fwd
+	                     || !wv->last_nav_url
+	                     || strcmp(uri, wv->last_nav_url) != 0;
+	double now = egfx_wv_now_sec();
+	if (!state_changed) {
+		if (pct == wv->last_progress_pct)
+			return;
+		if (progress < 0.999
+		    && (now - wv->last_progress_emit_sec) < EGFX_WV_NAV_PROGRESS_INTERVAL_SEC)
+			return;
+	}
+	wv->has_nav_state = true;
+	if (!wv->last_nav_url || strcmp(uri, wv->last_nav_url) != 0) {
+		char *copy = strdup(uri);
+		if (copy) {
+			free(wv->last_nav_url);
+			wv->last_nav_url = copy;
+		}
+	}
+	wv->last_nav_loading = loading;
+	wv->last_nav_can_back = can_back;
+	wv->last_nav_can_fwd = can_fwd;
+	wv->last_progress_pct = pct;
+	wv->last_progress_emit_sec = now;
+
 	wv->cbs.on_nav_changed(
 		wv->cb_ctx,
-		uri ? uri : "",
-		g_wk.wk_is_loading(wv->webview) != 0,
-		g_wk.wk_get_progress(wv->webview),
-		g_wk.wk_can_go_back(wv->webview) != 0,
-		g_wk.wk_can_go_forward(wv->webview) != 0);
+		uri,
+		loading,
+		progress,
+		can_back,
+		can_fwd);
 }
 
 /* -------------------------------------------------------------------------
@@ -1326,7 +1390,7 @@ const char *
 egfx_wv_capabilities (void)
 {
 	return wk_ensure_loaded()
-		? "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools"
+		? "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,cookies,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools"
 		: "";
 }
 
@@ -1550,6 +1614,7 @@ egfx_wv_destroy (egfx_wv_t *wv)
 	free(wv->profile_dir);
 	free(wv->last_find);
 	free(wv->download_dir);
+	free(wv->last_nav_url);
 	free(wv);
 }
 
@@ -2152,6 +2217,100 @@ egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoch)
 		timespan = (int64_t) (diff * 1000000.0);
 	}
 	g_wk.wk_data_mgr_clear(mgr, mask, timespan, NULL, NULL, NULL);
+	return true;
+}
+
+typedef struct {
+	egfx_wv_t *wv;
+	int64_t    req_id;
+	int        remaining;
+	int        applied;
+} lx_cookies_batch_t;
+
+static void
+lx_on_cookie_added (void *source_object, void *res, void *user_data)
+{
+	(void) source_object;
+	(void) res;
+	lx_cookies_batch_t *b = (lx_cookies_batch_t *) user_data;
+	if (!b)
+		return;
+	b->remaining--;
+	if (b->remaining <= 0) {
+		if (b->req_id > 0 && b->wv && !b->wv->destroyed && b->wv->cbs.on_cookies_result)
+			b->wv->cbs.on_cookies_result(b->wv->cb_ctx, b->req_id, true, b->applied, "");
+		free(b);
+	}
+}
+
+bool
+egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id,
+                     const egfx_wv_cookie_t *cookies, size_t ncookies)
+{
+	if (!wv || wv->destroyed || !wv->ctx
+	    || !g_wk.wk_ctx_get_cookie_mgr || !g_wk.wk_cookie_add
+	    || !g_wk.soup_cookie_new || !g_wk.soup_cookie_free)
+		return false;
+	void *cm = g_wk.wk_ctx_get_cookie_mgr(wv->ctx);
+	if (!cm)
+		return false;
+	double now = (double) time(NULL);
+	int valid = 0;
+	for (size_t i = 0; i < ncookies; i++) {
+		if (cookies[i].name && cookies[i].name[0]
+		    && cookies[i].domain && cookies[i].domain[0])
+			valid++;
+	}
+	if (valid == 0) {
+		if (req_id > 0 && wv->cbs.on_cookies_result)
+			wv->cbs.on_cookies_result(wv->cb_ctx, req_id, true, 0, "");
+		return true;
+	}
+	lx_cookies_batch_t *batch = NULL;
+	if (req_id > 0) {
+		batch = calloc(1, sizeof *batch);
+		if (batch) {
+			batch->wv = wv;
+			batch->req_id = req_id;
+			batch->remaining = valid;
+			batch->applied = valid;
+		}
+	}
+	for (size_t i = 0; i < ncookies; i++) {
+		const egfx_wv_cookie_t *c = &cookies[i];
+		if (!c->name || !c->name[0] || !c->domain || !c->domain[0])
+			continue;
+		int max_age = -1;
+		if (c->expires > 0.0) {
+			double diff = c->expires - now;
+			max_age = diff > 1.0 ? (diff > 2000000000.0 ? 2000000000 : (int) diff) : 1;
+		}
+		void *sc = g_wk.soup_cookie_new(
+			c->name, c->value ? c->value : "",
+			c->domain, (c->path && c->path[0]) ? c->path : "/",
+			max_age);
+		if (!sc) {
+			if (batch) {
+				batch->applied--;
+				lx_on_cookie_added(NULL, NULL, batch);
+			}
+			continue;
+		}
+		if (g_wk.soup_cookie_set_http_only)
+			g_wk.soup_cookie_set_http_only(sc, c->http_only ? 1 : 0);
+		if (g_wk.soup_cookie_set_secure)
+			g_wk.soup_cookie_set_secure(sc, c->secure ? 1 : 0);
+		if (g_wk.soup_cookie_set_same_site && c->same_site && c->same_site[0]) {
+			int pol = 0;
+			if (strcasecmp(c->same_site, "Lax") == 0) pol = 1;
+			else if (strcasecmp(c->same_site, "Strict") == 0) pol = 2;
+			g_wk.soup_cookie_set_same_site(sc, pol);
+		}
+		g_wk.wk_cookie_add(cm, sc, NULL,
+		                   batch ? lx_on_cookie_added : NULL,
+		                   batch);
+		g_wk.soup_cookie_free(sc);
+	}
 	return true;
 }
 

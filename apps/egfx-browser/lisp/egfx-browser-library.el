@@ -136,6 +136,8 @@ current page and prompts to edit metadata."
 With prefix argument EDIT, open the interactive metadata editor instead."
   (interactive "P")
   (egfx-browser--ensure-buffer)
+  (when (and (boundp 'egfx-browser--private) egfx-browser--private)
+    (user-error "Cannot save persistent bookmarks from an ephemeral private tab"))
   (if edit
       (call-interactively #'egfx-browser-bookmark-add)
     (let* ((st (egfx-browser-state))
@@ -372,14 +374,27 @@ Return the count of imported bookmarks."
 SPEC nil clears all history; positive number N clears the last N days;
 string DOMAIN clears matching URLs."
   (interactive
-   (let ((mode (completing-read "Clear history scope: "
-                                '("all" "last 1 day" "last 7 days" "domain")
-                                nil t)))
+   (let* ((scopes '("last 1 day" "last 7 days" "domain" "all"))
+          (table (lambda (str pred action)
+                   (if (eq action 'metadata)
+                       '(metadata (display-sort-function . identity)
+                                  (cycle-sort-function . identity))
+                     (complete-with-action action scopes str pred))))
+          (mode (completing-read "Clear history scope [last 1 day]: "
+                                 table nil t nil nil "last 1 day")))
      (list (pcase mode
-             ("all" nil)
+             ("all"
+              (unless (y-or-n-p "Permanently clear ALL browsing history? ")
+                (user-error "History clear canceled"))
+              nil)
              ("last 1 day" 1)
              ("last 7 days" 7)
-             ("domain" (read-string "Domain substring to clear: "))))))
+             ("domain"
+              (let ((dom (string-trim (read-string "Domain substring to clear: "))))
+                (when (string-empty-p dom)
+                  (user-error "Domain substring cannot be empty"))
+                dom))
+             (_ (user-error "Unsupported history clear scope: %S" mode))))))
   (let ((n (egfx-browser--store-history-clear spec)))
     (egfx-browser--history-refresh-buffer)
     (when (called-interactively-p 'any)
@@ -413,7 +428,12 @@ string DOMAIN clears matching URLs."
           (push label cands)
           (cl-incf idx)))
       (let* ((ordered (nreverse cands))
-             (pick (completing-read "Tab history: " ordered nil t))
+             (coll (lambda (str pred action)
+                     (if (eq action 'metadata)
+                         '(metadata (display-sort-function . identity)
+                                    (cycle-sort-function . identity))
+                       (complete-with-action action ordered str pred))))
+             (pick (completing-read "Tab history: " coll nil t))
              (target (gethash pick table)))
         (when (and (stringp target) (not (string-empty-p target)))
           (egfx-browser-goto target))))))

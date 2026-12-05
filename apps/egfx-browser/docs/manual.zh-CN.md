@@ -1,0 +1,281 @@
+# egfx-browser 完整使用手册（人类与 Agent 通用指南）
+
+`egfx-browser` 是面向 GNU Emacs 29.1+ 的跨平台原生 GUI 浏览器，基于 `egfx` 纯原生容器（`EGFX_GPU_NONE`）直接挂载系统内置多进程引擎（macOS `WKWebView`、Linux `WebKitGTK`、Windows Edge `WebView2`），零外部 Elisp 依赖。
+
+本文档同时面向**日常用户**与 **AI Agent**：开篇提供结构化功能与命令总索引，随后按场景给出完整按键表、操作步骤与配置示例。英文版见 [manual.md](manual.md)，底层架构见 [architecture.md](architecture.md)。
+
+---
+
+## 1. 功能与入口总索引（人类 / Agent 速查）
+
+| 功能域 | 能做什么 | 快捷键入口 | 核心公开命令 | 关键配置变量 |
+| --- | --- | --- | --- | --- |
+| 打开与导航 | 智能 Omnibar、编辑 URL、前进后退、强刷、停止、翻页 | `o` / `O` / `l` / `r` / `L` / `g` / `S` / `[[` / `]]` | `egfx-browser-open`, `egfx-browser-goto`, `egfx-browser-reload` | `egfx-browser-home-url`, `egfx-browser-search-engines` |
+| 可配置多 Tab 展示 | 顶部严格单行 + 四种可切换模式（侧边栏 / 悬浮卡 / 紧凑单行 / 极简） | 点击侧边栏/`[N ▾]`/标签；`v`, `s-b`, `M y`, `s-1..9`, `C-<tab>`, `] t`, `[ t`, `V` | `egfx-browser-tabs`, `egfx-browser-sidebar-toggle`, `egfx-browser-tabs-popover`, `egfx-browser-tab-style-set`, `egfx-browser-tab-next`, `egfx-browser-tab-select` | `egfx-browser-tab-style`, `egfx-browser-sidebar-width`, `egfx-browser-sidebar-side`, `egfx-browser-tab-max-width` |
+| 标签生命周期与会话 | 后台懒加载、复制、固定、休眠省内存、撤销关闭、命名会话 | `T`, `c`, `x`, `z`, `u`, `q`, `Q`, `M`（`s/r/l/d`） | `egfx-browser-suspend`, `egfx-browser-toggle-pin`, `egfx-browser-session-save`, `egfx-browser-session-restore` | `egfx-browser-auto-save-session`, `egfx-browser-auto-suspend-minutes`, `egfx-browser-closed-tabs-max` |
+| 焦点与透传 | 无感自动切入输入框 + 原生 IME；给网页让出单键快捷键 | 自动切换；`i`/`M-i` 进输入框；`C-z` 透传；`ESC`/`C-g` 返回 | `egfx-browser-focus-input`, `egfx-browser-toggle-passthrough`, `egfx-browser-focus-emacs` | `egfx-browser-auto-focus` |
+| 键盘浏览与查找 | 无鼠标 Link Hints、滚动、缩放、计数页内查找 | `f`, `F`, `y f`, `j/k/SPC`, `+/-`/`0`, `/`, `N`/`P` | `egfx-browser-hint-follow`, `egfx-browser-find`, `egfx-browser-zoom-in` | `egfx-browser-hint-chars`, `egfx-browser-hints-on-scroll`, `egfx-browser-zoom-step` |
+| 书签、历史与下载 | 内置 SQLite 持久化、Netscape HTML 互通、下载管线 | `b`, `B`, `H`, `D` | `egfx-browser-bookmark-toggle`, `egfx-browser-bookmarks`, `egfx-browser-history`, `egfx-browser-downloads` | `egfx-browser-profile-directory`, `egfx-browser-download-directory` |
+| 隐私、无痕与多 Profile | 无痕标签、多账号隔离 Profile、广告拦截、UA/代理、清数据 | `E`, `A`（`a/t/i/s/c/X/P/O/N/L/K/u/p/r/R`） | `egfx-browser-open-private`, `egfx-browser-open-in-profile`, `egfx-browser-profile-switch`, `egfx-browser-adblock-toggle-site`, `egfx-browser-clear-data` | `egfx-browser-profiles-root`, `egfx-browser-active-profile`, `egfx-browser-adblock-enabled`, `egfx-browser-proxy`, `egfx-browser-user-agent` |
+| 页面增强 | 自适应暗色、阅读模式、自定义 UserScripts / UserStyles | `d`, `R`, `m`, `G u`, `G U` | `egfx-browser-dark-mode-toggle`, `egfx-browser-reader-mode`, `egfx-browser-userscripts-reload` | `egfx-browser-dark-mode`, `egfx-browser-userscripts-directory`, `egfx-browser-userscripts`, `egfx-browser-userstyles` |
+| 导出与调试 | 打印、PDF、可视/整页截图、DevTools、Console REPL、源码 | `G`（`p/P/s/h/v/c/d/i`）, `I`, `<f12>` | `egfx-browser-export-pdf`, `egfx-browser-screenshot`, `egfx-browser-console`, `egfx-browser-view-source`, `egfx-browser-page-info` | `egfx-browser-console-max-entries` |
+| Emacs 生态融合 | `browse-url` 分流、`bookmark.el`、Org/MD 剪藏、Emacs 编文本框 | `e`, `y o`, `y m`, `y l`, `G b`, `C-x r m`/`b` | `egfx-browser-edit-field`, `egfx-browser-clip-org`, `egfx-browser-clip-markdown`, `egfx-browser-browse-url-install` | `egfx-browser-browse-url-rules`, `egfx-browser-clip-org-file`, `egfx-browser-edit-default-mode` |
+| 交互式速查面板 | 1:1 镜像全部按键的居中浮动速查与点击面板 | `?`, `C-c ;`, 点击顶栏 `≡` | `egfx-browser-menu`, `egfx-browser-session-menu`, `egfx-browser-privacy-menu`, `egfx-browser-tools-menu` | `egfx-browser-menu-display` |
+| 环境自检 | 检查引擎、能力、SQLite 与原生模块状态 | `M-x egfx-browser-doctor` | `egfx-browser-doctor`, `egfx-browser-available-p`, `egfx-browser-state` | 无 |
+
+---
+
+## 2. 核心设计：三件事立刻上手
+
+### 2.1 全量直按 + `?` 1:1 镜像速查面板
+
+- **所有功能直接按键即可触发**，不需要先弹菜单。
+- 高频操作是单键（如 `o`、`l`、`r`、`t`、`b`、`d`、`R`、`m`、`f`、`e`、`v`、`x`、`z`、`q`），低频归类操作统一用 **4 组语义前缀**：
+  - `y`：复制与剪藏（`y y` / `y f` / `y s` / `y o` / `y m` / `y l`）
+  - `M`：Tab 界面模式与命名会话（`M y` 实时切换 Tab 风格、`M b` 垂直侧边栏、`M p` 悬浮标签卡、`M s`/`r`/`l`/`d` 存取会话）
+  - `A`：隐私、广告拦截、Profile、代理与权限（按 `A` 即刻弹出分组面板，或直按 `A a` / `A P` / `A O` / `A X`）
+  - `G`：导出、截图、DevTools、Console、UserScripts 与 `browse-url`（按 `G` 弹出，或直按 `G s` / `G P` / `G c`）
+- 按 **`?`**（在输入框或透传态下按 `C-c ;` 或点击顶栏右侧 `≡`）弹出浮动速查面板：**面板里展示的每一个键都与直接按键 100% 一致**。忘记键位时按 `?` 看一眼，直接顺手按下去即可执行。
+- 面板默认以居中浮动 `child-frame` 展示，不会挤压网页或播放中的视频；如需改回 Emacs 默认底部侧窗，设置：
+
+```elisp
+(setq egfx-browser-menu-display 'side-window)
+```
+
+### 2.2 单行矢量工具栏与可配置多 Tab 展示（`egfx-browser-tab-style`）
+
+浏览器顶部严格只保留 **一行** 自适应深浅主题的 `header-line` 地址导航栏（绝不私自开启额外 `tab-line` 造成顶部套娃，同时完整保留 Emacs `mode-line`），全部图标采用缓存的 Retina 矢量 SVG 绘制（终端下自动降级为文本符号）：
+
+- **导航与地址栏**：矢量后退 / 前进（不可用时自动柔暗且取消 hover 高亮，与键盘 `l`/`r`、macOS 触摸板双指滑共用历史栈）、刷新 / 停止（Shift+点击或 `C-u g` 绕过 HTTP 缓存硬刷新）、居中胶囊地址栏（含状态徽标、`↗` 悬停链接预览与星标收藏按钮）、矢量声音开关（`m`）、缩放 `[120%]`、查找计数 `[/词 3/17]`、下载进度与 `≡` 菜单按钮。
+- **四种可配置 Tab 展示风格**（通过 `egfx-browser-tab-style` 配置，或随时按 `M y` / `M-x egfx-browser-tab-style-set` 实时切换）：
+  1. **`'sidebar`（默认，Arc / Zen 风格可折叠垂直侧边栏）**：顶栏最左侧提供带数量显示的侧边栏按钮（点击或按 `v` / `s-b` 瞬时展开/收起）。侧边栏无多余表头与 mode-line，完整显示中英文标题、置顶分组、音频/无痕/Profile 图标、单击切换、`×`/中键关闭与 `+ New Tab`，宽度与停靠边由 `egfx-browser-sidebar-width`、`egfx-browser-sidebar-side` 控制。
+  2. **`'popover`（居中悬浮 Tab 卡片）**：顶栏右侧展示 `[N ▾]` 标签计数按钮，点击或按 `v` 在浏览器窗口正中央弹出 `child-frame` 悬浮标签列表，绝不挤压网页或视频画面。支持鼠标点击/`×`、数字 `1`–`9` 直达、`j`/`k`/`RET`、`d` 关闭、`x` 固定、`t` 新建，`ESC` 或点外部即收起。
+  3. **`'compact`（Safari 紧凑单行融合栏）**：将全部标签融入顶部同一行，当前标签自动展开为可编辑地址胶囊，其余标签以紧凑可点击胶囊并排展示（带 `×` 关闭与 `+` 新建，超出宽度自动收进 `[+N ▾]` 悬浮卡片）。
+  4. **`'none`（极简模式）**：顶部只保留单行导航地址栏，搭配你原有的 Emacs `tab-bar-mode` 或 `V` / `s-1..9` / `C-<tab>` 切换。
+
+### 2.3 无感自动焦点与透传（`C-z`）
+
+- **默认浏览态**：所有浏览器快捷键、Emacs 移动键（`C-n/p/v`/`M-v`/`M-</>`）、macOS 浏览器组合键（`s-l`/`s-r`/`s-t`/`s-w`/`s-1..9`）、触摸板双指左右滑前进后退、选中文字后 `M-w` / `s-c` 复制均直接生效，且绝不占用用户保留的 `C-c <字母>`。
+- **自动输入态（`INPUT`）**：鼠标点进网页输入框（`<input>` / `<textarea>` / 富文本）或按 `i` / `M-i` / `f` 选中输入框时，自动交出 OS 焦点与原生中文输入法；点空白处、跳页或按 `ESC` / `C-g` 秒回浏览态。网页加载时自带的 `<input autofocus>` 不会偷偷抢走焦点。
+- **单键透传态（`PASS`）**：在 GitHub（`?`/`.`/`t`）、Figma、Notion、网页游戏等自带单键快捷键的站点，按 `C-z` 开启透传，把所有单键原样发给网页；按 `ESC`、`C-g` 或点击顶栏 `PASS` 退出。
+
+---
+
+## 3. 完整快捷键总表（`egfx-browser-mode`）
+
+### 3.1 导航与翻页
+
+| 按键 | 命令 | 说明 |
+| --- | --- | --- |
+| `o` | `egfx-browser-goto` | 当前标签打开 Omnibar（支持网址、搜索、书签、历史、切标签） |
+| `O`, `s-l` | `egfx-browser-edit-url` | 在 minibuffer 编辑当前 URL 并跳转 |
+| `l`, `M-<left>`, `s-[` | `egfx-browser-back` | 后退（与顶栏 `←`、macOS 触摸板双指右滑共用历史栈） |
+| `r`, `M-<right>`, `s-]` | `egfx-browser-forward` | 前进（与顶栏 `→`、macOS 触摸板双指左滑共用历史栈） |
+| `L` | `egfx-browser-tab-history` | 单页历史直跳（在当前标签访问过的页面间任选跳转） |
+| `g`, `s-r` | `egfx-browser-reload` | 刷新页面、唤醒休眠标签或重试错误页 |
+| `C-u g`, `s-R` | `egfx-browser-reload` | 强制硬刷新（绕过 HTTP 缓存，兼容 Shift+点击 `↻`） |
+| `S` | `egfx-browser-stop` | 停止加载 |
+| `[[` / `]]` | `egfx-browser-prev-page` / `next-page` | 智能点击上一页 / 下一页链接 |
+
+### 3.2 标签页与生命周期
+
+| 按键 | 命令 | 说明 |
+| --- | --- | --- |
+| `t`, `s-t` | `egfx-browser-open` | 新建标签页（Omnibar，选中已开标签则直接切换） |
+| `T` | `egfx-browser-open-background` | 新建后台懒加载标签（首次切到时才挂载 WebView） |
+| `E` | `egfx-browser-open-private` | 新建无痕（隐私）标签页 |
+| `] t`, `C-<tab>`, `s-}` | `egfx-browser-tab-next` | 切到下一个浏览器标签 |
+| `[ t`, `C-S-<tab>`, `s-{` | `egfx-browser-tab-previous` | 切到上一个浏览器标签 |
+| `s-1` .. `s-9` | `egfx-browser-tab-select` | 直达第 1..9 个标签（`s-9` 超过 9 个时跳末尾标签） |
+| `v` | `egfx-browser-tabs` | 展开/收起当前配置的 Tab 界面（垂直侧边栏或悬浮卡片） |
+| `s-b` | `egfx-browser-sidebar-toggle` | 直接展开/收起 Arc/Zen 垂直标签侧边栏 |
+| `M y` | `egfx-browser-tab-style-set` | 实时切换 Tab 风格（`sidebar` / `popover` / `compact` / `none`） |
+| `M p` | `egfx-browser-tabs-popover` | 直接打开悬浮 `child-frame` 标签卡片 |
+| `V` | `egfx-browser-switch-tab` | 通过 `completing-read` 模糊切换已打开标签 |
+| `u`, `s-T` | `egfx-browser-undo-close` | 恢复最近关闭的标签（含滚动位置与缩放） |
+| `c` | `egfx-browser-duplicate` | 复制当前标签页 |
+| `x` | `egfx-browser-toggle-pin` | 固定 / 取消固定当前标签（靠左常驻，免受一键全关与自动休眠） |
+| `z` | `egfx-browser-suspend` | 手动休眠当前标签（销毁原生 WebView 进程释放内存，切回自动恢复） |
+| `q`, `s-w` | `egfx-browser-close` | 关闭当前标签（自动切到相邻浏览器标签） |
+| `Q` | `egfx-browser-close-all` | 关闭全部未固定标签（`C-u Q` 连同固定标签一并关闭） |
+
+### 3.3 滚动、缩放、查找与页面视图
+
+| 按键 | 命令 | 说明 |
+| --- | --- | --- |
+| `j`/`k`, `n`/`p`, `C-n`/`C-p`, `<down>`/`<up>` | `egfx-browser-scroll-down` / `up` | 纵向滚动（自动识别 SPA 内部可滚容器） |
+| `C-b`/`C-f`, `<left>`/`<right>` | `egfx-browser-scroll-left` / `right` | 横向滚动 |
+| `SPC`/`C-v`/`<next>`, `DEL`/`S-SPC`/`M-v`/`<prior>` | `egfx-browser-scroll-page-down` / `up` | 整屏翻页 |
+| `<`/`M-<`, `>`/`M->` | `egfx-browser-scroll-top` / `bottom` | 跳到页首 / 页尾 |
+| `f` / `F` | `egfx-browser-hint-follow` / `follow-background` | 键盘 Link Hints（前台点击或聚焦输入 / 后台打开链接） |
+| `i`, `M-i` | `egfx-browser-focus-input` | 直接聚焦主文本输入框并进入输入态 |
+| `C-z` | `egfx-browser-toggle-passthrough` | 开关单键透传模式（`ESC`/`C-g` 退出） |
+| `d` | `egfx-browser-dark-mode-toggle` | 切换当前站点暗色模式（`C-u d` 循环全局策略 `auto`/`always`/`never`） |
+| `R` | `egfx-browser-reader-mode` | 开关页内阅读模式覆盖层（`C-u R` 抽取正文到 Emacs buffer 阅读） |
+| `m` | `egfx-browser-toggle-mute` | 静音 / 取消静音当前标签音频 |
+| `+`/`=`/`s-=`, `-`/`s--`, `0`/`s-0` | `zoom-in` / `out` / `reset` | 放大 / 缩小 / 重置 100%（按域名自动持久化记忆） |
+| `/`, `C-s`, `s-f` / `C-r` | `egfx-browser-find` / `find-backward` | 页内向前 / 向后查找（零 DOM 污染高亮 + 实时计数） |
+| `N` / `P` | `egfx-browser-find-next` / `previous` | 下一处 / 上一处匹配 |
+| `C-g` | `egfx-browser-quit-or-clear-find` | 优先清除查找高亮或退出 Web 焦点，否则标准 `keyboard-quit` |
+
+### 3.4 书签、历史、下载与 Emacs 协同
+
+| 按键 | 命令 | 说明 |
+| --- | --- | --- |
+| `b` | `egfx-browser-bookmark-toggle` | 收藏 / 取消收藏当前页（`C-u b` 编辑标题、目录、标签与备注） |
+| `B` | `egfx-browser-bookmarks` | 打开 `*Browser Bookmarks*` 书签管理器 |
+| `H` | `egfx-browser-history` | 打开 `*Browser History*` 历史记录管理器 |
+| `D` | `egfx-browser-downloads` | 打开 `*Browser Downloads*` 下载管理器 |
+| `e`, `C-c C-e` | `egfx-browser-edit-field` | **Edit with Emacs**：拉取当前/主输入框到 Emacs 编辑，`C-c C-c` 回填 |
+| `w`, `y y` | `egfx-browser-copy-url` | 复制当前页面 URL 到 kill ring |
+| `M-w`, `s-c`, `y s` | `egfx-browser-copy-selection` | 复制网页选中文本到 kill ring |
+| `y f` | `egfx-browser-hint-yank` | 通过 Link Hints 复制任意链接地址 |
+| `y o`, `C-c C-o` | `egfx-browser-clip-org` | 剪藏网页选中内容（无选区或 `C-u` 时剪藏整篇正文）为 Org |
+| `y m` | `egfx-browser-clip-markdown` | 剪藏选中内容或整篇正文为 Markdown |
+| `y l`, `C-c C-l` | `egfx-browser-org-store-link` | 存入标准 Org 链接 `[[URL][标题]]`（也支持原生 `M-x org-store-link`） |
+| `&` | `egfx-browser-open-external` | 在系统默认外部浏览器打开当前页 |
+
+### 3.5 三组语义子菜单（直接按前缀即可弹出或连按执行）
+
+| 前缀与连按 | 命令 | 说明 |
+| --- | --- | --- |
+| `M s` / `M r` / `M l` / `M d` | `session-save` / `restore` / `list` / `delete` | 保存、懒恢复、列出、删除命名标签会话 |
+| `A a` / `A t` / `A i` / `A s` | `adblock-toggle-site` / `toggle` / `import-file` / `status` | 单站暂停广告拦截 / 全局开关 / 导入规则文件 / 查看状态 |
+| `A c` / `A X` | `site-cookies` / `clear-data` | 查看当前站点 Cookie 与存储 / 按类型与时间清理浏览数据 |
+| `A P` / `A O` / `A N` / `A L` / `A K` | `profile-switch` / `open-in-profile` / `create` / `list` / `delete` | 切换默认 Profile / 在指定 Profile 开页 / 新建 / 列出 / 删除 |
+| `A I` / `A B` / `A S` / `A F` / `A M` | `import-site-cookies` / `import-browser-cookies` / `sync-domain-cookies` / `import-cookies-file` / `import-browser-bookmarks` | 复用桌面浏览器登录态（当前站 / 指定范围 / 常用域名 / 文件）与导入书签 |
+| `A u` / `A p` / `A r` / `A R` | `set-user-agent` / `set-proxy` / `permissions` / `reset-permissions` | 切换 User-Agent / 设置代理 / 查看与重置站点权限 |
+| `G p` / `G P` / `G s` / `G h` / `G v` | `print` / `export-pdf` / `screenshot` / `save-page` / `view-source` | 打印 / 导出 PDF / 截图（`C-u` 整页）/ 保存 HTML / 查看源码 |
+| `G c` / `G d` / `G i` | `console` / `devtools` / `page-info` | `*Browser Console*` REPL / 原生 DevTools（`<f12>`）/ 页面安全信息（`I`） |
+| `G u` / `G U` / `G b` | `userscripts` / `userscripts-reload` / `browse-url-install` | 查看与重载 UserScripts / 安装或卸载 `browse-url` 路由（`C-u` 卸载） |
+| `?`, `C-c ;` / `h` | `egfx-browser-menu` / `describe-mode` | 弹出 1:1 镜像速查面板 / 标准 Emacs 模式帮助 |
+
+---
+
+## 4. 重点功能实战教程
+
+### 4.1 多 Profile 隔离与无痕浏览（最容易被忽略的强功能）
+
+**Profile 是什么？**
+每个 Profile 拥有**完全独立**的一套数据目录：
+- 独立的系统 WebView Cookie、LocalStorage、IndexedDB 与 HTTP 缓存（同时登录个人号与公司号互不干扰）；
+- 独立的 `browser.sqlite` 数据库（书签、浏览历史、缩放记忆、站点权限与会话完全隔离）。
+
+默认名为 `"default"`（存放在 `egfx-browser-profile-directory`），其余命名 Profile 存放在 `egfx-browser-profiles-root/<名称>/`。
+
+**日常怎么用？**
+1. **新建一个工作 Profile**：按 `A N`（或 `M-x egfx-browser-profile-create`），输入名称如 `work`。
+2. **临时在 `work` 里打开某个站点**（不影响当前默认 Profile）：按 `A O`（`egfx-browser-open-in-profile`），选 `work` 并输入网址。新标签的 Tab 栏和地址栏都会标出 `[work]`，里面登录的公司账号与个人标签完全隔离。
+3. **把后续所有新标签都切到 `work`**：按 `A P`（`egfx-browser-profile-switch`）选 `work`。以后按 `t` 打开的新标签默认都归属 `work`；随时再按 `A P` 切回 `default`。
+4. **查看 / 删除 Profile**：按 `A L` 列出全部 Profile；先关掉该 Profile 的打开标签后，按 `A K` 删除目录与数据（`default` 受保护不可删除）。
+5. **配合 `browse-url` 自动分流**：在 Emacs 配置里按域名自动进对应 Profile（见 4.6 节）。
+6. **一次性无痕访问**：按 `E`（`egfx-browser-open-private`）开 `PRIV` 标签，使用纯内存临时存储，不写入历史、Cookie、缩放、下载记录与会话，关闭即清空。
+
+### 4.1.1 复用桌面浏览器登录态与书签（`A I`、`A B`、`A S`、`A F`、`A M`）
+
+每个 `egfx-browser` Profile 独立持有系统原生 WebView 存储，不锁桌面浏览器数据库，并支持按需把已登录会话导入当前 Profile（零外部依赖，完整支持 `HttpOnly`、`Secure` 与 `SameSite`）：
+
+1. **当前站点一键同步（最常用，`A I` / `M-x egfx-browser-import-site-cookies`）**：浏览某个需要登录的网站（如 B 站、GitHub、Emacs China）时直接按 `A I`，自动从桌面浏览器（`egfx-browser-cookie-import-browser`，默认 `'auto` 优先 Chrome；`egfx-browser-cookie-import-profile` 默认 `"Default"`）解密并写入该站点的 Cookie，等原生存储落盘后自动刷新当前页。加 `C-u` 可手动选来源浏览器、Profile 与域名。
+2. **自定义范围导入（`A B` / `M-x egfx-browser-import-browser-cookies`）**：交互选择来源浏览器（Chrome / Arc / Edge / Brave / Chromium / Vivaldi / Chrome Canary / Firefox）、源 Profile 与导入范围（当前站 / 手动输入域名列表 / 配置白名单 / 整套 Profile 迁移）。
+3. **常用域名一键批量同步（`A S` / `M-x egfx-browser-sync-domain-cookies`）**：在配置里写好白名单即可一次同步：
+   ```elisp
+   (setq egfx-browser-cookie-sync-domains '("github.com" "bilibili.com" "emacs-china.org"))
+   ```
+4. **通用文件导入（`A F` / `M-x egfx-browser-import-cookies-file`）**：自动识别 Netscape `cookies.txt`（支持 `#HttpOnly_`）、Cookie JSON 数组与 Playwright `storageState.json`（同时恢复 Cookie 与各 origin 的 `localStorage`，不触发 macOS 钥匙串弹窗）。
+5. **一键导入 Chrome / Arc / Edge / Brave 书签（`A M` / `M-x egfx-browser-import-browser-bookmarks`）**：直接读取明文 JSON 书签文件并保留目录标签，不弹钥匙串授权。
+6. **边界说明**：macOS 上首次解密 Chromium Cookie 会弹一次系统钥匙串授权（`Chrome Safe Storage` 等），密钥只驻留内存且不打印明文；导入为单向快照并在 Profile 内持久化，无痕标签（`PRIV`）拒绝导入持久化桌面 Cookie；极少数绑定浏览器设备指纹的站点仍需在 `egfx-browser` 内登录一次。
+
+### 4.2 命名会话（`M`）与内存休眠（`z`）
+
+- **自动保存**：`egfx-browser-auto-save-session` 默认开启，退出 Emacs 时自动把所有非无痕标签保存到 `"default"` 会话；下次启动运行 `M r` 选 `default` 即可恢复，且**只立即加载当前活动页，其余标签全部懒挂载，打开几十个标签也不卡不占内存**。
+- **按项目存多组标签**：例如查资料开了 8 个网页，按 `M s` 存为 `"research"`；切走做别的后，随时按 `M r` 选 `"research"` 一键找回。
+- **手动/自动休眠**：对占内存的后台网页按 `z` 立即释放原生 WebView 进程（保留 URL、标题、缩放和滚动位置，切回或按 `g` 秒醒）；或配置 `(setq egfx-browser-auto-suspend-minutes 30)` 自动休眠超过 30 分钟未看的非固定静音标签。
+
+### 4.3 原生广告与追踪拦截（`A`）
+
+- 默认开启（`egfx-browser-adblock-enabled`），macOS 编译为 `WKContentRuleListStore` 原生字节码，Linux 使用 `WebKitUserContentFilterStore`，Windows 使用精准域名 `WebResourceRequested` 过滤，对页面加载零卡顿。
+- 若某个网站（例如公司内网或支付页）被误拦：直接按 **`A a`**（或点击地址栏 `AD-OFF`）为当前域名单独放行，设置自动持久化。
+- 导入外部 EasyList 或 hosts 规则文件：按 **`A i`** 选择 `.txt` 规则文件。
+- 在配置里追加自定义规则（支持域名、`||domain^`、`@@||allow.com^`）：
+
+```elisp
+(setq egfx-browser-adblock-custom-rules '("||tracker.example.com^" "@@||good.example.com^"))
+```
+
+### 4.4 User-Agent、代理与清理浏览数据（`A`）
+
+- **切换 User-Agent**：按 `A u`（`C-u A u` 全局生效），内置 `default`、`chrome-desktop`、`safari-macos`、`firefox-desktop`、`iphone-safari`、`android-chrome` 预设，也支持自定义字符串。切换 UA 时自动清理过期 HTTP 缓存并保留 Cookie 登录态。
+- **配置代理**：按 `A p` 或设置 `egfx-browser-proxy`（支持 `nil` 系统默认、`"direct"` 直连、`http://127.0.0.1:7890`、`socks5://127.0.0.1:1080`），对新开标签生效。
+- **清理浏览数据**：按 `A X` 选择清理范围（`all` / `history` / `cookies` / `cache` / `storage` / `cookies+cache+storage` / `downloads` / `permissions` / `zoom`）与时间范围（全部 / 1 小时 / 24 小时 / 7 天），同步清理 SQLite 与原生 WebView 存储。
+
+### 4.5 UserScripts、UserStyles、暗色模式与阅读模式
+
+- **UserScripts / UserStyles 磁盘自动发现**：把脚本放入 `egfx-browser-userscripts-directory`（默认 `~/.emacs.d/egfx-browser/userscripts/`），命名以 `.user.js` 或 `.user.css` 结尾，支持标准头注释：
+
+```javascript
+// ==UserScript==
+// @name My Custom Helper
+// @match *://*.github.com/*
+// @run-at document-end
+// ==/UserScript==
+console.log("egfx-browser userscript active");
+```
+
+改完文件后按 `G U`（`egfx-browser-userscripts-reload`）即刻热重载，按 `G u` 查看全部生效脚本与样式。
+- **原生优先暗色模式 + 内置 Dark Reader 引擎（`d`、`G D`）**：默认 `egfx-browser-dark-mode` 为 `'auto`（跟随 Emacs 主题明暗），引擎 `egfx-browser-dark-mode-engine` 默认 `'darkreader`（原生暗色站如 GitHub、crates.io、MDN 直接走系统 `prefers-color-scheme: dark` 原版暗色，0 篡改；纯浅色站自动启用内置 MIT 开源 Dark Reader 动态引擎，按感知色阶重算对比度并可调亮度/对比度/护眼暖色 `sepia`）。按 `d` 记住单站明暗，`C-u d` 切全局策略，`G D` 随时切换引擎（`'darkreader` / `'native` / `'force-darkreader`）。
+- **内置中英文网页字体插件（`a`、`G f`、`G r`）**：按 `a` 一键把当前站点的正文与代码块切换为你配置的中英文字体并按域名持久化记住（`C-u a` 切换全局默认开启 `'always` / 按需 `'manual`），地址栏亮出 `Aa` 徽标；内置图标字体 / PUA 图标字符 / SVG / KaTeX / MathJax 双重保护，换字体绝不把图标变成方框 `□`。默认采用 `PragmataPro` + `LXGW WenKai`（代码块 `PragmataPro` + `LXGW WenKai Mono`）；按 `G f` 可随时切换预设（`pragmata-wenkai`、`emacs-frame` 自动同步 Emacs 当前字体、`inter-pingfang`、`georgia-songti`、`jetbrains-wenkai`）或从系统已装字体交互式自选，即时生效无需刷页。
+- **阅读模式（`R`）**：按 `R` 在页内展开采用你所配字体栈的净读视图，再按 `R` 无刷新退出；按 `C-u R` 把抽取后的文章直接导入原生 Emacs buffer 阅读。
+
+### 4.6 Emacs 深度生态融合
+
+1. **`browse-url` 按域名自动分流**：
+
+```elisp
+(setq egfx-browser-browse-url-rules
+      '(("corp\\.example\\.com" . (:profile "work")) ; 公司内网自动进 work profile
+        ("bank\\.example\\.com" . external)          ; 网银交回系统默认浏览器
+        ("secret\\.example\\.com" . private)         ; 敏感站点自动进无痕标签
+        ("docs\\.example\\.com" . background)))      ; 文档链接后台懒加载
+(egfx-browser-browse-url-install) ; 或随时按 G b 安装，C-u G b 恢复
+```
+
+2. **`bookmark.el` 跨文件与网页统一书签**：在浏览器里按标准 `C-x r m` 设书签，在任意代码 buffer 按 `C-x r b`（或 `C-x 4 r b`）直接跳回网页并复用已打开标签。
+3. **Org 与 Markdown 剪藏**：选中网页文字后按 `y o`（Org）或 `y m`（Markdown）一键剪藏；未选中或加 `C-u` 时自动抽取整篇正文。若配置 `(setq egfx-browser-clip-org-file "~/org/inbox.org")`，`y o` 直接追加到该文件。
+4. **Edit with Emacs（`e`）**：在网页任意评论框、GitHub Issue、富文本区按 `e`（或 `C-c C-e`），拉进原生 Emacs buffer 用全部编辑能力写完后：
+   - `C-c C-c`：写回网页（兼容 React/Vue 受控组件）并关闭编辑 buffer；
+   - `C-c C-s`：实时同步到网页但保留编辑 buffer；
+   - `C-c C-k`：放弃修改并关闭。
+
+---
+
+## 5. 列表管理器快捷操作（`B` / `H` / `v` / `D` / `G c`）
+
+所有内置管理器统一遵守 `j` / `k` 上下移动、`RET` / `o` 打开或切换，绝不把 `j`/`k` 绑定到删除：
+
+- **`*Browser Bookmarks*`（`B`）**：`RET`/`o` 打开、`T` 后台打开、`e` 编辑、`d` 删除、`w` 复制 URL、`/` 过滤、`I` 导入 Chrome/Firefox/Safari HTML 书签、`E` 导出 HTML。
+- **`*Browser History*`（`H`）**：`RET`/`o` 打开、`T` 后台打开、`d` 删除单条、`w` 复制 URL、`/` 过滤、`C` 按天或按域名清理历史。
+- **`*Browser Tabs*` 侧边栏（`v` / `s-b`）**：`j`/`k` 移动、`RET`/`SPC` 切换、`d` 关闭、`x` 固定、`m` 静音、`z` 休眠、`q`/`v`/`ESC` 收起；同时完整继承主浏览器快捷键（光标在侧边栏时按 `?`/`o`/`t`/`u`/`l`/`r`/`g`/`M`/`A`/`G`/`s-1..9` 自动作用于主浏览器窗）。
+- **悬浮 Tab 卡片（`'popover` / `'compact` 下按 `v` 或 `M p`）**：默认开启实时模糊搜索（`egfx-browser-popover-auto-search`，支持多词、子序列与中文输入法），`↑`/`↓`/`C-n`/`C-p` 无闪烁移动、`RET` 打开、`M-1..9` 直跳、`C-k` 关闭、`M-p` 固定、`C-t` 新建、`ESC` 关闭。
+- **`*Browser Downloads*`（`D`）**：`RET`/`o` 在 Emacs 打开文件、`d` 打开所在 Dired 目录、`x` 取消下载、`c` 清除已完成记录。
+- **`*Browser Console*`（`G c`）**：`e`/`RET` 在目标网页执行 JS REPL、`/` 按级别或关键词过滤、`c` 清空日志。
+
+---
+
+## 6. 常用配置参考（`defcustom`）
+
+- **外观、暗色与自定义字体**：`egfx-browser-tab-style`（`'sidebar`/`'popover`/`'compact`/`'none`）、`egfx-browser-sidebar-width`（`28`）、`egfx-browser-sidebar-side`（`'left`/`'right`）、`egfx-browser-tab-max-width`（`18`）、`egfx-browser-popover-auto-search`（`t`）、`egfx-browser-menu-display`（`'child-frame`/`'side-window`）、`egfx-browser-dark-mode`（`'auto`/`'always`/`'never`）、`egfx-browser-dark-mode-engine`（`'darkreader`/`'native`/`'force-darkreader`）、`egfx-browser-dark-mode-brightness`（`100`）、`egfx-browser-dark-mode-contrast`（`100`）、`egfx-browser-dark-mode-sepia`（`0`）、`egfx-browser-font-override`（`'manual`/`'always`/`'never`）、`egfx-browser-font-latin`、`egfx-browser-font-cjk`、`egfx-browser-font-mono-latin`、`egfx-browser-font-mono-cjk`、`egfx-browser-font-scale`、`egfx-browser-font-line-height`、`egfx-browser-font-presets`。
+- **导航与搜索**：`egfx-browser-home-url`、`egfx-browser-search-url-format`、`egfx-browser-search-engines`、`egfx-browser-new-window-in-background`、`egfx-browser-external-browser-function`。
+- **交互与焦点**：`egfx-browser-auto-focus`（`t`）、`egfx-browser-scroll-step`（`80`）、`egfx-browser-zoom-step`（`0.1`）、`egfx-browser-hint-chars`、`egfx-browser-hints-on-scroll`（`'reposition`/`'cancel`）、`egfx-browser-find-case-sensitive`、`egfx-browser-next-page-patterns`、`egfx-browser-prev-page-patterns`。
+- **存储、会话、登录态导入与休眠**：`egfx-browser-profile-directory`、`egfx-browser-profiles-root`、`egfx-browser-active-profile`、`egfx-browser-cookie-import-browser`（`'auto`）、`egfx-browser-cookie-import-profile`（`"Default"`）、`egfx-browser-cookie-sync-domains`、`egfx-browser-download-directory`、`egfx-browser-closed-tabs-max`（`50`）、`egfx-browser-auto-save-session`（`t`）、`egfx-browser-auto-suspend-minutes`（`nil`）。
+- **隐私、网络与脚本**：`egfx-browser-adblock-enabled`（`t`）、`egfx-browser-adblock-custom-rules`、`egfx-browser-adblock-allowlist`、`egfx-browser-user-agent`、`egfx-browser-user-agent-presets`、`egfx-browser-proxy`、`egfx-browser-permission-policy`（`'ask`/`'deny`/`'allow`）、`egfx-browser-file-chooser-style`（`'native`/`'emacs`）、`egfx-browser-dialog-handler`、`egfx-browser-userscripts`、`egfx-browser-userstyles`、`egfx-browser-userscripts-directory`。
+- **生态集成与调试**：`egfx-browser-browse-url-rules`、`egfx-browser-browse-url-default-action`、`egfx-browser-browse-url-fallback`、`egfx-browser-clip-org-file`、`egfx-browser-edit-default-mode`、`egfx-browser-edit-focus-web-on-commit`、`egfx-browser-console-max-entries`（`500`）、`egfx-browser-message-hook`。
+
+---
+
+## 7. Elisp / Agent 自动化接口与故障排查
+
+外部脚本或 AI Agent 可直接通过 `(require 'egfx-browser)` 调用公共 API（完整导出清单见 [egfx-browser.el](../egfx-browser.el) 头部 Commentary）：
+
+- 打开与查询：`(egfx-browser-open URL)`、`(egfx-browser-open-in-profile "work" URL)`、`(egfx-browser-open-html HTML :title "Preview")`、`(egfx-browser-state &optional BUFFER)`。
+- 异步执行页面 JS：`(egfx-browser-eval-js "document.title" (lambda (ok val) ...))`。
+- 诊断环境：运行 `M-x egfx-browser-doctor`（或 `(egfx-browser-doctor)`）检查当前 GUI frame、`egfx` 原生容器、`egfx-browser-webview.{dylib,so,dll}`、活跃引擎能力与 SQLite 存储路径。在终端（TTY）下打开网页会显示清晰构建提示并保留 `&` 外开与 `q` 关闭。

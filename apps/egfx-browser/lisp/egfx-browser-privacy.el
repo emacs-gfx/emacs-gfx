@@ -171,10 +171,10 @@ Accepts `nil' (OS default), `\"direct\"' (bypass proxy), or a URL such as
   "Switch the active `egfx-browser' profile to NAME (creating it if needed).
 New tabs, bookmarks, history, and sessions will use profile NAME."
   (interactive
-   (list (completing-read
-          (format "Switch browser profile (current: %s): "
-                  (egfx-browser--active-profile-name))
-          (egfx-browser-profile-list) nil nil)))
+   (let ((cur (egfx-browser--active-profile-name)))
+     (list (completing-read
+            (format "Switch browser profile (current: %s): " cur)
+            (egfx-browser-profile-list) nil nil nil nil cur))))
   (let ((pname (string-trim (or name ""))))
     (unless (egfx-browser--profile-valid-name-p pname)
       (user-error "Invalid profile name %S (use letters, digits, -, _)" name))
@@ -182,6 +182,8 @@ New tabs, bookmarks, history, and sessions will use profile NAME."
       (unless (string= pname "default")
         (make-directory dir t))
       (setq egfx-browser-active-profile pname)
+      (when (fboundp 'egfx-browser--refresh-all-chrome)
+        (egfx-browser--refresh-all-chrome))
       (when (called-interactively-p 'any)
         (message "Active browser profile: %s (%s)" pname dir))
       pname)))
@@ -193,7 +195,12 @@ Refuses to delete \"default\" or a profile with live open browser buffers."
    (let ((choices (cl-remove "default" (egfx-browser-profile-list) :test #'equal)))
      (unless choices
        (user-error "No removable non-default browser profiles"))
-     (list (completing-read "Delete browser profile: " choices nil t))))
+     (let ((pick (completing-read "Delete browser profile: " choices nil t nil nil (car choices))))
+       (when (string-empty-p (string-trim (or pick "")))
+         (user-error "Profile deletion canceled"))
+       (unless (y-or-n-p (format "Permanently delete browser profile \"%s\" and all its data? " pick))
+         (user-error "Profile deletion canceled"))
+       (list pick))))
   (let ((pname (string-trim (or name ""))))
     (when (string= pname "default")
       (user-error "Cannot delete the \"default\" profile"))
@@ -219,9 +226,10 @@ Refuses to delete \"default\" or a profile with live open browser buffers."
 (defun egfx-browser-open-in-profile (profile &optional url-or-query)
   "Open URL-OR-QUERY in a new `egfx-browser' buffer isolated to PROFILE."
   (interactive
-   (list (completing-read "Open in browser profile: "
-                          (egfx-browser-profile-list) nil nil)
-         (read-string "URL or search query: ")))
+   (let ((cur (egfx-browser--active-profile-name)))
+     (list (completing-read (format "Open in browser profile [%s]: " cur)
+                            (egfx-browser-profile-list) nil nil nil nil cur)
+           (read-string "URL or search query: "))))
   (let ((pname (string-trim (or profile ""))))
     (unless (egfx-browser--profile-valid-name-p pname)
       (user-error "Invalid profile name %S" profile))
@@ -282,6 +290,15 @@ Refuses to delete \"default\" or a profile with live open browser buffers."
 (defconst egfx-browser--adblock-max-rules 25000
   "Safety cap on compiled content-blocker rules to keep compilation fast.")
 
+(defvar egfx-browser--adblock-allowlist-cache (make-hash-table :test #'equal)
+  "Map expanded profile dir to `(RAW-META . PARSED-HOST-LIST)'.")
+
+(defvar egfx-browser--adblock-effective-cache (make-hash-table :test #'equal)
+  "Map expanded profile dir to `(RAW-META GLOBAL-LIST . SORTED-ALLOWLIST)'.")
+
+(defvar egfx-browser--adblock-json-cache (make-hash-table :test #'equal)
+  "Map expanded profile dir to `(CACHE-KEY . COMPILED-JSON)'.")
+
 (defun egfx-browser--adblock-host-of (url-or-host)
   "Extract normalized lowercase hostname from URL-OR-HOST, or nil."
   (let ((s (string-trim (or url-or-host ""))))
@@ -296,30 +313,48 @@ Refuses to delete \"default\" or a profile with live open browser buffers."
 
 (defun egfx-browser--adblock-store-allowlist-get (&optional profile-dir)
   "Read persisted per-profile adblock allowlist from SQLite `meta'."
-  (let ((egfx-browser--store-dir-override
-         (or profile-dir (egfx-browser--active-profile-dir))))
-    (let ((raw (ignore-errors (egfx-browser--store-meta-get "adblock_allowlist"))))
-      (when (and (stringp raw) (not (string-empty-p raw)))
-        (let ((parsed (ignore-errors (json-parse-string raw :array-type 'list))))
-          (cl-remove-if-not #'stringp parsed))))))
+  (let* ((pdir (expand-file-name (or profile-dir (egfx-browser--active-profile-dir))))
+         (egfx-browser--store-dir-override pdir)
+         (raw (ignore-errors (egfx-browser--store-meta-get "adblock_allowlist")))
+         (cached (gethash pdir egfx-browser--adblock-allowlist-cache)))
+    (if (and cached (equal (car cached) raw))
+        (cdr cached)
+      (let ((parsed (when (and (stringp raw) (not (string-empty-p raw)))
+                      (let ((arr (ignore-errors (json-parse-string raw :array-type 'list))))
+                        (cl-remove-if-not #'stringp arr)))))
+        (puthash pdir (cons raw parsed) egfx-browser--adblock-allowlist-cache)
+        parsed))))
 
 (defun egfx-browser--adblock-store-allowlist-set (hosts &optional profile-dir)
   "Persist per-profile adblock allowlist HOSTS into SQLite `meta'."
-  (let ((egfx-browser--store-dir-override
-         (or profile-dir (egfx-browser--active-profile-dir))))
-    (let ((clean (delete-dups (delq nil (mapcar #'egfx-browser--adblock-host-of hosts)))))
-      (ignore-errors
-        (egfx-browser--store-meta-set
-         "adblock_allowlist"
-         (if clean (json-encode (vconcat clean)) nil)))
-      clean)))
+  (let* ((pdir (expand-file-name (or profile-dir (egfx-browser--active-profile-dir))))
+         (egfx-browser--store-dir-override pdir)
+         (clean (delete-dups (delq nil (mapcar #'egfx-browser--adblock-host-of hosts))))
+         (raw (if clean (json-encode (vconcat clean)) nil)))
+    (ignore-errors
+      (egfx-browser--store-meta-set "adblock_allowlist" raw))
+    (puthash pdir (cons raw clean) egfx-browser--adblock-allowlist-cache)
+    (remhash pdir egfx-browser--adblock-effective-cache)
+    (remhash pdir egfx-browser--adblock-json-cache)
+    clean))
 
 (defun egfx-browser--adblock-effective-allowlist (&optional profile-dir)
   "Return combined global + per-profile allowlisted hostnames."
-  (let ((all (append
-              (delq nil (mapcar #'egfx-browser--adblock-host-of egfx-browser-adblock-allowlist))
-              (egfx-browser--adblock-store-allowlist-get profile-dir))))
-    (sort (delete-dups all) #'string<)))
+  (let* ((pdir (expand-file-name (or profile-dir (egfx-browser--active-profile-dir))))
+         (egfx-browser--store-dir-override pdir)
+         (raw (ignore-errors (egfx-browser--store-meta-get "adblock_allowlist")))
+         (cached (gethash pdir egfx-browser--adblock-effective-cache)))
+    (if (and cached
+             (equal (nth 0 cached) raw)
+             (equal (nth 1 cached) egfx-browser-adblock-allowlist))
+        (nth 2 cached)
+      (let* ((all (append
+                   (delq nil (mapcar #'egfx-browser--adblock-host-of egfx-browser-adblock-allowlist))
+                   (copy-sequence (egfx-browser--adblock-store-allowlist-get pdir))))
+             (sorted (sort (delete-dups all) #'string<)))
+        (puthash pdir (list raw (copy-sequence egfx-browser-adblock-allowlist) sorted)
+                 egfx-browser--adblock-effective-cache)
+        sorted))))
 
 (defun egfx-browser--adblock-site-allowed-p (url-or-host &optional profile-dir)
   "Return non-nil when content blocking is paused for URL-OR-HOST."
@@ -440,23 +475,38 @@ Prepends `*' for DNS names to cover subdomains, leaving IPv4 literals exact."
 (defun egfx-browser--adblock-compile-json (&optional profile-dir)
   "Compile active rules for PROFILE-DIR into WebKit Content Blocker JSON.
 Returns \"\" when adblocking is disabled or no rules are active."
-  (let* ((collected (egfx-browser--adblock-collect-rules profile-dir))
-         (filters (car collected))
-         (unless-doms (cdr collected)))
-    (if (null filters)
-        ""
-      (let* ((unless-vec (and unless-doms (vconcat unless-doms)))
-             (entries
-              (mapcar
-               (lambda (pat)
-                 (let ((trigger (if unless-vec
-                                    `((url-filter . ,pat)
-                                      (unless-domain . ,unless-vec))
-                                  `((url-filter . ,pat)))))
-                   `((trigger . ,trigger)
-                     (action . ((type . "block"))))))
-               filters)))
-        (json-encode (vconcat entries))))))
+  (if (not egfx-browser-adblock-enabled)
+      ""
+    (let* ((pdir (expand-file-name (or profile-dir (egfx-browser--active-profile-dir))))
+           (rfile (egfx-browser--adblock-rules-file pdir))
+           (attrs (file-attributes rfile))
+           (key (list egfx-browser-adblock-custom-rules
+                      (egfx-browser--adblock-effective-allowlist pdir)
+                      (and attrs (file-attribute-modification-time attrs))
+                      (and attrs (file-attribute-size attrs))))
+           (cached (gethash pdir egfx-browser--adblock-json-cache)))
+      (if (and cached (equal (car cached) key))
+          (cdr cached)
+        (let* ((collected (egfx-browser--adblock-collect-rules pdir))
+               (filters (car collected))
+               (unless-doms (cdr collected))
+               (json
+                (if (null filters)
+                    ""
+                  (let* ((unless-vec (and unless-doms (vconcat unless-doms)))
+                         (entries
+                          (mapcar
+                           (lambda (pat)
+                             (let ((trigger (if unless-vec
+                                                `((url-filter . ,pat)
+                                                  (unless-domain . ,unless-vec))
+                                              `((url-filter . ,pat)))))
+                               `((trigger . ,trigger)
+                                 (action . ((type . "block"))))))
+                           filters)))
+                    (json-encode (vconcat entries))))))
+          (puthash pdir (cons key json) egfx-browser--adblock-json-cache)
+          json)))))
 
 (defun egfx-browser--adblock-apply-to-buffer (buffer)
   "Push compiled content-blocking rules to BUFFER's live WebView."
@@ -529,6 +579,8 @@ Optional URL checks whether that site is currently allowlisted."
 Returns non-nil when HOST is now allowlisted (paused), nil when blocking."
   (interactive)
   (let* ((in-browser (derived-mode-p 'egfx-browser-mode))
+         (_ (when (and in-browser (boundp 'egfx-browser--private) egfx-browser--private)
+              (user-error "Cannot save persistent site allowlist from an ephemeral private tab")))
          (pdir (if (and in-browser (boundp 'egfx-browser--profile-dir) egfx-browser--profile-dir)
                    egfx-browser--profile-dir
                  (egfx-browser--active-profile-dir)))
@@ -538,20 +590,35 @@ Returns non-nil when HOST is now allowlisted (paused), nil when blocking."
     (unless h
       (user-error "No valid hostname to allowlist"))
     (let* ((cur (egfx-browser--adblock-store-allowlist-get pdir))
-           (was-allowed (member h cur))
-           (next (if was-allowed
-                     (cl-remove h cur :test #'equal)
-                   (cons h cur))))
-      (egfx-browser--adblock-store-allowlist-set next pdir)
-      (egfx-browser--adblock-apply-all)
-      (when (fboundp 'egfx-browser--refresh-all-chrome)
-        (egfx-browser--refresh-all-chrome))
-      (when (and in-browser (called-interactively-p 'any))
-        (egfx-browser-reload))
-      (when (called-interactively-p 'any)
-        (message "Content blocker %s on %s"
-                 (if was-allowed "resumed" "paused") h))
-      (not was-allowed))))
+           (matched-stored
+            (cl-find-if (lambda (d)
+                          (or (string= h d)
+                              (string-suffix-p (concat "." d) h)))
+                        cur))
+           (matched-global
+            (and (not matched-stored)
+                 (cl-find-if (lambda (d)
+                               (let ((nd (egfx-browser--adblock-host-of d)))
+                                 (and nd (or (string= h nd)
+                                             (string-suffix-p (concat "." nd) h)))))
+                             egfx-browser-adblock-allowlist))))
+      (when matched-global
+        (user-error "%s is allowlisted via `egfx-browser-adblock-allowlist' (%s)" h matched-global))
+      (let* ((was-allowed (and matched-stored t))
+             (target (or matched-stored h))
+             (next (if was-allowed
+                       (cl-remove target cur :test #'equal)
+                     (cons h cur))))
+        (egfx-browser--adblock-store-allowlist-set next pdir)
+        (egfx-browser--adblock-apply-all)
+        (when (fboundp 'egfx-browser--refresh-all-chrome)
+          (egfx-browser--refresh-all-chrome))
+        (when (and in-browser (called-interactively-p 'any))
+          (egfx-browser-reload))
+        (when (called-interactively-p 'any)
+          (message "Content blocker %s on %s"
+                   (if was-allowed "resumed" "paused") target))
+        (not was-allowed)))))
 
 (defun egfx-browser-adblock-import-file (file)
   "Import EasyList or hosts-format rules from FILE into the active profile.
@@ -567,6 +634,7 @@ Returns the count of active parsed blocking rules."
          (dest (egfx-browser--adblock-rules-file pdir)))
     (make-directory pdir t)
     (copy-file file dest t)
+    (remhash (expand-file-name pdir) egfx-browser--adblock-json-cache)
     (egfx-browser--adblock-apply-all)
     (let ((cnt (length (car (egfx-browser--adblock-collect-rules pdir)))))
       (when (called-interactively-p 'any)
@@ -605,15 +673,29 @@ TYPES is `all' or a list of symbols from `(history cookies cache storage
 downloads permissions zoom)'.  SINCE is `nil'/`all' (everything), `hour',
 `day', `week', or a Unix epoch timestamp.  Returns a summary plist."
   (interactive
-   (let* ((scope (completing-read
-                  "Clear browsing data: "
-                  '("all" "history" "cookies" "cache" "storage" "cookies+cache+storage"
-                    "downloads" "permissions" "zoom")
-                  nil t))
+   (let* ((scopes '("cookies+cache+storage" "cache" "cookies" "history"
+                    "storage" "downloads" "permissions" "zoom" "all"))
+          (ranges '("last hour" "last 24 hours" "last 7 days" "all time"))
+          (scope-tbl (lambda (str pred action)
+                       (if (eq action 'metadata)
+                           '(metadata (display-sort-function . identity)
+                                      (cycle-sort-function . identity))
+                         (complete-with-action action scopes str pred))))
+          (range-tbl (lambda (str pred action)
+                       (if (eq action 'metadata)
+                           '(metadata (display-sort-function . identity)
+                                      (cycle-sort-function . identity))
+                         (complete-with-action action ranges str pred))))
+          (scope (completing-read
+                  "Clear browsing data [cookies+cache+storage]: "
+                  scope-tbl nil t nil nil "cookies+cache+storage"))
           (range (completing-read
-                  "Time range: "
-                  '("all time" "last hour" "last 24 hours" "last 7 days")
-                  nil t)))
+                  "Time range [last hour]: "
+                  range-tbl nil t nil nil "last hour")))
+     (when (or (string-empty-p scope) (string-empty-p range))
+       (user-error "Clear browsing data canceled"))
+     (unless (y-or-n-p (format "Clear %s (%s)? " scope range))
+       (user-error "Clear browsing data canceled"))
      (list (pcase scope
              ("all" 'all)
              ("cookies+cache+storage" '(cookies cache storage))
@@ -622,7 +704,8 @@ downloads permissions zoom)'.  SINCE is `nil'/`all' (everything), `hour',
              ("last hour" 'hour)
              ("last 24 hours" 'day)
              ("last 7 days" 'week)
-             (_ nil)))))
+             ("all time" nil)
+             (_ (user-error "Unsupported time range: %S" range))))))
   (let* ((want-all (or (null types) (eq types 'all) (memq 'all (if (listp types) types nil))))
          (tlist (if want-all
                     '(history cookies cache storage downloads permissions zoom)
@@ -639,7 +722,9 @@ downloads permissions zoom)'.  SINCE is `nil'/`all' (everything), `hour',
          (zoom-n 0)
          (native-cleared nil))
     (when (memq 'history tlist)
-      (setq hist-n (egfx-browser--store-history-clear (egfx-browser--since-to-days since))))
+      (setq hist-n (egfx-browser--store-history-clear (egfx-browser--since-to-days since)))
+      (when (fboundp 'egfx-browser--history-refresh-buffer)
+        (egfx-browser--history-refresh-buffer)))
     (when (memq 'downloads tlist)
       (setq dl-n (egfx-browser-download-clear)))
     (when (memq 'permissions tlist)
@@ -705,7 +790,7 @@ downloads permissions zoom)'.  SINCE is `nil'/`all' (everything), `hour',
                (insert (format "Visible cookies (%d):\n" (length pairs)))
                (dolist (p pairs)
                  (insert "  " p "\n")))
-             (insert "\nRun `M-x egfx-browser-clear-data' (`X') to clear cookies and site storage.\n"))
+             (insert "\nRun `M-x egfx-browser-clear-data' (`A X') to clear cookies and site storage.\n"))
            (special-mode)
            (goto-char (point-min))
            (display-buffer (current-buffer))))))))
@@ -726,6 +811,8 @@ to all live browser buffers."
           (ua (if entry (cdr entry)
                 (unless (string-empty-p (string-trim pick)) (string-trim pick)))))
      (list ua current-prefix-arg)))
+  (unless global
+    (egfx-browser--ensure-buffer))
   (let* ((norm (cond
                 ((null user-agent) nil)
                 ((assoc user-agent egfx-browser-user-agent-presets)

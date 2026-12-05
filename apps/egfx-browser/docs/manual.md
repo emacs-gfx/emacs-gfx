@@ -1,238 +1,240 @@
-# egfx-browser Manual
+# egfx-browser Complete Manual (Human & AI Agent Guide)
 
-## Opening Pages & Smart Omnibar
+`egfx-browser` is a cross-platform native GUI web browser for GNU Emacs 29.1+ built on `egfx`'s GPU-less native container host (`EGFX_GPU_NONE`: macOS `WKWebView`, Linux `WebKitGTK`, Windows Edge `WebView2`) with zero external Elisp dependencies.
 
-- `M-x egfx-browser-open` (`t`) and `M-x egfx-browser-goto` (`o`) open a unified `completing-read` Omnibar aggregating:
-  - Open browser buffers (`[OPEN]` — selecting one switches directly to that buffer)
-  - Bookmarks (`[★]` with folder and tags)
-  - Frecency-ranked browsing history (`[HIST]`)
-  - Search engine prefixes (`[SEARCH]`)
-- Supported targets: explicit URLs (`https://`, `http://`, `file://`, `about:`, `data:`), local file paths, bare domains (`example.com`, `localhost:3000`), search prefixes (`g emacs`, `gh egfx`, `w Emacs`, `mdn fetch`, `ddg query`, `b query` via `egfx-browser-search-engines`), or plain search queries (`egfx-browser-search-url-format`).
-- `M-x egfx-browser-open-background` (`T`) creates a lazy background browser buffer without switching windows; its native WebView mounts automatically when the buffer is first displayed.
-- `M-x egfx-browser-open-private` (`E`) opens an ephemeral private (incognito) browser buffer backed by non-persistent OS storage that writes nothing to SQLite history, zoom preferences, permissions, downloads, undo-close, or saved sessions.
-- `M-x egfx-browser-open-in-profile` opens a page isolated to a named profile (such as `"work"` or `"dev"`).
-- `(egfx-browser-open-html HTML :title TITLE :base-url BASE-URL)` renders an in-memory HTML document directly in a new browser buffer.
-- Clicking a `target="_blank"` link opens a new `egfx-browser` buffer (in the foreground by default, or in the background when `egfx-browser-new-window-in-background` is non-nil).
-- Middle-clicking or `Cmd+Click` (macOS) / `Ctrl+Click` (Linux and Windows) on a link opens the target URL in a background browser buffer.
+This manual is structured for both **human users** and **AI agents**: start with the capability index below for instant command/key discovery, then dive into detailed workflows and configuration. Chinese guide: [manual.zh-CN.md](manual.zh-CN.md). Architecture: [architecture.md](architecture.md).
 
-## Seamless Focus & Passthrough
+---
 
-- **Unified browsing by default (`egfx-browser-auto-focus`)**: All `egfx-browser-mode` shortcuts (`f`, `F`, `o`, `j`, `k`, `/`, `d`, `R`, `e`, `q`), Emacs navigation (`C-n`/`C-p`/`C-v`/`M-v`/`M-<`/`M->`), macOS browser chords (`s-l`, `s-r`, `s-f`, `s-t`, `s-w`, `s-[`, `s-]`, `s-c`), and Emacs commands (`C-x o`, `C-x b`, `M-x`, and all user `C-c <letter>` bindings) work directly. Trackpad smooth scrolling, link hovering, clicking links, and dragging to select text work natively without trapping keyboard focus; copy mouse selections directly with `M-w` or `s-c`.
-- **Automatic input focus (`INPUT`)**: Clicking an `<input>`, `<textarea>`, `[contenteditable]`, `<select>`, or embedded `<iframe>`—or focusing one via `f` / `G i` / `M-i`—automatically hands OS focus and native IME composition to the WebView (`Cmd+C/V/X/A/Z` on macOS; `Ctrl+C/V/X/A/Z/Y` on Windows). Clicking outside the field, navigating to a new page, or pressing `ESC` / `C-g` blurs the input and returns seamlessly to browsing. Unsolicited page-load `<input autofocus>` never hijacks focus.
-- **Automatic chord escape & explicit passthrough (`C-z`)**: Pressing Emacs command chords (`M-x`, `C-x`, `C-c`, `C-h`) or macOS chrome chords (`Cmd+L/R/F/T/W/[/]`) inside an input automatically executes them in Emacs without an extra `ESC`. For sites with their own single-key shortcuts (e.g. GitHub `?`/`.`/`t`, Figma, Notion, web games), press `C-z` (`egfx-browser-toggle-passthrough`) to forward all single keys to the page until `ESC` or `C-g`; press `C-c ;` or click `≡` in the `header-line` to open the browser menu even while in passthrough or inside an input.
+## 1. Quick Capability Index (Human & Agent Reference)
 
-## Clickable Header Line & Status Indicators
+| Domain | Capabilities | Keys | Public Entry Commands | Key `defcustom` Variables |
+| --- | --- | --- | --- | --- |
+| Open & Navigate | Smart Omnibar, URL edit, back/forward, hard reload, stop, pagination | `o`, `O`, `l`, `r`, `L`, `g`, `S`, `[[`, `]]` | `egfx-browser-open`, `egfx-browser-goto`, `egfx-browser-reload` | `egfx-browser-home-url`, `egfx-browser-search-engines` |
+| Configurable Tab UI | Single-row top bar + 4 switchable styles (`sidebar`, `popover`, `compact`, `none`) + live fuzzy search | Click sidebar/`[N ▾]`/tab; `v`, `s-b`, `M y`, `s-1..9`, `C-<tab>`, `] t`, `[ t`, `V` | `egfx-browser-tabs`, `egfx-browser-sidebar-toggle`, `egfx-browser-tabs-popover`, `egfx-browser-tab-style-set`, `egfx-browser-tab-next`, `egfx-browser-tab-select` | `egfx-browser-tab-style`, `egfx-browser-sidebar-width`, `egfx-browser-sidebar-side`, `egfx-browser-tab-max-width`, `egfx-browser-popover-auto-search` |
+| Tab Lifecycle & Sessions | Background lazy tabs, duplicate, pin, RAM hibernation, undo close, sessions | `T`, `c`, `x`, `z`, `u`, `q`, `Q`, `M` (`s/r/l/d`) | `egfx-browser-suspend`, `egfx-browser-toggle-pin`, `egfx-browser-session-save`, `egfx-browser-session-restore` | `egfx-browser-auto-save-session`, `egfx-browser-auto-suspend-minutes`, `egfx-browser-closed-tabs-max` |
+| Focus & Passthrough | Automatic input focus + native OS IME; single-key web-app passthrough | Automatic; `i`/`M-i` input; `C-z` passthrough; `ESC`/`C-g` exit | `egfx-browser-focus-input`, `egfx-browser-toggle-passthrough`, `egfx-browser-focus-emacs` | `egfx-browser-auto-focus` |
+| Keyboard Browsing & Find | Prefix-free Link Hints, scrolling, per-origin zoom, counted in-page find | `f`, `F`, `y f`, `j/k/SPC`, `+/-`/`0`, `/`, `N`/`P` | `egfx-browser-hint-follow`, `egfx-browser-find`, `egfx-browser-zoom-in` | `egfx-browser-hint-chars`, `egfx-browser-hints-on-scroll`, `egfx-browser-zoom-step` |
+| Library & Downloads | Built-in SQLite store, Netscape HTML bookmarks, download manager | `b`, `B`, `H`, `D` | `egfx-browser-bookmark-toggle`, `egfx-browser-bookmarks`, `egfx-browser-history`, `egfx-browser-downloads` | `egfx-browser-profile-directory`, `egfx-browser-download-directory` |
+| Privacy, Profiles & Login Reuse | Incognito tabs, isolated multi-profiles, Chrome/Arc/Edge/Brave/Firefox cookie & bookmark import, `cookies.txt`/`storageState.json`, native adblock, UA/proxy | `E`, `A` (`a/t/i/s/c/X/P/O/N/L/K/I/B/S/F/M/u/p/r/R`) | `egfx-browser-open-private`, `egfx-browser-open-in-profile`, `egfx-browser-profile-switch`, `egfx-browser-import-site-cookies`, `egfx-browser-import-browser-cookies`, `egfx-browser-import-cookies-file`, `egfx-browser-import-browser-bookmarks` | `egfx-browser-profiles-root`, `egfx-browser-active-profile`, `egfx-browser-cookie-import-browser`, `egfx-browser-cookie-import-profile`, `egfx-browser-cookie-sync-domains`, `egfx-browser-adblock-enabled`, `egfx-browser-proxy` |
+| Page Enhancement | Adaptive dark mode, Reader Mode, native UserScripts & UserStyles | `d`, `R`, `m`, `G u`, `G U` | `egfx-browser-dark-mode-toggle`, `egfx-browser-reader-mode`, `egfx-browser-userscripts-reload` | `egfx-browser-dark-mode`, `egfx-browser-userscripts-directory`, `egfx-browser-userscripts`, `egfx-browser-userstyles` |
+| Export & DevTools | Native print, PDF export, viewport/full PNG, DevTools, Console REPL, Source | `G` (`p/P/s/h/v/c/d/i`), `I`, `<f12>` | `egfx-browser-export-pdf`, `egfx-browser-screenshot`, `egfx-browser-console`, `egfx-browser-view-source`, `egfx-browser-page-info` | `egfx-browser-console-max-entries` |
+| Emacs Ecosystem | `browse-url` routing, `bookmark.el`, Org/Markdown clipping, Edit with Emacs | `e`, `y o`, `y m`, `y l`, `G b`, `C-x r m`/`b` | `egfx-browser-edit-field`, `egfx-browser-clip-org`, `egfx-browser-clip-markdown`, `egfx-browser-browse-url-install` | `egfx-browser-browse-url-rules`, `egfx-browser-clip-org-file`, `egfx-browser-edit-default-mode` |
+| Interactive Cheatsheet | Floating 1:1 mirror `transient` menu with live page state | `?`, `C-c ;`, click `≡` | `egfx-browser-menu`, `egfx-browser-session-menu`, `egfx-browser-privacy-menu`, `egfx-browser-tools-menu` | `egfx-browser-menu-display` |
+| Diagnostics | Inspect WebView engine, capabilities, SQLite, and native module health | `M-x egfx-browser-doctor` | `egfx-browser-doctor`, `egfx-browser-available-p`, `egfx-browser-state` | — |
 
-Each browser buffer renders a compact, clickable `header-line` while keeping your Emacs `mode-line` intact. Clicking any segment selects the window and invokes the corresponding command:
+---
 
-- `INPUT` / `PASS` / `BG` / `SUSP` (shown only when active, keeping normal browsing chrome clutter-free): Click to exit input/passthrough (`egfx-browser-focus-emacs`) or wake a suspended/lazy tab (`egfx-browser-reload`).
-- `≡`: Click to open the interactive `transient` command menu (`egfx-browser-menu`, also on `?` and `C-c ;`).
-- `←` `→` `↻` (or loading percentage): Back, forward, and reload/stop buttons.
-- `PRIV` / `[profile]`: Shown for ephemeral private tabs or tabs belonging to a non-default profile.
-- `PIN`: Shown on pinned tabs; click to unpin (`x`).
-- `AD-OFF`: Shown when content blocking is paused on the current site; click to resume (`A`).
-- `READ`: Shown when distraction-free Reader Mode is active; click or press `R` to exit.
-- `★` / `☆`: Bookmark status indicator; click to toggle bookmark (`b`).
-- Security / error warnings: `!HTTP`, `!TLS`, `!CRASH`, `!ERR` — click to open `*egfx-browser-info*` (`I`).
-- Audio status: `♪` (playing) or `✕♪` (muted) — click to toggle mute (`m`).
-- Title & URL: Click to edit the current URL (`O`). Hovering over a link temporarily replaces the URL segment with `↗ <target-url>`.
-- `[120%]`: Per-origin zoom level (shown when not 100%) — click to reset to 100% (`0`).
-- `[/query 3/17]` (plus `Aa` when case-sensitive): Active in-page find counter — click for next match (`N`).
-- `↓1 45%`: Active download progress — click to open `*Browser Downloads*` (`D`).
+## 2. Core UX Model
 
-## Keybindings (`egfx-browser-mode`) & Interactive Command Menu (`?`)
+### 2.1 Direct Keybindings + 1:1 Mirror `?` Floating Cheatsheet
 
-`egfx-browser-mode` keeps only high-frequency daily keys on the top-level keymap, never binds user-reserved `C-c <letter>` sequences, and puts all 35+ commands (with live dark-mode, adblock, mute, pin, zoom, profile, and passthrough indicators) one keypress away inside the built-in `transient` command menu (`?`, `C-c ;`, or clicking `≡` in the `header-line`; `h` / `C-h m` shows standard `describe-mode` help). By default on GUI frames, `egfx-browser-menu-display` floats the menu in a centered `child-frame` over the page so playing videos and layouts never shrink or reflow; set `egfx-browser-menu-display` to `'side-window` to use Emacs's default bottom side window instead.
+- **Every command works directly from the keyboard** without opening a menu first.
+- High-frequency actions use clean single keys (`o`, `l`, `r`, `t`, `b`, `d`, `R`, `m`, `f`, `e`, `v`, `x`, `z`, `q`, `I`, `<f12>`), and grouped actions use **four semantic direct prefixes**:
+  - `y`: Copy & Clip (`y y`, `y f`, `y s`, `y o`, `y m`, `y l`)
+  - `M`: Tab UI Style & Named Sessions (`M y` switch style, `M b` sidebar, `M p` popover, `M s`/`r`/`l`/`d` sessions)
+  - `A`: Privacy, Adblock, Profiles, Network & Permissions (`A a`, `A P`, `A O`, `A N`, `A X`, `A u`, `A p`, ...)
+  - `G`: Export, DevTools, Console, UserScripts & `browse-url` (`G p`, `G P`, `G s`, `G h`, `G v`, `G c`, `G d`, `G u`, `G U`, `G b`)
+- Pressing **`?`** (or `C-c ;` in input/passthrough mode, or clicking `≡` in the toolbar) opens a centered floating `child-frame` cheatsheet (`egfx-browser-menu`) that is a **strict 1:1 mirror of `egfx-browser-mode-map`**: every key shown in `?` executes the exact same command directly outside `?`. Set `(setq egfx-browser-menu-display 'side-window)` to use Emacs's default bottom side window instead.
+
+### 2.2 Single-Row Modern Toolbar & Configurable Tab UI (`egfx-browser-tab-style`)
+
+Every browser window keeps **strictly one top toolbar row** (`header-line-format`, leaving Emacs's `mode-line` and any user `tab-bar-mode` untouched without stacking extra horizontal bars), using cached Retina vector SVG icons with contrast-guarded dark/light colors:
+
+- **Toolbar controls**: crisp vector Back / Forward (dimmed with no hover highlight when unavailable; shares native history stack with `l`/`r` and macOS trackpad swipe), Reload / Stop (`Shift`-click or `C-u g` hard-reloads bypassing HTTP cache), recessed address pill (active state badges `INPUT`/`PASS`/`PRIV`/`[profile]`/`PIN`/`AD-OFF`/`READ`/`!HTTP`/`!TLS`, bold title & URL or `↗` hover target, right-aligned bookmark star), audio speaker (`m`), zoom `[120%]`, find counter `[/query 3/17]`, downloads badge, and `≡` menu button.
+- **Four configurable Tab UI modes** via `egfx-browser-tab-style` (or live switch with `M y` / `M-x egfx-browser-tab-style-set`):
+  1. **`'sidebar` (default, Arc / Zen collapsible vertical sidebar)**: shows a sidebar toggle + tab count button on the far left (`v` / `s-b`). Clicking opens a sleek frameless vertical sidebar (`egfx-browser-sidebar-width`, `egfx-browser-sidebar-side`) displaying full readable titles, a `PINNED` section, audio/private/profile icons, click-to-switch, `×`/middle-click close, and `+ New Tab`. The sidebar inherits `egfx-browser-mode-map` directly so all browser shortcuts (`o`, `t`, `u`, `l`, `r`, `g`, `?`, `M`, `A`, `G`, `s-1..9`) continue working when focus is inside `*Browser Tabs*`.
+  2. **`'popover` (centered floating `child-frame` card with live fuzzy search)**: adds a `[N ▾]` button on the toolbar; clicking it (or pressing `v`) opens a centered floating tab card over the browser window without resizing the page or playing video. When `egfx-browser-popover-auto-search` is non-nil (default), typing immediately fuzzy-filters tabs by title, host, or URL (supporting multi-token queries, character subsequences, and OS IME) with `C-n`/`C-p`/arrows to move, `RET` to switch, `M-1..9` direct jump, `C-k` close, `M-p` pin, `C-t` new tab, and `ESC` dismiss; when nil, single keys `1`–`9`, `j`/`k`, `d`, `x`, `t` operate immediately and `/` enters live fuzzy search.
+  3. **`'compact` (Safari single-bar inline tabs)**: merges all tabs into the single top toolbar row — the active tab expands into the editable address pill while inactive tabs sit inline beside it with clickable `×` and `+` buttons (overflow opens the floating popover).
+  4. **`'none` (minimal)**: pure single-row address bar only (use Emacs `tab-bar-mode`, `V`, `s-1..9`, or `C-<tab>`).
+
+### 2.3 Seamless Focus & Passthrough (`C-z`)
+
+- **Default browsing (`egfx-browser-auto-focus`)**: Browser shortcuts, standard Emacs movement (`C-n/p/v`/`M-v`/`M-</>`), macOS browser chords (`s-l`, `s-r`, `s-t`, `s-w`, `s-1..9`), macOS two-finger trackpad back/forward swipe, link hovering, and drag-selecting text (`M-w` / `s-c` to copy) all work immediately. Major mode binds zero user-reserved `C-c <letter>` keys.
+- **Automatic input focus (`INPUT`)**: Clicking any editable element (`<input>`, `<textarea>`, `[contenteditable]`, `<iframe>`) or pressing `i` / `M-i` / `f` hands OS focus and native IME to the WebView. Clicking outside, navigating, or pressing `ESC` / `C-g` returns focus to Emacs. Unsolicited page-load `<input autofocus>` never hijacks focus.
+- **Explicit passthrough (`PASS`)**: For web apps with single-letter shortcuts (GitHub `?`/`.`/`t`, Figma, Notion, web games), press `C-z` (`egfx-browser-toggle-passthrough`) to send all single keys to the page; press `ESC`, `C-g`, or click `PASS` to return.
+
+---
+
+## 3. Complete Keybinding Reference (`egfx-browser-mode`)
+
+### 3.1 Navigation & Pagination
 
 | Key | Command | Description |
 | --- | --- | --- |
-| `?`, `C-c ;` | `egfx-browser-menu` | Open interactive `transient` command menu with live state |
-| `h` | `describe-mode` | Show full Emacs mode documentation |
-| `C-z` | `egfx-browser-toggle-passthrough` | Forward raw single keys to web apps like GitHub / Figma (`ESC` exits) |
-| `o` | `egfx-browser-goto` | Navigate current buffer via Omnibar |
-| `O`, `s-l` | `egfx-browser-edit-url` | Edit current URL in the minibuffer |
-| `t`, `s-t` | `egfx-browser-open` | Open a new browser buffer via Omnibar (or switch to open tab) |
-| `T` | `egfx-browser-open-background` | Open a new lazy background browser buffer |
-| `l`, `M-<left>`, `s-[` | `egfx-browser-back` | Go back in history |
-| `r`, `M-<right>`, `s-]` | `egfx-browser-forward` | Go forward in history |
-| `g`, `s-r` (`C-u g`, `s-R`) | `egfx-browser-reload` | Reload page, wake suspended tab, or retry (`C-u g` / `s-R` hard-reloads bypassing HTTP cache) |
+| `o` | `egfx-browser-goto` | Navigate current tab via Omnibar (open tabs, bookmarks, history, search) |
+| `O`, `s-l` | `egfx-browser-edit-url` | Edit current URL in minibuffer |
+| `l`, `M-<left>`, `s-[` | `egfx-browser-back` | Go back (same WebView stack as `←` button and macOS trackpad swipe) |
+| `r`, `M-<right>`, `s-]` | `egfx-browser-forward` | Go forward (same WebView stack as `→` button and macOS trackpad swipe) |
+| `L` | `egfx-browser-tab-history` | Jump to any entry in the current tab's history |
+| `g`, `s-r` | `egfx-browser-reload` | Reload page, wake suspended tab, or retry failed load |
+| `C-u g`, `s-R` | `egfx-browser-reload` | Hard reload bypassing HTTP cache (also Shift-click `↻`) |
+| `S` | `egfx-browser-stop` | Stop loading |
 | `[[` / `]]` | `egfx-browser-prev-page` / `next-page` | Follow previous / next pagination link |
-| `b` / `B` | `egfx-browser-bookmark-toggle` / `bookmarks` | Toggle bookmark (`C-u b` edits) / open `*Browser Bookmarks*` |
-| `H` / `D` | `egfx-browser-history` / `downloads` | Open `*Browser History*` / `*Browser Downloads*` |
-| `u`, `s-T` | `egfx-browser-undo-close` | Reopen the most recently closed browser tab |
-| `q`, `s-w` | `egfx-browser-close` | Close current browser tab |
-| `n`, `j`, `C-n`, `<down>` / `p`, `k`, `C-p`, `<up>` | `egfx-browser-scroll-down` / `up` | Scroll page or active SPA container vertically |
-| `C-b`, `<left>` / `C-f`, `<right>` | `egfx-browser-scroll-left` / `right` | Scroll page or active SPA container horizontally |
-| `SPC`, `C-v`, `<next>` / `DEL`, `S-SPC`, `M-v`, `<prior>` | `egfx-browser-scroll-page-down` / `up` | Scroll by one viewport page |
-| `<`, `M-<` / `>`, `M->` | `egfx-browser-scroll-top` / `bottom` | Jump to top / bottom of page or active container |
-| `f` / `F` | `egfx-browser-hint-follow` / `follow-background` | Keyboard Link Hints (click/focus or open in background) |
-| `M-i` | `egfx-browser-focus-input` | Focus primary visible text input for typing |
-| `y y` / `y f` / `y s` | `copy-url` / `hint-yank` / `copy-selection` | Copy current URL, hinted link URL, or page selection |
-| `y l` / `y o` / `y m` | `org-store-link` / `clip-org` / `clip-markdown` | Store Org link or clip selection/article as Org / Markdown |
-| `+`, `=`, `s-=` / `-`, `s--` / `0`, `s-0` | `egfx-browser-zoom-in` / `out` / `reset` | Adjust or reset zoom (persisted per origin) |
-| `/`, `C-s`, `s-f` / `C-r` | `egfx-browser-find` / `find-backward` | Search text forward / backward in page with match counts |
-| `N` / `P` | `egfx-browser-find-next` / `previous` | Jump to next / previous match |
-| `C-g` | `egfx-browser-quit-or-clear-find` | Clear active search highlight or web focus, else `keyboard-quit` |
-| `d` | `egfx-browser-dark-mode-toggle` | Toggle dark mode for current site (`C-u d` cycles global) |
-| `R` | `egfx-browser-reader-mode` | Toggle in-place Reader Mode (`C-u R` opens in Emacs buffer) |
+
+### 3.2 Tabs & Lifecycle
+
+| Key | Command | Description |
+| --- | --- | --- |
+| `t`, `s-t` | `egfx-browser-open` | Open new browser tab via Omnibar (or switch if open tab selected) |
+| `T` | `egfx-browser-open-background` | Open lazy background tab (mounts WebView on first display) |
+| `E` | `egfx-browser-open-private` | Open ephemeral private (incognito) tab |
+| `] t`, `C-<tab>`, `s-}` | `egfx-browser-tab-next` | Switch to next browser tab in tab-bar order |
+| `[ t`, `C-S-<tab>`, `s-{` | `egfx-browser-tab-previous` | Switch to previous browser tab in tab-bar order |
+| `s-1` .. `s-9` | `egfx-browser-tab-select` | Jump directly to tab 1..9 (`s-9` jumps to last tab when >9) |
+| `v` | `egfx-browser-tabs` | Toggle configured Tab UI (vertical sidebar or floating tab popover) |
+| `s-b` | `egfx-browser-sidebar-toggle` | Toggle Arc/Zen vertical tab sidebar directly |
+| `M y` | `egfx-browser-tab-style-set` | Switch tab UI style live (`sidebar` / `popover` / `compact` / `none`) |
+| `M p` | `egfx-browser-tabs-popover` | Open floating `child-frame` tab popover directly |
+| `V` | `egfx-browser-switch-tab` | Switch open browser tab via `completing-read` |
+| `u`, `s-T` | `egfx-browser-undo-close` | Reopen most recently closed tab (with scroll and zoom) |
+| `c` | `egfx-browser-duplicate` | Duplicate current tab |
+| `x` | `egfx-browser-toggle-pin` | Pin / unpin tab (anchors left; protected from close-all & auto-suspend) |
+| `z` | `egfx-browser-suspend` | Suspend tab (destroy WebView to free RAM; wakes on revisit or `g`) |
+| `q`, `s-w` | `egfx-browser-close` | Close current tab and switch to adjacent browser tab |
+| `Q` | `egfx-browser-close-all` | Close all unpinned tabs (`C-u Q` includes pinned tabs) |
+
+### 3.3 Scrolling, Zoom, Find & Page View
+
+| Key | Command | Description |
+| --- | --- | --- |
+| `j`/`k`, `n`/`p`, `C-n`/`C-p`, `<down>`/`<up>` | `egfx-browser-scroll-down` / `up` | Scroll page or active SPA inner container vertically |
+| `C-b`/`C-f`, `<left>`/`<right>` | `egfx-browser-scroll-left` / `right` | Scroll horizontally |
+| `SPC`/`C-v`/`<next>`, `DEL`/`S-SPC`/`M-v`/`<prior>` | `egfx-browser-scroll-page-down` / `up` | Scroll one viewport page |
+| `<`/`M-<`, `>`/`M->` | `egfx-browser-scroll-top` / `bottom` | Jump to top / bottom |
+| `f` / `F` | `egfx-browser-hint-follow` / `follow-background` | Prefix-free Link Hints (click/focus or open in background) |
+| `i`, `M-i` | `egfx-browser-focus-input` | Focus primary visible text input (`INPUT` mode) |
+| `C-z` | `egfx-browser-toggle-passthrough` | Toggle raw single-key passthrough (`ESC`/`C-g` exits) |
+| `d` | `egfx-browser-dark-mode-toggle` | Toggle site dark mode (`C-u d` cycles global `auto`/`always`/`never`) |
+| `R` | `egfx-browser-reader-mode` | Toggle in-place Reader Mode (`C-u R` opens in native Emacs buffer) |
+| `m` | `egfx-browser-toggle-mute` | Toggle audio mute for current tab |
+| `+`/`=`/`s-=`, `-`/`s--`, `0`/`s-0` | `zoom-in` / `out` / `reset` | Adjust or reset zoom (persisted per origin) |
+| `/`, `C-s`, `s-f` / `C-r` | `egfx-browser-find` / `find-backward` | Counted in-page search forward / backward |
+| `N` / `P` | `egfx-browser-find-next` / `previous` | Next / previous find match |
+| `C-g` | `egfx-browser-quit-or-clear-find` | Clear active search or web focus, else `keyboard-quit` |
+
+### 3.4 Library, Copy & Emacs Integration
+
+| Key | Command | Description |
+| --- | --- | --- |
+| `b` | `egfx-browser-bookmark-toggle` | Toggle bookmark (`C-u b` edits title, folder, tags, notes) |
+| `B` | `egfx-browser-bookmarks` | Open `*Browser Bookmarks*` manager |
+| `H` | `egfx-browser-history` | Open `*Browser History*` manager |
+| `D` | `egfx-browser-downloads` | Open `*Browser Downloads*` manager |
 | `e`, `C-c C-e` | `egfx-browser-edit-field` | Edit active/primary web textarea or input in an Emacs buffer |
-| `C-c C-o` / `C-c C-l` | `egfx-browser-clip-org` / `org-store-link` | Clip page/selection as Org / store Org link |
-| `<f12>` | `egfx-browser-devtools` | Open native DevTools or `*Browser Console*` |
-| `w` / `M-w`, `s-c` | `egfx-browser-copy-url` / `copy-selection` | Copy URL or selected page text to kill ring |
+| `w`, `y y` | `egfx-browser-copy-url` | Copy current URL to kill ring |
+| `M-w`, `s-c`, `y s` | `egfx-browser-copy-selection` | Copy page text selection to kill ring |
+| `y f` | `egfx-browser-hint-yank` | Copy hinted link URL to kill ring |
+| `y o`, `C-c C-o` | `egfx-browser-clip-org` | Clip selection or full article (`C-u`) as Org |
+| `y m` | `egfx-browser-clip-markdown` | Clip selection or full article (`C-u`) as Markdown |
+| `y l`, `C-c C-l` | `egfx-browser-org-store-link` | Store Org link `[[URL][TITLE]]` |
 | `&` | `egfx-browser-open-external` | Open current URL in external system browser |
 
-All additional features—private tabs (`? E`), tab overview & switching (`? v` / `? V`), pin / suspend / duplicate / close-all (`? x` / `? Z` / `? 2` / `? Q`), named sessions (`? M`), audio mute (`? m`), adblock & privacy/profile/proxy (`? a` / `? A` / `? U` / `? X`), print / PDF / screenshot / save HTML / view source / Console REPL / UserScripts / page info (`? p` / `? P` / `? s` / `? h` / `? G` / `? C` / `? c u` / `? K`)—are immediately discoverable and runnable from `?` (`egfx-browser-menu`).
+### 3.5 Direct Semantic Prefix Menus (`M`, `A`, `G`)
 
-## Bookmarks, History & SQLite Persistence
-
-When Emacs 29.1+ is built with native SQLite support (`sqlite-available-p`), `egfx-browser` persists browsing history, bookmarks, per-origin zoom and permissions, finished downloads, and named tab sessions in `<egfx-browser-profile-directory>/browser.sqlite` (WAL mode) with zero external packages. If SQLite is unavailable, it automatically degrades to an in-memory store for the session.
-
-### Bookmarks (`*Browser Bookmarks*`, `B`)
-
-Press `b` in any browser buffer to bookmark or remove the current page, or `C-u b` (`M-x egfx-browser-bookmark-add`) to set title, folder, comma-separated tags, and notes.
-
-| Key | Command | Description |
+| Keys | Command | Description |
 | --- | --- | --- |
-| `RET`, `o` | `egfx-browser-bookmark-open-at-point` | Open bookmark (`C-u` opens in other window) |
-| `T` | `egfx-browser-bookmark-open-background-at-point` | Open bookmark in a lazy background tab |
-| `j` / `k` | `next-line` / `previous-line` | Move cursor down / up |
-| `e` | `egfx-browser-bookmark-edit-at-point` | Edit bookmark title, folder, tags, and notes |
-| `d` | `egfx-browser-bookmark-delete-at-point` | Delete bookmark |
-| `w` | `egfx-browser-bookmark-copy-url-at-point` | Copy bookmark URL to kill ring |
-| `s`, `/` | `egfx-browser-bookmarks-filter` | Filter rows by substring (empty clears filter) |
-| `I` | `egfx-browser-bookmarks-import-html` | Import standard Netscape HTML bookmarks (Chrome/Firefox/Safari) |
-| `E` | `egfx-browser-bookmarks-export-html` | Export bookmarks to standard Netscape HTML |
+| `M s` / `M r` / `M l` / `M d` | `session-save` / `restore` / `list` / `delete` | Save, lazily restore, list, or delete named sessions |
+| `A a` / `A t` / `A i` / `A s` | `adblock-toggle-site` / `toggle` / `import-file` / `status` | Pause site adblock / toggle global / import EasyList / status |
+| `A c` / `A X` | `site-cookies` / `clear-data` | Inspect cookies & storage / clear browsing data by scope & time |
+| `A P` / `A O` / `A N` / `A L` / `A K` | `profile-switch` / `open-in-profile` / `create` / `list` / `delete` | Switch active profile / open tab in profile / create / list / delete |
+| `A I` / `A B` / `A S` / `A F` / `A M` | `import-site-cookies` / `import-browser-cookies` / `sync-domain-cookies` / `import-cookies-file` / `import-browser-bookmarks` | Reuse desktop logins (current site / browser scope / domain list / file) or import Chromium bookmarks |
+| `A u` / `A p` / `A r` / `A R` | `set-user-agent` / `set-proxy` / `permissions` / `reset-permissions` | Set User-Agent / proxy / view or reset site permissions |
+| `G p` / `G P` / `G s` / `G h` / `G v` | `print` / `export-pdf` / `screenshot` / `save-page` / `view-source` | Print / PDF / PNG screenshot (`C-u` full) / save HTML / view source |
+| `G c` / `G d` / `G i` | `console` / `devtools` / `page-info` | Console REPL / DevTools (`<f12>`) / page security info (`I`) |
+| `G u` / `G U` / `G b` | `userscripts` / `userscripts-reload` / `browse-url-install` | List or reload UserScripts / install `browse-url` (`C-u` uninstall) |
+| `?`, `C-c ;` / `h` | `egfx-browser-menu` / `describe-mode` | 1:1 mirror floating cheatsheet / Emacs mode help |
 
-### History (`*Browser History*`, `H`)
+---
 
-| Key | Command | Description |
-| --- | --- | --- |
-| `RET`, `o` | `egfx-browser-history-open-at-point` | Open history URL (`C-u` opens in other window) |
-| `T` | `egfx-browser-history-open-background-at-point` | Open history URL in a lazy background tab |
-| `j` / `k` | `next-line` / `previous-line` | Move cursor down / up |
-| `d` | `egfx-browser-history-delete-at-point` | Delete single history entry |
-| `w` | `egfx-browser-history-copy-url-at-point` | Copy URL to kill ring |
-| `s`, `/` | `egfx-browser-history-filter` | Filter history by URL or title substring |
-| `C` | `egfx-browser-history-clear` | Clear all history, last 1/7 days, or a specific domain |
+## 4. Feature Walkthroughs
 
-## Tabs, Hibernation & Sessions
+### 4.1 Multi-Profile Isolation & Private Tabs (`A`, `E`)
 
-- **Closed-tab undo stack (`u`)**: Closing any browser buffer saves its URL, title, zoom, pin state, and scroll position (up to `egfx-browser-closed-tabs-max` entries) so `egfx-browser-undo-close` restores tabs in LIFO order.
-- **Pinning (`x`)**: Pinned tabs display `PIN` in the `header-line` and are skipped by `egfx-browser-close-all` (`Q`) unless invoked with a prefix argument (`C-u Q`), and are exempt from idle auto-suspension.
-- **Tab suspension (`z` / idle auto-suspend)**: `egfx-browser-suspend` destroys the native WebView process to reclaim RAM while retaining URL, title, zoom, and scroll offset. Press `g` (or click `SUSP`, or switch away and back) to wake and remount. Setting `egfx-browser-auto-suspend-minutes` to a positive integer automatically suspends hidden, non-pinned, silent tabs after the idle threshold.
-- **Named sessions**: Save the current set of open tabs with `M-x egfx-browser-session-save` (defaults to `"default"`), restore with `M-x egfx-browser-session-restore` (only the active tab mounts immediately; all other tabs restore lazily until first displayed), inspect names via `egfx-browser-session-list`, and remove via `M-x egfx-browser-session-delete`. When `egfx-browser-auto-save-session` is non-nil, open tabs are automatically saved to `"default"` on Emacs exit.
+Each named profile gets completely separate OS WebView cookies/cache/storage and its own `browser.sqlite` database (bookmarks, history, zoom, site permissions, sessions). `"default"` maps to `egfx-browser-profile-directory`; additional profiles live under `egfx-browser-profiles-root/<name>/`.
 
-### Tab Overview (`*Browser Tabs*`, `v`)
+- **Create a profile**: `A N` (`M-x egfx-browser-profile-create`) → enter e.g. `work`.
+- **Open one isolated tab in `work`**: `A O` (`M-x egfx-browser-open-in-profile`) → choose `work` + URL. Both the tab bar and address bar display `[work]`.
+- **Switch default profile for new tabs**: `A P` (`M-x egfx-browser-profile-switch`) → choose `work` (or back to `default`).
+- **List / Delete**: `A L` lists profiles; close tabs using a profile first, then `A K` deletes it (`"default"` cannot be deleted).
+- **Ephemeral Private (Incognito) tab**: press `E` (`egfx-browser-open-private`) for a `PRIV` tab backed by non-persistent OS storage that writes nothing to SQLite or the closed-tab stack.
 
-| Key | Command | Description |
-| --- | --- | --- |
-| `RET`, `o` | `egfx-browser-tab-switch-at-point` | Switch to tab buffer |
-| `j` / `k` | `next-line` / `previous-line` | Move cursor down / up |
-| `z` | `egfx-browser-tab-suspend-at-point` | Suspend tab to release native WebView memory |
-| `x` | `egfx-browser-tab-pin-at-point` | Toggle pinned state |
-| `m` | `egfx-browser-tab-mute-at-point` | Toggle audio mute |
-| `d` | `egfx-browser-tab-close-at-point` | Close tab |
-| `u` | `egfx-browser-undo-close` | Reopen most recently closed tab |
-| `S` | `egfx-browser-session-save` | Save open tabs as a named session |
-| `R` | `egfx-browser-session-restore` | Restore a saved session lazily |
+### 4.1.1 Reusing Desktop Browser Logins & Bookmarks (`A I`, `A B`, `A S`, `A F`, `A M`)
 
-## Downloads (`egfx-browser-downloads-mode`)
+Each `egfx-browser` profile uses its own native WebView data store (`WKWebsiteDataStore` on macOS, `WebKitWebsiteDataManager` on Linux, `WebView2` profile on Windows) so it never collides with Chrome's database locks, while still letting you import existing logins on demand with zero third-party dependencies:
 
-Downloads triggered from web pages save automatically into `egfx-browser-download-directory` with automatic collision-safe naming (`file (1).ext`), and completed records persist across restarts in `browser.sqlite`. Press `D` or run `M-x egfx-browser-downloads` to open `*Browser Downloads*`:
+- **One-key current-site sync (`A I` / `M-x egfx-browser-import-site-cookies`)**: While viewing a site (e.g. `bilibili.com` or `github.com`), press `A I` to decrypt and inject matching cookies (including `HttpOnly`, `Secure`, and `SameSite`) from your desktop browser (`egfx-browser-cookie-import-browser`, defaulting to `'auto` -> Chrome first, and `egfx-browser-cookie-import-profile`, defaulting to `"Default"`) into the active profile's native cookie store, then automatically reload once persisted. Prefix with `C-u` to pick another browser/profile/domain.
+- **Scoped desktop browser import (`A B` / `M-x egfx-browser-import-browser-cookies`)**: Choose browser (`chrome`, `arc`, `edge`, `brave`, `chromium`, `vivaldi`, `chrome-canary`, `firefox`), source profile, and scope (`current-site`, custom comma-separated domains, configured `egfx-browser-cookie-sync-domains`, or `all`).
+- **Configured domain batch sync (`A S` / `M-x egfx-browser-sync-domain-cookies`)**: Set `(setq egfx-browser-cookie-sync-domains '("github.com" "bilibili.com" "emacs-china.org"))` and sync them all in one command.
+- **Universal file import (`A F` / `M-x egfx-browser-import-cookies-file`)**: Auto-detects Netscape `cookies.txt` (`#HttpOnly_` supported), cookie JSON arrays (EditThisCookie / Cookie-Editor / CDP), and Playwright `storageState.json` (injecting both cookies and per-origin `localStorage` entries without touching macOS Keychain).
+- **Desktop Chromium bookmarks (`A M` / `M-x egfx-browser-import-browser-bookmarks`)**: Imports plain-JSON bookmarks from Chrome/Arc/Edge/Brave/Chromium/Vivaldi with folder tags and zero Keychain prompt.
+- **Security & scope notes**: On macOS, decrypting Chromium cookies prompts native macOS Keychain once for `<Browser> Safe Storage`; keys stay only in session memory and cookie values are never logged. Imports are one-way snapshots persisted inside `egfx-browser`'s profile store and are refused inside private (`PRIV`) tabs. Sites relying purely on device-bound credentials may still require one sign-in inside `egfx-browser`.
 
-| Key | Command | Description |
-| --- | --- | --- |
-| `RET`, `o` | `egfx-browser-download-open` | Open the downloaded file in Emacs |
-| `j` / `k` | `next-line` / `previous-line` | Move cursor down / up |
-| `d` | `egfx-browser-download-dired` | Open Dired on the containing directory at the file |
-| `x` | `egfx-browser-download-cancel-at-point` | Cancel an active download |
-| `c` | `egfx-browser-download-clear` | Clear finished (completed, failed, canceled) entries |
+### 4.2 Named Sessions (`M`) & RAM Hibernation (`z`)
 
-## Privacy, Multi-Profile, Content Blocking, Data Cleanup & Network
+- When `egfx-browser-auto-save-session` is non-nil (default), exiting Emacs saves open non-private tabs to `"default"`. Run `M r` to restore lazily (only the active tab mounts immediately).
+- Save topic-specific tab groups with `M s` (e.g. `"work"`, `"reading"`), inspect with `M l`, remove with `M d`.
+- Press `z` to release a tab's WebView process immediately (revisit or press `g` to wake), or set `egfx-browser-auto-suspend-minutes` to automatically suspend idle hidden tabs.
 
-- **Private / Incognito mode (`E`, `M-x egfx-browser-open-private`)**: Uses non-persistent OS WebView storage (macOS `[WKWebsiteDataStore nonPersistentDataStore]`, Linux `webkit_website_data_manager_new_ephemeral`, Windows WebView2 `IsInPrivateModeEnabled`). Private tabs display `PRIV` in the `header-line`, propagate private mode to child popups/background links, and never persist history, per-origin zoom, site permissions, finished downloads, undo-close snapshots, or sessions.
-- **Multi-profile isolation**: `"default"` maps to `egfx-browser-profile-directory`, while additional named profiles (created via `M-x egfx-browser-profile-create`) live under `egfx-browser-profiles-root` with separate OS WebView cookie/storage partitions and separate `browser.sqlite` databases. Switch active profiles with `M-x egfx-browser-profile-switch`, open a single isolated tab with `M-x egfx-browser-open-in-profile`, list profiles via `egfx-browser-profile-list`, and remove unused profiles with `M-x egfx-browser-profile-delete`.
-- **Native content blocking (Adblock / Tracker blocking)**: Enabled by default (`egfx-browser-adblock-enabled`) with a curated built-in tracker/ad domain list plus `egfx-browser-adblock-custom-rules` and imported EasyList or hosts files (`M-x egfx-browser-adblock-import-file`). Compiles to native WebKit bytecode on macOS (`WKContentRuleListStore`) and Linux (`WebKitUserContentFilterStore`), and filters requests natively in Windows WebView2 (`WebResourceRequested`). Pause or resume per site with `A` (`egfx-browser-adblock-toggle-site`), toggle globally with `M-x egfx-browser-adblock-toggle`, or query via `egfx-browser-adblock-status`.
-- **Clear browsing data & site cookies**: Press `X` (`M-x egfx-browser-clear-data`) to clear selected scopes (`all`, `history`, `cookies`, `cache`, `storage`, `downloads`, `permissions`, `zoom`) across a chosen time range (`all`, `hour`, `day`, `week`) in both SQLite and native WebView storage. Run `M-x egfx-browser-site-cookies` to inspect visible cookies and Web Storage counts for the current page.
-- **User-Agent & Proxy switching**: Press `U` (in `?` menu, `M-x egfx-browser-set-user-agent`) to pick a desktop/mobile preset (`egfx-browser-user-agent-presets`) or enter a custom string (pass `C-u` to apply globally and update `egfx-browser-user-agent`). Switching User-Agent or upgrading the engine automatically invalidates stale HTTP disk/memory cache (preserving cookies, storage, and logins) and hard-reloads without manual cache cleanup. Run `M-x egfx-browser-set-proxy` (or set `egfx-browser-proxy`) to route new views through `"direct"`, `http://host:port`, `https://host:port`, or `socks5://host:port` (native support on macOS 14+, Linux WebKitGTK, and Windows WebView2).
+### 4.3 Native Content Blocking, User-Agent, Proxy & Clear Data (`A`)
 
-## Keyboard Link Hints, Page Enhancement, Export & DevTools
+- **Adblock**: Enabled by default (`egfx-browser-adblock-enabled`), compiling to native WebKit bytecode on macOS/Linux and targeted per-domain `WebResourceRequested` filters on Windows. Press `A a` to pause/resume on the current domain, `A t` globally, `A i` to import an EasyList or hosts `.txt` file.
+- **User-Agent (`A u`, `C-u` global)**: Pick from `egfx-browser-user-agent-presets` or enter a custom string; switching UA automatically invalidates stale HTTP cache while preserving cookies and logins.
+- **Proxy (`A p`)**: Configure `"direct"`, `http://host:port`, `https://host:port`, or `socks5://host:port` for new views.
+- **Clear Data (`A X`)**: Clear selected types (`all`, `history`, `cookies`, `cache`, `storage`, `downloads`, `permissions`, `zoom`) across `all`, `hour`, `day`, or `week` in both SQLite and native WebView storage.
 
-- **Link Hints (`f`, `F`, `y f`)**: `f` (`egfx-browser-hint-follow`) overlays shortest prefix-free labels (from `egfx-browser-hint-chars`, including open Shadow DOM elements) over every visible clickable or editable element; type a label to activate immediately (inputs automatically focus for typing), `DEL` edits the prefix, `RET` activates the first match, and `ESC`/`C-g` or any unused letter cancels cleanly without leaking into other browser commands. Scrolling updates badge coordinates live via `requestAnimationFrame` (or dismisses hints when `egfx-browser-hints-on-scroll` is `cancel`), and clicking the page dismisses hints automatically. `F` opens the chosen link in a lazy background buffer, `y f` copies the target URL to the kill ring, `G i` / `M-i` focuses the primary visible input field, and `[[` / `]]` follows previous/next pagination links matching `egfx-browser-prev-page-patterns` / `egfx-browser-next-page-patterns`.
-- **UserScripts & UserStyles**: Configure inline rules via `egfx-browser-userscripts` / `egfx-browser-userstyles` (`M-x egfx-browser-userscript-add` / `egfx-browser-userstyle-add`), or place `*.user.js` / `*.user.css` files with standard `@name` / `@match` / `@exclude` / `@run-at` headers inside `egfx-browser-userscripts-directory`. Compiled bundles inject natively at `document-start` and `document-end` across macOS (`WKUserScript`), Linux (`WebKitUserScript`), and Windows (`AddScriptToExecuteOnDocumentCreated`). Inspect with `C-c C-u` / `G u` (`M-x egfx-browser-userscripts`) and refresh with `M-x egfx-browser-userscripts-reload`.
-- **Adaptive Dark Mode (`d`)**: Controlled by `egfx-browser-dark-mode` (`auto` follows the current Emacs frame theme polarity, `always` forces dark, `never` disables). Signals native OS `prefers-color-scheme` (macOS `NSAppearance`, Windows `PreferredColorScheme`) and, when `egfx-browser-dark-mode-stylesheet` is non-nil, applies a fixed-layout-safe semantic dark stylesheet (avoiding root CSS `filter` inversions so `position: fixed` headers, media, and hints stay intact) to pages that do not already render dark backgrounds. Press `d` (`egfx-browser-dark-mode-toggle`) to override dark mode per origin (persisted in SQLite for standard tabs), or `C-u d` to cycle the global mode.
-- **Reader Mode (`R`)**: `egfx-browser-reader-mode` extracts the main article content and renders a clean, theme-matched reader overlay inside the page (press `R` again to restore the original page without reloading). Pass a prefix argument (`C-u R`) to read the extracted article directly in a native Emacs buffer with clickable links.
-- **Print, PDF Export & Screenshots**: `C-c C-p` (`egfx-browser-print`) opens the native print dialog; `G p` (`egfx-browser-export-pdf`) renders a native PDF (`createPDFWithConfiguration:` on macOS, `WebKitPrintOperation` on Linux, `ICoreWebView2_7::PrintToPdf` on Windows); `C-c C-s` / `G S` (`egfx-browser-screenshot`) saves a viewport PNG (or full-page PNG with `C-u`); `C-c C-f` (`egfx-browser-save-page`) writes the page HTML to disk.
-- **DevTools, Console REPL & View Source**: `<f12>` / `G d` (`egfx-browser-devtools`) opens the native Chromium DevTools window on Windows, WebKit Web Inspector on Linux, and enables Safari Web Inspector (`isInspectable`) alongside `*Browser Console*` on macOS. `C-c C-d` / `G c` (`egfx-browser-console`) opens `*Browser Console*` (`egfx-browser-console-mode`), streaming live `console.log/info/warn/error/debug` and uncaught page errors (capped by `egfx-browser-console-max-entries`) with `e`/`RET` JS REPL evaluation (`egfx-browser-console-eval`), `/` filtering (`egfx-browser-console-filter`), and `c` clearing (`egfx-browser-console-clear`). Press `s` (`egfx-browser-view-source`) to inspect page HTML in `html-mode` (`C-u s` for live serialized DOM).
+### 4.4 UserScripts, UserStyles, Adaptive Dark Mode & Reader Mode
 
-## Emacs Ecosystem Integration
+- Drop `*.user.js` or `*.user.css` files with `@name`, `@match`, `@exclude`, and `@run-at` (`document-start` / `document-end`) headers inside `egfx-browser-userscripts-directory`, or configure `egfx-browser-userscripts` / `egfx-browser-userstyles`. Inspect via `G u` and reload after editing via `G U`.
+- **Adaptive Dark Mode (`d`, `G D`)**: Controlled by `egfx-browser-dark-mode` (`auto` follows Emacs theme polarity, `always`, `never`) and `egfx-browser-dark-mode-engine` (`darkreader` default: native-dark sites such as GitHub/MDN render their official dark themes untouched via OS `prefers-color-scheme: dark`, while light-only sites automatically use the bundled MIT Dark Reader dynamic CSS engine with tunable `egfx-browser-dark-mode-brightness`, `contrast`, and `sepia`; `native` never alters CSS; `force-darkreader` runs Dark Reader everywhere). `d` toggles per-origin override; `C-u d` cycles global mode; `G D` switches engine live.
+- **Built-in Custom CJK/Latin Web Font Plugin (`a`, `G f`, `G r`)**: One-key per-site custom typography (`a`, persisted per origin in `browser.sqlite`, `C-u a` toggles global `always`/`manual`) with separate Latin/CJK body and monospace stacks (defaulting to `PragmataPro` + `LXGW WenKai` / `LXGW WenKai Mono`), built-in presets (`pragmata-wenkai`, `emacs-frame`, `inter-pingfang`, `georgia-songti`, `jetbrains-wenkai`, plus interactive `custom` system font picker via `G f`), and automatic icon-font / PUA-glyph / KaTeX / MathJax / SVG protection so icons and code blocks stay intact.
+- **Reader Mode (`R`)**: Renders a distraction-free theme-matched overlay using your configured font stacks (`R` toggles off without reloading); `C-u R` opens the extracted article in a native Emacs buffer.
 
-- **`browse-url` routing**: Run `M-x egfx-browser-browse-url-install` (or set `browse-url-browser-function` to `#'egfx-browser-browse-url`; pass `C-u` to restore). Configure `egfx-browser-browse-url-rules` as an ordered alist of `(REGEXP . ACTION)` where `ACTION` is `egfx-browser`, `background`, `private`, `external` (via `egfx-browser-browse-url-fallback`, never recursing), `(:profile "work")`, or a custom function; unmatched URLs follow `egfx-browser-browse-url-default-action`. In TTY frames where native WebView hosting is unavailable, `egfx-browser-browse-url` falls back cleanly to the external browser.
-- **`bookmark.el` (`C-x r m` / `C-x r b`)**: Every `egfx-browser-mode` buffer configures `bookmark-make-record-function`, allowing Emacs standard `bookmark-set` (`C-x r m`), `bookmark-jump` (`C-x r b`), `bookmark-jump-other-window` (`C-x 4 r b`), and `bookmark-bmenu-list` (`C-x r l`) to store and jump seamlessly across local source files and web pages (reusing already-open matching buffers and honoring saved profiles via `egfx-browser-bookmark-jump`).
-- **`org-mode` links & clipping**: Integrates with `org-link-set-parameters` (standard `M-x org-store-link`, plus `C-c C-l` / `y l` via `egfx-browser-org-store-link` and `egfx-browser:` link following). Press `C-c C-o` / `y o` (`egfx-browser-clip-org`) or `C-c C-w` / `y m` (`egfx-browser-clip-markdown`) to clip the active web selection (or full extracted article when nothing is selected or `C-u` is passed) into crisp Org or Markdown format, copied to the kill ring and opened in `*Browser Clip*` (or appended directly to `egfx-browser-clip-org-file`).
-- **Edit with Emacs (`e` / `C-c C-e`)**: Pulls the active (or most recently focused / largest visible) `<textarea>`, text `<input>`, or `contenteditable` field from the web page into a full Emacs buffer (`egfx-browser-edit-mode`, using `egfx-browser-edit-default-mode`). Edit with all your Emacs tools, then press `C-c C-c` (`egfx-browser-edit-commit`) to write changes back using React/Vue-compatible native value setters plus `input`/`change` events and optionally refocus the web field (`egfx-browser-edit-focus-web-on-commit`), `C-c C-s` (`egfx-browser-edit-sync`) to push live without closing, or `C-c C-k` (`egfx-browser-edit-abort`) to cancel cleanly.
+### 4.5 Emacs Ecosystem Integration
 
-## File Uploads, Dialogs, Auth, Permissions & Error Recovery
+- **`browse-url` domain routing (`G b`)**:
 
-- **File uploads (`<input type="file">`)**: Controlled by `egfx-browser-file-chooser-style` (`native` uses the OS file panel on macOS, Linux, and Windows; `emacs` prompts via Emacs `read-file-name` / `read-directory-name` on macOS and Linux).
-- **JavaScript dialogs**: `alert()`, `confirm()`, and `prompt()` are handled asynchronously without blocking Emacs (`alert` logs in the echo area; `confirm` and `prompt` prompt in the minibuffer, or delegate to `egfx-browser-dialog-handler`).
-- **HTTP authentication**: Basic and Digest auth challenges query `auth-source-search` first and fall back to minibuffer username/password prompts.
-- **Site permissions & per-origin zoom**: Camera, microphone, geolocation, and notification requests honor `egfx-browser-permission-policy` (`ask`, `deny`, or `allow`) with persistent per-origin memory in `browser.sqlite`. Run `M-x egfx-browser-permissions` to inspect remembered decisions and `M-x egfx-browser-reset-permissions` to clear them. Page zoom levels (`+`/`-`/`0`) are likewise remembered per origin and automatically applied when revisiting that origin.
-- **Error & crash recovery**: Failed navigations, TLS certificate errors, and terminated renderer processes display a theme-adapted error page with Retry (`g`), Go Back (`l`), and Open Externally (`&`) actions.
+```elisp
+(setq egfx-browser-browse-url-rules
+      '(("corp\\.example\\.com" . (:profile "work"))
+        ("bank\\.example\\.com" . external)
+        ("secret\\.example\\.com" . private)
+        ("docs\\.example\\.com" . background)))
+(egfx-browser-browse-url-install) ; C-u to restore previous handler
+```
 
-## Configuration
+- **`bookmark.el`**: Standard `C-x r m` / `C-x r b` / `C-x 4 r b` works seamlessly across source files and web pages via `egfx-browser-bookmark-jump`.
+- **Org & Markdown Clipping**: `y l` / `C-c C-l` (and standard `M-x org-store-link`) stores Org links; `y o` / `C-c C-o` clips selection (or full article with `C-u`) to Org (or appends directly to `egfx-browser-clip-org-file`); `y m` clips to Markdown.
+- **Edit with Emacs (`e` / `C-c C-e`)**: Pulls the active/primary `<textarea>`, `<input>`, or `[contenteditable]` into `egfx-browser-edit-mode`; `C-c C-c` writes back with React/Vue-compatible `input`/`change` events and closes, `C-c C-s` syncs live without closing, `C-c C-k` aborts.
 
-- `egfx-browser-home-url`: Default URL when opening with no target.
-- `egfx-browser-search-url-format`: Fallback search template containing `%s`.
-- `egfx-browser-search-engines`: Alist of `(PREFIX NAME URL-FORMAT)` shortcuts recognized in the Omnibar and navigation commands (`g`, `ddg`, `gh`, `w`, `mdn`, `b` by default).
-- `egfx-browser-profile-directory`: Persistent cookie, SQLite (`browser.sqlite`), and site storage directory for the `"default"` profile.
-- `egfx-browser-profiles-root`: Parent directory storing named profiles other than `"default"`.
-- `egfx-browser-active-profile`: Name of the currently active profile (default `"default"`).
-- `egfx-browser-adblock-enabled`: Enable native ad and tracker blocking when non-nil (default `t`).
-- `egfx-browser-adblock-custom-rules`: Custom domain, EasyList (`||domain^`), or URL substring rules (`@@` adds exceptions).
-- `egfx-browser-adblock-allowlist`: Global list of hostnames where content blocking is paused.
-- `egfx-browser-user-agent`: Default User-Agent override for new browser buffers, or `nil` for engine default.
-- `egfx-browser-user-agent-presets`: Alist of `(NAME . USER-AGENT)` presets for `egfx-browser-set-user-agent`.
-- `egfx-browser-proxy`: Proxy configuration for new views (`nil` OS default, `"direct"`, `http://...`, `https://...`, or `socks5://...`).
-- `egfx-browser-download-directory`: Default directory for downloaded files.
-- `egfx-browser-new-window-in-background`: Open `target="_blank"` links in background buffers when non-nil.
-- `egfx-browser-file-chooser-style`: Choose `native` OS file panels or `emacs` minibuffer file selection for uploads.
-- `egfx-browser-permission-policy`: Default policy (`ask`, `deny`, or `allow`) for site permission requests.
-- `egfx-browser-dialog-handler`: Optional custom function for JavaScript `alert`, `confirm`, and `prompt` dialogs.
-- `egfx-browser-find-case-sensitive`: Default case-sensitivity for in-page search.
-- `egfx-browser-zoom-step`: Zoom step per keypress (default `0.1`).
-- `egfx-browser-scroll-step`: Vertical scroll step in CSS pixels (default `80`).
-- `egfx-browser-closed-tabs-max`: Maximum closed tabs kept in the `egfx-browser-undo-close` stack (default `50`).
-- `egfx-browser-auto-save-session`: Automatically save open tabs to the `"default"` session on Emacs exit when non-nil (default `t`).
-- `egfx-browser-auto-suspend-minutes`: Idle minutes after which hidden, unpinned, silent tabs automatically suspend, or `nil` to disable (default `nil`).
-- `egfx-browser-external-browser-function`: Custom URL opener for `&` (defaults to `browse-url`).
-- `egfx-browser-hint-chars`: Alphabet of characters used to generate prefix-free Link Hints labels (default `"sadfjklewcmpgh"`).
-- `egfx-browser-hints-on-scroll`: Behavior when scrolling during active Link Hints (`reposition` live via `requestAnimationFrame` or `cancel`, default `reposition`).
-- `egfx-browser-auto-focus`: Automatically manage OS keyboard focus based on editable page inputs when non-nil (default `t`).
-- `egfx-browser-menu-display`: How `egfx-browser-menu` displays its `transient` popup (`child-frame` floating centered over the frame with zero page/video resize, or `side-window` using Emacs's default bottom side window; default `child-frame`, automatically falling back to `side-window` on TTY frames).
-- `egfx-browser-next-page-patterns`: Case-insensitive labels matched by `egfx-browser-next-page` (`]]`).
-- `egfx-browser-prev-page-patterns`: Case-insensitive labels matched by `egfx-browser-prev-page` (`[[`).
-- `egfx-browser-userscripts`: List of UserScript plists (`:name`, `:match`, `:exclude`, `:run-at`, `:code`, `:file`, `:enabled`).
-- `egfx-browser-userstyles`: List of UserStyle plists (`:name`, `:match`, `:exclude`, `:css`, `:file`, `:enabled`).
-- `egfx-browser-userscripts-directory`: Directory scanned automatically for `*.user.js` and `*.user.css` files.
-- `egfx-browser-dark-mode`: Dark mode policy (`auto`, `always`, or `never`, default `auto`).
-- `egfx-browser-dark-mode-stylesheet`: Apply adaptive dark CSS fallback to light-only web pages when non-nil (default `t`).
-- `egfx-browser-console-max-entries`: Maximum console log entries retained per browser buffer (default `500`).
-- `egfx-browser-browse-url-rules`: Ordered `(REGEXP . ACTION)` routing rules for `egfx-browser-browse-url`.
-- `egfx-browser-browse-url-default-action`: Default routing action when no rule matches (default `egfx-browser`).
-- `egfx-browser-browse-url-fallback`: External browser function used when routing to `external` (defaults to `egfx-browser-external-browser-function` or `browse-url-default-browser`).
-- `egfx-browser-clip-org-file`: Optional Org file path where `egfx-browser-clip-org` appends clipped notes instead of opening a `*Browser Clip*` buffer.
-- `egfx-browser-edit-default-mode`: Major mode function (or `(URL-REGEXP . MODE)` alist) used in `egfx-browser-edit-field` editing buffers (default `text-mode`).
-- `egfx-browser-edit-focus-web-on-commit`: Hand focus back to the edited web field on `C-c C-c` when non-nil (default `t`).
-- `egfx-browser-message-hook`: Abnormal hook receiving `(BUFFER MESSAGE)` for custom messages posted via `window.__egfxBridge.send(...)`.
+---
 
-## Troubleshooting
+## 5. Auxiliary Manager Keybindings
 
-Run `M-x egfx-browser-doctor` to inspect:
+All list buffers use `j` / `k` for navigation and `RET` / `o` to open or switch:
 
-- Whether `egfx` reports `:native-container` ready in the current GUI frame.
-- Whether `egfx-browser-webview.{dylib,so,dll}` is built and loaded.
-- Which OS WebView engine (`wkwebview`, `webkitgtk`, `webview2`) and capability set are active.
-- Whether Emacs built-in SQLite (`browser.sqlite`) or the in-memory fallback is active.
+- `*Browser Bookmarks*` (`B`): `RET`/`o` open, `T` background, `e` edit, `d` delete, `w` copy URL, `/` filter, `I` import Netscape HTML, `E` export HTML.
+- `*Browser History*` (`H`): `RET`/`o` open, `T` background, `d` delete, `w` copy URL, `/` filter, `C` clear history.
+- `*Browser Tabs*` (`v`): `RET`/`o` switch, `z` suspend, `x` pin, `m` mute, `d` close, `u` undo close, `S` save session, `R` restore session.
+- `*Browser Downloads*` (`D`): `RET`/`o` open file, `d` Dired, `x` cancel, `c` clear finished.
+- `*Browser Console*` (`G c`): `e`/`RET` evaluate JS expression, `/` filter logs, `c` clear logs.
 
-In terminal (TTY) frames or when the native module is absent, `egfx-browser-open` displays a diagnostic buffer with build instructions and still supports `&` (open externally) and `q` (close).
+---
+
+## 6. Configuration Variables (`defcustom`)
+
+- **Chrome, Tabs, Dark Mode & Fonts**: `egfx-browser-tab-style`, `egfx-browser-sidebar-width`, `egfx-browser-sidebar-side`, `egfx-browser-tab-max-width`, `egfx-browser-popover-auto-search`, `egfx-browser-menu-display`, `egfx-browser-dark-mode`, `egfx-browser-dark-mode-engine`, `egfx-browser-dark-mode-brightness`, `egfx-browser-dark-mode-contrast`, `egfx-browser-dark-mode-sepia`, `egfx-browser-font-override`, `egfx-browser-font-latin`, `egfx-browser-font-cjk`, `egfx-browser-font-mono-latin`, `egfx-browser-font-mono-cjk`, `egfx-browser-font-scale`, `egfx-browser-font-line-height`, `egfx-browser-font-presets`.
+- **Navigation & Search**: `egfx-browser-home-url`, `egfx-browser-search-url-format`, `egfx-browser-search-engines`, `egfx-browser-new-window-in-background`, `egfx-browser-external-browser-function`.
+- **Interaction & Hints**: `egfx-browser-auto-focus`, `egfx-browser-scroll-step`, `egfx-browser-zoom-step`, `egfx-browser-hint-chars`, `egfx-browser-hints-on-scroll`, `egfx-browser-find-case-sensitive`, `egfx-browser-next-page-patterns`, `egfx-browser-prev-page-patterns`.
+- **Storage, Sessions & Suspension**: `egfx-browser-profile-directory`, `egfx-browser-profiles-root`, `egfx-browser-active-profile`, `egfx-browser-download-directory`, `egfx-browser-closed-tabs-max`, `egfx-browser-auto-save-session`, `egfx-browser-auto-suspend-minutes`.
+- **Privacy, Network & Scripts**: `egfx-browser-adblock-enabled`, `egfx-browser-adblock-custom-rules`, `egfx-browser-adblock-allowlist`, `egfx-browser-user-agent`, `egfx-browser-user-agent-presets`, `egfx-browser-proxy`, `egfx-browser-permission-policy`, `egfx-browser-file-chooser-style`, `egfx-browser-dialog-handler`, `egfx-browser-userscripts`, `egfx-browser-userstyles`, `egfx-browser-userscripts-directory`.
+- **Integrations & Debugging**: `egfx-browser-browse-url-rules`, `egfx-browser-browse-url-default-action`, `egfx-browser-browse-url-fallback`, `egfx-browser-clip-org-file`, `egfx-browser-edit-default-mode`, `egfx-browser-edit-focus-web-on-commit`, `egfx-browser-console-max-entries`, `egfx-browser-message-hook`.
+
+---
+
+## 7. Programmatic API & Diagnostics
+
+Consumers and AI agents require only `(require 'egfx-browser)` (complete authoritative export list in [egfx-browser.el](../egfx-browser.el)).
+
+- Open & inspect: `(egfx-browser-open URL)`, `(egfx-browser-open-in-profile "work" URL)`, `(egfx-browser-open-html HTML :title TITLE)`, `(egfx-browser-state &optional BUFFER)`, `(egfx-browser-eval-js SCRIPT CALLBACK)`.
+- Diagnose environment: `M-x egfx-browser-doctor` checks GUI availability, `egfx` `:native-container`, `egfx-browser-webview.{dylib,so,dll}`, WebView engine capabilities, and SQLite persistence.

@@ -10,15 +10,13 @@
 
 ## 核心特性
 
-- **一页一 buffer 与完整标签页生命周期**：沿用 Emacs 原生 `C-x b`、分屏、切窗与 `q` 关闭；支持 `T`、中键或 `Cmd` / `Ctrl+Click` 后台懒加载新标签、关闭标签撤销栈（`u`）、复制（`c`）、固定（`x`）、挂起释放 WebView 内存（`z` 或可选空闲自动挂起）、`*Browser Tabs*` 总览（`v`）与按需懒挂载的命名会话保存 / 恢复。
-- **智能 Omnibar 与多引擎搜索**：`o` / `t` 唤起统一的 `completing-read` 地址栏（兼容默认补全、Vertico、Orderless、Ivy 与 Helm），聚合已打开标签（`[OPEN]`）、书签（`[★]`）、按 frecency 排序的历史记录（`[HIST]`）与多引擎前缀（`g`、`ddg`、`gh`、`w`、`mdn`、`b`）。
-- **内置 SQLite 持久化数据层**：直接复用 Emacs 29.1+ 内置 SQLite（`browser.sqlite`，WAL 模式，无 SQLite 时自动降级内存存储），零额外依赖提供 `*Browser Bookmarks*`（`B`）、标准 Netscape HTML 书签导入导出（`I` / `E`，互通 Chrome / Firefox / Safari）、`*Browser History*`（`H`）、单页历史直跳（`L`）与按域名记忆的缩放和站点权限。
-- **无感自动焦点、极简核心键与 `?` 浮动总控面板**：顶层只保留高频直觉键（`o`、`t`、`l`/`r`、`j`/`k`、`f`/`F`、`/`、`b`、`d`、`R`、`e`、`y *`、`C-u g`/`s-R` 强刷与 macOS `Cmd+*`），绝不占用用户保留的 `C-c <字母>`；按 `?`（或在透传 / 输入态按 `C-c ;`、点击顶栏 `≡`）随时弹出基于 Emacs 内置 `transient` 的分组面板（默认以居中浮动 `child-frame` 展示，不挤压网页与播放中的视频，可通过 `egfx-browser-menu-display` 切回底部 `side-window`），实时展示当前页面状态并一键执行全部 35+ 命令；需要把单键原样交给 GitHub / Figma 等网页时按 `C-z` 透传，`ESC` 秒退。
-- **可点击极简顶栏与实时反馈**：单行紧凑 `header-line` 完整保留 `mode-line`，平时不显示冗余模式徽章（仅在输入或透传时显示 `INPUT` / `PASS`），点击即可呼出总控菜单（`≡`）、前进后退、刷新 / 停止、取消固定、收藏星标（`★` / `☆`）、查看页信息、静音、编辑 URL、重置缩放、跳下一查找结果（`3/17`）或打开下载管理，并实时显示悬浮链接预览。
-- **隐私隔离、多 Profile 与原生内容拦截**：支持纯内存无痕标签（`? E`，不落盘历史、Cookie、缩放与会话）、命名多 Profile 隔离（`? A` 独立 Cookie 存储与独立 `browser.sqlite`）、三端原生广告与追踪拦截（macOS `WKContentRuleListStore`、Linux `WebKitUserContentFilterStore`、Windows `WebResourceRequested`，支持 EasyList / hosts 规则导入与单站开关 `? a`）、按类型与时间窗清理浏览数据（`? X`）、站点 Cookie 查看、User-Agent 预设切换（`? U`）与 HTTP / SOCKS5 代理配置。
-- **全键盘 Link Hints、UserScripts、自适应暗色与阅读模式**：按 `f` / `F` / `y f` 触发无阻塞前缀自由 Link Hints（覆盖开放 Shadow DOM，滚动实时跟随元素重算坐标，误按非标签键自动安全取消），`M-i` 直达主输入框，支持智能翻页（`[[` / `]]`）；三端原生 `document-start` / `document-end` 注入 UserScripts / UserStyles（支持 Elisp 配置与 `*.user.js` / `*.user.css` 自动扫描）；自适应暗色模式（`d`）不破坏 `position: fixed` 顶栏与浮标，跟随 Emacs 主题明暗并记忆单站偏好；一键阅读模式（`R` 页内净读覆盖层，`C-u R` 导出至 Emacs buffer 阅读）。
-- **打印、PDF 导出、截图与开发者工具**：原生打印（`? p`）、PDF 导出（`? P`）、可视区与整页 PNG 截图（`? s`）、原生 DevTools / Safari Web Inspector 入口（`<f12>`）、跨平台实时 `*Browser Console*` 日志流与 JS REPL（`? C`）与 `html-mode` 源码查看（`? G`）。
-- **Emacs 深度生态融合**：支持 `browse-url` 按正则分流路由（`egfx-browser-browse-url` / `egfx-browser-browse-url-install`，可按站点切入前景、后台、无痕、指定 Profile 或外部浏览器）、`bookmark.el` 互通（`C-x r m` / `C-x r b` 跨源码文件与网页直跳）、`org-mode` 链接捕获（`C-c C-l` / `y l` 及原生 `org-store-link`）与一键 Org（`C-c C-o` / `y o`）/ Markdown（`y m`）正文剪藏，还有免插件 **Edit with Emacs**（`e` / `C-c C-e` 拉入任意网页 `<textarea>` / 输入框 / 富文本区在 Emacs 里编辑，`C-c C-c` 回填并触发 React/Vue 兼容事件）。
+- **单行矢量工具栏与可配置多 Tab 展示（`egfx-browser-tab-style`）**：顶部严格只留一行自适应深浅主题的 `header-line` 导航地址栏（绝不叠加额外 `tab-line` 造成套娃，完整保留 Emacs `mode-line`），采用缓存 Retina 矢量 SVG 图标（后退前进与 macOS 触摸板双指滑同源、Shift+点击或 `C-u g` 绕缓存硬刷、胶囊地址栏、右对齐零抖动状态徽标、收藏星标、声音、缩放、查找计数与 `≡` 菜单）；支持四种可实时切换的 Tab 界面（`M y` / `M-x egfx-browser-tab-style-set`）：`'sidebar`（默认，Arc/Zen 可折叠垂直侧边栏，`v`/`s-b`，完整继承主浏览器快捷键）、`'popover`（居中悬浮 `child-frame` 标签卡片，内置实时模糊搜索与中文输入法支持）、`'compact`（Safari 紧凑单行融合栏）与 `'none`（极简单行），并全模式支持 `s-1..9`、`C-<tab>`、`] t` / `[ t` 秒切。
+- **全量直按 + `?` 1:1 镜像浮动面板**：所有功能均可在浏览器 buffer 直接按键触发（高频单键 + 4 组语义前缀 `y` 复制剪藏、`M` 会话、`A` 隐私/Profile/网络、`G` 导出/调试/脚本），绝不占用用户保留的 `C-c <字母>`；按 `?`（或在输入/透传态按 `C-c ;`、点击顶栏 `≡`）弹出基于 `transient` 的居中浮动 `child-frame` 速查面板（不挤压网页与视频，可通过 `egfx-browser-menu-display` 切回底部 `side-window`），**面板键位与直按 100% 一致**；按 `C-z` 开启单键透传给 GitHub / Figma，`ESC` 秒退。
+- **一页一 buffer、休眠与命名会话**：兼容 Emacs 原生 `C-x b`、分屏与切窗；支持 `T`、中键或 `Cmd` / `Ctrl+Click` 后台懒加载新标签、关闭撤销栈（`u`）、复制（`c`）、固定（`x`）、休眠释放 WebView 内存（`z` 或空闲自动休眠）、`*Browser Tabs*` 总览（`v`）与懒挂载命名会话（`M s` / `M r`）。
+- **智能 Omnibar 与内置 SQLite 持久化**：`o` / `t` 唤起统一 `completing-read` 地址栏，聚合已开标签、书签、按 frecency 排序的历史与多引擎搜索前缀（`g`、`ddg`、`gh`、`w`、`mdn`、`b`）；直接复用 Emacs 29.1+ 内置 SQLite（WAL 模式 + 热路径 O(1) 内存缓存，重绘 0 查询），提供 `*Browser Bookmarks*`（`B`）、Netscape HTML 书签导入导出、`*Browser History*`（`H`）、单页历史直跳（`L`）与按域名记忆缩放和权限。
+- **隐私隔离、多 Profile、桌面登录态复用与原生内容拦截**：纯内存无痕标签（`E`）、命名多 Profile 隔离（`A N` / `A O` / `A P`，独立 Cookie 与独立 `browser.sqlite`）、零依赖复用 Chrome / Arc / Edge / Brave / Chromium / Vivaldi / Firefox 已登录 Cookie 与书签（`A I` 一键同步当前站、`A B` 按范围导入、`A S` 白名单同步、`A F` 导入 `cookies.txt` / JSON / Playwright `storageState.json`、`A M` 导入书签）、三端原生广告与追踪拦截（单站放行 `A a`、导入 EasyList `A i`）、按范围与时间清理浏览数据（`A X`）、站点 Cookie 查看（`A c`）、User-Agent 切换（`A u`）与代理配置（`A p`）。
+- **全键盘 Link Hints、UserScripts、原生优先 Dark Reader、内置中英文字体插件与阅读模式**：`f` / `F` / `y f` 触发前缀自由 Link Hints，`i` / `M-i` 直达主输入框，`[[` / `]]` 智能翻页；原生 `document-start` / `document-end` 注入 UserScripts / UserStyles（`G u` / `G U`）；原生暗色优先 + 内置 MIT Dark Reader 动态暗色引擎（`d` / `G D`）；图标安全的一键中英文网页字体插件（`a` 单站开关、`G f` 预设或自定义字体，支持 `emacs-frame` 自动同步 Emacs 当前字体）；阅读模式（`R` 页内净读，`C-u R` 导出至 Emacs buffer）。
+- **导出、DevTools 与 Emacs 深度生态融合**：打印（`G p`）、PDF 导出（`G P`）、可视与整页 PNG 截图（`G s`）、DevTools（`<f12>` / `G d`）、`*Browser Console*` REPL（`G c`）与源码查看（`G v`）；`browse-url` 按域名分流路由（`G b`）、`bookmark.el` 互通（`C-x r m` / `C-x r b`）、Org / Markdown 剪藏（`y o` / `y m` / `y l`）与 **Edit with Emacs**（`e`）。
 - **完整下载、上传、认证与容错**：内置下载管线（防重名落盘、历史持久化、取消与 `*Browser Downloads*` 管理 `D`）、原生或 minibuffer 文件上传、主题自适应错误与崩溃恢复页、HTTP Basic / Digest 认证（接入 `auth-source`）与非阻塞异步 JS 弹窗。
 
 ## 安装
@@ -54,4 +52,10 @@ make -C /path/to/egfx-browser/native
 (egfx-browser-open "https://example.com")
 ```
 
-运行 `M-x egfx-browser-doctor` 可查看当前平台的原生引擎、能力清单与模块加载状态。详细快捷键与配置见 [docs/manual.md](docs/manual.md)，架构说明见 [docs/architecture.md](docs/architecture.md)。
+运行 `M-x egfx-browser-doctor` 可查看当前平台的原生引擎、能力清单与模块加载状态。
+
+## 完整文档（人类与 Agent 通用）
+
+- 中文完整使用手册（含功能总索引、全按键表、Profile / 会话 / 广告拦截 / 剪藏教程）：[docs/manual.zh-CN.md](docs/manual.zh-CN.md)
+- 英文完整使用手册：[docs/manual.md](docs/manual.md)
+- 底层架构与平台细节：[docs/architecture.md](docs/architecture.md)

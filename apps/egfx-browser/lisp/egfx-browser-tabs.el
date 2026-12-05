@@ -1,29 +1,94 @@
-;;; egfx-browser-tabs.el --- Tab lifecycle, undo-close, hibernation, and sessions -*- lexical-binding: t; -*-
+;;; egfx-browser-tabs.el --- Tab UI modes, sidebar, popover, lifecycle, and sessions -*- lexical-binding: t; -*-
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;;; Commentary:
-;; Manages closed-tab recovery (`egfx-browser-undo-close'), tab duplication,
-;; pinning, background WebView hibernation/suspension (manual and optional
-;; idle auto-suspend), lazy-mounted named session persistence/restoration,
-;; and the interactive `*Browser Tabs*' manager buffer.
+;; Manages configurable single-row-safe browser tab presentation modes
+;; (`sidebar' Arc/Zen vertical sidebar, `popover' floating child-frame card,
+;; `compact' Safari single-bar inline tabs, and `none'), theme-derived hex
+;; chrome palettes, cached Retina vector SVG icons, closed-tab recovery
+;; (`egfx-browser-undo-close'), duplication, pinning, background WebView
+;; hibernation/suspension, and lazy-mounted named sessions.
 
 ;;; Code:
 
 (require 'cl-lib)
+(require 'color)
 (require 'subr-x)
-(require 'tabulated-list)
+(require 'egfx)
 (require 'egfx-browser-store)
+
+(defvar egfx-browser--suspended)
+(defvar egfx-browser--pending-load)
+(defvar egfx-browser--web-focused)
+(defvar egfx-browser--private)
+(defvar egfx-browser--profile-name)
+(defvar egfx-browser--pinned)
+(defvar egfx-browser--muted)
+(defvar egfx-browser--playing-audio)
+(defvar egfx-browser--loading)
+(defvar egfx-browser--title)
+(defvar egfx-browser--url)
+(defvar egfx-browser--last-active)
 
 (declare-function egfx-browser--ensure-buffer "egfx-browser-app" ())
 (declare-function egfx-browser--all-buffers "egfx-browser-app" ())
+(declare-function egfx-browser--canvas-of "egfx-browser-app" (buffer))
+(declare-function egfx-browser--short-host "egfx-browser-app" (url))
+(declare-function egfx-browser--hl-escape "egfx-browser-app" (text))
+(declare-function egfx-browser--hl-button "egfx-browser-app"
+                  (text face help command &optional hover-face shift-command disabled icon-spec))
 (declare-function egfx-browser--refresh-chrome "egfx-browser-app" ())
+(declare-function egfx-browser--refresh-all-chrome "egfx-browser-app" ())
 (declare-function egfx-browser--suspend-buffer "egfx-browser-app" (buffer))
 (declare-function egfx-browser--toggle-pin-buffer "egfx-browser-app" (buffer))
 (declare-function egfx-browser--open-restored-tab "egfx-browser-app" (entry background))
 (declare-function egfx-browser--buffer-session-entry "egfx-browser-app" (buffer active-p))
+(declare-function egfx-browser-open "egfx-browser-app" (&optional url-or-query other-window))
+(declare-function egfx-browser-focus-emacs "egfx-browser-app" ())
 (declare-function egfx-browser-state "egfx-browser-app" (&optional buffer))
 (declare-function egfx-browser-toggle-mute "egfx-browser-app" ())
+
+(defcustom egfx-browser-tab-style 'sidebar
+  "How `egfx-browser' presents open browser tabs without stacking top bars.
+The top of every browser window always keeps a single `header-line' toolbar:
+- `sidebar': Arc/Zen-style collapsible vertical tab sidebar (`v' / `s-b' or
+  toolbar sidebar button), showing full titles without taking top height.
+- `popover': Floating `child-frame' tab switcher card triggered from the
+  toolbar `[N ▾]' button or `v' / `s-b', never resizing the page or video.
+- `compact': Safari-style compact single-bar merging inline tabs with the
+  active address pill inside the single top `header-line'.
+- `none': Minimal single-row address bar only (rely on Emacs `tab-bar-mode'
+  or keyboard switchers `V' / `s-1..9' / `C-<tab>')."
+  :type '(choice (const :tag "Arc/Zen vertical sidebar" sidebar)
+                 (const :tag "Floating tab popover card" popover)
+                 (const :tag "Safari compact single-bar" compact)
+                 (const :tag "None (minimal address bar only)" none))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-sidebar-width 28
+  "Column width of the collapsible `*Browser Tabs*' vertical sidebar."
+  :type 'integer
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-sidebar-side 'left
+  "Window side used by the collapsible `*Browser Tabs*' vertical sidebar."
+  :type '(choice (const :tag "Left" left)
+                 (const :tag "Right" right))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-tab-max-width 18
+  "Maximum display column width for inactive tab pills in `compact' style."
+  :type 'integer
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-popover-auto-search t
+  "When non-nil, opening the floating tab popover starts live fuzzy search.
+Typing immediately filters tabs by title, host, or URL (including OS IME);
+use `C-n'/`C-p'/arrows to move and `RET' to open.  When nil, the popover opens
+in single-key mode (`1-9', `j'/`k', `d', `x') and `/' activates live search."
+  :type 'boolean
+  :group 'egfx-browser)
 
 (defcustom egfx-browser-closed-tabs-max 50
   "Maximum number of recently closed tabs kept for `egfx-browser-undo-close'."
@@ -42,13 +107,1673 @@
   :group 'egfx-browser)
 
 (defconst egfx-browser--tabs-buffer-name "*Browser Tabs*"
-  "Name of the interactive tab overview manager buffer.")
+  "Name of the interactive vertical tab sidebar buffer.")
+
+(defconst egfx-browser--popover-buffer-name " *Browser Tabs Popover*"
+  "Name of the hidden buffer rendered inside the floating tab popover frame.")
 
 (defvar egfx-browser--closed-tabs nil
   "Stack of recently closed tab plists for `egfx-browser-undo-close'.")
 
 (defvar egfx-browser--auto-suspend-timer nil
   "Optional periodic timer suspending idle hidden browser tabs.")
+
+(defvar egfx-browser--tabs-refresh-timer nil
+  "Pending timer coalescing `*Browser Tabs*' refreshes during event bursts.")
+
+(defvar egfx-browser--tab-order nil
+  "Stable creation-ordered list of live `egfx-browser-mode' buffers.")
+
+(defvar egfx-browser--last-browser-window nil
+  "Most recently focused live window displaying an `egfx-browser-mode' buffer.")
+
+(defvar egfx-browser--chrome-palette-cache nil
+  "Cached `(KEY . PLIST)' of theme-derived `#rrggbb' chrome colors.")
+
+(defvar egfx-browser--svg-icon-cache (make-hash-table :test #'equal)
+  "O(1) cache mapping `(NAME COLOR WIDTH HEIGHT BG)' to Emacs SVG image specs.")
+
+(defvar egfx-browser--popover-frame nil
+  "Active floating `child-frame' displaying the tab popover, or nil.")
+
+(defvar egfx-browser--popover-index 0
+  "0-based highlighted tab index inside the active tab popover.")
+
+(defvar egfx-browser--popover-source-window nil
+  "Browser window targeted when switching tabs from the floating popover.")
+
+(defvar egfx-browser--popover-exit-fn nil
+  "Transient-map exit function for the currently open tab popover.")
+
+;; ---------------------------------------------------------------------------
+;; Cached Retina Inline Vector SVG Icons (with TTY text fallbacks)
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--svg-available-p ()
+  "Return non-nil when GUI SVG icon rendering is available."
+  (and (display-graphic-p)
+       (fboundp 'image-type-available-p)
+       (image-type-available-p 'svg)))
+
+(defun egfx-browser--svg-icon (name color &optional width height bg-pill)
+  "Return a cached crisp vector SVG image descriptor for icon NAME in COLOR.
+Returns nil when SVG rendering is unavailable (falls back to text glyph).
+WIDTH and HEIGHT default to 28x22 logical pixels (rasterized at Retina scale).
+Optional BG-PILL paints a rounded-rectangle pill background inside the SVG."
+  (when (egfx-browser--svg-available-p)
+    (let* ((w (or width 28))
+           (h (or height 22))
+           (key (list name color w h bg-pill)))
+      (or (gethash key egfx-browser--svg-icon-cache)
+          (let* ((pill (if bg-pill
+                           (format "<rect x='1' y='1' width='%d' height='%d' rx='6' fill='%s'/>"
+                                   (- w 2) (- h 2) bg-pill)
+                         ""))
+                 (body
+                  (pcase name
+                    ('back
+                     (format "<path d='M20 11H8M13.5 5.5L8 11L13.5 16.5' fill='none' stroke='%s' stroke-width='2.0' stroke-linecap='round' stroke-linejoin='round'/>"
+                             color))
+                    ('forward
+                     (format "<path d='M8 11H20M14.5 5.5L20 11L14.5 16.5' fill='none' stroke='%s' stroke-width='2.0' stroke-linecap='round' stroke-linejoin='round'/>"
+                             color))
+                    ('reload
+                     (format "<path d='M19.8 11A5.8 5.8 0 1 1 18.4 7.2M18.4 3.6V7.2H14.8' fill='none' stroke='%s' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'/>"
+                             color))
+                    ('stop
+                     (format "<path d='M9 6L19 16M19 6L9 16' fill='none' stroke='%s' stroke-width='2.1' stroke-linecap='round'/>"
+                             color))
+                    ('sidebar
+                     (format "<rect x='4.5' y='4.5' width='19' height='13' rx='2.6' fill='none' stroke='%s' stroke-width='1.8'/><path d='M10.5 4.8V17.2M7 8.2H8.5M7 11H8.5M7 13.8H8.5' fill='none' stroke='%s' stroke-width='1.55' stroke-linecap='round'/>"
+                             color color))
+                    ('tabs
+                     (format "<rect x='3.8' y='7.2' width='13.2' height='10.2' rx='2.2' fill='none' stroke='%s' stroke-width='1.7'/><path d='M7.4 4.5H17.2A2.2 2.2 0 0 1 19.4 6.7V13.8' fill='none' stroke='%s' stroke-width='1.7' stroke-linecap='round'/>"
+                             color color))
+                    ('star-empty
+                     (format "<path d='M12 3.8L14.1 8.1L18.8 8.8L15.4 12.1L16.2 16.8L12 14.6L7.8 16.8L8.6 12.1L5.2 8.8L9.9 8.1Z' fill='none' stroke='%s' stroke-width='1.6' stroke-linejoin='round'/>"
+                             color))
+                    ('star-filled
+                     (format "<path d='M12 3.8L14.1 8.1L18.8 8.8L15.4 12.1L16.2 16.8L12 14.6L7.8 16.8L8.6 12.1L5.2 8.8L9.9 8.1Z' fill='%s' stroke='%s' stroke-width='1.2' stroke-linejoin='round'/>"
+                             color color))
+                    ('volume-on
+                     (format "<path d='M5 8.5H8.5L13 4.5V17.5L8.5 13.5H5Z' fill='%s'/><path d='M16 8A4.2 4.2 0 0 1 16 14M18.8 5.5A7.6 7.6 0 0 1 18.8 16.5' fill='none' stroke='%s' stroke-width='1.85' stroke-linecap='round'/>"
+                             color color))
+                    ('volume-muted
+                     (format "<path d='M5 8.5H8.5L13 4.5V17.5L8.5 13.5H5Z' fill='%s' opacity='0.72'/><path d='M16.2 8.2L21.8 13.8M21.8 8.2L16.2 13.8' fill='none' stroke='%s' stroke-width='1.95' stroke-linecap='round'/>"
+                             color color))
+                    ('menu
+                     (format "<path d='M6.5 6H21.5M6.5 11H21.5M6.5 16H21.5' fill='none' stroke='%s' stroke-width='2.0' stroke-linecap='round'/>"
+                             color))
+                    ('lock
+                     (format "<rect x='4.2' y='8.2' width='9.6' height='7.2' rx='1.6' fill='none' stroke='%s' stroke-width='1.55'/><path d='M6.2 8.2V6.1A2.8 2.8 0 0 1 11.8 6.1V8.2' fill='none' stroke='%s' stroke-width='1.55' stroke-linecap='round'/>"
+                             color color))
+                    ('warn
+                     (format "<path d='M9 3.4L15.6 15.2H2.4Z' fill='none' stroke='%s' stroke-width='1.6' stroke-linejoin='round'/><path d='M9 7.8V11.1M9 13.2V13.4' fill='none' stroke='%s' stroke-width='1.65' stroke-linecap='round'/>"
+                             color color))
+                    ('plus
+                     (format "<path d='M12 4.8V15.2M6.8 10H17.2' fill='none' stroke='%s' stroke-width='2.0' stroke-linecap='round'/>"
+                             color))
+                    ('close
+                     (format "<path d='M5.5 5.5L12.5 12.5M12.5 5.5L5.5 12.5' fill='none' stroke='%s' stroke-width='1.7' stroke-linecap='round'/>"
+                             color))
+                    ('pin
+                     (format "<path d='M10.9 3.6L15 7.7L13 9.7L13.6 12.6L11.9 14.3L8.7 11.1L4.7 15.1L3.5 13.9L7.5 9.9L4.3 6.7L6 5L8.9 5.6Z' fill='%s'/>"
+                             color))
+                    ('private
+                     (format "<path d='M9 2.8L14.6 5V9.6C14.6 13.1 12.2 15.6 9 16.8C5.8 15.6 3.4 13.1 3.4 9.6V5Z' fill='none' stroke='%s' stroke-width='1.6' stroke-linejoin='round'/><circle cx='9' cy='9.6' r='1.9' fill='%s'/>"
+                             color color))
+                    ('tab-vol-on
+                     (format "<path d='M2.5 6.8H5.3L8.8 3.8V14.2L5.3 11.2H2.5Z' fill='%s'/><path d='M11.2 6.5A3.2 3.2 0 0 1 11.2 11.5M13.5 4.6A5.6 5.6 0 0 1 13.5 13.4' fill='none' stroke='%s' stroke-width='1.55' stroke-linecap='round'/>"
+                             color color))
+                    ('tab-vol-muted
+                     (format "<path d='M2.5 6.8H5.3L8.8 3.8V14.2L5.3 11.2H2.5Z' fill='%s' opacity='0.72'/><path d='M11.2 6.8L15.2 11.2M15.2 6.8L11.2 11.2' fill='none' stroke='%s' stroke-width='1.65' stroke-linecap='round'/>"
+                             color color))
+                    ('download
+                     (format "<path d='M9 3.6V11.6M5.8 8.8L9 12L12.2 8.8M3.8 14.8H14.2' fill='none' stroke='%s' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/>"
+                             color))))
+                 (svg (when body
+                        (format "<svg xmlns='http://www.w3.org/2000/svg' width='%d' height='%d' viewBox='0 0 %d %d'>%s%s</svg>"
+                                w h w h pill body)))
+                 (img (when svg
+                        (create-image svg 'svg t :ascent 'center))))
+            (when img
+              (puthash key img egfx-browser--svg-icon-cache))
+            img)))))
+
+(defun egfx-browser--icon-str (fallback name color &optional width height bg-pill)
+  "Return FALLBACK propertized with vector SVG icon NAME when available."
+  (let ((img (egfx-browser--svg-icon name color width height bg-pill)))
+    (if img
+        (propertize fallback 'display img)
+      fallback)))
+
+;; ---------------------------------------------------------------------------
+;; Theme-Derived `#rrggbb' Chrome Palette & Stable Tab Ordering
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--color-blend (c1 c2 alpha)
+  "Blend color C1 toward C2 by ALPHA (0.0 = C1, 1.0 = C2)."
+  (let ((rgb1 (and (stringp c1) (color-name-to-rgb c1)))
+        (rgb2 (and (stringp c2) (color-name-to-rgb c2))))
+    (if (and rgb1 rgb2)
+        (apply #'color-rgb-to-hex
+               (append (cl-mapcar (lambda (a b) (+ (* (- 1.0 alpha) a) (* alpha b)))
+                                  rgb1 rgb2)
+                       (list 2)))
+      c1)))
+
+(defun egfx-browser--color-hex (color fallback)
+  "Convert COLOR (name or hex) into a standard `#rrggbb' hex string or FALLBACK."
+  (let ((rgb (and (stringp color) (color-name-to-rgb color))))
+    (if rgb
+        (apply #'color-rgb-to-hex (append rgb (list 2)))
+      fallback)))
+
+(defun egfx-browser--color-luminance (color)
+  "Return perceptual luminance (0.0..1.0) of COLOR, or nil if invalid."
+  (let ((rgb (and (stringp color) (color-name-to-rgb color))))
+    (when rgb
+      (+ (* 0.299 (nth 0 rgb))
+         (* 0.587 (nth 1 rgb))
+         (* 0.114 (nth 2 rgb))))))
+
+(defun egfx-browser--pick-semantic-color (raw dark-p dark-default light-default)
+  "Return `#rrggbb' hex for RAW when legible for DARK-P, else theme default."
+  (let ((lum (egfx-browser--color-luminance raw)))
+    (if (and lum (if dark-p (>= lum 0.44) (<= lum 0.54)))
+        (egfx-browser--color-hex raw (if dark-p dark-default light-default))
+      (if dark-p dark-default light-default))))
+
+(defun egfx-browser--chrome-palette ()
+  "Return theme-derived surface and foreground colors for browser chrome.
+Computes layered surfaces (`:strip-bg', `:toolbar-bg', `:pill-bg', `:hover-bg')
+from the live Emacs theme as standard `#rrggbb' hex strings so both Emacs faces
+and inline vector SVG icons render with crisp contrast in dark and light themes."
+  (let* ((frame (selected-frame))
+         (raw-bg (face-background 'default frame t))
+         (raw-fg (face-foreground 'default frame t))
+         (bg-lum (egfx-browser--color-luminance raw-bg))
+         (dark-p (if bg-lum
+                     (< bg-lum 0.5)
+                   (eq (frame-parameter frame 'background-mode) 'dark)))
+         (raw-acc (or (face-foreground 'link frame t)
+                      (face-foreground 'font-lock-keyword-face frame t)))
+         (raw-warn (face-foreground 'warning frame t))
+         (raw-ok (face-foreground 'success frame t))
+         (raw-err (face-foreground 'error frame t))
+         (raw-priv (face-foreground 'font-lock-constant-face frame t))
+         (key (list dark-p raw-bg raw-fg raw-acc raw-warn raw-ok raw-err raw-priv)))
+    (if (and egfx-browser--chrome-palette-cache
+             (equal (car egfx-browser--chrome-palette-cache) key))
+        (cdr egfx-browser--chrome-palette-cache)
+      (let* ((bg   (egfx-browser--color-hex raw-bg (if dark-p "#1e242a" "#ffffff")))
+             (fg   (egfx-browser--color-hex raw-fg (if dark-p "#e5e7eb" "#1f2937")))
+             (acc  (egfx-browser--pick-semantic-color raw-acc  dark-p "#60a5fa" "#2563eb"))
+             (warn (egfx-browser--pick-semantic-color raw-warn dark-p "#fbbf24" "#d97706"))
+             (ok   (egfx-browser--pick-semantic-color raw-ok   dark-p "#4ade80" "#15803d"))
+             (err  (egfx-browser--pick-semantic-color raw-err  dark-p "#f87171" "#dc2626"))
+             (priv (egfx-browser--pick-semantic-color raw-priv dark-p "#c084fc" "#7c3aed"))
+             (strip-bg   (if dark-p
+                             (egfx-browser--color-blend bg "#000000" 0.34)
+                           (egfx-browser--color-blend bg "#000000" 0.06)))
+             (toolbar-bg (if dark-p
+                             (egfx-browser--color-blend bg fg 0.07)
+                           (egfx-browser--color-blend bg "#ffffff" 0.85)))
+             (pill-bg    (if dark-p
+                             (egfx-browser--color-blend bg "#000000" 0.30)
+                           (egfx-browser--color-blend bg "#000000" 0.06)))
+             (hover-bg   (if dark-p
+                             (egfx-browser--color-blend toolbar-bg fg 0.14)
+                           (egfx-browser--color-blend toolbar-bg "#000000" 0.09)))
+             (tab-hover  (if dark-p
+                             (egfx-browser--color-blend strip-bg fg 0.11)
+                           (egfx-browser--color-blend strip-bg "#000000" 0.06)))
+             (fg-muted   (egfx-browser--color-blend fg toolbar-bg 0.36))
+             (fg-dim     (egfx-browser--color-blend fg toolbar-bg 0.60))
+             (sep        (egfx-browser--color-blend fg strip-bg 0.76))
+             (pal (list :dark dark-p
+                        :strip-bg strip-bg
+                        :toolbar-bg toolbar-bg
+                        :pill-bg pill-bg
+                        :hover-bg hover-bg
+                        :tab-hover tab-hover
+                        :fg fg
+                        :fg-muted fg-muted
+                        :fg-dim fg-dim
+                        :sep sep
+                        :accent acc
+                        :warn warn
+                        :ok ok
+                        :err err
+                        :priv priv)))
+        (setq egfx-browser--chrome-palette-cache (cons key pal))
+        pal))))
+
+(defun egfx-browser--apply-chrome-faces (&optional buffer)
+  "Apply theme-derived single-row `header-line' face remapping to BUFFER."
+  (let ((buf (or buffer (current-buffer))))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when (derived-mode-p 'egfx-browser-mode)
+          (let* ((pal (egfx-browser--chrome-palette))
+                 (tbg (plist-get pal :toolbar-bg))
+                 (fg  (plist-get pal :fg)))
+            (setq-local face-remapping-alist
+                        `((header-line
+                           (:background ,tbg :foreground ,fg
+                                        :box (:line-width (0 . 6) :color ,tbg)
+                                        :underline nil :overline nil))))))))))
+
+(defun egfx-browser--tab-register (buffer)
+  "Register BUFFER at the end of `egfx-browser--tab-order'."
+  (when (and (buffer-live-p buffer)
+             (not (memq buffer egfx-browser--tab-order)))
+    (setq egfx-browser--tab-order (append egfx-browser--tab-order (list buffer)))))
+
+(defun egfx-browser--tab-unregister (buffer)
+  "Remove BUFFER from `egfx-browser--tab-order'."
+  (setq egfx-browser--tab-order (delq buffer egfx-browser--tab-order)))
+
+(defun egfx-browser--ordered-tabs ()
+  "Return live `egfx-browser-mode' buffers in stable visual tab order.
+Pinned tabs appear first (in creation order), followed by unpinned tabs."
+  (let ((live (if (fboundp 'egfx-browser--all-buffers)
+                  (egfx-browser--all-buffers)
+                nil)))
+    (setq egfx-browser--tab-order
+          (cl-remove-if-not (lambda (b) (memq b live)) egfx-browser--tab-order))
+    (dolist (b live)
+      (unless (memq b egfx-browser--tab-order)
+        (setq egfx-browser--tab-order (append egfx-browser--tab-order (list b)))))
+    (let ((pinned nil)
+          (regular nil))
+      (dolist (b egfx-browser--tab-order)
+        (if (buffer-local-value 'egfx-browser--pinned b)
+            (push b pinned)
+          (push b regular)))
+      (nconc (nreverse pinned) (nreverse regular)))))
+
+(defun egfx-browser--sidebar-window ()
+  "Return the live window displaying `*Browser Tabs*' on the selected frame."
+  (let ((buf (get-buffer egfx-browser--tabs-buffer-name)))
+    (when (buffer-live-p buf)
+      (get-buffer-window buf (selected-frame)))))
+
+(defun egfx-browser--sidebar-open-p ()
+  "Return non-nil when the `*Browser Tabs*' vertical sidebar is open."
+  (window-live-p (egfx-browser--sidebar-window)))
+
+(defun egfx-browser--target-browser-window ()
+  "Return the best live non-sidebar window for displaying browser tabs."
+  (let ((sb-win (egfx-browser--sidebar-window)))
+    (cond
+     ((and (window-live-p (selected-window))
+           (not (eq (selected-window) sb-win))
+           (with-current-buffer (window-buffer (selected-window))
+             (derived-mode-p 'egfx-browser-mode)))
+      (selected-window))
+     ((and (window-live-p egfx-browser--last-browser-window)
+           (eq (window-frame egfx-browser--last-browser-window) (selected-frame))
+           (not (eq egfx-browser--last-browser-window sb-win)))
+      egfx-browser--last-browser-window)
+     (t
+      (or (cl-find-if
+           (lambda (w)
+             (and (not (eq w sb-win))
+                  (with-current-buffer (window-buffer w)
+                    (derived-mode-p 'egfx-browser-mode))))
+           (window-list (selected-frame) 'no-minibuf))
+          (cl-find-if
+           (lambda (w) (and (not (eq w sb-win)) (not (window-parameter w 'window-side))))
+           (window-list (selected-frame) 'no-minibuf))
+          (selected-window))))))
+
+(defun egfx-browser--switch-browser-window-to (target)
+  "Switch the active browser window to buffer TARGET safely."
+  (when (buffer-live-p target)
+    (let ((win (egfx-browser--target-browser-window)))
+      (when (window-live-p win)
+        (select-window win))
+      (when (and (derived-mode-p 'egfx-browser-mode) egfx-browser--web-focused)
+        (egfx-browser-focus-emacs))
+      (switch-to-buffer target)
+      (setq egfx-browser--last-browser-window (selected-window))
+      (egfx-browser--tabs-refresh-buffer)
+      target)))
+
+(defun egfx-browser--active-browser-buffer ()
+  "Return the currently active `egfx-browser-mode' buffer, or nil."
+  (let ((win (egfx-browser--target-browser-window)))
+    (cond
+     ((and (window-live-p win)
+           (with-current-buffer (window-buffer win)
+             (derived-mode-p 'egfx-browser-mode)))
+      (window-buffer win))
+     ((derived-mode-p 'egfx-browser-mode)
+      (current-buffer))
+     (t (car (egfx-browser--ordered-tabs))))))
+
+(defun egfx-browser--close-buffer (buf)
+  "Close browser buffer BUF, switching visible windows to an adjacent tab."
+  (when (buffer-live-p buf)
+    (let* ((tabs (egfx-browser--ordered-tabs))
+           (idx (cl-position buf tabs))
+           (rest (delq buf (copy-sequence tabs)))
+           (next (when rest
+                   (nth (min (or idx 0) (1- (length rest))) rest))))
+      (when (and next (buffer-live-p next))
+        (dolist (w (get-buffer-window-list buf nil t))
+          (when (window-live-p w)
+            (set-window-buffer w next))))
+      (kill-buffer buf))))
+
+(defun egfx-browser--tab-display-title (st)
+  "Return a clean human-readable title for tab snapshot plist ST."
+  (let ((ttl (string-trim (or (plist-get st :title) ""))))
+    (if (not (string-empty-p ttl))
+        ttl
+      (egfx-browser--short-host (plist-get st :url)))))
+
+(defun egfx-browser--tab-status-icon (st pal bg box-v)
+  "Build compact status icon/badge pair `(VISUAL-COLS . STRING)' for snapshot ST."
+  (let* ((pinned (plist-get st :pinned))
+         (priv (plist-get st :private))
+         (prof (plist-get st :profile))
+         (loading (plist-get st :loading))
+         (muted (plist-get st :muted))
+         (audio (plist-get st :playing-audio))
+         (svg-p (egfx-browser--svg-available-p))
+         (sp (propertize " " 'face `(:background ,bg :box (:line-width (0 . ,box-v) :color ,bg))))
+         (cols 0)
+         (parts nil))
+    (when pinned
+      (setq cols (+ cols (if svg-p 3 4)))
+      (push (concat
+             (propertize
+              (egfx-browser--icon-str "PIN" 'pin (plist-get pal :warn) 18 18)
+              'face `(:background ,bg :foreground ,(plist-get pal :warn)
+                                  :weight bold
+                                  :box (:line-width (0 . ,box-v) :color ,bg)))
+             sp)
+            parts))
+    (when priv
+      (setq cols (+ cols (if svg-p 3 5)))
+      (push (concat
+             (propertize
+              (egfx-browser--icon-str "PRIV" 'private (plist-get pal :priv) 18 18)
+              'face `(:background ,bg :foreground ,(plist-get pal :priv)
+                                  :weight bold
+                                  :box (:line-width (0 . ,box-v) :color ,bg)))
+             sp)
+            parts))
+    (when (and (not priv) (stringp prof)
+               (not (string-empty-p prof))
+               (not (string= prof "default")))
+      (let ((tag (concat "[" prof "] ")))
+        (setq cols (+ cols (string-width tag)))
+        (push (propertize tag
+                          'face `(:background ,bg :foreground ,(plist-get pal :accent)
+                                              :box (:line-width (0 . ,box-v) :color ,bg)))
+              parts)))
+    (when loading
+      (setq cols (+ cols 2))
+      (push (propertize "… "
+                        'face `(:background ,bg :foreground ,(plist-get pal :warn)
+                                            :box (:line-width (0 . ,box-v) :color ,bg)))
+            parts))
+    (cond
+     (muted
+      (setq cols (+ cols (if svg-p 3 3)))
+      (push (concat
+             (propertize
+              (egfx-browser--icon-str "×♪" 'tab-vol-muted (plist-get pal :fg-dim) 18 18)
+              'face `(:background ,bg :foreground ,(plist-get pal :fg-dim)
+                                  :box (:line-width (0 . ,box-v) :color ,bg)))
+             sp)
+            parts))
+     (audio
+      (setq cols (+ cols (if svg-p 3 2)))
+      (push (concat
+             (propertize
+              (egfx-browser--icon-str "♪" 'tab-vol-on (plist-get pal :ok) 18 18)
+              'face `(:background ,bg :foreground ,(plist-get pal :ok)
+                                  :box (:line-width (0 . ,box-v) :color ,bg)))
+             sp)
+            parts)))
+    (cons cols (apply #'concat (nreverse parts)))))
+
+;; ---------------------------------------------------------------------------
+;; Mode 3: Safari Compact Single-Bar Inline Tabs (inside `header-line')
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--header-compact-tab-pill (buf max-cols pal)
+  "Render one compact inactive tab pill for BUF inside the single `header-line'."
+  (let* ((st (egfx-browser--tabs-buffer-snapshot buf))
+         (pinned (plist-get st :pinned))
+         (susp (or (plist-get st :suspended) (plist-get st :pending-load)))
+         (raw-title (egfx-browser--tab-display-title st))
+         (bg (plist-get pal :strip-bg))
+         (hover-bg (plist-get pal :tab-hover))
+         (fg (if susp (plist-get pal :fg-dim) (plist-get pal :fg-muted)))
+         (base-face `(:background ,bg :foreground ,fg
+                                  :box (:line-width (0 . 4) :color ,bg)))
+         (hover-face `(:background ,hover-bg :foreground ,(plist-get pal :fg)
+                                   :box (:line-width (0 . 4) :color ,hover-bg)))
+         (icon-pair (egfx-browser--tab-status-icon st pal bg 4))
+         (icon-cols (car icon-pair))
+         (icon-str (egfx-browser--hl-escape (cdr icon-pair)))
+         (budget (max 4 (- (if pinned (min max-cols 12) max-cols) icon-cols)))
+         (short-title (egfx-browser--hl-escape
+                       (truncate-string-to-width raw-title budget nil nil "…")))
+         (tooltip (format "%s\n%s\nClick to switch%s"
+                          raw-title (or (plist-get st :url) "")
+                          (if pinned " (pinned)" " · Middle-click to close")))
+         (tab-map (let ((m (make-sparse-keymap)))
+                    (define-key m [header-line down-mouse-1] #'ignore)
+                    (define-key m [header-line mouse-1]
+                                (lambda (event)
+                                  (interactive "e")
+                                  (let ((win (posn-window (event-start event))))
+                                    (when (window-live-p win) (select-window win)))
+                                  (egfx-browser--switch-browser-window-to buf)))
+                    (unless pinned
+                      (define-key m [header-line down-mouse-2] #'ignore)
+                      (define-key m [header-line mouse-2]
+                                  (lambda (event)
+                                    (interactive "e")
+                                    (let ((win (posn-window (event-start event))))
+                                      (when (window-live-p win) (select-window win)))
+                                    (egfx-browser--close-buffer buf))))
+                    m))
+         (body (propertize (concat " " icon-str short-title " ")
+                           'face base-face
+                           'mouse-face hover-face
+                           'help-echo tooltip
+                           'local-map tab-map))
+         (close-part
+          (if pinned
+              ""
+            (let ((cmap (let ((m (make-sparse-keymap)))
+                          (define-key m [header-line down-mouse-1] #'ignore)
+                          (define-key m [header-line mouse-1]
+                                      (lambda (event)
+                                        (interactive "e")
+                                        (let ((win (posn-window (event-start event))))
+                                          (when (window-live-p win) (select-window win)))
+                                        (egfx-browser--close-buffer buf)))
+                          m)))
+              (concat
+               (propertize
+                (egfx-browser--icon-str "×" 'close (plist-get pal :fg-dim) 16 16)
+                'face `(:background ,bg :foreground ,(plist-get pal :fg-dim)
+                                    :box (:line-width (0 . 4) :color ,bg))
+                'mouse-face `(:background ,hover-bg :foreground ,(plist-get pal :err)
+                                          :weight bold
+                                          :box (:line-width (0 . 4) :color ,hover-bg))
+                'help-echo "Close tab"
+                'local-map cmap)
+               (propertize " " 'face `(:background ,bg :box (:line-width (0 . 4) :color ,bg))))))))
+    (concat body close-part)))
+
+(defun egfx-browser--header-compact-strip (active-pill-fn win-cols left-cols right-cols pal)
+  "Render Safari-style compact single-bar inline tabs inside `header-line'.
+ACTIVE-PILL-FN is called with `(BUDGET)' to build the active address pill.
+WIN-COLS, LEFT-COLS, and RIGHT-COLS determine responsive tab compression."
+  (let* ((tabs (egfx-browser--ordered-tabs))
+         (cur (current-buffer))
+         (n (max 1 (length tabs)))
+         (tbg (plist-get pal :toolbar-bg))
+         (hbg (plist-get pal :hover-bg))
+         (fg  (plist-get pal :fg))
+         (fgm (plist-get pal :fg-muted))
+         (sp  (propertize " " 'face `(:background ,tbg :box (:line-width (0 . 4) :color ,tbg))))
+         (avail (max 30 (- win-cols left-cols right-cols 14)))
+         (new-btn (egfx-browser--hl-button
+                   " + "
+                   `(:background ,tbg :foreground ,fgm :weight bold
+                                 :box (:line-width (0 . 4) :color ,tbg))
+                   "New browser tab (t / s-t)"
+                   #'egfx-browser-open
+                   `(:background ,hbg :foreground ,fg :weight bold
+                                 :box (:line-width (0 . 4) :color ,hbg))
+                   nil nil (list 'plus fgm 24 20))))
+    (if (<= n 1)
+        (concat (funcall active-pill-fn (max 22 (- avail 5)) t) sp new-btn)
+      (let* ((active-budget (min 50 (max 20 (/ (* avail 42) 100))))
+             (inactive-avail (max 0 (- avail active-budget 6)))
+             (max-inactive (max 0 (/ inactive-avail 17)))
+             (cur-idx (or (cl-position cur tabs) 0))
+             (visible
+              (if (<= (1- n) max-inactive)
+                  tabs
+                ;; Keep active tab plus nearest neighbors so active pill never collapses
+                (let* ((want (1+ max-inactive))
+                       (start (max 0 (min (- cur-idx (/ want 2)) (- n want))))
+                       (end (min n (+ start want))))
+                  (cl-subseq tabs start end))))
+             (hidden-count (- n (length visible)))
+             (inact-count (max 1 (1- (length visible))))
+             (per-inact (max 7 (min egfx-browser-tab-max-width
+                                    (- (/ (max 10 (- inactive-avail
+                                                     (if (> hidden-count 0) 8 0)))
+                                          inact-count)
+                                       6))))
+             (segs nil))
+        (dolist (b visible)
+          (if (eq b cur)
+              (push (funcall active-pill-fn active-budget nil) segs)
+            (push (egfx-browser--header-compact-tab-pill b per-inact pal) segs)))
+        (when (> hidden-count 0)
+          (push (egfx-browser--hl-button
+                 (format " +%d ▾ " hidden-count)
+                 `(:background ,(plist-get pal :strip-bg) :foreground ,fgm :weight semibold
+                               :box (:line-width (0 . 4) :color ,(plist-get pal :strip-bg)))
+                 (format "%d more tab(s) — click to open tab popover" hidden-count)
+                 #'egfx-browser-tabs-popover
+                 `(:background ,hbg :foreground ,fg :weight semibold
+                               :box (:line-width (0 . 4) :color ,hbg)))
+                segs))
+        (push new-btn segs)
+        (mapconcat #'identity (nreverse segs) sp)))))
+
+;; ---------------------------------------------------------------------------
+;; Mode 1: Arc / Zen Collapsible Vertical Tab Sidebar (`*Browser Tabs*')
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--tabs-buffer-at-point ()
+  "Return the browser buffer associated with the current line in `*Browser Tabs*'."
+  (or (get-text-property (line-beginning-position) 'egfx-browser-tab-buffer)
+      (get-text-property (point) 'egfx-browser-tab-buffer)))
+
+(defun egfx-browser--sidebar-render-row (buf active-p width pal)
+  "Insert one Arc/Zen-style clickable vertical tab row for BUF."
+  (let* ((st (egfx-browser--tabs-buffer-snapshot buf))
+         (pinned (plist-get st :pinned))
+         (susp (or (plist-get st :suspended) (plist-get st :pending-load)))
+         (raw-title (egfx-browser--tab-display-title st))
+         (url (or (plist-get st :url) ""))
+         (bg (if active-p (plist-get pal :toolbar-bg) (plist-get pal :strip-bg)))
+         (hover-bg (if active-p bg (plist-get pal :tab-hover)))
+         (fg (cond
+              (active-p (plist-get pal :fg))
+              (susp (plist-get pal :fg-dim))
+              (t (plist-get pal :fg-muted))))
+         (row-face `(:background ,bg :foreground ,fg
+                                 :weight ,(if active-p 'semibold 'normal)
+                                 :box (:line-width (0 . 5) :color ,bg)
+                                 :extend t))
+         (hover-face (unless active-p
+                       `(:background ,hover-bg :foreground ,(plist-get pal :fg)
+                                     :box (:line-width (0 . 5) :color ,hover-bg)
+                                     :extend t)))
+         (icon-pair (egfx-browser--tab-status-icon st pal bg 5))
+         (icon-cols (car icon-pair))
+         (icon-str (cdr icon-pair))
+         (title-budget (max 6 (- width 9 icon-cols)))
+         (short-title (truncate-string-to-width raw-title title-budget nil nil "…"))
+         (tooltip (format "%s\n%s\nClick to switch%s"
+                          raw-title url
+                          (if pinned " (pinned)" " · Middle-click to close")))
+         (row-map (let ((m (make-sparse-keymap)))
+                    (define-key m [down-mouse-1] #'ignore)
+                    (define-key m [mouse-1]
+                                (lambda (_event)
+                                  (interactive "e")
+                                  (egfx-browser--switch-browser-window-to buf)))
+                    (unless pinned
+                      (define-key m [down-mouse-2] #'ignore)
+                      (define-key m [mouse-2]
+                                  (lambda (_event)
+                                    (interactive "e")
+                                    (egfx-browser--close-buffer buf)
+                                    (egfx-browser--tabs-refresh-buffer)
+                                    (let ((bw (egfx-browser--target-browser-window)))
+                                      (when (window-live-p bw) (select-window bw))))))
+                    m))
+         (close-map (let ((m (make-sparse-keymap)))
+                      (define-key m [down-mouse-1] #'ignore)
+                      (define-key m [mouse-1]
+                                  (lambda (_event)
+                                    (interactive "e")
+                                    (egfx-browser--close-buffer buf)
+                                    (egfx-browser--tabs-refresh-buffer)
+                                    (let ((bw (egfx-browser--target-browser-window)))
+                                      (when (window-live-p bw) (select-window bw)))))
+                      m))
+         (bar (if active-p
+                  (propertize "▎ " 'face `(:background ,bg :foreground ,(plist-get pal :accent)
+                                                       :weight bold
+                                                       :box (:line-width (0 . 5) :color ,bg)))
+                (propertize "  " 'face row-face)))
+         (pad-right (propertize " "
+                                'display `(space :align-to (- right ,(if pinned 1 5)))
+                                'face row-face))
+         (close-btn (if pinned
+                        ""
+                      (propertize
+                       (egfx-browser--icon-str "×" 'close (plist-get pal :fg-dim) 18 18)
+                       'face `(:background ,bg :foreground ,(plist-get pal :fg-dim)
+                                           :box (:line-width (0 . 5) :color ,bg))
+                       'mouse-face `(:background ,hover-bg :foreground ,(plist-get pal :err)
+                                                 :weight bold
+                                                 :box (:line-width (0 . 5) :color ,hover-bg))
+                       'help-echo "Close tab"
+                       'keymap close-map)))
+         (start (point)))
+    (insert (propertize (concat bar icon-str short-title pad-right)
+                        'face row-face
+                        'mouse-face hover-face
+                        'help-echo tooltip
+                        'keymap row-map)
+            close-btn
+            (propertize "\n" 'face `(:background ,bg :extend t)))
+    (put-text-property start (point) 'egfx-browser-tab-buffer buf)))
+
+(defun egfx-browser--tabs-refresh-buffer ()
+  "Refresh the `*Browser Tabs*' vertical sidebar buffer if live."
+  (when (timerp egfx-browser--tabs-refresh-timer)
+    (cancel-timer egfx-browser--tabs-refresh-timer)
+    (setq egfx-browser--tabs-refresh-timer nil))
+  (when-let* ((buf (get-buffer egfx-browser--tabs-buffer-name)))
+    (when (buffer-live-p buf)
+      (let* ((tabs (egfx-browser--ordered-tabs))
+             (active (egfx-browser--active-browser-buffer))
+             (pal (egfx-browser--chrome-palette))
+             (sbg (plist-get pal :strip-bg))
+             (hbg (plist-get pal :tab-hover))
+             (fg  (plist-get pal :fg))
+             (fgm (plist-get pal :fg-muted))
+             (fgd (plist-get pal :fg-dim))
+             (sep (plist-get pal :sep))
+             (win (egfx-browser--sidebar-window))
+             (width (max 22 (if (window-live-p win)
+                                (window-body-width win)
+                              egfx-browser-sidebar-width))))
+        (with-current-buffer buf
+          (when (derived-mode-p 'egfx-browser-tabs-mode)
+            (let ((saved-tab (egfx-browser--tabs-buffer-at-point))
+                  (inhibit-read-only t))
+              (setq-local face-remapping-alist
+                          `((default (:background ,sbg :foreground ,fgm))
+                            (fringe (:background ,sbg))))
+              (erase-buffer)
+              ;; Top sidebar header: Tabs · N    +  ×
+              (let ((new-map (let ((m (make-sparse-keymap)))
+                               (define-key m [down-mouse-1] #'ignore)
+                               (define-key m [mouse-1]
+                                           (lambda (_e)
+                                             (interactive "e")
+                                             (let ((bw (egfx-browser--target-browser-window)))
+                                               (when (window-live-p bw) (select-window bw)))
+                                             (call-interactively #'egfx-browser-open)))
+                               m))
+                    (cls-map (let ((m (make-sparse-keymap)))
+                               (define-key m [down-mouse-1] #'ignore)
+                               (define-key m [mouse-1]
+                                           (lambda (_e)
+                                             (interactive "e")
+                                             (egfx-browser-sidebar-toggle)))
+                               m)))
+                (insert
+                 (propertize "  Tabs" 'face `(:background ,sbg :foreground ,fg :weight semibold
+                                                          :box (:line-width (0 . 6) :color ,sbg)))
+                 (propertize (format " · %d" (length tabs))
+                             'face `(:background ,sbg :foreground ,fgd
+                                                 :box (:line-width (0 . 6) :color ,sbg)))
+                 (propertize " " 'display '(space :align-to (- right 9))
+                             'face `(:background ,sbg :box (:line-width (0 . 6) :color ,sbg)))
+                 (propertize (egfx-browser--icon-str "+" 'plus fgm 20 18)
+                             'face `(:background ,sbg :foreground ,fgm :weight bold
+                                                 :box (:line-width (0 . 6) :color ,sbg))
+                             'mouse-face `(:background ,hbg :foreground ,fg :weight bold
+                                                       :box (:line-width (0 . 6) :color ,hbg))
+                             'help-echo "New browser tab (t)"
+                             'keymap new-map)
+                 (propertize " " 'face `(:background ,sbg :box (:line-width (0 . 6) :color ,sbg)))
+                 (propertize (egfx-browser--icon-str "×" 'close fgd 18 18)
+                             'face `(:background ,sbg :foreground ,fgd
+                                                 :box (:line-width (0 . 6) :color ,sbg))
+                             'mouse-face `(:background ,hbg :foreground ,fg
+                                                       :box (:line-width (0 . 6) :color ,hbg))
+                             'help-echo "Collapse sidebar (v / s-b)"
+                             'keymap cls-map)
+                 (propertize "\n" 'face `(:background ,sbg :extend t))))
+              (insert (propertize (concat " " (make-string (max 10 (- width 3)) ?─) "\n")
+                                  'face `(:background ,sbg :foreground ,sep :extend t)))
+              (let ((pinned (cl-remove-if-not
+                             (lambda (b) (buffer-local-value 'egfx-browser--pinned b))
+                             tabs))
+                    (regular (cl-remove-if
+                              (lambda (b) (buffer-local-value 'egfx-browser--pinned b))
+                              tabs)))
+                (when pinned
+                  (insert (propertize "  PINNED\n"
+                                      'face `(:background ,sbg :foreground ,fgd :weight semibold
+                                                          :box (:line-width (0 . 3) :color ,sbg)
+                                                          :extend t)))
+                  (dolist (b pinned)
+                    (egfx-browser--sidebar-render-row b (eq b active) width pal)))
+                (when (and pinned regular)
+                  (insert (propertize "\n  OPEN TABS\n"
+                                      'face `(:background ,sbg :foreground ,fgd :weight semibold
+                                                          :box (:line-width (0 . 3) :color ,sbg)
+                                                          :extend t))))
+                (dolist (b regular)
+                  (egfx-browser--sidebar-render-row b (eq b active) width pal))
+                (unless tabs
+                  (insert (propertize "  (No open tabs)\n"
+                                      'face `(:background ,sbg :foreground ,fgd :extend t)))))
+              ;; Footer actions: + New Tab & optional Undo Close
+              (insert (propertize "\n" 'face `(:background ,sbg :extend t)))
+              (let* ((open-new (lambda (&rest _)
+                                 (interactive)
+                                 (let ((bw (egfx-browser--target-browser-window)))
+                                   (when (window-live-p bw) (select-window bw)))
+                                 (call-interactively #'egfx-browser-open)))
+                     (new-row-map (let ((m (make-sparse-keymap)))
+                                    (define-key m [down-mouse-1] #'ignore)
+                                    (define-key m [mouse-1] open-new)
+                                    (define-key m (kbd "RET") open-new)
+                                    (define-key m (kbd "<return>") open-new)
+                                    m)))
+                (insert
+                 (propertize
+                  (concat "  " (egfx-browser--icon-str "+" 'plus fgm 18 18) " New Tab\n")
+                  'face `(:background ,sbg :foreground ,fgm
+                                      :box (:line-width (0 . 4) :color ,sbg) :extend t)
+                  'mouse-face `(:background ,hbg :foreground ,fg
+                                            :box (:line-width (0 . 4) :color ,hbg) :extend t)
+                  'help-echo "Open a new browser tab (t)"
+                  'keymap new-row-map)))
+              (when egfx-browser--closed-tabs
+                (let* ((undo-fn (lambda (&rest _)
+                                  (interactive)
+                                  (let ((bw (egfx-browser--target-browser-window)))
+                                    (when (window-live-p bw) (select-window bw)))
+                                  (egfx-browser-undo-close)))
+                       (undo-map (let ((m (make-sparse-keymap)))
+                                   (define-key m [down-mouse-1] #'ignore)
+                                   (define-key m [mouse-1] undo-fn)
+                                   (define-key m (kbd "RET") undo-fn)
+                                   (define-key m (kbd "<return>") undo-fn)
+                                   m)))
+                  (insert
+                   (propertize
+                    (format "  ↺ Undo Close (%d)\n" (length egfx-browser--closed-tabs))
+                    'face `(:background ,sbg :foreground ,fgd
+                                        :box (:line-width (0 . 4) :color ,sbg) :extend t)
+                    'mouse-face `(:background ,hbg :foreground ,fg
+                                              :box (:line-width (0 . 4) :color ,hbg) :extend t)
+                    'help-echo "Reopen recently closed tab (u)"
+                    'keymap undo-map))))
+              ;; Restore cursor onto saved tab or active tab
+              (let ((target (or saved-tab active)))
+                (goto-char (point-min))
+                (when target
+                  (while (and (not (eobp))
+                              (not (eq (egfx-browser--tabs-buffer-at-point) target)))
+                    (forward-line 1))
+                  (when (eobp)
+                    (goto-char (point-min))))))))))
+    (when (egfx-browser--popover-live-p)
+      (egfx-browser--popover-render))))
+
+(defun egfx-browser--tabs-schedule-refresh ()
+  "Coalesce `*Browser Tabs*' refreshes during rapid native event bursts."
+  (when (or (get-buffer egfx-browser--tabs-buffer-name)
+            (egfx-browser--popover-live-p))
+    (unless (timerp egfx-browser--tabs-refresh-timer)
+      (setq egfx-browser--tabs-refresh-timer
+            (run-with-timer
+             0.1 nil
+             (lambda ()
+               (setq egfx-browser--tabs-refresh-timer nil)
+               (egfx-browser--tabs-refresh-buffer)))))))
+
+(defun egfx-browser--tabs-quit-sidebar ()
+  "Close the `*Browser Tabs*' sidebar atomically without intermediate jumps."
+  (let ((bw (egfx-browser--target-browser-window))
+        (sw (egfx-browser--sidebar-window)))
+    (when (window-live-p sw)
+      (let ((window-configuration-change-hook nil)
+            (window-size-change-functions nil)
+            (window-buffer-change-functions nil)
+            (window-scroll-functions nil)
+            (buffer-list-update-hook nil))
+        (delete-window sw)
+        (when (window-live-p bw)
+          (select-window bw))
+        (egfx-browser--refresh-all-chrome))
+      (when (fboundp 'egfx-refresh)
+        (egfx-refresh))
+      (unless noninteractive
+        (redisplay t))
+      (run-hooks 'window-configuration-change-hook))))
+
+(defvar egfx-browser-mode-map)
+
+(defvar egfx-browser-tabs-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") #'egfx-browser-tab-switch-at-point)
+    (define-key map (kbd "<return>") #'egfx-browser-tab-switch-at-point)
+    (define-key map (kbd "SPC") #'egfx-browser-tab-switch-at-point)
+    (define-key map (kbd "j") #'next-line)
+    (define-key map (kbd "n") #'next-line)
+    (define-key map (kbd "<down>") #'next-line)
+    (define-key map (kbd "k") #'previous-line)
+    (define-key map (kbd "p") #'previous-line)
+    (define-key map (kbd "<up>") #'previous-line)
+    (define-key map (kbd "z") #'egfx-browser-tab-suspend-at-point)
+    (define-key map (kbd "x") #'egfx-browser-tab-pin-at-point)
+    (define-key map (kbd "m") #'egfx-browser-tab-mute-at-point)
+    (define-key map (kbd "d") #'egfx-browser-tab-close-at-point)
+    (let ((quit (lambda () (interactive) (egfx-browser--tabs-quit-sidebar))))
+      (define-key map (kbd "q") quit)
+      (define-key map (kbd "v") quit)
+      (define-key map (kbd "s-b") quit)
+      (define-key map (kbd "<escape>") quit))
+    map)
+  "Keymap active in `egfx-browser-tabs-mode' sidebar buffers.
+Inherits all browser shortcuts from `egfx-browser-mode-map'.")
+
+(defun egfx-browser--tabs-pre-command ()
+  "Forward inherited `egfx-browser-mode-map' commands to the main browser window.
+Makes `*Browser Tabs*' feel like one unified browser with the main WebView pane."
+  (when (and (derived-mode-p 'egfx-browser-tabs-mode)
+             (boundp 'egfx-browser-mode-map)
+             (keymapp egfx-browser-mode-map))
+    (let* ((keys (this-command-keys-vector))
+           (parent (keymap-parent egfx-browser-tabs-mode-map))
+           (own (unwind-protect
+                    (progn
+                      (set-keymap-parent egfx-browser-tabs-mode-map nil)
+                      (lookup-key egfx-browser-tabs-mode-map keys))
+                  (set-keymap-parent egfx-browser-tabs-mode-map parent))))
+      (when (and (or (null own) (integerp own))
+                 (let ((parent-cmd (lookup-key egfx-browser-mode-map keys)))
+                   (and parent-cmd (not (integerp parent-cmd))
+                        (eq parent-cmd this-command))))
+        (let ((bw (egfx-browser--target-browser-window)))
+          (when (and (window-live-p bw)
+                     (with-current-buffer (window-buffer bw)
+                       (derived-mode-p 'egfx-browser-mode)))
+            (select-window bw)))))))
+
+(define-derived-mode egfx-browser-tabs-mode special-mode "Browser-Tabs"
+  "Major mode for the Arc/Zen-style `*Browser Tabs*' vertical sidebar."
+  (setq-local mode-line-format nil)
+  (setq-local header-line-format nil)
+  (setq-local truncate-lines t)
+  (setq-local fringe-indicator-alist '((truncation nil nil)))
+  (setq-local cursor-type nil)
+  (setq-local cursor-in-non-selected-windows nil)
+  (setq-local hl-line-sticky-flag nil)
+  (hl-line-mode 1)
+  (when (boundp 'display-line-numbers)
+    (setq-local display-line-numbers nil))
+  (setq-local revert-buffer-function
+              (lambda (&rest _) (egfx-browser--tabs-refresh-buffer)))
+  (add-hook 'pre-command-hook #'egfx-browser--tabs-pre-command nil t))
+
+(defun egfx-browser--ensure-tabs-buffer ()
+  "Create and refresh the `*Browser Tabs*' buffer without displaying it."
+  (let ((buf (get-buffer-create egfx-browser--tabs-buffer-name)))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'egfx-browser-tabs-mode)
+        (egfx-browser-tabs-mode)))
+    (egfx-browser--tabs-refresh-buffer)
+    buf))
+
+(defun egfx-browser-sidebar-toggle (&optional focus)
+  "Toggle the Arc/Zen-style vertical `*Browser Tabs*' sidebar atomically.
+Suppresses intermediate 50/50 split hooks during `display-buffer-in-side-window'
+so the native WebView resizes in a single flicker-free step after Emacs paints.
+When FOCUS is non-nil, move focus into the sidebar for keyboard navigation."
+  (interactive)
+  (let ((sw (egfx-browser--sidebar-window)))
+    (if (window-live-p sw)
+        (progn
+          (egfx-browser--tabs-quit-sidebar)
+          nil)
+      (when (derived-mode-p 'egfx-browser-mode)
+        (setq egfx-browser--last-browser-window (selected-window)))
+      (let* ((buf (egfx-browser--ensure-tabs-buffer))
+             (bw (egfx-browser--target-browser-window))
+             (win nil))
+        (let ((window-configuration-change-hook nil)
+              (window-size-change-functions nil)
+              (window-buffer-change-functions nil)
+              (window-scroll-functions nil)
+              (buffer-list-update-hook nil))
+          (setq win (display-buffer-in-side-window
+                     buf
+                     `((side . ,egfx-browser-sidebar-side)
+                       (slot . -1)
+                       (window-width . ,egfx-browser-sidebar-width)
+                       (dedicated . t)
+                       (window-parameters . ((no-delete-other-windows . t))))))
+          (when (window-live-p win)
+            (set-window-fringes win 4 4)
+            (if focus
+                (select-window win)
+              (when (window-live-p bw)
+                (select-window bw))))
+          (egfx-browser--refresh-all-chrome))
+        ;; Paint the sidebar before shifting the native WebView onto its final rect.
+        (unless noninteractive
+          (redisplay t))
+        (when (fboundp 'egfx-refresh)
+          (egfx-refresh))
+        (run-hooks 'window-configuration-change-hook)
+        buf))))
+
+;; ---------------------------------------------------------------------------
+;; Mode 2: Floating Child-Frame Tab Popover (`egfx-browser-tabs-popover')
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--popover-live-p ()
+  "Return non-nil when the floating tab popover child frame is visible."
+  (and (framep egfx-browser--popover-frame)
+       (frame-live-p egfx-browser--popover-frame)
+       (frame-visible-p egfx-browser--popover-frame)))
+
+(defvar egfx-browser--popover-frame-state nil
+  "Cached `(ROWS BG SEP)' layout key for `egfx-browser--popover-frame'.
+Used to skip frame resize/reposition and `egfx-refresh' during selection moves
+and live fuzzy filtering so the card never flickers.")
+
+(defvar egfx-browser--popover-query ""
+  "Active fuzzy search query inside the floating tab popover.")
+
+(defvar egfx-browser--popover-search-active nil
+  "Non-nil while the floating tab popover is driven by live minibuffer search.")
+
+(defun egfx-browser--popover-token-score (token text)
+  "Return positive fuzzy match score for lowercase TOKEN in lowercase TEXT, or nil."
+  (let ((tlen (length token)))
+    (cond
+     ((= tlen 0) 0)
+     ((string-prefix-p token text) (+ 60 (* 2 tlen)))
+     ((let ((pos (string-search token text)))
+        (when pos
+          (let ((boundary (or (= pos 0)
+                              (memq (aref text (1- pos)) '(?\s ?/ ?- ?_ ?. ?:)))))
+            (+ (if boundary 45 30) (max 0 (- 15 (min 15 pos))))))))
+     (t
+      ;; Ordered character subsequence match (e.g., "emch" -> "emacs china")
+      (let ((ti 0) (si 0) (slen (length text))
+            (first-pos nil) (last-pos 0) (consec 0) (prev -2))
+        (while (and (< ti tlen) (< si slen))
+          (when (= (aref token ti) (aref text si))
+            (unless first-pos (setq first-pos si))
+            (when (= si (1+ prev)) (setq consec (1+ consec)))
+            (setq prev si last-pos si ti (1+ ti)))
+          (setq si (1+ si)))
+        (when (= ti tlen)
+          (let ((spread (max 0 (- (- last-pos first-pos) tlen))))
+            (max 1 (+ 12 (* 3 consec) (- (min 10 spread)))))))))))
+
+(defun egfx-browser--popover-fuzzy-score (query text)
+  "Return aggregate orderless fuzzy score for QUERY against TEXT, or nil."
+  (let* ((q (downcase (string-trim (or query ""))))
+         (hay (downcase (or text ""))))
+    (if (string-empty-p q)
+        1
+      (let ((tokens (split-string q "[ \t]+" t))
+            (total 0)
+            (ok t))
+        (while (and ok tokens)
+          (let ((sc (egfx-browser--popover-token-score (pop tokens) hay)))
+            (if sc
+                (setq total (+ total sc))
+              (setq ok nil))))
+        (when ok total)))))
+
+(defun egfx-browser--popover-filter-tabs (tabs query)
+  "Filter and rank TABS by fuzzy QUERY over title, host, and URL."
+  (let ((q (string-trim (or query ""))))
+    (if (string-empty-p q)
+        tabs
+      (let ((scored nil))
+        (dolist (tb tabs)
+          (let* ((st (egfx-browser--tabs-buffer-snapshot tb))
+                 (title (egfx-browser--tab-display-title st))
+                 (url (or (plist-get st :url) ""))
+                 (host (egfx-browser--short-host url))
+                 (sc-title (egfx-browser--popover-fuzzy-score q title))
+                 (sc-all (egfx-browser--popover-fuzzy-score
+                          q (concat title " " host " " url)))
+                 (sc (cond
+                      ((and sc-title sc-all) (max (+ sc-title 20) sc-all))
+                      (sc-title (+ sc-title 20))
+                      (t sc-all))))
+            (when sc
+              (push (cons sc tb) scored))))
+        (mapcar #'cdr (sort (nreverse scored)
+                            (lambda (a b) (> (car a) (car b)))))))))
+
+(defun egfx-browser--popover-visible-tabs ()
+  "Return visible popover tabs filtered by `egfx-browser--popover-query'."
+  (egfx-browser--popover-filter-tabs (egfx-browser--ordered-tabs)
+                                     egfx-browser--popover-query))
+
+(defun egfx-browser--popover-close ()
+  "Dismiss the floating tab popover child frame and clear `egfx' occlusion."
+  (let ((exit-fn egfx-browser--popover-exit-fn))
+    (setq egfx-browser--popover-exit-fn nil
+          egfx-browser--popover-frame-state nil
+          egfx-browser--popover-query ""
+          egfx-browser--popover-search-active nil)
+    (when (functionp exit-fn)
+      (funcall exit-fn)))
+  (when (and (framep egfx-browser--popover-frame)
+             (frame-live-p egfx-browser--popover-frame))
+    (let ((parent (frame-parameter egfx-browser--popover-frame 'parent-frame)))
+      (delete-frame egfx-browser--popover-frame)
+      (setq egfx-browser--popover-frame nil)
+      (when (and (framep parent) (frame-live-p parent))
+        (select-frame parent))))
+  (when (and (window-live-p egfx-browser--popover-source-window)
+             (eq (window-frame egfx-browser--popover-source-window) (selected-frame)))
+    (select-window egfx-browser--popover-source-window))
+  (setq egfx-browser--popover-source-window nil)
+  (when (fboundp 'egfx-refresh)
+    (run-at-time 0 nil #'egfx-refresh)))
+
+(defun egfx-browser--popover-switch (buf)
+  "Switch the source browser window to BUF and close the tab popover."
+  (if egfx-browser--popover-search-active
+      (throw 'egfx-browser--popover-action (cons 'switch buf))
+    (let ((sw egfx-browser--popover-source-window))
+      (egfx-browser--popover-close)
+      (when (buffer-live-p buf)
+        (when (window-live-p sw)
+          (select-window sw))
+        (egfx-browser--switch-browser-window-to buf)))))
+
+(defun egfx-browser--popover-center-frame ()
+  "Center `egfx-browser--popover-frame' over its source browser window."
+  (when (and (framep egfx-browser--popover-frame)
+             (frame-live-p egfx-browser--popover-frame))
+    (let* ((f egfx-browser--popover-frame)
+           (parent (frame-parent f))
+           (sw egfx-browser--popover-source-window))
+      (when (and (framep parent) (frame-live-p parent))
+        (let* ((edges (if (and (window-live-p sw) (eq (window-frame sw) parent))
+                          (window-pixel-edges sw)
+                        (list 0 0 (frame-pixel-width parent) (frame-pixel-height parent))))
+               (wl (nth 0 edges))
+               (wt (nth 1 edges))
+               (wr (nth 2 edges))
+               (wb (nth 3 edges))
+               (fw (frame-pixel-width f))
+               (fh (frame-pixel-height f))
+               (left (max 12 (min (- (frame-pixel-width parent) fw 12)
+                                  (+ wl (/ (- (- wr wl) fw) 2)))))
+               (top  (max 12 (min (- (frame-pixel-height parent) fh 12)
+                                  (+ wt (/ (- (- wb wt) fh) 2))))))
+          (set-frame-position f left top)
+          (when (fboundp 'egfx-refresh)
+            (egfx-refresh)))))))
+
+(defun egfx-browser--popover-render (&optional refit)
+  "Render the open tab list inside the floating popover buffer.
+When REFIT is non-nil (or when total tab count or theme colors changed), refit
+and re-center `egfx-browser--popover-frame'; selection moves and live fuzzy
+filtering update only buffer text in place with zero frame resizing or flicker."
+  (let* ((all-tabs (egfx-browser--ordered-tabs))
+         (total-n (length all-tabs))
+         (query (or egfx-browser--popover-query ""))
+         (filtering (not (string-empty-p (string-trim query))))
+         (tabs (egfx-browser--popover-filter-tabs all-tabs query))
+         (n (length tabs))
+         (max-rows 12)
+         (pal (egfx-browser--chrome-palette))
+         (bg (plist-get pal :toolbar-bg))
+         (pill-bg (plist-get pal :pill-bg))
+         (sel-bg (plist-get pal :hover-bg))
+         (hov-bg (plist-get pal :tab-hover))
+         (fg (plist-get pal :fg))
+         (fgm (plist-get pal :fg-muted))
+         (fgd (plist-get pal :fg-dim))
+         (acc (plist-get pal :accent))
+         (sep (plist-get pal :sep))
+         (err (plist-get pal :err))
+         (card-w 56)
+         (buf (get-buffer-create egfx-browser--popover-buffer-name))
+         (slot-rows (min max-rows (max 1 total-n)))
+         (state-key (list slot-rows bg sep))
+         (need-layout (or refit
+                          (not (equal state-key egfx-browser--popover-frame-state)))))
+    (setq egfx-browser--popover-index
+          (if (> n 0)
+              (max 0 (min egfx-browser--popover-index (1- n)))
+            0))
+    (let* ((win-start (if (<= n max-rows)
+                          0
+                        (max 0 (min (- n max-rows)
+                                    (- egfx-browser--popover-index (/ max-rows 2))))))
+           (visible (cl-subseq tabs win-start (min n (+ win-start max-rows)))))
+      (with-current-buffer buf
+        (let ((inhibit-read-only t))
+          (when need-layout
+            (setq-local mode-line-format nil)
+            (setq-local header-line-format nil)
+            (setq-local cursor-type nil)
+            (setq-local cursor-in-non-selected-windows nil)
+            (setq-local truncate-lines t)
+            (setq-local fringe-indicator-alist '((truncation nil nil)))
+            (when (boundp 'display-line-numbers)
+              (setq-local display-line-numbers nil))
+            (setq-local face-remapping-alist `((default (:background ,bg :foreground ,fg)))))
+          (erase-buffer)
+          ;; Header row
+          (let ((new-map (let ((m (make-sparse-keymap)))
+                           (define-key m [down-mouse-1] #'ignore)
+                           (define-key m [mouse-1]
+                                       (lambda (_e)
+                                         (interactive "e")
+                                         (if egfx-browser--popover-search-active
+                                             (throw 'egfx-browser--popover-action '(new-tab))
+                                           (let ((sw egfx-browser--popover-source-window))
+                                             (egfx-browser--popover-close)
+                                             (when (window-live-p sw) (select-window sw))
+                                             (call-interactively #'egfx-browser-open)))))
+                           m)))
+            (insert
+             (propertize (if filtering
+                             (format " Open Tabs (%d / %d)" n total-n)
+                           (format " Open Tabs (%d)" total-n))
+                         'face `(:background ,bg :foreground ,fg :weight semibold
+                                             :box (:line-width (0 . 4) :color ,bg)))
+             (propertize " " 'display '(space :align-to (- right 14))
+                         'face `(:background ,bg :box (:line-width (0 . 4) :color ,bg)))
+             (propertize (concat (egfx-browser--icon-str "+" 'plus acc 18 18) " New Tab")
+                         'face `(:background ,bg :foreground ,acc :weight semibold
+                                             :box (:line-width (0 . 4) :color ,bg))
+                         'mouse-face `(:background ,sel-bg :foreground ,fg :weight semibold
+                                                   :box (:line-width (0 . 4) :color ,sel-bg))
+                         'help-echo "Open new tab (C-t / t)"
+                         'keymap new-map)
+             (propertize "\n" 'face `(:background ,bg :extend t))))
+          ;; Inline fuzzy search bar
+          (let* ((smap (let ((m (make-sparse-keymap)))
+                         (define-key m [down-mouse-1] #'ignore)
+                         (define-key m [mouse-1]
+                                     (lambda (_e)
+                                       (interactive "e")
+                                       (unless egfx-browser--popover-search-active
+                                         (egfx-browser--popover-start-search-from-transient))))
+                         m))
+                 (sface `(:background ,pill-bg :foreground ,(if filtering fg fgd)
+                                      :box (:line-width (0 . 4) :color ,pill-bg)
+                                      :extend t))
+                 (prompt-icon (propertize " / "
+                                          'face `(:background ,pill-bg
+                                                              :foreground ,(if egfx-browser--popover-search-active acc fgd)
+                                                              :weight bold
+                                                              :box (:line-width (0 . 4) :color ,pill-bg))))
+                 (qtext (cond
+                         (filtering
+                          (concat (truncate-string-to-width query (- card-w 10) nil nil "…")
+                                  (if egfx-browser--popover-search-active "▎" "")))
+                         (egfx-browser--popover-search-active
+                          "Type to fuzzy search tabs (title, host, URL)...")
+                         (t
+                          "Press / to fuzzy search tabs..."))))
+            (insert (propertize (concat prompt-icon qtext)
+                                'face sface
+                                'keymap smap)
+                    (propertize "\n" 'face `(:background ,pill-bg :extend t))))
+          (insert (propertize (concat (make-string (- card-w 2) ?─) "\n")
+                              'face `(:background ,bg :foreground ,sep :extend t)))
+          ;; Filtered tab rows
+          (if (null visible)
+              (insert (propertize "  No matching tabs"
+                                  'face `(:background ,bg :foreground ,fgd
+                                                      :box (:line-width (0 . 4) :color ,bg)
+                                                      :extend t))
+                      (propertize "\n" 'face `(:background ,bg :extend t)))
+            (let ((idx win-start))
+              (dolist (tb visible)
+                (let* ((sel (= idx egfx-browser--popover-index))
+                       (st (egfx-browser--tabs-buffer-snapshot tb))
+                       (pinned (plist-get st :pinned))
+                       (raw-title (egfx-browser--tab-display-title st))
+                       (host (egfx-browser--short-host (plist-get st :url)))
+                       (rbg (if sel sel-bg bg))
+                       (rhov (if sel sel-bg hov-bg))
+                       (rfg (if sel fg fgm))
+                       (rface `(:background ,rbg :foreground ,rfg
+                                            :weight ,(if sel 'semibold 'normal)
+                                            :box (:line-width (0 . 4) :color ,rbg)
+                                            :extend t))
+                       (hface (unless sel
+                                `(:background ,rhov :foreground ,fg
+                                              :box (:line-width (0 . 4) :color ,rhov)
+                                              :extend t)))
+                       (icon-pair (egfx-browser--tab-status-icon st pal rbg 4))
+                       (icon-cols (car icon-pair))
+                       (icon-str (cdr icon-pair))
+                       (disp-num (1+ (- idx win-start)))
+                       (num-str (propertize
+                                 (if (<= disp-num 9) (format "%d " disp-num) "· ")
+                                 'face `(:background ,rbg :foreground ,(if sel acc fgd)
+                                                     :weight ,(if sel 'bold 'normal)
+                                                     :box (:line-width (0 . 4) :color ,rbg))))
+                       (bar (propertize (if sel "▎" " ")
+                                        'face `(:background ,rbg :foreground ,acc
+                                                            :box (:line-width (0 . 4) :color ,rbg))))
+                       (show-host (and (not (string-empty-p host))
+                                       (not (string= host raw-title))))
+                       (host-str (if show-host (truncate-string-to-width host 13 nil nil "…") ""))
+                       (title-budget (max 10 (- card-w 12 icon-cols
+                                                (if show-host (+ 2 (string-width host-str)) 0))))
+                       (short-title (truncate-string-to-width raw-title title-budget nil nil "…"))
+                       (host-tail (if show-host
+                                      (propertize
+                                       (concat "  " host-str)
+                                       'face `(:background ,rbg :foreground ,fgd
+                                                           :box (:line-width (0 . 4) :color ,rbg)))
+                                    ""))
+                       (rmap (let ((target tb)
+                                   (m (make-sparse-keymap)))
+                               (define-key m [down-mouse-1] #'ignore)
+                               (define-key m [mouse-1]
+                                           (lambda (_e)
+                                             (interactive "e")
+                                             (egfx-browser--popover-switch target)))
+                               (unless pinned
+                                 (define-key m [down-mouse-2] #'ignore)
+                                 (define-key m [mouse-2]
+                                             (lambda (_e)
+                                               (interactive "e")
+                                               (egfx-browser--close-buffer target)
+                                               (if (egfx-browser--ordered-tabs)
+                                                   (egfx-browser--popover-render)
+                                                 (if egfx-browser--popover-search-active
+                                                     (throw 'egfx-browser--popover-action nil)
+                                                   (egfx-browser--popover-close))))))
+                               m))
+                       (cmap (let ((target tb)
+                                   (m (make-sparse-keymap)))
+                               (define-key m [down-mouse-1] #'ignore)
+                               (define-key m [mouse-1]
+                                           (lambda (_e)
+                                             (interactive "e")
+                                             (egfx-browser--close-buffer target)
+                                             (if (egfx-browser--ordered-tabs)
+                                                 (egfx-browser--popover-render)
+                                               (if egfx-browser--popover-search-active
+                                                   (throw 'egfx-browser--popover-action nil)
+                                                 (egfx-browser--popover-close)))))
+                               m))
+                       (pad (propertize " "
+                                        'display `(space :align-to (- right ,(if pinned 1 5)))
+                                        'face rface))
+                       (cbtn (if pinned
+                                 ""
+                               (propertize
+                                (egfx-browser--icon-str "×" 'close fgd 18 18)
+                                'face `(:background ,rbg :foreground ,fgd
+                                                    :box (:line-width (0 . 4) :color ,rbg))
+                                'mouse-face `(:background ,rhov :foreground ,err :weight bold
+                                                          :box (:line-width (0 . 4) :color ,rhov))
+                                'help-echo "Close tab"
+                                'keymap cmap))))
+                  (insert (propertize (concat bar num-str icon-str short-title host-tail pad)
+                                      'face rface
+                                      'mouse-face hface
+                                      'help-echo (format "%s\n%s" raw-title (or (plist-get st :url) ""))
+                                      'keymap rmap)
+                          cbtn
+                          (propertize "\n" 'face `(:background ,rbg :extend t))))
+                (setq idx (1+ idx)))))
+          (insert (propertize (concat (make-string (- card-w 2) ?─) "\n")
+                              'face `(:background ,bg :foreground ,sep :extend t)))
+          (insert (propertize
+                   (if egfx-browser--popover-search-active
+                       " ↑↓ / C-n p move · RET open · M-1..9 · C-k close · ESC"
+                     " 1-9 / j k RET · / search · d close · x pin · t new · ESC")
+                   'face `(:background ,bg :foreground ,fgd
+                                       :box (:line-width (0 . 4) :color ,bg)
+                                       :extend t)))
+          (goto-char (point-min)))))
+    ;; Fit child-frame height and sync frame colors ONLY when layout or theme changed
+    (when (and need-layout
+               (framep egfx-browser--popover-frame)
+               (frame-live-p egfx-browser--popover-frame))
+      (let* ((f egfx-browser--popover-frame)
+             (pwin (frame-root-window f))
+             (cw (frame-char-width f))
+             (ch (frame-char-height f))
+             (px-w (+ (* card-w cw) 20))
+             (fallback-h (+ (* (+ slot-rows 3) (+ ch 8)) (* 2 ch) 12))
+             (sz (and (window-live-p pwin)
+                      (window-text-pixel-size pwin nil nil nil nil t)))
+             (content-h (if (and (consp sz) (> (cdr sz) 0))
+                            (+ (cdr sz) (max 8 (/ ch 2)))
+                          fallback-h))
+             (px-h (min (* 26 ch) content-h))
+             (cur-w (frame-pixel-width f))
+             (cur-h (frame-pixel-height f))
+             (first-fit (null egfx-browser--popover-frame-state)))
+        (setq egfx-browser--popover-frame-state state-key)
+        (set-frame-parameter f 'background-color bg)
+        (when (facep 'child-frame-border)
+          (set-face-background 'child-frame-border sep f))
+        (when (facep 'internal-border)
+          (set-face-background 'internal-border sep f))
+        (when (facep 'fringe)
+          (set-face-background 'fringe bg f))
+        (when (or first-fit (> (abs (- px-w cur-w)) 2) (> (abs (- px-h cur-h)) 2))
+          (set-frame-size f px-w px-h t)
+          (egfx-browser--popover-center-frame))))))
+
+(defun egfx-browser--popover-on-search-change (&rest _args)
+  "Update floating tab popover live when minibuffer fuzzy search input changes."
+  (when (and egfx-browser--popover-search-active
+             (minibufferp))
+    (let ((q (minibuffer-contents-no-properties)))
+      (unless (equal q egfx-browser--popover-query)
+        (setq egfx-browser--popover-query q
+              egfx-browser--popover-index 0)
+        (egfx-browser--popover-render nil)))))
+
+(defun egfx-browser--popover-run-search ()
+  "Drive the live floating tab popover with minibuffer fuzzy search + IME."
+  (let* ((sw egfx-browser--popover-source-window)
+         (smap (let ((m (make-sparse-keymap)))
+                 (set-keymap-parent m minibuffer-local-map)
+                 (let ((move (lambda (delta)
+                               (lambda ()
+                                 (interactive)
+                                 (let ((cnt (length (egfx-browser--popover-visible-tabs))))
+                                   (when (> cnt 0)
+                                     (setq egfx-browser--popover-index
+                                           (mod (+ egfx-browser--popover-index delta) cnt))
+                                     (egfx-browser--popover-render nil)))))))
+                   (define-key m (kbd "C-n") (funcall move 1))
+                   (define-key m (kbd "<down>") (funcall move 1))
+                   (define-key m (kbd "TAB") (funcall move 1))
+                   (define-key m (kbd "C-p") (funcall move -1))
+                   (define-key m (kbd "<up>") (funcall move -1))
+                   (define-key m (kbd "<backtab>") (funcall move -1))
+                   (define-key m (kbd "S-TAB") (funcall move -1)))
+                 (let ((choose (lambda ()
+                                 (interactive)
+                                 (let ((tb (nth egfx-browser--popover-index
+                                                (egfx-browser--popover-visible-tabs))))
+                                   (throw 'egfx-browser--popover-action
+                                          (and tb (cons 'switch tb)))))))
+                   (define-key m (kbd "RET") choose)
+                   (define-key m (kbd "<return>") choose))
+                 (dotimes (i 9)
+                   (let ((idx i))
+                     (define-key m (kbd (format "M-%d" (1+ idx)))
+                                 (lambda ()
+                                   (interactive)
+                                   (let ((tb (nth idx (egfx-browser--popover-visible-tabs))))
+                                     (throw 'egfx-browser--popover-action
+                                            (and tb (cons 'switch tb))))))))
+                 (define-key m (kbd "C-k")
+                             (lambda ()
+                               (interactive)
+                               (let ((tb (nth egfx-browser--popover-index
+                                              (egfx-browser--popover-visible-tabs))))
+                                 (when (buffer-live-p tb)
+                                   (egfx-browser--close-buffer tb))
+                                 (if (egfx-browser--ordered-tabs)
+                                     (egfx-browser--popover-render t)
+                                   (throw 'egfx-browser--popover-action nil)))))
+                 (define-key m (kbd "M-p")
+                             (lambda ()
+                               (interactive)
+                               (let ((tb (nth egfx-browser--popover-index
+                                              (egfx-browser--popover-visible-tabs))))
+                                 (when (buffer-live-p tb)
+                                   (egfx-browser--toggle-pin-buffer tb)
+                                   (egfx-browser--popover-render nil)))))
+                 (define-key m (kbd "M-m")
+                             (lambda ()
+                               (interactive)
+                               (let ((tb (nth egfx-browser--popover-index
+                                              (egfx-browser--popover-visible-tabs))))
+                                 (when (buffer-live-p tb)
+                                   (with-current-buffer tb (egfx-browser-toggle-mute))
+                                   (egfx-browser--popover-render nil)))))
+                 (define-key m (kbd "C-t")
+                             (lambda ()
+                               (interactive)
+                               (throw 'egfx-browser--popover-action '(new-tab))))
+                 (define-key m (kbd "<escape>")
+                             (lambda ()
+                               (interactive)
+                               (throw 'egfx-browser--popover-action nil)))
+                 m))
+         (action
+          (let ((egfx-browser--popover-search-active t))
+            (egfx-browser--popover-render nil)
+            (catch 'egfx-browser--popover-action
+              (unwind-protect
+                  (minibuffer-with-setup-hook
+                      (lambda ()
+                        (add-hook 'after-change-functions
+                                  #'egfx-browser--popover-on-search-change nil t))
+                    (read-from-minibuffer "Switch tab (fuzzy): "
+                                          egfx-browser--popover-query smap))
+                (egfx-browser--popover-close))))))
+    (egfx-browser--popover-close)
+    (pcase action
+      (`(switch . ,buf)
+       (when (buffer-live-p buf)
+         (when (window-live-p sw)
+           (select-window sw))
+         (egfx-browser--switch-browser-window-to buf)))
+      (`(new-tab)
+       (when (window-live-p sw)
+         (select-window sw))
+       (call-interactively #'egfx-browser-open)))))
+
+(defun egfx-browser--popover-start-search-from-transient ()
+  "Transition an open single-key popover cleanly into live fuzzy search."
+  (let ((exit-fn egfx-browser--popover-exit-fn))
+    (setq egfx-browser--popover-exit-fn nil)
+    (when (functionp exit-fn)
+      (funcall exit-fn)))
+  (when (egfx-browser--popover-live-p)
+    (egfx-browser--popover-run-search)))
+
+(defun egfx-browser-tabs-popover ()
+  "Toggle the centered floating `child-frame' tab switcher card.
+Supports live fuzzy search (`egfx-browser-popover-auto-search') or single-key
+navigation without resizing the underlying WebView or video viewport."
+  (interactive)
+  (if (egfx-browser--popover-live-p)
+      (progn
+        (egfx-browser--popover-close)
+        nil)
+    (let ((tabs (egfx-browser--ordered-tabs)))
+      (unless tabs
+        (user-error "No open egfx-browser tabs"))
+      (if (not (display-graphic-p))
+          (call-interactively #'egfx-browser-switch-tab)
+        (let* ((parent (selected-frame))
+               (sw (egfx-browser--target-browser-window))
+               (cur (egfx-browser--active-browser-buffer))
+               (pal (egfx-browser--chrome-palette))
+               (bg (plist-get pal :toolbar-bg))
+               (border (plist-get pal :sep))
+               (card-w 56)
+               (rows (min 24 (+ (min 12 (length tabs)) 6)))
+               (cw (frame-char-width parent))
+               (ch (frame-char-height parent))
+               (card-px-w (+ (* card-w cw) 24))
+               (card-px-h (+ (* (+ (min 12 (length tabs)) 3) (+ ch 8)) (* 2 ch) 12))
+               (edges (window-pixel-edges sw))
+               (win-left (nth 0 edges))
+               (win-top (nth 1 edges))
+               (win-right (nth 2 edges))
+               (win-bottom (nth 3 edges))
+               (left (max 12 (min (- (frame-pixel-width parent) card-px-w 12)
+                                  (+ win-left (/ (- (- win-right win-left) card-px-w) 2)))))
+               (top  (max 12 (min (- (frame-pixel-height parent) card-px-h 12)
+                                  (+ win-top (/ (- (- win-bottom win-top) card-px-h) 2)))))
+               (buf (get-buffer-create egfx-browser--popover-buffer-name))
+               (want-search (and egfx-browser-popover-auto-search
+                                 (called-interactively-p 'any)
+                                 (not noninteractive))))
+          (setq egfx-browser--popover-source-window sw
+                egfx-browser--popover-index (or (cl-position cur tabs) 0)
+                egfx-browser--popover-query ""
+                egfx-browser--popover-search-active want-search
+                egfx-browser--popover-frame-state nil)
+          (egfx-browser--popover-render t)
+          (let ((default-frame-alist nil)
+                (window-system-default-frame-alist nil)
+                (after-make-frame-functions nil))
+            (setq egfx-browser--popover-frame
+                  (make-frame
+                   `((parent-frame . ,parent)
+                     (left . ,left)
+                     (top . ,top)
+                     (width . ,card-w)
+                     (height . ,rows)
+                     (minibuffer . nil)
+                     (undecorated . t)
+                     (no-accept-focus . t)
+                     (no-focus-on-map . t)
+                     (internal-border-width . 1)
+                     (child-frame-border-width . 1)
+                     (vertical-scroll-bars . nil)
+                     (horizontal-scroll-bars . nil)
+                     (left-fringe . 10)
+                     (right-fringe . 10)
+                     (menu-bar-lines . 0)
+                     (tool-bar-lines . 0)
+                     (tab-bar-lines . 0)
+                     (unsplittable . t)
+                     (cursor-type . nil)
+                     (desktop-dont-save . t)
+                     (background-color . ,bg)
+                     (z-group . above)
+                     (visibility . nil)))))
+          (when (facep 'child-frame-border)
+            (set-face-background 'child-frame-border border egfx-browser--popover-frame))
+          (when (facep 'internal-border)
+            (set-face-background 'internal-border border egfx-browser--popover-frame))
+          (when (facep 'fringe)
+            (set-face-background 'fringe bg egfx-browser--popover-frame))
+          (let ((pwin (frame-root-window egfx-browser--popover-frame)))
+            (set-window-buffer pwin buf)
+            (set-window-dedicated-p pwin t))
+          (egfx-browser--popover-render t)
+          (make-frame-visible egfx-browser--popover-frame)
+          (select-frame parent)
+          (when (window-live-p sw)
+            (select-window sw))
+          (egfx-browser--popover-center-frame)
+          (if want-search
+              (progn
+                (redisplay t)
+                (egfx-browser--popover-render t)
+                (egfx-browser--popover-run-search))
+            (run-at-time 0 nil (lambda ()
+                                 (when (egfx-browser--popover-live-p)
+                                   (egfx-browser--popover-render t))))
+            (let ((kmap (make-sparse-keymap)))
+              (let ((move (lambda (delta)
+                            (lambda ()
+                              (interactive)
+                              (let ((cnt (length (egfx-browser--popover-visible-tabs))))
+                                (when (> cnt 0)
+                                  (setq egfx-browser--popover-index
+                                        (mod (+ egfx-browser--popover-index delta) cnt))
+                                  (egfx-browser--popover-render nil)))))))
+                (define-key kmap (kbd "j") (funcall move 1))
+                (define-key kmap (kbd "n") (funcall move 1))
+                (define-key kmap (kbd "<down>") (funcall move 1))
+                (define-key kmap (kbd "k") (funcall move -1))
+                (define-key kmap (kbd "p") (funcall move -1))
+                (define-key kmap (kbd "<up>") (funcall move -1)))
+              (let ((choose (lambda ()
+                              (interactive)
+                              (let ((tb (nth egfx-browser--popover-index
+                                             (egfx-browser--popover-visible-tabs))))
+                                (egfx-browser--popover-switch tb)))))
+                (define-key kmap (kbd "RET") choose)
+                (define-key kmap (kbd "SPC") choose))
+              (dotimes (i 9)
+                (let ((idx i))
+                  (define-key kmap (kbd (number-to-string (1+ idx)))
+                              (lambda ()
+                                (interactive)
+                                (let ((tb (nth idx (egfx-browser--popover-visible-tabs))))
+                                  (if tb
+                                      (egfx-browser--popover-switch tb)
+                                    (egfx-browser--popover-close)))))))
+              (dolist (skey '("/" "s" "C-s"))
+                (define-key kmap (kbd skey)
+                            (lambda ()
+                              (interactive)
+                              (egfx-browser--popover-start-search-from-transient))))
+              (define-key kmap (kbd "d")
+                          (lambda ()
+                            (interactive)
+                            (let ((tb (nth egfx-browser--popover-index
+                                           (egfx-browser--popover-visible-tabs))))
+                              (when (buffer-live-p tb)
+                                (egfx-browser--close-buffer tb))
+                              (if (egfx-browser--ordered-tabs)
+                                  (egfx-browser--popover-render t)
+                                (egfx-browser--popover-close)))))
+              (define-key kmap (kbd "x")
+                          (lambda ()
+                            (interactive)
+                            (let ((tb (nth egfx-browser--popover-index
+                                           (egfx-browser--popover-visible-tabs))))
+                              (when (buffer-live-p tb)
+                                (egfx-browser--toggle-pin-buffer tb)
+                                (egfx-browser--popover-render nil)))))
+              (define-key kmap (kbd "m")
+                          (lambda ()
+                            (interactive)
+                            (let ((tb (nth egfx-browser--popover-index
+                                           (egfx-browser--popover-visible-tabs))))
+                              (when (buffer-live-p tb)
+                                (with-current-buffer tb (egfx-browser-toggle-mute))
+                                (egfx-browser--popover-render nil)))))
+              (define-key kmap (kbd "t")
+                          (lambda ()
+                            (interactive)
+                            (let ((sw0 egfx-browser--popover-source-window))
+                              (egfx-browser--popover-close)
+                              (when (window-live-p sw0) (select-window sw0))
+                              (call-interactively #'egfx-browser-open))))
+              (dolist (qkey '("q" "<escape>" "C-g" "v" "s-b"))
+                (define-key kmap (kbd qkey)
+                            (lambda ()
+                              (interactive)
+                              (egfx-browser--popover-close))))
+              (setq egfx-browser--popover-exit-fn
+                    (set-transient-map
+                     kmap
+                     (lambda ()
+                       (and (egfx-browser--popover-live-p)
+                            (or (eq (lookup-key kmap (this-command-keys-vector)) this-command)
+                                (let ((ev last-input-event))
+                                  (and (listp ev)
+                                       (let* ((pos (event-start ev))
+                                              (w (and (consp pos) (posn-window pos))))
+                                         (and (window-live-p w)
+                                              (eq (window-frame w) egfx-browser--popover-frame))))))))
+                     #'egfx-browser--popover-close)))
+            (ignore ch)
+            egfx-browser--popover-frame))))))
+
+;; ---------------------------------------------------------------------------
+;; Closed-Tab History, Idle Auto-Suspend & Lightweight Buffer Snapshots
+;; ---------------------------------------------------------------------------
 
 (defun egfx-browser--tabs-record-closed (entry)
   "Push closed tab snapshot ENTRY onto `egfx-browser--closed-tabs'."
@@ -78,6 +1803,25 @@
         (cancel-timer egfx-browser--auto-suspend-timer)
         (setq egfx-browser--auto-suspend-timer nil)))))
 
+(defun egfx-browser--tabs-buffer-snapshot (buf)
+  "Read lightweight tab overview state directly from browser buffer BUF.
+Avoids FFI capability queries and SQLite lookups."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (list :live (and (egfx-browser--canvas-of buf) t)
+            :suspended (and egfx-browser--suspended t)
+            :pending-load (and egfx-browser--pending-load t)
+            :web-focused (and egfx-browser--web-focused t)
+            :private (and egfx-browser--private t)
+            :profile egfx-browser--profile-name
+            :pinned (and egfx-browser--pinned t)
+            :muted (and egfx-browser--muted t)
+            :playing-audio (and egfx-browser--playing-audio t)
+            :loading (and egfx-browser--loading t)
+            :last-active egfx-browser--last-active
+            :title (or egfx-browser--title "")
+            :url (or egfx-browser--url "")))))
+
 (defun egfx-browser--tabs-auto-suspend-tick ()
   "Suspend hidden non-pinned browser buffers idle beyond threshold."
   (when (and (numberp egfx-browser-auto-suspend-minutes)
@@ -87,7 +1831,7 @@
       (dolist (buf (egfx-browser--all-buffers))
         (when (and (buffer-live-p buf)
                    (not (get-buffer-window buf t)))
-          (let ((st (ignore-errors (egfx-browser-state buf))))
+          (let ((st (egfx-browser--tabs-buffer-snapshot buf)))
             (when (and st
                        (plist-get st :live)
                        (not (plist-get st :pinned))
@@ -96,88 +1840,50 @@
               (egfx-browser--suspend-buffer buf))))))))
 
 ;; ---------------------------------------------------------------------------
-;; Tab Overview Buffer (`*Browser Tabs*')
-;; ---------------------------------------------------------------------------
-
-(defun egfx-browser--tabs-status-label (st)
-  "Build compact status badges for browser buffer state plist ST."
-  (let ((parts nil))
-    (push (cond
-           ((plist-get st :suspended) (propertize "SUSP" 'face 'shadow))
-           ((plist-get st :pending-load) (propertize "BG" 'face 'shadow))
-           ((plist-get st :web-focused) (propertize "WEB" 'face 'success))
-           (t "EMACS"))
-          parts)
-    (when (plist-get st :private)
-      (push (propertize "PRIV" 'face 'font-lock-constant-face) parts))
-    (let ((prof (plist-get st :profile)))
-      (when (and (stringp prof) (not (string-empty-p prof)) (not (string= prof "default")))
-        (push (propertize (concat "[" prof "]") 'face 'shadow) parts)))
-    (when (plist-get st :pinned)
-      (push (propertize "PIN" 'face 'warning) parts))
-    (when (plist-get st :muted)
-      (push (propertize "✕♪" 'face 'shadow) parts))
-    (when (and (not (plist-get st :muted)) (plist-get st :playing-audio))
-      (push (propertize "♪" 'face 'success) parts))
-    (when (plist-get st :loading)
-      (push (propertize "…" 'face 'warning) parts))
-    (mapconcat #'identity (nreverse parts) " ")))
-
-(defun egfx-browser--tabs-refresh-buffer ()
-  "Refresh `*Browser Tabs*' if it is currently live."
-  (when-let* ((buf (get-buffer egfx-browser--tabs-buffer-name)))
-    (when (buffer-live-p buf)
-      (with-current-buffer buf
-        (when (derived-mode-p 'egfx-browser-tabs-mode)
-          (let* ((saved-id (tabulated-list-get-id))
-                 (bufs (if (fboundp 'egfx-browser--all-buffers)
-                           (egfx-browser--all-buffers)
-                         nil)))
-            (setq tabulated-list-entries
-                  (mapcar
-                   (lambda (b)
-                     (let* ((st (ignore-errors (egfx-browser-state b)))
-                            (ttl (or (plist-get st :title) ""))
-                            (url (or (plist-get st :url) "")))
-                       (list b (vector (egfx-browser--tabs-status-label st)
-                                       (if (string-empty-p ttl) (buffer-name b) ttl)
-                                       url))))
-                   bufs))
-            (tabulated-list-print t)
-            (when saved-id
-              (goto-char (point-min))
-              (while (and (not (eobp))
-                          (not (eq (tabulated-list-get-id) saved-id)))
-                (forward-line 1)))))))))
-
-(defvar egfx-browser-tabs-mode-map
-  (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "RET") #'egfx-browser-tab-switch-at-point)
-    (define-key map (kbd "o") #'egfx-browser-tab-switch-at-point)
-    (define-key map (kbd "j") #'next-line)
-    (define-key map (kbd "k") #'previous-line)
-    (define-key map (kbd "z") #'egfx-browser-tab-suspend-at-point)
-    (define-key map (kbd "x") #'egfx-browser-tab-pin-at-point)
-    (define-key map (kbd "m") #'egfx-browser-tab-mute-at-point)
-    (define-key map (kbd "d") #'egfx-browser-tab-close-at-point)
-    (define-key map (kbd "u") #'egfx-browser-undo-close)
-    (define-key map (kbd "S") #'egfx-browser-session-save)
-    (define-key map (kbd "R") #'egfx-browser-session-restore)
-    map)
-  "Keymap active in `egfx-browser-tabs-mode' buffers.")
-
-(define-derived-mode egfx-browser-tabs-mode tabulated-list-mode "Browser-Tabs"
-  "Major mode for inspecting, switching, pinning, and suspending browser tabs."
-  (setq tabulated-list-format [("State" 18 t)
-                               ("Title" 36 t)
-                               ("URL" 0 t)])
-  (setq tabulated-list-padding 2)
-  (add-hook 'tabulated-list-revert-hook #'egfx-browser--tabs-refresh-buffer nil t)
-  (tabulated-list-init-header))
-
-;; ---------------------------------------------------------------------------
 ;; Public Tab & Session Commands
 ;; ---------------------------------------------------------------------------
+
+(defconst egfx-browser--tab-style-descriptions
+  '(("sidebar" . "Arc/Zen collapsible vertical sidebar (v / s-b)")
+    ("popover" . "Centered floating child-frame tab card (v)")
+    ("compact" . "Safari compact single-bar inline tabs")
+    ("none"    . "Minimal single-row address bar only"))
+  "Ordered alist of tab UI style names and descriptions for completion.")
+
+(defun egfx-browser-tab-style-set (style)
+  "Switch `egfx-browser-tab-style' live to STYLE across all open tabs.
+STYLE is one of `sidebar', `popover', `compact', or `none'."
+  (interactive
+   (let* ((cur (symbol-name egfx-browser-tab-style))
+          (cands (mapcar #'car egfx-browser--tab-style-descriptions))
+          (table
+           (lambda (str pred action)
+             (if (eq action 'metadata)
+                 `(metadata
+                   (display-sort-function . identity)
+                   (cycle-sort-function . identity)
+                   (annotation-function
+                    . ,(lambda (cand)
+                         (let ((desc (cdr (assoc cand egfx-browser--tab-style-descriptions))))
+                           (format "  %s%s"
+                                   (or desc "")
+                                   (if (string= cand cur) " [current]" ""))))))
+               (complete-with-action action cands str pred)))))
+     (list (intern
+            (completing-read
+             (format "Browser tab style (current: %s): " cur)
+             table nil t nil nil cur)))))
+  (unless (memq style '(sidebar popover compact none))
+    (user-error "Unknown tab style: %S (expected sidebar, popover, compact, or none)" style))
+  (setq egfx-browser-tab-style style)
+  (when (egfx-browser--popover-live-p)
+    (egfx-browser--popover-close))
+  (when (and (not (eq style 'sidebar)) (egfx-browser--sidebar-open-p))
+    (egfx-browser--tabs-quit-sidebar))
+  (egfx-browser--refresh-all-chrome)
+  (when (called-interactively-p 'any)
+    (message "Browser tab style set to %s" style))
+  style)
 
 (defun egfx-browser-undo-close ()
   "Reopen the most recently closed `egfx-browser' tab and return its buffer."
@@ -230,26 +1936,74 @@ automatically when next displayed or reloaded."
       ok)))
 
 (defun egfx-browser-tabs ()
-  "Display the interactive `*Browser Tabs*' overview manager buffer."
+  "Open or toggle the browser tabs UI according to `egfx-browser-tab-style'.
+In `popover' or `compact' mode when called interactively on a GUI frame,
+toggles the floating `child-frame' tab popover.  Otherwise opens or focuses
+the vertical `*Browser Tabs*' sidebar and returns its buffer."
   (interactive)
-  (let ((buf (get-buffer-create egfx-browser--tabs-buffer-name)))
-    (with-current-buffer buf
-      (unless (derived-mode-p 'egfx-browser-tabs-mode)
-        (egfx-browser-tabs-mode))
-      (egfx-browser--tabs-refresh-buffer))
-    (pop-to-buffer buf)
-    buf))
+  (if (and (called-interactively-p 'any)
+           (display-graphic-p)
+           (memq egfx-browser-tab-style '(popover compact)))
+      (call-interactively #'egfx-browser-tabs-popover)
+    (if (and (called-interactively-p 'any) (egfx-browser--sidebar-open-p))
+        (egfx-browser--tabs-quit-sidebar)
+      (egfx-browser-sidebar-toggle t))))
+
+(defun egfx-browser-tab-next ()
+  "Switch to the next open `egfx-browser' tab in visual tab order."
+  (interactive)
+  (let* ((tabs (egfx-browser--ordered-tabs))
+         (n (length tabs)))
+    (cond
+     ((<= n 1)
+      (when (called-interactively-p 'any)
+        (message "Only one browser tab open"))
+      (car tabs))
+     (t
+      (let* ((cur (egfx-browser--active-browser-buffer))
+             (idx (or (cl-position cur tabs) -1))
+             (target (nth (mod (1+ idx) n) tabs)))
+        (egfx-browser--switch-browser-window-to target))))))
+
+(defun egfx-browser-tab-previous ()
+  "Switch to the previous open `egfx-browser' tab in visual tab order."
+  (interactive)
+  (let* ((tabs (egfx-browser--ordered-tabs))
+         (n (length tabs)))
+    (cond
+     ((<= n 1)
+      (when (called-interactively-p 'any)
+        (message "Only one browser tab open"))
+      (car tabs))
+     (t
+      (let* ((cur (egfx-browser--active-browser-buffer))
+             (idx (or (cl-position cur tabs) 0))
+             (target (nth (mod (1- idx) n) tabs)))
+        (egfx-browser--switch-browser-window-to target))))))
+
+(defun egfx-browser-tab-select (index)
+  "Switch to open `egfx-browser' tab at 1-based INDEX (9 jumps to last tab)."
+  (interactive "nSwitch to tab number (1-9): ")
+  (let* ((tabs (egfx-browser--ordered-tabs))
+         (n (length tabs)))
+    (unless (> n 0)
+      (user-error "No open egfx-browser tabs"))
+    (let* ((pos (if (and (= index 9) (> n 9))
+                    (1- n)
+                  (1- (max 1 (min index n)))))
+           (target (nth pos tabs)))
+      (egfx-browser--switch-browser-window-to target))))
 
 (defun egfx-browser-switch-tab ()
   "Switch to an open `egfx-browser' buffer via `completing-read'."
   (interactive)
-  (let ((bufs (egfx-browser--all-buffers)))
+  (let ((bufs (egfx-browser--ordered-tabs)))
     (unless bufs
       (user-error "No open egfx-browser buffers"))
     (let ((table (make-hash-table :test #'equal))
           (cands nil))
       (dolist (b bufs)
-        (let* ((st (ignore-errors (egfx-browser-state b)))
+        (let* ((st (egfx-browser--tabs-buffer-snapshot b))
                (ttl (or (plist-get st :title) ""))
                (url (or (plist-get st :url) ""))
                (label (format "%s  %s" (if (string-empty-p ttl) (buffer-name b) ttl) url)))
@@ -257,22 +2011,20 @@ automatically when next displayed or reloaded."
           (push label cands)))
       (let* ((pick (completing-read "Switch browser tab: " (nreverse cands) nil t))
              (target (gethash pick table)))
-        (when (buffer-live-p target)
-          (switch-to-buffer target)
-          target)))))
+        (egfx-browser--switch-browser-window-to target)))))
 
 (defun egfx-browser-tab-switch-at-point ()
   "Switch to the browser buffer on the current line in `*Browser Tabs*'."
   (interactive)
-  (let ((buf (tabulated-list-get-id)))
+  (let ((buf (egfx-browser--tabs-buffer-at-point)))
     (unless (and (bufferp buf) (buffer-live-p buf))
       (user-error "No live browser tab on this line"))
-    (pop-to-buffer buf)))
+    (egfx-browser--switch-browser-window-to buf)))
 
 (defun egfx-browser-tab-suspend-at-point ()
   "Suspend the browser tab on the current line in `*Browser Tabs*'."
   (interactive)
-  (let ((buf (tabulated-list-get-id)))
+  (let ((buf (egfx-browser--tabs-buffer-at-point)))
     (unless (and (bufferp buf) (buffer-live-p buf))
       (user-error "No live browser tab on this line"))
     (egfx-browser-suspend buf)))
@@ -280,7 +2032,7 @@ automatically when next displayed or reloaded."
 (defun egfx-browser-tab-pin-at-point ()
   "Toggle pinned state for the browser tab on the current line."
   (interactive)
-  (let ((buf (tabulated-list-get-id)))
+  (let ((buf (egfx-browser--tabs-buffer-at-point)))
     (unless (and (bufferp buf) (buffer-live-p buf))
       (user-error "No live browser tab on this line"))
     (egfx-browser--toggle-pin-buffer buf)
@@ -289,7 +2041,7 @@ automatically when next displayed or reloaded."
 (defun egfx-browser-tab-mute-at-point ()
   "Toggle audio mute for the browser tab on the current line."
   (interactive)
-  (let ((buf (tabulated-list-get-id)))
+  (let ((buf (egfx-browser--tabs-buffer-at-point)))
     (unless (and (bufferp buf) (buffer-live-p buf))
       (user-error "No live browser tab on this line"))
     (with-current-buffer buf
@@ -299,10 +2051,10 @@ automatically when next displayed or reloaded."
 (defun egfx-browser-tab-close-at-point ()
   "Close the browser tab on the current line in `*Browser Tabs*'."
   (interactive)
-  (let ((buf (tabulated-list-get-id)))
+  (let ((buf (egfx-browser--tabs-buffer-at-point)))
     (unless (and (bufferp buf) (buffer-live-p buf))
       (user-error "No live browser tab on this line"))
-    (kill-buffer buf)
+    (egfx-browser--close-buffer buf)
     (egfx-browser--tabs-refresh-buffer)))
 
 (defun egfx-browser-session-save (&optional name)
@@ -315,7 +2067,7 @@ Return the number of saved tabs."
   (let* ((sname (if (and (stringp name) (not (string-empty-p (string-trim name))))
                     (string-trim name)
                   "default"))
-         (cur (current-buffer))
+         (cur (egfx-browser--active-browser-buffer))
          (bufs (egfx-browser--all-buffers))
          (entries nil))
     (dolist (b bufs)

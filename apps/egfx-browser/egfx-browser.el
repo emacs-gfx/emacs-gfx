@@ -83,6 +83,15 @@
 ;; Variable: egfx-browser-active-profile
 ;; Name of the currently active `egfx-browser' profile.
 ;;
+;; Variable: egfx-browser-cookie-import-browser
+;; Default desktop browser (`auto', `chrome', `arc', `edge', `brave', etc.) for cookie import.
+;;
+;; Variable: egfx-browser-cookie-import-profile
+;; Default source profile name (e.g. "Default") when importing desktop browser cookies.
+;;
+;; Variable: egfx-browser-cookie-sync-domains
+;; List of root domains synced together by `egfx-browser-sync-domain-cookies'.
+;;
 ;; Variable: egfx-browser-adblock-enabled
 ;; When non-nil, enable native content blocking for ads and trackers.
 ;;
@@ -118,6 +127,21 @@
 ;;
 ;; Variable: egfx-browser-find-case-sensitive
 ;; When non-nil, in-page find defaults to case-sensitive matching.
+;;
+;; Variable: egfx-browser-tab-style
+;; Single-row tab presentation style (`sidebar', `popover', `compact', or `none').
+;;
+;; Variable: egfx-browser-sidebar-width
+;; Column width of the collapsible `*Browser Tabs*' vertical sidebar.
+;;
+;; Variable: egfx-browser-sidebar-side
+;; Window side (`left' or `right') used by the collapsible vertical tab sidebar.
+;;
+;; Variable: egfx-browser-tab-max-width
+;; Maximum display column width for inactive tab pills in `compact' style.
+;;
+;; Variable: egfx-browser-popover-auto-search
+;; When non-nil, opening the floating tab popover starts live fuzzy search.
 ;;
 ;; Variable: egfx-browser-closed-tabs-max
 ;; Maximum number of recently closed tabs kept for `egfx-browser-undo-close'.
@@ -168,7 +192,43 @@
 ;; Dark mode policy (`auto', `always', or `never') for web pages.
 ;;
 ;; Variable: egfx-browser-dark-mode-stylesheet
-;; When non-nil, apply adaptive dark stylesheet to light-only web pages.
+;; When non-nil, apply adaptive dark engine to light-only web pages.
+;;
+;; Variable: egfx-browser-dark-mode-engine
+;; Dark mode engine (`darkreader', `native', or `force-darkreader').
+;;
+;; Variable: egfx-browser-dark-mode-brightness
+;; Brightness level (50–150) for the bundled Dark Reader engine.
+;;
+;; Variable: egfx-browser-dark-mode-contrast
+;; Contrast level (50–150) for the bundled Dark Reader engine.
+;;
+;; Variable: egfx-browser-dark-mode-sepia
+;; Warm eye-comfort sepia tint (0–100) for the bundled Dark Reader engine.
+;;
+;; Variable: egfx-browser-font-override
+;; Custom CJK/Latin web font policy (`manual', `always', or `never').
+;;
+;; Variable: egfx-browser-font-latin
+;; Primary Latin font family for custom web page body typography.
+;;
+;; Variable: egfx-browser-font-cjk
+;; Primary CJK font family for custom web page body typography.
+;;
+;; Variable: egfx-browser-font-mono-latin
+;; Primary Latin monospace font family for web code blocks.
+;;
+;; Variable: egfx-browser-font-mono-cjk
+;; Primary CJK monospace font family for web code blocks.
+;;
+;; Variable: egfx-browser-font-scale
+;; Optional root font-size scale multiplier for custom web typography.
+;;
+;; Variable: egfx-browser-font-line-height
+;; Optional paragraph line-height override for custom web typography.
+;;
+;; Variable: egfx-browser-font-presets
+;; Named typography presets for `egfx-browser-font-set'.
 ;;
 ;; Variable: egfx-browser-console-max-entries
 ;; Maximum number of console log entries retained per `egfx-browser' buffer.
@@ -240,6 +300,10 @@
 ;; Function: egfx-browser-privacy-menu ()
 ;; Open the `transient' sub-menu for privacy, adblock, profiles, and network.
 ;;;###autoload (autoload 'egfx-browser-privacy-menu "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tools-menu ()
+;; Open the `transient' sub-menu for export, DevTools, UserScripts, and Emacs tools.
+;;;###autoload (autoload 'egfx-browser-tools-menu "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-mode ()
 ;; Major mode for native cross-platform WebView browser buffers.
@@ -514,12 +578,36 @@
 ;;;###autoload (autoload 'egfx-browser-suspend "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-tabs ()
-;; Display the interactive `*Browser Tabs*' overview manager buffer.
+;; Open or toggle the configured browser tabs UI (`sidebar' or `popover').
 ;;;###autoload (autoload 'egfx-browser-tabs "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-sidebar-toggle (&optional focus)
+;; Toggle the Arc/Zen-style collapsible vertical `*Browser Tabs*' sidebar.
+;;;###autoload (autoload 'egfx-browser-sidebar-toggle "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tabs-popover ()
+;; Toggle the floating `child-frame' tab switcher card without resizing the page.
+;;;###autoload (autoload 'egfx-browser-tabs-popover "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tab-style-set (style)
+;; Switch `egfx-browser-tab-style' live across all open tabs (`sidebar', `popover', `compact', or `none').
+;;;###autoload (autoload 'egfx-browser-tab-style-set "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-switch-tab ()
 ;; Switch to an open `egfx-browser' buffer via `completing-read'.
 ;;;###autoload (autoload 'egfx-browser-switch-tab "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tab-next ()
+;; Switch to the next open `egfx-browser' tab in tab-bar order.
+;;;###autoload (autoload 'egfx-browser-tab-next "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tab-previous ()
+;; Switch to the previous open `egfx-browser' tab in tab-bar order.
+;;;###autoload (autoload 'egfx-browser-tab-previous "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tab-select (index)
+;; Switch to the open `egfx-browser' tab at 1-based INDEX (9 jumps to last).
+;;;###autoload (autoload 'egfx-browser-tab-select "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-tab-switch-at-point ()
 ;; Switch to the browser buffer on the current line in `*Browser Tabs*'.
@@ -633,6 +721,26 @@
 ;; Inspect accessible cookies and Web Storage counts for the current page.
 ;;;###autoload (autoload 'egfx-browser-site-cookies "egfx-browser" nil t)
 ;;
+;; Function: egfx-browser-import-site-cookies (&optional browser profile domain)
+;; Import login cookies for the current site from a desktop browser and reload.
+;;;###autoload (autoload 'egfx-browser-import-site-cookies "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-import-browser-cookies (browser profile scope &optional domains)
+;; Import cookies from desktop BROWSER and PROFILE into active `egfx-browser' profile.
+;;;###autoload (autoload 'egfx-browser-import-browser-cookies "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-sync-domain-cookies (&optional browser profile)
+;; Sync all domains configured in `egfx-browser-cookie-sync-domains'.
+;;;###autoload (autoload 'egfx-browser-sync-domain-cookies "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-import-cookies-file (file &optional domain-filter)
+;; Import cookies (`cookies.txt', JSON, or Playwright `storageState.json') from FILE.
+;;;###autoload (autoload 'egfx-browser-import-cookies-file "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-import-browser-bookmarks (&optional browser profile)
+;; Import bookmarks from a desktop Chromium browser into the active profile.
+;;;###autoload (autoload 'egfx-browser-import-browser-bookmarks "egfx-browser" nil t)
+;;
 ;; Function: egfx-browser-set-user-agent (user-agent &optional global)
 ;; Set USER-AGENT for the current `egfx-browser' buffer or globally.
 ;;;###autoload (autoload 'egfx-browser-set-user-agent "egfx-browser" nil t)
@@ -686,6 +794,22 @@
 ;; Function: egfx-browser-dark-mode-toggle (&optional global)
 ;; Toggle adaptive dark mode for the current site, or cycle globally if GLOBAL.
 ;;;###autoload (autoload 'egfx-browser-dark-mode-toggle "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-dark-mode-engine-set (engine)
+;; Switch `egfx-browser-dark-mode-engine' interactively and apply live.
+;;;###autoload (autoload 'egfx-browser-dark-mode-engine-set "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-font-toggle (&optional global)
+;; Toggle custom CJK/Latin web fonts for the current site (or globally with C-u).
+;;;###autoload (autoload 'egfx-browser-font-toggle "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-font-set (&optional preset latin cjk mono-latin mono-cjk)
+;; Select a web typography preset or configure custom Latin/CJK fonts live.
+;;;###autoload (autoload 'egfx-browser-font-set "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-font-reset-site ()
+;; Clear the persisted custom font override for the current site.
+;;;###autoload (autoload 'egfx-browser-font-reset-site "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-reader-mode (&optional in-emacs)
 ;; Toggle distraction-free Reader Mode (or open in Emacs buffer with prefix arg).
@@ -842,6 +966,7 @@
 (require 'egfx-browser-store)
 (require 'egfx-browser-downloads)
 (require 'egfx-browser-privacy)
+(require 'egfx-browser-import)
 (require 'egfx-browser-omnibar)
 (require 'egfx-browser-library)
 (require 'egfx-browser-tabs)

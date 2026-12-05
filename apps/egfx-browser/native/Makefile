@@ -46,7 +46,7 @@ ifeq ($(UNAME),Darwin)
     BACKEND_OBJ := $(OBJ_DIR)/egfx_webview_macos.o
     BACKEND_CFLAGS := -fobjc-arc
     LDFLAGS := -shared -Wl,-install_name,egfx-browser-webview.dylib \
-               -framework Cocoa -framework WebKit -framework Foundation -framework Network
+               -framework Cocoa -framework WebKit -framework Foundation -framework Network -framework QuartzCore
     ifeq ($(PORTABLE),1)
         CFLAGS += -mmacosx-version-min=12.0
         LDFLAGS += -mmacosx-version-min=12.0

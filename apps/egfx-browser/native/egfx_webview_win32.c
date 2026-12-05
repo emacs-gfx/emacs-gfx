@@ -1154,8 +1154,9 @@ struct egfx_wv {
 	wchar_t                   *user_script_end_id;
 	uint64_t                   user_scripts_gen;
 	wv2_ruleset_t              ruleset;
+	wchar_t                  **res_filters;
+	size_t                     res_filter_count;
 	bool                       ephemeral;
-	bool                       res_filter_added;
 	int64_t                    next_req_id;
 	wv2_pending_t             *pending;
 	wv2_download_t            *downloads;
@@ -1181,6 +1182,106 @@ struct egfx_wv {
 };
 
 static egfx_wv_t *g_wv2_live = NULL;
+
+#define WV2_MAX_TARGETED_RES_FILTERS 256
+
+static void
+wv2_clear_resource_filters (egfx_wv_t *wv, bool detach_from_view)
+{
+	if (!wv)
+		return;
+	for (size_t i = 0; i < wv->res_filter_count; i++) {
+		if (detach_from_view && wv->view && wv->res_filters[i])
+			wv->view->lpVtbl->RemoveWebResourceRequestedFilter(wv->view, wv->res_filters[i], 0);
+		free(wv->res_filters[i]);
+	}
+	free(wv->res_filters);
+	wv->res_filters = NULL;
+	wv->res_filter_count = 0;
+}
+
+static bool
+wv2_is_plain_domain_token (const char *tok)
+{
+	if (!tok || !tok[0])
+		return false;
+	bool has_dot = false;
+	for (const unsigned char *p = (const unsigned char *) tok; *p; p++) {
+		unsigned char c = *p;
+		if (c == '.') {
+			has_dot = true;
+		} else if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+			return false;
+		}
+	}
+	return has_dot;
+}
+
+static void
+wv2_sync_resource_filters (egfx_wv_t *wv)
+{
+	if (!wv || !wv->view)
+		return;
+	wv2_clear_resource_filters(wv, true);
+	if (wv->ruleset.pattern_count == 0)
+		return;
+
+	/* Prefer targeted per-domain filters so normal subresources never cross
+	   COM into Emacs's STA thread; fall back to "*" only for large/complex lists. */
+	bool use_targeted = (wv->ruleset.pattern_count <= WV2_MAX_TARGETED_RES_FILTERS);
+	if (use_targeted) {
+		for (size_t i = 0; i < wv->ruleset.pattern_count; i++) {
+			if (!wv2_is_plain_domain_token(wv->ruleset.patterns[i])) {
+				use_targeted = false;
+				break;
+			}
+		}
+	}
+
+	if (!use_targeted) {
+		wchar_t *wild = utf8_to_wide("*");
+		if (!wild)
+			return;
+		wchar_t **arr = malloc(sizeof(wchar_t *));
+		if (!arr) {
+			free(wild);
+			return;
+		}
+		wv->view->lpVtbl->AddWebResourceRequestedFilter(wv->view, wild, 0);
+		arr[0] = wild;
+		wv->res_filters = arr;
+		wv->res_filter_count = 1;
+		return;
+	}
+
+	wchar_t **arr = calloc(wv->ruleset.pattern_count, sizeof(wchar_t *));
+	if (!arr)
+		return;
+	size_t count = 0;
+	for (size_t i = 0; i < wv->ruleset.pattern_count; i++) {
+		const char *tok = wv->ruleset.patterns[i];
+		size_t tlen = strlen(tok);
+		char *pat = malloc(tlen + 3);
+		if (!pat)
+			continue;
+		pat[0] = '*';
+		memcpy(pat + 1, tok, tlen);
+		pat[tlen + 1] = '*';
+		pat[tlen + 2] = '\0';
+		wchar_t *wpat = utf8_to_wide(pat);
+		free(pat);
+		if (!wpat)
+			continue;
+		wv->view->lpVtbl->AddWebResourceRequestedFilter(wv->view, wpat, 0);
+		arr[count++] = wpat;
+	}
+	if (count == 0) {
+		free(arr);
+		return;
+	}
+	wv->res_filters = arr;
+	wv->res_filter_count = count;
+}
 
 static bool
 wv2_is_live (egfx_wv_t *wv)
@@ -1924,7 +2025,7 @@ ev_invoke (void *self, void *sender, void *args)
 				req->lpVtbl->get_Uri(req, &wuri);
 				char *uri = wide_to_utf8(wuri);
 				if (wuri) CoTaskMemFree(wuri);
-				char *page = egfx_wv_copy_url(wv);
+				char *page = (wv->ruleset.unless_count > 0) ? egfx_wv_copy_url(wv) : NULL;
 				if (uri && wv2_should_block_url(&wv->ruleset, uri, page)) {
 					void *resp = NULL;
 					if (SUCCEEDED(wv->env->lpVtbl->CreateWebResourceResponse(
@@ -2147,10 +2248,7 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 			wv2_ruleset_parse_json(&wv->ruleset, wv->pending_rules_json);
 			free(wv->pending_rules_json);
 			wv->pending_rules_json = NULL;
-			if (wv->ruleset.pattern_count > 0 && !wv->res_filter_added) {
-				wv->view->lpVtbl->AddWebResourceRequestedFilter(wv->view, L"*", 0);
-				wv->res_filter_added = true;
-			}
+			wv2_sync_resource_filters(wv);
 		}
 
 		/* Inject shared document-start JS bridge. */
@@ -2282,7 +2380,7 @@ const char *
 egfx_wv_capabilities (void)
 {
 	return wv2_ensure_loaded()
-		? "web-message,downloads,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools"
+		? "web-message,downloads,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,cookies,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools"
 		: "";
 }
 
@@ -2457,6 +2555,7 @@ egfx_wv_destroy (egfx_wv_t *wv)
 		wv->env->lpVtbl->Release(wv->env);
 		wv->env = NULL;
 	}
+	wv2_clear_resource_filters(wv, false);
 	wv2_ruleset_clear(&wv->ruleset);
 	free(wv->profile_dir);
 	free(wv->env_key);
@@ -2858,13 +2957,7 @@ bool egfx_wv_set_content_rules (egfx_wv_t *wv, const char *rules_json)
 		return true;
 	}
 	wv2_ruleset_parse_json(&wv->ruleset, rules_json);
-	if (wv->ruleset.pattern_count > 0 && !wv->res_filter_added) {
-		wv->view->lpVtbl->AddWebResourceRequestedFilter(wv->view, L"*", 0);
-		wv->res_filter_added = true;
-	} else if (wv->ruleset.pattern_count == 0 && wv->res_filter_added) {
-		wv->view->lpVtbl->RemoveWebResourceRequestedFilter(wv->view, L"*", 0);
-		wv->res_filter_added = false;
-	}
+	wv2_sync_resource_filters(wv);
 	return true;
 }
 
@@ -2911,6 +3004,87 @@ bool egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoc
 	}
 	prof2->lpVtbl->Release(prof2);
 	return SUCCEEDED(hr);
+}
+
+typedef struct ICoreWebView2Cookie ICoreWebView2Cookie;
+typedef struct {
+	HRESULT (STDMETHODCALLTYPE *QueryInterface)(ICoreWebView2Cookie *, REFIID, void **);
+	ULONG   (STDMETHODCALLTYPE *AddRef)(ICoreWebView2Cookie *);
+	ULONG   (STDMETHODCALLTYPE *Release)(ICoreWebView2Cookie *);
+	HRESULT (STDMETHODCALLTYPE *get_Name)(ICoreWebView2Cookie *, LPWSTR *);
+	HRESULT (STDMETHODCALLTYPE *get_Value)(ICoreWebView2Cookie *, LPWSTR *);
+	HRESULT (STDMETHODCALLTYPE *put_Value)(ICoreWebView2Cookie *, LPCWSTR);
+	HRESULT (STDMETHODCALLTYPE *get_Domain)(ICoreWebView2Cookie *, LPWSTR *);
+	HRESULT (STDMETHODCALLTYPE *get_Path)(ICoreWebView2Cookie *, LPWSTR *);
+	HRESULT (STDMETHODCALLTYPE *get_Expires)(ICoreWebView2Cookie *, double *);
+	HRESULT (STDMETHODCALLTYPE *put_Expires)(ICoreWebView2Cookie *, double);
+	HRESULT (STDMETHODCALLTYPE *get_IsHttpOnly)(ICoreWebView2Cookie *, BOOL *);
+	HRESULT (STDMETHODCALLTYPE *put_IsHttpOnly)(ICoreWebView2Cookie *, BOOL);
+	HRESULT (STDMETHODCALLTYPE *get_SameSite)(ICoreWebView2Cookie *, int *);
+	HRESULT (STDMETHODCALLTYPE *put_SameSite)(ICoreWebView2Cookie *, int);
+	HRESULT (STDMETHODCALLTYPE *get_IsSecure)(ICoreWebView2Cookie *, BOOL *);
+	HRESULT (STDMETHODCALLTYPE *put_IsSecure)(ICoreWebView2Cookie *, BOOL);
+	HRESULT (STDMETHODCALLTYPE *get_IsSession)(ICoreWebView2Cookie *, BOOL *);
+} ICoreWebView2CookieVtbl;
+struct ICoreWebView2Cookie { const ICoreWebView2CookieVtbl *lpVtbl; };
+
+typedef struct ICoreWebView2CookieManager ICoreWebView2CookieManager;
+typedef struct {
+	HRESULT (STDMETHODCALLTYPE *QueryInterface)(ICoreWebView2CookieManager *, REFIID, void **);
+	ULONG   (STDMETHODCALLTYPE *AddRef)(ICoreWebView2CookieManager *);
+	ULONG   (STDMETHODCALLTYPE *Release)(ICoreWebView2CookieManager *);
+	HRESULT (STDMETHODCALLTYPE *CreateCookie)(ICoreWebView2CookieManager *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, ICoreWebView2Cookie **);
+	HRESULT (STDMETHODCALLTYPE *CopyCookie)(ICoreWebView2CookieManager *, ICoreWebView2Cookie *, ICoreWebView2Cookie **);
+	HRESULT (STDMETHODCALLTYPE *GetCookies)(ICoreWebView2CookieManager *, LPCWSTR, void *);
+	HRESULT (STDMETHODCALLTYPE *AddOrUpdateCookie)(ICoreWebView2CookieManager *, ICoreWebView2Cookie *);
+} ICoreWebView2CookieManagerVtbl;
+struct ICoreWebView2CookieManager { const ICoreWebView2CookieManagerVtbl *lpVtbl; };
+
+bool egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id,
+                          const egfx_wv_cookie_t *cookies, size_t ncookies)
+{
+	if (!wv || wv->destroyed || !wv->view13)
+		return false;
+	void *cm_raw = NULL;
+	if (FAILED(wv->view13->lpVtbl->get_CookieManager(wv->view13, &cm_raw)) || !cm_raw)
+		return false;
+	ICoreWebView2CookieManager *cm = (ICoreWebView2CookieManager *) cm_raw;
+	int applied = 0;
+	for (size_t i = 0; i < ncookies; i++) {
+		const egfx_wv_cookie_t *c = &cookies[i];
+		if (!c->name || !c->name[0] || !c->domain || !c->domain[0])
+			continue;
+		wchar_t *wn = utf8_to_wide(c->name);
+		wchar_t *wv_s = utf8_to_wide(c->value ? c->value : "");
+		wchar_t *wd = utf8_to_wide(c->domain);
+		wchar_t *wp = utf8_to_wide((c->path && c->path[0]) ? c->path : "/");
+		if (wn && wv_s && wd && wp) {
+			ICoreWebView2Cookie *ck = NULL;
+			if (SUCCEEDED(cm->lpVtbl->CreateCookie(cm, wn, wv_s, wd, wp, &ck)) && ck) {
+				if (c->expires > 0.0)
+					ck->lpVtbl->put_Expires(ck, c->expires);
+				ck->lpVtbl->put_IsHttpOnly(ck, c->http_only ? TRUE : FALSE);
+				ck->lpVtbl->put_IsSecure(ck, c->secure ? TRUE : FALSE);
+				if (c->same_site && c->same_site[0]) {
+					int ss = 0;
+					if (_stricmp(c->same_site, "Lax") == 0) ss = 1;
+					else if (_stricmp(c->same_site, "Strict") == 0) ss = 2;
+					ck->lpVtbl->put_SameSite(ck, ss);
+				}
+				if (SUCCEEDED(cm->lpVtbl->AddOrUpdateCookie(cm, ck)))
+					applied++;
+				ck->lpVtbl->Release(ck);
+			}
+		}
+		free(wn);
+		free(wv_s);
+		free(wd);
+		free(wp);
+	}
+	cm->lpVtbl->Release(cm);
+	if (req_id > 0 && wv->cbs.on_cookies_result)
+		wv->cbs.on_cookies_result(wv->cb_ctx, req_id, true, applied, "");
+	return true;
 }
 
 /* --- Phase 4: UserScripts, Color Scheme, Print, PDF, Screenshot & DevTools --- */

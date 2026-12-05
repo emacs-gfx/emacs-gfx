@@ -712,6 +712,82 @@ cb_export_result (void *ctx, int64_t req_id, bool ok,
 	p->host->emit_event(p->surf, "export-result", kvs, 5);
 }
 
+static void
+cb_cookies_result (void *ctx, int64_t req_id, bool ok,
+                   int count, const char *error)
+{
+	egfx_wv_prov_t *p = (egfx_wv_prov_t *) ctx;
+	if (!prov_alive(p))
+		return;
+	egfx_kv_t kvs[4] = {
+		{ "id",    mk_int(req_id) },
+		{ "ok",    mk_bool(ok) },
+		{ "count", mk_int(count) },
+		{ "error", mk_str_ref(error) },
+	};
+	p->host->emit_event(p->surf, "cookies-result", kvs, 4);
+}
+
+/* Parse record-separated (\x1e) / unit-separated (\x1f) cookie payload:
+   name \x1f value \x1f domain \x1f path \x1f expires \x1f secure \x1f httpOnly \x1f sameSite */
+static size_t
+parse_cookie_records (char *buf, egfx_wv_cookie_t **out_arr)
+{
+	*out_arr = NULL;
+	if (!buf || !buf[0])
+		return 0;
+	size_t cap = 16;
+	size_t n = 0;
+	egfx_wv_cookie_t *arr = calloc(cap, sizeof *arr);
+	if (!arr)
+		return 0;
+	char *p = buf;
+	while (*p) {
+		char *rec = p;
+		char *rs = strchr(p, '\x1e');
+		if (rs) {
+			*rs = '\0';
+			p = rs + 1;
+		} else {
+			p += strlen(p);
+		}
+		if (!rec[0])
+			continue;
+		char *fields[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+		int fi = 0;
+		char *fp = rec;
+		while (fi < 8) {
+			fields[fi++] = fp;
+			char *us = strchr(fp, '\x1f');
+			if (!us)
+				break;
+			*us = '\0';
+			fp = us + 1;
+		}
+		if (fi < 3 || !fields[0] || !fields[0][0] || !fields[2] || !fields[2][0])
+			continue;
+		if (n == cap) {
+			size_t ncap = cap * 2;
+			egfx_wv_cookie_t *grown = realloc(arr, ncap * sizeof *arr);
+			if (!grown)
+				break;
+			arr = grown;
+			cap = ncap;
+		}
+		egfx_wv_cookie_t *c = &arr[n++];
+		c->name = fields[0];
+		c->value = fields[1] ? fields[1] : "";
+		c->domain = fields[2];
+		c->path = (fields[3] && fields[3][0]) ? fields[3] : "/";
+		c->expires = (fields[4] && fields[4][0]) ? strtod(fields[4], NULL) : 0.0;
+		c->secure = (fields[5] && fields[5][0] == '1');
+		c->http_only = (fields[6] && fields[6][0] == '1');
+		c->same_site = (fields[7] && fields[7][0]) ? fields[7] : "";
+	}
+	*out_arr = arr;
+	return n;
+}
+
 /* -------------------------------------------------------------------------
    egfx Provider VTable (`render = NULL' => pure native container mode)
    ------------------------------------------------------------------------- */
@@ -762,6 +838,7 @@ wv_prov_create (egfx_surface_t *surf, const egfx_host_api_t *host,
 		.on_file_chooser       = cb_file_chooser,
 		.on_audio_changed      = cb_audio_changed,
 		.on_export_result      = cb_export_result,
+		.on_cookies_result     = cb_cookies_result,
 	};
 	p->wv = egfx_wv_create(&raw, &cfg, &cbs, p);
 	if (!p->wv) {
@@ -1134,6 +1211,46 @@ wv_prov_call (void *user, const char *method,
 		double since = nargs >= 2 ? val_to_double(&args[1], 0.0) : 0.0;
 		bool ok = egfx_wv_clear_data(p->wv, types, since);
 		free(tmp);
+		*out_result = mk_bool(ok);
+		return true;
+	}
+
+	if (strcmp(method, "set-cookies") == 0) {
+		int64_t req_id = 0;
+		const char *payload = NULL;
+		char *tmp = NULL;
+		if (nargs >= 2) {
+			req_id = val_to_int64(&args[0], 0);
+			if (!val_to_cstr(&args[1], &payload, &tmp) || !payload) {
+				free(tmp);
+				snprintf(err_buf, err_cap, "set-cookies requires a cookie payload string");
+				return false;
+			}
+		} else if (nargs == 1) {
+			if (!val_to_cstr(&args[0], &payload, &tmp) || !payload) {
+				free(tmp);
+				snprintf(err_buf, err_cap, "set-cookies requires a cookie payload string");
+				return false;
+			}
+		} else {
+			snprintf(err_buf, err_cap, "set-cookies requires ([req-id] payload)");
+			return false;
+		}
+		char *mut = tmp;
+		if (!mut) {
+			size_t len = strlen(payload);
+			mut = malloc(len + 1);
+			if (!mut) {
+				snprintf(err_buf, err_cap, "out of memory");
+				return false;
+			}
+			memcpy(mut, payload, len + 1);
+		}
+		egfx_wv_cookie_t *cookies = NULL;
+		size_t ncookies = parse_cookie_records(mut, &cookies);
+		bool ok = egfx_wv_set_cookies(p->wv, req_id, cookies, ncookies);
+		free(cookies);
+		free(mut);
 		*out_result = mk_bool(ok);
 		return true;
 	}

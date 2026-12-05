@@ -64,9 +64,24 @@ typedef struct {
 	void (*on_export_result)(void *ctx, int64_t req_id, bool ok,
 	                         const char *kind, const char *path,
 	                         const char *error);
+	void (*on_cookies_result)(void *ctx, int64_t req_id, bool ok,
+	                          int count, const char *error);
 } egfx_wv_callbacks_t;
 
+typedef struct {
+	const char *name;
+	const char *value;
+	const char *domain;
+	const char *path;
+	double      expires;
+	bool        secure;
+	bool        http_only;
+	const char *same_site;
+} egfx_wv_cookie_t;
+
 /* Shared utility helpers implemented in egfx_webview_module.c */
+#define EGFX_WV_NAV_PROGRESS_INTERVAL_SEC 0.12
+
 void        egfx_wv_sanitize_filename (const char *in, char *out, size_t cap);
 char       *egfx_wv_make_unique_path (const char *dir, const char *suggested_name);
 double      egfx_wv_now_sec (void);
@@ -131,6 +146,9 @@ bool        egfx_wv_set_user_agent (egfx_wv_t *wv, const char *ua);
 bool        egfx_wv_set_content_rules (egfx_wv_t *wv, const char *rules_json);
 bool        egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv,
                                 double since_epoch);
+bool        egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id,
+                                 const egfx_wv_cookie_t *cookies,
+                                 size_t ncookies);
 
 bool        egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js,
                                       const char *end_js);

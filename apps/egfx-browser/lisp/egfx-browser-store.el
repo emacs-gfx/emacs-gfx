@@ -45,6 +45,12 @@
 (defvar egfx-browser--store-bm-cache (make-hash-table :test #'equal)
   "Map DB path to hash table of bookmarked URLs for O(1) header-line lookups.")
 
+(defvar egfx-browser--store-meta-cache (make-hash-table :test #'equal)
+  "Map DB path to hash table of `meta' key values for O(1) lookups.")
+
+(defvar egfx-browser--store-site-cache (make-hash-table :test #'equal)
+  "Map DB path to hash table of origin -> `(ZOOM . PREFS-ALIST)' for O(1) lookups.")
+
 (defvar egfx-browser--store-mem (make-hash-table :test #'equal)
   "In-memory fallback store keyed by DB path when SQLite is unavailable.")
 
@@ -160,9 +166,12 @@
       scroll_x INTEGER NOT NULL DEFAULT 0,
       scroll_y INTEGER NOT NULL DEFAULT 0,
       active INTEGER NOT NULL DEFAULT 0,
+      profile TEXT NOT NULL DEFAULT 'default',
       saved_at REAL NOT NULL,
       PRIMARY KEY (name, position)
     )")
+  (ignore-errors
+    (sqlite-execute db "ALTER TABLE sessions ADD COLUMN profile TEXT NOT NULL DEFAULT 'default'"))
   (sqlite-execute
    db "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)"
    (list egfx-browser--store-schema-version)))
@@ -190,6 +199,8 @@
         (ignore-errors (sqlite-close db))
         (remhash path egfx-browser--store-dbs))
       (remhash path egfx-browser--store-bm-cache)
+      (remhash path egfx-browser--store-meta-cache)
+      (remhash path egfx-browser--store-site-cache)
       (remhash path egfx-browser--store-mem))))
 
 (defun egfx-browser--store-close-all ()
@@ -198,7 +209,9 @@
              (ignore-errors (sqlite-close db)))
            egfx-browser--store-dbs)
   (clrhash egfx-browser--store-dbs)
-  (clrhash egfx-browser--store-bm-cache))
+  (clrhash egfx-browser--store-bm-cache)
+  (clrhash egfx-browser--store-meta-cache)
+  (clrhash egfx-browser--store-site-cache))
 
 (add-hook 'kill-emacs-hook #'egfx-browser--store-close-all)
 
@@ -354,12 +367,15 @@ last N days; string DOMAIN clears entries whose URL contains DOMAIN."
             (sqlite-execute db "DELETE FROM history WHERE last_visited >= ?" (list cutoff))
             cnt))
          ((stringp spec)
-          (let* ((pat (concat "%" (downcase (string-trim spec)) "%"))
-                 (cnt (or (caar (sqlite-select db "SELECT COUNT(*) FROM history WHERE lower(url) LIKE ?"
-                                               (list pat)))
-                          0)))
-            (sqlite-execute db "DELETE FROM history WHERE lower(url) LIKE ?" (list pat))
-            cnt))
+          (let ((needle (downcase (string-trim spec))))
+            (if (string-empty-p needle)
+                0
+              (let* ((pat (concat "%" needle "%"))
+                     (cnt (or (caar (sqlite-select db "SELECT COUNT(*) FROM history WHERE lower(url) LIKE ?"
+                                                   (list pat)))
+                              0)))
+                (sqlite-execute db "DELETE FROM history WHERE lower(url) LIKE ?" (list pat))
+                cnt))))
          (t 0))
       (let* ((ht (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path)) :history))
              (removed 0)
@@ -376,10 +392,11 @@ last N days; string DOMAIN clears entries whose URL contains DOMAIN."
                      ht)))
          ((stringp spec)
           (let ((needle (downcase (string-trim spec))))
-            (maphash (lambda (k _v)
-                       (when (string-match-p (regexp-quote needle) (downcase k))
-                         (push k keys)))
-                     ht))))
+            (unless (string-empty-p needle)
+              (maphash (lambda (k _v)
+                         (when (string-match-p (regexp-quote needle) (downcase k))
+                           (push k keys)))
+                       ht)))))
         (dolist (k keys)
           (remhash k ht)
           (cl-incf removed))
@@ -612,28 +629,50 @@ Return the number of imported bookmarks."
 ;; Per-Origin Site Preferences (Zoom & Remembered Permissions)
 ;; ---------------------------------------------------------------------------
 
+(defun egfx-browser--store-meta-table (path)
+  "Return the per-DB `meta' cache hash table for PATH."
+  (or (gethash path egfx-browser--store-meta-cache)
+      (let ((ht (make-hash-table :test #'equal)))
+        (puthash path ht egfx-browser--store-meta-cache)
+        ht)))
+
+(defun egfx-browser--store-site-table (path)
+  "Return the per-DB `site_prefs' cache hash table for PATH."
+  (or (gethash path egfx-browser--store-site-cache)
+      (let ((ht (make-hash-table :test #'equal)))
+        (puthash path ht egfx-browser--store-site-cache)
+        ht)))
+
 (defun egfx-browser--store-site-row (origin)
   "Return `(ZOOM . PREFS-ALIST)' for ORIGIN."
-  (let ((db (egfx-browser--store-db)))
+  (let* ((path (egfx-browser--store-path))
+         (db (egfx-browser--store-db)))
     (if db
-        (if-let* ((r (car (sqlite-select
-                           db "SELECT zoom, prefs_json FROM site_prefs WHERE origin = ?"
-                           (list origin)))))
-            (let ((z (nth 0 r))
-                  (prefs (ignore-errors
-                           (json-parse-string (or (nth 1 r) "{}")
-                                              :object-type 'alist))))
-              (cons z (and (listp prefs) prefs)))
-          (cons nil nil))
-      (let* ((ht (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path))
+        (let* ((ht (egfx-browser--store-site-table path))
+               (cached (gethash origin ht 'egfx-browser--store-miss)))
+          (if (not (eq cached 'egfx-browser--store-miss))
+              (cons (car cached) (copy-alist (cdr cached)))
+            (let ((row (if-let* ((r (car (sqlite-select
+                                          db "SELECT zoom, prefs_json FROM site_prefs WHERE origin = ?"
+                                          (list origin)))))
+                           (let ((z (nth 0 r))
+                                 (prefs (ignore-errors
+                                          (json-parse-string (or (nth 1 r) "{}")
+                                                             :object-type 'alist))))
+                             (cons z (and (listp prefs) prefs)))
+                         (cons nil nil))))
+              (puthash origin (cons (car row) (copy-alist (cdr row))) ht)
+              (cons (car row) (copy-alist (cdr row))))))
+      (let* ((ht (plist-get (egfx-browser--store-mem-state path)
                             :site-prefs))
              (row (gethash origin ht)))
         (if row (cons (car row) (copy-alist (cdr row))) (cons nil nil))))))
 
 (defun egfx-browser--store-site-row-put (origin zoom prefs-alist)
   "Persist ZOOM and PREFS-ALIST for ORIGIN."
-  (let ((db (egfx-browser--store-db))
-        (now (float-time)))
+  (let* ((path (egfx-browser--store-path))
+         (db (egfx-browser--store-db))
+         (now (float-time)))
     (if db
         (let ((json-str (if prefs-alist (json-encode prefs-alist) "{}")))
           (if (and (null zoom) (null prefs-alist))
@@ -646,8 +685,10 @@ Return the number of imported bookmarks."
                 zoom = excluded.zoom,
                 prefs_json = excluded.prefs_json,
                 updated_at = excluded.updated_at"
-             (list origin zoom json-str now))))
-      (let ((ht (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path))
+             (list origin zoom json-str now)))
+          (puthash origin (cons zoom (copy-alist prefs-alist))
+                   (egfx-browser--store-site-table path)))
+      (let ((ht (plist-get (egfx-browser--store-mem-state path)
                            :site-prefs)))
         (if (and (null zoom) (null prefs-alist))
             (remhash origin ht)
@@ -655,22 +696,35 @@ Return the number of imported bookmarks."
 
 (defun egfx-browser--store-meta-get (key)
   "Return string value for KEY in `meta' table, or nil."
-  (let ((db (egfx-browser--store-db)))
+  (let* ((path (egfx-browser--store-path))
+         (db (egfx-browser--store-db)))
     (if db
-        (caar (sqlite-select db "SELECT value FROM meta WHERE key = ?" (list key)))
-      (let* ((st (egfx-browser--store-mem-state (egfx-browser--store-path)))
+        (let* ((ht (egfx-browser--store-meta-table path))
+               (cached (gethash key ht 'egfx-browser--store-miss)))
+          (if (not (eq cached 'egfx-browser--store-miss))
+              (unless (eq cached 'egfx-browser--store-nil) cached)
+            (let ((val (caar (sqlite-select db "SELECT value FROM meta WHERE key = ?" (list key)))))
+              (puthash key (if (null val) 'egfx-browser--store-nil val) ht)
+              val)))
+      (let* ((st (egfx-browser--store-mem-state path))
              (meta (plist-get st :meta)))
         (and (hash-table-p meta) (gethash key meta))))))
 
 (defun egfx-browser--store-meta-set (key value)
   "Persist string VALUE under KEY in `meta' table (nil removes KEY)."
-  (let ((db (egfx-browser--store-db)))
+  (let* ((path (egfx-browser--store-path))
+         (db (egfx-browser--store-db)))
     (if db
-        (if (null value)
-            (sqlite-execute db "DELETE FROM meta WHERE key = ?" (list key))
-          (sqlite-execute db "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)"
-                          (list key (format "%s" value))))
-      (let* ((st (egfx-browser--store-mem-state (egfx-browser--store-path)))
+        (let ((ht (egfx-browser--store-meta-table path)))
+          (if (null value)
+              (progn
+                (sqlite-execute db "DELETE FROM meta WHERE key = ?" (list key))
+                (puthash key 'egfx-browser--store-nil ht))
+            (let ((str (format "%s" value)))
+              (sqlite-execute db "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)"
+                              (list key str))
+              (puthash key str ht))))
+      (let* ((st (egfx-browser--store-mem-state path))
              (meta (or (plist-get st :meta)
                        (let ((ht (make-hash-table :test #'equal)))
                          (plist-put st :meta ht)
@@ -681,8 +735,9 @@ Return the number of imported bookmarks."
 
 (defun egfx-browser--store-zoom-clear-all ()
   "Clear all persisted per-origin zoom settings and return count cleared."
-  (let ((db (egfx-browser--store-db))
-        (removed 0))
+  (let* ((path (egfx-browser--store-path))
+         (db (egfx-browser--store-db))
+         (removed 0))
     (if db
         (progn
           (setq removed (or (caar (sqlite-select
@@ -690,8 +745,9 @@ Return the number of imported bookmarks."
                             0))
           (sqlite-execute db "UPDATE site_prefs SET zoom = NULL WHERE zoom IS NOT NULL")
           (sqlite-execute db "DELETE FROM site_prefs WHERE zoom IS NULL AND (prefs_json = '{}' OR prefs_json = '')")
+          (remhash path egfx-browser--store-site-cache)
           removed)
-      (let ((ht (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path))
+      (let ((ht (plist-get (egfx-browser--store-mem-state path)
                            :site-prefs))
             (drop nil))
         (maphash (lambda (orig row)
@@ -876,8 +932,8 @@ Return count of cleared permission entries."
                     (sqlite-execute
                      db
                      "INSERT INTO sessions
-                        (name, position, url, title, zoom, pinned, scroll_x, scroll_y, active, saved_at)
-                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                        (name, position, url, title, zoom, pinned, scroll_x, scroll_y, active, profile, saved_at)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                      (list sname pos
                            (or (plist-get e :url) "")
                            (or (plist-get e :title) "")
@@ -886,6 +942,7 @@ Return count of cleared permission entries."
                            (or (plist-get e :scroll-x) 0)
                            (or (plist-get e :scroll-y) 0)
                            (if (plist-get e :active) 1 0)
+                           (or (plist-get e :profile) "default")
                            now))
                     (cl-incf pos)))
                 (sqlite-commit db))
@@ -912,10 +969,11 @@ Return count of cleared permission entries."
                         :scroll-x (or (nth 4 r) 0)
                         :scroll-y (or (nth 5 r) 0)
                         :active (= (or (nth 6 r) 0) 1)
-                        :saved-at (nth 7 r)))
+                        :profile (or (nth 7 r) "default")
+                        :saved-at (nth 8 r)))
                 (sqlite-select
                  db
-                 "SELECT url, title, zoom, pinned, scroll_x, scroll_y, active, saved_at
+                 "SELECT url, title, zoom, pinned, scroll_x, scroll_y, active, profile, saved_at
                   FROM sessions WHERE name = ? ORDER BY position ASC"
                  (list sname)))
       (mapcar #'copy-sequence
