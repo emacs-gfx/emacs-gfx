@@ -18,6 +18,7 @@ Trigger: when implementing or debugging C/Rust native providers or games in `~/s
 - **Threading boundaries**: `create`, `resize`, `render`, `grab_rgba`, and `destroy` run on the GPU presentation thread; `call` runs on the Emacs main thread (use `host->run_on_gpu` for GPU mutations and never block); `on_input` runs on the OS window event thread (use atomic or lock-free queues only); `destroy` must join all provider worker threads before freeing state.
 - **Pixel-upload fast path vs container path**: returning `false` from `render` after staging pixels via `host->upload_pixels` reuses `egfx`'s native Metal/D3D11/Vulkan blitter and `egfx-snapshot` with zero platform GPU code; set `render = NULL` (`:backend 'native-container`) when an external renderer (`wgpu`, WebView) owns its own swapchain via `host->get_raw_handle`.
 - **Keyboard normalization and bare `ESC`**: `ev->code` carries platform-native scancodes that must be normalized per OS; bare `ESC` automatically returns OS focus to Emacs across all hosts, so pause or open an Emacs `transient` menu rather than trapping `ESC`.
+- **Native modules & third-party dependencies**: never vendor multi-megabyte single-header C libraries (e.g., 4 MB `miniaudio.h`) into `emacs-gfx`, as `jj` rejects new files over 1 MiB by default and large headers bloat history; use OS-native APIs directly (`AudioQueue` on macOS, `waveOut` on Windows, runtime `dlopen` of `libpulse-simple.so.0` on Linux) to match `egfx`'s zero-dependency native architecture and sub-second builds.
 
 ## Website, Brand Assets, and Org Pages
 
