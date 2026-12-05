@@ -61,7 +61,7 @@ else ifeq ($(UNAME),Linux)
     BACKEND_SRC := egfx_webview_linux.c
     BACKEND_OBJ := $(OBJ_DIR)/egfx_webview_linux.o
     BACKEND_CFLAGS :=
-    LDFLAGS := -shared -ldl -lpthread
+    LDFLAGS := -shared -ldl -lpthread -lrt
     EMACS_INCLUDE ?= $(shell $(EMACS) -Q --batch --eval '(let ((f (locate-file "emacs-module.h" (list (expand-file-name "../include" invocation-directory) (expand-file-name "../../../include" invocation-directory) "/usr/include" "/usr/local/include")))) (when f (princ (directory-file-name (file-name-directory f)))))' 2>/dev/null)
 else ifeq ($(UNAME),Windows)
     CC := gcc
@@ -69,7 +69,7 @@ else ifeq ($(UNAME),Windows)
     BACKEND_SRC := egfx_webview_win32.c
     BACKEND_OBJ := $(OBJ_DIR)/egfx_webview_win32.o
     BACKEND_CFLAGS :=
-    LDFLAGS := -shared -luser32 -lole32 -ladvapi32 -lshlwapi
+    LDFLAGS := -shared -luser32 -lole32 -ladvapi32 -lshlwapi -luuid
     ifeq ($(PORTABLE),1)
         LDFLAGS := -static-libgcc $(LDFLAGS)
     endif

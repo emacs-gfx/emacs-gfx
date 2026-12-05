@@ -307,6 +307,21 @@ the kill ring.  If text is selected on the web page, appends a quote block."
         (message "Stored Org link: %s" org-link)))
     org-link))
 
+(defun egfx-browser--clip-insert-links (body links fmt-fn)
+  "Replace each link in LINKS once in BODY via FMT-FN without re-matching URLs."
+  (let ((pos 0)
+        (out body))
+    (dolist (lk links)
+      (let ((lt (plist-get lk :text))
+            (lu (plist-get lk :href)))
+        (when (and (stringp lt) (not (string-empty-p lt))
+                   (stringp lu) (string-prefix-p "http" lu))
+          (when-let* ((idx (string-search lt out pos)))
+            (let ((rep (funcall fmt-fn lt lu)))
+              (setq out (concat (substring out 0 idx) rep (substring out (+ idx (length lt))))
+                    pos (+ idx (length rep))))))))
+    out))
+
 (defun egfx-browser--clip-format-org (data &optional selection)
   "Format extracted article DATA plist (or SELECTION) as Org syntax."
   (let* ((title (let ((tl (string-trim (or (plist-get data :title) ""))))
@@ -346,16 +361,8 @@ the kill ring.  If text is selected on the web page, appends a quote block."
               ("pre"
                (setq lines (append lines (list "#+begin_src" txt "#+end_src" ""))))
               (_
-               (let ((body txt))
-                 (dolist (lk links)
-                   (let ((lt (plist-get lk :text))
-                         (lu (plist-get lk :href)))
-                     (when (and (stringp lt) (not (string-empty-p lt))
-                                (stringp lu) (string-prefix-p "http" lu))
-                       (setq body (replace-regexp-in-string
-                                   (regexp-quote lt)
-                                   (format "[[%s][%s]]" lu lt)
-                                   body t t)))))
+               (let ((body (egfx-browser--clip-insert-links
+                            txt links (lambda (lt lu) (format "[[%s][%s]]" lu lt)))))
                  (setq lines (append lines (list body ""))))))))))
     (concat (string-trim-right (mapconcat #'identity lines "\n")) "\n")))
 
@@ -397,16 +404,8 @@ the kill ring.  If text is selected on the web page, appends a quote block."
               ("pre"
                (setq lines (append lines (list "```" txt "```" ""))))
               (_
-               (let ((body txt))
-                 (dolist (lk links)
-                   (let ((lt (plist-get lk :text))
-                         (lu (plist-get lk :href)))
-                     (when (and (stringp lt) (not (string-empty-p lt))
-                                (stringp lu) (string-prefix-p "http" lu))
-                       (setq body (replace-regexp-in-string
-                                   (regexp-quote lt)
-                                   (format "[%s](%s)" lt lu)
-                                   body t t)))))
+               (let ((body (egfx-browser--clip-insert-links
+                            txt links (lambda (lt lu) (format "[%s](%s)" lt lu)))))
                  (setq lines (append lines (list body ""))))))))))
     (concat (string-trim-right (mapconcat #'identity lines "\n")) "\n")))
 
@@ -455,9 +454,10 @@ FORMAT is `org' or `markdown'; FULL-PAGE ignores active selection."
                  (message "Clipped Org note to %s (and kill ring)" dest))
              (let ((cbuf (get-buffer-create (format "*Browser Clip: %s.%s*" title ext))))
                (with-current-buffer cbuf
-                 (erase-buffer)
-                 (insert rendered)
-                 (goto-char (point-min))
+                 (let ((inhibit-read-only t))
+                   (erase-buffer)
+                   (insert rendered)
+                   (goto-char (point-min)))
                  (cond
                   ((and (eq format 'org) (fboundp 'org-mode)) (org-mode))
                   ((and (eq format 'markdown) (fboundp 'markdown-mode)) (markdown-mode))

@@ -625,7 +625,7 @@
 ;; Toggle audio mute for the browser tab on the current line.
 ;;;###autoload (autoload 'egfx-browser-tab-mute-at-point "egfx-browser" nil t)
 ;;
-;; Function: egfx-browser-tab-close-at-point ()
+;; Function: egfx-browser-tab-close-at-point (&optional force)
 ;; Close the browser tab on the current line in `*Browser Tabs*'.
 ;;;###autoload (autoload 'egfx-browser-tab-close-at-point "egfx-browser" nil t)
 ;;
@@ -798,6 +798,10 @@
 ;; Function: egfx-browser-dark-mode-engine-set (engine)
 ;; Switch `egfx-browser-dark-mode-engine' interactively and apply live.
 ;;;###autoload (autoload 'egfx-browser-dark-mode-engine-set "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-dark-mode-reset-site ()
+;; Clear the persisted per-site dark mode override so the site follows global policy.
+;;;###autoload (autoload 'egfx-browser-dark-mode-reset-site "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-font-toggle (&optional global)
 ;; Toggle custom CJK/Latin web fonts for the current site (or globally with C-u).

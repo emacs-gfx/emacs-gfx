@@ -529,7 +529,8 @@ MODE is `follow', `background', or `yank'."
     (egfx-browser-eval-js
      (egfx-browser--hints-collect-script mode abc)
      (lambda (ok val)
-       (when (buffer-live-p buf)
+       (when (and (buffer-live-p buf)
+                  (or noninteractive (eq (window-buffer (selected-window)) buf)))
          (with-current-buffer buf
            (let ((items (and ok (stringp val) (not (string-empty-p val))
                              (ignore-errors

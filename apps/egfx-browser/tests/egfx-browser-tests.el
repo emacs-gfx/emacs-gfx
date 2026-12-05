@@ -1032,10 +1032,10 @@
         (should (eq (egfx-browser-tab-style-set 'compact) 'compact))
         (should-not tab-line-format)
         (let ((hl (eval (cadr header-line-format))))
-          (should (string-match-p "two\\.exa" hl))
+          (should (string-match-p "two\\." hl))
           (should (string-match-p "three" hl))
           (should (string-match-p "\\+" hl))
-          (let* ((tab-pos (string-match "two\\.exa" hl))
+          (let* ((tab-pos (string-match "two\\." hl))
                  (tmap (get-text-property tab-pos 'local-map hl)))
             (should (eq (lookup-key tmap [header-line down-mouse-1]) #'ignore))
             (should (functionp (lookup-key tmap [header-line mouse-1])))))
@@ -1131,7 +1131,8 @@
                                              (encode-coding-string "v24_sess_ok" 'utf-8)))
                          (pad-len (- 16 (% (length plain-body) 16)))
                          (padded (concat plain-body (make-string pad-len pad-len)))
-                         (enc-blob (concat (string-to-unibyte "v10")
+                         (enc-prefix (if (eq system-type 'gnu/linux) "v11" "v10"))
+                         (enc-blob (concat (string-to-unibyte enc-prefix)
                                            (car (gnutls-symmetric-encrypt
                                                  'AES-128-CBC (copy-sequence key) iv padded))))
                          (enc-hex (mapconcat (lambda (b) (format "%02x" b)) enc-blob ""))
@@ -1305,7 +1306,58 @@
           (should (egfx-browser--font-override-effective buf))
           ;; Per-site toggle can still opt out individually when global is `always'
           (should-not (egfx-browser-font-toggle nil))
-          (should-not (egfx-browser--font-override-effective buf)))))))
+          (should-not (egfx-browser--font-override-effective buf))
+          ;; Reset site dark mode returns to global policy
+          (should (eq (egfx-browser-dark-mode-toggle) 'light))
+          (should (eq (plist-get (egfx-browser-state) :dark-mode) 'light))
+          (should (egfx-browser-dark-mode-reset-site))
+          (should (eq (plist-get (egfx-browser-state) :dark-mode) 'dark))
+          ;; Font quote sanitizes CSS injection & matches generics case-insensitively
+          (should (equal (egfx-browser--font-quote-family "Monospace") "monospace"))
+          (should (equal (egfx-browser--font-quote-family "Foo;color:red}") "\"Foocolor:red\"")))))))
+
+(ert-deftest egfx-browser-test-audit-safety-sidebar-and-private-guards ()
+  (egfx-browser-test--with-profile
+    ;; 1. Empty string domain in history-clear NEVER wipes all history
+    (egfx-browser-open "https://keep.example/1")
+    (egfx-browser-open "https://keep.example/2")
+    (should (= (egfx-browser-history-clear "") 0))
+    (should (= (egfx-browser-history-clear "   ") 0))
+    (should (= (length (egfx-browser-history-list)) 2))
+    ;; 2. Import cookies refuses empty domain filter for non-'all scopes
+    (should-error (egfx-browser-import-browser-cookies 'chrome "Default" 'domains "")
+                  :type 'user-error)
+    (with-temp-buffer
+      (should-error (egfx-browser-import-browser-cookies 'chrome "Default" 'current-site nil)
+                    :type 'user-error))
+    ;; 3. URL origin strips default :443 / :80 ports
+    (should (equal (egfx-browser--import-url-origin "https://example.com:443/a")
+                   "https://example.com"))
+    (should (equal (egfx-browser--import-url-origin "http://example.com:80/a")
+                   "http://example.com"))
+    ;; 4. Private tab refuses persistent bookmark & adblock site allowlist
+    (let ((priv (egfx-browser-open-private "https://secret.example/page")))
+      (with-current-buffer priv
+        (should-error (egfx-browser-bookmark-toggle) :type 'user-error)
+        (should-error (egfx-browser-adblock-toggle-site) :type 'user-error)))
+    ;; 5. Sidebar navigation bindings do not leak focus out to WebView scroll
+    (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "C-n")) #'next-line))
+    (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "C-p")) #'previous-line))
+    (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "C-g")) #'keyboard-quit))
+    ;; 6. Clip link insertion never corrupts previously inserted URLs
+    (let ((res (egfx-browser--clip-insert-links
+                "Visit a and then a again"
+                '((:text "a" :href "https://example.com/path/a"))
+                (lambda (lt lu) (format "[%s](%s)" lt lu)))))
+      (should (equal res "Visit [a](https://example.com/path/a) and then a again")))
+    ;; 7. Sessions round-trip :profile in SQLite
+    (egfx-browser--store-session-save
+     "prof-test"
+     (list (list :url "https://work.example/" :title "Work" :zoom 1.0
+                 :pinned nil :scroll-x 0 :scroll-y 0 :active t :profile "work")))
+    (let ((loaded (egfx-browser--store-session-load "prof-test")))
+      (should (= (length loaded) 1))
+      (should (equal (plist-get (car loaded) :profile) "work")))))
 
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

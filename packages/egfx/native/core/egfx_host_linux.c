@@ -1008,6 +1008,8 @@ lx_gtk_surface_get_wl_surface (void *gs)
 	return g_lx.gdk_wayland_window_get_wl_surface ? g_lx.gdk_wayland_window_get_wl_surface(gs) : NULL;
 }
 
+static void *lx_find_gtk_fixed (void *gtk_win);
+
 static double
 lx_score_gtk_win (void *w, const char *title_hint, double cw, double ch)
 {
@@ -1020,6 +1022,12 @@ lx_score_gtk_win (void *w, const char *title_hint, double cw, double ch)
 		ah = g_lx.gtk_widget_get_allocated_height ? g_lx.gtk_widget_get_allocated_height(w) : 0;
 	}
 	double score = (cw > 0 && ch > 0) ? (fabs((double) aw - cw) + fabs((double) ah - ch)) : 0.0;
+	/* Never let transient GtkDialog/tooltip/popup windows beat a real Emacs frame. */
+	if (!g_lx.is_gtk4 && !lx_find_gtk_fixed(w))
+		score += 100000.0;
+	const char *wtn = lx_gtype_name(w);
+	if (wtn && strstr(wtn, "Dialog") != NULL)
+		score += 50000.0;
 	if (title_hint && title_hint[0] && g_lx.gtk_window_get_title) {
 		const char *t = g_lx.gtk_window_get_title(w);
 		if (t && strcmp(t, title_hint) == 0) score -= 1000.0;

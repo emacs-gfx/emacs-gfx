@@ -449,16 +449,18 @@ icon on GUI frames while preserving TEXT as fallback."
   (let ((map (make-sparse-keymap)))
     (define-key map [header-line down-mouse-1] #'ignore)
     (define-key map [header-line mouse-1]
-                (lambda (event)
-                  (interactive "e")
-                  (let ((win (posn-window (event-start event))))
-                    (when (window-live-p win)
-                      (select-window win)))
-                  (when (and (derived-mode-p 'egfx-browser-mode)
-                             egfx-browser--web-focused
-                             (not (eq command #'egfx-browser-focus-emacs)))
-                    (egfx-browser-focus-emacs))
-                  (call-interactively command)))
+                (if disabled
+                    #'ignore
+                  (lambda (event)
+                    (interactive "e")
+                    (let ((win (posn-window (event-start event))))
+                      (when (window-live-p win)
+                        (select-window win)))
+                    (when (and (derived-mode-p 'egfx-browser-mode)
+                               egfx-browser--web-focused
+                               (not (eq command #'egfx-browser-focus-emacs)))
+                      (egfx-browser-focus-emacs))
+                    (call-interactively command))))
     (when (functionp shift-command)
       (define-key map [header-line S-down-mouse-1] #'ignore)
       (define-key map [header-line S-mouse-1]
@@ -592,7 +594,9 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                    `(:background ,warn :foreground ,pbg :weight bold
                                  :box (:line-width (0 . 4) :color ,warn))
                    "Raw-key passthrough active — click or press ESC / C-z to exit"
-                   #'egfx-browser-focus-emacs))
+                   #'egfx-browser-focus-emacs
+                   `(:background ,warn :foreground ,fg :weight bold
+                                 :box (:line-width (0 . 4) :color ,warn))))
                  ((and egfx-browser--web-focused
                        (or egfx-browser--input-active
                            (not egfx-browser-auto-focus)))
@@ -601,7 +605,9 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                    `(:background ,ok :foreground ,pbg :weight bold
                                  :box (:line-width (0 . 4) :color ,ok))
                    "Typing in web input — click or press ESC to return to Emacs"
-                   #'egfx-browser-focus-emacs))
+                   #'egfx-browser-focus-emacs
+                   `(:background ,ok :foreground ,fg :weight bold
+                                 :box (:line-width (0 . 4) :color ,ok))))
                  (t nil)))
          (sec-state (egfx-browser--security-state))
          (sec-pill (cond
@@ -769,9 +775,9 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                     "Command menu & shortcuts cheatsheet (? or C-c ;)"
                     #'egfx-browser-menu nav-hover
                     nil nil (list 'menu fg 28 22)))
-         (win-cols (max 56 (window-width)))
+         (win-cols (max 28 (window-width)))
          (left-str (concat tb-sp (or sb-part "") back tb-sp fwd tb-sp rld tb-gap))
-         (left-visual-cols (+ 13 (if sb-part 5 0)))
+         (left-visual-cols (+ 13 (if sb-part 5 0) (if egfx-browser--loading 4 0)))
          (right-str (concat pop-part audio-part zoom-part find-part dl-part tb-sp menu-btn))
          (right-visual-cols (+ (if (not (string-empty-p pop-part)) 9 0)
                                (if (not (string-empty-p audio-part)) 5 0)
@@ -802,7 +808,7 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                    (title-raw (if has-title
                                   (string-trim egfx-browser--title)
                                 (if has-url egfx-browser--url (egfx-browser--short-host egfx-browser--url))))
-                   (inner-budget (max 18 (- budget (string-width tags-str) 2)))
+                   (inner-budget (max 8 (- budget (string-width (string-replace "%%" "%" tags-str)) 2)))
                    (show-url-tail (and has-title has-url (>= inner-budget 36)))
                    (title-cap (if show-url-tail
                                   (min 38 (max 12 (/ (* inner-budget 42) 100)))
@@ -846,7 +852,8 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                    (badge-cols (string-width badge-tail))
                    (pill-head (concat pl-sp pl-sp tags-str pill-title pill-url))
                    (pill-tail (concat badge-tail bm-btn pl-sp))
-                   (used-cols (+ left-visual-cols (string-width pill-head) badge-cols 5 right-visual-cols 3))
+                   (pill-head-cols (string-width (string-replace "%%" "%" pill-head)))
+                   (used-cols (+ left-visual-cols pill-head-cols badge-cols 5 right-visual-cols 3))
                    (pill-flex
                     (if (and expand-p (display-graphic-p) (> (- win-cols used-cols) 2))
                         (propertize
@@ -1234,15 +1241,24 @@ Avoids entering recursive minibuffer prompts synchronously inside the
                (egfx-browser--record-navigation u egfx-browser--title)))
             ((and (stringp u) (not (string-empty-p u)))
              (unless (string= u "about:blank")
-               (let ((changed (not (equal u egfx-browser--url))))
+               (let* ((prev-u egfx-browser--url)
+                      (changed (not (equal u prev-u)))
+                      (base-changed
+                       (and changed
+                            (not (equal (car (split-string (or u "") "#"))
+                                        (car (split-string (or prev-u "") "#")))))))
                  (setq url-changed changed
                        egfx-browser--url u
                        egfx-browser--last-error nil
                        egfx-browser--error-url nil
                        egfx-browser--hover-url nil)
-                 (when changed
-                   (setq egfx-browser--reader-active nil
-                         egfx-browser--input-active nil
+                 (when base-changed
+                   (when egfx-browser--reader-active
+                     (setq egfx-browser--reader-active nil)
+                     (when egfx-browser--canvas
+                       (egfx-browser-eval-js
+                        "(function(){var r=document.getElementById('__egfx_reader_root');if(r&&r.parentNode)r.parentNode.removeChild(r);document.documentElement.removeAttribute('data-egfx-reader');document.documentElement.style.overflow='';})();")))
+                   (setq egfx-browser--input-active nil
                          egfx-browser--selection-active nil
                          egfx-browser--passthrough nil)
                    (egfx-browser--hints-clear-overlay (current-buffer))
@@ -1328,6 +1344,8 @@ Avoids entering recursive minibuffer prompts synchronously inside the
                 (msg (or (plist-get ev :message) "Navigation failed"))
                 (tls (and (plist-get ev :tls) t))
                 (crash (and (plist-get ev :crash) t)))
+           (unless egfx-browser--error-page-active
+             (setq egfx-browser--url-before-error egfx-browser--url))
            (setq egfx-browser--url url
                  egfx-browser--error-url url
                  egfx-browser--loading nil
@@ -1936,9 +1954,9 @@ Private buffers use non-persistent OS WebView storage and never record
 history, per-origin zoom, site permissions, downloads, undo-close, or
 sessions into SQLite."
   (interactive
-   (list (read-string "Private URL or search: " nil 'egfx-browser--url-history
-                      egfx-browser-home-url)
-         current-prefix-arg))
+   (let ((history-add-new-input nil))
+     (list (read-string "Private URL or search: " nil nil egfx-browser-home-url)
+           current-prefix-arg)))
   (egfx-browser--open-with-options url-or-query
                                    :other-window other-window
                                    :private t))
@@ -2005,13 +2023,21 @@ assets, and OTHER-WINDOW displays in another window."
 (defun egfx-browser-goto (url-or-query)
   "Navigate the current `egfx-browser' buffer to URL-OR-QUERY."
   (interactive
-   (list (egfx-browser--omnibar-read "Go to URL, bookmark, history, or search: "
-                                     nil t)))
-  (if (and (consp url-or-query) (eq (car url-or-query) 'buffer)
-           (buffer-live-p (cdr url-or-query)))
-      (progn
-        (switch-to-buffer (cdr url-or-query))
-        (plist-get (egfx-browser-state (cdr url-or-query)) :url))
+   (progn
+     (egfx-browser--ensure-buffer)
+     (let ((history-add-new-input (not egfx-browser--private)))
+       (list (egfx-browser--omnibar-read "Go to URL, bookmark, history, or search: "
+                                         nil t)))))
+  (cond
+   ((and (consp url-or-query) (eq (car url-or-query) 'buffer)
+         (buffer-live-p (cdr url-or-query)))
+    (switch-to-buffer (cdr url-or-query))
+    (plist-get (egfx-browser-state (cdr url-or-query)) :url))
+   ((and (called-interactively-p 'any)
+         (or (null url-or-query)
+             (and (stringp url-or-query) (string-empty-p (string-trim url-or-query)))))
+    egfx-browser--url)
+   (t
     (egfx-browser--ensure-buffer)
     (let ((prev egfx-browser--url)
           (url (egfx-browser--normalize-target url-or-query)))
@@ -2033,18 +2059,21 @@ assets, and OTHER-WINDOW displays in another window."
       (egfx-browser--record-navigation url "" t)
       (cond
        (egfx-browser--canvas
+        (egfx-browser--enhance-sync-buffer (current-buffer) nil)
         (egfx-browser--call egfx-browser--canvas 'load-url url))
        ((not egfx-browser--pending-load)
         (egfx-browser--render-unavailable-notice url)))
       (egfx-browser--refresh-chrome)
       (egfx-browser--tabs-refresh-buffer)
-      url)))
+      url))))
 
 (defun egfx-browser-edit-url ()
   "Edit the current page's URL in the minibuffer and navigate to it."
   (interactive)
   (egfx-browser--ensure-buffer)
-  (let ((next (read-string "URL: " egfx-browser--url 'egfx-browser--url-history)))
+  (let* ((history-add-new-input (not egfx-browser--private))
+         (next (read-string "URL: " egfx-browser--url
+                            (unless egfx-browser--private 'egfx-browser--url-history))))
     (unless (string-empty-p (string-trim next))
       (egfx-browser-goto next))))
 
@@ -2052,24 +2081,26 @@ assets, and OTHER-WINDOW displays in another window."
   "Navigate backward in the current browser buffer's history."
   (interactive)
   (egfx-browser--ensure-buffer)
-  (setq egfx-browser--error-page-active nil
-        egfx-browser--last-error nil
-        egfx-browser--error-url nil)
   (let ((ok (egfx-browser--call egfx-browser--canvas 'back)))
-    (when (and (not ok) (called-interactively-p 'any))
-      (message "Already at oldest page in this tab"))
+    (if ok
+        (setq egfx-browser--error-page-active nil
+              egfx-browser--last-error nil
+              egfx-browser--error-url nil)
+      (when (called-interactively-p 'any)
+        (message "Already at oldest page in this tab")))
     ok))
 
 (defun egfx-browser-forward ()
   "Navigate forward in the current browser buffer's history."
   (interactive)
   (egfx-browser--ensure-buffer)
-  (setq egfx-browser--error-page-active nil
-        egfx-browser--last-error nil
-        egfx-browser--error-url nil)
   (let ((ok (egfx-browser--call egfx-browser--canvas 'forward)))
-    (when (and (not ok) (called-interactively-p 'any))
-      (message "Already at newest page in this tab"))
+    (if ok
+        (setq egfx-browser--error-page-active nil
+              egfx-browser--last-error nil
+              egfx-browser--error-url nil)
+      (when (called-interactively-p 'any)
+        (message "Already at newest page in this tab")))
     ok))
 
 (defun egfx-browser-reload (&optional ignore-cache)
@@ -2281,8 +2312,12 @@ Defaults to `egfx-browser-scroll-step'."
 (defun egfx-browser-find (query &optional backward)
   "Find QUERY inside the current web page (reverse when BACKWARD is non-nil)."
   (interactive
-   (list (read-string "Find in page: " egfx-browser--find-query 'egfx-browser--find-history)
-         nil))
+   (progn
+     (egfx-browser--ensure-buffer)
+     (let ((history-add-new-input (not egfx-browser--private)))
+       (list (read-string "Find in page: " egfx-browser--find-query
+                          (unless egfx-browser--private 'egfx-browser--find-history))
+             nil))))
   (egfx-browser--ensure-buffer)
   (if (or (null query) (string-empty-p query))
       (egfx-browser-find-clear)
@@ -2296,8 +2331,11 @@ Defaults to `egfx-browser-scroll-step'."
 (defun egfx-browser-find-backward (query)
   "Find QUERY backward inside the current web page."
   (interactive
-   (list (read-string "Find backward in page: "
-                      egfx-browser--find-query 'egfx-browser--find-history)))
+   (progn
+     (egfx-browser--ensure-buffer)
+     (let ((history-add-new-input (not egfx-browser--private)))
+       (list (read-string "Find backward in page: " egfx-browser--find-query
+                          (unless egfx-browser--private 'egfx-browser--find-history))))))
   (egfx-browser-find query t))
 
 (defun egfx-browser-find-next ()

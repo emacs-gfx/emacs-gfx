@@ -2220,6 +2220,8 @@ egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoch)
 	return true;
 }
 
+static bool lx_wv_is_live (egfx_wv_t *wv);
+
 typedef struct {
 	egfx_wv_t *wv;
 	int64_t    req_id;
@@ -2237,7 +2239,7 @@ lx_on_cookie_added (void *source_object, void *res, void *user_data)
 		return;
 	b->remaining--;
 	if (b->remaining <= 0) {
-		if (b->req_id > 0 && b->wv && !b->wv->destroyed && b->wv->cbs.on_cookies_result)
+		if (b->req_id > 0 && lx_wv_is_live(b->wv) && b->wv->cbs.on_cookies_result)
 			b->wv->cbs.on_cookies_result(b->wv->cb_ctx, b->req_id, true, b->applied, "");
 		free(b);
 	}
@@ -2258,7 +2260,8 @@ egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id,
 	int valid = 0;
 	for (size_t i = 0; i < ncookies; i++) {
 		if (cookies[i].name && cookies[i].name[0]
-		    && cookies[i].domain && cookies[i].domain[0])
+		    && cookies[i].domain && cookies[i].domain[0]
+		    && !(cookies[i].expires > 0.0 && cookies[i].expires <= now))
 			valid++;
 	}
 	if (valid == 0) {
@@ -2280,10 +2283,14 @@ egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id,
 		const egfx_wv_cookie_t *c = &cookies[i];
 		if (!c->name || !c->name[0] || !c->domain || !c->domain[0])
 			continue;
+		if (c->expires > 0.0 && c->expires <= now)
+			continue;
 		int max_age = -1;
 		if (c->expires > 0.0) {
 			double diff = c->expires - now;
-			max_age = diff > 1.0 ? (diff > 2000000000.0 ? 2000000000 : (int) diff) : 1;
+			max_age = diff > 2000000000.0 ? 2000000000 : (int) diff;
+			if (max_age < 1)
+				max_age = 1;
 		}
 		void *sc = g_wk.soup_cookie_new(
 			c->name, c->value ? c->value : "",
@@ -2296,15 +2303,19 @@ egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id,
 			}
 			continue;
 		}
+		bool want_none = (c->same_site && c->same_site[0]
+		                  && strcasecmp(c->same_site, "None") == 0);
 		if (g_wk.soup_cookie_set_http_only)
 			g_wk.soup_cookie_set_http_only(sc, c->http_only ? 1 : 0);
 		if (g_wk.soup_cookie_set_secure)
-			g_wk.soup_cookie_set_secure(sc, c->secure ? 1 : 0);
+			g_wk.soup_cookie_set_secure(sc, (c->secure || want_none) ? 1 : 0);
 		if (g_wk.soup_cookie_set_same_site && c->same_site && c->same_site[0]) {
-			int pol = 0;
+			int pol = -1;
 			if (strcasecmp(c->same_site, "Lax") == 0) pol = 1;
 			else if (strcasecmp(c->same_site, "Strict") == 0) pol = 2;
-			g_wk.soup_cookie_set_same_site(sc, pol);
+			else if (want_none) pol = 0;
+			if (pol >= 0)
+				g_wk.soup_cookie_set_same_site(sc, pol);
 		}
 		g_wk.wk_cookie_add(cm, sc, NULL,
 		                   batch ? lx_on_cookie_added : NULL,

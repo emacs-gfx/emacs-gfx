@@ -3049,10 +3049,13 @@ bool egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id,
 	if (FAILED(wv->view13->lpVtbl->get_CookieManager(wv->view13, &cm_raw)) || !cm_raw)
 		return false;
 	ICoreWebView2CookieManager *cm = (ICoreWebView2CookieManager *) cm_raw;
+	double now = (double) time(NULL);
 	int applied = 0;
 	for (size_t i = 0; i < ncookies; i++) {
 		const egfx_wv_cookie_t *c = &cookies[i];
 		if (!c->name || !c->name[0] || !c->domain || !c->domain[0])
+			continue;
+		if (c->expires > 0.0 && c->expires <= now)
 			continue;
 		wchar_t *wn = utf8_to_wide(c->name);
 		wchar_t *wv_s = utf8_to_wide(c->value ? c->value : "");
@@ -3061,15 +3064,19 @@ bool egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id,
 		if (wn && wv_s && wd && wp) {
 			ICoreWebView2Cookie *ck = NULL;
 			if (SUCCEEDED(cm->lpVtbl->CreateCookie(cm, wn, wv_s, wd, wp, &ck)) && ck) {
+				bool want_none = (c->same_site && c->same_site[0]
+				                  && _stricmp(c->same_site, "None") == 0);
 				if (c->expires > 0.0)
 					ck->lpVtbl->put_Expires(ck, c->expires);
 				ck->lpVtbl->put_IsHttpOnly(ck, c->http_only ? TRUE : FALSE);
-				ck->lpVtbl->put_IsSecure(ck, c->secure ? TRUE : FALSE);
+				ck->lpVtbl->put_IsSecure(ck, (c->secure || want_none) ? TRUE : FALSE);
 				if (c->same_site && c->same_site[0]) {
-					int ss = 0;
+					int ss = -1;
 					if (_stricmp(c->same_site, "Lax") == 0) ss = 1;
 					else if (_stricmp(c->same_site, "Strict") == 0) ss = 2;
-					ck->lpVtbl->put_SameSite(ck, ss);
+					else if (want_none) ss = 0;
+					if (ss >= 0)
+						ck->lpVtbl->put_SameSite(ck, ss);
 				}
 				if (SUCCEEDED(cm->lpVtbl->AddOrUpdateCookie(cm, ck)))
 					applied++;

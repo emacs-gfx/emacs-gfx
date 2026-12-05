@@ -6,7 +6,10 @@ that respects print-level/print-length and a hard byte cap, and runs of one
 checkout are serialized through an advisory lock.
 """
 import argparse
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import json
 import os
@@ -45,6 +48,8 @@ def acquire_lock(root, wait):
     handle = os.fdopen(os.open(lockfile, os.O_RDWR | os.O_CREAT, 0o600), 'r+')
     deadline = time.monotonic() + wait
     waiting = False
+    if fcntl is None:
+        return handle
     while True:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)

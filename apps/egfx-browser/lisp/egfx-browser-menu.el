@@ -195,7 +195,8 @@
                                (frame-live-p egfx-browser--menu-frame))
                       (ignore-errors (delete-frame egfx-browser--menu-frame t)))
                     (let ((default-frame-alist nil)
-                          (window-system-default-frame-alist nil))
+                          (window-system-default-frame-alist nil)
+                          (after-make-frame-functions nil))
                       (make-frame
                        `((parent-frame . ,parent)
                          (egfx-browser-menu-frame . t)
@@ -303,17 +304,17 @@
   (when (derived-mode-p 'egfx-browser-mode)
     (setq egfx-browser--menu-source-buffer (current-buffer))
     (when egfx-browser--web-focused
-      (egfx-browser-focus-emacs)))
-  (setq-local transient-mode-line-format
-              (if (and (eq egfx-browser-menu-display 'child-frame)
-                       (display-graphic-p))
-                  nil
-                (default-value 'transient-mode-line-format)))
-  (setq-local transient-display-buffer-action
-              '(egfx-browser--menu-display-buffer
-                (dedicated . t)
-                (inhibit-same-window . t)
-                (inhibit-switch-frame . t))))
+      (egfx-browser-focus-emacs))
+    (setq-local transient-mode-line-format
+                (if (and (eq egfx-browser-menu-display 'child-frame)
+                         (display-graphic-p))
+                    nil
+                  (default-value 'transient-mode-line-format)))
+    (setq-local transient-display-buffer-action
+                '(egfx-browser--menu-display-buffer
+                  (dedicated . t)
+                  (inhibit-same-window . t)
+                  (inhibit-switch-frame . t)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Live Dynamic Labels for Transient Entries
@@ -400,8 +401,11 @@
 (defun egfx-browser--menu-privacy-label ()
   "Return dynamic label showing active profile and proxy summary."
   (with-current-buffer (egfx-browser--menu-target-buffer)
-    (let ((prof (or egfx-browser--profile-name "default"))
-          (px (or egfx-browser--proxy egfx-browser-proxy)))
+    (let ((prof (if (derived-mode-p 'egfx-browser-mode)
+                    (or egfx-browser--profile-name "default")
+                  (egfx-browser--active-profile-name)))
+          (px (or (and (derived-mode-p 'egfx-browser-mode) egfx-browser--proxy)
+                  egfx-browser-proxy)))
       (if px
           (format "Privacy / Profile [%s, proxy]..." prof)
         (format "Privacy / Profile [%s]..." prof)))))
@@ -485,7 +489,8 @@
      :description egfx-browser--menu-font-label)
     ("r" "Reset site font override" egfx-browser-font-reset-site)
     ("D" egfx-browser-dark-mode-engine-set
-     :description egfx-browser--menu-dark-engine-label)]]
+     :description egfx-browser--menu-dark-engine-label)
+    ("R" "Reset site dark mode override" egfx-browser-dark-mode-reset-site)]]
   (interactive)
   (egfx-browser--menu-setup 'egfx-browser-tools-menu))
 

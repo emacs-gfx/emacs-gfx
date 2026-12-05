@@ -132,6 +132,8 @@ plist with `:kind', `:url', `:buffer', and `:annotation'."
               (name (nth 1 eng)))
           (add-cand (concat prefix " ")
                     (list :kind 'search
+                          :prefix prefix
+                          :name name
                           :url (concat prefix " ")
                           :annotation (propertize (format " [SEARCH %s]" name) 'face 'font-lock-keyword-face))))))
     (cons (nreverse order) table)))
@@ -153,14 +155,19 @@ and ALLOW-SWITCH-BUFFER is non-nil, or a target string."
                         . ,(lambda (cand)
                              (or (plist-get (gethash cand table) :annotation) ""))))
                    (complete-with-action action cands string pred))))
-         (pick (completing-read prompt coll nil nil initial-input
-                                'egfx-browser--url-history default))
+         (hist (when history-add-new-input 'egfx-browser--url-history))
+         (pick (completing-read prompt coll nil nil initial-input hist default))
          (meta (gethash pick table)))
     (cond
      ((and meta (eq (plist-get meta :kind) 'buffer)
            allow-switch-buffer
            (buffer-live-p (plist-get meta :buffer)))
       (cons 'buffer (plist-get meta :buffer)))
+     ((and meta (eq (plist-get meta :kind) 'search))
+      (let ((q (string-trim (read-string (format "%s search: " (or (plist-get meta :name) "Web"))))))
+        (if (string-empty-p q)
+            ""
+          (concat (plist-get meta :prefix) " " q))))
      ((and meta (stringp (plist-get meta :url)))
       (plist-get meta :url))
      (t pick))))

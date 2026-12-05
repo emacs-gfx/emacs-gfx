@@ -12,6 +12,10 @@
    Free Software Foundation, either version 3 of the License, or (at your
    option) any later version.  */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <emacs-module.h>
 
 #include <ctype.h>

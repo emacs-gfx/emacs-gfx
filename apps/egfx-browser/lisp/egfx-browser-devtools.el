@@ -362,8 +362,8 @@ When CALLBACK is non-nil, calls `(funcall CALLBACK OK PATH ERROR)' on finish."
         (egfx-browser--console-record 'input expr target)
         (with-current-buffer target
           (egfx-browser-eval-js
-           (format "(function(){var __r=(%s);if(typeof __r==='object'&&__r!==null){try{return JSON.stringify(__r);}catch(e){}}return __r===undefined?'undefined':String(__r);})()"
-                   expr)
+           (format "(function(__c){var __r;try{__r=(0,eval)('('+__c+')');}catch(__e){__r=(0,eval)(__c);}if(typeof __r==='object'&&__r!==null){try{return JSON.stringify(__r);}catch(e){}}return __r===undefined?'undefined':String(__r);})(%s)"
+                   (json-encode expr))
            (lambda (ok val)
              (egfx-browser--console-record (if ok 'result 'error)
                                            (or val "")

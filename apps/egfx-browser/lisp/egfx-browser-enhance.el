@@ -435,20 +435,20 @@ return true;}\n"
                 (concat "if(!window.DarkReader){\n" raw "\n}\n"))))))
 
 (defun egfx-browser--font-quote-family (family)
-  "Quote CSS font FAMILY names unless generic or already quoted."
+  "Quote and sanitize CSS font FAMILY names unless generic."
   (let ((generics '("sans-serif" "serif" "monospace" "ui-monospace"
                     "ui-sans-serif" "ui-serif" "system-ui" "-apple-system"
-                    "BlinkMacSystemFont" "cursive" "fantasy")))
+                    "blinkmacsystemfont" "cursive" "fantasy")))
     (mapconcat
      (lambda (part)
-       (let ((p (string-trim part)))
+       (let* ((raw (string-trim (replace-regexp-in-string "[;{}\\\\]" "" part)))
+              (unq (replace-regexp-in-string "\\`[\"']\\|[\"']\\'" "" raw))
+              (low (downcase unq)))
          (cond
-          ((string-empty-p p) "")
-          ((or (member p generics)
-               (string-prefix-p "\"" p)
-               (string-prefix-p "'" p))
-           p)
-          (t (format "\"%s\"" (replace-regexp-in-string "\"" "" p))))))
+          ((string-empty-p unq) "")
+          ((member low generics)
+           (if (string= low "blinkmacsystemfont") "BlinkMacSystemFont" low))
+          (t (format "\"%s\"" (replace-regexp-in-string "\"" "" unq))))))
      (split-string (or family "") "," t)
      ", ")))
 
@@ -492,29 +492,58 @@ return true;}\n"
            (egfx-browser--font-expand-aliases egfx-browser-font-mono-cjk)
            '("ui-monospace" "monospace"))))
 
+(defun egfx-browser--font-family-name (obj)
+  "Extract clean string family name from font-object/spec/symbol/string OBJ."
+  (let ((raw (cond
+              ((null obj) nil)
+              ((eq obj 'unspecified) nil)
+              ((stringp obj) obj)
+              ((symbolp obj) (symbol-name obj))
+              ((fontp obj) (let ((f (font-get obj :family)))
+                             (if (symbolp f) (symbol-name f) (and (stringp f) f))))
+              (t nil))))
+    (when (and (stringp raw)
+               (not (string-empty-p (string-trim raw)))
+               (not (string= (downcase (string-trim raw)) "unspecified")))
+      (string-trim raw))))
+
 (defun egfx-browser--font-resolve-emacs-frame ()
   "Resolve Latin, CJK (`han'), and fixed-pitch families from the live frame."
-  (let* ((f (selected-frame))
-         (lat (or (ignore-errors (font-get (face-attribute 'default :font f) :family))
+  (let* ((f (or (frame-parent (selected-frame)) (selected-frame)))
+         (win (frame-selected-window f))
+         (lat (or (ignore-errors
+                    (egfx-browser--font-family-name (face-attribute 'default :font f)))
+                  (ignore-errors
+                    (let ((fam (face-attribute 'default :family f t)))
+                      (and (stringp fam) (not (string= fam "unspecified")) fam)))
                   "PragmataPro"))
          (cjk (or (ignore-errors
+                    (and (window-live-p win)
+                         (egfx-browser--font-family-name (font-at 0 win "中"))))
+                  (ignore-errors
                     (let* ((fs (frame-parameter f 'font))
                            (spec (and fs (fontset-font fs ?中))))
                       (cond
-                       ((vectorp spec) (aref spec 0))
-                       ((and (consp spec) (stringp (car spec))) (car spec))
-                       ((fontp spec) (font-get spec :family)))))
+                       ((vectorp spec) (egfx-browser--font-family-name (aref spec 0)))
+                       ((consp spec) (egfx-browser--font-family-name (car spec)))
+                       (t (egfx-browser--font-family-name spec)))))
                   "LXGW WenKai"))
-         (mono (or (ignore-errors
-                     (let ((fp (face-attribute 'fixed-pitch :family f t)))
-                       (and (stringp fp) (not (string= fp "unspecified")) fp)))
-                   lat)))
-    (list :latin (format "%s" lat)
-          :cjk (format "%s" cjk)
-          :mono-latin (format "%s" mono)
-          :mono-cjk (if (string-match-p "LXGW WenKai" (format "%s" cjk))
+         (fp-raw (or (ignore-errors
+                       (egfx-browser--font-family-name (face-attribute 'fixed-pitch :font f)))
+                     (ignore-errors
+                       (let ((fp (face-attribute 'fixed-pitch :family f t)))
+                         (and (stringp fp) (not (string= fp "unspecified")) fp)))))
+         (mono (if (and fp-raw
+                        (not (member (downcase fp-raw)
+                                     '("monospace" "sans serif" "serif" "default"))))
+                   fp-raw
+                 lat)))
+    (list :latin lat
+          :cjk cjk
+          :mono-latin mono
+          :mono-cjk (if (string-match-p "LXGW WenKai" cjk)
                         "LXGW WenKai Mono"
-                      (format "%s" cjk)))))
+                      cjk))))
 
 (defun egfx-browser--font-site-override (url &optional buffer)
   "Return per-origin custom font override (`on', `off', or nil) for URL."
@@ -785,8 +814,9 @@ keep dark pages completely flash-free during font or style updates."
     (egfx-browser--enhance-sync-all t)))
 
 (defun egfx-browser--on-theme-change (&rest _args)
-  "Re-sync browser chrome, sidebar, popover, and dark mode on theme change."
-  (egfx-browser--apply-theme-change)
+  "Coalesce browser chrome and dark-mode re-sync until theme switch finishes.
+Defers work to the next event turn so `disable-theme-functions' followed by
+`enable-theme-functions' never flashes dark tabs white in between."
   (unless (timerp egfx-browser--theme-refresh-timer)
     (setq egfx-browser--theme-refresh-timer
           (run-at-time 0 nil #'egfx-browser--apply-theme-change))))
@@ -947,7 +977,7 @@ ENGINE is `darkreader' (native-first + Dark Reader), `native', or
                      (complete-with-action action (mapcar #'car descs) str pred)))))
      (list (intern (completing-read
                     (format "Dark mode engine (current: %s): " cur)
-                    table nil t)))))
+                    table nil t nil nil cur)))))
   (unless (memq engine '(darkreader native force-darkreader))
     (user-error "Unsupported dark mode engine: %S" engine))
   (setq egfx-browser-dark-mode-engine engine
@@ -956,6 +986,24 @@ ENGINE is `darkreader' (native-first + Dark Reader), `native', or
   (when (called-interactively-p 'any)
     (message "Browser dark mode engine set to %s" engine))
   engine)
+
+(defun egfx-browser-dark-mode-reset-site ()
+  "Clear the persisted per-site dark mode override for the current origin."
+  (interactive)
+  (egfx-browser--ensure-buffer)
+  (if (or egfx-browser--private
+          (not (egfx-browser--store-trackable-url-p egfx-browser--url)))
+      (setq egfx-browser--dark-mode-override nil)
+    (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
+      (egfx-browser--store-site-pref-set
+       (egfx-browser--origin-of egfx-browser--url)
+       'dark-mode nil)))
+  (egfx-browser--enhance-sync-buffer (current-buffer) t t)
+  (when (called-interactively-p 'any)
+    (message "Reset site dark mode override (%s -> global %s)"
+             (egfx-browser--origin-of egfx-browser--url)
+             egfx-browser-dark-mode))
+  t)
 
 (defun egfx-browser-font-toggle (&optional global)
   "Toggle custom CJK/Latin web fonts for the current site.
@@ -1030,7 +1078,9 @@ buffer where custom fonts are off, activates them on the current site."
           (pick (completing-read
                  (format "Web font preset [%s + %s]: "
                          egfx-browser-font-latin egfx-browser-font-cjk)
-                 table nil t)))
+                 table nil t nil nil (car choices))))
+     (when (string-empty-p (string-trim (or pick "")))
+       (user-error "Font selection canceled"))
      (if (string= pick "custom")
          (let* ((fams (ignore-errors (sort (cl-remove-duplicates (font-family-list) :test #'equal) #'string<)))
                 (l (egfx-browser--font-read-family
@@ -1056,13 +1106,17 @@ buffer where custom fonts are off, activates them on the current site."
                          :cjk (or cjk egfx-browser-font-cjk)
                          :mono-latin (or mono-latin egfx-browser-font-mono-latin)
                          :mono-cjk (or mono-cjk egfx-browser-font-mono-cjk))))))
-    (when (stringp (plist-get vals :latin))
+    (when (and (stringp (plist-get vals :latin))
+               (not (string-empty-p (string-trim (plist-get vals :latin)))))
       (setq egfx-browser-font-latin (string-trim (plist-get vals :latin))))
-    (when (stringp (plist-get vals :cjk))
+    (when (and (stringp (plist-get vals :cjk))
+               (not (string-empty-p (string-trim (plist-get vals :cjk)))))
       (setq egfx-browser-font-cjk (string-trim (plist-get vals :cjk))))
-    (when (stringp (plist-get vals :mono-latin))
+    (when (and (stringp (plist-get vals :mono-latin))
+               (not (string-empty-p (string-trim (plist-get vals :mono-latin)))))
       (setq egfx-browser-font-mono-latin (string-trim (plist-get vals :mono-latin))))
-    (when (stringp (plist-get vals :mono-cjk))
+    (when (and (stringp (plist-get vals :mono-cjk))
+               (not (string-empty-p (string-trim (plist-get vals :mono-cjk)))))
       (setq egfx-browser-font-mono-cjk (string-trim (plist-get vals :mono-cjk))))
     ;; Auto-enable on current browser page when interactively selecting a font
     (when (and (called-interactively-p 'any)
@@ -1163,7 +1217,9 @@ var byline=(byMeta&&(byMeta.content||byMeta.innerText)||'').trim().slice(0,120);
 var blocks=[];
 var walker=clone.querySelectorAll('h1,h2,h3,h4,p,li,blockquote,pre');
 for(var i=0;i<walker.length;i++){
-  var n=walker[i],t=(n.innerText||'').trim();
+  var n=walker[i];
+  if(n.parentElement&&n.parentElement.closest&&n.parentElement.closest('blockquote,li,pre'))continue;
+  var t=(n.innerText||'').trim();
   if(!t)continue;
   var links=[];
   var la=n.querySelectorAll('a[href]');
@@ -1200,6 +1256,8 @@ if(renderOverlay){
   var body=document.createElement('div');
   body.className='__egfx_reader_body';
   body.innerHTML=clone.innerHTML;
+  var styled=body.querySelectorAll('[style]');
+  for(var i=0;i<styled.length;i++){styled[i].style.color='';styled[i].style.background='';styled[i].style.backgroundColor='';}
   var imgs=body.querySelectorAll('img');
   for(var i=0;i<imgs.length;i++){imgs[i].style.maxWidth='100%%';imgs[i].style.height='auto';}
   var pres=body.querySelectorAll('pre,code');
@@ -1280,15 +1338,21 @@ IN-EMACS (`C-u R'), extracts the article into a native Emacs buffer."
   (interactive "P")
   (egfx-browser--ensure-buffer)
   (let* ((buf (current-buffer))
-         (bg (egfx-browser--safe-css-color
-              (face-background 'default nil t)
-              (if (egfx-browser--emacs-dark-p) "#16181d" "#fafaf9")))
-         (dark (or (egfx-browser--emacs-dark-p)
+         (emacs-dark (egfx-browser--emacs-dark-p buf))
+         (dark (or emacs-dark
                    (eq (egfx-browser--dark-mode-effective buf) 'dark)))
+         (bg (if (eq (and emacs-dark t) (and dark t))
+                 (egfx-browser--safe-css-color
+                  (face-background 'default nil t)
+                  (if dark "#16181d" "#fafaf9"))
+               (if dark "#16181d" "#fafaf9")))
+         (fg (if (eq (and emacs-dark t) (and dark t))
+                 (egfx-browser--safe-css-color
+                  (face-foreground 'default nil t)
+                  (if dark "#e5e7eb" "#1c1917"))
+               (if dark "#e5e7eb" "#1c1917")))
          (theme (list :bg bg
-                      :fg (egfx-browser--safe-css-color
-                           (face-foreground 'default nil t)
-                           (if dark "#e5e7eb" "#1c1917"))
+                      :fg fg
                       :muted (if dark "#9ca3af" "#57534e")
                       :accent (if dark "#60a5fa" "#2563eb")
                       :border (if dark "rgba(255,255,255,0.14)" "rgba(0,0,0,0.12)")
