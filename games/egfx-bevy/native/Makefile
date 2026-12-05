@@ -36,7 +36,7 @@ else ifeq ($(PLATFORM),windows)
   CC := gcc
   SHLIB_EXT := dll
   EMACS_INC ?= $(if $(EMACS_ROOT),$(EMACS_ROOT)/include,$(shell $(EMACS) -Q --batch --eval '(let ((f (locate-file "emacs-module.h" (list (expand-file-name "../include" invocation-directory) (expand-file-name "../../../include" invocation-directory) (expand-file-name "../include" data-directory) (expand-file-name "../../../../include" data-directory))))) (when f (princ (directory-file-name (file-name-directory f)))))' 2>/dev/null))
-  LDFLAGS   := -shared -ld3d12 -ldxgi -ld3dcompiler -luser32 -lgdi32 -lole32 -lws2_32 -luserenv -lbcrypt -lntdll -lm
+  LDFLAGS   := -shared -ld3d12 -ldxgi -ld3dcompiler -luser32 -lgdi32 -lole32 -lws2_32 -luserenv -lbcrypt -lntdll -ladvapi32 -lopengl32 -lpropsys -lruntimeobject -lsynchronization -lm
 else
   SHLIB_EXT := so
   EMACS_INC ?= $(shell \

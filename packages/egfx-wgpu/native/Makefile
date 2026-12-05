@@ -87,7 +87,7 @@ else ifeq ($(UNAME),Windows)
     CC := gcc
     MODULE_EXT := dll
     RUST_LIB := $(RUST_OUT_DIR)/libegfx_wgpu_core.a
-    LDFLAGS := -shared -luser32 -lole32 -lws2_32 -luserenv -lbcrypt -lntdll -ladvapi32 -ld3dcompiler -ldxgi -ld3d12 -lm
+    LDFLAGS := -shared -luser32 -lgdi32 -lole32 -lws2_32 -luserenv -lbcrypt -lntdll -ladvapi32 -ld3dcompiler -ldxgi -ld3d12 -lopengl32 -lpropsys -lruntimeobject -lsynchronization -lm
     EMACS_INCLUDE ?= $(shell $(EMACS) -Q --batch --eval '(let ((f (locate-file "emacs-module.h" (list (expand-file-name "../include" invocation-directory) (expand-file-name "../../../include" invocation-directory) (expand-file-name "../include" data-directory) (expand-file-name "../../../../include" data-directory))))) (when f (princ (directory-file-name (file-name-directory f)))))' 2>/dev/null)
 else
     MODULE_EXT := so
