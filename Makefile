@@ -2,7 +2,7 @@
 EMACS ?= emacs
 PYTHON ?= python3
 
-PACKAGES := packages/egfx apps/egfx-browser
+PACKAGES := packages/egfx apps/egfx-browser apps/egfx-retro
 
 .PHONY: all check compile test native clean autoloads site-build site-dev
 
@@ -29,6 +29,7 @@ check:
 native:
 	$(MAKE) -C packages/egfx native-build EMACS="$(EMACS)"
 	$(MAKE) -C apps/egfx-browser native EMACS="$(EMACS)"
+	$(MAKE) -C apps/egfx-retro native EMACS="$(EMACS)"
 
 autoloads:
 	$(PYTHON) scripts/dev-autoloads.py --root . --emacs "$(EMACS)"

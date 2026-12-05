@@ -15,6 +15,13 @@
       "branch": "main",
       "repo": "emacs-gfx/egfx-browser",
       "url": "https://github.com/emacs-gfx/egfx-browser.git"
+    },
+    "egfx-retro": {
+      "path": "apps/egfx-retro",
+      "role": "application",
+      "branch": "main",
+      "repo": "emacs-gfx/egfx-retro",
+      "url": "https://github.com/emacs-gfx/egfx-retro.git"
     }
   }
 }
