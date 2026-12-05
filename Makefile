@@ -2,7 +2,7 @@
 EMACS ?= emacs
 PYTHON ?= python3
 
-PACKAGES := packages/egfx packages/egfx-audio packages/egfx-wgpu packages/egfx-game apps/egfx-browser apps/egfx-retro apps/egfx-webgame games/egfx-doom games/egfx-platformer games/egfx-bevy
+PACKAGES := packages/egfx packages/egfx-audio packages/egfx-wgpu packages/egfx-game apps/egfx-browser apps/egfx-retro apps/egfx-webgame apps/egfx-arcade games/egfx-doom games/egfx-platformer games/egfx-bevy
 
 .PHONY: all check compile test native clean autoloads site-build site-dev
 

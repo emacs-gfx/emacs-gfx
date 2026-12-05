@@ -58,6 +58,14 @@
       "url": "https://github.com/emacs-gfx/egfx-webgame.git",
       "project": false
     },
+    "egfx-arcade": {
+      "path": "apps/egfx-arcade",
+      "role": "application",
+      "branch": "main",
+      "repo": "emacs-gfx/egfx-arcade",
+      "url": "https://github.com/emacs-gfx/egfx-arcade.git",
+      "project": false
+    },
     "egfx-doom": {
       "path": "games/egfx-doom",
       "role": "game",
