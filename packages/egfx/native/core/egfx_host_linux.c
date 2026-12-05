@@ -23,6 +23,7 @@
 
 #define _GNU_SOURCE
 #include "egfx_internal.h"
+#include "egfx_gamepad.h"
 #include "egfx_keymap.h"
 #include "egfx_vk_mini.h"
 
@@ -1297,6 +1298,8 @@ lx_drain_x11_events (egfx_host_t *h, egfx_pointer_mode_t pmode,
 		if (xev.type == LX_MOTION_NOTIFY) {
 			ev.type = EGFX_EV_POINTER_MOVE;
 			egfx_mutex_lock(&h->surf->mu);
+			ev.dx = ev.x - h->surf->mouse_x;
+			ev.dy = ev.y - h->surf->mouse_y;
 			h->surf->mouse_x = ev.x;
 			h->surf->mouse_y = ev.y;
 			egfx_mutex_unlock(&h->surf->mu);
@@ -1314,8 +1317,12 @@ lx_drain_x11_events (egfx_host_t *h, egfx_pointer_mode_t pmode,
 				ev.type = (xev.type == LX_BUTTON_PRESS) ? EGFX_EV_POINTER_DOWN : EGFX_EV_POINTER_UP;
 				ev.code = b;
 				ev.clicks = (xev.type == LX_BUTTON_PRESS) ? 1u : 0u;
-				if (xev.type == LX_BUTTON_PRESS && kmode == EGFX_KEYBOARD_RAW && g_lx.XSetInputFocus)
+				if (xev.type == LX_BUTTON_PRESS
+				    && (kmode == EGFX_KEYBOARD_RAW || pmode == EGFX_POINTER_LOCK)
+				    && g_lx.XSetInputFocus) {
+					egfx_gamepad_mark_focused(h->surf);
 					g_lx.XSetInputFocus(h->xdpy, h->x_win, LX_REVERT_PARENT, 0UL);
+				}
 				egfx_mutex_lock(&h->surf->mu);
 				h->surf->mouse_x = ev.x;
 				h->surf->mouse_y = ev.y;
@@ -1670,9 +1677,9 @@ init_fail:
 						long evmask = 0;
 						if (pmode == EGFX_POINTER_HOVER)
 							evmask |= LX_MASK_MOTION | LX_MASK_LEAVE;
-						else if (pmode == EGFX_POINTER_CAPTURE)
+						else if (pmode == EGFX_POINTER_CAPTURE || pmode == EGFX_POINTER_LOCK)
 							evmask |= LX_MASK_MOTION | LX_MASK_LEAVE | LX_MASK_BTN_PRESS | LX_MASK_BTN_REL;
-						if (kmode == EGFX_KEYBOARD_RAW)
+						if (kmode == EGFX_KEYBOARD_RAW || pmode == EGFX_POINTER_LOCK)
 							evmask |= LX_MASK_KEY_PRESS | LX_MASK_KEY_REL | LX_MASK_FOCUS;
 						g_lx.XSelectInput(h->xdpy, h->x_win, evmask);
 					}
@@ -1824,6 +1831,8 @@ egfx_host_get_caps (egfx_platform_caps_t *out)
 	out->supports_region_mask = !wl && (g_lx.XShapeCombineRectangles != NULL);
 	out->supports_gestures = false;
 	out->supports_capture_keys = !wl && (g_lx.XSelectInput != NULL);
+	out->supports_pointer_lock = !wl && (g_lx.XSelectInput != NULL);
+	out->supports_gamepad = egfx_gamepad_os_supported();
 }
 
 bool

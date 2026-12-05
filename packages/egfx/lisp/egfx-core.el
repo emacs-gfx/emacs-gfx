@@ -17,6 +17,7 @@
 (declare-function egfx--native-gpu-available-p "egfx-core" ())
 (declare-function egfx--native-container-available-p "egfx-core" ())
 (declare-function egfx--native-platform-info "egfx-core" ())
+(declare-function egfx--native-gamepads "egfx-core" ())
 (declare-function egfx--native-abi-handle "egfx-core" ())
 (declare-function egfx--native-providers "egfx-core" ())
 (declare-function egfx--native-set-event-channel "egfx-core" (pipe-process))
@@ -459,6 +460,7 @@ or a list of `(X Y W H)' frame-relative logical pixel rectangles.")
     ('pass-through 0)
     ('hover 1)
     ('capture 2)
+    ('lock 3)
     (_ (user-error "Unsupported egfx pointer mode: %S" mode))))
 
 (defun egfx--keyboard-mode-code (mode)
@@ -562,9 +564,57 @@ backend is usable.  Recognized values: `gpu' (or `native-gpu'),
           :region-mask (and gpu-ok (plist-get pinfo :region-mask) t)
           :gestures (and gpu-ok (plist-get pinfo :gestures) t)
           :capture-keys (and gpu-ok (plist-get pinfo :capture-keys) t)
+          :pointer-lock (and gpu-ok (plist-get pinfo :pointer-lock) t)
+          :gamepad (and mod-loaded (plist-get pinfo :gamepad) t)
           :emacs-canvas canvas-ok
           :scale-factor (float scale)
           :native-renderers renderers)))
+
+(defconst egfx--gamepad-button-names
+  '((0 . south) (1 . east) (2 . west) (3 . north)
+    (4 . l1) (5 . r1) (6 . l2) (7 . r2)
+    (8 . select) (9 . start) (10 . l3) (11 . r3)
+    (12 . dpad-up) (13 . dpad-down) (14 . dpad-left) (15 . dpad-right)
+    (16 . home))
+  "Canonical cross-platform gamepad button codes to symbols.")
+
+(defconst egfx--gamepad-axis-names
+  '((0 . left-x) (1 . left-y) (2 . right-x) (3 . right-y)
+    (4 . l2) (5 . r2))
+  "Canonical cross-platform gamepad axis codes to symbols.")
+
+(defun egfx--decode-gamepad-button (code)
+  "Decode canonical gamepad button CODE to a symbol, or nil."
+  (cdr (assq code egfx--gamepad-button-names)))
+
+(defun egfx--decode-gamepad-axis (code)
+  "Decode canonical gamepad axis CODE to a symbol, or nil."
+  (cdr (assq code egfx--gamepad-axis-names)))
+
+(defun egfx-gamepads ()
+  "Return a list of currently connected native gamepads.
+Each element is a plist `(:id N :name STR :buttons SYMS :axes PLIST)' where
+`:buttons' lists pressed canonical symbols (`south', `east', `dpad-up', ...)
+and `:axes' maps `:left-x', `:left-y', `:right-x', `:right-y', `:l2', `:r2'."
+  (when (and (egfx--load-module) (fboundp 'egfx--native-gamepads))
+    (mapcar
+     (lambda (raw)
+       (let* ((mask (or (plist-get raw :buttons) 0))
+              (pressed nil)
+              (axes (plist-get raw :axes)))
+         (dolist (pair egfx--gamepad-button-names)
+           (when (/= (logand mask (ash 1 (car pair))) 0)
+             (push (cdr pair) pressed)))
+         (list :id (plist-get raw :id)
+               :name (plist-get raw :name)
+               :buttons (nreverse pressed)
+               :axes (list :left-x  (or (nth 0 axes) 0.0)
+                           :left-y  (or (nth 1 axes) 0.0)
+                           :right-x (or (nth 2 axes) 0.0)
+                           :right-y (or (nth 3 axes) 0.0)
+                           :l2      (or (nth 4 axes) 0.0)
+                           :r2      (or (nth 5 axes) 0.0)))))
+     (egfx--native-gamepads))))
 
 (defun egfx-register-native-module (init-fn)
   "Register a sibling native rendering module with `egfx' via INIT-FN.
@@ -613,6 +663,10 @@ Loads the internal `egfx-core' module if needed and invokes INIT-FN with
            (format "Gestures / Keys:    %s / %s"
                    (if (plist-get caps :gestures) "yes" "no")
                    (if (plist-get caps :capture-keys) "yes" "no"))
+           (format "Lock / Gamepad:     %s / %s (%d connected)"
+                   (if (plist-get caps :pointer-lock) "yes" "no")
+                   (if (plist-get caps :gamepad) "yes" "no")
+                   (length (egfx-gamepads)))
            (format "Scale factor:       %gx" (plist-get caps :scale-factor))
            (format "Live canvases:      %d" (length egfx--canvases)))))
     (when (called-interactively-p 'any)

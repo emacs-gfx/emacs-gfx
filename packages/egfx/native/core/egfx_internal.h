@@ -216,6 +216,8 @@ typedef struct {
 	bool supports_region_mask;
 	bool supports_gestures;
 	bool supports_capture_keys;
+	bool supports_pointer_lock;
+	bool supports_gamepad;
 } egfx_platform_caps_t;
 
 void egfx_host_get_caps (egfx_platform_caps_t *out);

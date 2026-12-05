@@ -47,7 +47,7 @@ CFLAGS := $(BASE_CFLAGS) $(OPT_CFLAGS)
 CXXFLAGS := -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra $(OPT_CFLAGS)
 OBJ_DIR := build
 
-CORE_C_SRCS := core/egfx_module.c core/egfx_dispatch.c
+CORE_C_SRCS := core/egfx_module.c core/egfx_dispatch.c core/egfx_gamepad_common.c
 PROV_C_SRCS := \
     providers/egfx_providers_init.c \
     providers/egfx_platform_common.c \
@@ -61,13 +61,17 @@ ifeq ($(UNAME),Darwin)
     HOST_OBJ := $(OBJ_DIR)/core_host_macos.o
     HOST_SRC := core/egfx_host_macos.m
     HOST_CFLAGS := -fobjc-arc
+    GP_OBJ := $(OBJ_DIR)/core_gamepad_macos.o
+    GP_SRC := core/egfx_gamepad_macos.m
+    GP_CFLAGS := -fobjc-arc
     TEXT_OBJ := $(OBJ_DIR)/prov_text_macos.o
     TEXT_SRC := providers/egfx_text_macos.m
     TEXT_CFLAGS := $(CFLAGS) -fobjc-arc
     EXTRA_PROV_OBJS := $(OBJ_DIR)/prov_metal_macos.o
     LDFLAGS := -shared -Wl,-install_name,egfx-core.dylib \
                -framework Cocoa -framework QuartzCore -framework Metal \
-               -framework CoreText -framework CoreGraphics -framework ImageIO -lm
+               -framework CoreText -framework CoreGraphics -framework ImageIO \
+               -framework GameController -lm
     ifeq ($(PORTABLE),1)
         CFLAGS += -mmacosx-version-min=12.0
         TEXT_CFLAGS += -mmacosx-version-min=12.0
@@ -84,6 +88,9 @@ else ifeq ($(UNAME),Linux)
     HOST_OBJ := $(OBJ_DIR)/core_host_linux.o
     HOST_SRC := core/egfx_host_linux.c
     HOST_CFLAGS :=
+    GP_OBJ := $(OBJ_DIR)/core_gamepad_linux.o
+    GP_SRC := core/egfx_gamepad_linux.c
+    GP_CFLAGS :=
     TEXT_OBJ := $(OBJ_DIR)/prov_text_linux.o
     TEXT_SRC := providers/egfx_text_linux.c
     TEXT_CFLAGS := $(CFLAGS)
@@ -97,6 +104,9 @@ else ifeq ($(UNAME),Windows)
     HOST_OBJ := $(OBJ_DIR)/core_host_win32.o
     HOST_SRC := core/egfx_host_win32.c
     HOST_CFLAGS :=
+    GP_OBJ := $(OBJ_DIR)/core_gamepad_win32.o
+    GP_SRC := core/egfx_gamepad_win32.c
+    GP_CFLAGS :=
     TEXT_CC := $(CXX)
     TEXT_OBJ := $(OBJ_DIR)/prov_text_win32.o
     TEXT_SRC := providers/egfx_text_win32.cpp
@@ -115,6 +125,9 @@ else
     HOST_OBJ := $(OBJ_DIR)/core_host_stub.o
     HOST_SRC := core/egfx_host_stub.c
     HOST_CFLAGS :=
+    GP_OBJ := $(OBJ_DIR)/core_gamepad_stub.o
+    GP_SRC := core/egfx_gamepad_stub.c
+    GP_CFLAGS :=
     TEXT_OBJ := $(OBJ_DIR)/prov_text_stub.o
     TEXT_SRC := providers/egfx_text_stub.c
     TEXT_CFLAGS := $(CFLAGS)
@@ -136,7 +149,7 @@ endif
 # L1 providers MUST NOT see core/ or emacs-module.h.
 PROV_INC := -Iinclude -Iproviders
 
-CORE_OBJS := $(patsubst core/%.c,$(OBJ_DIR)/core_%.o,$(CORE_C_SRCS)) $(HOST_OBJ)
+CORE_OBJS := $(patsubst core/%.c,$(OBJ_DIR)/core_%.o,$(CORE_C_SRCS)) $(HOST_OBJ) $(GP_OBJ)
 PROV_OBJS := $(patsubst providers/%.c,$(OBJ_DIR)/prov_%.o,$(PROV_C_SRCS)) $(TEXT_OBJ) $(EXTRA_PROV_OBJS)
 ALL_OBJS  := $(CORE_OBJS) $(PROV_OBJS)
 
@@ -155,8 +168,11 @@ $(OBJ_DIR):
 $(OBJ_DIR)/core_%.o: core/%.c core/egfx_internal.h include/egfx_abi.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(CORE_INC) -c $< -o $@
 
-$(HOST_OBJ): $(HOST_SRC) core/egfx_internal.h include/egfx_abi.h include/egfx_vk_mini.h | $(OBJ_DIR)
+$(HOST_OBJ): $(HOST_SRC) core/egfx_internal.h core/egfx_gamepad.h include/egfx_abi.h include/egfx_vk_mini.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(CORE_INC) $(HOST_CFLAGS) -c $< -o $@
+
+$(GP_OBJ): $(GP_SRC) core/egfx_internal.h core/egfx_gamepad.h include/egfx_abi.h | $(OBJ_DIR)
+	$(CC) $(CFLAGS) $(CORE_INC) $(GP_CFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/prov_%.o: providers/%.c providers/egfx_providers_internal.h include/egfx_abi.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(PROV_INC) -c $< -o $@

@@ -2122,6 +2122,130 @@ wv2_make_ev_handler (egfx_wv_t *wv, int kind)
 	return h;
 }
 
+static int
+wv2_hex_val (char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+static bool
+wv2_parse_hex4 (const char *p, uint32_t *out)
+{
+	uint32_t v = 0;
+	for (int i = 0; i < 4; i++) {
+		int d = wv2_hex_val(p[i]);
+		if (d < 0)
+			return false;
+		v = (v << 4) | (uint32_t) d;
+	}
+	*out = v;
+	return true;
+}
+
+static size_t
+wv2_encode_utf8 (uint32_t cp, char *dst)
+{
+	if (cp <= 0x7F) {
+		dst[0] = (char) cp;
+		return 1;
+	}
+	if (cp <= 0x7FF) {
+		dst[0] = (char) (0xC0 | (cp >> 6));
+		dst[1] = (char) (0x80 | (cp & 0x3F));
+		return 2;
+	}
+	if (cp <= 0xFFFF) {
+		dst[0] = (char) (0xE0 | (cp >> 12));
+		dst[1] = (char) (0x80 | ((cp >> 6) & 0x3F));
+		dst[2] = (char) (0x80 | (cp & 0x3F));
+		return 3;
+	}
+	dst[0] = (char) (0xF0 | (cp >> 18));
+	dst[1] = (char) (0x80 | ((cp >> 12) & 0x3F));
+	dst[2] = (char) (0x80 | ((cp >> 6) & 0x3F));
+	dst[3] = (char) (0x80 | (cp & 0x3F));
+	return 4;
+}
+
+/* WebView2 ExecuteScript always returns a JSON-encoded literal (e.g., JS
+   string `"abc"` arrives as `"\"abc\""`, undefined/null arrives as `"null"`).
+   Unquote JSON string literals and normalize `"null"` -> `""` to match macOS
+   WKWebView and Linux WebKitGTK `eval-js` semantics. */
+static char *
+wv2_decode_js_result (const char *raw)
+{
+	if (!raw)
+		return NULL;
+	if (strcmp(raw, "null") == 0 || strcmp(raw, "undefined") == 0) {
+		char *empty = malloc(1);
+		if (empty) empty[0] = '\0';
+		return empty;
+	}
+	size_t len = strlen(raw);
+	if (len < 2 || raw[0] != '"' || raw[len - 1] != '"')
+		return NULL;
+	char *out = malloc(len + 1);
+	if (!out)
+		return NULL;
+	size_t o = 0;
+	const char *p = raw + 1;
+	const char *end = raw + len - 1;
+	while (p < end) {
+		char ch = *p++;
+		if (ch == '"') {
+			/* Premature unescaped quote -> not a single JSON string */
+			free(out);
+			return NULL;
+		}
+		if (ch != '\\') {
+			out[o++] = ch;
+			continue;
+		}
+		if (p >= end) {
+			free(out);
+			return NULL;
+		}
+		char esc = *p++;
+		switch (esc) {
+		case '"':  out[o++] = '"';  break;
+		case '\\': out[o++] = '\\'; break;
+		case '/':  out[o++] = '/';  break;
+		case 'b':  out[o++] = '\b'; break;
+		case 'f':  out[o++] = '\f'; break;
+		case 'n':  out[o++] = '\n'; break;
+		case 'r':  out[o++] = '\r'; break;
+		case 't':  out[o++] = '\t'; break;
+		case 'u': {
+			uint32_t cp = 0;
+			if (end - p < 4 || !wv2_parse_hex4(p, &cp)) {
+				free(out);
+				return NULL;
+			}
+			p += 4;
+			if (cp >= 0xD800 && cp <= 0xDBFF && end - p >= 6
+			    && p[0] == '\\' && p[1] == 'u') {
+				uint32_t low = 0;
+				if (wv2_parse_hex4(p + 2, &low)
+				    && low >= 0xDC00 && low <= 0xDFFF) {
+					p += 6;
+					cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+				}
+			}
+			o += wv2_encode_utf8(cp, out + o);
+			break;
+		}
+		default:
+			free(out);
+			return NULL;
+		}
+	}
+	out[o] = '\0';
+	return out;
+}
+
 static HRESULT STDMETHODCALLTYPE
 js_invoke (void *self, void *hr_as_ptr, void *json_as_ptr)
 {
@@ -2136,7 +2260,10 @@ js_invoke (void *self, void *hr_as_ptr, void *json_as_ptr)
 			if (wv->cbs.on_find_result)
 				wv->cbs.on_find_result(wv->cb_ctx, found, found ? 1 : 0, found ? 1 : 0);
 		} else if (h->req_id > 0 && wv->cbs.on_js_result) {
-			wv->cbs.on_js_result(wv->cb_ctx, h->req_id, SUCCEEDED(hr), u ? u : "");
+			char *decoded = SUCCEEDED(hr) ? wv2_decode_js_result(u) : NULL;
+			wv->cbs.on_js_result(wv->cb_ctx, h->req_id, SUCCEEDED(hr),
+			                     decoded ? decoded : (u ? u : ""));
+			free(decoded);
 		}
 		free(u);
 	}

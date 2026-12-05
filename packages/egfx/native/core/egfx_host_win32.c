@@ -19,6 +19,7 @@
 
 #define COBJMACROS
 #include "egfx_internal.h"
+#include "egfx_gamepad.h"
 #include "egfx_keymap.h"
 
 #include <d3d11.h>
@@ -240,6 +241,11 @@ struct egfx_host {
 	egfx_dcomp_visual_t *dcomp_visual;
 	bool using_dcomp;
 	bool mouse_tracking;
+	bool pointer_locked;
+	bool warping_cursor;
+	POINT lock_center_client;
+	double last_mx, last_my;
+	bool has_last_mouse;
 
 	HANDLE thread;
 	DWORD thread_id;
@@ -316,6 +322,44 @@ win32_mods (void)
 	return m;
 }
 
+static void
+w32_set_pointer_lock (egfx_host_t *h, HWND hwnd, bool lock)
+{
+	if (!h)
+		return;
+	if (lock) {
+		if (h->pointer_locked || !hwnd)
+			return;
+		RECT cr;
+		if (!GetClientRect(hwnd, &cr))
+			return;
+		POINT tl = { cr.left, cr.top };
+		POINT br = { cr.right, cr.bottom };
+		ClientToScreen(hwnd, &tl);
+		ClientToScreen(hwnd, &br);
+		RECT sr = { tl.x, tl.y, br.x, br.y };
+		ClipCursor(&sr);
+		ShowCursor(FALSE);
+		SetCapture(hwnd);
+		h->lock_center_client.x = (cr.left + cr.right) / 2;
+		h->lock_center_client.y = (cr.top + cr.bottom) / 2;
+		POINT cs = h->lock_center_client;
+		ClientToScreen(hwnd, &cs);
+		h->warping_cursor = true;
+		SetCursorPos(cs.x, cs.y);
+		h->warping_cursor = false;
+		h->pointer_locked = true;
+	} else {
+		if (!h->pointer_locked)
+			return;
+		h->pointer_locked = false;
+		ClipCursor(NULL);
+		ShowCursor(TRUE);
+		if (hwnd && GetCapture() == hwnd)
+			ReleaseCapture();
+	}
+}
+
 static LRESULT CALLBACK
 egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -333,7 +377,8 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_MOUSEACTIVATE:
 		if (h && h->native_container)
 			return MA_ACTIVATE;
-		if (!h || atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) != EGFX_KEYBOARD_RAW)
+		if (!h || (atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) != EGFX_KEYBOARD_RAW
+		           && atomic_load_explicit(&h->pointer_mode, memory_order_acquire) != EGFX_POINTER_LOCK))
 			return MA_NOACTIVATE;
 		return MA_ACTIVATE;
 	case WM_SETCURSOR:
@@ -375,10 +420,14 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		}
 		return 0;
 	case WM_CAPTURECHANGED:
-		if (h && h->surf) {
-			egfx_mutex_lock(&h->surf->mu);
-			h->surf->mouse_down = false;
-			egfx_mutex_unlock(&h->surf->mu);
+		if (h) {
+			if (h->pointer_locked)
+				w32_set_pointer_lock(h, hwnd, false);
+			if (h->surf) {
+				egfx_mutex_lock(&h->surf->mu);
+				h->surf->mouse_down = false;
+				egfx_mutex_unlock(&h->surf->mu);
+			}
 		}
 		return 0;
 	case WM_MOUSEMOVE:
@@ -407,7 +456,30 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			ev.y = (double) ((short) HIWORD(lp)) / sc;
 			ev.modifiers = win32_mods();
 			if (msg == WM_MOUSEMOVE) {
+				if (h->warping_cursor)
+					return 0;
 				ev.type = EGFX_EV_POINTER_MOVE;
+				if (h->pointer_locked) {
+					int cx = (short) LOWORD(lp);
+					int cy = (short) HIWORD(lp);
+					int rdx = cx - h->lock_center_client.x;
+					int rdy = cy - h->lock_center_client.y;
+					if (rdx == 0 && rdy == 0)
+						return 0;
+					ev.dx = (double) rdx / sc;
+					ev.dy = (double) rdy / sc;
+					POINT cs = h->lock_center_client;
+					ClientToScreen(hwnd, &cs);
+					h->warping_cursor = true;
+					SetCursorPos(cs.x, cs.y);
+					h->warping_cursor = false;
+				} else if (h->has_last_mouse) {
+					ev.dx = ev.x - h->last_mx;
+					ev.dy = ev.y - h->last_my;
+				}
+				h->last_mx = ev.x;
+				h->last_my = ev.y;
+				h->has_last_mouse = true;
 				egfx_mutex_lock(&h->surf->mu);
 				h->surf->mouse_x = ev.x;
 				h->surf->mouse_y = ev.y;
@@ -416,9 +488,12 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				ev.type = EGFX_EV_POINTER_DOWN;
 				ev.code = (msg == WM_LBUTTONDOWN) ? 1u : (msg == WM_MBUTTONDOWN) ? 2u : 3u;
 				ev.clicks = 1u;
-				if (pmode == EGFX_POINTER_CAPTURE)
+				if (pmode == EGFX_POINTER_LOCK && msg == WM_LBUTTONDOWN)
+					w32_set_pointer_lock(h, hwnd, true);
+				else if (pmode == EGFX_POINTER_CAPTURE)
 					SetCapture(hwnd);
-				if (atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_RAW)
+				if (atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_RAW
+				    || pmode == EGFX_POINTER_LOCK)
 					SetFocus(hwnd);
 				egfx_mutex_lock(&h->surf->mu);
 				h->surf->mouse_x = ev.x;
@@ -428,7 +503,9 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			} else {
 				ev.type = EGFX_EV_POINTER_UP;
 				ev.code = (msg == WM_LBUTTONUP) ? 1u : (msg == WM_MBUTTONUP) ? 2u : 3u;
-				if ((wp & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON)) == 0 && GetCapture() == hwnd)
+				if (!h->pointer_locked
+				    && (wp & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON)) == 0
+				    && GetCapture() == hwnd)
 					ReleaseCapture();
 				egfx_mutex_lock(&h->surf->mu);
 				h->surf->mouse_x = ev.x;
@@ -465,8 +542,13 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		break;
 	case WM_SETFOCUS:
 	case WM_KILLFOCUS:
+		if (msg == WM_KILLFOCUS && h && h->pointer_locked)
+			w32_set_pointer_lock(h, hwnd, false);
+		if (msg == WM_SETFOCUS && h && h->surf)
+			egfx_gamepad_mark_focused(h->surf);
 		if (h && !h->native_container && h->surf
-		    && atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_RAW) {
+		    && (atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_RAW
+		        || atomic_load_explicit(&h->pointer_mode, memory_order_acquire) == EGFX_POINTER_LOCK)) {
 			egfx_input_event_t ev;
 			memset(&ev, 0, sizeof ev);
 			ev.type = (msg == WM_SETFOCUS) ? EGFX_EV_FOCUS_IN : EGFX_EV_FOCUS_OUT;
@@ -479,7 +561,8 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_SYSKEYDOWN:
 	case WM_SYSKEYUP:
 		if (h && !h->native_container && h->surf
-		    && atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_RAW) {
+		    && (atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_RAW
+		        || atomic_load_explicit(&h->pointer_mode, memory_order_acquire) == EGFX_POINTER_LOCK)) {
 			egfx_input_event_t ev;
 			memset(&ev, 0, sizeof ev);
 			bool is_down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
@@ -489,8 +572,12 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			ev.modifiers = win32_mods();
 			ev.clicks = (is_down && ((lp >> 30) & 1)) ? 1u : 0u;
 			egfx_surface_push_event(h->surf, &ev);
-			if (is_down && ev.code == EGFX_KEY_ESCAPE && ev.modifiers == 0 && h->parent_hwnd)
-				SetFocus(h->parent_hwnd);
+			if (is_down && ev.code == EGFX_KEY_ESCAPE && ev.modifiers == 0) {
+				if (h->pointer_locked)
+					w32_set_pointer_lock(h, hwnd, false);
+				if (h->parent_hwnd)
+					SetFocus(h->parent_hwnd);
+			}
 			return 0;
 		}
 		break;
@@ -889,6 +976,8 @@ egfx_host_get_caps (egfx_platform_caps_t *out)
 	out->supports_region_mask = true;
 	out->supports_gestures = false;
 	out->supports_capture_keys = true;
+	out->supports_pointer_lock = true;
+	out->supports_gamepad = egfx_gamepad_os_supported();
 }
 
 bool
@@ -1004,6 +1093,8 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 	atomic_store_explicit(&h->pointer_mode, (int) cfg->pointer_mode, memory_order_release);
 	atomic_store_explicit(&h->keyboard_mode, (int) cfg->keyboard_mode, memory_order_release);
 	atomic_store_explicit(&h->pacing, (int) cfg->pacing, memory_order_release);
+	if (cfg->pointer_mode != EGFX_POINTER_LOCK && h->pointer_locked)
+		w32_set_pointer_lock(h, h->hwnd, false);
 
 	double x = cfg->x, y = cfg->y, w = cfg->w, hh = cfg->h;
 	double cx = (cfg->clip_w > 0 && cfg->clip_h > 0) ? cfg->clip_x : x;
@@ -1032,6 +1123,8 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		h->last_pacing = cfg->pacing;
 		h->last_fps = cfg->max_fps;
 		atomic_store_explicit(&h->visible, 0, memory_order_release);
+		if (h->pointer_locked)
+			w32_set_pointer_lock(h, h->hwnd, false);
 		if (h->native_container || cfg->keyboard_mode == EGFX_KEYBOARD_RAW)
 			w32_restore_emacs_focus(h);
 		if (IsWindowVisible(h->hwnd)) ShowWindow(h->hwnd, SW_HIDE);
@@ -1338,6 +1431,8 @@ egfx_host_destroy (egfx_host_t *h)
 	if (atomic_exchange_explicit(&h->destroyed, 1, memory_order_acq_rel) != 0)
 		return;
 	atomic_store_explicit(&h->visible, 0, memory_order_release);
+	if (h->pointer_locked)
+		w32_set_pointer_lock(h, h->hwnd, false);
 	if (h->native_container
 	    || atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_RAW)
 		w32_restore_emacs_focus(h);

@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "egfx_internal.h"
+#include "egfx_gamepad.h"
 #include "egfx_keymap.h"
 
 /* -------------------------------------------------------------------------
@@ -120,7 +121,48 @@ struct egfx_host {
 	egfx_rect_t last_holes[EGFX_MAX_HOLES];
 	int cursor_kind;
 	bool has_rect;
+	bool pointer_locked;
 };
+
+static egfx_host_t *g_macos_locked_host = NULL;
+
+static void
+egfx_macos_set_pointer_lock (egfx_host_t *h, bool lock)
+{
+	if (!h)
+		return;
+	if (lock) {
+		if (g_macos_locked_host && g_macos_locked_host != h)
+			egfx_macos_set_pointer_lock(g_macos_locked_host, false);
+		if (h->pointer_locked)
+			return;
+		NSView *view = (__bridge NSView *) h->host_view_ref;
+		if (view && view.window) {
+			NSRect vr = [view convertRect:view.bounds toView:nil];
+			NSRect sr = [view.window convertRectToScreen:vr];
+			NSScreen *primary = [[NSScreen screens] firstObject];
+			CGFloat ph = primary ? primary.frame.size.height : 0.0;
+			if (ph > 0.0) {
+				CGPoint center = CGPointMake(
+					sr.origin.x + sr.size.width * 0.5,
+					ph - (sr.origin.y + sr.size.height * 0.5));
+				CGWarpMouseCursorPosition(center);
+			}
+		}
+		CGAssociateMouseAndMouseCursorPosition(false);
+		[NSCursor hide];
+		h->pointer_locked = true;
+		g_macos_locked_host = h;
+	} else {
+		if (!h->pointer_locked)
+			return;
+		h->pointer_locked = false;
+		if (g_macos_locked_host == h)
+			g_macos_locked_host = NULL;
+		CGAssociateMouseAndMouseCursorPosition(true);
+		[NSCursor unhide];
+	}
+}
 
 static bool
 egfx_macos_point_in_hole (const egfx_host_t *h, NSView *clip_view, NSPoint pt_in_clip)
@@ -177,7 +219,9 @@ egfx_macos_restore_emacs_focus (NSView *view)
 		return nil;
 	if (!atomic_load_explicit(&h->visible, memory_order_acquire))
 		return nil;
-	if (!h->native_container && h->last_pointer_mode != EGFX_POINTER_CAPTURE)
+	if (!h->native_container
+	    && h->last_pointer_mode != EGFX_POINTER_CAPTURE
+	    && h->last_pointer_mode != EGFX_POINTER_LOCK)
 		return nil;
 	/* Pass pointer hits through occlusion holes to underlying Emacs. */
 	NSPoint local = [self convertPoint:point fromView:self.superview];
@@ -256,7 +300,8 @@ egfx_macos_restore_emacs_focus (NSView *view)
 	egfx_host_t *h = _host;
 	if (!h || atomic_load_explicit(&h->destroyed, memory_order_acquire))
 		return nil;
-	if (h->last_pointer_mode != EGFX_POINTER_CAPTURE)
+	if (h->last_pointer_mode != EGFX_POINTER_CAPTURE
+	    && h->last_pointer_mode != EGFX_POINTER_LOCK)
 		return nil;
 	return [super hitTest:point];
 }
@@ -265,14 +310,17 @@ egfx_macos_restore_emacs_focus (NSView *view)
 {
 	egfx_host_t *h = _host;
 	return h && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
-		&& h->last_keyboard_mode == EGFX_KEYBOARD_RAW;
+		&& (h->last_keyboard_mode == EGFX_KEYBOARD_RAW
+		    || h->last_pointer_mode == EGFX_POINTER_LOCK);
 }
 
 - (BOOL)becomeFirstResponder
 {
 	egfx_host_t *h = _host;
 	if (h && h->surf && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
-	    && h->last_keyboard_mode == EGFX_KEYBOARD_RAW) {
+	    && (h->last_keyboard_mode == EGFX_KEYBOARD_RAW
+	        || h->last_pointer_mode == EGFX_POINTER_LOCK)) {
+		egfx_gamepad_mark_focused(h->surf);
 		egfx_input_event_t ie;
 		memset(&ie, 0, sizeof ie);
 		ie.type = EGFX_EV_FOCUS_IN;
@@ -284,8 +332,11 @@ egfx_macos_restore_emacs_focus (NSView *view)
 - (BOOL)resignFirstResponder
 {
 	egfx_host_t *h = _host;
+	if (h && h->pointer_locked)
+		egfx_macos_set_pointer_lock(h, false);
 	if (h && h->surf && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
-	    && h->last_keyboard_mode == EGFX_KEYBOARD_RAW) {
+	    && (h->last_keyboard_mode == EGFX_KEYBOARD_RAW
+	        || h->last_pointer_mode == EGFX_POINTER_LOCK)) {
 		egfx_input_event_t ie;
 		memset(&ie, 0, sizeof ie);
 		ie.type = EGFX_EV_FOCUS_OUT;
@@ -341,6 +392,10 @@ egfx_macos_restore_emacs_focus (NSView *view)
 	ie.type = type;
 	ie.x = lx;
 	ie.y = ly;
+	if (type == EGFX_EV_POINTER_MOVE) {
+		ie.dx = ev.deltaX;
+		ie.dy = ev.deltaY;
+	}
 	ie.code = btn;
 	ie.modifiers = egfx_macos_modifiers(ev.modifierFlags);
 	ie.clicks = (type == EGFX_EV_POINTER_DOWN || type == EGFX_EV_POINTER_UP)
@@ -358,8 +413,11 @@ egfx_macos_restore_emacs_focus (NSView *view)
 
 - (void)mouseDown:(NSEvent *)ev
 {
-	if (_host && _host->last_keyboard_mode == EGFX_KEYBOARD_RAW && self.window)
+	if (_host && (_host->last_keyboard_mode == EGFX_KEYBOARD_RAW
+	              || _host->last_pointer_mode == EGFX_POINTER_LOCK) && self.window)
 		[self.window makeFirstResponder:self];
+	if (_host && _host->last_pointer_mode == EGFX_POINTER_LOCK)
+		egfx_macos_set_pointer_lock(_host, true);
 	[self egfxEmitPointer:EGFX_EV_POINTER_DOWN event:ev button:1];
 }
 
@@ -412,7 +470,7 @@ egfx_macos_restore_emacs_focus (NSView *view)
 	if (!h || !atomic_load_explicit(&h->visible, memory_order_acquire))
 		return;
 	NSView *clip_view = (__bridge NSView *) h->clip_view_ref;
-	if (clip_view) {
+	if (clip_view && !h->pointer_locked) {
 		NSPoint cp = [clip_view convertPoint:ev.locationInWindow fromView:nil];
 		if (!NSPointInRect(cp, clip_view.bounds)
 		    || egfx_macos_point_in_hole(h, clip_view, cp))
@@ -491,11 +549,14 @@ egfx_macos_restore_emacs_focus (NSView *view)
 - (void)keyDown:(NSEvent *)ev
 {
 	[self egfxEmitKey:EGFX_EV_KEY_DOWN event:ev];
-	/* Escape without modifiers yields keyboard focus back to Emacs so users
-	   are never trapped inside a `raw' keyboard surface. */
+	/* Escape without modifiers releases pointer lock and yields focus back
+	   to Emacs so users are never trapped inside a game surface. */
 	if (egfx_key_from_macos(ev.keyCode) == EGFX_KEY_ESCAPE
-	    && egfx_macos_modifiers(ev.modifierFlags) == 0 && self.window)
+	    && egfx_macos_modifiers(ev.modifierFlags) == 0 && self.window) {
+		if (_host && _host->pointer_locked)
+			egfx_macos_set_pointer_lock(_host, false);
 		egfx_macos_restore_emacs_focus(self);
+	}
 }
 
 - (void)keyUp:(NSEvent *)ev
@@ -851,6 +912,8 @@ egfx_host_get_caps (egfx_platform_caps_t *out)
 	out->supports_region_mask = true;
 	out->supports_gestures = true;
 	out->supports_capture_keys = true;
+	out->supports_pointer_lock = true;
+	out->supports_gamepad = egfx_gamepad_os_supported();
 }
 
 bool
@@ -1018,10 +1081,14 @@ egfx_host_configure (egfx_host_t *h,
 		bool ptr_changed = (h->last_pointer_mode != cfg->pointer_mode);
 		h->last_pointer_mode = cfg->pointer_mode;
 		h->last_keyboard_mode = cfg->keyboard_mode;
+		if (cfg->pointer_mode != EGFX_POINTER_LOCK && h->pointer_locked)
+			egfx_macos_set_pointer_lock(h, false);
 		if (ptr_changed && view)
 			[view updateTrackingAreas];
 
 		if (!want_vis) {
+			if (h->pointer_locked)
+				egfx_macos_set_pointer_lock(h, false);
 			if (!h->native_container)
 				egfx_macos_update_timer(h, false, cfg->pacing, cfg->max_fps);
 			atomic_store_explicit(&h->visible, 0, memory_order_release);
@@ -1296,6 +1363,7 @@ egfx_host_destroy (egfx_host_t *h)
 	if (atomic_exchange_explicit(&h->destroyed, 1, memory_order_acq_rel) != 0)
 		return;
 	atomic_store_explicit(&h->visible, 0, memory_order_release);
+	egfx_macos_set_pointer_lock(h, false);
 	egfx_macos_stop_timer(h);
 
 	@autoreleasepool {

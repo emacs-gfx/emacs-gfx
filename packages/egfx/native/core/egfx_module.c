@@ -25,6 +25,7 @@
 #include <emacs-module.h>
 
 #include "egfx_internal.h"
+#include "egfx_gamepad.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -684,6 +685,11 @@ typedef struct {
 	emacs_value Qev_leave;
 	emacs_value Qev_focus_in;
 	emacs_value Qev_focus_out;
+	emacs_value Qev_gp_connected;
+	emacs_value Qev_gp_disconnected;
+	emacs_value Qev_gp_btn_down;
+	emacs_value Qev_gp_btn_up;
+	emacs_value Qev_gp_axis;
 	emacs_value Qev_unknown;
 	emacs_value Qcur_hand;
 	emacs_value Qcur_pointer;
@@ -742,6 +748,11 @@ egfx_init_syms (emacs_env *env)
 	INIT_SYM(Qev_leave, "pointer-leave");
 	INIT_SYM(Qev_focus_in, "focus-in");
 	INIT_SYM(Qev_focus_out, "focus-out");
+	INIT_SYM(Qev_gp_connected, "gamepad-connected");
+	INIT_SYM(Qev_gp_disconnected, "gamepad-disconnected");
+	INIT_SYM(Qev_gp_btn_down, "gamepad-button-down");
+	INIT_SYM(Qev_gp_btn_up, "gamepad-button-up");
+	INIT_SYM(Qev_gp_axis, "gamepad-axis");
 	INIT_SYM(Qev_unknown, "unknown");
 	INIT_SYM(Qcur_hand, "hand");
 	INIT_SYM(Qcur_pointer, "pointer");
@@ -1018,6 +1029,7 @@ egfx_surface_teardown (egfx_surface_t *s)
 	if (atomic_exchange_explicit(&s->destroyed, 1, memory_order_acq_rel) != 0)
 		return;
 	atomic_store_explicit(&s->visible, 0, memory_order_release);
+	egfx_gamepad_unregister_surface(s);
 	egfx_mutex_lock(&s->mu);
 	egfx_host_t *h = s->host;
 	s->host = NULL;
@@ -1082,6 +1094,10 @@ f_platform_info (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 	acc = e_cons(env, e_sym(env, ":canvas-blit"), acc);
 	acc = e_cons(env, e_sym(env, (atomic_load(&g_event_fd) >= 0) ? "t" : "nil"), acc);
 	acc = e_cons(env, e_sym(env, ":pipe-events"), acc);
+	acc = e_cons(env, e_sym(env, c.supports_gamepad ? "t" : "nil"), acc);
+	acc = e_cons(env, e_sym(env, ":gamepad"), acc);
+	acc = e_cons(env, e_sym(env, c.supports_pointer_lock ? "t" : "nil"), acc);
+	acc = e_cons(env, e_sym(env, ":pointer-lock"), acc);
 	acc = e_cons(env, e_sym(env, c.supports_capture_keys ? "t" : "nil"), acc);
 	acc = e_cons(env, e_sym(env, ":capture-keys"), acc);
 	acc = e_cons(env, e_sym(env, c.supports_gestures ? "t" : "nil"), acc);
@@ -1096,6 +1112,33 @@ f_platform_info (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 	acc = e_cons(env, e_sym(env, ":display"), acc);
 	acc = e_cons(env, e_sym(env, c.platform_name), acc);
 	acc = e_cons(env, e_sym(env, ":platform"), acc);
+	return acc;
+}
+
+static emacs_value
+f_gamepads (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) nargs; (void) args; (void) data;
+	egfx_gamepad_pad_t pads[EGFX_MAX_GAMEPADS];
+	egfx_gamepad_snapshot(pads);
+	emacs_value acc = g_syms.Qnil;
+	for (int p = EGFX_MAX_GAMEPADS - 1; p >= 0; p--) {
+		if (!pads[p].connected)
+			continue;
+		emacs_value axes = g_syms.Qnil;
+		for (int a = EGFX_GP_AXIS_COUNT - 1; a >= 0; a--)
+			axes = e_cons(env, env->make_float(env, (double) pads[p].axes[a]), axes);
+		emacs_value pl = g_syms.Qnil;
+		pl = e_cons(env, axes, pl);
+		pl = e_cons(env, e_sym(env, ":axes"), pl);
+		pl = e_cons(env, env->make_integer(env, (intmax_t) pads[p].buttons), pl);
+		pl = e_cons(env, e_sym(env, ":buttons"), pl);
+		pl = e_cons(env, e_str(env, pads[p].name[0] ? pads[p].name : "Gamepad"), pl);
+		pl = e_cons(env, e_sym(env, ":name"), pl);
+		pl = e_cons(env, env->make_integer(env, p), pl);
+		pl = e_cons(env, e_sym(env, ":id"), pl);
+		acc = e_cons(env, pl, acc);
+	}
 	return acc;
 }
 
@@ -1216,6 +1259,7 @@ f_surface_create (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data
 		egfx_surface_release(s);
 		return g_syms.Qnil;
 	}
+	egfx_gamepad_register_surface(s);
 	return env->make_user_ptr(env, egfx_surface_finalizer, s);
 }
 
@@ -1389,6 +1433,8 @@ f_surface_configure (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *d
 
 	bool ok = h && egfx_host_configure(h, wid, title, outer_x, outer_y,
 	                                   content_w, content_h, is_child, &cfg);
+	atomic_store_explicit(&s->visible, (ok && cfg.visible) ? 1 : 0, memory_order_release);
+	egfx_gamepad_update_surface(s);
 	if (ok && present_changed)
 		egfx_host_request_redraw(h);
 	free(title);
@@ -1501,8 +1547,13 @@ f_surface_poll_events (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void 
 			case EGFX_EV_KEY_DOWN:      tsym = g_syms.Qev_key_down; break;
 			case EGFX_EV_KEY_UP:        tsym = g_syms.Qev_key_up; break;
 			case EGFX_EV_POINTER_LEAVE: tsym = g_syms.Qev_leave; break;
-			case EGFX_EV_FOCUS_IN:      tsym = g_syms.Qev_focus_in; break;
-			case EGFX_EV_FOCUS_OUT:     tsym = g_syms.Qev_focus_out; break;
+			case EGFX_EV_FOCUS_IN:             tsym = g_syms.Qev_focus_in; break;
+			case EGFX_EV_FOCUS_OUT:            tsym = g_syms.Qev_focus_out; break;
+			case EGFX_EV_GAMEPAD_CONNECTED:    tsym = g_syms.Qev_gp_connected; break;
+			case EGFX_EV_GAMEPAD_DISCONNECTED: tsym = g_syms.Qev_gp_disconnected; break;
+			case EGFX_EV_GAMEPAD_BUTTON_DOWN:  tsym = g_syms.Qev_gp_btn_down; break;
+			case EGFX_EV_GAMEPAD_BUTTON_UP:    tsym = g_syms.Qev_gp_btn_up; break;
+			case EGFX_EV_GAMEPAD_AXIS:         tsym = g_syms.Qev_gp_axis; break;
 			default: break;
 			}
 			if (ev->key_utf8[0]) {
@@ -1753,6 +1804,7 @@ emacs_module_init (struct emacs_runtime *runtime)
 {
 	emacs_env *env = runtime->get_environment(runtime);
 	egfx_init_global_locks();
+	egfx_gamepad_init();
 	egfx_init_syms(env);
 
 	/* Register L1 built-in providers purely through the public ABI v2 table. */
@@ -1769,6 +1821,7 @@ emacs_module_init (struct emacs_runtime *runtime)
 		{ "egfx--native-gpu-available-p",       0, 0,  f_gpu_available_p },
 		{ "egfx--native-container-available-p", 0, 0,  f_container_available_p },
 		{ "egfx--native-platform-info",         0, 0,  f_platform_info },
+		{ "egfx--native-gamepads",              0, 0,  f_gamepads },
 		{ "egfx--native-abi-handle",            0, 0,  f_abi_handle },
 		{ "egfx--native-providers",             0, 0,  f_providers },
 		{ "egfx--native-set-event-channel",     1, 1,  f_set_event_channel },

@@ -24,7 +24,9 @@
 
 (defconst egfx--builtin-input-types
   '(pointer-move pointer-down pointer-up pointer-leave wheel pinch
-                 key-down key-up focus-in focus-out)
+                 key-down key-up focus-in focus-out
+                 gamepad-connected gamepad-disconnected
+                 gamepad-button-down gamepad-button-up gamepad-axis)
   "Built-in OS input event types normalized from C.")
 
 (defconst egfx--hid-key-names
@@ -81,7 +83,12 @@
                        :y (plist-get raw :y)
                        :modifiers mods)))
         (pcase type
-          ((or 'pointer-down 'pointer-up 'pointer-move)
+          ('pointer-move
+           (append ev (list :dx (float (or (plist-get raw :dx) 0.0))
+                            :dy (float (or (plist-get raw :dy) 0.0))
+                            :button (pcase code (1 'left) (2 'middle) (3 'right) (_ nil))
+                            :clicks (plist-get raw :clicks))))
+          ((or 'pointer-down 'pointer-up)
            (append ev (list :button (pcase code (1 'left) (2 'middle) (3 'right) (_ nil))
                             :clicks (plist-get raw :clicks))))
           ('pointer-leave ev)
@@ -99,6 +106,26 @@
                             :key (plist-get raw :key)
                             :repeat (and (> (or (plist-get raw :clicks) 0) 0) t))))
           ((or 'focus-in 'focus-out) ev)
+          ('gamepad-connected
+           (list :type type
+                 :pad (or (plist-get raw :clicks) 0)
+                 :name (or (plist-get raw :key) "Gamepad")))
+          ('gamepad-disconnected
+           (list :type type
+                 :pad (or (plist-get raw :clicks) 0)))
+          ((or 'gamepad-button-down 'gamepad-button-up)
+           (list :type type
+                 :pad (or (plist-get raw :clicks) 0)
+                 :code code
+                 :button (egfx--decode-gamepad-button code)
+                 :value (float (or (plist-get raw :x)
+                                   (if (eq type 'gamepad-button-down) 1.0 0.0)))))
+          ('gamepad-axis
+           (list :type type
+                 :pad (or (plist-get raw :clicks) 0)
+                 :code code
+                 :axis (egfx--decode-gamepad-axis code)
+                 :value (float (or (plist-get raw :x) 0.0))))
           (_ ev))))))
 
 (defun egfx--surface-listens-events-p (surface)

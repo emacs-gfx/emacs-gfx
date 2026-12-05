@@ -442,5 +442,29 @@
   (should-error (egfx-canvas :in 'detached :backend 'mock :pixel-filter 'invalid)
                 :type 'user-error))
 
+(ert-deftest egfx-test-pointer-lock-and-gamepad-api ()
+  ;; :pointer-lock switches native pointer routing to `lock', and toggles cleanly
+  ;; via egfx-configure; capabilities expose :pointer-lock and :gamepad; and
+  ;; egfx-gamepads returns a well-formed list.
+  (let ((caps (egfx-capabilities)))
+    (should (plist-member caps :pointer-lock))
+    (should (plist-member caps :gamepad)))
+  (should (listp (egfx-gamepads)))
+  (let ((gp-events nil)
+        (hover-events nil))
+    (egfx-with-canvas (cv :in 'detached :backend 'mock :width 320 :height 240
+                          :key-mode 'raw :pointer-lock t
+                          :on-hover (lambda (ev) (push ev hover-events))
+                          :on-gamepad (lambda (ev) (push ev gp-events)))
+      (let ((info (egfx-canvas-info cv)))
+        (should (eq (plist-get info :pointer) 'lock))
+        (should (eq (plist-get info :keyboard) 'raw)))
+      (egfx-configure cv :pointer-lock nil)
+      (should (eq (plist-get (egfx-canvas-info cv) :pointer) 'capture))
+      (egfx-configure cv :key-mode 'emacs :on-hover nil)
+      (should (eq (plist-get (egfx-canvas-info cv) :pointer) 'pass-through))
+      (egfx-configure cv :pointer-lock t)
+      (should (eq (plist-get (egfx-canvas-info cv) :pointer) 'lock)))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

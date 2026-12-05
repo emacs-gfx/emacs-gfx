@@ -9,6 +9,13 @@
       "repo": "emacs-gfx/egfx",
       "url": "https://github.com/emacs-gfx/egfx.git"
     },
+    "egfx-audio": {
+      "path": "packages/egfx-audio",
+      "role": "library",
+      "branch": "main",
+      "repo": "emacs-gfx/egfx-audio",
+      "url": "https://github.com/emacs-gfx/egfx-audio.git"
+    },
     "egfx-wgpu": {
       "path": "packages/egfx-wgpu",
       "role": "library",

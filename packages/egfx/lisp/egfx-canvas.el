@@ -37,6 +37,7 @@
   (min-zoom 0.25)
   (max-zoom 4.0)
   (key-mode 'emacs)
+  pointer-lock-p
   on-click
   on-double-click
   on-hover
@@ -44,6 +45,7 @@
   on-wheel
   on-resize
   on-key
+  on-gamepad
   on-focus-change
   on-native-event
   items
@@ -174,6 +176,8 @@
 (defun egfx--canvas-desired-pointer-mode (canvas)
   "Compute optimal native pointer routing policy for CANVAS automatically."
   (cond
+   ((egfx-canvas-pointer-lock-p canvas)
+    'lock)
    ((or (eq (egfx-canvas-key-mode canvas) 'raw)
         (egfx-canvas-pan-p canvas)
         (egfx-canvas-zoom-p canvas)
@@ -838,7 +842,10 @@ preserve the O(1) group-transform update fast path."
                           (list :canvas canvas :type 'hover-move
                                 :id top :target top
                                 :data (egfx--canvas-item-data canvas top)
-                                :x sx :y sy :world-x wx :world-y wy :modifiers mods)))
+                                :x sx :y sy :world-x wx :world-y wy
+                                :dx (float (or (plist-get raw-ev :dx) 0.0))
+                                :dy (float (or (plist-get raw-ev :dy) 0.0))
+                                :modifiers mods)))
              (let* ((prev-spec (and prev (cdr (gethash prev (egfx-canvas-items canvas)))))
                     (top-spec (and top (cdr (gethash top (egfx-canvas-items canvas)))))
                     (need-redraw
@@ -957,6 +964,15 @@ preserve the O(1) group-transform update fast path."
        (when (functionp (egfx-canvas-on-key canvas))
          (funcall (egfx-canvas-on-key canvas)
                   (append (list :canvas canvas) raw-ev))))
+      ((or 'gamepad-connected 'gamepad-disconnected
+           'gamepad-button-down 'gamepad-button-up 'gamepad-axis)
+       (cond
+        ((functionp (egfx-canvas-on-gamepad canvas))
+         (funcall (egfx-canvas-on-gamepad canvas)
+                  (append (list :canvas canvas) raw-ev)))
+        ((functionp (egfx-canvas-on-native-event canvas))
+         (funcall (egfx-canvas-on-native-event canvas)
+                  (append (list :canvas canvas) raw-ev)))))
       (_
        (when (functionp (egfx-canvas-on-native-event canvas))
          (funcall (egfx-canvas-on-native-event canvas)
@@ -1134,6 +1150,7 @@ Returns `(ANCHOR . OWNED-OVERLAY)'."
           (min-zoom 0.25)
           (max-zoom 4.0)
           (key-mode 'emacs)
+          (pointer-lock nil)
           (pacing 'on-demand)
           (fps 60)
           (fit 'fill)
@@ -1149,6 +1166,7 @@ Returns `(ANCHOR . OWNED-OVERLAY)'."
           (on-wheel nil)
           (on-resize nil)
           (on-key nil)
+          (on-gamepad nil)
           (on-focus-change nil)
           (on-native-event nil)
           (native-renderer nil)
@@ -1179,6 +1197,7 @@ by NATIVE-RENDERER."
               :min-zoom (float (max 0.05 (or min-zoom 0.25)))
               :max-zoom (float (max 0.1 (or max-zoom 4.0)))
               :key-mode key-mode
+              :pointer-lock-p (and pointer-lock t)
               :on-click on-click
               :on-double-click on-double-click
               :on-hover on-hover
@@ -1186,6 +1205,7 @@ by NATIVE-RENDERER."
               :on-wheel on-wheel
               :on-resize on-resize
               :on-key on-key
+              :on-gamepad on-gamepad
               :on-focus-change on-focus-change
               :on-native-event on-native-event
               :items (make-hash-table :test #'equal)))
@@ -1302,6 +1322,8 @@ by NATIVE-RENDERER."
       (let ((km (plist-get options :key-mode)))
         (setf (egfx-canvas-key-mode canvas) km)
         (setq surf-opts (plist-put surf-opts :keyboard km))))
+    (when (plist-member options :pointer-lock)
+      (setf (egfx-canvas-pointer-lock-p canvas) (and (plist-get options :pointer-lock) t)))
     (when (plist-member options :on-click)
       (setf (egfx-canvas-on-click canvas) (plist-get options :on-click)))
     (when (plist-member options :on-double-click)
@@ -1316,6 +1338,8 @@ by NATIVE-RENDERER."
       (setf (egfx-canvas-on-resize canvas) (plist-get options :on-resize)))
     (when (plist-member options :on-key)
       (setf (egfx-canvas-on-key canvas) (plist-get options :on-key)))
+    (when (plist-member options :on-gamepad)
+      (setf (egfx-canvas-on-gamepad canvas) (plist-get options :on-gamepad)))
     (when (plist-member options :on-focus-change)
       (setf (egfx-canvas-on-focus-change canvas) (plist-get options :on-focus-change)))
     (when (plist-member options :on-native-event)

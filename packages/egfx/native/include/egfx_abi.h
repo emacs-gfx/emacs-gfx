@@ -59,7 +59,8 @@ typedef enum {
 typedef enum {
 	EGFX_POINTER_PASS_THROUGH = 0,
 	EGFX_POINTER_HOVER        = 1,
-	EGFX_POINTER_CAPTURE      = 2
+	EGFX_POINTER_CAPTURE      = 2,
+	EGFX_POINTER_LOCK         = 3 /* Hidden cursor + relative (dx, dy) for 3D/FPS */
 } egfx_pointer_mode_t;
 
 typedef enum {
@@ -85,17 +86,58 @@ typedef enum {
 } egfx_filter_mode_t;
 
 typedef enum {
-	EGFX_EV_POINTER_MOVE  = 1,
-	EGFX_EV_POINTER_DOWN  = 2,
-	EGFX_EV_POINTER_UP    = 3,
-	EGFX_EV_WHEEL         = 4,
-	EGFX_EV_PINCH         = 5,
-	EGFX_EV_KEY_DOWN      = 6,
-	EGFX_EV_KEY_UP        = 7,
-	EGFX_EV_POINTER_LEAVE = 8,
-	EGFX_EV_FOCUS_IN      = 9,
-	EGFX_EV_FOCUS_OUT     = 10
+	EGFX_EV_POINTER_MOVE         = 1,
+	EGFX_EV_POINTER_DOWN         = 2,
+	EGFX_EV_POINTER_UP           = 3,
+	EGFX_EV_WHEEL                = 4,
+	EGFX_EV_PINCH                = 5,
+	EGFX_EV_KEY_DOWN             = 6,
+	EGFX_EV_KEY_UP               = 7,
+	EGFX_EV_POINTER_LEAVE        = 8,
+	EGFX_EV_FOCUS_IN             = 9,
+	EGFX_EV_FOCUS_OUT            = 10,
+	EGFX_EV_GAMEPAD_CONNECTED    = 11,
+	EGFX_EV_GAMEPAD_DISCONNECTED = 12,
+	EGFX_EV_GAMEPAD_BUTTON_DOWN  = 13,
+	EGFX_EV_GAMEPAD_BUTTON_UP    = 14,
+	EGFX_EV_GAMEPAD_AXIS         = 15
 } egfx_event_type_t;
+
+/* Canonical cross-platform gamepad buttons (Standard Gamepad / SDL layout).
+   Delivered in `egfx_input_event_t.code' with `clicks = pad_id (0..3)'. */
+typedef enum {
+	EGFX_GP_BTN_SOUTH      = 0,  /* Xbox A / PS Cross / Nintendo B */
+	EGFX_GP_BTN_EAST       = 1,  /* Xbox B / PS Circle / Nintendo A */
+	EGFX_GP_BTN_WEST       = 2,  /* Xbox X / PS Square / Nintendo Y */
+	EGFX_GP_BTN_NORTH      = 3,  /* Xbox Y / PS Triangle / Nintendo X */
+	EGFX_GP_BTN_L1         = 4,  /* Left Shoulder */
+	EGFX_GP_BTN_R1         = 5,  /* Right Shoulder */
+	EGFX_GP_BTN_L2         = 6,  /* Left Trigger (digital) */
+	EGFX_GP_BTN_R2         = 7,  /* Right Trigger (digital) */
+	EGFX_GP_BTN_SELECT     = 8,  /* Back / Share / Minus */
+	EGFX_GP_BTN_START      = 9,  /* Start / Options / Plus */
+	EGFX_GP_BTN_L3         = 10, /* Left Stick press */
+	EGFX_GP_BTN_R3         = 11, /* Right Stick press */
+	EGFX_GP_BTN_DPAD_UP    = 12,
+	EGFX_GP_BTN_DPAD_DOWN  = 13,
+	EGFX_GP_BTN_DPAD_LEFT  = 14,
+	EGFX_GP_BTN_DPAD_RIGHT = 15,
+	EGFX_GP_BTN_HOME       = 16, /* Guide / PS / Home */
+	EGFX_GP_BTN_COUNT      = 17
+} egfx_gamepad_button_t;
+
+/* Canonical cross-platform gamepad axes.
+   Delivered in `egfx_input_event_t.code' with `clicks = pad_id (0..3)' and
+   normalized value in `egfx_input_event_t.x' (sticks -1..+1, triggers 0..+1). */
+typedef enum {
+	EGFX_GP_AXIS_LEFT_X  = 0, /* -1.0 (left) .. +1.0 (right) */
+	EGFX_GP_AXIS_LEFT_Y  = 1, /* -1.0 (up)   .. +1.0 (down) */
+	EGFX_GP_AXIS_RIGHT_X = 2, /* -1.0 (left) .. +1.0 (right) */
+	EGFX_GP_AXIS_RIGHT_Y = 3, /* -1.0 (up)   .. +1.0 (down) */
+	EGFX_GP_AXIS_L2      = 4, /*  0.0        .. +1.0 */
+	EGFX_GP_AXIS_R2      = 5, /*  0.0        .. +1.0 */
+	EGFX_GP_AXIS_COUNT   = 6
+} egfx_gamepad_axis_t;
 
 /* Canonical cross-platform physical key codes (USB HID Usage Page 0x07).
    Delivered in `egfx_input_event_t.code' for KEY_DOWN and KEY_UP on all OSes. */

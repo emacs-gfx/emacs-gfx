@@ -144,6 +144,13 @@ typedef struct {
 	int   (*gtk_show_uri_on_window)(void *parent, const char *uri, uint32_t ts, egfx_gerror_t **err);
 	void *(*gtk_print_settings_new)(void);
 	void  (*gtk_print_settings_set)(void *settings, const char *key, const char *value);
+	void  (*gtk_enumerate_printers)(int (*func)(void *, void *), void *data,
+	                                void (*destroy)(void *), int wait);
+	const char *(*gtk_printer_get_name)(void *printer);
+	void *(*gtk_printer_get_backend)(void *printer);
+	int   (*gtk_printer_is_virtual)(void *printer);
+	int   (*gtk_printer_accepts_pdf)(void *printer);
+	char *(*dgettext_fn)(const char *domain, const char *msgid);
 
 	/* Cairo */
 	int   (*cairo_surface_write_to_png)(void *surface, const char *filename);
@@ -369,6 +376,12 @@ wk_ensure_loaded (void)
 	OPT(gtk_show_uri_on_window, g_wk.lib_gtk, NULL, "gtk_show_uri_on_window");
 	OPT(gtk_print_settings_new, g_wk.lib_gtk, NULL, "gtk_print_settings_new");
 	OPT(gtk_print_settings_set, g_wk.lib_gtk, NULL, "gtk_print_settings_set");
+	OPT(gtk_enumerate_printers, g_wk.lib_gtk, NULL, "gtk_enumerate_printers");
+	OPT(gtk_printer_get_name, g_wk.lib_gtk, NULL, "gtk_printer_get_name");
+	OPT(gtk_printer_get_backend, g_wk.lib_gtk, NULL, "gtk_printer_get_backend");
+	OPT(gtk_printer_is_virtual, g_wk.lib_gtk, NULL, "gtk_printer_is_virtual");
+	OPT(gtk_printer_accepts_pdf, g_wk.lib_gtk, NULL, "gtk_printer_accepts_pdf");
+	*(void **) (&g_wk.dgettext_fn) = dlsym(RTLD_DEFAULT, "dgettext");
 	OPT(cairo_surface_write_to_png, g_wk.lib_cairo, NULL, "cairo_surface_write_to_png");
 	OPT(cairo_surface_destroy, g_wk.lib_cairo, NULL, "cairo_surface_destroy");
 
@@ -2437,6 +2450,61 @@ sig_lx_pdf_finished (void *op, void *data)
 	free(req);
 }
 
+typedef struct {
+	char *exact;
+	char *fallback;
+} lx_printer_search_t;
+
+static int
+lx_find_file_printer_cb (void *printer, void *data)
+{
+	lx_printer_search_t *s = (lx_printer_search_t *) data;
+	if (!printer || !s || !g_wk.gtk_printer_get_name)
+		return 0;
+	const char *name = g_wk.gtk_printer_get_name(printer);
+	if (!name || !name[0])
+		return 0;
+	if (g_wk.gtk_printer_get_backend && g_wk.g_type_name) {
+		void *be = g_wk.gtk_printer_get_backend(printer);
+		if (be) {
+			egfx_gtype_instance_t *inst = (egfx_gtype_instance_t *) be;
+			const char *tn = (inst->g_class && inst->g_class->g_type)
+				? g_wk.g_type_name(inst->g_class->g_type) : NULL;
+			if (tn && strstr(tn, "File") != NULL) {
+				free(s->exact);
+				s->exact = egfx_strdup_safe(name);
+				return 1;
+			}
+		}
+	}
+	if (!s->fallback && g_wk.gtk_printer_is_virtual && g_wk.gtk_printer_accepts_pdf
+	    && g_wk.gtk_printer_is_virtual(printer) && g_wk.gtk_printer_accepts_pdf(printer)) {
+		s->fallback = egfx_strdup_safe(name);
+	}
+	return 0;
+}
+
+static char *
+lx_resolve_pdf_file_printer (void)
+{
+	if (g_wk.gtk_enumerate_printers && g_wk.gtk_printer_get_name) {
+		lx_printer_search_t s = { NULL, NULL };
+		g_wk.gtk_enumerate_printers(lx_find_file_printer_cb, &s, NULL, 1);
+		if (s.exact) {
+			free(s.fallback);
+			return s.exact;
+		}
+		if (s.fallback)
+			return s.fallback;
+	}
+	if (g_wk.dgettext_fn) {
+		const char *loc = g_wk.dgettext_fn("gtk30", "Print to File");
+		if (loc && loc[0])
+			return egfx_strdup_safe(loc);
+	}
+	return egfx_strdup_safe("Print to File");
+}
+
 bool
 egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path)
 {
@@ -2466,7 +2534,9 @@ egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path)
 		return false;
 	}
 	char *uri = g_wk.g_filename_to_uri ? g_wk.g_filename_to_uri(path, NULL, NULL) : NULL;
-	g_wk.gtk_print_settings_set(ps, "printer", "Print to File");
+	char *printer = lx_resolve_pdf_file_printer();
+	g_wk.gtk_print_settings_set(ps, "printer", (printer && printer[0]) ? printer : "Print to File");
+	free(printer);
 	g_wk.gtk_print_settings_set(ps, "output-file-format", "pdf");
 	g_wk.gtk_print_settings_set(ps, "output-uri", uri ? uri : path);
 	if (uri)
