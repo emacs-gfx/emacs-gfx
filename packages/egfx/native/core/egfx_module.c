@@ -614,6 +614,8 @@ abi_get_surface_state (egfx_surface_t *surf, egfx_surface_state_t *out)
 	out->phys_w = surf->phys_w;
 	out->phys_h = surf->phys_h;
 	out->transparent = surf->cfg.transparent;
+	out->fit_mode = surf->cfg.fit_mode;
+	out->filter_mode = surf->cfg.filter_mode;
 	egfx_mutex_unlock(&surf->mu);
 }
 
@@ -680,6 +682,8 @@ typedef struct {
 	emacs_value Qev_key_down;
 	emacs_value Qev_key_up;
 	emacs_value Qev_leave;
+	emacs_value Qev_focus_in;
+	emacs_value Qev_focus_out;
 	emacs_value Qev_unknown;
 	emacs_value Qcur_hand;
 	emacs_value Qcur_pointer;
@@ -736,6 +740,8 @@ egfx_init_syms (emacs_env *env)
 	INIT_SYM(Qev_key_down, "key-down");
 	INIT_SYM(Qev_key_up, "key-up");
 	INIT_SYM(Qev_leave, "pointer-leave");
+	INIT_SYM(Qev_focus_in, "focus-in");
+	INIT_SYM(Qev_focus_out, "focus-out");
 	INIT_SYM(Qev_unknown, "unknown");
 	INIT_SYM(Qcur_hand, "hand");
 	INIT_SYM(Qcur_pointer, "pointer");
@@ -1143,7 +1149,8 @@ f_set_event_channel (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *d
 
 /* (egfx--native-surface-create PROVIDER TRANSPARENT OPACITY CORNER Z-INDEX
                                 POINTER-MODE KEYBOARD-MODE PACING FPS
-                                BG-R BG-G BG-B BG-A INIT-ARGS) */
+                                BG-R BG-G BG-B BG-A INIT-ARGS
+                                [FIT-MODE FILTER-MODE]) */
 static emacs_value
 f_surface_create (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 {
@@ -1194,6 +1201,10 @@ f_surface_create (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data
 	s->cfg.bg_rgba[3]    = (nargs >= 13) ? (float) e_num(env, args[12]) : 1.0f;
 	if (nargs >= 14 && env->is_not_nil(env, args[13]))
 		s->init_args = e_copy_str(env, args[13], NULL);
+	if (nargs >= 15 && env->is_not_nil(env, args[14]))
+		s->cfg.fit_mode = (egfx_fit_mode_t) env->extract_integer(env, args[14]);
+	if (nargs >= 16 && env->is_not_nil(env, args[15]))
+		s->cfg.filter_mode = (egfx_filter_mode_t) env->extract_integer(env, args[15]);
 
 	if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
 		egfx_surface_release(s);
@@ -1278,7 +1289,7 @@ f_surface_set_provider (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void
      HANDLE WID TITLE OUTER-X OUTER-Y CONTENT-W CONTENT-H IS-CHILD
      X Y W H CLIP-X CLIP-Y CLIP-W CLIP-H VISIBLE
      TRANSPARENT OPACITY CORNER Z-INDEX POINTER-MODE KEYBOARD-MODE
-     PACING FPS BG-R BG-G BG-B BG-A HOLES) */
+     PACING FPS BG-R BG-G BG-B BG-A HOLES [FIT-MODE FILTER-MODE]) */
 static emacs_value
 f_surface_configure (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 {
@@ -1361,17 +1372,25 @@ f_surface_configure (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *d
 			}
 		}
 	}
+	if (nargs >= 31 && env->is_not_nil(env, args[30]))
+		cfg.fit_mode = (egfx_fit_mode_t) env->extract_integer(env, args[30]);
+	if (nargs >= 32 && env->is_not_nil(env, args[31]))
+		cfg.filter_mode = (egfx_filter_mode_t) env->extract_integer(env, args[31]);
 	if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
 		free(title);
 		return g_syms.Qnil;
 	}
 	egfx_mutex_lock(&s->mu);
+	bool present_changed = (s->cfg.fit_mode != cfg.fit_mode
+	                        || s->cfg.filter_mode != cfg.filter_mode);
 	s->cfg = cfg;
 	egfx_host_t *h = s->host;
 	egfx_mutex_unlock(&s->mu);
 
 	bool ok = h && egfx_host_configure(h, wid, title, outer_x, outer_y,
 	                                   content_w, content_h, is_child, &cfg);
+	if (ok && present_changed)
+		egfx_host_request_redraw(h);
 	free(title);
 	return ok ? g_syms.Qt : g_syms.Qnil;
 }
@@ -1482,6 +1501,8 @@ f_surface_poll_events (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void 
 			case EGFX_EV_KEY_DOWN:      tsym = g_syms.Qev_key_down; break;
 			case EGFX_EV_KEY_UP:        tsym = g_syms.Qev_key_up; break;
 			case EGFX_EV_POINTER_LEAVE: tsym = g_syms.Qev_leave; break;
+			case EGFX_EV_FOCUS_IN:      tsym = g_syms.Qev_focus_in; break;
+			case EGFX_EV_FOCUS_OUT:     tsym = g_syms.Qev_focus_out; break;
 			default: break;
 			}
 			if (ev->key_utf8[0]) {
@@ -1751,8 +1772,8 @@ emacs_module_init (struct emacs_runtime *runtime)
 		{ "egfx--native-abi-handle",            0, 0,  f_abi_handle },
 		{ "egfx--native-providers",             0, 0,  f_providers },
 		{ "egfx--native-set-event-channel",     1, 1,  f_set_event_channel },
-		{ "egfx--native-surface-create",        1, 14, f_surface_create },
-		{ "egfx--native-surface-configure",     17, 30, f_surface_configure },
+		{ "egfx--native-surface-create",        1, 16, f_surface_create },
+		{ "egfx--native-surface-configure",     17, 32, f_surface_configure },
 		{ "egfx--native-surface-set-provider",  2, 3,  f_surface_set_provider },
 		{ "egfx--native-surface-call",          2, 18, f_surface_call },
 		{ "egfx--native-surface-invalidate",    1, 1,  f_surface_invalidate },

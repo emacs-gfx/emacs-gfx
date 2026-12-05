@@ -36,6 +36,7 @@
   zoom-p
   (min-zoom 0.25)
   (max-zoom 4.0)
+  (key-mode 'emacs)
   on-click
   on-double-click
   on-hover
@@ -173,7 +174,8 @@
 (defun egfx--canvas-desired-pointer-mode (canvas)
   "Compute optimal native pointer routing policy for CANVAS automatically."
   (cond
-   ((or (egfx-canvas-pan-p canvas)
+   ((or (eq (egfx-canvas-key-mode canvas) 'raw)
+        (egfx-canvas-pan-p canvas)
         (egfx-canvas-zoom-p canvas)
         (functionp (egfx-canvas-on-click canvas))
         (functionp (egfx-canvas-on-double-click canvas))
@@ -1132,6 +1134,8 @@ Returns `(ANCHOR . OWNED-OVERLAY)'."
           (min-zoom 0.25)
           (max-zoom 4.0)
           (key-mode 'emacs)
+          (fit 'fill)
+          (pixel-filter 'linear)
           (occlusion nil)
           (multi-window 'mirror)
           (fallback nil)
@@ -1155,10 +1159,14 @@ IN specifies where the canvas lives:
 - a plist with `:rect-fn': custom reactive layout;
 - `detached': creates an unmounted canvas.
 
-Pointer capture is configured automatically from PAN, ZOOM, callbacks, and
-interactive items added via `egfx-add'.  KEY-MODE defaults to `emacs' so
-Emacs keybindings always keep working; pass `raw' for physical game input.
-ON-NATIVE-EVENT receives custom provider events emitted by NATIVE-RENDERER."
+Pointer capture is configured automatically from PAN, ZOOM, KEY-MODE,
+callbacks, and interactive items added via `egfx-add'.  KEY-MODE defaults
+to `emacs' so Emacs keybindings always keep working; pass `raw' for
+physical game input (automatically enabling click-to-focus).  FIT (`fill',
+`contain', or `integer') and PIXEL-FILTER (`linear' or `nearest') control
+how staged pixel buffers and `egfx-present-pixels' scale into the surface.
+ON-NATIVE-EVENT receives focus changes and custom provider events emitted
+by NATIVE-RENDERER."
   (let* ((mounted (egfx--canvas-make-anchor in columns rows width height margins x y))
          (anchor (car mounted))
          (owned-ov (cdr mounted))
@@ -1168,6 +1176,7 @@ ON-NATIVE-EVENT receives custom provider events emitted by NATIVE-RENDERER."
               :zoom-p (and zoom t)
               :min-zoom (float (max 0.05 (or min-zoom 0.25)))
               :max-zoom (float (max 0.1 (or max-zoom 4.0)))
+              :key-mode key-mode
               :on-click on-click
               :on-double-click on-double-click
               :on-hover on-hover
@@ -1193,6 +1202,8 @@ ON-NATIVE-EVENT receives custom provider events emitted by NATIVE-RENDERER."
                 :pointer pm
                 :keyboard key-mode
                 :pacing 'on-demand
+                :fit fit
+                :pixel-filter pixel-filter
                 :occlusion occlusion
                 :multi-window multi-window
                 :fallback fallback
@@ -1273,7 +1284,7 @@ ON-NATIVE-EVENT receives custom provider events emitted by NATIVE-RENDERER."
         (setf (egfx-canvas-background canvas) bg)
         (setq surf-opts (plist-put surf-opts :background (or bg "#000000")))))
     (dolist (k '(:transparent :opacity :corner-radius :z-index :visible
-                 :occlusion :multi-window))
+                 :fit :pixel-filter :occlusion :multi-window))
       (when (plist-member options k)
         (setq surf-opts (plist-put surf-opts k (plist-get options k)))))
     (when (plist-member options :pan)
@@ -1285,7 +1296,9 @@ ON-NATIVE-EVENT receives custom provider events emitted by NATIVE-RENDERER."
     (when (plist-member options :max-zoom)
       (setf (egfx-canvas-max-zoom canvas) (float (max 0.1 (plist-get options :max-zoom)))))
     (when (plist-member options :key-mode)
-      (setq surf-opts (plist-put surf-opts :keyboard (plist-get options :key-mode))))
+      (let ((km (plist-get options :key-mode)))
+        (setf (egfx-canvas-key-mode canvas) km)
+        (setq surf-opts (plist-put surf-opts :keyboard km))))
     (when (plist-member options :on-click)
       (setf (egfx-canvas-on-click canvas) (plist-get options :on-click)))
     (when (plist-member options :on-double-click)

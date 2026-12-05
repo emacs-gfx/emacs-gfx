@@ -395,16 +395,45 @@
   ;; Capabilities & doctor report native module diagnostics cleanly.
   (let ((caps (egfx-doctor)))
     (should (plist-member caps :native-module-error)))
-  ;; Region anchor creates, refreshes, and closes cleanly.
-  (let ((buf (generate-new-buffer " *egfx-region-test*")))
+  ;; Region anchor creates, refreshes, installs minibuffer resize hooks, and cleans up.
+  (let ((buf (generate-new-buffer " *egfx-region-test*"))
+        (setup-before (length minibuffer-setup-hook))
+        (exit-before (length minibuffer-exit-hook)))
     (unwind-protect
         (with-current-buffer buf
           (insert "0123456789\nabcdefghij\n")
           (egfx-with-canvas (cv :in (list buf 1 11) :backend 'mock)
             (should (egfx-live-p cv))
-            (should (egfx-refresh cv))))
+            (should (egfx-refresh cv))
+            (should (> (length minibuffer-setup-hook) setup-before))
+            (should (> (length minibuffer-exit-hook) exit-before))))
       (when (buffer-live-p buf)
-        (kill-buffer buf)))))
+        (kill-buffer buf)))
+    (should (= (length minibuffer-setup-hook) setup-before))
+    (should (= (length minibuffer-exit-hook) exit-before))))
+
+(ert-deftest egfx-test-raw-key-capture-and-pixel-present-modes ()
+  ;; :key-mode 'raw automatically enables pointer capture for click-to-focus,
+  ;; and :fit / :pixel-filter validate, expose via egfx-canvas-info, and update live.
+  (egfx-with-canvas (cv :in 'detached :backend 'mock :width 320 :height 240
+                        :key-mode 'raw :fit 'contain :pixel-filter 'nearest)
+    (let ((info (egfx-canvas-info cv)))
+      (should (eq (plist-get info :keyboard) 'raw))
+      (should (eq (plist-get info :pointer) 'capture))
+      (should (eq (plist-get info :fit) 'contain))
+      (should (eq (plist-get info :pixel-filter) 'nearest)))
+    (egfx-configure cv :fit 'integer :pixel-filter 'linear :key-mode 'emacs)
+    (let ((info (egfx-canvas-info cv)))
+      (should (eq (plist-get info :keyboard) 'emacs))
+      (should (eq (plist-get info :pointer) 'pass-through))
+      (should (eq (plist-get info :fit) 'integer))
+      (should (eq (plist-get info :pixel-filter) 'linear)))
+    (should-error (egfx-configure cv :fit 'stretch) :type 'user-error)
+    (should-error (egfx-configure cv :pixel-filter 'cubic) :type 'user-error))
+  (should-error (egfx-canvas :in 'detached :backend 'mock :fit 'invalid)
+                :type 'user-error)
+  (should-error (egfx-canvas :in 'detached :backend 'mock :pixel-filter 'invalid)
+                :type 'user-error))
 
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

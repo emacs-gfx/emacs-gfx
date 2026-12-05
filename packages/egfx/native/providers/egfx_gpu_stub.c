@@ -9,6 +9,8 @@ egfx_gpu_px_t *egfx_gpu_px_create (const egfx_gpu_desc_t *gpu) { (void) gpu; ret
 void egfx_gpu_px_resize (egfx_gpu_px_t *g, int w, int h) { (void) g; (void) w; (void) h; }
 void egfx_gpu_px_upload (egfx_gpu_px_t *g, const uint8_t *rgba, int w, int h)
 { (void) g; (void) rgba; (void) w; (void) h; }
+void egfx_gpu_px_set_present_mode (egfx_gpu_px_t *g, egfx_fit_mode_t fit, egfx_filter_mode_t filter)
+{ (void) g; (void) fit; (void) filter; }
 bool egfx_gpu_px_render (egfx_gpu_px_t *g, int w, int h, const float clear_rgba[4])
 { (void) g; (void) w; (void) h; (void) clear_rgba; return false; }
 bool egfx_gpu_px_grab (egfx_gpu_px_t *g, int w, int h,

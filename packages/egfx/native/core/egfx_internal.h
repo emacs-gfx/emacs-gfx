@@ -91,6 +91,8 @@ typedef struct {
 	egfx_keyboard_mode_t keyboard_mode;
 	egfx_pacing_t pacing;
 	double max_fps;
+	egfx_fit_mode_t fit_mode;
+	egfx_filter_mode_t filter_mode;
 	float bg_rgba[4];
 	int hole_count;
 	egfx_rect_t holes[EGFX_MAX_HOLES];
@@ -114,6 +116,7 @@ typedef struct {
 	void *(*create)(const egfx_gpu_desc_t *gpu);
 	void (*resize)(void *blitter, int phys_w, int phys_h);
 	void (*upload)(void *blitter, const uint8_t *rgba, int w, int h);
+	void (*set_present_mode)(void *blitter, egfx_fit_mode_t fit, egfx_filter_mode_t filter);
 	bool (*render)(void *blitter, int phys_w, int phys_h, const float clear_rgba[4]);
 	bool (*grab)(void *blitter, int w, int h, const float clear_rgba[4], uint8_t *dst_rgba);
 	void (*destroy)(void *blitter);

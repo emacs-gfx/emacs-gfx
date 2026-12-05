@@ -21,6 +21,12 @@ blitter_upload (void *b, const uint8_t *rgba, int w, int h)
 	egfx_gpu_px_upload((egfx_gpu_px_t *) b, rgba, w, h);
 }
 
+static void
+blitter_set_present_mode (void *b, egfx_fit_mode_t fit, egfx_filter_mode_t filter)
+{
+	egfx_gpu_px_set_present_mode((egfx_gpu_px_t *) b, fit, filter);
+}
+
 static bool
 blitter_render (void *b, int phys_w, int phys_h, const float clear_rgba[4])
 {
@@ -43,12 +49,13 @@ void
 egfx_register_builtin_providers (const egfx_host_api_t *host)
 {
 	static const egfx_prov_blitter_ops_t ops = {
-		.create  = blitter_create,
-		.resize  = blitter_resize,
-		.upload  = blitter_upload,
-		.render  = blitter_render,
-		.grab    = blitter_grab,
-		.destroy = blitter_destroy,
+		.create           = blitter_create,
+		.resize           = blitter_resize,
+		.upload           = blitter_upload,
+		.set_present_mode = blitter_set_present_mode,
+		.render           = blitter_render,
+		.grab             = blitter_grab,
+		.destroy          = blitter_destroy,
 	};
 	egfx_core_set_text_measurer(egfx_text_measure);
 	egfx_core_set_pixel_blitter(&ops);

@@ -256,8 +256,8 @@ Format: `(WINDOW-ID TITLE OUTER-X OUTER-Y CONTENT-W CONTENT-H IS-CHILD)'."
                   (fh (frame-pixel-height frame))
                   (x (or (egfx--anchor-x anchor) 0))
                   (y (or (egfx--anchor-y anchor) 0))
-                  (w (or (egfx--anchor-pixel-width anchor) (egfx-surface-width surface) fw))
-                  (h (or (egfx--anchor-pixel-height anchor) (egfx-surface-height surface) fh)))
+                  (w (or (egfx--anchor-pixel-width anchor) fw))
+                  (h (or (egfx--anchor-pixel-height anchor) fh)))
              (list :frame frame
                    :x x :y y :w w :h h
                    :clip (if (egfx--anchor-clip anchor) (list 0 0 fw fh) (list x y w h))

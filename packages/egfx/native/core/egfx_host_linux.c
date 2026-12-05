@@ -23,6 +23,7 @@
 
 #define _GNU_SOURCE
 #include "egfx_internal.h"
+#include "egfx_keymap.h"
 #include "egfx_vk_mini.h"
 
 #include <dlfcn.h>
@@ -118,12 +119,15 @@ typedef union {
 #define LX_BUTTON_RELEASE  5
 #define LX_MOTION_NOTIFY   6
 #define LX_LEAVE_NOTIFY    8
+#define LX_FOCUS_IN        9
+#define LX_FOCUS_OUT       10
 #define LX_MASK_KEY_PRESS  (1L << 0)
 #define LX_MASK_KEY_REL    (1L << 1)
 #define LX_MASK_BTN_PRESS  (1L << 2)
 #define LX_MASK_BTN_REL    (1L << 3)
 #define LX_MASK_LEAVE      (1L << 5)
 #define LX_MASK_MOTION     (1L << 6)
+#define LX_MASK_FOCUS      (1L << 21)
 #define LX_REVERT_PARENT   2
 
 #define LX_NONE            0L
@@ -1315,12 +1319,17 @@ lx_drain_x11_events (egfx_host_t *h, egfx_pointer_mode_t pmode,
 		} else if ((xev.type == LX_KEY_PRESS || xev.type == LX_KEY_RELEASE)
 		           && kmode == EGFX_KEYBOARD_RAW) {
 			ev.type = (xev.type == LX_KEY_PRESS) ? EGFX_EV_KEY_DOWN : EGFX_EV_KEY_UP;
-			ev.code = xev.in.detail;
+			ev.code = egfx_key_from_x11(xev.in.detail);
 			egfx_surface_push_event(h->surf, &ev);
-			/* X11 Escape keycode is 9; yield keyboard focus back to parent frame. */
-			if (xev.type == LX_KEY_PRESS && xev.in.detail == 9 && ev.modifiers == 0
+			if (xev.type == LX_KEY_PRESS && ev.code == EGFX_KEY_ESCAPE && ev.modifiers == 0
 			    && h->x_parent && g_lx.XSetInputFocus)
 				g_lx.XSetInputFocus(h->xdpy, h->x_parent, LX_REVERT_PARENT, 0UL);
+		} else if ((xev.type == LX_FOCUS_IN || xev.type == LX_FOCUS_OUT)
+		           && kmode == EGFX_KEYBOARD_RAW) {
+			egfx_input_event_t fev;
+			memset(&fev, 0, sizeof fev);
+			fev.type = (xev.type == LX_FOCUS_IN) ? EGFX_EV_FOCUS_IN : EGFX_EV_FOCUS_OUT;
+			egfx_surface_push_event(h->surf, &fev);
 		}
 	}
 }
@@ -1656,7 +1665,7 @@ init_fail:
 						else if (pmode == EGFX_POINTER_CAPTURE)
 							evmask |= LX_MASK_MOTION | LX_MASK_LEAVE | LX_MASK_BTN_PRESS | LX_MASK_BTN_REL;
 						if (kmode == EGFX_KEYBOARD_RAW)
-							evmask |= LX_MASK_KEY_PRESS | LX_MASK_KEY_REL;
+							evmask |= LX_MASK_KEY_PRESS | LX_MASK_KEY_REL | LX_MASK_FOCUS;
 						g_lx.XSelectInput(h->xdpy, h->x_win, evmask);
 					}
 					if (!h->x_mapped) {

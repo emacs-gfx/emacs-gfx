@@ -23,13 +23,14 @@
 (declare-function egfx--native-surface-create "egfx-core"
                   (provider &optional transparent opacity corner z-index
                             pointer-mode keyboard-mode pacing fps
-                            bg-r bg-g bg-b bg-a init-args))
+                            bg-r bg-g bg-b bg-a init-args
+                            fit-mode filter-mode))
 (declare-function egfx--native-surface-configure "egfx-core"
                   (handle window-id title outer-x outer-y content-w content-h is-child
                           x y w h clip-x clip-y clip-w clip-h visible
                           &optional transparent opacity corner z-index
                           pointer-mode keyboard-mode pacing fps
-                          bg-r bg-g bg-b bg-a holes))
+                          bg-r bg-g bg-b bg-a holes fit-mode filter-mode))
 (declare-function egfx--native-surface-set-provider "egfx-core"
                   (handle provider &optional init-args))
 (declare-function egfx--native-surface-call "egfx-core"
@@ -142,6 +143,8 @@ or a list of `(X Y W H)' frame-relative logical pixel rectangles.")
   keyboard-mode
   pacing
   fps
+  fit-mode
+  filter-mode
   occlusion-mode
   multi-window
   on-event
@@ -480,6 +483,21 @@ or a list of `(X Y W H)' frame-relative logical pixel rectangles.")
     ('vsync 1)
     ('manual 2)
     (_ (user-error "Unsupported egfx pacing mode: %S" pacing))))
+
+(defun egfx--fit-mode-code (fit)
+  "Map pixel blitter FIT policy symbol to C integer."
+  (pcase fit
+    ('fill 0)
+    ('contain 1)
+    ('integer 2)
+    (_ (user-error "Unsupported egfx fit mode: %S" fit))))
+
+(defun egfx--filter-mode-code (filter)
+  "Map pixel blitter FILTER sampling symbol to C integer."
+  (pcase filter
+    ('linear 0)
+    ('nearest 1)
+    (_ (user-error "Unsupported egfx pixel filter: %S" filter))))
 
 (defun egfx-available-p (&optional backend frame)
   "Return non-nil when BACKEND is available on FRAME.

@@ -57,6 +57,7 @@ typedef struct {
 	void *(*create)(const egfx_gpu_desc_t *gpu);
 	void (*resize)(void *blitter, int phys_w, int phys_h);
 	void (*upload)(void *blitter, const uint8_t *rgba, int w, int h);
+	void (*set_present_mode)(void *blitter, egfx_fit_mode_t fit, egfx_filter_mode_t filter);
 	bool (*render)(void *blitter, int phys_w, int phys_h, const float clear_rgba[4]);
 	bool (*grab)(void *blitter, int w, int h, const float clear_rgba[4], uint8_t *dst_rgba);
 	void (*destroy)(void *blitter);
@@ -75,6 +76,9 @@ void egfx_rgba_premultiply (uint8_t *buf, size_t pixels,
                             bool is_bgra, bool already_premul);
 void egfx_image_fit_bounds (int src_w, int src_h, int max_dim,
                             int *out_w, int *out_h);
+void egfx_px_compute_viewport (egfx_fit_mode_t fit, int src_w, int src_h,
+                               int dst_w, int dst_h,
+                               int *out_x, int *out_y, int *out_w, int *out_h);
 
 /* Platform native text measurer (CoreText / Pango / DirectWrite / stub). */
 bool egfx_text_measure (const char *utf8, float size_px, const char *family,
@@ -115,6 +119,8 @@ typedef struct egfx_gpu_2d egfx_gpu_2d_t;
 egfx_gpu_px_t *egfx_gpu_px_create (const egfx_gpu_desc_t *gpu);
 void egfx_gpu_px_resize (egfx_gpu_px_t *g, int phys_w, int phys_h);
 void egfx_gpu_px_upload (egfx_gpu_px_t *g, const uint8_t *rgba, int w, int h);
+void egfx_gpu_px_set_present_mode (egfx_gpu_px_t *g, egfx_fit_mode_t fit,
+                                   egfx_filter_mode_t filter);
 bool egfx_gpu_px_render (egfx_gpu_px_t *g, int phys_w, int phys_h,
                          const float clear_rgba[4]);
 bool egfx_gpu_px_grab (egfx_gpu_px_t *g, int w, int h,

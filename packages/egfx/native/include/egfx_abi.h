@@ -74,6 +74,17 @@ typedef enum {
 } egfx_pacing_t;
 
 typedef enum {
+	EGFX_FIT_FILL    = 0, /* Stretch to fill surface (default) */
+	EGFX_FIT_CONTAIN = 1, /* Preserve aspect ratio with background bars */
+	EGFX_FIT_INTEGER = 2  /* Largest integer scale centered, fallback contain */
+} egfx_fit_mode_t;
+
+typedef enum {
+	EGFX_FILTER_LINEAR  = 0, /* Smooth bilinear (default) */
+	EGFX_FILTER_NEAREST = 1  /* Crisp nearest-neighbor for pixel art */
+} egfx_filter_mode_t;
+
+typedef enum {
 	EGFX_EV_POINTER_MOVE  = 1,
 	EGFX_EV_POINTER_DOWN  = 2,
 	EGFX_EV_POINTER_UP    = 3,
@@ -81,8 +92,98 @@ typedef enum {
 	EGFX_EV_PINCH         = 5,
 	EGFX_EV_KEY_DOWN      = 6,
 	EGFX_EV_KEY_UP        = 7,
-	EGFX_EV_POINTER_LEAVE = 8
+	EGFX_EV_POINTER_LEAVE = 8,
+	EGFX_EV_FOCUS_IN      = 9,
+	EGFX_EV_FOCUS_OUT     = 10
 } egfx_event_type_t;
+
+/* Canonical cross-platform physical key codes (USB HID Usage Page 0x07).
+   Delivered in `egfx_input_event_t.code' for KEY_DOWN and KEY_UP on all OSes. */
+typedef enum {
+	EGFX_KEY_UNKNOWN    = 0,
+	EGFX_KEY_A          = 4,
+	EGFX_KEY_B          = 5,
+	EGFX_KEY_C          = 6,
+	EGFX_KEY_D          = 7,
+	EGFX_KEY_E          = 8,
+	EGFX_KEY_F          = 9,
+	EGFX_KEY_G          = 10,
+	EGFX_KEY_H          = 11,
+	EGFX_KEY_I          = 12,
+	EGFX_KEY_J          = 13,
+	EGFX_KEY_K          = 14,
+	EGFX_KEY_L          = 15,
+	EGFX_KEY_M          = 16,
+	EGFX_KEY_N          = 17,
+	EGFX_KEY_O          = 18,
+	EGFX_KEY_P          = 19,
+	EGFX_KEY_Q          = 20,
+	EGFX_KEY_R          = 21,
+	EGFX_KEY_S          = 22,
+	EGFX_KEY_T          = 23,
+	EGFX_KEY_U          = 24,
+	EGFX_KEY_V          = 25,
+	EGFX_KEY_W          = 26,
+	EGFX_KEY_X          = 27,
+	EGFX_KEY_Y          = 28,
+	EGFX_KEY_Z          = 29,
+	EGFX_KEY_1          = 30,
+	EGFX_KEY_2          = 31,
+	EGFX_KEY_3          = 32,
+	EGFX_KEY_4          = 33,
+	EGFX_KEY_5          = 34,
+	EGFX_KEY_6          = 35,
+	EGFX_KEY_7          = 36,
+	EGFX_KEY_8          = 37,
+	EGFX_KEY_9          = 38,
+	EGFX_KEY_0          = 39,
+	EGFX_KEY_ENTER      = 40,
+	EGFX_KEY_ESCAPE     = 41,
+	EGFX_KEY_BACKSPACE  = 42,
+	EGFX_KEY_TAB        = 43,
+	EGFX_KEY_SPACE      = 44,
+	EGFX_KEY_MINUS      = 45,
+	EGFX_KEY_EQUAL      = 46,
+	EGFX_KEY_LBRACKET   = 47,
+	EGFX_KEY_RBRACKET   = 48,
+	EGFX_KEY_BACKSLASH  = 49,
+	EGFX_KEY_SEMICOLON  = 51,
+	EGFX_KEY_APOSTROPHE = 52,
+	EGFX_KEY_GRAVE      = 53,
+	EGFX_KEY_COMMA      = 54,
+	EGFX_KEY_PERIOD     = 55,
+	EGFX_KEY_SLASH      = 56,
+	EGFX_KEY_F1         = 58,
+	EGFX_KEY_F2         = 59,
+	EGFX_KEY_F3         = 60,
+	EGFX_KEY_F4         = 61,
+	EGFX_KEY_F5         = 62,
+	EGFX_KEY_F6         = 63,
+	EGFX_KEY_F7         = 64,
+	EGFX_KEY_F8         = 65,
+	EGFX_KEY_F9         = 66,
+	EGFX_KEY_F10        = 67,
+	EGFX_KEY_F11        = 68,
+	EGFX_KEY_F12        = 69,
+	EGFX_KEY_INSERT     = 73,
+	EGFX_KEY_HOME       = 74,
+	EGFX_KEY_PAGEUP     = 75,
+	EGFX_KEY_DELETE     = 76,
+	EGFX_KEY_END        = 77,
+	EGFX_KEY_PAGEDOWN   = 78,
+	EGFX_KEY_RIGHT      = 79,
+	EGFX_KEY_LEFT       = 80,
+	EGFX_KEY_DOWN       = 81,
+	EGFX_KEY_UP         = 82,
+	EGFX_KEY_LCTRL      = 224,
+	EGFX_KEY_LSHIFT     = 225,
+	EGFX_KEY_LALT       = 226,
+	EGFX_KEY_LSUPER     = 227,
+	EGFX_KEY_RCTRL      = 228,
+	EGFX_KEY_RSHIFT     = 229,
+	EGFX_KEY_RALT       = 230,
+	EGFX_KEY_RSUPER     = 231
+} egfx_key_t;
 
 typedef enum {
 	EGFX_PHASE_NONE    = 0,
@@ -184,6 +285,8 @@ typedef struct {
 	int phys_w;
 	int phys_h;
 	bool transparent;
+	egfx_fit_mode_t fit_mode;
+	egfx_filter_mode_t filter_mode;
 } egfx_surface_state_t;
 
 typedef struct egfx_surface egfx_surface_t;

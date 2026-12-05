@@ -20,7 +20,8 @@
 (declare-function egfx--native-surface-create "egfx-core"
                   (provider &optional transparent opacity corner z-index
                             pointer-mode keyboard-mode pacing fps
-                            bg-r bg-g bg-b bg-a init-args))
+                            bg-r bg-g bg-b bg-a init-args
+                            fit-mode filter-mode))
 (declare-function egfx--native-surface-set-provider "egfx-core"
                   (handle provider &optional init-args))
 (declare-function egfx--native-surface-call "egfx-core" (handle method &rest args))
@@ -59,6 +60,8 @@
           (keyboard 'emacs)
           (pacing 'on-demand)
           (fps 60)
+          (fit 'fill)
+          (pixel-filter 'linear)
           (occlusion nil)
           (multi-window 'mirror)
           (fallback nil)
@@ -76,8 +79,9 @@
   (unless (integerp z-index)
     (user-error "Z-index must be an integer: %S" z-index))
   (egfx--pacing-code pacing)
-
-  (let* ((modes (egfx--resolve-input-modes pointer keyboard))
+  (let* ((fit-code (egfx--fit-mode-code fit))
+         (flt-code (egfx--filter-mode-code pixel-filter))
+         (modes (egfx--resolve-input-modes pointer keyboard))
          (pm (nth 0 modes))
          (km (nth 1 modes))
          (fb (or fallback egfx--default-fallback))
@@ -98,7 +102,9 @@
                (egfx--pacing-code pacing)
                (float (or fps 60.0))
                (nth 0 bg-rgba) (nth 1 bg-rgba) (nth 2 bg-rgba) (nth 3 bg-rgba)
-               (and (stringp provider-args) provider-args))))
+               (and (stringp provider-args) provider-args)
+               fit-code
+               flt-code)))
       (unless handle
         (setq effective (or (cl-find-if (lambda (b)
                                           (and (not (egfx--native-backend-p b))
@@ -123,6 +129,8 @@
                  :keyboard-mode km
                  :pacing pacing
                  :fps (float (or fps 60.0))
+                 :fit-mode fit
+                 :filter-mode pixel-filter
                  :occlusion-mode occlusion
                  :multi-window multi-window
                  :on-event on-event
@@ -166,6 +174,8 @@
           :z-index (egfx-surface-z-index surface)
           :pointer (egfx-surface-pointer-mode surface)
           :keyboard (egfx-surface-keyboard-mode surface)
+          :fit (or (egfx-surface-fit-mode surface) 'fill)
+          :pixel-filter (or (egfx-surface-filter-mode surface) 'linear)
           :frames frames)))
 
 (defun egfx--surface-call (surface method &rest args)
@@ -239,6 +249,14 @@
            (modes (egfx--resolve-input-modes pm km)))
       (setf (egfx-surface-pointer-mode surface) (nth 0 modes)
             (egfx-surface-keyboard-mode surface) (nth 1 modes))))
+  (when (plist-member options :fit)
+    (let ((fm (or (plist-get options :fit) 'fill)))
+      (egfx--fit-mode-code fm)
+      (setf (egfx-surface-fit-mode surface) fm)))
+  (when (plist-member options :pixel-filter)
+    (let ((fl (or (plist-get options :pixel-filter) 'linear)))
+      (egfx--filter-mode-code fl)
+      (setf (egfx-surface-filter-mode surface) fl)))
   (when (plist-member options :occlusion)
     (setf (egfx-surface-occlusion-mode surface) (plist-get options :occlusion)))
   (when (plist-member options :multi-window)

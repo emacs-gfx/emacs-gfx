@@ -20,7 +20,7 @@
                           x y w h clip-x clip-y clip-w clip-h visible
                           &optional transparent opacity corner z-index
                           pointer-mode keyboard-mode pacing fps
-                          bg-r bg-g bg-b bg-a holes))
+                          bg-r bg-g bg-b bg-a holes fit-mode filter-mode))
 (declare-function egfx--native-surface-snapshot-tiff "egfx-core" (handle width height))
 (declare-function egfx--surface-destroy "egfx-surface" (surface))
 
@@ -29,6 +29,9 @@
 
 (defvar egfx--in-sync nil
   "Reentrancy guard during `egfx--sync'.")
+
+(defvar egfx--deferred-sync-timer nil
+  "Coalesced zero-delay timer syncing surfaces after minibuffer redisplay.")
 
 (defun egfx--clear-mirror-overlays (surface)
   "Delete any secondary-window mirror overlays belonging to SURFACE."
@@ -166,18 +169,20 @@
                        (km (egfx--keyboard-mode-code (or (egfx-surface-keyboard-mode surface) 'emacs)))
                        (pac (egfx--pacing-code (or (egfx-surface-pacing surface) 'on-demand)))
                        (fps (float (or (egfx-surface-fps surface) 60.0)))
+                       (fit (egfx--fit-mode-code (or (egfx-surface-fit-mode surface) 'fill)))
+                       (flt (egfx--filter-mode-code (or (egfx-surface-filter-mode surface) 'linear)))
                        (cfg-key (list fg x y w h cx cy cw ch
-                                      trans opac cr zi pm km pac fps bg holes)))
+                                      trans opac cr zi pm km pac fps bg holes fit flt)))
                   (unless (equal cfg-key (egfx-surface-last-configure-key surface))
-                    (egfx--native-surface-configure
-                     handle
-                     (nth 0 fg) (nth 1 fg) (nth 2 fg) (nth 3 fg)
-                     (nth 4 fg) (nth 5 fg) (nth 6 fg)
-                     x y w h cx cy cw ch
-                     t trans opac cr zi pm km pac fps
-                     (nth 0 bg) (nth 1 bg) (nth 2 bg) (nth 3 bg)
-                     holes)
-                    (setf (egfx-surface-last-configure-key surface) cfg-key))))))
+                    (when (egfx--native-surface-configure
+                           handle
+                           (nth 0 fg) (nth 1 fg) (nth 2 fg) (nth 3 fg)
+                           (nth 4 fg) (nth 5 fg) (nth 6 fg)
+                           x y w h cx cy cw ch
+                           t trans opac cr zi pm km pac fps
+                           (nth 0 bg) (nth 1 bg) (nth 2 bg) (nth 3 bg)
+                           holes fit flt)
+                      (setf (egfx-surface-last-configure-key surface) cfg-key)))))))
           (egfx--sync-mirrors surface geom))))))
 
 (defun egfx--sync (&optional target)
@@ -212,6 +217,21 @@
   "Hook adapter syncing surfaces shown in scrolled WIN."
   (egfx--sync win))
 
+(defun egfx--schedule-deferred-sync (&rest _args)
+  "Schedule one coalesced post-redisplay `egfx--sync' for minibuffer resizes."
+  (when (and egfx--surfaces (not (timerp egfx--deferred-sync-timer)))
+    (setq egfx--deferred-sync-timer
+          (run-at-time 0 nil
+                       (lambda ()
+                         (setq egfx--deferred-sync-timer nil)
+                         (when egfx--surfaces
+                           (egfx--sync)))))))
+
+(defun egfx--hook-minibuffer-setup ()
+  "Track minibuffer window auto-resizes across setup and interactive typing."
+  (egfx--schedule-deferred-sync)
+  (add-hook 'post-command-hook #'egfx--schedule-deferred-sync nil t))
+
 (defun egfx--close-surface-owner (surface)
   "Close SURFACE's owning canvas if registered, else destroy SURFACE directly."
   (if (functionp (egfx-surface-on-destroy surface))
@@ -226,12 +246,14 @@
         (egfx--close-surface-owner s)))))
 
 (defun egfx--hook-delete-frame (frame)
-  "Auto-close canvases anchored directly to deleted FRAME."
+  "Auto-close canvases anchored to deleted FRAME and clear child-frame holes."
   (dolist (s (copy-sequence egfx--surfaces))
     (let ((a (egfx-surface-anchor s)))
       (when (and a (eq (egfx--anchor-kind a) 'frame)
                  (eq (egfx--anchor-frame a) frame))
-        (egfx--close-surface-owner s)))))
+        (egfx--close-surface-owner s))))
+  (when egfx--surfaces
+    (egfx--schedule-deferred-sync)))
 
 (defun egfx--update-hooks ()
   "Install global Emacs hooks while attached surfaces exist, remove when idle."
@@ -248,16 +270,23 @@
       (add-hook 'buffer-list-update-hook #'egfx--hook-sync-all)
       (add-hook 'move-frame-functions #'egfx--hook-sync-all)
       (add-hook 'after-make-frame-functions #'egfx--hook-sync-all)
+      (add-hook 'minibuffer-setup-hook #'egfx--hook-minibuffer-setup)
+      (add-hook 'minibuffer-exit-hook #'egfx--schedule-deferred-sync)
       (add-hook 'kill-buffer-hook #'egfx--hook-kill-buffer)
       (add-hook 'delete-frame-functions #'egfx--hook-delete-frame))
      ((and (not any-attached) egfx--hooks-installed)
       (setq egfx--hooks-installed nil)
+      (when (timerp egfx--deferred-sync-timer)
+        (cancel-timer egfx--deferred-sync-timer)
+        (setq egfx--deferred-sync-timer nil))
       (remove-hook 'window-scroll-functions #'egfx--hook-sync-scroll)
       (remove-hook 'window-configuration-change-hook #'egfx--hook-sync-all)
       (remove-hook 'window-size-change-functions #'egfx--hook-sync-all)
       (remove-hook 'buffer-list-update-hook #'egfx--hook-sync-all)
       (remove-hook 'move-frame-functions #'egfx--hook-sync-all)
       (remove-hook 'after-make-frame-functions #'egfx--hook-sync-all)
+      (remove-hook 'minibuffer-setup-hook #'egfx--hook-minibuffer-setup)
+      (remove-hook 'minibuffer-exit-hook #'egfx--schedule-deferred-sync)
       (remove-hook 'kill-buffer-hook #'egfx--hook-kill-buffer)
       (remove-hook 'delete-frame-functions #'egfx--hook-delete-frame)))))
 

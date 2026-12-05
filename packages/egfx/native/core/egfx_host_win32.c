@@ -19,6 +19,7 @@
 
 #define COBJMACROS
 #include "egfx_internal.h"
+#include "egfx_keymap.h"
 
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -462,17 +463,33 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			return 0;
 		}
 		break;
-	case WM_KEYDOWN:
-	case WM_KEYUP:
+	case WM_SETFOCUS:
+	case WM_KILLFOCUS:
 		if (h && !h->native_container && h->surf
 		    && atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_RAW) {
 			egfx_input_event_t ev;
 			memset(&ev, 0, sizeof ev);
-			ev.type = (msg == WM_KEYDOWN) ? EGFX_EV_KEY_DOWN : EGFX_EV_KEY_UP;
-			ev.code = (uint32_t) ((lp >> 16) & 0xFFu);
-			ev.modifiers = win32_mods();
+			ev.type = (msg == WM_SETFOCUS) ? EGFX_EV_FOCUS_IN : EGFX_EV_FOCUS_OUT;
 			egfx_surface_push_event(h->surf, &ev);
-			if (msg == WM_KEYDOWN && wp == VK_ESCAPE && ev.modifiers == 0 && h->parent_hwnd)
+			return 0;
+		}
+		break;
+	case WM_KEYDOWN:
+	case WM_KEYUP:
+	case WM_SYSKEYDOWN:
+	case WM_SYSKEYUP:
+		if (h && !h->native_container && h->surf
+		    && atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_RAW) {
+			egfx_input_event_t ev;
+			memset(&ev, 0, sizeof ev);
+			bool is_down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+			ev.type = is_down ? EGFX_EV_KEY_DOWN : EGFX_EV_KEY_UP;
+			ev.code = egfx_key_from_win32(
+				(uint32_t) ((lp >> 16) & 0xFFu), ((lp >> 24) & 1) != 0);
+			ev.modifiers = win32_mods();
+			ev.clicks = (is_down && ((lp >> 30) & 1)) ? 1u : 0u;
+			egfx_surface_push_event(h->surf, &ev);
+			if (is_down && ev.code == EGFX_KEY_ESCAPE && ev.modifiers == 0 && h->parent_hwnd)
 				SetFocus(h->parent_hwnd);
 			return 0;
 		}

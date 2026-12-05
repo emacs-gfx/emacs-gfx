@@ -493,6 +493,7 @@ typedef struct {
 	ID3D11BlendState *blend_state;
 	ID3D11RasterizerState *rast_state;
 	ID3D11SamplerState *linear_samp;
+	ID3D11SamplerState *nearest_samp;
 	ID3D11VertexShader *px_vs, *d2_vs, *img_vs, *lbl_vs;
 	ID3D11PixelShader  *px_fs, *d2_fs, *img_fs, *lbl_fs;
 	ID3D11Buffer *cb_d2;
@@ -642,6 +643,9 @@ d3d_get_shared (ID3D11Device *dev, ID3D11DeviceContext *ctx)
 	sdesc.MaxLOD = D3D11_FLOAT32_MAX;
 	ID3D11SamplerState *samp = NULL;
 	ID3D11Device_CreateSamplerState(dev, &sdesc, &samp);
+	sdesc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+	ID3D11SamplerState *nsamp = NULL;
+	ID3D11Device_CreateSamplerState(dev, &sdesc, &nsamp);
 
 	ID3D11VertexShader *px_vs  = d3d_compile_vs(dev, k_hlsl_px,  sizeof(k_hlsl_px) - 1,  "px_vs");
 	ID3D11PixelShader  *px_fs  = d3d_compile_ps(dev, k_hlsl_px,  sizeof(k_hlsl_px) - 1,  "px_fs");
@@ -655,12 +659,13 @@ d3d_get_shared (ID3D11Device *dev, ID3D11DeviceContext *ctx)
 	ID3D11Buffer *cb_img = d3d_make_cbuffer(dev, 64);
 	ID3D11Buffer *cb_lbl = d3d_make_cbuffer(dev, 16);
 
-	if (!bs || !rs || !samp || !px_vs || !px_fs || !d2_vs || !d2_fs
+	if (!bs || !rs || !samp || !nsamp || !px_vs || !px_fs || !d2_vs || !d2_fs
 	    || !img_vs || !img_fs || !lbl_vs || !lbl_fs
 	    || !cb_d2 || !cb_img || !cb_lbl) {
 		if (bs) ID3D11BlendState_Release(bs);
 		if (rs) ID3D11RasterizerState_Release(rs);
 		if (samp) ID3D11SamplerState_Release(samp);
+		if (nsamp) ID3D11SamplerState_Release(nsamp);
 		if (px_vs) ID3D11VertexShader_Release(px_vs);
 		if (px_fs) ID3D11PixelShader_Release(px_fs);
 		if (d2_vs) ID3D11VertexShader_Release(d2_vs);
@@ -682,6 +687,7 @@ d3d_get_shared (ID3D11Device *dev, ID3D11DeviceContext *ctx)
 	g_d3d_sh.blend_state = bs;
 	g_d3d_sh.rast_state = rs;
 	g_d3d_sh.linear_samp = samp;
+	g_d3d_sh.nearest_samp = nsamp;
 	g_d3d_sh.px_vs = px_vs;   g_d3d_sh.px_fs = px_fs;
 	g_d3d_sh.d2_vs = d2_vs;   g_d3d_sh.d2_fs = d2_fs;
 	g_d3d_sh.img_vs = img_vs; g_d3d_sh.img_fs = img_fs;
@@ -889,6 +895,8 @@ struct egfx_gpu_px {
 	ID3D11Texture2D *tex;
 	ID3D11ShaderResourceView *srv;
 	int tex_w, tex_h;
+	egfx_fit_mode_t fit_mode;
+	egfx_filter_mode_t filter_mode;
 	d3d_grab_t grab;
 };
 
@@ -964,6 +972,16 @@ egfx_gpu_px_upload (egfx_gpu_px_t *g, const uint8_t *rgba, int w, int h)
 	LeaveCriticalSection(&g->sh->ctx_mu);
 }
 
+void
+egfx_gpu_px_set_present_mode (egfx_gpu_px_t *g, egfx_fit_mode_t fit,
+                              egfx_filter_mode_t filter)
+{
+	if (!g)
+		return;
+	g->fit_mode = fit;
+	g->filter_mode = filter;
+}
+
 static void
 d3d_px_draw (egfx_gpu_px_t *g, ID3D11RenderTargetView *rtv,
              int w, int h, const float clear_rgba[4])
@@ -971,10 +989,17 @@ d3d_px_draw (egfx_gpu_px_t *g, ID3D11RenderTargetView *rtv,
 	egfx_d3d_shared_t *sh = g->sh;
 	d3d_setup_pass(sh, rtv, w, h, clear_rgba);
 	if (g->srv) {
+		int vx = 0, vy = 0, vpw = w, vph = h;
+		egfx_px_compute_viewport(g->fit_mode, g->tex_w, g->tex_h,
+		                         w, h, &vx, &vy, &vpw, &vph);
+		D3D11_VIEWPORT vp = { (FLOAT) vx, (FLOAT) vy, (FLOAT) vpw, (FLOAT) vph, 0.0f, 1.0f };
+		ID3D11DeviceContext_RSSetViewports(sh->ctx, 1, &vp);
+		ID3D11SamplerState *samp = (g->filter_mode == EGFX_FILTER_NEAREST)
+			? sh->nearest_samp : sh->linear_samp;
 		ID3D11DeviceContext_VSSetShader(sh->ctx, sh->px_vs, NULL, 0);
 		ID3D11DeviceContext_PSSetShader(sh->ctx, sh->px_fs, NULL, 0);
 		ID3D11DeviceContext_PSSetShaderResources(sh->ctx, 0, 1, &g->srv);
-		ID3D11DeviceContext_PSSetSamplers(sh->ctx, 0, 1, &sh->linear_samp);
+		ID3D11DeviceContext_PSSetSamplers(sh->ctx, 0, 1, &samp);
 		ID3D11DeviceContext_Draw(sh->ctx, 4, 0);
 		ID3D11ShaderResourceView *null_srv = NULL;
 		ID3D11DeviceContext_PSSetShaderResources(sh->ctx, 0, 1, &null_srv);

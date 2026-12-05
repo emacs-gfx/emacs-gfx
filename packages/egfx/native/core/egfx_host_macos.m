@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "egfx_internal.h"
+#include "egfx_keymap.h"
 
 /* -------------------------------------------------------------------------
    Process-wide Metal device and AppKit helpers
@@ -267,6 +268,32 @@ egfx_macos_restore_emacs_focus (NSView *view)
 		&& h->last_keyboard_mode == EGFX_KEYBOARD_RAW;
 }
 
+- (BOOL)becomeFirstResponder
+{
+	egfx_host_t *h = _host;
+	if (h && h->surf && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
+	    && h->last_keyboard_mode == EGFX_KEYBOARD_RAW) {
+		egfx_input_event_t ie;
+		memset(&ie, 0, sizeof ie);
+		ie.type = EGFX_EV_FOCUS_IN;
+		egfx_surface_push_event(h->surf, &ie);
+	}
+	return YES;
+}
+
+- (BOOL)resignFirstResponder
+{
+	egfx_host_t *h = _host;
+	if (h && h->surf && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
+	    && h->last_keyboard_mode == EGFX_KEYBOARD_RAW) {
+		egfx_input_event_t ie;
+		memset(&ie, 0, sizeof ie);
+		ie.type = EGFX_EV_FOCUS_OUT;
+		egfx_surface_push_event(h->surf, &ie);
+	}
+	return YES;
+}
+
 - (BOOL)mouseDownCanMoveWindow { return NO; }
 
 - (void)cursorUpdate:(NSEvent *)ev
@@ -449,7 +476,7 @@ egfx_macos_restore_emacs_focus (NSView *view)
 	egfx_input_event_t ie;
 	memset(&ie, 0, sizeof ie);
 	ie.type = type;
-	ie.code = (uint32_t) ev.keyCode;
+	ie.code = egfx_key_from_macos(ev.keyCode);
 	ie.modifiers = egfx_macos_modifiers(ev.modifierFlags);
 	ie.clicks = (type == EGFX_EV_KEY_DOWN && ev.isARepeat) ? 1u : 0u;
 	NSString *chars = ev.charactersIgnoringModifiers;
@@ -465,14 +492,44 @@ egfx_macos_restore_emacs_focus (NSView *view)
 {
 	[self egfxEmitKey:EGFX_EV_KEY_DOWN event:ev];
 	/* Escape without modifiers yields keyboard focus back to Emacs so users
-	   are never trapped inside a `capture' surface. */
-	if (ev.keyCode == 53 && egfx_macos_modifiers(ev.modifierFlags) == 0 && self.window)
+	   are never trapped inside a `raw' keyboard surface. */
+	if (egfx_key_from_macos(ev.keyCode) == EGFX_KEY_ESCAPE
+	    && egfx_macos_modifiers(ev.modifierFlags) == 0 && self.window)
 		egfx_macos_restore_emacs_focus(self);
 }
 
 - (void)keyUp:(NSEvent *)ev
 {
 	[self egfxEmitKey:EGFX_EV_KEY_UP event:ev];
+}
+
+- (void)flagsChanged:(NSEvent *)ev
+{
+	egfx_host_t *h = _host;
+	if (!h || !h->surf || atomic_load_explicit(&h->destroyed, memory_order_acquire)
+	    || h->last_keyboard_mode != EGFX_KEYBOARD_RAW)
+		return;
+	uint32_t key = egfx_key_from_macos(ev.keyCode);
+	if (key == EGFX_KEY_UNKNOWN)
+		return;
+	NSEventModifierFlags flags = ev.modifierFlags;
+	bool down = false;
+	if (key == EGFX_KEY_LSHIFT || key == EGFX_KEY_RSHIFT)
+		down = (flags & NSEventModifierFlagShift) != 0;
+	else if (key == EGFX_KEY_LCTRL || key == EGFX_KEY_RCTRL)
+		down = (flags & NSEventModifierFlagControl) != 0;
+	else if (key == EGFX_KEY_LALT || key == EGFX_KEY_RALT)
+		down = (flags & NSEventModifierFlagOption) != 0;
+	else if (key == EGFX_KEY_LSUPER || key == EGFX_KEY_RSUPER)
+		down = (flags & NSEventModifierFlagCommand) != 0;
+	else
+		return;
+	egfx_input_event_t ie;
+	memset(&ie, 0, sizeof ie);
+	ie.type = down ? EGFX_EV_KEY_DOWN : EGFX_EV_KEY_UP;
+	ie.code = key;
+	ie.modifiers = egfx_macos_modifiers(flags);
+	egfx_surface_push_event(h->surf, &ie);
 }
 
 @end
@@ -634,18 +691,41 @@ egfx_macos_apply_hole_mask (EgfxClipView *clip_view, double vw, double vh,
 		clip_view.layer.mask = nil;
 		return;
 	}
-	CGMutablePathRef path = CGPathCreateMutable();
-	CGPathAddRect(path, NULL, CGRectMake(0, 0, (CGFloat) vw, (CGFloat) vh));
-	for (int i = 0; i < hole_count; i++) {
-		double hy = vh - holes[i].y - holes[i].h;
-		CGPathAddRect(path, NULL, CGRectMake((CGFloat) holes[i].x, (CGFloat) hy,
-		                                     (CGFloat) holes[i].w, (CGFloat) holes[i].h));
-	}
+	if (hole_count > EGFX_MAX_HOLES)
+		hole_count = EGFX_MAX_HOLES;
 	CAShapeLayer *mask = [clip_view.layer.mask isKindOfClass:[CAShapeLayer class]]
 		? (CAShapeLayer *) clip_view.layer.mask : [CAShapeLayer layer];
-	mask.fillRule = kCAFillRuleEvenOdd;
-	mask.path = path;
-	CGPathRelease(path);
+	if (@available(macOS 13.0, *)) {
+		CGPathRef acc = CGPathCreateWithRect(CGRectMake(0, 0, (CGFloat) vw, (CGFloat) vh), NULL);
+		for (int i = 0; i < hole_count && acc; i++) {
+			double hy = vh - holes[i].y - holes[i].h;
+			CGPathRef hole = CGPathCreateWithRect(
+				CGRectMake((CGFloat) holes[i].x, (CGFloat) hy,
+				           (CGFloat) holes[i].w, (CGFloat) holes[i].h),
+				NULL);
+			CGPathRef next = CGPathCreateCopyBySubtractingPath(acc, hole, false);
+			CGPathRelease(hole);
+			if (next) {
+				CGPathRelease(acc);
+				acc = next;
+			}
+		}
+		mask.fillRule = kCAFillRuleNonZero;
+		mask.path = acc;
+		if (acc)
+			CGPathRelease(acc);
+	} else {
+		CGMutablePathRef path = CGPathCreateMutable();
+		CGPathAddRect(path, NULL, CGRectMake(0, 0, (CGFloat) vw, (CGFloat) vh));
+		for (int i = 0; i < hole_count; i++) {
+			double hy = vh - holes[i].y - holes[i].h;
+			CGPathAddRect(path, NULL, CGRectMake((CGFloat) holes[i].x, (CGFloat) hy,
+			                                     (CGFloat) holes[i].w, (CGFloat) holes[i].h));
+		}
+		mask.fillRule = kCAFillRuleEvenOdd;
+		mask.path = path;
+		CGPathRelease(path);
+	}
 	if (clip_view.layer.mask != mask)
 		clip_view.layer.mask = mask;
 }
@@ -739,8 +819,18 @@ egfx_macos_init_clip_view (EgfxClipView *clip_view, egfx_host_t *h,
 	clip_view.wantsLayer = YES;
 	if (@available(macOS 14.0, *))
 		clip_view.clipsToBounds = YES;
-	if (clip_view.layer)
+	if (clip_view.layer) {
 		clip_view.layer.masksToBounds = YES;
+		clip_view.layer.actions = @{
+			@"position": [NSNull null],
+			@"bounds": [NSNull null],
+			@"frame": [NSNull null],
+			@"hidden": [NSNull null],
+			@"opacity": [NSNull null],
+			@"mask": [NSNull null],
+			@"sublayers": [NSNull null],
+		};
+	}
 	clip_view.hidden = YES;
 }
 
@@ -1061,6 +1151,8 @@ egfx_host_configure (egfx_host_t *h,
 				egfx_mutex_unlock(&h->surf->mu);
 				egfx_core_resize_surface(h->surf, pw, ph, (double) scale);
 			}
+			if (h->native_container)
+				[CATransaction flush];
 
 			if (!h->native_container && needs_redraw)
 				egfx_macos_present_visible(h);

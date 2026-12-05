@@ -70,6 +70,8 @@ egfx_sync_staged_to_blitter (egfx_surface_t *s, float clear_rgba[4])
 	bool need_upload = false;
 	int pw = 0, ph = 0;
 	int surf_w = 0, surf_h = 0;
+	egfx_fit_mode_t fit_mode = EGFX_FIT_FILL;
+	egfx_filter_mode_t filter_mode = EGFX_FILTER_LINEAR;
 	uint64_t gen = 0;
 
 	egfx_mutex_lock(&s->mu);
@@ -77,6 +79,8 @@ egfx_sync_staged_to_blitter (egfx_surface_t *s, float clear_rgba[4])
 	clear_rgba[1] = s->cfg.bg_rgba[1];
 	clear_rgba[2] = s->cfg.bg_rgba[2];
 	clear_rgba[3] = s->cfg.transparent ? 0.0f : s->cfg.bg_rgba[3];
+	fit_mode = s->cfg.fit_mode;
+	filter_mode = s->cfg.filter_mode;
 	surf_w = s->phys_w;
 	surf_h = s->phys_h;
 	has_staged = (s->staged_rgba && s->staged_w > 0 && s->staged_h > 0);
@@ -91,6 +95,8 @@ egfx_sync_staged_to_blitter (egfx_surface_t *s, float clear_rgba[4])
 		if (surf_w > 0 && surf_h > 0 && g_blitter.resize)
 			g_blitter.resize(s->blit_px, surf_w, surf_h);
 	}
+	if (g_blitter.set_present_mode)
+		g_blitter.set_present_mode(s->blit_px, fit_mode, filter_mode);
 
 	egfx_mutex_lock(&s->mu);
 	if (s->staged_rgba && s->staged_w > 0 && s->staged_h > 0

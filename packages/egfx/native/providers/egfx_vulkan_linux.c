@@ -1151,8 +1151,11 @@ struct egfx_gpu_px {
 	vk_uploader_t up;
 	vk_tex_t tex;
 	bool has_tex;
+	egfx_fit_mode_t fit_mode;
+	egfx_filter_mode_t filter_mode;
 	VkDescriptorPool dpool;
 	VkDescriptorSet ds;
+	VkDescriptorSet ds_nearest;
 	VkCommandPool cpool;
 	VkCommandBuffer cmds[EGFX_VK_INFLIGHT];
 	VkCommandBuffer grab_cmd;
@@ -1179,17 +1182,21 @@ egfx_gpu_px_create (const egfx_gpu_desc_t *gpu)
 	if (!vk_uploader_init(sh, &g->up))
 		goto fail;
 
-	VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 };
+	VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 };
 	VkDescriptorPoolCreateInfo dpci = {
-		VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 1, 1, &ps
+		VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 2, 1, &ps
 	};
 	if (sh->vkCreateDescriptorPool(sh->dev, &dpci, NULL, &g->dpool) != VK_SUCCESS)
 		goto fail;
+	VkDescriptorSetLayout dsls[2] = { sh->dsl_px, sh->dsl_px };
+	VkDescriptorSet sets[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
 	VkDescriptorSetAllocateInfo dsai = {
-		VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g->dpool, 1, &sh->dsl_px
+		VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g->dpool, 2, dsls
 	};
-	if (sh->vkAllocateDescriptorSets(sh->dev, &dsai, &g->ds) != VK_SUCCESS)
+	if (sh->vkAllocateDescriptorSets(sh->dev, &dsai, sets) != VK_SUCCESS)
 		goto fail;
+	g->ds = sets[0];
+	g->ds_nearest = sets[1];
 
 	VkCommandPoolCreateInfo cpci = {
 		VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL,
@@ -1236,6 +1243,16 @@ egfx_gpu_px_resize (egfx_gpu_px_t *g, int phys_w, int phys_h)
 }
 
 void
+egfx_gpu_px_set_present_mode (egfx_gpu_px_t *g, egfx_fit_mode_t fit,
+                              egfx_filter_mode_t filter)
+{
+	if (!g)
+		return;
+	g->fit_mode = fit;
+	g->filter_mode = filter;
+}
+
+void
 egfx_gpu_px_upload (egfx_gpu_px_t *g, const uint8_t *rgba, int w, int h)
 {
 	if (!g || !rgba || w <= 0 || h <= 0)
@@ -1254,18 +1271,21 @@ egfx_gpu_px_upload (egfx_gpu_px_t *g, const uint8_t *rgba, int w, int h)
 	if (!vk_upload_tex_region(sh, &g->up, &g->tex, 0, 0, w, h, 4u, rgba))
 		return;
 	if (recreated || !g->has_tex) {
-		VkDescriptorImageInfo dii = {
-			sh->linear_samp, g->tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+		VkDescriptorImageInfo dii[2] = {
+			{ sh->linear_samp, g->tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+			{ sh->nearest_samp, g->tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
 		};
-		VkWriteDescriptorSet wds;
-		memset(&wds, 0, sizeof wds);
-		wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		wds.dstSet = g->ds;
-		wds.dstBinding = 0;
-		wds.descriptorCount = 1;
-		wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-		wds.pImageInfo = &dii;
-		sh->vkUpdateDescriptorSets(sh->dev, 1, &wds, 0, NULL);
+		VkWriteDescriptorSet wds[2];
+		memset(wds, 0, sizeof wds);
+		for (int i = 0; i < 2; i++) {
+			wds[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			wds[i].dstSet = (i == 0) ? g->ds : g->ds_nearest;
+			wds[i].dstBinding = 0;
+			wds[i].descriptorCount = 1;
+			wds[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			wds[i].pImageInfo = &dii[i];
+		}
+		sh->vkUpdateDescriptorSets(sh->dev, 2, wds, 0, NULL);
 		g->has_tex = true;
 	}
 }
@@ -1294,15 +1314,21 @@ vk_px_record_pass (egfx_gpu_px_t *g, VkCommandBuffer cmd, int rp_idx,
 	rpbi.pClearValues = &cv;
 	sh->vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 
-	VkViewport vp = { 0.0f, 0.0f, (float) w, (float) h, 0.0f, 1.0f };
+	int vx = 0, vy = 0, vpw = (int) w, vph = (int) h;
+	if (g->has_tex)
+		egfx_px_compute_viewport(g->fit_mode, g->tex.w, g->tex.h,
+		                         (int) w, (int) h, &vx, &vy, &vpw, &vph);
+	VkViewport vp = { (float) vx, (float) vy, (float) vpw, (float) vph, 0.0f, 1.0f };
 	VkRect2D sc = { { 0, 0 }, { w, h } };
 	sh->vkCmdSetViewport(cmd, 0, 1, &vp);
 	sh->vkCmdSetScissor(cmd, 0, 1, &sc);
 
 	if (g->has_tex) {
+		VkDescriptorSet dset = (g->filter_mode == EGFX_FILTER_NEAREST)
+			? g->ds_nearest : g->ds;
 		sh->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sh->pipe_px[rp_idx]);
 		sh->vkCmdBindDescriptorSets(
-			cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sh->pl_px, 0, 1, &g->ds, 0, NULL);
+			cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sh->pl_px, 0, 1, &dset, 0, NULL);
 		sh->vkCmdDraw(cmd, 4, 1, 0, 0);
 	}
 	sh->vkCmdEndRenderPass(cmd);

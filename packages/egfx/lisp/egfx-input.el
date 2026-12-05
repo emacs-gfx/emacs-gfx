@@ -23,8 +23,33 @@
   "Fallback polling timer used only when OS pipe wakeup is unavailable.")
 
 (defconst egfx--builtin-input-types
-  '(pointer-move pointer-down pointer-up pointer-leave wheel pinch key-down key-up)
+  '(pointer-move pointer-down pointer-up pointer-leave wheel pinch
+                 key-down key-up focus-in focus-out)
   "Built-in OS input event types normalized from C.")
+
+(defconst egfx--hid-key-names
+  '((4 . a) (5 . b) (6 . c) (7 . d) (8 . e) (9 . f) (10 . g) (11 . h)
+    (12 . i) (13 . j) (14 . k) (15 . l) (16 . m) (17 . n) (18 . o) (19 . p)
+    (20 . q) (21 . r) (22 . s) (23 . t) (24 . u) (25 . v) (26 . w) (27 . x)
+    (28 . y) (29 . z)
+    (30 . \1) (31 . \2) (32 . \3) (33 . \4) (34 . \5)
+    (35 . \6) (36 . \7) (37 . \8) (38 . \9) (39 . \0)
+    (40 . return) (41 . escape) (42 . backspace) (43 . tab) (44 . space)
+    (45 . minus) (46 . equal) (47 . lbracket) (48 . rbracket) (49 . backslash)
+    (51 . semicolon) (52 . apostrophe) (53 . grave)
+    (54 . comma) (55 . period) (56 . slash)
+    (58 . f1) (59 . f2) (60 . f3) (61 . f4) (62 . f5) (63 . f6)
+    (64 . f7) (65 . f8) (66 . f9) (67 . f10) (68 . f11) (69 . f12)
+    (73 . insert) (74 . home) (75 . pageup) (76 . delete)
+    (77 . end) (78 . pagedown)
+    (79 . right) (80 . left) (81 . down) (82 . up)
+    (224 . lctrl) (225 . lshift) (226 . lalt) (227 . lsuper)
+    (228 . rctrl) (229 . rshift) (230 . ralt) (231 . rsuper))
+  "Mapping from canonical USB HID Usage Page 0x07 scancodes to key symbols.")
+
+(defun egfx--decode-hid-key (code)
+  "Decode canonical USB HID physical key CODE to a symbol, or nil if unknown."
+  (cdr (assq code egfx--hid-key-names)))
 
 (defun egfx--decode-modifiers (mask)
   "Decode C modifier bitmask MASK into a list of modifier symbols."
@@ -70,8 +95,10 @@
                             :phase phase)))
           ((or 'key-down 'key-up)
            (append ev (list :scancode code
+                            :key-sym (egfx--decode-hid-key code)
                             :key (plist-get raw :key)
                             :repeat (and (> (or (plist-get raw :clicks) 0) 0) t))))
+          ((or 'focus-in 'focus-out) ev)
           (_ ev))))))
 
 (defun egfx--surface-listens-events-p (surface)

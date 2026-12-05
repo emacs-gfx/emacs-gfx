@@ -114,6 +114,7 @@ px_render (void *user, int phys_w, int phys_h, bool visible)
 
 	egfx_surface_state_t ss;
 	st->host->get_surface_state(st->surf, &ss);
+	egfx_gpu_px_set_present_mode(st->gpu, ss.fit_mode, ss.filter_mode);
 	float clear_rgba[4] = {
 		ss.bg_rgba[0], ss.bg_rgba[1], ss.bg_rgba[2],
 		ss.transparent ? 0.0f : ss.bg_rgba[3]
@@ -130,6 +131,7 @@ px_grab_rgba (void *user, int w, int h, uint8_t *dst_rgba)
 	px_sync_upload(st);
 	egfx_surface_state_t ss;
 	st->host->get_surface_state(st->surf, &ss);
+	egfx_gpu_px_set_present_mode(st->gpu, ss.fit_mode, ss.filter_mode);
 	float clear_rgba[4] = {
 		ss.bg_rgba[0], ss.bg_rgba[1], ss.bg_rgba[2],
 		ss.transparent ? 0.0f : ss.bg_rgba[3]

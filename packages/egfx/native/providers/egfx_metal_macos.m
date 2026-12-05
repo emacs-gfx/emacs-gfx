@@ -472,6 +472,7 @@ typedef struct {
 	id<MTLDevice> device;
 	id<MTLCommandQueue> queue;
 	id<MTLSamplerState> linear_samp;
+	id<MTLSamplerState> nearest_samp;
 	id<MTLRenderPipelineState> px_bgra;
 	id<MTLRenderPipelineState> px_rgba;
 	id<MTLRenderPipelineState> d2_bgra;
@@ -535,6 +536,9 @@ mtl_get_shared (id<MTLDevice> dev)
 		sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
 		sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
 		id<MTLSamplerState> samp = [dev newSamplerStateWithDescriptor:sd];
+		sd.minFilter = MTLSamplerMinMagFilterNearest;
+		sd.magFilter = MTLSamplerMinMagFilterNearest;
+		id<MTLSamplerState> nsamp = [dev newSamplerStateWithDescriptor:sd];
 
 		id<MTLRenderPipelineState> px_b  = mtl_make_pipe(dev, lib, @"px_vs",  @"px_fs",  MTLPixelFormatBGRA8Unorm);
 		id<MTLRenderPipelineState> px_r  = mtl_make_pipe(dev, lib, @"px_vs",  @"px_fs",  MTLPixelFormatRGBA8Unorm);
@@ -545,13 +549,14 @@ mtl_get_shared (id<MTLDevice> dev)
 		id<MTLRenderPipelineState> lbl_b = mtl_make_pipe(dev, lib, @"lbl_vs", @"lbl_fs", MTLPixelFormatBGRA8Unorm);
 		id<MTLRenderPipelineState> lbl_r = mtl_make_pipe(dev, lib, @"lbl_vs", @"lbl_fs", MTLPixelFormatRGBA8Unorm);
 
-		if (!q || !samp || !px_b || !px_r || !d2_b || !d2_r || !img_b || !img_r || !lbl_b || !lbl_r) {
+		if (!q || !samp || !nsamp || !px_b || !px_r || !d2_b || !d2_r || !img_b || !img_r || !lbl_b || !lbl_r) {
 			pthread_mutex_unlock(&g_mtl_mu);
 			return NULL;
 		}
 		g_mtl.device = dev;
 		g_mtl.queue = q;
 		g_mtl.linear_samp = samp;
+		g_mtl.nearest_samp = nsamp;
 		g_mtl.px_bgra = px_b;
 		g_mtl.px_rgba = px_r;
 		g_mtl.d2_bgra = d2_b;
@@ -601,6 +606,8 @@ struct egfx_gpu_px {
 	int tex_h[EGFX_MTL_PX_RING];
 	int cur_tex;
 	bool has_tex;
+	egfx_fit_mode_t fit_mode;
+	egfx_filter_mode_t filter_mode;
 	id<MTLTexture> grab_tex;
 	int grab_w;
 	int grab_h;
@@ -628,6 +635,16 @@ void
 egfx_gpu_px_resize (egfx_gpu_px_t *m, int phys_w, int phys_h)
 {
 	(void) m; (void) phys_w; (void) phys_h;
+}
+
+void
+egfx_gpu_px_set_present_mode (egfx_gpu_px_t *m, egfx_fit_mode_t fit,
+                              egfx_filter_mode_t filter)
+{
+	if (!m)
+		return;
+	m->fit_mode = fit;
+	m->filter_mode = filter;
 }
 
 void
@@ -693,13 +710,20 @@ mtl_px_encode (egfx_gpu_px_t *m, id<MTLTexture> target, bool is_rgba_rt,
 	int vh = (int) target.height;
 	if (vw <= 0) vw = phys_w;
 	if (vh <= 0) vh = phys_h;
-	MTLViewport vp = { 0.0, 0.0, (double) vw, (double) vh, 0.0, 1.0 };
-	[enc setViewport:vp];
 	id<MTLTexture> src_tex = m->has_tex ? m->texs[m->cur_tex] : nil;
+	int vx = 0, vy = 0, vpw = vw, vph = vh;
+	if (src_tex)
+		egfx_px_compute_viewport(m->fit_mode,
+		                         (int) src_tex.width, (int) src_tex.height,
+		                         vw, vh, &vx, &vy, &vpw, &vph);
+	MTLViewport vp = { (double) vx, (double) vy, (double) vpw, (double) vph, 0.0, 1.0 };
+	[enc setViewport:vp];
 	if (src_tex) {
+		id<MTLSamplerState> samp = (m->filter_mode == EGFX_FILTER_NEAREST)
+			? m->sh->nearest_samp : m->sh->linear_samp;
 		[enc setRenderPipelineState:is_rgba_rt ? m->sh->px_rgba : m->sh->px_bgra];
 		[enc setFragmentTexture:src_tex atIndex:0];
-		[enc setFragmentSamplerState:m->sh->linear_samp atIndex:0];
+		[enc setFragmentSamplerState:samp atIndex:0];
 		[enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 	}
 	[enc endEncoding];

@@ -187,3 +187,44 @@ egfx_image_fit_bounds (int src_w, int src_h, int max_dim,
 	if (out_w) *out_w = dw;
 	if (out_h) *out_h = dh;
 }
+
+void
+egfx_px_compute_viewport (egfx_fit_mode_t fit, int src_w, int src_h,
+                          int dst_w, int dst_h,
+                          int *out_x, int *out_y, int *out_w, int *out_h)
+{
+	int vx = 0, vy = 0, vw = dst_w, vh = dst_h;
+	if (dst_w > 0 && dst_h > 0 && src_w > 0 && src_h > 0 && fit != EGFX_FIT_FILL) {
+		if (fit == EGFX_FIT_INTEGER) {
+			int sx = dst_w / src_w;
+			int sy = dst_h / src_h;
+			int s = sx < sy ? sx : sy;
+			if (s >= 1) {
+				vw = src_w * s;
+				vh = src_h * s;
+				vx = (dst_w - vw) / 2;
+				vy = (dst_h - vh) / 2;
+				if (out_x) *out_x = vx;
+				if (out_y) *out_y = vy;
+				if (out_w) *out_w = vw;
+				if (out_h) *out_h = vh;
+				return;
+			}
+		}
+		double scale_x = (double) dst_w / (double) src_w;
+		double scale_y = (double) dst_h / (double) src_h;
+		double sc = scale_x < scale_y ? scale_x : scale_y;
+		vw = (int) llround((double) src_w * sc);
+		vh = (int) llround((double) src_h * sc);
+		if (vw < 1) vw = 1;
+		if (vh < 1) vh = 1;
+		if (vw > dst_w) vw = dst_w;
+		if (vh > dst_h) vh = dst_h;
+		vx = (dst_w - vw) / 2;
+		vy = (dst_h - vh) / 2;
+	}
+	if (out_x) *out_x = vx;
+	if (out_y) *out_y = vy;
+	if (out_w) *out_w = vw;
+	if (out_h) *out_h = vh;
+}
