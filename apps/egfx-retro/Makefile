@@ -3,7 +3,7 @@
 EMACS ?= emacs
 EGFX_DIR ?= $(if $(wildcard ../../packages/egfx),../../packages/egfx,$(if $(wildcard ../../libs/egfx),../../libs/egfx,$(if $(wildcard ../egfx/egfx.el),../egfx,../../egfx)))
 LOAD_PATH = -L . -L lisp -L tests -L $(EGFX_DIR)
-SOURCES = lisp/egfx-retro-backend.el lisp/egfx-retro-shell.el lisp/egfx-retro-app.el egfx-retro.el
+SOURCES = lisp/egfx-retro-backend.el lisp/egfx-retro-shell.el lisp/egfx-retro-app.el lisp/egfx-retro-install.el egfx-retro.el
 
 .PHONY: native compile load check clean acceptance api-check test
 

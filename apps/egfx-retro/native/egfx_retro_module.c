@@ -106,6 +106,10 @@ int plugin_is_GPL_compatible;
 
 #define EGFX_RETRO_NATIVE_VERSION 1
 #define RETRO_BUILTIN_DEMO_CORE "__builtin_demo__"
+#define RETRO_REWIND_MAX_SLOTS 90
+#define RETRO_REWIND_STRIDE 10
+#define RETRO_REWIND_MAX_STATE_BYTES (2u * 1024u * 1024u)
+#define RETRO_REWIND_MAX_TOTAL_BYTES (64u * 1024u * 1024u)
 
 /* Libretro function pointer table */
 typedef struct {
@@ -185,6 +189,17 @@ typedef struct {
 	egfx_audio_stream_t *audio;
 	bool muted_pref;
 	float volume_pref;
+
+	/* In-memory rewind ring buffer (protected by core_mu) */
+	bool rewind_enabled;
+	bool suppress_rewind_capture;
+	uint8_t *rewind_slots[RETRO_REWIND_MAX_SLOTS];
+	size_t rewind_sizes[RETRO_REWIND_MAX_SLOTS];
+	int rewind_head;
+	int rewind_count;
+	int rewind_cap;
+	int rewind_tick;
+	size_t rewind_total_bytes;
 } retro_ctx_t;
 
 static _Thread_local retro_ctx_t *g_tls_ctx = NULL;
@@ -562,12 +577,90 @@ retro_load_sram_locked (retro_ctx_t *ctx)
 }
 
 static void
+retro_rewind_clear_locked (retro_ctx_t *ctx)
+{
+	if (!ctx)
+		return;
+	for (int i = 0; i < RETRO_REWIND_MAX_SLOTS; i++) {
+		free(ctx->rewind_slots[i]);
+		ctx->rewind_slots[i] = NULL;
+		ctx->rewind_sizes[i] = 0;
+	}
+	ctx->rewind_head = 0;
+	ctx->rewind_count = 0;
+	ctx->rewind_cap = 0;
+	ctx->rewind_tick = 0;
+	ctx->rewind_total_bytes = 0;
+}
+
+static void
+retro_rewind_capture_locked (retro_ctx_t *ctx)
+{
+	if (!ctx || !ctx->rewind_enabled || ctx->suppress_rewind_capture)
+		return;
+	ctx->rewind_tick++;
+	if (ctx->rewind_tick < RETRO_REWIND_STRIDE)
+		return;
+	ctx->rewind_tick = 0;
+
+	size_t sz = 0;
+	if (ctx->is_demo && ctx->demo) {
+		sz = egfx_retro_demo_serialize_size();
+	} else if (ctx->game_loaded && ctx->core.serialize_size && ctx->core.serialize) {
+		g_tls_ctx = ctx;
+		sz = ctx->core.serialize_size();
+		g_tls_ctx = NULL;
+	}
+	if (sz == 0 || sz > RETRO_REWIND_MAX_STATE_BYTES)
+		return;
+
+	int cap = (int) (RETRO_REWIND_MAX_TOTAL_BYTES / sz);
+	if (cap > RETRO_REWIND_MAX_SLOTS) cap = RETRO_REWIND_MAX_SLOTS;
+	if (cap < 2)
+		return;
+	ctx->rewind_cap = cap;
+	if (ctx->rewind_head >= cap)
+		ctx->rewind_head = 0;
+
+	int idx = ctx->rewind_head;
+	uint8_t *slot = ctx->rewind_slots[idx];
+	size_t old_sz = ctx->rewind_sizes[idx];
+	if (!slot || old_sz != sz) {
+		uint8_t *nb = (uint8_t *) realloc(slot, sz);
+		if (!nb)
+			return;
+		ctx->rewind_slots[idx] = nb;
+		if (ctx->rewind_total_bytes >= old_sz)
+			ctx->rewind_total_bytes -= old_sz;
+		ctx->rewind_total_bytes += sz;
+		ctx->rewind_sizes[idx] = sz;
+		slot = nb;
+	}
+
+	bool ok = false;
+	if (ctx->is_demo && ctx->demo) {
+		ok = egfx_retro_demo_serialize(ctx->demo, slot, sz);
+	} else {
+		g_tls_ctx = ctx;
+		ok = ctx->core.serialize(slot, sz);
+		g_tls_ctx = NULL;
+	}
+	if (!ok)
+		return;
+
+	ctx->rewind_head = (idx + 1) % cap;
+	if (ctx->rewind_count < cap)
+		ctx->rewind_count++;
+}
+
+static void
 retro_unload_locked (retro_ctx_t *ctx)
 {
 	if (!ctx)
 		return;
 	atomic_store_explicit(&ctx->loaded, 0, memory_order_release);
 	retro_flush_sram_locked(ctx);
+	retro_rewind_clear_locked(ctx);
 
 	if (ctx->audio)
 		egfx_audio_stream_clear(ctx->audio);
@@ -617,6 +710,7 @@ retro_step_one_locked (retro_ctx_t *ctx, bool present_av)
 			}
 			if (ctx->audio)
 				egfx_audio_stream_push(ctx->audio, ctx->demo_pcm, EGFX_DEMO_AUDIO_FRAMES);
+			retro_rewind_capture_locked(ctx);
 		}
 		return;
 	}
@@ -627,6 +721,8 @@ retro_step_one_locked (retro_ctx_t *ctx, bool present_av)
 		ctx->core.run();
 		g_tls_ctx = NULL;
 		ctx->skip_upload_this_frame = false;
+		if (present_av)
+			retro_rewind_capture_locked(ctx);
 	}
 }
 
@@ -938,6 +1034,7 @@ retro_create (egfx_surface_t *surf, const egfx_host_api_t *host,
 	ctx->target_fps = 60.0;
 	ctx->sample_rate = 48000u;
 	ctx->volume_pref = 0.8f;
+	ctx->rewind_enabled = true;
 
 	retro_mutex_init(&ctx->core_mu);
 	retro_mutex_init(&ctx->input_mu);
@@ -1239,6 +1336,54 @@ retro_load_state_locked (retro_ctx_t *ctx, const char *path,
 }
 
 static bool
+retro_rewind_step_locked (retro_ctx_t *ctx, int steps, int *remaining_out,
+                          char *err_buf, size_t err_cap)
+{
+	if (!ctx || !ctx->rewind_enabled || ctx->rewind_count <= 0 || ctx->rewind_cap <= 0) {
+		snprintf(err_buf, err_cap, "No rewind history available");
+		return false;
+	}
+	if (steps < 1) steps = 1;
+	if (steps > ctx->rewind_count) steps = ctx->rewind_count;
+
+	int target_idx = 0;
+	for (int i = 0; i < steps; i++) {
+		ctx->rewind_head = (ctx->rewind_head - 1 + ctx->rewind_cap) % ctx->rewind_cap;
+		ctx->rewind_count--;
+		target_idx = ctx->rewind_head;
+	}
+
+	const uint8_t *buf = ctx->rewind_slots[target_idx];
+	size_t sz = ctx->rewind_sizes[target_idx];
+	if (!buf || sz == 0) {
+		snprintf(err_buf, err_cap, "Empty rewind snapshot");
+		return false;
+	}
+
+	bool ok = false;
+	if (ctx->is_demo && ctx->demo) {
+		ok = egfx_retro_demo_unserialize(ctx->demo, buf, sz);
+	} else if (ctx->game_loaded && ctx->core.unserialize) {
+		g_tls_ctx = ctx;
+		ok = ctx->core.unserialize(buf, sz);
+		g_tls_ctx = NULL;
+	}
+	if (!ok) {
+		snprintf(err_buf, err_cap, "Core rejected rewind snapshot");
+		return false;
+	}
+	if (ctx->audio)
+		egfx_audio_stream_clear(ctx->audio);
+	ctx->suppress_rewind_capture = true;
+	retro_step_one_locked(ctx, true);
+	ctx->suppress_rewind_capture = false;
+	ctx->rewind_tick = 0;
+	if (remaining_out)
+		*remaining_out = ctx->rewind_count;
+	return true;
+}
+
+static bool
 retro_call (void *user, const char *method,
             const egfx_val_t *args, size_t nargs,
             egfx_val_t *out, char *err_buf, size_t err_cap)
@@ -1289,6 +1434,7 @@ retro_call (void *user, const char *method,
 
 	if (strcmp(method, "reset") == 0) {
 		retro_mutex_lock(&ctx->core_mu);
+		retro_rewind_clear_locked(ctx);
 		if (ctx->is_demo && ctx->demo) {
 			egfx_retro_demo_reset(ctx->demo);
 			retro_step_one_locked(ctx, true);
@@ -1369,6 +1515,53 @@ retro_call (void *user, const char *method,
 		retro_keymap_parse(ctx, spec);
 		out->kind = EGFX_VAL_BOOL;
 		out->as.b = true;
+		return true;
+	}
+
+	if (strcmp(method, "rewind-step") == 0) {
+		int steps = (int) llround(retro_arg_num(args, nargs, 0, 1.0));
+		int remaining = 0;
+		retro_mutex_lock(&ctx->core_mu);
+		bool ok = retro_rewind_step_locked(ctx, steps, &remaining, err_buf, err_cap);
+		retro_mutex_unlock(&ctx->core_mu);
+		if (!ok) return false;
+		out->kind = EGFX_VAL_INT;
+		out->as.i = remaining;
+		return true;
+	}
+
+	if (strcmp(method, "set-rewind") == 0) {
+		bool enable = (nargs >= 1)
+			? (args[0].kind == EGFX_VAL_BOOL ? args[0].as.b
+			   : (args[0].kind == EGFX_VAL_INT ? args[0].as.i != 0
+			      : args[0].kind != EGFX_VAL_NIL))
+			: !ctx->rewind_enabled;
+		retro_mutex_lock(&ctx->core_mu);
+		ctx->rewind_enabled = enable;
+		if (!enable)
+			retro_rewind_clear_locked(ctx);
+		retro_mutex_unlock(&ctx->core_mu);
+		out->kind = EGFX_VAL_BOOL;
+		out->as.b = enable;
+		return true;
+	}
+
+	if (strcmp(method, "rewind-stats") == 0) {
+		char *buf = malloc(256u);
+		if (!buf) {
+			snprintf(err_buf, err_cap, "Out of memory");
+			return false;
+		}
+		retro_mutex_lock(&ctx->core_mu);
+		int n = snprintf(
+			buf, 256u, "enabled=%d\nslots=%d\ncap=%d\nbytes=%zu\n",
+			ctx->rewind_enabled ? 1 : 0, ctx->rewind_count,
+			ctx->rewind_cap, ctx->rewind_total_bytes);
+		retro_mutex_unlock(&ctx->core_mu);
+		out->kind = EGFX_VAL_STRING;
+		out->as.str.ptr = buf;
+		out->as.str.len = (n > 0) ? (size_t) n : 0u;
+		out->owned = true;
 		return true;
 	}
 

@@ -166,6 +166,9 @@
      (egfx-retro--hl-button
       (format "Load %d" egfx-retro--slot)
       "Load state from active slot (l)" #'egfx-retro-load-state 'default)
+     "  "
+     (egfx-retro--hl-button
+      "Rewind" "Step backward in rewind ring (u / Backspace)" #'egfx-retro-rewind 'default)
      sep
      (egfx-retro--hl-button
       (if egfx-retro--muted "Muted" "Audio")
@@ -229,6 +232,8 @@
   "p" #'egfx-retro-pause
   "SPC" #'egfx-retro-pause
   "r" #'egfx-retro-reset
+  "u" #'egfx-retro-rewind
+  "DEL" #'egfx-retro-rewind
   "s" #'egfx-retro-save-state
   "l" #'egfx-retro-load-state
   "m" #'egfx-retro-toggle-mute
@@ -299,16 +304,52 @@ Click the game surface to play with zero-latency raw physical keys; press
   (message "egfx-retro: active save slot #%d" slot)
   slot)
 
+(defun egfx-retro--state-thumb-path (slot)
+  "Return thumbnail TIFF path matching save-state SLOT."
+  (concat (egfx-retro--state-file-path slot) ".tiff"))
+
+(defun egfx-retro-state-slots ()
+  "Return a list of plists describing save-state slots 0..9 for this game."
+  (egfx-retro--ensure-buffer)
+  (cl-loop for s from 0 to 9
+           for p = (egfx-retro--state-file-path s)
+           for th = (egfx-retro--state-thumb-path s)
+           for attrs = (and (file-exists-p p) (file-attributes p))
+           collect (list :slot s
+                         :exists (and attrs t)
+                         :path p
+                         :mtime (and attrs (file-attribute-modification-time attrs))
+                         :thumbnail (and (file-exists-p th) th))))
+
 (defun egfx-retro-save-state (&optional slot)
-  "Save emulator state into SLOT (defaults to current buffer's active slot)."
+  "Save emulator state into SLOT (defaults to current buffer's active slot).
+Also writes a companion TIFF thumbnail when running on a real GPU backend."
   (interactive)
   (egfx-retro--ensure-buffer)
   (let* ((s (or slot egfx-retro--slot))
-         (path (egfx-retro--state-file-path s)))
+         (path (egfx-retro--state-file-path s))
+         (thumb (egfx-retro--state-thumb-path s)))
     (make-directory (file-name-directory path) t)
     (egfx-retro--call egfx-retro--canvas 'save-state path)
+    (unless (eq (plist-get (egfx-canvas-info egfx-retro--canvas) :backend) 'mock)
+      (when-let* ((tiff (ignore-errors (egfx-snapshot egfx-retro--canvas :format 'tiff))))
+        (let ((coding-system-for-write 'no-conversion))
+          (ignore-errors
+            (with-temp-file thumb
+              (set-buffer-multibyte nil)
+              (insert tiff))))))
     (message "egfx-retro: saved slot #%d -> %s" s (file-name-nondirectory path))
     path))
+
+(defun egfx-retro-rewind (&optional steps)
+  "Rewind gameplay by STEPS snapshots (default 1) in the in-memory ring buffer."
+  (interactive "p")
+  (egfx-retro--ensure-buffer)
+  (let* ((n (max 1 (or steps 1)))
+         (rem (egfx-retro--call egfx-retro--canvas 'rewind-step n)))
+    (when (integerp rem)
+      (message "egfx-retro: rewound %d step(s) (%d left)" n rem))
+    rem))
 
 (defun egfx-retro-load-state (&optional slot)
   "Restore emulator state from SLOT (defaults to current buffer's active slot)."
@@ -416,6 +457,7 @@ return FILE; otherwise return an Emacs image descriptor."
    ["Playback"
     ("p" "Pause / Resume" egfx-retro-pause)
     ("r" "Reset game" egfx-retro-reset)
+    ("u" "Rewind one step" egfx-retro-rewind)
     ("TAB" "Toggle 2x fast-forward" egfx-retro-toggle-fast-forward)
     ("m" "Toggle mute" egfx-retro-toggle-mute)]
    ["Save States"

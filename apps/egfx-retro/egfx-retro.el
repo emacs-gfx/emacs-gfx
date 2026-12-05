@@ -76,6 +76,15 @@
 ;; Variable: egfx-retro-keymap
 ;; Alist mapping canonical HID key symbols to Libretro joypad button symbols.
 ;;
+;; Variable: egfx-retro-buildbot-base-url
+;; Base URL for official Libretro nightly core builds.
+;;
+;; Variable: egfx-retro-core-catalog
+;; Curated catalog of official Libretro cores available for 1-click install.
+;;
+;; Variable: egfx-retro-game-catalog
+;; Curated catalog of legal free/open-source ROMs and fantasy console carts.
+;;
 ;; --- Entry Points, Modes & Diagnostics ---
 ;;
 ;; Function: egfx-retro-mode ()
@@ -93,6 +102,18 @@
 ;; Function: egfx-retro-discover-cores ()
 ;; Return a sorted list of installed Libretro core paths found on disk.
 ;;;###autoload (autoload 'egfx-retro-discover-cores "egfx-retro" nil nil)
+;;
+;; Function: egfx-retro-core-download-url (core-id &optional sys-type sys-config)
+;; Return official Libretro Buildbot zip URL for CORE-ID.
+;;;###autoload (autoload 'egfx-retro-core-download-url "egfx-retro" nil nil)
+;;
+;; Function: egfx-retro-install-core (core-id &optional force)
+;; Download and install official Libretro core CORE-ID from Libretro Buildbot.
+;;;###autoload (autoload 'egfx-retro-install-core "egfx-retro" nil t)
+;;
+;; Function: egfx-retro-install-game (game-id &optional launch)
+;; Install legal open-source game GAME-ID and its matching Libretro core.
+;;;###autoload (autoload 'egfx-retro-install-game "egfx-retro" nil t)
 ;;
 ;; Function: egfx-retro-doctor ()
 ;; Display an interactive diagnostic report for `egfx-retro'.
@@ -119,6 +140,14 @@
 ;; Function: egfx-retro-load-state (&optional slot)
 ;; Restore emulator state from SLOT (defaults to current buffer's active slot).
 ;;;###autoload (autoload 'egfx-retro-load-state "egfx-retro" nil t)
+;;
+;; Function: egfx-retro-state-slots ()
+;; Return a list of plists describing save-state slots 0..9 for this game.
+;;;###autoload (autoload 'egfx-retro-state-slots "egfx-retro" nil nil)
+;;
+;; Function: egfx-retro-rewind (&optional steps)
+;; Rewind gameplay by STEPS snapshots (default 1) in the in-memory ring buffer.
+;;;###autoload (autoload 'egfx-retro-rewind "egfx-retro" nil t)
 ;;
 ;; Function: egfx-retro-toggle-mute ()
 ;; Toggle audio mute in the current `egfx-retro' buffer.
@@ -174,6 +203,7 @@
 (require 'egfx-retro-backend)
 (require 'egfx-retro-shell)
 (require 'egfx-retro-app)
+(require 'egfx-retro-install)
 
 (provide 'egfx-retro)
 ;;; egfx-retro.el ends here
