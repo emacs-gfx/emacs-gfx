@@ -1134,6 +1134,8 @@ Returns `(ANCHOR . OWNED-OVERLAY)'."
           (min-zoom 0.25)
           (max-zoom 4.0)
           (key-mode 'emacs)
+          (pacing 'on-demand)
+          (fps 60)
           (fit 'fill)
           (pixel-filter 'linear)
           (occlusion nil)
@@ -1201,7 +1203,8 @@ by NATIVE-RENDERER."
                 :z-index z-index
                 :pointer pm
                 :keyboard key-mode
-                :pacing 'on-demand
+                :pacing pacing
+                :fps fps
                 :fit fit
                 :pixel-filter pixel-filter
                 :occlusion occlusion
@@ -1284,7 +1287,7 @@ by NATIVE-RENDERER."
         (setf (egfx-canvas-background canvas) bg)
         (setq surf-opts (plist-put surf-opts :background (or bg "#000000")))))
     (dolist (k '(:transparent :opacity :corner-radius :z-index :visible
-                 :fit :pixel-filter :occlusion :multi-window))
+                 :pacing :fps :fit :pixel-filter :occlusion :multi-window))
       (when (plist-member options k)
         (setq surf-opts (plist-put surf-opts k (plist-get options k)))))
     (when (plist-member options :pan)

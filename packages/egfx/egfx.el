@@ -84,7 +84,7 @@
 ;;
 ;; --- Canvas Lifecycle ---
 ;;
-;; Function: egfx-canvas (&key (in 'point) (columns 64) (rows 20) (width nil) (height nil) (margins '(0 0 0 0)) (x 0) (y 0) (background "#0f172a") (corner-radius 0) (opacity 1.0) (transparent nil) (z-index 0) (pan nil) (zoom nil) (min-zoom 0.25) (max-zoom 4.0) (key-mode 'emacs) (fit 'fill) (pixel-filter 'linear) (occlusion nil) (multi-window 'mirror) (fallback nil) (backend nil) (on-click nil) (on-double-click nil) (on-hover nil) (on-drag nil) (on-wheel nil) (on-resize nil) (on-key nil) (on-focus-change nil) (on-native-event nil) (native-renderer nil) (native-args nil))
+;; Function: egfx-canvas (&key (in 'point) (columns 64) (rows 20) (width nil) (height nil) (margins '(0 0 0 0)) (x 0) (y 0) (background "#0f172a") (corner-radius 0) (opacity 1.0) (transparent nil) (z-index 0) (pan nil) (zoom nil) (min-zoom 0.25) (max-zoom 4.0) (key-mode 'emacs) (pacing 'on-demand) (fps 60) (fit 'fill) (pixel-filter 'linear) (occlusion nil) (multi-window 'mirror) (fallback nil) (backend nil) (on-click nil) (on-double-click nil) (on-hover nil) (on-drag nil) (on-wheel nil) (on-resize nil) (on-key nil) (on-focus-change nil) (on-native-event nil) (native-renderer nil) (native-args nil))
 ;; Create, mount, and return a pure-Elisp interactive `egfx-canvas'.
 ;;;###autoload (autoload 'egfx-canvas "egfx" nil nil)
 

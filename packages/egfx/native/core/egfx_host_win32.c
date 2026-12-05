@@ -1316,6 +1316,14 @@ egfx_host_get_raw_handle (egfx_host_t *h, egfx_raw_window_handle_t *out)
 {
 	if (!h || !out || atomic_load_explicit(&h->destroyed, memory_order_acquire))
 		return false;
+	/* When an external direct-GPU provider (e.g. wgpu/Vulkan/DX12) claims the
+	   raw HWND from its render thread, release L0's default D3D11 swapchain so
+	   DXGI allows the external swapchain exclusive ownership of the HWND. */
+	if (!h->native_container && h->swapchain && GetCurrentThreadId() == h->thread_id) {
+		w32_release_swapchain(h);
+		if (h->surf)
+			h->surf->gpu_desc.dxgi_swapchain = NULL;
+	}
 	memset(out, 0, sizeof *out);
 	out->platform = EGFX_PLATFORM_WIN32;
 	out->handle.win32.hwnd = h->hwnd;

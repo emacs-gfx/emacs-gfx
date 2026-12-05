@@ -416,18 +416,25 @@
   ;; :key-mode 'raw automatically enables pointer capture for click-to-focus,
   ;; and :fit / :pixel-filter validate, expose via egfx-canvas-info, and update live.
   (egfx-with-canvas (cv :in 'detached :backend 'mock :width 320 :height 240
-                        :key-mode 'raw :fit 'contain :pixel-filter 'nearest)
+                        :key-mode 'raw :pacing 'vsync :fps 120
+                        :fit 'contain :pixel-filter 'nearest)
     (let ((info (egfx-canvas-info cv)))
       (should (eq (plist-get info :keyboard) 'raw))
       (should (eq (plist-get info :pointer) 'capture))
+      (should (eq (plist-get info :pacing) 'vsync))
+      (should (= (plist-get info :fps) 120.0))
       (should (eq (plist-get info :fit) 'contain))
       (should (eq (plist-get info :pixel-filter) 'nearest)))
-    (egfx-configure cv :fit 'integer :pixel-filter 'linear :key-mode 'emacs)
+    (egfx-configure cv :pacing 'on-demand :fps 60 :fit 'integer :pixel-filter 'linear :key-mode 'emacs)
     (let ((info (egfx-canvas-info cv)))
       (should (eq (plist-get info :keyboard) 'emacs))
       (should (eq (plist-get info :pointer) 'pass-through))
+      (should (eq (plist-get info :pacing) 'on-demand))
+      (should (= (plist-get info :fps) 60.0))
       (should (eq (plist-get info :fit) 'integer))
       (should (eq (plist-get info :pixel-filter) 'linear)))
+    (should-error (egfx-configure cv :pacing 'bogus) :type 'user-error)
+    (should-error (egfx-configure cv :fps 0) :type 'user-error)
     (should-error (egfx-configure cv :fit 'stretch) :type 'user-error)
     (should-error (egfx-configure cv :pixel-filter 'cubic) :type 'user-error))
   (should-error (egfx-canvas :in 'detached :backend 'mock :fit 'invalid)
