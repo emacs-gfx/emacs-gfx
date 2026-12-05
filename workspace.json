@@ -41,6 +41,22 @@
       "repo": "emacs-gfx/egfx-retro",
       "url": "https://github.com/emacs-gfx/egfx-retro.git",
       "project": false
+    },
+    "egfx-webgame": {
+      "path": "apps/egfx-webgame",
+      "role": "application",
+      "branch": "main",
+      "repo": "emacs-gfx/egfx-webgame",
+      "url": "https://github.com/emacs-gfx/egfx-webgame.git",
+      "project": false
+    },
+    "egfx-doom": {
+      "path": "games/egfx-doom",
+      "role": "game",
+      "branch": "main",
+      "repo": "emacs-gfx/egfx-doom",
+      "url": "https://github.com/emacs-gfx/egfx-doom.git",
+      "project": false
     }
   }
 }
