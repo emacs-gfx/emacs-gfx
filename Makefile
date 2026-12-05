@@ -4,7 +4,7 @@ PYTHON ?= python3
 
 PACKAGES := packages/egfx apps/egfx-browser
 
-.PHONY: all check compile test native clean autoloads
+.PHONY: all check compile test native clean autoloads site-build site-dev
 
 all: check
 
@@ -32,6 +32,12 @@ native:
 
 autoloads:
 	$(PYTHON) scripts/dev-autoloads.py --root . --emacs "$(EMACS)"
+
+site-build:
+	npm --prefix site run build
+
+site-dev:
+	npm --prefix site run dev
 
 clean:
 	@for dir in $(PACKAGES); do \

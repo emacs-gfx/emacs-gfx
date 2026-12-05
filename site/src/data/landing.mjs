@@ -1,0 +1,191 @@
+// Bilingual copy and catalog data for the Emacs GFX landing page.
+
+export function landing(language) {
+  if (language === 'zh') {
+    return {
+      lang: 'zh-CN',
+      base: '/zh-cn/',
+      other: { label: 'English', href: '/' },
+      title: 'EGFX',
+      fullName: 'Emacs Native Graphics & Container Engine',
+      gloss: 'GNU Emacs 原生图形引擎与系统视图宿主',
+      headline: '给原版 Emacs 装上现代原生 GPU 管线',
+      tagline:
+        '零 OpenGL、零外部 UI 框架依赖、不改 Emacs 二进制。用纯 Emacs Lisp 写 60 FPS GPU 矢量画布，或以零拷贝原生容器嵌入浏览器、视频与游戏引擎。',
+      description:
+        'Emacs GFX：面向 GNU Emacs 29.1+ 的跨平台硬件加速原生图形引擎（Metal / Direct3D 11 / Vulkan）、纯原生子视图容器与原生 GUI 应用生态。',
+      github: 'https://github.com/emacs-gfx/emacs-gfx',
+      org: 'https://github.com/emacs-gfx',
+      theme: '切换明暗主题',
+      close: '关闭预览',
+      nav: {
+        engine: '核心引擎',
+        apps: '原生应用',
+        abi: '扩展 ABI',
+        manual: '参考手册',
+        etaf: 'ETAF',
+      },
+      install: {
+        label: '快速开始',
+        href: '/zh-cn/introduction/',
+      },
+      contact: {
+        telegram: { label: 'Telegram 频道', href: 'https://t.me/vhkdzszh' },
+        group: { label: 'Telegram 群组', href: 'https://t.me/+4X48uOJC0KBkOWY1' },
+        etaf: { label: 'ETAF 生态', href: 'https://etaf.top/zh-cn/' },
+      },
+      hero: {
+        image: '/showcase/egfx-hero.svg',
+        alt: 'GNU Emacs 中同时展示纯 Elisp 代码与右侧实时 60 FPS Metal GPU 矢量画布',
+        width: 1280,
+        height: 720,
+      },
+      features: [
+        {
+          title: '三端现代原生 GPU',
+          body: 'macOS Metal（CAMetalLayer）、Windows Direct3D 11 + DirectComposition、Linux Vulkan 1.0+ WSI（X11 / Wayland），全程零 OpenGL。',
+        },
+        {
+          title: '静息 0% 到 60 FPS',
+          body: '静态画布零定时器、零后台 CPU；需要交互或动效时自动拉起 60 FPS 补间与保留式场景增量更新，停止即回收。',
+        },
+        {
+          title: 'Emacs 优先交互',
+          body: '默认键盘留在 Emacs、子 frame 实时挖洞遮挡、操作系统管道 < 1 ms 唤醒事件，绝不破坏 mode-line、分屏与补全浮窗。',
+        },
+        {
+          title: '开放 C / Rust ABI',
+          body: '一份 260 行纯 C99 头文件 egfx_abi.h 串联像素直传、共享 GPU 与纯原生容器三条路径，零交叉链接接入 WebView、mpv、Libretro 与 wgpu。',
+        },
+      ],
+      showcaseEyebrow: '旗舰包与扩展能力',
+      showcaseHeading: '一套微内核，支撑画布、浏览器与原生游戏',
+      showcases: [
+        {
+          name: 'egfx-browser',
+          href: 'https://github.com/emacs-gfx/egfx-browser',
+          image: '/showcase/egfx-browser.svg',
+          alt: 'GNU Emacs 内原生托管系统 WKWebView 浏览器，带 Link Hints 与浮动子 frame 菜单',
+          width: 960,
+          height: 600,
+          caption: '零 CEF、零像素拷贝的系统原生 WebView 浏览器（WKWebView / WebKitGTK / Edge WebView2），内置 SQLite、Link Hints、广告拦截与 Edit with Emacs。',
+        },
+        {
+          name: 'egfx ABI v3',
+          href: '/zh-cn/native-providers/',
+          image: '/showcase/egfx-abi.svg',
+          alt: 'egfx_abi.h v3 三条原生接入路径架构图',
+          width: 960,
+          height: 600,
+          caption: '单头文件零交叉链接扩展机制：像素直传跑模拟器与软渲染，共享 GPU 跑硬件解码与着色器，原生子容器跑 WebView 与 Rust wgpu。',
+        },
+      ],
+      moreNote: 'Emacs GFX 完全独立于任何上层 UI 框架，仅需 GNU Emacs 29.1+；也作为可选原生加速层为 ',
+      moreNoteLink: 'ETAF 文本应用框架',
+      moreNoteTail: ' 提供硬件渲染与视频叠加能力。',
+      manualTitle: '参考手册',
+      manualLead: '从纯 Elisp 保留式画布、三层脏标记场景协议，到跨三端 C / Rust 原生 Provider 编写规范，覆盖日常使用与底层扩展。',
+      guide: [
+        { label: '简介与快速安装', href: '/zh-cn/introduction/' },
+        { label: '跨平台原生渲染架构', href: '/zh-cn/architecture/' },
+        { label: '纯 Elisp 交互画布（egfx-canvas）', href: '/zh-cn/canvas/' },
+        { label: '高性能保留式场景协议（egfx-scene）', href: '/zh-cn/scene-protocol/' },
+        { label: '原生 C / Rust Provider 开发指南', href: '/zh-cn/native-providers/' },
+        { label: 'egfx-browser 原生浏览器手册', href: '/zh-cn/egfx-browser/' },
+      ],
+    };
+  }
+
+  return {
+    lang: 'en',
+    base: '/',
+    other: { label: '简体中文', href: '/zh-cn/' },
+    title: 'EGFX',
+    fullName: 'Emacs Native Graphics & Container Engine',
+    gloss: '',
+    headline: 'Modern native GPU graphics inside stock Emacs',
+    tagline:
+      'Zero OpenGL, zero UI framework lock-in, zero Emacs patches. Draw 60 FPS interactive canvases in pure Emacs Lisp or host native WebViews, video decoders, and game engines with zero pixel copies.',
+    description:
+      'Emacs GFX: cross-platform hardware-accelerated native graphics engine (Metal / Direct3D 11 / Vulkan), OS child-view containers, and native GUI applications for GNU Emacs 29.1+.',
+    github: 'https://github.com/emacs-gfx/emacs-gfx',
+    org: 'https://github.com/emacs-gfx',
+    theme: 'Toggle color theme',
+    close: 'Close preview',
+    nav: {
+      engine: 'Engine',
+      apps: 'Apps',
+      abi: 'Native ABI',
+      manual: 'Manual',
+      etaf: 'ETAF',
+    },
+    install: {
+      label: 'Get Started',
+      href: '/introduction/',
+    },
+    contact: {
+      telegram: { label: 'Telegram Channel', href: 'https://t.me/vhkdzszh' },
+      group: { label: 'Telegram Group', href: 'https://t.me/+4X48uOJC0KBkOWY1' },
+      etaf: { label: 'ETAF Ecosystem', href: 'https://etaf.top/' },
+    },
+    hero: {
+      image: '/showcase/egfx-hero.svg',
+      alt: 'GNU Emacs editing pure Elisp beside a live 60 FPS Metal GPU vector canvas',
+      width: 1280,
+      height: 720,
+    },
+    features: [
+      {
+        title: 'Modern Native GPUs',
+        body: 'macOS Metal (CAMetalLayer), Windows Direct3D 11 + DirectComposition, and Linux Vulkan 1.0+ WSI across X11 and Wayland — with zero OpenGL.',
+      },
+      {
+        title: '0% Idle to 60 FPS',
+        body: 'Static canvases hold zero Emacs timers and burn 0% CPU. Animations and retained scene deltas scale effortlessly to 60 FPS and release immediately on idle.',
+      },
+      {
+        title: 'Emacs-First Interaction',
+        body: 'Keyboard focus stays in Emacs by default, floating child frames punch real-time occlusion holes, and OS pipes wake Lisp in under 1 ms without breaking splits or mode-lines.',
+      },
+      {
+        title: 'Open C / Rust ABI',
+        body: 'One 260-line C99 header (egfx_abi.h) connects pixel blitters, direct GPU providers, and GPU-less native containers with zero cross-library linking.',
+      },
+    ],
+    showcaseEyebrow: 'Applications & Extensibility',
+    showcaseHeading: 'One microkernel for canvases, browsers, and native games',
+    showcases: [
+      {
+        name: 'egfx-browser',
+        href: 'https://github.com/emacs-gfx/egfx-browser',
+        image: '/showcase/egfx-browser.svg',
+        alt: 'egfx-browser hosting native WKWebView inside Emacs with Link Hints and floating transient menu',
+        width: 960,
+        height: 600,
+        caption: 'Cross-platform native OS WebView browser (WKWebView, WebKitGTK, Edge WebView2) with built-in SQLite history, Link Hints, ad blocking, and Edit with Emacs.',
+      },
+      {
+        name: 'egfx ABI v3',
+        href: '/native-providers/',
+        image: '/showcase/egfx-abi.svg',
+        alt: 'egfx_abi.h v3 three native integration paths diagram',
+        width: 960,
+        height: 600,
+        caption: 'Zero-link C and Rust provider ABI: upload raw frames for emulators, draw directly to Metal/D3D11/Vulkan, or claim an OS container handle for WebViews and wgpu.',
+      },
+    ],
+    moreNote: 'Emacs GFX requires only stock GNU Emacs 29.1+ with zero external framework dependencies, and also serves as the optional GPU acceleration layer for ',
+    moreNoteLink: 'ETAF',
+    moreNoteTail: '.',
+    manualTitle: 'Reference Manual',
+    manualLead: 'Pure-Elisp canvas workflows, retained scene delta encoding, native browser guides, and C/Rust provider engineering contracts.',
+    guide: [
+      { label: 'Introduction & Installation', href: '/introduction/' },
+      { label: 'Cross-Platform GPU Architecture', href: '/architecture/' },
+      { label: 'Pure-Elisp Interactive Canvas (egfx-canvas)', href: '/canvas/' },
+      { label: 'Retained Native Scene Protocol (egfx-scene)', href: '/scene-protocol/' },
+      { label: 'Native C & Rust Provider Guide (egfx_abi.h)', href: '/native-providers/' },
+      { label: 'egfx-browser User Guide', href: '/egfx-browser/' },
+    ],
+  };
+}

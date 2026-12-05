@@ -1,0 +1,19 @@
+---
+import Default from '@astrojs/starlight/components/Head.astro';
+
+const route = Astro.locals.starlightRoute;
+const entry = route.entry;
+const isZh = route.lang === 'zh-CN' || Astro.url.pathname.startsWith('/zh-cn/');
+const siteLabel = isZh ? 'EGFX 参考手册' : 'EGFX Reference Manual';
+const pageTitle = entry?.data?.title || siteLabel;
+const fallbackDesc = isZh
+  ? '《EGFX 参考手册》：面向 GNU Emacs 29.1+ 的原生硬件加速图形引擎、纯原生子视图容器与跨平台 C/Rust Provider 接口。'
+  : 'EGFX Reference Manual: native GPU canvas, OS child-view containers, and cross-platform C/Rust Provider ABI for GNU Emacs 29.1+.';
+const pageDescription = entry?.data?.description || fallbackDesc;
+---
+<Default />
+<meta property="og:site_name" content="Emacs GFX" />
+<meta property="og:title" content={`${pageTitle} · ${siteLabel}`} />
+<meta property="og:description" content={pageDescription} />
+<meta name="twitter:title" content={`${pageTitle} · ${siteLabel}`} />
+<meta name="twitter:description" content={pageDescription} />

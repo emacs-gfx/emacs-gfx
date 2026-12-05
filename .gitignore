@@ -5,6 +5,9 @@
 *.dylib
 *.dll
 native/build/
+site/dist/
+site/.astro/
+site/node_modules/
 .DS_Store
 __pycache__/
 *.pyc

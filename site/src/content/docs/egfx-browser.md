@@ -1,0 +1,37 @@
+---
+title: egfx-browser
+description: Cross-platform native GUI web browser inside GNU Emacs 29.1+ powered by WKWebView, WebKitGTK, and Edge WebView2.
+---
+
+**`egfx-browser`** mounts your operating system's native multi-process browser engine directly inside Emacs windows using `egfx`'s GPU-less native container host (`native-container` / `EGFX_GPU_NONE`):
+
+- **macOS**: `WKWebView` (`WebKit.framework`)
+- **Linux**: `WebKitGTK` (`libwebkit2gtk-4.1.so.0` loaded via `dlopen`, zero `-dev` headers; works on PGTK Wayland, PGTK X11, and X11-GTK3)
+- **Windows**: Microsoft Edge `WebView2` (pure C COM with runtime loader / Registry discovery)
+
+No CEF bundling, no Emacs binary patching, zero GPU swapchain allocation, and zero offscreen pixel copying.
+
+## Key Capabilities
+
+- **One buffer per tab & full tab lifecycle**: Use standard `C-x b`, split windows, and `q`; plus lazy background tabs (`T`, middle-click, `Cmd`/`Ctrl+Click`), closed-tab undo (`u`), duplicate (`c`), pin (`x`), tab suspension (`z` or idle auto-suspend), `*Browser Tabs*` (`v`), and lazy-mounted named sessions.
+- **Unified Omnibar & Built-in SQLite**: `o` / `t` open a `completing-read` Omnibar ranking open tabs, bookmarks, frecency history, and search prefixes (`g`, `ddg`, `gh`, `w`, `mdn`, `b`), backed by Emacs 29.1+ built-in SQLite (`browser.sqlite`, WAL mode) with Netscape HTML bookmark import/export.
+- **Emacs-first focus & `?` transient menu**: Emacs retains keyboard focus until you click an editable input or enter passthrough (`C-z`, `ESC` returns). Press `?` (or click `≡` in the `header-line`) to open a floating child-frame `transient` command menu without shrinking the web view.
+- **Privacy, Multi-Profile & Native Content Blocking**: Ephemeral incognito tabs (`? E`), isolated named profiles (`? A`), native ad/tracker filtering (`WKContentRuleListStore` / `WebKitUserContentFilterStore` / `WebResourceRequested`) with EasyList/hosts import, per-origin zoom/permissions, User-Agent presets, and per-view HTTP/SOCKS5 proxy.
+- **Link Hints, UserScripts, Dark Mode & Reader Mode**: Prefix-free keyboard Link Hints (`f` / `F` / `y f`), `document-start`/`document-end` UserScripts & UserStyles, fixed-layout-safe adaptive dark mode (`d`), and one-key Reader Mode (`R` / `C-u R`).
+- **Deep Emacs Integration**: Rule-based `browse-url` routing, `bookmark.el` (`C-x r m` / `C-x r b`), `org-mode` link capture & Org/Markdown clipping (`y o` / `y m`), **Edit with Emacs** (`e`) for any web `<textarea>` or rich editor, PDF export, full-page screenshots, native DevTools (`<f12>`), and `*Browser Console*` JS REPL.
+
+## Quick Start
+
+```sh
+make -C /path/to/emacs-gfx/packages/egfx native-build
+make -C /path/to/emacs-gfx/apps/egfx-browser native
+```
+
+```elisp
+(add-to-list 'load-path "/path/to/emacs-gfx/packages/egfx")
+(add-to-list 'load-path "/path/to/emacs-gfx/apps/egfx-browser")
+(require 'egfx-browser)
+(egfx-browser-open "https://emacs-gfx.github.io")
+```
+
+Run `M-x egfx-browser-doctor` to inspect engine readiness, SQLite storage, active profile, and capabilities.

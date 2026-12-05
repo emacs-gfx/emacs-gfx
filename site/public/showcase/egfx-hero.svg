@@ -1,0 +1,170 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+  <title>Emacs hosting egfx GPU Canvas and Architecture Pipeline</title>
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1117"/>
+      <stop offset="1" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="accent-line" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#22d3ee"/>
+    </linearGradient>
+    <linearGradient id="green-line" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#34d399"/>
+    </linearGradient>
+    <radialGradient id="glow-blue" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1e293b" stroke-width="0.7" opacity="0.6"/>
+    </pattern>
+    <filter id="card-shadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Emacs Frame -->
+  <rect width="1280" height="720" fill="url(#bg-grad)"/>
+  <!-- macOS window chrome bar -->
+  <rect width="1280" height="38" fill="#161b22"/>
+  <line x1="0" y1="38" x2="1280" y2="38" stroke="#262c36" stroke-width="1"/>
+  <circle cx="22" cy="19" r="6" fill="#ff5f56"/>
+  <circle cx="42" cy="19" r="6" fill="#ffbd2e"/>
+  <circle cx="62" cy="19" r="6" fill="#27c93f"/>
+  <text x="640" y="24" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="13" fill="#8b949e">GNU Emacs 31.1 — *egfx-code-canvas* (Metal 2x HiDPI · 60 FPS)</text>
+
+  <!-- Left Emacs Lisp Source Buffer -->
+  <rect x="0" y="38" width="440" height="650" fill="#12161e"/>
+  <rect x="0" y="38" width="440" height="28" fill="#181e28"/>
+  <line x1="0" y1="66" x2="440" y2="66" stroke="#252e3d" stroke-width="1"/>
+  <text x="18" y="56" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="12" fill="#94a3b8">canvas-demo.el</text>
+  <text x="360" y="56" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" fill="#38bdf8">Emacs-Lisp</text>
+
+  <!-- Elisp code lines -->
+  <g font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="13.5">
+    <text x="18" y="102" fill="#64748b"> 1</text><text x="48" y="102" fill="#7dd3fc">(require <tspan fill="#a5f3fc">'egfx</tspan>)</text>
+    <text x="18" y="130" fill="#64748b"> 2</text>
+    <text x="18" y="158" fill="#64748b"> 3</text><text x="48" y="158" fill="#c084fc">(let <tspan fill="#e2e8f0">((cv (</tspan><tspan fill="#38bdf8">egfx-canvas</tspan></text>
+    <text x="18" y="186" fill="#64748b"> 4</text><text x="136" y="186" fill="#94a3b8">:in <tspan fill="#e2e8f0">(selected-window)</tspan></text>
+    <text x="18" y="214" fill="#64748b"> 5</text><text x="136" y="214" fill="#94a3b8">:background <tspan fill="#86efac">"#0f172a"</tspan></text>
+    <text x="18" y="242" fill="#64748b"> 6</text><text x="136" y="242" fill="#94a3b8">:pan <tspan fill="#fbbf24">t</tspan> :zoom <tspan fill="#fbbf24">t</tspan><tspan fill="#e2e8f0">)))</tspan></text>
+    <text x="18" y="270" fill="#64748b"> 7</text><text x="64" y="270" fill="#38bdf8">(egfx-batch <tspan fill="#e2e8f0">cv</tspan></text>
+    <text x="18" y="298" fill="#64748b"> 8</text><text x="80" y="298" fill="#38bdf8">(egfx-add <tspan fill="#e2e8f0">cv 'elisp :box</tspan></text>
+    <text x="18" y="326" fill="#64748b"> 9</text><text x="96" y="326" fill="#94a3b8">:at <tspan fill="#e2e8f0">'(60 120)</tspan> :size <tspan fill="#e2e8f0">'(180 78)</tspan></text>
+    <text x="18" y="354" fill="#64748b">10</text><text x="96" y="354" fill="#94a3b8">:radius <tspan fill="#fbbf24">12</tspan> :draggable <tspan fill="#fbbf24">t</tspan></text>
+    <text x="18" y="382" fill="#64748b">11</text><text x="96" y="382" fill="#94a3b8">:stroke <tspan fill="#86efac">"#38bdf8"</tspan></text>
+    <text x="18" y="410" fill="#64748b">12</text><text x="96" y="410" fill="#94a3b8">:text <tspan fill="#86efac">"Pure Elisp"</tspan><tspan fill="#e2e8f0">)</tspan></text>
+    <text x="18" y="438" fill="#64748b">13</text><text x="80" y="438" fill="#38bdf8">(egfx-add <tspan fill="#e2e8f0">cv 'scene :box</tspan></text>
+    <text x="18" y="466" fill="#64748b">14</text><text x="96" y="466" fill="#94a3b8">:text <tspan fill="#86efac">"Retained Scene"</tspan></text>
+    <text x="18" y="494" fill="#64748b">15</text><text x="96" y="494" fill="#94a3b8">:subtext <tspan fill="#86efac">"O(1) patch"</tspan><tspan fill="#e2e8f0">)</tspan></text>
+    <text x="18" y="522" fill="#64748b">16</text><text x="80" y="522" fill="#38bdf8">(egfx-connect <tspan fill="#e2e8f0">cv 'e1 'elisp 'scene</tspan></text>
+    <text x="18" y="550" fill="#64748b">17</text><text x="96" y="550" fill="#94a3b8">:curve <tspan fill="#fbbf24">t</tspan> :arrow <tspan fill="#fbbf24">t</tspan><tspan fill="#e2e8f0">)))</tspan></text>
+    <text x="18" y="592" fill="#64748b">18</text><text x="48" y="592" fill="#64748b">;; 0% idle CPU · &lt;1ms pipe wakeup</text>
+    <text x="18" y="620" fill="#64748b">19</text><text x="48" y="620" fill="#64748b">;; Zero OpenGL · Metal / D3D11 / Vulkan</text>
+  </g>
+  <!-- Vertical Emacs window divider -->
+  <line x1="440" y1="38" x2="440" y2="688" stroke="#252e3d" stroke-width="1.5"/>
+
+  <!-- Right Live GPU Canvas Viewport -->
+  <rect x="441" y="38" width="839" height="650" fill="#0f172a"/>
+  <rect x="441" y="38" width="839" height="650" fill="url(#grid)"/>
+  <circle cx="860" cy="340" r="340" fill="url(#glow-blue)"/>
+
+  <!-- Canvas status pill -->
+  <rect x="466" y="60" width="290" height="32" rx="16" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <circle cx="484" cy="76" r="5" fill="#22c55e"/>
+  <text x="498" y="80" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="12" fill="#cbd5e1">native-gpu · Metal · 0.0% idle</text>
+
+  <rect x="1110" y="60" width="144" height="32" rx="16" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="1182" y="80" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="12" fill="#7dd3fc">zoom 100%</text>
+
+  <!-- Curved Bezier Connectors -->
+  <path d="M 678 264 C 735 264, 735 264, 774 264" fill="none" stroke="#38bdf8" stroke-width="2.6" marker-end="url(#arrow-cyan)"/>
+  <path d="M 976 244 C 1030 244, 1020 174, 1054 174" fill="none" stroke="url(#green-line)" stroke-width="2.4" marker-end="url(#arrow-green)"/>
+  <path d="M 976 264 C 1025 264, 1025 294, 1054 294" fill="none" stroke="url(#accent-line)" stroke-width="2.4" marker-end="url(#arrow-cyan)"/>
+  <path d="M 976 284 C 1030 284, 1020 414, 1054 414" fill="none" stroke="#f59e0b" stroke-width="2.4" marker-end="url(#arrow-amber)"/>
+
+  <!-- Node 1: Pure Elisp -->
+  <g filter="url(#card-shadow)">
+    <rect x="488" y="218" width="190" height="92" rx="14" fill="#1e293b" stroke="#38bdf8" stroke-width="2.2"/>
+    <text x="510" y="256" font-family="Inter, -apple-system, sans-serif" font-size="17" font-weight="600" fill="#f1f5f9">Pure Elisp API</text>
+    <text x="510" y="283" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="12.5" fill="#7dd3fc">egfx-canvas · batch</text>
+  </g>
+
+  <!-- Node 2: Retained Scene (focused) -->
+  <g filter="url(#card-shadow)">
+    <rect x="780" y="212" width="196" height="104" rx="14" fill="#233148" stroke="#f59e0b" stroke-width="2.5"/>
+    <rect x="798" y="226" width="84" height="20" rx="10" fill="#451a03" stroke="#f59e0b" stroke-width="1"/>
+    <text x="840" y="240" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10.5" fill="#fcd34d">FOCUSED</text>
+    <text x="798" y="274" font-family="Inter, -apple-system, sans-serif" font-size="17" font-weight="600" fill="#f8fafc">Retained Scene</text>
+    <text x="798" y="298" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="12" fill="#94a3b8">SDF · Atlas · O(1)</text>
+  </g>
+
+  <!-- Output Backend Nodes -->
+  <g filter="url(#card-shadow)">
+    <rect x="1062" y="136" width="186" height="76" rx="12" fill="#1e293b" stroke="#34d399" stroke-width="1.8"/>
+    <text x="1082" y="169" font-family="Inter, -apple-system, sans-serif" font-size="15.5" font-weight="600" fill="#ecfdf5">macOS Metal</text>
+    <text x="1082" y="193" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11.5" fill="#6ee7b7">CAMetalLayer · CoreText</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="1062" y="256" width="186" height="76" rx="12" fill="#1e293b" stroke="#38bdf8" stroke-width="1.8"/>
+    <text x="1082" y="289" font-family="Inter, -apple-system, sans-serif" font-size="15.5" font-weight="600" fill="#f0f9ff">Windows D3D11</text>
+    <text x="1082" y="313" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11.5" fill="#7dd3fc">DXGI Flip · DirectWrite</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="1062" y="376" width="186" height="76" rx="12" fill="#1e293b" stroke="#f59e0b" stroke-width="1.8"/>
+    <text x="1082" y="409" font-family="Inter, -apple-system, sans-serif" font-size="15.5" font-weight="600" fill="#fffbeb">Linux Vulkan</text>
+    <text x="1082" y="433" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11.5" fill="#fcd34d">WSI · Wayland/X11</text>
+  </g>
+
+  <!-- Live 60 FPS GPU Spectrum / Chart Strip inside Canvas -->
+  <g filter="url(#card-shadow)">
+    <rect x="488" y="492" width="760" height="154" rx="14" fill="#141e33" stroke="#293852" stroke-width="1.5"/>
+    <text x="512" y="524" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="12" fill="#94a3b8">egfx-on-frame · 60 FPS SDF Vector + Native Text Metrics</text>
+    <text x="1224" y="524" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="12" fill="#34d399">16.6 ms budget · 0.4 ms GPU</text>
+    <!-- Smooth area curve + bars -->
+    <g fill="#38bdf8" opacity="0.88">
+      <rect x="516" y="596" width="14" height="32" rx="4"/>
+      <rect x="540" y="576" width="14" height="52" rx="4"/>
+      <rect x="564" y="560" width="14" height="68" rx="4"/>
+      <rect x="588" y="544" width="14" height="84" rx="4" fill="#22d3ee"/>
+      <rect x="612" y="556" width="14" height="72" rx="4"/>
+      <rect x="636" y="572" width="14" height="56" rx="4"/>
+      <rect x="660" y="588" width="14" height="40" rx="4"/>
+      <rect x="684" y="564" width="14" height="64" rx="4"/>
+      <rect x="708" y="548" width="14" height="80" rx="4" fill="#22d3ee"/>
+      <rect x="732" y="540" width="14" height="88" rx="4" fill="#34d399"/>
+      <rect x="756" y="558" width="14" height="70" rx="4"/>
+      <rect x="780" y="580" width="14" height="48" rx="4"/>
+      <rect x="804" y="592" width="14" height="36" rx="4"/>
+      <rect x="828" y="568" width="14" height="60" rx="4"/>
+      <rect x="852" y="550" width="14" height="78" rx="4" fill="#22d3ee"/>
+      <rect x="876" y="562" width="14" height="66" rx="4"/>
+      <rect x="900" y="582" width="14" height="46" rx="4"/>
+    </g>
+    <!-- Mini Bezier Sparkline on right half -->
+    <path d="M 950 618 C 985 612, 1005 552, 1045 568 C 1085 584, 1110 538, 1152 552 C 1182 562, 1200 544, 1224 540"
+          fill="none" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>
+    <circle cx="1152" cy="552" r="5.5" fill="#0f172a" stroke="#38bdf8" stroke-width="2.5"/>
+    <circle cx="1224" cy="540" r="5.5" fill="#34d399"/>
+  </g>
+
+  <!-- Emacs Mode-line -->
+  <rect x="0" y="688" width="1280" height="32" fill="#18202c"/>
+  <line x1="0" y1="688" x2="1280" y2="688" stroke="#2c3749" stroke-width="1"/>
+  <text x="18" y="709" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="12.5" fill="#cbd5e1"> -UUU:**--  canvas-demo.el      All L17    (Emacs-Lisp) </text>
+  <text x="460" y="709" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="12.5" fill="#7dd3fc"> -UUU:%*--  *egfx-code-canvas*   [egfx: Metal · ABI v3 · 0.0% CPU] </text>
+</svg>

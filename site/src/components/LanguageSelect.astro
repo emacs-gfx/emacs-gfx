@@ -1,0 +1,13 @@
+---
+import config from 'virtual:starlight/user-config';
+
+const path = Astro.url.pathname;
+const chinese = path === '/zh-cn' || path.startsWith('/zh-cn/');
+const other = chinese ? 'root' : 'zh-cn';
+const label = config.locales[other]?.label ?? (chinese ? 'English' : '简体中文');
+const lang = config.locales[other]?.lang;
+const href = chinese
+  ? path.replace(/^\/zh-cn(?=\/|$)/, '') || '/'
+  : `/zh-cn${path}`;
+---
+<a class="language-link" href={href} hreflang={lang}>{label}</a>
