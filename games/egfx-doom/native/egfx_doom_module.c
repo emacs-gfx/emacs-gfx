@@ -450,7 +450,7 @@ static void *doom_worker_main (void *raw)
 			         save_copy[0] ? save_copy : ".");
 
 			char *argv_buf[10];
-			int argc_buf = 0;
+			volatile int argc_buf = 0;
 			argv_buf[argc_buf++] = "egfx-doom";
 			argv_buf[argc_buf++] = "-iwad";
 			argv_buf[argc_buf++] = wad_copy;
