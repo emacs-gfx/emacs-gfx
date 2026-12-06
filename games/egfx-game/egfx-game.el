@@ -29,6 +29,7 @@
 ;;     `.tmj' tilemaps, 5x7 pixel bitmap text, camera, AABB/tile collision,
 ;;     zero-GC fixed particle pools, saves, hot-reload)
 ;;   - Built-in 3-world Kenney CC0 pixel platformer (`egfx-game-starlight-play')
+;;   - Built-in 60 FPS GPU neon bullet-heaven roguelite (`egfx-game-neon-play')
 ;;
 ;; Public API
 ;;
@@ -309,7 +310,7 @@
 ;; Pack BATCH and camera CAM into a flat float vector and submit to CANVAS.
 ;;;###autoload (autoload 'egfx-game-flush-frame "egfx-game" nil nil)
 ;;
-;; --- Game Host, Scenes, Live Hot-Reload & Built-in Starlight Meadow ---
+;; --- Game Host, Scenes, Live Hot-Reload & Built-in Showcases ---
 ;;
 ;; Function: egfx-game-mode ()
 ;; Major mode hosting an `egfx-game' 60 FPS GPU game.
@@ -366,6 +367,14 @@
 ;; Function: egfx-game-starlight-live-tune ()
 ;; Open Starlight Meadow's `tuning.el' in a side window for live hot-reload tuning.
 ;;;###autoload (autoload 'egfx-game-starlight-live-tune "egfx-game" nil t)
+;;
+;; Function: egfx-game-neon-play (&optional start-loop)
+;; Launch built-in Neon Survivors (60 FPS GPU top-down bullet-heaven roguelite).
+;;;###autoload (autoload 'egfx-game-neon-play "egfx-game" nil t)
+;;
+;; Function: egfx-game-neon-live-tune ()
+;; Open Neon Survivors' `tuning.el' in a side window for live hot-reload tuning.
+;;;###autoload (autoload 'egfx-game-neon-live-tune "egfx-game" nil t)
 
 ;;; Code:
 
@@ -401,6 +410,7 @@
 (require 'egfx-game-host)
 (require 'egfx-game-scaffold)
 (require 'egfx-game-starlight)
+(require 'egfx-game-neon)
 
 (provide 'egfx-game)
 ;;; egfx-game.el ends here
