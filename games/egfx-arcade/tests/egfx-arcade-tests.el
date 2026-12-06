@@ -21,16 +21,6 @@
           ;; Verify expanded 24-game curated catalog across all engines (zero junk/dupes)
           (let* ((base (egfx-arcade-catalog))
                  (ids (mapcar (lambda (g) (plist-get g :id)) base))
-                 (existing-cover-ids '("game/pixel-platformer"
-                                       "doom/freedoom1"
-                                       "retro/celeste-gba"
-                                       "retro/apotris-gba"
-                                       "web/slowroads"
-                                       "web/townscaper"
-                                       "web/shapez"
-                                       "web/tetrio"
-                                       "web/lichess"
-                                       "web/2048"))
                  (expected-ids '("game/pixel-platformer"
                                  "game/neon-survivors"
                                  "doom/freedoom1"
@@ -54,7 +44,23 @@
                                  "web/lichess"
                                  "web/adarkroom"
                                  "web/hexgl"
-                                 "web/2048")))
+                                 "web/2048"))
+                 (png-dims
+                  (lambda (file)
+                    (with-temp-buffer
+                      (set-buffer-multibyte nil)
+                      (insert-file-contents-literally file nil 0 24)
+                      (when (and (>= (buffer-size) 24)
+                                 (string= (buffer-substring-no-properties 1 9)
+                                          "\x89PNG\r\n\x1a\n")
+                                 (string= (buffer-substring-no-properties 13 17)
+                                          "IHDR"))
+                        (let ((u32 (lambda (pos)
+                                     (+ (ash (char-after pos) 24)
+                                        (ash (char-after (+ pos 1)) 16)
+                                        (ash (char-after (+ pos 2)) 8)
+                                        (char-after (+ pos 3))))))
+                          (cons (funcall u32 17) (funcall u32 21))))))))
             (should (= (length base) 24))
             (should (= (length (cl-remove-duplicates ids :test #'equal)) (length ids)))
             (dolist (id expected-ids)
@@ -68,11 +74,10 @@
                     (dolist (field '(:genre :badge :summary :goal))
                       (let ((val (egfx-game-t (plist-get g field))))
                         (should (and (stringp val) (not (string-empty-p val))))))))
-                (when (member id existing-cover-ids)
-                  (should (stringp (plist-get g :cover)))
-                  (should (file-readable-p (plist-get g :cover))))
-                (when-let* ((cov (plist-get g :cover)))
-                  (should (file-readable-p cov)))))
+                (let ((cov (plist-get g :cover)))
+                  (should (stringp cov))
+                  (should (file-readable-p cov))
+                  (should (equal (funcall png-dims cov) '(960 . 540))))))
             (should-not (egfx-arcade-find-game "bevy/ecs-sandbox"))
             (should-not (egfx-arcade-find-game "wgpu/crystal"))
             (should-not (egfx-arcade-find-game "retro/brick-breaker")))
@@ -138,28 +143,52 @@
          (http-get
           (lambda (port path &optional extra-headers)
             (let* ((chunks nil)
+                   (total-bytes 0)
+                   (expected-total nil)
+                   (sent nil)
                    (done nil)
+                   (req (concat (format "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n" path port)
+                                (or extra-headers "")
+                                "Connection: close\r\n\r\n"))
+                   (try-send
+                    (lambda (p)
+                      (when (and (not sent) (eq (process-status p) 'open))
+                        (setq sent t)
+                        (process-send-string p req))))
                    (proc (make-network-process
                           :name "egfx-arcade-test-http"
                           :host "127.0.0.1"
                           :service port
                           :family 'ipv4
+                          :nowait t
                           :coding 'binary
                           :noquery t
-                          :filter (lambda (_p chunk) (push chunk chunks))
-                          :sentinel (lambda (_p ev)
+                          :filter (lambda (_p chunk)
+                                    (push chunk chunks)
+                                    (setq total-bytes (+ total-bytes (length chunk)))
+                                    (unless expected-total
+                                      (let* ((raw (apply #'concat (reverse chunks)))
+                                             (sep (string-match "\r\n\r\n" raw)))
+                                        (when sep
+                                          (let ((hdrs (substring raw 0 sep))
+                                                (case-fold-search t))
+                                            (when (string-match "^Content-Length:[ \t]*\\([0-9]+\\)" hdrs)
+                                              (setq expected-total
+                                                    (+ sep 4 (string-to-number (match-string 1 hdrs)))))))))
+                                    (when (and expected-total (>= total-bytes expected-total))
+                                      (setq done t)))
+                          :sentinel (lambda (p ev)
+                                      (when (string-match-p "open" ev)
+                                        (funcall try-send p))
                                       (when (string-match-p
-                                             "closed\\|finished\\|deleted\\|broken" ev)
+                                             "closed\\|finished\\|deleted\\|broken\\|failed" ev)
                                         (setq done t))))))
               (unwind-protect
                   (progn
-                    (process-send-string
-                     proc
-                     (concat (format "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n" path port)
-                             (or extra-headers "")
-                             "Connection: close\r\n\r\n"))
+                    (funcall try-send proc)
                     (let ((deadline (+ (float-time) 5.0)))
                       (while (and (not done) (< (float-time) deadline))
+                        (funcall try-send proc)
                         (accept-process-output nil 0.02)))
                     (let* ((raw (apply #'concat (nreverse chunks)))
                            (sep (string-match "\r\n\r\n" raw)))
