@@ -142,3 +142,13 @@ jobs:
             ${{ runner.temp }}/merged
             ${{ runner.temp }}/package-manifests
           retention-days: 30
+      - name: Publish prebuilt GitHub Releases to projected repos
+        if: github.repository == 'emacs-gfx/emacs-gfx' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        env:
+          GH_TOKEN: ${{ secrets.PROJECTION_TOKEN }}
+        run: |
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::notice::PROJECTION_TOKEN is not set; skipping automated GitHub Release upload."
+            exit 0
+          fi
+          python3 scripts/publish-native-releases.py --input "${RUNNER_TEMP}/merged" --yes --verify

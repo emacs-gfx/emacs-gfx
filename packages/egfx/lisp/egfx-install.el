@@ -188,7 +188,8 @@ Returns `(:ok BOOL :path PATH-OR-NIL :error ERR-OR-NIL :registered BOOL)'."
            ((executable-find "curl")
             (let* ((curl (executable-find "curl"))
                    (rc (call-process curl nil nil nil
-                                     "-fsSL" "--connect-timeout" "15" "--max-time" "180"
+                                     "-fsSL" "--retry" "3" "--retry-delay" "2"
+                                     "--connect-timeout" "15" "--max-time" "180"
                                      "-o" tmp url)))
               (unless (and (integerp rc) (= rc 0))
                 (signal 'egfx-error (list (format "Download failed (curl %s): %s" rc url))))))

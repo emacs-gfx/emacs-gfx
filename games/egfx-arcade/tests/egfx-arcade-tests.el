@@ -142,60 +142,62 @@
          (egfx-default-backend 'mock)
          (http-get
           (lambda (port path &optional extra-headers)
-            (let* ((chunks nil)
-                   (total-bytes 0)
-                   (expected-total nil)
-                   (sent nil)
-                   (done nil)
+            (let* ((py (or (executable-find "python3") (executable-find "python")))
+                   (out-buf (generate-new-buffer " *egfx-arcade-test-http*"))
                    (req (concat (format "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n" path port)
                                 (or extra-headers "")
                                 "Connection: close\r\n\r\n"))
-                   (try-send
-                    (lambda (p)
-                      (when (and (not sent) (eq (process-status p) 'open))
-                        (setq sent t)
-                        (process-send-string p req))))
-                   (proc (make-network-process
-                          :name "egfx-arcade-test-http"
-                          :host "127.0.0.1"
-                          :service port
-                          :family 'ipv4
-                          :nowait t
-                          :coding 'binary
-                          :noquery t
-                          :filter (lambda (_p chunk)
-                                    (push chunk chunks)
-                                    (setq total-bytes (+ total-bytes (length chunk)))
-                                    (unless expected-total
-                                      (let* ((raw (apply #'concat (reverse chunks)))
-                                             (sep (string-match "\r\n\r\n" raw)))
-                                        (when sep
-                                          (let ((hdrs (substring raw 0 sep))
-                                                (case-fold-search t))
-                                            (when (string-match "^Content-Length:[ \t]*\\([0-9]+\\)" hdrs)
-                                              (setq expected-total
-                                                    (+ sep 4 (string-to-number (match-string 1 hdrs)))))))))
-                                    (when (and expected-total (>= total-bytes expected-total))
-                                      (setq done t)))
-                          :sentinel (lambda (p ev)
-                                      (when (string-match-p "open" ev)
-                                        (funcall try-send p))
-                                      (when (string-match-p
-                                             "closed\\|finished\\|deleted\\|broken\\|failed" ev)
-                                        (setq done t))))))
+                   (script
+                    "import base64, socket, sys
+port = int(sys.argv[1])
+req = base64.b64decode(sys.argv[2])
+s = socket.create_connection(('127.0.0.1', port), timeout=5.0)
+s.settimeout(5.0)
+s.sendall(req)
+chunks = []
+while True:
+    try:
+        data = s.recv(65536)
+    except socket.timeout:
+        break
+    if not data:
+        break
+    chunks.append(data)
+s.close()
+sys.stdout.buffer.write(b''.join(chunks))
+sys.stdout.buffer.flush()")
+                   (proc nil))
+              (unless py
+                (ert-skip "python3 required for cross-process HTTP client test"))
               (unwind-protect
                   (progn
-                    (funcall try-send proc)
-                    (let ((deadline (+ (float-time) 5.0)))
-                      (while (and (not done) (< (float-time) deadline))
-                        (funcall try-send proc)
-                        (accept-process-output nil 0.02)))
-                    (let* ((raw (apply #'concat (nreverse chunks)))
+                    (with-current-buffer out-buf
+                      (set-buffer-multibyte nil))
+                    (let ((coding-system-for-read 'binary)
+                          (coding-system-for-write 'binary))
+                      (setq proc (make-process
+                                  :name "egfx-arcade-test-http"
+                                  :buffer out-buf
+                                  :command (list py "-c" script
+                                                 (number-to-string port)
+                                                 (base64-encode-string req t))
+                                  :coding 'binary
+                                  :connection-type 'pipe
+                                  :noquery t
+                                  :sentinel #'ignore))
+                      (let ((deadline (+ (float-time) 8.0)))
+                        (while (and (process-live-p proc) (< (float-time) deadline))
+                          (accept-process-output nil 0.02)))
+                      (when (process-live-p proc)
+                        (ignore-errors (delete-process proc))))
+                    (let* ((raw (with-current-buffer out-buf (buffer-string)))
                            (sep (string-match "\r\n\r\n" raw)))
                       (cons (if sep (substring raw 0 sep) raw)
                             (if sep (substring raw (+ sep 4)) ""))))
-                (when (process-live-p proc)
-                  (ignore-errors (delete-process proc)))))))
+                (when (and proc (process-live-p proc))
+                  (ignore-errors (delete-process proc)))
+                (when (buffer-live-p out-buf)
+                  (kill-buffer out-buf))))))
          (gzip-payload (concat (unibyte-string #x1f #x8b #x08 #x00) "FAKE-GZIP-WASM"))
          (root1 nil)
          (root2 nil)
