@@ -1,6 +1,7 @@
 .DEFAULT_GOAL := check
 EMACS ?= emacs
 PYTHON ?= python3
+SITE_DIST ?= site/dist
 
 # Derive package build order from workspace.json (single source of truth),
 # with an explicit fallback when Python is unavailable.
@@ -8,7 +9,7 @@ PACKAGES_FROM_WS := $(shell $(PYTHON) -c 'import json; d = json.load(open("works
 PACKAGES := $(if $(strip $(PACKAGES_FROM_WS)),$(PACKAGES_FROM_WS),packages/egfx packages/egfx-audio packages/egfx-wgpu apps/egfx-browser games/egfx-game games/egfx-retro games/egfx-doom games/egfx-bevy games/egfx-arcade)
 NATIVE_PACKAGES := $(strip $(foreach dir,$(PACKAGES),$(if $(wildcard $(dir)/native/Makefile),$(dir))))
 
-.PHONY: all check compile test native clean autoloads archive site-build site-dev
+.PHONY: all check compile test native clean autoloads archive site-build site-dev site-publish site-publish-preview
 
 all: check
 
@@ -40,14 +41,20 @@ autoloads:
 	$(PYTHON) scripts/dev-autoloads.py --root . --emacs "$(EMACS)"
 
 archive:
-	$(PYTHON) scripts/build-elpa-archive.py --out site/dist/packages --emacs "$(EMACS)" --verify
+	$(PYTHON) scripts/build-elpa-archive.py --out "$(SITE_DIST)/packages" --emacs "$(EMACS)" --verify
 
 site-build:
 	npm --prefix site run build
-	$(PYTHON) scripts/build-elpa-archive.py --out site/dist/packages --emacs "$(EMACS)" --verify
+	$(PYTHON) scripts/build-elpa-archive.py --out "$(SITE_DIST)/packages" --emacs "$(EMACS)" --verify
 
 site-dev:
 	npm --prefix site run dev
+
+site-publish-preview:
+	$(PYTHON) scripts/publish-site.py --dist "$(SITE_DIST)" --emacs "$(EMACS)"
+
+site-publish:
+	$(PYTHON) scripts/publish-site.py --yes --verify-live --dist "$(SITE_DIST)" --emacs "$(EMACS)"
 
 clean:
 	@set -e; for dir in $(PACKAGES); do \
