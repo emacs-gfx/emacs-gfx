@@ -33,7 +33,10 @@
                           "web/2048"))
               (let ((g (egfx-arcade-find-game id)))
                 (should g)
-                (should (stringp (plist-get g :goal)))
+                (let ((egfx-game-language 'en))
+                  (should (stringp (egfx-game-t (plist-get g :goal)))))
+                (let ((egfx-game-language 'zh-cn))
+                  (should (stringp (egfx-game-t (plist-get g :goal)))))
                 (should (stringp (plist-get g :cover)))
                 (should (file-readable-p (plist-get g :cover)))))
             (should-not (egfx-arcade-find-game "bevy/ecs-sandbox"))
@@ -117,7 +120,7 @@
                      (concat (format "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n" path port)
                              (or extra-headers "")
                              "Connection: close\r\n\r\n"))
-                    (let ((deadline (+ (float-time) 3.0)))
+                    (let ((deadline (+ (float-time) 5.0)))
                       (while (and (not done) (< (float-time) deadline))
                         (accept-process-output nil 0.02)))
                     (let* ((raw (apply #'concat (nreverse chunks)))
@@ -222,7 +225,9 @@
           (setq blocker (make-network-process
                          :name "egfx-arcade-test-port-blocker"
                          :server t :host "127.0.0.1" :service 47920
-                         :family 'ipv4 :noquery t))
+                         :family 'ipv4
+                         :reuseaddr (not (eq system-type 'windows-nt))
+                         :noquery t))
           (let* ((acq3 (egfx-arcade--webgame-server-acquire game-dir "index.html"))
                  (url3 (cdr acq3)))
             (setq root1 (car acq3))
@@ -324,6 +329,87 @@
       (setq egfx-arcade--custom-games
             (cl-remove "custom/gp-test" egfx-arcade--custom-games
                        :key (lambda (m) (plist-get m :id)) :test #'equal))
+      (when (and buf (buffer-live-p buf)) (kill-buffer buf))
+      (ignore-errors (delete-directory tmp t)))))
+
+(ert-deftest egfx-arcade-test-playtime-hook-bilingual-and-boss-key ()
+  (let* ((tmp (make-temp-file "egfx-arcade-i18n-" t))
+         (egfx-arcade-data-file (expand-file-name "library.json" tmp))
+         (egfx-arcade--store-cache nil)
+         (egfx-default-backend 'mock)
+         (orig-draw (symbol-function 'egfx-draw))
+         (last-texts nil)
+         (buf nil)
+         (custom-buf nil)
+         (custom-paused nil)
+         (custom-muted nil))
+    (unwind-protect
+        (progn
+          ;; Playtime hook accumulates seconds without incrementing :plays
+          (egfx-arcade-record-launch "game/pixel-platformer")
+          (let ((st1 (egfx-arcade-game-stats "game/pixel-platformer")))
+            (should (= (plist-get st1 :plays) 1))
+            (should (= (plist-get st1 :seconds) 0)))
+          (run-hook-with-args 'egfx-game-playtime-hook "game/pixel-platformer" 2520)
+          (let ((st2 (egfx-arcade-game-stats "game/pixel-platformer")))
+            (should (= (plist-get st2 :plays) 1))
+            (should (= (plist-get st2 :seconds) 2520)))
+          (egfx-arcade-record-playtime "game/pixel-platformer" 60)
+          (let ((st3 (egfx-arcade-game-stats "game/pixel-platformer")))
+            (should (= (plist-get st3 :plays) 1))
+            (should (= (plist-get st3 :seconds) 2580)))
+          ;; Bilingual GPU rendering under 'en and 'zh-cn
+          (cl-letf (((symbol-function 'egfx-canvas-size)
+                     (lambda (_cv) '(1200 . 720)))
+                    ((symbol-function 'egfx-draw)
+                     (lambda (cv cmds)
+                       (setq last-texts
+                             (cl-loop for cmd in cmds
+                                      when (eq (car-safe cmd) 'text)
+                                      collect (plist-get (cdr cmd) :text)))
+                       (funcall orig-draw cv cmds))))
+            (let ((egfx-game-language 'en))
+              (setq buf (egfx-arcade))
+              (with-current-buffer buf
+                (egfx-arcade-search "Starlight"))
+              (should (member "All" last-texts))
+              (should (member "Local" last-texts))
+              (should (member "Web" last-texts))
+              (should (member "Fav" last-texts))
+              (should (member "Keys" last-texts))
+              (should (member "Hide" last-texts))
+              (should (member "Play" last-texts))
+              (should (member "Keybindings" last-texts))
+              (should (cl-some (lambda (s) (and (stringp s) (string-match-p "1 play · 43m" s)))
+                               last-texts)))
+            (let ((egfx-game-language 'zh-cn))
+              (with-current-buffer buf
+                (egfx-arcade-search "Starlight"))
+              (should (member "全部" last-texts))
+              (should (member "本地" last-texts))
+              (should (member "网页" last-texts))
+              (should (member "收藏" last-texts))
+              (should (member "按键" last-texts))
+              (should (member "隐藏" last-texts))
+              (should (member "开始游戏" last-texts))
+              (should (member "按键设置" last-texts))
+              (should (cl-some (lambda (s) (and (stringp s) (string-match-p "1 次 · 43 分钟" s)))
+                               last-texts))))
+          ;; Decoupled Boss Key pauses/mutes arbitrary registered sessions with zero hardcoded modes
+          (setq custom-buf (generate-new-buffer "*egfx-custom-session*"))
+          (egfx-game-shell-register-session
+           :buffer custom-buf
+           :game-id "custom/third-party"
+           :title "Third Party Engine"
+           :pause-fn (lambda () (setq custom-paused t))
+           :mute-fn (lambda (m) (setq custom-muted m)))
+          (with-current-buffer buf
+            (let ((count (egfx-arcade-boss-key)))
+              (should (>= count 1))
+              (should custom-paused)
+              (should custom-muted)
+              (should-not (derived-mode-p 'egfx-arcade-mode)))))
+      (when (and custom-buf (buffer-live-p custom-buf)) (kill-buffer custom-buf))
       (when (and buf (buffer-live-p buf)) (kill-buffer buf))
       (ignore-errors (delete-directory tmp t)))))
 

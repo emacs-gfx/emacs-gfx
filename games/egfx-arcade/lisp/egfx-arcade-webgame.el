@@ -45,76 +45,88 @@ Each subdirectory containing an `index.html' is discovered automatically."
   '((:id "slowroads"
      :title "Slow Roads"
      :engine webgl
-     :genre "公路驾驶"
+     :genre (:en "Scenic Driving" :zh "公路驾驶")
      :url "https://slowroads.io/"
-     :summary "程序生成的无尽山谷与海岸公路驾驶，可自由切换天气、时段与载具"
-     :goal "点击 begin 后沿山谷、海岸与暮色公路自由巡航，可随时切换天气、时段与载具。"
-     :controls (("↑ / ↓" . "油门 / 刹车")
-                ("← / →" . "转向")
-                ("Space" . "手刹漂移")
-                ("C" . "切换视角")
-                ("R" . "回到公路")
-                ("ESC" . "返回 Emacs")))
+     :summary (:en "Endless procedurally generated scenic valley & coastal highway driving with dynamic weather and vehicles"
+               :zh "程序生成的无尽山谷与海岸公路驾驶，可自由切换天气、时段与载具")
+     :goal (:en "Click begin to cruise endless procedural mountain, coastal, and sunset roads with customizable weather, time, and vehicles."
+            :zh "点击 begin 后沿山谷、海岸与暮色公路自由巡航，可随时切换天气、时段与载具。")
+     :controls (("↑ / ↓" . (:en "Accelerate / Brake" :zh "油门 / 刹车"))
+                ("← / →" . (:en "Steer" :zh "转向"))
+                ("Space" . (:en "Handbrake Drift" :zh "手刹漂移"))
+                ("C" . (:en "Switch Camera" :zh "切换视角"))
+                ("R" . (:en "Reset to Road" :zh "回到公路"))
+                ("ESC" . (:en "Return to Emacs" :zh "返回 Emacs"))))
     (:id "townscaper"
      :title "Townscaper"
      :engine webgl
-     :genre "海岛建造"
+     :genre (:en "Island Builder" :zh "海岛建造")
      :url "https://oskarstalberg.com/Townscaper/"
-     :summary "在海面上点击砌筑彩色小镇，算法自动衔接屋檐、拱桥与灯塔"
-     :goal "在平静海面上点击建造欧式小屋、拱桥、灯塔与庭院，建筑细节自动生长衔接。"
-     :controls (("左键" . "建造方块")
-                ("右键" . "拆除方块")
-                ("拖拽" . "旋转视角")
-                ("滚轮" . "缩放镜头")
-                ("色盘" . "切换配色")
-                ("ESC" . "返回 Emacs")))
+     :summary (:en "Click on calm water to build colorful coastal towns with automatic arches, roofs, and lighthouses"
+               :zh "在海面上点击砌筑彩色小镇，算法自动衔接屋檐、拱桥与灯塔")
+     :goal (:en "Click on the sea to conjure cozy European cottages, stone bridges, courtyards, and lighthouses that snap together organically."
+            :zh "在平静海面上点击建造欧式小屋、拱桥、灯塔与庭院，建筑细节自动生长衔接。")
+     :controls (((:en "Left Click" :zh "左键") . (:en "Build Block" :zh "建造方块"))
+                ((:en "Right Click" :zh "右键") . (:en "Remove Block" :zh "拆除方块"))
+                ((:en "Drag" :zh "拖拽") . (:en "Orbit Camera" :zh "旋转视角"))
+                ((:en "Scroll" :zh "滚轮") . (:en "Zoom" :zh "缩放镜头"))
+                ((:en "Palette" :zh "色盘") . (:en "Switch Color" :zh "切换配色"))
+                ("ESC" . (:en "Return to Emacs" :zh "返回 Emacs"))))
     (:id "shapez"
      :title "shapez"
      :engine html5
-     :genre "工厂解谜"
+     :genre (:en "Factory Puzzle" :zh "工厂解谜")
      :url "https://shapez.io/"
-     :summary "几何图形开采与流水线自动化解谜，搭建传送带与加工机器"
-     :goal "开采几何图形、搭建传送带与切割、旋转、染色流水线，持续向中央枢纽交付目标图形。"
-     :controls (("方向键 / 拖拽" . "平移画布")
-                ("滚轮" . "缩放地图")
-                ("左键 / 右键" . "放置 / 拆除")
-                ("R" . "旋转方向")
-                ("1 - 9" . "切换机器")
-                ("ESC" . "返回 Emacs")))
+     :summary (:en "Extract geometric shapes and design automated conveyor, cutter, rotator, and painter factories"
+               :zh "几何图形开采与流水线自动化解谜，搭建传送带与加工机器")
+     :goal (:en "Mine shapes, lay conveyor belts, and build cutting, rotating, and painting pipelines delivering targets to the central hub."
+            :zh "开采几何图形、搭建传送带与切割、旋转、染色流水线，持续向中央枢纽交付目标图形。")
+     :controls (((:en "Arrows / Drag" :zh "方向键 / 拖拽") . (:en "Pan Canvas" :zh "平移画布"))
+                ((:en "Scroll" :zh "滚轮") . (:en "Zoom Map" :zh "缩放地图"))
+                ((:en "L / R Click" :zh "左键 / 右键") . (:en "Place / Delete" :zh "放置 / 拆除"))
+                ("R" . (:en "Rotate Building" :zh "旋转方向"))
+                ("1 - 9" . (:en "Select Machine" :zh "切换机器"))
+                ("ESC" . (:en "Return to Emacs" :zh "返回 Emacs"))))
     (:id "tetrio"
      :title "TETR.IO"
      :engine webgl
-     :genre "方块竞技"
+     :genre (:en "Arcade Stacker" :zh "方块竞技")
      :url "https://tetr.io/"
-     :summary "低延迟现代方块竞技，支持单人 40 行竞速、限时与禅模式"
-     :goal "点击 JOIN 匿名进入，在 SOLO 单人模式中选择 40 LINES 竞速、BLITZ 或 ZEN 无限模式。"
-     :controls (("← / →" . "左右移动")
-                ("↓" . "软降")
-                ("Space" . "硬降")
-                ("↑ / X" . "顺时针旋转")
-                ("Z" . "逆时针旋转")
-                ("C / Shift" . "暂存方块")))
+     :summary (:en "Low-latency modern competitive block stacker featuring 40 Lines sprint, Blitz, and Zen modes"
+               :zh "低延迟现代方块竞技，支持单人 40 行竞速、限时与禅模式")
+     :goal (:en "Click JOIN anonymously, then pick SOLO for 40 LINES sprint, BLITZ score attack, or endless ZEN."
+            :zh "点击 JOIN 匿名进入，在 SOLO 单人模式中选择 40 LINES 竞速、BLITZ 或 ZEN 无限模式。")
+     :controls (("← / →" . (:en "Move Left / Right" :zh "左右移动"))
+                ("↓" . (:en "Soft Drop" :zh "软降"))
+                ("Space" . (:en "Hard Drop" :zh "硬降"))
+                ("↑ / X" . (:en "Rotate CW" :zh "顺时针旋转"))
+                ("Z" . (:en "Rotate CCW" :zh "逆时针旋转"))
+                ("C / Shift" . (:en "Hold Piece" :zh "暂存方块"))))
     (:id "lichess"
      :title "Lichess"
      :engine html5
-     :genre "国际象棋"
+     :genre (:en "Chess" :zh "国际象棋")
      :url "https://lichess.org/"
-     :summary "无广告开源国际象棋平台，支持人机对弈、复盘与在线快棋"
-     :goal "选择 Play against computer 与 Stockfish 对弈，或在线匹配快棋与复盘分析。"
-     :controls (("左键" . "选子与落子")
-                ("右键拖拽" . "绘制箭头")
-                ("← / →" . "回退 / 前进着法")
-                ("ESC" . "返回 Emacs")))
+     :summary (:en "Ad-free open-source chess platform with Stockfish AI, puzzles, game analysis, and live matches"
+               :zh "无广告开源国际象棋平台，支持人机对弈、复盘与在线快棋")
+     :goal (:en "Pick Play against computer to challenge Stockfish, solve tactics puzzles, or analyze games."
+            :zh "选择 Play against computer 与 Stockfish 对弈，或在线匹配快棋与复盘分析。")
+     :controls (((:en "Left Click" :zh "左键") . (:en "Select & Move Piece" :zh "选子与落子"))
+                ((:en "Right-Drag" :zh "右键拖拽") . (:en "Draw Arrows" :zh "绘制箭头"))
+                ("← / →" . (:en "Step Moves" :zh "回退 / 前进着法"))
+                ("ESC" . (:en "Return to Emacs" :zh "返回 Emacs"))))
     (:id "2048"
      :title "2048"
      :engine html5
-     :genre "数字滑块"
+     :genre (:en "Number Puzzle" :zh "数字滑块")
      :url "https://play2048.co/"
-     :summary "经典 4×4 数字滑块合并解谜，方向键滑动合成更高数值"
-     :goal "用方向键滑动数字方块，相同数值相撞合并翻倍，合成 2048 并刷新高分。"
-     :controls (("↑ ↓ ← →" . "滑动合并数字")
-                ("New Game" . "重新开局")
-                ("ESC" . "返回 Emacs"))))
+     :summary (:en "Classic 4×4 sliding tile puzzle — merge matching numbers to reach 2048 and beyond"
+               :zh "经典 4×4 数字滑块合并解谜，方向键滑动合成更高数值")
+     :goal (:en "Slide numbered tiles with the arrow keys to merge matching powers of two toward 2048 and a high score."
+            :zh "用方向键滑动数字方块，相同数值相撞合并翻倍，合成 2048 并刷新高分。")
+     :controls (("↑ ↓ ← →" . (:en "Slide & Merge Tiles" :zh "滑动合并数字"))
+                ("New Game" . (:en "Restart" :zh "重新开局"))
+                ("ESC" . (:en "Return to Emacs" :zh "返回 Emacs")))))
   "Curated catalog of ad-free WebGL and HTML5 games."
   :type '(repeat plist)
   :group 'egfx-arcade)
@@ -139,39 +151,42 @@ Each subdirectory containing an `index.html' is discovered automatically."
             (push (list :id (concat "local/" name)
                         :title name
                         :engine 'local-web
-                        :genre "本地 Web 包"
+                        :genre '(:en "Local Web Bundle" :zh "本地 Web 包")
                         :dir entry
-                        :summary (format "本地 HTML5/WASM 离线包 (%s)" name))
+                        :summary (list :en (format "Local HTML5/WASM offline bundle (%s)" name)
+                                       :zh (format "本地 HTML5/WASM 离线包 (%s)" name)))
                   found)))))
     (append (nreverse found) (copy-sequence egfx-arcade-webgame-catalog))))
 
-(defun egfx-arcade--wg-hl-btn (label fn help)
-  "Build clickable header-line button LABEL running FN with tooltip HELP."
-  (let ((map (make-sparse-keymap)))
-    (define-key map [header-line mouse-1]
-                (lambda (ev)
-                  (interactive "e")
-                  (let ((win (posn-window (event-start ev))))
-                    (when (window-live-p win)
-                      (with-selected-window win (funcall fn))))))
-    (propertize label
-                'face '(:weight medium)
-                'mouse-face 'highlight
-                'help-echo help
-                'local-map map)))
+(defun egfx-arcade--wg-resolve-controls (controls)
+  "Resolve bilingual CONTROLS alist into plain `(STRING . STRING)' pairs."
+  (mapcar (lambda (pair)
+            (cons (or (egfx-game-t (car pair)) "")
+                  (or (egfx-game-t (cdr pair)) "")))
+          controls))
 
 (defun egfx-arcade--wg-guide-spec ()
   "Build `egfx-game-guide-show' spec plist for current webgame buffer."
   (let ((buf (current-buffer)))
     (list :title (or egfx-arcade--wg-title "WebGame")
-          :goal (or egfx-arcade--wg-goal
-                    "点击画面开始操作；按 ESC 可随时将键盘焦点归还给 Emacs。")
-          :controls (or egfx-arcade--wg-controls
-                        '(("鼠标 / 方向键" . "在游戏画面内直接操控")
-                          ("ESC" . "归还焦点给 Emacs")))
-          :emacs-keys '(("C-c g f" . "回到游戏") ("C-c g m" . "静音")
-                        ("C-c g r" . "刷新") ("?" . "隐/显说明")
-                        ("b" . "返回大厅") ("C-c g q" . "关闭"))
+          :goal (or (egfx-game-t egfx-arcade--wg-goal)
+                    (egfx-game-t
+                     "Click the game canvas to play; press ESC anytime to return keyboard focus to Emacs."
+                     "点击画面开始操作；按 ESC 可随时将键盘焦点归还给 Emacs。"))
+          :controls (if egfx-arcade--wg-controls
+                        (egfx-arcade--wg-resolve-controls egfx-arcade--wg-controls)
+                      (list (cons (egfx-game-t "Mouse / Arrows" "鼠标 / 方向键")
+                                  (egfx-game-t "Play directly inside the viewport"
+                                               "在游戏画面内直接操控"))
+                            (cons "ESC"
+                                  (egfx-game-t "Return focus to Emacs"
+                                               "归还焦点给 Emacs"))))
+          :emacs-keys (list (cons "C-c g f" (egfx-game-t "Focus Game" "回到游戏"))
+                            (cons "C-c g m" (egfx-game-t "Mute" "静音"))
+                            (cons "C-c g r" (egfx-game-t "Reload" "刷新"))
+                            (cons "?" (egfx-game-t "Controls" "隐/显说明"))
+                            (cons "b" (egfx-game-t "Arcade" "返回大厅"))
+                            (cons "C-c g q" (egfx-game-t "Close" "关闭")))
           :owner buf
           :focus-fn (lambda ()
                       (when (buffer-live-p buf)
@@ -209,26 +224,49 @@ Each subdirectory containing an `index.html' is discovered automatically."
   "Render restrained product-grade HUD in `header-line' for webgame viewport."
   (let ((title (or egfx-arcade--wg-title "WebGame"))
         (sep (propertize "  │  " 'face 'shadow))
-        (mute-lbl (if egfx-arcade--wg-muted "静音" "声音")))
+        (mute-lbl (if egfx-arcade--wg-muted
+                      (egfx-game-t "Muted" "静音")
+                    (egfx-game-t "Audio" "声音"))))
     (concat
      "  "
      (propertize title 'face '(:weight bold :foreground "#f8fafc"))
      sep
-     (egfx-arcade--wg-hl-btn "聚焦" (lambda () (ignore-errors (egfx-browser-focus-web)))
-                             "切入网页操控，按 ESC 返回 Emacs (C-c g f)")
+     (egfx-game-shell-hl-button
+      (egfx-game-t "Focus" "聚焦")
+      (lambda () (ignore-errors (egfx-browser-focus-web)))
+      (egfx-game-t "Focus web viewport; press ESC to return to Emacs (C-c g f)"
+                   "切入网页操控，按 ESC 返回 Emacs (C-c g f)")
+      '(:weight medium))
      "  "
-     (egfx-arcade--wg-hl-btn "刷新" (lambda () (ignore-errors (egfx-browser-reload t)))
-                             "重新加载 (C-c g r)")
+     (egfx-game-shell-hl-button
+      (egfx-game-t "Reload" "刷新")
+      (lambda () (ignore-errors (egfx-browser-reload t)))
+      (egfx-game-t "Reload page (C-c g r)" "重新加载 (C-c g r)")
+      '(:weight medium))
      "  "
-     (egfx-arcade--wg-hl-btn mute-lbl (lambda () (egfx-arcade--wg-sync-mute (not egfx-arcade--wg-muted)))
-                             "切换静音 (C-c g m)")
+     (egfx-game-shell-hl-button
+      mute-lbl
+      (lambda () (egfx-arcade--wg-sync-mute (not egfx-arcade--wg-muted)))
+      (egfx-game-t "Toggle mute (C-c g m)" "切换静音 (C-c g m)")
+      (if egfx-arcade--wg-muted 'warning '(:weight medium)))
      sep
-     (egfx-arcade--wg-hl-btn "说明" #'egfx-arcade--wg-toggle-guide "操作说明 (?)")
+     (egfx-game-shell-hl-button
+      (egfx-game-t "Guide" "说明")
+      #'egfx-arcade--wg-toggle-guide
+      (egfx-game-t "Controls guide (?)" "操作说明 (?)")
+      '(:weight medium))
      "  "
-     (egfx-arcade--wg-hl-btn "返回" #'egfx-game-open-hub "返回游戏库 (b)")
+     (egfx-game-shell-hl-button
+      (egfx-game-t "Hub" "返回")
+      #'egfx-game-open-hub
+      (egfx-game-t "Return to Arcade hub (b)" "返回游戏库 (b)")
+      '(:weight medium))
      "  "
-     (egfx-arcade--wg-hl-btn "关闭" (lambda () (ignore-errors (egfx-browser-close)))
-                             "关闭游戏 (C-c g q)"))))
+     (egfx-game-shell-hl-button
+      (egfx-game-t "Close" "关闭")
+      (lambda () (ignore-errors (egfx-browser-close)))
+      (egfx-game-t "Close game (C-c g q)" "关闭游戏 (C-c g q)")
+      '(:weight medium)))))
 
 (defun egfx-arcade--wg-cleanup ()
   "Release localhost static HTTP server when a local webgame buffer is killed."
@@ -260,11 +298,15 @@ Each subdirectory containing an `index.html' is discovered automatically."
         (force-mode-line-update))
     (remove-hook 'kill-buffer-hook #'egfx-arcade--wg-cleanup t)))
 
-(defun egfx-arcade--wg-launch (url title engine &optional server-root goal controls)
+(defun egfx-arcade--wg-launch (url title engine &optional server-root goal controls game-id)
   "Open URL titled TITLE for ENGINE in a chromeless WebGame buffer.
-Optional SERVER-ROOT, GOAL, and CONTROLS configure local server and popup."
+Optional SERVER-ROOT, GOAL, CONTROLS, and GAME-ID configure local server,
+popup guide, and `egfx-game-shell' session registration."
   (unless (require 'egfx-browser nil t)
-    (user-error "WebGL games require `egfx-browser' on `load-path'"))
+    (user-error "%s"
+                (egfx-game-t
+                 "WebGL games require `egfx-browser' on `load-path'"
+                 "运行网页游戏需要先将 `egfx-browser' 加入 `load-path'")))
   (let* ((egfx-browser-tab-style 'none)
          (egfx-browser-dark-mode 'never)
          (egfx-browser-font-override 'never)
@@ -278,6 +320,18 @@ Optional SERVER-ROOT, GOAL, and CONTROLS configure local server and popup."
             egfx-arcade--wg-controls controls
             egfx-arcade--wg-muted nil)
       (egfx-arcade-webgame-mode 1)
+      (egfx-game-shell-register-session
+       :buffer buf
+       :game-id (or game-id (concat "web/" (downcase title)))
+       :title title
+       :mute-fn (lambda (muted)
+                  (when (buffer-live-p buf)
+                    (with-current-buffer buf
+                      (egfx-arcade--wg-sync-mute muted))))
+       :focus-fn (lambda ()
+                   (when (buffer-live-p buf)
+                     (with-current-buffer buf
+                       (ignore-errors (egfx-browser-focus-web))))))
       (unless (or noninteractive (eq egfx-default-backend 'mock))
         (if egfx-game-guide-auto-open
             (egfx-game-guide-show (egfx-arcade--wg-guide-spec))
@@ -299,9 +353,10 @@ Optional TITLE sets buffer name; ENTRY-FILE defaults to `index.html'."
              (srv (egfx-arcade--webgame-server-acquire dir entry dir-slug))
              (root (car srv))
              (url (cdr srv))
-             (label (or title dir-slug)))
+             (label (or title dir-slug))
+             (gid (concat "web/local/" dir-slug)))
         (condition-case err
-            (egfx-arcade--wg-launch url label 'local-web root)
+            (egfx-arcade--wg-launch url label 'local-web root nil nil gid)
           (error
            (egfx-arcade--webgame-server-release root)
            (signal (car err) (cdr err))))))))
@@ -322,11 +377,13 @@ GAME may be a catalog ID, title, or nil to prompt interactively."
                     (mapcar (lambda (g)
                               (cons (format "%-22s [%s]  %s"
                                             (plist-get g :title)
-                                            (plist-get g :genre)
-                                            (plist-get g :summary))
+                                            (or (egfx-game-t (plist-get g :genre)) "")
+                                            (or (egfx-game-t (plist-get g :summary)) ""))
                                     g))
                             entries))
-                   (picked (completing-read "Play WebGame: " labels nil t)))
+                   (picked (completing-read
+                            (egfx-game-t "Play WebGame: " "选择网页游戏: ")
+                            labels nil t)))
               (cdr (assoc picked labels))))))
     (if-let* ((dir (plist-get choice :dir)))
         (egfx-arcade-webgame-open-dir dir (plist-get choice :title))
@@ -335,7 +392,8 @@ GAME may be a catalog ID, title, or nil to prompt interactively."
                               (plist-get choice :engine)
                               nil
                               (plist-get choice :goal)
-                              (plist-get choice :controls)))))
+                              (plist-get choice :controls)
+                              (concat "web/" (plist-get choice :id))))))
 
 (provide 'egfx-arcade-webgame)
 ;;; egfx-arcade-webgame.el ends here

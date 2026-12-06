@@ -239,9 +239,37 @@ of additional `Name: Value\\r\\n' header lines."
             (process-send-string proc raw-body)))
         (egfx-arcade--webgame-finish-client proc)))))
 
+(defun egfx-arcade--webgame-stream-next (proc file pos limit chunk-size)
+  "Send one CHUNK-SIZE slice of FILE from POS up to LIMIT to PROC.
+Schedules the next slice asynchronously via a zero-delay timer so large
+assets never stall the Emacs event loop or overflow single-threaded loopback
+socket buffers on Windows."
+  (if (not (process-live-p proc))
+      nil
+    (if (>= pos limit)
+        (egfx-arcade--webgame-finish-client proc)
+      (let ((next (min limit (+ pos chunk-size)))
+            (file-name-handler-alist nil)
+            (sent nil))
+        (condition-case nil
+            (with-temp-buffer
+              (set-buffer-multibyte nil)
+              (insert-file-contents-literally file nil pos next)
+              (process-send-string proc (buffer-string))
+              (setq sent t))
+          (error nil))
+        (cond
+         ((not sent)
+          (egfx-arcade--webgame-finish-client proc))
+         ((>= next limit)
+          (egfx-arcade--webgame-finish-client proc))
+         (t
+          (run-at-time 0 nil #'egfx-arcade--webgame-stream-next
+                       proc file next limit chunk-size)))))))
+
 (defun egfx-arcade--webgame-send-file (proc file status content-type content-encoding
                                             start end total-size &optional head-only)
-  "Stream bytes [START, END] (inclusive) of FILE to PROC in 256 KiB chunks."
+  "Stream bytes [START, END] (inclusive) of FILE to PROC in non-blocking chunks."
   (when (process-live-p proc)
     (let* ((is-partial (string-prefix-p "206 " status))
            (len (if (and (> total-size 0) (<= start end))
@@ -264,22 +292,18 @@ of additional `Name: Value\\r\\n' header lines."
              "Cross-Origin-Resource-Policy: same-origin\r\n"
              "Cache-Control: no-cache\r\n"
              "Connection: close\r\n\r\n")))
-      (ignore-errors
-        (process-send-string proc headers)
-        (unless (or head-only (<= len 0))
-          (let ((pos start)
-                (limit (1+ end))
-                (chunk-size egfx-arcade--webgame-stream-chunk-bytes)
-                (file-name-handler-alist nil))
-            (with-temp-buffer
-              (set-buffer-multibyte nil)
-              (while (and (< pos limit) (process-live-p proc))
-                (let ((next (min limit (+ pos chunk-size))))
-                  (erase-buffer)
-                  (insert-file-contents-literally file nil pos next)
-                  (process-send-string proc (buffer-string))
-                  (setq pos next))))))
-        (egfx-arcade--webgame-finish-client proc)))))
+      (condition-case nil
+          (progn
+            (process-send-string proc headers)
+            (if (or head-only (<= len 0))
+                (egfx-arcade--webgame-finish-client proc)
+              (let ((chunk-size (if (eq system-type 'windows-nt)
+                                    (min 32768 egfx-arcade--webgame-stream-chunk-bytes)
+                                  egfx-arcade--webgame-stream-chunk-bytes)))
+                (egfx-arcade--webgame-stream-next
+                 proc file start (1+ end) chunk-size))))
+        (error
+         (egfx-arcade--webgame-finish-client proc))))))
 
 (defun egfx-arcade--webgame-client-filter (proc chunk)
   "Handle incoming HTTP request CHUNK on client PROC."
@@ -366,6 +390,7 @@ of additional `Name: Value\\r\\n' header lines."
                                :host "127.0.0.1"
                                :service port
                                :family 'ipv4
+                               :reuseaddr (not (eq system-type 'windows-nt))
                                :noquery t
                                :coding 'binary
                                :filter #'egfx-arcade--webgame-client-filter

@@ -4,7 +4,7 @@
 
 ;; Author: ETAF contributors
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (egfx "0.1.0") (egfx-wgpu "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.1.0") (egfx-wgpu "0.1.0") (egfx-game "0.1.0"))
 ;; Keywords: games, multimedia, gpu
 ;; URL: https://github.com/emacs-gfx/egfx-games
 
@@ -75,6 +75,7 @@
       (add-to-list 'load-path lisp-dir))))
 
 (require 'egfx)
+(require 'egfx-game)
 (require 'egfx-bevy-app)
 
 (provide 'egfx-bevy)

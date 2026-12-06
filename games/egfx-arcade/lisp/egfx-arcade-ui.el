@@ -48,11 +48,35 @@
   "Minimum seconds between repeated analog stick navigation moves.")
 
 (defconst egfx-arcade--filters
-  '((all       . "全部")
-    (offline   . "本地")
-    (webgame   . "网页")
-    (favorites . "收藏"))
+  '((all       . (:en "All"   :zh "全部"))
+    (offline   . (:en "Local" :zh "本地"))
+    (webgame   . (:en "Web"   :zh "网页"))
+    (favorites . (:en "Fav"   :zh "收藏")))
   "Ordered category filter tabs shown in the GPU top navigation bar.")
+
+(defun egfx-arcade--searchable-text (val)
+  "Extract searchable plain text from string or bilingual plist VAL."
+  (cond
+   ((stringp val) val)
+   ((and (listp val) (or (plist-member val :en) (plist-member val :zh)))
+    (concat (or (plist-get val :en) "") " " (or (plist-get val :zh) "")))
+   (t "")))
+
+(defun egfx-arcade--format-plays (plays)
+  "Format positive play count PLAYS in the active language."
+  (if (egfx-game-zh-p)
+      (format "%d 次" plays)
+    (if (= plays 1) "1 play" (format "%d plays" plays))))
+
+(defun egfx-arcade--format-play-meta (plays secs)
+  "Format combined PLAYS and accumulated SECS via `egfx-game-format-duration'."
+  (let ((p (and (numberp plays) (> plays 0) (egfx-arcade--format-plays plays)))
+        (d (and (numberp secs) (> secs 0) (egfx-game-format-duration secs))))
+    (cond
+     ((and p d (not (string-empty-p d))) (format "%s · %s" p d))
+     (p p)
+     ((and d (not (string-empty-p d))) d)
+     (t nil))))
 
 (defun egfx-arcade--ensure-buffer ()
   "Signal `user-error' unless current buffer is a live `egfx-arcade' hub."
@@ -106,12 +130,13 @@
                  (_ (eq eng flt))))
               (ok-q
                (or (string-empty-p q)
-                   (string-match-p (regexp-quote q)
-                                   (downcase (concat (plist-get g :title) " "
-                                                     (or (plist-get g :genre) "") " "
-                                                     (or (plist-get g :badge) "") " "
-                                                     (or (plist-get g :goal) "") " "
-                                                     (or (plist-get g :summary) "")))))))
+                   (string-match-p
+                    (regexp-quote q)
+                    (downcase (concat (or (plist-get g :title) "") " "
+                                      (egfx-arcade--searchable-text (plist-get g :genre)) " "
+                                      (egfx-arcade--searchable-text (plist-get g :badge)) " "
+                                      (egfx-arcade--searchable-text (plist-get g :goal)) " "
+                                      (egfx-arcade--searchable-text (plist-get g :summary))))))))
          (and ok-flt ok-q)))
      all)))
 
@@ -139,8 +164,19 @@
   "Return live single-line controls summary for GAME manifest."
   (or (when-let* ((prof (plist-get game :key-profile)))
         (egfx-arcade--controls-for-profile prof (plist-get game :id)))
-      (plist-get game :controls-note)
-      "方向键移动 · Enter 开始 · ESC 归还焦点"))
+      (when-let* ((note (plist-get game :controls-note)))
+        (egfx-game-t note))
+      (when-let* ((controls (plist-get game :controls)))
+        (when (and (listp controls) controls)
+          (mapconcat (lambda (pair)
+                       (format "%s %s"
+                               (or (egfx-game-t (car pair)) "")
+                               (or (egfx-game-t (cdr pair)) "")))
+                     (cl-subseq controls 0 (min 4 (length controls)))
+                     "   ")))
+      (egfx-game-t
+       "Arrows move · Enter start · ESC return focus"
+       "方向键移动 · Enter 开始 · ESC 归还焦点")))
 
 (defun egfx-arcade--guide-controls (game)
   "Build `((KEY . DESC) ...)' alist for `egfx-game-guide-show' from GAME."
@@ -150,54 +186,67 @@
       (list (cons (format "%s / %s"
                           (egfx-game-keys-action-label 'game 'left)
                           (egfx-game-keys-action-label 'game 'right))
-                  "左右移动")
+                  (egfx-game-t "Move Left / Right" "左右移动"))
             (cons (format "%s / %s"
                           (egfx-game-keys-action-label 'game 'jump)
                           (egfx-game-keys-action-label 'game 'jump-alt))
-                  "跳跃（长按跳得更高）")
-            (cons (egfx-game-keys-action-label 'game 'dash) "冲刺加速")
-            (cons (egfx-game-keys-action-label 'game 'pause) "暂停 / 继续")
-            '("R" . "重玩当前关卡")
-            '("K" . "自定义按键")))
+                  (egfx-game-t "Jump (hold for higher jump)" "跳跃（长按跳得更高）"))
+            (cons (egfx-game-keys-action-label 'game 'dash)
+                  (egfx-game-t "Dash" "冲刺加速"))
+            (cons (egfx-game-keys-action-label 'game 'pause)
+                  (egfx-game-t "Pause / Resume" "暂停 / 继续"))
+            (cons "R" (egfx-game-t "Restart Level" "重玩当前关卡"))
+            (cons "K" (egfx-game-t "Customize Keys" "自定义按键"))))
      ((and (eq prof 'doom) (memq 'doom (egfx-game-keys-profiles)))
       (list (cons (format "%s / %s"
                           (egfx-game-keys-action-label 'doom 'forward)
                           (egfx-game-keys-action-label 'doom 'backward))
-                  "前进 / 后退")
+                  (egfx-game-t "Move Forward / Backward" "前进 / 后退"))
             (cons (format "%s / %s"
                           (egfx-game-keys-action-label 'doom 'turn-left)
                           (egfx-game-keys-action-label 'doom 'turn-right))
-                  "左右转向")
+                  (egfx-game-t "Turn Left / Right" "左右转向"))
             (cons (format "%s / %s"
                           (egfx-game-keys-action-label 'doom 'strafe-left)
                           (egfx-game-keys-action-label 'doom 'strafe-right))
-                  "左右平移")
-            (cons (egfx-game-keys-action-label 'doom 'fire) "开火")
-            (cons (egfx-game-keys-action-label 'doom 'use) "开门 / 交互")
-            (cons (egfx-game-keys-action-label 'doom 'run) "疾跑")
-            '("l" . "锁定鼠标转向")
-            '("K" . "自定义按键")))
+                  (egfx-game-t "Strafe Left / Right" "左右平移"))
+            (cons (egfx-game-keys-action-label 'doom 'fire)
+                  (egfx-game-t "Fire" "开火"))
+            (cons (egfx-game-keys-action-label 'doom 'use)
+                  (egfx-game-t "Open / Use" "开门 / 交互"))
+            (cons (egfx-game-keys-action-label 'doom 'run)
+                  (egfx-game-t "Run" "疾跑"))
+            (cons "l" (egfx-game-t "Toggle Mouse Lock" "锁定鼠标转向"))
+            (cons "K" (egfx-game-t "Customize Keys" "自定义按键"))))
      ((and (eq prof 'retro) (memq 'retro (egfx-game-keys-profiles)))
       (list (cons (format "%s %s %s %s"
                           (egfx-game-keys-action-label 'retro 'up)
                           (egfx-game-keys-action-label 'retro 'down)
                           (egfx-game-keys-action-label 'retro 'left)
                           (egfx-game-keys-action-label 'retro 'right))
-                  "方向键")
-            (cons (egfx-game-keys-action-label 'retro 'b) "B 键（跳跃 / 逆时针旋转）")
-            (cons (egfx-game-keys-action-label 'retro 'a) "A 键（冲刺 / 顺时针旋转）")
+                  (egfx-game-t "D-Pad" "方向键"))
+            (cons (egfx-game-keys-action-label 'retro 'b)
+                  (egfx-game-t "B Button (Jump / Rotate CCW)" "B 键（跳跃 / 逆时针旋转）"))
+            (cons (egfx-game-keys-action-label 'retro 'a)
+                  (egfx-game-t "A Button (Dash / Rotate CW)" "A 键（冲刺 / 顺时针旋转）"))
             (cons (format "%s / %s"
                           (egfx-game-keys-action-label 'retro 'l)
                           (egfx-game-keys-action-label 'retro 'r))
-                  "L / R 肩键（暂存 / 切换）")
-            (cons (egfx-game-keys-action-label 'retro 'start) "Start 确认开始")
-            '("s / l" . "即时存档 / 读档")
-            '("K" . "自定义按键")))
+                  (egfx-game-t "L / R Shoulder (Hold / Switch)" "L / R 肩键（暂存 / 切换）"))
+            (cons (egfx-game-keys-action-label 'retro 'start)
+                  (egfx-game-t "Start / Confirm" "Start 确认开始"))
+            (cons "s / l" (egfx-game-t "Save / Load State" "即时存档 / 读档"))
+            (cons "K" (egfx-game-t "Customize Keys" "自定义按键"))))
      ((listp (plist-get game :controls))
-      (plist-get game :controls))
+      (mapcar (lambda (pair)
+                (cons (or (egfx-game-t (car pair)) "")
+                      (or (egfx-game-t (cdr pair)) "")))
+              (plist-get game :controls)))
      (t
-      '(("方向键 / 鼠标" . "游戏操控")
-        ("ESC" . "归还焦点给 Emacs"))))))
+      (list (cons (egfx-game-t "Arrows / Mouse" "方向键 / 鼠标")
+                  (egfx-game-t "Game Controls" "游戏操控"))
+            (cons "ESC"
+                  (egfx-game-t "Return focus to Emacs" "归还焦点给 Emacs")))))))
 
 (defun egfx-arcade--filter-counts ()
   "Return cached `(FILTER . COUNT)' alist for the current Arcade buffer."
@@ -312,7 +361,7 @@
           (cl-loop for i from 0
                    for pair in egfx-arcade--filters do
                    (let* ((sym (car pair))
-                          (lbl (cdr pair))
+                          (lbl (or (egfx-game-t (cdr pair)) ""))
                           (cnt (or (cdr (assq sym counts)) 0))
                           (active (eq egfx-arcade--filter sym))
                           (hid (cons 'filter sym))
@@ -375,7 +424,7 @@
                        :text ,(if has-query
                                   (egfx-arcade--truncate egfx-arcade--query
                                                          (max 6 (floor (/ (- search-w 62.0) 7.5))))
-                                "搜索游戏…")
+                                (egfx-game-t "Search games…" "搜索游戏…"))
                        :color ,(if has-query "#f8fafc" "#64748b")
                        :size 12)
                 cmds)
@@ -405,7 +454,8 @@
                 cmds)
           (push `(text :x ,(+ keys-x (/ util-w 2.0)) :y ,mid-y
                        :align center :valign middle
-                       :text "按键" :color ,(if kh "#f8fafc" "#cbd5e1") :size 12)
+                       :text ,(egfx-game-t "Keys" "按键")
+                       :color ,(if kh "#f8fafc" "#cbd5e1") :size 12)
                 cmds))
         ;; Utility Pill: Hide / Mute All (隐藏)
         (let ((hh (eq egfx-arcade--hover-ui 'hide)))
@@ -417,7 +467,8 @@
                 cmds)
           (push `(text :x ,(+ hide-x (/ util-w 2.0)) :y ,mid-y
                        :align center :valign middle
-                       :text "隐藏" :color ,(if hh "#e2e8f0" "#94a3b8") :size 12)
+                       :text ,(egfx-game-t "Hide" "隐藏")
+                       :color ,(if hh "#e2e8f0" "#94a3b8") :size 12)
                 cmds)))
       ;; Clipped scrollable 16:9 cover gallery
       (push '(save) cmds)
@@ -435,11 +486,13 @@
                       (cover (plist-get g :cover))
                       (title-max (max 14 (floor (/ (- card-w 34.0) 8.2))))
                       (title (egfx-arcade--truncate (plist-get g :title) title-max))
-                      (genre (or (plist-get g :genre) "游戏"))
+                      (genre (or (egfx-game-t (plist-get g :genre))
+                                 (egfx-game-t "Game" "游戏")))
                       (inst (plist-get g :installed))
                       (st (egfx-arcade-game-stats (plist-get g :id)))
                       (fav (plist-get st :favorite))
                       (plays (plist-get st :plays))
+                      (secs (plist-get st :seconds))
                       (fy (+ y img-pad img-h)))
                  (push (list idx x y card-w card-h) rects)
                  (when (and (> (+ y card-h) (- top-h 4.0)) (< y (+ top-h grid-h 4.0)))
@@ -486,9 +539,8 @@
                            cmds))
                    ;; Footer Row 2: Quiet genre + meaningful status only
                    (let* ((meta-txt (cond
-                                     ((not inst) "待下载")
-                                     ((> plays 0) (format "%d 次" plays))
-                                     (t nil)))
+                                     ((not inst) (egfx-game-t "Install" "待下载"))
+                                     (t (egfx-arcade--format-play-meta plays secs))))
                           (meta-col (if (not inst) "#f59e0b" "#5c6b82")))
                      (push `(text :x ,(+ x 12) :y ,(+ fy 33)
                                   :text ,(egfx-arcade--truncate genre (max 8 (floor (/ (- card-w 76.0) 6.5))))
@@ -501,19 +553,21 @@
                              cmds))))))
       (when (= n 0)
         (push `(text :x ,(/ vw 2.0) :y ,(+ top-h (/ grid-h 2.0) -10.0)
-                     :text "没有匹配的游戏"
+                     :text ,(egfx-game-t "No matching games" "没有匹配的游戏")
                      :color "#94a3b8" :size 14 :weight bold :align center)
               cmds)
         (push `(text :x ,(/ vw 2.0) :y ,(+ top-h (/ grid-h 2.0) 14.0)
-                     :text "按 a 返回全部列表，或按 / 清除搜索"
+                     :text ,(egfx-game-t
+                             "Press a to show all, or / to clear search"
+                             "按 a 返回全部列表，或按 / 清除搜索")
                      :color "#64748b" :size 11 :align center)
               cmds))
       (push '(restore) cmds)
       ;; Refined Bottom Inspector Dock
       (let* ((bar-y (- vh bar-h))
-             (play-w 122.0)
+             (play-w 124.0)
              (play-h 38.0)
-             (aux-w 98.0)
+             (aux-w 104.0)
              (aux-h 38.0)
              (fav-w 38.0)
              (btn-gap 10.0)
@@ -531,13 +585,23 @@
         (when sel-game
           (let* ((st (egfx-arcade-game-stats (plist-get sel-game :id)))
                  (plays (plist-get st :plays))
+                 (secs (plist-get st :seconds))
                  (fav (plist-get st :favorite))
                  (inst (plist-get sel-game :installed))
                  (prof (plist-get sel-game :key-profile))
                  (title (plist-get sel-game :title))
-                 (badge (or (plist-get sel-game :badge) (plist-get sel-game :genre) ""))
-                 (meta (concat badge (if (> plays 0) (format "  ·  %d 次" plays) "")))
-                 (desc (or (plist-get sel-game :summary) (plist-get sel-game :goal) ""))
+                 (badge (or (egfx-game-t (plist-get sel-game :badge))
+                            (egfx-game-t (plist-get sel-game :genre))
+                            ""))
+                 (play-meta (egfx-arcade--format-play-meta plays secs))
+                 (meta (if play-meta
+                           (if (string-empty-p badge)
+                               play-meta
+                             (concat badge "  ·  " play-meta))
+                         badge))
+                 (desc (or (egfx-game-t (plist-get sel-game :summary))
+                           (egfx-game-t (plist-get sel-game :goal))
+                           ""))
                  (ctrl (egfx-arcade--controls-hint sel-game))
                  (fav-hov (eq egfx-arcade--hover-ui 'fav))
                  (aux-hov (eq egfx-arcade--hover-ui 'aux))
@@ -585,7 +649,9 @@
                   cmds)
             (push `(text :x ,(+ aux-x (/ aux-w 2.0)) :y ,play-my
                          :align center :valign middle
-                         :text ,(if prof "按键设置" "操作说明")
+                         :text ,(if prof
+                                    (egfx-game-t "Keybindings" "按键设置")
+                                  (egfx-game-t "Controls" "操作说明"))
                          :color ,(if aux-hov "#f8fafc" "#cbd5e1") :size 12)
                   cmds)
             ;; Primary High-Contrast Product CTA: Start / Install
@@ -594,7 +660,9 @@
                   cmds)
             (push `(text :x ,(+ play-x (/ play-w 2.0)) :y ,play-my
                          :align center :valign middle
-                         :text ,(if inst "开始游戏" "安装并开始")
+                         :text ,(if inst
+                                    (egfx-game-t "Play" "开始游戏")
+                                  (egfx-game-t "Install" "安装并运行"))
                          :color "#0b0f17" :size 13 :weight bold)
                   cmds))))
       (setq egfx-arcade--card-rects (nreverse rects)
@@ -680,7 +748,8 @@ from disk; otherwise reuse `egfx-arcade--cached-catalog' with zero disk I/O."
   (when-let* ((game (nth egfx-arcade--selected egfx-arcade--items)))
     (egfx-game-guide-show
      (list :title (plist-get game :title)
-           :goal (or (plist-get game :goal) (plist-get game :summary))
+           :goal (or (egfx-game-t (plist-get game :goal))
+                     (egfx-game-t (plist-get game :summary)))
            :controls (egfx-arcade--guide-controls game)
            :key-profile (plist-get game :key-profile)
            :owner (current-buffer))
@@ -694,14 +763,25 @@ from disk; otherwise reuse `egfx-arcade--cached-catalog' with zero disk I/O."
         (when (derived-mode-p 'egfx-arcade-mode)
           (egfx-arcade--redraw))))))
 
+(defun egfx-arcade--on-playtime-recorded (_game-id _elapsed)
+  "Redraw visible `*egfx-arcade*' buffers when playtime metrics update."
+  (dolist (buf (buffer-list))
+    (when (and (buffer-live-p buf) (get-buffer-window buf t))
+      (with-current-buffer buf
+        (when (derived-mode-p 'egfx-arcade-mode)
+          (egfx-arcade--redraw))))))
+
+(add-hook 'egfx-game-playtime-hook #'egfx-arcade--on-playtime-recorded t)
+
 (defun egfx-arcade-set-filter (filter)
   "Set active category FILTER for the `egfx-arcade' cover-wall.
 Valid values are `all', `offline', `webgame', `favorites', plus compatibility
 filters `installed', `game', `retro', and `3d'."
   (interactive
-   (list (intern (completing-read "Arcade filter: "
-                                  (mapcar (lambda (p) (symbol-name (car p))) egfx-arcade--filters)
-                                  nil t))))
+   (list (intern (completing-read
+                  (egfx-game-t "Arcade filter: " "选择分类筛选: ")
+                  (mapcar (lambda (p) (symbol-name (car p))) egfx-arcade--filters)
+                  nil t))))
   (egfx-arcade--ensure-buffer)
   (setq egfx-arcade--filter filter
         egfx-arcade--selected 0
@@ -711,7 +791,10 @@ filters `installed', `game', `retro', and `3d'."
 
 (defun egfx-arcade-search (query)
   "Filter `egfx-arcade' cover-wall by substring QUERY (empty clears search)."
-  (interactive "s搜索游戏（留空清除）: ")
+  (interactive
+   (list (read-string
+          (egfx-game-t "Search games (empty to clear): "
+                       "搜索游戏（留空清除）: "))))
   (egfx-arcade--ensure-buffer)
   (setq egfx-arcade--query (or query "")
         egfx-arcade--selected 0
@@ -734,7 +817,7 @@ filters `installed', `game', `retro', and `3d'."
   (egfx-arcade--ensure-buffer)
   (let ((game (nth egfx-arcade--selected egfx-arcade--items)))
     (unless game
-      (user-error "No game selected"))
+      (user-error "%s" (egfx-game-t "No game selected" "未选中任何游戏")))
     (let ((buf (current-buffer))
           (id (plist-get game :id))
           (fn (plist-get game :launch-fn)))
@@ -758,54 +841,40 @@ filters `installed', `game', `retro', and `3d'."
       (egfx-arcade--refresh)
       (message "egfx-arcade: %s %s"
                (plist-get game :title)
-               (if fav "已加入收藏 ★" "已取消收藏"))
+               (if fav
+                   (egfx-game-t "added to favorites ★" "已加入收藏 ★")
+                 (egfx-game-t "removed from favorites" "已取消收藏")))
       fav)))
 
 (defun egfx-arcade-boss-key ()
   "Globally mute all audio, pause all active games, and switch back to code."
   (interactive)
-  (when (fboundp 'egfx-audio-set-mute)
-    (ignore-errors (egfx-audio-set-mute t t)))
-  (let ((paused 0))
+  (let ((return-buf (and (derived-mode-p 'egfx-arcade-mode)
+                         (buffer-live-p egfx-arcade--return-buf)
+                         (with-current-buffer egfx-arcade--return-buf
+                           (not (derived-mode-p 'egfx-arcade-mode)))
+                         egfx-arcade--return-buf)))
     (dolist (buf (buffer-list))
       (when (buffer-live-p buf)
         (with-current-buffer buf
-          (cond
-           ((and (derived-mode-p 'egfx-retro-mode) (fboundp 'egfx-retro-pause))
-            (ignore-errors (egfx-retro-pause t))
-            (setq paused (1+ paused)))
-           ((and (derived-mode-p 'egfx-doom-mode) (fboundp 'egfx-doom-pause))
-            (ignore-errors (egfx-doom-pause t))
-            (setq paused (1+ paused)))
-           ((and (derived-mode-p 'egfx-game-mode) (fboundp 'egfx-game-toggle-pause))
-            (ignore-errors (egfx-game-toggle-pause t))
-            (setq paused (1+ paused)))
-           ((and (derived-mode-p 'egfx-bevy-mode) (fboundp 'egfx-bevy-pause))
-            (ignore-errors (egfx-bevy-pause t))
-            (setq paused (1+ paused)))
-           ((and (derived-mode-p 'egfx-wgpu-mode) (fboundp 'egfx-wgpu-pause))
-            (ignore-errors (egfx-wgpu-pause t))
-            (setq paused (1+ paused)))
-           ((bound-and-true-p egfx-arcade-webgame-mode)
-            (ignore-errors (egfx-arcade--wg-sync-mute t))
-            (setq paused (1+ paused)))))))
-    (let ((target (cl-find-if
-                   (lambda (b)
-                     (and (buffer-live-p b)
-                          (not (string-prefix-p " " (buffer-name b)))
-                          (with-current-buffer b
-                            (not (or (derived-mode-p 'egfx-arcade-mode)
-                                     (derived-mode-p 'egfx-retro-mode)
-                                     (derived-mode-p 'egfx-doom-mode)
-                                     (derived-mode-p 'egfx-game-mode)
-                                     (derived-mode-p 'egfx-bevy-mode)
-                                     (derived-mode-p 'egfx-wgpu-mode)
-                                     (bound-and-true-p egfx-arcade-webgame-mode))))))
-                   (buffer-list))))
-      (when target
-        (switch-to-buffer target)))
-    (message "已静音并暂停 %d 个游戏" paused)
-    paused))
+          (when (derived-mode-p 'egfx-arcade-mode)
+            (let ((wins (get-buffer-window-list buf nil t)))
+              (if wins
+                  (dolist (win wins)
+                    (when (and (window-live-p win) (eq (window-buffer win) buf))
+                      (with-selected-window win (bury-buffer))))
+                (bury-buffer buf)))))))
+    (let ((paused (egfx-game-shell-boss-key t)))
+      (when (derived-mode-p 'egfx-arcade-mode)
+        (if (and return-buf (buffer-live-p return-buf))
+            (switch-to-buffer return-buf)
+          (bury-buffer)))
+      (message "%s"
+               (format (egfx-game-t
+                        "Muted audio and paused %d active game(s)"
+                        "已静音并暂停 %d 个游戏")
+                       paused))
+      paused)))
 
 (defun egfx-arcade--gamepad-back ()
   "Handle Gamepad East (B / Circle) back action inside `egfx-arcade'."

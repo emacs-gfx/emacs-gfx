@@ -74,6 +74,10 @@
 ;; Record a launch (and optional ELAPSED-SECONDS) for GAME-ID.
 ;;;###autoload (autoload 'egfx-arcade-record-launch "egfx-arcade" nil nil)
 ;;
+;; Function: egfx-arcade-record-playtime (game-id elapsed-seconds)
+;; Accumulate ELAPSED-SECONDS of playtime for GAME-ID without incrementing plays.
+;;;###autoload (autoload 'egfx-arcade-record-playtime "egfx-arcade" nil nil)
+;;
 ;; --- WebGL / HTML5 Runner ---
 ;;
 ;; Variable: egfx-arcade-webgame-server-port

@@ -13,6 +13,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'egfx)
+(require 'egfx-game)
 
 (define-error 'egfx-bevy-error "EGFX Bevy error")
 
@@ -57,7 +58,10 @@
   (unless (and (derived-mode-p 'egfx-bevy-mode)
                egfx-bevy--canvas
                (egfx-live-p egfx-bevy--canvas))
-    (user-error "Current buffer is not a live `egfx-bevy' session")))
+    (user-error "%s"
+                (egfx-game-t
+                 "Current buffer is not a live `egfx-bevy' session"
+                 "当前缓冲区不是运行中的 `egfx-bevy' 会话"))))
 
 (defun egfx-bevy--call (method &rest args)
   "Invoke METHOD with ARGS on the current buffer's `egfx-bevy' canvas."
@@ -70,43 +74,58 @@
         (_ t))
     (apply #'egfx-native-call egfx-bevy--canvas method args)))
 
-(defun egfx-bevy--hl-btn (label help fn &optional face)
-  "Build clickable header-line button LABEL running FN with tooltip HELP.
-Optional FACE overrides default styling."
-  (let ((map (make-sparse-keymap)))
-    (define-key map [header-line mouse-1]
-                (lambda (ev)
-                  (interactive "e")
-                  (let ((win (posn-window (event-start ev))))
-                    (when (window-live-p win)
-                      (with-selected-window win (funcall fn))))))
-    (propertize label 'face (or face 'default) 'mouse-face 'highlight
-                'help-echo help 'local-map map)))
-
 (defun egfx-bevy--render-header-line ()
   "Render clean Bevy 3D ECS HUD in `header-line'."
   (let ((sep (propertize "  │  " 'face 'shadow))
-        (fps-str (if egfx-bevy--paused "Paused" (format "%.0f fps" egfx-bevy--fps))))
+        (fps-str (if egfx-bevy--paused
+                     (egfx-game-t "Paused" "已暂停")
+                   (format "%.0f fps" egfx-bevy--fps))))
     (concat
      "  "
      (propertize "Bevy 0.15 ECS · 3D" 'face '(:weight bold :foreground "#a78bfa"))
      "  "
-     (propertize (format "%d entities · %s" egfx-bevy--entities fps-str)
+     (propertize (format (egfx-game-t "%d entities · %s" "%d 个实体 · %s")
+                         egfx-bevy--entities fps-str)
                  'face (if egfx-bevy--paused 'warning 'shadow))
      sep
-     (egfx-bevy--hl-btn (if egfx-bevy--paused "Resume" "Pause")
-                        "Toggle simulation pause (p)" #'egfx-bevy-pause
-                        (if egfx-bevy--paused 'warning 'default))
+     (egfx-game-shell-hl-button
+      (if egfx-bevy--paused
+          (egfx-game-t "Resume" "继续")
+        (egfx-game-t "Pause" "暂停"))
+      #'egfx-bevy-pause
+      (egfx-game-t "Toggle simulation pause (p)" "切换模拟暂停 (p)")
+      (if egfx-bevy--paused 'warning 'default))
      "  "
-     (egfx-bevy--hl-btn "+Spawn Cube" "Spawn dynamic bouncing 3D cube in Bevy World (s)"
-                        #'egfx-bevy-spawn-cube 'success)
+     (egfx-game-shell-hl-button
+      (egfx-game-t "+Spawn Cube" "+生成方块")
+      #'egfx-bevy-spawn-cube
+      (egfx-game-t "Spawn dynamic bouncing 3D cube in Bevy World (s)"
+                   "在 Bevy 世界中生成动态弹跳 3D 方块 (s)")
+      'success)
      "  "
-     (egfx-bevy--hl-btn "ECS Inspector" "Open live Bevy ECS entity inspector (i)"
-                        #'egfx-bevy-inspect 'default)
+     (egfx-game-shell-hl-button
+      (egfx-game-t "ECS Inspector" "ECS 检视器")
+      #'egfx-bevy-inspect
+      (egfx-game-t "Open live Bevy ECS entity inspector (i)"
+                   "打开实时 Bevy ECS 实体检视器 (i)")
+      'default)
      "  "
-     (egfx-bevy--hl-btn "Reset" "Reset Bevy World (r)" #'egfx-bevy-reset 'default)
+     (egfx-game-shell-hl-button
+      (egfx-game-t "Reset" "重置")
+      #'egfx-bevy-reset
+      (egfx-game-t "Reset Bevy World (r)" "重置 Bevy 世界 (r)")
+      'default)
+     (if (functionp egfx-game-hub-function)
+         (concat "  "
+                 (egfx-game-shell-hl-button
+                  (egfx-game-t "Hub" "返回")
+                  #'egfx-game-open-hub
+                  (egfx-game-t "Return to Arcade hub (b)" "返回游戏库 (b)")
+                  'shadow))
+       "")
      sep
-     (propertize "Drag orbit · Wheel zoom" 'face 'shadow))))
+     (propertize (egfx-game-t "Drag orbit · Wheel zoom" "拖拽旋转 · 滚轮缩放")
+                 'face 'shadow))))
 
 (defun egfx-bevy--cleanup-buffer ()
   "Close live Bevy 3D GPU canvas when buffer is killed."
@@ -121,6 +140,7 @@ Optional FACE overrides default styling."
   "s" #'egfx-bevy-spawn-cube
   "i" #'egfx-bevy-inspect
   "r" #'egfx-bevy-reset
+  "b" (lambda () (interactive) (egfx-game-open-hub))
   "q" #'quit-window
   "Q" #'kill-current-buffer)
 
@@ -169,10 +189,27 @@ Optional FACE overrides default styling."
                (lambda (ev)
                  (when (and (buffer-live-p buf) (eq (plist-get ev :type) 'stats))
                    (with-current-buffer buf
-                     (setq egfx-bevy--fps (float (or (plist-get ev :fps) 0.0))
-                           egfx-bevy--entities (or (plist-get ev :entities) egfx-bevy--entities)
-                           egfx-bevy--paused (and (plist-get ev :paused) t))
+                     (let ((was-paused egfx-bevy--paused))
+                       (setq egfx-bevy--fps (float (or (plist-get ev :fps) 0.0))
+                             egfx-bevy--entities (or (plist-get ev :entities) egfx-bevy--entities)
+                             egfx-bevy--paused (and (plist-get ev :paused) t))
+                       (unless (eq was-paused egfx-bevy--paused)
+                         (egfx-game-shell-set-paused buf egfx-bevy--paused)))
                      (force-mode-line-update))))))
+        (egfx-game-shell-register-session
+         :buffer buf
+         :game-id "bevy/ecs-sandbox"
+         :title "Bevy 0.15 ECS"
+         :pause-fn (lambda ()
+                     (when (and (buffer-live-p buf)
+                                (with-current-buffer buf
+                                  (and egfx-bevy--canvas (egfx-live-p egfx-bevy--canvas))))
+                       (with-current-buffer buf (egfx-bevy-pause t))))
+         :resume-fn (lambda ()
+                      (when (and (buffer-live-p buf)
+                                 (with-current-buffer buf
+                                   (and egfx-bevy--canvas (egfx-live-p egfx-bevy--canvas))))
+                        (with-current-buffer buf (egfx-bevy-pause nil)))))
         (force-mode-line-update))
       buf)))
 
@@ -183,6 +220,7 @@ Optional FACE overrides default styling."
   (let ((want (if (null state) (not egfx-bevy--paused) (and state t))))
     (egfx-bevy--call 'set-paused want)
     (setq egfx-bevy--paused want)
+    (egfx-game-shell-set-paused (current-buffer) want)
     (force-mode-line-update)
     want))
 
@@ -207,7 +245,8 @@ Optional FACE overrides default styling."
     (with-current-buffer ibuf
       (let ((inhibit-read-only t))
         (erase-buffer)
-        (insert "Live Bevy 0.15 ECS World Entities\n")
+        (insert (egfx-game-t "Live Bevy 0.15 ECS World Entities\n"
+                             "Bevy 0.15 ECS 实时世界实体\n"))
         (insert "=================================\n")
         (insert (or dump "")))
       (special-mode)

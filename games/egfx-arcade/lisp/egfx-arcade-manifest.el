@@ -21,8 +21,8 @@
 (require 'egfx-arcade-webgame)
 
 (declare-function egfx-doom-discover-wads "egfx-doom" ())
-(declare-function egfx-doom-install-freedoom "egfx-doom" (&optional force))
-(declare-function egfx-doom-play "egfx-doom" (&optional wad))
+(declare-function egfx-doom-install-freedoom "egfx-doom" (&optional force phase))
+(declare-function egfx-doom-play "egfx-doom" (&optional wad pwads))
 (declare-function egfx-retro-discover-cores "egfx-retro" ())
 (declare-function egfx-retro-install-game "egfx-retro" (game-id &optional launch))
 
@@ -75,12 +75,25 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
   "Try requiring FEAT quietly; return non-nil if available."
   (or (featurep feat) (ignore-errors (require feat nil t))))
 
+(defun egfx-arcade--bilingual-badge (prefix-en prefix-zh genre)
+  "Build bilingual `(:en ... :zh ...)' badge from PREFIX-EN, PREFIX-ZH & GENRE."
+  (let ((g-en (if (and (listp genre) (or (plist-member genre :en) (plist-member genre :zh)))
+                  (or (plist-get genre :en) (plist-get genre :zh) "")
+                (or genre "")))
+        (g-zh (if (and (listp genre) (or (plist-member genre :en) (plist-member genre :zh)))
+                  (or (plist-get genre :zh) (plist-get genre :en) "")
+                (or genre ""))))
+    (list :en (format "%s · %s" prefix-en g-en)
+          :zh (format "%s · %s" prefix-zh g-zh))))
+
 (defun egfx-arcade--controls-for-profile (profile &optional game-id)
   "Return concise live controls hint string for key PROFILE and optional GAME-ID."
   (when (memq profile (egfx-game-keys-profiles))
     (pcase profile
       ('game
-       (format "%s %s 移动   %s / %s 跳跃   %s 冲刺   %s 暂停"
+       (format (egfx-game-t
+                "%s %s Move   %s / %s Jump   %s Dash   %s Pause"
+                "%s %s 移动   %s / %s 跳跃   %s 冲刺   %s 暂停")
                (egfx-game-keys-action-label 'game 'left)
                (egfx-game-keys-action-label 'game 'right)
                (egfx-game-keys-action-label 'game 'jump)
@@ -88,7 +101,9 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
                (egfx-game-keys-action-label 'game 'dash)
                (egfx-game-keys-action-label 'game 'pause)))
       ('doom
-       (format "%s %s %s %s 移动与转向   %s 开火   %s 交互   %s 奔跑"
+       (format (egfx-game-t
+                "%s %s %s %s Move/Turn   %s Fire   %s Use   %s Run"
+                "%s %s %s %s 移动与转向   %s 开火   %s 交互   %s 奔跑")
                (egfx-game-keys-action-label 'doom 'forward)
                (egfx-game-keys-action-label 'doom 'backward)
                (egfx-game-keys-action-label 'doom 'turn-left)
@@ -99,7 +114,9 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
       ('retro
        (cond
         ((equal game-id "retro/apotris-gba")
-         (format "%s %s 移动   %s 硬降   %s 软降   %s / %s 旋转   %s / %s 暂存   %s 确认"
+         (format (egfx-game-t
+                  "%s %s Move   %s Hard Drop   %s Soft Drop   %s / %s Rotate   %s / %s Hold   %s Start"
+                  "%s %s 移动   %s 硬降   %s 软降   %s / %s 旋转   %s / %s 暂存   %s 确认")
                  (egfx-game-keys-action-label 'retro 'left)
                  (egfx-game-keys-action-label 'retro 'right)
                  (egfx-game-keys-action-label 'retro 'up)
@@ -110,7 +127,9 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
                  (egfx-game-keys-action-label 'retro 'r)
                  (egfx-game-keys-action-label 'retro 'start)))
         (t
-         (format "%s%s%s%s 移动   %s 跳跃   %s 冲刺   %s 开始"
+         (format (egfx-game-t
+                  "%s%s%s%s Move   %s Jump   %s Dash   %s Start"
+                  "%s%s%s%s 移动   %s 跳跃   %s 冲刺   %s 开始")
                  (egfx-game-keys-action-label 'retro 'up)
                  (egfx-game-keys-action-label 'retro 'down)
                  (egfx-game-keys-action-label 'retro 'left)
@@ -128,17 +147,19 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
                 :title "Starlight Meadow"
                 :engine 'game
                 :offline t
-                :genre "平台跳跃"
+                :genre '(:en "Platformer" :zh "平台跳跃")
                 :accent "#34d399" :accent2 "#065f46"
-                :badge "本地 · 平台跳跃"
+                :badge '(:en "Local · Platformer" :zh "本地 · 平台跳跃")
                 :cover (egfx-arcade--cover-path "starlight-meadow")
                 :installed t
                 :key-profile 'game
-                :summary "三座主题世界的横版像素跳跃，收集金币宝石、借弹簧跨越地形抵达终点"
-                :goal "三座主题世界的横版像素跳跃，收集金币宝石、借弹簧跨越地形抵达终点。"
+                :summary '(:en "3-world pixel platformer: collect coins & gems, bounce off springs, and reach each goal flag"
+                           :zh "三座主题世界的横版像素跳跃，收集金币宝石、借弹簧跨越地形抵达终点")
+                :goal '(:en "Leap across three handcrafted pixel worlds, gather coins and gems, use springs, and reach the exit flag."
+                        :zh "三座主题世界的横版像素跳跃，收集金币宝石、借弹簧跨越地形抵达终点。")
                 :launch-fn (lambda () (egfx-game-starlight-play t)))
           out)
-    ;; Freedoom: Phase 1 — Optional L2 C 3D FPS backend
+    ;; Freedoom: Phase 1 (& Phase 2) — Optional L2 C 3D FPS backend
     (when (or (egfx-arcade--safe-require 'egfx-doom)
               (fboundp 'egfx-doom-play))
       (let* ((wads (and (fboundp 'egfx-doom-discover-wads) (egfx-doom-discover-wads)))
@@ -147,14 +168,16 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
                     :title "Freedoom: Phase 1"
                     :engine 'doom
                     :offline t
-                    :genre "第一人称射击"
+                    :genre '(:en "First-Person Shooter" :zh "第一人称射击")
                     :accent "#f97316" :accent2 "#7c2d12"
-                    :badge "本地 · 第一人称射击"
+                    :badge '(:en "Local · 3D FPS" :zh "本地 · 第一人称射击")
                     :cover (egfx-arcade--cover-path "freedoom")
                     :installed inst
                     :key-profile 'doom
-                    :summary "经典 36 关第一人称射击战役，原生 3D 渲染与 DMX 音效，支持鼠标转向"
-                    :goal "探索基地迷宫，方向键或锁定鼠标转向，收集武器与钥匙卡找到每关出口。"
+                    :summary '(:en "Classic 36-level 3D FPS campaign with OPL/FM music, DMX SFX, Pointer Lock mouse look & PWADs"
+                               :zh "经典 36 关第一人称射击战役，原生 3D 渲染、OPL/FM 音乐与 DMX 音效，支持鼠标转向与 PWAD")
+                    :goal '(:en "Explore base labyrinths with arrows or locked mouse turning, collect weapons and keycards, and reach each exit."
+                            :zh "探索基地迷宫，方向键或锁定鼠标转向，收集武器与钥匙卡找到每关出口。")
                     :install-fn (lambda () (require 'egfx-doom) (egfx-doom-install-freedoom))
                     :launch-fn (lambda ()
                                  (require 'egfx-doom)
@@ -196,14 +219,16 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
                                  (_ gid)))
                    (accent (if (equal gid "apotris-gba") "#a78bfa" "#fb7185"))
                    (accent2 (if (equal gid "apotris-gba") "#3b0764" "#881337"))
-                   (genre (if (equal gid "apotris-gba") "现代方块" "像素攀岩")))
+                   (genre (if (equal gid "apotris-gba")
+                              '(:en "Modern Block Stacker" :zh "现代方块")
+                            '(:en "Pixel Climber" :zh "像素攀岩"))))
               (push (list :id (concat "retro/" gid)
                           :title (plist-get g :title)
                           :engine 'retro
                           :offline t
                           :genre genre
                           :accent accent :accent2 accent2
-                          :badge (format "本地 · %s" genre)
+                          :badge (egfx-arcade--bilingual-badge "Local" "本地" genre)
                           :cover (egfx-arcade--cover-path cover-slug)
                           :installed (and has-core has-rom t)
                           :key-profile 'retro
@@ -225,29 +250,41 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
              (eng (plist-get g :engine))
              (is-local (and (plist-get g :dir) t))
              (pal (pcase eng
-                    ('webgl     '("#38bdf8" "#0c4a6e" "网页"))
-                    ('local-web '("#4ade80" "#14532d" "本地"))
-                    (_          '("#60a5fa" "#1e3a8a" "网页"))))
-             (genre (or (plist-get g :genre) "网页游戏"))
+                    ('webgl     '("#38bdf8" "#0c4a6e" "Web"   "网页"))
+                    ('local-web '("#4ade80" "#14532d" "Local" "本地"))
+                    (_          '("#60a5fa" "#1e3a8a" "Web"   "网页"))))
+             (genre (or (plist-get g :genre) '(:en "Web Game" :zh "网页游戏")))
              (controls (plist-get g :controls))
-             (ctrl-hint (when (listp controls)
-                          (mapconcat (lambda (pair)
-                                       (format "%s %s" (car pair) (cdr pair)))
-                                     (cl-subseq controls 0 (min 4 (length controls)))
-                                     "   "))))
+             (ctrl-note
+              (when (and (listp controls) controls)
+                (let ((sub (cl-subseq controls 0 (min 4 (length controls)))))
+                  (list :en (mapconcat
+                             (lambda (pair)
+                               (let ((k (car pair)) (d (cdr pair)))
+                                 (format "%s %s"
+                                         (if (and (listp k) (plist-member k :en)) (plist-get k :en) k)
+                                         (if (and (listp d) (plist-member d :en)) (plist-get d :en) d))))
+                             sub "   ")
+                        :zh (mapconcat
+                             (lambda (pair)
+                               (let ((k (car pair)) (d (cdr pair)))
+                                 (format "%s %s"
+                                         (if (and (listp k) (plist-member k :zh)) (plist-get k :zh) k)
+                                         (if (and (listp d) (plist-member d :zh)) (plist-get d :zh) d))))
+                             sub "   "))))))
         (push (list :id (concat "web/" gid)
                     :title (plist-get g :title)
                     :engine 'webgame
                     :offline is-local
                     :genre genre
                     :accent (nth 0 pal) :accent2 (nth 1 pal)
-                    :badge (format "%s · %s" (nth 2 pal) genre)
+                    :badge (egfx-arcade--bilingual-badge (nth 2 pal) (nth 3 pal) genre)
                     :cover (egfx-arcade--cover-path gid)
                     :installed t
                     :summary (plist-get g :summary)
                     :goal (plist-get g :goal)
                     :controls controls
-                    :controls-note ctrl-hint
+                    :controls-note ctrl-note
                     :launch-fn (let ((id gid))
                                  (lambda () (egfx-arcade-webgame-play id))))
               out)))

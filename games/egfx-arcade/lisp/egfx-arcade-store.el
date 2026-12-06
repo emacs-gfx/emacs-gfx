@@ -10,6 +10,7 @@
 
 (require 'cl-lib)
 (require 'json)
+(require 'egfx-game)
 
 (defcustom egfx-arcade-data-file
   (expand-file-name "egfx-arcade/library.json" user-emacs-directory)
@@ -85,6 +86,29 @@ Contains `:favorite', `:plays', `:last-played', and `:seconds'."
             ("seconds" . ,secs)))
     (egfx-arcade--store-write)
     (egfx-arcade-game-stats game-id)))
+
+(defun egfx-arcade-record-playtime (game-id elapsed-seconds)
+  "Accumulate ELAPSED-SECONDS of playtime for GAME-ID without incrementing plays."
+  (when (and (stringp game-id)
+             (not (string-empty-p game-id))
+             (numberp elapsed-seconds)
+             (> elapsed-seconds 0))
+    (let* ((delta (round elapsed-seconds)))
+      (when (> delta 0)
+        (let* ((al (egfx-arcade--store-entry game-id))
+               (plays (or (cdr (assoc "plays" al)) 0))
+               (secs (+ (or (cdr (assoc "seconds" al)) 0) delta))
+               (last-played (max (or (cdr (assoc "last_played" al)) 0)
+                                 (floor (float-time)))))
+          (setf (cdr (assoc game-id egfx-arcade--store-cache))
+                `(("favorite" . ,(if (eq (cdr (assoc "favorite" al)) t) t :json-false))
+                  ("plays" . ,plays)
+                  ("last_played" . ,last-played)
+                  ("seconds" . ,secs)))
+          (egfx-arcade--store-write)))))
+  (egfx-arcade-game-stats game-id))
+
+(add-hook 'egfx-game-playtime-hook #'egfx-arcade-record-playtime)
 
 (provide 'egfx-arcade-store)
 ;;; egfx-arcade-store.el ends here

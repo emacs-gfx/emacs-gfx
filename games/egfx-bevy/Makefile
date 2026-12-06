@@ -2,7 +2,8 @@
 .NOTPARALLEL:
 EMACS ?= emacs
 EGFX_DIR ?= $(if $(wildcard ../../packages/egfx/egfx.el),../../packages/egfx,../egfx)
-LOAD_PATH = -L . -L lisp -L tests -L $(EGFX_DIR)
+EGFX_GAME_DIR ?= $(if $(wildcard ../egfx-game/egfx-game.el),../egfx-game,../../games/egfx-game)
+LOAD_PATH = -L . -L lisp -L tests -L $(EGFX_DIR) -L $(EGFX_GAME_DIR)
 SOURCES = lisp/egfx-bevy-app.el egfx-bevy.el
 
 .PHONY: native compile load check clean acceptance api-check test
