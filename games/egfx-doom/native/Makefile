@@ -130,7 +130,7 @@ DG_NAMES := dummy am_map doomdef doomstat dstrings d_event d_items d_iwad d_loop
             i_input i_video doomgeneric
 
 DG_OBJS  := $(patsubst %,$(OBJ_DIR)/dg_%.o,$(DG_NAMES))
-OUR_OBJS := $(OBJ_DIR)/egfx_audio.o $(OBJ_DIR)/egfx_doom_sound.o $(OBJ_DIR)/egfx_doom_module.o
+OUR_OBJS := $(OBJ_DIR)/egfx_audio.o $(OBJ_DIR)/egfx_doom_music.o $(OBJ_DIR)/egfx_doom_sound.o $(OBJ_DIR)/egfx_doom_module.o
 
 .PHONY: all clean
 
@@ -145,7 +145,10 @@ $(OBJ_DIR)/dg_%.o: $(DG_DIR)/%.c | $(OBJ_DIR)
 $(OBJ_DIR)/egfx_audio.o: $(EGFX_AUDIO_SRC) $(EGFX_AUDIO_INC)/egfx_audio.h | $(OBJ_DIR)
 	$(CC) $(OUR_CFLAGS) -c $< -o $@
 
-$(OBJ_DIR)/egfx_doom_sound.o: egfx_doom_sound.c $(EGFX_AUDIO_INC)/egfx_audio.h | $(OBJ_DIR)
+$(OBJ_DIR)/egfx_doom_music.o: egfx_doom_music.c egfx_doom_music.h | $(OBJ_DIR)
+	$(CC) $(OUR_CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/egfx_doom_sound.o: egfx_doom_sound.c egfx_doom_music.h $(EGFX_AUDIO_INC)/egfx_audio.h | $(OBJ_DIR)
 	$(CC) $(OUR_CFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/egfx_doom_module.o: egfx_doom_module.c $(wildcard $(EGFX_INCLUDE)/egfx_abi.h) | $(OBJ_DIR)

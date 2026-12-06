@@ -1,8 +1,9 @@
-/* egfx_doom_sound.c --- Zero-SDL DOOM DMX SFX mixer over shared egfx-audio  -*- c-file-style: "linux" -*-
+/* egfx_doom_sound.c --- Zero-SDL DOOM DMX SFX & MUS/FM music mixer over egfx-audio  -*- c-file-style: "linux" -*-
 
    Implements doomgeneric's `DG_sound_module` and `DG_music_module` by decoding
-   vanilla DOOM WAD DMX format-3 digital SFX lumps and mixing up to 16 stereo
-   panned channels directly into `packages/egfx-audio`'s `egfx_audio_stream_t`.
+   vanilla DOOM WAD DMX format-3 digital SFX lumps alongside our pure-C11
+   `MUS\x1a` 2-operator FM + percussion synthesizer (`egfx_doom_music.c`), and
+   mixing them directly into `packages/egfx-audio`'s `egfx_audio_stream_t`.
 
    Copyright (C) 2026  ETAF contributors
    SPDX-License-Identifier: GPL-3.0-or-later */
@@ -12,7 +13,10 @@
 #include "doomgeneric/w_wad.h"
 #include "doomgeneric/z_zone.h"
 #include "egfx_audio.h"
+#include "egfx_doom_music.h"
 
+#include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,13 +40,27 @@ typedef struct {
 static doom_sfx_chan_t g_chans[DOOM_MAX_CHANNELS];
 static boolean g_use_sfx_prefix = true;
 static egfx_audio_stream_t *g_audio_stream = NULL;
-static bool g_audio_muted = false;
+static atomic_int g_audio_muted = 0;
 static float g_audio_volume = 0.8f;
+
+static void
+doom_audio_ensure_stream (void)
+{
+	if (!g_audio_stream) {
+		g_audio_stream = egfx_audio_stream_create(DOOM_AUDIO_RATE);
+		if (g_audio_stream) {
+			egfx_audio_stream_set_mute(
+				g_audio_stream,
+				atomic_load_explicit(&g_audio_muted, memory_order_acquire) != 0);
+			egfx_audio_stream_set_volume(g_audio_stream, g_audio_volume);
+		}
+	}
+}
 
 void
 egfx_doom_audio_set_mute (bool muted)
 {
-	g_audio_muted = muted;
+	atomic_store_explicit(&g_audio_muted, muted ? 1 : 0, memory_order_release);
 	if (g_audio_stream)
 		egfx_audio_stream_set_mute(g_audio_stream, muted);
 }
@@ -68,57 +86,74 @@ void
 egfx_doom_audio_shutdown (void)
 {
 	memset(g_chans, 0, sizeof g_chans);
+	egfx_doom_music_shutdown();
 	if (g_audio_stream) {
 		egfx_audio_stream_destroy(g_audio_stream);
 		g_audio_stream = NULL;
 	}
 }
 
-/* Mix one Doom tic (~1/35s) of active DMX SFX channels into egfx-audio. */
+/* Mix one Doom tic (~1/35s) of active DMX SFX + MUS/FM music into egfx-audio. */
 void
 egfx_doom_audio_mix_tic (void)
 {
 	if (!g_audio_stream)
 		return;
-	int16_t out[DOOM_MIX_CHUNK * 2u];
-	bool any = false;
+	float mix_l[DOOM_MIX_CHUNK];
+	float mix_r[DOOM_MIX_CHUNK];
+	bool sfx_any = false;
 	for (int c = 0; c < DOOM_MAX_CHANNELS; c++) {
 		if (g_chans[c].active) {
-			any = true;
+			sfx_any = true;
 			break;
 		}
 	}
-	if (!any)
+
+	memset(mix_l, 0, sizeof mix_l);
+	memset(mix_r, 0, sizeof mix_r);
+
+	if (sfx_any) {
+		for (uint32_t i = 0; i < DOOM_MIX_CHUNK; i++) {
+			float fl = 0.0f;
+			float fr = 0.0f;
+			for (int c = 0; c < DOOM_MAX_CHANNELS; c++) {
+				doom_sfx_chan_t *ch = &g_chans[c];
+				if (!ch->active)
+					continue;
+				uint32_t idx = (uint32_t) ch->pos;
+				if (idx >= ch->sample_count) {
+					ch->active = false;
+					continue;
+				}
+				float s0 = ((float) ch->samples[idx] - 128.0f) / 128.0f;
+				float s1 = (idx + 1u < ch->sample_count)
+					? (((float) ch->samples[idx + 1u] - 128.0f) / 128.0f)
+					: s0;
+				float frac = (float) (ch->pos - (double) idx);
+				float sample = s0 + (s1 - s0) * frac;
+				fl += sample * ch->gain_l;
+				fr += sample * ch->gain_r;
+				ch->pos += ch->step;
+			}
+			mix_l[i] = fl;
+			mix_r[i] = fr;
+		}
+	}
+
+	bool audible = (atomic_load_explicit(&g_audio_muted, memory_order_acquire) == 0)
+		&& !egfx_audio_get_global_mute();
+	bool mus_any = egfx_doom_music_mix(mix_l, mix_r, DOOM_MIX_CHUNK, audible);
+
+	if (!sfx_any && !mus_any)
 		return; /* egfx_audio_stream_t emits clean silence when its ring is empty */
 
+	int16_t out[DOOM_MIX_CHUNK * 2u];
 	for (uint32_t i = 0; i < DOOM_MIX_CHUNK; i++) {
-		float fl = 0.0f;
-		float fr = 0.0f;
-		for (int c = 0; c < DOOM_MAX_CHANNELS; c++) {
-			doom_sfx_chan_t *ch = &g_chans[c];
-			if (!ch->active)
-				continue;
-			uint32_t idx = (uint32_t) ch->pos;
-			if (idx >= ch->sample_count) {
-				ch->active = false;
-				continue;
-			}
-			float s0 = ((float) ch->samples[idx] - 128.0f) / 128.0f;
-			float s1 = (idx + 1u < ch->sample_count)
-				? (((float) ch->samples[idx + 1u] - 128.0f) / 128.0f)
-				: s0;
-			float frac = (float) (ch->pos - (double) idx);
-			float sample = s0 + (s1 - s0) * frac;
-			fl += sample * ch->gain_l;
-			fr += sample * ch->gain_r;
-			ch->pos += ch->step;
-		}
-		if (fl > 1.0f) fl = 1.0f;
-		if (fl < -1.0f) fl = -1.0f;
-		if (fr > 1.0f) fr = 1.0f;
-		if (fr < -1.0f) fr = -1.0f;
-		out[i * 2u + 0u] = (int16_t) (fl * 28000.0f);
-		out[i * 2u + 1u] = (int16_t) (fr * 28000.0f);
+		/* Smooth analog-style soft clipping to int16 PCM */
+		float sl = tanhf(mix_l[i]);
+		float sr = tanhf(mix_r[i]);
+		out[i * 2u + 0u] = (int16_t) (sl * 30000.0f);
+		out[i * 2u + 1u] = (int16_t) (sr * 30000.0f);
 	}
 	egfx_audio_stream_push(g_audio_stream, out, DOOM_MIX_CHUNK);
 }
@@ -144,13 +179,7 @@ dg_snd_init (boolean use_sfx_prefix)
 {
 	g_use_sfx_prefix = use_sfx_prefix;
 	memset(g_chans, 0, sizeof g_chans);
-	if (!g_audio_stream) {
-		g_audio_stream = egfx_audio_stream_create(DOOM_AUDIO_RATE);
-		if (g_audio_stream) {
-			egfx_audio_stream_set_mute(g_audio_stream, g_audio_muted);
-			egfx_audio_stream_set_volume(g_audio_stream, g_audio_volume);
-		}
-	}
+	doom_audio_ensure_stream();
 	return true;
 }
 
@@ -273,18 +302,73 @@ sound_module_t DG_sound_module = {
 	.CacheSounds       = dg_snd_cache,
 };
 
-/* Stub music module (zero-dependency; SFX plays crisply via DG_sound_module) */
-static boolean dg_mus_init (void) { return true; }
-static void dg_mus_shutdown (void) {}
-static void dg_mus_set_vol (int vol) { (void) vol; }
-static void dg_mus_pause (void) {}
-static void dg_mus_resume (void) {}
-static void *dg_mus_reg (void *data, int len) { (void) data; (void) len; return NULL; }
-static void dg_mus_unreg (void *h) { (void) h; }
-static void dg_mus_play (void *h, boolean loop) { (void) h; (void) loop; }
-static void dg_mus_stop (void) {}
-static boolean dg_mus_playing (void) { return false; }
-static void dg_mus_poll (void) {}
+/* Pure-C11 DOOM MUS sequencer + 2-op FM & percussion synthesizer */
+static boolean
+dg_mus_init (void)
+{
+	doom_audio_ensure_stream();
+	return egfx_doom_music_init(DOOM_AUDIO_RATE) ? true : false;
+}
+
+static void
+dg_mus_shutdown (void)
+{
+	egfx_doom_music_shutdown();
+}
+
+static void
+dg_mus_set_vol (int vol)
+{
+	egfx_doom_music_set_volume(vol);
+}
+
+static void
+dg_mus_pause (void)
+{
+	egfx_doom_music_pause();
+}
+
+static void
+dg_mus_resume (void)
+{
+	egfx_doom_music_resume();
+}
+
+static void *
+dg_mus_reg (void *data, int len)
+{
+	return egfx_doom_music_register_song(data, len);
+}
+
+static void
+dg_mus_unreg (void *h)
+{
+	egfx_doom_music_unregister_song(h);
+}
+
+static void
+dg_mus_play (void *h, boolean loop)
+{
+	egfx_doom_music_play_song(h, loop != 0);
+}
+
+static void
+dg_mus_stop (void)
+{
+	egfx_doom_music_stop_song();
+}
+
+static boolean
+dg_mus_playing (void)
+{
+	return egfx_doom_music_is_playing() ? true : false;
+}
+
+static void
+dg_mus_poll (void)
+{
+	egfx_doom_music_poll();
+}
 
 static snddevice_t g_doom_music_devices[] = {
 	SNDDEVICE_SB,

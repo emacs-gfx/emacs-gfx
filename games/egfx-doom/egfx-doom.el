@@ -16,8 +16,9 @@
 ;; inside GNU Emacs 29.1+.  Wraps open-source `doomgeneric' behind `egfx''s
 ;; C ABI v3 with Metal / Direct3D 11 / Vulkan pixel presentation, OS Pointer
 ;; Lock relative mouse turning, modern WASD + classic Arrow physical key
-;; controls, native Gamepad support, real WAD DMX digital SFX via shared
-;; `egfx-audio', and 1-click free open-source Freedoom Phase 1 installation.
+;; controls, native Gamepad support, real WAD DMX digital SFX plus pure-C11
+;; MUS/FM background music via shared `egfx-audio', PWAD (`-file') mods, and
+;; 1-click free open-source Freedoom Phase 1 & 2 installation.
 ;;
 ;; Public API
 ;;
@@ -62,7 +63,7 @@
 ;; Return a sorted list of `.wad' files found in `egfx-doom-wads-directory'.
 ;;;###autoload (autoload 'egfx-doom-discover-wads "egfx-doom" nil nil)
 ;;
-;; Function: egfx-doom-install-freedoom (&optional force)
+;; Function: egfx-doom-install-freedoom (&optional force phase)
 ;; Download and install free open-source Freedoom IWADs (Phase 1 & 2).
 ;;;###autoload (autoload 'egfx-doom-install-freedoom "egfx-doom" nil t)
 ;;
@@ -70,9 +71,13 @@
 ;; Major mode hosting native 3D DOOM / Freedoom over `egfx'.
 ;;;###autoload (autoload 'egfx-doom-mode "egfx-doom" nil t)
 ;;
-;; Function: egfx-doom-play (&optional wad)
-;; Launch 3D DOOM / Freedoom inside an Emacs buffer.
+;; Function: egfx-doom-play (&optional wad pwads)
+;; Launch 3D DOOM / Freedoom inside an Emacs buffer with optional PWADS.
 ;;;###autoload (autoload 'egfx-doom-play "egfx-doom" nil t)
+;;
+;; Function: egfx-doom-play-pwad (pwad &optional iwad)
+;; Launch 3D DOOM / Freedoom loading custom PWAD file(s) over optional IWAD.
+;;;###autoload (autoload 'egfx-doom-play-pwad "egfx-doom" nil t)
 ;;
 ;; Function: egfx-doom-pause (&optional state)
 ;; Toggle pause in the active `egfx-doom' buffer, or set explicit STATE.

@@ -68,6 +68,7 @@ int plugin_is_GPL_compatible;
 
 #define EGFX_DOOM_NATIVE_VERSION 1
 #define DOOM_KEYQ_CAP 256
+#define DOOM_MAX_PWADS 8
 
 /* Implemented in egfx_doom_sound.c */
 extern void egfx_doom_audio_set_mute(bool muted);
@@ -103,6 +104,8 @@ typedef struct {
 
 	char wad_path[1024];
 	char save_dir[1024];
+	char pwad_paths[DOOM_MAX_PWADS][1024];
+	int  pwad_count;
 	char title[256];
 	char fatal_msg[512];
 
@@ -163,6 +166,73 @@ doom_ensure_mutexes (void)
 		g_doom.mouse_sens = 3.5;
 		snprintf(g_doom.title, sizeof g_doom.title, "DOOM");
 		g_doom.inited = true;
+	}
+}
+
+static void
+doom_add_pwad_locked (const char *start, size_t len)
+{
+	while (len > 0u && (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n')) {
+		start++;
+		len--;
+	}
+	while (len > 0u && (start[len - 1u] == ' ' || start[len - 1u] == '\t'
+	                    || start[len - 1u] == '\r' || start[len - 1u] == '\n'))
+		len--;
+	if (len == 0u || g_doom.pwad_count >= DOOM_MAX_PWADS)
+		return;
+	size_t cap = sizeof g_doom.pwad_paths[0];
+	if (len >= cap)
+		len = cap - 1u;
+	memcpy(g_doom.pwad_paths[g_doom.pwad_count], start, len);
+	g_doom.pwad_paths[g_doom.pwad_count][len] = '\0';
+	g_doom.pwad_count++;
+}
+
+static bool
+doom_seg_has_kv_key (const char *s, size_t len)
+{
+	for (size_t i = 0; i < len; i++) {
+		if (s[i] == '/' || s[i] == '\\')
+			return false;
+		if (s[i] == '=')
+			return i > 0u;
+	}
+	return false;
+}
+
+static void
+doom_parse_pwad_spec_locked (const char *spec, bool allow_bare)
+{
+	g_doom.pwad_count = 0;
+	if (!spec || !spec[0])
+		return;
+	bool in_pwads = allow_bare;
+	const char *p = spec;
+	while (*p) {
+		const char *seg = p;
+		while (*p && *p != ';' && *p != '\n')
+			p++;
+		size_t len = (size_t) (p - seg);
+		if (*p)
+			p++;
+		while (len > 0u && (*seg == ' ' || *seg == '\t' || *seg == '\r')) {
+			seg++;
+			len--;
+		}
+		if (len == 0u)
+			continue;
+		if (len > 6u && strncmp(seg, "pwads=", 6) == 0) {
+			in_pwads = true;
+			doom_add_pwad_locked(seg + 6, len - 6u);
+		} else if (len > 5u && strncmp(seg, "pwad=", 5) == 0) {
+			in_pwads = false;
+			doom_add_pwad_locked(seg + 5, len - 5u);
+		} else if (doom_seg_has_kv_key(seg, len)) {
+			in_pwads = false;
+		} else if (in_pwads) {
+			doom_add_pwad_locked(seg, len);
+		}
 	}
 }
 
@@ -514,16 +584,23 @@ static void *doom_worker_main (void *raw)
 			char wad_copy[1024];
 			char cfg_path[1100];
 			char save_copy[1024];
+			char pwad_copy[DOOM_MAX_PWADS][1024];
+			int pwad_count = 0;
 			doom_mutex_lock(&g_doom.mu);
 			snprintf(wad_copy, sizeof wad_copy, "%s", g_doom.wad_path);
 			snprintf(save_copy, sizeof save_copy, "%s", g_doom.save_dir);
+			pwad_count = g_doom.pwad_count;
+			if (pwad_count > DOOM_MAX_PWADS)
+				pwad_count = DOOM_MAX_PWADS;
+			for (int i = 0; i < pwad_count; i++)
+				snprintf(pwad_copy[i], sizeof pwad_copy[i], "%s", g_doom.pwad_paths[i]);
 			g_doom.start_sec = g_doom.host ? g_doom.host->now_sec() : 0.0;
 			doom_mutex_unlock(&g_doom.mu);
 
 			snprintf(cfg_path, sizeof cfg_path, "%s/doom.cfg",
 			         save_copy[0] ? save_copy : ".");
 
-			char *argv_buf[10];
+			char *argv_buf[16 + DOOM_MAX_PWADS];
 			volatile int argc_buf = 0;
 			argv_buf[argc_buf++] = "egfx-doom";
 			argv_buf[argc_buf++] = "-iwad";
@@ -534,6 +611,11 @@ static void *doom_worker_main (void *raw)
 				argv_buf[argc_buf++] = cfg_path;
 				argv_buf[argc_buf++] = "-savedir";
 				argv_buf[argc_buf++] = save_copy;
+			}
+			if (pwad_count > 0) {
+				argv_buf[argc_buf++] = "-file";
+				for (int i = 0; i < pwad_count; i++)
+					argv_buf[argc_buf++] = pwad_copy[i];
 			}
 			argv_buf[argc_buf] = NULL;
 
@@ -615,7 +697,7 @@ static void *
 doom_create (egfx_surface_t *surf, const egfx_host_api_t *host,
              const egfx_gpu_desc_t *gpu, const char *init_args)
 {
-	(void) gpu; (void) init_args;
+	(void) gpu;
 	if (!surf || !host)
 		return NULL;
 	doom_ensure_mutexes();
@@ -632,6 +714,8 @@ doom_create (egfx_surface_t *surf, const egfx_host_api_t *host,
 	}
 	g_doom.surf = surf;
 	g_doom.host = host;
+	if (!atomic_load_explicit(&g_doom.engine_booted, memory_order_acquire))
+		doom_parse_pwad_spec_locked(init_args, false);
 	h->active_owner = true;
 	if (!g_doom.thread_started) {
 		atomic_store_explicit(&g_doom.stop_thread, 0, memory_order_release);
@@ -805,6 +889,7 @@ doom_call (void *user, const char *method,
 	if (strcmp(method, "load") == 0) {
 		const char *wad = doom_arg_str(args, nargs, 0);
 		const char *savedir = doom_arg_str(args, nargs, 1);
+		const char *pwads = doom_arg_str(args, nargs, 2);
 		if (!wad || !wad[0]) {
 			snprintf(err_buf, err_cap, "Missing WAD file path");
 			return false;
@@ -837,6 +922,8 @@ doom_call (void *user, const char *method,
 			snprintf(g_doom.save_dir, sizeof g_doom.save_dir, "%s", savedir);
 		else
 			g_doom.save_dir[0] = '\0';
+		if (pwads && pwads[0])
+			doom_parse_pwad_spec_locked(pwads, true);
 		g_doom.fatal_msg[0] = '\0';
 		doom_mutex_unlock(&g_doom.mu);
 

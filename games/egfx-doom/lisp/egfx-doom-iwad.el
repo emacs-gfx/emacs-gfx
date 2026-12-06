@@ -4,14 +4,15 @@
 
 ;;; Commentary:
 ;; Locates DOOM / Freedoom IWAD files on disk and provides 1-click installation
-;; of the official free open-source Freedoom Phase 1 IWAD (`freedoom1.wad',
-;; BSD-3-Clause) with zero proprietary assets.
+;; of the official free open-source Freedoom Phase 1 & Phase 2 IWADs
+;; (`freedoom1.wad' & `freedoom2.wad', BSD-3-Clause) with zero proprietary assets.
 
 ;;; Code:
 
 (require 'cl-lib)
 (require 'subr-x)
 (require 'url)
+(require 'egfx-game)
 (require 'egfx-doom-backend)
 
 (defgroup egfx-doom nil
@@ -38,7 +39,8 @@
   :group 'egfx-doom)
 
 (defun egfx-doom-discover-wads ()
-  "Return a sorted list of `.wad' files found in `egfx-doom-wads-directory'."
+  "Return a sorted list of `.wad' files found in `egfx-doom-wads-directory'.
+Includes `freedoom1.wad', `freedoom2.wad', and any custom IWADs."
   (let ((dir (and (stringp egfx-doom-wads-directory)
                   (expand-file-name egfx-doom-wads-directory))))
     (if (and dir (file-directory-p dir))
@@ -94,35 +96,62 @@
               (let ((out (expand-file-name (downcase (file-name-nondirectory w)) dest-dir)))
                 (copy-file w out t)
                 (push out installed)))
-            (nreverse installed)))
+            (sort (nreverse installed) #'string<)))
       (ignore-errors (delete-directory stage t)))))
 
-(defun egfx-doom-install-freedoom (&optional force)
+(defun egfx-doom--nonempty-file-p (path)
+  "Return non-nil when PATH exists and has non-zero byte size."
+  (and (stringp path)
+       (file-exists-p path)
+       (> (or (file-attribute-size (file-attributes path)) 0) 0)))
+
+(defun egfx-doom-install-freedoom (&optional force phase)
   "Download and install free open-source Freedoom IWADs (Phase 1 & 2).
-When FORCE is non-nil (or with prefix arg), re-download even if present.
-Returns path to `freedoom1.wad'."
+Extracts both `freedoom1.wad' and `freedoom2.wad' from the official release
+archive into `egfx-doom-wads-directory'.  When FORCE is non-nil (or with
+prefix arg), re-download even if present.  Optional PHASE selects which WAD
+path to return: `2' returns `freedoom2.wad'; default (`nil' or `1') returns
+`freedoom1.wad'."
   (interactive "P")
   (let* ((dest-dir (expand-file-name egfx-doom-wads-directory))
-         (p1 (expand-file-name "freedoom1.wad" dest-dir)))
-    (if (and (not force)
-             (file-exists-p p1)
-             (> (file-attribute-size (file-attributes p1)) 0))
+         (p1 (expand-file-name "freedoom1.wad" dest-dir))
+         (p2 (expand-file-name "freedoom2.wad" dest-dir))
+         (want-p2 (equal phase 2))
+         (target (if want-p2 p2 p1))
+         (ready (if phase
+                    (egfx-doom--nonempty-file-p target)
+                  (and (egfx-doom--nonempty-file-p p1)
+                       (egfx-doom--nonempty-file-p p2)))))
+    (if (and (not force) ready)
         (progn
-          (message "egfx-doom: Freedoom already installed at %s" p1)
-          p1)
+          (message "%s"
+                   (format (egfx-game-t
+                            "egfx-doom: Freedoom already installed at %s"
+                            "egfx-doom: Freedoom 已安装于 %s")
+                           target))
+          target)
       (let ((zip (make-temp-file "egfx-freedoom-" nil ".zip")))
         (unwind-protect
             (progn
-              (message "egfx-doom: downloading Freedoom open-source IWAD...")
+              (message "%s"
+                       (egfx-game-t
+                        "egfx-doom: downloading Freedoom Phase 1 & 2 open-source IWADs..."
+                        "egfx-doom: 正在下载 Freedoom 第一、二部开源 IWAD..."))
               (egfx-doom--download-file egfx-doom-freedoom-url zip)
               (let ((wads (egfx-doom--extract-wads-from-zip zip dest-dir)))
-                (unless (file-exists-p p1)
-                  (setq p1 (car wads)))
-                (unless (and p1 (file-exists-p p1))
+                (unless (file-exists-p target)
+                  (setq target (or (and (file-exists-p p1) p1)
+                                   (and (file-exists-p p2) p2)
+                                   (car wads))))
+                (unless (and target (file-exists-p target))
                   (signal 'egfx-doom-error
                           '("Freedoom archive did not contain any .wad files")))
-                (message "egfx-doom: installed %d WAD(s) into %s" (length wads) dest-dir)
-                p1))
+                (message "%s"
+                         (format (egfx-game-t
+                                  "egfx-doom: installed %d WAD(s) into %s"
+                                  "egfx-doom: 已安装 %d 个 WAD 到 %s")
+                                 (length wads) dest-dir))
+                target))
           (when (file-exists-p zip)
             (ignore-errors (delete-file zip))))))))
 

@@ -75,10 +75,27 @@
                             (t v)))))))
     plist))
 
-(defun egfx-doom--mount-canvas (window fit filter pointer-lock on-event)
+(defun egfx-doom--encode-pwad-args (pwads)
+  "Encode PWADS (string or list of strings) into native `init_args' format.
+Returns nil when PWADS is empty, \"pwad=<path>\" for a single PWAD, or
+\"pwads=<p1>;<p2>\" for multiple PWADs."
+  (let* ((raw (cond
+               ((null pwads) nil)
+               ((stringp pwads) (list pwads))
+               ((listp pwads) pwads)
+               (t nil)))
+         (clean (cl-loop for p in raw
+                         when (and (stringp p) (not (string-empty-p (string-trim p))))
+                         collect (expand-file-name (string-trim p)))))
+    (cond
+     ((null clean) nil)
+     ((= (length clean) 1) (concat "pwad=" (car clean)))
+     (t (concat "pwads=" (mapconcat #'identity clean ";"))))))
+
+(defun egfx-doom--mount-canvas (window fit filter pointer-lock on-event &optional native-args)
   "Mount an `egfx-doom' canvas into WINDOW.
-Uses aspect policy FIT, pixel sampling FILTER, POINTER-LOCK flag, and
-event callback ON-EVENT."
+Uses aspect policy FIT, pixel sampling FILTER, POINTER-LOCK flag, event
+callback ON-EVENT, and optional provider NATIVE-ARGS (e.g. PWAD specs)."
   (let* ((use-mock (eq egfx-default-backend 'mock))
          (backend (if use-mock 'mock 'native-gpu)))
     (unless use-mock
@@ -99,6 +116,7 @@ event callback ON-EVENT."
                :fit fit
                :pixel-filter filter
                :native-renderer 'egfx-doom
+               :native-args native-args
                :multi-window 'active-only
                :on-native-event on-event)))
       (unless (and cv (egfx-live-p cv)
