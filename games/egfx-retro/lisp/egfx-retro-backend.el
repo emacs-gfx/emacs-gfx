@@ -121,6 +121,7 @@ Return loaded path (or t) on success, or nil on failure."
               ("muted"  (setq out (plist-put out :muted (string= v "1"))))
               ("width"  (setq out (plist-put out :width (string-to-number v))))
               ("height" (setq out (plist-put out :height (string-to-number v))))
+              ("shader" (setq out (plist-put out :shader (intern v))))
               ("core"   (setq out (plist-put out :core v)))
               ("game"   (setq out (plist-put out :game v))))))))
     out))
@@ -156,6 +157,7 @@ ON-EVENT receives native stats and focus events."
                :pixel-filter filter
                :native-renderer 'egfx-retro
                :multi-window 'active-only
+               :on-click #'ignore
                :on-native-event on-event)))
       (unless (and cv (egfx-live-p cv)
                    (eq (plist-get (egfx-canvas-info cv) :backend) backend))

@@ -76,6 +76,40 @@ static FILE *retro_fopen (const char *path, const char *mode)
 	free(wm);
 	return fp;
 }
+static bool
+retro_rename_atomic (const char *src, const char *dst)
+{
+	int slen = MultiByteToWideChar(CP_UTF8, 0, src, -1, NULL, 0);
+	int dlen = MultiByteToWideChar(CP_UTF8, 0, dst, -1, NULL, 0);
+	if (slen <= 0 || dlen <= 0)
+		return false;
+	wchar_t *ws = malloc((size_t) slen * sizeof(wchar_t));
+	wchar_t *wd = malloc((size_t) dlen * sizeof(wchar_t));
+	bool ok = false;
+	if (ws && wd) {
+		MultiByteToWideChar(CP_UTF8, 0, src, -1, ws, slen);
+		MultiByteToWideChar(CP_UTF8, 0, dst, -1, wd, dlen);
+		ok = MoveFileExW(ws, wd, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+	}
+	free(ws);
+	free(wd);
+	return ok;
+}
+static void
+retro_remove_file (const char *path)
+{
+	int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+	if (wlen <= 0) {
+		remove(path);
+		return;
+	}
+	wchar_t *wp = malloc((size_t) wlen * sizeof(wchar_t));
+	if (wp) {
+		MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, wlen);
+		DeleteFileW(wp);
+		free(wp);
+	}
+}
 #else
 #  include <dlfcn.h>
 #  include <pthread.h>
@@ -100,6 +134,8 @@ static retro_dl_t retro_dl_open (const char *path) { return dlopen(path, RTLD_LA
 static void *retro_dl_sym (retro_dl_t h, const char *name) { return dlsym(h, name); }
 static void retro_dl_close (retro_dl_t h) { if (h) dlclose(h); }
 static FILE *retro_fopen (const char *path, const char *mode) { return fopen(path, mode); }
+static bool retro_rename_atomic (const char *src, const char *dst) { return rename(src, dst) == 0; }
+static void retro_remove_file (const char *path) { unlink(path); }
 #endif
 
 int plugin_is_GPL_compatible;
@@ -110,6 +146,27 @@ int plugin_is_GPL_compatible;
 #define RETRO_REWIND_STRIDE 10
 #define RETRO_REWIND_MAX_STATE_BYTES (2u * 1024u * 1024u)
 #define RETRO_REWIND_MAX_TOTAL_BYTES (64u * 1024u * 1024u)
+#define RETRO_MAX_OPTIONS 64
+#define RETRO_KB_QUEUE_CAP 128
+
+typedef enum {
+	RETRO_SHADER_NONE = 0,
+	RETRO_SHADER_CRT  = 1,
+	RETRO_SHADER_LCD  = 2
+} retro_shader_mode_t;
+
+typedef struct {
+	char key[96];
+	char val[128];
+	bool user_set;
+} retro_option_t;
+
+typedef struct {
+	bool down;
+	unsigned keycode;
+	uint32_t character;
+	uint16_t modifiers;
+} retro_kb_ev_t;
 
 /* Libretro function pointer table */
 typedef struct {
@@ -164,6 +221,7 @@ typedef struct {
 	atomic_int cur_frame_w;
 	atomic_int cur_frame_h;
 	atomic_int fit_mode;          /* 0=contain, 1=integer, 2=fill */
+	atomic_int shader_mode;       /* 0=none, 1=crt, 2=lcd */
 	atomic_int ptr_x;             /* Libretro pointer X in -32767..32767 */
 	atomic_int ptr_y;             /* Libretro pointer Y in -32767..32767 */
 	atomic_int ptr_in_bounds;
@@ -173,6 +231,24 @@ typedef struct {
 
 	/* HID code (0..255) -> RETRO_DEVICE_ID_JOYPAD_* (0..15) or -1 */
 	int8_t key_to_btn[256];
+
+	/* Keyboard callback event queue (protected by input_mu) and key state */
+	retro_keyboard_event_t kb_callback; /* protected by core_mu */
+	retro_kb_ev_t kb_queue[RETRO_KB_QUEUE_CAP];
+	int kb_q_head;
+	int kb_q_tail;
+	int kb_q_count;
+	atomic_uchar kb_pressed[RETROK_LAST];
+
+	/* Core options table (protected by core_mu) */
+	retro_option_t options[RETRO_MAX_OPTIONS];
+	int num_options;
+	bool options_dirty;
+
+	/* Periodic dirty SRAM persistence (protected by core_mu) */
+	uint64_t last_sram_hash;
+	bool sram_hash_valid;
+	int frames_since_sram_check;
 
 	/* Active core state (protected by core_mu) */
 	bool is_demo;
@@ -196,6 +272,8 @@ typedef struct {
 
 	uint8_t *rgba_buf;
 	size_t rgba_cap;
+	uint8_t *shader_buf;
+	size_t shader_cap;
 	int16_t demo_pcm[EGFX_DEMO_AUDIO_FRAMES * 2u];
 
 	egfx_audio_stream_t *audio;
@@ -359,6 +437,328 @@ retro_ensure_audio (retro_ctx_t *ctx, uint32_t sample_rate)
 }
 
 /* -------------------------------------------------------------------------
+   Core Options, Keyboard Translation & Display Shader Helpers
+   ------------------------------------------------------------------------- */
+
+static int
+retro_option_find_locked (const retro_ctx_t *ctx, const char *key)
+{
+	if (!ctx || !key || !key[0])
+		return -1;
+	for (int i = 0; i < ctx->num_options; i++) {
+		if (strcmp(ctx->options[i].key, key) == 0)
+			return i;
+	}
+	return -1;
+}
+
+static bool
+retro_option_set_locked (retro_ctx_t *ctx, const char *key, const char *val,
+                         bool user_override)
+{
+	if (!ctx || !key || !key[0] || !val)
+		return false;
+	int idx = retro_option_find_locked(ctx, key);
+	if (idx >= 0) {
+		if (!user_override && ctx->options[idx].user_set)
+			return true;
+		snprintf(ctx->options[idx].val, sizeof ctx->options[idx].val, "%s", val);
+		if (user_override) {
+			ctx->options[idx].user_set = true;
+			ctx->options_dirty = true;
+		}
+		return true;
+	}
+	if (ctx->num_options >= RETRO_MAX_OPTIONS)
+		return false;
+	retro_option_t *slot = &ctx->options[ctx->num_options++];
+	snprintf(slot->key, sizeof slot->key, "%s", key);
+	snprintf(slot->val, sizeof slot->val, "%s", val);
+	slot->user_set = user_override;
+	if (user_override)
+		ctx->options_dirty = true;
+	return true;
+}
+
+static void
+retro_options_clear_defaults_locked (retro_ctx_t *ctx)
+{
+	if (!ctx)
+		return;
+	int keep = 0;
+	for (int i = 0; i < ctx->num_options; i++) {
+		if (ctx->options[i].user_set) {
+			if (keep != i)
+				ctx->options[keep] = ctx->options[i];
+			keep++;
+		}
+	}
+	ctx->num_options = keep;
+}
+
+static void
+retro_register_variables_locked (retro_ctx_t *ctx, const struct retro_variable *vars)
+{
+	if (!ctx || !vars)
+		return;
+	for (size_t i = 0; vars[i].key != NULL; i++) {
+		const char *val = vars[i].value;
+		if (!val || !val[0])
+			continue;
+		const char *semi = strchr(val, ';');
+		const char *start = semi ? (semi + 1) : val;
+		while (*start == ' ' || *start == '\t')
+			start++;
+		const char *bar = strchr(start, '|');
+		size_t len = bar ? (size_t) (bar - start) : strlen(start);
+		while (len > 0u && (start[len - 1u] == ' ' || start[len - 1u] == '\t'))
+			len--;
+		if (len == 0u)
+			continue;
+		char defval[128];
+		if (len >= sizeof defval)
+			len = sizeof defval - 1u;
+		memcpy(defval, start, len);
+		defval[len] = '\0';
+		retro_option_set_locked(ctx, vars[i].key, defval, false);
+	}
+}
+
+static void
+retro_register_core_options_v1_locked (retro_ctx_t *ctx,
+                                       const struct retro_core_option_definition *defs)
+{
+	if (!ctx || !defs)
+		return;
+	for (size_t i = 0; defs[i].key != NULL; i++) {
+		const char *def = (defs[i].default_value && defs[i].default_value[0])
+			? defs[i].default_value
+			: defs[i].values[0].value;
+		if (def && def[0])
+			retro_option_set_locked(ctx, defs[i].key, def, false);
+	}
+}
+
+static void
+retro_register_core_options_v2_locked (retro_ctx_t *ctx,
+                                       const struct retro_core_options_v2 *v2)
+{
+	if (!ctx || !v2 || !v2->definitions)
+		return;
+	const struct retro_core_option_v2_definition *defs = v2->definitions;
+	for (size_t i = 0; defs[i].key != NULL; i++) {
+		const char *def = (defs[i].default_value && defs[i].default_value[0])
+			? defs[i].default_value
+			: defs[i].values[0].value;
+		if (def && def[0])
+			retro_option_set_locked(ctx, defs[i].key, def, false);
+	}
+}
+
+static unsigned
+retro_hid_to_retrok (uint32_t code)
+{
+	if (code >= EGFX_KEY_A && code <= EGFX_KEY_Z)
+		return (unsigned) (RETROK_a + (code - EGFX_KEY_A));
+	if (code >= EGFX_KEY_1 && code <= EGFX_KEY_9)
+		return (unsigned) (RETROK_1 + (code - EGFX_KEY_1));
+	if (code >= EGFX_KEY_F1 && code <= EGFX_KEY_F12)
+		return (unsigned) (RETROK_F1 + (code - EGFX_KEY_F1));
+	switch (code) {
+	case EGFX_KEY_0:          return RETROK_0;
+	case EGFX_KEY_ENTER:      return RETROK_RETURN;
+	case EGFX_KEY_ESCAPE:     return RETROK_ESCAPE;
+	case EGFX_KEY_BACKSPACE:  return RETROK_BACKSPACE;
+	case EGFX_KEY_TAB:        return RETROK_TAB;
+	case EGFX_KEY_SPACE:      return RETROK_SPACE;
+	case EGFX_KEY_MINUS:      return RETROK_MINUS;
+	case EGFX_KEY_EQUAL:      return RETROK_EQUALS;
+	case EGFX_KEY_LBRACKET:   return RETROK_LEFTBRACKET;
+	case EGFX_KEY_RBRACKET:   return RETROK_RIGHTBRACKET;
+	case EGFX_KEY_BACKSLASH:  return RETROK_BACKSLASH;
+	case EGFX_KEY_SEMICOLON:  return RETROK_SEMICOLON;
+	case EGFX_KEY_APOSTROPHE: return RETROK_QUOTE;
+	case EGFX_KEY_GRAVE:      return RETROK_BACKQUOTE;
+	case EGFX_KEY_COMMA:      return RETROK_COMMA;
+	case EGFX_KEY_PERIOD:     return RETROK_PERIOD;
+	case EGFX_KEY_SLASH:      return RETROK_SLASH;
+	case EGFX_KEY_INSERT:     return RETROK_INSERT;
+	case EGFX_KEY_HOME:       return RETROK_HOME;
+	case EGFX_KEY_PAGEUP:     return RETROK_PAGEUP;
+	case EGFX_KEY_DELETE:     return RETROK_DELETE;
+	case EGFX_KEY_END:        return RETROK_END;
+	case EGFX_KEY_PAGEDOWN:   return RETROK_PAGEDOWN;
+	case EGFX_KEY_RIGHT:      return RETROK_RIGHT;
+	case EGFX_KEY_LEFT:       return RETROK_LEFT;
+	case EGFX_KEY_DOWN:       return RETROK_DOWN;
+	case EGFX_KEY_UP:         return RETROK_UP;
+	case EGFX_KEY_LCTRL:      return RETROK_LCTRL;
+	case EGFX_KEY_LSHIFT:     return RETROK_LSHIFT;
+	case EGFX_KEY_LALT:       return RETROK_LALT;
+	case EGFX_KEY_LSUPER:     return RETROK_LSUPER;
+	case EGFX_KEY_RCTRL:      return RETROK_RCTRL;
+	case EGFX_KEY_RSHIFT:     return RETROK_RSHIFT;
+	case EGFX_KEY_RALT:       return RETROK_RALT;
+	case EGFX_KEY_RSUPER:     return RETROK_RSUPER;
+	default:                  return RETROK_UNKNOWN;
+	}
+}
+
+static uint16_t
+retro_mods_from_egfx (uint32_t mods)
+{
+	uint16_t out = RETROKMOD_NONE;
+	if (mods & EGFX_MOD_SHIFT) out |= RETROKMOD_SHIFT;
+	if (mods & EGFX_MOD_CTRL)  out |= RETROKMOD_CTRL;
+	if (mods & EGFX_MOD_ALT)   out |= RETROKMOD_ALT;
+	if (mods & EGFX_MOD_SUPER) out |= RETROKMOD_META;
+	return out;
+}
+
+static uint32_t
+retro_decode_utf8_first (const char *s)
+{
+	if (!s || !s[0])
+		return 0u;
+	const uint8_t *p = (const uint8_t *) s;
+	if (p[0] < 0x80u)
+		return (uint32_t) p[0];
+	if ((p[0] & 0xE0u) == 0xC0u && p[1])
+		return ((uint32_t) (p[0] & 0x1Fu) << 6) | (uint32_t) (p[1] & 0x3Fu);
+	if ((p[0] & 0xF0u) == 0xE0u && p[1] && p[2])
+		return ((uint32_t) (p[0] & 0x0Fu) << 12)
+			| ((uint32_t) (p[1] & 0x3Fu) << 6)
+			| (uint32_t) (p[2] & 0x3Fu);
+	if ((p[0] & 0xF8u) == 0xF0u && p[1] && p[2] && p[3])
+		return ((uint32_t) (p[0] & 0x07u) << 18)
+			| ((uint32_t) (p[1] & 0x3Fu) << 12)
+			| ((uint32_t) (p[2] & 0x3Fu) << 6)
+			| (uint32_t) (p[3] & 0x3Fu);
+	return 0u;
+}
+
+static uint32_t
+retro_fallback_unicode (unsigned rk, uint16_t rmods)
+{
+	if (rmods & (RETROKMOD_CTRL | RETROKMOD_ALT | RETROKMOD_META))
+		return 0u;
+	bool shift = (rmods & RETROKMOD_SHIFT) != 0;
+	if (rk >= RETROK_a && rk <= RETROK_z)
+		return (uint32_t) ((shift ? 'A' : 'a') + (int) (rk - RETROK_a));
+	if (rk >= RETROK_0 && rk <= RETROK_9) {
+		static const char shifted_digits[10] = ")!@#$%^&*(";
+		return (uint32_t) (shift ? (unsigned char) shifted_digits[rk - RETROK_0]
+		                         : (unsigned char) ('0' + (int) (rk - RETROK_0)));
+	}
+	switch (rk) {
+	case RETROK_SPACE:        return ' ';
+	case RETROK_RETURN:       return '\r';
+	case RETROK_TAB:          return '\t';
+	case RETROK_BACKSPACE:    return '\b';
+	case RETROK_MINUS:        return shift ? '_' : '-';
+	case RETROK_EQUALS:       return shift ? '+' : '=';
+	case RETROK_LEFTBRACKET:  return shift ? '{' : '[';
+	case RETROK_RIGHTBRACKET: return shift ? '}' : ']';
+	case RETROK_BACKSLASH:    return shift ? '|' : '\\';
+	case RETROK_SEMICOLON:    return shift ? ':' : ';';
+	case RETROK_QUOTE:        return shift ? '"' : '\'';
+	case RETROK_BACKQUOTE:    return shift ? '~' : '`';
+	case RETROK_COMMA:        return shift ? '<' : ',';
+	case RETROK_PERIOD:       return shift ? '>' : '.';
+	case RETROK_SLASH:        return shift ? '?' : '/';
+	default:                  return 0u;
+	}
+}
+
+static void
+retro_kb_queue_push_locked (retro_ctx_t *ctx, bool down, unsigned keycode,
+                            uint32_t ch, uint16_t mods)
+{
+	if (ctx->kb_q_count >= RETRO_KB_QUEUE_CAP) {
+		ctx->kb_q_head = (ctx->kb_q_head + 1) % RETRO_KB_QUEUE_CAP;
+		ctx->kb_q_count--;
+	}
+	retro_kb_ev_t *ev = &ctx->kb_queue[ctx->kb_q_tail];
+	ev->down = down;
+	ev->keycode = keycode;
+	ev->character = ch;
+	ev->modifiers = mods;
+	ctx->kb_q_tail = (ctx->kb_q_tail + 1) % RETRO_KB_QUEUE_CAP;
+	ctx->kb_q_count++;
+}
+
+static void
+retro_kb_drain_and_dispatch_locked (retro_ctx_t *ctx)
+{
+	retro_kb_ev_t batch[RETRO_KB_QUEUE_CAP];
+	int count = 0;
+	retro_mutex_lock(&ctx->input_mu);
+	while (ctx->kb_q_count > 0 && count < RETRO_KB_QUEUE_CAP) {
+		batch[count++] = ctx->kb_queue[ctx->kb_q_head];
+		ctx->kb_q_head = (ctx->kb_q_head + 1) % RETRO_KB_QUEUE_CAP;
+		ctx->kb_q_count--;
+	}
+	retro_mutex_unlock(&ctx->input_mu);
+
+	if (count > 0 && ctx->kb_callback) {
+		g_tls_ctx = ctx;
+		for (int i = 0; i < count; i++) {
+			ctx->kb_callback(batch[i].down, batch[i].keycode,
+			                 batch[i].character, batch[i].modifiers);
+		}
+		g_tls_ctx = NULL;
+	}
+}
+
+static const char *
+retro_shader_name (int mode)
+{
+	if (mode == RETRO_SHADER_CRT) return "crt";
+	if (mode == RETRO_SHADER_LCD) return "lcd";
+	return "none";
+}
+
+static uint64_t
+retro_fnv1a64 (const uint8_t *data, size_t len)
+{
+	uint64_t h = 14695981039346656037ULL;
+	for (size_t i = 0; i < len; i++) {
+		h ^= (uint64_t) data[i];
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static bool
+retro_write_file_atomic (const char *path, const void *data, size_t sz)
+{
+	if (!path || !path[0] || !data || sz == 0u)
+		return false;
+	size_t plen = strlen(path);
+	char *tmp = malloc(plen + 8u);
+	if (!tmp)
+		return false;
+	snprintf(tmp, plen + 8u, "%s.tmp", path);
+	FILE *fp = retro_fopen(tmp, "wb");
+	if (!fp) {
+		free(tmp);
+		return false;
+	}
+	size_t wrote = fwrite(data, 1, sz, fp);
+	int cerr = fclose(fp);
+	if (wrote != sz || cerr != 0) {
+		retro_remove_file(tmp);
+		free(tmp);
+		return false;
+	}
+	bool ok = retro_rename_atomic(tmp, path);
+	if (!ok)
+		retro_remove_file(tmp);
+	free(tmp);
+	return ok;
+}
+
+/* -------------------------------------------------------------------------
    Libretro Host Callbacks (dispatched via thread-local g_tls_ctx)
    ------------------------------------------------------------------------- */
 
@@ -422,11 +822,73 @@ retro_env_cb (unsigned cmd, void *data)
 	case RETRO_ENVIRONMENT_GET_VARIABLE:
 		if (data) {
 			struct retro_variable *v = (struct retro_variable *) data;
+			int idx = retro_option_find_locked(ctx, v->key);
+			if (idx >= 0) {
+				v->value = ctx->options[idx].val;
+				return true;
+			}
 			v->value = NULL;
 		}
 		return false;
+	case RETRO_ENVIRONMENT_SET_VARIABLES:
+		if (data)
+			retro_register_variables_locked(ctx, (const struct retro_variable *) data);
+		return true;
 	case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
-		if (data) *(bool *) data = false;
+		if (data) {
+			*(bool *) data = ctx->options_dirty;
+			ctx->options_dirty = false;
+		}
+		return true;
+	case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
+		if (data)
+			*(unsigned *) data = 2u;
+		return true;
+	case RETRO_ENVIRONMENT_SET_CORE_OPTIONS:
+		if (data)
+			retro_register_core_options_v1_locked(
+				ctx, (const struct retro_core_option_definition *) data);
+		return true;
+	case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL:
+		if (data) {
+			const struct retro_core_options_intl *intl =
+				(const struct retro_core_options_intl *) data;
+			if (intl->us)
+				retro_register_core_options_v1_locked(ctx, intl->us);
+		}
+		return true;
+	case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2:
+		if (data)
+			retro_register_core_options_v2_locked(
+				ctx, (const struct retro_core_options_v2 *) data);
+		return true;
+	case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL:
+		if (data) {
+			const struct retro_core_options_v2_intl *intl =
+				(const struct retro_core_options_v2_intl *) data;
+			if (intl->us)
+				retro_register_core_options_v2_locked(ctx, intl->us);
+		}
+		return true;
+	case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY:
+		return true;
+	case RETRO_ENVIRONMENT_SET_VARIABLE:
+		if (!data)
+			return true;
+		{
+			const struct retro_variable *v = (const struct retro_variable *) data;
+			if (!v->key || !v->key[0] || !v->value)
+				return false;
+			return retro_option_set_locked(ctx, v->key, v->value, true);
+		}
+	case RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK:
+		if (data) {
+			const struct retro_keyboard_callback *kb =
+				(const struct retro_keyboard_callback *) data;
+			ctx->kb_callback = kb->callback;
+		} else {
+			ctx->kb_callback = NULL;
+		}
 		return true;
 	case RETRO_ENVIRONMENT_GET_INPUT_BITMASKS:
 		return true;
@@ -434,6 +896,7 @@ retro_env_cb (unsigned cmd, void *data)
 		if (data)
 			*(uint64_t *) data = (1ULL << RETRO_DEVICE_JOYPAD)
 				| (1ULL << RETRO_DEVICE_ANALOG)
+				| (1ULL << RETRO_DEVICE_KEYBOARD)
 				| (1ULL << RETRO_DEVICE_MOUSE)
 				| (1ULL << RETRO_DEVICE_POINTER);
 		return true;
@@ -471,6 +934,153 @@ retro_ensure_rgba_buf (retro_ctx_t *ctx, int w, int h)
 		ctx->rgba_cap = need;
 	}
 	return true;
+}
+
+static bool
+retro_ensure_shader_buf (retro_ctx_t *ctx, int w, int h)
+{
+	if (w <= 0 || h <= 0 || w > 4096 || h > 4096)
+		return false;
+	size_t need = (size_t) w * (size_t) h * 4u;
+	if (ctx->shader_cap < need) {
+		uint8_t *nb = realloc(ctx->shader_buf, need);
+		if (!nb)
+			return false;
+		ctx->shader_buf = nb;
+		ctx->shader_cap = need;
+	}
+	return true;
+}
+
+static void
+retro_upload_frame_locked (retro_ctx_t *ctx, int w, int h)
+{
+	if (!ctx || !ctx->rgba_buf || w <= 0 || h <= 0
+	    || !ctx->host || !ctx->host->upload_pixels)
+		return;
+	int sh = atomic_load_explicit(&ctx->shader_mode, memory_order_relaxed);
+	if (sh == RETRO_SHADER_NONE) {
+		ctx->host->upload_pixels(ctx->surf, ctx->rgba_buf, w, h, w * 4, EGFX_PIXEL_RGBA8);
+		atomic_fetch_add_explicit(&ctx->frame_gen, 1, memory_order_release);
+		return;
+	}
+
+	bool scale2x = (w <= 640 && h <= 480);
+	int ow = scale2x ? (w * 2) : w;
+	int oh = scale2x ? (h * 2) : h;
+	if (!retro_ensure_shader_buf(ctx, ow, oh)) {
+		ctx->host->upload_pixels(ctx->surf, ctx->rgba_buf, w, h, w * 4, EGFX_PIXEL_RGBA8);
+		atomic_fetch_add_explicit(&ctx->frame_gen, 1, memory_order_release);
+		return;
+	}
+
+	const uint8_t *src = ctx->rgba_buf;
+	uint8_t *dst = ctx->shader_buf;
+
+	if (sh == RETRO_SHADER_CRT) {
+		if (scale2x) {
+			for (int y = 0; y < h; y++) {
+				int fy = ((2 * y + 1 - h) * 256) / h;
+				int fy2 = fy * fy;
+				const uint8_t *srow = src + (size_t) y * (size_t) w * 4u;
+				uint8_t *drow0 = dst + (size_t) (y * 2) * (size_t) ow * 4u;
+				uint8_t *drow1 = dst + (size_t) (y * 2 + 1) * (size_t) ow * 4u;
+				for (int x = 0; x < w; x++) {
+					int fx = ((2 * x + 1 - w) * 256) / w;
+					int r2 = (fx * fx + fy2) >> 8;
+					int vig = 256 - ((r2 * 40) >> 9);
+					if (vig < 192) vig = 192;
+					uint32_t g_bright = (uint32_t) vig;
+					uint32_t g_mask   = (uint32_t) ((vig * 244) >> 8);
+					uint32_t g_scan   = (uint32_t) ((vig * 194) >> 8);
+					uint32_t r = srow[x * 4 + 0];
+					uint32_t g = srow[x * 4 + 1];
+					uint32_t b = srow[x * 4 + 2];
+					uint8_t r0  = (uint8_t) ((r * g_bright) >> 8);
+					uint8_t g0  = (uint8_t) ((g * g_bright) >> 8);
+					uint8_t b0  = (uint8_t) ((b * g_bright) >> 8);
+					uint8_t r0b = (uint8_t) ((r * g_mask) >> 8);
+					uint8_t g0b = (uint8_t) ((g * g_bright) >> 8);
+					uint8_t b0b = (uint8_t) ((b * g_mask) >> 8);
+					uint8_t r1  = (uint8_t) ((r * g_scan) >> 8);
+					uint8_t g1  = (uint8_t) ((g * g_scan) >> 8);
+					uint8_t b1  = (uint8_t) ((b * g_scan) >> 8);
+					int ox = x * 8;
+					drow0[ox + 0] = r0;  drow0[ox + 1] = g0;  drow0[ox + 2] = b0;  drow0[ox + 3] = 255u;
+					drow0[ox + 4] = r0b; drow0[ox + 5] = g0b; drow0[ox + 6] = b0b; drow0[ox + 7] = 255u;
+					drow1[ox + 0] = r1;  drow1[ox + 1] = g1;  drow1[ox + 2] = b1;  drow1[ox + 3] = 255u;
+					drow1[ox + 4] = r1;  drow1[ox + 5] = g1;  drow1[ox + 6] = b1;  drow1[ox + 7] = 255u;
+				}
+			}
+		} else {
+			for (int y = 0; y < h; y++) {
+				int fy = ((2 * y + 1 - h) * 256) / h;
+				int fy2 = fy * fy;
+				int row_gain = (y & 1) ? 204 : 256;
+				const uint8_t *srow = src + (size_t) y * (size_t) w * 4u;
+				uint8_t *drow = dst + (size_t) y * (size_t) w * 4u;
+				for (int x = 0; x < w; x++) {
+					int fx = ((2 * x + 1 - w) * 256) / w;
+					int r2 = (fx * fx + fy2) >> 8;
+					int vig = 256 - ((r2 * 40) >> 9);
+					if (vig < 192) vig = 192;
+					uint32_t gain = (uint32_t) ((row_gain * vig) >> 8);
+					drow[x * 4 + 0] = (uint8_t) ((srow[x * 4 + 0] * gain) >> 8);
+					drow[x * 4 + 1] = (uint8_t) ((srow[x * 4 + 1] * gain) >> 8);
+					drow[x * 4 + 2] = (uint8_t) ((srow[x * 4 + 2] * gain) >> 8);
+					drow[x * 4 + 3] = 255u;
+				}
+			}
+		}
+	} else {
+		/* RETRO_SHADER_LCD: subtle handheld pixel-grid shading */
+		if (scale2x) {
+			for (int y = 0; y < h; y++) {
+				const uint8_t *srow = src + (size_t) y * (size_t) w * 4u;
+				uint8_t *drow0 = dst + (size_t) (y * 2) * (size_t) ow * 4u;
+				uint8_t *drow1 = dst + (size_t) (y * 2 + 1) * (size_t) ow * 4u;
+				for (int x = 0; x < w; x++) {
+					uint32_t r = srow[x * 4 + 0];
+					uint32_t g = srow[x * 4 + 1];
+					uint32_t b = srow[x * 4 + 2];
+					int ox = x * 8;
+					drow0[ox + 0] = (uint8_t) r;
+					drow0[ox + 1] = (uint8_t) g;
+					drow0[ox + 2] = (uint8_t) b;
+					drow0[ox + 3] = 255u;
+					drow0[ox + 4] = (uint8_t) ((r * 230u) >> 8);
+					drow0[ox + 5] = (uint8_t) ((g * 230u) >> 8);
+					drow0[ox + 6] = (uint8_t) ((b * 230u) >> 8);
+					drow0[ox + 7] = 255u;
+					drow1[ox + 0] = (uint8_t) ((r * 224u) >> 8);
+					drow1[ox + 1] = (uint8_t) ((g * 224u) >> 8);
+					drow1[ox + 2] = (uint8_t) ((b * 224u) >> 8);
+					drow1[ox + 3] = 255u;
+					drow1[ox + 4] = (uint8_t) ((r * 204u) >> 8);
+					drow1[ox + 5] = (uint8_t) ((g * 204u) >> 8);
+					drow1[ox + 6] = (uint8_t) ((b * 204u) >> 8);
+					drow1[ox + 7] = 255u;
+				}
+			}
+		} else {
+			for (int y = 0; y < h; y++) {
+				bool ygrid = (y & 1) != 0;
+				const uint8_t *srow = src + (size_t) y * (size_t) w * 4u;
+				uint8_t *drow = dst + (size_t) y * (size_t) w * 4u;
+				for (int x = 0; x < w; x++) {
+					bool xgrid = (x & 1) != 0;
+					uint32_t gain = (xgrid && ygrid) ? 210u : (ygrid ? 228u : (xgrid ? 234u : 256u));
+					drow[x * 4 + 0] = (uint8_t) ((srow[x * 4 + 0] * gain) >> 8);
+					drow[x * 4 + 1] = (uint8_t) ((srow[x * 4 + 1] * gain) >> 8);
+					drow[x * 4 + 2] = (uint8_t) ((srow[x * 4 + 2] * gain) >> 8);
+					drow[x * 4 + 3] = 255u;
+				}
+			}
+		}
+	}
+
+	ctx->host->upload_pixels(ctx->surf, dst, ow, oh, ow * 4, EGFX_PIXEL_RGBA8);
+	atomic_fetch_add_explicit(&ctx->frame_gen, 1, memory_order_release);
 }
 
 static void
@@ -537,10 +1147,7 @@ retro_video_refresh_cb (const void *data, unsigned width, unsigned height, size_
 	ctx->frame_h = h;
 	atomic_store_explicit(&ctx->cur_frame_w, w, memory_order_relaxed);
 	atomic_store_explicit(&ctx->cur_frame_h, h, memory_order_relaxed);
-	if (ctx->host && ctx->host->upload_pixels) {
-		ctx->host->upload_pixels(ctx->surf, dst, w, h, w * 4, EGFX_PIXEL_RGBA8);
-		atomic_fetch_add_explicit(&ctx->frame_gen, 1, memory_order_release);
-	}
+	retro_upload_frame_locked(ctx, w, h);
 }
 
 static void
@@ -588,6 +1195,9 @@ retro_input_state_cb (unsigned port, unsigned device, unsigned index, unsigned i
 			return (int16_t) atomic_load_explicit(&ctx->gp_axes[port][id], memory_order_relaxed);
 		if (index == RETRO_DEVICE_INDEX_ANALOG_RIGHT && id <= 1u)
 			return (int16_t) atomic_load_explicit(&ctx->gp_axes[port][2u + id], memory_order_relaxed);
+	} else if (device == RETRO_DEVICE_KEYBOARD && port == 0u) {
+		if (id < (unsigned) RETROK_LAST)
+			return atomic_load_explicit(&ctx->kb_pressed[id], memory_order_relaxed) ? 1 : 0;
 	} else if (device == RETRO_DEVICE_POINTER && port == 0u && index == 0u) {
 		int inb = atomic_load_explicit(&ctx->ptr_in_bounds, memory_order_relaxed);
 		int btns = atomic_load_explicit(&ctx->mouse_buttons, memory_order_relaxed);
@@ -641,10 +1251,9 @@ retro_flush_sram_locked (retro_ctx_t *ctx)
 	g_tls_ctx = NULL;
 	if (!ptr || sz == 0)
 		return;
-	FILE *fp = retro_fopen(ctx->sram_path, "wb");
-	if (fp) {
-		fwrite(ptr, 1, sz, fp);
-		fclose(fp);
+	if (retro_write_file_atomic(ctx->sram_path, ptr, sz)) {
+		ctx->last_sram_hash = retro_fnv1a64((const uint8_t *) ptr, sz);
+		ctx->sram_hash_valid = true;
 	}
 }
 
@@ -665,6 +1274,39 @@ retro_load_sram_locked (retro_ctx_t *ctx)
 		size_t got = fread(ptr, 1, sz, fp);
 		(void) got;
 		fclose(fp);
+	}
+	ctx->last_sram_hash = retro_fnv1a64((const uint8_t *) ptr, sz);
+	ctx->sram_hash_valid = true;
+	ctx->frames_since_sram_check = 0;
+}
+
+static void
+retro_maybe_autosave_sram_locked (retro_ctx_t *ctx)
+{
+	if (!ctx || ctx->is_demo || !ctx->game_loaded || !ctx->sram_path[0]
+	    || !ctx->core.get_memory_data || !ctx->core.get_memory_size)
+		return;
+	ctx->frames_since_sram_check++;
+	double fps = (ctx->target_fps > 10.0) ? ctx->target_fps : 60.0;
+	int interval = (int) llround(fps * 30.0);
+	if (interval < 300)
+		interval = 300;
+	if (ctx->frames_since_sram_check < interval)
+		return;
+	ctx->frames_since_sram_check = 0;
+
+	g_tls_ctx = ctx;
+	size_t sz = ctx->core.get_memory_size(RETRO_MEMORY_SAVE_RAM);
+	void *ptr = (sz > 0) ? ctx->core.get_memory_data(RETRO_MEMORY_SAVE_RAM) : NULL;
+	g_tls_ctx = NULL;
+	if (!ptr || sz == 0)
+		return;
+	uint64_t h = retro_fnv1a64((const uint8_t *) ptr, sz);
+	if (!ctx->sram_hash_valid || h != ctx->last_sram_hash) {
+		if (retro_write_file_atomic(ctx->sram_path, ptr, sz)) {
+			ctx->last_sram_hash = h;
+			ctx->sram_hash_valid = true;
+		}
 	}
 }
 
@@ -773,6 +1415,19 @@ retro_unload_locked (retro_ctx_t *ctx)
 		ctx->core_inited = false;
 		ctx->game_loaded = false;
 	}
+	ctx->kb_callback = NULL;
+	retro_mutex_lock(&ctx->input_mu);
+	ctx->kb_q_head = 0;
+	ctx->kb_q_tail = 0;
+	ctx->kb_q_count = 0;
+	for (unsigned k = 0; k < (unsigned) RETROK_LAST; k++)
+		atomic_store_explicit(&ctx->kb_pressed[k], 0u, memory_order_relaxed);
+	retro_mutex_unlock(&ctx->input_mu);
+	retro_options_clear_defaults_locked(ctx);
+	ctx->last_sram_hash = 0;
+	ctx->sram_hash_valid = false;
+	ctx->frames_since_sram_check = 0;
+
 	ctx->core_name[0] = '\0';
 	ctx->game_name[0] = '\0';
 	ctx->sram_path[0] = '\0';
@@ -792,13 +1447,10 @@ retro_step_one_locked (retro_ctx_t *ctx, bool present_av)
 		                     present_av ? ctx->demo_pcm : NULL);
 		ctx->frame_w = EGFX_DEMO_W;
 		ctx->frame_h = EGFX_DEMO_H;
+		atomic_store_explicit(&ctx->cur_frame_w, EGFX_DEMO_W, memory_order_relaxed);
+		atomic_store_explicit(&ctx->cur_frame_h, EGFX_DEMO_H, memory_order_relaxed);
 		if (present_av) {
-			if (ctx->host && ctx->host->upload_pixels) {
-				ctx->host->upload_pixels(ctx->surf, ctx->rgba_buf,
-				                         EGFX_DEMO_W, EGFX_DEMO_H,
-				                         EGFX_DEMO_W * 4, EGFX_PIXEL_RGBA8);
-				atomic_fetch_add_explicit(&ctx->frame_gen, 1, memory_order_release);
-			}
+			retro_upload_frame_locked(ctx, EGFX_DEMO_W, EGFX_DEMO_H);
 			retro_audio_push(ctx, ctx->demo_pcm, EGFX_DEMO_AUDIO_FRAMES);
 			retro_rewind_capture_locked(ctx);
 		}
@@ -806,6 +1458,7 @@ retro_step_one_locked (retro_ctx_t *ctx, bool present_av)
 	}
 
 	if (ctx->game_loaded && ctx->core.run) {
+		retro_kb_drain_and_dispatch_locked(ctx);
 		ctx->skip_upload_this_frame = !present_av;
 		g_tls_ctx = ctx;
 		ctx->core.run();
@@ -813,6 +1466,7 @@ retro_step_one_locked (retro_ctx_t *ctx, bool present_av)
 		ctx->skip_upload_this_frame = false;
 		if (present_av)
 			retro_rewind_capture_locked(ctx);
+		retro_maybe_autosave_sram_locked(ctx);
 	}
 }
 
@@ -1152,12 +1806,15 @@ retro_create (egfx_surface_t *surf, const egfx_host_api_t *host,
 	atomic_init(&ctx->cur_frame_w, 0);
 	atomic_init(&ctx->cur_frame_h, 0);
 	atomic_init(&ctx->fit_mode, 0);
+	atomic_init(&ctx->shader_mode, RETRO_SHADER_NONE);
 	atomic_init(&ctx->ptr_x, 0);
 	atomic_init(&ctx->ptr_y, 0);
 	atomic_init(&ctx->ptr_in_bounds, 0);
 	atomic_init(&ctx->mouse_buttons, 0);
 	atomic_init(&ctx->mouse_dx, 0);
 	atomic_init(&ctx->mouse_dy, 0);
+	for (unsigned k = 0; k < (unsigned) RETROK_LAST; k++)
+		atomic_init(&ctx->kb_pressed[k], 0u);
 
 	retro_keymap_set_defaults(ctx->key_to_btn);
 
@@ -1243,6 +1900,12 @@ retro_on_input (void *user, const egfx_input_event_t *ev)
 	if (ev->type == EGFX_EV_FOCUS_OUT) {
 		atomic_store_explicit(&ctx->joypad_mask, 0u, memory_order_relaxed);
 		atomic_store_explicit(&ctx->mouse_buttons, 0, memory_order_relaxed);
+		retro_mutex_lock(&ctx->input_mu);
+		for (unsigned k = 0; k < (unsigned) RETROK_LAST; k++) {
+			if (atomic_exchange_explicit(&ctx->kb_pressed[k], 0u, memory_order_relaxed))
+				retro_kb_queue_push_locked(ctx, false, k, 0u, RETROKMOD_NONE);
+		}
+		retro_mutex_unlock(&ctx->input_mu);
 		return;
 	}
 	if (ev->type == EGFX_EV_FOCUS_IN) {
@@ -1360,15 +2023,27 @@ retro_on_input (void *user, const egfx_input_event_t *ev)
 	}
 	if (ev->type != EGFX_EV_KEY_DOWN && ev->type != EGFX_EV_KEY_UP)
 		return;
-	if (ev->code >= 256u)
-		return;
+	bool down = (ev->type == EGFX_EV_KEY_DOWN);
+	unsigned rk = retro_hid_to_retrok(ev->code);
+	uint16_t rmods = retro_mods_from_egfx(ev->modifiers);
+	uint32_t uch = retro_decode_utf8_first(ev->key_utf8);
+	if (uch == 0u && rk != RETROK_UNKNOWN)
+		uch = retro_fallback_unicode(rk, rmods);
+
+	int8_t btn = -1;
 	retro_mutex_lock(&ctx->input_mu);
-	int8_t btn = ctx->key_to_btn[ev->code];
+	if (ev->code < 256u)
+		btn = ctx->key_to_btn[ev->code];
+	if (rk != RETROK_UNKNOWN && rk < (unsigned) RETROK_LAST) {
+		atomic_store_explicit(&ctx->kb_pressed[rk], down ? 1u : 0u, memory_order_relaxed);
+		retro_kb_queue_push_locked(ctx, down, rk, uch, rmods);
+	}
 	retro_mutex_unlock(&ctx->input_mu);
+
 	if (btn < 0 || btn >= 16)
 		return;
 	uint16_t bit = (uint16_t) (1u << btn);
-	if (ev->type == EGFX_EV_KEY_DOWN)
+	if (down)
 		atomic_fetch_or_explicit(&ctx->joypad_mask, bit, memory_order_relaxed);
 	else
 		atomic_fetch_and_explicit(&ctx->joypad_mask, (uint16_t) (~bit), memory_order_relaxed);
@@ -1745,6 +2420,85 @@ retro_call (void *user, const char *method,
 		return true;
 	}
 
+	if (strcmp(method, "set-option") == 0) {
+		const char *key = retro_arg_str(args, nargs, 0);
+		const char *val = retro_arg_str(args, nargs, 1);
+		if (!key || !key[0] || !val) {
+			snprintf(err_buf, err_cap, "set-option requires string key and value");
+			return false;
+		}
+		retro_mutex_lock(&ctx->core_mu);
+		bool ok = retro_option_set_locked(ctx, key, val, true);
+		retro_mutex_unlock(&ctx->core_mu);
+		if (!ok) {
+			snprintf(err_buf, err_cap, "Core options table full (max %d)", RETRO_MAX_OPTIONS);
+			return false;
+		}
+		out->kind = EGFX_VAL_BOOL;
+		out->as.b = true;
+		return true;
+	}
+
+	if (strcmp(method, "get-options") == 0) {
+		retro_mutex_lock(&ctx->core_mu);
+		size_t cap = 1u;
+		for (int i = 0; i < ctx->num_options; i++)
+			cap += strlen(ctx->options[i].key) + 1u + strlen(ctx->options[i].val) + 1u;
+		char *buf = malloc(cap);
+		if (!buf) {
+			retro_mutex_unlock(&ctx->core_mu);
+			snprintf(err_buf, err_cap, "Out of memory");
+			return false;
+		}
+		size_t pos = 0u;
+		for (int i = 0; i < ctx->num_options; i++) {
+			int w = snprintf(buf + pos, cap - pos, "%s=%s\n",
+			                 ctx->options[i].key, ctx->options[i].val);
+			if (w > 0 && (size_t) w < cap - pos)
+				pos += (size_t) w;
+		}
+		buf[pos] = '\0';
+		retro_mutex_unlock(&ctx->core_mu);
+		out->kind = EGFX_VAL_STRING;
+		out->as.str.ptr = buf;
+		out->as.str.len = pos;
+		out->owned = true;
+		return true;
+	}
+
+	if (strcmp(method, "set-shader") == 0) {
+		const char *name = retro_arg_str(args, nargs, 0);
+		int mode = RETRO_SHADER_NONE;
+		if (!name || strcmp(name, "none") == 0)
+			mode = RETRO_SHADER_NONE;
+		else if (strcmp(name, "crt") == 0)
+			mode = RETRO_SHADER_CRT;
+		else if (strcmp(name, "lcd") == 0)
+			mode = RETRO_SHADER_LCD;
+		else {
+			snprintf(err_buf, err_cap, "Unknown shader mode: %s (expected none, crt, lcd)", name);
+			return false;
+		}
+		retro_mutex_lock(&ctx->core_mu);
+		atomic_store_explicit(&ctx->shader_mode, mode, memory_order_relaxed);
+		if (ctx->frame_w > 0 && ctx->frame_h > 0 && ctx->rgba_buf)
+			retro_upload_frame_locked(ctx, ctx->frame_w, ctx->frame_h);
+		retro_mutex_unlock(&ctx->core_mu);
+		const char *canon = retro_shader_name(mode);
+		size_t clen = strlen(canon);
+		char *ret = malloc(clen + 1u);
+		if (!ret) {
+			snprintf(err_buf, err_cap, "Out of memory");
+			return false;
+		}
+		memcpy(ret, canon, clen + 1u);
+		out->kind = EGFX_VAL_STRING;
+		out->as.str.ptr = ret;
+		out->as.str.len = clen;
+		out->owned = true;
+		return true;
+	}
+
 	if (strcmp(method, "stats") == 0) {
 		char *buf = malloc(1024u);
 		if (!buf) {
@@ -1755,14 +2509,16 @@ retro_call (void *user, const char *method,
 		double fps = (double) atomic_load_explicit(&ctx->fps_milli, memory_order_relaxed) / 1000.0;
 		int paused = atomic_load_explicit(&ctx->paused, memory_order_relaxed) ? 1 : 0;
 		double speed = (double) atomic_load_explicit(&ctx->speed_milli, memory_order_relaxed) / 1000.0;
+		int sh = atomic_load_explicit(&ctx->shader_mode, memory_order_relaxed);
 		retro_mutex_lock(&ctx->audio_mu);
 		bool muted = ctx->muted_pref;
 		retro_mutex_unlock(&ctx->audio_mu);
 		int n = snprintf(
 			buf, 1024u,
-			"fps=%.1f\npaused=%d\nmuted=%d\nspeed=%.2f\nwidth=%d\nheight=%d\ncore=%s\ngame=%s\n",
+			"fps=%.1f\npaused=%d\nmuted=%d\nspeed=%.2f\nwidth=%d\nheight=%d\nshader=%s\ncore=%s\ngame=%s\n",
 			fps, paused, muted ? 1 : 0, speed,
-			ctx->frame_w, ctx->frame_h, ctx->core_name, ctx->game_name);
+			ctx->frame_w, ctx->frame_h, retro_shader_name(sh),
+			ctx->core_name, ctx->game_name);
 		retro_mutex_unlock(&ctx->core_mu);
 		out->kind = EGFX_VAL_STRING;
 		out->as.str.ptr = buf;
@@ -1800,6 +2556,7 @@ retro_destroy (void *user)
 	retro_mutex_unlock(&ctx->audio_mu);
 	if (audio)
 		egfx_audio_stream_destroy(audio);
+	free(ctx->shader_buf);
 	free(ctx->rgba_buf);
 	retro_mutex_destroy(&ctx->audio_mu);
 	retro_mutex_destroy(&ctx->input_mu);

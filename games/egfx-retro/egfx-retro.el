@@ -73,9 +73,6 @@
 ;; Variable: egfx-retro-auto-pause-on-blur
 ;; When non-nil, automatically pause emulation when the game loses raw key focus.
 ;;
-;; Variable: egfx-retro-keymap
-;; Alist mapping canonical HID key symbols to Libretro joypad button symbols.
-;;
 ;; Variable: egfx-retro-buildbot-base-url
 ;; Base URL for official Libretro nightly core builds.
 ;;
@@ -115,6 +112,10 @@
 ;; Install legal open-source game GAME-ID and its matching Libretro core.
 ;;;###autoload (autoload 'egfx-retro-install-game "egfx-retro" nil t)
 ;;
+;; Function: egfx-retro-game-installed-path (game-id)
+;; Return installed entry path for catalog GAME-ID, `t' for ROM-less cores, or nil.
+;;;###autoload (autoload 'egfx-retro-game-installed-path "egfx-retro" nil nil)
+;;
 ;; Function: egfx-retro-doctor ()
 ;; Display an interactive diagnostic report for `egfx-retro'.
 ;;;###autoload (autoload 'egfx-retro-doctor "egfx-retro" nil t)
@@ -145,6 +146,10 @@
 ;; Return a list of plists describing save-state slots 0..9 for this game.
 ;;;###autoload (autoload 'egfx-retro-state-slots "egfx-retro" nil nil)
 ;;
+;; Function: egfx-retro-save-slots ()
+;; Open visual save-slot picker listing slots 0..9 with `.tiff' thumbnails.
+;;;###autoload (autoload 'egfx-retro-save-slots "egfx-retro" nil t)
+;;
 ;; Function: egfx-retro-rewind (&optional steps)
 ;; Rewind gameplay by STEPS snapshots (default 1) in the in-memory ring buffer.
 ;;;###autoload (autoload 'egfx-retro-rewind "egfx-retro" nil t)
@@ -168,6 +173,14 @@
 ;; Function: egfx-retro-cycle-filter ()
 ;; Toggle pixel sampling filter (`nearest' <-> `linear') on the live surface.
 ;;;###autoload (autoload 'egfx-retro-cycle-filter "egfx-retro" nil t)
+;;
+;; Function: egfx-retro-cycle-shader ()
+;; Cycle retro display shader (`none' -> `crt' -> `lcd') on the live surface.
+;;;###autoload (autoload 'egfx-retro-cycle-shader "egfx-retro" nil t)
+;;
+;; Function: egfx-retro-set-option (key value)
+;; Set Libretro core option KEY to VALUE in the current `egfx-retro' buffer.
+;;;###autoload (autoload 'egfx-retro-set-option "egfx-retro" nil t)
 ;;
 ;; Function: egfx-retro-snapshot (&optional file)
 ;; Capture the current rendered frame as an Emacs image or write to FILE.

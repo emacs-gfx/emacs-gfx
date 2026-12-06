@@ -114,7 +114,189 @@
   (with-temp-buffer
     (should-error (egfx-retro-pause) :type 'user-error)
     (should-error (egfx-retro-save-state) :type 'user-error)
+    (should-error (egfx-retro-save-slots) :type 'user-error)
+    (should-error (egfx-retro-set-option "k" "v") :type 'user-error)
+    (should-error (egfx-retro-cycle-shader) :type 'user-error)
     (should-error (egfx-retro-cycle-fit) :type 'user-error)))
+
+(ert-deftest egfx-retro-test-multifile-zip-and-romless-install ()
+  (skip-unless (executable-find "python3"))
+  (let* ((tmp (make-temp-file "egfx-retro-multi-" t))
+         (cores-dir (expand-file-name "cores" tmp))
+         (roms-dir (expand-file-name "roms" tmp))
+         (ext (pcase system-type ('darwin "dylib") ('windows-nt "dll") (_ "so")))
+         (quake-core (expand-file-name (format "tyrquake_libretro.%s" ext) cores-dir))
+         (mrboom-core (expand-file-name (format "mrboom_libretro.%s" ext) cores-dir))
+         (zip-path (expand-file-name "quake-pack.zip" tmp))
+         (zip-url (concat "file://" (if (string-prefix-p "/" zip-path) "" "/") zip-path))
+         (tgz-path (expand-file-name "sky-pack.tar.gz" tmp))
+         (tgz-url (concat "file://" (if (string-prefix-p "/" tgz-path) "" "/") tgz-path))
+         (egfx-retro-cores-directory (list cores-dir))
+         (egfx-retro-roms-directory roms-dir)
+         (egfx-default-backend 'mock)
+         (egfx-retro-game-catalog
+          (list
+           (list :id "test-quake"
+                 :title "Test Quake"
+                 :core "tyrquake"
+                 :extract-dir "test-quake"
+                 :entry-file "id1/pak0.pak"
+                 :url zip-url
+                 :core-options '(("tyrquake_resolution" . "640x480")))
+           (list :id "test-tar"
+                 :title "Test Tarball"
+                 :core "tyrquake"
+                 :extract-dir "test-tar"
+                 :entry-file "data/sky.cpt"
+                 :url tgz-url)
+           (list :id "test-mrboom"
+                 :title "Test MrBoom"
+                 :core "mrboom"
+                 :romless t)))
+         (bufs nil))
+    (unwind-protect
+        (progn
+          (make-directory cores-dir t)
+          (make-directory roms-dir t)
+          (write-region "core" nil quake-core)
+          (write-region "core" nil mrboom-core)
+          ;; Build offline nested-tree zip and tar.gz archives via stdlib Python.
+          (should
+           (= 0 (call-process
+                 (executable-find "python3") nil nil nil "-c"
+                 "import io, sys, tarfile, zipfile
+with zipfile.ZipFile(sys.argv[1], 'w') as zf:
+    zf.writestr('id1/pak0.pak', b'PACK-TEST-DATA')
+    zf.writestr('id1/config.cfg', b'bind w +forward\\n')
+with tarfile.open(sys.argv[2], 'w:gz') as tf:
+    payload = b'SKY-TAR-DATA'
+    info = tarfile.TarInfo('data/sky.cpt')
+    info.size = len(payload)
+    tf.addfile(info, io.BytesIO(payload))"
+                 zip-path tgz-path)))
+          ;; Before extraction: multi-file games are not yet installed; ROM-less core is.
+          (should-not (egfx-retro-game-installed-path "test-quake"))
+          (should-not (egfx-retro-game-installed-path "test-tar"))
+          (should (eq (egfx-retro-game-installed-path "test-mrboom") t))
+          ;; Install multi-file zip via file:// URL preserving nested directories.
+          (let* ((res (egfx-retro-install-game "test-quake" nil))
+                 (entry-path (plist-get res :rom))
+                 (sibling-cfg (expand-file-name "id1/config.cfg"
+                                                (expand-file-name "test-quake" roms-dir))))
+            (should (stringp entry-path))
+            (should (file-regular-p entry-path))
+            (should (string-suffix-p "id1/pak0.pak" entry-path))
+            (should (file-regular-p sibling-cfg))
+            (should (equal (egfx-retro-game-installed-path "test-quake") entry-path))
+            (with-temp-buffer
+              (insert-file-contents-literally entry-path)
+              (should (equal (buffer-string) "PACK-TEST-DATA"))))
+          ;; Install multi-file .tar.gz via file:// URL preserving nested directories.
+          (let* ((res (egfx-retro-install-game "test-tar" nil))
+                 (entry-path (plist-get res :rom)))
+            (should (stringp entry-path))
+            (should (file-regular-p entry-path))
+            (should (string-suffix-p "data/sky.cpt" entry-path))
+            (should (equal (egfx-retro-game-installed-path "test-tar") entry-path)))
+          ;; Launch multi-file game with :core-options and ROM-less game cleanly.
+          (egfx-retro-install-game "test-quake" t)
+          (push (current-buffer) bufs)
+          (should (derived-mode-p 'egfx-retro-mode))
+          (should (string-match-p "Test Quake" (buffer-name)))
+          (egfx-retro-install-game "test-mrboom" t)
+          (push (current-buffer) bufs)
+          (should (derived-mode-p 'egfx-retro-mode))
+          (should (string-match-p "Test MrBoom" (buffer-name))))
+      (dolist (b bufs)
+        (when (buffer-live-p b)
+          (kill-buffer b)))
+      (ignore-errors (delete-directory tmp t)))))
+
+(ert-deftest egfx-retro-test-options-shader-and-save-slots-ui ()
+  (let ((egfx-default-backend 'mock)
+        (egfx-retro-saves-directory (make-temp-file "egfx-retro-slots-" t))
+        (buf nil)
+        (slots-buf nil))
+    (unwind-protect
+        (progn
+          (setq buf (egfx-retro-demo))
+          (should (buffer-live-p buf))
+          (with-current-buffer buf
+            ;; Core options RPC + validation
+            (should (equal (egfx-retro-set-option "tyrquake_resolution" "640x480")
+                           '("tyrquake_resolution" . "640x480")))
+            (should-error (egfx-retro-set-option "   " "on") :type 'user-error)
+            ;; Shader cycling + bilingual HUD reflection
+            (let ((render-hl
+                   (lambda ()
+                     (if (eq (car-safe header-line-format) :eval)
+                         (eval (cadr header-line-format))
+                       (format-mode-line header-line-format)))))
+              (let ((egfx-game-language 'en))
+                (should (string-match-p "Slots" (funcall render-hl)))
+                (should (string-match-p "Pause" (funcall render-hl))))
+              (let ((egfx-game-language 'zh-cn))
+                (should (string-match-p "槽位" (funcall render-hl)))
+                (should (string-match-p "暂停" (funcall render-hl))))
+              (should (eq (egfx-retro-cycle-shader) 'crt))
+              (should (string-match-p "CRT" (funcall render-hl)))
+              (should (eq (egfx-retro-cycle-shader) 'lcd))
+              (should (string-match-p "LCD" (funcall render-hl)))
+              (should (eq (egfx-retro-cycle-shader) 'none)))
+            ;; Unified egfx-game-shell session registration & pause tracking
+            (when (fboundp 'egfx-game-shell-active-sessions)
+              (let ((sess (cl-find buf (egfx-game-shell-active-sessions)
+                                   :key (lambda (s) (plist-get s :buffer)))))
+                (should sess)
+                (should (equal (plist-get sess :game-id) "retro/builtin-demo"))
+                (should-not (plist-get sess :paused)))
+              (egfx-retro-pause t)
+              (let ((sess (cl-find buf (egfx-game-shell-active-sessions)
+                                   :key (lambda (s) (plist-get s :buffer)))))
+                (should (plist-get sess :paused)))
+              (egfx-retro-pause nil))
+            ;; Populate slot 2 state file and companion .tiff thumbnail
+            (let* ((saved (egfx-retro-save-state 2))
+                   (thumb (concat saved ".tiff")))
+              (write-region "STATE-BYTES" nil saved)
+              (write-region "II*\0" nil thumb)
+              (let* ((slots (egfx-retro-state-slots))
+                     (s2 (nth 2 slots)))
+                (should (eq (plist-get s2 :exists) t))
+                (should (equal (plist-get s2 :thumbnail) thumb)))
+              ;; Open visual save-slot picker and verify slot listing + thumbnail discovery
+              (setq slots-buf (egfx-retro-save-slots))
+              (should (buffer-live-p slots-buf))
+              (should (string= (buffer-name slots-buf) "*egfx-retro-slots*"))
+              (with-current-buffer slots-buf
+                (let ((txt (buffer-string))
+                      (found-thumb nil))
+                  (should (string-match-p "0" txt))
+                  (should (string-match-p "2" txt))
+                  (should (string-match-p "9" txt))
+                  (should (string-match-p "\\[IMG\\]\\|\\[缩略\\]" txt))
+                  (goto-char (point-min))
+                  (while (and (not found-thumb) (< (point) (point-max)))
+                    (let ((v (get-text-property (point) 'egfx-retro-slot-thumb)))
+                      (when (equal v thumb)
+                        (setq found-thumb v)))
+                    (goto-char (or (next-single-property-change (point) 'egfx-retro-slot-thumb)
+                                   (point-max))))
+                  (should (equal found-thumb thumb)))
+                ;; Pressing '2' + 'd' deletes both state file and companion .tiff
+                (funcall (lookup-key (current-local-map) (kbd "2")))
+                (funcall (lookup-key (current-local-map) (kbd "d")))
+                (should-not (file-exists-p saved))
+                (should-not (file-exists-p thumb)))))
+          ;; Killing owner game buffer also cleans up *egfx-retro-slots*
+          (kill-buffer buf)
+          (setq buf nil)
+          (should-not (buffer-live-p slots-buf)))
+      (when (buffer-live-p slots-buf)
+        (kill-buffer slots-buf))
+      (when (buffer-live-p buf)
+        (kill-buffer buf))
+      (ignore-errors (delete-directory egfx-retro-saves-directory t)))))
 
 (provide 'egfx-retro-tests)
 ;;; egfx-retro-tests.el ends here
