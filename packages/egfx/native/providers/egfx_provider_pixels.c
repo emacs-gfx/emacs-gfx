@@ -1,4 +1,4 @@
-/* egfx_provider_pixels.c --- Built-in L1 "pixels" provider (pure ABI v3, zero GL)  -*- c-file-style: "linux" -*-
+/* egfx_provider_pixels.c --- Built-in L1 "pixels" provider (pure ABI v3, L0 staging)  -*- c-file-style: "linux" -*-
    Copyright (C) 2026  ETAF contributors
    SPDX-License-Identifier: GPL-3.0-or-later */
 
@@ -14,20 +14,8 @@
 typedef struct {
 	egfx_surface_t *surf;
 	const egfx_host_api_t *host;
-	egfx_gpu_px_t *gpu;
-	egfx_pmutex_t mu;
-	uint8_t *rgba;
-	size_t rgba_cap;
-	uint8_t *scratch;
-	size_t scratch_cap;
-	uint8_t *upload_buf;
-	size_t upload_buf_cap;
 	uint8_t *io_buf;
 	size_t io_buf_cap;
-	int w;
-	int h;
-	uint64_t gen;
-	uint64_t uploaded_gen;
 } px_state_t;
 
 static void *
@@ -35,108 +23,31 @@ px_create (egfx_surface_t *surf, const egfx_host_api_t *host,
            const egfx_gpu_desc_t *gpu, const char *init_args)
 {
 	(void) init_args;
-	if (!gpu)
+	if (!gpu || !host || !host->upload_pixels)
 		return NULL;
 	px_state_t *st = calloc(1, sizeof *st);
 	if (!st)
 		return NULL;
 	st->surf = surf;
 	st->host = host;
-	egfx_pmutex_init(&st->mu);
-
-	st->gpu = egfx_gpu_px_create(gpu);
-	if (!st->gpu) {
-		egfx_pmutex_destroy(&st->mu);
-		free(st);
-		return NULL;
-	}
 	return st;
-}
-
-static void
-px_resize (void *user, int phys_w, int phys_h, double scale)
-{
-	(void) scale;
-	px_state_t *st = (px_state_t *) user;
-	if (st && st->gpu)
-		egfx_gpu_px_resize(st->gpu, phys_w, phys_h);
 }
 
 static bool
 px_needs_redraw (void *user)
 {
-	px_state_t *st = (px_state_t *) user;
-	if (!st)
-		return false;
-	egfx_pmutex_lock(&st->mu);
-	bool dirty = (st->gen != st->uploaded_gen);
-	egfx_pmutex_unlock(&st->mu);
-	return dirty;
-}
-
-static void
-px_sync_upload (px_state_t *st)
-{
-	bool need_upload = false;
-	int pw = 0, ph = 0;
-	uint64_t g = 0;
-	egfx_pmutex_lock(&st->mu);
-	if (st->rgba && st->w > 0 && st->h > 0 && st->gen != st->uploaded_gen) {
-		/* Swap staging pointers under lock for zero-malloc/zero-memcpy upload. */
-		uint8_t *tmp_ptr = st->upload_buf;
-		size_t tmp_cap = st->upload_buf_cap;
-		st->upload_buf = st->rgba;
-		st->upload_buf_cap = st->rgba_cap;
-		st->rgba = tmp_ptr;
-		st->rgba_cap = tmp_cap;
-		pw = st->w;
-		ph = st->h;
-		g = st->gen;
-		need_upload = true;
-	}
-	egfx_pmutex_unlock(&st->mu);
-
-	if (!need_upload || !st->upload_buf)
-		return;
-	egfx_gpu_px_upload(st->gpu, st->upload_buf, pw, ph);
-	egfx_pmutex_lock(&st->mu);
-	st->uploaded_gen = g;
-	egfx_pmutex_unlock(&st->mu);
+	(void) user;
+	/* L0 egfx_core_needs_redraw tracks host->upload_pixels staged_gen directly. */
+	return false;
 }
 
 static bool
 px_render (void *user, int phys_w, int phys_h, bool visible)
 {
-	px_state_t *st = (px_state_t *) user;
-	if (!st || !st->gpu || !visible || phys_w <= 0 || phys_h <= 0)
-		return false;
-	px_sync_upload(st);
-
-	egfx_surface_state_t ss;
-	st->host->get_surface_state(st->surf, &ss);
-	egfx_gpu_px_set_present_mode(st->gpu, ss.fit_mode, ss.filter_mode);
-	float clear_rgba[4] = {
-		ss.bg_rgba[0], ss.bg_rgba[1], ss.bg_rgba[2],
-		ss.transparent ? 0.0f : ss.bg_rgba[3]
-	};
-	return egfx_gpu_px_render(st->gpu, phys_w, phys_h, clear_rgba);
-}
-
-static bool
-px_grab_rgba (void *user, int w, int h, uint8_t *dst_rgba)
-{
-	px_state_t *st = (px_state_t *) user;
-	if (!st || !st->gpu || !dst_rgba || w <= 0 || h <= 0)
-		return false;
-	px_sync_upload(st);
-	egfx_surface_state_t ss;
-	st->host->get_surface_state(st->surf, &ss);
-	egfx_gpu_px_set_present_mode(st->gpu, ss.fit_mode, ss.filter_mode);
-	float clear_rgba[4] = {
-		ss.bg_rgba[0], ss.bg_rgba[1], ss.bg_rgba[2],
-		ss.transparent ? 0.0f : ss.bg_rgba[3]
-	};
-	return egfx_gpu_px_grab(st->gpu, w, h, clear_rgba, dst_rgba);
+	(void) user; (void) phys_w; (void) phys_h; (void) visible;
+	/* Non-NULL render keeps this a native-gpu surface; returning false delegates
+	   presentation to L0's shared pixel blitter for host->upload_pixels frames. */
+	return false;
 }
 
 static FILE *
@@ -189,81 +100,10 @@ px_stage_bytes (px_state_t *st, const uint8_t *bytes, size_t blen,
 		snprintf(err_buf, err_cap, "Invalid pixel buffer dimensions or byte length");
 		return false;
 	}
-	size_t need = (size_t) w * (size_t) h * 4u;
-
-	/* Borrow scratch buffer so conversion runs outside st->mu without blocking render. */
-	egfx_pmutex_lock(&st->mu);
-	uint8_t *copy = st->scratch;
-	size_t cap = st->scratch_cap;
-	st->scratch = NULL;
-	st->scratch_cap = 0;
-	egfx_pmutex_unlock(&st->mu);
-
-	if (cap < need) {
-		uint8_t *nb = realloc(copy, need);
-		if (!nb) {
-			egfx_pmutex_lock(&st->mu);
-			if (!st->scratch) { st->scratch = copy; st->scratch_cap = cap; }
-			else free(copy);
-			egfx_pmutex_unlock(&st->mu);
-			snprintf(err_buf, err_cap, "Out of memory");
-			return false;
-		}
-		copy = nb;
-		cap = need;
+	if (!st->host->upload_pixels(st->surf, bytes, w, h, row_stride, fmt)) {
+		snprintf(err_buf, err_cap, "Failed to stage pixels");
+		return false;
 	}
-
-	if (fmt == EGFX_PIXEL_RGBA8 && row_stride == w * 4) {
-		memcpy(copy, bytes, need);
-	} else {
-		for (int y = 0; y < h; y++) {
-			const uint8_t *src = bytes + (size_t) y * (size_t) row_stride;
-			uint8_t *dst = copy + (size_t) y * (size_t) w * 4u;
-			if (fmt == EGFX_PIXEL_RGBA8) {
-				memcpy(dst, src, (size_t) w * 4u);
-			} else if (fmt == EGFX_PIXEL_BGRA8) {
-				for (int x = 0; x < w; x++) {
-					dst[x * 4 + 0] = src[x * 4 + 2];
-					dst[x * 4 + 1] = src[x * 4 + 1];
-					dst[x * 4 + 2] = src[x * 4 + 0];
-					dst[x * 4 + 3] = src[x * 4 + 3];
-				}
-			} else if (fmt == EGFX_PIXEL_RGB24) {
-				for (int x = 0; x < w; x++) {
-					dst[x * 4 + 0] = src[x * 3 + 0];
-					dst[x * 4 + 1] = src[x * 3 + 1];
-					dst[x * 4 + 2] = src[x * 3 + 2];
-					dst[x * 4 + 3] = 255;
-				}
-			} else {
-				for (int x = 0; x < w; x++) {
-					uint8_t g = src[x];
-					dst[x * 4 + 0] = g;
-					dst[x * 4 + 1] = g;
-					dst[x * 4 + 2] = g;
-					dst[x * 4 + 3] = 255;
-				}
-			}
-		}
-	}
-
-	egfx_pmutex_lock(&st->mu);
-	uint8_t *old = st->rgba;
-	size_t old_cap = st->rgba_cap;
-	st->rgba = copy;
-	st->rgba_cap = cap;
-	st->w = w;
-	st->h = h;
-	st->gen++;
-	if (!st->scratch) {
-		st->scratch = old;
-		st->scratch_cap = old_cap;
-		old = NULL;
-	}
-	egfx_pmutex_unlock(&st->mu);
-	free(old);
-	if (st->host && st->host->request_redraw)
-		st->host->request_redraw(st->surf);
 	return true;
 }
 
@@ -352,23 +192,8 @@ px_call (void *user, const char *method,
 			out_result->as.b = false;
 			return true;
 		}
-		if (fmt == EGFX_PIXEL_RGBA8 && row_stride == w * 4) {
-			egfx_pmutex_lock(&st->mu);
-			uint8_t *tmp_ptr = st->rgba;
-			size_t tmp_cap = st->rgba_cap;
-			st->rgba = st->io_buf;
-			st->rgba_cap = st->io_buf_cap;
-			st->io_buf = tmp_ptr;
-			st->io_buf_cap = tmp_cap;
-			st->w = w;
-			st->h = h;
-			st->gen++;
-			egfx_pmutex_unlock(&st->mu);
-			if (st->host && st->host->request_redraw)
-				st->host->request_redraw(st->surf);
-		} else if (!px_stage_bytes(st, st->io_buf, got, w, h, fmt, stride, err_buf, err_cap)) {
+		if (!px_stage_bytes(st, st->io_buf, got, w, h, fmt, stride, err_buf, err_cap))
 			return false;
-		}
 		out_result->kind = EGFX_VAL_BOOL;
 		out_result->as.b = true;
 		return true;
@@ -383,15 +208,7 @@ px_destroy (void *user)
 	px_state_t *st = (px_state_t *) user;
 	if (!st)
 		return;
-	if (st->gpu) {
-		egfx_gpu_px_destroy(st->gpu);
-		st->gpu = NULL;
-	}
-	free(st->rgba);
-	free(st->scratch);
-	free(st->upload_buf);
 	free(st->io_buf);
-	egfx_pmutex_destroy(&st->mu);
 	free(st);
 }
 
@@ -399,10 +216,10 @@ const egfx_provider_vtable_t egfx_provider_pixels_vtable = {
 	.abi_version  = EGFX_ABI_VERSION,
 	.name         = "pixels",
 	.create       = px_create,
-	.resize       = px_resize,
+	.resize       = NULL,
 	.render       = px_render,
 	.needs_redraw = px_needs_redraw,
 	.call         = px_call,
-	.grab_rgba    = px_grab_rgba,
+	.grab_rgba    = NULL,
 	.destroy      = px_destroy,
 };

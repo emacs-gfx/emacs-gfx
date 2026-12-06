@@ -66,7 +66,7 @@ void main() {
     vec2 bmin = vec2(0.0);
     vec2 bmax = log_res;
 
-    if (kind == 1 || kind == 2 || kind == 8) {
+    if (kind == 1 || kind == 2) {
         bmin = vec2(c0.y, c0.z) - pad;
         bmax = vec2(c0.y + c0.w, c0.z + c1.x) + pad;
     } else if (kind == 9) {

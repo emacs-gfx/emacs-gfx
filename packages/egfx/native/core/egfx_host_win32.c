@@ -939,12 +939,13 @@ w32_render_thread (LPVOID arg)
 			egfx_mutex_lock(&h->surf->mu);
 			h->surf->phys_w = dw; h->surf->phys_h = dh; h->surf->scale = sc;
 			egfx_mutex_unlock(&h->surf->mu);
-			if (egfx_core_render_surface(h->surf, dw, dh)) {
+			egfx_render_status_t st = egfx_core_render_surface(h->surf, dw, dh);
+			if (st == EGFX_RENDER_PRESENTED) {
 				last_render_failed = false;
 				QueryPerformanceCounter(&last_frame_qpc);
 				atomic_fetch_add_explicit(&h->surf->frames, 1, memory_order_relaxed);
 			} else {
-				last_render_failed = true;
+				last_render_failed = (st == EGFX_RENDER_BUSY);
 			}
 		} else if (!vis && was_dirty && h->surf) {
 			egfx_core_drain_hidden(h->surf);
@@ -1010,8 +1011,24 @@ w32_restore_emacs_focus (egfx_host_t *h)
 	if (!h || !h->hwnd || !h->parent_hwnd)
 		return;
 	HWND foc = GetFocus();
-	if (foc && (foc == h->hwnd || IsChild(h->hwnd, foc)))
-		SetFocus(h->parent_hwnd);
+	DWORD foc_tid = 0;
+	if (!foc) {
+		GUITHREADINFO gti;
+		memset(&gti, 0, sizeof gti);
+		gti.cbSize = sizeof gti;
+		if (GetGUIThreadInfo(0, &gti) && gti.hwndFocus) {
+			foc = gti.hwndFocus;
+			foc_tid = GetWindowThreadProcessId(foc, NULL);
+		}
+	}
+	if (!foc || (foc != h->hwnd && !IsChild(h->hwnd, foc)))
+		return;
+	DWORD cur_tid = GetCurrentThreadId();
+	bool attached = (foc_tid != 0 && foc_tid != cur_tid
+	                 && AttachThreadInput(cur_tid, foc_tid, TRUE) != 0);
+	SetFocus(h->parent_hwnd);
+	if (attached)
+		AttachThreadInput(cur_tid, foc_tid, FALSE);
 }
 
 egfx_host_t *
@@ -1479,38 +1496,23 @@ egfx_host_set_cursor (egfx_host_t *h, int cursor_kind)
 	}
 }
 
-typedef struct {
-	egfx_host_t *h;
-	bool focused;
-} w32_focus_req_t;
-
-static bool
-w32_set_focus_cb (void *arg)
+bool
+egfx_host_set_focus (egfx_host_t *h, bool focused)
 {
-	w32_focus_req_t *req = (w32_focus_req_t *) arg;
-	egfx_host_t *h = req->h;
-	if (!h || !h->hwnd)
+	if (!h || !h->hwnd || atomic_load_explicit(&h->destroyed, memory_order_acquire))
 		return false;
-	if (req->focused) {
+	if (focused) {
 		if (!IsWindowVisible(h->hwnd) || !h->parent_hwnd)
 			return false;
 		HWND root = GetAncestor(h->parent_hwnd, GA_ROOT);
 		if (GetForegroundWindow() != (root ? root : h->parent_hwnd))
 			return false;
 		SetFocus(h->hwnd);
-		return GetFocus() == h->hwnd;
+		HWND foc = GetFocus();
+		return foc == h->hwnd || (foc && IsChild(h->hwnd, foc));
 	}
 	if (h->pointer_locked)
 		w32_set_pointer_lock(h, h->hwnd, false);
 	w32_restore_emacs_focus(h);
 	return true;
-}
-
-bool
-egfx_host_set_focus (egfx_host_t *h, bool focused)
-{
-	if (!h || atomic_load_explicit(&h->destroyed, memory_order_acquire))
-		return false;
-	w32_focus_req_t req = { h, focused };
-	return egfx_host_run_on_gpu(h, w32_set_focus_cb, &req);
 }

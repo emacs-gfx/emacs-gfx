@@ -108,7 +108,7 @@ struct egfx_host {
 	atomic_int destroyed;
 	atomic_int visible;
 	atomic_int pending_redraw;
-	CFTimeInterval last_present_time;
+	atomic_int busy_retries;
 	double last_x, last_y, last_w, last_h, last_scale;
 	double last_cx, last_cy, last_cw, last_ch;
 	double last_opacity, last_corner;
@@ -180,6 +180,23 @@ egfx_macos_point_in_hole (const egfx_host_t *h, NSView *clip_view, NSPoint pt_in
 }
 
 static void egfx_macos_present_visible (egfx_host_t *h);
+
+static NSView *
+egfx_macos_find_focusable_subview (NSView *root)
+{
+	if (!root)
+		return nil;
+	for (NSView *sub in root.subviews) {
+		if (sub.isHidden)
+			continue;
+		if (sub.acceptsFirstResponder)
+			return sub;
+		NSView *found = egfx_macos_find_focusable_subview(sub);
+		if (found)
+			return found;
+	}
+	return nil;
+}
 
 static void
 egfx_macos_restore_emacs_focus (NSView *view)
@@ -654,27 +671,33 @@ egfx_macos_present_visible (egfx_host_t *h)
 		h->surf->scale = (double) s;
 		egfx_mutex_unlock(&h->surf->mu);
 
-		if (egfx_core_render_surface(h->surf, pw, ph)) {
-			h->last_present_time = CACurrentMediaTime();
+		enum { EGFX_MACOS_MAX_BUSY_RETRIES = 4 };
+		egfx_render_status_t st = egfx_core_render_surface(h->surf, pw, ph);
+		if (st == EGFX_RENDER_PRESENTED) {
+			atomic_store_explicit(&h->busy_retries, 0, memory_order_release);
 			atomic_fetch_add_explicit(&h->surf->frames, 1, memory_order_relaxed);
-		} else if (atomic_load_explicit(&h->visible, memory_order_acquire)
-		           && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
-		           && atomic_exchange_explicit(&h->pending_redraw, 1, memory_order_acq_rel) == 0) {
-			/* Drawable pool was momentarily busy (allowsNextDrawableTimeout=NO):
-			   retry after 8ms on the main queue instead of stalling Emacs for 1s. */
-			egfx_surface_t *surf = h->surf;
-			egfx_surface_retain(surf);
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC),
-			               dispatch_get_main_queue(), ^{
-				if (!atomic_load_explicit(&surf->destroyed, memory_order_acquire)
-				    && surf->host == h
-				    && !atomic_load_explicit(&h->destroyed, memory_order_acquire)) {
-					atomic_store_explicit(&h->pending_redraw, 0, memory_order_release);
-					if (atomic_load_explicit(&h->visible, memory_order_acquire))
-						egfx_macos_present_visible(h);
-				}
-				egfx_surface_release(surf);
-			});
+		} else if (st == EGFX_RENDER_BUSY
+		           && atomic_load_explicit(&h->visible, memory_order_acquire)
+		           && !atomic_load_explicit(&h->destroyed, memory_order_acquire)) {
+			int retry = atomic_fetch_add_explicit(&h->busy_retries, 1, memory_order_acq_rel);
+			if (retry < EGFX_MACOS_MAX_BUSY_RETRIES
+			    && atomic_exchange_explicit(&h->pending_redraw, 1, memory_order_acq_rel) == 0) {
+				/* Drawable pool was momentarily busy (allowsNextDrawableTimeout=NO):
+				   schedule a bounded 8ms retry on the main queue instead of stalling Emacs. */
+				egfx_surface_t *surf = h->surf;
+				egfx_surface_retain(surf);
+				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC),
+				               dispatch_get_main_queue(), ^{
+					if (!atomic_load_explicit(&surf->destroyed, memory_order_acquire)
+					    && surf->host == h
+					    && !atomic_load_explicit(&h->destroyed, memory_order_acquire)) {
+						atomic_store_explicit(&h->pending_redraw, 0, memory_order_release);
+						if (atomic_load_explicit(&h->visible, memory_order_acquire))
+							egfx_macos_present_visible(h);
+					}
+					egfx_surface_release(surf);
+				});
+			}
 		}
 	}
 }
@@ -1048,6 +1071,7 @@ egfx_host_create (egfx_surface_t *surf)
 		atomic_init(&h->destroyed, 0);
 		atomic_init(&h->visible, 0);
 		atomic_init(&h->pending_redraw, 0);
+		atomic_init(&h->busy_retries, 0);
 		h->last_opacity = -1.0;
 		h->last_corner = -1.0;
 		h->last_z = surf->cfg.z_index;
@@ -1244,8 +1268,10 @@ egfx_host_configure (egfx_host_t *h,
 			if (h->native_container)
 				[CATransaction flush];
 
-			if (!h->native_container && needs_redraw)
+			if (!h->native_container && needs_redraw) {
+				atomic_store_explicit(&h->busy_retries, 0, memory_order_release);
 				egfx_macos_present_visible(h);
+			}
 		}
 		if (!h->native_container) {
 			if (win_changed && h->display_link_ref)
@@ -1273,39 +1299,27 @@ egfx_host_request_redraw (egfx_host_t *h)
 	if (!h || h->native_container
 	    || atomic_load_explicit(&h->destroyed, memory_order_acquire))
 		return;
-	@autoreleasepool {
-		if ([NSThread isMainThread]) {
-			if (atomic_load_explicit(&h->visible, memory_order_acquire)) {
-				if ((CACurrentMediaTime() - h->last_present_time) >= 0.004) {
-					atomic_store_explicit(&h->pending_redraw, 0, memory_order_release);
-					egfx_macos_present_visible(h);
-					return;
-				}
-			} else {
-				atomic_store_explicit(&h->pending_redraw, 0, memory_order_release);
-				egfx_macos_drain_hidden(h);
-				return;
-			}
-		}
-		if (atomic_exchange_explicit(&h->pending_redraw, 1, memory_order_acq_rel) != 0)
-			return;
-		egfx_surface_t *surf = h->surf;
-		if (!surf)
-			return;
-		egfx_surface_retain(surf);
-		dispatch_async(dispatch_get_main_queue(), ^{
-			if (!atomic_load_explicit(&surf->destroyed, memory_order_acquire)
-			    && surf->host == h
-			    && !atomic_load_explicit(&h->destroyed, memory_order_acquire)) {
-				atomic_store_explicit(&h->pending_redraw, 0, memory_order_release);
-				if (atomic_load_explicit(&h->visible, memory_order_acquire))
-					egfx_macos_present_visible(h);
-				else
-					egfx_macos_drain_hidden(h);
-			}
-			egfx_surface_release(surf);
-		});
+	atomic_store_explicit(&h->busy_retries, 0, memory_order_release);
+	if (atomic_exchange_explicit(&h->pending_redraw, 1, memory_order_acq_rel) != 0)
+		return;
+	egfx_surface_t *surf = h->surf;
+	if (!surf) {
+		atomic_store_explicit(&h->pending_redraw, 0, memory_order_release);
+		return;
 	}
+	egfx_surface_retain(surf);
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (!atomic_load_explicit(&surf->destroyed, memory_order_acquire)
+		    && surf->host == h
+		    && !atomic_load_explicit(&h->destroyed, memory_order_acquire)) {
+			atomic_store_explicit(&h->pending_redraw, 0, memory_order_release);
+			if (atomic_load_explicit(&h->visible, memory_order_acquire))
+				egfx_macos_present_visible(h);
+			else
+				egfx_macos_drain_hidden(h);
+		}
+		egfx_surface_release(surf);
+	});
 }
 
 void
@@ -1344,7 +1358,9 @@ egfx_host_set_focus (egfx_host_t *h, bool focused)
 		@autoreleasepool {
 			if (atomic_load_explicit(&h->destroyed, memory_order_acquire))
 				return;
-			NSView *view = (__bridge NSView *) h->host_view_ref;
+			NSView *view = h->native_container
+				? (__bridge NSView *) h->clip_view_ref
+				: (__bridge NSView *) h->host_view_ref;
 			if (!view || !view.window)
 				return;
 			if (focused) {
@@ -1361,10 +1377,19 @@ egfx_host_set_focus (egfx_host_t *h, bool focused)
 					return;
 				if (!win.isKeyWindow && kw != nil && kw != win)
 					return;
-				if (h->last_keyboard_mode != EGFX_KEYBOARD_RAW
+				if (!h->native_container
+				    && h->last_keyboard_mode != EGFX_KEYBOARD_RAW
 				    && h->last_pointer_mode != EGFX_POINTER_LOCK)
 					return;
-				ok = ([win makeFirstResponder:view] != NO);
+				NSView *target = view;
+				if (h->native_container) {
+					NSView *child = egfx_macos_find_focusable_subview(view);
+					if (child)
+						target = child;
+					else if (view.subviews.count > 0)
+						target = view.subviews.firstObject;
+				}
+				ok = ([win makeFirstResponder:target] != NO);
 			} else {
 				if (h->pointer_locked)
 					egfx_macos_set_pointer_lock(h, false);

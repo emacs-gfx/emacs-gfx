@@ -80,7 +80,6 @@ static const char k_hlsl_d2[] =
 "\n"
 "StructuredBuffer<float4> u_cmds   : register(t0);\n"
 "StructuredBuffer<float4> u_groups : register(t1);\n"
-"Texture2D<float>         u_font   : register(t2);\n"
 "\n"
 "struct D2Out {\n"
 "  float4 pos                        : SV_Position;\n"
@@ -134,7 +133,7 @@ static const char k_hlsl_d2[] =
 "  float2 log_res = u_res / max(u_scale, 0.001f);\n"
 "  float2 bmin = float2(0.0f, 0.0f);\n"
 "  float2 bmax = log_res;\n"
-"  if (kind == 1 || kind == 2 || kind == 8) {\n"
+"  if (kind == 1 || kind == 2) {\n"
 "    bmin = float2(c0.y, c0.z) - float2(pad, pad);\n"
 "    bmax = float2(c0.y + c0.w, c0.z + c1.x) + float2(pad, pad);\n"
 "  } else if (kind == 9) {\n"
@@ -317,18 +316,6 @@ static const char k_hlsl_d2[] =
 "  }\n"
 "  fill.a *= gop;\n"
 "  stroke.a *= gop;\n"
-"  if (kind == 8) {\n"
-"    float2 uv = (v_px - float2(c0.y, c0.z)) / max(float2(c0.w, c1.x), float2(1e-4f, 1e-4f));\n"
-"    if (uv.x < 0.0f || uv.x >= 1.0f || uv.y < 0.0f || uv.y >= 1.0f)\n"
-"      discard;\n"
-"    int ch = clamp((int)(c2.y + 0.5f) - 32, 0, 94);\n"
-"    int gx = clamp((int)floor(uv.x * 8.0f), 0, 7);\n"
-"    int gy = clamp((int)floor(uv.y * 8.0f), 0, 7);\n"
-"    float a = u_font.Load(int3(ch * 8 + gx, gy, 0));\n"
-"    if (a <= 0.1f) discard;\n"
-"    float oa = fill.a * a;\n"
-"    return float4(fill.rgb * oa, oa);\n"
-"  }\n"
 "  float aa = (0.75f / max(u_scale, 1.0f)) / gsc;\n"
 "  float lw = c2.z;\n"
 "  float d = 1e6f;\n"
@@ -1090,8 +1077,6 @@ struct egfx_gpu_2d {
 	ID3D11RenderTargetView *sc_rtv;
 	int sc_w, sc_h;
 
-	ID3D11Texture2D *font_tex;
-	ID3D11ShaderResourceView *font_srv;
 	ID3D11Texture2D *atlas_tex;
 	ID3D11ShaderResourceView *atlas_srv;
 	ID3D11Texture2D *img_texs[EGFX_D3D_IMG_SLOTS];
@@ -1125,45 +1110,6 @@ struct egfx_gpu_2d {
 };
 
 static bool
-d3d_create_font_tex (ID3D11Device *dev, const uint8_t font8x8[95][8],
-                     ID3D11Texture2D **out_tex, ID3D11ShaderResourceView **out_srv)
-{
-	const int w = 95 * 8, h = 8;
-	uint8_t *px = calloc((size_t) w * (size_t) h, 1);
-	if (!px)
-		return false;
-	for (int ch = 0; ch < 95; ch++) {
-		for (int row = 0; row < 8; row++) {
-			uint8_t bits = font8x8[ch][row];
-			for (int col = 0; col < 8; col++)
-				px[row * w + ch * 8 + col] = (bits & (0x80u >> col)) ? 255 : 0;
-		}
-	}
-	D3D11_TEXTURE2D_DESC td;
-	memset(&td, 0, sizeof td);
-	td.Width = (UINT) w;
-	td.Height = (UINT) h;
-	td.MipLevels = 1;
-	td.ArraySize = 1;
-	td.Format = DXGI_FORMAT_R8_UNORM;
-	td.SampleDesc.Count = 1;
-	td.Usage = D3D11_USAGE_IMMUTABLE;
-	td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-	D3D11_SUBRESOURCE_DATA init = { px, (UINT) w, 0 };
-	HRESULT hr = ID3D11Device_CreateTexture2D(dev, &td, &init, out_tex);
-	free(px);
-	if (FAILED(hr) || !*out_tex)
-		return false;
-	hr = ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *) *out_tex, NULL, out_srv);
-	if (FAILED(hr) || !*out_srv) {
-		ID3D11Texture2D_Release(*out_tex);
-		*out_tex = NULL;
-		return false;
-	}
-	return true;
-}
-
-static bool
 d3d_ensure_atlas (egfx_gpu_2d_t *g)
 {
 	if (g->atlas_tex && g->atlas_srv)
@@ -1190,7 +1136,7 @@ d3d_ensure_atlas (egfx_gpu_2d_t *g)
 }
 
 egfx_gpu_2d_t *
-egfx_gpu_2d_create (const egfx_gpu_desc_t *gpu, const uint8_t font8x8[95][8])
+egfx_gpu_2d_create (const egfx_gpu_desc_t *gpu)
 {
 	if (!gpu || gpu->api != EGFX_GPU_D3D11
 	    || !gpu->d3d11_device || !gpu->d3d11_context || !gpu->dxgi_swapchain)
@@ -1205,10 +1151,6 @@ egfx_gpu_2d_create (const egfx_gpu_desc_t *gpu, const uint8_t font8x8[95][8])
 		return NULL;
 	g->sh = sh;
 	g->sc = (IDXGISwapChain1 *) gpu->dxgi_swapchain;
-	if (!d3d_create_font_tex(sh->dev, font8x8, &g->font_tex, &g->font_srv)) {
-		free(g);
-		return NULL;
-	}
 	float id_grp[8] = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
 	egfx_gpu_2d_upload_groups(g, id_grp, 1);
 	return g;
@@ -1441,13 +1383,11 @@ egfx_gpu_2d_draw_shapes (egfx_gpu_2d_t *g, int phys_w, int phys_h,
 
 	if (g->bound_pipe != 1) {
 		ID3D11ShaderResourceView *vs_srvs[2] = { g->shape_srv, g->group_srv };
-		ID3D11ShaderResourceView *ps_srvs[3] = { NULL, NULL, g->font_srv };
 		ID3D11DeviceContext_VSSetShader(sh->ctx, sh->d2_vs, NULL, 0);
 		ID3D11DeviceContext_PSSetShader(sh->ctx, sh->d2_fs, NULL, 0);
 		ID3D11DeviceContext_VSSetConstantBuffers(sh->ctx, 0, 1, &sh->cb_d2);
 		ID3D11DeviceContext_PSSetConstantBuffers(sh->ctx, 0, 1, &sh->cb_d2);
 		ID3D11DeviceContext_VSSetShaderResources(sh->ctx, 0, 2, vs_srvs);
-		ID3D11DeviceContext_PSSetShaderResources(sh->ctx, 0, 3, ps_srvs);
 		g->bound_pipe = 1;
 	}
 	ID3D11DeviceContext_DrawInstanced(sh->ctx, 4, (UINT) count, 0, 0);
@@ -1595,8 +1535,6 @@ egfx_gpu_2d_destroy (egfx_gpu_2d_t *g)
 	EnterCriticalSection(&g->sh->ctx_mu);
 	d3d_grab_release(&g->grab);
 	if (g->sc_rtv)    ID3D11RenderTargetView_Release(g->sc_rtv);
-	if (g->font_srv)  ID3D11ShaderResourceView_Release(g->font_srv);
-	if (g->font_tex)  ID3D11Texture2D_Release(g->font_tex);
 	if (g->atlas_srv) ID3D11ShaderResourceView_Release(g->atlas_srv);
 	if (g->atlas_tex) ID3D11Texture2D_Release(g->atlas_tex);
 	for (int i = 0; i < EGFX_D3D_IMG_SLOTS; i++) {

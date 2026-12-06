@@ -391,12 +391,6 @@ egfx_surface_pop_events_ex (egfx_surface_t *s, egfx_queued_event_t *out,
 	return n;
 }
 
-int
-egfx_surface_pop_events (egfx_surface_t *s, egfx_queued_event_t *out, int max_n)
-{
-	return egfx_surface_pop_events_ex(s, out, max_n, NULL);
-}
-
 /* -------------------------------------------------------------------------
    Global C Provider registry & host ABI v2 table
    ------------------------------------------------------------------------- */
@@ -452,6 +446,8 @@ egfx_store_staged_rgba (egfx_surface_t *s, const uint8_t *bytes,
                         egfx_pixel_format_t format)
 {
 	if (!s || !bytes || width <= 0 || height <= 0 || width > 8192 || height > 8192)
+		return false;
+	if (format < EGFX_PIXEL_RGBA8 || format > EGFX_PIXEL_GRAY8)
 		return false;
 	int bpp = (format == EGFX_PIXEL_RGB24) ? 3 : (format == EGFX_PIXEL_GRAY8) ? 1 : 4;
 	int row_stride = stride > 0 ? stride : (width * bpp);
@@ -526,7 +522,7 @@ egfx_store_staged_rgba (egfx_surface_t *s, const uint8_t *bytes,
 	s->staged_cap = cap;
 	s->staged_w = width;
 	s->staged_h = height;
-	s->staged_gen++;
+	atomic_fetch_add_explicit(&s->staged_gen, 1, memory_order_release);
 	if (!s->staged_scratch) {
 		s->staged_scratch = old;
 		s->staged_scratch_cap = old_cap;
@@ -574,8 +570,7 @@ abi_upload_pixels (egfx_surface_t *surf, const uint8_t *bytes,
 	if (!surf || atomic_load_explicit(&surf->destroyed, memory_order_acquire))
 		return false;
 	bool ok = egfx_store_staged_rgba(surf, bytes, width, height, stride, format);
-	if (ok && !atomic_load_explicit(&surf->destroyed, memory_order_acquire)
-	    && !atomic_load_explicit(&surf->in_render, memory_order_acquire)) {
+	if (ok && !atomic_load_explicit(&surf->destroyed, memory_order_acquire)) {
 		egfx_mutex_lock(&surf->mu);
 		egfx_host_t *h = surf->host;
 		egfx_mutex_unlock(&surf->mu);
@@ -1224,8 +1219,9 @@ f_surface_create (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data
 	atomic_init(&s->refcount, 1);
 	atomic_init(&s->destroyed, 0);
 	atomic_init(&s->visible, 0);
-	atomic_init(&s->in_render, 0);
 	atomic_init(&s->frames, 0);
+	atomic_init(&s->staged_gen, 0);
+	atomic_init(&s->blit_uploaded_gen, 0);
 	s->scale = 1.0;
 	s->vtable = vt;
 	s->native_container = native_container;
@@ -1286,7 +1282,7 @@ swap_provider_on_gpu (void *raw)
 	s->staged_cap = 0;
 	s->staged_w = 0;
 	s->staged_h = 0;
-	s->staged_gen = 0;
+	atomic_store_explicit(&s->staged_gen, 0, memory_order_release);
 	egfx_mutex_unlock(&s->mu);
 	free(s->init_args);
 	s->init_args = ctx->new_args;

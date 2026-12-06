@@ -483,13 +483,12 @@ vk_get_shared (const egfx_gpu_desc_t *gpu)
 			goto fail;
 	}
 	{
-		VkDescriptorSetLayoutBinding b[3] = {
+		VkDescriptorSetLayoutBinding b[2] = {
 			{ 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL },
 			{ 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL },
-			{ 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL },
 		};
 		VkDescriptorSetLayoutCreateInfo ci = {
-			VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 3, b
+			VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 2, b
 		};
 		if (sh.vkCreateDescriptorSetLayout(sh.dev, &ci, NULL, &sh.dsl_d2) != VK_SUCCESS)
 			goto fail;
@@ -1518,7 +1517,6 @@ struct egfx_gpu_2d {
 	vk_sc_t sc;
 	vk_uploader_t up;
 
-	vk_tex_t font_tex;
 	vk_tex_t atlas_tex;
 	bool atlas_ready;
 	vk_tex_t img_texs[EGFX_VK_IMG_SLOTS];
@@ -1585,14 +1583,11 @@ static void
 vk_2d_update_d2_ds (egfx_gpu_2d_t *g, int s)
 {
 	egfx_vk_shared_t *sh = g->sh;
-	if (!g->shape_bufs[s].buf || !g->group_bufs[s].buf || !g->font_tex.view)
+	if (!g->shape_bufs[s].buf || !g->group_bufs[s].buf)
 		return;
 	VkDescriptorBufferInfo b0 = { g->shape_bufs[s].buf, 0, VK_WHOLE_SIZE };
 	VkDescriptorBufferInfo b1 = { g->group_bufs[s].buf, 0, VK_WHOLE_SIZE };
-	VkDescriptorImageInfo  i2 = {
-		sh->nearest_samp, g->font_tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-	};
-	VkWriteDescriptorSet w[3];
+	VkWriteDescriptorSet w[2];
 	memset(w, 0, sizeof w);
 	w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 	w[0].dstSet = g->d2_ds[s];
@@ -1608,14 +1603,7 @@ vk_2d_update_d2_ds (egfx_gpu_2d_t *g, int s)
 	w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	w[1].pBufferInfo = &b1;
 
-	w[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	w[2].dstSet = g->d2_ds[s];
-	w[2].dstBinding = 2;
-	w[2].descriptorCount = 1;
-	w[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	w[2].pImageInfo = &i2;
-
-	sh->vkUpdateDescriptorSets(sh->dev, 3, w, 0, NULL);
+	sh->vkUpdateDescriptorSets(sh->dev, 2, w, 0, NULL);
 }
 
 static void
@@ -1790,7 +1778,7 @@ vk_2d_flush_atlas_sync (egfx_gpu_2d_t *g)
 }
 
 egfx_gpu_2d_t *
-egfx_gpu_2d_create (const egfx_gpu_desc_t *gpu, const uint8_t font8x8[95][8])
+egfx_gpu_2d_create (const egfx_gpu_desc_t *gpu)
 {
 	egfx_vk_shared_t *sh = vk_get_shared(gpu);
 	if (!sh || gpu->vk_surface == VK_NULL_HANDLE)
@@ -1803,33 +1791,12 @@ egfx_gpu_2d_create (const egfx_gpu_desc_t *gpu, const uint8_t font8x8[95][8])
 	if (!vk_uploader_init(sh, &g->up))
 		goto fail;
 
-	/* Upload 8x8 bitmap ASCII font texture (760x8 R8_UNORM). */
-	{
-		const int fw = 95 * 8, fh = 8;
-		uint8_t *px = calloc((size_t) fw * (size_t) fh, 1);
-		if (!px)
-			goto fail;
-		for (int ch = 0; ch < 95; ch++) {
-			for (int row = 0; row < 8; row++) {
-				uint8_t bits = font8x8[ch][row];
-				for (int col = 0; col < 8; col++)
-					px[row * fw + ch * 8 + col] = (bits & (0x80u >> col)) ? 255 : 0;
-			}
-		}
-		bool ok = vk_tex_create(sh, &g->font_tex, VK_FORMAT_R8_UNORM, fw, fh,
-		                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
-			&& vk_upload_tex_region(sh, &g->up, &g->font_tex, 0, 0, fw, fh, 1u, px);
-		free(px);
-		if (!ok)
-			goto fail;
-	}
-
 	/* Descriptor pool: d2_ds[2] + lbl_ds[2] + img_ds[128]. */
 	{
 		VkDescriptorPoolSize ps[2] = {
 			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (uint32_t) (EGFX_VK_INFLIGHT * 3) },
 			{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			  (uint32_t) (EGFX_VK_INFLIGHT * 2 + EGFX_VK_IMG_SLOTS) },
+			  (uint32_t) (EGFX_VK_INFLIGHT + EGFX_VK_IMG_SLOTS) },
 		};
 		VkDescriptorPoolCreateInfo dpci = {
 			VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0,
@@ -2467,7 +2434,6 @@ egfx_gpu_2d_destroy (egfx_gpu_2d_t *g)
 
 	vk_grab_destroy(sh, &g->grab);
 	vk_sc_destroy(sh, &g->sc);
-	vk_tex_destroy(sh, &g->font_tex);
 	vk_tex_destroy(sh, &g->atlas_tex);
 	for (int i = 0; i < EGFX_VK_IMG_SLOTS; i++)
 		vk_tex_destroy(sh, &g->img_texs[i]);

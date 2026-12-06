@@ -435,14 +435,6 @@ or a list of `(X Y W H)' frame-relative logical pixel rectangles.")
      (t
       (list 0.0 0.0 0.0 a)))))
 
-(defun egfx--rgba-to-hex (rgba)
-  "Format `(R G B A)' floats in 0..1 into an `#RRGGBBAA' hex string."
-  (format "#%02x%02x%02x%02x"
-          (min 255 (max 0 (round (* 255.0 (nth 0 rgba)))))
-          (min 255 (max 0 (round (* 255.0 (nth 1 rgba)))))
-          (min 255 (max 0 (round (* 255.0 (nth 2 rgba)))))
-          (min 255 (max 0 (round (* 255.0 (nth 3 rgba)))))))
-
 (defun egfx--format-code (format)
   "Map pixel FORMAT symbol to internal C integer."
   (pcase format

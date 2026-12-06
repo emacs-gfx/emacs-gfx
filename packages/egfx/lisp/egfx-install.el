@@ -173,8 +173,10 @@ Returns `(:ok BOOL :path PATH-OR-NIL :error ERR-OR-NIL :registered BOOL)'."
         (progn
           (cond
            ((string-prefix-p "file://" url)
-            (let* ((raw (url-unhex-string
-                         (or (url-filename (url-generic-parse-url url)) "")))
+            (let* ((raw (if (string-match-p "\\`file://[A-Za-z]:" url)
+                            (url-unhex-string (substring url 7))
+                          (url-unhex-string
+                           (or (url-filename (url-generic-parse-url url)) ""))))
                    (src (if (and (eq system-type 'windows-nt)
                                  (string-match-p "\\`/[A-Za-z]:" raw))
                             (substring raw 1)

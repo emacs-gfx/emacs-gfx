@@ -134,13 +134,12 @@ struct egfx_surface {
 
 	/* Lazily created native pixel blitter for `host->upload_pixels' providers */
 	void *blit_px;
-	uint64_t blit_uploaded_gen;
+	atomic_uint_fast64_t blit_uploaded_gen;
 
 	egfx_mutex_t mu;
 	atomic_int refcount;
 	atomic_int destroyed;
 	atomic_int visible;
-	atomic_int in_render;
 	atomic_uint_fast64_t frames;
 
 	egfx_surface_config_t cfg;
@@ -160,7 +159,7 @@ struct egfx_surface {
 	size_t staged_upload_cap;
 	int staged_w;
 	int staged_h;
-	uint64_t staged_gen;
+	atomic_uint_fast64_t staged_gen;
 
 	/* Unified ring buffer of native input + provider semantic events */
 	egfx_queued_event_t ev_queue[EGFX_EVENT_QUEUE_CAP];
@@ -177,7 +176,6 @@ void egfx_surface_release (egfx_surface_t *s);
 void egfx_surface_push_event (egfx_surface_t *s, const egfx_input_event_t *ev);
 void egfx_surface_emit_custom (egfx_surface_t *s, const char *event_type,
                                const egfx_kv_t *fields, size_t nfields);
-int egfx_surface_pop_events (egfx_surface_t *s, egfx_queued_event_t *out, int max_n);
 int egfx_surface_pop_events_ex (egfx_surface_t *s, egfx_queued_event_t *out,
                                 int max_n, bool *out_more);
 void egfx_queued_event_free (egfx_queued_event_t *ev);
@@ -198,9 +196,15 @@ void egfx_core_set_pixel_blitter (const egfx_blitter_ops_t *ops);
 extern void egfx_register_builtin_providers (const egfx_host_api_t *host);
 
 /* L0 surface render / resize / snapshot dispatch & TIFF encoder (egfx_dispatch.c) */
+typedef enum {
+	EGFX_RENDER_IDLE      = 0, /* Nothing to draw (e.g., no staged pixels yet) */
+	EGFX_RENDER_PRESENTED = 1, /* Frame encoded and presented */
+	EGFX_RENDER_BUSY      = 2  /* Transient GPU/drawable unavailability; bounded retry ok */
+} egfx_render_status_t;
+
 bool egfx_core_needs_redraw (egfx_surface_t *s);
 void egfx_core_resize_surface (egfx_surface_t *s, int phys_w, int phys_h, double scale);
-bool egfx_core_render_surface (egfx_surface_t *s, int phys_w, int phys_h);
+egfx_render_status_t egfx_core_render_surface (egfx_surface_t *s, int phys_w, int phys_h);
 void egfx_core_drain_hidden (egfx_surface_t *s);
 bool egfx_core_grab_rgba (egfx_surface_t *s, int w, int h, uint8_t *dst_rgba);
 void egfx_core_destroy_blitter (egfx_surface_t *s);

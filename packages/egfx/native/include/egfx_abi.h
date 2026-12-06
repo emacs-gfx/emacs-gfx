@@ -381,25 +381,6 @@ struct egfx_provider_vtable {
 	             egfx_val_t *out_result, char *err_buf, size_t err_cap);
 };
 
-/* Cross-process triple-buffered shared memory frame ring header (64 bytes). */
-#define EGFX_SHM_MAGIC 0x58464745u /* "EGFX" little-endian */
-#define EGFX_SHM_VERSION 1u
-#define EGFX_SHM_MAX_SLOTS 3
-
-typedef struct {
-	uint32_t magic;
-	uint32_t version;
-	uint32_t width;
-	uint32_t height;
-	uint32_t stride;
-	uint32_t format;          /* egfx_pixel_format_t */
-	uint32_t slots;           /* 2 or 3 */
-	uint32_t active_slot;     /* index of latest completed slot */
-	uint64_t write_seq;       /* monotonic frame sequence number */
-	uint32_t slot_offsets[4]; /* byte offset of each slot from base */
-	uint32_t reserved[2];
-} egfx_shm_header_t;
-
 #ifdef __cplusplus
 }
 #endif

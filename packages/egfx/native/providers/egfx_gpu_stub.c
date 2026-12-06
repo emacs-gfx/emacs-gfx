@@ -18,8 +18,8 @@ bool egfx_gpu_px_grab (egfx_gpu_px_t *g, int w, int h,
 { (void) g; (void) w; (void) h; (void) clear_rgba; (void) dst_rgba; return false; }
 void egfx_gpu_px_destroy (egfx_gpu_px_t *g) { (void) g; }
 
-egfx_gpu_2d_t *egfx_gpu_2d_create (const egfx_gpu_desc_t *gpu, const uint8_t font8x8[95][8])
-{ (void) gpu; (void) font8x8; return NULL; }
+egfx_gpu_2d_t *egfx_gpu_2d_create (const egfx_gpu_desc_t *gpu)
+{ (void) gpu; return NULL; }
 void egfx_gpu_2d_resize (egfx_gpu_2d_t *g, int w, int h) { (void) g; (void) w; (void) h; }
 void egfx_gpu_2d_upload_shapes (egfx_gpu_2d_t *g, const float *packed, int count)
 { (void) g; (void) packed; (void) count; }

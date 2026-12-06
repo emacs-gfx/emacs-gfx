@@ -6,8 +6,6 @@ layout(push_constant) uniform D2Push {
     int   base_idx;
 } u;
 
-layout(set = 0, binding = 2) uniform sampler2D u_font;
-
 layout(location = 0)  flat in vec4 v_c0;
 layout(location = 1)  flat in vec4 v_c1;
 layout(location = 2)  flat in vec4 v_c2;
@@ -133,20 +131,6 @@ void main() {
 
     fill.a *= gop;
     stroke.a *= gop;
-
-    if (kind == 8) {
-        vec2 uv = (v_px - vec2(c0.y, c0.z)) / max(vec2(c0.w, c1.x), vec2(1e-4));
-        if (uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0 || uv.y >= 1.0)
-            discard;
-        int ch = clamp(int(c2.y + 0.5) - 32, 0, 94);
-        int gx = clamp(int(floor(uv.x * 8.0)), 0, 7);
-        int gy = clamp(int(floor(uv.y * 8.0)), 0, 7);
-        float a = texelFetch(u_font, ivec2(ch * 8 + gx, gy), 0).r;
-        if (a <= 0.1) discard;
-        float oa = fill.a * a;
-        o_col = vec4(fill.rgb * oa, oa);
-        return;
-    }
 
     float aa = (0.75 / max(u.scale, 1.0)) / gsc;
     float lw = c2.z;

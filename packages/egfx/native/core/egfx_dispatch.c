@@ -36,7 +36,7 @@ egfx_core_destroy_blitter (egfx_surface_t *s)
 	if (g_blitter.destroy)
 		g_blitter.destroy(s->blit_px);
 	s->blit_px = NULL;
-	s->blit_uploaded_gen = 0;
+	atomic_store_explicit(&s->blit_uploaded_gen, 0, memory_order_release);
 }
 
 bool
@@ -44,8 +44,13 @@ egfx_core_needs_redraw (egfx_surface_t *s)
 {
 	if (!s || atomic_load_explicit(&s->destroyed, memory_order_acquire))
 		return false;
-	if (s->vtable && s->vtable->needs_redraw && s->provider_user)
-		return s->vtable->needs_redraw(s->provider_user);
+	if (s->vtable && s->vtable->needs_redraw && s->provider_user) {
+		if (s->vtable->needs_redraw(s->provider_user))
+			return true;
+		uint64_t sg = atomic_load_explicit(&s->staged_gen, memory_order_acquire);
+		return sg != 0
+			&& sg != atomic_load_explicit(&s->blit_uploaded_gen, memory_order_acquire);
+	}
 	return true;
 }
 
@@ -99,8 +104,9 @@ egfx_sync_staged_to_blitter (egfx_surface_t *s, float clear_rgba[4])
 		g_blitter.set_present_mode(s->blit_px, fit_mode, filter_mode);
 
 	egfx_mutex_lock(&s->mu);
-	if (s->staged_rgba && s->staged_w > 0 && s->staged_h > 0
-	    && s->staged_gen != s->blit_uploaded_gen) {
+	uint64_t sg = atomic_load_explicit(&s->staged_gen, memory_order_acquire);
+	uint64_t bg = atomic_load_explicit(&s->blit_uploaded_gen, memory_order_acquire);
+	if (s->staged_rgba && s->staged_w > 0 && s->staged_h > 0 && sg != bg) {
 		/* Pointer swap avoids full-frame malloc/memcpy on 60 FPS video. */
 		uint8_t *tmp = s->staged_upload;
 		size_t tmp_cap = s->staged_upload_cap;
@@ -110,34 +116,38 @@ egfx_sync_staged_to_blitter (egfx_surface_t *s, float clear_rgba[4])
 		s->staged_cap = tmp_cap;
 		pw = s->staged_w;
 		ph = s->staged_h;
-		gen = s->staged_gen;
+		gen = sg;
 		need_upload = true;
 	}
 	egfx_mutex_unlock(&s->mu);
 
 	if (need_upload && s->staged_upload) {
 		g_blitter.upload(s->blit_px, s->staged_upload, pw, ph);
-		s->blit_uploaded_gen = gen;
+		atomic_store_explicit(&s->blit_uploaded_gen, gen, memory_order_release);
 	}
 	return true;
 }
 
-bool
+egfx_render_status_t
 egfx_core_render_surface (egfx_surface_t *s, int phys_w, int phys_h)
 {
-	if (!s || phys_w <= 0 || phys_h <= 0)
-		return false;
+	if (!s || phys_w <= 0 || phys_h <= 0
+	    || atomic_load_explicit(&s->destroyed, memory_order_acquire))
+		return EGFX_RENDER_IDLE;
 	if (s->vtable && s->vtable->render && s->provider_user) {
-		atomic_store_explicit(&s->in_render, 1, memory_order_release);
-		bool direct = s->vtable->render(s->provider_user, phys_w, phys_h, true);
-		atomic_store_explicit(&s->in_render, 0, memory_order_release);
-		if (direct)
-			return true;
+		if (s->vtable->render(s->provider_user, phys_w, phys_h, true))
+			return EGFX_RENDER_PRESENTED;
 	}
 	float clear_rgba[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-	if (!egfx_sync_staged_to_blitter(s, clear_rgba))
-		return false;
-	return g_blitter.render(s->blit_px, phys_w, phys_h, clear_rgba);
+	if (egfx_sync_staged_to_blitter(s, clear_rgba))
+		return g_blitter.render(s->blit_px, phys_w, phys_h, clear_rgba)
+			? EGFX_RENDER_PRESENTED : EGFX_RENDER_BUSY;
+	/* Direct-GPU providers (those implementing offscreen grab_rgba) return
+	   false from render() on transient drawable/swapchain unavailability;
+	   pixel-upload providers with no frame staged yet are genuinely idle. */
+	if (s->vtable && s->vtable->grab_rgba)
+		return EGFX_RENDER_BUSY;
+	return EGFX_RENDER_IDLE;
 }
 
 void
@@ -145,11 +155,8 @@ egfx_core_drain_hidden (egfx_surface_t *s)
 {
 	if (!s || atomic_load_explicit(&s->destroyed, memory_order_acquire))
 		return;
-	if (s->vtable && s->vtable->render && s->provider_user) {
-		atomic_store_explicit(&s->in_render, 1, memory_order_release);
+	if (s->vtable && s->vtable->render && s->provider_user)
 		s->vtable->render(s->provider_user, 0, 0, false);
-		atomic_store_explicit(&s->in_render, 0, memory_order_release);
-	}
 }
 
 bool

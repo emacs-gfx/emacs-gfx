@@ -605,37 +605,156 @@
                   (insert-file-contents-literally payload)
                   (secure-hash 'sha256 (current-buffer))))
           ;; Fake package + bundled native/manifest.json with dead mirror #1 + valid mirror #2
-          (write-region "(provide 'egfx-test-ok)\n" nil
-                        (expand-file-name "egfx-test-ok.el" tmp-pkg) nil 'silent)
-          (make-directory (expand-file-name "native" tmp-pkg) t)
-          (write-region
-           (format (concat "{\"schema\":1,\"package\":\"egfx-test-ok\","
-                           "\"modules\":[{\"name\":\"egfx-test-ok-native\",\"version\":\"1\","
-                           "\"platforms\":{\"%s\":{\"urls\":[\"file://%s\",\"file://%s\"],"
-                           "\"sha256\":\"%s\"}}}]}")
-                   plat missing payload good-sha)
-           nil (expand-file-name "native/manifest.json" tmp-pkg) nil 'silent)
-          (cl-letf (((symbol-function 'egfx-native-module-url)
-                     (lambda (pkg &optional _plat)
-                       (if (eq (if (stringp pkg) (intern pkg) pkg) 'egfx-test-ok)
-                           (concat "file://" payload)
-                         (concat "file://" missing)))))
-            ;; Matching SHA-256 succeeds after falling back from mirror #1 to mirror #2
-            (let ((dest (egfx-install-native 'egfx-test-ok t)))
-              (should (file-exists-p dest))
-              (should (string-suffix-p
-                       (format "egfx-test-ok/1/egfx-test-ok-native.%s" ext) dest))
-              ;; Mismatched SHA-256 signals egfx-error and deletes downloaded file
-              (should-error (egfx-install-native 'egfx-test-ok t bad-sha)
-                            :type 'egfx-error)
-              (should-not (file-exists-p dest)))
-            ;; egfx-install-all-native installs ok package and records failure without aborting
-            (let ((summary (egfx-install-all-native t)))
-              (should (assq 'egfx-test-ok (plist-get summary :installed)))
-              (should (file-exists-p (cdr (assq 'egfx-test-ok (plist-get summary :installed)))))
-              (should (assq 'egfx-test-fail (plist-get summary :failed))))))
+          (let* ((to-file-uri (lambda (p)
+                                (if (string-prefix-p "/" p)
+                                    (concat "file://" p)
+                                  (concat "file:///" p))))
+                 (missing-uri (funcall to-file-uri missing))
+                 (payload-uri (funcall to-file-uri payload)))
+            (write-region "(provide 'egfx-test-ok)\n" nil
+                          (expand-file-name "egfx-test-ok.el" tmp-pkg) nil 'silent)
+            (make-directory (expand-file-name "native" tmp-pkg) t)
+            (write-region
+             (format (concat "{\"schema\":1,\"package\":\"egfx-test-ok\","
+                             "\"modules\":[{\"name\":\"egfx-test-ok-native\",\"version\":\"1\","
+                             "\"platforms\":{\"%s\":{\"urls\":[\"%s\",\"%s\"],"
+                             "\"sha256\":\"%s\"}}}]}")
+                     plat missing-uri payload-uri good-sha)
+             nil (expand-file-name "native/manifest.json" tmp-pkg) nil 'silent)
+            (cl-letf (((symbol-function 'egfx-native-module-url)
+                       (lambda (pkg &optional _plat)
+                         (if (eq (if (stringp pkg) (intern pkg) pkg) 'egfx-test-ok)
+                             payload-uri
+                           missing-uri))))
+              ;; Matching SHA-256 succeeds after falling back from mirror #1 to mirror #2
+              (let ((dest (egfx-install-native 'egfx-test-ok t)))
+                (should (file-exists-p dest))
+                (should (string-suffix-p
+                         (format "egfx-test-ok/1/egfx-test-ok-native.%s" ext) dest))
+                ;; Mismatched SHA-256 signals egfx-error and deletes downloaded file
+                (should-error (egfx-install-native 'egfx-test-ok t bad-sha)
+                              :type 'egfx-error)
+                (should-not (file-exists-p dest)))
+              ;; egfx-install-all-native installs ok package and records failure without aborting
+              (let ((summary (egfx-install-all-native t)))
+                (should (assq 'egfx-test-ok (plist-get summary :installed)))
+                (should (file-exists-p (cdr (assq 'egfx-test-ok (plist-get summary :installed)))))
+                (should (assq 'egfx-test-fail (plist-get summary :failed)))))))
       (ignore-errors (delete-directory tmp-xdg t))
       (ignore-errors (delete-directory tmp-pkg t)))))
+
+(ert-deftest egfx-test-with-sync-inhibited-and-reentry ()
+  ;; Coalescing multiple sync triggers into 1 pass on outermost exit, nesting,
+  ;; unwind-protect recovery on error, bounded 1 follow-up pass on re-entry,
+  ;; and window-buffer-change-functions hook lifecycle.
+  (let ((sync-count 0)
+        (rect (list :x 0 :y 0 :w 120 :h 80 :visible t)))
+    (egfx-with-canvas (cv :in (list :rect-fn (lambda () rect)) :backend 'mock)
+      (should (egfx-live-p cv))
+      ;; Sync hooks use window-buffer-change-functions, not buffer-list-update-hook.
+      (should (memq 'egfx--hook-sync-all window-buffer-change-functions))
+      (should-not (memq 'egfx--hook-sync-all buffer-list-update-hook))
+      (let ((egfx-occlusion-detectors
+             (list (lambda (_surf _frame)
+                     (cl-incf sync-count)
+                     nil))))
+        ;; 1. Multiple triggers inside body coalesce into 1 sync on exit.
+        (setq sync-count 0)
+        (should (equal 'ok
+                       (egfx-with-sync-inhibited
+                         (egfx-refresh)
+                         (egfx-refresh)
+                         (egfx-refresh)
+                         (should (= sync-count 0))
+                         'ok)))
+        (should (= sync-count 1))
+
+        ;; 2. Nested inhibition defers flush until outermost form exits.
+        (setq sync-count 0)
+        (egfx-with-sync-inhibited
+          (egfx-with-sync-inhibited
+            (egfx-refresh)
+            (egfx-refresh)
+            (should (= sync-count 0)))
+          (should (= sync-count 0))
+          (egfx-refresh)
+          (should (= sync-count 0)))
+        (should (= sync-count 1))
+
+        ;; 3. Clean body with zero triggers performs zero syncs on exit.
+        (setq sync-count 0)
+        (should (= 42 (egfx-with-sync-inhibited (+ 40 2))))
+        (should (= sync-count 0))
+
+        ;; 4. Non-local error exit flushes coalesced sync and restores depth.
+        (setq sync-count 0)
+        (should-error
+         (egfx-with-sync-inhibited
+           (egfx-refresh)
+           (egfx-refresh)
+           (should (= sync-count 0))
+           (error "simulated failure")))
+        (should (= sync-count 1))
+        (egfx-refresh)
+        (should (= sync-count 2)))
+
+      ;; 5. Re-entrant refresh inside an active sync runs 1 bounded follow-up pass.
+      (setq sync-count 0)
+      (let ((egfx-occlusion-detectors
+             (list (lambda (_surf _frame)
+                     (cl-incf sync-count)
+                     ;; Re-trigger on every pass; must stop after 1 follow-up (total 2).
+                     (egfx-refresh)
+                     nil))))
+        (egfx-refresh)
+        (should (= sync-count 2))))
+    ;; Hooks are cleanly removed once the last attached canvas closes.
+    (should-not (memq 'egfx--hook-sync-all window-buffer-change-functions))))
+
+(ert-deftest egfx-test-grab-focus-native-container ()
+  ;; `egfx-grab-focus' accepts `native-container' canvases for both grab and
+  ;; release, and `minibuffer-setup-hook' releases OS focus back to Emacs.
+  (let ((fake-handle (list 'fake-native-container))
+        (rect (list :x 0 :y 0 :w 200 :h 120 :visible t))
+        (focus-calls nil))
+    (cl-letf (((symbol-function 'egfx-available-p)
+               (lambda (backend &optional _frame)
+                 (memq backend '(native-container mock))))
+              ((symbol-function 'egfx--native-surface-create)
+               (lambda (&rest _args) fake-handle))
+              ((symbol-function 'egfx--native-surface-configure)
+               (lambda (&rest _args) t))
+              ((symbol-function 'egfx--native-surface-destroy)
+               (lambda (&rest _args) t))
+              ((symbol-function 'egfx--native-surface-poll-events)
+               (lambda (&rest _args) nil))
+              ((symbol-function 'egfx--native-surface-frame-count)
+               (lambda (&rest _args) 0))
+              ((symbol-function 'egfx--native-surface-call)
+               (lambda (&rest _args) t))
+              ((symbol-function 'egfx--native-surface-set-focus)
+               (lambda (handle focused)
+                 (push (cons handle focused) focus-calls)
+                 t)))
+      (egfx-with-canvas (cv :in (list :rect-fn (lambda () rect))
+                            :backend 'native-container)
+        (should (eq (plist-get (egfx-canvas-info cv) :backend)
+                    'native-container))
+        (should (eq (egfx-grab-focus cv) t))
+        (should (equal (car focus-calls) (cons fake-handle t)))
+        (should (eq (egfx-grab-focus cv t) t))
+        (should (equal (car focus-calls) (cons fake-handle nil)))
+        ;; Entering minibuffer releases focus without stealing Emacs focus.
+        (setq focus-calls nil)
+        (with-temp-buffer
+          (run-hooks 'minibuffer-setup-hook))
+        (should (equal focus-calls (list (cons fake-handle nil)))))
+      ;; Non-native backends do not dispatch native focus calls.
+      (setq focus-calls nil)
+      (egfx-with-canvas (mcv :in 'detached :backend 'mock)
+        (should-not (egfx-grab-focus mcv))
+        (should-not (egfx-grab-focus mcv t))
+        (should-not focus-calls)))))
 
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

@@ -119,7 +119,7 @@ static NSString *const k_egfx_msl_src = @
 "  float2 log_res = u.res / max(u.scale, 0.001f);\n"
 "  float2 bmin = float2(0.0f);\n"
 "  float2 bmax = log_res;\n"
-"  if (kind == 1 || kind == 2 || kind == 8) {\n"
+"  if (kind == 1 || kind == 2) {\n"
 "    bmin = float2(c0.y, c0.z) - pad;\n"
 "    bmax = float2(c0.y + c0.w, c0.z + c1.x) + pad;\n"
 "  } else if (kind == 9) {\n"
@@ -257,8 +257,7 @@ static NSString *const k_egfx_msl_src = @
 "}\n"
 "\n"
 "fragment float4 d2_fs(D2Out in [[stage_in]],\n"
-"                      constant D2Uniforms &u [[buffer(0)]],\n"
-"                      texture2d<float> u_font [[texture(0)]]) {\n"
+"                      constant D2Uniforms &u [[buffer(0)]]) {\n"
 "  float2 v_px = in.v_pos.xy;\n"
 "  float2 v_wpx = in.v_pos.zw;\n"
 "  if (in.v_gclip.z > 0.0f && in.v_gclip.w > 0.0f) {\n"
@@ -303,17 +302,6 @@ static NSString *const k_egfx_msl_src = @
 "  }\n"
 "  fill.a *= gop;\n"
 "  stroke.a *= gop;\n"
-"  if (kind == 8) {\n"
-"    float2 uv = (v_px - float2(c0.y, c0.z)) / max(float2(c0.w, c1.x), float2(1e-4f));\n"
-"    if (uv.x < 0.0f || uv.x >= 1.0f || uv.y < 0.0f || uv.y >= 1.0f) discard_fragment();\n"
-"    int ch = clamp(int(c2.y + 0.5f) - 32, 0, 94);\n"
-"    int gx = clamp(int(floor(uv.x * 8.0f)), 0, 7);\n"
-"    int gy = clamp(int(floor(uv.y * 8.0f)), 0, 7);\n"
-"    float a = u_font.read(uint2(uint(ch * 8 + gx), uint(gy))).r;\n"
-"    if (a <= 0.1f) discard_fragment();\n"
-"    float oa = fill.a * a;\n"
-"    return float4(fill.rgb * oa, oa);\n"
-"  }\n"
 "  float aa = (0.75f / max(u.scale, 1.0f)) / gsc;\n"
 "  float lw = c2.z;\n"
 "  float d = 1e6f;\n"
@@ -842,7 +830,6 @@ struct egfx_gpu_2d {
 	dispatch_semaphore_t inflight_sem;
 	int frame_slot;
 
-	id<MTLTexture> font_tex;
 	id<MTLTexture> atlas_tex;
 	id<MTLTexture> img_texs[EGFX_MTL_IMG_SLOTS];
 
@@ -889,38 +876,6 @@ struct egfx_gpu_2d {
 };
 
 static id<MTLTexture>
-mtl_create_font_tex (id<MTLDevice> dev, const uint8_t font8x8[95][8])
-{
-	const int w = 95 * 8, h = 8;
-	uint8_t *px = calloc((size_t) w * (size_t) h, 1);
-	if (!px)
-		return nil;
-	for (int ch = 0; ch < 95; ch++) {
-		for (int row = 0; row < 8; row++) {
-			uint8_t bits = font8x8[ch][row];
-			for (int col = 0; col < 8; col++)
-				px[row * w + ch * 8 + col] = (bits & (0x80u >> col)) ? 255 : 0;
-		}
-	}
-	MTLTextureDescriptor *td = [MTLTextureDescriptor
-		texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
-		                             width:(NSUInteger) w
-		                            height:(NSUInteger) h
-		                         mipmapped:NO];
-	td.usage = MTLTextureUsageShaderRead;
-	td.storageMode = dev.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged;
-	id<MTLTexture> t = [dev newTextureWithDescriptor:td];
-	if (t) {
-		[t replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger) w, (NSUInteger) h)
-		     mipmapLevel:0
-		       withBytes:px
-		     bytesPerRow:(NSUInteger) w];
-	}
-	free(px);
-	return t;
-}
-
-static id<MTLTexture>
 mtl_create_atlas_tex (id<MTLDevice> dev)
 {
 	MTLTextureDescriptor *td = [MTLTextureDescriptor
@@ -934,7 +889,7 @@ mtl_create_atlas_tex (id<MTLDevice> dev)
 }
 
 egfx_gpu_2d_t *
-egfx_gpu_2d_create (const egfx_gpu_desc_t *gpu, const uint8_t font8x8[95][8])
+egfx_gpu_2d_create (const egfx_gpu_desc_t *gpu)
 {
 	if (!gpu || gpu->api != EGFX_GPU_METAL || !gpu->metal_device || !gpu->metal_layer)
 		return NULL;
@@ -949,11 +904,6 @@ egfx_gpu_2d_create (const egfx_gpu_desc_t *gpu, const uint8_t font8x8[95][8])
 	m->layer = (__bridge CAMetalLayer *) gpu->metal_layer;
 	m->inflight_sem = dispatch_semaphore_create(EGFX_MTL_INFLIGHT);
 	@autoreleasepool {
-		m->font_tex = mtl_create_font_tex(dev, font8x8);
-		if (!m->font_tex) {
-			egfx_gpu_2d_destroy(m);
-			return NULL;
-		}
 		/* Seed identity group slot 0 so immediate mode is valid immediately. */
 		float id_grp[8] = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
 		egfx_gpu_2d_upload_groups(m, id_grp, 1);
@@ -1247,7 +1197,6 @@ egfx_gpu_2d_draw_shapes (egfx_gpu_2d_t *m, int phys_w, int phys_h,
 	id<MTLRenderCommandEncoder> enc = m->cur_enc;
 	if (m->last_pipe_kind != 1) {
 		[enc setRenderPipelineState:m->frame_offscreen ? m->sh->d2_rgba : m->sh->d2_bgra];
-		[enc setFragmentTexture:m->font_tex atIndex:0];
 		m->last_pipe_kind = 1;
 	}
 	[enc setVertexBytes:&u length:sizeof u atIndex:0];
@@ -1405,7 +1354,6 @@ egfx_gpu_2d_destroy (egfx_gpu_2d_t *m)
 			dispatch_semaphore_signal(m->inflight_sem);
 	}
 	@autoreleasepool {
-		m->font_tex = nil;
 		m->atlas_tex = nil;
 		m->grab_tex = nil;
 		for (int i = 0; i < EGFX_MTL_IMG_SLOTS; i++)

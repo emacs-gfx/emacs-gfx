@@ -32,7 +32,6 @@
 #define D2_OP_UPSERT_GROUP          3u
 #define D2_OP_REMOVE_GROUP          4u
 #define D2_OP_UPSERT_SHAPE          5u
-#define D2_OP_UPSERT_TEXT           6u
 #define D2_OP_UPSERT_IMAGE          7u
 #define D2_OP_REMOVE_ITEM           8u
 #define D2_OP_UPSERT_BOX_COMPACT    9u
@@ -1368,32 +1367,6 @@ d2_apply_scene_ops (d2_state_t *st,
 			                     &struct_dirty, &patch_dirty);
 			break;
 		}
-		case D2_OP_UPSERT_TEXT: {
-			if (pos + 44 > ops_len) goto bad_eof;
-			uint32_t id      = d2_read_u32(ops + pos); pos += 4;
-			uint32_t gid     = d2_read_u32(ops + pos); pos += 4;
-			int32_t  z       = (int32_t) d2_read_u32(ops + pos); pos += 4;
-			uint32_t order   = d2_read_u32(ops + pos); pos += 4;
-			uint32_t align   = d2_read_u32(ops + pos); pos += 4;
-			uint32_t tflags  = d2_read_u32(ops + pos); pos += 4;
-			uint32_t foff    = d2_read_u32(ops + pos); pos += 4;
-			uint32_t txt_off = d2_read_u32(ops + pos); pos += 4;
-			uint32_t txt_len = d2_read_u32(ops + pos); pos += 4;
-			uint32_t fam_off = d2_read_u32(ops + pos); pos += 4;
-			uint32_t fam_len = d2_read_u32(ops + pos); pos += 4;
-			if ((size_t) foff + 11 > float_len) goto bad_float;
-			if ((size_t) txt_off + txt_len > str_len
-			    || (size_t) fam_off + fam_len > str_len)
-				goto bad_str;
-			d2_store_scene_text(st, id, gid, z, order,
-			                    floats[foff + 0], floats[foff + 1], floats[foff + 2],
-			                    (int) align, tflags,
-			                    floats + foff + 3, floats + foff + 7,
-			                    strings + txt_off, txt_len,
-			                    strings + fam_off, fam_len,
-			                    &struct_dirty, &patch_dirty);
-			break;
-		}
 		case D2_OP_UPSERT_TEXT_COMPACT: {
 			if (pos + 48 > ops_len) goto bad_eof;
 			uint32_t id       = d2_read_u32(ops + pos); pos += 4;
@@ -1558,7 +1531,7 @@ d2_create (egfx_surface_t *surf, const egfx_host_api_t *host,
 	st->host = host;
 	egfx_pmutex_init(&st->mu);
 
-	st->gpu = egfx_gpu_2d_create(gpu, k_font8x8);
+	st->gpu = egfx_gpu_2d_create(gpu);
 	if (!st->gpu) {
 		egfx_pmutex_destroy(&st->mu);
 		free(st);
@@ -2482,7 +2455,7 @@ d2_str (const egfx_val_t *v)
 }
 
 static bool
-d2_store_shapes (d2_state_t *st, const egfx_val_t *arg, bool immediate,
+d2_store_shapes (d2_state_t *st, const egfx_val_t *arg,
                  char *err_buf, size_t err_cap)
 {
 	const float *src = NULL;
@@ -2507,29 +2480,7 @@ d2_store_shapes (d2_state_t *st, const egfx_val_t *arg, bool immediate,
 	free(st->staged_floats);
 	st->staged_floats = copy;
 	st->staged_cmd_count = cmd_count;
-	if (immediate) {
-		st->scene_mode = false;
-		free(st->active_floats);
-		st->active_floats = NULL;
-		st->active_cmd_count = 0;
-		if (cmd_count > 0 && copy) {
-			st->active_floats = malloc((size_t) cmd_count * 32u * sizeof(float));
-			if (st->active_floats) {
-				memcpy(st->active_floats, copy, (size_t) cmd_count * 32u * sizeof(float));
-				st->active_cmd_count = cmd_count;
-			}
-		}
-		d2_free_labels(st->active_labels, st->active_label_count);
-		st->active_labels = d2_clone_labels(st->staged_labels, st->staged_label_count);
-		st->active_label_count = st->active_labels ? st->staged_label_count : 0;
-		d2_free_images(st->active_images, st->active_image_count);
-		st->active_images = d2_clone_images(st->staged_images, st->staged_image_count);
-		st->active_image_count = st->active_images ? st->staged_image_count : 0;
-		st->active_gen++;
-	}
 	egfx_pmutex_unlock(&st->mu);
-	if (immediate && st->host && st->host->request_redraw)
-		st->host->request_redraw(st->surf);
 	return true;
 }
 
@@ -2788,48 +2739,12 @@ d2_call (void *user, const char *method,
 		return true;
 	}
 
-	if (strcmp(method, "measure-text") == 0) {
-		if (nargs < 2) {
-			snprintf(err_buf, err_cap, "measure-text requires (text size [family flags])");
-			return false;
-		}
-		const char *txt = d2_str(&args[0]);
-		float sz = (float) d2_num(&args[1]);
-		const char *fam = (nargs >= 3 && args[2].kind != EGFX_VAL_NIL) ? d2_str(&args[2]) : NULL;
-		uint32_t tflags = (nargs >= 4 && args[3].kind != EGFX_VAL_NIL) ? (uint32_t) d2_num(&args[3]) : 0u;
-		float w = 0, h = 0, asc = 0, desc = 0;
-		if (!egfx_text_measure(txt ? txt : "", sz, fam, tflags, &w, &h, &asc, &desc)) {
-			out_result->kind = EGFX_VAL_NIL;
-			return true;
-		}
-		float *res = malloc(4u * sizeof(float));
-		if (!res) return false;
-		res[0] = w; res[1] = h; res[2] = asc; res[3] = desc;
-		out_result->kind = EGFX_VAL_FLOAT_ARRAY;
-		out_result->as.f32.ptr = res;
-		out_result->as.f32.len = 4;
-		out_result->owned = true;
-		return true;
-	}
-
-	if (strcmp(method, "submit") == 0) {
-		if (nargs < 1) {
-			snprintf(err_buf, err_cap, "egfx-2d submit requires float vector");
-			return false;
-		}
-		if (!d2_store_shapes(st, &args[0], true, err_buf, err_cap))
-			return false;
-		out_result->kind = EGFX_VAL_BOOL;
-		out_result->as.b = true;
-		return true;
-	}
-
 	if (strcmp(method, "set-shapes") == 0) {
 		if (nargs < 1) {
 			snprintf(err_buf, err_cap, "egfx-2d set-shapes requires float vector");
 			return false;
 		}
-		if (!d2_store_shapes(st, &args[0], false, err_buf, err_cap))
+		if (!d2_store_shapes(st, &args[0], err_buf, err_cap))
 			return false;
 		out_result->kind = EGFX_VAL_BOOL;
 		out_result->as.b = true;

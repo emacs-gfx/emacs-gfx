@@ -340,18 +340,23 @@ Emacs Lisp byte string, avoiding GC pressure at 60 FPS."
         (when (< (length data) (* eff-stride height))
           (user-error "Pixel buffer too small: got %d bytes, need %d"
                       (length data) (* eff-stride height)))
-        (let ((rgba (if (= eff-stride (* width bpp))
-                        (egfx--pixels-to-rgba data width height format)
-                      data)))
-          (setf (egfx-surface-last-pixels surface) rgba
-                (egfx-surface-last-pixels-w surface) width
-                (egfx-surface-last-pixels-h surface) height)
-          (if (and (eq (egfx-surface-backend surface) 'native-gpu)
-                   (egfx-surface-native-handle surface))
-              (progn
-                (egfx--surface-ensure-provider surface 'pixels)
-                (egfx--surface-call surface 'present data width height
-                                    (egfx--format-code format) (or stride 0)))
+        (if (and (eq (egfx-surface-backend surface) 'native-gpu)
+                 (egfx-surface-native-handle surface))
+            (progn
+              (egfx--surface-ensure-provider surface 'pixels)
+              (let ((ok (egfx--surface-call surface 'present data width height
+                                            (egfx--format-code format) (or stride 0))))
+                (when ok
+                  (setf (egfx-surface-last-pixels surface) nil
+                        (egfx-surface-last-pixels-w surface) width
+                        (egfx-surface-last-pixels-h surface) height))
+                ok))
+          (let ((rgba (if (= eff-stride (* width bpp))
+                          (egfx--pixels-to-rgba data width height format)
+                        data)))
+            (setf (egfx-surface-last-pixels surface) rgba
+                  (egfx-surface-last-pixels-w surface) width
+                  (egfx-surface-last-pixels-h surface) height)
             (egfx--fallback-present-rgba surface rgba width height))))))))
 
 (cl-defun egfx--surface-snapshot (surface &key width height (format 'image))

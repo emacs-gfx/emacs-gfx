@@ -108,13 +108,14 @@ Non-focusable overlays and docks (`no-accept-focus') do not block canvas focus."
                   (frame-list)))))
 
 (defun egfx-grab-focus (canvas &optional release)
-  "Give OS raw keyboard focus to live CANVAS, or release it back to Emacs.
-Only takes focus when the host Emacs frame is already the active OS window
-and no visible child-frame currently floats above it.
+  "Give OS keyboard focus to live native CANVAS, or release it back to Emacs.
+Supports both `native-gpu' and `native-container' canvases.  Only takes
+focus when the host Emacs frame is already the active OS window and no
+visible child-frame currently floats above it.
 When RELEASE is non-nil, return keyboard focus back to Emacs."
   (when (and (egfx-canvas-p canvas) (egfx-live-p canvas))
     (let* ((surf (egfx-canvas-surface canvas))
-           (handle (and (eq (egfx-surface-backend surf) 'native-gpu)
+           (handle (and (egfx--native-backend-p (egfx-surface-backend surf))
                         (egfx-surface-native-handle surf))))
       (when (and handle (fboundp 'egfx--native-surface-set-focus)
                  (or release (not (egfx--has-visible-child-frame-p))))

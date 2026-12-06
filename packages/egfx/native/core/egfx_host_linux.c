@@ -200,6 +200,7 @@ typedef struct {
 	int (*XPending)(Display *);
 	int (*XNextEvent)(Display *, lx_xevent_t *);
 	int (*XSetInputFocus)(Display *, Window, int, unsigned long);
+	int (*XGetInputFocus)(Display *, Window *, int *);
 	int (*XConnectionNumber)(Display *);
 	lx_xerr_fn_t (*XSetErrorHandler)(lx_xerr_fn_t);
 	XID (*XCreateFontCursor)(Display *, unsigned int);
@@ -243,9 +244,14 @@ typedef struct {
 	void (*gtk_widget_destroy)(void *);
 	void *(*gtk_widget_get_parent)(void *);
 	int (*gtk_widget_is_ancestor)(void *, void *);
+	int (*gtk_widget_get_can_focus)(void *);
 	void (*gtk_widget_grab_focus)(void *);
 	void *(*gtk_window_get_focus)(void *);
+	void (*gtk_window_set_focus)(void *, void *);
 	void *(*g_object_ref_sink)(void *);
+	unsigned long (*g_signal_connect_data)(void *, const char *, void *,
+	                                       void *, void *, int);
+	void (*g_signal_handler_disconnect)(void *, unsigned long);
 
 	/* GTK4 / GDK4 / GListModel symbols */
 	void *(*gtk_window_get_toplevels)(void);
@@ -458,6 +464,7 @@ lx_ensure_libs (void)
 	SYM(g_lx.x11, XPending, "XPending");
 	SYM(g_lx.x11, XNextEvent, "XNextEvent");
 	SYM(g_lx.x11, XSetInputFocus, "XSetInputFocus");
+	SYM(g_lx.x11, XGetInputFocus, "XGetInputFocus");
 	SYM(g_lx.x11, XConnectionNumber, "XConnectionNumber");
 	SYM(g_lx.x11, XSetErrorHandler, "XSetErrorHandler");
 	SYM(g_lx.x11, XCreateFontCursor, "XCreateFontCursor");
@@ -510,9 +517,13 @@ lx_ensure_libs (void)
 		PSYM(g_lx.gtk, gtk_widget_destroy, "gtk_widget_destroy");
 		PSYM(g_lx.gtk, gtk_widget_get_parent, "gtk_widget_get_parent");
 		PSYM(g_lx.gtk, gtk_widget_is_ancestor, "gtk_widget_is_ancestor");
+		PSYM(g_lx.gtk, gtk_widget_get_can_focus, "gtk_widget_get_can_focus");
 		PSYM(g_lx.gtk, gtk_widget_grab_focus, "gtk_widget_grab_focus");
 		PSYM(g_lx.gtk, gtk_window_get_focus, "gtk_window_get_focus");
+		PSYM(g_lx.gtk, gtk_window_set_focus, "gtk_window_set_focus");
 		PSYM(g_lx.gobject, g_object_ref_sink, "g_object_ref_sink");
+		PSYM(g_lx.gobject, g_signal_connect_data, "g_signal_connect_data");
+		PSYM(g_lx.gobject, g_signal_handler_disconnect, "g_signal_handler_disconnect");
 	}
 
 	SYM(g_lx.wl_client, wl_display_roundtrip, "wl_display_roundtrip");
@@ -1157,6 +1168,7 @@ struct egfx_host {
 
 	/* GTK3 native child-widget container (PGTK Wayland / X11-GTK3) */
 	void *gtk_win;
+	unsigned long gtk_win_destroy_id;
 	void *gtk_parent_fixed;
 	void *gtk_box;
 	int gtk_x, gtk_y, gtk_w, gtk_h, gtk_scale;
@@ -1775,13 +1787,14 @@ init_fail:
 				lx_wl_set_buffer_scale(h->wl_surf, cur_scale);
 				h->wl_scale = cur_scale;
 			}
-			if (egfx_core_render_surface(h->surf, cur_w, cur_h)) {
+			egfx_render_status_t st = egfx_core_render_surface(h->surf, cur_w, cur_h);
+			if (st == EGFX_RENDER_PRESENTED) {
 				wl_mapped = h->wayland;
 				last_render_failed = false;
 				last_frame_ns = lx_mono_ns();
 				atomic_fetch_add_explicit(&h->surf->frames, 1, memory_order_relaxed);
 			} else {
-				last_render_failed = true;
+				last_render_failed = (st == EGFX_RENDER_BUSY);
 			}
 		} else if (!active_vis && was_dirty && h->surf) {
 			egfx_core_drain_hidden(h->surf);
@@ -1861,27 +1874,66 @@ egfx_host_native_container_available (void)
 	    || !g_lx.gtk_fixed_put || !g_lx.gtk_fixed_move
 	    || !g_lx.gtk_widget_set_size_request || !g_lx.gtk_widget_show
 	    || !g_lx.gtk_widget_hide || !g_lx.gtk_widget_destroy
-	    || !g_lx.g_object_ref_sink)
+	    || !g_lx.g_object_ref_sink
+	    || !g_lx.g_signal_connect_data || !g_lx.g_signal_handler_disconnect)
 		return false;
 	void *gw = lx_find_gtk_win(NULL, 0, 0);
 	return gw != NULL && lx_find_gtk_fixed(gw) != NULL;
 }
 
-static bool
-lx_gtk_win_is_alive (void *gw)
+static void
+lx_gtk_win_destroyed_cb (void *widget, void *data)
 {
-	if (!gw || g_lx.is_gtk4 || !g_lx.gtk_window_list_toplevels || !g_lx.g_list_free)
-		return false;
-	GList *list = g_lx.gtk_window_list_toplevels();
-	bool found = false;
-	for (GList *it = list; it; it = it->next) {
-		if (it->data == gw) {
-			found = true;
+	egfx_host_t *h = (egfx_host_t *) data;
+	if (!h || h->gtk_win != widget)
+		return;
+	h->gtk_win = NULL;
+	h->gtk_parent_fixed = NULL;
+	h->gtk_win_destroy_id = 0;
+}
+
+static void
+lx_gtk_set_win (egfx_host_t *h, void *gw)
+{
+	if (!h || h->gtk_win == gw)
+		return;
+	if (h->gtk_win && h->gtk_win_destroy_id && g_lx.g_signal_handler_disconnect)
+		g_lx.g_signal_handler_disconnect(h->gtk_win, h->gtk_win_destroy_id);
+	h->gtk_win = gw;
+	h->gtk_win_destroy_id = 0;
+	if (gw && g_lx.g_signal_connect_data) {
+		h->gtk_win_destroy_id = g_lx.g_signal_connect_data(
+			gw, "destroy", (void *) lx_gtk_win_destroyed_cb,
+			h, NULL, 0);
+	}
+}
+
+static void *
+lx_gtk_find_focusable_child (void *widget, int depth)
+{
+	if (!widget || depth > 8)
+		return NULL;
+	if (!g_lx.gtk_container_get_type || !g_lx.g_type_check_instance_is_a
+	    || !g_lx.gtk_container_get_children || !g_lx.g_list_free)
+		return NULL;
+	if (!g_lx.g_type_check_instance_is_a(widget, g_lx.gtk_container_get_type()))
+		return NULL;
+	GList *kids = g_lx.gtk_container_get_children(widget);
+	void *found = NULL;
+	for (GList *it = kids; it && !found; it = it->next) {
+		void *child = it->data;
+		if (!child)
+			continue;
+		if (g_lx.gtk_widget_get_visible && !g_lx.gtk_widget_get_visible(child))
+			continue;
+		if (g_lx.gtk_widget_get_can_focus && g_lx.gtk_widget_get_can_focus(child)) {
+			found = child;
 			break;
 		}
+		found = lx_gtk_find_focusable_child(child, depth + 1);
 	}
-	if (list)
-		g_lx.g_list_free(list);
+	if (kids)
+		g_lx.g_list_free(kids);
 	return found;
 }
 
@@ -1892,16 +1944,15 @@ lx_gtk_restore_emacs_focus (egfx_host_t *h)
 	    || !g_lx.gtk_window_get_focus || !g_lx.gtk_widget_is_ancestor
 	    || !g_lx.gtk_widget_grab_focus)
 		return;
-	if (!lx_gtk_win_is_alive(h->gtk_win)) {
-		h->gtk_win = NULL;
-		h->gtk_parent_fixed = NULL;
-		return;
-	}
 	void *foc = g_lx.gtk_window_get_focus(h->gtk_win);
-	if (foc && (foc == h->gtk_box || g_lx.gtk_widget_is_ancestor(foc, h->gtk_box))) {
-		void *target = h->gtk_parent_fixed ? h->gtk_parent_fixed : h->gtk_win;
-		g_lx.gtk_widget_grab_focus(target);
-	}
+	if (!foc || (foc != h->gtk_box && !g_lx.gtk_widget_is_ancestor(foc, h->gtk_box)))
+		return;
+	void *target = h->gtk_parent_fixed ? h->gtk_parent_fixed : h->gtk_win;
+	g_lx.gtk_widget_grab_focus(target);
+	foc = g_lx.gtk_window_get_focus(h->gtk_win);
+	if (foc && (foc == h->gtk_box || g_lx.gtk_widget_is_ancestor(foc, h->gtk_box))
+	    && g_lx.gtk_window_set_focus)
+		g_lx.gtk_window_set_focus(h->gtk_win, NULL);
 }
 
 egfx_host_t *
@@ -1931,7 +1982,7 @@ egfx_host_create (egfx_surface_t *surf)
 		lx_cond_init_monotonic(&h->cv);
 		lx_cond_init_monotonic(&h->done_cv);
 
-		h->gtk_win = lx_find_gtk_win(NULL, 0, 0);
+		lx_gtk_set_win(h, lx_find_gtk_win(NULL, 0, 0));
 		h->gtk_box = g_lx.gtk_box_new(1 /* GTK_ORIENTATION_VERTICAL */, 0);
 		if (!h->gtk_win || !h->gtk_box) {
 			surf->host = NULL;
@@ -2097,7 +2148,7 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		if (size_changed || cur_parent != fixed)
 			g_lx.gtk_widget_set_size_request(h->gtk_box, gwidth, gheight);
 
-		h->gtk_win = gw;
+		lx_gtk_set_win(h, gw);
 		h->gtk_parent_fixed = fixed;
 		h->gtk_x = gx;
 		h->gtk_y = gy;
@@ -2408,7 +2459,7 @@ egfx_host_destroy (egfx_host_t *h)
 			h->gtk_box = NULL;
 		}
 		h->gtk_parent_fixed = NULL;
-		h->gtk_win = NULL;
+		lx_gtk_set_win(h, NULL);
 	}
 	pthread_mutex_lock(&h->mu);
 	lx_wake_thread(h);
@@ -2461,7 +2512,7 @@ lx_set_focus_cb (void *arg)
 	if (!h || !h->xdpy || !g_lx.XSetInputFocus)
 		return false;
 	if (req->focused) {
-		if (!h->x_win)
+		if (!h->x_win || !atomic_load_explicit(&h->visible, memory_order_acquire))
 			return false;
 		egfx_gamepad_mark_focused(h->surf);
 		g_lx.XSetInputFocus(h->xdpy, h->x_win, LX_REVERT_PARENT, 0UL);
@@ -2469,6 +2520,13 @@ lx_set_focus_cb (void *arg)
 		return true;
 	}
 	if (h->x_parent) {
+		if (g_lx.XGetInputFocus) {
+			Window cur = 0;
+			int rev = 0;
+			g_lx.XGetInputFocus(h->xdpy, &cur, &rev);
+			if (cur != h->x_win)
+				return true;
+		}
 		g_lx.XSetInputFocus(h->xdpy, h->x_parent, LX_REVERT_PARENT, 0UL);
 		if (g_lx.XFlush) g_lx.XFlush(h->xdpy);
 		return true;
@@ -2481,6 +2539,29 @@ egfx_host_set_focus (egfx_host_t *h, bool focused)
 {
 	if (!h || atomic_load_explicit(&h->destroyed, memory_order_acquire))
 		return false;
+	if (h->native_container) {
+		if (!h->gtk_box)
+			return false;
+		if (!focused) {
+			lx_gtk_restore_emacs_focus(h);
+			return true;
+		}
+		if (!atomic_load_explicit(&h->visible, memory_order_acquire)
+		    || !h->gtk_win || !g_lx.gtk_widget_grab_focus)
+			return false;
+		if (g_lx.gtk_window_is_active && !g_lx.gtk_window_is_active(h->gtk_win))
+			return false;
+		void *target = lx_gtk_find_focusable_child(h->gtk_box, 0);
+		if (!target)
+			target = h->gtk_box;
+		g_lx.gtk_widget_grab_focus(target);
+		if (g_lx.gtk_window_get_focus && g_lx.gtk_widget_is_ancestor) {
+			void *foc = g_lx.gtk_window_get_focus(h->gtk_win);
+			return foc == h->gtk_box
+				|| (foc && g_lx.gtk_widget_is_ancestor(foc, h->gtk_box));
+		}
+		return true;
+	}
 	lx_focus_req_t req = { h, focused };
 	return egfx_host_run_on_gpu(h, lx_set_focus_cb, &req);
 }

@@ -127,8 +127,7 @@ bool egfx_gpu_px_grab (egfx_gpu_px_t *g, int w, int h,
                        const float clear_rgba[4], uint8_t *dst_rgba);
 void egfx_gpu_px_destroy (egfx_gpu_px_t *g);
 
-egfx_gpu_2d_t *egfx_gpu_2d_create (const egfx_gpu_desc_t *gpu,
-                                   const uint8_t font8x8[95][8]);
+egfx_gpu_2d_t *egfx_gpu_2d_create (const egfx_gpu_desc_t *gpu);
 void egfx_gpu_2d_resize (egfx_gpu_2d_t *g, int phys_w, int phys_h);
 void egfx_gpu_2d_upload_shapes (egfx_gpu_2d_t *g, const float *packed, int count);
 void egfx_gpu_2d_patch_shape_row (egfx_gpu_2d_t *g, int idx, const float row36[36]);

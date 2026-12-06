@@ -22,6 +22,7 @@
                           pointer-mode keyboard-mode pacing fps
                           bg-r bg-g bg-b bg-a holes fit-mode filter-mode))
 (declare-function egfx--native-surface-snapshot-tiff "egfx-core" (handle width height))
+(declare-function egfx--native-surface-set-focus "egfx-core" (handle &optional focused))
 (declare-function egfx--surface-destroy "egfx-surface" (surface))
 
 (defvar egfx--hooks-installed nil
@@ -30,8 +31,30 @@
 (defvar egfx--in-sync nil
   "Reentrancy guard during `egfx--sync'.")
 
+(defvar egfx--sync-inhibit-depth 0
+  "Current nesting depth of `egfx-with-sync-inhibited'.")
+
+(defvar egfx--sync-dirty nil
+  "Non-nil when an `egfx--sync' trigger arrived while inhibited or in-flight.")
+
 (defvar egfx--deferred-sync-timer nil
   "Coalesced zero-delay timer syncing surfaces after minibuffer redisplay.")
+
+(defvar egfx--post-attach-sync-timer nil
+  "Coalesced short-delay timer running a follow-up sync after native attach.")
+
+(defmacro egfx-with-sync-inhibited (&rest body)
+  "Execute BODY while coalescing all `egfx--sync' triggers into a single pass.
+Nested calls are supported.  If any sync trigger arrives while BODY runs,
+a single coalesced `egfx--sync' runs once the outermost form exits."
+  (declare (indent 0) (debug t))
+  `(let ((egfx--sync-inhibit-depth (1+ egfx--sync-inhibit-depth)))
+     (unwind-protect
+         (progn ,@body)
+       (when (and (= egfx--sync-inhibit-depth 1) egfx--sync-dirty)
+         (setq egfx--sync-dirty nil)
+         (let ((egfx--sync-inhibit-depth 0))
+           (egfx--sync))))))
 
 (defun egfx--clear-mirror-overlays (surface)
   "Delete any secondary-window mirror overlays belonging to SURFACE."
@@ -185,28 +208,40 @@
                       (setf (egfx-surface-last-configure-key surface) cfg-key)))))))
           (egfx--sync-mirrors surface geom))))))
 
+(defun egfx--sync-pass (target)
+  "Execute one synchronization pass for TARGET (surface, buffer, window, or all)."
+  (cond
+   ((egfx-surface-p target)
+    (ignore-errors (egfx--sync-one target)))
+   ((bufferp target)
+    (dolist (s (copy-sequence egfx--surfaces))
+      (when (eq (egfx--anchor-live-buffer (egfx-surface-anchor s)) target)
+        (ignore-errors (egfx--sync-one s)))))
+   ((windowp target)
+    (let ((buf (and (window-live-p target) (window-buffer target))))
+      (dolist (s (copy-sequence egfx--surfaces))
+        (let ((a (egfx-surface-anchor s)))
+          (when (or (eq (and a (egfx--anchor-window a)) target)
+                    (and buf (eq (egfx--anchor-live-buffer a) buf)))
+            (ignore-errors (egfx--sync-one s)))))))
+   (t
+    (dolist (s (copy-sequence egfx--surfaces))
+      (when (egfx-surface-anchor s)
+        (ignore-errors (egfx--sync-one s)))))))
+
 (defun egfx--sync (&optional target)
   "Synchronize mounted internal surfaces with Emacs window geometry."
-  (unless egfx--in-sync
+  (cond
+   ((or (> egfx--sync-inhibit-depth 0) egfx--in-sync)
+    (setq egfx--sync-dirty t))
+   (t
     (let ((egfx--in-sync t))
-      (cond
-       ((egfx-surface-p target)
-        (ignore-errors (egfx--sync-one target)))
-       ((bufferp target)
-        (dolist (s (copy-sequence egfx--surfaces))
-          (when (eq (egfx--anchor-live-buffer (egfx-surface-anchor s)) target)
-            (ignore-errors (egfx--sync-one s)))))
-       ((windowp target)
-        (let ((buf (and (window-live-p target) (window-buffer target))))
-          (dolist (s (copy-sequence egfx--surfaces))
-            (let ((a (egfx-surface-anchor s)))
-              (when (or (eq (and a (egfx--anchor-window a)) target)
-                        (and buf (eq (egfx--anchor-live-buffer a) buf)))
-                (ignore-errors (egfx--sync-one s)))))))
-       (t
-        (dolist (s (copy-sequence egfx--surfaces))
-          (when (egfx-surface-anchor s)
-            (ignore-errors (egfx--sync-one s))))))))
+      (setq egfx--sync-dirty nil)
+      (egfx--sync-pass target)
+      (when (and egfx--sync-dirty (<= egfx--sync-inhibit-depth 0))
+        (setq egfx--sync-dirty nil)
+        (egfx--sync-pass nil)
+        (setq egfx--sync-dirty nil)))))
   t)
 
 (defun egfx--hook-sync-all (&rest _args)
@@ -216,6 +251,22 @@
 (defun egfx--hook-sync-scroll (win _start)
   "Hook adapter syncing surfaces shown in scrolled WIN."
   (egfx--sync win))
+
+(defun egfx--cancel-post-attach-sync-timer ()
+  "Cancel `egfx--post-attach-sync-timer' if active."
+  (when (timerp egfx--post-attach-sync-timer)
+    (cancel-timer egfx--post-attach-sync-timer)
+    (setq egfx--post-attach-sync-timer nil)))
+
+(defun egfx--schedule-post-attach-sync ()
+  "Schedule one coalesced 16 ms post-attach fallback sync."
+  (egfx--cancel-post-attach-sync-timer)
+  (setq egfx--post-attach-sync-timer
+        (run-at-time 0.016 nil
+                     (lambda ()
+                       (setq egfx--post-attach-sync-timer nil)
+                       (when egfx--surfaces
+                         (egfx--sync))))))
 
 (defun egfx--schedule-deferred-sync (&rest _args)
   "Schedule one coalesced post-redisplay `egfx--sync' for minibuffer resizes."
@@ -227,8 +278,23 @@
                          (when egfx--surfaces
                            (egfx--sync)))))))
 
+(defun egfx--release-native-focus ()
+  "Release OS keyboard focus from live native surfaces back to Emacs.
+Native hosts only restore Emacs focus when the surface or one of its
+descendant views currently holds OS focus, so this never steals Emacs focus."
+  (when (fboundp 'egfx--native-surface-set-focus)
+    (dolist (s (copy-sequence egfx--surfaces))
+      (when (and (egfx-surface-live-p s)
+                 (egfx--native-backend-p (egfx-surface-backend s))
+                 (or (eq (egfx-surface-backend s) 'native-container)
+                     (eq (egfx-surface-keyboard-mode s) 'raw)
+                     (eq (egfx-surface-pointer-mode s) 'lock)))
+        (when-let* ((h (egfx-surface-native-handle s)))
+          (ignore-errors (egfx--native-surface-set-focus h nil)))))))
+
 (defun egfx--hook-minibuffer-setup ()
-  "Track minibuffer window auto-resizes across setup and interactive typing."
+  "Release native OS focus and track minibuffer resizes across interactive typing."
+  (egfx--release-native-focus)
   (egfx--schedule-deferred-sync)
   (add-hook 'post-command-hook #'egfx--schedule-deferred-sync nil t))
 
@@ -267,28 +333,30 @@
       (add-hook 'window-scroll-functions #'egfx--hook-sync-scroll)
       (add-hook 'window-configuration-change-hook #'egfx--hook-sync-all)
       (add-hook 'window-size-change-functions #'egfx--hook-sync-all)
-      (add-hook 'buffer-list-update-hook #'egfx--hook-sync-all)
+      (add-hook 'window-buffer-change-functions #'egfx--hook-sync-all)
       (add-hook 'move-frame-functions #'egfx--hook-sync-all)
       (add-hook 'after-make-frame-functions #'egfx--hook-sync-all)
       (add-hook 'minibuffer-setup-hook #'egfx--hook-minibuffer-setup)
       (add-hook 'minibuffer-exit-hook #'egfx--schedule-deferred-sync)
       (add-hook 'kill-buffer-hook #'egfx--hook-kill-buffer)
       (add-hook 'delete-frame-functions #'egfx--hook-delete-frame))
-     ((and (not any-attached) egfx--hooks-installed)
-      (setq egfx--hooks-installed nil)
+     ((not any-attached)
+      (egfx--cancel-post-attach-sync-timer)
       (when (timerp egfx--deferred-sync-timer)
         (cancel-timer egfx--deferred-sync-timer)
         (setq egfx--deferred-sync-timer nil))
-      (remove-hook 'window-scroll-functions #'egfx--hook-sync-scroll)
-      (remove-hook 'window-configuration-change-hook #'egfx--hook-sync-all)
-      (remove-hook 'window-size-change-functions #'egfx--hook-sync-all)
-      (remove-hook 'buffer-list-update-hook #'egfx--hook-sync-all)
-      (remove-hook 'move-frame-functions #'egfx--hook-sync-all)
-      (remove-hook 'after-make-frame-functions #'egfx--hook-sync-all)
-      (remove-hook 'minibuffer-setup-hook #'egfx--hook-minibuffer-setup)
-      (remove-hook 'minibuffer-exit-hook #'egfx--schedule-deferred-sync)
-      (remove-hook 'kill-buffer-hook #'egfx--hook-kill-buffer)
-      (remove-hook 'delete-frame-functions #'egfx--hook-delete-frame)))))
+      (when egfx--hooks-installed
+        (setq egfx--hooks-installed nil)
+        (remove-hook 'window-scroll-functions #'egfx--hook-sync-scroll)
+        (remove-hook 'window-configuration-change-hook #'egfx--hook-sync-all)
+        (remove-hook 'window-size-change-functions #'egfx--hook-sync-all)
+        (remove-hook 'window-buffer-change-functions #'egfx--hook-sync-all)
+        (remove-hook 'move-frame-functions #'egfx--hook-sync-all)
+        (remove-hook 'after-make-frame-functions #'egfx--hook-sync-all)
+        (remove-hook 'minibuffer-setup-hook #'egfx--hook-minibuffer-setup)
+        (remove-hook 'minibuffer-exit-hook #'egfx--schedule-deferred-sync)
+        (remove-hook 'kill-buffer-hook #'egfx--hook-kill-buffer)
+        (remove-hook 'delete-frame-functions #'egfx--hook-delete-frame))))))
 
 (defun egfx--attach (surface anchor)
   "Attach internal live SURFACE to ANCHOR and synchronize its presentation."
@@ -303,11 +371,7 @@
   (egfx--sync surface)
   (when (and (not noninteractive)
              (egfx--native-backend-p (egfx-surface-backend surface)))
-    (run-at-time 0.016 nil
-                 (lambda (s)
-                   (when (and (egfx-surface-live-p s) (egfx-surface-anchor s))
-                     (egfx--sync s)))
-                 surface))
+    (egfx--schedule-post-attach-sync))
   surface)
 
 (provide 'egfx-sync)

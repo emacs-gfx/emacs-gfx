@@ -128,6 +128,9 @@
 ;; Synchronize geometry and floating-panel occlusion holes for TARGET.
 ;;;###autoload (autoload 'egfx-refresh "egfx" nil nil)
 ;;
+;; Macro: egfx-with-sync-inhibited (&rest body)
+;; Execute BODY while coalescing geometry sync triggers into a single pass.
+;;
 ;; Macro: egfx-with-canvas (binding &rest body)
 ;; Bind an `egfx-canvas' created from BINDING, run BODY, then close it.
 ;;
