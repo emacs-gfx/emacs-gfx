@@ -1,7 +1,7 @@
-;;; tuning.el --- Live-editable gameplay parameters for egfx-platformer -*- lexical-binding: t; -*-
+;;; tuning.el --- Live-editable gameplay parameters for egfx-game-starlight -*- lexical-binding: t; -*-
 ;;
 ;; Edit any value below and press C-x C-s (save-buffer) while
-;; `M-x egfx-platformer-play' is running: changes take effect immediately
+;; `M-x egfx-game-starlight-play' is running: changes take effect immediately
 ;; at 60 FPS without restarting the level or resetting your hero!
 
 (:gravity      540.0   ;; Downward acceleration (px/s^2)

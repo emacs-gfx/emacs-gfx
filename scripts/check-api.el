@@ -1,7 +1,7 @@
 ;;; check-api.el --- Verify declared public entry bindings -*- lexical-binding: t; -*-
 
 ;;; Commentary:
-;; Run in a fresh batch Emacs with the package and provider roots on load-path.
+;; Run in a fresh batch Emacs with the package and dependency roots on load-path.
 ;; The root entry Commentary is the only public API inventory.
 
 ;;; Code:
@@ -50,7 +50,7 @@
         (goto-char (point-min))
         (let ((end (save-excursion (search-forward ";;; Code:"))))
           (while (re-search-forward
-                  "^;; \\(Function\\|Macro\\|Variable\\|Hook\\|Error\\|Component\\): \\([^ ()\n]+\\)\\(.*\\)$" end t)
+                  "^;; \\(Function\\|Macro\\|Variable\\|Hook\\|Error\\): \\([^ ()\n]+\\)\\(.*\\)$" end t)
             (let* ((kind (match-string 1))
                    (symbol (intern (match-string 2)))
                    (valid
@@ -58,8 +58,7 @@
                       ("Function" (and (fboundp symbol) (not (macrop symbol))))
                       ("Macro" (macrop symbol))
                       ((or "Variable" "Hook") (boundp symbol))
-                      ("Error" (get symbol 'error-conditions))
-                      ("Component" (boundp (intern (format "%s--etaf-component-definition" symbol)))))))
+                      ("Error" (get symbol 'error-conditions)))))
               (unless valid
                 (error "Declared %s %s is unavailable after loading the entry" kind symbol))))))
       ;; Verify intra-package `declare-function' targets referenced by files
@@ -175,7 +174,7 @@
       (goto-char (point-min))
       (let ((end (save-excursion (search-forward ";;; Code:"))))
         (while (re-search-forward
-                "^;; \\(Function\\|Macro\\|Variable\\|Hook\\|Error\\|Component\\): \\([^ ()\n]+\\)\\(.*\\)$" end t)
+                "^;; \\(Function\\|Macro\\|Variable\\|Hook\\|Error\\): \\([^ ()\n]+\\)\\(.*\\)$" end t)
           (let* ((kind (match-string 1))
                  (symbol (intern (match-string 2)))
                  (signature (match-string 3))
@@ -184,8 +183,7 @@
                     ("Function" (and (fboundp symbol) (not (macrop symbol))))
                     ("Macro" (macrop symbol))
                     ((or "Variable" "Hook") (boundp symbol))
-                    ("Error" (get symbol 'error-conditions))
-                    ("Component" (boundp (intern (format "%s--etaf-component-definition" symbol)))))))
+                    ("Error" (get symbol 'error-conditions)))))
             (unless valid (error "Declared %s %s is unavailable after loading the entry" kind symbol))
             (when (equal kind "Function")
               (puthash symbol t declared-functions))

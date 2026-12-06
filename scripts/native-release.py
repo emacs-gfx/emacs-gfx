@@ -165,14 +165,21 @@ def sha256_file(path: Path) -> str:
 
 
 def resolve_emacs_include(emacs: str) -> str:
+    emacs_root = os.environ.get("EMACS_ROOT", "").strip()
+    if emacs_root:
+        candidate = Path(emacs_root) / "include"
+        if (candidate / "emacs-module.h").is_file():
+            return str(candidate)
     expr = (
         '(let ((f (locate-file "emacs-module.h" '
         '(list (expand-file-name "../include" invocation-directory) '
         '(expand-file-name "../Resources/include" invocation-directory) '
         '(expand-file-name "../../../include" invocation-directory) '
         '(expand-file-name "../include" data-directory) '
+        '(expand-file-name "../../../../include" data-directory) '
         '"/Applications/Emacs.app/Contents/Resources/include" '
-        '"/opt/homebrew/include" "/usr/local/include" "/usr/include")))) '
+        '"/opt/homebrew/include" "/ucrt64/include" "/mingw64/include" '
+        '"/usr/local/include" "/usr/include")))) '
         '(when f (princ (directory-file-name (file-name-directory f)))))'
     )
     res = subprocess.run([emacs, "-Q", "--batch", "--eval", expr], capture_output=True, text=True, check=True)
@@ -180,6 +187,30 @@ def resolve_emacs_include(emacs: str) -> str:
     if not inc or not (Path(inc) / "emacs-module.h").is_file():
         raise RuntimeError(f"Could not locate emacs-module.h via {emacs}")
     return inc
+
+
+def verify_macos_arch(module_path: Path, expected_arch: str) -> None:
+    """Verify built Mach-O binary matches expected_arch (catches silent arm64/x86_64 mixups)."""
+    if sys.platform != "darwin":
+        return
+    lipo = shutil.which("lipo")
+    if lipo:
+        res = subprocess.run([lipo, "-archs", str(module_path)], capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            raise RuntimeError(f"lipo -archs failed for {module_path}: {res.stderr.strip()}")
+        actual_archs = res.stdout.strip().split()
+        if actual_archs != [expected_arch]:
+            raise RuntimeError(
+                f"Mach-O architecture mismatch for {module_path.name}: "
+                f"expected {expected_arch}, got {' '.join(actual_archs) or 'unknown'}"
+            )
+        return
+    res = subprocess.run(["file", "-b", str(module_path)], capture_output=True, text=True, check=False)
+    if res.returncode != 0 or expected_arch not in res.stdout:
+        raise RuntimeError(
+            f"Mach-O architecture verification failed for {module_path.name}: "
+            f"expected {expected_arch}, file reported: {res.stdout.strip()}"
+        )
 
 
 def smoke_verify(module_path: Path, package: str, emacs: str) -> None:
@@ -212,7 +243,6 @@ def build_package(package: str, output: Path, emacs: str, arch: str | None = Non
         env = dict(os.environ)
         env["EMACS"] = emacs
         env["EMACS_INCLUDE"] = emacs_include
-        env["EMACS_INC"] = emacs_include
         egfx_inc = str(workspace_layout.package_path(ROOT, "egfx") / "native" / "include")
         audio_dir = str(workspace_layout.package_path(ROOT, "egfx-audio") / "native")
         if spec.get("rust"):
@@ -221,22 +251,30 @@ def build_package(package: str, output: Path, emacs: str, arch: str | None = Non
             obj_dir = str(Path(tmp) / "obj")
             built = Path(tmp) / f"{module_name}{suffix}"
             env["CARGO_TARGET_DIR"] = str(Path(tmp) / "cargo-target")
-            cmd = ["make", "-C", str(work), f"EMACS={emacs}",
-                   f"EMACS_INCLUDE={emacs_include}", f"EMACS_INC={emacs_include}",
-                   f"EGFX_INCLUDE={egfx_inc}", f"EGFX_INC={egfx_inc}",
-                   f"CARGO_TARGET_DIR={env['CARGO_TARGET_DIR']}",
-                   f"OBJ_DIR={obj_dir}", f"BUILD_DIR={obj_dir}",
-                   f"MODULE={built}", f"TARGET={built}"]
+            cmd = [
+                "make", "-C", str(work), "PROFILE=portable",
+                f"EMACS={emacs}",
+                f"EMACS_INCLUDE={emacs_include}",
+                f"EGFX_INCLUDE={egfx_inc}",
+                f"CARGO_TARGET_DIR={env['CARGO_TARGET_DIR']}",
+                f"OBJ_DIR={obj_dir}",
+                f"MODULE={built}",
+            ]
+            if portable:
+                cmd.append("PORTABLE=1")
             if arch and sys.platform == "darwin":
                 cmd.append(f"ARCH={arch}")
             res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
         else:
             work = Path(tmp) / "native"
             shutil.copytree(native_src, work, ignore=shutil.ignore_patterns("build", "target", "*.o", "*.so", "*.dylib", "*.dll"))
-            cmd = ["make", "-C", str(work), "PROFILE=portable",
-                   f"EMACS={emacs}", f"EMACS_INCLUDE={emacs_include}", f"EMACS_INC={emacs_include}",
-                   f"EGFX_INCLUDE={egfx_inc}", f"EGFX_INC={egfx_inc}",
-                   f"EGFX_AUDIO_ROOT={audio_dir}", f"EGFX_AUDIO_DIR={audio_dir}"]
+            cmd = [
+                "make", "-C", str(work), "PROFILE=portable",
+                f"EMACS={emacs}",
+                f"EMACS_INCLUDE={emacs_include}",
+                f"EGFX_INCLUDE={egfx_inc}",
+                f"EGFX_AUDIO_ROOT={audio_dir}",
+            ]
             if portable:
                 cmd.append("PORTABLE=1")
             if arch and sys.platform == "darwin":
@@ -245,6 +283,8 @@ def build_package(package: str, output: Path, emacs: str, arch: str | None = Non
             built = work / f"{module_name}{suffix}"
         if res.returncode != 0 or not built.is_file():
             raise RuntimeError(f"Native build failed for {package} ({plat}):\n{res.stdout}\n{res.stderr}")
+        if sys.platform == "darwin":
+            verify_macos_arch(built, plat.split("-", 1)[1])
         if not skip_smoke and not cross:
             smoke_verify(built, package, emacs)
         shutil.copyfile(built, dest)

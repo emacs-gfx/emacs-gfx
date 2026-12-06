@@ -9,43 +9,95 @@
 # - Windows: Direct3D 11 + DXGI Flip Model + DirectComposition (HLSL SM 5.0)
 # - Linux:   Vulkan 1.0+ WSI (X11 + Wayland, offline SPIR-V, runtime libvulkan)
 #
-# Copyright (C) 2026 ETAF contributors
+# Copyright (C) 2026 Emacs GFX contributors
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-ifeq ($(OS),Windows_NT)
-    UNAME := Windows
-else
-    UNAME := $(shell uname -s 2>/dev/null || echo Unknown)
+-include ../../../mk/native-common.mk
+
+ifndef EGFX_NATIVE_COMMON_MK
+    ifeq ($(OS),Windows_NT)
+        UNAME := Windows
+    else
+        _EGFX_UNAME_S := $(shell uname -s 2>/dev/null || echo Unknown)
+        ifneq (,$(findstring MINGW,$(_EGFX_UNAME_S))$(findstring MSYS,$(_EGFX_UNAME_S))$(findstring CYGWIN,$(_EGFX_UNAME_S)))
+            UNAME := Windows
+        else
+            UNAME := $(_EGFX_UNAME_S)
+        endif
+    endif
+    EMACS ?= emacs
+    ifeq ($(UNAME),Windows)
+        ifeq ($(origin CC),default)
+            CC := gcc
+        endif
+        ifeq ($(origin CXX),default)
+            CXX := g++
+        endif
+    else
+        ifeq ($(origin CC),default)
+            CC := cc
+        endif
+        ifeq ($(origin CXX),default)
+            CXX := c++
+        endif
+    endif
+    PROFILE  ?= portable
+    PORTABLE ?= 0
+    ARCH     ?=
+    OBJ_DIR  ?= build
+    ifeq ($(PROFILE),portable)
+        OPT_CFLAGS := -O2
+    else ifeq ($(PROFILE),release)
+        OPT_CFLAGS := -O2
+    else ifeq ($(PROFILE),native)
+        OPT_CFLAGS := -O3 -march=native
+    else ifeq ($(PROFILE),debug)
+        OPT_CFLAGS := -O0 -g3
+    else ifeq ($(PROFILE),sanitize)
+        OPT_CFLAGS := -O1 -g3 -fno-omit-frame-pointer -fsanitize=address,undefined
+    else
+        $(error Unknown PROFILE '$(PROFILE)')
+    endif
+    ifneq ($(UNAME),Windows)
+        PIC_CFLAGS := -fPIC
+    else
+        PIC_CFLAGS :=
+    endif
+    PORTABLE_CFLAGS  :=
+    PORTABLE_LDFLAGS :=
+    ARCH_FLAGS       :=
+    ifeq ($(UNAME),Darwin)
+        MODULE_EXT := dylib
+        ifeq ($(PORTABLE),1)
+            PORTABLE_CFLAGS  := -mmacosx-version-min=12.0
+            PORTABLE_LDFLAGS := -mmacosx-version-min=12.0
+        endif
+        ifneq ($(strip $(ARCH)),)
+            ARCH_FLAGS := -arch $(ARCH)
+        endif
+    else ifeq ($(UNAME),Windows)
+        MODULE_EXT := dll
+        ifeq ($(PORTABLE),1)
+            PORTABLE_LDFLAGS := -static-libgcc
+        endif
+    else
+        MODULE_EXT := so
+    endif
+    ifneq ($(MAKECMDGOALS),clean)
+    ifeq ($(strip $(EMACS_INCLUDE)),)
+        ifneq ($(strip $(EMACS_ROOT)),)
+            EMACS_INCLUDE := $(EMACS_ROOT)/include
+        else
+            EMACS_INCLUDE := $(shell $(EMACS) -Q --batch --eval '(let ((f (locate-file "emacs-module.h" (list (expand-file-name "../include" invocation-directory) (expand-file-name "../Resources/include" invocation-directory) (expand-file-name "../../../include" invocation-directory) (expand-file-name "../include" data-directory) (expand-file-name "../../../../include" data-directory) "/Applications/Emacs.app/Contents/Resources/include" "/opt/homebrew/include" "/ucrt64/include" "/mingw64/include" "/usr/local/include" "/usr/include")))) (when f (princ (directory-file-name (file-name-directory f)))))' 2>/dev/null)
+        endif
+    endif
+    endif
 endif
 
-PROFILE ?= portable
-PORTABLE ?= 0
-ARCH ?=
-EMACS ?= emacs
-CC ?= cc
-CXX ?= c++
 GLSLC ?= glslc
 
-BASE_CFLAGS := -std=c11 -Wall -Wextra
-ifneq ($(UNAME),Windows)
-    BASE_CFLAGS += -fPIC
-endif
-
-ifeq ($(PROFILE),portable)
-    OPT_CFLAGS := -O2
-else ifeq ($(PROFILE),native)
-    OPT_CFLAGS := -O3 -march=native
-else ifeq ($(PROFILE),debug)
-    OPT_CFLAGS := -O0 -g3
-else ifeq ($(PROFILE),sanitize)
-    OPT_CFLAGS := -O1 -g3 -fno-omit-frame-pointer -fsanitize=address,undefined
-else
-    $(error Unknown PROFILE '$(PROFILE)')
-endif
-
-CFLAGS := $(BASE_CFLAGS) $(OPT_CFLAGS)
-CXXFLAGS := -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra $(OPT_CFLAGS)
-OBJ_DIR := build
+CFLAGS   := -std=c11 -Wall -Wextra $(PIC_CFLAGS) $(OPT_CFLAGS) $(PORTABLE_CFLAGS) $(ARCH_FLAGS)
+CXXFLAGS := -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra $(OPT_CFLAGS) $(PORTABLE_CFLAGS) $(ARCH_FLAGS)
 
 CORE_C_SRCS := core/egfx_module.c core/egfx_dispatch.c core/egfx_gamepad_common.c
 PROV_C_SRCS := \
@@ -57,7 +109,6 @@ PROV_C_SRCS := \
 TEXT_CC := $(CC)
 
 ifeq ($(UNAME),Darwin)
-    MODULE_EXT := dylib
     HOST_OBJ := $(OBJ_DIR)/core_host_macos.o
     HOST_SRC := core/egfx_host_macos.m
     HOST_CFLAGS := -fobjc-arc
@@ -71,20 +122,8 @@ ifeq ($(UNAME),Darwin)
     LDFLAGS := -shared -Wl,-install_name,egfx-core.dylib \
                -framework Cocoa -framework QuartzCore -framework Metal \
                -framework CoreText -framework CoreGraphics -framework ImageIO \
-               -framework GameController -lm
-    ifeq ($(PORTABLE),1)
-        CFLAGS += -mmacosx-version-min=12.0
-        TEXT_CFLAGS += -mmacosx-version-min=12.0
-        LDFLAGS += -mmacosx-version-min=12.0
-    endif
-    ifneq ($(strip $(ARCH)),)
-        CFLAGS += -arch $(ARCH)
-        TEXT_CFLAGS += -arch $(ARCH)
-        LDFLAGS += -arch $(ARCH)
-    endif
-    EMACS_INCLUDE ?= $(shell $(EMACS) -Q --batch --eval '(let ((f (locate-file "emacs-module.h" (list (expand-file-name "../include" invocation-directory) (expand-file-name "../Resources/include" invocation-directory) (expand-file-name "../../../include" invocation-directory) "/Applications/Emacs.app/Contents/Resources/include" "/opt/homebrew/include" "/usr/local/include" "/usr/include")))) (when f (princ (directory-file-name (file-name-directory f)))))' 2>/dev/null)
+               -framework GameController -lm $(PORTABLE_LDFLAGS) $(ARCH_FLAGS)
 else ifeq ($(UNAME),Linux)
-    MODULE_EXT := so
     HOST_OBJ := $(OBJ_DIR)/core_host_linux.o
     HOST_SRC := core/egfx_host_linux.c
     HOST_CFLAGS :=
@@ -95,12 +134,8 @@ else ifeq ($(UNAME),Linux)
     TEXT_SRC := providers/egfx_text_linux.c
     TEXT_CFLAGS := $(CFLAGS)
     EXTRA_PROV_OBJS := $(OBJ_DIR)/prov_vulkan_linux.o
-    LDFLAGS := -shared -ldl -lpthread -lrt -lm
-    EMACS_INCLUDE ?= $(shell $(EMACS) -Q --batch --eval '(let ((f (locate-file "emacs-module.h" (list (expand-file-name "../include" invocation-directory) (expand-file-name "../../../include" invocation-directory) "/usr/include" "/usr/local/include")))) (when f (princ (directory-file-name (file-name-directory f)))))' 2>/dev/null)
+    LDFLAGS := -shared -ldl -lpthread -lrt -lm $(PORTABLE_LDFLAGS)
 else ifeq ($(UNAME),Windows)
-    CC := gcc
-    CXX := g++
-    MODULE_EXT := dll
     HOST_OBJ := $(OBJ_DIR)/core_host_win32.o
     HOST_SRC := core/egfx_host_win32.c
     HOST_CFLAGS :=
@@ -112,16 +147,8 @@ else ifeq ($(UNAME),Windows)
     TEXT_SRC := providers/egfx_text_win32.cpp
     TEXT_CFLAGS := $(CXXFLAGS)
     EXTRA_PROV_OBJS := $(OBJ_DIR)/prov_d3d11_win32.o
-    LDFLAGS := -shared -lgdi32 -luser32 -lole32 -ld3d11 -ldxgi
-    ifeq ($(PORTABLE),1)
-        LDFLAGS := -static-libgcc $(LDFLAGS)
-    endif
-    ifneq ($(strip $(EMACS_ROOT)),)
-        EMACS_INCLUDE ?= $(EMACS_ROOT)/include
-    endif
-    EMACS_INCLUDE ?= $(shell $(EMACS) -Q --batch --eval '(let ((f (locate-file "emacs-module.h" (list (expand-file-name "../include" invocation-directory) (expand-file-name "../../../include" invocation-directory) (expand-file-name "../include" data-directory) (expand-file-name "../../../../include" data-directory))))) (when f (princ (directory-file-name (file-name-directory f)))))' 2>/dev/null)
+    LDFLAGS := $(PORTABLE_LDFLAGS) -shared -lgdi32 -luser32 -lole32 -ld3d11 -ldxgi
 else
-    MODULE_EXT := so
     HOST_OBJ := $(OBJ_DIR)/core_host_stub.o
     HOST_SRC := core/egfx_host_stub.c
     HOST_CFLAGS :=
@@ -132,7 +159,7 @@ else
     TEXT_SRC := providers/egfx_text_stub.c
     TEXT_CFLAGS := $(CFLAGS)
     EXTRA_PROV_OBJS := $(OBJ_DIR)/prov_gpu_stub.o
-    LDFLAGS := -shared -lpthread -lm
+    LDFLAGS := -shared -lpthread -lm $(PORTABLE_LDFLAGS)
 endif
 
 CORE_INC := -Icore -Iinclude
@@ -153,7 +180,7 @@ CORE_OBJS := $(patsubst core/%.c,$(OBJ_DIR)/core_%.o,$(CORE_C_SRCS)) $(HOST_OBJ)
 PROV_OBJS := $(patsubst providers/%.c,$(OBJ_DIR)/prov_%.o,$(PROV_C_SRCS)) $(TEXT_OBJ) $(EXTRA_PROV_OBJS)
 ALL_OBJS  := $(CORE_OBJS) $(PROV_OBJS)
 
-MODULE := egfx-core.$(MODULE_EXT)
+MODULE ?= egfx-core.$(MODULE_EXT)
 
 .PHONY: all clean shaders
 

@@ -2,7 +2,11 @@
 EMACS ?= emacs
 PYTHON ?= python3
 
-PACKAGES := packages/egfx packages/egfx-audio packages/egfx-wgpu apps/egfx-browser games/egfx-game games/egfx-retro games/egfx-doom games/egfx-bevy games/egfx-arcade
+# Derive package build order from workspace.json (single source of truth),
+# with an explicit fallback when Python is unavailable.
+PACKAGES_FROM_WS := $(shell $(PYTHON) -c 'import json; d = json.load(open("workspace.json", encoding="utf-8")); print(" ".join(m["path"] for m in d.get("packages", {}).values() if isinstance(m, dict) and m.get("path")))' 2>/dev/null)
+PACKAGES := $(if $(strip $(PACKAGES_FROM_WS)),$(PACKAGES_FROM_WS),packages/egfx packages/egfx-audio packages/egfx-wgpu apps/egfx-browser games/egfx-game games/egfx-retro games/egfx-doom games/egfx-bevy games/egfx-arcade)
+NATIVE_PACKAGES := $(strip $(foreach dir,$(PACKAGES),$(if $(wildcard $(dir)/native/Makefile),$(dir))))
 
 .PHONY: all check compile test native clean autoloads archive site-build site-dev
 
@@ -27,13 +31,10 @@ check:
 	done
 
 native:
-	$(MAKE) -C packages/egfx native-build EMACS="$(EMACS)"
-	$(MAKE) -C packages/egfx-audio native EMACS="$(EMACS)"
-	$(MAKE) -C packages/egfx-wgpu native EMACS="$(EMACS)"
-	$(MAKE) -C apps/egfx-browser native EMACS="$(EMACS)"
-	$(MAKE) -C games/egfx-retro native EMACS="$(EMACS)"
-	$(MAKE) -C games/egfx-doom native EMACS="$(EMACS)"
-	$(MAKE) -C games/egfx-bevy native EMACS="$(EMACS)"
+	@set -e; for dir in $(NATIVE_PACKAGES); do \
+		echo "=== native $$dir ==="; \
+		$(MAKE) -C "$$dir/native" EMACS="$(EMACS)"; \
+	done
 
 autoloads:
 	$(PYTHON) scripts/dev-autoloads.py --root . --emacs "$(EMACS)"
@@ -52,4 +53,6 @@ clean:
 	@set -e; for dir in $(PACKAGES); do \
 		$(MAKE) -C "$$dir" clean; \
 	done
-	$(MAKE) -C packages/egfx/native clean
+	@set -e; for dir in $(NATIVE_PACKAGES); do \
+		$(MAKE) -C "$$dir/native" clean; \
+	done

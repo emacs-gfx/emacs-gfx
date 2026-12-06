@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Generate a single autoloads file for local ETAF source development.
+"""Generate a single autoloads file for local Emacs GFX source development.
 
 Scans every monorepo package root entry (`<pkg>/<pkg>.el`) plus optional
 companion checkout roots (`--extra DIR`) using Emacs's built-in `loaddefs-gen'
-so local `'source` mode gets the exact same zero-startup-cost autoloads and
-`etaf-app-register' declarations that `package.el` generates for ELPA installs.
+so local source development gets the exact same zero-startup-cost autoloads
+that `package.el` generates for ELPA installs.
 """
 from __future__ import annotations
 
@@ -160,57 +160,78 @@ def generate(root: Path, extras: list[Path], output: Path, emacs: str) -> tuple[
 
 ELISP_CHECKER = r"""
 (progn
-  (let ((autoload-file (getenv "DEV_AUTOLOADS_OUT"))
-        (baseline-commands (make-hash-table :test #'eq)))
+  (require 'json)
+  (let* ((autoload-file (getenv "DEV_AUTOLOADS_OUT"))
+         (spec-file (getenv "DEV_AUTOLOADS_SPEC"))
+         (spec (with-temp-buffer
+                 (insert-file-contents spec-file)
+                 (json-parse-buffer :object-type 'alist :array-type 'list)))
+         (entries (alist-get 'entries spec))
+         (baseline-commands (make-hash-table :test #'eq))
+         (baseline-autoloads (make-hash-table :test #'eq))
+         (autoload-count 0)
+         (command-count 0)
+         (errors nil))
     (mapatoms (lambda (sym)
                 (when (commandp sym)
-                  (puthash sym t baseline-commands))))
+                  (puthash sym t baseline-commands))
+                (when (and (fboundp sym) (autoloadp (symbol-function sym)))
+                  (puthash sym t baseline-autoloads))))
     (load autoload-file nil t)
-    (let (private-leaks)
+    (unless (featurep 'egfx-dev-autoloads)
+      (push "loading dev-autoloads did not provide `egfx-dev-autoloads'" errors))
+    (let (private-leaks bad-targets)
       (mapatoms (lambda (sym)
                   (when (and (commandp sym)
-                             (not (gethash sym baseline-commands))
-                             (string-match-p "--" (symbol-name sym)))
-                    (push (symbol-name sym) private-leaks))))
+                             (not (gethash sym baseline-commands)))
+                    (setq command-count (1+ command-count))
+                    (when (string-match-p "--" (symbol-name sym))
+                      (push (symbol-name sym) private-leaks)))
+                  (when (and (fboundp sym)
+                             (autoloadp (symbol-function sym))
+                             (not (gethash sym baseline-autoloads)))
+                    (setq autoload-count (1+ autoload-count))
+                    (let ((file (cadr (symbol-function sym))))
+                      (unless (and (stringp file) (locate-library file))
+                        (push (format "%s -> %S" sym file) bad-targets))))))
       (when private-leaks
-        (error "dev-autoloads check failed: private interactive command(s) leak into M-x: %s"
-               (mapconcat #'identity (sort private-leaks #'string<) ", "))))
-    (when (featurep 'etaf)
-      (error "dev-autoloads check failed: loading autoloads eagerly loaded `etaf'"))
-    (require 'etaf)
-    (let ((apps (etaf-app-list))
-          (errors nil))
-      (unless apps
-        (push "etaf-app-list is empty after loading dev-autoloads and etaf" errors))
-      (dolist (entry apps)
-        (let ((id (plist-get entry :id))
-              (title (plist-get entry :title))
-              (open (plist-get entry :open))
-              (feature (plist-get entry :feature)))
-          (unless (and (symbolp id) id)
-            (push (format "invalid :id in app entry: %S" entry) errors))
-          (unless (and (stringp title) (not (string-empty-p title)))
-            (push (format "%S: missing non-empty :title" id) errors))
-          (unless (and (symbolp open) (fboundp open))
-            (push (format "%S: :open %S is not fboundp/autoloaded" id open) errors))
-          (when (and feature (not (locate-library (symbol-name feature))))
-            (push (format "%S: :feature %S not found on load-path" id feature) errors))))
-      (when errors
-        (dolist (err (nreverse errors))
-          (princ (format "error: %s\n" err) #'external-debugging-output))
-        (kill-emacs 1))
-      (princ (format "dev-autoloads check OK: zero eager load, %d registered apps validated\n"
-                     (length apps))))))
+        (push (format "private interactive command(s) leak into M-x: %s"
+                      (mapconcat #'identity (sort private-leaks #'string<) ", "))
+              errors))
+      (when bad-targets
+        (push (format "autoload target(s) not found on load-path: %s"
+                      (mapconcat #'identity (sort bad-targets #'string<) ", "))
+              errors)))
+    (dolist (entry entries)
+      (let* ((name (alist-get 'name entry))
+             (feat (intern name)))
+        (when (featurep feat)
+          (push (format "loading dev-autoloads eagerly loaded `%s'" name) errors))
+        (unless (locate-library name)
+          (push (format "package `%s' not found on load-path after loading dev-autoloads" name)
+                errors))))
+    (when (zerop autoload-count)
+      (push "no autoload forms were registered by dev-autoloads" errors))
+    (when errors
+      (dolist (err (nreverse errors))
+        (princ (format "error: %s\n" err) #'external-debugging-output))
+      (kill-emacs 1))
+    (princ (format "dev-autoloads check OK: zero eager load, %d packages on load-path, %d autoloads (%d commands) validated\n"
+                   (length entries) autoload-count command-count))))
 """
 
 
 def check(root: Path, extras: list[Path], emacs: str) -> int:
-    """Verify generated dev-autoloads loads cleanly without eager `etaf' load."""
-    with tempfile.TemporaryDirectory(prefix="etaf-dev-autoloads-check-") as tmp:
+    """Verify generated dev-autoloads loads cleanly without eager package loads."""
+    entries = discover_packages(root, extras)
+    with tempfile.TemporaryDirectory(prefix="egfx-dev-autoloads-check-") as tmp:
         out = Path(tmp) / "dev-autoloads.el"
+        spec = Path(tmp) / "spec.json"
+        spec.write_text(json.dumps({"entries": entries}), encoding="utf-8")
         pkg_count, form_count = generate(root, extras, out, emacs)
         env = os.environ.copy()
         env["DEV_AUTOLOADS_OUT"] = str(out)
+        env["DEV_AUTOLOADS_SPEC"] = str(spec)
         proc = subprocess.run(
             [emacs, "-Q", "--batch", "--eval", ELISP_CHECKER],
             env=env,
@@ -246,8 +267,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("~/.cache/emacs-taf/dev-autoloads.el"),
-        help="Output autoloads file (default: ~/.cache/emacs-taf/dev-autoloads.el).",
+        default=Path("~/.cache/emacs-gfx/dev-autoloads.el"),
+        help="Output autoloads file (default: ~/.cache/emacs-gfx/dev-autoloads.el).",
     )
     parser.add_argument(
         "--emacs",
@@ -257,7 +278,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Generate to a temp file and verify zero eager `etaf' load plus app registry schema.",
+        help="Generate to a temp file and verify zero eager package loads, no private M-x leaks, and valid autoload targets.",
     )
     args = parser.parse_args(argv)
     if args.check:

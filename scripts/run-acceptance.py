@@ -11,7 +11,6 @@ try:
 except ImportError:
     fcntl = None
 import hashlib
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -44,7 +43,7 @@ def prelude(level, length, cap):
 def acquire_lock(root, wait):
     """Take the per-checkout acceptance lock; report the holder and exit 75 when busy."""
     digest = hashlib.sha1(str(root).encode()).hexdigest()[:16]
-    lockfile = Path(tempfile.gettempdir()) / f'etaf-acceptance-{digest}.lock'
+    lockfile = Path(tempfile.gettempdir()) / f'egfx-acceptance-{digest}.lock'
     handle = os.fdopen(os.open(lockfile, os.O_RDWR | os.O_CREAT, 0o600), 'r+')
     deadline = time.monotonic() + wait
     waiting = False
