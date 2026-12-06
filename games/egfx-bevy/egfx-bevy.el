@@ -1,4 +1,4 @@
-;;; egfx-bevy.el --- Zero-copy Bevy 0.15 ECS 3D host for Emacs -*- lexical-binding: t; -*-
+;;; egfx-bevy.el --- Prism Orbit 3D Bevy 0.15 ECS game & live Emacs ECS editor -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 ETAF contributors
 
@@ -13,9 +13,11 @@
 ;;; Commentary:
 
 ;; Zero-copy Bevy 0.15 ECS (`World`, `Schedule`, `Component`, `Query`) 3D
-;; host prototype mounted directly on Emacs's `egfx` GPU surface via
-;; `egfx-wgpu-core`'s Rust `rlib` bridge, with interactive 3D orbit camera,
-;; live Elisp-to-Bevy dynamic entity spawning, and a side-window ECS inspector.
+;; arcade action game (*Prism Orbit*) mounted directly on Emacs's `egfx` GPU
+;; surface via `egfx-wgpu-core`'s Rust `rlib` bridge, with interactive 3D
+;; orbit camera, WASD/Arrows/Gamepad controls, optional `egfx-audio` chimes,
+;; live Elisp-to-Bevy entity spawning, and a clickable `*egfx-bevy-ecs*'
+;; side-window ECS level editor.
 ;;
 ;; Public API
 ;;
@@ -29,11 +31,15 @@
 ;; Keymap for `egfx-bevy-mode'.
 ;;
 ;; Function: egfx-bevy-mode ()
-;; Major mode hosting a live zero-copy Bevy ECS 3D scene over `egfx'.
+;; Major mode hosting a live zero-copy Bevy 0.15 ECS 3D game over `egfx'.
 ;;;###autoload (autoload 'egfx-bevy-mode "egfx-bevy" nil t)
 ;;
+;; Function: egfx-bevy-play (&optional start-loop)
+;; Launch *Prism Orbit*, a playable 3D Bevy 0.15 ECS game in Emacs.
+;;;###autoload (autoload 'egfx-bevy-play "egfx-bevy" nil t)
+;;
 ;; Function: egfx-bevy-demo ()
-;; Launch the zero-copy Bevy 0.15 ECS 3D host prototype in Emacs.
+;; Launch *Prism Orbit* (Bevy 0.15 ECS 3D game & live ECS editor) in Emacs.
 ;;;###autoload (autoload 'egfx-bevy-demo "egfx-bevy" nil t)
 ;;
 ;; Function: egfx-bevy-pause (&optional state)
@@ -44,13 +50,25 @@
 ;; Spawn a dynamic bouncing 3D cube entity at (X, Y, Z) in the live Bevy World.
 ;;;###autoload (autoload 'egfx-bevy-spawn-cube "egfx-bevy" nil t)
 ;;
+;; Function: egfx-bevy-spawn-crystal (&optional x y z)
+;; Spawn a collectible golden 3D prism crystal at (X, Y, Z) in the live stage.
+;;;###autoload (autoload 'egfx-bevy-spawn-crystal "egfx-bevy" nil t)
+;;
+;; Function: egfx-bevy-spawn-hazard (&optional x z)
+;; Spawn a patrolling crimson 3D sentinel hazard at (X, Z) in the live stage.
+;;;###autoload (autoload 'egfx-bevy-spawn-hazard "egfx-bevy" nil t)
+;;
 ;; Function: egfx-bevy-inspect ()
-;; Open a side-window buffer listing live Bevy ECS entities and transforms.
+;; Open `*egfx-bevy-ecs*' live Bevy ECS entity inspector and 3D level editor.
 ;;;###autoload (autoload 'egfx-bevy-inspect "egfx-bevy" nil t)
 ;;
 ;; Function: egfx-bevy-reset ()
-;; Reset the live Bevy 3D World back to its initial entities.
+;; Reset *Prism Orbit* and its Bevy 3D World cleanly back to Stage 1.
 ;;;###autoload (autoload 'egfx-bevy-reset "egfx-bevy" nil t)
+;;
+;; Function: egfx-bevy-guide ()
+;; Toggle the centered bilingual *Prism Orbit* controls & goal guide modal.
+;;;###autoload (autoload 'egfx-bevy-guide "egfx-bevy" nil t)
 
 ;;; Code:
 
