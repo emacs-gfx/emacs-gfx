@@ -95,22 +95,39 @@ else
     LDFLAGS := -shared -ldl -lpthread -lm $(PORTABLE_LDFLAGS)
 endif
 
+TEST_BIN := $(OBJ_DIR)/test_audio_mixer
+ifeq ($(UNAME),Windows)
+    TEST_LDFLAGS := -lm
+else
+    TEST_LDFLAGS := -lpthread -lm
+endif
+
 OBJS   := $(OBJ_DIR)/egfx_audio.o $(OBJ_DIR)/egfx_audio_module.o
 MODULE ?= egfx-audio-native.$(MODULE_EXT)
 
-.PHONY: all clean
+.PHONY: all test clean
 
 all: $(MODULE)
 
 $(OBJ_DIR):
 	mkdir -p $(OBJ_DIR)
 
-$(OBJ_DIR)/%.o: src/%.c include/egfx_audio.h | $(OBJ_DIR)
+$(OBJ_DIR)/egfx_audio.o: src/egfx_audio.c src/stb_vorbis.c include/egfx_audio.h | $(OBJ_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/egfx_audio_module.o: src/egfx_audio_module.c include/egfx_audio.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(MODULE): $(OBJS)
 	$(CC) $(OBJS) $(LDFLAGS) -o $@
 	@echo "Built $@"
+
+$(TEST_BIN): tests/test_audio_mixer.c src/egfx_audio.c src/stb_vorbis.c include/egfx_audio.h | $(OBJ_DIR)
+	$(CC) -std=c11 -Wall -Wextra $(OPT_CFLAGS) $(ARCH_FLAGS) -DEGFX_AUDIO_HEADLESS_TEST -Iinclude \
+	      tests/test_audio_mixer.c src/egfx_audio.c $(TEST_LDFLAGS) -o $@
+
+test: $(TEST_BIN)
+	./$(TEST_BIN)
 
 clean:
 	rm -rf $(OBJ_DIR) egfx-audio-native.dylib egfx-audio-native.so egfx-audio-native.dll

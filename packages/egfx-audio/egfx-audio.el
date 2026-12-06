@@ -73,6 +73,14 @@
 ;; Load PCM WAV audio FILE into the mixer clip bank and return its clip ID.
 ;;;###autoload (autoload 'egfx-audio-load-wav "egfx-audio" nil nil)
 ;;
+;; Function: egfx-audio-load-ogg (file)
+;; Load OGG/Vorbis audio FILE into the mixer clip bank and return its clip ID.
+;;;###autoload (autoload 'egfx-audio-load-ogg "egfx-audio" nil nil)
+;;
+;; Function: egfx-audio-load-file (file)
+;; Load WAV or OGG/Vorbis audio FILE (auto-detected) and return its clip ID.
+;;;###autoload (autoload 'egfx-audio-load-file "egfx-audio" nil nil)
+;;
 ;; Function: egfx-audio-make-tone (&key (wave 'sine) (freq 440.0) (duration 0.15) (volume 0.5))
 ;; Synthesize a procedural clip and return its integer clip ID.
 ;;;###autoload (autoload 'egfx-audio-make-tone "egfx-audio" nil nil)

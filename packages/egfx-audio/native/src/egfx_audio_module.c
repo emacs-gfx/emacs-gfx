@@ -120,9 +120,10 @@ f_status (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 }
 
 static emacs_value
-f_load_wav (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+load_clip_with (emacs_env *env, ptrdiff_t nargs, emacs_value *args,
+                int (*loader)(egfx_audio_mixer_t *, const char *, char *, size_t),
+                const char *fallback_err)
 {
-	(void) data;
 	if (nargs < 1)
 		return e_cons(env, e_sym(env, "nil"), env->make_string(env, "Missing path", 12));
 	if (!g_mixer)
@@ -132,12 +133,33 @@ f_load_wav (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 		return e_cons(env, e_sym(env, "nil"), env->make_string(env, "Invalid path", 12));
 	char err[256];
 	err[0] = '\0';
-	int cid = egfx_audio_mixer_load_wav(g_mixer, path, err, sizeof err);
+	int cid = loader(g_mixer, path, err, sizeof err);
 	free(path);
 	if (cid > 0)
 		return e_cons(env, e_sym(env, "t"), env->make_integer(env, cid));
-	const char *msg = err[0] ? err : "Failed to load WAV";
+	const char *msg = err[0] ? err : fallback_err;
 	return e_cons(env, e_sym(env, "nil"), env->make_string(env, msg, (ptrdiff_t) strlen(msg)));
+}
+
+static emacs_value
+f_load_wav (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) data;
+	return load_clip_with(env, nargs, args, egfx_audio_mixer_load_wav, "Failed to load WAV");
+}
+
+static emacs_value
+f_load_ogg (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) data;
+	return load_clip_with(env, nargs, args, egfx_audio_mixer_load_ogg, "Failed to load OGG");
+}
+
+static emacs_value
+f_load_file (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) data;
+	return load_clip_with(env, nargs, args, egfx_audio_mixer_load_file, "Failed to load audio file");
 }
 
 static emacs_value
@@ -260,6 +282,8 @@ emacs_module_init (struct emacs_runtime *runtime)
 		{ "egfx-audio--native-stop",       0, 0, f_stop },
 		{ "egfx-audio--native-status",     0, 0, f_status },
 		{ "egfx-audio--native-load-wav",   1, 1, f_load_wav },
+		{ "egfx-audio--native-load-ogg",   1, 1, f_load_ogg },
+		{ "egfx-audio--native-load-file",  1, 1, f_load_file },
 		{ "egfx-audio--native-make-tone",  1, 4, f_make_tone },
 		{ "egfx-audio--native-unload",     1, 1, f_unload },
 		{ "egfx-audio--native-play",       1, 5, f_play },

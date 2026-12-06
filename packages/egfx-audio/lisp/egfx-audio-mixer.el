@@ -16,6 +16,8 @@
 (declare-function egfx-audio--native-stop "egfx-audio-native" ())
 (declare-function egfx-audio--native-status "egfx-audio-native" ())
 (declare-function egfx-audio--native-load-wav "egfx-audio-native" (path))
+(declare-function egfx-audio--native-load-ogg "egfx-audio-native" (path))
+(declare-function egfx-audio--native-load-file "egfx-audio-native" (path))
 (declare-function egfx-audio--native-make-tone "egfx-audio-native"
                   (wave &optional freq-hz duration volume))
 (declare-function egfx-audio--native-unload "egfx-audio-native" (clip-id))
@@ -231,27 +233,63 @@ single Boss Key or global mute silences every active game.")
   "Return non-nil when the `egfx-audio' mixer is running."
   (and (plist-get (egfx-audio-status) :live) t))
 
-(defun egfx-audio-load-wav (file)
-  "Load PCM WAV audio FILE into the mixer clip bank and return its clip ID."
+(defun egfx-audio--mock-detect-format (path)
+  "Detect audio container format (`wav' or `ogg') for PATH in mock mode."
+  (let* ((head (with-temp-buffer
+                 (set-buffer-multibyte nil)
+                 (insert-file-contents-literally path nil 0 12)
+                 (buffer-string)))
+         (ext (downcase (or (file-name-extension path) ""))))
+    (cond
+     ((and (>= (length head) 12)
+           (string-prefix-p "RIFF" head)
+           (string= (substring head 8 12) "WAVE"))
+      'wav)
+     ((and (>= (length head) 4)
+           (string-prefix-p "OggS" head))
+      'ogg)
+     ((member ext '("ogg" "oga")) 'ogg)
+     ((string= ext "wav") 'wav)
+     (t nil))))
+
+(defun egfx-audio--load-clip (file kind native-fn label)
+  "Internal clip loader helper for FILE with KIND (`wav', `ogg', or `auto')."
   (egfx-audio--ensure-ready)
   (unless (and (stringp file) (not (string-empty-p file)))
-    (user-error "WAV file path must be a non-empty string"))
+    (user-error "%s file path must be a non-empty string" label))
   (let ((path (expand-file-name file)))
     (unless (file-readable-p path)
-      (signal 'egfx-audio-error (list (format "WAV file not readable: %s" path))))
+      (signal 'egfx-audio-error (list (format "%s file not readable: %s" label path))))
     (unless (egfx-audio-live-p)
       (egfx-audio-start))
     (if (egfx-audio--mock-p)
-        (let* ((st egfx-audio--mock-state)
+        (let* ((fmt (if (eq kind 'auto)
+                        (or (egfx-audio--mock-detect-format path)
+                            (signal 'egfx-audio-error
+                                    '("Unsupported audio format (expected WAV or OGG/Vorbis)")))
+                      kind))
+               (st egfx-audio--mock-state)
                (cid (plist-get st :next-clip)))
           (plist-put st :next-clip (1+ cid))
-          (puthash cid (list :type 'wav :path path) (plist-get st :clips))
+          (puthash cid (list :type fmt :path path) (plist-get st :clips))
           cid)
-      (let ((res (egfx-audio--native-load-wav path)))
+      (let ((res (funcall native-fn path)))
         (if (and (consp res) (eq (car res) t))
             (cdr res)
           (signal 'egfx-audio-error
-                  (list (or (cdr-safe res) "Failed to load WAV file"))))))))
+                  (list (or (cdr-safe res) (format "Failed to load %s file" label)))))))))
+
+(defun egfx-audio-load-wav (file)
+  "Load PCM WAV audio FILE into the mixer clip bank and return its clip ID."
+  (egfx-audio--load-clip file 'wav #'egfx-audio--native-load-wav "WAV"))
+
+(defun egfx-audio-load-ogg (file)
+  "Load OGG/Vorbis audio FILE into the mixer clip bank and return its clip ID."
+  (egfx-audio--load-clip file 'ogg #'egfx-audio--native-load-ogg "OGG"))
+
+(defun egfx-audio-load-file (file)
+  "Load WAV or OGG/Vorbis audio FILE (auto-detected) and return its clip ID."
+  (egfx-audio--load-clip file 'auto #'egfx-audio--native-load-file "Audio"))
 
 (cl-defun egfx-audio-make-tone (&key (wave 'sine) (freq 440.0) (duration 0.15) (volume 0.5))
   "Synthesize a procedural clip with WAVE, FREQ Hz, DURATION sec, and VOLUME.

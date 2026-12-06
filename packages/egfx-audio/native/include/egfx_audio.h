@@ -9,8 +9,9 @@
      1. `egfx_audio_stream_t`: lock-free SPSC stereo int16 PCM stream sink
         (for emulators like `egfx-retro` and native C engines like Doom).
      2. `egfx_audio_mixer_t`: real-time 32-voice stereo software mixer with
-        built-in WAV parser, linear resampling, procedural tone/SFX synthesis,
-        dedicated BGM channel, stereo pan, pitch rate, and master/global mute.
+        built-in WAV & OGG/Vorbis decoding, linear resampling, procedural
+        tone/SFX synthesis, dedicated BGM channel, stereo pan, pitch rate,
+        and master/global mute.
 
    Copyright (C) 2026  ETAF contributors
    SPDX-License-Identifier: GPL-3.0-or-later */
@@ -49,7 +50,7 @@ uint32_t egfx_audio_stream_sample_rate (const egfx_audio_stream_t *s);
 bool egfx_audio_stream_ready (const egfx_audio_stream_t *s);
 
 /* -------------------------------------------------------------------------
-   Mode 2: 32-Voice Stereo Game Audio Mixer (BGM + SFX + WAV + Tone Synth)
+   Mode 2: 32-Voice Stereo Game Audio Mixer (BGM + SFX + WAV/OGG + Tone Synth)
    ------------------------------------------------------------------------- */
 
 typedef enum {
@@ -80,6 +81,10 @@ void egfx_audio_mixer_destroy (egfx_audio_mixer_t *m);
 /* Clip management: returns handle >= 1 on success, or 0 on failure. */
 int egfx_audio_mixer_load_wav (egfx_audio_mixer_t *m, const char *path,
                                char *err_buf, size_t err_cap);
+int egfx_audio_mixer_load_ogg (egfx_audio_mixer_t *m, const char *path,
+                               char *err_buf, size_t err_cap);
+int egfx_audio_mixer_load_file (egfx_audio_mixer_t *m, const char *path,
+                                char *err_buf, size_t err_cap);
 int egfx_audio_mixer_load_pcm (egfx_audio_mixer_t *m, const int16_t *samples,
                                size_t frame_count, int channels,
                                uint32_t sample_rate);
@@ -100,6 +105,14 @@ void egfx_audio_mixer_set_master_volume (egfx_audio_mixer_t *m, float volume);
 void egfx_audio_mixer_set_bgm_volume (egfx_audio_mixer_t *m, float volume);
 void egfx_audio_mixer_set_mute (egfx_audio_mixer_t *m, bool mute);
 void egfx_audio_mixer_get_stats (egfx_audio_mixer_t *m, egfx_audio_mixer_stats_t *out);
+
+#ifdef EGFX_AUDIO_HEADLESS_TEST
+/* Deterministic pull drivers for standalone headless C unit tests. */
+void egfx_audio_stream_test_pull (egfx_audio_stream_t *s,
+                                  int16_t *out_stereo, uint32_t frame_count);
+void egfx_audio_mixer_test_pull (egfx_audio_mixer_t *m,
+                                 int16_t *out_stereo, uint32_t frame_count);
+#endif
 
 #ifdef __cplusplus
 }

@@ -16,6 +16,8 @@
 
 #include "egfx_audio.h"
 
+#include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -23,7 +25,9 @@
 #include <string.h>
 
 #if defined(__APPLE__)
-#  include <AudioToolbox/AudioToolbox.h>
+#  ifndef EGFX_AUDIO_HEADLESS_TEST
+#    include <AudioToolbox/AudioToolbox.h>
+#  endif
 #  include <pthread.h>
 typedef pthread_mutex_t egfx_aud_mu_t;
 static inline void aud_mu_init (egfx_aud_mu_t *m)    { pthread_mutex_init(m, NULL); }
@@ -35,14 +39,18 @@ static inline void aud_mu_unlock (egfx_aud_mu_t *m)  { pthread_mutex_unlock(m); 
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
-#  include <mmsystem.h>
+#  ifndef EGFX_AUDIO_HEADLESS_TEST
+#    include <mmsystem.h>
+#  endif
 typedef CRITICAL_SECTION egfx_aud_mu_t;
 static inline void aud_mu_init (egfx_aud_mu_t *m)    { InitializeCriticalSection(m); }
 static inline void aud_mu_destroy (egfx_aud_mu_t *m) { DeleteCriticalSection(m); }
 static inline void aud_mu_lock (egfx_aud_mu_t *m)    { EnterCriticalSection(m); }
 static inline void aud_mu_unlock (egfx_aud_mu_t *m)  { LeaveCriticalSection(m); }
 #elif defined(__linux__)
-#  include <dlfcn.h>
+#  ifndef EGFX_AUDIO_HEADLESS_TEST
+#    include <dlfcn.h>
+#  endif
 #  include <pthread.h>
 #  include <time.h>
 typedef pthread_mutex_t egfx_aud_mu_t;
@@ -100,6 +108,7 @@ typedef struct {
 	void *user;
 	atomic_int stopping;
 	bool ready;
+#ifndef EGFX_AUDIO_HEADLESS_TEST
 #if defined(__APPLE__)
 	AudioQueueRef aq;
 	AudioQueueBufferRef bufs[AUD_BUF_COUNT];
@@ -115,8 +124,10 @@ typedef struct {
 	pthread_t thread;
 	bool thread_started;
 #endif
+#endif
 } aud_device_t;
 
+#ifndef EGFX_AUDIO_HEADLESS_TEST
 #if defined(__APPLE__)
 static void
 aud_mac_cb (void *user, AudioQueueRef aq, AudioQueueBufferRef buf)
@@ -171,6 +182,7 @@ aud_lx_thread (void *raw)
 	return NULL;
 }
 #endif
+#endif /* !EGFX_AUDIO_HEADLESS_TEST */
 
 static bool
 aud_device_open (aud_device_t *d, uint32_t sample_rate,
@@ -185,7 +197,10 @@ aud_device_open (aud_device_t *d, uint32_t sample_rate,
 	atomic_init(&d->stopping, 0);
 	(void) client_name;
 
-#if defined(__APPLE__)
+#ifdef EGFX_AUDIO_HEADLESS_TEST
+	d->ready = true;
+	return true;
+#elif defined(__APPLE__)
 	AudioStreamBasicDescription fmt;
 	memset(&fmt, 0, sizeof fmt);
 	fmt.mSampleRate = (Float64) sample_rate;
@@ -286,7 +301,10 @@ aud_device_close (aud_device_t *d)
 	if (!d)
 		return;
 	atomic_store_explicit(&d->stopping, 1, memory_order_release);
-#if defined(__APPLE__)
+#ifdef EGFX_AUDIO_HEADLESS_TEST
+	d->ready = false;
+	return;
+#elif defined(__APPLE__)
 	if (d->aq) {
 		AudioQueueStop(d->aq, true);
 		AudioQueueDispose(d->aq, true);
@@ -738,48 +756,75 @@ aud_fopen_utf8 (const char *path)
 #endif
 }
 
-int
-egfx_audio_mixer_load_wav (egfx_audio_mixer_t *m, const char *path,
-                           char *err_buf, size_t err_cap)
+/* Forward declaration satisfied by vendored stb_vorbis.c at bottom of TU. */
+extern int stb_vorbis_decode_memory (const unsigned char *mem, int len,
+                                     int *channels, int *sample_rate,
+                                     short **output);
+
+static uint8_t *
+aud_read_file_bytes (const char *path, size_t min_size, size_t max_size,
+                     size_t *out_len, char *err_buf, size_t err_cap)
 {
-	if (!m || !path || !path[0]) {
-		set_err(err_buf, err_cap, "Invalid WAV path");
-		return 0;
+	if (!path || !path[0]) {
+		set_err(err_buf, err_cap, "Invalid audio file path");
+		return NULL;
 	}
 	FILE *fp = aud_fopen_utf8(path);
 	if (!fp) {
-		set_err(err_buf, err_cap, "Cannot open WAV file");
-		return 0;
+		set_err(err_buf, err_cap, "Cannot open audio file");
+		return NULL;
 	}
 	if (fseek(fp, 0, SEEK_END) != 0) {
 		fclose(fp);
-		set_err(err_buf, err_cap, "Cannot seek WAV file");
-		return 0;
+		set_err(err_buf, err_cap, "Cannot seek audio file");
+		return NULL;
 	}
 	long fsz = ftell(fp);
-	if (fsz < 44 || fsz > 128L * 1024L * 1024L) {
+	if (fsz < (long) min_size || (size_t) fsz > max_size) {
 		fclose(fp);
-		set_err(err_buf, err_cap, "WAV file empty or too large");
-		return 0;
+		set_err(err_buf, err_cap, "Audio file empty or too large");
+		return NULL;
 	}
 	rewind(fp);
 	uint8_t *raw = malloc((size_t) fsz);
 	if (!raw) {
 		fclose(fp);
-		set_err(err_buf, err_cap, "Out of memory reading WAV");
-		return 0;
+		set_err(err_buf, err_cap, "Out of memory reading audio file");
+		return NULL;
 	}
 	if (fread(raw, 1, (size_t) fsz, fp) != (size_t) fsz) {
 		free(raw);
 		fclose(fp);
-		set_err(err_buf, err_cap, "Short read on WAV file");
-		return 0;
+		set_err(err_buf, err_cap, "Short read on audio file");
+		return NULL;
 	}
 	fclose(fp);
+	*out_len = (size_t) fsz;
+	return raw;
+}
 
-	size_t n = (size_t) fsz;
-	if (memcmp(raw, "RIFF", 4) != 0 || memcmp(raw + 8, "WAVE", 4) != 0) {
-		free(raw);
+static bool
+aud_has_ext_ci (const char *path, const char *ext)
+{
+	if (!path || !ext)
+		return false;
+	size_t plen = strlen(path);
+	size_t elen = strlen(ext);
+	if (plen < elen)
+		return false;
+	const char *tail = path + (plen - elen);
+	for (size_t i = 0; i < elen; i++) {
+		if (tolower((unsigned char) tail[i]) != tolower((unsigned char) ext[i]))
+			return false;
+	}
+	return true;
+}
+
+static int
+mixer_load_wav_mem (egfx_audio_mixer_t *m, const uint8_t *raw, size_t n,
+                    char *err_buf, size_t err_cap)
+{
+	if (n < 44 || memcmp(raw, "RIFF", 4) != 0 || memcmp(raw + 8, "WAVE", 4) != 0) {
 		set_err(err_buf, err_cap, "Not a RIFF WAVE file");
 		return 0;
 	}
@@ -808,7 +853,6 @@ egfx_audio_mixer_load_wav (egfx_audio_mixer_t *m, const char *path,
 
 	if (!data_ptr || data_len == 0 || audio_fmt != 1
 	    || (channels != 1 && channels != 2) || (bits != 8 && bits != 16)) {
-		free(raw);
 		set_err(err_buf, err_cap, "Unsupported WAV format (need PCM 8/16-bit mono/stereo)");
 		return 0;
 	}
@@ -833,9 +877,116 @@ egfx_audio_mixer_load_wav (egfx_audio_mixer_t *m, const char *path,
 			free(pcm);
 		}
 	}
-	free(raw);
 	if (cid == 0)
 		set_err(err_buf, err_cap, "Audio clip bank full");
+	return cid;
+}
+
+static int
+mixer_load_ogg_mem (egfx_audio_mixer_t *m, const uint8_t *raw, size_t n,
+                    char *err_buf, size_t err_cap)
+{
+	if (n < 4 || memcmp(raw, "OggS", 4) != 0) {
+		set_err(err_buf, err_cap, "Not an OggS Vorbis file");
+		return 0;
+	}
+	if (n > (size_t) INT_MAX) {
+		set_err(err_buf, err_cap, "OGG file too large");
+		return 0;
+	}
+
+	int channels = 0;
+	int srate = 0;
+	short *pcm = NULL;
+	int frames = stb_vorbis_decode_memory(raw, (int) n, &channels, &srate, &pcm);
+	if (frames <= 0 || !pcm || channels <= 0 || srate <= 0) {
+		free(pcm);
+		set_err(err_buf, err_cap, "Failed to decode OGG/Vorbis stream");
+		return 0;
+	}
+
+	int cid = 0;
+	if (channels == 1 || channels == 2) {
+		cid = egfx_audio_mixer_load_pcm(m, (const int16_t *) pcm, (size_t) frames,
+		                                channels, (uint32_t) srate);
+	} else {
+		/* Downmix multi-channel Vorbis (>2 ch) to front stereo L/R. */
+		int16_t *stereo = malloc((size_t) frames * 2u * sizeof(int16_t));
+		if (stereo) {
+			for (size_t i = 0; i < (size_t) frames; i++) {
+				stereo[i * 2u + 0u] = (int16_t) pcm[i * (size_t) channels + 0u];
+				stereo[i * 2u + 1u] = (int16_t) pcm[i * (size_t) channels + 1u];
+			}
+			cid = egfx_audio_mixer_load_pcm(m, stereo, (size_t) frames, 2, (uint32_t) srate);
+			free(stereo);
+		}
+	}
+	free(pcm);
+	if (cid == 0)
+		set_err(err_buf, err_cap, "Audio clip bank full");
+	return cid;
+}
+
+int
+egfx_audio_mixer_load_wav (egfx_audio_mixer_t *m, const char *path,
+                           char *err_buf, size_t err_cap)
+{
+	if (!m || !path || !path[0]) {
+		set_err(err_buf, err_cap, "Invalid WAV path");
+		return 0;
+	}
+	size_t n = 0;
+	uint8_t *raw = aud_read_file_bytes(path, 44u, 128u * 1024u * 1024u, &n, err_buf, err_cap);
+	if (!raw)
+		return 0;
+	int cid = mixer_load_wav_mem(m, raw, n, err_buf, err_cap);
+	free(raw);
+	return cid;
+}
+
+int
+egfx_audio_mixer_load_ogg (egfx_audio_mixer_t *m, const char *path,
+                           char *err_buf, size_t err_cap)
+{
+	if (!m || !path || !path[0]) {
+		set_err(err_buf, err_cap, "Invalid OGG path");
+		return 0;
+	}
+	size_t n = 0;
+	uint8_t *raw = aud_read_file_bytes(path, 4u, 128u * 1024u * 1024u, &n, err_buf, err_cap);
+	if (!raw)
+		return 0;
+	int cid = mixer_load_ogg_mem(m, raw, n, err_buf, err_cap);
+	free(raw);
+	return cid;
+}
+
+int
+egfx_audio_mixer_load_file (egfx_audio_mixer_t *m, const char *path,
+                            char *err_buf, size_t err_cap)
+{
+	if (!m || !path || !path[0]) {
+		set_err(err_buf, err_cap, "Invalid audio file path");
+		return 0;
+	}
+	size_t n = 0;
+	uint8_t *raw = aud_read_file_bytes(path, 4u, 128u * 1024u * 1024u, &n, err_buf, err_cap);
+	if (!raw)
+		return 0;
+
+	int cid = 0;
+	if (n >= 12u && memcmp(raw, "RIFF", 4) == 0 && memcmp(raw + 8, "WAVE", 4) == 0) {
+		cid = mixer_load_wav_mem(m, raw, n, err_buf, err_cap);
+	} else if (n >= 4u && memcmp(raw, "OggS", 4) == 0) {
+		cid = mixer_load_ogg_mem(m, raw, n, err_buf, err_cap);
+	} else if (aud_has_ext_ci(path, ".ogg") || aud_has_ext_ci(path, ".oga")) {
+		cid = mixer_load_ogg_mem(m, raw, n, err_buf, err_cap);
+	} else if (aud_has_ext_ci(path, ".wav")) {
+		cid = mixer_load_wav_mem(m, raw, n, err_buf, err_cap);
+	} else {
+		set_err(err_buf, err_cap, "Unsupported audio format (expected WAV or OGG/Vorbis)");
+	}
+	free(raw);
 	return cid;
 }
 
@@ -1109,3 +1260,59 @@ egfx_audio_mixer_get_stats (egfx_audio_mixer_t *m, egfx_audio_mixer_stats_t *out
 	}
 	aud_mu_unlock(&m->mu);
 }
+
+#ifdef EGFX_AUDIO_HEADLESS_TEST
+void
+egfx_audio_stream_test_pull (egfx_audio_stream_t *s,
+                             int16_t *out_stereo, uint32_t frame_count)
+{
+	stream_pull_cb(s, out_stereo, frame_count);
+}
+
+void
+egfx_audio_mixer_test_pull (egfx_audio_mixer_t *m,
+                            int16_t *out_stereo, uint32_t frame_count)
+{
+	mixer_pull_cb(m, out_stereo, frame_count);
+}
+#endif
+
+/* -------------------------------------------------------------------------
+   Vendored single-file public-domain/MIT OGG/Vorbis decoder (stb_vorbis.c)
+   Included at end of translation unit so none of its internal short macros
+   leak into egfx_audio.c and downstream games compiling egfx_audio.c directly
+   require zero Makefile changes.
+   ------------------------------------------------------------------------- */
+
+#define STB_VORBIS_NO_PUSHDATA_API
+#define STB_VORBIS_NO_STDIO
+#define STB_VORBIS_NO_COMMENTS
+#if defined(__APPLE__)
+#  include <alloca.h>
+#endif
+#if defined(__clang__)
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wunused-function"
+#  pragma clang diagnostic ignored "-Wunused-parameter"
+#  pragma clang diagnostic ignored "-Wunused-variable"
+#  pragma clang diagnostic ignored "-Wsign-compare"
+#  pragma clang diagnostic ignored "-Wshadow"
+#  pragma clang diagnostic ignored "-Wimplicit-fallthrough"
+#  pragma clang diagnostic ignored "-Wmissing-field-initializers"
+#elif defined(__GNUC__)
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wunused-function"
+#  pragma GCC diagnostic ignored "-Wunused-parameter"
+#  pragma GCC diagnostic ignored "-Wunused-variable"
+#  pragma GCC diagnostic ignored "-Wsign-compare"
+#  pragma GCC diagnostic ignored "-Wshadow"
+#  pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#  pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#  pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#endif
+#include "stb_vorbis.c"
+#if defined(__clang__)
+#  pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#  pragma GCC diagnostic pop
+#endif
