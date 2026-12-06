@@ -143,6 +143,7 @@ typedef struct {
 
 	retro_mutex_t core_mu;
 	retro_mutex_t input_mu;
+	retro_mutex_t audio_mu;
 	retro_thread_t sim_thread;
 	bool thread_started;
 
@@ -287,26 +288,74 @@ retro_keymap_parse (retro_ctx_t *ctx, const char *spec)
 }
 
 /* -------------------------------------------------------------------------
-   Audio helper (recreates miniaudio device cleanly when sample rate changes)
+   Audio helpers (audio_mu protects ctx->audio & mute/volume across threads)
    ------------------------------------------------------------------------- */
+
+static void
+retro_audio_clear (retro_ctx_t *ctx)
+{
+	if (!ctx)
+		return;
+	retro_mutex_lock(&ctx->audio_mu);
+	if (ctx->audio)
+		egfx_audio_stream_clear(ctx->audio);
+	retro_mutex_unlock(&ctx->audio_mu);
+}
+
+static void
+retro_audio_push (retro_ctx_t *ctx, const int16_t *stereo_frames, size_t frames)
+{
+	if (!ctx || !stereo_frames || frames == 0u)
+		return;
+	retro_mutex_lock(&ctx->audio_mu);
+	if (ctx->audio)
+		egfx_audio_stream_push(ctx->audio, stereo_frames, frames);
+	retro_mutex_unlock(&ctx->audio_mu);
+}
 
 static void
 retro_ensure_audio (retro_ctx_t *ctx, uint32_t sample_rate)
 {
 	if (sample_rate < 8000u || sample_rate > 192000u)
 		sample_rate = 48000u;
-	if (ctx->audio && egfx_audio_stream_sample_rate(ctx->audio) == sample_rate)
+	retro_mutex_lock(&ctx->audio_mu);
+	if (ctx->audio && egfx_audio_stream_sample_rate(ctx->audio) == sample_rate) {
+		retro_mutex_unlock(&ctx->audio_mu);
 		return;
-	if (ctx->audio) {
-		egfx_audio_stream_destroy(ctx->audio);
-		ctx->audio = NULL;
 	}
-	ctx->audio = egfx_audio_stream_create(sample_rate);
-	if (ctx->audio) {
-		egfx_audio_stream_set_mute(ctx->audio, ctx->muted_pref);
-		egfx_audio_stream_set_volume(ctx->audio, ctx->volume_pref);
+	egfx_audio_stream_t *old = ctx->audio;
+	ctx->audio = NULL;
+	bool muted = ctx->muted_pref;
+	float vol = ctx->volume_pref;
+	retro_mutex_unlock(&ctx->audio_mu);
+
+	if (old)
+		egfx_audio_stream_destroy(old);
+
+	egfx_audio_stream_t *fresh = egfx_audio_stream_create(sample_rate);
+	if (fresh) {
+		egfx_audio_stream_set_mute(fresh, muted);
+		egfx_audio_stream_set_volume(fresh, vol);
 	}
+
+	retro_mutex_lock(&ctx->audio_mu);
+	if (atomic_load_explicit(&ctx->stop_thread, memory_order_acquire)) {
+		retro_mutex_unlock(&ctx->audio_mu);
+		if (fresh)
+			egfx_audio_stream_destroy(fresh);
+		return;
+	}
+	if (fresh) {
+		egfx_audio_stream_set_mute(fresh, ctx->muted_pref);
+		egfx_audio_stream_set_volume(fresh, ctx->volume_pref);
+	}
+	egfx_audio_stream_t *stale = ctx->audio;
+	ctx->audio = fresh;
 	ctx->sample_rate = sample_rate;
+	retro_mutex_unlock(&ctx->audio_mu);
+
+	if (stale)
+		egfx_audio_stream_destroy(stale);
 }
 
 /* -------------------------------------------------------------------------
@@ -498,18 +547,18 @@ static void
 retro_audio_sample_cb (int16_t left, int16_t right)
 {
 	retro_ctx_t *ctx = g_tls_ctx;
-	if (!ctx || !ctx->audio || ctx->skip_upload_this_frame)
+	if (!ctx || ctx->skip_upload_this_frame)
 		return;
 	int16_t pair[2] = { left, right };
-	egfx_audio_stream_push(ctx->audio, pair, 1u);
+	retro_audio_push(ctx, pair, 1u);
 }
 
 static size_t
 retro_audio_batch_cb (const int16_t *data, size_t frames)
 {
 	retro_ctx_t *ctx = g_tls_ctx;
-	if (ctx && ctx->audio && data && frames > 0 && !ctx->skip_upload_this_frame)
-		egfx_audio_stream_push(ctx->audio, data, frames);
+	if (ctx && data && frames > 0 && !ctx->skip_upload_this_frame)
+		retro_audio_push(ctx, data, frames);
 	return frames;
 }
 
@@ -705,8 +754,7 @@ retro_unload_locked (retro_ctx_t *ctx)
 	retro_flush_sram_locked(ctx);
 	retro_rewind_clear_locked(ctx);
 
-	if (ctx->audio)
-		egfx_audio_stream_clear(ctx->audio);
+	retro_audio_clear(ctx);
 
 	if (ctx->is_demo) {
 		egfx_retro_demo_destroy(ctx->demo);
@@ -751,8 +799,7 @@ retro_step_one_locked (retro_ctx_t *ctx, bool present_av)
 				                         EGFX_DEMO_W * 4, EGFX_PIXEL_RGBA8);
 				atomic_fetch_add_explicit(&ctx->frame_gen, 1, memory_order_release);
 			}
-			if (ctx->audio)
-				egfx_audio_stream_push(ctx->audio, ctx->demo_pcm, EGFX_DEMO_AUDIO_FRAMES);
+			retro_audio_push(ctx, ctx->demo_pcm, EGFX_DEMO_AUDIO_FRAMES);
 			retro_rewind_capture_locked(ctx);
 		}
 		return;
@@ -967,9 +1014,12 @@ retro_emit_stats (retro_ctx_t *ctx, double fps)
 	kvs[1].key = "paused";
 	kvs[1].value.kind = EGFX_VAL_BOOL;
 	kvs[1].value.as.b = atomic_load_explicit(&ctx->paused, memory_order_relaxed) != 0;
+	retro_mutex_lock(&ctx->audio_mu);
+	bool muted = ctx->muted_pref;
+	retro_mutex_unlock(&ctx->audio_mu);
 	kvs[2].key = "muted";
 	kvs[2].value.kind = EGFX_VAL_BOOL;
-	kvs[2].value.as.b = ctx->muted_pref;
+	kvs[2].value.as.b = muted;
 	kvs[3].key = "width";
 	kvs[3].value.kind = EGFX_VAL_INT;
 	kvs[3].value.as.i = ctx->frame_w;
@@ -1081,6 +1131,7 @@ retro_create (egfx_surface_t *surf, const egfx_host_api_t *host,
 
 	retro_mutex_init(&ctx->core_mu);
 	retro_mutex_init(&ctx->input_mu);
+	retro_mutex_init(&ctx->audio_mu);
 	atomic_init(&ctx->stop_thread, 0);
 	atomic_init(&ctx->visible, 1);
 	atomic_init(&ctx->paused, 0);
@@ -1148,8 +1199,8 @@ retro_render (void *user, int phys_w, int phys_h, bool visible)
 	if (!ctx)
 		return false;
 	int prev = atomic_exchange_explicit(&ctx->visible, visible ? 1 : 0, memory_order_acq_rel);
-	if (!visible && prev != 0 && ctx->audio)
-		egfx_audio_stream_clear(ctx->audio);
+	if (!visible && prev != 0)
+		retro_audio_clear(ctx);
 	if (visible) {
 		uint64_t g = atomic_load_explicit(&ctx->frame_gen, memory_order_acquire);
 		atomic_store_explicit(&ctx->presented_gen, g, memory_order_release);
@@ -1192,13 +1243,9 @@ retro_on_input (void *user, const egfx_input_event_t *ev)
 	if (ev->type == EGFX_EV_FOCUS_OUT) {
 		atomic_store_explicit(&ctx->joypad_mask, 0u, memory_order_relaxed);
 		atomic_store_explicit(&ctx->mouse_buttons, 0, memory_order_relaxed);
-		if (ctx->host && ctx->host->emit_event)
-			ctx->host->emit_event(ctx->surf, "focus-lost", NULL, 0u);
 		return;
 	}
 	if (ev->type == EGFX_EV_FOCUS_IN) {
-		if (ctx->host && ctx->host->emit_event)
-			ctx->host->emit_event(ctx->surf, "focus-gained", NULL, 0u);
 		return;
 	}
 	if (ev->type == EGFX_EV_POINTER_MOVE || ev->type == EGFX_EV_POINTER_DOWN
@@ -1448,8 +1495,7 @@ retro_load_state_locked (retro_ctx_t *ctx, const char *path,
 		snprintf(err_buf, err_cap, "Core rejected save state file");
 		return false;
 	}
-	if (ctx->audio)
-		egfx_audio_stream_clear(ctx->audio);
+	retro_audio_clear(ctx);
 	retro_step_one_locked(ctx, true);
 	return true;
 }
@@ -1491,8 +1537,7 @@ retro_rewind_step_locked (retro_ctx_t *ctx, int steps, int *remaining_out,
 		snprintf(err_buf, err_cap, "Core rejected rewind snapshot");
 		return false;
 	}
-	if (ctx->audio)
-		egfx_audio_stream_clear(ctx->audio);
+	retro_audio_clear(ctx);
 	ctx->suppress_rewind_capture = true;
 	retro_step_one_locked(ctx, true);
 	ctx->suppress_rewind_capture = false;
@@ -1528,7 +1573,7 @@ retro_call (void *user, const char *method,
 
 	if (strcmp(method, "pause") == 0) {
 		atomic_store_explicit(&ctx->paused, 1, memory_order_release);
-		if (ctx->audio) egfx_audio_stream_clear(ctx->audio);
+		retro_audio_clear(ctx);
 		out->kind = EGFX_VAL_BOOL;
 		out->as.b = true;
 		return true;
@@ -1545,7 +1590,8 @@ retro_call (void *user, const char *method,
 		int cur = atomic_load_explicit(&ctx->paused, memory_order_acquire);
 		int next = cur ? 0 : 1;
 		atomic_store_explicit(&ctx->paused, next, memory_order_release);
-		if (next && ctx->audio) egfx_audio_stream_clear(ctx->audio);
+		if (next)
+			retro_audio_clear(ctx);
 		out->kind = EGFX_VAL_BOOL;
 		out->as.b = (next != 0);
 		return true;
@@ -1563,7 +1609,7 @@ retro_call (void *user, const char *method,
 			g_tls_ctx = NULL;
 			retro_step_one_locked(ctx, true);
 		}
-		if (ctx->audio) egfx_audio_stream_clear(ctx->audio);
+		retro_audio_clear(ctx);
 		retro_mutex_unlock(&ctx->core_mu);
 		out->kind = EGFX_VAL_BOOL;
 		out->as.b = true;
@@ -1604,6 +1650,7 @@ retro_call (void *user, const char *method,
 	}
 
 	if (strcmp(method, "set-mute") == 0) {
+		retro_mutex_lock(&ctx->audio_mu);
 		bool mute = (nargs >= 1)
 			? (args[0].kind == EGFX_VAL_BOOL ? args[0].as.b
 			   : (args[0].kind == EGFX_VAL_INT ? args[0].as.i != 0
@@ -1612,6 +1659,7 @@ retro_call (void *user, const char *method,
 		ctx->muted_pref = mute;
 		if (ctx->audio)
 			egfx_audio_stream_set_mute(ctx->audio, mute);
+		retro_mutex_unlock(&ctx->audio_mu);
 		out->kind = EGFX_VAL_BOOL;
 		out->as.b = mute;
 		return true;
@@ -1621,9 +1669,11 @@ retro_call (void *user, const char *method,
 		float vol = (float) retro_arg_num(args, nargs, 0, 0.8);
 		if (vol < 0.0f) vol = 0.0f;
 		if (vol > 1.0f) vol = 1.0f;
+		retro_mutex_lock(&ctx->audio_mu);
 		ctx->volume_pref = vol;
 		if (ctx->audio)
 			egfx_audio_stream_set_volume(ctx->audio, vol);
+		retro_mutex_unlock(&ctx->audio_mu);
 		out->kind = EGFX_VAL_DOUBLE;
 		out->as.d = (double) vol;
 		return true;
@@ -1705,10 +1755,13 @@ retro_call (void *user, const char *method,
 		double fps = (double) atomic_load_explicit(&ctx->fps_milli, memory_order_relaxed) / 1000.0;
 		int paused = atomic_load_explicit(&ctx->paused, memory_order_relaxed) ? 1 : 0;
 		double speed = (double) atomic_load_explicit(&ctx->speed_milli, memory_order_relaxed) / 1000.0;
+		retro_mutex_lock(&ctx->audio_mu);
+		bool muted = ctx->muted_pref;
+		retro_mutex_unlock(&ctx->audio_mu);
 		int n = snprintf(
 			buf, 1024u,
 			"fps=%.1f\npaused=%d\nmuted=%d\nspeed=%.2f\nwidth=%d\nheight=%d\ncore=%s\ngame=%s\n",
-			fps, paused, ctx->muted_pref ? 1 : 0, speed,
+			fps, paused, muted ? 1 : 0, speed,
 			ctx->frame_w, ctx->frame_h, ctx->core_name, ctx->game_name);
 		retro_mutex_unlock(&ctx->core_mu);
 		out->kind = EGFX_VAL_STRING;
@@ -1741,11 +1794,14 @@ retro_destroy (void *user)
 	retro_mutex_lock(&ctx->core_mu);
 	retro_unload_locked(ctx);
 	retro_mutex_unlock(&ctx->core_mu);
-	if (ctx->audio) {
-		egfx_audio_stream_destroy(ctx->audio);
-		ctx->audio = NULL;
-	}
+	retro_mutex_lock(&ctx->audio_mu);
+	egfx_audio_stream_t *audio = ctx->audio;
+	ctx->audio = NULL;
+	retro_mutex_unlock(&ctx->audio_mu);
+	if (audio)
+		egfx_audio_stream_destroy(audio);
 	free(ctx->rgba_buf);
+	retro_mutex_destroy(&ctx->audio_mu);
 	retro_mutex_destroy(&ctx->input_mu);
 	retro_mutex_destroy(&ctx->core_mu);
 	free(ctx);

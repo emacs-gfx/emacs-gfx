@@ -204,5 +204,68 @@
       (when (and app (buffer-live-p (egfx-game-app-buffer app)))
         (kill-buffer (egfx-game-app-buffer app))))))
 
+(ert-deftest egfx-game-test-anim-frame-loop-and-clamp ()
+  ;; Default (omitted) and explicit :loop t wrap cyclically; :loop nil clamps.
+  (let ((frames '(f0 f1 f2)))
+    (should (eq (egfx-game-anim-frame frames 2.0 0.0) 'f0))
+    (should (eq (egfx-game-anim-frame frames 2.0 0.6) 'f1))
+    (should (eq (egfx-game-anim-frame frames 2.0 1.6) 'f0))
+    (should (eq (egfx-game-anim-frame frames 2.0 2.1 :loop t) 'f1))
+    (should (eq (egfx-game-anim-frame frames 2.0 0.0 :loop nil) 'f0))
+    (should (eq (egfx-game-anim-frame frames 2.0 0.6 :loop nil) 'f1))
+    (should (eq (egfx-game-anim-frame frames 2.0 1.1 :loop nil) 'f2))
+    (should (eq (egfx-game-anim-frame frames 2.0 10.0 :loop nil) 'f2))
+    ;; Positional nil also clamps cleanly for backwards compatibility.
+    (should (eq (egfx-game-anim-frame frames 2.0 10.0 nil) 'f2))
+    (should (eq (egfx-game-anim-frame frames 2.0 2.1 t) 'f1))))
+
+(ert-deftest egfx-game-test-raw-pause-toggle-no-lockout ()
+  ;; Pressing the raw pause key pauses the loop, and pressing it again while
+  ;; paused unpauses cleanly without getting stuck in a paused lockout.
+  (let ((egfx-default-backend 'mock)
+        (updates 0)
+        (app nil))
+    (unwind-protect
+        (progn
+          (setq app
+                (egfx-game-start
+                 :id "pause-test"
+                 :title "Pause Test"
+                 :start-loop nil
+                 :initial-scene
+                 (list :name 'play
+                       :on-update (lambda (_a _dt) (setq updates (1+ updates)))
+                       :on-draw (lambda (_a b)
+                                  (egfx-game-draw-rect b 0 0 8 8 1 1 1 1)))))
+          (let ((inp (egfx-game-app-input app)))
+            (should-not (egfx-game-app-paused app))
+            (let ((u0 updates))
+              ;; Press raw 'p' (HID 19 -> pause) and step via timer tick.
+              (egfx-game-input-feed-event inp '(:type key-down :scancode 19))
+              (setf (egfx-game-app-last-time app) (- (float-time) 0.03))
+              (egfx-game--timer-tick app)
+              (egfx-game--stop-timer app)
+              (should (egfx-game-app-paused app))
+              (should (= updates u0))
+              ;; Release 'p' while paused: remains paused and does not advance.
+              (egfx-game-input-feed-event inp '(:type key-up :scancode 19))
+              (egfx-game--timer-tick app)
+              (egfx-game--stop-timer app)
+              (should (egfx-game-app-paused app))
+              (should (= updates u0))
+              ;; Press raw 'p' again while paused: must unpause cleanly.
+              (egfx-game-input-feed-event inp '(:type key-down :scancode 19))
+              (egfx-game--timer-tick app)
+              (egfx-game--stop-timer app)
+              (should-not (egfx-game-app-paused app))
+              ;; Release 'p' and advance one frame: simulation resumes.
+              (egfx-game-input-feed-event inp '(:type key-up :scancode 19))
+              (egfx-game-step-once app (/ 1.0 60.0))
+              (should (> updates u0)))))
+      (when app
+        (egfx-game--stop-timer app)
+        (when (buffer-live-p (egfx-game-app-buffer app))
+          (kill-buffer (egfx-game-app-buffer app)))))))
+
 (provide 'egfx-game-tests)
 ;;; egfx-game-tests.el ends here

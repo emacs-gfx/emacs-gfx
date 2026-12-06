@@ -91,6 +91,7 @@ typedef struct {
 	egfx_surface_t *surf;
 	const egfx_host_api_t *host;
 
+	atomic_int stop_thread;
 	atomic_int visible;
 	atomic_int paused;
 	atomic_int engine_booted;
@@ -149,6 +150,7 @@ doom_ensure_mutexes (void)
 		memset(&g_doom, 0, sizeof g_doom);
 		doom_mutex_init(&g_doom.mu);
 		doom_mutex_init(&g_doom.input_mu);
+		atomic_init(&g_doom.stop_thread, 0);
 		atomic_init(&g_doom.visible, 1);
 		atomic_init(&g_doom.paused, 0);
 		atomic_init(&g_doom.engine_booted, 0);
@@ -350,7 +352,11 @@ DG_DrawFrame (void)
 void
 DG_SleepMs (uint32_t ms)
 {
-	doom_sleep_ms(ms);
+	while (ms > 0u && !atomic_load_explicit(&g_doom.stop_thread, memory_order_acquire)) {
+		uint32_t step = ms > 10u ? 10u : ms;
+		doom_sleep_ms(step);
+		ms -= step;
+	}
 }
 
 uint32_t
@@ -499,10 +505,10 @@ static void *doom_worker_main (void *raw)
 	double fps_win_start = g_doom.host ? g_doom.host->now_sec() : 0.0;
 	int fps_frames = 0;
 
-	for (;;) {
+	while (!atomic_load_explicit(&g_doom.stop_thread, memory_order_acquire)) {
 		if (!atomic_load_explicit(&g_doom.engine_booted, memory_order_acquire)) {
 			if (!atomic_load_explicit(&g_doom.want_boot, memory_order_acquire)) {
-				doom_sleep_ms(15);
+				doom_sleep_ms(10);
 				continue;
 			}
 			char wad_copy[1024];
@@ -560,7 +566,7 @@ static void *doom_worker_main (void *raw)
 				fps_frames = 0;
 				atomic_store_explicit(&g_doom.fps_milli, 0, memory_order_relaxed);
 			}
-			doom_sleep_ms(20);
+			doom_sleep_ms(10);
 			fps_win_start = g_doom.host ? g_doom.host->now_sec() : 0.0;
 			continue;
 		}
@@ -590,8 +596,9 @@ static void *doom_worker_main (void *raw)
 
 		/* Pace to ~35 Hz Doom tic cadence (28.57 ms per tic) */
 		double elapsed_ms = (t1 - t0) * 1000.0;
-		if (elapsed_ms < 26.0)
-			doom_sleep_ms((uint32_t) (27.0 - elapsed_ms));
+		if (!atomic_load_explicit(&g_doom.stop_thread, memory_order_acquire)
+		    && elapsed_ms < 26.0)
+			DG_SleepMs((uint32_t) (27.0 - elapsed_ms));
 	}
 #ifdef _WIN32
 	return 0;
@@ -627,12 +634,20 @@ doom_create (egfx_surface_t *surf, const egfx_host_api_t *host,
 	g_doom.host = host;
 	h->active_owner = true;
 	if (!g_doom.thread_started) {
+		atomic_store_explicit(&g_doom.stop_thread, 0, memory_order_release);
 #ifdef _WIN32
 		g_doom.thread = CreateThread(NULL, 0, doom_worker_main, NULL, 0, NULL);
 		g_doom.thread_started = (g_doom.thread != NULL);
 #else
 		g_doom.thread_started = (pthread_create(&g_doom.thread, NULL, doom_worker_main, NULL) == 0);
 #endif
+		if (!g_doom.thread_started) {
+			g_doom.surf = NULL;
+			g_doom.host = NULL;
+			doom_mutex_unlock(&g_doom.mu);
+			free(h);
+			return NULL;
+		}
 	}
 	doom_mutex_unlock(&g_doom.mu);
 
@@ -747,13 +762,6 @@ doom_on_input (void *user, const egfx_input_event_t *ev)
 		doom_mutex_unlock(&g_doom.input_mu);
 		break;
 	}
-	case EGFX_EV_FOCUS_IN: {
-		egfx_surface_t *s = g_doom.surf;
-		const egfx_host_api_t *h = g_doom.host;
-		if (s && h && h->emit_event)
-			h->emit_event(s, "focus-gained", NULL, 0u);
-		break;
-	}
 	case EGFX_EV_FOCUS_OUT: {
 		doom_mutex_lock(&g_doom.input_mu);
 		g_doom.mouse_btn_mask = 0;
@@ -761,10 +769,6 @@ doom_on_input (void *user, const egfx_input_event_t *ev)
 		g_doom.mouse_dy_acc = 0;
 		g_doom.mouse_dirty = true;
 		doom_mutex_unlock(&g_doom.input_mu);
-		egfx_surface_t *s = g_doom.surf;
-		const egfx_host_api_t *h = g_doom.host;
-		if (s && h && h->emit_event)
-			h->emit_event(s, "focus-lost", NULL, 0u);
 		break;
 	}
 	default:
@@ -965,10 +969,34 @@ doom_destroy (void *user)
 	if (h->active_owner) {
 		atomic_store_explicit(&g_doom.paused, 1, memory_order_release);
 		atomic_store_explicit(&g_doom.visible, 0, memory_order_release);
-		egfx_doom_audio_clear();
+		atomic_store_explicit(&g_doom.want_boot, 0, memory_order_release);
+		atomic_store_explicit(&g_doom.stop_thread, 1, memory_order_release);
+
+		bool join_it = false;
+		doom_thread_t th;
+		memset(&th, 0, sizeof th);
 		doom_mutex_lock(&g_doom.mu);
 		g_doom.surf = NULL;
+		if (g_doom.thread_started) {
+			th = g_doom.thread;
+			g_doom.thread_started = false;
+			join_it = true;
+		}
 		doom_mutex_unlock(&g_doom.mu);
+
+		if (join_it) {
+#ifdef _WIN32
+			WaitForSingleObject(th, INFINITE);
+			CloseHandle(th);
+#else
+			pthread_join(th, NULL);
+#endif
+		}
+
+		doom_mutex_lock(&g_doom.mu);
+		g_doom.host = NULL;
+		doom_mutex_unlock(&g_doom.mu);
+		egfx_doom_audio_clear();
 	}
 	free(h);
 }

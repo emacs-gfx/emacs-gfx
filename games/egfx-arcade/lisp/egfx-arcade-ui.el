@@ -23,6 +23,9 @@
 (defvar-local egfx-arcade--canvas nil)
 (defvar-local egfx-arcade--filter 'all)
 (defvar-local egfx-arcade--query "")
+(defvar-local egfx-arcade--cached-catalog nil)
+(defvar-local egfx-arcade--cached-counts nil)
+(defvar-local egfx-arcade--cover-ok nil)
 (defvar-local egfx-arcade--items nil)
 (defvar-local egfx-arcade--selected 0)
 (defvar-local egfx-arcade--scroll-y 0.0)
@@ -31,7 +34,18 @@
 (defvar-local egfx-arcade--ui-hits nil)
 (defvar-local egfx-arcade--hover-idx -1)
 (defvar-local egfx-arcade--hover-ui nil)
+(defvar-local egfx-arcade--gp-axis-dir nil)
+(defvar-local egfx-arcade--gp-axis-last-time 0.0)
 (defvar-local egfx-arcade--return-buf nil)
+
+(defconst egfx-arcade--gp-axis-deadzone 0.5
+  "Analog stick deflection threshold for Arcade grid navigation.")
+
+(defconst egfx-arcade--gp-axis-release 0.25
+  "Analog stick re-center threshold resetting repeat direction.")
+
+(defconst egfx-arcade--gp-axis-cooldown 0.18
+  "Minimum seconds between repeated analog stick navigation moves.")
 
 (defconst egfx-arcade--filters
   '((all       . "全部")
@@ -45,9 +59,37 @@
   (unless (derived-mode-p 'egfx-arcade-mode)
     (user-error "Not in an `egfx-arcade' buffer")))
 
+(defun egfx-arcade--compute-filter-counts (catalog)
+  "Compute `(FILTER . COUNT)' alist from preloaded CATALOG without disk I/O."
+  (let ((c-all 0) (c-off 0) (c-web 0) (c-fav 0))
+    (dolist (g catalog)
+      (let ((eng (plist-get g :engine))
+            (st (egfx-arcade-game-stats (plist-get g :id))))
+        (setq c-all (1+ c-all))
+        (when (or (plist-get g :offline) (memq eng '(game retro doom)))
+          (setq c-off (1+ c-off)))
+        (when (eq eng 'webgame)
+          (setq c-web (1+ c-web)))
+        (when (plist-get st :favorite)
+          (setq c-fav (1+ c-fav)))))
+    `((all . ,c-all) (offline . ,c-off) (webgame . ,c-web) (favorites . ,c-fav))))
+
+(defun egfx-arcade--rebuild-catalog ()
+  "Reload `egfx-arcade-catalog' from disk and cache catalog, counts, and covers."
+  (let ((cat (egfx-arcade-catalog))
+        (cov (make-hash-table :test #'equal)))
+    (dolist (g cat)
+      (when-let* ((c (plist-get g :cover)))
+        (when (and (stringp c) (file-readable-p c))
+          (puthash c t cov))))
+    (setq egfx-arcade--cached-catalog cat
+          egfx-arcade--cover-ok cov
+          egfx-arcade--cached-counts (egfx-arcade--compute-filter-counts cat))
+    cat))
+
 (defun egfx-arcade--filtered-items ()
-  "Compute currently filtered and sorted game manifests for this hub buffer."
-  (let* ((all (egfx-arcade-catalog))
+  "Compute filtered game manifests from `egfx-arcade--cached-catalog'."
+  (let* ((all (or egfx-arcade--cached-catalog (egfx-arcade--rebuild-catalog)))
          (q (downcase (string-trim (or egfx-arcade--query ""))))
          (flt egfx-arcade--filter))
     (cl-remove-if-not
@@ -158,20 +200,11 @@
         ("ESC" . "归还焦点给 Emacs"))))))
 
 (defun egfx-arcade--filter-counts ()
-  "Return alist of `(FILTER . COUNT)' across the full Arcade catalog."
-  (let ((all (egfx-arcade-catalog))
-        (c-all 0) (c-off 0) (c-web 0) (c-fav 0))
-    (dolist (g all)
-      (let ((eng (plist-get g :engine))
-            (st (egfx-arcade-game-stats (plist-get g :id))))
-        (setq c-all (1+ c-all))
-        (when (or (plist-get g :offline) (memq eng '(game retro doom)))
-          (setq c-off (1+ c-off)))
-        (when (eq eng 'webgame)
-          (setq c-web (1+ c-web)))
-        (when (plist-get st :favorite)
-          (setq c-fav (1+ c-fav)))))
-    `((all . ,c-all) (offline . ,c-off) (webgame . ,c-web) (favorites . ,c-fav))))
+  "Return cached `(FILTER . COUNT)' alist for the current Arcade buffer."
+  (or egfx-arcade--cached-counts
+      (setq egfx-arcade--cached-counts
+            (egfx-arcade--compute-filter-counts
+             (or egfx-arcade--cached-catalog (egfx-arcade--rebuild-catalog))))))
 
 (defun egfx-arcade--redraw ()
   "Redraw the unified GPU top bar, 16:9 cover gallery, and bottom inspector."
@@ -421,7 +454,10 @@
                                  :line-width ,(if selected 1.8 1.0))
                          cmds)
                    ;; 16:9 cover artwork framed with subtle hairline
-                   (if (and (stringp cover) (file-readable-p cover))
+                   (if (and (stringp cover)
+                            (if (hash-table-p egfx-arcade--cover-ok)
+                                (gethash cover egfx-arcade--cover-ok)
+                              (file-readable-p cover)))
                        (progn
                          (push `(image :x ,(+ x img-pad) :y ,(+ y img-pad)
                                        :w ,img-w :h ,img-h :radius 6
@@ -617,8 +653,14 @@
                return idx)
       -1))
 
-(defun egfx-arcade--refresh ()
-  "Recompute filtered manifest list and redraw the GPU cover-wall."
+(defun egfx-arcade--refresh (&optional reload)
+  "Recompute filtered manifest list and redraw the GPU cover-wall.
+When RELOAD is non-nil (or the cache is empty), rescan `egfx-arcade-catalog'
+from disk; otherwise reuse `egfx-arcade--cached-catalog' with zero disk I/O."
+  (if (or reload (null egfx-arcade--cached-catalog))
+      (egfx-arcade--rebuild-catalog)
+    (setq egfx-arcade--cached-counts
+          (egfx-arcade--compute-filter-counts egfx-arcade--cached-catalog)))
   (setq egfx-arcade--items (egfx-arcade--filtered-items))
   (force-mode-line-update)
   (egfx-arcade--redraw))
@@ -693,10 +735,19 @@ filters `installed', `game', `retro', and `3d'."
   (let ((game (nth egfx-arcade--selected egfx-arcade--items)))
     (unless game
       (user-error "No game selected"))
-    (let ((id (plist-get game :id))
+    (let ((buf (current-buffer))
+          (id (plist-get game :id))
           (fn (plist-get game :launch-fn)))
       (egfx-arcade-record-launch id)
-      (funcall fn))))
+      (unwind-protect
+          (funcall fn)
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (when (derived-mode-p 'egfx-arcade-mode)
+              (egfx-arcade--rebuild-catalog)
+              (setq egfx-arcade--items (egfx-arcade--filtered-items))
+              (when (get-buffer-window buf t)
+                (egfx-arcade--redraw)))))))))
 
 (defun egfx-arcade-favorite-selected ()
   "Toggle favorite star on the currently selected game poster."
@@ -756,17 +807,67 @@ filters `installed', `game', `retro', and `3d'."
     (message "已静音并暂停 %d 个游戏" paused)
     paused))
 
+(defun egfx-arcade--gamepad-back ()
+  "Handle Gamepad East (B / Circle) back action inside `egfx-arcade'."
+  (cond
+   ((not (string-empty-p (string-trim (or egfx-arcade--query ""))))
+    (egfx-arcade-search ""))
+   ((not (eq egfx-arcade--filter 'all))
+    (egfx-arcade-set-filter 'all))
+   (t
+    (quit-window))))
+
 (defun egfx-arcade--handle-gamepad (buf ev)
-  "Handle native Gamepad D-Pad & South button inside `egfx-arcade' BUF."
-  (when (and (buffer-live-p buf) (eq (plist-get ev :type) 'gamepad-button) (plist-get ev :down))
+  "Handle L0 native Gamepad button and left-stick events inside `egfx-arcade' BUF."
+  (when (buffer-live-p buf)
     (with-current-buffer buf
-      (pcase (plist-get ev :button)
-        ('dpad-left  (egfx-arcade-move -1))
-        ('dpad-right (egfx-arcade-move 1))
-        ('dpad-up    (egfx-arcade-move (- egfx-arcade--cols)))
-        ('dpad-down  (egfx-arcade-move egfx-arcade--cols))
-        ((or 'south 'start) (egfx-arcade-launch-selected))
-        ('north      (egfx-arcade-favorite-selected))))))
+      (when (derived-mode-p 'egfx-arcade-mode)
+        (pcase (plist-get ev :type)
+          ('gamepad-button-down
+           (pcase (plist-get ev :button)
+             ('dpad-left  (egfx-arcade-move -1))
+             ('dpad-right (egfx-arcade-move 1))
+             ('dpad-up    (egfx-arcade-move (- egfx-arcade--cols)))
+             ('dpad-down  (egfx-arcade-move egfx-arcade--cols))
+             ((or 'south 'start) (egfx-arcade-launch-selected))
+             ('east       (egfx-arcade--gamepad-back))
+             ('north      (egfx-arcade-favorite-selected))))
+          ('gamepad-axis
+           (let* ((axis (or (plist-get ev :axis)
+                            (pcase (plist-get ev :code)
+                              (0 'left-x)
+                              (1 'left-y)
+                              (_ nil))))
+                  (val (float (or (plist-get ev :value) 0.0)))
+                  (dir nil)
+                  (delta 0))
+             (cond
+              ((eq axis 'left-x)
+               (cond
+                ((< val (- egfx-arcade--gp-axis-deadzone))
+                 (setq dir 'left delta -1))
+                ((> val egfx-arcade--gp-axis-deadzone)
+                 (setq dir 'right delta 1))
+                ((and (< (abs val) egfx-arcade--gp-axis-release)
+                      (memq egfx-arcade--gp-axis-dir '(left right)))
+                 (setq egfx-arcade--gp-axis-dir nil))))
+              ((eq axis 'left-y)
+               (cond
+                ((< val (- egfx-arcade--gp-axis-deadzone))
+                 (setq dir 'up delta (- egfx-arcade--cols)))
+                ((> val egfx-arcade--gp-axis-deadzone)
+                 (setq dir 'down delta egfx-arcade--cols))
+                ((and (< (abs val) egfx-arcade--gp-axis-release)
+                      (memq egfx-arcade--gp-axis-dir '(up down)))
+                 (setq egfx-arcade--gp-axis-dir nil)))))
+             (when dir
+               (let ((now (float-time)))
+                 (when (or (not (eq dir egfx-arcade--gp-axis-dir))
+                           (>= (- now egfx-arcade--gp-axis-last-time)
+                               egfx-arcade--gp-axis-cooldown))
+                   (setq egfx-arcade--gp-axis-dir dir
+                         egfx-arcade--gp-axis-last-time now)
+                   (egfx-arcade-move delta)))))))))))
 
 (defun egfx-arcade--cleanup-buffer ()
   "Close live GPU canvas when `egfx-arcade' buffer is killed."
@@ -784,7 +885,7 @@ filters `installed', `game', `retro', and `3d'."
   "K"       (lambda () (interactive) (egfx-arcade--open-keys))
   "?"       (lambda () (interactive) (egfx-arcade--show-selected-guide))
   "H"       (lambda () (interactive) (egfx-arcade--show-selected-guide))
-  "g"       (lambda () (interactive) (egfx-arcade--refresh))
+  "g"       (lambda () (interactive) (egfx-arcade--refresh t))
   "a"       (lambda () (interactive) (egfx-arcade-set-filter 'all))
   "<right>" (lambda () (interactive) (egfx-arcade-move 1))
   "l"       (lambda () (interactive) (egfx-arcade-move 1))
@@ -825,10 +926,15 @@ filters `installed', `game', `retro', and `3d'."
       (setq egfx-arcade--return-buf (and (buffer-live-p prev) prev)
             egfx-arcade--filter 'all
             egfx-arcade--query ""
+            egfx-arcade--cached-catalog nil
+            egfx-arcade--cached-counts nil
+            egfx-arcade--cover-ok nil
             egfx-arcade--selected 0
             egfx-arcade--scroll-y 0.0
             egfx-arcade--hover-idx -1
             egfx-arcade--hover-ui nil
+            egfx-arcade--gp-axis-dir nil
+            egfx-arcade--gp-axis-last-time 0.0
             egfx-arcade--canvas
             (egfx-canvas
              :in win
@@ -873,7 +979,7 @@ filters `installed', `game', `retro', and `3d'."
                           (when (buffer-live-p buf)
                             (with-current-buffer buf (egfx-arcade--redraw))))
              :on-gamepad (lambda (ev) (egfx-arcade--handle-gamepad buf ev))))
-      (egfx-arcade--refresh))
+      (egfx-arcade--refresh t))
     buf))
 
 (provide 'egfx-arcade-ui)

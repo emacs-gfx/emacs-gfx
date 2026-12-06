@@ -1825,7 +1825,8 @@ ev_invoke (void *self, void *sender, void *args)
 					if (strncmp(u, "egfx:st:", 8) == 0 && u[8] && u[9]) {
 						wv->web_editable = (u[8] == '1');
 						wv->web_has_selection = (u[9] == '1');
-					} else if (strncmp(u, "egfx:find:", 10) == 0) {
+					}
+					if (strncmp(u, "egfx:find:", 10) == 0) {
 						int found = 0, idx = 0, total = 0;
 						if (sscanf(u + 10, "%d:%d:%d", &found, &idx, &total) == 3
 						    && wv->cbs.on_find_result)

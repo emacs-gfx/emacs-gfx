@@ -156,7 +156,8 @@ Optional CAM culls off-screen cells; optional LAYER-NAME picks a single layer."
     (aset vec 5 (egfx-game-camera-zoom cam))
     (aset vec 6 (egfx-game-camera-view-w cam))
     (aset vec 7 (egfx-game-camera-view-h cam))
-    (require 'egfx-wgpu)
+    (unless (fboundp 'egfx-wgpu-sprite-frame)
+      (require 'egfx-wgpu))
     (egfx-wgpu-sprite-frame canvas vec n)))
 
 (provide 'egfx-game-draw)

@@ -111,157 +111,6 @@ struct StatsSnapshot {
     height: u32,
 }
 
-enum InputEmit {
-    Key {
-        code: u32,
-        down: bool,
-        repeat: bool,
-        modifiers: u32,
-    },
-    GamepadBtn {
-        pad: u32,
-        code: u32,
-        down: bool,
-    },
-    GamepadAxis {
-        pad: u32,
-        code: u32,
-        value: f64,
-    },
-    Focus(bool),
-}
-
-unsafe fn host_emit_input(host: *const EgfxHostApi, surf: *mut EgfxSurface, ev: InputEmit) {
-    if host.is_null() || surf.is_null() {
-        return;
-    }
-    let Some(emit) = (*host).emit_event else {
-        return;
-    };
-    match ev {
-        InputEmit::Focus(gained) => {
-            let name = if gained {
-                b"focus-gained\0".as_ptr() as *const c_char
-            } else {
-                b"focus-lost\0".as_ptr() as *const c_char
-            };
-            emit(surf, name, std::ptr::null(), 0);
-        }
-        InputEmit::Key {
-            code,
-            down,
-            repeat,
-            modifiers,
-        } => {
-            let kvs = [
-                EgfxKv {
-                    key: b"code\0".as_ptr() as *const c_char,
-                    value: EgfxVal {
-                        kind: EGFX_VAL_INT,
-                        owned: false,
-                        as_val: EgfxValUnion { i: code as i64 },
-                    },
-                },
-                EgfxKv {
-                    key: b"down\0".as_ptr() as *const c_char,
-                    value: EgfxVal {
-                        kind: EGFX_VAL_BOOL,
-                        owned: false,
-                        as_val: EgfxValUnion { b: down },
-                    },
-                },
-                EgfxKv {
-                    key: b"repeat\0".as_ptr() as *const c_char,
-                    value: EgfxVal {
-                        kind: EGFX_VAL_BOOL,
-                        owned: false,
-                        as_val: EgfxValUnion { b: repeat },
-                    },
-                },
-                EgfxKv {
-                    key: b"modifiers\0".as_ptr() as *const c_char,
-                    value: EgfxVal {
-                        kind: EGFX_VAL_INT,
-                        owned: false,
-                        as_val: EgfxValUnion {
-                            i: modifiers as i64,
-                        },
-                    },
-                },
-            ];
-            emit(surf, b"key\0".as_ptr() as *const c_char, kvs.as_ptr(), kvs.len());
-        }
-        InputEmit::GamepadBtn { pad, code, down } => {
-            let kvs = [
-                EgfxKv {
-                    key: b"pad\0".as_ptr() as *const c_char,
-                    value: EgfxVal {
-                        kind: EGFX_VAL_INT,
-                        owned: false,
-                        as_val: EgfxValUnion { i: pad as i64 },
-                    },
-                },
-                EgfxKv {
-                    key: b"code\0".as_ptr() as *const c_char,
-                    value: EgfxVal {
-                        kind: EGFX_VAL_INT,
-                        owned: false,
-                        as_val: EgfxValUnion { i: code as i64 },
-                    },
-                },
-                EgfxKv {
-                    key: b"down\0".as_ptr() as *const c_char,
-                    value: EgfxVal {
-                        kind: EGFX_VAL_BOOL,
-                        owned: false,
-                        as_val: EgfxValUnion { b: down },
-                    },
-                },
-            ];
-            emit(
-                surf,
-                b"gamepad-button\0".as_ptr() as *const c_char,
-                kvs.as_ptr(),
-                kvs.len(),
-            );
-        }
-        InputEmit::GamepadAxis { pad, code, value } => {
-            let kvs = [
-                EgfxKv {
-                    key: b"pad\0".as_ptr() as *const c_char,
-                    value: EgfxVal {
-                        kind: EGFX_VAL_INT,
-                        owned: false,
-                        as_val: EgfxValUnion { i: pad as i64 },
-                    },
-                },
-                EgfxKv {
-                    key: b"code\0".as_ptr() as *const c_char,
-                    value: EgfxVal {
-                        kind: EGFX_VAL_INT,
-                        owned: false,
-                        as_val: EgfxValUnion { i: code as i64 },
-                    },
-                },
-                EgfxKv {
-                    key: b"value\0".as_ptr() as *const c_char,
-                    value: EgfxVal {
-                        kind: EGFX_VAL_DOUBLE,
-                        owned: false,
-                        as_val: EgfxValUnion { d: value },
-                    },
-                },
-            ];
-            emit(
-                surf,
-                b"gamepad-axis\0".as_ptr() as *const c_char,
-                kvs.as_ptr(),
-                kvs.len(),
-            );
-        }
-    }
-}
-
 unsafe fn host_emit_stats(s: &StatsSnapshot) {
     if s.host.is_null() || s.surf.is_null() {
         return;
@@ -860,7 +709,6 @@ unsafe extern "C" fn wgpu_on_input(user: *mut c_void, ev: *const EgfxInputEvent)
     let host = st.host;
     let surf = st.surf;
     let mut dirty = false;
-    let mut emit_ev: Option<InputEmit> = None;
 
     match ev.ev_type {
         EGFX_EV_POINTER_DOWN => {
@@ -879,15 +727,11 @@ unsafe extern "C" fn wgpu_on_input(user: *mut c_void, ev: *const EgfxInputEvent)
                 dirty = true;
             }
         }
-        EGFX_EV_FOCUS_IN => {
-            emit_ev = Some(InputEmit::Focus(true));
-        }
         EGFX_EV_FOCUS_OUT => {
             if st.dragging {
                 st.dragging = false;
                 dirty = true;
             }
-            emit_ev = Some(InputEmit::Focus(false));
         }
         EGFX_EV_POINTER_MOVE => {
             st.mouse_xy = [ev.x as f32, ev.y as f32];
@@ -915,28 +759,6 @@ unsafe extern "C" fn wgpu_on_input(user: *mut c_void, ev: *const EgfxInputEvent)
                 dirty = true;
             }
         }
-        EGFX_EV_KEY_DOWN | EGFX_EV_KEY_UP => {
-            emit_ev = Some(InputEmit::Key {
-                code: ev.code,
-                down: ev.ev_type == EGFX_EV_KEY_DOWN,
-                repeat: ev.clicks != 0,
-                modifiers: ev.modifiers,
-            });
-        }
-        EGFX_EV_GAMEPAD_BUTTON_DOWN | EGFX_EV_GAMEPAD_BUTTON_UP => {
-            emit_ev = Some(InputEmit::GamepadBtn {
-                pad: ev.clicks,
-                code: ev.code,
-                down: ev.ev_type == EGFX_EV_GAMEPAD_BUTTON_DOWN,
-            });
-        }
-        EGFX_EV_GAMEPAD_AXIS => {
-            emit_ev = Some(InputEmit::GamepadAxis {
-                pad: ev.clicks,
-                code: ev.code,
-                value: ev.x,
-            });
-        }
         _ => {}
     }
 
@@ -951,9 +773,6 @@ unsafe extern "C" fn wgpu_on_input(user: *mut c_void, ev: *const EgfxInputEvent)
         None
     };
     drop(st);
-    if let Some(ie) = emit_ev {
-        host_emit_input(host, surf, ie);
-    }
     if let Some((h, s)) = redraw_target {
         host_request_redraw(h, s);
     }

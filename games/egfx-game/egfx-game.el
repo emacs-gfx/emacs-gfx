@@ -149,7 +149,7 @@
 ;; Return normalized UV list `(u0 v0 u1 v1)' for 0-based tile INDEX in ATLAS.
 ;;;###autoload (autoload 'egfx-game-atlas-uv "egfx-game" nil nil)
 ;;
-;; Function: egfx-game-anim-frame (frames fps elapsed &optional loop)
+;; Function: egfx-game-anim-frame (frames fps elapsed &rest args)
 ;; Return the active frame element from sequence FRAMES at FPS and ELAPSED sec.
 ;;;###autoload (autoload 'egfx-game-anim-frame "egfx-game" nil nil)
 ;;

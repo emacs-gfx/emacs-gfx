@@ -160,7 +160,7 @@ PRESET is one of `crystal', `nebula', or `terrain'."
       (user-error "Unknown egfx-wgpu preset: %S (valid: %S)" sym egfx-wgpu--presets))
     (egfx-wgpu--call canvas 'set-preset (symbol-name sym))))
 
-(cl-defun egfx-wgpu-set-params (canvas &key p0 p1 p2 p3 paused speed)
+(cl-defun egfx-wgpu-set-params (canvas &key p0 p1 p2 p3 (paused nil paused-p) speed)
   "Update runtime parameters, pause state, or speed on live `egfx-wgpu' CANVAS."
   (when (or p0 p1 p2 p3)
     (egfx-wgpu--call canvas 'set-params
@@ -172,8 +172,8 @@ PRESET is one of `crystal', `nebula', or `terrain'."
     (unless (and (numberp speed) (>= speed 0.0) (<= speed 8.0))
       (user-error "Speed must be in 0.0..8.0: %S" speed))
     (egfx-wgpu--call canvas 'set-speed (float speed)))
-  (when (memq paused '(t nil))
-    (egfx-wgpu--call canvas 'set-paused paused))
+  (when paused-p
+    (egfx-wgpu--call canvas 'set-paused (and paused t)))
   t)
 
 (defun egfx-wgpu-reset-camera (canvas)

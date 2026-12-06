@@ -80,7 +80,7 @@
 ;; Switch live `egfx-wgpu' CANVAS to built-in WGSL PRESET (`crystal', `nebula', `terrain').
 ;;;###autoload (autoload 'egfx-wgpu-set-preset "egfx-wgpu" nil nil)
 ;;
-;; Function: egfx-wgpu-set-params (canvas &key p0 p1 p2 p3 paused speed)
+;; Function: egfx-wgpu-set-params (canvas &key p0 p1 p2 p3 (paused nil paused-p) speed)
 ;; Update runtime parameters, pause state, or speed on live `egfx-wgpu' CANVAS.
 ;;;###autoload (autoload 'egfx-wgpu-set-params "egfx-wgpu" nil nil)
 ;;

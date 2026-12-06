@@ -91,14 +91,19 @@ When FLIP-X or FLIP-Y is non-nil, swap horizontal or vertical UVs."
           (if flip-x u0 u1)
           (if flip-y v0 v1))))
 
-(defun egfx-game-anim-frame (frames fps elapsed &optional loop)
+(defun egfx-game-anim-frame (frames fps elapsed &rest args)
   "Return the active frame element from sequence FRAMES at FPS and ELAPSED sec.
-When LOOP is non-nil (default t when omitted), wrap cyclically."
-  (let* ((n (length frames))
+Optional ARGS may be omitted (defaults to looping), `:loop BOOL', or a single
+boolean LOOP argument.  When looping is nil, clamp at the final frame."
+  (let* ((should-loop (cond
+                       ((null args) t)
+                       ((plist-member args :loop) (plist-get args :loop))
+                       (t (car args))))
+         (n (length frames))
          (idx (if (<= n 1)
                   0
                 (let ((raw (floor (* (max 0.0 elapsed) (max 0.1 fps)))))
-                  (if (or (null loop) loop)
+                  (if should-loop
                       (mod raw n)
                     (min (1- n) raw))))))
     (elt frames idx)))
