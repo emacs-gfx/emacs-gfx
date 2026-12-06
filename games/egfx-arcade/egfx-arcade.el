@@ -76,6 +76,9 @@
 ;;
 ;; --- WebGL / HTML5 Runner ---
 ;;
+;; Variable: egfx-arcade-webgame-server-port
+;; Preferred localhost TCP port for the shared offline WebGame HTTP server.
+;;
 ;; Function: egfx-arcade-webgame-catalog-entries ()
 ;; Return combined list of local bundles and curated online WebGL/HTML5 games.
 ;;;###autoload (autoload 'egfx-arcade-webgame-catalog-entries "egfx-arcade" nil nil)

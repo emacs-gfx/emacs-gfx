@@ -295,10 +295,11 @@ Optional TITLE sets buffer name; ENTRY-FILE defaults to `index.html'."
            (idx (expand-file-name entry dir)))
       (unless (file-readable-p idx)
         (user-error "Missing %s in %s" entry dir))
-      (let* ((srv (egfx-arcade--webgame-server-acquire dir entry))
+      (let* ((dir-slug (file-name-nondirectory (directory-file-name dir)))
+             (srv (egfx-arcade--webgame-server-acquire dir entry dir-slug))
              (root (car srv))
              (url (cdr srv))
-             (label (or title (file-name-nondirectory (directory-file-name dir)))))
+             (label (or title dir-slug)))
         (condition-case err
             (egfx-arcade--wg-launch url label 'local-web root)
           (error
