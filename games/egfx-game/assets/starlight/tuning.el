@@ -8,5 +8,5 @@
  :move-speed   115.0   ;; Horizontal run speed (px/s)
  :jump-speed  -228.0   ;; Upward jump impulse (px/s)
  :coyote-time    0.10  ;; Ledge-grace jump window (sec)
- :sky-theme    day     ;; `day', `sunset', or `forest'
+ :sky-theme    day     ;; `day', `sunset', `forest', or `snow'
  :postfx       none)   ;; `none', `crt', `bloom', or `vignette'

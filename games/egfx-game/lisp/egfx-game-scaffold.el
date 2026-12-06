@@ -48,6 +48,7 @@ Creates DIRECTORY/<slug>/ containing `<slug>.el', `assets/tuning.el',
       (insert (format ";; %s powered by `egfx-game', `egfx-wgpu', and `egfx-audio'.\n\n" title))
       (insert ";;; Code:\n\n")
       (insert "(require 'egfx-game)\n\n")
+      (insert "(declare-function egfx-arcade-register-game \"egfx-arcade\" (manifest))\n\n")
       (insert (format "(defvar %s--root (file-name-directory (or load-file-name buffer-file-name default-directory)))\n\n" slug))
       (insert (format "(defun %s--read-tuning ()\n" slug))
       (insert (format "  (let ((f (expand-file-name \"assets/tuning.el\" %s--root)))\n" slug))
@@ -80,6 +81,18 @@ Creates DIRECTORY/<slug>/ containing `<slug>.el', `assets/tuning.el',
       (insert "                    (sz (float (or (plist-get (plist-get st :tuning) :size) 18.0))))\n")
       (insert "               (egfx-game-batch-begin batch 0.05 0.08 0.16)\n")
       (insert "               (egfx-game-draw-rect batch (plist-get st :x) (plist-get st :y) sz sz 0.22 0.78 0.98 1.0)))))))\n\n")
+      (insert "(with-eval-after-load 'egfx-arcade\n")
+      (insert "  (egfx-arcade-register-game\n")
+      (insert (format "   (list :id %S\n" (concat "game/" slug)))
+      (insert (format "         :title %S\n" title))
+      (insert "         :engine 'game\n")
+      (insert "         :offline t\n")
+      (insert "         :genre \"2D Action\"\n")
+      (insert "         :installed t\n")
+      (insert "         :key-profile 'game\n")
+      (insert (format "         :summary %S\n" (format "%s — 60 FPS GPU 2D game powered by egfx-game" title)))
+      (insert (format "         :goal %S\n" (format "Move with arrow keys and customize assets/tuning.el live in %s." title)))
+      (insert (format "         :launch-fn (lambda () (%s-play t)))))\n\n" slug))
       (insert (format "(provide '%s)\n;;; %s.el ends here\n" slug slug)))
     ;; tests/<slug>-tests.el
     (with-temp-file (expand-file-name (format "%s-tests.el" slug) tests)
@@ -93,9 +106,26 @@ Creates DIRECTORY/<slug>/ containing `<slug>.el', `assets/tuning.el',
       (insert (format "(provide '%s-tests)\n;;; %s-tests.el ends here\n" slug slug)))
     ;; Makefile & README.md
     (with-temp-file (expand-file-name "Makefile" proj)
-      (insert (format "EMACS ?= emacs\nLOAD_PATH ?= -L .\n\ncompile:\n\t$(EMACS) -Q --batch $(LOAD_PATH) --eval '(setq byte-compile-error-on-warn t)' -f batch-byte-compile %s.el\n" slug)))
+      (insert "EMACS ?= emacs\n"
+              "LOAD_PATH ?= -L . -L tests\n\n"
+              ".PHONY: compile test check clean\n\n"
+              (format "compile:\n\t$(EMACS) -Q --batch $(LOAD_PATH) --eval '(setq byte-compile-error-on-warn t)' -f batch-byte-compile %s.el\n\n" slug)
+              (format "test: compile\n\t$(EMACS) -Q --batch $(LOAD_PATH) -l %s.el -l tests/%s-tests.el -f ert-run-tests-batch-and-exit\n\n" slug slug)
+              "check: test\n\n"
+              "clean:\n\trm -f *.elc tests/*.elc\n"))
     (with-temp-file (expand-file-name "README.md" proj)
-      (insert (format "# %s\n\nGenerated with `M-x egfx-new-game`.\n\n```elisp\n(require '%s)\n(%s-play)\n```\n" title slug slug)))
+      (insert (format "# %s\n\n" title)
+              "Generated with `M-x egfx-new-game` (automatically registers into `egfx-arcade` when loaded).\n\n"
+              "## Play\n\n"
+              "```elisp\n"
+              (format "(require '%s)\n" slug)
+              (format "(%s-play)\n" slug)
+              "```\n\n"
+              (format "Or run interactively with `M-x %s-play`.\n\n" slug)
+              "## Test\n\n"
+              "```sh\n"
+              "make test\n"
+              "```\n"))
     (message "egfx-game: created project %s in %s" slug proj)
     proj))
 

@@ -1,11 +1,12 @@
-;;; egfx-game-draw.el --- Fast 2D GPU sprite batch builder for egfx-game -*- lexical-binding: t; -*-
+;;; egfx-game-draw.el --- Fast 2D GPU sprite batch & pixel text builder -*- lexical-binding: t; -*-
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;;; Commentary:
-;; Accumulates 2D sprites, rectangles, tiles, HUD bars, and particles into a
-;; flat float vector and flushes them in one zero-copy `egfx-wgpu-sprite-frame'
-;; call per frame (16,384 instanced quads/frame at 60 FPS).
+;; Accumulates 2D sprites, rectangles, tiles, crisp 5x7/8x8 pixel bitmap text,
+;; HUD bars, and particles into a flat float vector and flushes them in one
+;; zero-copy `egfx-wgpu-sprite-frame' call per frame (16,384 instanced
+;; quads/frame at 60 FPS).
 
 ;;; Code:
 
@@ -15,7 +16,7 @@
 
 (declare-function egfx-wgpu-sprite-frame "egfx-wgpu" (canvas vec &optional sprite-count))
 
-(defconst egfx-game--batch-init-cap 256
+(defconst egfx-game--batch-init-cap 1024
   "Initial sprite capacity of a reusable flat float batch vector.")
 
 (cl-defstruct (egfx-game-batch (:constructor egfx-game-batch-make))
@@ -74,6 +75,176 @@
   "Append a solid colored rectangle (using built-in white texture 0) into BATCH."
   (egfx-game-draw-sprite batch 0 x y w h 0.0 0.0 1.0 1.0 r g b (or a 1.0) (or rot 0.0)))
 
+;; ---------------------------------------------------------------------------
+;; Built-in 5x7 Pixel Bitmap Font (ASCII 32..95 + `×' + `·')
+;; ---------------------------------------------------------------------------
+
+(defconst egfx-game--font-5x7
+  (vector
+   [0  0  0  0  0  0  0]   ; 32 ' '
+   [4  4  4  4  4  0  4]   ; 33 '!'
+   [10 10 10 0  0  0  0]   ; 34 '"'
+   [10 10 31 10 31 10 10]  ; 35 '#'
+   [4  15 20 14 5  30 4]   ; 36 '$'
+   [24 25 2  4  8  19 3]   ; 37 '%'
+   [12 18 20 8  21 18 13]  ; 38 '&'
+   [4  4  8  0  0  0  0]   ; 39 '\''
+   [2  4  8  8  8  4  2]   ; 40 '('
+   [8  4  2  2  2  4  8]   ; 41 ')'
+   [0  4  21 14 21 4  0]   ; 42 '*'
+   [0  4  4  31 4  4  0]   ; 43 '+'
+   [0  0  0  0  6  4  8]   ; 44 ','
+   [0  0  0  31 0  0  0]   ; 45 '-'
+   [0  0  0  0  0  6  6]   ; 46 '.'
+   [0  1  2  4  8  16 0]   ; 47 '/'
+   [14 17 19 21 25 17 14]  ; 48 '0'
+   [4  12 4  4  4  4  14]  ; 49 '1'
+   [14 17 1  2  4  8  31]  ; 50 '2'
+   [31 2  4  2  1  17 14]  ; 51 '3'
+   [2  6  10 18 31 2  2]   ; 52 '4'
+   [31 16 30 1  1  17 14]  ; 53 '5'
+   [6  8  16 30 17 17 14]  ; 54 '6'
+   [31 1  2  4  8  8  8]   ; 55 '7'
+   [14 17 17 14 17 17 14]  ; 56 '8'
+   [14 17 17 15 1  2  12]  ; 57 '9'
+   [0  6  6  0  6  6  0]   ; 58 ':'
+   [0  6  6  0  6  4  8]   ; 59 ';'
+   [2  4  8  16 8  4  2]   ; 60 '<'
+   [0  0  31 0  31 0  0]   ; 61 '='
+   [8  4  2  1  2  4  8]   ; 62 '>'
+   [14 17 1  2  4  0  4]   ; 63 '?'
+   [14 17 1  13 21 21 14]  ; 64 '@'
+   [14 17 17 31 17 17 17]  ; 65 'A'
+   [30 17 17 30 17 17 30]  ; 66 'B'
+   [14 17 16 16 16 17 14]  ; 67 'C'
+   [28 18 17 17 17 18 28]  ; 68 'D'
+   [31 16 16 30 16 16 31]  ; 69 'E'
+   [31 16 16 30 16 16 16]  ; 70 'F'
+   [14 17 16 23 17 17 15]  ; 71 'G'
+   [17 17 17 31 17 17 17]  ; 72 'H'
+   [14 4  4  4  4  4  14]  ; 73 'I'
+   [7  2  2  2  2  18 12]  ; 74 'J'
+   [17 18 20 24 20 18 17]  ; 75 'K'
+   [16 16 16 16 16 16 31]  ; 76 'L'
+   [17 27 21 21 17 17 17]  ; 77 'M'
+   [17 17 25 21 19 17 17]  ; 78 'N'
+   [14 17 17 17 17 17 14]  ; 79 'O'
+   [30 17 17 30 16 16 16]  ; 80 'P'
+   [14 17 17 17 21 18 13]  ; 81 'Q'
+   [30 17 17 30 20 18 17]  ; 82 'R'
+   [15 16 16 14 1  1  30]  ; 83 'S'
+   [31 4  4  4  4  4  4]   ; 84 'T'
+   [17 17 17 17 17 17 14]  ; 85 'U'
+   [17 17 17 17 17 10 4]   ; 86 'V'
+   [17 17 17 21 21 27 17]  ; 87 'W'
+   [17 17 10 4  10 17 17]  ; 88 'X'
+   [17 17 10 4  4  4  4]   ; 89 'Y'
+   [31 1  2  4  8  16 31]  ; 90 'Z'
+   [14 8  8  8  8  8  14]  ; 91 '['
+   [0  16 8  4  2  1  0]   ; 92 '\\'
+   [14 2  2  2  2  2  14]  ; 93 ']'
+   [4  10 17 0  0  0  0]   ; 94 '^'
+   [0  0  0  0  0  0  31]) ; 95 '_'
+  "Compact 5x7 pixel bitmap font covering ASCII 32..95 (bit 4 = leftmost col).")
+
+(defconst egfx-game--font-glyph-times [0 17 10 4 10 17 0]
+  "5x7 bitmap glyph for multiplication sign `×'.")
+
+(defconst egfx-game--font-glyph-dot [0 0 0 4 0 0 0]
+  "5x7 bitmap glyph for middle dot `·'.")
+
+(defun egfx-game--font-glyph (ch)
+  "Return 7-row bitmap vector for character CH, folding lowercase to uppercase."
+  (let ((c (if (and (<= ?a ch) (<= ch ?z)) (- ch 32) ch)))
+    (cond
+     ((and (<= 32 c) (<= c 95))
+      (aref egfx-game--font-5x7 (- c 32)))
+     ((eq ch ?×) egfx-game--font-glyph-times)
+     ((eq ch ?·) egfx-game--font-glyph-dot)
+     (t nil))))
+
+(defun egfx-game--draw-glyph-rows (batch glyph gx gy sc r g b a)
+  "Emit horizontally merged pixel runs for 5x7 GLYPH at (GX, GY) into BATCH."
+  (let ((row 0))
+    (while (< row 7)
+      (let ((bits (aref glyph row)))
+        (when (> bits 0)
+          (let ((py (+ gy (* row sc)))
+                (col 0))
+            (while (< col 5)
+              (if (/= (logand bits (ash 1 (- 4 col))) 0)
+                  (let ((run-start col))
+                    (setq col (1+ col))
+                    (while (and (< col 5)
+                                (/= (logand bits (ash 1 (- 4 col))) 0))
+                      (setq col (1+ col)))
+                    (egfx-game-draw-rect
+                     batch
+                     (+ gx (* run-start sc)) py
+                     (* (- col run-start) sc) sc
+                     r g b a))
+                (setq col (1+ col)))))))
+      (setq row (1+ row)))))
+
+(defun egfx-game--draw-text-line (batch text start end x y sc r g b a align shadow)
+  "Render slice TEXT[START..END) into BATCH using 5x7 bitmap font."
+  (let* ((len (- end start))
+         (adv (* 6.0 sc))
+         (line-w (if (> len 0) (- (* len adv) sc) 0.0))
+         (sx (pcase align
+               ('center (- (float x) (* 0.5 line-w)))
+               ('right  (- (float x) line-w))
+               (_       (float x))))
+         (sy (float y)))
+    (when (> len 0)
+      (when shadow
+        (let ((i start)
+              (gx (+ sx sc))
+              (gy (+ sy sc))
+              (sa (* (float a) 0.72)))
+          (while (< i end)
+            (when-let* ((glyph (egfx-game--font-glyph (aref text i))))
+              (egfx-game--draw-glyph-rows batch glyph gx gy sc 0.04 0.06 0.12 sa))
+            (setq gx (+ gx adv)
+                  i (1+ i)))))
+      (let ((i start)
+            (gx sx)
+            (fr (float r))
+            (fg (float g))
+            (fb (float b))
+            (fa (float a)))
+        (while (< i end)
+          (when-let* ((glyph (egfx-game--font-glyph (aref text i))))
+            (egfx-game--draw-glyph-rows batch glyph gx sy sc fr fg fb fa))
+          (setq gx (+ gx adv)
+                i (1+ i)))))
+    line-w))
+
+(cl-defun egfx-game-draw-text
+    (batch text x y &key (scale 1.0) (r 1.0) (g 1.0) (b 1.0) (a 1.0)
+           (align 'left) (shadow nil))
+  "Draw crisp pixel bitmap TEXT at (X, Y) into zero-GC sprite BATCH.
+Supports ASCII 32..95 (lowercase folded to uppercase) plus `×' and `·'.
+SCALE multiplies 1px dot size (cell advance 6x8 * SCALE); ALIGN is `left',
+`center', or `right'; SHADOW adds a 1px drop shadow.  Returns max line width."
+  (let* ((s (if (stringp text) text (format "%s" (or text ""))))
+         (n (length s))
+         (sc (float (max 0.25 scale)))
+         (line-step (* 8.0 sc))
+         (cy (float y))
+         (pos 0)
+         (max-w 0.0))
+    (while (<= pos n)
+      (let ((nl pos))
+        (while (and (< nl n) (/= (aref s nl) ?\n))
+          (setq nl (1+ nl)))
+        (let ((w (egfx-game--draw-text-line
+                  batch s pos nl x cy sc r g b a align shadow)))
+          (when (> w max-w) (setq max-w w)))
+        (setq pos (1+ nl)
+              cy (+ cy line-step))))
+    max-w))
+
 (defun egfx-game-draw-tile (batch atlas index x y &optional w h flip-x flip-y r g b a)
   "Append tile INDEX from ATLAS at (X, Y) into BATCH with zero UV allocations."
   (let* ((tbl (egfx-game-atlas-uv-table atlas))
@@ -130,19 +301,26 @@ Optional CAM culls off-screen cells; optional LAYER-NAME picks a single layer."
             (setq ty (1+ ty))))))))
 
 (defun egfx-game-draw-particles (batch pool)
-  "Draw all live particles in POOL into BATCH."
-  (dolist (p (egfx-game-particles-items pool))
-    (let* ((frac (max 0.0 (min 1.0 (/ (egfx-game-particle-life p)
-                                      (max 0.001 (egfx-game-particle-max-life p))))))
-           (sz (* (egfx-game-particle-size p) (+ 0.35 (* 0.65 frac)))))
-      (egfx-game-draw-rect batch
-                           (- (egfx-game-particle-x p) (* 0.5 sz))
-                           (- (egfx-game-particle-y p) (* 0.5 sz))
-                           sz sz
-                           (egfx-game-particle-r p)
-                           (egfx-game-particle-g p)
-                           (egfx-game-particle-b p)
-                           frac))))
+  "Draw all live particles in fixed-capacity POOL into BATCH with zero allocs."
+  (let ((vec (egfx-game-particles-data pool))
+        (cnt (egfx-game-particles-count pool))
+        (stride egfx-game--particle-stride)
+        (i 0))
+    (while (< i cnt)
+      (let* ((off (* i stride))
+             (life (aref vec (+ off 4)))
+             (max-life (max 0.001 (aref vec (+ off 5))))
+             (frac (max 0.0 (min 1.0 (/ life max-life))))
+             (sz (* (aref vec (+ off 6)) (+ 0.35 (* 0.65 frac)))))
+        (egfx-game-draw-rect batch
+                             (- (aref vec off) (* 0.5 sz))
+                             (- (aref vec (+ off 1)) (* 0.5 sz))
+                             sz sz
+                             (aref vec (+ off 7))
+                             (aref vec (+ off 8))
+                             (aref vec (+ off 9))
+                             frac))
+      (setq i (1+ i)))))
 
 (defun egfx-game-flush-frame (canvas batch cam)
   "Write camera header into BATCH's reusable vector and submit to CANVAS."

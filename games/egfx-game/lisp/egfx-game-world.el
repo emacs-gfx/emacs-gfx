@@ -6,7 +6,7 @@
 ;; Core 2D gameplay physics & presentation primitives for `egfx-game':
 ;; smooth follow camera with world bounds and trauma screen shake, AABB and
 ;; circle overlap checks, axis-separated tilemap collision resolution, and
-;; pooled 2D particles.
+;; a zero-allocation fixed-capacity 2D particle pool.
 
 ;;; Code:
 
@@ -136,52 +136,118 @@ Returns plist with `:x', `:y', `:vx', `:vy', `:grounded', `:ceiling', `:wall'."
           :grounded grounded :ceiling ceiling :wall wall)))
 
 ;; ---------------------------------------------------------------------------
-;; Lightweight 2D Particle Pool
+;; Zero-Allocation Fixed-Capacity 2D Particle Pool
 ;; ---------------------------------------------------------------------------
 
-(cl-defstruct (egfx-game-particle (:constructor egfx-game-particle--create))
-  "Single 2D particle."
-  x y vx vy life max-life size r g b gravity)
+(defconst egfx-game--particle-stride 11
+  "Number of floats per slot: x y vx vy life max-life size r g b gravity.")
 
-(cl-defstruct (egfx-game-particles (:constructor egfx-game-particles-make))
-  "Container for active 2D particles."
-  (items nil))
+(cl-defstruct (egfx-game-particles (:constructor egfx-game-particles--create))
+  "Pre-allocated fixed-capacity 2D particle pool with zero per-frame allocations."
+  (capacity 128)
+  (count 0)
+  (cursor 0)
+  (data nil))
+
+(defun egfx-game--particle-write (pool x y vx vy life size r g b gravity)
+  "Write one particle in-place into POOL, recycling oldest slot when full."
+  (let* ((cap (egfx-game-particles-capacity pool))
+         (cnt (egfx-game-particles-count pool))
+         (slot (if (< cnt cap)
+                   (progn
+                     (setf (egfx-game-particles-count pool) (1+ cnt))
+                     cnt)
+                 (let ((cur (mod (egfx-game-particles-cursor pool) cap)))
+                   (setf (egfx-game-particles-cursor pool) (mod (1+ cur) cap))
+                   cur)))
+         (vec (egfx-game-particles-data pool))
+         (off (* slot egfx-game--particle-stride))
+         (lf (float life)))
+    (aset vec off        (float x))
+    (aset vec (+ off 1)  (float y))
+    (aset vec (+ off 2)  (float vx))
+    (aset vec (+ off 3)  (float vy))
+    (aset vec (+ off 4)  lf)
+    (aset vec (+ off 5)  lf)
+    (aset vec (+ off 6)  (float size))
+    (aset vec (+ off 7)  (float r))
+    (aset vec (+ off 8)  (float g))
+    (aset vec (+ off 9)  (float b))
+    (aset vec (+ off 10) (float gravity))))
+
+(cl-defun egfx-game-particles-make (&key (capacity 128) (items nil))
+  "Create a fixed-capacity 2D particle pool holding up to CAPACITY live particles."
+  (let* ((cap (max 1 (or capacity 128)))
+         (pool (egfx-game-particles--create
+                :capacity cap
+                :count 0
+                :cursor 0
+                :data (make-vector (* cap egfx-game--particle-stride) 0.0))))
+    (dolist (it items)
+      (when (listp it)
+        (egfx-game--particle-write
+         pool
+         (or (plist-get it :x) 0.0)
+         (or (plist-get it :y) 0.0)
+         (or (plist-get it :vx) 0.0)
+         (or (plist-get it :vy) 0.0)
+         (or (plist-get it :life) 0.4)
+         (or (plist-get it :size) 3.0)
+         (or (plist-get it :r) 1.0)
+         (or (plist-get it :g) 1.0)
+         (or (plist-get it :b) 1.0)
+         (or (plist-get it :gravity) 0.0))))
+    pool))
 
 (cl-defun egfx-game-particles-burst
     (pool x y &key (count 10) (speed 65.0) (life 0.45) (size 3.0)
           (color '(1.0 0.85 0.3)) (gravity 180.0))
-  "Emit COUNT radial burst particles at (X, Y) inside POOL."
-  (dotimes (_ count)
-    (let* ((ang (* (/ (float (random 6283)) 1000.0)))
-           (spd (* (float speed) (+ 0.35 (* 0.65 (/ (float (random 1000)) 1000.0)))))
-           (lf (* (float life) (+ 0.65 (* 0.5 (/ (float (random 1000)) 1000.0))))))
-      (push (egfx-game-particle--create
-             :x (float x) :y (float y)
-             :vx (* (cos ang) spd) :vy (* (sin ang) spd)
-             :life lf :max-life lf
-             :size (float size)
-             :r (float (nth 0 color))
-             :g (float (nth 1 color))
-             :b (float (nth 2 color))
-             :gravity (float gravity))
-            (egfx-game-particles-items pool)))))
+  "Emit COUNT radial burst particles at (X, Y) inside fixed POOL."
+  (let ((cr (float (nth 0 color)))
+        (cg (float (nth 1 color)))
+        (cb (float (nth 2 color)))
+        (fx (float x))
+        (fy (float y))
+        (fspd (float speed))
+        (flf (float life))
+        (fsz (float size))
+        (fgr (float gravity)))
+    (dotimes (_ count)
+      (let* ((ang (/ (float (random 6283)) 1000.0))
+             (spd (* fspd (+ 0.35 (* 0.65 (/ (float (random 1000)) 1000.0)))))
+             (lf (* flf (+ 0.65 (* 0.5 (/ (float (random 1000)) 1000.0))))))
+        (egfx-game--particle-write
+         pool fx fy (* (cos ang) spd) (* (sin ang) spd) lf fsz cr cg cb fgr)))))
 
 (defun egfx-game-particles-update (pool dt)
-  "Advance all particles in POOL by DT seconds, pruning expired ones."
-  (let ((kept nil))
-    (dolist (p (egfx-game-particles-items pool))
-      (let ((nl (- (egfx-game-particle-life p) dt)))
-        (when (> nl 0.0)
-          (setf (egfx-game-particle-life p) nl
-                (egfx-game-particle-vy p) (+ (egfx-game-particle-vy p)
-                                             (* (egfx-game-particle-gravity p) dt))
-                (egfx-game-particle-x p) (+ (egfx-game-particle-x p)
-                                            (* (egfx-game-particle-vx p) dt))
-                (egfx-game-particle-y p) (+ (egfx-game-particle-y p)
-                                            (* (egfx-game-particle-vy p) dt)))
-          (push p kept))))
-    (setf (egfx-game-particles-items pool) kept)
-    (length kept)))
+  "Advance all particles in POOL by DT seconds in-place, pruning expired ones.
+Performs zero cons/struct/vector allocations and returns active particle count."
+  (let ((vec (egfx-game-particles-data pool))
+        (cnt (egfx-game-particles-count pool))
+        (fdt (float dt))
+        (stride egfx-game--particle-stride)
+        (i 0))
+    (while (< i cnt)
+      (let* ((off (* i stride))
+             (nl (- (aref vec (+ off 4)) fdt)))
+        (if (> nl 0.0)
+            (let* ((vx (aref vec (+ off 2)))
+                   (vy (+ (aref vec (+ off 3)) (* (aref vec (+ off 10)) fdt))))
+              (aset vec (+ off 4) nl)
+              (aset vec (+ off 3) vy)
+              (aset vec off       (+ (aref vec off) (* vx fdt)))
+              (aset vec (+ off 1) (+ (aref vec (+ off 1)) (* vy fdt)))
+              (setq i (1+ i)))
+          ;; Swap-with-last O(1) compaction with zero allocations.
+          (setq cnt (1- cnt))
+          (when (< i cnt)
+            (let ((src (* cnt stride))
+                  (k 0))
+              (while (< k stride)
+                (aset vec (+ off k) (aref vec (+ src k)))
+                (setq k (1+ k))))))))
+    (setf (egfx-game-particles-count pool) cnt)
+    cnt))
 
 (provide 'egfx-game-world)
 ;;; egfx-game-world.el ends here

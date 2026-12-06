@@ -17,12 +17,17 @@
 ;; 2D GPU games).
 ;;
 ;; Provides:
+;;   - Bilingual localization helpers (`egfx-game-t', `egfx-game-format-duration')
+;;   - Unified IoC game session shell (`egfx-game-shell-register-session',
+;;     `egfx-game-shell-boss-key', `egfx-game-playtime-hook', shared HUD buttons
+;;     and single-layer focus handoff)
 ;;   - Centered floating child-frame controls popup (`egfx-game-guide-show')
 ;;     and injectable hub return callback (`egfx-game-hub-function')
 ;;   - Inversion-of-control schema-registered keybinding store & centered
 ;;     interactive rebinding modal (`egfx-game-keys-register', `egfx-game-keys-customize')
 ;;   - Fixed-timestep 60 Hz 2D GPU game framework (input, Sprite Atlas, Tiled
-;;     `.tmj' tilemaps, camera, AABB/tile collision, particles, saves, hot-reload)
+;;     `.tmj' tilemaps, 5x7 pixel bitmap text, camera, AABB/tile collision,
+;;     zero-GC fixed particle pools, saves, hot-reload)
 ;;   - Built-in 3-world Kenney CC0 pixel platformer (`egfx-game-starlight-play')
 ;;
 ;; Public API
@@ -34,6 +39,9 @@
 ;;
 ;; Error: egfx-game-error
 ;; Root error signaled when an `egfx-game' operation fails.
+;;
+;; Variable: egfx-game-language
+;; Display language for the EGFX game ecosystem (`auto', `en', `zh-cn').
 ;;
 ;; Variable: egfx-game-guide-auto-open
 ;; When non-nil, show the centered controls popup on launching a game.
@@ -47,11 +55,67 @@
 ;; Hook: egfx-game-keys-change-hook
 ;; Hook run with `(PROFILE)' whenever keybindings for PROFILE are updated.
 ;;
-;; Variable: egfx-game-default-bindings
-;; Default alist mapping action symbols to lists of HID key / gamepad symbols.
+;; Hook: egfx-game-playtime-hook
+;; Hook run with `(GAME-ID ELAPSED-SECONDS)' when a game session finishes or flushes playtime.
 ;;
 ;; Variable: egfx-game-mode-map
 ;; Keymap for `egfx-game-mode' when Emacs holds focus.
+;;
+;; --- Bilingual Localization (i18n) ---
+;;
+;; Function: egfx-game-current-language ()
+;; Return active display language symbol (`zh-cn' or `en').
+;;;###autoload (autoload 'egfx-game-current-language "egfx-game" nil nil)
+;;
+;; Function: egfx-game-zh-p ()
+;; Return non-nil when active display language is Simplified Chinese.
+;;;###autoload (autoload 'egfx-game-zh-p "egfx-game" nil nil)
+;;
+;; Function: egfx-game-t (en-or-plist &optional zh)
+;; Resolve localized text from EN-OR-PLIST and optional ZH string.
+;;;###autoload (autoload 'egfx-game-t "egfx-game" nil nil)
+;;
+;; Function: egfx-game-format-duration (seconds)
+;; Format integer or float SECONDS as a concise localized duration string.
+;;;###autoload (autoload 'egfx-game-format-duration "egfx-game" nil nil)
+;;
+;; --- Unified Game Session Shell, Playtime & Boss Key ---
+;;
+;; Function: egfx-game-shell-register-session (&key buffer game-id title pause-fn resume-fn mute-fn focus-fn)
+;; Register a live game session and playtime tracker for BUFFER.
+;;;###autoload (autoload 'egfx-game-shell-register-session "egfx-game" nil nil)
+;;
+;; Function: egfx-game-shell-set-paused (buffer paused-p)
+;; Update pause state of registered session in BUFFER, excluding paused time.
+;;;###autoload (autoload 'egfx-game-shell-set-paused "egfx-game" nil nil)
+;;
+;; Function: egfx-game-shell-flush-playtime (&optional buffer)
+;; Flush active accumulated playtime for BUFFER and emit `egfx-game-playtime-hook'.
+;;;###autoload (autoload 'egfx-game-shell-flush-playtime "egfx-game" nil nil)
+;;
+;; Function: egfx-game-shell-unregister-session (&optional buffer)
+;; Flush playtime and remove registered game session for BUFFER.
+;;;###autoload (autoload 'egfx-game-shell-unregister-session "egfx-game" nil nil)
+;;
+;; Function: egfx-game-shell-active-sessions ()
+;; Prune dead buffers and return detached list of live session plists.
+;;;###autoload (autoload 'egfx-game-shell-active-sessions "egfx-game" nil nil)
+;;
+;; Function: egfx-game-shell-boss-key (&optional hide-buffers)
+;; Pause and mute every active registered game session across all engines.
+;;;###autoload (autoload 'egfx-game-shell-boss-key "egfx-game" nil t)
+;;
+;; Function: egfx-game-shell-hl-button (label action &optional help-echo face)
+;; Build clickable `header-line' button LABEL running ACTION with HELP-ECHO and FACE.
+;;;###autoload (autoload 'egfx-game-shell-hl-button "egfx-game" nil nil)
+;;
+;; Function: egfx-game-shell-focus-indicator (focused-p &optional focus-fn)
+;; Return bilingual clickable focus status badge for `header-line'.
+;;;###autoload (autoload 'egfx-game-shell-focus-indicator "egfx-game" nil nil)
+;;
+;; Function: egfx-game-shell-grab-focus (canvas &optional buffer)
+;; Hand OS raw keyboard focus to live CANVAS with one bounded post-modal retry.
+;;;###autoload (autoload 'egfx-game-shell-grab-focus "egfx-game" nil nil)
 ;;
 ;; --- Centered Controls Popup & Hub Callback ---
 ;;
@@ -199,19 +263,19 @@
 ;; Move box (X, Y, W, H) by velocity (VX, VY) over DT against solid TMAP.
 ;;;###autoload (autoload 'egfx-game-move-and-collide "egfx-game" nil nil)
 ;;
-;; Function: egfx-game-particles-make (&key (items nil))
-;; Create an empty 2D particle pool.
+;; Function: egfx-game-particles-make (&key (capacity 128) (items nil))
+;; Create a fixed-capacity zero-allocation 2D particle pool.
 ;;;###autoload (autoload 'egfx-game-particles-make "egfx-game" nil nil)
 ;;
 ;; Function: egfx-game-particles-burst (pool x y &key (count 10) (speed 65.0) (life 0.45) (size 3.0) (color '(1.0 0.85 0.3)) (gravity 180.0))
-;; Emit COUNT radial burst particles at (X, Y) inside POOL.
+;; Emit COUNT radial burst particles at (X, Y) inside fixed POOL.
 ;;;###autoload (autoload 'egfx-game-particles-burst "egfx-game" nil nil)
 ;;
 ;; Function: egfx-game-particles-update (pool dt)
-;; Advance all particles in POOL by DT seconds, pruning expired ones.
+;; Advance all particles in POOL by DT seconds in-place, pruning expired ones.
 ;;;###autoload (autoload 'egfx-game-particles-update "egfx-game" nil nil)
 ;;
-;; --- Sprite Batch Drawing ---
+;; --- Sprite Batch & Pixel Text Drawing ---
 ;;
 ;; Function: egfx-game-batch-begin (batch &optional clear-r clear-g clear-b)
 ;; Reset BATCH for a new frame with optional CLEAR-R, CLEAR-G, CLEAR-B.
@@ -224,6 +288,10 @@
 ;; Function: egfx-game-draw-rect (batch x y w h r g b &optional a rot)
 ;; Append a solid colored rectangle (using built-in white texture 0) into BATCH.
 ;;;###autoload (autoload 'egfx-game-draw-rect "egfx-game" nil nil)
+;;
+;; Function: egfx-game-draw-text (batch text x y &key (scale 1.0) (r 1.0) (g 1.0) (b 1.0) (a 1.0) (align 'left) (shadow nil))
+;; Draw crisp 5x7 pixel bitmap TEXT at (X, Y) into zero-GC sprite BATCH.
+;;;###autoload (autoload 'egfx-game-draw-text "egfx-game" nil nil)
 ;;
 ;; Function: egfx-game-draw-tile (batch atlas index x y &optional w h flip-x flip-y r g b a)
 ;; Append tile INDEX from ATLAS at (X, Y) into BATCH.
@@ -322,6 +390,8 @@
       (add-to-list 'load-path lisp-dir))))
 
 (require 'egfx)
+(require 'egfx-game-i18n)
+(require 'egfx-game-shell)
 (require 'egfx-game-guide)
 (require 'egfx-game-keys)
 (require 'egfx-game-input)

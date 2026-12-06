@@ -5,7 +5,8 @@ EGFX_DIR ?= $(if $(wildcard ../../packages/egfx/egfx.el),../../packages/egfx,../
 EGFX_WGPU_DIR ?= $(if $(wildcard ../../packages/egfx-wgpu/egfx-wgpu.el),../../packages/egfx-wgpu,../egfx-wgpu)
 EGFX_AUDIO_DIR ?= $(if $(wildcard ../../packages/egfx-audio/egfx-audio.el),../../packages/egfx-audio,../egfx-audio)
 LOAD_PATH = -L . -L lisp -L tests -L $(EGFX_DIR) -L $(EGFX_WGPU_DIR) -L $(EGFX_AUDIO_DIR)
-SOURCES = lisp/egfx-game-guide.el lisp/egfx-game-keys.el lisp/egfx-game-input.el \
+SOURCES = lisp/egfx-game-i18n.el lisp/egfx-game-shell.el \
+          lisp/egfx-game-guide.el lisp/egfx-game-keys.el lisp/egfx-game-input.el \
           lisp/egfx-game-assets.el lisp/egfx-game-world.el lisp/egfx-game-draw.el \
           lisp/egfx-game-host.el lisp/egfx-game-scaffold.el lisp/egfx-game-starlight.el \
           egfx-game.el

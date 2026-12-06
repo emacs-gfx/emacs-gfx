@@ -14,6 +14,8 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'egfx)
+(require 'egfx-game-i18n)
+(require 'egfx-game-shell)
 
 (declare-function egfx-game-keys-customize "egfx-game-keys" (&optional profile title))
 
@@ -50,6 +52,9 @@ Upper-layer launchers such as `egfx-arcade' assign this variable on load so
 (defvar egfx-game--guide-focus-fn nil
   "Callback returning OS keyboard focus to the owner game buffer.")
 
+(defvar egfx-game--guide-on-close nil
+  "Optional zero-arg callback invoked when `*egfx-controls*' closes.")
+
 (defvar egfx-game--guide-key-profile nil
   "Registered keybinding profile symbol for the current guide, or nil.")
 
@@ -66,8 +71,8 @@ Upper-layer launchers such as `egfx-arcade' assign this variable on load so
 
 (defun egfx-game--sync-occlusion ()
   "Ask `egfx' compositor to refresh child-frame occlusion immediately."
-  (when (fboundp 'egfx--hook-sync-all)
-    (ignore-errors (funcall 'egfx--hook-sync-all))))
+  (when (fboundp 'egfx-refresh)
+    (ignore-errors (egfx-refresh))))
 
 (defun egfx-game--modal-hide (key &optional restore-parent)
   "Close centered modal child-frame registered under KEY.
@@ -78,7 +83,8 @@ When RESTORE-PARENT is a live frame, reselect it cleanly."
                      (and (frame-live-p cf) (frame-parent cf)))))
     (setq egfx-game--modal-frames (assq-delete-all key egfx-game--modal-frames))
     (when (frame-live-p cf)
-      (delete-frame cf t))
+      (delete-frame cf t)
+      (egfx-game-shell--note-modal-closed))
     (when (and (frame-live-p parent) (not (eq (selected-frame) parent)))
       (select-frame parent))
     (egfx-game--sync-occlusion)))
@@ -174,6 +180,7 @@ Optional FACE overrides button styling."
     (propertize label
                 'face (or face '(:weight bold :foreground "#38bdf8"))
                 'mouse-face 'highlight
+                'pointer 'hand
                 'help-echo help
                 'keymap map
                 'local-map map)))
@@ -208,14 +215,18 @@ Optional FACE overrides button styling."
 (defun egfx-game--guide-render-pairs (pairs &optional cols key-color)
   "Insert PAIRS of (KEY . DESC) into current buffer cleanly aligned.
 Uses 1 column when descriptions are long so lines never truncate."
-  (let* ((max-seg (cl-loop for pair in pairs
+  (let* ((resolved (mapcar (lambda (pair)
+                             (cons (or (egfx-game-t (car pair)) "")
+                                   (or (egfx-game-t (cdr pair)) "")))
+                           pairs))
+         (max-seg (cl-loop for pair in resolved
                            maximize (+ (string-width (car pair))
                                        (string-width (cdr pair))
                                        4)))
          (ncols (if (> max-seg 34) 1 (max 1 (or cols 2))))
          (col-w (max 34 (+ max-seg 3)))
          (i 0))
-    (dolist (pair pairs)
+    (dolist (pair resolved)
       (let* ((k (car pair))
              (d (cdr pair))
              (col (mod i ncols))
@@ -223,7 +234,7 @@ Uses 1 column when descriptions are long so lines never truncate."
         (when (= col 0)
           (insert "  "))
         (insert seg)
-        (if (or (= col (1- ncols)) (= i (1- (length pairs))))
+        (if (or (= col (1- ncols)) (= i (1- (length resolved))))
             (insert "\n")
           (let ((pad (max 2 (- col-w (string-width seg)))))
             (insert (make-string pad ?\s))))
@@ -232,18 +243,24 @@ Uses 1 column when descriptions are long so lines never truncate."
 (defun egfx-game-guide-hide ()
   "Close the centered `*egfx-controls*' floating popup cleanly."
   (interactive)
-  (let ((parent egfx-game--guide-parent-frame))
+  (let ((parent egfx-game--guide-parent-frame)
+        (owner egfx-game--guide-owner-buffer)
+        (on-close egfx-game--guide-on-close))
+    (setq egfx-game--guide-on-close nil)
     (egfx-game--modal-hide 'guide parent)
     (when-let* ((buf (get-buffer egfx-game--guide-buffer-name)))
       (dolist (win (get-buffer-window-list buf nil t))
         (when (and (window-live-p win) (not (one-window-p t (window-frame win))))
           (delete-window win))))
     (setq egfx-game--guide-frame nil
-          egfx-game--guide-current-title nil))
+          egfx-game--guide-current-title nil)
+    (when (and (functionp on-close) (buffer-live-p owner))
+      (with-current-buffer owner
+        (funcall on-close))))
   t)
 
 (defun egfx-game--guide-return-to-game ()
-  "Dismiss the controls popup, refocus owner game window, and grab focus."
+  "Dismiss the controls popup, refocus owner game window, and hand off focus."
   (let ((owner egfx-game--guide-owner-buffer)
         (focus-fn egfx-game--guide-focus-fn)
         (parent egfx-game--guide-parent-frame))
@@ -255,17 +272,13 @@ Uses 1 column when descriptions are long so lines never truncate."
         (select-window win))
       (when (functionp focus-fn)
         (with-current-buffer owner
-          (funcall focus-fn))
-        (run-at-time 0.03 nil
-                     (lambda (b fn)
-                       (when (and (buffer-live-p b) (eq (current-buffer) b) (functionp fn))
-                         (with-current-buffer b (funcall fn))))
-                     owner focus-fn)))))
+          (funcall focus-fn))))))
 
 (defun egfx-game--guide-open-keys ()
   "Close the guide popup and open the centered keybinding customizer."
   (let ((prof egfx-game--guide-key-profile)
         (parent egfx-game--guide-parent-frame))
+    (setq egfx-game--guide-on-close nil)
     (egfx-game-guide-hide)
     (when (frame-live-p parent)
       (select-frame parent))
@@ -276,6 +289,7 @@ Uses 1 column when descriptions are long so lines never truncate."
   "Close active game popups and invoke `egfx-game-hub-function' when set."
   (interactive)
   (let ((parent egfx-game--guide-parent-frame))
+    (setq egfx-game--guide-on-close nil)
     (egfx-game-guide-hide)
     (egfx-game--modal-hide 'keys parent)
     (when (frame-live-p parent)
@@ -289,29 +303,39 @@ Uses 1 column when descriptions are long so lines never truncate."
   (when (eq (current-buffer) egfx-game--guide-owner-buffer)
     (setq egfx-game--guide-owner-buffer nil
           egfx-game--guide-focus-fn nil
+          egfx-game--guide-on-close nil
           egfx-game--guide-key-profile nil)
     (egfx-game-guide-hide)))
 
 (defun egfx-game-guide-show (spec &optional toggle)
   "Display a centered floating controls & gameplay popup for SPEC plist.
 SPEC keys:
-  :title       - Game title string
-  :goal        - Concise gameplay objective string
+  :title       - Game title string or bilingual plist
+  :goal        - Concise gameplay objective string or bilingual plist
   :controls    - List of (KEY . DESCRIPTION) pairs for in-game controls
   :emacs-keys  - List of (KEY . DESCRIPTION) pairs for Emacs-mode controls
-  :gamepad     - Optional one-line Gamepad hint string
+  :gamepad     - Optional one-line Gamepad hint string or bilingual plist
   :key-profile - Optional registered `egfx-game-keys' profile symbol
   :owner       - Optional owner game buffer (defaults to current buffer)
   :focus-fn    - Optional zero-arg function returning raw focus to the game
+                 (falls back to the owner's `egfx-game-shell' `:focus-fn')
+  :on-close    - Optional zero-arg callback run in owner buffer on close
+  :hide-hub    - When non-nil, omit the Return to Hub action button
 
 When TOGGLE is non-nil and the same guide is already visible, hide it."
-  (let* ((title (or (plist-get spec :title) "Game Controls"))
-         (goal (plist-get spec :goal))
+  (let* ((title (or (egfx-game-t (plist-get spec :title))
+                    (egfx-game-t "Game Controls" "游戏操作说明")))
+         (goal (egfx-game-t (plist-get spec :goal)))
          (controls (plist-get spec :controls))
          (emacs-keys (plist-get spec :emacs-keys))
-         (gamepad (plist-get spec :gamepad))
+         (gamepad (egfx-game-t (plist-get spec :gamepad)))
          (owner (or (plist-get spec :owner) (current-buffer)))
-         (focus-fn (plist-get spec :focus-fn))
+         (shell-sess (and (buffer-live-p owner)
+                          (egfx-game-shell--get-session owner)))
+         (focus-fn (or (plist-get spec :focus-fn)
+                       (and shell-sess (plist-get shell-sess :focus-fn))))
+         (on-close (plist-get spec :on-close))
+         (hide-hub (plist-get spec :hide-hub))
          (key-prof (plist-get spec :key-profile))
          (parent (egfx-game--top-frame (selected-frame)))
          (buf (get-buffer-create egfx-game--guide-buffer-name))
@@ -325,15 +349,13 @@ When TOGGLE is non-nil and the same guide is already visible, hide it."
       (setq egfx-game--guide-current-title title
             egfx-game--guide-owner-buffer owner
             egfx-game--guide-focus-fn focus-fn
+            egfx-game--guide-on-close on-close
             egfx-game--guide-key-profile key-prof
             egfx-game--guide-parent-frame parent)
       (when (buffer-live-p owner)
         (with-current-buffer owner
           (add-hook 'kill-buffer-hook #'egfx-game--guide-on-owner-kill nil t)))
       (let ((rule (propertize (make-string 62 ?─) 'face '(:foreground "#1e293b")))
-            (in-arcade (and (buffer-live-p owner)
-                            (with-current-buffer owner
-                              (derived-mode-p 'egfx-arcade-mode))))
             (max-cols 64)
             (line-count 14))
         (with-current-buffer buf
@@ -344,31 +366,37 @@ When TOGGLE is non-nil and the same guide is already visible, hide it."
                                 'face '(:weight bold :height 1.18 :foreground "#f8fafc"))
                     "\n" rule "\n")
             (when (and (stringp goal) (not (string-empty-p goal)))
-              (insert (propertize "简介" 'face '(:weight semi-bold :foreground "#94a3b8"))
+              (insert (propertize (egfx-game-t "Overview" "简介")
+                                  'face '(:weight semi-bold :foreground "#94a3b8"))
                       "\n"
                       (propertize (egfx-game--guide-wrap goal 60 "  ")
                                   'face '(:foreground "#cbd5e1"))
                       "\n\n"))
             (when controls
-              (insert (propertize "按键" 'face '(:weight semi-bold :foreground "#94a3b8"))
+              (insert (propertize (egfx-game-t "Controls" "按键")
+                                  'face '(:weight semi-bold :foreground "#94a3b8"))
                       "\n")
               (egfx-game--guide-render-pairs controls 2 "#f8fafc")
               (insert "\n"))
             (when (and (stringp gamepad) (not (string-empty-p gamepad)))
-              (insert (propertize "手柄" 'face '(:weight semi-bold :foreground "#94a3b8"))
+              (insert (propertize (egfx-game-t "Gamepad" "手柄")
+                                  'face '(:weight semi-bold :foreground "#94a3b8"))
                       "   "
                       (propertize gamepad 'face '(:foreground "#cbd5e1"))
                       "\n\n"))
             (when emacs-keys
-              (insert (propertize "快捷键" 'face '(:weight semi-bold :foreground "#94a3b8"))
+              (insert (propertize (egfx-game-t "Emacs Keys" "快捷键")
+                                  'face '(:weight semi-bold :foreground "#94a3b8"))
                       "\n")
               (let ((line-w 0)
                     (first t))
                 (insert "  ")
                 (dolist (p emacs-keys)
-                  (let* ((tok (concat (egfx-game--guide-keycap (car p) "#e2e8f0")
+                  (let* ((ktext (or (egfx-game-t (car p)) ""))
+                         (dtext (or (egfx-game-t (cdr p)) ""))
+                         (tok (concat (egfx-game--guide-keycap ktext "#e2e8f0")
                                       " "
-                                      (propertize (cdr p) 'face '(:foreground "#94a3b8"))))
+                                      (propertize dtext 'face '(:foreground "#94a3b8"))))
                          (tw (string-width tok)))
                     (if (and (not first) (> (+ line-w 3 tw) 60))
                         (progn
@@ -382,29 +410,39 @@ When TOGGLE is non-nil and the same guide is already visible, hide it."
             (insert rule "\n\n")
             (if (functionp focus-fn)
                 (insert (egfx-game--guide-btn
-                         "  继续游戏  " "关闭弹窗并进入游戏操控 (Enter)"
+                         (egfx-game-t "  Resume  " "  继续游戏  ")
+                         (egfx-game-t "Close popup and focus game (Enter)"
+                                      "关闭弹窗并进入游戏操控 (Enter)")
                          #'egfx-game--guide-return-to-game
                          '(:weight bold :foreground "#0b0f17" :background "#f1f5f9")))
               (insert (egfx-game--guide-btn
-                       "  关闭  " "关闭说明 (Enter / ESC)"
+                       (egfx-game-t "  Close  " "  关闭  ")
+                       (egfx-game-t "Close guide (Enter / ESC)"
+                                    "关闭说明 (Enter / ESC)")
                        #'egfx-game-guide-hide
                        '(:weight bold :foreground "#0b0f17" :background "#f1f5f9"))))
             (when key-prof
               (insert "   "
                       (egfx-game--guide-btn
-                       "  按键设置  " "自定义游戏按键 (K)"
+                       (egfx-game-t "  Keybindings  " "  按键设置  ")
+                       (egfx-game-t "Customize game keybindings (K)"
+                                    "自定义游戏按键 (K)")
                        #'egfx-game--guide-open-keys
                        '(:foreground "#e2e8f0" :background "#1c2638"))))
-            (when (and (not in-arcade) (functionp egfx-game-hub-function))
+            (when (and (not hide-hub) (functionp egfx-game-hub-function))
               (insert "   "
                       (egfx-game--guide-btn
-                       "  返回游戏库  " "回到游戏库 (b)"
+                       (egfx-game-t "  Arcade Hub  " "  返回游戏库  ")
+                       (egfx-game-t "Return to game hub (b)"
+                                    "回到游戏库 (b)")
                        #'egfx-game-open-hub
                        '(:foreground "#cbd5e1" :background "#1c2638"))))
             (when (functionp focus-fn)
               (insert "   "
                       (egfx-game--guide-btn
-                       "  关闭  " "关闭说明 (? / q)"
+                       (egfx-game-t "  Close  " "  关闭  ")
+                       (egfx-game-t "Close guide (? / q)"
+                                    "关闭说明 (? / q)")
                        #'egfx-game-guide-hide
                        '(:foreground "#94a3b8"))))
             (insert "\n\n")

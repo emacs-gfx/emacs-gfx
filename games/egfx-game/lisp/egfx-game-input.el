@@ -12,20 +12,21 @@
 
 (require 'cl-lib)
 (require 'egfx)
+(require 'egfx-game-i18n)
 (require 'egfx-game-keys)
 
 (egfx-game-keys-register
  'game
- :title "2D 动作"
- :actions '((left     "向左移动"   left)
-            (right    "向右移动"   right)
-            (up       "向上"       up)
-            (down     "向下"       down)
-            (jump     "跳跃"       space)
-            (jump-alt "跳跃（备选）" up)
-            (fire     "互动 / 攻击" z)
-            (dash     "冲刺"       lshift)
-            (pause    "暂停"       p)))
+ :title '(:en "2D Action" :zh "2D 动作")
+ :actions '((left     (:en "Move Left"       :zh "向左移动")     left)
+            (right    (:en "Move Right"      :zh "向右移动")     right)
+            (up       (:en "Up"              :zh "向上")         up)
+            (down     (:en "Down"            :zh "向下")         down)
+            (jump     (:en "Jump"            :zh "跳跃")         space)
+            (jump-alt (:en "Jump (Alt)"      :zh "跳跃（备选）") up)
+            (fire     (:en "Interact / Fire" :zh "互动 / 攻击")  z)
+            (dash     (:en "Dash"            :zh "冲刺")         lshift)
+            (pause    (:en "Pause"           :zh "暂停")         p)))
 
 (defconst egfx-game--gp-buttons
   '((gp-south . 0) (gp-east . 1) (gp-west . 2) (gp-north . 3)
@@ -47,19 +48,6 @@
     (l2 . 4) (r2 . 5))
   "Canonical L0 `egfx' gamepad axis symbols mapped to integer codes.")
 
-(defcustom egfx-game-default-bindings
-  '((left  . (left gp-left))
-    (right . (right gp-right))
-    (up    . (up gp-up))
-    (down  . (down gp-down))
-    (jump  . (space up z gp-south))
-    (fire  . (z x gp-west gp-r2))
-    (dash  . (lshift rshift gp-east gp-r1))
-    (pause . (p return gp-start)))
-  "Default arrow-key-first alist mapping actions to HID/gamepad symbols."
-  :type '(alist :key-type symbol :value-type (repeat symbol))
-  :group 'egfx-game)
-
 (defun egfx-game--effective-bindings ()
   "Build live action bindings from `egfx-game-keys' `'game' profile + gamepad."
   (let* ((km (egfx-game-keys-get 'game))
@@ -75,7 +63,7 @@
 
 (cl-defstruct (egfx-game-input (:constructor egfx-game-input--create))
   "Per-game frame-edge input state."
-  (bindings (copy-tree egfx-game-default-bindings))
+  (bindings nil)
   (hid-down (make-hash-table :test #'eql))
   (hid-pulse (make-hash-table :test #'eql))
   (gp-down  (make-hash-table :test #'eql))

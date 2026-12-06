@@ -267,5 +267,221 @@
         (when (buffer-live-p (egfx-game-app-buffer app))
           (kill-buffer (egfx-game-app-buffer app)))))))
 
+(ert-deftest egfx-game-test-i18n-detection-and-formatting ()
+  ;; Explicit `en' / `zh-cn' overrides.
+  (let ((egfx-game-language 'en))
+    (should (eq (egfx-game-current-language) 'en))
+    (should-not (egfx-game-zh-p))
+    (should (equal (egfx-game-t "Play" "开始") "Play"))
+    (should (equal (egfx-game-t '(:en "Resume" :zh "继续")) "Resume"))
+    (should (equal (egfx-game-t '(:zh "仅中文")) "仅中文"))
+    (should (equal (egfx-game-t "Plain") "Plain"))
+    (should (null (egfx-game-t nil)))
+    (should (equal (egfx-game-format-duration 0) ""))
+    (should (equal (egfx-game-format-duration -5) ""))
+    (should (equal (egfx-game-format-duration 42) "<1m"))
+    (should (equal (egfx-game-format-duration 125) "2m"))
+    (should (equal (egfx-game-format-duration 3600) "1h"))
+    (should (equal (egfx-game-format-duration 5400) "1h 30m")))
+  (let ((egfx-game-language 'zh-cn))
+    (should (eq (egfx-game-current-language) 'zh-cn))
+    (should (egfx-game-zh-p))
+    (should (equal (egfx-game-t "Play" "开始") "开始"))
+    (should (equal (egfx-game-t '(:en "Resume" :zh "继续")) "继续"))
+    (should (equal (egfx-game-t '(:en "EN Only")) "EN Only"))
+    (should (equal (egfx-game-format-duration 0) ""))
+    (should (equal (egfx-game-format-duration 30) "<1 分钟"))
+    (should (equal (egfx-game-format-duration 180) "3 分钟"))
+    (should (equal (egfx-game-format-duration 7200) "2 小时"))
+    (should (equal (egfx-game-format-duration 5460) "1 小时 31 分")))
+  ;; Auto-detection from `current-language-environment' and locale env vars.
+  (let ((egfx-game-language 'auto)
+        (current-language-environment "Chinese-GB")
+        (process-environment '("LANG=C")))
+    (should (eq (egfx-game-current-language) 'zh-cn)))
+  (let ((egfx-game-language 'auto)
+        (current-language-environment "English")
+        (process-environment '("LC_ALL=zh_CN.UTF-8")))
+    (should (eq (egfx-game-current-language) 'zh-cn)))
+  (let ((egfx-game-language 'auto)
+        (current-language-environment "English")
+        (process-environment '("LANG=en_US.UTF-8")))
+    (should (eq (egfx-game-current-language) 'en))))
+
+(ert-deftest egfx-game-test-shell-sessions-playtime-and-boss-key ()
+  (let ((egfx-game-shell--sessions nil)
+        (egfx-game-playtime-hook nil)
+        (egfx-audio--backend 'mock)
+        (now 1000.0)
+        (recorded nil)
+        (b1-paused nil)
+        (b1-muted nil)
+        (b2-paused nil)
+        (b2-muted nil)
+        (buf1 (generate-new-buffer " *test-shell-game-1*"))
+        (buf2 (generate-new-buffer " *test-shell-game-2*")))
+    (add-hook 'egfx-game-playtime-hook
+              (lambda (gid secs) (push (cons gid secs) recorded)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'float-time) (lambda (&optional _t) now)))
+          (egfx-game-shell-register-session
+           :buffer buf1 :game-id "game/alpha" :title "Alpha"
+           :pause-fn (lambda () (setq b1-paused t))
+           :mute-fn (lambda (m) (setq b1-muted m)))
+          (egfx-game-shell-register-session
+           :buffer buf2 :game-id "game/beta" :title "Beta"
+           :pause-fn (lambda () (setq b2-paused t))
+           :mute-fn (lambda (m) (setq b2-muted m)))
+          (should (= (length (egfx-game-shell-active-sessions)) 2))
+          ;; Run active for 12s, pause for 30s (must be excluded!), run 5s more -> 17s total.
+          (setq now 1012.0)
+          (egfx-game-shell-set-paused buf1 t)
+          (setq now 1042.0)
+          (egfx-game-shell-set-paused buf1 nil)
+          (setq now 1047.0)
+          (should (= (egfx-game-shell-flush-playtime buf1) 17))
+          (should (equal recorded '(("game/alpha" . 17))))
+          ;; Second flush with no elapsed time emits nothing.
+          (should (= (egfx-game-shell-flush-playtime buf1) 0))
+          (should (= (length recorded) 1))
+          ;; Boss key pauses + mutes every active session without mode coupling.
+          (setq now 1052.0)
+          (should (= (egfx-game-shell-boss-key nil) 2))
+          (should b1-paused)
+          (should b1-muted)
+          (should b2-paused)
+          (should b2-muted)
+          ;; Killing buffer automatically flushes remaining active playtime & unregisters.
+          (kill-buffer buf1)
+          (should (equal (car recorded) '("game/alpha" . 5)))
+          (should (= (length (egfx-game-shell-active-sessions)) 1))
+          ;; Boss key with hide-buffers buries live displayed game buffer.
+          (switch-to-buffer buf2)
+          (should (eq (current-buffer) buf2))
+          (should (= (egfx-game-shell-boss-key t) 1))
+          ;; Guide inherits shell :focus-fn and invokes :on-close without hub mode coupling.
+          (let ((closed nil)
+                (focused nil))
+            (egfx-game-shell-register-session
+             :buffer buf2 :game-id "game/beta" :title "Beta"
+             :focus-fn (lambda () (setq focused t)))
+            (egfx-game-guide-show
+             (list :title '(:en "Beta Guide" :zh "Beta 说明")
+                   :owner buf2
+                   :hide-hub t
+                   :on-close (lambda () (setq closed t))))
+            (egfx-game--guide-return-to-game)
+            (should closed)
+            (should focused))
+          ;; HUD button and bilingual focus indicator badges.
+          (let ((egfx-game-language 'en))
+            (should (string-match-p "Active" (egfx-game-shell-focus-indicator t)))
+            (should (string-match-p "Click to play"
+                                    (egfx-game-shell-focus-indicator nil #'ignore)))
+            (let ((btn (egfx-game-shell-hl-button "Pause" #'ignore "Help" 'warning)))
+              (should (equal (substring-no-properties btn) "Pause"))
+              (should (eq (get-text-property 0 'pointer btn) 'hand))
+              (should (keymapp (get-text-property 0 'local-map btn)))))
+          (let ((egfx-game-language 'zh-cn))
+            (should (string-match-p "操控中" (egfx-game-shell-focus-indicator t)))
+            (should (string-match-p "点击操控"
+                                    (egfx-game-shell-focus-indicator nil #'ignore)))))
+      (when (buffer-live-p buf1) (kill-buffer buf1))
+      (when (buffer-live-p buf2) (kill-buffer buf2)))))
+
+(ert-deftest egfx-game-test-draw-text-bitmap-quads ()
+  (let ((batch (egfx-game-batch-make)))
+    (egfx-game-batch-begin batch)
+    (let ((w1 (egfx-game-draw-text batch "W1: STARLIGHT 100% ×2!" 160 20
+                                   :scale 1.5 :r 1.0 :g 0.9 :b 0.4
+                                   :align 'center :shadow t)))
+      (should (> w1 0.0))
+      (should (> (egfx-game-batch-count batch) 40)))
+    ;; Lowercase folds to uppercase and emits identical quad count to uppercase.
+    (egfx-game-batch-begin batch)
+    (egfx-game-draw-text batch "victory!" 10 10 :scale 1.0)
+    (let ((n-lower (egfx-game-batch-count batch)))
+      (egfx-game-batch-begin batch)
+      (egfx-game-draw-text batch "VICTORY!" 10 10 :scale 1.0)
+      (should (> n-lower 0))
+      (should (= n-lower (egfx-game-batch-count batch))))))
+
+(ert-deftest egfx-game-test-fixed-particle-pool-reuse ()
+  (let* ((pool (egfx-game-particles-make :capacity 16))
+         (vec0 (egfx-game-particles-data pool))
+         (batch (egfx-game-batch-make)))
+    ;; Over-emitting never exceeds capacity and reuses the single pre-allocated vector.
+    (dotimes (_ 6)
+      (egfx-game-particles-burst pool 50 50 :count 10 :life 0.4))
+    (should (eq vec0 (egfx-game-particles-data pool)))
+    (should (= (egfx-game-particles-count pool) 16))
+    (should (= (egfx-game-particles-update pool 0.05) 16))
+    (egfx-game-batch-begin batch)
+    (egfx-game-draw-particles batch pool)
+    (should (= (egfx-game-batch-count batch) 16))
+    ;; Expiring clears live count while keeping the same backing vector.
+    (should (= (egfx-game-particles-update pool 1.0) 0))
+    (should (eq vec0 (egfx-game-particles-data pool)))))
+
+(ert-deftest egfx-game-test-scaffold-arcade-registration-and-makefile ()
+  (let* ((tmp-dir (make-temp-file "egfx-game-scaf-" t))
+         (proj (egfx-new-game "nebula-dash" tmp-dir)))
+    (unwind-protect
+        (let ((src (with-temp-buffer
+                     (insert-file-contents (expand-file-name "nebula-dash.el" proj))
+                     (buffer-string)))
+              (mk (with-temp-buffer
+                    (insert-file-contents (expand-file-name "Makefile" proj))
+                    (buffer-string)))
+              (rd (with-temp-buffer
+                    (insert-file-contents (expand-file-name "README.md" proj))
+                    (buffer-string))))
+          (should (string-match-p "(with-eval-after-load 'egfx-arcade" src))
+          (should (string-match-p "egfx-arcade-register-game" src))
+          (should (string-match-p "^test:" mk))
+          (should (string-match-p "^check:" mk))
+          (should (string-match-p "nebula-dash-play" rd))
+          (should (string-match-p "make test" rd))
+          ;; Generated project compiles cleanly with warnings-as-errors.
+          (let ((byte-compile-error-on-warn t))
+            (should (byte-compile-file (expand-file-name "nebula-dash.el" proj)))))
+      (ignore-errors (delete-directory tmp-dir t)))))
+
+(ert-deftest egfx-game-test-starlight-snow-world-and-banners ()
+  (let ((egfx-default-backend 'mock)
+        (egfx-audio--backend 'mock)
+        (egfx-game-language 'en)
+        (app nil))
+    (unwind-protect
+        (progn
+          (egfx-audio-start 48000)
+          (setq app (egfx-game-starlight-play nil))
+          (should (string-match-p "Sunny Meadow" (egfx-game-app-title app)))
+          ;; Load World 3 and verify `snow' theme + bilingual English title + all phase banners.
+          (egfx-game-starlight--load-world app 3 t)
+          (let ((st (egfx-game-app-user-data app)))
+            (should (eq (egfx-game-starlight--state-sky-theme st) 'snow))
+            (should (string-match-p "Starlight Snowpeak" (egfx-game-app-title app)))
+            (should (integerp (egfx-game-starlight--state-bgm-lead st)))
+            ;; Step past BGM note interval and verify procedural note fires.
+            (dotimes (_ 16)
+              (egfx-game-step-once app (/ 1.0 60.0)))
+            (should (> (egfx-game-batch-count (egfx-game-app-batch app)) 80))
+            (should (> (plist-get (egfx-audio-status) :voices) 0))
+            ;; Verify level-clear, victory, and gameover pixel-text banners render cleanly.
+            (dolist (ph '(level-clear victory gameover))
+              (setf (egfx-game-starlight--state-phase st) ph
+                    (egfx-game-starlight--state-phase-timer st) 1.5)
+              (egfx-game-step-once app (/ 1.0 60.0))
+              (should (> (egfx-game-batch-count (egfx-game-app-batch app)) 100))))
+          ;; Killing buffer stops voices and unloads clips via :on-exit.
+          (kill-buffer (egfx-game-app-buffer app))
+          (setq app nil)
+          (should (= (plist-get (egfx-audio-status) :voices) 0))
+          (should (= (plist-get (egfx-audio-status) :clips) 0)))
+      (when (and app (buffer-live-p (egfx-game-app-buffer app)))
+        (kill-buffer (egfx-game-app-buffer app)))
+      (ignore-errors (egfx-audio-stop)))))
+
 (provide 'egfx-game-tests)
 ;;; egfx-game-tests.el ends here
