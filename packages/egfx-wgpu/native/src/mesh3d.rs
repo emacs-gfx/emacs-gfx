@@ -190,6 +190,19 @@ pub fn build_default_3d_scene() -> (Vec<MeshVertex>, Vec<u32>) {
     (v, idx)
 }
 
+/// Compute reusable GPU buffer capacity with geometric growth, aligned to
+/// `wgpu::COPY_BUFFER_ALIGNMENT` (4 bytes). Returns `current` unchanged when
+/// `needed <= current`, avoiding per-frame GPU buffer reallocations.
+pub fn next_buffer_capacity(current: u64, needed: u64) -> u64 {
+    let align = wgpu::COPY_BUFFER_ALIGNMENT;
+    let aligned = needed.max(align).div_ceil(align) * align;
+    if aligned <= current {
+        current
+    } else {
+        aligned.max(current.saturating_mul(2))
+    }
+}
+
 pub struct Mesh3dRenderer {
     pub screen_pipeline: wgpu::RenderPipeline,
     pub grab_pipeline: wgpu::RenderPipeline,
@@ -197,6 +210,8 @@ pub struct Mesh3dRenderer {
     pub bind_group: wgpu::BindGroup,
     pub vbuf: wgpu::Buffer,
     pub ibuf: wgpu::Buffer,
+    pub vbuf_cap: u64,
+    pub ibuf_cap: u64,
     pub index_count: u32,
     pub depth_w: u32,
     pub depth_h: u32,
@@ -290,26 +305,34 @@ impl Mesh3dRenderer {
         });
 
         let (verts, indices) = build_default_3d_scene();
+        let vbuf_cap = next_buffer_capacity(0, (verts.len() * std::mem::size_of::<MeshVertex>()) as u64);
         let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mesh3d vbuf"),
-            size: (verts.len() * std::mem::size_of::<MeshVertex>()) as u64,
+            size: vbuf_cap,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: true,
         });
-        vbuf.slice(..)
-            .get_mapped_range_mut()
-            .copy_from_slice(bytemuck::cast_slice(&verts));
+        {
+            let bytes = bytemuck::cast_slice(&verts);
+            vbuf.slice(..bytes.len() as u64)
+                .get_mapped_range_mut()
+                .copy_from_slice(bytes);
+        }
         vbuf.unmap();
 
+        let ibuf_cap = next_buffer_capacity(0, (indices.len() * std::mem::size_of::<u32>()) as u64);
         let ibuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mesh3d ibuf"),
-            size: (indices.len() * std::mem::size_of::<u32>()) as u64,
+            size: ibuf_cap,
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: true,
         });
-        ibuf.slice(..)
-            .get_mapped_range_mut()
-            .copy_from_slice(bytemuck::cast_slice(&indices));
+        {
+            let bytes = bytemuck::cast_slice(&indices);
+            ibuf.slice(..bytes.len() as u64)
+                .get_mapped_range_mut()
+                .copy_from_slice(bytes);
+        }
         ibuf.unmap();
 
         Self {
@@ -319,6 +342,8 @@ impl Mesh3dRenderer {
             bind_group,
             vbuf,
             ibuf,
+            vbuf_cap,
+            ibuf_cap,
             index_count: indices.len() as u32,
             depth_w: 0,
             depth_h: 0,
@@ -327,32 +352,45 @@ impl Mesh3dRenderer {
         }
     }
 
-    pub fn set_mesh(&mut self, device: &wgpu::Device, verts: &[MeshVertex], indices: &[u32]) {
+    /// Update vertex and index buffers in place via `queue.write_buffer`,
+    /// reallocating GPU buffers only when byte capacity needs to grow.
+    pub fn set_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        verts: &[MeshVertex],
+        indices: &[u32],
+    ) {
         if verts.is_empty() || indices.is_empty() {
             return;
         }
-        let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mesh3d custom vbuf"),
-            size: (verts.len() * std::mem::size_of::<MeshVertex>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: true,
-        });
-        vbuf.slice(..)
-            .get_mapped_range_mut()
-            .copy_from_slice(bytemuck::cast_slice(verts));
-        vbuf.unmap();
-        let ibuf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("mesh3d custom ibuf"),
-            size: (indices.len() * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: true,
-        });
-        ibuf.slice(..)
-            .get_mapped_range_mut()
-            .copy_from_slice(bytemuck::cast_slice(indices));
-        ibuf.unmap();
-        self.vbuf = vbuf;
-        self.ibuf = ibuf;
+        let vbytes = bytemuck::cast_slice(verts);
+        let vlen = vbytes.len() as u64;
+        if vlen > self.vbuf_cap {
+            let new_cap = next_buffer_capacity(self.vbuf_cap, vlen);
+            self.vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mesh3d vbuf"),
+                size: new_cap,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.vbuf_cap = new_cap;
+        }
+        queue.write_buffer(&self.vbuf, 0, vbytes);
+
+        let ibytes = bytemuck::cast_slice(indices);
+        let ilen = ibytes.len() as u64;
+        if ilen > self.ibuf_cap {
+            let new_cap = next_buffer_capacity(self.ibuf_cap, ilen);
+            self.ibuf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mesh3d ibuf"),
+                size: new_cap,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.ibuf_cap = new_cap;
+        }
+        queue.write_buffer(&self.ibuf, 0, ibytes);
         self.index_count = indices.len() as u32;
     }
 
@@ -452,5 +490,73 @@ impl Mesh3dRenderer {
         rp.set_vertex_buffer(0, self.vbuf.slice(..));
         rp.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
         rp.draw_indexed(0..self.index_count, 0, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn mesh_vertex_and_uniform_layouts() {
+        assert_eq!(size_of::<MeshVertex>(), 36);
+        assert_eq!(offset_of!(MeshVertex, pos), 0);
+        assert_eq!(offset_of!(MeshVertex, normal), 12);
+        assert_eq!(offset_of!(MeshVertex, color), 24);
+
+        assert_eq!(size_of::<MeshUniforms>(), 160);
+        assert_eq!(size_of::<MeshUniforms>() % 16, 0);
+        assert_eq!(offset_of!(MeshUniforms, view_proj), 0);
+        assert_eq!(offset_of!(MeshUniforms, model), 64);
+        assert_eq!(offset_of!(MeshUniforms, light_dir), 128);
+        assert_eq!(offset_of!(MeshUniforms, cam_pos), 144);
+    }
+
+    #[test]
+    fn mesh3d_wgsl_parses_and_validates() {
+        let module = wgpu::naga::front::wgsl::parse_str(MESH3D_WGSL)
+            .expect("MESH3D_WGSL should parse cleanly");
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .expect("MESH3D_WGSL should pass naga validation");
+        let names: Vec<&str> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"vs_main"));
+        assert!(names.contains(&"fs_main"));
+    }
+
+    #[test]
+    fn next_buffer_capacity_reuses_and_grows_geometrically() {
+        assert_eq!(next_buffer_capacity(0, 100), 100);
+        assert_eq!(next_buffer_capacity(0, 5), 8);
+        assert_eq!(next_buffer_capacity(256, 128), 256);
+        assert_eq!(next_buffer_capacity(256, 256), 256);
+        assert_eq!(next_buffer_capacity(256, 260), 512);
+        assert_eq!(next_buffer_capacity(256, 2048), 2048);
+    }
+
+    #[test]
+    fn mat4_and_default_scene_invariants() {
+        let id = mat4_trs([0.0, 0.0, 0.0], 0.0, 0.0, [1.0, 1.0, 1.0]);
+        let t = mat4_trs([2.0, -3.0, 4.0], 0.0, 0.0, [1.0, 1.0, 1.0]);
+        let prod = mat4_mul(id, t);
+        assert_eq!(prod, t);
+        assert_eq!(prod[3], [2.0, -3.0, 4.0, 1.0]);
+
+        let p = mat4_perspective(45.0f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
+        assert!(p[0][0] > 0.0 && p[1][1] > 0.0);
+        assert_eq!(p[2][3], -1.0);
+
+        let v = mat4_look_at([0.0, 0.0, 5.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        assert!((v[3][2] + 5.0).abs() < 1e-5);
+
+        let (verts, idx) = build_default_3d_scene();
+        assert_eq!(verts.len(), 7 * 24);
+        assert_eq!(idx.len(), 7 * 36);
+        assert!(idx.iter().all(|&i| (i as usize) < verts.len()));
     }
 }

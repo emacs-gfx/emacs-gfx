@@ -42,6 +42,85 @@ impl RenderMode {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct OrbitCamera {
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+}
+
+impl OrbitCamera {
+    const DEFAULT_YAW: f32 = 0.35;
+    const DEFAULT_PITCH: f32 = 0.08;
+    const DEFAULT_ZOOM: f32 = 1.0;
+
+    fn default_view() -> Self {
+        Self {
+            yaw: Self::DEFAULT_YAW,
+            pitch: Self::DEFAULT_PITCH,
+            zoom: Self::DEFAULT_ZOOM,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default_view();
+    }
+
+    fn orbit_drag(&mut self, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        self.yaw += dx * 0.008;
+        self.pitch = (self.pitch + dy * 0.006).clamp(-0.6, 1.1);
+    }
+
+    fn zoom_wheel(&mut self, dy: f32) {
+        if !dy.is_finite() {
+            return;
+        }
+        let delta = dy.clamp(-10.0, 10.0);
+        self.zoom = (self.zoom * (delta * 0.04).exp()).clamp(0.4, 3.0);
+    }
+
+    fn zoom_pinch(&mut self, dy: f32) {
+        if !dy.is_finite() {
+            return;
+        }
+        let factor = 1.0 + dy.clamp(-0.5, 0.5);
+        self.zoom = (self.zoom * factor).clamp(0.4, 3.0);
+    }
+}
+
+fn clamp_speed(sp: f64) -> f32 {
+    if sp.is_finite() {
+        sp.clamp(0.0, 8.0) as f32
+    } else {
+        1.0
+    }
+}
+
+fn clamp_postfx_strength(v: f64) -> f32 {
+    if v.is_finite() {
+        (v as f32).clamp(0.0, 1.0)
+    } else {
+        0.65
+    }
+}
+
+fn advance_sim_time(elapsed: &mut f64, dt: f32, speed: f32, paused: bool) {
+    if !paused {
+        *elapsed += (dt as f64) * (speed as f64);
+    }
+}
+
+fn should_redraw_for_mode(mode: RenderMode, paused: bool, needs_once: bool) -> bool {
+    if mode == RenderMode::Sprite2d {
+        needs_once
+    } else {
+        !paused || needs_once
+    }
+}
+
 struct WgpuState {
     surf: *mut EgfxSurface,
     host: *const EgfxHostApi,
@@ -76,9 +155,7 @@ struct WgpuState {
     needs_once: bool,
 
     // Orbit camera + pointer state
-    cam_yaw: f32,
-    cam_pitch: f32,
-    cam_zoom: f32,
+    cam: OrbitCamera,
     dragging: bool,
     last_mx: f64,
     last_my: f64,
@@ -217,7 +294,7 @@ impl WgpuState {
                 if self.dragging { self.mouse_down_xy[0] } else { -1.0 },
                 if self.dragging { self.mouse_down_xy[1] } else { -1.0 },
             ],
-            camera: [self.cam_yaw, self.cam_pitch, self.cam_zoom, self.frames as f32],
+            camera: [self.cam.yaw, self.cam.pitch, self.cam.zoom, self.frames as f32],
             params: self.params,
         }
     }
@@ -244,9 +321,9 @@ impl WgpuState {
                     target_view,
                     w,
                     h,
-                    self.cam_yaw,
-                    self.cam_pitch,
-                    self.cam_zoom,
+                    self.cam.yaw,
+                    self.cam.pitch,
+                    self.cam.zoom,
                     self.elapsed as f32,
                     use_grab_pipeline,
                 );
@@ -369,19 +446,7 @@ unsafe extern "C" fn wgpu_create(
         })
         .unwrap_or(caps.alpha_modes[0]);
 
-    /* Prefer non-blocking present modes so Emacs's main thread never stalls
-       inside nextDrawable/present when paced externally at 60 Hz. */
-    let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-        wgpu::PresentMode::Mailbox
-    } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
-        wgpu::PresentMode::Immediate
-    } else if caps.present_modes.contains(&wgpu::PresentMode::AutoNoVsync) {
-        wgpu::PresentMode::AutoNoVsync
-    } else if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
-        wgpu::PresentMode::Fifo
-    } else {
-        wgpu::PresentMode::AutoVsync
-    };
+    let present_mode = select_present_mode(&caps.present_modes);
 
     let config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -481,9 +546,7 @@ unsafe extern "C" fn wgpu_create(
             fps_win_frames: 0,
             measured_fps: 0.0,
             needs_once: true,
-            cam_yaw: 0.35,
-            cam_pitch: 0.08,
-            cam_zoom: 1.0,
+            cam: OrbitCamera::default_view(),
             dragging: false,
             last_mx: 0.0,
             last_my: 0.0,
@@ -512,13 +575,7 @@ unsafe extern "C" fn wgpu_needs_redraw(user: *mut c_void) -> bool {
     }
     let ctx = &*(user as *const WgpuSurfaceCtx);
     match ctx.inner.lock() {
-        Ok(st) => {
-            if st.mode == RenderMode::Sprite2d {
-                st.needs_once
-            } else {
-                !st.paused || st.needs_once
-            }
-        }
+        Ok(st) => should_redraw_for_mode(st.mode, st.paused, st.needs_once),
         Err(_) => false,
     }
 }
@@ -544,9 +601,9 @@ unsafe extern "C" fn wgpu_render(
 
     let dt = ((now - st.last_time).clamp(0.0, 0.1)) as f32;
     st.last_time = now;
-    if !st.paused {
-        st.elapsed += (dt as f64) * (st.speed as f64);
-    }
+    let speed = st.speed;
+    let paused = st.paused;
+    advance_sim_time(&mut st.elapsed, dt, speed, paused);
     st.needs_once = false;
 
     st.ensure_configured(phys_w as u32, phys_h as u32);
@@ -740,22 +797,19 @@ unsafe extern "C" fn wgpu_on_input(user: *mut c_void, ev: *const EgfxInputEvent)
                 let dy = (ev.y - st.last_my) as f32;
                 st.last_mx = ev.x;
                 st.last_my = ev.y;
-                st.cam_yaw += dx * 0.008;
-                st.cam_pitch = (st.cam_pitch + dy * 0.006).clamp(-0.6, 1.1);
+                st.cam.orbit_drag(dx, dy);
                 dirty = true;
             }
         }
         EGFX_EV_WHEEL => {
             if st.mode != RenderMode::Sprite2d {
-                let delta = (ev.dy as f32).clamp(-10.0, 10.0);
-                st.cam_zoom = (st.cam_zoom * (delta * 0.04).exp()).clamp(0.4, 3.0);
+                st.cam.zoom_wheel(ev.dy as f32);
                 dirty = true;
             }
         }
         EGFX_EV_PINCH => {
             if st.mode != RenderMode::Sprite2d {
-                let factor = 1.0 + (ev.dy as f32).clamp(-0.5, 0.5);
-                st.cam_zoom = (st.cam_zoom * factor).clamp(0.4, 3.0);
+                st.cam.zoom_pinch(ev.dy as f32);
                 dirty = true;
             }
         }
@@ -985,7 +1039,7 @@ unsafe extern "C" fn wgpu_call(
                 }
                 let indices: Vec<u32> = idx_f.iter().map(|&x| x.max(0.0) as u32).collect();
                 let gpu = Arc::clone(&st.gpu);
-                st.mesh3d.set_mesh(&gpu.device, &verts, &indices);
+                st.mesh3d.set_mesh(&gpu.device, &gpu.queue, &verts, &indices);
                 st.mode = RenderMode::Mesh3d;
                 st.preset_name = "mesh3d".to_string();
                 st.needs_once = true;
@@ -1007,7 +1061,7 @@ unsafe extern "C" fn wgpu_call(
                 };
                 st.postfx_mode = pm;
                 if let Some(str_val) = arg_as_f64(args, nargs, 1) {
-                    st.postfx_strength = (str_val as f32).clamp(0.0, 1.0);
+                    st.postfx_strength = clamp_postfx_strength(str_val);
                 }
                 st.needs_once = true;
                 redraw_target = Some((st.host, st.surf));
@@ -1030,7 +1084,7 @@ unsafe extern "C" fn wgpu_call(
                 true
             }
             "set-speed" => {
-                let sp = arg_as_f64(args, nargs, 0).unwrap_or(1.0).clamp(0.0, 8.0) as f32;
+                let sp = clamp_speed(arg_as_f64(args, nargs, 0).unwrap_or(1.0));
                 st.speed = sp;
                 (*out).kind = EGFX_VAL_DOUBLE;
                 (*out).as_val = EgfxValUnion { d: sp as f64 };
@@ -1049,9 +1103,7 @@ unsafe extern "C" fn wgpu_call(
                 true
             }
             "reset-camera" => {
-                st.cam_yaw = 0.35;
-                st.cam_pitch = 0.08;
-                st.cam_zoom = 1.0;
+                st.cam.reset();
                 st.needs_once = true;
                 redraw_target = Some((st.host, st.surf));
                 (*out).kind = EGFX_VAL_BOOL;
@@ -1152,5 +1204,87 @@ pub unsafe extern "C" fn egfx_wgpu_register_egfx(host: *const EgfxHostApi) -> bo
         reg(&WGPU_VTABLE)
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orbit_camera_drag_zoom_clamp_and_reset() {
+        let mut cam = OrbitCamera::default_view();
+        assert_eq!(cam.yaw, 0.35);
+        assert_eq!(cam.pitch, 0.08);
+        assert_eq!(cam.zoom, 1.0);
+
+        cam.orbit_drag(100.0, 50.0);
+        assert!((cam.yaw - 1.15).abs() < 1e-5);
+        assert!((cam.pitch - 0.38).abs() < 1e-5);
+
+        // Pitch clamps strictly to [-0.6, 1.1]
+        cam.orbit_drag(0.0, 10_000.0);
+        assert_eq!(cam.pitch, 1.1);
+        cam.orbit_drag(0.0, -10_000.0);
+        assert_eq!(cam.pitch, -0.6);
+
+        // NaN inputs are ignored without corrupting state
+        let saved = cam;
+        cam.orbit_drag(f32::NAN, 10.0);
+        cam.zoom_wheel(f32::INFINITY);
+        cam.zoom_pinch(f32::NAN);
+        assert_eq!(cam, saved);
+
+        // Wheel & pinch zoom clamp strictly to [0.4, 3.0]
+        for _ in 0..20 {
+            cam.zoom_wheel(10.0);
+        }
+        assert_eq!(cam.zoom, 3.0);
+        for _ in 0..20 {
+            cam.zoom_wheel(-10.0);
+        }
+        assert_eq!(cam.zoom, 0.4);
+
+        cam.zoom_pinch(0.5);
+        assert!((cam.zoom - 0.6).abs() < 1e-5);
+        for _ in 0..10 {
+            cam.zoom_pinch(5.0);
+        }
+        assert_eq!(cam.zoom, 3.0);
+
+        cam.reset();
+        assert_eq!(cam, OrbitCamera::default_view());
+    }
+
+    #[test]
+    fn parameter_clamping_and_pause_transitions() {
+        assert_eq!(clamp_speed(-5.0), 0.0);
+        assert_eq!(clamp_speed(2.5), 2.5);
+        assert_eq!(clamp_speed(99.0), 8.0);
+        assert_eq!(clamp_speed(f64::NAN), 1.0);
+
+        assert_eq!(clamp_postfx_strength(-1.0), 0.0);
+        assert_eq!(clamp_postfx_strength(0.5), 0.5);
+        assert_eq!(clamp_postfx_strength(3.0), 1.0);
+        assert_eq!(clamp_postfx_strength(f64::INFINITY), 0.65);
+
+        let mut elapsed = 1.0;
+        advance_sim_time(&mut elapsed, 0.5, 2.0, false);
+        assert!((elapsed - 2.0).abs() < 1e-6);
+        // Paused freezes simulation time
+        advance_sim_time(&mut elapsed, 0.5, 2.0, true);
+        assert!((elapsed - 2.0).abs() < 1e-6);
+        // Unpausing resumes advancing time cleanly
+        advance_sim_time(&mut elapsed, 0.25, 1.0, false);
+        assert!((elapsed - 2.25).abs() < 1e-6);
+
+        // Redraw gating across render modes and pause states
+        assert!(should_redraw_for_mode(RenderMode::Shader, false, false));
+        assert!(!should_redraw_for_mode(RenderMode::Shader, true, false));
+        assert!(should_redraw_for_mode(RenderMode::Shader, true, true));
+        assert!(should_redraw_for_mode(RenderMode::Mesh3d, false, false));
+        assert!(!should_redraw_for_mode(RenderMode::Mesh3d, true, false));
+        assert!(!should_redraw_for_mode(RenderMode::Sprite2d, false, false));
+        assert!(should_redraw_for_mode(RenderMode::Sprite2d, false, true));
     }
 }

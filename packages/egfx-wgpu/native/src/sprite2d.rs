@@ -37,6 +37,69 @@ pub struct PostFxUniform {
     pub _pad: [f32; 3],
 }
 
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct DecodedSpriteFrame {
+    pub clear_color: [f32; 3],
+    pub cam_x: f32,
+    pub cam_y: f32,
+    pub cam_zoom: f32,
+    pub virtual_w: f32,
+    pub virtual_h: f32,
+}
+
+/// Pure headless decoder for the flat float array submitted from Elisp:
+/// Header (8 floats): `[clear_r, clear_g, clear_b, cam_x, cam_y, cam_zoom, virtual_w, virtual_h]`
+/// Each sprite (14 floats): `[tex_id, x, y, w, h, u0, v0, u1, v1, r, g, b, a, rot_rad]`
+pub fn decode_sprite_frame<F>(
+    data: &[f32],
+    has_texture: F,
+    instances: &mut Vec<SpriteInstance>,
+    runs: &mut Vec<SpriteBatchRun>,
+) -> Result<(DecodedSpriteFrame, usize), String>
+where
+    F: Fn(u32) -> bool,
+{
+    if data.len() < 8 {
+        return Err("sprite-frame requires at least 8 header floats".to_string());
+    }
+    let header = DecodedSpriteFrame {
+        clear_color: [data[0], data[1], data[2]],
+        cam_x: data[3],
+        cam_y: data[4],
+        cam_zoom: if data[5] > 0.01 { data[5] } else { 1.0 },
+        virtual_w: if data[6] > 1.0 { data[6] } else { 320.0 },
+        virtual_h: if data[7] > 1.0 { data[7] } else { 180.0 },
+    };
+
+    instances.clear();
+    runs.clear();
+    let body = &data[8..];
+    let count = (body.len() / 14).min(MAX_SPRITES);
+    for i in 0..count {
+        let s = &body[i * 14..(i + 1) * 14];
+        let tex_id = s[0].max(0.0) as u32;
+        let eff_tex = if has_texture(tex_id) { tex_id } else { 0 };
+        instances.push(SpriteInstance {
+            pos_size: [s[1], s[2], s[3], s[4]],
+            uv_rect: [s[5], s[6], s[7], s[8]],
+            color: [s[9], s[10], s[11], s[12]],
+            xform: [s[13], 0.0, 0.0, 0.0],
+        });
+        if let Some(last) = runs.last_mut() {
+            if last.tex_id == eff_tex {
+                last.count += 1;
+                continue;
+            }
+        }
+        runs.push(SpriteBatchRun {
+            tex_id: eff_tex,
+            start: i as u32,
+            count: 1,
+        });
+    }
+    Ok((header, count))
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PostFxMode {
     None,
@@ -531,46 +594,19 @@ impl Sprite2dRenderer {
     /// Header (8 floats): [clear_r, clear_g, clear_b, cam_x, cam_y, cam_zoom, virtual_w, virtual_h]
     /// Each sprite (14 floats): [tex_id, x, y, w, h, u0, v0, u1, v1, r, g, b, a, rot_rad]
     pub fn submit_frame(&mut self, data: &[f32]) -> Result<usize, String> {
-        if data.len() < 8 {
-            return Err("sprite-frame requires at least 8 header floats".to_string());
-        }
-        self.clear_color = [data[0], data[1], data[2]];
-        self.cam_x = data[3];
-        self.cam_y = data[4];
-        self.cam_zoom = if data[5] > 0.01 { data[5] } else { 1.0 };
-        self.virtual_w = if data[6] > 1.0 { data[6] } else { 320.0 };
-        self.virtual_h = if data[7] > 1.0 { data[7] } else { 180.0 };
-
-        self.instances.clear();
-        self.runs.clear();
-        let body = &data[8..];
-        let count = (body.len() / 14).min(MAX_SPRITES);
-        for i in 0..count {
-            let s = &body[i * 14..(i + 1) * 14];
-            let tex_id = s[0].max(0.0) as u32;
-            let eff_tex = if self.textures.contains_key(&tex_id) {
-                tex_id
-            } else {
-                0
-            };
-            self.instances.push(SpriteInstance {
-                pos_size: [s[1], s[2], s[3], s[4]],
-                uv_rect: [s[5], s[6], s[7], s[8]],
-                color: [s[9], s[10], s[11], s[12]],
-                xform: [s[13], 0.0, 0.0, 0.0],
-            });
-            if let Some(last) = self.runs.last_mut() {
-                if last.tex_id == eff_tex {
-                    last.count += 1;
-                    continue;
-                }
-            }
-            self.runs.push(SpriteBatchRun {
-                tex_id: eff_tex,
-                start: i as u32,
-                count: 1,
-            });
-        }
+        let textures = &self.textures;
+        let (header, count) = decode_sprite_frame(
+            data,
+            |id| textures.contains_key(&id),
+            &mut self.instances,
+            &mut self.runs,
+        )?;
+        self.clear_color = header.clear_color;
+        self.cam_x = header.cam_x;
+        self.cam_y = header.cam_y;
+        self.cam_zoom = header.cam_zoom;
+        self.virtual_w = header.virtual_w;
+        self.virtual_h = header.virtual_h;
         Ok(count)
     }
 
@@ -913,5 +949,151 @@ impl PostFxPass {
         rp.set_pipeline(pipe);
         rp.set_bind_group(0, bg, &[]);
         rp.draw(0..3, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn sprite_and_postfx_uniform_layouts() {
+        assert_eq!(size_of::<SpriteInstance>(), 64);
+        assert_eq!(offset_of!(SpriteInstance, pos_size), 0);
+        assert_eq!(offset_of!(SpriteInstance, uv_rect), 16);
+        assert_eq!(offset_of!(SpriteInstance, color), 32);
+        assert_eq!(offset_of!(SpriteInstance, xform), 48);
+
+        assert_eq!(size_of::<SpriteCameraUniform>(), 32);
+        assert_eq!(size_of::<SpriteCameraUniform>() % 16, 0);
+        assert_eq!(offset_of!(SpriteCameraUniform, screen_size), 0);
+        assert_eq!(offset_of!(SpriteCameraUniform, virtual_size), 8);
+        assert_eq!(offset_of!(SpriteCameraUniform, cam_pos), 16);
+        assert_eq!(offset_of!(SpriteCameraUniform, cam_zoom), 24);
+
+        assert_eq!(size_of::<PostFxUniform>(), 32);
+        assert_eq!(size_of::<PostFxUniform>() % 16, 0);
+        assert_eq!(offset_of!(PostFxUniform, resolution), 0);
+        assert_eq!(offset_of!(PostFxUniform, time), 8);
+        assert_eq!(offset_of!(PostFxUniform, mode), 12);
+        assert_eq!(offset_of!(PostFxUniform, strength), 16);
+    }
+
+    #[test]
+    fn sprite2d_and_postfx_wgsl_validate_with_naga() {
+        for (label, src) in [("SPRITE2D_WGSL", SPRITE2D_WGSL), ("POSTFX_WGSL", POSTFX_WGSL)] {
+            let module = wgpu::naga::front::wgsl::parse_str(src)
+                .unwrap_or_else(|e| panic!("{label} parse failed: {}", e.emit_to_string(src)));
+            let mut validator = wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{label} validation failed: {e}"));
+            let names: Vec<&str> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
+            assert!(names.contains(&"vs_main"));
+            assert!(names.contains(&"fs_main"));
+        }
+    }
+
+    #[test]
+    fn postfx_mode_parsing_and_codes() {
+        assert_eq!(PostFxMode::from_str("none"), Some(PostFxMode::None));
+        assert_eq!(PostFxMode::from_str(" OFF "), Some(PostFxMode::None));
+        assert_eq!(PostFxMode::from_str("CRT"), Some(PostFxMode::Crt));
+        assert_eq!(PostFxMode::from_str("bloom"), Some(PostFxMode::Bloom));
+        assert_eq!(PostFxMode::from_str("vignette"), Some(PostFxMode::Vignette));
+        assert_eq!(PostFxMode::from_str("blur"), None);
+        assert_eq!(PostFxMode::None.as_f32(), 0.0);
+        assert_eq!(PostFxMode::Crt.as_f32(), 1.0);
+        assert_eq!(PostFxMode::Bloom.as_f32(), 2.0);
+        assert_eq!(PostFxMode::Vignette.as_f32(), 3.0);
+        assert_eq!(PostFxMode::Crt.as_str(), "crt");
+    }
+
+    #[test]
+    fn decode_sprite_frame_empty_partial_and_clamping() {
+        let mut instances = Vec::new();
+        let mut runs = Vec::new();
+        assert!(decode_sprite_frame(&[], |_| false, &mut instances, &mut runs).is_err());
+        assert!(decode_sprite_frame(&[0.0; 7], |_| false, &mut instances, &mut runs).is_err());
+
+        // Header-only with degenerate zoom/virtual sizes falls back to safe defaults.
+        let header_only = [0.1, 0.2, 0.3, 12.0, -4.0, 0.0, 0.5, -10.0];
+        let (hdr, cnt) =
+            decode_sprite_frame(&header_only, |_| false, &mut instances, &mut runs).unwrap();
+        assert_eq!(cnt, 0);
+        assert!(instances.is_empty());
+        assert!(runs.is_empty());
+        assert_eq!(hdr.clear_color, [0.1, 0.2, 0.3]);
+        assert_eq!(hdr.cam_x, 12.0);
+        assert_eq!(hdr.cam_y, -4.0);
+        assert_eq!(hdr.cam_zoom, 1.0);
+        assert_eq!(hdr.virtual_w, 320.0);
+        assert_eq!(hdr.virtual_h, 180.0);
+
+        // Partial trailing sprite (8 header + 14 sprite + 6 trailing floats) decodes 1 safely.
+        let mut partial = vec![0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 640.0, 360.0];
+        partial.extend_from_slice(&[
+            3.0, 10.0, 20.0, 32.0, 48.0, 0.25, 0.5, 0.75, 1.0, 0.9, 0.8, 0.7, 0.6, 1.57,
+        ]);
+        partial.extend_from_slice(&[99.0; 6]);
+        let (hdr, cnt) =
+            decode_sprite_frame(&partial, |id| id == 3, &mut instances, &mut runs).unwrap();
+        assert_eq!(cnt, 1);
+        assert_eq!(hdr.cam_zoom, 2.0);
+        assert_eq!(hdr.virtual_w, 640.0);
+        assert_eq!(hdr.virtual_h, 360.0);
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].pos_size, [10.0, 20.0, 32.0, 48.0]);
+        assert_eq!(instances[0].uv_rect, [0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(instances[0].color, [0.9, 0.8, 0.7, 0.6]);
+        assert_eq!(instances[0].xform, [1.57, 0.0, 0.0, 0.0]);
+        assert_eq!(runs.len(), 1);
+        assert_eq!((runs[0].tex_id, runs[0].start, runs[0].count), (3, 0, 1));
+    }
+
+    #[test]
+    fn decode_sprite_frame_multi_sprite_run_coalescing_and_fallback() {
+        let mut data = vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 320.0, 180.0];
+        // Sprite 0: tex 2 (valid)
+        data.extend_from_slice(&[2.0, 0.0, 0.0, 8.0, 8.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0]);
+        // Sprite 1: tex 2 (coalesces into run 0)
+        data.extend_from_slice(&[2.0, 8.0, 0.0, 8.0, 8.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.0, 1.0, 0.2]);
+        // Sprite 2: unknown tex 99 -> falls back to tex 0
+        data.extend_from_slice(&[99.0, 16.0, 0.0, 8.0, 8.0, 0.0, 0.0, 1.0, 1.0, 0.5, 0.5, 0.5, 1.0, 0.0]);
+        // Sprite 3: negative tex -5 -> clamps to 0, coalesces with sprite 2!
+        data.extend_from_slice(&[-5.0, 24.0, 0.0, 8.0, 8.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 0.0]);
+        // Sprite 4: tex 2 again -> starts a new run
+        data.extend_from_slice(&[2.0, 32.0, 0.0, 8.0, 8.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0]);
+
+        let mut instances = Vec::new();
+        let mut runs = Vec::new();
+        let (_, cnt) =
+            decode_sprite_frame(&data, |id| id == 2, &mut instances, &mut runs).unwrap();
+        assert_eq!(cnt, 5);
+        assert_eq!(instances.len(), 5);
+        assert_eq!(runs.len(), 3);
+        assert_eq!((runs[0].tex_id, runs[0].start, runs[0].count), (2, 0, 2));
+        assert_eq!((runs[1].tex_id, runs[1].start, runs[1].count), (0, 2, 2));
+        assert_eq!((runs[2].tex_id, runs[2].start, runs[2].count), (2, 4, 1));
+    }
+
+    #[test]
+    fn decode_sprite_frame_caps_at_max_sprites() {
+        let total = MAX_SPRITES + 8;
+        let mut data = vec![0.0f32; 8 + total * 14];
+        data[5] = 1.0;
+        data[6] = 320.0;
+        data[7] = 180.0;
+        let mut instances = Vec::new();
+        let mut runs = Vec::new();
+        let (_, cnt) = decode_sprite_frame(&data, |_| true, &mut instances, &mut runs).unwrap();
+        assert_eq!(cnt, MAX_SPRITES);
+        assert_eq!(instances.len(), MAX_SPRITES);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].count as usize, MAX_SPRITES);
     }
 }

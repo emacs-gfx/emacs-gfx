@@ -1,5 +1,5 @@
 //! Zero-copy `wgpu` Device singleton, raw-window-handle Surface adoption,
-//! hot-reloadable WGSL pipeline compiler, and GPU offscreen snapshot readback.
+//! swapchain present-mode selection, and hot-reloadable WGSL pipeline compiler.
 
 use crate::abi::EgfxRawWindowHandle;
 #[cfg(target_os = "windows")]
@@ -244,115 +244,73 @@ pub fn compile_wgsl_program(
     })
 }
 
-/// Render current shader offscreen into `Rgba8Unorm` and read back tightly packed RGBA8 bytes.
-pub fn grab_offscreen_rgba(
-    gpu: &GpuShared,
-    pipeline: &wgpu::RenderPipeline,
-    bind_group: &wgpu::BindGroup,
-    clear: wgpu::Color,
-    w: u32,
-    h: u32,
-    dst: &mut [u8],
-) -> bool {
-    if w == 0 || h == 0 || dst.len() < (w as usize) * (h as usize) * 4 {
-        return false;
+/// Prefer non-blocking swapchain presentation modes so Emacs's main thread
+/// never stalls inside `nextDrawable`/`present` when paced externally at 60 Hz.
+pub fn select_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    if modes.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else if modes.contains(&wgpu::PresentMode::Immediate) {
+        wgpu::PresentMode::Immediate
+    } else if modes.contains(&wgpu::PresentMode::AutoNoVsync) {
+        wgpu::PresentMode::AutoNoVsync
+    } else if modes.contains(&wgpu::PresentMode::Fifo) {
+        wgpu::PresentMode::Fifo
+    } else {
+        wgpu::PresentMode::AutoVsync
     }
-    let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("egfx-wgpu grab rt"),
-        size: wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+}
 
-    let unpadded_bpr = w * 4;
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let padded_bpr = ((unpadded_bpr + align - 1) / align) * align;
-    let buf_size = (padded_bpr as u64) * (h as u64);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, offset_of, size_of};
 
-    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("egfx-wgpu grab staging"),
-        size: buf_size,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+    #[test]
+    fn shader_uniforms_matches_wgsl_std140_layout() {
+        assert_eq!(size_of::<ShaderUniforms>(), 64);
+        assert_eq!(size_of::<ShaderUniforms>() % 16, 0);
+        assert!(align_of::<ShaderUniforms>() >= 4);
+        assert_eq!(offset_of!(ShaderUniforms, resolution), 0);
+        assert_eq!(offset_of!(ShaderUniforms, time), 8);
+        assert_eq!(offset_of!(ShaderUniforms, dt), 12);
+        assert_eq!(offset_of!(ShaderUniforms, mouse), 16);
+        assert_eq!(offset_of!(ShaderUniforms, camera), 32);
+        assert_eq!(offset_of!(ShaderUniforms, params), 48);
 
-    let mut enc = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("egfx-wgpu grab encoder"),
-        });
-    {
-        let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("egfx-wgpu grab pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(clear),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        rp.set_pipeline(pipeline);
-        rp.set_bind_group(0, bind_group, &[]);
-        rp.draw(0..3, 0..1);
+        let u = ShaderUniforms {
+            resolution: [1280.0, 720.0],
+            time: 3.5,
+            dt: 0.016,
+            mouse: [10.0, 20.0, -1.0, -1.0],
+            camera: [0.35, 0.08, 1.0, 42.0],
+            params: [0.1, 0.2, 0.3, 0.4],
+        };
+        let bytes = bytemuck::bytes_of(&u);
+        assert_eq!(bytes.len(), 64);
+        let roundtrip: &ShaderUniforms = bytemuck::from_bytes(bytes);
+        assert_eq!(roundtrip.resolution, [1280.0, 720.0]);
+        assert_eq!(roundtrip.params, [0.1, 0.2, 0.3, 0.4]);
     }
 
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &staging,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_bpr),
-                rows_per_image: Some(h),
-            },
-        },
-        wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-    );
-
-    gpu.queue.submit(Some(enc.finish()));
-
-    let slice = staging.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    gpu.device.poll(wgpu::Maintain::Wait);
-    if !matches!(rx.recv(), Ok(Ok(()))) {
-        return false;
+    #[test]
+    fn select_present_mode_prefers_non_blocking() {
+        use wgpu::PresentMode;
+        assert_eq!(
+            select_present_mode(&[PresentMode::Fifo, PresentMode::Immediate, PresentMode::Mailbox]),
+            PresentMode::Mailbox
+        );
+        assert_eq!(
+            select_present_mode(&[PresentMode::Fifo, PresentMode::Immediate]),
+            PresentMode::Immediate
+        );
+        assert_eq!(
+            select_present_mode(&[PresentMode::Fifo, PresentMode::AutoNoVsync]),
+            PresentMode::AutoNoVsync
+        );
+        assert_eq!(
+            select_present_mode(&[PresentMode::Fifo]),
+            PresentMode::Fifo
+        );
+        assert_eq!(select_present_mode(&[]), PresentMode::AutoVsync);
     }
-
-    let mapped = slice.get_mapped_range();
-    let row_bytes = unpadded_bpr as usize;
-    let pitch = padded_bpr as usize;
-    for y in 0..(h as usize) {
-        let src_off = y * pitch;
-        let dst_off = y * row_bytes;
-        dst[dst_off..dst_off + row_bytes].copy_from_slice(&mapped[src_off..src_off + row_bytes]);
-    }
-    drop(mapped);
-    staging.unmap();
-    true
 }

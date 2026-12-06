@@ -4,7 +4,7 @@
 
 use bevy_ecs::prelude::*;
 use egfx_wgpu_core::abi::*;
-use egfx_wgpu_core::gpu::{create_surface_from_egfx, get_shared_gpu, GpuShared};
+use egfx_wgpu_core::gpu::{create_surface_from_egfx, get_shared_gpu, select_present_mode, GpuShared};
 use egfx_wgpu_core::mesh3d::{mat4_look_at, mat4_mul, mat4_perspective, mat4_trs, Mesh3dRenderer, MeshUniforms, MeshVertex};
 use glam::{Mat3, Quat, Vec3};
 use std::ffi::{c_char, c_int, c_void, CStr};
@@ -230,8 +230,12 @@ impl BevyState {
             push_transformed_box(&mut self.verts_scratch, &mut self.idx_scratch, tr, vis);
         }
         if !self.verts_scratch.is_empty() && !self.idx_scratch.is_empty() {
-            self.mesh3d
-                .set_mesh(&self.gpu.device, &self.verts_scratch, &self.idx_scratch);
+            self.mesh3d.set_mesh(
+                &self.gpu.device,
+                &self.gpu.queue,
+                &self.verts_scratch,
+                &self.idx_scratch,
+            );
         }
     }
 
@@ -344,11 +348,7 @@ unsafe extern "C" fn bevy_create(
         .find(|m| *m == wgpu::CompositeAlphaMode::PreMultiplied)
         .or_else(|| caps.alpha_modes.iter().copied().find(|m| *m == wgpu::CompositeAlphaMode::Opaque))
         .unwrap_or(caps.alpha_modes[0]);
-    let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
-        wgpu::PresentMode::Fifo
-    } else {
-        wgpu::PresentMode::AutoVsync
-    };
+    let present_mode = select_present_mode(&caps.present_modes);
     let config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format: screen_format,
@@ -452,9 +452,9 @@ unsafe extern "C" fn bevy_render(
         }
         let s = &mut *st;
         s.schedule.run(&mut s.world);
+        st.sync_ecs_mesh();
     }
     st.needs_once = false;
-    st.sync_ecs_mesh();
 
     st.ensure_configured(phys_w as u32, phys_h as u32);
     let frame = match st.surface.get_current_texture() {

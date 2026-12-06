@@ -375,3 +375,80 @@ pub unsafe fn arg_as_bytes<'a>(
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abi_arg_extractors_and_err_truncation() {
+        let s = b"hello\0";
+        let f32s = [1.5f32, -2.5, 3.0];
+        let raw = [0xAAu8, 0xBB, 0xCC];
+        let args = [
+            EgfxVal {
+                kind: EGFX_VAL_STRING,
+                owned: false,
+                as_val: EgfxValUnion {
+                    s: EgfxStrSlice {
+                        ptr: s.as_ptr() as *const c_char,
+                        len: 5,
+                    },
+                },
+            },
+            EgfxVal {
+                kind: EGFX_VAL_INT,
+                owned: false,
+                as_val: EgfxValUnion { i: 42 },
+            },
+            EgfxVal {
+                kind: EGFX_VAL_DOUBLE,
+                owned: false,
+                as_val: EgfxValUnion { d: 2.5 },
+            },
+            EgfxVal {
+                kind: EGFX_VAL_BOOL,
+                owned: false,
+                as_val: EgfxValUnion { b: false },
+            },
+            EgfxVal {
+                kind: EGFX_VAL_FLOAT_ARRAY,
+                owned: false,
+                as_val: EgfxValUnion {
+                    f32s: EgfxF32Slice {
+                        ptr: f32s.as_ptr(),
+                        len: f32s.len(),
+                    },
+                },
+            },
+            EgfxVal {
+                kind: EGFX_VAL_BYTES,
+                owned: false,
+                as_val: EgfxValUnion {
+                    bytes: EgfxByteSlice {
+                        ptr: raw.as_ptr(),
+                        len: raw.len(),
+                    },
+                },
+            },
+        ];
+
+        unsafe {
+            assert_eq!(arg_as_str(args.as_ptr(), args.len(), 0), Some("hello"));
+            assert_eq!(arg_as_f64(args.as_ptr(), args.len(), 1), Some(42.0));
+            assert_eq!(arg_as_f64(args.as_ptr(), args.len(), 2), Some(2.5));
+            assert_eq!(arg_as_bool(args.as_ptr(), args.len(), 3), Some(false));
+            assert_eq!(arg_as_bool(args.as_ptr(), args.len(), 1), Some(true));
+            assert_eq!(arg_as_f32_slice(args.as_ptr(), args.len(), 4), Some(&f32s[..]));
+            assert_eq!(arg_as_bytes(args.as_ptr(), args.len(), 5), Some(&raw[..]));
+            assert_eq!(arg_as_str(args.as_ptr(), args.len(), 99), None);
+            assert_eq!(arg_as_f64(std::ptr::null(), 1, 0), None);
+
+            let mut buf = [0i8; 6];
+            write_err(buf.as_mut_ptr(), buf.len(), "overflow message");
+            let cstr = std::ffi::CStr::from_ptr(buf.as_ptr()).to_str().unwrap();
+            assert_eq!(cstr, "overf");
+            write_err(std::ptr::null_mut(), 16, "ignored");
+        }
+    }
+}

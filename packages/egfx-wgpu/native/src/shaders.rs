@@ -487,3 +487,59 @@ pub fn assemble_wgsl(user_src: &str) -> String {
         s
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_valid_wgsl(label: &str, src: &str) {
+        let module = wgpu::naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("WGSL parse failed for {label}: {}", e.emit_to_string(src)));
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {label}: {e}"));
+        let entries: Vec<&str> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
+        assert!(entries.contains(&"vs_main"), "{label} missing vs_main");
+        assert!(entries.contains(&"fs_main"), "{label} missing fs_main");
+    }
+
+    #[test]
+    fn preset_lookup_aliases_and_unknown() {
+        assert_eq!(preset_source("crystal"), Some(SHADER_CRYSTAL));
+        assert_eq!(preset_source("default"), Some(SHADER_CRYSTAL));
+        assert_eq!(preset_source(""), Some(SHADER_CRYSTAL));
+        assert_eq!(preset_source("nebula"), Some(SHADER_NEBULA));
+        assert_eq!(preset_source("aurora"), Some(SHADER_NEBULA));
+        assert_eq!(preset_source("terrain"), Some(SHADER_TERRAIN));
+        assert_eq!(preset_source("alpine"), Some(SHADER_TERRAIN));
+        assert_eq!(preset_source("nonexistent"), None);
+    }
+
+    #[test]
+    fn assemble_wgsl_prepends_prelude_only_when_vertex_absent() {
+        let frag_only = "@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+        let assembled = assemble_wgsl(frag_only);
+        assert!(assembled.starts_with(WGSL_PRELUDE));
+        assert_valid_wgsl("frag_only", &assembled);
+
+        let full_custom = "@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }\n@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+        assert_eq!(assemble_wgsl(full_custom), full_custom);
+        assert_valid_wgsl("full_custom", &assemble_wgsl(full_custom));
+    }
+
+    #[test]
+    fn all_builtin_shader_presets_validate_with_naga() {
+        for (name, src) in [
+            ("crystal", SHADER_CRYSTAL),
+            ("nebula", SHADER_NEBULA),
+            ("terrain", SHADER_TERRAIN),
+        ] {
+            let full = assemble_wgsl(src);
+            assert_valid_wgsl(name, &full);
+        }
+    }
+}
