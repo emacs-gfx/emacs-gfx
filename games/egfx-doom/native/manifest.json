@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "package": "egfx-doom",
+  "modules": [
+    {
+      "name": "egfx-doom-native",
+      "version": "1",
+      "description": "Native 3D DOOM / Freedoom FPS provider over egfx ABI v3 with Pointer Lock, Gamepad, and DMX digital SFX.",
+      "platforms": {
+        "darwin-arm64": {
+          "file": "egfx-doom-native-v1-darwin-arm64.dylib",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-doom-native-v1-darwin-arm64.dylib"
+          ],
+          "sha256": "eb52129a6fc8c1713731db452a73e84773b82c43883414f80c924118b3b57c8c",
+          "size": 661864
+        },
+        "darwin-x86_64": {
+          "file": "egfx-doom-native-v1-darwin-x86_64.dylib",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-doom-native-v1-darwin-x86_64.dylib"
+          ],
+          "sha256": "90b2d502ba3e3595d9cf8564bbe0d4b8b688728cd3c76a70fa7ab97341a7b6dc",
+          "size": 648816
+        },
+        "linux-arm64": {
+          "file": "egfx-doom-native-v1-linux-arm64.so",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-doom-native-v1-linux-arm64.so"
+          ],
+          "sha256": "5a889cc9357db0c25f01fa03abc6314f8be781359fd5e00da71e76407ac53480",
+          "size": 836768
+        },
+        "linux-x86_64": {
+          "file": "egfx-doom-native-v1-linux-x86_64.so",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-doom-native-v1-linux-x86_64.so"
+          ],
+          "sha256": "c5dfb428abf4f2eca01827c3656a3dd49ded8f27b44787a3fc262416a7c833a3",
+          "size": 794704
+        },
+        "windows-x86_64": {
+          "file": "egfx-doom-native-v1-windows-x86_64.dll",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-doom-native-v1-windows-x86_64.dll"
+          ],
+          "sha256": "4e8c4dbc965b681da3171dee61bde72a4cd3806f72bb1d66362a249b061a7b08",
+          "size": 764965
+        }
+      }
+    }
+  ]
+}

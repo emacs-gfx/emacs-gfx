@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "package": "egfx-audio",
+  "modules": [
+    {
+      "name": "egfx-audio-native",
+      "version": "1",
+      "description": "Zero-dependency OS-native low-latency streaming PCM & 32-voice BGM/SFX audio mixer (CoreAudio, WinMM waveOut, dlopen PulseAudio).",
+      "platforms": {
+        "darwin-arm64": {
+          "file": "egfx-audio-native-v1-darwin-arm64.dylib",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-audio/releases/download/native-v1/egfx-audio-native-v1-darwin-arm64.dylib"
+          ],
+          "sha256": "d62148ab14776eb0012b66fc177cd14bca24fd069ad1b7426665119db0370307",
+          "size": 126072
+        },
+        "darwin-x86_64": {
+          "file": "egfx-audio-native-v1-darwin-x86_64.dylib",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-audio/releases/download/native-v1/egfx-audio-native-v1-darwin-x86_64.dylib"
+          ],
+          "sha256": "59450b849d6a265610bcb8481095f32526928cc901df89678611d295f2a340ca",
+          "size": 96280
+        },
+        "linux-arm64": {
+          "file": "egfx-audio-native-v1-linux-arm64.so",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-audio/releases/download/native-v1/egfx-audio-native-v1-linux-arm64.so"
+          ],
+          "sha256": "536fbc54a0528c43837d0e53bb7794e812ddb43ac5d7c05e47a61bdc04e7518c",
+          "size": 144744
+        },
+        "linux-x86_64": {
+          "file": "egfx-audio-native-v1-linux-x86_64.so",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-audio/releases/download/native-v1/egfx-audio-native-v1-linux-x86_64.so"
+          ],
+          "sha256": "540d9342cf7593d64e295926d3b2ffb94b887603a2a3ebb87859bdefcb61921a",
+          "size": 94680
+        },
+        "windows-x86_64": {
+          "file": "egfx-audio-native-v1-windows-x86_64.dll",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-audio/releases/download/native-v1/egfx-audio-native-v1-windows-x86_64.dll"
+          ],
+          "sha256": "e04003fbbb51751d29c89d4d91050464d6ada66540b91ac8441b7d2b9f4209dc",
+          "size": 123731
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "package": "egfx-retro",
+  "modules": [
+    {
+      "name": "egfx-retro-native",
+      "version": "1",
+      "description": "Libretro console host dynamic module with 4-port Gamepad, rewind ring buffer, and shared egfx-audio sink.",
+      "platforms": {
+        "darwin-arm64": {
+          "file": "egfx-retro-native-v1-darwin-arm64.dylib",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-retro-native-v1-darwin-arm64.dylib"
+          ],
+          "sha256": "3db48b0f39d51b591bf03bf48d3f6af959c98072f97cb57f9a469b73e1900326",
+          "size": 161688
+        },
+        "darwin-x86_64": {
+          "file": "egfx-retro-native-v1-darwin-x86_64.dylib",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-retro-native-v1-darwin-x86_64.dylib"
+          ],
+          "sha256": "bcd3bebd01e9a411390370bb0d3a94e540534ee79aaf303f3bee0c0882483bac",
+          "size": 148048
+        },
+        "linux-arm64": {
+          "file": "egfx-retro-native-v1-linux-arm64.so",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-retro-native-v1-linux-arm64.so"
+          ],
+          "sha256": "8d289c66f5c5ee07665e3f32e4a7ff2ef5c7a5ef0f6021f8e00bd489b6a5aafd",
+          "size": 148632
+        },
+        "linux-x86_64": {
+          "file": "egfx-retro-native-v1-linux-x86_64.so",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-retro-native-v1-linux-x86_64.so"
+          ],
+          "sha256": "f2c97e40c76b1d5dcb5ccde9968c09040ddc7b5a9f1971aabbb19fa201bed87c",
+          "size": 150048
+        },
+        "windows-x86_64": {
+          "file": "egfx-retro-native-v1-windows-x86_64.dll",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-retro-native-v1-windows-x86_64.dll"
+          ],
+          "sha256": "546393273fad9db0bd783644754a479994aea70d0a85a4a96ac39ef495afcff7",
+          "size": 194889
+        }
+      }
+    }
+  ]
+}

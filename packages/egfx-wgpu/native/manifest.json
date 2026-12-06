@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "package": "egfx-wgpu",
+  "modules": [
+    {
+      "name": "egfx-wgpu-native",
+      "version": "2",
+      "description": "Zero-copy Rust wgpu 2.0 direct-GPU provider (WGSL hot-reload, PNG textures, 2D sprite batch, 3D depth mesh, CRT/Bloom post-fx).",
+      "platforms": {
+        "darwin-arm64": {
+          "file": "egfx-wgpu-native-v2-darwin-arm64.dylib",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-darwin-arm64.dylib"
+          ],
+          "sha256": "928bd9cf2fabe3bcb5c246e71861705fd8aa2590eab065135513886362313104",
+          "size": 7437736
+        },
+        "darwin-x86_64": {
+          "file": "egfx-wgpu-native-v2-darwin-x86_64.dylib",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-darwin-x86_64.dylib"
+          ],
+          "sha256": "3d81e9e2195b3b40a0056a60cb66c4698437e69bd601ae00924066a5630f289d",
+          "size": 7285536
+        },
+        "linux-arm64": {
+          "file": "egfx-wgpu-native-v2-linux-arm64.so",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-linux-arm64.so"
+          ],
+          "sha256": "b166b973efbf2bee4bf6d61502a5b842b7d319e63394b79a719886acf1342295",
+          "size": 15300984
+        },
+        "linux-x86_64": {
+          "file": "egfx-wgpu-native-v2-linux-x86_64.so",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-linux-x86_64.so"
+          ],
+          "sha256": "287f65eeffe452639f79bbe9f48371e82492bb5d305ab2892df3fbf7ba1f0b26",
+          "size": 14734136
+        },
+        "windows-x86_64": {
+          "file": "egfx-wgpu-native-v2-windows-x86_64.dll",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-windows-x86_64.dll"
+          ],
+          "sha256": "03964f227bd2f5ca21f5d7344ecf30d8aa3faaf8101cafeb862c94ae6dff295a",
+          "size": 15330475
+        }
+      }
+    }
+  ]
+}

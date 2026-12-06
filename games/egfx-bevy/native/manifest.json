@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "package": "egfx-bevy",
+  "modules": [
+    {
+      "name": "egfx-bevy-native",
+      "version": "1",
+      "description": "Zero-copy Bevy 0.15 ECS 3D host prototype mounted on egfx via egfx-wgpu-core.",
+      "platforms": {
+        "darwin-arm64": {
+          "file": "egfx-bevy-native-v1-darwin-arm64.dylib",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-darwin-arm64.dylib"
+          ],
+          "sha256": "2aeedd0b20beee82b54d61dd769201efc43444162a4f6e1bf938baceb099ec9f",
+          "size": 6014776
+        },
+        "darwin-x86_64": {
+          "file": "egfx-bevy-native-v1-darwin-x86_64.dylib",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-darwin-x86_64.dylib"
+          ],
+          "sha256": "2bdabc37a705d64e8b677883a8a1869ca1a56a32a13ea7077b01a523a51c708d",
+          "size": 5963392
+        },
+        "linux-arm64": {
+          "file": "egfx-bevy-native-v1-linux-arm64.so",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-linux-arm64.so"
+          ],
+          "sha256": "f4f93253366490fdcbb527d13a5234843412fb44f0eabeeefb91f97e968240b0",
+          "size": 11072040
+        },
+        "linux-x86_64": {
+          "file": "egfx-bevy-native-v1-linux-x86_64.so",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-linux-x86_64.so"
+          ],
+          "sha256": "9a9333152a3774b997cd8ccfff48e414e326fa6b8f5fda92d10bd6c00a4dfa2d",
+          "size": 10861440
+        },
+        "windows-x86_64": {
+          "file": "egfx-bevy-native-v1-windows-x86_64.dll",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-windows-x86_64.dll"
+          ],
+          "sha256": "96c129fd42965c9dcfd69f4d2d59a61efe3262bbdbfd98720514a97f058477c6",
+          "size": 11452855
+        }
+      }
+    }
+  ]
+}
