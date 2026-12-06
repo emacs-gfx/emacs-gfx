@@ -31,53 +31,22 @@
 (declare-function egfx-doom--native-version "egfx-doom-native")
 (declare-function egfx-doom--native-register-egfx "egfx-doom-native" (host-ptr))
 
-(defun egfx-doom--module-extension ()
-  "Return native shared-library extension for this OS."
-  (pcase system-type
-    ('darwin "dylib")
-    ('windows-nt "dll")
-    (_ "so")))
-
 (defun egfx-doom--module-path ()
-  "Return expected path to `egfx-doom-native' shared module."
-  (when egfx-doom--package-root
-    (expand-file-name
-     (format "native/egfx-doom-native.%s" (egfx-doom--module-extension))
-     egfx-doom--package-root)))
+  "Locate compiled `egfx-doom-native' shared module on disk, or return nil."
+  (egfx-native-find-module 'egfx-doom nil egfx-doom--package-root))
 
 (defun egfx-doom--load-module ()
   "Load `egfx-doom-native' and register its `egfx-doom' provider with `egfx'."
-  (cond
-   ((and egfx-doom--module-loaded (featurep 'egfx-doom-native))
-    (egfx-doom--ensure-registered)
-    (or (egfx-doom--module-path) t))
-   ((not (and (boundp 'module-file-suffix) module-file-suffix))
-    (setq egfx-doom--module-last-error "Emacs built without dynamic module support")
-    nil)
-   (t
-    (let ((path (egfx-doom--module-path)))
-      (if (and path (file-exists-p path))
-          (condition-case err
-              (progn
-                (module-load path)
-                (setq egfx-doom--module-loaded t
-                      egfx-doom--module-last-error nil)
-                (egfx-doom--ensure-registered)
-                path)
-            (error
-             (setq egfx-doom--module-last-error (error-message-string err))
-             nil))
-        (setq egfx-doom--module-last-error
-              (format "Native module not built yet (run `make -C games/egfx-doom native'): %s"
-                      (or path "<unknown>")))
-        nil)))))
-
-(defun egfx-doom--ensure-registered ()
-  "Register `egfx-doom' provider with `egfx' if both native modules are loaded."
-  (when (and (not egfx-doom--egfx-registered)
-             (fboundp 'egfx-doom--native-register-egfx))
-    (when (egfx-register-native-module #'egfx-doom--native-register-egfx)
-      (setq egfx-doom--egfx-registered t))))
+  (let ((res (egfx-load-native-module
+              'egfx-doom
+              :root-dir egfx-doom--package-root
+              :check-fn (lambda () (or (featurep 'egfx-doom-native)
+                                       (fboundp 'egfx-doom--native-available-p)))
+              :register-fn #'egfx-doom--native-register-egfx)))
+    (setq egfx-doom--module-loaded (and (plist-get res :ok) t)
+          egfx-doom--module-last-error (plist-get res :error)
+          egfx-doom--egfx-registered (and (plist-get res :registered) t))
+    (and (plist-get res :ok) (or (plist-get res :path) t))))
 
 (defun egfx-doom--call (canvas method &rest args)
   "Invoke METHOD with ARGS on `egfx-doom' CANVAS."

@@ -82,6 +82,14 @@
 ;; Return a list of currently connected native gamepads.
 ;;;###autoload (autoload 'egfx-gamepads "egfx" nil nil)
 ;;
+;; Function: egfx-hid-key-name (code)
+;; Return canonical USB HID key symbol for integer CODE, or nil if unknown.
+;;;###autoload (autoload 'egfx-hid-key-name "egfx" nil nil)
+;;
+;; Function: egfx-hid-code (key-sym)
+;; Return canonical USB HID Usage Page 0x07 scancode for KEY-SYM, or nil.
+;;;###autoload (autoload 'egfx-hid-code "egfx" nil nil)
+;;
 ;; Function: egfx-register-native-module (init-fn)
 ;; Register a sibling native rendering module with `egfx' via INIT-FN.
 ;;;###autoload (autoload 'egfx-register-native-module "egfx" nil nil)
@@ -233,6 +241,14 @@
 ;; Return user cache root for prebuilt `emacs-gfx' native modules.
 ;;;###autoload (autoload 'egfx-native-cache-dir "egfx" nil nil)
 ;;
+;; Function: egfx-native-find-module (package &optional explicit-file root-dir)
+;; Locate compiled native dynamic module for PACKAGE on disk, or return nil.
+;;;###autoload (autoload 'egfx-native-find-module "egfx" nil nil)
+;;
+;; Function: egfx-load-native-module (package &key explicit-file root-dir check-fn register-fn)
+;; Load native dynamic module for PACKAGE once and optionally register with `egfx'.
+;;;###autoload (autoload 'egfx-load-native-module "egfx" nil nil)
+;;
 ;; Function: egfx-native-module-url (package &optional platform)
 ;; Return official prebuilt release download URL for PACKAGE on PLATFORM.
 ;;;###autoload (autoload 'egfx-native-module-url "egfx" nil nil)
@@ -240,6 +256,10 @@
 ;; Function: egfx-install-native (package &optional force expected-sha256)
 ;; Download and install the prebuilt native dynamic module for PACKAGE.
 ;;;###autoload (autoload 'egfx-install-native "egfx" nil t)
+;;
+;; Function: egfx-install-all-native (&optional force)
+;; Download and install all prebuilt native modules in `egfx-native-release-catalog'.
+;;;###autoload (autoload 'egfx-install-all-native "egfx" nil t)
 
 ;;; Code:
 

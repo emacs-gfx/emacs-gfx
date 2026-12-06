@@ -20,30 +20,17 @@
 
 (define-error 'egfx-wgpu-error "EGFX WGPU error")
 
-(defconst egfx-wgpu--native-abi-version "1"
-  "Cache ABI directory version for prebuilt `egfx-wgpu-native' binaries.")
-
 (defvar egfx-wgpu--native-module-file nil
   "Explicit path to the compiled `egfx-wgpu-native' dynamic module, or nil.")
 
 (defvar egfx-wgpu--loaded-module-file nil
   "Loaded path of the `egfx-wgpu-native' dynamic module, or nil.")
 
-(defvar egfx-wgpu--module-failed nil
-  "Cons `(FILE . MTIME)' recording a previously failed module load attempt.")
-
 (defvar egfx-wgpu--module-last-error nil
   "Last native module load error string, or nil.")
 
 (defvar egfx-wgpu--egfx-registered nil
   "Non-nil once the `egfx-wgpu' provider has been registered with `egfx'.")
-
-(defun egfx-wgpu--module-extension ()
-  "Return the platform shared-library extension for Emacs dynamic modules."
-  (pcase system-type
-    ('darwin "dylib")
-    ('windows-nt "dll")
-    (_ "so")))
 
 (defun egfx-wgpu--package-root ()
   "Return the root directory of `egfx-wgpu', or nil."
@@ -54,81 +41,24 @@
            (not (string-suffix-p ".eln" load-file-name))
            (expand-file-name ".." (file-name-directory load-file-name)))))
 
-(defun egfx-wgpu--cache-module-paths ()
-  "Return candidate user-cache paths for a prebuilt `egfx-wgpu-native' module."
-  (let* ((xdg-base
-          (or (let ((xdg (getenv "XDG_CACHE_HOME")))
-                (and xdg (not (string-empty-p xdg)) xdg))
-              (expand-file-name "~/.cache")))
-         (roots (delq nil
-                      (list (expand-file-name "emacs-gfx/native" xdg-base)
-                            (and (boundp 'etaf-install-native-directory)
-                                 (symbol-value 'etaf-install-native-directory))
-                            (expand-file-name "emacs-taf/native" xdg-base))))
-         (fname (format "egfx-wgpu-native.%s" (egfx-wgpu--module-extension)))
-         (rel (concat "egfx-wgpu/" egfx-wgpu--native-abi-version)))
-    (mapcar (lambda (root)
-              (expand-file-name fname (expand-file-name rel root)))
-            (cl-remove-duplicates roots :test #'equal))))
-
 (defun egfx-wgpu--discover-module-path ()
   "Locate the compiled `egfx-wgpu-native' dynamic module on disk, or nil."
-  (let* ((root (egfx-wgpu--package-root))
-         (ext (egfx-wgpu--module-extension))
-         (candidates
-          (append
-           (delq nil
-                 (list egfx-wgpu--native-module-file
-                       (and root
-                            (expand-file-name
-                             (format "native/egfx-wgpu-native.%s" ext) root))))
-           (egfx-wgpu--cache-module-paths))))
-    (cl-find-if #'file-exists-p candidates)))
+  (egfx-native-find-module
+   'egfx-wgpu egfx-wgpu--native-module-file (egfx-wgpu--package-root)))
 
 (defun egfx-wgpu--load-module ()
   "Load `egfx-wgpu-native' once and register it with `egfx'.
 Return loaded path (or t) on success, or nil on failure."
-  (let ((loaded
-         (cond
-          (egfx-wgpu--loaded-module-file egfx-wgpu--loaded-module-file)
-          ((fboundp 'egfx-wgpu--native-available-p)
-           (setq egfx-wgpu--module-last-error nil
-                 egfx-wgpu--loaded-module-file
-                 (or (egfx-wgpu--discover-module-path) t)))
-          ((not (fboundp 'module-load))
-           (setq egfx-wgpu--module-last-error "Emacs built without dynamic module support")
-           nil)
-          (t
-           (let ((file (egfx-wgpu--discover-module-path)))
-             (if (not file)
-                 (progn
-                   (setq egfx-wgpu--module-last-error
-                         (format "egfx-wgpu-native.%s not found (build with make -C native)"
-                                 (egfx-wgpu--module-extension)))
-                   nil)
-               (let* ((attrs (file-attributes file))
-                      (mtime (and attrs (file-attribute-modification-time attrs))))
-                 (unless (and (consp egfx-wgpu--module-failed)
-                              (equal (car egfx-wgpu--module-failed) file)
-                              (equal (cdr egfx-wgpu--module-failed) mtime))
-                   (let ((load-err nil))
-                     (if (condition-case err
-                             (progn (module-load file) t)
-                           (error
-                            (setq load-err (error-message-string err))
-                            nil))
-                         (setq egfx-wgpu--module-failed nil
-                               egfx-wgpu--module-last-error nil
-                               egfx-wgpu--loaded-module-file file)
-                       (setq egfx-wgpu--module-failed (cons file mtime)
-                             egfx-wgpu--module-last-error
-                             (format "Failed to load %s: %s" file (or load-err "unknown")))
-                       nil))))))))))
-    (when (and loaded (not egfx-wgpu--egfx-registered)
-               (fboundp 'egfx-wgpu--native-register-egfx))
-      (when (egfx-register-native-module #'egfx-wgpu--native-register-egfx)
-        (setq egfx-wgpu--egfx-registered t)))
-    loaded))
+  (let ((res (egfx-load-native-module
+              'egfx-wgpu
+              :explicit-file egfx-wgpu--native-module-file
+              :root-dir (egfx-wgpu--package-root)
+              :check-fn (lambda () (fboundp 'egfx-wgpu--native-available-p))
+              :register-fn #'egfx-wgpu--native-register-egfx)))
+    (setq egfx-wgpu--loaded-module-file (and (plist-get res :ok) (plist-get res :path))
+          egfx-wgpu--module-last-error (plist-get res :error)
+          egfx-wgpu--egfx-registered (and (plist-get res :registered) t))
+    (and (plist-get res :ok) (or (plist-get res :path) t))))
 
 (defun egfx-wgpu--parse-kv-lines (raw)
   "Parse newline-delimited `key=value' string RAW into a plist."

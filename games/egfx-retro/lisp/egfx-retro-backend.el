@@ -20,9 +20,6 @@
 
 (define-error 'egfx-retro-error "EGFX Retro error")
 
-(defconst egfx-retro--native-abi-version "1"
-  "Cache ABI directory version for prebuilt `egfx-retro-native' binaries.")
-
 (defconst egfx-retro--builtin-demo-core "__builtin_demo__"
   "Sentinel core path activating the built-in zero-ROM arcade demo.")
 
@@ -32,35 +29,11 @@
 (defvar egfx-retro--loaded-module-file nil
   "Loaded path of the `egfx-retro-native' dynamic module, or nil.")
 
-(defvar egfx-retro--module-failed nil
-  "Cons `(FILE . MTIME)' recording a previously failed module load attempt.")
-
 (defvar egfx-retro--module-last-error nil
   "Last native module load error string, or nil.")
 
 (defvar egfx-retro--egfx-registered nil
   "Non-nil once the `egfx-retro' provider has been registered with `egfx'.")
-
-;; Canonical USB HID Usage Page 0x07 scancode table matching `egfx_key_t'.
-(defconst egfx-retro--hid-codes
-  '((a . 4) (b . 5) (c . 6) (d . 7) (e . 8) (f . 9) (g . 10) (h . 11)
-    (i . 12) (j . 13) (k . 14) (l . 15) (m . 16) (n . 17) (o . 18) (p . 19)
-    (q . 20) (r . 21) (s . 22) (t . 23) (u . 24) (v . 25) (w . 26) (x . 27)
-    (y . 28) (z . 29)
-    (\1 . 30) (\2 . 31) (\3 . 32) (\4 . 33) (\5 . 34)
-    (\6 . 35) (\7 . 36) (\8 . 37) (\9 . 38) (\0 . 39)
-    (return . 40) (enter . 40) (escape . 41) (backspace . 42) (tab . 43) (space . 44)
-    (minus . 45) (equal . 46) (lbracket . 47) (rbracket . 48) (backslash . 49)
-    (semicolon . 51) (apostrophe . 52) (grave . 53)
-    (comma . 54) (period . 55) (slash . 56)
-    (f1 . 58) (f2 . 59) (f3 . 60) (f4 . 61) (f5 . 62) (f6 . 63)
-    (f7 . 64) (f8 . 65) (f9 . 66) (f10 . 67) (f11 . 68) (f12 . 69)
-    (insert . 73) (home . 74) (pageup . 75) (delete . 76)
-    (end . 77) (pagedown . 78)
-    (right . 79) (left . 80) (down . 81) (up . 82)
-    (lctrl . 224) (lshift . 225) (lalt . 226) (lsuper . 227)
-    (rctrl . 228) (rshift . 229) (ralt . 230) (rsuper . 231))
-  "Alist mapping canonical key symbols to USB HID physical scancodes.")
 
 ;; Libretro RETRO_DEVICE_ID_JOYPAD_* indices.
 (defconst egfx-retro--joypad-ids
@@ -71,7 +44,7 @@
   "Alist mapping logical joypad button symbols to Libretro button indices.")
 
 (defun egfx-retro--module-extension ()
-  "Return the platform shared-library extension for Emacs dynamic modules."
+  "Return the platform shared-library extension for Libretro cores."
   (pcase system-type
     ('darwin "dylib")
     ('windows-nt "dll")
@@ -86,81 +59,24 @@
            (not (string-suffix-p ".eln" load-file-name))
            (expand-file-name ".." (file-name-directory load-file-name)))))
 
-(defun egfx-retro--cache-module-paths ()
-  "Return candidate user-cache paths for a prebuilt `egfx-retro-native' module."
-  (let* ((xdg-base
-          (or (let ((xdg (getenv "XDG_CACHE_HOME")))
-                (and xdg (not (string-empty-p xdg)) xdg))
-              (expand-file-name "~/.cache")))
-         (roots (delq nil
-                      (list (expand-file-name "emacs-gfx/native" xdg-base)
-                            (and (boundp 'etaf-install-native-directory)
-                                 (symbol-value 'etaf-install-native-directory))
-                            (expand-file-name "emacs-taf/native" xdg-base))))
-         (fname (format "egfx-retro-native.%s" (egfx-retro--module-extension)))
-         (rel (concat "egfx-retro/" egfx-retro--native-abi-version)))
-    (mapcar (lambda (root)
-              (expand-file-name fname (expand-file-name rel root)))
-            (cl-remove-duplicates roots :test #'equal))))
-
 (defun egfx-retro--discover-module-path ()
   "Locate the compiled `egfx-retro-native' dynamic module on disk, or nil."
-  (let* ((root (egfx-retro--package-root))
-         (ext (egfx-retro--module-extension))
-         (candidates
-          (append
-           (delq nil
-                 (list egfx-retro--native-module-file
-                       (and root
-                            (expand-file-name
-                             (format "native/egfx-retro-native.%s" ext) root))))
-           (egfx-retro--cache-module-paths))))
-    (cl-find-if #'file-exists-p candidates)))
+  (egfx-native-find-module
+   'egfx-retro egfx-retro--native-module-file (egfx-retro--package-root)))
 
 (defun egfx-retro--load-module ()
   "Load `egfx-retro-native' once and register it with `egfx'.
 Return loaded path (or t) on success, or nil on failure."
-  (let ((loaded
-         (cond
-          (egfx-retro--loaded-module-file egfx-retro--loaded-module-file)
-          ((fboundp 'egfx-retro--native-available-p)
-           (setq egfx-retro--module-last-error nil
-                 egfx-retro--loaded-module-file
-                 (or (egfx-retro--discover-module-path) t)))
-          ((not (fboundp 'module-load))
-           (setq egfx-retro--module-last-error "Emacs built without dynamic module support")
-           nil)
-          (t
-           (let ((file (egfx-retro--discover-module-path)))
-             (if (not file)
-                 (progn
-                   (setq egfx-retro--module-last-error
-                         (format "egfx-retro-native.%s not found (build with make -C native)"
-                                 (egfx-retro--module-extension)))
-                   nil)
-               (let* ((attrs (file-attributes file))
-                      (mtime (and attrs (file-attribute-modification-time attrs))))
-                 (unless (and (consp egfx-retro--module-failed)
-                              (equal (car egfx-retro--module-failed) file)
-                              (equal (cdr egfx-retro--module-failed) mtime))
-                   (let ((load-err nil))
-                     (if (condition-case err
-                             (progn (module-load file) t)
-                           (error
-                            (setq load-err (error-message-string err))
-                            nil))
-                         (setq egfx-retro--module-failed nil
-                               egfx-retro--module-last-error nil
-                               egfx-retro--loaded-module-file file)
-                       (setq egfx-retro--module-failed (cons file mtime)
-                             egfx-retro--module-last-error
-                             (format "Failed to load %s: %s" file (or load-err "unknown")))
-                       nil))))))))))
-    (when (and loaded (not egfx-retro--egfx-registered)
-               (fboundp 'egfx-retro--native-register-egfx))
-      (when (egfx-register-native-module #'egfx-retro--native-register-egfx)
-        (setq egfx-retro--egfx-registered t)))
-    loaded))
+  (let ((res (egfx-load-native-module
+              'egfx-retro
+              :explicit-file egfx-retro--native-module-file
+              :root-dir (egfx-retro--package-root)
+              :check-fn (lambda () (fboundp 'egfx-retro--native-available-p))
+              :register-fn #'egfx-retro--native-register-egfx)))
+    (setq egfx-retro--loaded-module-file (and (plist-get res :ok) (plist-get res :path))
+          egfx-retro--module-last-error (plist-get res :error)
+          egfx-retro--egfx-registered (and (plist-get res :registered) t))
+    (and (plist-get res :ok) (or (plist-get res :path) t))))
 
 (defun egfx-retro--native-ready-p (&optional frame)
   "Return non-nil when `egfx' GPU and `egfx-retro-native' are ready on FRAME."
@@ -180,7 +96,10 @@ Return loaded path (or t) on success, or nil on failure."
     (dolist (entry alist)
       (let* ((k (car entry))
              (b (cdr entry))
-             (hid (if (integerp k) k (cdr (assq k egfx-retro--hid-codes))))
+             (hid (cond
+                   ((integerp k) k)
+                   ((eq k 'enter) (egfx-hid-code 'return))
+                   (t (egfx-hid-code k))))
              (btn (if (integerp b) b (cdr (assq b egfx-retro--joypad-ids)))))
         (when (and (integerp hid) (> hid 0) (< hid 256)
                    (integerp btn) (>= btn 0) (< btn 16))

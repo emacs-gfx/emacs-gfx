@@ -26,38 +26,11 @@
 (defvar egfx-browser--loaded-module-file nil
   "Loaded path of the `egfx-browser-webview' dynamic module, or nil.")
 
-(defvar egfx-browser--module-failed nil
-  "Cons `(FILE . MTIME)' recording a previously failed module load attempt.")
+(defvar egfx-browser--module-last-error nil
+  "Last native module load error string, or nil.")
 
 (defvar egfx-browser--egfx-registered nil
   "Non-nil once the `egfx-webview' provider has been registered with `egfx'.")
-
-(defconst egfx-browser--native-abi-version "2"
-  "Cache ABI directory version for prebuilt `egfx-browser-webview' binaries.")
-
-(defun egfx-browser--module-extension ()
-  "Return the platform shared-library extension for Emacs dynamic modules."
-  (pcase system-type
-    ('darwin "dylib")
-    ('windows-nt "dll")
-    (_ "so")))
-
-(defun egfx-browser--cache-module-paths ()
-  "Return candidate user-cache paths for a prebuilt `egfx-browser-webview' module."
-  (let* ((xdg-base
-          (or (let ((xdg (getenv "XDG_CACHE_HOME")))
-                (and xdg (not (string-empty-p xdg)) xdg))
-              (expand-file-name "~/.cache")))
-         (roots (delq nil
-                      (list (expand-file-name "emacs-gfx/native" xdg-base)
-                            (and (boundp 'etaf-install-native-directory)
-                                 (symbol-value 'etaf-install-native-directory))
-                            (expand-file-name "emacs-taf/native" xdg-base))))
-         (fname (format "egfx-browser-webview.%s" (egfx-browser--module-extension)))
-         (rel (concat "egfx-browser/" egfx-browser--native-abi-version)))
-    (mapcar (lambda (root)
-              (expand-file-name fname (expand-file-name rel root)))
-            (cl-remove-duplicates roots :test #'equal))))
 
 (defun egfx-browser--package-root ()
   "Return the root directory of `egfx-browser', or nil."
@@ -70,47 +43,22 @@
 
 (defun egfx-browser--discover-module-path ()
   "Locate the compiled `egfx-browser-webview' dynamic module on disk, or nil."
-  (let* ((root (egfx-browser--package-root))
-         (ext (egfx-browser--module-extension))
-         (candidates
-          (append
-           (delq nil
-                 (list egfx-browser--native-module-file
-                       (and root
-                            (expand-file-name
-                             (format "native/egfx-browser-webview.%s" ext) root))))
-           (egfx-browser--cache-module-paths))))
-    (cl-find-if #'file-exists-p candidates)))
+  (egfx-native-find-module
+   'egfx-browser egfx-browser--native-module-file (egfx-browser--package-root)))
 
 (defun egfx-browser--load-module ()
   "Load `egfx-browser-webview' once and register it with `egfx'.
 Return the loaded module path (or t) on success, or nil on failure."
-  (let ((loaded
-         (cond
-          (egfx-browser--loaded-module-file egfx-browser--loaded-module-file)
-          ((fboundp 'egfx-browser--native-available-p)
-           (setq egfx-browser--loaded-module-file
-                 (or (egfx-browser--discover-module-path) t)))
-          (t
-           (when-let* ((file (egfx-browser--discover-module-path))
-                       (attrs (file-attributes file))
-                       (mtime (file-attribute-modification-time attrs))
-                       ((fboundp 'module-load))
-                       ((not (and (consp egfx-browser--module-failed)
-                                  (equal (car egfx-browser--module-failed) file)
-                                  (equal (cdr egfx-browser--module-failed) mtime)))))
-             (if (condition-case nil
-                     (progn (module-load file) t)
-                   (error nil))
-                 (setq egfx-browser--module-failed nil
-                       egfx-browser--loaded-module-file file)
-               (setq egfx-browser--module-failed (cons file mtime))
-               nil))))))
-    (when (and loaded (not egfx-browser--egfx-registered)
-               (fboundp 'egfx-browser--native-register-egfx))
-      (when (egfx-register-native-module #'egfx-browser--native-register-egfx)
-        (setq egfx-browser--egfx-registered t)))
-    loaded))
+  (let ((res (egfx-load-native-module
+              'egfx-browser
+              :explicit-file egfx-browser--native-module-file
+              :root-dir (egfx-browser--package-root)
+              :check-fn (lambda () (fboundp 'egfx-browser--native-available-p))
+              :register-fn #'egfx-browser--native-register-egfx)))
+    (setq egfx-browser--loaded-module-file (and (plist-get res :ok) (plist-get res :path))
+          egfx-browser--module-last-error (plist-get res :error)
+          egfx-browser--egfx-registered (and (plist-get res :registered) t))
+    (and (plist-get res :ok) (or (plist-get res :path) t))))
 
 (defun egfx-browser--engine-symbol ()
   "Return the active native WebView engine symbol, or `unavailable'."

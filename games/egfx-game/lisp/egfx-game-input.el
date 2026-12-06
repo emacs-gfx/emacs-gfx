@@ -27,24 +27,25 @@
             (dash     "冲刺"       lshift)
             (pause    "暂停"       p)))
 
-(defconst egfx-game--hid-codes
-  '((a . 4) (b . 5) (c . 6) (d . 7) (e . 8) (f . 9) (g . 10) (h . 11)
-    (i . 12) (j . 13) (k . 14) (l . 15) (m . 16) (n . 17) (o . 18) (p . 19)
-    (q . 20) (r . 21) (s . 22) (t . 23) (u . 24) (v . 25) (w . 26) (x . 27)
-    (y . 28) (z . 29)
-    (1 . 30) (2 . 31) (3 . 32) (4 . 33) (5 . 34) (6 . 35) (7 . 36) (8 . 37)
-    (9 . 38) (0 . 39)
-    (return . 40) (escape . 41) (backspace . 42) (tab . 43) (space . 44)
-    (right . 79) (left . 80) (down . 81) (up . 82)
-    (lctrl . 224) (lshift . 225) (lalt . 226) (rctrl . 228) (rshift . 229))
-  "Canonical USB HID Usage Page 0x07 key codes matching `egfx_abi.h'.")
-
 (defconst egfx-game--gp-buttons
   '((gp-south . 0) (gp-east . 1) (gp-west . 2) (gp-north . 3)
     (gp-l1 . 4) (gp-r1 . 5) (gp-l2 . 6) (gp-r2 . 7)
     (gp-select . 8) (gp-start . 9) (gp-l3 . 10) (gp-r3 . 11)
     (gp-up . 12) (gp-down . 13) (gp-left . 14) (gp-right . 15))
   "Canonical Standard Gamepad button codes matching `egfx_abi.h'.")
+
+(defconst egfx-game--gp-button-names
+  '((south . 0) (east . 1) (west . 2) (north . 3)
+    (l1 . 4) (r1 . 5) (l2 . 6) (r2 . 7)
+    (select . 8) (start . 9) (l3 . 10) (r3 . 11)
+    (dpad-up . 12) (dpad-down . 13) (dpad-left . 14) (dpad-right . 15)
+    (home . 16))
+  "Canonical L0 `egfx' gamepad button symbols mapped to integer codes.")
+
+(defconst egfx-game--gp-axis-names
+  '((left-x . 0) (left-y . 1) (right-x . 2) (right-y . 3)
+    (l2 . 4) (r2 . 5))
+  "Canonical L0 `egfx' gamepad axis symbols mapped to integer codes.")
 
 (defcustom egfx-game-default-bindings
   '((left  . (left gp-left))
@@ -101,7 +102,7 @@
   "Briefly hold physical KEY-SYM in INP for DURATION seconds (default 0.16).
 Provides zero-friction immediate movement when Emacs holds keyboard focus and
 auto-clears as soon as real raw OS key-up arrives or DURATION elapses."
-  (when-let* ((code (cdr (assq key-sym egfx-game--hid-codes))))
+  (when-let* ((code (egfx-hid-code key-sym)))
     (puthash code (+ (float-time) (float (or duration 0.16)))
              (egfx-game-input-hid-pulse inp))))
 
@@ -109,7 +110,9 @@ auto-clears as soon as real raw OS key-up arrives or DURATION elapses."
   "Feed a native `egfx' / `egfx-wgpu' event plist EV into INP."
   (pcase (plist-get ev :type)
     ('key
-     (let ((code (plist-get ev :code))
+     (let ((code (or (plist-get ev :code)
+                     (and (plist-get ev :key-sym)
+                          (egfx-hid-code (plist-get ev :key-sym)))))
            (down (plist-get ev :down)))
        (when (integerp code)
          (remhash code (egfx-game-input-hid-pulse inp))
@@ -117,32 +120,42 @@ auto-clears as soon as real raw OS key-up arrives or DURATION elapses."
              (puthash code t (egfx-game-input-hid-down inp))
            (remhash code (egfx-game-input-hid-down inp))))))
     ('key-down
-     (let ((code (or (plist-get ev :scancode) (plist-get ev :code))))
+     (let ((code (or (plist-get ev :scancode)
+                     (plist-get ev :code)
+                     (and (plist-get ev :key-sym)
+                          (egfx-hid-code (plist-get ev :key-sym))))))
        (when (integerp code)
          (remhash code (egfx-game-input-hid-pulse inp))
          (puthash code t (egfx-game-input-hid-down inp)))))
     ('key-up
-     (let ((code (or (plist-get ev :scancode) (plist-get ev :code))))
+     (let ((code (or (plist-get ev :scancode)
+                     (plist-get ev :code)
+                     (and (plist-get ev :key-sym)
+                          (egfx-hid-code (plist-get ev :key-sym))))))
        (when (integerp code)
          (remhash code (egfx-game-input-hid-pulse inp))
          (remhash code (egfx-game-input-hid-down inp)))))
     ('gamepad-button
-     (let ((code (plist-get ev :code))
+     (let ((code (or (plist-get ev :code)
+                     (cdr (assq (plist-get ev :button) egfx-game--gp-button-names))))
            (down (plist-get ev :down)))
        (when (integerp code)
          (if down
              (puthash code t (egfx-game-input-gp-down inp))
            (remhash code (egfx-game-input-gp-down inp))))))
     ('gamepad-button-down
-     (let ((code (plist-get ev :code)))
+     (let ((code (or (plist-get ev :code)
+                     (cdr (assq (plist-get ev :button) egfx-game--gp-button-names)))))
        (when (integerp code)
          (puthash code t (egfx-game-input-gp-down inp)))))
     ('gamepad-button-up
-     (let ((code (plist-get ev :code)))
+     (let ((code (or (plist-get ev :code)
+                     (cdr (assq (plist-get ev :button) egfx-game--gp-button-names)))))
        (when (integerp code)
          (remhash code (egfx-game-input-gp-down inp)))))
     ('gamepad-axis
-     (let ((code (plist-get ev :code))
+     (let ((code (or (plist-get ev :code)
+                     (cdr (assq (plist-get ev :axis) egfx-game--gp-axis-names))))
            (val (float (or (plist-get ev :value) 0.0))))
        (when (and (integerp code) (<= 0 code 5))
          (aset (egfx-game-input-axes inp) code (if (< (abs val) 0.18) 0.0 val)))))
@@ -176,12 +189,11 @@ auto-clears as soon as real raw OS key-up arrives or DURATION elapses."
              (active nil))
         (dolist (k keys)
           (unless active
-            (let ((hc (assq k egfx-game--hid-codes)))
+            (let ((hc (egfx-hid-code k)))
               (cond
                (hc
-                (let ((code (cdr hc)))
-                  (when (or (gethash code hids) (gethash code pulses))
-                    (setq active t))))
+                (when (or (gethash hc hids) (gethash hc pulses))
+                  (setq active t)))
                ((assq k egfx-game--gp-buttons)
                 (when (gethash (cdr (assq k egfx-game--gp-buttons)) gps)
                   (setq active t)))))))

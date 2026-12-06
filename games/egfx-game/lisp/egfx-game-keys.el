@@ -15,6 +15,7 @@
 (require 'cl-lib)
 (require 'json)
 (require 'subr-x)
+(require 'egfx)
 (require 'egfx-game-guide)
 
 (defcustom egfx-game-keys-file
@@ -25,21 +26,6 @@
 
 (defvar egfx-game-keys-change-hook nil
   "Hook run with `(PROFILE)' whenever keybindings for PROFILE are updated.")
-
-(defconst egfx-game-keys--hid-table
-  '((a . 4) (b . 5) (c . 6) (d . 7) (e . 8) (f . 9) (g . 10) (h . 11)
-    (i . 12) (j . 13) (k . 14) (l . 15) (m . 16) (n . 17) (o . 18) (p . 19)
-    (q . 20) (r . 21) (s . 22) (t . 23) (u . 24) (v . 25) (w . 26) (x . 27)
-    (y . 28) (z . 29)
-    (1 . 30) (2 . 31) (3 . 32) (4 . 33) (5 . 34) (6 . 35) (7 . 36) (8 . 37)
-    (9 . 38) (0 . 39)
-    (return . 40) (escape . 41) (backspace . 42) (tab . 43) (space . 44)
-    (minus . 45) (equal . 46) (lbracket . 47) (rbracket . 48)
-    (semicolon . 51) (apostrophe . 52) (grave . 53)
-    (comma . 54) (period . 55) (slash . 56)
-    (right . 79) (left . 80) (down . 81) (up . 82)
-    (lctrl . 224) (lshift . 225) (lalt . 226) (rctrl . 228) (rshift . 229))
-  "Canonical USB HID Usage Page 0x07 key codes matching `egfx_abi.h'.")
 
 (defvar egfx-game-keys--registry nil
   "Ordered alist of `(PROFILE . (:title STRING :actions ((ACT LABEL KEY) ...)))'.")
@@ -70,7 +56,7 @@ Re-registering PROFILE replaces its schema while preserving user overrides."
 
 (defun egfx-game-keys-hid-code (key-sym)
   "Return canonical USB HID code for KEY-SYM, or nil if unknown."
-  (cdr (assq key-sym egfx-game-keys--hid-table)))
+  (egfx-hid-code key-sym))
 
 (defun egfx-game-keys-key-label (key-sym)
   "Return crisp human-readable display string for KEY-SYM."
@@ -89,9 +75,13 @@ Re-registering PROFILE replaces its schema while preserving user overrides."
     ('lctrl "Ctrl")
     ('rctrl "RCtrl")
     ('lalt "Alt")
+    ('ralt "RAlt")
+    ('lsuper "Super")
+    ('rsuper "RSuper")
     ('comma ",")
     ('period ".")
     ('slash "/")
+    ('backslash "\\")
     ('grave "`")
     ('minus "-")
     ('equal "=")
@@ -211,6 +201,7 @@ Re-registering PROFILE replaces its schema while preserving user overrides."
    ((eq ev ?') 'apostrophe)
    ((eq ev ?\[) 'lbracket)
    ((eq ev ?\]) 'rbracket)
+   ((eq ev ?\\) 'backslash)
    ((and (integerp ev) (<= ?a (downcase ev) ?z))
     (intern (char-to-string (downcase ev))))
    ((and (integerp ev) (<= ?0 ev ?9))

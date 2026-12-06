@@ -10,6 +10,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 
+(declare-function egfx-native-find-module "egfx" (package &optional explicit-file root-dir))
 (declare-function egfx-audio--native-version "egfx-audio-native" ())
 (declare-function egfx-audio--native-start "egfx-audio-native" (&optional sample-rate))
 (declare-function egfx-audio--native-stop "egfx-audio-native" ())
@@ -93,15 +94,30 @@ single Boss Key or global mute silences every active game.")
 
 (defun egfx-audio--discover-module ()
   "Locate compiled `egfx-audio-native' dynamic module on disk, or nil."
-  (let* ((root (or (let ((lib (ignore-errors (locate-library "egfx-audio"))))
-                     (and lib (not (string-suffix-p ".eln" lib))
-                          (file-name-directory lib)))
-                   (and load-file-name
-                        (not (string-suffix-p ".eln" load-file-name))
-                        (expand-file-name ".." (file-name-directory load-file-name)))))
-         (ext (egfx-audio--module-ext))
-         (cand (and root (expand-file-name (format "native/egfx-audio-native.%s" ext) root))))
-    (and cand (file-exists-p cand) cand)))
+  (let ((root (or (let ((lib (ignore-errors (locate-library "egfx-audio"))))
+                    (and lib (not (string-suffix-p ".eln" lib))
+                         (file-name-directory lib)))
+                  (and load-file-name
+                       (not (string-suffix-p ".eln" load-file-name))
+                       (expand-file-name ".." (file-name-directory load-file-name))))))
+    (if (fboundp 'egfx-native-find-module)
+        (egfx-native-find-module 'egfx-audio nil root)
+      (let* ((ext (egfx-audio--module-ext))
+             (xdg (getenv "XDG_CACHE_HOME"))
+             (cache-root (expand-file-name
+                          "emacs-gfx/native"
+                          (if (and xdg (not (string-empty-p xdg)))
+                              xdg
+                            (expand-file-name "~/.cache"))))
+             (candidates
+              (delq nil
+                    (list (and root
+                               (expand-file-name
+                                (format "native/egfx-audio-native.%s" ext) root))
+                          (expand-file-name
+                           (format "egfx-audio/1/egfx-audio-native.%s" ext)
+                           cache-root)))))
+        (cl-find-if #'file-exists-p candidates)))))
 
 (defun egfx-audio--load-module ()
   "Load `egfx-audio-native' dynamic module once, returning non-nil on success."

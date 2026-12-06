@@ -49,9 +49,27 @@
     (228 . rctrl) (229 . rshift) (230 . ralt) (231 . rsuper))
   "Mapping from canonical USB HID Usage Page 0x07 scancodes to key symbols.")
 
-(defun egfx--decode-hid-key (code)
-  "Decode canonical USB HID physical key CODE to a symbol, or nil if unknown."
+(defconst egfx--hid-name-to-code
+  (let ((ht (make-hash-table :test #'eq :size (length egfx--hid-key-names))))
+    (dolist (pair egfx--hid-key-names)
+      (puthash (cdr pair) (car pair) ht))
+    ht)
+  "Reverse lookup table mapping canonical USB HID key symbols to integer codes.")
+
+(defun egfx-hid-key-name (code)
+  "Return canonical USB HID key symbol for integer CODE, or nil if unknown."
   (cdr (assq code egfx--hid-key-names)))
+
+(defun egfx-hid-code (key-sym)
+  "Return canonical USB HID Usage Page 0x07 scancode for KEY-SYM, or nil.
+KEY-SYM is a canonical key symbol such as `a', `\\1', `minus', `up', or
+`lshift'.  A 1-character string is also accepted and normalized to a symbol."
+  (let ((sym (cond
+              ((symbolp key-sym) key-sym)
+              ((and (stringp key-sym) (= (length key-sym) 1))
+               (intern (downcase key-sym)))
+              (t nil))))
+    (and sym (gethash sym egfx--hid-name-to-code))))
 
 (defun egfx--decode-modifiers (mask)
   "Decode C modifier bitmask MASK into a list of modifier symbols."
@@ -102,7 +120,7 @@
                             :phase phase)))
           ((or 'key-down 'key-up)
            (append ev (list :scancode code
-                            :key-sym (egfx--decode-hid-key code)
+                            :key-sym (egfx-hid-key-name code)
                             :key (plist-get raw :key)
                             :repeat (and (> (or (plist-get raw :clicks) 0) 0) t))))
           ((or 'focus-in 'focus-out) ev)

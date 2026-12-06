@@ -176,22 +176,20 @@ or a list of `(X Y W H)' frame-relative logical pixel rectangles.")
     ('windows-nt "dll")
     (_ "so")))
 
+(defun egfx-native-cache-dir ()
+  "Return user cache root for prebuilt `emacs-gfx' native modules."
+  (let ((xdg (getenv "XDG_CACHE_HOME")))
+    (expand-file-name
+     "emacs-gfx/native"
+     (if (and xdg (not (string-empty-p xdg))) xdg (expand-file-name "~/.cache")))))
+
 (defun egfx--cache-module-paths ()
   "Return candidate user-cache paths for a prebuilt `egfx-core' dynamic module."
-  (let* ((xdg-base
-          (or (let ((xdg (getenv "XDG_CACHE_HOME")))
-                (and xdg (not (string-empty-p xdg)) xdg))
-              (expand-file-name "~/.cache")))
-         (roots (delq nil
-                      (list (expand-file-name "emacs-gfx/native" xdg-base)
-                            (and (boundp 'etaf-install-native-directory)
-                                 (symbol-value 'etaf-install-native-directory))
-                            (expand-file-name "emacs-taf/native" xdg-base))))
-         (fname (format "egfx-core.%s" (egfx--module-extension)))
-         (rel (concat "egfx/" egfx--native-abi-version)))
-    (mapcar (lambda (root)
-              (expand-file-name fname (expand-file-name rel root)))
-            (cl-remove-duplicates roots :test #'equal))))
+  (list (expand-file-name
+         (format "egfx/%s/egfx-core.%s"
+                 egfx--native-abi-version
+                 (egfx--module-extension))
+         (egfx-native-cache-dir))))
 
 (defun egfx--discover-module-path ()
   "Locate the compiled `egfx-core' dynamic module on disk, or return nil."

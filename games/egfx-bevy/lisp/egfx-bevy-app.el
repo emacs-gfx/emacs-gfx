@@ -31,39 +31,21 @@
 (declare-function egfx-bevy--native-register-egfx "egfx-bevy-native" (host-ptr))
 
 (defun egfx-bevy--module-path ()
-  "Return expected path to `egfx-bevy-native' shared library."
-  (let ((ext (pcase system-type ('darwin "dylib") ('windows-nt "dll") (_ "so"))))
-    (and egfx-bevy--root
-         (expand-file-name (format "native/egfx-bevy-native.%s" ext) egfx-bevy--root))))
+  "Locate compiled `egfx-bevy-native' shared library on disk, or return nil."
+  (egfx-native-find-module 'egfx-bevy nil egfx-bevy--root))
 
 (defun egfx-bevy--load-module ()
   "Load `egfx-bevy-native' and register its `egfx-bevy' provider with `egfx'."
-  (cond
-   ((and egfx-bevy--module-loaded (featurep 'egfx-bevy-native))
-    (unless egfx-bevy--egfx-registered
-      (when (egfx-register-native-module #'egfx-bevy--native-register-egfx)
-        (setq egfx-bevy--egfx-registered t)))
-    (or (egfx-bevy--module-path) t))
-   ((not (and (boundp 'module-file-suffix) module-file-suffix))
-    (setq egfx-bevy--module-last-error "Emacs built without dynamic module support")
-    nil)
-   (t
-    (let ((p (egfx-bevy--module-path)))
-      (if (and p (file-exists-p p))
-          (condition-case err
-              (progn
-                (module-load p)
-                (setq egfx-bevy--module-loaded t
-                      egfx-bevy--module-last-error nil)
-                (when (egfx-register-native-module #'egfx-bevy--native-register-egfx)
-                  (setq egfx-bevy--egfx-registered t))
-                p)
-            (error
-             (setq egfx-bevy--module-last-error (error-message-string err))
-             nil))
-        (setq egfx-bevy--module-last-error
-              (format "Native module not built yet (run `make -C games/egfx-bevy native'): %s" p))
-        nil)))))
+  (let ((res (egfx-load-native-module
+              'egfx-bevy
+              :root-dir egfx-bevy--root
+              :check-fn (lambda () (or (featurep 'egfx-bevy-native)
+                                       (fboundp 'egfx-bevy--native-available-p)))
+              :register-fn #'egfx-bevy--native-register-egfx)))
+    (setq egfx-bevy--module-loaded (and (plist-get res :ok) t)
+          egfx-bevy--module-last-error (plist-get res :error)
+          egfx-bevy--egfx-registered (and (plist-get res :registered) t))
+    (and (plist-get res :ok) (or (plist-get res :path) t))))
 
 (defvar-local egfx-bevy--canvas nil)
 (defvar-local egfx-bevy--fps 0.0)

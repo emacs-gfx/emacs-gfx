@@ -493,5 +493,149 @@
     (should-not (egfx-grab-focus cv))
     (should-not (egfx-grab-focus cv t))))
 
+(ert-deftest egfx-test-hid-keymap-round-trip ()
+  ;; Canonical USB HID keycode <-> symbol round-trip across letters, digits,
+  ;; whitespace/editing, all 11 punctuation keys, F-keys, nav, and modifiers.
+  (let ((pairs
+         '((4 . a) (5 . b) (6 . c) (7 . d) (8 . e) (9 . f) (10 . g) (11 . h)
+           (12 . i) (13 . j) (14 . k) (15 . l) (16 . m) (17 . n) (18 . o)
+           (19 . p) (20 . q) (21 . r) (22 . s) (23 . t) (24 . u) (25 . v)
+           (26 . w) (27 . x) (28 . y) (29 . z)
+           (30 . \1) (31 . \2) (32 . \3) (33 . \4) (34 . \5)
+           (35 . \6) (36 . \7) (37 . \8) (38 . \9) (39 . \0)
+           (40 . return) (41 . escape) (42 . backspace) (43 . tab) (44 . space)
+           (45 . minus) (46 . equal) (47 . lbracket) (48 . rbracket) (49 . backslash)
+           (51 . semicolon) (52 . apostrophe) (53 . grave)
+           (54 . comma) (55 . period) (56 . slash)
+           (58 . f1) (59 . f2) (60 . f3) (61 . f4) (62 . f5) (63 . f6)
+           (64 . f7) (65 . f8) (66 . f9) (67 . f10) (68 . f11) (69 . f12)
+           (73 . insert) (74 . home) (75 . pageup) (76 . delete)
+           (77 . end) (78 . pagedown)
+           (79 . right) (80 . left) (81 . down) (82 . up)
+           (224 . lctrl) (225 . lshift) (226 . lalt) (227 . lsuper)
+           (228 . rctrl) (229 . rshift) (230 . ralt) (231 . rsuper))))
+    (dolist (pair pairs)
+      (should (eq (egfx-hid-key-name (car pair)) (cdr pair)))
+      (should (eql (egfx-hid-code (cdr pair)) (car pair))))
+    ;; 1-char string convenience and unknown inputs
+    (should (eql (egfx-hid-code "a") 4))
+    (should (eql (egfx-hid-code "1") 30))
+    (should (eql (egfx-hid-code "0") 39))
+    (should-not (egfx-hid-code 'unknown-key))
+    (should-not (egfx-hid-code 1))
+    (should-not (egfx-hid-key-name 9999))))
+
+(ert-deftest egfx-test-native-find-module-cache-and-loader ()
+  ;; Unified native module discovery finds cached binaries under XDG_CACHE_HOME
+  ;; for all catalog packages (including egfx-wgpu v2!) and respects precedence.
+  (let* ((tmp-xdg (make-temp-file "egfx-xdg-" t))
+         (empty-root (make-temp-file "egfx-empty-root-" t))
+         (local-root (make-temp-file "egfx-local-root-" t))
+         (explicit (make-temp-file "egfx-explicit-" nil ".bin"))
+         (ext (pcase system-type ('darwin "dylib") ('windows-nt "dll") (_ "so")))
+         (process-environment
+          (cons (concat "XDG_CACHE_HOME=" tmp-xdg) process-environment))
+         (cases
+          '((egfx         "3" "egfx-core")
+            (egfx-wgpu    "2" "egfx-wgpu-native")
+            (egfx-audio   "1" "egfx-audio-native")
+            (egfx-browser "2" "egfx-browser-webview")
+            (egfx-retro   "1" "egfx-retro-native")
+            (egfx-doom    "1" "egfx-doom-native")
+            (egfx-bevy    "1" "egfx-bevy-native"))))
+    (unwind-protect
+        (progn
+          (dolist (c cases)
+            (pcase-let* ((`(,pkg ,ver ,mod) c)
+                         (dir (expand-file-name
+                               (format "emacs-gfx/native/%s/%s" pkg ver) tmp-xdg))
+                         (path (expand-file-name (format "%s.%s" mod ext) dir)))
+              (make-directory dir t)
+              (write-region "stub" nil path nil 'silent)
+              (should (equal (egfx-native-find-module pkg nil empty-root) path))
+              (should (equal (egfx-native-find-module (symbol-name pkg) nil empty-root) path))))
+          ;; Precedence: explicit-file > <root-dir>/native/<mod>.<ext> > cache
+          (let* ((local-dir (expand-file-name "native" local-root))
+                 (local-bin (expand-file-name (format "egfx-wgpu-native.%s" ext) local-dir)))
+            (make-directory local-dir t)
+            (write-region "local" nil local-bin nil 'silent)
+            (should (equal (egfx-native-find-module 'egfx-wgpu explicit local-root) explicit))
+            (should (equal (egfx-native-find-module 'egfx-wgpu nil local-root) local-bin)))
+          ;; Loader respects :check-fn when already loaded and reports errors when missing
+          (let ((egfx-native-release-catalog
+                 (cons '(egfx-test-probe :module "egfx-probe-mod" :version "1" :repo "emacs-gfx/test")
+                       egfx-native-release-catalog)))
+            (let ((miss (egfx-load-native-module 'egfx-test-probe :root-dir empty-root)))
+              (should-not (plist-get miss :ok))
+              (should (stringp (plist-get miss :error))))
+            (let ((hit (egfx-load-native-module 'egfx-test-probe
+                                                :root-dir empty-root
+                                                :check-fn (lambda () t))))
+              (should (eq (plist-get hit :ok) t))
+              (should (plist-get hit :path))
+              (should-not (plist-get hit :error)))))
+      (ignore-errors (delete-file explicit))
+      (ignore-errors (delete-directory tmp-xdg t))
+      (ignore-errors (delete-directory empty-root t))
+      (ignore-errors (delete-directory local-root t)))))
+
+(ert-deftest egfx-test-install-native-sha256-and-mirrors ()
+  ;; Multi-mirror fallback from bundled native/manifest.json, SHA-256 verification
+  ;; (success + mismatch deletes file and signals egfx-error), and install-all.
+  (let* ((tmp-xdg (make-temp-file "egfx-inst-xdg-" t))
+         (tmp-pkg (make-temp-file "egfx-inst-pkg-" t))
+         (payload (expand-file-name "fake-module.bin" tmp-pkg))
+         (missing (expand-file-name "does-not-exist.bin" tmp-pkg))
+         (plat (egfx-native-platform))
+         (ext (pcase system-type ('darwin "dylib") ('windows-nt "dll") (_ "so")))
+         (process-environment
+          (cons (concat "XDG_CACHE_HOME=" tmp-xdg) process-environment))
+         (load-path (cons tmp-pkg load-path))
+         (egfx-native-release-catalog
+          '((egfx-test-ok   :module "egfx-test-ok-native"   :version "1" :repo "emacs-gfx/test")
+            (egfx-test-fail :module "egfx-test-fail-native" :version "1" :repo "emacs-gfx/test"))))
+    (unwind-protect
+        (let ((good-sha nil)
+              (bad-sha (make-string 64 ?0)))
+          (let ((coding-system-for-write 'no-conversion))
+            (write-region "fake-binary-payload-for-sha256-check" nil payload nil 'silent))
+          (setq good-sha
+                (with-temp-buffer
+                  (set-buffer-multibyte nil)
+                  (insert-file-contents-literally payload)
+                  (secure-hash 'sha256 (current-buffer))))
+          ;; Fake package + bundled native/manifest.json with dead mirror #1 + valid mirror #2
+          (write-region "(provide 'egfx-test-ok)\n" nil
+                        (expand-file-name "egfx-test-ok.el" tmp-pkg) nil 'silent)
+          (make-directory (expand-file-name "native" tmp-pkg) t)
+          (write-region
+           (format (concat "{\"schema\":1,\"package\":\"egfx-test-ok\","
+                           "\"modules\":[{\"name\":\"egfx-test-ok-native\",\"version\":\"1\","
+                           "\"platforms\":{\"%s\":{\"urls\":[\"file://%s\",\"file://%s\"],"
+                           "\"sha256\":\"%s\"}}}]}")
+                   plat missing payload good-sha)
+           nil (expand-file-name "native/manifest.json" tmp-pkg) nil 'silent)
+          (cl-letf (((symbol-function 'egfx-native-module-url)
+                     (lambda (pkg &optional _plat)
+                       (if (eq (if (stringp pkg) (intern pkg) pkg) 'egfx-test-ok)
+                           (concat "file://" payload)
+                         (concat "file://" missing)))))
+            ;; Matching SHA-256 succeeds after falling back from mirror #1 to mirror #2
+            (let ((dest (egfx-install-native 'egfx-test-ok t)))
+              (should (file-exists-p dest))
+              (should (string-suffix-p
+                       (format "egfx-test-ok/1/egfx-test-ok-native.%s" ext) dest))
+              ;; Mismatched SHA-256 signals egfx-error and deletes downloaded file
+              (should-error (egfx-install-native 'egfx-test-ok t bad-sha)
+                            :type 'egfx-error)
+              (should-not (file-exists-p dest)))
+            ;; egfx-install-all-native installs ok package and records failure without aborting
+            (let ((summary (egfx-install-all-native t)))
+              (should (assq 'egfx-test-ok (plist-get summary :installed)))
+              (should (file-exists-p (cdr (assq 'egfx-test-ok (plist-get summary :installed)))))
+              (should (assq 'egfx-test-fail (plist-get summary :failed))))))
+      (ignore-errors (delete-directory tmp-xdg t))
+      (ignore-errors (delete-directory tmp-pkg t)))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here
