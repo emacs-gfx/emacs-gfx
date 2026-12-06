@@ -31,6 +31,35 @@ All packages depend exclusively on stock GNU Emacs 29.1+ (zero external UI frame
 | **Windows** | Direct3D 11 / 12 + DXGI Flip Model + DirectComposition | DirectWrite + Direct2D + WIC | Edge `WebView2` (pure C COM) | WinMM (`waveOut`) |
 | **Linux** | Vulkan 1.0+ WSI (X11 / Wayland, GTK4 / GTK3) | Runtime `dlopen` Pango / Cairo / GdkPixbuf | `WebKitGTK` (runtime `dlopen`) | PulseAudio (`dlopen`) |
 
+## Showcase
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egfx-hero.webp" alt="EGFX Hero Showcase — Pure-Elisp 60 FPS Metal GPU interactive node graph and live spectrum inside GNU Emacs" width="100%">
+</p>
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egfx-browser.webp" alt="egfx-browser — Native OS WebView browser inside GNU Emacs with compact single-row inline tabs" width="100%">
+      <br><sub><strong>egfx-browser</strong> — Native OS WebView with Safari-style compact inline tabs, Link Hints, and Edit with Emacs</sub>
+    </td>
+    <td width="50%">
+      <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egfx-arcade.webp" alt="EGFX ARCADE — 24-title GPU cover-wall launcher inside GNU Emacs" width="100%">
+      <br><sub><strong>EGFX ARCADE</strong> — Unified 24-title GPU cover-wall launcher with bilingual UI, instant search, and playtime tracking</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/arcade-live-coding.webp" alt="Live-coding hot-reload — Editing tuning.el beside a running 60 FPS egfx-game GPU window" width="100%">
+      <br><sub><strong>Live-Coding Hot-Reload</strong> — Edit <code>tuning.el</code> beside a live 60 FPS <code>egfx-game</code> window and press <code>C-x C-s</code></sub>
+    </td>
+    <td width="50%">
+      <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/arcade-controls-modal.webp" alt="Shared centered floating controls and live keybinding customizer child-frame modal" width="100%">
+      <br><sub><strong>Centered Controls &amp; Keybindings</strong> — Bilingual floating child-frame guide (<code>?</code>) and arrow-first rebinding (<code>K</code>)</sub>
+    </td>
+  </tr>
+</table>
+
 ## Repository Layout & Projected Repositories
 
 Development, issues, and pull requests happen in this monorepo (`emacs-gfx/emacs-gfx`). Stable installation surfaces are projected automatically to five read-only GitHub repositories:
@@ -39,15 +68,15 @@ Development, issues, and pull requests happen in this monorepo (`emacs-gfx/emacs
 
 | Package | Path | Projected Repo | Description |
 | --- | --- | --- | --- |
-| **`egfx`** | [`packages/egfx`](packages/egfx) | [emacs-gfx/egfx](https://github.com/emacs-gfx/egfx) | Pure-Elisp 60 FPS GPU canvas, retained SDF scene protocol, floating child-frame occlusion hole-punching, relative Pointer Lock, native Gamepad, `< 1 ms` pipe events, prebuilt installer (`egfx-install-native`), and C/Rust Provider ABI (`egfx_abi.h` v3) |
-| **`egfx-audio`** | [`packages/egfx-audio`](packages/egfx-audio) | [emacs-gfx/egfx-audio](https://github.com/emacs-gfx/egfx-audio) | Zero-dependency OS-native streaming PCM sink and 32-voice stereo BGM/SFX mixer with global mute hook |
+| **`egfx`** | [`packages/egfx`](packages/egfx) | [emacs-gfx/egfx](https://github.com/emacs-gfx/egfx) | Pure-Elisp 60 FPS GPU canvas, retained SDF scene protocol, floating child-frame occlusion hole-punching, geometry sync coalescing (`egfx-with-sync-inhibited`), relative Pointer Lock, native Gamepad, `< 1 ms` pipe events, canonical USB HID keymap (`egfx-hid-code`), unified native loader (`egfx-load-native-module`), 1-click multi-mirror prebuilt installer (`egfx-install-all-native`), and single-header versioned C Provider ABI v3 (`egfx_abi.h`) |
+| **`egfx-audio`** | [`packages/egfx-audio`](packages/egfx-audio) | [emacs-gfx/egfx-audio](https://github.com/emacs-gfx/egfx-audio) | Zero-dependency OS-native streaming PCM sink and 32-voice stereo BGM/SFX mixer supporting WAV, OGG/Vorbis (`egfx-audio-load-ogg` / `egfx-audio-load-file`), procedural synthesis, and global mute hook (`egfx-audio-mute-hook`) |
 | **`egfx-wgpu`** | [`packages/egfx-wgpu`](packages/egfx-wgpu) | [emacs-gfx/egfx-wgpu](https://github.com/emacs-gfx/egfx-wgpu) | Zero-copy Rust `wgpu` direct-GPU provider with live WGSL hot-reload, PNG textures, 16K instanced 2D sprite batching, 3D depth meshes, and CRT/Bloom/Vignette post-processing |
 
 ### Applications (`apps/`)
 
 | Package | Path | Projected Repo | Description |
 | --- | --- | --- | --- |
-| **`egfx-browser`** | [`apps/egfx-browser`](apps/egfx-browser) | [emacs-gfx/egfx-browser](https://github.com/emacs-gfx/egfx-browser) | Cross-platform native OS WebView browser mounted inside Emacs windows with Link Hints, Edit with Emacs, Reader mode, SQLite history, adblock, and multi-profile isolation |
+| **`egfx-browser`** | [`apps/egfx-browser`](apps/egfx-browser) | [emacs-gfx/egfx-browser](https://github.com/emacs-gfx/egfx-browser) | Cross-platform native OS WebView browser mounted inside Emacs windows with Safari-style single-row compact tabs by default (`'compact`, plus `'sidebar`, `'popover`, `'none`), neutral default web fonts (`nil`; opt-in custom Latin/CJK typography), Link Hints, Edit with Emacs, Reader mode, SQLite history, adblock, and multi-profile isolation |
 
 ### Game Ecosystem (`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games))
 
@@ -55,11 +84,11 @@ All five layered game packages project together to **[emacs-gfx/egfx-games](http
 
 | Layer | Package | Path | Description |
 | --- | --- | --- | --- |
-| **L1 Foundation** | **`egfx-game`** | [`games/egfx-game`](games/egfx-game) | 60 Hz 2D GPU game framework (Sprite Atlases, Tiled `.tmj` tilemaps, collisions, particles, JSON saves, hot-reload, `M-x egfx-new-game`), shared modal guide & arrow-first keybinding customizer, and built-in 3-world platformer *Starlight Meadow* |
-| **L2 Runtime** | **`egfx-retro`** | [`games/egfx-retro`](games/egfx-retro) | Native Libretro console host (`mGBA`, `Snes9x`, `FCEUmm`, `TIC-80`, `WASM-4`, `2048`) with 1-click core/game installer (*Celeste Classic*, *Apotris*), 4-port Gamepad, TIFF save-state thumbnails, and rewind |
-| **L2 Runtime** | **`egfx-doom`** | [`games/egfx-doom`](games/egfx-doom) | Native C 3D DOOM / *Freedoom* FPS host with Pointer Lock mouse turning, Gamepad, 16-channel DMX digital SFX, and 1-click *Freedoom* WAD download |
-| **L2 Runtime** | **`egfx-bevy`** | [`games/egfx-bevy`](games/egfx-bevy) | Zero-copy Rust Bevy 0.15 ECS 3D host linking `egfx-wgpu-core` directly onto `egfx`, paired with a live Emacs ECS entity inspector |
-| **L3 Hub** | **`egfx-arcade`** | [`games/egfx-arcade`](games/egfx-arcade) | **EGFX ARCADE** unified GPU cover-wall launcher with integrated top bar, category filters, instant search, favorites, built-in WebGL2/WASM runner (with pure-Elisp COOP/COEP localhost server over optional `egfx-browser`), and global mute/hide |
+| **L1 Foundation** | **`egfx-game`** | [`games/egfx-game`](games/egfx-game) | 60 Hz 2D GPU game framework (Sprite Atlases, Tiled `.tmj` tilemaps, zero-GC fixed particle pools, built-in 5×7 pixel text `egfx-game-draw-text`, JSON saves, hot-reload, `M-x egfx-new-game`), shared `egfx-game-shell` (session registry, playtime tracking, decoupled Boss Key), `egfx-game-i18n` (`egfx-game-language`), modal guide & arrow-first key customizer, and two built-in 60 FPS GPU games: *Starlight Meadow* and *Neon Survivors* |
+| **L2 Runtime** | **`egfx-retro`** | [`games/egfx-retro`](games/egfx-retro) | Native Libretro console host supporting 12 official cores and 9 curated free/open-source games (1-click multi-file & ROM-less installer), Core Options v2, keyboard callback, 30s dirty SRAM auto-save, CRT/LCD shaders (`V`), visual `.tiff` save-slot picker (`S`), 4-port Gamepad, and rewind |
+| **L2 Runtime** | **`egfx-doom`** | [`games/egfx-doom`](games/egfx-doom) | Native C 3D DOOM / *Freedoom* (Phase 1 & Phase 2) FPS host with Pointer Lock mouse turning, Gamepad, pure-C MUS/FM (OPL2-style) background music + 16-channel DMX digital SFX, `-file` PWAD loading (`egfx-doom-play-pwad`), and 1-click *Freedoom* WAD download |
+| **L2 Runtime** | **`egfx-bevy`** | [`games/egfx-bevy`](games/egfx-bevy) | Zero-copy Rust Bevy 0.15 ECS 3D host featuring playable 5+ stage arcade game *Prism Orbit* (`M-x egfx-bevy-play`) with camera-relative controls, combo crystals, crimson sentinels, and real-time Emacs ECS level editing (`*egfx-bevy-ecs*`) |
+| **L3 Hub** | **`egfx-arcade`** | [`games/egfx-arcade`](games/egfx-arcade) | **EGFX ARCADE** unified 24-title bilingual GPU cover-wall launcher with integrated GPU top bar, category filters, instant search, favorites, real playtime tracking, decoupled Boss Key, and built-in WebGL2/WASM runner (fixed-port `47890` COOP/COEP localhost server with HTTP `Range`, `.gz`/`.br`, and persistent `localStorage`/`IndexedDB`) |
 
 ## Quick Start
 
@@ -75,7 +104,7 @@ Install any package directly with Emacs's built-in `package.el` from **`https://
 ;; M-x package-refresh-contents RET
 ;; M-x package-install RET egfx-browser RET   ;; native browser (+ egfx)
 ;; M-x package-install RET egfx-arcade RET    ;; full game suite (+ egfx/audio/wgpu/game/retro/doom)
-;; M-x egfx-install-native RET                ;; download verified prebuilt native modules
+;; M-x egfx-install-all-native RET            ;; 1-click install all SHA-256 verified prebuilt native modules
 ```
 
 ### Option 2: Build from Monorepo Source
@@ -106,14 +135,14 @@ make check
 ### Diagnostics, Demos & Local Data Paths
 
 - **Diagnostics**: Run `M-x egfx-doctor`, `M-x egfx-audio-doctor`, `M-x egfx-wgpu-doctor`, `M-x egfx-browser-doctor`, `M-x egfx-retro-doctor`, or `M-x egfx-doom-doctor` inside GUI Emacs.
-- **Interactive Showcases**: Load `packages/egfx/examples/egfx-hero-showcase.el` (`M-x egfx-hero-showcase`), run `M-x egfx-wgpu-demo`, or launch `M-x egfx-arcade`.
-- **Local storage**: Prebuilt binaries live in `~/.cache/emacs-gfx/native/`; user data lives under `~/.emacs.d/egfx-browser/profile/`, `~/.emacs.d/egfx-game/`, `~/.emacs.d/egfx-retro/`, and `~/.emacs.d/egfx-doom/`.
+- **Interactive Showcases**: Load `packages/egfx/examples/egfx-hero-showcase.el` (`M-x egfx-hero-showcase`), run `M-x egfx-wgpu-demo`, `M-x egfx-game-starlight-play`, `M-x egfx-game-neon-play`, `M-x egfx-bevy-play`, or launch `M-x egfx-arcade`.
+- **Local storage**: Prebuilt binaries live in `~/.cache/emacs-gfx/native/`; user data lives under `~/.emacs.d/egfx-browser/profile/`, `~/.emacs.d/egfx-game/`, `~/.emacs.d/egfx-retro/`, `~/.emacs.d/egfx-doom/`, and `~/.emacs.d/egfx-arcade/library.json`.
 
 ## Documentation & Contributing
 
 - **Online Manual & Showcase**: [https://emacs-gfx.github.io](https://emacs-gfx.github.io) (English & 简体中文)
 - **Official ELPA Archive**: [https://emacs-gfx.github.io/packages/](https://emacs-gfx.github.io/packages/)
-- **Game Ecosystem Guide**: [Game Ecosystem & EGFX ARCADE](https://emacs-gfx.github.io/game-ecosystem/) · [Building Games with `egfx-game`](https://emacs-gfx.github.io/egfx-game/)
+- **Game Ecosystem Guide**: [Game Ecosystem & EGFX ARCADE](https://emacs-gfx.github.io/game-ecosystem/) · [Building Games with `egfx-game`](https://emacs-gfx.github.io/egfx-game/) · [Adding Games to EGFX ARCADE](docs/adding-games.md)
 - **Native Provider Guide (C / Rust)**: [Native Providers](https://emacs-gfx.github.io/native-providers/)
 - **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for monorepo layout, checks (`make check`, `make archive`, `make site-build`), and commit conventions.
 - **Website Source**: [`site/`](site) (Astro + Starlight)
