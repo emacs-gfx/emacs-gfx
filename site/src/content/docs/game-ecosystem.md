@@ -53,14 +53,17 @@ M-x egfx-arcade
 - **Arrow-First Customizable Keybindings**: Local engines (`egfx-game`, `egfx-retro`, `egfx-doom`) register their own arrow-first schemas into `egfx-game-keys`. Press `K` (or `M-x egfx-game-keys-customize`) to rebind any action in a centered modal with instant live reload and JSON persistence (`~/.emacs.d/egfx-game/keybindings.json`).
 - **Global Mute & Hide**: Press `B` (`egfx-arcade-boss-key`) or click `隐藏` to mute audio, pause every running game, and return to code.
 
-## Zero-Compiler Prebuilt Distribution
+## Official ELPA Archive & Prebuilt Distribution
 
 Every native module (`egfx`, `egfx-audio`, `egfx-wgpu`, `egfx-browser`, `egfx-retro`, `egfx-doom`, `egfx-bevy`) is built across macOS (`arm64` + `x86_64`), Linux (`x86_64` + `arm64`), and Windows (`x86_64`) by the `native-modules.yml` release workflow with `module-load` smoke verification and SHA-256 manifests.
 
-Users without a local C or Rust toolchain can install any module directly from Emacs:
+Install the full suite and prebuilt modules directly from Emacs with zero local C or Rust toolchain:
 
 ```elisp
-M-x egfx-install-native
+(add-to-list 'package-archives '("egfx" . "https://emacs-gfx.github.io/packages/") t)
+;; M-x package-refresh-contents RET
+;; M-x package-install RET egfx-arcade RET
+;; M-x egfx-install-native RET
 ```
 
 Modules are verified against SHA-256 checksums, ad-hoc signed on macOS, and cached under `~/.cache/emacs-gfx/native/<package>/<version>/`.

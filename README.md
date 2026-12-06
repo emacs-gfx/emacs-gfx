@@ -11,13 +11,14 @@
 
 <p align="center">
   <a href="https://emacs-gfx.github.io"><img src="https://img.shields.io/badge/docs-emacs--gfx.github.io-0284c7" alt="Documentation"></a>
+  <a href="https://emacs-gfx.github.io/packages/"><img src="https://img.shields.io/badge/ELPA-emacs--gfx.github.io%2Fpackages-0284c7" alt="ELPA Archive"></a>
   <img src="https://img.shields.io/badge/Emacs-29.1%2B-0284c7" alt="Emacs 29.1+">
   <a href="https://t.me/vhkdzszh"><img src="https://img.shields.io/badge/Telegram-@vhkdzszh-26A5E4?logo=telegram&logoColor=white" alt="Telegram channel"></a>
   <a href="https://t.me/+4X48uOJC0KBkOWY1"><img src="https://img.shields.io/badge/Group-Telegram-26A5E4?logo=telegram&logoColor=white" alt="Telegram group"></a>
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io">Website &amp; Manual</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io">Website &amp; Manual</a> · <a href="https://emacs-gfx.github.io/packages/">ELPA Archive</a>
 </p>
 
 **Emacs GFX (`egfx`)** is the official monorepo for a standalone, hardware-accelerated native graphics engine, zero-copy OS child-view container host, native GUI web browser, and cross-platform 60 FPS game ecosystem for stock **GNU Emacs 29.1+**.
@@ -62,14 +63,29 @@ All five layered game packages project together to **[emacs-gfx/egfx-games](http
 
 ## Quick Start
 
+### Option 1: Official ELPA Package Archive (Recommended)
+
+Install any package directly with Emacs's built-in `package.el` from **`https://emacs-gfx.github.io/packages/`** — no local C or Rust toolchain required when paired with prebuilt native binaries:
+
+```elisp
+(require 'package)
+(add-to-list 'package-archives
+             '("egfx" . "https://emacs-gfx.github.io/packages/") t)
+(package-initialize)
+;; M-x package-refresh-contents RET
+;; M-x package-install RET egfx-browser RET   ;; native browser (+ egfx)
+;; M-x package-install RET egfx-arcade RET    ;; full game suite (+ egfx/audio/wgpu/game/retro/doom)
+;; M-x egfx-install-native RET                ;; download verified prebuilt native modules
+```
+
+### Option 2: Build from Monorepo Source
+
 ```sh
 git clone https://github.com/emacs-gfx/emacs-gfx.git
 cd emacs-gfx
 make native
 make check
 ```
-
-Or install prebuilt native modules directly inside GUI Emacs without a local C/Rust toolchain via `M-x egfx-install-native`.
 
 ```elisp
 ;; Core engine + native browser:
@@ -87,13 +103,19 @@ Or install prebuilt native modules directly inside GUI Emacs without a local C/R
 ;; M-x egfx-arcade
 ```
 
-Run `M-x egfx-doctor` and `M-x egfx-browser-doctor` inside GUI Emacs to verify native backend readiness.
+### Diagnostics, Demos & Local Data Paths
 
-## Documentation & Website
+- **Diagnostics**: Run `M-x egfx-doctor`, `M-x egfx-audio-doctor`, `M-x egfx-wgpu-doctor`, `M-x egfx-browser-doctor`, `M-x egfx-retro-doctor`, or `M-x egfx-doom-doctor` inside GUI Emacs.
+- **Interactive Showcases**: Load `packages/egfx/examples/egfx-hero-showcase.el` (`M-x egfx-hero-showcase`), run `M-x egfx-wgpu-demo`, or launch `M-x egfx-arcade`.
+- **Local storage**: Prebuilt binaries live in `~/.cache/emacs-gfx/native/`; user data lives under `~/.emacs.d/egfx-browser/profile/`, `~/.emacs.d/egfx-game/`, `~/.emacs.d/egfx-retro/`, and `~/.emacs.d/egfx-doom/`.
+
+## Documentation & Contributing
 
 - **Online Manual & Showcase**: [https://emacs-gfx.github.io](https://emacs-gfx.github.io) (English & 简体中文)
+- **Official ELPA Archive**: [https://emacs-gfx.github.io/packages/](https://emacs-gfx.github.io/packages/)
 - **Game Ecosystem Guide**: [Game Ecosystem & EGFX ARCADE](https://emacs-gfx.github.io/game-ecosystem/) · [Building Games with `egfx-game`](https://emacs-gfx.github.io/egfx-game/)
 - **Native Provider Guide (C / Rust)**: [Native Providers](https://emacs-gfx.github.io/native-providers/)
+- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for monorepo layout, checks (`make check`, `make archive`, `make site-build`), and commit conventions.
 - **Website Source**: [`site/`](site) (Astro + Starlight)
 - **Sibling Ecosystem**: [ETAF](https://etaf.top) optionally consumes `egfx` for GPU surfaces and hardware video overlays while `emacs-gfx` remains 100% standalone.
 

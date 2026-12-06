@@ -65,7 +65,8 @@ description: 挂载画布、保留式图元、自动避让连线、相机平移�
 - **属性补间**：`(egfx-animate cv 'parse :at '(120 180) :fill "#22c55e" :duration 0.3 :easing 'spring)` 自动以 60 FPS 补间位置、尺寸、透明度与十六进制颜色，结束后自动回收定时器。
 - **自定义帧循环**：`(egfx-on-frame cv (lambda (c elapsed dt) (egfx-draw c ...)) 60)` 驱动频谱、粒子与小游戏；传入 `nil` 立即停止并回归 0% CPU。
 
-## 直接像素流与零落盘截图
+## 直接像素流、零落盘截图与完整示例
 
 - `egfx-present-pixels` 支持从内存字节或原始像素文件（`:file`）直接呈现 `rgba8`、`bgra8`、`rgb24`、`gray8` 画面，零 Elisp 堆分配。
 - `(egfx-snapshot cv :format 'image)`（或 `'rgba8` / `'tiff`）在内存中直接抓取当前渲染画面，无需写磁盘。
+- 完整的首页同款交互示例（坐标网格、径向光晕、可拖拽节点、彩色弧线箭头与 60 FPS GPU 实时频谱）位于 `packages/egfx/examples/egfx-hero-showcase.el`，加载后执行 `M-x egfx-hero-showcase` 即可运行。

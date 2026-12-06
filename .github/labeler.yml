@@ -3,10 +3,25 @@
       - any-glob-to-any-file:
           - packages/egfx/**
 
+"pkg:egfx-audio":
+  - changed-files:
+      - any-glob-to-any-file:
+          - packages/egfx-audio/**
+
+"pkg:egfx-wgpu":
+  - changed-files:
+      - any-glob-to-any-file:
+          - packages/egfx-wgpu/**
+
 "pkg:egfx-browser":
   - changed-files:
       - any-glob-to-any-file:
           - apps/egfx-browser/**
+
+"pkg:egfx-games":
+  - changed-files:
+      - any-glob-to-any-file:
+          - games/**
 
 "native-abi":
   - changed-files:
@@ -19,4 +34,6 @@
       - any-glob-to-any-file:
           - site/**
           - design/**
+          - scripts/build-elpa-archive.py
           - README*.md
+          - CONTRIBUTING.md

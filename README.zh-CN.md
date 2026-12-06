@@ -11,13 +11,14 @@
 
 <p align="center">
   <a href="https://emacs-gfx.github.io/zh-cn/"><img src="https://img.shields.io/badge/docs-emacs--gfx.github.io-0284c7" alt="Documentation"></a>
+  <a href="https://emacs-gfx.github.io/packages/"><img src="https://img.shields.io/badge/ELPA-emacs--gfx.github.io%2Fpackages-0284c7" alt="ELPA Archive"></a>
   <img src="https://img.shields.io/badge/Emacs-29.1%2B-0284c7" alt="Emacs 29.1+">
   <a href="https://t.me/vhkdzszh"><img src="https://img.shields.io/badge/Telegram-@vhkdzszh-26A5E4?logo=telegram&logoColor=white" alt="Telegram channel"></a>
   <a href="https://t.me/+4X48uOJC0KBkOWY1"><img src="https://img.shields.io/badge/Group-Telegram-26A5E4?logo=telegram&logoColor=white" alt="Telegram group"></a>
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://emacs-gfx.github.io/zh-cn/">官网与参考手册</a>
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://emacs-gfx.github.io/zh-cn/">官网与参考手册</a> · <a href="https://emacs-gfx.github.io/packages/">ELPA 软件源</a>
 </p>
 
 **Emacs GFX（`egfx`）** 是面向原版 **GNU Emacs 29.1+** 的跨平台硬件加速原生图形引擎、零拷贝系统子视图容器宿主、原生 GUI 浏览器与 60 FPS 游戏生态 monorepo。
@@ -62,14 +63,29 @@
 
 ## 快速开始
 
+### 方式一：官方 ELPA 源一键安装（推荐）
+
+直接把官方 ELPA 源 **`https://emacs-gfx.github.io/packages/`** 加入 `package-archives`，配合预编译原生模块无需本机 C / Rust 编译器：
+
+```elisp
+(require 'package)
+(add-to-list 'package-archives
+             '("egfx" . "https://emacs-gfx.github.io/packages/") t)
+(package-initialize)
+;; M-x package-refresh-contents RET
+;; M-x package-install RET egfx-browser RET   ;; 原生浏览器（自动拉取 egfx）
+;; M-x package-install RET egfx-arcade RET    ;; 完整游戏套件（自动拉齐依赖包）
+;; M-x egfx-install-native RET                ;; 下载经 SHA-256 校验的预编译原生模块
+```
+
+### 方式二：从 Monorepo 源码构建
+
 ```sh
 git clone https://github.com/emacs-gfx/emacs-gfx.git
 cd emacs-gfx
 make native
 make check
 ```
-
-未安装 C / Rust 编译器的用户可直接在 GUI Emacs 中运行 `M-x egfx-install-native` 下载预编译原生模块。
 
 ```elisp
 ;; 核心引擎 + 原生浏览器：
@@ -87,13 +103,19 @@ make check
 ;; M-x egfx-arcade
 ```
 
-在 GUI Emacs 中运行 `M-x egfx-doctor` 与 `M-x egfx-browser-doctor` 检查三端原生后端状态。
+### 自检、演示与本地数据目录
 
-## 官网与文档
+- **后端自检**：在 GUI Emacs 中运行 `M-x egfx-doctor`、`M-x egfx-audio-doctor`、`M-x egfx-wgpu-doctor`、`M-x egfx-browser-doctor`、`M-x egfx-retro-doctor` 或 `M-x egfx-doom-doctor`。
+- **交互演示**：加载 `packages/egfx/examples/egfx-hero-showcase.el` 运行 `M-x egfx-hero-showcase`，或体验 `M-x egfx-wgpu-demo`、`M-x egfx-arcade`。
+- **本地存储路径**：预编译模块缓存在 `~/.cache/emacs-gfx/native/`；用户数据按包存放于 `~/.emacs.d/egfx-browser/profile/`、`~/.emacs.d/egfx-game/`、`~/.emacs.d/egfx-retro/` 与 `~/.emacs.d/egfx-doom/`。
+
+## 官网、文档与参与贡献
 
 - **双语官网与在线手册**：[https://emacs-gfx.github.io/zh-cn/](https://emacs-gfx.github.io/zh-cn/)（English / 简体中文）
+- **官方 ELPA 软件源**：[https://emacs-gfx.github.io/packages/](https://emacs-gfx.github.io/packages/)
 - **游戏生态与开发指南**：[游戏生态与 EGFX ARCADE](https://emacs-gfx.github.io/zh-cn/game-ecosystem/) · [用 `egfx-game` 开发 GPU 游戏](https://emacs-gfx.github.io/zh-cn/egfx-game/)
 - **原生 C / Rust Provider 开发指南**：[原生扩展指南](https://emacs-gfx.github.io/zh-cn/native-providers/)
+- **贡献指南**：见 [CONTRIBUTING.md](CONTRIBUTING.md)（monorepo 分层、`make check` / `make archive` / `make site-build` 与提交规范）
 - **网站源码**：[`site/`](site)（Astro + Starlight）
 - **兄弟生态**：[ETAF](https://etaf.top/zh-cn/) 在检测到 `egfx` 时以软可选方式接入硬件渲染与视频叠加，`emacs-gfx` 自身保持 100% 独立。
 

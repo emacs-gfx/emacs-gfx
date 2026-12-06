@@ -65,7 +65,8 @@ Supported item types: `:box`, `:circle`, `:line`, `:polyline`, `:curve`, `:trian
 - **Property tweens**: `(egfx-animate cv 'parse :at '(120 180) :fill "#22c55e" :duration 0.3 :easing 'spring)` runs smoothly at 60 FPS and stops its timer automatically on completion.
 - **Custom frame loops**: `(egfx-on-frame cv (lambda (c elapsed dt) (egfx-draw c ...)) 60)` drives dynamic visualizers and games. Call `(egfx-on-frame cv nil)` to return immediately to 0% idle CPU.
 
-## Direct Pixels and Snapshots
+## Direct Pixels, Snapshots & Live Showcase
 
 - Present raw pixel buffers (`rgba8`, `bgra8`, `rgb24`, `gray8`) from memory or directly from a raw file (`:file`) with zero Elisp heap allocation via `egfx-present-pixels`.
 - Capture rendered frames in memory without disk I/O via `(egfx-snapshot cv :format 'image)` (or `'rgba8` / `'tiff`).
+- For a full runnable example combining grid lines, radial gradients, draggable nodes, colored curved connectors, and a live 60 FPS GPU bar spectrum, load `packages/egfx/examples/egfx-hero-showcase.el` and run `M-x egfx-hero-showcase`.

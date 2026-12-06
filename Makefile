@@ -4,7 +4,7 @@ PYTHON ?= python3
 
 PACKAGES := packages/egfx packages/egfx-audio packages/egfx-wgpu apps/egfx-browser games/egfx-game games/egfx-retro games/egfx-doom games/egfx-bevy games/egfx-arcade
 
-.PHONY: all check compile test native clean autoloads site-build site-dev
+.PHONY: all check compile test native clean autoloads archive site-build site-dev
 
 all: check
 
@@ -38,8 +38,12 @@ native:
 autoloads:
 	$(PYTHON) scripts/dev-autoloads.py --root . --emacs "$(EMACS)"
 
+archive:
+	$(PYTHON) scripts/build-elpa-archive.py --out site/dist/packages --emacs "$(EMACS)" --verify
+
 site-build:
 	npm --prefix site run build
+	$(PYTHON) scripts/build-elpa-archive.py --out site/dist/packages --emacs "$(EMACS)" --verify
 
 site-dev:
 	npm --prefix site run dev

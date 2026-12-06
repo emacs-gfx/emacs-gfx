@@ -24,16 +24,22 @@ description: 基于 egfx 纯原生容器的跨平台 Emacs 内嵌浏览器（WKW
 
 ## 快速开始
 
+推荐通过[官方 ELPA 软件源](https://emacs-gfx.github.io/packages/)一键安装（配合预编译原生模块，无需本机 C 编译器）：
+
+```elisp
+(add-to-list 'package-archives '("egfx" . "https://emacs-gfx.github.io/packages/") t)
+;; M-x package-refresh-contents RET
+;; M-x package-install RET egfx-browser RET
+;; M-x egfx-install-native RET
+(require 'egfx-browser)
+(egfx-browser-open "https://emacs-gfx.github.io/zh-cn/")
+```
+
+或从源码目录构建：
+
 ```sh
 make -C /path/to/emacs-gfx/packages/egfx native-build
 make -C /path/to/emacs-gfx/apps/egfx-browser native
 ```
 
-```elisp
-(add-to-list 'load-path "/path/to/emacs-gfx/packages/egfx")
-(add-to-list 'load-path "/path/to/emacs-gfx/apps/egfx-browser")
-(require 'egfx-browser)
-(egfx-browser-open "https://emacs-gfx.github.io/zh-cn/")
-```
-
-执行 `M-x egfx-browser-doctor` 可检查当前平台原生引擎、SQLite 存储、活跃 Profile 与全部能力。
+执行 `M-x egfx-browser-doctor` 检查当前平台原生引擎、SQLite 存储、活跃 Profile 与全部能力。

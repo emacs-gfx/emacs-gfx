@@ -1,5 +1,11 @@
 # egfx-browser
 
+<p>
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://emacs-gfx.github.io/zh-cn/egfx-browser/">中文手册</a> · <a href="https://emacs-gfx.github.io/packages/">ELPA 源</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">主仓库</a>
+</p>
+
+> **只读投影仓库。** 本仓库镜像自 **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)** 的 `apps/egfx-browser/` 目录。所有 Issue 与 Pull Request 请提交至 **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**。
+
 面向 GNU Emacs 29.1+ 的跨平台原生 GUI 浏览器。
 
 `egfx-browser` 复用 `egfx` 的纯原生容器托管模式（`native-container` / `EGFX_GPU_NONE`），直接将操作系统内置的多进程浏览器引擎挂载进 Emacs 窗口，不打包 CEF、不修改 Emacs 二进制，也不做离屏像素拷贝：
@@ -21,18 +27,30 @@
 
 ## 安装
 
-### 从源码检出安装
+### 方式一：官方 ELPA 源一键安装（推荐）
+
+通过 Emacs 内置 `package.el` 自动安装 `egfx` 与 `egfx-browser`，配合预编译模块无需本机 C 编译器：
+
+```elisp
+(require 'package)
+(add-to-list 'package-archives
+             '("egfx" . "https://emacs-gfx.github.io/packages/") t)
+(package-initialize)
+;; M-x package-refresh-contents RET
+;; M-x package-install RET egfx-browser RET
+;; M-x egfx-install-native RET
+```
+
+### 方式二：源码编译
 
 ```sh
 git clone https://github.com/emacs-gfx/egfx.git
 git clone https://github.com/emacs-gfx/egfx-browser.git
+make -C egfx/native
+make -C egfx-browser/native
 ```
 
-或直接检出完整 monorepo：
-
-```sh
-git clone https://github.com/emacs-gfx/emacs-gfx.git
-```
+或检出完整 monorepo（`git clone https://github.com/emacs-gfx/emacs-gfx.git`）后执行 `make native`。
 
 ```elisp
 (add-to-list 'load-path "/path/to/egfx")
@@ -40,22 +58,29 @@ git clone https://github.com/emacs-gfx/emacs-gfx.git
 (require 'egfx-browser)
 ```
 
-## 构建与使用
-
-```sh
-make -C /path/to/egfx/native
-make -C /path/to/egfx-browser/native
-```
+## 快速开始与本地数据目录
 
 ```elisp
 (require 'egfx-browser)
-(egfx-browser-open "https://example.com")
+(egfx-browser-open "https://emacs-gfx.github.io/zh-cn/")
 ```
 
-运行 `M-x egfx-browser-doctor` 可查看当前平台的原生引擎、能力清单与模块加载状态。
+运行 `M-x egfx-browser-doctor` 检查当前平台的原生引擎、SQLite 存储、能力清单与模块加载状态。
+
+- Profile 与 SQLite 书签/历史：`~/.emacs.d/egfx-browser/profile/`（`egfx-browser-profile-directory`）
+- 下载目录：`~/Downloads/`（`egfx-browser-download-directory`）
+- 预编译原生模块缓存：`~/.cache/emacs-gfx/native/`
 
 ## 完整文档（人类与 Agent 通用）
 
 - 中文完整使用手册（含功能总索引、全按键表、Profile / 会话 / 广告拦截 / 剪藏教程）：[docs/manual.zh-CN.md](docs/manual.zh-CN.md)
 - 英文完整使用手册：[docs/manual.md](docs/manual.md)
 - 底层架构与平台细节：[docs/architecture.md](docs/architecture.md)
+
+## 参与贡献
+
+本仓库为只读投影。请前往主仓库 **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)** 提交 Issue 与 Pull Request，规范见 [CONTRIBUTING.md](https://github.com/emacs-gfx/emacs-gfx/blob/main/CONTRIBUTING.md)。
+
+## 许可
+
+GPL-3.0-or-later，见 [LICENSE](LICENSE)。

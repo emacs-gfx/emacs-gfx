@@ -1,15 +1,19 @@
-name: Site Build
+name: Site & ELPA Archive Build
 on:
   push:
     branches: [main]
     paths:
       - 'site/**'
       - 'design/**'
+      - 'scripts/build-elpa-archive.py'
+      - 'workspace.json'
       - '.github/workflows/site.yml'
   pull_request:
     paths:
       - 'site/**'
       - 'design/**'
+      - 'scripts/build-elpa-archive.py'
+      - 'workspace.json'
       - '.github/workflows/site.yml'
 
 permissions:
@@ -17,12 +21,9 @@ permissions:
 
 jobs:
   build:
-    name: Build Astro website
+    name: Build Astro website and ELPA archive
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: site
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-node@v4
@@ -30,5 +31,9 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: site/package-lock.json
-      - run: npm ci
-      - run: npm run build
+      - working-directory: site
+        run: npm ci
+      - working-directory: site
+        run: npm run build
+      - name: Build official package.el ELPA archive
+        run: python3 scripts/build-elpa-archive.py --out site/dist/packages

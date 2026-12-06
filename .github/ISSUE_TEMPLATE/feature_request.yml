@@ -1,5 +1,5 @@
 name: Feature request
-description: Suggest an improvement, new native backend capability, ABI addition, or app feature
+description: Suggest an improvement, new native backend capability, ABI addition, app feature, or game runtime enhancement
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
@@ -8,11 +8,13 @@ body:
     attributes:
       label: Target component
       options:
-        - "egfx (core 2D canvas / retained scene)"
-        - "egfx (OS container host / occlusion / input)"
+        - "egfx (core 2D canvas / retained scene / OS container host)"
+        - "egfx-audio (streaming PCM / mixer)"
+        - "egfx-wgpu (Rust wgpu GPU provider / WGSL)"
+        - "egfx-browser (native OS WebView browser)"
+        - "egfx-games (egfx-game / egfx-retro / egfx-doom / egfx-bevy / egfx-arcade)"
         - "egfx_abi.h (C / Rust native provider ABI)"
-        - "egfx-browser"
-        - "New native app or game integration"
+        - "ELPA package archive / prebuilt native binaries"
         - "Reference manual / website"
     validations:
       required: true

@@ -1,17 +1,17 @@
 ---
 title: Introduction & Installation
-description: Overview of the Emacs GFX ecosystem, platform backends, and installation from source.
+description: Overview of the Emacs GFX ecosystem, official ELPA package archive, prebuilt native binaries, and source builds.
 ---
 
 **Emacs GFX (`egfx`)** is an independent, modern native graphics engine and OS child-view container host for stock **GNU Emacs 29.1+**.
 
 Every package in this organization requires only stock GNU Emacs 29.1+ with zero external UI framework dependencies and zero OpenGL. Native rendering runs exclusively on each operating system's modern graphics stack:
 
-| Platform | Native GPU Pipeline | Text & Image Engine | Native Browser Engine (`egfx-browser`) |
-| --- | --- | --- | --- |
-| **macOS** | Cocoa + Metal (`CAMetalLayer`) | CoreText + ImageIO (sRGB) | `WKWebView` (`WebKit.framework`) |
-| **Windows** | Direct3D 11 + DXGI Flip Model + DirectComposition | DirectWrite + Direct2D + WIC | Edge `WebView2` (pure C COM) |
-| **Linux** | Vulkan 1.0+ WSI (X11 / Wayland, GTK4 & GTK3) | Runtime `dlopen` Pango / Cairo / GdkPixbuf | `WebKitGTK` (runtime `dlopen`) |
+| Platform | Native GPU Pipeline | Text & Image Engine | Native Browser Engine (`egfx-browser`) | Native Audio (`egfx-audio`) |
+| --- | --- | --- | --- | --- |
+| **macOS** | Cocoa + Metal (`CAMetalLayer`) | CoreText + ImageIO (sRGB) | `WKWebView` (`WebKit.framework`) | CoreAudio (`AudioQueue`) |
+| **Windows** | Direct3D 11 / 12 + DXGI Flip Model + DirectComposition | DirectWrite + Direct2D + WIC | Edge `WebView2` (pure C COM) | WinMM (`waveOut`) |
+| **Linux** | Vulkan 1.0+ WSI (X11 / Wayland, GTK4 & GTK3) | Runtime `dlopen` Pango / Cairo / GdkPixbuf | `WebKitGTK` (runtime `dlopen`) | PulseAudio (`dlopen`) |
 
 ## Packages & Projected Repositories
 
@@ -41,9 +41,33 @@ All five layered game packages project together into **[`emacs-gfx/egfx-games`](
 
 Emacs GFX has zero dependency on [ETAF](https://etaf.top/). It is built for all Emacs users (stock Emacs, Doom Emacs, Spacemacs, Org-mode workflows, and custom packages). ETAF optionally consumes `egfx` when present on `load-path` for GPU-accelerated canvas widgets, hardware video overlays, and real-time game rendering.
 
-## Quick Installation
+## Installation
 
-Clone the monorepo (recommended for development) or individual standalone repositories:
+### Option 1: Official ELPA Package Archive (Recommended)
+
+Emacs GFX publishes an official `package.el` ELPA archive at **[`https://emacs-gfx.github.io/packages/`](https://emacs-gfx.github.io/packages/)**. Paired with `M-x egfx-install-native`, it installs Elisp packages and SHA-256 verified prebuilt native binaries with zero local C or Rust compiler required:
+
+```elisp
+(require 'package)
+(add-to-list 'package-archives
+             '("egfx" . "https://emacs-gfx.github.io/packages/") t)
+(package-initialize)
+```
+
+Then inside GUI Emacs:
+
+```elisp
+M-x package-refresh-contents
+M-x package-install RET egfx-browser RET   ;; native browser (+ egfx)
+M-x package-install RET egfx-arcade RET    ;; full game suite (+ dependencies)
+M-x egfx-install-native                    ;; download prebuilt native dynamic modules
+```
+
+`egfx-install-native` fetches prebuilt modules for macOS (`arm64` / `x86_64`), Linux (`x86_64` / `arm64`), and Windows (`x86_64`), verifies SHA-256 digests, ad-hoc signs them on macOS, and caches them under `~/.cache/emacs-gfx/native/`.
+
+### Option 2: Build from Source
+
+Clone the monorepo (recommended for contributors) or individual standalone repositories:
 
 ```sh
 git clone https://github.com/emacs-gfx/emacs-gfx.git
@@ -59,21 +83,48 @@ Add the packages to your Emacs `init.el`:
 (add-to-list 'load-path "/path/to/emacs-gfx/apps/egfx-browser")
 (require 'egfx)
 (require 'egfx-browser)
+
+;; Optional: load the full game ecosystem
+(dolist (dir '("packages/egfx-audio" "packages/egfx-wgpu"
+               "games/egfx-game" "games/egfx-retro"
+               "games/egfx-doom" "games/egfx-bevy" "games/egfx-arcade"))
+  (add-to-list 'load-path (expand-file-name dir "/path/to/emacs-gfx")))
+(require 'egfx-arcade)
 ```
 
-### Build Prerequisites
+#### Source Build Prerequisites
 
-- **macOS**: Xcode Command Line Tools (`Metal.framework`, `CoreText`, `WebKit.framework` ship with macOS).
-- **Linux**: C11 compiler (`gcc` or `clang`) and Emacs 29.1+ headers. Vulkan, Pango, GdkPixbuf, and WebKitGTK are loaded dynamically via `dlopen` at runtime — no `-dev` graphics headers are required.
+- **macOS**: Xcode Command Line Tools (`Metal.framework`, `CoreText`, `AudioToolbox`, and `WebKit.framework` ship with macOS).
+- **Linux**: C11 compiler (`gcc` or `clang`) and Emacs 29.1+ headers. Vulkan, Pango, GdkPixbuf, PulseAudio, and WebKitGTK load dynamically via `dlopen` at runtime — no `-dev` graphics headers are required.
 - **Windows**: MinGW-w64 `gcc` and Edge WebView2 Runtime (preinstalled on Windows 10/11).
+- **Optional Rust crates (`egfx-wgpu`, `egfx-bevy`)**: Rust `cargo` toolchain when compiling from source.
 
-### Verify Installation
+## Verify Installation & Interactive Demos
 
-Inside GUI Emacs, run:
+Run the package diagnostics inside GUI Emacs to check native GPU acceleration, display scale factor, `< 1 ms` OS pipe wakeup, audio sinks, and module readiness:
 
 ```elisp
 M-x egfx-doctor
+M-x egfx-audio-doctor
+M-x egfx-wgpu-doctor
 M-x egfx-browser-doctor
+M-x egfx-retro-doctor
+M-x egfx-doom-doctor
 ```
 
-Both commands inspect GPU acceleration, display scale factor, `< 1 ms` OS pipe wakeup, and dynamic module availability.
+Try the live demos right away:
+
+- `M-x egfx-hero-showcase` (from `packages/egfx/examples/egfx-hero-showcase.el`) — the draggable architecture graph & 60 FPS GPU spectrum shown on the homepage
+- `M-x egfx-browser-open` — open any URL inside a native OS WebView buffer
+- `M-x egfx-arcade` — open the **EGFX ARCADE** cover-wall launcher
+
+## Local Data & Cache Directories
+
+| Data | Default Path | Customization Variable |
+| --- | --- | --- |
+| Prebuilt native modules | `~/.cache/emacs-gfx/native/<pkg>/<ver>/` | `XDG_CACHE_HOME` |
+| `egfx-browser` profiles & SQLite DB | `~/.emacs.d/egfx-browser/profile/` | `egfx-browser-profile-directory` |
+| `egfx-browser` downloads | `~/Downloads/` | `egfx-browser-download-directory` |
+| Game keybindings & `egfx-game` saves | `~/.emacs.d/egfx-game/keybindings.json` | `egfx-game-keys-file` |
+| Libretro ROMs / saves / system files | `~/.emacs.d/egfx-retro/{roms,saves,system}/` | `egfx-retro-{roms,saves,system}-directory` |
+| Freedoom WADs & saves | `~/.emacs.d/egfx-doom/{wads,saves}/` | `egfx-doom-{wads,saves}-directory` |

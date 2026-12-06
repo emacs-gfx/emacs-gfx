@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a bug in egfx, egfx-browser, native GPU backends, ABI v3, or docs
+description: Report a bug in any EGFX package, native GPU/audio backend, game runtime, ELPA archive, or docs
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -7,15 +7,23 @@ body:
     attributes:
       value: |
         Thanks for reporting an issue in **Emacs GFX (EGFX)**!
-        Please select the affected package and GPU backend below so maintainers can triage it quickly.
+        Please select the affected component and OS backend below so maintainers can triage it quickly.
   - type: dropdown
     id: package
     attributes:
       label: Affected component
       options:
-        - "egfx (core canvas / scene / host)"
+        - "egfx (core canvas / scene / host / egfx-install-native)"
+        - "egfx-audio (CoreAudio / WinMM / PulseAudio mixer)"
+        - "egfx-wgpu (Rust wgpu GPU provider / WGSL / sprites)"
         - "egfx-browser (WKWebView / WebView2 / WebKitGTK)"
+        - "egfx-game / Starlight Meadow"
+        - "egfx-retro (Libretro console host)"
+        - "egfx-doom (DOOM / Freedoom FPS host)"
+        - "egfx-bevy (Bevy ECS 3D host)"
+        - "egfx-arcade (EGFX ARCADE launcher / WebGL runner)"
         - "egfx_abi.h (C / Rust native provider ABI)"
+        - "ELPA package archive (emacs-gfx.github.io/packages)"
         - "site / reference manual (emacs-gfx.github.io)"
         - "monorepo / build / CI"
     validations:
@@ -26,7 +34,7 @@ body:
       label: OS & GPU backend
       options:
         - "macOS — Metal (CAMetalLayer)"
-        - "Windows — Direct3D 11 + DirectComposition"
+        - "Windows — Direct3D 11 / 12 + DirectComposition"
         - "Linux — Vulkan WSI (Wayland / PGTK)"
         - "Linux — Vulkan WSI (X11 / GTK3)"
         - "Fallback / non-GPU (image / Kitty / terminal)"
@@ -36,7 +44,7 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Emacs version, OS version, architecture, display scale (`emacs-version`, `system-type`, `egfx-capabilities`)
+      description: Emacs version, OS version, architecture, display scale (`emacs-version`, `system-type`, `M-x egfx-doctor`)
       placeholder: "Emacs 30.2, macOS 15 arm64 (2x Retina), egfx native-gpu"
     validations:
       required: true
@@ -50,6 +58,6 @@ body:
   - type: textarea
     id: repro
     attributes:
-      label: Steps to reproduce / backtrace
-      description: Minimal Elisp snippet, build log, or `(egfx-capabilities)` / `*Backtrace*` output.
+      label: Steps to reproduce / doctor output / backtrace
+      description: Minimal Elisp snippet, build log, or `M-x egfx-*-doctor` / `*Backtrace*` output.
       render: text

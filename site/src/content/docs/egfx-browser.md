@@ -24,16 +24,22 @@ No CEF bundling, no Emacs binary patching, zero GPU swapchain allocation, and ze
 
 ## Quick Start
 
+Install from the [Official ELPA Package Archive](https://emacs-gfx.github.io/packages/) (recommended, zero local compiler needed):
+
+```elisp
+(add-to-list 'package-archives '("egfx" . "https://emacs-gfx.github.io/packages/") t)
+;; M-x package-refresh-contents RET
+;; M-x package-install RET egfx-browser RET
+;; M-x egfx-install-native RET
+(require 'egfx-browser)
+(egfx-browser-open "https://emacs-gfx.github.io")
+```
+
+Or compile from a source checkout:
+
 ```sh
 make -C /path/to/emacs-gfx/packages/egfx native-build
 make -C /path/to/emacs-gfx/apps/egfx-browser native
-```
-
-```elisp
-(add-to-list 'load-path "/path/to/emacs-gfx/packages/egfx")
-(add-to-list 'load-path "/path/to/emacs-gfx/apps/egfx-browser")
-(require 'egfx-browser)
-(egfx-browser-open "https://emacs-gfx.github.io")
 ```
 
 Run `M-x egfx-browser-doctor` to inspect engine readiness, SQLite storage, active profile, and capabilities.

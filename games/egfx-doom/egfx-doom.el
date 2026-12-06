@@ -6,7 +6,7 @@
 ;; Version: 0.1.0
 ;; Package-Requires: ((emacs "29.1") (egfx "0.1.0") (egfx-game "0.1.0"))
 ;; Keywords: games, multimedia, gpu
-;; URL: https://github.com/emacs-gfx/egfx-doom
+;; URL: https://github.com/emacs-gfx/egfx-games
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 

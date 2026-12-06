@@ -1,5 +1,11 @@
 # egfx-browser
 
+<p>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io/egfx-browser/">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">ELPA Archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
+</p>
+
+> **Read-only projection.** This repository mirrors `apps/egfx-browser/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Please open all issues and pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
+
 Cross-platform native GUI web browser inside GNU Emacs 29.1+.
 
 `egfx-browser` mounts each operating system's built-in multi-process browser engine directly inside an Emacs window through `egfx`'s GPU-less native container host (`native-container` / `EGFX_GPU_NONE`) — zero CEF bundling, zero Emacs binary patching, and zero pixel-copy overhead:
@@ -21,18 +27,35 @@ Cross-platform native GUI web browser inside GNU Emacs 29.1+.
 
 ## Installation
 
-### From a source checkout
+### Option 1: Official ELPA Package Archive (Recommended)
+
+Installs `egfx` and `egfx-browser` automatically via Emacs's built-in `package.el` (no local C compiler needed when paired with prebuilt native binaries):
+
+```elisp
+(require 'package)
+(add-to-list 'package-archives
+             '("egfx" . "https://emacs-gfx.github.io/packages/") t)
+(package-initialize)
+;; M-x package-refresh-contents RET
+;; M-x package-install RET egfx-browser RET
+;; M-x egfx-install-native RET
+```
+
+### Option 2: From Source
 
 ```sh
 git clone https://github.com/emacs-gfx/egfx.git
 git clone https://github.com/emacs-gfx/egfx-browser.git
+make -C egfx/native
+make -C egfx-browser/native
 ```
 
-Or clone the monorepo:
+Or clone the full monorepo (`git clone https://github.com/emacs-gfx/emacs-gfx.git`) and run `make native`.
 
-```sh
-git clone https://github.com/emacs-gfx/emacs-gfx.git
-```
+Build prerequisites:
+- **macOS**: Xcode Command Line Tools (`WebKit.framework` ships with macOS).
+- **Linux**: C11 compiler + runtime `libwebkit2gtk-4.1-0` (or `libwebkit2gtk-4.0-37`); no `-dev` headers required.
+- **Windows**: MinGW-w64 `gcc` and Edge WebView2 Runtime (preinstalled on Windows 10/11).
 
 ```elisp
 (add-to-list 'load-path "/path/to/egfx")
@@ -40,28 +63,18 @@ git clone https://github.com/emacs-gfx/emacs-gfx.git
 (require 'egfx-browser)
 ```
 
-## Prerequisites & Build
-
-1. Build `egfx`'s native module:
-   ```sh
-   make -C /path/to/egfx/native
-   ```
-2. Build `egfx-browser`'s native WebView module:
-   ```sh
-   make -C /path/to/egfx-browser/native
-   ```
-   - macOS: Xcode Command Line Tools (`WebKit.framework` is built into macOS).
-   - Linux: runtime `libwebkit2gtk-4.1-0` (or `libwebkit2gtk-4.0-37`) and GTK3 Emacs; no `-dev` headers required.
-   - Windows: MinGW-w64 `gcc` and Edge WebView2 Runtime (preinstalled on Windows 10/11).
-
-## Quick Start
+## Quick Start & Local Storage
 
 ```elisp
 (require 'egfx-browser)
-(egfx-browser-open "https://example.com")
+(egfx-browser-open "https://emacs-gfx.github.io")
 ```
 
-Run `M-x egfx-browser-doctor` to inspect native module, engine, and capability readiness.
+Run `M-x egfx-browser-doctor` to inspect native module, engine, SQLite, and capability readiness.
+
+- Profiles & SQLite history/bookmarks: `~/.emacs.d/egfx-browser/profile/` (`egfx-browser-profile-directory`)
+- Downloads: `~/Downloads/` (`egfx-browser-download-directory`)
+- Prebuilt native modules: `~/.cache/emacs-gfx/native/`
 
 ## Documentation (Humans & AI Agents)
 
@@ -69,3 +82,11 @@ Run `M-x egfx-browser-doctor` to inspect native module, engine, and capability r
 - [完整使用手册（中文）](docs/manual.zh-CN.md) — 面向人类与 AI Agent 的全功能索引、快捷键总表、多 Profile / 会话 / 广告拦截 / 剪藏实战教程。
 - [Architecture](docs/architecture.md) — layering, `egfx` native container protocol, and platform backends.
 - [中文简介](README.zh-CN.md)
+
+## Contributing
+
+This repository is a read-only projection. Please open issues and pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)** following [CONTRIBUTING.md](https://github.com/emacs-gfx/emacs-gfx/blob/main/CONTRIBUTING.md).
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

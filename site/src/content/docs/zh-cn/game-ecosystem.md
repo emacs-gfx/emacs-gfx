@@ -49,18 +49,21 @@ M-x egfx-arcade
 ```
 
 - **一体式 GPU 顶栏与底部详情栏**：顶部 62 px GPU 导航栏集成 `EGFX ARCADE` 标识、实时带计数的分段筛选（`全部` / `本地` / `网页` / `收藏`）、带清除按钮的交互搜索框（`/`）与 `按键` / `隐藏` 快捷操作；底部详情栏常驻展示当前选中作品的简介、按键、收藏切换与启动按钮。
-- **开箱直入与按需说明**：点击启动后直接进入游戏画面并即时响应方向键与跳跃，不再弹窗遮挡；游玩中随时按 `?` 呼出居中说明弹窗，按 `ESC` 归还键盘焦点给 Emacs。
+- **开箱直入与按需说明**：点击启动后直接进入游戏画面并即时响应方向键与跳跃，无启动弹窗遮挡；游玩中随时按 `?` 呼出居中说明弹窗，按 `ESC` 归还键盘焦点给 Emacs。
 - **方向键优先与注册制改键**：所有本地引擎（`egfx-game`、`egfx-retro`、`egfx-doom`）向 `egfx-game-keys` 注册默认方向键方案，按 `K`（或 `M-x egfx-game-keys-customize`）打开居中改键弹窗，改完立即生效并持久化到 `~/.emacs.d/egfx-game/keybindings.json`。
 - **全局静音隐藏**：按 `B`（`egfx-arcade-boss-key`）或点击右上角 `隐藏`，即可静音并暂停所有运行中的游戏并切回代码 buffer。
 
-## 零编译环境预编译分发
+## 官方 ELPA 源与预编译分发
 
 全部 7 个原生动态模块（`egfx`、`egfx-audio`、`egfx-wgpu`、`egfx-browser`、`egfx-retro`、`egfx-doom`、`egfx-bevy`）均已纳入 `native-modules.yml` 三端 CI 矩阵（macOS `arm64` + `x86_64`、Linux `x86_64` + `arm64`、Windows `x86_64`），编译后自动执行 `module-load` 冒烟校验并产出 SHA-256 清单。
 
-未安装 C / Rust 编译器的用户可直接在 Emacs 内一键拉取预编译模块：
+未安装 C / Rust 编译器的用户可直接从官方 ELPA 软件源安装并一键拉取预编译模块：
 
 ```elisp
-M-x egfx-install-native
+(add-to-list 'package-archives '("egfx" . "https://emacs-gfx.github.io/packages/") t)
+;; M-x package-refresh-contents RET
+;; M-x package-install RET egfx-arcade RET
+;; M-x egfx-install-native RET
 ```
 
 下载产物经 SHA-256 校验（macOS 自动附带 ad-hoc 签名）后缓存到 `~/.cache/emacs-gfx/native/<package>/<version>/`。
