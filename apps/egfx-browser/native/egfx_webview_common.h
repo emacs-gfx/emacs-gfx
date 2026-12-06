@@ -1,0 +1,91 @@
+/* egfx_webview_common.h --- Pure-C shared WebView protocol & JS helpers  -*- c-file-style: "linux" -*-
+
+   Zero-dependency ISO C11 utilities shared across macOS WKWebView, Linux
+   WebKitGTK, and Windows Edge WebView2 backends so web-message parsing,
+   bootstrap script assembly, find/mute JS snippets, and rule hashing
+   never diverge across operating systems.
+
+   Copyright (C) 2026  ETAF contributors
+   SPDX-License-Identifier: GPL-3.0-or-later  */
+
+#ifndef EGFX_WEBVIEW_COMMON_H
+#define EGFX_WEBVIEW_COMMON_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Structured classification of incoming JS -> native `egfx' web messages. */
+typedef enum {
+	EGFX_WV_MSG_CUSTOM = 0,
+	EGFX_WV_MSG_FIND,
+	EGFX_WV_MSG_AUDIO,
+	EGFX_WV_MSG_STATE,
+	EGFX_WV_MSG_MALFORMED
+} egfx_wv_msg_kind_t;
+
+typedef struct {
+	egfx_wv_msg_kind_t kind;
+	union {
+		struct {
+			bool found;
+			int  active_index;
+			int  total;
+		} find;
+		struct {
+			bool playing;
+			bool muted;
+			bool has_muted;
+		} audio;
+		struct {
+			bool editable;
+			bool selection;
+			bool user_initiated;
+		} state;
+	} as;
+} egfx_wv_web_msg_t;
+
+/* Parse an incoming web-message string from the page JS bridge:
+     - `egfx:find:<found>:<idx>:<total>' or `egfx:find:<idx>:<total>'
+     - `egfx:audio:<playing>:<muted>' or `egfx:audio:<playing>'
+     - `egfx:st:<ed><sel>[<user>]' or `egfx:st:<ed>:<sel>[:<user>]'
+     - Any other non-NULL string -> EGFX_WV_MSG_CUSTOM (pass-through)
+     - NULL or malformed internal message -> EGFX_WV_MSG_MALFORMED
+   OUT may be NULL if only the classification kind is needed. */
+egfx_wv_msg_kind_t egfx_wv_parse_web_message (const char *msg,
+                                              egfx_wv_web_msg_t *out);
+
+/* Assemble the complete 5-part document-start bootstrap JS into a newly
+   allocated NUL-terminated buffer (caller frees).  Writes byte length into
+   *OUT_LEN when non-NULL.  Returns NULL on allocation failure. */
+char       *egfx_wv_build_bootstrap_js (size_t *out_len);
+
+/* Build a JS expression invoking `window.__egfxBridge.find(query, back, cs)'
+   with safe JS string literal escaping (quotes, backslashes, controls, and
+   UTF-8 U+2028/U+2029 separators; other UTF-8 preserved verbatim).
+   Returns a malloc'd string (caller frees), or NULL when QUERY is NULL or
+   allocation fails.  Evaluates to boolean true when the bridge handled find,
+   or false if `__egfxBridge' is absent (allowing native fallback). */
+char       *egfx_wv_build_find_js (const char *query,
+                                   bool backward,
+                                   bool case_sensitive);
+
+/* Static JS snippet clearing in-page find highlights and selection. */
+const char *egfx_wv_find_clear_js (void);
+
+/* Static JS snippet toggling HTMLMediaElement mute via `__egfxBridge'. */
+const char *egfx_wv_set_muted_js (bool muted);
+
+/* Deterministic 64-bit FNV-1a hash of NUL-terminated string S (or offset
+   basis when S is NULL/empty), used to cache compiled content rule lists. */
+uint64_t    egfx_wv_fnv1a_64 (const char *s);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* EGFX_WEBVIEW_COMMON_H */

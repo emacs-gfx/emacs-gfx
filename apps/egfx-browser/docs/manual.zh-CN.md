@@ -48,9 +48,9 @@
 
 - **导航与地址栏**：矢量后退 / 前进（不可用时自动柔暗且取消 hover 高亮，与键盘 `l`/`r`、macOS 触摸板双指滑共用历史栈）、刷新 / 停止（Shift+点击或 `C-u g` 绕过 HTTP 缓存硬刷新）、居中胶囊地址栏（含状态徽标、`↗` 悬停链接预览与星标收藏按钮）、矢量声音开关（`m`）、缩放 `[120%]`、查找计数 `[/词 3/17]`、下载进度与 `≡` 菜单按钮。
 - **四种可配置 Tab 展示风格**（通过 `egfx-browser-tab-style` 配置，或随时按 `M y` / `M-x egfx-browser-tab-style-set` 实时切换）：
-  1. **`'sidebar`（默认，Arc / Zen 风格可折叠垂直侧边栏）**：顶栏最左侧提供带数量显示的侧边栏按钮（点击或按 `v` / `s-b` 瞬时展开/收起）。侧边栏无多余表头与 mode-line，完整显示中英文标题、置顶分组、音频/无痕/Profile 图标、单击切换、`×`/中键关闭与 `+ New Tab`，宽度与停靠边由 `egfx-browser-sidebar-width`、`egfx-browser-sidebar-side` 控制。
-  2. **`'popover`（居中悬浮 Tab 卡片）**：顶栏右侧展示 `[N ▾]` 标签计数按钮，点击或按 `v` 在浏览器窗口正中央弹出 `child-frame` 悬浮标签列表，绝不挤压网页或视频画面。支持鼠标点击/`×`、数字 `1`–`9` 直达、`j`/`k`/`RET`、`d` 关闭、`x` 固定、`t` 新建，`ESC` 或点外部即收起。
-  3. **`'compact`（Safari 紧凑单行融合栏）**：将全部标签融入顶部同一行，当前标签自动展开为可编辑地址胶囊，其余标签以紧凑可点击胶囊并排展示（带 `×` 关闭与 `+` 新建，超出宽度自动收进 `[+N ▾]` 悬浮卡片）。
+  1. **`'compact`（默认，Safari 紧凑单行融合栏）**：将全部标签融入顶部同一行，当前标签自动展开为可编辑地址胶囊，其余标签以紧凑可点击胶囊并排展示（带 `×` 关闭与 `+` 新建，超出宽度自动收进 `[+N ▾]` 悬浮卡片）。
+  2. **`'sidebar`（Arc / Zen 风格可折叠垂直侧边栏）**：顶栏最左侧提供带数量显示的侧边栏按钮（点击或按 `v` / `s-b` 瞬时展开/收起）。侧边栏无多余表头与 mode-line，完整显示中英文标题、置顶分组、音频/无痕/Profile 图标、单击切换、`×`/中键关闭与 `+ New Tab`，宽度与停靠边由 `egfx-browser-sidebar-width`、`egfx-browser-sidebar-side` 控制。
+  3. **`'popover`（居中悬浮 Tab 卡片）**：顶栏右侧展示 `[N ▾]` 标签计数按钮，点击或按 `v` 在浏览器窗口正中央弹出 `child-frame` 悬浮标签列表，绝不挤压网页或视频画面。支持鼠标点击/`×`、数字 `1`–`9` 直达、`j`/`k`/`RET`、`d` 关闭、`x` 固定、`t` 新建，`ESC` 或点外部即收起。
   4. **`'none`（极简模式）**：顶部只保留单行导航地址栏，搭配你原有的 Emacs `tab-bar-mode` 或 `V` / `s-1..9` / `C-<tab>` 切换。
 
 ### 2.3 无感自动焦点与透传（`C-z`）
@@ -223,7 +223,7 @@ console.log("egfx-browser userscript active");
 
 改完文件后按 `G U`（`egfx-browser-userscripts-reload`）即刻热重载，按 `G u` 查看全部生效脚本与样式。
 - **原生优先暗色模式 + 内置 Dark Reader 引擎（`d`、`G D`）**：默认 `egfx-browser-dark-mode` 为 `'auto`（跟随 Emacs 主题明暗），引擎 `egfx-browser-dark-mode-engine` 默认 `'darkreader`（原生暗色站如 GitHub、crates.io、MDN 直接走系统 `prefers-color-scheme: dark` 原版暗色，0 篡改；纯浅色站自动启用内置 MIT 开源 Dark Reader 动态引擎，按感知色阶重算对比度并可调亮度/对比度/护眼暖色 `sepia`）。按 `d` 记住单站明暗，`C-u d` 切全局策略，`G D` 随时切换引擎（`'darkreader` / `'native` / `'force-darkreader`）。
-- **内置中英文网页字体插件（`a`、`G f`、`G r`）**：按 `a` 一键把当前站点的正文与代码块切换为你配置的中英文字体并按域名持久化记住（`C-u a` 切换全局默认开启 `'always` / 按需 `'manual`），地址栏亮出 `Aa` 徽标；内置图标字体 / PUA 图标字符 / SVG / KaTeX / MathJax 双重保护，换字体绝不把图标变成方框 `□`。默认采用 `PragmataPro` + `LXGW WenKai`（代码块 `PragmataPro` + `LXGW WenKai Mono`）；按 `G f` 可随时切换预设（`pragmata-wenkai`、`emacs-frame` 自动同步 Emacs 当前字体、`inter-pingfang`、`georgia-songti`、`jetbrains-wenkai`）或从系统已装字体交互式自选，即时生效无需刷页。
+- **内置中英文网页字体插件（`a`、`G f`、`G r`）**：按 `a` 一键把当前站点的正文与代码块切换为你配置的中英文字体并按域名持久化记住（`C-u a` 切换全局默认开启 `'always` / 按需 `'manual`），地址栏亮出 `Aa` 徽标；内置图标字体 / PUA 图标字符 / SVG / KaTeX / MathJax 双重保护，换字体绝不把图标变成方框 `□`。默认字族变量为 `nil`（沿用系统中性回退栈）；按 `G f` 可随时切换预设（`pragmata-wenkai`、`emacs-frame` 自动同步 Emacs 当前字体、`inter-pingfang`、`georgia-songti`、`jetbrains-wenkai`）或从系统已装字体交互式自选，即时生效无需刷页。
 - **阅读模式（`R`）**：按 `R` 在页内展开采用你所配字体栈的净读视图，再按 `R` 无刷新退出；按 `C-u R` 把抽取后的文章直接导入原生 Emacs buffer 阅读。
 
 ### 4.6 Emacs 深度生态融合
@@ -263,7 +263,7 @@ console.log("egfx-browser userscript active");
 
 ## 6. 常用配置参考（`defcustom`）
 
-- **外观、暗色与自定义字体**：`egfx-browser-tab-style`（`'sidebar`/`'popover`/`'compact`/`'none`）、`egfx-browser-sidebar-width`（`28`）、`egfx-browser-sidebar-side`（`'left`/`'right`）、`egfx-browser-tab-max-width`（`18`）、`egfx-browser-popover-auto-search`（`t`）、`egfx-browser-menu-display`（`'child-frame`/`'side-window`）、`egfx-browser-dark-mode`（`'auto`/`'always`/`'never`）、`egfx-browser-dark-mode-engine`（`'darkreader`/`'native`/`'force-darkreader`）、`egfx-browser-dark-mode-brightness`（`100`）、`egfx-browser-dark-mode-contrast`（`100`）、`egfx-browser-dark-mode-sepia`（`0`）、`egfx-browser-font-override`（`'manual`/`'always`/`'never`）、`egfx-browser-font-latin`、`egfx-browser-font-cjk`、`egfx-browser-font-mono-latin`、`egfx-browser-font-mono-cjk`、`egfx-browser-font-scale`、`egfx-browser-font-line-height`、`egfx-browser-font-presets`。
+- **外观、暗色与自定义字体**：`egfx-browser-tab-style`（`'compact`/`'sidebar`/`'popover`/`'none`）、`egfx-browser-sidebar-width`（`28`）、`egfx-browser-sidebar-side`（`'left`/`'right`）、`egfx-browser-tab-max-width`（`18`）、`egfx-browser-popover-auto-search`（`t`）、`egfx-browser-menu-display`（`'child-frame`/`'side-window`）、`egfx-browser-dark-mode`（`'auto`/`'always`/`'never`）、`egfx-browser-dark-mode-engine`（`'darkreader`/`'native`/`'force-darkreader`）、`egfx-browser-dark-mode-brightness`（`100`）、`egfx-browser-dark-mode-contrast`（`100`）、`egfx-browser-dark-mode-sepia`（`0`）、`egfx-browser-font-override`（`'manual`/`'always`/`'never`）、`egfx-browser-font-latin`、`egfx-browser-font-cjk`、`egfx-browser-font-mono-latin`、`egfx-browser-font-mono-cjk`、`egfx-browser-font-scale`、`egfx-browser-font-line-height`、`egfx-browser-font-presets`。
 - **导航与搜索**：`egfx-browser-home-url`、`egfx-browser-search-url-format`、`egfx-browser-search-engines`、`egfx-browser-new-window-in-background`、`egfx-browser-external-browser-function`。
 - **交互与焦点**：`egfx-browser-auto-focus`（`t`）、`egfx-browser-scroll-step`（`80`）、`egfx-browser-zoom-step`（`0.1`）、`egfx-browser-hint-chars`、`egfx-browser-hints-on-scroll`（`'reposition`/`'cancel`）、`egfx-browser-find-case-sensitive`、`egfx-browser-next-page-patterns`、`egfx-browser-prev-page-patterns`。
 - **存储、会话、登录态导入与休眠**：`egfx-browser-profile-directory`、`egfx-browser-profiles-root`、`egfx-browser-active-profile`、`egfx-browser-cookie-import-browser`（`'auto`）、`egfx-browser-cookie-import-profile`（`"Default"`）、`egfx-browser-cookie-sync-domains`、`egfx-browser-download-directory`、`egfx-browser-closed-tabs-max`（`50`）、`egfx-browser-auto-save-session`（`t`）、`egfx-browser-auto-suspend-minutes`（`nil`）。

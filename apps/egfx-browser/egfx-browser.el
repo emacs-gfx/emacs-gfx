@@ -973,6 +973,7 @@
 (require 'egfx-browser-import)
 (require 'egfx-browser-omnibar)
 (require 'egfx-browser-library)
+(require 'egfx-browser-popup)
 (require 'egfx-browser-tabs)
 (require 'egfx-browser-hints)
 (require 'egfx-browser-enhance)

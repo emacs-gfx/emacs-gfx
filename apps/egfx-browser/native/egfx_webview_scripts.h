@@ -1,16 +1,23 @@
 /* egfx_webview_scripts.h --- Shared document-start JS bridge for egfx-browser  -*- c-file-style: "linux" -*-
 
    Single source of truth injected at document-start across macOS WKWebView,
-   Linux WebKitGTK, and Windows Edge WebView2.  Provides:
-     - Unified `egfx' message posting (`window.__egfxBridge.send')
-     - Editable / selection state reporting (`egfx:st:<ed><sel>')
-     - Link hover URL preview (`egfx:hover:<url>')
-     - Middle-click / Cmd+Click / Ctrl+Click background-tab open (`egfx:open-bg:<url>')
-     - Zero-DOM-mutation counted in-page find via CSS Custom Highlight API
-       with selection fallback (`egfx:find:<found>:<idx>:<total>')
-     - HTMLMediaElement playback monitoring and mute control (`egfx:audio:<playing>:<muted>')
-     - Console & uncaught error forwarding (`egfx:console:<level>:<text>')
-     - Dynamic style management and adaptive dark mode helpers
+   Linux WebKitGTK, and Windows Edge WebView2.  Assembled into one script by
+   `egfx_wv_build_bootstrap_js' from five ISO C11 literal parts:
+     - Part 1: Unified `egfx' message bridge (`window.__egfxBridge.send'),
+       editable / selection state reporting (`egfx:st:<ed><sel><user>' and
+       `egfx:click:...'), link hover preview (`egfx:hover:<url>'), and
+       middle-click / Cmd+Click / Ctrl+Click background-tab open
+       (`egfx:open-bg:<url>')
+     - Part 2: Zero-DOM-mutation counted in-page find via CSS Custom Highlight
+       API with selection fallback (`egfx:find:<found>:<idx>:<total>'), plus
+       HTMLMediaElement playback monitoring and mute control
+       (`egfx:audio:<playing>:<muted>')
+     - Part 3: Console & uncaught error forwarding (`egfx:console:<level>:<text>'),
+       dynamic style injection/removal, and native dark-theme luminance probing
+     - Part 4: Native-first Dark Reader decision engine and icon/math/code-safe
+       custom CJK/Latin web typography plugin
+     - Part 5: Smart SPA inner-container scrolling (`window.__egfxBridge.scroll')
+       and immutable `window.__egfxBridge' publication
 
    Copyright (C) 2026  ETAF contributors
    SPDX-License-Identifier: GPL-3.0-or-later  */
@@ -18,7 +25,7 @@
 #ifndef EGFX_WEBVIEW_SCRIPTS_H
 #define EGFX_WEBVIEW_SCRIPTS_H
 
-/* Split into three parts to stay well within ISO C11 string literal limits. */
+/* Split into five parts to stay well within ISO C11 string literal limits. */
 static const char EGFX_WV_BOOTSTRAP_JS_PART1[] =
 "(function(){"
 "if(window.__egfxBridge)return;"

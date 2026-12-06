@@ -33,7 +33,6 @@ bool egfx_wv_reload (egfx_wv_t *wv) { (void) wv; return false; }
 bool egfx_wv_reload_bypass_cache (egfx_wv_t *wv) { (void) wv; return false; }
 bool egfx_wv_stop (egfx_wv_t *wv) { (void) wv; return false; }
 bool egfx_wv_set_zoom (egfx_wv_t *wv, double zoom) { (void) wv; (void) zoom; return false; }
-double egfx_wv_get_zoom (egfx_wv_t *wv) { (void) wv; return 1.0; }
 bool egfx_wv_eval_js (egfx_wv_t *wv, int64_t req_id, const char *script) { (void) wv; (void) req_id; (void) script; return false; }
 bool egfx_wv_find (egfx_wv_t *wv, const char *query, bool backward, bool case_sensitive) { (void) wv; (void) query; (void) backward; (void) case_sensitive; return false; }
 bool egfx_wv_find_clear (egfx_wv_t *wv) { (void) wv; return false; }
@@ -41,19 +40,12 @@ bool egfx_wv_focus (egfx_wv_t *wv, bool focus_web) { (void) wv; (void) focus_web
 bool egfx_wv_is_focused (egfx_wv_t *wv) { (void) wv; return false; }
 char *egfx_wv_copy_url (egfx_wv_t *wv) { (void) wv; return NULL; }
 char *egfx_wv_copy_title (egfx_wv_t *wv) { (void) wv; return NULL; }
-bool egfx_wv_is_loading (egfx_wv_t *wv) { (void) wv; return false; }
-bool egfx_wv_can_go_back (egfx_wv_t *wv) { (void) wv; return false; }
-bool egfx_wv_can_go_forward (egfx_wv_t *wv) { (void) wv; return false; }
-bool egfx_wv_set_download_dir (egfx_wv_t *wv, const char *dir) { (void) wv; (void) dir; return false; }
 bool egfx_wv_download_cancel (egfx_wv_t *wv, int64_t dl_id) { (void) wv; (void) dl_id; return false; }
-bool egfx_wv_set_file_chooser_mode (egfx_wv_t *wv, bool use_emacs) { (void) wv; (void) use_emacs; return false; }
 bool egfx_wv_file_chooser_respond (egfx_wv_t *wv, int64_t req_id, bool ok, const char *const *paths, size_t npaths) { (void) wv; (void) req_id; (void) ok; (void) paths; (void) npaths; return false; }
 bool egfx_wv_permission_respond (egfx_wv_t *wv, int64_t req_id, bool allow) { (void) wv; (void) req_id; (void) allow; return false; }
 bool egfx_wv_auth_respond (egfx_wv_t *wv, int64_t req_id, bool ok, const char *user, const char *pass) { (void) wv; (void) req_id; (void) ok; (void) user; (void) pass; return false; }
 bool egfx_wv_dialog_respond (egfx_wv_t *wv, int64_t req_id, bool ok, const char *text) { (void) wv; (void) req_id; (void) ok; (void) text; return false; }
 bool egfx_wv_set_muted (egfx_wv_t *wv, bool muted) { (void) wv; (void) muted; return false; }
-bool egfx_wv_is_muted (egfx_wv_t *wv) { (void) wv; return false; }
-bool egfx_wv_is_playing_audio (egfx_wv_t *wv) { (void) wv; return false; }
 bool egfx_wv_set_user_agent (egfx_wv_t *wv, const char *ua) { (void) wv; (void) ua; return false; }
 bool egfx_wv_set_content_rules (egfx_wv_t *wv, const char *rules_json) { (void) wv; (void) rules_json; return false; }
 bool egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoch) { (void) wv; (void) types_csv; (void) since_epoch; return false; }

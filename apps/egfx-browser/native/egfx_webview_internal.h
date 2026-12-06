@@ -108,7 +108,6 @@ bool        egfx_wv_reload_bypass_cache (egfx_wv_t *wv);
 bool        egfx_wv_stop (egfx_wv_t *wv);
 
 bool        egfx_wv_set_zoom (egfx_wv_t *wv, double zoom);
-double      egfx_wv_get_zoom (egfx_wv_t *wv);
 
 bool        egfx_wv_eval_js (egfx_wv_t *wv, int64_t req_id, const char *script);
 bool        egfx_wv_find (egfx_wv_t *wv, const char *query,
@@ -120,14 +119,9 @@ bool        egfx_wv_is_focused (egfx_wv_t *wv);
 
 char       *egfx_wv_copy_url (egfx_wv_t *wv);
 char       *egfx_wv_copy_title (egfx_wv_t *wv);
-bool        egfx_wv_is_loading (egfx_wv_t *wv);
-bool        egfx_wv_can_go_back (egfx_wv_t *wv);
-bool        egfx_wv_can_go_forward (egfx_wv_t *wv);
 
-bool        egfx_wv_set_download_dir (egfx_wv_t *wv, const char *dir);
 bool        egfx_wv_download_cancel (egfx_wv_t *wv, int64_t dl_id);
 
-bool        egfx_wv_set_file_chooser_mode (egfx_wv_t *wv, bool use_emacs);
 bool        egfx_wv_file_chooser_respond (egfx_wv_t *wv, int64_t req_id,
                                           bool ok, const char *const *paths,
                                           size_t npaths);
@@ -139,8 +133,6 @@ bool        egfx_wv_dialog_respond (egfx_wv_t *wv, int64_t req_id,
                                     bool ok, const char *text);
 
 bool        egfx_wv_set_muted (egfx_wv_t *wv, bool muted);
-bool        egfx_wv_is_muted (egfx_wv_t *wv);
-bool        egfx_wv_is_playing_audio (egfx_wv_t *wv);
 
 bool        egfx_wv_set_user_agent (egfx_wv_t *wv, const char *ua);
 bool        egfx_wv_set_content_rules (egfx_wv_t *wv, const char *rules_json);

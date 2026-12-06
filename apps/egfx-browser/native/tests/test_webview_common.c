@@ -1,0 +1,274 @@
+/* test_webview_common.c --- Standalone C11 unit tests for shared WebView glue  -*- c-file-style: "linux" -*-
+
+   Zero external dependencies (pure ISO C11).  Verifies:
+     - `egfx_wv_parse_web_message' across find, audio, state, malformed,
+       boundary, and custom pass-through payloads
+     - `egfx_wv_build_bootstrap_js' assembly of all 5 script parts
+     - `egfx_wv_build_find_js' JS string escaping (quotes, backslashes,
+       newlines, control bytes, U+2028/U+2029, UTF-8 CJK/emoji) and flags
+     - `egfx_wv_find_clear_js' and `egfx_wv_set_muted_js' snippets
+     - `egfx_wv_fnv1a_64' determinism and official FNV-1a 64-bit vectors
+
+   Copyright (C) 2026  ETAF contributors
+   SPDX-License-Identifier: GPL-3.0-or-later  */
+
+#include "egfx_webview_common.h"
+
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_passed = 0;
+static int g_failed = 0;
+
+#define CHECK(cond) do { \
+	if (cond) { \
+		g_passed++; \
+	} else { \
+		g_failed++; \
+		fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+	} \
+} while (0)
+
+static void
+test_parse_find (void)
+{
+	egfx_wv_web_msg_t m;
+
+	/* 3-field bridge format: egfx:find:<found>:<cur>:<total> */
+	CHECK(egfx_wv_parse_web_message("egfx:find:0:0:0", &m) == EGFX_WV_MSG_FIND);
+	CHECK(m.kind == EGFX_WV_MSG_FIND);
+	CHECK(m.as.find.found == false);
+	CHECK(m.as.find.active_index == 0);
+	CHECK(m.as.find.total == 0);
+
+	CHECK(egfx_wv_parse_web_message("egfx:find:1:3:12", &m) == EGFX_WV_MSG_FIND);
+	CHECK(m.as.find.found == true);
+	CHECK(m.as.find.active_index == 3);
+	CHECK(m.as.find.total == 12);
+
+	/* 2-field format: egfx:find:<cur>:<total> */
+	CHECK(egfx_wv_parse_web_message("egfx:find:2:7", &m) == EGFX_WV_MSG_FIND);
+	CHECK(m.as.find.found == true);
+	CHECK(m.as.find.active_index == 2);
+	CHECK(m.as.find.total == 7);
+
+	CHECK(egfx_wv_parse_web_message("egfx:find:0:0", &m) == EGFX_WV_MSG_FIND);
+	CHECK(m.as.find.found == false);
+	CHECK(m.as.find.active_index == 0);
+	CHECK(m.as.find.total == 0);
+
+	/* INT_MAX boundary */
+	char max_msg[64];
+	snprintf(max_msg, sizeof max_msg, "egfx:find:1:%d:%d", INT_MAX, INT_MAX);
+	CHECK(egfx_wv_parse_web_message(max_msg, &m) == EGFX_WV_MSG_FIND);
+	CHECK(m.as.find.found == true);
+	CHECK(m.as.find.active_index == INT_MAX);
+	CHECK(m.as.find.total == INT_MAX);
+
+	/* Overflow and malformed payloads */
+	CHECK(egfx_wv_parse_web_message("egfx:find:1:2147483648:1", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:find:1:1:99999999999999999", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:find:", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:find:1", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:find:abc:1:2", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:find:2:1:3", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:find:-1:2:3", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:find:1:-2:3", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:find:1:2:3:4", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:find:1:2:3x", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:find: 1:2:3", &m) == EGFX_WV_MSG_MALFORMED);
+}
+
+static void
+test_parse_audio (void)
+{
+	egfx_wv_web_msg_t m;
+
+	/* 2-field bridge format: egfx:audio:<playing>:<muted> */
+	CHECK(egfx_wv_parse_web_message("egfx:audio:0:0", &m) == EGFX_WV_MSG_AUDIO);
+	CHECK(m.as.audio.playing == false);
+	CHECK(m.as.audio.muted == false);
+	CHECK(m.as.audio.has_muted == true);
+
+	CHECK(egfx_wv_parse_web_message("egfx:audio:1:0", &m) == EGFX_WV_MSG_AUDIO);
+	CHECK(m.as.audio.playing == true);
+	CHECK(m.as.audio.muted == false);
+	CHECK(m.as.audio.has_muted == true);
+
+	CHECK(egfx_wv_parse_web_message("egfx:audio:1:1", &m) == EGFX_WV_MSG_AUDIO);
+	CHECK(m.as.audio.playing == true);
+	CHECK(m.as.audio.muted == true);
+	CHECK(m.as.audio.has_muted == true);
+
+	/* 1-field format: egfx:audio:<0|1> */
+	CHECK(egfx_wv_parse_web_message("egfx:audio:1", &m) == EGFX_WV_MSG_AUDIO);
+	CHECK(m.as.audio.playing == true);
+	CHECK(m.as.audio.muted == false);
+	CHECK(m.as.audio.has_muted == false);
+
+	CHECK(egfx_wv_parse_web_message("egfx:audio:0", &m) == EGFX_WV_MSG_AUDIO);
+	CHECK(m.as.audio.playing == false);
+	CHECK(m.as.audio.has_muted == false);
+
+	/* Malformed audio messages */
+	CHECK(egfx_wv_parse_web_message("egfx:audio:", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:audio:2", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:audio:1:2", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:audio:1:0:1", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:audio:true", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:audio:1x", &m) == EGFX_WV_MSG_MALFORMED);
+}
+
+static void
+test_parse_state (void)
+{
+	egfx_wv_web_msg_t m;
+
+	/* Compact 2-bit and 3-bit forms emitted by bootstrap JS */
+	CHECK(egfx_wv_parse_web_message("egfx:st:10", &m) == EGFX_WV_MSG_STATE);
+	CHECK(m.as.state.editable == true);
+	CHECK(m.as.state.selection == false);
+	CHECK(m.as.state.user_initiated == false);
+
+	CHECK(egfx_wv_parse_web_message("egfx:st:011", &m) == EGFX_WV_MSG_STATE);
+	CHECK(m.as.state.editable == false);
+	CHECK(m.as.state.selection == true);
+	CHECK(m.as.state.user_initiated == true);
+
+	CHECK(egfx_wv_parse_web_message("egfx:st:111", &m) == EGFX_WV_MSG_STATE);
+	CHECK(m.as.state.editable == true);
+	CHECK(m.as.state.selection == true);
+	CHECK(m.as.state.user_initiated == true);
+
+	/* Colon-separated forms */
+	CHECK(egfx_wv_parse_web_message("egfx:st:1:0", &m) == EGFX_WV_MSG_STATE);
+	CHECK(m.as.state.editable == true);
+	CHECK(m.as.state.selection == false);
+	CHECK(m.as.state.user_initiated == false);
+
+	CHECK(egfx_wv_parse_web_message("egfx:st:0:1:1", &m) == EGFX_WV_MSG_STATE);
+	CHECK(m.as.state.editable == false);
+	CHECK(m.as.state.selection == true);
+	CHECK(m.as.state.user_initiated == true);
+
+	/* Malformed state messages */
+	CHECK(egfx_wv_parse_web_message("egfx:st:", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:st:1", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:st:20", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:st:1010", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:st:1:2", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:st:1:0:2", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:st:10x", &m) == EGFX_WV_MSG_MALFORMED);
+}
+
+static void
+test_parse_custom_and_null (void)
+{
+	egfx_wv_web_msg_t m;
+
+	CHECK(egfx_wv_parse_web_message(NULL, &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message(NULL, NULL) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("", &m) == EGFX_WV_MSG_CUSTOM);
+	CHECK(egfx_wv_parse_web_message("hello world", &m) == EGFX_WV_MSG_CUSTOM);
+	CHECK(egfx_wv_parse_web_message("egfx:hover:https://example.com", &m) == EGFX_WV_MSG_CUSTOM);
+	CHECK(egfx_wv_parse_web_message("egfx:click:101", &m) == EGFX_WV_MSG_CUSTOM);
+	CHECK(egfx_wv_parse_web_message("egfx:open-bg:https://a.test", &m) == EGFX_WV_MSG_CUSTOM);
+	CHECK(egfx_wv_parse_web_message("egfx:console:warn:msg", &m) == EGFX_WV_MSG_CUSTOM);
+	CHECK(egfx_wv_parse_web_message("egfx:hints:cancel", &m) == EGFX_WV_MSG_CUSTOM);
+	CHECK(egfx_wv_parse_web_message("egfx:find:1:2:5", NULL) == EGFX_WV_MSG_FIND);
+}
+
+static void
+test_bootstrap_js (void)
+{
+	size_t len = 0;
+	char *js = egfx_wv_build_bootstrap_js(&len);
+	CHECK(js != NULL);
+	if (!js)
+		return;
+	CHECK(len > 1000);
+	CHECK(len == strlen(js));
+	CHECK(strncmp(js, "(function(){", 12) == 0);
+	CHECK(len >= 5 && strcmp(js + len - 5, "})();") == 0);
+	/* Verify content from all 5 script parts is assembled in order */
+	const char *p1 = strstr(js, "egfx:open-bg:");
+	const char *p2 = strstr(js, "egfx:find:");
+	const char *p3 = strstr(js, "egfx:console:");
+	const char *p4 = strstr(js, "function applyFont(");
+	const char *p5 = strstr(js, "function smartScroll(");
+	CHECK(p1 != NULL && p2 != NULL && p3 != NULL && p4 != NULL && p5 != NULL);
+	CHECK(p1 < p2 && p2 < p3 && p3 < p4 && p4 < p5);
+	CHECK(strstr(js, "Object.defineProperty(window,'__egfxBridge'") != NULL);
+	free(js);
+}
+
+static void
+test_find_and_mute_js (void)
+{
+	CHECK(egfx_wv_build_find_js(NULL, false, false) == NULL);
+
+	char *simple = egfx_wv_build_find_js("Emacs", false, true);
+	CHECK(simple != NULL);
+	if (simple) {
+		CHECK(strcmp(simple,
+		             "(window.__egfxBridge&&window.__egfxBridge.find)?"
+		             "(window.__egfxBridge.find(\"Emacs\",false,true),true):false") == 0);
+		free(simple);
+	}
+
+	/* Quotes, backslashes, newlines, tabs, control byte, U+2028/U+2029, UTF-8 */
+	const char *tricky = "a\"b\\c\nd\re\tf\x01\x1f\xe2\x80\xa8\xe2\x80\xa9你好🚀";
+	char *esc = egfx_wv_build_find_js(tricky, true, false);
+	CHECK(esc != NULL);
+	if (esc) {
+		const char *expected =
+			"(window.__egfxBridge&&window.__egfxBridge.find)?"
+			"(window.__egfxBridge.find(\"a\\\"b\\\\c\\nd\\re\\tf\\u0001\\u001f"
+			"\\u2028\\u2029你好🚀\",true,false),true):false";
+		CHECK(strcmp(esc, expected) == 0);
+		free(esc);
+	}
+
+	const char *clr = egfx_wv_find_clear_js();
+	CHECK(clr != NULL);
+	CHECK(strstr(clr, "__egfxBridge.findClear()") != NULL);
+	CHECK(strstr(clr, "removeAllRanges()") != NULL);
+
+	const char *m_on = egfx_wv_set_muted_js(true);
+	const char *m_off = egfx_wv_set_muted_js(false);
+	CHECK(m_on != NULL && strstr(m_on, "setMuted(true)") != NULL);
+	CHECK(m_off != NULL && strstr(m_off, "setMuted(false)") != NULL);
+}
+
+static void
+test_fnv1a_64 (void)
+{
+	/* Standard FNV-1a 64-bit reference test vectors */
+	CHECK(egfx_wv_fnv1a_64(NULL) == 14695981039346656037ULL);
+	CHECK(egfx_wv_fnv1a_64("") == 0xcbf29ce484222325ULL);
+	CHECK(egfx_wv_fnv1a_64("a") == 0xaf63dc4c8601ec8cULL);
+	CHECK(egfx_wv_fnv1a_64("foobar") == 0x85944171f73967e8ULL);
+
+	/* Determinism and collision separation */
+	const char *rules1 = "[{\"trigger\":{\"url-filter\":\".*ads.*\"},\"action\":{\"type\":\"block\"}}]";
+	const char *rules2 = "[{\"trigger\":{\"url-filter\":\".*trk.*\"},\"action\":{\"type\":\"block\"}}]";
+	CHECK(egfx_wv_fnv1a_64(rules1) == egfx_wv_fnv1a_64(rules1));
+	CHECK(egfx_wv_fnv1a_64(rules1) != egfx_wv_fnv1a_64(rules2));
+}
+
+int
+main (void)
+{
+	test_parse_find();
+	test_parse_audio();
+	test_parse_state();
+	test_parse_custom_and_null();
+	test_bootstrap_js();
+	test_find_and_mute_js();
+	test_fnv1a_64();
+
+	printf("test_webview_common: %d passed, %d failed\n", g_passed, g_failed);
+	return g_failed == 0 ? 0 : 1;
+}

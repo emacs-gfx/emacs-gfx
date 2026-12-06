@@ -118,9 +118,10 @@ ifneq ($(strip $(EMACS_INCLUDE)),)
 endif
 
 MODULE ?= egfx-browser-webview.$(MODULE_EXT)
-OBJS   := $(OBJ_DIR)/egfx_webview_module.o $(BACKEND_OBJ)
+OBJS   := $(OBJ_DIR)/egfx_webview_module.o $(OBJ_DIR)/egfx_webview_common.o $(BACKEND_OBJ)
+TEST_BIN := $(OBJ_DIR)/test_webview_common$(if $(filter Windows,$(UNAME)),.exe,)
 
-.PHONY: all clean
+.PHONY: all clean test test-native
 
 all: $(MODULE)
 
@@ -130,12 +131,23 @@ $(OBJ_DIR):
 $(OBJ_DIR)/egfx_webview_module.o: egfx_webview_module.c egfx_webview_internal.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(INC_FLAGS) -c $< -o $@
 
-$(BACKEND_OBJ): $(BACKEND_SRC) egfx_webview_internal.h egfx_webview_scripts.h | $(OBJ_DIR)
+$(OBJ_DIR)/egfx_webview_common.o: egfx_webview_common.c egfx_webview_common.h egfx_webview_scripts.h | $(OBJ_DIR)
+	$(CC) $(CFLAGS) $(INC_FLAGS) -c $< -o $@
+
+$(BACKEND_OBJ): $(BACKEND_SRC) egfx_webview_internal.h egfx_webview_common.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(INC_FLAGS) $(BACKEND_CFLAGS) -c $< -o $@
 
 $(MODULE): $(OBJS)
 	$(CC) $(OBJS) $(LDFLAGS) -o $@
 	@echo "Built $@"
+
+$(TEST_BIN): tests/test_webview_common.c egfx_webview_common.c egfx_webview_common.h egfx_webview_scripts.h | $(OBJ_DIR)
+	$(CC) -std=c11 -Wall -Wextra -I. egfx_webview_common.c tests/test_webview_common.c -o $@
+
+test-native: $(TEST_BIN)
+	./$(TEST_BIN)
+
+test: test-native
 
 clean:
 	rm -rf $(OBJ_DIR) egfx-browser-webview.dylib egfx-browser-webview.so egfx-browser-webview.dll *.o

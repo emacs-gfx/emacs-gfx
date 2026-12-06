@@ -64,6 +64,64 @@
        (when (file-directory-p egfx-browser-userscripts-directory)
          (ignore-errors (delete-directory egfx-browser-userscripts-directory t))))))
 
+(defun egfx-browser-test--header-line (&optional window buffer)
+  "Render `header-line-format' for BUFFER in WINDOW.
+Uses `format-mode-line' interactively; in `--batch' (where Emacs's C
+`format-mode-line' short-circuits to \"\"), evaluates `header-line-format' in
+WINDOW's geometry context and interprets `%' mode-line escapes faithfully."
+  (let ((buf (or buffer (current-buffer))))
+    (if (not noninteractive)
+        (format-mode-line 'header-line-format nil window buf)
+      (let* ((eval-in-buf
+              (lambda ()
+                (with-current-buffer buf
+                  (if (and (consp header-line-format)
+                           (eq (car header-line-format) :eval))
+                      (eval (cadr header-line-format) t)
+                    (or header-line-format "")))))
+             (rendered
+              (if (window-live-p window)
+                  (with-selected-window window
+                    (funcall eval-in-buf))
+                (funcall eval-in-buf))))
+        (if (stringp rendered)
+            (replace-regexp-in-string
+             "%\\(%\\|[0-9]*[^%]\\)"
+             (lambda (m) (if (string= m "%%") "%" ""))
+             rendered t t)
+          "")))))
+
+(defmacro egfx-browser-test--with-native-harness (calls-sym emit-fn-sym &rest body)
+  "Run BODY capturing `egfx-native-call' RPCs in CALLS-SYM and wiring EMIT-FN-SYM.
+EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
+`:on-native-event' callback registered with `egfx-canvas' for BUF."
+  (declare (indent 2))
+  (let ((handlers (make-symbol "handlers"))
+        (orig-canvas (make-symbol "orig-canvas"))
+        (orig-call (make-symbol "orig-call")))
+    `(let* ((,calls-sym nil)
+            (,handlers (make-hash-table :test #'eq))
+            (,orig-canvas (symbol-function 'egfx-canvas))
+            (,orig-call (symbol-function 'egfx-native-call))
+            (,emit-fn-sym
+             (lambda (buf ev)
+               (let ((fn (gethash buf ,handlers)))
+                 (unless (functionp fn)
+                   (error "No :on-native-event handler captured for %S" buf))
+                 (funcall fn ev)))))
+       (cl-letf (((symbol-function 'egfx-canvas)
+                  (lambda (&rest args)
+                    (let ((cb (plist-get args :on-native-event))
+                          (target (or (plist-get args :buffer) (current-buffer))))
+                      (when (functionp cb)
+                        (puthash target cb ,handlers)))
+                    (apply ,orig-canvas args)))
+                 ((symbol-function 'egfx-native-call)
+                  (lambda (cv method &rest args)
+                    (push (list cv method args) ,calls-sym)
+                    (apply ,orig-call cv method args))))
+         ,@body))))
+
 (ert-deftest egfx-browser-test-open-url-normalization-and-lifecycle ()
   (egfx-browser-test--with-profile
     (let ((egfx-browser-search-url-format "https://example.org/search?q=%s")
@@ -353,13 +411,10 @@
         (egfx-browser-zoom-in)
         (egfx-browser-zoom-in)
         (should (< (abs (- (plist-get (egfx-browser-state) :zoom) 1.2)) 0.01))
-        ;; Header-line escapes literal `%' as `%%' for `format-mode-line'
-        (let ((raw (if (and (consp header-line-format)
-                            (eq (car header-line-format) :eval))
-                       (eval (cadr header-line-format))
-                     "")))
-          (should (string-match-p "\\[120%%\\]" raw))
-          (should (string-match-p "a%%20b" raw))))
+        ;; Header-line escapes literal `%' so `format-mode-line' renders them verbatim
+        (let ((rendered (egfx-browser-test--header-line)))
+          (should (string-match-p "\\[120%\\]" rendered))
+          (should (string-match-p "a%20b" rendered))))
       ;; Opening another page on the same origin restores saved 120% zoom
       (let ((buf2 (egfx-browser-open "https://site-a.example/p2")))
         (should (< (abs (- (plist-get (egfx-browser-state buf2) :zoom) 1.2)) 0.01))
@@ -486,8 +541,7 @@
         (should (equal (plist-get st :url) "https://secret.example/vault")))
       ;; Header-line shows PRIV indicator
       (with-current-buffer priv
-        (let ((raw (eval (cadr header-line-format))))
-          (should (string-match-p "PRIV" raw)))
+        (should (string-match-p "PRIV" (egfx-browser-test--header-line)))
         ;; Zoom inside private tab is not persisted to SQLite
         (egfx-browser-zoom-in)
         (egfx-browser-zoom-in)
@@ -526,8 +580,7 @@
       (let ((work-buf (egfx-browser-open-in-profile "work" "https://corp.example/dash")))
         (should (equal (plist-get (egfx-browser-state work-buf) :profile) "work"))
         (with-current-buffer work-buf
-          (let ((raw (eval (cadr header-line-format))))
-            (should (string-match-p "\\[work\\]" raw))))
+          (should (string-match-p "\\[work\\]" (egfx-browser-test--header-line))))
         ;; Default profile (def-buf & non-browser buffer) does not see corp.example
         (with-current-buffer def-buf
           (should (null (egfx-browser-history-list "corp.example")))
@@ -561,8 +614,7 @@
       (with-current-buffer buf
         (should (eq (egfx-browser-adblock-toggle-site) t))
         (should (eq (plist-get (egfx-browser-state) :adblock-site-allowed) t))
-        (let ((raw (eval (cadr header-line-format))))
-          (should (string-match-p "AD-OFF" raw)))
+        (should (string-match-p "AD-OFF" (egfx-browser-test--header-line)))
         ;; Resume blocking for current site
         (should-not (egfx-browser-adblock-toggle-site))
         (should-not (plist-get (egfx-browser-state) :adblock-site-allowed)))
@@ -914,23 +966,33 @@
                       egfx-browser-downloads-mode-map))
       (should (eq (lookup-key km (kbd "j")) #'next-line))
       (should (eq (lookup-key km (kbd "k")) #'previous-line)))
+    ;; `*Browser Tabs*' inherits browser shortcuts while keeping local navigation safe
+    (should (eq (keymap-parent egfx-browser-tabs-mode-map) egfx-browser-mode-map))
+    (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "RET")) #'egfx-browser-tab-switch-at-point))
+    (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "C-n")) #'next-line))
+    (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "C-p")) #'previous-line))
+    (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "C-g")) #'keyboard-quit))
+    (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "t")) #'egfx-browser-open))
+    (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "u")) #'egfx-browser-undo-close))
+    (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "?")) #'egfx-browser-menu))
+    (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "A")) #'egfx-browser-privacy-menu))
     ;; Smart C-g & passthrough lifecycle
     (let ((buf (egfx-browser-open "https://focus.example/page")))
       (with-current-buffer buf
         ;; Normal state: clean header-line with menu button and without `[EMACS]' noise
-        (let* ((hl (eval (cadr header-line-format)))
+        (let* ((hl (egfx-browser-test--header-line))
                (url-col (string-match "focus\\.example" hl)))
           (should (string-match-p "≡" hl))
           (should-not (string-match-p "EMACS" hl))
           (should-not (string-match-p "INPUT" hl))
           ;; Explicit mode badge (`PASS') sits on the right side of the pill (0 URL/title shift!)
           (should (egfx-browser-toggle-passthrough))
-          (let ((hl-pass (eval (cadr header-line-format))))
+          (let ((hl-pass (egfx-browser-test--header-line)))
             (should (string-match-p "PASS" hl-pass))
             (should (= (string-match "focus\\.example" hl-pass) url-col))
             (should (> (string-match "PASS" hl-pass) url-col)))
           (egfx-browser-toggle-passthrough)
-          (should-not (string-match-p "PASS" (eval (cadr header-line-format)))))
+          (should-not (string-match-p "PASS" (egfx-browser-test--header-line))))
         ;; C-g with no active find signals `quit' normally
         (should (eq (condition-case nil
                         (progn (egfx-browser-quit-or-clear-find) nil)
@@ -947,7 +1009,7 @@
         ;; Explicit passthrough toggle & exit
         (should (egfx-browser-toggle-passthrough))
         (should (eq (plist-get (egfx-browser-state) :passthrough) t))
-        (should (string-match-p "PASS" (eval (cadr header-line-format))))
+        (should (string-match-p "PASS" (egfx-browser-test--header-line)))
         (egfx-browser-toggle-passthrough)
         (should-not (plist-get (egfx-browser-state) :passthrough))
         (should-not (plist-get (egfx-browser-state) :web-focused))))))
@@ -957,7 +1019,7 @@
     (let ((buf (egfx-browser-open "https://cache.example/page")))
       (with-current-buffer buf
         ;; Warm initial SQLite caches on first header-line & state evaluation.
-        (should (stringp (eval (cadr header-line-format))))
+        (should (stringp (egfx-browser-test--header-line)))
         (when (and (fboundp 'sqlite-available-p) (sqlite-available-p))
           (let ((select-calls 0)
                 (orig-select (symbol-function 'sqlite-select)))
@@ -967,16 +1029,16 @@
                          (apply orig-select args))))
               ;; Repeated header-line redraws must perform zero SQLite reads.
               (dotimes (_ 20)
-                (should (stringp (eval (cadr header-line-format)))))
+                (should (stringp (egfx-browser-test--header-line))))
               (should (= select-calls 0))
               ;; Toggling per-site adblock updates cache coherently with zero reads.
               (should (egfx-browser-adblock-toggle-site))
-              (should (string-match-p "AD-OFF" (eval (cadr header-line-format))))
+              (should (string-match-p "AD-OFF" (egfx-browser-test--header-line)))
               (dotimes (_ 10)
-                (should (string-match-p "AD-OFF" (eval (cadr header-line-format)))))
+                (should (string-match-p "AD-OFF" (egfx-browser-test--header-line))))
               (should (= select-calls 0))
               (should-not (egfx-browser-adblock-toggle-site))
-              (should-not (string-match-p "AD-OFF" (eval (cadr header-line-format))))
+              (should-not (string-match-p "AD-OFF" (egfx-browser-test--header-line)))
               (should (= select-calls 0))
               ;; Zoom, dark-mode, and *Browser Tabs* refresh stay SQLite-read-free.
               (egfx-browser-zoom-in)
@@ -1003,46 +1065,47 @@
                      "Hot Script V2")))))
 
 (ert-deftest egfx-browser-test-tab-styles-navigation-and-header-click-safety ()
+  (should (eq (default-value 'egfx-browser-tab-style) 'compact))
   (egfx-browser-test--with-profile
-    (let ((egfx-browser-tab-style 'sidebar)
+    (let ((egfx-browser-tab-style 'compact)
           (b1 (egfx-browser-open "https://one.example/"))
           (b2 (egfx-browser-open "https://two.example/"))
           (b3 (egfx-browser-open "https://three.example/")))
       ;; Never forces an extra top `tab-line' in any mode
       (with-current-buffer b3
         (should-not tab-line-format)
-        ;; 1. `sidebar' style shows sidebar toggle + tab count in single header-line
-        (let ((hl (eval (cadr header-line-format))))
-          (should (string-match-p "◧" hl))
-          (should (string-match-p "3" hl))
-          (let* ((hl-pos (string-match "≡" hl))
-                 (sb-pos (string-match "◧" hl))
-                 (hmap (get-text-property hl-pos 'local-map hl))
-                 (smap (get-text-property sb-pos 'local-map hl)))
-            (should (eq (lookup-key hmap [header-line down-mouse-1]) #'ignore))
-            (should (functionp (lookup-key hmap [header-line mouse-1])))
-            (should (eq (lookup-key smap [header-line down-mouse-1]) #'ignore))
-            (should (functionp (lookup-key smap [header-line mouse-1])))))
-        ;; 2. `popover' style renders `[N ▾]' popover button in single header-line
-        (should (eq (egfx-browser-tab-style-set 'popover) 'popover))
-        (should-not tab-line-format)
-        (let ((hl (eval (cadr header-line-format))))
-          (should (string-match-p "3 ▾" hl)))
-        ;; 3. `compact' style merges tabs + `+' inline inside single header-line (with overflow popover on 80-col)
-        (should (eq (egfx-browser-tab-style-set 'compact) 'compact))
-        (should-not tab-line-format)
-        (let ((hl (eval (cadr header-line-format))))
+        ;; 1. Default `compact' style merges tabs + `+' inline inside single header-line
+        (let ((hl (egfx-browser-test--header-line)))
           (should (string-match-p "two\\." hl))
           (should (string-match-p "three" hl))
           (should (string-match-p "\\+" hl))
           (let* ((tab-pos (string-match "two\\." hl))
-                 (tmap (get-text-property tab-pos 'local-map hl)))
+                 (hl-pos (string-match "≡" hl))
+                 (tmap (get-text-property tab-pos 'local-map hl))
+                 (hmap (get-text-property hl-pos 'local-map hl)))
             (should (eq (lookup-key tmap [header-line down-mouse-1]) #'ignore))
-            (should (functionp (lookup-key tmap [header-line mouse-1])))))
+            (should (functionp (lookup-key tmap [header-line mouse-1])))
+            (should (eq (lookup-key hmap [header-line down-mouse-1]) #'ignore))
+            (should (functionp (lookup-key hmap [header-line mouse-1])))))
+        ;; 2. `sidebar' style shows sidebar toggle + tab count in single header-line
+        (should (eq (egfx-browser-tab-style-set 'sidebar) 'sidebar))
+        (should-not tab-line-format)
+        (let ((hl (egfx-browser-test--header-line)))
+          (should (string-match-p "◧" hl))
+          (should (string-match-p "3" hl))
+          (let* ((sb-pos (string-match "◧" hl))
+                 (smap (get-text-property sb-pos 'local-map hl)))
+            (should (eq (lookup-key smap [header-line down-mouse-1]) #'ignore))
+            (should (functionp (lookup-key smap [header-line mouse-1])))))
+        ;; 3. `popover' style renders `[N ▾]' popover button in single header-line
+        (should (eq (egfx-browser-tab-style-set 'popover) 'popover))
+        (should-not tab-line-format)
+        (let ((hl (egfx-browser-test--header-line)))
+          (should (string-match-p "3 ▾" hl)))
         ;; 4. `none' style keeps minimal single-row address bar only
         (should (eq (egfx-browser-tab-style-set 'none) 'none))
         (should-not tab-line-format)
-        (let ((hl (eval (cadr header-line-format))))
+        (let ((hl (egfx-browser-test--header-line)))
           (should-not (string-match-p "◧" hl))
           (should-not (string-match-p "3 ▾" hl)))
         ;; Stable visual tab cycling (b1 -> b2 -> b3 -> b1) & direct 1..9 selection
@@ -1186,7 +1249,10 @@
                           (should (= (plist-get sres :count) 1)))
                         ;; Bookmarks import
                         (should (= (egfx-browser-import-browser-bookmarks 'chrome "Default") 1))
-                        (should (egfx-browser--store-bookmark-p "https://emacs-china.org/")))))))
+                        (should (cl-find "https://emacs-china.org/"
+                                         (egfx-browser-bookmark-list "emacs-china.org")
+                                         :key (lambda (bm) (plist-get bm :url))
+                                         :test #'equal)))))))
               ;; 4. Private tab refuses desktop cookie import
               (let ((priv (egfx-browser-open-private "https://www.bilibili.com/")))
                 (with-current-buffer priv
@@ -1197,36 +1263,35 @@
 
 (ert-deftest egfx-browser-test-popover-fuzzy-search-and-menu-sanitize ()
   (egfx-browser-test--with-profile
-    (let ((b1 (egfx-browser-open "https://emacs-china.org/t/etaf-emacs/32121"))
-          (b2 (egfx-browser-open "https://www.bilibili.com/video/BV1test"))
-          (b3 (egfx-browser-open "https://crates.io/")))
-      (with-current-buffer b1 (setq egfx-browser--title "ETAF: Emacs 文本应用程序框架"))
-      (with-current-buffer b2 (setq egfx-browser--title "哔哩哔哩 (゜-゜)つロ 干杯"))
-      (with-current-buffer b3 (setq egfx-browser--title "crates.io: Rust Package Registry"))
-      ;; Fuzzy search over title, URL, CJK, multi-token, and character subsequence
-      (let ((all (list b1 b2 b3)))
-        (should (equal (egfx-browser--popover-filter-tabs all "") all))
-        (should (equal (egfx-browser--popover-filter-tabs all "etaf 文本") (list b1)))
-        (should (equal (egfx-browser--popover-filter-tabs all "emch") (list b1)))
-        (should (equal (egfx-browser--popover-filter-tabs all "哔哩") (list b2)))
-        (should (equal (egfx-browser--popover-filter-tabs all "rust pkg") (list b3)))
-        (should (null (egfx-browser--popover-filter-tabs all "nonexistent-xyz"))))
-      ;; Sidebar keymap inherits `t', `u', `o', `?', `M', `A', `G' seamlessly from main browser map
-      (should (eq (keymap-parent egfx-browser-tabs-mode-map) egfx-browser-mode-map))
-      (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "RET")) #'egfx-browser-tab-switch-at-point))
-      (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "t")) #'egfx-browser-open))
-      (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "u")) #'egfx-browser-undo-close))
-      (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "?")) #'egfx-browser-menu))
-      (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "A")) #'egfx-browser-privacy-menu))
-      ;; Transient menu bottom separator sanitizer strips `__\n' & trailing blanks cleanly
-      (with-temp-buffer
-        (insert "Navigate\n o Open\n\n")
-        (insert (propertize "__" 'display '(space :height (1))))
-        (insert (propertize "\n" 'line-height t))
-        (egfx-browser--menu-sanitize-buffer (current-buffer))
-        (should (equal (buffer-string) "Navigate\n o Open"))))))
+    (egfx-browser-test--with-native-harness _calls emit
+      (let ((b1 (egfx-browser-open "https://emacs-china.org/t/etaf-emacs/32121"))
+            (b2 (egfx-browser-open "https://www.bilibili.com/video/BV1test"))
+            (b3 (egfx-browser-open "https://crates.io/")))
+        (funcall emit b1 '(:type title-changed :title "ETAF: Emacs 文本应用程序框架"))
+        (funcall emit b2 '(:type title-changed :title "哔哩哔哩 (゜-゜)つロ 干杯"))
+        (funcall emit b3 '(:type title-changed :title "crates.io: Rust Package Registry"))
+        ;; Fuzzy search over title, URL, CJK, multi-token, and character subsequence
+        (let ((all (list b1 b2 b3)))
+          (should (equal (egfx-browser--popover-filter-tabs all "") all))
+          (should (equal (egfx-browser--popover-filter-tabs all "etaf 文本") (list b1)))
+          (should (equal (egfx-browser--popover-filter-tabs all "emch") (list b1)))
+          (should (equal (egfx-browser--popover-filter-tabs all "哔哩") (list b2)))
+          (should (equal (egfx-browser--popover-filter-tabs all "rust pkg") (list b3)))
+          (should (null (egfx-browser--popover-filter-tabs all "nonexistent-xyz"))))
+        ;; Transient menu bottom separator sanitizer strips `__\n' & trailing blanks cleanly
+        (with-temp-buffer
+          (insert "Navigate\n o Open\n\n")
+          (insert (propertize "__" 'display '(space :height (1))))
+          (insert (propertize "\n" 'line-height t))
+          (egfx-browser--menu-sanitize-buffer (current-buffer))
+          (should (equal (buffer-string) "Navigate\n o Open")))))))
 
 (ert-deftest egfx-browser-test-darkreader-engine-and-custom-web-fonts ()
+  ;; Default custom web font families remain neutral `nil' until user configures them
+  (should-not (default-value 'egfx-browser-font-latin))
+  (should-not (default-value 'egfx-browser-font-cjk))
+  (should-not (default-value 'egfx-browser-font-mono-latin))
+  (should-not (default-value 'egfx-browser-font-mono-cjk))
   (egfx-browser-test--with-profile
     (let ((egfx-browser-dark-mode 'always)
           (egfx-browser-dark-mode-engine 'darkreader)
@@ -1235,155 +1300,396 @@
           (egfx-browser-font-cjk "LXGW WenKai")
           (egfx-browser-font-mono-latin "PragmataPro")
           (egfx-browser-font-mono-cjk "LXGW WenKai Mono"))
-      ;; Bundled MIT Dark Reader asset is discoverable and guarded against double-init
-      (let ((dr-src (egfx-browser--darkreader-source)))
-        (should (stringp dr-src))
-        (should (string-prefix-p "if(!window.DarkReader){" dr-src))
-        (should (string-match-p "DarkReader" dr-src)))
-      ;; Font stacks quote spaced names and include localized aliases
-      (let ((body-stack (egfx-browser--font-body-stack))
-            (mono-stack (egfx-browser--font-mono-stack)))
-        (should (string-match-p "\"PragmataPro\"" body-stack))
-        (should (string-match-p "\"LXGW WenKai\"" body-stack))
-        (should (string-match-p "\"霞鹜文楷\"" body-stack))
-        (should (string-match-p "\"LXGW WenKai Mono\"" mono-stack))
-        (should (string-match-p "\"霞鹜文楷等宽\"" mono-stack)))
-      (let ((buf (egfx-browser-open "https://emacs-china.org/")))
+      (egfx-browser-test--with-native-harness calls _emit
+        (let ((buf (egfx-browser-open "https://emacs-china.org/")))
+          (with-current-buffer buf
+            ;; Bundled MIT Dark Reader asset is pushed via `set-user-scripts' with double-init guard
+            (let ((dr-pushed
+                   (cl-some (lambda (c)
+                              (and (eq (nth 1 c) 'set-user-scripts)
+                                   (stringp (car (nth 2 c)))
+                                   (string-match-p "if(!window\\.DarkReader){" (car (nth 2 c)))))
+                            calls)))
+              (should dr-pushed))
+            ;; Dark engine switcher updates state cleanly
+            (should (eq (egfx-browser-dark-mode-engine-set 'native) 'native))
+            (should-not egfx-browser-dark-mode-stylesheet)
+            (should (eq (egfx-browser-dark-mode-engine-set 'darkreader) 'darkreader))
+            (should egfx-browser-dark-mode-stylesheet)
+            ;; Per-site custom font toggle (`a') persists in SQLite, shows `Aa' badge,
+            ;; and emits quoted font stacks + localized aliases via `applyFont'
+            (should (eq (lookup-key egfx-browser-mode-map (kbd "a")) #'egfx-browser-font-toggle))
+            (should-not (string-match-p "\\bAa\\b" (egfx-browser-test--header-line)))
+            (setq calls nil)
+            (should (egfx-browser-font-toggle nil))
+            (should (string-match-p "\\bAa\\b" (egfx-browser-test--header-line)))
+            (let ((font-js
+                   (cl-some (lambda (c)
+                              (and (eq (nth 1 c) 'eval-js)
+                                   (stringp (nth 1 (nth 2 c)))
+                                   (string-match-p "applyFont" (nth 1 (nth 2 c)))
+                                   (nth 1 (nth 2 c))))
+                            calls)))
+              (should font-js)
+              (should (string-match-p "PragmataPro" font-js))
+              (should (string-match-p "LXGW WenKai" font-js))
+              (should (string-match-p "霞鹜文楷" font-js))
+              (should (string-match-p "LXGW WenKai Mono" font-js))
+              (should (string-match-p "霞鹜文楷等宽" font-js)))
+            ;; CSS injection sanitization & case-insensitive generic keyword preservation
+            (setq calls nil)
+            (egfx-browser-font-set "custom" "Foo;color:red}" "LXGW WenKai" "Monospace" "LXGW WenKai Mono")
+            (let ((san-js
+                   (cl-some (lambda (c)
+                              (and (eq (nth 1 c) 'eval-js)
+                                   (stringp (nth 1 (nth 2 c)))
+                                   (string-match-p "applyFont" (nth 1 (nth 2 c)))
+                                   (nth 1 (nth 2 c))))
+                            calls)))
+              (should san-js)
+              (should (string-match-p "Foocolor:red" san-js))
+              (should-not (string-match-p "Foo;color:red}" san-js))
+              (should (string-match-p "monospace" san-js)))
+            ;; Preset switching updates global Latin/CJK stacks WITHOUT touching dark mode
+            (setq calls nil)
+            (let ((res (egfx-browser-font-set "jetbrains-wenkai")))
+              (should (equal (plist-get res :latin) "JetBrains Mono"))
+              (should (equal (plist-get res :cjk) "LXGW WenKai")))
+            (should-not (cl-some (lambda (c) (eq (nth 1 c) 'set-color-scheme)) calls))
+            (should-not (cl-some (lambda (c)
+                                   (and (eq (nth 1 c) 'eval-js)
+                                        (stringp (nth 1 (nth 2 c)))
+                                        (string-match-p "applyDarkMode" (nth 1 (nth 2 c)))))
+                                 calls))
+            (should (cl-some (lambda (c)
+                               (and (eq (nth 1 c) 'eval-js)
+                                    (stringp (nth 1 (nth 2 c)))
+                                    (string-match-p "applyFont" (nth 1 (nth 2 c)))))
+                             calls))
+            ;; Reset site override hides `Aa' badge and never touches dark mode
+            (setq calls nil)
+            (should (egfx-browser-font-reset-site))
+            (should-not (string-match-p "\\bAa\\b" (egfx-browser-test--header-line)))
+            (should-not (cl-some (lambda (c) (eq (nth 1 c) 'set-color-scheme)) calls))
+            (should-not (cl-some (lambda (c)
+                                   (and (eq (nth 1 c) 'eval-js)
+                                        (stringp (nth 1 (nth 2 c)))
+                                        (string-match-p "applyDarkMode" (nth 1 (nth 2 c)))))
+                                 calls))
+            ;; Interactive custom font picker annotates ONLY the active font (never stray dashes)
+            (let ((cjk-table nil)
+                  (step 0))
+              (cl-letf (((symbol-function 'font-family-list)
+                         (lambda () '("PingFang SC" "LXGW WenKai" "JetBrains Mono")))
+                        ((symbol-function 'completing-read)
+                         (lambda (_prompt table &rest _args)
+                           (cl-incf step)
+                           (cond
+                            ((= step 1) "custom")
+                            ((= step 2) "JetBrains Mono")
+                            ((= step 3) (setq cjk-table table) "PingFang SC")
+                            ((= step 4) "JetBrains Mono")
+                            (t "PingFang SC")))))
+                (call-interactively #'egfx-browser-font-set))
+              (let* ((md (funcall cjk-table "" nil 'metadata))
+                     (ann (cdr (assq 'annotation-function (cdr md)))))
+                (should (functionp ann))
+                (should (equal (funcall ann "PingFang SC") ""))
+                (should (equal (funcall ann "LXGW WenKai") "  [current]"))))
+            ;; Global `C-u a' flips policy to `always' and shows `Aa'
+            (egfx-browser-font-reset-site)
+            (should (eq (egfx-browser-font-toggle t) 'always))
+            (should (string-match-p "\\bAa\\b" (egfx-browser-test--header-line)))
+            ;; Per-site toggle can still opt out individually when global is `always'
+            (should-not (egfx-browser-font-toggle nil))
+            (should-not (string-match-p "\\bAa\\b" (egfx-browser-test--header-line)))
+            ;; Reset site dark mode returns to global policy
+            (should (eq (egfx-browser-dark-mode-toggle) 'light))
+            (should (eq (plist-get (egfx-browser-state) :dark-mode) 'light))
+            (should (egfx-browser-dark-mode-reset-site))
+            (should (eq (plist-get (egfx-browser-state) :dark-mode) 'dark))))))))
+
+(ert-deftest egfx-browser-test-audit-safety-and-private-guards ()
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      ;; 1. Empty string domain in history-clear NEVER wipes all history
+      (let ((b1 (egfx-browser-open "https://keep.example/1"))
+            (b2 (egfx-browser-open "https://keep.example/2")))
+        (should (= (egfx-browser-history-clear "") 0))
+        (should (= (egfx-browser-history-clear "   ") 0))
+        (should (= (length (egfx-browser-history-list)) 2))
+        ;; 2. Import cookies refuses empty domain filter for non-'all scopes
+        (should-error (egfx-browser-import-browser-cookies 'chrome "Default" 'domains "")
+                      :type 'user-error)
+        (with-temp-buffer
+          (should-error (egfx-browser-import-browser-cookies 'chrome "Default" 'current-site nil)
+                        :type 'user-error))
+        ;; 3. Default :443 / :80 ports normalize to canonical origin (verified via per-origin zoom)
+        (let ((z443 (egfx-browser-open "https://port-norm.example:443/a")))
+          (with-current-buffer z443
+            (egfx-browser-zoom-in)
+            (egfx-browser-zoom-in))
+          (let ((zplain (egfx-browser-open "https://port-norm.example/b")))
+            (should (< (abs (- (plist-get (egfx-browser-state zplain) :zoom) 1.2)) 0.01))
+            (kill-buffer zplain))
+          (kill-buffer z443))
+        (let ((z80 (egfx-browser-open "http://port-norm-http.example:80/a")))
+          (with-current-buffer z80
+            (egfx-browser-zoom-in))
+          (let ((zplain (egfx-browser-open "http://port-norm-http.example/b")))
+            (should (< (abs (- (plist-get (egfx-browser-state zplain) :zoom) 1.1)) 0.01))
+            (kill-buffer zplain))
+          (kill-buffer z80))
+        ;; 4. Private tab refuses persistent bookmark & adblock site allowlist
+        (let ((priv (egfx-browser-open-private "https://secret.example/page")))
+          (with-current-buffer priv
+            (should-error (egfx-browser-bookmark-toggle) :type 'user-error)
+            (should-error (egfx-browser-adblock-toggle-site) :type 'user-error))
+          (kill-buffer priv))
+        ;; 5. Markdown clip link insertion never corrupts already-inserted URLs
+        (with-current-buffer b1
+          (let ((req-id (egfx-browser-clip-markdown t)))
+            (funcall emit b1
+                     (list :type 'js-result :id req-id :ok t
+                           :value (json-encode
+                                   '((title . "Link Test")
+                                     (url . "https://keep.example/1")
+                                     (byline . "")
+                                     (selection . "")
+                                     (blocks . [((tag . "p")
+                                                 (text . "Visit a and then a again")
+                                                 (links . [((text . "a")
+                                                            (href . "https://example.com/path/a"))]))])))))
+            (should (string-match-p
+                     (regexp-quote "Visit [a](https://example.com/path/a) and then a again")
+                     (car kill-ring)))))
+        ;; 6. Named sessions round-trip :profile through public session & profile APIs
+        (kill-buffer b1)
+        (kill-buffer b2)
+        (egfx-browser-profile-create "work")
+        (let ((wbuf (egfx-browser-open-in-profile "work" "https://work.example/dash")))
+          (with-temp-buffer
+            (should (= (egfx-browser-session-save "prof-test") 1)))
+          (kill-buffer wbuf)
+          (with-temp-buffer
+            (let ((restored (egfx-browser-session-restore "prof-test")))
+              (should (= (length restored) 1))
+              (should (equal (plist-get (egfx-browser-state (car restored)) :profile) "work"))
+              (should (equal (plist-get (egfx-browser-state (car restored)) :url)
+                             "https://work.example/dash")))
+            (egfx-browser-session-delete "prof-test"))
+          (ignore calls))))))
+
+(ert-deftest egfx-browser-test-reader-mode-and-hints-behavior ()
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      (let ((buf (egfx-browser-open "https://docs.example/article")))
         (with-current-buffer buf
-          ;; Dark engine switcher updates state cleanly
-          (should (eq (egfx-browser-dark-mode-engine-set 'native) 'native))
-          (should-not egfx-browser-dark-mode-stylesheet)
-          (should (eq (egfx-browser-dark-mode-engine-set 'darkreader) 'darkreader))
-          (should egfx-browser-dark-mode-stylesheet)
-          ;; Per-site custom font toggle (`a') persists in SQLite and shows `Aa' badge
-          (should (eq (lookup-key egfx-browser-mode-map (kbd "a")) #'egfx-browser-font-toggle))
-          (should-not (egfx-browser--font-override-effective buf))
-          (should (egfx-browser-font-toggle nil))
-          (should (egfx-browser--font-override-effective buf))
-          (should (string-match-p "Aa" (eval (cadr header-line-format))))
-          ;; Preset switching updates global Latin/CJK stacks WITHOUT touching dark mode
-          (let ((dark-js-calls 0)
-                (color-scheme-calls 0)
-                (font-js-calls 0))
-            (cl-letf (((symbol-function 'egfx-native-call)
-                       (let ((orig (symbol-function 'egfx-native-call)))
-                         (lambda (cv method &rest args)
-                           (when (eq method 'set-color-scheme)
-                             (setq color-scheme-calls (1+ color-scheme-calls)))
-                           (when (and (eq method 'eval-js) (stringp (nth 1 args)))
-                             (when (string-match-p "applyDarkMode" (nth 1 args))
-                               (setq dark-js-calls (1+ dark-js-calls)))
-                             (when (string-match-p "applyFont" (nth 1 args))
-                               (setq font-js-calls (1+ font-js-calls))))
-                           (apply orig cv method args)))))
-              (let ((res (egfx-browser-font-set "jetbrains-wenkai")))
-                (should (equal (plist-get res :latin) "JetBrains Mono"))
-                (should (equal (plist-get res :cjk) "LXGW WenKai")))
-              (should (= color-scheme-calls 0))
-              (should (= dark-js-calls 0))
-              (should (> font-js-calls 0))
-              ;; Reset site override also never touches dark mode
-              (should (egfx-browser-font-reset-site))
-              (should-not (egfx-browser--font-override-effective buf))
-              (should (= color-scheme-calls 0))
-              (should (= dark-js-calls 0))))
-          ;; Custom font reader annotates ONLY the active font (never stray dashes)
-          (let ((captured-table nil))
-            (cl-letf (((symbol-function 'completing-read)
-                       (lambda (_prompt table &rest _args)
-                         (setq captured-table table)
-                         "PingFang SC")))
-              (should (equal (egfx-browser--font-read-family
-                              "CJK: " '("PingFang SC" "LXGW WenKai") "LXGW WenKai")
-                             "PingFang SC")))
-            (let* ((md (funcall captured-table "" nil 'metadata))
-                   (ann (cdr (assq 'annotation-function (cdr md)))))
-              (should (functionp ann))
-              (should (equal (funcall ann "PingFang SC") ""))
-              (should (equal (funcall ann "LXGW WenKai") "  [current]"))))
-          ;; Global `C-u a' flips policy to `always'
-          (should (eq (egfx-browser-font-toggle t) 'always))
-          (should (egfx-browser--font-override-effective buf))
-          ;; Per-site toggle can still opt out individually when global is `always'
-          (should-not (egfx-browser-font-toggle nil))
-          (should-not (egfx-browser--font-override-effective buf))
-          ;; Reset site dark mode returns to global policy
-          (should (eq (egfx-browser-dark-mode-toggle) 'light))
-          (should (eq (plist-get (egfx-browser-state) :dark-mode) 'light))
-          (should (egfx-browser-dark-mode-reset-site))
-          (should (eq (plist-get (egfx-browser-state) :dark-mode) 'dark))
-          ;; Font quote sanitizes CSS injection & matches generics case-insensitively
-          (should (equal (egfx-browser--font-quote-family "Monospace") "monospace"))
-          (should (equal (egfx-browser--font-quote-family "Foo;color:red}") "\"Foocolor:red\"")))))))
+          ;; 1. Reader Mode in-page toggle updates state & `READ' header-line badge
+          (let ((rid (egfx-browser-reader-mode)))
+            (should (integerp rid))
+            (funcall emit buf
+                     (list :type 'js-result :id rid :ok t
+                           :value "{\"active\":true,\"title\":\"EGFX Guide\",\"byline\":\"Ada\",\"blocks\":3}"))
+            (should (eq (plist-get (egfx-browser-state) :reader-mode) t))
+            (should (string-match-p "\\bREAD\\b" (egfx-browser-test--header-line))))
+          (let ((rid2 (egfx-browser-reader-mode)))
+            (funcall emit buf
+                     (list :type 'js-result :id rid2 :ok t
+                           :value "{\"active\":false,\"title\":\"EGFX Guide\",\"byline\":\"\",\"blocks\":0}"))
+            (should-not (plist-get (egfx-browser-state) :reader-mode))
+            (should-not (string-match-p "\\bREAD\\b" (egfx-browser-test--header-line))))
+          ;; 2. Reader Mode in Emacs buffer (`C-u R') renders structured blocks & sanitizes non-http links
+          (let ((erid (egfx-browser-reader-mode t)))
+            (funcall emit buf
+                     (list :type 'js-result :id erid :ok t
+                           :value (json-encode
+                                   '((active . :json-false)
+                                     (title . "EGFX Guide")
+                                     (byline . "Ada Lovelace")
+                                     (url . "https://docs.example/article")
+                                     (blocks . [((tag . "h2") (text . "Overview") (links . []))
+                                                ((tag . "p") (text . "Read the spec.")
+                                                 (links . [((text . "Spec") (href . "https://docs.example/spec"))
+                                                           ((text . "Bad") (href . "javascript:alert(1)"))]))
+                                                ((tag . "blockquote") (text . "Quoted line") (links . []))
+                                                ((tag . "pre") (text . "(egfx-browser-open \"https://x\")") (links . []))
+                                                ((tag . "li") (text . "Bullet one") (links . []))])))))
+            (let ((rbuf (get-buffer "*Browser Reader: EGFX Guide*")))
+              (should (buffer-live-p rbuf))
+              (with-current-buffer rbuf
+                (should (derived-mode-p 'special-mode))
+                (let ((txt (buffer-string)))
+                  (should (string-match-p "EGFX Guide" txt))
+                  (should (string-match-p "Ada Lovelace" txt))
+                  (should (string-match-p "Overview" txt))
+                  (should (string-match-p "│ Quoted line" txt))
+                  (should (string-match-p "• Bullet one" txt))
+                  (should (string-match-p "\\[Spec\\]" txt))
+                  (should-not (string-match-p "javascript:alert" txt))
+                  (should-not (string-match-p "\\[Bad\\]" txt))))))
+          ;; 3. Link Hints prefix filtering -> yank activation -> kill-ring
+          (let ((egfx-browser-hint-chars "asdfghjkl"))
+            (let ((hid (egfx-browser-hint-yank)))
+              (setq calls nil)
+              (funcall emit buf
+                       (list :type 'js-result :id hid :ok t
+                             :value "[{\"label\":\"sa\",\"href\":\"https://docs.example/a\",\"edit\":false,\"text\":\"Alpha\"},{\"label\":\"sd\",\"href\":\"https://docs.example/d\",\"edit\":false,\"text\":\"Delta\"}]"))
+              (should (keymapp overriding-terminal-local-map))
+              ;; Prefix `s' narrows matches via `window.__egfxHints.filter("s")'
+              (funcall (lookup-key overriding-terminal-local-map (kbd "s")))
+              (should (cl-some (lambda (c)
+                                 (and (eq (nth 1 c) 'eval-js)
+                                      (stringp (nth 1 (nth 2 c)))
+                                      (string-match-p "filter(\"s\")" (nth 1 (nth 2 c)))))
+                               calls))
+              ;; Completing `d' activates `sd' in yank mode and copies href to `kill-ring'
+              (setq calls nil)
+              (funcall (lookup-key overriding-terminal-local-map (kbd "d")))
+              (let ((act-call (cl-find-if
+                               (lambda (c)
+                                 (and (eq (nth 1 c) 'eval-js)
+                                      (stringp (nth 1 (nth 2 c)))
+                                      (string-match-p "activate(\"sd\",\"yank\")" (nth 1 (nth 2 c)))))
+                               calls)))
+                (should act-call)
+                (funcall emit buf
+                         (list :type 'js-result :id (car (nth 2 act-call)) :ok t
+                               :value "{\"href\":\"https://docs.example/d\",\"edit\":false,\"text\":\"Delta\"}")))
+              (should (equal (car kill-ring) "https://docs.example/d")))
+            ;; 4. Background-tab hint opens a lazy background browser buffer
+            (let ((hid (egfx-browser-hint-follow-background))
+                  (before-bufs (buffer-list)))
+              (setq calls nil)
+              (funcall emit buf
+                       (list :type 'js-result :id hid :ok t
+                             :value "[{\"label\":\"a\",\"href\":\"https://docs.example/bg-target\",\"edit\":false,\"text\":\"BG\"}]"))
+              (funcall (lookup-key overriding-terminal-local-map (kbd "a")))
+              (let ((act-call (cl-find-if
+                               (lambda (c)
+                                 (and (eq (nth 1 c) 'eval-js)
+                                      (stringp (nth 1 (nth 2 c)))
+                                      (string-match-p "activate(\"a\",\"background\")" (nth 1 (nth 2 c)))))
+                               calls)))
+                (should act-call)
+                (funcall emit buf
+                         (list :type 'js-result :id (car (nth 2 act-call)) :ok t
+                               :value "{\"href\":\"https://docs.example/bg-target\",\"edit\":false,\"text\":\"BG\"}")))
+              (let ((bg (cl-find-if (lambda (b)
+                                      (and (not (memq b before-bufs))
+                                           (buffer-live-p b)
+                                           (with-current-buffer b
+                                             (derived-mode-p 'egfx-browser-mode))))
+                                    (buffer-list))))
+                (should (buffer-live-p bg))
+                (should (equal (plist-get (egfx-browser-state bg) :url)
+                               "https://docs.example/bg-target"))
+                (should (eq (plist-get (egfx-browser-state bg) :pending-load) t))
+                (kill-buffer bg)))
+            ;; 5. Mistyped non-alphabet key `q' cancels hints safely without closing tab
+            (let ((hid (egfx-browser-hint-follow)))
+              (funcall emit buf
+                       (list :type 'js-result :id hid :ok t
+                             :value "[{\"label\":\"a\",\"href\":\"https://docs.example/x\",\"edit\":false,\"text\":\"X\"}]"))
+              (setq calls nil)
+              (funcall (lookup-key overriding-terminal-local-map (kbd "q")))
+              (should (buffer-live-p buf))
+              (should (cl-some (lambda (c)
+                                 (and (eq (nth 1 c) 'eval-js)
+                                      (stringp (nth 1 (nth 2 c)))
+                                      (string-match-p "__egfxHints\\.clear()" (nth 1 (nth 2 c)))))
+                               calls)))
+            ;; 6. `egfx:hints:cancel' web-message exits active hint keymap
+            (let ((hid (egfx-browser-hint-follow)))
+              (funcall emit buf
+                       (list :type 'js-result :id hid :ok t
+                             :value "[{\"label\":\"a\",\"href\":\"https://docs.example/x\",\"edit\":false,\"text\":\"X\"}]"))
+              (should (keymapp overriding-terminal-local-map))
+              (funcall emit buf '(:type web-message :message "egfx:hints:cancel"))
+              (should-not overriding-terminal-local-map))))))))
 
-(ert-deftest egfx-browser-test-audit-safety-sidebar-and-private-guards ()
+(ert-deftest egfx-browser-test-native-events-web-messages-and-narrow-header-fit ()
   (egfx-browser-test--with-profile
-    ;; 1. Empty string domain in history-clear NEVER wipes all history
-    (egfx-browser-open "https://keep.example/1")
-    (egfx-browser-open "https://keep.example/2")
-    (should (= (egfx-browser-history-clear "") 0))
-    (should (= (egfx-browser-history-clear "   ") 0))
-    (should (= (length (egfx-browser-history-list)) 2))
-    ;; 2. Import cookies refuses empty domain filter for non-'all scopes
-    (should-error (egfx-browser-import-browser-cookies 'chrome "Default" 'domains "")
-                  :type 'user-error)
-    (with-temp-buffer
-      (should-error (egfx-browser-import-browser-cookies 'chrome "Default" 'current-site nil)
-                    :type 'user-error))
-    ;; 3. URL origin strips default :443 / :80 ports
-    (should (equal (egfx-browser--import-url-origin "https://example.com:443/a")
-                   "https://example.com"))
-    (should (equal (egfx-browser--import-url-origin "http://example.com:80/a")
-                   "http://example.com"))
-    ;; 4. Private tab refuses persistent bookmark & adblock site allowlist
-    (let ((priv (egfx-browser-open-private "https://secret.example/page")))
-      (with-current-buffer priv
-        (should-error (egfx-browser-bookmark-toggle) :type 'user-error)
-        (should-error (egfx-browser-adblock-toggle-site) :type 'user-error)))
-    ;; 5. Sidebar navigation bindings do not leak focus out to WebView scroll
-    (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "C-n")) #'next-line))
-    (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "C-p")) #'previous-line))
-    (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "C-g")) #'keyboard-quit))
-    ;; 6. Clip link insertion never corrupts previously inserted URLs
-    (let ((res (egfx-browser--clip-insert-links
-                "Visit a and then a again"
-                '((:text "a" :href "https://example.com/path/a"))
-                (lambda (lt lu) (format "[%s](%s)" lt lu)))))
-      (should (equal res "Visit [a](https://example.com/path/a) and then a again")))
-    ;; 7. Sessions round-trip :profile in SQLite
-    (egfx-browser--store-session-save
-     "prof-test"
-     (list (list :url "https://work.example/" :title "Work" :zoom 1.0
-                 :pinned nil :scroll-x 0 :scroll-y 0 :active t :profile "work")))
-    (let ((loaded (egfx-browser--store-session-load "prof-test")))
-      (should (= (length loaded) 1))
-      (should (equal (plist-get (car loaded) :profile) "work")))))
-
-(ert-deftest egfx-browser-test-reader-css-hints-collision-and-header-fit ()
-  (egfx-browser-test--with-profile
-    ;; 1. Reader mode strips infobox/navbox clutter and injects theme-scoped CSS
-    (let ((js (egfx-browser--reader-extract-script
-               t '(:bg "#16181d" :fg "#e5e7eb" :dark t
-                   :surface "rgba(255,255,255,0.06)"
-                   :muted "#9ca3af" :accent "#60a5fa"
-                   :border "rgba(255,255,255,0.14)"
-                   :fontBody "sans-serif" :fontMono "monospace"))))
-      (should (string-match-p "__egfx_reader_css" js))
-      (should (string-match-p "\\.infobox" js))
-      (should (string-match-p "float:none!important" js))
-      (should (string-match-p "background:transparent!important" js))
-      (should (string-match-p "color-scheme:" js)))
-    ;; 2. Link Hints script includes deterministic 2D badge collision avoidance
-    (let ((hjs (egfx-browser--hints-collect-script 'follow "asdfghjkl")))
-      (should (string-match-p "function placePos(" hjs))
-      (should (string-match-p "placedInit" hjs)))
-    ;; 3. Split-window header-line keeps bookmark and menu buttons intact
-    (let ((buf (egfx-browser-open "https://emacs-gfx.github.io/zh-cn/egfx-browser/")))
-      (with-current-buffer buf
-        (setq egfx-browser--title "egfx-browser 原生浏览器 | EGFX 参考手册")
-        (let ((hl (eval (cadr header-line-format))))
-          (should (string-match-p "≡" hl))
-          (should (or (string-match-p "☆" hl) (string-match-p "★" hl))))))))
+    (egfx-browser-test--with-native-harness _calls emit
+      (let* ((custom-msgs nil)
+             (egfx-browser-message-hook
+              (list (lambda (b m) (push (cons b m) custom-msgs))))
+             (buf (egfx-browser-open "https://emacs-gfx.github.io/zh-cn/egfx-browser/architecture/overview")))
+        (with-current-buffer buf
+          ;; 1. Native navigation, title, find, and audio events reflect in state & header-line
+          (funcall emit buf '(:type nav-changed
+                              :url "https://emacs-gfx.github.io/zh-cn/egfx-browser/architecture/overview"
+                              :loading nil :progress 1.0 :can-back t :can-forward nil))
+          (funcall emit buf '(:type title-changed :title "EGFX Reference"))
+          (egfx-browser-find "WebView")
+          (funcall emit buf '(:type find-result :found t :index 2 :count 7))
+          (funcall emit buf '(:type audio-changed :playing t :muted nil))
+          (let ((st (egfx-browser-state))
+                (hl (egfx-browser-test--header-line)))
+            (should (equal (plist-get st :title) "EGFX Reference"))
+            (should (eq (plist-get st :can-back) t))
+            (should-not (plist-get st :can-forward))
+            (should (= (plist-get st :find-index) 2))
+            (should (= (plist-get st :find-count) 7))
+            (should (eq (plist-get st :playing-audio) t))
+            (should (string-match-p "EGFX Reference" hl))
+            (should (string-match-p "2/7" hl))
+            (should (string-match-p "♪" hl)))
+          (egfx-browser-find-clear)
+          (funcall emit buf '(:type audio-changed :playing nil :muted nil))
+          ;; 2. Web-message hover preview, autofocus anti-hijack, user input focus, console & custom hook
+          (funcall emit buf '(:type web-message :message "egfx:hover:https://target.example/doc"))
+          (let ((hl (egfx-browser-test--header-line)))
+            (should (string-match-p "↗" hl))
+            (should (string-match-p "target\\.example/doc" hl)))
+          (funcall emit buf '(:type web-message :message "egfx:hover:"))
+          (should-not (string-match-p "target\\.example/doc" (egfx-browser-test--header-line)))
+          ;; Unsolicited <input autofocus> (`egfx:st:100') MUST NOT hijack focus
+          (funcall emit buf '(:type web-message :message "egfx:st:100"))
+          (should-not (plist-get (egfx-browser-state) :web-focused))
+          (should-not (string-match-p "\\bINPUT\\b" (egfx-browser-test--header-line)))
+          ;; User-initiated click on editable input (`egfx:st:101') grants input focus & `INPUT' badge
+          (funcall emit buf '(:type web-message :message "egfx:st:101"))
+          (should (eq (plist-get (egfx-browser-state) :web-focused) t))
+          (should (string-match-p "\\bINPUT\\b" (egfx-browser-test--header-line)))
+          ;; Leaving editable element (`egfx:st:001') releases focus back to Emacs
+          (funcall emit buf '(:type web-message :message "egfx:st:001"))
+          (should-not (plist-get (egfx-browser-state) :web-focused))
+          (should-not (string-match-p "\\bINPUT\\b" (egfx-browser-test--header-line)))
+          ;; Console forwarding & custom user hook pass-through
+          (funcall emit buf '(:type web-message :message "egfx:console:warn:Deprecated API"))
+          (let ((logs (egfx-browser-console-logs buf)))
+            (should (= (length logs) 1))
+            (should (eq (plist-get (car logs) :level) 'warn))
+            (should (equal (plist-get (car logs) :text) "Deprecated API")))
+          (funcall emit buf '(:type web-message :message "custom:ping:42"))
+          (should (equal custom-msgs (list (cons buf "custom:ping:42")))))
+        ;; 3. Real split narrow window header-line rendered width check across all 4 tab styles
+        (funcall emit buf '(:type title-changed :title "egfx-browser 原生浏览器 | EGFX 参考手册"))
+        (save-window-excursion
+          (delete-other-windows)
+          (let* ((narrow-win (split-window-right))
+                 (narrow-w (window-width narrow-win)))
+            (should (<= narrow-w 45))
+            (set-window-buffer narrow-win buf)
+            ;; Single-tab narrow fit across every tab style
+            (dolist (style '(compact sidebar popover none))
+              (let* ((egfx-browser-tab-style style)
+                     (hl (egfx-browser-test--header-line narrow-win buf)))
+                (should (<= (string-width hl) narrow-w))
+                (should (string-match-p "≡" hl))
+                (should (or (string-match-p "☆" hl) (string-match-p "★" hl)))))
+            ;; Multi-tab narrow fit in default `compact' mode (tests overflow compression)
+            (let ((b2 (egfx-browser-open-background "https://two.example/docs"))
+                  (b3 (egfx-browser-open-background "https://three.example/api")))
+              (unwind-protect
+                  (let* ((egfx-browser-tab-style 'compact)
+                         (hl (egfx-browser-test--header-line narrow-win buf)))
+                    (should (<= (string-width hl) narrow-w))
+                    (should (string-match-p "≡" hl))
+                    (should (or (string-match-p "☆" hl) (string-match-p "★" hl))))
+                (when (buffer-live-p b2) (kill-buffer b2))
+                (when (buffer-live-p b3) (kill-buffer b3))))))))))
 
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

@@ -130,24 +130,32 @@ Pages that already render native dark themes are left untouched unless
                  (const :tag "Disabled (never)" never))
   :group 'egfx-browser)
 
-(defcustom egfx-browser-font-latin "PragmataPro"
-  "Primary Latin font family for custom web page body typography."
-  :type 'string
+(defcustom egfx-browser-font-latin nil
+  "Primary Latin font family for custom web body typography.
+When nil, falls back to neutral system fonts."
+  :type '(choice (const :tag "System default" nil)
+                 (string :tag "Font family"))
   :group 'egfx-browser)
 
-(defcustom egfx-browser-font-cjk "LXGW WenKai"
-  "Primary CJK font family for custom web page body typography."
-  :type 'string
+(defcustom egfx-browser-font-cjk nil
+  "Primary CJK font family for custom web body typography.
+When nil, falls back to neutral system fonts."
+  :type '(choice (const :tag "System default" nil)
+                 (string :tag "Font family"))
   :group 'egfx-browser)
 
-(defcustom egfx-browser-font-mono-latin "PragmataPro"
-  "Primary Latin monospace font family for web `<pre>' and `<code>' blocks."
-  :type 'string
+(defcustom egfx-browser-font-mono-latin nil
+  "Primary Latin monospace font family for web `<pre>' and `<code>' blocks.
+When nil, falls back to neutral system monospace fonts."
+  :type '(choice (const :tag "System default" nil)
+                 (string :tag "Font family"))
   :group 'egfx-browser)
 
-(defcustom egfx-browser-font-mono-cjk "LXGW WenKai Mono"
-  "Primary CJK monospace font family for web `<pre>' and `<code>' blocks."
-  :type 'string
+(defcustom egfx-browser-font-mono-cjk nil
+  "Primary CJK monospace font family for web `<pre>' and `<code>' blocks.
+When nil, falls back to neutral system monospace fonts."
+  :type '(choice (const :tag "System default" nil)
+                 (string :tag "Font family"))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-font-scale nil
@@ -516,8 +524,7 @@ return true;}\n"
                     (egfx-browser--font-family-name (face-attribute 'default :font f)))
                   (ignore-errors
                     (let ((fam (face-attribute 'default :family f t)))
-                      (and (stringp fam) (not (string= fam "unspecified")) fam)))
-                  "PragmataPro"))
+                      (and (stringp fam) (not (string= fam "unspecified")) fam)))))
          (cjk (or (ignore-errors
                     (and (window-live-p win)
                          (fboundp 'font-at)
@@ -529,8 +536,7 @@ return true;}\n"
                       (cond
                        ((vectorp spec) (egfx-browser--font-family-name (aref spec 0)))
                        ((consp spec) (egfx-browser--font-family-name (car spec)))
-                       (t (egfx-browser--font-family-name spec)))))
-                  "LXGW WenKai"))
+                       (t (egfx-browser--font-family-name spec)))))))
          (fp-raw (or (ignore-errors
                        (egfx-browser--font-family-name (face-attribute 'fixed-pitch :font f)))
                      (ignore-errors
@@ -544,7 +550,7 @@ return true;}\n"
     (list :latin lat
           :cjk cjk
           :mono-latin mono
-          :mono-cjk (if (string-match-p "LXGW WenKai" cjk)
+          :mono-cjk (if (and (stringp cjk) (string-match-p "LXGW WenKai" cjk))
                         "LXGW WenKai Mono"
                       cjk))))
 
@@ -1019,7 +1025,9 @@ between `always' (on for all sites by default) and `manual' (per-site opt-in)."
         (egfx-browser--enhance-sync-all t nil)
         (when (called-interactively-p 'any)
           (message "Global browser custom fonts: %s [%s + %s]"
-                   next egfx-browser-font-latin egfx-browser-font-cjk))
+                   next
+                   (or egfx-browser-font-latin "default")
+                   (or egfx-browser-font-cjk "default")))
         next)
     (egfx-browser--ensure-buffer)
     (let* ((cur (egfx-browser--font-override-effective (current-buffer)))
@@ -1036,7 +1044,8 @@ between `always' (on for all sites by default) and `manual' (per-site opt-in)."
         (message "Site custom font (%s): %s [%s + %s]"
                  (egfx-browser--origin-of egfx-browser--url)
                  (if (eq next 'on) "ON" "OFF")
-                 egfx-browser-font-latin egfx-browser-font-cjk))
+                 (or egfx-browser-font-latin "default")
+                 (or egfx-browser-font-cjk "default")))
       (eq next 'on))))
 
 (defun egfx-browser--font-read-family (prompt families current)
@@ -1080,23 +1089,24 @@ buffer where custom fonts are off, activates them on the current site."
                      (complete-with-action action choices str pred))))
           (pick (completing-read
                  (format "Web font preset [%s + %s]: "
-                         egfx-browser-font-latin egfx-browser-font-cjk)
+                         (or egfx-browser-font-latin "default")
+                         (or egfx-browser-font-cjk "default"))
                  table nil t nil nil (car choices))))
      (when (string-empty-p (string-trim (or pick "")))
        (user-error "Font selection canceled"))
      (if (string= pick "custom")
          (let* ((fams (ignore-errors (sort (cl-remove-duplicates (font-family-list) :test #'equal) #'string<)))
                 (l (egfx-browser--font-read-family
-                    (format "Latin body font [%s]: " egfx-browser-font-latin)
+                    (format "Latin body font [%s]: " (or egfx-browser-font-latin "default"))
                     fams egfx-browser-font-latin))
                 (c (egfx-browser--font-read-family
-                    (format "CJK body font [%s]: " egfx-browser-font-cjk)
+                    (format "CJK body font [%s]: " (or egfx-browser-font-cjk "default"))
                     fams egfx-browser-font-cjk))
                 (ml (egfx-browser--font-read-family
-                     (format "Latin mono font [%s]: " egfx-browser-font-mono-latin)
+                     (format "Latin mono font [%s]: " (or egfx-browser-font-mono-latin "default"))
                      fams egfx-browser-font-mono-latin))
                 (mc (egfx-browser--font-read-family
-                     (format "CJK mono font [%s]: " egfx-browser-font-mono-cjk)
+                     (format "CJK mono font [%s]: " (or egfx-browser-font-mono-cjk "default"))
                      fams egfx-browser-font-mono-cjk)))
            (list "custom" l c ml mc))
        (list pick))))
@@ -1129,8 +1139,10 @@ buffer where custom fonts are off, activates them on the current site."
     (egfx-browser--enhance-sync-all t nil)
     (when (called-interactively-p 'any)
       (message "Web fonts updated: %s + %s (mono: %s + %s)"
-               egfx-browser-font-latin egfx-browser-font-cjk
-               egfx-browser-font-mono-latin egfx-browser-font-mono-cjk))
+               (or egfx-browser-font-latin "default")
+               (or egfx-browser-font-cjk "default")
+               (or egfx-browser-font-mono-latin "default")
+               (or egfx-browser-font-mono-cjk "default")))
     (list :latin egfx-browser-font-latin
           :cjk egfx-browser-font-cjk
           :mono-latin egfx-browser-font-mono-latin

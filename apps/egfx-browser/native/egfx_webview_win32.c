@@ -30,7 +30,7 @@
 #include <time.h>
 
 #include "egfx_webview_internal.h"
-#include "egfx_webview_scripts.h"
+#include "egfx_webview_common.h"
 
 /* -------------------------------------------------------------------------
    Minimal official WebView2 COM interface definitions (exact vtable order)
@@ -1822,27 +1822,34 @@ ev_invoke (void *self, void *sender, void *args)
 				char *u = wide_to_utf8(ws);
 				CoTaskMemFree(ws);
 				if (u) {
-					if (strncmp(u, "egfx:st:", 8) == 0 && u[8] && u[9]) {
-						wv->web_editable = (u[8] == '1');
-						wv->web_has_selection = (u[9] == '1');
-					}
-					if (strncmp(u, "egfx:find:", 10) == 0) {
-						int found = 0, idx = 0, total = 0;
-						if (sscanf(u + 10, "%d:%d:%d", &found, &idx, &total) == 3
-						    && wv->cbs.on_find_result)
-							wv->cbs.on_find_result(wv->cb_ctx, found != 0, total, idx);
-					} else if (strncmp(u, "egfx:audio:", 11) == 0) {
+					egfx_wv_web_msg_t parsed;
+					switch (egfx_wv_parse_web_message(u, &parsed)) {
+					case EGFX_WV_MSG_FIND:
+						if (wv->cbs.on_find_result)
+							wv->cbs.on_find_result(wv->cb_ctx, parsed.as.find.found,
+							                       parsed.as.find.total, parsed.as.find.active_index);
+						break;
+					case EGFX_WV_MSG_AUDIO:
 						if (!wv->view8) {
-							int pl = 0, mu = 0;
-							if (sscanf(u + 11, "%d:%d", &pl, &mu) == 2) {
-								wv->playing_audio = pl != 0;
-								wv->muted = mu != 0;
-								if (wv->cbs.on_audio_changed)
-									wv->cbs.on_audio_changed(wv->cb_ctx, wv->playing_audio, wv->muted);
-							}
+							wv->playing_audio = parsed.as.audio.playing;
+							if (parsed.as.audio.has_muted)
+								wv->muted = parsed.as.audio.muted;
+							if (wv->cbs.on_audio_changed)
+								wv->cbs.on_audio_changed(wv->cb_ctx, wv->playing_audio, wv->muted);
 						}
-					} else if (wv->cbs.on_web_message) {
-						wv->cbs.on_web_message(wv->cb_ctx, u);
+						break;
+					case EGFX_WV_MSG_STATE:
+						wv->web_editable = parsed.as.state.editable;
+						wv->web_has_selection = parsed.as.state.selection;
+						if (wv->cbs.on_web_message)
+							wv->cbs.on_web_message(wv->cb_ctx, u);
+						break;
+					case EGFX_WV_MSG_CUSTOM:
+						if (wv->cbs.on_web_message)
+							wv->cbs.on_web_message(wv->cb_ctx, u);
+						break;
+					case EGFX_WV_MSG_MALFORMED:
+						break;
 					}
 					free(u);
 				}
@@ -2380,18 +2387,8 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 		}
 
 		/* Inject shared document-start JS bridge. */
-		size_t l1 = strlen(EGFX_WV_BOOTSTRAP_JS_PART1);
-		size_t l2 = strlen(EGFX_WV_BOOTSTRAP_JS_PART2);
-		size_t l3 = strlen(EGFX_WV_BOOTSTRAP_JS_PART3);
-		size_t l4 = strlen(EGFX_WV_BOOTSTRAP_JS_PART4);
-		size_t l5 = strlen(EGFX_WV_BOOTSTRAP_JS_PART5);
-		char *full = malloc(l1 + l2 + l3 + l4 + l5 + 1);
+		char *full = egfx_wv_build_bootstrap_js(NULL);
 		if (full) {
-			memcpy(full, EGFX_WV_BOOTSTRAP_JS_PART1, l1);
-			memcpy(full + l1, EGFX_WV_BOOTSTRAP_JS_PART2, l2);
-			memcpy(full + l1 + l2, EGFX_WV_BOOTSTRAP_JS_PART3, l3);
-			memcpy(full + l1 + l2 + l3, EGFX_WV_BOOTSTRAP_JS_PART4, l4);
-			memcpy(full + l1 + l2 + l3 + l4, EGFX_WV_BOOTSTRAP_JS_PART5, l5 + 1);
 			wchar_t *wjs = utf8_to_wide(full);
 			free(full);
 			if (wjs) {
@@ -2755,10 +2752,63 @@ bool egfx_wv_reload (egfx_wv_t *wv)
 	return SUCCEEDED(wv->view->lpVtbl->Reload(wv->view));
 }
 
+typedef struct {
+	HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *, REFIID, void **);
+	ULONG   (STDMETHODCALLTYPE *AddRef)(void *);
+	ULONG   (STDMETHODCALLTYPE *Release)(void *);
+	HRESULT (STDMETHODCALLTYPE *Invoke)(void *, HRESULT);
+} wv2_clear_reload_vtbl_t;
+
+typedef struct {
+	const wv2_clear_reload_vtbl_t *lpVtbl;
+	LONG                           ref;
+	egfx_wv_t                     *wv;
+} wv2_handler_clear_reload_t;
+
+static HRESULT STDMETHODCALLTYPE
+wv2_clear_reload_invoke (void *self, HRESULT hr)
+{
+	(void) hr;
+	wv2_handler_clear_reload_t *h = (wv2_handler_clear_reload_t *) self;
+	egfx_wv_t *wv = h->wv;
+	if (wv2_is_live(wv) && wv->view)
+		wv->view->lpVtbl->Reload(wv->view);
+	return S_OK;
+}
+
+static const wv2_clear_reload_vtbl_t g_clear_reload_vtbl = {
+	gen_qi, gen_addref, gen_release, wv2_clear_reload_invoke
+};
+
 bool egfx_wv_reload_bypass_cache (egfx_wv_t *wv)
 {
 	if (!wv || wv->destroyed || !wv->view) return false;
-	egfx_wv_clear_data(wv, "cache", 0.0);
+	if (wv->view13) {
+		ICoreWebView2Profile *prof = NULL;
+		if (SUCCEEDED(wv->view13->lpVtbl->get_Profile(wv->view13, &prof)) && prof) {
+			void *p2_out = NULL;
+			HRESULT qi_hr = prof->lpVtbl->QueryInterface(
+				prof, &WV2_IID_ICoreWebView2Profile2, &p2_out);
+			prof->lpVtbl->Release(prof);
+			if (SUCCEEDED(qi_hr) && p2_out) {
+				ICoreWebView2Profile2 *prof2 = (ICoreWebView2Profile2 *) p2_out;
+				wv2_handler_clear_reload_t *h = calloc(1, sizeof *h);
+				if (h) {
+					h->lpVtbl = &g_clear_reload_vtbl;
+					h->ref = 1;
+					h->wv = wv;
+					uint32_t kinds = WV2_BDATA_DISK_CACHE | WV2_BDATA_CACHE_STORAGE;
+					HRESULT hr = prof2->lpVtbl->ClearBrowsingData(prof2, kinds, h);
+					h->lpVtbl->Release(h);
+					prof2->lpVtbl->Release(prof2);
+					if (SUCCEEDED(hr))
+						return true;
+					return SUCCEEDED(wv->view->lpVtbl->Reload(wv->view));
+				}
+				prof2->lpVtbl->Release(prof2);
+			}
+		}
+	}
 	return SUCCEEDED(wv->view->lpVtbl->Reload(wv->view));
 }
 
@@ -2776,15 +2826,6 @@ bool egfx_wv_set_zoom (egfx_wv_t *wv, double zoom)
 	wv->pending_zoom = zoom;
 	if (!wv->ctrl) return true;
 	return SUCCEEDED(wv->ctrl->lpVtbl->put_ZoomFactor(wv->ctrl, zoom));
-}
-
-double egfx_wv_get_zoom (egfx_wv_t *wv)
-{
-	if (!wv || wv->destroyed) return 1.0;
-	if (!wv->ctrl) return wv->pending_zoom > 0.0 ? wv->pending_zoom : 1.0;
-	double z = 1.0;
-	wv->ctrl->lpVtbl->get_ZoomFactor(wv->ctrl, &z);
-	return z;
 }
 
 static bool
@@ -2818,26 +2859,9 @@ bool egfx_wv_find (egfx_wv_t *wv, const char *query, bool backward, bool case_se
 		return false;
 	if (!query[0])
 		return egfx_wv_find_clear(wv);
-	size_t n = strlen(query);
-	size_t cap = n * 6 + 192;
-	char *js = malloc(cap);
-	if (!js) return false;
-	size_t pos = (size_t) snprintf(
-		js, cap, "(window.__egfxBridge&&window.__egfxBridge.find)?window.__egfxBridge.find(\"");
-	for (size_t i = 0; i < n && pos + 8 < cap; i++) {
-		unsigned char c = (unsigned char) query[i];
-		if (c == '\\' || c == '"') {
-			js[pos++] = '\\';
-			js[pos++] = (char) c;
-		} else if (c < 0x20) {
-			pos += (size_t) snprintf(js + pos, cap - pos, "\\u%04x", c);
-		} else {
-			js[pos++] = (char) c;
-		}
-	}
-	snprintf(js + pos, cap - pos, "\",%s,%s):false",
-	         backward ? "true" : "false",
-	         case_sensitive ? "true" : "false");
+	char *js = egfx_wv_build_find_js(query, backward, case_sensitive);
+	if (!js)
+		return false;
 	bool ok = wv2_exec_js_internal(wv, 0, js, false);
 	free(js);
 	return ok;
@@ -2845,11 +2869,7 @@ bool egfx_wv_find (egfx_wv_t *wv, const char *query, bool backward, bool case_se
 
 bool egfx_wv_find_clear (egfx_wv_t *wv)
 {
-	return wv2_exec_js_internal(
-		wv, 0,
-		"try{if(window.__egfxBridge)window.__egfxBridge.findClear();"
-		"var s=window.getSelection();if(s)s.removeAllRanges();}catch(e){}",
-		false);
+	return wv2_exec_js_internal(wv, 0, egfx_wv_find_clear_js(), false);
 }
 
 bool egfx_wv_focus (egfx_wv_t *wv, bool focus_web)
@@ -2903,32 +2923,6 @@ char *egfx_wv_copy_title (egfx_wv_t *wv)
 	return t;
 }
 
-bool egfx_wv_is_loading (egfx_wv_t *wv) { return wv && !wv->destroyed && wv->loading; }
-
-bool egfx_wv_can_go_back (egfx_wv_t *wv)
-{
-	if (!wv || wv->destroyed || !wv->view) return false;
-	BOOL b = FALSE;
-	wv->view->lpVtbl->get_CanGoBack(wv->view, &b);
-	return b != FALSE;
-}
-
-bool egfx_wv_can_go_forward (egfx_wv_t *wv)
-{
-	if (!wv || wv->destroyed || !wv->view) return false;
-	BOOL b = FALSE;
-	wv->view->lpVtbl->get_CanGoForward(wv->view, &b);
-	return b != FALSE;
-}
-
-bool egfx_wv_set_download_dir (egfx_wv_t *wv, const char *dir)
-{
-	if (!wv || wv->destroyed) return false;
-	free(wv->download_dir);
-	wv->download_dir = (dir && dir[0]) ? wv2_strdup(dir) : NULL;
-	return true;
-}
-
 bool egfx_wv_download_cancel (egfx_wv_t *wv, int64_t dl_id)
 {
 	if (!wv || wv->destroyed) return false;
@@ -2938,13 +2932,6 @@ bool egfx_wv_download_cancel (egfx_wv_t *wv, int64_t dl_id)
 			return SUCCEEDED(d->op->lpVtbl->Cancel(d->op));
 		}
 	}
-	return false;
-}
-
-bool egfx_wv_set_file_chooser_mode (egfx_wv_t *wv, bool use_emacs)
-{
-	(void) wv; (void) use_emacs;
-	/* WebView2 uses the native Windows file chooser dialog directly. */
 	return false;
 }
 
@@ -3027,36 +3014,10 @@ bool egfx_wv_set_muted (egfx_wv_t *wv, bool muted)
 		wv2_emit_audio(wv);
 		return SUCCEEDED(hr);
 	}
-	bool ok = wv2_exec_js_internal(
-		wv, 0,
-		muted ? "window.__egfxBridge&&window.__egfxBridge.setMuted(true);"
-		      : "window.__egfxBridge&&window.__egfxBridge.setMuted(false);",
-		false);
+	bool ok = wv2_exec_js_internal(wv, 0, egfx_wv_set_muted_js(muted), false);
 	if (wv->cbs.on_audio_changed)
 		wv->cbs.on_audio_changed(wv->cb_ctx, wv->playing_audio, wv->muted);
 	return ok;
-}
-
-bool egfx_wv_is_muted (egfx_wv_t *wv)
-{
-	if (!wv || wv->destroyed) return false;
-	if (wv->view8) {
-		BOOL m = FALSE;
-		wv->view8->lpVtbl->get_IsMuted(wv->view8, &m);
-		return m != FALSE;
-	}
-	return wv->muted;
-}
-
-bool egfx_wv_is_playing_audio (egfx_wv_t *wv)
-{
-	if (!wv || wv->destroyed) return false;
-	if (wv->view8) {
-		BOOL p = FALSE;
-		wv->view8->lpVtbl->get_IsDocumentPlayingAudio(wv->view8, &p);
-		return p != FALSE;
-	}
-	return wv->playing_audio;
 }
 
 bool egfx_wv_set_user_agent (egfx_wv_t *wv, const char *ua)

@@ -23,7 +23,7 @@
 #include <time.h>
 
 #include "egfx_webview_internal.h"
-#include "egfx_webview_scripts.h"
+#include "egfx_webview_common.h"
 
 /* -------------------------------------------------------------------------
    Minimal GDK / GLib / WebKitGTK ABI definitions (zero -dev headers)
@@ -207,7 +207,6 @@ typedef struct {
 	const char *(*wk_get_title)(void *wv);
 	double      (*wk_get_progress)(void *wv);
 	void        (*wk_set_zoom)(void *wv, double zoom);
-	double      (*wk_get_zoom)(void *wv);
 	void       *(*wk_get_find_ctrl)(void *wv);
 	void        (*wk_find_search)(void *fc, const char *text, uint32_t opts, unsigned int max_cnt);
 	void        (*wk_find_next)(void *fc);
@@ -431,7 +430,6 @@ wk_ensure_loaded (void)
 	REQ(wk_get_title, g_wk.lib_wk, NULL, "webkit_web_view_get_title");
 	REQ(wk_get_progress, g_wk.lib_wk, NULL, "webkit_web_view_get_estimated_load_progress");
 	REQ(wk_set_zoom, g_wk.lib_wk, NULL, "webkit_web_view_set_zoom_level");
-	REQ(wk_get_zoom, g_wk.lib_wk, NULL, "webkit_web_view_get_zoom_level");
 	OPT(wk_get_find_ctrl, g_wk.lib_wk, NULL, "webkit_web_view_get_find_controller");
 	OPT(wk_find_search, g_wk.lib_wk, NULL, "webkit_find_controller_search");
 	OPT(wk_find_next, g_wk.lib_wk, NULL, "webkit_find_controller_search_next");
@@ -821,24 +819,29 @@ sig_script_message (void *ucm, void *js_res, void *data)
 	char *msg = g_wk.jsc_value_to_string(val);
 	if (!msg)
 		return;
-	if (strncmp(msg, "egfx:find:", 10) == 0) {
-		int found = 0, idx = 0, total = 0;
-		if (sscanf(msg + 10, "%d:%d:%d", &found, &idx, &total) == 3) {
-			if (wv->cbs.on_find_result)
-				wv->cbs.on_find_result(wv->cb_ctx, found != 0, total, idx);
-		}
-	} else if (strncmp(msg, "egfx:audio:", 11) == 0) {
+	egfx_wv_web_msg_t parsed;
+	switch (egfx_wv_parse_web_message(msg, &parsed)) {
+	case EGFX_WV_MSG_FIND:
+		if (wv->cbs.on_find_result)
+			wv->cbs.on_find_result(wv->cb_ctx, parsed.as.find.found,
+			                       parsed.as.find.total, parsed.as.find.active_index);
+		break;
+	case EGFX_WV_MSG_AUDIO:
 		if (!g_wk.wk_is_playing_audio) {
-			int pl = 0, mu = 0;
-			if (sscanf(msg + 11, "%d:%d", &pl, &mu) == 2) {
-				wv->playing_audio = pl != 0;
-				wv->muted = mu != 0;
-				if (wv->cbs.on_audio_changed)
-					wv->cbs.on_audio_changed(wv->cb_ctx, wv->playing_audio, wv->muted);
-			}
+			wv->playing_audio = parsed.as.audio.playing;
+			if (parsed.as.audio.has_muted)
+				wv->muted = parsed.as.audio.muted;
+			if (wv->cbs.on_audio_changed)
+				wv->cbs.on_audio_changed(wv->cb_ctx, wv->playing_audio, wv->muted);
 		}
-	} else if (wv->cbs.on_web_message) {
-		wv->cbs.on_web_message(wv->cb_ctx, msg);
+		break;
+	case EGFX_WV_MSG_MALFORMED:
+		break;
+	case EGFX_WV_MSG_STATE:
+	case EGFX_WV_MSG_CUSTOM:
+		if (wv->cbs.on_web_message)
+			wv->cbs.on_web_message(wv->cb_ctx, msg);
+		break;
 	}
 	g_wk.g_free(msg);
 }
@@ -1472,18 +1475,8 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 			g_wk.g_signal_connect_data(wv->ucm, "script-message-received::egfx",
 			                           (void *) sig_script_message, wv, NULL, 0);
 			if (g_wk.wk_user_script_new && g_wk.wk_ucm_add_script) {
-				size_t l1 = strlen(EGFX_WV_BOOTSTRAP_JS_PART1);
-				size_t l2 = strlen(EGFX_WV_BOOTSTRAP_JS_PART2);
-				size_t l3 = strlen(EGFX_WV_BOOTSTRAP_JS_PART3);
-				size_t l4 = strlen(EGFX_WV_BOOTSTRAP_JS_PART4);
-				size_t l5 = strlen(EGFX_WV_BOOTSTRAP_JS_PART5);
-				char *full = malloc(l1 + l2 + l3 + l4 + l5 + 1);
+				char *full = egfx_wv_build_bootstrap_js(NULL);
 				if (full) {
-					memcpy(full, EGFX_WV_BOOTSTRAP_JS_PART1, l1);
-					memcpy(full + l1, EGFX_WV_BOOTSTRAP_JS_PART2, l2);
-					memcpy(full + l1 + l2, EGFX_WV_BOOTSTRAP_JS_PART3, l3);
-					memcpy(full + l1 + l2 + l3, EGFX_WV_BOOTSTRAP_JS_PART4, l4);
-					memcpy(full + l1 + l2 + l3 + l4, EGFX_WV_BOOTSTRAP_JS_PART5, l5 + 1);
 					void *us = g_wk.wk_user_script_new(
 						full, EGFX_WK_INJECT_TOP_FRAME,
 						EGFX_WK_INJECT_AT_START, NULL, NULL);
@@ -1702,13 +1695,6 @@ bool egfx_wv_set_zoom (egfx_wv_t *wv, double zoom)
 	return true;
 }
 
-double egfx_wv_get_zoom (egfx_wv_t *wv)
-{
-	if (!wv || wv->destroyed || !wv->webview)
-		return 1.0;
-	return g_wk.wk_get_zoom(wv->webview);
-}
-
 static void
 on_eval_js_done (void *source, void *res, void *user_data)
 {
@@ -1801,26 +1787,8 @@ egfx_wv_find (egfx_wv_t *wv, const char *query, bool backward, bool case_sensiti
 	if (!query[0])
 		return egfx_wv_find_clear(wv);
 	if (wv->ucm && (g_wk.wk_eval_js || g_wk.wk_run_js)) {
-		size_t n = strlen(query);
-		size_t cap = n * 6 + 160;
-		char *js = malloc(cap);
+		char *js = egfx_wv_build_find_js(query, backward, case_sensitive);
 		if (js) {
-			size_t pos = (size_t) snprintf(
-				js, cap, "window.__egfxBridge&&window.__egfxBridge.find(\"");
-			for (size_t i = 0; i < n && pos + 8 < cap; i++) {
-				unsigned char c = (unsigned char) query[i];
-				if (c == '\\' || c == '"') {
-					js[pos++] = '\\';
-					js[pos++] = (char) c;
-				} else if (c < 0x20) {
-					pos += (size_t) snprintf(js + pos, cap - pos, "\\u%04x", c);
-				} else {
-					js[pos++] = (char) c;
-				}
-			}
-			snprintf(js + pos, cap - pos, "\",%s,%s);",
-			         backward ? "true" : "false",
-			         case_sensitive ? "true" : "false");
 			bool ok = egfx_wv_eval_js(wv, 0, js);
 			free(js);
 			if (ok)
@@ -1854,7 +1822,7 @@ egfx_wv_find_clear (egfx_wv_t *wv)
 	if (!wv || wv->destroyed)
 		return false;
 	if (wv->ucm)
-		egfx_wv_eval_js(wv, 0, "window.__egfxBridge&&window.__egfxBridge.findClear();");
+		egfx_wv_eval_js(wv, 0, egfx_wv_find_clear_js());
 	if (wv->find_ctrl && g_wk.wk_find_finish) {
 		free(wv->last_find);
 		wv->last_find = NULL;
@@ -1901,40 +1869,6 @@ egfx_wv_copy_title (egfx_wv_t *wv)
 }
 
 bool
-egfx_wv_is_loading (egfx_wv_t *wv)
-{
-	if (!wv || wv->destroyed || !wv->webview)
-		return false;
-	return g_wk.wk_is_loading(wv->webview) != 0;
-}
-
-bool
-egfx_wv_can_go_back (egfx_wv_t *wv)
-{
-	if (!wv || wv->destroyed || !wv->webview)
-		return false;
-	return g_wk.wk_can_go_back(wv->webview) != 0;
-}
-
-bool
-egfx_wv_can_go_forward (egfx_wv_t *wv)
-{
-	if (!wv || wv->destroyed || !wv->webview)
-		return false;
-	return g_wk.wk_can_go_forward(wv->webview) != 0;
-}
-
-bool
-egfx_wv_set_download_dir (egfx_wv_t *wv, const char *dir)
-{
-	if (!wv || wv->destroyed)
-		return false;
-	free(wv->download_dir);
-	wv->download_dir = (dir && dir[0]) ? egfx_strdup_safe(dir) : NULL;
-	return true;
-}
-
-bool
 egfx_wv_download_cancel (egfx_wv_t *wv, int64_t dl_id)
 {
 	if (!wv || wv->destroyed || !g_wk.wk_dl_cancel)
@@ -1947,15 +1881,6 @@ egfx_wv_download_cancel (egfx_wv_t *wv, int64_t dl_id)
 		}
 	}
 	return false;
-}
-
-bool
-egfx_wv_set_file_chooser_mode (egfx_wv_t *wv, bool use_emacs)
-{
-	if (!wv || wv->destroyed)
-		return false;
-	wv->emacs_file_chooser = use_emacs;
-	return true;
 }
 
 bool
@@ -2057,32 +1982,13 @@ egfx_wv_set_muted (egfx_wv_t *wv, bool muted)
 	if (!wv || wv->destroyed || !wv->webview)
 		return false;
 	wv->muted = muted;
-	if (g_wk.wk_set_muted) {
+	if (g_wk.wk_set_muted)
 		g_wk.wk_set_muted(wv->webview, muted ? 1 : 0);
-	} else {
-		egfx_wv_eval_js(wv, 0, muted
-			? "window.__egfxBridge&&window.__egfxBridge.setMuted(true);"
-			: "window.__egfxBridge&&window.__egfxBridge.setMuted(false);");
-	}
+	else
+		egfx_wv_eval_js(wv, 0, egfx_wv_set_muted_js(muted));
 	if (wv->cbs.on_audio_changed)
 		wv->cbs.on_audio_changed(wv->cb_ctx, wv->playing_audio, wv->muted);
 	return true;
-}
-
-bool
-egfx_wv_is_muted (egfx_wv_t *wv)
-{
-	if (!wv || wv->destroyed || !wv->webview)
-		return false;
-	return g_wk.wk_get_muted ? (g_wk.wk_get_muted(wv->webview) != 0) : wv->muted;
-}
-
-bool
-egfx_wv_is_playing_audio (egfx_wv_t *wv)
-{
-	if (!wv || wv->destroyed || !wv->webview)
-		return false;
-	return g_wk.wk_is_playing_audio ? (g_wk.wk_is_playing_audio(wv->webview) != 0) : wv->playing_audio;
 }
 
 bool
@@ -2137,19 +2043,6 @@ on_lx_filter_saved (void *source, void *res, void *user_data)
 		g_wk.wk_filter_unref(filter);
 }
 
-static uint64_t
-lx_fnv1a_64 (const char *s)
-{
-	uint64_t h = 14695981039346656037ULL;
-	if (s) {
-		for (const unsigned char *p = (const unsigned char *) s; *p; p++) {
-			h ^= (uint64_t) *p;
-			h *= 1099511628211ULL;
-		}
-	}
-	return h;
-}
-
 bool
 egfx_wv_set_content_rules (egfx_wv_t *wv, const char *rules_json)
 {
@@ -2184,7 +2077,7 @@ egfx_wv_set_content_rules (egfx_wv_t *wv, const char *rules_json)
 	req->gen = gen;
 	char ident[48];
 	snprintf(ident, sizeof ident, "egfx-rules-%016llx",
-	         (unsigned long long) lx_fnv1a_64(rules_json));
+	         (unsigned long long) egfx_wv_fnv1a_64(rules_json));
 	void *bytes = g_wk.g_bytes_new(rules_json, strlen(rules_json));
 	if (!bytes) {
 		free(req);

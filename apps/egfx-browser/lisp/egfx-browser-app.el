@@ -681,7 +681,8 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                          "Aa" `(:background ,pbg :foreground ,acc :weight semibold
                                             :box (:line-width (0 . 4) :color ,pbg))
                          (format "Custom font active (%s + %s) — click or press a to toggle"
-                                 egfx-browser-font-latin egfx-browser-font-cjk)
+                                 (or egfx-browser-font-latin "default")
+                                 (or egfx-browser-font-cjk "default"))
                          #'egfx-browser-font-toggle nav-hover))
                       sec-pill)))
          (tags-str (if tag-parts
@@ -775,23 +776,29 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                     "Command menu & shortcuts cheatsheet (? or C-c ;)"
                     #'egfx-browser-menu nav-hover
                     nil nil (list 'menu fg 28 22)))
-         (win-cols (max 28 (window-width)))
          (gui-p (display-graphic-p))
-         (char-w (if gui-p (max 1 (frame-char-width)) 8))
-         (icon-cols (if gui-p (max 3 (ceiling 28.0 char-w)) 3))
-         (sm-icon-cols (if gui-p (max 3 (ceiling 24.0 char-w)) 3))
-         (left-str (concat tb-sp (or sb-part "") back tb-sp fwd tb-sp rld tb-gap))
-         (sb-cols (if sb-part (+ icon-cols (length (number-to-string tab-count)) 2) 0))
-         (left-visual-cols (+ 5 (* 3 icon-cols) sb-cols (if egfx-browser--loading 5 0)))
+         (char-w (if gui-p (max 1 (frame-char-width)) 1))
+         (left-str (concat tb-sp (or sb-part "") back tb-sp fwd tb-sp rld
+                           (if gui-p tb-gap tb-sp)))
          (right-str (concat pop-part audio-part zoom-part find-part dl-part tb-sp menu-btn))
-         (right-visual-cols (+ (if (not (string-empty-p pop-part))
-                                   (+ sm-icon-cols (length (number-to-string tab-count)) 4)
-                                 0)
-                               (if (not (string-empty-p audio-part)) (+ 1 icon-cols) 0)
-                               (string-width zoom-part)
-                               (string-width find-part)
-                               (string-width dl-part)
-                               1 icon-cols (if gui-p 3 1)))
+         (right-block (concat right-str tb-sp))
+         (left-px (egfx-browser--str-pixel-width left-str t))
+         (right-px (egfx-browser--str-pixel-width right-block t))
+         (win-avail-px (if gui-p
+                           (- (window-pixel-width)
+                              (window-scroll-bar-width)
+                              (window-right-divider-width))
+                         (max 24 (window-width))))
+         (edge-px (if gui-p
+                      (- win-avail-px
+                         (* (or (car (window-margins)) 0) char-w)
+                         (or (car (window-fringes)) 0))
+                    win-avail-px))
+         (win-cols (if gui-p
+                       (max 24 (/ win-avail-px char-w))
+                     win-avail-px))
+         (left-visual-cols (if gui-p (ceiling left-px (float char-w)) left-px))
+         (right-visual-cols (if gui-p (ceiling right-px (float char-w)) right-px))
          (bookmarked (and (not egfx-browser--private)
                           (egfx-browser--store-bookmark-p egfx-browser--url)))
          (bm-btn (egfx-browser--hl-button
@@ -816,11 +823,18 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                                   (string-trim egfx-browser--title)
                                 (if has-url egfx-browser--url (egfx-browser--short-host egfx-browser--url))))
                    (badge-tail (if badge (concat badge pl-sp) ""))
-                   (badge-cols (string-width badge-tail))
-                   (pill-pad (+ sm-icon-cols (if gui-p 6 3)))
-                   (inner-budget (max 8 (- budget
-                                           (string-width (string-replace "%%" "%" tags-str))
-                                           badge-cols pill-pad)))
+                   (lead-pad (if (or gui-p (> budget 16)) (concat pl-sp pl-sp) pl-sp))
+                   (pill-tail (concat badge-tail bm-btn pl-sp))
+                   (fixed-cols (if gui-p
+                                   (ceiling (+ (egfx-browser--str-pixel-width
+                                                (concat lead-pad tags-str pill-tail) t)
+                                               char-w)
+                                            (float char-w))
+                                 (+ (string-width lead-pad)
+                                    (string-width (string-replace "%%" "%" tags-str))
+                                    1
+                                    (string-width (string-replace "%%" "%" pill-tail)))))
+                   (inner-budget (max 3 (- budget fixed-cols)))
                    (show-url-tail (and has-title has-url (>= inner-budget 36)))
                    (title-cap (if show-url-tail
                                   (min 38 (max 12 (/ (* inner-budget 42) 100)))
@@ -860,12 +874,16 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                                         `(:background ,pbg :foreground ,fg
                                                       :box (:line-width (0 . 4) :color ,pbg)))))
                               (t "")))
-                   (pill-head (concat pl-sp pl-sp tags-str pill-title pill-url))
-                   (pill-tail (concat badge-tail bm-btn pl-sp))
-                   (pill-head-cols (string-width (string-replace "%%" "%" pill-head)))
-                   (used-cols (+ left-visual-cols pill-head-cols badge-cols sm-icon-cols 3 right-visual-cols 2))
+                   (pill-head (concat lead-pad tags-str pill-title pill-url))
+                   (after-flex-px (when (and expand-p gui-p)
+                                    (egfx-browser--str-pixel-width
+                                     (concat pill-tail tb-sp right-block) t)))
+                   (pill-head-px (when (and expand-p gui-p)
+                                   (egfx-browser--str-pixel-width pill-head t)))
                    (pill-flex
-                    (if (and expand-p gui-p (> (- win-cols used-cols) 2))
+                    (if (and expand-p gui-p
+                             (< (+ left-px pill-head-px char-w)
+                                (- edge-px after-flex-px)))
                         (propertize
                          (egfx-browser--hl-button
                           " "
@@ -873,7 +891,7 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                           "Click or press O / s-l to edit URL"
                           #'egfx-browser-edit-url
                           `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg)))
-                         'display `(space :align-to (- right ,(+ right-visual-cols sm-icon-cols 4 badge-cols))))
+                         'display `(space :align-to (,(max 0 (- edge-px after-flex-px)))))
                       pl-sp)))
               (concat pill-head pill-flex pill-tail)))))
     (if (eq style 'compact)
@@ -882,11 +900,11 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                (trail (if gui-p
                           (propertize " "
                                       'face `(:background ,tbg :box (:line-width (0 . 4) :color ,tbg))
-                                      'display `(space :align-to (- right ,(+ right-visual-cols 2))))
-                        tb-sp)))
-          (concat left-str strip trail right-str (if gui-p tb-gap tb-sp)))
-      (let ((addr-budget (max 20 (- win-cols left-visual-cols right-visual-cols 2))))
-        (concat left-str (funcall make-addr-pill addr-budget t) tb-gap right-str (if gui-p tb-gap tb-sp))))))
+                                      'display `(space :align-to (,(max 0 (- edge-px right-px)))))
+                        "")))
+          (concat left-str strip trail right-block))
+      (let ((addr-budget (max 10 (- win-cols left-visual-cols right-visual-cols (if gui-p 1 0)))))
+        (concat left-str (funcall make-addr-pill addr-budget t) (if gui-p tb-sp "") right-block)))))
 
 (defun egfx-browser--refresh-chrome ()
   "Force single-row `header-line' redraw for the current browser buffer."
@@ -1695,6 +1713,13 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
       (when (egfx-browser--sidebar-open-p)
         (egfx-browser--tabs-schedule-refresh)))))
 
+(defun egfx-browser--release-focus-native (canvas)
+  "Release OS keyboard focus from native WebView CANVAS cleanly back to Emacs."
+  (when (and canvas (egfx-live-p canvas))
+    (egfx-browser--call canvas 'focus nil)
+    (when (fboundp 'egfx-grab-focus)
+      (egfx-grab-focus canvas t))))
+
 (defun egfx-browser--on-minibuffer-setup ()
   "Ensure Emacs owns OS keyboard focus whenever a minibuffer activates."
   (when egfx-browser--live-buffers
@@ -1703,8 +1728,11 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
         (when (and egfx-browser--canvas
                    (egfx-live-p egfx-browser--canvas)
                    (or egfx-browser--web-focused
-                       (egfx-browser--call egfx-browser--canvas 'focused-p)))
-          (egfx-browser--call egfx-browser--canvas 'focus nil)
+                       egfx-browser--input-active
+                       egfx-browser--passthrough
+                       (and (get-buffer-window buf t)
+                            (egfx-browser--call egfx-browser--canvas 'focused-p))))
+          (egfx-browser--release-focus-native egfx-browser--canvas)
           (setq egfx-browser--web-focused nil
                 egfx-browser--input-active nil
                 egfx-browser--passthrough nil)
@@ -1736,8 +1764,7 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
         egfx-browser--suspended nil)
   (unless (egfx-browser--all-buffers)
     (remove-hook 'minibuffer-setup-hook #'egfx-browser--on-minibuffer-setup)
-    (remove-hook 'window-buffer-change-functions #'egfx-browser--on-window-buffer-change)
-    (remove-hook 'buffer-list-update-hook #'egfx-browser--on-window-buffer-change))
+    (remove-hook 'window-buffer-change-functions #'egfx-browser--on-window-buffer-change))
   (run-at-time 0 nil
                (lambda ()
                  (egfx-browser--tabs-update-auto-suspend-timer)
@@ -1767,7 +1794,6 @@ return seamlessly, or press `C-z' for explicit raw-key passthrough."
   (egfx-browser--refresh-all-chrome)
   (add-hook 'minibuffer-setup-hook #'egfx-browser--on-minibuffer-setup)
   (add-hook 'window-buffer-change-functions #'egfx-browser--on-window-buffer-change)
-  (add-hook 'buffer-list-update-hook #'egfx-browser--on-window-buffer-change)
   (add-hook 'kill-buffer-hook #'egfx-browser--on-kill-buffer nil t)
   (egfx-browser--tabs-update-auto-suspend-timer))
 
@@ -2149,8 +2175,10 @@ With prefix argument IGNORE-CACHE (`C-u g' or `s-R'), bypass HTTP cache."
 ;; ---------------------------------------------------------------------------
 
 (defun egfx-browser--enter-input-focus ()
-  "Grant OS keyboard focus to the native WebView for an active page input."
+  "Grant OS keyboard focus to the native WebView for an active page input.
+Never steals focus while an Emacs minibuffer is active."
   (when (and egfx-browser--canvas
+             (not (active-minibuffer-window))
              (egfx-browser--call egfx-browser--canvas 'focus t))
     (setq egfx-browser--input-active t
           egfx-browser--web-focused t)
@@ -2160,8 +2188,7 @@ With prefix argument IGNORE-CACHE (`C-u g' or `s-R'), bypass HTTP cache."
 (defun egfx-browser--release-web-focus ()
   "Return OS keyboard focus to Emacs without disturbing page text selections."
   (setq egfx-browser--input-active nil)
-  (when egfx-browser--canvas
-    (egfx-browser--call egfx-browser--canvas 'focus nil))
+  (egfx-browser--release-focus-native egfx-browser--canvas)
   (setq egfx-browser--web-focused nil)
   (egfx-browser--refresh-chrome)
   t)
@@ -2170,7 +2197,8 @@ With prefix argument IGNORE-CACHE (`C-u g' or `s-R'), bypass HTTP cache."
   "Hand OS keyboard focus to the native WebView (passthrough / direct typing)."
   (interactive)
   (egfx-browser--ensure-buffer)
-  (when (egfx-browser--call egfx-browser--canvas 'focus t)
+  (when (and (not (active-minibuffer-window))
+             (egfx-browser--call egfx-browser--canvas 'focus t))
     (setq egfx-browser--passthrough t
           egfx-browser--web-focused t)
     (egfx-browser--refresh-chrome)
@@ -2182,7 +2210,7 @@ With prefix argument IGNORE-CACHE (`C-u g' or `s-R'), bypass HTTP cache."
   (egfx-browser--ensure-buffer)
   (setq egfx-browser--input-active nil
         egfx-browser--passthrough nil)
-  (egfx-browser--call egfx-browser--canvas 'focus nil)
+  (egfx-browser--release-focus-native egfx-browser--canvas)
   (setq egfx-browser--web-focused nil)
   (egfx-browser--refresh-chrome)
   t)

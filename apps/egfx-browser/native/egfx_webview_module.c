@@ -953,11 +953,6 @@ wv_prov_call (void *user, const char *method,
 		return true;
 	}
 
-	if (strcmp(method, "get-zoom") == 0) {
-		*out_result = mk_double(egfx_wv_get_zoom(p->wv));
-		return true;
-	}
-
 	if (strcmp(method, "eval-js") == 0) {
 		const char *script = NULL;
 		char *tmp = NULL;
@@ -1021,21 +1016,6 @@ wv_prov_call (void *user, const char *method,
 		return true;
 	}
 
-	if (strcmp(method, "loading-p") == 0) {
-		*out_result = mk_bool(egfx_wv_is_loading(p->wv));
-		return true;
-	}
-
-	if (strcmp(method, "can-go-back-p") == 0) {
-		*out_result = mk_bool(egfx_wv_can_go_back(p->wv));
-		return true;
-	}
-
-	if (strcmp(method, "can-go-forward-p") == 0) {
-		*out_result = mk_bool(egfx_wv_can_go_forward(p->wv));
-		return true;
-	}
-
 	if (strcmp(method, "engine") == 0) {
 		*out_result = mk_sym_ref(egfx_wv_backend_name());
 		return true;
@@ -1046,19 +1026,6 @@ wv_prov_call (void *user, const char *method,
 		return true;
 	}
 
-	if (strcmp(method, "set-download-dir") == 0) {
-		const char *dir = NULL;
-		char *tmp = NULL;
-		if (nargs < 1 || !val_to_cstr(&args[0], &dir, &tmp)) {
-			snprintf(err_buf, err_cap, "set-download-dir requires a directory string");
-			return false;
-		}
-		bool ok = egfx_wv_set_download_dir(p->wv, dir);
-		free(tmp);
-		*out_result = mk_bool(ok);
-		return true;
-	}
-
 	if (strcmp(method, "download-cancel") == 0) {
 		if (nargs < 1) {
 			snprintf(err_buf, err_cap, "download-cancel requires a download id");
@@ -1066,12 +1033,6 @@ wv_prov_call (void *user, const char *method,
 		}
 		int64_t dl_id = val_to_int64(&args[0], 0);
 		*out_result = mk_bool(egfx_wv_download_cancel(p->wv, dl_id));
-		return true;
-	}
-
-	if (strcmp(method, "set-file-chooser-mode") == 0) {
-		bool use_emacs = nargs >= 1 ? val_to_bool(&args[0]) : false;
-		*out_result = mk_bool(egfx_wv_set_file_chooser_mode(p->wv, use_emacs));
 		return true;
 	}
 
@@ -1172,16 +1133,6 @@ wv_prov_call (void *user, const char *method,
 	if (strcmp(method, "set-muted") == 0) {
 		bool muted = nargs >= 1 ? val_to_bool(&args[0]) : true;
 		*out_result = mk_bool(egfx_wv_set_muted(p->wv, muted));
-		return true;
-	}
-
-	if (strcmp(method, "muted-p") == 0) {
-		*out_result = mk_bool(egfx_wv_is_muted(p->wv));
-		return true;
-	}
-
-	if (strcmp(method, "playing-audio-p") == 0) {
-		*out_result = mk_bool(egfx_wv_is_playing_audio(p->wv));
 		return true;
 	}
 

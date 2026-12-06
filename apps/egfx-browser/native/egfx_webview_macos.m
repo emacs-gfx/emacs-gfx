@@ -31,7 +31,7 @@
 #include <string.h>
 
 #include "egfx_webview_internal.h"
-#include "egfx_webview_scripts.h"
+#include "egfx_webview_common.h"
 
 static void *kEgfxWvKVOContext   = &kEgfxWvKVOContext;
 static void *kEgfxWvDlKVOContext = &kEgfxWvDlKVOContext;
@@ -201,19 +201,6 @@ struct egfx_wv {
 };
 
 static NSMutableDictionary<NSString *, id> *g_macos_rule_cache = nil;
-
-static uint64_t
-egfx_fnv1a_64 (const char *s)
-{
-	uint64_t h = 14695981039346656037ULL;
-	if (s) {
-		for (const unsigned char *p = (const unsigned char *) s; *p; p++) {
-			h ^= (uint64_t) *p;
-			h *= 1099511628211ULL;
-		}
-	}
-	return h;
-}
 
 static void
 egfx_macos_apply_proxy (WKWebsiteDataStore *store, const char *proxy_str)
@@ -927,30 +914,32 @@ egfx_macos_should_ignore_nav_error (NSError *err)
 	if (!u)
 		return;
 
-	if (strncmp(u, "egfx:find:", 10) == 0) {
-		int found = 0, idx = 0, total = 0;
-		if (sscanf(u + 10, "%d:%d:%d", &found, &idx, &total) == 3) {
-			if (wv->cbs.on_find_result)
-				wv->cbs.on_find_result(wv->cb_ctx, found != 0, total, idx);
+	egfx_wv_web_msg_t parsed;
+	switch (egfx_wv_parse_web_message(u, &parsed)) {
+	case EGFX_WV_MSG_FIND:
+		if (wv->cbs.on_find_result)
+			wv->cbs.on_find_result(wv->cb_ctx, parsed.as.find.found,
+			                       parsed.as.find.total, parsed.as.find.active_index);
+		return;
+	case EGFX_WV_MSG_AUDIO: {
+		bool pl = parsed.as.audio.playing;
+		bool mu = (parsed.as.audio.has_muted && parsed.as.audio.muted) || wv->muted;
+		if (pl != wv->playing_audio || mu != wv->muted) {
+			wv->playing_audio = pl;
+			wv->muted = mu;
+			if (wv->cbs.on_audio_changed)
+				wv->cbs.on_audio_changed(wv->cb_ctx, wv->playing_audio, wv->muted);
 		}
 		return;
 	}
-	if (strncmp(u, "egfx:audio:", 11) == 0) {
-		int playing = 0, muted = 0;
-		if (sscanf(u + 11, "%d:%d", &playing, &muted) == 2) {
-			bool pl = playing != 0;
-			bool mu = (muted != 0) || wv->muted;
-			if (pl != wv->playing_audio || mu != wv->muted) {
-				wv->playing_audio = pl;
-				wv->muted = mu;
-				if (wv->cbs.on_audio_changed)
-					wv->cbs.on_audio_changed(wv->cb_ctx, wv->playing_audio, wv->muted);
-			}
-		}
+	case EGFX_WV_MSG_MALFORMED:
+		return;
+	case EGFX_WV_MSG_STATE:
+	case EGFX_WV_MSG_CUSTOM:
+		if (wv->cbs.on_web_message)
+			wv->cbs.on_web_message(wv->cb_ctx, u);
 		return;
 	}
-	if (wv->cbs.on_web_message)
-		wv->cbs.on_web_message(wv->cb_ctx, u);
 }
 
 /* --- WKNavigationDelegate --- */
@@ -1028,8 +1017,9 @@ didBecomeDownload:(WKDownload *)download API_AVAILABLE(macos(11.3))
 	if (!wv || wv->destroyed)
 		return;
 	if (wv->muted) {
-		[webView evaluateJavaScript:@"window.__egfxBridge&&window.__egfxBridge.setMuted(true);"
-		          completionHandler:nil];
+		NSString *js = [NSString stringWithUTF8String:egfx_wv_set_muted_js(true)];
+		if (js)
+			[webView evaluateJavaScript:js completionHandler:nil];
 	}
 }
 
@@ -1040,8 +1030,9 @@ didBecomeDownload:(WKDownload *)download API_AVAILABLE(macos(11.3))
 	if (!wv || wv->destroyed)
 		return;
 	if (wv->muted) {
-		[webView evaluateJavaScript:@"window.__egfxBridge&&window.__egfxBridge.setMuted(true);"
-		          completionHandler:nil];
+		NSString *js = [NSString stringWithUTF8String:egfx_wv_set_muted_js(true)];
+		if (js)
+			[webView evaluateJavaScript:js completionHandler:nil];
 	}
 }
 
@@ -1535,21 +1526,17 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 		WKUserContentController *ucc = cfg.userContentController ?: [[WKUserContentController alloc] init];
 		cfg.userContentController = ucc;
 		[ucc addScriptMessageHandler:del name:@"egfx"];
-		NSString *js1 = [NSString stringWithUTF8String:EGFX_WV_BOOTSTRAP_JS_PART1];
-		NSString *js2 = [NSString stringWithUTF8String:EGFX_WV_BOOTSTRAP_JS_PART2];
-		NSString *js3 = [NSString stringWithUTF8String:EGFX_WV_BOOTSTRAP_JS_PART3];
-		NSString *js4 = [NSString stringWithUTF8String:EGFX_WV_BOOTSTRAP_JS_PART4];
-		NSString *js5 = [NSString stringWithUTF8String:EGFX_WV_BOOTSTRAP_JS_PART5];
-		if (js1 && js2 && js3 && js4 && js5) {
-			NSString *full_js = [[[[js1 stringByAppendingString:js2]
-			                       stringByAppendingString:js3]
-			                      stringByAppendingString:js4]
-			                     stringByAppendingString:js5];
-			WKUserScript *us = [[WKUserScript alloc] initWithSource:full_js
-			                                          injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-			                                       forMainFrameOnly:YES];
-			wv->bootstrap_script = us;
-			[ucc addUserScript:us];
+		char *full_c = egfx_wv_build_bootstrap_js(NULL);
+		if (full_c) {
+			NSString *full_js = [NSString stringWithUTF8String:full_c];
+			free(full_c);
+			if (full_js) {
+				WKUserScript *us = [[WKUserScript alloc] initWithSource:full_js
+				                                          injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+				                                       forMainFrameOnly:YES];
+				wv->bootstrap_script = us;
+				[ucc addUserScript:us];
+			}
 		}
 
 		NSRect bounds = parent.bounds;
@@ -1862,16 +1849,6 @@ egfx_wv_set_zoom (egfx_wv_t *wv, double zoom)
 	}
 }
 
-double
-egfx_wv_get_zoom (egfx_wv_t *wv)
-{
-	if (!wv || wv->destroyed || !wv->webview)
-		return 1.0;
-	@autoreleasepool {
-		return (double) wv->webview.pageZoom;
-	}
-}
-
 static NSString *
 egfx_js_result_to_nsstr (id res)
 {
@@ -1920,28 +1897,6 @@ egfx_wv_eval_js (egfx_wv_t *wv, int64_t req_id, const char *script)
 	}
 }
 
-static NSString *
-egfx_macos_js_quote (NSString *s)
-{
-	NSMutableString *out = [NSMutableString stringWithCapacity:s.length + 8];
-	[out appendString:@"\""];
-	for (NSUInteger i = 0; i < s.length; i++) {
-		unichar c = [s characterAtIndex:i];
-		if (c == '\\' || c == '"')
-			[out appendFormat:@"\\%C", c];
-		else if (c == '\n')
-			[out appendString:@"\\n"];
-		else if (c == '\r')
-			[out appendString:@"\\r"];
-		else if (c < 0x20 || c == 0x2028 || c == 0x2029)
-			[out appendFormat:@"\\u%04x", c];
-		else
-			[out appendFormat:@"%C", c];
-	}
-	[out appendString:@"\""];
-	return out;
-}
-
 bool
 egfx_wv_find (egfx_wv_t *wv, const char *query, bool backward, bool case_sensitive)
 {
@@ -1952,10 +1907,13 @@ egfx_wv_find (egfx_wv_t *wv, const char *query, bool backward, bool case_sensiti
 		if (!q || q.length == 0)
 			return egfx_wv_find_clear(wv);
 		EgfxWKDelegate *del = wv->delegate;
-		NSString *quoted = egfx_macos_js_quote(q);
-		NSString *js = [NSString stringWithFormat:
-			@"(window.__egfxBridge&&window.__egfxBridge.find)?(window.__egfxBridge.find(%@,%s,%s),true):false",
-			quoted, backward ? "true" : "false", case_sensitive ? "true" : "false"];
+		char *js_c = egfx_wv_build_find_js(query, backward, case_sensitive);
+		if (!js_c)
+			return false;
+		NSString *js = [NSString stringWithUTF8String:js_c];
+		free(js_c);
+		if (!js)
+			return false;
 		[wv->webview evaluateJavaScript:js completionHandler:^(id res, NSError *err) {
 			egfx_wv_t *live = del.owner;
 			if (!live || live->destroyed)
@@ -1988,10 +1946,9 @@ egfx_wv_find_clear (egfx_wv_t *wv)
 	if (!wv || wv->destroyed || !wv->webview)
 		return false;
 	@autoreleasepool {
-		[wv->webview evaluateJavaScript:
-		 @"try{if(window.__egfxBridge)window.__egfxBridge.findClear();"
-		  "var s=window.getSelection();if(s)s.removeAllRanges();}catch(e){}"
-		              completionHandler:nil];
+		NSString *js = [NSString stringWithUTF8String:egfx_wv_find_clear_js()];
+		if (js)
+			[wv->webview evaluateJavaScript:js completionHandler:nil];
 		return true;
 	}
 }
@@ -2046,46 +2003,6 @@ egfx_wv_copy_title (egfx_wv_t *wv)
 }
 
 bool
-egfx_wv_is_loading (egfx_wv_t *wv)
-{
-	if (!wv || wv->destroyed || !wv->webview)
-		return false;
-	@autoreleasepool {
-		return wv->webview.isLoading ? true : false;
-	}
-}
-
-bool
-egfx_wv_can_go_back (egfx_wv_t *wv)
-{
-	if (!wv || wv->destroyed || !wv->webview)
-		return false;
-	@autoreleasepool {
-		return wv->webview.canGoBack ? true : false;
-	}
-}
-
-bool
-egfx_wv_can_go_forward (egfx_wv_t *wv)
-{
-	if (!wv || wv->destroyed || !wv->webview)
-		return false;
-	@autoreleasepool {
-		return wv->webview.canGoForward ? true : false;
-	}
-}
-
-bool
-egfx_wv_set_download_dir (egfx_wv_t *wv, const char *dir)
-{
-	if (!wv || wv->destroyed)
-		return false;
-	free(wv->download_dir);
-	wv->download_dir = (dir && dir[0]) ? egfx_cstr_dup(dir) : NULL;
-	return true;
-}
-
-bool
 egfx_wv_download_cancel (egfx_wv_t *wv, int64_t dl_id)
 {
 	if (!wv || wv->destroyed || !wv->downloads)
@@ -2117,15 +2034,6 @@ egfx_wv_download_cancel (egfx_wv_t *wv, int64_t dl_id)
 		}
 		return false;
 	}
-}
-
-bool
-egfx_wv_set_file_chooser_mode (egfx_wv_t *wv, bool use_emacs)
-{
-	if (!wv || wv->destroyed)
-		return false;
-	wv->emacs_file_chooser = use_emacs;
-	return true;
 }
 
 bool
@@ -2212,26 +2120,13 @@ egfx_wv_set_muted (egfx_wv_t *wv, bool muted)
 		return false;
 	@autoreleasepool {
 		wv->muted = muted;
-		NSString *js = muted
-			? @"window.__egfxBridge&&window.__egfxBridge.setMuted(true);"
-			: @"window.__egfxBridge&&window.__egfxBridge.setMuted(false);";
-		[wv->webview evaluateJavaScript:js completionHandler:nil];
+		NSString *js = [NSString stringWithUTF8String:egfx_wv_set_muted_js(muted)];
+		if (js)
+			[wv->webview evaluateJavaScript:js completionHandler:nil];
 		if (wv->cbs.on_audio_changed)
 			wv->cbs.on_audio_changed(wv->cb_ctx, wv->playing_audio, wv->muted);
 		return true;
 	}
-}
-
-bool
-egfx_wv_is_muted (egfx_wv_t *wv)
-{
-	return wv && !wv->destroyed && wv->muted;
-}
-
-bool
-egfx_wv_is_playing_audio (egfx_wv_t *wv)
-{
-	return wv && !wv->destroyed && wv->playing_audio;
 }
 
 bool
@@ -2285,7 +2180,7 @@ egfx_wv_set_content_rules (egfx_wv_t *wv, const char *rules_json)
 			[ucc removeAllContentRuleLists];
 			return true;
 		}
-		uint64_t hash = egfx_fnv1a_64(rules_json);
+		uint64_t hash = egfx_wv_fnv1a_64(rules_json);
 		NSString *ident = [NSString stringWithFormat:@"egfx-rules-%016llx",
 		                   (unsigned long long) hash];
 		if (!g_macos_rule_cache)
