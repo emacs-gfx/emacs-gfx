@@ -18,27 +18,61 @@
         (progn
           ;; Verify IoC hub callback was injected into L1 egfx-game
           (should (eq egfx-game-hub-function #'egfx-arcade))
-          ;; Verify curated boutique 10-game shelf (zero tech demos / junk)
-          (let ((base (egfx-arcade-catalog)))
-            (should (= (length base) 10))
-            (dolist (id '("game/pixel-platformer"
-                          "doom/freedoom1"
-                          "retro/celeste-gba"
-                          "retro/apotris-gba"
-                          "web/slowroads"
-                          "web/townscaper"
-                          "web/shapez"
-                          "web/tetrio"
-                          "web/lichess"
-                          "web/2048"))
+          ;; Verify expanded 24-game curated catalog across all engines (zero junk/dupes)
+          (let* ((base (egfx-arcade-catalog))
+                 (ids (mapcar (lambda (g) (plist-get g :id)) base))
+                 (existing-cover-ids '("game/pixel-platformer"
+                                       "doom/freedoom1"
+                                       "retro/celeste-gba"
+                                       "retro/apotris-gba"
+                                       "web/slowroads"
+                                       "web/townscaper"
+                                       "web/shapez"
+                                       "web/tetrio"
+                                       "web/lichess"
+                                       "web/2048"))
+                 (expected-ids '("game/pixel-platformer"
+                                 "game/neon-survivors"
+                                 "doom/freedoom1"
+                                 "doom/freedoom2"
+                                 "bevy/prism-orbit"
+                                 "retro/celeste-gba"
+                                 "retro/apotris-gba"
+                                 "retro/cave-story"
+                                 "retro/librequake"
+                                 "retro/celeste2-pico8"
+                                 "retro/beneath-a-steel-sky"
+                                 "retro/tobu-tobu-girl-dx"
+                                 "retro/ucity-gbc"
+                                 "retro/mrboom"
+                                 "web/slowroads"
+                                 "web/townscaper"
+                                 "web/polytrack"
+                                 "web/sandspiel"
+                                 "web/shapez"
+                                 "web/tetrio"
+                                 "web/lichess"
+                                 "web/adarkroom"
+                                 "web/hexgl"
+                                 "web/2048")))
+            (should (= (length base) 24))
+            (should (= (length (cl-remove-duplicates ids :test #'equal)) (length ids)))
+            (dolist (id expected-ids)
               (let ((g (egfx-arcade-find-game id)))
                 (should g)
-                (let ((egfx-game-language 'en))
-                  (should (stringp (egfx-game-t (plist-get g :goal)))))
-                (let ((egfx-game-language 'zh-cn))
-                  (should (stringp (egfx-game-t (plist-get g :goal)))))
-                (should (stringp (plist-get g :cover)))
-                (should (file-readable-p (plist-get g :cover)))))
+                (should (stringp (plist-get g :title)))
+                (should (memq (plist-get g :engine) '(game doom bevy retro webgame)))
+                (should (functionp (plist-get g :launch-fn)))
+                (dolist (lang '(en zh-cn))
+                  (let ((egfx-game-language lang))
+                    (dolist (field '(:genre :badge :summary :goal))
+                      (let ((val (egfx-game-t (plist-get g field))))
+                        (should (and (stringp val) (not (string-empty-p val))))))))
+                (when (member id existing-cover-ids)
+                  (should (stringp (plist-get g :cover)))
+                  (should (file-readable-p (plist-get g :cover))))
+                (when-let* ((cov (plist-get g :cover)))
+                  (should (file-readable-p cov)))))
             (should-not (egfx-arcade-find-game "bevy/ecs-sandbox"))
             (should-not (egfx-arcade-find-game "wgpu/crystal"))
             (should-not (egfx-arcade-find-game "retro/brick-breaker")))
@@ -85,10 +119,14 @@
           (with-temp-file (expand-file-name "index.html" bundle)
             (insert "<!doctype html><title>Demo</title>"))
           (let ((entries (egfx-arcade-webgame-catalog-entries)))
-            (should (= (length entries) 7))
+            (should (= (length entries) 11))
             (should (cl-some (lambda (g) (equal (plist-get g :id) "local/demo-godot")) entries))
             (should (cl-some (lambda (g) (equal (plist-get g :id) "townscaper")) entries))
-            (should (cl-some (lambda (g) (equal (plist-get g :id) "shapez")) entries))))
+            (should (cl-some (lambda (g) (equal (plist-get g :id) "polytrack")) entries))
+            (should (cl-some (lambda (g) (equal (plist-get g :id) "sandspiel")) entries))
+            (should (cl-some (lambda (g) (equal (plist-get g :id) "shapez")) entries))
+            (should (cl-some (lambda (g) (equal (plist-get g :id) "adarkroom")) entries))
+            (should (cl-some (lambda (g) (equal (plist-get g :id) "hexgl")) entries))))
       (ignore-errors (delete-directory tmp t)))))
 
 (ert-deftest egfx-arcade-test-webgame-fixed-port-range-encoding-and-security ()

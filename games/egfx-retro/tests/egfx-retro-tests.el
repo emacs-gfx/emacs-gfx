@@ -63,9 +63,48 @@
                    "https://buildbot.libretro.com/nightly/windows/x86_64/latest/tic80_libretro.dll.zip"))
   (should (string= (egfx-retro-core-download-url "mgba" 'gnu/linux "x86_64-pc-linux-gnu")
                    "https://buildbot.libretro.com/nightly/linux/x86_64/latest/mgba_libretro.so.zip"))
-  (should (cl-some (lambda (c) (equal (plist-get c :id) "tic80")) egfx-retro-core-catalog))
-  (should (cl-some (lambda (c) (equal (plist-get c :id) "wasm4")) egfx-retro-core-catalog))
-  (should (cl-some (lambda (g) (equal (plist-get g :id) "celeste-gba")) egfx-retro-game-catalog))
+  (should (string= (egfx-retro-core-download-url "nxengine" 'darwin "aarch64-apple-darwin")
+                   "https://buildbot.libretro.com/nightly/apple/osx/arm64/latest/nxengine_libretro.dylib.zip"))
+  (should (string= (egfx-retro-core-download-url "tyrquake" 'gnu/linux "x86_64-pc-linux-gnu")
+                   "https://buildbot.libretro.com/nightly/linux/x86_64/latest/tyrquake_libretro.so.zip"))
+  (should (string= (egfx-retro-core-download-url "scummvm" 'windows-nt "x86_64-w64-mingw32")
+                   "https://buildbot.libretro.com/nightly/windows/x86_64/latest/scummvm_libretro.dll.zip"))
+  ;; Verify all 12 curated Libretro cores with unique IDs and required metadata.
+  (let ((core-ids (mapcar (lambda (c) (plist-get c :id)) egfx-retro-core-catalog)))
+    (should (= (length core-ids) 12))
+    (should (= (length (cl-remove-duplicates core-ids :test #'equal)) 12))
+    (dolist (cid '("mgba" "snes9x" "fceumm" "tic80" "wasm4" "2048"
+                   "nxengine" "tyrquake" "retro8" "scummvm" "gambatte" "mrboom"))
+      (let ((c (cl-find cid egfx-retro-core-catalog
+                        :key (lambda (x) (plist-get x :id)) :test #'equal)))
+        (should c)
+        (should (stringp (plist-get c :name)))
+        (should (stringp (plist-get c :system)))
+        (should (listp (plist-get c :exts))))))
+  ;; Verify all 9 curated retro games with bilingual metadata and valid install specs.
+  (let ((game-ids (mapcar (lambda (g) (plist-get g :id)) egfx-retro-game-catalog))
+        (core-ids (mapcar (lambda (c) (plist-get c :id)) egfx-retro-core-catalog)))
+    (should (= (length game-ids) 9))
+    (should (= (length (cl-remove-duplicates game-ids :test #'equal)) 9))
+    (dolist (gid '("celeste-gba" "apotris-gba" "cave-story" "librequake"
+                   "celeste2-pico8" "beneath-a-steel-sky"
+                   "tobu-tobu-girl-dx" "ucity-gbc" "mrboom"))
+      (let ((g (cl-find gid egfx-retro-game-catalog
+                        :key (lambda (x) (plist-get x :id)) :test #'equal)))
+        (should g)
+        (should (stringp (plist-get g :title)))
+        (should (member (plist-get g :core) core-ids))
+        (let ((sum (plist-get g :summary))
+              (goal (plist-get g :goal))
+              (ctrl (plist-get g :controls-note)))
+          (should (and (listp sum) (stringp (plist-get sum :en)) (stringp (plist-get sum :zh))))
+          (should (and (listp goal) (stringp (plist-get goal :en)) (stringp (plist-get goal :zh))))
+          (should (and (listp ctrl) (stringp (plist-get ctrl :en)) (stringp (plist-get ctrl :zh)))))
+        (should (or (plist-get g :romless)
+                    (and (stringp (plist-get g :url))
+                         (or (stringp (plist-get g :filename))
+                             (and (stringp (plist-get g :extract-dir))
+                                  (stringp (plist-get g :entry-file))))))))))
   (should-error (egfx-retro-install-game "nonexistent-rom") :type 'user-error))
 
 (ert-deftest egfx-retro-test-core-discovery-and-open ()
@@ -198,6 +237,24 @@ with tarfile.open(sys.argv[2], 'w:gz') as tf:
             (should (file-regular-p entry-path))
             (should (string-suffix-p "data/sky.cpt" entry-path))
             (should (equal (egfx-retro-game-installed-path "test-tar") entry-path)))
+          ;; Verify :post-install-file creates ScummVM launcher file cleanly.
+          (let* ((egfx-retro-game-catalog
+                  (list
+                   (list :id "test-scumm"
+                         :title "Test ScummVM"
+                         :core "tyrquake"
+                         :extract-dir "test-scumm"
+                         :entry-file "data/sky.scummvm"
+                         :post-install-file '("data/sky.scummvm" . "sky\n")
+                         :url tgz-url)))
+                 (res (egfx-retro-install-game "test-scumm" nil))
+                 (scumm-path (plist-get res :rom)))
+            (should (stringp scumm-path))
+            (should (string-suffix-p "data/sky.scummvm" scumm-path))
+            (should (file-regular-p scumm-path))
+            (with-temp-buffer
+              (insert-file-contents scumm-path)
+              (should (equal (buffer-string) "sky\n"))))
           ;; Launch multi-file game with :core-options and ROM-less game cleanly.
           (egfx-retro-install-game "test-quake" t)
           (push (current-buffer) bufs)

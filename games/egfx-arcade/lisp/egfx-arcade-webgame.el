@@ -72,6 +72,35 @@ Each subdirectory containing an `index.html' is discovered automatically."
                 ((:en "Scroll" :zh "滚轮") . (:en "Zoom" :zh "缩放镜头"))
                 ((:en "Palette" :zh "色盘") . (:en "Switch Color" :zh "切换配色"))
                 ("ESC" . (:en "Return to Emacs" :zh "返回 Emacs"))))
+    (:id "polytrack"
+     :title "PolyTrack"
+     :engine webgl
+     :genre (:en "3D Time-Trial Racer" :zh "3D 竞速赛车")
+     :url "https://www.kodub.com/apps/polytrack"
+     :summary (:en "TrackMania-style low-poly WebGL2 stunt racing with loops, drifts, ghost replays, and a track editor"
+               :zh "低多边形 3D 竞速飞车，支持环道漂移、幽灵车竞速与自定义赛道编辑")
+     :goal (:en "Blast across stunt circuits packed with loops and jumps, chase gold medals against ghost cars, or design custom tracks."
+            :zh "驾驶低多边形赛车在高速环道与飞跃赛道上刷圈冲金，挑战幽灵车或自建专属赛道。")
+     :controls (("W / ↑" . (:en "Accelerate" :zh "加速"))
+                ("S / ↓" . (:en "Brake / Reverse" :zh "刹车 / 倒车"))
+                ("A D / ← →" . (:en "Steer" :zh "左右转向"))
+                ("R" . (:en "Restart Track" :zh "重开赛道"))
+                ("Enter" . (:en "Respawn Checkpoint" :zh "检查点重生"))
+                ("ESC" . (:en "Return to Emacs" :zh "返回 Emacs"))))
+    (:id "sandspiel"
+     :title "Sandspiel"
+     :engine webgl
+     :genre (:en "Physics Sandbox" :zh "落沙物理沙盒")
+     :url "https://sandspiel.club/"
+     :summary (:en "MIT Rust/WASM falling-sand chemistry & elemental physics sandbox with fire, water, plants, and lava"
+               :zh "MIT 开源 Rust/WASM 落沙物理沙盒，自由混合水火、岩浆、酸液与植物生态")
+     :goal (:en "Paint with sand, water, oil, fire, plants, acid, and lava to spark chain reactions and living cellular ecosystems."
+            :zh "用沙子、水、火、酸液、熔岩与种子作画，观察真实物理流动与元素连锁反应。")
+     :controls (((:en "Left Drag" :zh "左键拖拽") . (:en "Paint Element" :zh "绘制元素"))
+                ((:en "Toolbar" :zh "工具栏") . (:en "Pick Element & Size" :zh "切换元素与笔刷"))
+                ((:en "Pause" :zh "暂停") . (:en "Freeze Physics" :zh "暂停模拟"))
+                ((:en "Clear" :zh "清空") . (:en "Reset Canvas" :zh "重置画布"))
+                ("ESC" . (:en "Return to Emacs" :zh "返回 Emacs"))))
     (:id "shapez"
      :title "shapez"
      :engine html5
@@ -114,6 +143,33 @@ Each subdirectory containing an `index.html' is discovered automatically."
      :controls (((:en "Left Click" :zh "左键") . (:en "Select & Move Piece" :zh "选子与落子"))
                 ((:en "Right-Drag" :zh "右键拖拽") . (:en "Draw Arrows" :zh "绘制箭头"))
                 ("← / →" . (:en "Step Moves" :zh "回退 / 前进着法"))
+                ("ESC" . (:en "Return to Emacs" :zh "返回 Emacs"))))
+    (:id "adarkroom"
+     :title "A Dark Room"
+     :engine html5
+     :genre (:en "Minimalist RPG" :zh "极简文字生存")
+     :url "https://adarkroom.doublespeakgames.com/"
+     :summary (:en "MPL-2.0 acclaimed minimalist text survival evolving from a flickering fire into town building & ASCII exploration"
+               :zh "MPL-2.0 经典极简文字生存冒险，从点燃微弱篝火逐步发展为聚落建设与荒原探索")
+     :goal (:en "Stoke the fire in a cold room, gather supplies, grow a settlement, and explore a mysterious ASCII wasteland."
+            :zh "在冰冷房间里添柴生火、采集资源吸引旅人共建聚落，并深入神秘的字符荒原探险。")
+     :controls (((:en "Left Click" :zh "左键点击") . (:en "Stoke Fire & Manage Town" :zh "生火与建设村落"))
+                ("WASD / ↑↓←→" . (:en "Explore World Map" :zh "探索荒原地图"))
+                ("Space" . (:en "Confirm Event" :zh "确认事件"))
+                ("ESC" . (:en "Return to Emacs" :zh "返回 Emacs"))))
+    (:id "hexgl"
+     :title "HexGL"
+     :engine webgl
+     :genre (:en "Futuristic Racer" :zh "科幻反重力赛车")
+     :url "https://hexgl.bkcore.com/play/"
+     :summary (:en "MIT open-source Wipeout-inspired futuristic WebGL anti-gravity hovercraft racer at smooth 60 FPS"
+               :zh "MIT 开源未来感反重力飞艇竞速，经典 Wipeout 风格 WebGL 高速过弯体验")
+     :goal (:en "Pilot an anti-gravity hovercraft along neon futuristic circuits, use airbrakes on tight corners, and hit boost pads."
+            :zh "驾驶科幻反重力飞艇在霓虹赛道上高速狂飙，巧用气刹切弯并踩上加速带刷新纪录。")
+     :controls (("↑ / W" . (:en "Thrust" :zh "推进加速"))
+                ("← / →" . (:en "Steer Craft" :zh "左右转向"))
+                ("A / D" . (:en "Left / Right Airbrake" :zh "左右气刹过弯"))
+                ("R" . (:en "Restart Race" :zh "重新开始"))
                 ("ESC" . (:en "Return to Emacs" :zh "返回 Emacs"))))
     (:id "2048"
      :title "2048"
