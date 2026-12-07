@@ -161,6 +161,17 @@ typedef enum {
 @implementation EgfxWKDownloadItem
 @end
 
+/* Always-on-top floating NSPanel hosting W3C Document Picture-in-Picture. */
+@interface EgfxWKDocPipController : NSObject <NSWindowDelegate, WKUIDelegate>
+@property (nonatomic, assign) egfx_wv_t *owner;
+@property (nonatomic, strong) NSPanel *panel;
+@property (nonatomic, strong) WKWebView *pipWebView;
+@property (nonatomic, assign) BOOL closing;
+- (void)closeNow;
+- (void)requestGracefulCloseAndFocusOpener:(BOOL)focusOpener;
+- (void)onReturnToTab:(id)sender;
+@end
+
 /* -------------------------------------------------------------------------
    Core instance struct
    ------------------------------------------------------------------------- */
@@ -171,6 +182,7 @@ struct egfx_wv {
 	__strong EgfxWKWebView  *webview;
 	__strong EgfxWKDelegate *delegate;
 	__strong WKUserScript   *bootstrap_script;
+	__strong EgfxWKDocPipController *doc_pip;
 	__weak NSView           *parent_view;
 	__strong NSMutableDictionary<NSNumber *, EgfxWKDownloadItem *>       *downloads;
 	__strong NSMutableDictionary<NSNumber *, EgfxWKPendingDialog *>      *pending_dialogs;
@@ -186,6 +198,10 @@ struct egfx_wv {
 	double                   last_progress_emit_sec;
 	int                      last_progress_pct;
 	int                      cache_flush_pending;
+	int                      doc_pip_w;
+	int                      doc_pip_h;
+	bool                     doc_pip_armed;
+	bool                     doc_pip_disallow_return;
 	bool                     has_nav_state;
 	bool                     last_nav_loading;
 	bool                     last_nav_can_back;
@@ -201,6 +217,87 @@ struct egfx_wv {
 };
 
 static NSMutableDictionary<NSString *, id> *g_macos_rule_cache = nil;
+
+@implementation EgfxWKDocPipController
+
+- (void)closeNow
+{
+	self.closing = YES;
+	egfx_wv_t *wv = self.owner;
+	self.owner = NULL;
+	if (wv && wv->doc_pip == self)
+		wv->doc_pip = nil;
+	WKWebView *pv = self.pipWebView;
+	self.pipWebView = nil;
+	if (pv) {
+		pv.UIDelegate = nil;
+		[pv stopLoading];
+		[pv removeFromSuperview];
+	}
+	NSPanel *p = self.panel;
+	self.panel = nil;
+	if (p) {
+		p.delegate = nil;
+		[p orderOut:nil];
+		[p close];
+	}
+}
+
+- (void)requestGracefulCloseAndFocusOpener:(BOOL)focusOpener
+{
+	if (self.closing)
+		return;
+	self.closing = YES;
+	egfx_wv_t *wv = self.owner;
+	if (focusOpener && wv && !wv->destroyed && wv->webview) {
+		NSWindow *ow = ((NSView *) wv->webview).window;
+		if (ow) {
+			[ow makeKeyAndOrderFront:nil];
+			[NSApp activateIgnoringOtherApps:YES];
+		}
+	}
+	WKWebView *pv = self.pipWebView;
+	if (!pv) {
+		[self closeNow];
+		return;
+	}
+	__weak EgfxWKDocPipController *weakSelf = self;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) (0.35 * NSEC_PER_SEC)),
+	               dispatch_get_main_queue(), ^{
+		EgfxWKDocPipController *strongSelf = weakSelf;
+		if (strongSelf && strongSelf.panel)
+			[strongSelf closeNow];
+	});
+	[pv evaluateJavaScript:
+	 @"(function(){try{window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:false}));}catch(e){}try{window.close();}catch(e){}})();"
+	     completionHandler:^(id result, NSError *err) {
+		(void) result; (void) err;
+		EgfxWKDocPipController *strongSelf = weakSelf;
+		if (strongSelf && strongSelf.panel)
+			[strongSelf closeNow];
+	}];
+}
+
+- (void)onReturnToTab:(id)sender
+{
+	(void) sender;
+	[self requestGracefulCloseAndFocusOpener:YES];
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender
+{
+	(void) sender;
+	[self requestGracefulCloseAndFocusOpener:NO];
+	return NO;
+}
+
+- (void)webViewDidClose:(WKWebView *)webView
+{
+	(void) webView;
+	[self closeNow];
+}
+
+@end
 
 static void
 egfx_macos_apply_proxy (WKWebsiteDataStore *store, const char *proxy_str)
@@ -1195,8 +1292,88 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
    forNavigationAction:(WKNavigationAction *)navigationAction
         windowFeatures:(WKWindowFeatures *)windowFeatures
 {
-	(void) webView; (void) configuration; (void) windowFeatures;
+	(void) windowFeatures;
 	egfx_wv_t *wv = self.owner;
+	if (wv && !wv->destroyed && wv->doc_pip_armed) {
+		wv->doc_pip_armed = false;
+		@try {
+			webView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+		} @catch (NSException *ignored) {
+			(void) ignored;
+		}
+		if (wv->doc_pip) {
+			[wv->doc_pip closeNow];
+			wv->doc_pip = nil;
+		}
+		NSScreen *scr = webView.window.screen ?: [NSScreen mainScreen];
+		NSRect vis = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1280, 800);
+		CGFloat pw = (CGFloat) (wv->doc_pip_w > 0 ? wv->doc_pip_w : 560);
+		CGFloat ph = (CGFloat) (wv->doc_pip_h > 0 ? wv->doc_pip_h : 340);
+		CGFloat pad = 24.0;
+		CGFloat px = NSMaxX(vis) - pw - pad;
+		CGFloat py = NSMinY(vis) + pad;
+		if (px < NSMinX(vis) + 8.0) px = NSMinX(vis) + 8.0;
+		if (py < NSMinY(vis) + 8.0) py = NSMinY(vis) + 8.0;
+		NSRect contentRect = NSMakeRect(px, py, pw, ph);
+		NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+			| NSWindowStyleMaskResizable;
+		NSPanel *panel = [[NSPanel alloc] initWithContentRect:contentRect
+		                                            styleMask:mask
+		                                              backing:NSBackingStoreBuffered
+		                                                defer:NO];
+		panel.releasedWhenClosed = NO;
+		panel.floatingPanel = YES;
+		panel.hidesOnDeactivate = NO;
+		panel.level = NSFloatingWindowLevel;
+		panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
+			| NSWindowCollectionBehaviorFullScreenAuxiliary;
+		panel.minSize = NSMakeSize(260.0, 160.0);
+		panel.title = (webView.URL.host && webView.URL.host.length > 0)
+			? webView.URL.host : @"Picture in Picture";
+		panel.titlebarAppearsTransparent = YES;
+		panel.backgroundColor = [NSColor colorWithRed:0.08 green:0.09 blue:0.11 alpha:1.0];
+		panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+
+		EgfxWKDocPipController *ctrl = [[EgfxWKDocPipController alloc] init];
+		ctrl.owner = wv;
+		ctrl.panel = panel;
+
+		if (!wv->doc_pip_disallow_return) {
+			@try {
+				NSTitlebarAccessoryViewController *acc = [[NSTitlebarAccessoryViewController alloc] init];
+				acc.layoutAttribute = NSLayoutAttributeRight;
+				NSButton *btn = [NSButton buttonWithTitle:@"↩"
+				                                   target:ctrl
+				                                   action:@selector(onReturnToTab:)];
+				btn.bezelStyle = NSBezelStyleRecessed;
+				btn.bordered = NO;
+				btn.toolTip = @"Return to tab";
+				btn.frame = NSMakeRect(0, 0, 28, 22);
+				NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 32, 22)];
+				[box addSubview:btn];
+				acc.view = box;
+				[panel addTitlebarAccessoryViewController:acc];
+			} @catch (NSException *ignored) {
+				(void) ignored;
+			}
+		}
+
+		WKWebView *pipWV = [[WKWebView alloc] initWithFrame:panel.contentView.bounds
+		                                      configuration:configuration];
+		pipWV.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+		pipWV.UIDelegate = ctrl;
+		@try {
+			[pipWV setValue:@NO forKey:@"drawsBackground"];
+		} @catch (NSException *ignored) {
+			(void) ignored;
+		}
+		[panel.contentView addSubview:pipWV];
+		ctrl.pipWebView = pipWV;
+		panel.delegate = ctrl;
+		wv->doc_pip = ctrl;
+		[panel orderFrontRegardless];
+		return pipWV;
+	}
 	if (wv && !wv->destroyed && wv->cbs.on_new_window) {
 		NSString *u = navigationAction.request.URL.absoluteString;
 		if (u && u.length > 0)
@@ -1298,8 +1475,41 @@ runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt
 initiatedByFrame:(WKFrameInfo *)frame
 completionHandler:(void (^)(NSString * _Nullable result))completionHandler
 {
-	(void) webView; (void) frame;
+	(void) frame;
 	egfx_wv_t *wv = self.owner;
+	if (wv && !wv->destroyed && prompt && [prompt hasPrefix:@"__EGFX_DOC_PIP_ARM__:"]) {
+		int pw = 560, ph = 340, dis = 0;
+		const char *spec = [[prompt substringFromIndex:21] UTF8String];
+		if (spec)
+			sscanf(spec, "%d,%d,%d", &pw, &ph, &dis);
+		if (pw < 260) pw = 260;
+		if (pw > 1280) pw = 1280;
+		if (ph < 160) ph = 160;
+		if (ph > 900) ph = 900;
+		wv->doc_pip_armed = true;
+		wv->doc_pip_w = pw;
+		wv->doc_pip_h = ph;
+		wv->doc_pip_disallow_return = (dis != 0);
+		@try {
+			webView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = YES;
+		} @catch (NSException *ignored) {
+			(void) ignored;
+		}
+		__weak WKWebView *weakWV = webView;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) (2.0 * NSEC_PER_SEC)),
+		               dispatch_get_main_queue(), ^{
+			WKWebView *strongWV = weakWV;
+			if (strongWV) {
+				@try {
+					strongWV.configuration.preferences.javaScriptCanOpenWindowsAutomatically = NO;
+				} @catch (NSException *ignored) {
+					(void) ignored;
+				}
+			}
+		});
+		completionHandler(@"ok");
+		return;
+	}
 	if (!wv || wv->destroyed || !wv->cbs.on_js_dialog) {
 		completionHandler(nil);
 		return;
@@ -1541,7 +1751,8 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 			NSString *full_js = [NSString stringWithUTF8String:full_c];
 			free(full_c);
 			if (full_js) {
-				WKUserScript *us = [[WKUserScript alloc] initWithSource:full_js
+				NSString *mac_js = [@"window.__egfxHasDocPip=true;\n" stringByAppendingString:full_js];
+				WKUserScript *us = [[WKUserScript alloc] initWithSource:mac_js
 				                                          injectionTime:WKUserScriptInjectionTimeAtDocumentStart
 				                                       forMainFrameOnly:YES];
 				wv->bootstrap_script = us;
@@ -1678,6 +1889,10 @@ egfx_wv_destroy (egfx_wv_t *wv)
 		}
 		[wv->downloads removeAllObjects];
 
+		if (wv->doc_pip) {
+			[wv->doc_pip closeNow];
+			wv->doc_pip = nil;
+		}
 		EgfxWKWebView *view = wv->webview;
 		if (view) {
 			if ([view egfxIsFocusedInWindow])

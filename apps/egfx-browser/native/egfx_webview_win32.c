@@ -468,6 +468,8 @@ typedef struct {
 	HRESULT (STDMETHODCALLTYPE *get_NewWindow)(ICoreWebView2NewWindowRequestedEventArgs *, ICoreWebView2 **);
 	HRESULT (STDMETHODCALLTYPE *put_Handled)(ICoreWebView2NewWindowRequestedEventArgs *, BOOL);
 	HRESULT (STDMETHODCALLTYPE *get_Handled)(ICoreWebView2NewWindowRequestedEventArgs *, BOOL *);
+	HRESULT (STDMETHODCALLTYPE *get_IsUserInitiated)(ICoreWebView2NewWindowRequestedEventArgs *, BOOL *);
+	HRESULT (STDMETHODCALLTYPE *GetDeferral)(ICoreWebView2NewWindowRequestedEventArgs *, ICoreWebView2Deferral **);
 } ICoreWebView2NewWindowRequestedEventArgsVtbl;
 struct ICoreWebView2NewWindowRequestedEventArgs { const ICoreWebView2NewWindowRequestedEventArgsVtbl *lpVtbl; };
 
@@ -1234,8 +1236,16 @@ struct egfx_wv {
 	wv2_handler_ctrl_t        *h_ctrl;
 	wv2_handler_ev_t          *h_evs[28];
 	int                        h_ev_count;
+	void                      *doc_pip;
+	int                        doc_pip_w;
+	int                        doc_pip_h;
+	bool                       doc_pip_armed;
 	struct egfx_wv            *next_live;
 };
+
+typedef struct wv2_doc_pip wv2_doc_pip_t;
+static void wv2_doc_pip_close (egfx_wv_t *wv);
+static bool wv2_doc_pip_open (egfx_wv_t *wv, ICoreWebView2NewWindowRequestedEventArgs *ea);
 
 static egfx_wv_t *g_wv2_live = NULL;
 
@@ -1827,6 +1837,11 @@ ev_invoke (void *self, void *sender, void *args)
 		if (args) {
 			ICoreWebView2NewWindowRequestedEventArgs *ea =
 				(ICoreWebView2NewWindowRequestedEventArgs *) args;
+			if (wv->doc_pip_armed && wv->env) {
+				wv->doc_pip_armed = false;
+				if (wv2_doc_pip_open(wv, ea))
+					break;
+			}
 			LPWSTR wu = NULL;
 			if (SUCCEEDED(ea->lpVtbl->get_Uri(ea, &wu)) && wu) {
 				char *u = wide_to_utf8(wu);
@@ -1913,35 +1928,54 @@ ev_invoke (void *self, void *sender, void *args)
 		}
 		break;
 	case EV_SCRIPT_DLG:
-		if (args && wv->cbs.on_js_dialog) {
+		if (args) {
 			ICoreWebView2ScriptDialogOpeningEventArgs *ea =
 				(ICoreWebView2ScriptDialogOpeningEventArgs *) args;
-			ICoreWebView2Deferral *def = NULL;
-			if (SUCCEEDED(ea->lpVtbl->GetDeferral(ea, &def)) && def) {
-				int dk = 0;
-				ea->lpVtbl->get_Kind(ea, &dk);
-				LPWSTR wmsg = NULL, wdef = NULL;
-				ea->lpVtbl->get_Message(ea, &wmsg);
-				ea->lpVtbl->get_DefaultText(ea, &wdef);
-				char *msg = wide_to_utf8(wmsg);
-				char *dft = wide_to_utf8(wdef);
-				if (wmsg) CoTaskMemFree(wmsg);
-				if (wdef) CoTaskMemFree(wdef);
-				ea->lpVtbl->AddRef(ea);
-				wv2_pending_t *p = wv2_pending_add(wv, WV2_PEND_DLG, ea, def, dk);
-				if (p) {
-					const char *kstr = (dk == 1 || dk == 3) ? "confirm"
-						: (dk == 2 ? "prompt" : "alert");
-					wv->cbs.on_js_dialog(wv->cb_ctx, p->id, kstr,
-					                     msg ? msg : "", dft ? dft : "");
-				} else {
-					def->lpVtbl->Complete(def);
-					def->lpVtbl->Release(def);
-					ea->lpVtbl->Release(ea);
-				}
+			int dk = 0;
+			ea->lpVtbl->get_Kind(ea, &dk);
+			LPWSTR wmsg = NULL;
+			ea->lpVtbl->get_Message(ea, &wmsg);
+			char *msg = wide_to_utf8(wmsg);
+			if (wmsg) CoTaskMemFree(wmsg);
+			if (dk == 2 && msg && strncmp(msg, "__EGFX_DOC_PIP_ARM__:", 21) == 0) {
+				int pw = 560, ph = 340, dis = 0;
+				sscanf(msg + 21, "%d,%d,%d", &pw, &ph, &dis);
+				(void) dis;
+				if (pw < 260) pw = 260;
+				if (pw > 1280) pw = 1280;
+				if (ph < 160) ph = 160;
+				if (ph > 900) ph = 900;
+				wv->doc_pip_armed = true;
+				wv->doc_pip_w = pw;
+				wv->doc_pip_h = ph;
+				ea->lpVtbl->put_ResultText(ea, L"ok");
+				ea->lpVtbl->Accept(ea);
 				free(msg);
-				free(dft);
+				break;
 			}
+			if (wv->cbs.on_js_dialog) {
+				ICoreWebView2Deferral *def = NULL;
+				if (SUCCEEDED(ea->lpVtbl->GetDeferral(ea, &def)) && def) {
+					LPWSTR wdef = NULL;
+					ea->lpVtbl->get_DefaultText(ea, &wdef);
+					char *dft = wide_to_utf8(wdef);
+					if (wdef) CoTaskMemFree(wdef);
+					ea->lpVtbl->AddRef(ea);
+					wv2_pending_t *p = wv2_pending_add(wv, WV2_PEND_DLG, ea, def, dk);
+					if (p) {
+						const char *kstr = (dk == 1 || dk == 3) ? "confirm"
+							: (dk == 2 ? "prompt" : "alert");
+						wv->cbs.on_js_dialog(wv->cb_ctx, p->id, kstr,
+						                     msg ? msg : "", dft ? dft : "");
+					} else {
+						def->lpVtbl->Complete(def);
+						def->lpVtbl->Release(def);
+						ea->lpVtbl->Release(ea);
+					}
+					free(dft);
+				}
+			}
+			free(msg);
 		}
 		break;
 	case EV_PERM_REQ:
@@ -2338,6 +2372,316 @@ static const wv2_generic_vtbl_t g_js_vtbl = {
 	gen_qi, gen_addref, gen_release, js_invoke
 };
 
+/* --- Floating always-on-top Win32 Document Picture-in-Picture window --- */
+
+typedef struct wv2_doc_pip_ctrl_h  wv2_doc_pip_ctrl_h_t;
+typedef struct wv2_doc_pip_close_h wv2_doc_pip_close_h_t;
+
+struct wv2_doc_pip {
+	egfx_wv_t                *owner;
+	HWND                      hwnd;
+	ICoreWebView2Controller  *ctrl;
+	ICoreWebView2            *view;
+	wv2_doc_pip_ctrl_h_t     *h_ctrl;
+	wv2_doc_pip_close_h_t    *h_close;
+	bool                      closing;
+};
+
+struct wv2_doc_pip_ctrl_h {
+	const wv2_generic_vtbl_t                  *lpVtbl;
+	LONG                                       ref;
+	wv2_doc_pip_t                             *dp;
+	ICoreWebView2NewWindowRequestedEventArgs  *ea;
+	ICoreWebView2Deferral                     *def;
+};
+
+struct wv2_doc_pip_close_h {
+	const wv2_generic_vtbl_t *lpVtbl;
+	LONG                      ref;
+	wv2_doc_pip_t            *dp;
+};
+
+static bool g_doc_pip_cls_reg = false;
+
+static void
+wv2_doc_pip_destroy_now (wv2_doc_pip_t *dp)
+{
+	if (!dp)
+		return;
+	dp->closing = true;
+	if (dp->owner && dp->owner->doc_pip == dp)
+		dp->owner->doc_pip = NULL;
+	dp->owner = NULL;
+	if (dp->h_ctrl) {
+		dp->h_ctrl->dp = NULL;
+		dp->h_ctrl = NULL;
+	}
+	if (dp->h_close) {
+		dp->h_close->dp = NULL;
+		dp->h_close = NULL;
+	}
+	if (dp->view) {
+		dp->view->lpVtbl->Stop(dp->view);
+		dp->view->lpVtbl->Release(dp->view);
+		dp->view = NULL;
+	}
+	if (dp->ctrl) {
+		dp->ctrl->lpVtbl->Close(dp->ctrl);
+		dp->ctrl->lpVtbl->Release(dp->ctrl);
+		dp->ctrl = NULL;
+	}
+	if (dp->hwnd) {
+		HWND h = dp->hwnd;
+		dp->hwnd = NULL;
+		KillTimer(h, 1);
+		SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+		if (IsWindow(h))
+			DestroyWindow(h);
+	}
+	free(dp);
+}
+
+static void
+wv2_doc_pip_close (egfx_wv_t *wv)
+{
+	if (wv && wv->doc_pip)
+		wv2_doc_pip_destroy_now((wv2_doc_pip_t *) wv->doc_pip);
+}
+
+static HRESULT STDMETHODCALLTYPE
+doc_pip_close_invoke (void *self, void *sender, void *args)
+{
+	(void) sender; (void) args;
+	wv2_doc_pip_close_h_t *h = (wv2_doc_pip_close_h_t *) self;
+	if (h->dp)
+		wv2_doc_pip_destroy_now(h->dp);
+	return S_OK;
+}
+
+static const wv2_generic_vtbl_t g_doc_pip_close_vtbl = {
+	gen_qi, gen_addref, gen_release, doc_pip_close_invoke
+};
+
+static HRESULT STDMETHODCALLTYPE
+doc_pip_ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
+{
+	wv2_doc_pip_ctrl_h_t *h = (wv2_doc_pip_ctrl_h_t *) self;
+	HRESULT hr = (HRESULT) (intptr_t) hr_as_ptr;
+	ICoreWebView2Controller *ctrl = (ICoreWebView2Controller *) ctrl_ptr;
+	wv2_doc_pip_t *dp = h->dp;
+	ICoreWebView2NewWindowRequestedEventArgs *ea = h->ea;
+	ICoreWebView2Deferral *def = h->def;
+	h->dp = NULL;
+	h->ea = NULL;
+	h->def = NULL;
+	if (dp && dp->h_ctrl == h)
+		dp->h_ctrl = NULL;
+
+	if (dp && !dp->closing && dp->hwnd && IsWindow(dp->hwnd) && SUCCEEDED(hr) && ctrl) {
+		dp->ctrl = ctrl;
+		ctrl->lpVtbl->AddRef(ctrl);
+		void *c2_out = NULL;
+		if (SUCCEEDED(ctrl->lpVtbl->QueryInterface(
+		                  ctrl, &WV2_IID_ICoreWebView2Controller2, &c2_out))
+		    && c2_out) {
+			ICoreWebView2Controller2 *c2 = (ICoreWebView2Controller2 *) c2_out;
+			COREWEBVIEW2_COLOR dark_bg = { 255, 20, 22, 26 };
+			c2->lpVtbl->put_DefaultBackgroundColor(c2, dark_bg);
+			c2->lpVtbl->Release(c2);
+		}
+		ctrl->lpVtbl->get_CoreWebView2(ctrl, &dp->view);
+		RECT rc = { 0, 0, 560, 340 };
+		GetClientRect(dp->hwnd, &rc);
+		ctrl->lpVtbl->put_Bounds(ctrl, rc);
+		ctrl->lpVtbl->put_IsVisible(ctrl, TRUE);
+		if (dp->view) {
+			wv2_doc_pip_close_h_t *ch = calloc(1, sizeof *ch);
+			if (ch) {
+				ch->lpVtbl = &g_doc_pip_close_vtbl;
+				ch->ref = 1;
+				ch->dp = dp;
+				dp->h_close = ch;
+				EventRegistrationToken tok;
+				dp->view->lpVtbl->add_WindowCloseRequested(dp->view, ch, &tok);
+				ch->lpVtbl->Release(ch);
+			}
+			if (ea)
+				ea->lpVtbl->put_NewWindow(ea, dp->view);
+		}
+		ShowWindow(dp->hwnd, SW_SHOWNOACTIVATE);
+	} else if (dp) {
+		wv2_doc_pip_destroy_now(dp);
+	}
+
+	if (ea) {
+		ea->lpVtbl->put_Handled(ea, TRUE);
+		ea->lpVtbl->Release(ea);
+	}
+	if (def) {
+		def->lpVtbl->Complete(def);
+		def->lpVtbl->Release(def);
+	}
+	return S_OK;
+}
+
+static const wv2_generic_vtbl_t g_doc_pip_ctrl_vtbl = {
+	gen_qi, gen_addref, gen_release, doc_pip_ctrl_invoke
+};
+
+static LRESULT CALLBACK
+wv2_doc_pip_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+	wv2_doc_pip_t *dp = (wv2_doc_pip_t *) GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+	if (msg == WM_SIZE && dp && dp->ctrl) {
+		RECT rc;
+		GetClientRect(hwnd, &rc);
+		dp->ctrl->lpVtbl->put_Bounds(dp->ctrl, rc);
+		return 0;
+	}
+	if (msg == WM_CLOSE && dp) {
+		if (!dp->closing && dp->view) {
+			dp->closing = true;
+			SetTimer(hwnd, 1, 300, NULL);
+			dp->view->lpVtbl->ExecuteScript(
+				dp->view,
+				L"(function(){try{window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:false}));}catch(e){}try{window.close();}catch(e){}})();",
+				NULL);
+			return 0;
+		}
+		wv2_doc_pip_destroy_now(dp);
+		return 0;
+	}
+	if (msg == WM_TIMER && wp == 1 && dp) {
+		wv2_doc_pip_destroy_now(dp);
+		return 0;
+	}
+	if (msg == WM_NCDESTROY && dp) {
+		dp->hwnd = NULL;
+		wv2_doc_pip_destroy_now(dp);
+		return 0;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static bool
+wv2_doc_pip_open (egfx_wv_t *wv, ICoreWebView2NewWindowRequestedEventArgs *ea)
+{
+	if (!wv || !wv->env || !ea)
+		return false;
+	wv2_doc_pip_close(wv);
+
+	HINSTANCE hinst = GetModuleHandleW(NULL);
+	if (!g_doc_pip_cls_reg) {
+		WNDCLASSEXW wc;
+		memset(&wc, 0, sizeof wc);
+		wc.cbSize = sizeof wc;
+		wc.lpfnWndProc = wv2_doc_pip_wndproc;
+		wc.hInstance = hinst;
+		wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+		wc.hbrBackground = CreateSolidBrush(RGB(20, 22, 26));
+		wc.lpszClassName = L"EgfxDocPipClass";
+		RegisterClassExW(&wc);
+		g_doc_pip_cls_reg = true;
+	}
+
+	ICoreWebView2Deferral *def = NULL;
+	if (FAILED(ea->lpVtbl->GetDeferral(ea, &def)) || !def)
+		return false;
+
+	int cw = wv->doc_pip_w > 0 ? wv->doc_pip_w : 560;
+	int ch = wv->doc_pip_h > 0 ? wv->doc_pip_h : 340;
+	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME;
+	DWORD exstyle = WS_EX_TOPMOST;
+	RECT adj = { 0, 0, cw, ch };
+	AdjustWindowRectEx(&adj, style, FALSE, exstyle);
+	int ww = adj.right - adj.left;
+	int wh = adj.bottom - adj.top;
+
+	RECT wa = { 0, 0, 1280, 800 };
+	HMONITOR mon = MonitorFromWindow(wv->hwnd, MONITOR_DEFAULTTONEAREST);
+	MONITORINFO mi;
+	memset(&mi, 0, sizeof mi);
+	mi.cbSize = sizeof mi;
+	if (mon && GetMonitorInfoW(mon, &mi))
+		wa = mi.rcWork;
+	int px = wa.right - ww - 24;
+	int py = wa.bottom - wh - 24;
+	if (px < wa.left + 8) px = wa.left + 8;
+	if (py < wa.top + 8) py = wa.top + 8;
+
+	char title_u8[256] = "Picture in Picture";
+	char *cur_url = egfx_wv_copy_url(wv);
+	if (cur_url) {
+		const char *hs = strstr(cur_url, "://");
+		if (hs) {
+			hs += 3;
+			const char *he = strpbrk(hs, "/:?#");
+			size_t hn = he ? (size_t) (he - hs) : strlen(hs);
+			if (hn > 0 && hn < sizeof(title_u8)) {
+				memcpy(title_u8, hs, hn);
+				title_u8[hn] = '\0';
+			}
+		}
+		free(cur_url);
+	}
+	wchar_t *wtitle = utf8_to_wide(title_u8);
+	HWND phwnd = CreateWindowExW(exstyle, L"EgfxDocPipClass",
+	                             wtitle ? wtitle : L"Picture in Picture",
+	                             style, px, py, ww, wh,
+	                             NULL, NULL, hinst, NULL);
+	free(wtitle);
+	if (!phwnd) {
+		def->lpVtbl->Complete(def);
+		def->lpVtbl->Release(def);
+		return false;
+	}
+	/* Best-effort dark titlebar on Windows 10/11 via dwmapi.dll */
+	HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+	if (dwm) {
+		typedef HRESULT (WINAPI *dwm_set_attr_fn)(HWND, DWORD, LPCVOID, DWORD);
+		dwm_set_attr_fn fn = (dwm_set_attr_fn) (void *) GetProcAddress(dwm, "DwmSetWindowAttribute");
+		if (fn) {
+			BOOL dark = TRUE;
+			fn(phwnd, 20, &dark, sizeof dark);
+		}
+		FreeLibrary(dwm);
+	}
+
+	wv2_doc_pip_t *dp = calloc(1, sizeof *dp);
+	wv2_doc_pip_ctrl_h_t *h = calloc(1, sizeof *h);
+	if (!dp || !h) {
+		free(dp);
+		free(h);
+		DestroyWindow(phwnd);
+		def->lpVtbl->Complete(def);
+		def->lpVtbl->Release(def);
+		return false;
+	}
+	dp->owner = wv;
+	dp->hwnd = phwnd;
+	dp->h_ctrl = h;
+	wv->doc_pip = dp;
+	SetWindowLongPtrW(phwnd, GWLP_USERDATA, (LONG_PTR) dp);
+
+	h->lpVtbl = &g_doc_pip_ctrl_vtbl;
+	h->ref = 1;
+	h->dp = dp;
+	h->ea = ea;
+	ea->lpVtbl->AddRef(ea);
+	h->def = def;
+
+	HRESULT hr = wv->env->lpVtbl->CreateCoreWebView2Controller(wv->env, phwnd, h);
+	h->lpVtbl->Release(h);
+	if (FAILED(hr)) {
+		ea->lpVtbl->Release(ea);
+		def->lpVtbl->Complete(def);
+		def->lpVtbl->Release(def);
+		wv2_doc_pip_destroy_now(dp);
+		return false;
+	}
+	return true;
+}
+
 static HRESULT STDMETHODCALLTYPE
 ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 {
@@ -2455,15 +2799,24 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 			wv2_sync_resource_filters(wv);
 		}
 
-		/* Inject shared document-start JS bridge. */
-		char *full = egfx_wv_build_bootstrap_js(NULL);
+		/* Inject shared document-start JS bridge (with Document PiP override on WebView2). */
+		size_t full_len = 0;
+		char *full = egfx_wv_build_bootstrap_js(&full_len);
 		if (full) {
-			wchar_t *wjs = utf8_to_wide(full);
-			free(full);
-			if (wjs) {
-				wv->view->lpVtbl->AddScriptToExecuteOnDocumentCreated(wv->view, wjs, NULL);
-				free(wjs);
+			const char *pre = "window.__egfxHasDocPip='override';\n";
+			size_t plen = strlen(pre);
+			char *comb = malloc(plen + full_len + 1);
+			if (comb) {
+				memcpy(comb, pre, plen);
+				memcpy(comb + plen, full, full_len + 1);
+				wchar_t *wjs = utf8_to_wide(comb);
+				free(comb);
+				if (wjs) {
+					wv->view->lpVtbl->AddScriptToExecuteOnDocumentCreated(wv->view, wjs, NULL);
+					free(wjs);
+				}
 			}
+			free(full);
 		}
 		if (wv->pending_color_scheme) {
 			char *cs = wv->pending_color_scheme;
@@ -2833,6 +3186,7 @@ egfx_wv_destroy (egfx_wv_t *wv)
 	if (!wv)
 		return;
 	wv->destroyed = true;
+	wv2_doc_pip_close(wv);
 	egfx_wv_t **lp = &g_wv2_live;
 	while (*lp) {
 		if (*lp == wv) { *lp = wv->next_live; break; }

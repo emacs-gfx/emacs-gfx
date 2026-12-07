@@ -132,7 +132,13 @@ typedef struct {
 
 	/* GTK3 */
 	void  (*gtk_box_pack_start)(void *box, void *child, int expand, int fill, unsigned int padding);
+	void  (*gtk_container_add)(void *container, void *widget);
+	void *(*gtk_window_new)(int type);
+	void  (*gtk_window_set_title)(void *window, const char *title);
+	void  (*gtk_window_set_default_size)(void *window, int width, int height);
+	void  (*gtk_window_set_keep_above)(void *window, int setting);
 	void  (*gtk_widget_show)(void *widget);
+	void  (*gtk_widget_show_all)(void *widget);
 	void  (*gtk_widget_destroy)(void *widget);
 	void  (*gtk_widget_set_can_focus)(void *widget, int can_focus);
 	void  (*gtk_widget_grab_focus)(void *widget);
@@ -179,11 +185,13 @@ typedef struct {
 	void        (*soup_cookie_set_same_site)(void *cookie, int policy);
 	void        (*soup_cookie_free)(void *cookie);
 	void       *(*wk_view_new_with_ctx)(void *ctx);
+	void       *(*wk_view_new_with_related_view)(void *related);
 	void       *(*wk_view_new)(void);
 	void        (*wk_view_set_bg_color)(void *wv, const void *rgba);
 	void       *(*wk_view_get_settings)(void *wv);
 	void        (*wk_settings_set_ua)(void *settings, const char *ua);
 	void        (*wk_settings_set_dev_extras)(void *settings, int enabled);
+	void        (*wk_settings_set_js_open_win)(void *settings, int enabled);
 	void       *(*wk_view_get_inspector)(void *wv);
 	void        (*wk_inspector_show)(void *inspector);
 	void       *(*wk_print_op_new)(void *wv);
@@ -364,7 +372,13 @@ wk_ensure_loaded (void)
 	    "g_signal_handlers_disconnect_matched");
 
 	REQ(gtk_box_pack_start, g_wk.lib_gtk, NULL, "gtk_box_pack_start");
+	OPT(gtk_container_add, g_wk.lib_gtk, NULL, "gtk_container_add");
+	OPT(gtk_window_new, g_wk.lib_gtk, NULL, "gtk_window_new");
+	OPT(gtk_window_set_title, g_wk.lib_gtk, NULL, "gtk_window_set_title");
+	OPT(gtk_window_set_default_size, g_wk.lib_gtk, NULL, "gtk_window_set_default_size");
+	OPT(gtk_window_set_keep_above, g_wk.lib_gtk, NULL, "gtk_window_set_keep_above");
 	REQ(gtk_widget_show, g_wk.lib_gtk, NULL, "gtk_widget_show");
+	OPT(gtk_widget_show_all, g_wk.lib_gtk, NULL, "gtk_widget_show_all");
 	REQ(gtk_widget_destroy, g_wk.lib_gtk, NULL, "gtk_widget_destroy");
 	REQ(gtk_widget_set_can_focus, g_wk.lib_gtk, NULL, "gtk_widget_set_can_focus");
 	REQ(gtk_widget_grab_focus, g_wk.lib_gtk, NULL, "gtk_widget_grab_focus");
@@ -404,11 +418,14 @@ wk_ensure_loaded (void)
 	OPT(soup_cookie_set_same_site, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_set_same_site_policy");
 	OPT(soup_cookie_free, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_free");
 	OPT(wk_view_new_with_ctx, g_wk.lib_wk, NULL, "webkit_web_view_new_with_context");
+	OPT(wk_view_new_with_related_view, g_wk.lib_wk, NULL, "webkit_web_view_new_with_related_view");
 	REQ(wk_view_new, g_wk.lib_wk, NULL, "webkit_web_view_new");
 	OPT(wk_view_set_bg_color, g_wk.lib_wk, NULL, "webkit_web_view_set_background_color");
 	OPT(wk_view_get_settings, g_wk.lib_wk, NULL, "webkit_web_view_get_settings");
 	OPT(wk_settings_set_ua, g_wk.lib_wk, NULL, "webkit_settings_set_user_agent");
 	OPT(wk_settings_set_dev_extras, g_wk.lib_wk, NULL, "webkit_settings_set_enable_developer_extras");
+	OPT(wk_settings_set_js_open_win, g_wk.lib_wk, NULL,
+	    "webkit_settings_set_javascript_can_open_windows_automatically");
 	OPT(wk_view_get_inspector, g_wk.lib_wk, NULL, "webkit_web_view_get_inspector");
 	OPT(wk_inspector_show, g_wk.lib_wk, NULL, "webkit_web_inspector_show");
 	OPT(wk_print_op_new, g_wk.lib_wk, NULL, "webkit_print_operation_new");
@@ -562,6 +579,12 @@ struct egfx_wv {
 	void               *cb_ctx;
 	void               *gtk_box;
 	void               *webview;
+	void               *doc_pip_win;
+	void               *doc_pip_view;
+	int                 doc_pip_w;
+	int                 doc_pip_h;
+	bool                doc_pip_armed;
+	bool                doc_pip_closing;
 	void               *ucm;
 	void               *bootstrap_script;
 	void               *find_ctrl;
@@ -1010,10 +1033,33 @@ sig_script_dialog (void *obj, void *dlg, void *data)
 {
 	(void) obj;
 	egfx_wv_t *wv = (egfx_wv_t *) data;
-	if (!wv || wv->destroyed || !wv->cbs.on_js_dialog
-	    || !g_wk.wk_dlg_ref || !g_wk.wk_dlg_close || !g_wk.wk_dlg_get_type)
+	if (!wv || wv->destroyed || !g_wk.wk_dlg_get_type)
 		return 0;
 	int dt = g_wk.wk_dlg_get_type(dlg);
+	const char *msg = g_wk.wk_dlg_get_message ? g_wk.wk_dlg_get_message(dlg) : "";
+	if (dt == EGFX_WK_DLG_PROMPT && msg
+	    && strncmp(msg, "__EGFX_DOC_PIP_ARM__:", 21) == 0
+	    && g_wk.wk_dlg_prompt_set
+	    && g_wk.wk_view_new_with_related_view && g_wk.gtk_window_new) {
+		int pw = 560, ph = 340, dis = 0;
+		sscanf(msg + 21, "%d,%d,%d", &pw, &ph, &dis);
+		(void) dis;
+		if (pw < 260) pw = 260;
+		if (pw > 1280) pw = 1280;
+		if (ph < 160) ph = 160;
+		if (ph > 900) ph = 900;
+		wv->doc_pip_armed = true;
+		wv->doc_pip_w = pw;
+		wv->doc_pip_h = ph;
+		if (g_wk.wk_view_get_settings && g_wk.wk_settings_set_js_open_win) {
+			void *st = g_wk.wk_view_get_settings(wv->webview);
+			if (st) g_wk.wk_settings_set_js_open_win(st, 1);
+		}
+		g_wk.wk_dlg_prompt_set(dlg, "ok");
+		return 1;
+	}
+	if (!wv->cbs.on_js_dialog || !g_wk.wk_dlg_ref || !g_wk.wk_dlg_close)
+		return 0;
 	const char *kind = "alert";
 	if (dt == EGFX_WK_DLG_CONFIRM || dt == EGFX_WK_DLG_BEFOREUNLOAD)
 		kind = "confirm";
@@ -1026,7 +1072,6 @@ sig_script_dialog (void *obj, void *dlg, void *data)
 		if (g_wk.wk_dlg_unref) g_wk.wk_dlg_unref(dlg);
 		return 0;
 	}
-	const char *msg = g_wk.wk_dlg_get_message ? g_wk.wk_dlg_get_message(dlg) : "";
 	const char *def = (dt == EGFX_WK_DLG_PROMPT && g_wk.wk_dlg_prompt_get_default)
 		? g_wk.wk_dlg_prompt_get_default(dlg) : "";
 	wv->cbs.on_js_dialog(wv->cb_ctx, p->id, kind, msg ? msg : "", def ? def : "");
@@ -1167,11 +1212,130 @@ sig_ctx_download_started (void *ctx, void *dl, void *data)
 	                           (void *) sig_dl_finished, d, NULL, 0);
 }
 
+static void
+lx_doc_pip_close_now (egfx_wv_t *wv)
+{
+	if (!wv)
+		return;
+	void *pv = wv->doc_pip_view;
+	void *win = wv->doc_pip_win;
+	wv->doc_pip_view = NULL;
+	wv->doc_pip_win = NULL;
+	wv->doc_pip_closing = false;
+	if (pv)
+		g_wk.g_signal_handlers_disconnect_matched(
+			pv, EGFX_G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, wv);
+	if (win) {
+		g_wk.g_signal_handlers_disconnect_matched(
+			win, EGFX_G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, wv);
+		g_wk.gtk_widget_destroy(win);
+	}
+}
+
+static void
+sig_doc_pip_ready (void *pv, void *data)
+{
+	(void) pv;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (wv && !wv->destroyed && wv->doc_pip_win) {
+		if (g_wk.gtk_widget_show_all)
+			g_wk.gtk_widget_show_all(wv->doc_pip_win);
+		else
+			g_wk.gtk_widget_show(wv->doc_pip_win);
+	}
+}
+
+static void
+sig_doc_pip_view_close (void *pv, void *data)
+{
+	(void) pv;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (wv)
+		lx_doc_pip_close_now(wv);
+}
+
+static int
+sig_doc_pip_win_delete (void *win, void *ev, void *data)
+{
+	(void) win; (void) ev;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv)
+		return 0;
+	if (wv->doc_pip_closing) {
+		lx_doc_pip_close_now(wv);
+		return 0;
+	}
+	wv->doc_pip_closing = true;
+	if (wv->doc_pip_view) {
+		const char *js = "(function(){try{window.dispatchEvent(new PageTransitionEvent('pagehide',{persisted:false}));}catch(e){}try{window.close();}catch(e){}})();";
+		if (g_wk.wk_eval_js)
+			g_wk.wk_eval_js(wv->doc_pip_view, js, -1, NULL, NULL, NULL, NULL, NULL);
+		else if (g_wk.wk_run_js)
+			g_wk.wk_run_js(wv->doc_pip_view, js, NULL, NULL, NULL);
+	}
+	return 1;
+}
+
 static void *
 sig_create_new_window (void *obj, void *nav_action, void *data)
 {
 	(void) obj;
 	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (wv && !wv->destroyed && wv->doc_pip_armed
+	    && g_wk.wk_view_new_with_related_view && g_wk.gtk_window_new && g_wk.gtk_container_add) {
+		wv->doc_pip_armed = false;
+		if (g_wk.wk_view_get_settings && g_wk.wk_settings_set_js_open_win) {
+			void *st = g_wk.wk_view_get_settings(wv->webview);
+			if (st) g_wk.wk_settings_set_js_open_win(st, 0);
+		}
+		lx_doc_pip_close_now(wv);
+		void *pv = g_wk.wk_view_new_with_related_view(wv->webview);
+		if (!pv)
+			return NULL;
+		void *win = g_wk.gtk_window_new(0);
+		if (!win) {
+			g_wk.gtk_widget_destroy(pv);
+			return NULL;
+		}
+		char title_buf[256] = "Picture in Picture";
+		const char *cur_uri = g_wk.wk_get_uri ? g_wk.wk_get_uri(wv->webview) : NULL;
+		if (cur_uri) {
+			const char *hs = strstr(cur_uri, "://");
+			if (hs) {
+				hs += 3;
+				const char *he = strpbrk(hs, "/:?#");
+				size_t hn = he ? (size_t) (he - hs) : strlen(hs);
+				if (hn > 0 && hn < sizeof(title_buf)) {
+					memcpy(title_buf, hs, hn);
+					title_buf[hn] = '\0';
+				}
+			}
+		}
+		if (g_wk.gtk_window_set_title)
+			g_wk.gtk_window_set_title(win, title_buf);
+		if (g_wk.gtk_window_set_default_size)
+			g_wk.gtk_window_set_default_size(win,
+			                                 wv->doc_pip_w > 0 ? wv->doc_pip_w : 560,
+			                                 wv->doc_pip_h > 0 ? wv->doc_pip_h : 340);
+		if (g_wk.gtk_window_set_keep_above)
+			g_wk.gtk_window_set_keep_above(win, 1);
+		g_wk.gtk_container_add(win, pv);
+		g_wk.gtk_widget_show(pv);
+		wv->doc_pip_win = win;
+		wv->doc_pip_view = pv;
+		wv->doc_pip_closing = false;
+		g_wk.g_signal_connect_data(pv, "ready-to-show",
+		                           (void *) sig_doc_pip_ready, wv, NULL, 0);
+		g_wk.g_signal_connect_data(pv, "close",
+		                           (void *) sig_doc_pip_view_close, wv, NULL, 0);
+		g_wk.g_signal_connect_data(win, "delete-event",
+		                           (void *) sig_doc_pip_win_delete, wv, NULL, 0);
+		if (g_wk.gtk_widget_show_all)
+			g_wk.gtk_widget_show_all(win);
+		else
+			g_wk.gtk_widget_show(win);
+		return pv;
+	}
 	if (wv && !wv->destroyed && wv->cbs.on_new_window
 	    && g_wk.wk_nav_get_request && g_wk.wk_req_get_uri) {
 		void *req = g_wk.wk_nav_get_request(nav_action);
@@ -1479,11 +1643,23 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 			g_wk.g_signal_connect_data(wv->ucm, "script-message-received::egfx",
 			                           (void *) sig_script_message, wv, NULL, 0);
 			if (g_wk.wk_user_script_new && g_wk.wk_ucm_add_script) {
-				char *full = egfx_wv_build_bootstrap_js(NULL);
+				size_t full_len = 0;
+				char *full = egfx_wv_build_bootstrap_js(&full_len);
 				if (full) {
+					const char *pre = (g_wk.wk_view_new_with_related_view && g_wk.gtk_window_new)
+						? "window.__egfxHasDocPip=true;\n" : "";
+					size_t plen = strlen(pre);
+					char *comb = malloc(plen + full_len + 1);
+					const char *src = full;
+					if (comb) {
+						memcpy(comb, pre, plen);
+						memcpy(comb + plen, full, full_len + 1);
+						src = comb;
+					}
 					void *us = g_wk.wk_user_script_new(
-						full, EGFX_WK_INJECT_TOP_FRAME,
+						src, EGFX_WK_INJECT_TOP_FRAME,
 						EGFX_WK_INJECT_AT_START, NULL, NULL);
+					free(comb);
 					free(full);
 					if (us) {
 						g_wk.wk_ucm_add_script(wv->ucm, us);
@@ -1561,6 +1737,7 @@ egfx_wv_destroy (egfx_wv_t *wv)
 	if (!wv)
 		return;
 	wv->destroyed = true;
+	lx_doc_pip_close_now(wv);
 
 	/* Unlink from active list. */
 	egfx_wv_t **lp = &g_live_wvs;
