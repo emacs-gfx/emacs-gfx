@@ -1642,12 +1642,17 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
           (egfx-browser-find-clear)
           (funcall emit buf '(:type audio-changed :playing nil :muted nil))
           ;; 2. Web-message hover preview, autofocus anti-hijack, user input focus, console & custom hook
+          ;; Default hover display (`overlay') keeps header-line jitter-free; `header' mode renders inline
           (funcall emit buf '(:type web-message :message "egfx:hover:https://target.example/doc"))
-          (let ((hl (egfx-browser-test--header-line)))
-            (should (string-match-p "↗" hl))
-            (should (string-match-p "target\\.example/doc" hl)))
-          (funcall emit buf '(:type web-message :message "egfx:hover:"))
+          (should (equal (plist-get (egfx-browser-state) :hover-url) "https://target.example/doc"))
           (should-not (string-match-p "target\\.example/doc" (egfx-browser-test--header-line)))
+          (let ((egfx-browser-hover-url-display 'header))
+            (let ((hl (egfx-browser-test--header-line)))
+              (should (string-match-p "↗" hl))
+              (should (string-match-p "target\\.example/doc" hl))))
+          (funcall emit buf '(:type web-message :message "egfx:hover:"))
+          (let ((egfx-browser-hover-url-display 'header))
+            (should-not (string-match-p "target\\.example/doc" (egfx-browser-test--header-line))))
           ;; Unsolicited <input autofocus> (`egfx:st:100') MUST NOT hijack focus
           (funcall emit buf '(:type web-message :message "egfx:st:100"))
           (should-not (plist-get (egfx-browser-state) :web-focused))
@@ -1746,6 +1751,54 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
           (egfx-browser-suspend)
           (should-not (egfx-browser-clip-markdown t))
           (should (string-match-p "Clip Article" (car kill-ring))))))))
+
+(ert-deftest egfx-browser-test-header-hide-styles-and-pip ()
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      ;; 1. `egfx-browser-show-header-line' nil starts without header-line and toggles cleanly
+      (let ((egfx-browser-show-header-line nil))
+        (let ((b0 (egfx-browser-open "https://minimal.example/")))
+          (with-current-buffer b0
+            (should-not header-line-format)
+            (should-not (plist-get (egfx-browser-state) :header-line))
+            (should (eq (egfx-browser-toggle-header-line) t))
+            (should header-line-format)
+            (should (eq (plist-get (egfx-browser-state) :header-line) t))
+            (should-not (egfx-browser-toggle-header-line -1))
+            (should-not header-line-format))
+          (kill-buffer b0)))
+      ;; 2. Header polish: load progress modes, icon-only pinned tabs, favicon msg, and PiP
+      (let ((b1 (egfx-browser-open "https://alpha.example/docs"))
+            (b2 (egfx-browser-open-background "https://beta.example/app")))
+        (with-current-buffer b1
+          (funcall emit b1 '(:type nav-changed :url "https://alpha.example/docs"
+                                   :loading t :progress 0.42 :can-back nil :can-forward nil))
+          ;; Default `icon' mode avoids percentage jitter in header-line
+          (let ((egfx-browser-show-load-progress 'icon))
+            (should-not (string-match-p "42%" (egfx-browser-test--header-line))))
+          (let ((egfx-browser-show-load-progress nil))
+            (should-not (string-match-p "42%" (egfx-browser-test--header-line))))
+          (let ((egfx-browser-show-load-progress 'percent))
+            (should (string-match-p "42%" (egfx-browser-test--header-line))))
+          ;; Pinned tab default `icon-only' omits redundant PIN text badge
+          (egfx-browser-toggle-pin)
+          (let ((egfx-browser-pinned-tab-style 'icon-only))
+            (should-not (string-match-p "\\bPIN\\b" (egfx-browser-test--header-line))))
+          (let ((egfx-browser-pinned-tab-style 'icon-title))
+            (should (string-match-p "\\bPIN\\b" (egfx-browser-test--header-line))))
+          ;; Favicon discovery message is accepted cleanly without error
+          (funcall emit b1 '(:type web-message :message "egfx:favicon:https://alpha.example/favicon.png"))
+          ;; Video PiP dispatches togglePiP bridge call and handles status reply cleanly
+          (setq calls nil)
+          (should (integerp (egfx-browser-toggle-pip)))
+          (should (cl-find-if (lambda (c)
+                                (and (eq (nth 1 c) 'eval-js)
+                                     (string-match-p "togglePiP" (or (nth 1 (nth 2 c)) ""))))
+                              calls))
+          (funcall emit b1 '(:type web-message :message "egfx:pip:{\"ok\":true,\"action\":\"enter\",\"mode\":\"w3c\"}"))
+          (should (eq (egfx-browser-pip-close) t)))
+        (kill-buffer b2)
+        (kill-buffer b1)))))
 
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

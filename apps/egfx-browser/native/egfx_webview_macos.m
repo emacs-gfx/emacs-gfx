@@ -1687,6 +1687,10 @@ egfx_wv_destroy (egfx_wv_t *wv)
 			[view.configuration.userContentController removeScriptMessageHandlerForName:@"egfx"];
 			[view.configuration.userContentController removeAllUserScripts];
 			[view.configuration.userContentController removeAllContentRuleLists];
+			if (@available(macOS 12.0, *)) {
+				if ([view respondsToSelector:@selector(closeAllMediaPresentationsWithCompletionHandler:)])
+					[view closeAllMediaPresentationsWithCompletionHandler:nil];
+			}
 			[view stopLoading];
 			view.navigationDelegate = nil;
 			view.UIDelegate = nil;

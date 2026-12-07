@@ -263,6 +263,42 @@
 ;; Function: egfx-install-all-native (&optional force)
 ;; Download and install all prebuilt native modules in `egfx-native-release-catalog'.
 ;;;###autoload (autoload 'egfx-install-all-native "egfx" nil t)
+;;
+;; Variable: egfx-install-archive-url
+;; HTTPS URL or local directory path of the official Emacs GFX ELPA archive.
+;;
+;; Variable: egfx-install-auto-native
+;; When non-nil, automatically download and verify prebuilt native modules during install/update.
+;;
+;; Variable: egfx-install-native-url
+;; Optional HTTPS base URL or local directory overriding native module download URLs.
+;;
+;; Variable: egfx-package-catalog
+;; Catalog of official Emacs GFX packages managed by `egfx-install'.
+;;
+;; Function: egfx-install (&optional package no-open)
+;; Install Emacs GFX PACKAGE from the official ELPA archive and open it.
+;;;###autoload (autoload 'egfx-install "egfx" nil t)
+;;
+;; Function: egfx-install-ensure (packages &optional refresh)
+;; Declaratively ensure every target in PACKAGES is installed from Emacs GFX.
+;;;###autoload (autoload 'egfx-install-ensure "egfx" nil nil)
+;;
+;; Function: egfx-install-status (&optional package)
+;; Return installation and native-module status for PACKAGE or all targets.
+;;;###autoload (autoload 'egfx-install-status "egfx" nil nil)
+;;
+;; Function: egfx-install-update (&optional package)
+;; Refresh Emacs GFX archive and upgrade PACKAGE (or all installed targets).
+;;;###autoload (autoload 'egfx-install-update "egfx" nil t)
+;;
+;; Function: egfx-install-remove (package &optional no-confirm)
+;; Remove installed Emacs GFX PACKAGE while preserving user data and caches.
+;;;###autoload (autoload 'egfx-install-remove "egfx" nil t)
+;;
+;; Function: egfx-install-manage ()
+;; Open the interactive `*EGFX Packages*' management panel.
+;;;###autoload (autoload 'egfx-install-manage "egfx" nil t)
 
 ;;; Code:
 

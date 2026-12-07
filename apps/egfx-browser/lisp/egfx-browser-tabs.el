@@ -18,6 +18,7 @@
 (require 'egfx)
 (require 'egfx-browser-store)
 (require 'egfx-browser-popup)
+(require 'egfx-browser-favicon)
 
 (defvar egfx-browser--suspended)
 (defvar egfx-browser--pending-load)
@@ -31,6 +32,7 @@
 (defvar egfx-browser--title)
 (defvar egfx-browser--url)
 (defvar egfx-browser--last-active)
+(defvar egfx-browser-show-load-progress)
 
 (declare-function egfx-browser--ensure-buffer "egfx-browser-app" ())
 (declare-function egfx-browser--all-buffers "egfx-browser-app" ())
@@ -81,6 +83,15 @@ The top of every browser window always keeps a single `header-line' toolbar:
 (defcustom egfx-browser-tab-max-width 18
   "Maximum display column width for inactive tab pills in `compact' style."
   :type 'integer
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-pinned-tab-style 'icon-only
+  "How pinned tabs render in the compact top tab bar.
+- `icon-only': Show only a compact website favicon without a pin glyph or
+  title text (Chrome-style, default).
+- `icon-title': Show a pin badge together with a short title."
+  :type '(choice (const :tag "Website icon only (Chrome-style)" icon-only)
+                 (const :tag "Pin icon with short title" icon-title))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-popover-auto-search t
@@ -231,6 +242,12 @@ Optional BG-PILL paints a rounded-rectangle pill background inside the SVG."
                              color color))
                     ('download
                      (format "<path d='M9 3.6V11.6M5.8 8.8L9 12L12.2 8.8M3.8 14.8H14.2' fill='none' stroke='%s' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'/>"
+                             color))
+                    ('spinner
+                     (format "<circle cx='8' cy='8' r='5.4' fill='none' stroke='%s' stroke-opacity='0.26' stroke-width='1.8'/><path d='M8 2.6A5.4 5.4 0 0 1 13.4 8' fill='none' stroke='%s' stroke-width='1.9' stroke-linecap='round'/>"
+                             color color))
+                    ('tab-sep
+                     (format "<line x1='2' y1='4' x2='2' y2='16' stroke='%s' stroke-width='1.1' stroke-linecap='round'/>"
                              color))))
                  (svg (when body
                         (format "<svg xmlns='http://www.w3.org/2000/svg' width='%d' height='%d' viewBox='0 0 %d %d'>%s%s</svg>"
@@ -337,24 +354,22 @@ and inline vector SVG icons render with crisp contrast in dark and light themes.
              (ok   (egfx-browser--pick-semantic-color raw-ok   dark-p "#4ade80" "#15803d"))
              (err  (egfx-browser--pick-semantic-color raw-err  dark-p "#f87171" "#dc2626"))
              (priv (egfx-browser--pick-semantic-color raw-priv dark-p "#c084fc" "#7c3aed"))
-             (strip-bg   (if dark-p
-                             (egfx-browser--color-blend bg "#000000" 0.34)
-                           (egfx-browser--color-blend bg "#000000" 0.06)))
              (toolbar-bg (if dark-p
-                             (egfx-browser--color-blend bg fg 0.07)
-                           (egfx-browser--color-blend bg "#ffffff" 0.85)))
+                             (egfx-browser--color-blend bg "#000000" 0.34)
+                           (egfx-browser--color-blend bg "#bfcfe6" 0.42)))
+             (strip-bg   toolbar-bg)
              (pill-bg    (if dark-p
-                             (egfx-browser--color-blend bg "#000000" 0.30)
-                           (egfx-browser--color-blend bg "#000000" 0.06)))
+                             (egfx-browser--color-blend bg fg 0.20)
+                           (egfx-browser--color-blend bg "#ffffff" 0.98)))
              (hover-bg   (if dark-p
                              (egfx-browser--color-blend toolbar-bg fg 0.14)
                            (egfx-browser--color-blend toolbar-bg "#000000" 0.09)))
              (tab-hover  (if dark-p
-                             (egfx-browser--color-blend strip-bg fg 0.11)
-                           (egfx-browser--color-blend strip-bg "#000000" 0.06)))
-             (fg-muted   (egfx-browser--color-blend fg toolbar-bg 0.36))
-             (fg-dim     (egfx-browser--color-blend fg toolbar-bg 0.60))
-             (sep        (egfx-browser--color-blend fg strip-bg 0.76))
+                             (egfx-browser--color-blend strip-bg fg 0.10)
+                           (egfx-browser--color-blend strip-bg "#000000" 0.08)))
+             (fg-muted   (egfx-browser--color-blend fg toolbar-bg 0.32))
+             (fg-dim     (egfx-browser--color-blend fg toolbar-bg 0.56))
+             (sep        (egfx-browser--color-blend fg strip-bg 0.72))
              (pal (list :dark dark-p
                         :strip-bg strip-bg
                         :toolbar-bg toolbar-bg
@@ -498,39 +513,79 @@ Pinned tabs appear first (in creation order), followed by unpinned tabs."
         ttl
       (egfx-browser--short-host (plist-get st :url)))))
 
-(defun egfx-browser--tab-status-icon (st pal bg box-v)
-  "Build compact status icon/badge pair `(VISUAL-COLS . STRING)' for snapshot ST."
+(defun egfx-browser--px-space (px bg box-v)
+  "Return a pixel-width space propertized with BG and vertical box padding BOX-V."
+  (let ((face `(:background ,bg :box (:line-width (0 . ,box-v) :color ,bg))))
+    (if (display-graphic-p)
+        (propertize " " 'face face 'display `(space :width (,px)))
+      (propertize " " 'face face))))
+
+(defun egfx-browser--tab-status-icon (st pal bg box-v &optional compact-p)
+  "Build compact status & favicon pair `(VISUAL-COLS . STRING)' for snapshot ST.
+When COMPACT-P is non-nil, respects `egfx-browser-pinned-tab-style' and keeps
+the favicon slot fixed-width so loading state never shifts tabs."
   (let* ((pinned (plist-get st :pinned))
          (priv (plist-get st :private))
          (prof (plist-get st :profile))
          (loading (plist-get st :loading))
+         (show-prog (if (boundp 'egfx-browser-show-load-progress)
+                        egfx-browser-show-load-progress
+                      'icon))
          (muted (plist-get st :muted))
          (audio (plist-get st :playing-audio))
+         (host (egfx-browser--short-host (plist-get st :url)))
          (svg-p (egfx-browser--svg-available-p))
-         (sp (propertize " " 'face `(:background ,bg :box (:line-width (0 . ,box-v) :color ,bg))))
+         (icon-only-pin (and compact-p pinned (eq egfx-browser-pinned-tab-style 'icon-only)))
+         (gap (egfx-browser--px-space 4 bg box-v))
          (cols 0)
          (parts nil))
-    (when pinned
+    ;; Fixed-width 16x16 slot: spinner (while loading & enabled) OR favicon/badge
+    (cond
+     ((and loading show-prog svg-p)
+      (setq cols (+ cols 2))
+      (push (concat
+             (propertize
+              (egfx-browser--icon-str "…" 'spinner (plist-get pal :accent) 16 16)
+              'face `(:background ,bg :foreground ,(plist-get pal :accent)
+                                  :box (:line-width (0 . ,box-v) :color ,bg)))
+             (unless icon-only-pin gap))
+            parts))
+     ((and egfx-browser-show-favicons (display-graphic-p))
+      (let ((fav (egfx-browser--favicon-str host pal priv " ")))
+        (unless (string-empty-p fav)
+          (setq cols (+ cols 2))
+          (push (concat
+                 (propertize fav 'face `(:background ,bg :box (:line-width (0 . ,box-v) :color ,bg)))
+                 (unless icon-only-pin gap))
+                parts))))
+     ((and loading show-prog)
+      (setq cols (+ cols 2))
+      (push (propertize "… "
+                        'face `(:background ,bg :foreground ,(plist-get pal :warn)
+                                            :box (:line-width (0 . ,box-v) :color ,bg)))
+            parts)))
+    ;; Only render pin glyph when explicitly in `icon-title' mode (or non-compact sidebar)
+    (when (and pinned (not icon-only-pin))
       (setq cols (+ cols (if svg-p 3 4)))
       (push (concat
              (propertize
-              (egfx-browser--icon-str "PIN" 'pin (plist-get pal :warn) 18 18)
+              (egfx-browser--icon-str "PIN" 'pin (plist-get pal :warn) 16 16)
               'face `(:background ,bg :foreground ,(plist-get pal :warn)
                                   :weight bold
                                   :box (:line-width (0 . ,box-v) :color ,bg)))
-             sp)
+             gap)
             parts))
-    (when priv
+    (when (and priv (not icon-only-pin))
       (setq cols (+ cols (if svg-p 3 5)))
       (push (concat
              (propertize
-              (egfx-browser--icon-str "PRIV" 'private (plist-get pal :priv) 18 18)
+              (egfx-browser--icon-str "PRIV" 'private (plist-get pal :priv) 16 16)
               'face `(:background ,bg :foreground ,(plist-get pal :priv)
                                   :weight bold
                                   :box (:line-width (0 . ,box-v) :color ,bg)))
-             sp)
+             gap)
             parts))
-    (when (and (not priv) (stringp prof)
+    (when (and (not priv) (not icon-only-pin) (stringp prof)
                (not (string-empty-p prof))
                (not (string= prof "default")))
       (let ((tag (concat "[" prof "] ")))
@@ -539,41 +594,38 @@ Pinned tabs appear first (in creation order), followed by unpinned tabs."
                           'face `(:background ,bg :foreground ,(plist-get pal :accent)
                                               :box (:line-width (0 . ,box-v) :color ,bg)))
               parts)))
-    (when loading
-      (setq cols (+ cols 2))
-      (push (propertize "… "
-                        'face `(:background ,bg :foreground ,(plist-get pal :warn)
-                                            :box (:line-width (0 . ,box-v) :color ,bg)))
-            parts))
     (cond
      (muted
-      (setq cols (+ cols (if svg-p 3 3)))
+      (setq cols (+ cols 2))
       (push (concat
+             (when icon-only-pin gap)
              (propertize
-              (egfx-browser--icon-str "×♪" 'tab-vol-muted (plist-get pal :fg-dim) 18 18)
+              (egfx-browser--icon-str "×♪" 'tab-vol-muted (plist-get pal :fg-dim) 16 16)
               'face `(:background ,bg :foreground ,(plist-get pal :fg-dim)
                                   :box (:line-width (0 . ,box-v) :color ,bg)))
-             sp)
+             (unless icon-only-pin gap))
             parts))
      (audio
-      (setq cols (+ cols (if svg-p 3 2)))
+      (setq cols (+ cols 2))
       (push (concat
+             (when icon-only-pin gap)
              (propertize
-              (egfx-browser--icon-str "♪" 'tab-vol-on (plist-get pal :ok) 18 18)
+              (egfx-browser--icon-str "♪" 'tab-vol-on (plist-get pal :ok) 16 16)
               'face `(:background ,bg :foreground ,(plist-get pal :ok)
                                   :box (:line-width (0 . ,box-v) :color ,bg)))
-             sp)
+             (unless icon-only-pin gap))
             parts)))
     (cons cols (apply #'concat (nreverse parts)))))
 
 ;; ---------------------------------------------------------------------------
-;; Mode 3: Safari Compact Single-Bar Inline Tabs (inside `header-line')
+;; Mode 3: Safari/Chrome Compact Single-Bar Inline Tabs (inside `header-line')
 ;; ---------------------------------------------------------------------------
 
 (defun egfx-browser--header-compact-tab-pill (buf max-cols pal)
   "Render one compact inactive tab pill for BUF inside the single `header-line'."
   (let* ((st (egfx-browser--tabs-buffer-snapshot buf))
          (pinned (plist-get st :pinned))
+         (icon-only-pin (and pinned (eq egfx-browser-pinned-tab-style 'icon-only)))
          (susp (or (plist-get st :suspended) (plist-get st :pending-load)))
          (raw-title (egfx-browser--tab-display-title st))
          (bg (plist-get pal :strip-bg))
@@ -583,12 +635,18 @@ Pinned tabs appear first (in creation order), followed by unpinned tabs."
                                   :box (:line-width (0 . 4) :color ,bg)))
          (hover-face `(:background ,hover-bg :foreground ,(plist-get pal :fg)
                                    :box (:line-width (0 . 4) :color ,hover-bg)))
-         (icon-pair (egfx-browser--tab-status-icon st pal bg 4))
+         (pad (egfx-browser--px-space 6 bg 4))
+         (icon-pair (egfx-browser--tab-status-icon st pal bg 4 t))
          (icon-cols (car icon-pair))
          (icon-str (egfx-browser--hl-escape (cdr icon-pair)))
          (budget (max 4 (- (if pinned (min max-cols 12) max-cols) icon-cols)))
-         (short-title (egfx-browser--hl-escape
-                       (truncate-string-to-width raw-title budget nil nil "…")))
+         (short-title (if icon-only-pin
+                          (if (string-empty-p icon-str)
+                              (egfx-browser--hl-escape
+                               (truncate-string-to-width raw-title 2 nil nil ""))
+                            "")
+                        (egfx-browser--hl-escape
+                         (truncate-string-to-width raw-title budget nil nil "…"))))
          (tooltip (format "%s\n%s\nClick to switch%s"
                           raw-title (or (plist-get st :url) "")
                           (if pinned " (pinned)" " · Middle-click to close")))
@@ -609,9 +667,14 @@ Pinned tabs appear first (in creation order), followed by unpinned tabs."
                                       (when (window-live-p win) (select-window win)))
                                     (egfx-browser--close-buffer buf))))
                     m))
-         (body (let ((s (concat (propertize " " 'face base-face)
-                                icon-str
-                                (propertize (concat short-title " ") 'face base-face))))
+         (body (let ((s (if icon-only-pin
+                            (concat pad icon-str
+                                    (unless (string-empty-p short-title)
+                                      (propertize short-title 'face base-face))
+                                    pad)
+                          (concat pad icon-str
+                                  (propertize short-title 'face base-face)
+                                  (egfx-browser--px-space 4 bg 4)))))
                  (add-text-properties 0 (length s)
                                       (list 'mouse-face hover-face
                                             'help-echo tooltip
@@ -632,7 +695,7 @@ Pinned tabs appear first (in creation order), followed by unpinned tabs."
                           m)))
               (concat
                (propertize
-                (egfx-browser--icon-str "×" 'close (plist-get pal :fg-dim) 16 16)
+                (egfx-browser--icon-str "×" 'close (plist-get pal :fg-dim) 15 15)
                 'face `(:background ,bg :foreground ,(plist-get pal :fg-dim)
                                     :box (:line-width (0 . 4) :color ,bg))
                 'mouse-face `(:background ,hover-bg :foreground ,(plist-get pal :err)
@@ -640,11 +703,11 @@ Pinned tabs appear first (in creation order), followed by unpinned tabs."
                                           :box (:line-width (0 . 4) :color ,hover-bg))
                 'help-echo "Close tab"
                 'local-map cmap)
-               (propertize " " 'face `(:background ,bg :box (:line-width (0 . 4) :color ,bg))))))))
+               (egfx-browser--px-space 5 bg 4))))))
     (concat body close-part)))
 
 (defun egfx-browser--header-compact-strip (active-pill-fn win-cols left-cols right-cols pal)
-  "Render Safari-style compact single-bar inline tabs inside `header-line'.
+  "Render Chrome/Safari compact single-bar inline tabs inside `header-line'.
 ACTIVE-PILL-FN is called with `(BUDGET)' to build the active address pill.
 WIN-COLS, LEFT-COLS, and RIGHT-COLS determine responsive tab compression."
   (let* ((tabs (egfx-browser--ordered-tabs))
@@ -654,7 +717,13 @@ WIN-COLS, LEFT-COLS, and RIGHT-COLS determine responsive tab compression."
          (hbg (plist-get pal :hover-bg))
          (fg  (plist-get pal :fg))
          (fgm (plist-get pal :fg-muted))
-         (sp  (propertize " " 'face `(:background ,tbg :box (:line-width (0 . 4) :color ,tbg))))
+         (gui-p (display-graphic-p))
+         (tight-sp (egfx-browser--px-space 3 tbg 4))
+         (tab-sep (if (and gui-p (egfx-browser--svg-available-p))
+                      (propertize
+                       (egfx-browser--icon-str "|" 'tab-sep (plist-get pal :sep) 4 20)
+                       'face `(:background ,tbg :box (:line-width (0 . 4) :color ,tbg)))
+                    tight-sp))
          (new-btn (egfx-browser--hl-button
                    " + "
                    `(:background ,tbg :foreground ,fgm :weight bold
@@ -664,51 +733,87 @@ WIN-COLS, LEFT-COLS, and RIGHT-COLS determine responsive tab compression."
                    `(:background ,hbg :foreground ,fg :weight bold
                                  :box (:line-width (0 . 4) :color ,hbg))
                    nil nil (list 'plus fgm 24 20)))
-         (char-w (if (display-graphic-p) (max 1 (frame-char-width)) 1))
+         (char-w (if gui-p (max 1 (frame-char-width)) 1))
          (new-btn-cols (ceiling (egfx-browser--str-pixel-width new-btn t) (float char-w)))
          (avail (max 14 (- win-cols left-cols right-cols new-btn-cols 2))))
     (if (<= n 1)
-        (concat (funcall active-pill-fn (max 10 (- avail 1)) nil) sp new-btn)
-      (let* ((active-budget (min 50 (max 10 (/ (* avail 42) 100))))
+        (concat (funcall active-pill-fn (max 10 (- avail 1)) nil) tight-sp new-btn)
+      (let* ((icon-pin-p (eq egfx-browser-pinned-tab-style 'icon-only))
+             (active-budget (min 50 (max 10 (/ (* avail 42) 100))))
              (inactive-avail (max 0 (- avail active-budget 2)))
-             (max-inactive (max 0 (/ inactive-avail 14)))
-             (cur-idx (or (cl-position cur tabs) 0))
+             (pin-cost (if icon-pin-p 4 12))
+             (reg-cost 12)
+             (inactive-tabs (delq cur (copy-sequence tabs)))
+             (need-cols (cl-loop for b in inactive-tabs
+                                 sum (if (buffer-local-value 'egfx-browser--pinned b)
+                                         pin-cost reg-cost)))
              (visible
-              (if (<= (1- n) max-inactive)
+              (if (<= need-cols inactive-avail)
                   tabs
-                ;; Keep active tab plus nearest neighbors so active pill never collapses
-                (let* ((want (1+ max-inactive))
-                       (start (max 0 (min (- cur-idx (/ want 2)) (- n want))))
-                       (end (min n (+ start want))))
-                  (cl-subseq tabs start end))))
+                ;; Keep active tab plus nearest neighbors that fit within `inactive-avail'
+                (let* ((cur-idx (or (cl-position cur tabs) 0))
+                       (left (1- cur-idx))
+                       (right (1+ cur-idx))
+                       (used 0)
+                       (keep (list cur)))
+                  (while (or (>= left 0) (< right n))
+                    (let ((added nil))
+                      (when (>= left 0)
+                        (let* ((b (nth left tabs))
+                               (c (if (buffer-local-value 'egfx-browser--pinned b) pin-cost reg-cost)))
+                          (when (<= (+ used c) (max 0 (- inactive-avail 8)))
+                            (push b keep)
+                            (setq used (+ used c) added t)))
+                        (setq left (1- left)))
+                      (when (< right n)
+                        (let* ((b (nth right tabs))
+                               (c (if (buffer-local-value 'egfx-browser--pinned b) pin-cost reg-cost)))
+                          (when (<= (+ used c) (max 0 (- inactive-avail 8)))
+                            (setq keep (append keep (list b)))
+                            (setq used (+ used c) added t)))
+                        (setq right (1+ right)))
+                      (unless added
+                        (setq left -1 right n))))
+                  (cl-remove-if-not (lambda (b) (memq b keep)) tabs))))
              (hidden-count (- n (length visible)))
+             (vis-inact (delq cur (copy-sequence visible)))
+             (vis-pins (cl-count-if (lambda (b) (buffer-local-value 'egfx-browser--pinned b)) vis-inact))
+             (vis-regs (max 0 (- (length vis-inact) vis-pins)))
              (eff-active-budget
-              (if (and (> hidden-count 0) (= max-inactive 0))
+              (if (and (> hidden-count 0) (= (length vis-inact) 0))
                   (max 8 (- avail 8))
                 active-budget))
-             (inact-count (max 1 (1- (length visible))))
-             (per-inact (max 6 (min egfx-browser-tab-max-width
-                                    (- (/ (max 10 (- inactive-avail
-                                                     (if (> hidden-count 0) 8 0)))
-                                          inact-count)
-                                       5))))
-             (segs nil))
-        (dolist (b visible)
-          (if (eq b cur)
-              (push (funcall active-pill-fn eff-active-budget nil) segs)
-            (push (egfx-browser--header-compact-tab-pill b per-inact pal) segs)))
+             (reg-avail (max 8 (- inactive-avail
+                                  (* vis-pins pin-cost)
+                                  (if (> hidden-count 0) 8 0))))
+             (per-inact (if (> vis-regs 0)
+                            (max 6 (min egfx-browser-tab-max-width
+                                        (- (/ reg-avail vis-regs) 3)))
+                          egfx-browser-tab-max-width))
+             (out ""))
+        (let ((prev-kind nil))
+          (dolist (b visible)
+            (let* ((is-cur (eq b cur))
+                   (seg (if is-cur
+                            (funcall active-pill-fn eff-active-budget nil)
+                          (egfx-browser--header-compact-tab-pill b per-inact pal)))
+                   (sep-str (cond
+                             ((null prev-kind) "")
+                             ((or is-cur (eq prev-kind 'active)) tight-sp)
+                             (t tab-sep))))
+              (setq out (concat out sep-str seg)
+                    prev-kind (if is-cur 'active 'inactive)))))
         (when (> hidden-count 0)
-          (push (egfx-browser--hl-button
-                 (format " +%d ▾ " hidden-count)
-                 `(:background ,(plist-get pal :strip-bg) :foreground ,fgm :weight semibold
-                               :box (:line-width (0 . 4) :color ,(plist-get pal :strip-bg)))
-                 (format "%d more tab(s) — click to open tab popover" hidden-count)
-                 #'egfx-browser-tabs-popover
-                 `(:background ,hbg :foreground ,fg :weight semibold
-                               :box (:line-width (0 . 4) :color ,hbg)))
-                segs))
-        (push new-btn segs)
-        (mapconcat #'identity (nreverse segs) sp)))))
+          (setq out (concat out tight-sp
+                            (egfx-browser--hl-button
+                             (format " +%d ▾ " hidden-count)
+                             `(:background ,(plist-get pal :strip-bg) :foreground ,fgm :weight semibold
+                                           :box (:line-width (0 . 4) :color ,(plist-get pal :strip-bg)))
+                             (format "%d more tab(s) — click to open tab popover" hidden-count)
+                             #'egfx-browser-tabs-popover
+                             `(:background ,hbg :foreground ,fg :weight semibold
+                                           :box (:line-width (0 . 4) :color ,hbg))))))
+        (concat out tight-sp new-btn)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Mode 1: Arc / Zen Collapsible Vertical Tab Sidebar (`*Browser Tabs*')
@@ -726,7 +831,7 @@ WIN-COLS, LEFT-COLS, and RIGHT-COLS determine responsive tab compression."
          (susp (or (plist-get st :suspended) (plist-get st :pending-load)))
          (raw-title (egfx-browser--tab-display-title st))
          (url (or (plist-get st :url) ""))
-         (bg (if active-p (plist-get pal :toolbar-bg) (plist-get pal :strip-bg)))
+         (bg (if active-p (plist-get pal :pill-bg) (plist-get pal :strip-bg)))
          (hover-bg (if active-p bg (plist-get pal :tab-hover)))
          (fg (cond
               (active-p (plist-get pal :fg))

@@ -388,6 +388,15 @@ centering, and revealing it in a single atomic paint."
   "Return dynamic label for switching `egfx-browser-tab-style'."
   (format "Switch tab UI style [%s]" egfx-browser-tab-style))
 
+(defun egfx-browser--menu-header-line-label ()
+  "Return dynamic label for toggling top header bar visibility."
+  (with-current-buffer (egfx-browser--menu-target-buffer)
+    (format "Header bar [%s]"
+            (if (and (boundp 'egfx-browser--show-header-line)
+                     egfx-browser--show-header-line)
+                "shown"
+              "hidden"))))
+
 ;; ---------------------------------------------------------------------------
 ;; Sub-menus (Direct Prefixes: `M' Tabs & Sessions, `A' Privacy, `G' Tools)
 ;; ---------------------------------------------------------------------------
@@ -398,7 +407,9 @@ centering, and revealing it in a single atomic paint."
     ("y" egfx-browser-tab-style-set
      :description egfx-browser--menu-tab-style-label)
     ("b" "Toggle vertical sidebar (s-b)" egfx-browser-sidebar-toggle)
-    ("p" "Open floating tab popover" egfx-browser-tabs-popover)]
+    ("p" "Open floating tab popover" egfx-browser-tabs-popover)
+    ("h" egfx-browser-toggle-header-line
+     :description egfx-browser--menu-header-line-label)]
    ["Named Sessions"
     ("s" "Save current tabs as session" egfx-browser-session-save)
     ("r" "Restore saved session (lazy)" egfx-browser-session-restore)
@@ -505,6 +516,7 @@ Every key displayed here also works directly without opening `?' first."
      :description egfx-browser--menu-font-label)
     ("R" egfx-browser-reader-mode
      :description egfx-browser--menu-reader-label)
+    ("W" "Picture-in-Picture (C-u frame)" egfx-browser-toggle-pip)
     ("m" egfx-browser-toggle-mute
      :description egfx-browser--menu-mute-label)
     ("f" "Link Hints (follow)" egfx-browser-hint-follow)

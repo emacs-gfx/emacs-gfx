@@ -758,5 +758,112 @@
         (should-not (egfx-grab-focus mcv t))
         (should-not focus-calls)))))
 
+(ert-deftest egfx-test-package-manager-lifecycle ()
+  (let* ((tmp (make-temp-file "egfx-pkgmgr-" t))
+         (archive-dir (expand-file-name "archive" tmp))
+         (elpa-dir (expand-file-name "elpa" tmp))
+         (cache-dir (expand-file-name "cache" tmp))
+         (nat-dir (expand-file-name "native-mirror" tmp))
+         (plat (egfx-native-platform))
+         (ext (cond ((string-prefix-p "darwin-" plat) ".dylib")
+                    ((string-prefix-p "windows-" plat) ".dll")
+                    (t ".so")))
+         (nat-bin (expand-file-name (format "egfx-audio-native-v1-%s%s" plat ext) nat-dir))
+         (nat-payload "FAKE-EGFX-AUDIO-NATIVE-BINARY-V1")
+         (package-user-dir elpa-dir)
+         (package-archives nil)
+         (package-alist nil)
+         (package-archive-contents nil)
+         (package-selected-packages nil)
+         (package-check-signature nil)
+         (package--initialized nil)
+         (egfx-install-archive-url archive-dir)
+         (egfx-install-auto-native nil)
+         (egfx-install-native-url nat-dir)
+         (process-environment (cons (concat "XDG_CACHE_HOME=" cache-dir)
+                                    process-environment)))
+    (unwind-protect
+        (progn
+          (make-directory archive-dir t)
+          (make-directory elpa-dir t)
+          (make-directory nat-dir t)
+          ;; Create minimal local ELPA packages for `egfx' (0.1.0) and `egfx-audio' (0.1.0 & 0.2.0)
+          (with-temp-file (expand-file-name "egfx-0.1.0.el" archive-dir)
+            (insert ";;; egfx.el --- Stub egfx -*- lexical-binding: t; -*-\n"
+                    ";; Version: 0.1.0\n"
+                    ";; Package-Requires: ((emacs \"29.1\"))\n"
+                    "(provide 'egfx)\n;;; egfx.el ends here\n"))
+          (with-temp-file (expand-file-name "egfx-audio-0.1.0.el" archive-dir)
+            (insert ";;; egfx-audio.el --- Stub audio -*- lexical-binding: t; -*-\n"
+                    ";; Version: 0.1.0\n"
+                    ";; Package-Requires: ((emacs \"29.1\") (egfx \"0.1.0\"))\n"
+                    "(provide 'egfx-audio)\n;;; egfx-audio.el ends here\n"))
+          (with-temp-file (expand-file-name "archive-contents" archive-dir)
+            (insert "(1\n"
+                    " (egfx . [(0 1 0) ((emacs (29 1))) \"Stub egfx\" single nil])\n"
+                    " (egfx-audio . [(0 1 0) ((emacs (29 1)) (egfx (0 1 0))) \"Stub audio\" single nil])\n"
+                    ")\n"))
+          ;; Create a fake local native binary in mirror dir
+          (let ((coding-system-for-write 'binary))
+            (with-temp-file nat-bin
+              (set-buffer-multibyte nil)
+              (insert nat-payload)))
+
+          ;; 1. `egfx-install-ensure' installs missing target + dependencies from local archive
+          (let ((res (egfx-install-ensure '(egfx-audio))))
+            (should (equal (plist-get res :installed) '(egfx-audio)))
+            (should (null (plist-get res :already)))
+            (should (package-installed-p 'egfx))
+            (should (package-installed-p 'egfx-audio)))
+
+          ;; 2. Second `egfx-install-ensure' performs ZERO archive refresh when already installed
+          (let ((refreshed nil))
+            (cl-letf (((symbol-function 'package-refresh-contents)
+                       (lambda (&rest _args) (setq refreshed t))))
+              (let ((res2 (egfx-install-ensure 'egfx-audio)))
+                (should-not refreshed)
+                (should (null (plist-get res2 :installed)))
+                (should (equal (plist-get res2 :already) '(egfx-audio))))))
+
+          ;; 3. `egfx-install-native-url' mirror override downloads into cache
+          (let* ((want-sha (with-temp-buffer
+                             (set-buffer-multibyte nil)
+                             (insert nat-payload)
+                             (secure-hash 'sha256 (current-buffer))))
+                 (dest (egfx-install-native 'egfx-audio t want-sha)))
+            (should (file-exists-p dest))
+            (should (eq (plist-get (egfx-install-status 'egfx-audio) :native) 'ready)))
+
+          ;; 4. `egfx-install-update' upgrades 0.1.0 -> 0.2.0 cleanly
+          (with-temp-file (expand-file-name "egfx-audio-0.2.0.el" archive-dir)
+            (insert ";;; egfx-audio.el --- Stub audio v2 -*- lexical-binding: t; -*-\n"
+                    ";; Version: 0.2.0\n"
+                    ";; Package-Requires: ((emacs \"29.1\") (egfx \"0.1.0\"))\n"
+                    "(provide 'egfx-audio)\n;;; egfx-audio.el ends here\n"))
+          (with-temp-file (expand-file-name "archive-contents" archive-dir)
+            (insert "(1\n"
+                    " (egfx . [(0 1 0) ((emacs (29 1))) \"Stub egfx\" single nil])\n"
+                    " (egfx-audio . [(0 2 0) ((emacs (29 1)) (egfx (0 1 0))) \"Stub audio v2\" single nil])\n"
+                    ")\n"))
+          (let ((ures (egfx-install-update 'egfx-audio)))
+            (should (equal (plist-get ures :updated) '(egfx-audio)))
+            (should (equal (plist-get (egfx-install-status 'egfx-audio) :installed) "0.2.0")))
+
+          ;; 5. `egfx-install-manage' renders `*EGFX Packages*' tabulated list
+          (let ((mbuf (egfx-install-manage)))
+            (should (buffer-live-p mbuf))
+            (with-current-buffer mbuf
+              (should (string-match-p "egfx-browser" (buffer-string)))
+              (should (string-match-p "0\\.2\\.0" (buffer-string))))
+            (kill-buffer mbuf))
+
+          ;; 6. `egfx-install-remove' cleanly deletes installed package
+          (should (eq (egfx-install-remove 'egfx-audio t) t))
+          (should-not (package-installed-p 'egfx-audio))
+          (should (package-installed-p 'egfx)))
+      (when (get-buffer "*EGFX Packages*")
+        (kill-buffer "*EGFX Packages*"))
+      (ignore-errors (delete-directory tmp t)))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

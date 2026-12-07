@@ -26,6 +26,7 @@
 (require 'egfx-browser-import)
 (require 'egfx-browser-omnibar)
 (require 'egfx-browser-library)
+(require 'egfx-browser-favicon)
 (require 'egfx-browser-tabs)
 (require 'egfx-browser-hints)
 (require 'egfx-browser-enhance)
@@ -127,6 +128,56 @@ by `egfx-browser''s internal bridge."
   :type 'hook
   :group 'egfx-browser)
 
+(defcustom egfx-browser-show-header-line t
+  "When non-nil, display the top `header-line' address and tab bar.
+Set to nil to reclaim the top bar height for full-bleed browsing; toggle
+per buffer at any time with `egfx-browser-toggle-header-line'."
+  :type 'boolean
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-show-load-progress 'icon
+  "How `egfx-browser' displays page loading progress in the top toolbar.
+- `icon': Replace the fixed-width reload icon with a stop icon while loading
+  so tabs never shift horizontally (default).
+- `percent': Show stop icon together with numeric loading percentage.
+- nil: Hide loading progress changes on the toolbar reload button and tabs."
+  :type '(choice (const :tag "Fixed-width icon only (no tab jitter)" icon)
+                 (const :tag "Icon with numeric percentage" percent)
+                 (const :tag "Disabled" nil))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-hover-url-display 'overlay
+  "Where to display hovered link target URLs.
+- `overlay': Chrome-style floating status bubble at the bottom-left inside the
+  web page without touching the `header-line' (default, zero tab jitter).
+- `echo': Display in Emacs's echo area without logging to `*Messages*'.
+- `header': Show inline inside the active `header-line' address pill.
+- nil: Disable hover link previews."
+  :type '(choice (const :tag "In-page bottom-left overlay (no tab jitter)" overlay)
+                 (const :tag "Emacs echo area" echo)
+                 (const :tag "Header-line address pill" header)
+                 (const :tag "Disabled" nil))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-pip-frame-size '(480 . 270)
+  "Default `(WIDTH . HEIGHT)' in pixels for `egfx-browser-pip-frame'."
+  :type '(cons (integer :tag "Width px") (integer :tag "Height px"))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-pip-frame-position 'bottom-right
+  "Screen corner used to place the floating `egfx-browser-pip-frame' window."
+  :type '(choice (const :tag "Bottom right" bottom-right)
+                 (const :tag "Top right" top-right)
+                 (const :tag "Bottom left" bottom-left)
+                 (const :tag "Top left" top-left))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-pip-fallback-to-frame t
+  "When non-nil, fall back to `egfx-browser-pip-frame' if native `<video>' PiP
+is unavailable or blocked by browser user-gesture policy."
+  :type 'boolean
+  :group 'egfx-browser)
+
 ;; ---------------------------------------------------------------------------
 ;; Global & buffer-local state
 ;; ---------------------------------------------------------------------------
@@ -178,6 +229,24 @@ by `egfx-browser''s internal bridge."
 
 (defvar-local egfx-browser--hover-url nil
   "Target URL currently hovered by the pointer inside the web page, or nil.")
+
+(defvar-local egfx-browser--favicon-url nil
+  "Most recently discovered favicon URL for this browser buffer, or nil.")
+
+(defvar-local egfx-browser--show-header-line t
+  "Buffer-local effective visibility of the top `header-line' toolbar.")
+
+(defvar-local egfx-browser--pip-saved-mode-line nil
+  "Saved `(SET-P . VALUE)' of `mode-line-format' before entering PiP frame.")
+
+(defvar egfx-browser--pip-frame nil
+  "Active always-on-top floating Emacs mini-frame for PiP, or nil.")
+
+(defvar egfx-browser--pip-buffer nil
+  "Browser buffer currently hosted inside `egfx-browser--pip-frame', or nil.")
+
+(defvar egfx-browser--pip-return-window nil
+  "Main-frame window to restore when docking `egfx-browser--pip-buffer'.")
 
 (defvar-local egfx-browser--find-query nil
   "Current active in-page find query string, or nil.")
@@ -488,26 +557,28 @@ icon on GUI frames while preserving TEXT as fallback."
   "Render the single-row, theme-adaptive `header-line-format' browser toolbar.
 Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
 `compact', or `none') without stacking an extra top `tab-line'."
-  (let* ((pal (egfx-browser--chrome-palette))
-         (tbg  (plist-get pal :toolbar-bg))
-         (pbg  (plist-get pal :pill-bg))
-         (hbg  (plist-get pal :hover-bg))
-         (fg   (plist-get pal :fg))
-         (fgm  (plist-get pal :fg-muted))
-         (fgd  (plist-get pal :fg-dim))
-         (acc  (plist-get pal :accent))
-         (warn (plist-get pal :warn))
-         (ok   (plist-get pal :ok))
-         (err  (plist-get pal :err))
-         (priv (plist-get pal :priv))
-         (style egfx-browser-tab-style)
-         (tab-count (max 1 (length (egfx-browser--ordered-tabs))))
-         (tb-sp (propertize " " 'face `(:background ,tbg :box (:line-width (0 . 4) :color ,tbg))))
-         (tb-gap (propertize "  " 'face `(:background ,tbg :box (:line-width (0 . 4) :color ,tbg))))
-         (pl-sp (propertize " " 'face `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg))))
-         (nav-face `(:background ,tbg :foreground ,fg :box (:line-width (0 . 4) :color ,tbg)))
-         (nav-hover `(:background ,hbg :foreground ,fg :box (:line-width (0 . 4) :color ,hbg)))
-         (nav-dim `(:background ,tbg :foreground ,fgd :box (:line-width (0 . 4) :color ,tbg)))
+  (when egfx-browser--show-header-line
+    (let* ((pal (egfx-browser--chrome-palette))
+           (tbg  (plist-get pal :toolbar-bg))
+           (pbg  (plist-get pal :pill-bg))
+           (hbg  (plist-get pal :hover-bg))
+           (fg   (plist-get pal :fg))
+           (fgm  (plist-get pal :fg-muted))
+           (fgd  (plist-get pal :fg-dim))
+           (acc  (plist-get pal :accent))
+           (warn (plist-get pal :warn))
+           (ok   (plist-get pal :ok))
+           (err  (plist-get pal :err))
+           (priv (plist-get pal :priv))
+           (style egfx-browser-tab-style)
+           (tab-count (max 1 (length (egfx-browser--ordered-tabs))))
+           (tb-sp (propertize " " 'face `(:background ,tbg :box (:line-width (0 . 4) :color ,tbg))))
+           (tb-gap (egfx-browser--px-space 6 tbg 4))
+           (pl-sp (propertize " " 'face `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg))))
+           (pl-pad (egfx-browser--px-space 6 pbg 4))
+           (nav-face `(:background ,tbg :foreground ,fg :box (:line-width (0 . 4) :color ,tbg)))
+           (nav-hover `(:background ,hbg :foreground ,fg :box (:line-width (0 . 4) :color ,hbg)))
+           (nav-dim `(:background ,tbg :foreground ,fgd :box (:line-width (0 . 4) :color ,tbg)))
          ;; Optional far-left sidebar toggle button (`sidebar' style)
          (sb-open (and (eq style 'sidebar) (egfx-browser--sidebar-open-p)))
          (sb-part
@@ -547,31 +618,43 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                   "No forward page in this tab")
                 #'egfx-browser-forward nav-hover nil (not egfx-browser--can-forward)
                 (list 'forward (if egfx-browser--can-forward fg fgd) 28 22)))
-         (rld  (if egfx-browser--loading
-                   (concat
-                    (egfx-browser--hl-button
-                     " × "
-                     `(:background ,tbg :foreground ,warn :weight bold
-                                   :box (:line-width (0 . 4) :color ,tbg))
-                     "Stop loading (S)"
-                     #'egfx-browser-stop
-                     `(:background ,hbg :foreground ,warn :weight bold
-                                   :box (:line-width (0 . 4) :color ,hbg))
-                     nil nil (list 'stop warn 28 22))
-                    (egfx-browser--hl-button
-                     (format "%d%% " (min 99 (max 1 (round (* 100.0 (or egfx-browser--progress 0.0))))))
-                     `(:background ,tbg :foreground ,warn :weight semibold
-                                   :box (:line-width (0 . 4) :color ,tbg))
-                     "Stop loading (S)"
-                     #'egfx-browser-stop
-                     `(:background ,hbg :foreground ,warn :weight semibold
-                                   :box (:line-width (0 . 4) :color ,hbg))))
+         (rld  (cond
+                ((and egfx-browser--loading (eq egfx-browser-show-load-progress 'percent))
+                 (concat
+                  (egfx-browser--hl-button
+                   " × "
+                   `(:background ,tbg :foreground ,warn :weight bold
+                                 :box (:line-width (0 . 4) :color ,tbg))
+                   "Stop loading (S)"
+                   #'egfx-browser-stop
+                   `(:background ,hbg :foreground ,warn :weight bold
+                                 :box (:line-width (0 . 4) :color ,hbg))
+                   nil nil (list 'stop warn 28 22))
+                  (egfx-browser--hl-button
+                   (format "%d%% " (min 99 (max 1 (round (* 100.0 (or egfx-browser--progress 0.0))))))
+                   `(:background ,tbg :foreground ,warn :weight semibold
+                                 :box (:line-width (0 . 4) :color ,tbg))
+                   "Stop loading (S)"
+                   #'egfx-browser-stop
+                   `(:background ,hbg :foreground ,warn :weight semibold
+                                 :box (:line-width (0 . 4) :color ,hbg)))))
+                ((and egfx-browser--loading (eq egfx-browser-show-load-progress 'icon))
+                 (egfx-browser--hl-button
+                  " × "
+                  `(:background ,tbg :foreground ,warn :weight bold
+                                :box (:line-width (0 . 4) :color ,tbg))
+                  "Stop loading (S)"
+                  #'egfx-browser-stop
+                  `(:background ,hbg :foreground ,warn :weight bold
+                                :box (:line-width (0 . 4) :color ,hbg))
+                  nil nil (list 'stop warn 28 22)))
+                (t
                  (egfx-browser--hl-button
                   " ↻ " nav-face
                   "Reload (g / s-r) · Shift-click or C-u g: hard reload"
                   #'egfx-browser-reload nav-hover
                   (lambda () (egfx-browser-reload t))
-                  nil (list 'reload fg 28 22))))
+                  nil (list 'reload fg 28 22)))))
          ;; State & security pills (inside recessed address bar only when active)
          (badge (cond
                  (egfx-browser--suspended
@@ -640,9 +723,18 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                         #'egfx-browser-page-info nav-hover nil nil
                         (list 'lock fgm 18 18))))
                     (t nil)))
+         (active-fav
+          (when (and egfx-browser-show-favicons (display-graphic-p))
+            (let* ((host (egfx-browser--short-host egfx-browser--url))
+                   (fstr (egfx-browser--favicon-str host pal egfx-browser--private " ")))
+              (unless (string-empty-p fstr)
+                (propertize fstr
+                            'face `(:background ,pbg
+                                                :box (:line-width (0 . 4) :color ,pbg)))))))
          (tag-parts
           (delq nil
-                (list (when egfx-browser--private
+                (list active-fav
+                      (when egfx-browser--private
                         (propertize "PRIV"
                                     'face `(:background ,pbg :foreground ,priv :weight bold
                                                         :box (:line-width (0 . 4) :color ,pbg))
@@ -657,7 +749,8 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                                                         :box (:line-width (0 . 4) :color ,pbg))
                                     'help-echo (format "Profile: %s (press A to manage profiles)"
                                                        egfx-browser--profile-name)))
-                      (when egfx-browser--pinned
+                      (when (and egfx-browser--pinned
+                                 (eq egfx-browser-pinned-tab-style 'icon-title))
                         (egfx-browser--hl-button
                          "PIN" `(:background ,pbg :foreground ,warn :weight bold
                                              :box (:line-width (0 . 4) :color ,pbg))
@@ -823,8 +916,8 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                                   (string-trim egfx-browser--title)
                                 (if has-url egfx-browser--url (egfx-browser--short-host egfx-browser--url))))
                    (badge-tail (if badge (concat badge pl-sp) ""))
-                   (lead-pad (if (or gui-p (> budget 16)) (concat pl-sp pl-sp) pl-sp))
-                   (pill-tail (concat badge-tail bm-btn pl-sp))
+                   (lead-pad (if (or gui-p (> budget 16)) pl-pad pl-sp))
+                   (pill-tail (concat badge-tail bm-btn pl-pad))
                    (fixed-cols (if gui-p
                                    (ceiling (+ (egfx-browser--str-pixel-width
                                                 (concat lead-pad tags-str pill-tail) t)
@@ -843,14 +936,15 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                    (url-cap (max 12 (- inner-budget (string-width title-str) 4)))
                    (pill-title (egfx-browser--hl-button
                                 title-str
-                                `(:background ,pbg :foreground ,fg :weight semibold
+                                `(:background ,pbg :foreground ,fg :weight bold
                                               :box (:line-width (0 . 4) :color ,pbg))
                                 "Click or press O / s-l to edit URL"
                                 #'egfx-browser-edit-url
-                                `(:background ,pbg :foreground ,acc :weight semibold
+                                `(:background ,pbg :foreground ,acc :weight bold
                                               :box (:line-width (0 . 4) :color ,pbg))))
                    (pill-url (cond
-                              ((and (stringp egfx-browser--hover-url)
+                              ((and (eq egfx-browser-hover-url-display 'header)
+                                    (stringp egfx-browser--hover-url)
                                     (not (string-empty-p egfx-browser--hover-url)))
                                (concat (propertize " ↗ "
                                                    'face `(:background ,pbg :foreground ,acc
@@ -892,7 +986,7 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                           #'egfx-browser-edit-url
                           `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg)))
                          'display `(space :align-to (,(max 0 (- edge-px after-flex-px)))))
-                      pl-sp)))
+                      pl-pad)))
               (concat pill-head pill-flex pill-tail)))))
     (if (eq style 'compact)
         (let* ((strip (egfx-browser--header-compact-strip
@@ -904,7 +998,7 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                         "")))
           (concat left-str strip trail right-block))
       (let ((addr-budget (max 10 (- win-cols left-visual-cols right-visual-cols (if gui-p 1 0)))))
-        (concat left-str (funcall make-addr-pill addr-budget t) (if gui-p tb-sp "") right-block)))))
+        (concat left-str (funcall make-addr-pill addr-budget t) (if gui-p tb-sp "") right-block))))))
 
 (defun egfx-browser--refresh-chrome ()
   "Force single-row `header-line' redraw for the current browser buffer."
@@ -1218,7 +1312,22 @@ Avoids entering recursive minibuffer prompts synchronously inside the
    ((string-prefix-p "egfx:hover:" msg)
     (let ((u (substring msg 11)))
       (setq egfx-browser--hover-url (unless (string-empty-p u) u))
-      (egfx-browser--refresh-chrome)))
+      (pcase egfx-browser-hover-url-display
+        ('header
+         (egfx-browser--refresh-chrome))
+        ('echo
+         (let ((message-log-max nil))
+           (if egfx-browser--hover-url
+               (message "%s" egfx-browser--hover-url)
+             (message nil)))))))
+   ((string-prefix-p "egfx:favicon:" msg)
+    (let ((u (substring msg 13)))
+      (when (and (stringp u) (not (string-empty-p u)))
+        (setq egfx-browser--favicon-url u)
+        (egfx-browser--favicon-request
+         (egfx-browser--short-host egfx-browser--url) u egfx-browser--private))))
+   ((string-prefix-p "egfx:pip:" msg)
+    (egfx-browser--handle-pip-message (substring msg 9)))
    ((string-prefix-p "egfx:open-bg:" msg)
     (let ((u (substring msg 13)))
       (when (not (string-empty-p u))
@@ -1301,7 +1410,14 @@ Avoids entering recursive minibuffer prompts synchronously inside the
                       (not egfx-browser--error-page-active)
                       (or was-loading url-changed))
              (egfx-browser--enhance-sync-buffer (current-buffer) t)
-             (egfx-browser--import-maybe-hydrate-origin (current-buffer) egfx-browser--url))
+             (egfx-browser--import-maybe-hydrate-origin (current-buffer) egfx-browser--url)
+             (egfx-browser-eval-js
+              (format "window.__egfxBridge&&window.__egfxBridge.setHoverBubble(%s);"
+                      (if (eq egfx-browser-hover-url-display 'overlay) "true" "false")))
+             (egfx-browser--favicon-request
+              (egfx-browser--short-host egfx-browser--url)
+              egfx-browser--favicon-url
+              egfx-browser--private))
            (when (and (not loading) egfx-browser--pending-scroll egfx-browser--canvas)
              (let ((sx (car egfx-browser--pending-scroll))
                    (sy (cdr egfx-browser--pending-scroll)))
@@ -1521,6 +1637,7 @@ Avoids entering recursive minibuffer prompts synchronously inside the
     (define-key map (kbd "d") #'egfx-browser-dark-mode-toggle)
     (define-key map (kbd "a") #'egfx-browser-font-toggle)
     (define-key map (kbd "R") #'egfx-browser-reader-mode)
+    (define-key map (kbd "W") #'egfx-browser-toggle-pip)
     (define-key map (kbd "m") #'egfx-browser-toggle-mute)
     (define-key map (kbd "e") #'egfx-browser-edit-field)
     (define-key map (kbd "C-c C-e") #'egfx-browser-edit-field)
@@ -1595,7 +1712,9 @@ Avoids entering recursive minibuffer prompts synchronously inside the
           (clrhash egfx-browser--source-callbacks))
         (setq egfx-browser--hints-state nil
               egfx-browser--reader-active nil)
-        (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
+        (when (eq (current-buffer) egfx-browser--pip-buffer)
+    (egfx-browser-pip-close))
+  (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
           (ignore-errors (egfx-close egfx-browser--canvas)))
         (setq egfx-browser--canvas nil
               egfx-browser--web-focused nil
@@ -1757,6 +1876,8 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
         egfx-browser--input-active nil
         egfx-browser--selection-active nil
         egfx-browser--passthrough nil)
+  (when (eq (current-buffer) egfx-browser--pip-buffer)
+    (egfx-browser-pip-close))
   (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
     (ignore-errors (egfx-close egfx-browser--canvas)))
   (setq egfx-browser--canvas nil
@@ -1781,7 +1902,10 @@ return seamlessly, or press `C-z' for explicit raw-key passthrough."
   (setq-local buffer-read-only t)
   (setq-local cursor-type nil)
   (setq-local truncate-lines t)
-  (setq-local header-line-format '(:eval (egfx-browser--header-line)))
+  (setq-local egfx-browser--show-header-line (and egfx-browser-show-header-line t))
+  (setq-local header-line-format
+              (when egfx-browser--show-header-line
+                '(:eval (egfx-browser--header-line))))
   (setq-local bookmark-make-record-function #'egfx-browser--bookmark-make-record)
   (setq-local egfx-browser--find-case-sensitive egfx-browser-find-case-sensitive)
   (setq-local egfx-browser--last-active (float-time))
@@ -1814,7 +1938,9 @@ loaded native module."
   (let ((buf (or buffer (and (derived-mode-p 'egfx-browser-mode) (current-buffer)))))
     (or (when (and buf (buffer-live-p buf))
           (with-current-buffer buf
-            (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
+            (when (eq (current-buffer) egfx-browser--pip-buffer)
+    (egfx-browser-pip-close))
+  (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
               (let ((raw (ignore-errors (egfx-browser--call egfx-browser--canvas 'capabilities))))
                 (and (stringp raw) (egfx-browser--parse-capabilities raw))))))
         (egfx-browser--native-capabilities-list))))
@@ -2454,6 +2580,232 @@ Defaults to `egfx-browser-scroll-step'."
   (egfx-browser-focus-emacs)
   t)
 
+(defun egfx-browser-toggle-header-line (&optional arg)
+  "Toggle visibility of the top `header-line' address/tab bar in this buffer.
+With positive prefix ARG, show the header bar; with zero or negative ARG,
+hide it; with nil ARG, toggle.  Synchronizes native WebView geometry so the
+reclaimed height is immediately used by the page."
+  (interactive "P")
+  (egfx-browser--ensure-buffer)
+  (let ((show (cond
+               ((null arg) (not egfx-browser--show-header-line))
+               ((> (prefix-numeric-value arg) 0) t)
+               (t nil))))
+    (setq egfx-browser--show-header-line show
+          header-line-format (when show '(:eval (egfx-browser--header-line))))
+    (force-window-update (current-buffer))
+    (when (fboundp 'egfx-refresh)
+      (egfx-refresh (current-buffer)))
+    (when (called-interactively-p 'any)
+      (message "Browser header bar %s" (if show "shown" "hidden")))
+    show))
+
+(defun egfx-browser--pip-frame-coords (parent w h)
+  "Compute `(LEFT . TOP)' pixel coordinates for a W x H floating PiP frame."
+  (let* ((wa (or (and (fboundp 'frame-monitor-workarea)
+                      (frame-live-p parent)
+                      (frame-monitor-workarea parent))
+                 (list 0 0
+                       (if (display-graphic-p) (display-pixel-width) 1280)
+                       (if (display-graphic-p) (display-pixel-height) 800))))
+         (mx (nth 0 wa))
+         (my (nth 1 wa))
+         (mw (nth 2 wa))
+         (mh (nth 3 wa))
+         (pad 24)
+         (left (if (memq egfx-browser-pip-frame-position '(top-left bottom-left))
+                   (+ mx pad)
+                 (max mx (- (+ mx mw) w pad))))
+         (top (if (memq egfx-browser-pip-frame-position '(top-left top-right))
+                  (+ my pad)
+                (max my (- (+ my mh) h pad)))))
+    (cons left top)))
+
+(defun egfx-browser--pip-mode-line ()
+  "Render a compact interactive mode-line for the floating PiP mini-frame."
+  (let* ((muted egfx-browser--muted)
+         (dock-map (let ((m (make-sparse-keymap)))
+                     (define-key m [mode-line mouse-1] #'egfx-browser-pip-close)
+                     m))
+         (mute-map (let ((m (make-sparse-keymap)))
+                     (define-key m [mode-line mouse-1] #'egfx-browser-toggle-mute)
+                     m))
+         (title (truncate-string-to-width
+                 (or (and (stringp egfx-browser--title)
+                          (not (string-empty-p egfx-browser--title))
+                          egfx-browser--title)
+                     (egfx-browser--short-host egfx-browser--url)
+                     "PiP")
+                 26 nil nil "…")))
+    (concat
+     " PiP · " (egfx-browser--hl-escape title) "  "
+     (propertize "[Dock]" 'face 'bold 'mouse-face 'mode-line-highlight
+                 'help-echo "Dock back into main Emacs frame (W)"
+                 'local-map dock-map)
+     " "
+     (propertize (if muted "[Unmute]" "[Mute]") 'mouse-face 'mode-line-highlight
+                 'help-echo "Toggle audio mute (m)"
+                 'local-map mute-map))))
+
+(defun egfx-browser-pip-close ()
+  "Close the floating `egfx-browser-pip-frame' and dock its tab back."
+  (interactive)
+  (let ((frame egfx-browser--pip-frame)
+        (buf egfx-browser--pip-buffer)
+        (ret-win egfx-browser--pip-return-window))
+    (setq egfx-browser--pip-frame nil
+          egfx-browser--pip-buffer nil
+          egfx-browser--pip-return-window nil)
+    (when (and (framep frame) (frame-live-p frame))
+      (ignore-errors (delete-frame frame t)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (setq header-line-format
+              (when egfx-browser--show-header-line
+                '(:eval (egfx-browser--header-line))))
+        (when (consp egfx-browser--pip-saved-mode-line)
+          (if (car egfx-browser--pip-saved-mode-line)
+              (setq-local mode-line-format (cdr egfx-browser--pip-saved-mode-line))
+            (kill-local-variable 'mode-line-format))
+          (setq egfx-browser--pip-saved-mode-line nil)))
+      (when (and (window-live-p ret-win)
+                 (frame-live-p (window-frame ret-win)))
+        (set-window-buffer ret-win buf))
+      (when (fboundp 'egfx-refresh)
+        (egfx-refresh buf)
+        (run-at-time 0.05 nil
+                     (lambda ()
+                       (when (buffer-live-p buf)
+                         (egfx-refresh buf))))))
+    (when (called-interactively-p 'any)
+      (message "Closed PiP floating window"))
+    t))
+
+(defun egfx-browser-pip-frame (&optional buffer)
+  "Toggle an always-on-top floating mini-frame hosting browser BUFFER.
+Works identically across macOS, Windows, and Linux WebKitGTK, preserving
+player overlays, subtitles, and danmaku while you keep editing in Emacs.
+Call again (or run `egfx-browser-pip-close') to dock the tab back."
+  (interactive)
+  (let ((buf (or buffer (current-buffer))))
+    (with-current-buffer buf
+      (egfx-browser--ensure-buffer))
+    (if (and (framep egfx-browser--pip-frame)
+             (frame-live-p egfx-browser--pip-frame)
+             (eq egfx-browser--pip-buffer buf))
+        (progn
+          (egfx-browser-pip-close)
+          nil)
+      (when (and (framep egfx-browser--pip-frame)
+                 (frame-live-p egfx-browser--pip-frame))
+        (egfx-browser-pip-close))
+      (unless (display-graphic-p)
+        (user-error "Floating PiP frame requires a graphical Emacs display"))
+      (let* ((parent (selected-frame))
+             (ret-win (or (get-buffer-window buf parent) (selected-window)))
+             (w (max 240 (or (car-safe egfx-browser-pip-frame-size) 480)))
+             (h (max 150 (or (cdr-safe egfx-browser-pip-frame-size) 270)))
+             (coords (egfx-browser--pip-frame-coords parent w h))
+             (frame-resize-pixelwise t)
+             (f (let ((default-frame-alist nil)
+                      (window-system-default-frame-alist nil))
+                  (make-frame
+                   `((name . "egfx-browser PiP")
+                     (left . ,(car coords))
+                     (top . ,(cdr coords))
+                     (width . (text-pixels . ,w))
+                     (height . (text-pixels . ,h))
+                     (minibuffer . nil)
+                     (undecorated . t)
+                     (z-group . above)
+                     (unsplittable . t)
+                     (desktop-dont-save . t)
+                     (menu-bar-lines . 0)
+                     (tool-bar-lines . 0)
+                     (tab-bar-lines . 0)
+                     (vertical-scroll-bars . nil)
+                     (horizontal-scroll-bars . nil)
+                     (left-fringe . 0)
+                     (right-fringe . 0)
+                     (internal-border-width . 1)
+                     (background-color . "#111318"))))))
+        (with-current-buffer buf
+          (when egfx-browser--web-focused
+            (ignore-errors (egfx-browser-focus-emacs)))
+          (setq egfx-browser--pip-saved-mode-line
+                (cons (local-variable-p 'mode-line-format) mode-line-format))
+          (setq-local header-line-format nil)
+          (setq-local mode-line-format '(:eval (egfx-browser--pip-mode-line))))
+        ;; Free the main window for editing before displaying BUF in the PiP frame
+        (when (and (window-live-p ret-win)
+                   (eq (window-buffer ret-win) buf))
+          (let ((alt (other-buffer buf t)))
+            (when (or (null alt) (eq alt buf))
+              (setq alt (get-buffer-create "*scratch*")))
+            (set-window-buffer ret-win alt)))
+        (set-window-buffer (frame-root-window f) buf)
+        (setq egfx-browser--pip-frame f
+              egfx-browser--pip-buffer buf
+              egfx-browser--pip-return-window ret-win)
+        (when (frame-live-p parent)
+          (select-frame parent))
+        (when (fboundp 'egfx-refresh)
+          (egfx-refresh buf)
+          (run-at-time 0.08 nil
+                       (lambda ()
+                         (when (and (buffer-live-p buf) (frame-live-p f))
+                           (egfx-refresh buf)))))
+        (when (called-interactively-p 'any)
+          (message "Opened floating PiP window (%dx%d) — press W again to dock" w h))
+        f))))
+
+(defun egfx-browser--handle-pip-message (payload)
+  "Handle `egfx:pip:<JSON>' bridge message PAYLOAD in the current buffer."
+  (let* ((res (and (stringp payload) (not (string-empty-p payload))
+                   (ignore-errors
+                     (json-parse-string payload :object-type 'plist))))
+         (ok (and (listp res) (eq (plist-get res :ok) t)))
+         (action (and (listp res) (plist-get res :action)))
+         (mode (and (listp res) (plist-get res :mode)))
+         (reason (and (listp res) (plist-get res :reason))))
+    (cond
+     (ok
+      (message "Picture-in-Picture %s (%s)"
+               (if (equal action "exit") "exited" "active")
+               (or mode "native")))
+     ((and egfx-browser-pip-fallback-to-frame
+           (display-graphic-p)
+           (not noninteractive))
+      (egfx-browser-pip-frame (current-buffer))
+      (message "Native <video> PiP unavailable (%s) — opened floating Emacs PiP frame"
+               (or reason "unsupported")))
+     (t
+      (message "Picture-in-Picture unavailable: %s (use C-u W for floating Emacs PiP frame)"
+               (or reason "no playable <video> found"))))))
+
+(defun egfx-browser-toggle-pip (&optional frame-pip)
+  "Toggle Picture-in-Picture for the active video or browser tab.
+Without prefix arg, triggers native `<video>' Picture-in-Picture via W3C
+`requestPictureInPicture' or WebKit `webkitSetPresentationMode' (falling back
+to `egfx-browser-pip-frame' when `egfx-browser-pip-fallback-to-frame' is
+non-nil).  With prefix arg FRAME-PIP (`C-u W'), directly toggles the
+cross-platform floating Emacs PiP mini-frame (or docks it if already open)."
+  (interactive "P")
+  (egfx-browser--ensure-buffer)
+  (cond
+   ((or frame-pip
+        (and (framep egfx-browser--pip-frame)
+             (frame-live-p egfx-browser--pip-frame)
+             (eq egfx-browser--pip-buffer (current-buffer))))
+    (egfx-browser-pip-frame (current-buffer)))
+   (t
+    (egfx-browser-eval-js
+     "window.__egfxBridge&&window.__egfxBridge.togglePiP?window.__egfxBridge.togglePiP():'no-bridge';"
+     (lambda (ok val)
+       (when (and (not ok) egfx-browser-pip-fallback-to-frame
+                  (display-graphic-p) (not noninteractive))
+         (message "Native PiP eval failed (%s)" val)))))))
+
 (defun egfx-browser-toggle-mute ()
   "Toggle audio mute for the current `egfx-browser' buffer."
   (interactive)
@@ -2648,6 +3000,11 @@ BUFFER defaults to the current buffer."
               :muted (and egfx-browser--muted t)
               :dark-mode (egfx-browser--dark-mode-effective buf)
               :reader-mode (and egfx-browser--reader-active t)
+              :header-line (and egfx-browser--show-header-line t)
+              :pip-frame (and (framep egfx-browser--pip-frame)
+                              (frame-live-p egfx-browser--pip-frame)
+                              (eq egfx-browser--pip-buffer buf)
+                              t)
               :console-count (length egfx-browser--console-logs)
               :last-error (and egfx-browser--last-error
                                (copy-sequence egfx-browser--last-error))

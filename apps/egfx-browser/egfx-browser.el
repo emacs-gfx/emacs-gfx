@@ -140,6 +140,30 @@
 ;; Variable: egfx-browser-tab-max-width
 ;; Maximum display column width for inactive tab pills in `compact' style.
 ;;
+;; Variable: egfx-browser-show-header-line
+;; When non-nil, display the top `header-line' address and tab bar by default.
+;;
+;; Variable: egfx-browser-show-favicons
+;; When non-nil, display 16x16 website favicons in tabs and address pills.
+;;
+;; Variable: egfx-browser-show-load-progress
+;; Toolbar loading progress mode (`icon', `percent', or nil).
+;;
+;; Variable: egfx-browser-hover-url-display
+;; Where to display hovered link URLs (`overlay', `echo', `header', or nil).
+;;
+;; Variable: egfx-browser-pinned-tab-style
+;; Compact pinned tab presentation (`icon-only' or `icon-title').
+;;
+;; Variable: egfx-browser-pip-frame-size
+;; Default `(WIDTH . HEIGHT)' pixel dimensions for `egfx-browser-pip-frame'.
+;;
+;; Variable: egfx-browser-pip-frame-position
+;; Screen corner (`bottom-right', `top-right', `bottom-left', `top-left') for PiP frame.
+;;
+;; Variable: egfx-browser-pip-fallback-to-frame
+;; When non-nil, fall back to `egfx-browser-pip-frame' when native `<video>' PiP fails.
+;;
 ;; Variable: egfx-browser-popover-auto-search
 ;; When non-nil, opening the floating tab popover starts live fuzzy search.
 ;;
@@ -942,6 +966,22 @@
 ;; Function: egfx-browser-close-all (&optional include-pinned)
 ;; Close all live `egfx-browser' buffers (preserving pinned unless forced).
 ;;;###autoload (autoload 'egfx-browser-close-all "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-toggle-header-line (&optional arg)
+;; Toggle visibility of the top `header-line' address/tab bar in this buffer.
+;;;###autoload (autoload 'egfx-browser-toggle-header-line "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-toggle-pip (&optional frame-pip)
+;; Toggle native `<video>' Picture-in-Picture or floating Emacs PiP mini-frame.
+;;;###autoload (autoload 'egfx-browser-toggle-pip "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-pip-frame (&optional buffer)
+;; Toggle an always-on-top floating Emacs mini-frame hosting browser BUFFER.
+;;;###autoload (autoload 'egfx-browser-pip-frame "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-pip-close ()
+;; Close the floating `egfx-browser-pip-frame' and dock its tab back.
+;;;###autoload (autoload 'egfx-browser-pip-close "egfx-browser" nil t)
 
 ;;; Code:
 
@@ -974,6 +1014,7 @@
 (require 'egfx-browser-omnibar)
 (require 'egfx-browser-library)
 (require 'egfx-browser-popup)
+(require 'egfx-browser-favicon)
 (require 'egfx-browser-tabs)
 (require 'egfx-browser-hints)
 (require 'egfx-browser-enhance)
