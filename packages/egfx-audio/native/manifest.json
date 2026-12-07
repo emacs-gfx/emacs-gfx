@@ -44,7 +44,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-audio/releases/download/native-v1/egfx-audio-native-v1-windows-x86_64.dll"
           ],
-          "sha256": "a74dfa04f635ffc410edfd872e77da8dd502dde56479734c8a28f9b4fb39d4ff",
+          "sha256": "a6fcf00ea401914ec2edb6282988737dc0e8f5441675338a6d9acd01e17e0773",
           "size": 123731
         }
       }

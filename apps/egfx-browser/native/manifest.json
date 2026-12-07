@@ -44,7 +44,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-windows-x86_64.dll"
           ],
-          "sha256": "7d27c19046dcfa1c6e596a46eb05892ed7f2c964b668bc74139211e62345a9b7",
+          "sha256": "964dd9a72ba3f02e77f30df30df399543bfed317082a35ce36b31ee8d60b2b29",
           "size": 216359
         }
       }

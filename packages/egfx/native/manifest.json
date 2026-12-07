@@ -44,7 +44,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-windows-x86_64.dll"
           ],
-          "sha256": "b1ff9f6c362b8dec9f9cb90ff7a2645aeb2656a553a8a0fccd3a6ca9fe2414fa",
+          "sha256": "99d23d4cd09ba5e14f1f1ce3a2ef4b40f752d1c8eced62963633586f70b0917c",
           "size": 226109
         }
       }

@@ -24,6 +24,15 @@ Trigger: when implementing or debugging C/Rust native providers or games in `~/s
 - **Linux GTK3 host & cross-platform native builds** (trigger: when maintaining `egfx` Linux GTK hosts or cross-platform native Makefiles in `emacs-gfx`): Linux GTK3 toplevel discovery (`lx_score_gtk_win`) must heavily penalize transient `GtkDialog` and non-`EmacsFixed` toplevels so they never beat real Emacs frames; Linux C11 modules using `clock_gettime` must define `_POSIX_C_SOURCE 200809L` before `<emacs-module.h>` / `<time.h>` (and link `-lrt`); Windows COM modules referencing `IID_IUnknown` must link `-luuid`; Windows Rust staticlibs linked with MinGW `gcc` (`egfx-wgpu`, `egfx-bevy`) must build with `--target x86_64-pc-windows-gnu`.
 - **60 Hz game loop allocation & focus handoff**: Never allocate per-frame sprite cons lists or new float vectors inside 60 Hz Elisp game loops (causes multi-hundred-MB RSS growth and multi-second GC stalls under large `gc-cons-threshold`); precompute flat UV tables and reuse one pre-allocated float buffer passed with `sprite-count` to `egfx-wgpu-sprite-frame`, and prefer non-blocking `Mailbox`/`Immediate` swapchain presentation. `egfx-grab-focus` must ignore `no-accept-focus` child-frames (docks/tooltips), retry once after ~30 ms when a modal child-frame just closed on macOS, and use text indentation (`indent-rigidly`) rather than `internal-border-width` on child-frames with `child-frame-border-width > 0`.
 
+## Prebuilt Native Module Releases
+
+Trigger: when maintaining `.github/workflows/native-modules.yml`, updating `*/native/manifest.json`, or debugging prebuilt native module SHA-256 / outdated Linux `.so` issues.
+
+- **Workflow path exclusions**: keep `*/native/manifest.json` excluded (`!packages/*/native/manifest.json`, `!apps/*/native/manifest.json`, `!games/*/native/manifest.json`) in `.github/workflows/native-modules.yml` triggers so committing updated manifests never re-triggers builds and clobbers GitHub Releases.
+- **Deterministic Windows PE hashes**: keep `-Wl,--no-insert-timestamp` in Windows `PORTABLE_LDFLAGS` (`mk/native-common.mk` and all 7 standalone `native/Makefile` fallbacks) for deterministic PE DLL hashes.
+- **Post-CI manifest sync**: after any CI native release run, run `python3 scripts/native-release.py sync-releases --write-packages` and verify with `python3 scripts/native-release.py sync-releases --check` (0 drift) before final push.
+- **Legacy `etaf.top` archive boundary**: never overwrite or delete legacy `https://etaf.top/native/egfx/3` binaries (immutable ETAF archive still referenced by `etaf-mono` packages); `emacs-gfx` prebuilt distribution exclusively uses GitHub Releases (`emacs-gfx/*/releases/download/native-v*`).
+
 ## Website, Brand Assets, Projections, and Org Pages
 
 Trigger: when editing `design/`, `site/`, `workspace.json`, or organization homepages for `emacs-gfx`.
