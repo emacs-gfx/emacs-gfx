@@ -735,11 +735,13 @@ WIN-COLS, LEFT-COLS, and RIGHT-COLS determine responsive tab compression."
                    nil nil (list 'plus fgm 24 20)))
          (char-w (if gui-p (max 1 (frame-char-width)) 1))
          (new-btn-cols (ceiling (egfx-browser--str-pixel-width new-btn t) (float char-w)))
-         (avail (max 14 (- win-cols left-cols right-cols new-btn-cols 2))))
+         (avail (max (if gui-p 14 6)
+                     (- win-cols left-cols right-cols new-btn-cols (if gui-p 2 1)))))
     (if (<= n 1)
-        (concat (funcall active-pill-fn (max 10 (- avail 1)) nil) tight-sp new-btn)
+        (concat (funcall active-pill-fn (max (if gui-p 10 6) (- avail (if gui-p 1 0))) nil)
+                tight-sp new-btn)
       (let* ((icon-pin-p (eq egfx-browser-pinned-tab-style 'icon-only))
-             (active-budget (min 50 (max 10 (/ (* avail 42) 100))))
+             (active-budget (min 50 (max (if gui-p 10 6) (/ (* avail 42) 100))))
              (inactive-avail (max 0 (- avail active-budget 2)))
              (pin-cost (if icon-pin-p 4 12))
              (reg-cost 12)
@@ -776,16 +778,23 @@ WIN-COLS, LEFT-COLS, and RIGHT-COLS determine responsive tab compression."
                         (setq left -1 right n))))
                   (cl-remove-if-not (lambda (b) (memq b keep)) tabs))))
              (hidden-count (- n (length visible)))
+             (overflow-label (when (> hidden-count 0)
+                               (if (and (not gui-p) (< avail 16))
+                                   (format "+%d▾" hidden-count)
+                                 (format " +%d ▾ " hidden-count))))
+             (overflow-cols (if overflow-label
+                                (+ (string-width overflow-label) 1)
+                              0))
              (vis-inact (delq cur (copy-sequence visible)))
              (vis-pins (cl-count-if (lambda (b) (buffer-local-value 'egfx-browser--pinned b)) vis-inact))
              (vis-regs (max 0 (- (length vis-inact) vis-pins)))
              (eff-active-budget
               (if (and (> hidden-count 0) (= (length vis-inact) 0))
-                  (max 8 (- avail 8))
+                  (max (if gui-p 8 5) (- avail overflow-cols))
                 active-budget))
              (reg-avail (max 8 (- inactive-avail
                                   (* vis-pins pin-cost)
-                                  (if (> hidden-count 0) 8 0))))
+                                  overflow-cols)))
              (per-inact (if (> vis-regs 0)
                             (max 6 (min egfx-browser-tab-max-width
                                         (- (/ reg-avail vis-regs) 3)))
@@ -806,7 +815,7 @@ WIN-COLS, LEFT-COLS, and RIGHT-COLS determine responsive tab compression."
         (when (> hidden-count 0)
           (setq out (concat out tight-sp
                             (egfx-browser--hl-button
-                             (format " +%d ▾ " hidden-count)
+                             overflow-label
                              `(:background ,(plist-get pal :strip-bg) :foreground ,fgm :weight semibold
                                            :box (:line-width (0 . 4) :color ,(plist-get pal :strip-bg)))
                              (format "%d more tab(s) — click to open tab popover" hidden-count)

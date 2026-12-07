@@ -916,8 +916,11 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                                   (string-trim egfx-browser--title)
                                 (if has-url egfx-browser--url (egfx-browser--short-host egfx-browser--url))))
                    (badge-tail (if badge (concat badge pl-sp) ""))
-                   (lead-pad (if (or gui-p (> budget 16)) pl-pad pl-sp))
-                   (pill-tail (concat badge-tail bm-btn pl-pad))
+                   (tight-tty (and (not gui-p) (<= budget 12)))
+                   (lead-pad (if tight-tty "" (if (or gui-p (> budget 16)) pl-pad pl-sp)))
+                   (pill-tail (if tight-tty
+                                  (concat badge-tail bm-btn)
+                                (concat badge-tail bm-btn pl-pad)))
                    (fixed-cols (if gui-p
                                    (ceiling (+ (egfx-browser--str-pixel-width
                                                 (concat lead-pad tags-str pill-tail) t)
@@ -925,9 +928,9 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                                             (float char-w))
                                  (+ (string-width lead-pad)
                                     (string-width (string-replace "%%" "%" tags-str))
-                                    1
+                                    (if tight-tty 0 1)
                                     (string-width (string-replace "%%" "%" pill-tail)))))
-                   (inner-budget (max 3 (- budget fixed-cols)))
+                   (inner-budget (max (if tight-tty 1 3) (- budget fixed-cols)))
                    (show-url-tail (and has-title has-url (>= inner-budget 36)))
                    (title-cap (if show-url-tail
                                   (min 38 (max 12 (/ (* inner-budget 42) 100)))
@@ -986,7 +989,7 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                           #'egfx-browser-edit-url
                           `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg)))
                          'display `(space :align-to (,(max 0 (- edge-px after-flex-px)))))
-                      pl-pad)))
+                      (if tight-tty "" pl-pad))))
               (concat pill-head pill-flex pill-tail)))))
     (if (eq style 'compact)
         (let* ((strip (egfx-browser--header-compact-strip
@@ -2736,13 +2739,16 @@ Call again (or run `egfx-browser-pip-close') to dock the tab back."
                 (cons (local-variable-p 'mode-line-format) mode-line-format))
           (setq-local header-line-format nil)
           (setq-local mode-line-format '(:eval (egfx-browser--pip-mode-line))))
-        ;; Free the main window for editing before displaying BUF in the PiP frame
-        (when (and (window-live-p ret-win)
-                   (eq (window-buffer ret-win) buf))
-          (let ((alt (other-buffer buf t)))
-            (when (or (null alt) (eq alt buf))
-              (setq alt (get-buffer-create "*scratch*")))
-            (set-window-buffer ret-win alt)))
+        ;; Vacate BUF from EVERY non-PiP window so the native WebView
+        ;; unambiguously re-parents into the floating PiP frame even when
+        ;; split windows were displaying BUF.
+        (let ((alt (other-buffer buf t)))
+          (when (or (null alt) (eq alt buf))
+            (setq alt (get-buffer-create "*scratch*")))
+          (dolist (w (get-buffer-window-list buf nil t))
+            (when (and (window-live-p w)
+                       (not (eq (window-frame w) f)))
+              (set-window-buffer w alt))))
         (set-window-buffer (frame-root-window f) buf)
         (setq egfx-browser--pip-frame f
               egfx-browser--pip-buffer buf
