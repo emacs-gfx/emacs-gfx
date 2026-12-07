@@ -26,6 +26,8 @@
 (defvar egfx-browser--title)
 (defvar egfx-browser--private)
 (defvar egfx-browser--profile-dir)
+(defvar egfx-browser--find-query)
+(defvar egfx-browser--find-case-sensitive)
 
 (declare-function egfx-browser--ensure-buffer "egfx-browser-app" ())
 (declare-function egfx-browser--all-buffers "egfx-browser-app" ())
@@ -1211,7 +1213,7 @@ var cands=document.querySelectorAll('article,main,[role=\"main\"],section,div');
 var best=null,bestScore=-999;
 for(var i=0;i<cands.length;i++){
   var c=cands[i];
-  if(c.id==='__egfx_reader_root'||c.id==='__egfx_hints_layer')continue;
+  if(c.id==='__egfx_reader_root'||c.id==='__egfx_hints_layer'||(c.closest&&c.closest('#__egfx_reader_root')))continue;
   var tl=textLen(c);
   if(tl<80)continue;
   var s=scoreNode(c);
@@ -1234,18 +1236,18 @@ var walker=clone.querySelectorAll('h1,h2,h3,h4,p,li,blockquote,pre');
 for(var i=0;i<walker.length;i++){
   var n=walker[i];
   if(n.parentElement&&n.parentElement.closest&&n.parentElement.closest('blockquote,li,pre'))continue;
-  var t=(n.innerText||'').trim();
+  var t=(n.innerText||n.textContent||'').trim();
   if(!t)continue;
   var links=[];
   var la=n.querySelectorAll('a[href]');
   for(var j=0;j<la.length;j++){
-    var lt=(la[j].innerText||'').trim();
+    var lt=(la[j].innerText||la[j].textContent||'').trim();
     if(lt&&la[j].href)links.push({text:lt,href:la[j].href});
   }
   blocks.push({tag:n.tagName.toLowerCase(),text:t,links:links});
 }
 if(!blocks.length){
-  var rawTxt=(clone.innerText||'').trim();
+  var rawTxt=(clone.innerText||clone.textContent||'').trim();
   if(rawTxt)blocks.push({tag:'p',text:rawTxt,links:[]});
 }
 if(renderOverlay){
@@ -1428,6 +1430,12 @@ IN-EMACS (`C-u R'), extracts the article into a native Emacs buffer."
                (setq egfx-browser--reader-active (eq (plist-get res :active) t))
                (unless egfx-browser--reader-active
                  (egfx-browser--enhance-sync-buffer buf t t))
+               (when (and egfx-browser--canvas
+                          (stringp egfx-browser--find-query)
+                          (not (string-empty-p egfx-browser--find-query)))
+                 (egfx-browser--call egfx-browser--canvas 'find
+                                     egfx-browser--find-query nil
+                                     (and egfx-browser--find-case-sensitive t)))
                (egfx-browser--refresh-chrome)
                (message "Reader Mode %s"
                         (if egfx-browser--reader-active "enabled" "disabled")))))))))))

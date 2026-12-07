@@ -202,6 +202,15 @@ available."
       (let* ((init-args (egfx-browser--encode-init-args
                          profile-dir download-dir file-chooser-style
                          ephemeral user-agent proxy color-scheme))
+             (safe-on-event
+              (when (functionp on-event)
+                (lambda (ev)
+                  (condition-case err
+                      (funcall on-event ev)
+                    (error
+                     (message "egfx-browser: event error (%S): %s"
+                              (and (listp ev) (plist-get ev :type))
+                              (error-message-string err)))))))
              (cv (egfx-canvas
                   :in window
                   :backend backend
@@ -209,7 +218,7 @@ available."
                   :native-renderer 'egfx-webview
                   :native-args init-args
                   :multi-window 'active-only
-                  :on-native-event on-event)))
+                  :on-native-event safe-on-event)))
         (if (and cv (egfx-live-p cv)
                  (eq (plist-get (egfx-canvas-info cv) :backend) backend))
             cv

@@ -1695,5 +1695,57 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
                 (when (buffer-live-p b2) (kill-buffer b2))
                 (when (buffer-live-p b3) (kill-buffer b3))))))))))
 
+(ert-deftest egfx-browser-test-clip-resilience-and-reader-find-rescope ()
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      (let ((buf (egfx-browser-open "https://clip.example/article")))
+        (funcall emit buf '(:type title-changed :title "Clip Article"))
+        (with-current-buffer buf
+          ;; 1. JSON null fields never crash `egfx-browser-clip-markdown'
+          (let ((req-id (egfx-browser-clip-markdown t)))
+            (should (integerp req-id))
+            (funcall emit buf
+                     (list :type 'js-result :id req-id :ok t
+                           :value "{\"title\":null,\"url\":null,\"byline\":null,\"selection\":null,\"blocks\":[{\"tag\":null,\"text\":null},{\"tag\":\"p\",\"text\":\"Survives null fields\"}]}"))
+            (should (string-match-p "Clip Article" (car kill-ring)))
+            (should (string-match-p "Survives null fields" (car kill-ring)))
+            (should (get-buffer "*Browser Clip: Clip Article.md*")))
+          ;; 2. Failing `markdown-mode' hook falls back cleanly without swallowing clip
+          (cl-letf (((symbol-function 'markdown-mode)
+                     (lambda () (error "Simulated markdown-mode hook failure"))))
+            (let ((req-id (egfx-browser-clip-markdown t)))
+              (should (integerp req-id))
+              (funcall emit buf
+                       (list :type 'js-result :id req-id :ok t
+                             :value "{\"title\":\"Hook Test\",\"url\":\"https://clip.example/article\",\"byline\":\"\",\"selection\":\"\",\"blocks\":[{\"tag\":\"p\",\"text\":\"Still opens buffer\"}]}"))
+              (let ((cbuf (get-buffer "*Browser Clip: Hook Test.md*")))
+                (should (buffer-live-p cbuf))
+                (with-current-buffer cbuf
+                  (should (derived-mode-p 'text-mode))
+                  (should (string-match-p "Still opens buffer" (buffer-string)))))))
+          ;; 3. Failed native `eval-js' dispatch invokes callback immediately instead of hanging
+          (let ((cb-args nil))
+            (cl-letf (((symbol-function 'egfx-native-call)
+                       (lambda (&rest _args) nil)))
+              (should-not (egfx-browser-eval-js "1+1" (lambda (ok val) (setq cb-args (list ok val))))))
+            (should (equal (car cb-args) nil))
+            (should (stringp (cadr cb-args))))
+          ;; 4. Toggling Reader Mode while find is active re-dispatches `find' to re-scope highlights
+          (should (egfx-browser-find "Article"))
+          (setq calls nil)
+          (let ((rid (egfx-browser-reader-mode)))
+            (should (integerp rid))
+            (funcall emit buf
+                     (list :type 'js-result :id rid :ok t
+                           :value "{\"active\":true,\"title\":\"Clip Article\",\"byline\":\"\",\"blocks\":2}"))
+            (should (cl-find-if (lambda (c)
+                                  (and (eq (nth 1 c) 'find)
+                                       (equal (car (nth 2 c)) "Article")))
+                                calls)))
+          ;; 5. Clipping a suspended tab falls back immediately instead of silently doing nothing
+          (egfx-browser-suspend)
+          (should-not (egfx-browser-clip-markdown t))
+          (should (string-match-p "Clip Article" (car kill-ring))))))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

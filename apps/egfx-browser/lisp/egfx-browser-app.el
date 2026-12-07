@@ -2275,18 +2275,29 @@ Never steals focus while an Emacs minibuffer is active."
 
 (defun egfx-browser-eval-js (script &optional callback)
   "Evaluate JavaScript SCRIPT asynchronously in the current browser buffer.
-When CALLBACK is non-nil, call `(funcall CALLBACK OK VALUE)' once done."
+When CALLBACK is non-nil, call `(funcall CALLBACK OK VALUE)' once done.
+If the WebView canvas is not live or native dispatch fails, invokes
+CALLBACK with `(nil REASON)' instead of leaving the request silent."
   (egfx-browser--ensure-buffer)
   (unless (stringp script)
     (signal 'egfx-browser-error (list (format "Expected JS string: %S" script))))
-  (when egfx-browser--canvas
+  (if (not (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas)))
+      (progn
+        (when (functionp callback)
+          (funcall callback nil "WebView is not live"))
+        nil)
     (let ((id (cl-incf egfx-browser--js-seq)))
       (when (functionp callback)
         (unless (hash-table-p egfx-browser--js-callbacks)
           (setq egfx-browser--js-callbacks (make-hash-table :test #'eql)))
         (puthash id callback egfx-browser--js-callbacks))
-      (egfx-browser--call egfx-browser--canvas 'eval-js id script)
-      id)))
+      (if (egfx-browser--call egfx-browser--canvas 'eval-js id script)
+          id
+        (when (hash-table-p egfx-browser--js-callbacks)
+          (remhash id egfx-browser--js-callbacks))
+        (when (functionp callback)
+          (funcall callback nil "Failed to dispatch JavaScript to WebView"))
+        nil))))
 
 (defun egfx-browser-scroll-down (&optional pixels)
   "Scroll the current web page or active container down by PIXELS.
