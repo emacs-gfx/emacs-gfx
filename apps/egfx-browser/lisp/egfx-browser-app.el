@@ -2633,22 +2633,24 @@ reclaimed height is immediately used by the page."
          (mute-map (let ((m (make-sparse-keymap)))
                      (define-key m [mode-line mouse-1] #'egfx-browser-toggle-mute)
                      m))
+         (max-t (max 8 (- (window-width) 20)))
          (title (truncate-string-to-width
                  (or (and (stringp egfx-browser--title)
                           (not (string-empty-p egfx-browser--title))
                           egfx-browser--title)
                      (egfx-browser--short-host egfx-browser--url)
                      "PiP")
-                 26 nil nil "…")))
+                 max-t nil nil "…")))
     (concat
-     " PiP · " (egfx-browser--hl-escape title) "  "
+     " "
      (propertize "[Dock]" 'face 'bold 'mouse-face 'mode-line-highlight
                  'help-echo "Dock back into main Emacs frame (W)"
                  'local-map dock-map)
      " "
      (propertize (if muted "[Unmute]" "[Mute]") 'mouse-face 'mode-line-highlight
                  'help-echo "Toggle audio mute (m)"
-                 'local-map mute-map))))
+                 'local-map mute-map)
+     " · " (egfx-browser--hl-escape title))))
 
 (defun egfx-browser-pip-close ()
   "Close the floating `egfx-browser-pip-frame' and dock its tab back."
