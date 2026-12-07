@@ -111,7 +111,7 @@ ifeq ($(UNAME),Darwin)
 else ifeq ($(UNAME),Windows)
     MODULE_EXT := dll
     ifeq ($(PORTABLE),1)
-        PORTABLE_LDFLAGS := -static-libgcc
+        PORTABLE_LDFLAGS := -static-libgcc -Wl,--no-insert-timestamp
     endif
 else
     MODULE_EXT := so

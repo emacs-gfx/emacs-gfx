@@ -44,7 +44,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-doom-native-v1-windows-x86_64.dll"
           ],
-          "sha256": "4e8c4dbc965b681da3171dee61bde72a4cd3806f72bb1d66362a249b061a7b08",
+          "sha256": "f9c3cbf4d8bce86dfb88be3522d15b876d0247c0aaea0fbff90f2a86ac77de44",
           "size": 764965
         }
       }

@@ -95,10 +95,40 @@ def publish_group(repo: str, tag: str, items: list[tuple[dict, Path]], yes: bool
         )
 
 
+def fetch_release_assets(repo: str, tag: str) -> dict[str, dict]:
+    res = subprocess.run(
+        ["gh", "release", "view", tag, "--repo", repo, "--json", "assets"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(res.stdout)
+    out: dict[str, dict] = {}
+    for asset in data.get("assets", []):
+        name = asset.get("name")
+        if name:
+            out[name] = asset
+    return out
+
+
 def verify_urls(groups: dict[tuple[str, str], list[tuple[dict, Path]]]) -> None:
     for (repo, tag), items in groups.items():
+        live_assets = fetch_release_assets(repo, tag)
         for rec, _ in items:
-            url = f"https://github.com/{repo}/releases/download/{tag}/{rec['file']}"
+            fname = rec["file"]
+            asset = live_assets.get(fname)
+            if not asset:
+                raise RuntimeError(f"Release asset missing on GitHub: {repo}@{tag}/{fname}")
+            raw_digest = str(asset.get("digest") or "")
+            if raw_digest.startswith("sha256:"):
+                live_sha = raw_digest.split(":", 1)[1].lower()
+                want_sha = rec["sha256"].lower()
+                if live_sha != want_sha:
+                    raise RuntimeError(
+                        f"Release SHA-256 mismatch for {repo}@{tag}/{fname}: "
+                        f"GitHub has {live_sha}, expected {want_sha}"
+                    )
+            url = f"https://github.com/{repo}/releases/download/{tag}/{fname}"
             res = subprocess.run(
                 ["curl", "-fsSIL", "--retry", "2", "--retry-delay", "2",
                  "--connect-timeout", "15", "--max-time", "30", "-o", "/dev/null", url],
@@ -107,7 +137,7 @@ def verify_urls(groups: dict[tuple[str, str], list[tuple[dict, Path]]]) -> None:
             )
             if res.returncode != 0:
                 raise RuntimeError(f"Release URL check failed ({res.returncode}): {url}\n{res.stderr}")
-            print(f"  OK {url}")
+            print(f"  OK {url} [{rec['sha256'][:12]}]")
 
 
 def main() -> int:

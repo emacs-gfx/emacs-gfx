@@ -202,8 +202,9 @@ Returns `(:ok BOOL :path PATH-OR-NIL :error ERR-OR-NIL :registered BOOL)'."
           dest)
       (when (file-exists-p tmp) (delete-file tmp)))))
 
-(defun egfx--verify-sha256 (file expected)
-  "Verify FILE matches EXPECTED hex SHA-256 digest when EXPECTED is non-nil."
+(defun egfx--verify-sha256 (file expected &optional url)
+  "Verify FILE matches EXPECTED hex SHA-256 digest when EXPECTED is non-nil.
+Optional URL is included in mismatch diagnostics."
   (when (and (stringp expected) (not (string-empty-p expected)))
     (let ((actual (with-temp-buffer
                     (set-buffer-multibyte nil)
@@ -212,8 +213,12 @@ Returns `(:ok BOOL :path PATH-OR-NIL :error ERR-OR-NIL :registered BOOL)'."
       (unless (string= (downcase actual) (downcase expected))
         (delete-file file)
         (signal 'egfx-error
-                (list (format "SHA-256 mismatch for %s (got %s, want %s)"
-                              file actual expected)))))))
+                (list (format "SHA-256 mismatch for %s%s (got %s, want %s). Update your Lisp package to match the latest GitHub Release or build locally with `make native'"
+                              file
+                              (if (and (stringp url) (not (string-empty-p url)))
+                                  (format " from %s" url)
+                                "")
+                              actual expected)))))))
 
 (defun egfx--manifest-entry (package platform)
   "Look up bundled `native/manifest.json' platform entry for PACKAGE on PLATFORM."
@@ -279,7 +284,7 @@ any digest found in the manifest.  Returns installed module file path."
             (condition-case err
                 (progn
                   (egfx--download-binary url dest)
-                  (egfx--verify-sha256 dest want-sha)
+                  (egfx--verify-sha256 dest want-sha url)
                   (setq downloaded t))
               (error
                (setq last-err err)))))

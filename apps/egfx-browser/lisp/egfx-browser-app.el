@@ -1829,11 +1829,13 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
   (let* ((mod-path (egfx-browser--discover-module-path))
          (mod-loaded (and (egfx-browser--load-module) t))
          (mod-ready (and (egfx-browser--module-ready-p) t))
+         (mod-outdated (and (egfx-browser--module-outdated-p) t))
          (engine (egfx-browser--engine-symbol))
          (caps (egfx-browser--native-capabilities-list))
          (sqlite-ok (egfx-browser--store-sqlite-p))
          (gui-ok (and (not noninteractive) (display-graphic-p) t))
          (container-ok (and (egfx-available-p 'native-container) t))
+         (toolkit-hint (and (not container-ok) (egfx-browser--linux-toolkit-hint)))
          (ready (egfx-browser-available-p))
          (required
           (list
@@ -1842,10 +1844,11 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
                  "Run inside GUI Emacs (macOS WKWebView, Linux WebKitGTK, or Windows WebView2).")
            (list "egfx native-container host"
                  container-ok
-                 "Run in GUI Emacs with the egfx-core native module built (make -C packages/egfx/native).")
+                 (or toolkit-hint
+                     "Run in GUI Emacs (GTK3 on Linux) and install egfx-core via M-x egfx-install-native or make -C packages/egfx/native."))
            (list "egfx-browser-webview native module"
                  mod-ready
-                 "Build the native WebView module with make -C apps/egfx-browser/native.")))
+                 "Install the latest GitHub Release via M-x egfx-install-native (do not use legacy etaf.top binaries), or build with make -C apps/egfx-browser/native.")))
          (optional
           (list
            (list "Emacs built-in SQLite"
@@ -1859,6 +1862,7 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
                      :sqlite sqlite-ok
                      :egfx-native-container container-ok
                      :module-loaded mod-loaded
+                     :module-outdated mod-outdated
                      :module-path mod-path
                      :active-profile (egfx-browser--active-profile-name)
                      :profile-directory (egfx-browser--active-profile-dir)
@@ -1872,7 +1876,11 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
            (format "Status:                 %s" (if ready "ready" "unavailable"))
            (format "WebView engine:         %s" engine)
            (format "Capabilities:           %s"
-                   (if caps (mapconcat #'symbol-name caps ", ") "(none)"))
+                   (cond
+                    (caps (mapconcat #'symbol-name caps ", "))
+                    (mod-outdated
+                     "(none; outdated native module detected, run M-x egfx-install-native to update from GitHub Releases)")
+                    (t "(none)")))
            (format "Storage backend:        %s (%s)"
                    (if sqlite-ok "sqlite" "memory-fallback")
                    (egfx-browser--store-path))
@@ -1881,8 +1889,12 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
                    (egfx-browser--active-profile-dir))
            (format "Content blocker:        %s" (if egfx-browser-adblock-enabled "enabled" "disabled"))
            (format "Proxy:                  %s" (or egfx-browser-proxy "system default"))
-           (format "egfx native-container:  %s" (if container-ok "ready" "unavailable"))
-           (format "Module loaded:          %s" (if mod-loaded "yes" "no"))
+           (format "egfx native-container:  %s%s"
+                   (if container-ok "ready" "unavailable")
+                   (if toolkit-hint (format " (%s)" toolkit-hint) ""))
+           (format "Module loaded:          %s%s"
+                   (if mod-loaded "yes" "no")
+                   (if mod-outdated " (OUTDATED)" ""))
            (format "Module path:            %s" (or mod-path "(not built)"))
            (format "Download directory:     %s" egfx-browser-download-directory))))
     (when (called-interactively-p 'any)
@@ -1905,17 +1917,26 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
   "Insert a clear diagnostic notice when native WebView hosting is unavailable."
   (let ((inhibit-read-only t)
         (pkg-root (directory-file-name
-                   (or (egfx-browser--package-root) "apps/egfx-browser"))))
+                   (or (egfx-browser--package-root) "apps/egfx-browser")))
+        (reason (or egfx-browser--last-mount-error
+                    (and (egfx-browser--module-outdated-p)
+                         "Loaded egfx-browser-webview module is outdated; run M-x egfx-install-native to update from GitHub Releases")
+                    (and (not (egfx-available-p 'native-container))
+                         (egfx-browser--linux-toolkit-hint)))))
     (erase-buffer)
     (insert "\n  Native WebView backend is not available in this Emacs session.\n\n")
     (insert (format "  Target URL:  %s\n" (or url "")))
     (insert (format "  Display:     %s\n" (if (display-graphic-p) (window-system) "tty")))
     (insert (format "  Engine:      %s\n" (egfx-browser--engine-symbol)))
-    (insert (format "  egfx host:   %s\n\n" (if (egfx-available-p 'native-container) "ready" "unavailable")))
-    (insert "  To enable native browsing:\n")
-    (insert (format "    1. Build native modules locally: make -C %s/native\n" pkg-root))
-    (insert "    2. Run inside GUI Emacs (macOS WKWebView, Linux WebKitGTK, or Windows WebView2).\n")
-    (insert "    3. Press `&' to open this URL in your external browser, or `q' to close.\n")
+    (insert (format "  egfx host:   %s\n" (if (egfx-available-p 'native-container) "ready" "unavailable")))
+    (when (and (stringp reason) (not (string-empty-p reason)))
+      (insert (format "  Reason:      %s\n" reason)))
+    (insert "\n  To enable native browsing:\n")
+    (insert "    1. Install prebuilt modules from GitHub Releases: M-x egfx-install-all-native\n")
+    (insert (format "       (or build locally: make -C %s/native)\n" pkg-root))
+    (insert "    2. Run inside GUI Emacs (macOS WKWebView, Linux GTK3 + WebKitGTK, or Windows WebView2).\n")
+    (insert "    3. Run M-x egfx-browser-doctor / M-x egfx-doctor for detailed diagnostics.\n")
+    (insert "    4. Press `&' to open this URL in your external browser, or `q' to close.\n")
     (goto-char (point-min))))
 
 (defun egfx-browser--create-buffer (initial-url other-window &optional background private profile-name)

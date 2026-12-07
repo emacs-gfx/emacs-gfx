@@ -347,6 +347,84 @@ def assemble_manifests(input_dir: Path, write_packages: bool) -> None:
             print(f"Wrote {dst}")
 
 
+def sync_releases(write_packages: bool, check_only: bool) -> int:
+    """Inspect or synchronize package native/manifest.json files against live GitHub Releases."""
+    release_cache: dict[tuple[str, str], dict[str, dict]] = {}
+    mismatches: list[str] = []
+    updated = 0
+
+    for pkg, spec in sorted(NATIVE_PACKAGES.items()):
+        repo = spec["repo"]
+        ver = spec["version"]
+        tag = f"native-v{ver}"
+        key = (repo, tag)
+        if key not in release_cache:
+            res = subprocess.run(
+                ["gh", "release", "view", tag, "--repo", repo, "--json", "assets"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assets = json.loads(res.stdout).get("assets", [])
+            release_cache[key] = {a["name"]: a for a in assets if a.get("name")}
+        assets_by_name = release_cache[key]
+
+        plat_map: dict[str, dict] = {}
+        for plat in sorted(spec["platforms"]):
+            suffix = PLATFORM_SUFFIX[plat]
+            fname = f"{spec['module']}-v{ver}-{plat}{suffix}"
+            asset = assets_by_name.get(fname)
+            if not asset:
+                mismatches.append(f"{pkg} ({plat}): missing GitHub Release asset {repo}@{tag}/{fname}")
+                continue
+            raw_digest = str(asset.get("digest") or "")
+            if not raw_digest.startswith("sha256:"):
+                raise RuntimeError(f"Asset {repo}@{tag}/{fname} has no sha256 digest in GitHub API response")
+            sha = raw_digest.split(":", 1)[1].lower()
+            size = int(asset["size"])
+            plat_map[plat] = {
+                "file": fname,
+                "urls": [f"https://github.com/{repo}/releases/download/{tag}/{fname}"],
+                "sha256": sha,
+                "size": size,
+            }
+
+        manifest = {
+            "schema": 1,
+            "package": pkg,
+            "modules": [
+                {
+                    "name": spec["module"],
+                    "version": ver,
+                    "description": spec["description"],
+                    "platforms": plat_map,
+                }
+            ],
+        }
+        dst = workspace_layout.package_path(ROOT, pkg) / "native" / "manifest.json"
+        rendered = json.dumps(manifest, indent=2) + "\n"
+        current = dst.read_text(encoding="utf-8") if dst.is_file() else ""
+        if current != rendered:
+            if check_only:
+                mismatches.append(f"{dst.relative_to(ROOT)}: differs from live GitHub Release {repo}@{tag}")
+            elif write_packages:
+                dst.write_text(rendered, encoding="utf-8")
+                updated += 1
+                print(f"Synced {dst.relative_to(ROOT)} from {repo}@{tag}")
+            else:
+                print(f"[DIFF] {dst.relative_to(ROOT)} differs from {repo}@{tag}")
+        else:
+            print(f"OK {dst.relative_to(ROOT)} matches {repo}@{tag}")
+
+    if mismatches:
+        for msg in mismatches:
+            print(f"ERROR: {msg}", file=sys.stderr)
+        return 1
+    if write_packages:
+        print(f"Synced {updated} manifest file(s).")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -361,6 +439,10 @@ def main() -> int:
     p_man.add_argument("--input", type=Path, required=True)
     p_man.add_argument("--write-packages", action="store_true")
 
+    p_sync = sub.add_parser("sync-releases")
+    p_sync.add_argument("--write-packages", action="store_true")
+    p_sync.add_argument("--check", action="store_true")
+
     args = parser.parse_args()
     if args.cmd == "build":
         for pkg in args.packages:
@@ -368,6 +450,8 @@ def main() -> int:
             print(f"Built {rec['package']} ({rec['platform']}): {rec['file']} [{rec['sha256'][:12]}]")
     elif args.cmd == "manifest":
         assemble_manifests(args.input, args.write_packages)
+    elif args.cmd == "sync-releases":
+        return sync_releases(write_packages=args.write_packages, check_only=args.check)
     return 0
 
 

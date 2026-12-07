@@ -631,9 +631,11 @@
                 (should (file-exists-p dest))
                 (should (string-suffix-p
                          (format "egfx-test-ok/1/egfx-test-ok-native.%s" ext) dest))
-                ;; Mismatched SHA-256 signals egfx-error and deletes downloaded file
-                (should-error (egfx-install-native 'egfx-test-ok t bad-sha)
-                              :type 'egfx-error)
+                ;; Mismatched SHA-256 signals egfx-error with URL context and deletes downloaded file
+                (let ((err (should-error (egfx-install-native 'egfx-test-ok t bad-sha)
+                                         :type 'egfx-error)))
+                  (should (string-match-p "SHA-256 mismatch" (error-message-string err)))
+                  (should (string-match-p "from file://" (error-message-string err))))
                 (should-not (file-exists-p dest)))
               ;; egfx-install-all-native installs ok package and records failure without aborting
               (let ((summary (egfx-install-all-native t)))

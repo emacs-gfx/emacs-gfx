@@ -616,10 +616,33 @@ Loads the internal `egfx-core' module if needed and invokes INIT-FN with
     (when-let* ((handle (egfx--native-abi-handle)))
       (and (funcall init-fn handle) t))))
 
+(defun egfx--linux-toolkit-hint (&optional features)
+  "Return a Linux GTK3 toolkit diagnostic hint string when incompatible, or nil.
+Optional FEATURES overrides `system-configuration-features' for testing."
+  (when (memq system-type '(gnu/linux berkeley-unix))
+    (let ((feat (or features
+                    (and (boundp 'system-configuration-features)
+                         (stringp system-configuration-features)
+                         system-configuration-features)
+                    "")))
+      (cond
+       ((string-match-p "\\<LUCID\\>" feat)
+        "Emacs built with Lucid toolkit; native-container requires GTK3 (--with-x-toolkit=gtk3, without --with-x-toolkit=lucid)")
+       ((string-match-p "\\<MOTIF\\>" feat)
+        "Emacs built with Motif toolkit; native-container requires GTK3 (--with-x-toolkit=gtk3)")
+       ((and (not (string-empty-p feat))
+             (not (string-match-p "\\<\\(GTK3\\|PGTK\\)\\>" feat)))
+        "Emacs built without GTK3 toolkit; native-container requires GTK3 (--with-x-toolkit=gtk3)")
+       (t nil)))))
+
 (defun egfx-doctor ()
   "Display an interactive diagnostic report for `egfx' capabilities."
   (interactive)
   (let* ((caps (egfx-capabilities))
+         (toolkit-hint (and (not (plist-get caps :native-container))
+                            (egfx--linux-toolkit-hint)))
+         (emacs-has-canvas (and (image-type-available-p 'canvas)
+                                (fboundp 'canvas-refresh)))
          (lines
           (list
            "egfx Capability Doctor"
@@ -641,12 +664,18 @@ Loads the internal `egfx-core' module if needed and invokes INIT-FN with
                     ((plist-get caps :native-module-error)
                      (format "unavailable (%s)" (plist-get caps :native-module-error)))
                     (t "unavailable")))
-           (format "Native container:   %s"
-                   (if (plist-get caps :native-container) "ready" "unavailable"))
+           (format "Native container:   %s%s"
+                   (if (plist-get caps :native-container) "ready" "unavailable")
+                   (if toolkit-hint (format " (%s)" toolkit-hint) ""))
            (format "Event delivery:     %s"
                    (if (plist-get caps :pipe-events) "<1ms OS pipe" "timer fallback"))
            (format "Available backends: %S" (plist-get caps :backends))
-           (format "Emacs 32 canvas:    %s" (if (plist-get caps :emacs-canvas) "yes" "no"))
+           (format "Emacs 32 canvas:    %s"
+                   (cond
+                    ((plist-get caps :emacs-canvas) "yes")
+                    (emacs-has-canvas
+                     "no (Emacs supports canvas, but loaded egfx-core lacks canvas-blit; optional pixel-blit only, not required by egfx-browser; rebuild locally with make -C packages/egfx/native to enable)")
+                    (t "no (optional pixel-blit only)")))
            (format "Transparent / Mask: %s / %s"
                    (if (plist-get caps :transparent) "yes" "no")
                    (if (plist-get caps :region-mask) "yes" "no"))

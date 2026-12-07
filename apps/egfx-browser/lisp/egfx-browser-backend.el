@@ -32,6 +32,9 @@
 (defvar egfx-browser--egfx-registered nil
   "Non-nil once the `egfx-webview' provider has been registered with `egfx'.")
 
+(defvar egfx-browser--last-mount-error nil
+  "Human-readable reason for the most recent WebView mount failure, or nil.")
+
 (defun egfx-browser--package-root ()
   "Return the root directory of `egfx-browser', or nil."
   (or (let ((lib (ignore-errors (locate-library "egfx-browser"))))
@@ -81,6 +84,35 @@ Return the loaded module path (or t) on success, or nil on failure."
            (fboundp 'egfx-browser--native-capabilities))
       (egfx-browser--parse-capabilities (egfx-browser--native-capabilities))
     nil))
+
+(defun egfx-browser--module-outdated-p ()
+  "Return non-nil when a loaded native WebView binary lacks current APIs.
+Detects legacy prebuilt binaries (for example old builds lacking
+`egfx-browser--native-capabilities') that should be replaced via
+`M-x egfx-install-native'."
+  (and (egfx-browser--load-module)
+       (fboundp 'egfx-browser--native-available-p)
+       (not (fboundp 'egfx-browser--native-capabilities))
+       t))
+
+(defun egfx-browser--linux-toolkit-hint (&optional features)
+  "Return a Linux GTK3 toolkit diagnostic hint string when incompatible, or nil.
+Optional FEATURES overrides `system-configuration-features' for testing."
+  (when (memq system-type '(gnu/linux berkeley-unix))
+    (let ((feat (or features
+                    (and (boundp 'system-configuration-features)
+                         (stringp system-configuration-features)
+                         system-configuration-features)
+                    "")))
+      (cond
+       ((string-match-p "\\<LUCID\\>" feat)
+        "Emacs built with Lucid toolkit; Linux native WebView requires GTK3 (--with-x-toolkit=gtk3, without --with-x-toolkit=lucid)")
+       ((string-match-p "\\<MOTIF\\>" feat)
+        "Emacs built with Motif toolkit; Linux native WebView requires GTK3 (--with-x-toolkit=gtk3)")
+       ((and (not (string-empty-p feat))
+             (not (string-match-p "\\<\\(GTK3\\|PGTK\\)\\>" feat)))
+        "Emacs built without GTK3 toolkit; Linux native WebView requires GTK3 (--with-x-toolkit=gtk3)")
+       (t nil)))))
 
 (defun egfx-browser--module-ready-p ()
   "Return non-nil when `egfx-browser-webview' is loaded and registered."
@@ -134,13 +166,32 @@ ON-EVENT receives custom native WebView events.
 Returns the created `egfx-canvas', or nil when no native or mock backend is
 available."
   (let* ((use-mock (eq egfx-default-backend 'mock))
+         (frame (and (window-live-p window) (window-frame window)))
          (backend (cond
                    (use-mock 'mock)
-                   ((egfx-browser--native-ready-p (and (window-live-p window)
-                                                       (window-frame window)))
+                   ((egfx-browser--native-ready-p frame)
                     'native-container)
                    (t nil))))
-    (when backend
+    (setq egfx-browser--last-mount-error nil)
+    (if (not backend)
+        (progn
+          (setq egfx-browser--last-mount-error
+                (cond
+                 ((or noninteractive (not (display-graphic-p frame)))
+                  "Not running inside a graphical Emacs frame")
+                 ((not (egfx-available-p 'native-container frame))
+                  (or (egfx-browser--linux-toolkit-hint)
+                      "egfx native-container host is unavailable (run M-x egfx-doctor)"))
+                 ((not (egfx-browser--load-module))
+                  (or egfx-browser--module-last-error
+                      "egfx-browser-webview native module not loaded (run M-x egfx-install-native)"))
+                 ((not egfx-browser--egfx-registered)
+                  "egfx-webview provider failed to register with egfx-core (update both modules via M-x egfx-install-all-native)")
+                 ((not (and (fboundp 'egfx-browser--native-available-p)
+                            (egfx-browser--native-available-p)))
+                  "OS WebView runtime unavailable (install WebKitGTK on Linux or Edge WebView2 on Windows)")
+                 (t "Native WebView prerequisites not met")))
+          nil)
       (unless (or use-mock ephemeral (null profile-dir) (string-empty-p profile-dir))
         (ignore-errors (make-directory profile-dir t)))
       (unless (or use-mock (null download-dir) (string-empty-p download-dir))
@@ -161,6 +212,14 @@ available."
             cv
           (when (and cv (egfx-live-p cv))
             (egfx-close cv))
+          (setq egfx-browser--last-mount-error
+                (cond
+                 ((egfx-browser--module-outdated-p)
+                  "Loaded egfx-browser-webview module is outdated; run M-x egfx-install-native to fetch the latest GitHub Release")
+                 ((and (stringp proxy) (not (string-empty-p proxy)))
+                  (format "Native WebView failed to initialize with proxy %S (check proxy URL or runtime environment)" proxy))
+                 (t
+                  "Native WebView surface creation failed (run M-x egfx-browser-doctor for diagnostics)")))
           nil)))))
 
 (provide 'egfx-browser-backend)

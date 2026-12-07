@@ -282,6 +282,7 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
                        (cl-every #'cadr (plist-get doc :required))))
         (should (plist-member doc :engine))
         (should (plist-member doc :capabilities))
+        (should (plist-member doc :module-outdated))
         (should (plist-member doc :sqlite))
         (should (plist-member doc :profile-directory))
         (should (plist-member doc :download-directory)))
@@ -311,8 +312,11 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
           (should (equal (plist-get st :url) "https://example.com"))
           (should-not (plist-get st :live)))
         (with-current-buffer buf
-          (should (string-match-p "Native WebView backend is not available"
-                                  (buffer-string))))))))
+          (let ((txt (buffer-string)))
+            (should (string-match-p "Native WebView backend is not available" txt))
+            (should (string-match-p "Reason:" txt))
+            (should (string-match-p "egfx-install-all-native" txt))
+            (should (string-match-p "egfx-browser-doctor" txt))))))))
 
 (ert-deftest egfx-browser-test-search-prefixes-and-history-store ()
   (egfx-browser-test--with-profile

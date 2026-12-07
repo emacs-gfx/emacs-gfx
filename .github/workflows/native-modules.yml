@@ -11,6 +11,9 @@ on:
       - 'packages/*/native/**'
       - 'apps/*/native/**'
       - 'games/*/native/**'
+      - '!packages/*/native/manifest.json'
+      - '!apps/*/native/manifest.json'
+      - '!games/*/native/manifest.json'
       - 'scripts/native-release.py'
       - '.github/workflows/native-modules.yml'
   pull_request:
@@ -18,6 +21,9 @@ on:
       - 'packages/*/native/**'
       - 'apps/*/native/**'
       - 'games/*/native/**'
+      - '!packages/*/native/manifest.json'
+      - '!apps/*/native/manifest.json'
+      - '!games/*/native/manifest.json'
       - 'scripts/native-release.py'
       - '.github/workflows/native-modules.yml'
 
