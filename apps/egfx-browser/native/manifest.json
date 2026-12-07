@@ -12,31 +12,31 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-darwin-arm64.dylib"
           ],
-          "sha256": "e566838e62bada4306a02234fafc88b45ed17d244b8be98787aff82ce9f3fbca",
-          "size": 211096
+          "sha256": "751ce991cf71ae79c463867ac7d799d71410bc4eccce5a06eef707d03d3ebb52",
+          "size": 211480
         },
         "darwin-x86_64": {
           "file": "egfx-browser-webview-v2-darwin-x86_64.dylib",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-darwin-x86_64.dylib"
           ],
-          "sha256": "0344b893b241ca8134ddde6f09e8a2b130caa114ac2fa592cf673802fc63849e",
-          "size": 175712
+          "sha256": "93898d6fa013b9ec9629f099e9b8d569b8b1f5897d3343730ba61f07926d68e9",
+          "size": 179960
         },
         "linux-arm64": {
           "file": "egfx-browser-webview-v2-linux-arm64.so",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-linux-arm64.so"
           ],
-          "sha256": "67743787ae566c3fa775fcb007de4ac448b8ca5874d802b1e7a0fd4cd21298d6",
-          "size": 143064
+          "sha256": "082bc16465c9bda7d7614ce3849bff6e71afa189031f719ffab362315b02a144",
+          "size": 143088
         },
         "linux-x86_64": {
           "file": "egfx-browser-webview-v2-linux-x86_64.so",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-linux-x86_64.so"
           ],
-          "sha256": "4a67c3efad8948d0f071595e4c18ad0f0633ed6a54505051ab81e4c64e28c191",
+          "sha256": "f6501d2bfc2f48bc48efb92c422b16cef8d0841b05317a39c0a370558b4905df",
           "size": 112984
         },
         "windows-x86_64": {
@@ -44,8 +44,8 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-windows-x86_64.dll"
           ],
-          "sha256": "964dd9a72ba3f02e77f30df30df399543bfed317082a35ce36b31ee8d60b2b29",
-          "size": 216359
+          "sha256": "ae7f67b2ed7f1b5c58d23d4ab4131322745058b3480df0616f28c7a282b5f94b",
+          "size": 222285
         }
       }
     }
