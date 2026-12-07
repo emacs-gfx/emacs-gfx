@@ -1569,6 +1569,8 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 
 		wv->webview = view;
 		wv->delegate = del;
+		if (cfg_in && cfg_in->color_scheme && cfg_in->color_scheme[0])
+			egfx_wv_set_color_scheme(wv, cfg_in->color_scheme);
 		[parent addSubview:view];
 
 		/* Automatically invalidate stale HTTP disk/memory cache (preserving
@@ -2437,21 +2439,48 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 		return false;
 	@autoreleasepool {
 		if (scheme && strcmp(scheme, "dark") == 0) {
+			NSColor *darkBg = [NSColor colorWithSRGBRed:0.094 green:0.102 blue:0.106 alpha:1.0];
 			if (![wv->webview.appearance.name isEqualToString:NSAppearanceNameDarkAqua])
 				wv->webview.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
 			if (@available(macOS 12.0, *))
-				wv->webview.underPageBackgroundColor =
-					[NSColor colorWithRed:0.11 green:0.13 blue:0.15 alpha:1.0];
+				wv->webview.underPageBackgroundColor = darkBg;
+			wv->webview.wantsLayer = YES;
+			wv->webview.layer.backgroundColor = darkBg.CGColor;
+			if (wv->parent_view) {
+				wv->parent_view.wantsLayer = YES;
+				wv->parent_view.layer.backgroundColor = darkBg.CGColor;
+			}
+			@try {
+				[wv->webview setValue:@NO forKey:@"drawsBackground"];
+			} @catch (NSException *ex) {
+				(void) ex;
+			}
 		} else if (scheme && strcmp(scheme, "light") == 0) {
 			if (![wv->webview.appearance.name isEqualToString:NSAppearanceNameAqua])
 				wv->webview.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
 			if (@available(macOS 12.0, *))
 				wv->webview.underPageBackgroundColor = [NSColor whiteColor];
+			if (wv->webview.layer)
+				wv->webview.layer.backgroundColor = [NSColor whiteColor].CGColor;
+			if (wv->parent_view && wv->parent_view.layer)
+				wv->parent_view.layer.backgroundColor = [NSColor whiteColor].CGColor;
+			@try {
+				[wv->webview setValue:@YES forKey:@"drawsBackground"];
+			} @catch (NSException *ex) {
+				(void) ex;
+			}
 		} else {
 			if (wv->webview.appearance != nil)
 				wv->webview.appearance = nil;
 			if (@available(macOS 12.0, *))
 				wv->webview.underPageBackgroundColor = nil;
+			if (wv->webview.layer)
+				wv->webview.layer.backgroundColor = nil;
+			@try {
+				[wv->webview setValue:@YES forKey:@"drawsBackground"];
+			} @catch (NSException *ex) {
+				(void) ex;
+			}
 		}
 		return true;
 	}

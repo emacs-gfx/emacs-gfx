@@ -406,13 +406,15 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
                  char *prof_buf, size_t prof_cap,
                  char *dl_buf, size_t dl_cap,
                  char *ua_buf, size_t ua_cap,
-                 char *proxy_buf, size_t proxy_cap)
+                 char *proxy_buf, size_t proxy_cap,
+                 char *scheme_buf, size_t scheme_cap)
 {
 	memset(out, 0, sizeof *out);
 	prof_buf[0] = '\0';
 	dl_buf[0] = '\0';
 	ua_buf[0] = '\0';
 	proxy_buf[0] = '\0';
+	scheme_buf[0] = '\0';
 
 	if (!init_args || !init_args[0])
 		return true;
@@ -424,12 +426,14 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
 	                   || strncmp(init_args, "ephemeral=", 10) == 0
 	                   || strncmp(init_args, "user_agent=", 11) == 0
 	                   || strncmp(init_args, "proxy=", 6) == 0
+	                   || strncmp(init_args, "color_scheme=", 13) == 0
 	                   || strstr(init_args, "\nprofile=") != NULL
 	                   || strstr(init_args, "\ndownload_dir=") != NULL
 	                   || strstr(init_args, "\nfile_chooser=") != NULL
 	                   || strstr(init_args, "\nephemeral=") != NULL
 	                   || strstr(init_args, "\nuser_agent=") != NULL
-	                   || strstr(init_args, "\nproxy=") != NULL);
+	                   || strstr(init_args, "\nproxy=") != NULL
+	                   || strstr(init_args, "\ncolor_scheme=") != NULL);
 	if (!structured) {
 		snprintf(prof_buf, prof_cap, "%s", init_args);
 		out->profile_dir = prof_buf;
@@ -467,6 +471,11 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
 			if (vlen >= proxy_cap) vlen = proxy_cap - 1;
 			memcpy(proxy_buf, p + 6, vlen);
 			proxy_buf[vlen] = '\0';
+		} else if (len > 13 && strncmp(p, "color_scheme=", 13) == 0) {
+			size_t vlen = len - 13;
+			if (vlen >= scheme_cap) vlen = scheme_cap - 1;
+			memcpy(scheme_buf, p + 13, vlen);
+			scheme_buf[vlen] = '\0';
 		}
 		if (!nl)
 			break;
@@ -480,6 +489,8 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
 		out->user_agent = ua_buf;
 	if (proxy_buf[0])
 		out->proxy = proxy_buf;
+	if (scheme_buf[0])
+		out->color_scheme = scheme_buf;
 	return true;
 }
 
@@ -819,12 +830,14 @@ wv_prov_create (egfx_surface_t *surf, const egfx_host_api_t *host,
 	char dl_buf[1024];
 	char ua_buf[1024];
 	char proxy_buf[512];
+	char scheme_buf[32];
 	egfx_wv_config_t cfg;
 	parse_init_args(init_args, &cfg,
 	                prof_buf, sizeof prof_buf,
 	                dl_buf, sizeof dl_buf,
 	                ua_buf, sizeof ua_buf,
-	                proxy_buf, sizeof proxy_buf);
+	                proxy_buf, sizeof proxy_buf,
+	                scheme_buf, sizeof scheme_buf);
 
 	egfx_wv_callbacks_t cbs = {
 		.on_nav_changed        = cb_nav_changed,

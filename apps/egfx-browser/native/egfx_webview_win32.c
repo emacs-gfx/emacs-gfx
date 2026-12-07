@@ -43,6 +43,8 @@ typedef struct ICoreWebView2Environment10 ICoreWebView2Environment10;
 typedef struct ICoreWebView2EnvironmentOptions ICoreWebView2EnvironmentOptions;
 typedef struct ICoreWebView2ControllerOptions  ICoreWebView2ControllerOptions;
 typedef struct ICoreWebView2Controller    ICoreWebView2Controller;
+typedef struct ICoreWebView2Controller2   ICoreWebView2Controller2;
+typedef struct COREWEBVIEW2_COLOR { BYTE A; BYTE R; BYTE G; BYTE B; } COREWEBVIEW2_COLOR;
 typedef struct ICoreWebView2              ICoreWebView2;
 typedef struct ICoreWebView2_4            ICoreWebView2_4;
 typedef struct ICoreWebView2_8            ICoreWebView2_8;
@@ -141,35 +143,43 @@ typedef struct {
 } ICoreWebView2EnvironmentOptionsVtbl;
 struct ICoreWebView2EnvironmentOptions { const ICoreWebView2EnvironmentOptionsVtbl *lpVtbl; };
 
-typedef struct {
-	HRESULT (STDMETHODCALLTYPE *QueryInterface)(ICoreWebView2Controller *, REFIID, void **);
-	ULONG   (STDMETHODCALLTYPE *AddRef)(ICoreWebView2Controller *);
-	ULONG   (STDMETHODCALLTYPE *Release)(ICoreWebView2Controller *);
-	HRESULT (STDMETHODCALLTYPE *get_IsVisible)(ICoreWebView2Controller *, BOOL *);
-	HRESULT (STDMETHODCALLTYPE *put_IsVisible)(ICoreWebView2Controller *, BOOL);
-	HRESULT (STDMETHODCALLTYPE *get_Bounds)(ICoreWebView2Controller *, RECT *);
-	HRESULT (STDMETHODCALLTYPE *put_Bounds)(ICoreWebView2Controller *, RECT);
-	HRESULT (STDMETHODCALLTYPE *get_ZoomFactor)(ICoreWebView2Controller *, double *);
-	HRESULT (STDMETHODCALLTYPE *put_ZoomFactor)(ICoreWebView2Controller *, double);
-	HRESULT (STDMETHODCALLTYPE *add_ZoomFactorChanged)(ICoreWebView2Controller *, void *, EventRegistrationToken *);
-	HRESULT (STDMETHODCALLTYPE *remove_ZoomFactorChanged)(ICoreWebView2Controller *, EventRegistrationToken);
-	HRESULT (STDMETHODCALLTYPE *SetBoundsAndZoomFactor)(ICoreWebView2Controller *, RECT, double);
-	HRESULT (STDMETHODCALLTYPE *MoveFocus)(ICoreWebView2Controller *, int);
-	HRESULT (STDMETHODCALLTYPE *add_MoveFocusRequested)(ICoreWebView2Controller *, void *, EventRegistrationToken *);
-	HRESULT (STDMETHODCALLTYPE *remove_MoveFocusRequested)(ICoreWebView2Controller *, EventRegistrationToken);
-	HRESULT (STDMETHODCALLTYPE *add_GotFocus)(ICoreWebView2Controller *, void *, EventRegistrationToken *);
-	HRESULT (STDMETHODCALLTYPE *remove_GotFocus)(ICoreWebView2Controller *, EventRegistrationToken);
-	HRESULT (STDMETHODCALLTYPE *add_LostFocus)(ICoreWebView2Controller *, void *, EventRegistrationToken *);
-	HRESULT (STDMETHODCALLTYPE *remove_LostFocus)(ICoreWebView2Controller *, EventRegistrationToken);
-	HRESULT (STDMETHODCALLTYPE *add_AcceleratorKeyPressed)(ICoreWebView2Controller *, void *, EventRegistrationToken *);
-	HRESULT (STDMETHODCALLTYPE *remove_AcceleratorKeyPressed)(ICoreWebView2Controller *, EventRegistrationToken);
-	HRESULT (STDMETHODCALLTYPE *get_ParentWindow)(ICoreWebView2Controller *, HWND *);
-	HRESULT (STDMETHODCALLTYPE *put_ParentWindow)(ICoreWebView2Controller *, HWND);
-	HRESULT (STDMETHODCALLTYPE *NotifyParentWindowPositionChanged)(ICoreWebView2Controller *);
-	HRESULT (STDMETHODCALLTYPE *Close)(ICoreWebView2Controller *);
-	HRESULT (STDMETHODCALLTYPE *get_CoreWebView2)(ICoreWebView2Controller *, ICoreWebView2 **);
-} ICoreWebView2ControllerVtbl;
+#define WV2_CTRL1_METHODS(T) \
+	HRESULT (STDMETHODCALLTYPE *QueryInterface)(T *, REFIID, void **); \
+	ULONG   (STDMETHODCALLTYPE *AddRef)(T *); \
+	ULONG   (STDMETHODCALLTYPE *Release)(T *); \
+	HRESULT (STDMETHODCALLTYPE *get_IsVisible)(T *, BOOL *); \
+	HRESULT (STDMETHODCALLTYPE *put_IsVisible)(T *, BOOL); \
+	HRESULT (STDMETHODCALLTYPE *get_Bounds)(T *, RECT *); \
+	HRESULT (STDMETHODCALLTYPE *put_Bounds)(T *, RECT); \
+	HRESULT (STDMETHODCALLTYPE *get_ZoomFactor)(T *, double *); \
+	HRESULT (STDMETHODCALLTYPE *put_ZoomFactor)(T *, double); \
+	HRESULT (STDMETHODCALLTYPE *add_ZoomFactorChanged)(T *, void *, EventRegistrationToken *); \
+	HRESULT (STDMETHODCALLTYPE *remove_ZoomFactorChanged)(T *, EventRegistrationToken); \
+	HRESULT (STDMETHODCALLTYPE *SetBoundsAndZoomFactor)(T *, RECT, double); \
+	HRESULT (STDMETHODCALLTYPE *MoveFocus)(T *, int); \
+	HRESULT (STDMETHODCALLTYPE *add_MoveFocusRequested)(T *, void *, EventRegistrationToken *); \
+	HRESULT (STDMETHODCALLTYPE *remove_MoveFocusRequested)(T *, EventRegistrationToken); \
+	HRESULT (STDMETHODCALLTYPE *add_GotFocus)(T *, void *, EventRegistrationToken *); \
+	HRESULT (STDMETHODCALLTYPE *remove_GotFocus)(T *, EventRegistrationToken); \
+	HRESULT (STDMETHODCALLTYPE *add_LostFocus)(T *, void *, EventRegistrationToken *); \
+	HRESULT (STDMETHODCALLTYPE *remove_LostFocus)(T *, EventRegistrationToken); \
+	HRESULT (STDMETHODCALLTYPE *add_AcceleratorKeyPressed)(T *, void *, EventRegistrationToken *); \
+	HRESULT (STDMETHODCALLTYPE *remove_AcceleratorKeyPressed)(T *, EventRegistrationToken); \
+	HRESULT (STDMETHODCALLTYPE *get_ParentWindow)(T *, HWND *); \
+	HRESULT (STDMETHODCALLTYPE *put_ParentWindow)(T *, HWND); \
+	HRESULT (STDMETHODCALLTYPE *NotifyParentWindowPositionChanged)(T *); \
+	HRESULT (STDMETHODCALLTYPE *Close)(T *); \
+	HRESULT (STDMETHODCALLTYPE *get_CoreWebView2)(T *, ICoreWebView2 **);
+
+typedef struct { WV2_CTRL1_METHODS(ICoreWebView2Controller) } ICoreWebView2ControllerVtbl;
 struct ICoreWebView2Controller { const ICoreWebView2ControllerVtbl *lpVtbl; };
+
+typedef struct {
+	WV2_CTRL1_METHODS(ICoreWebView2Controller2)
+	HRESULT (STDMETHODCALLTYPE *get_DefaultBackgroundColor)(ICoreWebView2Controller2 *, COREWEBVIEW2_COLOR *);
+	HRESULT (STDMETHODCALLTYPE *put_DefaultBackgroundColor)(ICoreWebView2Controller2 *, COREWEBVIEW2_COLOR);
+} ICoreWebView2Controller2Vtbl;
+struct ICoreWebView2Controller2 { const ICoreWebView2Controller2Vtbl *lpVtbl; };
 
 #define WV2_SETTINGS1_METHODS(T) \
 	HRESULT (STDMETHODCALLTYPE *QueryInterface)(T *, REFIID, void **); \
@@ -601,6 +611,9 @@ static const GUID WV2_IID_ICoreWebView2Environment10 = {
 static const GUID WV2_IID_ICoreWebView2EnvironmentOptions = {
 	0x2FDE08A8, 0x1E9A, 0x4766, { 0x8C, 0x05, 0x95, 0xA9, 0xCE, 0xB9, 0xD1, 0xC5 }
 };
+static const GUID WV2_IID_ICoreWebView2Controller2 = {
+	0xC979903E, 0xD4CA, 0x4228, { 0x92, 0xEB, 0x47, 0xEE, 0x3F, 0xA9, 0x6E, 0xAB }
+};
 
 enum {
 	WV2_BDATA_FILE_SYSTEMS  = 1 << 0,
@@ -631,41 +644,68 @@ static bool                     g_wv2_ok = false;
 static HMODULE                  g_wv2_dll = NULL;
 static pfn_CreateEnvWithOptions g_wv2_create_loader = NULL;
 static pfn_CreateEnvInternal    g_wv2_create_internal = NULL;
+static wchar_t                  g_wv2_runtime_ver[128] = {0};
 
-/* Cached environments by profile directory so tabs share one WebView2 env. */
+/* Cached environments by `(profile_dir, proxy)` so tabs share one WebView2 env,
+   while switching proxy mid-session automatically isolates userDataFolder to
+   avoid WebView2 ERROR_INVALID_STATE (0x8007139F). */
 #define WV2_MAX_ENV_CACHE 16
 static struct {
-	char                     *profile;
+	char                     *env_key;
+	char                     *profile_dir;
 	ICoreWebView2Environment *env;
 } g_env_cache[WV2_MAX_ENV_CACHE];
 static int g_env_cache_count = 0;
 
 static ICoreWebView2Environment *
-wv2_env_cache_find (const char *profile)
+wv2_env_cache_find (const char *env_key)
 {
-	const char *key = profile ? profile : "";
+	const char *key = env_key ? env_key : "";
 	for (int i = 0; i < g_env_cache_count; i++) {
-		if (g_env_cache[i].profile && strcmp(g_env_cache[i].profile, key) == 0)
+		if (g_env_cache[i].env_key && strcmp(g_env_cache[i].env_key, key) == 0)
 			return g_env_cache[i].env;
 	}
 	return NULL;
 }
 
+static bool
+wv2_env_cache_has_profile_conflict (const char *profile_dir, const char *env_key)
+{
+	const char *pdir = profile_dir ? profile_dir : "";
+	const char *key = env_key ? env_key : "";
+	for (int i = 0; i < g_env_cache_count; i++) {
+		if (g_env_cache[i].profile_dir
+		    && strcmp(g_env_cache[i].profile_dir, pdir) == 0
+		    && g_env_cache[i].env_key
+		    && strcmp(g_env_cache[i].env_key, key) != 0)
+			return true;
+	}
+	return false;
+}
+
 static void
-wv2_env_cache_put (const char *profile, ICoreWebView2Environment *env)
+wv2_env_cache_put (const char *env_key, const char *profile_dir, ICoreWebView2Environment *env)
 {
 	if (!env)
 		return;
-	const char *key = profile ? profile : "";
+	const char *key = env_key ? env_key : "";
+	const char *pdir = profile_dir ? profile_dir : "";
 	if (wv2_env_cache_find(key) || g_env_cache_count >= WV2_MAX_ENV_CACHE)
 		return;
-	size_t n = strlen(key) + 1;
-	char *copy = malloc(n);
-	if (!copy)
+	size_t kn = strlen(key) + 1;
+	size_t pn = strlen(pdir) + 1;
+	char *kcopy = malloc(kn);
+	char *pcopy = malloc(pn);
+	if (!kcopy || !pcopy) {
+		free(kcopy);
+		free(pcopy);
 		return;
-	memcpy(copy, key, n);
+	}
+	memcpy(kcopy, key, kn);
+	memcpy(pcopy, pdir, pn);
 	env->lpVtbl->AddRef(env);
-	g_env_cache[g_env_cache_count].profile = copy;
+	g_env_cache[g_env_cache_count].env_key = kcopy;
+	g_env_cache[g_env_cache_count].profile_dir = pcopy;
 	g_env_cache[g_env_cache_count].env = env;
 	g_env_cache_count++;
 }
@@ -717,6 +757,8 @@ wv2_try_embedded_from_key (HKEY root, const wchar_t *subkey)
 	}
 	g_wv2_dll = h;
 	g_wv2_create_internal = fn;
+	wcsncpy(g_wv2_runtime_ver, ver, (sizeof(g_wv2_runtime_ver) / sizeof(wchar_t)) - 1);
+	g_wv2_runtime_ver[(sizeof(g_wv2_runtime_ver) / sizeof(wchar_t)) - 1] = L'\0';
 	return true;
 }
 
@@ -905,11 +947,23 @@ env_opt_put_args (ICoreWebView2EnvironmentOptions *self, LPCWSTR val)
 }
 
 static HRESULT STDMETHODCALLTYPE
-env_opt_get_empty (ICoreWebView2EnvironmentOptions *self, LPWSTR *val)
+env_opt_get_null (ICoreWebView2EnvironmentOptions *self, LPWSTR *val)
 {
 	(void) self;
 	if (!val) return E_POINTER;
-	*val = wv2_cotask_dup_w(L"");
+	*val = NULL;
+	return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE
+env_opt_get_target_ver (ICoreWebView2EnvironmentOptions *self, LPWSTR *val)
+{
+	(void) self;
+	if (!val) return E_POINTER;
+	if (g_wv2_create_internal && g_wv2_runtime_ver[0])
+		*val = wv2_cotask_dup_w(g_wv2_runtime_ver);
+	else
+		*val = NULL;
 	return S_OK;
 }
 
@@ -939,8 +993,8 @@ env_opt_put_sso (ICoreWebView2EnvironmentOptions *self, BOOL val)
 static const ICoreWebView2EnvironmentOptionsVtbl g_env_opt_vtbl = {
 	env_opt_qi, env_opt_addref, env_opt_release,
 	env_opt_get_args, env_opt_put_args,
-	env_opt_get_empty, env_opt_put_noop,
-	env_opt_get_empty, env_opt_put_noop,
+	env_opt_get_null, env_opt_put_noop,
+	env_opt_get_target_ver, env_opt_put_noop,
 	env_opt_get_sso, env_opt_put_sso
 };
 
@@ -1134,6 +1188,7 @@ struct egfx_wv {
 	HWND                       hwnd;
 	ICoreWebView2Environment  *env;
 	ICoreWebView2Controller   *ctrl;
+	ICoreWebView2Controller2  *ctrl2;
 	ICoreWebView2             *view;
 	ICoreWebView2_4           *view4;
 	ICoreWebView2_8           *view8;
@@ -1157,6 +1212,7 @@ struct egfx_wv {
 	wchar_t                  **res_filters;
 	size_t                     res_filter_count;
 	bool                       ephemeral;
+	bool                       env_retried_isolated;
 	int64_t                    next_req_id;
 	wv2_pending_t             *pending;
 	wv2_download_t            *downloads;
@@ -2294,6 +2350,19 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 
 	wv->ctrl = ctrl;
 	ctrl->lpVtbl->AddRef(ctrl);
+	{
+		void *c2_out = NULL;
+		if (SUCCEEDED(ctrl->lpVtbl->QueryInterface(
+		                  ctrl, &WV2_IID_ICoreWebView2Controller2, &c2_out))
+		    && c2_out) {
+			wv->ctrl2 = (ICoreWebView2Controller2 *) c2_out;
+			if (wv->pending_color_scheme
+			    && strcmp(wv->pending_color_scheme, "dark") == 0) {
+				COREWEBVIEW2_COLOR dark_bg = { 255, 24, 26, 27 };
+				wv->ctrl2->lpVtbl->put_DefaultBackgroundColor(wv->ctrl2, dark_bg);
+			}
+		}
+	}
 	ctrl->lpVtbl->get_CoreWebView2(ctrl, &wv->view);
 
 	RECT r = { 0, 0, wv->last_w > 0 ? wv->last_w : 640, wv->last_h > 0 ? wv->last_h : 480 };
@@ -2467,6 +2536,79 @@ wv2_start_controller (egfx_wv_t *wv, ICoreWebView2Environment *env)
 	return SUCCEEDED(hr);
 }
 
+static bool
+wv2_format_proxy_arg (const char *raw_proxy, char *out, size_t cap)
+{
+	if (!raw_proxy || !out || cap < 32)
+		return false;
+	while (*raw_proxy && isspace((unsigned char) *raw_proxy))
+		raw_proxy++;
+	size_t len = strlen(raw_proxy);
+	while (len > 0 && isspace((unsigned char) raw_proxy[len - 1]))
+		len--;
+	while (len > 0 && raw_proxy[len - 1] == '/')
+		len--;
+	if (len == 0)
+		return false;
+	if (len == 6 && strncmp(raw_proxy, "direct", 6) == 0) {
+		snprintf(out, cap, "--no-proxy-server");
+		return true;
+	}
+	char clean[512];
+	if (len >= sizeof clean)
+		len = sizeof(clean) - 1;
+	size_t o = 0;
+	for (size_t i = 0; i < len; i++) {
+		unsigned char c = (unsigned char) raw_proxy[i];
+		if (c < 0x21 || c == '"')
+			continue;
+		clean[o++] = (char) c;
+	}
+	clean[o] = '\0';
+	if (o == 0)
+		return false;
+	snprintf(out, cap, "--proxy-server=%s", clean);
+	return true;
+}
+
+static char *
+wv2_build_isolated_data_dir (const char *profile_dir, const char *proxy)
+{
+	char suffix[48];
+	if (proxy && proxy[0]) {
+		uint64_t h = egfx_wv_fnv1a_64(proxy);
+		snprintf(suffix, sizeof suffix, "wv2-proxy-%016llx",
+		         (unsigned long long) h);
+	} else {
+		snprintf(suffix, sizeof suffix, "wv2-direct");
+	}
+	if (profile_dir && profile_dir[0]) {
+		size_t plen = strlen(profile_dir);
+		while (plen > 0 && (profile_dir[plen - 1] == '\\' || profile_dir[plen - 1] == '/'))
+			plen--;
+		size_t cap = plen + strlen(suffix) + 4;
+		char *buf = malloc(cap);
+		if (!buf)
+			return NULL;
+		snprintf(buf, cap, "%.*s\\%s", (int) plen, profile_dir, suffix);
+		return buf;
+	}
+	char tmp[MAX_PATH] = {0};
+	DWORD n = GetTempPathA(MAX_PATH, tmp);
+	if (n == 0 || n >= MAX_PATH)
+		return NULL;
+	while (n > 0 && (tmp[n - 1] == '\\' || tmp[n - 1] == '/'))
+		n--;
+	size_t cap = (size_t) n + strlen(suffix) + 16;
+	char *buf = malloc(cap);
+	if (!buf)
+		return NULL;
+	snprintf(buf, cap, "%.*s\\egfx-%s", (int) n, tmp, suffix);
+	return buf;
+}
+
+static HRESULT wv2_launch_env (egfx_wv_t *wv, const char *data_dir, const char *proxy);
+
 static HRESULT STDMETHODCALLTYPE
 env_invoke (void *self, void *hr_as_ptr, void *env_ptr)
 {
@@ -2474,9 +2616,41 @@ env_invoke (void *self, void *hr_as_ptr, void *env_ptr)
 	HRESULT hr = (HRESULT) (intptr_t) hr_as_ptr;
 	ICoreWebView2Environment *env = (ICoreWebView2Environment *) env_ptr;
 	egfx_wv_t *wv = h->wv;
-	if (!wv || wv->destroyed || FAILED(hr) || !env)
+	if (!wv || wv->destroyed)
 		return S_OK;
-	wv2_env_cache_put(wv->env_key ? wv->env_key : wv->profile_dir, env);
+	if (FAILED(hr) || !env) {
+		/* ERROR_INVALID_STATE (0x8007139F): userDataFolder already in use
+		   with different browser arguments (e.g. another proxy or process).
+		   Retry once with a proxy-scoped subfolder. */
+		if (hr == (HRESULT) 0x8007139FL && !wv->env_retried_isolated) {
+			wv->env_retried_isolated = true;
+			char *iso = wv2_build_isolated_data_dir(wv->profile_dir, wv->proxy);
+			if (iso) {
+				HRESULT rhr = wv2_launch_env(wv, iso, wv->proxy);
+				free(iso);
+				if (SUCCEEDED(rhr))
+					return S_OK;
+				hr = rhr;
+			}
+		}
+		if (wv->cbs.on_load_error) {
+			char msg[320];
+			if (wv->proxy && wv->proxy[0])
+				snprintf(msg, sizeof msg,
+				         "WebView2 environment failed with proxy \"%s\" (HRESULT 0x%08lX)",
+				         wv->proxy, (unsigned long) hr);
+			else
+				snprintf(msg, sizeof msg,
+				         "WebView2 environment initialization failed (HRESULT 0x%08lX)",
+				         (unsigned long) hr);
+			wv->cbs.on_load_error(wv->cb_ctx,
+			                      wv->pending_url ? wv->pending_url : "",
+			                      (int) hr, msg, false, false);
+		}
+		return S_OK;
+	}
+	wv2_env_cache_put(wv->env_key ? wv->env_key : wv->profile_dir,
+	                  wv->profile_dir, env);
 	wv2_start_controller(wv, env);
 	return S_OK;
 }
@@ -2484,6 +2658,43 @@ env_invoke (void *self, void *hr_as_ptr, void *env_ptr)
 static const wv2_generic_vtbl_t g_env_vtbl = {
 	gen_qi, gen_addref, gen_release, env_invoke
 };
+
+static HRESULT
+wv2_launch_env (egfx_wv_t *wv, const char *data_dir, const char *proxy)
+{
+	wv2_handler_env_t *eh = calloc(1, sizeof *eh);
+	if (!eh)
+		return E_OUTOFMEMORY;
+	eh->lpVtbl = &g_env_vtbl;
+	eh->ref = 1;
+	eh->wv = wv;
+	if (wv->h_env)
+		wv->h_env->wv = NULL;
+	wv->h_env = eh;
+
+	wv2_env_options_t *env_opts = NULL;
+	char arg_buf[600];
+	if (wv2_format_proxy_arg(proxy, arg_buf, sizeof arg_buf)) {
+		env_opts = calloc(1, sizeof *env_opts);
+		if (env_opts) {
+			env_opts->lpVtbl = &g_env_opt_vtbl;
+			env_opts->ref = 1;
+			env_opts->additional_args = utf8_to_wide(arg_buf);
+		}
+	}
+
+	wchar_t *wprof = (data_dir && data_dir[0]) ? utf8_to_wide(data_dir) : NULL;
+	HRESULT hr = E_FAIL;
+	if (g_wv2_create_loader)
+		hr = g_wv2_create_loader(NULL, wprof, env_opts, eh);
+	else if (g_wv2_create_internal)
+		hr = g_wv2_create_internal(TRUE, 0, wprof, env_opts, eh);
+	free(wprof);
+	if (env_opts)
+		env_opts->lpVtbl->Release((ICoreWebView2EnvironmentOptions *) env_opts);
+	eh->lpVtbl->Release(eh);
+	return hr;
+}
 
 /* -------------------------------------------------------------------------
    Public C backend implementation
@@ -2538,6 +2749,8 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 		wv->user_agent = wv2_strdup(cfg_in->user_agent);
 	if (proxy[0])
 		wv->proxy = wv2_strdup(proxy);
+	if (cfg_in && cfg_in->color_scheme && cfg_in->color_scheme[0])
+		wv->pending_color_scheme = wv2_strdup(cfg_in->color_scheme);
 	if (cfg_in)
 		wv->ephemeral = cfg_in->ephemeral;
 
@@ -2554,6 +2767,7 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 			free(wv->download_dir);
 			free(wv->proxy);
 			free(wv->user_agent);
+			free(wv->pending_color_scheme);
 			free(wv);
 			return NULL;
 		}
@@ -2562,46 +2776,25 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 		return wv;
 	}
 
-	wv2_handler_env_t *eh = calloc(1, sizeof *eh);
-	if (!eh) {
-		free(wv->profile_dir);
-		free(wv->env_key);
-		free(wv->download_dir);
-		free(wv->proxy);
-		free(wv->user_agent);
-		free(wv);
-		return NULL;
-	}
-	eh->lpVtbl = &g_env_vtbl;
-	eh->ref = 1;
-	eh->wv = wv;
-	wv->h_env = eh;
-
-	wv2_env_options_t *env_opts = NULL;
-	if (proxy[0]) {
-		env_opts = calloc(1, sizeof *env_opts);
-		if (env_opts) {
-			env_opts->lpVtbl = &g_env_opt_vtbl;
-			env_opts->ref = 1;
-			char arg_buf[600];
-			if (strcmp(proxy, "direct") == 0)
-				snprintf(arg_buf, sizeof arg_buf, "--no-proxy-server");
-			else
-				snprintf(arg_buf, sizeof arg_buf, "--proxy-server=%s", proxy);
-			env_opts->additional_args = utf8_to_wide(arg_buf);
+	char *isolated_dir = NULL;
+	const char *use_dir = profile_dir;
+	if (wv2_env_cache_has_profile_conflict(profile_dir, wv->env_key ? wv->env_key : profile_dir)) {
+		isolated_dir = wv2_build_isolated_data_dir(profile_dir, proxy);
+		if (isolated_dir) {
+			use_dir = isolated_dir;
+			wv->env_retried_isolated = true;
 		}
 	}
 
-	wchar_t *wprof = (profile_dir && profile_dir[0]) ? utf8_to_wide(profile_dir) : NULL;
-	HRESULT hr = E_FAIL;
-	if (g_wv2_create_loader)
-		hr = g_wv2_create_loader(NULL, wprof, env_opts, eh);
-	else if (g_wv2_create_internal)
-		hr = g_wv2_create_internal(TRUE, 0, wprof, env_opts, eh);
-	free(wprof);
-	if (env_opts)
-		env_opts->lpVtbl->Release((ICoreWebView2EnvironmentOptions *) env_opts);
-	eh->lpVtbl->Release(eh);
+	HRESULT hr = wv2_launch_env(wv, use_dir, proxy);
+	if (FAILED(hr) && !wv->env_retried_isolated) {
+		wv->env_retried_isolated = true;
+		free(isolated_dir);
+		isolated_dir = wv2_build_isolated_data_dir(profile_dir, proxy);
+		if (isolated_dir)
+			hr = wv2_launch_env(wv, isolated_dir, proxy);
+	}
+	free(isolated_dir);
 
 	if (FAILED(hr)) {
 		wv->destroyed = true;
@@ -2610,6 +2803,7 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 		free(wv->download_dir);
 		free(wv->proxy);
 		free(wv->user_agent);
+		free(wv->pending_color_scheme);
 		free(wv);
 		return NULL;
 	}
@@ -2670,6 +2864,10 @@ egfx_wv_destroy (egfx_wv_t *wv)
 		wv->view->lpVtbl->Stop(wv->view);
 		wv->view->lpVtbl->Release(wv->view);
 		wv->view = NULL;
+	}
+	if (wv->ctrl2) {
+		wv->ctrl2->lpVtbl->Release(wv->ctrl2);
+		wv->ctrl2 = NULL;
 	}
 	if (wv->ctrl) {
 		wv->ctrl->lpVtbl->Close(wv->ctrl);
@@ -3303,6 +3501,12 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 {
 	if (!wv || wv->destroyed)
 		return false;
+	if (wv->ctrl2) {
+		COREWEBVIEW2_COLOR bg = (scheme && strcmp(scheme, "dark") == 0)
+			? (COREWEBVIEW2_COLOR){ 255, 24, 26, 27 }
+			: (COREWEBVIEW2_COLOR){ 255, 255, 255, 255 };
+		wv->ctrl2->lpVtbl->put_DefaultBackgroundColor(wv->ctrl2, bg);
+	}
 	if (!wv->view13) {
 		free(wv->pending_color_scheme);
 		wv->pending_color_scheme = (scheme && scheme[0]) ? wv2_strdup(scheme) : NULL;

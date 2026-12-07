@@ -34,6 +34,7 @@ typedef struct {
 	const char *download_dir;
 	const char *user_agent;
 	const char *proxy;
+	const char *color_scheme;
 	bool        emacs_file_chooser;
 	bool        ephemeral;
 } egfx_wv_config_t;

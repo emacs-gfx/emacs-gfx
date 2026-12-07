@@ -1625,7 +1625,8 @@ Avoids entering recursive minibuffer prompts synchronously inside the
                    egfx-browser-file-chooser-style
                    egfx-browser--private
                    egfx-browser--user-agent
-                   egfx-browser--proxy)))
+                   egfx-browser--proxy
+                   (symbol-name (egfx-browser--dark-mode-effective buf)))))
           (setq egfx-browser--canvas cv
                 egfx-browser--pending-load nil
                 egfx-browser--suspended nil
@@ -1979,7 +1980,8 @@ PROFILE-NAME selects the isolated profile (defaults to active profile)."
                    egfx-browser-file-chooser-style
                    egfx-browser--private
                    egfx-browser--user-agent
-                   egfx-browser--proxy)))
+                   egfx-browser--proxy
+                   (symbol-name (egfx-browser--dark-mode-effective buf)))))
           (setq egfx-browser--canvas cv)
           (if cv
               (progn

@@ -180,6 +180,7 @@ typedef struct {
 	void        (*soup_cookie_free)(void *cookie);
 	void       *(*wk_view_new_with_ctx)(void *ctx);
 	void       *(*wk_view_new)(void);
+	void        (*wk_view_set_bg_color)(void *wv, const void *rgba);
 	void       *(*wk_view_get_settings)(void *wv);
 	void        (*wk_settings_set_ua)(void *settings, const char *ua);
 	void        (*wk_settings_set_dev_extras)(void *settings, int enabled);
@@ -404,6 +405,7 @@ wk_ensure_loaded (void)
 	OPT(soup_cookie_free, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_free");
 	OPT(wk_view_new_with_ctx, g_wk.lib_wk, NULL, "webkit_web_view_new_with_context");
 	REQ(wk_view_new, g_wk.lib_wk, NULL, "webkit_web_view_new");
+	OPT(wk_view_set_bg_color, g_wk.lib_wk, NULL, "webkit_web_view_set_background_color");
 	OPT(wk_view_get_settings, g_wk.lib_wk, NULL, "webkit_web_view_get_settings");
 	OPT(wk_settings_set_ua, g_wk.lib_wk, NULL, "webkit_settings_set_user_agent");
 	OPT(wk_settings_set_dev_extras, g_wk.lib_wk, NULL, "webkit_settings_set_enable_developer_extras");
@@ -1462,6 +1464,8 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 		if (st)
 			g_wk.wk_settings_set_ua(st, cfg_in->user_agent);
 	}
+	if (cfg_in && cfg_in->color_scheme && cfg_in->color_scheme[0])
+		egfx_wv_set_color_scheme(wv, cfg_in->color_scheme);
 
 	/* Link into active instance list for download routing. */
 	wv->next_live = g_live_wvs;
@@ -2267,11 +2271,18 @@ egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js, const char *end_j
 bool
 egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 {
-	(void) scheme;
 	if (!wv || wv->destroyed || !wv->webview)
 		return false;
-	/* WebKitGTK follows the desktop GTK theme; per-page color-scheme and
-	   adaptive dark stylesheet are applied via `window.__egfxBridge'. */
+	if (g_wk.wk_view_set_bg_color) {
+		typedef struct { double red, green, blue, alpha; } egfx_gdk_rgba_t;
+		if (scheme && strcmp(scheme, "dark") == 0) {
+			egfx_gdk_rgba_t dark = { 0.094, 0.102, 0.106, 1.0 };
+			g_wk.wk_view_set_bg_color(wv->webview, &dark);
+		} else if (scheme && strcmp(scheme, "light") == 0) {
+			egfx_gdk_rgba_t light = { 1.0, 1.0, 1.0, 1.0 };
+			g_wk.wk_view_set_bg_color(wv->webview, &light);
+		}
+	}
 	return true;
 }
 

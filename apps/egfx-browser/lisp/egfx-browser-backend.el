@@ -137,7 +137,8 @@ Optional FEATURES overrides `system-configuration-features' for testing."
     (apply #'egfx-native-call canvas method args)))
 
 (defun egfx-browser--encode-init-args (profile-dir download-dir file-chooser-style
-                                                   &optional ephemeral user-agent proxy)
+                                                   &optional ephemeral user-agent proxy
+                                                   color-scheme)
   "Encode structured `init_args' for the native `egfx-webview' provider."
   (let ((lines nil))
     (when (and (not ephemeral) (stringp profile-dir) (not (string-empty-p profile-dir)))
@@ -152,11 +153,13 @@ Optional FEATURES overrides `system-configuration-features' for testing."
       (push (concat "user_agent=" (replace-regexp-in-string "[\r\n]+" " " user-agent)) lines))
     (when (and (stringp proxy) (not (string-empty-p proxy)))
       (push (concat "proxy=" (replace-regexp-in-string "[\r\n]+" "" proxy)) lines))
+    (when (and (stringp color-scheme) (not (string-empty-p color-scheme)))
+      (push (concat "color_scheme=" (replace-regexp-in-string "[\r\n]+" "" color-scheme)) lines))
     (mapconcat #'identity (nreverse lines) "\n")))
 
 (defun egfx-browser--mount-canvas (window profile-dir on-event
                                           &optional download-dir file-chooser-style
-                                          ephemeral user-agent proxy)
+                                          ephemeral user-agent proxy color-scheme)
   "Mount an `egfx-canvas' hosting `egfx-webview' in WINDOW.
 PROFILE-DIR selects persistent cookie/storage location, DOWNLOAD-DIR sets the
 default download destination, FILE-CHOOSER-STYLE selects `native' or `emacs'
@@ -198,7 +201,7 @@ available."
         (ignore-errors (make-directory download-dir t)))
       (let* ((init-args (egfx-browser--encode-init-args
                          profile-dir download-dir file-chooser-style
-                         ephemeral user-agent proxy))
+                         ephemeral user-agent proxy color-scheme))
              (cv (egfx-canvas
                   :in window
                   :backend backend
