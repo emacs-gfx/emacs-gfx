@@ -2577,7 +2577,7 @@ wv2_doc_pip_open (egfx_wv_t *wv, ICoreWebView2NewWindowRequestedEventArgs *ea)
 		wc.cbSize = sizeof wc;
 		wc.lpfnWndProc = wv2_doc_pip_wndproc;
 		wc.hInstance = hinst;
-		wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+		wc.hCursor = LoadCursorW(NULL, (LPCWSTR) (ULONG_PTR) 32512);
 		wc.hbrBackground = CreateSolidBrush(RGB(20, 22, 26));
 		wc.lpszClassName = L"EgfxDocPipClass";
 		RegisterClassExW(&wc);
