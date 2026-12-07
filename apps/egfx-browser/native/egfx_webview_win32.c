@@ -2590,12 +2590,34 @@ wv2_doc_pip_open (egfx_wv_t *wv, ICoreWebView2NewWindowRequestedEventArgs *ea)
 	if (FAILED(ea->lpVtbl->GetDeferral(ea, &def)) || !def)
 		return false;
 
-	int cw = wv->doc_pip_w > 0 ? wv->doc_pip_w : 560;
-	int ch = wv->doc_pip_h > 0 ? wv->doc_pip_h : 340;
+	int css_w = wv->doc_pip_w > 0 ? wv->doc_pip_w : 560;
+	int css_h = wv->doc_pip_h > 0 ? wv->doc_pip_h : 340;
+	UINT dpi = 96;
+	HMODULE u32 = GetModuleHandleW(L"user32.dll");
+	if (u32) {
+		typedef UINT (WINAPI *get_dpi_fn)(HWND);
+		get_dpi_fn gdw = (get_dpi_fn) (void *) GetProcAddress(u32, "GetDpiForWindow");
+		if (gdw && wv->hwnd) {
+			UINT d = gdw(wv->hwnd);
+			if (d >= 96 && d <= 480)
+				dpi = d;
+		}
+	}
+	int cw = (int) (((long long) css_w * dpi + 48) / 96);
+	int ch = (int) (((long long) css_h * dpi + 48) / 96);
 	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME;
 	DWORD exstyle = WS_EX_TOPMOST;
 	RECT adj = { 0, 0, cw, ch };
-	AdjustWindowRectEx(&adj, style, FALSE, exstyle);
+	if (u32) {
+		typedef BOOL (WINAPI *adj_dpi_fn)(LPRECT, DWORD, BOOL, DWORD, UINT);
+		adj_dpi_fn adf = (adj_dpi_fn) (void *) GetProcAddress(u32, "AdjustWindowRectExForDpi");
+		if (adf)
+			adf(&adj, style, FALSE, exstyle, dpi);
+		else
+			AdjustWindowRectEx(&adj, style, FALSE, exstyle);
+	} else {
+		AdjustWindowRectEx(&adj, style, FALSE, exstyle);
+	}
 	int ww = adj.right - adj.left;
 	int wh = adj.bottom - adj.top;
 
@@ -2606,8 +2628,13 @@ wv2_doc_pip_open (egfx_wv_t *wv, ICoreWebView2NewWindowRequestedEventArgs *ea)
 	mi.cbSize = sizeof mi;
 	if (mon && GetMonitorInfoW(mon, &mi))
 		wa = mi.rcWork;
-	int px = wa.right - ww - 24;
-	int py = wa.bottom - wh - 24;
+	int margin = (int) ((24LL * dpi + 48) / 96);
+	if (ww > (wa.right - wa.left) - margin)
+		ww = (wa.right - wa.left) - margin;
+	if (wh > (wa.bottom - wa.top) - margin)
+		wh = (wa.bottom - wa.top) - margin;
+	int px = wa.right - ww - margin;
+	int py = wa.bottom - wh - margin;
 	if (px < wa.left + 8) px = wa.left + 8;
 	if (py < wa.top + 8) py = wa.top + 8;
 
