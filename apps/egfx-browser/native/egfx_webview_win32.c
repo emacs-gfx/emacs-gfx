@@ -2532,6 +2532,8 @@ static LRESULT CALLBACK
 wv2_doc_pip_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
 	wv2_doc_pip_t *dp = (wv2_doc_pip_t *) GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+	if (msg == WM_ERASEBKGND)
+		return 1;
 	if (msg == WM_SIZE && dp && dp->ctrl) {
 		RECT rc;
 		GetClientRect(hwnd, &rc);
@@ -2578,7 +2580,7 @@ wv2_doc_pip_open (egfx_wv_t *wv, ICoreWebView2NewWindowRequestedEventArgs *ea)
 		wc.lpfnWndProc = wv2_doc_pip_wndproc;
 		wc.hInstance = hinst;
 		wc.hCursor = LoadCursorW(NULL, (LPCWSTR) (ULONG_PTR) 32512);
-		wc.hbrBackground = CreateSolidBrush(RGB(20, 22, 26));
+		wc.hbrBackground = NULL;
 		wc.lpszClassName = L"EgfxDocPipClass";
 		RegisterClassExW(&wc);
 		g_doc_pip_cls_reg = true;
