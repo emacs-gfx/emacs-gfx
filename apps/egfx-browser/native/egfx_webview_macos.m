@@ -1503,6 +1503,16 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 			if (@available(macOS 12.3, *))
 				cfg.preferences.elementFullscreenEnabled = YES;
 		}
+		/* macOS WKWebView disables HTML5/WebKit Picture-in-Picture by default
+		   unless WKPreferences enables allowsPictureInPictureMediaPlayback. */
+		@try {
+			if ([cfg.preferences respondsToSelector:NSSelectorFromString(@"_setAllowsPictureInPictureMediaPlayback:")])
+				[cfg.preferences setValue:@YES forKey:@"allowsPictureInPictureMediaPlayback"];
+			if ([cfg.preferences respondsToSelector:NSSelectorFromString(@"_setFullScreenEnabled:")])
+				[cfg.preferences setValue:@YES forKey:@"fullScreenEnabled"];
+		} @catch (NSException *ignored) {
+			(void) ignored;
+		}
 		if (wv->ephemeral) {
 			cfg.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
 		} else if (profile_dir && profile_dir[0]) {
