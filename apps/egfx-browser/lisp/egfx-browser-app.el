@@ -912,9 +912,15 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                                    (not (string-empty-p (string-trim egfx-browser--title)))))
                    (has-url (and (stringp egfx-browser--url)
                                  (not (string-empty-p egfx-browser--url))))
+                   (show-url-p (if (eq egfx-browser-tab-show-url 'auto)
+                                   (not (eq egfx-browser-tab-width-mode 'equal))
+                                 egfx-browser-tab-show-url))
+                   (url-allowed (or (not (eq style 'compact)) show-url-p))
                    (title-raw (if has-title
                                   (string-trim egfx-browser--title)
-                                (if has-url egfx-browser--url (egfx-browser--short-host egfx-browser--url))))
+                                (if (and has-url url-allowed)
+                                    egfx-browser--url
+                                  (egfx-browser--short-host egfx-browser--url))))
                    (badge-tail (if badge (concat badge pl-sp) ""))
                    (tight-tty (and (not gui-p) (<= budget 12)))
                    (lead-pad (if tight-tty "" (if (or gui-p (> budget 16)) pl-pad pl-sp)))
@@ -931,7 +937,6 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                                     (if tight-tty 0 1)
                                     (string-width (string-replace "%%" "%" pill-tail)))))
                    (inner-budget (max (if tight-tty 1 3) (- budget fixed-cols)))
-                   (url-allowed (or (not (eq style 'compact)) egfx-browser-tab-show-url))
                    (show-url-tail (and url-allowed has-title has-url (>= inner-budget 36)))
                    (title-cap (if show-url-tail
                                   (min 38 (max 12 (/ (* inner-budget 42) 100)))

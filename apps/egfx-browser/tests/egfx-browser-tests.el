@@ -1846,13 +1846,15 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
             (let ((hl (egfx-browser-test--header-line)))
               (should (string-match-p "ChatGPT" hl))
               (should-not (string-match-p "https://chatgpt\\.com" hl))))
-          ;; Equal-width mode keeps header-line width stable across switching tabs
-          (let ((egfx-browser-tab-width-mode 'equal)
-                (egfx-browser-tab-show-url nil))
-            (let ((w1 (string-width (egfx-browser-test--header-line)))
-                  (w2 (with-current-buffer b2
-                        (string-width (egfx-browser-test--header-line)))))
-              (should (<= (abs (- w1 w2)) 2))))
+          ;; Equal-width mode alone (with default `egfx-browser-tab-show-url' = `auto')
+          ;; automatically hides inline URL and keeps header-line width stable across tabs
+          (let ((egfx-browser-tab-width-mode 'equal))
+            (let ((hl1 (egfx-browser-test--header-line))
+                  (hl2 (with-current-buffer b2
+                         (egfx-browser-test--header-line))))
+              (should (string-match-p "ChatGPT" hl1))
+              (should-not (string-match-p "https://chatgpt\\.com" hl1))
+              (should (<= (abs (- (string-width hl1) (string-width hl2))) 2))))
           ;; Copy selection queries `window.__egfxBridge.selectedText'
           (setq calls nil)
           (egfx-browser-copy-selection)

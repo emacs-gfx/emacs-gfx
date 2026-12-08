@@ -94,23 +94,29 @@ The top of every browser window always keeps a single `header-line' toolbar:
                  (const :tag "Pin icon with short title" icon-title))
   :group 'egfx-browser)
 
-(defcustom egfx-browser-tab-show-url t
-  "When non-nil, show the page URL beside the title in the active compact tab.
-Set to nil to render compact tabs with title only so switching tabs does not
-expand the active tab with an inline URL (URLs remain editable via `O' / `s-l'
-or by clicking the active tab)."
-  :type 'boolean
+(defcustom egfx-browser-tab-show-url 'auto
+  "Whether to show the page URL beside the title in the active compact tab.
+- `auto': Show the inline URL in `adaptive' width mode and hide it
+  automatically in `equal' width mode (default).
+- t: Always show the inline URL when space permits.
+- nil: Never show the inline URL in compact tabs (URLs remain editable in
+  the minibuffer via `O' / `s-l' or by clicking the active tab)."
+  :type '(choice (const :tag "Auto (show in adaptive, hide in equal)" auto)
+                 (const :tag "Always show" t)
+                 (const :tag "Never show" nil))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-tab-width-mode 'adaptive
   "How compact inline tabs allocate width inside the top `header-line'.
-- `adaptive': Active tab expands for title/URL while inactive tabs fit their
-  titles up to `egfx-browser-tab-max-width' (Safari-style, default).
-- `equal': Every unpinned tab (active and inactive alike) receives the exact
-  same fixed width, equally dividing the strip so switching tabs causes zero
-  horizontal jitter (Chrome-style)."
+- `adaptive': Active tab expands to show full title and URL while inactive
+  tabs fit their titles up to `egfx-browser-tab-max-width' (Safari-style,
+  default).
+- `equal': Every unpinned tab (active and inactive alike) keeps the exact
+  same fixed width, hides the inline URL by default (when
+  `egfx-browser-tab-show-url' is `auto'), and avoids horizontal jitter on
+  tab switch (clicking the active tab still edits the URL in the minibuffer)."
   :type '(choice (const :tag "Adaptive (active tab expands)" adaptive)
-                 (const :tag "Equal width (zero tab-switch jitter)" equal))
+                 (const :tag "Equal width (fixed width, no inline URL)" equal))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-popover-auto-search t
