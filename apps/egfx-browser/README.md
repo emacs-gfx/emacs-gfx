@@ -1,7 +1,7 @@
 # egfx-browser
 
 <p>
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io/egfx-browser/">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">ELPA Archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io/egfx-browser/">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">egfx Archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
 </p>
 
 > **Read-only projection.** This repository mirrors `apps/egfx-browser/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Please open all issues and pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
@@ -27,7 +27,7 @@ Cross-platform native GUI web browser inside GNU Emacs 29.1+.
 
 ## Installation
 
-### Option 1: Official ELPA Package Archive (Recommended)
+### Option 1: egfx Package Archive (Recommended)
 
 Installs `egfx` and `egfx-browser` automatically via Emacs's built-in `package.el` (no local C compiler needed when paired with prebuilt native binaries):
 

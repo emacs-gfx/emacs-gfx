@@ -26,7 +26,7 @@ description: 基于 egfx 纯原生容器的跨平台 Emacs 内嵌浏览器（WKW
 
 ## 快速开始
 
-推荐通过[官方 ELPA 软件源](https://emacs-gfx.github.io/packages/)一键安装（配合预编译原生模块，无需本机 C 编译器）：
+推荐通过 [egfx 归档源](https://emacs-gfx.github.io/packages/)一键安装（配合预编译原生模块，无需本机 C 编译器）：
 
 ```elisp
 (add-to-list 'package-archives '("egfx" . "https://emacs-gfx.github.io/packages/") t)

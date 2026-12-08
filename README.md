@@ -11,14 +11,14 @@
 
 <p align="center">
   <a href="https://emacs-gfx.github.io"><img src="https://img.shields.io/badge/docs-emacs--gfx.github.io-0284c7" alt="Documentation"></a>
-  <a href="https://emacs-gfx.github.io/packages/"><img src="https://img.shields.io/badge/ELPA-emacs--gfx.github.io%2Fpackages-0284c7" alt="ELPA Archive"></a>
+  <a href="https://emacs-gfx.github.io/packages/"><img src="https://img.shields.io/badge/egfx_archive-emacs--gfx.github.io%2Fpackages-0284c7" alt="egfx Archive"></a>
   <img src="https://img.shields.io/badge/Emacs-29.1%2B-0284c7" alt="Emacs 29.1+">
   <a href="https://t.me/vhkdzszh"><img src="https://img.shields.io/badge/Telegram-@vhkdzszh-26A5E4?logo=telegram&logoColor=white" alt="Telegram channel"></a>
   <a href="https://t.me/+4X48uOJC0KBkOWY1"><img src="https://img.shields.io/badge/Group-Telegram-26A5E4?logo=telegram&logoColor=white" alt="Telegram group"></a>
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io">Website &amp; Manual</a> · <a href="https://emacs-gfx.github.io/packages/">ELPA Archive</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io">Website &amp; Manual</a> · <a href="https://emacs-gfx.github.io/packages/">egfx Archive</a>
 </p>
 
 **Emacs GFX (`egfx`)** is the official monorepo for a standalone, hardware-accelerated native graphics engine, zero-copy OS child-view container host, native GUI web browser, and cross-platform 60 FPS game ecosystem for stock **GNU Emacs 29.1+**.
@@ -92,7 +92,7 @@ All five layered game packages project together to **[emacs-gfx/egfx-games](http
 
 ## Quick Start
 
-### Option 1: Official ELPA Package Archive (Recommended)
+### Option 1: egfx Package Archive (Recommended)
 
 Install any package directly with Emacs's built-in `package.el` from **`https://emacs-gfx.github.io/packages/`** — no local C or Rust toolchain required when paired with prebuilt native binaries:
 
@@ -141,7 +141,7 @@ make check
 ## Documentation & Contributing
 
 - **Online Manual & Showcase**: [https://emacs-gfx.github.io](https://emacs-gfx.github.io) (English & 简体中文)
-- **Official ELPA Archive**: [https://emacs-gfx.github.io/packages/](https://emacs-gfx.github.io/packages/)
+- **egfx Package Archive**: [https://emacs-gfx.github.io/packages/](https://emacs-gfx.github.io/packages/)
 - **Game Ecosystem Guide**: [Game Ecosystem & EGFX ARCADE](https://emacs-gfx.github.io/game-ecosystem/) · [Building Games with `egfx-game`](https://emacs-gfx.github.io/egfx-game/) · [Adding Games to EGFX ARCADE](docs/adding-games.md)
 - **Native Provider Guide (C / Rust)**: [Native Providers](https://emacs-gfx.github.io/native-providers/)
 - **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for monorepo layout, checks (`make check`, `make archive`, `make site-build`), and commit conventions.

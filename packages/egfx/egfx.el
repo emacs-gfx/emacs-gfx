@@ -265,7 +265,7 @@
 ;;;###autoload (autoload 'egfx-install-all-native "egfx" nil t)
 ;;
 ;; Variable: egfx-install-archive-url
-;; HTTPS URL or local directory path of the official Emacs GFX ELPA archive.
+;; HTTPS URL or local directory path of the `egfx' package archive.
 ;;
 ;; Variable: egfx-install-auto-native
 ;; When non-nil, automatically download and verify prebuilt native modules during install/update.
@@ -277,7 +277,7 @@
 ;; Catalog of official Emacs GFX packages managed by `egfx-install'.
 ;;
 ;; Function: egfx-install (&optional package no-open)
-;; Install Emacs GFX PACKAGE from the official ELPA archive and open it.
+;; Install Emacs GFX PACKAGE from the `egfx' package archive and open it.
 ;;;###autoload (autoload 'egfx-install "egfx" nil t)
 ;;
 ;; Function: egfx-install-ensure (packages &optional refresh)

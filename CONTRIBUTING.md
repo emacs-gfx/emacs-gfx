@@ -11,7 +11,7 @@ All first-party EGFX packages, native C/Objective-C/Win32/Linux/Rust backends, n
 - `packages/egfx-wgpu/` — zero-copy Rust `wgpu` direct-GPU provider, 16K 2D sprite batching, 3D meshes, Post-FX, and live WGSL shaders (projected to **[emacs-gfx/egfx-wgpu](https://github.com/emacs-gfx/egfx-wgpu)**).
 - `apps/egfx-browser/` — native OS WebView browser built on `egfx` containers (projected to **[emacs-gfx/egfx-browser](https://github.com/emacs-gfx/egfx-browser)**).
 - `games/` — layered 60 FPS game ecosystem (`egfx-game`, `egfx-retro`, `egfx-doom`, `egfx-bevy`, `egfx-arcade`, projected together to **[emacs-gfx/egfx-games](https://github.com/emacs-gfx/egfx-games)**).
-- `scripts/build-elpa-archive.py` — official `package.el` ELPA archive builder published to **[emacs-gfx.github.io/packages/](https://emacs-gfx.github.io/packages/)**.
+- `scripts/build-elpa-archive.py` — `egfx` `package.el` archive builder published to **[emacs-gfx.github.io/packages/](https://emacs-gfx.github.io/packages/)**.
 - `site/` — bilingual Astro + Starlight website published to **[emacs-gfx.github.io](https://emacs-gfx.github.io)**.
 
 ### Pull Requests

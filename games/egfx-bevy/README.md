@@ -11,7 +11,7 @@
 
 ## Prerequisites
 
-- `egfx`, `egfx-wgpu`, and `egfx-game` on `load-path` (or installed from the [EGFX ELPA Archive](https://emacs-gfx.github.io/packages/)).
+- `egfx`, `egfx-wgpu`, and `egfx-game` on `load-path` (or installed from the [egfx Package Archive](https://emacs-gfx.github.io/packages/)).
 - Optional `egfx-audio` for procedural pickup, stage-clear, and damage chimes.
 - Either prebuilt native modules via `M-x egfx-install-native`, or a Rust (`cargo`) toolchain with `make -C games/egfx-bevy native`.
 

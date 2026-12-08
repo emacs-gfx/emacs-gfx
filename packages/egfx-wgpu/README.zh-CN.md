@@ -1,7 +1,7 @@
 # egfx-wgpu
 
 <p>
-  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://emacs-gfx.github.io/zh-cn/">中文手册</a> · <a href="https://emacs-gfx.github.io/packages/">ELPA 源</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">主仓库</a>
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://emacs-gfx.github.io/zh-cn/">中文手册</a> · <a href="https://emacs-gfx.github.io/packages/">egfx 归档源</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">主仓库</a>
 </p>
 
 > **只读投影仓库。** 本仓库镜像自 **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)** 的 `packages/egfx-wgpu/` 目录。所有 Issue 与 Pull Request 请提交至 **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**。
@@ -18,7 +18,7 @@
 
 ## 安装
 
-### 方式一：官方 ELPA 源一键安装（推荐）
+### 方式一：egfx 归档源一键安装（推荐）
 
 自动拉取 `egfx` 与 `egfx-wgpu`；配合预编译模块无需本机 Rust 工具链：
 

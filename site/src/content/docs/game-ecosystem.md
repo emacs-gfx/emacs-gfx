@@ -79,7 +79,7 @@ M-x egfx-arcade
 
 Contributing a new game or 960×540 cover art? Read [Adding Games to EGFX ARCADE](https://github.com/emacs-gfx/emacs-gfx/blob/main/docs/adding-games.md).
 
-## Official ELPA Archive & Prebuilt Distribution
+## egfx Package Archive & Prebuilt Distribution
 
 Every native module (`egfx`, `egfx-audio`, `egfx-wgpu`, `egfx-browser`, `egfx-retro`, `egfx-doom`, `egfx-bevy`) is built across macOS (`arm64` + `x86_64`), Linux (`x86_64` + `arm64`), and Windows (`x86_64`) by the `native-modules.yml` release workflow with `module-load` smoke verification and SHA-256 manifests.
 

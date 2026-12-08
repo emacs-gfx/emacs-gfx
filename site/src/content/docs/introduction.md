@@ -1,6 +1,6 @@
 ---
 title: Introduction & Installation
-description: Overview of the Emacs GFX ecosystem, official ELPA package archive, prebuilt native binaries, and source builds.
+description: Overview of the Emacs GFX ecosystem, egfx package archive, prebuilt native binaries, and source builds.
 ---
 
 **Emacs GFX (`egfx`)** is an independent, modern native graphics engine and OS child-view container host for stock **GNU Emacs 29.1+**.
@@ -43,9 +43,9 @@ Emacs GFX has zero dependency on [ETAF](https://etaf.top/). It is built for all 
 
 ## Installation
 
-### Option 1: Official ELPA Package Archive (Recommended)
+### Option 1: egfx Package Archive (Recommended)
 
-Emacs GFX publishes an official `package.el` ELPA archive at **[`https://emacs-gfx.github.io/packages/`](https://emacs-gfx.github.io/packages/)**. Paired with `M-x egfx-install-native`, it installs Elisp packages and SHA-256 verified prebuilt native binaries with zero local C or Rust compiler required:
+Emacs GFX publishes the `egfx` package archive (`package.el`) at **[`https://emacs-gfx.github.io/packages/`](https://emacs-gfx.github.io/packages/)**. Paired with `M-x egfx-install-native`, it installs Elisp packages and SHA-256 verified prebuilt native binaries with zero local C or Rust compiler required:
 
 ```elisp
 (require 'package)

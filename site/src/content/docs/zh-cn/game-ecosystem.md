@@ -79,11 +79,11 @@ M-x egfx-arcade
 
 想添加新游戏或制作 960×540 封面图？见 [Adding Games to EGFX ARCADE](https://github.com/emacs-gfx/emacs-gfx/blob/main/docs/adding-games.md)。
 
-## 官方 ELPA 源与预编译分发
+## egfx 归档源与预编译分发
 
 全部 7 个原生动态模块（`egfx`、`egfx-audio`、`egfx-wgpu`、`egfx-browser`、`egfx-retro`、`egfx-doom`、`egfx-bevy`）均已纳入 `native-modules.yml` 三端 CI 矩阵（macOS `arm64` + `x86_64`、Linux `x86_64` + `arm64`、Windows `x86_64`），编译后自动执行 `module-load` 冒烟校验并产出 SHA-256 清单。
 
-未安装 C / Rust 编译器的用户可直接从官方 ELPA 软件源安装并一键拉取全部预编译模块：
+未安装 C / Rust 编译器的用户可直接从 egfx 归档源安装并一键拉取全部预编译模块：
 
 ```elisp
 (add-to-list 'package-archives '("egfx" . "https://emacs-gfx.github.io/packages/") t)

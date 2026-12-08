@@ -1,7 +1,7 @@
 # egfx-wgpu
 
 <p>
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">ELPA Archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">egfx Archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
 </p>
 
 > **Read-only projection.** This repository mirrors `packages/egfx-wgpu/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Please open all issues and pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
@@ -18,7 +18,7 @@ Zero-copy Rust `wgpu` direct-GPU surface, 2D/3D hardware renderer, and live WGSL
 
 ## Installation
 
-### Option 1: Official ELPA Package Archive (Recommended)
+### Option 1: egfx Package Archive (Recommended)
 
 Installs `egfx` and `egfx-wgpu` automatically (no local Rust toolchain required when using prebuilt native modules):
 

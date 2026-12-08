@@ -1,7 +1,7 @@
 # egfx
 
 <p>
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">ELPA Archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">egfx Archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
 </p>
 
 > **Read-only projection.** This repository mirrors `packages/egfx/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Please open all issues and pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
@@ -22,7 +22,7 @@ Pure-Elisp hardware-accelerated canvas, retained SDF scene engine, OS child-view
 
 ## Installation
 
-### Option 1: Official ELPA Package Archive (Recommended)
+### Option 1: egfx Package Archive (Recommended)
 
 Install via Emacs's built-in `package.el` (no local C compiler needed when paired with prebuilt binaries):
 

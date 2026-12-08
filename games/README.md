@@ -1,7 +1,7 @@
 # EGFX Games (`emacs-gfx/egfx-games`)
 
 <p>
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io/game-ecosystem/">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">ELPA Archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io/game-ecosystem/">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">egfx Archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
 </p>
 
 > **Read-only projection.** This repository mirrors `games/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Please open all issues and pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
@@ -47,7 +47,7 @@
 
 ## Installation
 
-### Option 1: Official ELPA Package Archive (Recommended)
+### Option 1: egfx Package Archive (Recommended)
 
 `package-install` resolves `egfx`, `egfx-audio`, `egfx-wgpu`, `egfx-game`, `egfx-retro`, `egfx-doom`, and `egfx-arcade` automatically (also install `egfx-browser` for WebGL titles and `egfx-bevy` for *Prism Orbit*):
 

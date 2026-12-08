@@ -21,7 +21,7 @@
 (require 'egfx-core)
 
 (defcustom egfx-install-archive-url "https://emacs-gfx.github.io/packages/"
-  "HTTPS URL or local directory path of the official Emacs GFX ELPA archive.
+  "HTTPS URL or local directory path of the `egfx' package archive.
 Existing `package-archives' entries and TLS verification policy are preserved."
   :type 'string
   :group 'egfx)
@@ -403,7 +403,7 @@ remaining packages if one fails."
 ;; ---------------------------------------------------------------------------
 
 (defconst egfx-install--default-archive-url "https://emacs-gfx.github.io/packages/"
-  "Default official Emacs GFX ELPA archive URL.")
+  "Default `egfx' package archive URL.")
 
 (defvar egfx-install--busy nil
   "Non-nil while an `egfx-install' operation is running.")
@@ -437,7 +437,7 @@ remaining packages if one fails."
       (file-name-as-directory (expand-file-name chosen)))))
 
 (defun egfx-install--register-archive ()
-  "Register the official Emacs GFX `package.el' archive locally without network."
+  "Register the `egfx' `package.el' archive locally without network."
   (let* ((loc (egfx-install--archive-location))
          (existing (assoc "egfx" package-archives)))
     (if existing
@@ -700,7 +700,7 @@ plist; otherwise returns a list of plists in catalog order."
           (user-error "Entry command `%s' is not defined by %s" open-fn sym))))))
 
 (defun egfx-install (&optional package no-open)
-  "Install Emacs GFX PACKAGE from the official ELPA archive and open it.
+  "Install Emacs GFX PACKAGE from the `egfx' package archive and open it.
 When `egfx-install-auto-native' is non-nil (default), automatically downloads
 and verifies prebuilt native dynamic modules for PACKAGE and its dependencies.
 When NO-OPEN is non-nil, skips launching PACKAGE's entry command.

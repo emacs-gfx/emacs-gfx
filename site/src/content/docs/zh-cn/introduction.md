@@ -1,6 +1,6 @@
 ---
 title: 简介与快速安装
-description: Emacs GFX 生态概览、官方 ELPA 软件源一键安装、预编译原生模块与源码编译步骤。
+description: Emacs GFX 生态概览、egfx 归档源一键安装、预编译原生模块与源码编译步骤。
 ---
 
 **Emacs GFX（`egfx`）** 是面向原版 **GNU Emacs 29.1+** 的跨平台原生图形引擎与系统子视图容器宿主。
@@ -43,9 +43,9 @@ Emacs GFX 完全独立于 [ETAF](https://etaf.top/zh-cn/)，面向全体 Emacs �
 
 ## 安装方式
 
-### 方式一：官方 ELPA 软件源一键安装（推荐）
+### 方式一：egfx 归档源一键安装（推荐）
 
-Emacs GFX 提供官方 `package.el` ELPA 软件源：**[`https://emacs-gfx.github.io/packages/`](https://emacs-gfx.github.io/packages/)**。配合 `M-x egfx-install-native` 下载预编译原生模块，全程无需本机安装 C 或 Rust 编译器：
+Emacs GFX 提供 egfx 归档源（兼容 `package.el`）：**[`https://emacs-gfx.github.io/packages/`](https://emacs-gfx.github.io/packages/)**。配合 `M-x egfx-install-native` 下载预编译原生模块，全程无需本机安装 C 或 Rust 编译器：
 
 ```elisp
 (require 'package)

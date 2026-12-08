@@ -26,7 +26,7 @@ No CEF bundling, no Emacs binary patching, zero GPU swapchain allocation, and ze
 
 ## Quick Start
 
-Install from the [Official ELPA Package Archive](https://emacs-gfx.github.io/packages/) (recommended, zero local compiler needed):
+Install from the [egfx Package Archive](https://emacs-gfx.github.io/packages/) (recommended, zero local compiler needed):
 
 ```elisp
 (add-to-list 'package-archives '("egfx" . "https://emacs-gfx.github.io/packages/") t)
