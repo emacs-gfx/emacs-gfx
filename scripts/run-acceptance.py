@@ -26,7 +26,7 @@ def prelude(level, length, cap):
     """Elisp that bounds ERT batch failure reports and never pretty-prints them."""
     return ' '.join([
         "(progn (require 'ert)",
-        f"(setq load-prefer-newer t native-comp-jit-compilation nil ert-batch-print-level {level} ert-batch-print-length {length})",
+        f"(setq load-prefer-newer t native-comp-jit-compilation nil native-comp-enable-subr-trampolines nil ert-batch-print-level {level} ert-batch-print-length {length})",
         "(when (fboundp 'ert--pp-with-indentation-and-newline)",
         "(advice-add 'ert--pp-with-indentation-and-newline :around",
         "(lambda (orig object &rest ignored)",
