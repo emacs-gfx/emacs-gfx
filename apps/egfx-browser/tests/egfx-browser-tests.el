@@ -2619,5 +2619,46 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
         (kill-buffer b1)
         (kill-buffer b2)))))
 
+(ert-deftest egfx-browser-test-outdated-native-method-fallback ()
+  "Unknown native methods degrade gracefully with a one-time outdated-module hint."
+  (let ((egfx-browser--module-missing-methods nil)
+        (egfx-browser--module-outdated-warned nil)
+        (call-count 0)
+        (messages nil))
+    (cl-letf (((symbol-function 'egfx-live-p) (lambda (_) t))
+              ((symbol-function 'egfx-browser--load-module) (lambda () t))
+              ((symbol-function 'egfx-browser--native-available-p) (lambda () t))
+              ((symbol-function 'egfx-browser--native-capabilities) (lambda () "find"))
+              ((symbol-function 'message)
+               (lambda (fmt &rest args)
+                 (push (apply #'format fmt args) messages)))
+              ((symbol-function 'egfx-native-call)
+               (lambda (_cv method &rest _args)
+                 (setq call-count (1+ call-count))
+                 (cond
+                  ((eq method 'set-color-scheme-policy)
+                   (signal 'egfx-error
+                           (list "Unknown egfx-webview method: set-color-scheme-policy")))
+                  ((eq method 'explode)
+                   (signal 'egfx-error (list "Surface closed")))
+                  (t 'ok)))))
+      (should-not (egfx-browser--module-outdated-p))
+      ;; First unknown-method call degrades to nil and emits one actionable hint
+      (should-not (egfx-browser--call 'dummy 'set-color-scheme-policy "dark" ""))
+      (should (= call-count 1))
+      (should (member 'set-color-scheme-policy egfx-browser--module-missing-methods))
+      (should (egfx-browser--module-outdated-p))
+      (should (= (length messages) 1))
+      (should (string-match-p "C-u M-x egfx-install-native" (car messages)))
+      ;; Repeat calls short-circuit without hitting C or spamming messages
+      (should-not (egfx-browser--call 'dummy 'set-color-scheme-policy "light" ""))
+      (should (= call-count 1))
+      (should (= (length messages) 1))
+      ;; Known methods continue working normally
+      (should (eq (egfx-browser--call 'dummy 'set-color-scheme "dark") 'ok))
+      (should (= call-count 2))
+      ;; Genuine non-unknown `egfx-error' signals still propagate
+      (should-error (egfx-browser--call 'dummy 'explode) :type 'egfx-error))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

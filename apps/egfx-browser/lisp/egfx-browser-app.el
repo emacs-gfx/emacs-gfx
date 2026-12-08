@@ -2220,7 +2220,14 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
                    (if toolkit-hint (format " (%s)" toolkit-hint) ""))
            (format "Module loaded:          %s%s"
                    (if mod-loaded "yes" "no")
-                   (if mod-outdated " (OUTDATED)" ""))
+                   (cond
+                    ((and mod-outdated egfx-browser--module-missing-methods)
+                     (format " (OUTDATED; missing: %s; run C-u M-x egfx-install-native and restart Emacs)"
+                             (mapconcat (lambda (m) (format "%s" m))
+                                        egfx-browser--module-missing-methods ", ")))
+                    (mod-outdated
+                     " (OUTDATED; run C-u M-x egfx-install-native and restart Emacs)")
+                    (t "")))
            (format "Module path:            %s" (or mod-path "(not built)"))
            (format "Download directory:     %s" egfx-browser-download-directory))))
     (when (called-interactively-p 'any)

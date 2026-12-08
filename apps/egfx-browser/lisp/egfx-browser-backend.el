@@ -35,6 +35,12 @@
 (defvar egfx-browser--last-mount-error nil
   "Human-readable reason for the most recent WebView mount failure, or nil.")
 
+(defvar egfx-browser--module-missing-methods nil
+  "Native `egfx-webview' methods reported unsupported by the loaded binary.")
+
+(defvar egfx-browser--module-outdated-warned nil
+  "Non-nil once an outdated native module warning has been shown this session.")
+
 (defun egfx-browser--package-root-candidates ()
   "Return ordered candidate root directories for `egfx-browser'.
 Follows symlinks (e.g. `straight/build/<pkg>/egfx-browser.el' ->
@@ -127,12 +133,12 @@ Return the loaded module path (or t) on success, or nil on failure."
 
 (defun egfx-browser--module-outdated-p ()
   "Return non-nil when a loaded native WebView binary lacks current APIs.
-Detects legacy prebuilt binaries (for example old builds lacking
-`egfx-browser--native-capabilities') that should be replaced via
-`M-x egfx-install-native'."
+Detects legacy prebuilt binaries lacking `egfx-browser--native-capabilities'
+or missing newer provider methods; replace via `C-u M-x egfx-install-native'."
   (and (egfx-browser--load-module)
        (fboundp 'egfx-browser--native-available-p)
-       (not (fboundp 'egfx-browser--native-capabilities))
+       (or (not (fboundp 'egfx-browser--native-capabilities))
+           egfx-browser--module-missing-methods)
        t))
 
 (defun egfx-browser--linux-toolkit-hint (&optional features)
@@ -172,9 +178,26 @@ Optional FEATURES overrides `system-configuration-features' for testing."
          t)))
 
 (defun egfx-browser--call (canvas method &rest args)
-  "Invoke native WebView METHOD with ARGS on live CANVAS safely."
-  (when (and canvas (egfx-live-p canvas))
-    (apply #'egfx-native-call canvas method args)))
+  "Invoke native WebView METHOD with ARGS on live CANVAS safely.
+When an older loaded native binary does not recognize METHOD, record it,
+display a one-time update hint, and return nil instead of signaling."
+  (when (and canvas (egfx-live-p canvas)
+             (not (member method egfx-browser--module-missing-methods)))
+    (condition-case err
+        (apply #'egfx-native-call canvas method args)
+      (egfx-error
+       (let ((detail (if (stringp (cadr err))
+                         (cadr err)
+                       (error-message-string err))))
+         (if (string-match-p "Unknown egfx-webview method:" detail)
+             (progn
+               (cl-pushnew method egfx-browser--module-missing-methods :test #'equal)
+               (unless egfx-browser--module-outdated-warned
+                 (setq egfx-browser--module-outdated-warned t)
+                 (message "egfx-browser: loaded native module is outdated (missing `%s'); run C-u M-x egfx-install-native and restart Emacs"
+                          method))
+               nil)
+           (signal (car err) (cdr err))))))))
 
 (defun egfx-browser--encode-init-args (profile-dir download-dir file-chooser-style
                                                    &optional ephemeral user-agent proxy
