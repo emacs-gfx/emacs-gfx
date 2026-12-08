@@ -2211,9 +2211,10 @@ bool egfx_wv_stop (egfx_wv_t *wv)
 }
 
 /* Native wheel injection is macOS-only; callers fall back to JavaScript.  */
-bool egfx_wv_scroll_wheel (egfx_wv_t *wv, double dx, double dy, bool page)
+bool egfx_wv_scroll_wheel (egfx_wv_t *wv, double dx, double dy, bool page,
+                           double x, double y)
 {
-	(void) wv; (void) dx; (void) dy; (void) page;
+	(void) wv; (void) dx; (void) dy; (void) page; (void) x; (void) y;
 	return false;
 }
 

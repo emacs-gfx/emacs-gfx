@@ -2644,15 +2644,18 @@ CALLBACK with `(nil REASON)' instead of leaving the request silent."
           (egfx-browser--invoke-js-callback callback nil "Failed to dispatch JavaScript to WebView"))
         nil))))
 
-(defun egfx-browser--native-scroll (dx dy &optional page)
+(defun egfx-browser--native-scroll (dx dy &optional page point)
   "Scroll by DX, DY through a native wheel event; return non-nil on success.
-DX and DY are CSS pixels, or with PAGE fractions of the viewport.  A
-JavaScript scroll can leave WebKit's composited overflow scrollers
-unpainted (their text vanishes), while a wheel event scrolls like the
-mouse.  Return nil where the native module lacks wheel injection."
+DX and DY are CSS pixels, or with PAGE fractions of the viewport.  POINT,
+a cons (X . Y) of viewport CSS pixels, aims the event at the container
+there instead of the viewport centre.  A JavaScript scroll can leave
+WebKit's composited overflow scrollers unpainted (their text vanishes),
+while a wheel event scrolls like the mouse.  Return nil where the native
+module lacks wheel injection."
   (ignore-errors
     (apply #'egfx-browser--call egfx-browser--canvas 'scroll-wheel dx dy
-           (and page '(t)))))
+           (cond (point (list (and page t) (car point) (cdr point)))
+                 (page '(t))))))
 
 (defun egfx-browser-scroll-down (&optional pixels)
   "Scroll the current web page or active container down by PIXELS.

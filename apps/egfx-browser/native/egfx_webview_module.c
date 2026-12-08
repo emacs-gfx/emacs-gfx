@@ -999,13 +999,15 @@ wv_prov_call (void *user, const char *method,
 
 	if (strcmp(method, "scroll-wheel") == 0) {
 		if (nargs < 2) {
-			snprintf(err_buf, err_cap, "scroll-wheel requires (dx dy [page])");
+			snprintf(err_buf, err_cap, "scroll-wheel requires (dx dy [page [x y]])");
 			return false;
 		}
 		double dx = val_to_double(&args[0], 0.0);
 		double dy = val_to_double(&args[1], 0.0);
 		bool page = nargs >= 3 && val_to_bool(&args[2]);
-		*out_result = mk_bool(egfx_wv_scroll_wheel(p->wv, dx, dy, page));
+		double x = nargs >= 5 ? val_to_double(&args[3], -1.0) : -1.0;
+		double y = nargs >= 5 ? val_to_double(&args[4], -1.0) : -1.0;
+		*out_result = mk_bool(egfx_wv_scroll_wheel(p->wv, dx, dy, page, x, y));
 		return true;
 	}
 

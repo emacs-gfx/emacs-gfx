@@ -914,10 +914,21 @@ static const char EGFX_WV_BOOTSTRAP_JS_PART5[] =
 "else if(edge==='bottom')t.scrollTop=t.scrollHeight;"
 "else if(typeof t.scrollBy==='function')t.scrollBy(dx||0,dy||0);"
 "else{t.scrollLeft+=(dx||0);t.scrollTop+=(dy||0);}return true;}"
+/* Viewport point at the centre of the visible part of the container
+   smartScroll would scroll, or null for the document itself: where a
+   native wheel event must land to scroll that container.  */
+"function scrollPoint(dx,dy){"
+"var t=findScrollTarget(dx||0,dy||0,null);"
+"var se=document.scrollingElement||document.documentElement||document.body;"
+"if(!t||t===se||t===document.body||t===document.documentElement)return null;"
+"var r=t.getBoundingClientRect();"
+"var l=Math.max(r.left,0),rt=Math.min(r.right,window.innerWidth||0);"
+"var tp=Math.max(r.top,0),b=Math.min(r.bottom,window.innerHeight||0);"
+"if(rt<=l||b<=tp)return null;return [(l+rt)/2,(tp+b)/2];}"
 
 "Object.defineProperty(window,'__egfxBridge',{value:{"
 "send:send,find:doFind,findClear:clearFind,findState:findState,setMuted:setMuted,blurActive:blurActive,"
-"isMuted:function(){return forceMuted;},scroll:smartScroll,selectedText:selectedText,fetchFavicon:fetchFavicon,"
+"isMuted:function(){return forceMuted;},scroll:smartScroll,scrollPoint:scrollPoint,selectedText:selectedText,fetchFavicon:fetchFavicon,"
 "setHoverBubble:setHoverBubble,togglePiP:toggleVideoPiP,"
 "setStyle:setStyle,removeStyle:removeStyle,applyDarkMode:applyDarkMode,"
 "darkState:darkState,applyFont:applyFont,fontState:fontState"
