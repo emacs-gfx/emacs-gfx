@@ -2887,6 +2887,47 @@ egfx_wv_set_zoom (egfx_wv_t *wv, double zoom)
 	}
 }
 
+/* Scroll by delivering a synthetic wheel event to the WKWebView, so the
+   scroll runs through WebKit's async scrolling like a real mouse wheel.
+   Scrolling from JavaScript (`scrollBy') leaves composited overflow
+   scrollers, such as a horizontally overflowing <pre>, with stale tiles:
+   their text vanishes at some scroll positions.  DX and DY are CSS pixels,
+   or with PAGE non-nil fractions of the viewport size.  */
+bool
+egfx_wv_scroll_wheel (egfx_wv_t *wv, double dx, double dy, bool page)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	@autoreleasepool {
+		WKWebView *view = wv->webview;
+		if (!view.window || view.hidden)
+			return false;
+		NSSize size = view.bounds.size;
+		CGFloat zoom = view.pageZoom > 0 ? view.pageZoom : 1.0;
+		CGFloat px = page ? dx * size.width : dx * zoom;
+		CGFloat py = page ? dy * size.height : dy * zoom;
+		/* Wheel deltas are positive towards the top/left of the page.  */
+		CGEventRef cg = CGEventCreateScrollWheelEvent2(
+			NULL, kCGScrollEventUnitPixel, 2,
+			(int32_t) lround(-py), (int32_t) lround(-px), 0);
+		if (!cg)
+			return false;
+		/* The event has no window, so AppKit reports its screen location
+		   as `locationInWindow'.  Put it at the view's centre in window
+		   coordinates, which is where WebKit then hit-tests.  CG locations
+		   are measured from the top of the primary screen.  */
+		NSRect r = [view convertRect:view.bounds toView:nil];
+		CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
+		CGEventSetLocation(cg, CGPointMake(NSMidX(r), top - NSMidY(r)));
+		NSEvent *ev = [NSEvent eventWithCGEvent:cg];
+		CFRelease(cg);
+		if (!ev)
+			return false;
+		[view scrollWheel:ev];
+		return true;
+	}
+}
+
 static NSString *
 egfx_js_result_to_nsstr (id res)
 {

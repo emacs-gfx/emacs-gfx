@@ -997,6 +997,18 @@ wv_prov_call (void *user, const char *method,
 		return true;
 	}
 
+	if (strcmp(method, "scroll-wheel") == 0) {
+		if (nargs < 2) {
+			snprintf(err_buf, err_cap, "scroll-wheel requires (dx dy [page])");
+			return false;
+		}
+		double dx = val_to_double(&args[0], 0.0);
+		double dy = val_to_double(&args[1], 0.0);
+		bool page = nargs >= 3 && val_to_bool(&args[2]);
+		*out_result = mk_bool(egfx_wv_scroll_wheel(p->wv, dx, dy, page));
+		return true;
+	}
+
 	if (strcmp(method, "eval-js") == 0) {
 		const char *script = NULL;
 		char *tmp = NULL;
