@@ -894,12 +894,12 @@ persistence.  Optional CALLBACK is called as `(CALLBACK OK COUNT ERROR)'."
                   (funcall callback ok count err))
                 (when label
                   (if ok
-                      (message "Imported %d cookie(s)%s from %s%s"
-                               count
-                               (if origins (format " + %d localStorage origin(s)" (length origins)) "")
-                               label
-                               (if reload " - reloading page" ""))
-                    (message "Cookie import failed (%s): %s" label (or err "unknown error")))))))
+                      (egfx-browser--notify "Imported %d cookie(s)%s from %s%s"
+                                            count
+                                            (if origins (format " + %d localStorage origin(s)" (length origins)) "")
+                                            label
+                                            (if reload " - reloading page" ""))
+                    (egfx-browser--notify "Cookie import failed (%s): %s" label (or err "unknown error")))))))
         (unless (hash-table-p egfx-browser--cookie-callbacks)
           (setq egfx-browser--cookie-callbacks (make-hash-table :test #'eql)))
         (puthash req-id finish egfx-browser--cookie-callbacks)

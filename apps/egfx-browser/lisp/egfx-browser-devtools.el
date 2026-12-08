@@ -98,8 +98,8 @@
     (if (functionp cb)
         (funcall cb ok path err)
       (if ok
-          (message "Saved %s: %s" kind path)
-        (message "Failed to save %s (%s): %s" kind path err)))))
+          (egfx-browser--notify "Saved %s: %s" kind path)
+        (egfx-browser--notify "Failed to save %s (%s): %s" kind path err)))))
 
 (defun egfx-browser--register-export-cb (callback)
   "Allocate an export request ID and register optional CALLBACK."
@@ -506,7 +506,7 @@ return 'pending';
          (if (and ok (stringp val) (not (string-empty-p val)))
              (egfx-browser--open-source-buffer title val)
            (when (buffer-live-p buf)
-             (message "Unable to read page source"))))))))
+             (egfx-browser--notify "Unable to read page source"))))))))
 
 (defun egfx-browser-save-page (&optional file)
   "Save the current page's serialized HTML source to FILE."
@@ -527,8 +527,8 @@ return 'pending';
              (make-directory (file-name-directory dest) t)
              (with-temp-file dest
                (insert val))
-             (message "Saved page HTML: %s" dest))
-         (message "Failed to capture page HTML"))))))
+             (egfx-browser--notify "Saved page HTML: %s" dest))
+         (egfx-browser--notify "Failed to capture page HTML"))))))
 
 (provide 'egfx-browser-devtools)
 ;;; egfx-browser-devtools.el ends here

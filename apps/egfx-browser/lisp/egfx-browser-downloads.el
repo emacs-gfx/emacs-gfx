@@ -208,13 +208,13 @@
     (unless (eq prev-state state)
       (pcase state
         ('started
-         (message "Downloading %s..." (if (string-empty-p filename) url filename)))
+         (egfx-browser--notify "Downloading %s..." (if (string-empty-p filename) url filename)))
         ('completed
-         (message "Download complete: %s" (if (string-empty-p path) filename path)))
+         (egfx-browser--notify "Download complete: %s" (if (string-empty-p path) filename path)))
         ('failed
-         (message "Download failed (%s): %s" filename err))
+         (egfx-browser--notify "Download failed (%s): %s" filename err))
         ('canceled
-         (message "Download canceled: %s" filename))))
+         (egfx-browser--notify "Download canceled: %s" filename))))
     (when (fboundp 'egfx-browser--refresh-all-chrome)
       (egfx-browser--refresh-all-chrome))
     (egfx-browser--downloads-refresh-buffer)

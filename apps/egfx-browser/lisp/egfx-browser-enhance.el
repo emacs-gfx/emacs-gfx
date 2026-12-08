@@ -1439,10 +1439,10 @@ IN-EMACS (`C-u R'), extracts the article into a native Emacs buffer."
                                                 :array-type 'list)))))
              (cond
               ((not (listp res))
-               (message "Reader Mode failed to extract page content"))
+               (egfx-browser--notify "Reader Mode failed to extract page content"))
               (in-emacs
                (egfx-browser--render-reader-emacs-buffer res)
-               (message "Opened article in Emacs Reader buffer"))
+               (egfx-browser--notify "Opened article in Emacs Reader buffer"))
               (t
                (setq egfx-browser--reader-active (eq (plist-get res :active) t))
                (unless egfx-browser--reader-active
@@ -1454,8 +1454,8 @@ IN-EMACS (`C-u R'), extracts the article into a native Emacs buffer."
                                      egfx-browser--find-query nil
                                      (and egfx-browser--find-case-sensitive t)))
                (egfx-browser--refresh-chrome)
-               (message "Reader Mode %s"
-                        (if egfx-browser--reader-active "enabled" "disabled")))))))))))
+               (egfx-browser--notify "Reader Mode %s"
+                                     (if egfx-browser--reader-active "enabled" "disabled")))))))))))
 
 (provide 'egfx-browser-enhance)
 ;;; egfx-browser-enhance.el ends here

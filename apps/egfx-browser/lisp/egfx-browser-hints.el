@@ -414,12 +414,12 @@ return JSON.stringify(out);
                       (egfx-browser--enter-input-focus)
                       (egfx-browser-eval-js
                        "(function(){var el=window.__egfxFocusTarget;window.__egfxFocusTarget=null;if(!el)return;window.__egfxLastEditable=el;try{el.focus();}catch(e){}try{if(typeof el.setSelectionRange==='function'&&el.value)el.setSelectionRange(el.value.length,el.value.length);}catch(e){}})();")
-                      (message "Focused input [%s]" (upcase label)))
-                  (message "Activated [%s]%s"
-                           (upcase label)
-                           (if (and (stringp text) (not (string-empty-p text)))
-                               (format ": %s" text)
-                             ""))))
+                      (egfx-browser--notify "Focused input [%s]" (upcase label)))
+                  (egfx-browser--notify "Activated [%s]%s"
+                                        (upcase label)
+                                        (if (and (stringp text) (not (string-empty-p text)))
+                                            (format ": %s" text)
+                                          ""))))
                ('background
                 (if (and (stringp href) (not (string-empty-p href)))
                     (progn
@@ -427,8 +427,8 @@ return JSON.stringify(out);
                        href :background t
                        :private egfx-browser--private
                        :profile-name egfx-browser--profile-name)
-                      (message "Opened in background: %s" href))
-                  (message "Hint [%s] has no target URL" (upcase label))))
+                      (egfx-browser--notify "Opened in background: %s" href))
+                  (egfx-browser--notify "Hint [%s] has no target URL" (upcase label))))
                ('yank
                 (let ((copied (if (and (stringp href) (not (string-empty-p href)))
                                   href
@@ -436,8 +436,8 @@ return JSON.stringify(out);
                   (if (and (stringp copied) (not (string-empty-p copied)))
                       (progn
                         (kill-new copied)
-                        (message "Copied link: %s" copied))
-                    (message "Hint [%s] has no URL to copy" (upcase label)))))))))))))
+                        (egfx-browser--notify "Copied link: %s" copied))
+                    (egfx-browser--notify "Hint [%s] has no URL to copy" (upcase label)))))))))))))
 
 (defun egfx-browser--hints-step (buf char)
   "Append CHAR to the active hint prefix in BUF and filter or activate."
@@ -513,7 +513,7 @@ return JSON.stringify(out);
         (cancel-fn (lambda ()
                      (interactive)
                      (egfx-browser--hints-clear-overlay buf)
-                     (message "Link hints canceled"))))
+                     (egfx-browser--notify "Link hints canceled"))))
     ;; Catch non-alphabet printable letters/digits so a mistyped key (e.g. `q')
     ;; cancels hints safely instead of leaking through and closing the tab.
     (dolist (ch (append (number-sequence ?a ?z)
@@ -578,7 +578,7 @@ MODE is `follow', `background', or `yank'."
                                                   :object-type 'plist
                                                   :array-type 'list)))))
              (if (not (and (listp items) (> (length items) 0)))
-                 (message "No clickable elements in viewport")
+                 (egfx-browser--notify "No clickable elements in viewport")
                (setq egfx-browser--hints-state
                      (list :mode mode :prefix "" :items items))
                (egfx-browser--hints-install-map buf abc)
@@ -658,13 +658,13 @@ return JSON.stringify({found:true,tag:pick.tagName.toLowerCase(),name:pick.name|
                    (egfx-browser--enter-input-focus)
                    (egfx-browser-eval-js
                     "(function(){var el=window.__egfxFocusTarget;window.__egfxFocusTarget=null;if(!el)return;window.__egfxLastEditable=el;try{el.focus();}catch(e){}try{if(typeof el.setSelectionRange==='function'&&el.value)el.setSelectionRange(el.value.length,el.value.length);}catch(e){}})();")
-                   (message "Focused %s%s (ESC to leave input)"
-                            (or (plist-get res :tag) "input")
-                            (let ((nm (plist-get res :name)))
-                              (if (and (stringp nm) (not (string-empty-p nm)))
-                                  (format " (%s)" nm)
-                                ""))))
-               (message "No visible editable input on page")))))))))
+                   (egfx-browser--notify "Focused %s%s (ESC to leave input)"
+                                         (or (plist-get res :tag) "input")
+                                         (let ((nm (plist-get res :name)))
+                                           (if (and (stringp nm) (not (string-empty-p nm)))
+                                               (format " (%s)" nm)
+                                             ""))))
+               (egfx-browser--notify "No visible editable input on page")))))))))
 
 (defun egfx-browser-scroll-left (&optional pixels)
   "Scroll the current web page or active container left by PIXELS.
@@ -741,9 +741,9 @@ return JSON.stringify({found:true,url:u,via:'text'});
                           (stringp (plist-get res :url))
                           (not (string-empty-p (plist-get res :url))))
                  (egfx-browser-goto (plist-get res :url)))
-               (message "Followed %s page link" rel))
+               (egfx-browser--notify "Followed %s page link" rel))
               (t
-               (message "No %s page link found" rel))))))))))
+               (egfx-browser--notify "No %s page link found" rel))))))))))
 
 (defun egfx-browser-next-page ()
   "Follow the next-page pagination link (`rel=\"next\"' or matching label)."

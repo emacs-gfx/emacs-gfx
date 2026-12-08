@@ -56,7 +56,14 @@
   "How `egfx-browser' presents open browser tabs without stacking top bars.
 The top of every browser window always keeps a single `header-line' toolbar:
 - `compact': Safari-style compact single-bar merging inline tabs with the
-  active address pill inside the single top `header-line' (default).
+  expanded active address pill (title + URL) inside the top `header-line'
+  (default).
+- `fixed': Fixed-width single-bar tabs where every unpinned tab (active and
+  inactive alike) shares the same width up to `egfx-browser-tab-max-width'
+  (shrinking equally when crowded, or dividing the strip evenly when
+  `egfx-browser-tab-max-width' is nil).  Active tabs show title only with no
+  inline URL so switching tabs causes zero horizontal jitter; clicking the
+  active tab still edits the URL in the minibuffer.
 - `sidebar': Arc/Zen-style collapsible vertical tab sidebar (`v' / `s-b' or
   toolbar sidebar button), showing full titles without taking top height.
 - `popover': Floating `child-frame' tab switcher card triggered from the
@@ -64,6 +71,7 @@ The top of every browser window always keeps a single `header-line' toolbar:
 - `none': Minimal single-row address bar only (rely on Emacs `tab-bar-mode'
   or keyboard switchers `V' / `s-1..9' / `C-<tab>')."
   :type '(choice (const :tag "Safari compact single-bar" compact)
+                 (const :tag "Fixed-width single-bar tabs" fixed)
                  (const :tag "Arc/Zen vertical sidebar" sidebar)
                  (const :tag "Floating tab popover card" popover)
                  (const :tag "None (minimal address bar only)" none))
@@ -80,43 +88,23 @@ The top of every browser window always keeps a single `header-line' toolbar:
                  (const :tag "Right" right))
   :group 'egfx-browser)
 
-(defcustom egfx-browser-tab-max-width 18
-  "Maximum display column width for inactive tab pills in `compact' style."
-  :type 'integer
+(defcustom egfx-browser-tab-max-width 24
+  "Maximum display column width for top-bar tabs in `compact' and `fixed' styles.
+- In `compact' style: caps inactive tab titles while the active tab expands.
+- In `fixed' style: sets the target uniform width of every unpinned tab (active
+  and inactive alike); tabs shrink equally only when crowded, or divide the
+  entire tab bar evenly when set to nil."
+  :type '(choice (integer :tag "Maximum width in columns")
+                 (const :tag "No cap (divide bar evenly in fixed style)" nil))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-pinned-tab-style 'icon-only
-  "How pinned tabs render in the compact top tab bar.
+  "How pinned tabs render in the top tab bar (`compact' and `fixed' styles).
 - `icon-only': Show only a compact website favicon without a pin glyph or
   title text (Chrome-style, default).
 - `icon-title': Show a pin badge together with a short title."
   :type '(choice (const :tag "Website icon only (Chrome-style)" icon-only)
                  (const :tag "Pin icon with short title" icon-title))
-  :group 'egfx-browser)
-
-(defcustom egfx-browser-tab-show-url 'auto
-  "Whether to show the page URL beside the title in the active compact tab.
-- `auto': Show the inline URL in `adaptive' width mode and hide it
-  automatically in `equal' width mode (default).
-- t: Always show the inline URL when space permits.
-- nil: Never show the inline URL in compact tabs (URLs remain editable in
-  the minibuffer via `O' / `s-l' or by clicking the active tab)."
-  :type '(choice (const :tag "Auto (show in adaptive, hide in equal)" auto)
-                 (const :tag "Always show" t)
-                 (const :tag "Never show" nil))
-  :group 'egfx-browser)
-
-(defcustom egfx-browser-tab-width-mode 'adaptive
-  "How compact inline tabs allocate width inside the top `header-line'.
-- `adaptive': Active tab expands to show full title and URL while inactive
-  tabs fit their titles up to `egfx-browser-tab-max-width' (Safari-style,
-  default).
-- `equal': Every unpinned tab (active and inactive alike) keeps the exact
-  same fixed width, hides the inline URL by default (when
-  `egfx-browser-tab-show-url' is `auto'), and avoids horizontal jitter on
-  tab switch (clicking the active tab still edits the URL in the minibuffer)."
-  :type '(choice (const :tag "Adaptive (active tab expands)" adaptive)
-                 (const :tag "Equal width (fixed width, no inline URL)" equal))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-popover-auto-search t
@@ -782,10 +770,10 @@ GUI frames (or FIXED-PX display columns on TTY) for equal-width tabs."
     (concat body close-part)))
 
 (defun egfx-browser--header-compact-strip (active-pill-fn win-cols left-cols right-cols pal &optional avail-px)
-  "Render Chrome/Safari compact single-bar inline tabs inside `header-line'.
+  "Render single-bar inline tabs inside `header-line' (`compact' or `fixed').
 ACTIVE-PILL-FN is called with `(BUDGET EXPAND-P &optional FIXED-PX)' to build
-the active address pill.  WIN-COLS, LEFT-COLS, RIGHT-COLS, and optional
-AVAIL-PX determine responsive tab compression and equal-width tab sizing."
+the active tab pill.  WIN-COLS, LEFT-COLS, RIGHT-COLS, and optional AVAIL-PX
+determine responsive tab compression and fixed-width tab sizing."
   (let* ((tabs (egfx-browser--ordered-tabs))
          (cur (current-buffer))
          (n (max 1 (length tabs)))
@@ -794,8 +782,13 @@ AVAIL-PX determine responsive tab compression and equal-width tab sizing."
          (fg  (plist-get pal :fg))
          (fgm (plist-get pal :fg-muted))
          (gui-p (display-graphic-p))
-         (equal-p (eq egfx-browser-tab-width-mode 'equal))
-         (sep-px (if equal-p 4 3))
+         (fixed-p (eq egfx-browser-tab-style 'fixed))
+         (max-w (if (and (integerp egfx-browser-tab-max-width)
+                         (> egfx-browser-tab-max-width 0))
+                    egfx-browser-tab-max-width
+                  nil))
+         (compact-cap (or max-w 24))
+         (sep-px (if fixed-p 4 3))
          (tight-sp (egfx-browser--px-space sep-px tbg 4))
          (tab-sep (if (and gui-p (egfx-browser--svg-available-p))
                       (propertize
@@ -816,17 +809,14 @@ AVAIL-PX determine responsive tab compression and equal-width tab sizing."
          (new-btn-cols (ceiling new-btn-px (float char-w)))
          (avail (max (if gui-p 14 6)
                      (- win-cols left-cols right-cols new-btn-cols (if gui-p 2 1)))))
-    (if (and (<= n 1) (not equal-p))
+    (if (and (<= n 1) (not fixed-p))
         (concat (funcall active-pill-fn (max (if gui-p 10 6) (- avail (if gui-p 1 0))) nil nil)
                 tight-sp new-btn)
       (let* ((icon-pin-p (eq egfx-browser-pinned-tab-style 'icon-only))
              (active-budget
-              (cond
-               (equal-p (max (if gui-p 10 6) (/ avail (max 1 n))))
-               ((not egfx-browser-tab-show-url)
-                (min (max egfx-browser-tab-max-width 22)
-                     (max (if gui-p 10 6) (/ (* avail 30) 100))))
-               (t (min 50 (max (if gui-p 10 6) (/ (* avail 42) 100))))))
+              (if fixed-p
+                  (max (if gui-p 10 6) (/ avail (max 1 n)))
+                (min 50 (max (if gui-p 10 6) (/ (* avail 42) 100)))))
              (inactive-avail (max 0 (- avail active-budget 2)))
              (pin-cost (if icon-pin-p 4 12))
              (reg-cost 12)
@@ -890,12 +880,14 @@ AVAIL-PX determine responsive tab compression and equal-width tab sizing."
                                   (* vis-pins pin-cost)
                                   overflow-cols)))
              (per-inact (if (> vis-regs 0)
-                            (max 6 (min egfx-browser-tab-max-width
+                            (max 6 (min compact-cap
                                         (- (/ reg-avail vis-regs) 3)))
-                          egfx-browser-tab-max-width))
-             ;; Pixel-exact equal-width allocation when `egfx-browser-tab-width-mode' is `equal'.
-             (equal-fixed
-              (when equal-p
+                          compact-cap))
+             ;; Uniform fixed-width allocation when `egfx-browser-tab-style' is `fixed'.
+             ;; Capped at `egfx-browser-tab-max-width' when integer (Chrome-style),
+             ;; shrinking evenly when crowded, or dividing the strip evenly when nil.
+             (fixed-width
+              (when fixed-p
                 (let* ((pin-inact-rendered
                         (when icon-pin-p
                           (cl-loop for b in vis-inact
@@ -910,11 +902,15 @@ AVAIL-PX determine responsive tab compression and equal-width tab sizing."
                                       0))
                              (seps-px (* (max 0 (1- (length visible))) sep-px))
                              (rem-px (max (* 8 char-w)
-                                          (- avail-px new-btn-px sep-px ov-px pin-px seps-px 6))))
-                        (max (* 8 char-w) (/ rem-px equal-slots)))
+                                          (- avail-px new-btn-px sep-px ov-px pin-px seps-px 6)))
+                             (even-px (max (* 8 char-w) (/ rem-px equal-slots)))
+                             (cap-px (when max-w (* (max 8 max-w) char-w))))
+                        (if cap-px (min cap-px even-px) even-px))
                     (let* ((pin-w (* (length pin-inact-rendered) pin-cost))
-                           (rem-cols (max 6 (- avail pin-w overflow-cols (max 0 (1- (length visible)))))))
-                      (max 6 (/ rem-cols equal-slots)))))))
+                           (rem-cols (max 6 (- avail pin-w overflow-cols (max 0 (1- (length visible))))))
+                           (even-cols (max 6 (/ rem-cols equal-slots)))
+                           (cap-cols (when max-w (max 6 max-w))))
+                      (if cap-cols (min cap-cols even-cols) even-cols))))))
              (out ""))
         (let ((prev-kind nil))
           (dolist (b visible)
@@ -922,13 +918,13 @@ AVAIL-PX determine responsive tab compression and equal-width tab sizing."
                    (is-pin (buffer-local-value 'egfx-browser--pinned b))
                    (seg (if is-cur
                             (funcall active-pill-fn
-                                     (if equal-fixed (max 6 (if gui-p (/ equal-fixed char-w) equal-fixed))
+                                     (if fixed-width (max 6 (if gui-p (/ fixed-width char-w) fixed-width))
                                        eff-active-budget)
                                      nil
-                                     equal-fixed)
+                                     fixed-width)
                           (egfx-browser--header-compact-tab-pill
                            b per-inact pal
-                           (unless (and is-pin icon-pin-p) equal-fixed))))
+                           (unless (and is-pin icon-pin-p) fixed-width))))
                    (sep-str (cond
                              ((null prev-kind) "")
                              ((or is-cur (eq prev-kind 'active)) tight-sp)
@@ -2102,7 +2098,8 @@ Avoids FFI capability queries and SQLite lookups."
 ;; ---------------------------------------------------------------------------
 
 (defconst egfx-browser--tab-style-descriptions
-  '(("compact" . "Safari compact single-bar inline tabs (default)")
+  '(("compact" . "Safari compact single-bar (active tab expands with URL, default)")
+    ("fixed"   . "Fixed-width single-bar tabs (title only, zero switch jitter)")
     ("sidebar" . "Arc/Zen collapsible vertical sidebar (v / s-b)")
     ("popover" . "Centered floating child-frame tab card (v)")
     ("none"    . "Minimal single-row address bar only"))
@@ -2110,7 +2107,7 @@ Avoids FFI capability queries and SQLite lookups."
 
 (defun egfx-browser-tab-style-set (style)
   "Switch `egfx-browser-tab-style' live to STYLE across all open tabs.
-STYLE is one of `sidebar', `popover', `compact', or `none'."
+STYLE is one of `compact', `fixed', `sidebar', `popover', or `none'."
   (interactive
    (let* ((cur (symbol-name egfx-browser-tab-style))
           (cands (mapcar #'car egfx-browser--tab-style-descriptions))
@@ -2131,8 +2128,8 @@ STYLE is one of `sidebar', `popover', `compact', or `none'."
             (completing-read
              (format "Browser tab style (current: %s): " cur)
              table nil t nil nil cur)))))
-  (unless (memq style '(sidebar popover compact none))
-    (user-error "Unknown tab style: %S (expected sidebar, popover, compact, or none)" style))
+  (unless (memq style '(compact fixed sidebar popover none))
+    (user-error "Unknown tab style: %S (expected compact, fixed, sidebar, popover, or none)" style))
   (setq egfx-browser-tab-style style)
   (when (egfx-browser--popover-live-p)
     (egfx-browser--popover-close))
@@ -2195,13 +2192,13 @@ automatically when next displayed or reloaded."
 
 (defun egfx-browser-tabs ()
   "Open or toggle the browser tabs UI according to `egfx-browser-tab-style'.
-In `popover' or `compact' mode when called interactively on a GUI frame,
-toggles the floating `child-frame' tab popover.  Otherwise opens or focuses
-the vertical `*Browser Tabs*' sidebar and returns its buffer."
+In `popover', `compact', or `fixed' style when called interactively on a GUI
+frame, toggles the floating `child-frame' tab popover.  Otherwise opens or
+focuses the vertical `*Browser Tabs*' sidebar and returns its buffer."
   (interactive)
   (if (and (called-interactively-p 'any)
            (display-graphic-p)
-           (memq egfx-browser-tab-style '(popover compact)))
+           (memq egfx-browser-tab-style '(popover compact fixed)))
       (call-interactively #'egfx-browser-tabs-popover)
     (if (and (called-interactively-p 'any) (egfx-browser--sidebar-open-p))
         (egfx-browser--tabs-quit-sidebar)

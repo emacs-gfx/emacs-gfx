@@ -1091,6 +1091,14 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
             (should (functionp (lookup-key tmap [header-line mouse-1])))
             (should (eq (lookup-key hmap [header-line down-mouse-1]) #'ignore))
             (should (functionp (lookup-key hmap [header-line mouse-1])))))
+        ;; 1b. `fixed' style switches cleanly and keeps uniform single-bar tabs
+        (should (eq (egfx-browser-tab-style-set 'fixed) 'fixed))
+        (should-not tab-line-format)
+        (let ((hl (egfx-browser-test--header-line)))
+          (should (string-match-p "two\\." hl))
+          (should (string-match-p "three" hl))
+          (should (string-match-p "\\+" hl))
+          (should-not (string-match-p "https://three\\.example" hl)))
         ;; 2. `sidebar' style shows sidebar toggle + tab count in single header-line
         (should (eq (egfx-browser-tab-style-set 'sidebar) 'sidebar))
         (should-not tab-line-format)
@@ -1841,20 +1849,21 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
           (funcall emit b1 '(:type title-changed :title "ChatGPT"))
           (with-current-buffer b2
             (setq egfx-browser--title "emacs-gfx/emacs-gfx: Native graphics"))
-          ;; Hiding inline URL suppresses `https://chatgpt.com/...' from active tab
-          (let ((egfx-browser-tab-show-url nil))
-            (let ((hl (egfx-browser-test--header-line)))
-              (should (string-match-p "ChatGPT" hl))
-              (should-not (string-match-p "https://chatgpt\\.com" hl))))
-          ;; Equal-width mode alone (with default `egfx-browser-tab-show-url' = `auto')
-          ;; automatically hides inline URL and keeps header-line width stable across tabs
-          (let ((egfx-browser-tab-width-mode 'equal))
-            (let ((hl1 (egfx-browser-test--header-line))
-                  (hl2 (with-current-buffer b2
-                         (egfx-browser-test--header-line))))
-              (should (string-match-p "ChatGPT" hl1))
-              (should-not (string-match-p "https://chatgpt\\.com" hl1))
-              (should (<= (abs (- (string-width hl1) (string-width hl2))) 2))))
+          ;; Default `compact' style expands active tab and allows inline URL
+          (let ((egfx-browser-tab-style 'compact))
+            (should (string-match-p "ChatGPT" (egfx-browser-test--header-line))))
+          ;; `fixed' tab style keeps all tabs uniform width, hides inline URL,
+          ;; respects `egfx-browser-tab-max-width' (both integer cap and nil even-split),
+          ;; and keeps header-line width stable across tab switches
+          (dolist (cap '(20 nil))
+            (let ((egfx-browser-tab-style 'fixed)
+                  (egfx-browser-tab-max-width cap))
+              (let ((hl1 (egfx-browser-test--header-line))
+                    (hl2 (with-current-buffer b2
+                           (egfx-browser-test--header-line))))
+                (should (string-match-p "ChatGPT" hl1))
+                (should-not (string-match-p "https://chatgpt\\.com" hl1))
+                (should (<= (abs (- (string-width hl1) (string-width hl2))) 2)))))
           ;; Copy selection queries `window.__egfxBridge.selectedText'
           (setq calls nil)
           (egfx-browser-copy-selection)
@@ -1863,7 +1872,52 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
                                      (string-match-p "selectedText" (or (nth 1 (nth 2 c)) ""))))
                               calls)))
         (kill-buffer b2)
-        (kill-buffer b1)))))
+        (kill-buffer b1))))
+  ;; 4. Transient echo-area auto-clear never clobbers newer or minibuffer messages
+  (let ((cur-msg nil)
+        (cleared 0)
+        (scheduled-fn nil)
+        (mb-active nil)
+        (egfx-browser--echo-clear-timer nil)
+        (egfx-browser--last-echo-text nil))
+    (cl-letf (((symbol-function 'current-message) (lambda () cur-msg))
+              ((symbol-function 'active-minibuffer-window) (lambda () mb-active))
+              ((symbol-function 'run-at-time)
+               (lambda (_sec _rep fn &rest args)
+                 (setq scheduled-fn (lambda () (apply fn args)))
+                 'fake-timer))
+              ((symbol-function 'timerp) (lambda (x) (eq x 'fake-timer)))
+              ((symbol-function 'cancel-timer) (lambda (_x) nil))
+              ((symbol-function 'message)
+               (lambda (fmt &rest args)
+                 (if (null fmt)
+                     (progn (setq cur-msg nil) (cl-incf cleared) nil)
+                   (setq cur-msg (apply #'format fmt args))))))
+      (let ((noninteractive nil))
+        ;; Matching message auto-clears when timer fires
+        (egfx-browser--notify "Copied %d chars" 42)
+        (should (equal cur-msg "Copied 42 chars"))
+        (should (functionp scheduled-fn))
+        (funcall scheduled-fn)
+        (should (null cur-msg))
+        (should (= cleared 1))
+        ;; Newer foreign message is NOT clobbered when stale timer fires
+        (egfx-browser--notify "Browser audio muted")
+        (setq cur-msg "Other package status")
+        (funcall scheduled-fn)
+        (should (equal cur-msg "Other package status"))
+        (should (= cleared 1))
+        ;; Active minibuffer is NOT disturbed
+        (egfx-browser--notify "Bookmarked: Example")
+        (setq mb-active t)
+        (funcall scheduled-fn)
+        (should (equal cur-msg "Bookmarked: Example"))
+        (should (= cleared 1))
+        ;; Explicit click-clear clears matching browser message when minibuffer inactive
+        (setq mb-active nil)
+        (egfx-browser--clear-echo)
+        (should (null cur-msg))
+        (should (= cleared 2))))))
 
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

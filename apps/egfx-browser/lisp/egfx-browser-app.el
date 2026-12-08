@@ -555,8 +555,8 @@ icon on GUI frames while preserving TEXT as fallback."
 
 (defun egfx-browser--header-line ()
   "Render the single-row, theme-adaptive `header-line-format' browser toolbar.
-Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
-`compact', or `none') without stacking an extra top `tab-line'."
+Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
+`popover', or `none') without stacking an extra top `tab-line'."
   (when egfx-browser--show-header-line
     (let* ((pal (egfx-browser--chrome-palette))
            (tbg  (plist-get pal :toolbar-bg))
@@ -912,10 +912,7 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                                    (not (string-empty-p (string-trim egfx-browser--title)))))
                    (has-url (and (stringp egfx-browser--url)
                                  (not (string-empty-p egfx-browser--url))))
-                   (show-url-p (if (eq egfx-browser-tab-show-url 'auto)
-                                   (not (eq egfx-browser-tab-width-mode 'equal))
-                                 egfx-browser-tab-show-url))
-                   (url-allowed (or (not (eq style 'compact)) show-url-p))
+                   (url-allowed (not (eq style 'fixed)))
                    (title-raw (if has-title
                                   (string-trim egfx-browser--title)
                                 (if (and has-url url-allowed)
@@ -1042,7 +1039,7 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                              'display `(space :align-to (,(max 0 (- edge-px after-flex-px)))))
                           (if tight-tty "" pl-pad))))
                   (concat pill-head pill-flex pill-tail)))))))
-    (if (eq style 'compact)
+    (if (memq style '(compact fixed))
         (let* ((strip-avail-px (when gui-p (max 40 (- edge-px left-px right-px))))
                (strip (egfx-browser--header-compact-strip
                        make-addr-pill win-cols left-visual-cols right-visual-cols pal strip-avail-px))
@@ -1346,6 +1343,8 @@ Avoids entering recursive minibuffer prompts synchronously inside the
            (ed (and (>= (length bits) 1) (eq (aref bits 0) ?1)))
            (sel (and (>= (length bits) 2) (eq (aref bits 1) ?1)))
            (user-act (and (>= (length bits) 3) (eq (aref bits 2) ?1))))
+      (when is-click
+        (egfx-browser--clear-echo))
       (setq egfx-browser--selection-active sel
             egfx-browser--input-active
             (and ed (or egfx-browser--web-focused user-act is-click) t))
@@ -1958,6 +1957,18 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
                  (egfx-browser--refresh-all-chrome)
                  (egfx-browser--tabs-refresh-buffer))))
 
+(defun egfx-browser--on-post-command ()
+  "Auto-clear transient echo-area messages displayed in `egfx-browser-mode'."
+  (unless (or noninteractive
+              (active-minibuffer-window)
+              (and (boundp 'egfx-browser--hints-state)
+                   egfx-browser--hints-state))
+    (when-let* ((msg (current-message)))
+      (unless (and (eq egfx-browser-hover-url-display 'echo)
+                   (stringp egfx-browser--hover-url)
+                   (equal msg egfx-browser--hover-url))
+        (egfx-browser--schedule-echo-clear msg)))))
+
 (define-derived-mode egfx-browser-mode special-mode "Browser"
   "Major mode for native cross-platform WebView browser buffers.
 Preserves Emacs `mode-line' and provides unified keyboard browsing: shortcuts
@@ -1984,6 +1995,7 @@ return seamlessly, or press `C-z' for explicit raw-key passthrough."
   (egfx-browser--refresh-all-chrome)
   (add-hook 'minibuffer-setup-hook #'egfx-browser--on-minibuffer-setup)
   (add-hook 'window-buffer-change-functions #'egfx-browser--on-window-buffer-change)
+  (add-hook 'post-command-hook #'egfx-browser--on-post-command nil t)
   (add-hook 'kill-buffer-hook #'egfx-browser--on-kill-buffer nil t)
   (egfx-browser--tabs-update-auto-suspend-timer))
 
@@ -2840,18 +2852,18 @@ Call again (or run `egfx-browser-pip-close') to dock the tab back."
          (reason (and (listp res) (plist-get res :reason))))
     (cond
      (ok
-      (message "Picture-in-Picture %s (%s)"
-               (if (equal action "exit") "exited" "active")
-               (or mode "native")))
+      (egfx-browser--notify "Picture-in-Picture %s (%s)"
+                            (if (equal action "exit") "exited" "active")
+                            (or mode "native")))
      ((and egfx-browser-pip-fallback-to-frame
            (display-graphic-p)
            (not noninteractive))
       (egfx-browser-pip-frame (current-buffer))
-      (message "Native <video> PiP unavailable (%s) — opened floating Emacs PiP frame"
-               (or reason "unsupported")))
+      (egfx-browser--notify "Native <video> PiP unavailable (%s) — opened floating Emacs PiP frame"
+                            (or reason "unsupported")))
      (t
-      (message "Picture-in-Picture unavailable: %s (use C-u W for floating Emacs PiP frame)"
-               (or reason "no playable <video> found"))))))
+      (egfx-browser--notify "Picture-in-Picture unavailable: %s (use C-u W for floating Emacs PiP frame)"
+                            (or reason "no playable <video> found"))))))
 
 (defun egfx-browser-toggle-pip (&optional frame-pip)
   "Toggle Picture-in-Picture for the active video or browser tab.
@@ -2874,7 +2886,7 @@ cross-platform floating Emacs PiP mini-frame (or docks it if already open)."
      (lambda (ok val)
        (when (and (not ok) egfx-browser-pip-fallback-to-frame
                   (display-graphic-p) (not noninteractive))
-         (message "Native PiP eval failed (%s)" val)))))))
+         (egfx-browser--notify "Native PiP eval failed (%s)" val)))))))
 
 (defun egfx-browser-toggle-mute ()
   "Toggle audio mute for the current `egfx-browser' buffer."
@@ -3009,8 +3021,8 @@ Return the number of cleared permission entries."
      (if (and ok (stringp val) (not (string-empty-p val)))
          (progn
            (kill-new val)
-           (message "Copied %d chars from web page" (length val)))
-       (message "No selection in web page")))))
+           (egfx-browser--notify "Copied %d chars from web page" (length val)))
+       (egfx-browser--notify "No selection in web page")))))
 
 (defun egfx-browser-open-external ()
   "Open the current page's URL in the external system browser."

@@ -248,9 +248,9 @@ available."
                   (condition-case err
                       (funcall on-event ev)
                     (error
-                     (message "egfx-browser: event error (%S): %s"
-                              (and (listp ev) (plist-get ev :type))
-                              (error-message-string err)))))))
+                     (egfx-browser--notify "egfx-browser: event error (%S): %s"
+                                           (and (listp ev) (plist-get ev :type))
+                                           (error-message-string err)))))))
              (cv (egfx-canvas
                   :in window
                   :backend backend
@@ -273,6 +273,60 @@ available."
                  (t
                   "Native WebView surface creation failed (run M-x egfx-browser-doctor for diagnostics)")))
           nil)))))
+
+(defvar egfx-browser--echo-clear-timer nil
+  "One-shot timer clearing transient `egfx-browser' echo-area notifications.")
+
+(defvar egfx-browser--last-echo-text nil
+  "Exact echo-area text last scheduled by `egfx-browser--schedule-echo-clear'.")
+
+(defconst egfx-browser--echo-timeout 3.0
+  "Seconds before transient `egfx-browser' echo-area notifications auto-clear.")
+
+(defun egfx-browser--clear-echo ()
+  "Clear the echo area if it still displays the last browser notification.
+Never disturbs an active minibuffer or messages from other commands."
+  (when (timerp egfx-browser--echo-clear-timer)
+    (cancel-timer egfx-browser--echo-clear-timer)
+    (setq egfx-browser--echo-clear-timer nil))
+  (let ((expected egfx-browser--last-echo-text))
+    (setq egfx-browser--last-echo-text nil)
+    (when (and (not noninteractive)
+               (stringp expected)
+               (not (active-minibuffer-window))
+               (equal (current-message) expected))
+      (let ((message-log-max nil))
+        (message nil)))))
+
+(defun egfx-browser--schedule-echo-clear (text)
+  "Schedule clearing TEXT from the echo area after `egfx-browser--echo-timeout'."
+  (when (and (not noninteractive)
+             (stringp text)
+             (not (string-empty-p text)))
+    (when (timerp egfx-browser--echo-clear-timer)
+      (cancel-timer egfx-browser--echo-clear-timer))
+    (setq egfx-browser--last-echo-text text
+          egfx-browser--echo-clear-timer
+          (run-at-time
+           egfx-browser--echo-timeout nil
+           (lambda (expected)
+             (setq egfx-browser--echo-clear-timer nil)
+             (when (and (equal egfx-browser--last-echo-text expected)
+                        (not (active-minibuffer-window))
+                        (equal (current-message) expected))
+               (setq egfx-browser--last-echo-text nil)
+               (let ((message-log-max nil))
+                 (message nil))))
+           text)))
+  text)
+
+(defun egfx-browser--notify (fmt &rest args)
+  "Display a transient browser notification formatted from FMT and ARGS.
+Logs to `*Messages*' as normal and clears the echo area automatically after
+`egfx-browser--echo-timeout' seconds unless replaced or in a minibuffer."
+  (let ((text (apply #'message fmt args)))
+    (egfx-browser--schedule-echo-clear text)
+    text))
 
 (provide 'egfx-browser-backend)
 ;;; egfx-browser-backend.el ends here

@@ -129,7 +129,7 @@
 ;; When non-nil, in-page find defaults to case-sensitive matching.
 ;;
 ;; Variable: egfx-browser-tab-style
-;; Single-row tab presentation style (`sidebar', `popover', `compact', or `none').
+;; Single-row tab presentation style (`compact', `fixed', `sidebar', `popover', or `none').
 ;;
 ;; Variable: egfx-browser-sidebar-width
 ;; Column width of the collapsible `*Browser Tabs*' vertical sidebar.
@@ -138,7 +138,7 @@
 ;; Window side (`left' or `right') used by the collapsible vertical tab sidebar.
 ;;
 ;; Variable: egfx-browser-tab-max-width
-;; Maximum display column width for inactive tab pills in `compact' style.
+;; Maximum column width for tabs in `compact' / `fixed' styles (nil divides evenly).
 ;;
 ;; Variable: egfx-browser-show-header-line
 ;; When non-nil, display the top `header-line' address and tab bar by default.
@@ -153,13 +153,7 @@
 ;; Where to display hovered link URLs (`overlay', `echo', `header', or nil).
 ;;
 ;; Variable: egfx-browser-pinned-tab-style
-;; Compact pinned tab presentation (`icon-only' or `icon-title').
-;;
-;; Variable: egfx-browser-tab-show-url
-;; When non-nil, show the page URL beside the title in the active compact tab.
-;;
-;; Variable: egfx-browser-tab-width-mode
-;; Compact tab width sizing (`adaptive' or Chrome-style `equal' width).
+;; Top-bar pinned tab presentation (`icon-only' or `icon-title').
 ;;
 ;; Variable: egfx-browser-pip-frame-size
 ;; Default `(WIDTH . HEIGHT)' pixel dimensions for `egfx-browser-pip-frame'.
@@ -620,7 +614,7 @@
 ;;;###autoload (autoload 'egfx-browser-tabs-popover "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-tab-style-set (style)
-;; Switch `egfx-browser-tab-style' live across all open tabs (`sidebar', `popover', `compact', or `none').
+;; Switch `egfx-browser-tab-style' live across all open tabs (`compact', `fixed', `sidebar', `popover', or `none').
 ;;;###autoload (autoload 'egfx-browser-tab-style-set "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-switch-tab ()

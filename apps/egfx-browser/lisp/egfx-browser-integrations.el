@@ -517,7 +517,7 @@ FORMAT is `org' or `markdown'; FULL-PAGE ignores active selection."
                         (with-temp-buffer
                           (insert "\n" rendered)
                           (write-region (point-min) (point-max) dest t 'silent))
-                        (message "Clipped Org note to %s (and kill ring)" dest))
+                        (egfx-browser--notify "Clipped Org note to %s (and kill ring)" dest))
                     (let ((cbuf (get-buffer-create (format "*Browser Clip: %s.%s*" title ext)))
                           (mode-warn nil))
                       (with-current-buffer cbuf
@@ -530,17 +530,17 @@ FORMAT is `org' or `markdown'; FULL-PAGE ignores active selection."
                         (when egfx-browser--web-focused
                           (ignore-errors (egfx-browser-focus-emacs))))
                       (pop-to-buffer cbuf)
-                      (message "Clipped %s (%d chars, copied to kill ring%s%s)"
-                               label
-                               (length rendered)
-                               (if (and used-fallback fail-reason)
-                                   (format "; fallback: %s" fail-reason)
-                                 "")
-                               (if mode-warn
-                                   (format "; %s" mode-warn)
-                                 ""))))))))))
+                      (egfx-browser--notify "Clipped %s (%d chars, copied to kill ring%s%s)"
+                                            label
+                                            (length rendered)
+                                            (if (and used-fallback fail-reason)
+                                                (format "; fallback: %s" fail-reason)
+                                              "")
+                                            (if mode-warn
+                                                (format "; %s" mode-warn)
+                                              ""))))))))))
     (unless noninteractive
-      (message "Clipping %s..." label))
+      (egfx-browser--notify "Clipping %s..." label))
     (let ((req-id (egfx-browser-eval-js js finish)))
       (when (and req-id (not done) (not noninteractive))
         (setq timer (run-at-time
@@ -717,7 +717,7 @@ return JSON.stringify({found:true,editId:id,value:val,label:lbl,tag:pick.tagName
                          (ignore-errors (json-parse-string val :object-type 'plist)))))
            (if (and (listp res) (eq (plist-get res :found) t))
                (egfx-browser--edit-open-buffer buf res)
-             (message "No editable textarea or input field found on page"))))))))
+             (egfx-browser--notify "No editable textarea or input field found on page"))))))))
 
 (defun egfx-browser-edit-sync ()
   "Push current Emacs edit buffer text to the web field without closing."
@@ -736,8 +736,8 @@ return JSON.stringify({found:true,editId:id,value:val,label:lbl,tag:pick.tagName
          (let ((res (and ok (stringp val)
                          (ignore-errors (json-parse-string val :object-type 'plist)))))
            (if (and (listp res) (eq (plist-get res :ok) t))
-               (message "Synced %d chars to web page" (length text))
-             (message "Failed to sync text back to web field"))))))))
+               (egfx-browser--notify "Synced %d chars to web page" (length text))
+             (egfx-browser--notify "Failed to sync text back to web field"))))))))
 
 (defun egfx-browser-edit-commit ()
   "Write edited text back to the web page, close edit buffer, and return."
@@ -768,8 +768,8 @@ return JSON.stringify({found:true,editId:id,value:val,label:lbl,tag:pick.tagName
          (let ((res (and ok (stringp val)
                          (ignore-errors (json-parse-string val :object-type 'plist)))))
            (if (and (listp res) (eq (plist-get res :ok) t))
-               (message "Updated web field (%d chars)" (length text))
-             (message "Web field no longer exists in page"))))))))
+               (egfx-browser--notify "Updated web field (%d chars)" (length text))
+             (egfx-browser--notify "Web field no longer exists in page"))))))))
 
 (defun egfx-browser-edit-abort ()
   "Cancel editing without modifying the web page field and close buffer."

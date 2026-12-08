@@ -11,7 +11,7 @@
 | 功能域 | 能做什么 | 快捷键入口 | 核心公开命令 | 关键配置变量 |
 | --- | --- | --- | --- | --- |
 | 打开与导航 | 智能 Omnibar、编辑 URL、前进后退、强刷、停止、翻页 | `o` / `O` / `l` / `r` / `L` / `g` / `S` / `[[` / `]]` | `egfx-browser-open`, `egfx-browser-goto`, `egfx-browser-reload` | `egfx-browser-home-url`, `egfx-browser-search-engines` |
-| 可配置多 Tab 展示 | 顶部严格单行 + 四种可切换模式（侧边栏 / 悬浮卡 / 紧凑单行 / 极简） | 点击侧边栏/`[N ▾]`/标签；`v`, `s-b`, `M y`, `s-1..9`, `C-<tab>`, `] t`, `[ t`, `V` | `egfx-browser-tabs`, `egfx-browser-sidebar-toggle`, `egfx-browser-tabs-popover`, `egfx-browser-tab-style-set`, `egfx-browser-tab-next`, `egfx-browser-tab-select` | `egfx-browser-tab-style`, `egfx-browser-sidebar-width`, `egfx-browser-sidebar-side`, `egfx-browser-tab-max-width` |
+| 可配置多 Tab 展示 | 顶部严格单行 + 五种可切换风格（紧凑 / 固定等宽 / 侧边栏 / 悬浮卡 / 极简） | 点击侧边栏/`[N ▾]`/标签；`v`, `s-b`, `M y`, `s-1..9`, `C-<tab>`, `] t`, `[ t`, `V` | `egfx-browser-tabs`, `egfx-browser-sidebar-toggle`, `egfx-browser-tabs-popover`, `egfx-browser-tab-style-set`, `egfx-browser-tab-next`, `egfx-browser-tab-select` | `egfx-browser-tab-style`, `egfx-browser-sidebar-width`, `egfx-browser-sidebar-side`, `egfx-browser-tab-max-width` |
 | 标签生命周期与会话 | 后台懒加载、复制、固定、休眠省内存、撤销关闭、命名会话 | `T`, `c`, `x`, `z`, `u`, `q`, `Q`, `M`（`s/r/l/d`） | `egfx-browser-suspend`, `egfx-browser-toggle-pin`, `egfx-browser-session-save`, `egfx-browser-session-restore` | `egfx-browser-auto-save-session`, `egfx-browser-auto-suspend-minutes`, `egfx-browser-closed-tabs-max` |
 | 焦点与透传 | 无感自动切入输入框 + 原生 IME；给网页让出单键快捷键 | 自动切换；`i`/`M-i` 进输入框；`C-z` 透传；`ESC`/`C-g` 返回 | `egfx-browser-focus-input`, `egfx-browser-toggle-passthrough`, `egfx-browser-focus-emacs` | `egfx-browser-auto-focus` |
 | 键盘浏览与查找 | 无鼠标 Link Hints、滚动、缩放、计数页内查找 | `f`, `F`, `y f`, `j/k/SPC`, `+/-`/`0`, `/`, `N`/`P` | `egfx-browser-hint-follow`, `egfx-browser-find`, `egfx-browser-zoom-in` | `egfx-browser-hint-chars`, `egfx-browser-hints-on-scroll`, `egfx-browser-zoom-step` |
@@ -47,11 +47,12 @@
 浏览器顶部严格只保留 **一行** 自适应深浅主题的 `header-line` 地址导航栏（绝不私自开启额外 `tab-line` 造成顶部套娃，同时完整保留 Emacs `mode-line`），全部图标采用缓存的 Retina 矢量 SVG 绘制（终端下自动降级为文本符号）：
 
 - **导航与地址栏**：矢量后退 / 前进（不可用时自动柔暗且取消 hover 高亮，与键盘 `l`/`r`、macOS 触摸板双指滑共用历史栈）、刷新 / 停止（Shift+点击或 `C-u g` 绕过 HTTP 缓存硬刷新）、居中胶囊地址栏（含状态徽标、`↗` 悬停链接预览与星标收藏按钮）、矢量声音开关（`m`）、缩放 `[120%]`、查找计数 `[/词 3/17]`、下载进度与 `≡` 菜单按钮。
-- **四种可配置 Tab 展示风格**（通过 `egfx-browser-tab-style` 配置，或随时按 `M y` / `M-x egfx-browser-tab-style-set` 实时切换）：
-  1. **`'compact`（默认，Safari 紧凑单行融合栏）**：将全部标签融入顶部同一行，当前标签自动展开为可编辑地址胶囊，其余标签以紧凑可点击胶囊并排展示（带 `×` 关闭与 `+` 新建，超出宽度自动收进 `[+N ▾]` 悬浮卡片）。
-  2. **`'sidebar`（Arc / Zen 风格可折叠垂直侧边栏）**：顶栏最左侧提供带数量显示的侧边栏按钮（点击或按 `v` / `s-b` 瞬时展开/收起）。侧边栏无多余表头与 mode-line，完整显示中英文标题、置顶分组、音频/无痕/Profile 图标、单击切换、`×`/中键关闭与 `+ New Tab`，宽度与停靠边由 `egfx-browser-sidebar-width`、`egfx-browser-sidebar-side` 控制。
-  3. **`'popover`（居中悬浮 Tab 卡片）**：顶栏右侧展示 `[N ▾]` 标签计数按钮，点击或按 `v` 在浏览器窗口正中央弹出 `child-frame` 悬浮标签列表，绝不挤压网页或视频画面。支持鼠标点击/`×`、数字 `1`–`9` 直达、`j`/`k`/`RET`、`d` 关闭、`x` 固定、`t` 新建，`ESC` 或点外部即收起。
-  4. **`'none`（极简模式）**：顶部只保留单行导航地址栏，搭配你原有的 Emacs `tab-bar-mode` 或 `V` / `s-1..9` / `C-<tab>` 切换。
+- **五种可配置 Tab 展示风格**（通过 `egfx-browser-tab-style` 配置，或随时按 `M y` / `M-x egfx-browser-tab-style-set` 实时切换）：
+  1. **`'compact`（默认，Safari 紧凑单行融合栏）**：将全部标签融入顶部同一行，当前标签自动展开为可编辑地址胶囊（标题 + URL），其余标签以紧凑可点击胶囊并排展示（带 `×` 关闭与 `+` 新建，超出宽度自动收进 `[+N ▾]` 悬浮卡片）。
+  2. **`'fixed`（固定等宽单行标签）**：所有非固定标签（含当前激活标签）保持统一固定宽度，上限由 `egfx-browser-tab-max-width` 控制（默认 24 列，标签变多时等比收窄；设为 `nil` 则始终平分整栏）。当前标签只显示图标与标题，不拉宽也不内联 URL，切换零跳动；点击当前激活标签仍在 minibuffer 显示并编辑 URL。
+  3. **`'sidebar`（Arc / Zen 风格可折叠垂直侧边栏）**：顶栏最左侧提供带数量显示的侧边栏按钮（点击或按 `v` / `s-b` 瞬时展开/收起）。侧边栏无多余表头与 mode-line，完整显示中英文标题、置顶分组、音频/无痕/Profile 图标、单击切换、`×`/中键关闭与 `+ New Tab`，宽度与停靠边由 `egfx-browser-sidebar-width`、`egfx-browser-sidebar-side` 控制。
+  4. **`'popover`（居中悬浮 Tab 卡片）**：顶栏右侧展示 `[N ▾]` 标签计数按钮，点击或按 `v` 在浏览器窗口正中央弹出 `child-frame` 悬浮标签列表，绝不挤压网页或视频画面。支持鼠标点击/`×`、数字 `1`–`9` 直达、`j`/`k`/`RET`、`d` 关闭、`x` 固定、`t` 新建，`ESC` 或点外部即收起。
+  5. **`'none`（极简模式）**：顶部只保留单行导航地址栏，搭配你原有的 Emacs `tab-bar-mode` 或 `V` / `s-1..9` / `C-<tab>` 切换。
 
 ### 2.3 无感自动焦点与透传（`C-z`）
 
@@ -89,7 +90,7 @@
 | `s-1` .. `s-9` | `egfx-browser-tab-select` | 直达第 1..9 个标签（`s-9` 超过 9 个时跳末尾标签） |
 | `v` | `egfx-browser-tabs` | 展开/收起当前配置的 Tab 界面（垂直侧边栏或悬浮卡片） |
 | `s-b` | `egfx-browser-sidebar-toggle` | 直接展开/收起 Arc/Zen 垂直标签侧边栏 |
-| `M y` | `egfx-browser-tab-style-set` | 实时切换 Tab 风格（`sidebar` / `popover` / `compact` / `none`） |
+| `M y` | `egfx-browser-tab-style-set` | 实时切换 Tab 风格（`compact` / `fixed` / `sidebar` / `popover` / `none`） |
 | `M p` | `egfx-browser-tabs-popover` | 直接打开悬浮 `child-frame` 标签卡片 |
 | `V` | `egfx-browser-switch-tab` | 通过 `completing-read` 模糊切换已打开标签 |
 | `u`, `s-T` | `egfx-browser-undo-close` | 恢复最近关闭的标签（含滚动位置与缩放） |
@@ -263,7 +264,7 @@ console.log("egfx-browser userscript active");
 
 ## 6. 常用配置参考（`defcustom`）
 
-- **外观、暗色与自定义字体**：`egfx-browser-tab-style`（`'compact`/`'sidebar`/`'popover`/`'none`）、`egfx-browser-sidebar-width`（`28`）、`egfx-browser-sidebar-side`（`'left`/`'right`）、`egfx-browser-tab-max-width`（`18`）、`egfx-browser-popover-auto-search`（`t`）、`egfx-browser-menu-display`（`'child-frame`/`'side-window`）、`egfx-browser-dark-mode`（`'auto`/`'always`/`'never`）、`egfx-browser-dark-mode-engine`（`'darkreader`/`'native`/`'force-darkreader`）、`egfx-browser-dark-mode-brightness`（`100`）、`egfx-browser-dark-mode-contrast`（`100`）、`egfx-browser-dark-mode-sepia`（`0`）、`egfx-browser-font-override`（`'manual`/`'always`/`'never`）、`egfx-browser-font-latin`、`egfx-browser-font-cjk`、`egfx-browser-font-mono-latin`、`egfx-browser-font-mono-cjk`、`egfx-browser-font-scale`、`egfx-browser-font-line-height`、`egfx-browser-font-presets`。
+- **外观、暗色与自定义字体**：`egfx-browser-tab-style`（`'compact`/`'fixed`/`'sidebar`/`'popover`/`'none`）、`egfx-browser-sidebar-width`（`28`）、`egfx-browser-sidebar-side`（`'left`/`'right`）、`egfx-browser-tab-max-width`（`24`，设为 `nil` 时在 `'fixed` 下平分整栏）、`egfx-browser-popover-auto-search`（`t`）、`egfx-browser-menu-display`（`'child-frame`/`'side-window`）、`egfx-browser-dark-mode`（`'auto`/`'always`/`'never`）、`egfx-browser-dark-mode-engine`（`'darkreader`/`'native`/`'force-darkreader`）、`egfx-browser-dark-mode-brightness`（`100`）、`egfx-browser-dark-mode-contrast`（`100`）、`egfx-browser-dark-mode-sepia`（`0`）、`egfx-browser-font-override`（`'manual`/`'always`/`'never`）、`egfx-browser-font-latin`、`egfx-browser-font-cjk`、`egfx-browser-font-mono-latin`、`egfx-browser-font-mono-cjk`、`egfx-browser-font-scale`、`egfx-browser-font-line-height`、`egfx-browser-font-presets`。
 - **导航与搜索**：`egfx-browser-home-url`、`egfx-browser-search-url-format`、`egfx-browser-search-engines`、`egfx-browser-new-window-in-background`、`egfx-browser-external-browser-function`。
 - **交互与焦点**：`egfx-browser-auto-focus`（`t`）、`egfx-browser-scroll-step`（`80`）、`egfx-browser-zoom-step`（`0.1`）、`egfx-browser-hint-chars`、`egfx-browser-hints-on-scroll`（`'reposition`/`'cancel`）、`egfx-browser-find-case-sensitive`、`egfx-browser-next-page-patterns`、`egfx-browser-prev-page-patterns`。
 - **存储、会话、登录态导入与休眠**：`egfx-browser-profile-directory`、`egfx-browser-profiles-root`、`egfx-browser-active-profile`、`egfx-browser-cookie-import-browser`（`'auto`）、`egfx-browser-cookie-import-profile`（`"Default"`）、`egfx-browser-cookie-sync-domains`、`egfx-browser-download-directory`、`egfx-browser-closed-tabs-max`（`50`）、`egfx-browser-auto-save-session`（`t`）、`egfx-browser-auto-suspend-minutes`（`nil`）。
