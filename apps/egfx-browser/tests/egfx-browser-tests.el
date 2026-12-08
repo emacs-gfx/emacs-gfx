@@ -2224,6 +2224,41 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
                 (kill-buffer b-con)
                 (kill-buffer b-ed)
                 (kill-buffer b-src)))))
+        ;; 3. Replacing an open inspector card in place must NOT hide the frame
+        ;;    when retiring the previous `set-transient-map' exit callback.
+        (let ((hide-calls 0)
+              (fake-frame (selected-frame))
+              (egfx-browser--info-card-frame nil)
+              (egfx-browser--info-card-exit-fn nil)
+              (egfx-browser--info-card-source-window nil))
+          (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                    ((symbol-function 'egfx-browser--popup-make-frame)
+                     (lambda (&rest _) fake-frame))
+                    ((symbol-function 'egfx-browser--popup-apply-theme) #'ignore)
+                    ((symbol-function 'egfx-browser--popup-measure-size) (lambda (&rest _) '(400 . 200)))
+                    ((symbol-function 'egfx-browser--popup-apply-geometry) #'ignore)
+                    ((symbol-function 'set-window-dedicated-p) #'ignore)
+                    ((symbol-function 'set-window-buffer) #'ignore)
+                    ((symbol-function 'frame-parent) (lambda (_) fake-frame))
+                    ((symbol-function 'egfx-browser--popup-hide-frame)
+                     (lambda (&rest _) (setq hide-calls (1+ hide-calls)))))
+            (unwind-protect
+                (progn
+                  (egfx-browser--popup-show-info-card
+                   :title "Card A" :sections '(("Sec" . (("Key" . "Val A")))))
+                  (should (= hide-calls 0))
+                  (should (functionp egfx-browser--info-card-exit-fn))
+                  ;; Replacing directly with Card B must keep frame visible (0 hides)
+                  (egfx-browser--popup-show-info-card
+                   :title "Card B" :sections '(("Sec" . (("Key" . "Val B")))))
+                  (should (= hide-calls 0))
+                  (should (functionp egfx-browser--info-card-exit-fn))
+                  ;; Explicit close hides exactly once
+                  (egfx-browser--info-card-close)
+                  (should (= hide-calls 1)))
+              (when (functionp egfx-browser--info-card-exit-fn)
+                (let ((egfx-browser--info-card-replacing t))
+                  (funcall egfx-browser--info-card-exit-fn))))))
         (kill-buffer buf)))))
 
 (provide 'egfx-browser-tests)

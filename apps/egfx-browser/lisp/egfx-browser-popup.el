@@ -266,6 +266,9 @@ makes subsequent opens instantaneous."
 (defvar egfx-browser--info-card-exit-fn nil
   "Active transient-map exit function for the floating inspector card.")
 
+(defvar egfx-browser--info-card-replacing nil
+  "Non-nil while replacing an active inspector card in place without hiding it.")
+
 (defun egfx-browser--info-card-live-p ()
   "Return non-nil when the floating inspector card child frame is visible."
   (and (framep egfx-browser--info-card-frame)
@@ -274,14 +277,16 @@ makes subsequent opens instantaneous."
 
 (defun egfx-browser--info-card-close ()
   "Hide the floating inspector card and restore focus + `egfx' occlusion."
-  (let ((exit-fn egfx-browser--info-card-exit-fn)
-        (frame egfx-browser--info-card-frame)
-        (sw egfx-browser--info-card-source-window))
-    (setq egfx-browser--info-card-exit-fn nil
-          egfx-browser--info-card-source-window nil)
-    (when (functionp exit-fn)
-      (funcall exit-fn))
-    (egfx-browser--popup-hide-frame frame sw)))
+  (unless egfx-browser--info-card-replacing
+    (let ((exit-fn egfx-browser--info-card-exit-fn)
+          (frame egfx-browser--info-card-frame)
+          (sw egfx-browser--info-card-source-window))
+      (setq egfx-browser--info-card-exit-fn nil
+            egfx-browser--info-card-source-window nil)
+      (when (functionp exit-fn)
+        (let ((egfx-browser--info-card-replacing t))
+          (funcall exit-fn)))
+      (egfx-browser--popup-hide-frame frame sw))))
 
 (defun egfx-browser--info-card-palette ()
   "Return theme color plist for the floating inspector card."
@@ -562,7 +567,8 @@ is a zero-arg function opening the full Emacs buffer when pressing `E'."
                           (interactive)
                           (egfx-browser--info-card-close))))
           (when (functionp egfx-browser--info-card-exit-fn)
-            (let ((old egfx-browser--info-card-exit-fn))
+            (let ((old egfx-browser--info-card-exit-fn)
+                  (egfx-browser--info-card-replacing t))
               (setq egfx-browser--info-card-exit-fn nil)
               (funcall old)))
           (setq egfx-browser--info-card-exit-fn
