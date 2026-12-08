@@ -3508,6 +3508,13 @@ bool egfx_wv_stop (egfx_wv_t *wv)
 	return SUCCEEDED(wv->view->lpVtbl->Stop(wv->view));
 }
 
+/* Native wheel injection is macOS-only; callers fall back to JavaScript.  */
+bool egfx_wv_scroll_wheel (egfx_wv_t *wv, double dx, double dy, bool page)
+{
+	(void) wv; (void) dx; (void) dy; (void) page;
+	return false;
+}
+
 bool egfx_wv_set_zoom (egfx_wv_t *wv, double zoom)
 {
 	if (!wv || wv->destroyed) return false;

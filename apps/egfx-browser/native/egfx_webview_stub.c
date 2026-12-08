@@ -33,6 +33,7 @@ bool egfx_wv_reload (egfx_wv_t *wv) { (void) wv; return false; }
 bool egfx_wv_reload_bypass_cache (egfx_wv_t *wv) { (void) wv; return false; }
 bool egfx_wv_stop (egfx_wv_t *wv) { (void) wv; return false; }
 bool egfx_wv_set_zoom (egfx_wv_t *wv, double zoom) { (void) wv; (void) zoom; return false; }
+bool egfx_wv_scroll_wheel (egfx_wv_t *wv, double dx, double dy, bool page) { (void) wv; (void) dx; (void) dy; (void) page; return false; }
 bool egfx_wv_eval_js (egfx_wv_t *wv, int64_t req_id, const char *script) { (void) wv; (void) req_id; (void) script; return false; }
 bool egfx_wv_find (egfx_wv_t *wv, const char *query, bool backward, bool case_sensitive) { (void) wv; (void) query; (void) backward; (void) case_sensitive; return false; }
 bool egfx_wv_find_clear (egfx_wv_t *wv) { (void) wv; return false; }

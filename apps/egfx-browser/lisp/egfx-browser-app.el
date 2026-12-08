@@ -2644,6 +2644,16 @@ CALLBACK with `(nil REASON)' instead of leaving the request silent."
           (egfx-browser--invoke-js-callback callback nil "Failed to dispatch JavaScript to WebView"))
         nil))))
 
+(defun egfx-browser--native-scroll (dx dy &optional page)
+  "Scroll by DX, DY through a native wheel event; return non-nil on success.
+DX and DY are CSS pixels, or with PAGE fractions of the viewport.  A
+JavaScript scroll can leave WebKit's composited overflow scrollers
+unpainted (their text vanishes), while a wheel event scrolls like the
+mouse.  Return nil where the native module lacks wheel injection."
+  (ignore-errors
+    (apply #'egfx-browser--call egfx-browser--canvas 'scroll-wheel dx dy
+           (and page '(t)))))
+
 (defun egfx-browser-scroll-down (&optional pixels)
   "Scroll the current web page or active container down by PIXELS.
 Defaults to `egfx-browser-scroll-step'."
@@ -2651,9 +2661,10 @@ Defaults to `egfx-browser-scroll-step'."
   (egfx-browser--ensure-buffer)
   (let ((dy (if (numberp pixels) (prefix-numeric-value pixels) egfx-browser-scroll-step)))
     (setq egfx-browser--scroll-y (max 0 (+ egfx-browser--scroll-y dy)))
-    (egfx-browser-eval-js
-     (format "window.__egfxBridge?window.__egfxBridge.scroll(0,%d):window.scrollBy(0,%d);"
-             dy dy))))
+    (or (egfx-browser--native-scroll 0 dy)
+        (egfx-browser-eval-js
+         (format "window.__egfxBridge?window.__egfxBridge.scroll(0,%d):window.scrollBy(0,%d);"
+                 dy dy)))))
 
 (defun egfx-browser-scroll-up (&optional pixels)
   "Scroll the current web page or active container up by PIXELS.
@@ -2662,23 +2673,28 @@ Defaults to `egfx-browser-scroll-step'."
   (egfx-browser--ensure-buffer)
   (let ((dy (if (numberp pixels) (prefix-numeric-value pixels) egfx-browser-scroll-step)))
     (setq egfx-browser--scroll-y (max 0 (- egfx-browser--scroll-y dy)))
-    (egfx-browser-eval-js
-     (format "window.__egfxBridge?window.__egfxBridge.scroll(0,%d):window.scrollBy(0,%d);"
-             (- dy) (- dy)))))
+    (or (egfx-browser--native-scroll 0 (- dy))
+        (egfx-browser-eval-js
+         (format "window.__egfxBridge?window.__egfxBridge.scroll(0,%d):window.scrollBy(0,%d);"
+                 (- dy) (- dy))))))
 
 (defun egfx-browser-scroll-page-down ()
   "Scroll the current web page or active container down by one viewport page."
   (interactive)
   (egfx-browser--ensure-buffer)
-  (egfx-browser-eval-js
-   "(function(){var d=Math.round((window.innerHeight||600)*0.85);if(window.__egfxBridge)window.__egfxBridge.scroll(0,d);else window.scrollBy(0,d);})();"))
+  (or
+   (egfx-browser--native-scroll 0 0.85 t)
+   (egfx-browser-eval-js
+    "(function(){var d=Math.round((window.innerHeight||600)*0.85);if(window.__egfxBridge)window.__egfxBridge.scroll(0,d);else window.scrollBy(0,d);})();")))
 
 (defun egfx-browser-scroll-page-up ()
   "Scroll the current web page or active container up by one viewport page."
   (interactive)
   (egfx-browser--ensure-buffer)
-  (egfx-browser-eval-js
-   "(function(){var d=-Math.round((window.innerHeight||600)*0.85);if(window.__egfxBridge)window.__egfxBridge.scroll(0,d);else window.scrollBy(0,d);})();"))
+  (or
+   (egfx-browser--native-scroll 0 -0.85 t)
+   (egfx-browser-eval-js
+    "(function(){var d=-Math.round((window.innerHeight||600)*0.85);if(window.__egfxBridge)window.__egfxBridge.scroll(0,d);else window.scrollBy(0,d);})();")))
 
 (defun egfx-browser-scroll-top ()
   "Scroll to the top of the current web page or active container."
