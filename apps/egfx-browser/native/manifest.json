@@ -12,23 +12,23 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-darwin-arm64.dylib"
           ],
-          "sha256": "7d3f46c56da194e84a966801c6f60a5ec8d6be307932b9f91aeb3e1c914c97ce",
-          "size": 233064
+          "sha256": "3b0186102acf9adfb009d271180fcedb34d211e6d87e6e07558c60af775477c9",
+          "size": 249576
         },
         "darwin-x86_64": {
           "file": "egfx-browser-webview-v2-darwin-x86_64.dylib",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-darwin-x86_64.dylib"
           ],
-          "sha256": "920b65e81a3b3a0e4bf945be0181d97be1d2598025b5099966ca49416bb30303",
-          "size": 211864
+          "sha256": "d2503e0490e0b024e7308d77aecb2754ad68ec7927081dd99066b6b9f0f06b35",
+          "size": 215960
         },
         "linux-arm64": {
           "file": "egfx-browser-webview-v2-linux-arm64.so",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-linux-arm64.so"
           ],
-          "sha256": "ded464fd85393538c92db00e8d96394f42b9e7fe5453904aaad9800fa3fbba5b",
+          "sha256": "fdb854e32cfbcce89a2100b67be679133b2d943a122ab4cf6fab0176d66dc3fc",
           "size": 143376
         },
         "linux-x86_64": {
@@ -36,16 +36,16 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-linux-x86_64.so"
           ],
-          "sha256": "3db11d98aff4e2c4513fbcc41291e166fe65e0ee47b408d59226db7b2dfb1b75",
-          "size": 133760
+          "sha256": "7538a6088c77b0fdf1d358caf048dea41c6b7e8d0f5f7fdc11c34077d105d84c",
+          "size": 137856
         },
         "windows-x86_64": {
           "file": "egfx-browser-webview-v2-windows-x86_64.dll",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-windows-x86_64.dll"
           ],
-          "sha256": "669cc62beb651eadc0e9410edf3724c88dfbebeccba8ecc44d7b78487ea85bf6",
-          "size": 247022
+          "sha256": "d86bdfd6cfb0e3365c6a4dd7452babe6a8eccfbb7f6a112c2f2e3fade42150ba",
+          "size": 251118
         }
       }
     }
