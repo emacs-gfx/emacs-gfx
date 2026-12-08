@@ -1800,5 +1800,68 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
         (kill-buffer b2)
         (kill-buffer b1)))))
 
+(ert-deftest egfx-browser-test-straight-assets-favicon-svg-tab-equal-and-copy-sel ()
+  "Verify straight.el asset discovery, SVG comment favicon detection, tab URL/equal-width options, and selection copy bridge."
+  ;; 1. straight.el build/ -> repos/ package root discovery
+  (let* ((tmp (make-temp-file "egfx-straight-" t))
+         (build-dir (expand-file-name "straight/build/egfx-browser" tmp))
+         (repo-dir (expand-file-name "straight/repos/egfx-browser" tmp))
+         (assets-dir (expand-file-name "assets" repo-dir))
+         (dr-file (expand-file-name "darkreader.js" assets-dir))
+         (build-el (expand-file-name "egfx-browser.elc" build-dir)))
+    (unwind-protect
+        (progn
+          (make-directory build-dir t)
+          (make-directory assets-dir t)
+          (with-temp-file dr-file (insert "window.DarkReader={};"))
+          (with-temp-file build-el (insert "; mock elc"))
+          (cl-letf (((symbol-function 'locate-library)
+                     (lambda (name &rest _)
+                       (when (member name '("egfx-browser" "egfx-browser.el"))
+                         build-el))))
+            (let ((root (egfx-browser--package-root)))
+              (should (string= (file-truename root) (file-truename (file-name-as-directory repo-dir))))
+              (should (equal (file-truename (egfx-browser--darkreader-asset-path))
+                             (file-truename dr-file))))))
+      (ignore-errors (delete-directory tmp t))))
+  ;; 2. Comment-prefixed SVG favicon detection (e.g. ChatGPT favicon.svg)
+  (should (equal (egfx-browser--favicon-detect-bytes
+                  "<!-- https://github.com/openai/openai/favicon.svg -->\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 180 180\"></svg>")
+                 '(svg . "svg")))
+  (should (equal (egfx-browser--favicon-detect-bytes
+                  "\xef\xbb\xbf<?xml version=\"1.0\"?><!-- comment --><!DOCTYPE svg><SVG></SVG>")
+                 '(svg . "svg")))
+  ;; 3. Tab URL toggle, equal-width tab mode, and selectedText bridge copy
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      (let* ((egfx-browser-tab-style 'compact)
+             (b1 (egfx-browser-open "https://chatgpt.com/c/demo-thread-123"))
+             (b2 (egfx-browser-open-background "https://github.com/emacs-gfx/emacs-gfx")))
+        (with-current-buffer b1
+          (funcall emit b1 '(:type title-changed :title "ChatGPT"))
+          (with-current-buffer b2
+            (setq egfx-browser--title "emacs-gfx/emacs-gfx: Native graphics"))
+          ;; Hiding inline URL suppresses `https://chatgpt.com/...' from active tab
+          (let ((egfx-browser-tab-show-url nil))
+            (let ((hl (egfx-browser-test--header-line)))
+              (should (string-match-p "ChatGPT" hl))
+              (should-not (string-match-p "https://chatgpt\\.com" hl))))
+          ;; Equal-width mode keeps header-line width stable across switching tabs
+          (let ((egfx-browser-tab-width-mode 'equal)
+                (egfx-browser-tab-show-url nil))
+            (let ((w1 (string-width (egfx-browser-test--header-line)))
+                  (w2 (with-current-buffer b2
+                        (string-width (egfx-browser-test--header-line)))))
+              (should (<= (abs (- w1 w2)) 2))))
+          ;; Copy selection queries `window.__egfxBridge.selectedText'
+          (setq calls nil)
+          (egfx-browser-copy-selection)
+          (should (cl-find-if (lambda (c)
+                                (and (eq (nth 1 c) 'eval-js)
+                                     (string-match-p "selectedText" (or (nth 1 (nth 2 c)) ""))))
+                              calls)))
+        (kill-buffer b2)
+        (kill-buffer b1)))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

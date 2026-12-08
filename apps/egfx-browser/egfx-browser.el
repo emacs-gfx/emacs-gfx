@@ -155,6 +155,12 @@
 ;; Variable: egfx-browser-pinned-tab-style
 ;; Compact pinned tab presentation (`icon-only' or `icon-title').
 ;;
+;; Variable: egfx-browser-tab-show-url
+;; When non-nil, show the page URL beside the title in the active compact tab.
+;;
+;; Variable: egfx-browser-tab-width-mode
+;; Compact tab width sizing (`adaptive' or Chrome-style `equal' width).
+;;
 ;; Variable: egfx-browser-pip-frame-size
 ;; Default `(WIDTH . HEIGHT)' pixel dimensions for `egfx-browser-pip-frame'.
 ;;

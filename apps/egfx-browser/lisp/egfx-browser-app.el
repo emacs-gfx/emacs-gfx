@@ -907,7 +907,7 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                   (list (if bookmarked 'star-filled 'star-empty)
                         (if bookmarked warn fgm) 24 22)))
          (make-addr-pill
-          (lambda (budget expand-p)
+          (lambda (budget expand-p &optional fixed-px)
             (let* ((has-title (and (stringp egfx-browser--title)
                                    (not (string-empty-p (string-trim egfx-browser--title)))))
                    (has-url (and (stringp egfx-browser--url)
@@ -931,20 +931,24 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                                     (if tight-tty 0 1)
                                     (string-width (string-replace "%%" "%" pill-tail)))))
                    (inner-budget (max (if tight-tty 1 3) (- budget fixed-cols)))
-                   (show-url-tail (and has-title has-url (>= inner-budget 36)))
+                   (url-allowed (or (not (eq style 'compact)) egfx-browser-tab-show-url))
+                   (show-url-tail (and url-allowed has-title has-url (>= inner-budget 36)))
                    (title-cap (if show-url-tail
                                   (min 38 (max 12 (/ (* inner-budget 42) 100)))
                                 inner-budget))
+                   (mk-title-btn
+                    (lambda (cap)
+                      (egfx-browser--hl-button
+                       (truncate-string-to-width title-raw (max 1 cap) nil nil "…")
+                       `(:background ,pbg :foreground ,fg :weight bold
+                                     :box (:line-width (0 . 4) :color ,pbg))
+                       "Click or press O / s-l to edit URL"
+                       #'egfx-browser-edit-url
+                       `(:background ,pbg :foreground ,acc :weight bold
+                                     :box (:line-width (0 . 4) :color ,pbg)))))
                    (title-str (truncate-string-to-width title-raw title-cap nil nil "…"))
                    (url-cap (max 12 (- inner-budget (string-width title-str) 4)))
-                   (pill-title (egfx-browser--hl-button
-                                title-str
-                                `(:background ,pbg :foreground ,fg :weight bold
-                                              :box (:line-width (0 . 4) :color ,pbg))
-                                "Click or press O / s-l to edit URL"
-                                #'egfx-browser-edit-url
-                                `(:background ,pbg :foreground ,acc :weight bold
-                                              :box (:line-width (0 . 4) :color ,pbg))))
+                   (pill-title (funcall mk-title-btn title-cap))
                    (pill-url (cond
                               ((and (eq egfx-browser-hover-url-display 'header)
                                     (stringp egfx-browser--hover-url)
@@ -970,30 +974,73 @@ Adapts seamlessly to `egfx-browser-tab-style' (`sidebar', `popover',
                                         #'egfx-browser-edit-url
                                         `(:background ,pbg :foreground ,fg
                                                       :box (:line-width (0 . 4) :color ,pbg)))))
-                              (t "")))
-                   (pill-head (concat lead-pad tags-str pill-title pill-url))
-                   (after-flex-px (when (and expand-p gui-p)
-                                    (egfx-browser--str-pixel-width
-                                     (concat pill-tail tb-sp right-block) t)))
-                   (pill-head-px (when (and expand-p gui-p)
-                                   (egfx-browser--str-pixel-width pill-head t)))
-                   (pill-flex
-                    (if (and expand-p gui-p
-                             (< (+ left-px pill-head-px char-w)
-                                (- edge-px after-flex-px)))
-                        (propertize
-                         (egfx-browser--hl-button
-                          " "
-                          `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg))
-                          "Click or press O / s-l to edit URL"
-                          #'egfx-browser-edit-url
-                          `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg)))
-                         'display `(space :align-to (,(max 0 (- edge-px after-flex-px)))))
-                      (if tight-tty "" pl-pad))))
-              (concat pill-head pill-flex pill-tail)))))
+                              (t ""))))
+              (if fixed-px
+                  (if gui-p
+                      (let* ((prefix (concat lead-pad tags-str))
+                             (prefix-px (egfx-browser--str-pixel-width prefix t))
+                             (tail-px (egfx-browser--str-pixel-width pill-tail t))
+                             (min-gap 4)
+                             (avail-body-px (max 0 (- fixed-px prefix-px tail-px min-gap)))
+                             (body-px (egfx-browser--str-pixel-width (concat pill-title pill-url) t)))
+                        (when (and (> body-px avail-body-px) (not (string-empty-p pill-url)))
+                          (setq pill-url ""
+                                title-cap (max 1 (/ avail-body-px char-w))
+                                pill-title (funcall mk-title-btn title-cap)
+                                body-px (egfx-browser--str-pixel-width pill-title t)))
+                        (while (and (> body-px avail-body-px) (> title-cap 1))
+                          (let ((step (max 1 (/ (- body-px avail-body-px) char-w))))
+                            (setq title-cap (max 1 (- title-cap step))
+                                  pill-title (funcall mk-title-btn title-cap)
+                                  body-px (egfx-browser--str-pixel-width pill-title t))))
+                        (let* ((rem-px (max min-gap (- fixed-px prefix-px body-px tail-px)))
+                               (spacer (propertize
+                                        (egfx-browser--hl-button
+                                         " "
+                                         `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg))
+                                         "Click or press O / s-l to edit URL"
+                                         #'egfx-browser-edit-url
+                                         `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg)))
+                                        'display `(space :width (,rem-px)))))
+                          (concat prefix pill-title pill-url spacer pill-tail)))
+                    (let* ((prefix (concat lead-pad tags-str))
+                           (prefix-w (string-width (string-replace "%%" "%" prefix)))
+                           (tail-w (string-width (string-replace "%%" "%" pill-tail)))
+                           (avail-w (max 1 (- fixed-px prefix-w tail-w 1)))
+                           (body-w (string-width (string-replace "%%" "%" (concat pill-title pill-url)))))
+                      (when (> body-w avail-w)
+                        (setq pill-url ""
+                              pill-title (funcall mk-title-btn avail-w)
+                              body-w (string-width (string-replace "%%" "%" pill-title))))
+                      (let ((pad-cols (max 1 (- fixed-px prefix-w body-w tail-w))))
+                        (concat prefix pill-title pill-url
+                                (propertize (make-string pad-cols ?\s)
+                                            'face `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg)))
+                                pill-tail))))
+                (let* ((pill-head (concat lead-pad tags-str pill-title pill-url))
+                       (after-flex-px (when (and expand-p gui-p)
+                                        (egfx-browser--str-pixel-width
+                                         (concat pill-tail tb-sp right-block) t)))
+                       (pill-head-px (when (and expand-p gui-p)
+                                       (egfx-browser--str-pixel-width pill-head t)))
+                       (pill-flex
+                        (if (and expand-p gui-p
+                                 (< (+ left-px pill-head-px char-w)
+                                    (- edge-px after-flex-px)))
+                            (propertize
+                             (egfx-browser--hl-button
+                              " "
+                              `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg))
+                              "Click or press O / s-l to edit URL"
+                              #'egfx-browser-edit-url
+                              `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg)))
+                             'display `(space :align-to (,(max 0 (- edge-px after-flex-px)))))
+                          (if tight-tty "" pl-pad))))
+                  (concat pill-head pill-flex pill-tail)))))))
     (if (eq style 'compact)
-        (let* ((strip (egfx-browser--header-compact-strip
-                       make-addr-pill win-cols left-visual-cols right-visual-cols pal))
+        (let* ((strip-avail-px (when gui-p (max 40 (- edge-px left-px right-px))))
+               (strip (egfx-browser--header-compact-strip
+                       make-addr-pill win-cols left-visual-cols right-visual-cols pal strip-avail-px))
                (trail (if gui-p
                           (propertize " "
                                       'face `(:background ,tbg :box (:line-width (0 . 4) :color ,tbg))
@@ -1328,7 +1375,15 @@ Avoids entering recursive minibuffer prompts synchronously inside the
       (when (and (stringp u) (not (string-empty-p u)))
         (setq egfx-browser--favicon-url u)
         (egfx-browser--favicon-request
-         (egfx-browser--short-host egfx-browser--url) u egfx-browser--private))))
+         (egfx-browser--short-host egfx-browser--url) u
+         egfx-browser--private (current-buffer)))))
+   ((string-prefix-p "egfx:favicon-data:" msg)
+    (let* ((payload (substring msg 18))
+           (sep (string-search "|" payload)))
+      (when (and sep (> sep 0) (not egfx-browser--private))
+        (egfx-browser--favicon-store-data-uri
+         (substring payload 0 sep)
+         (substring payload (1+ sep))))))
    ((string-prefix-p "egfx:pip:" msg)
     (egfx-browser--handle-pip-message (substring msg 9)))
    ((string-prefix-p "egfx:open-bg:" msg)
@@ -1400,7 +1455,8 @@ Avoids entering recursive minibuffer prompts synchronously inside the
                         "(function(){var r=document.getElementById('__egfx_reader_root');if(r&&r.parentNode)r.parentNode.removeChild(r);document.documentElement.removeAttribute('data-egfx-reader');document.documentElement.style.overflow='';})();")))
                    (setq egfx-browser--input-active nil
                          egfx-browser--selection-active nil
-                         egfx-browser--passthrough nil)
+                         egfx-browser--passthrough nil
+                         egfx-browser--favicon-url nil)
                    (egfx-browser--hints-clear-overlay (current-buffer))
                    (when (and egfx-browser-auto-focus egfx-browser--web-focused)
                      (egfx-browser--release-web-focus)))
@@ -1420,7 +1476,8 @@ Avoids entering recursive minibuffer prompts synchronously inside the
              (egfx-browser--favicon-request
               (egfx-browser--short-host egfx-browser--url)
               egfx-browser--favicon-url
-              egfx-browser--private))
+              egfx-browser--private
+              (current-buffer)))
            (when (and (not loading) egfx-browser--pending-scroll egfx-browser--canvas)
              (let ((sx (car egfx-browser--pending-scroll))
                    (sy (cdr egfx-browser--pending-scroll)))
@@ -2942,7 +2999,7 @@ Return the number of cleared permission entries."
   (interactive)
   (egfx-browser--ensure-buffer)
   (egfx-browser-eval-js
-   "(window.getSelection ? window.getSelection().toString() : '')"
+   "(window.__egfxBridge&&window.__egfxBridge.selectedText?window.__egfxBridge.selectedText():(window.getSelection?window.getSelection().toString():''))"
    (lambda (ok val)
      (if (and ok (stringp val) (not (string-empty-p val)))
          (progn

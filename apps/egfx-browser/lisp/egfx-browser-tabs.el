@@ -94,6 +94,25 @@ The top of every browser window always keeps a single `header-line' toolbar:
                  (const :tag "Pin icon with short title" icon-title))
   :group 'egfx-browser)
 
+(defcustom egfx-browser-tab-show-url t
+  "When non-nil, show the page URL beside the title in the active compact tab.
+Set to nil to render compact tabs with title only so switching tabs does not
+expand the active tab with an inline URL (URLs remain editable via `O' / `s-l'
+or by clicking the active tab)."
+  :type 'boolean
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-tab-width-mode 'adaptive
+  "How compact inline tabs allocate width inside the top `header-line'.
+- `adaptive': Active tab expands for title/URL while inactive tabs fit their
+  titles up to `egfx-browser-tab-max-width' (Safari-style, default).
+- `equal': Every unpinned tab (active and inactive alike) receives the exact
+  same fixed width, equally dividing the strip so switching tabs causes zero
+  horizontal jitter (Chrome-style)."
+  :type '(choice (const :tag "Adaptive (active tab expands)" adaptive)
+                 (const :tag "Equal width (zero tab-switch jitter)" equal))
+  :group 'egfx-browser)
+
 (defcustom egfx-browser-popover-auto-search t
   "When non-nil, opening the floating tab popover starts live fuzzy search.
 Typing immediately filters tabs by title, host, or URL (including OS IME);
@@ -621,8 +640,10 @@ the favicon slot fixed-width so loading state never shifts tabs."
 ;; Mode 3: Safari/Chrome Compact Single-Bar Inline Tabs (inside `header-line')
 ;; ---------------------------------------------------------------------------
 
-(defun egfx-browser--header-compact-tab-pill (buf max-cols pal)
-  "Render one compact inactive tab pill for BUF inside the single `header-line'."
+(defun egfx-browser--header-compact-tab-pill (buf max-cols pal &optional fixed-px)
+  "Render one compact inactive tab pill for BUF inside the single `header-line'.
+When FIXED-PX is non-nil, pad or trim the pill to exactly FIXED-PX pixels on
+GUI frames (or FIXED-PX display columns on TTY) for equal-width tabs."
   (let* ((st (egfx-browser--tabs-buffer-snapshot buf))
          (pinned (plist-get st :pinned))
          (icon-only-pin (and pinned (eq egfx-browser-pinned-tab-style 'icon-only)))
@@ -635,18 +656,12 @@ the favicon slot fixed-width so loading state never shifts tabs."
                                   :box (:line-width (0 . 4) :color ,bg)))
          (hover-face `(:background ,hover-bg :foreground ,(plist-get pal :fg)
                                    :box (:line-width (0 . 4) :color ,hover-bg)))
+         (gui-p (display-graphic-p))
+         (char-w (if gui-p (max 1 (frame-char-width)) 1))
          (pad (egfx-browser--px-space 6 bg 4))
          (icon-pair (egfx-browser--tab-status-icon st pal bg 4 t))
          (icon-cols (car icon-pair))
          (icon-str (egfx-browser--hl-escape (cdr icon-pair)))
-         (budget (max 4 (- (if pinned (min max-cols 12) max-cols) icon-cols)))
-         (short-title (if icon-only-pin
-                          (if (string-empty-p icon-str)
-                              (egfx-browser--hl-escape
-                               (truncate-string-to-width raw-title 2 nil nil ""))
-                            "")
-                        (egfx-browser--hl-escape
-                         (truncate-string-to-width raw-title budget nil nil "…"))))
          (tooltip (format "%s\n%s\nClick to switch%s"
                           raw-title (or (plist-get st :url) "")
                           (if pinned " (pinned)" " · Middle-click to close")))
@@ -667,20 +682,6 @@ the favicon slot fixed-width so loading state never shifts tabs."
                                       (when (window-live-p win) (select-window win)))
                                     (egfx-browser--close-buffer buf))))
                     m))
-         (body (let ((s (if icon-only-pin
-                            (concat pad icon-str
-                                    (unless (string-empty-p short-title)
-                                      (propertize short-title 'face base-face))
-                                    pad)
-                          (concat pad icon-str
-                                  (propertize short-title 'face base-face)
-                                  (egfx-browser--px-space 4 bg 4)))))
-                 (add-text-properties 0 (length s)
-                                      (list 'mouse-face hover-face
-                                            'help-echo tooltip
-                                            'local-map tab-map)
-                                      s)
-                 s))
          (close-part
           (if pinned
               ""
@@ -703,13 +704,82 @@ the favicon slot fixed-width so loading state never shifts tabs."
                                           :box (:line-width (0 . 4) :color ,hover-bg))
                 'help-echo "Close tab"
                 'local-map cmap)
-               (egfx-browser--px-space 5 bg 4))))))
+               (egfx-browser--px-space 5 bg 4)))))
+         (body
+          (if (and fixed-px (not icon-only-pin))
+              (if gui-p
+                  (let* ((close-px (egfx-browser--str-pixel-width close-part t))
+                         (prefix (concat pad icon-str))
+                         (prefix-px (egfx-browser--str-pixel-width prefix t))
+                         (min-gap 4)
+                         (avail-title-px (max 0 (- fixed-px prefix-px close-px min-gap)))
+                         (budget (max 1 (/ avail-title-px char-w)))
+                         (short-title (egfx-browser--hl-escape
+                                       (truncate-string-to-width raw-title budget nil nil "…")))
+                         (title-part (propertize short-title 'face base-face))
+                         (title-px (egfx-browser--str-pixel-width title-part t)))
+                    (while (and (> title-px avail-title-px) (> budget 1))
+                      (let ((step (max 1 (/ (- title-px avail-title-px) char-w))))
+                        (setq budget (max 1 (- budget step))
+                              short-title (egfx-browser--hl-escape
+                                           (truncate-string-to-width raw-title budget nil nil "…"))
+                              title-part (propertize short-title 'face base-face)
+                              title-px (egfx-browser--str-pixel-width title-part t))))
+                    (let* ((rem-px (max min-gap (- fixed-px prefix-px title-px close-px)))
+                           (s (concat prefix title-part
+                                      (egfx-browser--px-space rem-px bg 4))))
+                      (add-text-properties 0 (length s)
+                                           (list 'mouse-face hover-face
+                                                 'help-echo tooltip
+                                                 'local-map tab-map)
+                                           s)
+                      s))
+                (let* ((close-w (string-width (string-replace "%%" "%" close-part)))
+                       (prefix (concat pad icon-str))
+                       (prefix-w (string-width (string-replace "%%" "%" prefix)))
+                       (avail-w (max 1 (- fixed-px prefix-w close-w 1)))
+                       (short-title (egfx-browser--hl-escape
+                                     (truncate-string-to-width raw-title avail-w nil nil "…")))
+                       (used-w (+ prefix-w (string-width (string-replace "%%" "%" short-title)) close-w))
+                       (pad-cols (max 1 (- fixed-px used-w)))
+                       (s (concat prefix
+                                  (propertize short-title 'face base-face)
+                                  (propertize (make-string pad-cols ?\s) 'face base-face))))
+                  (add-text-properties 0 (length s)
+                                       (list 'mouse-face hover-face
+                                             'help-echo tooltip
+                                             'local-map tab-map)
+                                       s)
+                  s))
+            (let* ((budget (max 4 (- (if pinned (min max-cols 12) max-cols) icon-cols)))
+                   (short-title (if icon-only-pin
+                                    (if (string-empty-p icon-str)
+                                        (egfx-browser--hl-escape
+                                         (truncate-string-to-width raw-title 2 nil nil ""))
+                                      "")
+                                  (egfx-browser--hl-escape
+                                   (truncate-string-to-width raw-title budget nil nil "…"))))
+                   (s (if icon-only-pin
+                          (concat pad icon-str
+                                  (unless (string-empty-p short-title)
+                                    (propertize short-title 'face base-face))
+                                  pad)
+                        (concat pad icon-str
+                                (propertize short-title 'face base-face)
+                                (egfx-browser--px-space 4 bg 4)))))
+              (add-text-properties 0 (length s)
+                                   (list 'mouse-face hover-face
+                                         'help-echo tooltip
+                                         'local-map tab-map)
+                                   s)
+              s))))
     (concat body close-part)))
 
-(defun egfx-browser--header-compact-strip (active-pill-fn win-cols left-cols right-cols pal)
+(defun egfx-browser--header-compact-strip (active-pill-fn win-cols left-cols right-cols pal &optional avail-px)
   "Render Chrome/Safari compact single-bar inline tabs inside `header-line'.
-ACTIVE-PILL-FN is called with `(BUDGET)' to build the active address pill.
-WIN-COLS, LEFT-COLS, and RIGHT-COLS determine responsive tab compression."
+ACTIVE-PILL-FN is called with `(BUDGET EXPAND-P &optional FIXED-PX)' to build
+the active address pill.  WIN-COLS, LEFT-COLS, RIGHT-COLS, and optional
+AVAIL-PX determine responsive tab compression and equal-width tab sizing."
   (let* ((tabs (egfx-browser--ordered-tabs))
          (cur (current-buffer))
          (n (max 1 (length tabs)))
@@ -718,7 +788,9 @@ WIN-COLS, LEFT-COLS, and RIGHT-COLS determine responsive tab compression."
          (fg  (plist-get pal :fg))
          (fgm (plist-get pal :fg-muted))
          (gui-p (display-graphic-p))
-         (tight-sp (egfx-browser--px-space 3 tbg 4))
+         (equal-p (eq egfx-browser-tab-width-mode 'equal))
+         (sep-px (if equal-p 4 3))
+         (tight-sp (egfx-browser--px-space sep-px tbg 4))
          (tab-sep (if (and gui-p (egfx-browser--svg-available-p))
                       (propertize
                        (egfx-browser--icon-str "|" 'tab-sep (plist-get pal :sep) 4 20)
@@ -734,14 +806,21 @@ WIN-COLS, LEFT-COLS, and RIGHT-COLS determine responsive tab compression."
                                  :box (:line-width (0 . 4) :color ,hbg))
                    nil nil (list 'plus fgm 24 20)))
          (char-w (if gui-p (max 1 (frame-char-width)) 1))
-         (new-btn-cols (ceiling (egfx-browser--str-pixel-width new-btn t) (float char-w)))
+         (new-btn-px (egfx-browser--str-pixel-width new-btn t))
+         (new-btn-cols (ceiling new-btn-px (float char-w)))
          (avail (max (if gui-p 14 6)
                      (- win-cols left-cols right-cols new-btn-cols (if gui-p 2 1)))))
-    (if (<= n 1)
-        (concat (funcall active-pill-fn (max (if gui-p 10 6) (- avail (if gui-p 1 0))) nil)
+    (if (and (<= n 1) (not equal-p))
+        (concat (funcall active-pill-fn (max (if gui-p 10 6) (- avail (if gui-p 1 0))) nil nil)
                 tight-sp new-btn)
       (let* ((icon-pin-p (eq egfx-browser-pinned-tab-style 'icon-only))
-             (active-budget (min 50 (max (if gui-p 10 6) (/ (* avail 42) 100))))
+             (active-budget
+              (cond
+               (equal-p (max (if gui-p 10 6) (/ avail (max 1 n))))
+               ((not egfx-browser-tab-show-url)
+                (min (max egfx-browser-tab-max-width 22)
+                     (max (if gui-p 10 6) (/ (* avail 30) 100))))
+               (t (min 50 (max (if gui-p 10 6) (/ (* avail 42) 100))))))
              (inactive-avail (max 0 (- avail active-budget 2)))
              (pin-cost (if icon-pin-p 4 12))
              (reg-cost 12)
@@ -782,6 +861,15 @@ WIN-COLS, LEFT-COLS, and RIGHT-COLS determine responsive tab compression."
                                (if (and (not gui-p) (< avail 16))
                                    (format "+%d▾" hidden-count)
                                  (format " +%d ▾ " hidden-count))))
+             (overflow-btn (when overflow-label
+                             (egfx-browser--hl-button
+                              overflow-label
+                              `(:background ,(plist-get pal :strip-bg) :foreground ,fgm :weight semibold
+                                            :box (:line-width (0 . 4) :color ,(plist-get pal :strip-bg)))
+                              (format "%d more tab(s) — click to open tab popover" hidden-count)
+                              #'egfx-browser-tabs-popover
+                              `(:background ,hbg :foreground ,fg :weight semibold
+                                            :box (:line-width (0 . 4) :color ,hbg)))))
              (overflow-cols (if overflow-label
                                 (+ (string-width overflow-label) 1)
                               0))
@@ -799,29 +887,50 @@ WIN-COLS, LEFT-COLS, and RIGHT-COLS determine responsive tab compression."
                             (max 6 (min egfx-browser-tab-max-width
                                         (- (/ reg-avail vis-regs) 3)))
                           egfx-browser-tab-max-width))
+             ;; Pixel-exact equal-width allocation when `egfx-browser-tab-width-mode' is `equal'.
+             (equal-fixed
+              (when equal-p
+                (let* ((pin-inact-rendered
+                        (when icon-pin-p
+                          (cl-loop for b in vis-inact
+                                   when (buffer-local-value 'egfx-browser--pinned b)
+                                   collect (egfx-browser--header-compact-tab-pill b per-inact pal))))
+                       (equal-slots (max 1 (- (length visible) (length pin-inact-rendered)))))
+                  (if (and gui-p avail-px)
+                      (let* ((pin-px (cl-loop for s in pin-inact-rendered
+                                              sum (egfx-browser--str-pixel-width s t)))
+                             (ov-px (if overflow-btn
+                                        (+ sep-px (egfx-browser--str-pixel-width overflow-btn t))
+                                      0))
+                             (seps-px (* (max 0 (1- (length visible))) sep-px))
+                             (rem-px (max (* 8 char-w)
+                                          (- avail-px new-btn-px sep-px ov-px pin-px seps-px 6))))
+                        (max (* 8 char-w) (/ rem-px equal-slots)))
+                    (let* ((pin-w (* (length pin-inact-rendered) pin-cost))
+                           (rem-cols (max 6 (- avail pin-w overflow-cols (max 0 (1- (length visible)))))))
+                      (max 6 (/ rem-cols equal-slots)))))))
              (out ""))
         (let ((prev-kind nil))
           (dolist (b visible)
             (let* ((is-cur (eq b cur))
+                   (is-pin (buffer-local-value 'egfx-browser--pinned b))
                    (seg (if is-cur
-                            (funcall active-pill-fn eff-active-budget nil)
-                          (egfx-browser--header-compact-tab-pill b per-inact pal)))
+                            (funcall active-pill-fn
+                                     (if equal-fixed (max 6 (if gui-p (/ equal-fixed char-w) equal-fixed))
+                                       eff-active-budget)
+                                     nil
+                                     equal-fixed)
+                          (egfx-browser--header-compact-tab-pill
+                           b per-inact pal
+                           (unless (and is-pin icon-pin-p) equal-fixed))))
                    (sep-str (cond
                              ((null prev-kind) "")
                              ((or is-cur (eq prev-kind 'active)) tight-sp)
                              (t tab-sep))))
               (setq out (concat out sep-str seg)
                     prev-kind (if is-cur 'active 'inactive)))))
-        (when (> hidden-count 0)
-          (setq out (concat out tight-sp
-                            (egfx-browser--hl-button
-                             overflow-label
-                             `(:background ,(plist-get pal :strip-bg) :foreground ,fgm :weight semibold
-                                           :box (:line-width (0 . 4) :color ,(plist-get pal :strip-bg)))
-                             (format "%d more tab(s) — click to open tab popover" hidden-count)
-                             #'egfx-browser-tabs-popover
-                             `(:background ,hbg :foreground ,fg :weight semibold
-                                           :box (:line-width (0 . 4) :color ,hbg))))))
+        (when overflow-btn
+          (setq out (concat out tight-sp overflow-btn)))
         (concat out tight-sp new-btn)))))
 
 ;; ---------------------------------------------------------------------------

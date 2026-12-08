@@ -35,14 +35,54 @@
 (defvar egfx-browser--last-mount-error nil
   "Human-readable reason for the most recent WebView mount failure, or nil.")
 
+(defun egfx-browser--package-root-candidates ()
+  "Return ordered candidate root directories for `egfx-browser'.
+Follows symlinks (e.g. `straight/build/<pkg>/egfx-browser.el' ->
+`straight/repos/<pkg>/') and checks sibling `straight/repos/' so bundled
+non-Elisp assets such as `assets/darkreader.js' and `native/manifest.json'
+are discovered under symlink-farm and copy-mode package managers alike."
+  (let ((cands nil))
+    (cl-flet ((add (dir)
+                (when (and (stringp dir) (not (string-empty-p dir)))
+                  (let ((d (file-name-as-directory (expand-file-name dir))))
+                    (unless (member d cands)
+                      (push d cands))
+                    ;; Handle straight.el copy mode (Windows without symlinks)
+                    (when (string-match "\\`\\(.*/straight/\\)build/\\([^/]+\\)/\\'" d)
+                      (let ((repo (file-name-as-directory
+                                   (concat (match-string 1 d) "repos/" (match-string 2 d)))))
+                        (unless (member repo cands)
+                          (push repo cands))))))))
+      (when-let* ((lib (ignore-errors (locate-library "egfx-browser")))
+                  ((not (string-suffix-p ".eln" lib))))
+        (let ((dir (file-name-directory lib)))
+          (add dir)
+          (let ((el-next (expand-file-name "egfx-browser.el" dir)))
+            (when (file-exists-p el-next)
+              (add (file-name-directory (file-truename el-next)))))
+          (add (file-name-directory (file-truename lib)))))
+      (when-let* ((src (ignore-errors (locate-library "egfx-browser.el")))
+                  ((not (string-suffix-p ".eln" src))))
+        (add (file-name-directory src))
+        (add (file-name-directory (file-truename src))))
+      (when (and load-file-name (not (string-suffix-p ".eln" load-file-name)))
+        (let ((parent (expand-file-name ".." (file-name-directory load-file-name))))
+          (add parent)
+          (add (file-truename parent)))))
+    (nreverse cands)))
+
 (defun egfx-browser--package-root ()
-  "Return the root directory of `egfx-browser', or nil."
-  (or (let ((lib (ignore-errors (locate-library "egfx-browser"))))
-        (and lib (not (string-suffix-p ".eln" lib))
-             (file-name-directory lib)))
-      (and load-file-name
-           (not (string-suffix-p ".eln" load-file-name))
-           (expand-file-name ".." (file-name-directory load-file-name)))))
+  "Return the root directory of `egfx-browser', or nil.
+Prefers a candidate directory containing `assets/darkreader.js' or
+`native/manifest.json' so package managers like `straight.el' that only
+link `.el'/`.elc' files into a build directory still resolve bundled assets."
+  (let ((cands (egfx-browser--package-root-candidates)))
+    (or (cl-find-if (lambda (d)
+                      (or (file-readable-p (expand-file-name "assets/darkreader.js" d))
+                          (file-readable-p (expand-file-name "native/manifest.json" d))))
+                    cands)
+        (cl-find-if #'file-directory-p cands)
+        (car cands))))
 
 (defun egfx-browser--discover-module-path ()
   "Locate the compiled `egfx-browser-webview' dynamic module on disk, or nil."
