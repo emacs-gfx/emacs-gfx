@@ -2261,5 +2261,80 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
                   (funcall egfx-browser--info-card-exit-fn))))))
         (kill-buffer buf)))))
 
+(ert-deftest egfx-browser-test-clip-code-blocks-visible-state ()
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      (let ((buf (egfx-browser-open "https://docs.example/code")))
+        (with-current-buffer buf
+          ;; 1. Extraction script preserves live-DOM rendered text, protects syntax comment tokens,
+          ;;    and handles non-selectable gutters + CodeMirror blocks.
+          (setq calls nil)
+          (let* ((req-id (egfx-browser-clip-markdown t))
+                 (eval-call (cl-find-if (lambda (c) (eq (nth 1 c) 'eval-js)) calls))
+                 (js (nth 1 (nth 2 eval-call))))
+            (should (integerp req-id))
+            (should (stringp js))
+            (should (string-match-p "origMap" js))
+            (should (string-match-p "visibleText" js))
+            (should (string-match-p "isGutterCodeNode" js))
+            (should (string-match-p "detectCodeLang" js))
+            ;; Multiline code blocks preserve line breaks, blank lines, line-1 indent,
+            ;; optional language tag, and dynamically widen fences when code contains ```.
+            (funcall emit buf
+                     (list :type 'js-result :id req-id :ok t
+                           :value (json-encode
+                                   '((title . "Code Clip")
+                                     (url . "https://docs.example/code")
+                                     (byline . "")
+                                     (selection . "")
+                                     (blocks . [((tag . "pre")
+                                                 (lang . "elisp")
+                                                 (text . "\n  (defun demo ()\n    (message \"ok\"))\n\n  (demo)\n")
+                                                 (links . []))
+                                                ((tag . "pre")
+                                                 (lang . "markdown")
+                                                 (text . "```sh\necho hi\n```")
+                                                 (links . []))
+                                                ((tag . "pre")
+                                                 (lang . nil)
+                                                 (text . "line1\nline2")
+                                                 (links . []))])))))
+            (let ((md (car kill-ring)))
+              (should (string-match-p
+                       (regexp-quote "```elisp\n  (defun demo ()\n    (message \"ok\"))\n\n  (demo)\n```")
+                       md))
+              (should (string-match-p
+                       (regexp-quote "````markdown\n```sh\necho hi\n```\n````")
+                       md))
+              (should (string-match-p
+                       (regexp-quote "```\nline1\nline2\n```")
+                       md))))
+          ;; 2. Org clip preserves multiline code, line-1 indent, and optional language tag
+          (let ((req-id (egfx-browser-clip-org t)))
+            (should (integerp req-id))
+            (funcall emit buf
+                     (list :type 'js-result :id req-id :ok t
+                           :value (json-encode
+                                   '((title . "Code Clip")
+                                     (url . "https://docs.example/code")
+                                     (byline . "")
+                                     (selection . "")
+                                     (blocks . [((tag . "pre")
+                                                 (lang . "sh")
+                                                 (text . "  make native\n  make check\n")
+                                                 (links . []))
+                                                ((tag . "pre")
+                                                 (lang . "bad lang!")
+                                                 (text . "plain1\nplain2")
+                                                 (links . []))])))))
+            (let ((org (car kill-ring)))
+              (should (string-match-p
+                       (regexp-quote "#+begin_src sh\n  make native\n  make check\n#+end_src")
+                       org))
+              (should (string-match-p
+                       (regexp-quote "#+begin_src\nplain1\nplain2\n#+end_src")
+                       org)))))
+        (kill-buffer buf)))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

@@ -328,6 +328,27 @@ the kill ring.  If text is selected on the web page, appends a quote block."
   "Return VAL when it is a string, otherwise DEFAULT (or empty string)."
   (if (stringp val) val (or default "")))
 
+(defun egfx-browser--clip-trim-code (text)
+  "Normalize line endings and trim outer blank lines of code TEXT.
+Preserves leading horizontal indentation on the first non-empty line."
+  (let* ((s (replace-regexp-in-string "\r\n?" "\n" (egfx-browser--clip-str text)))
+         (s (replace-regexp-in-string "\\`\\(?:[ \t]*\n\\)+" "" s)))
+    (replace-regexp-in-string "[ \t\n]+\\'" "" s)))
+
+(defun egfx-browser--clip-code-lang (lang)
+  "Return sanitized single-token code language string LANG, or empty string."
+  (let ((s (string-trim (egfx-browser--clip-str lang))))
+    (if (string-match-p "\\`[A-Za-z0-9_+.#-]+\\'" s) s "")))
+
+(defun egfx-browser--clip-markdown-fence (text)
+  "Return a CommonMark backtick fence longer than any backtick run in TEXT."
+  (let ((max-run 0)
+        (pos 0))
+    (while (string-match "`+" text pos)
+      (setq max-run (max max-run (- (match-end 0) (match-beginning 0)))
+            pos (match-end 0)))
+    (make-string (max 3 (1+ max-run)) ?`)))
+
 (defun egfx-browser--clip-buffer-title (raw)
   "Sanitize RAW page title for use in a `*Browser Clip: ...*' buffer name."
   (let* ((clean (string-trim
@@ -385,10 +406,13 @@ Returns nil on success, or an error description string after falling back."
                                   "#+end_quote")))
       (dolist (blk blocks)
         (when (listp blk)
-          (let ((tag (egfx-browser--clip-str (plist-get blk :tag) "p"))
-                (txt (string-trim (egfx-browser--clip-str (plist-get blk :text))))
-                (links (let ((ls (plist-get blk :links))) (and (listp ls) ls))))
-            (unless (string-empty-p txt)
+          (let* ((tag (egfx-browser--clip-str (plist-get blk :tag) "p"))
+                 (raw (egfx-browser--clip-str (plist-get blk :text)))
+                 (txt (if (string= tag "pre")
+                          (egfx-browser--clip-trim-code raw)
+                        (string-trim raw)))
+                 (links (let ((ls (plist-get blk :links))) (and (listp ls) ls))))
+            (unless (string-blank-p txt)
               (pcase tag
                 ("h1" (setq lines (append lines (list (concat "** " txt) ""))))
                 ("h2" (setq lines (append lines (list (concat "** " txt) ""))))
@@ -398,7 +422,11 @@ Returns nil on success, or an error description string after falling back."
                 ("blockquote"
                  (setq lines (append lines (list "#+begin_quote" txt "#+end_quote" ""))))
                 ("pre"
-                 (setq lines (append lines (list "#+begin_src" txt "#+end_src" ""))))
+                 (let* ((lang (egfx-browser--clip-code-lang (plist-get blk :lang)))
+                        (hdr (if (string-empty-p lang)
+                                 "#+begin_src"
+                               (concat "#+begin_src " lang))))
+                   (setq lines (append lines (list hdr txt "#+end_src" "")))))
                 (_
                  (let ((body (egfx-browser--clip-insert-links
                               txt links (lambda (lt lu) (format "[[%s][%s]]" lu lt)))))
@@ -427,10 +455,13 @@ Returns nil on success, or an error description string after falling back."
                               (split-string sel "\n"))))
       (dolist (blk blocks)
         (when (listp blk)
-          (let ((tag (egfx-browser--clip-str (plist-get blk :tag) "p"))
-                (txt (string-trim (egfx-browser--clip-str (plist-get blk :text))))
-                (links (let ((ls (plist-get blk :links))) (and (listp ls) ls))))
-            (unless (string-empty-p txt)
+          (let* ((tag (egfx-browser--clip-str (plist-get blk :tag) "p"))
+                 (raw (egfx-browser--clip-str (plist-get blk :text)))
+                 (txt (if (string= tag "pre")
+                          (egfx-browser--clip-trim-code raw)
+                        (string-trim raw)))
+                 (links (let ((ls (plist-get blk :links))) (and (listp ls) ls))))
+            (unless (string-blank-p txt)
               (pcase tag
                 ("h1" (setq lines (append lines (list (concat "## " txt) ""))))
                 ("h2" (setq lines (append lines (list (concat "## " txt) ""))))
@@ -443,7 +474,9 @@ Returns nil on success, or an error description string after falling back."
                                              (split-string txt "\n"))
                                      (list ""))))
                 ("pre"
-                 (setq lines (append lines (list "```" txt "```" ""))))
+                 (let* ((lang (egfx-browser--clip-code-lang (plist-get blk :lang)))
+                        (fence (egfx-browser--clip-markdown-fence txt)))
+                   (setq lines (append lines (list (concat fence lang) txt fence "")))))
                 (_
                  (let ((body (egfx-browser--clip-insert-links
                               txt links (lambda (lt lu) (format "[%s](%s)" lt lu)))))
