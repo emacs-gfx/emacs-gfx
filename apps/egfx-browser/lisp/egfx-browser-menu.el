@@ -179,14 +179,14 @@ causing a visible two-pass resize jump after display."
         (advice-remove 'transient--fit-window-to-buffer
                        #'egfx-browser--menu-fit-window-around))
       (let ((frame egfx-browser--menu-frame))
-        (setq egfx-browser--menu-frame nil)
-        (egfx-browser--popup-delete-frame frame)))))
+        (egfx-browser--popup-hide-frame frame)))))
 
 (defun egfx-browser--menu-on-exit ()
   "Clean up any browser menu child frame once `transient' finishes exiting."
   (egfx-browser--menu-cleanup-if-closed)
   (when (and (framep egfx-browser--menu-frame)
-             (frame-live-p egfx-browser--menu-frame))
+             (frame-live-p egfx-browser--menu-frame)
+             (frame-visible-p egfx-browser--menu-frame))
     (run-at-time 0 nil #'egfx-browser--menu-cleanup-if-closed)))
 
 (defun egfx-browser--menu-display-default (buffer alist)
@@ -221,12 +221,11 @@ centering, and revealing it in a single atomic paint."
                              (face-foreground 'shadow parent t)
                              "#6b7280"))
            (frame (if (and (framep egfx-browser--menu-frame)
-                           (frame-live-p egfx-browser--menu-frame)
-                           (eq (frame-parent egfx-browser--menu-frame) parent))
-                      egfx-browser--menu-frame
-                    (when (and (framep egfx-browser--menu-frame)
-                               (frame-live-p egfx-browser--menu-frame))
-                      (ignore-errors (delete-frame egfx-browser--menu-frame t)))
+                           (frame-live-p egfx-browser--menu-frame))
+                      (progn
+                        (unless (eq (frame-parent egfx-browser--menu-frame) parent)
+                          (set-frame-parameter egfx-browser--menu-frame 'parent-frame parent))
+                        egfx-browser--menu-frame)
                     (egfx-browser--popup-make-frame
                      parent
                      :width max-cols
@@ -242,6 +241,7 @@ centering, and revealing it in a single atomic paint."
       (egfx-browser--popup-apply-theme frame bg border-color)
       (egfx-browser--menu-sanitize-buffer buffer)
       (egfx-browser--menu-style-buffer buffer bg)
+      (set-window-dedicated-p win nil)
       (set-window-buffer win buffer)
       (set-window-parameter win 'mode-line-format 'none)
       (set-window-parameter win 'header-line-format " ")
@@ -407,7 +407,7 @@ centering, and revealing it in a single atomic paint."
     ("y" egfx-browser-tab-style-set
      :description egfx-browser--menu-tab-style-label)
     ("b" "Toggle vertical sidebar (s-b)" egfx-browser-sidebar-toggle)
-    ("p" "Open floating tab popover" egfx-browser-tabs-popover)
+    ("p" "Open Browser Hub (Tabs/B/H/D)" egfx-browser-hub)
     ("h" egfx-browser-toggle-header-line
      :description egfx-browser--menu-header-line-label)]
    ["Named Sessions"
@@ -529,12 +529,12 @@ Every key displayed here also works directly without opening `?' first."
     ("-" "Zoom out" egfx-browser-zoom-out)
     ("0" "Zoom reset (100%)" egfx-browser-zoom-reset)
     ("/" "Find in page (N/P next/prev)" egfx-browser-find)]]
-  [["Library"
+  [["Library (Hub / C-u full)"
     ("b" egfx-browser-bookmark-toggle
      :description egfx-browser--menu-bookmark-label)
-    ("B" "Bookmarks manager" egfx-browser-bookmarks)
-    ("H" "History manager" egfx-browser-history)
-    ("D" "Downloads manager" egfx-browser-downloads)]
+    ("B" "Bookmarks" egfx-browser-bookmarks)
+    ("H" "History" egfx-browser-history)
+    ("D" "Downloads" egfx-browser-downloads)]
    ["Emacs & Copy (y ...)"
     ("e" "Edit text field in Emacs" egfx-browser-edit-field)
     ("w" "Copy current URL" egfx-browser-copy-url)

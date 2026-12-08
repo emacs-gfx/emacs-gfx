@@ -4,7 +4,8 @@
 
 ;;; Commentary:
 ;; Internal shared child-frame management for `egfx-browser' floating overlays
-;; (`egfx-browser-menu' transient card and `egfx-browser-tabs-popover' card):
+;; (`egfx-browser-menu' transient card and `egfx-browser-hub' unified card):
+;;   - `egfx-browser-panel-style' preference (`popup', `split', `same-window')
 ;;   - Hidden-at-creation borderless child-frame allocation
 ;;   - Theme-derived background, border, and fringe face synchronization
 ;;   - Unwrapped pixel-bounds measurement and atomic geometry/centering
@@ -15,6 +16,35 @@
 
 (require 'cl-lib)
 (require 'egfx)
+
+(defcustom egfx-browser-panel-style 'popup
+  "Presentation style for browser Hub panels (Bookmarks, History, Downloads).
+- `popup': centered floating `child-frame' Hub (`egfx-browser-hub') without
+  resizing the underlying WebView (automatically falls back to a buffer on
+  non-GUI frames).
+- `split': full `tabulated-list-mode' manager buffer via `pop-to-buffer'.
+- `same-window': full `tabulated-list-mode' manager buffer in the current
+  window via `switch-to-buffer'."
+  :type '(choice (const :tag "Centered floating Hub (default)" popup)
+                 (const :tag "Split window manager buffer" split)
+                 (const :tag "Same-window manager buffer" same-window))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-popover-auto-search t
+  "When non-nil, opening the floating Browser Hub starts live fuzzy search.
+You can immediately type (including OS IME) to filter tabs, bookmarks, history,
+or downloads, use `C-n'/`C-p'/arrows to move, `TAB'/`S-TAB' to switch sections,
+and `RET' to open.  When nil, the Hub opens in single-key navigation mode
+\(`1-9', `j'/`k', `TAB', `d', `E') and `/` starts fuzzy search."
+  :type 'boolean
+  :group 'egfx-browser)
+
+(defun egfx-browser--display-panel-buffer (buf)
+  "Display manager buffer BUF honoring `egfx-browser-panel-style'."
+  (if (eq egfx-browser-panel-style 'same-window)
+      (switch-to-buffer buf)
+    (pop-to-buffer buf))
+  buf)
 
 (defun egfx-browser--popup-apply-theme (frame bg border-color)
   "Apply background BG and BORDER-COLOR faces to live child FRAME."
@@ -145,11 +175,14 @@ FORCE is non-nil."
           (egfx-refresh)))
       resized)))
 
-(defun egfx-browser--popup-delete-frame (frame &optional restore-window)
-  "Delete floating child FRAME cleanly and restore parent focus + occlusion."
+(defun egfx-browser--popup-hide-frame (frame &optional restore-window)
+  "Hide floating child FRAME cleanly and restore parent focus + occlusion.
+Reusing a hidden child frame instead of calling `delete-frame' avoids the
+macOS NS `EmacsWindow dealloc' CoreAnimation crash during `C-g' unwinds and
+makes subsequent opens instantaneous."
   (let ((parent (and (framep frame) (frame-live-p frame) (frame-parent frame))))
-    (when (and (framep frame) (frame-live-p frame))
-      (ignore-errors (delete-frame frame t)))
+    (when (and (framep frame) (frame-live-p frame) (frame-visible-p frame))
+      (ignore-errors (make-frame-invisible frame t)))
     (when (and (framep parent) (frame-live-p parent))
       (select-frame parent))
     (when (and (window-live-p restore-window)
@@ -157,6 +190,10 @@ FORCE is non-nil."
       (select-window restore-window))
     (when (fboundp 'egfx-refresh)
       (run-at-time 0 nil #'egfx-refresh))))
+
+(defun egfx-browser--popup-delete-frame (frame &optional restore-window)
+  "Hide floating child FRAME cleanly (alias for `egfx-browser--popup-hide-frame')."
+  (egfx-browser--popup-hide-frame frame restore-window))
 
 (provide 'egfx-browser-popup)
 ;;; egfx-browser-popup.el ends here

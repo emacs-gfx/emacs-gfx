@@ -16,7 +16,10 @@
 (require 'tabulated-list)
 (require 'egfx-browser-backend)
 (require 'egfx-browser-store)
+(require 'egfx-browser-popup)
 
+(declare-function egfx-browser--hub-open "egfx-browser-hub" (section &optional interactive-p))
+(declare-function egfx-browser--hub-notify-changed "egfx-browser-hub" (section))
 (declare-function egfx-browser--refresh-all-chrome "egfx-browser-app" ())
 (declare-function egfx-browser--canvas-of "egfx-browser-app" (buffer))
 
@@ -146,7 +149,9 @@
               (goto-char (point-min))
               (while (and (not (eobp))
                           (not (eql (tabulated-list-get-id) saved-id)))
-                (forward-line 1)))))))))
+                (forward-line 1))))))))
+  (when (fboundp 'egfx-browser--hub-notify-changed)
+    (egfx-browser--hub-notify-changed 'downloads)))
 
 (defun egfx-browser--downloads-record (buffer ev)
   "Ingest a native `download-updated' event EV originating from BUFFER."
@@ -332,16 +337,26 @@ Return non-nil when the cancel request was delivered."
         (message "Cleared %d finished download(s)" removed))
       removed)))
 
-(defun egfx-browser-downloads ()
-  "Display the interactive `*Browser Downloads*' manager buffer."
-  (interactive)
-  (let ((buf (get-buffer-create egfx-browser--downloads-buffer-name)))
-    (with-current-buffer buf
-      (unless (derived-mode-p 'egfx-browser-downloads-mode)
-        (egfx-browser-downloads-mode))
-      (egfx-browser--downloads-refresh-buffer))
-    (pop-to-buffer buf)
-    buf))
+(defun egfx-browser-downloads (&optional full-buffer)
+  "Open downloads via the unified floating Browser Hub or full manager buffer.
+When called interactively on a GUI frame with `egfx-browser-panel-style' set
+to `popup' and without prefix argument FULL-BUFFER, toggles the centered
+floating Hub on the Downloads view (press `E' inside the Hub or use `C-u D'
+to expand to `*Browser Downloads*').  Otherwise displays `*Browser Downloads*'
+and returns its buffer."
+  (interactive "P")
+  (if (and (not full-buffer)
+           (called-interactively-p 'any)
+           (display-graphic-p)
+           (eq egfx-browser-panel-style 'popup)
+           (fboundp 'egfx-browser--hub-open))
+      (egfx-browser--hub-open 'downloads t)
+    (let ((buf (get-buffer-create egfx-browser--downloads-buffer-name)))
+      (with-current-buffer buf
+        (unless (derived-mode-p 'egfx-browser-downloads-mode)
+          (egfx-browser-downloads-mode))
+        (egfx-browser--downloads-refresh-buffer))
+      (egfx-browser--display-panel-buffer buf))))
 
 (provide 'egfx-browser-downloads)
 ;;; egfx-browser-downloads.el ends here

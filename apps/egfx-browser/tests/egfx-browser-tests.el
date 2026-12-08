@@ -2031,5 +2031,110 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
             (should (= (length (egfx-browser-download-list)) 1))))
         (kill-buffer buf)))))
 
+(ert-deftest egfx-browser-test-unified-hub-and-panel-style ()
+  (should (eq (default-value 'egfx-browser-panel-style) 'popup))
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness _calls emit
+      (let* ((b1 (egfx-browser-open "https://emacs-china.org/t/hub/1"))
+             (b2 (egfx-browser-open "https://github.com/emacs-gfx/egfx-browser")))
+        (funcall emit b1 '(:type title-changed :title "Emacs China 讨论"))
+        (funcall emit b2 '(:type title-changed :title "emacs-gfx/egfx-browser"))
+        ;; Seed bookmarks, history, and downloads
+        (egfx-browser-bookmark-add "https://emacs-china.org/t/hub/1" "Emacs China 书签" "Community" "emacs, cn")
+        (egfx-browser-bookmark-add "https://docs.rs/wgpu" "wgpu Rust Docs" "Dev/GPU" "rust, wgpu")
+        (funcall emit b2 '(:type download-updated :id 91 :state completed
+                                 :url "https://github.com/emacs-gfx/egfx-browser/archive/v1.tar.gz"
+                                 :filename "egfx-v1.tar.gz" :path "/tmp/egfx-v1.tar.gz"
+                                 :received 2048 :total 2048))
+        (funcall emit b2 '(:type download-updated :id 92 :state started
+                                 :url "https://example.org/model.bin"
+                                 :filename "model.bin" :path "/tmp/model.bin"
+                                 :received 512 :total 4096))
+        ;; 1. Fuzzy filtering across all 4 Hub sections (tabs, bookmarks, history, downloads)
+        (let ((bms (egfx-browser--hub-raw-items 'bookmarks))
+              (hist (egfx-browser--hub-raw-items 'history))
+              (dls (egfx-browser--hub-raw-items 'downloads)))
+          (should (= (length bms) 2))
+          (should (= (length (egfx-browser--hub-filter-items 'bookmarks bms "dev wgpu")) 1))
+          (should (= (length (egfx-browser--hub-filter-items 'bookmarks bms "书签")) 1))
+          (should (>= (length (egfx-browser--hub-filter-items 'history hist "github")) 1))
+          (should (= (length (egfx-browser--hub-filter-items 'downloads dls "model started")) 1))
+          (should (= (length (egfx-browser--hub-filter-items 'downloads dls "tar completed")) 1)))
+        ;; 2. Rendering each Hub section produces consistent 4-tab bar + section content
+        (let ((egfx-browser--popover-query "")
+              (egfx-browser--popover-search-active nil)
+              (egfx-browser--popover-frame nil)
+              (egfx-browser--popover-frame-state nil))
+          (dolist (pair '((tabs . "Emacs China")
+                          (bookmarks . "wgpu Rust Docs")
+                          (history . "github.com")
+                          (downloads . "egfx-v1.tar.gz")))
+            (setq egfx-browser--hub-section (car pair)
+                  egfx-browser--hub-items-cache nil)
+            (egfx-browser--popover-render t)
+            (with-current-buffer egfx-browser--popover-buffer-name
+              (let ((txt (buffer-string)))
+                (should (string-match-p "Tabs" txt))
+                (should (string-match-p "Bookmarks" txt))
+                (should (string-match-p "History" txt))
+                (should (string-match-p "Downloads" txt))
+                (should (string-match-p (regexp-quote (cdr pair)) txt))
+                (if (eq (car pair) 'tabs)
+                    (should (string-match-p "New" txt))
+                  (should (string-match-p "Full" txt))))))
+          ;; 3. Section cycling wraps cleanly across all 4 sections and preserves query
+          (setq egfx-browser--hub-section 'tabs
+                egfx-browser--popover-query "rust")
+          (egfx-browser--hub-cycle-section 1)
+          (should (eq egfx-browser--hub-section 'bookmarks))
+          (should (equal egfx-browser--popover-query "rust"))
+          (egfx-browser--hub-cycle-section 1)
+          (should (eq egfx-browser--hub-section 'history))
+          (egfx-browser--hub-cycle-section 1)
+          (should (eq egfx-browser--hub-section 'downloads))
+          (egfx-browser--hub-cycle-section 1)
+          (should (eq egfx-browser--hub-section 'tabs))
+          (egfx-browser--hub-cycle-section -1)
+          (should (eq egfx-browser--hub-section 'downloads))
+          ;; 4. Copy URL and in-place delete work for bookmarks and history
+          (let ((bm (car (egfx-browser--hub-filter-items
+                          'bookmarks (egfx-browser--hub-raw-items 'bookmarks) "wgpu"))))
+            (egfx-browser--hub-copy-item 'bookmarks bm)
+            (should (equal (car kill-ring) "https://docs.rs/wgpu"))
+            (egfx-browser--hub-delete-item 'bookmarks bm)
+            (should (= (length (egfx-browser-bookmark-list)) 1))))
+        ;; 5. Interactive GUI dispatch respects `egfx-browser-panel-style' and `C-u' full-buffer override
+        (let ((hub-calls nil))
+          (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                    ((symbol-function 'egfx-browser--hub-open)
+                     (lambda (sec &optional ip)
+                       (push (list sec ip) hub-calls)
+                       'hub-opened)))
+            (let ((egfx-browser-panel-style 'popup))
+              (should (eq (call-interactively #'egfx-browser-bookmarks) 'hub-opened))
+              (should (eq (call-interactively #'egfx-browser-history) 'hub-opened))
+              (should (eq (call-interactively #'egfx-browser-downloads) 'hub-opened))
+              (should (equal (nreverse hub-calls)
+                             '((bookmarks t) (history t) (downloads t))))
+              ;; Prefix arg `C-u' bypasses Hub and opens full manager buffer
+              (let ((current-prefix-arg '(4)))
+                (let ((buf (call-interactively #'egfx-browser-bookmarks)))
+                  (should (buffer-live-p buf))
+                  (with-current-buffer buf
+                    (should (derived-mode-p 'egfx-browser-bookmarks-mode))))))
+            ;; `egfx-browser-panel-style' set to `'same-window' uses `switch-to-buffer'
+            (let ((egfx-browser-panel-style 'same-window)
+                  (switched nil)
+                  (popped nil))
+              (cl-letf (((symbol-function 'switch-to-buffer)
+                         (lambda (b &rest _) (setq switched b) b))
+                        ((symbol-function 'pop-to-buffer)
+                         (lambda (b &rest _) (setq popped b) b)))
+                (call-interactively #'egfx-browser-history)
+                (should (buffer-live-p switched))
+                (should-not popped)))))
+        (kill-buffer b1)
+        (kill-buffer b2)))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

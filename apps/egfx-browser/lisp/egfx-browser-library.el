@@ -13,7 +13,10 @@
 (require 'subr-x)
 (require 'tabulated-list)
 (require 'egfx-browser-store)
+(require 'egfx-browser-popup)
 
+(declare-function egfx-browser--hub-open "egfx-browser-hub" (section &optional interactive-p))
+(declare-function egfx-browser--hub-notify-changed "egfx-browser-hub" (section))
 (declare-function egfx-browser--ensure-buffer "egfx-browser-app" ())
 (declare-function egfx-browser--refresh-chrome "egfx-browser-app" ())
 (declare-function egfx-browser--refresh-all-chrome "egfx-browser-app" ())
@@ -64,7 +67,9 @@
               (goto-char (point-min))
               (while (and (not (eobp))
                           (not (equal (tabulated-list-get-id) saved-id)))
-                (forward-line 1)))))))))
+                (forward-line 1))))))))
+  (when (fboundp 'egfx-browser--hub-notify-changed)
+    (egfx-browser--hub-notify-changed 'bookmarks)))
 
 (defvar egfx-browser-bookmarks-mode-map
   (let ((map (make-sparse-keymap)))
@@ -162,16 +167,26 @@ With prefix argument EDIT, open the interactive metadata editor instead."
             (message "Bookmarked: %s" (or (plist-get bm :title) url)))
           bm)))))
 
-(defun egfx-browser-bookmarks ()
-  "Display the interactive `*Browser Bookmarks*' manager buffer."
-  (interactive)
-  (let ((buf (get-buffer-create egfx-browser--bookmarks-buffer-name)))
-    (with-current-buffer buf
-      (unless (derived-mode-p 'egfx-browser-bookmarks-mode)
-        (egfx-browser-bookmarks-mode))
-      (egfx-browser--bookmarks-refresh-buffer))
-    (pop-to-buffer buf)
-    buf))
+(defun egfx-browser-bookmarks (&optional full-buffer)
+  "Open bookmarks via the unified floating Browser Hub or full manager buffer.
+When called interactively on a GUI frame with `egfx-browser-panel-style' set
+to `popup' and without prefix argument FULL-BUFFER, toggles the centered
+floating Hub on the Bookmarks view (press `E' inside the Hub or use `C-u B'
+to expand to `*Browser Bookmarks*').  Otherwise displays `*Browser Bookmarks*'
+and returns its buffer."
+  (interactive "P")
+  (if (and (not full-buffer)
+           (called-interactively-p 'any)
+           (display-graphic-p)
+           (eq egfx-browser-panel-style 'popup)
+           (fboundp 'egfx-browser--hub-open))
+      (egfx-browser--hub-open 'bookmarks t)
+    (let ((buf (get-buffer-create egfx-browser--bookmarks-buffer-name)))
+      (with-current-buffer buf
+        (unless (derived-mode-p 'egfx-browser-bookmarks-mode)
+          (egfx-browser-bookmarks-mode))
+        (egfx-browser--bookmarks-refresh-buffer))
+      (egfx-browser--display-panel-buffer buf))))
 
 (defun egfx-browser-bookmark-open-at-point (&optional other-window)
   "Open the bookmarked URL on the current line in `egfx-browser'."
@@ -283,7 +298,9 @@ Return the count of imported bookmarks."
               (goto-char (point-min))
               (while (and (not (eobp))
                           (not (equal (tabulated-list-get-id) saved-id)))
-                (forward-line 1)))))))))
+                (forward-line 1))))))))
+  (when (fboundp 'egfx-browser--hub-notify-changed)
+    (egfx-browser--hub-notify-changed 'history)))
 
 (defvar egfx-browser-history-mode-map
   (let ((map (make-sparse-keymap)))
@@ -314,16 +331,26 @@ Return the count of imported bookmarks."
   "Return browsing history plists matching optional QUERY, newest first."
   (egfx-browser--store-history-list query limit))
 
-(defun egfx-browser-history ()
-  "Display the interactive `*Browser History*' manager buffer."
-  (interactive)
-  (let ((buf (get-buffer-create egfx-browser--history-buffer-name)))
-    (with-current-buffer buf
-      (unless (derived-mode-p 'egfx-browser-history-mode)
-        (egfx-browser-history-mode))
-      (egfx-browser--history-refresh-buffer))
-    (pop-to-buffer buf)
-    buf))
+(defun egfx-browser-history (&optional full-buffer)
+  "Open browsing history via the unified floating Browser Hub or full buffer.
+When called interactively on a GUI frame with `egfx-browser-panel-style' set
+to `popup' and without prefix argument FULL-BUFFER, toggles the centered
+floating Hub on the History view (press `E' inside the Hub or use `C-u H' to
+expand to `*Browser History*').  Otherwise displays `*Browser History*' and
+returns its buffer."
+  (interactive "P")
+  (if (and (not full-buffer)
+           (called-interactively-p 'any)
+           (display-graphic-p)
+           (eq egfx-browser-panel-style 'popup)
+           (fboundp 'egfx-browser--hub-open))
+      (egfx-browser--hub-open 'history t)
+    (let ((buf (get-buffer-create egfx-browser--history-buffer-name)))
+      (with-current-buffer buf
+        (unless (derived-mode-p 'egfx-browser-history-mode)
+          (egfx-browser-history-mode))
+        (egfx-browser--history-refresh-buffer))
+      (egfx-browser--display-panel-buffer buf))))
 
 (defun egfx-browser-history-open-at-point (&optional other-window)
   "Open the history URL on the current line in `egfx-browser'."

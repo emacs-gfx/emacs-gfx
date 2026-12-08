@@ -28,6 +28,7 @@
 (require 'egfx-browser-library)
 (require 'egfx-browser-favicon)
 (require 'egfx-browser-tabs)
+(require 'egfx-browser-hub)
 (require 'egfx-browser-hints)
 (require 'egfx-browser-enhance)
 (require 'egfx-browser-devtools)

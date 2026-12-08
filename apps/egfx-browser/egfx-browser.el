@@ -164,8 +164,11 @@
 ;; Variable: egfx-browser-pip-fallback-to-frame
 ;; When non-nil, fall back to `egfx-browser-pip-frame' when native `<video>' PiP fails.
 ;;
+;; Variable: egfx-browser-panel-style
+;; Presentation style for browser Hub panels (`popup', `split', or `same-window').
+;;
 ;; Variable: egfx-browser-popover-auto-search
-;; When non-nil, opening the floating tab popover starts live fuzzy search.
+;; When non-nil, opening the floating Browser Hub starts live fuzzy search.
 ;;
 ;; Variable: egfx-browser-closed-tabs-max
 ;; Maximum number of recently closed tabs kept for `egfx-browser-undo-close'.
@@ -511,8 +514,8 @@
 ;; Return a list of bookmark plists matching optional QUERY, FOLDER, and TAG.
 ;;;###autoload (autoload 'egfx-browser-bookmark-list "egfx-browser" nil nil)
 ;;
-;; Function: egfx-browser-bookmarks ()
-;; Display the interactive `*Browser Bookmarks*' manager buffer.
+;; Function: egfx-browser-bookmarks (&optional full-buffer)
+;; Open bookmarks via the unified floating Browser Hub or full manager buffer.
 ;;;###autoload (autoload 'egfx-browser-bookmarks "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-bookmark-open-at-point (&optional other-window)
@@ -547,8 +550,8 @@
 ;; Import bookmarks from Netscape HTML FILE into `egfx-browser'.
 ;;;###autoload (autoload 'egfx-browser-bookmarks-import-html "egfx-browser" nil t)
 ;;
-;; Function: egfx-browser-history ()
-;; Display the interactive `*Browser History*' manager buffer.
+;; Function: egfx-browser-history (&optional full-buffer)
+;; Open browsing history via the unified floating Browser Hub or full buffer.
 ;;;###autoload (autoload 'egfx-browser-history "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-history-list (&optional query limit)
@@ -609,8 +612,12 @@
 ;; Toggle the Arc/Zen-style collapsible vertical `*Browser Tabs*' sidebar.
 ;;;###autoload (autoload 'egfx-browser-sidebar-toggle "egfx-browser" nil t)
 ;;
+;; Function: egfx-browser-hub (&optional section)
+;; Toggle or switch the unified floating Browser Hub (`tabs', `bookmarks', `history', `downloads').
+;;;###autoload (autoload 'egfx-browser-hub "egfx-browser" nil t)
+;;
 ;; Function: egfx-browser-tabs-popover ()
-;; Toggle the floating `child-frame' tab switcher card without resizing the page.
+;; Toggle the floating Browser Hub on the `tabs' section without resizing the page.
 ;;;###autoload (autoload 'egfx-browser-tabs-popover "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-tab-style-set (style)
@@ -671,8 +678,8 @@
 ;;
 ;; --- Downloads ---
 ;;
-;; Function: egfx-browser-downloads ()
-;; Display the interactive `*Browser Downloads*' manager buffer.
+;; Function: egfx-browser-downloads (&optional full-buffer)
+;; Open downloads via the unified floating Browser Hub or full manager buffer.
 ;;;###autoload (autoload 'egfx-browser-downloads "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-download-list ()
@@ -1008,14 +1015,15 @@
 (require 'egfx)
 (require 'egfx-browser-backend)
 (require 'egfx-browser-store)
+(require 'egfx-browser-popup)
 (require 'egfx-browser-downloads)
 (require 'egfx-browser-privacy)
 (require 'egfx-browser-import)
 (require 'egfx-browser-omnibar)
 (require 'egfx-browser-library)
-(require 'egfx-browser-popup)
 (require 'egfx-browser-favicon)
 (require 'egfx-browser-tabs)
+(require 'egfx-browser-hub)
 (require 'egfx-browser-hints)
 (require 'egfx-browser-enhance)
 (require 'egfx-browser-devtools)
