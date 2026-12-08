@@ -208,6 +208,13 @@ test_bootstrap_js (void)
 	CHECK(strstr(js, "function waitForDarkReady(") != NULL);
 	CHECK(strstr(js, "data-color-mode") != NULL);
 	CHECK(strstr(js, "background-image:none!important;") != NULL);
+	/* Fast Dark Reader suspend/resume, Shadow DOM & atomic transition freeze */
+	CHECK(strstr(js, "function drSuspend(") != NULL);
+	CHECK(strstr(js, "function drResume(") != NULL);
+	CHECK(strstr(js, "function freezeTransitions(") != NULL);
+	CHECK(strstr(js, "function isDrAdoptedSheet(") != NULL);
+	CHECK(strstr(js, "egfx:need-darkreader") != NULL);
+	CHECK(strstr(js, "darkReaderSuspended") != NULL);
 	free(js);
 }
 

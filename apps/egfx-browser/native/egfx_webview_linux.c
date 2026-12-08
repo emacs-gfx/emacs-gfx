@@ -305,6 +305,12 @@ typedef struct {
 	void *(*wk_js_res_get_val)(void *js_res);
 	void  (*wk_js_res_unref)(void *js_res);
 	char *(*jsc_value_to_string)(void *val);
+	int   (*jsc_value_is_null)(void *val);
+	int   (*jsc_value_is_undefined)(void *val);
+	int   (*jsc_value_is_object)(void *val);
+	int   (*jsc_value_is_array)(void *val);
+	char *(*jsc_value_to_json)(void *val, unsigned int indent);
+	unsigned int (*g_timeout_add)(unsigned int interval, int (*fn)(void *), void *data);
 } egfx_wk_api_t;
 
 static egfx_wk_api_t g_wk;
@@ -527,6 +533,12 @@ wk_ensure_loaded (void)
 	OPT(wk_js_res_get_val, g_wk.lib_wk, NULL, "webkit_javascript_result_get_js_value");
 	OPT(wk_js_res_unref, g_wk.lib_wk, NULL, "webkit_javascript_result_unref");
 	OPT(jsc_value_to_string, g_wk.lib_wk, g_wk.lib_jsc, "jsc_value_to_string");
+	OPT(jsc_value_is_null, g_wk.lib_wk, g_wk.lib_jsc, "jsc_value_is_null");
+	OPT(jsc_value_is_undefined, g_wk.lib_wk, g_wk.lib_jsc, "jsc_value_is_undefined");
+	OPT(jsc_value_is_object, g_wk.lib_wk, g_wk.lib_jsc, "jsc_value_is_object");
+	OPT(jsc_value_is_array, g_wk.lib_wk, g_wk.lib_jsc, "jsc_value_is_array");
+	OPT(jsc_value_to_json, g_wk.lib_wk, g_wk.lib_jsc, "jsc_value_to_json");
+	OPT(g_timeout_add, g_wk.lib_glib, NULL, "g_timeout_add");
 
 #undef REQ
 #undef OPT
@@ -1035,6 +1047,21 @@ sig_authenticate (void *obj, void *req, void *data)
 }
 
 static int
+lx_disarm_doc_pip_cb (void *data)
+{
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (lx_wv_is_live(wv) && !wv->destroyed) {
+		wv->doc_pip_armed = false;
+		if (wv->webview && g_wk.wk_view_get_settings && g_wk.wk_settings_set_js_open_win) {
+			void *st = g_wk.wk_view_get_settings(wv->webview);
+			if (st)
+				g_wk.wk_settings_set_js_open_win(st, 0);
+		}
+	}
+	return 0; /* G_SOURCE_REMOVE */
+}
+
+static int
 sig_script_dialog (void *obj, void *dlg, void *data)
 {
 	(void) obj;
@@ -1061,6 +1088,8 @@ sig_script_dialog (void *obj, void *dlg, void *data)
 			void *st = g_wk.wk_view_get_settings(wv->webview);
 			if (st) g_wk.wk_settings_set_js_open_win(st, 1);
 		}
+		if (g_wk.g_timeout_add)
+			g_wk.g_timeout_add(2000, lx_disarm_doc_pip_cb, wv);
 		g_wk.wk_dlg_prompt_set(dlg, "ok");
 		return 1;
 	}
@@ -1882,6 +1911,24 @@ bool egfx_wv_set_zoom (egfx_wv_t *wv, double zoom)
 	return true;
 }
 
+static char *
+lx_jsc_val_to_str (void *val)
+{
+	if (!val)
+		return NULL;
+	if ((g_wk.jsc_value_is_null && g_wk.jsc_value_is_null(val))
+	    || (g_wk.jsc_value_is_undefined && g_wk.jsc_value_is_undefined(val)))
+		return NULL;
+	if (g_wk.jsc_value_to_json
+	    && ((g_wk.jsc_value_is_array && g_wk.jsc_value_is_array(val))
+	        || (g_wk.jsc_value_is_object && g_wk.jsc_value_is_object(val)))) {
+		char *j = g_wk.jsc_value_to_json(val, 0);
+		if (j)
+			return j;
+	}
+	return g_wk.jsc_value_to_string ? g_wk.jsc_value_to_string(val) : NULL;
+}
+
 static void
 on_eval_js_done (void *source, void *res, void *user_data)
 {
@@ -1895,15 +1942,14 @@ on_eval_js_done (void *source, void *res, void *user_data)
 	egfx_gerror_t *err = NULL;
 	void *jsc_val = g_wk.wk_eval_js_finish(source, res, &err);
 	if (err) {
-		if (wv && !wv->destroyed && req_id > 0 && wv->cbs.on_js_result)
+		if (lx_wv_is_live(wv) && !wv->destroyed && req_id > 0 && wv->cbs.on_js_result)
 			wv->cbs.on_js_result(wv->cb_ctx, req_id, false,
 			                     err->message ? err->message : "JavaScript error");
 		g_wk.g_error_free(err);
 		return;
 	}
-	char *str = (jsc_val && g_wk.jsc_value_to_string)
-		? g_wk.jsc_value_to_string(jsc_val) : NULL;
-	if (wv && !wv->destroyed && req_id > 0 && wv->cbs.on_js_result)
+	char *str = lx_jsc_val_to_str(jsc_val);
+	if (lx_wv_is_live(wv) && !wv->destroyed && req_id > 0 && wv->cbs.on_js_result)
 		wv->cbs.on_js_result(wv->cb_ctx, req_id, true, str ? str : "");
 	if (str)
 		g_wk.g_free(str);
@@ -1924,19 +1970,18 @@ on_run_js_done (void *source, void *res, void *user_data)
 	egfx_gerror_t *err = NULL;
 	void *js_res = g_wk.wk_run_js_finish(source, res, &err);
 	if (err) {
-		if (wv && !wv->destroyed && req_id > 0 && wv->cbs.on_js_result)
+		if (lx_wv_is_live(wv) && !wv->destroyed && req_id > 0 && wv->cbs.on_js_result)
 			wv->cbs.on_js_result(wv->cb_ctx, req_id, false,
 			                     err->message ? err->message : "JavaScript error");
 		g_wk.g_error_free(err);
 		return;
 	}
 	char *str = NULL;
-	if (js_res && g_wk.wk_js_res_get_val && g_wk.jsc_value_to_string) {
+	if (js_res && g_wk.wk_js_res_get_val) {
 		void *val = g_wk.wk_js_res_get_val(js_res);
-		if (val)
-			str = g_wk.jsc_value_to_string(val);
+		str = lx_jsc_val_to_str(val);
 	}
-	if (wv && !wv->destroyed && req_id > 0 && wv->cbs.on_js_result)
+	if (lx_wv_is_live(wv) && !wv->destroyed && req_id > 0 && wv->cbs.on_js_result)
 		wv->cbs.on_js_result(wv->cb_ctx, req_id, true, str ? str : "");
 	if (str)
 		g_wk.g_free(str);

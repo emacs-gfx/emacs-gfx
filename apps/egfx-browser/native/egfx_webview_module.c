@@ -1059,7 +1059,57 @@ wv_prov_call (void *user, const char *method,
 		size_t npaths = nargs > 2 ? nargs - 2 : 0;
 		const char **paths = NULL;
 		char **tmps = NULL;
-		if (npaths > 0) {
+		char *packed_mut = NULL;
+		if (npaths == 1 && args[2].kind != EGFX_VAL_NIL) {
+			const char *s = NULL;
+			char *t = NULL;
+			if (val_to_cstr(&args[2], &s, &t) && s && strchr(s, '\n')) {
+				size_t slen = strlen(s);
+				packed_mut = malloc(slen + 1);
+				if (!packed_mut) {
+					free(t);
+					snprintf(err_buf, err_cap, "out of memory");
+					return false;
+				}
+				memcpy(packed_mut, s, slen + 1);
+				free(t);
+				size_t cap = 1;
+				for (size_t k = 0; k < slen; k++)
+					if (packed_mut[k] == '\n') cap++;
+				paths = calloc(cap, sizeof *paths);
+				if (!paths) {
+					free(packed_mut);
+					snprintf(err_buf, err_cap, "out of memory");
+					return false;
+				}
+				size_t actual = 0;
+				char *p_cur = packed_mut;
+				while (p_cur && *p_cur) {
+					char *nl = strchr(p_cur, '\n');
+					if (nl) *nl = '\0';
+					if (*p_cur)
+						paths[actual++] = p_cur;
+					p_cur = nl ? (nl + 1) : NULL;
+				}
+				npaths = actual;
+			} else {
+				if (s && s[0]) {
+					paths = calloc(1, sizeof *paths);
+					tmps  = calloc(1, sizeof *tmps);
+					if (!paths || !tmps) {
+						free(t); free(paths); free(tmps);
+						snprintf(err_buf, err_cap, "out of memory");
+						return false;
+					}
+					paths[0] = s;
+					tmps[0] = t;
+					npaths = 1;
+				} else {
+					free(t);
+					npaths = 0;
+				}
+			}
+		} else if (npaths > 0) {
 			paths = calloc(npaths, sizeof *paths);
 			tmps  = calloc(npaths, sizeof *tmps);
 			if (!paths || !tmps) {
@@ -1088,6 +1138,7 @@ wv_prov_call (void *user, const char *method,
 				free(tmps[i]);
 		}
 		free(tmps);
+		free(packed_mut);
 		free(paths);
 		*out_result = mk_bool(ok);
 		return true;

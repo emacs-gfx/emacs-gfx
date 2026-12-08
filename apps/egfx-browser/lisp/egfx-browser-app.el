@@ -906,6 +906,20 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                   nil nil
                   (list (if bookmarked 'star-filled 'star-empty)
                         (if bookmarked warn fgm) 24 22)))
+         (tab-close-btn
+          (if (and (memq style '(compact fixed))
+                   (not egfx-browser--pinned))
+              (egfx-browser--hl-button
+               "×"
+               `(:background ,pbg :foreground ,fgd
+                             :box (:line-width (0 . 4) :color ,pbg))
+               "Close tab (q / s-w)"
+               #'egfx-browser-close
+               `(:background ,hbg :foreground ,err :weight bold
+                             :box (:line-width (0 . 4) :color ,hbg))
+               nil nil
+               (list 'close fgd 15 15))
+            ""))
          (make-addr-pill
           (lambda (budget expand-p &optional fixed-px)
             (let* ((has-title (and (stringp egfx-browser--title)
@@ -921,9 +935,14 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                    (badge-tail (if badge (concat badge pl-sp) ""))
                    (tight-tty (and (not gui-p) (<= budget 12)))
                    (lead-pad (if tight-tty "" (if (or gui-p (> budget 16)) pl-pad pl-sp)))
-                   (pill-tail (if tight-tty
-                                  (concat badge-tail bm-btn)
-                                (concat badge-tail bm-btn pl-pad)))
+                   (close-tail (if (string-empty-p tab-close-btn)
+                                   (if tight-tty "" pl-pad)
+                                 (if gui-p
+                                     (concat (egfx-browser--px-space 2 pbg 4)
+                                             tab-close-btn
+                                             (egfx-browser--px-space 5 pbg 4))
+                                   tab-close-btn)))
+                   (pill-tail (concat badge-tail bm-btn close-tail))
                    (fixed-cols (if gui-p
                                    (ceiling (+ (egfx-browser--str-pixel-width
                                                 (concat lead-pad tags-str pill-tail) t)
@@ -1155,10 +1174,49 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
 ;; Async Permission, Auth, Dialog & File Chooser Handlers
 ;; ---------------------------------------------------------------------------
 
-(defun egfx-browser--defer-interactive (buffer fn)
+(defun egfx-browser--invoke-js-callback (cb ok val)
+  "Invoke JS evaluation callback CB with OK and VAL safely.
+Adapts 0-arg and 1-arg callbacks gracefully instead of crashing the native
+event dispatcher with `wrong-number-of-arguments', and isolates callback
+errors so one caller cannot break unrelated browser events."
+  (when (functionp cb)
+    (condition-case err
+        (let* ((arity (ignore-errors (func-arity cb)))
+               (max-a (cdr-safe arity)))
+          (cond
+           ((eql max-a 0) (funcall cb))
+           ((eql max-a 1) (funcall cb (if ok val nil)))
+           (t (funcall cb ok val))))
+      (error
+       (egfx-browser--notify "egfx-browser: JS callback error: %s"
+                             (error-message-string err))))))
+
+(defun egfx-browser--flush-pending-callbacks (&optional reason include-all)
+  "Clear pending async JS/source callbacks in the current browser buffer.
+When REASON is a non-empty string, notifies pending JS callbacks with
+`(nil REASON)' so callers never hang silently.  When INCLUDE-ALL is non-nil
+(e.g. suspend, kill, or renderer crash), also clears cookie and export tables."
+  (when (hash-table-p egfx-browser--js-callbacks)
+    (let ((pending nil))
+      (when (and (stringp reason) (not (string-empty-p reason)))
+        (maphash (lambda (_id cb) (when (functionp cb) (push cb pending)))
+                 egfx-browser--js-callbacks))
+      (clrhash egfx-browser--js-callbacks)
+      (dolist (cb (nreverse pending))
+        (egfx-browser--invoke-js-callback cb nil reason))))
+  (when (hash-table-p egfx-browser--source-callbacks)
+    (clrhash egfx-browser--source-callbacks))
+  (when include-all
+    (when (hash-table-p egfx-browser--cookie-callbacks)
+      (clrhash egfx-browser--cookie-callbacks))
+    (when (hash-table-p egfx-browser--export-callbacks)
+      (clrhash egfx-browser--export-callbacks))))
+
+(defun egfx-browser--defer-interactive (buffer fn &optional on-abort)
   "Run interactive prompt FN for BUFFER on the top-level event loop.
 Avoids entering recursive minibuffer prompts synchronously inside the
-`egfx' pipe process filter, which would block other native events."
+`egfx' pipe process filter, which would block other native events.
+When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
   (run-at-time
    0 nil
    (lambda ()
@@ -1167,13 +1225,27 @@ Avoids entering recursive minibuffer prompts synchronously inside the
          (when (and (derived-mode-p 'egfx-browser-mode)
                     egfx-browser--canvas
                     (egfx-live-p egfx-browser--canvas))
-           (funcall fn)))))))
+           (let ((done nil))
+             (unwind-protect
+                 (progn
+                   (funcall fn)
+                   (setq done t))
+               (when (and (not done) (functionp on-abort)
+                          (buffer-live-p buffer))
+                 (with-current-buffer buffer
+                   (when (and egfx-browser--canvas
+                              (egfx-live-p egfx-browser--canvas))
+                     (ignore-errors (funcall on-abort)))))))))))))
 
 (defun egfx-browser--handle-permission-request (ev)
   "Handle native `permission-requested' event EV in current browser buffer."
   (let* ((buf (current-buffer))
          (req-id (plist-get ev :id))
-         (origin (egfx-browser--origin-of (or (plist-get ev :origin) egfx-browser--url)))
+         (raw-orig (plist-get ev :origin))
+         (origin (egfx-browser--origin-of
+                  (if (and (stringp raw-orig) (not (string-empty-p raw-orig)))
+                      raw-orig
+                    egfx-browser--url)))
          (raw-kind (plist-get ev :kind))
          (kind (cond ((symbolp raw-kind) raw-kind)
                      ((stringp raw-kind) (intern raw-kind))
@@ -1210,27 +1282,38 @@ Avoids entering recursive minibuffer prompts synchronously inside the
                                 nil)
                             (_ nil))))
            (egfx-browser--call egfx-browser--canvas 'permission-respond
-                               req-id (and decision t)))))))))
+                               req-id (and decision t))))
+       (lambda ()
+         (egfx-browser--call egfx-browser--canvas 'permission-respond req-id nil)))))))
 
 (defun egfx-browser--handle-auth-request (ev)
   "Handle native `auth-requested' event EV in current browser buffer."
-  (let ((buf (current-buffer))
-        (req-id (plist-get ev :id))
-        (host (or (plist-get ev :host) ""))
-        (realm (or (plist-get ev :realm) ""))
-        (is-proxy (and (plist-get ev :proxy) t)))
+  (let* ((buf (current-buffer))
+         (req-id (plist-get ev :id))
+         (raw-host (or (plist-get ev :host) ""))
+         (host (if (string-match-p "\\`https?://" raw-host)
+                   (or (url-host (url-generic-parse-url raw-host)) raw-host)
+                 raw-host))
+         (realm (or (plist-get ev :realm) ""))
+         (is-proxy (and (plist-get ev :proxy) t)))
     (egfx-browser--defer-interactive
      buf
      (lambda ()
        (let ((found (and (not is-proxy)
                          (not (string-empty-p host))
                          (ignore-errors
-                           (car (auth-source-search :host host :max 1 :create nil))))))
-         (if found
-             (let* ((u (or (plist-get found :user) ""))
-                    (s (plist-get found :secret))
-                    (p (if (functionp s) (funcall s) (or s ""))))
-               (egfx-browser--call egfx-browser--canvas 'auth-respond req-id t u p))
+                           (car (auth-source-search :host host :max 1 :create nil)))))
+             (sent nil))
+         (when found
+           (let* ((u (or (plist-get found :user) ""))
+                  (s (plist-get found :secret))
+                  (p (condition-case nil
+                         (if (functionp s) (funcall s) (or s ""))
+                       ((error quit) nil))))
+             (when (stringp p)
+               (egfx-browser--call egfx-browser--canvas 'auth-respond req-id t u p)
+               (setq sent t))))
+         (unless sent
            (egfx-browser-focus-emacs)
            (let ((ok nil) (user "") (pass ""))
              (condition-case nil
@@ -1245,7 +1328,9 @@ Avoids entering recursive minibuffer prompts synchronously inside the
                (quit
                 (setq ok nil user "" pass "")))
              (egfx-browser--call egfx-browser--canvas 'auth-respond
-                                 req-id ok user pass))))))))
+                                 req-id ok user pass)))))
+     (lambda ()
+       (egfx-browser--call egfx-browser--canvas 'auth-respond req-id nil "" "")))))
 
 (defun egfx-browser--handle-js-dialog (ev)
   "Handle native `js-dialog' event EV in current browser buffer."
@@ -1268,12 +1353,12 @@ Avoids entering recursive minibuffer prompts synchronously inside the
                      nil))))
         (if (consp res)
             (setq ok (and (car res) t)
-                  text (or (cdr res) ""))
+                  text (if (stringp (cdr res)) (cdr res) ""))
           (setq ok (and res t)
                 text (if (stringp res) res "")))
         (egfx-browser--call egfx-browser--canvas 'dialog-respond req-id ok text)))
      ((eq kind 'alert)
-      (message "[Web alert] %s" msg)
+      (egfx-browser--notify "[Web alert] %s" msg)
       (egfx-browser--call egfx-browser--canvas 'dialog-respond req-id t ""))
      (t
       (egfx-browser--defer-interactive
@@ -1292,7 +1377,9 @@ Avoids entering recursive minibuffer prompts synchronously inside the
                         ok t)
                 (quit (setq ok nil text "")))))
            (egfx-browser--call egfx-browser--canvas 'dialog-respond
-                               req-id ok text))))))))
+                               req-id ok text)))
+       (lambda ()
+         (egfx-browser--call egfx-browser--canvas 'dialog-respond req-id nil "")))))))
 
 (defun egfx-browser--handle-file-chooser (ev)
   "Handle native `file-chooser' event EV in current browser buffer."
@@ -1329,8 +1416,16 @@ Avoids entering recursive minibuffer prompts synchronously inside the
                              (push (expand-file-name next) paths)))))))))
            (quit
             (setq ok nil paths nil)))
-         (apply #'egfx-browser--call egfx-browser--canvas
-                'file-chooser-respond req-id ok (nreverse paths)))))))
+         (let ((ordered (nreverse paths)))
+           (if (> (length ordered) 12)
+               ;; Pack >12 paths into one newline-delimited string so we never hit
+               ;; `egfx--native-surface-call''s 16-arg C ceiling.
+               (egfx-browser--call egfx-browser--canvas 'file-chooser-respond
+                                   req-id ok (mapconcat #'identity ordered "\n"))
+             (apply #'egfx-browser--call egfx-browser--canvas
+                    'file-chooser-respond req-id ok ordered)))))
+     (lambda ()
+       (egfx-browser--call egfx-browser--canvas 'file-chooser-respond req-id nil)))))
 
 (defun egfx-browser--handle-web-message (msg)
   "Dispatch a JS `web-message' string MSG in the current browser buffer."
@@ -1339,7 +1434,8 @@ Avoids entering recursive minibuffer prompts synchronously inside the
    ((or (string-prefix-p "egfx:st:" msg)
         (string-prefix-p "egfx:click:" msg))
     (let* ((is-click (string-prefix-p "egfx:click:" msg))
-           (bits (substring msg (if is-click 11 8)))
+           (raw-bits (substring msg (if is-click 11 8)))
+           (bits (replace-regexp-in-string ":" "" raw-bits))
            (ed (and (>= (length bits) 1) (eq (aref bits 0) ?1)))
            (sel (and (>= (length bits) 2) (eq (aref bits 1) ?1)))
            (user-act (and (>= (length bits) 3) (eq (aref bits 2) ?1))))
@@ -1364,32 +1460,47 @@ Avoids entering recursive minibuffer prompts synchronously inside the
    ((string= msg "egfx:hints:cancel")
     (egfx-browser--hints-cancel-local (current-buffer)))
    ((string-prefix-p "egfx:hover:" msg)
-    (let ((u (substring msg 11)))
+    (let ((prev egfx-browser--hover-url)
+          (u (substring msg 11)))
       (setq egfx-browser--hover-url (unless (string-empty-p u) u))
       (pcase egfx-browser-hover-url-display
         ('header
          (egfx-browser--refresh-chrome))
         ('echo
-         (let ((message-log-max nil))
-           (if egfx-browser--hover-url
-               (message "%s" egfx-browser--hover-url)
-             (message nil)))))))
+         (unless (or (active-minibuffer-window)
+                     (and (boundp 'egfx-browser--hints-state)
+                          egfx-browser--hints-state))
+           (let ((message-log-max nil))
+             (cond
+              (egfx-browser--hover-url
+               (message "%s" egfx-browser--hover-url))
+              ((and (stringp prev) (equal (current-message) prev))
+               (message nil)))))))))
    ((string-prefix-p "egfx:favicon:" msg)
     (let ((u (substring msg 13)))
-      (when (and (stringp u) (not (string-empty-p u)))
+      (when (and (stringp u) (not (string-empty-p u))
+                 (stringp egfx-browser--url)
+                 (string-match-p "\\`https?://" egfx-browser--url))
         (setq egfx-browser--favicon-url u)
         (egfx-browser--favicon-request
          (egfx-browser--short-host egfx-browser--url) u
          egfx-browser--private (current-buffer)))))
    ((string-prefix-p "egfx:favicon-data:" msg)
     (let* ((payload (substring msg 18))
-           (sep (string-search "|" payload)))
-      (when (and sep (> sep 0) (not egfx-browser--private))
-        (egfx-browser--favicon-store-data-uri
-         (substring payload 0 sep)
-         (substring payload (1+ sep))))))
+           (sep (string-search "|" payload))
+           (cur-host (and (stringp egfx-browser--url)
+                          (string-match-p "\\`https?://" egfx-browser--url)
+                          (downcase (egfx-browser--short-host egfx-browser--url)))))
+      (when (and sep (> sep 0) (not egfx-browser--private) cur-host)
+        (let ((claimed (downcase (string-trim (substring payload 0 sep)))))
+          (when (string= claimed cur-host)
+            (egfx-browser--favicon-store-data-uri
+             claimed
+             (substring payload (1+ sep))))))))
    ((string-prefix-p "egfx:pip:" msg)
     (egfx-browser--handle-pip-message (substring msg 9)))
+   ((string= msg "egfx:need-darkreader")
+    (egfx-browser--inject-darkreader-live (current-buffer)))
    ((string-prefix-p "egfx:open-bg:" msg)
     (let ((u (substring msg 13)))
       (when (not (string-empty-p u))
@@ -1401,11 +1512,14 @@ Avoids entering recursive minibuffer prompts synchronously inside the
    ((string-prefix-p "egfx:source:" msg)
     (egfx-browser--source-handle-message msg))
    ((string= msg "egfx:cmd:reload")
-    (egfx-browser-reload))
+    (when egfx-browser--error-page-active
+      (egfx-browser-reload)))
    ((string= msg "egfx:cmd:back")
-    (egfx-browser-back))
+    (when egfx-browser--error-page-active
+      (egfx-browser-back)))
    ((string= msg "egfx:cmd:external")
-    (egfx-browser-open-external))
+    (when egfx-browser--error-page-active
+      (egfx-browser-open-external)))
    (t
     (run-hook-with-args 'egfx-browser-message-hook (current-buffer) msg))))
 
@@ -1452,6 +1566,7 @@ Avoids entering recursive minibuffer prompts synchronously inside the
                        egfx-browser--error-url nil
                        egfx-browser--hover-url nil)
                  (when base-changed
+                   (egfx-browser--flush-pending-callbacks "Navigation interrupted")
                    (when egfx-browser--reader-active
                      (setq egfx-browser--reader-active nil)
                      (when egfx-browser--canvas
@@ -1477,11 +1592,13 @@ Avoids entering recursive minibuffer prompts synchronously inside the
              (egfx-browser-eval-js
               (format "window.__egfxBridge&&window.__egfxBridge.setHoverBubble(%s);"
                       (if (eq egfx-browser-hover-url-display 'overlay) "true" "false")))
-             (egfx-browser--favicon-request
-              (egfx-browser--short-host egfx-browser--url)
-              egfx-browser--favicon-url
-              egfx-browser--private
-              (current-buffer)))
+             (when (and (stringp egfx-browser--url)
+                        (string-match-p "\\`https?://" egfx-browser--url))
+               (egfx-browser--favicon-request
+                (egfx-browser--short-host egfx-browser--url)
+                egfx-browser--favicon-url
+                egfx-browser--private
+                (current-buffer))))
            (when (and (not loading) egfx-browser--pending-scroll egfx-browser--canvas)
              (let ((sx (car egfx-browser--pending-scroll))
                    (sy (cdr egfx-browser--pending-scroll)))
@@ -1534,7 +1651,7 @@ Avoids entering recursive minibuffer prompts synchronously inside the
            (when (hash-table-p egfx-browser--js-callbacks)
              (remhash id egfx-browser--js-callbacks))
            (when (functionp cb)
-             (funcall cb ok val))))
+             (egfx-browser--invoke-js-callback cb ok val))))
         ('find-result
          (setq egfx-browser--find-found (and (plist-get ev :found) t)
                egfx-browser--find-count (or (plist-get ev :count) 0)
@@ -1552,6 +1669,8 @@ Avoids entering recursive minibuffer prompts synchronously inside the
                 (msg (or (plist-get ev :message) "Navigation failed"))
                 (tls (and (plist-get ev :tls) t))
                 (crash (and (plist-get ev :crash) t)))
+           (when crash
+             (egfx-browser--flush-pending-callbacks "Renderer process crashed" t))
            (unless egfx-browser--error-page-active
              (setq egfx-browser--url-before-error egfx-browser--url))
            (setq egfx-browser--url url
@@ -1768,12 +1887,7 @@ Avoids entering recursive minibuffer prompts synchronously inside the
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (when (derived-mode-p 'egfx-browser-mode)
-        (when (hash-table-p egfx-browser--js-callbacks)
-          (clrhash egfx-browser--js-callbacks))
-        (when (hash-table-p egfx-browser--export-callbacks)
-          (clrhash egfx-browser--export-callbacks))
-        (when (hash-table-p egfx-browser--source-callbacks)
-          (clrhash egfx-browser--source-callbacks))
+        (egfx-browser--flush-pending-callbacks nil t)
         (setq egfx-browser--hints-state nil
               egfx-browser--reader-active nil)
         (when (eq (current-buffer) egfx-browser--pip-buffer)
@@ -1922,6 +2036,9 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
                 egfx-browser--passthrough nil)
           (egfx-browser--refresh-chrome))))))
 
+(defvar egfx-browser--kill-refresh-timer nil
+  "Coalesced deferred timer refreshing browser chrome after tab kills.")
+
 (defun egfx-browser--on-kill-buffer ()
   "Record closed tab for undo, release native WebView, and clean hooks."
   (when (derived-mode-p 'egfx-browser-mode)
@@ -1929,12 +2046,7 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
      (egfx-browser--buffer-session-entry (current-buffer) nil)))
   (setq egfx-browser--live-buffers (delq (current-buffer) egfx-browser--live-buffers))
   (egfx-browser--tab-unregister (current-buffer))
-  (when (hash-table-p egfx-browser--js-callbacks)
-    (clrhash egfx-browser--js-callbacks))
-  (when (hash-table-p egfx-browser--export-callbacks)
-    (clrhash egfx-browser--export-callbacks))
-  (when (hash-table-p egfx-browser--source-callbacks)
-    (clrhash egfx-browser--source-callbacks))
+  (egfx-browser--flush-pending-callbacks nil t)
   (egfx-browser--hints-cancel-local (current-buffer))
   (setq egfx-browser--reader-active nil
         egfx-browser--input-active nil
@@ -1951,11 +2063,14 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
   (unless (egfx-browser--all-buffers)
     (remove-hook 'minibuffer-setup-hook #'egfx-browser--on-minibuffer-setup)
     (remove-hook 'window-buffer-change-functions #'egfx-browser--on-window-buffer-change))
-  (run-at-time 0 nil
-               (lambda ()
-                 (egfx-browser--tabs-update-auto-suspend-timer)
-                 (egfx-browser--refresh-all-chrome)
-                 (egfx-browser--tabs-refresh-buffer))))
+  (unless (timerp egfx-browser--kill-refresh-timer)
+    (setq egfx-browser--kill-refresh-timer
+          (run-at-time 0 nil
+                       (lambda ()
+                         (setq egfx-browser--kill-refresh-timer nil)
+                         (egfx-browser--tabs-update-auto-suspend-timer)
+                         (egfx-browser--refresh-all-chrome)
+                         (egfx-browser--tabs-refresh-buffer))))))
 
 (defun egfx-browser--on-post-command ()
   "Auto-clear transient echo-area messages displayed in `egfx-browser-mode'."
@@ -2015,9 +2130,7 @@ loaded native module."
   (let ((buf (or buffer (and (derived-mode-p 'egfx-browser-mode) (current-buffer)))))
     (or (when (and buf (buffer-live-p buf))
           (with-current-buffer buf
-            (when (eq (current-buffer) egfx-browser--pip-buffer)
-    (egfx-browser-pip-close))
-  (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
+            (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
               (let ((raw (ignore-errors (egfx-browser--call egfx-browser--canvas 'capabilities))))
                 (and (stringp raw) (egfx-browser--parse-capabilities raw))))))
         (egfx-browser--native-capabilities-list))))
@@ -2198,7 +2311,9 @@ PROFILE-NAME selects the isolated profile (defaults to active profile)."
 (cl-defun egfx-browser--open-with-options (url-or-query &key other-window background private profile-name)
   "Open URL-OR-QUERY with explicit privacy, profile, and placement options."
   (let* ((target (if (and (consp url-or-query) (eq (car url-or-query) 'buffer))
-                     (plist-get (egfx-browser-state (cdr url-or-query)) :url)
+                     (if (buffer-live-p (cdr url-or-query))
+                         (plist-get (egfx-browser-state (cdr url-or-query)) :url)
+                       egfx-browser-home-url)
                    url-or-query))
          (url (egfx-browser--normalize-target target))
          (buf (egfx-browser--create-buffer url other-window background private profile-name)))
@@ -2257,7 +2372,9 @@ selected in a window."
    (list (egfx-browser--omnibar-read "Open in background (URL, bookmark, or search): "
                                      nil nil egfx-browser-home-url)))
   (let* ((target (if (and (consp url-or-query) (eq (car url-or-query) 'buffer))
-                     (plist-get (egfx-browser-state (cdr url-or-query)) :url)
+                     (if (buffer-live-p (cdr url-or-query))
+                         (plist-get (egfx-browser-state (cdr url-or-query)) :url)
+                       egfx-browser-home-url)
                    url-or-query))
          (url (egfx-browser--normalize-target target))
          (buf (egfx-browser--create-buffer url nil t)))
@@ -2303,6 +2420,7 @@ assets, and OTHER-WINDOW displays in another window."
     (egfx-browser--ensure-buffer)
     (let ((prev egfx-browser--url)
           (url (egfx-browser--normalize-target url-or-query)))
+      (egfx-browser--flush-pending-callbacks "Navigation interrupted")
       (setq egfx-browser--url-before-error prev
             egfx-browser--url url
             egfx-browser--last-typed-url url
@@ -2478,16 +2596,19 @@ Never steals focus while an Emacs minibuffer is active."
 
 (defun egfx-browser-eval-js (script &optional callback)
   "Evaluate JavaScript SCRIPT asynchronously in the current browser buffer.
-When CALLBACK is non-nil, call `(funcall CALLBACK OK VALUE)' once done.
+When CALLBACK is non-nil, call `(funcall CALLBACK OK VALUE)' once done
+(1-arg and 0-arg callbacks are also adapted safely).
 If the WebView canvas is not live or native dispatch fails, invokes
 CALLBACK with `(nil REASON)' instead of leaving the request silent."
   (egfx-browser--ensure-buffer)
   (unless (stringp script)
     (signal 'egfx-browser-error (list (format "Expected JS string: %S" script))))
+  (when (and callback (not (functionp callback)))
+    (signal 'wrong-type-argument (list 'functionp callback)))
   (if (not (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas)))
       (progn
         (when (functionp callback)
-          (funcall callback nil "WebView is not live"))
+          (egfx-browser--invoke-js-callback callback nil "WebView is not live"))
         nil)
     (let ((id (cl-incf egfx-browser--js-seq)))
       (when (functionp callback)
@@ -2499,7 +2620,7 @@ CALLBACK with `(nil REASON)' instead of leaving the request silent."
         (when (hash-table-p egfx-browser--js-callbacks)
           (remhash id egfx-browser--js-callbacks))
         (when (functionp callback)
-          (funcall callback nil "Failed to dispatch JavaScript to WebView"))
+          (egfx-browser--invoke-js-callback callback nil "Failed to dispatch JavaScript to WebView"))
         nil))))
 
 (defun egfx-browser-scroll-down (&optional pixels)
@@ -2674,7 +2795,7 @@ reclaimed height is immediately used by the page."
     (when (fboundp 'egfx-refresh)
       (egfx-refresh (current-buffer)))
     (when (called-interactively-p 'any)
-      (message "Browser header bar %s" (if show "shown" "hidden")))
+      (egfx-browser--notify "Browser header bar %s" (if show "shown" "hidden")))
     show))
 
 (defun egfx-browser--pip-frame-coords (parent w h)
@@ -2702,10 +2823,20 @@ reclaimed height is immediately used by the page."
   "Render a compact interactive mode-line for the floating PiP mini-frame."
   (let* ((muted egfx-browser--muted)
          (dock-map (let ((m (make-sparse-keymap)))
-                     (define-key m [mode-line mouse-1] #'egfx-browser-pip-close)
+                     (define-key m [mode-line down-mouse-1] #'ignore)
+                     (define-key m [mode-line mouse-1]
+                                 (lambda (_ev) (interactive "e") (egfx-browser-pip-close)))
                      m))
          (mute-map (let ((m (make-sparse-keymap)))
-                     (define-key m [mode-line mouse-1] #'egfx-browser-toggle-mute)
+                     (define-key m [mode-line down-mouse-1] #'ignore)
+                     (define-key m [mode-line mouse-1]
+                                 (lambda (ev)
+                                   (interactive "e")
+                                   (let ((w (posn-window (event-start ev))))
+                                     (when (window-live-p w)
+                                       (with-current-buffer (window-buffer w)
+                                         (when (derived-mode-p 'egfx-browser-mode)
+                                           (egfx-browser-toggle-mute)))))))
                      m))
          (max-t (max 8 (- (window-width) 20)))
          (title (truncate-string-to-width
@@ -2881,12 +3012,17 @@ cross-platform floating Emacs PiP mini-frame (or docks it if already open)."
              (eq egfx-browser--pip-buffer (current-buffer))))
     (egfx-browser-pip-frame (current-buffer)))
    (t
-    (egfx-browser-eval-js
-     "window.__egfxBridge&&window.__egfxBridge.togglePiP?window.__egfxBridge.togglePiP():'no-bridge';"
-     (lambda (ok val)
-       (when (and (not ok) egfx-browser-pip-fallback-to-frame
-                  (display-graphic-p) (not noninteractive))
-         (egfx-browser--notify "Native PiP eval failed (%s)" val)))))))
+    (let ((buf (current-buffer)))
+      (egfx-browser-eval-js
+       "window.__egfxBridge&&window.__egfxBridge.togglePiP?window.__egfxBridge.togglePiP():'no-bridge';"
+       (lambda (ok val)
+         (when (and (buffer-live-p buf)
+                    (or (not ok) (equal val "no-bridge"))
+                    egfx-browser-pip-fallback-to-frame
+                    (display-graphic-p) (not noninteractive))
+           (egfx-browser-pip-frame buf)
+           (egfx-browser--notify "Native PiP unavailable (%s); opened floating Emacs PiP frame"
+                                 (if ok val (or val "eval failed"))))))))))
 
 (defun egfx-browser-toggle-mute ()
   "Toggle audio mute for the current `egfx-browser' buffer."

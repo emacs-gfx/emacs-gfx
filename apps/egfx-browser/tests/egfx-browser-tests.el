@@ -1919,5 +1919,117 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
         (should (null cur-msg))
         (should (= cleared 2))))))
 
+(ert-deftest egfx-browser-test-fast-dark-active-close-and-event-hardening ()
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      ;; 1. Active tab in `compact' & `fixed' styles renders a clickable `×' close button
+      ;;    (hidden when pinned, matching inactive tabs)
+      (dolist (style '(compact fixed))
+        (let* ((egfx-browser-tab-style style)
+               (b1 (egfx-browser-open "https://tab-close-1.example/"))
+               (b2 (egfx-browser-open "https://tab-close-2.example/")))
+          (with-current-buffer b2
+            (let ((hl (egfx-browser-test--header-line)))
+              (should (string-match-p "×" hl))
+              ;; Verify the close button at the end of the active pill invokes `egfx-browser-close'
+              (let ((found-close nil))
+                (dotimes (idx (length hl))
+                  (when (and (eq (aref hl idx) ?×)
+                             (equal (get-text-property idx 'help-echo hl) "Close tab (q / s-w)"))
+                    (setq found-close t)))
+                (should found-close)))
+            ;; Pinning hides the active tab's close button
+            (egfx-browser-toggle-pin)
+            (let ((hl-pin (egfx-browser-test--header-line))
+                  (found-close nil))
+              (dotimes (idx (length hl-pin))
+                (when (and (eq (aref hl-pin idx) ?×)
+                           (equal (get-text-property idx 'help-echo hl-pin) "Close tab (q / s-w)"))
+                  (setq found-close t)))
+              (should-not found-close)))
+          (kill-buffer b2)
+          (kill-buffer b1)))
+      ;; 2. Live dark-mode toggle sends lightweight `applyDarkMode(...,true)' WITHOUT
+      ;;    352 KB darkreader.js prefix, and `egfx:need-darkreader' injects UMD-guarded bundle on demand
+      (let* ((egfx-browser-dark-mode 'never)
+             (egfx-browser-dark-mode-engine 'darkreader)
+             (buf (egfx-browser-open "https://fast-dark.example/")))
+        (with-current-buffer buf
+          (setq calls nil)
+          (should (eq (egfx-browser-dark-mode-toggle) 'dark))
+          (let* ((eval-call (cl-find-if (lambda (c) (eq (nth 1 c) 'eval-js)) calls))
+                 (eval-js (and eval-call (nth 1 (nth 2 eval-call))))
+                 (eval-id (and eval-call (nth 0 (nth 2 eval-call)))))
+            (should (stringp eval-js))
+            (should (string-match-p "applyDarkMode(\"dark\",\"darkreader\"" eval-js))
+            (should (< (length eval-js) 512))
+            ;; Responding with "need-scheme" dispatches `set-color-scheme' + second `applyDarkMode'
+            (setq calls nil)
+            (funcall emit buf (list :type 'js-result :id eval-id :ok t :value "need-scheme"))
+            (should (cl-some (lambda (c)
+                               (and (eq (nth 1 c) 'set-color-scheme)
+                                    (equal (car (nth 2 c)) "dark")))
+                             calls)))
+          ;; On-demand `egfx:need-darkreader' injects AMD-safe UMD-guarded Dark Reader source
+          (setq calls nil)
+          (funcall emit buf (list :type 'web-message :message "egfx:need-darkreader"))
+          (let* ((dr-call (cl-find-if (lambda (c) (eq (nth 1 c) 'eval-js)) calls))
+                 (dr-js (and dr-call (nth 1 (nth 2 dr-call)))))
+            (should (stringp dr-js))
+            (should (string-match-p "function(define,module,exports)" dr-js))
+            (should (string-match-p "applyDarkMode" dr-js))))
+        (kill-buffer buf))
+      ;; 3. `egfx-browser-eval-js' adapts 1-arg/0-arg callbacks safely, rejects non-functions,
+      ;;    isolates callback errors, and flushes pending callbacks on navigation & crash
+      (let ((buf (egfx-browser-open "https://cb-hardening.example/")))
+        (with-current-buffer buf
+          (should-error (egfx-browser-eval-js "1+1" 12345) :type 'wrong-type-argument)
+          (let ((got-1 nil)
+                (got-0 nil)
+                (got-flushed nil))
+            (let ((id1 (egfx-browser-eval-js "1" (lambda (v) (setq got-1 v))))
+                  (id0 (egfx-browser-eval-js "2" (lambda () (setq got-0 t))))
+                  (id-err (egfx-browser-eval-js "3" (lambda (_ok _v) (error "boom")))))
+              (funcall emit buf (list :type 'js-result :id id1 :ok t :value "ok1"))
+              (funcall emit buf (list :type 'js-result :id id0 :ok t :value "ok0"))
+              (funcall emit buf (list :type 'js-result :id id-err :ok t :value "okE"))
+              (should (equal got-1 "ok1"))
+              (should (eq got-0 t)))
+            ;; Navigation flushes pending callbacks with `(nil "Navigation interrupted")'
+            (egfx-browser-eval-js "slow()" (lambda (ok v) (setq got-flushed (list ok v))))
+            (egfx-browser-goto "https://cb-hardening.example/page2")
+            (should (equal got-flushed '(nil "Navigation interrupted")))
+            (should (= (hash-table-count egfx-browser--js-callbacks) 0)))
+          ;; 4. Colon-delimited `egfx:st:1:1:1' parses cleanly; unsolicited `egfx:source:' & `egfx:cmd:' ignored
+          (funcall emit buf (list :type 'web-message :message "egfx:st:1:1:1"))
+          (should egfx-browser--selection-active)
+          (should egfx-browser--input-active)
+          (should-not (egfx-browser--source-handle-message "egfx:source:999999:<html>evil</html>"))
+          (should-not (egfx-browser--favicon-valid-host-p "about:blank"))
+          (should-not (egfx-browser--favicon-valid-host-p "New Tab"))
+          (should (egfx-browser--favicon-valid-host-p "github.com"))
+          ;; 5. `egfx-browser-capabilities' never closes an active floating PiP buffer
+          (let ((egfx-browser--pip-buffer buf)
+                (pip-closed nil))
+            (cl-letf (((symbol-function 'egfx-browser-pip-close)
+                       (lambda () (setq pip-closed t))))
+              (egfx-browser-capabilities buf)
+              (should-not pip-closed)))
+          ;; 6. Canceling a download does not create a duplicate row when native `canceled' arrives
+          (setq egfx-browser--downloads nil)
+          (clrhash egfx-browser--download-key-map)
+          (funcall emit buf (list :type 'download-updated :id 77 :state 'started
+                                  :url "https://cb-hardening.example/a.zip"
+                                  :filename "a.zip" :path "/tmp/a.zip"
+                                  :received 10 :total 100))
+          (let ((gid (plist-get (car (egfx-browser-download-list)) :id)))
+            (should (egfx-browser-download-cancel gid))
+            (funcall emit buf (list :type 'download-updated :id 77 :state 'canceled
+                                    :url "https://cb-hardening.example/a.zip"
+                                    :filename "a.zip" :path "/tmp/a.zip"
+                                    :received 10 :total 100))
+            (should (= (length (egfx-browser-download-list)) 1))))
+        (kill-buffer buf)))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

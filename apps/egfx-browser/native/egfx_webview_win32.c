@@ -2216,8 +2216,6 @@ wv2_make_ev_handler (egfx_wv_t *wv, int kind)
 	h->ref = 1;
 	h->wv = wv;
 	h->kind = kind;
-	if (wv->h_ev_count < 28)
-		wv->h_evs[wv->h_ev_count++] = h;
 	return h;
 }
 
@@ -2352,7 +2350,7 @@ js_invoke (void *self, void *hr_as_ptr, void *json_as_ptr)
 	HRESULT hr = (HRESULT) (intptr_t) hr_as_ptr;
 	LPCWSTR json = (LPCWSTR) json_as_ptr;
 	egfx_wv_t *wv = h->wv;
-	if (wv && !wv->destroyed) {
+	if (wv2_is_live(wv) && !wv->destroyed) {
 		char *u = wide_to_utf8(json);
 		if (h->is_find) {
 			bool found = SUCCEEDED(hr) && u && strcmp(u, "true") == 0;
@@ -2724,8 +2722,15 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 	HRESULT hr = (HRESULT) (intptr_t) hr_as_ptr;
 	ICoreWebView2Controller *ctrl = (ICoreWebView2Controller *) ctrl_ptr;
 	egfx_wv_t *wv = h->wv;
-	if (!wv || wv->destroyed || FAILED(hr) || !ctrl)
+	bool own_ref = (wv && wv->h_ctrl == h);
+	if (own_ref)
+		wv->h_ctrl = NULL;
+	h->wv = NULL;
+	if (!wv || wv->destroyed || FAILED(hr) || !ctrl) {
+		if (own_ref)
+			h->lpVtbl->Release(h);
 		return S_OK;
+	}
 
 	wv->ctrl = ctrl;
 	ctrl->lpVtbl->AddRef(ctrl);
@@ -2770,8 +2775,13 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 	do {                                                           \
 		wv2_handler_ev_t *_eh = wv2_make_ev_handler(wv, kind); \
 		if (_eh) {                                             \
-			(iface)->lpVtbl->method((iface), _eh, &tok);   \
-			_eh->lpVtbl->Release(_eh);                     \
+			HRESULT _rhr = (iface)->lpVtbl->method((iface), _eh, &tok); \
+			if (SUCCEEDED(_rhr) && wv->h_ev_count < 28)    \
+				wv->h_evs[wv->h_ev_count++] = _eh;     \
+			else {                                         \
+				_eh->wv = NULL;                        \
+				_eh->lpVtbl->Release(_eh);             \
+			}                                              \
 		}                                                      \
 	} while (0)
 
@@ -2873,6 +2883,8 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 		wv2_flush_pending_nav(wv);
 	}
 #undef WV2_REG
+	if (own_ref)
+		h->lpVtbl->Release(h);
 	return S_OK;
 }
 
@@ -2892,6 +2904,11 @@ wv2_start_controller (egfx_wv_t *wv, ICoreWebView2Environment *env)
 	ch->lpVtbl = &g_ctrl_vtbl;
 	ch->ref = 1;
 	ch->wv = wv;
+	if (wv->h_ctrl) {
+		wv->h_ctrl->wv = NULL;
+		wv->h_ctrl->lpVtbl->Release(wv->h_ctrl);
+		wv->h_ctrl = NULL;
+	}
 	wv->h_ctrl = ch;
 	HRESULT hr = E_FAIL;
 	if (wv->ephemeral) {
@@ -2913,7 +2930,11 @@ wv2_start_controller (egfx_wv_t *wv, ICoreWebView2Environment *env)
 	}
 	if (FAILED(hr))
 		hr = env->lpVtbl->CreateCoreWebView2Controller(env, wv->hwnd, ch);
-	ch->lpVtbl->Release(ch);
+	if (FAILED(hr) && wv->h_ctrl == ch) {
+		wv->h_ctrl = NULL;
+		ch->wv = NULL;
+		ch->lpVtbl->Release(ch);
+	}
 	return SUCCEEDED(hr);
 }
 
@@ -2997,8 +3018,15 @@ env_invoke (void *self, void *hr_as_ptr, void *env_ptr)
 	HRESULT hr = (HRESULT) (intptr_t) hr_as_ptr;
 	ICoreWebView2Environment *env = (ICoreWebView2Environment *) env_ptr;
 	egfx_wv_t *wv = h->wv;
-	if (!wv || wv->destroyed)
+	bool own_ref = (wv && wv->h_env == h);
+	if (own_ref)
+		wv->h_env = NULL;
+	h->wv = NULL;
+	if (!wv || wv->destroyed) {
+		if (own_ref)
+			h->lpVtbl->Release(h);
 		return S_OK;
+	}
 	if (FAILED(hr) || !env) {
 		/* ERROR_INVALID_STATE (0x8007139F): userDataFolder already in use
 		   with different browser arguments (e.g. another proxy or process).
@@ -3009,8 +3037,11 @@ env_invoke (void *self, void *hr_as_ptr, void *env_ptr)
 			if (iso) {
 				HRESULT rhr = wv2_launch_env(wv, iso, wv->proxy);
 				free(iso);
-				if (SUCCEEDED(rhr))
+				if (SUCCEEDED(rhr)) {
+					if (own_ref)
+						h->lpVtbl->Release(h);
 					return S_OK;
+				}
 				hr = rhr;
 			}
 		}
@@ -3028,11 +3059,15 @@ env_invoke (void *self, void *hr_as_ptr, void *env_ptr)
 			                      wv->pending_url ? wv->pending_url : "",
 			                      (int) hr, msg, false, false);
 		}
+		if (own_ref)
+			h->lpVtbl->Release(h);
 		return S_OK;
 	}
 	wv2_env_cache_put(wv->env_key ? wv->env_key : wv->profile_dir,
 	                  wv->profile_dir, env);
 	wv2_start_controller(wv, env);
+	if (own_ref)
+		h->lpVtbl->Release(h);
 	return S_OK;
 }
 
@@ -3049,8 +3084,11 @@ wv2_launch_env (egfx_wv_t *wv, const char *data_dir, const char *proxy)
 	eh->lpVtbl = &g_env_vtbl;
 	eh->ref = 1;
 	eh->wv = wv;
-	if (wv->h_env)
+	if (wv->h_env) {
 		wv->h_env->wv = NULL;
+		wv->h_env->lpVtbl->Release(wv->h_env);
+		wv->h_env = NULL;
+	}
 	wv->h_env = eh;
 
 	wv2_env_options_t *env_opts = NULL;
@@ -3073,7 +3111,11 @@ wv2_launch_env (egfx_wv_t *wv, const char *data_dir, const char *proxy)
 	free(wprof);
 	if (env_opts)
 		env_opts->lpVtbl->Release((ICoreWebView2EnvironmentOptions *) env_opts);
-	eh->lpVtbl->Release(eh);
+	if (FAILED(hr) && wv->h_env == eh) {
+		wv->h_env = NULL;
+		eh->wv = NULL;
+		eh->lpVtbl->Release(eh);
+	}
 	return hr;
 }
 
@@ -3220,12 +3262,24 @@ egfx_wv_destroy (egfx_wv_t *wv)
 		if (*lp == wv) { *lp = wv->next_live; break; }
 		lp = &(*lp)->next_live;
 	}
-	if (wv->h_env)  wv->h_env->wv = NULL;
-	if (wv->h_ctrl) wv->h_ctrl->wv = NULL;
-	for (int i = 0; i < wv->h_ev_count; i++) {
-		if (wv->h_evs[i])
-			wv->h_evs[i]->wv = NULL;
+	if (wv->h_env) {
+		wv->h_env->wv = NULL;
+		wv->h_env->lpVtbl->Release(wv->h_env);
+		wv->h_env = NULL;
 	}
+	if (wv->h_ctrl) {
+		wv->h_ctrl->wv = NULL;
+		wv->h_ctrl->lpVtbl->Release(wv->h_ctrl);
+		wv->h_ctrl = NULL;
+	}
+	for (int i = 0; i < wv->h_ev_count; i++) {
+		if (wv->h_evs[i]) {
+			wv->h_evs[i]->wv = NULL;
+			wv->h_evs[i]->lpVtbl->Release(wv->h_evs[i]);
+			wv->h_evs[i] = NULL;
+		}
+	}
+	wv->h_ev_count = 0;
 	while (wv->pending) {
 		wv2_pending_t *p = wv->pending;
 		wv->pending = p->next;

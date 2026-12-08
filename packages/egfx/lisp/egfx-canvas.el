@@ -772,8 +772,10 @@ preserve the O(1) group-transform update fast path."
 (defun egfx--canvas-handle-event (canvas _surf raw-ev)
   "Translate raw OS input RAW-EV into built-in behaviors and 1-arg callbacks."
   (let* ((ty (plist-get raw-ev :type))
-         (sx (float (or (plist-get raw-ev :x) 0.0)))
-         (sy (float (or (plist-get raw-ev :y) 0.0)))
+         (rx (plist-get raw-ev :x))
+         (ry (plist-get raw-ev :y))
+         (sx (float (if (numberp rx) rx 0.0)))
+         (sy (float (if (numberp ry) ry 0.0)))
          (world (egfx--canvas-screen-to-world canvas sx sy))
          (wx (car world))
          (wy (cdr world))

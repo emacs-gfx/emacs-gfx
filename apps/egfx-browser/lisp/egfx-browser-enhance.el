@@ -441,8 +441,13 @@ return true;}\n"
         (let ((raw (with-temp-buffer
                      (insert-file-contents path)
                      (buffer-string))))
+          ;; Shadow AMD/CommonJS globals (`define', `module', `exports') so UMD
+          ;; always attaches `window.DarkReader' even when injected live after
+          ;; page load on RequireJS/AMD sites (e.g. Baidu).
           (setq egfx-browser--darkreader-source-cache
-                (concat "if(!window.DarkReader){\n" raw "\n}\n"))))))
+                (concat "if(!window.DarkReader){(function(define,module,exports){\n"
+                        raw
+                        "\n}).call(window,void 0,void 0,void 0);}\n"))))))
 
 (defun egfx-browser--font-quote-family (family)
   "Quote and sanitize CSS font FAMILY names unless generic."
@@ -734,6 +739,32 @@ initialization, and optional custom font override at `document-start'."
      ((egfx-browser--emacs-dark-p buf) 'dark)
      (t 'light))))
 
+(defun egfx-browser--inject-darkreader-live (buffer)
+  "Inject the bundled Dark Reader library on demand into BUFFER.
+Triggered asynchronously via `egfx:need-darkreader' only when a page that
+originally opened in light mode actually needs Dark Reader (native-dark sites
+like GitHub never pay the 352 KB transfer/parse cost)."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (and (derived-mode-p 'egfx-browser-mode) egfx-browser--canvas)
+        (let ((scheme (egfx-browser--dark-mode-effective buffer))
+              (engine (egfx-browser--dark-mode-effective-engine)))
+          (when (and (eq scheme 'dark)
+                     (memq engine '(darkreader force-darkreader)))
+            (let ((dr-src (egfx-browser--darkreader-source))
+                  (opts (egfx-browser--dark-mode-opts-alist)))
+              (if (and (stringp dr-src) (not (string-empty-p dr-src)))
+                  (egfx-browser-eval-js
+                   (concat dr-src "\n"
+                           (format "window.__egfxBridge&&window.__egfxBridge.applyDarkMode(%s,%s,%s);"
+                                   (json-encode (symbol-name scheme))
+                                   (json-encode (symbol-name engine))
+                                   (json-encode opts))))
+                (egfx-browser-eval-js
+                 (format "window.__egfxBridge&&window.__egfxBridge.applyDarkMode(%s,\"native\",%s);"
+                         (json-encode (symbol-name scheme))
+                         (json-encode opts)))))))))))
+
 (defun egfx-browser--enhance-sync-buffer (buffer &optional apply-live force)
   "Push UserScripts, UserStyles, dark mode, and custom fonts to BUFFER.
 When APPLY-LIVE is non-nil, updates the currently loaded page immediately for
@@ -764,52 +795,90 @@ keep dark pages completely flash-free during font or style updates."
                (scripts-changed (or force (not same-canvas)
                                     (not (eq (nth 5 prev) (car bundles)))
                                     (not (eq (nth 6 prev) (cdr bundles))))))
-          (when scheme-changed
-            (egfx-browser--call egfx-browser--canvas 'set-color-scheme (symbol-name scheme)))
-          (when scripts-changed
-            (egfx-browser--call egfx-browser--canvas 'set-user-scripts
-                                (car bundles) (cdr bundles)))
-          (when (or scheme-changed dark-changed font-changed scripts-changed)
-            (setq egfx-browser--last-enhance-sig sig))
-          (when apply-live
-            (when dark-changed
-              (let ((dr-prefix (if (and (eq scheme 'dark)
-                                        (memq engine '(darkreader force-darkreader)))
-                                   (or (egfx-browser--darkreader-source) "")
-                                 "")))
-                (egfx-browser-eval-js
-                 (concat dr-prefix
-                         (format "window.__egfxBridge&&window.__egfxBridge.applyDarkMode(%s,%s,%s);"
-                                 (json-encode (symbol-name scheme))
-                                 (json-encode (symbol-name engine))
-                                 (json-encode dk-opts))))))
-            (when font-changed
-              (egfx-browser-eval-js
-               (format "window.__egfxBridge&&window.__egfxBridge.applyFont(%s);"
-                       (json-encode font-cfg))))
-            ;; Re-apply matching UserStyles live without reload.
-            (when (or scripts-changed force)
-              (let ((idx 0))
-                (dolist (st (egfx-browser--all-userstyles))
-                  (when (plist-get st :enabled)
-                    (cl-incf idx)
-                    (if (egfx-browser--entry-matches-url-p st egfx-browser--url)
-                        (egfx-browser-eval-js
-                         (format "window.__egfxBridge&&window.__egfxBridge.setStyle(%s,%s);"
-                                 (json-encode (format "us_%d" idx))
-                                 (json-encode (plist-get st :css))))
+          (let ((defer-scheme (and apply-live scheme-changed dark-changed)))
+            (when (and scheme-changed (not defer-scheme))
+              (egfx-browser--call egfx-browser--canvas 'set-color-scheme (symbol-name scheme)))
+            ;; When updating a live page, dispatch the lightweight JS toggle BEFORE
+            ;; copying future-navigation user-scripts (352 KB) so the WebContent
+            ;; process starts painting immediately in parallel with Emacs.
+            (when (and scripts-changed (not apply-live))
+              (egfx-browser--call egfx-browser--canvas 'set-user-scripts
+                                  (car bundles) (cdr bundles)))
+            (when (or scheme-changed dark-changed font-changed scripts-changed)
+              (setq egfx-browser--last-enhance-sig sig))
+            (when apply-live
+              (when dark-changed
+                (let* ((buf (current-buffer))
+                       (target-scheme scheme)
+                       (target-engine engine)
+                       (target-opts dk-opts)
+                       (scheme-str (symbol-name target-scheme))
+                       (eng-str (symbol-name target-engine))
+                       (opts-json (json-encode target-opts)))
+                  (if defer-scheme
+                      ;; Synchronize native `set-color-scheme' with DOM CSS toggle so
+                      ;; native form controls (<input>/<button>) never flash 1 frame
+                      ;; ahead of Dark Reader CSS or lag behind CSS transitions.
                       (egfx-browser-eval-js
-                       (format "window.__egfxBridge&&window.__egfxBridge.removeStyle(%s);"
-                               (json-encode (format "us_%d" idx))))))))))
+                       (format "window.__egfxBridge&&window.__egfxBridge.applyDarkMode(%s,%s,%s,true);"
+                               (json-encode scheme-str)
+                               (json-encode eng-str)
+                               opts-json)
+                       (lambda (ok val)
+                         (when (buffer-live-p buf)
+                           (with-current-buffer buf
+                             (when (and egfx-browser--canvas
+                                        (eq (egfx-browser--dark-mode-effective buf) target-scheme))
+                               (egfx-browser--call egfx-browser--canvas 'set-color-scheme scheme-str)
+                               (when (and ok (equal val "need-scheme"))
+                                 (egfx-browser-eval-js
+                                  (format "window.__egfxBridge&&window.__egfxBridge.applyDarkMode(%s,%s,%s,false);"
+                                          (json-encode scheme-str)
+                                          (json-encode eng-str)
+                                          opts-json))))))))
+                    (egfx-browser-eval-js
+                     (format "window.__egfxBridge&&window.__egfxBridge.applyDarkMode(%s,%s,%s,false);"
+                             (json-encode scheme-str)
+                             (json-encode eng-str)
+                             opts-json)))))
+              (when font-changed
+                (egfx-browser-eval-js
+                 (format "window.__egfxBridge&&window.__egfxBridge.applyFont(%s);"
+                         (json-encode font-cfg))))
+              ;; Re-apply matching UserStyles live without reload.
+              (when (or scripts-changed force)
+                (let ((idx 0))
+                  (dolist (st (egfx-browser--all-userstyles))
+                    (when (plist-get st :enabled)
+                      (cl-incf idx)
+                      (if (egfx-browser--entry-matches-url-p st egfx-browser--url)
+                          (egfx-browser-eval-js
+                           (format "window.__egfxBridge&&window.__egfxBridge.setStyle(%s,%s);"
+                                   (json-encode (format "us_%d" idx))
+                                   (json-encode (plist-get st :css))))
+                        (egfx-browser-eval-js
+                         (format "window.__egfxBridge&&window.__egfxBridge.removeStyle(%s);"
+                                 (json-encode (format "us_%d" idx)))))))))
+              (when scripts-changed
+                (egfx-browser--call egfx-browser--canvas 'set-user-scripts
+                                    (car bundles) (cdr bundles)))))
           (when (or scheme-changed dark-changed font-changed scripts-changed)
             (egfx-browser--refresh-chrome))
           scheme)))))
 
 (defun egfx-browser--enhance-sync-all (&optional apply-live force)
-  "Synchronize UserScripts, UserStyles, and dark mode across all live tabs."
+  "Synchronize UserScripts, UserStyles, and dark mode across all live tabs.
+Visible tabs are synced before hidden background tabs so the active viewport
+responds first."
   (when (fboundp 'egfx-browser--all-buffers)
-    (dolist (buf (egfx-browser--all-buffers))
-      (egfx-browser--enhance-sync-buffer buf apply-live force))))
+    (let ((visible nil)
+          (hidden nil))
+      (dolist (buf (egfx-browser--all-buffers))
+        (if (get-buffer-window buf t)
+            (push buf visible)
+          (push buf hidden)))
+      (dolist (buf (nconc (nreverse visible) (nreverse hidden)))
+        (egfx-browser--enhance-sync-buffer buf apply-live force)))))
 
 (defvar egfx-browser--theme-refresh-timer nil
   "Coalesced deferred timer refreshing chrome after Emacs theme switches.")
@@ -951,15 +1020,18 @@ RUN-AT may be `document-start' or `document-end' (default `document-end')."
         next)
     (egfx-browser--ensure-buffer)
     (let* ((cur (egfx-browser--dark-mode-effective (current-buffer)))
-           (next (if (eq cur 'dark) 'light 'dark)))
-      (if (or egfx-browser--private
-              (not (egfx-browser--store-trackable-url-p egfx-browser--url)))
+           (next (if (eq cur 'dark) 'light 'dark))
+           (orig (and (not egfx-browser--private)
+                      (egfx-browser--store-trackable-url-p egfx-browser--url)
+                      (egfx-browser--origin-of egfx-browser--url))))
+      (if (not orig)
           (setq egfx-browser--dark-mode-override next)
         (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
-          (egfx-browser--store-site-pref-set
-           (egfx-browser--origin-of egfx-browser--url)
-           'dark-mode (symbol-name next))))
+          (egfx-browser--store-site-pref-stage orig 'dark-mode (symbol-name next))))
       (egfx-browser--enhance-sync-buffer (current-buffer) t)
+      (when orig
+        (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
+          (egfx-browser--store-site-pref-set orig 'dark-mode (symbol-name next))))
       (when (called-interactively-p 'any)
         (message "Site dark mode (%s): %s [%s]"
                  (egfx-browser--origin-of egfx-browser--url) next
@@ -1002,14 +1074,17 @@ ENGINE is `darkreader' (native-first + Dark Reader), `native', or
   "Clear the persisted per-site dark mode override for the current origin."
   (interactive)
   (egfx-browser--ensure-buffer)
-  (if (or egfx-browser--private
-          (not (egfx-browser--store-trackable-url-p egfx-browser--url)))
-      (setq egfx-browser--dark-mode-override nil)
-    (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
-      (egfx-browser--store-site-pref-set
-       (egfx-browser--origin-of egfx-browser--url)
-       'dark-mode nil)))
-  (egfx-browser--enhance-sync-buffer (current-buffer) t t)
+  (let ((orig (and (not egfx-browser--private)
+                   (egfx-browser--store-trackable-url-p egfx-browser--url)
+                   (egfx-browser--origin-of egfx-browser--url))))
+    (if (not orig)
+        (setq egfx-browser--dark-mode-override nil)
+      (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
+        (egfx-browser--store-site-pref-stage orig 'dark-mode nil)))
+    (egfx-browser--enhance-sync-buffer (current-buffer) t t)
+    (when orig
+      (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
+        (egfx-browser--store-site-pref-set orig 'dark-mode nil))))
   (when (called-interactively-p 'any)
     (message "Reset site dark mode override (%s -> global %s)"
              (egfx-browser--origin-of egfx-browser--url)

@@ -965,6 +965,80 @@ e_to_egfx_val (emacs_env *env, emacs_value v, egfx_val_t *out)
 }
 
 static emacs_value
+e_make_utf8_string (emacs_env *env, const char *ptr, size_t len)
+{
+	if (!ptr)
+		return g_syms.Qnil;
+	emacs_value s = env->make_string(env, ptr, (ptrdiff_t) len);
+	if (env->non_local_exit_check(env) == emacs_funcall_exit_return)
+		return s;
+	/* Invalid UTF-8 (e.g., unpaired surrogate from JS/DOM): clear the pending
+	   coding-system-error and replace invalid bytes with U+FFFD so event
+	   polling never aborts or drops queued events. */
+	env->non_local_exit_clear(env);
+	char *clean = malloc(len * 3 + 1);
+	if (!clean)
+		return env->make_string(env, "", 0);
+	size_t out = 0;
+	for (size_t i = 0; i < len; ) {
+		unsigned char c = (unsigned char) ptr[i];
+		if (c < 0x80) {
+			clean[out++] = (char) c;
+			i += 1;
+		} else if ((c & 0xE0) == 0xC0 && i + 1 < len
+		           && (((unsigned char) ptr[i + 1]) & 0xC0) == 0x80
+		           && c >= 0xC2) {
+			clean[out++] = ptr[i];
+			clean[out++] = ptr[i + 1];
+			i += 2;
+		} else if ((c & 0xF0) == 0xE0 && i + 2 < len
+		           && (((unsigned char) ptr[i + 1]) & 0xC0) == 0x80
+		           && (((unsigned char) ptr[i + 2]) & 0xC0) == 0x80) {
+			unsigned int cp = ((unsigned int) (c & 0x0F) << 12)
+				| ((unsigned int) (((unsigned char) ptr[i + 1]) & 0x3F) << 6)
+				| (unsigned int) (((unsigned char) ptr[i + 2]) & 0x3F);
+			if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+				clean[out++] = ptr[i];
+				clean[out++] = ptr[i + 1];
+				clean[out++] = ptr[i + 2];
+				i += 3;
+				continue;
+			}
+			clean[out++] = (char) 0xEF; clean[out++] = (char) 0xBF; clean[out++] = (char) 0xBD;
+			i += 1;
+		} else if ((c & 0xF8) == 0xF0 && i + 3 < len
+		           && (((unsigned char) ptr[i + 1]) & 0xC0) == 0x80
+		           && (((unsigned char) ptr[i + 2]) & 0xC0) == 0x80
+		           && (((unsigned char) ptr[i + 3]) & 0xC0) == 0x80) {
+			unsigned int cp = ((unsigned int) (c & 0x07) << 18)
+				| ((unsigned int) (((unsigned char) ptr[i + 1]) & 0x3F) << 12)
+				| ((unsigned int) (((unsigned char) ptr[i + 2]) & 0x3F) << 6)
+				| (unsigned int) (((unsigned char) ptr[i + 3]) & 0x3F);
+			if (cp >= 0x10000 && cp <= 0x10FFFF) {
+				clean[out++] = ptr[i];
+				clean[out++] = ptr[i + 1];
+				clean[out++] = ptr[i + 2];
+				clean[out++] = ptr[i + 3];
+				i += 4;
+				continue;
+			}
+			clean[out++] = (char) 0xEF; clean[out++] = (char) 0xBF; clean[out++] = (char) 0xBD;
+			i += 1;
+		} else {
+			clean[out++] = (char) 0xEF; clean[out++] = (char) 0xBF; clean[out++] = (char) 0xBD;
+			i += 1;
+		}
+	}
+	s = env->make_string(env, clean, (ptrdiff_t) out);
+	free(clean);
+	if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
+		env->non_local_exit_clear(env);
+		return env->make_string(env, "", 0);
+	}
+	return s;
+}
+
+static emacs_value
 egfx_val_to_e (emacs_env *env, const egfx_val_t *v)
 {
 	if (!v)
@@ -981,9 +1055,9 @@ egfx_val_to_e (emacs_env *env, const egfx_val_t *v)
 	case EGFX_VAL_STRING:
 		if (!v->as.str.ptr)
 			return g_syms.Qnil;
-		return env->make_string(
+		return e_make_utf8_string(
 			env, v->as.str.ptr,
-			(ptrdiff_t) (v->as.str.len ? v->as.str.len : strlen(v->as.str.ptr)));
+			v->as.str.len ? v->as.str.len : strlen(v->as.str.ptr));
 	case EGFX_VAL_SYMBOL:
 		return (v->as.str.ptr && v->as.str.ptr[0])
 			? e_sym(env, v->as.str.ptr) : g_syms.Qnil;
@@ -1553,7 +1627,7 @@ f_surface_poll_events (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void 
 			default: break;
 			}
 			if (ev->key_utf8[0]) {
-				plist = e_cons(env, e_str(env, ev->key_utf8), plist);
+				plist = e_cons(env, e_make_utf8_string(env, ev->key_utf8, strlen(ev->key_utf8)), plist);
 				plist = e_cons(env, g_syms.Kkey, plist);
 			}
 			plist = e_cons(env, env->make_integer(env, ev->clicks), plist);
@@ -1576,6 +1650,13 @@ f_surface_poll_events (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void 
 			plist = e_cons(env, g_syms.Ktype, plist);
 		}
 		acc = e_cons(env, plist, acc);
+		if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
+			for (int j = i - 1; j >= 0; j--) {
+				if (buf[j].is_custom)
+					egfx_queued_event_free(&buf[j]);
+			}
+			return g_syms.Qnil;
+		}
 	}
 	return acc;
 }

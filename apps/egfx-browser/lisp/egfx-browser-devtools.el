@@ -462,10 +462,10 @@ and opens the built-in `*Browser Console*' REPL buffer."
                (html (substring rest (1+ colon)))
                (title (and (hash-table-p egfx-browser--source-callbacks)
                            (gethash id egfx-browser--source-callbacks))))
-          (when (hash-table-p egfx-browser--source-callbacks)
-            (remhash id egfx-browser--source-callbacks))
-          (egfx-browser--open-source-buffer (or title egfx-browser--title "Page") html)
-          t)))))
+          (when title
+            (remhash id egfx-browser--source-callbacks)
+            (egfx-browser--open-source-buffer title html)
+            t))))))
 
 (defun egfx-browser-view-source (&optional live-dom)
   "Inspect the current page's HTML source in an Emacs `html-mode' buffer.
@@ -487,9 +487,10 @@ With prefix arg LIVE-DOM (`C-u s'), inspect the live serialized DOM directly."
           (unless (hash-table-p egfx-browser--source-callbacks)
             (setq egfx-browser--source-callbacks (make-hash-table :test #'eql)))
           (puthash id title egfx-browser--source-callbacks)
-          (egfx-browser-eval-js
-           (format
-            "(function(id){
+          (let ((req-id
+                 (egfx-browser-eval-js
+                  (format
+                   "(function(id){
 function fallback(){var dt=document.doctype?('<!DOCTYPE '+document.doctype.name+'>\\n'):'';return dt+(document.documentElement?document.documentElement.outerHTML:'');}
 function emit(h){if(window.__egfxBridge)window.__egfxBridge.send('egfx:source:'+id+':'+(h||''));}
 if(typeof fetch==='function'){
@@ -499,7 +500,10 @@ if(typeof fetch==='function'){
 }else{emit(fallback());}
 return 'pending';
 })(%d);"
-            id)))
+                   id))))
+            (unless req-id
+              (remhash id egfx-browser--source-callbacks))
+            req-id))
       (egfx-browser-eval-js
        "(function(){try{var dt=document.doctype?('<!DOCTYPE '+document.doctype.name+'>\\n'):'';return dt+(document.documentElement?document.documentElement.outerHTML:'');}catch(e){return '';}})()"
        (lambda (ok val)

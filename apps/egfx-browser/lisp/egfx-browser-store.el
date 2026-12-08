@@ -776,6 +776,20 @@ Return the number of imported bookmarks."
   (let ((prefs (cdr (egfx-browser--store-site-row origin))))
     (alist-get key prefs)))
 
+(defun egfx-browser--store-site-pref-stage (origin key value)
+  "Update the in-memory site-pref cache for ORIGIN's KEY without disk I/O.
+Call `egfx-browser--store-site-pref-set' afterwards to flush to SQLite."
+  (let* ((row (egfx-browser--store-site-row origin))
+         (zoom (car row))
+         (prefs (assq-delete-all key (copy-alist (cdr row)))))
+    (when (not (null value))
+      (push (cons key value) prefs))
+    (if (egfx-browser--store-db)
+        (puthash origin (cons zoom (copy-alist prefs))
+                 (egfx-browser--store-site-table (egfx-browser--store-path)))
+      (egfx-browser--store-site-row-put origin zoom prefs))
+    value))
+
 (defun egfx-browser--store-site-pref-set (origin key value)
   "Persist per-origin preference KEY to VALUE for ORIGIN (nil removes KEY)."
   (let* ((row (egfx-browser--store-site-row origin))

@@ -271,7 +271,9 @@ Return non-nil when the cancel request was delivered."
       (when ok
         (plist-put rec :state 'canceled)
         (plist-put rec :updated-at (float-time))
-        (remhash (cons buf nid) egfx-browser--download-key-map)
+        ;; Keep `(buf . nid)' in `egfx-browser--download-key-map' until the native
+        ;; `canceled' event arrives (which removes it in `--downloads-record'),
+        ;; preventing a duplicate canceled row in memory and SQLite.
         (unless (plist-get rec :private)
           (ignore-errors (egfx-browser--store-download-save rec)))
         (when (fboundp 'egfx-browser--refresh-all-chrome)

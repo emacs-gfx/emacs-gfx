@@ -39,6 +39,9 @@ offline, or in private tabs (which never touch disk or issue icon fetches)."
 (defvar egfx-browser--favicon-inflight (make-hash-table :test #'equal)
   "Map of HOST -> `(URL . PROCESS)' currently being fetched asynchronously.")
 
+(defvar egfx-browser--favicon-seq 0
+  "Monotonic sequence counter giving each favicon download a unique `.part' file.")
+
 (defvar egfx-browser--favicon-webview-tried (make-hash-table :test #'equal)
   "Map of `(HOST . URL)' -> t for icons already attempted via WebView fallback.")
 
@@ -283,6 +286,15 @@ Uses the WebView's own cookies, TLS stack, and proxy when out-of-process
              (format "window.__egfxBridge&&window.__egfxBridge.fetchFavicon(%s,%s);"
                      (json-encode host) (json-encode url)))))))))
 
+(defun egfx-browser--favicon-valid-host-p (host)
+  "Return non-nil when HOST is a valid public HTTP(S) hostname for favicons."
+  (and (stringp host)
+       (let ((h (downcase (string-trim host))))
+         (and (not (string-empty-p h))
+              (string-match-p "\\`[a-z0-9-]+\\(\\.[a-z0-9-]+\\)+\\'" h)
+              (not (string-match-p "\\`\\(localhost\\|127\\.0\\.0\\.1\\)\\'" h))
+              (not (string-suffix-p ".local" h))))))
+
 (defun egfx-browser--favicon-request (host &optional icon-url private-p source-buffer)
   "Asynchronously download and cache favicon for HOST from ICON-URL.
 Safe no-op when disabled, noninteractive, in private mode, or already cached.
@@ -293,9 +305,7 @@ to SOURCE-BUFFER's live WebView when `curl' fails."
              (not noninteractive)
              (not private-p)
              (display-graphic-p)
-             (stringp host)
-             (not (string-empty-p host))
-             (not (string-match-p "\\`\\(localhost\\|127\\.0\\.0\\.1\\|::1\\|about\\)\\'" (downcase host))))
+             (egfx-browser--favicon-valid-host-p host))
     (let* ((clean (downcase (string-trim host)))
            (cached (gethash clean egfx-browser--favicon-cache))
            (is-data (and (stringp icon-url)
@@ -334,7 +344,8 @@ to SOURCE-BUFFER's live WebView when `curl' fails."
                     (egfx-browser--favicon-webview-fallback clean url source-buffer)
                   (let* ((dir (egfx-browser--favicon-cache-dir))
                          (stem (egfx-browser--favicon-host-key clean))
-                         (tmp (expand-file-name (format "%s.part" stem) dir))
+                         (seq (cl-incf egfx-browser--favicon-seq))
+                         (tmp (expand-file-name (format "%s.%d.part" stem seq) dir))
                          (proxy (and (boundp 'egfx-browser-proxy)
                                      (stringp egfx-browser-proxy)
                                      (not (string-empty-p (string-trim egfx-browser-proxy)))

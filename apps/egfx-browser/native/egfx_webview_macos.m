@@ -1496,8 +1496,12 @@ completionHandler:(void (^)(NSString * _Nullable result))completionHandler
 			(void) ignored;
 		}
 		__weak WKWebView *weakWV = webView;
+		EgfxWKDelegate *del = wv->delegate;
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) (2.0 * NSEC_PER_SEC)),
 		               dispatch_get_main_queue(), ^{
+			egfx_wv_t *live = del.owner;
+			if (live && !live->destroyed)
+				live->doc_pip_armed = false;
 			WKWebView *strongWV = weakWV;
 			if (strongWV) {
 				@try {
@@ -2087,8 +2091,11 @@ egfx_js_result_to_nsstr (id res)
 		return @"";
 	if ([res isKindOfClass:[NSString class]])
 		return (NSString *) res;
-	if ([res isKindOfClass:[NSNumber class]])
+	if ([res isKindOfClass:[NSNumber class]]) {
+		if (CFGetTypeID((__bridge CFTypeRef) res) == CFBooleanGetTypeID())
+			return [(NSNumber *) res boolValue] ? @"true" : @"false";
 		return [(NSNumber *) res stringValue];
+	}
 	if ([NSJSONSerialization isValidJSONObject:res]) {
 		NSData *data = [NSJSONSerialization dataWithJSONObject:res options:0 error:nil];
 		if (data) {
