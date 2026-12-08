@@ -2714,6 +2714,8 @@ static void wv2_flush_pending_nav (egfx_wv_t *wv);
 static bool wv2_add_bootstrap_script (egfx_wv_t *wv, const char *utf8_js);
 static bool wv2_set_user_scripts_ex (egfx_wv_t *wv, const char *start_js,
                                      const char *end_js, bool track_init);
+static bool wv2_set_color_scheme_ex (egfx_wv_t *wv, const char *scheme,
+                                     bool track_init);
 
 static HRESULT STDMETHODCALLTYPE
 ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
@@ -2754,12 +2756,6 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 		                  wv->view, &WV2_IID_ICoreWebView2_13, &v13_out))
 		    && v13_out) {
 			wv->view13 = (ICoreWebView2_13 *) v13_out;
-		}
-		if (wv->pending_color_scheme) {
-			char *cs = wv->pending_color_scheme;
-			wv->pending_color_scheme = NULL;
-			egfx_wv_set_color_scheme(wv, cs);
-			free(cs);
 		}
 	}
 
@@ -2870,6 +2866,12 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 				free(comb);
 			}
 			free(full);
+		}
+		if (wv->pending_color_scheme) {
+			char *cs = wv->pending_color_scheme;
+			wv->pending_color_scheme = NULL;
+			wv2_set_color_scheme_ex(wv, cs, true);
+			free(cs);
 		}
 		if (wv->pending_user_start_js || wv->pending_user_end_js) {
 			char *ps = wv->pending_user_start_js;
@@ -4002,8 +4004,8 @@ egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js, const char *end_j
 	return wv2_set_user_scripts_ex(wv, start_js, end_js, false);
 }
 
-bool
-egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
+static bool
+wv2_set_color_scheme_ex (egfx_wv_t *wv, const char *scheme, bool track_init)
 {
 	if (!wv || wv->destroyed)
 		return false;
@@ -4013,21 +4015,41 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 			: (COREWEBVIEW2_COLOR){ 255, 255, 255, 255 };
 		wv->ctrl2->lpVtbl->put_DefaultBackgroundColor(wv->ctrl2, bg);
 	}
-	if (!wv->view13) {
+	if (!wv->view) {
 		free(wv->pending_color_scheme);
 		wv->pending_color_scheme = (scheme && scheme[0]) ? wv2_strdup(scheme) : NULL;
 		return true;
 	}
-	ICoreWebView2Profile *prof = NULL;
-	if (FAILED(wv->view13->lpVtbl->get_Profile(wv->view13, &prof)) || !prof)
+	/* Use per-WebView CDP Emulation.setEmulatedMedia instead of profile-wide
+	   ICoreWebView2Profile::put_PreferredColorScheme so toggling dark/light on
+	   one tab never flips prefers-color-scheme in sibling tabs. */
+	const wchar_t *params = L"{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"\"}]}";
+	if (scheme && strcmp(scheme, "dark") == 0)
+		params = L"{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"dark\"}]}";
+	else if (scheme && strcmp(scheme, "light") == 0)
+		params = L"{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"light\"}]}";
+	wv2_handler_script_t *h = calloc(1, sizeof *h);
+	if (!h)
 		return false;
-	/* COREWEBVIEW2_PREFERRED_COLOR_SCHEME: 0=AUTO, 1=LIGHT, 2=DARK */
-	int val = 0;
-	if (scheme && strcmp(scheme, "light") == 0) val = 1;
-	else if (scheme && strcmp(scheme, "dark") == 0) val = 2;
-	HRESULT hr = prof->lpVtbl->put_PreferredColorScheme(prof, val);
-	prof->lpVtbl->Release(prof);
+	h->lpVtbl = &g_script_id_vtbl;
+	h->ref = 1;
+	h->wv = wv;
+	h->is_bootstrap = true;
+	h->is_init = track_init;
+	if (track_init)
+		wv->init_scripts_inflight++;
+	HRESULT hr = wv->view->lpVtbl->CallDevToolsProtocolMethod(
+		wv->view, L"Emulation.setEmulatedMedia", params, h);
+	if (track_init && FAILED(hr) && wv->init_scripts_inflight > 0)
+		wv->init_scripts_inflight--;
+	h->lpVtbl->Release(h);
 	return SUCCEEDED(hr);
+}
+
+bool
+egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
+{
+	return wv2_set_color_scheme_ex(wv, scheme, false);
 }
 
 bool
