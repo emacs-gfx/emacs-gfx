@@ -4,30 +4,54 @@
 
 ;;; Commentary:
 ;; Internal shared child-frame management for `egfx-browser' floating overlays
-;; (`egfx-browser-menu' transient card and `egfx-browser-hub' unified card):
+;; (`egfx-browser-menu' transient card, `egfx-browser-hub' unified Hub, and
+;; centered floating inspector cards) plus unified panel/workspace display:
 ;;   - `egfx-browser-panel-style' preference (`popup', `split', `same-window')
-;;   - Hidden-at-creation borderless child-frame allocation
+;;   - `egfx-browser-workspace-dock' preference (`auto', `bottom', `right', `default')
+;;   - Hidden-at-creation borderless child-frame allocation and hide-and-reuse
 ;;   - Theme-derived background, border, and fringe face synchronization
 ;;   - Unwrapped pixel-bounds measurement and atomic geometry/centering
-;;   - Safe teardown with parent frame / window focus restoration and `egfx'
-;;     occlusion refresh
+;;   - Reusable centered floating inspector card (`egfx-browser--popup-show-info-card')
 
 ;;; Code:
 
 (require 'cl-lib)
+(require 'subr-x)
 (require 'egfx)
 
+(declare-function egfx-browser--chrome-palette "egfx-browser-tabs" ())
+(declare-function egfx-browser--target-browser-window "egfx-browser-tabs" ())
+(declare-function egfx-browser--align-right-buffer-spec "egfx-browser-tabs" (right-str &optional pad-px))
+(declare-function egfx-browser--popover-live-p "egfx-browser-hub" ())
+(declare-function egfx-browser--popover-close "egfx-browser-hub" ())
+
 (defcustom egfx-browser-panel-style 'popup
-  "Presentation style for browser Hub panels (Bookmarks, History, Downloads).
-- `popup': centered floating `child-frame' Hub (`egfx-browser-hub') without
-  resizing the underlying WebView (automatically falls back to a buffer on
-  non-GUI frames).
-- `split': full `tabulated-list-mode' manager buffer via `pop-to-buffer'.
-- `same-window': full `tabulated-list-mode' manager buffer in the current
-  window via `switch-to-buffer'."
-  :type '(choice (const :tag "Centered floating Hub (default)" popup)
-                 (const :tag "Split window manager buffer" split)
-                 (const :tag "Same-window manager buffer" same-window))
+  "Presentation style for browser Hub and inspector panels.
+Covers Bookmarks (`B'), History (`H'), Downloads (`D'), Page Info (`I'),
+Permissions (`A r'), Site Cookies (`A c'), and UserScripts (`G u'):
+- `popup': centered floating `child-frame' overlay without resizing the
+  underlying WebView (falls back to a buffer on non-GUI frames).
+- `split': full manager/info buffer in another window via `pop-to-buffer'.
+- `same-window': full manager/info buffer in the current window via
+  `switch-to-buffer'."
+  :type '(choice (const :tag "Centered floating overlay (default)" popup)
+                 (const :tag "Split window buffer" split)
+                 (const :tag "Same-window buffer" same-window))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-workspace-dock 'auto
+  "Default docking position for side-by-side browser workspace buffers.
+Applies to `*Browser Console*', `*Browser Edit:*', `*Browser Source:*', and
+`*egfx-browser-doctor*':
+- `auto': dock Console at bottom (30% height, DevTools style) and Edit /
+  Source / Doctor on the right (42% width) for side-by-side work (default).
+- `bottom': dock all workspace panels at the bottom side-window.
+- `right': dock all workspace panels in a right side-window.
+- `default': delegate directly to Emacs `display-buffer' / `pop-to-buffer'."
+  :type '(choice (const :tag "Auto (Console bottom, Edit/Source right)" auto)
+                 (const :tag "Dock all at bottom" bottom)
+                 (const :tag "Dock all on right" right)
+                 (const :tag "Emacs default display-buffer" default))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-popover-auto-search t
@@ -40,11 +64,42 @@ and `RET' to open.  When nil, the Hub opens in single-key navigation mode
   :group 'egfx-browser)
 
 (defun egfx-browser--display-panel-buffer (buf)
-  "Display manager buffer BUF honoring `egfx-browser-panel-style'."
+  "Display manager or inspector buffer BUF honoring `egfx-browser-panel-style'."
   (if (eq egfx-browser-panel-style 'same-window)
       (switch-to-buffer buf)
     (pop-to-buffer buf))
   buf)
+
+(defun egfx-browser--display-workspace-buffer (buf role &optional select-p)
+  "Display side-by-side workspace buffer BUF for ROLE with predictable docking.
+ROLE is one of `console', `edit', `source', or `report'.  When SELECT-P is
+non-nil, select the displayed window."
+  (let* ((side (pcase egfx-browser-workspace-dock
+                 ('bottom 'bottom)
+                 ('right  'right)
+                 ('auto   (if (eq role 'console) 'bottom 'right))
+                 (_       nil)))
+         (win nil))
+    (if (null side)
+        (setq win (if select-p
+                      (progn (pop-to-buffer buf) (get-buffer-window buf))
+                    (display-buffer buf)))
+      (let* ((alist (if (eq side 'bottom)
+                        `((side . bottom)
+                          (slot . 0)
+                          (window-height . 0.30))
+                      `((side . right)
+                        (slot . 0)
+                        (window-width . 0.42)))))
+        (egfx-with-sync-inhibited
+          (setq win (display-buffer-in-side-window buf alist))
+          (when (and select-p (window-live-p win))
+            (select-window win))
+          (unless noninteractive
+            (redisplay t)))
+        (when (fboundp 'egfx-refresh)
+          (egfx-refresh))))
+    buf))
 
 (defun egfx-browser--popup-apply-theme (frame bg border-color)
   "Apply background BG and BORDER-COLOR faces to live child FRAME."
@@ -194,6 +249,336 @@ makes subsequent opens instantaneous."
 (defun egfx-browser--popup-delete-frame (frame &optional restore-window)
   "Hide floating child FRAME cleanly (alias for `egfx-browser--popup-hide-frame')."
   (egfx-browser--popup-hide-frame frame restore-window))
+
+;; ---------------------------------------------------------------------------
+;; Reusable Centered Floating Inspector Card (`Page Info', `Permissions', ...)
+;; ---------------------------------------------------------------------------
+
+(defconst egfx-browser--info-card-buffer-name " *Browser Inspector*"
+  "Hidden buffer backing the floating centered inspector card.")
+
+(defvar egfx-browser--info-card-frame nil
+  "Reusable floating `child-frame' displaying the current inspector card.")
+
+(defvar egfx-browser--info-card-source-window nil
+  "Browser window restored when the floating inspector card closes.")
+
+(defvar egfx-browser--info-card-exit-fn nil
+  "Active transient-map exit function for the floating inspector card.")
+
+(defun egfx-browser--info-card-live-p ()
+  "Return non-nil when the floating inspector card child frame is visible."
+  (and (framep egfx-browser--info-card-frame)
+       (frame-live-p egfx-browser--info-card-frame)
+       (frame-visible-p egfx-browser--info-card-frame)))
+
+(defun egfx-browser--info-card-close ()
+  "Hide the floating inspector card and restore focus + `egfx' occlusion."
+  (let ((exit-fn egfx-browser--info-card-exit-fn)
+        (frame egfx-browser--info-card-frame)
+        (sw egfx-browser--info-card-source-window))
+    (setq egfx-browser--info-card-exit-fn nil
+          egfx-browser--info-card-source-window nil)
+    (when (functionp exit-fn)
+      (funcall exit-fn))
+    (egfx-browser--popup-hide-frame frame sw)))
+
+(defun egfx-browser--info-card-palette ()
+  "Return theme color plist for the floating inspector card."
+  (or (and (fboundp 'egfx-browser--chrome-palette)
+           (ignore-errors (egfx-browser--chrome-palette)))
+      (let ((bg (or (face-background 'default nil t) "#1e2227"))
+          (fg (or (face-foreground 'default nil t) "#e5e7eb"))
+          (fgd (or (face-foreground 'shadow nil t) "#9ca3af"))
+          (acc (or (face-foreground 'link nil t) "#60a5fa"))
+          (err (or (face-foreground 'error nil t) "#f87171"))
+          (warn (or (face-foreground 'warning nil t) "#fbbf24")))
+      (list :toolbar-bg bg :pill-bg bg :hover-bg bg :tab-hover bg
+            :fg fg :fg-muted fg :fg-dim fgd :accent acc
+            :sep fgd :err err :warn warn))))
+
+(defun egfx-browser--info-card-tone-color (tone pal)
+  "Resolve semantic TONE (`:ok', `:warn', `:err', `:accent', `:dim') in PAL."
+  (pcase tone
+    (:ok     (or (face-foreground 'success nil t) (plist-get pal :accent)))
+    (:warn   (or (plist-get pal :warn) (face-foreground 'warning nil t) "#fbbf24"))
+    (:err    (or (plist-get pal :err) (face-foreground 'error nil t) "#f87171"))
+    (:accent (plist-get pal :accent))
+    (:dim    (plist-get pal :fg-dim))
+    (_       (plist-get pal :fg))))
+
+(defun egfx-browser--info-card-render (title subtitle sections actions buffer-fn card-w)
+  "Render inspector card content into `egfx-browser--info-card-buffer-name'.
+Return `(BUFFER . PALETTE)'."
+  (let* ((pal (egfx-browser--info-card-palette))
+         (bg (plist-get pal :toolbar-bg))
+         (sel-bg (plist-get pal :hover-bg))
+         (fg (plist-get pal :fg))
+         (fgm (plist-get pal :fg-muted))
+         (fgd (plist-get pal :fg-dim))
+         (acc (plist-get pal :accent))
+         (sep (plist-get pal :sep))
+         (buf (get-buffer-create egfx-browser--info-card-buffer-name)))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (setq-local mode-line-format nil)
+        (setq-local header-line-format nil)
+        (setq-local cursor-type nil)
+        (setq-local cursor-in-non-selected-windows nil)
+        (setq-local truncate-lines t)
+        (setq-local fringe-indicator-alist '((truncation nil nil)))
+        (when (boundp 'display-line-numbers)
+          (setq-local display-line-numbers nil))
+        (setq-local face-remapping-alist `((default (:background ,bg :foreground ,fg))))
+        (erase-buffer)
+        ;; Header row: Title + optional subtitle + right-aligned `↗ Full'
+        (let* ((full-map (when (functionp buffer-fn)
+                           (let ((m (make-sparse-keymap))
+                                 (bfn buffer-fn))
+                             (define-key m [down-mouse-1] #'ignore)
+                             (define-key m [mouse-1]
+                                         (lambda (_e)
+                                           (interactive "e")
+                                           (let ((sw egfx-browser--info-card-source-window))
+                                             (egfx-browser--info-card-close)
+                                             (when (window-live-p sw) (select-window sw))
+                                             (funcall bfn))))
+                             m)))
+               (full-btn (if (functionp buffer-fn)
+                             (propertize "↗ Full"
+                                         'face `(:background ,bg :foreground ,acc :weight semibold
+                                                             :box (:line-width (0 . 4) :color ,bg))
+                                         'mouse-face `(:background ,sel-bg :foreground ,fg :weight semibold
+                                                                   :box (:line-width (0 . 4) :color ,sel-bg))
+                                         'help-echo "Expand to full Emacs buffer (E)"
+                                         'keymap full-map)
+                           ""))
+               (sub-str (if (and (stringp subtitle) (not (string-empty-p subtitle)))
+                            (propertize (concat "  " (truncate-string-to-width subtitle 28 nil nil "…"))
+                                        'face `(:background ,bg :foreground ,fgd
+                                                            :box (:line-width (0 . 4) :color ,bg)))
+                          "")))
+          (insert
+           (propertize (concat " " (or title "Info"))
+                       'face `(:background ,bg :foreground ,fg :weight bold
+                                           :box (:line-width (0 . 4) :color ,bg)))
+           sub-str)
+          (unless (string-empty-p full-btn)
+            (insert
+             (propertize " "
+                         'display (if (fboundp 'egfx-browser--align-right-buffer-spec)
+                                      (egfx-browser--align-right-buffer-spec full-btn 6)
+                                    '(space :align-to (- right 8)))
+                         'face `(:background ,bg :box (:line-width (0 . 4) :color ,bg)))
+             full-btn))
+          (insert (propertize "\n" 'face `(:background ,bg :extend t))))
+        (insert (propertize (concat (make-string (- card-w 2) ?─) "\n")
+                            'face `(:background ,bg :foreground ,sep :extend t)))
+        ;; Body sections
+        (let ((first-sec t))
+          (dolist (sec sections)
+            (let ((sec-title (car sec))
+                  (items (cdr sec)))
+              (unless first-sec
+                (insert (propertize "\n" 'face `(:background ,bg :extend t))))
+              (setq first-sec nil)
+              (when (and (stringp sec-title) (not (string-empty-p sec-title)))
+                (insert (propertize (concat " " sec-title)
+                                    'face `(:background ,bg :foreground ,acc :weight semibold
+                                                        :box (:line-width (0 . 2) :color ,bg)))
+                        (propertize "\n" 'face `(:background ,bg :extend t))))
+              (dolist (it items)
+                (cond
+                 ((stringp it)
+                  (insert (propertize
+                           (concat "  " (truncate-string-to-width it (- card-w 4) nil nil "…"))
+                           'face `(:background ,bg :foreground ,fgm
+                                               :box (:line-width (0 . 2) :color ,bg)))
+                          (propertize "\n" 'face `(:background ,bg :extend t))))
+                 ((consp it)
+                  (let* ((lbl (format "  %-14s " (or (car it) "")))
+                         (rest (cdr it))
+                         (val (if (consp rest) (car rest) rest))
+                         (tone (and (consp rest) (cadr rest)))
+                         (vcol (egfx-browser--info-card-tone-color tone pal))
+                         (vbudget (max 12 (- card-w 19)))
+                         (vstr (truncate-string-to-width (format "%s" (or val "")) vbudget nil nil "…")))
+                    (insert
+                     (propertize lbl 'face `(:background ,bg :foreground ,fgd
+                                                         :box (:line-width (0 . 2) :color ,bg)))
+                     (propertize vstr 'face `(:background ,bg :foreground ,vcol
+                                                          :weight ,(if (memq tone '(:ok :warn :err :accent))
+                                                                       'semibold 'normal)
+                                                          :box (:line-width (0 . 2) :color ,bg)))
+                     (propertize "\n" 'face `(:background ,bg :extend t))))))))))
+        ;; Footer separator + clickable action pills
+        (insert (propertize (concat (make-string (- card-w 2) ?─) "\n")
+                            'face `(:background ,bg :foreground ,sep :extend t)))
+        (insert (propertize " " 'face `(:background ,bg :box (:line-width (0 . 4) :color ,bg))))
+        (let ((all-acts (append actions
+                                (when (functionp buffer-fn)
+                                  (list (list "E" "Full"
+                                              (lambda ()
+                                                (let ((sw egfx-browser--info-card-source-window)
+                                                      (bfn buffer-fn))
+                                                  (egfx-browser--info-card-close)
+                                                  (when (window-live-p sw) (select-window sw))
+                                                  (funcall bfn))))))
+                                (list (list "q" "Close" #'egfx-browser--info-card-close)))))
+          (dolist (act all-acts)
+            (let* ((k (nth 0 act))
+                   (lbl (nth 1 act))
+                   (fn (nth 2 act))
+                   (amap (let ((m (make-sparse-keymap))
+                               (cb fn))
+                           (define-key m [down-mouse-1] #'ignore)
+                           (define-key m [mouse-1]
+                                       (lambda (_e)
+                                         (interactive "e")
+                                         (funcall cb)))
+                           m))
+                   (pill (concat
+                          (propertize k 'face `(:background ,bg :foreground ,acc :weight bold
+                                                            :box (:line-width (0 . 4) :color ,bg)))
+                          (propertize (concat " " lbl "  ")
+                                      'face `(:background ,bg :foreground ,fgd
+                                                          :box (:line-width (0 . 4) :color ,bg))))))
+              (add-text-properties
+               0 (length pill)
+               (list 'mouse-face `(:background ,sel-bg :foreground ,fg
+                                               :box (:line-width (0 . 4) :color ,sel-bg))
+                     'help-echo (format "%s (%s)" lbl k)
+                     'keymap amap)
+               pill)
+              (insert pill))))
+        (goto-char (point-min))))
+    (cons buf pal)))
+
+(cl-defun egfx-browser--popup-show-info-card
+    (&key title subtitle sections actions buffer-fn)
+  "Display a centered floating inspector card over the active browser window.
+TITLE and SUBTITLE form the card header; SECTIONS is a list of
+`(SECTION-HEADER . ITEMS)' where each item is a string or `(LABEL . VALUE)'
+or `(LABEL VALUE TONE)'; ACTIONS is a list of `(KEY LABEL FN)'; BUFFER-FN
+is a zero-arg function opening the full Emacs buffer when pressing `E'."
+  ;; Dismiss any open Browser Hub so overlays never stack.
+  (when (and (fboundp 'egfx-browser--popover-live-p)
+             (egfx-browser--popover-live-p)
+             (fboundp 'egfx-browser--popover-close))
+    (egfx-browser--popover-close))
+  (let* ((parent (selected-frame))
+         (sw (if (fboundp 'egfx-browser--target-browser-window)
+                 (egfx-browser--target-browser-window)
+               (selected-window)))
+         (card-w (min 68 (max 44 (- (frame-width parent) 6))))
+         (rendered (egfx-browser--info-card-render
+                    title subtitle sections actions buffer-fn card-w))
+         (buf (car rendered))
+         (pal (cdr rendered))
+         (bg (plist-get pal :toolbar-bg))
+         (fg (plist-get pal :fg))
+         (sep (plist-get pal :sep)))
+    (if (not (display-graphic-p))
+        (if (functionp buffer-fn) (funcall buffer-fn) (egfx-browser--display-panel-buffer buf))
+      (setq egfx-browser--info-card-source-window sw)
+      (if (and (framep egfx-browser--info-card-frame)
+               (frame-live-p egfx-browser--info-card-frame))
+          (progn
+            (unless (eq (frame-parent egfx-browser--info-card-frame) parent)
+              (set-frame-parameter egfx-browser--info-card-frame 'parent-frame parent))
+            (egfx-browser--popup-apply-theme egfx-browser--info-card-frame bg sep))
+        (setq egfx-browser--info-card-frame
+              (egfx-browser--popup-make-frame
+               parent
+               :width card-w
+               :height 16
+               :bg bg
+               :fg fg
+               :border-color sep
+               :fringe 10
+               :minibuffer nil)))
+      (let* ((f egfx-browser--info-card-frame)
+             (win (frame-root-window f))
+             (cw (frame-char-width f))
+             (ch (frame-char-height f)))
+        (set-window-dedicated-p win nil)
+        (set-window-buffer win buf)
+        (set-window-dedicated-p win t)
+        (let* ((px-w (+ (* card-w cw) 20))
+               (sz (egfx-browser--popup-measure-size f :ignore-eol t))
+               (lines (with-current-buffer buf (count-lines (point-min) (point-max))))
+               (fallback-h (+ (* (+ lines 2) (+ ch 4)) 16))
+               (content-h (if (and (consp sz) (> (cdr sz) 0))
+                              (+ (cdr sz) (max 10 (/ ch 2)))
+                            fallback-h))
+               (px-h (min (* 28 ch) content-h)))
+          (egfx-browser--popup-apply-geometry
+           f px-w px-h
+           :anchor-window sw
+           :margin 12
+           :force t
+           :reveal t
+           :use-pixel-size t))
+        (select-frame parent)
+        (when (window-live-p sw) (select-window sw))
+        ;; Single-key navigation, scrolling, and quick actions
+        (let ((kmap (make-sparse-keymap))
+              (scroll-fn
+               (lambda (delta)
+                 (lambda ()
+                   (interactive)
+                   (when (egfx-browser--info-card-live-p)
+                     (let ((w (frame-root-window egfx-browser--info-card-frame)))
+                       (when (window-live-p w)
+                         (with-selected-window w
+                           (ignore-errors (scroll-up delta))))))))))
+          (define-key kmap (kbd "j") (funcall scroll-fn 2))
+          (define-key kmap (kbd "n") (funcall scroll-fn 2))
+          (define-key kmap (kbd "<down>") (funcall scroll-fn 2))
+          (define-key kmap (kbd "SPC") (funcall scroll-fn 8))
+          (define-key kmap (kbd "k") (funcall scroll-fn -2))
+          (define-key kmap (kbd "p") (funcall scroll-fn -2))
+          (define-key kmap (kbd "<up>") (funcall scroll-fn -2))
+          (define-key kmap (kbd "DEL") (funcall scroll-fn -8))
+          (dolist (act actions)
+            (let ((k (nth 0 act))
+                  (fn (nth 2 act)))
+              (define-key kmap (kbd k)
+                          (lambda ()
+                            (interactive)
+                            (funcall fn)))))
+          (when (functionp buffer-fn)
+            (let ((bfn buffer-fn))
+              (define-key kmap (kbd "E")
+                          (lambda ()
+                            (interactive)
+                            (let ((sw0 egfx-browser--info-card-source-window))
+                              (egfx-browser--info-card-close)
+                              (when (window-live-p sw0) (select-window sw0))
+                              (funcall bfn))))))
+          (dolist (qkey '("q" "<escape>" "C-g" "I"))
+            (define-key kmap (kbd qkey)
+                        (lambda ()
+                          (interactive)
+                          (egfx-browser--info-card-close))))
+          (when (functionp egfx-browser--info-card-exit-fn)
+            (let ((old egfx-browser--info-card-exit-fn))
+              (setq egfx-browser--info-card-exit-fn nil)
+              (funcall old)))
+          (setq egfx-browser--info-card-exit-fn
+                (set-transient-map
+                 kmap
+                 (lambda ()
+                   (and (egfx-browser--info-card-live-p)
+                        (or (eq (lookup-key kmap (this-command-keys-vector)) this-command)
+                            (let ((ev last-input-event))
+                              (and (listp ev)
+                                   (let* ((pos (event-start ev))
+                                          (w (and (consp pos) (posn-window pos))))
+                                     (and (window-live-p w)
+                                          (eq (window-frame w) egfx-browser--info-card-frame))))))))
+                 #'egfx-browser--info-card-close)))
+        f))))
 
 (provide 'egfx-browser-popup)
 ;;; egfx-browser-popup.el ends here

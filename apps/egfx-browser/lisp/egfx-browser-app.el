@@ -2224,7 +2224,7 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
             (insert (mapconcat #'identity lines "\n") "\n"))
           (special-mode)
           (goto-char (point-min))
-          (display-buffer (current-buffer)))))
+          (egfx-browser--display-workspace-buffer (current-buffer) 'report))))
     info))
 
 ;; ---------------------------------------------------------------------------
@@ -3042,12 +3042,9 @@ cross-platform floating Emacs PiP mini-frame (or docks it if already open)."
 ;; Page Info, Permissions, Clipboard, External Handoff, State & Close
 ;; ---------------------------------------------------------------------------
 
-(defun egfx-browser-page-info ()
-  "Display security, navigation, audio, and capability info for the current page."
-  (interactive)
-  (egfx-browser--ensure-buffer)
-  (let* ((st (egfx-browser-state))
-         (err (plist-get st :last-error))
+(defun egfx-browser--page-info-open-buffer (st)
+  "Populate and display the full `*egfx-browser-info*' buffer from ST."
+  (let* ((err (plist-get st :last-error))
          (caps (plist-get st :capabilities))
          (lines
           (delq nil
@@ -3094,29 +3091,148 @@ cross-platform floating Emacs PiP mini-frame (or docks it if already open)."
         (insert (mapconcat #'identity lines "\n") "\n"))
       (special-mode)
       (goto-char (point-min))
-      (display-buffer (current-buffer)))
+      (egfx-browser--display-panel-buffer (current-buffer)))))
+
+(defun egfx-browser-page-info (&optional full-buffer)
+  "Display security, navigation, audio, and capability info for the current page.
+When called interactively on a GUI frame with `egfx-browser-panel-style' set
+to `popup' and without prefix argument FULL-BUFFER, opens a centered floating
+inspector card with quick toggles (`w' copy URL, `d' dark, `a' adblock, `b'
+bookmark, `E' full buffer).  Always returns the page state plist."
+  (interactive "P")
+  (egfx-browser--ensure-buffer)
+  (let* ((buf (current-buffer))
+         (st (egfx-browser-state buf))
+         (sec (plist-get st :security))
+         (sec-tone (pcase sec ('secure :ok) ('insecure :err) (_ :dim)))
+         (ad-val (cond
+                  ((not (plist-get st :adblock-enabled)) '("disabled" :dim))
+                  ((plist-get st :adblock-site-allowed) '("paused on this site" :warn))
+                  (t '("active" :ok))))
+         (err (plist-get st :last-error))
+         (use-popup (and (not full-buffer)
+                         (called-interactively-p 'any)
+                         (display-graphic-p)
+                         (eq egfx-browser-panel-style 'popup))))
+    (if use-popup
+        (egfx-browser--popup-show-info-card
+         :title "Page Info"
+         :subtitle (format "%s · %s" (upcase (symbol-name (or sec 'local))) (plist-get st :profile))
+         :sections
+         (delq nil
+               (list
+                (cons "Page"
+                      (list (cons "Title" (or (plist-get st :title) ""))
+                            (cons "URL" (or (plist-get st :url) ""))
+                            (list "Security" (symbol-name (or sec 'unknown)) sec-tone)
+                            (list "Privacy"
+                                  (if (plist-get st :private) "private / ephemeral" "standard")
+                                  (if (plist-get st :private) :accent :dim))))
+                (cons "Controls & Engine"
+                      (list (cons "Content block" ad-val)
+                            (list "Dark mode"
+                                  (format "%s (global: %s)" (plist-get st :dark-mode) egfx-browser-dark-mode)
+                                  (if (eq (plist-get st :dark-mode) 'dark) :accent :dim))
+                            (cons "Zoom" (format "%d%%" (round (* 100.0 (plist-get st :zoom)))))
+                            (cons "Audio" (format "%s (muted: %s)"
+                                                  (if (plist-get st :playing-audio) "playing" "idle")
+                                                  (if (plist-get st :muted) "yes" "no")))
+                            (cons "Status" (format "bookmarked: %s · pinned: %s · reader: %s"
+                                                   (if (plist-get st :bookmarked) "yes" "no")
+                                                   (if (plist-get st :pinned) "yes" "no")
+                                                   (if (plist-get st :reader-mode) "on" "off")))
+                            (cons "Engine" (format "%s (%s) · %d console logs"
+                                                   (plist-get st :engine)
+                                                   (or (plist-get st :backend) "unmounted")
+                                                   (or (plist-get st :console-count) 0)))
+                            (cons "Network" (format "UA: %s · Proxy: %s"
+                                                    (or (plist-get st :user-agent) "default")
+                                                    (or (plist-get st :proxy) "system")))))
+                (when err
+                  (cons "Last Error"
+                        (list (list "Code" (format "%s" (plist-get err :code)) :err)
+                              (list "Message" (or (plist-get err :message) "") :err))))))
+         :actions
+         (list (list "w" "Copy URL"
+                     (lambda ()
+                       (when (buffer-live-p buf)
+                         (with-current-buffer buf (egfx-browser-copy-url)))
+                       (egfx-browser--info-card-close)))
+               (list "d" "Dark"
+                     (lambda ()
+                       (egfx-browser--info-card-close)
+                       (when (buffer-live-p buf)
+                         (with-current-buffer buf
+                           (egfx-browser-dark-mode-toggle)
+                           (call-interactively #'egfx-browser-page-info)))))
+               (list "a" "Adblock"
+                     (lambda ()
+                       (egfx-browser--info-card-close)
+                       (when (buffer-live-p buf)
+                         (with-current-buffer buf
+                           (egfx-browser-adblock-toggle-site)
+                           (call-interactively #'egfx-browser-page-info)))))
+               (list "b" "Bookmark"
+                     (lambda ()
+                       (egfx-browser--info-card-close)
+                       (when (buffer-live-p buf)
+                         (with-current-buffer buf
+                           (egfx-browser-bookmark-toggle)
+                           (call-interactively #'egfx-browser-page-info))))))
+         :buffer-fn (lambda () (egfx-browser--page-info-open-buffer st)))
+      (egfx-browser--page-info-open-buffer st))
     st))
 
-(defun egfx-browser-permissions ()
-  "Display remembered per-origin site permissions and return an alist copy."
-  (interactive)
+(defun egfx-browser--permissions-open-buffer (entries)
+  "Populate and display `*egfx-browser-permissions*' for ENTRIES."
+  (with-current-buffer (get-buffer-create "*egfx-browser-permissions*")
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert "egfx-browser Remembered Site Permissions\n")
+      (insert "========================================\n")
+      (insert (format "Default policy: %s\n\n" egfx-browser-permission-policy))
+      (if (null entries)
+          (insert "(No remembered site permissions)\n")
+        (dolist (e entries)
+          (insert (format "%-38s %-18s %s\n"
+                          (caar e) (cdar e) (cdr e)))))
+      (insert "\nRun `M-x egfx-browser-reset-permissions' to clear.\n"))
+    (special-mode)
+    (goto-char (point-min))
+    (egfx-browser--display-panel-buffer (current-buffer))))
+
+(defun egfx-browser-permissions (&optional full-buffer)
+  "Display remembered per-origin site permissions and return an alist copy.
+When called interactively on a GUI frame with `egfx-browser-panel-style' set
+to `popup' and without prefix argument FULL-BUFFER, opens a centered floating
+inspector card (press `R' to reset or `E' for `*egfx-browser-permissions*')."
+  (interactive "P")
   (let ((entries (egfx-browser--store-permissions-all)))
     (when (called-interactively-p 'any)
-      (with-current-buffer (get-buffer-create "*egfx-browser-permissions*")
-        (let ((inhibit-read-only t))
-          (erase-buffer)
-          (insert "egfx-browser Remembered Site Permissions\n")
-          (insert "========================================\n")
-          (insert (format "Default policy: %s\n\n" egfx-browser-permission-policy))
-          (if (null entries)
-              (insert "(No remembered site permissions)\n")
-            (dolist (e entries)
-              (insert (format "%-38s %-18s %s\n"
-                              (caar e) (cdar e) (cdr e)))))
-          (insert "\nRun `M-x egfx-browser-reset-permissions' to clear.\n"))
-        (special-mode)
-        (goto-char (point-min))
-        (display-buffer (current-buffer))))
+      (if (and (not full-buffer)
+               (display-graphic-p)
+               (eq egfx-browser-panel-style 'popup))
+          (egfx-browser--popup-show-info-card
+           :title "Site Permissions"
+           :subtitle (format "policy: %s · %d saved" egfx-browser-permission-policy (length entries))
+           :sections
+           (list (cons "Remembered Origins"
+                       (if (null entries)
+                           (list "(No remembered site permissions)")
+                         (mapcar (lambda (e)
+                                   (let* ((dec (cdr e))
+                                          (tone (if (eq dec 'allow) :ok :err)))
+                                     (list (format "%s" (cdar e))
+                                           (format "%s  [%s]" (caar e) dec)
+                                           tone)))
+                                 entries))))
+           :actions
+           (list (list "R" "Reset"
+                       (lambda ()
+                         (egfx-browser--info-card-close)
+                         (call-interactively #'egfx-browser-reset-permissions))))
+           :buffer-fn (lambda () (egfx-browser--permissions-open-buffer entries)))
+        (egfx-browser--permissions-open-buffer entries)))
     entries))
 
 (defun egfx-browser-reset-permissions (&optional origin)

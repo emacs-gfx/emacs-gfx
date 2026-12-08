@@ -23,6 +23,7 @@
 (require 'url-parse)
 (require 'egfx-browser-backend)
 (require 'egfx-browser-store)
+(require 'egfx-browser-popup)
 (require 'egfx-browser-downloads)
 
 (defvar egfx-browser-profile-directory)
@@ -763,11 +764,38 @@ downloads permissions zoom)'.  SINCE is `nil'/`all' (everything), `hour',
                  hist-n dl-n perm-n zoom-n (if native-cleared "ok" "skipped")))
       summary)))
 
-(defun egfx-browser-site-cookies ()
-  "Inspect accessible cookies and Web Storage counts for the current page."
-  (interactive)
+(defun egfx-browser--site-cookies-open-buffer (url ls ss pairs)
+  "Populate and display `*egfx-browser-cookies*' for URL, LS, SS, and PAIRS."
+  (with-current-buffer (get-buffer-create "*egfx-browser-cookies*")
+    (let ((inhibit-read-only t))
+      (erase-buffer)
+      (insert "egfx-browser Site Cookies & Storage\n")
+      (insert "===================================\n")
+      (insert (format "URL:            %s\n" url))
+      (insert (format "localStorage:   %s key(s)\n" (if (and (integerp ls) (>= ls 0)) ls "unavailable")))
+      (insert (format "sessionStorage: %s key(s)\n\n" (if (and (integerp ss) (>= ss 0)) ss "unavailable")))
+      (if (null pairs)
+          (insert "(No document.cookie entries visible to JavaScript; HttpOnly cookies are hidden)\n")
+        (insert (format "Visible cookies (%d):\n" (length pairs)))
+        (dolist (p pairs)
+          (insert "  " p "\n")))
+      (insert "\nRun `M-x egfx-browser-clear-data' (`A X') to clear cookies and site storage.\n"))
+    (special-mode)
+    (goto-char (point-min))
+    (egfx-browser--display-panel-buffer (current-buffer))))
+
+(defun egfx-browser-site-cookies (&optional full-buffer)
+  "Inspect accessible cookies and Web Storage counts for the current page.
+When called interactively on a GUI frame with `egfx-browser-panel-style' set
+to `popup' and without prefix argument FULL-BUFFER, opens a centered floating
+inspector card (press `X' to clear data or `E' for `*egfx-browser-cookies*')."
+  (interactive "P")
   (egfx-browser--ensure-buffer)
-  (let ((url (or egfx-browser--url "")))
+  (let ((url (or egfx-browser--url ""))
+        (use-popup (and (not full-buffer)
+                        (called-interactively-p 'any)
+                        (display-graphic-p)
+                        (eq egfx-browser-panel-style 'popup))))
     (egfx-browser-eval-js
      "(function(){var c=document.cookie||'';var ls=-1,ss=-1;try{ls=localStorage.length;}catch(e){}try{ss=sessionStorage.length;}catch(e){}return JSON.stringify({cookie:c,localStorage:ls,sessionStorage:ss});})()"
      (lambda (ok val)
@@ -777,23 +805,30 @@ downloads permissions zoom)'.  SINCE is `nil'/`all' (everything), `hour',
               (ls (alist-get 'localStorage parsed))
               (ss (alist-get 'sessionStorage parsed))
               (pairs (if (string-empty-p raw-c) nil (split-string raw-c ";[ \t]*" t))))
-         (with-current-buffer (get-buffer-create "*egfx-browser-cookies*")
-           (let ((inhibit-read-only t))
-             (erase-buffer)
-             (insert "egfx-browser Site Cookies & Storage\n")
-             (insert "===================================\n")
-             (insert (format "URL:            %s\n" url))
-             (insert (format "localStorage:   %s key(s)\n" (if (and (integerp ls) (>= ls 0)) ls "unavailable")))
-             (insert (format "sessionStorage: %s key(s)\n\n" (if (and (integerp ss) (>= ss 0)) ss "unavailable")))
-             (if (null pairs)
-                 (insert "(No document.cookie entries visible to JavaScript; HttpOnly cookies are hidden)\n")
-               (insert (format "Visible cookies (%d):\n" (length pairs)))
-               (dolist (p pairs)
-                 (insert "  " p "\n")))
-             (insert "\nRun `M-x egfx-browser-clear-data' (`A X') to clear cookies and site storage.\n"))
-           (special-mode)
-           (goto-char (point-min))
-           (display-buffer (current-buffer))))))))
+         (if use-popup
+             (egfx-browser--popup-show-info-card
+              :title "Site Cookies & Storage"
+              :subtitle (format "%d visible cookie%s" (length pairs) (if (= (length pairs) 1) "" "s"))
+              :sections
+              (list (cons "Storage"
+                          (list (cons "URL" url)
+                                (list "localStorage"
+                                      (if (and (integerp ls) (>= ls 0)) (format "%d key(s)" ls) "unavailable")
+                                      (if (and (integerp ls) (> ls 0)) :accent :dim))
+                                (list "sessionStorage"
+                                      (if (and (integerp ss) (>= ss 0)) (format "%d key(s)" ss) "unavailable")
+                                      (if (and (integerp ss) (> ss 0)) :accent :dim))))
+                    (cons (format "Visible Cookies (%d)" (length pairs))
+                          (if (null pairs)
+                              (list "(No document.cookie visible to JS; HttpOnly cookies are hidden)")
+                            pairs)))
+              :actions
+              (list (list "X" "Clear Data"
+                          (lambda ()
+                            (egfx-browser--info-card-close)
+                            (call-interactively #'egfx-browser-clear-data))))
+              :buffer-fn (lambda () (egfx-browser--site-cookies-open-buffer url ls ss pairs)))
+           (egfx-browser--site-cookies-open-buffer url ls ss pairs)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; User-Agent & Proxy Switching

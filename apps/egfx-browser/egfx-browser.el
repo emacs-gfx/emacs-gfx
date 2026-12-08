@@ -165,7 +165,10 @@
 ;; When non-nil, fall back to `egfx-browser-pip-frame' when native `<video>' PiP fails.
 ;;
 ;; Variable: egfx-browser-panel-style
-;; Presentation style for browser Hub panels (`popup', `split', or `same-window').
+;; Presentation style for browser Hub and inspector panels (`popup', `split', or `same-window').
+;;
+;; Variable: egfx-browser-workspace-dock
+;; Default docking position for side-by-side workspace buffers (`auto', `bottom', `right', or `default').
 ;;
 ;; Variable: egfx-browser-popover-auto-search
 ;; When non-nil, opening the floating Browser Hub starts live fuzzy search.
@@ -748,7 +751,7 @@
 ;; Clear browsing data TYPES from the active profile since SINCE.
 ;;;###autoload (autoload 'egfx-browser-clear-data "egfx-browser" nil t)
 ;;
-;; Function: egfx-browser-site-cookies ()
+;; Function: egfx-browser-site-cookies (&optional full-buffer)
 ;; Inspect accessible cookies and Web Storage counts for the current page.
 ;;;###autoload (autoload 'egfx-browser-site-cookies "egfx-browser" nil t)
 ;;
@@ -806,7 +809,7 @@
 ;; Follow the previous-page pagination link (`rel="prev"' or matching label).
 ;;;###autoload (autoload 'egfx-browser-prev-page "egfx-browser" nil t)
 ;;
-;; Function: egfx-browser-userscripts ()
+;; Function: egfx-browser-userscripts (&optional full-buffer)
 ;; Display configured and disk-discovered UserScripts and UserStyles.
 ;;;###autoload (autoload 'egfx-browser-userscripts "egfx-browser" nil t)
 ;;
@@ -938,11 +941,11 @@
 ;;
 ;; --- Info, Permissions, Clipboard, State & Lifecycle ---
 ;;
-;; Function: egfx-browser-page-info ()
+;; Function: egfx-browser-page-info (&optional full-buffer)
 ;; Display security, navigation, audio, and capability info for the current page.
 ;;;###autoload (autoload 'egfx-browser-page-info "egfx-browser" nil t)
 ;;
-;; Function: egfx-browser-permissions ()
+;; Function: egfx-browser-permissions (&optional full-buffer)
 ;; Display remembered per-origin site permissions and return an alist copy.
 ;;;###autoload (autoload 'egfx-browser-permissions "egfx-browser" nil t)
 ;;

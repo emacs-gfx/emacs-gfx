@@ -1017,6 +1017,10 @@ filtering update only buffer text in place with zero frame resizing or flicker."
   "Internal driver for `egfx-browser-hub' on SECTION.
 When INTERACTIVE-P is non-nil and `egfx-browser-popover-auto-search' is
 enabled, enters live minibuffer fuzzy search immediately."
+  (when (and (fboundp 'egfx-browser--info-card-live-p)
+             (egfx-browser--info-card-live-p)
+             (fboundp 'egfx-browser--info-card-close))
+    (egfx-browser--info-card-close))
   (let ((sec (if (memq section egfx-browser--hub-sections) section 'tabs)))
     (cond
      ((egfx-browser--popover-live-p)

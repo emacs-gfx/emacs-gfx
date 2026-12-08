@@ -20,6 +20,7 @@
 (require 'json)
 (require 'subr-x)
 (require 'egfx-browser-backend)
+(require 'egfx-browser-popup)
 
 (defvar egfx-browser-download-directory)
 (defvar egfx-browser--canvas)
@@ -330,7 +331,8 @@ When CALLBACK is non-nil, calls `(funcall CALLBACK OK PATH ERROR)' on finish."
           (egfx-browser-console-mode))
         (setq egfx-browser-console--target target)
         (egfx-browser--console-render cbuf))
-      (display-buffer cbuf)
+      (egfx-browser--display-workspace-buffer
+       cbuf 'console (called-interactively-p 'any))
       cbuf)))
 
 (defun egfx-browser-console-logs (&optional buffer)
@@ -446,7 +448,7 @@ and opens the built-in `*Browser Console*' REPL buffer."
        ((fboundp 'html-mode) (html-mode))
        ((fboundp 'sgml-mode) (sgml-mode)))
       (setq-local buffer-read-only t)
-      (display-buffer sbuf))
+      (egfx-browser--display-workspace-buffer sbuf 'source nil))
     sbuf))
 
 (defvar-local egfx-browser--source-callbacks nil

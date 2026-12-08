@@ -2136,5 +2136,95 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
         (kill-buffer b1)
         (kill-buffer b2)))))
 
+(ert-deftest egfx-browser-test-inspector-cards-and-workspace-dock ()
+  (should (eq (default-value 'egfx-browser-workspace-dock) 'auto))
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      (let ((buf (egfx-browser-open "https://github.com/emacs-gfx/egfx-browser")))
+        (funcall emit buf '(:type title-changed :title "emacs-gfx/egfx-browser"))
+        (egfx-browser--store-permission-set "https://github.com" "notifications" 'allow)
+        (egfx-browser-userscript-add "Demo Script" '("https://github.com/*") "console.log(1);")
+        ;; 1. Inspector card renderer formats Page Info, Permissions, Cookies, and UserScripts cleanly
+        (let ((shown nil))
+          (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                    ((symbol-function 'egfx-browser--popup-show-info-card)
+                     (lambda (&rest plist)
+                       (push (plist-get plist :title) shown)
+                       (let ((r (egfx-browser--info-card-render
+                                 (plist-get plist :title)
+                                 (plist-get plist :subtitle)
+                                 (plist-get plist :sections)
+                                 (plist-get plist :actions)
+                                 (plist-get plist :buffer-fn)
+                                 64)))
+                         (car r)))))
+            (let ((egfx-browser-panel-style 'popup))
+              (with-current-buffer buf
+                ;; Page Info interactive GUI -> floating card
+                (let ((st (call-interactively #'egfx-browser-page-info)))
+                  (should (equal (plist-get st :url) "https://github.com/emacs-gfx/egfx-browser")))
+                (with-current-buffer egfx-browser--info-card-buffer-name
+                  (let ((txt (buffer-string)))
+                    (should (string-match-p "Page Info" txt))
+                    (should (string-match-p "Copy URL" txt))
+                    (should (string-match-p "Full" txt))))
+                ;; Permissions interactive GUI -> floating card
+                (should (= (length (call-interactively #'egfx-browser-permissions)) 1))
+                (with-current-buffer egfx-browser--info-card-buffer-name
+                  (should (string-match-p "notifications" (buffer-string))))
+                ;; UserScripts interactive GUI -> floating card
+                (let ((res (call-interactively #'egfx-browser-userscripts)))
+                  (should (= (length (plist-get res :scripts)) 1)))
+                (with-current-buffer egfx-browser--info-card-buffer-name
+                  (should (string-match-p "Demo Script" (buffer-string))))
+                ;; Site Cookies async callback -> floating card
+                (setq calls nil)
+                (call-interactively #'egfx-browser-site-cookies)
+                (let* ((ev-call (cl-find-if (lambda (c) (eq (nth 1 c) 'eval-js)) calls))
+                       (eid (and ev-call (car (nth 2 ev-call)))))
+                  (should (integerp eid))
+                  (funcall emit buf (list :type 'js-result :id eid :ok t
+                                          :value "{\"cookie\":\"theme=dark; sid=1\",\"localStorage\":3,\"sessionStorage\":1}")))
+                (with-current-buffer egfx-browser--info-card-buffer-name
+                  (let ((txt (buffer-string)))
+                    (should (string-match-p "Site Cookies" txt))
+                    (should (string-match-p "theme=dark" txt))
+                    (should (string-match-p "3 key(s)" txt))))
+                ;; Prefix arg `C-u' bypasses floating card and opens full `*egfx-browser-info*' buffer
+                (let ((current-prefix-arg '(4)))
+                  (call-interactively #'egfx-browser-page-info)
+                  (should (buffer-live-p (get-buffer "*egfx-browser-info*"))))))
+            (should (equal (nreverse shown)
+                           '("Page Info" "Site Permissions"
+                             "UserScripts & UserStyles" "Site Cookies & Storage")))))
+        ;; 2. `egfx-browser--display-workspace-buffer' honors `'auto' (console->bottom, edit/source->right)
+        ;;    and explicit `'bottom' / `'right' / `'default' policies
+        (let ((dock-sides nil))
+          (cl-letf (((symbol-function 'display-buffer-in-side-window)
+                     (lambda (b alist)
+                       (push (cons (buffer-name b) (cdr (assq 'side alist))) dock-sides)
+                       (selected-window))))
+            (let ((egfx-browser-workspace-dock 'auto)
+                  (b-con (get-buffer-create "*Test Dock Console*"))
+                  (b-ed  (get-buffer-create "*Test Dock Edit*"))
+                  (b-src (get-buffer-create "*Test Dock Source*")))
+              (unwind-protect
+                  (progn
+                    (egfx-browser--display-workspace-buffer b-con 'console nil)
+                    (egfx-browser--display-workspace-buffer b-ed 'edit nil)
+                    (egfx-browser--display-workspace-buffer b-src 'source nil)
+                    (should (equal (nreverse dock-sides)
+                                   '(("*Test Dock Console*" . bottom)
+                                     ("*Test Dock Edit*" . right)
+                                     ("*Test Dock Source*" . right))))
+                    (setq dock-sides nil)
+                    (let ((egfx-browser-workspace-dock 'bottom))
+                      (egfx-browser--display-workspace-buffer b-ed 'edit nil)
+                      (should (equal dock-sides '(("*Test Dock Edit*" . bottom))))))
+                (kill-buffer b-con)
+                (kill-buffer b-ed)
+                (kill-buffer b-src)))))
+        (kill-buffer buf)))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

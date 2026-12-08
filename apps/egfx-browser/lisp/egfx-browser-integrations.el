@@ -23,6 +23,7 @@
 
 (require 'bookmark)
 (require 'browse-url)
+(require 'egfx-browser-popup)
 (require 'cl-lib)
 (require 'json)
 (require 'subr-x)
@@ -660,7 +661,7 @@ return JSON.stringify({ok:true,len:val.length});
             egfx-browser-edit--field-id fid
             egfx-browser-edit--field-label label)
       (egfx-browser-edit-mode 1))
-    (pop-to-buffer ebuf)
+    (egfx-browser--display-workspace-buffer ebuf 'edit t)
     (message "Editing web field \"%s\" (C-c C-c commit, C-c C-s sync, C-c C-k cancel)"
              label)
     ebuf))
