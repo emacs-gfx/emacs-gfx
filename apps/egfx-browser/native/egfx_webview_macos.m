@@ -2892,9 +2892,12 @@ egfx_wv_set_zoom (egfx_wv_t *wv, double zoom)
    Scrolling from JavaScript (`scrollBy') leaves composited overflow
    scrollers, such as a horizontally overflowing <pre>, with stale tiles:
    their text vanishes at some scroll positions.  DX and DY are CSS pixels,
-   or with PAGE non-nil fractions of the viewport size.  */
+   or with PAGE non-nil fractions of the viewport size.  The event lands at
+   viewport point X, Y in CSS pixels, so it scrolls the container there, or
+   at the view's centre when either is negative.  */
 bool
-egfx_wv_scroll_wheel (egfx_wv_t *wv, double dx, double dy, bool page)
+egfx_wv_scroll_wheel (egfx_wv_t *wv, double dx, double dy, bool page,
+                      double x, double y)
 {
 	if (!wv || wv->destroyed || !wv->webview)
 		return false;
@@ -2913,12 +2916,19 @@ egfx_wv_scroll_wheel (egfx_wv_t *wv, double dx, double dy, bool page)
 		if (!cg)
 			return false;
 		/* The event has no window, so AppKit reports its screen location
-		   as `locationInWindow'.  Put it at the view's centre in window
+		   as `locationInWindow'.  Put it at the target point in window
 		   coordinates, which is where WebKit then hit-tests.  CG locations
 		   are measured from the top of the primary screen.  */
 		NSRect r = [view convertRect:view.bounds toView:nil];
+		NSPoint at = NSMakePoint(NSMidX(r), NSMidY(r));
+		if (x >= 0 && y >= 0) {
+			CGFloat vx = fmin(x * zoom, size.width - 1);
+			CGFloat vy = fmin(y * zoom, size.height - 1);
+			at = [view convertPoint:NSMakePoint(vx, view.isFlipped ? vy : size.height - vy)
+			                 toView:nil];
+		}
 		CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
-		CGEventSetLocation(cg, CGPointMake(NSMidX(r), top - NSMidY(r)));
+		CGEventSetLocation(cg, CGPointMake(at.x, top - at.y));
 		NSEvent *ev = [NSEvent eventWithCGEvent:cg];
 		CFRelease(cg);
 		if (!ev)

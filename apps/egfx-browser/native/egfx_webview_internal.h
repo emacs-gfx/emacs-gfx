@@ -111,7 +111,8 @@ bool        egfx_wv_reload_bypass_cache (egfx_wv_t *wv);
 bool        egfx_wv_stop (egfx_wv_t *wv);
 
 bool        egfx_wv_set_zoom (egfx_wv_t *wv, double zoom);
-bool        egfx_wv_scroll_wheel (egfx_wv_t *wv, double dx, double dy, bool page);
+bool        egfx_wv_scroll_wheel (egfx_wv_t *wv, double dx, double dy, bool page,
+                                  double x, double y);
 
 bool        egfx_wv_eval_js (egfx_wv_t *wv, int64_t req_id, const char *script);
 bool        egfx_wv_find (egfx_wv_t *wv, const char *query,

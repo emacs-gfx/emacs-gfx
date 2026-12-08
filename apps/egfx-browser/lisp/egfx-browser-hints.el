@@ -31,6 +31,7 @@
 (declare-function egfx-browser--enter-input-focus "egfx-browser-app" ())
 (declare-function egfx-browser-scroll-down "egfx-browser-app" (&optional pixels))
 (declare-function egfx-browser-scroll-up "egfx-browser-app" (&optional pixels))
+(declare-function egfx-browser--native-scroll "egfx-browser-app" (dx dy &optional page point))
 (declare-function egfx-browser-scroll-page-down "egfx-browser-app" ())
 (declare-function egfx-browser-scroll-page-up "egfx-browser-app" ())
 (declare-function egfx-browser-goto "egfx-browser-app" (url-or-query))
@@ -666,6 +667,28 @@ return JSON.stringify({found:true,tag:pick.tagName.toLowerCase(),name:pick.name|
                                              ""))))
                (egfx-browser--notify "No visible editable input on page")))))))))
 
+(defun egfx-browser--scroll-horizontally (dx)
+  "Scroll the page, or the container the page script picks, by DX CSS pixels.
+Ask the page which container to scroll, then aim a native wheel event at
+it; fall back to a JavaScript scroll where that is unavailable."
+  (let ((buf (current-buffer)))
+    (egfx-browser-eval-js
+     (format "(function(b){if(!b||!b.scrollPoint)return '';var p=b.scrollPoint(%d,0);return p?p[0]+','+p[1]:'center';})(window.__egfxBridge)"
+             dx)
+     (lambda (ok val)
+       (when (buffer-live-p buf)
+         (with-current-buffer buf
+           (unless (and ok
+                        (cond
+                         ((equal val "center") (egfx-browser--native-scroll dx 0))
+                         ((string-match "\\`\\([-0-9.e]+\\),\\([-0-9.e]+\\)\\'" val)
+                          (egfx-browser--native-scroll
+                           dx 0 nil (cons (string-to-number (match-string 1 val))
+                                          (string-to-number (match-string 2 val)))))))
+             (egfx-browser-eval-js
+              (format "window.__egfxBridge?window.__egfxBridge.scroll(%d,0):window.scrollBy(%d,0);"
+                      dx dx)))))))))
+
 (defun egfx-browser-scroll-left (&optional pixels)
   "Scroll the current web page or active container left by PIXELS.
 Defaults to `egfx-browser-scroll-step'."
@@ -673,9 +696,7 @@ Defaults to `egfx-browser-scroll-step'."
   (egfx-browser--ensure-buffer)
   (let ((dx (if (numberp pixels) (prefix-numeric-value pixels) egfx-browser-scroll-step)))
     (setq egfx-browser--scroll-x (max 0 (- (or egfx-browser--scroll-x 0) dx)))
-    (egfx-browser-eval-js
-     (format "window.__egfxBridge?window.__egfxBridge.scroll(%d,0):window.scrollBy(%d,0);"
-             (- dx) (- dx)))))
+    (egfx-browser--scroll-horizontally (- dx))))
 
 (defun egfx-browser-scroll-right (&optional pixels)
   "Scroll the current web page or active container right by PIXELS.
@@ -684,9 +705,7 @@ Defaults to `egfx-browser-scroll-step'."
   (egfx-browser--ensure-buffer)
   (let ((dx (if (numberp pixels) (prefix-numeric-value pixels) egfx-browser-scroll-step)))
     (setq egfx-browser--scroll-x (max 0 (+ (or egfx-browser--scroll-x 0) dx)))
-    (egfx-browser-eval-js
-     (format "window.__egfxBridge?window.__egfxBridge.scroll(%d,0):window.scrollBy(%d,0);"
-             dx dx))))
+    (egfx-browser--scroll-horizontally dx)))
 
 (defun egfx-browser--paginate (direction patterns)
   "Follow a pagination link for DIRECTION (`next' or `prev') matching PATTERNS."

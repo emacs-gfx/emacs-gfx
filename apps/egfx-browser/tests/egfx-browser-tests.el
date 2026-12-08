@@ -261,6 +261,35 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
               (should (equal (mapcar #'car (funcall methods))
                              '(eval-js eval-js))))))))))
 
+(ert-deftest egfx-browser-test-horizontal-scroll-aims-native-wheel ()
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls _emit
+      (with-current-buffer (egfx-browser-open "https://example.com/docs")
+        (let* ((step egfx-browser-scroll-step)
+               (reply nil)
+               (orig-eval (symbol-function 'egfx-browser-eval-js))
+               (methods (lambda ()
+                          (mapcar (lambda (c) (cons (nth 1 c) (nth 2 c)))
+                                  (reverse calls)))))
+          ;; Answer the page's scroll-target query with REPLY at once.
+          (cl-letf (((symbol-function 'egfx-browser-eval-js)
+                     (lambda (script &optional cb)
+                       (prog1 (funcall orig-eval script)
+                         (when cb (funcall cb t reply))))))
+            (setq reply "120.5,40" calls nil)
+            (egfx-browser-scroll-right)
+            (should (equal (cdr (funcall methods))
+                           `((scroll-wheel ,step 0 nil 120.5 40))))
+            (setq reply "center" calls nil)
+            (egfx-browser-scroll-left)
+            (should (equal (cdr (funcall methods))
+                           `((scroll-wheel ,(- step) 0))))
+            ;; A page script without `scrollPoint' falls back to JavaScript.
+            (setq reply "" calls nil)
+            (egfx-browser-scroll-right)
+            (should (equal (mapcar #'car (funcall methods))
+                           '(eval-js eval-js)))))))))
+
 (ert-deftest egfx-browser-test-background-lazy-downloads-info-and-permissions ()
   (let ((orig-buf (current-buffer)))
     (unwind-protect
