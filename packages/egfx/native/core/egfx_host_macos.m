@@ -25,6 +25,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 
 #include <math.h>
 #include <stdatomic.h>
@@ -262,12 +263,247 @@ egfx_macos_restore_emacs_focus (NSView *view)
 	(void) ev;
 	egfx_host_t *h = _host;
 	return h && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
-		&& (h->last_pointer_mode == EGFX_POINTER_CAPTURE
+		&& (h->native_container
+		    || h->last_pointer_mode == EGFX_POINTER_CAPTURE
 		    || h->last_pointer_mode == EGFX_POINTER_LOCK
 		    || h->last_keyboard_mode == EGFX_KEYBOARD_RAW);
 }
 
 @end
+
+/* -------------------------------------------------------------------------
+   GNU Emacs AppKit interoperability hooks (installed once per process)
+
+   1. EmacsApp -sendEvent: drops every NSEventTypeMouseMoved whenever no
+      EmacsWindow holds focus (nsterm.m).  Forward MouseMoved events targeting
+      non-Emacs windows (e.g. detached Web Inspector or Document PiP panels)
+      directly to NSApplication -sendEvent: so hover and resize cursors work.
+   2. EmacsView covers the full contentView behind EgfxClipView and registers a
+      window-wide cursor rect plus firstResponder mouseMoved: cursor resets.
+      Exclude visible interactive EgfxClipView regions (preserving occlusion
+      holes) from EmacsView -addCursorRect:cursor: and suppress pure
+      NSEventTypeMouseMoved (never drags) over them so embedded WebViews and
+      canvases keep browser-native cursors and resizer feedback.
+   ------------------------------------------------------------------------- */
+
+static Class s_egfx_emacs_win_cls = Nil;
+static Class s_egfx_emacs_view_cls = Nil;
+static void (*s_egfx_orig_app_send_event)(id, SEL, NSEvent *) = NULL;
+static void (*s_egfx_super_app_send_event)(id, SEL, NSEvent *) = NULL;
+static void (*s_egfx_orig_view_mouse_moved)(id, SEL, NSEvent *) = NULL;
+static void (*s_egfx_orig_view_add_cursor_rect)(id, SEL, NSRect, NSCursor *) = NULL;
+
+static BOOL
+egfx_macos_clip_is_active_overlay (EgfxClipView *clip)
+{
+	egfx_host_t *h = clip ? clip.host : NULL;
+	if (!h || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+		return NO;
+	if (!atomic_load_explicit(&h->visible, memory_order_acquire) || clip.isHidden)
+		return NO;
+	return h->native_container
+		|| h->last_pointer_mode == EGFX_POINTER_CAPTURE
+		|| h->last_pointer_mode == EGFX_POINTER_LOCK;
+}
+
+static BOOL
+egfx_macos_point_over_active_clip (NSView *emacs_view, NSPoint loc_in_win)
+{
+	NSView *cv = emacs_view ? emacs_view.superview : nil;
+	if (!cv)
+		return NO;
+	NSPoint pt_in_cv = [cv convertPoint:loc_in_win fromView:nil];
+	for (NSView *sv in cv.subviews) {
+		if (![sv isKindOfClass:[EgfxClipView class]])
+			continue;
+		EgfxClipView *clip = (EgfxClipView *) sv;
+		if (!egfx_macos_clip_is_active_overlay(clip))
+			continue;
+		NSPoint local = [clip convertPoint:pt_in_cv fromView:cv];
+		if (NSPointInRect(local, clip.bounds)
+		    && !egfx_macos_point_in_hole(clip.host, clip, local))
+			return YES;
+	}
+	return NO;
+}
+
+static int
+egfx_macos_subtract_rect (NSRect *rects, int count, int cap, NSRect cut)
+{
+	NSRect out[64];
+	if (cap > 64)
+		cap = 64;
+	int nout = 0;
+	for (int i = 0; i < count; i++) {
+		NSRect r = rects[i];
+		NSRect inter = NSIntersectionRect(r, cut);
+		if (inter.size.width < 0.5 || inter.size.height < 0.5) {
+			if (nout < cap)
+				out[nout++] = r;
+			continue;
+		}
+		CGFloat lw = inter.origin.x - r.origin.x;
+		if (lw >= 0.5 && nout < cap)
+			out[nout++] = NSMakeRect(r.origin.x, r.origin.y, lw, r.size.height);
+		CGFloat rx = NSMaxX(inter);
+		CGFloat rw = NSMaxX(r) - rx;
+		if (rw >= 0.5 && nout < cap)
+			out[nout++] = NSMakeRect(rx, r.origin.y, rw, r.size.height);
+		CGFloat bh = inter.origin.y - r.origin.y;
+		if (bh >= 0.5 && nout < cap)
+			out[nout++] = NSMakeRect(inter.origin.x, r.origin.y, inter.size.width, bh);
+		CGFloat ty = NSMaxY(inter);
+		CGFloat th = NSMaxY(r) - ty;
+		if (th >= 0.5 && nout < cap)
+			out[nout++] = NSMakeRect(inter.origin.x, ty, inter.size.width, th);
+	}
+	memcpy(rects, out, (size_t) nout * sizeof(NSRect));
+	return nout;
+}
+
+static void
+egfx_emacs_app_send_event (id self, SEL _cmd, NSEvent *ev)
+{
+	if (ev && ev.type == NSEventTypeMouseMoved && s_egfx_super_app_send_event) {
+		NSWindow *win = ev.window;
+		if (win && (!s_egfx_emacs_win_cls || ![win isKindOfClass:s_egfx_emacs_win_cls])) {
+			s_egfx_super_app_send_event(self, _cmd, ev);
+			return;
+		}
+	}
+	if (s_egfx_orig_app_send_event)
+		s_egfx_orig_app_send_event(self, _cmd, ev);
+}
+
+static void
+egfx_emacs_view_mouse_moved (id self, SEL _cmd, NSEvent *ev)
+{
+	/* Only suppress hover moves; keep LeftMouseDragged / RightMouseDragged /
+	   OtherMouseDragged intact so Emacs window divider drags still work. */
+	if (ev && ev.type == NSEventTypeMouseMoved
+	    && [self isKindOfClass:[NSView class]]
+	    && egfx_macos_point_over_active_clip((NSView *) self, ev.locationInWindow))
+		return;
+	if (s_egfx_orig_view_mouse_moved)
+		s_egfx_orig_view_mouse_moved(self, _cmd, ev);
+}
+
+static void
+egfx_emacs_view_add_cursor_rect (id self, SEL _cmd, NSRect rect, NSCursor *cursor)
+{
+	if (!s_egfx_orig_view_add_cursor_rect)
+		return;
+	NSView *view = [self isKindOfClass:[NSView class]] ? (NSView *) self : nil;
+	NSView *cv = view ? view.superview : nil;
+	if (!view || !cv || rect.size.width < 0.5 || rect.size.height < 0.5) {
+		s_egfx_orig_view_add_cursor_rect(self, _cmd, rect, cursor);
+		return;
+	}
+	BOOL has_active = NO;
+	for (NSView *sv in cv.subviews) {
+		if ([sv isKindOfClass:[EgfxClipView class]]
+		    && egfx_macos_clip_is_active_overlay((EgfxClipView *) sv)) {
+			has_active = YES;
+			break;
+		}
+	}
+	if (!has_active) {
+		s_egfx_orig_view_add_cursor_rect(self, _cmd, rect, cursor);
+		return;
+	}
+
+	NSRect pieces[64];
+	int count = 1;
+	pieces[0] = rect;
+	for (NSView *sv in cv.subviews) {
+		if (![sv isKindOfClass:[EgfxClipView class]])
+			continue;
+		EgfxClipView *clip = (EgfxClipView *) sv;
+		if (!egfx_macos_clip_is_active_overlay(clip))
+			continue;
+		NSRect cut = [view convertRect:clip.bounds fromView:clip];
+		count = egfx_macos_subtract_rect(pieces, count, 64, cut);
+		egfx_host_t *h = clip.host;
+		if (h && h->last_hole_count > 0) {
+			CGFloat ch = clip.bounds.size.height;
+			for (int i = 0; i < h->last_hole_count && count < 64; i++) {
+				egfx_rect_t hr = h->last_holes[i];
+				NSRect h_clip = NSMakeRect(
+					(CGFloat) hr.x, ch - (CGFloat) hr.y - (CGFloat) hr.h,
+					(CGFloat) hr.w, (CGFloat) hr.h);
+				NSRect h_view = NSIntersectionRect(
+					rect, [view convertRect:h_clip fromView:clip]);
+				if (h_view.size.width >= 0.5 && h_view.size.height >= 0.5)
+					pieces[count++] = h_view;
+			}
+		}
+	}
+	for (int i = 0; i < count; i++)
+		s_egfx_orig_view_add_cursor_rect(self, _cmd, pieces[i], cursor);
+}
+
+static void
+egfx_macos_invalidate_emacs_cursor_rects (NSWindow *win)
+{
+	if (!win || !win.contentView || !s_egfx_emacs_view_cls)
+		return;
+	for (NSView *sv in win.contentView.subviews) {
+		if ([sv isKindOfClass:s_egfx_emacs_view_cls])
+			[win invalidateCursorRectsForView:sv];
+	}
+}
+
+static void
+egfx_macos_install_emacs_hooks (void)
+{
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		s_egfx_emacs_win_cls = NSClassFromString(@"EmacsWindow");
+		s_egfx_emacs_view_cls = NSClassFromString(@"EmacsView");
+
+		Class app_cls = NSClassFromString(@"EmacsApp");
+		if (app_cls && app_cls != [NSApplication class]) {
+			Method m_app = class_getInstanceMethod(app_cls, @selector(sendEvent:));
+			Method m_sup = class_getInstanceMethod(
+				class_getSuperclass(app_cls), @selector(sendEvent:));
+			if (m_app && m_sup && m_app != m_sup) {
+				s_egfx_super_app_send_event =
+					(void (*)(id, SEL, NSEvent *)) method_getImplementation(m_sup);
+				s_egfx_orig_app_send_event = (void (*)(id, SEL, NSEvent *))
+					method_setImplementation(m_app, (IMP) egfx_emacs_app_send_event);
+			}
+		}
+
+		if (s_egfx_emacs_view_cls) {
+			Method m_mm = class_getInstanceMethod(
+				s_egfx_emacs_view_cls, @selector(mouseMoved:));
+			Method m_sup_mm = class_getInstanceMethod(
+				class_getSuperclass(s_egfx_emacs_view_cls), @selector(mouseMoved:));
+			if (m_mm && m_mm != m_sup_mm) {
+				s_egfx_orig_view_mouse_moved = (void (*)(id, SEL, NSEvent *))
+					method_setImplementation(m_mm, (IMP) egfx_emacs_view_mouse_moved);
+			}
+
+			Method m_cr = class_getInstanceMethod(
+				s_egfx_emacs_view_cls, @selector(addCursorRect:cursor:));
+			if (m_cr) {
+				IMP prev = method_getImplementation(m_cr);
+				const char *types = method_getTypeEncoding(m_cr);
+				s_egfx_orig_view_add_cursor_rect =
+					(void (*)(id, SEL, NSRect, NSCursor *)) prev;
+				if (!class_addMethod(s_egfx_emacs_view_cls,
+				                     @selector(addCursorRect:cursor:),
+				                     (IMP) egfx_emacs_view_add_cursor_rect,
+				                     types)) {
+					s_egfx_orig_view_add_cursor_rect =
+						(void (*)(id, SEL, NSRect, NSCursor *))
+						method_setImplementation(
+							m_cr, (IMP) egfx_emacs_view_add_cursor_rect);
+				}
+			}
+		}
+	});
+}
 
 /* -------------------------------------------------------------------------
    Metal Host NSView (layer-backed CAMetalLayer)
@@ -1062,6 +1298,7 @@ egfx_host_create (egfx_surface_t *surf)
 	if (!surf)
 		return NULL;
 	@autoreleasepool {
+		egfx_macos_install_emacs_hooks();
 		egfx_host_t *h = calloc(1, sizeof *h);
 		if (!h)
 			return NULL;
@@ -1140,6 +1377,8 @@ egfx_host_configure (egfx_host_t *h,
 				egfx_macos_update_timer(h, false, cfg->pacing, cfg->max_fps);
 			atomic_store_explicit(&h->visible, 0, memory_order_release);
 			egfx_macos_restore_emacs_focus(clip_view);
+			NSWindow *prev_win = clip_view.window;
+			bool was_shown = prev_vis || !clip_view.isHidden;
 			if (!clip_view.isHidden) {
 				[CATransaction begin];
 				[CATransaction setDisableActions:YES];
@@ -1147,6 +1386,8 @@ egfx_host_configure (egfx_host_t *h,
 				[CATransaction commit];
 				[CATransaction flush];
 			}
+			if (was_shown && prev_win)
+				egfx_macos_invalidate_emacs_cursor_rects(prev_win);
 			return true;
 		}
 
@@ -1202,6 +1443,8 @@ egfx_host_configure (egfx_host_t *h,
 		if (needs_redraw || pos_changed || z_changed || holes_changed) {
 			[CATransaction begin];
 			[CATransaction setDisableActions:YES];
+			NSWindow *prev_attached = (win_changed && clip_view.window && clip_view.window != win)
+				? clip_view.window : nil;
 			if (win_changed) {
 				if (clip_view.superview)
 					[clip_view removeFromSuperview];
@@ -1267,11 +1510,18 @@ egfx_host_configure (egfx_host_t *h,
 			}
 			if (h->native_container)
 				[CATransaction flush];
+			if (win_changed || pos_changed || size_changed || holes_changed || !prev_vis || ptr_changed) {
+				if (prev_attached)
+					egfx_macos_invalidate_emacs_cursor_rects(prev_attached);
+				egfx_macos_invalidate_emacs_cursor_rects(win);
+			}
 
 			if (!h->native_container && needs_redraw) {
 				atomic_store_explicit(&h->busy_retries, 0, memory_order_release);
 				egfx_macos_present_visible(h);
 			}
+		} else if (ptr_changed) {
+			egfx_macos_invalidate_emacs_cursor_rects(win);
 		}
 		if (!h->native_container) {
 			if (win_changed && h->display_link_ref)
@@ -1478,6 +1728,7 @@ egfx_host_destroy (egfx_host_t *h)
 		if (clip_view)
 			clip_view.host = NULL;
 
+		NSWindow *old_win = clip_view ? clip_view.window : nil;
 		if (clip_view || view) {
 			[CATransaction begin];
 			[CATransaction setDisableActions:YES];
@@ -1492,6 +1743,8 @@ egfx_host_destroy (egfx_host_t *h)
 			[CATransaction commit];
 			[CATransaction flush];
 		}
+		if (old_win)
+			egfx_macos_invalidate_emacs_cursor_rects(old_win);
 
 		if (h->layer_ref)     { CFRelease(h->layer_ref);     h->layer_ref = NULL; }
 		if (h->host_view_ref) { CFRelease(h->host_view_ref); h->host_view_ref = NULL; }
