@@ -74,47 +74,33 @@ Each entry is a plist with keys:
   :type 'directory
   :group 'egfx-browser)
 
-(defcustom egfx-browser-dark-mode 'auto
-  "Dark mode policy for web pages rendered in `egfx-browser'.
-`auto' follows the current Emacs frame theme polarity, `always' forces dark
-mode, and `never' disables dark mode overrides."
+(defcustom egfx-browser-color-scheme 'auto
+  "Color scheme policy for web pages rendered in `egfx-browser'.
+`auto' follows the current Emacs frame theme polarity, `dark' prefers dark
+pages, and `light' prefers light pages.  Per-site overrides set via
+`egfx-browser-color-scheme-toggle' take precedence over this setting."
   :type '(choice (const :tag "Follow Emacs theme" auto)
-                 (const :tag "Always dark" always)
-                 (const :tag "Never dark" never))
+                 (const :tag "Always dark" dark)
+                 (const :tag "Always light" light))
   :group 'egfx-browser)
 
-(defcustom egfx-browser-dark-mode-stylesheet t
-  "When non-nil, apply the configured dark engine to light-only web pages.
-Pages that already render native dark themes are left untouched unless
-`egfx-browser-dark-mode-engine' is `force-darkreader'."
-  :type 'boolean
-  :group 'egfx-browser)
-
-(defcustom egfx-browser-dark-mode-engine 'darkreader
-  "Dark mode rendering engine used when a page's effective scheme is `dark'.
-- `darkreader': Native-first strategy.  Sites with native `prefers-color-scheme:
+(defcustom egfx-browser-dark-reader 'auto
+  "Dark Reader behavior when a page's effective color scheme is `dark'.
+- `auto': Native-first strategy.  Sites with native `prefers-color-scheme:
   dark' themes render untouched; light-only sites automatically use the bundled
   MIT Dark Reader dynamic CSS engine.
-- `native': Send OS `prefers-color-scheme: dark' only (never modify page CSS).
-- `force-darkreader': Always apply Dark Reader even on dark-background pages."
-  :type '(choice (const :tag "Native-first + Dark Reader (recommended)" darkreader)
-                 (const :tag "Native prefers-color-scheme only" native)
-                 (const :tag "Force Dark Reader on all pages" force-darkreader))
+- `force': Always apply Dark Reader even on native dark pages.
+- nil: Off.  Send `prefers-color-scheme: dark' only and never alter page CSS."
+  :type '(choice (const :tag "Native dark first + Dark Reader (recommended)" auto)
+                 (const :tag "Force Dark Reader on all dark pages" force)
+                 (const :tag "Off (native prefers-color-scheme only)" nil))
   :group 'egfx-browser)
 
-(defcustom egfx-browser-dark-mode-brightness 100
-  "Brightness level (50–150, default 100) for the Dark Reader engine."
-  :type 'integer
-  :group 'egfx-browser)
-
-(defcustom egfx-browser-dark-mode-contrast 100
-  "Contrast level (50–150, default 100) for the Dark Reader engine."
-  :type 'integer
-  :group 'egfx-browser)
-
-(defcustom egfx-browser-dark-mode-sepia 0
-  "Warm eye-comfort sepia tint (0–100, default 0) for the Dark Reader engine."
-  :type 'integer
+(defcustom egfx-browser-dark-reader-options '(:brightness 100 :contrast 100 :sepia 0)
+  "Theme tuning plist for the bundled Dark Reader engine.
+Supported keys: `:brightness' (50–150), `:contrast' (50–150), and
+`:sepia' (0–100)."
+  :type '(plist :key-type symbol :value-type integer)
   :group 'egfx-browser)
 
 ;; ---------------------------------------------------------------------------
@@ -590,10 +576,26 @@ return true;}\n"
                    (buffer-local-value 'egfx-browser--url buf)))
          (override (egfx-browser--font-site-override url buf)))
     (cond
+     ((eq egfx-browser-font-override 'never) nil)
      ((eq override 'on) t)
      ((eq override 'off) nil)
      ((eq egfx-browser-font-override 'always) t)
      (t nil))))
+
+(defun egfx-browser--font-override-source (&optional buffer)
+  "Return source of effective custom font state for BUFFER.
+Returns `site', `tab', or `global'."
+  (let* ((buf (or buffer (and (derived-mode-p 'egfx-browser-mode) (current-buffer))))
+         (priv (and buf (buffer-live-p buf)
+                    (buffer-local-value 'egfx-browser--private buf)))
+         (url (and buf (buffer-live-p buf)
+                   (buffer-local-value 'egfx-browser--url buf)))
+         (override (and (not (eq egfx-browser-font-override 'never))
+                        (egfx-browser--font-site-override url buf))))
+    (cond
+     ((and override priv) 'tab)
+     (override 'site)
+     (t 'global))))
 
 (defun egfx-browser--font-config-alist (enabled)
   "Build JSON-encodable font configuration alist for JS `applyFont'."
@@ -608,46 +610,60 @@ return true;}\n"
               `((lineHeight . ,(float egfx-browser-font-line-height)))))))
 
 (defun egfx-browser--dark-mode-effective-engine ()
-  "Return active dark engine (`darkreader', `native', or `force-darkreader')."
-  (cond
-   ((not egfx-browser-dark-mode-stylesheet) 'native)
-   ((memq egfx-browser-dark-mode-engine '(darkreader native force-darkreader))
-    egfx-browser-dark-mode-engine)
-   (t 'darkreader)))
+  "Return active JS dark engine (`darkreader', `force-darkreader', or `native')."
+  (pcase egfx-browser-dark-reader
+    ('force 'force-darkreader)
+    ('nil 'native)
+    (_ 'darkreader)))
 
 (defun egfx-browser--dark-mode-opts-alist ()
-  "Build Dark Reader theme options alist from user customization."
-  `((brightness . ,(max 50 (min 150 (or egfx-browser-dark-mode-brightness 100))))
-    (contrast . ,(max 50 (min 150 (or egfx-browser-dark-mode-contrast 100))))
-    (sepia . ,(max 0 (min 100 (or egfx-browser-dark-mode-sepia 0))))))
+  "Build Dark Reader theme options alist from `egfx-browser-dark-reader-options'."
+  (let ((opts (and (listp egfx-browser-dark-reader-options)
+                   egfx-browser-dark-reader-options)))
+    `((brightness . ,(max 50 (min 150 (or (plist-get opts :brightness) 100))))
+      (contrast . ,(max 50 (min 150 (or (plist-get opts :contrast) 100))))
+      (sepia . ,(max 0 (min 100 (or (plist-get opts :sepia) 0)))))))
 
-(defun egfx-browser--compile-user-bundles (&optional dark-mode dark-engine dark-opts font-cfg)
+(defun egfx-browser--compile-user-bundles (&optional dark-mode dark-engine dark-opts font-cfg site-overrides)
   "Compile `(START-JS . END-JS)' native injection bundles.
-Includes Dark Reader bundle (when needed), UserStyles, UserScripts, dark mode
-initialization, and optional custom font override at `document-start'."
+Includes host-aware color-scheme initialization matching C
+`egfx_wv_scheme_policy_resolve' 1-to-1, Dark Reader guarded to run only when
+the target host resolves to dark, UserStyles, UserScripts, and optional custom
+font override at `document-start'."
   (let* ((eng (cond
                ((eq dark-engine t) 'darkreader)
                ((or (null dark-engine) (eq dark-engine 'native)) 'native)
                (t dark-engine)))
-         (need-dr (and (eq dark-mode 'dark)
+         (any-dark (or (eq dark-mode 'dark)
+                       (cl-some (lambda (kv) (equal (cdr kv) "dark")) site-overrides)))
+         (need-dr (and any-dark
                        (memq eng '(darkreader force-darkreader))))
          (cache (egfx-browser--user-assets-ensure))
-         (bkey (list dark-mode eng dark-opts font-cfg))
+         (bkey (list dark-mode eng dark-opts font-cfg site-overrides))
          (hit (assoc bkey (plist-get cache :bundles))))
     (if hit
         (cdr hit)
       (let ((start-parts nil)
             (end-parts nil)
             (idx 0))
-        (when need-dr
-          (when-let* ((dr-src (egfx-browser--darkreader-source)))
-            (push dr-src start-parts)))
-        (when (memq dark-mode '(dark light))
-          (push (format "try{if(window.__egfxBridge)window.__egfxBridge.applyDarkMode(%s,%s,%s);}catch(e){}"
-                        (json-encode (symbol-name dark-mode))
-                        (json-encode (symbol-name eng))
-                        (json-encode (or dark-opts (egfx-browser--dark-mode-opts-alist))))
-                start-parts))
+        (when (or (memq dark-mode '(dark light)) site-overrides)
+          (let* ((def-str (if (eq dark-mode 'dark) "dark" "light"))
+                 (map-json (if site-overrides (json-encode site-overrides) "{}"))
+                 (resolver
+                  (format
+                   "var __egfxDmDef=%s,__egfxDmEng=%s,__egfxDmMap=%s;
+var __egfxDmMode=(function(){try{var l=location;if(l&&/^https?:$/i.test(l.protocol)){var h=(l.hostname||'').toLowerCase(),p=l.port||'';var k=(p&&!((l.protocol==='http:'&&p==='80')||(l.protocol==='https:'&&p==='443')))?(h+':'+p):h;if(k&&Object.prototype.hasOwnProperty.call(__egfxDmMap,k))return __egfxDmMap[k];}}catch(e){}return __egfxDmDef;})();"
+                   (json-encode def-str)
+                   (json-encode (symbol-name eng))
+                   map-json)))
+            (push resolver start-parts)
+            (when need-dr
+              (when-let* ((dr-src (egfx-browser--darkreader-source)))
+                (push (concat "if(__egfxDmMode===\"dark\"){\n" dr-src "\n}")
+                      start-parts)))
+            (push (format "try{if(window.__egfxBridge)window.__egfxBridge.applyDarkMode(__egfxDmMode,__egfxDmMode===\"dark\"?__egfxDmEng:\"native\",%s);}catch(e){}"
+                          (json-encode (or dark-opts (egfx-browser--dark-mode-opts-alist))))
+                  start-parts)))
         (when (and font-cfg (eq (alist-get 'enabled font-cfg) t))
           (push (format "try{if(window.__egfxBridge)window.__egfxBridge.applyFont(%s);}catch(e){}"
                         (json-encode font-cfg))
@@ -707,7 +723,7 @@ initialization, and optional custom font override at `document-start'."
            0.5))))))
 
 (defun egfx-browser--dark-mode-site-override (url &optional buffer)
-  "Return per-origin dark mode override (`dark', `light', or nil) for URL."
+  "Return per-host color-scheme override (`dark', `light', or nil) for URL."
   (let* ((buf (or buffer (and (derived-mode-p 'egfx-browser-mode) (current-buffer))))
          (priv (and buf (buffer-live-p buf)
                     (buffer-local-value 'egfx-browser--private buf))))
@@ -716,16 +732,25 @@ initialization, and optional custom font override at `document-start'."
       (and buf (buffer-live-p buf)
            (buffer-local-value 'egfx-browser--dark-mode-override buf)))
      ((egfx-browser--store-trackable-url-p url)
-      (let* ((egfx-browser--store-dir-override
-              (and buf (buffer-live-p buf)
-                   (buffer-local-value 'egfx-browser--profile-dir buf)))
-             (orig (egfx-browser--origin-of url))
-             (raw (ignore-errors (egfx-browser--store-site-pref-get orig 'dark-mode))))
-        (cond
-         ((or (eq raw 'dark) (equal raw "dark")) 'dark)
-         ((or (eq raw 'light) (equal raw "light")) 'light)
-         (t nil))))
+      (let ((egfx-browser--store-dir-override
+             (and buf (buffer-live-p buf)
+                  (buffer-local-value 'egfx-browser--profile-dir buf))))
+        (ignore-errors (egfx-browser--store-dark-mode-override-for url))))
      (t nil))))
+
+(defun egfx-browser--dark-mode-base (&optional buffer)
+  "Return default color scheme (`dark' or `light') for BUFFER without site prefs.
+Private buffers respect their buffer-local override when set."
+  (let* ((buf (or buffer (and (derived-mode-p 'egfx-browser-mode) (current-buffer))))
+         (priv (and buf (buffer-live-p buf)
+                    (buffer-local-value 'egfx-browser--private buf)))
+         (priv-ov (and priv (buffer-local-value 'egfx-browser--dark-mode-override buf))))
+    (cond
+     (priv-ov priv-ov)
+     ((eq egfx-browser-color-scheme 'dark) 'dark)
+     ((eq egfx-browser-color-scheme 'light) 'light)
+     ((egfx-browser--emacs-dark-p buf) 'dark)
+     (t 'light))))
 
 (defun egfx-browser--dark-mode-effective (&optional buffer)
   "Return effective color scheme (`dark' or `light') for BUFFER."
@@ -733,12 +758,21 @@ initialization, and optional custom font override at `document-start'."
          (url (and buf (buffer-live-p buf)
                    (buffer-local-value 'egfx-browser--url buf)))
          (override (egfx-browser--dark-mode-site-override url buf)))
+    (or override (egfx-browser--dark-mode-base buf))))
+
+(defun egfx-browser--dark-mode-source (&optional buffer)
+  "Return source of effective dark mode state for BUFFER.
+Returns `site', `tab', or `global'."
+  (let* ((buf (or buffer (and (derived-mode-p 'egfx-browser-mode) (current-buffer))))
+         (priv (and buf (buffer-live-p buf)
+                    (buffer-local-value 'egfx-browser--private buf)))
+         (url (and buf (buffer-live-p buf)
+                   (buffer-local-value 'egfx-browser--url buf)))
+         (override (egfx-browser--dark-mode-site-override url buf)))
     (cond
-     (override override)
-     ((eq egfx-browser-dark-mode 'always) 'dark)
-     ((eq egfx-browser-dark-mode 'never) 'light)
-     ((egfx-browser--emacs-dark-p buf) 'dark)
-     (t 'light))))
+     ((and override priv) 'tab)
+     (override 'site)
+     (t 'global))))
 
 (defun egfx-browser--inject-darkreader-live (buffer)
   "Inject the bundled Dark Reader library on demand into BUFFER.
@@ -767,24 +801,33 @@ like GitHub never pay the 352 KB transfer/parse cost)."
                          (json-encode opts)))))))))))
 
 (defun egfx-browser--enhance-sync-buffer (buffer &optional apply-live force)
-  "Push UserScripts, UserStyles, dark mode, and custom fonts to BUFFER.
+  "Push color-scheme policy, UserScripts, UserStyles, and fonts to BUFFER.
 When APPLY-LIVE is non-nil, updates the currently loaded page immediately for
-any setting whose signature changed (or all settings when FORCE is non-nil).
-Unchanged dark-mode settings skip `set-color-scheme' and `applyDarkMode' to
-keep dark pages completely flash-free during font or style updates."
+any setting whose signature changed (or all settings when FORCE is non-nil)."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (when (and (derived-mode-p 'egfx-browser-mode) egfx-browser--canvas)
         (let* ((scheme (egfx-browser--dark-mode-effective buffer))
-               (engine (if (eq scheme 'dark)
-                           (egfx-browser--dark-mode-effective-engine)
-                         'native))
+               (base-scheme (egfx-browser--dark-mode-base buffer))
+               (active-eng (egfx-browser--dark-mode-effective-engine))
+               (engine (if (eq scheme 'dark) active-eng 'native))
                (dk-opts (egfx-browser--dark-mode-opts-alist))
                (font-on (egfx-browser--font-override-effective buffer))
                (font-cfg (egfx-browser--font-config-alist font-on))
-               (bundles (egfx-browser--compile-user-bundles scheme engine dk-opts font-cfg))
+               (site-overrides
+                (unless egfx-browser--private
+                  (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
+                    (ignore-errors (egfx-browser--store-dark-mode-overrides)))))
+               (overrides-csv
+                (if site-overrides
+                    (mapconcat (lambda (kv) (format "%s=%s" (car kv) (cdr kv)))
+                               site-overrides ",")
+                  ""))
+               (policy-sig (cons base-scheme overrides-csv))
+               (bundles (egfx-browser--compile-user-bundles
+                         base-scheme active-eng dk-opts font-cfg site-overrides))
                (sig (list egfx-browser--canvas scheme engine dk-opts font-cfg
-                          (car bundles) (cdr bundles)))
+                          (car bundles) (cdr bundles) policy-sig))
                (prev egfx-browser--last-enhance-sig)
                (same-canvas (and prev (eq (nth 0 prev) egfx-browser--canvas)))
                (scheme-changed (or force (not same-canvas) (not (eq (nth 1 prev) scheme))))
@@ -795,80 +838,52 @@ keep dark pages completely flash-free during font or style updates."
                                  (not (equal (nth 4 prev) font-cfg))))
                (scripts-changed (or force (not same-canvas)
                                     (not (eq (nth 5 prev) (car bundles)))
-                                    (not (eq (nth 6 prev) (cdr bundles))))))
-          (let ((defer-scheme (and apply-live scheme-changed dark-changed)))
-            (when (and scheme-changed (not defer-scheme))
-              (egfx-browser--call egfx-browser--canvas 'set-color-scheme (symbol-name scheme)))
-            ;; When updating a live page, dispatch the lightweight JS toggle BEFORE
-            ;; copying future-navigation user-scripts (352 KB) so the WebContent
-            ;; process starts painting immediately in parallel with Emacs.
-            (when (and scripts-changed (not apply-live))
-              (egfx-browser--call egfx-browser--canvas 'set-user-scripts
-                                  (car bundles) (cdr bundles)))
-            (when (or scheme-changed dark-changed font-changed scripts-changed)
-              (setq egfx-browser--last-enhance-sig sig))
-            (when apply-live
-              (when dark-changed
-                (let* ((buf (current-buffer))
-                       (target-scheme scheme)
-                       (target-engine engine)
-                       (target-opts dk-opts)
-                       (scheme-str (symbol-name target-scheme))
-                       (eng-str (symbol-name target-engine))
-                       (opts-json (json-encode target-opts)))
-                  (if defer-scheme
-                      ;; Synchronize native `set-color-scheme' with DOM CSS toggle so
-                      ;; native form controls (<input>/<button>) never flash 1 frame
-                      ;; ahead of Dark Reader CSS or lag behind CSS transitions.
-                      (egfx-browser-eval-js
-                       (format "window.__egfxBridge&&window.__egfxBridge.applyDarkMode(%s,%s,%s,true);"
-                               (json-encode scheme-str)
-                               (json-encode eng-str)
-                               opts-json)
-                       (lambda (ok val)
-                         (when (buffer-live-p buf)
-                           (with-current-buffer buf
-                             (when (and egfx-browser--canvas
-                                        (eq (egfx-browser--dark-mode-effective buf) target-scheme))
-                               (egfx-browser--call egfx-browser--canvas 'set-color-scheme scheme-str)
-                               (when (and ok (not (equal val "done")))
-                                 (egfx-browser-eval-js
-                                  (format "window.__egfxBridge&&window.__egfxBridge.applyDarkMode(%s,%s,%s,false);"
-                                          (json-encode scheme-str)
-                                          (json-encode eng-str)
-                                          opts-json))))))))
-                    (egfx-browser-eval-js
-                     (format "window.__egfxBridge&&window.__egfxBridge.applyDarkMode(%s,%s,%s,false);"
-                             (json-encode scheme-str)
-                             (json-encode eng-str)
-                             opts-json)))))
-              (when font-changed
-                (egfx-browser-eval-js
-                 (format "window.__egfxBridge&&window.__egfxBridge.applyFont(%s);"
-                         (json-encode font-cfg))))
-              ;; Re-apply matching UserStyles live without reload.
-              (when (or scripts-changed force)
-                (let ((idx 0))
-                  (dolist (st (egfx-browser--all-userstyles))
-                    (when (plist-get st :enabled)
-                      (cl-incf idx)
-                      (if (egfx-browser--entry-matches-url-p st egfx-browser--url)
-                          (egfx-browser-eval-js
-                           (format "window.__egfxBridge&&window.__egfxBridge.setStyle(%s,%s);"
-                                   (json-encode (format "us_%d" idx))
-                                   (json-encode (plist-get st :css))))
+                                    (not (eq (nth 6 prev) (cdr bundles)))))
+               (policy-changed (or force (not same-canvas)
+                                   (not (equal (nth 7 prev) policy-sig)))))
+          (when policy-changed
+            (egfx-browser--call egfx-browser--canvas 'set-color-scheme-policy
+                                (symbol-name base-scheme) overrides-csv))
+          (when scheme-changed
+            (egfx-browser--call egfx-browser--canvas 'set-color-scheme (symbol-name scheme)))
+          (when (and scripts-changed (not apply-live))
+            (egfx-browser--call egfx-browser--canvas 'set-user-scripts
+                                (car bundles) (cdr bundles)))
+          (when (or scheme-changed dark-changed font-changed scripts-changed policy-changed)
+            (setq egfx-browser--last-enhance-sig sig))
+          (when apply-live
+            (when dark-changed
+              (egfx-browser-eval-js
+               (format "window.__egfxBridge&&window.__egfxBridge.applyDarkMode(%s,%s,%s);"
+                       (json-encode (symbol-name scheme))
+                       (json-encode (symbol-name engine))
+                       (json-encode dk-opts))))
+            (when font-changed
+              (egfx-browser-eval-js
+               (format "window.__egfxBridge&&window.__egfxBridge.applyFont(%s);"
+                       (json-encode font-cfg))))
+            (when (or scripts-changed force)
+              (let ((idx 0))
+                (dolist (st (egfx-browser--all-userstyles))
+                  (when (plist-get st :enabled)
+                    (cl-incf idx)
+                    (if (egfx-browser--entry-matches-url-p st egfx-browser--url)
                         (egfx-browser-eval-js
-                         (format "window.__egfxBridge&&window.__egfxBridge.removeStyle(%s);"
-                                 (json-encode (format "us_%d" idx)))))))))
-              (when scripts-changed
-                (egfx-browser--call egfx-browser--canvas 'set-user-scripts
-                                    (car bundles) (cdr bundles)))))
-          (when (or scheme-changed dark-changed font-changed scripts-changed)
+                         (format "window.__egfxBridge&&window.__egfxBridge.setStyle(%s,%s);"
+                                 (json-encode (format "us_%d" idx))
+                                 (json-encode (plist-get st :css))))
+                      (egfx-browser-eval-js
+                       (format "window.__egfxBridge&&window.__egfxBridge.removeStyle(%s);"
+                               (json-encode (format "us_%d" idx)))))))))
+            (when scripts-changed
+              (egfx-browser--call egfx-browser--canvas 'set-user-scripts
+                                  (car bundles) (cdr bundles))))
+          (when (or scheme-changed dark-changed font-changed scripts-changed policy-changed)
             (egfx-browser--refresh-chrome))
           scheme)))))
 
 (defun egfx-browser--enhance-sync-all (&optional apply-live force)
-  "Synchronize UserScripts, UserStyles, and dark mode across all live tabs.
+  "Synchronize UserScripts, UserStyles, and color scheme across all live tabs.
 Visible tabs are synced before hidden background tabs so the active viewport
 responds first."
   (when (fboundp 'egfx-browser--all-buffers)
@@ -881,6 +896,26 @@ responds first."
       (dolist (buf (nconc (nreverse visible) (nreverse hidden)))
         (egfx-browser--enhance-sync-buffer buf apply-live force)))))
 
+(defun egfx-browser--enhance-sync-origin (origin profile-dir &optional skip-buffer force)
+  "Sync color scheme and fonts across tabs in PROFILE-DIR after ORIGIN changes.
+Tabs currently showing ORIGIN's host update live; other tabs silently refresh
+their native policy and `document-start' map.  Skips SKIP-BUFFER."
+  (when (and (stringp origin) (not (string-empty-p origin))
+             (fboundp 'egfx-browser--all-buffers))
+    (let ((pdir (and (stringp profile-dir) (expand-file-name profile-dir)))
+          (target-hkey (egfx-browser--store-host-key origin)))
+      (dolist (b (egfx-browser--all-buffers))
+        (when (and (buffer-live-p b)
+                   (not (eq b skip-buffer))
+                   (not (buffer-local-value 'egfx-browser--private b)))
+          (let ((b-url (buffer-local-value 'egfx-browser--url b))
+                (b-pdir (buffer-local-value 'egfx-browser--profile-dir b)))
+            (when (equal (and (stringp b-pdir) (expand-file-name b-pdir)) pdir)
+              (if (and target-hkey
+                       (equal (egfx-browser--store-host-key b-url) target-hkey))
+                  (egfx-browser--enhance-sync-buffer b t force)
+                (egfx-browser--enhance-sync-buffer b nil nil)))))))))
+
 (defvar egfx-browser--theme-refresh-timer nil
   "Coalesced deferred timer refreshing chrome after Emacs theme switches.")
 
@@ -891,7 +926,7 @@ responds first."
     (setq egfx-browser--chrome-palette-cache nil))
   (when (fboundp 'egfx-browser--refresh-all-chrome)
     (egfx-browser--refresh-all-chrome))
-  (when (eq egfx-browser-dark-mode 'auto)
+  (when (eq egfx-browser-color-scheme 'auto)
     (egfx-browser--enhance-sync-all t)))
 
 (defun egfx-browser--on-theme-change (&rest _args)
@@ -1051,73 +1086,104 @@ inspector card (press `g' to reload or `E' for `*Browser UserScripts*')."
       (egfx-browser--userscripts-open-buffer scripts styles))
     (list :scripts scripts :styles styles)))
 
-(defun egfx-browser-dark-mode-toggle (&optional global)
-  "Toggle adaptive dark mode for the current site, or cycle globally if GLOBAL."
+(defun egfx-browser-color-scheme-toggle (&optional global)
+  "Toggle color scheme for the current site, or cycle globally if GLOBAL.
+With prefix argument GLOBAL (`C-u d'), cycles `egfx-browser-color-scheme'
+between `auto', `dark', and `light'."
   (interactive "P")
   (if global
-      (let ((next (pcase egfx-browser-dark-mode
-                    ('auto 'always)
-                    ('always 'never)
-                    (_ 'auto))))
-        (setq egfx-browser-dark-mode next)
-        (egfx-browser--enhance-sync-all t)
-        (when (called-interactively-p 'any)
-          (message "Global browser dark mode: %s" next))
-        next)
+      (progn
+        (egfx-browser--prefs-ensure-hydrated)
+        (let* ((next (pcase egfx-browser-color-scheme
+                       ('auto 'dark)
+                       ('dark 'light)
+                       (_ 'auto)))
+               (saved (egfx-browser--pref-set 'egfx-browser-color-scheme next)))
+          (egfx-browser--enhance-sync-all t)
+          (when (called-interactively-p 'any)
+            (message "Global browser color scheme: %s [%s]"
+                     next (if saved "saved" "session only")))
+          next))
     (egfx-browser--ensure-buffer)
     (let* ((cur (egfx-browser--dark-mode-effective (current-buffer)))
+           (global-base (cond
+                         ((eq egfx-browser-color-scheme 'dark) 'dark)
+                         ((eq egfx-browser-color-scheme 'light) 'light)
+                         ((egfx-browser--emacs-dark-p (current-buffer)) 'dark)
+                         (t 'light)))
            (next (if (eq cur 'dark) 'light 'dark))
+           ;; Toggling back to match the global/Emacs polarity clears the
+           ;; per-site override so the site returns to automatic tracking.
+           (stored (unless (eq next global-base) next))
+           (stored-str (and stored (symbol-name stored)))
            (orig (and (not egfx-browser--private)
                       (egfx-browser--store-trackable-url-p egfx-browser--url)
                       (egfx-browser--origin-of egfx-browser--url))))
       (if (not orig)
-          (setq egfx-browser--dark-mode-override next)
+          (setq egfx-browser--dark-mode-override stored)
         (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
-          (egfx-browser--store-site-pref-stage orig 'dark-mode (symbol-name next))))
+          (egfx-browser--store-site-pref-stage orig 'dark-mode stored-str)))
       (egfx-browser--enhance-sync-buffer (current-buffer) t)
       (when orig
         (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
-          (egfx-browser--store-site-pref-set orig 'dark-mode (symbol-name next))))
+          (egfx-browser--store-site-pref-set orig 'dark-mode stored-str)
+          (when (null stored-str)
+            (let ((alt (cond
+                        ((string-prefix-p "http://" orig) (concat "https://" (substring orig 7)))
+                        ((string-prefix-p "https://" orig) (concat "http://" (substring orig 8)))
+                        (t nil))))
+              (when (and alt (egfx-browser--store-site-pref-get alt 'dark-mode))
+                (egfx-browser--store-site-pref-set alt 'dark-mode nil)))))
+        (egfx-browser--enhance-sync-origin orig egfx-browser--profile-dir (current-buffer)))
       (when (called-interactively-p 'any)
-        (message "Site dark mode (%s): %s [%s]"
+        (message "Site color scheme (%s): %s [Dark Reader: %s; %s]"
                  (egfx-browser--origin-of egfx-browser--url) next
-                 (egfx-browser--dark-mode-effective-engine)))
+                 (or egfx-browser-dark-reader 'off)
+                 (cond
+                  ((null stored) (format "auto / global %s" egfx-browser-color-scheme))
+                  (orig "saved for site, d again to follow global")
+                  (t "tab only"))))
       next)))
 
-(defun egfx-browser-dark-mode-engine-set (engine)
-  "Switch `egfx-browser-dark-mode-engine' interactively and apply live.
-ENGINE is `darkreader' (native-first + Dark Reader), `native', or
-`force-darkreader'."
+(defun egfx-browser-dark-reader-set (setting)
+  "Set `egfx-browser-dark-reader' interactively and apply live.
+SETTING is `auto' (native dark first + Dark Reader on light sites), `force'
+\(always apply Dark Reader on dark pages), or nil / `off' (native
+`prefers-color-scheme' only)."
   (interactive
-   (let* ((descs '(("darkreader" . "Native dark first + Dark Reader on light sites (recommended)")
-                   ("native" . "Native prefers-color-scheme only (never alter CSS)")
-                   ("force-darkreader" . "Force Dark Reader on every page")))
-          (cur (symbol-name (egfx-browser--dark-mode-effective-engine)))
-          (table (lambda (str pred action)
-                   (if (eq action 'metadata)
-                       `(metadata
-                         (display-sort-function . identity)
-                         (cycle-sort-function . identity)
-                         (annotation-function
-                          . ,(lambda (cand)
-                               (format "  - %s%s"
-                                       (or (cdr (assoc cand descs)) "")
-                                       (if (string= cand cur) " [current]" "")))))
-                     (complete-with-action action (mapcar #'car descs) str pred)))))
-     (list (intern (completing-read
-                    (format "Dark mode engine (current: %s): " cur)
-                    table nil t nil nil cur)))))
-  (unless (memq engine '(darkreader native force-darkreader))
-    (user-error "Unsupported dark mode engine: %S" engine))
-  (setq egfx-browser-dark-mode-engine engine
-        egfx-browser-dark-mode-stylesheet (not (eq engine 'native)))
-  (egfx-browser--enhance-sync-all t t)
-  (when (called-interactively-p 'any)
-    (message "Browser dark mode engine set to %s" engine))
-  engine)
+   (progn
+     (egfx-browser--prefs-ensure-hydrated)
+     (let* ((descs '(("auto"  . "Native dark first + Dark Reader on light sites (recommended)")
+                     ("force" . "Force Dark Reader on every dark page")
+                     ("off"   . "Off (native prefers-color-scheme only, never alter CSS)")))
+            (cur (if egfx-browser-dark-reader (symbol-name egfx-browser-dark-reader) "off"))
+            (table (lambda (str pred action)
+                     (if (eq action 'metadata)
+                         `(metadata
+                           (display-sort-function . identity)
+                           (cycle-sort-function . identity)
+                           (annotation-function
+                            . ,(lambda (cand)
+                                 (format "  - %s%s"
+                                         (or (cdr (assoc cand descs)) "")
+                                         (if (string= cand cur) " [current]" "")))))
+                       (complete-with-action action (mapcar #'car descs) str pred))))
+            (choice (completing-read
+                     (format "Dark Reader (current: %s): " cur)
+                     table nil t nil nil cur)))
+       (list (if (string= choice "off") nil (intern choice))))))
+  (let ((val (if (eq setting 'off) nil setting)))
+    (unless (memq val '(auto force nil))
+      (user-error "Unsupported Dark Reader setting: %S" setting))
+    (let ((saved (egfx-browser--pref-set 'egfx-browser-dark-reader val)))
+      (egfx-browser--enhance-sync-all t t)
+      (when (called-interactively-p 'any)
+        (message "Browser Dark Reader set to %s [%s]"
+                 (or val 'off) (if saved "saved" "session only")))
+      val)))
 
-(defun egfx-browser-dark-mode-reset-site ()
-  "Clear the persisted per-site dark mode override for the current origin."
+(defun egfx-browser-color-scheme-reset-site ()
+  "Clear the persisted per-site color-scheme override for the current site."
   (interactive)
   (egfx-browser--ensure-buffer)
   (let ((orig (and (not egfx-browser--private)
@@ -1129,12 +1195,19 @@ ENGINE is `darkreader' (native-first + Dark Reader), `native', or
         (egfx-browser--store-site-pref-stage orig 'dark-mode nil)))
     (egfx-browser--enhance-sync-buffer (current-buffer) t t)
     (when orig
-      (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
-        (egfx-browser--store-site-pref-set orig 'dark-mode nil))))
+      (let ((egfx-browser--store-dir-override egfx-browser--profile-dir)
+            (alt (cond
+                  ((string-prefix-p "http://" orig) (concat "https://" (substring orig 7)))
+                  ((string-prefix-p "https://" orig) (concat "http://" (substring orig 8)))
+                  (t nil))))
+        (egfx-browser--store-site-pref-set orig 'dark-mode nil)
+        (when (and alt (egfx-browser--store-site-pref-get alt 'dark-mode))
+          (egfx-browser--store-site-pref-set alt 'dark-mode nil)))
+      (egfx-browser--enhance-sync-origin orig egfx-browser--profile-dir (current-buffer) t)))
   (when (called-interactively-p 'any)
-    (message "Reset site dark mode override (%s -> global %s)"
+    (message "Reset site color scheme (%s -> global %s)"
              (egfx-browser--origin-of egfx-browser--url)
-             egfx-browser-dark-mode))
+             egfx-browser-color-scheme))
   t)
 
 (defun egfx-browser-font-toggle (&optional global)
@@ -1143,33 +1216,50 @@ With prefix arg GLOBAL (`C-u a'), toggles `egfx-browser-font-override' globally
 between `always' (on for all sites by default) and `manual' (per-site opt-in)."
   (interactive "P")
   (if global
-      (let ((next (if (eq egfx-browser-font-override 'always) 'manual 'always)))
-        (setq egfx-browser-font-override next)
-        (egfx-browser--enhance-sync-all t nil)
-        (when (called-interactively-p 'any)
-          (message "Global browser custom fonts: %s [%s + %s]"
-                   next
-                   (or egfx-browser-font-latin "default")
-                   (or egfx-browser-font-cjk "default")))
-        next)
+      (progn
+        (egfx-browser--prefs-ensure-hydrated)
+        (let* ((next (if (eq egfx-browser-font-override 'always) 'manual 'always))
+               (saved (egfx-browser--pref-set 'egfx-browser-font-override next)))
+          (egfx-browser--enhance-sync-all t nil)
+          (when (called-interactively-p 'any)
+            (message "Global browser custom fonts: %s [%s + %s; %s]"
+                     next
+                     (or egfx-browser-font-latin "default")
+                     (or egfx-browser-font-cjk "default")
+                     (if saved "saved" "session only")))
+          next))
     (egfx-browser--ensure-buffer)
+    (when (eq egfx-browser-font-override 'never)
+      (user-error "Custom web fonts are disabled globally (`egfx-browser-font-override' is never; use C-u a to enable)"))
     (let* ((cur (egfx-browser--font-override-effective (current-buffer)))
-           (next (if cur 'off 'on)))
-      (if (or egfx-browser--private
-              (not (egfx-browser--store-trackable-url-p egfx-browser--url)))
-          (setq egfx-browser--font-override-local next)
+           (global-on (eq egfx-browser-font-override 'always))
+           (next (if cur 'off 'on))
+           (next-on (eq next 'on))
+           ;; Toggling back to match global policy clears the per-site override
+           ;; so stale `font=off' rows never linger under `manual'.
+           (stored (unless (eq next-on global-on) next))
+           (stored-str (and stored (symbol-name stored)))
+           (orig (and (not egfx-browser--private)
+                      (egfx-browser--store-trackable-url-p egfx-browser--url)
+                      (egfx-browser--origin-of egfx-browser--url))))
+      (if (not orig)
+          (setq egfx-browser--font-override-local stored)
         (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
-          (egfx-browser--store-site-pref-set
-           (egfx-browser--origin-of egfx-browser--url)
-           'font-override (symbol-name next))))
+          (egfx-browser--store-site-pref-set orig 'font-override stored-str)))
       (egfx-browser--enhance-sync-buffer (current-buffer) t nil)
+      (when orig
+        (egfx-browser--enhance-sync-origin orig egfx-browser--profile-dir (current-buffer)))
       (when (called-interactively-p 'any)
-        (message "Site custom font (%s): %s [%s + %s]"
+        (message "Site custom font (%s): %s [%s + %s; %s]"
                  (egfx-browser--origin-of egfx-browser--url)
-                 (if (eq next 'on) "ON" "OFF")
+                 (if next-on "ON" "OFF")
                  (or egfx-browser-font-latin "default")
-                 (or egfx-browser-font-cjk "default")))
-      (eq next 'on))))
+                 (or egfx-browser-font-cjk "default")
+                 (cond
+                  ((null stored) (format "global %s" egfx-browser-font-override))
+                  (orig "saved for site, a again to follow global")
+                  (t "tab only"))))
+      next-on)))
 
 (defun egfx-browser--font-read-family (prompt families current)
   "Read a font family name with PROMPT from FAMILIES, marking CURRENT."
@@ -1196,43 +1286,46 @@ When called interactively, presents presets from `egfx-browser-font-presets'
 plus \"custom\" (with system font completion).  If invoked inside a browser
 buffer where custom fonts are off, activates them on the current site."
   (interactive
-   (let* ((choices (append (mapcar #'car egfx-browser-font-presets) '("custom")))
-          (table (lambda (str pred action)
-                   (if (eq action 'metadata)
-                       `(metadata
-                         (display-sort-function . identity)
-                         (cycle-sort-function . identity)
-                         (annotation-function
-                          . ,(lambda (cand)
-                               (if (string= cand "custom")
-                                   "  - Pick custom Latin / CJK / Mono font families"
-                                 (format "  - %s"
-                                         (or (plist-get (cdr (assoc cand egfx-browser-font-presets)) :desc)
-                                             ""))))))
-                     (complete-with-action action choices str pred))))
-          (pick (completing-read
-                 (format "Web font preset [%s + %s]: "
-                         (or egfx-browser-font-latin "default")
-                         (or egfx-browser-font-cjk "default"))
-                 table nil t nil nil (car choices))))
-     (when (string-empty-p (string-trim (or pick "")))
-       (user-error "Font selection canceled"))
-     (if (string= pick "custom")
-         (let* ((fams (ignore-errors (sort (cl-remove-duplicates (font-family-list) :test #'equal) #'string<)))
-                (l (egfx-browser--font-read-family
-                    (format "Latin body font [%s]: " (or egfx-browser-font-latin "default"))
-                    fams egfx-browser-font-latin))
-                (c (egfx-browser--font-read-family
-                    (format "CJK body font [%s]: " (or egfx-browser-font-cjk "default"))
-                    fams egfx-browser-font-cjk))
-                (ml (egfx-browser--font-read-family
-                     (format "Latin mono font [%s]: " (or egfx-browser-font-mono-latin "default"))
-                     fams egfx-browser-font-mono-latin))
-                (mc (egfx-browser--font-read-family
-                     (format "CJK mono font [%s]: " (or egfx-browser-font-mono-cjk "default"))
-                     fams egfx-browser-font-mono-cjk)))
-           (list "custom" l c ml mc))
-       (list pick))))
+   (progn
+     (egfx-browser--prefs-ensure-hydrated)
+     (let* ((choices (append (mapcar #'car egfx-browser-font-presets) '("custom")))
+            (table (lambda (str pred action)
+                     (if (eq action 'metadata)
+                         `(metadata
+                           (display-sort-function . identity)
+                           (cycle-sort-function . identity)
+                           (annotation-function
+                            . ,(lambda (cand)
+                                 (if (string= cand "custom")
+                                     "  - Pick custom Latin / CJK / Mono font families"
+                                   (format "  - %s"
+                                           (or (plist-get (cdr (assoc cand egfx-browser-font-presets)) :desc)
+                                               ""))))))
+                       (complete-with-action action choices str pred))))
+            (pick (completing-read
+                   (format "Web font preset [%s + %s]: "
+                           (or egfx-browser-font-latin "default")
+                           (or egfx-browser-font-cjk "default"))
+                   table nil t nil nil (car choices))))
+       (when (string-empty-p (string-trim (or pick "")))
+         (user-error "Font selection canceled"))
+       (if (string= pick "custom")
+           (let* ((fams (ignore-errors (sort (cl-remove-duplicates (font-family-list) :test #'equal) #'string<)))
+                  (l (egfx-browser--font-read-family
+                      (format "Latin body font [%s]: " (or egfx-browser-font-latin "default"))
+                      fams egfx-browser-font-latin))
+                  (c (egfx-browser--font-read-family
+                      (format "CJK body font [%s]: " (or egfx-browser-font-cjk "default"))
+                      fams egfx-browser-font-cjk))
+                  (ml (egfx-browser--font-read-family
+                       (format "Latin mono font [%s]: " (or egfx-browser-font-mono-latin "default"))
+                       fams egfx-browser-font-mono-latin))
+                  (mc (egfx-browser--font-read-family
+                       (format "CJK mono font [%s]: " (or egfx-browser-font-mono-cjk "default"))
+                       fams egfx-browser-font-mono-cjk)))
+             (list "custom" l c ml mc))
+         (list pick)))))
+  (egfx-browser--prefs-ensure-hydrated)
   (let* ((entry (and (stringp preset) (cdr (assoc preset egfx-browser-font-presets))))
          (vals (cond
                 ((eq (plist-get entry :dynamic) 'emacs-frame)
@@ -1241,31 +1334,43 @@ buffer where custom fonts are off, activates them on the current site."
                 (t (list :latin (or latin egfx-browser-font-latin)
                          :cjk (or cjk egfx-browser-font-cjk)
                          :mono-latin (or mono-latin egfx-browser-font-mono-latin)
-                         :mono-cjk (or mono-cjk egfx-browser-font-mono-cjk))))))
+                         :mono-cjk (or mono-cjk egfx-browser-font-mono-cjk)))))
+         (saved nil))
     (when (and (stringp (plist-get vals :latin))
                (not (string-empty-p (string-trim (plist-get vals :latin)))))
-      (setq egfx-browser-font-latin (string-trim (plist-get vals :latin))))
+      (setq saved (or (egfx-browser--pref-set 'egfx-browser-font-latin
+                                              (string-trim (plist-get vals :latin)))
+                      saved)))
     (when (and (stringp (plist-get vals :cjk))
                (not (string-empty-p (string-trim (plist-get vals :cjk)))))
-      (setq egfx-browser-font-cjk (string-trim (plist-get vals :cjk))))
+      (setq saved (or (egfx-browser--pref-set 'egfx-browser-font-cjk
+                                              (string-trim (plist-get vals :cjk)))
+                      saved)))
     (when (and (stringp (plist-get vals :mono-latin))
                (not (string-empty-p (string-trim (plist-get vals :mono-latin)))))
-      (setq egfx-browser-font-mono-latin (string-trim (plist-get vals :mono-latin))))
+      (setq saved (or (egfx-browser--pref-set 'egfx-browser-font-mono-latin
+                                              (string-trim (plist-get vals :mono-latin)))
+                      saved)))
     (when (and (stringp (plist-get vals :mono-cjk))
                (not (string-empty-p (string-trim (plist-get vals :mono-cjk)))))
-      (setq egfx-browser-font-mono-cjk (string-trim (plist-get vals :mono-cjk))))
+      (setq saved (or (egfx-browser--pref-set 'egfx-browser-font-mono-cjk
+                                              (string-trim (plist-get vals :mono-cjk)))
+                      saved)))
     ;; Auto-enable on current browser page when interactively selecting a font
     (when (and (called-interactively-p 'any)
-               (derived-mode-p 'egfx-browser-mode)
-               (not (egfx-browser--font-override-effective (current-buffer))))
-      (egfx-browser-font-toggle nil))
+               (derived-mode-p 'egfx-browser-mode))
+      (when (eq egfx-browser-font-override 'never)
+        (egfx-browser--pref-set 'egfx-browser-font-override 'manual))
+      (unless (egfx-browser--font-override-effective (current-buffer))
+        (egfx-browser-font-toggle nil)))
     (egfx-browser--enhance-sync-all t nil)
     (when (called-interactively-p 'any)
-      (message "Web fonts updated: %s + %s (mono: %s + %s)"
+      (message "Web fonts updated: %s + %s (mono: %s + %s) [%s]"
                (or egfx-browser-font-latin "default")
                (or egfx-browser-font-cjk "default")
                (or egfx-browser-font-mono-latin "default")
-               (or egfx-browser-font-mono-cjk "default")))
+               (or egfx-browser-font-mono-cjk "default")
+               (if saved "saved" "session only")))
     (list :latin egfx-browser-font-latin
           :cjk egfx-browser-font-cjk
           :mono-latin egfx-browser-font-mono-latin
@@ -1275,14 +1380,16 @@ buffer where custom fonts are off, activates them on the current site."
   "Clear the persisted custom font preference for the current site."
   (interactive)
   (egfx-browser--ensure-buffer)
-  (if (or egfx-browser--private
-          (not (egfx-browser--store-trackable-url-p egfx-browser--url)))
-      (setq egfx-browser--font-override-local nil)
-    (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
-      (egfx-browser--store-site-pref-set
-       (egfx-browser--origin-of egfx-browser--url)
-       'font-override nil)))
-  (egfx-browser--enhance-sync-buffer (current-buffer) t nil)
+  (let ((orig (and (not egfx-browser--private)
+                   (egfx-browser--store-trackable-url-p egfx-browser--url)
+                   (egfx-browser--origin-of egfx-browser--url))))
+    (if (not orig)
+        (setq egfx-browser--font-override-local nil)
+      (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
+        (egfx-browser--store-site-pref-set orig 'font-override nil)))
+    (egfx-browser--enhance-sync-buffer (current-buffer) t nil)
+    (when orig
+      (egfx-browser--enhance-sync-origin orig egfx-browser--profile-dir (current-buffer))))
   (when (called-interactively-p 'any)
     (message "Reset site custom font override (%s -> global %s)"
              (egfx-browser--origin-of egfx-browser--url)

@@ -17,7 +17,7 @@
 | 键盘浏览与查找 | 无鼠标 Link Hints、滚动、缩放、计数页内查找 | `f`, `F`, `y f`, `j/k/SPC`, `+/-`/`0`, `/`, `N`/`P` | `egfx-browser-hint-follow`, `egfx-browser-find`, `egfx-browser-zoom-in` | `egfx-browser-hint-chars`, `egfx-browser-hints-on-scroll`, `egfx-browser-zoom-step` |
 | 书签、历史与下载 | 内置 SQLite 持久化、Netscape HTML 互通、下载管线 | `b`, `B`, `H`, `D` | `egfx-browser-bookmark-toggle`, `egfx-browser-bookmarks`, `egfx-browser-history`, `egfx-browser-downloads` | `egfx-browser-profile-directory`, `egfx-browser-download-directory` |
 | 隐私、无痕与多 Profile | 无痕标签、多账号隔离 Profile、广告拦截、UA/代理、清数据 | `E`, `A`（`a/t/i/s/c/X/P/O/N/L/K/u/p/r/R`） | `egfx-browser-open-private`, `egfx-browser-open-in-profile`, `egfx-browser-profile-switch`, `egfx-browser-adblock-toggle-site`, `egfx-browser-clear-data` | `egfx-browser-profiles-root`, `egfx-browser-active-profile`, `egfx-browser-adblock-enabled`, `egfx-browser-proxy`, `egfx-browser-user-agent` |
-| 页面增强 | 自适应暗色、阅读模式、自定义 UserScripts / UserStyles | `d`, `R`, `m`, `G u`, `G U` | `egfx-browser-dark-mode-toggle`, `egfx-browser-reader-mode`, `egfx-browser-userscripts-reload` | `egfx-browser-dark-mode`, `egfx-browser-userscripts-directory`, `egfx-browser-userscripts`, `egfx-browser-userstyles` |
+| 页面增强 | 自适应配色、阅读模式、自定义 UserScripts / UserStyles | `d`, `R`, `m`, `G u`, `G U` | `egfx-browser-color-scheme-toggle`, `egfx-browser-reader-mode`, `egfx-browser-userscripts-reload` | `egfx-browser-color-scheme`, `egfx-browser-dark-reader`, `egfx-browser-userscripts-directory`, `egfx-browser-userscripts`, `egfx-browser-userstyles` |
 | 导出与调试 | 打印、PDF、可视/整页截图、DevTools、Console REPL、源码 | `G`（`p/P/s/h/v/c/d/i`）, `I`, `<f12>` | `egfx-browser-export-pdf`, `egfx-browser-screenshot`, `egfx-browser-console`, `egfx-browser-view-source`, `egfx-browser-page-info` | `egfx-browser-console-max-entries` |
 | Emacs 生态融合 | `browse-url` 分流、`bookmark.el`、Org/MD 剪藏、Emacs 编文本框 | `e`, `y o`, `y m`, `y l`, `G b`, `C-x r m`/`b` | `egfx-browser-edit-field`, `egfx-browser-clip-org`, `egfx-browser-clip-markdown`, `egfx-browser-browse-url-install` | `egfx-browser-browse-url-rules`, `egfx-browser-clip-org-file`, `egfx-browser-edit-default-mode` |
 | 交互式速查面板 | 1:1 镜像全部按键的居中浮动速查与点击面板 | `?`, `C-c ;`, 点击顶栏 `≡` | `egfx-browser-menu`, `egfx-browser-session-menu`, `egfx-browser-privacy-menu`, `egfx-browser-tools-menu` | `egfx-browser-menu-display` |
@@ -111,7 +111,7 @@
 | `f` / `F` | `egfx-browser-hint-follow` / `follow-background` | 键盘 Link Hints（前台点击或聚焦输入 / 后台打开链接） |
 | `i`, `M-i` | `egfx-browser-focus-input` | 直接聚焦主文本输入框并进入输入态 |
 | `C-z` | `egfx-browser-toggle-passthrough` | 开关单键透传模式（`ESC`/`C-g` 退出） |
-| `d` | `egfx-browser-dark-mode-toggle` | 切换当前站点暗色模式（`C-u d` 循环全局策略 `auto`/`always`/`never`） |
+| `d` | `egfx-browser-color-scheme-toggle` | 切换当前站点亮/暗配色（`C-u d` 循环全局策略 `auto`/`dark`/`light`） |
 | `R` | `egfx-browser-reader-mode` | 开关页内阅读模式覆盖层（`C-u R` 抽取正文到 Emacs buffer 阅读） |
 | `m` | `egfx-browser-toggle-mute` | 静音 / 取消静音当前标签音频 |
 | `+`/`=`/`s-=`, `-`/`s--`, `0`/`s-0` | `zoom-in` / `out` / `reset` | 放大 / 缩小 / 重置 100%（按域名自动持久化记忆） |
@@ -149,6 +149,7 @@
 | `G p` / `G P` / `G s` / `G h` / `G v` | `print` / `export-pdf` / `screenshot` / `save-page` / `view-source` | 打印 / 导出 PDF / 截图（`C-u` 整页）/ 保存 HTML / 查看源码 |
 | `G c` / `G d` / `G i` | `console` / `devtools` / `page-info` | `*Browser Console*` REPL / 原生 DevTools（`<f12>` 开关，`C-u` 独立窗口/内嵌切换）/ 页面安全信息（`I`） |
 | `G u` / `G U` / `G b` | `userscripts` / `userscripts-reload` / `browse-url-install` | 查看与重载 UserScripts / 安装或卸载 `browse-url` 路由（`C-u` 卸载） |
+| `,`（`G S`）/ `G x` | `settings` / `reset-site` | 查看三层全局偏好与全部站点覆写 / 一键重置当前站点全部覆写 |
 | `?`, `C-c ;` / `h` | `egfx-browser-menu` / `describe-mode` | 弹出 1:1 镜像速查面板 / 标准 Emacs 模式帮助 |
 
 ---
@@ -207,10 +208,14 @@
 
 - **切换 User-Agent**：按 `A u`（`C-u A u` 全局生效），内置 `default`、`chrome-desktop`、`safari-macos`、`firefox-desktop`、`iphone-safari`、`android-chrome` 预设，也支持自定义字符串。切换 UA 时自动清理过期 HTTP 缓存并保留 Cookie 登录态。
 - **配置代理**：按 `A p` 或设置 `egfx-browser-proxy`（支持 `nil` 系统默认、`"direct"` 直连、`http://127.0.0.1:7890`、`socks5://127.0.0.1:1080`），对新开标签生效。
-- **清理浏览数据**：按 `A X` 选择清理范围（`all` / `history` / `cookies` / `cache` / `storage` / `cookies+cache+storage` / `downloads` / `permissions` / `zoom`）与时间范围（全部 / 1 小时 / 24 小时 / 7 天），同步清理 SQLite 与原生 WebView 存储。
+- **清理浏览数据**：按 `A X` 选择清理范围（`all` / `history` / `cookies` / `cache` / `storage` / `cookies+cache+storage` / `downloads` / `permissions` / `zoom` / `site-prefs`）与时间范围（全部 / 1 小时 / 24 小时 / 7 天），同步清理 SQLite 与原生 WebView 存储。
 
-### 4.5 UserScripts、UserStyles、暗色模式与阅读模式
+### 4.5 三层设置体系、UserScripts、暗色模式与阅读模式
 
+- **三层设置与持久化模型（`,`、`I`、`G x`）**：
+  - **第一层（全局偏好）**：交互修改的全局设置（`C-u d`、`G D`、`C-u a`、`G f`、`M y`、`A t`、`A P`、`C-u A u`、`A p`）在 `egfx-browser-persist-settings` 为 `t`（默认）时自动持久化到默认 Profile 存储。重启恢复采用三方基线比对，你在 `init.el` 中修改过的新值始终优先。按 `,`（`egfx-browser-settings`）可一眼查看全部全局项来源（`[saved]` / `[init.el]` / `[default]`）与所有站点覆写清单，按 `R` 或运行 `M-x egfx-browser-settings-reset` 一键还原为 `init.el` 基线。
+  - **第二层（站点覆写）**：单站暗色（`d`）、单站字体（`a`）、缩放（`+`/`-`/`0`）、单站广告放行（`A a`）与站点权限按域名 origin 持久化在当前 Profile 的 `browser.sqlite`，修改时立即同步同域名下所有已打开标签。菜单标签（`[dark/dr, site]` 与 `[dark/dr, auto]`）和 `I`（Page Info）明确标出状态来源；按 `G x`（`egfx-browser-reset-site`）一键清除当前站全部覆写。
+  - **第三层（标签瞬时态）**：静音（`m`）、阅读模式（`R`）、透传（`C-z`）、单标签隐藏顶栏（`M h`）、单标签 UA（`A u`）与无痕标签（`E`）内的一切覆写均只驻留当前 buffer 内存，不落盘。
 - **UserScripts / UserStyles 磁盘自动发现**：把脚本放入 `egfx-browser-userscripts-directory`（默认 `~/.emacs.d/egfx-browser/userscripts/`），命名以 `.user.js` 或 `.user.css` 结尾，支持标准头注释：
 
 ```javascript
@@ -223,7 +228,7 @@ console.log("egfx-browser userscript active");
 ```
 
 改完文件后按 `G U`（`egfx-browser-userscripts-reload`）即刻热重载，按 `G u` 查看全部生效脚本与样式。
-- **原生优先暗色模式 + 内置 Dark Reader 引擎（`d`、`G D`）**：默认 `egfx-browser-dark-mode` 为 `'auto`（跟随 Emacs 主题明暗），引擎 `egfx-browser-dark-mode-engine` 默认 `'darkreader`（原生暗色站如 GitHub、crates.io、MDN 直接走系统 `prefers-color-scheme: dark` 原版暗色，0 篡改；纯浅色站自动启用内置 MIT 开源 Dark Reader 动态引擎，按感知色阶重算对比度并可调亮度/对比度/护眼暖色 `sepia`）。按 `d` 记住单站明暗，`C-u d` 切全局策略，`G D` 随时切换引擎（`'darkreader` / `'native` / `'force-darkreader`）。
+- **原生优先暗色与内置 Dark Reader（`d`、`G D`）**：默认 `egfx-browser-color-scheme` 为 `'auto`（跟随 Emacs 主题明暗），`egfx-browser-dark-reader` 默认 `'auto`（原生暗色站如 GitHub、crates.io、MDN 直接走系统 `prefers-color-scheme: dark` 原版暗色，0 篡改；纯浅色站自动启用内置 MIT 开源 Dark Reader 动态引擎，可通过 `egfx-browser-dark-reader-options` 微调 `:brightness`、`:contrast`、`:sepia`）。按 `d` 为单站切反色，再按一次切回与全局一致时自动清除覆盖恢复 `auto`；`C-u d` 切全局策略（`'auto` / `'dark` / `'light`），`G D` 随时切换 Dark Reader（`'auto` / `'force` / `nil`）；在 `*Browser Settings*`（`,`）站点行上可按 `d` 清配色、`f` 清字体、`x` 整行重置。
 - **内置中英文网页字体插件（`a`、`G f`、`G r`）**：按 `a` 一键把当前站点的正文与代码块切换为你配置的中英文字体并按域名持久化记住（`C-u a` 切换全局默认开启 `'always` / 按需 `'manual`），地址栏亮出 `Aa` 徽标；内置图标字体 / PUA 图标字符 / SVG / KaTeX / MathJax 双重保护，换字体绝不把图标变成方框 `□`。默认字族变量为 `nil`（沿用系统中性回退栈）；按 `G f` 可随时切换预设（`pragmata-wenkai`、`emacs-frame` 自动同步 Emacs 当前字体、`inter-pingfang`、`georgia-songti`、`jetbrains-wenkai`）或从系统已装字体交互式自选，即时生效无需刷页。
 - **阅读模式（`R`）**：按 `R` 在页内展开采用你所配字体栈的净读视图，再按 `R` 无刷新退出；按 `C-u R` 把抽取后的文章直接导入原生 Emacs buffer 阅读。
 
@@ -264,10 +269,10 @@ console.log("egfx-browser userscript active");
 
 ## 6. 常用配置参考（`defcustom`）
 
-- **外观、暗色与自定义字体**：`egfx-browser-tab-style`（`'compact`/`'fixed`/`'sidebar`/`'popover`/`'none`）、`egfx-browser-sidebar-width`（`28`）、`egfx-browser-sidebar-side`（`'left`/`'right`）、`egfx-browser-tab-max-width`（`24`，设为 `nil` 时在 `'fixed` 下平分整栏）、`egfx-browser-popover-auto-search`（`t`）、`egfx-browser-menu-display`（`'child-frame`/`'side-window`）、`egfx-browser-dark-mode`（`'auto`/`'always`/`'never`）、`egfx-browser-dark-mode-engine`（`'darkreader`/`'native`/`'force-darkreader`）、`egfx-browser-dark-mode-brightness`（`100`）、`egfx-browser-dark-mode-contrast`（`100`）、`egfx-browser-dark-mode-sepia`（`0`）、`egfx-browser-font-override`（`'manual`/`'always`/`'never`）、`egfx-browser-font-latin`、`egfx-browser-font-cjk`、`egfx-browser-font-mono-latin`、`egfx-browser-font-mono-cjk`、`egfx-browser-font-scale`、`egfx-browser-font-line-height`、`egfx-browser-font-presets`。
+- **外观、配色与自定义字体**：`egfx-browser-tab-style`（`'compact`/`'fixed`/`'sidebar`/`'popover`/`'none`）、`egfx-browser-sidebar-width`（`28`）、`egfx-browser-sidebar-side`（`'left`/`'right`）、`egfx-browser-tab-max-width`（`24`，设为 `nil` 时在 `'fixed` 下平分整栏）、`egfx-browser-popover-auto-search`（`t`）、`egfx-browser-menu-display`（`'child-frame`/`'side-window`）、`egfx-browser-color-scheme`（`'auto`/`'dark`/`'light`）、`egfx-browser-dark-reader`（`'auto`/`'force`/`nil`）、`egfx-browser-dark-reader-options`（`'(:brightness 100 :contrast 100 :sepia 0)`）、`egfx-browser-font-override`（`'manual`/`'always`/`'never`）、`egfx-browser-font-latin`、`egfx-browser-font-cjk`、`egfx-browser-font-mono-latin`、`egfx-browser-font-mono-cjk`、`egfx-browser-font-scale`、`egfx-browser-font-line-height`、`egfx-browser-font-presets`。
 - **导航与搜索**：`egfx-browser-home-url`、`egfx-browser-search-url-format`、`egfx-browser-search-engines`、`egfx-browser-new-window-in-background`、`egfx-browser-external-browser-function`。
 - **交互与焦点**：`egfx-browser-auto-focus`（`t`）、`egfx-browser-scroll-step`（`80`）、`egfx-browser-zoom-step`（`0.1`）、`egfx-browser-hint-chars`、`egfx-browser-hints-on-scroll`（`'reposition`/`'cancel`）、`egfx-browser-find-case-sensitive`、`egfx-browser-next-page-patterns`、`egfx-browser-prev-page-patterns`。
-- **存储、会话、登录态导入与休眠**：`egfx-browser-profile-directory`、`egfx-browser-profiles-root`、`egfx-browser-active-profile`、`egfx-browser-cookie-import-browser`（`'auto`）、`egfx-browser-cookie-import-profile`（`"Default"`）、`egfx-browser-cookie-sync-domains`、`egfx-browser-download-directory`、`egfx-browser-closed-tabs-max`（`50`）、`egfx-browser-auto-save-session`（`t`）、`egfx-browser-auto-suspend-minutes`（`nil`）。
+- **存储、会话、登录态导入与休眠**：`egfx-browser-profile-directory`、`egfx-browser-profiles-root`、`egfx-browser-active-profile`、`egfx-browser-persist-settings`（`t`）、`egfx-browser-cookie-import-browser`（`'auto`）、`egfx-browser-cookie-import-profile`（`"Default"`）、`egfx-browser-cookie-sync-domains`、`egfx-browser-download-directory`、`egfx-browser-closed-tabs-max`（`50`）、`egfx-browser-auto-save-session`（`t`）、`egfx-browser-auto-suspend-minutes`（`nil`）。
 - **隐私、网络与脚本**：`egfx-browser-adblock-enabled`（`t`）、`egfx-browser-adblock-custom-rules`、`egfx-browser-adblock-allowlist`、`egfx-browser-user-agent`、`egfx-browser-user-agent-presets`、`egfx-browser-proxy`、`egfx-browser-permission-policy`（`'ask`/`'deny`/`'allow`）、`egfx-browser-file-chooser-style`（`'native`/`'emacs`）、`egfx-browser-dialog-handler`、`egfx-browser-userscripts`、`egfx-browser-userstyles`、`egfx-browser-userscripts-directory`。
 - **生态集成与调试**：`egfx-browser-browse-url-rules`、`egfx-browser-browse-url-default-action`、`egfx-browser-browse-url-fallback`、`egfx-browser-clip-org-file`、`egfx-browser-edit-default-mode`、`egfx-browser-edit-focus-web-on-commit`、`egfx-browser-console-max-entries`（`500`）、`egfx-browser-message-hook`。
 

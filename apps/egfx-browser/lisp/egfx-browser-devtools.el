@@ -441,7 +441,7 @@ supported."
         (egfx-browser--notify "Docked Web Inspector (%s)" engine)))
      (res
       (when (called-interactively-p 'any)
-        (if (eq engine 'wkwebview)
+        (if (memq engine '(wkwebview webkitgtk))
             (egfx-browser--notify "Opened Web Inspector (C-u <f12> to detach/dock)")
           (egfx-browser--notify "Opened native DevTools (%s)" engine))))
      (t

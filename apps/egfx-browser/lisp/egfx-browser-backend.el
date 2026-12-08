@@ -178,7 +178,8 @@ Optional FEATURES overrides `system-configuration-features' for testing."
 
 (defun egfx-browser--encode-init-args (profile-dir download-dir file-chooser-style
                                                    &optional ephemeral user-agent proxy
-                                                   color-scheme)
+                                                   color-scheme color-scheme-default
+                                                   color-scheme-overrides)
   "Encode structured `init_args' for the native `egfx-webview' provider."
   (let ((lines nil))
     (when (and (not ephemeral) (stringp profile-dir) (not (string-empty-p profile-dir)))
@@ -195,11 +196,20 @@ Optional FEATURES overrides `system-configuration-features' for testing."
       (push (concat "proxy=" (replace-regexp-in-string "[\r\n]+" "" proxy)) lines))
     (when (and (stringp color-scheme) (not (string-empty-p color-scheme)))
       (push (concat "color_scheme=" (replace-regexp-in-string "[\r\n]+" "" color-scheme)) lines))
+    (when (and (stringp color-scheme-default) (not (string-empty-p color-scheme-default)))
+      (push (concat "color_scheme_default="
+                    (replace-regexp-in-string "[\r\n]+" "" color-scheme-default))
+            lines))
+    (when (and (stringp color-scheme-overrides) (not (string-empty-p color-scheme-overrides)))
+      (push (concat "color_scheme_overrides="
+                    (replace-regexp-in-string "[\r\n]+" "," color-scheme-overrides))
+            lines))
     (mapconcat #'identity (nreverse lines) "\n")))
 
 (defun egfx-browser--mount-canvas (window profile-dir on-event
                                           &optional download-dir file-chooser-style
-                                          ephemeral user-agent proxy color-scheme)
+                                          ephemeral user-agent proxy color-scheme
+                                          color-scheme-default color-scheme-overrides)
   "Mount an `egfx-canvas' hosting `egfx-webview' in WINDOW.
 PROFILE-DIR selects persistent cookie/storage location, DOWNLOAD-DIR sets the
 default download destination, FILE-CHOOSER-STYLE selects `native' or `emacs'
@@ -241,7 +251,8 @@ available."
         (ignore-errors (make-directory download-dir t)))
       (let* ((init-args (egfx-browser--encode-init-args
                          profile-dir download-dir file-chooser-style
-                         ephemeral user-agent proxy color-scheme))
+                         ephemeral user-agent proxy color-scheme
+                         color-scheme-default color-scheme-overrides))
              (safe-on-event
               (when (functionp on-event)
                 (lambda (ev)
@@ -255,6 +266,7 @@ available."
                   :in window
                   :backend backend
                   :fallback (if use-mock '(mock) '(ascii))
+                  :background (if (equal color-scheme "light") "#ffffff" "#181a1b")
                   :native-renderer 'egfx-webview
                   :native-args init-args
                   :multi-window 'active-only

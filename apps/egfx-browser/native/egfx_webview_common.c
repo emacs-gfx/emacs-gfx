@@ -291,3 +291,200 @@ egfx_wv_fnv1a_64 (const char *s)
 	}
 	return h;
 }
+
+static char
+wv_ascii_lower (char c)
+{
+	return (c >= 'A' && c <= 'Z') ? (char) (c + ('a' - 'A')) : c;
+}
+
+static bool
+wv_strncaseeq (const char *a, const char *b, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		if (wv_ascii_lower(a[i]) != wv_ascii_lower(b[i]))
+			return false;
+	}
+	return true;
+}
+
+void
+egfx_wv_scheme_policy_init (egfx_wv_scheme_policy_t *p)
+{
+	if (!p)
+		return;
+	snprintf(p->default_scheme, sizeof p->default_scheme, "auto");
+	p->overrides = NULL;
+}
+
+void
+egfx_wv_scheme_policy_free (egfx_wv_scheme_policy_t *p)
+{
+	if (!p)
+		return;
+	free(p->overrides);
+	p->overrides = NULL;
+	p->default_scheme[0] = '\0';
+}
+
+void
+egfx_wv_scheme_policy_set (egfx_wv_scheme_policy_t *p,
+                           const char *default_scheme,
+                           const char *overrides)
+{
+	if (!p)
+		return;
+	if (default_scheme && strcmp(default_scheme, "dark") == 0)
+		snprintf(p->default_scheme, sizeof p->default_scheme, "dark");
+	else if (default_scheme && strcmp(default_scheme, "light") == 0)
+		snprintf(p->default_scheme, sizeof p->default_scheme, "light");
+	else
+		snprintf(p->default_scheme, sizeof p->default_scheme, "auto");
+
+	free(p->overrides);
+	p->overrides = NULL;
+	if (overrides && overrides[0]) {
+		size_t len = strlen(overrides);
+		char *copy = malloc(len + 1);
+		if (copy) {
+			memcpy(copy, overrides, len + 1);
+			p->overrides = copy;
+		}
+	}
+}
+
+bool
+egfx_wv_url_scheme_key (const char *url, char *out, size_t out_cap)
+{
+	if (!url || !out || out_cap < 2)
+		return false;
+	out[0] = '\0';
+
+	bool is_https = false;
+	const char *p = NULL;
+	if (wv_strncaseeq(url, "https://", 8)) {
+		is_https = true;
+		p = url + 8;
+	} else if (wv_strncaseeq(url, "http://", 7)) {
+		is_https = false;
+		p = url + 7;
+	} else {
+		return false;
+	}
+
+	const char *auth_end = p;
+	while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#')
+		auth_end++;
+
+	/* Strip optional userinfo@ prefix. */
+	const char *at = NULL;
+	for (const char *q = p; q < auth_end; q++) {
+		if (*q == '@')
+			at = q;
+	}
+	if (at)
+		p = at + 1;
+	if (p >= auth_end)
+		return false;
+
+	const char *host = p;
+	const char *host_end = auth_end;
+	const char *port = NULL;
+	const char *port_end = NULL;
+
+	if (*p == '[') {
+		const char *rb = memchr(p, ']', (size_t) (auth_end - p));
+		if (!rb || rb == p + 1)
+			return false;
+		host_end = rb + 1;
+		if (host_end < auth_end) {
+			if (*host_end != ':')
+				return false;
+			port = host_end + 1;
+			port_end = auth_end;
+		}
+	} else {
+		const char *colon = memchr(p, ':', (size_t) (auth_end - p));
+		if (colon) {
+			host_end = colon;
+			port = colon + 1;
+			port_end = auth_end;
+		}
+	}
+
+	size_t hlen = (size_t) (host_end - host);
+	if (hlen == 0)
+		return false;
+
+	size_t plen = 0;
+	if (port && port_end > port) {
+		plen = (size_t) (port_end - port);
+		for (size_t i = 0; i < plen; i++) {
+			if (port[i] < '0' || port[i] > '9')
+				return false;
+		}
+		if ((!is_https && plen == 2 && memcmp(port, "80", 2) == 0)
+		    || (is_https && plen == 3 && memcmp(port, "443", 3) == 0))
+			plen = 0;
+	}
+
+	size_t need = hlen + (plen > 0 ? 1 + plen : 0);
+	if (need + 1 > out_cap)
+		return false;
+
+	for (size_t i = 0; i < hlen; i++)
+		out[i] = wv_ascii_lower(host[i]);
+	if (plen > 0) {
+		out[hlen] = ':';
+		memcpy(out + hlen + 1, port, plen);
+	}
+	out[need] = '\0';
+	return true;
+}
+
+const char *
+egfx_wv_scheme_policy_resolve (const egfx_wv_scheme_policy_t *p, const char *url)
+{
+	const char *fallback = (p && p->default_scheme[0]) ? p->default_scheme : "auto";
+	if (!p || !p->overrides || !p->overrides[0] || !url || !url[0])
+		return fallback;
+
+	char key[256];
+	if (!egfx_wv_url_scheme_key(url, key, sizeof key))
+		return fallback;
+	size_t klen = strlen(key);
+
+	const char *cur = p->overrides;
+	while (*cur) {
+		while (*cur == ',' || *cur == ';' || *cur == '\n' || *cur == '\r'
+		       || *cur == ' ' || *cur == '\t')
+			cur++;
+		if (!*cur)
+			break;
+		const char *end = cur;
+		while (*end && *end != ',' && *end != ';' && *end != '\n' && *end != '\r')
+			end++;
+		const char *eq = memchr(cur, '=', (size_t) (end - cur));
+		if (eq && eq > cur && eq + 1 < end) {
+			const char *ke = eq;
+			while (ke > cur && (ke[-1] == ' ' || ke[-1] == '\t'))
+				ke--;
+			const char *vs = eq + 1;
+			while (vs < end && (*vs == ' ' || *vs == '\t'))
+				vs++;
+			const char *ve = end;
+			while (ve > vs && (ve[-1] == ' ' || ve[-1] == '\t'))
+				ve--;
+			size_t eklen = (size_t) (ke - cur);
+			size_t evlen = (size_t) (ve - vs);
+			if (eklen == klen && wv_strncaseeq(cur, key, klen)) {
+				if (evlen == 4 && wv_strncaseeq(vs, "dark", 4))
+					return "dark";
+				if (evlen == 5 && wv_strncaseeq(vs, "light", 5))
+					return "light";
+			}
+		}
+		cur = end;
+	}
+	return fallback;
+}

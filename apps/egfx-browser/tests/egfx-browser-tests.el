@@ -26,8 +26,16 @@
           (egfx-browser-proxy nil)
           (egfx-browser-userscripts nil)
           (egfx-browser-userstyles nil)
-          (egfx-browser-dark-mode 'auto)
-          (egfx-browser-dark-mode-stylesheet t)
+          (egfx-browser-color-scheme 'auto)
+          (egfx-browser-dark-reader 'auto)
+          (egfx-browser-dark-reader-options '(:brightness 100 :contrast 100 :sepia 0))
+          (egfx-browser-font-override 'manual)
+          (egfx-browser-font-latin nil)
+          (egfx-browser-font-cjk nil)
+          (egfx-browser-font-mono-latin nil)
+          (egfx-browser-font-mono-cjk nil)
+          (egfx-browser-tab-style 'compact)
+          (egfx-browser-persist-settings t)
           (egfx-browser-browse-url-rules nil)
           (egfx-browser-browse-url-default-action 'egfx-browser)
           (egfx-browser-browse-url-fallback nil)
@@ -48,7 +56,7 @@
                     (or (member (buffer-name b)
                                 '("*Browser Bookmarks*" "*Browser History*"
                                   "*Browser Tabs*" "*Browser Downloads*"
-                                  "*Browser UserScripts*"
+                                  "*Browser UserScripts*" "*Browser Settings*"
                                   "*egfx-browser-info*" "*egfx-browser-permissions*"
                                   "*egfx-browser-cookies*" "*egfx-browser-doctor*"))
                         (string-prefix-p "*Browser Console:" (buffer-name b))
@@ -684,7 +692,7 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
     (should (eq (lookup-key egfx-browser-mode-map (kbd "[ [")) #'egfx-browser-prev-page))
     (should (eq (lookup-key egfx-browser-mode-map (kbd "] ]")) #'egfx-browser-next-page))
     (should (eq (lookup-key egfx-browser-mode-map (kbd "g")) #'egfx-browser-reload))
-    (should (eq (lookup-key egfx-browser-mode-map (kbd "d")) #'egfx-browser-dark-mode-toggle))
+    (should (eq (lookup-key egfx-browser-mode-map (kbd "d")) #'egfx-browser-color-scheme-toggle))
     (should (eq (lookup-key egfx-browser-mode-map (kbd "R")) #'egfx-browser-reader-mode))
     (should (eq (lookup-key egfx-browser-mode-map (kbd "<f12>")) #'egfx-browser-devtools))
     (should (eq (lookup-key egfx-browser-mode-map (kbd "?")) #'egfx-browser-menu))
@@ -729,32 +737,32 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
       (should (= (length (plist-get listed :scripts)) 2))
       (should (= (length (plist-get listed :styles)) 2))
       (should (get-buffer "*Browser UserScripts*")))
-    ;; Adaptive dark mode: global cycle & per-origin persistence vs private tab
+    ;; Adaptive color scheme: global cycle & per-host persistence vs private tab
     (let ((buf (egfx-browser-open "https://docs.example/guide")))
       (with-current-buffer buf
-        (should (eq (egfx-browser-dark-mode-toggle t) 'always))
-        (should (eq (plist-get (egfx-browser-state) :dark-mode) 'dark))
-        (should (eq (egfx-browser-dark-mode-toggle t) 'never))
-        (should (eq (plist-get (egfx-browser-state) :dark-mode) 'light))
-        ;; Per-site override forces dark for docs.example even when global is `never'
-        (should (eq (egfx-browser-dark-mode-toggle) 'dark))
-        (should (eq (plist-get (egfx-browser-state) :dark-mode) 'dark))
+        (should (eq (egfx-browser-color-scheme-toggle t) 'dark))
+        (should (eq (plist-get (egfx-browser-state) :color-scheme) 'dark))
+        (should (eq (egfx-browser-color-scheme-toggle t) 'light))
+        (should (eq (plist-get (egfx-browser-state) :color-scheme) 'light))
+        ;; Per-site override forces dark for docs.example even when global is `light'
+        (should (eq (egfx-browser-color-scheme-toggle) 'dark))
+        (should (eq (plist-get (egfx-browser-state) :color-scheme) 'dark))
         ;; Reader mode request dispatches cleanly
         (should (integerp (egfx-browser-reader-mode)))
         (should (integerp (egfx-browser-reader-mode t))))
-      ;; Second standard tab on same origin inherits persisted per-site dark override
+      ;; Second standard tab on same host inherits persisted per-site dark override
       (let ((buf2 (egfx-browser-open "https://docs.example/other")))
-        (should (eq (plist-get (egfx-browser-state buf2) :dark-mode) 'dark))
+        (should (eq (plist-get (egfx-browser-state buf2) :color-scheme) 'dark))
         (kill-buffer buf2))
       ;; Private tab does not read or overwrite persisted site override
       (let ((priv (egfx-browser-open-private "https://docs.example/secret")))
         (with-current-buffer priv
-          (should (eq (plist-get (egfx-browser-state) :dark-mode) 'light))
-          (should (eq (egfx-browser-dark-mode-toggle) 'dark))
-          (should (eq (plist-get (egfx-browser-state) :dark-mode) 'dark)))
+          (should (eq (plist-get (egfx-browser-state) :color-scheme) 'light))
+          (should (eq (egfx-browser-color-scheme-toggle) 'dark))
+          (should (eq (plist-get (egfx-browser-state) :color-scheme) 'dark)))
         (kill-buffer priv))
       ;; Global cycle returns cleanly to `auto'
-      (should (eq (egfx-browser-dark-mode-toggle t) 'auto)))))
+      (should (eq (egfx-browser-color-scheme-toggle t) 'auto)))))
 
 (ert-deftest egfx-browser-test-devtools-console-exports-and-source ()
   (egfx-browser-test--with-profile
@@ -1066,9 +1074,9 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
               (should-not (egfx-browser-adblock-toggle-site))
               (should-not (string-match-p "AD-OFF" (egfx-browser-test--header-line)))
               (should (= select-calls 0))
-              ;; Zoom, dark-mode, and *Browser Tabs* refresh stay SQLite-read-free.
+              ;; Zoom, color-scheme, and *Browser Tabs* refresh stay SQLite-read-free.
               (egfx-browser-zoom-in)
-              (should (memq (egfx-browser-dark-mode-toggle) '(dark light)))
+              (should (memq (egfx-browser-color-scheme-toggle) '(dark light)))
               (let ((tabs-buf (egfx-browser-tabs)))
                 (should (buffer-live-p tabs-buf))
                 (with-current-buffer tabs-buf
@@ -1327,8 +1335,8 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
   (should-not (default-value 'egfx-browser-font-mono-latin))
   (should-not (default-value 'egfx-browser-font-mono-cjk))
   (egfx-browser-test--with-profile
-    (let ((egfx-browser-dark-mode 'always)
-          (egfx-browser-dark-mode-engine 'darkreader)
+    (let ((egfx-browser-color-scheme 'dark)
+          (egfx-browser-dark-reader 'auto)
           (egfx-browser-font-override 'manual)
           (egfx-browser-font-latin "PragmataPro")
           (egfx-browser-font-cjk "LXGW WenKai")
@@ -1345,11 +1353,10 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
                                    (string-match-p "if(!window\\.DarkReader){" (car (nth 2 c)))))
                             calls)))
               (should dr-pushed))
-            ;; Dark engine switcher updates state cleanly
-            (should (eq (egfx-browser-dark-mode-engine-set 'native) 'native))
-            (should-not egfx-browser-dark-mode-stylesheet)
-            (should (eq (egfx-browser-dark-mode-engine-set 'darkreader) 'darkreader))
-            (should egfx-browser-dark-mode-stylesheet)
+            ;; Dark Reader switcher updates state cleanly
+            (should-not (egfx-browser-dark-reader-set nil))
+            (should (eq (egfx-browser-dark-reader-set 'force) 'force))
+            (should (eq (egfx-browser-dark-reader-set 'auto) 'auto))
             ;; Per-site custom font toggle (`a') persists in SQLite, shows `Aa' badge,
             ;; and emits quoted font stacks + localized aliases via `applyFont'
             (should (eq (lookup-key egfx-browser-mode-map (kbd "a")) #'egfx-browser-font-toggle))
@@ -1437,11 +1444,11 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
             ;; Per-site toggle can still opt out individually when global is `always'
             (should-not (egfx-browser-font-toggle nil))
             (should-not (string-match-p "\\bAa\\b" (egfx-browser-test--header-line)))
-            ;; Reset site dark mode returns to global policy
-            (should (eq (egfx-browser-dark-mode-toggle) 'light))
-            (should (eq (plist-get (egfx-browser-state) :dark-mode) 'light))
-            (should (egfx-browser-dark-mode-reset-site))
-            (should (eq (plist-get (egfx-browser-state) :dark-mode) 'dark))))))))
+            ;; Reset site color scheme returns to global policy
+            (should (eq (egfx-browser-color-scheme-toggle) 'light))
+            (should (eq (plist-get (egfx-browser-state) :color-scheme) 'light))
+            (should (egfx-browser-color-scheme-reset-site))
+            (should (eq (plist-get (egfx-browser-state) :color-scheme) 'dark))))))))
 
 (ert-deftest egfx-browser-test-audit-safety-and-private-guards ()
   (egfx-browser-test--with-profile
@@ -1971,27 +1978,30 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
               (should-not found-close)))
           (kill-buffer b2)
           (kill-buffer b1)))
-      ;; 2. Live dark-mode toggle sends lightweight `applyDarkMode(...,true)' WITHOUT
-      ;;    352 KB darkreader.js prefix, and `egfx:need-darkreader' injects UMD-guarded bundle on demand
-      (let* ((egfx-browser-dark-mode 'never)
-             (egfx-browser-dark-mode-engine 'darkreader)
+      ;; 2. Live color-scheme toggle updates native policy + scheme directly and sends
+      ;;    lightweight `applyDarkMode' WITHOUT 352 KB darkreader.js prefix, while
+      ;;    `egfx:need-darkreader' injects UMD-guarded bundle on demand
+      (let* ((egfx-browser-color-scheme 'light)
+             (egfx-browser-dark-reader 'auto)
              (buf (egfx-browser-open "https://fast-dark.example/")))
         (with-current-buffer buf
           (setq calls nil)
-          (should (eq (egfx-browser-dark-mode-toggle) 'dark))
+          (should (eq (egfx-browser-color-scheme-toggle) 'dark))
+          (should (cl-some (lambda (c)
+                             (and (eq (nth 1 c) 'set-color-scheme-policy)
+                                  (equal (nth 0 (nth 2 c)) "light")
+                                  (string-match-p "fast-dark\\.example=dark"
+                                                  (nth 1 (nth 2 c)))))
+                           calls))
+          (should (cl-some (lambda (c)
+                             (and (eq (nth 1 c) 'set-color-scheme)
+                                  (equal (car (nth 2 c)) "dark")))
+                           calls))
           (let* ((eval-call (cl-find-if (lambda (c) (eq (nth 1 c) 'eval-js)) calls))
-                 (eval-js (and eval-call (nth 1 (nth 2 eval-call))))
-                 (eval-id (and eval-call (nth 0 (nth 2 eval-call)))))
+                 (eval-js (and eval-call (nth 1 (nth 2 eval-call)))))
             (should (stringp eval-js))
             (should (string-match-p "applyDarkMode(\"dark\",\"darkreader\"" eval-js))
-            (should (< (length eval-js) 512))
-            ;; Responding with "need-scheme" dispatches `set-color-scheme' + second `applyDarkMode'
-            (setq calls nil)
-            (funcall emit buf (list :type 'js-result :id eval-id :ok t :value "need-scheme"))
-            (should (cl-some (lambda (c)
-                               (and (eq (nth 1 c) 'set-color-scheme)
-                                    (equal (car (nth 2 c)) "dark")))
-                             calls)))
+            (should (< (length eval-js) 512)))
           ;; On-demand `egfx:need-darkreader' injects AMD-safe UMD-guarded Dark Reader source
           (setq calls nil)
           (funcall emit buf (list :type 'web-message :message "egfx:need-darkreader"))
@@ -2357,6 +2367,257 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
                        (regexp-quote "#+begin_src\nplain1\nplain2\n#+end_src")
                        org)))))
         (kill-buffer buf)))))
+
+(ert-deftest egfx-browser-test-three-tier-settings-persistence-and-origin-sync ()
+  (should (eq (lookup-key egfx-browser-mode-map (kbd ",")) #'egfx-browser-settings))
+  (should (eq (default-value 'egfx-browser-persist-settings) t))
+  (egfx-browser-test--with-profile
+    ;; 1. Tier-1 interactive global preferences persist across simulated restart
+    ;;    and respect 3-way `init.el' edits.
+    (let ((b0 (egfx-browser-open "https://persist.example/")))
+      (with-current-buffer b0
+        (egfx-browser-font-set "pragmata-wenkai")
+        (should (eq (egfx-browser-font-toggle t) 'always))
+        (should (eq (egfx-browser-color-scheme-toggle t) 'dark))
+        (should-not (egfx-browser-dark-reader-set nil))
+        (should (eq (egfx-browser-tab-style-set 'sidebar) 'sidebar))
+        (should-not (egfx-browser-adblock-toggle))
+        (egfx-browser-set-user-agent "chrome-desktop" t)
+        (egfx-browser-set-proxy "http://127.0.0.1:7890")
+        (egfx-browser-profile-create "work")
+        (should (equal (egfx-browser-profile-switch "work") "work")))
+      (kill-buffer b0))
+    ;; Copy SQLite files to simulate a fresh Emacs process loading the same store
+    (when (and (fboundp 'sqlite-available-p) (sqlite-available-p))
+      (let ((p2 (make-temp-file "egfx-browser-test-restart-" t))
+            (p3 (make-temp-file "egfx-browser-test-initwin-" t)))
+        (unwind-protect
+            (progn
+              (dolist (f (directory-files egfx-browser-profile-directory t "\\`browser\\.sqlite"))
+                (copy-file f (expand-file-name (file-name-nondirectory f) p2) t)
+                (copy-file f (expand-file-name (file-name-nondirectory f) p3) t))
+              ;; Simulated restart with unchanged startup defaults -> restores ALL saved globals
+              (let ((egfx-browser-profile-directory p2)
+                    (egfx-browser-color-scheme 'auto)
+                    (egfx-browser-dark-reader 'auto)
+                    (egfx-browser-font-override 'manual)
+                    (egfx-browser-font-latin nil)
+                    (egfx-browser-font-cjk nil)
+                    (egfx-browser-font-mono-latin nil)
+                    (egfx-browser-font-mono-cjk nil)
+                    (egfx-browser-tab-style 'compact)
+                    (egfx-browser-adblock-enabled t)
+                    (egfx-browser-active-profile "default")
+                    (egfx-browser-user-agent nil)
+                    (egfx-browser-proxy nil))
+                (let ((data (egfx-browser-settings)))
+                  (should (equal egfx-browser-font-latin "PragmataPro"))
+                  (should (equal egfx-browser-font-cjk "LXGW WenKai"))
+                  (should (equal egfx-browser-font-mono-latin "PragmataPro"))
+                  (should (equal egfx-browser-font-mono-cjk "LXGW WenKai Mono"))
+                  (should (eq egfx-browser-font-override 'always))
+                  (should (eq egfx-browser-color-scheme 'dark))
+                  (should-not egfx-browser-dark-reader)
+                  (should (eq egfx-browser-tab-style 'sidebar))
+                  (should-not egfx-browser-adblock-enabled)
+                  (should (equal egfx-browser-active-profile "work"))
+                  (should (stringp egfx-browser-user-agent))
+                  (should (equal egfx-browser-proxy "http://127.0.0.1:7890"))
+                  (let ((font-row (cl-find "font-latin" (plist-get data :global)
+                                           :key (lambda (x) (plist-get x :key)) :test #'equal)))
+                    (should (eq (plist-get font-row :source) 'saved))))
+                ;; `egfx-browser-settings-reset' restores startup baselines
+                (should (> (egfx-browser-settings-reset) 0))
+                (should (eq egfx-browser-color-scheme 'auto))
+                (should (eq egfx-browser-dark-reader 'auto))
+                (should-not egfx-browser-font-latin)
+                (should (eq egfx-browser-tab-style 'compact))
+                (should egfx-browser-adblock-enabled)
+                (should (equal egfx-browser-active-profile "default")))
+              ;; Simulated restart where user edited `init.el' (`tab-style' -> `popover'):
+              ;; `init.el' edit wins for `tab-style', while untouched globals still restore!
+              (let ((egfx-browser-profile-directory p3)
+                    (egfx-browser-color-scheme 'auto)
+                    (egfx-browser-dark-reader 'auto)
+                    (egfx-browser-font-override 'manual)
+                    (egfx-browser-font-latin nil)
+                    (egfx-browser-font-cjk nil)
+                    (egfx-browser-font-mono-latin nil)
+                    (egfx-browser-font-mono-cjk nil)
+                    (egfx-browser-tab-style 'popover)
+                    (egfx-browser-adblock-enabled t)
+                    (egfx-browser-active-profile "default")
+                    (egfx-browser-user-agent nil)
+                    (egfx-browser-proxy nil))
+                (let ((data (egfx-browser-settings)))
+                  (should (eq egfx-browser-tab-style 'popover))
+                  (should (equal egfx-browser-font-latin "PragmataPro"))
+                  (should (eq egfx-browser-color-scheme 'dark))
+                  (let ((tab-row (cl-find "tab-style" (plist-get data :global)
+                                          :key (lambda (x) (plist-get x :key)) :test #'equal)))
+                    (should (eq (plist-get tab-row :source) 'init))))))
+          (ignore-errors (delete-directory p2 t))
+          (ignore-errors (delete-directory p3 t)))))
+    ;; 2. `egfx-browser-persist-settings' nil keeps interactive globals session-only
+    (let ((p-sess (make-temp-file "egfx-browser-test-sess-" t)))
+      (unwind-protect
+          (let ((egfx-browser-profile-directory p-sess)
+                (egfx-browser-persist-settings nil)
+                (egfx-browser-tab-style 'compact)
+                (egfx-browser-font-latin nil))
+            (egfx-browser-tab-style-set 'fixed)
+            (egfx-browser-font-set "inter-pingfang")
+            (let* ((data (egfx-browser-settings))
+                   (tab-row (cl-find "tab-style" (plist-get data :global)
+                                     :key (lambda (x) (plist-get x :key)) :test #'equal)))
+              (should (eq (plist-get tab-row :source) 'session)))
+            (let ((p-sess2 (make-temp-file "egfx-browser-test-sess2-" t)))
+              (unwind-protect
+                  (progn
+                    (dolist (f (directory-files p-sess t "\\`browser\\.sqlite"))
+                      (copy-file f (expand-file-name (file-name-nondirectory f) p-sess2) t))
+                    (let ((egfx-browser-profile-directory p-sess2)
+                          (egfx-browser-persist-settings t)
+                          (egfx-browser-tab-style 'compact)
+                          (egfx-browser-font-latin nil))
+                      (egfx-browser-settings)
+                      (should (eq egfx-browser-tab-style 'compact))
+                      (should-not egfx-browser-font-latin)))
+                (ignore-errors (delete-directory p-sess2 t)))))
+        (ignore-errors (delete-directory p-sess t)))))
+  ;; 3. Tier-2: `'never' font policy blocks per-site overrides, same-origin multi-tab
+  ;;    live sync, three-state sources, `egfx-browser-reset-site', and `clear-data'
+  (egfx-browser-test--with-profile
+    (let ((egfx-browser-color-scheme 'dark)
+          (egfx-browser-font-override 'manual)
+          (egfx-browser-font-latin "PragmataPro")
+          (egfx-browser-font-cjk "LXGW WenKai"))
+      (let ((b1 (egfx-browser-open "https://sync.example/a"))
+            (b2 (egfx-browser-open "https://sync.example/b"))
+            (b3 (egfx-browser-open "https://other.example/c")))
+        ;; Initially all inherit global policy
+        (should (eq (plist-get (egfx-browser-state b1) :color-scheme-source) 'global))
+        (should (eq (plist-get (egfx-browser-state b2) :color-scheme-source) 'global))
+        (should (eq (plist-get (egfx-browser-state b1) :font-override-source) 'global))
+        ;; Toggling color scheme, custom font, zoom, and adblock on b1 syncs sibling b2 live
+        (with-current-buffer b1
+          (should (eq (egfx-browser-color-scheme-toggle) 'light))
+          (should (egfx-browser-font-toggle nil))
+          (egfx-browser-zoom-in)
+          (should (egfx-browser-adblock-toggle-site)))
+        (let ((s1 (egfx-browser-state b1))
+              (s2 (egfx-browser-state b2))
+              (s3 (egfx-browser-state b3)))
+          (should (eq (plist-get s1 :color-scheme) 'light))
+          (should (eq (plist-get s1 :color-scheme-source) 'site))
+          (should (eq (plist-get s2 :color-scheme) 'light))
+          (should (eq (plist-get s2 :color-scheme-source) 'site))
+          (should (eq (plist-get s3 :color-scheme) 'dark))
+          (should (eq (plist-get s3 :color-scheme-source) 'global))
+          (should (eq (plist-get s1 :font-override) t))
+          (should (eq (plist-get s1 :font-override-source) 'site))
+          (should (eq (plist-get s2 :font-override) t))
+          (should (eq (plist-get s2 :font-override-source) 'site))
+          (should-not (plist-get s3 :font-override))
+          (should (< (abs (- (plist-get s2 :zoom) 1.1)) 0.01))
+          (should (eq (plist-get s2 :zoom-override) t))
+          (should (< (abs (- (plist-get s3 :zoom) 1.0)) 0.01)))
+        ;; Global `egfx-browser-font-override' set to `never' overrides per-site `on'
+        (let ((egfx-browser-font-override 'never))
+          (should-not (plist-get (egfx-browser-state b1) :font-override))
+          (with-current-buffer b1
+            (should-error (egfx-browser-font-toggle nil) :type 'user-error)))
+        ;; Settings inspector lists the overridden site
+        (let* ((data (with-current-buffer b1 (egfx-browser-settings)))
+               (site (cl-find "https://sync.example" (plist-get data :sites)
+                              :key (lambda (x) (plist-get x :origin)) :test #'equal)))
+          (should site)
+          (should (eq (plist-get site :color-scheme) 'light))
+          (should (eq (plist-get site :font-override) 'on))
+          (should (eq (plist-get site :adblock-paused) t)))
+        ;; `egfx-browser-reset-site' clears all overrides and live-syncs b1 + b2
+        (with-current-buffer b1
+          (should (egfx-browser-reset-site)))
+        (let ((s1 (egfx-browser-state b1))
+              (s2 (egfx-browser-state b2)))
+          (should (eq (plist-get s1 :color-scheme) 'dark))
+          (should (eq (plist-get s1 :color-scheme-source) 'global))
+          (should (eq (plist-get s2 :color-scheme) 'dark))
+          (should (eq (plist-get s2 :color-scheme-source) 'global))
+          (should-not (plist-get s1 :font-override))
+          (should-not (plist-get s2 :font-override))
+          (should-not (plist-get s1 :adblock-site-allowed))
+          (should (< (abs (- (plist-get s2 :zoom) 1.0)) 0.01)))
+        ;; `egfx-browser-clear-data' with `(site-prefs)' clears color-scheme/font overrides across origins
+        (with-current-buffer b1
+          (egfx-browser-color-scheme-toggle)
+          (egfx-browser-font-toggle nil))
+        (with-current-buffer b3
+          (egfx-browser-color-scheme-toggle))
+        (let ((cleared (egfx-browser-clear-data '(site-prefs))))
+          (should (= (plist-get cleared :site-prefs) 3)))
+        (should (eq (plist-get (egfx-browser-state b1) :color-scheme-source) 'global))
+        (should (eq (plist-get (egfx-browser-state b1) :font-override-source) 'global))
+        (should (eq (plist-get (egfx-browser-state b3) :color-scheme-source) 'global))))))
+
+(ert-deftest egfx-browser-test-color-scheme-host-redirect-and-cache-sync ()
+  (egfx-browser-test--with-profile
+    (let ((egfx-browser-color-scheme 'dark))
+      (let* ((b1 (egfx-browser-open "https://forum.example/"))
+             (b2 (egfx-browser-open "https://other.example/")))
+        (should (eq (plist-get (egfx-browser-state b1) :color-scheme) 'dark))
+        (should (eq (plist-get (egfx-browser-state b2) :color-scheme) 'dark))
+        ;; Override forum.example to light; opening http://forum.example shares
+        ;; the same host key so HTTP->HTTPS redirects mount in light immediately.
+        (with-current-buffer b1
+          (should (eq (egfx-browser-color-scheme-toggle) 'light)))
+        (should (eq (plist-get (egfx-browser-state b1) :color-scheme-source) 'site))
+        (let ((b-http (egfx-browser-open "http://forum.example/topic/1")))
+          (should (eq (plist-get (egfx-browser-state b-http) :color-scheme) 'light))
+          ;; Explicit non-standard port uses host:port key and stays dark.
+          (let ((b-port (egfx-browser-open "http://forum.example:8080/")))
+            (should (eq (plist-get (egfx-browser-state b-port) :color-scheme) 'dark))
+            (kill-buffer b-port))
+          (kill-buffer b-http))
+        ;; Toggling `d' a second time returns to global polarity AND clears the
+        ;; per-site override back to `global' (auto), leaving zero stale rows.
+        (with-current-buffer b1
+          (should (eq (egfx-browser-color-scheme-toggle) 'dark)))
+        (should (eq (plist-get (egfx-browser-state b1) :color-scheme) 'dark))
+        (should (eq (plist-get (egfx-browser-state b1) :color-scheme-source) 'global))
+        (should-not (cl-find "https://forum.example"
+                             (plist-get (egfx-browser-settings t) :sites)
+                             :key (lambda (x) (plist-get x :origin)) :test #'equal))
+        ;; Same for `a' (custom font): toggling twice under `manual' clears override.
+        (with-current-buffer b1
+          (should (egfx-browser-font-toggle nil))
+          (should (eq (plist-get (egfx-browser-state b1) :font-override-source) 'site))
+          (should-not (egfx-browser-font-toggle nil))
+          (should (eq (plist-get (egfx-browser-state b1) :font-override-source) 'global)))
+        ;; `*Browser Settings*' single-row keys (`d' clears scheme, `x' resets all)
+        (with-current-buffer b1
+          (should (eq (egfx-browser-color-scheme-toggle) 'light))
+          (should (egfx-browser-font-toggle nil)))
+        (egfx-browser-settings t)
+        (with-current-buffer "*Browser Settings*"
+          (goto-char (point-min))
+          (should (search-forward "https://forum.example" nil t))
+          (call-interactively (lookup-key (current-local-map) (kbd "d")))
+          (should (eq (plist-get (egfx-browser-state b1) :color-scheme-source) 'global))
+          (should (eq (plist-get (egfx-browser-state b1) :font-override-source) 'site))
+          (goto-char (point-min))
+          (should (search-forward "https://forum.example" nil t))
+          (call-interactively (lookup-key (current-local-map) (kbd "x")))
+          (should (eq (plist-get (egfx-browser-state b1) :font-override-source) 'global)))
+        ;; Clearing site-prefs invalidates cached overrides coherently.
+        (with-current-buffer b1
+          (should (eq (egfx-browser-color-scheme-toggle) 'light)))
+        (egfx-browser-clear-data '(site-prefs))
+        (let ((b-http2 (egfx-browser-open "http://forum.example/topic/2")))
+          (should (eq (plist-get (egfx-browser-state b-http2) :color-scheme) 'dark))
+          (kill-buffer b-http2))
+        (kill-buffer b1)
+        (kill-buffer b2)))))
 
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

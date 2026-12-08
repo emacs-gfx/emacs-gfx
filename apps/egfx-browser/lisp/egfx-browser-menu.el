@@ -271,6 +271,7 @@ centering, and revealing it in a single atomic paint."
 
 (defun egfx-browser--menu-prepare ()
   "Ensure browser buffer focus and buffer-local `transient' display action."
+  (egfx-browser--prefs-ensure-hydrated)
   (when (derived-mode-p 'egfx-browser-mode)
     (setq egfx-browser--menu-source-buffer (current-buffer))
     (when egfx-browser--web-focused
@@ -291,29 +292,37 @@ centering, and revealing it in a single atomic paint."
 ;; ---------------------------------------------------------------------------
 
 (defun egfx-browser--menu-dark-label ()
-  "Return dynamic label showing active dark mode state and engine."
+  "Return dynamic label showing active color scheme, Dark Reader, and scope."
   (with-current-buffer (egfx-browser--menu-target-buffer)
-    (let* ((eff (and (derived-mode-p 'egfx-browser-mode)
-                     (egfx-browser--dark-mode-effective (current-buffer))))
-           (eng (egfx-browser--dark-mode-effective-engine))
+    (let* ((in-br (derived-mode-p 'egfx-browser-mode))
+           (eff (and in-br (egfx-browser--dark-mode-effective (current-buffer))))
+           (src (and in-br (egfx-browser--dark-mode-source (current-buffer))))
+           (dr egfx-browser-dark-reader)
+           (scope (pcase src
+                    ('site ", site")
+                    ('tab ", tab")
+                    (_ (format ", %s" egfx-browser-color-scheme))))
            (tag (pcase eff
-                  ('dark (if (eq eng 'native) "dark/nat" "dark/dr"))
-                  ('light "light")
-                  (_ (format "%s" egfx-browser-dark-mode)))))
-      (format "Dark mode [%s]" tag))))
+                  ('dark (concat (if dr "dark/dr" "dark/nat") scope))
+                  ('light (concat "light" scope))
+                  (_ (format "%s" egfx-browser-color-scheme)))))
+      (format "Color scheme [%s]" tag))))
 
 (defun egfx-browser--menu-dark-engine-label ()
-  "Return dynamic label showing active dark mode rendering engine."
-  (format "Dark engine [%s]" (egfx-browser--dark-mode-effective-engine)))
+  "Return dynamic label showing active Dark Reader setting."
+  (format "Dark Reader [%s]" (or egfx-browser-dark-reader 'off)))
 
 (defun egfx-browser--menu-font-label ()
-  "Return dynamic label showing custom web font state."
+  "Return dynamic label showing custom web font state and scope."
   (with-current-buffer (egfx-browser--menu-target-buffer)
-    (format "Custom font [%s]"
-            (if (and (derived-mode-p 'egfx-browser-mode)
-                     (egfx-browser--font-override-effective (current-buffer)))
-                "ON"
-              "off"))))
+    (let* ((in-br (derived-mode-p 'egfx-browser-mode))
+           (on (and in-br (egfx-browser--font-override-effective (current-buffer))))
+           (src (and in-br (egfx-browser--font-override-source (current-buffer))))
+           (scope (pcase src
+                    ('site "site")
+                    ('tab "tab")
+                    (_ (if (eq egfx-browser-font-override 'never) "never" "global")))))
+      (format "Custom font [%s, %s]" (if on "ON" "off") scope))))
 
 (defun egfx-browser--menu-reader-label ()
   "Return dynamic label showing Reader Mode state."
@@ -391,7 +400,7 @@ centering, and revealing it in a single atomic paint."
 (defun egfx-browser--menu-header-line-label ()
   "Return dynamic label for toggling top header bar visibility."
   (with-current-buffer (egfx-browser--menu-target-buffer)
-    (format "Header bar [%s]"
+    (format "Header bar [%s, tab]"
             (if (and (boundp 'egfx-browser--show-header-line)
                      egfx-browser--show-header-line)
                 "shown"
@@ -464,14 +473,16 @@ centering, and revealing it in a single atomic paint."
     ("U" "Reload UserScripts / Styles" egfx-browser-userscripts-reload)
     ("b" egfx-browser-browse-url-install
      :description egfx-browser--menu-browse-url-label)]
-   ["Appearance & Typography"
+   ["Appearance & Settings"
     ("f" "Set custom fonts (preset/custom)" egfx-browser-font-set)
     ("F" egfx-browser-font-toggle
      :description egfx-browser--menu-font-label)
     ("r" "Reset site font override" egfx-browser-font-reset-site)
-    ("D" egfx-browser-dark-mode-engine-set
+    ("D" egfx-browser-dark-reader-set
      :description egfx-browser--menu-dark-engine-label)
-    ("R" "Reset site dark mode override" egfx-browser-dark-mode-reset-site)]]
+    ("R" "Reset site color scheme" egfx-browser-color-scheme-reset-site)
+    ("x" "Reset all overrides (this site)" egfx-browser-reset-site)
+    ("S" "Settings & site overrides (,)" egfx-browser-settings)]]
   (interactive)
   (egfx-browser--menu-setup 'egfx-browser-tools-menu))
 
@@ -510,7 +521,7 @@ Every key displayed here also works directly without opening `?' first."
     ("q" "Close tab (s-w)" egfx-browser-close)
     ("Q" "Close all unpinned" egfx-browser-close-all)]
    ["Page & View"
-    ("d" egfx-browser-dark-mode-toggle
+    ("d" egfx-browser-color-scheme-toggle
      :description egfx-browser--menu-dark-label)
     ("a" egfx-browser-font-toggle
      :description egfx-browser--menu-font-label)
@@ -549,6 +560,7 @@ Every key displayed here also works directly without opening `?' first."
     ("A" egfx-browser-privacy-menu
      :description egfx-browser--menu-privacy-label)
     ("G" "Export / DevTools / Scripts..." egfx-browser-tools-menu)
+    ("," "Settings & site overrides" egfx-browser-settings)
     ("I" "Page security & info" egfx-browser-page-info)
     ("<f12>" "DevTools (C-u detach)" egfx-browser-devtools)]]
   (interactive)

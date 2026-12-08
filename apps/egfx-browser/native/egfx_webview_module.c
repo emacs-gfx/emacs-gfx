@@ -407,7 +407,9 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
                  char *dl_buf, size_t dl_cap,
                  char *ua_buf, size_t ua_cap,
                  char *proxy_buf, size_t proxy_cap,
-                 char *scheme_buf, size_t scheme_cap)
+                 char *scheme_buf, size_t scheme_cap,
+                 char *def_scheme_buf, size_t def_scheme_cap,
+                 char **out_overrides)
 {
 	memset(out, 0, sizeof *out);
 	prof_buf[0] = '\0';
@@ -415,6 +417,9 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
 	ua_buf[0] = '\0';
 	proxy_buf[0] = '\0';
 	scheme_buf[0] = '\0';
+	def_scheme_buf[0] = '\0';
+	if (out_overrides)
+		*out_overrides = NULL;
 
 	if (!init_args || !init_args[0])
 		return true;
@@ -427,13 +432,15 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
 	                   || strncmp(init_args, "user_agent=", 11) == 0
 	                   || strncmp(init_args, "proxy=", 6) == 0
 	                   || strncmp(init_args, "color_scheme=", 13) == 0
+	                   || strncmp(init_args, "color_scheme_overrides=", 23) == 0
 	                   || strstr(init_args, "\nprofile=") != NULL
 	                   || strstr(init_args, "\ndownload_dir=") != NULL
 	                   || strstr(init_args, "\nfile_chooser=") != NULL
 	                   || strstr(init_args, "\nephemeral=") != NULL
 	                   || strstr(init_args, "\nuser_agent=") != NULL
 	                   || strstr(init_args, "\nproxy=") != NULL
-	                   || strstr(init_args, "\ncolor_scheme=") != NULL);
+	                   || strstr(init_args, "\ncolor_scheme=") != NULL
+	                   || strstr(init_args, "\ncolor_scheme_overrides=") != NULL);
 	if (!structured) {
 		snprintf(prof_buf, prof_cap, "%s", init_args);
 		out->profile_dir = prof_buf;
@@ -476,6 +483,21 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
 			if (vlen >= scheme_cap) vlen = scheme_cap - 1;
 			memcpy(scheme_buf, p + 13, vlen);
 			scheme_buf[vlen] = '\0';
+		} else if (len > 21 && strncmp(p, "color_scheme_default=", 21) == 0) {
+			size_t vlen = len - 21;
+			if (vlen >= def_scheme_cap) vlen = def_scheme_cap - 1;
+			memcpy(def_scheme_buf, p + 21, vlen);
+			def_scheme_buf[vlen] = '\0';
+		} else if (len > 23 && strncmp(p, "color_scheme_overrides=", 23) == 0
+		           && out_overrides) {
+			size_t vlen = len - 23;
+			char *copy = malloc(vlen + 1);
+			if (copy) {
+				memcpy(copy, p + 23, vlen);
+				copy[vlen] = '\0';
+				free(*out_overrides);
+				*out_overrides = copy;
+			}
 		}
 		if (!nl)
 			break;
@@ -491,6 +513,10 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
 		out->proxy = proxy_buf;
 	if (scheme_buf[0])
 		out->color_scheme = scheme_buf;
+	if (def_scheme_buf[0])
+		out->color_scheme_default = def_scheme_buf;
+	if (out_overrides && *out_overrides && (*out_overrides)[0])
+		out->color_scheme_overrides = *out_overrides;
 	return true;
 }
 
@@ -831,13 +857,17 @@ wv_prov_create (egfx_surface_t *surf, const egfx_host_api_t *host,
 	char ua_buf[1024];
 	char proxy_buf[512];
 	char scheme_buf[32];
+	char def_scheme_buf[32];
+	char *overrides_buf = NULL;
 	egfx_wv_config_t cfg;
 	parse_init_args(init_args, &cfg,
 	                prof_buf, sizeof prof_buf,
 	                dl_buf, sizeof dl_buf,
 	                ua_buf, sizeof ua_buf,
 	                proxy_buf, sizeof proxy_buf,
-	                scheme_buf, sizeof scheme_buf);
+	                scheme_buf, sizeof scheme_buf,
+	                def_scheme_buf, sizeof def_scheme_buf,
+	                &overrides_buf);
 
 	egfx_wv_callbacks_t cbs = {
 		.on_nav_changed        = cb_nav_changed,
@@ -858,6 +888,7 @@ wv_prov_create (egfx_surface_t *surf, const egfx_host_api_t *host,
 		.on_cookies_result     = cb_cookies_result,
 	};
 	p->wv = egfx_wv_create(&raw, &cfg, &cbs, p);
+	free(overrides_buf);
 	if (!p->wv) {
 		free(p);
 		return NULL;
@@ -1297,6 +1328,22 @@ wv_prov_call (void *user, const char *method,
 			val_to_cstr(&args[0], &scheme, &tmp);
 		bool ok = egfx_wv_set_color_scheme(p->wv, scheme);
 		free(tmp);
+		*out_result = mk_bool(ok);
+		return true;
+	}
+
+	if (strcmp(method, "set-color-scheme-policy") == 0) {
+		const char *def_scheme = "auto";
+		const char *overrides = NULL;
+		char *tmp_d = NULL;
+		char *tmp_o = NULL;
+		if (nargs >= 1 && args[0].kind != EGFX_VAL_NIL)
+			val_to_cstr(&args[0], &def_scheme, &tmp_d);
+		if (nargs >= 2 && args[1].kind != EGFX_VAL_NIL)
+			val_to_cstr(&args[1], &overrides, &tmp_o);
+		bool ok = egfx_wv_set_color_scheme_policy(p->wv, def_scheme, overrides);
+		free(tmp_d);
+		free(tmp_o);
 		*out_result = mk_bool(ok);
 		return true;
 	}

@@ -33,6 +33,16 @@
 (defvar egfx-browser-active-profile)
 (defvar egfx-browser--profile-dir)
 
+(defcustom egfx-browser-persist-settings t
+  "When non-nil, persist interactive global settings across Emacs sessions.
+Interactive global changes (dark mode policy/engine, custom web fonts and
+policy, tab UI style, global adblock, active profile, global User-Agent, and
+proxy) are saved in the default profile store and restored on startup unless
+the user subsequently changed the corresponding variable in their init file.
+When nil, interactive global changes apply to the current Emacs session only."
+  :type 'boolean
+  :group 'egfx-browser)
+
 (defvar egfx-browser--store-dir-override nil
   "When dynamically bound, forces `egfx-browser--store-path' to use this dir.")
 
@@ -51,8 +61,33 @@
 (defvar egfx-browser--store-site-cache (make-hash-table :test #'equal)
   "Map DB path to hash table of origin -> `(ZOOM . PREFS-ALIST)' for O(1) lookups.")
 
+(defvar egfx-browser--store-dark-overrides-cache (make-hash-table :test #'equal)
+  "Map DB path to hash table of origin -> `\"dark\"'|`\"light\"' overrides.")
+
 (defvar egfx-browser--store-mem (make-hash-table :test #'equal)
   "In-memory fallback store keyed by DB path when SQLite is unavailable.")
+
+(defvar egfx-browser--prefs-hydrated (make-hash-table :test #'equal)
+  "Map default DB path to t once Tier-1 global preferences have been hydrated.")
+
+(defvar egfx-browser--prefs-baselines (make-hash-table :test #'equal)
+  "Map default DB path to startup `(SYM . VALUE)' baselines for 3-way merge.")
+
+(defconst egfx-browser--global-pref-specs
+  '(("color-scheme"     egfx-browser-color-scheme     symbol  (auto dark light) "Color scheme")
+    ("dark-reader"      egfx-browser-dark-reader      symbol  (auto force nil)  "Dark Reader")
+    ("font-override"    egfx-browser-font-override    symbol  (manual always never) "Custom font policy")
+    ("font-latin"       egfx-browser-font-latin       string  nil "Latin body font")
+    ("font-cjk"         egfx-browser-font-cjk         string  nil "CJK body font")
+    ("font-mono-latin"  egfx-browser-font-mono-latin  string  nil "Latin mono font")
+    ("font-mono-cjk"    egfx-browser-font-mono-cjk    string  nil "CJK mono font")
+    ("tab-style"        egfx-browser-tab-style        symbol  (compact fixed sidebar popover none) "Tab UI style")
+    ("adblock-enabled"  egfx-browser-adblock-enabled  boolean nil "Global adblock")
+    ("active-profile"   egfx-browser-active-profile   profile nil "Active profile")
+    ("user-agent"       egfx-browser-user-agent       string  nil "Global User-Agent")
+    ("proxy"            egfx-browser-proxy            string  nil "Global proxy"))
+  "Declarative registry of interactively persisted global preferences (Tier 1).
+Each entry is `(KEY SYM TYPE CHOICES LABEL)'.")
 
 ;; ---------------------------------------------------------------------------
 ;; Backend Selection, Initialization & Lifecycle
@@ -63,6 +98,15 @@
   (and (fboundp 'sqlite-available-p)
        (sqlite-available-p)
        t))
+
+(defun egfx-browser--store-default-dir ()
+  "Return the expanded storage directory of the default profile."
+  (expand-file-name
+   (if (and (boundp 'egfx-browser-profile-directory)
+            (stringp egfx-browser-profile-directory)
+            (not (string-empty-p egfx-browser-profile-directory)))
+       egfx-browser-profile-directory
+     (expand-file-name "egfx-browser/profile" user-emacs-directory))))
 
 (defun egfx-browser--store-path ()
   "Return the expanded path of the active `browser.sqlite' database."
@@ -201,7 +245,10 @@
       (remhash path egfx-browser--store-bm-cache)
       (remhash path egfx-browser--store-meta-cache)
       (remhash path egfx-browser--store-site-cache)
-      (remhash path egfx-browser--store-mem))))
+      (remhash path egfx-browser--store-dark-overrides-cache)
+      (remhash path egfx-browser--store-mem)
+      (remhash path egfx-browser--prefs-hydrated)
+      (remhash path egfx-browser--prefs-baselines))))
 
 (defun egfx-browser--store-close-all ()
   "Close all open SQLite handles managed by `egfx-browser'."
@@ -211,7 +258,10 @@
   (clrhash egfx-browser--store-dbs)
   (clrhash egfx-browser--store-bm-cache)
   (clrhash egfx-browser--store-meta-cache)
-  (clrhash egfx-browser--store-site-cache))
+  (clrhash egfx-browser--store-site-cache)
+  (clrhash egfx-browser--store-dark-overrides-cache)
+  (clrhash egfx-browser--prefs-hydrated)
+  (clrhash egfx-browser--prefs-baselines))
 
 (add-hook 'kill-emacs-hook #'egfx-browser--store-close-all)
 
@@ -692,7 +742,14 @@ Return the number of imported bookmarks."
                            :site-prefs)))
         (if (and (null zoom) (null prefs-alist))
             (remhash origin ht)
-          (puthash origin (cons zoom (copy-alist prefs-alist)) ht))))))
+          (puthash origin (cons zoom (copy-alist prefs-alist)) ht))))
+    (when-let* ((dk-ht (gethash path egfx-browser--store-dark-overrides-cache))
+                (hkey (egfx-browser--store-host-key origin)))
+      (let ((norm (egfx-browser--store-dark-overrides-norm
+                   (alist-get 'dark-mode prefs-alist))))
+        (if norm
+            (puthash hkey norm dk-ht)
+          (remhash hkey dk-ht))))))
 
 (defun egfx-browser--store-meta-get (key)
   "Return string value for KEY in `meta' table, or nil."
@@ -771,6 +828,93 @@ Return the number of imported bookmarks."
          (norm-z (and (numberp zoom) (> (abs (- (float zoom) 1.0)) 0.01) (float zoom))))
     (egfx-browser--store-site-row-put origin norm-z (cdr row))))
 
+(defun egfx-browser--store-host-key (url-or-origin)
+  "Normalize HTTP(S) URL-OR-ORIGIN to lowercase `HOST' or `HOST:PORT'.
+Strips default ports (:80 for http, :443 for https) to match C
+`egfx_wv_url_scheme_key' 1-to-1.  Returns nil for non-HTTP(S) URLs."
+  (when (and (stringp url-or-origin)
+             (string-match
+              "\\`\\(https?\\)://\\(?:[^/@]*@\\)?\\(\\[[^]]+\\]\\|[^/:?#]+\\)\\(?::\\([0-9]+\\)\\)?"
+              url-or-origin))
+    (let* ((sch (downcase (match-string 1 url-or-origin)))
+           (host (downcase (match-string 2 url-or-origin)))
+           (port (match-string 3 url-or-origin)))
+      (if (and port (not (string-empty-p port))
+               (not (or (and (string= sch "http") (string= port "80"))
+                        (and (string= sch "https") (string= port "443")))))
+          (concat host ":" port)
+        host))))
+
+(defun egfx-browser--store-dark-overrides-norm (val)
+  "Normalize color-scheme override VAL to `\"dark\"', `\"light\"', or nil."
+  (cond
+   ((or (eq val 'dark) (equal val "dark")) "dark")
+   ((or (eq val 'light) (equal val "light")) "light")
+   (t nil)))
+
+(defun egfx-browser--store-dark-overrides-table (path)
+  "Return the per-DB host-key -> `\"dark\"'|`\"light\"' hash table for PATH."
+  (or (gethash path egfx-browser--store-dark-overrides-cache)
+      (let ((ht (make-hash-table :test #'equal))
+            (db (egfx-browser--store-db)))
+        (if db
+            (dolist (row (ignore-errors
+                           (sqlite-select
+                            db "SELECT origin, prefs_json FROM site_prefs WHERE prefs_json LIKE '%dark-mode%' ORDER BY updated_at ASC")))
+              (let* ((hkey (egfx-browser--store-host-key (nth 0 row)))
+                     (prefs (ignore-errors
+                              (json-parse-string (or (nth 1 row) "{}")
+                                                 :object-type 'alist)))
+                     (norm (and (listp prefs)
+                                (egfx-browser--store-dark-overrides-norm
+                                 (alist-get 'dark-mode prefs)))))
+                (when (and hkey norm)
+                  (puthash hkey norm ht))))
+          (let ((site-ht (plist-get (egfx-browser--store-mem-state path) :site-prefs)))
+            (when (hash-table-p site-ht)
+              (maphash (lambda (orig row)
+                         (when-let* ((hkey (egfx-browser--store-host-key orig))
+                                     (norm (egfx-browser--store-dark-overrides-norm
+                                            (alist-get 'dark-mode (cdr row)))))
+                           (puthash hkey norm ht)))
+                       site-ht))))
+        (puthash path ht egfx-browser--store-dark-overrides-cache)
+        ht)))
+
+(defun egfx-browser--store-dark-mode-override-for (url-or-origin)
+  "Return cached per-host color-scheme override (`dark', `light', or nil)."
+  (when-let* ((hkey (egfx-browser--store-host-key url-or-origin))
+              (raw (gethash hkey (egfx-browser--store-dark-overrides-table
+                                  (egfx-browser--store-path)))))
+    (cond
+     ((equal raw "dark") 'dark)
+     ((equal raw "light") 'light)
+     (t nil))))
+
+(defun egfx-browser--store-dark-mode-overrides ()
+  "Return sorted alist of persisted `(HOST-KEY . \"dark\"|\"light\")' overrides."
+  (let* ((ht (egfx-browser--store-dark-overrides-table (egfx-browser--store-path)))
+         (out nil))
+    (maphash (lambda (hkey val)
+               (push (cons hkey val) out))
+             ht)
+    (sort out (lambda (a b) (string< (car a) (car b))))))
+
+(defun egfx-browser--store-dark-mode-overrides-csv ()
+  "Return comma-separated `HOST=SCHEME' policy string for native WebViews."
+  (mapconcat (lambda (kv) (format "%s=%s" (car kv) (cdr kv)))
+             (egfx-browser--store-dark-mode-overrides)
+             ","))
+
+(defun egfx-browser--store-dark-overrides-update (origin value)
+  "Keep cached per-host color-scheme override map synchronized for ORIGIN."
+  (when-let* ((hkey (egfx-browser--store-host-key origin)))
+    (let* ((ht (egfx-browser--store-dark-overrides-table (egfx-browser--store-path)))
+           (norm (egfx-browser--store-dark-overrides-norm value)))
+      (if norm
+          (puthash hkey norm ht)
+        (remhash hkey ht)))))
+
 (defun egfx-browser--store-site-pref-get (origin key)
   "Return persisted per-origin preference KEY for ORIGIN, or nil."
   (let ((prefs (cdr (egfx-browser--store-site-row origin))))
@@ -788,6 +932,8 @@ Call `egfx-browser--store-site-pref-set' afterwards to flush to SQLite."
         (puthash origin (cons zoom (copy-alist prefs))
                  (egfx-browser--store-site-table (egfx-browser--store-path)))
       (egfx-browser--store-site-row-put origin zoom prefs))
+    (when (eq key 'dark-mode)
+      (egfx-browser--store-dark-overrides-update origin value))
     value))
 
 (defun egfx-browser--store-site-pref-set (origin key value)
@@ -868,6 +1014,280 @@ Return count of cleared permission entries."
              (prefs (assq-delete-all 'permissions (copy-alist (cdr row)))))
         (egfx-browser--store-site-row-put orig (car row) prefs)))
     removed))
+
+(defun egfx-browser--store-site-prefs-all ()
+  "Return sorted list of per-origin site-preference plists for active profile.
+Each plist has keys `:origin', `:zoom', `:color-scheme', `:font-override', and
+`:permissions'."
+  (let ((rows nil)
+        (db (egfx-browser--store-db)))
+    (cl-flet ((to-plist (origin zoom prefs)
+                (let* ((z (and (numberp zoom) (> (abs (- (float zoom) 1.0)) 0.01) (float zoom)))
+                       (dm-raw (alist-get 'dark-mode prefs))
+                       (dm (cond ((or (eq dm-raw 'dark) (equal dm-raw "dark")) 'dark)
+                                 ((or (eq dm-raw 'light) (equal dm-raw "light")) 'light)
+                                 (t nil)))
+                       (fo-raw (alist-get 'font-override prefs))
+                       (fo (cond ((or (eq fo-raw 'on) (equal fo-raw "on") (eq fo-raw t)) 'on)
+                                 ((or (eq fo-raw 'off) (equal fo-raw "off")) 'off)
+                                 (t nil)))
+                       (perms (let ((out nil))
+                                (dolist (pair (alist-get 'permissions prefs))
+                                  (let ((dec (cond ((or (eq (cdr pair) 'allow) (equal (cdr pair) "allow")) 'allow)
+                                                   ((or (eq (cdr pair) 'deny) (equal (cdr pair) "deny")) 'deny)
+                                                   (t nil))))
+                                    (when dec (push (cons (car pair) dec) out))))
+                                (nreverse out))))
+                  (when (or z dm fo perms)
+                    (list :origin origin
+                          :zoom z
+                          :color-scheme dm
+                          :font-override fo
+                          :permissions perms)))))
+      (if db
+          (dolist (r (sqlite-select db "SELECT origin, zoom, prefs_json FROM site_prefs ORDER BY origin ASC"))
+            (let* ((origin (nth 0 r))
+                   (zoom (nth 1 r))
+                   (prefs (ignore-errors
+                            (json-parse-string (or (nth 2 r) "{}") :object-type 'alist)))
+                   (pl (to-plist origin zoom (and (listp prefs) prefs))))
+              (when pl (push pl rows))))
+        (maphash (lambda (origin row)
+                   (when-let* ((pl (to-plist origin (car row) (cdr row))))
+                     (push pl rows)))
+                 (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path))
+                            :site-prefs))))
+    (sort rows (lambda (a b)
+                 (string< (or (plist-get a :origin) "")
+                          (or (plist-get b :origin) ""))))))
+
+(defun egfx-browser--store-site-pref-clear-keys (keys &optional origin)
+  "Clear preference KEYS (symbols) for ORIGIN (or all origins when nil).
+Return the number of cleared key entries."
+  (let* ((klist (if (listp keys) keys (list keys)))
+         (origins (if (and (stringp origin) (not (string-empty-p origin)))
+                      (list origin)
+                    (mapcar (lambda (p) (plist-get p :origin))
+                            (egfx-browser--store-site-prefs-all))))
+         (removed 0))
+    (dolist (orig origins)
+      (let* ((row (egfx-browser--store-site-row orig))
+             (zoom (car row))
+             (prefs (copy-alist (cdr row)))
+             (hit nil))
+        (dolist (k klist)
+          (when (assq k prefs)
+            (setq prefs (assq-delete-all k prefs)
+                  hit t)
+            (cl-incf removed)))
+        (when hit
+          (egfx-browser--store-site-row-put orig zoom prefs))))
+    removed))
+
+(defun egfx-browser--store-site-reset (origin)
+  "Remove all persisted `site_prefs' for ORIGIN.
+Clears zoom, dark mode, custom font, and permissions.  Returns non-nil when
+ORIGIN had any persisted site preferences."
+  (when (and (stringp origin) (not (string-empty-p origin)))
+    (let* ((row (egfx-browser--store-site-row origin))
+           (had (or (car row) (cdr row))))
+      (when had
+        (egfx-browser--store-site-row-put origin nil nil))
+      (and had t))))
+
+;; ---------------------------------------------------------------------------
+;; Tier-1 Global Preferences Persistence (3-Way Baseline Merge)
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--pref-spec-by-sym (sym)
+  "Return the `egfx-browser--global-pref-specs' entry for variable SYM."
+  (cl-find sym egfx-browser--global-pref-specs :key #'cadr))
+
+(defun egfx-browser--pref-standard-value (sym)
+  "Return the `defcustom' standard default value of SYM."
+  (let ((sv (get sym 'standard-value)))
+    (if (consp sv)
+        (ignore-errors (eval (car sv) t))
+      nil)))
+
+(defun egfx-browser--pref-encode (val type)
+  "Encode Lisp preference value VAL of TYPE for JSON storage."
+  (pcase type
+    ('symbol (if (symbolp val) (symbol-name val) :null))
+    ('boolean (if val t :false))
+    ('profile (if (and (stringp val) (not (string-empty-p val))) val "default"))
+    (_ (if (and (stringp val) (not (string-empty-p val))) val :null))))
+
+(defun egfx-browser--pref-decode (raw type choices)
+  "Decode JSON value RAW of TYPE (validated against CHOICES).
+Returns `(t . VALUE)' when valid, or nil if invalid/corrupt."
+  (pcase type
+    ('symbol
+     (when (stringp raw)
+       (let ((sym (intern raw)))
+         (when (or (null choices) (memq sym choices))
+           (cons t sym)))))
+    ('boolean
+     (cond
+      ((eq raw t) (cons t t))
+      ((or (eq raw :false) (eq raw :json-false)) (cons t nil))
+      (t nil)))
+    ('profile
+     (when (and (stringp raw)
+                (string-match-p "\\`[[:alnum:]][[:alnum:]_-]*\\'" raw))
+       (cons t raw)))
+    (_
+     (cond
+      ((or (eq raw :null) (null raw)) (cons t nil))
+      ((stringp raw) (cons t (if (string-empty-p raw) nil raw)))
+      (t nil)))))
+
+(defun egfx-browser--prefs-read-map ()
+  "Read persisted Tier-1 global preference alist from default profile `meta'."
+  (let* ((egfx-browser--store-dir-override (egfx-browser--store-default-dir))
+         (raw (ignore-errors (egfx-browser--store-meta-get "global_prefs"))))
+    (when (and (stringp raw) (not (string-empty-p raw)))
+      (let ((parsed (ignore-errors
+                      (json-parse-string raw
+                                         :object-type 'alist
+                                         :null-object :null
+                                         :false-object :false))))
+        (and (listp parsed) parsed)))))
+
+(defun egfx-browser--prefs-write-map (alist)
+  "Persist Tier-1 global preference ALIST to default profile `meta'."
+  (let ((egfx-browser--store-dir-override (egfx-browser--store-default-dir)))
+    (ignore-errors
+      (egfx-browser--store-meta-set
+       "global_prefs"
+       (if alist (json-serialize alist :null-object :null :false-object :false) nil)))))
+
+(defun egfx-browser--prefs-ensure-hydrated (&optional force)
+  "Hydrate persisted global preferences once for the default profile store.
+Uses 3-way baseline comparison so user edits to `init.el' win over stale
+persisted values while unchanged init defaults restore interactive choices.
+When FORCE is non-nil, re-runs hydration against current startup baselines."
+  (let* ((def-dir (egfx-browser--store-default-dir))
+         (db-path (expand-file-name "browser.sqlite" def-dir)))
+    (when (or force (not (gethash db-path egfx-browser--prefs-hydrated)))
+      (let ((baselines
+             (or (and (not force) (gethash db-path egfx-browser--prefs-baselines))
+                 (let ((al nil))
+                   (dolist (spec egfx-browser--global-pref-specs)
+                     (let ((sym (nth 1 spec)))
+                       (when (boundp sym)
+                         (push (cons sym (symbol-value sym)) al))))
+                   (puthash db-path al egfx-browser--prefs-baselines)
+                   al))))
+        (puthash db-path t egfx-browser--prefs-hydrated)
+        (when egfx-browser-persist-settings
+          (let* ((saved (egfx-browser--prefs-read-map))
+                 (kept nil)
+                 (changed nil))
+            (dolist (pair saved)
+              (let* ((key-sym (car pair))
+                     (key-str (symbol-name key-sym))
+                     (entry (cdr pair))
+                     (spec (assoc key-str egfx-browser--global-pref-specs)))
+                (if (not (and spec (listp entry)))
+                    (setq changed t)
+                  (let* ((sym (nth 1 spec))
+                         (type (nth 2 spec))
+                         (choices (nth 3 spec))
+                         (v-pair (assq 'v entry))
+                         (b-pair (assq 'b entry))
+                         (dec-v (and v-pair (egfx-browser--pref-decode (cdr v-pair) type choices)))
+                         (dec-b (and b-pair (egfx-browser--pref-decode (cdr b-pair) type choices))))
+                    (if (not (and dec-v dec-b (boundp sym)))
+                        (setq changed t)
+                      (let* ((val (cdr dec-v))
+                             (base (cdr dec-b))
+                             (cur (cdr (assq sym baselines)))
+                             (profile-ok
+                              (or (not (eq type 'profile))
+                                  (string= val "default")
+                                  (and (boundp 'egfx-browser-profiles-root)
+                                       (stringp egfx-browser-profiles-root)
+                                       (file-directory-p
+                                        (expand-file-name
+                                         val (expand-file-name egfx-browser-profiles-root)))))))
+                        (if (and profile-ok (equal cur base))
+                            (progn
+                              (set sym val)
+                              (push pair kept))
+                          (setq changed t))))))))
+            (when changed
+              (egfx-browser--prefs-write-map (nreverse kept)))))))
+    t))
+
+(defun egfx-browser--pref-persist (sym)
+  "Persist the current value of global preference SYM when enabled.
+Returns non-nil when persisted to storage, nil when session-only."
+  (when egfx-browser-persist-settings
+    (when-let* ((spec (egfx-browser--pref-spec-by-sym sym)))
+      (egfx-browser--prefs-ensure-hydrated)
+      (let* ((def-dir (egfx-browser--store-default-dir))
+             (db-path (expand-file-name "browser.sqlite" def-dir))
+             (key-sym (intern (nth 0 spec)))
+             (type (nth 2 spec))
+             (val (and (boundp sym) (symbol-value sym)))
+             (baselines (gethash db-path egfx-browser--prefs-baselines))
+             (base-pair (assq sym baselines))
+             (base (if base-pair (cdr base-pair)
+                     (egfx-browser--pref-standard-value sym)))
+             (saved (assq-delete-all key-sym (copy-alist (egfx-browser--prefs-read-map)))))
+        (unless (equal val base)
+          (push (cons key-sym
+                      `((v . ,(egfx-browser--pref-encode val type))
+                        (b . ,(egfx-browser--pref-encode base type))))
+                saved))
+        (egfx-browser--prefs-write-map saved)
+        t))))
+
+(defun egfx-browser--pref-set (sym value)
+  "Ensure Tier-1 preferences hydrated, set SYM to VALUE, and persist if enabled.
+Returns non-nil when persisted to storage, nil when session-only."
+  (egfx-browser--prefs-ensure-hydrated)
+  (set sym value)
+  (egfx-browser--pref-persist sym))
+
+(defun egfx-browser--pref-source (sym)
+  "Return the source tag of global preference SYM.
+Returns `saved', `session', `init', or `default'."
+  (egfx-browser--prefs-ensure-hydrated)
+  (let* ((def-dir (egfx-browser--store-default-dir))
+         (db-path (expand-file-name "browser.sqlite" def-dir))
+         (spec (egfx-browser--pref-spec-by-sym sym))
+         (key-sym (and spec (intern (nth 0 spec))))
+         (saved (and key-sym (egfx-browser--prefs-read-map)))
+         (cur (and (boundp sym) (symbol-value sym)))
+         (base-pair (assq sym (gethash db-path egfx-browser--prefs-baselines)))
+         (base (if base-pair (cdr base-pair) (egfx-browser--pref-standard-value sym)))
+         (std (egfx-browser--pref-standard-value sym)))
+    (cond
+     ((and key-sym (assq key-sym saved)) 'saved)
+     ((not (equal cur base)) 'session)
+     ((not (equal cur std)) 'init)
+     (t 'default))))
+
+(defun egfx-browser--prefs-reset-all ()
+  "Clear all persisted Tier-1 global preferences and restore startup baselines.
+Returns the number of cleared persisted entries."
+  (egfx-browser--prefs-ensure-hydrated)
+  (let* ((def-dir (egfx-browser--store-default-dir))
+         (db-path (expand-file-name "browser.sqlite" def-dir))
+         (saved (egfx-browser--prefs-read-map))
+         (count (length saved))
+         (baselines (gethash db-path egfx-browser--prefs-baselines)))
+    (egfx-browser--prefs-write-map nil)
+    (dolist (spec egfx-browser--global-pref-specs)
+      (let* ((sym (nth 1 spec))
+             (base-pair (assq sym baselines))
+             (target (if base-pair (cdr base-pair)
+                       (egfx-browser--pref-standard-value sym))))
+        (when (boundp sym)
+          (set sym target))))
+    count))
 
 ;; ---------------------------------------------------------------------------
 ;; Download History Persistence

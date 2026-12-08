@@ -31,12 +31,14 @@
 
 enum {
 	EGFX_G_SIGNAL_MATCH_DATA = 1 << 4,
+	EGFX_GDK_SHIFT_MASK      = 1 << 0,
 	EGFX_GDK_CONTROL_MASK    = 1 << 2,
 	EGFX_GDK_MOD1_MASK       = 1 << 3,
 	EGFX_GDK_KEY_ESCAPE      = 0xff1b,
 	EGFX_GDK_KEY_TAB         = 0xff09,
 	EGFX_GDK_KEY_RETURN      = 0xff0d,
 	EGFX_GDK_KEY_F4          = 0xffc1,
+	EGFX_GDK_KEY_F12         = 0xffc9,
 	EGFX_GDK_KEY_SPACE       = 0x0020,
 	EGFX_WK_COOKIE_SQLITE    = 1,
 	EGFX_WK_FIND_CASE_INSENS = 1 << 0,
@@ -137,6 +139,12 @@ typedef struct {
 	void  (*gtk_container_add)(void *container, void *widget);
 	void *(*gtk_window_new)(int type);
 	void *(*gtk_settings_get_default)(void);
+	void *(*gtk_css_provider_new)(void);
+	int   (*gtk_css_provider_load_from_data)(void *prov, const char *data,
+	                                         ptrdiff_t len, egfx_gerror_t **err);
+	void *(*gtk_widget_get_style_context)(void *widget);
+	void  (*gtk_style_context_add_provider)(void *ctx, void *prov, unsigned int prio);
+	int   (*gtk_widget_get_mapped)(void *widget);
 	void  (*gtk_window_set_title)(void *window, const char *title);
 	void  (*gtk_window_set_default_size)(void *window, int width, int height);
 	void  (*gtk_window_set_keep_above)(void *window, int setting);
@@ -197,6 +205,11 @@ typedef struct {
 	void        (*wk_settings_set_js_open_win)(void *settings, int enabled);
 	void       *(*wk_view_get_inspector)(void *wv);
 	void        (*wk_inspector_show)(void *inspector);
+	void        (*wk_inspector_close)(void *inspector);
+	void        (*wk_inspector_attach)(void *inspector);
+	void        (*wk_inspector_detach)(void *inspector);
+	int         (*wk_inspector_is_attached)(void *inspector);
+	void       *(*wk_inspector_get_web_view)(void *inspector);
 	void       *(*wk_print_op_new)(void *wv);
 	void        (*wk_print_op_set_settings)(void *op, void *settings);
 	int         (*wk_print_op_run_dialog)(void *op, void *parent);
@@ -311,6 +324,7 @@ typedef struct {
 	int   (*jsc_value_is_array)(void *val);
 	char *(*jsc_value_to_json)(void *val, unsigned int indent);
 	unsigned int (*g_timeout_add)(unsigned int interval, int (*fn)(void *), void *data);
+	unsigned int (*g_idle_add)(int (*fn)(void *), void *data);
 } egfx_wk_api_t;
 
 static egfx_wk_api_t g_wk;
@@ -386,6 +400,11 @@ wk_ensure_loaded (void)
 	OPT(gtk_container_add, g_wk.lib_gtk, NULL, "gtk_container_add");
 	OPT(gtk_window_new, g_wk.lib_gtk, NULL, "gtk_window_new");
 	OPT(gtk_settings_get_default, g_wk.lib_gtk, NULL, "gtk_settings_get_default");
+	OPT(gtk_css_provider_new, g_wk.lib_gtk, NULL, "gtk_css_provider_new");
+	OPT(gtk_css_provider_load_from_data, g_wk.lib_gtk, NULL, "gtk_css_provider_load_from_data");
+	OPT(gtk_widget_get_style_context, g_wk.lib_gtk, NULL, "gtk_widget_get_style_context");
+	OPT(gtk_style_context_add_provider, g_wk.lib_gtk, NULL, "gtk_style_context_add_provider");
+	OPT(gtk_widget_get_mapped, g_wk.lib_gtk, NULL, "gtk_widget_get_mapped");
 	OPT(gtk_window_set_title, g_wk.lib_gtk, NULL, "gtk_window_set_title");
 	OPT(gtk_window_set_default_size, g_wk.lib_gtk, NULL, "gtk_window_set_default_size");
 	OPT(gtk_window_set_keep_above, g_wk.lib_gtk, NULL, "gtk_window_set_keep_above");
@@ -440,6 +459,11 @@ wk_ensure_loaded (void)
 	    "webkit_settings_set_javascript_can_open_windows_automatically");
 	OPT(wk_view_get_inspector, g_wk.lib_wk, NULL, "webkit_web_view_get_inspector");
 	OPT(wk_inspector_show, g_wk.lib_wk, NULL, "webkit_web_inspector_show");
+	OPT(wk_inspector_close, g_wk.lib_wk, NULL, "webkit_web_inspector_close");
+	OPT(wk_inspector_attach, g_wk.lib_wk, NULL, "webkit_web_inspector_attach");
+	OPT(wk_inspector_detach, g_wk.lib_wk, NULL, "webkit_web_inspector_detach");
+	OPT(wk_inspector_is_attached, g_wk.lib_wk, NULL, "webkit_web_inspector_is_attached");
+	OPT(wk_inspector_get_web_view, g_wk.lib_wk, NULL, "webkit_web_inspector_get_web_view");
 	OPT(wk_print_op_new, g_wk.lib_wk, NULL, "webkit_print_operation_new");
 	OPT(wk_print_op_set_settings, g_wk.lib_wk, NULL, "webkit_print_operation_set_print_settings");
 	OPT(wk_print_op_run_dialog, g_wk.lib_wk, NULL, "webkit_print_operation_run_dialog");
@@ -539,6 +563,7 @@ wk_ensure_loaded (void)
 	OPT(jsc_value_is_array, g_wk.lib_wk, g_wk.lib_jsc, "jsc_value_is_array");
 	OPT(jsc_value_to_json, g_wk.lib_wk, g_wk.lib_jsc, "jsc_value_to_json");
 	OPT(g_timeout_add, g_wk.lib_glib, NULL, "g_timeout_add");
+	OPT(g_idle_add, g_wk.lib_glib, NULL, "g_idle_add");
 
 #undef REQ
 #undef OPT
@@ -596,7 +621,10 @@ struct egfx_wv {
 	egfx_wv_callbacks_t cbs;
 	void               *cb_ctx;
 	void               *gtk_box;
+	void               *box_css_provider;
 	void               *webview;
+	char                color_scheme[16];
+	egfx_wv_scheme_policy_t scheme_policy;
 	void               *doc_pip_win;
 	void               *doc_pip_view;
 	int                 doc_pip_w;
@@ -606,6 +634,8 @@ struct egfx_wv {
 	void               *ucm;
 	void               *bootstrap_script;
 	void               *find_ctrl;
+	void               *inspector;
+	void               *inspector_view;
 	void               *ctx;
 	void               *ephemeral_ctx;
 	void               *filter_store;
@@ -623,6 +653,9 @@ struct egfx_wv {
 	bool                last_focused;
 	bool                muted;
 	bool                playing_audio;
+	bool                inspector_open;
+	bool                inspector_attached;
+	bool                inspector_pending_detach;
 	bool                destroyed;
 	char               *last_nav_url;
 	double              last_progress_emit_sec;
@@ -635,6 +668,9 @@ struct egfx_wv {
 };
 
 static bool lx_wv_is_live (egfx_wv_t *wv);
+static void lx_set_gtk_prefer_dark (const char *scheme);
+static void lx_set_box_bg (egfx_wv_t *wv, const char *scheme);
+static void sig_webview_map (void *obj, void *data);
 
 typedef struct {
 	egfx_wv_t *wv;
@@ -889,6 +925,24 @@ sig_script_message (void *ucm, void *js_res, void *data)
 		break;
 	}
 	g_wk.g_free(msg);
+}
+
+static void
+sig_load_changed (void *obj, int load_event, void *data)
+{
+	(void) obj;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed || !wv->webview)
+		return;
+	/* Main-frame only: 0=STARTED, 1=REDIRECTED, 2=COMMITTED. */
+	if (load_event != 0 && load_event != 1 && load_event != 2)
+		return;
+	const char *uri = g_wk.wk_get_uri(wv->webview);
+	if (!uri || !uri[0])
+		return;
+	const char *resolved = egfx_wv_scheme_policy_resolve(&wv->scheme_policy, uri);
+	if (strcmp(wv->color_scheme, resolved) != 0)
+		egfx_wv_set_color_scheme(wv, resolved);
 }
 
 static int
@@ -1441,6 +1495,16 @@ sig_key_press (void *widget, void *raw_ev, void *data)
 	if (!wv || wv->destroyed || !ev || ev->is_modifier)
 		return 0;
 	uint32_t mods = ev->state & (EGFX_GDK_CONTROL_MASK | EGFX_GDK_MOD1_MASK);
+	bool has_shift = (ev->state & EGFX_GDK_SHIFT_MASK) != 0;
+	if (ev->keyval == EGFX_GDK_KEY_F12 && mods == 0 && !has_shift) {
+		egfx_wv_open_devtools(wv, false);
+		return 1;
+	}
+	if (mods == EGFX_GDK_CONTROL_MASK && has_shift
+	    && (ev->keyval == 'i' || ev->keyval == 'I')) {
+		egfx_wv_open_devtools(wv, false);
+		return 1;
+	}
 	if (ev->keyval == EGFX_GDK_KEY_ESCAPE && mods == 0) {
 		wv->allow_web_focus = false;
 		lx_restore_emacs_focus(wv);
@@ -1476,6 +1540,196 @@ sig_key_press (void *widget, void *raw_ev, void *data)
 		}
 	}
 	return 0;
+}
+
+static int
+lx_idle_close_inspector (void *data)
+{
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (lx_wv_is_live(wv) && !wv->destroyed && wv->inspector)
+		egfx_wv_open_devtools(wv, false);
+	return 0; /* G_SOURCE_REMOVE */
+}
+
+static int
+sig_inspector_key_press (void *widget, void *raw_ev, void *data)
+{
+	(void) widget;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	egfx_gdk_event_key_t *ev = (egfx_gdk_event_key_t *) raw_ev;
+	if (!wv || wv->destroyed || !ev || ev->is_modifier)
+		return 0;
+	uint32_t mods = ev->state & (EGFX_GDK_CONTROL_MASK | EGFX_GDK_MOD1_MASK);
+	bool has_shift = (ev->state & EGFX_GDK_SHIFT_MASK) != 0;
+	if ((ev->keyval == EGFX_GDK_KEY_F12 && mods == 0 && !has_shift)
+	    || (mods == EGFX_GDK_CONTROL_MASK && has_shift
+	        && (ev->keyval == 'i' || ev->keyval == 'I'))) {
+		/* Defer closing out of the inspector WebView's own key-press emission. */
+		if (g_wk.g_idle_add)
+			g_wk.g_idle_add(lx_idle_close_inspector, wv);
+		else if (g_wk.g_timeout_add)
+			g_wk.g_timeout_add(0, lx_idle_close_inspector, wv);
+		else
+			egfx_wv_open_devtools(wv, false);
+		return 1;
+	}
+	if (!wv->inspector_attached)
+		return 0;
+	/* Inside a docked inspector, Ctrl+g returns focus to Emacs (leaving Esc
+	   available for Web Inspector's built-in split console drawer). */
+	if (mods == EGFX_GDK_CONTROL_MASK && (ev->keyval == 'g' || ev->keyval == 'G')) {
+		lx_restore_emacs_focus(wv);
+		return 1;
+	}
+	bool emacs_chord =
+		(mods == EGFX_GDK_CONTROL_MASK
+		 && (ev->keyval == 'x' || ev->keyval == 'X' || ev->keyval == EGFX_GDK_KEY_TAB))
+		|| (mods == EGFX_GDK_MOD1_MASK
+		    && (ev->keyval == 'x' || ev->keyval == 'X'));
+	if (emacs_chord && g_wk.gtk_widget_event && wv->gtk_box) {
+		void *par = g_wk.gtk_widget_get_parent(wv->gtk_box);
+		if (par) {
+			lx_restore_emacs_focus(wv);
+			g_wk.gtk_widget_event(par, raw_ev);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void
+sig_inspector_view_destroy (void *widget, void *data)
+{
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (wv && wv->inspector_view == widget)
+		wv->inspector_view = NULL;
+}
+
+static void
+lx_inspector_unbind_view (egfx_wv_t *wv)
+{
+	if (!wv || !wv->inspector_view)
+		return;
+	void *iv = wv->inspector_view;
+	wv->inspector_view = NULL;
+	g_wk.g_signal_handlers_disconnect_matched(
+		iv, EGFX_G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, wv);
+}
+
+static void
+lx_inspector_bind_view (egfx_wv_t *wv, void *insp)
+{
+	if (!wv || wv->destroyed || !insp || !g_wk.wk_inspector_get_web_view)
+		return;
+	void *iv = g_wk.wk_inspector_get_web_view(insp);
+	if (iv == wv->inspector_view)
+		return;
+	lx_inspector_unbind_view(wv);
+	if (iv) {
+		wv->inspector_view = iv;
+		g_wk.g_signal_connect_data(iv, "key-press-event",
+		                           (void *) sig_inspector_key_press, wv, NULL, 0);
+		g_wk.g_signal_connect_data(iv, "destroy",
+		                           (void *) sig_inspector_view_destroy, wv, NULL, 0);
+	}
+}
+
+static int
+lx_idle_detach_inspector (void *data)
+{
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (lx_wv_is_live(wv) && !wv->destroyed && wv->inspector
+	    && wv->inspector_open && g_wk.wk_inspector_detach) {
+		bool attached = g_wk.wk_inspector_is_attached
+			? (g_wk.wk_inspector_is_attached(wv->inspector) != 0)
+			: wv->inspector_attached;
+		if (attached)
+			g_wk.wk_inspector_detach(wv->inspector);
+	}
+	return 0; /* G_SOURCE_REMOVE */
+}
+
+static int
+sig_inspector_attach (void *insp, void *data)
+{
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed)
+		return 0;
+	wv->inspector_open = true;
+	wv->inspector_attached = true;
+	lx_inspector_bind_view(wv, insp);
+	if (wv->inspector_pending_detach) {
+		wv->inspector_pending_detach = false;
+		if (g_wk.g_idle_add)
+			g_wk.g_idle_add(lx_idle_detach_inspector, wv);
+		else if (g_wk.g_timeout_add)
+			g_wk.g_timeout_add(10, lx_idle_detach_inspector, wv);
+	}
+	return 0; /* Let WebKitGTK run its default inline docked container. */
+}
+
+static int
+sig_inspector_detach (void *insp, void *data)
+{
+	(void) insp;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed)
+		return 0;
+	if (wv->inspector_view && g_wk.gtk_widget_has_focus(wv->inspector_view))
+		lx_restore_emacs_focus(wv);
+	wv->inspector_attached = false;
+	return 0;
+}
+
+static int
+sig_inspector_open_window (void *insp, void *data)
+{
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed)
+		return 0;
+	wv->inspector_open = true;
+	wv->inspector_attached = false;
+	wv->inspector_pending_detach = false;
+	lx_inspector_bind_view(wv, insp);
+	return 0; /* Let WebKitGTK open its native standalone inspector window. */
+}
+
+static void
+sig_inspector_closed (void *insp, void *data)
+{
+	(void) insp;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed)
+		return;
+	if (wv->inspector_attached && wv->inspector_view
+	    && g_wk.gtk_widget_has_focus(wv->inspector_view))
+		lx_restore_emacs_focus(wv);
+	lx_inspector_unbind_view(wv);
+	wv->inspector_open = false;
+	wv->inspector_attached = false;
+	wv->inspector_pending_detach = false;
+}
+
+static void *
+lx_ensure_inspector (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview || !g_wk.wk_view_get_inspector)
+		return NULL;
+	if (!wv->inspector) {
+		void *insp = g_wk.wk_view_get_inspector(wv->webview);
+		if (!insp)
+			return NULL;
+		wv->inspector = insp;
+		g_wk.g_signal_connect_data(insp, "attach",
+		                           (void *) sig_inspector_attach, wv, NULL, 0);
+		g_wk.g_signal_connect_data(insp, "detach",
+		                           (void *) sig_inspector_detach, wv, NULL, 0);
+		g_wk.g_signal_connect_data(insp, "open-window",
+		                           (void *) sig_inspector_open_window, wv, NULL, 0);
+		g_wk.g_signal_connect_data(insp, "closed",
+		                           (void *) sig_inspector_closed, wv, NULL, 0);
+	}
+	return wv->inspector;
 }
 
 static void
@@ -1648,10 +1902,28 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 	if (owned_ctx)
 		wv->ephemeral_ctx = ctx;
 
+	egfx_wv_scheme_policy_init(&wv->scheme_policy);
+	if (cfg_in) {
+		const char *def = (cfg_in->color_scheme_default && cfg_in->color_scheme_default[0])
+			? cfg_in->color_scheme_default : cfg_in->color_scheme;
+		egfx_wv_scheme_policy_set(&wv->scheme_policy, def, cfg_in->color_scheme_overrides);
+	}
+	/* Apply GTK dark preference and container background BEFORE spawning
+	   WebKitWebView/WebProcess so cold first-open initializes with the right
+	   `prefers-color-scheme' and never flashes a light GTK container box. */
+	if (cfg_in && cfg_in->color_scheme && cfg_in->color_scheme[0]) {
+		snprintf(wv->color_scheme, sizeof wv->color_scheme, "%s", cfg_in->color_scheme);
+		lx_set_gtk_prefer_dark(cfg_in->color_scheme);
+		lx_set_box_bg(wv, cfg_in->color_scheme);
+	}
+
 	wv->webview = (ctx && g_wk.wk_view_new_with_ctx)
 		? g_wk.wk_view_new_with_ctx(ctx)
 		: g_wk.wk_view_new();
 	if (!wv->webview) {
+		egfx_wv_scheme_policy_free(&wv->scheme_policy);
+		if (wv->box_css_provider)
+			g_wk.g_object_unref(wv->box_css_provider);
 		if (wv->ephemeral_ctx)
 			g_wk.g_object_unref(wv->ephemeral_ctx);
 		free(wv->profile_dir);
@@ -1659,11 +1931,15 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 		free(wv);
 		return NULL;
 	}
-	if (cfg_in && cfg_in->user_agent && cfg_in->user_agent[0]
-	    && g_wk.wk_view_get_settings && g_wk.wk_settings_set_ua) {
+	if (g_wk.wk_view_get_settings) {
 		void *st = g_wk.wk_view_get_settings(wv->webview);
-		if (st)
-			g_wk.wk_settings_set_ua(st, cfg_in->user_agent);
+		if (st) {
+			if (g_wk.wk_settings_set_dev_extras)
+				g_wk.wk_settings_set_dev_extras(st, 1);
+			if (cfg_in && cfg_in->user_agent && cfg_in->user_agent[0]
+			    && g_wk.wk_settings_set_ua)
+				g_wk.wk_settings_set_ua(st, cfg_in->user_agent);
+		}
 	}
 	if (cfg_in && cfg_in->color_scheme && cfg_in->color_scheme[0])
 		egfx_wv_set_color_scheme(wv, cfg_in->color_scheme);
@@ -1725,6 +2001,8 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 	                           (void *) sig_notify_audio, wv, NULL, 0);
 	g_wk.g_signal_connect_data(wv->webview, "create",
 	                           (void *) sig_create_new_window, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "load-changed",
+	                           (void *) sig_load_changed, wv, NULL, 0);
 	g_wk.g_signal_connect_data(wv->webview, "decide-policy",
 	                           (void *) sig_decide_policy, wv, NULL, 0);
 	g_wk.g_signal_connect_data(wv->webview, "load-failed",
@@ -1749,6 +2027,8 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 	                           (void *) sig_focus_out, wv, NULL, 0);
 	g_wk.g_signal_connect_data(wv->webview, "key-press-event",
 	                           (void *) sig_key_press, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "map",
+	                           (void *) sig_webview_map, wv, NULL, 0);
 
 	if (g_wk.wk_get_find_ctrl) {
 		wv->find_ctrl = g_wk.wk_get_find_ctrl(wv->webview);
@@ -1759,6 +2039,7 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 			                           (void *) sig_failed_find, wv, NULL, 0);
 		}
 	}
+	lx_ensure_inspector(wv);
 	return wv;
 }
 
@@ -1817,6 +2098,24 @@ egfx_wv_destroy (egfx_wv_t *wv)
 		g_wk.g_object_unref(wv->filter_store);
 		wv->filter_store = NULL;
 	}
+	if (wv->inspector_view) {
+		if (wv->inspector_attached && g_wk.gtk_widget_has_focus(wv->inspector_view))
+			lx_restore_emacs_focus(wv);
+		lx_inspector_unbind_view(wv);
+	}
+	if (wv->inspector) {
+		g_wk.g_signal_handlers_disconnect_matched(
+			wv->inspector, EGFX_G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, wv);
+		bool insp_open = wv->inspector_open
+			|| (g_wk.wk_inspector_get_web_view
+			    && g_wk.wk_inspector_get_web_view(wv->inspector) != NULL);
+		if (insp_open && g_wk.wk_inspector_close)
+			g_wk.wk_inspector_close(wv->inspector);
+		wv->inspector = NULL;
+		wv->inspector_open = false;
+		wv->inspector_attached = false;
+		wv->inspector_pending_detach = false;
+	}
 	if (wv->find_ctrl) {
 		g_wk.g_signal_handlers_disconnect_matched(
 			wv->find_ctrl, EGFX_G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, wv);
@@ -1831,10 +2130,15 @@ egfx_wv_destroy (egfx_wv_t *wv)
 		g_wk.gtk_widget_destroy(wv->webview);
 		wv->webview = NULL;
 	}
+	if (wv->box_css_provider) {
+		g_wk.g_object_unref(wv->box_css_provider);
+		wv->box_css_provider = NULL;
+	}
 	if (wv->ephemeral_ctx) {
 		g_wk.g_object_unref(wv->ephemeral_ctx);
 		wv->ephemeral_ctx = NULL;
 	}
+	egfx_wv_scheme_policy_free(&wv->scheme_policy);
 	free(wv->profile_dir);
 	free(wv->last_find);
 	free(wv->download_dir);
@@ -1847,6 +2151,9 @@ egfx_wv_load_url (egfx_wv_t *wv, const char *url)
 {
 	if (!wv || wv->destroyed || !wv->webview || !url || !url[0])
 		return false;
+	const char *resolved = egfx_wv_scheme_policy_resolve(&wv->scheme_policy, url);
+	if (strcmp(wv->color_scheme, resolved) != 0)
+		egfx_wv_set_color_scheme(wv, resolved);
 	g_wk.wk_load_uri(wv->webview, url);
 	return true;
 }
@@ -2360,8 +2667,6 @@ egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoch)
 	return true;
 }
 
-static bool lx_wv_is_live (egfx_wv_t *wv);
-
 typedef struct {
 	egfx_wv_t *wv;
 	int64_t    req_id;
@@ -2500,12 +2805,85 @@ egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js, const char *end_j
 
 static bool g_lx_gtk_dark_saved = false;
 static int  g_lx_gtk_dark_orig  = 0;
+static int  g_lx_gtk_dark_cur   = -1;
+
+static void
+lx_set_gtk_prefer_dark (const char *scheme)
+{
+	if (!g_wk.gtk_settings_get_default || !g_wk.g_object_set)
+		return;
+	void *settings = g_wk.gtk_settings_get_default();
+	if (!settings)
+		return;
+	if (!g_lx_gtk_dark_saved && g_wk.g_object_get) {
+		int cur = 0;
+		g_wk.g_object_get(settings, "gtk-application-prefer-dark-theme",
+		                  &cur, (void *) NULL);
+		g_lx_gtk_dark_orig = cur;
+		g_lx_gtk_dark_cur = cur;
+		g_lx_gtk_dark_saved = true;
+	}
+	int want = g_lx_gtk_dark_orig;
+	if (scheme && strcmp(scheme, "dark") == 0)
+		want = 1;
+	else if (scheme && strcmp(scheme, "light") == 0)
+		want = 0;
+	if (want != g_lx_gtk_dark_cur) {
+		g_wk.g_object_set(settings, "gtk-application-prefer-dark-theme",
+		                  want, (void *) NULL);
+		g_lx_gtk_dark_cur = want;
+	}
+}
+
+static void
+lx_set_box_bg (egfx_wv_t *wv, const char *scheme)
+{
+	if (!wv || !wv->gtk_box || !g_wk.gtk_css_provider_new
+	    || !g_wk.gtk_css_provider_load_from_data
+	    || !g_wk.gtk_widget_get_style_context
+	    || !g_wk.gtk_style_context_add_provider)
+		return;
+	const char *css = NULL;
+	if (scheme && strcmp(scheme, "dark") == 0)
+		css = "box { background-color: #181a1b; }";
+	else if (scheme && strcmp(scheme, "light") == 0)
+		css = "box { background-color: #ffffff; }";
+	else
+		css = "";
+	if (!wv->box_css_provider) {
+		wv->box_css_provider = g_wk.gtk_css_provider_new();
+		if (!wv->box_css_provider)
+			return;
+		void *sctx = g_wk.gtk_widget_get_style_context(wv->gtk_box);
+		if (sctx)
+			g_wk.gtk_style_context_add_provider(sctx, wv->box_css_provider, 600u);
+	}
+	egfx_gerror_t *err = NULL;
+	g_wk.gtk_css_provider_load_from_data(wv->box_css_provider, css, -1, &err);
+	if (err)
+		g_wk.g_error_free(err);
+}
+
+static void
+sig_webview_map (void *obj, void *data)
+{
+	(void) obj;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed || !wv->color_scheme[0])
+		return;
+	lx_set_gtk_prefer_dark(wv->color_scheme);
+}
 
 bool
 egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 {
 	if (!wv || wv->destroyed || !wv->webview)
 		return false;
+	if (scheme && scheme[0])
+		snprintf(wv->color_scheme, sizeof wv->color_scheme, "%s", scheme);
+	else
+		wv->color_scheme[0] = '\0';
+	lx_set_box_bg(wv, scheme);
 	if (g_wk.wk_view_set_bg_color) {
 		typedef struct { double red, green, blue, alpha; } egfx_gdk_rgba_t;
 		if (scheme && strcmp(scheme, "dark") == 0) {
@@ -2516,28 +2894,20 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 			g_wk.wk_view_set_bg_color(wv->webview, &light);
 		}
 	}
-	if (g_wk.gtk_settings_get_default && g_wk.g_object_set) {
-		void *settings = g_wk.gtk_settings_get_default();
-		if (settings) {
-			if (!g_lx_gtk_dark_saved && g_wk.g_object_get) {
-				int cur = 0;
-				g_wk.g_object_get(settings, "gtk-application-prefer-dark-theme",
-				                  &cur, (void *) NULL);
-				g_lx_gtk_dark_orig = cur;
-				g_lx_gtk_dark_saved = true;
-			}
-			if (scheme && strcmp(scheme, "dark") == 0) {
-				g_wk.g_object_set(settings, "gtk-application-prefer-dark-theme",
-				                  (int) 1, (void *) NULL);
-			} else if (scheme && strcmp(scheme, "light") == 0) {
-				g_wk.g_object_set(settings, "gtk-application-prefer-dark-theme",
-				                  (int) 0, (void *) NULL);
-			} else if (g_lx_gtk_dark_saved) {
-				g_wk.g_object_set(settings, "gtk-application-prefer-dark-theme",
-				                  g_lx_gtk_dark_orig, (void *) NULL);
-			}
-		}
-	}
+	/* Only update process-global GTK dark preference for visible/mapped tabs
+	   so syncing a hidden light tab never clobbers an active dark tab. */
+	if (!g_wk.gtk_widget_get_mapped || g_wk.gtk_widget_get_mapped(wv->webview))
+		lx_set_gtk_prefer_dark(scheme);
+	return true;
+}
+
+bool
+egfx_wv_set_color_scheme_policy (egfx_wv_t *wv, const char *default_scheme,
+                                 const char *overrides)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	egfx_wv_scheme_policy_set(&wv->scheme_policy, default_scheme, overrides);
 	return true;
 }
 
@@ -2786,7 +3156,6 @@ egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_p
 int
 egfx_wv_open_devtools (egfx_wv_t *wv, bool detach)
 {
-	(void) detach;
 	if (!wv || wv->destroyed || !wv->webview)
 		return EGFX_WV_DEVTOOLS_UNAVAILABLE;
 	if (g_wk.wk_view_get_settings && g_wk.wk_settings_set_dev_extras) {
@@ -2794,12 +3163,51 @@ egfx_wv_open_devtools (egfx_wv_t *wv, bool detach)
 		if (st)
 			g_wk.wk_settings_set_dev_extras(st, 1);
 	}
-	if (g_wk.wk_view_get_inspector && g_wk.wk_inspector_show) {
-		void *insp = g_wk.wk_view_get_inspector(wv->webview);
-		if (insp) {
+	void *insp = lx_ensure_inspector(wv);
+	if (!insp || !g_wk.wk_inspector_show)
+		return EGFX_WV_DEVTOOLS_UNAVAILABLE;
+
+	bool is_open = wv->inspector_open
+		|| (g_wk.wk_inspector_get_web_view
+		    && g_wk.wk_inspector_get_web_view(insp) != NULL);
+	bool is_attached = g_wk.wk_inspector_is_attached
+		? (g_wk.wk_inspector_is_attached(insp) != 0)
+		: wv->inspector_attached;
+
+	if (detach) {
+		if (!is_open) {
+			wv->inspector_pending_detach = true;
 			g_wk.wk_inspector_show(insp);
-			return EGFX_WV_DEVTOOLS_OPENED;
+			return EGFX_WV_DEVTOOLS_DETACHED;
 		}
+		wv->inspector_pending_detach = false;
+		if (is_attached && g_wk.wk_inspector_detach) {
+			if (wv->inspector_view && g_wk.gtk_widget_has_focus(wv->inspector_view))
+				lx_restore_emacs_focus(wv);
+			g_wk.wk_inspector_detach(insp);
+			return EGFX_WV_DEVTOOLS_DETACHED;
+		}
+		if (!is_attached && g_wk.wk_inspector_attach) {
+			g_wk.wk_inspector_attach(insp);
+			return EGFX_WV_DEVTOOLS_ATTACHED;
+		}
+		g_wk.wk_inspector_show(insp);
+		return EGFX_WV_DEVTOOLS_OPENED;
 	}
-	return EGFX_WV_DEVTOOLS_UNAVAILABLE;
+
+	if (is_open && g_wk.wk_inspector_close) {
+		wv->inspector_pending_detach = false;
+		if (is_attached && wv->inspector_view
+		    && g_wk.gtk_widget_has_focus(wv->inspector_view))
+			lx_restore_emacs_focus(wv);
+		lx_inspector_unbind_view(wv);
+		g_wk.wk_inspector_close(insp);
+		wv->inspector_open = false;
+		wv->inspector_attached = false;
+		return EGFX_WV_DEVTOOLS_CLOSED;
+	}
+
+	wv->inspector_pending_detach = false;
+	g_wk.wk_inspector_show(insp);
+	return EGFX_WV_DEVTOOLS_OPENED;
 }

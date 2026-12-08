@@ -42,6 +42,7 @@
 (declare-function egfx-browser-eval-js "egfx-browser-app" (script &optional callback))
 (declare-function egfx-browser-reload "egfx-browser-app" (&optional ignore-cache))
 (declare-function egfx-browser-state "egfx-browser-app" (&optional buffer))
+(declare-function egfx-browser--enhance-sync-all "egfx-browser-enhance" (&optional apply-live force))
 
 ;; ---------------------------------------------------------------------------
 ;; Customization Variables
@@ -172,21 +173,24 @@ Accepts `nil' (OS default), `\"direct\"' (bypass proxy), or a URL such as
   "Switch the active `egfx-browser' profile to NAME (creating it if needed).
 New tabs, bookmarks, history, and sessions will use profile NAME."
   (interactive
-   (let ((cur (egfx-browser--active-profile-name)))
-     (list (completing-read
-            (format "Switch browser profile (current: %s): " cur)
-            (egfx-browser-profile-list) nil nil nil nil cur))))
+   (progn
+     (egfx-browser--prefs-ensure-hydrated)
+     (let ((cur (egfx-browser--active-profile-name)))
+       (list (completing-read
+              (format "Switch browser profile (current: %s): " cur)
+              (egfx-browser-profile-list) nil nil nil nil cur)))))
   (let ((pname (string-trim (or name ""))))
     (unless (egfx-browser--profile-valid-name-p pname)
       (user-error "Invalid profile name %S (use letters, digits, -, _)" name))
     (let ((dir (egfx-browser--profile-dir-for pname)))
       (unless (string= pname "default")
         (make-directory dir t))
-      (setq egfx-browser-active-profile pname)
-      (when (fboundp 'egfx-browser--refresh-all-chrome)
-        (egfx-browser--refresh-all-chrome))
-      (when (called-interactively-p 'any)
-        (message "Active browser profile: %s (%s)" pname dir))
+      (let ((saved (egfx-browser--pref-set 'egfx-browser-active-profile pname)))
+        (when (fboundp 'egfx-browser--refresh-all-chrome)
+          (egfx-browser--refresh-all-chrome))
+        (when (called-interactively-p 'any)
+          (message "Active browser profile: %s (%s) [%s]"
+                   pname dir (if saved "saved" "session only"))))
       pname)))
 
 (defun egfx-browser-profile-delete (name)
@@ -219,7 +223,7 @@ Refuses to delete \"default\" or a profile with live open browser buffers."
       (when (file-directory-p dir)
         (delete-directory dir t))
       (when (equal (egfx-browser--active-profile-name) pname)
-        (setq egfx-browser-active-profile "default"))
+        (egfx-browser--pref-set 'egfx-browser-active-profile "default"))
       (when (called-interactively-p 'any)
         (message "Deleted browser profile \"%s\"" pname))
       t)))
@@ -566,14 +570,33 @@ Optional URL checks whether that site is currently allowlisted."
 (defun egfx-browser-adblock-toggle ()
   "Toggle global native content blocking (adblock) across all browser buffers."
   (interactive)
-  (setq egfx-browser-adblock-enabled (not egfx-browser-adblock-enabled))
-  (egfx-browser--adblock-apply-all)
-  (when (fboundp 'egfx-browser--refresh-all-chrome)
-    (egfx-browser--refresh-all-chrome))
-  (when (called-interactively-p 'any)
-    (message "egfx-browser content blocker: %s"
-             (if egfx-browser-adblock-enabled "enabled" "disabled")))
-  egfx-browser-adblock-enabled)
+  (egfx-browser--prefs-ensure-hydrated)
+  (let* ((next (not egfx-browser-adblock-enabled))
+         (saved (egfx-browser--pref-set 'egfx-browser-adblock-enabled next)))
+    (egfx-browser--adblock-apply-all)
+    (when (fboundp 'egfx-browser--refresh-all-chrome)
+      (egfx-browser--refresh-all-chrome))
+    (when (called-interactively-p 'any)
+      (message "egfx-browser content blocker: %s [%s]"
+               (if next "enabled" "disabled")
+               (if saved "saved" "session only")))
+    next))
+
+(defun egfx-browser--adblock-site-reset (url-or-host &optional profile-dir)
+  "Remove persisted per-site adblock allowlist entry for URL-OR-HOST, if any.
+Returns non-nil when an entry was removed."
+  (when-let* ((h (egfx-browser--adblock-host-of url-or-host)))
+    (let* ((pdir (expand-file-name (or profile-dir (egfx-browser--active-profile-dir))))
+           (cur (egfx-browser--adblock-store-allowlist-get pdir))
+           (matched (cl-find-if (lambda (d)
+                                  (or (string= h d)
+                                      (string-suffix-p (concat "." d) h)))
+                                cur)))
+      (when matched
+        (egfx-browser--adblock-store-allowlist-set
+         (cl-remove matched cur :test #'equal) pdir)
+        (egfx-browser--adblock-apply-all)
+        t))))
 
 (defun egfx-browser-adblock-toggle-site (&optional host)
   "Pause or resume content blocking for HOST (defaults to current page's host).
@@ -671,11 +694,11 @@ Returns the count of active parsed blocking rules."
 (defun egfx-browser-clear-data (&optional types since)
   "Clear browsing data TYPES from the active profile since SINCE.
 TYPES is `all' or a list of symbols from `(history cookies cache storage
-downloads permissions zoom)'.  SINCE is `nil'/`all' (everything), `hour',
-`day', `week', or a Unix epoch timestamp.  Returns a summary plist."
+downloads permissions zoom site-prefs)'.  SINCE is `nil'/`all' (everything),
+`hour', `day', `week', or a Unix epoch timestamp.  Returns a summary plist."
   (interactive
    (let* ((scopes '("cookies+cache+storage" "cache" "cookies" "history"
-                    "storage" "downloads" "permissions" "zoom" "all"))
+                    "storage" "downloads" "permissions" "zoom" "site-prefs" "all"))
           (ranges '("last hour" "last 24 hours" "last 7 days" "all time"))
           (scope-tbl (lambda (str pred action)
                        (if (eq action 'metadata)
@@ -709,7 +732,7 @@ downloads permissions zoom)'.  SINCE is `nil'/`all' (everything), `hour',
              (_ (user-error "Unsupported time range: %S" range))))))
   (let* ((want-all (or (null types) (eq types 'all) (memq 'all (if (listp types) types nil))))
          (tlist (if want-all
-                    '(history cookies cache storage downloads permissions zoom)
+                    '(history cookies cache storage downloads permissions zoom site-prefs)
                   (if (listp types) types (list types))))
          (pdir (if (and (derived-mode-p 'egfx-browser-mode)
                         (boundp 'egfx-browser--profile-dir)
@@ -721,6 +744,7 @@ downloads permissions zoom)'.  SINCE is `nil'/`all' (everything), `hour',
          (dl-n 0)
          (perm-n 0)
          (zoom-n 0)
+         (sp-n 0)
          (native-cleared nil))
     (when (memq 'history tlist)
       (setq hist-n (egfx-browser--store-history-clear (egfx-browser--since-to-days since)))
@@ -732,6 +756,10 @@ downloads permissions zoom)'.  SINCE is `nil'/`all' (everything), `hour',
       (setq perm-n (egfx-browser--store-permissions-clear nil)))
     (when (memq 'zoom tlist)
       (setq zoom-n (egfx-browser--store-zoom-clear-all)))
+    (when (memq 'site-prefs tlist)
+      (setq sp-n (egfx-browser--store-site-pref-clear-keys '(dark-mode font-override)))
+      (when (fboundp 'egfx-browser--enhance-sync-all)
+        (egfx-browser--enhance-sync-all t t)))
     ;; Dispatch native OS WebView clear-data for cookies / cache / storage
     (let ((native-parts
            (if want-all
@@ -758,10 +786,11 @@ downloads permissions zoom)'.  SINCE is `nil'/`all' (everything), `hour',
                          :downloads dl-n
                          :permissions perm-n
                          :zoom zoom-n
+                         :site-prefs sp-n
                          :native-cleared (and native-cleared t))))
       (when (called-interactively-p 'any)
-        (message "Cleared data (history=%d downloads=%d perms=%d zoom=%d native=%s)"
-                 hist-n dl-n perm-n zoom-n (if native-cleared "ok" "skipped")))
+        (message "Cleared data (history=%d downloads=%d perms=%d zoom=%d site-prefs=%d native=%s)"
+                 hist-n dl-n perm-n zoom-n sp-n (if native-cleared "ok" "skipped")))
       summary)))
 
 (defun egfx-browser--site-cookies-open-buffer (url ls ss pairs)
@@ -854,9 +883,10 @@ to all live browser buffers."
                  (cdr (assoc user-agent egfx-browser-user-agent-presets)))
                 ((and (stringp user-agent) (not (string-empty-p (string-trim user-agent))))
                  (string-trim user-agent))
-                (t nil))))
+                (t nil)))
+         (saved nil))
     (when global
-      (setq egfx-browser-user-agent norm)
+      (setq saved (egfx-browser--pref-set 'egfx-browser-user-agent norm))
       (when (fboundp 'egfx-browser--all-buffers)
         (dolist (b (egfx-browser--all-buffers))
           (when (buffer-live-p b)
@@ -872,7 +902,9 @@ to all live browser buffers."
         (egfx-browser-reload t)))
     (when (called-interactively-p 'any)
       (message "User-Agent %s: %s"
-               (if global "(global)" "(buffer)")
+               (if global
+                   (format "(global, %s)" (if saved "saved" "session only"))
+                 "(this tab)")
                (or norm "engine default")))
     norm))
 
@@ -881,20 +913,23 @@ to all live browser buffers."
 Accepts nil/\"default\"/\"\" (OS default), \"direct\", or an HTTP/HTTPS/SOCKS5
 proxy URL (e.g., \"http://127.0.0.1:7890\" or \"socks5://127.0.0.1:1080\")."
   (interactive
-   (list (read-string
-          (format "Proxy URL (empty=system default, \"direct\", http://..., socks5://...) [current: %s]: "
-                  (or egfx-browser-proxy "system default")))))
-  (let ((norm (let ((s (string-trim (or proxy ""))))
-                (cond
-                 ((or (string-empty-p s) (string= (downcase s) "default") (string= (downcase s) "system"))
-                  nil)
-                 ((string= (downcase s) "direct") "direct")
-                 ((string-match-p "\\`\\(?:https?\\|socks5h?\\)://[^ \t\n]+\\'" s) s)
-                 (t (user-error "Invalid proxy %S (expected \"direct\", http://host:port, or socks5://host:port)" proxy))))))
-    (setq egfx-browser-proxy norm)
+   (progn
+     (egfx-browser--prefs-ensure-hydrated)
+     (list (read-string
+            (format "Proxy URL (empty=system default, \"direct\", http://..., socks5://...) [current: %s]: "
+                    (or egfx-browser-proxy "system default"))))))
+  (let* ((norm (let ((s (string-trim (or proxy ""))))
+                 (cond
+                  ((or (string-empty-p s) (string= (downcase s) "default") (string= (downcase s) "system"))
+                   nil)
+                  ((string= (downcase s) "direct") "direct")
+                  ((string-match-p "\\`\\(?:https?\\|socks5h?\\)://[^ \t\n]+\\'" s) s)
+                  (t (user-error "Invalid proxy %S (expected \"direct\", http://host:port, or socks5://host:port)" proxy)))))
+         (saved (egfx-browser--pref-set 'egfx-browser-proxy norm)))
     (when (called-interactively-p 'any)
-      (message "egfx-browser proxy set to %s (applies to new or reopened tabs)"
-               (or norm "system default")))
+      (message "egfx-browser proxy set to %s (applies to new or reopened tabs; %s)"
+               (or norm "system default")
+               (if saved "saved" "session only")))
     norm))
 
 (provide 'egfx-browser-privacy)

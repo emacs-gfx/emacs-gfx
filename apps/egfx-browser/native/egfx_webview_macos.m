@@ -196,6 +196,7 @@ struct egfx_wv {
 	__strong NSString       *last_nav_url;
 	char                    *profile_dir;
 	char                    *download_dir;
+	egfx_wv_scheme_policy_t  scheme_policy;
 	int64_t                  next_req_id;
 	uint64_t                 rules_gen;
 	double                   last_progress_emit_sec;
@@ -540,13 +541,17 @@ egfx_macos_sync_inspector_appearance (egfx_wv_t *wv)
 	NSView *iv = egfx_macos_inspector_view(insp);
 	if (!iv)
 		return;
+	NSWindow *iwin = iv.window;
+	if (iwin && iwin != wv->webview.window) {
+		if (!iwin.acceptsMouseMovedEvents)
+			iwin.acceptsMouseMovedEvents = YES;
+	}
 	NSAppearance *app = wv->webview.appearance;
 	if (!app && wv->webview.window)
 		app = wv->webview.window.effectiveAppearance;
 	if (app) {
 		if (!iv.appearance || ![iv.appearance.name isEqualToString:app.name])
 			iv.appearance = app;
-		NSWindow *iwin = iv.window;
 		if (iwin && iwin != wv->webview.window) {
 			if (!iwin.appearance || ![iwin.appearance.name isEqualToString:app.name])
 				iwin.appearance = app;
@@ -557,7 +562,7 @@ egfx_macos_sync_inspector_appearance (egfx_wv_t *wv)
 /* Native draggable resize handle straddling the seam between WKWebView and
    an attached WKInspectorWKWebView (WebKit's built-in #docked-resizer is only
    3px inside the inspector edge with zero overlap onto the page side). */
-static const CGFloat kEgfxInspectorSplitterThickness = 10.0;
+static const CGFloat kEgfxInspectorSplitterThickness = 8.0;
 
 @interface EgfxInspectorSplitterView : NSView
 @property (nonatomic, assign) egfx_wv_t *owner;
@@ -1767,6 +1772,14 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler
 	if (!scheme || [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]
 	    || [scheme isEqualToString:@"file"] || [scheme isEqualToString:@"about"]
 	    || [scheme isEqualToString:@"data"] || [scheme isEqualToString:@"blob"]) {
+		egfx_wv_t *wv = self.owner;
+		if (wv && !wv->destroyed && navigationAction.targetFrame.isMainFrame
+		    && url.absoluteString.length > 0) {
+			const char *u = [url.absoluteString UTF8String];
+			if (u && *u)
+				egfx_wv_set_color_scheme(
+					wv, egfx_wv_scheme_policy_resolve(&wv->scheme_policy, u));
+		}
 		decisionHandler(WKNavigationActionPolicyAllow);
 		return;
 	}
@@ -1823,6 +1836,12 @@ didBecomeDownload:(WKDownload *)download API_AVAILABLE(macos(11.3))
 	egfx_wv_t *wv = self.owner;
 	if (!wv || wv->destroyed)
 		return;
+	if (webView.URL.absoluteString.length > 0) {
+		const char *u = [webView.URL.absoluteString UTF8String];
+		if (u && *u)
+			egfx_wv_set_color_scheme(
+				wv, egfx_wv_scheme_policy_resolve(&wv->scheme_policy, u));
+	}
 	if (wv->muted) {
 		NSString *js = [NSString stringWithUTF8String:egfx_wv_set_muted_js(true)];
 		if (js)
@@ -2032,6 +2051,7 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 		                                              backing:NSBackingStoreBuffered
 		                                                defer:NO];
 		panel.releasedWhenClosed = NO;
+		panel.acceptsMouseMovedEvents = YES;
 		panel.floatingPanel = YES;
 		panel.hidesOnDeactivate = NO;
 		panel.level = NSFloatingWindowLevel;
@@ -2576,6 +2596,12 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 
 		wv->webview = view;
 		wv->delegate = del;
+		egfx_wv_scheme_policy_init(&wv->scheme_policy);
+		if (cfg_in) {
+			const char *def = (cfg_in->color_scheme_default && cfg_in->color_scheme_default[0])
+				? cfg_in->color_scheme_default : cfg_in->color_scheme;
+			egfx_wv_scheme_policy_set(&wv->scheme_policy, def, cfg_in->color_scheme_overrides);
+		}
 		if (cfg_in && cfg_in->color_scheme && cfg_in->color_scheme[0])
 			egfx_wv_set_color_scheme(wv, cfg_in->color_scheme);
 		[parent addSubview:view];
@@ -2715,6 +2741,7 @@ egfx_wv_destroy (egfx_wv_t *wv)
 		wv->deferred_url = nil;
 		wv->last_nav_url = nil;
 	}
+	egfx_wv_scheme_policy_free(&wv->scheme_policy);
 	free(wv->profile_dir);
 	free(wv->download_dir);
 	free(wv);
@@ -2725,6 +2752,7 @@ egfx_wv_load_url (egfx_wv_t *wv, const char *url)
 {
 	if (!wv || wv->destroyed || !wv->webview || !url || !url[0])
 		return false;
+	egfx_wv_set_color_scheme(wv, egfx_wv_scheme_policy_resolve(&wv->scheme_policy, url));
 	@autoreleasepool {
 		NSString *str = [NSString stringWithUTF8String:url];
 		NSURL *nsurl = str ? [NSURL URLWithString:str] : nil;
@@ -3450,6 +3478,8 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 	if (!wv || wv->destroyed || !wv->webview)
 		return false;
 	@autoreleasepool {
+		[CATransaction begin];
+		[CATransaction setDisableActions:YES];
 		if (scheme && strcmp(scheme, "dark") == 0) {
 			NSColor *darkBg = [NSColor colorWithSRGBRed:0.094 green:0.102 blue:0.106 alpha:1.0];
 			if (![wv->webview.appearance.name isEqualToString:NSAppearanceNameDarkAqua])
@@ -3472,10 +3502,12 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 				wv->webview.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
 			if (@available(macOS 12.0, *))
 				wv->webview.underPageBackgroundColor = [NSColor whiteColor];
-			if (wv->webview.layer)
-				wv->webview.layer.backgroundColor = [NSColor whiteColor].CGColor;
-			if (wv->parent_view && wv->parent_view.layer)
+			wv->webview.wantsLayer = YES;
+			wv->webview.layer.backgroundColor = [NSColor whiteColor].CGColor;
+			if (wv->parent_view) {
+				wv->parent_view.wantsLayer = YES;
 				wv->parent_view.layer.backgroundColor = [NSColor whiteColor].CGColor;
+			}
 			@try {
 				[wv->webview setValue:@YES forKey:@"drawsBackground"];
 			} @catch (NSException *ex) {
@@ -3488,15 +3520,28 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 				wv->webview.underPageBackgroundColor = nil;
 			if (wv->webview.layer)
 				wv->webview.layer.backgroundColor = nil;
+			if (wv->parent_view && wv->parent_view.layer)
+				wv->parent_view.layer.backgroundColor = nil;
 			@try {
 				[wv->webview setValue:@YES forKey:@"drawsBackground"];
 			} @catch (NSException *ex) {
 				(void) ex;
 			}
 		}
+		[CATransaction commit];
 		egfx_macos_sync_inspector_appearance(wv);
 		return true;
 	}
+}
+
+bool
+egfx_wv_set_color_scheme_policy (egfx_wv_t *wv, const char *default_scheme,
+                                 const char *overrides)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	egfx_wv_scheme_policy_set(&wv->scheme_policy, default_scheme, overrides);
+	return true;
 }
 
 bool

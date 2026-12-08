@@ -35,6 +35,8 @@ typedef struct {
 	const char *user_agent;
 	const char *proxy;
 	const char *color_scheme;
+	const char *color_scheme_default;
+	const char *color_scheme_overrides;
 	bool        emacs_file_chooser;
 	bool        ephemeral;
 } egfx_wv_config_t;
@@ -146,6 +148,9 @@ bool        egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id,
 bool        egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js,
                                       const char *end_js);
 bool        egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme);
+bool        egfx_wv_set_color_scheme_policy (egfx_wv_t *wv,
+                                             const char *default_scheme,
+                                             const char *overrides);
 bool        egfx_wv_print (egfx_wv_t *wv);
 bool        egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path);
 bool        egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path,

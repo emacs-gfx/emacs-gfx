@@ -57,6 +57,7 @@ typedef struct ICoreWebView2Settings2     ICoreWebView2Settings2;
 typedef struct ICoreWebView2Deferral      ICoreWebView2Deferral;
 typedef struct ICoreWebView2WebResourceRequest            ICoreWebView2WebResourceRequest;
 typedef struct ICoreWebView2WebResourceRequestedEventArgs ICoreWebView2WebResourceRequestedEventArgs;
+typedef struct ICoreWebView2NavigationStartingEventArgs ICoreWebView2NavigationStartingEventArgs;
 typedef struct ICoreWebView2NavigationCompletedEventArgs ICoreWebView2NavigationCompletedEventArgs;
 typedef struct ICoreWebView2ProcessFailedEventArgs       ICoreWebView2ProcessFailedEventArgs;
 typedef struct ICoreWebView2NewWindowRequestedEventArgs  ICoreWebView2NewWindowRequestedEventArgs;
@@ -440,6 +441,14 @@ typedef struct {
 	HRESULT (STDMETHODCALLTYPE *get_ResourceContext)(ICoreWebView2WebResourceRequestedEventArgs *, int *);
 } ICoreWebView2WebResourceRequestedEventArgsVtbl;
 struct ICoreWebView2WebResourceRequestedEventArgs { const ICoreWebView2WebResourceRequestedEventArgsVtbl *lpVtbl; };
+
+typedef struct {
+	HRESULT (STDMETHODCALLTYPE *QueryInterface)(ICoreWebView2NavigationStartingEventArgs *, REFIID, void **);
+	ULONG   (STDMETHODCALLTYPE *AddRef)(ICoreWebView2NavigationStartingEventArgs *);
+	ULONG   (STDMETHODCALLTYPE *Release)(ICoreWebView2NavigationStartingEventArgs *);
+	HRESULT (STDMETHODCALLTYPE *get_Uri)(ICoreWebView2NavigationStartingEventArgs *, LPWSTR *);
+} ICoreWebView2NavigationStartingEventArgsVtbl;
+struct ICoreWebView2NavigationStartingEventArgs { const ICoreWebView2NavigationStartingEventArgsVtbl *lpVtbl; };
 
 typedef struct {
 	HRESULT (STDMETHODCALLTYPE *QueryInterface)(ICoreWebView2NavigationCompletedEventArgs *, REFIID, void **);
@@ -1203,6 +1212,7 @@ struct egfx_wv {
 	char                      *proxy;
 	char                      *user_agent;
 	char                      *default_ua;
+	egfx_wv_scheme_policy_t    scheme_policy;
 	char                      *pending_rules_json;
 	char                      *pending_user_start_js;
 	char                      *pending_user_end_js;
@@ -1225,6 +1235,7 @@ struct egfx_wv {
 	bool                       web_has_selection;
 	bool                       muted;
 	bool                       playing_audio;
+	bool                       pending_devtools;
 	bool                       destroyed;
 	int                        init_scripts_inflight;
 	double                     pending_zoom;
@@ -1412,21 +1423,32 @@ wv2_pending_release (wv2_pending_t *p, bool complete)
 }
 
 static void
-wv2_emit_nav (egfx_wv_t *wv)
+wv2_emit_nav_ex (egfx_wv_t *wv, const char *override_url)
 {
 	if (!wv || wv->destroyed || !wv->view || !wv->cbs.on_nav_changed)
 		return;
 	LPWSTR wurl = NULL;
 	BOOL back = FALSE, fwd = FALSE;
-	wv->view->lpVtbl->get_Source(wv->view, &wurl);
+	char *url = NULL;
+	if (override_url && override_url[0]) {
+		url = wv2_strdup(override_url);
+	} else {
+		wv->view->lpVtbl->get_Source(wv->view, &wurl);
+		url = wide_to_utf8(wurl);
+		if (wurl) CoTaskMemFree(wurl);
+	}
 	wv->view->lpVtbl->get_CanGoBack(wv->view, &back);
 	wv->view->lpVtbl->get_CanGoForward(wv->view, &fwd);
-	char *url = wide_to_utf8(wurl);
-	if (wurl) CoTaskMemFree(wurl);
 	wv->cbs.on_nav_changed(
 		wv->cb_ctx, url ? url : "", wv->loading,
 		wv->loading ? 0.5 : 1.0, back != FALSE, fwd != FALSE);
 	free(url);
+}
+
+static void
+wv2_emit_nav (egfx_wv_t *wv)
+{
+	wv2_emit_nav_ex(wv, NULL);
 }
 
 static void
@@ -1791,12 +1813,27 @@ ev_invoke (void *self, void *sender, void *args)
 	if (!wv || wv->destroyed)
 		return S_OK;
 	switch (h->kind) {
-	case EV_NAV_START:
+	case EV_NAV_START: {
 		wv->loading = true;
 		wv->web_editable = false;
 		wv->web_has_selection = false;
-		wv2_emit_nav(wv);
+		char *target_uri = NULL;
+		if (args) {
+			ICoreWebView2NavigationStartingEventArgs *ea =
+				(ICoreWebView2NavigationStartingEventArgs *) args;
+			LPWSTR wuri = NULL;
+			if (SUCCEEDED(ea->lpVtbl->get_Uri(ea, &wuri)) && wuri) {
+				target_uri = wide_to_utf8(wuri);
+				CoTaskMemFree(wuri);
+			}
+		}
+		if (target_uri && target_uri[0])
+			egfx_wv_set_color_scheme(
+				wv, egfx_wv_scheme_policy_resolve(&wv->scheme_policy, target_uri));
+		wv2_emit_nav_ex(wv, target_uri);
+		free(target_uri);
 		break;
+	}
 	case EV_NAV_DONE:
 		wv->loading = false;
 		wv2_emit_nav(wv);
@@ -2188,6 +2225,8 @@ ev_invoke (void *self, void *sender, void *args)
 						keep_in_web = wv->web_editable;
 					else if (vk == 'Z' || vk == 'Y')
 						keep_in_web = wv->web_editable;
+					else if (shift && (vk == 'I' || vk == 'J'))
+						keep_in_web = true;
 					if (!keep_in_web) {
 						ea->lpVtbl->put_Handled(ea, TRUE);
 						wv->allow_web_focus = false;
@@ -2790,6 +2829,7 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 		if (SUCCEEDED(wv->view->lpVtbl->get_Settings(wv->view, &settings)) && settings) {
 			settings->lpVtbl->put_AreDefaultScriptDialogsEnabled(settings, FALSE);
 			settings->lpVtbl->put_IsStatusBarEnabled(settings, FALSE);
+			settings->lpVtbl->put_AreDevToolsEnabled(settings, TRUE);
 			settings->lpVtbl->put_IsBuiltInErrorPageEnabled(settings, FALSE);
 			void *s2_out = NULL;
 			if (SUCCEEDED(settings->lpVtbl->QueryInterface(
@@ -2883,6 +2923,10 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 			free(pe);
 		}
 		wv2_flush_pending_nav(wv);
+		if (wv->pending_devtools) {
+			wv->pending_devtools = false;
+			wv->view->lpVtbl->OpenDevToolsWindow(wv->view);
+		}
 	}
 #undef WV2_REG
 	if (own_ref)
@@ -3174,6 +3218,12 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 		wv->user_agent = wv2_strdup(cfg_in->user_agent);
 	if (proxy[0])
 		wv->proxy = wv2_strdup(proxy);
+	egfx_wv_scheme_policy_init(&wv->scheme_policy);
+	if (cfg_in) {
+		const char *def = (cfg_in->color_scheme_default && cfg_in->color_scheme_default[0])
+			? cfg_in->color_scheme_default : cfg_in->color_scheme;
+		egfx_wv_scheme_policy_set(&wv->scheme_policy, def, cfg_in->color_scheme_overrides);
+	}
 	if (cfg_in && cfg_in->color_scheme && cfg_in->color_scheme[0])
 		wv->pending_color_scheme = wv2_strdup(cfg_in->color_scheme);
 	if (cfg_in)
@@ -3187,6 +3237,7 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 	ICoreWebView2Environment *cached = wv2_env_cache_find(wv->env_key ? wv->env_key : profile_dir);
 	if (cached) {
 		if (!wv2_start_controller(wv, cached)) {
+			egfx_wv_scheme_policy_free(&wv->scheme_policy);
 			free(wv->profile_dir);
 			free(wv->env_key);
 			free(wv->download_dir);
@@ -3223,6 +3274,7 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 
 	if (FAILED(hr)) {
 		wv->destroyed = true;
+		egfx_wv_scheme_policy_free(&wv->scheme_policy);
 		free(wv->profile_dir);
 		free(wv->env_key);
 		free(wv->download_dir);
@@ -3318,6 +3370,7 @@ egfx_wv_destroy (egfx_wv_t *wv)
 	}
 	wv2_clear_resource_filters(wv, false);
 	wv2_ruleset_clear(&wv->ruleset);
+	egfx_wv_scheme_policy_free(&wv->scheme_policy);
 	free(wv->profile_dir);
 	free(wv->env_key);
 	free(wv->download_dir);
@@ -3340,6 +3393,7 @@ egfx_wv_load_url (egfx_wv_t *wv, const char *url)
 {
 	if (!wv || wv->destroyed || !url || !url[0])
 		return false;
+	egfx_wv_set_color_scheme(wv, egfx_wv_scheme_policy_resolve(&wv->scheme_policy, url));
 	if (!wv->view || wv->init_scripts_inflight > 0) {
 		free(wv->pending_url);
 		wv->pending_url = wv2_strdup(url);
@@ -4053,6 +4107,16 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 }
 
 bool
+egfx_wv_set_color_scheme_policy (egfx_wv_t *wv, const char *default_scheme,
+                                 const char *overrides)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	egfx_wv_scheme_policy_set(&wv->scheme_policy, default_scheme, overrides);
+	return true;
+}
+
+bool
 egfx_wv_print (egfx_wv_t *wv)
 {
 	if (!wv || wv->destroyed || !wv->view)
@@ -4219,8 +4283,12 @@ int
 egfx_wv_open_devtools (egfx_wv_t *wv, bool detach)
 {
 	(void) detach;
-	if (!wv || wv->destroyed || !wv->view)
+	if (!wv || wv->destroyed)
 		return EGFX_WV_DEVTOOLS_UNAVAILABLE;
+	if (!wv->view) {
+		wv->pending_devtools = true;
+		return EGFX_WV_DEVTOOLS_OPENED;
+	}
 	return SUCCEEDED(wv->view->lpVtbl->OpenDevToolsWindow(wv->view))
 		? EGFX_WV_DEVTOOLS_OPENED : EGFX_WV_DEVTOOLS_UNAVAILABLE;
 }

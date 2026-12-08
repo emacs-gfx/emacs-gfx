@@ -1418,36 +1418,39 @@ Avoids FFI capability queries and SQLite lookups."
   "Switch `egfx-browser-tab-style' live to STYLE across all open tabs.
 STYLE is one of `compact', `fixed', `sidebar', `popover', or `none'."
   (interactive
-   (let* ((cur (symbol-name egfx-browser-tab-style))
-          (cands (mapcar #'car egfx-browser--tab-style-descriptions))
-          (table
-           (lambda (str pred action)
-             (if (eq action 'metadata)
-                 `(metadata
-                   (display-sort-function . identity)
-                   (cycle-sort-function . identity)
-                   (annotation-function
-                    . ,(lambda (cand)
-                         (let ((desc (cdr (assoc cand egfx-browser--tab-style-descriptions))))
-                           (format "  %s%s"
-                                   (or desc "")
-                                   (if (string= cand cur) " [current]" ""))))))
-               (complete-with-action action cands str pred)))))
-     (list (intern
-            (completing-read
-             (format "Browser tab style (current: %s): " cur)
-             table nil t nil nil cur)))))
+   (progn
+     (egfx-browser--prefs-ensure-hydrated)
+     (let* ((cur (symbol-name egfx-browser-tab-style))
+            (cands (mapcar #'car egfx-browser--tab-style-descriptions))
+            (table
+             (lambda (str pred action)
+               (if (eq action 'metadata)
+                   `(metadata
+                     (display-sort-function . identity)
+                     (cycle-sort-function . identity)
+                     (annotation-function
+                      . ,(lambda (cand)
+                           (let ((desc (cdr (assoc cand egfx-browser--tab-style-descriptions))))
+                             (format "  %s%s"
+                                     (or desc "")
+                                     (if (string= cand cur) " [current]" ""))))))
+                 (complete-with-action action cands str pred)))))
+       (list (intern
+              (completing-read
+               (format "Browser tab style (current: %s): " cur)
+               table nil t nil nil cur))))))
   (unless (memq style '(compact fixed sidebar popover none))
     (user-error "Unknown tab style: %S (expected compact, fixed, sidebar, popover, or none)" style))
-  (setq egfx-browser-tab-style style)
-  (when (egfx-browser--popover-live-p)
-    (egfx-browser--popover-close))
-  (when (and (not (eq style 'sidebar)) (egfx-browser--sidebar-open-p))
-    (egfx-browser--tabs-quit-sidebar))
-  (egfx-browser--refresh-all-chrome)
-  (when (called-interactively-p 'any)
-    (message "Browser tab style set to %s" style))
-  style)
+  (let ((saved (egfx-browser--pref-set 'egfx-browser-tab-style style)))
+    (when (egfx-browser--popover-live-p)
+      (egfx-browser--popover-close))
+    (when (and (not (eq style 'sidebar)) (egfx-browser--sidebar-open-p))
+      (egfx-browser--tabs-quit-sidebar))
+    (egfx-browser--refresh-all-chrome)
+    (when (called-interactively-p 'any)
+      (message "Browser tab style set to %s [%s]"
+               style (if saved "saved" "session only")))
+    style))
 
 (defun egfx-browser-undo-close ()
   "Reopen the most recently closed `egfx-browser' tab and return its buffer."

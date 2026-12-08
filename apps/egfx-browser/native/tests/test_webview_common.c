@@ -215,6 +215,10 @@ test_bootstrap_js (void)
 	CHECK(strstr(js, "function isDrAdoptedSheet(") != NULL);
 	CHECK(strstr(js, "egfx:need-darkreader") != NULL);
 	CHECK(strstr(js, "darkReaderSuspended") != NULL);
+	/* Lean state machine: no polling loops or CDN regex band-aids */
+	CHECK(strstr(js, "setInterval(") == NULL || strstr(js, "dkWaitPoll") == NULL);
+	CHECK(strstr(js, "dkCssPoll") == NULL);
+	CHECK(strstr(js, "NON_LAYOUT_CSS_RE") == NULL);
 	free(js);
 }
 
@@ -272,6 +276,46 @@ test_fnv1a_64 (void)
 	CHECK(egfx_wv_fnv1a_64(rules1) != egfx_wv_fnv1a_64(rules2));
 }
 
+static void
+test_scheme_policy (void)
+{
+	char key[256];
+	CHECK(egfx_wv_url_scheme_key("https://Emacs-China.ORG/t/1", key, sizeof key));
+	CHECK(strcmp(key, "emacs-china.org") == 0);
+	CHECK(egfx_wv_url_scheme_key("http://emacs-china.org:80/foo", key, sizeof key));
+	CHECK(strcmp(key, "emacs-china.org") == 0);
+	CHECK(egfx_wv_url_scheme_key("https://emacs-china.org:443/", key, sizeof key));
+	CHECK(strcmp(key, "emacs-china.org") == 0);
+	CHECK(egfx_wv_url_scheme_key("http://localhost:3000/app", key, sizeof key));
+	CHECK(strcmp(key, "localhost:3000") == 0);
+	CHECK(egfx_wv_url_scheme_key("https://user:pw@[::1]:8443/x", key, sizeof key));
+	CHECK(strcmp(key, "[::1]:8443") == 0);
+	CHECK(!egfx_wv_url_scheme_key("about:blank", key, sizeof key));
+	CHECK(!egfx_wv_url_scheme_key("file:///tmp/a.html", key, sizeof key));
+	CHECK(!egfx_wv_url_scheme_key(NULL, key, sizeof key));
+
+	egfx_wv_scheme_policy_t pol;
+	egfx_wv_scheme_policy_init(&pol);
+	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "https://example.com/"), "auto") == 0);
+
+	egfx_wv_scheme_policy_set(&pol, "dark", "emacs-china.org=light,localhost:3000=light");
+	/* Both HTTP and HTTPS match host key seamlessly (redirect-safe). */
+	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "https://emacs-china.org/"), "light") == 0);
+	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "http://emacs-china.org/"), "light") == 0);
+	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "http://localhost:3000/"), "light") == 0);
+	/* Different port or different host falls back to default_scheme. */
+	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "http://localhost:8080/"), "dark") == 0);
+	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "https://www.baidu.com/"), "dark") == 0);
+	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "file:///tmp/a.html"), "dark") == 0);
+
+	/* Clearing overrides reverts to default. */
+	egfx_wv_scheme_policy_set(&pol, "light", "");
+	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "https://emacs-china.org/"), "light") == 0);
+	egfx_wv_scheme_policy_set(&pol, "dark", NULL);
+	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "https://emacs-china.org/"), "dark") == 0);
+	egfx_wv_scheme_policy_free(&pol);
+}
+
 int
 main (void)
 {
@@ -282,6 +326,7 @@ main (void)
 	test_bootstrap_js();
 	test_find_and_mute_js();
 	test_fnv1a_64();
+	test_scheme_policy();
 
 	printf("test_webview_common: %d passed, %d failed\n", g_passed, g_failed);
 	return g_failed == 0 ? 0 : 1;

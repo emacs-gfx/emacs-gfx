@@ -771,13 +771,15 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                          "Reader Mode active — click or press R to exit"
                          #'egfx-browser-reader-mode nav-hover))
                       (when (egfx-browser--font-override-effective (current-buffer))
-                        (egfx-browser--hl-button
-                         "Aa" `(:background ,pbg :foreground ,acc :weight semibold
-                                            :box (:line-width (0 . 4) :color ,pbg))
-                         (format "Custom font active (%s + %s) — click or press a to toggle"
-                                 (or egfx-browser-font-latin "default")
-                                 (or egfx-browser-font-cjk "default"))
-                         #'egfx-browser-font-toggle nav-hover))
+                        (let ((fsrc (egfx-browser--font-override-source (current-buffer))))
+                          (egfx-browser--hl-button
+                           "Aa" `(:background ,pbg :foreground ,acc :weight semibold
+                                              :box (:line-width (0 . 4) :color ,pbg))
+                           (format "Custom font active [%s] (%s + %s) — click or press a to toggle, G r to reset"
+                                   (pcase fsrc ('site "site") ('tab "tab") (_ "global"))
+                                   (or egfx-browser-font-latin "default")
+                                   (or egfx-browser-font-cjk "default"))
+                           #'egfx-browser-font-toggle nav-hover)))
                       sec-pill)))
          (tags-str (if tag-parts
                        (concat (mapconcat #'identity tag-parts pl-sp) pl-sp)
@@ -1770,6 +1772,7 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
     (define-key map (kbd "A") #'egfx-browser-privacy-menu)
     (define-key map (kbd "G") #'egfx-browser-tools-menu)
     (define-key map (kbd "I") #'egfx-browser-page-info)
+    (define-key map (kbd ",") #'egfx-browser-settings)
     ;; Scrolling (standard Emacs + Vim keys; `h' inherits `special-mode' help)
     (define-key map (kbd "n") #'egfx-browser-scroll-down)
     (define-key map (kbd "p") #'egfx-browser-scroll-up)
@@ -1818,7 +1821,7 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
     (define-key map (kbd "P") #'egfx-browser-find-previous)
     (define-key map (kbd "C-g") #'egfx-browser-quit-or-clear-find)
     ;; Page & Emacs Actions (never occupies user-reserved `C-c <letter>')
-    (define-key map (kbd "d") #'egfx-browser-dark-mode-toggle)
+    (define-key map (kbd "d") #'egfx-browser-color-scheme-toggle)
     (define-key map (kbd "a") #'egfx-browser-font-toggle)
     (define-key map (kbd "R") #'egfx-browser-reader-mode)
     (define-key map (kbd "W") #'egfx-browser-toggle-pip)
@@ -1915,16 +1918,21 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
                  (null egfx-browser--canvas))
         (let ((inhibit-read-only t))
           (erase-buffer))
-        (let ((cv (egfx-browser--mount-canvas
-                   win
-                   (or egfx-browser--profile-dir (egfx-browser--active-profile-dir))
-                   (lambda (ev) (egfx-browser--handle-native-event buf ev))
-                   egfx-browser-download-directory
-                   egfx-browser-file-chooser-style
-                   egfx-browser--private
-                   egfx-browser--user-agent
-                   egfx-browser--proxy
-                   (symbol-name (egfx-browser--dark-mode-effective buf)))))
+        (let* ((pdir (or egfx-browser--profile-dir (egfx-browser--active-profile-dir)))
+               (cv (egfx-browser--mount-canvas
+                    win
+                    pdir
+                    (lambda (ev) (egfx-browser--handle-native-event buf ev))
+                    egfx-browser-download-directory
+                    egfx-browser-file-chooser-style
+                    egfx-browser--private
+                    egfx-browser--user-agent
+                    egfx-browser--proxy
+                    (symbol-name (egfx-browser--dark-mode-effective buf))
+                    (symbol-name (egfx-browser--dark-mode-base buf))
+                    (unless egfx-browser--private
+                      (let ((egfx-browser--store-dir-override pdir))
+                        (ignore-errors (egfx-browser--store-dark-mode-overrides-csv)))))))
           (setq egfx-browser--canvas cv
                 egfx-browser--pending-load nil
                 egfx-browser--suspended nil
@@ -2262,6 +2270,7 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
 When BACKGROUND is non-nil, create a lazy buffer without switching windows.
 When PRIVATE is non-nil, mount an ephemeral incognito WebView.
 PROFILE-NAME selects the isolated profile (defaults to active profile)."
+  (egfx-browser--prefs-ensure-hydrated)
   (let* ((pname (or (and (stringp profile-name)
                          (not (string-empty-p (string-trim profile-name)))
                          (string-trim profile-name))
@@ -2298,7 +2307,11 @@ PROFILE-NAME selects the isolated profile (defaults to active profile)."
                    egfx-browser--private
                    egfx-browser--user-agent
                    egfx-browser--proxy
-                   (symbol-name (egfx-browser--dark-mode-effective buf)))))
+                   (symbol-name (egfx-browser--dark-mode-effective buf))
+                   (symbol-name (egfx-browser--dark-mode-base buf))
+                   (unless egfx-browser--private
+                     (let ((egfx-browser--store-dir-override pdir))
+                       (ignore-errors (egfx-browser--store-dark-mode-overrides-csv)))))))
           (setq egfx-browser--canvas cv)
           (if cv
               (progn
@@ -2676,15 +2689,33 @@ Defaults to `egfx-browser-scroll-step'."
    "window.__egfxBridge?window.__egfxBridge.scroll(0,0,'bottom'):window.scrollTo(0,Math.max(document.body.scrollHeight,document.documentElement.scrollHeight));"))
 
 (defun egfx-browser--apply-zoom (factor)
-  "Clamp, apply, and persist per-origin zoom FACTOR for the current buffer."
+  "Clamp, apply, and persist per-origin zoom FACTOR for the current buffer.
+Synchronizes sibling non-private tabs on the same origin and profile."
   (let ((z (max 0.25 (min 5.0 (float factor)))))
     (setq egfx-browser--zoom z)
     (egfx-browser--call egfx-browser--canvas 'set-zoom z)
     (when (and (not egfx-browser--private)
                (egfx-browser--store-trackable-url-p egfx-browser--url))
-      (let ((orig (egfx-browser--origin-of egfx-browser--url)))
+      (let ((orig (egfx-browser--origin-of egfx-browser--url))
+            (pdir (and (stringp egfx-browser--profile-dir)
+                       (expand-file-name egfx-browser--profile-dir))))
         (setq egfx-browser--last-origin orig)
-        (ignore-errors (egfx-browser--store-site-zoom-set orig z))))
+        (ignore-errors (egfx-browser--store-site-zoom-set orig z))
+        (dolist (b (egfx-browser--all-buffers))
+          (when (and (buffer-live-p b)
+                     (not (eq b (current-buffer)))
+                     (not (buffer-local-value 'egfx-browser--private b)))
+            (let ((b-url (buffer-local-value 'egfx-browser--url b))
+                  (b-pdir (buffer-local-value 'egfx-browser--profile-dir b)))
+              (when (and (equal (and (stringp b-pdir) (expand-file-name b-pdir)) pdir)
+                         (egfx-browser--store-trackable-url-p b-url)
+                         (equal (egfx-browser--origin-of b-url) orig))
+                (with-current-buffer b
+                  (setq egfx-browser--zoom z
+                        egfx-browser--last-origin orig)
+                  (when egfx-browser--canvas
+                    (egfx-browser--call egfx-browser--canvas 'set-zoom z))
+                  (egfx-browser--refresh-chrome))))))))
     (egfx-browser--refresh-chrome)
     z))
 
@@ -2796,7 +2827,7 @@ reclaimed height is immediately used by the page."
     (when (fboundp 'egfx-refresh)
       (egfx-refresh (current-buffer)))
     (when (called-interactively-p 'any)
-      (egfx-browser--notify "Browser header bar %s" (if show "shown" "hidden")))
+      (egfx-browser--notify "Browser header bar %s (this tab)" (if show "shown" "hidden")))
     show))
 
 (defun egfx-browser--pip-frame-coords (parent w h)
@@ -3042,6 +3073,28 @@ cross-platform floating Emacs PiP mini-frame (or docks it if already open)."
 ;; Page Info, Permissions, Clipboard, External Handoff, State & Close
 ;; ---------------------------------------------------------------------------
 
+(defun egfx-browser--format-dark-info (st)
+  "Format color scheme and Dark Reader status string from state plist ST."
+  (let ((cs (plist-get st :color-scheme))
+        (src (plist-get st :color-scheme-source))
+        (dr (or egfx-browser-dark-reader 'off)))
+    (pcase src
+      ('site (format "%s [site override; Dark Reader: %s, global: %s]" cs dr egfx-browser-color-scheme))
+      ('tab  (format "%s [tab only; Dark Reader: %s]" cs dr))
+      (_     (format "%s [global: %s, Dark Reader: %s]" cs egfx-browser-color-scheme dr)))))
+
+(defun egfx-browser--format-font-info (st)
+  "Format Custom Font status and source string from state plist ST."
+  (let ((on (plist-get st :font-override))
+        (src (plist-get st :font-override-source))
+        (fams (format "%s + %s"
+                      (or egfx-browser-font-latin "default")
+                      (or egfx-browser-font-cjk "default"))))
+    (pcase src
+      ('site (format "%s [site override; %s]" (if on "ON" "off") fams))
+      ('tab  (format "%s [tab only; %s]" (if on "ON" "off") fams))
+      (_     (format "%s [global: %s; %s]" (if on "ON" "off") egfx-browser-font-override fams)))))
+
 (defun egfx-browser--page-info-open-buffer (st)
   "Populate and display the full `*egfx-browser-info*' buffer from ST."
   (let* ((err (plist-get st :last-error))
@@ -3068,12 +3121,14 @@ cross-platform floating Emacs PiP mini-frame (or docks it if already open)."
                  (format "Pinned:         %s" (if (plist-get st :pinned) "yes" "no"))
                  (format "Engine:         %s (%s)"
                          (plist-get st :engine) (or (plist-get st :backend) "unmounted"))
-                 (format "Zoom:           %d%%" (round (* 100.0 (plist-get st :zoom))))
+                 (format "Zoom:           %d%% [%s]"
+                         (round (* 100.0 (plist-get st :zoom)))
+                         (if (plist-get st :zoom-override) "site override" "default"))
                  (format "Audio:          %s (muted: %s)"
                          (if (plist-get st :playing-audio) "playing" "idle")
                          (if (plist-get st :muted) "yes" "no"))
-                 (format "Dark mode:      %s (global: %s)"
-                         (plist-get st :dark-mode) egfx-browser-dark-mode)
+                 (format "Dark mode:      %s" (egfx-browser--format-dark-info st))
+                 (format "Custom font:    %s" (egfx-browser--format-font-info st))
                  (format "Reader mode:    %s"
                          (if (plist-get st :reader-mode) "active" "off"))
                  (format "Console logs:   %d" (plist-get st :console-count))
@@ -3094,11 +3149,12 @@ cross-platform floating Emacs PiP mini-frame (or docks it if already open)."
       (egfx-browser--display-panel-buffer (current-buffer)))))
 
 (defun egfx-browser-page-info (&optional full-buffer)
-  "Display security, navigation, audio, and capability info for the current page.
+  "Display security, site overrides, and capability info for the current page.
 When called interactively on a GUI frame with `egfx-browser-panel-style' set
 to `popup' and without prefix argument FULL-BUFFER, opens a centered floating
-inspector card with quick toggles (`w' copy URL, `d' dark, `a' adblock, `b'
-bookmark, `E' full buffer).  Always returns the page state plist."
+inspector card with quick toggles (`w' copy URL, `d' dark, `f' font, `a'
+adblock, `b' bookmark, `r' reset site overrides, `E' full buffer).  Always
+returns the page state plist."
   (interactive "P")
   (egfx-browser--ensure-buffer)
   (let* ((buf (current-buffer))
@@ -3128,12 +3184,21 @@ bookmark, `E' full buffer).  Always returns the page state plist."
                             (list "Privacy"
                                   (if (plist-get st :private) "private / ephemeral" "standard")
                                   (if (plist-get st :private) :accent :dim))))
-                (cons "Controls & Engine"
+                (cons "Site Overrides & Controls"
                       (list (cons "Content block" ad-val)
-                            (list "Dark mode"
-                                  (format "%s (global: %s)" (plist-get st :dark-mode) egfx-browser-dark-mode)
-                                  (if (eq (plist-get st :dark-mode) 'dark) :accent :dim))
-                            (cons "Zoom" (format "%d%%" (round (* 100.0 (plist-get st :zoom)))))
+                            (list "Color scheme"
+                                  (egfx-browser--format-dark-info st)
+                                  (if (eq (plist-get st :color-scheme-source) 'site) :warn
+                                    (if (eq (plist-get st :color-scheme) 'dark) :accent :dim)))
+                            (list "Custom font"
+                                  (egfx-browser--format-font-info st)
+                                  (if (eq (plist-get st :font-override-source) 'site) :warn
+                                    (if (plist-get st :font-override) :accent :dim)))
+                            (list "Zoom"
+                                  (format "%d%% [%s]"
+                                          (round (* 100.0 (plist-get st :zoom)))
+                                          (if (plist-get st :zoom-override) "site" "default"))
+                                  (if (plist-get st :zoom-override) :warn :dim))
                             (cons "Audio" (format "%s (muted: %s)"
                                                   (if (plist-get st :playing-audio) "playing" "idle")
                                                   (if (plist-get st :muted) "yes" "no")))
@@ -3158,30 +3223,473 @@ bookmark, `E' full buffer).  Always returns the page state plist."
                        (when (buffer-live-p buf)
                          (with-current-buffer buf (egfx-browser-copy-url)))
                        (egfx-browser--info-card-close)))
-               (list "d" "Dark"
+               (list "d" "Color scheme"
                      (lambda ()
                        (egfx-browser--info-card-close)
                        (when (buffer-live-p buf)
                          (with-current-buffer buf
-                           (egfx-browser-dark-mode-toggle)
+                           (egfx-browser-color-scheme-toggle)
                            (call-interactively #'egfx-browser-page-info)))))
-               (list "a" "Adblock"
+               (list "f" "Font"
+                     (lambda ()
+                       (egfx-browser--info-card-close)
+                       (when (buffer-live-p buf)
+                         (with-current-buffer buf
+                           (egfx-browser-font-toggle)
+                           (call-interactively #'egfx-browser-page-info)))))
+               (list "a" "Ads"
                      (lambda ()
                        (egfx-browser--info-card-close)
                        (when (buffer-live-p buf)
                          (with-current-buffer buf
                            (egfx-browser-adblock-toggle-site)
                            (call-interactively #'egfx-browser-page-info)))))
-               (list "b" "Bookmark"
+               (list "b" "Star"
                      (lambda ()
                        (egfx-browser--info-card-close)
                        (when (buffer-live-p buf)
                          (with-current-buffer buf
                            (egfx-browser-bookmark-toggle)
+                           (call-interactively #'egfx-browser-page-info)))))
+               (list "r" "Reset"
+                     (lambda ()
+                       (egfx-browser--info-card-close)
+                       (when (buffer-live-p buf)
+                         (with-current-buffer buf
+                           (egfx-browser-reset-site)
                            (call-interactively #'egfx-browser-page-info))))))
          :buffer-fn (lambda () (egfx-browser--page-info-open-buffer st)))
       (egfx-browser--page-info-open-buffer st))
     st))
+
+(defun egfx-browser--reset-site-origin (orig pdir)
+  "Reset all persisted site overrides for ORIG in PDIR and live-sync tabs.
+Returns non-nil if any override was removed."
+  (let* ((egfx-browser--store-dir-override pdir)
+         (had-sp (egfx-browser--store-site-reset orig))
+         (had-ab (egfx-browser--adblock-site-reset orig pdir))
+         (exp-pdir (expand-file-name pdir)))
+    (dolist (b (egfx-browser--all-buffers))
+      (when (and (buffer-live-p b)
+                 (not (buffer-local-value 'egfx-browser--private b)))
+        (let ((b-url (buffer-local-value 'egfx-browser--url b))
+              (b-pdir (buffer-local-value 'egfx-browser--profile-dir b)))
+          (when (and (equal (and (stringp b-pdir) (expand-file-name b-pdir)) exp-pdir)
+                     (egfx-browser--store-trackable-url-p b-url)
+                     (equal (egfx-browser--origin-of b-url) orig))
+            (with-current-buffer b
+              (when (> (abs (- (or egfx-browser--zoom 1.0) 1.0)) 0.01)
+                (setq egfx-browser--zoom 1.0)
+                (when egfx-browser--canvas
+                  (egfx-browser--call egfx-browser--canvas 'set-zoom 1.0))))))))
+    (egfx-browser--enhance-sync-origin orig pdir nil t)
+    (or had-sp had-ab)))
+
+(defun egfx-browser-reset-site (&optional origin)
+  "Reset all per-site overrides for ORIGIN (defaults to current page's origin).
+Clears persisted dark mode, custom font, zoom, permissions, and adblock
+allowlist entries for that site and immediately synchronizes all open tabs
+on the same origin and profile."
+  (interactive)
+  (let* ((in-browser (derived-mode-p 'egfx-browser-mode))
+         (priv (and in-browser egfx-browser--private (null origin)))
+         (pdir (if (and in-browser egfx-browser--profile-dir)
+                   egfx-browser--profile-dir
+                 (egfx-browser--active-profile-dir)))
+         (orig (cond
+                ((and (stringp origin) (not (string-empty-p (string-trim origin))))
+                 (egfx-browser--origin-of (string-trim origin)))
+                (in-browser
+                 (and (egfx-browser--store-trackable-url-p egfx-browser--url)
+                      (egfx-browser--origin-of egfx-browser--url)))
+                (t nil))))
+    (cond
+     (priv
+      (setq egfx-browser--dark-mode-override nil
+            egfx-browser--font-override-local nil
+            egfx-browser--zoom 1.0)
+      (when egfx-browser--canvas
+        (egfx-browser--call egfx-browser--canvas 'set-zoom 1.0))
+      (egfx-browser--enhance-sync-buffer (current-buffer) t t)
+      (egfx-browser--refresh-chrome)
+      (when (called-interactively-p 'any)
+        (message "Reset tab overrides (private tab -> global defaults)"))
+      t)
+     ((not orig)
+      (user-error "No trackable site origin to reset"))
+     (t
+      (let ((had (egfx-browser--reset-site-origin orig pdir)))
+        (when (called-interactively-p 'any)
+          (message "Reset site overrides for %s%s"
+                   orig (if had " (restored global defaults)" " (already default)")))
+        (or had t))))))
+
+(defun egfx-browser-settings-reset ()
+  "Clear all interactively saved Tier-1 global settings and restore defaults.
+Restores startup `init.el' / `defcustom' baselines and re-syncs all open tabs."
+  (interactive)
+  (when (and (called-interactively-p 'any)
+             (not (y-or-n-p "Reset all saved global egfx-browser settings to init.el/defaults? ")))
+    (user-error "Reset canceled"))
+  (let ((cleared (egfx-browser--prefs-reset-all)))
+    (when (and (not (eq egfx-browser-tab-style 'sidebar))
+               (fboundp 'egfx-browser--sidebar-open-p)
+               (egfx-browser--sidebar-open-p))
+      (egfx-browser--tabs-quit-sidebar))
+    (egfx-browser--adblock-apply-all)
+    (egfx-browser--enhance-sync-all t t)
+    (egfx-browser--refresh-all-chrome)
+    (when (called-interactively-p 'any)
+      (message "Reset %d saved global setting(s) to init.el/defaults" cleared))
+    cleared))
+
+(defun egfx-browser--settings-collect (&optional profile-dir)
+  "Collect 3-tier settings summary plist for PROFILE-DIR."
+  (egfx-browser--prefs-ensure-hydrated)
+  (let* ((pdir (expand-file-name (or profile-dir (egfx-browser--active-profile-dir))))
+         (egfx-browser--store-dir-override pdir)
+         (global-entries
+          (mapcar (lambda (spec)
+                    (let* ((key (nth 0 spec))
+                           (sym (nth 1 spec))
+                           (label (nth 4 spec))
+                           (val (and (boundp sym) (symbol-value sym)))
+                           (src (egfx-browser--pref-source sym)))
+                      (list :key key :symbol sym :label label :value val :source src)))
+                  egfx-browser--global-pref-specs))
+         (sp-rows (egfx-browser--store-site-prefs-all))
+         (ab-hosts (egfx-browser--adblock-store-allowlist-get pdir))
+         (by-origin (make-hash-table :test #'equal))
+         (site-entries nil))
+    (dolist (r sp-rows)
+      (puthash (plist-get r :origin) (copy-sequence r) by-origin))
+    (dolist (h ab-hosts)
+      (let ((matched nil))
+        (maphash (lambda (orig pl)
+                   (when (equal (egfx-browser--adblock-host-of orig) h)
+                     (plist-put pl :adblock-paused t)
+                     (setq matched t)))
+                 by-origin)
+        (unless matched
+          (puthash h (list :origin h :adblock-paused t) by-origin))))
+    (maphash (lambda (_k v) (push v site-entries)) by-origin)
+    (setq site-entries
+          (sort site-entries
+                (lambda (a b)
+                  (string< (or (plist-get a :origin) "")
+                           (or (plist-get b :origin) "")))))
+    (list :persist-settings (and egfx-browser-persist-settings t)
+          :profile (if (and (derived-mode-p 'egfx-browser-mode) egfx-browser--profile-name)
+                       egfx-browser--profile-name
+                     (egfx-browser--active-profile-name))
+          :profile-directory pdir
+          :global global-entries
+          :sites site-entries)))
+
+(defun egfx-browser--settings-format-val (val)
+  "Format preference value VAL cleanly for display."
+  (cond
+   ((eq val t) "ON")
+   ((null val) "default")
+   ((symbolp val) (symbol-name val))
+   (t (format "%s" val))))
+
+(defun egfx-browser--settings-format-site (pl)
+  "Format per-site override plist PL as a compact summary string."
+  (let ((parts nil))
+    (when-let* ((cs (plist-get pl :color-scheme)))
+      (push (format "scheme=%s" cs) parts))
+    (when-let* ((fo (plist-get pl :font-override)))
+      (push (format "font=%s" fo) parts))
+    (when-let* ((z (plist-get pl :zoom)))
+      (push (format "zoom=%d%%" (round (* 100.0 z))) parts))
+    (when (plist-get pl :adblock-paused)
+      (push "adblock=paused" parts))
+    (when-let* ((perms (plist-get pl :permissions)))
+      (push (format "perms=%d" (length perms)) parts))
+    (mapconcat #'identity (nreverse parts) ", ")))
+
+(defun egfx-browser--settings-render-buffer (data &optional keep-line)
+  "Populate `*Browser Settings*' from DATA with interactive site-row keys."
+  (let* ((buf (get-buffer-create "*Browser Settings*"))
+         (pdir (plist-get data :profile-directory))
+         (line (and keep-line (with-current-buffer buf (line-number-at-pos)))))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert "egfx-browser Settings & Site Overrides\n")
+        (insert "======================================\n")
+        (insert (format "Persist global tweaks: %s (`egfx-browser-persist-settings')\n"
+                        (if (plist-get data :persist-settings) "ON (auto-saved)" "OFF (session only)")))
+        (insert (format "Active profile:        %s (%s)\n\n"
+                        (plist-get data :profile)
+                        (abbreviate-file-name pdir)))
+        (insert "Tier 1 — Global Preferences (init.el + interactive persistence)\n")
+        (insert "---------------------------------------------------------------\n")
+        (dolist (g (plist-get data :global))
+          (insert (format "  %-20s %-26s [%s]\n"
+                          (plist-get g :label)
+                          (if (and (equal (plist-get g :key) "dark-reader")
+                                   (null (plist-get g :value)))
+                              "off"
+                            (egfx-browser--settings-format-val (plist-get g :value)))
+                          (pcase (plist-get g :source)
+                            ('saved "saved")
+                            ('init "init.el")
+                            ('session "session")
+                            (_ "default")))))
+        (let ((sites (plist-get data :sites)))
+          (insert (format "\nTier 2 — Per-Site Overrides (%d site%s in this profile)\n"
+                          (length sites) (if (= (length sites) 1) "" "s")))
+          (insert "------------------------------------------------------\n")
+          (insert "  Keys on site row: [d] clear scheme  [f] clear font  [x] reset all  [g] refresh\n")
+          (if (null sites)
+              (insert "  (none — all sites follow global preferences)\n")
+            (dolist (s sites)
+              (let ((beg (point))
+                    (orig (plist-get s :origin)))
+                (insert (format "  %-34s %s\n"
+                                orig
+                                (egfx-browser--settings-format-site s)))
+                (put-text-property beg (point) 'egfx-browser-site-origin orig)))))
+        (insert "\nTier 3 — Ephemeral Tab State (never persisted)\n")
+        (insert "----------------------------------------------\n")
+        (insert "  Audio mute (m), Reader mode (R), Passthrough (C-z), Header bar (M h),\n")
+        (insert "  Tab User-Agent (A u), Private tabs (E).\n")
+        (insert "\nCommands: `egfx-browser-reset-site' (G x), `egfx-browser-settings-reset',\n")
+        (insert "`egfx-browser-clear-data' (A X).\n"))
+      (special-mode)
+      (let ((map (make-sparse-keymap)))
+        (set-keymap-parent map special-mode-map)
+        (define-key map (kbd "j") #'next-line)
+        (define-key map (kbd "k") #'previous-line)
+        (define-key map (kbd "g")
+                    (lambda ()
+                      (interactive)
+                      (egfx-browser--settings-render-buffer
+                       (egfx-browser--settings-collect pdir) t)))
+        (define-key map (kbd "d")
+                    (lambda ()
+                      (interactive)
+                      (let ((orig (get-text-property (line-beginning-position) 'egfx-browser-site-origin)))
+                        (unless orig (user-error "Move point to a site override row"))
+                        (let ((egfx-browser--store-dir-override pdir))
+                          (egfx-browser--store-site-pref-set orig 'dark-mode nil))
+                        (egfx-browser--enhance-sync-origin orig pdir nil t)
+                        (egfx-browser--settings-render-buffer
+                         (egfx-browser--settings-collect pdir) t)
+                        (egfx-browser--notify "Cleared color scheme override for %s (auto)" orig))))
+        (define-key map (kbd "f")
+                    (lambda ()
+                      (interactive)
+                      (let ((orig (get-text-property (line-beginning-position) 'egfx-browser-site-origin)))
+                        (unless orig (user-error "Move point to a site override row"))
+                        (let ((egfx-browser--store-dir-override pdir))
+                          (egfx-browser--store-site-pref-set orig 'font-override nil))
+                        (egfx-browser--enhance-sync-origin orig pdir nil nil)
+                        (egfx-browser--settings-render-buffer
+                         (egfx-browser--settings-collect pdir) t)
+                        (egfx-browser--notify "Cleared font override for %s" orig))))
+        (define-key map (kbd "x")
+                    (lambda ()
+                      (interactive)
+                      (let ((orig (get-text-property (line-beginning-position) 'egfx-browser-site-origin)))
+                        (unless orig (user-error "Move point to a site override row"))
+                        (egfx-browser--reset-site-origin orig pdir)
+                        (egfx-browser--settings-render-buffer
+                         (egfx-browser--settings-collect pdir) t)
+                        (egfx-browser--notify "Reset all overrides for %s" orig))))
+        (define-key map (kbd "DEL") (lookup-key map (kbd "x")))
+        (use-local-map map))
+      (if (and line (> line 1))
+          (progn
+            (goto-char (point-min))
+            (forward-line (1- (min line (count-lines (point-min) (point-max))))))
+        (goto-char (point-min))))
+    buf))
+
+(defun egfx-browser--settings-open-buffer (data)
+  "Populate and display `*Browser Settings*' from DATA."
+  (egfx-browser--display-panel-buffer (egfx-browser--settings-render-buffer data)))
+
+(defun egfx-browser--settings-merge-source (&rest sources)
+  "Combine multiple Tier-1 source tags into the highest-priority tag."
+  (cond
+   ((memq 'saved sources) 'saved)
+   ((memq 'session sources) 'session)
+   ((memq 'init sources) 'init)
+   (t 'default)))
+
+(defun egfx-browser--settings-source-tag (src)
+  "Format Tier-1 source symbol SRC into a display tag string."
+  (pcase src
+    ('saved "saved")
+    ('init "init.el")
+    ('session "session")
+    (_ "default")))
+
+(defun egfx-browser--settings-source-tone (src)
+  "Return info-card face tone for Tier-1 source symbol SRC."
+  (pcase src
+    ('saved :accent)
+    ('init :ok)
+    ('session :warn)
+    (_ :dim)))
+
+(defun egfx-browser--settings-card-global-rows (globals)
+  "Build compact grouped Tier-1 rows from GLOBALS for the floating settings card."
+  (cl-flet ((gget (k) (cl-find k globals :key (lambda (x) (plist-get x :key)) :test #'equal)))
+    (let* ((cs (gget "color-scheme"))
+           (dr (gget "dark-reader"))
+           (fo (gget "font-override"))
+           (fl (gget "font-latin"))
+           (fc (gget "font-cjk"))
+           (ml (gget "font-mono-latin"))
+           (mc (gget "font-mono-cjk"))
+           (ts (gget "tab-style"))
+           (ab (gget "adblock-enabled"))
+           (pr (gget "active-profile"))
+           (ua (gget "user-agent"))
+           (px (gget "proxy"))
+           (cs-src (egfx-browser--settings-merge-source (plist-get cs :source) (plist-get dr :source)))
+           (ft-src (egfx-browser--settings-merge-source (plist-get fo :source) (plist-get fl :source) (plist-get fc :source)))
+           (mo-src (egfx-browser--settings-merge-source (plist-get ml :source) (plist-get mc :source)))
+           (ui-src (egfx-browser--settings-merge-source (plist-get ts :source) (plist-get ab :source)))
+           (pr-src (plist-get pr :source))
+           (nw-src (egfx-browser--settings-merge-source (plist-get ua :source) (plist-get px :source))))
+      (list
+       (list "Color scheme"
+             (format "%s · Dark Reader: %s [%s]"
+                     (egfx-browser--settings-format-val (plist-get cs :value))
+                     (if (plist-get dr :value)
+                         (egfx-browser--settings-format-val (plist-get dr :value))
+                       "off")
+                     (egfx-browser--settings-source-tag cs-src))
+             (egfx-browser--settings-source-tone cs-src))
+       (list "Fonts"
+             (format "%s · %s + %s [%s]"
+                     (egfx-browser--settings-format-val (plist-get fo :value))
+                     (egfx-browser--settings-format-val (plist-get fl :value))
+                     (egfx-browser--settings-format-val (plist-get fc :value))
+                     (egfx-browser--settings-source-tag ft-src))
+             (egfx-browser--settings-source-tone ft-src))
+       (list "Mono fonts"
+             (format "%s + %s [%s]"
+                     (egfx-browser--settings-format-val (plist-get ml :value))
+                     (egfx-browser--settings-format-val (plist-get mc :value))
+                     (egfx-browser--settings-source-tag mo-src))
+             (egfx-browser--settings-source-tone mo-src))
+       (list "Tabs / Ads"
+             (format "%s · adblock %s [%s]"
+                     (egfx-browser--settings-format-val (plist-get ts :value))
+                     (egfx-browser--settings-format-val (plist-get ab :value))
+                     (egfx-browser--settings-source-tag ui-src))
+             (egfx-browser--settings-source-tone ui-src))
+       (list "Profile"
+             (format "%s [%s]"
+                     (egfx-browser--settings-format-val (plist-get pr :value))
+                     (egfx-browser--settings-source-tag pr-src))
+             (egfx-browser--settings-source-tone pr-src))
+       (list "Network"
+             (format "UA: %s · Proxy: %s [%s]"
+                     (if (plist-get ua :value) "custom" "default")
+                     (or (plist-get px :value) "system")
+                     (egfx-browser--settings-source-tag nw-src))
+             (egfx-browser--settings-source-tone nw-src))))))
+
+(defun egfx-browser-settings (&optional full-buffer)
+  "Inspect 3-tier global preferences and persisted per-site overrides.
+When called interactively on a GUI frame with `egfx-browser-panel-style' set
+to `popup' and without prefix argument FULL-BUFFER, opens a centered floating
+inspector card with quick actions (`f' fonts, `D' dark engine, `y' tab style,
+`r' reset current site, `R' reset saved globals, `C' clear site overrides,
+`E' full buffer).  Always returns the structured settings plist."
+  (interactive "P")
+  (let* ((buf (and (derived-mode-p 'egfx-browser-mode) (current-buffer)))
+         (pdir (and buf egfx-browser--profile-dir))
+         (data (egfx-browser--settings-collect pdir))
+         (sites (plist-get data :sites))
+         (use-popup (and (not full-buffer)
+                         (called-interactively-p 'any)
+                         (display-graphic-p)
+                         (eq egfx-browser-panel-style 'popup))))
+    (if use-popup
+        (egfx-browser--popup-show-info-card
+         :title "Browser Settings"
+         :subtitle (format "%s · persist %s"
+                           (plist-get data :profile)
+                           (if (plist-get data :persist-settings) "ON" "off"))
+         :sections
+         (list
+          (cons "Tier 1: Global Preferences"
+                (egfx-browser--settings-card-global-rows (plist-get data :global)))
+          (cons (format "Tier 2: Site Overrides (%d)" (length sites))
+                (if (null sites)
+                    (list "(none — all sites follow global preferences)")
+                  (let* ((limit 4)
+                         (shown (if (> (length sites) limit)
+                                    (cl-subseq sites 0 limit)
+                                  sites))
+                         (rows (mapcar (lambda (s)
+                                         (list (plist-get s :origin)
+                                               (egfx-browser--settings-format-site s)
+                                               :warn))
+                                       shown)))
+                    (if (> (length sites) limit)
+                        (append rows
+                                (list (format "… +%d more (press E for full list)"
+                                              (- (length sites) limit))))
+                      rows))))
+          (cons "Tier 3: Ephemeral (Tab Only)"
+                (list "Mute (m) · Reader (R) · Pass (C-z) · Header (M h) · Tab UA (A u)")))
+         :actions
+         (delq nil
+               (list (list "f" "Fonts"
+                           (lambda ()
+                             (egfx-browser--info-card-close)
+                             (if (and buf (buffer-live-p buf))
+                                 (with-current-buffer buf
+                                   (call-interactively #'egfx-browser-font-set))
+                               (call-interactively #'egfx-browser-font-set))))
+                     (list "D" "Dark Reader"
+                           (lambda ()
+                             (egfx-browser--info-card-close)
+                             (call-interactively #'egfx-browser-dark-reader-set)))
+                     (list "y" "Tabs"
+                           (lambda ()
+                             (egfx-browser--info-card-close)
+                             (call-interactively #'egfx-browser-tab-style-set)))
+                     (when buf
+                       (list "r" "Site"
+                             (lambda ()
+                               (egfx-browser--info-card-close)
+                               (when (buffer-live-p buf)
+                                 (with-current-buffer buf
+                                   (egfx-browser-reset-site)
+                                   (call-interactively #'egfx-browser-settings))))))
+                     (list "R" "Globals"
+                           (lambda ()
+                             (egfx-browser--info-card-close)
+                             (call-interactively #'egfx-browser-settings-reset)
+                             (if (and buf (buffer-live-p buf))
+                                 (with-current-buffer buf
+                                   (call-interactively #'egfx-browser-settings))
+                               (call-interactively #'egfx-browser-settings))))
+                     (list "C" "Clear"
+                           (lambda ()
+                             (egfx-browser--info-card-close)
+                             (when (y-or-n-p "Clear all dark-mode & font site overrides in this profile? ")
+                               (if (and buf (buffer-live-p buf))
+                                   (with-current-buffer buf
+                                     (egfx-browser-clear-data '(site-prefs)))
+                                 (egfx-browser-clear-data '(site-prefs))))
+                             (if (and buf (buffer-live-p buf))
+                                 (with-current-buffer buf
+                                   (call-interactively #'egfx-browser-settings))
+                               (call-interactively #'egfx-browser-settings))))))
+         :buffer-fn (lambda () (egfx-browser--settings-open-buffer data)))
+      (egfx-browser--settings-open-buffer data))
+    data))
 
 (defun egfx-browser--permissions-open-buffer (entries)
   "Populate and display `*egfx-browser-permissions*' for ENTRIES."
@@ -3306,6 +3814,12 @@ BUFFER defaults to the current buffer."
               :can-back (and egfx-browser--can-back t)
               :can-forward (and egfx-browser--can-forward t)
               :zoom (float (or egfx-browser--zoom 1.0))
+              :zoom-override (and (not egfx-browser--private)
+                                  (egfx-browser--store-trackable-url-p egfx-browser--url)
+                                  (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
+                                    (and (egfx-browser--store-site-zoom-get
+                                          (egfx-browser--origin-of egfx-browser--url))
+                                         t)))
               :web-focused (and egfx-browser--web-focused t)
               :input-active (and egfx-browser--input-active t)
               :passthrough (and egfx-browser--passthrough t)
@@ -3333,7 +3847,10 @@ BUFFER defaults to the current buffer."
               :find-case-sensitive (and egfx-browser--find-case-sensitive t)
               :playing-audio (and egfx-browser--playing-audio t)
               :muted (and egfx-browser--muted t)
-              :dark-mode (egfx-browser--dark-mode-effective buf)
+              :color-scheme (egfx-browser--dark-mode-effective buf)
+              :color-scheme-source (egfx-browser--dark-mode-source buf)
+              :font-override (and (egfx-browser--font-override-effective buf) t)
+              :font-override-source (egfx-browser--font-override-source buf)
               :reader-mode (and egfx-browser--reader-active t)
               :header-line (and egfx-browser--show-header-line t)
               :pip-frame (and (framep egfx-browser--pip-frame)

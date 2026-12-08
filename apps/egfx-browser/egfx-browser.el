@@ -83,6 +83,9 @@
 ;; Variable: egfx-browser-active-profile
 ;; Name of the currently active `egfx-browser' profile.
 ;;
+;; Variable: egfx-browser-persist-settings
+;; When non-nil, persist interactive global settings across Emacs sessions.
+;;
 ;; Variable: egfx-browser-cookie-import-browser
 ;; Default desktop browser (`auto', `chrome', `arc', `edge', `brave', etc.) for cookie import.
 ;;
@@ -218,23 +221,14 @@
 ;; Variable: egfx-browser-userscripts-directory
 ;; Directory scanned automatically for `*.user.js' and `*.user.css' files.
 ;;
-;; Variable: egfx-browser-dark-mode
-;; Dark mode policy (`auto', `always', or `never') for web pages.
+;; Variable: egfx-browser-color-scheme
+;; Color scheme policy (`auto', `dark', or `light') for web pages.
 ;;
-;; Variable: egfx-browser-dark-mode-stylesheet
-;; When non-nil, apply adaptive dark engine to light-only web pages.
+;; Variable: egfx-browser-dark-reader
+;; Dark Reader behavior (`auto', `force', or nil) for dark web pages.
 ;;
-;; Variable: egfx-browser-dark-mode-engine
-;; Dark mode engine (`darkreader', `native', or `force-darkreader').
-;;
-;; Variable: egfx-browser-dark-mode-brightness
-;; Brightness level (50–150) for the bundled Dark Reader engine.
-;;
-;; Variable: egfx-browser-dark-mode-contrast
-;; Contrast level (50–150) for the bundled Dark Reader engine.
-;;
-;; Variable: egfx-browser-dark-mode-sepia
-;; Warm eye-comfort sepia tint (0–100) for the bundled Dark Reader engine.
+;; Variable: egfx-browser-dark-reader-options
+;; Theme tuning plist (`:brightness', `:contrast', `:sepia') for Dark Reader.
 ;;
 ;; Variable: egfx-browser-font-override
 ;; Custom CJK/Latin web font policy (`manual', `always', or `never').
@@ -825,17 +819,17 @@
 ;; Register or replace UserStyle NAME for MATCH patterns with CSS rules.
 ;;;###autoload (autoload 'egfx-browser-userstyle-add "egfx-browser" nil t)
 ;;
-;; Function: egfx-browser-dark-mode-toggle (&optional global)
-;; Toggle adaptive dark mode for the current site, or cycle globally if GLOBAL.
-;;;###autoload (autoload 'egfx-browser-dark-mode-toggle "egfx-browser" nil t)
+;; Function: egfx-browser-color-scheme-toggle (&optional global)
+;; Toggle color scheme for the current site, or cycle globally if GLOBAL.
+;;;###autoload (autoload 'egfx-browser-color-scheme-toggle "egfx-browser" nil t)
 ;;
-;; Function: egfx-browser-dark-mode-engine-set (engine)
-;; Switch `egfx-browser-dark-mode-engine' interactively and apply live.
-;;;###autoload (autoload 'egfx-browser-dark-mode-engine-set "egfx-browser" nil t)
+;; Function: egfx-browser-dark-reader-set (setting)
+;; Set `egfx-browser-dark-reader' interactively (`auto', `force', or nil) live.
+;;;###autoload (autoload 'egfx-browser-dark-reader-set "egfx-browser" nil t)
 ;;
-;; Function: egfx-browser-dark-mode-reset-site ()
-;; Clear the persisted per-site dark mode override so the site follows global policy.
-;;;###autoload (autoload 'egfx-browser-dark-mode-reset-site "egfx-browser" nil t)
+;; Function: egfx-browser-color-scheme-reset-site ()
+;; Clear the persisted per-site color-scheme override to follow global policy.
+;;;###autoload (autoload 'egfx-browser-color-scheme-reset-site "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-font-toggle (&optional global)
 ;; Toggle custom CJK/Latin web fonts for the current site (or globally with C-u).
@@ -942,8 +936,20 @@
 ;; --- Info, Permissions, Clipboard, State & Lifecycle ---
 ;;
 ;; Function: egfx-browser-page-info (&optional full-buffer)
-;; Display security, navigation, audio, and capability info for the current page.
+;; Display security, navigation, site overrides, audio, and capability info for the current page.
 ;;;###autoload (autoload 'egfx-browser-page-info "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-settings (&optional full-buffer)
+;; Inspect 3-tier global preferences and persisted per-site overrides.
+;;;###autoload (autoload 'egfx-browser-settings "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-settings-reset ()
+;; Clear saved Tier-1 global settings and restore `init.el' / default baselines.
+;;;###autoload (autoload 'egfx-browser-settings-reset "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-reset-site (&optional origin)
+;; Reset all per-site overrides (dark, font, zoom, permissions, adblock) for ORIGIN.
+;;;###autoload (autoload 'egfx-browser-reset-site "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-permissions (&optional full-buffer)
 ;; Display remembered per-origin site permissions and return an alist copy.
@@ -1034,6 +1040,10 @@
 (require 'egfx-browser-app)
 (require 'egfx-browser-menu)
 
+(unless noninteractive
+  (if after-init-time
+      (egfx-browser--prefs-ensure-hydrated)
+    (add-hook 'after-init-hook #'egfx-browser--prefs-ensure-hydrated)))
 
 (provide 'egfx-browser)
 ;;; egfx-browser.el ends here

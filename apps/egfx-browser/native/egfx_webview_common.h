@@ -84,6 +84,22 @@ const char *egfx_wv_set_muted_js (bool muted);
    basis when S is NULL/empty), used to cache compiled content rule lists. */
 uint64_t    egfx_wv_fnv1a_64 (const char *s);
 
+/* Per-WebView color-scheme policy (default scheme + host overrides).
+   Resolved synchronously in native navigation hooks before first paint. */
+typedef struct {
+	char  default_scheme[16]; /* "dark", "light", or "auto" */
+	char *overrides;          /* comma/newline-delimited "host=dark" pairs */
+} egfx_wv_scheme_policy_t;
+
+void        egfx_wv_scheme_policy_init (egfx_wv_scheme_policy_t *p);
+void        egfx_wv_scheme_policy_free (egfx_wv_scheme_policy_t *p);
+void        egfx_wv_scheme_policy_set (egfx_wv_scheme_policy_t *p,
+                                       const char *default_scheme,
+                                       const char *overrides);
+bool        egfx_wv_url_scheme_key (const char *url, char *out, size_t out_cap);
+const char *egfx_wv_scheme_policy_resolve (const egfx_wv_scheme_policy_t *p,
+                                           const char *url);
+
 #ifdef __cplusplus
 }
 #endif
