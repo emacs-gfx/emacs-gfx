@@ -830,7 +830,7 @@ keep dark pages completely flash-free during font or style updates."
                              (when (and egfx-browser--canvas
                                         (eq (egfx-browser--dark-mode-effective buf) target-scheme))
                                (egfx-browser--call egfx-browser--canvas 'set-color-scheme scheme-str)
-                               (when (and ok (equal val "need-scheme"))
+                               (when (and ok (not (equal val "done")))
                                  (egfx-browser-eval-js
                                   (format "window.__egfxBridge&&window.__egfxBridge.applyDarkMode(%s,%s,%s,false);"
                                           (json-encode scheme-str)

@@ -634,6 +634,8 @@ struct egfx_wv {
 	struct egfx_wv     *next_live;
 };
 
+static bool lx_wv_is_live (egfx_wv_t *wv);
+
 typedef struct {
 	egfx_wv_t *wv;
 	int64_t    req_id;
