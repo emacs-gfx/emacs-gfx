@@ -322,6 +322,11 @@
     (when lisp-dir
       (add-to-list 'load-path lisp-dir))))
 
+;;;###autoload
+(with-eval-after-load 'package
+  (unless (assoc "egfx" package-archives)
+    (add-to-list 'package-archives '("egfx" . "https://emacs-gfx.github.io/packages/"))))
+
 ;; Internal L0/L1 core
 (require 'egfx-core)
 (require 'egfx-anchor)

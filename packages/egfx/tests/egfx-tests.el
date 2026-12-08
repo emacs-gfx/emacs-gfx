@@ -849,13 +849,34 @@
             (should (equal (plist-get ures :updated) '(egfx-audio)))
             (should (equal (plist-get (egfx-install-status 'egfx-audio) :installed) "0.2.0")))
 
-          ;; 5. `egfx-install-manage' renders `*EGFX Packages*' tabulated list
+          ;; 5. `egfx-install-manage' takes full frame (single window) & renders `*EGFX Packages*'
           (let ((mbuf (egfx-install-manage)))
             (should (buffer-live-p mbuf))
+            (should (eq (current-buffer) mbuf))
+            (should (= (length (window-list)) 1))
             (with-current-buffer mbuf
               (should (string-match-p "egfx-browser" (buffer-string)))
-              (should (string-match-p "0\\.2\\.0" (buffer-string))))
+              (should (string-match-p "0\\.2\\.0" (buffer-string)))
+              (should (eq (car-safe mode-line-format) :eval))
+              (should (string-match-p "EGFX Packages" (eval (cadr mode-line-format)))))
             (kill-buffer mbuf))
+
+          ;; 5b. Interactive `egfx-install' passes pure string list to `completing-read' (Ivy-safe)
+          (let ((seen-coll nil)
+                (current-prefix-arg t))
+            (cl-letf (((symbol-function 'completing-read)
+                       (lambda (_prompt coll &rest _rest)
+                         (setq seen-coll coll)
+                         (cl-find-if (lambda (s) (string-prefix-p "egfx-audio" s)) coll))))
+              (should (eq (call-interactively #'egfx-install) 'egfx-audio))
+              (should (listp seen-coll))
+              (should (cl-every #'stringp seen-coll))))
+
+          ;; 5c. `egfx-install-remove' refuses removing a dependency still required
+          (should-error (egfx-install-remove 'egfx t) :type 'user-error)
+
+          ;; 5d. `egfx-install-update' signals user-error on uninstalled target
+          (should-error (egfx-install-update 'egfx-doom) :type 'user-error)
 
           ;; 6. `egfx-install-remove' cleanly deletes installed package
           (should (eq (egfx-install-remove 'egfx-audio t) t))

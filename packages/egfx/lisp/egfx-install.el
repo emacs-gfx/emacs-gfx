@@ -41,32 +41,32 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
 
 (defconst egfx-package-catalog
   '((egfx
-     :group framework :native t :open egfx-doctor :deps nil
+     :group framework :native t :open egfx-doctor :doctor egfx-doctor :deps nil
      :summary "Hardware-accelerated canvas & native container host")
     (egfx-audio
-     :group framework :native t :open nil :deps (egfx)
+     :group framework :native t :open nil :doctor egfx-audio-doctor :deps nil
      :summary "Cross-platform zero-dependency native PCM audio")
     (egfx-wgpu
-     :group framework :native t :open nil :deps (egfx)
+     :group framework :native t :open nil :doctor egfx-wgpu-doctor :deps (egfx)
      :summary "Hardware WebGPU 2D/3D compute & rendering engine")
     (egfx-browser
-     :group application :native t :open egfx-browser :deps (egfx)
+     :group application :native t :open egfx-browser-open :doctor egfx-browser-doctor :deps (egfx)
      :summary "Cross-platform native WebView browser")
     (egfx-game
-     :group games :native nil :open nil :deps (egfx egfx-wgpu egfx-audio)
+     :group game :native nil :open nil :doctor nil :deps (egfx egfx-wgpu egfx-audio)
      :summary "L1 60 Hz 2D game engine & sprite/tilemap framework")
     (egfx-retro
-     :group games :native t :open egfx-retro :deps (egfx egfx-game)
+     :group game :native t :open egfx-retro-demo :doctor egfx-retro-doctor :deps (egfx egfx-game)
      :summary "Native libretro multi-system emulator host")
     (egfx-doom
-     :group games :native t :open egfx-doom :deps (egfx egfx-game)
+     :group game :native t :open egfx-doom-play :doctor egfx-doom-doctor :deps (egfx egfx-game)
      :summary "Native Doom engine embedded in Emacs")
     (egfx-bevy
-     :group games :native t :open egfx-bevy :deps (egfx egfx-game)
+     :group game :native t :open egfx-bevy-play :doctor nil :deps (egfx egfx-wgpu egfx-game)
      :summary "Native Bevy 3D ECS game runtime")
     (egfx-arcade
-     :group games :native nil :open egfx-arcade
-     :deps (egfx egfx-game egfx-audio egfx-browser egfx-retro egfx-doom)
+     :group game :native nil :open egfx-arcade :doctor nil
+     :deps (egfx egfx-game egfx-retro egfx-doom)
      :summary "Unified Emacs GFX game hub & boutique arcade"))
   "Catalog of official Emacs GFX packages managed by `egfx-install'.")
 
@@ -402,13 +402,39 @@ remaining packages if one fails."
 ;; Full `package.el' Lifecycle Management (aligned with `etaf-install')
 ;; ---------------------------------------------------------------------------
 
+(defconst egfx-install--default-archive-url "https://emacs-gfx.github.io/packages/"
+  "Default official Emacs GFX ELPA archive URL.")
+
+(defvar egfx-install--busy nil
+  "Non-nil while an `egfx-install' operation is running.")
+
+(defvar egfx-install--restart-needed nil
+  "Non-nil when an update replaced loaded Emacs GFX Lisp.")
+
+(defconst egfx-install--group-labels
+  '((framework . "Framework")
+    (application . "Application")
+    (game . "Game"))
+  "Full display labels for `egfx-package-catalog' groups.")
+
+(defconst egfx-install--group-short-labels
+  '((framework . "Core")
+    (application . "App")
+    (game . "Game"))
+  "Compact display labels for narrow `*EGFX Packages*' viewports.")
+
 (defun egfx-install--archive-location ()
   "Return normalized `package-archives' URL or directory for Emacs GFX."
-  (let ((raw (string-trim (or egfx-install-archive-url
-                              "https://emacs-gfx.github.io/packages/"))))
-    (if (string-match-p "\\`https?://" raw)
-        (if (string-suffix-p "/" raw) raw (concat raw "/"))
-      (file-name-as-directory (expand-file-name raw)))))
+  (let* ((raw (string-trim (or egfx-install-archive-url
+                               egfx-install--default-archive-url)))
+         (custom-p (and (not (string-empty-p raw))
+                        (not (equal raw egfx-install--default-archive-url))))
+         (chosen (if custom-p
+                     raw
+                   (or (cdr (assoc "egfx" package-archives)) raw))))
+    (if (string-match-p "\\`https?://" chosen)
+        (if (string-suffix-p "/" chosen) chosen (concat chosen "/"))
+      (file-name-as-directory (expand-file-name chosen)))))
 
 (defun egfx-install--register-archive ()
   "Register the official Emacs GFX `package.el' archive locally without network."
@@ -419,13 +445,19 @@ remaining packages if one fails."
       (setq package-archives (append package-archives (list (cons "egfx" loc)))))
     (unless package--initialized
       (package-initialize))
+    (unless (assq 'egfx package-archive-contents)
+      (ignore-errors (package-read-all-archive-contents)))
     loc))
 
 (defun egfx-install--refresh-archive ()
-  "Refresh only the Emacs GFX archive index without touching third-party repos."
+  "Refresh only the Emacs GFX archive index without clobbering other repos."
   (let ((loc (egfx-install--register-archive)))
     (let ((package-archives (list (cons "egfx" loc))))
       (package-refresh-contents))
+    ;; Re-read cached archive files for all registered archives (zero network)
+    ;; so `gnu', `melpa', `nongnu', and `etaf' stay populated in memory.
+    (when (> (length package-archives) 1)
+      (ignore-errors (package-read-all-archive-contents)))
     t))
 
 (defun egfx-install--validate-package (package)
@@ -471,9 +503,28 @@ Returns `(INSTALLED-ALIST . FAILED-ALIST)' without failing Lisp installation."
          (push (cons sym (error-message-string err)) failed))))
     (cons (nreverse installed) (nreverse failed))))
 
-(defun egfx-install--package-desc (sym table)
-  "Return first `package-desc' for SYM in alist TABLE, or nil."
-  (car (cdr (assq sym table))))
+(defun egfx-install--live-descs (sym)
+  "Return live installed `package-desc' list for SYM from `package-alist'."
+  (cl-remove-if
+   (lambda (desc)
+     (let ((dir (and (package-desc-p desc) (package-desc-dir desc))))
+       (and (stringp dir) (not (file-directory-p dir)))))
+   (cdr (assq sym package-alist))))
+
+(defun egfx-install--newest-installed-desc (sym)
+  "Return highest-version live `package-desc' for SYM, or nil."
+  (when-let* ((descs (egfx-install--live-descs sym)))
+    (cl-reduce (lambda (a b)
+                 (if (version-list-< (package-desc-version a)
+                                     (package-desc-version b))
+                     b a))
+               descs)))
+
+(defun egfx-install--archive-desc (sym)
+  "Return archive `package-desc' for SYM, preferring the `egfx' archive."
+  (let ((descs (cdr (assq sym package-archive-contents))))
+    (or (cl-find "egfx" descs :key #'package-desc-archive :test #'equal)
+        (car descs))))
 
 (defun egfx-install--version-string (desc)
   "Return version string for `package-desc' DESC, or nil."
@@ -484,28 +535,104 @@ Returns `(INSTALLED-ALIST . FAILED-ALIST)' without failing Lisp installation."
   "Return non-nil when Emacs GFX target SYM is installed via `package.el'."
   (and (package-installed-p sym) t))
 
+(defun egfx-install--built-in-file-p (file)
+  "Return non-nil when FILE belongs to Emacs's own built-in Lisp tree."
+  (and (stringp file)
+       (let ((dir (or (and (boundp 'lisp-directory) lisp-directory)
+                      (expand-file-name "../lisp" data-directory))))
+         (file-in-directory-p file (file-name-as-directory dir)))))
+
+(defun egfx-install--source-checkout-file (sym)
+  "Return local source checkout file for SYM outside `package-user-dir', or nil."
+  (let* ((library (ignore-errors (locate-library (symbol-name sym))))
+         (loaded (car (cl-find-if
+                       (lambda (entry) (member (cons 'provide sym) (cdr entry)))
+                       load-history)))
+         (installed (egfx-install--live-descs sym))
+         (pdir (and (stringp package-user-dir)
+                    (file-name-as-directory (expand-file-name package-user-dir)))))
+    (cl-find-if
+     (lambda (file)
+       (and (stringp file)
+            (not (egfx-install--built-in-file-p file))
+            (not (and pdir (file-in-directory-p file pdir)))
+            (not (cl-some (lambda (desc)
+                            (let ((d (package-desc-dir desc)))
+                              (and (stringp d) (file-in-directory-p file d))))
+                          installed))))
+     (delete-dups (delq nil (list library loaded))))))
+
+(defun egfx-install--check-source (sym)
+  "Refuse installing SYM over a preloaded local source checkout."
+  (when-let* ((file (egfx-install--source-checkout-file sym)))
+    (user-error "%s already comes from %s; keep that checkout or remove its load-path entry and restart before using package.el"
+                sym file)))
+
+(defun egfx-install--added-packages (before)
+  "Return descriptors added to `package-alist' since snapshot BEFORE."
+  (cl-loop for (_ . descs) in package-alist
+           append (cl-remove-if
+                   (lambda (desc)
+                     (cl-find (package-desc-full-name desc) before
+                              :key #'package-desc-full-name :test #'equal))
+                   descs)))
+
+(defun egfx-install--dependency-names (sym)
+  "Return dependency symbols for SYM from archive, installed data, or catalog."
+  (let ((desc (or (egfx-install--archive-desc sym)
+                  (egfx-install--newest-installed-desc sym))))
+    (if desc
+        (let ((seen nil)
+              (names nil)
+              (pending (list desc)))
+          (while pending
+            (dolist (req (package-desc-reqs (pop pending)))
+              (let ((name (car req)))
+                (unless (or (eq name 'emacs) (memq name seen))
+                  (push name seen)
+                  (push name names)
+                  (let ((dep (or (egfx-install--archive-desc name)
+                                 (egfx-install--newest-installed-desc name))))
+                    (when dep (push dep pending)))))))
+          (nreverse names))
+      (remq sym (egfx-install--dep-closure sym)))))
+
+(defun egfx-install--target-choices (&optional only-installed)
+  "Return grouped completion alist of `(LABEL . SYM)' candidates."
+  (let ((items (cl-remove-if-not
+                (lambda (entry)
+                  (or (not only-installed)
+                      (egfx-install--target-installed-p (car entry))))
+                egfx-package-catalog))
+        choices)
+    (unless items
+      (user-error "No installed Emacs GFX packages found"))
+    (dolist (group '(framework application game))
+      (dolist (entry (cl-remove-if-not
+                      (lambda (e) (eq (plist-get (cdr e) :group) group))
+                      items))
+        (let* ((sym (car entry))
+               (sp (cdr entry))
+               (glabel (or (cdr (assq group egfx-install--group-labels))
+                           (capitalize (symbol-name group))))
+               (label (format "%s — %s (%s)"
+                              (symbol-name sym)
+                              (plist-get sp :summary)
+                              glabel)))
+          (push (cons label sym) choices))))
+    (nreverse choices)))
+
 (defun egfx-install--read-target (prompt &optional only-installed)
-  "Prompt interactively for an Emacs GFX package symbol with grouped labels."
-  (let* ((items (cl-remove-if-not
-                 (lambda (entry)
-                   (or (not only-installed)
-                       (egfx-install--target-installed-p (car entry))))
-                 egfx-package-catalog))
-         (_ (unless items
-              (user-error "No installed Emacs GFX packages found")))
-         (alist
-          (mapcar (lambda (entry)
-                    (let* ((sym (car entry))
-                           (sp (cdr entry))
-                           (label (format "%-14s [%s] %s"
-                                          (symbol-name sym)
-                                          (plist-get sp :group)
-                                          (plist-get sp :summary))))
-                      (cons label sym)))
-                  items))
-         (default-label (car (cl-find 'egfx-browser alist :key #'cdr)))
-         (choice (completing-read prompt alist nil t nil nil default-label)))
-    (cdr (assoc choice alist))))
+  "Prompt interactively for an Emacs GFX package symbol with grouped labels.
+Always passes a pure list of strings to `completing-read' for full
+compatibility with Ivy, Vertico, Helm, and built-in completion."
+  (let* ((choices (egfx-install--target-choices only-installed))
+         (labels (mapcar #'car choices))
+         (default-label (or (car (cl-find 'egfx-browser choices :key #'cdr))
+                            (car labels)))
+         (choice (completing-read prompt labels nil t nil nil default-label)))
+    (or (cdr (assoc choice choices))
+        (user-error "No Emacs GFX package selected"))))
 
 (defun egfx-install-status (&optional package)
   "Return installation and native-module status for PACKAGE or all targets.
@@ -519,10 +646,13 @@ plist; otherwise returns a list of plists in catalog order."
           (mapcar
            (lambda (sym)
              (let* ((spec (cdr (assq sym egfx-package-catalog)))
-                    (inst-desc (egfx-install--package-desc sym package-alist))
-                    (avail-desc (egfx-install--package-desc sym package-archive-contents))
+                    (inst-desc (egfx-install--newest-installed-desc sym))
+                    (avail-desc (egfx-install--archive-desc sym))
                     (inst-ver (egfx-install--version-string inst-desc))
                     (avail-ver (egfx-install--version-string avail-desc))
+                    (installed-p (not (null inst-desc)))
+                    (source-file (unless installed-p
+                                   (egfx-install--source-checkout-file sym)))
                     (upgrade-p (and inst-desc avail-desc
                                     (version-list-< (package-desc-version inst-desc)
                                                     (package-desc-version avail-desc))
@@ -533,17 +663,41 @@ plist; otherwise returns a list of plists in catalog order."
                     (nat-state (cond
                                 ((not needs-native) 'n/a)
                                 (nat-path 'ready)
-                                (t 'missing))))
+                                (t 'missing)))
+                    (active-p (or installed-p (not (null source-file))))
+                    (runtime (cond
+                              ((not active-p) "—")
+                              ((eq nat-state 'ready) "Ready · native")
+                              ((eq nat-state 'missing) "Ready · native: n")
+                              (t "Ready")))
+                    (remedy (when (and active-p (eq nat-state 'missing))
+                              "Prebuilt native module missing: press `n' or run M-x egfx-install-native.")))
                (list :package sym
                      :group (plist-get spec :group)
                      :installed inst-ver
+                     :installed-p installed-p
+                     :source-path source-file
                      :available avail-ver
                      :upgrade-p upgrade-p
+                     :update upgrade-p
                      :native nat-state
                      :native-path nat-path
+                     :runtime runtime
+                     :remedy remedy
+                     :dependencies (egfx-install--dependency-names sym)
                      :summary (plist-get spec :summary))))
            syms)))
     (if package (car rows) rows)))
+
+(defun egfx-install--open-package (sym)
+  "Launch the configured interactive entry command for package SYM."
+  (let* ((spec (cdr (assq sym egfx-package-catalog)))
+         (open-fn (plist-get spec :open)))
+    (when open-fn
+      (when (require sym nil t)
+        (if (fboundp open-fn)
+            (call-interactively open-fn)
+          (user-error "Entry command `%s' is not defined by %s" open-fn sym))))))
 
 (defun egfx-install (&optional package no-open)
   "Install Emacs GFX PACKAGE from the official ELPA archive and open it.
@@ -554,28 +708,53 @@ Returns the installed package symbol."
   (interactive
    (list (egfx-install--read-target "Install Emacs GFX package: ")
          current-prefix-arg))
+  (when egfx-install--busy
+    (user-error "An Emacs GFX installation is already running in this Emacs"))
   (let* ((sym (egfx-install--validate-package (or package 'egfx-browser)))
-         (spec (cdr (assq sym egfx-package-catalog))))
+         (egfx-install--busy t)
+         (already-p nil))
     (egfx-install--register-archive)
-    (unless (egfx-install--target-installed-p sym)
+    (if (egfx-install--target-installed-p sym)
+        (setq already-p t)
+      (egfx-install--check-source sym)
+      (message "EGFX: checking the official package archive…")
       (egfx-install--refresh-archive)
-      (unless (assq sym package-archive-contents)
-        (user-error "Package %s not found in archive %s"
-                    sym (egfx-install--archive-location)))
-      (package-install sym))
-    (when egfx-install-auto-native
-      (let* ((res (egfx-install--sync-native-for (list sym) nil))
-             (failed (cdr res)))
-        (when failed
-          (message "egfx-install: installed %s (native warning: %s)"
-                   sym
-                   (mapconcat (lambda (f) (format "%s: %s" (car f) (cdr f)))
-                              failed "; ")))))
-    (unless no-open
-      (when-let* ((open-fn (plist-get spec :open)))
-        (when (require sym nil t)
-          (when (fboundp open-fn)
-            (call-interactively open-fn)))))
+      (let* ((desc (egfx-install--archive-desc sym))
+             (before (apply #'append (mapcar #'cdr package-alist)))
+             (selected (and (boundp 'package-selected-packages)
+                            (copy-sequence package-selected-packages))))
+        (unless desc
+          (user-error "Package %s not found in archive %s"
+                      sym (egfx-install--archive-location)))
+        (condition-case err
+            (progn
+              (message "EGFX: installing %s and its dependencies…" sym)
+              (package-install desc)
+              (unless (package-installed-p sym)
+                (error "Package installation did not activate %s" sym)))
+          ((error quit)
+           (when (boundp 'package-selected-packages)
+             (setq package-selected-packages selected))
+           (dolist (added (egfx-install--added-packages before))
+             (ignore-errors (package-delete added t t)))
+           (egfx-install--reload-descriptors)
+           (signal (car err) (cdr err))))))
+    (let ((nat-failed nil))
+      (when egfx-install-auto-native
+        (let ((res (egfx-install--sync-native-for (list sym) nil)))
+          (setq nat-failed (cdr res))))
+      (unless no-open
+        (egfx-install--open-package sym))
+      (cond
+       (nat-failed
+        (message "EGFX: %s installed (native warning: %s)"
+                 sym
+                 (mapconcat (lambda (f) (format "%s: %s" (car f) (cdr f)))
+                            nat-failed "; ")))
+       (already-p
+        (message "EGFX: %s is already installed" sym))
+       (t
+        (message "EGFX: %s is ready (M-x egfx-install-manage to update or remove)" sym))))
     sym))
 
 (defun egfx-install-ensure (packages &optional refresh)
@@ -600,11 +779,12 @@ network requests and returns immediately.  Returns a plist with `:installed',
       (egfx-install--refresh-archive)
       (let ((installed nil))
         (dolist (sym missing)
-          (unless (assq sym package-archive-contents)
-            (user-error "Package %s not found in archive %s"
-                        sym (egfx-install--archive-location)))
-          (package-install sym)
-          (push sym installed))
+          (let ((desc (egfx-install--archive-desc sym)))
+            (unless desc
+              (user-error "Package %s not found in archive %s"
+                          sym (egfx-install--archive-location)))
+            (package-install desc)
+            (push sym installed)))
         (let ((nat (if egfx-install-auto-native
                        (egfx-install--sync-native-for targets nil)
                      (cons nil nil))))
@@ -618,6 +798,18 @@ network requests and returns immediately.  Returns a plist with `:installed',
   (setq package-alist nil)
   (package-load-all-descriptors))
 
+(defun egfx-install--format-update-summary (report)
+  "Format a concise one-line status headline for `egfx-install-update' REPORT."
+  (let ((updated (plist-get report :updated))
+        (failed (plist-get report :failed))
+        (restart (plist-get report :restart)))
+    (format "EGFX: %s%s%s"
+            (if updated
+                (format "updated %s" (mapconcat #'symbol-name updated ", "))
+              "no updates")
+            (if failed (format "; %d failed" (length failed)) "")
+            (if restart "; restart Emacs to reload updated Lisp" ""))))
+
 (defun egfx-install-update (&optional package)
   "Refresh Emacs GFX archive and upgrade PACKAGE (or all installed targets).
 Upgrades installed targets in dependency order, removes superseded old package
@@ -627,142 +819,628 @@ directories, and refreshes prebuilt native modules when
   (interactive
    (list (when current-prefix-arg
            (egfx-install--read-target "Update Emacs GFX package: " t))))
-  (egfx-install--refresh-archive)
-  (let* ((targets (if package
-                      (cl-remove-if-not
-                       #'egfx-install--target-installed-p
-                       (egfx-install--dep-closure
-                        (egfx-install--validate-package package)))
+  (egfx-install--register-archive)
+  (let* ((sym (when package (egfx-install--validate-package package)))
+         (targets (if sym
+                      (progn
+                        (unless (egfx-install--target-installed-p sym)
+                          (user-error "%s is not installed via package.el" sym))
+                        (cl-remove-if-not
+                         #'egfx-install--target-installed-p
+                         (egfx-install--dep-closure sym)))
                     (cl-remove-if-not
                      #'egfx-install--target-installed-p
-                     (mapcar #'car egfx-package-catalog))))
-         (updated nil)
-         (failed nil)
-         (restart nil))
-    (dolist (sym targets)
-      (let ((inst (egfx-install--package-desc sym package-alist))
-            (avail (egfx-install--package-desc sym package-archive-contents)))
-        (when (and inst avail
-                   (version-list-< (package-desc-version inst)
-                                   (package-desc-version avail)))
-          (condition-case err
-              (progn
-                (when (featurep sym)
-                  (setq restart t))
-                (package-install avail)
-                (when (and (package-desc-dir inst)
-                           (file-exists-p (package-desc-dir inst)))
-                  (ignore-errors (package-delete inst t t)))
-                (egfx-install--reload-descriptors)
-                (push sym updated))
-            (error
-             (push (cons sym (error-message-string err)) failed))))))
-    (setq updated (nreverse updated)
-          failed (nreverse failed))
-    (let ((nat (if (and egfx-install-auto-native updated)
-                   (egfx-install--sync-native-for updated t)
-                 (cons nil nil))))
-      (message "egfx-install: updated %d package(s)%s%s"
-               (length updated)
-               (if updated (format " (%s)" (mapconcat #'symbol-name updated ", ")) "")
-               (if restart " — restart Emacs to reload updated Lisp" ""))
-      (list :updated updated
-            :failed failed
-            :native-installed (car nat)
-            :native-failed (cdr nat)
-            :restart restart))))
+                     (mapcar #'car egfx-package-catalog)))))
+    (unless targets
+      (user-error "No Emacs GFX packages are installed via package.el"))
+    (egfx-install--refresh-archive)
+    (let ((updated nil)
+          (failed nil)
+          (restart nil))
+      (dolist (pkg targets)
+        (let ((inst (egfx-install--newest-installed-desc pkg))
+              (avail (egfx-install--archive-desc pkg)))
+          (when (and inst avail
+                     (version-list-< (package-desc-version inst)
+                                     (package-desc-version avail)))
+            (condition-case err
+                (progn
+                  (when (featurep pkg)
+                    (setq restart t
+                          egfx-install--restart-needed t))
+                  (package-install avail)
+                  (when (and (package-desc-dir inst)
+                             (file-exists-p (package-desc-dir inst)))
+                    (ignore-errors (package-delete inst t t)))
+                  (egfx-install--reload-descriptors)
+                  (push pkg updated))
+              (error
+               (push (cons pkg (error-message-string err)) failed))))))
+      (setq updated (nreverse updated)
+            failed (nreverse failed))
+      (let* ((nat (if (and egfx-install-auto-native updated)
+                      (egfx-install--sync-native-for updated t)
+                    (cons nil nil)))
+             (report (list :updated updated
+                           :failed failed
+                           :native-installed (car nat)
+                           :native-failed (cdr nat)
+                           :restart restart)))
+        (message "%s" (egfx-install--format-update-summary report))
+        report))))
 
 (defun egfx-install-remove (package &optional no-confirm)
   "Remove installed Emacs GFX PACKAGE while preserving user data and caches.
+Refuses removal when another installed package still depends on PACKAGE.
 When NO-CONFIRM is non-nil, skips interactive confirmation."
   (interactive
    (list (egfx-install--read-target "Remove Emacs GFX package: " t)
          current-prefix-arg))
   (egfx-install--register-archive)
   (let* ((sym (egfx-install--validate-package package))
-         (descs (cdr (assq sym package-alist))))
+         (descs (egfx-install--live-descs sym)))
     (unless descs
       (user-error "Package %s is not installed via package.el" sym))
-    (when (or no-confirm noninteractive
-              (y-or-n-p (format "Remove package %s (user data and caches are kept)? " sym)))
-      (dolist (d (copy-sequence descs))
-        (when (and (package-desc-dir d) (file-exists-p (package-desc-dir d)))
-          (package-delete d t)))
-      (egfx-install--reload-descriptors)
-      (when (boundp 'package-selected-packages)
-        (setq package-selected-packages (delq sym package-selected-packages)))
-      (message "egfx-install: removed %s" sym)
-      t)))
+    (let ((dependents
+           (cl-loop for (other . other-descs) in package-alist
+                    unless (eq other sym)
+                    when (cl-some
+                          (lambda (od)
+                            (let ((dir (package-desc-dir od)))
+                              (and (or (not (stringp dir)) (file-directory-p dir))
+                                   (assq sym (package-desc-reqs od)))))
+                          other-descs)
+                    collect other)))
+      (when dependents
+        (user-error "Cannot remove %s; still required by %s"
+                    sym (mapconcat #'symbol-name dependents ", "))))
+    (unless (or no-confirm noninteractive
+                (y-or-n-p (format "Remove %s? Package files only; user data and caches stay. " sym)))
+      (user-error "Cancelled"))
+    (dolist (d (copy-sequence descs))
+      (when (and (package-desc-dir d) (file-exists-p (package-desc-dir d)))
+        (package-delete d t t)))
+    (egfx-install--reload-descriptors)
+    (when (boundp 'package-selected-packages)
+      (setq package-selected-packages (delq sym package-selected-packages)))
+    (message "EGFX: %s removed. User data and caches were kept." sym)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Interactive `*EGFX Packages*' Buffer (1:1 parity with `etaf-install-manage')
+;; ---------------------------------------------------------------------------
+
+(defvar egfx-install--manage-width-override nil
+  "Internal test override for `*EGFX Packages*' viewport width in columns.")
+
+(defvar-local egfx-install--manage-cache nil
+  "Cached status plists for `*EGFX Packages*'.")
+
+(defvar-local egfx-install--manage-layout nil
+  "Current responsive column layout plist for `*EGFX Packages*'.")
+
+(defvar-local egfx-install--manage-last-width nil
+  "Last viewport column width applied to `*EGFX Packages*'.")
+
+(defvar-local egfx-install--manage-last-status nil
+  "Pending status headline set by a manage action for `post-command-hook'.")
+
+(defvar-local egfx-install--manage-suppress-hints nil
+  "Non-nil after quitting `*EGFX Packages*' so `post-command-hook' stays silent.")
+
+(defun egfx-install--manage-statuses ()
+  "Return cached target status plists for `*EGFX Packages*'."
+  (or egfx-install--manage-cache
+      (setq egfx-install--manage-cache (egfx-install-status))))
+
+(defun egfx-install--manage-invalidate ()
+  "Drop cached target status and reset responsive column widths."
+  (setq egfx-install--manage-cache nil
+        egfx-install--manage-last-width nil))
+
+(defun egfx-install--manage-window-width (&optional window)
+  "Return effective column width for `*EGFX Packages*' in WINDOW."
+  (cond
+   ((integerp egfx-install--manage-width-override)
+    (max 50 egfx-install--manage-width-override))
+   (noninteractive 160)
+   (t
+    (let ((win (or (and (window-live-p window) window)
+                   (get-buffer-window (current-buffer))
+                   (selected-window))))
+      (max 50 (if (window-live-p win) (window-body-width win) (frame-width)))))))
+
+(defun egfx-install--manage-with-tooltip (text tooltip)
+  "Return a copy of TEXT with `help-echo' set to TOOLTIP, preserving faces."
+  (if (and (stringp tooltip) (not (string-empty-p tooltip)))
+      (let ((copy (copy-sequence text)))
+        (add-text-properties 0 (length copy) (list 'help-echo tooltip) copy)
+        copy)
+    text))
+
+(defun egfx-install--manage-fit-list (items sep max-width &optional prefix overflow-sep)
+  "Join propertized ITEMS with SEP to fit inside MAX-WIDTH display columns."
+  (let* ((pfx (or prefix ""))
+         (ov-sep (or overflow-sep sep))
+         (full (concat pfx (mapconcat #'identity items sep))))
+    (if (<= (string-width full) max-width)
+        full
+      (let ((total (length items))
+            (fitted nil))
+        (if (= total 1)
+            (let* ((item (car items))
+                   (face (get-text-property 0 'face item))
+                   (room (max 1 (- max-width (string-width pfx))))
+                   (cut (truncate-string-to-width item room nil nil "…")))
+              (concat pfx (if face (propertize cut 'face face) cut)))
+          (cl-loop for count downfrom (1- total) to 1
+                   until fitted
+                   do (let* ((head (mapconcat #'identity (cl-subseq items 0 count) sep))
+                             (tail (propertize (format "%s+%d" ov-sep (- total count))
+                                               'face 'shadow))
+                             (cand (concat pfx head tail)))
+                        (when (<= (string-width cand) max-width)
+                          (setq fitted cand))))
+          (or fitted
+              (let ((fb (concat pfx (propertize (format "+%d" total) 'face 'shadow))))
+                (if (<= (string-width fb) max-width)
+                    fb
+                  (truncate-string-to-width fb (max 1 max-width) nil nil "…")))))))))
+
+(defun egfx-install--manage-status-text (status mode)
+  "Return plain status text for STATUS under density MODE."
+  (pcase mode
+    ('narrow
+     (cond ((plist-get status :update) "↑")
+           ((plist-get status :installed-p) "●")
+           ((plist-get status :source-path) "●")
+           (t "○")))
+    ('compact
+     (cond ((plist-get status :update) "● Update")
+           ((plist-get status :installed-p) "● Installed")
+           ((plist-get status :source-path) "● Source")
+           (t "○ Available")))
+    (_
+     (cond ((plist-get status :update) "● Update")
+           ((plist-get status :installed-p) "● Installed")
+           ((plist-get status :source-path) "● Source")
+           (t "● Not installed")))))
+
+(defun egfx-install--manage-group-text (status mode)
+  "Return plain group text for STATUS under density MODE."
+  (let ((group (plist-get status :group)))
+    (if (eq mode 'wide)
+        (or (cdr (assq group egfx-install--group-labels))
+            (capitalize (symbol-name group)))
+      (or (cdr (assq group egfx-install--group-short-labels))
+          (capitalize (symbol-name group))))))
+
+(defun egfx-install--manage-version-text (version &optional update)
+  "Return plain version display text for VERSION and UPDATE flag."
+  (let ((ver (or version "—")))
+    (if update (concat ver " ↑") ver)))
+
+(defun egfx-install--manage-compute-layout (statuses total-width)
+  "Compute a content-driven responsive column layout for STATUSES in TOTAL-WIDTH."
+  (let* ((mode (cond ((>= total-width 112) 'wide)
+                     ((>= total-width 86) 'compact)
+                     (t 'narrow)))
+         (gutter (if (eq mode 'narrow) 0 1))
+         (h-status (if (eq mode 'narrow) "St" "Status"))
+         (h-target "Target")
+         (h-group (if (eq mode 'wide) "Group" "Grp"))
+         (h-inst (if (eq mode 'wide) "Installed" "Inst"))
+         (h-avail (if (eq mode 'wide) "Available" "Avail"))
+         (h-run (if (eq mode 'narrow) "Run" "Runtime"))
+         (h-deps (if (eq mode 'narrow) "Deps" "Depends on"))
+         (max-w (lambda (fn floor)
+                  (cl-reduce #'max statuses :key fn :initial-value floor)))
+         (status-c (funcall max-w
+                            (lambda (s)
+                              (string-width (egfx-install--manage-status-text s mode)))
+                            (string-width h-status)))
+         (group-c (funcall max-w
+                           (lambda (s)
+                             (string-width (egfx-install--manage-group-text s mode)))
+                           (string-width h-group)))
+         (inst-c (funcall max-w
+                          (lambda (s)
+                            (string-width (egfx-install--manage-version-text
+                                           (plist-get s :installed)
+                                           (plist-get s :update))))
+                          (string-width h-inst)))
+         (avail-c (funcall max-w
+                           (lambda (s)
+                             (string-width (egfx-install--manage-version-text
+                                            (plist-get s :available)
+                                            (plist-get s :update))))
+                           (string-width h-avail)))
+         (run-nat (funcall max-w
+                           (lambda (s) (string-width (or (plist-get s :runtime) "—")))
+                           (string-width h-run)))
+         (target-nat (funcall max-w
+                              (lambda (s)
+                                (string-width (format "%s — %s"
+                                                      (plist-get s :package)
+                                                      (plist-get s :summary))))
+                              (string-width h-target)))
+         (deps-nat (funcall max-w
+                            (lambda (s)
+                              (let ((deps (plist-get s :dependencies)))
+                                (if deps
+                                    (string-width (mapconcat #'symbol-name deps " · "))
+                                  1)))
+                            (string-width h-deps)))
+         ;; Tabulated-list adds 1 left padding + 6 inter-column spaces + 1 right safety cell.
+         (budget (max 48 (- total-width 8)))
+         (status-w (+ status-c gutter))
+         (group-w (+ group-c gutter))
+         (inst-w (+ inst-c gutter))
+         (avail-w (+ avail-c gutter))
+         (fixed (+ status-w group-w inst-w avail-w))
+         (flex (max 28 (- budget fixed)))
+         (run-want (+ run-nat gutter))
+         (target-want (+ target-nat gutter))
+         (deps-want deps-nat)
+         (run-w (min run-want (pcase mode ('narrow 8) ('compact 14) (_ 20))))
+         (target-w (min target-want (pcase mode ('narrow 18) ('compact 26) (_ 32))))
+         (deps-w (min deps-want (pcase mode ('narrow 10) ('compact 16) (_ 20))))
+         (used (+ run-w target-w deps-w)))
+    (when (> used flex)
+      (let ((over (- used flex)))
+        (let ((d (min over (max 0 (- deps-w 6)))))
+          (setq deps-w (- deps-w d) over (- over d)))
+        (let ((d (min over (max 0 (- target-w 12)))))
+          (setq target-w (- target-w d) over (- over d)))
+        (let ((d (min over (max 0 (- run-w 5)))))
+          (setq run-w (- run-w d) over (- over d)))))
+    (let ((extra (max 0 (- flex (+ run-w target-w deps-w)))))
+      (when (> extra 0)
+        (let ((add (min extra (max 0 (- run-want run-w)))))
+          (setq run-w (+ run-w add) extra (- extra add))))
+      (when (> extra 0)
+        (let* ((t-need (max 0 (- target-want target-w)))
+               (t-share (min t-need (ceiling (* extra 0.65))))
+               (d-rem (- extra t-share))
+               (d-need (max 0 (- deps-want deps-w)))
+               (d-add (min d-rem d-need))
+               (leftover (- d-rem d-add))
+               (t-extra (min (max 0 (- t-need t-share)) leftover)))
+          (setq target-w (+ target-w t-share t-extra)
+                deps-w (+ deps-w d-add (max 0 (- leftover t-extra)))))))
+    (list :mode mode
+          :width total-width
+          :gutter gutter
+          :headers (list h-status h-target h-group h-inst h-avail h-run h-deps)
+          :widths (list status-w target-w group-w inst-w avail-w run-w deps-w)
+          :target-max (max 8 (- target-w gutter))
+          :runtime-max (max 5 (- run-w gutter))
+          :deps-max (max 6 deps-w))))
+
+(defun egfx-install--manage-apply-layout (&optional width)
+  "Recompute and apply `tabulated-list-format' for WIDTH in `*EGFX Packages*'."
+  (let* ((total-width (or width (egfx-install--manage-window-width)))
+         (statuses (egfx-install--manage-statuses))
+         (layout (egfx-install--manage-compute-layout statuses total-width))
+         (headers (plist-get layout :headers))
+         (widths (plist-get layout :widths)))
+    (setq egfx-install--manage-layout layout
+          egfx-install--manage-last-width total-width
+          tabulated-list-format
+          (apply #'vector
+                 (cl-mapcar (lambda (title w) (list title w t)) headers widths)))
+    (tabulated-list-init-header)
+    layout))
+
+(defun egfx-install--manage-on-resize (&optional frame-or-window)
+  "Refit `*EGFX Packages*' columns when its window width changes."
+  (let ((win (cond
+              ((windowp frame-or-window) frame-or-window)
+              ((framep frame-or-window)
+               (get-buffer-window (current-buffer) frame-or-window))
+              (t (get-buffer-window (current-buffer))))))
+    (when (and (window-live-p win)
+               (eq (window-buffer win) (current-buffer)))
+      (let ((width (egfx-install--manage-window-width win)))
+        (unless (eql width egfx-install--manage-last-width)
+          (egfx-install--manage-apply-layout width)
+          (tabulated-list-print t))))))
+
+(defun egfx-install--manage-status-cell (status layout)
+  "Return the status cell for STATUS under LAYOUT."
+  (let* ((mode (plist-get layout :mode))
+         (text (egfx-install--manage-status-text status mode))
+         (face (cond ((plist-get status :update) 'font-lock-keyword-face)
+                     ((plist-get status :installed-p) 'success)
+                     ((plist-get status :source-path) 'font-lock-constant-face)
+                     (t 'shadow)))
+         (tip (cond
+               ((plist-get status :update)
+                (format "Update available: %s -> %s (press u to update)"
+                        (plist-get status :installed)
+                        (plist-get status :available)))
+               ((plist-get status :installed-p)
+                (format "Installed via package.el (%s)" (plist-get status :installed)))
+               ((plist-get status :source-path)
+                (format "Loaded from local source checkout: %s"
+                        (plist-get status :source-path)))
+               (t "Not installed (press i to install)"))))
+    (egfx-install--manage-with-tooltip (propertize text 'face face) tip)))
+
+(defun egfx-install--manage-target-cell (status layout)
+  "Return the target cell for STATUS fitted to LAYOUT with full tooltip."
+  (let* ((pkg (symbol-name (plist-get status :package)))
+         (summary (or (plist-get status :summary) ""))
+         (group (egfx-install--manage-group-text status 'wide))
+         (max-w (plist-get layout :target-max))
+         (tip (format "%s — %s (%s)" pkg summary group))
+         (bold-pkg (propertize pkg 'face 'bold))
+         (full (concat bold-pkg " — " (propertize summary 'face 'shadow)))
+         (text
+          (cond
+           ((<= (string-width full) max-w) full)
+           ((>= (- max-w (string-width pkg) 3) 4)
+            (let ((rem (- max-w (string-width pkg) 3)))
+              (concat bold-pkg " — "
+                      (propertize (truncate-string-to-width summary rem nil nil "…")
+                                  'face 'shadow))))
+           ((<= (string-width pkg) max-w) bold-pkg)
+           (t (propertize (truncate-string-to-width pkg max-w nil nil "…")
+                          'face 'bold)))))
+    (egfx-install--manage-with-tooltip text tip)))
+
+(defun egfx-install--manage-group-cell (status layout)
+  "Return the group cell for STATUS under LAYOUT."
+  (let* ((mode (plist-get layout :mode))
+         (text (egfx-install--manage-group-text status mode))
+         (full (egfx-install--manage-group-text status 'wide)))
+    (egfx-install--manage-with-tooltip text (format "Group: %s" full))))
+
+(defun egfx-install--manage-version-cell (version &optional update)
+  "Return a version cell for VERSION, highlighting UPDATE availability."
+  (let ((ver (or version "—")))
+    (if update
+        (concat (propertize ver 'face 'font-lock-keyword-face) " ↑")
+      (propertize ver 'face 'shadow))))
+
+(defun egfx-install--manage-runtime-cell (status layout)
+  "Return the runtime/native cell for STATUS fitted to LAYOUT with tooltip."
+  (let* ((runtime (or (plist-get status :runtime) "—"))
+         (remedy (plist-get status :remedy))
+         (npath (plist-get status :native-path))
+         (max-w (plist-get layout :runtime-max))
+         (face (cond ((or (equal runtime "Ready")
+                          (equal runtime "Ready · native")) 'success)
+                     ((equal runtime "—") 'shadow)
+                     (t 'warning)))
+         (shown (if (<= (string-width runtime) max-w)
+                    runtime
+                  (truncate-string-to-width runtime max-w nil nil "…")))
+         (tip (cond
+               (npath (format "%s\nNative module: %s\nPress ? for full diagnostics."
+                              runtime npath))
+               (remedy (format "%s\n%s\nPress ? for full diagnostics."
+                               runtime remedy))
+               ((not (equal runtime "—"))
+                (format "%s (press ? for diagnostics)" runtime)))))
+    (egfx-install--manage-with-tooltip (propertize shown 'face face) tip)))
+
+(defun egfx-install--manage-dependency-cell (status layout)
+  "Return the dependency cell for STATUS fitted to LAYOUT with `+N' overflow."
+  (let ((deps (plist-get status :dependencies)))
+    (if (null deps)
+        (propertize "—" 'face 'shadow)
+      (let* ((names (mapcar #'symbol-name deps))
+             (max-w (plist-get layout :deps-max))
+             (tip (format "Depends on (%d): %s"
+                          (length names)
+                          (mapconcat #'identity names " · ")))
+             (items (mapcar (lambda (n) (propertize n 'face 'shadow)) names))
+             (sep (propertize " · " 'face 'shadow))
+             (text (egfx-install--manage-fit-list items sep max-w nil " · ")))
+        (egfx-install--manage-with-tooltip text tip)))))
 
 (defun egfx-install--manage-entries ()
   "Build `tabulated-list-entries' for `*EGFX Packages*'."
-  (mapcar
-   (lambda (row)
-     (let* ((sym (plist-get row :package))
-            (grp (symbol-name (plist-get row :group)))
-            (inst (or (plist-get row :installed) "-"))
-            (avail (let ((v (plist-get row :available)))
-                     (cond
-                      ((and v (plist-get row :upgrade-p))
-                       (propertize (concat v " ↑") 'face 'warning))
-                      (v v)
-                      (t "-"))))
-            (nat (pcase (plist-get row :native)
-                   ('ready (propertize "ready" 'face 'success))
-                   ('missing (propertize "missing" 'face 'warning))
-                   (_ (propertize "n/a" 'face 'shadow))))
-            (sum (or (plist-get row :summary) "")))
-       (list sym (vector (symbol-name sym) grp inst avail nat sum))))
-   (egfx-install-status)))
+  (let ((layout (or egfx-install--manage-layout
+                    (egfx-install--manage-apply-layout))))
+    (mapcar
+     (lambda (status)
+       (list (plist-get status :package)
+             (vector (egfx-install--manage-status-cell status layout)
+                     (egfx-install--manage-target-cell status layout)
+                     (egfx-install--manage-group-cell status layout)
+                     (egfx-install--manage-version-cell (plist-get status :installed)
+                                                        (plist-get status :update))
+                     (egfx-install--manage-version-cell (plist-get status :available)
+                                                        (plist-get status :update))
+                     (egfx-install--manage-runtime-cell status layout)
+                     (egfx-install--manage-dependency-cell status layout))))
+     (egfx-install--manage-statuses))))
+
+(defconst egfx-install--manage-keys
+  '(("i" . "install")
+    ("n" . "native")
+    ("u" . "update")
+    ("U" . "update all")
+    ("d" . "remove")
+    ("RET" . "open")
+    ("?" . "doctor")
+    ("g" . "refresh")
+    ("l" . "packages")
+    ("q" . "quit"))
+  "Key-to-action hint pairs shown in the echo area for `*EGFX Packages*'.")
+
+(defvar egfx-install--manage-refresh-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [mode-line mouse-1]
+      (lambda ()
+        "Refresh the Emacs GFX package archive."
+        (interactive)
+        (egfx-install--manage-do-refresh)))
+    map)
+  "Mouse map for the mode line's Refresh button.")
+
+(defun egfx-install--manage-summaries ()
+  "Return mode-line summary variants for `*EGFX Packages*', longest first."
+  (let* ((statuses (egfx-install--manage-statuses))
+         (total (length statuses))
+         (updates (cl-count-if (lambda (s) (plist-get s :update)) statuses))
+         (egfx-ver (or (egfx-install--version-string
+                        (egfx-install--newest-installed-desc 'egfx))
+                       "dev"))
+         (change (if (> updates 0)
+                     (propertize (format " · %d updates available" updates)
+                                 'face 'font-lock-keyword-face)
+                   " · no updates"))
+         (restart (when egfx-install--restart-needed
+                    (propertize " · restart required" 'face 'warning))))
+    (list (concat (format " EGFX Packages · %d targets · egfx %s" total egfx-ver)
+                  change restart)
+          (concat (format " %d targets · egfx %s" total egfx-ver) change restart)
+          (concat (format " %d targets · egfx %s" total egfx-ver) restart)
+          (format " %d targets" total))))
+
+(defun egfx-install--manage-mode-line ()
+  "Return the mode line for `*EGFX Packages*' with summary and Refresh button."
+  (let* ((button (propertize " Refresh " 'face 'mode-line-highlight
+                             'mouse-face 'highlight
+                             'keymap egfx-install--manage-refresh-map
+                             'help-echo "Refresh Emacs GFX package archive (g)"))
+         (summaries (egfx-install--manage-summaries))
+         (room (- (window-width) (length button) 1))
+         (summary (or (cl-find-if (lambda (text) (<= (length text) room))
+                                  summaries)
+                      (car (last summaries))))
+         (padding (max 1 (- (window-width) (length summary) (length button)))))
+    (concat (propertize summary 'face 'mode-line-buffer-id)
+            (make-string padding ?\s)
+            button)))
+
+(defun egfx-install--manage-format-key-hints (&optional width)
+  "Return the formatted keybinding hint string for the echo area."
+  (let* ((sep "   ")
+         (sep-width (string-width sep))
+         (limit (or width (if noninteractive 120 (max 20 (- (frame-width) 2)))))
+         (lines nil)
+         (line "")
+         (line-width 0))
+    (dolist (entry egfx-install--manage-keys)
+      (let* ((item (concat (propertize (car entry) 'face 'bold)
+                           " "
+                           (cdr entry)))
+             (item-width (string-width item)))
+        (cond
+         ((= line-width 0)
+          (setq line item line-width item-width))
+         ((<= (+ line-width sep-width item-width) limit)
+          (setq line (concat line sep item)
+                line-width (+ line-width sep-width item-width)))
+         (t
+          (push line lines)
+          (setq line item line-width item-width)))))
+    (when (> line-width 0)
+      (push line lines))
+    (mapconcat #'identity (nreverse lines) "\n")))
+
+(defun egfx-install--manage-echo (&optional headline)
+  "Display keybinding hints in the echo area, optionally under HEADLINE."
+  (unless noninteractive
+    (let ((hints (egfx-install--manage-format-key-hints))
+          (message-log-max nil))
+      (if (and headline (not (string-empty-p headline)))
+          (message "%s\n%s" headline hints)
+        (message "%s" hints)))))
+
+(defun egfx-install--manage-post-command ()
+  "Keep echo-area key hints visible after commands in `*EGFX Packages*'."
+  (let ((pending egfx-install--manage-last-status)
+        (suppress egfx-install--manage-suppress-hints))
+    (setq egfx-install--manage-last-status nil
+          egfx-install--manage-suppress-hints nil)
+    (unless (or suppress (active-minibuffer-window))
+      (let ((msg (or pending (current-message))))
+        (cond
+         ((and pending (not (string-empty-p pending)))
+          (egfx-install--manage-echo (car (split-string pending "\n"))))
+         ((and this-command msg (not (eq this-command 'egfx-install-manage)))
+          nil)
+         (t
+          (egfx-install--manage-echo)))))))
 
 (defun egfx-install--manage-current-package ()
   "Return package symbol at point in `*EGFX Packages*', or signal `user-error'."
   (or (tabulated-list-get-id)
       (user-error "No Emacs GFX package on current line")))
 
+(defun egfx-install--manage-on-revert ()
+  "Invalidate cached status and refit columns before reverting `*EGFX Packages*'."
+  (egfx-install--manage-invalidate)
+  (egfx-install--manage-apply-layout))
+
+(defun egfx-install--manage-reprint (&optional headline)
+  "Invalidate cache, refit columns, reprint `*EGFX Packages*', and echo HEADLINE."
+  (egfx-install--manage-invalidate)
+  (egfx-install--manage-apply-layout)
+  (tabulated-list-revert)
+  (setq egfx-install--manage-last-status headline)
+  (egfx-install--manage-echo headline))
+
 (defun egfx-install--manage-do-install ()
   "Install the Emacs GFX package at point."
   (let ((sym (egfx-install--manage-current-package)))
     (egfx-install sym t)
-    (tabulated-list-revert)))
+    (egfx-install--manage-reprint (current-message))))
 
 (defun egfx-install--manage-do-native (&optional force)
   "Download and verify prebuilt native module for the package at point."
   (let ((sym (egfx-install--manage-current-package)))
+    (unless (or (egfx-install--target-installed-p sym)
+                (egfx-install--source-checkout-file sym))
+      (user-error "Install %s first (press `i')" sym))
     (if (assq sym egfx-native-release-catalog)
         (egfx-install-native sym force)
       (let ((res (egfx-install--sync-native-for (list sym) force)))
-        (message "egfx-install: synced %d native dependency module(s) for %s"
+        (message "EGFX: synced %d native dependency module(s) for %s"
                  (length (car res)) sym)))
-    (tabulated-list-revert)))
+    (egfx-install--manage-reprint (current-message))))
 
 (defun egfx-install--manage-do-update (all-p)
   "Upgrade package at point, or all installed targets when ALL-P is non-nil."
-  (egfx-install-update (unless all-p (egfx-install--manage-current-package)))
-  (tabulated-list-revert))
+  (if all-p
+      (when (y-or-n-p "Update all installed Emacs GFX packages? ")
+        (let ((report (egfx-install-update nil)))
+          (egfx-install--manage-reprint
+           (egfx-install--format-update-summary report))))
+    (let* ((sym (egfx-install--manage-current-package))
+           (report (egfx-install-update sym)))
+      (egfx-install--manage-reprint
+       (egfx-install--format-update-summary report)))))
 
 (defun egfx-install--manage-do-remove ()
   "Remove the Emacs GFX package at point."
-  (egfx-install-remove (egfx-install--manage-current-package))
-  (tabulated-list-revert))
+  (let ((sym (egfx-install--manage-current-package)))
+    (egfx-install-remove sym)
+    (egfx-install--manage-reprint (current-message))))
 
 (defun egfx-install--manage-do-open ()
   "Launch the Emacs GFX package at point."
   (let* ((sym (egfx-install--manage-current-package))
          (open-fn (plist-get (cdr (assq sym egfx-package-catalog)) :open)))
+    (unless (or (egfx-install--target-installed-p sym)
+                (egfx-install--source-checkout-file sym))
+      (user-error "%s is not installed (press `i' to install)" sym))
     (unless open-fn
       (user-error "%s is a library package without a standalone UI" sym))
-    (unless (require sym nil t)
-      (user-error "Package %s is not installed (press `i' first)" sym))
-    (call-interactively open-fn)))
+    (egfx-install--open-package sym)))
 
 (defun egfx-install--manage-do-doctor ()
-  "Run diagnostics for the package at point (or `egfx-doctor')."
-  (let ((sym (ignore-errors (egfx-install--manage-current-package))))
+  "Run diagnostics for the package at point, falling back to `egfx-doctor'."
+  (let* ((sym (ignore-errors (egfx-install--manage-current-package)))
+         (doc-fn (and sym (plist-get (cdr (assq sym egfx-package-catalog)) :doctor))))
     (cond
-     ((and (eq sym 'egfx-browser) (require 'egfx-browser nil t)
-           (fboundp 'egfx-browser-doctor))
-      (call-interactively #'egfx-browser-doctor))
+     ((and doc-fn (require sym nil t) (fboundp doc-fn))
+      (call-interactively doc-fn))
      ((fboundp 'egfx-doctor)
       (call-interactively #'egfx-doctor))
      (t
@@ -770,54 +1448,81 @@ When NO-CONFIRM is non-nil, skips interactive confirmation."
 
 (defun egfx-install--manage-do-refresh ()
   "Refresh the Emacs GFX archive index and redraw `*EGFX Packages*'."
-  (ignore-errors (egfx-install--refresh-archive))
-  (tabulated-list-revert)
-  (message "Refreshed Emacs GFX package catalog"))
+  (egfx-install--refresh-archive)
+  (let ((headline "EGFX: package archive refreshed"))
+    (message "%s" headline)
+    (egfx-install--manage-reprint headline)))
+
+(defun egfx-install--manage-list-packages ()
+  "Open `list-packages' beside `*EGFX Packages*' without replacing it."
+  (let ((display-buffer-overriding-action '((display-buffer-pop-up-window))))
+    (list-packages)))
+
+(defun egfx-install--manage-quit ()
+  "Quit the `*EGFX Packages*' window cleanly."
+  (setq egfx-install--manage-suppress-hints t)
+  (quit-window))
 
 (defvar egfx-install--manage-mode-map
   (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map tabulated-list-mode-map)
     (define-key map (kbd "i") (lambda () (interactive) (egfx-install--manage-do-install)))
-    (define-key map (kbd "RET") (lambda () (interactive) (egfx-install--manage-do-install)))
-    (define-key map (kbd "n") (lambda (force) (interactive "P") (egfx-install--manage-do-native force)))
+    (define-key map (kbd "n") (lambda (&optional force) (interactive "P") (egfx-install--manage-do-native force)))
     (define-key map (kbd "u") (lambda () (interactive) (egfx-install--manage-do-update nil)))
     (define-key map (kbd "U") (lambda () (interactive) (egfx-install--manage-do-update t)))
     (define-key map (kbd "d") (lambda () (interactive) (egfx-install--manage-do-remove)))
+    (define-key map (kbd "RET") (lambda () (interactive) (egfx-install--manage-do-open)))
     (define-key map (kbd "o") (lambda () (interactive) (egfx-install--manage-do-open)))
     (define-key map (kbd "?") (lambda () (interactive) (egfx-install--manage-do-doctor)))
     (define-key map (kbd "g") (lambda () (interactive) (egfx-install--manage-do-refresh)))
+    (define-key map (kbd "l") (lambda () (interactive) (egfx-install--manage-list-packages)))
+    (define-key map (kbd "q") (lambda () (interactive) (egfx-install--manage-quit)))
     map)
   "Keymap for `egfx-install--manage-mode'.")
 
-(define-derived-mode egfx-install--manage-mode tabulated-list-mode "EGFX-Packages"
+(define-derived-mode egfx-install--manage-mode tabulated-list-mode "EGFX Packages"
   "Major mode for managing Emacs GFX packages and native modules.
 Keys: `i' install, `n' native module (`C-u' force), `u' update, `U' update all,
-`d' remove, `o' open, `?' doctor, `g' refresh, `q' quit."
+`d' remove, `RET' open, `?' doctor, `g' refresh, `l' packages, `q' quit."
   :interactive nil
   :keymap egfx-install--manage-mode-map
   (setq tabulated-list-format
-        [("Package" 15 t)
+        [("Status" 15 t)
+         ("Target" 48 t)
          ("Group" 12 t)
-         ("Installed" 10 nil)
-         ("Available" 11 nil)
-         ("Native" 9 nil)
-         ("Summary" 0 nil)])
-  (setq tabulated-list-padding 2)
+         ("Installed" 10 t)
+         ("Available" 10 t)
+         ("Runtime" 18 t)
+         ("Depends on" 30 t)])
+  (setq tabulated-list-padding 1)
+  (setq tabulated-list-sort-key nil)
   (setq tabulated-list-entries #'egfx-install--manage-entries)
-  (setq-local header-line-format nil)
+  (add-hook 'tabulated-list-revert-hook #'egfx-install--manage-on-revert nil t)
+  (add-hook 'window-size-change-functions #'egfx-install--manage-on-resize nil t)
+  (add-hook 'post-command-hook #'egfx-install--manage-post-command nil t)
+  (setq-local mode-line-format '(:eval (egfx-install--manage-mode-line)))
+  (hl-line-mode 1)
   (tabulated-list-init-header))
 
 (defun egfx-install-manage ()
-  "Open the interactive `*EGFX Packages*' management panel.
-Supports installing, upgrading, removing, launching, diagnosing, and syncing
-prebuilt native modules for all Emacs GFX packages through `package.el'."
+  "Open the full-frame `*EGFX Packages*' management panel.
+Matches `etaf-install-manage': takes the current frame with responsive
+columns, hover tooltips, mode-line summary + Refresh button, and echo-area
+keybinding hints (`i' install, `n' native, `u' update, `U' update all,
+`d' remove, `RET' open, `?' doctor, `g' refresh, `l' packages, `q' quit)."
   (interactive)
   (egfx-install--register-archive)
   (let ((buf (get-buffer-create "*EGFX Packages*")))
+    (delete-other-windows)
+    (switch-to-buffer buf)
     (with-current-buffer buf
       (egfx-install--manage-mode)
-      (tabulated-list-print t))
-    (pop-to-buffer buf)
-    (message "EGFX Packages: i install · n native · u/U update · d remove · o open · ? doctor · g refresh")
+      (egfx-install--manage-invalidate)
+      (egfx-install--manage-apply-layout)
+      (tabulated-list-print t)
+      (unless (tabulated-list-get-id)
+        (goto-char (point-min))))
+    (egfx-install--manage-echo)
     buf))
 
 (provide 'egfx-install)
