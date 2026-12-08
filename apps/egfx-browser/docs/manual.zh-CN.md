@@ -147,7 +147,7 @@
 | `A I` / `A B` / `A S` / `A F` / `A M` | `import-site-cookies` / `import-browser-cookies` / `sync-domain-cookies` / `import-cookies-file` / `import-browser-bookmarks` | 复用桌面浏览器登录态（当前站 / 指定范围 / 常用域名 / 文件）与导入书签 |
 | `A u` / `A p` / `A r` / `A R` | `set-user-agent` / `set-proxy` / `permissions` / `reset-permissions` | 切换 User-Agent / 设置代理 / 查看与重置站点权限 |
 | `G p` / `G P` / `G s` / `G h` / `G v` | `print` / `export-pdf` / `screenshot` / `save-page` / `view-source` | 打印 / 导出 PDF / 截图（`C-u` 整页）/ 保存 HTML / 查看源码 |
-| `G c` / `G d` / `G i` | `console` / `devtools` / `page-info` | `*Browser Console*` REPL / 原生 DevTools（`<f12>`）/ 页面安全信息（`I`） |
+| `G c` / `G d` / `G i` | `console` / `devtools` / `page-info` | `*Browser Console*` REPL / 原生 DevTools（`<f12>` 开关，`C-u` 独立窗口/内嵌切换）/ 页面安全信息（`I`） |
 | `G u` / `G U` / `G b` | `userscripts` / `userscripts-reload` / `browse-url-install` | 查看与重载 UserScripts / 安装或卸载 `browse-url` 路由（`C-u` 卸载） |
 | `?`, `C-c ;` / `h` | `egfx-browser-menu` / `describe-mode` | 弹出 1:1 镜像速查面板 / 标准 Emacs 模式帮助 |
 

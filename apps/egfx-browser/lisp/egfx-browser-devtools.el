@@ -7,8 +7,9 @@
 ;;   - Native print dialog (`egfx-browser-print'), PDF export
 ;;     (`egfx-browser-export-pdf'), and viewport/full-page PNG screenshots
 ;;     (`egfx-browser-screenshot')
-;;   - Native DevTools launcher (`egfx-browser-devtools') across Windows
-;;     WebView2, Linux WebKitGTK, and macOS Safari Develop (`isInspectable')
+;;   - Native DevTools launcher (`egfx-browser-devtools') across macOS
+;;     WKWebView Web Inspector (inline docked or detached window), Windows
+;;     WebView2, and Linux WebKitGTK
 ;;   - Cross-platform `*Browser Console*' (`egfx-browser-console-mode') capturing
 ;;     `console.*' logs and uncaught errors in real time with an interactive JS
 ;;     REPL evaluating directly against the linked page
@@ -412,27 +413,44 @@ Level names include `all', `error', `warn', `info', `log', and `debug'."
 ;; DevTools, View Source & Save Page
 ;; ---------------------------------------------------------------------------
 
-(defun egfx-browser-devtools ()
-  "Open developer tools for the current `egfx-browser' buffer.
-On Windows (`webview2') and Linux (`webkitgtk'), opens the native OS inspector
-window.  On macOS (`wkwebview'), enables Safari Web Inspector (`isInspectable')
-and opens the built-in `*Browser Console*' REPL buffer."
-  (interactive)
+(defun egfx-browser-devtools (&optional detach)
+  "Toggle developer tools for the current `egfx-browser' buffer.
+Opens the native WebView inspector on macOS (`wkwebview'), Windows
+(`webview2'), and Linux (`webkitgtk'), falling back to `*Browser Console*'
+when native DevTools are unavailable.
+With prefix arg DETACH (`C-u <f12>' / `C-u G d'), open the inspector in a
+detached window or switch between docked and detached presentation where
+supported."
+  (interactive "P")
   (egfx-browser--ensure-buffer)
-  (let ((opened (and egfx-browser--canvas
-                     (egfx-browser--call egfx-browser--canvas 'open-devtools)))
-        (engine (egfx-browser--engine-symbol)))
+  (let* ((detach-p (and detach t))
+         (res (and egfx-browser--canvas
+                   (if detach-p
+                       (egfx-browser--call egfx-browser--canvas 'open-devtools t)
+                     (egfx-browser--call egfx-browser--canvas 'open-devtools))))
+         (engine (egfx-browser--engine-symbol)))
     (cond
-     ((eq engine 'wkwebview)
+     ((eq res 'closed)
+      (when (called-interactively-p 'any)
+        (egfx-browser--notify "Closed Web Inspector (%s)" engine)))
+     ((eq res 'detached)
+      (when (called-interactively-p 'any)
+        (egfx-browser--notify "Detached Web Inspector (%s)" engine)))
+     ((eq res 'attached)
+      (when (called-interactively-p 'any)
+        (egfx-browser--notify "Docked Web Inspector (%s)" engine)))
+     (res
+      (when (called-interactively-p 'any)
+        (if (eq engine 'wkwebview)
+            (egfx-browser--notify "Opened Web Inspector (C-u <f12> to detach/dock)")
+          (egfx-browser--notify "Opened native DevTools (%s)" engine))))
+     (t
       (egfx-browser-console (current-buffer))
       (when (called-interactively-p 'any)
-        (message "Opened *Browser Console* (Safari Develop menu can also inspect this WKWebView)")))
-     (opened
-      (when (called-interactively-p 'any)
-        (message "Opened native DevTools (%s)" engine)))
-     (t
-      (egfx-browser-console (current-buffer))))
-    t))
+        (if (eq engine 'wkwebview)
+            (egfx-browser--notify "Opened *Browser Console* (Safari Develop menu can also inspect this WKWebView)")
+          (egfx-browser--notify "Opened *Browser Console*")))))
+    (or res t)))
 
 (defun egfx-browser--open-source-buffer (title html)
   "Display HTML source for TITLE in an `html-mode' Emacs buffer."

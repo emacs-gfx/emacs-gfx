@@ -865,8 +865,8 @@
 ;; Save a PNG screenshot of the current `egfx-browser' page to FILE.
 ;;;###autoload (autoload 'egfx-browser-screenshot "egfx-browser" nil t)
 ;;
-;; Function: egfx-browser-devtools ()
-;; Open developer tools (native inspector or `*Browser Console*') for this page.
+;; Function: egfx-browser-devtools (&optional detach)
+;; Toggle native developer tools (C-u to detach/dock, fallback `*Browser Console*').
 ;;;###autoload (autoload 'egfx-browser-devtools "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-console (&optional buffer)

@@ -1346,7 +1346,15 @@ wv_prov_call (void *user, const char *method,
 	}
 
 	if (strcmp(method, "open-devtools") == 0) {
-		*out_result = mk_bool(egfx_wv_open_devtools(p->wv));
+		bool detach = nargs >= 1 ? val_to_bool(&args[0]) : false;
+		int st = egfx_wv_open_devtools(p->wv, detach);
+		switch (st) {
+		case EGFX_WV_DEVTOOLS_OPENED:   *out_result = mk_sym_ref("opened");   break;
+		case EGFX_WV_DEVTOOLS_CLOSED:   *out_result = mk_sym_ref("closed");   break;
+		case EGFX_WV_DEVTOOLS_DETACHED: *out_result = mk_sym_ref("detached"); break;
+		case EGFX_WV_DEVTOOLS_ATTACHED: *out_result = mk_sym_ref("attached"); break;
+		default:                        *out_result = mk_bool(false);         break;
+		}
 		return true;
 	}
 

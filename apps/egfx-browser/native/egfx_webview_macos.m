@@ -22,6 +22,7 @@
 #import <Network/Network.h>
 #import <QuartzCore/QuartzCore.h>
 #import <WebKit/WebKit.h>
+#import <objc/message.h>
 
 #include <math.h>
 #include <stdbool.h>
@@ -38,6 +39,7 @@ static void *kEgfxWvDlKVOContext = &kEgfxWvDlKVOContext;
 
 @class EgfxWKWebView;
 @class EgfxWKDelegate;
+@class EgfxInspectorSplitterView;
 
 /* -------------------------------------------------------------------------
    Pending async request wrappers (every completionHandler called exactly once)
@@ -183,6 +185,7 @@ struct egfx_wv {
 	__strong EgfxWKDelegate *delegate;
 	__strong WKUserScript   *bootstrap_script;
 	__strong EgfxWKDocPipController *doc_pip;
+	__strong EgfxInspectorSplitterView *inspector_splitter;
 	__weak NSView           *parent_view;
 	__strong NSMutableDictionary<NSNumber *, EgfxWKDownloadItem *>       *downloads;
 	__strong NSMutableDictionary<NSNumber *, EgfxWKPendingDialog *>      *pending_dialogs;
@@ -213,6 +216,9 @@ struct egfx_wv {
 	bool                     last_focused;
 	bool                     muted;
 	bool                     playing_audio;
+	bool                     inspector_pending_detach;
+	bool                     inspector_active;
+	bool                     inspector_syncing;
 	bool                     destroyed;
 };
 
@@ -426,6 +432,679 @@ static void egfx_wv_emit_download (egfx_wv_t *wv, EgfxWKDownloadItem *item,
 - (BOOL)egfxInExternalFullscreen;
 - (void)egfxDetachWindowObserver;
 @end
+
+/* -------------------------------------------------------------------------
+   Native macOS WebKit Web Inspector (_WKInspector) helpers
+   ------------------------------------------------------------------------- */
+
+static NSMutableArray<NSValue *> *g_macos_inspector_wvs = nil;
+static id g_macos_inspector_key_monitor = nil;
+
+static id
+egfx_macos_inspector (WKWebView *view)
+{
+	if (!view)
+		return nil;
+	SEL sel = NSSelectorFromString(@"_inspector");
+	if (![view respondsToSelector:sel])
+		return nil;
+	@try {
+		return ((id (*)(id, SEL)) objc_msgSend)(view, sel);
+	} @catch (NSException *ex) {
+		(void) ex;
+		return nil;
+	}
+}
+
+static BOOL
+egfx_macos_inspector_bool (id insp, NSString *sel_name)
+{
+	if (!insp || !sel_name)
+		return NO;
+	SEL sel = NSSelectorFromString(sel_name);
+	if (![insp respondsToSelector:sel])
+		return NO;
+	@try {
+		return ((BOOL (*)(id, SEL)) objc_msgSend)(insp, sel);
+	} @catch (NSException *ex) {
+		(void) ex;
+		return NO;
+	}
+}
+
+static BOOL
+egfx_macos_inspector_void (id insp, NSString *sel_name)
+{
+	if (!insp || !sel_name)
+		return NO;
+	SEL sel = NSSelectorFromString(sel_name);
+	if (![insp respondsToSelector:sel])
+		return NO;
+	@try {
+		((void (*)(id, SEL)) objc_msgSend)(insp, sel);
+		return YES;
+	} @catch (NSException *ex) {
+		(void) ex;
+		return NO;
+	}
+}
+
+static NSView *
+egfx_macos_inspector_view (id insp)
+{
+	if (!insp)
+		return nil;
+	SEL sel = NSSelectorFromString(@"inspectorWebView");
+	if (![insp respondsToSelector:sel])
+		return nil;
+	@try {
+		id v = ((id (*)(id, SEL)) objc_msgSend)(insp, sel);
+		return [v isKindOfClass:[NSView class]] ? (NSView *) v : nil;
+	} @catch (NSException *ex) {
+		(void) ex;
+		return nil;
+	}
+}
+
+static NSView *
+egfx_macos_inspector_attached_view (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview || !wv->parent_view)
+		return nil;
+	id insp = egfx_macos_inspector(wv->webview);
+	NSView *iv = egfx_macos_inspector_view(insp);
+	if (iv && iv.superview == wv->parent_view)
+		return iv;
+	return nil;
+}
+
+static BOOL
+egfx_macos_view_has_focus (NSView *view)
+{
+	if (!view || !view.window)
+		return NO;
+	NSResponder *fr = view.window.firstResponder;
+	if (!fr)
+		return NO;
+	return fr == view
+		|| ([fr isKindOfClass:[NSView class]]
+		    && [(NSView *) fr isDescendantOf:view]);
+}
+
+static void
+egfx_macos_sync_inspector_appearance (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return;
+	id insp = egfx_macos_inspector(wv->webview);
+	NSView *iv = egfx_macos_inspector_view(insp);
+	if (!iv)
+		return;
+	NSAppearance *app = wv->webview.appearance;
+	if (!app && wv->webview.window)
+		app = wv->webview.window.effectiveAppearance;
+	if (app) {
+		if (!iv.appearance || ![iv.appearance.name isEqualToString:app.name])
+			iv.appearance = app;
+		NSWindow *iwin = iv.window;
+		if (iwin && iwin != wv->webview.window) {
+			if (!iwin.appearance || ![iwin.appearance.name isEqualToString:app.name])
+				iwin.appearance = app;
+		}
+	}
+}
+
+/* Native draggable resize handle straddling the seam between WKWebView and
+   an attached WKInspectorWKWebView (WebKit's built-in #docked-resizer is only
+   3px inside the inspector edge with zero overlap onto the page side). */
+static const CGFloat kEgfxInspectorSplitterThickness = 10.0;
+
+@interface EgfxInspectorSplitterView : NSView
+@property (nonatomic, assign) egfx_wv_t *owner;
+@property (nonatomic, assign) BOOL horizontal; /* YES = left/right dock (vertical bar) */
+@property (nonatomic, assign) BOOL onLeft;     /* YES = inspector on left of page */
+@property (nonatomic, assign) BOOL hovered;
+@property (nonatomic, assign) BOOL dragging;
+@property (nonatomic, assign) BOOL cursorPushed;
+@property (nonatomic, assign) NSPoint dragStartScreen;
+@property (nonatomic, assign) CGFloat dragStartSize;
+@property (nonatomic, assign) CGFloat lastAppliedSize;
+@property (nonatomic, assign) double lastJsSyncSec;
+@property (nonatomic, strong) NSTrackingArea *trackingArea;
+- (void)egfxTeardown;
+@end
+
+static void egfx_macos_sync_splitter (egfx_wv_t *wv);
+static void egfx_macos_apply_inspector_size (egfx_wv_t *wv, CGFloat target_size,
+                                             BOOL horizontal, BOOL on_left,
+                                             BOOL notify_webkit);
+
+@implementation EgfxInspectorSplitterView
+
+- (BOOL)isOpaque { return NO; }
+- (BOOL)acceptsFirstResponder { return NO; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)ev { (void) ev; return YES; }
+
+- (NSCursor *)egfxResizeCursor
+{
+	return self.horizontal ? [NSCursor resizeLeftRightCursor] : [NSCursor resizeUpDownCursor];
+}
+
+- (void)egfxTeardown
+{
+	if (self.cursorPushed) {
+		[NSCursor pop];
+		self.cursorPushed = NO;
+	}
+	self.dragging = NO;
+	self.hovered = NO;
+	self.owner = NULL;
+	if (self.trackingArea) {
+		[self removeTrackingArea:self.trackingArea];
+		self.trackingArea = nil;
+	}
+	[self removeFromSuperview];
+}
+
+- (void)updateTrackingAreas
+{
+	[super updateTrackingAreas];
+	if (self.trackingArea) {
+		[self removeTrackingArea:self.trackingArea];
+		self.trackingArea = nil;
+	}
+	NSTrackingAreaOptions opts =
+		NSTrackingMouseEnteredAndExited
+		| NSTrackingCursorUpdate
+		| NSTrackingActiveInActiveApp
+		| NSTrackingInVisibleRect;
+	self.trackingArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+	                                                 options:opts
+	                                                   owner:self
+	                                                userInfo:nil];
+	[self addTrackingArea:self.trackingArea];
+}
+
+- (void)resetCursorRects
+{
+	[super resetCursorRects];
+	[self addCursorRect:self.bounds cursor:[self egfxResizeCursor]];
+}
+
+- (void)cursorUpdate:(NSEvent *)ev
+{
+	(void) ev;
+	[[self egfxResizeCursor] set];
+}
+
+- (void)mouseEntered:(NSEvent *)ev
+{
+	(void) ev;
+	self.hovered = YES;
+	[[self egfxResizeCursor] set];
+	[self setNeedsDisplay:YES];
+}
+
+- (void)mouseExited:(NSEvent *)ev
+{
+	(void) ev;
+	self.hovered = NO;
+	if (!self.dragging)
+		[[NSCursor arrowCursor] set];
+	[self setNeedsDisplay:YES];
+}
+
+- (void)drawRect:(NSRect)dirtyRect
+{
+	(void) dirtyRect;
+	NSRect b = self.bounds;
+	NSColor *stroke = nil;
+	CGFloat thick = 1.0;
+	if (self.dragging) {
+		stroke = [[NSColor controlAccentColor] colorWithAlphaComponent:0.85];
+		thick = 3.0;
+	} else if (self.hovered) {
+		stroke = [[NSColor controlAccentColor] colorWithAlphaComponent:0.50];
+		thick = 3.0;
+	} else {
+		stroke = [[NSColor separatorColor] colorWithAlphaComponent:0.35];
+		thick = 1.0;
+	}
+	[stroke setFill];
+	if (self.horizontal) {
+		CGFloat x = floor((b.size.width - thick) * 0.5);
+		NSRectFillUsingOperation(NSMakeRect(x, 0.0, thick, b.size.height),
+		                         NSCompositingOperationSourceOver);
+	} else {
+		CGFloat y = floor((b.size.height - thick) * 0.5);
+		NSRectFillUsingOperation(NSMakeRect(0.0, y, b.size.width, thick),
+		                         NSCompositingOperationSourceOver);
+	}
+}
+
+- (void)mouseDown:(NSEvent *)ev
+{
+	(void) ev;
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed || !wv->webview || !wv->parent_view)
+		return;
+	NSView *iv = egfx_macos_inspector_attached_view(wv);
+	if (!iv)
+		return;
+	self.dragging = YES;
+	self.dragStartScreen = [NSEvent mouseLocation];
+	self.dragStartSize = self.horizontal ? iv.frame.size.width : iv.frame.size.height;
+	self.lastAppliedSize = self.dragStartSize;
+	self.lastJsSyncSec = 0.0;
+	[[self egfxResizeCursor] push];
+	self.cursorPushed = YES;
+	[self setNeedsDisplay:YES];
+}
+
+- (void)mouseDragged:(NSEvent *)ev
+{
+	(void) ev;
+	egfx_wv_t *wv = self.owner;
+	if (!self.dragging || !wv || wv->destroyed || !wv->webview || !wv->parent_view)
+		return;
+	NSPoint cur = [NSEvent mouseLocation];
+	CGFloat next_size;
+	if (self.horizontal) {
+		CGFloat dx = cur.x - self.dragStartScreen.x;
+		next_size = self.onLeft ? (self.dragStartSize + dx) : (self.dragStartSize - dx);
+	} else {
+		CGFloat dy = cur.y - self.dragStartScreen.y;
+		next_size = self.dragStartSize + dy;
+	}
+	double now = egfx_wv_now_sec();
+	BOOL sync_js = (now - self.lastJsSyncSec >= 0.06);
+	if (sync_js)
+		self.lastJsSyncSec = now;
+	egfx_macos_apply_inspector_size(wv, next_size, self.horizontal, self.onLeft, sync_js);
+}
+
+- (void)mouseUp:(NSEvent *)ev
+{
+	(void) ev;
+	if (!self.dragging)
+		return;
+	self.dragging = NO;
+	if (self.cursorPushed) {
+		[NSCursor pop];
+		self.cursorPushed = NO;
+	}
+	egfx_wv_t *wv = self.owner;
+	if (wv && !wv->destroyed && wv->webview && wv->parent_view) {
+		egfx_macos_apply_inspector_size(wv, self.lastAppliedSize,
+		                                self.horizontal, self.onLeft, YES);
+		__weak EgfxInspectorSplitterView *weakSelf = self;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) (80 * NSEC_PER_MSEC)),
+		               dispatch_get_main_queue(), ^{
+			EgfxInspectorSplitterView *strongSelf = weakSelf;
+			egfx_wv_t *live = strongSelf ? strongSelf.owner : NULL;
+			if (live && !live->destroyed)
+				egfx_macos_sync_splitter(live);
+		});
+	}
+	[self setNeedsDisplay:YES];
+}
+
+@end
+
+static void
+egfx_macos_inspector_orientation (NSRect b, NSRect wf, NSRect rf,
+                                  BOOL *out_horizontal, BOOL *out_on_left)
+{
+	BOOL horiz = (rf.size.width < b.size.width - 2.0
+	              && rf.size.height >= b.size.height * 0.5)
+		|| (wf.size.width < b.size.width - 2.0
+		    && wf.origin.y < 1.0 && rf.origin.y < 1.0);
+	BOOL left = horiz && (wf.origin.x > rf.origin.x + 1.0);
+	if (out_horizontal) *out_horizontal = horiz;
+	if (out_on_left) *out_on_left = left;
+}
+
+static void
+egfx_macos_apply_inspector_size (egfx_wv_t *wv, CGFloat target_size,
+                                 BOOL horizontal, BOOL on_left,
+                                 BOOL notify_webkit)
+{
+	if (!wv || wv->destroyed || !wv->webview || !wv->parent_view)
+		return;
+	NSView *parent = wv->parent_view;
+	NSView *iv = egfx_macos_inspector_attached_view(wv);
+	if (!iv)
+		return;
+	NSRect b = parent.bounds;
+	if (b.size.width < 1.0 || b.size.height < 1.0)
+		return;
+	CGFloat t = kEgfxInspectorSplitterThickness;
+	wv->inspector_syncing = true;
+	[CATransaction begin];
+	[CATransaction setDisableActions:YES];
+	CGFloat clamped = target_size;
+	if (horizontal) {
+		/* Match WebKit's attached minimum (500pt) while staying usable in narrow splits. */
+		CGFloat min_insp = fmin(500.0, floor(b.size.width * 0.65));
+		CGFloat min_page = fmin(200.0, floor(b.size.width * 0.25));
+		CGFloat max_insp = fmax(min_insp, b.size.width - min_page);
+		if (clamped < min_insp) clamped = min_insp;
+		if (clamped > max_insp) clamped = max_insp;
+		clamped = floor(clamped);
+		CGFloat ww = b.size.width - clamped;
+		iv.frame = on_left
+			? NSMakeRect(0.0, 0.0, clamped, b.size.height)
+			: NSMakeRect(ww, 0.0, clamped, b.size.height);
+		wv->webview.frame = on_left
+			? NSMakeRect(clamped, 0.0, ww, b.size.height)
+			: NSMakeRect(0.0, 0.0, ww, b.size.height);
+		if (wv->inspector_splitter) {
+			CGFloat seam_x = on_left ? clamped : ww;
+			wv->inspector_splitter.frame =
+				NSMakeRect(round(seam_x - t * 0.5), 0.0, t, b.size.height);
+		}
+	} else {
+		CGFloat min_insp = fmin(250.0, floor(b.size.height * 0.65));
+		CGFloat min_page = fmin(140.0, floor(b.size.height * 0.25));
+		CGFloat max_insp = fmax(min_insp, b.size.height - min_page);
+		if (clamped < min_insp) clamped = min_insp;
+		if (clamped > max_insp) clamped = max_insp;
+		clamped = floor(clamped);
+		CGFloat wh = b.size.height - clamped;
+		iv.frame = NSMakeRect(0.0, 0.0, b.size.width, clamped);
+		wv->webview.frame = NSMakeRect(0.0, clamped, b.size.width, wh);
+		if (wv->inspector_splitter) {
+			wv->inspector_splitter.frame =
+				NSMakeRect(0.0, round(clamped - t * 0.5), b.size.width, t);
+		}
+	}
+	[CATransaction commit];
+	wv->inspector_syncing = false;
+	if (wv->inspector_splitter)
+		wv->inspector_splitter.lastAppliedSize = clamped;
+	if (notify_webkit && [iv isKindOfClass:[WKWebView class]]) {
+		NSString *js = [NSString stringWithFormat:
+			@"if(window.InspectorFrontendHost)InspectorFrontendHost.%@(%.0f);",
+			horizontal ? @"setAttachedWindowWidth" : @"setAttachedWindowHeight",
+			clamped];
+		[(WKWebView *) iv evaluateJavaScript:js completionHandler:nil];
+	}
+}
+
+static void
+egfx_macos_sync_splitter (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview || !wv->parent_view)
+		return;
+	if (wv->inspector_splitter && wv->inspector_splitter.dragging)
+		return;
+	NSView *parent = wv->parent_view;
+	NSView *iv = egfx_macos_inspector_attached_view(wv);
+	if (!iv) {
+		if (wv->inspector_splitter) {
+			[wv->inspector_splitter egfxTeardown];
+			wv->inspector_splitter = nil;
+		}
+		return;
+	}
+	NSRect b = parent.bounds;
+	if (b.size.width < 1.0 || b.size.height < 1.0)
+		return;
+	BOOL horiz = NO, on_left = NO;
+	egfx_macos_inspector_orientation(b, wv->webview.frame, iv.frame, &horiz, &on_left);
+	EgfxInspectorSplitterView *sp = wv->inspector_splitter;
+	if (!sp) {
+		sp = [[EgfxInspectorSplitterView alloc] initWithFrame:NSZeroRect];
+		sp.owner = wv;
+		wv->inspector_splitter = sp;
+	}
+	BOOL orient_changed = (sp.horizontal != horiz || sp.onLeft != on_left);
+	sp.horizontal = horiz;
+	sp.onLeft = on_left;
+	CGFloat t = kEgfxInspectorSplitterThickness;
+	NSRect next_sp;
+	if (horiz) {
+		CGFloat seam_x = on_left ? NSMaxX(iv.frame) : iv.frame.origin.x;
+		next_sp = NSMakeRect(round(seam_x - t * 0.5), 0.0, t, b.size.height);
+	} else {
+		CGFloat seam_y = NSMaxY(iv.frame);
+		next_sp = NSMakeRect(0.0, round(seam_y - t * 0.5), b.size.width, t);
+	}
+	[CATransaction begin];
+	[CATransaction setDisableActions:YES];
+	if (sp.superview != parent) {
+		[sp removeFromSuperview];
+		[parent addSubview:sp positioned:NSWindowAbove relativeTo:nil];
+	} else if (parent.subviews.lastObject != sp) {
+		[parent addSubview:sp positioned:NSWindowAbove relativeTo:nil];
+	}
+	if (!NSEqualRects(sp.frame, next_sp))
+		sp.frame = next_sp;
+	[CATransaction commit];
+	if (orient_changed) {
+		if (sp.window)
+			[sp.window invalidateCursorRectsForView:sp];
+		[sp setNeedsDisplay:YES];
+	}
+}
+
+static void
+egfx_macos_sync_layout (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->webview || !wv->parent_view)
+		return;
+	if (wv->inspector_splitter && wv->inspector_splitter.dragging)
+		return;
+	NSView *parent = wv->parent_view;
+	NSRect b = parent.bounds;
+	if (b.size.width < 1.0 || b.size.height < 1.0)
+		return;
+	NSView *iv = egfx_macos_inspector_attached_view(wv);
+	wv->inspector_syncing = true;
+	[CATransaction begin];
+	[CATransaction setDisableActions:YES];
+	if (!iv) {
+		if (!NSEqualRects(wv->webview.frame, b))
+			wv->webview.frame = b;
+	} else {
+		NSRect wf = wv->webview.frame;
+		NSRect rf = iv.frame;
+		BOOL horizontal = NO, on_left = NO;
+		egfx_macos_inspector_orientation(b, wf, rf, &horizontal, &on_left);
+		if (horizontal) {
+			CGFloat min_page = fmin(120.0, b.size.width * 0.35);
+			CGFloat min_insp = fmin(240.0, b.size.width * 0.5);
+			CGFloat iw = rf.size.width;
+			if (iw < min_insp) iw = min_insp;
+			if (iw > b.size.width - min_page) iw = fmax(0.0, b.size.width - min_page);
+			iw = floor(iw);
+			CGFloat ww = b.size.width - iw;
+			NSRect next_iv = on_left
+				? NSMakeRect(0.0, 0.0, iw, b.size.height)
+				: NSMakeRect(ww, 0.0, iw, b.size.height);
+			NSRect next_wv = on_left
+				? NSMakeRect(iw, 0.0, ww, b.size.height)
+				: NSMakeRect(0.0, 0.0, ww, b.size.height);
+			if (!NSEqualRects(iv.frame, next_iv))
+				iv.frame = next_iv;
+			if (!NSEqualRects(wv->webview.frame, next_wv))
+				wv->webview.frame = next_wv;
+		} else {
+			CGFloat min_page = fmin(120.0, b.size.height * 0.35);
+			CGFloat min_insp = fmin(160.0, b.size.height * 0.5);
+			CGFloat ih = rf.size.height;
+			if (ih < min_insp) ih = min_insp;
+			if (ih > b.size.height - min_page) ih = fmax(0.0, b.size.height - min_page);
+			ih = floor(ih);
+			CGFloat wh = b.size.height - ih;
+			NSRect next_iv = NSMakeRect(0.0, 0.0, b.size.width, ih);
+			NSRect next_wv = NSMakeRect(0.0, ih, b.size.width, wh);
+			if (!NSEqualRects(iv.frame, next_iv))
+				iv.frame = next_iv;
+			if (!NSEqualRects(wv->webview.frame, next_wv))
+				wv->webview.frame = next_wv;
+		}
+	}
+	[CATransaction commit];
+	wv->inspector_syncing = false;
+	egfx_macos_sync_splitter(wv);
+}
+
+static void egfx_macos_inspector_unregister (egfx_wv_t *wv);
+
+static void
+egfx_macos_close_inspector (egfx_wv_t *wv)
+{
+	if (!wv || !wv->webview)
+		return;
+	wv->inspector_pending_detach = false;
+	id insp = egfx_macos_inspector(wv->webview);
+	NSView *iv = egfx_macos_inspector_view(insp);
+	BOOL attached = (iv && wv->parent_view && iv.superview == wv->parent_view);
+	if (attached && egfx_macos_view_has_focus(iv))
+		egfx_macos_restore_emacs_focus(wv->parent_view);
+	if (wv->inspector_splitter) {
+		[wv->inspector_splitter egfxTeardown];
+		wv->inspector_splitter = nil;
+	}
+	if (insp)
+		egfx_macos_inspector_void(insp, @"close");
+	egfx_macos_inspector_unregister(wv);
+}
+
+static NSEvent *
+egfx_macos_handle_inspector_keydown (NSEvent *ev)
+{
+	if (!ev || !g_macos_inspector_wvs || g_macos_inspector_wvs.count == 0)
+		return ev;
+	NSWindow *win = ev.window;
+	NSResponder *fr = win ? win.firstResponder : nil;
+	if (!fr)
+		return ev;
+
+	egfx_wv_t *matched = NULL;
+	NSView *matched_iv = nil;
+	for (NSValue *val in [g_macos_inspector_wvs copy]) {
+		egfx_wv_t *cand = (egfx_wv_t *) [val pointerValue];
+		if (!cand || cand->destroyed || !cand->webview)
+			continue;
+		NSView *iv = egfx_macos_inspector_view(egfx_macos_inspector(cand->webview));
+		if (iv && iv.window == win
+		    && (fr == iv
+		        || ([fr isKindOfClass:[NSView class]]
+		            && [(NSView *) fr isDescendantOf:iv]))) {
+			matched = cand;
+			matched_iv = iv;
+			break;
+		}
+	}
+	if (!matched || !matched_iv)
+		return ev;
+
+	BOOL has_marked = NO;
+	if ([fr conformsToProtocol:@protocol(NSTextInputClient)]) {
+		if ([(id<NSTextInputClient>) fr hasMarkedText])
+			has_marked = YES;
+	}
+	NSEventModifierFlags mods = ev.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+	BOOL has_cmd = (mods & NSEventModifierFlagCommand) != 0;
+	BOOL has_ctrl = (mods & NSEventModifierFlagControl) != 0;
+	BOOL has_opt = (mods & NSEventModifierFlagOption) != 0;
+	BOOL has_shift = (mods & NSEventModifierFlagShift) != 0;
+	NSString *ch = [ev.charactersIgnoringModifiers lowercaseString];
+	BOOL attached = (matched->parent_view && matched_iv.superview == matched->parent_view);
+
+	/* Route standard macOS editing chords to WKInspectorWKWebView even though
+	   Emacs owns the top-level macOS menu bar. */
+	if (has_cmd && !has_ctrl && !has_opt) {
+		SEL act = NULL;
+		if ([ch isEqualToString:@"c"] && !has_shift)
+			act = @selector(copy:);
+		else if ([ch isEqualToString:@"v"] && !has_shift)
+			act = @selector(paste:);
+		else if ([ch isEqualToString:@"x"] && !has_shift)
+			act = @selector(cut:);
+		else if ([ch isEqualToString:@"a"] && !has_shift)
+			act = @selector(selectAll:);
+		else if ([ch isEqualToString:@"z"] && !has_shift)
+			act = @selector(undo:);
+		else if ([ch isEqualToString:@"z"] && has_shift)
+			act = @selector(redo:);
+		if (act && [NSApp sendAction:act to:nil from:matched_iv])
+			return nil;
+	}
+
+	/* Unmodified F12 closes Web Inspector from inside the inspector itself. */
+	if (ev.keyCode == 111 && !has_cmd && !has_ctrl && !has_opt && !has_shift
+	    && !has_marked) {
+		egfx_macos_close_inspector(matched);
+		return nil;
+	}
+
+	/* Inside a docked inspector, Ctrl+g returns focus to Emacs (leaving Esc
+	   available for Web Inspector's built-in split console drawer). */
+	if (attached && has_ctrl && !has_cmd && !has_opt && [ch isEqualToString:@"g"]) {
+		if (has_marked && [fr isKindOfClass:[NSView class]]
+		    && [(NSView *) fr inputContext])
+			[[(NSView *) fr inputContext] discardMarkedText];
+		egfx_macos_restore_emacs_focus(matched->parent_view ?: matched->webview);
+		return nil;
+	}
+
+	/* Forward core Emacs chords (C-x, M-x, C-TAB) out of a docked inspector. */
+	if (attached && !has_marked) {
+		BOOL emacs_chord =
+			(!has_cmd && has_ctrl && !has_opt && ([ch isEqualToString:@"x"] || ev.keyCode == 48))
+			|| (!has_cmd && !has_ctrl && has_opt && [ch isEqualToString:@"x"]);
+		if (emacs_chord) {
+			egfx_macos_restore_emacs_focus(matched->parent_view ?: matched->webview);
+			if (win && win.firstResponder
+			    && [win.firstResponder respondsToSelector:@selector(keyDown:)]) {
+				[win.firstResponder keyDown:ev];
+				return nil;
+			}
+		}
+	}
+
+	return ev;
+}
+
+static void
+egfx_macos_inspector_register (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || wv->inspector_active)
+		return;
+	if (!g_macos_inspector_wvs)
+		g_macos_inspector_wvs = [[NSMutableArray alloc] init];
+	[g_macos_inspector_wvs addObject:[NSValue valueWithPointer:wv]];
+	wv->inspector_active = true;
+	if (!g_macos_inspector_key_monitor) {
+		g_macos_inspector_key_monitor = [NSEvent
+			addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+			                             handler:^NSEvent *(NSEvent *ev) {
+				return egfx_macos_handle_inspector_keydown(ev);
+			}];
+	}
+}
+
+static void
+egfx_macos_inspector_unregister (egfx_wv_t *wv)
+{
+	if (!wv || !wv->inspector_active)
+		return;
+	wv->inspector_active = false;
+	if (g_macos_inspector_wvs) {
+		for (NSInteger i = (NSInteger) g_macos_inspector_wvs.count - 1; i >= 0; i--) {
+			if ([g_macos_inspector_wvs[(NSUInteger) i] pointerValue] == wv)
+				[g_macos_inspector_wvs removeObjectAtIndex:(NSUInteger) i];
+		}
+		if (g_macos_inspector_wvs.count == 0 && g_macos_inspector_key_monitor) {
+			[NSEvent removeMonitor:g_macos_inspector_key_monitor];
+			g_macos_inspector_key_monitor = nil;
+		}
+	}
+}
 
 static void
 egfx_wv_emit_nav (egfx_wv_t *wv)
@@ -808,6 +1487,13 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 		BOOL has_cmd = (mods & NSEventModifierFlagCommand) != 0;
 		BOOL has_ctrl = (mods & NSEventModifierFlagControl) != 0;
 		BOOL has_opt = (mods & NSEventModifierFlagOption) != 0;
+		BOOL has_shift = (mods & NSEventModifierFlagShift) != 0;
+		/* Unmodified F12 toggles native Web Inspector even when page has focus. */
+		if (ev.keyCode == 111 && !has_cmd && !has_ctrl && !has_opt && !has_shift
+		    && self.owner) {
+			egfx_wv_open_devtools(self.owner, false);
+			return;
+		}
 		NSString *ch = [ev.charactersIgnoringModifiers lowercaseString];
 		BOOL emacs_chord =
 			(!has_cmd && has_ctrl && !has_opt && ([ch isEqualToString:@"x"] || ev.keyCode == 48))
@@ -882,6 +1568,30 @@ egfx_macos_should_ignore_nav_error (NSError *err)
 	    && (err.code == 102 || err.code == 204))
 		return YES;
 	return NO;
+}
+
+static void
+egfx_macos_schedule_inspector_sync (EgfxWKDelegate *del, BOOL include_late_tick)
+{
+	if (!del)
+		return;
+	const int64_t delays_ms[3] = { 0, 200, 650 };
+	int count = include_late_tick ? 3 : 2;
+	for (int i = 0; i < count; i++) {
+		int64_t ms = delays_ms[i];
+		void (^blk)(void) = ^{
+			egfx_wv_t *live = del.owner;
+			if (!live || live->destroyed)
+				return;
+			egfx_macos_sync_inspector_appearance(live);
+			egfx_macos_sync_layout(live);
+		};
+		if (ms == 0)
+			dispatch_async(dispatch_get_main_queue(), blk);
+		else
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms * NSEC_PER_MSEC),
+			               dispatch_get_main_queue(), blk);
+	}
 }
 
 @implementation EgfxWKDelegate
@@ -1562,6 +2272,71 @@ decisionHandler:(void (^)(WKPermissionDecision decision))decisionHandler API_AVA
 	wv->cbs.on_permission_request(wv->cb_ctx, req_id, [orig UTF8String] ?: "", kind);
 }
 
+/* WKUIDelegatePrivate local Web Inspector lifecycle hooks. */
+- (void)_webView:(WKWebView *)webView didAttachLocalInspector:(id)inspector
+{
+	(void) webView;
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed)
+		return;
+	egfx_macos_inspector_register(wv);
+	egfx_macos_sync_inspector_appearance(wv);
+	BOOL want_detach = wv->inspector_pending_detach;
+	wv->inspector_pending_detach = false;
+	EgfxWKDelegate *del = self;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		egfx_wv_t *live = del.owner;
+		if (!live || live->destroyed)
+			return;
+		if (want_detach)
+			egfx_macos_inspector_void(inspector, @"detach");
+		egfx_macos_sync_inspector_appearance(live);
+		egfx_macos_sync_layout(live);
+	});
+	egfx_macos_schedule_inspector_sync(del, YES);
+}
+
+- (void)egfxWebViewFrameDidChange:(NSNotification *)note
+{
+	(void) note;
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed || !wv->inspector_active || wv->inspector_syncing)
+		return;
+	if (wv->inspector_splitter && wv->inspector_splitter.dragging)
+		return;
+	EgfxWKDelegate *del = self;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		egfx_wv_t *live = del.owner;
+		if (!live || live->destroyed)
+			return;
+		egfx_macos_sync_splitter(live);
+	});
+}
+
+- (void)_webView:(WKWebView *)webView willCloseLocalInspector:(id)inspector
+{
+	(void) webView; (void) inspector;
+	egfx_wv_t *wv = self.owner;
+	if (!wv || wv->destroyed)
+		return;
+	wv->inspector_pending_detach = false;
+	if (wv->inspector_splitter) {
+		[wv->inspector_splitter egfxTeardown];
+		wv->inspector_splitter = nil;
+	}
+	NSView *iv = egfx_macos_inspector_attached_view(wv);
+	if (iv && egfx_macos_view_has_focus(iv))
+		egfx_macos_restore_emacs_focus(wv->parent_view ?: wv->webview);
+	egfx_macos_inspector_unregister(wv);
+	EgfxWKDelegate *del = self;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		egfx_wv_t *live = del.owner;
+		if (!live || live->destroyed)
+			return;
+		egfx_macos_sync_layout(live);
+	});
+}
+
 @end
 
 /* -------------------------------------------------------------------------
@@ -1724,6 +2499,8 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 				[cfg.preferences setValue:@YES forKey:@"allowsPictureInPictureMediaPlayback"];
 			if ([cfg.preferences respondsToSelector:NSSelectorFromString(@"_setFullScreenEnabled:")])
 				[cfg.preferences setValue:@YES forKey:@"fullScreenEnabled"];
+			if ([cfg.preferences respondsToSelector:NSSelectorFromString(@"_setDeveloperExtrasEnabled:")])
+				[cfg.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
 		} @catch (NSException *ignored) {
 			(void) ignored;
 		}
@@ -1791,6 +2568,11 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 			          options:NSKeyValueObservingOptionNew
 			          context:kEgfxWvKVOContext];
 		}
+		view.postsFrameChangedNotifications = YES;
+		[[NSNotificationCenter defaultCenter] addObserver:del
+		                                         selector:@selector(egfxWebViewFrameDidChange:)
+		                                             name:NSViewFrameDidChangeNotification
+		                                           object:view];
 
 		wv->webview = view;
 		wv->delegate = del;
@@ -1840,17 +2622,7 @@ egfx_wv_resize (egfx_wv_t *wv, int phys_w, int phys_h, double scale)
 	if (!wv || wv->destroyed || !wv->webview)
 		return;
 	@autoreleasepool {
-		NSView *parent = wv->parent_view;
-		if (parent) {
-			NSRect b = parent.bounds;
-			if (b.size.width >= 1.0 && b.size.height >= 1.0
-			    && !NSEqualRects(wv->webview.frame, b)) {
-				[CATransaction begin];
-				[CATransaction setDisableActions:YES];
-				wv->webview.frame = b;
-				[CATransaction commit];
-			}
-		}
+		egfx_macos_sync_layout(wv);
 	}
 }
 
@@ -1897,12 +2669,15 @@ egfx_wv_destroy (egfx_wv_t *wv)
 			[wv->doc_pip closeNow];
 			wv->doc_pip = nil;
 		}
+		egfx_macos_close_inspector(wv);
 		EgfxWKWebView *view = wv->webview;
 		if (view) {
-			if ([view egfxIsFocusedInWindow])
-				egfx_macos_restore_emacs_focus(view);
+			if ([view egfxIsFocusedInWindow]
+			    || egfx_macos_view_has_focus(wv->parent_view))
+				egfx_macos_restore_emacs_focus(wv->parent_view ?: view);
 			[view egfxDetachWindowObserver];
 			if (del) {
+				[[NSNotificationCenter defaultCenter] removeObserver:del];
 				for (NSString *k in egfx_wv_kvo_keys()) {
 					@try {
 						[view removeObserver:del
@@ -2203,8 +2978,9 @@ egfx_wv_focus (egfx_wv_t *wv, bool focus_web)
 		wv->allow_web_focus = focus_web;
 		if (focus_web)
 			[win makeFirstResponder:wv->webview];
-		else if ([wv->webview egfxIsFocusedInWindow])
-			egfx_macos_restore_emacs_focus(wv->webview);
+		else if ([wv->webview egfxIsFocusedInWindow]
+		         || egfx_macos_view_has_focus(egfx_macos_inspector_attached_view(wv)))
+			egfx_macos_restore_emacs_focus(wv->parent_view ?: wv->webview);
 		egfx_wv_sync_focus_state(wv);
 		return true;
 	}
@@ -2718,6 +3494,7 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 				(void) ex;
 			}
 		}
+		egfx_macos_sync_inspector_appearance(wv);
 		return true;
 	}
 }
@@ -2838,9 +3615,13 @@ egfx_macos_take_snapshot_rect (egfx_wv_t *wv, int64_t req_id, NSString *nsPath,
 		                          completionHandler:^(NSImage *image, NSError *error) {
 			egfx_wv_t *live = del.owner;
 			if (resized && live && !live->destroyed && live->webview) {
-				NSView *p = live->parent_view;
-				live->webview.frame = (p && p.bounds.size.width >= 1.0 && p.bounds.size.height >= 1.0)
-					? p.bounds : origFrame;
+				if (egfx_macos_inspector_attached_view(live))
+					egfx_macos_sync_layout(live);
+				else {
+					NSView *p = live->parent_view;
+					live->webview.frame = (p && p.bounds.size.width >= 1.0 && p.bounds.size.height >= 1.0)
+						? p.bounds : origFrame;
+				}
 			}
 			if (!live || live->destroyed || !live->cbs.on_export_result)
 				return;
@@ -2934,16 +3715,72 @@ egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_p
 	}
 }
 
-bool
-egfx_wv_open_devtools (egfx_wv_t *wv)
+int
+egfx_wv_open_devtools (egfx_wv_t *wv, bool detach)
 {
 	if (!wv || wv->destroyed || !wv->webview)
-		return false;
+		return EGFX_WV_DEVTOOLS_UNAVAILABLE;
 	@autoreleasepool {
 		if (@available(macOS 13.3, *)) {
 			if ([wv->webview respondsToSelector:@selector(setInspectable:)])
 				wv->webview.inspectable = YES;
 		}
-		return true;
+		@try {
+			WKPreferences *prefs = wv->webview.configuration.preferences;
+			if (prefs && [prefs respondsToSelector:NSSelectorFromString(@"_setDeveloperExtrasEnabled:")])
+				[prefs setValue:@YES forKey:@"developerExtrasEnabled"];
+		} @catch (NSException *ex) {
+			(void) ex;
+		}
+
+		id insp = egfx_macos_inspector(wv->webview);
+		if (!insp || ![insp respondsToSelector:NSSelectorFromString(@"show")])
+			return EGFX_WV_DEVTOOLS_UNAVAILABLE;
+
+		BOOL vis = egfx_macos_inspector_bool(insp, @"isVisible");
+		BOOL conn = egfx_macos_inspector_bool(insp, @"isConnected");
+		NSView *iv = egfx_macos_inspector_view(insp);
+		BOOL attached = (iv && wv->parent_view && iv.superview == wv->parent_view);
+		EgfxWKDelegate *del = wv->delegate;
+
+		if (detach) {
+			if (!vis && !conn) {
+				wv->inspector_pending_detach = true;
+				if (!egfx_macos_inspector_void(insp, @"show")) {
+					wv->inspector_pending_detach = false;
+					return EGFX_WV_DEVTOOLS_UNAVAILABLE;
+				}
+				egfx_macos_inspector_register(wv);
+				return EGFX_WV_DEVTOOLS_DETACHED;
+			}
+			wv->inspector_pending_detach = false;
+			if (attached) {
+				if (egfx_macos_view_has_focus(iv))
+					egfx_macos_restore_emacs_focus(wv->parent_view);
+				egfx_macos_inspector_void(insp, @"detach");
+				egfx_macos_schedule_inspector_sync(del, YES);
+				return EGFX_WV_DEVTOOLS_DETACHED;
+			}
+			egfx_macos_inspector_void(insp, @"attach");
+			egfx_macos_schedule_inspector_sync(del, NO);
+			return EGFX_WV_DEVTOOLS_ATTACHED;
+		}
+
+		if (vis) {
+			egfx_macos_close_inspector(wv);
+			dispatch_async(dispatch_get_main_queue(), ^{
+				egfx_wv_t *live = del.owner;
+				if (!live || live->destroyed)
+					return;
+				egfx_macos_sync_layout(live);
+			});
+			return EGFX_WV_DEVTOOLS_CLOSED;
+		}
+
+		wv->inspector_pending_detach = false;
+		if (!egfx_macos_inspector_void(insp, @"show"))
+			return EGFX_WV_DEVTOOLS_UNAVAILABLE;
+		egfx_macos_inspector_register(wv);
+		return EGFX_WV_DEVTOOLS_OPENED;
 	}
 }

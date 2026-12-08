@@ -2783,11 +2783,12 @@ egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_p
 	return true;
 }
 
-bool
-egfx_wv_open_devtools (egfx_wv_t *wv)
+int
+egfx_wv_open_devtools (egfx_wv_t *wv, bool detach)
 {
+	(void) detach;
 	if (!wv || wv->destroyed || !wv->webview)
-		return false;
+		return EGFX_WV_DEVTOOLS_UNAVAILABLE;
 	if (g_wk.wk_view_get_settings && g_wk.wk_settings_set_dev_extras) {
 		void *st = g_wk.wk_view_get_settings(wv->webview);
 		if (st)
@@ -2797,8 +2798,8 @@ egfx_wv_open_devtools (egfx_wv_t *wv)
 		void *insp = g_wk.wk_view_get_inspector(wv->webview);
 		if (insp) {
 			g_wk.wk_inspector_show(insp);
-			return true;
+			return EGFX_WV_DEVTOOLS_OPENED;
 		}
 	}
-	return false;
+	return EGFX_WV_DEVTOOLS_UNAVAILABLE;
 }

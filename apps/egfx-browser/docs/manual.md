@@ -142,7 +142,7 @@ Every browser window keeps **strictly one top toolbar row** (`header-line-format
 | `A I` / `A B` / `A S` / `A F` / `A M` | `import-site-cookies` / `import-browser-cookies` / `sync-domain-cookies` / `import-cookies-file` / `import-browser-bookmarks` | Reuse desktop logins (current site / browser scope / domain list / file) or import Chromium bookmarks |
 | `A u` / `A p` / `A r` / `A R` | `set-user-agent` / `set-proxy` / `permissions` / `reset-permissions` | Set User-Agent / proxy / view or reset site permissions |
 | `G p` / `G P` / `G s` / `G h` / `G v` | `print` / `export-pdf` / `screenshot` / `save-page` / `view-source` | Print / PDF / PNG screenshot (`C-u` full) / save HTML / view source |
-| `G c` / `G d` / `G i` | `console` / `devtools` / `page-info` | Console REPL / DevTools (`<f12>`) / page security info (`I`) |
+| `G c` / `G d` / `G i` | `console` / `devtools` / `page-info` | Console REPL / native DevTools (`<f12>`, `C-u` detach/dock) / page security info (`I`) |
 | `G u` / `G U` / `G b` | `userscripts` / `userscripts-reload` / `browse-url-install` | List or reload UserScripts / install `browse-url` (`C-u` uninstall) |
 | `?`, `C-c ;` / `h` | `egfx-browser-menu` / `describe-mode` | 1:1 mirror floating cheatsheet / Emacs mode help |
 

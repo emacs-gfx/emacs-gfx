@@ -4215,10 +4215,12 @@ egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_p
 	return SUCCEEDED(hr);
 }
 
-bool
-egfx_wv_open_devtools (egfx_wv_t *wv)
+int
+egfx_wv_open_devtools (egfx_wv_t *wv, bool detach)
 {
+	(void) detach;
 	if (!wv || wv->destroyed || !wv->view)
-		return false;
-	return SUCCEEDED(wv->view->lpVtbl->OpenDevToolsWindow(wv->view));
+		return EGFX_WV_DEVTOOLS_UNAVAILABLE;
+	return SUCCEEDED(wv->view->lpVtbl->OpenDevToolsWindow(wv->view))
+		? EGFX_WV_DEVTOOLS_OPENED : EGFX_WV_DEVTOOLS_UNAVAILABLE;
 }

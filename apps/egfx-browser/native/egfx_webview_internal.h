@@ -150,7 +150,15 @@ bool        egfx_wv_print (egfx_wv_t *wv);
 bool        egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path);
 bool        egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path,
                                 bool full_page);
-bool        egfx_wv_open_devtools (egfx_wv_t *wv);
+typedef enum {
+	EGFX_WV_DEVTOOLS_UNAVAILABLE = 0,
+	EGFX_WV_DEVTOOLS_OPENED      = 1,
+	EGFX_WV_DEVTOOLS_CLOSED      = 2,
+	EGFX_WV_DEVTOOLS_DETACHED    = 3,
+	EGFX_WV_DEVTOOLS_ATTACHED    = 4
+} egfx_wv_devtools_state_t;
+
+int         egfx_wv_open_devtools (egfx_wv_t *wv, bool detach);
 
 #ifdef __cplusplus
 }

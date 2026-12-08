@@ -55,4 +55,4 @@ bool egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme) { (void) wv; (
 bool egfx_wv_print (egfx_wv_t *wv) { (void) wv; return false; }
 bool egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path) { (void) wv; (void) req_id; (void) path; return false; }
 bool egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_page) { (void) wv; (void) req_id; (void) path; (void) full_page; return false; }
-bool egfx_wv_open_devtools (egfx_wv_t *wv) { (void) wv; return false; }
+int  egfx_wv_open_devtools (egfx_wv_t *wv, bool detach) { (void) wv; (void) detach; return EGFX_WV_DEVTOOLS_UNAVAILABLE; }

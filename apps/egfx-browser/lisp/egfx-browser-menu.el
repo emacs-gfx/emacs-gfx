@@ -458,7 +458,7 @@ centering, and revealing it in a single atomic paint."
     ("v" "View HTML source (C-u DOM)" egfx-browser-view-source)]
    ["DevTools, Scripts & Emacs"
     ("c" "Browser Console REPL" egfx-browser-console)
-    ("d" "DevTools (<f12>)" egfx-browser-devtools)
+    ("d" "DevTools (<f12>, C-u detach)" egfx-browser-devtools)
     ("i" "Page security & info (I)" egfx-browser-page-info)
     ("u" "List UserScripts / Styles" egfx-browser-userscripts)
     ("U" "Reload UserScripts / Styles" egfx-browser-userscripts-reload)
@@ -550,7 +550,7 @@ Every key displayed here also works directly without opening `?' first."
      :description egfx-browser--menu-privacy-label)
     ("G" "Export / DevTools / Scripts..." egfx-browser-tools-menu)
     ("I" "Page security & info" egfx-browser-page-info)
-    ("<f12>" "DevTools" egfx-browser-devtools)]]
+    ("<f12>" "DevTools (C-u detach)" egfx-browser-devtools)]]
   (interactive)
   (egfx-browser--menu-setup 'egfx-browser-menu))
 
