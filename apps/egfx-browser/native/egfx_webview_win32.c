@@ -1226,6 +1226,7 @@ struct egfx_wv {
 	bool                       muted;
 	bool                       playing_audio;
 	bool                       destroyed;
+	int                        init_scripts_inflight;
 	double                     pending_zoom;
 	char                      *pending_url;
 	char                      *pending_html;
@@ -2711,6 +2712,11 @@ wv2_doc_pip_open (egfx_wv_t *wv, ICoreWebView2NewWindowRequestedEventArgs *ea)
 	return true;
 }
 
+static void wv2_flush_pending_nav (egfx_wv_t *wv);
+static bool wv2_add_bootstrap_script (egfx_wv_t *wv, const char *utf8_js);
+static bool wv2_set_user_scripts_ex (egfx_wv_t *wv, const char *start_js,
+                                     const char *end_js, bool track_init);
+
 static HRESULT STDMETHODCALLTYPE
 ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 {
@@ -2737,6 +2743,20 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 		}
 	}
 	ctrl->lpVtbl->get_CoreWebView2(ctrl, &wv->view);
+	if (wv->view) {
+		void *v13_out = NULL;
+		if (SUCCEEDED(wv->view->lpVtbl->QueryInterface(
+		                  wv->view, &WV2_IID_ICoreWebView2_13, &v13_out))
+		    && v13_out) {
+			wv->view13 = (ICoreWebView2_13 *) v13_out;
+		}
+		if (wv->pending_color_scheme) {
+			char *cs = wv->pending_color_scheme;
+			wv->pending_color_scheme = NULL;
+			egfx_wv_set_color_scheme(wv, cs);
+			free(cs);
+		}
+	}
 
 	RECT r = { 0, 0, wv->last_w > 0 ? wv->last_w : 640, wv->last_h > 0 ? wv->last_h : 480 };
 	GetClientRect(wv->hwnd, &r);
@@ -2816,10 +2836,6 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 			wv->view10 = (ICoreWebView2_10 *) qi_out;
 			WV2_REG(wv->view10, add_BasicAuthenticationRequested, EV_BASIC_AUTH);
 		}
-		qi_out = NULL;
-		if (SUCCEEDED(wv->view->lpVtbl->QueryInterface(wv->view, &WV2_IID_ICoreWebView2_13, &qi_out)) && qi_out) {
-			wv->view13 = (ICoreWebView2_13 *) qi_out;
-		}
 		WV2_REG(wv->view, add_WebResourceRequested, EV_WEB_RES_REQ);
 		if (wv->pending_rules_json) {
 			wv2_ruleset_parse_json(&wv->ruleset, wv->pending_rules_json);
@@ -2828,7 +2844,9 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 			wv2_sync_resource_filters(wv);
 		}
 
-		/* Inject shared document-start JS bridge (with Document PiP override on WebView2). */
+		/* Register document-start bootstrap + user scripts and defer the first
+		   Navigate() until WebView2 confirms script registration so dark shield
+		   and Dark Reader never race the very first navigation. */
 		size_t full_len = 0;
 		char *full = egfx_wv_build_bootstrap_js(&full_len);
 		if (full) {
@@ -2838,40 +2856,21 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 			if (comb) {
 				memcpy(comb, pre, plen);
 				memcpy(comb + plen, full, full_len + 1);
-				wchar_t *wjs = utf8_to_wide(comb);
+				wv2_add_bootstrap_script(wv, comb);
 				free(comb);
-				if (wjs) {
-					wv->view->lpVtbl->AddScriptToExecuteOnDocumentCreated(wv->view, wjs, NULL);
-					free(wjs);
-				}
 			}
 			free(full);
-		}
-		if (wv->pending_color_scheme) {
-			char *cs = wv->pending_color_scheme;
-			wv->pending_color_scheme = NULL;
-			egfx_wv_set_color_scheme(wv, cs);
-			free(cs);
 		}
 		if (wv->pending_user_start_js || wv->pending_user_end_js) {
 			char *ps = wv->pending_user_start_js;
 			char *pe = wv->pending_user_end_js;
 			wv->pending_user_start_js = NULL;
 			wv->pending_user_end_js = NULL;
-			egfx_wv_set_user_scripts(wv, ps, pe);
+			wv2_set_user_scripts_ex(wv, ps, pe, true);
 			free(ps);
 			free(pe);
 		}
-
-		if (wv->pending_url) {
-			egfx_wv_load_url(wv, wv->pending_url);
-			free(wv->pending_url);
-			wv->pending_url = NULL;
-		} else if (wv->pending_html) {
-			egfx_wv_load_html(wv, wv->pending_html, NULL);
-			free(wv->pending_html);
-			wv->pending_html = NULL;
-		}
+		wv2_flush_pending_nav(wv);
 	}
 #undef WV2_REG
 	return S_OK;
@@ -3285,7 +3284,7 @@ egfx_wv_load_url (egfx_wv_t *wv, const char *url)
 {
 	if (!wv || wv->destroyed || !url || !url[0])
 		return false;
-	if (!wv->view) {
+	if (!wv->view || wv->init_scripts_inflight > 0) {
 		free(wv->pending_url);
 		wv->pending_url = wv2_strdup(url);
 		return true;
@@ -3303,7 +3302,7 @@ egfx_wv_load_html (egfx_wv_t *wv, const char *html, const char *base_url)
 	(void) base_url;
 	if (!wv || wv->destroyed || !html)
 		return false;
-	if (!wv->view) {
+	if (!wv->view || wv->init_scripts_inflight > 0) {
 		free(wv->pending_html);
 		wv->pending_html = wv2_strdup(html);
 		return true;
@@ -3779,31 +3778,58 @@ typedef struct {
 	egfx_wv_t                  *wv;
 	uint64_t                    gen;
 	bool                        is_end;
+	bool                        is_init;
+	bool                        is_bootstrap;
 } wv2_handler_script_t;
+
+static void
+wv2_flush_pending_nav (egfx_wv_t *wv)
+{
+	if (!wv || wv->destroyed || !wv->view || wv->init_scripts_inflight > 0)
+		return;
+	if (wv->pending_url) {
+		char *u = wv->pending_url;
+		wv->pending_url = NULL;
+		egfx_wv_load_url(wv, u);
+		free(u);
+	} else if (wv->pending_html) {
+		char *html = wv->pending_html;
+		wv->pending_html = NULL;
+		egfx_wv_load_html(wv, html, NULL);
+		free(html);
+	}
+}
 
 static HRESULT STDMETHODCALLTYPE
 wv2_script_id_invoke (void *self, HRESULT hr, LPCWSTR id)
 {
 	wv2_handler_script_t *h = (wv2_handler_script_t *) self;
 	egfx_wv_t *wv = h->wv;
-	if (!wv2_is_live(wv) || FAILED(hr) || !id || !id[0])
+	if (!wv2_is_live(wv))
 		return S_OK;
-	if (wv->user_scripts_gen != h->gen) {
-		if (wv->view)
-			wv->view->lpVtbl->RemoveScriptToExecuteOnDocumentCreated(wv->view, id);
-		return S_OK;
-	}
-	size_t n = wcslen(id) + 1;
-	wchar_t *copy = malloc(n * sizeof(wchar_t));
-	if (copy) {
-		memcpy(copy, id, n * sizeof(wchar_t));
-		if (h->is_end) {
-			free(wv->user_script_end_id);
-			wv->user_script_end_id = copy;
+	if (!h->is_bootstrap && SUCCEEDED(hr) && id && id[0]) {
+		if (wv->user_scripts_gen != h->gen) {
+			if (wv->view)
+				wv->view->lpVtbl->RemoveScriptToExecuteOnDocumentCreated(wv->view, id);
 		} else {
-			free(wv->user_script_start_id);
-			wv->user_script_start_id = copy;
+			size_t n = wcslen(id) + 1;
+			wchar_t *copy = malloc(n * sizeof(wchar_t));
+			if (copy) {
+				memcpy(copy, id, n * sizeof(wchar_t));
+				if (h->is_end) {
+					free(wv->user_script_end_id);
+					wv->user_script_end_id = copy;
+				} else {
+					free(wv->user_script_start_id);
+					wv->user_script_start_id = copy;
+				}
+			}
 		}
+	}
+	if (h->is_init && wv->init_scripts_inflight > 0) {
+		wv->init_scripts_inflight--;
+		if (wv->init_scripts_inflight == 0)
+			wv2_flush_pending_nav(wv);
 	}
 	return S_OK;
 }
@@ -3812,8 +3838,35 @@ static const wv2_script_id_vtbl_t g_script_id_vtbl = {
 	gen_qi, gen_addref, gen_release, wv2_script_id_invoke
 };
 
-bool
-egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js, const char *end_js)
+static bool
+wv2_add_bootstrap_script (egfx_wv_t *wv, const char *utf8_js)
+{
+	if (!wv || !wv->view || !utf8_js || !utf8_js[0])
+		return false;
+	wchar_t *wjs = utf8_to_wide(utf8_js);
+	if (!wjs)
+		return false;
+	wv2_handler_script_t *h = calloc(1, sizeof *h);
+	if (!h) {
+		free(wjs);
+		return false;
+	}
+	h->lpVtbl = &g_script_id_vtbl;
+	h->ref = 1;
+	h->wv = wv;
+	h->is_init = true;
+	h->is_bootstrap = true;
+	wv->init_scripts_inflight++;
+	HRESULT hr = wv->view->lpVtbl->AddScriptToExecuteOnDocumentCreated(wv->view, wjs, h);
+	if (FAILED(hr) && wv->init_scripts_inflight > 0)
+		wv->init_scripts_inflight--;
+	h->lpVtbl->Release(h);
+	free(wjs);
+	return SUCCEEDED(hr);
+}
+
+static bool
+wv2_set_user_scripts_ex (egfx_wv_t *wv, const char *start_js, const char *end_js, bool track_init)
 {
 	if (!wv || wv->destroyed)
 		return false;
@@ -3845,7 +3898,12 @@ egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js, const char *end_j
 				h->wv = wv;
 				h->gen = gen;
 				h->is_end = false;
-				wv->view->lpVtbl->AddScriptToExecuteOnDocumentCreated(wv->view, ws, h);
+				h->is_init = track_init;
+				if (track_init)
+					wv->init_scripts_inflight++;
+				HRESULT hr = wv->view->lpVtbl->AddScriptToExecuteOnDocumentCreated(wv->view, ws, h);
+				if (track_init && FAILED(hr) && wv->init_scripts_inflight > 0)
+					wv->init_scripts_inflight--;
 				h->lpVtbl->Release(h);
 			}
 			free(ws);
@@ -3869,7 +3927,12 @@ egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js, const char *end_j
 					h->wv = wv;
 					h->gen = gen;
 					h->is_end = true;
-					wv->view->lpVtbl->AddScriptToExecuteOnDocumentCreated(wv->view, we, h);
+					h->is_init = track_init;
+					if (track_init)
+						wv->init_scripts_inflight++;
+					HRESULT hr = wv->view->lpVtbl->AddScriptToExecuteOnDocumentCreated(wv->view, we, h);
+					if (track_init && FAILED(hr) && wv->init_scripts_inflight > 0)
+						wv->init_scripts_inflight--;
 					h->lpVtbl->Release(h);
 				}
 				free(we);
@@ -3877,6 +3940,12 @@ egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js, const char *end_j
 		}
 	}
 	return true;
+}
+
+bool
+egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js, const char *end_js)
+{
+	return wv2_set_user_scripts_ex(wv, start_js, end_js, false);
 }
 
 bool

@@ -201,6 +201,13 @@ test_bootstrap_js (void)
 	CHECK(p1 != NULL && p2 != NULL && p3 != NULL && p4 != NULL && p5 != NULL);
 	CHECK(p1 < p2 && p2 < p3 && p3 < p4 && p4 < p5);
 	CHECK(strstr(js, "Object.defineProperty(window,'__egfxBridge'") != NULL);
+	/* Anti-flash dark-mode state machine invariants (Issue #2) */
+	CHECK(strstr(js, "function probeWithoutShield(") != NULL);
+	CHECK(strstr(js, "function pageIsDarkNow(") != NULL);
+	CHECK(strstr(js, "function countCorsLinks(") != NULL);
+	CHECK(strstr(js, "function waitForDarkReady(") != NULL);
+	CHECK(strstr(js, "data-color-mode") != NULL);
+	CHECK(strstr(js, "background-image:none!important;") != NULL);
 	free(js);
 }
 

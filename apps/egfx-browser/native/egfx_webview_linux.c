@@ -117,6 +117,8 @@ typedef struct {
 	void          (*g_bytes_unref)(void *bytes);
 	void         *(*g_object_ref)(void *obj);
 	void          (*g_object_unref)(void *obj);
+	void          (*g_object_set)(void *obj, const char *first_prop, ...);
+	void          (*g_object_get)(void *obj, const char *first_prop, ...);
 	void          (*g_error_free)(egfx_gerror_t *err);
 	int           (*g_mkdir_with_parents)(const char *path, int mode);
 	char         *(*g_filename_to_uri)(const char *filename, const char *hostname, egfx_gerror_t **err);
@@ -134,6 +136,7 @@ typedef struct {
 	void  (*gtk_box_pack_start)(void *box, void *child, int expand, int fill, unsigned int padding);
 	void  (*gtk_container_add)(void *container, void *widget);
 	void *(*gtk_window_new)(int type);
+	void *(*gtk_settings_get_default)(void);
 	void  (*gtk_window_set_title)(void *window, const char *title);
 	void  (*gtk_window_set_default_size)(void *window, int width, int height);
 	void  (*gtk_window_set_keep_above)(void *window, int setting);
@@ -363,6 +366,8 @@ wk_ensure_loaded (void)
 	OPT(g_bytes_unref, g_wk.lib_glib, NULL, "g_bytes_unref");
 	OPT(g_object_ref, g_wk.lib_gobj, NULL, "g_object_ref");
 	REQ(g_object_unref, g_wk.lib_gobj, NULL, "g_object_unref");
+	OPT(g_object_set, g_wk.lib_gobj, NULL, "g_object_set");
+	OPT(g_object_get, g_wk.lib_gobj, NULL, "g_object_get");
 	REQ(g_error_free, g_wk.lib_glib, NULL, "g_error_free");
 	OPT(g_mkdir_with_parents, g_wk.lib_glib, NULL, "g_mkdir_with_parents");
 	OPT(g_filename_to_uri, g_wk.lib_glib, NULL, "g_filename_to_uri");
@@ -374,6 +379,7 @@ wk_ensure_loaded (void)
 	REQ(gtk_box_pack_start, g_wk.lib_gtk, NULL, "gtk_box_pack_start");
 	OPT(gtk_container_add, g_wk.lib_gtk, NULL, "gtk_container_add");
 	OPT(gtk_window_new, g_wk.lib_gtk, NULL, "gtk_window_new");
+	OPT(gtk_settings_get_default, g_wk.lib_gtk, NULL, "gtk_settings_get_default");
 	OPT(gtk_window_set_title, g_wk.lib_gtk, NULL, "gtk_window_set_title");
 	OPT(gtk_window_set_default_size, g_wk.lib_gtk, NULL, "gtk_window_set_default_size");
 	OPT(gtk_window_set_keep_above, g_wk.lib_gtk, NULL, "gtk_window_set_keep_above");
@@ -2445,6 +2451,9 @@ egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js, const char *end_j
 	return true;
 }
 
+static bool g_lx_gtk_dark_saved = false;
+static int  g_lx_gtk_dark_orig  = 0;
+
 bool
 egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 {
@@ -2458,6 +2467,28 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 		} else if (scheme && strcmp(scheme, "light") == 0) {
 			egfx_gdk_rgba_t light = { 1.0, 1.0, 1.0, 1.0 };
 			g_wk.wk_view_set_bg_color(wv->webview, &light);
+		}
+	}
+	if (g_wk.gtk_settings_get_default && g_wk.g_object_set) {
+		void *settings = g_wk.gtk_settings_get_default();
+		if (settings) {
+			if (!g_lx_gtk_dark_saved && g_wk.g_object_get) {
+				int cur = 0;
+				g_wk.g_object_get(settings, "gtk-application-prefer-dark-theme",
+				                  &cur, (void *) NULL);
+				g_lx_gtk_dark_orig = cur;
+				g_lx_gtk_dark_saved = true;
+			}
+			if (scheme && strcmp(scheme, "dark") == 0) {
+				g_wk.g_object_set(settings, "gtk-application-prefer-dark-theme",
+				                  (int) 1, (void *) NULL);
+			} else if (scheme && strcmp(scheme, "light") == 0) {
+				g_wk.g_object_set(settings, "gtk-application-prefer-dark-theme",
+				                  (int) 0, (void *) NULL);
+			} else if (g_lx_gtk_dark_saved) {
+				g_wk.g_object_set(settings, "gtk-application-prefer-dark-theme",
+				                  g_lx_gtk_dark_orig, (void *) NULL);
+			}
 		}
 	}
 	return true;
