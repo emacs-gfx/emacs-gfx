@@ -1720,11 +1720,13 @@ sig_key_press (void *widget, void *raw_ev, void *data)
 	}
 	if (ev->keyval == EGFX_GDK_KEY_ESCAPE && mods == 0) {
 		wv->allow_web_focus = false;
+		egfx_wv_eval_js(wv, 0, egfx_wv_escape_active_js(true));
 		lx_restore_emacs_focus(wv);
 		return 1;
 	}
 	if ((mods == EGFX_GDK_CONTROL_MASK) && (ev->keyval == 'g' || ev->keyval == 'G')) {
 		wv->allow_web_focus = false;
+		egfx_wv_eval_js(wv, 0, egfx_wv_escape_active_js(false));
 		lx_restore_emacs_focus(wv);
 		return 1;
 	}

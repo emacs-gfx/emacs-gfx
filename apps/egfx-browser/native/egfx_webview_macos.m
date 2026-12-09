@@ -1530,8 +1530,7 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 			}
 			if (self.owner)
 				self.owner->allow_web_focus = false;
-			[self evaluateJavaScript:
-				@"(function(){if(window.__egfxBridge&&window.__egfxBridge.blurActive)window.__egfxBridge.blurActive();})();"
+			[self evaluateJavaScript:[NSString stringWithUTF8String:egfx_wv_escape_active_js(false)]
 			       completionHandler:nil];
 			egfx_macos_restore_emacs_focus(self);
 			return YES;
@@ -1543,8 +1542,7 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 		if (![self egfxHasMarkedText]) {
 			if (self.owner)
 				self.owner->allow_web_focus = false;
-			[self evaluateJavaScript:
-				@"(function(){if(window.__egfxBridge&&window.__egfxBridge.blurActive)window.__egfxBridge.blurActive();})();"
+			[self evaluateJavaScript:[NSString stringWithUTF8String:egfx_wv_escape_active_js(true)]
 			       completionHandler:nil];
 			egfx_macos_restore_emacs_focus(self);
 			return YES;
@@ -1662,8 +1660,7 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 	    && ![self egfxHasMarkedText]) {
 		if (self.owner)
 			self.owner->allow_web_focus = false;
-		[self evaluateJavaScript:
-			@"(function(){if(window.__egfxBridge&&window.__egfxBridge.blurActive)window.__egfxBridge.blurActive();})();"
+		[self evaluateJavaScript:[NSString stringWithUTF8String:egfx_wv_escape_active_js(true)]
 		       completionHandler:nil];
 		egfx_macos_restore_emacs_focus(self);
 		return;

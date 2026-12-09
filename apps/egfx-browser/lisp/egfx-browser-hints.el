@@ -29,6 +29,7 @@
 (declare-function egfx-browser-eval-js "egfx-browser-app" (script &optional callback))
 (declare-function egfx-browser-focus-emacs "egfx-browser-app" ())
 (declare-function egfx-browser--enter-input-focus "egfx-browser-app" ())
+(declare-function egfx-browser--enter-widget-focus "egfx-browser-app" ())
 (declare-function egfx-browser-scroll-down "egfx-browser-app" (&optional pixels))
 (declare-function egfx-browser-scroll-up "egfx-browser-app" (&optional pixels))
 (declare-function egfx-browser--native-scroll "egfx-browser-app" (dx dy &optional page point))
@@ -129,6 +130,8 @@ var sel=(mode==='background'||mode==='yank')
   ?'a[href],area[href],[role=\"link\"]'
   :'a[href],area[href],button,input:not([type=\"hidden\"]),textarea,select,summary,'
    +'[role=\"button\"],[role=\"link\"],[role=\"tab\"],[role=\"menuitem\"],'
+   +'[role=\"menuitemradio\"],[role=\"menuitemcheckbox\"],[role=\"combobox\"],'
+   +'[role=\"slider\"],[role=\"spinbutton\"],[role=\"treeitem\"],[aria-haspopup],'
    +'[role=\"checkbox\"],[role=\"switch\"],[role=\"option\"],'
    +'[contenteditable=\"true\"],[contenteditable=\"\"],[onclick],[tabindex]:not([tabindex=\"-1\"]),label[for]';
 var raw=[],seenEl=new Set();
@@ -153,9 +156,20 @@ function isEdit(el){
   if(t==='INPUT'){
     var ty=(el.type||'text').toLowerCase();
     return ty!=='button'&&ty!=='submit'&&ty!=='reset'&&ty!=='checkbox'
-      &&ty!=='radio'&&ty!=='range'&&ty!=='file'&&ty!=='image'&&ty!=='color';
+      &&ty!=='radio'&&ty!=='range'&&ty!=='file'&&ty!=='image'&&ty!=='color'
+      &&ty!=='date'&&ty!=='time'&&ty!=='datetime-local'&&ty!=='month'&&ty!=='week';
   }
   return false;
+}
+function isWidget(el){
+  var t=el.tagName;
+  if(t==='SELECT')return true;
+  if(t==='INPUT'){
+    var ty=(el.type||'').toLowerCase();
+    return ty==='range'||ty==='date'||ty==='time'||ty==='datetime-local'||ty==='month'||ty==='week';
+  }
+  var r=(el.getAttribute&&el.getAttribute('role')||'').trim().toLowerCase();
+  return r==='slider'||r==='spinbutton'||r==='combobox'||r==='listbox'||r==='menu'||r==='tree'||r==='grid'||r==='application';
 }
 function linkHref(el){
   var p=el;
@@ -192,7 +206,7 @@ for(var i=0;i<raw.length;i++){
   }
   if(dup)continue;
   seenRect.push(r);
-  cand.push({el:el,r:r,href:href,edit:isEdit(el),tag:el.tagName.toLowerCase(),
+  cand.push({el:el,r:r,href:href,edit:isEdit(el),widget:isWidget(el),tag:el.tagName.toLowerCase(),
              text:(el.innerText||el.value||el.getAttribute('aria-label')||el.title||'').trim().slice(0,60)});
   if(cand.length>=300)break;
 }
@@ -266,8 +280,8 @@ for(var i=0;i<cand.length;i++){
     +'letter-spacing:0.4px;white-space:nowrap;';
   bd.textContent=lb;
   layer.appendChild(bd);
-  map[lb]={el:c.el,badge:bd,href:c.href,edit:c.edit,tag:c.tag,text:c.text,bw:bw,bh:bh};
-  out.push({label:lb,href:c.href,edit:c.edit,tag:c.tag,text:c.text});
+  map[lb]={el:c.el,badge:bd,href:c.href,edit:c.edit,widget:c.widget,tag:c.tag,text:c.text,bw:bw,bh:bh};
+  out.push({label:lb,href:c.href,edit:c.edit,widget:c.widget,tag:c.tag,text:c.text});
 }
 var rafId=0;
 function reposition(){
@@ -331,15 +345,21 @@ window.__egfxHints={
     var el=it.el;
     try{el.scrollIntoView({block:'nearest',inline:'nearest'});}catch(e){}
     if(m==='follow'){
-      if(it.edit||it.tag==='select'){
+      if(window.__egfxBridge&&window.__egfxBridge.markUserAct)window.__egfxBridge.markUserAct();
+      if(it.edit){
         window.__egfxFocusTarget=el;
-        return JSON.stringify({ok:true,action:'focus',edit:true,href:it.href,text:it.text});
+        return JSON.stringify({ok:true,action:'focus',edit:true,widget:false,href:it.href,text:it.text});
+      }
+      if(it.widget){
+        window.__egfxFocusTarget=el;
+        return JSON.stringify({ok:true,action:'focus',edit:false,widget:true,href:it.href,text:it.text});
       }
       try{el.focus();}catch(e){}
       try{el.click();}catch(e){
         try{el.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window}));}catch(e2){}
       }
-      return JSON.stringify({ok:true,action:'click',edit:false,href:it.href,text:it.text});
+      setTimeout(function(){if(window.__egfxBridge&&window.__egfxBridge.syncState)window.__egfxBridge.syncState();},45);
+      return JSON.stringify({ok:true,action:'click',edit:false,widget:false,href:it.href,text:it.text});
     }
     return JSON.stringify({ok:true,action:m,edit:false,href:it.href,text:it.text});
   },
@@ -408,20 +428,27 @@ return JSON.stringify(out);
                                (ignore-errors (json-parse-string val :object-type 'plist))))
                   (href (and (listp parsed) (plist-get parsed :href)))
                   (edit (and (listp parsed) (eq (plist-get parsed :edit) t)))
+                  (widget (and (listp parsed) (eq (plist-get parsed :widget) t)))
                   (text (and (listp parsed) (plist-get parsed :text))))
              (pcase mode
                ('follow
-                (if edit
-                    (progn
-                      (egfx-browser--enter-input-focus)
-                      (egfx-browser-eval-js
-                       "(function(){var el=window.__egfxFocusTarget;window.__egfxFocusTarget=null;if(!el)return;window.__egfxLastEditable=el;try{el.focus();}catch(e){}try{if(typeof el.setSelectionRange==='function'&&el.value)el.setSelectionRange(el.value.length,el.value.length);}catch(e){}})();")
-                      (egfx-browser--notify "Focused input [%s]" (upcase label)))
+                (cond
+                 (edit
+                  (egfx-browser--enter-input-focus)
+                  (egfx-browser-eval-js
+                   "(function(){var el=window.__egfxFocusTarget;window.__egfxFocusTarget=null;if(!el)return;window.__egfxLastEditable=el;try{el.focus();}catch(e){}try{if(typeof el.setSelectionRange==='function'&&el.value)el.setSelectionRange(el.value.length,el.value.length);}catch(e){}})();")
+                  (egfx-browser--notify "Focused input [%s]" (upcase label)))
+                 (widget
+                  (egfx-browser--enter-widget-focus)
+                  (egfx-browser-eval-js
+                   "(function(){var el=window.__egfxFocusTarget;window.__egfxFocusTarget=null;if(!el)return;try{el.focus();}catch(e){}if(window.__egfxBridge&&window.__egfxBridge.syncState)window.__egfxBridge.syncState();})();")
+                  (egfx-browser--notify "Focused control [%s]" (upcase label)))
+                 (t
                   (egfx-browser--notify "Activated [%s]%s"
                                         (upcase label)
                                         (if (and (stringp text) (not (string-empty-p text)))
                                             (format ": %s" text)
-                                          ""))))
+                                          "")))))
                ('background
                 (if (and (stringp href) (not (string-empty-p href)))
                     (progn

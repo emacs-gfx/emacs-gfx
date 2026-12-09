@@ -45,6 +45,7 @@ typedef struct {
 			bool editable;
 			bool selection;
 			bool user_initiated;
+			bool widget;
 		} state;
 	} as;
 } egfx_wv_web_msg_t;
@@ -52,7 +53,7 @@ typedef struct {
 /* Parse an incoming web-message string from the page JS bridge:
      - `egfx:find:<found>:<idx>:<total>' or `egfx:find:<idx>:<total>'
      - `egfx:audio:<playing>:<muted>' or `egfx:audio:<playing>'
-     - `egfx:st:<ed><sel>[<user>]' or `egfx:st:<ed>:<sel>[:<user>]'
+     - `egfx:st:<ed><sel>[<user>[<widget>]]' or colon-separated form
      - Any other non-NULL string -> EGFX_WV_MSG_CUSTOM (pass-through)
      - NULL or malformed internal message -> EGFX_WV_MSG_MALFORMED
    OUT may be NULL if only the classification kind is needed. */
@@ -79,6 +80,12 @@ const char *egfx_wv_find_clear_js (void);
 
 /* Static JS snippet toggling HTMLMediaElement mute via `__egfxBridge'. */
 const char *egfx_wv_set_muted_js (bool muted);
+
+/* Static JS snippet dismissing active web focus on Escape / C-g.
+   When DISPATCH_ESC is true, dispatches an Escape keydown/keyup (and closes
+   an uncancelled native `<dialog open>') when a popup/menu/dialog is active
+   before blurring the active element. */
+const char *egfx_wv_escape_active_js (bool dispatch_esc);
 
 /* Deterministic 64-bit FNV-1a hash of NUL-terminated string S (or offset
    basis when S is NULL/empty), used to cache compiled content rule lists. */

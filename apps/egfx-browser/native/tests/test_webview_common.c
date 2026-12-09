@@ -126,40 +126,64 @@ test_parse_state (void)
 {
 	egfx_wv_web_msg_t m;
 
-	/* Compact 2-bit and 3-bit forms emitted by bootstrap JS */
+	/* Compact 2-bit, 3-bit, and 4-bit forms emitted by bootstrap JS */
 	CHECK(egfx_wv_parse_web_message("egfx:st:10", &m) == EGFX_WV_MSG_STATE);
 	CHECK(m.as.state.editable == true);
 	CHECK(m.as.state.selection == false);
 	CHECK(m.as.state.user_initiated == false);
+	CHECK(m.as.state.widget == false);
 
 	CHECK(egfx_wv_parse_web_message("egfx:st:011", &m) == EGFX_WV_MSG_STATE);
 	CHECK(m.as.state.editable == false);
 	CHECK(m.as.state.selection == true);
 	CHECK(m.as.state.user_initiated == true);
+	CHECK(m.as.state.widget == false);
 
 	CHECK(egfx_wv_parse_web_message("egfx:st:111", &m) == EGFX_WV_MSG_STATE);
 	CHECK(m.as.state.editable == true);
 	CHECK(m.as.state.selection == true);
 	CHECK(m.as.state.user_initiated == true);
+	CHECK(m.as.state.widget == false);
+
+	CHECK(egfx_wv_parse_web_message("egfx:st:0011", &m) == EGFX_WV_MSG_STATE);
+	CHECK(m.as.state.editable == false);
+	CHECK(m.as.state.selection == false);
+	CHECK(m.as.state.user_initiated == true);
+	CHECK(m.as.state.widget == true);
+
+	CHECK(egfx_wv_parse_web_message("egfx:st:1010", &m) == EGFX_WV_MSG_STATE);
+	CHECK(m.as.state.editable == true);
+	CHECK(m.as.state.selection == false);
+	CHECK(m.as.state.user_initiated == true);
+	CHECK(m.as.state.widget == false);
 
 	/* Colon-separated forms */
 	CHECK(egfx_wv_parse_web_message("egfx:st:1:0", &m) == EGFX_WV_MSG_STATE);
 	CHECK(m.as.state.editable == true);
 	CHECK(m.as.state.selection == false);
 	CHECK(m.as.state.user_initiated == false);
+	CHECK(m.as.state.widget == false);
 
 	CHECK(egfx_wv_parse_web_message("egfx:st:0:1:1", &m) == EGFX_WV_MSG_STATE);
 	CHECK(m.as.state.editable == false);
 	CHECK(m.as.state.selection == true);
 	CHECK(m.as.state.user_initiated == true);
+	CHECK(m.as.state.widget == false);
+
+	CHECK(egfx_wv_parse_web_message("egfx:st:0:0:1:1", &m) == EGFX_WV_MSG_STATE);
+	CHECK(m.as.state.editable == false);
+	CHECK(m.as.state.selection == false);
+	CHECK(m.as.state.user_initiated == true);
+	CHECK(m.as.state.widget == true);
 
 	/* Malformed state messages */
 	CHECK(egfx_wv_parse_web_message("egfx:st:", &m) == EGFX_WV_MSG_MALFORMED);
 	CHECK(egfx_wv_parse_web_message("egfx:st:1", &m) == EGFX_WV_MSG_MALFORMED);
 	CHECK(egfx_wv_parse_web_message("egfx:st:20", &m) == EGFX_WV_MSG_MALFORMED);
-	CHECK(egfx_wv_parse_web_message("egfx:st:1010", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:st:10101", &m) == EGFX_WV_MSG_MALFORMED);
 	CHECK(egfx_wv_parse_web_message("egfx:st:1:2", &m) == EGFX_WV_MSG_MALFORMED);
 	CHECK(egfx_wv_parse_web_message("egfx:st:1:0:2", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:st:0:0:1:2", &m) == EGFX_WV_MSG_MALFORMED);
 	CHECK(egfx_wv_parse_web_message("egfx:st:10x", &m) == EGFX_WV_MSG_MALFORMED);
 }
 
@@ -222,6 +246,19 @@ test_bootstrap_js (void)
 	CHECK(strstr(js, "function syncSelection(") != NULL);
 	CHECK(strstr(js, "clearSelection:clearSelection") != NULL);
 	CHECK(strstr(js, "syncSelection:syncSelection") != NULL);
+	/* Interactive ARIA widget & modal focus tracking + Escape dismissal (Issue #22) */
+	CHECK(strstr(js, "function isWidgetEl(") != NULL);
+	CHECK(strstr(js, "function watchWidget(") != NULL);
+	CHECK(strstr(js, "function watchRoot(") != NULL);
+	CHECK(strstr(js, "function escapeActive(") != NULL);
+	CHECK(strstr(js, "menuitemradio") != NULL);
+	CHECK(strstr(js, "aria-haspopup") != NULL);
+	CHECK(strstr(js, "escapeActive:escapeActive") != NULL);
+	CHECK(strstr(js, "markUserAct:markUser") != NULL);
+	CHECK(strstr(js, "focusVisible:true") != NULL);
+	/* Escape JS snippet generator */
+	CHECK(strstr(egfx_wv_escape_active_js(true), "escapeActive(true)") != NULL);
+	CHECK(strstr(egfx_wv_escape_active_js(false), "escapeActive(false)") != NULL);
 	/* Lean state machine: no polling loops or CDN regex band-aids */
 	CHECK(strstr(js, "setInterval(") == NULL || strstr(js, "dkWaitPoll") == NULL);
 	CHECK(strstr(js, "dkCssPoll") == NULL);

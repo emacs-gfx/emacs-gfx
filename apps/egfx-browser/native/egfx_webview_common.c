@@ -117,6 +117,7 @@ egfx_wv_parse_web_message (const char *msg, egfx_wv_web_msg_t *out)
 			tmp.as.state.editable = (p[0] == '1');
 			tmp.as.state.selection = (p[1] == '1');
 			tmp.as.state.user_initiated = false;
+			tmp.as.state.widget = false;
 		} else if (is_bit_char(p[0]) && is_bit_char(p[1])
 		           && is_bit_char(p[2]) && p[3] == '\0') {
 			/* Compact 3-bit form: egfx:st:<ed><sel><user> */
@@ -124,6 +125,15 @@ egfx_wv_parse_web_message (const char *msg, egfx_wv_web_msg_t *out)
 			tmp.as.state.editable = (p[0] == '1');
 			tmp.as.state.selection = (p[1] == '1');
 			tmp.as.state.user_initiated = (p[2] == '1');
+			tmp.as.state.widget = false;
+		} else if (is_bit_char(p[0]) && is_bit_char(p[1])
+		           && is_bit_char(p[2]) && is_bit_char(p[3]) && p[4] == '\0') {
+			/* Compact 4-bit form: egfx:st:<ed><sel><user><widget> */
+			tmp.kind = EGFX_WV_MSG_STATE;
+			tmp.as.state.editable = (p[0] == '1');
+			tmp.as.state.selection = (p[1] == '1');
+			tmp.as.state.user_initiated = (p[2] == '1');
+			tmp.as.state.widget = (p[3] == '1');
 		} else if (is_bit_char(p[0]) && p[1] == ':'
 		           && is_bit_char(p[2]) && p[3] == '\0') {
 			/* Colon 2-field form: egfx:st:<ed>:<sel> */
@@ -131,6 +141,7 @@ egfx_wv_parse_web_message (const char *msg, egfx_wv_web_msg_t *out)
 			tmp.as.state.editable = (p[0] == '1');
 			tmp.as.state.selection = (p[2] == '1');
 			tmp.as.state.user_initiated = false;
+			tmp.as.state.widget = false;
 		} else if (is_bit_char(p[0]) && p[1] == ':'
 		           && is_bit_char(p[2]) && p[3] == ':'
 		           && is_bit_char(p[4]) && p[5] == '\0') {
@@ -139,6 +150,17 @@ egfx_wv_parse_web_message (const char *msg, egfx_wv_web_msg_t *out)
 			tmp.as.state.editable = (p[0] == '1');
 			tmp.as.state.selection = (p[2] == '1');
 			tmp.as.state.user_initiated = (p[4] == '1');
+			tmp.as.state.widget = false;
+		} else if (is_bit_char(p[0]) && p[1] == ':'
+		           && is_bit_char(p[2]) && p[3] == ':'
+		           && is_bit_char(p[4]) && p[5] == ':'
+		           && is_bit_char(p[6]) && p[7] == '\0') {
+			/* Colon 4-field form: egfx:st:<ed>:<sel>:<user>:<widget> */
+			tmp.kind = EGFX_WV_MSG_STATE;
+			tmp.as.state.editable = (p[0] == '1');
+			tmp.as.state.selection = (p[2] == '1');
+			tmp.as.state.user_initiated = (p[4] == '1');
+			tmp.as.state.widget = (p[6] == '1');
 		} else {
 			tmp.kind = EGFX_WV_MSG_MALFORMED;
 		}
@@ -277,6 +299,16 @@ egfx_wv_set_muted_js (bool muted)
 	return muted
 		? "window.__egfxBridge&&window.__egfxBridge.setMuted(true);"
 		: "window.__egfxBridge&&window.__egfxBridge.setMuted(false);";
+}
+
+const char *
+egfx_wv_escape_active_js (bool dispatch_esc)
+{
+	return dispatch_esc
+		? "(function(){var b=window.__egfxBridge;if(!b)return;"
+		  "if(b.escapeActive)b.escapeActive(true);else if(b.blurActive)b.blurActive();})();"
+		: "(function(){var b=window.__egfxBridge;if(!b)return;"
+		  "if(b.escapeActive)b.escapeActive(false);else if(b.blurActive)b.blurActive();})();";
 }
 
 uint64_t

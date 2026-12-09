@@ -2247,10 +2247,12 @@ ev_invoke (void *self, void *sender, void *args)
 				               | GetKeyState(VK_RWIN)  | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
 				if (win)
 					break;
-				if ((kind == 0 && vk == VK_ESCAPE && !ctrl && !alt && !shift)
-				    || (kind == 0 && vk == 'G' && ctrl && !alt && !shift)) {
+				bool is_esc = (kind == 0 && vk == VK_ESCAPE && !ctrl && !alt && !shift);
+				bool is_cg  = (kind == 0 && vk == 'G' && ctrl && !alt && !shift);
+				if (is_esc || is_cg) {
 					ea->lpVtbl->put_Handled(ea, TRUE);
 					wv->allow_web_focus = false;
+					egfx_wv_eval_js(wv, 0, egfx_wv_escape_active_js(is_esc));
 					wv2_focus_parent(wv);
 					break;
 				}

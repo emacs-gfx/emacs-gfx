@@ -115,9 +115,10 @@ boolean for `alert'/`confirm'.  When nil, uses Emacs minibuffer prompts."
   :group 'egfx-browser)
 
 (defcustom egfx-browser-auto-focus t
-  "When non-nil, manage OS keyboard focus automatically by page input state.
-Clicking or focusing editable inputs grants WebView focus and native IME;
-clicking non-editable content, blurring inputs, or navigating returns focus
+  "When non-nil, manage OS keyboard focus automatically by page interaction state.
+Clicking or focusing editable inputs or active keyboard widgets (such as ARIA
+dropdown menus, modal dialogs, or sliders) grants WebView focus; dismissing
+them, clicking regular content, blurring inputs, or navigating returns focus
 to Emacs seamlessly without manual mode switching."
   :type 'boolean
   :group 'egfx-browser)
@@ -221,6 +222,9 @@ is unavailable or blocked by browser user-gesture policy."
 
 (defvar-local egfx-browser--input-active nil
   "Non-nil when the web page's active element is an editable text input.")
+
+(defvar-local egfx-browser--widget-active nil
+  "Non-nil when the web page's active element is a non-text keyboard widget.")
 
 (defvar-local egfx-browser--selection-active nil
   "Non-nil when text is currently selected inside the web page.")
@@ -1541,13 +1545,15 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
            (bits (replace-regexp-in-string ":" "" raw-bits))
            (ed (and (>= (length bits) 1) (eq (aref bits 0) ?1)))
            (sel (and (>= (length bits) 2) (eq (aref bits 1) ?1)))
-           (user-act (and (>= (length bits) 3) (eq (aref bits 2) ?1))))
+           (user-act (and (>= (length bits) 3) (eq (aref bits 2) ?1)))
+           (widget (and (>= (length bits) 4) (eq (aref bits 3) ?1)))
+           (allowed (or egfx-browser--web-focused user-act is-click)))
       (when is-click
         (egfx-browser--popup-dismiss-tooltip)
         (egfx-browser--clear-echo))
       (setq egfx-browser--selection-active sel
-            egfx-browser--input-active
-            (and ed (or egfx-browser--web-focused user-act is-click) t))
+            egfx-browser--input-active (and ed allowed t)
+            egfx-browser--widget-active (and (not ed) widget allowed t))
       (when egfx-browser-auto-focus
         (cond
          (egfx-browser--passthrough nil)
@@ -1557,7 +1563,13 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
           (when (and (or user-act is-click)
                      (not egfx-browser--web-focused))
             (egfx-browser--enter-input-focus)))
-         ((and (not ed)
+         (widget
+          ;; Keep WebView OS focus for active ARIA menus, dialogs, and sliders
+          ;; without mislabeling them as text-editable `INPUT' mode.
+          (when (and (or user-act is-click)
+                     (not egfx-browser--web-focused))
+            (egfx-browser--enter-widget-focus)))
+         ((and (not ed) (not widget)
                (or egfx-browser--web-focused is-click))
           (egfx-browser--release-web-focus))))
       (egfx-browser--refresh-chrome)))
@@ -1679,6 +1691,7 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
                        (egfx-browser-eval-js
                         "(function(){var r=document.getElementById('__egfx_reader_root');if(r&&r.parentNode)r.parentNode.removeChild(r);document.documentElement.removeAttribute('data-egfx-reader');document.documentElement.style.overflow='';})();")))
                    (setq egfx-browser--input-active nil
+                         egfx-browser--widget-active nil
                          egfx-browser--selection-active nil
                          egfx-browser--passthrough nil
                          egfx-browser--favicon-url nil)
@@ -1740,6 +1753,7 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
            (setq egfx-browser--web-focused focused)
            (unless focused
              (setq egfx-browser--input-active nil
+                   egfx-browser--widget-active nil
                    egfx-browser--passthrough nil))
            ;; Avoid redundant chrome redraws on transient non-input page clicks.
            (when (or had-badge (not focused))
@@ -2344,12 +2358,14 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
                    (egfx-live-p egfx-browser--canvas)
                    (or egfx-browser--web-focused
                        egfx-browser--input-active
+                       egfx-browser--widget-active
                        egfx-browser--passthrough
                        (and (get-buffer-window buf t)
                             (egfx-browser--call egfx-browser--canvas 'focused-p))))
           (egfx-browser--release-focus-native egfx-browser--canvas)
           (setq egfx-browser--web-focused nil
                 egfx-browser--input-active nil
+                egfx-browser--widget-active nil
                 egfx-browser--passthrough nil)
           (egfx-browser--refresh-chrome))))))
 
@@ -2368,6 +2384,7 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
   (setq egfx-browser--reader-active nil
         egfx-browser--clip-engine-ready nil
         egfx-browser--input-active nil
+        egfx-browser--widget-active nil
         egfx-browser--selection-active nil
         egfx-browser--passthrough nil)
   (when (eq (current-buffer) egfx-browser--pip-buffer)
@@ -2973,13 +2990,27 @@ Never steals focus while an Emacs minibuffer is active."
              (not (active-minibuffer-window))
              (egfx-browser--call egfx-browser--canvas 'focus t))
     (setq egfx-browser--input-active t
+          egfx-browser--widget-active nil
+          egfx-browser--web-focused t)
+    (egfx-browser--refresh-chrome)
+    t))
+
+(defun egfx-browser--enter-widget-focus ()
+  "Grant OS keyboard focus to the native WebView for an active page widget.
+Never steals focus while an Emacs minibuffer is active."
+  (when (and egfx-browser--canvas
+             (not (active-minibuffer-window))
+             (egfx-browser--call egfx-browser--canvas 'focus t))
+    (setq egfx-browser--input-active nil
+          egfx-browser--widget-active t
           egfx-browser--web-focused t)
     (egfx-browser--refresh-chrome)
     t))
 
 (defun egfx-browser--release-web-focus ()
   "Return OS keyboard focus to Emacs without disturbing page text selections."
-  (setq egfx-browser--input-active nil)
+  (setq egfx-browser--input-active nil
+        egfx-browser--widget-active nil)
   (egfx-browser--release-focus-native egfx-browser--canvas)
   (setq egfx-browser--web-focused nil)
   (egfx-browser--refresh-chrome)
@@ -3001,6 +3032,7 @@ Never steals focus while an Emacs minibuffer is active."
   (interactive)
   (egfx-browser--ensure-buffer)
   (setq egfx-browser--input-active nil
+        egfx-browser--widget-active nil
         egfx-browser--passthrough nil)
   (egfx-browser--release-focus-native egfx-browser--canvas)
   (setq egfx-browser--web-focused nil)
@@ -4337,6 +4369,7 @@ BUFFER defaults to the current buffer."
                                          t)))
               :web-focused (and egfx-browser--web-focused t)
               :input-active (and egfx-browser--input-active t)
+              :widget-active (and egfx-browser--widget-active t)
               :passthrough (and egfx-browser--passthrough t)
               :hover-url egfx-browser--hover-url
               :security (egfx-browser--security-state)
