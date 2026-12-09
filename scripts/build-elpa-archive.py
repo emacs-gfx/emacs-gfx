@@ -1088,7 +1088,7 @@ def verify_clean_install(out_dir: Path, emacs: str) -> None:
   (package-refresh-contents)
   (dolist (pkg '(egfx-browser egfx-arcade egfx-bevy))
     (package-install pkg))
-  (dolist (feat '(egfx egfx-audio egfx-wgpu egfx-browser egfx-game egfx-retro egfx-doom egfx-bevy egfx-arcade))
+  (dolist (feat '(egfx egfx-audio egfx-wgpu egfx-browser egfx-game egfx-retro egfx-doom egfx-tyrian egfx-bevy egfx-arcade))
     (require feat))
   (princ (format "VERIFIED_ELPA_OK: %d packages installed & loaded\\n"
                  (length package-activated-list))))

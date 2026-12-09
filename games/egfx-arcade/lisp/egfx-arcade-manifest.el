@@ -28,6 +28,9 @@
 (declare-function egfx-doom-discover-wads "egfx-doom" ())
 (declare-function egfx-doom-install-freedoom "egfx-doom" (&optional force phase))
 (declare-function egfx-doom-play "egfx-doom" (&optional wad pwads))
+(declare-function egfx-tyrian-data-ready-p "egfx-tyrian" (&optional dir))
+(declare-function egfx-tyrian-install-data "egfx-tyrian" (&optional force))
+(declare-function egfx-tyrian-play "egfx-tyrian" (&optional data-dir))
 (declare-function egfx-retro-install-game "egfx-retro" (game-id &optional launch))
 (declare-function egfx-retro-game-installed-path "egfx-retro" (game-id))
 
@@ -126,6 +129,18 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
                (egfx-game-keys-action-label 'doom 'fire)
                (egfx-game-keys-action-label 'doom 'use)
                (egfx-game-keys-action-label 'doom 'run)))
+      ('tyrian
+       (format (egfx-game-t
+                "%s%s%s%s / Mouse Fly   %s Fire   %s Rear Mode   %s / %s Sidekicks"
+                "%s%s%s%s / 鼠标 飞行   %s 开火   %s 切换后炮   %s / %s 僚机")
+               (egfx-game-keys-action-label 'tyrian 'up)
+               (egfx-game-keys-action-label 'tyrian 'down)
+               (egfx-game-keys-action-label 'tyrian 'left)
+               (egfx-game-keys-action-label 'tyrian 'right)
+               (egfx-game-keys-action-label 'tyrian 'fire)
+               (egfx-game-keys-action-label 'tyrian 'change-fire)
+               (egfx-game-keys-action-label 'tyrian 'left-sidekick)
+               (egfx-game-keys-action-label 'tyrian 'right-sidekick)))
       ('retro
        (pcase game-id
          ("retro/apotris-gba"
@@ -311,6 +326,33 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
                                    (unless p2
                                      (setq p2 (egfx-doom-install-freedoom nil 2)))
                                    (egfx-doom-play p2))))
+              out)))
+    ;; OpenTyrian — Optional L2 pure-C vertical shoot-'em-up with OPL2 FM synth
+    (when (or (egfx-arcade--safe-require 'egfx-tyrian)
+              (fboundp 'egfx-tyrian-play))
+      (let ((ready (and (fboundp 'egfx-tyrian-data-ready-p)
+                        (egfx-tyrian-data-ready-p)
+                        t)))
+        (push (list :id "tyrian/opentyrian"
+                    :title "OpenTyrian"
+                    :engine 'tyrian
+                    :offline t
+                    :genre '(:en "Arcade Shoot-'Em-Up" :zh "经典纵版空战")
+                    :accent "#f59e0b" :accent2 "#78350f"
+                    :badge '(:en "Local · Shmup" :zh "本地 · 纵版射击")
+                    :cover (egfx-arcade--cover-path "opentyrian")
+                    :installed ready
+                    :key-profile 'tyrian
+                    :summary '(:en "1995 classic vertical shoot-'em-up across 4 episodes with deep ship/weapon upgrades & authentic OPL2 FM music"
+                               :zh "1995 年经典纵版卷轴空战名作，4 大战役、丰富战机与武器改装商店以及原汁原味 OPL2 FM 合成配乐")
+                    :goal '(:en "Pilot your fighter across 4 episodes, upgrade front/rear cannons and sidekicks between missions, and blast through waves."
+                            :zh "驾驶战机征战 4 大战役，在关卡间隙改装主炮、后炮与左右僚机，迎击潮水般的机械军团与巨型 Boss。")
+                    :install-fn (lambda () (require 'egfx-tyrian) (egfx-tyrian-install-data))
+                    :launch-fn (lambda ()
+                                 (require 'egfx-tyrian)
+                                 (unless (egfx-tyrian-data-ready-p)
+                                   (egfx-tyrian-install-data))
+                                 (egfx-tyrian-play)))
               out)))
     ;; Prism Orbit 3D — Optional L2 zero-copy Bevy 0.15 ECS 3D action game
     (let ((bevy-ready (and (or (featurep 'egfx-bevy)

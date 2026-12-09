@@ -8,6 +8,7 @@
     "../../apps/egfx-browser",
     "../egfx-game",
     "../egfx-retro",
-    "../egfx-doom"
+    "../egfx-doom",
+    "../egfx-tyrian"
   ]
 }

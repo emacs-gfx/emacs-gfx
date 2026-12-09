@@ -103,6 +103,20 @@ NATIVE_PACKAGES = {
             '  (error "egfx-doom--native-register-egfx missing")))'
         ),
     },
+    "egfx-tyrian": {
+        "module": "egfx-tyrian-native",
+        "version": "1",
+        "repo": "emacs-gfx/egfx-games",
+        "description": "Zero-SDL native OpenTyrian vertical shoot-'em-up provider over egfx ABI v3 with AdLib OPL2 FM music & digital SFX.",
+        "platforms": ("darwin-arm64", "darwin-x86_64", "linux-x86_64", "linux-arm64", "windows-x86_64"),
+        "smoke": (
+            '(progn '
+            '(unless (and (fboundp (quote egfx-tyrian--native-available-p)) (egfx-tyrian--native-available-p)) '
+            '  (error "egfx-tyrian--native-available-p failed")) '
+            '(unless (fboundp (quote egfx-tyrian--native-register-egfx)) '
+            '  (error "egfx-tyrian--native-register-egfx missing")))'
+        ),
+    },
     "egfx-wgpu": {
         "module": "egfx-wgpu-native",
         "version": "2",

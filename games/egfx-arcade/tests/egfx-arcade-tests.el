@@ -25,6 +25,7 @@
                                  "game/neon-survivors"
                                  "doom/freedoom1"
                                  "doom/freedoom2"
+                                 "tyrian/opentyrian"
                                  "bevy/prism-orbit"
                                  "retro/celeste-gba"
                                  "retro/apotris-gba"
@@ -62,13 +63,13 @@
                                         (ash (char-after (+ pos 2)) 8)
                                         (char-after (+ pos 3))))))
                           (cons (funcall u32 17) (funcall u32 21))))))))
-            (should (= (length base) 25))
+            (should (= (length base) 26))
             (should (= (length (cl-remove-duplicates ids :test #'equal)) (length ids)))
             (dolist (id expected-ids)
               (let ((g (egfx-arcade-find-game id)))
                 (should g)
                 (should (stringp (plist-get g :title)))
-                (should (memq (plist-get g :engine) '(game doom bevy retro webgame)))
+                (should (memq (plist-get g :engine) '(game doom tyrian bevy retro webgame)))
                 (should (functionp (plist-get g :launch-fn)))
                 (dolist (lang '(en zh-cn))
                   (let ((egfx-game-language lang))

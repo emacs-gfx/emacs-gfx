@@ -90,7 +90,7 @@
       (let ((eng (plist-get g :engine))
             (st (egfx-arcade-game-stats (plist-get g :id))))
         (setq c-all (1+ c-all))
-        (when (or (plist-get g :offline) (memq eng '(game retro doom)))
+        (when (or (plist-get g :offline) (memq eng '(game retro doom tyrian)))
           (setq c-off (1+ c-off)))
         (when (eq eng 'webgame)
           (setq c-web (1+ c-web)))
@@ -123,7 +123,7 @@
               (ok-flt
                (pcase flt
                  ('all t)
-                 ('offline (or (plist-get g :offline) (memq eng '(game retro doom))))
+                 ('offline (or (plist-get g :offline) (memq eng '(game retro doom tyrian))))
                  ('installed (plist-get g :installed))
                  ('favorites (plist-get st :favorite))
                  ('3d (memq eng '(doom bevy wgpu)))
@@ -217,6 +217,24 @@
             (cons (egfx-game-keys-action-label 'doom 'run)
                   (egfx-game-t "Run" "疾跑"))
             (cons "l" (egfx-game-t "Toggle Mouse Lock" "锁定鼠标转向"))
+            (cons "K" (egfx-game-t "Customize Keys" "自定义按键"))))
+     ((and (eq prof 'tyrian) (memq 'tyrian (egfx-game-keys-profiles)))
+      (list (cons (format "%s %s %s %s"
+                          (egfx-game-keys-action-label 'tyrian 'up)
+                          (egfx-game-keys-action-label 'tyrian 'down)
+                          (egfx-game-keys-action-label 'tyrian 'left)
+                          (egfx-game-keys-action-label 'tyrian 'right))
+                  (egfx-game-t "Fly Ship (or move Mouse)" "战机飞行（也可直接移动鼠标）"))
+            (cons (egfx-game-keys-action-label 'tyrian 'fire)
+                  (egfx-game-t "Fire Weapons" "主炮与后炮开火"))
+            (cons (egfx-game-keys-action-label 'tyrian 'change-fire)
+                  (egfx-game-t "Switch Rear Mode / Confirm" "切换后炮模式 / 确认"))
+            (cons (format "%s / %s"
+                          (egfx-game-keys-action-label 'tyrian 'left-sidekick)
+                          (egfx-game-keys-action-label 'tyrian 'right-sidekick))
+                  (egfx-game-t "Left / Right Sidekick" "发射左 / 右僚机"))
+            (cons (egfx-game-keys-action-label 'tyrian 'menu)
+                  (egfx-game-t "In-Game Menu" "游戏内菜单"))
             (cons "K" (egfx-game-t "Customize Keys" "自定义按键"))))
      ((and (eq prof 'retro) (memq 'retro (egfx-game-keys-profiles)))
       (list (cons (format "%s %s %s %s"

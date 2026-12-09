@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "note": "Emacs GFX Monorepo: packages/ holds core infrastructure (egfx, egfx-audio, egfx-wgpu — projected individually); apps/ holds non-game graphical apps (egfx-browser — projected individually); games/ holds the layered game ecosystem (egfx-game, egfx-retro, egfx-doom, egfx-bevy, egfx-arcade — projected together to emacs-gfx/egfx-games).",
+  "note": "Emacs GFX Monorepo: packages/ holds core infrastructure (egfx, egfx-audio, egfx-wgpu — projected individually); apps/ holds non-game graphical apps (egfx-browser — projected individually); games/ holds the layered game ecosystem (egfx-game, egfx-retro, egfx-doom, egfx-tyrian, egfx-bevy, egfx-arcade — projected together to emacs-gfx/egfx-games).",
   "projections": {
     "egfx-games": {
       "prefix": "games",
@@ -59,6 +59,14 @@
     },
     "egfx-doom": {
       "path": "games/egfx-doom",
+      "role": "game-backend",
+      "branch": "main",
+      "projection": "egfx-games",
+      "repo": "emacs-gfx/egfx-games",
+      "url": "https://github.com/emacs-gfx/egfx-games.git"
+    },
+    "egfx-tyrian": {
+      "path": "games/egfx-tyrian",
       "role": "game-backend",
       "branch": "main",
       "projection": "egfx-games",

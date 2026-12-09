@@ -5,7 +5,7 @@ EGFX_DIR ?= $(if $(wildcard ../../packages/egfx/egfx.el),../../packages/egfx,../
 EGFX_GAME_DIR ?= $(if $(wildcard ../egfx-game/egfx-game.el),../egfx-game,../../games/egfx-game)
 LOAD_PATH = -L . -L lisp -L tests -L $(EGFX_DIR) -L $(EGFX_GAME_DIR) \
             -L ../../packages/egfx-audio -L ../../apps/egfx-browser \
-            -L ../egfx-retro -L ../egfx-doom
+            -L ../egfx-retro -L ../egfx-doom -L ../egfx-tyrian
 SOURCES = lisp/egfx-arcade-store.el lisp/egfx-arcade-webgame-server.el \
           lisp/egfx-arcade-webgame.el lisp/egfx-arcade-manifest.el \
           lisp/egfx-arcade-ui.el egfx-arcade.el
