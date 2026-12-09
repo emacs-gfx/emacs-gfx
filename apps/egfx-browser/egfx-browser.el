@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 ETAF contributors
 
 ;; Author: ETAF contributors
-;; Version: 0.6.4
+;; Version: 0.6.5
 ;; Package-Requires: ((emacs "29.1") (egfx "0.1.4"))
 ;; Keywords: hypermedia, web, tools
 ;; URL: https://github.com/emacs-gfx/egfx-browser
@@ -192,7 +192,10 @@
 ;; When non-nil, automatically save open `egfx-browser' tabs on Emacs exit.
 ;;
 ;; Variable: egfx-browser-restore-session-on-startup
-;; Startup session restore behavior (`ask', `auto', or nil) on first `egfx-browser-open'.
+;; Startup session restore behavior (`ask', `auto', or nil) when the first tab opens.
+;;
+;; Variable: egfx-browser-keymap-style
+;; Keyboard binding preset (`default' or `vimium') for `egfx-browser-mode'.
 ;;
 ;; Variable: egfx-browser-auto-suspend-minutes
 ;; Idle minutes after which hidden browser tabs are suspended, or nil.
@@ -288,7 +291,10 @@
 ;; When non-nil, hand focus back to the edited web field on `C-c C-c'.
 ;;
 ;; Variable: egfx-browser-mode-map
-;; Keymap active in `egfx-browser-mode' buffers.
+;; Keymap active in `egfx-browser-mode' buffers (`default' keymap style).
+;;
+;; Variable: egfx-browser-vimium-mode-map
+;; Keymap active in `egfx-browser-mode' buffers when `egfx-browser-keymap-style' is `vimium'.
 ;;
 ;; Variable: egfx-browser-downloads-mode-map
 ;; Keymap active in `egfx-browser-downloads-mode' buffers.
@@ -328,6 +334,10 @@
 ;; Function: egfx-browser-menu ()
 ;; Open the interactive `transient' command menu (`?' or `C-c ;') with live status.
 ;;;###autoload (autoload 'egfx-browser-menu "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-vimium-menu ()
+;; Open the interactive 1:1 Vimium keybinding cheatsheet & command menu.
+;;;###autoload (autoload 'egfx-browser-vimium-menu "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-session-menu ()
 ;; Open the `transient' sub-menu for managing named browser tab sessions.
@@ -399,6 +409,14 @@
 ;; Edit the current page's URL in the minibuffer and navigate to it.
 ;;;###autoload (autoload 'egfx-browser-edit-url "egfx-browser" nil t)
 ;;
+;; Function: egfx-browser-url-up ()
+;; Navigate up one level in the current page's URL hierarchy.
+;;;###autoload (autoload 'egfx-browser-url-up "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-url-root ()
+;; Navigate to the root of the current page's URL hierarchy.
+;;;###autoload (autoload 'egfx-browser-url-root "egfx-browser" nil t)
+;;
 ;; Function: egfx-browser-back ()
 ;; Navigate backward in the current browser buffer's history.
 ;;;###autoload (autoload 'egfx-browser-back "egfx-browser" nil t)
@@ -444,6 +462,14 @@
 ;; Function: egfx-browser-scroll-up (&optional pixels)
 ;; Scroll the current web page up by PIXELS.
 ;;;###autoload (autoload 'egfx-browser-scroll-up "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-scroll-half-page-down ()
+;; Scroll the current web page down by half a viewport page.
+;;;###autoload (autoload 'egfx-browser-scroll-half-page-down "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-scroll-half-page-up ()
+;; Scroll the current web page up by half a viewport page.
+;;;###autoload (autoload 'egfx-browser-scroll-half-page-up "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-scroll-page-down ()
 ;; Scroll the current web page down by one viewport page.
@@ -652,6 +678,10 @@
 ;; Function: egfx-browser-tab-select (index)
 ;; Switch to the open `egfx-browser' tab at 1-based INDEX (9 jumps to last).
 ;;;###autoload (autoload 'egfx-browser-tab-select "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tab-previous-visited ()
+;; Switch to the most recently visited other `egfx-browser' tab.
+;;;###autoload (autoload 'egfx-browser-tab-previous-visited "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-tab-move-left ()
 ;; Move the current `egfx-browser' tab one slot to the left.

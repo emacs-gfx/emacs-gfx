@@ -350,6 +350,53 @@ test_popup_classification (void)
 	                                false, false, true, false));
 }
 
+static void
+test_domain_matching_and_cookie_json (void)
+{
+	char host[256];
+	CHECK(egfx_wv_extract_host("https://WWW.BiliBili.com:8443/video/1", host, sizeof host));
+	CHECK(strcmp(host, "www.bilibili.com") == 0);
+	CHECK(egfx_wv_extract_host(".github.com", host, sizeof host));
+	CHECK(strcmp(host, "github.com") == 0);
+	CHECK(egfx_wv_extract_host("http://127.0.0.1:8080/login", host, sizeof host));
+	CHECK(strcmp(host, "127.0.0.1") == 0);
+	CHECK(egfx_wv_extract_host("http://[::1]:3000/a", host, sizeof host));
+	CHECK(strcmp(host, "::1") == 0);
+	CHECK(!egfx_wv_extract_host("about:blank", host, sizeof host));
+	CHECK(!egfx_wv_extract_host("file:///tmp/a.html", host, sizeof host));
+
+	/* Strict domain boundary matching */
+	CHECK(egfx_wv_domain_matches("bilibili.com", "bilibili.com"));
+	CHECK(egfx_wv_domain_matches(".bilibili.com", "bilibili.com"));
+	CHECK(egfx_wv_domain_matches("passport.bilibili.com", "bilibili.com"));
+	CHECK(egfx_wv_domain_matches("https://www.bilibili.com/x", "bilibili.com"));
+	CHECK(!egfx_wv_domain_matches("evil-bilibili.com", "bilibili.com"));
+	CHECK(!egfx_wv_domain_matches("bilibili.com.evil.org", "bilibili.com"));
+	CHECK(!egfx_wv_domain_matches("other.example", "bilibili.com"));
+	CHECK(egfx_wv_domain_matches("127.0.0.1", "127.0.0.1"));
+
+	/* JSON cookie list builder with escaping */
+	egfx_wv_strbuf_t sb;
+	egfx_wv_sb_init(&sb);
+	bool first = true;
+	CHECK(egfx_wv_sb_append(&sb, "["));
+	CHECK(egfx_wv_sb_append_cookie_json(&sb, &first, "SESS\"DATA", ".bilibili.com", "/",
+	                                    true, true, false, 1800000000.0, 42));
+	CHECK(egfx_wv_sb_append_cookie_json(&sb, &first, "vis", "www.bilibili.com", "/v",
+	                                    false, false, true, 0.0, 5));
+	CHECK(egfx_wv_sb_append(&sb, "]"));
+	CHECK(!sb.oom && sb.buf != NULL);
+	if (sb.buf) {
+		const char *want =
+			"[{\"name\":\"SESS\\\"DATA\",\"domain\":\".bilibili.com\",\"path\":\"/\","
+			"\"secure\":true,\"httpOnly\":true,\"session\":false,\"expires\":1800000000,\"valueLen\":42},"
+			"{\"name\":\"vis\",\"domain\":\"www.bilibili.com\",\"path\":\"/v\","
+			"\"secure\":false,\"httpOnly\":false,\"session\":true,\"expires\":0,\"valueLen\":5}]";
+		CHECK(strcmp(sb.buf, want) == 0);
+	}
+	egfx_wv_sb_free(&sb);
+}
+
 int
 main (void)
 {
@@ -362,6 +409,7 @@ main (void)
 	test_fnv1a_64();
 	test_scheme_policy();
 	test_popup_classification();
+	test_domain_matching_and_cookie_json();
 
 	printf("test_webview_common: %d passed, %d failed\n", g_passed, g_failed);
 	return g_failed == 0 ? 0 : 1;

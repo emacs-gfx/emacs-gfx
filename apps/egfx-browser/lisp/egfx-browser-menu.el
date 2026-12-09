@@ -36,6 +36,7 @@
 
 (defconst egfx-browser--menu-prefixes
   '(egfx-browser-menu
+    egfx-browser-vimium-menu
     egfx-browser-session-menu
     egfx-browser-privacy-menu
     egfx-browser-tools-menu)
@@ -272,6 +273,10 @@ centering, and revealing it in a single atomic paint."
 (defun egfx-browser--menu-prepare ()
   "Ensure browser buffer focus and buffer-local `transient' display action."
   (egfx-browser--prefs-ensure-hydrated)
+  (when (and (fboundp 'egfx-browser--session-toast-live-p)
+             (egfx-browser--session-toast-live-p)
+             (fboundp 'egfx-browser--session-toast-close))
+    (egfx-browser--session-toast-close))
   (when (derived-mode-p 'egfx-browser-mode)
     (setq egfx-browser--menu-source-buffer (current-buffer))
     (when egfx-browser--web-focused
@@ -494,9 +499,95 @@ centering, and revealing it in a single atomic paint."
 ;; Every key below is bound identically in `egfx-browser-mode-map'.
 ;; ---------------------------------------------------------------------------
 
+(transient-define-prefix egfx-browser-vimium-menu ()
+  "Interactive 1:1 Vimium keybinding cheatsheet & command menu for `egfx-browser'.
+Every key displayed here also works directly in `vimium' keymap style."
+  [["Navigate (Vimium)"
+    ("o" "Open / Search (current tab)" egfx-browser-goto)
+    ("O" "Open / Search (new tab)" egfx-browser-open)
+    ("H" "Back (s-[)" egfx-browser-back)
+    ("L" "Forward (s-])" egfx-browser-forward)
+    ("r" "Reload / Wake (C-u hard)" egfx-browser-reload)
+    ("S" "Stop loading" egfx-browser-stop)
+    ("g e" "Edit URL (s-l)" egfx-browser-edit-url)
+    ("g u" "Go up URL hierarchy" egfx-browser-url-up)
+    ("g U" "Go to URL root" egfx-browser-url-root)
+    ("[ [" "Previous page" egfx-browser-prev-page)
+    ("] ]" "Next page" egfx-browser-next-page)
+    ("g s" "View HTML source" egfx-browser-view-source)]
+   ["Tabs (g0/g$ first/last)"
+    ("t" "New tab (s-t)" egfx-browser-open)
+    ("E" "Private (incognito) tab" egfx-browser-open-private)
+    ("K" "Next tab (gt / C-TAB)" egfx-browser-tab-next)
+    ("J" "Prev tab (gT / C-S-TAB)" egfx-browser-tab-previous)
+    ("^" "Previously visited tab" egfx-browser-tab-previous-visited)
+    ("T" "Search open tabs" egfx-browser-switch-tab)
+    ("v" egfx-browser-tabs
+     :description egfx-browser--menu-tabs-label)
+    ("x" "Close tab (s-w)" egfx-browser-close)
+    ("X" "Restore closed tab (s-T)" egfx-browser-undo-close)
+    ("y t" "Duplicate tab" egfx-browser-duplicate)
+    ("M-p" egfx-browser-toggle-pin
+     :description egfx-browser--menu-pin-label)
+    ("< <" "Move tab left" egfx-browser-tab-move-left)
+    ("> >" "Move tab right" egfx-browser-tab-move-right)
+    ("z z" "Suspend tab (free RAM)" egfx-browser-suspend)
+    ("Q" "Close all unpinned" egfx-browser-close-all)]
+   ["Scroll, Hints & Find"
+    ("d" "Scroll half-page down (j/k)" egfx-browser-scroll-half-page-down)
+    ("u" "Scroll half-page up (h/l)" egfx-browser-scroll-half-page-up)
+    ("g g" "Scroll to top" egfx-browser-scroll-top)
+    ("G" "Scroll to bottom" egfx-browser-scroll-bottom)
+    ("f" "Link Hints (follow)" egfx-browser-hint-follow)
+    ("F" "Link Hints (background)" egfx-browser-hint-follow-background)
+    ("g i" "Focus text input (M-i)" egfx-browser-focus-input)
+    ("i" egfx-browser-toggle-passthrough
+     :description egfx-browser--menu-pass-label)
+    ("/" "Find in page (n/N next/prev)" egfx-browser-find)
+    ("+" egfx-browser-zoom-in
+     :description egfx-browser--menu-zoom-label)
+    ("-" "Zoom out" egfx-browser-zoom-out)
+    ("0" "Zoom reset (100%)" egfx-browser-zoom-reset)]]
+  [["Library & Page"
+    ("b" "Bookmarks (Hub / B)" egfx-browser-bookmarks)
+    ("g b" egfx-browser-bookmark-toggle
+     :description egfx-browser--menu-bookmark-label)
+    ("g h" "History" egfx-browser-history)
+    ("g D" "Downloads" egfx-browser-downloads)
+    ("g d" egfx-browser-color-scheme-toggle
+     :description egfx-browser--menu-dark-label)
+    ("g a" egfx-browser-font-toggle
+     :description egfx-browser--menu-font-label)
+    ("R" egfx-browser-reader-mode
+     :description egfx-browser--menu-reader-label)
+    ("W" "Picture-in-Picture (C-u frame)" egfx-browser-toggle-pip)
+    ("m" egfx-browser-toggle-mute
+     :description egfx-browser--menu-mute-label)]
+   ["Emacs & Copy (y ...)"
+    ("e" "Edit text field in Emacs" egfx-browser-edit-field)
+    ("y y" "Copy current URL" egfx-browser-copy-url)
+    ("y f" "Hint copy link URL" egfx-browser-hint-yank)
+    ("y s" "Copy page selection (M-w)" egfx-browser-copy-selection)
+    ("y o" "Clip -> Org" egfx-browser-clip-org)
+    ("y m" "Clip -> Markdown" egfx-browser-clip-markdown)
+    ("y l" "Store Org link" egfx-browser-org-store-link)
+    ("&" "Open external browser" egfx-browser-open-external)]
+   ["Sub-Menus & Tools"
+    ("M" "Tab UI & Sessions..." egfx-browser-session-menu)
+    ("A" egfx-browser-privacy-menu
+     :description egfx-browser--menu-privacy-label)
+    ("g G" "Export / DevTools / Scripts..." egfx-browser-tools-menu)
+    ("," "Settings & site overrides" egfx-browser-settings)
+    ("I" "Page security & info" egfx-browser-page-info)
+    ("<f12>" "DevTools (C-u detach)" egfx-browser-devtools)]]
+  (interactive)
+  (egfx-browser--menu-setup 'egfx-browser-vimium-menu))
+
 (transient-define-prefix egfx-browser-menu ()
   "Interactive 1:1 keybinding cheatsheet & command menu for `egfx-browser'.
-Every key displayed here also works directly without opening `?' first."
+Every key displayed here also works directly without opening `?' first.
+Automatically opens `egfx-browser-vimium-menu' when `egfx-browser-keymap-style'
+is `vimium'."
   [["Navigate"
     ("o" "Open / Search (Omnibar)" egfx-browser-goto)
     ("O" "Edit URL (s-l)" egfx-browser-edit-url)
@@ -567,7 +658,10 @@ Every key displayed here also works directly without opening `?' first."
     ("I" "Page security & info" egfx-browser-page-info)
     ("<f12>" "DevTools (C-u detach)" egfx-browser-devtools)]]
   (interactive)
-  (egfx-browser--menu-setup 'egfx-browser-menu))
+  (egfx-browser--menu-setup
+   (if (eq egfx-browser-keymap-style 'vimium)
+       'egfx-browser-vimium-menu
+     'egfx-browser-menu)))
 
 (provide 'egfx-browser-menu)
 ;;; egfx-browser-menu.el ends here

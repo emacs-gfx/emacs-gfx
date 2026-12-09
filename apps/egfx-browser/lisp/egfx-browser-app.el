@@ -407,7 +407,7 @@ UTF-8 characters, and reserved path characters (`#', `?', `%')."
           (mapcar (lambda (seg)
                     (cond
                      ((string-empty-p seg) "")
-                     ((string-match-p "\\`[A-Za-z]:\\'" seg) seg)
+                     ((string-match-p "\\`[A-Za-z]:\\'" seg) (upcase seg))
                      (t
                       (mapconcat
                        (lambda (b)
@@ -1823,9 +1823,31 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
 ;; ---------------------------------------------------------------------------
 
 (declare-function egfx-browser-menu "egfx-browser-menu" ())
+(declare-function egfx-browser-vimium-menu "egfx-browser-menu" ())
 (declare-function egfx-browser-session-menu "egfx-browser-menu" ())
 (declare-function egfx-browser-privacy-menu "egfx-browser-menu" ())
 (declare-function egfx-browser-tools-menu "egfx-browser-menu" ())
+(declare-function egfx-browser--on-first-tab-opened "egfx-browser-tabs" (buf))
+(declare-function egfx-browser--session-toast-close "egfx-browser-popup" ())
+
+(defcustom egfx-browser-keymap-style 'default
+  "Keyboard binding preset active in `egfx-browser-mode' buffers.
+- `default': Emacs-first bindings (`l'/`r' back/forward, `g' reload, `d' dark
+  mode, `q' close tab, `u' undo close, default).
+- `vimium': Vimium-compatible bindings (`h'/`j'/`k'/`l' scroll, `d'/`u'
+  half-page scroll, `gg'/`G' top/bottom, `H'/`L' back/forward, `J'/`K' and
+  `gT'/`gt' tabs, `x'/`X' close/undo, `r' reload, `o'/`O' Omnibar, `b'
+  bookmarks, `T' switch tab, `f'/`F' hints, `i' passthrough, `gi' focus input,
+  `gu'/`gU' URL up/root, `ge' edit URL, `yt' duplicate, `yy' copy URL, `^'
+  previous tab, `<<'/`>>' reorder tab).  Press `?' anytime for a matching
+  cheatsheet."
+  :type '(choice (const :tag "Emacs-first default bindings" default)
+                 (const :tag "Vimium-compatible bindings" vimium))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (fboundp 'egfx-browser--sync-keymap-style)
+           (egfx-browser--sync-keymap-style)))
+  :group 'egfx-browser)
 
 (defvar egfx-browser-mode-map
   (let ((map (make-sparse-keymap)))
@@ -1964,8 +1986,178 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
     map)
   "Keymap active in `egfx-browser-mode' buffers.")
 
-;; Share all browser shortcuts seamlessly with the `*Browser Tabs*' sidebar.
-(set-keymap-parent egfx-browser-tabs-mode-map egfx-browser-mode-map)
+(defvar egfx-browser-vimium-mode-map
+  (let ((map (make-sparse-keymap)))
+    ;; Interactive Command Cheatsheet (`?' opens the Vimium 1:1 mirror menu)
+    (define-key map (kbd "?") #'egfx-browser-menu)
+    (define-key map (kbd "C-c ;") #'egfx-browser-menu)
+    ;; Insert / Passthrough mode (Vimium `i' + `C-z')
+    (define-key map (kbd "i") #'egfx-browser-toggle-passthrough)
+    (define-key map (kbd "C-z") #'egfx-browser-toggle-passthrough)
+    ;; Scrolling (Vimium `h/j/k/l', `d/u', `gg/G', `zH/zL' + Emacs/arrow keys)
+    (define-key map (kbd "h") #'egfx-browser-scroll-left)
+    (define-key map (kbd "j") #'egfx-browser-scroll-down)
+    (define-key map (kbd "k") #'egfx-browser-scroll-up)
+    (define-key map (kbd "l") #'egfx-browser-scroll-right)
+    (define-key map (kbd "d") #'egfx-browser-scroll-half-page-down)
+    (define-key map (kbd "u") #'egfx-browser-scroll-half-page-up)
+    (define-key map (kbd "g g") #'egfx-browser-scroll-top)
+    (define-key map (kbd "G") #'egfx-browser-scroll-bottom)
+    (define-key map (kbd "z H") #'egfx-browser-scroll-left)
+    (define-key map (kbd "z L") #'egfx-browser-scroll-right)
+    (define-key map (kbd "C-n") #'egfx-browser-scroll-down)
+    (define-key map (kbd "C-p") #'egfx-browser-scroll-up)
+    (define-key map (kbd "<down>") #'egfx-browser-scroll-down)
+    (define-key map (kbd "<up>") #'egfx-browser-scroll-up)
+    (define-key map (kbd "C-b") #'egfx-browser-scroll-left)
+    (define-key map (kbd "<left>") #'egfx-browser-scroll-left)
+    (define-key map (kbd "C-f") #'egfx-browser-scroll-right)
+    (define-key map (kbd "<right>") #'egfx-browser-scroll-right)
+    (define-key map (kbd "SPC") #'egfx-browser-scroll-page-down)
+    (define-key map (kbd "C-v") #'egfx-browser-scroll-page-down)
+    (define-key map (kbd "<next>") #'egfx-browser-scroll-page-down)
+    (define-key map (kbd "DEL") #'egfx-browser-scroll-page-up)
+    (define-key map (kbd "S-SPC") #'egfx-browser-scroll-page-up)
+    (define-key map (kbd "M-v") #'egfx-browser-scroll-page-up)
+    (define-key map (kbd "<prior>") #'egfx-browser-scroll-page-up)
+    (define-key map (kbd "M-<") #'egfx-browser-scroll-top)
+    (define-key map (kbd "M->") #'egfx-browser-scroll-bottom)
+    ;; Navigation & URL Hierarchy (Vimium `o/O', `H/L', `r', `gu/gU', `ge', `gs', `[[/]]')
+    (define-key map (kbd "o") #'egfx-browser-goto)
+    (define-key map (kbd "O") #'egfx-browser-open)
+    (define-key map (kbd "H") #'egfx-browser-back)
+    (define-key map (kbd "L") #'egfx-browser-forward)
+    (define-key map (kbd "M-<left>") #'egfx-browser-back)
+    (define-key map (kbd "M-<right>") #'egfx-browser-forward)
+    (define-key map (kbd "r") #'egfx-browser-reload)
+    (define-key map (kbd "S") #'egfx-browser-stop)
+    (define-key map (kbd "g e") #'egfx-browser-edit-url)
+    (define-key map (kbd "g u") #'egfx-browser-url-up)
+    (define-key map (kbd "g U") #'egfx-browser-url-root)
+    (define-key map (kbd "g s") #'egfx-browser-view-source)
+    (define-key map (kbd "[ [") #'egfx-browser-prev-page)
+    (define-key map (kbd "] ]") #'egfx-browser-next-page)
+    ;; Link Hints, Input Focus & Copy / Clip (`f/F', `gi', `y ...')
+    (define-key map (kbd "f") #'egfx-browser-hint-follow)
+    (define-key map (kbd "F") #'egfx-browser-hint-follow-background)
+    (define-key map (kbd "g i") #'egfx-browser-focus-input)
+    (define-key map (kbd "M-i") #'egfx-browser-focus-input)
+    (define-key map (kbd "y y") #'egfx-browser-copy-url)
+    (define-key map (kbd "y f") #'egfx-browser-hint-yank)
+    (define-key map (kbd "y s") #'egfx-browser-copy-selection)
+    (define-key map (kbd "y l") #'egfx-browser-org-store-link)
+    (define-key map (kbd "y o") #'egfx-browser-clip-org)
+    (define-key map (kbd "y m") #'egfx-browser-clip-markdown)
+    (define-key map (kbd "y t") #'egfx-browser-duplicate)
+    ;; Tabs (Vimium `J/K', `gT/gt', `g0/g$', `^', `t', `x/X', `T', `M-p', `M-m', `<</>>')
+    (define-key map (kbd "t") #'egfx-browser-open)
+    (define-key map (kbd "T") #'egfx-browser-switch-tab)
+    (define-key map (kbd "E") #'egfx-browser-open-private)
+    (define-key map (kbd "J") #'egfx-browser-tab-previous)
+    (define-key map (kbd "K") #'egfx-browser-tab-next)
+    (define-key map (kbd "g T") #'egfx-browser-tab-previous)
+    (define-key map (kbd "g t") #'egfx-browser-tab-next)
+    (define-key map (kbd "g 0") (lambda () (interactive) (egfx-browser-tab-select 1)))
+    (define-key map (kbd "g $") (lambda () (interactive) (egfx-browser-tab-select 9)))
+    (define-key map (kbd "^") #'egfx-browser-tab-previous-visited)
+    (define-key map (kbd "[ t") #'egfx-browser-tab-previous)
+    (define-key map (kbd "] t") #'egfx-browser-tab-next)
+    (define-key map (kbd "< <") #'egfx-browser-tab-move-left)
+    (define-key map (kbd "> >") #'egfx-browser-tab-move-right)
+    (define-key map (kbd "[ T") #'egfx-browser-tab-move-left)
+    (define-key map (kbd "] T") #'egfx-browser-tab-move-right)
+    (define-key map (kbd "M-S-<left>") #'egfx-browser-tab-move-left)
+    (define-key map (kbd "M-S-<right>") #'egfx-browser-tab-move-right)
+    (define-key map (kbd "C-<tab>") #'egfx-browser-tab-next)
+    (define-key map (kbd "C-S-<tab>") #'egfx-browser-tab-previous)
+    (define-key map (kbd "C-<iso-lefttab>") #'egfx-browser-tab-previous)
+    (define-key map (kbd "v") #'egfx-browser-tabs)
+    (define-key map (kbd "x") #'egfx-browser-close)
+    (define-key map (kbd "X") #'egfx-browser-undo-close)
+    (define-key map (kbd "M-p") #'egfx-browser-toggle-pin)
+    (define-key map (kbd "M-m") #'egfx-browser-toggle-mute)
+    (define-key map (kbd "z z") #'egfx-browser-suspend)
+    (define-key map (kbd "Q") #'egfx-browser-close-all)
+    ;; Find (Vimium `/', `n', `N' + Emacs `C-s/C-r/C-g')
+    (define-key map (kbd "/") #'egfx-browser-find)
+    (define-key map (kbd "C-s") #'egfx-browser-find)
+    (define-key map (kbd "C-r") #'egfx-browser-find-backward)
+    (define-key map (kbd "n") #'egfx-browser-find-next)
+    (define-key map (kbd "N") #'egfx-browser-find-previous)
+    (define-key map (kbd "C-g") #'egfx-browser-quit-or-clear-find)
+    ;; Library & Page Enhancements
+    (define-key map (kbd "b") #'egfx-browser-bookmarks)
+    (define-key map (kbd "B") #'egfx-browser-bookmarks)
+    (define-key map (kbd "g b") #'egfx-browser-bookmark-toggle)
+    (define-key map (kbd "g h") #'egfx-browser-history)
+    (define-key map (kbd "g D") #'egfx-browser-downloads)
+    (define-key map (kbd "g d") #'egfx-browser-color-scheme-toggle)
+    (define-key map (kbd "g a") #'egfx-browser-font-toggle)
+    (define-key map (kbd "g R") #'egfx-browser-reader-mode)
+    (define-key map (kbd "R") #'egfx-browser-reader-mode)
+    (define-key map (kbd "W") #'egfx-browser-toggle-pip)
+    (define-key map (kbd "m") #'egfx-browser-toggle-mute)
+    ;; Sub-Menus, Emacs Integration & Zoom
+    (define-key map (kbd "M") #'egfx-browser-session-menu)
+    (define-key map (kbd "A") #'egfx-browser-privacy-menu)
+    (define-key map (kbd "g G") #'egfx-browser-tools-menu)
+    (define-key map (kbd "I") #'egfx-browser-page-info)
+    (define-key map (kbd ",") #'egfx-browser-settings)
+    (define-key map (kbd "+") #'egfx-browser-zoom-in)
+    (define-key map (kbd "=") #'egfx-browser-zoom-in)
+    (define-key map (kbd "-") #'egfx-browser-zoom-out)
+    (define-key map (kbd "0") #'egfx-browser-zoom-reset)
+    (define-key map (kbd "e") #'egfx-browser-edit-field)
+    (define-key map (kbd "C-c C-e") #'egfx-browser-edit-field)
+    (define-key map (kbd "C-c C-o") #'egfx-browser-clip-org)
+    (define-key map (kbd "C-c C-l") #'egfx-browser-org-store-link)
+    (define-key map (kbd "<f12>") #'egfx-browser-devtools)
+    (define-key map [remap kill-ring-save] #'egfx-browser-copy-selection)
+    (define-key map (kbd "&") #'egfx-browser-open-external)
+    ;; Familiar macOS / Super browser chords (buffer-local only)
+    (define-key map (kbd "s-b") #'egfx-browser-sidebar-toggle)
+    (define-key map (kbd "s-l") #'egfx-browser-edit-url)
+    (define-key map (kbd "s-r") #'egfx-browser-reload)
+    (define-key map (kbd "s-R") (lambda () (interactive) (egfx-browser-reload t)))
+    (define-key map (kbd "s-f") #'egfx-browser-find)
+    (define-key map (kbd "s-t") #'egfx-browser-open)
+    (define-key map (kbd "s-T") #'egfx-browser-undo-close)
+    (define-key map (kbd "s-w") #'egfx-browser-close)
+    (define-key map (kbd "s-[") #'egfx-browser-back)
+    (define-key map (kbd "s-]") #'egfx-browser-forward)
+    (define-key map (kbd "s-{") #'egfx-browser-tab-previous)
+    (define-key map (kbd "s-}") #'egfx-browser-tab-next)
+    (dotimes (idx 9)
+      (let ((n (1+ idx)))
+        (define-key map (kbd (format "s-%d" n))
+                    (lambda () (interactive) (egfx-browser-tab-select n)))))
+    (define-key map (kbd "s-=") #'egfx-browser-zoom-in)
+    (define-key map (kbd "s-+") #'egfx-browser-zoom-in)
+    (define-key map (kbd "s--") #'egfx-browser-zoom-out)
+    (define-key map (kbd "s-0") #'egfx-browser-zoom-reset)
+    (define-key map (kbd "s-c") #'egfx-browser-copy-selection)
+    map)
+  "Vimium-compatible keymap active when `egfx-browser-keymap-style' is `vimium'.")
+
+(defun egfx-browser--active-mode-map ()
+  "Return the active `egfx-browser-mode' keymap for `egfx-browser-keymap-style'."
+  (if (eq egfx-browser-keymap-style 'vimium)
+      egfx-browser-vimium-mode-map
+    egfx-browser-mode-map))
+
+(defun egfx-browser--sync-keymap-style ()
+  "Apply `egfx-browser-keymap-style' to all live browser buffers and sidebar."
+  (let ((kmap (egfx-browser--active-mode-map)))
+    (when (boundp 'egfx-browser-tabs-mode-map)
+      (set-keymap-parent egfx-browser-tabs-mode-map kmap))
+    (dolist (buf (egfx-browser--all-buffers))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (when (derived-mode-p 'egfx-browser-mode)
+            (use-local-map kmap)))))))
+
+;; Share active browser shortcuts seamlessly with the `*Browser Tabs*' sidebar.
+(egfx-browser--sync-keymap-style)
 
 ;; ---------------------------------------------------------------------------
 ;; Lifecycle, Lazy Mounting, Suspension & Session Helpers
@@ -2177,6 +2369,8 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
         egfx-browser--pending-load nil
         egfx-browser--suspended nil)
   (unless (egfx-browser--all-buffers)
+    (when (fboundp 'egfx-browser--session-toast-close)
+      (egfx-browser--session-toast-close))
     (remove-hook 'minibuffer-setup-hook #'egfx-browser--on-minibuffer-setup)
     (remove-hook 'window-buffer-change-functions #'egfx-browser--on-window-buffer-change))
   (unless (timerp egfx-browser--kill-refresh-timer)
@@ -2207,6 +2401,7 @@ work by default while clicking editable page inputs automatically hands focus
 and native OS IME to the WebView.  Press `ESC' or click outside an input to
 return seamlessly, or press `C-z' for explicit raw-key passthrough."
   (setq-local buffer-read-only t)
+  (use-local-map (egfx-browser--active-mode-map))
   (setq-local cursor-type nil)
   (setq-local truncate-lines t)
   (setq-local egfx-browser--show-header-line (and egfx-browser-show-header-line t))
@@ -2385,7 +2580,12 @@ When BACKGROUND is non-nil, create a lazy buffer without switching windows.
 When PRIVATE is non-nil, mount an ephemeral incognito WebView.
 PROFILE-NAME selects the isolated profile (defaults to active profile)."
   (egfx-browser--prefs-ensure-hydrated)
-  (let* ((pname (or (and (stringp profile-name)
+  (let* ((first-tab-p (and (not private)
+                           (not egfx-browser--startup-session-checked)
+                           (not noninteractive)
+                           egfx-browser-restore-session-on-startup
+                           (null (egfx-browser--all-buffers))))
+         (pname (or (and (stringp profile-name)
                          (not (string-empty-p (string-trim profile-name)))
                          (string-trim profile-name))
                     (egfx-browser--active-profile-name)))
@@ -2434,6 +2634,8 @@ PROFILE-NAME selects the isolated profile (defaults to active profile)."
             (egfx-browser--render-unavailable-notice initial-url))))
       (egfx-browser--refresh-chrome))
     (egfx-browser--tabs-refresh-buffer)
+    (when first-tab-p
+      (egfx-browser--on-first-tab-opened buf))
     buf))
 
 (cl-defun egfx-browser--open-with-options (url-or-query &key other-window background private profile-name)
@@ -2468,11 +2670,11 @@ sessions into SQLite."
 
 (defun egfx-browser-open (&optional url-or-query other-window)
   "Open URL-OR-QUERY in a new native `egfx-browser' buffer and return it.
-When invoked interactively on the first launch after Emacs starts (with no
-open browser tabs and a saved \"default\" session), honors
-`egfx-browser-restore-session-on-startup' before prompting via the Omnibar.
-Selecting an already-open tab switches to it directly.  When URL-OR-QUERY is
-nil or empty, opens `egfx-browser-home-url'."
+When `egfx-browser-restore-session-on-startup' is `auto' and no browser tabs
+are open yet, restores the saved \"default\" session immediately; in `ask'
+mode, opening the first page through any entry point shows a non-blocking
+top-right popup to restore it.  Selecting an already-open tab switches to it
+directly.  When URL-OR-QUERY is nil or empty, opens `egfx-browser-home-url'."
   (interactive
    (if-let* ((restored (egfx-browser--maybe-restore-startup-session t)))
        (list (cons 'restored restored) current-prefix-arg)
@@ -2603,6 +2805,95 @@ assets, and OTHER-WINDOW displays in another window."
                             (unless egfx-browser--private 'egfx-browser--url-history))))
     (unless (string-empty-p (string-trim next))
       (egfx-browser-goto next))))
+
+(defun egfx-browser--url-origin-prefix (parsed)
+  "Return `scheme://host[:port]' prefix for PARSED URL, or nil if unsupported."
+  (let ((scheme (url-type parsed))
+        (host (url-host parsed))
+        (port (url-portspec parsed)))
+    (cond
+     ((and (stringp scheme) (member (downcase scheme) '("http" "https"))
+           (stringp host) (not (string-empty-p host)))
+      (concat scheme "://" host (if port (format ":%d" port) "")))
+     ((and (stringp scheme) (string= (downcase scheme) "file"))
+      (if (and (stringp host) (not (string-empty-p host)))
+          (concat "file://" host)
+        "file://"))
+     (t nil))))
+
+(defun egfx-browser--url-parent (url)
+  "Return the parent URL one level up from URL, or nil when already at root."
+  (when (and (stringp url) (not (string-empty-p url)))
+    (let* ((parsed (url-generic-parse-url url))
+           (prefix (egfx-browser--url-origin-prefix parsed)))
+      (when prefix
+        (let* ((file-p (string= (downcase (or (url-type parsed) "")) "file"))
+               (pq (url-path-and-query parsed))
+               (raw-path (car pq))
+               (path (if (and (stringp raw-path) (not (string-empty-p raw-path)))
+                         raw-path
+                       "/"))
+               (query (cdr pq))
+               (frag (url-target parsed)))
+          (cond
+           ((and (stringp frag) (not (string-empty-p frag)))
+            (concat prefix path (if (and (stringp query) (not (string-empty-p query)))
+                                    (concat "?" query)
+                                  "")))
+           ((and (stringp query) (not (string-empty-p query)))
+            (concat prefix path))
+           ((or (string= path "/")
+                (and file-p (string-match-p "\\`/[A-Za-z]:/?\\'" path)))
+            nil)
+           (t
+            (let* ((trimmed (replace-regexp-in-string "/+\\'" "" path))
+                   (slash (cl-position ?/ trimmed :from-end t))
+                   (parent (if (and slash (> slash 0))
+                               (substring trimmed 0 slash)
+                             "/")))
+              (when (and file-p (not (string-suffix-p "/" parent)))
+                (setq parent (concat parent "/")))
+              (concat prefix parent)))))))))
+
+(defun egfx-browser--url-root-of (url)
+  "Return the root URL for hierarchical URL, or nil if unsupported."
+  (when (and (stringp url) (not (string-empty-p url)))
+    (let* ((parsed (url-generic-parse-url url))
+           (prefix (egfx-browser--url-origin-prefix parsed)))
+      (when prefix
+        (let* ((file-p (string= (downcase (or (url-type parsed) "")) "file"))
+               (path (or (car (url-path-and-query parsed)) "/")))
+          (if (and file-p (string-match "\\`\\(/[A-Za-z]:\\)\\(?:/\\|\\'\\)" path))
+              (concat prefix (match-string 1 path) "/")
+            (concat prefix "/")))))))
+
+(defun egfx-browser-url-up ()
+  "Navigate up one level in the current page's URL hierarchy."
+  (interactive)
+  (egfx-browser--ensure-buffer)
+  (let ((parent (egfx-browser--url-parent egfx-browser--url)))
+    (if parent
+        (egfx-browser-goto parent)
+      (when (called-interactively-p 'any)
+        (message "Already at URL root"))
+      nil)))
+
+(defun egfx-browser-url-root ()
+  "Navigate to the root of the current page's URL hierarchy."
+  (interactive)
+  (egfx-browser--ensure-buffer)
+  (let ((root (egfx-browser--url-root-of egfx-browser--url)))
+    (cond
+     ((null root)
+      (when (called-interactively-p 'any)
+        (message "Cannot navigate to root from current URL"))
+      nil)
+     ((string= root egfx-browser--url)
+      (when (called-interactively-p 'any)
+        (message "Already at URL root"))
+      nil)
+     (t
+      (egfx-browser-goto root)))))
 
 (defun egfx-browser-back ()
   "Navigate backward in the current browser buffer's history."
@@ -2819,6 +3110,24 @@ Defaults to `egfx-browser-scroll-step'."
         (egfx-browser-eval-js
          (format "window.__egfxBridge?window.__egfxBridge.scroll(0,%d):window.scrollBy(0,%d);"
                  (- dy) (- dy))))))
+
+(defun egfx-browser-scroll-half-page-down ()
+  "Scroll the current web page or active container down by half a viewport."
+  (interactive)
+  (egfx-browser--ensure-buffer)
+  (or
+   (egfx-browser--native-scroll 0 0.5 t)
+   (egfx-browser-eval-js
+    "(function(){var d=Math.round((window.innerHeight||600)*0.5);if(window.__egfxBridge)window.__egfxBridge.scroll(0,d);else window.scrollBy(0,d);})();")))
+
+(defun egfx-browser-scroll-half-page-up ()
+  "Scroll the current web page or active container up by half a viewport."
+  (interactive)
+  (egfx-browser--ensure-buffer)
+  (or
+   (egfx-browser--native-scroll 0 -0.5 t)
+   (egfx-browser-eval-js
+    "(function(){var d=-Math.round((window.innerHeight||600)*0.5);if(window.__egfxBridge)window.__egfxBridge.scroll(0,d);else window.scrollBy(0,d);})();")))
 
 (defun egfx-browser-scroll-page-down ()
   "Scroll the current web page or active container down by one viewport page."

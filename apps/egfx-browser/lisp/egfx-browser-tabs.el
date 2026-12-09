@@ -36,6 +36,8 @@
 
 (declare-function egfx-browser--ensure-buffer "egfx-browser-app" ())
 (declare-function egfx-browser--all-buffers "egfx-browser-app" ())
+(declare-function egfx-browser--active-mode-map "egfx-browser-app" ())
+(declare-function egfx-browser--normalize-target "egfx-browser-app" (input))
 (declare-function egfx-browser--canvas-of "egfx-browser-app" (buffer))
 (declare-function egfx-browser--short-host "egfx-browser-app" (url))
 (declare-function egfx-browser--hl-escape "egfx-browser-app" (text))
@@ -157,19 +159,24 @@ more spacious toolbar on large or HiDPI monitors."
   :group 'egfx-browser)
 
 (defcustom egfx-browser-restore-session-on-startup 'ask
-  "Behavior when opening `egfx-browser' for the first time after Emacs starts.
-Applies once per Emacs session when no browser tabs are open yet and a
-saved \"default\" session exists:
-- `ask': Prompt in the minibuffer to restore the previous session (default).
+  "Behavior when opening the first `egfx-browser' page after Emacs starts.
+Applies once per Emacs session when no browser tabs are open yet and a saved
+\"default\" session exists, regardless of entry point (`egfx-browser-open',
+bookmarks, `browse-url', or `egfx-browser-open-file'):
+- `ask': Show a non-blocking top-right floating popup offering to restore the
+  previous session lazily in the background (default; echo hint on TTY).
 - `auto': Restore the saved \"default\" session automatically.
 - nil: Do not prompt or restore automatically on startup."
-  :type '(choice (const :tag "Ask to restore previous session" ask)
+  :type '(choice (const :tag "Top-right popup prompt" ask)
                  (const :tag "Restore previous session automatically" auto)
                  (const :tag "Disabled" nil))
   :group 'egfx-browser)
 
 (defvar egfx-browser--startup-session-checked nil
   "Non-nil after the one-shot startup session restore check has run.")
+
+(defvar egfx-browser--startup-session-toast-delay 0.15
+  "Seconds to wait after first tab creation before showing the restore popup.")
 
 (defcustom egfx-browser-auto-suspend-minutes nil
   "Idle minutes after which hidden browser tabs are suspended, or nil to disable."
@@ -1598,42 +1605,45 @@ determine responsive tab compression and fixed-width tab sizing."
 Inherits all browser shortcuts from `egfx-browser-mode-map'.")
 
 (defun egfx-browser--tabs-pre-command ()
-  "Forward inherited `egfx-browser-mode-map' commands to the main browser window.
+  "Forward inherited browser mode keymap commands to the main browser window.
 Makes `*Browser Tabs*' feel like one unified browser with the main WebView pane."
-  (when (and (derived-mode-p 'egfx-browser-tabs-mode)
-             (boundp 'egfx-browser-mode-map)
-             (keymapp egfx-browser-mode-map))
-    (let* ((keys (this-command-keys-vector))
-           (parent (keymap-parent egfx-browser-tabs-mode-map))
-           (own (unwind-protect
-                    (progn
-                      (set-keymap-parent egfx-browser-tabs-mode-map nil)
-                      (lookup-key egfx-browser-tabs-mode-map keys))
-                  (set-keymap-parent egfx-browser-tabs-mode-map parent)))
-           (parent-cmd (and (or (null own) (integerp own))
-                            (or (let ((c (lookup-key egfx-browser-mode-map keys)))
-                                  (and c (not (integerp c)) c))
-                                (and (symbolp this-command)
-                                     (string-prefix-p "egfx-browser-" (symbol-name this-command))
-                                     this-command)))))
-      (when (and parent-cmd (eq parent-cmd this-command))
-        (let ((bw (egfx-browser--target-browser-window))
-              (tab-at-pt (egfx-browser--tabs-buffer-at-point)))
-          (when (window-live-p bw)
-            (select-window bw)
-            (unless (or (derived-mode-p 'egfx-browser-mode)
-                        (memq this-command
-                              '(egfx-browser-open egfx-browser-open-background
-                                egfx-browser-open-private egfx-browser-undo-close
-                                egfx-browser-switch-tab egfx-browser-tabs-popover
-                                egfx-browser-bookmarks egfx-browser-history
-                                egfx-browser-downloads egfx-browser-menu
-                                egfx-browser-session-menu egfx-browser-privacy-menu
-                                egfx-browser-tools-menu)))
-              (when-let* ((fallback (or (and (bufferp tab-at-pt) (buffer-live-p tab-at-pt) tab-at-pt)
-                                        (egfx-browser--active-browser-buffer)
-                                        (car (egfx-browser--ordered-tabs)))))
-                (switch-to-buffer fallback)))))))))
+  (let ((bmap (if (fboundp 'egfx-browser--active-mode-map)
+                  (egfx-browser--active-mode-map)
+                (and (boundp 'egfx-browser-mode-map) egfx-browser-mode-map))))
+    (when (and (derived-mode-p 'egfx-browser-tabs-mode)
+               (keymapp bmap))
+      (let* ((keys (this-command-keys-vector))
+             (parent (keymap-parent egfx-browser-tabs-mode-map))
+             (own (unwind-protect
+                      (progn
+                        (set-keymap-parent egfx-browser-tabs-mode-map nil)
+                        (lookup-key egfx-browser-tabs-mode-map keys))
+                    (set-keymap-parent egfx-browser-tabs-mode-map parent)))
+             (parent-cmd (and (or (null own) (integerp own))
+                              (or (let ((c (lookup-key bmap keys)))
+                                    (and c (not (integerp c)) c))
+                                  (and (symbolp this-command)
+                                       (string-prefix-p "egfx-browser-" (symbol-name this-command))
+                                       this-command)))))
+        (when (and parent-cmd (eq parent-cmd this-command))
+          (let ((bw (egfx-browser--target-browser-window))
+                (tab-at-pt (egfx-browser--tabs-buffer-at-point)))
+            (when (window-live-p bw)
+              (select-window bw)
+              (unless (or (derived-mode-p 'egfx-browser-mode)
+                          (memq this-command
+                                '(egfx-browser-open egfx-browser-open-background
+                                  egfx-browser-open-private egfx-browser-undo-close
+                                  egfx-browser-switch-tab egfx-browser-tabs-popover
+                                  egfx-browser-bookmarks egfx-browser-history
+                                  egfx-browser-downloads egfx-browser-menu
+                                  egfx-browser-vimium-menu
+                                  egfx-browser-session-menu egfx-browser-privacy-menu
+                                  egfx-browser-tools-menu)))
+                (when-let* ((fallback (or (and (bufferp tab-at-pt) (buffer-live-p tab-at-pt) tab-at-pt)
+                                          (egfx-browser--active-browser-buffer)
+                                          (car (egfx-browser--ordered-tabs)))))
+                  (switch-to-buffer fallback))))))))))
 
 (define-derived-mode egfx-browser-tabs-mode special-mode "Browser-Tabs"
   "Major mode for the Arc/Zen-style `*Browser Tabs*' vertical sidebar."
@@ -1925,6 +1935,19 @@ focuses the vertical `*Browser Tabs*' sidebar and returns its buffer."
            (target (nth pos tabs)))
       (egfx-browser--switch-browser-window-to target))))
 
+(defun egfx-browser-tab-previous-visited ()
+  "Switch to the most recently visited other `egfx-browser' tab."
+  (interactive)
+  (let* ((cur (egfx-browser--active-browser-buffer))
+         (mru (and (fboundp 'egfx-browser--all-buffers)
+                   (egfx-browser--all-buffers)))
+         (target (cl-find-if (lambda (b) (and (buffer-live-p b) (not (eq b cur)))) mru)))
+    (if target
+        (egfx-browser--switch-browser-window-to target)
+      (when (called-interactively-p 'any)
+        (message "No previously visited browser tab"))
+      nil)))
+
 (defun egfx-browser-switch-tab ()
   "Switch to an open `egfx-browser' buffer via `completing-read'."
   (interactive)
@@ -2043,6 +2066,46 @@ Return the number of saved tabs."
         (message "Saved %d browser tab(s) to session \"%s\"" n sname))
       n)))
 
+(defun egfx-browser--restore-session-entries (entries &optional background-only skip-existing)
+  "Restore saved session ENTRIES as `egfx-browser' buffers.
+When BACKGROUND-ONLY is non-nil, mount every restored tab lazily in the
+background without replacing the currently active tab.  When SKIP-EXISTING is
+non-nil, skip entries whose URL is already open in a live non-private tab."
+  (setq egfx-browser--startup-session-checked t)
+  (when (egfx-browser--session-toast-live-p)
+    (egfx-browser--session-toast-close))
+  (let ((existing (make-hash-table :test #'equal)))
+    (when (and skip-existing (fboundp 'egfx-browser--all-buffers))
+      (dolist (b (egfx-browser--all-buffers))
+        (when (and (buffer-live-p b)
+                   (not (buffer-local-value 'egfx-browser--private b)))
+          (let ((u (buffer-local-value 'egfx-browser--url b)))
+            (when (and (stringp u) (not (string-empty-p u)))
+              (puthash u t existing))))))
+    (let* ((filtered
+            (if skip-existing
+                (cl-remove-if
+                 (lambda (e)
+                   (let* ((raw (plist-get e :url))
+                          (norm (if (fboundp 'egfx-browser--normalize-target)
+                                    (egfx-browser--normalize-target raw)
+                                  raw)))
+                     (or (gethash raw existing) (gethash norm existing))))
+                 entries)
+              entries))
+           (active-entry (unless background-only
+                           (or (cl-find-if (lambda (e) (plist-get e :active)) filtered)
+                               (car (last filtered)))))
+           (restored nil))
+      (dolist (e filtered)
+        (let* ((is-active (and (not background-only) (eq e active-entry)))
+               (buf (egfx-browser--open-restored-tab e (not is-active))))
+          (when (buffer-live-p buf)
+            (push buf restored))))
+      (egfx-browser--refresh-all-chrome)
+      (egfx-browser--tabs-refresh-buffer)
+      (nreverse restored))))
+
 (defun egfx-browser-session-restore (&optional name)
   "Restore saved session NAME (default \"default\") with lazy background tabs.
 Only the active tab is mounted immediately; all other restored tabs mount
@@ -2060,16 +2123,7 @@ lazily when first displayed.  Returns the list of restored buffers."
          (entries (egfx-browser--store-session-load sname)))
     (unless entries
       (user-error "No saved browser session named \"%s\"" sname))
-    (let* ((active-entry (or (cl-find-if (lambda (e) (plist-get e :active)) entries)
-                             (car (last entries))))
-           (restored nil))
-      (dolist (e entries)
-        (let* ((is-active (eq e active-entry))
-               (buf (egfx-browser--open-restored-tab e (not is-active))))
-          (when (buffer-live-p buf)
-            (push buf restored))))
-      (egfx-browser--tabs-refresh-buffer)
-      (setq restored (nreverse restored))
+    (let ((restored (egfx-browser--restore-session-entries entries nil nil)))
       (when (called-interactively-p 'any)
         (message "Restored %d tab(s) from session \"%s\" (lazy background)"
                  (length restored) sname))
@@ -2102,36 +2156,74 @@ lazily when first displayed.  Returns the list of restored buffers."
     (message "Deleted session \"%s\"" name))
   t)
 
-(defun egfx-browser--maybe-restore-startup-session (&optional interactive-p)
-  "Offer or perform one-shot startup restoration of the saved \"default\" session.
-Runs at most once per Emacs session when no browser tabs are open yet,
-`noninteractive' is nil, and `egfx-browser-restore-session-on-startup' is
-`auto' or `ask' (with INTERACTIVE-P non-nil).  Returns the list of restored
-buffers, or nil when nothing was restored."
+(defun egfx-browser--on-first-tab-opened (buf)
+  "Trigger one-shot startup session restore handling when first tab BUF opens.
+Runs regardless of entry point (`egfx-browser-open', bookmarks, `browse-url',
+or local files): in `ask' mode shows a non-blocking top-right popup offering
+to restore the saved \"default\" session; in `auto' mode restores saved tabs
+lazily in the background while keeping BUF active."
   (when (and (not egfx-browser--startup-session-checked)
              (not noninteractive)
-             egfx-browser-restore-session-on-startup
+             egfx-browser-restore-session-on-startup)
+    (egfx-browser--prefs-ensure-hydrated)
+    (setq egfx-browser--startup-session-checked t)
+    (let ((entries (ignore-errors (egfx-browser--store-session-load "default"))))
+      (when (consp entries)
+        (pcase egfx-browser-restore-session-on-startup
+          ('auto
+           (let ((restored (egfx-browser--restore-session-entries entries t t)))
+             (when restored
+               (message "Restored %d tab(s) from previous session (lazy background)"
+                        (length restored)))
+             restored))
+          ('ask
+           (let* ((saved entries)
+                  (show-fn
+                   (lambda ()
+                     (when (and (buffer-live-p buf)
+                                (fboundp 'egfx-browser--all-buffers)
+                                (egfx-browser--all-buffers))
+                       (let ((anchor (or (get-buffer-window buf)
+                                         (egfx-browser--target-browser-window)
+                                         (selected-window))))
+                         (egfx-browser--popup-show-session-toast
+                          (length saved)
+                          (lambda ()
+                            (let ((restored
+                                   (egfx-browser--restore-session-entries saved t t)))
+                              (if restored
+                                  (message
+                                   "Restored %d tab(s) from previous session (lazy background)"
+                                   (length restored))
+                                (message "Previous session tabs are already open"))))
+                          anchor))))))
+             (if (and (numberp egfx-browser--startup-session-toast-delay)
+                      (> egfx-browser--startup-session-toast-delay 0))
+                 (run-at-time egfx-browser--startup-session-toast-delay nil show-fn)
+               (funcall show-fn))
+             t))
+          (_ nil))))))
+
+(defun egfx-browser--maybe-restore-startup-session (&optional interactive-p)
+  "Auto-restore the saved \"default\" session before prompting for a URL.
+Runs at most once per Emacs session when no browser tabs are open yet,
+`noninteractive' is nil, and `egfx-browser-restore-session-on-startup' is
+`auto'.  In `ask' mode, startup prompting is handled non-blockingly via a
+top-right popup when the first browser buffer opens through any entry point."
+  (when (and (not egfx-browser--startup-session-checked)
+             (not noninteractive)
+             (eq egfx-browser-restore-session-on-startup 'auto)
              (fboundp 'egfx-browser--all-buffers)
              (null (egfx-browser--all-buffers)))
     (egfx-browser--prefs-ensure-hydrated)
     (let ((entries (ignore-errors (egfx-browser--store-session-load "default"))))
       (setq egfx-browser--startup-session-checked t)
       (when (consp entries)
-        (let* ((n (length entries))
-               (do-restore
-                (pcase egfx-browser-restore-session-on-startup
-                  ('auto t)
-                  ('ask (and interactive-p
-                             (y-or-n-p
-                              (format "Restore previous browser session (%d tab%s)? "
-                                      n (if (= n 1) "" "s")))))
-                  (_ nil))))
-          (when do-restore
-            (let ((restored (egfx-browser-session-restore "default")))
-              (when (and interactive-p restored)
-                (message "Restored %d tab(s) from previous session (lazy background)"
-                         (length restored)))
-              restored)))))))
+        (let ((restored (egfx-browser--restore-session-entries entries nil nil)))
+          (when (and interactive-p restored)
+            (message "Restored %d tab(s) from previous session (lazy background)"
+                     (length restored)))
+          restored)))))
 
 (defun egfx-browser--tabs-on-kill-emacs ()
   "Auto-save the default browser session when Emacs exits."

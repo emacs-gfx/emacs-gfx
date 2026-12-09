@@ -558,3 +558,242 @@ egfx_wv_should_open_popup (const char *url,
 		return true;
 	return false;
 }
+
+bool
+egfx_wv_extract_host (const char *url_or_host, char *out, size_t out_cap)
+{
+	if (!url_or_host || !out || out_cap < 2)
+		return false;
+	const char *p = url_or_host;
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	if (!*p)
+		return false;
+
+	const char *scheme_sep = strstr(p, "://");
+	if (scheme_sep) {
+		p = scheme_sep + 3;
+	} else {
+		/* Reject non-HTTP(S) schemes like about:blank / data: / file: */
+		const char *colon = strchr(p, ':');
+		const char *slash = strchr(p, '/');
+		if (colon && (!slash || colon < slash)) {
+			const char *q = colon + 1;
+			bool all_digits = (*q >= '0' && *q <= '9');
+			while (all_digits && *q && *q != '/' && *q != '?' && *q != '#') {
+				if (*q < '0' || *q > '9')
+					all_digits = false;
+				q++;
+			}
+			if (!all_digits)
+				return false;
+		}
+	}
+
+	const char *auth_end = p;
+	while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#'
+	       && *auth_end != ' ' && *auth_end != '\t' && *auth_end != '\r' && *auth_end != '\n')
+		auth_end++;
+	if (auth_end == p)
+		return false;
+
+	const char *at = NULL;
+	for (const char *q = p; q < auth_end; q++) {
+		if (*q == '@')
+			at = q;
+	}
+	if (at)
+		p = at + 1;
+
+	const char *host = p;
+	const char *host_end = auth_end;
+	if (p < auth_end && *p == '[') {
+		const char *rb = memchr(p, ']', (size_t) (auth_end - p));
+		if (!rb || rb <= p + 1)
+			return false;
+		host = p + 1;
+		host_end = rb;
+	} else {
+		const char *colon = memchr(p, ':', (size_t) (auth_end - p));
+		if (colon)
+			host_end = colon;
+	}
+
+	while (host < host_end && *host == '.')
+		host++;
+	while (host_end > host && host_end[-1] == '.')
+		host_end--;
+
+	size_t hlen = (size_t) (host_end - host);
+	if (hlen == 0 || hlen + 1 > out_cap)
+		return false;
+	for (size_t i = 0; i < hlen; i++)
+		out[i] = wv_ascii_lower(host[i]);
+	out[hlen] = '\0';
+	return true;
+}
+
+bool
+egfx_wv_domain_matches (const char *candidate, const char *target_domain)
+{
+	char cand[256];
+	char targ[256];
+	if (!egfx_wv_extract_host(candidate, cand, sizeof cand))
+		return false;
+	if (!egfx_wv_extract_host(target_domain, targ, sizeof targ))
+		return false;
+	size_t clen = strlen(cand);
+	size_t tlen = strlen(targ);
+	if (clen == tlen)
+		return strcmp(cand, targ) == 0;
+	if (clen > tlen && cand[clen - tlen - 1] == '.')
+		return strcmp(cand + (clen - tlen), targ) == 0;
+	return false;
+}
+
+void
+egfx_wv_sb_init (egfx_wv_strbuf_t *sb)
+{
+	if (!sb)
+		return;
+	sb->buf = NULL;
+	sb->len = 0;
+	sb->cap = 0;
+	sb->oom = false;
+}
+
+void
+egfx_wv_sb_free (egfx_wv_strbuf_t *sb)
+{
+	if (!sb)
+		return;
+	free(sb->buf);
+	sb->buf = NULL;
+	sb->len = 0;
+	sb->cap = 0;
+	sb->oom = false;
+}
+
+static bool
+wv_sb_reserve (egfx_wv_strbuf_t *sb, size_t extra)
+{
+	if (!sb || sb->oom)
+		return false;
+	size_t need = sb->len + extra + 1;
+	if (need <= sb->cap)
+		return true;
+	size_t ncap = sb->cap ? sb->cap * 2 : 256;
+	while (ncap < need) {
+		if (ncap > ((size_t) 1 << 28)) {
+			sb->oom = true;
+			return false;
+		}
+		ncap *= 2;
+	}
+	char *nb = realloc(sb->buf, ncap);
+	if (!nb) {
+		sb->oom = true;
+		return false;
+	}
+	sb->buf = nb;
+	sb->cap = ncap;
+	return true;
+}
+
+bool
+egfx_wv_sb_append_n (egfx_wv_strbuf_t *sb, const char *s, size_t n)
+{
+	if (!sb || sb->oom)
+		return false;
+	if (!wv_sb_reserve(sb, n))
+		return false;
+	if (n > 0 && s)
+		memcpy(sb->buf + sb->len, s, n);
+	sb->len += n;
+	sb->buf[sb->len] = '\0';
+	return true;
+}
+
+bool
+egfx_wv_sb_append (egfx_wv_strbuf_t *sb, const char *s)
+{
+	if (!s)
+		return true;
+	return egfx_wv_sb_append_n(sb, s, strlen(s));
+}
+
+bool
+egfx_wv_sb_append_json_str (egfx_wv_strbuf_t *sb, const char *s)
+{
+	if (!egfx_wv_sb_append_n(sb, "\"", 1))
+		return false;
+	if (s) {
+		for (const unsigned char *p = (const unsigned char *) s; *p; p++) {
+			unsigned char c = *p;
+			if (c == '"' || c == '\\') {
+				char esc[2] = { '\\', (char) c };
+				if (!egfx_wv_sb_append_n(sb, esc, 2))
+					return false;
+			} else if (c == '\n') {
+				if (!egfx_wv_sb_append_n(sb, "\\n", 2))
+					return false;
+			} else if (c == '\r') {
+				if (!egfx_wv_sb_append_n(sb, "\\r", 2))
+					return false;
+			} else if (c == '\t') {
+				if (!egfx_wv_sb_append_n(sb, "\\t", 2))
+					return false;
+			} else if (c < 0x20) {
+				char u[7];
+				snprintf(u, sizeof u, "\\u%04x", (unsigned) c);
+				if (!egfx_wv_sb_append_n(sb, u, 6))
+					return false;
+			} else {
+				char ch = (char) c;
+				if (!egfx_wv_sb_append_n(sb, &ch, 1))
+					return false;
+			}
+		}
+	}
+	return egfx_wv_sb_append_n(sb, "\"", 1);
+}
+
+bool
+egfx_wv_sb_append_cookie_json (egfx_wv_strbuf_t *sb,
+                               bool *first,
+                               const char *name,
+                               const char *domain,
+                               const char *path,
+                               bool secure,
+                               bool http_only,
+                               bool session,
+                               double expires,
+                               size_t value_len)
+{
+	if (!sb || !first)
+		return false;
+	if (!*first) {
+		if (!egfx_wv_sb_append_n(sb, ",", 1))
+			return false;
+	}
+	*first = false;
+	if (!egfx_wv_sb_append(sb, "{\"name\":")
+	    || !egfx_wv_sb_append_json_str(sb, name ? name : "")
+	    || !egfx_wv_sb_append(sb, ",\"domain\":")
+	    || !egfx_wv_sb_append_json_str(sb, domain ? domain : "")
+	    || !egfx_wv_sb_append(sb, ",\"path\":")
+	    || !egfx_wv_sb_append_json_str(sb, (path && path[0]) ? path : "/"))
+		return false;
+	char tail[160];
+	long long exp_i = (expires > 0.0) ? (long long) expires : 0;
+	int n = snprintf(tail, sizeof tail,
+	                 ",\"secure\":%s,\"httpOnly\":%s,\"session\":%s,\"expires\":%lld,\"valueLen\":%zu}",
+	                 secure ? "true" : "false",
+	                 http_only ? "true" : "false",
+	                 session ? "true" : "false",
+	                 exp_i,
+	                 value_len);
+	if (n < 0 || (size_t) n >= sizeof tail)
+		return false;
+	return egfx_wv_sb_append_n(sb, tail, (size_t) n);
+}

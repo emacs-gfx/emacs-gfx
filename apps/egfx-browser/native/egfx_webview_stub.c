@@ -50,9 +50,13 @@ bool egfx_wv_set_muted (egfx_wv_t *wv, bool muted) { (void) wv; (void) muted; re
 bool egfx_wv_set_user_agent (egfx_wv_t *wv, const char *ua) { (void) wv; (void) ua; return false; }
 bool egfx_wv_set_content_rules (egfx_wv_t *wv, const char *rules_json) { (void) wv; (void) rules_json; return false; }
 bool egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoch) { (void) wv; (void) types_csv; (void) since_epoch; return false; }
+bool egfx_wv_clear_site_data (egfx_wv_t *wv, int64_t req_id, const char *origin, const char *domain, const char *types_csv) { (void) wv; (void) req_id; (void) origin; (void) domain; (void) types_csv; return false; }
+bool egfx_wv_get_cookies (egfx_wv_t *wv, int64_t req_id, const char *url_or_domain) { (void) wv; (void) req_id; (void) url_or_domain; return false; }
+bool egfx_wv_delete_profile_store (const char *profile_dir) { (void) profile_dir; return false; }
 bool egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id, const egfx_wv_cookie_t *cookies, size_t ncookies) { (void) wv; (void) req_id; (void) cookies; (void) ncookies; return false; }
 bool egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js, const char *end_js) { (void) wv; (void) start_js; (void) end_js; return false; }
 bool egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme) { (void) wv; (void) scheme; return false; }
+bool egfx_wv_set_color_scheme_policy (egfx_wv_t *wv, const char *default_scheme, const char *overrides) { (void) wv; (void) default_scheme; (void) overrides; return false; }
 bool egfx_wv_print (egfx_wv_t *wv) { (void) wv; return false; }
 bool egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path) { (void) wv; (void) req_id; (void) path; return false; }
 bool egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_page) { (void) wv; (void) req_id; (void) path; (void) full_page; return false; }

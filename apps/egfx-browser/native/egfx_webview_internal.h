@@ -69,6 +69,10 @@ typedef struct {
 	                         const char *error);
 	void (*on_cookies_result)(void *ctx, int64_t req_id, bool ok,
 	                          int count, const char *error);
+	void (*on_site_data_cleared)(void *ctx, int64_t req_id, bool ok,
+	                             const char *error);
+	void (*on_cookies_list)(void *ctx, int64_t req_id, bool ok,
+	                        const char *json, const char *error);
 } egfx_wv_callbacks_t;
 
 typedef struct {
@@ -143,6 +147,12 @@ bool        egfx_wv_set_user_agent (egfx_wv_t *wv, const char *ua);
 bool        egfx_wv_set_content_rules (egfx_wv_t *wv, const char *rules_json);
 bool        egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv,
                                 double since_epoch);
+bool        egfx_wv_clear_site_data (egfx_wv_t *wv, int64_t req_id,
+                                     const char *origin, const char *domain,
+                                     const char *types_csv);
+bool        egfx_wv_get_cookies (egfx_wv_t *wv, int64_t req_id,
+                                 const char *url_or_domain);
+bool        egfx_wv_delete_profile_store (const char *profile_dir);
 bool        egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id,
                                  const egfx_wv_cookie_t *cookies,
                                  size_t ncookies);

@@ -83,11 +83,12 @@ Run `M-x egfx-browser-doctor` to inspect native module, engine, SQLite, and capa
   (setq egfx-browser-import-browser-directories
         '((firefox . "F:/App/Scoop/persist/firefox/profile")))
   ```
-- Chrome appearance & startup session restore:
+- Chrome appearance, Vimium keymap, and startup session restore:
   ```elisp
   (setq egfx-browser-chrome-theme 'chrome              ; 'auto, 'chrome, 'light, or 'dark
         egfx-browser-header-height 40                  ; nil (compact) or 24-72 px
-        egfx-browser-restore-session-on-startup 'ask)  ; 'ask, 'auto, or nil
+        egfx-browser-keymap-style 'vimium              ; 'default or 'vimium (`?' matches)
+        egfx-browser-restore-session-on-startup 'ask)  ; 'ask (top-right popup), 'auto, or nil
   ```
 
 ## UserScripts & UserStyles

@@ -20,6 +20,7 @@
 (require 'egfx)
 
 (declare-function egfx-browser--chrome-palette "egfx-browser-tabs" ())
+(declare-function egfx-browser--color-luminance "egfx-browser-tabs" (color))
 (declare-function egfx-browser--target-browser-window "egfx-browser-tabs" ())
 (declare-function egfx-browser--align-right-buffer-spec "egfx-browser-tabs" (right-str &optional pad-px))
 (declare-function egfx-browser--popover-live-p "egfx-browser-hub" ())
@@ -187,6 +188,41 @@ returns focus to the parent frame if needed, and refreshes `egfx' occlusion."
                                 (+ wl (/ (- (- wr wl) fw) 2)))))
                (y (max pad (min (max pad (- ph fh pad))
                                 (+ wt (/ (- (- wb wt) fh) 2)))))
+               (cur-pos (frame-position frame)))
+          (unless (and (consp cur-pos) (= (car cur-pos) x) (= (cdr cur-pos) y))
+            (set-frame-position frame x y))
+          (when (eq (selected-frame) frame)
+            (select-frame parent))
+          (when (fboundp 'egfx-refresh)
+            (egfx-refresh)))))))
+
+(defun egfx-browser--popup-position-top-right (frame &optional anchor-window margin top-offset)
+  "Position floating child FRAME at the top-right of ANCHOR-WINDOW.
+Places FRAME below ANCHOR-WINDOW's `header-line' with right MARGIN (default 12)
+and TOP-OFFSET (default 10) pixels, keeps focus on parent, and syncs `egfx'."
+  (when (and (framep frame) (frame-live-p frame))
+    (let ((parent (frame-parent frame)))
+      (when (and (framep parent) (frame-live-p parent))
+        (let* ((pad (or margin 12))
+               (tpad (or top-offset 10))
+               (pw (frame-pixel-width parent))
+               (ph (frame-pixel-height parent))
+               (anchored (and (window-live-p anchor-window)
+                              (eq (window-frame anchor-window) parent)))
+               (edges (if anchored
+                          (window-pixel-edges anchor-window)
+                        (list 0 0 pw ph)))
+               (wt (nth 1 edges))
+               (wr (nth 2 edges))
+               (hl-h (if (and anchored (fboundp 'window-header-line-height))
+                         (or (window-header-line-height anchor-window) 0)
+                       0))
+               (fw (frame-pixel-width frame))
+               (fh (frame-pixel-height frame))
+               (x (max pad (min (max pad (- pw fw pad))
+                                (- wr fw pad))))
+               (y (max pad (min (max pad (- ph fh pad))
+                                (+ wt hl-h tpad))))
                (cur-pos (frame-position frame)))
           (unless (and (consp cur-pos) (= (car cur-pos) x) (= (cdr cur-pos) y))
             (set-frame-position frame x y))
@@ -471,11 +507,13 @@ TITLE and SUBTITLE form the card header; SECTIONS is a list of
 `(SECTION-HEADER . ITEMS)' where each item is a string or `(LABEL . VALUE)'
 or `(LABEL VALUE TONE)'; ACTIONS is a list of `(KEY LABEL FN)'; BUFFER-FN
 is a zero-arg function opening the full Emacs buffer when pressing `E'."
-  ;; Dismiss any open Browser Hub so overlays never stack.
+  ;; Dismiss any open Browser Hub or toast so overlays never stack.
   (when (and (fboundp 'egfx-browser--popover-live-p)
              (egfx-browser--popover-live-p)
              (fboundp 'egfx-browser--popover-close))
     (egfx-browser--popover-close))
+  (when (egfx-browser--session-toast-live-p)
+    (egfx-browser--session-toast-close))
   (let* ((parent (selected-frame))
          (sw (if (fboundp 'egfx-browser--target-browser-window)
                  (egfx-browser--target-browser-window)
@@ -589,6 +627,236 @@ is a zero-arg function opening the full Emacs buffer when pressing `E'."
                                      (and (window-live-p w)
                                           (eq (window-frame w) egfx-browser--info-card-frame))))))))
                  #'egfx-browser--info-card-close)))
+        f))))
+
+;; ---------------------------------------------------------------------------
+;; Non-Blocking Top-Right Session Restore Toast Popup
+;; ---------------------------------------------------------------------------
+
+(defconst egfx-browser--session-toast-buffer-name " *Browser Session Restore*"
+  "Hidden buffer backing the top-right startup session restore popup.")
+
+(defvar egfx-browser--session-toast-frame nil
+  "Reusable top-right floating `child-frame' prompting to restore a session.")
+
+(defvar egfx-browser--session-toast-timer nil
+  "Auto-dismiss timer for the startup session restore toast.")
+
+(defvar egfx-browser--session-toast-anchor-window nil
+  "Anchor browser window for repositioning the session restore toast.")
+
+(defun egfx-browser--session-toast-live-p ()
+  "Return non-nil when the top-right session restore popup is visible."
+  (and (framep egfx-browser--session-toast-frame)
+       (frame-live-p egfx-browser--session-toast-frame)
+       (frame-visible-p egfx-browser--session-toast-frame)))
+
+(defun egfx-browser--session-toast-on-resize (frame)
+  "Keep the top-right session restore toast anchored when FRAME resizes."
+  (when (and (egfx-browser--session-toast-live-p)
+             (eq frame (frame-parent egfx-browser--session-toast-frame)))
+    (egfx-browser--popup-position-top-right
+     egfx-browser--session-toast-frame
+     egfx-browser--session-toast-anchor-window
+     12 10)))
+
+(defun egfx-browser--session-toast-close ()
+  "Hide the top-right session restore popup cleanly without stealing focus."
+  (when (timerp egfx-browser--session-toast-timer)
+    (cancel-timer egfx-browser--session-toast-timer)
+    (setq egfx-browser--session-toast-timer nil))
+  (remove-hook 'window-size-change-functions #'egfx-browser--session-toast-on-resize)
+  (let ((frame egfx-browser--session-toast-frame))
+    (setq egfx-browser--session-toast-anchor-window nil)
+    (when (and (framep frame) (frame-live-p frame) (frame-visible-p frame))
+      (ignore-errors (make-frame-invisible frame t))
+      (when (fboundp 'egfx-refresh)
+        (run-at-time 0 nil #'egfx-refresh)))))
+
+(defun egfx-browser--session-toast-contrast-fg (bg-hex)
+  "Return legible button foreground (`#ffffff' or `#111827') over BG-HEX."
+  (let ((lum (and (fboundp 'egfx-browser--color-luminance)
+                  (egfx-browser--color-luminance bg-hex))))
+    (if (and lum (>= lum 0.56)) "#111827" "#ffffff")))
+
+(defun egfx-browser--session-toast-render (count restore-fn card-w)
+  "Render session restore toast for COUNT tabs into its hidden buffer.
+Clicking Restore invokes RESTORE-FN after hiding the popup.
+Return `(BUFFER . PALETTE)'."
+  (let* ((pal (egfx-browser--info-card-palette))
+         (bg (plist-get pal :toolbar-bg))
+         (pill-bg (or (plist-get pal :pill-bg) (plist-get pal :hover-bg) bg))
+         (hov-bg (or (plist-get pal :hover-bg) bg))
+         (fg (plist-get pal :fg))
+         (fgm (or (plist-get pal :fg-muted) fg))
+         (fgd (plist-get pal :fg-dim))
+         (acc (or (plist-get pal :accent) "#2563eb"))
+         (err (or (plist-get pal :err) "#dc2626"))
+         (acc-fg (egfx-browser--session-toast-contrast-fg acc))
+         (buf (get-buffer-create egfx-browser--session-toast-buffer-name)))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t)
+            (close-map (let ((m (make-sparse-keymap)))
+                         (define-key m [down-mouse-1] #'ignore)
+                         (define-key m [mouse-1]
+                                     (lambda (_e)
+                                       (interactive "e")
+                                       (egfx-browser--session-toast-close)))
+                         m))
+            (restore-map (let ((m (make-sparse-keymap))
+                               (fn restore-fn))
+                           (define-key m [down-mouse-1] #'ignore)
+                           (define-key m [mouse-1]
+                                       (lambda (_e)
+                                         (interactive "e")
+                                         (egfx-browser--session-toast-close)
+                                         (when (functionp fn)
+                                           (funcall fn))))
+                           m)))
+        (setq-local mode-line-format nil)
+        (setq-local header-line-format " ")
+        (setq-local cursor-type nil)
+        (setq-local cursor-in-non-selected-windows nil)
+        (setq-local truncate-lines t)
+        (setq-local fringe-indicator-alist '((truncation nil nil)))
+        (when (boundp 'display-line-numbers)
+          (setq-local display-line-numbers nil))
+        (setq-local face-remapping-alist
+                    `((default (:background ,bg :foreground ,fg))
+                      (header-line (:background ,bg :foreground ,bg :box nil
+                                                :underline nil :overline nil :height 0.45))))
+        (erase-buffer)
+        ;; Row 1: Title + right-aligned close `×'
+        (let ((xbtn (propertize " × "
+                                'face `(:background ,bg :foreground ,fgd :weight bold
+                                                    :box (:line-width (0 . 4) :color ,bg))
+                                'mouse-face `(:background ,hov-bg :foreground ,err :weight bold
+                                                          :box (:line-width (0 . 4) :color ,hov-bg))
+                                'help-echo "Dismiss"
+                                'keymap close-map)))
+          (insert
+           (propertize " Restore previous session?"
+                       'face `(:background ,bg :foreground ,fg :weight bold
+                                           :box (:line-width (0 . 4) :color ,bg)))
+           (propertize " "
+                       'display (if (fboundp 'egfx-browser--align-right-buffer-spec)
+                                    (egfx-browser--align-right-buffer-spec xbtn 4)
+                                  `(space :align-to (- right 4)))
+                       'face `(:background ,bg :box (:line-width (0 . 4) :color ,bg)))
+           xbtn
+           (propertize "\n" 'face `(:background ,bg :extend t))))
+        ;; Row 2: Tab count summary
+        (insert
+         (propertize (truncate-string-to-width
+                      (format " %d saved %s · lazy background"
+                              count (if (= count 1) "tab" "tabs"))
+                      (max 20 (- card-w 2)) nil nil "…")
+                     'face `(:background ,bg :foreground ,fgd
+                                         :box (:line-width (0 . 2) :color ,bg)))
+         (propertize "\n" 'face `(:background ,bg :extend t)))
+        ;; Row 3: Primary Restore + Dismiss pill buttons
+        (insert
+         (propertize " " 'face `(:background ,bg :box (:line-width (0 . 6) :color ,bg)))
+         (propertize " Restore "
+                     'face `(:background ,acc :foreground ,acc-fg :weight bold
+                                         :box (:line-width (4 . 3) :color ,acc))
+                     'mouse-face `(:background ,acc :foreground ,acc-fg :weight bold :underline t
+                                               :box (:line-width (4 . 3) :color ,acc))
+                     'help-echo "Restore saved browser tabs lazily in the background"
+                     'keymap restore-map)
+         (propertize "  " 'face `(:background ,bg :box (:line-width (0 . 6) :color ,bg)))
+         (propertize " Dismiss "
+                     'face `(:background ,pill-bg :foreground ,fgm
+                                         :box (:line-width (4 . 3) :color ,pill-bg))
+                     'mouse-face `(:background ,hov-bg :foreground ,fg
+                                               :box (:line-width (4 . 3) :color ,hov-bg))
+                     'help-echo "Keep browsing without restoring previous session"
+                     'keymap close-map)
+         (propertize "\n" 'face `(:background ,bg :extend t)))
+        (goto-char (point-min))))
+    (cons buf pal)))
+
+(defun egfx-browser--popup-show-session-toast (count restore-fn &optional anchor-window timeout)
+  "Show a non-blocking top-right floating popup offering to restore COUNT tabs.
+Clicking Restore closes the popup and calls RESTORE-FN.  ANCHOR-WINDOW
+defaults to the active browser window.  Auto-dismisses after TIMEOUT seconds
+\(default 20; pass 0 to disable auto-dismiss).  Falls back to a non-blocking
+echo-area hint on TTY frames."
+  (if (not (display-graphic-p))
+      (progn
+        (message "Previous browser session has %d %s — run M-x egfx-browser-session-restore (M r) to restore"
+                 count (if (= count 1) "tab" "tabs"))
+        nil)
+    (let* ((sw (or (and (window-live-p anchor-window) anchor-window)
+                   (and (fboundp 'egfx-browser--target-browser-window)
+                        (egfx-browser--target-browser-window))
+                   (selected-window)))
+           (parent (if (window-live-p sw) (window-frame sw) (selected-frame)))
+           (card-w (min 38 (max 30 (- (frame-width parent) 6))))
+           (rendered (egfx-browser--session-toast-render count restore-fn card-w))
+           (buf (car rendered))
+           (pal (cdr rendered))
+           (bg (plist-get pal :toolbar-bg))
+           (fg (plist-get pal :fg))
+           (sep (plist-get pal :sep)))
+      (when (timerp egfx-browser--session-toast-timer)
+        (cancel-timer egfx-browser--session-toast-timer)
+        (setq egfx-browser--session-toast-timer nil))
+      (setq egfx-browser--session-toast-anchor-window sw)
+      (if (and (framep egfx-browser--session-toast-frame)
+               (frame-live-p egfx-browser--session-toast-frame))
+          (progn
+            (unless (eq (frame-parent egfx-browser--session-toast-frame) parent)
+              (set-frame-parameter egfx-browser--session-toast-frame 'parent-frame parent))
+            (egfx-browser--popup-apply-theme egfx-browser--session-toast-frame bg sep))
+        (setq egfx-browser--session-toast-frame
+              (egfx-browser--popup-make-frame
+               parent
+               :width card-w
+               :height 4
+               :bg bg
+               :fg fg
+               :border-color sep
+               :fringe 10
+               :minibuffer nil)))
+      (let* ((f egfx-browser--session-toast-frame)
+             (win (frame-root-window f))
+             (cw (frame-char-width f))
+             (ch (frame-char-height f))
+             (frame-resize-pixelwise t))
+        (set-window-dedicated-p win nil)
+        (set-window-buffer win buf)
+        (set-window-dedicated-p win t)
+        (let* ((px-w (+ (* card-w cw) 20))
+               (hl-h (or (and (fboundp 'window-header-line-height)
+                              (window-header-line-height win))
+                         0))
+               (top-pad (if (> hl-h 0) hl-h (max 6 (round (* 0.45 ch)))))
+               (sz (egfx-browser--popup-measure-size f :ignore-eol t))
+               (fallback-h (+ top-pad (* 3 (+ ch 8)) top-pad))
+               (px-h (if (and (consp sz) (> (cdr sz) 0))
+                         (+ top-pad (cdr sz) top-pad)
+                       fallback-h)))
+          (set-frame-size f px-w px-h t)
+          (egfx-browser--popup-position-top-right f sw 12 10)
+          (unless (frame-visible-p f)
+            (make-frame-visible f))
+          (unless (eq system-type 'darwin)
+            (ignore-errors (raise-frame f)))
+          (when (and (framep parent) (frame-live-p parent)
+                     (eq (selected-frame) f))
+            (select-frame parent))
+          (when (fboundp 'egfx-refresh)
+            (egfx-refresh)
+            (run-at-time 0.05 nil
+                         (lambda ()
+                           (when (egfx-browser--session-toast-live-p)
+                             (egfx-refresh))))))
+        (add-hook 'window-size-change-functions #'egfx-browser--session-toast-on-resize)
+        (let ((secs (if (null timeout) 20 timeout)))
+          (when (and (numberp secs) (> secs 0))
+            (setq egfx-browser--session-toast-timer
+                  (run-at-time secs nil #'egfx-browser--session-toast-close))))
         f))))
 
 (provide 'egfx-browser-popup)

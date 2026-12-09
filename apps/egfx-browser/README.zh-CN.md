@@ -78,11 +78,12 @@ make -C egfx-browser/native
   (setq egfx-browser-import-browser-directories
         '((firefox . "F:/App/Scoop/persist/firefox/profile")))
   ```
-- 顶栏主题、高度与重启会话恢复：
+- 顶栏主题、高度、Vimium 键位与重启会话恢复：
   ```elisp
   (setq egfx-browser-chrome-theme 'chrome              ; 'auto、'chrome、'light 或 'dark
         egfx-browser-header-height 40                  ; nil（紧凑默认）或 24-72 px
-        egfx-browser-restore-session-on-startup 'ask)  ; 'ask、'auto 或 nil
+        egfx-browser-keymap-style 'vimium              ; 'default 或 'vimium（按 `?` 同步展示）
+        egfx-browser-restore-session-on-startup 'ask)  ; 'ask（右上角气泡）、'auto 或 nil
   ```
 
 ## UserScripts 与 UserStyles（用户脚本与样式）

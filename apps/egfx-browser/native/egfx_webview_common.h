@@ -114,6 +114,40 @@ bool        egfx_wv_should_open_popup (const char *url,
                                        bool show_toolbar,
                                        bool is_link_click);
 
+/* Extract normalized lowercase host (without scheme, userinfo, port, or
+   brackets) from an HTTP(S) URL or bare hostname / cookie domain. */
+bool        egfx_wv_extract_host (const char *url_or_host,
+                                  char *out, size_t out_cap);
+
+/* Return true when CANDIDATE host/cookie-domain equals TARGET_DOMAIN or is
+   a strict subdomain of it (leading dots and ASCII case ignored). */
+bool        egfx_wv_domain_matches (const char *candidate,
+                                    const char *target_domain);
+
+/* Lightweight growable buffer for building JSON arrays across OS backends. */
+typedef struct {
+	char  *buf;
+	size_t len;
+	size_t cap;
+	bool   oom;
+} egfx_wv_strbuf_t;
+
+void        egfx_wv_sb_init (egfx_wv_strbuf_t *sb);
+void        egfx_wv_sb_free (egfx_wv_strbuf_t *sb);
+bool        egfx_wv_sb_append_n (egfx_wv_strbuf_t *sb, const char *s, size_t n);
+bool        egfx_wv_sb_append (egfx_wv_strbuf_t *sb, const char *s);
+bool        egfx_wv_sb_append_json_str (egfx_wv_strbuf_t *sb, const char *s);
+bool        egfx_wv_sb_append_cookie_json (egfx_wv_strbuf_t *sb,
+                                           bool *first,
+                                           const char *name,
+                                           const char *domain,
+                                           const char *path,
+                                           bool secure,
+                                           bool http_only,
+                                           bool session,
+                                           double expires,
+                                           size_t value_len);
+
 #ifdef __cplusplus
 }
 #endif

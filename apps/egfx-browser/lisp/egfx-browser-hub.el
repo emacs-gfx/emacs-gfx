@@ -1021,6 +1021,10 @@ enabled, enters live minibuffer fuzzy search immediately."
              (egfx-browser--info-card-live-p)
              (fboundp 'egfx-browser--info-card-close))
     (egfx-browser--info-card-close))
+  (when (and (fboundp 'egfx-browser--session-toast-live-p)
+             (egfx-browser--session-toast-live-p)
+             (fboundp 'egfx-browser--session-toast-close))
+    (egfx-browser--session-toast-close))
   (let ((sec (if (memq section egfx-browser--hub-sections) section 'tabs)))
     (cond
      ((egfx-browser--popover-live-p)

@@ -769,6 +769,36 @@ cb_cookies_result (void *ctx, int64_t req_id, bool ok,
 	p->host->emit_event(p->surf, "cookies-result", kvs, 4);
 }
 
+static void
+cb_site_data_cleared (void *ctx, int64_t req_id, bool ok, const char *error)
+{
+	egfx_wv_prov_t *p = (egfx_wv_prov_t *) ctx;
+	if (!prov_alive(p))
+		return;
+	egfx_kv_t kvs[3] = {
+		{ "id",    mk_int(req_id) },
+		{ "ok",    mk_bool(ok) },
+		{ "error", mk_str_ref(error) },
+	};
+	p->host->emit_event(p->surf, "site-data-cleared", kvs, 3);
+}
+
+static void
+cb_cookies_list (void *ctx, int64_t req_id, bool ok,
+                 const char *json, const char *error)
+{
+	egfx_wv_prov_t *p = (egfx_wv_prov_t *) ctx;
+	if (!prov_alive(p))
+		return;
+	egfx_kv_t kvs[4] = {
+		{ "id",    mk_int(req_id) },
+		{ "ok",    mk_bool(ok) },
+		{ "json",  mk_str_ref(json ? json : "[]") },
+		{ "error", mk_str_ref(error) },
+	};
+	p->host->emit_event(p->surf, "cookies-list", kvs, 4);
+}
+
 /* Parse record-separated (\x1e) / unit-separated (\x1f) cookie payload:
    name \x1f value \x1f domain \x1f path \x1f expires \x1f secure \x1f httpOnly \x1f sameSite */
 static size_t
@@ -886,6 +916,8 @@ wv_prov_create (egfx_surface_t *surf, const egfx_host_api_t *host,
 		.on_audio_changed      = cb_audio_changed,
 		.on_export_result      = cb_export_result,
 		.on_cookies_result     = cb_cookies_result,
+		.on_site_data_cleared  = cb_site_data_cleared,
+		.on_cookies_list       = cb_cookies_list,
 	};
 	p->wv = egfx_wv_create(&raw, &cfg, &cbs, p);
 	free(overrides_buf);
@@ -1279,6 +1311,38 @@ wv_prov_call (void *user, const char *method,
 		return true;
 	}
 
+	if (strcmp(method, "clear-site-data") == 0) {
+		int64_t req_id = nargs >= 1 ? val_to_int64(&args[0], 0) : 0;
+		const char *origin = "";
+		const char *domain = "";
+		const char *types = "all";
+		char *tmp_o = NULL, *tmp_d = NULL, *tmp_t = NULL;
+		if (nargs >= 2 && args[1].kind != EGFX_VAL_NIL)
+			val_to_cstr(&args[1], &origin, &tmp_o);
+		if (nargs >= 3 && args[2].kind != EGFX_VAL_NIL)
+			val_to_cstr(&args[2], &domain, &tmp_d);
+		if (nargs >= 4 && args[3].kind != EGFX_VAL_NIL)
+			val_to_cstr(&args[3], &types, &tmp_t);
+		bool ok = egfx_wv_clear_site_data(p->wv, req_id, origin, domain, types);
+		free(tmp_o);
+		free(tmp_d);
+		free(tmp_t);
+		*out_result = mk_bool(ok);
+		return true;
+	}
+
+	if (strcmp(method, "get-cookies") == 0) {
+		int64_t req_id = nargs >= 1 ? val_to_int64(&args[0], 0) : 0;
+		const char *target = "";
+		char *tmp = NULL;
+		if (nargs >= 2 && args[1].kind != EGFX_VAL_NIL)
+			val_to_cstr(&args[1], &target, &tmp);
+		bool ok = egfx_wv_get_cookies(p->wv, req_id, target);
+		free(tmp);
+		*out_result = mk_bool(ok);
+		return true;
+	}
+
 	if (strcmp(method, "set-cookies") == 0) {
 		int64_t req_id = 0;
 		const char *payload = NULL;
@@ -1484,6 +1548,25 @@ f_native_register_egfx (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void
 	return e_sym(env, ok ? "t" : "nil");
 }
 
+static emacs_value
+f_native_delete_profile_store (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) data;
+	if (nargs < 1 || !env->is_not_nil(env, args[0]))
+		return e_sym(env, "nil");
+	ptrdiff_t sz = 0;
+	if (!env->copy_string_contents(env, args[0], NULL, &sz) || sz <= 0)
+		return e_sym(env, "nil");
+	char *buf = malloc((size_t) sz);
+	if (!buf)
+		return e_sym(env, "nil");
+	bool ok = false;
+	if (env->copy_string_contents(env, args[0], buf, &sz))
+		ok = egfx_wv_delete_profile_store(buf);
+	free(buf);
+	return e_sym(env, ok ? "t" : "nil");
+}
+
 static void
 bind_fn (emacs_env *env, const char *name, ptrdiff_t min_a, ptrdiff_t max_a,
          emacs_value (*fn)(emacs_env *, ptrdiff_t, emacs_value *, void *),
@@ -1515,6 +1598,9 @@ emacs_module_init (struct emacs_runtime *ert)
 	bind_fn(env, "egfx-browser--native-register-egfx", 1, 1,
 	        f_native_register_egfx,
 	        "Register the `egfx-webview' container provider with `egfx' via ABI-HANDLE.");
+	bind_fn(env, "egfx-browser--native-delete-profile-store", 1, 1,
+	        f_native_delete_profile_store,
+	        "Delete the OS-level persistent WebView data store for PROFILE-DIR.");
 
 	emacs_value feat[1] = { e_sym(env, "egfx-browser-webview") };
 	env->funcall(env, e_sym(env, "provide"), 1, feat);
