@@ -4,6 +4,7 @@
 
 ;;; Code:
 
+(require 'bytecomp)
 (require 'ert)
 (require 'json)
 (require 'egfx)
