@@ -44,8 +44,8 @@
       <br><sub><strong>egfx-browser</strong>：原生系统 WebView，默认 Safari 风格单行紧凑标签、Link Hints 与 Edit with Emacs</sub>
     </td>
     <td width="50%">
-      <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egfx-arcade.webp" alt="EGFX ARCADE 24 款精选作品 GPU 封面墙大厅" width="100%">
-      <br><sub><strong>EGFX ARCADE</strong>：24 款精选作品统一 GPU 封面墙、中英双语界面、即时搜索与真实时长统计</sub>
+      <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egfx-arcade.webp" alt="EGFX ARCADE 26 款精选作品 GPU 封面墙大厅" width="100%">
+      <br><sub><strong>EGFX ARCADE</strong>：26 款精选作品统一 GPU 封面墙、中英双语界面、即时搜索与真实时长统计</sub>
     </td>
   </tr>
   <tr>
@@ -80,15 +80,16 @@
 
 ### 游戏生态层（`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games)）
 
-全部 5 个分层协作的游戏包整体聚合投影到 **[emacs-gfx/egfx-games](https://github.com/emacs-gfx/egfx-games)**，玩家与开发者拉取这 1 个仓库就能获得完整游戏套件：
+全部 6 个分层协作的游戏包整体聚合投影到 **[emacs-gfx/egfx-games](https://github.com/emacs-gfx/egfx-games)**，玩家与开发者拉取这 1 个仓库就能获得完整游戏套件：
 
 | 层级 | 包名 | 目录 | 说明 |
 | --- | --- | --- | --- |
 | **L1 公共底座** | **`egfx-game`** | [`games/egfx-game`](games/egfx-game) | 60 Hz 2D GPU 游戏开发框架（Sprite Atlas、Tiled `.tmj` 地图碰撞、零 GC 固定粒子池、内置 5×7 像素点阵字 `egfx-game-draw-text`、JSON 存档、保存即热重载、`M-x egfx-new-game`）、共享 `egfx-game-shell`（会话登记、时长追踪、解耦老板键）、`egfx-game-i18n`（`egfx-game-language`）、居中说明与改键弹窗，内置 *Starlight Meadow* 与 *Neon Survivors* 两款 60 FPS GPU 作品 |
 | **L2 运行时** | **`egfx-retro`** | [`games/egfx-retro`](games/egfx-retro) | 原生 Libretro 复古主机宿主，内置 12 个官方核心与 9 款开源作品一键安装（支持多文件压缩包与免 ROM 核心），提供 Core Options v2、原生键盘回调、30 秒脏 SRAM 自动保存、CRT/LCD 滤镜（`V`）、可视化 `.tiff` 存档槽位（`S`）、4 路手柄与倒带 |
 | **L2 运行时** | **`egfx-doom`** | [`games/egfx-doom`](games/egfx-doom) | 原生 C 3D DOOM / *Freedoom*（Phase 1 与 Phase 2）射击宿主，集成纯 C MUS/FM（OPL2 风格）背景音乐合成器与 16 声道 DMX 音效、Pointer Lock 鼠标转向、手柄、`-file` PWAD 模组加载（`egfx-doom-play-pwad`）与一键下载 *Freedoom* WAD |
+| **L2 运行时** | **`egfx-tyrian`** | [`games/egfx-tyrian`](games/egfx-tyrian) | 零 SDL2 依赖纯 C 原生 **OpenTyrian** 纵版卷轴空战射击宿主（基于 `egfx_abi.h` v3），原生 320×200 VGA 像素输出、真实 AdLib OPL2 FM 合成配乐与数字音效直通 `egfx-audio`，支持键盘/鼠标/手柄与一键下载免费版 Tyrian 2.1 数据包 |
 | **L2 运行时** | **`egfx-bevy`** | [`games/egfx-bevy`](games/egfx-bevy) | 零拷贝 Rust Bevy 0.15 ECS 3D 宿主，内置 5+ 关卡 3D 动作游戏 *Prism Orbit*（`M-x egfx-bevy-play`），支持跟随视角移动、水晶连击、巡逻哨兵与 Emacs 侧边实时 ECS 关卡编辑器（`*egfx-bevy-ecs*`） |
-| **L3 统一大厅** | **`egfx-arcade`** | [`games/egfx-arcade`](games/egfx-arcade) | **EGFX ARCADE** 24 款双语精选作品统一 GPU 封面墙启动器：一体式 GPU 顶栏、分类筛选、即时搜索、收藏与真实游玩时长、解耦老板键，内置基于可选 `egfx-browser` 的 WebGL2/WASM 运行器（固定 `47890` 端口纯 Elisp COOP/COEP 本地服，支持 HTTP `Range`、`.gz`/`.br` 与持久化 `localStorage`/`IndexedDB`） |
+| **L3 统一大厅** | **`egfx-arcade`** | [`games/egfx-arcade`](games/egfx-arcade) | **EGFX ARCADE** 26 款双语精选作品统一 GPU 封面墙启动器：一体式 GPU 顶栏、分类筛选、即时搜索、收藏与真实游玩时长、解耦老板键，内置基于可选 `egfx-browser` 的 WebGL2/WASM 运行器（固定 `47890` 端口纯 Elisp COOP/COEP 本地服，支持 5 款开源 HTML5/WASM 作品一键离线安装、HTTP `Range`、`.gz`/`.br` 与持久化 `localStorage`/`IndexedDB`） |
 
 ## 快速开始
 

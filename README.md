@@ -44,8 +44,8 @@ All packages depend exclusively on stock GNU Emacs 29.1+ (zero external UI frame
       <br><sub><strong>egfx-browser</strong> — Native OS WebView with Safari-style compact inline tabs, Link Hints, and Edit with Emacs</sub>
     </td>
     <td width="50%">
-      <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egfx-arcade.webp" alt="EGFX ARCADE — 24-title GPU cover-wall launcher inside GNU Emacs" width="100%">
-      <br><sub><strong>EGFX ARCADE</strong> — Unified 24-title GPU cover-wall launcher with bilingual UI, instant search, and playtime tracking</sub>
+      <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egfx-arcade.webp" alt="EGFX ARCADE — 26-title GPU cover-wall launcher inside GNU Emacs" width="100%">
+      <br><sub><strong>EGFX ARCADE</strong> — Unified 26-title GPU cover-wall launcher with bilingual UI, instant search, and playtime tracking</sub>
     </td>
   </tr>
   <tr>
@@ -80,15 +80,16 @@ Development, issues, and pull requests happen in this monorepo (`emacs-gfx/emacs
 
 ### Game Ecosystem (`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games))
 
-All five layered game packages project together to **[emacs-gfx/egfx-games](https://github.com/emacs-gfx/egfx-games)** so players and game authors install the complete suite from one repository:
+All six layered game packages project together to **[emacs-gfx/egfx-games](https://github.com/emacs-gfx/egfx-games)** so players and game authors install the complete suite from one repository:
 
 | Layer | Package | Path | Description |
 | --- | --- | --- | --- |
 | **L1 Foundation** | **`egfx-game`** | [`games/egfx-game`](games/egfx-game) | 60 Hz 2D GPU game framework (Sprite Atlases, Tiled `.tmj` tilemaps, zero-GC fixed particle pools, built-in 5×7 pixel text `egfx-game-draw-text`, JSON saves, hot-reload, `M-x egfx-new-game`), shared `egfx-game-shell` (session registry, playtime tracking, decoupled Boss Key), `egfx-game-i18n` (`egfx-game-language`), modal guide & arrow-first key customizer, and two built-in 60 FPS GPU games: *Starlight Meadow* and *Neon Survivors* |
 | **L2 Runtime** | **`egfx-retro`** | [`games/egfx-retro`](games/egfx-retro) | Native Libretro console host supporting 12 official cores and 9 curated free/open-source games (1-click multi-file & ROM-less installer), Core Options v2, keyboard callback, 30s dirty SRAM auto-save, CRT/LCD shaders (`V`), visual `.tiff` save-slot picker (`S`), 4-port Gamepad, and rewind |
 | **L2 Runtime** | **`egfx-doom`** | [`games/egfx-doom`](games/egfx-doom) | Native C 3D DOOM / *Freedoom* (Phase 1 & Phase 2) FPS host with Pointer Lock mouse turning, Gamepad, pure-C MUS/FM (OPL2-style) background music + 16-channel DMX digital SFX, `-file` PWAD loading (`egfx-doom-play-pwad`), and 1-click *Freedoom* WAD download |
+| **L2 Runtime** | **`egfx-tyrian`** | [`games/egfx-tyrian`](games/egfx-tyrian) | Zero-SDL native C **OpenTyrian** vertical shoot-'em-up host over `egfx_abi.h` v3 with crisp 320×200 VGA output, authentic AdLib OPL2 FM music & digital SFX over `egfx-audio`, keyboard + mouse + Gamepad, and 1-click freeware Tyrian 2.1 data installer |
 | **L2 Runtime** | **`egfx-bevy`** | [`games/egfx-bevy`](games/egfx-bevy) | Zero-copy Rust Bevy 0.15 ECS 3D host featuring playable 5+ stage arcade game *Prism Orbit* (`M-x egfx-bevy-play`) with camera-relative controls, combo crystals, crimson sentinels, and real-time Emacs ECS level editing (`*egfx-bevy-ecs*`) |
-| **L3 Hub** | **`egfx-arcade`** | [`games/egfx-arcade`](games/egfx-arcade) | **EGFX ARCADE** unified 24-title bilingual GPU cover-wall launcher with integrated GPU top bar, category filters, instant search, favorites, real playtime tracking, decoupled Boss Key, and built-in WebGL2/WASM runner (fixed-port `47890` COOP/COEP localhost server with HTTP `Range`, `.gz`/`.br`, and persistent `localStorage`/`IndexedDB`) |
+| **L3 Hub** | **`egfx-arcade`** | [`games/egfx-arcade`](games/egfx-arcade) | **EGFX ARCADE** unified 26-title bilingual GPU cover-wall launcher with integrated GPU top bar, category filters, instant search, favorites, real playtime tracking, decoupled Boss Key, and built-in WebGL2/WASM runner (fixed-port `47890` COOP/COEP localhost server with 1-click offline archive installer for open-source HTML5/WASM titles, HTTP `Range`, `.gz`/`.br`, and persistent `localStorage`/`IndexedDB`) |
 
 ## Quick Start
 
@@ -103,7 +104,7 @@ Install any package directly with Emacs's built-in `package.el` from **`https://
 (package-initialize)
 ;; M-x package-refresh-contents RET
 ;; M-x package-install RET egfx-browser RET   ;; native browser (+ egfx)
-;; M-x package-install RET egfx-arcade RET    ;; full game suite (+ egfx/audio/wgpu/game/retro/doom)
+;; M-x package-install RET egfx-arcade RET    ;; full game suite (+ egfx/audio/wgpu/game/retro/doom/tyrian)
 ;; M-x egfx-install-all-native RET            ;; 1-click install all SHA-256 verified prebuilt native modules
 ```
 

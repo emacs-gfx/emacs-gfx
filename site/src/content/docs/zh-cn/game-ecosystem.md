@@ -1,11 +1,11 @@
 ---
 title: 游戏生态与 EGFX ARCADE
-description: 面向 GNU Emacs 的原生 GPU 游戏引擎、音频混音器、四大内容源、24 款精选作品 EGFX ARCADE 封面墙启动器与预编译分发体系。
+description: 面向 GNU Emacs 的原生 GPU 游戏引擎、音频混音器、四大内容源、26 款精选作品 EGFX ARCADE 封面墙启动器与预编译分发体系。
 ---
 
 Emacs GFX 为原版 **GNU Emacs 29.1+** 提供完整的跨平台原生游戏生态，三端直连系统现代图形栈（macOS Metal、Windows Direct3D 11 / 12、Linux Vulkan），支持 60 FPS 硬件渲染、原生低延迟音频与原生手柄，全程零 OpenGL。
 
-![EGFX ARCADE 24 款双语精选作品统一 GPU 封面墙启动器](/showcase/egfx-arcade.webp)
+![EGFX ARCADE 26 款双语精选作品统一 GPU 封面墙启动器](/showcase/egfx-arcade.webp)
 
 ## 四层生态架构
 
@@ -13,8 +13,8 @@ Emacs GFX 为原版 **GNU Emacs 29.1+** 提供完整的跨平台原生游戏生�
 | --- | --- | --- |
 | **L0 纯底层底座（`packages/`）** | `egfx`、`egfx-audio`、`egfx-wgpu` | 与游戏无关的通用基础设施：原生 GPU 合成器、子视图容器、几何同步合并（`egfx-with-sync-inhibited`）、焦点接管（`egfx-grab-focus`）、统一 USB HID 键码表（`egfx-hid-code`）、统一动态库加载器（`egfx-load-native-module`）、多镜像预编译下载器（`egfx-install-all-native`）、Pointer Lock、原生手柄、零依赖 32 声道 WAV/OGG/Vorbis/合成混音器（`egfx-audio`）与 Rust `wgpu` 2.0 后端。 |
 | **L1 游戏公共底座（`games/`）** | `egfx-game` | 纯 Elisp 游戏公共层：`egfx-game-shell`（会话登记、扣减暂停时间的游玩时长钩子 `egfx-game-playtime-hook`、解耦全局老板键 `egfx-game-shell-boss-key`、共享 `header-line` 按钮）、`egfx-game-i18n`（`egfx-game-language` `'auto`/`'en`/`'zh-cn`、`egfx-game-t`）、居中说明弹窗（`egfx-game-guide-show`）、方向键优先改键引擎（`egfx-game-keys-register` / `egfx-game-keys-customize`）、60 Hz 2D 引擎（5×7 像素点阵字 `egfx-game-draw-text`、零 GC 固定粒子池），内置 *Starlight Meadow* 与 *Neon Survivors*。 |
-| **L2 正交原生后端（`games/`）** | `egfx-retro`、`egfx-doom`、`egfx-bevy` | 三套互不依赖的原生 C / Rust 引擎宿主，各自携带独立动态库并接入 `egfx-game-shell`、`egfx-game-i18n` 与 `egfx-game-keys`。 |
-| **L3 统一大厅（`games/`）** | `egfx-arcade` | **EGFX ARCADE** 全窗口 24 款双语 16:9 封面墙启动器：一体式 62 px GPU 顶栏、基于可选 `egfx-browser` 的 WebGL2/HTML5 托管器（固定 `47890` 端口 COOP/COEP 本地服）、收藏与真实游玩时长统计（`:seconds`）与解耦全局老板键。 |
+| **L2 正交原生后端（`games/`）** | `egfx-retro`、`egfx-doom`、`egfx-tyrian`、`egfx-bevy` | 四套互不依赖的原生 C / Rust 引擎宿主，各自携带独立动态库并接入 `egfx-game-shell`、`egfx-game-i18n` 与 `egfx-game-keys`。 |
+| **L3 统一大厅（`games/`）** | `egfx-arcade` | **EGFX ARCADE** 全窗口 26 款双语 16:9 封面墙启动器：一体式 62 px GPU 顶栏、基于可选 `egfx-browser` 的 WebGL2/HTML5 托管器（固定 `47890` 端口 COOP/COEP 本地服与 5 款开源作品一键离线安装）、收藏与真实游玩时长统计（`:seconds`）与解耦全局老板键。 |
 
 ## 四大内容源
 
@@ -34,14 +34,15 @@ Emacs GFX 为原版 **GNU Emacs 29.1+** 提供完整的跨平台原生游戏生�
 
 内置在 `egfx-arcade` 中，基于可选 `egfx-browser` 的无边框原生 WebView（`WKWebView` / `WebView2` / `WebKitGTK`）直接运行在线网页与本地离线游戏包：
 
-- **固定端口纯 Elisp 本地服务器**：把 `egfx-arcade-webgame-directory` 中的 HTML5 / Godot 4 Web / Unity WebGL / PICO-8 目录挂载在 `egfx-arcade-webgame-server-port`（默认 `47890`，被占时自动顺延最多 15 个端口至 `47905`）下的固定 `/games/<slug>/...` 路径，重启 Emacs 仍保持同一 HTTP Origin，使 `localStorage` 与 `IndexedDB` 存档永久留存。
+- **固定端口纯 Elisp 本地服务器与一键离线安装**：把 `egfx-arcade-webgame-directory` 中的 HTML5 / Godot 4 Web / Unity WebGL / PICO-8 目录挂载在 `egfx-arcade-webgame-server-port`（默认 `47890`，被占时自动顺延最多 15 个端口至 `47905`）下的固定 `/games/<slug>/...` 路径，重启 Emacs 仍保持同一 HTTP Origin，让 `localStorage` 与 `IndexedDB` 存档永久留存。5 款开源精选作品（*Spelunky Classic HD*、*Sandspiel*、*A Dark Room*、*HexGL*、*2048*）支持 `M-x egfx-arcade-webgame-install` 一键离线安装，并自动剔除广告统计脚本、改写相对 WASM 路径。
 - **现代 WASM 传输能力**：自动附带 `Cross-Origin-Opener-Policy: same-origin`、`Cross-Origin-Embedder-Policy: require-corp` 与 `application/wasm` 响应头（开箱支持 `SharedArrayBuffer`），支持 HTTP `Range` 分片请求（`206` / `416`）、`.gz`/`.br` 预压缩资源识别、256 KiB 非阻塞分块流式传输与严格路径穿越拦截。
 
-### 3. 原生 C / Rust 成熟引擎（`egfx-doom`、`egfx-bevy`）
+### 3. 原生 C / Rust 成熟引擎（`egfx-doom`、`egfx-tyrian`、`egfx-bevy`）
 
-以零回读拷贝方式直接挂载成熟 C 与 Rust 3D 引擎：
+以零回读拷贝方式直接挂载成熟 C 与 Rust 原生引擎：
 
 - **`egfx-doom`**：基于可移植 `doomgeneric` 的原生 3D FPS 引擎，集成纯 C **MUS/FM（16 复音双算子 OPL2 风格）背景音乐合成器**与 16 声道 **DMX 数字音效**（直通 `egfx-audio`）、Pointer Lock 鼠标转向与原生手柄，支持一键下载 **Freedoom: Phase 1 与 Phase 2** 开源 WAD（`M-x egfx-doom-install-freedoom`）与 `-file` 自定义 PWAD 模组加载（`M-x egfx-doom-play-pwad`）。
+- **`egfx-tyrian`**：零 SDL2 依赖纯 C 原生 **OpenTyrian**（`v2.1.20260913`）纵版卷轴空战射击引擎，直连 `egfx_abi.h` v3 输出清晰 320×200 VGA 画面，内置真实 **AdLib OPL2 FM 合成音乐与 8 声道数字音效**（直通 `egfx-audio`），支持键盘/鼠标/手柄、暂停补偿虚拟时钟与一键安装免费版 **Tyrian 2.1** 数据包（`M-x egfx-tyrian-install-data`）。
 - **`egfx-bevy`**：链接真实 **Bevy 0.15 ECS**（`World` / `Schedule` / `Query`）与 `egfx-wgpu-core` Rust `rlib`，零拷贝输出 3D Metal / D3D12 / Vulkan 画面。内置 5+ 关卡 3D 动作游戏 ***Prism Orbit***（`M-x egfx-bevy-play`），支持跟随轨道视角移动、棱镜水晶连击、猩红巡逻哨兵，在 Emacs 中按 `c` 生成水晶、`h` 生成哨兵、`s` 生成方块、`i` 打开实时侧边编辑器 `*egfx-bevy-ecs*`。
 
 ### 4. Emacs 实时热重载 60 FPS GPU 游戏（`egfx-game`）
@@ -55,19 +56,20 @@ Emacs GFX 为原版 **GNU Emacs 29.1+** 提供完整的跨平台原生游戏生�
 
 ## EGFX ARCADE（`egfx-arcade`）
 
-全部 5 个游戏包（`egfx-game`、`egfx-retro`、`egfx-doom`、`egfx-bevy`、`egfx-arcade`）聚合投影在 **[`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games)**。运行 `M-x egfx-arcade` 即可在 16:9 封面墙中浏览、安装并启动 **24 款双语精选作品**：
+全部 6 个游戏包（`egfx-game`、`egfx-retro`、`egfx-doom`、`egfx-tyrian`、`egfx-bevy`、`egfx-arcade`）聚合投影在 **[`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games)**。运行 `M-x egfx-arcade` 即可在 16:9 封面墙中浏览、安装并启动 **26 款双语精选作品**：
 
 ```elisp
 M-x egfx-arcade
 ```
 
-| 层级 / 引擎 | 精选作品（共 24 款） |
+| 层级 / 引擎 | 精选作品（共 26 款） |
 | --- | --- |
 | **L1 `egfx-game`（2 款）** | *Starlight Meadow*、*Neon Survivors* |
 | **L2 `egfx-doom`（2 款）** | *Freedoom: Phase 1*、*Freedoom: Phase 2* |
+| **L2 `egfx-tyrian`（1 款）** | *OpenTyrian* |
 | **L2 `egfx-bevy`（1 款）** | *Prism Orbit 3D* |
 | **L2 `egfx-retro`（9 款）** | *Celeste Classic*、*Apotris*、*Cave Story*、*LibreQuake*、*Celeste Classic 2*、*Beneath a Steel Sky*、*Tobu Tobu Girl Deluxe*、*uCity*、*Mr. Boom* |
-| **L3 WebGL2 / HTML5（10 款）** | *Slow Roads*、*Townscaper*、*PolyTrack*、*Sandspiel*、*shapez*、*TETR.IO*、*Lichess*、*A Dark Room*、*HexGL*、*2048* |
+| **L3 WebGL2 / HTML5（11 款）** | *Slow Roads*、*Townscaper*、*PolyTrack*、*Sandspiel*（离线）、*Spelunky Classic HD*（离线）、*shapez*、*TETR.IO*、*Lichess*、*A Dark Room*（离线）、*HexGL*（离线）、*2048*（离线） |
 
 - **一体式双语 GPU 顶栏与底部详情栏**：顶部 62 px GPU 导航栏集成 `EGFX ARCADE` 标识、带实时计数的分段筛选（`全部` / `本地` / `网页` / `收藏` 或 `All` / `Local` / `Web` / `Fav`）、带清除按钮的搜索框（`/`）与 `按键` / `隐藏` 快捷操作；设置 `egfx-game-language`（`'auto` / `'en` / `'zh-cn`）统一切换双语文案。
 - **真实游玩时长统计**：游戏关闭或刷新时经 `egfx-game-playtime-hook` 自动结算扣减暂停时间后的游玩秒数，以 `:seconds` 持久化到 `~/.emacs.d/egfx-arcade/library.json`。
@@ -81,7 +83,7 @@ M-x egfx-arcade
 
 ## egfx 归档源与预编译分发
 
-全部 7 个原生动态模块（`egfx`、`egfx-audio`、`egfx-wgpu`、`egfx-browser`、`egfx-retro`、`egfx-doom`、`egfx-bevy`）均已纳入 `native-modules.yml` 三端 CI 矩阵（macOS `arm64` + `x86_64`、Linux `x86_64` + `arm64`、Windows `x86_64`），编译后自动执行 `module-load` 冒烟校验并产出 SHA-256 清单。
+全部 8 个原生动态模块（`egfx`、`egfx-audio`、`egfx-wgpu`、`egfx-browser`、`egfx-retro`、`egfx-doom`、`egfx-tyrian`、`egfx-bevy`）均已纳入 `native-modules.yml` 三端 CI 矩阵（macOS `arm64` + `x86_64`、Linux `x86_64` + `arm64`、Windows `x86_64`），编译后自动执行 `module-load` 冒烟校验并产出 SHA-256 清单。
 
 未安装 C / Rust 编译器的用户可直接从 egfx 归档源安装并一键拉取全部预编译模块：
 
