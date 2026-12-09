@@ -100,6 +100,20 @@ bool        egfx_wv_url_scheme_key (const char *url, char *out, size_t out_cap);
 const char *egfx_wv_scheme_policy_resolve (const egfx_wv_scheme_policy_t *p,
                                            const char *url);
 
+/* Return true when URL is an interactive OAuth/SSO popup endpoint (e.g.,
+   Google Identity Services, OAuth2 authorize, Apple/Microsoft/GitHub login)
+   that requires a linked `window.opener` popup rather than a detached tab. */
+bool        egfx_wv_is_auth_popup_url (const char *url);
+
+/* Classify whether a new-window request should open as a linked native popup
+   window (preserving `window.opener`, `postMessage`, and `window.close()`)
+   instead of a detached Emacs browser tab. */
+bool        egfx_wv_should_open_popup (const char *url,
+                                       bool has_size,
+                                       bool has_pos,
+                                       bool show_toolbar,
+                                       bool is_link_click);
+
 #ifdef __cplusplus
 }
 #endif

@@ -223,6 +223,11 @@ FORCE is non-nil."
       (egfx-browser--popup-center-frame frame anchor-window margin)
       (when (and reveal (not (frame-visible-p frame)))
         (make-frame-visible frame)
+        ;; On GTK3/X11/Windows, reusing a hidden child frame after a newer tab
+        ;; created a sibling WebView widget leaves the child frame below the new
+        ;; WebView unless explicitly restacked above its siblings.
+        (unless (eq system-type 'darwin)
+          (ignore-errors (raise-frame frame)))
         (when (and (framep parent) (frame-live-p parent)
                    (eq (selected-frame) frame))
           (select-frame parent))

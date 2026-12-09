@@ -1,0 +1,2298 @@
+/* egfx-clip-engine.js --- Live-DOM pre-pass, Defuddle integration, Markdown/Org/Reader serializers.
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+(function (root) {
+  'use strict';
+
+  if (root.__egfxClipEngine && root.__egfxClipEngine.version === 2) {
+    return;
+  }
+
+  var BLOCK_TAGS = {
+    DIV: 1, P: 1, PRE: 1, BLOCKQUOTE: 1, LI: 1, TR: 1,
+    H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1,
+    SECTION: 1, ARTICLE: 1, MAIN: 1, ASIDE: 1, NAV: 1,
+    HEADER: 1, FOOTER: 1, ADDRESS: 1, HGROUP: 1, SEARCH: 1,
+    FIELDSET: 1, DIALOG: 1, FORM: 1,
+    FIGURE: 1, FIGCAPTION: 1, DT: 1, DD: 1, HR: 1,
+    TABLE: 1, UL: 1, OL: 1, DL: 1, DETAILS: 1, SUMMARY: 1
+  };
+
+  var BLOCK_DESCENDANT_SEL = 'h1,h2,h3,h4,h5,h6,p,pre,table,ul,ol,dl,blockquote,hr,figure,details,div,section,article,main,aside';
+
+  function isBlockOrContainsBlock(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (BLOCK_TAGS[el.tagName]) return true;
+    var tag = el.tagName.toLowerCase();
+    if (tag === 'a' || tag === 'math' || tag === 'svg' || tag === 'code') return false;
+    return !!(el.querySelector && el.querySelector(BLOCK_DESCENDANT_SEL));
+  }
+
+  var LANG_SKIP = {
+    none: 1, nohighlight: 1, 'no-highlight': 1, 'default': 1, undefined: 1,
+    'null': 1, notranslate: 1, code: 1, pre: 1, wrap: 1, block: 1,
+    line: 1, lines: 1, source: 1, highlight: 1, frame: 1, terminal: 1,
+    plaintext: 1, text: 1, plain: 1
+  };
+
+  var CODE_LANG_WORDS = {
+    bash: 1, c: 1, clojure: 1, cmake: 1, cpp: 1, 'c++': 1, csharp: 1, css: 1,
+    dart: 1, diff: 1, dockerfile: 1, elisp: 1, elixir: 1, elm: 1, erlang: 1,
+    go: 1, golang: 1, graphql: 1, groovy: 1, haskell: 1, html: 1, ini: 1,
+    java: 1, javascript: 1, js: 1, json: 1, jsx: 1, julia: 1, kotlin: 1,
+    latex: 1, lean: 1, lisp: 1, lua: 1, makefile: 1, markdown: 1, md: 1,
+    nix: 1, objc: 1, ocaml: 1, perl: 1, php: 1, powershell: 1, python: 1,
+    py: 1, r: 1, ruby: 1, rb: 1, rust: 1, rs: 1, scala: 1, scheme: 1,
+    scss: 1, sh: 1, shell: 1, sql: 1, swift: 1, tex: 1, toml: 1, ts: 1,
+    tsx: 1, typescript: 1, vim: 1, wasm: 1, xml: 1, yaml: 1, yml: 1, zig: 1
+  };
+
+  var WIDTH_DESC_RE = /^(\d+)w,?$/;
+  var DENSITY_DESC_RE = /^\d+(?:\.\d+)?x,?$/;
+
+  function isDangerousUrl(url) {
+    if (!url) return true;
+    var s = String(url).replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+    return s.indexOf('javascript:') === 0 ||
+      s.indexOf('vbscript:') === 0 ||
+      s.indexOf('data:text/html') === 0;
+  }
+
+  function resolveUrl(raw, baseUrl) {
+    if (!raw) return '';
+    var s = String(raw).trim();
+    if (!s || isDangerousUrl(s)) return '';
+    if (/^(?:https?:|mailto:|ftp:)/i.test(s)) return s;
+    if (s.charAt(0) === '#') return s;
+    if (!baseUrl) return s;
+    try {
+      var u = new URL(s, baseUrl).href;
+      return isDangerousUrl(u) ? '' : u;
+    } catch (_e) {
+      return s;
+    }
+  }
+
+  function getBestImageSrc(img, baseUrl) {
+    if (!img || !img.getAttribute) return '';
+    var srcset = img.getAttribute('srcset') || img.getAttribute('data-srcset') || '';
+    if (srcset) {
+      var bestUrl = '';
+      var bestWidth = 0;
+      var tokens = srcset.trim().split(/\s+/);
+      var urlParts = [];
+      for (var i = 0; i < tokens.length; i++) {
+        var tok = tokens[i];
+        var wm = tok.match(WIDTH_DESC_RE);
+        if (wm) {
+          var w = parseInt(wm[1], 10);
+          if (urlParts.length > 0 && w > bestWidth) {
+            var cand = urlParts.join(' ').replace(/^,\s*/, '');
+            if (cand && !isDangerousUrl(cand)) {
+              bestWidth = w;
+              bestUrl = cand;
+            }
+          }
+          urlParts = [];
+        } else if (DENSITY_DESC_RE.test(tok)) {
+          urlParts = [];
+        } else {
+          urlParts.push(tok);
+        }
+      }
+      if (bestUrl) return resolveUrl(bestUrl, baseUrl);
+    }
+    var src = img.getAttribute('src') ||
+      img.getAttribute('data-src') ||
+      img.getAttribute('data-original') ||
+      img.getAttribute('data-lazy-src') || '';
+    return resolveUrl(src, baseUrl);
+  }
+
+  function trimCode(s) {
+    return String(s || '')
+      .replace(/\r\n?/g, '\n')
+      .replace(/\u00a0/g, ' ')
+      .replace(/[\u200b\ufeff]/g, '')
+      .replace(/^(?:[ \t]*\n)+/, '')
+      .replace(/[ \t\n]+$/, '');
+  }
+
+  function cleanLang(raw) {
+    var s = String(raw || '').trim().toLowerCase();
+    if (!s || LANG_SKIP[s] || !/^[a-z0-9_+.#-]+$/.test(s)) return '';
+    return s;
+  }
+
+  function langFromEl(el) {
+    if (!el || el.nodeType !== 1 || !el.getAttribute) return '';
+    var a = el.getAttribute('data-language') ||
+      el.getAttribute('data-lang') ||
+      el.getAttribute('data-code-language') ||
+      el.getAttribute('language');
+    if (a) {
+      var ca = cleanLang(a);
+      if (ca) return ca;
+    }
+    var cls = typeof el.className === 'string' ? el.className : '';
+    if (!cls) return '';
+    var m = cls.match(/(?:^|\s)(?:language|lang)-([A-Za-z0-9_+.#-]+)/i) ||
+      cls.match(/(?:^|\s)highlight-source-([A-Za-z0-9_+.#-]+)/i) ||
+      cls.match(/(?:^|\s)code-snippet__([A-Za-z0-9_+.#-]+)/i) ||
+      cls.match(/(?:^|\s)sourceCode\s+([A-Za-z0-9_+.#-]+)/i) ||
+      cls.match(/brush:\s*([A-Za-z0-9_+.#-]+)/i);
+    if (m) {
+      var cm = cleanLang(m[1]);
+      if (cm) return cm;
+    }
+    var hm = cls.match(/(?:^|\s)highlight-([A-Za-z0-9_+.#-]+)/i);
+    if (hm) {
+      var ch = cleanLang(hm[1]);
+      if (ch) return ch;
+    }
+    return '';
+  }
+
+  function detectCodeLang(el) {
+    if (!el || el.nodeType !== 1) return '';
+    var cand = langFromEl(el);
+    if (cand) return cand;
+    var cd = el.querySelector && (el.querySelector('code[data-lang], code[data-language], code[class*="language-"]') || el.querySelector('code'));
+    if (cd) {
+      cand = langFromEl(cd);
+      if (cand) return cand;
+    }
+    var p = el.parentElement;
+    for (var d = 0; d < 5 && p; d++, p = p.parentElement) {
+      if (p.tagName === 'ARTICLE' || p.tagName === 'MAIN' || p.tagName === 'BODY' || p.tagName === 'SECTION') break;
+      cand = langFromEl(p);
+      if (cand) return cand;
+    }
+    // Check CodeMirror / fenced-card header label siblings (e.g. ChatGPT)
+    if (el.matches && el.matches('.cm-content, .CodeMirror-code')) {
+      var container = el.parentElement;
+      for (var c = 0; c < 4 && container && container.tagName !== 'BODY'; c++, container = container.parentElement) {
+        if (container.children && container.children.length <= 4) {
+          var divs = container.querySelectorAll('div, span');
+          for (var j = 0; j < divs.length; j++) {
+            var dv = divs[j];
+            if (dv.contains(el) || el.contains(dv)) continue;
+            var lbl = (dv.textContent || '').trim().toLowerCase();
+            if (lbl && CODE_LANG_WORDS[lbl]) return lbl;
+          }
+        }
+      }
+    }
+    return '';
+  }
+
+  function longestBacktickRun(text) {
+    var maxRun = 0;
+    var re = /`+/g;
+    var m;
+    while ((m = re.exec(text)) !== null) {
+      if (m[0].length > maxRun) maxRun = m[0].length;
+    }
+    return maxRun;
+  }
+
+  function formatFencedCodeMd(code, lang) {
+    var clean = trimCode(code);
+    var safeLang = cleanLang(lang);
+    var fence = '`'.repeat(Math.max(3, longestBacktickRun(clean) + 1));
+    return '\n\n' + fence + safeLang + '\n' + clean + '\n' + fence + '\n\n';
+  }
+
+  function parseHtmlFragment(doc, html) {
+    if (root.DOMParser) {
+      try {
+        var parsed = new root.DOMParser().parseFromString('<div id="__egfx_frag_root">' + html + '</div>', 'text/html');
+        var holder = parsed && parsed.getElementById('__egfx_frag_root');
+        if (holder) return holder;
+      } catch (_e) {}
+    }
+    var div = doc.createElement('div');
+    div.innerHTML = html;
+    return div;
+  }
+
+  function serializeChildren(el) {
+    if (!el) return '';
+    if (typeof el.innerHTML === 'string') return el.innerHTML;
+    var out = '';
+    for (var i = 0; i < el.childNodes.length; i++) {
+      var ch = el.childNodes[i];
+      if (ch.nodeType === 3) out += ch.nodeValue || '';
+      else if (ch.nodeType === 1 && typeof ch.outerHTML === 'string') out += ch.outerHTML;
+    }
+    return out;
+  }
+
+  function transformOutsideCodeFences(text, fn) {
+    var lines = String(text || '').split('\n');
+    var out = [];
+    var buf = [];
+    var fenceChar = '';
+    var fenceLen = 0;
+    function flush() {
+      if (buf.length) {
+        out.push(fn(buf.join('\n')));
+        buf = [];
+      }
+    }
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (!fenceChar) {
+        var open = line.match(/^[ \t]*(`{3,}|~{3,})/);
+        if (open) {
+          flush();
+          fenceChar = open[1].charAt(0);
+          fenceLen = open[1].length;
+          out.push(line);
+        } else {
+          buf.push(line);
+        }
+      } else {
+        out.push(line);
+        var closeRe = new RegExp('^[ \\t]*' + fenceChar + '{' + fenceLen + ',}[ \\t]*$');
+        if (closeRe.test(line)) {
+          fenceChar = '';
+          fenceLen = 0;
+        }
+      }
+    }
+    flush();
+    return out.join('\n');
+  }
+
+  // -------------------------------------------------------------------------
+  // 1. Live-DOM Pre-Pass (Zero Mutation of Live Document)
+  // -------------------------------------------------------------------------
+
+  function prepareWorkDocument(liveDoc) {
+    var workDoc = liveDoc.cloneNode(true);
+    var origMap = new WeakMap();
+    var dirtySet = new WeakSet();
+    var excludedSet = new WeakSet();
+    var preservedCodeMap = {};
+    var preservedSeq = 0;
+
+    if (liveDoc.documentElement && workDoc.documentElement) {
+      origMap.set(workDoc.documentElement, liveDoc.documentElement);
+    }
+
+    function markDirty(el) {
+      var p = el;
+      while (p && !dirtySet.has(p)) {
+        dirtySet.add(p);
+        p = p.parentNode;
+      }
+    }
+
+    function removeNode(el) {
+      if (el && el.parentNode) {
+        markDirty(el.parentNode);
+        el.parentNode.removeChild(el);
+      }
+    }
+
+    function mapSubtree(origRoot, cloneRoot) {
+      if (!origRoot || !cloneRoot || !origRoot.querySelectorAll || !cloneRoot.querySelectorAll) return;
+      var oAll = origRoot.querySelectorAll('*');
+      var cAll = cloneRoot.querySelectorAll('*');
+      if (oAll.length !== cAll.length) return;
+      for (var i = 0; i < oAll.length; i++) {
+        origMap.set(cAll[i], oAll[i]);
+      }
+    }
+
+    function getCS(el) {
+      var oe = origMap.get(el);
+      if (!oe || oe.nodeType !== 1) return null;
+      var view = liveDoc.defaultView || (typeof window !== 'undefined' ? window : null);
+      if (!view || typeof view.getComputedStyle !== 'function') return null;
+      try {
+        return view.getComputedStyle(oe);
+      } catch (_e) {
+        return null;
+      }
+    }
+
+    function isRendered(oe) {
+      return !!(oe && oe.isConnected && typeof oe.getClientRects === 'function' && oe.getClientRects().length > 0);
+    }
+
+    function isUnselectable(el) {
+      var cs = getCS(el);
+      if (!cs) return false;
+      var us = cs.userSelect || cs.webkitUserSelect || '';
+      return us === 'none';
+    }
+
+    function hasSelectableText(node) {
+      if (!node || excludedSet.has(node)) return false;
+      if (node.nodeType === 3) {
+        return !!(node.nodeValue && /\S/.test(node.nodeValue) && !isUnselectable(node.parentElement));
+      }
+      if (node.nodeType !== 1) return false;
+      for (var i = 0; i < node.childNodes.length; i++) {
+        if (hasSelectableText(node.childNodes[i])) return true;
+      }
+      return false;
+    }
+
+    function markUnselectableInCode(codeRoot) {
+      var sel = hasSelectableText(codeRoot);
+      var els = codeRoot.querySelectorAll('*');
+      for (var k = 0; k < els.length; k++) {
+        var el = els[k];
+        if (excludedSet.has(el)) continue;
+        var tag = el.tagName;
+        if (tag === 'BUTTON' || tag === 'STYLE' || tag === 'SCRIPT') {
+          excludedSet.add(el);
+          markDirty(el.parentNode);
+          continue;
+        }
+        var cls = typeof el.className === 'string' ? el.className : '';
+        if (/(?:^|[\s_-])(gutter|linenos?|line-numbers?-rows?|hljs-ln-numbers|rouge-gutter|react-syntax-highlighter-line-number|lnt)(?:$|[\s_-])/i.test(cls)) {
+          excludedSet.add(el);
+          markDirty(el.parentNode);
+          continue;
+        }
+        if (sel && isUnselectable(el) && !hasSelectableText(el)) {
+          excludedSet.add(el);
+          markDirty(el.parentNode);
+          continue;
+        }
+        var ecs = getCS(el);
+        if (ecs && (ecs.display === 'flex' || ecs.display === 'inline-flex') &&
+            ecs.flexDirection !== 'column' && ecs.flexDirection !== 'column-reverse' &&
+            el.children && el.children.length > 1) {
+          markDirty(el);
+        }
+      }
+    }
+
+    function isGutterCodeNode(n) {
+      var selfCls = typeof n.className === 'string' ? n.className : '';
+      if (/(?:^|[\s_-])(gutter|linenos?|line-numbers-rows|hljs-ln-numbers|rouge-gutter)(?:$|[\s_-])/i.test(selfCls)) {
+        return true;
+      }
+      var cell = n.closest && n.closest('td,th');
+      if (cell) {
+        var cellCls = typeof cell.className === 'string' ? cell.className : '';
+        if (/(?:^|[\s_-])(gutter|linenos?|line-numbers?|hljs-ln-numbers|rouge-gutter)(?:$|[\s_-])/i.test(cellCls)) {
+          return true;
+        }
+      }
+      if (!hasSelectableText(n)) {
+        var tbl = n.closest && n.closest('table');
+        if (tbl) {
+          var sibs = tbl.querySelectorAll('pre');
+          for (var si = 0; si < sibs.length; si++) {
+            if (sibs[si] !== n && hasSelectableText(sibs[si])) return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    function isBlockDisplay(el, pcs) {
+      var cs = getCS(el);
+      if (cs) {
+        var d = cs.display || '';
+        if (d === 'none') return false;
+        if (d === 'contents' || d === 'table-cell' || d === 'table-column' ||
+            d === 'table-column-group' || d.indexOf('inline') === 0 || d.indexOf('ruby') === 0) {
+          return false;
+        }
+        if (pcs) {
+          var pd = pcs.display || '';
+          if ((pd === 'flex' || pd === 'inline-flex') &&
+              pcs.flexDirection !== 'column' && pcs.flexDirection !== 'column-reverse') {
+            return false;
+          }
+        }
+        return true;
+      }
+      // Structural fallback when live computed style is unavailable (e.g. headless DOM tests)
+      if (BLOCK_TAGS[el.tagName]) return true;
+      if (el.tagName === 'CODE' && el.parentElement && el.parentElement.tagName === 'PRE') {
+        // WeChat multi-<code> inside <pre>
+        var codeSibs = 0;
+        for (var i = 0; i < el.parentElement.children.length; i++) {
+          if (el.parentElement.children[i].tagName === 'CODE') codeSibs++;
+        }
+        if (codeSibs > 1) return true;
+      }
+      if (el.matches && el.matches('.line, .ec-line, .cm-line, .CodeMirror-line, [data-line], [data-line-number]')) {
+        return true;
+      }
+      return false;
+    }
+
+    function sameVisualRow(prevEl, curEl) {
+      var po = origMap.get(prevEl);
+      var co = origMap.get(curEl);
+      if (!isRendered(po) || !isRendered(co)) return false;
+      var pr = po.getBoundingClientRect();
+      var cr = co.getBoundingClientRect();
+      if (pr.height <= 0 || cr.height <= 0) return false;
+      return cr.top < pr.bottom - 1 && pr.top < cr.bottom - 1;
+    }
+
+    function visibleText(node, isPre) {
+      if (!node || excludedSet.has(node)) return '';
+      if (node.nodeType === 3) {
+        var val = node.nodeValue || '';
+        var pcs = getCS(node.parentNode);
+        var ws = pcs ? pcs.whiteSpace : (isPre ? 'pre' : 'normal');
+        if (ws === 'pre' || ws === 'pre-wrap' || ws === 'break-spaces') return val;
+        if (ws === 'pre-line') return val.replace(/[ \t\f\v]+/g, ' ');
+        return val.replace(/\s+/g, ' ');
+      }
+      if (node.nodeType !== 1) return '';
+      if (node.tagName === 'BR') return '\n';
+      var orig = origMap.get(node);
+      if (!dirtySet.has(node) && isRendered(orig) && typeof orig.innerText === 'string') {
+        return orig.innerText.replace(/\r\n?/g, '\n');
+      }
+      var ncs = getCS(node);
+      var pws = ncs ? ncs.whiteSpace : (isPre ? 'pre' : 'normal');
+      var preWS = (pws === 'pre' || pws === 'pre-wrap' || pws === 'break-spaces');
+      var out = '';
+      var needNL = false;
+      var prevEl = null;
+      var prevCell = false;
+      for (var ci = 0; ci < node.childNodes.length; ci++) {
+        var ch = node.childNodes[ci];
+        if (excludedSet.has(ch)) continue;
+        if (ch.nodeType === 3) {
+          var sv = visibleText(ch, isPre);
+          if (!sv) continue;
+          if (!preWS && !/\S/.test(sv)) {
+            if (out && !out.endsWith('\n') && !out.endsWith(' ') && !needNL) {
+              var nxt = ch.nextSibling;
+              while (nxt && (excludedSet.has(nxt) || (nxt.nodeType === 3 && !/\S/.test(nxt.nodeValue || '')))) {
+                nxt = nxt.nextSibling;
+              }
+              if (nxt && (nxt.nodeType !== 1 || !isBlockDisplay(nxt, ncs))) out += ' ';
+            }
+            continue;
+          }
+          if (isPre && needNL && sv.charAt(0) === '\n') {
+            out += sv;
+            needNL = false;
+            continue;
+          }
+          if (needNL) {
+            if (!out.endsWith('\n')) out += '\n';
+            needNL = false;
+          }
+          out += sv;
+          prevEl = null;
+          prevCell = false;
+          continue;
+        }
+        if (ch.nodeType !== 1) continue;
+        if (ch.tagName === 'BR') {
+          if (needNL) {
+            if (!out.endsWith('\n')) out += '\n';
+            needNL = false;
+          }
+          out += '\n';
+          prevEl = ch;
+          prevCell = false;
+          continue;
+        }
+        var ccs = getCS(ch);
+        var cdisp = ccs ? ccs.display : '';
+        var isCell = (cdisp === 'table-cell' || ch.tagName === 'TD' || ch.tagName === 'TH');
+        var isBlk = !isCell && isBlockDisplay(ch, ncs);
+        if (prevEl && isBlk && sameVisualRow(prevEl, ch)) {
+          isBlk = false;
+        }
+        var ct = visibleText(ch, isPre);
+        var chOrig = origMap.get(ch);
+        var emptyLine = false;
+        if (!ct && isPre && isBlk && isRendered(chOrig) && chOrig.getBoundingClientRect().height > 0) {
+          ct = '\n';
+          emptyLine = true;
+        }
+        if (!ct && !emptyLine) continue;
+        if (isCell && prevCell && out && !out.endsWith('\n') && !out.endsWith('\t')) {
+          out += '\t';
+        } else if ((isBlk || needNL) && out) {
+          if (!out.endsWith('\n')) out += '\n';
+        }
+        needNL = false;
+        out += ct;
+        if (isBlk && !ct.endsWith('\n')) needNL = true;
+        prevEl = ch;
+        prevCell = isCell;
+      }
+      return out;
+    }
+
+    function findCodeWrapperTable(node) {
+      var tbl = node.closest && node.closest('table');
+      if (!tbl) return null;
+      var cls = typeof tbl.className === 'string' ? tbl.className : '';
+      if (/(?:highlight|rouge|pygments|hljs-ln|code-table|linenos)/i.test(cls)) return tbl;
+      var pres = tbl.querySelectorAll('pre');
+      var cells = tbl.querySelectorAll('td, th');
+      var hasGutter = false;
+      for (var i = 0; i < cells.length; i++) {
+        var cc = typeof cells[i].className === 'string' ? cells[i].className : '';
+        if (/(?:^|[\s_-])(gutter|linenos?|line-numbers?|hljs-ln-numbers|rouge-gutter)(?:$|[\s_-])/i.test(cc)) {
+          hasGutter = true;
+          break;
+        }
+      }
+      if (hasGutter && pres.length <= 2) return tbl;
+      if (cells.length === 2 && pres.length === 2) {
+        if (isGutterCodeNode(pres[0]) || isGutterCodeNode(pres[1])) return tbl;
+      }
+      return null;
+    }
+
+    // Map live elements -> cloned elements
+    mapSubtree(liveDoc, workDoc);
+
+    // Flatten open Shadow Roots from liveDoc into workDoc
+    if (liveDoc.body && workDoc.body) {
+      var liveBodyEls = Array.from(liveDoc.body.querySelectorAll('*'));
+      var workBodyEls = Array.from(workDoc.body.querySelectorAll('*'));
+      if (liveBodyEls.length === workBodyEls.length) {
+        for (var si = liveBodyEls.length - 1; si >= 0; si--) {
+          var liveEl = liveBodyEls[si];
+          if (liveEl.shadowRoot && liveEl.shadowRoot.childNodes && liveEl.shadowRoot.childNodes.length > 0) {
+            var workEl = workBodyEls[si];
+            try {
+              var shadowWrap = workDoc.createElement('div');
+              shadowWrap.innerHTML = liveEl.shadowRoot.innerHTML;
+              // Map shadow elements to live shadow elements before inserting
+              mapSubtree(liveEl.shadowRoot, shadowWrap);
+              while (workEl.firstChild) workEl.removeChild(workEl.firstChild);
+              while (shadowWrap.firstChild) workEl.appendChild(shadowWrap.firstChild);
+            } catch (_e) {}
+          }
+        }
+      }
+    }
+
+    // Strip egfx-browser injected UI layers from workDoc
+    if (workDoc.querySelectorAll) {
+      var egfxOverlays = workDoc.querySelectorAll('#__egfx_reader_root, #__egfx_hints_layer, #__egfx_hover_pill, [id^="__egfx_"]');
+      for (var ei = 0; ei < egfxOverlays.length; ei++) {
+        removeNode(egfxOverlays[ei]);
+      }
+    }
+
+    // Strip live-hidden nodes (protecting math/KaTeX, noscript, and closed <details>)
+    // Also preserve explicit inline table-cell text alignment & tiny tracking-pixel dimensions.
+    if (workDoc.body) {
+      var workAll = workDoc.body.querySelectorAll('*');
+      var toHide = [];
+      for (var hi = 0; hi < workAll.length; hi++) {
+        var ce = workAll[hi];
+        var oe = origMap.get(ce);
+        if (!oe || oe.nodeType !== 1) continue;
+        var tag = ce.tagName;
+        // Preserve explicit inline alignment on table cells (Defuddle strips style="")
+        if ((tag === 'TH' || tag === 'TD') && !ce.getAttribute('align') && oe.style && oe.style.textAlign) {
+          var ta = String(oe.style.textAlign).toLowerCase().trim();
+          if (ta === 'left' || ta === 'center' || ta === 'right') {
+            ce.setAttribute('align', ta);
+          }
+        }
+        // Carry rendered dimensions on tiny alt-less tracking pixels
+        if (tag === 'IMG' && !ce.getAttribute('width') && !ce.getAttribute('height') &&
+            !(oe.getAttribute('alt') || '').trim() && typeof oe.getBoundingClientRect === 'function') {
+          var ir = oe.getBoundingClientRect();
+          if (ir.width > 0 && ir.width <= 32 && ir.height > 0 && ir.height <= 32) {
+            ce.setAttribute('width', String(Math.round(ir.width)));
+            ce.setAttribute('height', String(Math.round(ir.height)));
+          }
+        }
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') continue;
+        if (ce.closest && ce.closest('math, svg, .katex, .katex-mathml, .MathJax, mjx-container, .math')) continue;
+        var cs = getCS(ce);
+        if (!cs) continue;
+        var inClosedDetails = !!(ce.closest && ce.closest('details:not([open])') && tag !== 'DETAILS' && tag !== 'SUMMARY');
+        var explicitHidden = oe.hasAttribute('hidden') ||
+          oe.getAttribute('aria-hidden') === 'true' ||
+          cs.display === 'none' ||
+          cs.visibility === 'hidden' ||
+          cs.visibility === 'collapse' ||
+          parseFloat(cs.opacity) === 0;
+        var srHidden = !inClosedDetails &&
+          cs.overflow === 'hidden' &&
+          (oe.offsetWidth <= 2 || oe.offsetHeight <= 2) &&
+          (cs.position === 'absolute' || cs.position === 'fixed');
+        if (explicitHidden || srHidden) {
+          toHide.push(ce);
+        }
+      }
+      for (var ri = 0; ri < toHide.length; ri++) {
+        removeNode(toHide[ri]);
+      }
+    }
+
+    // Live-DOM code block normalization (preserves Issue #12 fidelity across all highlighters)
+    if (workDoc.body) {
+      var codeNodes = Array.from(workDoc.body.querySelectorAll('pre, .CodeMirror-code, .cm-content'));
+      for (var ci = 0; ci < codeNodes.length; ci++) {
+        var cn = codeNodes[ci];
+        if (!cn.parentNode || !workDoc.body.contains(cn)) continue;
+        if (cn.closest && cn.closest('[data-egfx-code="1"]')) continue;
+        if (cn.tagName === 'PRE' && cn.parentElement && cn.parentElement.closest &&
+            cn.parentElement.closest('.CodeMirror-code, .cm-content')) {
+          continue;
+        }
+        if (isGutterCodeNode(cn)) {
+          var gCell = cn.closest && cn.closest('td,th');
+          removeNode(gCell && gCell.querySelectorAll('pre').length === 1 ? gCell : cn);
+          continue;
+        }
+        // Skip empty/tiny code containers that contain nested non-code tables
+        markUnselectableInCode(cn);
+        var codeText = trimCode(visibleText(cn, true));
+        if (!codeText) continue;
+        var lang = detectCodeLang(origMap.get(cn) || cn);
+        var target = findCodeWrapperTable(cn) || cn;
+        var cid = preservedSeq++;
+        var marker = '__EGFX_CODE_BLOCK_' + cid + '__';
+        preservedCodeMap[marker] = { text: codeText, lang: lang };
+
+        var newPre = workDoc.createElement('pre');
+        newPre.setAttribute('data-egfx-code', '1');
+        var newCode = workDoc.createElement('code');
+        if (lang) {
+          newCode.setAttribute('data-lang', lang);
+          newCode.setAttribute('class', 'language-' + lang);
+        }
+        // Keep real text after marker so Defuddle scoring / wordCount stay accurate
+        newCode.textContent = marker + '\n' + codeText;
+        newPre.appendChild(newCode);
+        if (target.parentNode) {
+          target.parentNode.replaceChild(newPre, target);
+        }
+      }
+    }
+
+    return { workDoc: workDoc, preservedCodeMap: preservedCodeMap };
+  }
+
+  function restorePreservedCodeInDom(container, preservedCodeMap) {
+    if (!container || !preservedCodeMap) return;
+    var pres = container.querySelectorAll('pre');
+    for (var i = 0; i < pres.length; i++) {
+      var pre = pres[i];
+      var codeEl = pre.querySelector('code') || pre;
+      var raw = codeEl.textContent || '';
+      var m = raw.match(/^\s*(__EGFX_CODE_BLOCK_\d+__)(?:\r?\n|$)/);
+      if (m && preservedCodeMap[m[1]]) {
+        var entry = preservedCodeMap[m[1]];
+        codeEl.textContent = entry.text;
+        if (entry.lang) {
+          codeEl.setAttribute('data-lang', entry.lang);
+          codeEl.setAttribute('class', 'language-' + entry.lang);
+        }
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 2. Enhanced Markdown Converter (Defuddle Turndown + Alignment / <dl> / <details> / CJK polish)
+  // -------------------------------------------------------------------------
+
+  function isDirectTableChild(el, table) {
+    var p = el.parentNode;
+    while (p && p !== table) {
+      if (p.nodeName === 'TABLE') return false;
+      p = p.parentNode;
+    }
+    return p === table;
+  }
+
+  function getDirectTableRows(table) {
+    var theadRows = [];
+    var bodyRows = [];
+    var footRows = [];
+    var children = table.children || [];
+    for (var i = 0; i < children.length; i++) {
+      var ch = children[i];
+      var tn = ch.tagName;
+      if (tn === 'THEAD') {
+        var trs = ch.children || [];
+        for (var a = 0; a < trs.length; a++) {
+          if (trs[a].tagName === 'TR') theadRows.push(trs[a]);
+        }
+      } else if (tn === 'TBODY') {
+        var btrs = ch.children || [];
+        for (var b = 0; b < btrs.length; b++) {
+          if (btrs[b].tagName === 'TR') bodyRows.push(btrs[b]);
+        }
+      } else if (tn === 'TFOOT') {
+        var ftrs = ch.children || [];
+        for (var f = 0; f < ftrs.length; f++) {
+          if (ftrs[f].tagName === 'TR') footRows.push(ftrs[f]);
+        }
+      } else if (tn === 'TR') {
+        bodyRows.push(ch);
+      }
+    }
+    if (!theadRows.length && !bodyRows.length && !footRows.length) {
+      var allTr = table.querySelectorAll('tr');
+      for (var k = 0; k < allTr.length; k++) {
+        if (isDirectTableChild(allTr[k], table)) bodyRows.push(allTr[k]);
+      }
+    }
+    return {
+      thead: theadRows,
+      body: bodyRows,
+      tfoot: footRows,
+      all: theadRows.concat(bodyRows, footRows)
+    };
+  }
+
+  function getDirectRowCells(tr) {
+    var cells = [];
+    var ch = tr.children || [];
+    for (var i = 0; i < ch.length; i++) {
+      if (ch[i].tagName === 'TD' || ch[i].tagName === 'TH') {
+        cells.push(ch[i]);
+      }
+    }
+    return cells;
+  }
+
+  function detectCellAlign(cell) {
+    if (!cell || !cell.getAttribute) return '';
+    var a = (cell.getAttribute('align') || '').toLowerCase().trim();
+    if (a === 'left' || a === 'center' || a === 'right') return a;
+    var st = cell.getAttribute('style') || '';
+    var m = st.match(/text-align\s*:\s*(left|center|right)/i);
+    return m ? m[1].toLowerCase() : '';
+  }
+
+  function collectSimpleTableAlignments(container) {
+    var alignsList = [];
+    var tables = container.querySelectorAll('table');
+    for (var i = 0; i < tables.length; i++) {
+      var tbl = tables[i];
+      if (tbl.classList && (tbl.classList.contains('ltx_equation') ||
+          tbl.classList.contains('ltx_eqn_table') || tbl.classList.contains('numblk'))) {
+        continue;
+      }
+      var hasNested = Array.from(tbl.querySelectorAll('table')).some(function (t) { return t !== tbl; });
+      var rowsObj = getDirectTableRows(tbl);
+      if (hasNested || !rowsObj.all.length) continue;
+      var directCells = [];
+      var isSingleCol = true;
+      var hasSpan = false;
+      var maxCols = 0;
+      for (var r = 0; r < rowsObj.all.length; r++) {
+        var rcs = getDirectRowCells(rowsObj.all[r]);
+        if (rcs.length > 1) isSingleCol = false;
+        if (rcs.length > maxCols) maxCols = rcs.length;
+        for (var c = 0; c < rcs.length; c++) {
+          directCells.push(rcs[c]);
+          if (rcs[c].hasAttribute('colspan') || rcs[c].hasAttribute('rowspan')) {
+            hasSpan = true;
+          }
+        }
+      }
+      if (isSingleCol || directCells.length <= 1 || hasSpan || maxCols === 0) continue;
+      var cols = new Array(maxCols).fill('');
+      for (var ri = 0; ri < Math.min(2, rowsObj.all.length); ri++) {
+        var cells = getDirectRowCells(rowsObj.all[ri]);
+        for (var ci = 0; ci < cells.length && ci < maxCols; ci++) {
+          if (!cols[ci]) cols[ci] = detectCellAlign(cells[ci]);
+        }
+      }
+      alignsList.push(cols);
+    }
+    return alignsList;
+  }
+
+  function applyTableAlignmentsMd(md, alignsList) {
+    if (!alignsList || !alignsList.length) return md;
+    var idx = 0;
+    return transformOutsideCodeFences(md, function (chunk) {
+      return chunk.replace(/^\|(?: --- \|)+$/gm, function (line) {
+        if (idx >= alignsList.length) return line;
+        var cols = alignsList[idx++];
+        var count = (line.match(/---/g) || []).length;
+        if (count !== cols.length) return line;
+        var anyAlign = cols.some(function (a) { return !!a; });
+        if (!anyAlign) return line;
+        var segs = cols.map(function (a) {
+          if (a === 'left') return ':---';
+          if (a === 'center') return ':---:';
+          if (a === 'right') return '---:';
+          return '---';
+        });
+        return '| ' + segs.join(' | ') + ' |';
+      });
+    });
+  }
+
+  function transformDlForMarkdown(container, doc) {
+    var dls = Array.from(container.querySelectorAll('dl'));
+    for (var i = dls.length - 1; i >= 0; i--) {
+      var dl = dls[i];
+      if (!dl.parentNode) continue;
+      var ul = doc.createElement('ul');
+      var curLi = null;
+      var children = Array.from(dl.children || []);
+      for (var j = 0; j < children.length; j++) {
+        var ch = children[j];
+        if (ch.tagName === 'DT') {
+          curLi = doc.createElement('li');
+          var strong = doc.createElement('strong');
+          while (ch.firstChild) strong.appendChild(ch.firstChild);
+          curLi.appendChild(strong);
+          ul.appendChild(curLi);
+        } else if (ch.tagName === 'DD') {
+          if (!curLi) {
+            curLi = doc.createElement('li');
+            ul.appendChild(curLi);
+          }
+          var hasBlock = !!ch.querySelector('p, ul, ol, pre, blockquote, table, dl');
+          if (!hasBlock && curLi.childNodes.length === 1) {
+            curLi.appendChild(doc.createTextNode(': '));
+            while (ch.firstChild) curLi.appendChild(ch.firstChild);
+          } else {
+            var wrap = doc.createElement('div');
+            while (ch.firstChild) wrap.appendChild(ch.firstChild);
+            curLi.appendChild(wrap);
+          }
+        }
+      }
+      if (ul.children.length > 0) {
+        dl.parentNode.replaceChild(ul, dl);
+      }
+    }
+  }
+
+  function polishCjkMarkdownSpacing(text) {
+    // Split on inline code spans so backtick content is never touched
+    var parts = text.split(/(`+[^`]*?`+)/g);
+    for (var i = 0; i < parts.length; i += 2) {
+      // Remove spurious spaces Defuddle inserts before fullwidth CJK punctuation after emphasis/links
+      parts[i] = parts[i]
+        .replace(/(\*{1,3}|~~|==|\)) ([，。、：；！？）】》』」])/g, '$1$2')
+        .replace(/([（【《『「、]) (\*{1,3})/g, '$1$2');
+    }
+    return parts.join('');
+  }
+
+  function htmlToMarkdown(cleanHtml, url, doc) {
+    var ownerDoc = doc || (typeof document !== 'undefined' ? document : null);
+    if (!cleanHtml || !String(cleanHtml).trim()) return '';
+    if (!root.Defuddle || typeof root.Defuddle.createMarkdownContent !== 'function') {
+      // Graceful fallback if Defuddle is missing
+      var fRoot = parseHtmlFragment(ownerDoc, cleanHtml);
+      return (fRoot.textContent || '').trim();
+    }
+
+    var holder = parseHtmlFragment(ownerDoc, cleanHtml);
+    var hDoc = holder.ownerDocument || ownerDoc;
+
+    // 1. Protect block-level <details> outside tables
+    var placeholders = {};
+    var pSeq = 0;
+    var detailsList = Array.from(holder.querySelectorAll('details'));
+    for (var di = detailsList.length - 1; di >= 0; di--) {
+      var det = detailsList[di];
+      if (!det.parentNode || (det.closest && det.closest('table'))) continue;
+      var sumEl = null;
+      for (var si = 0; si < det.children.length; si++) {
+        if (det.children[si].tagName === 'SUMMARY') {
+          sumEl = det.children[si];
+          break;
+        }
+      }
+      var sumText = sumEl ? (sumEl.textContent || '').replace(/\s+/g, ' ').trim() : 'Details';
+      if (sumEl && sumEl.parentNode) sumEl.parentNode.removeChild(sumEl);
+      var innerHtml = serializeChildren(det);
+      var innerMd = innerHtml.trim() ? htmlToMarkdown(innerHtml, url, hDoc) : '';
+      var dTok = 'EGFXDETAILSHOLDER' + (pSeq++) + 'X';
+      placeholders[dTok] = '<details>\n<summary>' + sumText + '</summary>\n\n' + innerMd + '\n\n</details>';
+      var dp = hDoc.createElement('p');
+      dp.textContent = dTok;
+      det.parentNode.replaceChild(dp, det);
+    }
+
+    // 2. Transform <dl> into clean Markdown definition list items
+    transformDlForMarkdown(holder, hDoc);
+
+    // 3. Protect <pre> blocks that have intentional leading line-1 horizontal indentation
+    //    (Defuddle's formatFencedCode calls code.trim(), which strips line-1 spaces)
+    var pres = Array.from(holder.querySelectorAll('pre'));
+    for (var pi = 0; pi < pres.length; pi++) {
+      var pre = pres[pi];
+      if (!pre.parentNode || (pre.closest && pre.closest('table'))) continue;
+      var codeEl = pre.querySelector('code') || pre;
+      var rawCode = trimCode(codeEl.textContent || '');
+      if (!rawCode) continue;
+      if (/^[ \t]/.test(rawCode)) {
+        var lang = codeEl.getAttribute('data-lang') ||
+          codeEl.getAttribute('data-language') ||
+          (codeEl.getAttribute('class') || '').replace(/^.*language-([A-Za-z0-9_+.#-]+).*$/, '$1') ||
+          pre.getAttribute('data-language') || '';
+        if (lang === (codeEl.getAttribute('class') || '')) lang = '';
+        var pTok = 'EGFXPREHOLDER' + (pSeq++) + 'X';
+        placeholders[pTok] = formatFencedCodeMd(rawCode, lang).trim();
+        var pp = hDoc.createElement('p');
+        pp.textContent = pTok;
+        pre.parentNode.replaceChild(pp, pre);
+      }
+    }
+
+    // 4. Collect table alignments before Turndown strips align attributes
+    var tableAligns = collectSimpleTableAlignments(holder);
+
+    // 5. Run Defuddle's Turndown+GFM engine
+    var md = root.Defuddle.createMarkdownContent(serializeChildren(holder), url || '');
+
+    // 6. Apply table alignments, heading ordinal unescaping, CJK spacing polish, and restore placeholders
+    md = applyTableAlignmentsMd(md, tableAligns);
+    md = transformOutsideCodeFences(md, function (chunk) {
+      var s = chunk.replace(/^(#{1,6}[ \t]+\d+)\\\. /gm, '$1. ');
+      s = polishCjkMarkdownSpacing(s);
+      return s;
+    });
+    var keys = Object.keys(placeholders);
+    for (var ki = 0; ki < keys.length; ki++) {
+      var k = keys[ki];
+      md = md.split(k).join(placeholders[k]);
+    }
+    return md.replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  // -------------------------------------------------------------------------
+  // 3. First-Class Recursive DOM-to-Org Serializer
+  // -------------------------------------------------------------------------
+
+  function orgEscapeCodeBlock(code) {
+    // Matches Emacs `org-escape-code-in-string': escape lines starting with * or #+
+    return String(code || '').replace(/^([ \t]*)(,*(\*|#\+[A-Za-z_]+))/gm, '$1,$2');
+  }
+
+  function orgNeedsSpaceBefore(prev) {
+    if (!prev) return false;
+    var ch = prev.charAt(prev.length - 1);
+    return !/[\s\-({'"]/.test(ch);
+  }
+
+  function orgNeedsSpaceAfter(next) {
+    if (!next) return false;
+    var ch = next.charAt(0);
+    return !/[\s\-.,:!?;'")\]}]/.test(ch);
+  }
+
+  function orgWrapEmphasis(marker, text) {
+    if (!text) return '';
+    var lead = text.match(/^\s*/)[0];
+    var trail = text.match(/\s*$/)[0];
+    var inner = text.trim();
+    if (!inner) return text;
+    // Strip boundary sentinels from nested emphasis so *~code~* and /*bold*/
+    // never get spaces inserted inside the outer Org emphasis markers.
+    inner = inner.replace(/^\u0001+/, '').replace(/\u0002+$/, '');
+    return lead + '\u0001' + marker + inner + marker + '\u0002' + trail;
+  }
+
+  function orgFormatCodeSpan(text) {
+    var s = String(text || '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!s) return '';
+    if (s.indexOf('~') === -1) return '\u0001~' + s + '~\u0002';
+    if (s.indexOf('=') === -1) return '\u0001=' + s + '=\u0002';
+    return '\u0001~' + s.replace(/~/g, '～') + '~\u0002';
+  }
+
+  function orgResolveEmphasisBoundaries(str) {
+    // Convert sentinel \u0001...\u0002 into proper Org spacing when adjacent to non-boundary chars (e.g. CJK)
+    var out = '';
+    for (var i = 0; i < str.length; i++) {
+      var c = str.charAt(i);
+      if (c === '\u0001') {
+        if (orgNeedsSpaceBefore(out)) out += ' ';
+      } else if (c === '\u0002') {
+        var rest = '';
+        for (var j = i + 1; j < str.length; j++) {
+          var nc = str.charAt(j);
+          if (nc !== '\u0001' && nc !== '\u0002') {
+            rest = nc;
+            break;
+          }
+        }
+        if (rest && orgNeedsSpaceAfter(rest)) out += ' ';
+      } else {
+        out += c;
+      }
+    }
+    return out;
+  }
+
+  function orgEscapeLinkDesc(s) {
+    return String(s || '')
+      .replace(/[\r\n]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .replace(/\[/g, '(')
+      .replace(/\]/g, ')')
+      .trim();
+  }
+
+  function orgEscapeLinkUrl(u) {
+    return String(u || '').trim().replace(/\[/g, '%5B').replace(/\]/g, '%5D');
+  }
+
+  function extractMathLatex(el) {
+    if (!el || !el.querySelector) return '';
+    var ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
+    if (ann && ann.textContent && ann.textContent.trim()) {
+      return ann.textContent.trim();
+    }
+    var dl = el.getAttribute && (el.getAttribute('data-latex') || el.getAttribute('alttext'));
+    if (dl && dl.trim()) return dl.trim();
+    return (el.textContent || '').trim();
+  }
+
+  function isMathElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    var tn = el.tagName.toLowerCase();
+    if (tn === 'math') return true;
+    if (el.classList && (el.classList.contains('katex') ||
+        el.classList.contains('mwe-math-element') ||
+        el.classList.contains('math'))) {
+      return true;
+    }
+    return false;
+  }
+
+  function isOnlyMathInP(el) {
+    var p = el.parentNode;
+    if (!p || p.tagName !== 'P') return false;
+    for (var i = 0; i < p.childNodes.length; i++) {
+      var ch = p.childNodes[i];
+      if (ch === el) continue;
+      if (ch.nodeType === 3 && !(ch.nodeValue || '').trim()) continue;
+      return false;
+    }
+    return true;
+  }
+
+  function getLeadingCheckbox(li) {
+    var cur = li;
+    for (var d = 0; d < 2 && cur; d++) {
+      var first = null;
+      for (var i = 0; i < cur.childNodes.length; i++) {
+        var ch = cur.childNodes[i];
+        if (ch.nodeType === 3 && !(ch.nodeValue || '').trim()) continue;
+        first = ch;
+        break;
+      }
+      if (!first || first.nodeType !== 1) return null;
+      if (first.tagName === 'INPUT') {
+        return (first.getAttribute('type') || '').toLowerCase() === 'checkbox' ? first : null;
+      }
+      if (first.tagName !== 'P') return null;
+      cur = first;
+    }
+    return null;
+  }
+
+  function formatOrgFootnoteId(raw) {
+    return String(raw || '').toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  }
+
+  function htmlToOrg(cleanHtml, url, doc) {
+    var ownerDoc = doc || (typeof document !== 'undefined' ? document : null);
+    if (!cleanHtml || !String(cleanHtml).trim()) return '';
+    var holder = parseHtmlFragment(ownerDoc, cleanHtml);
+
+    function inlineChildren(node, ctx) {
+      var out = '';
+      for (var i = 0; i < node.childNodes.length; i++) {
+        out += renderInline(node.childNodes[i], ctx);
+      }
+      return out;
+    }
+
+    function renderInline(node, ctx) {
+      if (!node) return '';
+      if (node.nodeType === 3) {
+        return (node.nodeValue || '').replace(/\r?\n/g, ' ').replace(/[ \t]+/g, ' ');
+      }
+      if (node.nodeType !== 1) return '';
+      var tag = node.tagName.toLowerCase();
+      if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'button') return '';
+      if (tag === 'input') return '';
+      if (tag === 'br') return ctx.inTable ? ' ' : '\n';
+      if (tag === 'wbr') return '';
+
+      if (isMathElement(node)) {
+        var latex = extractMathLatex(node);
+        if (!latex) return '';
+        var isDisplay = !ctx.inTable && (node.getAttribute('display') === 'block' ||
+          (node.classList && node.classList.contains('katex-display')) ||
+          isOnlyMathInP(node));
+        if (isDisplay) return '\n\\[\n' + latex + '\n\\]\n';
+        return '\\(' + latex.replace(/\s*\n\s*/g, ' ') + '\\)';
+      }
+
+      if (tag === 'sup') {
+        var id = node.getAttribute('id') || '';
+        if (id.indexOf('fnref:') === 0) {
+          var fid = id.slice('fnref:'.length);
+          var fnLink = node.querySelector && node.querySelector('a[href^="#fn:"]');
+          if (fnLink) {
+            var hrefId = (fnLink.getAttribute('href') || '').slice('#fn:'.length);
+            if (hrefId) fid = hrefId;
+          }
+          return '[fn:' + formatOrgFootnoteId(fid) + ']';
+        }
+        var supTxt = inlineChildren(node, ctx).trim();
+        return supTxt ? '^{' + supTxt + '}' : '';
+      }
+
+      if (tag === 'sub') {
+        var subTxt = inlineChildren(node, ctx).trim();
+        return subTxt ? '_{' + subTxt + '}' : '';
+      }
+
+      if (tag === 'code' || tag === 'kbd' || tag === 'samp') {
+        return orgFormatCodeSpan(node.textContent || '');
+      }
+
+      if (tag === 'strong' || tag === 'b' || tag === 'mark') {
+        return orgWrapEmphasis('*', inlineChildren(node, ctx));
+      }
+
+      if (tag === 'em' || tag === 'i') {
+        return orgWrapEmphasis('/', inlineChildren(node, ctx));
+      }
+
+      if (tag === 'del' || tag === 's' || tag === 'strike') {
+        return orgWrapEmphasis('+', inlineChildren(node, ctx));
+      }
+
+      if (tag === 'u' || tag === 'ins') {
+        return orgWrapEmphasis('_', inlineChildren(node, ctx));
+      }
+
+      if (tag === 'img') {
+        var src = getBestImageSrc(node, url);
+        if (!src) return (node.getAttribute('alt') || '').trim();
+        return '[[' + orgEscapeLinkUrl(src) + ']]';
+      }
+
+      if (tag === 'a') {
+        var rawHref = node.getAttribute('href') || '';
+        if (rawHref.indexOf('#fnref') !== -1 || (node.classList && node.classList.contains('footnote-backref'))) {
+          return '';
+        }
+        var href = resolveUrl(rawHref, url);
+        var inner = orgResolveEmphasisBoundaries(inlineChildren(node, ctx)).trim();
+        if (!href || href.charAt(0) === '#') return inner;
+        var safeHref = orgEscapeLinkUrl(href);
+        if (ctx.inTable) safeHref = safeHref.replace(/\|/g, '%7C');
+        var desc = orgEscapeLinkDesc(inner);
+        if (!desc) {
+          var innerImg = node.querySelector && node.querySelector('img');
+          if (innerImg) {
+            var isrc = getBestImageSrc(innerImg, url);
+            var ialt = orgEscapeLinkDesc(innerImg.getAttribute('alt') || '');
+            return ialt ? '[[' + safeHref + '][' + ialt + ']]' : (isrc ? '[[' + orgEscapeLinkUrl(isrc) + ']]' : '[[' + safeHref + ']]');
+          }
+          return '';
+        }
+        if (desc === safeHref) return '[[' + safeHref + ']]';
+        return '[[' + safeHref + '][' + desc + ']]';
+      }
+
+      return inlineChildren(node, ctx);
+    }
+
+    function finalizeInline(raw) {
+      return orgResolveEmphasisBoundaries(raw)
+        .replace(/[ \t]+\n/g, '\n')
+        .replace(/\n[ \t]+/g, '\n')
+        .replace(/[ \t]{2,}/g, ' ')
+        .trim();
+    }
+
+    function renderOrgTable(tbl) {
+      // ArXiv / Wikipedia equation tables -> display math
+      if (tbl.classList && (tbl.classList.contains('ltx_equation') ||
+          tbl.classList.contains('ltx_eqn_table') || tbl.classList.contains('numblk'))) {
+        var maths = tbl.querySelectorAll('math');
+        var eqs = [];
+        for (var m = 0; m < maths.length; m++) {
+          var lx = extractMathLatex(maths[m]);
+          if (lx) eqs.push('\\[\n' + lx + '\n\\]');
+        }
+        return eqs.join('\n\n');
+      }
+
+      var hasNested = Array.from(tbl.querySelectorAll('table')).some(function (t) { return t !== tbl; });
+      var rowsObj = getDirectTableRows(tbl);
+      if (!rowsObj.all.length) return '';
+
+      // Detect single-column or nested-table layout wrappers and unwrap them
+      var maxRawCells = 0;
+      var totalRawCells = 0;
+      for (var rc = 0; rc < rowsObj.all.length; rc++) {
+        var cList = getDirectRowCells(rowsObj.all[rc]);
+        totalRawCells += cList.length;
+        if (cList.length > maxRawCells) maxRawCells = cList.length;
+      }
+      if (hasNested || (maxRawCells <= 1 && totalRawCells <= rowsObj.all.length)) {
+        var unwrapped = [];
+        for (var ur = 0; ur < rowsObj.all.length; ur++) {
+          var uCells = getDirectRowCells(rowsObj.all[ur]);
+          for (var uc = 0; uc < uCells.length; uc++) {
+            var part = renderBlocks(uCells[uc], { depth: 0 });
+            if (part) unwrapped.push(part);
+          }
+        }
+        return unwrapped.join('\n\n');
+      }
+
+      // Caption
+      var capEl = null;
+      for (var ci = 0; ci < tbl.children.length; ci++) {
+        if (tbl.children[ci].tagName === 'CAPTION') {
+          capEl = tbl.children[ci];
+          break;
+        }
+      }
+      var caption = capEl ? finalizeInline(inlineChildren(capEl, { inTable: true })).replace(/\s+/g, ' ') : '';
+
+      // Determine header row count
+      var headerRows = rowsObj.thead.length;
+      if (headerRows === 0 && rowsObj.all.length > 0) {
+        var firstCells = getDirectRowCells(rowsObj.all[0]);
+        if (firstCells.length > 0 && firstCells.every(function (c) { return c.tagName === 'TH'; })) {
+          headerRows = 1;
+        }
+      }
+
+      // Build 2D occupancy grid handling colspan and rowspan cleanly
+      var grid = [];
+      var occupied = [];
+      for (var rIdx = 0; rIdx < rowsObj.all.length; rIdx++) {
+        if (!grid[rIdx]) grid[rIdx] = [];
+        if (!occupied[rIdx]) occupied[rIdx] = [];
+        var cells = getDirectRowCells(rowsObj.all[rIdx]);
+        var col = 0;
+        for (var cIdx = 0; cIdx < cells.length; cIdx++) {
+          while (occupied[rIdx][col]) col++;
+          var cell = cells[cIdx];
+          var cs = parseInt(cell.getAttribute('colspan'), 10);
+          if (!cs || cs < 1) cs = 1;
+          if (cs > 64) cs = 64;
+          var rs = parseInt(cell.getAttribute('rowspan'), 10);
+          if (!rs || rs < 1) rs = 1;
+          if (rs > 256) rs = 256;
+
+          var cellTxt = finalizeInline(inlineChildren(cell, { inTable: true }))
+            .replace(/\s*\n+\s*/g, ' ')
+            .replace(/\s+/g, ' ')
+            .replace(/\|/g, '\\vert{}')
+            .trim();
+
+          grid[rIdx][col] = cellTxt;
+          for (var dr = 0; dr < rs; dr++) {
+            var rr = rIdx + dr;
+            if (!grid[rr]) grid[rr] = [];
+            if (!occupied[rr]) occupied[rr] = [];
+            for (var dc = 0; dc < cs; dc++) {
+              occupied[rr][col + dc] = true;
+              if (dr !== 0 || dc !== 0) {
+                grid[rr][col + dc] = '';
+              }
+            }
+          }
+          col += cs;
+        }
+      }
+
+      // Trim any trailing completely empty rows created by out-of-bounds rowspan
+      while (grid.length > rowsObj.all.length) grid.pop();
+      var maxCols = 0;
+      for (var g = 0; g < grid.length; g++) {
+        if (grid[g].length > maxCols) maxCols = grid[g].length;
+      }
+      if (maxCols === 0) return '';
+
+      var lines = [];
+      if (caption) lines.push('#+CAPTION: ' + caption);
+      var hline = '|' + Array(maxCols).fill('---').join('+') + '|';
+      for (var ro = 0; ro < grid.length; ro++) {
+        var row = [];
+        for (var co = 0; co < maxCols; co++) {
+          row.push(grid[ro][co] || '');
+        }
+        lines.push('| ' + row.join(' | ') + ' |');
+        if (headerRows > 0 && ro === headerRows - 1 && ro < grid.length - 1) {
+          lines.push(hline);
+        }
+      }
+      return lines.join('\n');
+    }
+
+    function indentMultiline(text, pad) {
+      return text.split('\n').map(function (ln) {
+        return ln.length > 0 ? pad + ln : '';
+      }).join('\n');
+    }
+
+    function renderOrgList(listEl, depth) {
+      // Footnotes section special case
+      if (listEl.tagName === 'OL' && listEl.parentElement &&
+          listEl.parentElement.getAttribute('id') === 'footnotes') {
+        var fnLines = [];
+        var fnItems = listEl.children || [];
+        for (var fi = 0; fi < fnItems.length; fi++) {
+          var fli = fnItems[fi];
+          if (fli.tagName !== 'LI') continue;
+          var rawId = fli.getAttribute('id') || String(fi + 1);
+          var fid = rawId.indexOf('fn:') === 0 ? rawId.slice(3) : rawId;
+          var body = renderBlocks(fli, { depth: 0 }).replace(/\s*↩︎?$/g, '').trim();
+          if (body) fnLines.push('[fn:' + formatOrgFootnoteId(fid) + '] ' + body.replace(/\n+/g, ' '));
+        }
+        return fnLines.join('\n\n');
+      }
+
+      var isOl = listEl.tagName === 'OL';
+      var startAttr = isOl ? parseInt(listEl.getAttribute('start'), 10) : 1;
+      var startNum = (isOl && !isNaN(startAttr)) ? startAttr : 1;
+      var pad = '  '.repeat(depth);
+      var outLines = [];
+      var items = listEl.children || [];
+      var itemIdx = 0;
+
+      for (var i = 0; i < items.length; i++) {
+        var li = items[i];
+        if (li.tagName !== 'LI') continue;
+        var num = startNum + itemIdx;
+        var marker = isOl
+          ? (itemIdx === 0 && startNum !== 1 ? num + '. [@' + num + '] ' : num + '. ')
+          : '- ';
+        itemIdx++;
+
+        var cb = getLeadingCheckbox(li);
+        var cbMark = cb ? (cb.hasAttribute('checked') ? '[X] ' : '[ ] ') : '';
+
+        // Separate first inline line from nested lists and subsequent block elements
+        var inlineParts = [];
+        var subBlocks = [];
+        for (var j = 0; j < li.childNodes.length; j++) {
+          var ch = li.childNodes[j];
+          if (ch.nodeType === 1) {
+            var ctag = ch.tagName.toLowerCase();
+            if (ctag === 'ul' || ctag === 'ol') {
+              var subList = renderOrgList(ch, depth + 1);
+              if (subList) subBlocks.push({ isList: true, text: subList });
+              continue;
+            }
+            if (ctag === 'pre' || ctag === 'blockquote' || ctag === 'table' ||
+                ctag === 'dl' || ctag === 'details' || ctag === 'figure' ||
+                (ctag === 'div' && ch.classList && ch.classList.contains('callout'))) {
+              var sb = renderBlock(ch, { depth: depth + 1 });
+              if (sb) subBlocks.push({ isList: false, text: sb });
+              continue;
+            }
+            if (ctag === 'p') {
+              var pTxt = finalizeInline(inlineChildren(ch, { inTable: false }));
+              if (!inlineParts.length && !subBlocks.length) {
+                if (pTxt) inlineParts.push(pTxt);
+              } else if (pTxt) {
+                subBlocks.push({ isList: false, text: pTxt });
+              }
+              continue;
+            }
+          }
+          var inl = renderInline(ch, { inTable: false });
+          if (inl) inlineParts.push(inl);
+        }
+
+        var headTxt = finalizeInline(inlineParts.join(''));
+        var contPad = pad + '  ';
+        if (headTxt) {
+          var headLines = headTxt.split('\n');
+          outLines.push(pad + marker + cbMark + headLines[0]);
+          for (var hl = 1; hl < headLines.length; hl++) {
+            outLines.push(contPad + headLines[hl]);
+          }
+        } else if (subBlocks.length) {
+          outLines.push(pad + marker + cbMark);
+        }
+
+        for (var bi = 0; bi < subBlocks.length; bi++) {
+          var blk = subBlocks[bi];
+          if (blk.isList) {
+            outLines.push(blk.text);
+          } else {
+            outLines.push(indentMultiline(blk.text, contPad));
+          }
+        }
+      }
+      return outLines.join('\n');
+    }
+
+    function renderOrgDl(dl, depth) {
+      var pad = '  '.repeat(depth);
+      var contPad = pad + '  ';
+      var out = [];
+      var children = dl.children || [];
+      var curTerm = null;
+      var curDefs = [];
+
+      function flushPair() {
+        if (curTerm === null && !curDefs.length) return;
+        var term = curTerm || '';
+        if (!curDefs.length) {
+          if (term) out.push(pad + '- ' + term);
+        } else {
+          var firstDef = curDefs[0];
+          var firstLines = firstDef.split('\n');
+          out.push(pad + '- ' + term + ' :: ' + firstLines[0]);
+          for (var k = 1; k < firstLines.length; k++) {
+            out.push(firstLines[k].length ? contPad + firstLines[k] : '');
+          }
+          for (var d = 1; d < curDefs.length; d++) {
+            out.push('');
+            out.push(indentMultiline(curDefs[d], contPad));
+          }
+        }
+        curTerm = null;
+        curDefs = [];
+      }
+
+      for (var i = 0; i < children.length; i++) {
+        var ch = children[i];
+        if (ch.tagName === 'DT') {
+          if (curTerm !== null) flushPair();
+          curTerm = finalizeInline(inlineChildren(ch, { inTable: false })).replace(/\s*\n+\s*/g, ' ');
+        } else if (ch.tagName === 'DD') {
+          var def = renderBlocks(ch, { depth: 0 });
+          if (def) curDefs.push(def);
+        }
+      }
+      flushPair();
+      return out.join('\n');
+    }
+
+    function renderOrgFigure(fig) {
+      if (fig.querySelector('figure')) {
+        return renderBlocks(fig, { depth: 0 });
+      }
+      var imgs = fig.querySelectorAll('img');
+      if (!imgs.length) return renderBlocks(fig, { depth: 0 });
+      var nonCaptionPs = Array.from(fig.querySelectorAll('p')).some(function (p) {
+        return !(p.closest && p.closest('figcaption'));
+      });
+      if (nonCaptionPs) return renderBlocks(fig, { depth: 0 });
+
+      var capEl = fig.querySelector('figcaption');
+      var cap = capEl ? finalizeInline(inlineChildren(capEl, { inTable: false })).replace(/\s*\n+\s*/g, ' ') : '';
+      var lines = [];
+      for (var i = 0; i < imgs.length; i++) {
+        var src = getBestImageSrc(imgs[i], url);
+        if (!src) continue;
+        var alt = (imgs[i].getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
+        var useCap = (i === 0 ? cap : '') || alt;
+        if (useCap) lines.push('#+CAPTION: ' + useCap);
+        lines.push('[[' + orgEscapeLinkUrl(src) + ']]');
+      }
+      return lines.join('\n');
+    }
+
+    function renderBlock(node, ctx) {
+      if (!node || node.nodeType !== 1) return '';
+      var tag = node.tagName.toLowerCase();
+      if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'button') return '';
+
+      if (/^h[1-6]$/.test(tag)) {
+        var lvl = parseInt(tag.charAt(1), 10);
+        // Clipped entry root is `* [[url][title]]`, so h1/h2 -> **, h3 -> ***, ...
+        var stars = '*'.repeat(Math.max(2, lvl === 1 ? 2 : lvl));
+        var hTxt = finalizeInline(inlineChildren(node, { inTable: false })).replace(/\s*\n+\s*/g, ' ');
+        return hTxt ? stars + ' ' + hTxt : '';
+      }
+
+      if (tag === 'hr') return '-----';
+
+      if (tag === 'pre') {
+        var codeEl = node.querySelector('code') || node;
+        var rawCode = trimCode(codeEl.textContent || '');
+        if (!rawCode) return '';
+        var lang = cleanLang(
+          codeEl.getAttribute('data-lang') ||
+          codeEl.getAttribute('data-language') ||
+          ((codeEl.getAttribute('class') || '').match(/language-([A-Za-z0-9_+.#-]+)/) || [])[1] ||
+          node.getAttribute('data-language') || ''
+        );
+        var hdr = lang ? '#+begin_src ' + lang : '#+begin_src';
+        return hdr + '\n' + orgEscapeCodeBlock(rawCode) + '\n#+end_src';
+      }
+
+      if (tag === 'table') {
+        return renderOrgTable(node);
+      }
+
+      if (tag === 'ul' || tag === 'ol') {
+        return renderOrgList(node, ctx.depth || 0);
+      }
+
+      if (tag === 'dl') {
+        return renderOrgDl(node, ctx.depth || 0);
+      }
+
+      if (tag === 'figure') {
+        return renderOrgFigure(node);
+      }
+
+      if (tag === 'blockquote') {
+        var qBody = renderBlocks(node, { depth: 0, inQuote: true });
+        if (!qBody) return '';
+        if (ctx.inQuote) {
+          return qBody.split('\n').map(function (ln) { return ln ? '> ' + ln : '>'; }).join('\n');
+        }
+        return '#+begin_quote\n' + qBody + '\n#+end_quote';
+      }
+
+      if (tag === 'div' && node.classList && node.classList.contains('callout')) {
+        var cType = (node.getAttribute('data-callout') || 'note').toUpperCase();
+        var titleInner = node.querySelector('.callout-title-inner');
+        var cTitle = titleInner ? (titleInner.textContent || '').trim() : cType;
+        var contentEl = node.querySelector('.callout-content');
+        var cBody = '';
+        if (contentEl) {
+          cBody = renderBlocks(contentEl, { depth: 0, inQuote: true });
+        } else {
+          var cloneC = node.cloneNode(true);
+          var tDiv = cloneC.querySelector('.callout-title');
+          if (tDiv && tDiv.parentNode) tDiv.parentNode.removeChild(tDiv);
+          cBody = renderBlocks(cloneC, { depth: 0, inQuote: true });
+        }
+        var headerLine = cTitle ? '*' + cTitle + '*' : '';
+        var inner = [headerLine, cBody].filter(Boolean).join('\n\n');
+        if (!inner) return '';
+        return ctx.inQuote ? inner : '#+begin_quote\n' + inner + '\n#+end_quote';
+      }
+
+      if (tag === 'details') {
+        var sumEl = null;
+        for (var si = 0; si < node.children.length; si++) {
+          if (node.children[si].tagName === 'SUMMARY') {
+            sumEl = node.children[si];
+            break;
+          }
+        }
+        var sumTxt = sumEl ? finalizeInline(inlineChildren(sumEl, { inTable: false })) : 'Details';
+        var cloneD = node.cloneNode(true);
+        for (var dj = 0; dj < cloneD.children.length; dj++) {
+          if (cloneD.children[dj].tagName === 'SUMMARY') {
+            cloneD.removeChild(cloneD.children[dj]);
+            break;
+          }
+        }
+        var dBody = renderBlocks(cloneD, { depth: 0, inQuote: true });
+        var parts = [sumTxt ? '*' + sumTxt + '*' : '', dBody].filter(Boolean).join('\n\n');
+        if (!parts) return '';
+        return ctx.inQuote ? parts : '#+begin_quote\n' + parts + '\n#+end_quote';
+      }
+
+      if (tag === 'img') {
+        var isrc = getBestImageSrc(node, url);
+        if (!isrc) return '';
+        var alt = (node.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
+        return (alt ? '#+CAPTION: ' + alt + '\n' : '') + '[[' + orgEscapeLinkUrl(isrc) + ']]';
+      }
+
+      if (isMathElement(node)) {
+        var ml = extractMathLatex(node);
+        if (!ml) return '';
+        return '\\[\n' + ml + '\n\\]';
+      }
+
+      if (tag === 'p') {
+        // Standalone image inside <p> gets #+CAPTION:
+        var elemChildren = Array.from(node.children || []);
+        if (elemChildren.length === 1 && elemChildren[0].tagName === 'IMG') {
+          var onlyText = Array.from(node.childNodes).every(function (cn) {
+            return cn === elemChildren[0] || (cn.nodeType === 3 && !(cn.nodeValue || '').trim());
+          });
+          if (onlyText) return renderBlock(elemChildren[0], ctx);
+        }
+        return finalizeInline(inlineChildren(node, { inTable: false }));
+      }
+
+      // Generic container (article, section, div, main, span-wrapped blocks)
+      return renderBlocks(node, ctx);
+    }
+
+    function renderBlocks(container, ctx) {
+      var blocks = [];
+      var inlineBuf = [];
+
+      function flushInline() {
+        if (!inlineBuf.length) return;
+        var txt = finalizeInline(inlineBuf.join(''));
+        if (txt) blocks.push(txt);
+        inlineBuf = [];
+      }
+
+      for (var i = 0; i < container.childNodes.length; i++) {
+        var ch = container.childNodes[i];
+        if (ch.nodeType === 1 && isBlockOrContainsBlock(ch)) {
+          flushInline();
+          var b = renderBlock(ch, ctx);
+          if (b) blocks.push(b);
+        } else {
+          inlineBuf.push(renderInline(ch, { inTable: false }));
+        }
+      }
+      flushInline();
+      return blocks.join('\n\n');
+    }
+
+    var org = renderBlocks(holder, { depth: 0 });
+    return org.replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  // -------------------------------------------------------------------------
+  // 4. Structured Reader Blocks (for `C-u R' Emacs Native Reader Buffer)
+  // -------------------------------------------------------------------------
+
+  function collectHttpLinks(el, baseUrl) {
+    var links = [];
+    if (!el || !el.querySelectorAll) return links;
+    var as = el.querySelectorAll('a[href]');
+    for (var i = 0; i < as.length; i++) {
+      var href = resolveUrl(as[i].getAttribute('href'), baseUrl);
+      var lt = (as[i].textContent || '').replace(/\s+/g, ' ').trim();
+      if (href && /^https?:/i.test(href) && lt) {
+        links.push({ text: lt, href: href });
+      }
+    }
+    return links;
+  }
+
+  function extractReaderBlocks(cleanHtml, url, doc) {
+    var ownerDoc = doc || (typeof document !== 'undefined' ? document : null);
+    if (!cleanHtml || !String(cleanHtml).trim()) return [];
+    var holder = parseHtmlFragment(ownerDoc, cleanHtml);
+    var blocks = [];
+
+    function cleanInlineText(el) {
+      return (el.textContent || '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+
+    function walkTable(tbl) {
+      var hasNested = Array.from(tbl.querySelectorAll('table')).some(function (t) { return t !== tbl; });
+      var rowsObj = getDirectTableRows(tbl);
+      if (!rowsObj.all.length) return;
+      if (hasNested) {
+        for (var r = 0; r < rowsObj.all.length; r++) {
+          var cs = getDirectRowCells(rowsObj.all[r]);
+          for (var c = 0; c < cs.length; c++) walkChildren(cs[c], 0);
+        }
+        return;
+      }
+      var capEl = null;
+      for (var ci = 0; ci < tbl.children.length; ci++) {
+        if (tbl.children[ci].tagName === 'CAPTION') { capEl = tbl.children[ci]; break; }
+      }
+      var headerCount = rowsObj.thead.length;
+      if (headerCount === 0 && rowsObj.all.length > 0) {
+        var fcs = getDirectRowCells(rowsObj.all[0]);
+        if (fcs.length > 0 && fcs.every(function (c) { return c.tagName === 'TH'; })) headerCount = 1;
+      }
+      var grid = [];
+      var occ = [];
+      for (var ri = 0; ri < rowsObj.all.length; ri++) {
+        if (!grid[ri]) grid[ri] = [];
+        if (!occ[ri]) occ[ri] = [];
+        var cells = getDirectRowCells(rowsObj.all[ri]);
+        var col = 0;
+        for (var j = 0; j < cells.length; j++) {
+          while (occ[ri][col]) col++;
+          var spanC = Math.min(64, Math.max(1, parseInt(cells[j].getAttribute('colspan'), 10) || 1));
+          var spanR = Math.min(256, Math.max(1, parseInt(cells[j].getAttribute('rowspan'), 10) || 1));
+          grid[ri][col] = cleanInlineText(cells[j]);
+          for (var dr = 0; dr < spanR; dr++) {
+            if (!grid[ri + dr]) grid[ri + dr] = [];
+            if (!occ[ri + dr]) occ[ri + dr] = [];
+            for (var dc = 0; dc < spanC; dc++) {
+              occ[ri + dr][col + dc] = true;
+              if (dr || dc) grid[ri + dr][col + dc] = '';
+            }
+          }
+          col += spanC;
+        }
+      }
+      while (grid.length > rowsObj.all.length) grid.pop();
+      var maxCols = grid.reduce(function (m, row) { return Math.max(m, row.length); }, 0);
+      if (!maxCols) return;
+      var normRows = grid.map(function (row) {
+        var out = [];
+        for (var k = 0; k < maxCols; k++) out.push(row[k] || '');
+        return out;
+      });
+      blocks.push({
+        tag: 'table',
+        caption: capEl ? cleanInlineText(capEl) : '',
+        headerCount: headerCount,
+        rows: normRows,
+        text: normRows.map(function (r) { return r.join(' | '); }).join('\n'),
+        links: collectHttpLinks(tbl, url)
+      });
+    }
+
+    function walkList(listEl, depth) {
+      var isFn = listEl.tagName === 'OL' && listEl.parentElement &&
+        listEl.parentElement.getAttribute('id') === 'footnotes';
+      var isOl = listEl.tagName === 'OL';
+      var startNum = isOl ? (parseInt(listEl.getAttribute('start'), 10) || 1) : 1;
+      var children = listEl.children || [];
+      var idx = 0;
+      for (var i = 0; i < children.length; i++) {
+        var li = children[i];
+        if (li.tagName !== 'LI') continue;
+        var marker = isFn
+          ? '[' + ((li.getAttribute('id') || String(idx + 1)).replace(/^fn:/, '')) + ']'
+          : (isOl ? (startNum + idx) + '.' : '•');
+        idx++;
+        var cb = getLeadingCheckbox(li);
+        var checkbox = cb ? (cb.hasAttribute('checked') ? '[x]' : '[ ]') : '';
+        var nestedLists = [];
+        var subCode = [];
+        var cloneLi = li.cloneNode(true);
+        Array.from(cloneLi.querySelectorAll('.footnote-backref, a[href*="#fnref"]')).forEach(function (a) {
+          a.remove();
+        });
+        Array.from(cloneLi.children || []).forEach(function (ch) {
+          if (ch.tagName === 'UL' || ch.tagName === 'OL' || ch.tagName === 'PRE' || ch.tagName === 'TABLE') {
+            ch.remove();
+          }
+        });
+        Array.from(li.children || []).forEach(function (ch) {
+          if (ch.tagName === 'UL' || ch.tagName === 'OL') nestedLists.push(ch);
+          else if (ch.tagName === 'PRE' || ch.tagName === 'TABLE') subCode.push(ch);
+        });
+        var t = cleanInlineText(cloneLi).replace(/\s*↩︎?$/g, '').trim();
+        if (t) {
+          blocks.push({
+            tag: 'li',
+            depth: depth,
+            marker: marker,
+            checkbox: checkbox,
+            text: t,
+            links: collectHttpLinks(cloneLi, url)
+          });
+        }
+        for (var sc = 0; sc < subCode.length; sc++) walkElement(subCode[sc], depth + 1);
+        for (var nl = 0; nl < nestedLists.length; nl++) walkList(nestedLists[nl], depth + 1);
+      }
+    }
+
+    function walkElement(el, depth) {
+      if (!el || el.nodeType !== 1) return;
+      var tag = el.tagName.toLowerCase();
+      if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'button') return;
+
+      if (/^h[1-6]$/.test(tag)) {
+        var ht = cleanInlineText(el);
+        if (ht) blocks.push({ tag: tag, text: ht, links: collectHttpLinks(el, url) });
+        return;
+      }
+      if (tag === 'hr') {
+        blocks.push({ tag: 'hr', text: '---', links: [] });
+        return;
+      }
+      if (tag === 'pre') {
+        var codeEl = el.querySelector('code') || el;
+        var ct = trimCode(codeEl.textContent || '');
+        if (ct) {
+          var lang = cleanLang(
+            codeEl.getAttribute('data-lang') ||
+            codeEl.getAttribute('data-language') ||
+            ((codeEl.getAttribute('class') || '').match(/language-([A-Za-z0-9_+.#-]+)/) || [])[1] || ''
+          );
+          var blk = { tag: 'pre', text: ct, links: [] };
+          if (lang) blk.lang = lang;
+          blocks.push(blk);
+        }
+        return;
+      }
+      if (tag === 'table') {
+        walkTable(el);
+        return;
+      }
+      if (tag === 'ul' || tag === 'ol') {
+        walkList(el, depth);
+        return;
+      }
+      if (tag === 'dl') {
+        Array.from(el.children || []).forEach(function (ch) {
+          if (ch.tagName === 'DT' || ch.tagName === 'DD') {
+            var dt = cleanInlineText(ch);
+            if (dt) blocks.push({ tag: ch.tagName.toLowerCase(), text: dt, links: collectHttpLinks(ch, url) });
+          }
+        });
+        return;
+      }
+      if (tag === 'div' && el.classList && el.classList.contains('callout')) {
+        var cType = el.getAttribute('data-callout') || 'note';
+        var tEl = el.querySelector('.callout-title-inner');
+        var title = tEl ? cleanInlineText(tEl) : cType.toUpperCase();
+        var bodyEl = el.querySelector('.callout-content');
+        var bTxt = '';
+        if (bodyEl) {
+          bTxt = cleanInlineText(bodyEl);
+        } else {
+          var cl = el.cloneNode(true);
+          var td = cl.querySelector('.callout-title');
+          if (td) td.remove();
+          bTxt = cleanInlineText(cl);
+        }
+        if (title || bTxt) {
+          blocks.push({ tag: 'callout', calloutType: cType, title: title, text: bTxt, links: collectHttpLinks(el, url) });
+        }
+        return;
+      }
+      if (tag === 'blockquote') {
+        var qt = cleanInlineText(el);
+        if (qt) blocks.push({ tag: 'blockquote', text: qt, links: collectHttpLinks(el, url) });
+        return;
+      }
+      if (tag === 'figure') {
+        var img = el.querySelector('img');
+        var cap = el.querySelector('figcaption');
+        if (img) {
+          var src = getBestImageSrc(img, url);
+          var capTxt = cap ? cleanInlineText(cap) : (img.getAttribute('alt') || '').trim();
+          if (src) {
+            blocks.push({ tag: 'img', src: src, alt: capTxt, text: capTxt || src, links: [{ text: capTxt || 'Image', href: src }] });
+            return;
+          }
+        }
+        walkChildren(el, depth);
+        return;
+      }
+      if (tag === 'img') {
+        var isrc = getBestImageSrc(el, url);
+        var ialt = (el.getAttribute('alt') || '').trim();
+        if (isrc) blocks.push({ tag: 'img', src: isrc, alt: ialt, text: ialt || isrc, links: [{ text: ialt || 'Image', href: isrc }] });
+        return;
+      }
+      if (tag === 'p') {
+        var pImgs = el.querySelectorAll('img');
+        var pt = cleanInlineText(el);
+        if (pt) {
+          blocks.push({ tag: 'p', text: pt, links: collectHttpLinks(el, url) });
+        } else if (pImgs.length === 1) {
+          walkElement(pImgs[0], depth);
+        }
+        return;
+      }
+      walkChildren(el, depth);
+    }
+
+    function walkChildren(container, depth) {
+      var textBuf = '';
+      function flushText() {
+        var s = textBuf.replace(/\s+/g, ' ').trim();
+        if (s) blocks.push({ tag: 'p', text: s, links: [] });
+        textBuf = '';
+      }
+      for (var i = 0; i < container.childNodes.length; i++) {
+        var ch = container.childNodes[i];
+        if (ch.nodeType === 1) {
+          if (isBlockOrContainsBlock(ch) || ch.tagName === 'IMG') {
+            flushText();
+            walkElement(ch, depth);
+          } else {
+            textBuf += ' ' + (ch.textContent || '');
+          }
+        } else if (ch.nodeType === 3) {
+          textBuf += ch.nodeValue || '';
+        }
+      }
+      flushText();
+    }
+
+    walkChildren(holder, 0);
+    return blocks;
+  }
+
+  // -------------------------------------------------------------------------
+  // 5. Rich DOM Selection Extraction
+  // -------------------------------------------------------------------------
+
+  function resolveRelativeUrlsInTree(rootEl, baseUrl) {
+    if (!rootEl || !baseUrl || !rootEl.querySelectorAll) return;
+    var as = rootEl.querySelectorAll('a[href]');
+    for (var i = 0; i < as.length; i++) {
+      var h = resolveUrl(as[i].getAttribute('href'), baseUrl);
+      if (h) as[i].setAttribute('href', h);
+    }
+    var imgs = rootEl.querySelectorAll('img');
+    for (var j = 0; j < imgs.length; j++) {
+      var s = getBestImageSrc(imgs[j], baseUrl);
+      if (s) {
+        imgs[j].setAttribute('src', s);
+        imgs[j].removeAttribute('srcset');
+      }
+    }
+  }
+
+  function extractSelectionHtml(doc, url) {
+    if (typeof window === 'undefined' || !window.getSelection) return null;
+    var sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return null;
+    var plain = sel.toString().trim();
+    if (!plain) return null;
+
+    var container = doc.createElement('div');
+    var firstAncestor = null;
+    for (var i = 0; i < sel.rangeCount; i++) {
+      var range = sel.getRangeAt(i);
+      if (!firstAncestor) {
+        var ca = range.commonAncestorContainer;
+        firstAncestor = ca && ca.nodeType === 1 ? ca : (ca && ca.parentElement);
+      }
+      container.appendChild(range.cloneContents());
+    }
+
+    // Remove noise nodes inside cloned selection
+    var junk = container.querySelectorAll('script, style, noscript, button, [id^="__egfx_"]');
+    for (var ji = 0; ji < junk.length; ji++) {
+      if (junk[ji].parentNode) junk[ji].parentNode.removeChild(junk[ji]);
+    }
+
+    // Reconstruct semantic wrapper when selection starts inside a structured element
+    if (firstAncestor && firstAncestor.closest) {
+      var preAnc = firstAncestor.closest('pre, .CodeMirror-code, .cm-content');
+      if (preAnc && !container.querySelector('pre')) {
+        var lang = detectCodeLang(preAnc);
+        var pre = doc.createElement('pre');
+        var code = doc.createElement('code');
+        if (lang) {
+          code.setAttribute('data-lang', lang);
+          code.setAttribute('class', 'language-' + lang);
+        }
+        code.textContent = trimCode(plain);
+        pre.appendChild(code);
+        container.innerHTML = '';
+        container.appendChild(pre);
+      } else if (firstAncestor.closest('table') && !container.querySelector('table')) {
+        var hasCells = !!container.querySelector('td, th, tr');
+        if (hasCells) {
+          var tbl = doc.createElement('table');
+          if (container.querySelector('tr')) {
+            while (container.firstChild) tbl.appendChild(container.firstChild);
+          } else {
+            var tr = doc.createElement('tr');
+            while (container.firstChild) tr.appendChild(container.firstChild);
+            tbl.appendChild(tr);
+          }
+          container.innerHTML = '';
+          container.appendChild(tbl);
+        }
+      } else if (firstAncestor.closest('ul, ol') && !container.querySelector('ul, ol') && container.querySelector('li')) {
+        var listAnc = firstAncestor.closest('ul, ol');
+        var listWrap = doc.createElement(listAnc.tagName.toLowerCase());
+        while (container.firstChild) listWrap.appendChild(container.firstChild);
+        container.innerHTML = '';
+        container.appendChild(listWrap);
+      } else if (firstAncestor.closest('blockquote') && !container.querySelector('blockquote')) {
+        var bq = doc.createElement('blockquote');
+        while (container.firstChild) bq.appendChild(container.firstChild);
+        container.innerHTML = '';
+        container.appendChild(bq);
+      }
+    }
+
+    // Normalize any inline <pre> elements inside the selected range
+    var selPres = Array.from(container.querySelectorAll('pre'));
+    for (var pi = 0; pi < selPres.length; pi++) {
+      var sp = selPres[pi];
+      if (!sp.querySelector('code')) {
+        var cLang = detectCodeLang(sp);
+        var cEl = doc.createElement('code');
+        if (cLang) {
+          cEl.setAttribute('data-lang', cLang);
+          cEl.setAttribute('class', 'language-' + cLang);
+        }
+        cEl.textContent = trimCode(sp.textContent || '');
+        sp.innerHTML = '';
+        sp.appendChild(cEl);
+      }
+    }
+
+    resolveRelativeUrlsInTree(container, url);
+    return { html: serializeChildren(container), plain: plain };
+  }
+
+  // -------------------------------------------------------------------------
+  // 6. Core Extraction & In-Page Reader Overlay
+  // -------------------------------------------------------------------------
+
+  function extractArticleData(liveDoc, url) {
+    var prep = prepareWorkDocument(liveDoc);
+    var parsed = null;
+    if (root.Defuddle) {
+      try {
+        var df = new root.Defuddle(prep.workDoc, {
+          url: url || (liveDoc.location && liveDoc.location.href) || '',
+          separateMarkdown: false
+        });
+        parsed = df.parse();
+      } catch (_e) {
+        parsed = null;
+      }
+    }
+
+    var contentHtml = (parsed && parsed.content) || '';
+    if (!contentHtml && prep.workDoc.body) {
+      contentHtml = prep.workDoc.body.innerHTML || '';
+    }
+
+    // Restore exact untouched live-DOM code blocks into Defuddle's standardized HTML
+    var holder = parseHtmlFragment(liveDoc, contentHtml);
+    restorePreservedCodeInDom(holder, prep.preservedCodeMap);
+    contentHtml = serializeChildren(holder);
+
+    var h1 = liveDoc.querySelector && liveDoc.querySelector('article h1, main h1, h1');
+    var title = (parsed && parsed.title && parsed.title.trim()) ||
+      (h1 && (h1.innerText || h1.textContent || '').trim()) ||
+      liveDoc.title ||
+      (liveDoc.location && liveDoc.location.hostname) ||
+      'Article';
+    var byline = (parsed && parsed.author && parsed.author.trim()) || '';
+    if (!byline && liveDoc.querySelector) {
+      var byMeta = liveDoc.querySelector('meta[name="author"],[rel="author"],.byline,.author');
+      byline = (byMeta && (byMeta.content || byMeta.innerText || byMeta.textContent) || '').trim().slice(0, 120);
+    }
+
+    return {
+      title: title,
+      url: url || (liveDoc.location && liveDoc.location.href) || '',
+      byline: byline,
+      published: (parsed && parsed.published) || '',
+      site: (parsed && parsed.site) || '',
+      wordCount: (parsed && parsed.wordCount) || 0,
+      contentHtml: contentHtml
+    };
+  }
+
+  function renderReaderOverlay(liveDoc, data, theme) {
+    var existing = liveDoc.getElementById('__egfx_reader_root');
+    if (existing) {
+      existing.parentNode.removeChild(existing);
+      liveDoc.documentElement.removeAttribute('data-egfx-reader');
+      liveDoc.documentElement.style.overflow = '';
+      return { active: false, title: data ? data.title : '' };
+    }
+    var th = theme || {
+      bg: '#16181d', fg: '#e5e7eb', dark: true,
+      surface: 'rgba(255,255,255,0.06)', muted: '#9ca3af',
+      accent: '#60a5fa', border: 'rgba(255,255,255,0.14)',
+      fontBody: 'system-ui, sans-serif', fontMono: 'ui-monospace, monospace'
+    };
+    var ov = liveDoc.createElement('div');
+    ov.id = '__egfx_reader_root';
+    ov.style.cssText = 'position:fixed;inset:0;z-index:2147483640;overflow:auto;' +
+      'background:' + th.bg + ';color:' + th.fg + ';' +
+      'color-scheme:' + (th.dark ? 'dark' : 'light') + ';' +
+      'font:18px/1.72 ' + th.fontBody + ';' +
+      'padding:42px 24px 80px;box-sizing:border-box;';
+
+    liveDoc.documentElement.setAttribute('data-egfx-reader', '1');
+    if (root.__egfxBridge && typeof root.__egfxBridge.applyDarkMode === 'function') {
+      root.__egfxBridge.applyDarkMode('light', 'native');
+    }
+    var rcss = liveDoc.createElement('style');
+    rcss.id = '__egfx_reader_css';
+    rcss.textContent =
+      '#__egfx_reader_root{color-scheme:' + (th.dark ? 'dark' : 'light') + '!important;' +
+      (th.dark ? 'scrollbar-color:#546e7a ' + th.bg + '!important;' : '') + '}' +
+      '#__egfx_reader_root header,#__egfx_reader_root header *{' +
+      'background:transparent!important;background-image:none!important;border-color:' + th.border + '!important;box-shadow:none!important;}' +
+      '#__egfx_reader_root header h1{color:' + th.fg + '!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body,#__egfx_reader_root .__egfx_reader_body *{' +
+      'background:transparent!important;background-color:transparent!important;background-image:none!important;' +
+      'color:inherit!important;border-color:' + th.border + '!important;' +
+      'box-shadow:none!important;float:none!important;position:static!important;' +
+      'max-width:100%!important;box-sizing:border-box!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body *::before,#__egfx_reader_root .__egfx_reader_body *::after{' +
+      'background:transparent!important;background-image:none!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body a,#__egfx_reader_root .__egfx_reader_body a *{color:' + th.accent + '!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body p{margin:0 0 1.05em!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body h2,#__egfx_reader_root .__egfx_reader_body h3,#__egfx_reader_root .__egfx_reader_body h4{margin:1.5em 0 0.6em!important;line-height:1.3!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body table{width:100%!important;border-collapse:collapse!important;margin:1.2em 0!important;display:table!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body th,#__egfx_reader_root .__egfx_reader_body td{border:1px solid ' + th.border + '!important;padding:8px 10px!important;text-align:left!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body th{background:' + th.surface + '!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body pre,#__egfx_reader_root .__egfx_reader_body code{font-family:' + th.fontMono + '!important;background:' + th.surface + '!important;border-radius:4px!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body pre{padding:12px 14px!important;overflow-x:auto!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body code{padding:1px 5px!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body pre code{padding:0!important;background:transparent!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body blockquote,#__egfx_reader_root .__egfx_reader_body .callout{margin:1em 0!important;padding:6px 0 6px 16px!important;border-left:3px solid ' + th.accent + '!important;color:' + th.muted + '!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body .callout-title{font-weight:700!important;margin-bottom:4px!important;color:' + th.fg + '!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body figure{margin:1.2em 0!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body figcaption{font-size:0.85em!important;color:' + th.muted + '!important;margin-top:6px!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body img{height:auto!important;border-radius:6px!important;margin:0.8em 0!important;}' +
+      '#__egfx_reader_root .__egfx_reader_body hr{border:0!important;border-top:1px solid ' + th.border + '!important;margin:1.6em 0!important;}';
+    ov.appendChild(rcss);
+
+    var inner = liveDoc.createElement('article');
+    inner.style.cssText = 'max-width:68ch;margin:0 auto;';
+
+    var hdr = liveDoc.createElement('header');
+    hdr.style.cssText = 'border-bottom:1px solid ' + th.border + ';padding-bottom:16px;margin-bottom:24px;';
+    var hEl = liveDoc.createElement('h1');
+    hEl.style.cssText = 'margin:0 0 8px;font-size:1.7em;line-height:1.25;';
+    hEl.textContent = data.title;
+    hdr.appendChild(hEl);
+    var meta = liveDoc.createElement('div');
+    meta.style.cssText = 'font-size:0.8em;color:' + th.muted + ';';
+    var metaParts = [];
+    if (data.byline) metaParts.push(data.byline);
+    if (data.published) metaParts.push(data.published);
+    metaParts.push((liveDoc.location && liveDoc.location.hostname) || data.url || '');
+    metaParts.push('Press R to exit Reader Mode');
+    meta.textContent = metaParts.filter(Boolean).join(' · ');
+    hdr.appendChild(meta);
+    inner.appendChild(hdr);
+
+    var body = liveDoc.createElement('div');
+    body.className = '__egfx_reader_body';
+    body.innerHTML = data.contentHtml;
+    var styled = body.querySelectorAll('[style],[bgcolor],[width]');
+    for (var i = 0; i < styled.length; i++) {
+      styled[i].removeAttribute('bgcolor');
+      if (styled[i].tagName !== 'IMG') styled[i].removeAttribute('width');
+      styled[i].style.color = '';
+      styled[i].style.background = '';
+      styled[i].style.backgroundColor = '';
+      styled[i].style.float = '';
+      styled[i].style.width = '';
+    }
+    var imgs = body.querySelectorAll('img');
+    for (var j = 0; j < imgs.length; j++) {
+      imgs[j].style.maxWidth = '100%';
+      imgs[j].style.height = 'auto';
+    }
+    inner.appendChild(body);
+    ov.appendChild(inner);
+
+    liveDoc.documentElement.style.overflow = 'hidden';
+    (liveDoc.body || liveDoc.documentElement).appendChild(ov);
+    return {
+      active: true,
+      title: data.title,
+      byline: data.byline,
+      published: data.published,
+      wordCount: data.wordCount
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // 7. Public Entrypoint
+  // -------------------------------------------------------------------------
+
+  function run(opts) {
+    var o = opts || {};
+    var mode = o.mode || 'clip-markdown';
+    var liveDoc = o.doc || (typeof document !== 'undefined' ? document : null);
+    var url = o.url || (liveDoc && liveDoc.location && liveDoc.location.href) || '';
+
+    if (mode === 'reader-overlay') {
+      var existing = liveDoc && liveDoc.getElementById('__egfx_reader_root');
+      if (existing) {
+        return JSON.stringify(renderReaderOverlay(liveDoc, null, o.theme));
+      }
+      var ovData = extractArticleData(liveDoc, url);
+      return JSON.stringify(renderReaderOverlay(liveDoc, ovData, o.theme));
+    }
+
+    if (mode === 'reader-emacs') {
+      var rData = extractArticleData(liveDoc, url);
+      var blocks = extractReaderBlocks(rData.contentHtml, rData.url, liveDoc);
+      return JSON.stringify({
+        active: false,
+        title: rData.title,
+        byline: rData.byline,
+        published: rData.published,
+        site: rData.site,
+        url: rData.url,
+        blocks: blocks
+      });
+    }
+
+    // Clip Markdown or Clip Org
+    var isOrg = (mode === 'clip-org');
+    var fullPage = !!o.fullPage;
+    var selObj = !fullPage ? extractSelectionHtml(liveDoc, url) : null;
+
+    if (selObj) {
+      var metaH1 = liveDoc.querySelector && liveDoc.querySelector('article h1, main h1, h1');
+      var selTitle = (metaH1 && (metaH1.innerText || metaH1.textContent || '').trim()) ||
+        liveDoc.title || (liveDoc.location && liveDoc.location.hostname) || 'Untitled';
+      var selByMeta = liveDoc.querySelector && liveDoc.querySelector('meta[name="author"],[rel="author"],.byline,.author');
+      var selByline = (selByMeta && (selByMeta.content || selByMeta.innerText || selByMeta.textContent) || '').trim().slice(0, 120);
+      var selConverted = isOrg
+        ? htmlToOrg(selObj.html, url, liveDoc)
+        : htmlToMarkdown(selObj.html, url, liveDoc);
+      if (!selConverted) selConverted = selObj.plain;
+      var selRes = {
+        ok: true,
+        title: selTitle,
+        url: url,
+        byline: selByline,
+        published: '',
+        site: '',
+        isSelection: true
+      };
+      if (isOrg) selRes.org = selConverted;
+      else selRes.markdown = selConverted;
+      return JSON.stringify(selRes);
+    }
+
+    var art = extractArticleData(liveDoc, url);
+    var converted = isOrg
+      ? htmlToOrg(art.contentHtml, art.url, liveDoc)
+      : htmlToMarkdown(art.contentHtml, art.url, liveDoc);
+    var res = {
+      ok: true,
+      title: art.title,
+      url: art.url,
+      byline: art.byline,
+      published: art.published,
+      site: art.site,
+      isSelection: false
+    };
+    if (isOrg) res.org = converted;
+    else res.markdown = converted;
+    return JSON.stringify(res);
+  }
+
+  root.__egfxClipEngine = {
+    version: 2,
+    run: run,
+    prepareWorkDocument: prepareWorkDocument,
+    extractArticleData: extractArticleData,
+    htmlToMarkdown: htmlToMarkdown,
+    htmlToOrg: htmlToOrg,
+    extractReaderBlocks: extractReaderBlocks
+  };
+})(typeof window !== 'undefined' ? window : globalThis);

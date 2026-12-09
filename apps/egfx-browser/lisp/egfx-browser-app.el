@@ -374,22 +374,79 @@ is unavailable or blocked by browser user-gesture policy."
 ;; URL / Origin / Security Normalization & Buffer Naming
 ;; ---------------------------------------------------------------------------
 
+(defconst egfx-browser--file-url-segment-chars
+  (let ((vec (make-bool-vector 128 nil)))
+    (dolist (ch (append (number-sequence ?a ?z)
+                        (number-sequence ?A ?Z)
+                        (number-sequence ?0 ?9)
+                        '(?- ?. ?_ ?~ ?! ?$ ?& ?' ?\( ?\) ?* ?+ ?, ?\; ?= ?@)))
+      (aset vec ch t))
+    vec)
+  "RFC 3986 safe ASCII characters left unescaped in `file://' path segments.")
+
+(defun egfx-browser--file-to-url (file)
+  "Convert local filesystem path FILE into a valid RFC 8089 `file://' URL.
+Handles POSIX paths, Windows drive letters (`C:\\...'), UNC paths, spaces,
+UTF-8 characters, and reserved path characters (`#', `?', `%')."
+  (let* ((raw (string-trim (or file "")))
+         (win-drive-p (string-match-p "\\`[A-Za-z]:[\\\\/]" raw))
+         (unc-p (string-match-p "\\`\\(?:\\\\\\\\\\|//\\)[^\\\\/]" raw))
+         (norm
+          (cond
+           ((and win-drive-p (not (eq system-type 'windows-nt)))
+            (replace-regexp-in-string "\\\\" "/" raw))
+           (unc-p
+            (replace-regexp-in-string "\\\\" "/" raw))
+           (t
+            (replace-regexp-in-string "\\\\" "/" (expand-file-name raw)))))
+         (norm (if (string-match-p "\\`[A-Za-z]:/" norm)
+                   (concat "/" norm)
+                 norm))
+         (parts (split-string norm "/"))
+         (encoded-parts
+          (mapcar (lambda (seg)
+                    (cond
+                     ((string-empty-p seg) "")
+                     ((string-match-p "\\`[A-Za-z]:\\'" seg) seg)
+                     (t
+                      (mapconcat
+                       (lambda (b)
+                         (if (and (< b 128) (aref egfx-browser--file-url-segment-chars b))
+                             (char-to-string b)
+                           (format "%%%02X" b)))
+                       (encode-coding-string seg 'utf-8)
+                       ""))))
+                  parts))
+         (joined (mapconcat #'identity encoded-parts "/")))
+    (if (string-prefix-p "//" joined)
+        (concat "file:" joined)
+      (concat "file://" joined))))
+
 (defun egfx-browser--normalize-target (input)
   "Normalize user INPUT into a navigable URL string.
 Accepts explicit schemes (`http://', `https://', `file://', `about:',
-`data:', `blob:'), existing local file paths, bare hostnames (`example.com',
-`localhost:8080'), search engine prefixes (`g query', `gh query', ...), or
-plain search queries."
+`data:', `blob:'), local file paths (POSIX, `~/', Windows `C:\\...', or
+existing files), bare hostnames (`example.com', `localhost:8080'), search
+engine prefixes (`g query', `gh query', ...), or plain search queries."
   (let ((s (string-trim (or input ""))))
     (cond
      ((string-empty-p s)
       egfx-browser-home-url)
+     ((string-match "\\`file://\\([A-Za-z]:[\\\\/].*\\)\\'" s)
+      (concat "file:///"
+              (replace-regexp-in-string "\\\\" "/" (match-string 1 s))))
      ((string-match-p "\\`\\(?:https?\\|file\\|about\\|data\\|blob\\):" s)
       s)
-     ((or (file-name-absolute-p s)
+     ((or (string-match-p "\\`[A-Za-z]:[\\\\/]" s)
+          (file-name-absolute-p s)
           (string-prefix-p "~/" s)
-          (and (not (string-match-p "[ \t\n]" s)) (file-exists-p s)))
-      (concat "file://" (expand-file-name s)))
+          (string-prefix-p "~\\" s)
+          (and (string-match-p "\\`\\.\\.?[\\\\/]" s)
+               (not (string-match-p "\n" s))
+               (file-exists-p s))
+          (and (not (string-match-p "\n" s))
+               (file-regular-p s)))
+      (egfx-browser--file-to-url s))
      ((and (not (string-match-p "[ \t\n]" s))
            (or (string-match-p "\\`localhost\\(?:[:/].*\\)?\\'" s)
                (string-match-p "\\`[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+\\(?:[:/].*\\)?\\'" s)
@@ -453,7 +510,13 @@ One of `error', `secure', `insecure', or `local'."
    ((string-match "\\`https?://\\(?:www\\.\\)?\\([^/:?#]+\\)" url)
     (match-string 1 url))
    ((string-prefix-p "file://" url)
-    (file-name-nondirectory (substring url 7)))
+    (let* ((raw (substring url 7))
+           (no-frag (car (split-string raw "[?#]" nil)))
+           (decoded (or (ignore-errors
+                          (decode-coding-string (url-unhex-string no-frag t) 'utf-8))
+                        no-frag))
+           (base (file-name-nondirectory (directory-file-name decoded))))
+      (if (string-empty-p base) "Local File" base)))
    (t (egfx-browser--truncate url 24))))
 
 (defun egfx-browser--update-buffer-name ()
@@ -510,27 +573,42 @@ One of `error', `secure', `insecure', or `local'."
   "Escape literal `%' in TEXT so `format-mode-line' prints it verbatim."
   (string-replace "%" "%%" (or text "")))
 
-(defun egfx-browser--hl-button (text face help command &optional hover-face shift-command disabled icon-spec)
+(defun egfx-browser--hl-button (text face help command &optional hover-face shift-command disabled icon-spec drag-tab-buf)
   "Return a clickable `header-line' segment TEXT invoking public COMMAND.
 Blocks `[header-line down-mouse-1]' so global `mouse-drag-header-line' never
-swallows clicks.  When DISABLED is non-nil, omits hover highlight.
-Optional ICON-SPEC `(NAME COLOR WIDTH HEIGHT)' renders a crisp vector SVG
-icon on GUI frames while preserving TEXT as fallback."
-  (let ((map (make-sparse-keymap)))
-    (define-key map [header-line down-mouse-1] #'ignore)
+swallows clicks.  When DRAG-TAB-BUF is non-nil, `[header-line down-mouse-1]'
+supports live tab drag-to-reorder while preserving clicks on COMMAND.
+When DISABLED is non-nil, omits hover highlight.  Optional ICON-SPEC
+`(NAME COLOR WIDTH HEIGHT)' renders a crisp vector SVG icon on GUI frames
+while preserving TEXT as fallback."
+  (let* ((click-fn
+          (if disabled
+              #'ignore
+            (lambda (event)
+              (let ((win (and (consp (event-start event))
+                              (posn-window (event-start event)))))
+                (when (window-live-p win)
+                  (select-window win)))
+              (when (and (derived-mode-p 'egfx-browser-mode)
+                         egfx-browser--web-focused
+                         (not (eq command #'egfx-browser-focus-emacs)))
+                (egfx-browser-focus-emacs))
+              (call-interactively command))))
+         (map (make-sparse-keymap)))
+    (if (and drag-tab-buf (not disabled))
+        (progn
+          (define-key map [header-line down-mouse-1]
+                      (lambda (event)
+                        (interactive "e")
+                        (egfx-browser--header-tab-mouse-down drag-tab-buf event click-fn)))
+          (define-key map [header-line drag-mouse-1] #'ignore))
+      (define-key map [header-line down-mouse-1] #'ignore))
     (define-key map [header-line mouse-1]
                 (if disabled
                     #'ignore
                   (lambda (event)
                     (interactive "e")
-                    (let ((win (posn-window (event-start event))))
-                      (when (window-live-p win)
-                        (select-window win)))
-                    (when (and (derived-mode-p 'egfx-browser-mode)
-                               egfx-browser--web-focused
-                               (not (eq command #'egfx-browser-focus-emacs)))
-                      (egfx-browser-focus-emacs))
-                    (call-interactively command))))
+                    (funcall click-fn event))))
     (when (functionp shift-command)
       (define-key map [header-line S-down-mouse-1] #'ignore)
       (define-key map [header-line S-mouse-1]
@@ -560,6 +638,12 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
 `popover', or `none') without stacking an extra top `tab-line'."
   (when egfx-browser--show-header-line
     (let* ((pal (egfx-browser--chrome-palette))
+           (hm  (egfx-browser--header-metrics))
+           (bv  (plist-get hm :box-v))
+           (iw  (plist-get hm :icon-w))
+           (ih  (plist-get hm :icon-h))
+           (sw  (plist-get hm :star-w))
+           (csz (plist-get hm :close-sz))
            (tbg  (plist-get pal :toolbar-bg))
            (pbg  (plist-get pal :pill-bg))
            (hbg  (plist-get pal :hover-bg))
@@ -572,14 +656,16 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
            (err  (plist-get pal :err))
            (priv (plist-get pal :priv))
            (style egfx-browser-tab-style)
+           (cur-buf (current-buffer))
+           (drag-cur (and (memq style '(compact fixed)) cur-buf))
            (tab-count (max 1 (length (egfx-browser--ordered-tabs))))
-           (tb-sp (propertize " " 'face `(:background ,tbg :box (:line-width (0 . 4) :color ,tbg))))
-           (tb-gap (egfx-browser--px-space 6 tbg 4))
-           (pl-sp (propertize " " 'face `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg))))
-           (pl-pad (egfx-browser--px-space 6 pbg 4))
-           (nav-face `(:background ,tbg :foreground ,fg :box (:line-width (0 . 4) :color ,tbg)))
-           (nav-hover `(:background ,hbg :foreground ,fg :box (:line-width (0 . 4) :color ,hbg)))
-           (nav-dim `(:background ,tbg :foreground ,fgd :box (:line-width (0 . 4) :color ,tbg)))
+           (tb-sp (propertize " " 'face `(:background ,tbg :box (:line-width (0 . ,bv) :color ,tbg))))
+           (tb-gap (egfx-browser--px-space 6 tbg bv))
+           (pl-sp (propertize " " 'face `(:background ,pbg :box (:line-width (0 . ,bv) :color ,pbg))))
+           (pl-pad (egfx-browser--px-space 6 pbg bv))
+           (nav-face `(:background ,tbg :foreground ,fg :box (:line-width (0 . ,bv) :color ,tbg)))
+           (nav-hover `(:background ,hbg :foreground ,fg :box (:line-width (0 . ,bv) :color ,hbg)))
+           (nav-dim `(:background ,tbg :foreground ,fgd :box (:line-width (0 . ,bv) :color ,tbg)))
          ;; Optional far-left sidebar toggle button (`sidebar' style)
          (sb-open (and (eq style 'sidebar) (egfx-browser--sidebar-open-p)))
          (sb-part
@@ -587,22 +673,22 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
             (let* ((s-bg (if sb-open hbg tbg))
                    (s-fg (if sb-open acc fg))
                    (s-face `(:background ,s-bg :foreground ,s-fg :weight ,(if sb-open 'semibold 'normal)
-                                         :box (:line-width (0 . 4) :color ,s-bg)))
+                                         :box (:line-width (0 . ,bv) :color ,s-bg)))
                    (s-hov `(:background ,hbg :foreground ,fg :weight semibold
-                                        :box (:line-width (0 . 4) :color ,hbg)))
+                                        :box (:line-width (0 . ,bv) :color ,hbg)))
                    (tip (format "Toggle vertical tabs sidebar (v / s-b) · %d tab%s"
                                 tab-count (if (= tab-count 1) "" "s"))))
               (concat
                (egfx-browser--hl-button
                 " ◧ " s-face tip #'egfx-browser-sidebar-toggle s-hov
-                nil nil (list 'sidebar s-fg 28 22))
+                nil nil (list 'sidebar s-fg iw ih))
                (egfx-browser--hl-button
                 (format "%d " tab-count)
                 `(:background ,s-bg :foreground ,(if sb-open acc fgm) :weight semibold
-                              :box (:line-width (0 . 4) :color ,s-bg))
+                              :box (:line-width (0 . ,bv) :color ,s-bg))
                 tip #'egfx-browser-sidebar-toggle s-hov)
                tb-sp))))
-         ;; Left navigation controls (crisp 28x22 Retina vector SVG icons)
+         ;; Left navigation controls (crisp Retina vector SVG icons)
          (back (egfx-browser--hl-button
                 " ← "
                 (if egfx-browser--can-back nav-face nav-dim)
@@ -610,7 +696,7 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                     "Back (l / s-[ / two-finger swipe right)"
                   "No previous page in this tab")
                 #'egfx-browser-back nav-hover nil (not egfx-browser--can-back)
-                (list 'back (if egfx-browser--can-back fg fgd) 28 22)))
+                (list 'back (if egfx-browser--can-back fg fgd) iw ih)))
          (fwd  (egfx-browser--hl-button
                 " → "
                 (if egfx-browser--can-forward nav-face nav-dim)
@@ -618,108 +704,108 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                     "Forward (r / s-] / two-finger swipe left)"
                   "No forward page in this tab")
                 #'egfx-browser-forward nav-hover nil (not egfx-browser--can-forward)
-                (list 'forward (if egfx-browser--can-forward fg fgd) 28 22)))
+                (list 'forward (if egfx-browser--can-forward fg fgd) iw ih)))
          (rld  (cond
                 ((and egfx-browser--loading (eq egfx-browser-show-load-progress 'percent))
                  (concat
                   (egfx-browser--hl-button
                    " × "
                    `(:background ,tbg :foreground ,warn :weight bold
-                                 :box (:line-width (0 . 4) :color ,tbg))
+                                 :box (:line-width (0 . ,bv) :color ,tbg))
                    "Stop loading (S)"
                    #'egfx-browser-stop
                    `(:background ,hbg :foreground ,warn :weight bold
-                                 :box (:line-width (0 . 4) :color ,hbg))
-                   nil nil (list 'stop warn 28 22))
+                                 :box (:line-width (0 . ,bv) :color ,hbg))
+                   nil nil (list 'stop warn iw ih))
                   (egfx-browser--hl-button
                    (format "%d%% " (min 99 (max 1 (round (* 100.0 (or egfx-browser--progress 0.0))))))
                    `(:background ,tbg :foreground ,warn :weight semibold
-                                 :box (:line-width (0 . 4) :color ,tbg))
+                                 :box (:line-width (0 . ,bv) :color ,tbg))
                    "Stop loading (S)"
                    #'egfx-browser-stop
                    `(:background ,hbg :foreground ,warn :weight semibold
-                                 :box (:line-width (0 . 4) :color ,hbg)))))
+                                 :box (:line-width (0 . ,bv) :color ,hbg)))))
                 ((and egfx-browser--loading (eq egfx-browser-show-load-progress 'icon))
                  (egfx-browser--hl-button
                   " × "
                   `(:background ,tbg :foreground ,warn :weight bold
-                                :box (:line-width (0 . 4) :color ,tbg))
+                                :box (:line-width (0 . ,bv) :color ,tbg))
                   "Stop loading (S)"
                   #'egfx-browser-stop
                   `(:background ,hbg :foreground ,warn :weight bold
-                                :box (:line-width (0 . 4) :color ,hbg))
-                  nil nil (list 'stop warn 28 22)))
+                                :box (:line-width (0 . ,bv) :color ,hbg))
+                  nil nil (list 'stop warn iw ih)))
                 (t
                  (egfx-browser--hl-button
                   " ↻ " nav-face
                   "Reload (g / s-r) · Shift-click or C-u g: hard reload"
                   #'egfx-browser-reload nav-hover
                   (lambda () (egfx-browser-reload t))
-                  nil (list 'reload fg 28 22)))))
+                  nil (list 'reload fg iw ih)))))
          ;; State & security pills (inside recessed address bar only when active)
          (badge (cond
                  (egfx-browser--suspended
                   (egfx-browser--hl-button
                    " SUSP "
                    `(:background ,hbg :foreground ,fgm :weight bold
-                                 :box (:line-width (0 . 4) :color ,hbg))
+                                 :box (:line-width (0 . ,bv) :color ,hbg))
                    "Suspended tab — click or press g to wake"
                    #'egfx-browser-reload nav-hover))
                  (egfx-browser--pending-load
                   (egfx-browser--hl-button
                    " BG "
                    `(:background ,hbg :foreground ,fgm :weight bold
-                                 :box (:line-width (0 . 4) :color ,hbg))
+                                 :box (:line-width (0 . ,bv) :color ,hbg))
                    "Lazy background tab — click to load"
                    #'egfx-browser-reload nav-hover))
                  (egfx-browser--passthrough
                   (egfx-browser--hl-button
                    " PASS "
                    `(:background ,warn :foreground ,pbg :weight bold
-                                 :box (:line-width (0 . 4) :color ,warn))
+                                 :box (:line-width (0 . ,bv) :color ,warn))
                    "Raw-key passthrough active — click or press ESC / C-z to exit"
                    #'egfx-browser-focus-emacs
                    `(:background ,warn :foreground ,fg :weight bold
-                                 :box (:line-width (0 . 4) :color ,warn))))
+                                 :box (:line-width (0 . ,bv) :color ,warn))))
                  ((and egfx-browser--web-focused
                        (or egfx-browser--input-active
                            (not egfx-browser-auto-focus)))
                   (egfx-browser--hl-button
                    " INPUT "
                    `(:background ,ok :foreground ,pbg :weight bold
-                                 :box (:line-width (0 . 4) :color ,ok))
+                                 :box (:line-width (0 . ,bv) :color ,ok))
                    "Typing in web input — click or press ESC to return to Emacs"
                    #'egfx-browser-focus-emacs
                    `(:background ,ok :foreground ,fg :weight bold
-                                 :box (:line-width (0 . 4) :color ,ok))))
+                                 :box (:line-width (0 . ,bv) :color ,ok))))
                  (t nil)))
          (sec-state (egfx-browser--security-state))
          (sec-pill (cond
                     ((and egfx-browser--last-error (plist-get egfx-browser--last-error :tls))
                      (egfx-browser--hl-button
                       "!TLS" `(:background ,pbg :foreground ,err :weight bold
-                                           :box (:line-width (0 . 4) :color ,pbg))
+                                           :box (:line-width (0 . ,bv) :color ,pbg))
                       "TLS error — click for page info (I)" #'egfx-browser-page-info nav-hover))
                     ((and egfx-browser--last-error (plist-get egfx-browser--last-error :crash))
                      (egfx-browser--hl-button
                       "!CRASH" `(:background ,pbg :foreground ,err :weight bold
-                                             :box (:line-width (0 . 4) :color ,pbg))
+                                             :box (:line-width (0 . ,bv) :color ,pbg))
                       "Renderer terminated — click for page info (I)" #'egfx-browser-page-info nav-hover))
                     ((eq sec-state 'error)
                      (egfx-browser--hl-button
                       "!ERR" `(:background ,pbg :foreground ,err :weight bold
-                                           :box (:line-width (0 . 4) :color ,pbg))
+                                           :box (:line-width (0 . ,bv) :color ,pbg))
                       "Load error — click for page info (I)" #'egfx-browser-page-info nav-hover))
                     ((eq sec-state 'insecure)
                      (egfx-browser--hl-button
                       "!HTTP" `(:background ,pbg :foreground ,warn :weight bold
-                                            :box (:line-width (0 . 4) :color ,pbg))
+                                            :box (:line-width (0 . ,bv) :color ,pbg))
                       "Unencrypted HTTP — click for page info (I)" #'egfx-browser-page-info nav-hover))
                     ((eq sec-state 'secure)
                      (when (egfx-browser--svg-available-p)
                        (egfx-browser--hl-button
                         " " `(:background ,pbg :foreground ,fgm
-                                          :box (:line-width (0 . 4) :color ,pbg))
+                                          :box (:line-width (0 . ,bv) :color ,pbg))
                         "HTTPS connection — click for page info (I)"
                         #'egfx-browser-page-info nav-hover nil nil
                         (list 'lock fgm 18 18))))
@@ -731,14 +817,14 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
               (unless (string-empty-p fstr)
                 (propertize fstr
                             'face `(:background ,pbg
-                                                :box (:line-width (0 . 4) :color ,pbg)))))))
+                                                :box (:line-width (0 . ,bv) :color ,pbg)))))))
          (tag-parts
           (delq nil
                 (list active-fav
                       (when egfx-browser--private
                         (propertize "PRIV"
                                     'face `(:background ,pbg :foreground ,priv :weight bold
-                                                        :box (:line-width (0 . 4) :color ,pbg))
+                                                        :box (:line-width (0 . ,bv) :color ,pbg))
                                     'help-echo "Private ephemeral tab (no history, cookies, or session saved)"))
                       (when (and (not egfx-browser--private)
                                  (stringp egfx-browser--profile-name)
@@ -747,34 +833,34 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                         (propertize (egfx-browser--hl-escape
                                      (format "[%s]" egfx-browser--profile-name))
                                     'face `(:background ,pbg :foreground ,acc :weight semibold
-                                                        :box (:line-width (0 . 4) :color ,pbg))
+                                                        :box (:line-width (0 . ,bv) :color ,pbg))
                                     'help-echo (format "Profile: %s (press A to manage profiles)"
                                                        egfx-browser--profile-name)))
                       (when (and egfx-browser--pinned
                                  (eq egfx-browser-pinned-tab-style 'icon-title))
                         (egfx-browser--hl-button
                          "PIN" `(:background ,pbg :foreground ,warn :weight bold
-                                             :box (:line-width (0 . 4) :color ,pbg))
+                                             :box (:line-width (0 . ,bv) :color ,pbg))
                          "Pinned tab — click or press x to unpin" #'egfx-browser-toggle-pin nav-hover))
                       (when (and egfx-browser-adblock-enabled
                                  (egfx-browser--adblock-site-allowed-p
                                   egfx-browser--url egfx-browser--profile-dir))
                         (egfx-browser--hl-button
                          "AD-OFF" `(:background ,pbg :foreground ,warn :weight bold
-                                                :box (:line-width (0 . 4) :color ,pbg))
+                                                :box (:line-width (0 . ,bv) :color ,pbg))
                          "Content blocker paused on this site — click or press A a to resume"
                          #'egfx-browser-adblock-toggle-site nav-hover))
                       (when egfx-browser--reader-active
                         (egfx-browser--hl-button
                          "READ" `(:background ,pbg :foreground ,acc :weight bold
-                                              :box (:line-width (0 . 4) :color ,pbg))
+                                              :box (:line-width (0 . ,bv) :color ,pbg))
                          "Reader Mode active — click or press R to exit"
                          #'egfx-browser-reader-mode nav-hover))
                       (when (egfx-browser--font-override-effective (current-buffer))
                         (let ((fsrc (egfx-browser--font-override-source (current-buffer))))
                           (egfx-browser--hl-button
                            "Aa" `(:background ,pbg :foreground ,acc :weight semibold
-                                              :box (:line-width (0 . 4) :color ,pbg))
+                                              :box (:line-width (0 . ,bv) :color ,pbg))
                            (format "Custom font active [%s] (%s + %s) — click or press a to toggle, G r to reset"
                                    (pcase fsrc ('site "site") ('tab "tab") (_ "global"))
                                    (or egfx-browser-font-latin "default")
@@ -796,41 +882,41 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                   " ❐ "
                   `(:background ,(if pop-live hbg pbg)
                                 :foreground ,(if pop-live acc fg)
-                                :box (:line-width (0 . 4) :color ,(if pop-live hbg pbg)))
+                                :box (:line-width (0 . ,bv) :color ,(if pop-live hbg pbg)))
                   tip #'egfx-browser-tabs-popover nav-hover
-                  nil nil (list 'tabs (if pop-live acc fg) 24 22))
+                  nil nil (list 'tabs (if pop-live acc fg) sw ih))
                  (egfx-browser--hl-button
                   (format "%d ▾ " tab-count)
                   `(:background ,(if pop-live hbg pbg)
                                 :foreground ,(if pop-live acc fg) :weight semibold
-                                :box (:line-width (0 . 4) :color ,(if pop-live hbg pbg)))
+                                :box (:line-width (0 . ,bv) :color ,(if pop-live hbg pbg)))
                   tip #'egfx-browser-tabs-popover nav-hover)))
             ""))
-         ;; Right action controls (crisp 28x22 speaker, zoom, find, downloads, menu icons)
+         ;; Right action controls (crisp speaker, zoom, find, downloads, menu icons)
          (audio-part (cond
                       (egfx-browser--muted
                        (concat tb-sp (egfx-browser--hl-button
                                       " ×♪ "
                                       `(:background ,tbg :foreground ,fgd
-                                                    :box (:line-width (0 . 4) :color ,tbg))
+                                                    :box (:line-width (0 . ,bv) :color ,tbg))
                                       "Muted — click or press m to unmute"
                                       #'egfx-browser-toggle-mute nav-hover
-                                      nil nil (list 'volume-muted fgd 28 22))))
+                                      nil nil (list 'volume-muted fgd iw ih))))
                       (egfx-browser--playing-audio
                        (concat tb-sp (egfx-browser--hl-button
                                       " ♪ "
                                       `(:background ,tbg :foreground ,ok :weight bold
-                                                    :box (:line-width (0 . 4) :color ,tbg))
+                                                    :box (:line-width (0 . ,bv) :color ,tbg))
                                       "Playing audio — click or press m to mute"
                                       #'egfx-browser-toggle-mute nav-hover
-                                      nil nil (list 'volume-on ok 28 22))))
+                                      nil nil (list 'volume-on ok iw ih))))
                       (t "")))
          (zoom-part (if (and (numberp egfx-browser--zoom)
                              (> (abs (- egfx-browser--zoom 1.0)) 0.01))
                         (concat tb-sp (egfx-browser--hl-button
                                        (format " [%d%%] " (round (* 100.0 egfx-browser--zoom)))
                                        `(:background ,tbg :foreground ,fgm
-                                                     :box (:line-width (0 . 4) :color ,tbg))
+                                                     :box (:line-width (0 . ,bv) :color ,tbg))
                                        "Click or press 0 to reset zoom to 100%"
                                        #'egfx-browser-zoom-reset nav-hover))
                       ""))
@@ -854,7 +940,7 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                                          `(:background ,pbg
                                                        :foreground ,(if (eq egfx-browser--find-found nil) err acc)
                                                        :weight bold
-                                                       :box (:line-width (0 . 4) :color ,pbg))
+                                                       :box (:line-width (0 . ,bv) :color ,pbg))
                                          "Click or press N for next match (C-g clears)"
                                          #'egfx-browser-find-next nav-hover)))
                       ""))
@@ -864,14 +950,14 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                     (concat tb-sp (egfx-browser--hl-button
                                    (concat " " (string-trim dl-sum) " ")
                                    `(:background ,tbg :foreground ,warn :weight bold
-                                                 :box (:line-width (0 . 4) :color ,tbg))
+                                                 :box (:line-width (0 . ,bv) :color ,tbg))
                                    "Open downloads manager (D)"
                                    #'egfx-browser-downloads nav-hover))))
          (menu-btn (egfx-browser--hl-button
                     " ≡ " nav-face
                     "Command menu & shortcuts cheatsheet (? or C-c ;)"
                     #'egfx-browser-menu nav-hover
-                    nil nil (list 'menu fg 28 22)))
+                    nil nil (list 'menu fg iw ih)))
          (gui-p (display-graphic-p))
          (char-w (if gui-p (max 1 (frame-char-width)) 1))
          (left-str (concat tb-sp (or sb-part "") back tb-sp fwd tb-sp rld
@@ -900,28 +986,28 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
          (bm-btn (egfx-browser--hl-button
                   (if bookmarked " ★ " " ☆ ")
                   `(:background ,pbg :foreground ,(if bookmarked warn fgm)
-                                :box (:line-width (0 . 4) :color ,pbg))
+                                :box (:line-width (0 . ,bv) :color ,pbg))
                   (if bookmarked "Bookmarked — click or press b to remove (C-u b edits)"
                     "Bookmark this page (b)")
                   #'egfx-browser-bookmark-toggle
                   `(:background ,hbg :foreground ,(if bookmarked warn fg)
-                                :box (:line-width (0 . 4) :color ,hbg))
+                                :box (:line-width (0 . ,bv) :color ,hbg))
                   nil nil
                   (list (if bookmarked 'star-filled 'star-empty)
-                        (if bookmarked warn fgm) 24 22)))
+                        (if bookmarked warn fgm) sw ih)))
          (tab-close-btn
           (if (and (memq style '(compact fixed))
                    (not egfx-browser--pinned))
               (egfx-browser--hl-button
                "×"
                `(:background ,pbg :foreground ,fgd
-                             :box (:line-width (0 . 4) :color ,pbg))
+                             :box (:line-width (0 . ,bv) :color ,pbg))
                "Close tab (q / s-w)"
                #'egfx-browser-close
                `(:background ,hbg :foreground ,err :weight bold
-                             :box (:line-width (0 . 4) :color ,hbg))
+                             :box (:line-width (0 . ,bv) :color ,hbg))
                nil nil
-               (list 'close fgd 15 15))
+               (list 'close fgd csz csz))
             ""))
          (make-addr-pill
           (lambda (budget expand-p &optional fixed-px)
@@ -941,9 +1027,9 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                    (close-tail (if (string-empty-p tab-close-btn)
                                    (if tight-tty "" pl-pad)
                                  (if gui-p
-                                     (concat (egfx-browser--px-space 2 pbg 4)
+                                     (concat (egfx-browser--px-space 2 pbg bv)
                                              tab-close-btn
-                                             (egfx-browser--px-space 5 pbg 4))
+                                             (egfx-browser--px-space 5 pbg bv))
                                    tab-close-btn)))
                    (pill-tail (concat badge-tail bm-btn close-tail))
                    (fixed-cols (if gui-p
@@ -965,11 +1051,14 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                       (egfx-browser--hl-button
                        (truncate-string-to-width title-raw (max 1 cap) nil nil "…")
                        `(:background ,pbg :foreground ,fg :weight bold
-                                     :box (:line-width (0 . 4) :color ,pbg))
-                       "Click or press O / s-l to edit URL"
+                                     :box (:line-width (0 . ,bv) :color ,pbg))
+                       (if drag-cur
+                           "Click or press O / s-l to edit URL · Drag to reorder tab"
+                         "Click or press O / s-l to edit URL")
                        #'egfx-browser-edit-url
                        `(:background ,pbg :foreground ,acc :weight bold
-                                     :box (:line-width (0 . 4) :color ,pbg)))))
+                                     :box (:line-width (0 . ,bv) :color ,pbg))
+                       nil nil nil drag-cur)))
                    (title-str (truncate-string-to-width title-raw title-cap nil nil "…"))
                    (url-cap (max 12 (- inner-budget (string-width title-str) 4)))
                    (pill-title (funcall mk-title-btn title-cap))
@@ -979,95 +1068,104 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                                     (not (string-empty-p egfx-browser--hover-url)))
                                (concat (propertize " ↗ "
                                                    'face `(:background ,pbg :foreground ,acc
-                                                                       :box (:line-width (0 . 4) :color ,pbg)))
+                                                                       :box (:line-width (0 . ,bv) :color ,pbg)))
                                        (propertize (egfx-browser--hl-escape
                                                     (truncate-string-to-width
                                                      egfx-browser--hover-url
                                                      (max 16 url-cap) nil nil "…"))
                                                    'face `(:background ,pbg :foreground ,acc
-                                                                       :box (:line-width (0 . 4) :color ,pbg)))))
+                                                                       :box (:line-width (0 . ,bv) :color ,pbg)))))
                               (show-url-tail
                                (concat (propertize " · "
                                                    'face `(:background ,pbg :foreground ,fgd
-                                                                       :box (:line-width (0 . 4) :color ,pbg)))
+                                                                       :box (:line-width (0 . ,bv) :color ,pbg)))
                                        (egfx-browser--hl-button
                                         (truncate-string-to-width egfx-browser--url url-cap nil nil "…")
                                         `(:background ,pbg :foreground ,fgm
-                                                      :box (:line-width (0 . 4) :color ,pbg))
+                                                      :box (:line-width (0 . ,bv) :color ,pbg))
                                         "Click or press O / s-l to edit URL"
                                         #'egfx-browser-edit-url
                                         `(:background ,pbg :foreground ,fg
-                                                      :box (:line-width (0 . 4) :color ,pbg)))))
-                              (t ""))))
-              (if fixed-px
-                  (if gui-p
-                      (let* ((prefix (concat lead-pad tags-str))
-                             (prefix-px (egfx-browser--str-pixel-width prefix t))
-                             (tail-px (egfx-browser--str-pixel-width pill-tail t))
-                             (min-gap 4)
-                             (avail-body-px (max 0 (- fixed-px prefix-px tail-px min-gap)))
-                             (body-px (egfx-browser--str-pixel-width (concat pill-title pill-url) t)))
-                        (when (and (> body-px avail-body-px) (not (string-empty-p pill-url)))
-                          (setq pill-url ""
-                                title-cap (max 1 (/ avail-body-px char-w))
-                                pill-title (funcall mk-title-btn title-cap)
-                                body-px (egfx-browser--str-pixel-width pill-title t)))
-                        (while (and (> body-px avail-body-px) (> title-cap 1))
-                          (let ((step (max 1 (/ (- body-px avail-body-px) char-w))))
-                            (setq title-cap (max 1 (- title-cap step))
-                                  pill-title (funcall mk-title-btn title-cap)
-                                  body-px (egfx-browser--str-pixel-width pill-title t))))
-                        (let* ((rem-px (max min-gap (- fixed-px prefix-px body-px tail-px)))
-                               (spacer (propertize
-                                        (egfx-browser--hl-button
-                                         " "
-                                         `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg))
-                                         "Click or press O / s-l to edit URL"
-                                         #'egfx-browser-edit-url
-                                         `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg)))
-                                        'display `(space :width (,rem-px)))))
-                          (concat prefix pill-title pill-url spacer pill-tail)))
-                    (let* ((prefix (concat lead-pad tags-str))
-                           (prefix-w (string-width (string-replace "%%" "%" prefix)))
-                           (tail-w (string-width (string-replace "%%" "%" pill-tail)))
-                           (avail-w (max 1 (- fixed-px prefix-w tail-w 1)))
-                           (body-w (string-width (string-replace "%%" "%" (concat pill-title pill-url)))))
-                      (when (> body-w avail-w)
-                        (setq pill-url ""
-                              pill-title (funcall mk-title-btn avail-w)
-                              body-w (string-width (string-replace "%%" "%" pill-title))))
-                      (let ((pad-cols (max 1 (- fixed-px prefix-w body-w tail-w))))
-                        (concat prefix pill-title pill-url
-                                (propertize (make-string pad-cols ?\s)
-                                            'face `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg)))
-                                pill-tail))))
-                (let* ((pill-head (concat lead-pad tags-str pill-title pill-url))
-                       (after-flex-px (when (and expand-p gui-p)
-                                        (egfx-browser--str-pixel-width
-                                         (concat pill-tail tb-sp right-block) t)))
-                       (pill-head-px (when (and expand-p gui-p)
-                                       (egfx-browser--str-pixel-width pill-head t)))
-                       (pill-flex
-                        (if (and expand-p gui-p
-                                 (< (+ left-px pill-head-px char-w)
-                                    (- edge-px after-flex-px)))
-                            (propertize
-                             (egfx-browser--hl-button
-                              " "
-                              `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg))
-                              "Click or press O / s-l to edit URL"
-                              #'egfx-browser-edit-url
-                              `(:background ,pbg :box (:line-width (0 . 4) :color ,pbg)))
-                             'display `(space :align-to (,(max 0 (- edge-px after-flex-px)))))
-                          (if tight-tty "" pl-pad))))
-                  (concat pill-head pill-flex pill-tail)))))))
+                                                      :box (:line-width (0 . ,bv) :color ,pbg))
+                                        nil nil nil drag-cur)))
+                              (t "")))
+                   (res
+                    (if fixed-px
+                        (if gui-p
+                            (let* ((prefix (concat lead-pad tags-str))
+                                   (prefix-px (egfx-browser--str-pixel-width prefix t))
+                                   (tail-px (egfx-browser--str-pixel-width pill-tail t))
+                                   (min-gap 4)
+                                   (avail-body-px (max 0 (- fixed-px prefix-px tail-px min-gap)))
+                                   (body-px (egfx-browser--str-pixel-width (concat pill-title pill-url) t)))
+                              (when (and (> body-px avail-body-px) (not (string-empty-p pill-url)))
+                                (setq pill-url ""
+                                      title-cap (max 1 (/ avail-body-px char-w))
+                                      pill-title (funcall mk-title-btn title-cap)
+                                      body-px (egfx-browser--str-pixel-width pill-title t)))
+                              (while (and (> body-px avail-body-px) (> title-cap 1))
+                                (let ((step (max 1 (/ (- body-px avail-body-px) char-w))))
+                                  (setq title-cap (max 1 (- title-cap step))
+                                        pill-title (funcall mk-title-btn title-cap)
+                                        body-px (egfx-browser--str-pixel-width pill-title t))))
+                              (let* ((rem-px (max min-gap (- fixed-px prefix-px body-px tail-px)))
+                                     (spacer (propertize
+                                              (egfx-browser--hl-button
+                                               " "
+                                               `(:background ,pbg :box (:line-width (0 . ,bv) :color ,pbg))
+                                               "Click or press O / s-l to edit URL"
+                                               #'egfx-browser-edit-url
+                                               `(:background ,pbg :box (:line-width (0 . ,bv) :color ,pbg))
+                                               nil nil nil drag-cur)
+                                              'display `(space :width (,rem-px)))))
+                                (concat prefix pill-title pill-url spacer pill-tail)))
+                          (let* ((prefix (concat lead-pad tags-str))
+                                 (prefix-w (string-width (string-replace "%%" "%" prefix)))
+                                 (tail-w (string-width (string-replace "%%" "%" pill-tail)))
+                                 (avail-w (max 1 (- fixed-px prefix-w tail-w 1)))
+                                 (body-w (string-width (string-replace "%%" "%" (concat pill-title pill-url)))))
+                            (when (> body-w avail-w)
+                              (setq pill-url ""
+                                    pill-title (funcall mk-title-btn avail-w)
+                                    body-w (string-width (string-replace "%%" "%" pill-title))))
+                            (let ((pad-cols (max 1 (- fixed-px prefix-w body-w tail-w))))
+                              (concat prefix pill-title pill-url
+                                      (propertize (make-string pad-cols ?\s)
+                                                  'face `(:background ,pbg :box (:line-width (0 . ,bv) :color ,pbg)))
+                                      pill-tail))))
+                      (let* ((pill-head (concat lead-pad tags-str pill-title pill-url))
+                             (after-flex-px (when (and expand-p gui-p)
+                                              (egfx-browser--str-pixel-width
+                                               (concat pill-tail tb-sp right-block) t)))
+                             (pill-head-px (when (and expand-p gui-p)
+                                             (egfx-browser--str-pixel-width pill-head t)))
+                             (pill-flex
+                              (if (and expand-p gui-p
+                                       (< (+ left-px pill-head-px char-w)
+                                          (- edge-px after-flex-px)))
+                                  (propertize
+                                   (egfx-browser--hl-button
+                                    " "
+                                    `(:background ,pbg :box (:line-width (0 . ,bv) :color ,pbg))
+                                    "Click or press O / s-l to edit URL"
+                                    #'egfx-browser-edit-url
+                                    `(:background ,pbg :box (:line-width (0 . ,bv) :color ,pbg))
+                                    nil nil nil drag-cur)
+                                   'display `(space :align-to (,(max 0 (- edge-px after-flex-px)))))
+                                (if tight-tty "" pl-pad))))
+                        (concat pill-head pill-flex pill-tail)))))
+              (when drag-cur
+                (add-text-properties 0 (length res)
+                                     (list 'egfx-browser-tab-buffer cur-buf)
+                                     res))
+              res))))
     (if (memq style '(compact fixed))
         (let* ((strip-avail-px (when gui-p (max 40 (- edge-px left-px right-px))))
                (strip (egfx-browser--header-compact-strip
                        make-addr-pill win-cols left-visual-cols right-visual-cols pal strip-avail-px))
                (trail (if gui-p
                           (propertize " "
-                                      'face `(:background ,tbg :box (:line-width (0 . 4) :color ,tbg))
+                                      'face `(:background ,tbg :box (:line-width (0 . ,bv) :color ,tbg))
                                       'display `(space :align-to (,(max 0 (- edge-px right-px)))))
                         "")))
           (concat left-str strip trail right-block))
@@ -1570,6 +1668,7 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
                        egfx-browser--hover-url nil)
                  (when base-changed
                    (egfx-browser--flush-pending-callbacks "Navigation interrupted")
+                   (setq egfx-browser--clip-engine-ready nil)
                    (when egfx-browser--reader-active
                      (setq egfx-browser--reader-active nil)
                      (when egfx-browser--canvas
@@ -1583,6 +1682,8 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
                    (when (and egfx-browser-auto-focus egfx-browser--web-focused)
                      (egfx-browser--release-web-focus)))
                  (egfx-browser--record-navigation u egfx-browser--title)))))
+           (when (and loading (not was-loading))
+             (setq egfx-browser--clip-engine-ready nil))
            (setq egfx-browser--loading (and loading (not egfx-browser--error-page-active))
                  egfx-browser--progress (float (or (plist-get ev :progress) 0.0))
                  egfx-browser--can-back (and (plist-get ev :can-back) t)
@@ -1751,6 +1852,10 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
     (define-key map (kbd "E") #'egfx-browser-open-private)
     (define-key map (kbd "[ t") #'egfx-browser-tab-previous)
     (define-key map (kbd "] t") #'egfx-browser-tab-next)
+    (define-key map (kbd "[ T") #'egfx-browser-tab-move-left)
+    (define-key map (kbd "] T") #'egfx-browser-tab-move-right)
+    (define-key map (kbd "M-S-<left>") #'egfx-browser-tab-move-left)
+    (define-key map (kbd "M-S-<right>") #'egfx-browser-tab-move-right)
     (define-key map (kbd "C-<tab>") #'egfx-browser-tab-next)
     (define-key map (kbd "C-S-<tab>") #'egfx-browser-tab-previous)
     (define-key map (kbd "C-<iso-lefttab>") #'egfx-browser-tab-previous)
@@ -1893,7 +1998,8 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
       (when (derived-mode-p 'egfx-browser-mode)
         (egfx-browser--flush-pending-callbacks nil t)
         (setq egfx-browser--hints-state nil
-              egfx-browser--reader-active nil)
+              egfx-browser--reader-active nil
+              egfx-browser--clip-engine-ready nil)
         (when (eq (current-buffer) egfx-browser--pip-buffer)
     (egfx-browser-pip-close))
   (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
@@ -2058,6 +2164,7 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
   (egfx-browser--flush-pending-callbacks nil t)
   (egfx-browser--hints-cancel-local (current-buffer))
   (setq egfx-browser--reader-active nil
+        egfx-browser--clip-engine-ready nil
         egfx-browser--input-active nil
         egfx-browser--selection-active nil
         egfx-browser--passthrough nil)
@@ -2361,21 +2468,29 @@ sessions into SQLite."
 
 (defun egfx-browser-open (&optional url-or-query other-window)
   "Open URL-OR-QUERY in a new native `egfx-browser' buffer and return it.
-When invoked interactively, prompts via the smart Omnibar (open tabs,
-bookmarks, frecency history, and search engine prefixes).  Selecting an
-already-open tab switches to it directly.  When URL-OR-QUERY is nil or
-empty, opens `egfx-browser-home-url'."
+When invoked interactively on the first launch after Emacs starts (with no
+open browser tabs and a saved \"default\" session), honors
+`egfx-browser-restore-session-on-startup' before prompting via the Omnibar.
+Selecting an already-open tab switches to it directly.  When URL-OR-QUERY is
+nil or empty, opens `egfx-browser-home-url'."
   (interactive
-   (list (egfx-browser--omnibar-read "Open URL, bookmark, history, or search: "
-                                     nil t egfx-browser-home-url)
-         current-prefix-arg))
-  (if (and (consp url-or-query) (eq (car url-or-query) 'buffer)
-           (buffer-live-p (cdr url-or-query)))
-      (let ((buf (cdr url-or-query)))
-        (if other-window
-            (pop-to-buffer buf)
-          (switch-to-buffer buf))
-        buf)
+   (if-let* ((restored (egfx-browser--maybe-restore-startup-session t)))
+       (list (cons 'restored restored) current-prefix-arg)
+     (list (egfx-browser--omnibar-read "Open URL, bookmark, history, or search: "
+                                       nil t egfx-browser-home-url)
+           current-prefix-arg)))
+  (cond
+   ((and (consp url-or-query) (eq (car url-or-query) 'restored))
+    (or (egfx-browser--active-browser-buffer)
+        (car (cdr url-or-query))))
+   ((and (consp url-or-query) (eq (car url-or-query) 'buffer)
+         (buffer-live-p (cdr url-or-query)))
+    (let ((buf (cdr url-or-query)))
+      (if other-window
+          (pop-to-buffer buf)
+        (switch-to-buffer buf))
+      buf))
+   (t
     (let* ((url (egfx-browser--normalize-target url-or-query))
            (buf (egfx-browser--create-buffer url other-window nil)))
       (with-current-buffer buf
@@ -2383,7 +2498,18 @@ empty, opens `egfx-browser-home-url'."
         (egfx-browser--record-navigation url "" t)
         (when egfx-browser--canvas
           (egfx-browser--call egfx-browser--canvas 'load-url url)))
-      buf)))
+      buf))))
+
+(defun egfx-browser-open-file (file &optional other-window)
+  "Open local FILE (PDF, HTML, image, text, etc.) in a new `egfx-browser' buffer.
+With prefix argument OTHER-WINDOW, display the browser buffer in another window."
+  (interactive
+   (list (read-file-name "Open local file in egfx-browser: " nil nil t)
+         current-prefix-arg))
+  (let ((expanded (expand-file-name file)))
+    (unless (file-exists-p expanded)
+      (user-error "Local file does not exist: %s" file))
+    (egfx-browser-open (egfx-browser--file-to-url expanded) other-window)))
 
 (defun egfx-browser-open-background (url-or-query)
   "Open URL-OR-QUERY in a new lazy background `egfx-browser' buffer and return it.

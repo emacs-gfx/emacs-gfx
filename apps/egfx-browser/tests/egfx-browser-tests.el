@@ -1192,7 +1192,9 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
                  (hl-pos (string-match "≡" hl))
                  (tmap (get-text-property tab-pos 'local-map hl))
                  (hmap (get-text-property hl-pos 'local-map hl)))
-            (should (eq (lookup-key tmap [header-line down-mouse-1]) #'ignore))
+            (should (functionp (lookup-key tmap [header-line down-mouse-1])))
+            (should-not (eq (lookup-key tmap [header-line down-mouse-1])
+                            #'mouse-drag-header-line))
             (should (functionp (lookup-key tmap [header-line mouse-1])))
             (should (eq (lookup-key hmap [header-line down-mouse-1]) #'ignore))
             (should (functionp (lookup-key hmap [header-line mouse-1])))))
@@ -2734,6 +2736,358 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
       (should (= call-count 2))
       ;; Genuine non-unknown `egfx-error' signals still propagate
       (should-error (egfx-browser--call 'dummy 'explode) :type 'egfx-error))))
+
+(ert-deftest egfx-browser-test-defuddle-clip-tables-lazy-inject-and-reader ()
+  "Verify lazy Defuddle/clip-engine injection, self-heal, tables, rich MD/Org & Reader."
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      (let ((buf (egfx-browser-open "https://emacs-gfx.github.io/zh-cn/game-ecosystem/")))
+        (with-current-buffer buf
+          ;; 1. First clip call injects bundled `Defuddle' + `__egfxClipEngine' once.
+          (setq calls nil)
+          (let* ((req1 (egfx-browser-clip-markdown t))
+                 (c1 (cl-find-if (lambda (c) (eq (nth 1 c) 'eval-js)) calls))
+                 (js1 (nth 1 (nth 2 c1))))
+            (should (integerp req1))
+            (should (string-match-p "window\\.Defuddle" js1))
+            (should (string-match-p "__egfxClipEngine" js1))
+            (should (string-match-p "htmlToOrg" js1))
+            (should (string-match-p "htmlToMarkdown" js1))
+            ;; Pre-rendered rich Markdown payload (with tables, published date, links, code)
+            (funcall emit buf
+                     (list :type 'js-result :id req1 :ok t
+                           :value (json-encode
+                                   '((ok . t)
+                                     (title . "游戏生态与 EGFX ARCADE")
+                                     (url . "https://emacs-gfx.github.io/zh-cn/game-ecosystem/")
+                                     (byline . "Emacs GFX")
+                                     (published . "2026-12-08")
+                                     (isSelection . :json-false)
+                                     (markdown . "## 四层生态架构\n\n| 层级 | 核心包 |\n| --- | --- |\n| **L0** | `egfx` |")))))
+            (let ((md (car kill-ring)))
+              (should (string-match-p "^# 游戏生态与 EGFX ARCADE$" md))
+              (should (string-match-p "^- Published: 2026-12-08$" md))
+              (should (string-match-p "| 层级 | 核心包 |" md))
+              (should (string-match-p "| \\*\\*L0\\*\\* | `egfx` |" md))))
+
+          ;; 2. Second clip call on same page sends compact RPC without re-injecting bundle.
+          (setq calls nil)
+          (let* ((req2 (egfx-browser-clip-org t))
+                 (c2 (cl-find-if (lambda (c) (eq (nth 1 c) 'eval-js)) calls))
+                 (js2 (nth 1 (nth 2 c2))))
+            (should (integerp req2))
+            (should (< (length js2) 4096))
+            (should (string-match-p "__EGFX_NEED_CLIP_ENGINE__" js2))
+            ;; Simulate silent page reload returning sentinel -> auto self-heal re-injects once
+            (setq calls nil)
+            (funcall emit buf
+                     (list :type 'js-result :id req2 :ok t
+                           :value "__EGFX_NEED_CLIP_ENGINE__"))
+            (let* ((c-heal (cl-find-if (lambda (c) (eq (nth 1 c) 'eval-js)) calls))
+                   (req-heal (car (nth 2 c-heal)))
+                   (js-heal (nth 1 (nth 2 c-heal))))
+              (should c-heal)
+              (should (string-match-p "window\\.Defuddle" js-heal))
+              (funcall emit buf
+                       (list :type 'js-result :id req-heal :ok t
+                             :value (json-encode
+                                     '((ok . t)
+                                       (title . "游戏生态与 EGFX ARCADE")
+                                       (url . "https://emacs-gfx.github.io/zh-cn/game-ecosystem/")
+                                       (byline . "")
+                                       (published . "2026-12-08")
+                                       (isSelection . t)
+                                       (org . "| 层级 | 核心包 |\n|---+---|\n| *L0* | ~egfx~ |")))))
+              (let ((org (car kill-ring)))
+                (should (string-match-p (regexp-quote ":PUBLISHED: 2026-12-08") org))
+                (should (string-match-p
+                         (regexp-quote "| 层级 | 核心包 |\n|---+---|\n| *L0* | ~egfx~ |")
+                         org)))))
+
+          ;; 3. Navigation resets injected flag so next page injects cleanly on demand.
+          (funcall emit buf '(:type nav-changed
+                              :url "https://emacs-gfx.github.io/zh-cn/egfx-browser/"
+                              :loading t :progress 0.2 :can-back t :can-forward nil))
+          (setq calls nil)
+          (let* ((req3 (egfx-browser-reader-mode t))
+                 (c3 (cl-find-if (lambda (c) (eq (nth 1 c) 'eval-js)) calls))
+                 (js3 (nth 1 (nth 2 c3))))
+            (should (integerp req3))
+            (should (string-match-p "window\\.Defuddle" js3))
+            ;; Structured Emacs Reader buffer renders aligned tables, callouts, dl, nested lists
+            (funcall emit buf
+                     (list :type 'js-result :id req3 :ok t
+                           :value (json-encode
+                                   '((active . :json-false)
+                                     (title . "Reader Tables")
+                                     (byline . "Ada")
+                                     (published . "2026-12-09")
+                                     (url . "https://emacs-gfx.github.io/zh-cn/egfx-browser/")
+                                     (blocks . [((tag . "table")
+                                                 (caption . "Layers")
+                                                 (headerCount . 1)
+                                                 (rows . [["层级" "Core"] ["L0" "egfx"]])
+                                                 (links . []))
+                                                ((tag . "callout")
+                                                 (calloutType . "warning")
+                                                 (title . "Warning")
+                                                 (text . "Watch edge cases")
+                                                 (links . []))
+                                                ((tag . "dt") (text . "egfx-canvas") (links . []))
+                                                ((tag . "dd") (text . "Mount view") (links . []))
+                                                ((tag . "li") (depth . 1) (marker . "1.") (checkbox . "[x]")
+                                                 (text . "Nested task") (links . []))
+                                                ((tag . "hr") (text . "---") (links . []))])))))
+            (let ((rbuf (get-buffer "*Browser Reader: Reader Tables*")))
+              (should (buffer-live-p rbuf))
+              (with-current-buffer rbuf
+                (let ((txt (buffer-string)))
+                  (should (string-match-p "Layers" txt))
+                  (should (string-match-p (regexp-quote "| 层级 | Core |") txt))
+                  (should (string-match-p (regexp-quote "|------+------|") txt))
+                  (should (string-match-p "┃ Warning" txt))
+                  (should (string-match-p "egfx-canvas" txt))
+                  (should (string-match-p "    1\\. \\[x\\] Nested task" txt))))))
+
+          ;; 4. Fallback `:blocks' table formatting escapes pipes in Markdown and Org
+          (let ((req-fb (egfx-browser-clip-markdown t)))
+            (funcall emit buf
+                     (list :type 'js-result :id req-fb :ok t
+                           :value (json-encode
+                                   '((title . "Fallback Table")
+                                     (url . "https://example.com/t")
+                                     (blocks . [((tag . "table")
+                                                 (caption . "Demo")
+                                                 (headerCount . 1)
+                                                 (rows . [["A" "B"] ["x | y" "z"]]))])))))
+            (should (string-match-p
+                     (regexp-quote "| A | B |\n| --- | --- |\n| x \\| y | z |")
+                     (car kill-ring))))
+          (let ((req-fbo (egfx-browser-clip-org t)))
+            (funcall emit buf
+                     (list :type 'js-result :id req-fbo :ok t
+                           :value (json-encode
+                                   '((title . "Fallback Table")
+                                     (url . "https://example.com/t")
+                                     (blocks . [((tag . "table")
+                                                 (caption . "Demo")
+                                                 (headerCount . 1)
+                                                 (rows . [["A" "B"] ["x | y" "z"]]))])))))
+            (should (string-match-p
+                     (regexp-quote "#+CAPTION: Demo\n| A | B |\n|---+---|\n| x \\vert{} y | z |")
+                     (car kill-ring)))))
+        (kill-buffer buf)))))
+
+(ert-deftest egfx-browser-test-chrome-theme-height-and-tab-reorder ()
+  (egfx-browser-test--with-profile
+    (let ((egfx-browser-chrome-theme 'chrome)
+          (egfx-browser-header-height 44)
+          (egfx-browser-tab-style 'compact))
+      (let* ((pal-light (let ((egfx-browser-chrome-theme 'light))
+                          (setq egfx-browser--chrome-palette-cache nil)
+                          (egfx-browser--chrome-palette)))
+             (pal-dark (let ((egfx-browser-chrome-theme 'dark))
+                         (setq egfx-browser--chrome-palette-cache nil)
+                         (egfx-browser--chrome-palette)))
+             (hm-default (let ((egfx-browser-header-height nil))
+                           (egfx-browser--header-metrics)))
+             (hm-tall (egfx-browser--header-metrics)))
+        (should (string= (plist-get pal-light :fg) "#1f1f1f"))
+        (should (string= (plist-get pal-dark :fg) "#f1f3f4"))
+        (should (> (plist-get hm-tall :box-v) (plist-get hm-default :box-v)))
+        (should (>= (plist-get hm-tall :icon-h) (plist-get hm-default :icon-h))))
+      (let ((b1 (egfx-browser-open "https://one.example/"))
+            (b2 (egfx-browser-open "https://two.example/"))
+            (b3 (egfx-browser-open "https://three.example/")))
+        ;; Reorder via public commands and direct reorder helper
+        (should (equal (egfx-browser--ordered-tabs) (list b1 b2 b3)))
+        (with-current-buffer b3
+          (should (egfx-browser-tab-move-left))
+          (should (equal (egfx-browser--ordered-tabs) (list b1 b3 b2)))
+          (should (egfx-browser-tab-move-left))
+          (should (equal (egfx-browser--ordered-tabs) (list b3 b1 b2)))
+          (should-not (egfx-browser-tab-move-left))
+          (should (egfx-browser-tab-move-right))
+          (should (equal (egfx-browser--ordered-tabs) (list b1 b3 b2))))
+        ;; Pinned group boundary is preserved on reorder
+        (with-current-buffer b1 (egfx-browser-toggle-pin))
+        (should (equal (egfx-browser--ordered-tabs) (list b1 b3 b2)))
+        (should (egfx-browser--tab-reorder b2 b1 nil))
+        (should (equal (egfx-browser--ordered-tabs) (list b1 b2 b3)))
+        ;; Session save preserves visual tab order
+        (should (= (egfx-browser-session-save "ordered") 3))
+        (let ((saved (egfx-browser--store-session-load "ordered")))
+          (should (equal (mapcar (lambda (e) (plist-get e :url)) saved)
+                         '("https://one.example/"
+                           "https://two.example/"
+                           "https://three.example/"))))
+        ;; Header line tags visible tab pills with buffer identity for mouse dragging
+        (with-current-buffer b3
+          (let* ((hl (egfx-browser-test--header-line))
+                 (p2 (string-match "two\\." hl))
+                 (p3 (string-match "three" hl)))
+            (should (eq (get-text-property p2 'egfx-browser-tab-buffer hl) b2))
+            (should (eq (get-text-property p3 'egfx-browser-tab-buffer hl) b3))))))))
+
+(ert-deftest egfx-browser-test-local-file-urls-and-open-file ()
+  (egfx-browser-test--with-profile
+    (let* ((tmp (make-temp-file "egfx-file-test-" t))
+           (doc (expand-file-name "my notes #1 (中文).html" tmp)))
+      (unwind-protect
+          (progn
+            (with-temp-file doc (insert "<h1>Local Doc</h1>"))
+            ;; POSIX path with spaces, `#', and UTF-8 bytes
+            (let ((u (egfx-browser--file-to-url doc)))
+              (should (string-prefix-p "file:///" u))
+              (should (string-match-p "my%20notes%20%231" u))
+              (should (string-match-p "%E4%B8%AD%E6%96%87" u))
+              (should (equal (egfx-browser--short-host (concat u "#sec"))
+                             "my notes #1 (中文).html")))
+            ;; Windows drive path & malformed file://C:\... normalization
+            (should (equal (egfx-browser--normalize-target "F:\\App\\my doc #2.pdf")
+                           "file:///F:/App/my%20doc%20%232.pdf"))
+            (should (equal (egfx-browser--normalize-target "file://C:\\Users\\demo\\a.html")
+                           "file:///C:/Users/demo/a.html"))
+            ;; Relative existing regular file opens as file://, while directories do not hijack searches
+            (let ((default-directory tmp))
+              (should (string-prefix-p "file:///"
+                                       (egfx-browser--normalize-target "my notes #1 (中文).html")))
+              (make-directory (expand-file-name "subdocs" tmp))
+              (should (string-match-p "\\`https://duckduckgo\\.com/\\?q=subdocs\\'"
+                                      (egfx-browser--normalize-target "subdocs"))))
+            ;; Public `egfx-browser-open-file' command
+            (let ((buf (egfx-browser-open-file doc)))
+              (should (buffer-live-p buf))
+              (should (string-prefix-p "file:///" (plist-get (egfx-browser-state buf) :url)))
+              (should (string-match-p "my notes #1" (buffer-name buf)))))
+        (ignore-errors (delete-directory tmp t))))))
+
+(ert-deftest egfx-browser-test-custom-import-directories-and-firefox-portable ()
+  (skip-unless (and (fboundp 'sqlite-available-p) (sqlite-available-p)))
+  (egfx-browser-test--with-profile
+    (let* ((tmp (make-temp-file "egfx-ff-portable-" t))
+           ;; Scoop-style direct profile directory (cookies.sqlite & places.sqlite directly in root)
+           (ff-prof (expand-file-name "persist/firefox/profile" tmp))
+           (ck-db (expand-file-name "cookies.sqlite" ff-prof))
+           (pl-db (expand-file-name "places.sqlite" ff-prof)))
+      (unwind-protect
+          (progn
+            (make-directory ff-prof t)
+            (let ((db (sqlite-open ck-db)))
+              (sqlite-execute db "CREATE TABLE moz_cookies (host TEXT, name TEXT, value TEXT, path TEXT, expiry INTEGER, isSecure INTEGER, isHttpOnly INTEGER, sameSite INTEGER)")
+              (sqlite-execute db "INSERT INTO moz_cookies VALUES ('.reddit.com', 'reddit_session', 'abc123', '/', 4102444800, 1, 1, 1)")
+              (sqlite-close db))
+            (let ((db (sqlite-open pl-db)))
+              (sqlite-execute db "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT)")
+              (sqlite-execute db "CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, parent INTEGER, title TEXT)")
+              (sqlite-execute db "INSERT INTO moz_bookmarks VALUES (1, 2, NULL, 0, 'Emacs')")
+              (sqlite-execute db "INSERT INTO moz_places VALUES (10, 'https://emacs-gfx.github.io/', 'Emacs GFX')")
+              (sqlite-execute db "INSERT INTO moz_bookmarks VALUES (2, 1, 10, 1, 'Emacs GFX')")
+              (sqlite-close db))
+            (let ((egfx-browser-import-browser-directories `((firefox . ,ff-prof)))
+                  (egfx-browser-cookie-import-browser 'auto)
+                  (egfx-browser-cookie-import-profile "Default")
+                  (sent-calls nil))
+              ;; Configured custom directory takes priority in `auto' detection & resolves direct profile
+              (let ((spec (egfx-browser--import-browser-spec 'auto)))
+                (should (eq (car spec) 'firefox))
+                (should (equal (plist-get (cdr spec) :root) ff-prof)))
+              (let ((profs (egfx-browser--import-list-profiles 'firefox nil)))
+                (should (assoc "." profs)))
+              (egfx-browser-test--with-native-harness _calls _emit
+                (cl-letf (((symbol-function 'egfx-browser--call)
+                           (lambda (_cv op &rest args)
+                             (when (eq op 'set-cookies) (push args sent-calls))
+                             t)))
+                  (let ((buf (egfx-browser-open "https://www.reddit.com/")))
+                    (with-current-buffer buf
+                      (let ((res (egfx-browser-import-site-cookies 'auto "Default")))
+                        (should (plist-get res :ok))
+                        (should (= (plist-get res :count) 1))
+                        (should (string-match-p "reddit_session" (nth 1 (car sent-calls)))))))))
+              ;; Firefox bookmarks import from `places.sqlite'
+              (should (= (egfx-browser-import-browser-bookmarks 'firefox "Default") 1))
+              (should (cl-find "https://emacs-gfx.github.io/"
+                               (egfx-browser-bookmark-list "emacs-gfx")
+                               :key (lambda (bm) (plist-get bm :url))
+                               :test #'equal))))
+        (ignore-errors (delete-directory tmp t))))))
+
+(ert-deftest egfx-browser-test-userscript-wildcard-header-parsing ()
+  (let* ((tmp (make-temp-file "egfx-us-" t))
+         (js-file (expand-file-name "demo.user.js" tmp))
+         (css-file (expand-file-name "demo.user.css" tmp)))
+    (unwind-protect
+        (progn
+          (with-temp-file js-file
+            (insert "// ==UserScript==\n"
+                    "// @name Wildcard Demo\n"
+                    "// @match https://*.github.com/*\n"
+                    "// @exclude https://gist.github.com/*\n"
+                    "// @run-at document-start\n"
+                    "// ==/UserScript==\n"
+                    "console.log('ok');\n"))
+          (with-temp-file css-file
+            (insert "/* @name Clean CSS */\n"
+                    "/* @match *://*.example.com/* */\n"
+                    "body { margin: 0; }\n"))
+          (let ((js (egfx-browser--parse-user-file js-file 'script))
+                (css (egfx-browser--parse-user-file css-file 'style)))
+            (should (equal (plist-get js :name) "Wildcard Demo"))
+            (should (equal (plist-get js :match) '("https://*.github.com/*")))
+            (should (equal (plist-get js :exclude) '("https://gist.github.com/*")))
+            (should (eq (plist-get js :run-at) 'document-start))
+            (should (egfx-browser--entry-matches-url-p js "https://docs.github.com/en"))
+            (should-not (egfx-browser--entry-matches-url-p js "https://gist.github.com/a"))
+            (should (equal (plist-get css :match) '("*://*.example.com/*")))
+            (should (egfx-browser--entry-matches-url-p css "https://sub.example.com/x"))))
+      (ignore-errors (delete-directory tmp t)))))
+
+(ert-deftest egfx-browser-test-startup-session-restore-prompt ()
+  (egfx-browser-test--with-profile
+    (let ((b1 (egfx-browser-open "https://alpha.example/"))
+          (b2 (egfx-browser-open "https://beta.example/")))
+      (should (= (egfx-browser-session-save "default") 2))
+      (kill-buffer b1)
+      (kill-buffer b2))
+    (should (null (egfx-browser--all-buffers)))
+    ;; 1. `ask' mode: user declines -> no restore, one-shot flag prevents repeat prompts
+    (let ((noninteractive nil)
+          (egfx-browser-restore-session-on-startup 'ask)
+          (egfx-browser--startup-session-checked nil)
+          (prompted 0))
+      (cl-letf (((symbol-function 'y-or-n-p)
+                 (lambda (_p) (setq prompted (1+ prompted)) nil)))
+        (should (null (egfx-browser--maybe-restore-startup-session t)))
+        (should (= prompted 1))
+        (should egfx-browser--startup-session-checked)
+        (should (null (egfx-browser--maybe-restore-startup-session t)))
+        (should (= prompted 1))))
+    ;; 2. `ask' mode: user accepts -> restores saved tabs
+    (let ((noninteractive nil)
+          (egfx-browser-restore-session-on-startup 'ask)
+          (egfx-browser--startup-session-checked nil))
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (_p) t)))
+        (let ((restored (egfx-browser--maybe-restore-startup-session t)))
+          (should (= (length restored) 2))
+          (should (equal (mapcar (lambda (b) (plist-get (egfx-browser-state b) :url)) restored)
+                         '("https://alpha.example/" "https://beta.example/")))
+          (mapc #'kill-buffer restored))))
+    ;; 3. `auto' mode: restores without prompting
+    (let ((noninteractive nil)
+          (egfx-browser-restore-session-on-startup 'auto)
+          (egfx-browser--startup-session-checked nil)
+          (prompted nil))
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (_p) (setq prompted t) t)))
+        (let ((restored (egfx-browser--maybe-restore-startup-session nil)))
+          (should-not prompted)
+          (should (= (length restored) 2))
+          (mapc #'kill-buffer restored))))
+    ;; 4. `nil' mode: disabled
+    (let ((noninteractive nil)
+          (egfx-browser-restore-session-on-startup nil)
+          (egfx-browser--startup-session-checked nil))
+      (should (null (egfx-browser--maybe-restore-startup-session t))))))
 
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

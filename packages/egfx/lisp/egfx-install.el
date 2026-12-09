@@ -92,6 +92,9 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
 Each entry maps a package symbol to a plist:
 `(:path PATH :error ERR :failed (FILE . MTIME) :registered BOOL)'.")
 
+(defvar egfx-install--restart-needed nil
+  "Non-nil when an update replaced loaded Emacs GFX Lisp or native modules.")
+
 (defun egfx-native-platform (&optional sys-type sys-config)
   "Return canonical prebuilt platform tag (e.g. `\"darwin-arm64\"').
 Optional SYS-TYPE and SYS-CONFIG override host detection."
@@ -181,6 +184,7 @@ Returns `(:ok BOOL :path PATH-OR-NIL :error ERR-OR-NIL :registered BOOL)'."
           (let* ((attrs (file-attributes file))
                  (mtime (and attrs (file-attribute-modification-time attrs)))
                  (failed (plist-get state :failed)))
+            (egfx--cleanup-retired-binaries file)
             (unless (and (consp failed)
                          (equal (car failed) file)
                          (equal (cdr failed) mtime))
@@ -221,43 +225,87 @@ Returns `(:ok BOOL :path PATH-OR-NIL :error ERR-OR-NIL :registered BOOL)'."
                (fname (format "%s-v%s-%s%s" mod ver plat ext)))
     (format "https://github.com/%s/releases/download/native-v%s/%s" repo ver fname)))
 
+(defun egfx--cleanup-retired-binaries (dest)
+  "Best-effort removal of stale retired `<DEST>.old.*' files."
+  (when (and (stringp dest) (not (string-empty-p dest)))
+    (let* ((dir (file-name-directory dest))
+           (base (file-name-nondirectory dest)))
+      (when (and dir (file-directory-p dir) (not (string-empty-p base)))
+        (let ((prefix (concat base ".old.")))
+          (dolist (name (ignore-errors (directory-files dir nil nil t)))
+            (when (string-prefix-p prefix name)
+              (ignore-errors (delete-file (expand-file-name name dir))))))))))
+
+(defun egfx--replace-binary-file (src dest)
+  "Atomically move staged binary SRC into DEST, handling locked Windows DLLs.
+On Windows, an actively loaded `.dll' cannot be overwritten in place, but NTFS
+permits renaming it aside before moving the replacement into place."
+  (egfx--cleanup-retired-binaries dest)
+  (condition-case err
+      (rename-file src dest t)
+    (file-error
+     (if (not (file-exists-p dest))
+         (signal (car err) (cdr err))
+       (ignore-errors (set-file-modes dest #o755))
+       (let ((retired (format "%s.old.%d-%d"
+                              dest (emacs-pid)
+                              (round (* 1000.0 (float-time))))))
+         (condition-case _retire-err
+             (progn
+               (rename-file dest retired t)
+               (condition-case swap-err
+                   (progn
+                     (rename-file src dest t)
+                     (ignore-errors (delete-file retired)))
+                 (error
+                  (ignore-errors (rename-file retired dest t))
+                  (signal (car swap-err) (cdr swap-err)))))
+           (error
+            (signal (car err) (cdr err))))))))
+  dest)
+
+(defun egfx--download-to-file (url dest-file)
+  "Download binary URL into temporary or target DEST-FILE and verify non-empty."
+  (make-directory (file-name-directory dest-file) t)
+  (when (file-exists-p dest-file) (delete-file dest-file))
+  (cond
+   ((string-prefix-p "file://" url)
+    (let* ((raw (if (string-match-p "\\`file://[A-Za-z]:" url)
+                    (url-unhex-string (substring url 7))
+                  (url-unhex-string
+                   (or (url-filename (url-generic-parse-url url)) ""))))
+           (src (if (and (eq system-type 'windows-nt)
+                         (string-match-p "\\`/[A-Za-z]:" raw))
+                    (substring raw 1)
+                  raw)))
+      (unless (and (not (string-empty-p src)) (file-readable-p src))
+        (signal 'egfx-error
+                (list (format "Download failed (file not readable): %s" url))))
+      (copy-file src dest-file t)))
+   ((executable-find "curl")
+    (let* ((curl (executable-find "curl"))
+           (rc (call-process curl nil nil nil
+                             "-fsSL" "--retry" "3" "--retry-delay" "2"
+                             "--connect-timeout" "15" "--max-time" "180"
+                             "-o" dest-file url)))
+      (unless (and (integerp rc) (= rc 0))
+        (signal 'egfx-error (list (format "Download failed (curl %s): %s" rc url))))))
+   (t
+    (url-copy-file url dest-file t)))
+  (unless (and (file-exists-p dest-file)
+               (> (file-attribute-size (file-attributes dest-file)) 0))
+    (signal 'egfx-error (list (format "Empty native module download: %s" url))))
+  dest-file)
+
 (defun egfx--download-binary (url dest)
   "Download binary URL to DEST using local copy, `curl', or `url-copy-file'."
   (make-directory (file-name-directory dest) t)
   (let ((tmp (concat dest ".part")))
-    (when (file-exists-p tmp) (delete-file tmp))
     (unwind-protect
         (progn
-          (cond
-           ((string-prefix-p "file://" url)
-            (let* ((raw (if (string-match-p "\\`file://[A-Za-z]:" url)
-                            (url-unhex-string (substring url 7))
-                          (url-unhex-string
-                           (or (url-filename (url-generic-parse-url url)) ""))))
-                   (src (if (and (eq system-type 'windows-nt)
-                                 (string-match-p "\\`/[A-Za-z]:" raw))
-                            (substring raw 1)
-                          raw)))
-              (unless (and (not (string-empty-p src)) (file-readable-p src))
-                (signal 'egfx-error
-                        (list (format "Download failed (file not readable): %s" url))))
-              (copy-file src tmp t)))
-           ((executable-find "curl")
-            (let* ((curl (executable-find "curl"))
-                   (rc (call-process curl nil nil nil
-                                     "-fsSL" "--retry" "3" "--retry-delay" "2"
-                                     "--connect-timeout" "15" "--max-time" "180"
-                                     "-o" tmp url)))
-              (unless (and (integerp rc) (= rc 0))
-                (signal 'egfx-error (list (format "Download failed (curl %s): %s" rc url))))))
-           (t
-            (url-copy-file url tmp t)))
-          (unless (and (file-exists-p tmp)
-                       (> (file-attribute-size (file-attributes tmp)) 0))
-            (signal 'egfx-error (list (format "Empty native module download: %s" url))))
-          (rename-file tmp dest t)
-          dest)
-      (when (file-exists-p tmp) (delete-file tmp)))))
+          (egfx--download-to-file url tmp)
+          (egfx--replace-binary-file tmp dest))
+      (when (file-exists-p tmp) (ignore-errors (delete-file tmp))))))
 
 (defun egfx--file-sha256 (file)
   "Return lowercase hex SHA-256 digest of FILE on disk."
@@ -416,33 +464,47 @@ installed module file path."
           (message "egfx: %s already cached at %s" sym dest)
           dest)
       (let* ((urls (egfx--native-candidate-urls sym plat entry))
+             (tmp (concat dest ".part"))
              (downloaded nil)
              (last-err nil))
-        (dolist (url urls)
-          (unless downloaded
-            (message "egfx: downloading prebuilt %s from %s..." sym url)
-            (condition-case err
-                (progn
-                  (egfx--download-binary url dest)
-                  (egfx--verify-sha256 dest want-sha url)
-                  (setq downloaded t))
-              (error
-               (setq last-err err)))))
-        (unless downloaded
-          (if last-err
-              (signal (car last-err) (cdr last-err))
-            (signal 'egfx-error
-                    (list (format "No download URLs available for %s" sym)))))
-        (let ((upstream-sha (egfx--file-sha256 dest)))
-          (set-file-modes dest #o755)
-          (when (and (eq system-type 'darwin) (executable-find "codesign"))
-            (unless (eql 0 (call-process "codesign" nil nil nil "-v" dest))
-              (call-process "codesign" nil nil nil "--force" "--sign" "-" dest)))
-          (egfx--write-native-sha256-sidecar dest upstream-sha (egfx--file-sha256 dest)))
+        (unwind-protect
+            (progn
+              (dolist (url urls)
+                (unless downloaded
+                  (message "egfx: downloading prebuilt %s from %s..." sym url)
+                  (condition-case err
+                      (progn
+                        (egfx--download-to-file url tmp)
+                        (egfx--verify-sha256 tmp want-sha url)
+                        (setq downloaded t))
+                    (error
+                     (when (file-exists-p tmp) (ignore-errors (delete-file tmp)))
+                     (setq last-err err)))))
+              (unless downloaded
+                (if last-err
+                    (signal (car last-err) (cdr last-err))
+                  (signal 'egfx-error
+                          (list (format "No download URLs available for %s" sym)))))
+              (let ((upstream-sha (egfx--file-sha256 tmp)))
+                (set-file-modes tmp #o755)
+                (when (and (eq system-type 'darwin) (executable-find "codesign"))
+                  (unless (eql 0 (call-process "codesign" nil nil nil "-v" tmp))
+                    (call-process "codesign" nil nil nil "--force" "--sign" "-" tmp)))
+                (let ((disk-sha (egfx--file-sha256 tmp)))
+                  (egfx--replace-binary-file tmp dest)
+                  (egfx--write-native-sha256-sidecar dest upstream-sha disk-sha))))
+          (when (file-exists-p tmp) (ignore-errors (delete-file tmp))))
         (when-let* ((state (gethash sym egfx--native-module-states)))
+          (when (plist-get state :path)
+            (setq egfx-install--restart-needed t))
           (plist-put state :failed nil)
           (plist-put state :error nil))
-        (message "egfx: installed %s -> %s" sym dest)
+        (message "egfx: installed %s -> %s%s"
+                 sym dest
+                 (if (and-let* ((st (gethash sym egfx--native-module-states)))
+                       (plist-get st :path))
+                     " (restart Emacs to load updated native module)"
+                   ""))
         dest))))
 
 (defun egfx-install-all-native (&optional force)
@@ -479,9 +541,6 @@ remaining packages if one fails."
 
 (defvar egfx-install--busy nil
   "Non-nil while an `egfx-install' operation is running.")
-
-(defvar egfx-install--restart-needed nil
-  "Non-nil when an update replaced loaded Emacs GFX Lisp.")
 
 (defvar egfx-install--manifest-cache nil
   "Cached archive `manifest.json' metadata alist keyed by package symbol.")
@@ -1046,7 +1105,7 @@ network requests and returns immediately.  Returns a plist with `:installed',
              (t "no updates"))
             (if failed (format "; %d failed" (length failed)) "")
             (if nat-failed (format "; %d native failed" (length nat-failed)) "")
-            (if restart "; restart Emacs to reload updated Lisp" ""))))
+            (if restart "; restart Emacs to reload updated packages" ""))))
 
 (defun egfx-install-update (&optional package)
   "Refresh Emacs GFX archive and upgrade PACKAGE (or all installed targets).
@@ -1106,11 +1165,19 @@ directories, and refreshes prebuilt native modules when
       (let* ((nat (if egfx-install-auto-native
                       (egfx-install--sync-native-for targets nil t)
                     (cons nil nil)))
+             (nat-restart
+              (cl-some (lambda (pair)
+                         (when-let* ((st (gethash (car pair) egfx--native-module-states)))
+                           (plist-get st :path)))
+                       (car nat)))
+             (need-restart (or restart (and nat-restart t)))
              (report (list :updated updated
                            :failed failed
                            :native-installed (car nat)
                            :native-failed (cdr nat)
-                           :restart restart)))
+                           :restart need-restart)))
+        (when need-restart
+          (setq egfx-install--restart-needed t))
         (message "%s" (egfx-install--format-update-summary report))
         report))))
 

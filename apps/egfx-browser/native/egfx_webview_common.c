@@ -488,3 +488,73 @@ egfx_wv_scheme_policy_resolve (const egfx_wv_scheme_policy_t *p, const char *url
 	}
 	return fallback;
 }
+
+static bool
+wv_strcasestr_p (const char *hay, const char *needle)
+{
+	if (!hay || !needle || !needle[0])
+		return false;
+	size_t nlen = strlen(needle);
+	for (const char *p = hay; *p; p++) {
+		if (wv_strncaseeq(p, needle, nlen))
+			return true;
+	}
+	return false;
+}
+
+bool
+egfx_wv_is_auth_popup_url (const char *url)
+{
+	if (!url || !url[0])
+		return false;
+	/* Only classify http(s) endpoints. */
+	if (!wv_strncaseeq(url, "https://", 8) && !wv_strncaseeq(url, "http://", 7))
+		return false;
+	static const char *const markers[] = {
+		"accounts.google.",
+		"appleid.apple.com/auth",
+		"login.microsoftonline.com/",
+		"login.live.com/oauth",
+		"github.com/login/oauth",
+		"auth0.com/authorize",
+		"oauth2/authorize",
+		"oauth/authorize",
+		"/gsi/select",
+		"/gsi/transform",
+		"/o/oauth2/",
+		"reddit.com/api/v1/authorize",
+		"reddit.com/svc/shreddit/account",
+		"facebook.com/v",
+		"api.twitter.com/oauth",
+		"x.com/i/oauth",
+		"discord.com/oauth2/authorize",
+		NULL
+	};
+	for (int i = 0; markers[i]; i++) {
+		if (wv_strcasestr_p(url, markers[i]))
+			return true;
+	}
+	return false;
+}
+
+bool
+egfx_wv_should_open_popup (const char *url,
+                           bool has_size,
+                           bool has_pos,
+                           bool show_toolbar,
+                           bool is_link_click)
+{
+	/* Empty / about:blank script windows always require a live WindowProxy so
+	   the opener can write or navigate them (`var w = window.open("", ...)`). */
+	if (!url || !url[0] || wv_strncaseeq(url, "about:blank", 11))
+		return true;
+	/* Explicit popup features (`width=`, `height=`, `left=`, `top=`, `popup`,
+	   or `toolbar=no`) indicate a script-driven dialog/OAuth popup. */
+	if (has_size || has_pos || !show_toolbar)
+		return true;
+	/* Script-initiated OAuth/SSO windows (e.g., Google Sign-In on Reddit) need
+	   `window.opener` even when the caller omitted explicit size features. */
+	if (!is_link_click && egfx_wv_is_auth_popup_url(url))
+		return true;
+	return false;
+}

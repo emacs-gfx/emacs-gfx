@@ -634,12 +634,51 @@
                 (should (file-exists-p dest))
                 (should (string-suffix-p
                          (format "egfx-test-ok/1/egfx-test-ok-native.%s" ext) dest))
-                ;; Mismatched SHA-256 signals egfx-error with URL context and deletes downloaded file
+                ;; Mismatched SHA-256 signals egfx-error with URL context, cleans staging
+                ;; file, and preserves any previously valid installed binary.
                 (let ((err (should-error (egfx-install-native 'egfx-test-ok t bad-sha)
                                          :type 'egfx-error)))
                   (should (string-match-p "SHA-256 mismatch" (error-message-string err)))
                   (should (string-match-p "from file://" (error-message-string err))))
-                (should-not (file-exists-p dest)))
+                (should (file-exists-p dest))
+                (should-not (file-exists-p (concat dest ".part")))
+                ;; When no prior binary exists, a SHA-256 mismatch leaves dest absent.
+                (delete-file dest)
+                (should-error (egfx-install-native 'egfx-test-ok t bad-sha)
+                              :type 'egfx-error)
+                (should-not (file-exists-p dest))
+                (should-not (file-exists-p (concat dest ".part"))))
+              ;; Locked-target overwrite (Windows loaded DLL): direct rename fails with
+              ;; permission error, fallback renames old target aside and swaps new file in.
+              (let* ((dest (egfx-install-native 'egfx-test-ok t))
+                     (stale (concat dest ".old.999-1"))
+                     (real-rename (symbol-function 'rename-file))
+                     (blocked-once nil)
+                     (moved-aside nil))
+                (write-region "stale" nil stale nil 'silent)
+                (should (file-exists-p stale))
+                (cl-letf (((symbol-function 'rename-file)
+                           (lambda (from to &optional ok-if-already-exists)
+                             (cond
+                              ((and (not blocked-once)
+                                    (equal to dest)
+                                    (file-exists-p dest)
+                                    (string-suffix-p ".part" from))
+                               (setq blocked-once t)
+                               (signal 'file-error (list "Renaming" "Permission denied" from to)))
+                              ((and (equal from dest)
+                                    (string-search ".old." to))
+                               (setq moved-aside to)
+                               (funcall real-rename from to ok-if-already-exists))
+                              (t
+                               (funcall real-rename from to ok-if-already-exists))))))
+                  (let ((new-dest (egfx-install-native 'egfx-test-ok t)))
+                    (should (equal new-dest dest))
+                    (should blocked-once)
+                    (should moved-aside)
+                    (should (file-exists-p dest))
+                    (should-not (file-exists-p stale))
+                    (should-not (file-exists-p (concat dest ".part"))))))
               ;; egfx-install-all-native installs ok package and records failure without aborting
               (let ((summary (egfx-install-all-native t)))
                 (should (assq 'egfx-test-ok (plist-get summary :installed)))

@@ -63,13 +63,46 @@ make -C egfx-browser/native
 ```elisp
 (require 'egfx-browser)
 (egfx-browser-open "https://emacs-gfx.github.io/zh-cn/")
+;; 打开本地 PDF、HTML（如 Org 导出文件）、图片等：
+;; M-x egfx-browser-open-file RET（或在浏览器内按 `G o`，也可直接给 `egfx-browser-open` 传本地路径）
 ```
 
 运行 `M-x egfx-browser-doctor` 检查当前平台的原生引擎、SQLite 存储、能力清单与模块加载状态。
 
 - Profile 与 SQLite 书签/历史：`~/.emacs.d/egfx-browser/profile/`（`egfx-browser-profile-directory`）
 - 下载目录：`~/Downloads/`（`egfx-browser-download-directory`）
+- UserScripts 与 UserStyles 目录：`~/.emacs.d/egfx-browser/userscripts/`（`egfx-browser-userscripts-directory`）
 - 预编译原生模块缓存：`~/.cache/emacs-gfx/native/`
+- 自定义桌面浏览器目录（适配 Scoop / 便携版浏览器导入 Cookie 与书签）：
+  ```elisp
+  (setq egfx-browser-import-browser-directories
+        '((firefox . "F:/App/Scoop/persist/firefox/profile")))
+  ```
+- 顶栏主题、高度与重启会话恢复：
+  ```elisp
+  (setq egfx-browser-chrome-theme 'chrome              ; 'auto、'chrome、'light 或 'dark
+        egfx-browser-header-height 40                  ; nil（紧凑默认）或 24-72 px
+        egfx-browser-restore-session-on-startup 'ask)  ; 'ask、'auto 或 nil
+  ```
+
+## UserScripts 与 UserStyles（用户脚本与样式）
+
+`egfx-browser` 内置原生 UserScript / UserStyle 注入引擎，定位与油猴（Tampermonkey）/ Stylus 类似，由底层 WebView 直接在 `document-start` 或 `document-end` 注入，无需浏览器扩展商店。
+
+将 `*.user.js` 或 `*.user.css` 放到 `egfx-browser-userscripts-directory`（默认 `~/.emacs.d/egfx-browser/userscripts/`），执行 `M-x egfx-browser-userscripts-reload`（`G U`）即可热重载。支持的元信息头包括 `@name`、`@match`、`@include`、`@exclude` 与 `@run-at`（`document-start` / `document-end`）。纯 DOM 操作与 CSS 美化类油猴脚本可直接运行；依赖浏览器扩展特权 API（如 `GM_xmlhttpRequest`、`GM_getValue`）的脚本当前不模拟。
+
+示例（保存为 `~/.emacs.d/egfx-browser/userscripts/clean-docs.user.js`）：
+
+```javascript
+// ==UserScript==
+// @name         Hide Cookie Banner
+// @match        https://*.example.com/*
+// @run-at       document-end
+// ==/UserScript==
+document.querySelectorAll('.cookie-banner').forEach(el => el.remove());
+```
+
+也可在 Emacs 配置里直接调用 `egfx-browser-userscript-add` / `egfx-browser-userstyle-add` 注册内联脚本或样式，按 `G u`（`M-x egfx-browser-userscripts`）查看当前生效列表。
 
 ## 完整文档（人类与 Agent 通用）
 

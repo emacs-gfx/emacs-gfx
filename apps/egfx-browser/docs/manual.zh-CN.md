@@ -230,7 +230,7 @@ console.log("egfx-browser userscript active");
 改完文件后按 `G U`（`egfx-browser-userscripts-reload`）即刻热重载，按 `G u` 查看全部生效脚本与样式。
 - **原生优先暗色与内置 Dark Reader（`d`、`G D`）**：默认 `egfx-browser-color-scheme` 为 `'auto`（跟随 Emacs 主题明暗），`egfx-browser-dark-reader` 默认 `'auto`（原生暗色站如 GitHub、crates.io、MDN 直接走系统 `prefers-color-scheme: dark` 原版暗色，0 篡改；纯浅色站自动启用内置 MIT 开源 Dark Reader 动态引擎，可通过 `egfx-browser-dark-reader-options` 微调 `:brightness`、`:contrast`、`:sepia`）。按 `d` 为单站切反色，再按一次切回与全局一致时自动清除覆盖恢复 `auto`；`C-u d` 切全局策略（`'auto` / `'dark` / `'light`），`G D` 随时切换 Dark Reader（`'auto` / `'force` / `nil`）；在 `*Browser Settings*`（`,`）站点行上可按 `d` 清配色、`f` 清字体、`x` 整行重置。
 - **内置中英文网页字体插件（`a`、`G f`、`G r`）**：按 `a` 一键把当前站点的正文与代码块切换为你配置的中英文字体并按域名持久化记住（`C-u a` 切换全局默认开启 `'always` / 按需 `'manual`），地址栏亮出 `Aa` 徽标；内置图标字体 / PUA 图标字符 / SVG / KaTeX / MathJax 双重保护，换字体绝不把图标变成方框 `□`。默认字族变量为 `nil`（沿用系统中性回退栈）；按 `G f` 可随时切换预设（`pragmata-wenkai`、`emacs-frame` 自动同步 Emacs 当前字体、`inter-pingfang`、`georgia-songti`、`jetbrains-wenkai`）或从系统已装字体交互式自选，即时生效无需刷页。
-- **阅读模式（`R`）**：按 `R` 在页内展开采用你所配字体栈的净读视图，再按 `R` 无刷新退出；按 `C-u R` 把抽取后的文章直接导入原生 Emacs buffer 阅读。
+- **阅读模式（`R`）**：基于 Live-DOM 预清洗与按需懒注入的内置 MIT Defuddle 引擎，按 `R` 在页内展开采用你所配字体栈的净读视图，再按 `R` 无刷新退出；按 `C-u R` 把抽取后的文章（含对齐表格、提示块、定义列表、嵌套任务列表与可点击链接）导入原生 Emacs buffer 阅读。
 
 ### 4.6 Emacs 深度生态融合
 
@@ -246,7 +246,7 @@ console.log("egfx-browser userscript active");
 ```
 
 2. **`bookmark.el` 跨文件与网页统一书签**：在浏览器里按标准 `C-x r m` 设书签，在任意代码 buffer 按 `C-x r b`（或 `C-x 4 r b`）直接跳回网页并复用已打开标签。
-3. **Org 与 Markdown 剪藏**：选中网页文字后按 `y o`（Org）或 `y m`（Markdown）一键剪藏；未选中或加 `C-u` 时自动抽取整篇正文。若配置 `(setq egfx-browser-clip-org-file "~/org/inbox.org")`，`y o` 直接追加到该文件。
+3. **Org 与 Markdown 剪藏**：选中网页内容（含表格、代码块或富文本段落）后按 `y o`（Org）或 `y m`（Markdown）按真实 DOM 结构一键剪藏；未选中或加 `C-u` 时抽取整篇正文，完整保留表格（含对齐、`|` 转义与 Org 跨行跨列展开）、各类高亮代码块、行内格式、绝对链接与图片、嵌套与任务列表、定义列表、提示块、折叠块、脚注与 LaTeX 数学公式。若配置 `(setq egfx-browser-clip-org-file "~/org/inbox.org")`，`y o` 直接追加到该文件。
 4. **Edit with Emacs（`e`）**：在网页任意评论框、GitHub Issue、富文本区按 `e`（或 `C-c C-e`），拉进原生 Emacs buffer 用全部编辑能力写完后：
    - `C-c C-c`：写回网页（兼容 React/Vue 受控组件）并关闭编辑 buffer；
    - `C-c C-s`：实时同步到网页但保留编辑 buffer；

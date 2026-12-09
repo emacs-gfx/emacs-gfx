@@ -171,10 +171,14 @@ struct wl_registry_listener {
 };
 
 typedef struct {
+	int x, y, width, height;
+} egfx_cairo_rect_t;
+
+typedef struct {
 	int loaded;
 	bool is_gtk4;
 	void *x11, *xext, *vulkan, *wl_client;
-	void *gtk4, *gtk, *gdk, *glib, *gobject, *gio;
+	void *gtk4, *gtk, *gdk, *glib, *gobject, *gio, *cairo;
 
 	Display *(*XOpenDisplay)(const char *);
 	int (*XCloseDisplay)(Display *);
@@ -232,6 +236,7 @@ typedef struct {
 	unsigned long (*gdk_x11_window_get_xid)(void *);
 	struct wl_proxy *(*gdk_wayland_window_get_wl_surface)(void *);
 	void *(*gtk_box_new)(int, int);
+	void *(*gtk_fixed_new)(void);
 	uintptr_t (*gtk_container_get_type)(void);
 	int (*g_type_check_instance_is_a)(void *, uintptr_t);
 	GList *(*gtk_container_get_children)(void *);
@@ -242,6 +247,7 @@ typedef struct {
 	void (*gtk_widget_show)(void *);
 	void (*gtk_widget_hide)(void *);
 	void (*gtk_widget_destroy)(void *);
+	void (*gtk_widget_queue_draw)(void *);
 	void *(*gtk_widget_get_parent)(void *);
 	int (*gtk_widget_is_ancestor)(void *, void *);
 	int (*gtk_widget_get_can_focus)(void *);
@@ -249,9 +255,18 @@ typedef struct {
 	void *(*gtk_window_get_focus)(void *);
 	void (*gtk_window_set_focus)(void *, void *);
 	void *(*g_object_ref_sink)(void *);
+	void *(*g_object_get_data)(void *, const char *);
+	void (*g_object_set_data)(void *, const char *, void *);
 	unsigned long (*g_signal_connect_data)(void *, const char *, void *,
 	                                       void *, void *, int);
 	void (*g_signal_handler_disconnect)(void *, unsigned long);
+	void (*gdk_window_lower)(void *);
+	void (*gdk_window_raise)(void *);
+	void (*gdk_window_shape_combine_region)(void *, const void *, int, int);
+	void (*gdk_window_input_shape_combine_region)(void *, const void *, int, int);
+	void *(*cairo_region_create_rectangle)(const egfx_cairo_rect_t *);
+	int (*cairo_region_subtract_rectangle)(void *, const egfx_cairo_rect_t *);
+	void (*cairo_region_destroy)(void *);
 
 	/* GTK4 / GDK4 / GListModel symbols */
 	void *(*gtk_window_get_toplevels)(void);
@@ -423,6 +438,7 @@ lx_ensure_libs (void)
 	static const char *const glb_n[]  = { "libglib-2.0.so.0", "libglib-2.0.so", NULL };
 	static const char *const gob_n[]  = { "libgobject-2.0.so.0", "libgobject-2.0.so", NULL };
 	static const char *const gio_n[]  = { "libgio-2.0.so.0", "libgio-2.0.so", NULL };
+	static const char *const cai_n[]  = { "libcairo.so.2", "libcairo.so", NULL };
 
 	g_lx.x11       = lx_dlopen_any(x11_n, RTLD_LAZY | RTLD_LOCAL);
 	g_lx.xext      = lx_dlopen_any(xext_n, RTLD_LAZY | RTLD_LOCAL);
@@ -434,6 +450,7 @@ lx_ensure_libs (void)
 	g_lx.glib      = lx_dlopen_any(glb_n, RTLD_LAZY | RTLD_NOLOAD);
 	g_lx.gobject   = lx_dlopen_any(gob_n, RTLD_LAZY | RTLD_NOLOAD);
 	g_lx.gio       = lx_dlopen_any(gio_n, RTLD_LAZY | RTLD_NOLOAD);
+	g_lx.cairo     = lx_dlopen_any(cai_n, RTLD_LAZY | RTLD_NOLOAD);
 	g_lx.is_gtk4   = (g_lx.gtk4 != NULL && g_lx.gtk == NULL);
 
 #define SYM(lib, f, n) do { if (lib) *(void **) (&g_lx.f) = dlsym((lib), (n)); } while (0)
@@ -505,6 +522,7 @@ lx_ensure_libs (void)
 		PSYM(g_lx.gdk, gdk_x11_window_get_xid, "gdk_x11_window_get_xid");
 		PSYM(g_lx.gdk, gdk_wayland_window_get_wl_surface, "gdk_wayland_window_get_wl_surface");
 		PSYM(g_lx.gtk, gtk_box_new, "gtk_box_new");
+		PSYM(g_lx.gtk, gtk_fixed_new, "gtk_fixed_new");
 		PSYM(g_lx.gtk, gtk_container_get_type, "gtk_container_get_type");
 		PSYM(g_lx.gobject, g_type_check_instance_is_a, "g_type_check_instance_is_a");
 		PSYM(g_lx.gtk, gtk_container_get_children, "gtk_container_get_children");
@@ -515,6 +533,7 @@ lx_ensure_libs (void)
 		PSYM(g_lx.gtk, gtk_widget_show, "gtk_widget_show");
 		PSYM(g_lx.gtk, gtk_widget_hide, "gtk_widget_hide");
 		PSYM(g_lx.gtk, gtk_widget_destroy, "gtk_widget_destroy");
+		PSYM(g_lx.gtk, gtk_widget_queue_draw, "gtk_widget_queue_draw");
 		PSYM(g_lx.gtk, gtk_widget_get_parent, "gtk_widget_get_parent");
 		PSYM(g_lx.gtk, gtk_widget_is_ancestor, "gtk_widget_is_ancestor");
 		PSYM(g_lx.gtk, gtk_widget_get_can_focus, "gtk_widget_get_can_focus");
@@ -522,8 +541,17 @@ lx_ensure_libs (void)
 		PSYM(g_lx.gtk, gtk_window_get_focus, "gtk_window_get_focus");
 		PSYM(g_lx.gtk, gtk_window_set_focus, "gtk_window_set_focus");
 		PSYM(g_lx.gobject, g_object_ref_sink, "g_object_ref_sink");
+		PSYM(g_lx.gobject, g_object_get_data, "g_object_get_data");
+		PSYM(g_lx.gobject, g_object_set_data, "g_object_set_data");
 		PSYM(g_lx.gobject, g_signal_connect_data, "g_signal_connect_data");
 		PSYM(g_lx.gobject, g_signal_handler_disconnect, "g_signal_handler_disconnect");
+		PSYM(g_lx.gdk, gdk_window_lower, "gdk_window_lower");
+		PSYM(g_lx.gdk, gdk_window_raise, "gdk_window_raise");
+		PSYM(g_lx.gdk, gdk_window_shape_combine_region, "gdk_window_shape_combine_region");
+		PSYM(g_lx.gdk, gdk_window_input_shape_combine_region, "gdk_window_input_shape_combine_region");
+		PSYM(g_lx.cairo, cairo_region_create_rectangle, "cairo_region_create_rectangle");
+		PSYM(g_lx.cairo, cairo_region_subtract_rectangle, "cairo_region_subtract_rectangle");
+		PSYM(g_lx.cairo, cairo_region_destroy, "cairo_region_destroy");
 	}
 
 	SYM(g_lx.wl_client, wl_display_roundtrip, "wl_display_roundtrip");
@@ -1172,6 +1200,7 @@ struct egfx_host {
 	void *gtk_parent_fixed;
 	void *gtk_box;
 	int gtk_x, gtk_y, gtk_w, gtk_h, gtk_scale;
+	bool gtk_shaped;
 
 	/* X11 dual-window clipping container */
 	Display *xdpy;
@@ -2092,6 +2121,159 @@ fail:
 	return NULL;
 }
 
+static void *
+lx_gtk_build_clip_region (int w, int hh, const egfx_rect_t *holes, int nholes)
+{
+	if (w <= 0 || hh <= 0 || nholes <= 0 || !holes
+	    || !g_lx.cairo_region_create_rectangle
+	    || !g_lx.cairo_region_subtract_rectangle
+	    || !g_lx.cairo_region_destroy)
+		return NULL;
+	egfx_cairo_rect_t full = { 0, 0, w, hh };
+	void *reg = g_lx.cairo_region_create_rectangle(&full);
+	if (!reg)
+		return NULL;
+	for (int i = 0; i < nholes; i++) {
+		int hx = (int) floor(holes[i].x);
+		int hy = (int) floor(holes[i].y);
+		int hw = (int) ceil(holes[i].x + holes[i].w) - hx;
+		int hht = (int) ceil(holes[i].y + holes[i].h) - hy;
+		if (hw > 0 && hht > 0) {
+			egfx_cairo_rect_t hr = { hx, hy, hw, hht };
+			g_lx.cairo_region_subtract_rectangle(reg, &hr);
+		}
+	}
+	return reg;
+}
+
+static void
+lx_gtk_apply_window_occlusion (void *gwin, int w, int hh,
+                               const egfx_rect_t *holes, int nholes,
+                               bool update_shape)
+{
+	if (!gwin)
+		return;
+	/* Keep embedded native container GdkWindows below sibling Emacs child
+	   frames (Browser Hub, transient menus, posframes) inside EmacsFixed
+	   while staying above EmacsFixed's own backing surface. */
+	if (g_lx.gdk_window_lower)
+		g_lx.gdk_window_lower(gwin);
+	if (!update_shape)
+		return;
+	if (nholes > 0 && holes && g_lx.gdk_window_shape_combine_region) {
+		void *reg = lx_gtk_build_clip_region(w, hh, holes, nholes);
+		if (reg) {
+			g_lx.gdk_window_shape_combine_region(gwin, reg, 0, 0);
+			if (g_lx.gdk_window_input_shape_combine_region)
+				g_lx.gdk_window_input_shape_combine_region(gwin, reg, 0, 0);
+			g_lx.cairo_region_destroy(reg);
+		}
+	} else if (g_lx.gdk_window_shape_combine_region) {
+		g_lx.gdk_window_shape_combine_region(gwin, NULL, 0, 0);
+		if (g_lx.gdk_window_input_shape_combine_region)
+			g_lx.gdk_window_input_shape_combine_region(gwin, NULL, 0, 0);
+	}
+}
+
+static void
+lx_gtk_apply_container_occlusion (egfx_host_t *h, void *fixed,
+                                  int gwidth, int gheight,
+                                  const egfx_rect_t *holes, int nholes,
+                                  bool update_shape)
+{
+	if (!h || !h->gtk_box || !g_lx.gtk_widget_get_window)
+		return;
+	void *fixed_win = fixed ? g_lx.gtk_widget_get_window(fixed) : NULL;
+	void *box_win = g_lx.gtk_widget_get_window(h->gtk_box);
+	bool applied = false;
+	if (box_win && box_win != fixed_win) {
+		lx_gtk_apply_window_occlusion(box_win, gwidth, gheight,
+		                              holes, nholes, update_shape);
+		applied = true;
+	}
+	if (g_lx.gtk_container_get_children) {
+		GList *kids = g_lx.gtk_container_get_children(h->gtk_box);
+		for (GList *it = kids; it; it = it->next) {
+			void *child = it->data;
+			if (!child)
+				continue;
+			void *cw = g_lx.gtk_widget_get_window(child);
+			if (cw && cw != fixed_win && cw != box_win) {
+				lx_gtk_apply_window_occlusion(cw, gwidth, gheight,
+				                              holes, nholes, update_shape);
+				applied = true;
+			}
+		}
+		if (kids && g_lx.g_list_free)
+			g_lx.g_list_free(kids);
+	}
+	/* Raise any visible sibling Emacs child-frame GdkWindows above our WebView
+	   so pointer hit-testing inside the hole routes cleanly to the child frame. */
+	if (nholes > 0 && fixed && g_lx.gtk_container_get_children && g_lx.gdk_window_raise) {
+		GList *sibs = g_lx.gtk_container_get_children(fixed);
+		for (GList *it = sibs; it; it = it->next) {
+			void *sw = it->data;
+			if (!sw || sw == h->gtk_box)
+				continue;
+			if (g_lx.gtk_widget_get_visible && !g_lx.gtk_widget_get_visible(sw))
+				continue;
+			const char *tn = lx_gtype_name(sw);
+			if (tn && strcmp(tn, "EmacsFixed") == 0) {
+				void *sgw = g_lx.gtk_widget_get_window(sw);
+				if (sgw && sgw != fixed_win)
+					g_lx.gdk_window_raise(sgw);
+			}
+		}
+		if (sibs && g_lx.g_list_free)
+			g_lx.g_list_free(sibs);
+	}
+	if (update_shape) {
+		if (applied)
+			h->gtk_shaped = (nholes > 0);
+		if (g_lx.gtk_widget_queue_draw) {
+			if (fixed)
+				g_lx.gtk_widget_queue_draw(fixed);
+			else
+				g_lx.gtk_widget_queue_draw(h->gtk_box);
+		}
+	}
+}
+
+static void
+lx_gtk_layer_destroyed_cb (void *layer, void *fixed)
+{
+	if (fixed && g_lx.g_object_get_data && g_lx.g_object_set_data) {
+		if (g_lx.g_object_get_data(fixed, "egfx-native-layer") == layer)
+			g_lx.g_object_set_data(fixed, "egfx-native-layer", NULL);
+	}
+}
+
+/* Return one shared GtkFixed backing layer inside EmacsFixed so every native
+   container tab (Tab 1, Tab 2, ...) shares the same slot in EmacsFixed's
+   child draw list instead of appending new tabs above reused Emacs child
+   frames (Browser Hub, transient menus, posframes). */
+static void *
+lx_gtk_get_container_layer (void *fixed)
+{
+	if (!fixed || !g_lx.gtk_fixed_new || !g_lx.gtk_fixed_put
+	    || !g_lx.g_object_get_data || !g_lx.g_object_set_data)
+		return fixed;
+	void *layer = g_lx.g_object_get_data(fixed, "egfx-native-layer");
+	if (layer)
+		return layer;
+	layer = g_lx.gtk_fixed_new();
+	if (!layer)
+		return fixed;
+	g_lx.gtk_fixed_put(fixed, layer, 0, 0);
+	g_lx.gtk_widget_show(layer);
+	g_lx.g_object_set_data(fixed, "egfx-native-layer", layer);
+	if (g_lx.g_signal_connect_data)
+		g_lx.g_signal_connect_data(layer, "destroy",
+		                           (void *) lx_gtk_layer_destroyed_cb,
+		                           fixed, NULL, 0);
+	return layer;
+}
+
 bool
 egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
                      double outer_left, double outer_top,
@@ -2117,6 +2299,7 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 			return false;
 		if (!vis) {
 			atomic_store_explicit(&h->visible, 0, memory_order_release);
+			h->last_hole_count = 0;
 			lx_gtk_restore_emacs_focus(h);
 			g_lx.gtk_widget_hide(h->gtk_box);
 			return true;
@@ -2125,6 +2308,7 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		void *fixed = gw ? lx_find_gtk_fixed(gw) : NULL;
 		if (!gw || !fixed)
 			return false;
+		void *layer = lx_gtk_get_container_layer(fixed);
 		void *gs = lx_gtk_get_surface(gw);
 		int sc = gs ? lx_gtk_surface_get_scale(gs) : 1;
 		if (sc < 1) sc = 1;
@@ -2135,18 +2319,28 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		if (gwidth < 1) gwidth = 1;
 		if (gheight < 1) gheight = 1;
 
+		bool was_vis = (atomic_load_explicit(&h->visible, memory_order_acquire) != 0);
 		void *cur_parent = g_lx.gtk_widget_get_parent
 			? g_lx.gtk_widget_get_parent(h->gtk_box) : NULL;
-		if (cur_parent != fixed) {
+		if (cur_parent != layer) {
 			if (cur_parent && g_lx.gtk_container_remove)
 				g_lx.gtk_container_remove(cur_parent, h->gtk_box);
-			g_lx.gtk_fixed_put(fixed, h->gtk_box, gx, gy);
+			g_lx.gtk_fixed_put(layer, h->gtk_box, gx, gy);
 		} else if (gx != h->gtk_x || gy != h->gtk_y) {
-			g_lx.gtk_fixed_move(fixed, h->gtk_box, gx, gy);
+			g_lx.gtk_fixed_move(layer, h->gtk_box, gx, gy);
 		}
 		bool size_changed = (gwidth != h->gtk_w || gheight != h->gtk_h || sc != h->gtk_scale);
-		if (size_changed || cur_parent != fixed)
+		if (size_changed || cur_parent != layer)
 			g_lx.gtk_widget_set_size_request(h->gtk_box, gwidth, gheight);
+
+		bool holes_same = (cfg->hole_count == h->last_hole_count)
+			&& (cfg->hole_count == 0
+			    || memcmp(h->last_holes, cfg->holes,
+			              (size_t) cfg->hole_count * sizeof(egfx_rect_t)) == 0);
+		h->last_hole_count = cfg->hole_count;
+		if (cfg->hole_count > 0)
+			memcpy(h->last_holes, cfg->holes,
+			       (size_t) cfg->hole_count * sizeof(egfx_rect_t));
 
 		lx_gtk_set_win(h, gw);
 		h->gtk_parent_fixed = fixed;
@@ -2158,7 +2352,12 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		atomic_store_explicit(&h->visible, 1, memory_order_release);
 		g_lx.gtk_widget_show(h->gtk_box);
 
-		if (h->surf && (size_changed || cur_parent != fixed)) {
+		bool need_shape = !holes_same || size_changed || cur_parent != layer
+			|| !was_vis || (cfg->hole_count > 0 && !h->gtk_shaped);
+		lx_gtk_apply_container_occlusion(h, fixed, gwidth, gheight,
+		                                 cfg->holes, cfg->hole_count, need_shape);
+
+		if (h->surf && (size_changed || cur_parent != layer)) {
 			int pw = gwidth * sc;
 			int ph = gheight * sc;
 			egfx_mutex_lock(&h->surf->mu);

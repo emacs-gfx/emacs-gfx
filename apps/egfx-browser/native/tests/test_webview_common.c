@@ -215,6 +215,13 @@ test_bootstrap_js (void)
 	CHECK(strstr(js, "function isDrAdoptedSheet(") != NULL);
 	CHECK(strstr(js, "egfx:need-darkreader") != NULL);
 	CHECK(strstr(js, "darkReaderSuspended") != NULL);
+	/* Selection preservation focus-loss gating + explicit cache control (Issue #14 / PR #3) */
+	CHECK(strstr(js, "winFocused") != NULL);
+	CHECK(strstr(js, "function restoreSel(fromBlur)") != NULL);
+	CHECK(strstr(js, "function clearSelection(") != NULL);
+	CHECK(strstr(js, "function syncSelection(") != NULL);
+	CHECK(strstr(js, "clearSelection:clearSelection") != NULL);
+	CHECK(strstr(js, "syncSelection:syncSelection") != NULL);
 	/* Lean state machine: no polling loops or CDN regex band-aids */
 	CHECK(strstr(js, "setInterval(") == NULL || strstr(js, "dkWaitPoll") == NULL);
 	CHECK(strstr(js, "dkCssPoll") == NULL);
@@ -316,6 +323,33 @@ test_scheme_policy (void)
 	egfx_wv_scheme_policy_free(&pol);
 }
 
+static void
+test_popup_classification (void)
+{
+	/* Normal <a target="_blank"> links open in a new Emacs tab. */
+	CHECK(!egfx_wv_should_open_popup("https://example.com/page", false, false, true, true));
+	CHECK(!egfx_wv_should_open_popup("https://github.com/emacs-gfx/egfx-browser", false, false, true, false));
+	CHECK(!egfx_wv_should_open_popup("https://accounts.google.com/o/oauth2/v2/auth", false, false, true, true));
+
+	/* Empty / about:blank script popups must keep window.opener. */
+	CHECK(egfx_wv_should_open_popup(NULL, false, false, true, false));
+	CHECK(egfx_wv_should_open_popup("", false, false, true, false));
+	CHECK(egfx_wv_should_open_popup("about:blank", false, false, true, false));
+
+	/* Sized / positioned / toolbar-less popups (standard window.open OAuth). */
+	CHECK(egfx_wv_should_open_popup("https://example.com/auth", true, false, true, false));
+	CHECK(egfx_wv_should_open_popup("https://example.com/auth", false, true, true, false));
+	CHECK(egfx_wv_should_open_popup("https://example.com/auth", false, false, false, false));
+
+	/* Script-opened OAuth/SSO URLs even without explicit size features. */
+	CHECK(egfx_wv_is_auth_popup_url("https://accounts.google.com/gsi/select?client_id=abc"));
+	CHECK(egfx_wv_is_auth_popup_url("https://accounts.google.com/o/oauth2/v2/auth?scope=email"));
+	CHECK(egfx_wv_is_auth_popup_url("https://github.com/login/oauth/authorize?client_id=1"));
+	CHECK(!egfx_wv_is_auth_popup_url("https://www.reddit.com/r/emacs/"));
+	CHECK(egfx_wv_should_open_popup("https://accounts.google.com/gsi/select?client_id=abc",
+	                                false, false, true, false));
+}
+
 int
 main (void)
 {
@@ -327,6 +361,7 @@ main (void)
 	test_find_and_mute_js();
 	test_fnv1a_64();
 	test_scheme_policy();
+	test_popup_classification();
 
 	printf("test_webview_common: %d passed, %d failed\n", g_passed, g_failed);
 	return g_failed == 0 ? 0 : 1;

@@ -238,6 +238,7 @@ typedef struct {
 	void        (*wk_find_prev)(void *fc);
 	void        (*wk_find_finish)(void *fc);
 	void       *(*wk_nav_get_request)(void *nav_action);
+	int         (*wk_nav_get_type)(void *nav_action);
 	const char *(*wk_req_get_uri)(void *req);
 
 	/* UserContentManager, Script Messages & Content Filters */
@@ -491,6 +492,7 @@ wk_ensure_loaded (void)
 	OPT(wk_find_prev, g_wk.lib_wk, NULL, "webkit_find_controller_search_previous");
 	OPT(wk_find_finish, g_wk.lib_wk, NULL, "webkit_find_controller_search_finish");
 	OPT(wk_nav_get_request, g_wk.lib_wk, NULL, "webkit_navigation_action_get_request");
+	OPT(wk_nav_get_type, g_wk.lib_wk, NULL, "webkit_navigation_action_get_navigation_type");
 	OPT(wk_req_get_uri, g_wk.lib_wk, NULL, "webkit_uri_request_get_uri");
 
 	OPT(wk_get_ucm, g_wk.lib_wk, NULL, "webkit_web_view_get_user_content_manager");
@@ -617,6 +619,13 @@ typedef struct lx_download {
 	struct lx_download *next;
 } lx_download_t;
 
+typedef struct lx_popup {
+	egfx_wv_t       *owner;
+	void            *win;
+	void            *view;
+	struct lx_popup *next;
+} lx_popup_t;
+
 struct egfx_wv {
 	egfx_wv_callbacks_t cbs;
 	void               *cb_ctx;
@@ -631,6 +640,7 @@ struct egfx_wv {
 	int                 doc_pip_h;
 	bool                doc_pip_armed;
 	bool                doc_pip_closing;
+	lx_popup_t         *popups;
 	void               *ucm;
 	void               *bootstrap_script;
 	void               *find_ctrl;
@@ -1367,6 +1377,153 @@ sig_doc_pip_win_delete (void *win, void *ev, void *data)
 	return 1;
 }
 
+static void
+lx_popup_close_one (lx_popup_t *p)
+{
+	if (!p)
+		return;
+	egfx_wv_t *wv = p->owner;
+	p->owner = NULL;
+	if (wv) {
+		lx_popup_t **pp = &wv->popups;
+		while (*pp) {
+			if (*pp == p) {
+				*pp = p->next;
+				break;
+			}
+			pp = &(*pp)->next;
+		}
+	}
+	void *pv = p->view;
+	void *win = p->win;
+	p->view = NULL;
+	p->win = NULL;
+	if (pv)
+		g_wk.g_signal_handlers_disconnect_matched(
+			pv, EGFX_G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, p);
+	if (win) {
+		g_wk.g_signal_handlers_disconnect_matched(
+			win, EGFX_G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, p);
+		g_wk.gtk_widget_destroy(win);
+	}
+	free(p);
+}
+
+static void
+lx_popups_close_all (egfx_wv_t *wv)
+{
+	if (!wv)
+		return;
+	while (wv->popups)
+		lx_popup_close_one(wv->popups);
+}
+
+static void
+sig_popup_ready (void *pv, void *data)
+{
+	(void) pv;
+	lx_popup_t *p = (lx_popup_t *) data;
+	if (p && p->win) {
+		if (g_wk.gtk_widget_show_all)
+			g_wk.gtk_widget_show_all(p->win);
+		else
+			g_wk.gtk_widget_show(p->win);
+	}
+}
+
+static void
+sig_popup_title (void *pv, void *pspec, void *data)
+{
+	(void) pspec;
+	lx_popup_t *p = (lx_popup_t *) data;
+	if (p && p->win && pv && g_wk.wk_get_title && g_wk.gtk_window_set_title) {
+		const char *t = g_wk.wk_get_title(pv);
+		if (t && t[0])
+			g_wk.gtk_window_set_title(p->win, t);
+	}
+}
+
+static void
+sig_popup_close (void *pv, void *data)
+{
+	(void) pv;
+	lx_popup_close_one((lx_popup_t *) data);
+}
+
+static int
+sig_popup_delete (void *win, void *ev, void *data)
+{
+	(void) win; (void) ev;
+	lx_popup_close_one((lx_popup_t *) data);
+	return 1;
+}
+
+static void *lx_open_linked_popup (egfx_wv_t *wv, void *opener_view, const char *uri);
+
+static void *
+sig_popup_create_child (void *obj, void *nav_action, void *data)
+{
+	lx_popup_t *p = (lx_popup_t *) data;
+	if (!p || !p->owner || p->owner->destroyed)
+		return NULL;
+	const char *uri = NULL;
+	if (g_wk.wk_nav_get_request && g_wk.wk_req_get_uri) {
+		void *req = g_wk.wk_nav_get_request(nav_action);
+		uri = req ? g_wk.wk_req_get_uri(req) : NULL;
+	}
+	return lx_open_linked_popup(p->owner, obj, uri);
+}
+
+static void *
+lx_open_linked_popup (egfx_wv_t *wv, void *opener_view, const char *uri)
+{
+	if (!wv || wv->destroyed || !opener_view
+	    || !g_wk.wk_view_new_with_related_view || !g_wk.gtk_window_new
+	    || !g_wk.gtk_container_add)
+		return NULL;
+	void *pv = g_wk.wk_view_new_with_related_view(opener_view);
+	if (!pv)
+		return NULL;
+	void *win = g_wk.gtk_window_new(0);
+	if (!win) {
+		g_wk.gtk_widget_destroy(pv);
+		return NULL;
+	}
+	lx_popup_t *p = calloc(1, sizeof *p);
+	if (!p) {
+		g_wk.gtk_widget_destroy(pv);
+		g_wk.gtk_widget_destroy(win);
+		return NULL;
+	}
+	p->owner = wv;
+	p->win = win;
+	p->view = pv;
+	p->next = wv->popups;
+	wv->popups = p;
+
+	if (g_wk.gtk_window_set_title)
+		g_wk.gtk_window_set_title(win, (uri && uri[0]) ? uri : "Sign in");
+	if (g_wk.gtk_window_set_default_size)
+		g_wk.gtk_window_set_default_size(win, 520, 660);
+	g_wk.gtk_container_add(win, pv);
+	g_wk.gtk_widget_show(pv);
+	g_wk.g_signal_connect_data(pv, "ready-to-show",
+	                           (void *) sig_popup_ready, p, NULL, 0);
+	g_wk.g_signal_connect_data(pv, "notify::title",
+	                           (void *) sig_popup_title, p, NULL, 0);
+	g_wk.g_signal_connect_data(pv, "close",
+	                           (void *) sig_popup_close, p, NULL, 0);
+	g_wk.g_signal_connect_data(pv, "create",
+	                           (void *) sig_popup_create_child, p, NULL, 0);
+	g_wk.g_signal_connect_data(win, "delete-event",
+	                           (void *) sig_popup_delete, p, NULL, 0);
+	if (g_wk.gtk_widget_show_all)
+		g_wk.gtk_widget_show_all(win);
+	else
+		g_wk.gtk_widget_show(win);
+	return pv;
+}
+
 static void *
 sig_create_new_window (void *obj, void *nav_action, void *data)
 {
@@ -1427,11 +1584,22 @@ sig_create_new_window (void *obj, void *nav_action, void *data)
 			g_wk.gtk_widget_show(win);
 		return pv;
 	}
-	if (wv && !wv->destroyed && wv->cbs.on_new_window
-	    && g_wk.wk_nav_get_request && g_wk.wk_req_get_uri) {
-		void *req = g_wk.wk_nav_get_request(nav_action);
-		const char *uri = req ? g_wk.wk_req_get_uri(req) : NULL;
-		if (uri && uri[0])
+	if (wv && !wv->destroyed) {
+		const char *uri = NULL;
+		if (g_wk.wk_nav_get_request && g_wk.wk_req_get_uri) {
+			void *req = g_wk.wk_nav_get_request(nav_action);
+			uri = req ? g_wk.wk_req_get_uri(req) : NULL;
+		}
+		/* WEBKIT_NAVIGATION_TYPE_LINK_CLICKED == 0; JS window.open() is OTHER (5). */
+		int nav_type = (g_wk.wk_nav_get_type && nav_action)
+			? g_wk.wk_nav_get_type(nav_action) : 0;
+		bool is_link_click = (nav_type == 0);
+		if (egfx_wv_should_open_popup(uri, false, false, is_link_click, is_link_click)) {
+			void *pv = lx_open_linked_popup(wv, wv->webview, uri);
+			if (pv)
+				return pv;
+		}
+		if (wv->cbs.on_new_window && uri && uri[0])
 			wv->cbs.on_new_window(wv->cb_ctx, uri);
 	}
 	return NULL;
@@ -2056,6 +2224,7 @@ egfx_wv_destroy (egfx_wv_t *wv)
 		return;
 	wv->destroyed = true;
 	lx_doc_pip_close_now(wv);
+	lx_popups_close_all(wv);
 
 	/* Unlink from active list. */
 	egfx_wv_t **lp = &g_live_wvs;

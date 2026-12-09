@@ -95,6 +95,9 @@
 ;; Variable: egfx-browser-cookie-sync-domains
 ;; List of root domains synced together by `egfx-browser-sync-domain-cookies'.
 ;;
+;; Variable: egfx-browser-import-browser-directories
+;; Optional alist `(BROWSER . DIRECTORY)' overriding external browser data or portable profile paths.
+;;
 ;; Variable: egfx-browser-adblock-enabled
 ;; When non-nil, enable native content blocking for ads and trackers.
 ;;
@@ -158,6 +161,12 @@
 ;; Variable: egfx-browser-pinned-tab-style
 ;; Top-bar pinned tab presentation (`icon-only' or `icon-title').
 ;;
+;; Variable: egfx-browser-chrome-theme
+;; Chrome color theme (`auto', `chrome', `light', or `dark') for top bar, sidebar, and Hub.
+;;
+;; Variable: egfx-browser-header-height
+;; Optional target pixel height (24-72) for the top `header-line' toolbar, or nil.
+;;
 ;; Variable: egfx-browser-pip-frame-size
 ;; Default `(WIDTH . HEIGHT)' pixel dimensions for `egfx-browser-pip-frame'.
 ;;
@@ -181,6 +190,9 @@
 ;;
 ;; Variable: egfx-browser-auto-save-session
 ;; When non-nil, automatically save open `egfx-browser' tabs on Emacs exit.
+;;
+;; Variable: egfx-browser-restore-session-on-startup
+;; Startup session restore behavior (`ask', `auto', or nil) on first `egfx-browser-open'.
 ;;
 ;; Variable: egfx-browser-auto-suspend-minutes
 ;; Idle minutes after which hidden browser tabs are suspended, or nil.
@@ -362,6 +374,10 @@
 ;; Function: egfx-browser-open (&optional url-or-query other-window)
 ;; Open URL-OR-QUERY in a new native `egfx-browser' buffer and return it.
 ;;;###autoload (autoload 'egfx-browser-open "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-open-file (file &optional other-window)
+;; Open local FILE (PDF, HTML, image, etc.) in a new `egfx-browser' buffer.
+;;;###autoload (autoload 'egfx-browser-open-file "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-open-background (url-or-query)
 ;; Open URL-OR-QUERY in a new lazy background `egfx-browser' buffer and return it.
@@ -636,6 +652,14 @@
 ;; Function: egfx-browser-tab-select (index)
 ;; Switch to the open `egfx-browser' tab at 1-based INDEX (9 jumps to last).
 ;;;###autoload (autoload 'egfx-browser-tab-select "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tab-move-left ()
+;; Move the current `egfx-browser' tab one slot to the left.
+;;;###autoload (autoload 'egfx-browser-tab-move-left "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tab-move-right ()
+;; Move the current `egfx-browser' tab one slot to the right.
+;;;###autoload (autoload 'egfx-browser-tab-move-right "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-tab-switch-at-point ()
 ;; Switch to the browser buffer on the current line in `*Browser Tabs*'.

@@ -68,13 +68,46 @@ Build prerequisites:
 ```elisp
 (require 'egfx-browser)
 (egfx-browser-open "https://emacs-gfx.github.io")
+;; Open local PDF, HTML (e.g., Org export), images, or files directly:
+;; M-x egfx-browser-open-file RET  (or `G o', or pass a file path to `egfx-browser-open')
 ```
 
 Run `M-x egfx-browser-doctor` to inspect native module, engine, SQLite, and capability readiness.
 
 - Profiles & SQLite history/bookmarks: `~/.emacs.d/egfx-browser/profile/` (`egfx-browser-profile-directory`)
 - Downloads: `~/Downloads/` (`egfx-browser-download-directory`)
+- UserScripts & UserStyles: `~/.emacs.d/egfx-browser/userscripts/` (`egfx-browser-userscripts-directory`)
 - Prebuilt native modules: `~/.cache/emacs-gfx/native/`
+- Custom external browser paths (portable / Scoop installs for cookie & bookmark import):
+  ```elisp
+  (setq egfx-browser-import-browser-directories
+        '((firefox . "F:/App/Scoop/persist/firefox/profile")))
+  ```
+- Chrome appearance & startup session restore:
+  ```elisp
+  (setq egfx-browser-chrome-theme 'chrome              ; 'auto, 'chrome, 'light, or 'dark
+        egfx-browser-header-height 40                  ; nil (compact) or 24-72 px
+        egfx-browser-restore-session-on-startup 'ask)  ; 'ask, 'auto, or nil
+  ```
+
+## UserScripts & UserStyles
+
+`egfx-browser` includes a built-in UserScript / UserStyle engine (similar in spirit to Tampermonkey / Stylus, injected natively by the WebView engine without browser extensions).
+
+Drop `*.user.js` or `*.user.css` files into `egfx-browser-userscripts-directory` (`~/.emacs.d/egfx-browser/userscripts/`) and run `M-x egfx-browser-userscripts-reload` (`G U`) to hot-reload. Supported metadata headers: `@name`, `@match`, `@include`, `@exclude`, and `@run-at` (`document-start` or `document-end`). Pure DOM JavaScript and CSS scripts work directly; Tampermonkey privileged extension APIs (`GM_xmlhttpRequest`, `GM_getValue`, etc.) are not emulated.
+
+Example (`~/.emacs.d/egfx-browser/userscripts/clean-docs.user.js`):
+
+```javascript
+// ==UserScript==
+// @name         Hide Cookie Banner
+// @match        https://*.example.com/*
+// @run-at       document-end
+// ==/UserScript==
+document.querySelectorAll('.cookie-banner').forEach(el => el.remove());
+```
+
+You can also register inline scripts or styles from your Emacs config via `egfx-browser-userscript-add` / `egfx-browser-userstyle-add`, and inspect loaded entries with `M-x egfx-browser-userscripts` (`G u`).
 
 ## Documentation (Humans & AI Agents)
 

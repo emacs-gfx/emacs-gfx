@@ -380,12 +380,56 @@ Returns nil on success, or an error description string after falling back."
              (error (fundamental-mode))))
          msg)))))
 
+(defun egfx-browser--clip-format-table-fallback (blk format)
+  "Format fallback structured table block BLK as Org or Markdown lines."
+  (let* ((caption (string-trim (egfx-browser--clip-str (plist-get blk :caption))))
+         (hdr-cnt (let ((h (plist-get blk :headerCount))) (if (integerp h) h 0)))
+         (raw-rows (let ((rs (plist-get blk :rows))) (and (listp rs) rs)))
+         (rows (cl-loop for r in raw-rows
+                        when (listp r)
+                        collect (mapcar (lambda (c) (string-trim (egfx-browser--clip-str c))) r)))
+         (ncols (cl-loop for r in rows maximize (length r) into m finally return (or m 0)))
+         (lines nil))
+    (when (> ncols 0)
+      (when (not (string-empty-p caption))
+        (push (if (eq format 'org) (concat "#+CAPTION: " caption) caption) lines)
+        (when (eq format 'markdown) (push "" lines)))
+      (let* ((esc (lambda (s)
+                    (let ((flat (replace-regexp-in-string
+                                 "[ \t\r\n]+" " "
+                                 (egfx-browser--clip-str s))))
+                      (if (eq format 'org)
+                          (string-replace "|" "\\vert{}" flat)
+                        (string-replace "|" "\\|" flat)))))
+             (fmt-row (lambda (r)
+                        (let ((cells nil))
+                          (dotimes (i ncols)
+                            (push (funcall esc (or (nth i r) "")) cells))
+                          (concat "| " (mapconcat #'identity (nreverse cells) " | ") " |"))))
+             (sep (if (eq format 'org)
+                      (concat "|" (mapconcat (lambda (_) "---") (make-list ncols nil) "+") "|")
+                    (concat "| " (mapconcat (lambda (_) "---") (make-list ncols nil) " | ") " |")))
+             (idx 0)
+             (total (length rows)))
+        (dolist (r rows)
+          (push (funcall fmt-row r) lines)
+          (cond
+           ((and (eq format 'markdown) (= idx 0))
+            (push sep lines))
+           ((and (eq format 'org) (> hdr-cnt 0) (= idx (1- hdr-cnt)) (< (1+ idx) total))
+            (push sep lines)))
+          (setq idx (1+ idx))))
+      (push "" lines))
+    (nreverse lines)))
+
 (defun egfx-browser--clip-format-org (data &optional selection)
   "Format extracted article DATA plist (or SELECTION) as Org syntax."
   (let* ((title (let ((tl (string-trim (egfx-browser--clip-str (plist-get data :title)))))
                   (if (string-empty-p tl) "Untitled" tl)))
          (url (string-trim (egfx-browser--clip-str (plist-get data :url))))
          (byline (string-trim (egfx-browser--clip-str (plist-get data :byline))))
+         (published (string-trim (egfx-browser--clip-str (plist-get data :published))))
+         (pre-org (string-trim (egfx-browser--clip-str (plist-get data :org))))
          (blocks (let ((bs (plist-get data :blocks))) (and (listp bs) bs)))
          (sel (string-trim (egfx-browser--clip-str selection)))
          (ts (format-time-string "[%Y-%m-%d %a %H:%M]"))
@@ -398,12 +442,18 @@ Returns nil on success, or an error description string after falling back."
                  (format ":CLIPPED: %s" ts))))
     (unless (string-empty-p byline)
       (setq lines (append lines (list (format ":AUTHOR: %s" byline)))))
+    (unless (string-empty-p published)
+      (setq lines (append lines (list (format ":PUBLISHED: %s" published)))))
     (setq lines (append lines (list ":END:" "")))
-    (if (not (string-empty-p sel))
-        (setq lines (append lines
-                            (list "#+begin_quote"
-                                  sel
-                                  "#+end_quote")))
+    (cond
+     ((not (string-empty-p pre-org))
+      (setq lines (append lines (list pre-org))))
+     ((not (string-empty-p sel))
+      (setq lines (append lines
+                          (list "#+begin_quote"
+                                sel
+                                "#+end_quote"))))
+     (t
       (dolist (blk blocks)
         (when (listp blk)
           (let* ((tag (egfx-browser--clip-str (plist-get blk :tag) "p"))
@@ -412,12 +462,19 @@ Returns nil on success, or an error description string after falling back."
                           (egfx-browser--clip-trim-code raw)
                         (string-trim raw)))
                  (links (let ((ls (plist-get blk :links))) (and (listp ls) ls))))
-            (unless (string-blank-p txt)
+            (cond
+             ((string= tag "table")
+              (setq lines (append lines (egfx-browser--clip-format-table-fallback blk 'org))))
+             ((string= tag "hr")
+              (setq lines (append lines (list "-----" ""))))
+             ((not (string-blank-p txt))
               (pcase tag
                 ("h1" (setq lines (append lines (list (concat "** " txt) ""))))
                 ("h2" (setq lines (append lines (list (concat "** " txt) ""))))
                 ("h3" (setq lines (append lines (list (concat "*** " txt) ""))))
                 ("h4" (setq lines (append lines (list (concat "**** " txt) ""))))
+                ("h5" (setq lines (append lines (list (concat "***** " txt) ""))))
+                ("h6" (setq lines (append lines (list (concat "****** " txt) ""))))
                 ("li" (setq lines (append lines (list (concat "- " txt)))))
                 ("blockquote"
                  (setq lines (append lines (list "#+begin_quote" txt "#+end_quote" ""))))
@@ -430,7 +487,7 @@ Returns nil on success, or an error description string after falling back."
                 (_
                  (let ((body (egfx-browser--clip-insert-links
                               txt links (lambda (lt lu) (format "[[%s][%s]]" lu lt)))))
-                   (setq lines (append lines (list body "")))))))))))
+                   (setq lines (append lines (list body "")))))))))))))
     (concat (string-trim-right (mapconcat #'identity lines "\n")) "\n")))
 
 (defun egfx-browser--clip-format-markdown (data &optional selection)
@@ -439,6 +496,8 @@ Returns nil on success, or an error description string after falling back."
                   (if (string-empty-p tl) "Untitled" tl)))
          (url (string-trim (egfx-browser--clip-str (plist-get data :url))))
          (byline (string-trim (egfx-browser--clip-str (plist-get data :byline))))
+         (published (string-trim (egfx-browser--clip-str (plist-get data :published))))
+         (pre-md (string-trim (egfx-browser--clip-str (plist-get data :markdown))))
          (blocks (let ((bs (plist-get data :blocks))) (and (listp bs) bs)))
          (sel (string-trim (egfx-browser--clip-str selection)))
          (ts (format-time-string "%Y-%m-%d %H:%M"))
@@ -447,12 +506,18 @@ Returns nil on success, or an error description string after falling back."
       (setq lines (append lines (list (format "- Source: <%s>" url)))))
     (unless (string-empty-p byline)
       (setq lines (append lines (list (format "- Author: %s" byline)))))
+    (unless (string-empty-p published)
+      (setq lines (append lines (list (format "- Published: %s" published)))))
     (setq lines (append lines (list (format "- Clipped: %s" ts) "")))
-    (if (not (string-empty-p sel))
-        (setq lines
-              (append lines
-                      (mapcar (lambda (ln) (concat "> " ln))
-                              (split-string sel "\n"))))
+    (cond
+     ((not (string-empty-p pre-md))
+      (setq lines (append lines (list pre-md))))
+     ((not (string-empty-p sel))
+      (setq lines
+            (append lines
+                    (mapcar (lambda (ln) (concat "> " ln))
+                            (split-string sel "\n")))))
+     (t
       (dolist (blk blocks)
         (when (listp blk)
           (let* ((tag (egfx-browser--clip-str (plist-get blk :tag) "p"))
@@ -461,12 +526,19 @@ Returns nil on success, or an error description string after falling back."
                           (egfx-browser--clip-trim-code raw)
                         (string-trim raw)))
                  (links (let ((ls (plist-get blk :links))) (and (listp ls) ls))))
-            (unless (string-blank-p txt)
+            (cond
+             ((string= tag "table")
+              (setq lines (append lines (egfx-browser--clip-format-table-fallback blk 'markdown))))
+             ((string= tag "hr")
+              (setq lines (append lines (list "---" ""))))
+             ((not (string-blank-p txt))
               (pcase tag
                 ("h1" (setq lines (append lines (list (concat "## " txt) ""))))
                 ("h2" (setq lines (append lines (list (concat "## " txt) ""))))
                 ("h3" (setq lines (append lines (list (concat "### " txt) ""))))
                 ("h4" (setq lines (append lines (list (concat "#### " txt) ""))))
+                ("h5" (setq lines (append lines (list (concat "##### " txt) ""))))
+                ("h6" (setq lines (append lines (list (concat "###### " txt) ""))))
                 ("li" (setq lines (append lines (list (concat "- " txt)))))
                 ("blockquote"
                  (setq lines (append lines
@@ -480,7 +552,7 @@ Returns nil on success, or an error description string after falling back."
                 (_
                  (let ((body (egfx-browser--clip-insert-links
                               txt links (lambda (lt lu) (format "[%s](%s)" lt lu)))))
-                   (setq lines (append lines (list body "")))))))))))
+                   (setq lines (append lines (list body "")))))))))))))
     (concat (string-trim-right (mapconcat #'identity lines "\n")) "\n")))
 
 (defun egfx-browser--clip-capture (format full-page)
@@ -495,15 +567,10 @@ FORMAT is `org' or `markdown'; FULL-PAGE ignores active selection."
                                       "Untitled")
                               :url (egfx-browser--clip-str egfx-browser--url "")
                               :byline ""
+                              :published ""
                               :blocks nil))
-         (js (concat
-              "(function(fullPage){"
-              "var sel=(!fullPage&&window.getSelection)?window.getSelection().toString().trim():'';"
-              "var raw=" (egfx-browser--reader-extract-script nil '(:bg "#000" :fg "#fff" :muted "#888" :accent "#09f" :border "#333"))
-              "var parsed={};try{parsed=JSON.parse(raw);}catch(e){}"
-              "parsed.selection=sel;"
-              "return JSON.stringify(parsed);"
-              "})(" (if full-page "true" "false") ");"))
+         (opts (list (cons 'mode (if (eq format 'org) "clip-org" "clip-markdown"))
+                     (cons 'fullPage (if full-page t :json-false))))
          (done nil)
          (timer nil)
          (finish
@@ -535,13 +602,18 @@ FORMAT is `org' or `markdown'; FULL-PAGE ignores active selection."
                                                 (plist-get fallback-data :url)
                                               u1))
                                      :byline (egfx-browser--clip-str (plist-get parsed :byline))
+                                     :published (egfx-browser--clip-str (plist-get parsed :published))
+                                     :markdown (egfx-browser--clip-str (plist-get parsed :markdown))
+                                     :org (egfx-browser--clip-str (plist-get parsed :org))
+                                     :is-selection (eq (plist-get parsed :isSelection) t)
                                      :blocks (plist-get parsed :blocks)
                                      :selection (egfx-browser--clip-str (plist-get parsed :selection)))))
                        (sel (and (not full-page) (plist-get data :selection)))
                        (rendered (if (eq format 'org)
                                      (egfx-browser--clip-format-org data sel)
                                    (egfx-browser--clip-format-markdown data sel)))
-                       (title (egfx-browser--clip-buffer-title (plist-get data :title))))
+                       (title (egfx-browser--clip-buffer-title (plist-get data :title)))
+                       (sel-note (if (plist-get data :is-selection) " selection" "")))
                   (kill-new rendered)
                   (if (and (eq format 'org)
                            (stringp egfx-browser-clip-org-file)
@@ -551,7 +623,7 @@ FORMAT is `org' or `markdown'; FULL-PAGE ignores active selection."
                         (with-temp-buffer
                           (insert "\n" rendered)
                           (write-region (point-min) (point-max) dest t 'silent))
-                        (egfx-browser--notify "Clipped Org note to %s (and kill ring)" dest))
+                        (egfx-browser--notify "Clipped Org%s note to %s (and kill ring)" sel-note dest))
                     (let ((cbuf (get-buffer-create (format "*Browser Clip: %s.%s*" title ext)))
                           (mode-warn nil))
                       (with-current-buffer cbuf
@@ -564,8 +636,9 @@ FORMAT is `org' or `markdown'; FULL-PAGE ignores active selection."
                         (when egfx-browser--web-focused
                           (ignore-errors (egfx-browser-focus-emacs))))
                       (pop-to-buffer cbuf)
-                      (egfx-browser--notify "Clipped %s (%d chars, copied to kill ring%s%s)"
+                      (egfx-browser--notify "Clipped %s%s (%d chars, copied to kill ring%s%s)"
                                             label
+                                            sel-note
                                             (length rendered)
                                             (if (and used-fallback fail-reason)
                                                 (format "; fallback: %s" fail-reason)
@@ -575,10 +648,10 @@ FORMAT is `org' or `markdown'; FULL-PAGE ignores active selection."
                                               ""))))))))))
     (unless noninteractive
       (egfx-browser--notify "Clipping %s..." label))
-    (let ((req-id (egfx-browser-eval-js js finish)))
+    (let ((req-id (egfx-browser--clip-engine-eval opts finish)))
       (when (and req-id (not done) (not noninteractive))
         (setq timer (run-at-time
-                     5 nil
+                     12 nil
                      (lambda ()
                        (funcall finish nil nil "timed out reading page DOM")))))
       req-id)))

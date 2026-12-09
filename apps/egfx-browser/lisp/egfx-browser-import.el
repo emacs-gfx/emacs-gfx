@@ -86,6 +86,31 @@ For example: `(\"github.com\" \"bilibili.com\" \"emacs-china.org\")'."
   :type '(repeat string)
   :group 'egfx-browser)
 
+(defcustom egfx-browser-import-browser-directories nil
+  "Optional alist overriding external desktop browser data/profile directories.
+Each entry has the form `(BROWSER . DIRECTORY)' where BROWSER is a browser
+symbol (`chrome', `arc', `edge', `brave', `chromium', `vivaldi',
+`chrome-canary', or `firefox') and DIRECTORY is either:
+- the browser's profile parent directory (e.g. Chromium \"User Data\" or
+  Firefox \"Profiles\"), or
+- a single portable profile directory directly containing `cookies.sqlite',
+  `places.sqlite', `Cookies', `Network/Cookies', or `Bookmarks' (such as
+  Scoop's \"F:/App/Scoop/persist/firefox/profile\").
+
+Configured directories take priority over OS defaults when
+`egfx-browser-cookie-import-browser' is `auto'."
+  :type '(alist :key-type (choice (const :tag "Google Chrome" chrome)
+                                  (const :tag "Arc" arc)
+                                  (const :tag "Microsoft Edge" edge)
+                                  (const :tag "Brave" brave)
+                                  (const :tag "Chromium" chromium)
+                                  (const :tag "Vivaldi" vivaldi)
+                                  (const :tag "Google Chrome Canary" chrome-canary)
+                                  (const :tag "Firefox" firefox)
+                                  (symbol :tag "Other browser symbol"))
+                :value-type directory)
+  :group 'egfx-browser)
+
 ;; ---------------------------------------------------------------------------
 ;; Internal State & Constants
 ;; ---------------------------------------------------------------------------
@@ -352,14 +377,53 @@ Supports macOS/Linux v10/v11 AES-128-CBC and Chromium 130+ (DB-VERSION >= 24)
          (brave
           :label "Brave" :family chromium
           :root ,(expand-file-name "BraveSoftware/Brave-Browser/User Data" local))
+         (chromium
+          :label "Chromium" :family chromium
+          :root ,(expand-file-name "Chromium/User Data" local))
+         (vivaldi
+          :label "Vivaldi" :family chromium
+          :root ,(expand-file-name "Vivaldi/User Data" local))
+         (chrome-canary
+          :label "Google Chrome Canary" :family chromium
+          :root ,(expand-file-name "Google/Chrome SxS/User Data" local))
          (firefox
           :label "Firefox" :family firefox
           :root ,(expand-file-name "Mozilla/Firefox/Profiles" roaming)))))
     (_ nil)))
 
+(defun egfx-browser--import-apply-dir-overrides (specs)
+  "Apply `egfx-browser-import-browser-directories' overrides to OS SPECS."
+  (if (null egfx-browser-import-browser-directories)
+      specs
+    (let ((overrides nil)
+          (overridden-keys nil))
+      (dolist (pair egfx-browser-import-browser-directories)
+        (when (and (consp pair)
+                   (symbolp (car pair))
+                   (stringp (cdr pair))
+                   (not (string-empty-p (string-trim (cdr pair)))))
+          (let* ((bsym (car pair))
+                 (dir (string-trim (cdr pair)))
+                 (existing (cdr (assq bsym specs)))
+                 (plist
+                  (if existing
+                      (plist-put (copy-sequence existing) :root dir)
+                    (let* ((exp (expand-file-name dir))
+                           (ff-p (or (memq bsym '(firefox librewolf waterfox zen floorp))
+                                     (file-readable-p (expand-file-name "cookies.sqlite" exp))
+                                     (file-readable-p (expand-file-name "places.sqlite" exp)))))
+                      (list :label (capitalize (symbol-name bsym))
+                            :family (if ff-p 'firefox 'chromium)
+                            :root dir)))))
+            (push bsym overridden-keys)
+            (push (cons bsym plist) overrides))))
+      (append (nreverse overrides)
+              (cl-remove-if (lambda (e) (memq (car e) overridden-keys)) specs)))))
+
 (defun egfx-browser--import-browser-spec (browser)
   "Return plist spec for BROWSER symbol, resolving `auto' to first installed."
-  (let ((specs (egfx-browser--import-browser-specs)))
+  (let ((specs (egfx-browser--import-apply-dir-overrides
+                (egfx-browser--import-browser-specs))))
     (if (or (null browser) (eq browser 'auto))
         (cl-some (lambda (entry)
                    (let* ((plist (cdr entry))
@@ -375,7 +439,8 @@ Supports macOS/Linux v10/v11 AES-128-CBC and Chromium 130+ (DB-VERSION >= 24)
    (lambda (entry)
      (let ((root (plist-get (cdr entry) :root)))
        (and (stringp root) (file-directory-p (expand-file-name root)))))
-   (egfx-browser--import-browser-specs)))
+   (egfx-browser--import-apply-dir-overrides
+    (egfx-browser--import-browser-specs))))
 
 (defun egfx-browser--import-profile-cookie-file (family profile-dir)
   "Locate the SQLite cookie database inside PROFILE-DIR for browser FAMILY."
@@ -387,8 +452,16 @@ Supports macOS/Linux v10/v11 AES-128-CBC and Chromium 130+ (DB-VERSION >= 24)
                  (and (file-readable-p f) f)))
              '("Cookies" "Network/Cookies"))))
 
+(defun egfx-browser--import-profile-bookmark-file (family profile-dir)
+  "Locate the bookmarks file inside PROFILE-DIR for browser FAMILY."
+  (let ((f (expand-file-name (if (eq family 'firefox) "places.sqlite" "Bookmarks")
+                             profile-dir)))
+    (and (file-readable-p f) f)))
+
 (defun egfx-browser--import-list-profiles (browser &optional for-bookmarks)
-  "Return list of `(DIR-NAME . LABEL)' profiles found for BROWSER."
+  "Return list of `(DIR-NAME . LABEL)' profiles found for BROWSER.
+Supports both profile parent directories (e.g. \"User Data\" or \"Profiles\")
+and direct single/portable profile directories (represented by `\".\"')."
   (let* ((spec (egfx-browser--import-browser-spec browser))
          (plist (cdr spec))
          (family (plist-get plist :family))
@@ -403,11 +476,18 @@ Supports macOS/Linux v10/v11 AES-128-CBC and Chromium 130+ (DB-VERSION >= 24)
                   (alist-get 'info_cache (alist-get 'profile js)))))))
          (out nil))
     (when (and root (file-directory-p root))
+      ;; Direct single/portable profile directory (e.g. Scoop Firefox `profile/')
+      (when (if for-bookmarks
+                (egfx-browser--import-profile-bookmark-file family root)
+              (egfx-browser--import-profile-cookie-file family root))
+        (let ((base (file-name-nondirectory (directory-file-name root))))
+          (push (cons "." (format "%s (direct)" (if (string-empty-p base) root base)))
+                out)))
       (dolist (entry (directory-files root nil "\\`[^.]"))
         (let ((dir (expand-file-name entry root)))
           (when (and (file-directory-p dir)
                      (if for-bookmarks
-                         (file-readable-p (expand-file-name "Bookmarks" dir))
+                         (egfx-browser--import-profile-bookmark-file family dir)
                        (egfx-browser--import-profile-cookie-file family dir)))
             (let* ((meta (and info-cache (alist-get (intern entry) info-cache)))
                    (pretty (and meta (alist-get 'name meta)))
@@ -418,6 +498,8 @@ Supports macOS/Linux v10/v11 AES-128-CBC and Chromium 130+ (DB-VERSION >= 24)
               (push (cons entry label) out))))))
     (sort out (lambda (a b)
                 (cond
+                 ((string= (car a) ".") t)
+                 ((string= (car b) ".") nil)
                  ((string= (car a) "Default") t)
                  ((string= (car b) "Default") nil)
                  (t (string< (car a) (car b))))))))
@@ -434,19 +516,25 @@ Supports macOS/Linux v10/v11 AES-128-CBC and Chromium 130+ (DB-VERSION >= 24)
                         (assoc profile profiles))
                    profile)
                   ((and (stringp profile) (not (string-empty-p profile))
+                        (not (string= profile "."))
                         (file-directory-p (expand-file-name profile root)))
                    profile)
+                  ((assoc "." profiles) ".")
                   ((assoc "Default" profiles) "Default")
                   (profiles (caar profiles))
                   (t (user-error "No %s profile found under %s"
-                                 (plist-get plist :label) root)))))
+                                 (plist-get plist :label) root))))
+         (dir (if (string= picked ".") root (expand-file-name picked root)))
+         (display-prof (if (string= picked ".")
+                           (file-name-nondirectory (directory-file-name root))
+                         picked)))
     (list :browser (car spec)
           :label (plist-get plist :label)
           :family (plist-get plist :family)
           :service (plist-get plist :service)
           :account (plist-get plist :account)
-          :profile picked
-          :dir (expand-file-name picked root))))
+          :profile display-prof
+          :dir dir)))
 
 (defun egfx-browser--import-read-chromium-password (browser service account)
   "Fetch master encryption password for Chromium BROWSER from OS keyring."
@@ -940,17 +1028,47 @@ persistence.  Optional CALLBACK is called as `(CALLBACK OK COUNT ERROR)'."
             (setq acc (egfx-browser--import-collect-chrome-bookmarks child next-tags acc))))))))
   acc)
 
+(defun egfx-browser--import-read-firefox-bookmarks (db-file browser-name)
+  "Read HTTP(S) bookmarks from Firefox `places.sqlite' DB-FILE."
+  (unless (and (fboundp 'sqlite-available-p) (sqlite-available-p))
+    (user-error "Emacs SQLite support is required to read Firefox bookmarks"))
+  (let* ((copy (egfx-browser--import-copy-sqlite-to-temp db-file))
+         (tmp-dir (car copy))
+         (tmp-db (cdr copy))
+         (db nil)
+         (out nil)
+         (skip-folders '("menu" "toolbar" "unfiled" "mobile"
+                         "bookmarks menu" "bookmarks toolbar" "other bookmarks"
+                         "mobile bookmarks" "书签栏" "书签菜单" "其他书签")))
+    (unwind-protect
+        (progn
+          (setq db (sqlite-open tmp-db))
+          (let ((rows (sqlite-select
+                       db
+                       "SELECT p.url, COALESCE(b.title, p.title, ''), COALESCE(f.title, '') FROM moz_bookmarks b JOIN moz_places p ON b.fk = p.id LEFT JOIN moz_bookmarks f ON b.parent = f.id WHERE b.type = 1")))
+            (dolist (row rows)
+              (pcase-let ((`(,url ,title ,folder) row))
+                (when (and (stringp url) (string-match-p "\\`https?://" url))
+                  (let* ((fname (if (stringp folder) (string-trim folder) ""))
+                         (tags (if (and (not (string-empty-p fname))
+                                        (not (member (downcase fname) skip-folders)))
+                                   (list browser-name fname)
+                                 (list browser-name))))
+                    (push (list :url url :title (or title "") :tags tags) out)))))))
+      (when db (ignore-errors (sqlite-close db)))
+      (when (and tmp-dir (file-directory-p tmp-dir))
+        (ignore-errors (delete-directory tmp-dir t))))
+    (nreverse out)))
+
 (defun egfx-browser-import-browser-bookmarks (&optional browser profile)
-  "Import bookmarks from a desktop Chromium BROWSER (no Keychain prompt).
-Uses `egfx-browser-cookie-import-browser' and
-`egfx-browser-cookie-import-profile' by default; with prefix arg, prompts
+  "Import bookmarks from a desktop Chromium or Firefox BROWSER.
+Does not trigger OS Keychain prompts.  Uses `egfx-browser-cookie-import-browser'
+and `egfx-browser-cookie-import-profile' by default; with prefix arg, prompts
 interactively for browser and profile."
   (interactive
    (if current-prefix-arg
-       (let* ((installed (cl-remove-if-not
-                          (lambda (e) (eq (plist-get (cdr e) :family) 'chromium))
-                          (egfx-browser--import-installed-browsers)))
-              (_ (unless installed (user-error "No installed Chromium browser found")))
+       (let* ((installed (egfx-browser--import-installed-browsers))
+              (_ (unless installed (user-error "No supported desktop browser found")))
               (bname (completing-read
                       "Import bookmarks from browser: "
                       (mapcar (lambda (e) (symbol-name (car e))) installed)
@@ -965,45 +1083,51 @@ interactively for browser and profile."
          (list bsym p))
      (list egfx-browser-cookie-import-browser egfx-browser-cookie-import-profile)))
   (let* ((info (egfx-browser--import-resolve-profile-dir browser profile t))
-         (bm-file (expand-file-name "Bookmarks" (plist-get info :dir))))
-    (unless (file-readable-p bm-file)
-      (user-error "No Chromium Bookmarks file found at %s" bm-file))
-    (let* ((parsed (with-temp-buffer
-                     (insert-file-contents bm-file)
-                     (json-parse-string (buffer-string)
-                                        :object-type 'alist
-                                        :array-type 'list)))
-           (roots (alist-get 'roots parsed))
-           (collected nil))
-      (dolist (root-key '(bookmark_bar other synced))
-        (when-let* ((node (alist-get root-key roots)))
-          (setq collected
-                (egfx-browser--import-collect-chrome-bookmarks
-                 node (list (symbol-name (plist-get info :browser))) collected))))
-      (let* ((pdir (if (and (derived-mode-p 'egfx-browser-mode)
-                            (boundp 'egfx-browser--profile-dir)
-                            egfx-browser--profile-dir)
-                       egfx-browser--profile-dir
-                     (egfx-browser--active-profile-dir)))
-             (egfx-browser--store-dir-override pdir)
-             (count 0))
-        (dolist (item (nreverse collected))
-          (let* ((tags (cl-remove-duplicates (plist-get item :tags) :test #'equal))
-                 (folder (if (> (length tags) 1) (car (last tags)) "")))
-            (egfx-browser--store-bookmark-put
-             (plist-get item :url)
-             (plist-get item :title)
-             folder
-             (string-join tags ",")))
-          (setq count (1+ count)))
-        (when (fboundp 'egfx-browser--refresh-all-chrome)
-          (egfx-browser--refresh-all-chrome))
-        (when (fboundp 'egfx-browser--bookmarks-refresh-buffer)
-          (egfx-browser--bookmarks-refresh-buffer))
-        (when (called-interactively-p 'any)
-          (message "Imported %d bookmark(s) from %s (%s)"
-                   count (plist-get info :label) (plist-get info :profile)))
-        count))))
+         (family (plist-get info :family))
+         (bname (symbol-name (plist-get info :browser)))
+         (bm-file (egfx-browser--import-profile-bookmark-file family (plist-get info :dir)))
+         (collected nil))
+    (unless bm-file
+      (user-error "No %s bookmarks file found under %s"
+                  (plist-get info :label) (plist-get info :dir)))
+    (if (eq family 'firefox)
+        (setq collected (egfx-browser--import-read-firefox-bookmarks bm-file bname))
+      (let* ((parsed (with-temp-buffer
+                       (insert-file-contents bm-file)
+                       (json-parse-string (buffer-string)
+                                          :object-type 'alist
+                                          :array-type 'list)))
+             (roots (alist-get 'roots parsed)))
+        (dolist (root-key '(bookmark_bar other synced))
+          (when-let* ((node (alist-get root-key roots)))
+            (setq collected
+                  (egfx-browser--import-collect-chrome-bookmarks
+                   node (list bname) collected))))
+        (setq collected (nreverse collected))))
+    (let* ((pdir (if (and (derived-mode-p 'egfx-browser-mode)
+                          (boundp 'egfx-browser--profile-dir)
+                          egfx-browser--profile-dir)
+                     egfx-browser--profile-dir
+                   (egfx-browser--active-profile-dir)))
+           (egfx-browser--store-dir-override pdir)
+           (count 0))
+      (dolist (item collected)
+        (let* ((tags (cl-remove-duplicates (plist-get item :tags) :test #'equal))
+               (folder (if (> (length tags) 1) (car (last tags)) "")))
+          (egfx-browser--store-bookmark-put
+           (plist-get item :url)
+           (plist-get item :title)
+           folder
+           (string-join tags ",")))
+        (setq count (1+ count)))
+      (when (fboundp 'egfx-browser--refresh-all-chrome)
+        (egfx-browser--refresh-all-chrome))
+      (when (fboundp 'egfx-browser--bookmarks-refresh-buffer)
+        (egfx-browser--bookmarks-refresh-buffer))
+      (when (called-interactively-p 'any)
+        (message "Imported %d bookmark(s) from %s (%s)"
+                 count (plist-get info :label) (plist-get info :profile)))
+      count)))
 
 ;; ---------------------------------------------------------------------------
 ;; Public Cookie Import Commands

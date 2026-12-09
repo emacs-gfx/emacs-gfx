@@ -40,7 +40,7 @@
 (declare-function egfx-browser--short-host "egfx-browser-app" (url))
 (declare-function egfx-browser--hl-escape "egfx-browser-app" (text))
 (declare-function egfx-browser--hl-button "egfx-browser-app"
-                  (text face help command &optional hover-face shift-command disabled icon-spec))
+                  (text face help command &optional hover-face shift-command disabled icon-spec drag-tab-buf))
 (declare-function egfx-browser--refresh-chrome "egfx-browser-app" ())
 (declare-function egfx-browser--refresh-all-chrome "egfx-browser-app" ())
 (declare-function egfx-browser--suspend-buffer "egfx-browser-app" (buffer))
@@ -111,6 +111,41 @@ The top of every browser window always keeps a single `header-line' toolbar:
                  (const :tag "Pin icon with short title" icon-title))
   :group 'egfx-browser)
 
+(defcustom egfx-browser-chrome-theme 'auto
+  "Color theme used for `egfx-browser' chrome (`header-line', sidebar, and Hub).
+- `auto': Derive colors from the active Emacs theme with a readability floor
+  so tab labels remain legible even under low-contrast themes (default).
+- `chrome': Use a built-in high-contrast Chrome-style palette that follows only
+  the frame's light/dark polarity, independent of custom Emacs themes.
+- `light': Always use the built-in high-contrast Chrome-style light palette.
+- `dark': Always use the built-in high-contrast Chrome-style dark palette."
+  :type '(choice (const :tag "Follow Emacs theme (auto)" auto)
+                 (const :tag "Built-in Chrome palette (auto light/dark)" chrome)
+                 (const :tag "Built-in Chrome light" light)
+                 (const :tag "Built-in Chrome dark" dark))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (boundp 'egfx-browser--chrome-palette-cache)
+           (setq egfx-browser--chrome-palette-cache nil))
+         (when (fboundp 'egfx-browser--refresh-all-chrome)
+           (egfx-browser--refresh-all-chrome)))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-header-height nil
+  "Target pixel height for the `egfx-browser' top `header-line', or nil.
+When nil, uses the default compact bar height (~30-34 px depending on font).
+Set to an integer pixel height (24-72, e.g. 38, 42, or 46) for a taller,
+more spacious toolbar on large or HiDPI monitors."
+  :type '(choice (const :tag "Default compact height" nil)
+                 (integer :tag "Target height in pixels (24-72)"))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (fboundp 'egfx-browser--refresh-all-chrome)
+           (egfx-browser--refresh-all-chrome))
+         (when (fboundp 'egfx-refresh)
+           (run-at-time 0 nil #'egfx-refresh)))
+  :group 'egfx-browser)
+
 (defcustom egfx-browser-closed-tabs-max 50
   "Maximum number of recently closed tabs kept for `egfx-browser-undo-close'."
   :type 'integer
@@ -120,6 +155,21 @@ The top of every browser window always keeps a single `header-line' toolbar:
   "When non-nil, automatically save open `egfx-browser' tabs on Emacs exit."
   :type 'boolean
   :group 'egfx-browser)
+
+(defcustom egfx-browser-restore-session-on-startup 'ask
+  "Behavior when opening `egfx-browser' for the first time after Emacs starts.
+Applies once per Emacs session when no browser tabs are open yet and a
+saved \"default\" session exists:
+- `ask': Prompt in the minibuffer to restore the previous session (default).
+- `auto': Restore the saved \"default\" session automatically.
+- nil: Do not prompt or restore automatically on startup."
+  :type '(choice (const :tag "Ask to restore previous session" ask)
+                 (const :tag "Restore previous session automatically" auto)
+                 (const :tag "Disabled" nil))
+  :group 'egfx-browser)
+
+(defvar egfx-browser--startup-session-checked nil
+  "Non-nil after the one-shot startup session restore check has run.")
 
 (defcustom egfx-browser-auto-suspend-minutes nil
   "Idle minutes after which hidden browser tabs are suspended, or nil to disable."
@@ -243,9 +293,19 @@ Optional BG-PILL paints a rounded-rectangle pill background inside the SVG."
                     ('tab-sep
                      (format "<line x1='2' y1='4' x2='2' y2='16' stroke='%s' stroke-width='1.1' stroke-linecap='round'/>"
                              color))))
+                 (vb (pcase name
+                       ((or 'back 'forward 'reload 'stop 'sidebar 'volume-on 'volume-muted 'menu)
+                        '(28 . 22))
+                       ((or 'tabs 'star-empty 'star-filled) '(24 . 22))
+                       ('plus '(24 . 20))
+                       ((or 'lock 'warn 'close 'pin 'private 'tab-vol-on 'tab-vol-muted 'download)
+                        '(18 . 18))
+                       ('spinner '(16 . 16))
+                       ('tab-sep '(4 . 20))
+                       (_ (cons w h))))
                  (svg (when body
                         (format "<svg xmlns='http://www.w3.org/2000/svg' width='%d' height='%d' viewBox='0 0 %d %d'>%s%s</svg>"
-                                w h w h pill body)))
+                                w h (car vb) (cdr vb) pill body)))
                  (img (when svg
                         (create-image svg 'svg t :ascent 'center))))
             (when img
@@ -319,66 +379,146 @@ Optional PAD-PX adds trailing right-edge padding in pixels on GUI frames."
         (egfx-browser--color-hex raw (if dark-p dark-default light-default))
       (if dark-p dark-default light-default))))
 
+(defun egfx-browser--header-metrics ()
+  "Return derived pixel metrics plist for the top `header-line' toolbar.
+Honors `egfx-browser-header-height' as a single source of truth so buttons,
+pills, separators, icons, and the outer `header-line' box stay aligned."
+  (let* ((target (and (integerp egfx-browser-header-height)
+                      (max 24 (min 72 egfx-browser-header-height))))
+         (gui-p (display-graphic-p))
+         (ch (if gui-p (max 14 (frame-char-height)) 16))
+         (icon-h (cond
+                  ((not target) 22)
+                  ((>= target 46) 26)
+                  ((>= target 38) 24)
+                  (t 22)))
+         (icon-w (+ icon-h 6))
+         (star-w (+ icon-h 2))
+         (sep-h (max 16 (- icon-h 2)))
+         (close-sz (if (and target (>= target 42)) 16 15))
+         (base-h (max ch icon-h))
+         (box-v (if target
+                    (max 2 (/ (max 0 (- target base-h 4)) 2))
+                  4))
+         (outer-v (+ box-v 2)))
+    (list :box-v box-v
+          :outer-v outer-v
+          :icon-w icon-w
+          :icon-h icon-h
+          :star-w star-w
+          :sep-h sep-h
+          :close-sz close-sz)))
+
 (defun egfx-browser--chrome-palette ()
-  "Return theme-derived surface and foreground colors for browser chrome.
-Computes layered surfaces (`:strip-bg', `:toolbar-bg', `:pill-bg', `:hover-bg')
-from the live Emacs theme as standard `#rrggbb' hex strings so both Emacs faces
-and inline vector SVG icons render with crisp contrast in dark and light themes."
+  "Return surface and foreground colors for browser chrome.
+Honors `egfx-browser-chrome-theme' (`auto', `chrome', `light', or `dark') and
+returns standard `#rrggbb' hex strings so Emacs faces and vector SVG icons
+render with crisp contrast across all themes."
   (let* ((frame (selected-frame))
+         (mode (or egfx-browser-chrome-theme 'auto))
          (raw-bg (face-background 'default frame t))
          (raw-fg (face-foreground 'default frame t))
          (bg-lum (egfx-browser--color-luminance raw-bg))
-         (dark-p (if bg-lum
-                     (< bg-lum 0.5)
-                   (eq (frame-parameter frame 'background-mode) 'dark)))
-         (raw-acc (or (face-foreground 'link frame t)
-                      (face-foreground 'font-lock-keyword-face frame t)))
-         (raw-warn (face-foreground 'warning frame t))
-         (raw-ok (face-foreground 'success frame t))
-         (raw-err (face-foreground 'error frame t))
-         (raw-priv (face-foreground 'font-lock-constant-face frame t))
-         (key (list dark-p raw-bg raw-fg raw-acc raw-warn raw-ok raw-err raw-priv)))
+         (frame-dark-p (if bg-lum
+                           (< bg-lum 0.5)
+                         (eq (frame-parameter frame 'background-mode) 'dark)))
+         (dark-p (pcase mode
+                   ('dark t)
+                   ('light nil)
+                   (_ frame-dark-p)))
+         (fixed-chrome-p (memq mode '(chrome light dark)))
+         (raw-acc (unless fixed-chrome-p
+                    (or (face-foreground 'link frame t)
+                        (face-foreground 'font-lock-keyword-face frame t))))
+         (raw-warn (unless fixed-chrome-p (face-foreground 'warning frame t)))
+         (raw-ok   (unless fixed-chrome-p (face-foreground 'success frame t)))
+         (raw-err  (unless fixed-chrome-p (face-foreground 'error frame t)))
+         (raw-priv (unless fixed-chrome-p (face-foreground 'font-lock-constant-face frame t)))
+         (key (if fixed-chrome-p
+                  (list 'chrome dark-p)
+                (list 'auto dark-p raw-bg raw-fg raw-acc raw-warn raw-ok raw-err raw-priv))))
     (if (and egfx-browser--chrome-palette-cache
              (equal (car egfx-browser--chrome-palette-cache) key))
         (cdr egfx-browser--chrome-palette-cache)
-      (let* ((bg   (egfx-browser--color-hex raw-bg (if dark-p "#1e242a" "#ffffff")))
-             (fg   (egfx-browser--color-hex raw-fg (if dark-p "#e5e7eb" "#1f2937")))
-             (acc  (egfx-browser--pick-semantic-color raw-acc  dark-p "#60a5fa" "#2563eb"))
-             (warn (egfx-browser--pick-semantic-color raw-warn dark-p "#fbbf24" "#d97706"))
-             (ok   (egfx-browser--pick-semantic-color raw-ok   dark-p "#4ade80" "#15803d"))
-             (err  (egfx-browser--pick-semantic-color raw-err  dark-p "#f87171" "#dc2626"))
-             (priv (egfx-browser--pick-semantic-color raw-priv dark-p "#c084fc" "#7c3aed"))
-             (toolbar-bg (if dark-p
-                             (egfx-browser--color-blend bg "#000000" 0.34)
-                           (egfx-browser--color-blend bg "#bfcfe6" 0.42)))
-             (strip-bg   toolbar-bg)
-             (pill-bg    (if dark-p
-                             (egfx-browser--color-blend bg fg 0.20)
-                           (egfx-browser--color-blend bg "#ffffff" 0.98)))
-             (hover-bg   (if dark-p
-                             (egfx-browser--color-blend toolbar-bg fg 0.14)
-                           (egfx-browser--color-blend toolbar-bg "#000000" 0.09)))
-             (tab-hover  (if dark-p
-                             (egfx-browser--color-blend strip-bg fg 0.10)
-                           (egfx-browser--color-blend strip-bg "#000000" 0.08)))
-             (fg-muted   (egfx-browser--color-blend fg toolbar-bg 0.32))
-             (fg-dim     (egfx-browser--color-blend fg toolbar-bg 0.56))
-             (sep        (egfx-browser--color-blend fg strip-bg 0.72))
-             (pal (list :dark dark-p
-                        :strip-bg strip-bg
-                        :toolbar-bg toolbar-bg
-                        :pill-bg pill-bg
-                        :hover-bg hover-bg
-                        :tab-hover tab-hover
-                        :fg fg
-                        :fg-muted fg-muted
-                        :fg-dim fg-dim
-                        :sep sep
-                        :accent acc
-                        :warn warn
-                        :ok ok
-                        :err err
-                        :priv priv)))
+      (let ((pal
+             (if fixed-chrome-p
+                 (if dark-p
+                     (list :dark t
+                           :strip-bg "#202124"
+                           :toolbar-bg "#202124"
+                           :pill-bg "#35363a"
+                           :hover-bg "#3c4043"
+                           :tab-hover "#2d2f33"
+                           :fg "#f1f3f4"
+                           :fg-muted "#c4c7cc"
+                           :fg-dim "#9aa0a6"
+                           :sep "#5f6368"
+                           :accent "#8ab4f8"
+                           :warn "#fdd663"
+                           :ok "#81c995"
+                           :err "#f28b82"
+                           :priv "#c58af9")
+                   (list :dark nil
+                         :strip-bg "#dee3ec"
+                         :toolbar-bg "#dee3ec"
+                         :pill-bg "#ffffff"
+                         :hover-bg "#cfd6e2"
+                         :tab-hover "#d3dae6"
+                         :fg "#1f1f1f"
+                         :fg-muted "#3c4043"
+                         :fg-dim "#5f6368"
+                         :sep "#aeb6c2"
+                         :accent "#1a73e8"
+                         :warn "#b45309"
+                         :ok "#15803d"
+                         :err "#dc2626"
+                         :priv "#7c3aed"))
+               (let* ((bg   (egfx-browser--color-hex raw-bg (if dark-p "#1e242a" "#ffffff")))
+                      (fg0  (egfx-browser--color-hex raw-fg (if dark-p "#e5e7eb" "#1f2937")))
+                      (fgl  (egfx-browser--color-luminance fg0))
+                      ;; Guard against pale/low-contrast theme foregrounds on chrome bars.
+                      (fg   (cond
+                             ((and (not dark-p) fgl (> fgl 0.34))
+                              (egfx-browser--color-blend fg0 "#1f1f1f" 0.55))
+                             ((and dark-p fgl (< fgl 0.72))
+                              (egfx-browser--color-blend fg0 "#f1f3f4" 0.45))
+                             (t fg0)))
+                      (acc  (egfx-browser--pick-semantic-color raw-acc  dark-p "#60a5fa" "#2563eb"))
+                      (warn (egfx-browser--pick-semantic-color raw-warn dark-p "#fbbf24" "#d97706"))
+                      (ok   (egfx-browser--pick-semantic-color raw-ok   dark-p "#4ade80" "#15803d"))
+                      (err  (egfx-browser--pick-semantic-color raw-err  dark-p "#f87171" "#dc2626"))
+                      (priv (egfx-browser--pick-semantic-color raw-priv dark-p "#c084fc" "#7c3aed"))
+                      (toolbar-bg (if dark-p
+                                      (egfx-browser--color-blend bg "#000000" 0.34)
+                                    (egfx-browser--color-blend bg "#bfcfe6" 0.42)))
+                      (strip-bg   toolbar-bg)
+                      (pill-bg    (if dark-p
+                                      (egfx-browser--color-blend bg fg 0.20)
+                                    (egfx-browser--color-blend bg "#ffffff" 0.98)))
+                      (hover-bg   (if dark-p
+                                      (egfx-browser--color-blend toolbar-bg fg 0.14)
+                                    (egfx-browser--color-blend toolbar-bg "#000000" 0.09)))
+                      (tab-hover  (if dark-p
+                                      (egfx-browser--color-blend strip-bg fg 0.10)
+                                    (egfx-browser--color-blend strip-bg "#000000" 0.08)))
+                      (fg-muted   (egfx-browser--color-blend fg toolbar-bg 0.22))
+                      (fg-dim     (egfx-browser--color-blend fg toolbar-bg 0.46))
+                      (sep        (egfx-browser--color-blend fg strip-bg 0.70)))
+                 (list :dark dark-p
+                       :strip-bg strip-bg
+                       :toolbar-bg toolbar-bg
+                       :pill-bg pill-bg
+                       :hover-bg hover-bg
+                       :tab-hover tab-hover
+                       :fg fg
+                       :fg-muted fg-muted
+                       :fg-dim fg-dim
+                       :sep sep
+                       :accent acc
+                       :warn warn
+                       :ok ok
+                       :err err
+                       :priv priv)))))
         (setq egfx-browser--chrome-palette-cache (cons key pal))
         pal))))
 
@@ -389,12 +529,14 @@ and inline vector SVG icons render with crisp contrast in dark and light themes.
       (with-current-buffer buf
         (when (derived-mode-p 'egfx-browser-mode)
           (let* ((pal (egfx-browser--chrome-palette))
+                 (m   (egfx-browser--header-metrics))
                  (tbg (plist-get pal :toolbar-bg))
-                 (fg  (plist-get pal :fg)))
+                 (fg  (plist-get pal :fg))
+                 (ov  (plist-get m :outer-v)))
             (setq-local face-remapping-alist
                         `((header-line
                            (:background ,tbg :foreground ,fg
-                                        :box (:line-width (0 . 6) :color ,tbg)
+                                        :box (:line-width (0 . ,ov) :color ,tbg)
                                         :underline nil :overline nil))))))))))
 
 (defun egfx-browser--tab-register (buffer)
@@ -425,6 +567,209 @@ Pinned tabs appear first (in creation order), followed by unpinned tabs."
             (push b pinned)
           (push b regular)))
       (nconc (nreverse pinned) (nreverse regular)))))
+
+(defun egfx-browser--tab-reorder (source-buf target-buf &optional after-p)
+  "Move SOURCE-BUF relative to TARGET-BUF inside `egfx-browser--tab-order'.
+Keeps pinned tabs partitioned before unpinned tabs; dragging across the
+partition clamps SOURCE-BUF to the boundary of its own partition.  When
+AFTER-P is non-nil, inserts SOURCE-BUF immediately after TARGET-BUF (else
+before).  Returns non-nil when the visual tab order changed."
+  (let* ((tabs (egfx-browser--ordered-tabs)))
+    (when (and (bufferp source-buf) (buffer-live-p source-buf)
+               (bufferp target-buf) (buffer-live-p target-buf)
+               (not (eq source-buf target-buf))
+               (memq source-buf tabs)
+               (memq target-buf tabs))
+      (let* ((src-pin (and (buffer-local-value 'egfx-browser--pinned source-buf) t))
+             (tgt-pin (and (buffer-local-value 'egfx-browser--pinned target-buf) t))
+             (group (cl-remove-if-not
+                     (lambda (b)
+                       (eq (and (buffer-local-value 'egfx-browser--pinned b) t) src-pin))
+                     tabs))
+             (other (cl-remove-if
+                     (lambda (b)
+                       (eq (and (buffer-local-value 'egfx-browser--pinned b) t) src-pin))
+                     tabs)))
+        (when (> (length group) 1)
+          (let* ((without (delq source-buf (copy-sequence group)))
+                 (new-group
+                  (cond
+                   ((not (eq src-pin tgt-pin))
+                    ;; Dragging an unpinned tab onto a pinned tab clamps to front of
+                    ;; unpinned group; dragging a pinned tab onto an unpinned tab
+                    ;; clamps to end of pinned group.
+                    (if src-pin
+                        (append without (list source-buf))
+                      (cons source-buf without)))
+                   (t
+                    (let* ((pos (or (cl-position target-buf without) 0))
+                           (ins (if after-p (1+ pos) pos)))
+                      (append (cl-subseq without 0 ins)
+                              (list source-buf)
+                              (cl-subseq without ins)))))))
+            (unless (equal new-group group)
+              (setq egfx-browser--tab-order
+                    (if src-pin
+                        (append new-group other)
+                      (append other new-group)))
+              (egfx-browser--refresh-all-chrome)
+              t)))))))
+
+(defun egfx-browser--tab-move-by (delta)
+  "Move the active browser tab by DELTA (-1 left/up, +1 right/down)."
+  (let* ((buf (egfx-browser--active-browser-buffer))
+         (tabs (egfx-browser--ordered-tabs)))
+    (when (and buf (memq buf tabs))
+      (let* ((src-pin (and (buffer-local-value 'egfx-browser--pinned buf) t))
+             (group (cl-remove-if-not
+                     (lambda (b)
+                       (eq (and (buffer-local-value 'egfx-browser--pinned b) t) src-pin))
+                     tabs))
+             (idx (cl-position buf group))
+             (n (length group)))
+        (when (and idx (> n 1))
+          (let ((new-idx (+ idx delta)))
+            (when (and (>= new-idx 0) (< new-idx n))
+              (egfx-browser--tab-reorder buf (nth new-idx group) (> delta 0)))))))))
+
+(defun egfx-browser-tab-move-left ()
+  "Move the current `egfx-browser' tab one slot to the left."
+  (interactive)
+  (egfx-browser--tab-move-by -1))
+
+(defun egfx-browser-tab-move-right ()
+  "Move the current `egfx-browser' tab one slot to the right."
+  (interactive)
+  (egfx-browser--tab-move-by 1))
+
+(defun egfx-browser--header-tab-spans (win)
+  "Return list of `(BUF X1 X2)' pixel spans for visible header-line tabs in WIN."
+  (when (and (window-live-p win) (display-graphic-p))
+    (let* ((buf (window-buffer win))
+           (hl (with-current-buffer buf
+                 (when header-line-format
+                   (with-selected-window win
+                     (format-mode-line header-line-format)))))
+           (edges (window-pixel-edges win))
+           (x-base (nth 0 edges))
+           (spans nil))
+      (when (stringp hl)
+        (let ((len (length hl))
+              (pos 0)
+              (cur-x x-base))
+          (while (< pos len)
+            (let* ((tb (get-text-property pos 'egfx-browser-tab-buffer hl))
+                   (next (or (next-single-property-change pos 'egfx-browser-tab-buffer hl) len))
+                   (seg (substring hl pos next))
+                   (seg-w (egfx-browser--str-pixel-width seg t)))
+              (when (and (bufferp tb) (buffer-live-p tb) (> seg-w 0))
+                (let ((prev (car spans)))
+                  (if (and prev (eq (car prev) tb))
+                      (setcdr (cdr prev) (+ cur-x seg-w))
+                    (push (list tb cur-x (+ cur-x seg-w)) spans))))
+              (setq cur-x (+ cur-x seg-w)
+                    pos next)))))
+      (nreverse spans))))
+
+(defun egfx-browser--header-tab-mouse-down (buf event click-fn)
+  "Handle `down-mouse-1' on header-line tab BUF: live drag-reorder or click.
+When pointer movement stays below 6 px, invokes CLICK-FN with EVENT."
+  (let* ((start-pos (event-start event))
+         (win (and (consp start-pos) (posn-window start-pos))))
+    (when (window-live-p win)
+      (select-window win))
+    (let* ((mp0 (mouse-pixel-position))
+           (start-x (or (and (consp (cdr mp0)) (car (cdr mp0)))
+                        (and (consp start-pos) (car-safe (posn-x-y start-pos)))
+                        0))
+           (spans (egfx-browser--header-tab-spans win))
+           (dragging nil)
+           (done nil))
+      (track-mouse
+        (while (not done)
+          (let ((ev (read-event)))
+            (cond
+             ((mouse-movement-p ev)
+              (let* ((mp (mouse-pixel-position))
+                     (cur-x (and (consp (cdr mp)) (car (cdr mp)))))
+                (when (numberp cur-x)
+                  (when (and (not dragging) (>= (abs (- cur-x start-x)) 6))
+                    (setq dragging t))
+                  (when (and dragging spans)
+                    (let* ((tabs (egfx-browser--ordered-tabs))
+                           (src-idx (cl-position buf tabs))
+                           (hit nil)
+                           (after-p nil))
+                      (cond
+                       ((< cur-x (nth 1 (car spans)))
+                        (setq hit (car (car spans))
+                              after-p nil))
+                       ((> cur-x (nth 2 (car (last spans))))
+                        (setq hit (car (car (last spans)))
+                              after-p t))
+                       (t
+                        (dolist (sp spans)
+                          (when (and (>= cur-x (nth 1 sp)) (<= cur-x (nth 2 sp)))
+                            (setq hit (car sp))
+                            (let ((tgt-idx (cl-position hit tabs))
+                                  (mid (/ (+ (nth 1 sp) (nth 2 sp)) 2)))
+                              (setq after-p
+                                    (cond
+                                     ((and src-idx tgt-idx (< src-idx tgt-idx))
+                                      (>= cur-x mid))
+                                     ((and src-idx tgt-idx (> src-idx tgt-idx))
+                                      (> cur-x (nth 2 sp)))
+                                     (t (> cur-x mid)))))))))
+                      (when (and hit (not (eq hit buf))
+                                 (egfx-browser--tab-reorder buf hit after-p))
+                        (force-mode-line-update t)
+                        (unless noninteractive (redisplay t))
+                        (setq spans (egfx-browser--header-tab-spans win))))))))
+             (t
+              (setq done t))))))
+      (if dragging
+          (when (buffer-live-p buf)
+            (unless (and (window-live-p win) (eq (window-buffer win) buf))
+              (egfx-browser--switch-browser-window-to buf))
+            (egfx-browser--refresh-all-chrome))
+        (when (functionp click-fn)
+          (funcall click-fn event))))))
+
+(defun egfx-browser--sidebar-tab-mouse-down (buf event)
+  "Handle `down-mouse-1' on `*Browser Tabs*' row for BUF: drag-reorder or switch."
+  (let* ((start-pos (event-start event))
+         (win (and (consp start-pos) (posn-window start-pos)))
+         (mp0 (mouse-pixel-position))
+         (start-y (or (and (consp (cdr mp0)) (cdr (cdr mp0))) 0))
+         (dragging nil)
+         (done nil))
+    (track-mouse
+      (while (not done)
+        (let ((ev (read-event)))
+          (cond
+           ((mouse-movement-p ev)
+            (let* ((mp (mouse-pixel-position))
+                   (cur-y (and (consp (cdr mp)) (cdr (cdr mp))))
+                   (pos (event-start ev))
+                   (ew (and (consp pos) (posn-window pos)))
+                   (pt (and (consp pos) (posn-point pos))))
+              (when (and (numberp cur-y) (not dragging) (>= (abs (- cur-y start-y)) 6))
+                (setq dragging t))
+              (when (and dragging (eq ew win) (integerp pt) (window-live-p win))
+                (let* ((tbuf (with-current-buffer (window-buffer win)
+                               (save-excursion
+                                 (goto-char (min (max pt (point-min)) (point-max)))
+                                 (egfx-browser--tabs-buffer-at-point))))
+                       (tabs (egfx-browser--ordered-tabs))
+                       (si (cl-position buf tabs))
+                       (ti (and tbuf (cl-position tbuf tabs))))
+                  (when (and tbuf (not (eq tbuf buf)) si ti)
+                    (when (egfx-browser--tab-reorder buf tbuf (< si ti))
+                      (unless noninteractive (redisplay t))))))))
+           (t
+            (setq done t))))))
+    (when (buffer-live-p buf)
+      (egfx-browser--switch-browser-window-to buf))))
 
 (defun egfx-browser--sidebar-window ()
   "Return the live window displaying `*Browser Tabs*' on the selected frame."
@@ -620,6 +965,9 @@ the favicon slot fixed-width so loading state never shifts tabs."
 When FIXED-PX is non-nil, pad or trim the pill to exactly FIXED-PX pixels on
 GUI frames (or FIXED-PX display columns on TTY) for equal-width tabs."
   (let* ((st (egfx-browser--tabs-buffer-snapshot buf))
+         (m (egfx-browser--header-metrics))
+         (bv (plist-get m :box-v))
+         (close-sz (plist-get m :close-sz))
          (pinned (plist-get st :pinned))
          (icon-only-pin (and pinned (eq egfx-browser-pinned-tab-style 'icon-only)))
          (susp (or (plist-get st :suspended) (plist-get st :pending-load)))
@@ -628,26 +976,33 @@ GUI frames (or FIXED-PX display columns on TTY) for equal-width tabs."
          (hover-bg (plist-get pal :tab-hover))
          (fg (if susp (plist-get pal :fg-dim) (plist-get pal :fg-muted)))
          (base-face `(:background ,bg :foreground ,fg
-                                  :box (:line-width (0 . 4) :color ,bg)))
+                                  :box (:line-width (0 . ,bv) :color ,bg)))
          (hover-face `(:background ,hover-bg :foreground ,(plist-get pal :fg)
-                                   :box (:line-width (0 . 4) :color ,hover-bg)))
+                                   :box (:line-width (0 . ,bv) :color ,hover-bg)))
          (gui-p (display-graphic-p))
          (char-w (if gui-p (max 1 (frame-char-width)) 1))
-         (pad (egfx-browser--px-space 6 bg 4))
-         (icon-pair (egfx-browser--tab-status-icon st pal bg 4 t))
+         (pad (egfx-browser--px-space 6 bg bv))
+         (icon-pair (egfx-browser--tab-status-icon st pal bg bv t))
          (icon-cols (car icon-pair))
          (icon-str (egfx-browser--hl-escape (cdr icon-pair)))
-         (tooltip (format "%s\n%s\nClick to switch%s"
+         (tooltip (format "%s\n%s\nClick to switch · Drag to reorder%s"
                           raw-title (or (plist-get st :url) "")
                           (if pinned " (pinned)" " · Middle-click to close")))
+         (switch-fn (lambda (event)
+                      (let ((win (and (consp (event-start event))
+                                      (posn-window (event-start event)))))
+                        (when (window-live-p win) (select-window win)))
+                      (egfx-browser--switch-browser-window-to buf)))
          (tab-map (let ((m (make-sparse-keymap)))
-                    (define-key m [header-line down-mouse-1] #'ignore)
+                    (define-key m [header-line down-mouse-1]
+                                (lambda (event)
+                                  (interactive "e")
+                                  (egfx-browser--header-tab-mouse-down buf event switch-fn)))
+                    (define-key m [header-line drag-mouse-1] #'ignore)
                     (define-key m [header-line mouse-1]
                                 (lambda (event)
                                   (interactive "e")
-                                  (let ((win (posn-window (event-start event))))
-                                    (when (window-live-p win) (select-window win)))
-                                  (egfx-browser--switch-browser-window-to buf)))
+                                  (funcall switch-fn event)))
                     (unless pinned
                       (define-key m [header-line down-mouse-2] #'ignore)
                       (define-key m [header-line mouse-2]
@@ -671,15 +1026,15 @@ GUI frames (or FIXED-PX display columns on TTY) for equal-width tabs."
                           m)))
               (concat
                (propertize
-                (egfx-browser--icon-str "×" 'close (plist-get pal :fg-dim) 15 15)
+                (egfx-browser--icon-str "×" 'close (plist-get pal :fg-dim) close-sz close-sz)
                 'face `(:background ,bg :foreground ,(plist-get pal :fg-dim)
-                                    :box (:line-width (0 . 4) :color ,bg))
+                                    :box (:line-width (0 . ,bv) :color ,bg))
                 'mouse-face `(:background ,hover-bg :foreground ,(plist-get pal :err)
                                           :weight bold
-                                          :box (:line-width (0 . 4) :color ,hover-bg))
+                                          :box (:line-width (0 . ,bv) :color ,hover-bg))
                 'help-echo "Close tab"
                 'local-map cmap)
-               (egfx-browser--px-space 5 bg 4)))))
+               (egfx-browser--px-space 5 bg bv)))))
          (body
           (if (and fixed-px (not icon-only-pin))
               (if gui-p
@@ -702,7 +1057,7 @@ GUI frames (or FIXED-PX display columns on TTY) for equal-width tabs."
                               title-px (egfx-browser--str-pixel-width title-part t))))
                     (let* ((rem-px (max min-gap (- fixed-px prefix-px title-px close-px)))
                            (s (concat prefix title-part
-                                      (egfx-browser--px-space rem-px bg 4))))
+                                      (egfx-browser--px-space rem-px bg bv))))
                       (add-text-properties 0 (length s)
                                            (list 'mouse-face hover-face
                                                  'help-echo tooltip
@@ -741,14 +1096,16 @@ GUI frames (or FIXED-PX display columns on TTY) for equal-width tabs."
                                   pad)
                         (concat pad icon-str
                                 (propertize short-title 'face base-face)
-                                (egfx-browser--px-space 4 bg 4)))))
+                                (egfx-browser--px-space 4 bg bv)))))
               (add-text-properties 0 (length s)
                                    (list 'mouse-face hover-face
                                          'help-echo tooltip
                                          'local-map tab-map)
                                    s)
-              s))))
-    (concat body close-part)))
+              s)))
+         (full (concat body close-part)))
+    (add-text-properties 0 (length full) (list 'egfx-browser-tab-buffer buf) full)
+    full))
 
 (defun egfx-browser--header-compact-strip (active-pill-fn win-cols left-cols right-cols pal &optional avail-px)
   "Render single-bar inline tabs inside `header-line' (`compact' or `fixed').
@@ -758,6 +1115,9 @@ determine responsive tab compression and fixed-width tab sizing."
   (let* ((tabs (egfx-browser--ordered-tabs))
          (cur (current-buffer))
          (n (max 1 (length tabs)))
+         (m (egfx-browser--header-metrics))
+         (bv (plist-get m :box-v))
+         (sep-h (plist-get m :sep-h))
          (tbg (plist-get pal :toolbar-bg))
          (hbg (plist-get pal :hover-bg))
          (fg  (plist-get pal :fg))
@@ -770,21 +1130,21 @@ determine responsive tab compression and fixed-width tab sizing."
                   nil))
          (compact-cap (or max-w 24))
          (sep-px (if fixed-p 4 3))
-         (tight-sp (egfx-browser--px-space sep-px tbg 4))
+         (tight-sp (egfx-browser--px-space sep-px tbg bv))
          (tab-sep (if (and gui-p (egfx-browser--svg-available-p))
                       (propertize
-                       (egfx-browser--icon-str "|" 'tab-sep (plist-get pal :sep) 4 20)
-                       'face `(:background ,tbg :box (:line-width (0 . 4) :color ,tbg)))
+                       (egfx-browser--icon-str "|" 'tab-sep (plist-get pal :sep) 4 sep-h)
+                       'face `(:background ,tbg :box (:line-width (0 . ,bv) :color ,tbg)))
                     tight-sp))
          (new-btn (egfx-browser--hl-button
                    " + "
                    `(:background ,tbg :foreground ,fgm :weight bold
-                                 :box (:line-width (0 . 4) :color ,tbg))
+                                 :box (:line-width (0 . ,bv) :color ,tbg))
                    "New browser tab (t / s-t)"
                    #'egfx-browser-open
                    `(:background ,hbg :foreground ,fg :weight bold
-                                 :box (:line-width (0 . 4) :color ,hbg))
-                   nil nil (list 'plus fgm 24 20)))
+                                 :box (:line-width (0 . ,bv) :color ,hbg))
+                   nil nil (list 'plus fgm 24 sep-h)))
          (char-w (if gui-p (max 1 (frame-char-width)) 1))
          (new-btn-px (egfx-browser--str-pixel-width new-btn t))
          (new-btn-cols (ceiling new-btn-px (float char-w)))
@@ -842,11 +1202,11 @@ determine responsive tab compression and fixed-width tab sizing."
                              (egfx-browser--hl-button
                               overflow-label
                               `(:background ,(plist-get pal :strip-bg) :foreground ,fgm :weight semibold
-                                            :box (:line-width (0 . 4) :color ,(plist-get pal :strip-bg)))
+                                            :box (:line-width (0 . ,bv) :color ,(plist-get pal :strip-bg)))
                               (format "%d more tab(s) — click to open tab popover" hidden-count)
                               #'egfx-browser-tabs-popover
                               `(:background ,hbg :foreground ,fg :weight semibold
-                                            :box (:line-width (0 . 4) :color ,hbg)))))
+                                            :box (:line-width (0 . ,bv) :color ,hbg)))))
              (overflow-cols (if overflow-label
                                 (+ (string-width overflow-label) 1)
                               0))
@@ -955,7 +1315,11 @@ determine responsive tab compression and fixed-width tab sizing."
                           raw-title url
                           (if pinned " (pinned)" " · Middle-click to close")))
          (row-map (let ((m (make-sparse-keymap)))
-                    (define-key m [down-mouse-1] #'ignore)
+                    (define-key m [down-mouse-1]
+                                (lambda (event)
+                                  (interactive "e")
+                                  (egfx-browser--sidebar-tab-mouse-down buf event)))
+                    (define-key m [drag-mouse-1] #'ignore)
                     (define-key m [mouse-1]
                                 (lambda (_event)
                                   (interactive "e")
@@ -1665,7 +2029,7 @@ Return the number of saved tabs."
                     (string-trim name)
                   "default"))
          (cur (egfx-browser--active-browser-buffer))
-         (bufs (egfx-browser--all-buffers))
+         (bufs (egfx-browser--ordered-tabs))
          (entries nil))
     (dolist (b bufs)
       (let ((e (egfx-browser--buffer-session-entry b (eq b cur))))
@@ -1737,6 +2101,37 @@ lazily when first displayed.  Returns the list of restored buffers."
   (when (called-interactively-p 'any)
     (message "Deleted session \"%s\"" name))
   t)
+
+(defun egfx-browser--maybe-restore-startup-session (&optional interactive-p)
+  "Offer or perform one-shot startup restoration of the saved \"default\" session.
+Runs at most once per Emacs session when no browser tabs are open yet,
+`noninteractive' is nil, and `egfx-browser-restore-session-on-startup' is
+`auto' or `ask' (with INTERACTIVE-P non-nil).  Returns the list of restored
+buffers, or nil when nothing was restored."
+  (when (and (not egfx-browser--startup-session-checked)
+             (not noninteractive)
+             egfx-browser-restore-session-on-startup
+             (fboundp 'egfx-browser--all-buffers)
+             (null (egfx-browser--all-buffers)))
+    (egfx-browser--prefs-ensure-hydrated)
+    (let ((entries (ignore-errors (egfx-browser--store-session-load "default"))))
+      (setq egfx-browser--startup-session-checked t)
+      (when (consp entries)
+        (let* ((n (length entries))
+               (do-restore
+                (pcase egfx-browser-restore-session-on-startup
+                  ('auto t)
+                  ('ask (and interactive-p
+                             (y-or-n-p
+                              (format "Restore previous browser session (%d tab%s)? "
+                                      n (if (= n 1) "" "s")))))
+                  (_ nil))))
+          (when do-restore
+            (let ((restored (egfx-browser-session-restore "default")))
+              (when (and interactive-p restored)
+                (message "Restored %d tab(s) from previous session (lazy background)"
+                         (length restored)))
+              restored)))))))
 
 (defun egfx-browser--tabs-on-kill-emacs ()
   "Auto-save the default browser session when Emacs exits."

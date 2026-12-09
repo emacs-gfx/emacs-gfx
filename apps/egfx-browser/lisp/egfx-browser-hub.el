@@ -1084,6 +1084,8 @@ enabled, enters live minibuffer fuzzy search immediately."
             (set-window-dedicated-p pwin t))
           (egfx-browser--popover-render t)
           (make-frame-visible egfx-browser--popover-frame)
+          (unless (eq system-type 'darwin)
+            (ignore-errors (raise-frame egfx-browser--popover-frame)))
           (select-frame parent)
           (when (window-live-p sw)
             (select-window sw))

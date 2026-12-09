@@ -174,6 +174,16 @@ typedef enum {
 - (void)onReturnToTab:(id)sender;
 @end
 
+/* Linked NSWindow popup preserving `window.opener' and shared session cookies
+   for interactive OAuth / SSO / payment popups (e.g., Sign in with Google). */
+@interface EgfxWKPopupController : NSObject <NSWindowDelegate, WKUIDelegate, WKNavigationDelegate>
+@property (nonatomic, assign) egfx_wv_t *owner;
+@property (nonatomic, strong) NSWindow *window;
+@property (nonatomic, strong) WKWebView *popupWebView;
+@property (nonatomic, assign) BOOL closing;
+- (void)closeNow;
+@end
+
 /* -------------------------------------------------------------------------
    Core instance struct
    ------------------------------------------------------------------------- */
@@ -185,6 +195,7 @@ struct egfx_wv {
 	__strong EgfxWKDelegate *delegate;
 	__strong WKUserScript   *bootstrap_script;
 	__strong EgfxWKDocPipController *doc_pip;
+	__strong NSMutableArray<EgfxWKPopupController *> *popups;
 	__strong EgfxInspectorSplitterView *inspector_splitter;
 	__weak NSView           *parent_view;
 	__strong NSMutableDictionary<NSNumber *, EgfxWKDownloadItem *>       *downloads;
@@ -302,6 +313,128 @@ static NSMutableDictionary<NSString *, id> *g_macos_rule_cache = nil;
 {
 	(void) webView;
 	[self closeNow];
+}
+
+@end
+
+static WKWebView *
+egfx_macos_open_linked_popup (egfx_wv_t *wv,
+                              WKWebView *openerView,
+                              WKWebViewConfiguration *configuration,
+                              WKWindowFeatures *windowFeatures)
+{
+	if (!wv || wv->destroyed || !configuration)
+		return nil;
+	NSScreen *scr = (openerView && openerView.window && openerView.window.screen)
+		? openerView.window.screen : [NSScreen mainScreen];
+	NSRect vis = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1280, 800);
+	CGFloat pw = (windowFeatures && windowFeatures.width && [windowFeatures.width doubleValue] >= 200.0)
+		? (CGFloat) [windowFeatures.width doubleValue] : 520.0;
+	CGFloat ph = (windowFeatures && windowFeatures.height && [windowFeatures.height doubleValue] >= 200.0)
+		? (CGFloat) [windowFeatures.height doubleValue] : 660.0;
+	if (pw < 360.0) pw = 360.0;
+	if (ph < 400.0) ph = 400.0;
+	if (pw > vis.size.width - 48.0) pw = MAX(360.0, vis.size.width - 48.0);
+	if (ph > vis.size.height - 48.0) ph = MAX(400.0, vis.size.height - 48.0);
+	CGFloat px = NSMinX(vis) + floor((vis.size.width - pw) * 0.5);
+	CGFloat py = NSMinY(vis) + floor((vis.size.height - ph) * 0.5);
+
+	NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+		| NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable;
+	NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(px, py, pw, ph)
+	                                            styleMask:mask
+	                                              backing:NSBackingStoreBuffered
+	                                                defer:NO];
+	win.releasedWhenClosed = NO;
+	win.acceptsMouseMovedEvents = YES;
+	win.minSize = NSMakeSize(320.0, 320.0);
+	win.title = (openerView && openerView.URL.host && openerView.URL.host.length > 0)
+		? openerView.URL.host : @"Sign in";
+
+	EgfxWKPopupController *ctrl = [[EgfxWKPopupController alloc] init];
+	ctrl.owner = wv;
+	ctrl.window = win;
+
+	WKWebView *popWV = [[WKWebView alloc] initWithFrame:win.contentView.bounds
+	                                      configuration:configuration];
+	popWV.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+	if (openerView && openerView.customUserAgent && openerView.customUserAgent.length > 0)
+		popWV.customUserAgent = openerView.customUserAgent;
+	popWV.UIDelegate = ctrl;
+	popWV.navigationDelegate = ctrl;
+	[win.contentView addSubview:popWV];
+	ctrl.popupWebView = popWV;
+	win.delegate = ctrl;
+	if (!wv->popups)
+		wv->popups = [[NSMutableArray alloc] init];
+	[wv->popups addObject:ctrl];
+	[win makeKeyAndOrderFront:nil];
+	return popWV;
+}
+
+@implementation EgfxWKPopupController
+
+- (void)closeNow
+{
+	if (self.closing)
+		return;
+	self.closing = YES;
+	egfx_wv_t *wv = self.owner;
+	self.owner = NULL;
+	if (wv && wv->popups)
+		[wv->popups removeObjectIdenticalTo:self];
+	WKWebView *pv = self.popupWebView;
+	self.popupWebView = nil;
+	if (pv) {
+		pv.UIDelegate = nil;
+		pv.navigationDelegate = nil;
+		[pv stopLoading];
+		[pv removeFromSuperview];
+	}
+	NSWindow *w = self.window;
+	self.window = nil;
+	if (w) {
+		w.delegate = nil;
+		[w orderOut:nil];
+		[w close];
+	}
+}
+
+- (void)windowWillClose:(NSNotification *)notification
+{
+	(void) notification;
+	[self closeNow];
+}
+
+- (void)webViewDidClose:(WKWebView *)webView
+{
+	(void) webView;
+	[self closeNow];
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation
+{
+	(void) navigation;
+	if (self.window) {
+		NSString *t = webView.title;
+		if (t && t.length > 0)
+			self.window.title = t;
+		else if (webView.URL.host && webView.URL.host.length > 0)
+			self.window.title = webView.URL.host;
+	}
+}
+
+- (WKWebView *)webView:(WKWebView *)webView
+createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+   forNavigationAction:(WKNavigationAction *)navigationAction
+        windowFeatures:(WKWindowFeatures *)windowFeatures
+{
+	egfx_wv_t *wv = self.owner;
+	if (wv && !wv->destroyed)
+		return egfx_macos_open_linked_popup(wv, webView, configuration, windowFeatures);
+	if (navigationAction.request.URL)
+		[webView loadRequest:navigationAction.request];
+	return nil;
 }
 
 @end
@@ -2104,10 +2237,20 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 		[panel orderFrontRegardless];
 		return pipWV;
 	}
-	if (wv && !wv->destroyed && wv->cbs.on_new_window) {
+	if (wv && !wv->destroyed) {
 		NSString *u = navigationAction.request.URL.absoluteString;
-		if (u && u.length > 0)
-			wv->cbs.on_new_window(wv->cb_ctx, [u UTF8String]);
+		const char *u_c = (u && u.length > 0) ? [u UTF8String] : "";
+		bool has_size = (windowFeatures
+		                 && (windowFeatures.width != nil || windowFeatures.height != nil));
+		bool has_pos = (windowFeatures
+		                && (windowFeatures.x != nil || windowFeatures.y != nil));
+		bool show_toolbar = (!windowFeatures || !windowFeatures.toolbarsVisibility
+		                     || [windowFeatures.toolbarsVisibility boolValue]);
+		bool is_link_click = (navigationAction.navigationType == WKNavigationTypeLinkActivated);
+		if (egfx_wv_should_open_popup(u_c, has_size, has_pos, show_toolbar, is_link_click))
+			return egfx_macos_open_linked_popup(wv, webView, configuration, windowFeatures);
+		if (wv->cbs.on_new_window && u && u.length > 0)
+			wv->cbs.on_new_window(wv->cb_ctx, u_c);
 	}
 	return nil;
 }
@@ -2435,8 +2578,9 @@ egfx_macos_finish_cache_flush (EgfxWKWebView *view)
 	live->deferred_reload_origin = false;
 	if (u) {
 		if (u.isFileURL) {
-			NSURL *dir = [u URLByDeletingLastPathComponent];
-			[view loadFileURL:u allowingReadAccessToURL:dir ?: u];
+			NSURL *base = (u.path && u.path.length > 0) ? [NSURL fileURLWithPath:u.path] : u;
+			NSURL *dir = [base URLByDeletingLastPathComponent];
+			[view loadFileURL:u allowingReadAccessToURL:dir ?: base];
 		} else {
 			NSURLRequest *req = [NSURLRequest requestWithURL:u
 			                                     cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
@@ -2695,6 +2839,13 @@ egfx_wv_destroy (egfx_wv_t *wv)
 			[wv->doc_pip closeNow];
 			wv->doc_pip = nil;
 		}
+		if (wv->popups) {
+			NSArray<EgfxWKPopupController *> *plist = [wv->popups copy];
+			[wv->popups removeAllObjects];
+			for (EgfxWKPopupController *pc in plist)
+				[pc closeNow];
+			wv->popups = nil;
+		}
 		egfx_macos_close_inspector(wv);
 		EgfxWKWebView *view = wv->webview;
 		if (view) {
@@ -2769,8 +2920,10 @@ egfx_wv_load_url (egfx_wv_t *wv, const char *url)
 			return true;
 		}
 		if (nsurl.isFileURL) {
-			NSURL *dir = [nsurl URLByDeletingLastPathComponent];
-			[wv->webview loadFileURL:nsurl allowingReadAccessToURL:dir ?: nsurl];
+			NSURL *base = (nsurl.path && nsurl.path.length > 0)
+				? [NSURL fileURLWithPath:nsurl.path] : nsurl;
+			NSURL *dir = [base URLByDeletingLastPathComponent];
+			[wv->webview loadFileURL:nsurl allowingReadAccessToURL:dir ?: base];
 		} else {
 			NSURLRequest *req = [NSURLRequest requestWithURL:nsurl];
 			[wv->webview loadRequest:req];
@@ -3686,19 +3839,21 @@ egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path)
 
 static void
 egfx_macos_take_snapshot_rect (egfx_wv_t *wv, int64_t req_id, NSString *nsPath,
-                               BOOL hasRect, CGRect rect)
+                               BOOL hasRect, CGRect rect,
+                               BOOL restoreScroll, double savedScrollX, double savedScrollY)
 {
 	if (!wv || wv->destroyed || !wv->webview)
 		return;
 	EgfxWKDelegate *del = wv->delegate;
 	NSRect origFrame = wv->webview.frame;
 	BOOL resized = NO;
-	if (hasRect && rect.size.height > origFrame.size.height + 1.0) {
+	if (hasRect && (rect.size.width > origFrame.size.width + 1.0
+	                || rect.size.height > origFrame.size.height + 1.0)) {
 		/* Temporarily size WKWebView inside its clipping container so WebKit
 		   rasterizes off-screen tiles for full-page snapshots. */
 		wv->webview.frame = NSMakeRect(origFrame.origin.x, origFrame.origin.y,
 		                               MAX(origFrame.size.width, rect.size.width),
-		                               rect.size.height);
+		                               MAX(origFrame.size.height, rect.size.height));
 		[wv->webview layoutSubtreeIfNeeded];
 		resized = YES;
 	}
@@ -3714,13 +3869,22 @@ egfx_macos_take_snapshot_rect (egfx_wv_t *wv, int64_t req_id, NSString *nsPath,
 		[cur->webview takeSnapshotWithConfiguration:sc
 		                          completionHandler:^(NSImage *image, NSError *error) {
 			egfx_wv_t *live = del.owner;
-			if (resized && live && !live->destroyed && live->webview) {
-				if (egfx_macos_inspector_attached_view(live))
-					egfx_macos_sync_layout(live);
-				else {
-					NSView *p = live->parent_view;
-					live->webview.frame = (p && p.bounds.size.width >= 1.0 && p.bounds.size.height >= 1.0)
-						? p.bounds : origFrame;
+			if (live && !live->destroyed && live->webview) {
+				if (resized) {
+					if (egfx_macos_inspector_attached_view(live))
+						egfx_macos_sync_layout(live);
+					else {
+						NSView *p = live->parent_view;
+						live->webview.frame = (p && p.bounds.size.width >= 1.0 && p.bounds.size.height >= 1.0)
+							? p.bounds : origFrame;
+					}
+					[live->webview layoutSubtreeIfNeeded];
+				}
+				if (restoreScroll) {
+					NSString *rjs = [NSString stringWithFormat:
+						@"try{window.scrollTo({left:%.2f,top:%.2f,behavior:'instant'});}catch(e){window.scrollTo(%.2f,%.2f);}",
+						savedScrollX, savedScrollY, savedScrollX, savedScrollY];
+					[live->webview evaluateJavaScript:rjs completionHandler:nil];
 				}
 			}
 			if (!live || live->destroyed || !live->cbs.on_export_result)
@@ -3760,7 +3924,7 @@ egfx_macos_take_snapshot_rect (egfx_wv_t *wv, int64_t req_id, NSString *nsPath,
 			live->cbs.on_export_result(live->cb_ctx, req_id, true, "screenshot", cp, "");
 		}];
 	};
-	if (resized) {
+	if (resized || restoreScroll) {
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)),
 		               dispatch_get_main_queue(), doSnap);
 	} else {
@@ -3779,37 +3943,52 @@ egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_p
 			return false;
 		egfx_macos_ensure_parent_dir(nsPath);
 		if (!full_page) {
-			egfx_macos_take_snapshot_rect(wv, req_id, nsPath, NO, CGRectNull);
+			egfx_macos_take_snapshot_rect(wv, req_id, nsPath, NO, CGRectNull, NO, 0.0, 0.0);
 			return true;
 		}
 		EgfxWKDelegate *del = wv->delegate;
-		NSString *js = @"JSON.stringify({"
-			"w:Math.max(document.documentElement?document.documentElement.scrollWidth:0,"
-			"document.body?document.body.scrollWidth:0,window.innerWidth||800),"
-			"h:Math.min(16384,Math.max(document.documentElement?document.documentElement.scrollHeight:0,"
-			"document.body?document.body.scrollHeight:0,window.innerHeight||600))})";
+		NSString *js = @"(function(){"
+			"var de=document.documentElement,b=document.body;"
+			"var w=Math.max(de?de.scrollWidth:0,b?b.scrollWidth:0,window.innerWidth||800);"
+			"var h=Math.max(de?de.scrollHeight:0,b?b.scrollHeight:0,window.innerHeight||600);"
+			"var sx=window.scrollX||(de?de.scrollLeft:0)||0;"
+			"var sy=window.scrollY||(de?de.scrollTop:0)||0;"
+			"if(sx!==0||sy!==0){try{window.scrollTo({left:0,top:0,behavior:'instant'});}catch(e){window.scrollTo(0,0);}}"
+			"return JSON.stringify({w:w,h:h,sx:sx,sy:sy});"
+			"})()";
 		[wv->webview evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
 			(void) error;
 			egfx_wv_t *live = del.owner;
 			if (!live || live->destroyed || !live->webview)
 				return;
+			CGFloat zoom = live->webview.pageZoom;
+			if (zoom <= 0.01) zoom = 1.0;
 			CGFloat w = live->webview.bounds.size.width;
 			CGFloat h = live->webview.bounds.size.height;
+			double sx = 0.0, sy = 0.0;
 			if ([result isKindOfClass:[NSString class]]) {
 				NSData *d = [(NSString *) result dataUsingEncoding:NSUTF8StringEncoding];
 				NSDictionary *obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
 				if ([obj isKindOfClass:[NSDictionary class]]) {
 					NSNumber *nw = obj[@"w"];
 					NSNumber *nh = obj[@"h"];
+					NSNumber *nsx = obj[@"sx"];
+					NSNumber *nsy = obj[@"sy"];
 					if ([nw isKindOfClass:[NSNumber class]] && [nw doubleValue] >= 1.0)
-						w = (CGFloat) [nw doubleValue];
+						w = ceil((CGFloat) [nw doubleValue] * zoom);
 					if ([nh isKindOfClass:[NSNumber class]] && [nh doubleValue] >= 1.0)
-						h = (CGFloat) [nh doubleValue];
+						h = ceil((CGFloat) [nh doubleValue] * zoom);
+					if ([nsx isKindOfClass:[NSNumber class]])
+						sx = [nsx doubleValue];
+					if ([nsy isKindOfClass:[NSNumber class]])
+						sy = [nsy doubleValue];
 				}
 			}
 			if (w > 8192.0) w = 8192.0;
 			if (h > 16384.0) h = 16384.0;
-			egfx_macos_take_snapshot_rect(live, req_id, nsPath, YES, CGRectMake(0, 0, w, h));
+			BOOL scrolled = (fabs(sx) >= 0.5 || fabs(sy) >= 0.5);
+			egfx_macos_take_snapshot_rect(live, req_id, nsPath, YES, CGRectMake(0, 0, w, h),
+			                              scrolled, sx, sy);
 		}];
 		return true;
 	}

@@ -418,7 +418,9 @@ centering, and revealing it in a single atomic paint."
     ("b" "Toggle vertical sidebar (s-b)" egfx-browser-sidebar-toggle)
     ("p" "Open Browser Hub (Tabs/B/H/D)" egfx-browser-hub)
     ("h" egfx-browser-toggle-header-line
-     :description egfx-browser--menu-header-line-label)]
+     :description egfx-browser--menu-header-line-label)
+    ("<" "Move tab left ([ T / M-S-<left>)" egfx-browser-tab-move-left)
+    (">" "Move tab right (] T / M-S-<right>)" egfx-browser-tab-move-right)]
    ["Named Sessions"
     ("s" "Save current tabs as session" egfx-browser-session-save)
     ("r" "Restore saved session (lazy)" egfx-browser-session-restore)
@@ -448,7 +450,7 @@ centering, and revealing it in a single atomic paint."
     ("B" "Import browser cookies (Chrome/Arc/...)" egfx-browser-import-browser-cookies)
     ("S" "Sync configured domain cookies" egfx-browser-sync-domain-cookies)
     ("F" "Import cookies.txt / storageState" egfx-browser-import-cookies-file)
-    ("M" "Import Chrome/Edge/Arc bookmarks" egfx-browser-import-browser-bookmarks)]
+    ("M" "Import Chrome/Firefox bookmarks" egfx-browser-import-browser-bookmarks)]
    ["Network & Permissions"
     ("u" "Set User-Agent (C-u global)" egfx-browser-set-user-agent)
     ("p" "Set HTTP / SOCKS5 proxy" egfx-browser-set-proxy)
@@ -460,6 +462,7 @@ centering, and revealing it in a single atomic paint."
 (transient-define-prefix egfx-browser-tools-menu ()
   "Export, DevTools, Console REPL, UserScripts, and integration tools (`G')."
   [["Export & Capture (G ...)"
+    ("o" "Open local file (PDF/HTML/...)" egfx-browser-open-file)
     ("p" "Print page" egfx-browser-print)
     ("P" "Export PDF" egfx-browser-export-pdf)
     ("s" "Screenshot PNG (C-u full)" egfx-browser-screenshot)

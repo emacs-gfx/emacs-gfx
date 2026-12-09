@@ -468,6 +468,24 @@ typedef struct {
 } ICoreWebView2ProcessFailedEventArgsVtbl;
 struct ICoreWebView2ProcessFailedEventArgs { const ICoreWebView2ProcessFailedEventArgsVtbl *lpVtbl; };
 
+typedef struct ICoreWebView2WindowFeatures ICoreWebView2WindowFeatures;
+typedef struct {
+	HRESULT (STDMETHODCALLTYPE *QueryInterface)(ICoreWebView2WindowFeatures *, REFIID, void **);
+	ULONG   (STDMETHODCALLTYPE *AddRef)(ICoreWebView2WindowFeatures *);
+	ULONG   (STDMETHODCALLTYPE *Release)(ICoreWebView2WindowFeatures *);
+	HRESULT (STDMETHODCALLTYPE *get_HasPosition)(ICoreWebView2WindowFeatures *, BOOL *);
+	HRESULT (STDMETHODCALLTYPE *get_HasSize)(ICoreWebView2WindowFeatures *, BOOL *);
+	HRESULT (STDMETHODCALLTYPE *get_Left)(ICoreWebView2WindowFeatures *, UINT32 *);
+	HRESULT (STDMETHODCALLTYPE *get_Top)(ICoreWebView2WindowFeatures *, UINT32 *);
+	HRESULT (STDMETHODCALLTYPE *get_Height)(ICoreWebView2WindowFeatures *, UINT32 *);
+	HRESULT (STDMETHODCALLTYPE *get_Width)(ICoreWebView2WindowFeatures *, UINT32 *);
+	HRESULT (STDMETHODCALLTYPE *get_ShouldDisplayMenuBar)(ICoreWebView2WindowFeatures *, BOOL *);
+	HRESULT (STDMETHODCALLTYPE *get_ShouldDisplayStatus)(ICoreWebView2WindowFeatures *, BOOL *);
+	HRESULT (STDMETHODCALLTYPE *get_ShouldDisplayToolbar)(ICoreWebView2WindowFeatures *, BOOL *);
+	HRESULT (STDMETHODCALLTYPE *get_ShouldDisplayScrollBars)(ICoreWebView2WindowFeatures *, BOOL *);
+} ICoreWebView2WindowFeaturesVtbl;
+struct ICoreWebView2WindowFeatures { const ICoreWebView2WindowFeaturesVtbl *lpVtbl; };
+
 typedef struct {
 	HRESULT (STDMETHODCALLTYPE *QueryInterface)(ICoreWebView2NewWindowRequestedEventArgs *, REFIID, void **);
 	ULONG   (STDMETHODCALLTYPE *AddRef)(ICoreWebView2NewWindowRequestedEventArgs *);
@@ -479,6 +497,7 @@ typedef struct {
 	HRESULT (STDMETHODCALLTYPE *get_Handled)(ICoreWebView2NewWindowRequestedEventArgs *, BOOL *);
 	HRESULT (STDMETHODCALLTYPE *get_IsUserInitiated)(ICoreWebView2NewWindowRequestedEventArgs *, BOOL *);
 	HRESULT (STDMETHODCALLTYPE *GetDeferral)(ICoreWebView2NewWindowRequestedEventArgs *, ICoreWebView2Deferral **);
+	HRESULT (STDMETHODCALLTYPE *get_WindowFeatures)(ICoreWebView2NewWindowRequestedEventArgs *, ICoreWebView2WindowFeatures **);
 } ICoreWebView2NewWindowRequestedEventArgsVtbl;
 struct ICoreWebView2NewWindowRequestedEventArgs { const ICoreWebView2NewWindowRequestedEventArgsVtbl *lpVtbl; };
 
@@ -1249,6 +1268,7 @@ struct egfx_wv {
 	wv2_handler_ev_t          *h_evs[28];
 	int                        h_ev_count;
 	void                      *doc_pip;
+	void                      *popups;
 	int                        doc_pip_w;
 	int                        doc_pip_h;
 	bool                       doc_pip_armed;
@@ -1258,6 +1278,10 @@ struct egfx_wv {
 typedef struct wv2_doc_pip wv2_doc_pip_t;
 static void wv2_doc_pip_close (egfx_wv_t *wv);
 static bool wv2_doc_pip_open (egfx_wv_t *wv, ICoreWebView2NewWindowRequestedEventArgs *ea);
+typedef struct wv2_popup wv2_popup_t;
+static void wv2_popups_close_all (egfx_wv_t *wv);
+static bool wv2_popup_open (egfx_wv_t *wv, ICoreWebView2NewWindowRequestedEventArgs *ea,
+                            int req_w, int req_h, const char *url);
 
 static egfx_wv_t *g_wv2_live = NULL;
 
@@ -1881,13 +1905,39 @@ ev_invoke (void *self, void *sender, void *args)
 					break;
 			}
 			LPWSTR wu = NULL;
+			char *u = NULL;
 			if (SUCCEEDED(ea->lpVtbl->get_Uri(ea, &wu)) && wu) {
-				char *u = wide_to_utf8(wu);
+				u = wide_to_utf8(wu);
 				CoTaskMemFree(wu);
-				if (u && u[0] && wv->cbs.on_new_window)
-					wv->cbs.on_new_window(wv->cb_ctx, u);
-				free(u);
 			}
+			bool has_size = false, has_pos = false, show_toolbar = true;
+			int req_w = 0, req_h = 0;
+			ICoreWebView2WindowFeatures *wf = NULL;
+			if (SUCCEEDED(ea->lpVtbl->get_WindowFeatures(ea, &wf)) && wf) {
+				BOOL b = FALSE;
+				UINT32 v = 0;
+				if (SUCCEEDED(wf->lpVtbl->get_HasSize(wf, &b)) && b) {
+					has_size = true;
+					if (SUCCEEDED(wf->lpVtbl->get_Width(wf, &v)) && v >= 200)
+						req_w = (int) v;
+					if (SUCCEEDED(wf->lpVtbl->get_Height(wf, &v)) && v >= 200)
+						req_h = (int) v;
+				}
+				if (SUCCEEDED(wf->lpVtbl->get_HasPosition(wf, &b)) && b)
+					has_pos = true;
+				if (SUCCEEDED(wf->lpVtbl->get_ShouldDisplayToolbar(wf, &b)))
+					show_toolbar = (b != FALSE);
+				wf->lpVtbl->Release(wf);
+			}
+			if (wv->env && egfx_wv_should_open_popup(u, has_size, has_pos, show_toolbar, false)) {
+				if (wv2_popup_open(wv, ea, req_w, req_h, u)) {
+					free(u);
+					break;
+				}
+			}
+			if (u && u[0] && wv->cbs.on_new_window)
+				wv->cbs.on_new_window(wv->cb_ctx, u);
+			free(u);
 			ea->lpVtbl->put_Handled(ea, TRUE);
 		}
 		break;
@@ -2749,6 +2799,339 @@ wv2_doc_pip_open (egfx_wv_t *wv, ICoreWebView2NewWindowRequestedEventArgs *ea)
 	return true;
 }
 
+/* -------------------------------------------------------------------------
+   Linked native popup windows (OAuth / SSO / script window.open preserving
+   `window.opener', cookies, `postMessage', and `window.close()')
+   ------------------------------------------------------------------------- */
+
+typedef struct wv2_popup_ctrl_h wv2_popup_ctrl_h_t;
+typedef struct wv2_popup_ev_h   wv2_popup_ev_h_t;
+
+struct wv2_popup {
+	egfx_wv_t                *owner;
+	HWND                      hwnd;
+	ICoreWebView2Controller  *ctrl;
+	ICoreWebView2            *view;
+	wv2_popup_ctrl_h_t       *h_ctrl;
+	wv2_popup_ev_h_t         *h_close;
+	wv2_popup_ev_h_t         *h_title;
+	wv2_popup_ev_h_t         *h_newwin;
+	bool                      closing;
+	struct wv2_popup         *next;
+};
+
+struct wv2_popup_ctrl_h {
+	const wv2_generic_vtbl_t                  *lpVtbl;
+	LONG                                       ref;
+	wv2_popup_t                               *pop;
+	ICoreWebView2NewWindowRequestedEventArgs  *ea;
+	ICoreWebView2Deferral                     *def;
+};
+
+struct wv2_popup_ev_h {
+	const wv2_generic_vtbl_t *lpVtbl;
+	LONG                      ref;
+	wv2_popup_t              *pop;
+	int                       kind; /* 1=close, 2=title, 3=newwin */
+};
+
+static bool g_popup_cls_reg = false;
+
+static void
+wv2_popup_destroy_now (wv2_popup_t *pop)
+{
+	if (!pop)
+		return;
+	pop->closing = true;
+	if (pop->owner) {
+		wv2_popup_t **pp = (wv2_popup_t **) &pop->owner->popups;
+		while (*pp) {
+			if (*pp == pop) {
+				*pp = pop->next;
+				break;
+			}
+			pp = &(*pp)->next;
+		}
+	}
+	pop->owner = NULL;
+	if (pop->h_ctrl)   { pop->h_ctrl->pop = NULL;   pop->h_ctrl = NULL; }
+	if (pop->h_close)  { pop->h_close->pop = NULL;  pop->h_close = NULL; }
+	if (pop->h_title)  { pop->h_title->pop = NULL;  pop->h_title = NULL; }
+	if (pop->h_newwin) { pop->h_newwin->pop = NULL; pop->h_newwin = NULL; }
+	if (pop->view) {
+		pop->view->lpVtbl->Stop(pop->view);
+		pop->view->lpVtbl->Release(pop->view);
+		pop->view = NULL;
+	}
+	if (pop->ctrl) {
+		pop->ctrl->lpVtbl->Close(pop->ctrl);
+		pop->ctrl->lpVtbl->Release(pop->ctrl);
+		pop->ctrl = NULL;
+	}
+	if (pop->hwnd) {
+		HWND h = pop->hwnd;
+		pop->hwnd = NULL;
+		SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+		if (IsWindow(h))
+			DestroyWindow(h);
+	}
+	free(pop);
+}
+
+static void
+wv2_popups_close_all (egfx_wv_t *wv)
+{
+	if (!wv)
+		return;
+	while (wv->popups)
+		wv2_popup_destroy_now((wv2_popup_t *) wv->popups);
+}
+
+static HRESULT STDMETHODCALLTYPE
+popup_ev_invoke (void *self, void *sender, void *args)
+{
+	(void) sender;
+	wv2_popup_ev_h_t *h = (wv2_popup_ev_h_t *) self;
+	wv2_popup_t *pop = h->pop;
+	if (!pop || pop->closing)
+		return S_OK;
+	if (h->kind == 1) {
+		wv2_popup_destroy_now(pop);
+	} else if (h->kind == 2 && pop->view && pop->hwnd && IsWindow(pop->hwnd)) {
+		LPWSTR wt = NULL;
+		if (SUCCEEDED(pop->view->lpVtbl->get_DocumentTitle(pop->view, &wt)) && wt) {
+			if (wt[0])
+				SetWindowTextW(pop->hwnd, wt);
+			CoTaskMemFree(wt);
+		}
+	} else if (h->kind == 3 && args && pop->owner && !pop->owner->destroyed) {
+		ICoreWebView2NewWindowRequestedEventArgs *ea =
+			(ICoreWebView2NewWindowRequestedEventArgs *) args;
+		LPWSTR wu = NULL;
+		char *u = NULL;
+		if (SUCCEEDED(ea->lpVtbl->get_Uri(ea, &wu)) && wu) {
+			u = wide_to_utf8(wu);
+			CoTaskMemFree(wu);
+		}
+		if (!wv2_popup_open(pop->owner, ea, 0, 0, u))
+			ea->lpVtbl->put_Handled(ea, TRUE);
+		free(u);
+	}
+	return S_OK;
+}
+
+static const wv2_generic_vtbl_t g_popup_ev_vtbl = {
+	gen_qi, gen_addref, gen_release, popup_ev_invoke
+};
+
+static HRESULT STDMETHODCALLTYPE
+popup_ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
+{
+	wv2_popup_ctrl_h_t *h = (wv2_popup_ctrl_h_t *) self;
+	HRESULT hr = (HRESULT) (intptr_t) hr_as_ptr;
+	ICoreWebView2Controller *ctrl = (ICoreWebView2Controller *) ctrl_ptr;
+	wv2_popup_t *pop = h->pop;
+	ICoreWebView2NewWindowRequestedEventArgs *ea = h->ea;
+	ICoreWebView2Deferral *def = h->def;
+	h->pop = NULL;
+	h->ea = NULL;
+	h->def = NULL;
+	if (pop && pop->h_ctrl == h)
+		pop->h_ctrl = NULL;
+
+	if (pop && !pop->closing && pop->hwnd && IsWindow(pop->hwnd) && SUCCEEDED(hr) && ctrl) {
+		pop->ctrl = ctrl;
+		ctrl->lpVtbl->AddRef(ctrl);
+		ctrl->lpVtbl->get_CoreWebView2(ctrl, &pop->view);
+		RECT rc = { 0, 0, 520, 660 };
+		GetClientRect(pop->hwnd, &rc);
+		ctrl->lpVtbl->put_Bounds(ctrl, rc);
+		ctrl->lpVtbl->put_IsVisible(ctrl, TRUE);
+		if (pop->view) {
+			EventRegistrationToken tok;
+			wv2_popup_ev_h_t *hc = calloc(1, sizeof *hc);
+			if (hc) {
+				hc->lpVtbl = &g_popup_ev_vtbl; hc->ref = 1; hc->pop = pop; hc->kind = 1;
+				pop->h_close = hc;
+				pop->view->lpVtbl->add_WindowCloseRequested(pop->view, hc, &tok);
+				hc->lpVtbl->Release(hc);
+			}
+			wv2_popup_ev_h_t *ht = calloc(1, sizeof *ht);
+			if (ht) {
+				ht->lpVtbl = &g_popup_ev_vtbl; ht->ref = 1; ht->pop = pop; ht->kind = 2;
+				pop->h_title = ht;
+				pop->view->lpVtbl->add_DocumentTitleChanged(pop->view, ht, &tok);
+				ht->lpVtbl->Release(ht);
+			}
+			wv2_popup_ev_h_t *hn = calloc(1, sizeof *hn);
+			if (hn) {
+				hn->lpVtbl = &g_popup_ev_vtbl; hn->ref = 1; hn->pop = pop; hn->kind = 3;
+				pop->h_newwin = hn;
+				pop->view->lpVtbl->add_NewWindowRequested(pop->view, hn, &tok);
+				hn->lpVtbl->Release(hn);
+			}
+			if (ea)
+				ea->lpVtbl->put_NewWindow(ea, pop->view);
+		}
+		ShowWindow(pop->hwnd, SW_SHOW);
+		SetForegroundWindow(pop->hwnd);
+	} else if (pop) {
+		wv2_popup_destroy_now(pop);
+	}
+
+	if (ea) {
+		ea->lpVtbl->put_Handled(ea, TRUE);
+		ea->lpVtbl->Release(ea);
+	}
+	if (def) {
+		def->lpVtbl->Complete(def);
+		def->lpVtbl->Release(def);
+	}
+	return S_OK;
+}
+
+static const wv2_generic_vtbl_t g_popup_ctrl_vtbl = {
+	gen_qi, gen_addref, gen_release, popup_ctrl_invoke
+};
+
+static LRESULT CALLBACK
+wv2_popup_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+	wv2_popup_t *pop = (wv2_popup_t *) GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+	if (msg == WM_ERASEBKGND)
+		return 1;
+	if (msg == WM_SIZE && pop && pop->ctrl) {
+		RECT rc;
+		GetClientRect(hwnd, &rc);
+		pop->ctrl->lpVtbl->put_Bounds(pop->ctrl, rc);
+		return 0;
+	}
+	if (msg == WM_CLOSE && pop) {
+		wv2_popup_destroy_now(pop);
+		return 0;
+	}
+	if (msg == WM_NCDESTROY && pop) {
+		pop->hwnd = NULL;
+		wv2_popup_destroy_now(pop);
+		return 0;
+	}
+	return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static bool
+wv2_popup_open (egfx_wv_t *wv, ICoreWebView2NewWindowRequestedEventArgs *ea,
+                int req_w, int req_h, const char *url)
+{
+	if (!wv || !wv->env || !ea)
+		return false;
+	HINSTANCE hinst = GetModuleHandleW(NULL);
+	if (!g_popup_cls_reg) {
+		WNDCLASSEXW wc;
+		memset(&wc, 0, sizeof wc);
+		wc.cbSize = sizeof wc;
+		wc.lpfnWndProc = wv2_popup_wndproc;
+		wc.hInstance = hinst;
+		wc.hCursor = LoadCursorW(NULL, (LPCWSTR) (ULONG_PTR) 32512);
+		wc.hbrBackground = NULL;
+		wc.lpszClassName = L"EgfxPopupClass";
+		RegisterClassExW(&wc);
+		g_popup_cls_reg = true;
+	}
+
+	ICoreWebView2Deferral *def = NULL;
+	if (FAILED(ea->lpVtbl->GetDeferral(ea, &def)) || !def)
+		return false;
+
+	int css_w = (req_w >= 360 && req_w <= 1100) ? req_w : 520;
+	int css_h = (req_h >= 400 && req_h <= 900)  ? req_h : 660;
+	UINT dpi = 96;
+	HMODULE u32 = GetModuleHandleW(L"user32.dll");
+	if (u32) {
+		typedef UINT (WINAPI *get_dpi_fn)(HWND);
+		get_dpi_fn gdw = (get_dpi_fn) (void *) GetProcAddress(u32, "GetDpiForWindow");
+		if (gdw && wv->hwnd) {
+			UINT d = gdw(wv->hwnd);
+			if (d >= 96 && d <= 480)
+				dpi = d;
+		}
+	}
+	int cw = (int) (((long long) css_w * dpi + 48) / 96);
+	int ch = (int) (((long long) css_h * dpi + 48) / 96);
+	DWORD style = WS_OVERLAPPEDWINDOW;
+	RECT adj = { 0, 0, cw, ch };
+	if (u32) {
+		typedef BOOL (WINAPI *adj_dpi_fn)(LPRECT, DWORD, BOOL, DWORD, UINT);
+		adj_dpi_fn adf = (adj_dpi_fn) (void *) GetProcAddress(u32, "AdjustWindowRectExForDpi");
+		if (adf)
+			adf(&adj, style, FALSE, 0, dpi);
+		else
+			AdjustWindowRectEx(&adj, style, FALSE, 0);
+	} else {
+		AdjustWindowRectEx(&adj, style, FALSE, 0);
+	}
+	int ww = adj.right - adj.left;
+	int wh = adj.bottom - adj.top;
+
+	RECT wa = { 0, 0, 1280, 800 };
+	HMONITOR mon = MonitorFromWindow(wv->hwnd, MONITOR_DEFAULTTONEAREST);
+	MONITORINFO mi;
+	memset(&mi, 0, sizeof mi);
+	mi.cbSize = sizeof mi;
+	if (mon && GetMonitorInfoW(mon, &mi))
+		wa = mi.rcWork;
+	if (ww > (wa.right - wa.left) - 48) ww = (wa.right - wa.left) - 48;
+	if (wh > (wa.bottom - wa.top) - 48) wh = (wa.bottom - wa.top) - 48;
+	int px = wa.left + ((wa.right - wa.left) - ww) / 2;
+	int py = wa.top  + ((wa.bottom - wa.top) - wh) / 2;
+
+	wchar_t *wtitle = (url && url[0]) ? utf8_to_wide(url) : NULL;
+	HWND phwnd = CreateWindowExW(0, L"EgfxPopupClass",
+	                             wtitle ? wtitle : L"Sign in",
+	                             style, px, py, ww, wh,
+	                             NULL, NULL, hinst, NULL);
+	free(wtitle);
+	if (!phwnd) {
+		def->lpVtbl->Complete(def);
+		def->lpVtbl->Release(def);
+		return false;
+	}
+
+	wv2_popup_t *pop = calloc(1, sizeof *pop);
+	wv2_popup_ctrl_h_t *h = calloc(1, sizeof *h);
+	if (!pop || !h) {
+		free(pop);
+		free(h);
+		DestroyWindow(phwnd);
+		def->lpVtbl->Complete(def);
+		def->lpVtbl->Release(def);
+		return false;
+	}
+	pop->owner = wv;
+	pop->hwnd = phwnd;
+	pop->h_ctrl = h;
+	pop->next = (wv2_popup_t *) wv->popups;
+	wv->popups = pop;
+	SetWindowLongPtrW(phwnd, GWLP_USERDATA, (LONG_PTR) pop);
+
+	h->lpVtbl = &g_popup_ctrl_vtbl;
+	h->ref = 1;
+	h->pop = pop;
+	h->ea = ea;
+	ea->lpVtbl->AddRef(ea);
+	h->def = def;
+
+	HRESULT hr = wv->env->lpVtbl->CreateCoreWebView2Controller(wv->env, phwnd, h);
+	h->lpVtbl->Release(h);
+	if (FAILED(hr)) {
+		ea->lpVtbl->Release(ea);
+		def->lpVtbl->Complete(def);
+		def->lpVtbl->Release(def);
+		wv2_popup_destroy_now(pop);
+		return false;
+	}
+	return true;
+}
+
 static void wv2_flush_pending_nav (egfx_wv_t *wv);
 static bool wv2_add_bootstrap_script (egfx_wv_t *wv, const char *utf8_js);
 static bool wv2_set_user_scripts_ex (egfx_wv_t *wv, const char *start_js,
@@ -3311,6 +3694,7 @@ egfx_wv_destroy (egfx_wv_t *wv)
 		return;
 	wv->destroyed = true;
 	wv2_doc_pip_close(wv);
+	wv2_popups_close_all(wv);
 	egfx_wv_t **lp = &g_wv2_live;
 	while (*lp) {
 		if (*lp == wv) { *lp = wv->next_live; break; }

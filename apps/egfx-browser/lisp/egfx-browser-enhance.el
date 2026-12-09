@@ -196,6 +196,9 @@ When nil, falls back to neutral system monospace fonts."
 (defvar-local egfx-browser--reader-active nil
   "Non-nil while the in-place Reader Mode overlay is active in this buffer.")
 
+(defvar-local egfx-browser--clip-engine-ready nil
+  "Non-nil once bundled clip/reader JS assets are injected into this page.")
+
 (defvar-local egfx-browser--last-enhance-sig nil
   "Last enhancement bundle signature pushed to this WebView.")
 
@@ -204,6 +207,12 @@ When nil, falls back to neutral system monospace fonts."
 
 (defvar egfx-browser--darkreader-source-cache nil
   "Lazily loaded cached source of bundled MIT `assets/darkreader.js'.")
+
+(defvar egfx-browser--defuddle-source-cache nil
+  "Lazily loaded cached source of bundled MIT `assets/defuddle.js'.")
+
+(defvar egfx-browser--clip-engine-source-cache nil
+  "Lazily loaded cached source of bundled `assets/egfx-clip-engine.js'.")
 
 ;; ---------------------------------------------------------------------------
 ;; URL Pattern Matching (Elisp + Compiled JS)
@@ -280,14 +289,16 @@ When nil, falls back to neutral system monospace fonts."
         (goto-char (point-min))
         (let ((limit (min (point-max) 4096)))
           (while (re-search-forward
-                  "@\\(name\\|match\\|include\\|exclude\\|run-at\\)[ \t]+\\([^\r\n*]+\\)"
+                  "@\\(name\\|match\\|include\\|exclude\\|run-at\\)[ \t]+\\([^\r\n]+\\)"
                   limit t)
-            (let ((k (downcase (match-string 1)))
-                  (v (string-trim (match-string 2))))
+            (let* ((k (downcase (match-string 1)))
+                   (raw (string-trim (match-string 2)))
+                   (v (string-trim
+                       (replace-regexp-in-string "[ \t]*\\*/[ \t]*\\'" "" raw))))
               (pcase k
                 ("name" (unless (string-empty-p v) (setq name v)))
-                ((or "match" "include") (push v matches))
-                ("exclude" (push v excludes))
+                ((or "match" "include") (unless (string-empty-p v) (push v matches)))
+                ("exclude" (unless (string-empty-p v) (push v excludes)))
                 ("run-at"
                  (when (string= (downcase v) "document-start")
                    (setq run-at 'document-start)))))))
@@ -435,6 +446,86 @@ return true;}\n"
                 (concat "if(!window.DarkReader){(function(define,module,exports){\n"
                         raw
                         "\n}).call(window,void 0,void 0,void 0);}\n"))))))
+
+(defun egfx-browser--defuddle-asset-path ()
+  "Return absolute path to bundled `assets/defuddle.js', or nil."
+  (when-let* ((root (egfx-browser--package-root))
+              (f (expand-file-name "assets/defuddle.js" root)))
+    (and (file-readable-p f) f)))
+
+(defun egfx-browser--defuddle-source ()
+  "Return lazily cached Defuddle JS bundle guarded against double load."
+  (or egfx-browser--defuddle-source-cache
+      (when-let* ((path (egfx-browser--defuddle-asset-path)))
+        (let ((raw (with-temp-buffer
+                     (insert-file-contents path)
+                     (buffer-string))))
+          ;; Shadow AMD/CommonJS globals so UMD always attaches `window.Defuddle'
+          ;; even on RequireJS/AMD sites.
+          (setq egfx-browser--defuddle-source-cache
+                (concat "if(!window.Defuddle){(function(define,module,exports){\n"
+                        raw
+                        "\n}).call(window,void 0,void 0,void 0);}\n"))))))
+
+(defun egfx-browser--clip-engine-asset-path ()
+  "Return absolute path to bundled `assets/egfx-clip-engine.js', or nil."
+  (when-let* ((root (egfx-browser--package-root))
+              (f (expand-file-name "assets/egfx-clip-engine.js" root)))
+    (and (file-readable-p f) f)))
+
+(defun egfx-browser--clip-engine-source ()
+  "Return lazily cached `egfx-clip-engine' JS bundle guarded against double load."
+  (or egfx-browser--clip-engine-source-cache
+      (when-let* ((path (egfx-browser--clip-engine-asset-path)))
+        (let ((raw (with-temp-buffer
+                     (insert-file-contents path)
+                     (buffer-string))))
+          (setq egfx-browser--clip-engine-source-cache
+                (concat "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==2){\n"
+                        raw
+                        "\n}\n"))))))
+
+(defun egfx-browser--clip-engine-build-script (opts &optional include-bundle)
+  "Build JS expression executing `window.__egfxClipEngine.run' with OPTS.
+When INCLUDE-BUNDLE is non-nil, prepend lazy-guarded `assets/defuddle.js' and
+`assets/egfx-clip-engine.js' so the engine loads on demand on first use."
+  (let ((call (format
+               "(function(o){if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==2)return '__EGFX_NEED_CLIP_ENGINE__';return window.__egfxClipEngine.run(o);})(%s);"
+               (json-encode opts))))
+    (if include-bundle
+        (concat (or (egfx-browser--defuddle-source) "")
+                "\n"
+                (or (egfx-browser--clip-engine-source) "")
+                "\n"
+                call)
+      call)))
+
+(defun egfx-browser--clip-engine-eval (opts callback)
+  "Run `egfx-clip-engine' with OPTS in current buffer and invoke CALLBACK.
+Injects `assets/defuddle.js' and `assets/egfx-clip-engine.js' once per page on
+first use, reuses the live `window.__egfxClipEngine' on subsequent calls, and
+automatically self-heals if the page navigated or reloaded silently."
+  (let* ((buf (current-buffer))
+         (need-bundle (not egfx-browser--clip-engine-ready))
+         (script (egfx-browser--clip-engine-build-script opts need-bundle)))
+    (egfx-browser-eval-js
+     script
+     (lambda (ok val)
+       (if (and ok (equal val "__EGFX_NEED_CLIP_ENGINE__") (not need-bundle)
+                (buffer-live-p buf))
+           (with-current-buffer buf
+             (setq egfx-browser--clip-engine-ready nil)
+             (egfx-browser-eval-js
+              (egfx-browser--clip-engine-build-script opts t)
+              (lambda (ok2 val2)
+                (when (and ok2 (buffer-live-p buf))
+                  (with-current-buffer buf
+                    (setq egfx-browser--clip-engine-ready t)))
+                (funcall callback ok2 val2))))
+         (when (and ok (buffer-live-p buf))
+           (with-current-buffer buf
+             (setq egfx-browser--clip-engine-ready t)))
+         (funcall callback ok val))))))
 
 (defun egfx-browser--font-quote-family (family)
   "Quote and sanitize CSS font FAMILY names unless generic."
@@ -1400,463 +1491,133 @@ buffer where custom fonts are off, activates them on the current site."
 ;; Reader Mode (In-Place Theme-Matched Overlay & Emacs Reader Buffer)
 ;; ---------------------------------------------------------------------------
 
-(defun egfx-browser--reader-extract-script (render-overlay theme-plist)
-  "Build JS snippet extracting the main readable article from the current DOM.
-When RENDER-OVERLAY is non-nil, renders an in-place theme-matched reader view
-using THEME-PLIST (`:bg', `:fg', `:muted', `:accent', `:border')."
-  (format
-   "(function(renderOverlay,theme){
-var existing=document.getElementById('__egfx_reader_root');
-if(renderOverlay&&existing){
-  existing.parentNode.removeChild(existing);
-  document.documentElement.removeAttribute('data-egfx-reader');
-  document.documentElement.style.overflow='';
-  return JSON.stringify({active:false});
-}
-function textLen(el){return ((el&&el.innerText)||'').replace(/\\s+/g,' ').trim().length;}
-function linkRatio(el){
-  var tl=textLen(el);if(tl<20)return 1;
-  var ll=0,as=el.querySelectorAll('a');
-  for(var i=0;i<as.length;i++)ll+=textLen(as[i]);
-  return ll/tl;
-}
-function scoreNode(el){
-  if(!el||!el.tagName)return -999;
-  var tag=el.tagName.toLowerCase();
-  if(tag==='script'||tag==='style'||tag==='nav'||tag==='footer'||tag==='header'||tag==='aside')return -999;
-  var cls=((el.className||'')+' '+(el.id||'')).toLowerCase();
-  var sc=0;
-  if(tag==='article'||tag==='main'||el.getAttribute('role')==='main')sc+=80;
-  if(/(article|content|entry|post|story|body|prose|markdown)/.test(cls))sc+=35;
-  if(/(nav|footer|sidebar|comment|menu|popup|modal|banner|advert|cookie|promo|related|share)/.test(cls))sc-=70;
-  var ps=el.querySelectorAll('p');
-  var pLen=0;
-  for(var i=0;i<ps.length;i++){var l=textLen(ps[i]);if(l>=25)pLen+=l;}
-  var total=textLen(el);
-  var lr=linkRatio(el);
-  sc+=Math.min(400,pLen*0.35)+Math.min(160,total*0.12)-(lr*220);
-  return sc;
-}
-var cands=document.querySelectorAll('article,main,[role=\"main\"],section,div');
-var best=null,bestScore=-999;
-for(var i=0;i<cands.length;i++){
-  var c=cands[i];
-  if(c.id==='__egfx_reader_root'||c.id==='__egfx_hints_layer'||(c.closest&&c.closest('#__egfx_reader_root')))continue;
-  var tl=textLen(c);
-  if(tl<80)continue;
-  var s=scoreNode(c);
-  if(s>bestScore){bestScore=s;best=c;}
-}
-if(!best)best=document.body||document.documentElement;
-var clone=best.cloneNode(true);
-var oAll=best.querySelectorAll('*'),cAll=clone.querySelectorAll('*');
-var origMap=new WeakMap();
-origMap.set(clone,best);
-var dirtySet=new WeakSet();
-var excludedSet=new WeakSet();
-function markDirty(el){
-  var p=el;
-  while(p&&!dirtySet.has(p)){dirtySet.add(p);p=p.parentNode;}
-}
-function removeNode(el){
-  if(el&&el.parentNode){markDirty(el.parentNode);el.parentNode.removeChild(el);}
-}
-if(oAll.length===cAll.length){
-  var hiddenNodes=[];
-  for(var hi=0;hi<oAll.length;hi++){
-    var oe=oAll[hi],ce=cAll[hi];
-    origMap.set(ce,oe);
-    var cs=getComputedStyle(oe);
-    if(oe.hasAttribute('hidden')||oe.getAttribute('aria-hidden')==='true'||
-       cs.display==='none'||cs.visibility==='hidden'||cs.visibility==='collapse'||
-       parseFloat(cs.opacity)===0||
-       (cs.overflow==='hidden'&&(oe.offsetWidth<=2||oe.offsetHeight<=2)&&
-        (cs.position==='absolute'||cs.position==='fixed'))){
-      hiddenNodes.push(ce);
-    }
-  }
-  for(var hi=0;hi<hiddenNodes.length;hi++){removeNode(hiddenNodes[hi]);}
-}
-var junk=clone.querySelectorAll('script,style,noscript,iframe,nav,footer,aside,form,button,input,select,.ad,.ads,[class*=\"sidebar\"],[class*=\"comment\"],[class*=\"share\"],[id*=\"__egfx_\"],.infobox,.navbox,.vertical-navbox,.ambox,.tmbox,.ombox,.sistersitebox,.mw-editsection,.shortdescription,.mw-jump-link,.mw-empty-elt,.noprint,.vector-dropdown,.vector-page-titlebar,.vector-body-before-content,.mw-indicators,[role=\"navigation\"]');
-for(var i=0;i<junk.length;i++){
-  var jn=junk[i];
-  if(jn.closest&&jn.closest('pre,code,.CodeMirror-code,.cm-content')){
-    if(!jn.matches||!jn.matches('script,style,noscript,iframe,form,button,input,select,[id*=\"__egfx_\"]'))continue;
-  }
-  removeNode(jn);
-}
-var BLOCK_TAGS={DIV:1,P:1,PRE:1,BLOCKQUOTE:1,LI:1,TR:1,H1:1,H2:1,H3:1,H4:1,H5:1,H6:1,SECTION:1,ARTICLE:1,HEADER:1,FOOTER:1,FIGURE:1,FIGCAPTION:1,DT:1,DD:1,HR:1,TABLE:1,UL:1,OL:1,DL:1};
-function getCS(el){
-  var oe=origMap.get(el);
-  if(!oe||oe.nodeType!==1)return null;
-  try{return getComputedStyle(oe);}catch(e){return null;}
-}
-function isRendered(oe){
-  return !!(oe&&oe.isConnected&&oe.getClientRects&&oe.getClientRects().length>0);
-}
-function isUnselectable(el){
-  var cs=getCS(el);
-  if(!cs)return false;
-  var us=cs.userSelect||cs.webkitUserSelect||'';
-  return us==='none';
-}
-function hasSelectableText(root){
-  var w=document.createTreeWalker(root,4);
-  var tn;
-  while((tn=w.nextNode())){
-    if(!tn.nodeValue||!/\\S/.test(tn.nodeValue))continue;
-    if(!isUnselectable(tn.parentElement))return true;
-  }
-  return false;
-}
-function markUnselectableInCode(codeRoot){
-  var sel=hasSelectableText(codeRoot);
-  var els=codeRoot.querySelectorAll('*');
-  for(var k=0;k<els.length;k++){
-    var el=els[k];
-    if(excludedSet.has(el))continue;
-    if(sel&&isUnselectable(el)&&!hasSelectableText(el)){
-      excludedSet.add(el);
-      markDirty(el.parentNode);
-      continue;
-    }
-    var ecs=getCS(el);
-    if(ecs&&(ecs.display==='flex'||ecs.display==='inline-flex')&&
-       ecs.flexDirection!=='column'&&ecs.flexDirection!=='column-reverse'&&
-       el.children&&el.children.length>1){
-      markDirty(el);
-    }
-  }
-}
-function isGutterCodeNode(n){
-  var selfCls=typeof n.className==='string'?n.className:'';
-  if(/(?:^|[\\s_-])(gutter|linenos?|line-numbers-rows|hljs-ln-numbers)(?:$|[\\s_-])/i.test(selfCls))return true;
-  var cell=n.closest&&n.closest('td,th');
-  if(cell){
-    var cellCls=typeof cell.className==='string'?cell.className:'';
-    if(/(?:^|[\\s_-])(gutter|linenos?|line-numbers?|hljs-ln-numbers)(?:$|[\\s_-])/i.test(cellCls))return true;
-  }
-  if(!hasSelectableText(n)){
-    var tbl=n.closest&&n.closest('table');
-    if(tbl){
-      var sibs=tbl.querySelectorAll('pre');
-      for(var si=0;si<sibs.length;si++){
-        if(sibs[si]!==n&&hasSelectableText(sibs[si]))return true;
-      }
-    }
-  }
-  return false;
-}
-function isBlockDisplay(el,pcs){
-  var cs=getCS(el);
-  if(cs){
-    var d=cs.display||'';
-    if(d==='none')return false;
-    if(d==='contents'||d==='table-cell'||d==='table-column'||d==='table-column-group'||d.indexOf('inline')===0||d.indexOf('ruby')===0)return false;
-    if(pcs){
-      var pd=pcs.display||'';
-      if((pd==='flex'||pd==='inline-flex')&&pcs.flexDirection!=='column'&&pcs.flexDirection!=='column-reverse')return false;
-    }
-    return true;
-  }
-  return !!BLOCK_TAGS[el.tagName];
-}
-function sameVisualRow(prevEl,curEl){
-  var po=origMap.get(prevEl),co=origMap.get(curEl);
-  if(!isRendered(po)||!isRendered(co))return false;
-  var pr=po.getBoundingClientRect(),cr=co.getBoundingClientRect();
-  if(pr.height<=0||cr.height<=0)return false;
-  return cr.top<pr.bottom-1&&pr.top<cr.bottom-1;
-}
-function visibleText(node,isPre){
-  if(!node||excludedSet.has(node))return '';
-  if(node.nodeType===3){
-    var val=node.nodeValue||'';
-    var pcs=getCS(node.parentNode);
-    var ws=pcs?pcs.whiteSpace:(isPre?'pre':'normal');
-    if(ws==='pre'||ws==='pre-wrap'||ws==='break-spaces')return val;
-    if(ws==='pre-line')return val.replace(/[ \\t\\f\\v]+/g,' ');
-    return val.replace(/\\s+/g,' ');
-  }
-  if(node.nodeType!==1)return '';
-  if(node.tagName==='BR')return '\\n';
-  var orig=origMap.get(node);
-  if(!dirtySet.has(node)&&isRendered(orig)){
-    return (orig.innerText||'').replace(/\\r\\n?/g,'\\n');
-  }
-  var pcs=getCS(node);
-  var pws=pcs?pcs.whiteSpace:(isPre?'pre':'normal');
-  var preWS=(pws==='pre'||pws==='pre-wrap'||pws==='break-spaces');
-  var out='';
-  var needNL=false;
-  var prevEl=null;
-  var prevCell=false;
-  for(var ci=0;ci<node.childNodes.length;ci++){
-    var ch=node.childNodes[ci];
-    if(excludedSet.has(ch))continue;
-    if(ch.nodeType===3){
-      var sv=visibleText(ch,isPre);
-      if(!sv)continue;
-      if(!preWS&&!/\\S/.test(sv)){
-        if(out&&!out.endsWith('\\n')&&!out.endsWith(' ')&&!needNL){
-          var nxt=ch.nextSibling;
-          while(nxt&&(excludedSet.has(nxt)||(nxt.nodeType===3&&!/\\S/.test(nxt.nodeValue||''))))nxt=nxt.nextSibling;
-          if(nxt&&(nxt.nodeType!==1||!isBlockDisplay(nxt,pcs)))out+=' ';
-        }
-        continue;
-      }
-      if(isPre&&needNL&&sv.charAt(0)==='\\n'){
-        out+=sv;
-        needNL=false;
-        continue;
-      }
-      if(needNL){
-        if(!out.endsWith('\\n'))out+='\\n';
-        needNL=false;
-      }
-      out+=sv;
-      prevEl=null;
-      prevCell=false;
-      continue;
-    }
-    if(ch.nodeType!==1)continue;
-    if(ch.tagName==='BR'){
-      if(needNL){
-        if(!out.endsWith('\\n'))out+='\\n';
-        needNL=false;
-      }
-      out+='\\n';
-      prevEl=ch;
-      prevCell=false;
-      continue;
-    }
-    var ccs=getCS(ch);
-    var cdisp=ccs?ccs.display:'';
-    var isCell=(cdisp==='table-cell'||ch.tagName==='TD'||ch.tagName==='TH');
-    var isBlk=!isCell&&isBlockDisplay(ch,pcs);
-    if(prevEl&&isBlk&&sameVisualRow(prevEl,ch)){
-      isBlk=false;
-    }
-    var ct=visibleText(ch,isPre);
-    var chOrig=origMap.get(ch);
-    var emptyLine=false;
-    if(!ct&&isPre&&isBlk&&isRendered(chOrig)&&chOrig.getBoundingClientRect().height>0){
-      ct='\\n';
-      emptyLine=true;
-    }
-    if(!ct&&!emptyLine)continue;
-    if(isCell&&prevCell&&out&&!out.endsWith('\\n')&&!out.endsWith('\\t')){
-      out+='\\t';
-    }else if((isBlk||needNL)&&out){
-      if(!out.endsWith('\\n'))out+='\\n';
-    }
-    needNL=false;
-    out+=ct;
-    if(isBlk&&!ct.endsWith('\\n'))needNL=true;
-    prevEl=ch;
-    prevCell=isCell;
-  }
-  return out;
-}
-function trimCode(s){
-  return String(s||'').replace(/\\r\\n?/g,'\\n').replace(/\\u00a0/g,' ').replace(/[\\u200b\\ufeff]/g,'').replace(/^(?:[ \\t]*\\n)+/,'').replace(/[ \\t\\n]+$/,'');
-}
-var LANG_SKIP={none:1,nohighlight:1,'no-highlight':1,'default':1,undefined:1,'null':1,notranslate:1,code:1,pre:1,wrap:1,block:1,line:1,lines:1,source:1,highlight:1,frame:1,terminal:1};
-function cleanLang(raw){
-  var s=String(raw||'').trim().toLowerCase();
-  if(!s||LANG_SKIP[s]||!/^[a-z0-9_+.#-]+$/.test(s))return '';
-  return s;
-}
-function langFromEl(el){
-  if(!el||el.nodeType!==1)return '';
-  var a=el.getAttribute('data-language')||el.getAttribute('data-lang')||el.getAttribute('data-code-language');
-  if(a){var ca=cleanLang(a);if(ca)return ca;}
-  var cls=typeof el.className==='string'?el.className:'';
-  if(!cls)return '';
-  var m=cls.match(/(?:^|\\s)(?:language|lang)-([A-Za-z0-9_+.#-]+)/i)
-     ||cls.match(/(?:^|\\s)highlight-source-([A-Za-z0-9_+.#-]+)/i)
-     ||cls.match(/(?:^|\\s)sourceCode\\s+([A-Za-z0-9_+.#-]+)/i)
-     ||cls.match(/brush:\\s*([A-Za-z0-9_+.#-]+)/i);
-  if(m){var cm=cleanLang(m[1]);if(cm)return cm;}
-  var hm=cls.match(/(?:^|\\s)highlight-([A-Za-z0-9_+.#-]+)/i);
-  if(hm){var ch=cleanLang(hm[1]);if(ch)return ch;}
-  return '';
-}
-function detectCodeLang(el){
-  var cand=langFromEl(el);
-  if(cand)return cand;
-  var cd=el.querySelector&&el.querySelector('code');
-  if(cd){cand=langFromEl(cd);if(cand)return cand;}
-  var p=el.parentElement;
-  for(var d=0;d<5&&p;d++,p=p.parentElement){
-    if(p.tagName==='ARTICLE'||p.tagName==='MAIN'||p.tagName==='BODY'||p.tagName==='SECTION')break;
-    cand=langFromEl(p);
-    if(cand)return cand;
-  }
-  return '';
-}
-var h1=document.querySelector('article h1,main h1,h1');
-var title=(h1&&h1.innerText&&h1.innerText.trim())||document.title||location.hostname||'Article';
-var cloneH1=clone.querySelector('h1');
-if(cloneH1&&visibleText(cloneH1,false).trim()===title&&cloneH1.parentNode){
-  removeNode(cloneH1);
-}
-var byMeta=document.querySelector('meta[name=\"author\"],[rel=\"author\"],.byline,.author');
-var byline=(byMeta&&(byMeta.content||byMeta.innerText)||'').trim().slice(0,120);
-var blocks=[];
-var walker=clone.querySelectorAll('h1,h2,h3,h4,p,li,blockquote,pre,.CodeMirror-code,.cm-content');
-for(var i=0;i<walker.length;i++){
-  var n=walker[i];
-  if(n.parentElement&&n.parentElement.closest&&n.parentElement.closest('blockquote,li,pre,.CodeMirror-code,.cm-content'))continue;
-  var rawTag=n.tagName.toLowerCase();
-  var isPre=(rawTag==='pre'||(n.matches&&n.matches('.CodeMirror-code,.cm-content')));
-  if(isPre&&isGutterCodeNode(n))continue;
-  if(isPre)markUnselectableInCode(n);
-  var t=isPre?trimCode(visibleText(n,true)):visibleText(n,false).trim();
-  if(!t)continue;
-  var links=[];
-  if(!isPre){
-    var la=n.querySelectorAll('a[href]');
-    for(var j=0;j<la.length;j++){
-      var lt=visibleText(la[j],false).trim();
-      if(lt&&la[j].href)links.push({text:lt,href:la[j].href});
-    }
-  }
-  var blk={tag:isPre?'pre':rawTag,text:t,links:links};
-  if(isPre){
-    var lang=detectCodeLang(origMap.get(n)||n);
-    if(lang)blk.lang=lang;
-  }
-  blocks.push(blk);
-}
-if(!blocks.length){
-  var rawTxt=visibleText(clone,false).trim();
-  if(rawTxt)blocks.push({tag:'p',text:rawTxt,links:[]});
-}
-if(renderOverlay){
-  var ov=document.createElement('div');
-  ov.id='__egfx_reader_root';
-  ov.style.cssText='position:fixed;inset:0;z-index:2147483640;overflow:auto;'
-    +'background:'+theme.bg+';color:'+theme.fg+';'
-    +'color-scheme:'+(theme.dark?'dark':'light')+';'
-    +'font:18px/1.72 '+theme.fontBody+';'
-    +'padding:42px 24px 80px;box-sizing:border-box;';
-  var rcss=document.createElement('style');
-  rcss.id='__egfx_reader_css';
-  rcss.textContent=''
-    +'#__egfx_reader_root{color-scheme:'+(theme.dark?'dark':'light')+'!important;'
-    +(theme.dark?'scrollbar-color:#546e7a '+theme.bg+'!important;':'')+'}'
-    +'#__egfx_reader_root header,#__egfx_reader_root header *{'
-    +'background:transparent!important;background-image:none!important;border-color:'+theme.border+'!important;box-shadow:none!important;}'
-    +'#__egfx_reader_root header h1{color:'+theme.fg+'!important;}'
-    +'#__egfx_reader_root .__egfx_reader_body,#__egfx_reader_root .__egfx_reader_body *{'
-    +'background:transparent!important;background-color:transparent!important;background-image:none!important;'
-    +'color:inherit!important;border-color:'+theme.border+'!important;'
-    +'box-shadow:none!important;float:none!important;position:static!important;'
-    +'max-width:100%%!important;box-sizing:border-box!important;}'
-    +'#__egfx_reader_root .__egfx_reader_body *::before,#__egfx_reader_root .__egfx_reader_body *::after{'
-    +'background:transparent!important;background-image:none!important;}'
-    +'#__egfx_reader_root .__egfx_reader_body a,#__egfx_reader_root .__egfx_reader_body a *{color:'+theme.accent+'!important;}'
-    +'#__egfx_reader_root .__egfx_reader_body p{margin:0 0 1.05em!important;}'
-    +'#__egfx_reader_root .__egfx_reader_body h2,#__egfx_reader_root .__egfx_reader_body h3{margin:1.5em 0 0.6em!important;line-height:1.3!important;}'
-    +'#__egfx_reader_root .__egfx_reader_body table{width:100%%!important;border-collapse:collapse!important;margin:1.2em 0!important;display:table!important;}'
-    +'#__egfx_reader_root .__egfx_reader_body th,#__egfx_reader_root .__egfx_reader_body td{border:1px solid '+theme.border+'!important;padding:8px 10px!important;text-align:left!important;}'
-    +'#__egfx_reader_root .__egfx_reader_body th{background:'+theme.surface+'!important;}'
-    +'#__egfx_reader_root .__egfx_reader_body pre,#__egfx_reader_root .__egfx_reader_body code{font-family:'+theme.fontMono+'!important;background:'+theme.surface+'!important;border-radius:4px!important;}'
-    +'#__egfx_reader_root .__egfx_reader_body pre{padding:12px 14px!important;overflow-x:auto!important;}'
-    +'#__egfx_reader_root .__egfx_reader_body code{padding:1px 5px!important;}'
-    +'#__egfx_reader_root .__egfx_reader_body pre code{padding:0!important;background:transparent!important;}'
-    +'#__egfx_reader_root .__egfx_reader_body blockquote{margin:1em 0!important;padding:4px 0 4px 16px!important;border-left:3px solid '+theme.accent+'!important;color:'+theme.muted+'!important;}'
-    +'#__egfx_reader_root .__egfx_reader_body img{height:auto!important;border-radius:6px!important;margin:0.8em 0!important;}';
-  ov.appendChild(rcss);
-  var inner=document.createElement('article');
-  inner.style.cssText='max-width:68ch;margin:0 auto;';
-  var hdr=document.createElement('header');
-  hdr.style.cssText='border-bottom:1px solid '+theme.border+';padding-bottom:16px;margin-bottom:24px;';
-  var hEl=document.createElement('h1');
-  hEl.style.cssText='margin:0 0 8px;font-size:1.7em;line-height:1.25;';
-  hEl.textContent=title;
-  hdr.appendChild(hEl);
-  var meta=document.createElement('div');
-  meta.style.cssText='font-size:0.8em;color:'+theme.muted+';';
-  meta.textContent=(byline?(byline+' · '):'')+(location.hostname||location.href)+' · Press R to exit Reader Mode';
-  hdr.appendChild(meta);
-  inner.appendChild(hdr);
-  var body=document.createElement('div');
-  body.className='__egfx_reader_body';
-  body.innerHTML=clone.innerHTML;
-  var styled=body.querySelectorAll('[style],[bgcolor],[width]');
-  for(var i=0;i<styled.length;i++){
-    styled[i].removeAttribute('bgcolor');
-    if(styled[i].tagName!=='IMG')styled[i].removeAttribute('width');
-    styled[i].style.color='';styled[i].style.background='';styled[i].style.backgroundColor='';styled[i].style.float='';styled[i].style.width='';
-  }
-  var imgs=body.querySelectorAll('img');
-  for(var i=0;i<imgs.length;i++){imgs[i].style.maxWidth='100%%';imgs[i].style.height='auto';}
-  var pres=body.querySelectorAll('pre,code');
-  for(var i=0;i<pres.length;i++){pres[i].style.fontFamily=theme.fontMono;pres[i].style.overflowX='auto';}
-  var as=body.querySelectorAll('a');
-  for(var i=0;i<as.length;i++){as[i].style.color=theme.accent;}
-  inner.appendChild(body);
-  ov.appendChild(inner);
-  document.documentElement.setAttribute('data-egfx-reader','1');
-  document.documentElement.style.overflow='hidden';
-  (document.body||document.documentElement).appendChild(ov);
-  if(window.__egfxBridge){window.__egfxBridge.applyDarkMode('light','native');}
-  return JSON.stringify({active:true,title:title,byline:byline,blocks:blocks.length});
-}
-return JSON.stringify({active:false,title:title,byline:byline,url:location.href,blocks:blocks});
-})(%s,%s);"
-   (if render-overlay "true" "false")
-   (json-encode theme-plist)))
+(defun egfx-browser--reader-insert-table (blk)
+  "Insert structured table block BLK as an aligned text table at point."
+  (let* ((caption (let ((c (plist-get blk :caption))) (and (stringp c) (string-trim c))))
+         (hdr-cnt (let ((h (plist-get blk :headerCount))) (if (integerp h) h 0)))
+         (raw-rows (let ((rs (plist-get blk :rows))) (and (listp rs) rs)))
+         (rows (cl-loop for r in raw-rows
+                        when (listp r)
+                        collect (mapcar (lambda (c) (if (stringp c) c "")) r)))
+         (ncols (cl-loop for r in rows maximize (length r) into m finally return (or m 0))))
+    (when (> ncols 0)
+      (when (and caption (not (string-empty-p caption)))
+        (insert (propertize caption 'face 'italic) "\n"))
+      (let ((widths (make-vector ncols 3)))
+        (dolist (r rows)
+          (let ((i 0))
+            (dolist (cell r)
+              (when (< i ncols)
+                (aset widths i (max (aref widths i) (min 48 (string-width cell)))))
+              (setq i (1+ i)))))
+        (let ((sep (concat "|"
+                           (mapconcat
+                            (lambda (w) (make-string (+ w 2) ?-))
+                            (append widths nil)
+                            "+")
+                           "|"))
+              (row-idx 0)
+              (total (length rows)))
+          (dolist (r rows)
+            (let ((line "|"))
+              (dotimes (i ncols)
+                (let* ((cell (or (nth i r) ""))
+                       (w (aref widths i))
+                       (pad (max 0 (- w (string-width cell)))))
+                  (setq line (concat line " " cell (make-string pad ?\s) " |"))))
+              (insert (propertize line 'face (if (< row-idx hdr-cnt)
+                                                 '(bold fixed-pitch)
+                                               'fixed-pitch))
+                      "\n")
+              (when (and (> hdr-cnt 0) (= row-idx (1- hdr-cnt)) (< (1+ row-idx) total))
+                (insert (propertize sep 'face '(shadow fixed-pitch)) "\n"))
+              (setq row-idx (1+ row-idx)))))
+        (insert "\n")))))
 
 (defun egfx-browser--render-reader-emacs-buffer (data)
   "Render extracted reader DATA plist inside a native Emacs buffer."
-  (let* ((title (or (plist-get data :title) "Article"))
-         (byline (or (plist-get data :byline) ""))
-         (url (or (plist-get data :url) ""))
-         (blocks (plist-get data :blocks))
+  (let* ((title (let ((tl (plist-get data :title)))
+                  (if (and (stringp tl) (not (string-empty-p (string-trim tl))))
+                      (string-trim tl)
+                    "Article")))
+         (byline (let ((b (plist-get data :byline))) (if (stringp b) (string-trim b) "")))
+         (published (let ((p (plist-get data :published))) (if (stringp p) (string-trim p) "")))
+         (url (let ((u (plist-get data :url))) (if (stringp u) (string-trim u) "")))
+         (blocks (let ((bs (plist-get data :blocks))) (and (listp bs) bs)))
          (buf (get-buffer-create (format "*Browser Reader: %s*" title))))
     (with-current-buffer buf
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert (propertize title 'face '(:height 1.35 :weight bold)) "\n")
-        (when (not (string-empty-p byline))
-          (insert (propertize byline 'face 'shadow) "\n"))
+        (let ((meta (string-join (cl-remove-if #'string-empty-p (list byline published)) " · ")))
+          (when (not (string-empty-p meta))
+            (insert (propertize meta 'face 'shadow) "\n")))
         (when (not (string-empty-p url))
           (insert (propertize url 'face 'link) "\n"))
         (insert (propertize (make-string 68 ?─) 'face 'shadow) "\n\n")
         (dolist (blk blocks)
-          (let ((tag (or (plist-get blk :tag) "p"))
-                (txt (or (plist-get blk :text) ""))
-                (links (plist-get blk :links)))
-            (pcase tag
-              ((or "h1" "h2" "h3" "h4")
-               (insert (propertize txt 'face '(:weight bold :height 1.12)) "\n\n"))
-              ("li"
-               (insert "  • " txt "\n"))
-              ("blockquote"
-               (insert (propertize (concat "  │ " txt) 'face 'font-lock-doc-face) "\n\n"))
-              ("pre"
-               (insert (propertize txt 'face 'fixed-pitch) "\n\n"))
-              (_
-               (let ((start (point)))
-                 (insert txt "\n\n")
-                 (save-excursion
-                   (fill-region start (point))))))
-            (dolist (lk links)
-              (let ((href (plist-get lk :href))
-                    (ltxt (plist-get lk :text)))
-                (when (and (stringp href) (not (string-empty-p href))
-                           (string-prefix-p "http" href))
-                  (insert "    ")
-                  (insert-text-button
-                   (format "[%s]" (if (and (stringp ltxt) (not (string-empty-p ltxt)))
-                                      ltxt href))
-                   'action (lambda (_btn) (egfx-browser-open href))
-                   'help-echo href
-                   'follow-link t)
-                  (insert "\n")))))))
+          (when (listp blk)
+            (let ((tag (let ((tg (plist-get blk :tag))) (if (stringp tg) tg "p")))
+                  (txt (let ((tx (plist-get blk :text))) (if (stringp tx) tx "")))
+                  (links (let ((ls (plist-get blk :links))) (and (listp ls) ls))))
+              (pcase tag
+                ((or "h1" "h2")
+                 (insert (propertize txt 'face '(:weight bold :height 1.18)) "\n\n"))
+                ("h3"
+                 (insert (propertize txt 'face '(:weight bold :height 1.1)) "\n\n"))
+                ((or "h4" "h5" "h6")
+                 (insert (propertize txt 'face 'bold) "\n\n"))
+                ("hr"
+                 (insert (propertize (make-string 48 ?─) 'face 'shadow) "\n\n"))
+                ("table"
+                 (egfx-browser--reader-insert-table blk))
+                ("li"
+                 (let* ((depth (let ((d (plist-get blk :depth))) (if (integerp d) (max 0 d) 0)))
+                        (marker (let ((m (plist-get blk :marker)))
+                                  (if (and (stringp m) (not (string-empty-p m))) m "•")))
+                        (cb (let ((c (plist-get blk :checkbox)))
+                              (if (and (stringp c) (not (string-empty-p c))) (concat c " ") ""))))
+                   (insert (make-string (* 2 (1+ depth)) ?\s) marker " " cb txt "\n")))
+                ("dt"
+                 (insert (propertize txt 'face 'bold) "\n"))
+                ("dd"
+                 (insert "    " txt "\n\n"))
+                ("callout"
+                 (let ((ctitle (let ((ct (plist-get blk :title))) (if (stringp ct) ct ""))))
+                   (when (not (string-empty-p ctitle))
+                     (insert (propertize (concat "  ┃ " ctitle) 'face '(bold font-lock-doc-face)) "\n"))
+                   (when (not (string-empty-p txt))
+                     (insert (propertize (concat "  ┃ " txt) 'face 'font-lock-doc-face) "\n"))
+                   (insert "\n")))
+                ("blockquote"
+                 (insert (propertize (concat "  │ " txt) 'face 'font-lock-doc-face) "\n\n"))
+                ("pre"
+                 (let ((lang (let ((l (plist-get blk :lang))) (if (stringp l) (string-trim l) ""))))
+                   (when (not (string-empty-p lang))
+                     (insert (propertize (format "[%s]\n" lang) 'face 'shadow)))
+                   (insert (propertize txt 'face 'fixed-pitch) "\n\n")))
+                ("img"
+                 (insert (propertize (format "[Image: %s]" txt) 'face 'shadow) "\n"))
+                (_
+                 (unless (string-empty-p (string-trim txt))
+                   (let ((start (point)))
+                     (insert txt "\n\n")
+                     (save-excursion
+                       (fill-region start (point)))))))
+              (dolist (lk links)
+                (when (listp lk)
+                  (let ((href (plist-get lk :href))
+                        (ltxt (plist-get lk :text)))
+                    (when (and (stringp href) (not (string-empty-p href))
+                               (string-prefix-p "http" href))
+                      (insert "    ")
+                      (insert-text-button
+                       (format "[%s]" (if (and (stringp ltxt) (not (string-empty-p ltxt)))
+                                          ltxt href))
+                       'action (lambda (_btn) (egfx-browser-open href))
+                       'help-echo href
+                       'follow-link t)
+                      (insert "\n")))))))))
       (special-mode)
       (visual-line-mode 1)
       (goto-char (point-min))
@@ -1884,17 +1645,21 @@ IN-EMACS (`C-u R'), extracts the article into a native Emacs buffer."
                   (face-foreground 'default nil t)
                   (if dark "#e5e7eb" "#1c1917"))
                (if dark "#e5e7eb" "#1c1917")))
-         (theme (list :bg bg
-                      :fg fg
-                      :dark (if dark t :json-false)
-                      :surface (if dark "rgba(255,255,255,0.06)" "rgba(0,0,0,0.04)")
-                      :muted (if dark "#9ca3af" "#57534e")
-                      :accent (if dark "#60a5fa" "#2563eb")
-                      :border (if dark "rgba(255,255,255,0.14)" "rgba(0,0,0,0.12)")
-                      :fontBody (egfx-browser--font-body-stack)
-                      :fontMono (egfx-browser--font-mono-stack))))
-    (egfx-browser-eval-js
-     (egfx-browser--reader-extract-script (not in-emacs) theme)
+         (theme (list (cons 'bg bg)
+                      (cons 'fg fg)
+                      (cons 'dark (if dark t :json-false))
+                      (cons 'surface (if dark "rgba(255,255,255,0.06)" "rgba(0,0,0,0.04)"))
+                      (cons 'muted (if dark "#9ca3af" "#57534e"))
+                      (cons 'accent (if dark "#60a5fa" "#2563eb"))
+                      (cons 'border (if dark "rgba(255,255,255,0.14)" "rgba(0,0,0,0.12)"))
+                      (cons 'fontBody (egfx-browser--font-body-stack))
+                      (cons 'fontMono (egfx-browser--font-mono-stack))))
+         (opts (if in-emacs
+                   '((mode . "reader-emacs"))
+                 (list (cons 'mode "reader-overlay")
+                       (cons 'theme theme)))))
+    (egfx-browser--clip-engine-eval
+     opts
      (lambda (ok val)
        (when (buffer-live-p buf)
          (with-current-buffer buf
