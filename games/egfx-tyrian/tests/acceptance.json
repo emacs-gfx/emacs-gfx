@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "load_path": [
+    ".",
+    "tests",
+    "../../packages/egfx",
+    "../egfx-game"
+  ]
+}

@@ -474,6 +474,7 @@
   (should (assq 'egfx-wgpu egfx-native-release-catalog))
   (should (assq 'egfx-retro egfx-native-release-catalog))
   (should (assq 'egfx-doom egfx-native-release-catalog))
+  (should (assq 'egfx-tyrian egfx-native-release-catalog))
   (should (assq 'egfx-bevy egfx-native-release-catalog))
   (should (equal (egfx-native-platform 'darwin "aarch64-apple-darwin23") "darwin-arm64"))
   (should (equal (egfx-native-platform 'darwin "x86_64-apple-darwin23") "darwin-x86_64"))
@@ -543,6 +544,7 @@
             (egfx-browser "2" "egfx-browser-webview")
             (egfx-retro   "1" "egfx-retro-native")
             (egfx-doom    "1" "egfx-doom-native")
+            (egfx-tyrian  "1" "egfx-tyrian-native")
             (egfx-bevy    "1" "egfx-bevy-native"))))
     (unwind-protect
         (progn

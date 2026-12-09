@@ -62,12 +62,15 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
     (egfx-doom
      :group game :native t :open egfx-doom-play :doctor egfx-doom-doctor :deps (egfx egfx-game)
      :summary "Native Doom engine embedded in Emacs")
+    (egfx-tyrian
+     :group game :native t :open egfx-tyrian-play :doctor egfx-tyrian-doctor :deps (egfx egfx-game)
+     :summary "Native OpenTyrian vertical shoot-'em-up embedded in Emacs")
     (egfx-bevy
      :group game :native t :open egfx-bevy-play :doctor nil :deps (egfx egfx-wgpu egfx-game)
      :summary "Native Bevy 3D ECS game runtime")
     (egfx-arcade
      :group game :native nil :open egfx-arcade :doctor nil
-     :deps (egfx egfx-game egfx-retro egfx-doom)
+     :deps (egfx egfx-game egfx-retro egfx-doom egfx-tyrian)
      :summary "Unified Emacs GFX game hub & boutique arcade"))
   "Catalog of official Emacs GFX packages managed by `egfx-install'.")
 
@@ -78,6 +81,7 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
     (egfx-browser :module "egfx-browser-webview" :version "2" :repo "emacs-gfx/egfx-browser")
     (egfx-retro   :module "egfx-retro-native"    :version "1" :repo "emacs-gfx/egfx-games")
     (egfx-doom    :module "egfx-doom-native"     :version "1" :repo "emacs-gfx/egfx-games")
+    (egfx-tyrian  :module "egfx-tyrian-native"   :version "1" :repo "emacs-gfx/egfx-games")
     (egfx-bevy    :module "egfx-bevy-native"     :version "1" :repo "emacs-gfx/egfx-games"))
   "Catalog of prebuilt `emacs-gfx' native modules for `egfx-install-native'."
   :type '(alist :key-type symbol :value-type plist)
