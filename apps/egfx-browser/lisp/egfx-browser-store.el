@@ -391,12 +391,72 @@ Each entry is `(KEY SYM TYPE CHOICES LABEL)'.")
     (let ((res (mapcar #'cdr scored)))
       (if (> (length res) lim) (cl-subseq res 0 lim) res))))
 
+(defun egfx-browser--store-host-of-url (url)
+  "Extract normalized lowercase hostname from URL or bare host, or nil."
+  (let ((s (string-trim (or url ""))))
+    (cond
+     ((string-empty-p s) nil)
+     ((string-match-p "\\`https?://" s)
+      (let ((h (url-host (url-generic-parse-url s))))
+        (and (stringp h) (not (string-empty-p h))
+             (string-trim (downcase h) "\\.+" "\\.+"))))
+     ((string-match-p "\\`\\.?[[:alnum:]_.:-]+\\'" s)
+      (let ((h (string-trim (downcase s) "\\.+" "\\.+")))
+        (when (string-match "\\`\\([^:]+\\):[0-9]+\\'" h)
+          (setq h (match-string 1 h)))
+        (unless (string-empty-p h) h)))
+     (t nil))))
+
+(defun egfx-browser--store-domain-matches-p (host domain)
+  "Return non-nil when HOST equals DOMAIN or is a subdomain of DOMAIN."
+  (let ((h (egfx-browser--store-host-of-url host))
+        (d (egfx-browser--store-host-of-url domain)))
+    (and h d
+         (or (string= h d)
+             (string-suffix-p (concat "." d) h)))))
+
 (defun egfx-browser--store-history-delete (url)
   "Remove a single history entry matching URL."
   (let ((db (egfx-browser--store-db)))
     (if db
         (sqlite-execute db "DELETE FROM history WHERE url = ?" (list url))
       (remhash url (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path)) :history)))))
+
+(defun egfx-browser--store-history-delete-domain (domain)
+  "Delete all history entries whose URL host matches DOMAIN or a subdomain.
+Return the number of deleted entries."
+  (let ((d (egfx-browser--store-host-of-url domain)))
+    (if (not d)
+        0
+      (let ((db (egfx-browser--store-db)))
+        (if db
+            (let* ((rows (sqlite-select db "SELECT url FROM history"))
+                   (matched nil))
+              (dolist (r rows)
+                (let ((u (car r)))
+                  (when (and (stringp u)
+                             (egfx-browser--store-domain-matches-p u d))
+                    (push u matched))))
+              (when matched
+                (sqlite-transaction db)
+                (condition-case err
+                    (progn
+                      (dolist (u matched)
+                        (sqlite-execute db "DELETE FROM history WHERE url = ?" (list u)))
+                      (sqlite-commit db))
+                  (error
+                   (ignore-errors (sqlite-rollback db))
+                   (signal (car err) (cdr err)))))
+              (length matched))
+          (let* ((ht (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path)) :history))
+                 (matched nil))
+            (maphash (lambda (u _v)
+                       (when (and (stringp u)
+                                  (egfx-browser--store-domain-matches-p u d))
+                         (push u matched)))
+                     ht)
+            (dolist (u matched) (remhash u ht))
+            (length matched)))))))
 
 (defun egfx-browser--store-history-clear (&optional spec)
   "Clear history entries according to SPEC and return count deleted.
@@ -1095,6 +1155,20 @@ ORIGIN had any persisted site preferences."
         (egfx-browser--store-site-row-put origin nil nil))
       (and had t))))
 
+(defun egfx-browser--store-site-reset-domain (domain)
+  "Remove all persisted `site_prefs' rows whose host matches DOMAIN or subdomain.
+Return the list of cleared origin strings."
+  (let ((d (egfx-browser--store-host-of-url domain))
+        (cleared nil))
+    (when d
+      (dolist (pl (egfx-browser--store-site-prefs-all))
+        (let ((orig (plist-get pl :origin)))
+          (when (and (stringp orig)
+                     (egfx-browser--store-domain-matches-p orig d))
+            (when (egfx-browser--store-site-reset orig)
+              (push orig cleared))))))
+    (nreverse cleared)))
+
 ;; ---------------------------------------------------------------------------
 ;; Tier-1 Global Preferences Persistence (3-Way Baseline Merge)
 ;; ---------------------------------------------------------------------------
@@ -1345,16 +1419,27 @@ Returns the number of cleared persisted entries."
       (plist-put (egfx-browser--store-mem-state (egfx-browser--store-path)) :downloads nil))))
 
 ;; ---------------------------------------------------------------------------
-;; Named Tab Sessions
+;; Named Tab Sessions (Global across Profiles — stored in default DB)
 ;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--store-session-dir ()
+  "Return the storage directory for cross-profile named tab sessions.
+Sessions carry an explicit `:profile' column per tab and live in the default
+profile store so switching `egfx-browser-active-profile' never hides saved
+sessions (explicit `egfx-browser--store-dir-override' is still honored)."
+  (if (and (stringp egfx-browser--store-dir-override)
+           (not (string-empty-p egfx-browser--store-dir-override)))
+      egfx-browser--store-dir-override
+    (egfx-browser--store-default-dir)))
 
 (defun egfx-browser--store-session-save (name entries)
   "Persist ordered list of tab ENTRIES under session NAME."
-  (let ((sname (if (and (stringp name) (not (string-empty-p (string-trim name))))
-                   (string-trim name)
-                 "default"))
-        (now (float-time))
-        (db (egfx-browser--store-db)))
+  (let* ((egfx-browser--store-dir-override (egfx-browser--store-session-dir))
+         (sname (if (and (stringp name) (not (string-empty-p (string-trim name))))
+                    (string-trim name)
+                  "default"))
+         (now (float-time))
+         (db (egfx-browser--store-db)))
     (if db
         (progn
           (sqlite-transaction db)
@@ -1388,12 +1473,9 @@ Returns the number of cleared persisted entries."
                           :sessions)))
     (length entries)))
 
-(defun egfx-browser--store-session-load (name)
-  "Return ordered list of saved tab plists for session NAME."
-  (let ((sname (if (and (stringp name) (not (string-empty-p (string-trim name))))
-                   (string-trim name)
-                 "default"))
-        (db (egfx-browser--store-db)))
+(defun egfx-browser--store-session-load-current-db (sname)
+  "Load session SNAME from the currently selected store DB."
+  (let ((db (egfx-browser--store-db)))
     (if db
         (mapcar (lambda (r)
                   (list :url (nth 0 r)
@@ -1415,8 +1497,25 @@ Returns the number of cleared persisted entries."
                        (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path))
                                   :sessions))))))
 
-(defun egfx-browser--store-session-names ()
-  "Return list of saved session names."
+(defun egfx-browser--store-session-load (name)
+  "Return ordered list of saved tab plists for session NAME.
+Reads from the global default session store first, falling back to a legacy
+non-default profile DB if present."
+  (let* ((sname (if (and (stringp name) (not (string-empty-p (string-trim name))))
+                    (string-trim name)
+                  "default"))
+         (primary (let ((egfx-browser--store-dir-override (egfx-browser--store-session-dir)))
+                    (egfx-browser--store-session-load-current-db sname))))
+    (or primary
+        (unless (and (stringp egfx-browser--store-dir-override)
+                     (not (string-empty-p egfx-browser--store-dir-override)))
+          (let ((cur-path (egfx-browser--store-path))
+                (def-path (expand-file-name "browser.sqlite" (egfx-browser--store-default-dir))))
+            (unless (equal cur-path def-path)
+              (egfx-browser--store-session-load-current-db sname)))))))
+
+(defun egfx-browser--store-session-names-current-db ()
+  "Return saved session names from the currently selected store DB."
   (let ((db (egfx-browser--store-db)))
     (if db
         (mapcar #'car
@@ -1427,15 +1526,40 @@ Returns the number of cleared persisted entries."
                             :sessions))
         (sort names #'string<)))))
 
+(defun egfx-browser--store-session-names ()
+  "Return sorted list of saved session names (global store + legacy fallback)."
+  (let ((names (let ((egfx-browser--store-dir-override (egfx-browser--store-session-dir)))
+                 (egfx-browser--store-session-names-current-db))))
+    (unless (and (stringp egfx-browser--store-dir-override)
+                 (not (string-empty-p egfx-browser--store-dir-override)))
+      (let ((cur-path (egfx-browser--store-path))
+            (def-path (expand-file-name "browser.sqlite" (egfx-browser--store-default-dir))))
+        (unless (equal cur-path def-path)
+          (dolist (n (egfx-browser--store-session-names-current-db))
+            (cl-pushnew n names :test #'equal)))))
+    (sort (copy-sequence names) #'string<)))
+
 (defun egfx-browser--store-session-delete (name)
-  "Delete saved session NAME."
-  (let ((sname (or name "default"))
-        (db (egfx-browser--store-db)))
-    (if db
-        (sqlite-execute db "DELETE FROM sessions WHERE name = ?" (list sname))
-      (remhash sname
-               (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path))
-                          :sessions)))))
+  "Delete saved session NAME from the global store (and legacy profile DB if any)."
+  (let ((sname (or name "default")))
+    (let ((egfx-browser--store-dir-override (egfx-browser--store-session-dir)))
+      (let ((db (egfx-browser--store-db)))
+        (if db
+            (sqlite-execute db "DELETE FROM sessions WHERE name = ?" (list sname))
+          (remhash sname
+                   (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path))
+                              :sessions)))))
+    (unless (and (stringp egfx-browser--store-dir-override)
+                 (not (string-empty-p egfx-browser--store-dir-override)))
+      (let ((cur-path (egfx-browser--store-path))
+            (def-path (expand-file-name "browser.sqlite" (egfx-browser--store-default-dir))))
+        (unless (equal cur-path def-path)
+          (let ((db (egfx-browser--store-db)))
+            (if db
+                (sqlite-execute db "DELETE FROM sessions WHERE name = ?" (list sname))
+              (remhash sname
+                       (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path))
+                                  :sessions)))))))))
 
 (provide 'egfx-browser-store)
 ;;; egfx-browser-store.el ends here

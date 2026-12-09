@@ -16,7 +16,7 @@
 | 焦点与透传 | 无感自动切入输入框 + 原生 IME；给网页让出单键快捷键 | 自动切换；`i`/`M-i` 进输入框；`C-z` 透传；`ESC`/`C-g` 返回 | `egfx-browser-focus-input`, `egfx-browser-toggle-passthrough`, `egfx-browser-focus-emacs` | `egfx-browser-auto-focus` |
 | 键盘浏览与查找 | 无鼠标 Link Hints、滚动、缩放、计数页内查找 | `f`, `F`, `y f`, `j/k/SPC`, `+/-`/`0`, `/`, `N`/`P` | `egfx-browser-hint-follow`, `egfx-browser-find`, `egfx-browser-zoom-in` | `egfx-browser-hint-chars`, `egfx-browser-hints-on-scroll`, `egfx-browser-zoom-step` |
 | 书签、历史与下载 | 内置 SQLite 持久化、Netscape HTML 互通、下载管线 | `b`, `B`, `H`, `D` | `egfx-browser-bookmark-toggle`, `egfx-browser-bookmarks`, `egfx-browser-history`, `egfx-browser-downloads` | `egfx-browser-profile-directory`, `egfx-browser-download-directory` |
-| 隐私、无痕与多 Profile | 无痕标签、多账号隔离 Profile、广告拦截、UA/代理、清数据 | `E`, `A`（`a/t/i/s/c/X/P/O/N/L/K/u/p/r/R`） | `egfx-browser-open-private`, `egfx-browser-open-in-profile`, `egfx-browser-profile-switch`, `egfx-browser-adblock-toggle-site`, `egfx-browser-clear-data` | `egfx-browser-profiles-root`, `egfx-browser-active-profile`, `egfx-browser-adblock-enabled`, `egfx-browser-proxy`, `egfx-browser-user-agent` |
+| 隐私、无痕与多 Profile | 无痕标签、多账号隔离 Profile、单站清数据 / 遗忘站点、HttpOnly Cookie 检视、桌面登录态导入、广告拦截、UA/代理 | `E`, `A`（`c/x/D/a/r/R/X/P/O/N/L/K/I/B/S/F/M/t/i/s/u/p`） | `egfx-browser-open-private`, `egfx-browser-clear-site-data`, `egfx-browser-forget-site`, `egfx-browser-clear-data`, `egfx-browser-site-cookies`, `egfx-browser-open-in-profile`, `egfx-browser-profile-switch` | `egfx-browser-profiles-root`, `egfx-browser-active-profile`, `egfx-browser-adblock-enabled`, `egfx-browser-proxy`, `egfx-browser-user-agent` |
 | 页面增强 | 自适应配色、阅读模式、自定义 UserScripts / UserStyles | `d`, `R`, `m`, `G u`, `G U` | `egfx-browser-color-scheme-toggle`, `egfx-browser-reader-mode`, `egfx-browser-userscripts-reload` | `egfx-browser-color-scheme`, `egfx-browser-dark-reader`, `egfx-browser-userscripts-directory`, `egfx-browser-userscripts`, `egfx-browser-userstyles` |
 | 导出与调试 | 打印、PDF、可视/整页截图、DevTools、Console REPL、源码 | `G`（`p/P/s/h/v/c/d/i`）, `I`, `<f12>` | `egfx-browser-export-pdf`, `egfx-browser-screenshot`, `egfx-browser-console`, `egfx-browser-view-source`, `egfx-browser-page-info` | `egfx-browser-console-max-entries` |
 | Emacs 生态融合 | `browse-url` 分流、`bookmark.el`、Org/MD 剪藏、Emacs 编文本框 | `e`, `y o`, `y m`, `y l`, `G b`, `C-x r m`/`b` | `egfx-browser-edit-field`, `egfx-browser-clip-org`, `egfx-browser-clip-markdown`, `egfx-browser-browse-url-install` | `egfx-browser-browse-url-rules`, `egfx-browser-clip-org-file`, `egfx-browser-edit-default-mode` |
@@ -140,9 +140,10 @@
 
 | 前缀与连按 | 命令 | 说明 |
 | --- | --- | --- |
-| `M s` / `M r` / `M l` / `M d` | `session-save` / `restore` / `list` / `delete` | 保存、懒恢复、列出、删除命名标签会话 |
+| `M s` / `M r` / `M l` / `M d` | `session-save` / `restore` / `list` / `delete` | 保存、懒恢复、列出、删除全局标签会话（跨 Profile 的 URL 布局） |
+| `A c` / `A x` / `A D` | `site-cookies` / `clear-site-data` / `forget-site` | 检视当前站 Cookie（含 `HttpOnly`）与存储 / 清除单站数据 / 遗忘单站（数据+历史+覆写） |
+| `A X` | `clear-data` | 按类型与时间清理当前 Profile 全部浏览数据 |
 | `A a` / `A t` / `A i` / `A s` | `adblock-toggle-site` / `toggle` / `import-file` / `status` | 单站暂停广告拦截 / 全局开关 / 导入规则文件 / 查看状态 |
-| `A c` / `A X` | `site-cookies` / `clear-data` | 查看当前站点 Cookie 与存储 / 按类型与时间清理浏览数据 |
 | `A P` / `A O` / `A N` / `A L` / `A K` | `profile-switch` / `open-in-profile` / `create` / `list` / `delete` | 切换默认 Profile / 在指定 Profile 开页 / 新建 / 列出 / 删除 |
 | `A I` / `A B` / `A S` / `A F` / `A M` | `import-site-cookies` / `import-browser-cookies` / `sync-domain-cookies` / `import-cookies-file` / `import-browser-bookmarks` | 复用桌面浏览器登录态（当前站 / 指定范围 / 常用域名 / 文件）与导入书签 |
 | `A u` / `A p` / `A r` / `A R` | `set-user-agent` / `set-proxy` / `permissions` / `reset-permissions` | 切换 User-Agent / 设置代理 / 查看与重置站点权限 |
@@ -159,17 +160,17 @@
 ### 4.1 多 Profile 隔离与无痕浏览（最容易被忽略的强功能）
 
 **Profile 是什么？**
-每个 Profile 拥有**完全独立**的一套数据目录：
+每个 Profile 拥有**完全独立**的一套数据隔离边界：
 - 独立的系统 WebView Cookie、LocalStorage、IndexedDB 与 HTTP 缓存（同时登录个人号与公司号互不干扰）；
-- 独立的 `browser.sqlite` 数据库（书签、浏览历史、缩放记忆、站点权限与会话完全隔离）。
+- 独立的 `browser.sqlite` 数据库（书签、浏览历史、缩放与暗色/字体覆写、站点权限、下载记录与广告放行名单完全隔离）。
 
-默认名为 `"default"`（存放在 `egfx-browser-profile-directory`），其余命名 Profile 存放在 `egfx-browser-profiles-root/<名称>/`。
+默认名为 `"default"`（存放在 `egfx-browser-profile-directory`），其余命名 Profile 存放在 `egfx-browser-profiles-root/<名称>/`。标签会话（Tab Sessions，记录各标签 URL 与所属 Profile）统一保存在全局默认库里，切换 Profile 不会让已保存的标签会话消失。
 
 **日常怎么用？**
 1. **新建一个工作 Profile**：按 `A N`（或 `M-x egfx-browser-profile-create`），输入名称如 `work`。
 2. **临时在 `work` 里打开某个站点**（不影响当前默认 Profile）：按 `A O`（`egfx-browser-open-in-profile`），选 `work` 并输入网址。新标签的 Tab 栏和地址栏都会标出 `[work]`，里面登录的公司账号与个人标签完全隔离。
 3. **把后续所有新标签都切到 `work`**：按 `A P`（`egfx-browser-profile-switch`）选 `work`。以后按 `t` 打开的新标签默认都归属 `work`；随时再按 `A P` 切回 `default`。
-4. **查看 / 删除 Profile**：按 `A L` 列出全部 Profile；先关掉该 Profile 的打开标签后，按 `A K` 删除目录与数据（`default` 受保护不可删除）。
+4. **查看 / 删除 Profile**：按 `A L` 列出全部 Profile；先关掉该 Profile 的打开标签后，按 `A K` 同时删除 Profile 目录与底层 OS WebView 数据容器（`default` 受保护不可删除，重建同名 Profile 不会复活旧登录态）。
 5. **配合 `browse-url` 自动分流**：在 Emacs 配置里按域名自动进对应 Profile（见 4.6 节）。
 6. **一次性无痕访问**：按 `E`（`egfx-browser-open-private`）开 `PRIV` 标签，使用纯内存临时存储，不写入历史、Cookie、缩放、下载记录与会话，关闭即清空。
 
@@ -187,10 +188,12 @@
 5. **一键导入 Chrome / Arc / Edge / Brave 书签（`A M` / `M-x egfx-browser-import-browser-bookmarks`）**：直接读取明文 JSON 书签文件并保留目录标签，不弹钥匙串授权。
 6. **边界说明**：macOS 上首次解密 Chromium Cookie 会弹一次系统钥匙串授权（`Chrome Safe Storage` 等），密钥只驻留内存且不打印明文；导入为单向快照并在 Profile 内持久化，无痕标签（`PRIV`）拒绝导入持久化桌面 Cookie；极少数绑定浏览器设备指纹的站点仍需在 `egfx-browser` 内登录一次。
 
-### 4.2 命名会话（`M`）与内存休眠（`z`）
+### 4.2 标签会话（`M`）与内存休眠（`z`）
+
+标签会话（Tab Sessions）记录的是一组打开的标签页 URL、固定状态与各自所属 Profile（全局可见，与网页登录态 Cookie / Auth Session 相互独立）。
 
 - **自动保存**：`egfx-browser-auto-save-session` 默认开启，退出 Emacs 时自动把所有非无痕标签保存到 `"default"` 会话；下次启动运行 `M r` 选 `default` 即可恢复，且**只立即加载当前活动页，其余标签全部懒挂载，打开几十个标签也不卡不占内存**。
-- **按项目存多组标签**：例如查资料开了 8 个网页，按 `M s` 存为 `"research"`；切走做别的后，随时按 `M r` 选 `"research"` 一键找回。
+- **按项目存多组标签**：例如查资料开了 8 个网页，按 `M s` 存为 `"research"`；切走做别的后，无论当前激活哪个 Profile，随时按 `M r` 选 `"research"` 都能一键找回。
 - **手动/自动休眠**：对占内存的后台网页按 `z` 立即释放原生 WebView 进程（保留 URL、标题、缩放和滚动位置，切回或按 `g` 秒醒）；或配置 `(setq egfx-browser-auto-suspend-minutes 30)` 自动休眠超过 30 分钟未看的非固定静音标签。
 
 ### 4.3 原生广告与追踪拦截（`A`）
@@ -204,11 +207,16 @@
 (setq egfx-browser-adblock-custom-rules '("||tracker.example.com^" "@@||good.example.com^"))
 ```
 
-### 4.4 User-Agent、代理与清理浏览数据（`A`）
+### 4.4 单站数据清理、遗忘站点、整 Profile 清理与网络设置（`A`、`I`）
 
+隐私菜单（`A`）与页面信息卡（`I`）明确区分**单站点操作**与**整个 Profile 操作**：
+
+- **检视当前站 Cookie 与存储（`A c` 或 `I` → `c`）**：直接读取系统原生 Cookie 存储（完整列出 `HttpOnly`、`Secure`、`Session` 标记）与 `localStorage` / `sessionStorage` 键数，底部提供单键操作 `c`（清除当前站数据）、`F`（遗忘当前站）与 `X`（清理整个 Profile 数据）。
+- **清除当前站数据（`A x` / `M-x egfx-browser-clear-site-data`）**：只清除目标站点的 Cookie（含 `HttpOnly`）、HTTP 缓存与 Web Storage（`localStorage`、IndexedDB、Service Worker），保留浏览历史与暗色/字体/缩放等浏览器覆写，不影响其他站点。
+- **彻底遗忘当前站（`A D`、`I` → `X` 或在 `*Browser History*` 中按 `F` / `M-x egfx-browser-forget-site`）**：对应 Firefox 的「遗忘此站点」，一次性清除当前 Profile 下该域名及其子域名的网站数据、严格域名边界匹配的历史记录，以及全部站点覆写（缩放、暗色、自定义字体、权限与广告放行名单）。
+- **清理整个 Profile 浏览数据（`A X` / `M-x egfx-browser-clear-data`）**：按范围（`cookies+cache+storage` / `cache` / `cookies` / `history` / `storage` / `downloads` / `permissions` / `zoom` / `site-prefs` / `all`，选 `all` 时一并清空广告放行名单）与时间窗（1 小时 / 24 小时 / 7 天 / 全部）同步清理当前 Profile 的 SQLite 与原生 WebView 存储。
 - **切换 User-Agent**：按 `A u`（`C-u A u` 全局生效），内置 `default`、`chrome-desktop`、`safari-macos`、`firefox-desktop`、`iphone-safari`、`android-chrome` 预设，也支持自定义字符串。切换 UA 时自动清理过期 HTTP 缓存并保留 Cookie 登录态。
 - **配置代理**：按 `A p` 或设置 `egfx-browser-proxy`（支持 `nil` 系统默认、`"direct"` 直连、`http://127.0.0.1:7890`、`socks5://127.0.0.1:1080`），对新开标签生效。
-- **清理浏览数据**：按 `A X` 选择清理范围（`all` / `history` / `cookies` / `cache` / `storage` / `cookies+cache+storage` / `downloads` / `permissions` / `zoom` / `site-prefs`）与时间范围（全部 / 1 小时 / 24 小时 / 7 天），同步清理 SQLite 与原生 WebView 存储。
 
 ### 4.5 三层设置体系、UserScripts、暗色模式与阅读模式
 
@@ -259,7 +267,7 @@ console.log("egfx-browser userscript active");
 所有内置管理器统一遵守 `j` / `k` 上下移动、`RET` / `o` 打开或切换，绝不把 `j`/`k` 绑定到删除：
 
 - **`*Browser Bookmarks*`（`B`）**：`RET`/`o` 打开、`T` 后台打开、`e` 编辑、`d` 删除、`w` 复制 URL、`/` 过滤、`I` 导入 Chrome/Firefox/Safari HTML 书签、`E` 导出 HTML。
-- **`*Browser History*`（`H`）**：`RET`/`o` 打开、`T` 后台打开、`d` 删除单条、`w` 复制 URL、`/` 过滤、`C` 按天或按域名清理历史。
+- **`*Browser History*`（`H`）**：`RET`/`o` 打开、`T` 后台打开、`d` 删除单条、`F` 遗忘该站点、`w` 复制 URL、`/` 过滤、`C` 按天或按域名清理历史。
 - **`*Browser Tabs*` 侧边栏（`v` / `s-b`）**：`j`/`k` 移动、`RET`/`SPC` 切换、`d` 关闭、`x` 固定、`m` 静音、`z` 休眠、`q`/`v`/`ESC` 收起；同时完整继承主浏览器快捷键（光标在侧边栏时按 `?`/`o`/`t`/`u`/`l`/`r`/`g`/`M`/`A`/`G`/`s-1..9` 自动作用于主浏览器窗）。
 - **悬浮 Tab 卡片（`'popover` / `'compact` 下按 `v` 或 `M p`）**：默认开启实时模糊搜索（`egfx-browser-popover-auto-search`，支持多词、子序列与中文输入法），`↑`/`↓`/`C-n`/`C-p` 无闪烁移动、`RET` 打开、`M-1..9` 直跳、`C-k` 关闭、`M-p` 固定、`C-t` 新建、`ESC` 关闭。
 - **`*Browser Downloads*`（`D`）**：`RET`/`o` 在 Emacs 打开文件、`d` 打开所在 Dired 目录、`x` 取消下载、`c` 清除已完成记录。

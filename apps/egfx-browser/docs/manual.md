@@ -16,7 +16,7 @@ This manual is structured for both **human users** and **AI agents**: start with
 | Focus & Passthrough | Automatic input focus + native OS IME; single-key web-app passthrough | Automatic; `i`/`M-i` input; `C-z` passthrough; `ESC`/`C-g` exit | `egfx-browser-focus-input`, `egfx-browser-toggle-passthrough`, `egfx-browser-focus-emacs` | `egfx-browser-auto-focus` |
 | Keyboard Browsing & Find | Prefix-free Link Hints, scrolling, per-origin zoom, counted in-page find | `f`, `F`, `y f`, `j/k/SPC`, `+/-`/`0`, `/`, `N`/`P` | `egfx-browser-hint-follow`, `egfx-browser-find`, `egfx-browser-zoom-in` | `egfx-browser-hint-chars`, `egfx-browser-hints-on-scroll`, `egfx-browser-zoom-step` |
 | Library & Downloads | Built-in SQLite store, Netscape HTML bookmarks, download manager | `b`, `B`, `H`, `D` | `egfx-browser-bookmark-toggle`, `egfx-browser-bookmarks`, `egfx-browser-history`, `egfx-browser-downloads` | `egfx-browser-profile-directory`, `egfx-browser-download-directory` |
-| Privacy, Profiles & Login Reuse | Incognito tabs, isolated multi-profiles, Chrome/Arc/Edge/Brave/Firefox cookie & bookmark import, `cookies.txt`/`storageState.json`, native adblock, UA/proxy | `E`, `A` (`a/t/i/s/c/X/P/O/N/L/K/I/B/S/F/M/u/p/r/R`) | `egfx-browser-open-private`, `egfx-browser-open-in-profile`, `egfx-browser-profile-switch`, `egfx-browser-import-site-cookies`, `egfx-browser-import-browser-cookies`, `egfx-browser-import-cookies-file`, `egfx-browser-import-browser-bookmarks` | `egfx-browser-profiles-root`, `egfx-browser-active-profile`, `egfx-browser-cookie-import-browser`, `egfx-browser-cookie-import-profile`, `egfx-browser-cookie-sync-domains`, `egfx-browser-adblock-enabled`, `egfx-browser-proxy` |
+| Privacy, Profiles & Login Reuse | Incognito tabs, isolated multi-profiles, per-site data clear / forget site, HttpOnly cookie inspector, desktop cookie & bookmark import, native adblock, UA/proxy | `E`, `A` (`c/x/D/a/r/R/X/P/O/N/L/K/I/B/S/F/M/t/i/s/u/p`) | `egfx-browser-open-private`, `egfx-browser-clear-site-data`, `egfx-browser-forget-site`, `egfx-browser-clear-data`, `egfx-browser-site-cookies`, `egfx-browser-open-in-profile`, `egfx-browser-profile-switch`, `egfx-browser-import-site-cookies` | `egfx-browser-profiles-root`, `egfx-browser-active-profile`, `egfx-browser-cookie-import-browser`, `egfx-browser-cookie-import-profile`, `egfx-browser-cookie-sync-domains`, `egfx-browser-adblock-enabled`, `egfx-browser-proxy` |
 | Page Enhancement | Adaptive color scheme, Reader Mode, native UserScripts & UserStyles | `d`, `R`, `m`, `G u`, `G U` | `egfx-browser-color-scheme-toggle`, `egfx-browser-reader-mode`, `egfx-browser-userscripts-reload` | `egfx-browser-color-scheme`, `egfx-browser-dark-reader`, `egfx-browser-userscripts-directory`, `egfx-browser-userscripts`, `egfx-browser-userstyles` |
 | Export & DevTools | Native print, PDF export, viewport/full PNG, DevTools, Console REPL, Source | `G` (`p/P/s/h/v/c/d/i`), `I`, `<f12>` | `egfx-browser-export-pdf`, `egfx-browser-screenshot`, `egfx-browser-console`, `egfx-browser-view-source`, `egfx-browser-page-info` | `egfx-browser-console-max-entries` |
 | Emacs Ecosystem | `browse-url` routing, `bookmark.el`, Org/Markdown clipping, Edit with Emacs | `e`, `y o`, `y m`, `y l`, `G b`, `C-x r m`/`b` | `egfx-browser-edit-field`, `egfx-browser-clip-org`, `egfx-browser-clip-markdown`, `egfx-browser-browse-url-install` | `egfx-browser-browse-url-rules`, `egfx-browser-clip-org-file`, `egfx-browser-edit-default-mode` |
@@ -135,9 +135,10 @@ Every browser window keeps **strictly one top toolbar row** (`header-line-format
 
 | Keys | Command | Description |
 | --- | --- | --- |
-| `M s` / `M r` / `M l` / `M d` | `session-save` / `restore` / `list` / `delete` | Save, lazily restore, list, or delete named sessions |
+| `M s` / `M r` / `M l` / `M d` | `session-save` / `restore` / `list` / `delete` | Save, lazily restore, list, or delete global tab sessions (URL layout across profiles) |
+| `A c` / `A x` / `A D` | `site-cookies` / `clear-site-data` / `forget-site` | Inspect site cookies (incl. `HttpOnly`) & storage / clear this site data / forget site (data + history + overrides) |
+| `A X` | `clear-data` | Clear browsing data across the active profile by scope & time |
 | `A a` / `A t` / `A i` / `A s` | `adblock-toggle-site` / `toggle` / `import-file` / `status` | Pause site adblock / toggle global / import EasyList / status |
-| `A c` / `A X` | `site-cookies` / `clear-data` | Inspect cookies & storage / clear browsing data by scope & time |
 | `A P` / `A O` / `A N` / `A L` / `A K` | `profile-switch` / `open-in-profile` / `create` / `list` / `delete` | Switch active profile / open tab in profile / create / list / delete |
 | `A I` / `A B` / `A S` / `A F` / `A M` | `import-site-cookies` / `import-browser-cookies` / `sync-domain-cookies` / `import-cookies-file` / `import-browser-bookmarks` | Reuse desktop logins (current site / browser scope / domain list / file) or import Chromium bookmarks |
 | `A u` / `A p` / `A r` / `A R` | `set-user-agent` / `set-proxy` / `permissions` / `reset-permissions` | Set User-Agent / proxy / view or reset site permissions |
@@ -153,12 +154,12 @@ Every browser window keeps **strictly one top toolbar row** (`header-line-format
 
 ### 4.1 Multi-Profile Isolation & Private Tabs (`A`, `E`)
 
-Each named profile gets completely separate OS WebView cookies/cache/storage and its own `browser.sqlite` database (bookmarks, history, zoom, site permissions, sessions). `"default"` maps to `egfx-browser-profile-directory`; additional profiles live under `egfx-browser-profiles-root/<name>/`.
+Each named profile gets completely separate OS WebView cookies/cache/storage and its own `browser.sqlite` database (bookmarks, history, zoom, site overrides, permissions, downloads, adblock allowlist). `"default"` maps to `egfx-browser-profile-directory`; additional profiles live under `egfx-browser-profiles-root/<name>/`. Saved Tab Sessions (URL layouts) are stored globally in the default profile database while recording each tab's profile name, so switching `egfx-browser-active-profile` never hides saved tab sessions.
 
 - **Create a profile**: `A N` (`M-x egfx-browser-profile-create`) → enter e.g. `work`.
 - **Open one isolated tab in `work`**: `A O` (`M-x egfx-browser-open-in-profile`) → choose `work` + URL. Both the tab bar and address bar display `[work]`.
 - **Switch default profile for new tabs**: `A P` (`M-x egfx-browser-profile-switch`) → choose `work` (or back to `default`).
-- **List / Delete**: `A L` lists profiles; close tabs using a profile first, then `A K` deletes it (`"default"` cannot be deleted).
+- **List / Delete**: `A L` lists profiles; close tabs using a profile first, then `A K` deletes both the profile directory and its OS WebView data store (`"default"` cannot be deleted).
 - **Ephemeral Private (Incognito) tab**: press `E` (`egfx-browser-open-private`) for a `PRIV` tab backed by non-persistent OS storage that writes nothing to SQLite or the closed-tab stack.
 
 ### 4.1.1 Reusing Desktop Browser Logins & Bookmarks (`A I`, `A B`, `A S`, `A F`, `A M`)
@@ -172,18 +173,25 @@ Each `egfx-browser` profile uses its own native WebView data store (`WKWebsiteDa
 - **Desktop Chromium bookmarks (`A M` / `M-x egfx-browser-import-browser-bookmarks`)**: Imports plain-JSON bookmarks from Chrome/Arc/Edge/Brave/Chromium/Vivaldi with folder tags and zero Keychain prompt.
 - **Security & scope notes**: On macOS, decrypting Chromium cookies prompts native macOS Keychain once for `<Browser> Safe Storage`; keys stay only in session memory and cookie values are never logged. Imports are one-way snapshots persisted inside `egfx-browser`'s profile store and are refused inside private (`PRIV`) tabs. Sites relying purely on device-bound credentials may still require one sign-in inside `egfx-browser`.
 
-### 4.2 Named Sessions (`M`) & RAM Hibernation (`z`)
+### 4.2 Tab Sessions (`M`) & RAM Hibernation (`z`)
+
+Tab Sessions record open tab URLs, pinned state, and per-tab profile names globally (independent of login cookies/auth sessions, which live inside each Profile's OS WebView store).
 
 - When `egfx-browser-auto-save-session` is non-nil (default), exiting Emacs saves open non-private tabs to `"default"`. Run `M r` to restore lazily (only the active tab mounts immediately).
-- Save topic-specific tab groups with `M s` (e.g. `"work"`, `"reading"`), inspect with `M l`, remove with `M d`.
+- Save topic-specific tab groups with `M s` (e.g. `"work"`, `"reading"`), inspect with `M l`, remove with `M d`. All saved sessions stay visible regardless of the active profile.
 - Press `z` to release a tab's WebView process immediately (revisit or press `g` to wake), or set `egfx-browser-auto-suspend-minutes` to automatically suspend idle hidden tabs.
 
-### 4.3 Native Content Blocking, User-Agent, Proxy & Clear Data (`A`)
+### 4.3 Site Data Inspection, Per-Site & Profile Cleanup, Adblock & Network (`A`, `I`)
 
+The privacy menu (`A`) and Page Info card (`I`) distinguish **This Site** actions from **Active Profile** actions:
+
+- **Inspect Site Cookies & Storage (`A c` or `I` → `c`)**: Queries the native OS cookie store (exposing `HttpOnly`, `Secure`, and `Session` cookies) alongside `localStorage` and `sessionStorage` counts, with one-key actions for `Clear Site Data` (`c`), `Forget Site` (`F`), and `Clear Profile Data` (`X`).
+- **Clear This Site Data (`A x` / `M-x egfx-browser-clear-site-data`)**: Removes cookies (including `HttpOnly`), HTTP cache, and Web Storage (`localStorage`, IndexedDB, Service Workers) for the target site/root domain only, keeping browsing history and browser overrides untouched.
+- **Forget This Site (`A D`, `I` → `X`, or `F` in `*Browser History*` / `M-x egfx-browser-forget-site`)**: Complete domain erasure in the active profile: clears native website data, all history entries under the domain and its subdomains (strict host boundary), and all persisted site overrides (zoom, dark mode, custom font, permissions, adblock allowlist).
+- **Clear Active Profile Data (`A X` / `M-x egfx-browser-clear-data`)**: Clears selected scopes (`cookies+cache+storage`, `cache`, `cookies`, `history`, `storage`, `downloads`, `permissions`, `zoom`, `site-prefs`, or `all`, which also clears the profile's adblock allowlist) across `hour`, `day`, `week`, or `all time` in both SQLite and native WebView storage for the active profile.
 - **Adblock**: Enabled by default (`egfx-browser-adblock-enabled`), compiling to native WebKit bytecode on macOS/Linux and targeted per-domain `WebResourceRequested` filters on Windows. Press `A a` to pause/resume on the current domain, `A t` globally, `A i` to import an EasyList or hosts `.txt` file.
 - **User-Agent (`A u`, `C-u` global)**: Pick from `egfx-browser-user-agent-presets` or enter a custom string; switching UA automatically invalidates stale HTTP cache while preserving cookies and logins.
 - **Proxy (`A p`)**: Configure `"direct"`, `http://host:port`, `https://host:port`, or `socks5://host:port` for new views.
-- **Clear Data (`A X`)**: Clear selected types (`all`, `history`, `cookies`, `cache`, `storage`, `downloads`, `permissions`, `zoom`, `site-prefs`) across `all`, `hour`, `day`, or `week` in both SQLite and native WebView storage.
 
 ### 4.4 Three-Tier Settings, UserScripts, Adaptive Dark Mode & Reader Mode
 
@@ -220,7 +228,7 @@ Each `egfx-browser` profile uses its own native WebView data store (`WKWebsiteDa
 All list buffers use `j` / `k` for navigation and `RET` / `o` to open or switch:
 
 - `*Browser Bookmarks*` (`B`): `RET`/`o` open, `T` background, `e` edit, `d` delete, `w` copy URL, `/` filter, `I` import Netscape HTML, `E` export HTML.
-- `*Browser History*` (`H`): `RET`/`o` open, `T` background, `d` delete, `w` copy URL, `/` filter, `C` clear history.
+- `*Browser History*` (`H`): `RET`/`o` open, `T` background, `d` delete, `F` forget site, `w` copy URL, `/` filter, `C` clear history.
 - `*Browser Tabs*` (`v`): `RET`/`o` switch, `z` suspend, `x` pin, `m` mute, `d` close, `u` undo close, `S` save session, `R` restore session.
 - `*Browser Downloads*` (`D`): `RET`/`o` open file, `d` Dired, `x` cancel, `c` clear finished.
 - `*Browser Console*` (`G c`): `e`/`RET` evaluate JS expression, `/` filter logs, `c` clear logs.

@@ -461,7 +461,9 @@ Return `(BUFFER . PALETTE)'."
         (insert (propertize (concat (make-string (- card-w 2) ?─) "\n")
                             'face `(:background ,bg :foreground ,sep :extend t)))
         (insert (propertize " " 'face `(:background ,bg :box (:line-width (0 . 4) :color ,bg))))
-        (let ((all-acts (append actions
+        (let ((col 1)
+              (max-col (- card-w 2))
+              (all-acts (append actions
                                 (when (functionp buffer-fn)
                                   (list (list "E" "Full"
                                               (lambda ()
@@ -488,7 +490,8 @@ Return `(BUFFER . PALETTE)'."
                                                             :box (:line-width (0 . 4) :color ,bg)))
                           (propertize (concat " " lbl "  ")
                                       'face `(:background ,bg :foreground ,fgd
-                                                          :box (:line-width (0 . 4) :color ,bg))))))
+                                                          :box (:line-width (0 . 4) :color ,bg)))))
+                   (pw (string-width pill)))
               (add-text-properties
                0 (length pill)
                (list 'mouse-face `(:background ,sel-bg :foreground ,fg
@@ -496,7 +499,12 @@ Return `(BUFFER . PALETTE)'."
                      'help-echo (format "%s (%s)" lbl k)
                      'keymap amap)
                pill)
-              (insert pill))))
+              (when (and (> col 1) (> (+ col pw) max-col))
+                (insert (propertize "\n" 'face `(:background ,bg :extend t))
+                        (propertize " " 'face `(:background ,bg :box (:line-width (0 . 4) :color ,bg))))
+                (setq col 1))
+              (insert pill)
+              (setq col (+ col pw)))))
         (goto-char (point-min))))
     (cons buf pal)))
 

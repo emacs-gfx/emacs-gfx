@@ -3302,5 +3302,207 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
         (kill-buffer b1-dup))
       (kill-buffer b1))))
 
+(ert-deftest egfx-browser-test-clear-site-data-and-forget-site ()
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      (let ((b-www (egfx-browser-open "https://www.alpha.example/a"))
+            (b-sub (egfx-browser-open "https://sub.alpha.example/b"))
+            (b-evil (egfx-browser-open "https://evil-alpha.example/c"))
+            (b-q (egfx-browser-open "https://beta.example/d?next=https://alpha.example/")))
+        (with-current-buffer b-www
+          (egfx-browser-zoom-in)
+          (egfx-browser-color-scheme-toggle)
+          (egfx-browser-adblock-toggle-site)
+          (egfx-browser--store-permission-set "https://www.alpha.example" "camera" 'allow))
+        (with-current-buffer b-evil
+          (egfx-browser-zoom-in)
+          (egfx-browser-adblock-toggle-site)
+          (egfx-browser--store-permission-set "https://evil-alpha.example" "camera" 'allow))
+        ;; 1. `egfx-browser-clear-site-data' clears only website data for root domain `alpha.example',
+        ;;    preserving history and browser-side overrides.
+        (setq calls nil)
+        (let ((res (with-current-buffer b-www
+                     (egfx-browser-clear-site-data))))
+          (should (equal (plist-get res :domain) "alpha.example"))
+          (should (equal (plist-get res :origin) "https://www.alpha.example"))
+          (should (plist-get res :native-cleared))
+          (should (eq (plist-get res :native-status) 'ok))
+          (let ((c (cl-find-if (lambda (x) (eq (nth 1 x) 'clear-site-data)) calls)))
+            (should c)
+            (should (equal (nth 1 (nth 2 c)) "https://www.alpha.example"))
+            (should (equal (nth 2 (nth 2 c)) "alpha.example"))
+            (should (equal (nth 3 (nth 2 c)) "all"))
+            (funcall emit b-www (list :type 'site-data-cleared :id (nth 0 (nth 2 c)) :ok t :error "")))
+          ;; History and overrides untouched by clear-site-data
+          (should (= (length (egfx-browser-history-list)) 4))
+          (should (plist-get (egfx-browser-state b-www) :adblock-site-allowed)))
+        ;; 2. `egfx-browser-forget-site' clears native data + strict domain history + all site overrides
+        ;;    while leaving `evil-alpha.example' and `beta.example?next=https://alpha.example/' intact.
+        (setq calls nil)
+        (let ((res (with-current-buffer b-www
+                     (egfx-browser-forget-site))))
+          (should (equal (plist-get res :domain) "alpha.example"))
+          (should (= (plist-get res :history) 2))
+          (should (>= (plist-get res :site-overrides) 1))
+          (should (= (plist-get res :adblock) 1))
+          (should (plist-get res :native-cleared))
+          (let ((c (cl-find-if (lambda (x) (eq (nth 1 x) 'clear-site-data)) calls)))
+            (should c)
+            (should (equal (nth 2 (nth 2 c)) "alpha.example"))
+            (funcall emit b-www (list :type 'site-data-cleared :id (nth 0 (nth 2 c)) :ok t :error "")))
+          ;; Strict domain boundary: evil-alpha.example and query-param URL survive
+          (let ((urls (mapcar (lambda (h) (plist-get h :url)) (egfx-browser-history-list))))
+            (should (= (length urls) 2))
+            (should (member "https://evil-alpha.example/c" urls))
+            (should (member "https://beta.example/d?next=https://alpha.example/" urls)))
+          ;; alpha.example overrides cleared; evil-alpha.example overrides preserved
+          (should (= (plist-get (egfx-browser-state b-www) :zoom) 1.0))
+          (should-not (plist-get (egfx-browser-state b-www) :adblock-site-allowed))
+          (should (plist-get (egfx-browser-state b-evil) :adblock-site-allowed))
+          (let ((perms (egfx-browser-permissions)))
+            (should (= (length perms) 1))
+            (should (equal (caar (car perms)) "https://evil-alpha.example"))))
+        ;; 3. `*Browser History*' binds `F' to `egfx-browser-history-forget-site-at-point'
+        (should (eq (lookup-key egfx-browser-history-mode-map (kbd "F"))
+                    #'egfx-browser-history-forget-site-at-point))
+        (let ((hbuf (egfx-browser-history t)))
+          (with-current-buffer hbuf
+            (goto-char (point-min))
+            (while (and (not (eobp))
+                        (not (string-match-p "evil-alpha\\.example"
+                                             (or (tabulated-list-get-id) ""))))
+              (forward-line 1))
+            (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+              (egfx-browser-history-forget-site-at-point))))
+        (let ((urls (mapcar (lambda (h) (plist-get h :url)) (egfx-browser-history-list))))
+          (should (equal urls '("https://beta.example/d?next=https://alpha.example/"))))
+        ;; 4. Private tab `clear-site-data' targets only its own ephemeral canvas
+        (let* ((priv (egfx-browser-open-private "https://secret.example/login"))
+               (pcv (buffer-local-value 'egfx-browser--canvas priv)))
+          (setq calls nil)
+          (with-current-buffer priv
+            (let ((res (egfx-browser-clear-site-data)))
+              (should (plist-get res :native-cleared))
+              (let ((sc (cl-remove-if-not (lambda (x) (eq (nth 1 x) 'clear-site-data)) calls)))
+                (should (= (length sc) 1))
+                (should (eq (car (car sc)) pcv)))))
+          (kill-buffer priv))
+        (kill-buffer b-www)
+        (kill-buffer b-sub)
+        (kill-buffer b-evil)
+        (kill-buffer b-q))
+      ;; 5. No open non-private tab reports `no-live-view'
+      (let ((res (egfx-browser-clear-site-data "orphan.example")))
+        (should-not (plist-get res :native-cleared))
+        (should (eq (plist-get res :native-status) 'no-live-view))))))
+
+(ert-deftest egfx-browser-test-native-cookies-inspector-and-profile-delete-store ()
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      ;; 1. Native `get-cookies' surfaces HttpOnly cookies in Site Cookies card & buffer
+      (let ((buf (egfx-browser-open "https://app.cookie.example/dashboard")))
+        (with-current-buffer buf
+          (let ((card-text nil))
+            (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                      ((symbol-function 'egfx-browser--popup-show-info-card)
+                       (lambda (&rest plist)
+                         (let ((r (egfx-browser--info-card-render
+                                   (plist-get plist :title)
+                                   (plist-get plist :subtitle)
+                                   (plist-get plist :sections)
+                                   (plist-get plist :actions)
+                                   (plist-get plist :buffer-fn)
+                                   68)))
+                           (with-current-buffer (car r)
+                             (setq card-text (buffer-string)))
+                           (car r)))))
+              (let ((egfx-browser-panel-style 'popup))
+                (setq calls nil)
+                (call-interactively #'egfx-browser-site-cookies)
+                (let* ((gc (cl-find-if (lambda (c) (eq (nth 1 c) 'get-cookies)) calls))
+                       (ev (cl-find-if (lambda (c) (eq (nth 1 c) 'eval-js)) calls))
+                       (gid (and gc (nth 0 (nth 2 gc))))
+                       (eid (and ev (nth 0 (nth 2 ev)))))
+                  (should (integerp gid))
+                  (should (equal (nth 1 (nth 2 gc)) "cookie.example"))
+                  (should (integerp eid))
+                  (funcall emit buf
+                           (list :type 'cookies-list :id gid :ok t :error ""
+                                 :json "[{\"name\":\"SESSDATA\",\"domain\":\".cookie.example\",\"path\":\"/\",\"secure\":true,\"httpOnly\":true,\"session\":true,\"expires\":0,\"valueLen\":32},{\"name\":\"theme\",\"domain\":\"app.cookie.example\",\"path\":\"/\",\"secure\":false,\"httpOnly\":false,\"session\":false,\"expires\":1900000000,\"valueLen\":4}]"))
+                  (funcall emit buf
+                           (list :type 'js-result :id eid :ok t
+                                 :value "{\"cookie\":\"theme=dark\",\"localStorage\":4,\"sessionStorage\":2}"))
+                  (should (stringp card-text))
+                  (should (string-match-p "2 cookies (1 HttpOnly)" card-text))
+                  (should (string-match-p "SESSDATA" card-text))
+                  (should (string-match-p "HttpOnly, Secure, Session" card-text))
+                  (should (string-match-p "4 key(s)" card-text))
+                  (should (string-match-p "Clear Site Data" card-text))
+                  (should (string-match-p "Forget Site" card-text))))))
+          ;; 2. `egfx-browser-clear-data 'all' also clears persisted adblock allowlist
+          (should (egfx-browser-adblock-toggle-site))
+          (should (plist-get (egfx-browser-state) :adblock-site-allowed))
+          (let ((cleared (egfx-browser-clear-data 'all nil)))
+            (should (= (plist-get cleared :adblock) 1)))
+          (should-not (plist-get (egfx-browser-state) :adblock-site-allowed)))
+        (kill-buffer buf))
+      ;; 3. `egfx-browser-profile-delete' cleans OS-level persistent store for the profile
+      (let* ((wdir (egfx-browser-profile-create "ephem-clean"))
+             (deleted-stores nil))
+        (cl-letf (((symbol-function 'egfx-browser--delete-profile-store)
+                   (lambda (dir) (push dir deleted-stores) t)))
+          (should (egfx-browser-profile-delete "ephem-clean"))
+          (should (= (length deleted-stores) 1))
+          (should (equal (directory-file-name (expand-file-name (car deleted-stores)))
+                         (directory-file-name (expand-file-name wdir)))))))))
+
+(ert-deftest egfx-browser-test-global-sessions-across-profiles-and-page-info ()
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness _calls _emit
+      (egfx-browser-profile-create "work")
+      (let ((b1 (egfx-browser-open "https://home.example/"))
+            (b2 (egfx-browser-open-in-profile "work" "https://corp.example/")))
+        (with-current-buffer b1
+          (egfx-browser--store-permission-set "https://home.example" "camera" 'allow)
+          ;; Page Info surfaces remembered permissions and unified site actions
+          (let ((card-text nil))
+            (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                      ((symbol-function 'egfx-browser--popup-show-info-card)
+                       (lambda (&rest plist)
+                         (let ((r (egfx-browser--info-card-render
+                                   (plist-get plist :title)
+                                   (plist-get plist :subtitle)
+                                   (plist-get plist :sections)
+                                   (plist-get plist :actions)
+                                   (plist-get plist :buffer-fn)
+                                   68)))
+                           (with-current-buffer (car r)
+                             (setq card-text (buffer-string)))
+                           (car r)))))
+              (let ((egfx-browser-panel-style 'popup))
+                (call-interactively #'egfx-browser-page-info)
+                (should (string-match-p "camera=allow" card-text))
+                (should (string-match-p "Cookies & Data" card-text))
+                (should (string-match-p "Reset Overrides" card-text))
+                (should (string-match-p "Forget Site" card-text)))))
+          ;; Full buffer mode also shows remembered permissions
+          (egfx-browser-page-info t)
+          (with-current-buffer "*egfx-browser-info*"
+            (should (string-match-p "Permissions:.*camera=allow" (buffer-string)))))
+        ;; Save tab session under default profile, then switch to "work" profile:
+        ;; saved tab session MUST remain visible, restorable, and deletable globally.
+        (should (= (egfx-browser-session-save "cross-prof") 2))
+        (kill-buffer b1)
+        (kill-buffer b2)
+        (egfx-browser-profile-switch "work")
+        (should (member "cross-prof" (egfx-browser-session-list)))
+        (let ((restored (egfx-browser-session-restore "cross-prof")))
+          (should (= (length restored) 2))
+          (should (member "default" (mapcar (lambda (b) (plist-get (egfx-browser-state b) :profile)) restored)))
+          (should (member "work" (mapcar (lambda (b) (plist-get (egfx-browser-state b) :profile)) restored)))
+          (dolist (b restored) (when (buffer-live-p b) (kill-buffer b))))
+        (should (egfx-browser-session-delete "cross-prof"))
+        (should-not (member "cross-prof" (egfx-browser-session-list)))))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

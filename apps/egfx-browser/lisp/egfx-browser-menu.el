@@ -416,7 +416,7 @@ centering, and revealing it in a single atomic paint."
 ;; ---------------------------------------------------------------------------
 
 (transient-define-prefix egfx-browser-session-menu ()
-  "Manage `egfx-browser' tab UI styles and named sessions (direct prefix `M')."
+  "Manage `egfx-browser' tab UI styles and global tab sessions (direct prefix `M')."
   [["Tab UI Layout (M ...)"
     ("y" egfx-browser-tab-style-set
      :description egfx-browser--menu-tab-style-label)
@@ -426,7 +426,7 @@ centering, and revealing it in a single atomic paint."
      :description egfx-browser--menu-header-line-label)
     ("<" "Move tab left ([ T / M-S-<left>)" egfx-browser-tab-move-left)
     (">" "Move tab right (] T / M-S-<right>)" egfx-browser-tab-move-right)]
-   ["Named Sessions"
+   ["Tab Sessions (URL layout, global)"
     ("s" "Save current tabs as session" egfx-browser-session-save)
     ("r" "Restore saved session (lazy)" egfx-browser-session-restore)
     ("l" "List saved sessions" egfx-browser-session-list)
@@ -435,32 +435,34 @@ centering, and revealing it in a single atomic paint."
   (egfx-browser--menu-setup 'egfx-browser-session-menu))
 
 (transient-define-prefix egfx-browser-privacy-menu ()
-  "Manage privacy, content blocking, profiles, User-Agent, and proxy (`A')."
-  [["Content Blocker & Data (A ...)"
+  "Manage per-site data, active profile isolation, login import, and network (`A')."
+  [["This Site (A ...)"
+    ("c" "Site cookies & storage" egfx-browser-site-cookies)
+    ("x" "Clear this site data" egfx-browser-clear-site-data)
+    ("D" "Forget this site (all)" egfx-browser-forget-site)
     ("a" egfx-browser-adblock-toggle-site
      :description egfx-browser--menu-adblock-label)
-    ("t" "Toggle adblock globally" egfx-browser-adblock-toggle)
-    ("i" "Import EasyList / hosts file" egfx-browser-adblock-import-file)
-    ("s" "Show adblock status" egfx-browser-adblock-status)
-    ("c" "Inspect site cookies & storage" egfx-browser-site-cookies)
-    ("X" "Clear browsing data" egfx-browser-clear-data)]
-   ["Profiles (isolated cookies + DB)"
+    ("r" "Remembered permissions" egfx-browser-permissions)
+    ("R" "Reset site permissions" egfx-browser-reset-permissions)]
+   ["Active Profile (isolated)"
+    ("X" "Clear profile browsing data" egfx-browser-clear-data)
     ("P" "Switch active profile" egfx-browser-profile-switch)
     ("O" "Open tab in profile" egfx-browser-open-in-profile)
     ("N" "Create new profile" egfx-browser-profile-create)
     ("L" "List profiles" egfx-browser-profile-list)
-    ("K" "Delete profile" egfx-browser-profile-delete)]
-   ["Reuse Desktop Logins & Import"
+    ("K" "Delete profile" egfx-browser-profile-delete)]]
+  [["Reuse Desktop Logins & Import"
     ("I" "Import current site cookies (Chrome...)" egfx-browser-import-site-cookies)
     ("B" "Import browser cookies (Chrome/Arc/...)" egfx-browser-import-browser-cookies)
     ("S" "Sync configured domain cookies" egfx-browser-sync-domain-cookies)
     ("F" "Import cookies.txt / storageState" egfx-browser-import-cookies-file)
     ("M" "Import Chrome/Firefox bookmarks" egfx-browser-import-browser-bookmarks)]
-   ["Network & Permissions"
+   ["Content Blocker & Network"
+    ("t" "Toggle adblock globally" egfx-browser-adblock-toggle)
+    ("i" "Import EasyList / hosts file" egfx-browser-adblock-import-file)
+    ("s" "Show adblock status" egfx-browser-adblock-status)
     ("u" "Set User-Agent (C-u global)" egfx-browser-set-user-agent)
-    ("p" "Set HTTP / SOCKS5 proxy" egfx-browser-set-proxy)
-    ("r" "Show remembered permissions" egfx-browser-permissions)
-    ("R" "Reset site permissions" egfx-browser-reset-permissions)]]
+    ("p" "Set HTTP / SOCKS5 proxy" egfx-browser-set-proxy)]]
   (interactive)
   (egfx-browser--menu-setup 'egfx-browser-privacy-menu))
 

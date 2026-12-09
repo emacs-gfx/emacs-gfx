@@ -13,6 +13,7 @@
 (require 'subr-x)
 (require 'tabulated-list)
 (require 'egfx-browser-store)
+(require 'egfx-browser-privacy)
 (require 'egfx-browser-popup)
 
 (declare-function egfx-browser--hub-open "egfx-browser-hub" (section &optional interactive-p))
@@ -310,6 +311,7 @@ Return the count of imported bookmarks."
     (define-key map (kbd "j") #'next-line)
     (define-key map (kbd "k") #'previous-line)
     (define-key map (kbd "d") #'egfx-browser-history-delete-at-point)
+    (define-key map (kbd "F") #'egfx-browser-history-forget-site-at-point)
     (define-key map (kbd "w") #'egfx-browser-history-copy-url-at-point)
     (define-key map (kbd "s") #'egfx-browser-history-filter)
     (define-key map (kbd "/") #'egfx-browser-history-filter)
@@ -377,6 +379,31 @@ returns its buffer."
     (egfx-browser--store-history-delete url)
     (egfx-browser--history-refresh-buffer)
     (message "Deleted history entry: %s" url)))
+
+(defun egfx-browser-history-forget-site-at-point ()
+  "Forget all data, history, and overrides for the site on the current line."
+  (interactive)
+  (let ((url (tabulated-list-get-id)))
+    (unless (and (stringp url) (not (string-empty-p url)))
+      (user-error "No history entry on this line"))
+    (let ((dom (egfx-browser--privacy-root-domain url)))
+      (unless dom
+        (user-error "History entry has no HTTP(S) domain to forget: %s" url))
+      (when (called-interactively-p 'any)
+        (unless (y-or-n-p
+                 (format "Forget \"%s\" (cookies, cache, storage, history, site overrides)? "
+                         dom))
+          (user-error "Forget site canceled")))
+      (let ((res (egfx-browser-forget-site dom)))
+        (egfx-browser--history-refresh-buffer)
+        (when (called-interactively-p 'any)
+          (message "Forgot %s (history=%d overrides=%d adblock=%d native=%s)"
+                   dom
+                   (plist-get res :history)
+                   (plist-get res :site-overrides)
+                   (plist-get res :adblock)
+                   (plist-get res :native-status)))
+        res))))
 
 (defun egfx-browser-history-copy-url-at-point ()
   "Copy the history URL on the current line to the kill ring."

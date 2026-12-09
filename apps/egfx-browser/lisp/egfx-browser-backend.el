@@ -19,6 +19,7 @@
 (declare-function egfx-browser--native-engine "egfx-browser-webview" ())
 (declare-function egfx-browser--native-capabilities "egfx-browser-webview" ())
 (declare-function egfx-browser--native-register-egfx "egfx-browser-webview" (abi-handle))
+(declare-function egfx-browser--native-delete-profile-store "egfx-browser-webview" (profile-dir))
 
 (defvar egfx-browser--native-module-file nil
   "Explicit path to the compiled `egfx-browser-webview' dynamic module, or nil.")
@@ -167,6 +168,18 @@ Optional FEATURES overrides `system-configuration-features' for testing."
        (fboundp 'egfx-browser--native-available-p)
        (egfx-browser--native-available-p)
        t))
+
+(defun egfx-browser--delete-profile-store (profile-dir)
+  "Delete the OS-level persistent WebView data store for PROFILE-DIR.
+Returns non-nil when removed or cleaned, nil when unavailable."
+  (when (and (stringp profile-dir) (not (string-empty-p profile-dir))
+             (not noninteractive)
+             (display-graphic-p))
+    (ignore-errors (egfx-browser--load-module))
+    (when (fboundp 'egfx-browser--native-delete-profile-store)
+      (ignore-errors
+        (egfx-browser--native-delete-profile-store
+         (directory-file-name (expand-file-name profile-dir)))))))
 
 (defun egfx-browser--native-ready-p (&optional frame)
   "Return non-nil when `egfx' containers and WebView are usable on FRAME."

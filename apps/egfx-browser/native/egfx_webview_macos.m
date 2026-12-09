@@ -532,10 +532,14 @@ egfx_uuid_from_profile (const char *profile_dir)
 	uint64_t h1 = 14695981039346656037ULL;
 	uint64_t h2 = 1099511628211ULL ^ 0x9e3779b97f4a7c15ULL;
 	if (profile_dir) {
-		for (const unsigned char *p = (const unsigned char *) profile_dir; *p; p++) {
-			h1 ^= (uint64_t) *p;
+		size_t len = strlen(profile_dir);
+		while (len > 1 && profile_dir[len - 1] == '/')
+			len--;
+		for (size_t i = 0; i < len; i++) {
+			unsigned char ch = (unsigned char) profile_dir[i];
+			h1 ^= (uint64_t) ch;
 			h1 *= 1099511628211ULL;
-			h2 ^= (uint64_t) (*p + 31u);
+			h2 ^= (uint64_t) (ch + 31u);
 			h2 *= 1099511628211ULL;
 		}
 	}
@@ -2529,8 +2533,8 @@ const char *
 egfx_wv_capabilities (void)
 {
 	if (@available(macOS 14.0, *))
-		return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,cookies,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools,scroll-wheel";
-	return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,cookies,user-agent,user-scripts,color-scheme,print,pdf,screenshot,devtools,scroll-wheel";
+		return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,clear-site-data,cookies,get-cookies,delete-profile-store,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools,scroll-wheel";
+	return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,clear-site-data,cookies,get-cookies,user-agent,user-scripts,color-scheme,print,pdf,screenshot,devtools,scroll-wheel";
 }
 
 static NSSet<NSString *> *
@@ -3513,6 +3517,262 @@ egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoch)
 			}];
 		} else {
 			[store removeDataOfTypes:types modifiedSince:since completionHandler:^{}];
+		}
+		return true;
+	}
+}
+
+bool
+egfx_wv_clear_site_data (egfx_wv_t *wv, int64_t req_id,
+                         const char *origin, const char *domain,
+                         const char *types_csv)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	char target[256];
+	if (!((domain && domain[0] && egfx_wv_extract_host(domain, target, sizeof target))
+	      || (origin && origin[0] && egfx_wv_extract_host(origin, target, sizeof target))))
+		return false;
+	@autoreleasepool {
+		WKWebsiteDataStore *store = wv->webview.configuration.websiteDataStore;
+		if (!store)
+			return false;
+		NSMutableSet<NSString *> *types = [NSMutableSet set];
+		bool want_all = (!types_csv || !types_csv[0] || strstr(types_csv, "all") != NULL);
+		bool want_cookies = want_all || (types_csv && strstr(types_csv, "cookies") != NULL);
+		bool want_cache = want_all || (types_csv && strstr(types_csv, "cache") != NULL);
+		bool want_storage = want_all || (types_csv && strstr(types_csv, "storage") != NULL);
+		if (want_all) {
+			[types unionSet:[WKWebsiteDataStore allWebsiteDataTypes]];
+		} else {
+			if (want_cookies)
+				[types addObject:WKWebsiteDataTypeCookies];
+			if (want_cache) {
+				[types addObject:WKWebsiteDataTypeDiskCache];
+				[types addObject:WKWebsiteDataTypeMemoryCache];
+				[types addObject:WKWebsiteDataTypeOfflineWebApplicationCache];
+				if (@available(macOS 11.3, *))
+					[types addObject:WKWebsiteDataTypeFetchCache];
+			}
+			if (want_storage) {
+				[types addObject:WKWebsiteDataTypeLocalStorage];
+				[types addObject:WKWebsiteDataTypeSessionStorage];
+				[types addObject:WKWebsiteDataTypeIndexedDBDatabases];
+				[types addObject:WKWebsiteDataTypeWebSQLDatabases];
+			}
+		}
+		EgfxWKDelegate *del = wv->delegate;
+		if (types.count == 0) {
+			if (req_id > 0) {
+				dispatch_async(dispatch_get_main_queue(), ^{
+					egfx_wv_t *live = del.owner;
+					if (live && !live->destroyed && live->cbs.on_site_data_cleared)
+						live->cbs.on_site_data_cleared(live->cb_ctx, req_id, true, "");
+				});
+			}
+			return true;
+		}
+		NSString *matchDomain = [NSString stringWithUTF8String:target];
+		if (!matchDomain || matchDomain.length == 0)
+			return false;
+		dispatch_group_t grp = dispatch_group_create();
+
+		/* 1. Remove matching WKWebsiteDataRecords (cache, storage, cookies). */
+		dispatch_group_enter(grp);
+		[store fetchDataRecordsOfTypes:types
+		             completionHandler:^(NSArray<WKWebsiteDataRecord *> *records) {
+			NSMutableArray<WKWebsiteDataRecord *> *matched = [NSMutableArray array];
+			const char *dom_c = matchDomain.UTF8String;
+			for (WKWebsiteDataRecord *rec in records) {
+				const char *dn = rec.displayName.UTF8String;
+				if (dn && egfx_wv_domain_matches(dn, dom_c))
+					[matched addObject:rec];
+			}
+			if (matched.count > 0) {
+				dispatch_group_enter(grp);
+				[store removeDataOfTypes:types
+				          forDataRecords:matched
+				       completionHandler:^{
+					dispatch_group_leave(grp);
+				}];
+			}
+			dispatch_group_leave(grp);
+		}];
+
+		/* 2. Also remove matching cookies directly from WKHTTPCookieStore so
+		   localhost / IP / freshly injected HttpOnly cookies are always wiped. */
+		WKHTTPCookieStore *cookieStore = want_cookies ? store.httpCookieStore : nil;
+		if (cookieStore) {
+			dispatch_group_enter(grp);
+			[cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+				const char *dom_c = matchDomain.UTF8String;
+				for (NSHTTPCookie *c in cookies) {
+					const char *cd = c.domain.UTF8String;
+					if (cd && egfx_wv_domain_matches(cd, dom_c)) {
+						dispatch_group_enter(grp);
+						[cookieStore deleteCookie:c completionHandler:^{
+							dispatch_group_leave(grp);
+						}];
+					}
+				}
+				dispatch_group_leave(grp);
+			}];
+		}
+
+		if (want_cache)
+			wv->cache_flush_pending++;
+		EgfxWKWebView *captured_view = want_cache ? wv->webview : nil;
+		dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
+			if (captured_view)
+				egfx_macos_finish_cache_flush(captured_view);
+			if (req_id > 0) {
+				egfx_wv_t *live = del.owner;
+				if (live && !live->destroyed && live->cbs.on_site_data_cleared)
+					live->cbs.on_site_data_cleared(live->cb_ctx, req_id, true, "");
+			}
+		});
+		return true;
+	}
+}
+
+bool
+egfx_wv_get_cookies (egfx_wv_t *wv, int64_t req_id, const char *url_or_domain)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	char filter_host[256];
+	bool has_filter = (url_or_domain && url_or_domain[0]
+	                   && egfx_wv_extract_host(url_or_domain, filter_host, sizeof filter_host));
+	@autoreleasepool {
+		WKWebsiteDataStore *store = wv->webview.configuration.websiteDataStore;
+		WKHTTPCookieStore *cookieStore = store ? store.httpCookieStore : nil;
+		if (!cookieStore)
+			return false;
+		EgfxWKDelegate *del = wv->delegate;
+		NSString *filterStr = has_filter ? [NSString stringWithUTF8String:filter_host] : nil;
+		[cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+			egfx_wv_t *live = del.owner;
+			if (!live || live->destroyed || !live->cbs.on_cookies_list)
+				return;
+			egfx_wv_strbuf_t sb;
+			egfx_wv_sb_init(&sb);
+			egfx_wv_sb_append(&sb, "[");
+			bool first = true;
+			const char *f_c = filterStr ? filterStr.UTF8String : NULL;
+			for (NSHTTPCookie *c in cookies) {
+				const char *cd = c.domain.UTF8String;
+				if (f_c && (!cd || !egfx_wv_domain_matches(cd, f_c)))
+					continue;
+				const char *cn = c.name.UTF8String;
+				const char *cp = c.path.UTF8String;
+				double exp = c.expiresDate ? [c.expiresDate timeIntervalSince1970] : 0.0;
+				size_t vlen = c.value ? (size_t) [c.value lengthOfBytesUsingEncoding:NSUTF8StringEncoding] : 0;
+				egfx_wv_sb_append_cookie_json(&sb, &first,
+				                              cn ? cn : "",
+				                              cd ? cd : "",
+				                              cp ? cp : "/",
+				                              c.isSecure ? true : false,
+				                              c.isHTTPOnly ? true : false,
+				                              c.isSessionOnly ? true : false,
+				                              exp,
+				                              vlen);
+			}
+			egfx_wv_sb_append(&sb, "]");
+			if (!sb.oom && sb.buf)
+				live->cbs.on_cookies_list(live->cb_ctx, req_id, true, sb.buf, "");
+			else
+				live->cbs.on_cookies_list(live->cb_ctx, req_id, false, "[]", "out of memory");
+			egfx_wv_sb_free(&sb);
+		}];
+		return true;
+	}
+}
+
+bool
+egfx_wv_delete_profile_store (const char *profile_dir)
+{
+	if (!profile_dir || !profile_dir[0])
+		return false;
+	/* WebKit's WKWebsiteDataStore API requires a live AppKit GUI session.
+	   In headless --batch or TTY Emacs (NSApp == nil), calling it can abort. */
+	if (!NSApp)
+		return false;
+	@autoreleasepool {
+		if (@available(macOS 14.0, *)) {
+			if ([WKWebsiteDataStore respondsToSelector:@selector(dataStoreForIdentifier:)]
+			    && [WKWebsiteDataStore respondsToSelector:@selector(removeDataStoreForIdentifier:completionHandler:)]) {
+				NSUUID *uuid = egfx_uuid_from_profile(profile_dir);
+				__block BOOL ok = YES;
+				void (^doRemove)(void) = ^{
+					@try {
+						/* First flush both in-memory session cookies and disk data from
+						   the store so WebKit's Networking process does not retain live
+						   session cookies if a profile with the same name is recreated
+						   in the same Emacs session. */
+						@autoreleasepool {
+							WKWebsiteDataStore *store = [WKWebsiteDataStore dataStoreForIdentifier:uuid];
+							if (store) {
+								__block BOOL cookiesDone = NO;
+								__block BOOL dataDone = NO;
+								WKHTTPCookieStore *cs = store.httpCookieStore;
+								if (cs) {
+									[cs getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+										if (cookies.count == 0) {
+											cookiesDone = YES;
+											return;
+										}
+										dispatch_group_t grp = dispatch_group_create();
+										for (NSHTTPCookie *c in cookies) {
+											dispatch_group_enter(grp);
+											[cs deleteCookie:c completionHandler:^{
+												dispatch_group_leave(grp);
+											}];
+										}
+										dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
+											cookiesDone = YES;
+										});
+									}];
+								} else {
+									cookiesDone = YES;
+								}
+								[store removeDataOfTypes:[WKWebsiteDataStore allWebsiteDataTypes]
+								           modifiedSince:[NSDate distantPast]
+								       completionHandler:^{
+									dataDone = YES;
+								}];
+								NSDate *wipeDeadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
+								while ((!cookiesDone || !dataDone) && [wipeDeadline timeIntervalSinceNow] > 0.0) {
+									[[NSRunLoop mainRunLoop]
+									    runMode:NSDefaultRunLoopMode
+									 beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+								}
+								store = nil;
+							}
+						}
+						__block BOOL done = NO;
+						[WKWebsiteDataStore removeDataStoreForIdentifier:uuid
+						                               completionHandler:^(NSError *err) {
+							/* Ignore errors when the store is already gone or had not yet been flushed. */
+							(void) err;
+							done = YES;
+						}];
+						NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
+						while (!done && [deadline timeIntervalSinceNow] > 0.0) {
+							[[NSRunLoop mainRunLoop]
+							    runMode:NSDefaultRunLoopMode
+							 beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+						}
+					} @catch (NSException *ex) {
+						(void) ex;
+						ok = NO;
+					}
+				};
+				if ([NSThread isMainThread])
+					doRemove();
+				else
+					dispatch_sync(dispatch_get_main_queue(), doRemove);
+				return ok ? true : false;
+			}
 		}
 		return true;
 	}

@@ -105,6 +105,7 @@ typedef void (*egfx_g_async_ready_cb)(void *source_object, void *res, void *user
 typedef struct {
 	bool loaded;
 	bool ok;
+	bool is_soup3;
 	void *lib_wk;
 	void *lib_jsc;
 	void *lib_gtk;
@@ -115,6 +116,10 @@ typedef struct {
 
 	/* GLib / GObject */
 	void          (*g_free)(void *mem);
+	void         *(*g_list_prepend)(void *list, void *data);
+	void          (*g_list_free)(void *list);
+	void          (*g_list_free_full)(void *list, void (*free_func)(void *));
+	int64_t       (*g_date_time_to_unix)(void *dt);
 	void         *(*g_bytes_new)(const void *data, size_t size);
 	void          (*g_bytes_unref)(void *bytes);
 	void         *(*g_object_ref)(void *obj);
@@ -179,6 +184,14 @@ typedef struct {
 	void        (*wk_data_mgr_set_proxy)(void *mgr, int mode, void *settings);
 	void        (*wk_data_mgr_clear)(void *mgr, uint32_t types, int64_t timespan,
 	                                 void *cancellable, egfx_g_async_ready_cb cb, void *user_data);
+	void        (*wk_data_mgr_fetch)(void *mgr, uint32_t types, void *cancellable,
+	                                 egfx_g_async_ready_cb cb, void *user_data);
+	void       *(*wk_data_mgr_fetch_finish)(void *mgr, void *res, egfx_gerror_t **err);
+	void        (*wk_data_mgr_remove)(void *mgr, uint32_t types, void *website_data,
+	                                  void *cancellable, egfx_g_async_ready_cb cb, void *user_data);
+	int         (*wk_data_mgr_remove_finish)(void *mgr, void *res, egfx_gerror_t **err);
+	const char *(*wk_data_get_name)(void *data);
+	void        (*wk_data_unref)(void *data);
 	void       *(*wk_proxy_settings_new)(const char *default_uri, const char *const *ignore_hosts);
 	void        (*wk_proxy_settings_free)(void *settings);
 	void       *(*wk_ctx_new_with_mgr)(void *mgr);
@@ -189,11 +202,22 @@ typedef struct {
 	void        (*wk_cookie_set_storage)(void *cm, const char *filename, int storage);
 	void        (*wk_cookie_add)(void *cm, void *cookie, void *cancellable,
 	                             egfx_g_async_ready_cb cb, void *user_data);
+	void        (*wk_cookie_get_cookies)(void *cm, const char *uri, void *cancellable,
+	                                     egfx_g_async_ready_cb cb, void *user_data);
+	void       *(*wk_cookie_get_cookies_finish)(void *cm, void *res, egfx_gerror_t **err);
 	void       *(*soup_cookie_new)(const char *name, const char *value,
 	                               const char *domain, const char *path, int max_age);
 	void        (*soup_cookie_set_http_only)(void *cookie, int http_only);
 	void        (*soup_cookie_set_secure)(void *cookie, int secure);
 	void        (*soup_cookie_set_same_site)(void *cookie, int policy);
+	const char *(*soup_cookie_get_name)(void *cookie);
+	const char *(*soup_cookie_get_value)(void *cookie);
+	const char *(*soup_cookie_get_domain)(void *cookie);
+	const char *(*soup_cookie_get_path)(void *cookie);
+	int         (*soup_cookie_get_http_only)(void *cookie);
+	int         (*soup_cookie_get_secure)(void *cookie);
+	void       *(*soup_cookie_get_expires)(void *cookie);
+	time_t      (*soup_date_to_time_t)(void *date);
 	void        (*soup_cookie_free)(void *cookie);
 	void       *(*wk_view_new_with_ctx)(void *ctx);
 	void       *(*wk_view_new_with_related_view)(void *related);
@@ -370,6 +394,7 @@ wk_ensure_loaded (void)
 	g_wk.lib_gobj  = dlopen("libgobject-2.0.so.0", RTLD_LAZY | RTLD_LOCAL);
 	g_wk.lib_glib  = dlopen("libglib-2.0.so.0", RTLD_LAZY | RTLD_LOCAL);
 	g_wk.lib_cairo = dlopen("libcairo.so.2", RTLD_LAZY | RTLD_LOCAL);
+	g_wk.is_soup3  = is_41;
 	g_wk.lib_soup  = dlopen(is_41 ? "libsoup-3.0.so.0" : "libsoup-2.4.so.1",
 	                        RTLD_LAZY | RTLD_LOCAL);
 
@@ -383,6 +408,10 @@ wk_ensure_loaded (void)
 	(*(void **) (&g_wk.field) = wk_sym(lib1, lib2, sym))
 
 	REQ(g_free, g_wk.lib_glib, NULL, "g_free");
+	OPT(g_list_prepend, g_wk.lib_glib, NULL, "g_list_prepend");
+	OPT(g_list_free, g_wk.lib_glib, NULL, "g_list_free");
+	OPT(g_list_free_full, g_wk.lib_glib, NULL, "g_list_free_full");
+	OPT(g_date_time_to_unix, g_wk.lib_glib, NULL, "g_date_time_to_unix");
 	OPT(g_bytes_new, g_wk.lib_glib, NULL, "g_bytes_new");
 	OPT(g_bytes_unref, g_wk.lib_glib, NULL, "g_bytes_unref");
 	OPT(g_object_ref, g_wk.lib_gobj, NULL, "g_object_ref");
@@ -435,6 +464,12 @@ wk_ensure_loaded (void)
 	OPT(wk_data_mgr_new_ephemeral, g_wk.lib_wk, NULL, "webkit_website_data_manager_new_ephemeral");
 	OPT(wk_data_mgr_set_proxy, g_wk.lib_wk, NULL, "webkit_website_data_manager_set_network_proxy_settings");
 	OPT(wk_data_mgr_clear, g_wk.lib_wk, NULL, "webkit_website_data_manager_clear");
+	OPT(wk_data_mgr_fetch, g_wk.lib_wk, NULL, "webkit_website_data_manager_fetch");
+	OPT(wk_data_mgr_fetch_finish, g_wk.lib_wk, NULL, "webkit_website_data_manager_fetch_finish");
+	OPT(wk_data_mgr_remove, g_wk.lib_wk, NULL, "webkit_website_data_manager_remove");
+	OPT(wk_data_mgr_remove_finish, g_wk.lib_wk, NULL, "webkit_website_data_manager_remove_finish");
+	OPT(wk_data_get_name, g_wk.lib_wk, NULL, "webkit_website_data_get_name");
+	OPT(wk_data_unref, g_wk.lib_wk, NULL, "webkit_website_data_unref");
 	OPT(wk_proxy_settings_new, g_wk.lib_wk, NULL, "webkit_network_proxy_settings_new");
 	OPT(wk_proxy_settings_free, g_wk.lib_wk, NULL, "webkit_network_proxy_settings_free");
 	OPT(wk_ctx_new_with_mgr, g_wk.lib_wk, NULL, "webkit_web_context_new_with_website_data_manager");
@@ -444,10 +479,20 @@ wk_ensure_loaded (void)
 	OPT(wk_ctx_get_cookie_mgr, g_wk.lib_wk, NULL, "webkit_web_context_get_cookie_manager");
 	OPT(wk_cookie_set_storage, g_wk.lib_wk, NULL, "webkit_cookie_manager_set_persistent_storage");
 	OPT(wk_cookie_add, g_wk.lib_wk, NULL, "webkit_cookie_manager_add_cookie");
+	OPT(wk_cookie_get_cookies, g_wk.lib_wk, NULL, "webkit_cookie_manager_get_cookies");
+	OPT(wk_cookie_get_cookies_finish, g_wk.lib_wk, NULL, "webkit_cookie_manager_get_cookies_finish");
 	OPT(soup_cookie_new, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_new");
 	OPT(soup_cookie_set_http_only, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_set_http_only");
 	OPT(soup_cookie_set_secure, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_set_secure");
 	OPT(soup_cookie_set_same_site, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_set_same_site_policy");
+	OPT(soup_cookie_get_name, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_get_name");
+	OPT(soup_cookie_get_value, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_get_value");
+	OPT(soup_cookie_get_domain, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_get_domain");
+	OPT(soup_cookie_get_path, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_get_path");
+	OPT(soup_cookie_get_http_only, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_get_http_only");
+	OPT(soup_cookie_get_secure, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_get_secure");
+	OPT(soup_cookie_get_expires, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_get_expires");
+	OPT(soup_date_to_time_t, g_wk.lib_soup, g_wk.lib_wk, "soup_date_to_time_t");
 	OPT(soup_cookie_free, g_wk.lib_soup, g_wk.lib_wk, "soup_cookie_free");
 	OPT(wk_view_new_with_ctx, g_wk.lib_wk, NULL, "webkit_web_view_new_with_context");
 	OPT(wk_view_new_with_related_view, g_wk.lib_wk, NULL, "webkit_web_view_new_with_related_view");
@@ -2031,7 +2076,7 @@ const char *
 egfx_wv_capabilities (void)
 {
 	return wk_ensure_loaded()
-		? "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,cookies,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools"
+		? "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,clear-site-data,cookies,get-cookies,delete-profile-store,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools"
 		: "";
 }
 
@@ -2841,6 +2886,275 @@ egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoch)
 		timespan = (int64_t) (diff * 1000000.0);
 	}
 	g_wk.wk_data_mgr_clear(mgr, mask, timespan, NULL, NULL, NULL);
+	return true;
+}
+
+typedef struct egfx_glist {
+	void              *data;
+	struct egfx_glist *next;
+	struct egfx_glist *prev;
+} egfx_glist_t;
+
+typedef struct {
+	egfx_wv_t *wv;
+	void      *mgr;
+	int64_t    req_id;
+	uint32_t   mask;
+	char       match_host[256];
+	void      *all_items;
+	void      *matched_list;
+} lx_site_clear_req_t;
+
+static void
+lx_site_clear_finish (lx_site_clear_req_t *req, bool ok, const char *err)
+{
+	if (!req)
+		return;
+	if (req->matched_list && g_wk.g_list_free)
+		g_wk.g_list_free(req->matched_list);
+	if (req->all_items) {
+		if (g_wk.g_list_free_full && g_wk.wk_data_unref)
+			g_wk.g_list_free_full(req->all_items, g_wk.wk_data_unref);
+		else if (g_wk.g_list_free)
+			g_wk.g_list_free(req->all_items);
+	}
+	if (req->req_id > 0 && lx_wv_is_live(req->wv) && req->wv->cbs.on_site_data_cleared)
+		req->wv->cbs.on_site_data_cleared(req->wv->cb_ctx, req->req_id, ok, err ? err : "");
+	free(req);
+}
+
+static void
+lx_on_site_data_removed (void *source_object, void *res, void *user_data)
+{
+	lx_site_clear_req_t *req = (lx_site_clear_req_t *) user_data;
+	if (!req)
+		return;
+	egfx_gerror_t *gerr = NULL;
+	bool ok = true;
+	if (g_wk.wk_data_mgr_remove_finish)
+		ok = g_wk.wk_data_mgr_remove_finish(source_object, res, &gerr) != 0;
+	const char *emsg = (gerr && gerr->message) ? gerr->message : "";
+	lx_site_clear_finish(req, ok, emsg);
+	if (gerr)
+		g_wk.g_error_free(gerr);
+}
+
+static void
+lx_on_site_data_fetched (void *source_object, void *res, void *user_data)
+{
+	lx_site_clear_req_t *req = (lx_site_clear_req_t *) user_data;
+	if (!req)
+		return;
+	egfx_gerror_t *gerr = NULL;
+	void *items = g_wk.wk_data_mgr_fetch_finish(source_object, res, &gerr);
+	if (gerr) {
+		const char *emsg = gerr->message ? gerr->message : "fetch website data failed";
+		lx_site_clear_finish(req, false, emsg);
+		g_wk.g_error_free(gerr);
+		return;
+	}
+	req->all_items = items;
+	void *matched = NULL;
+	for (egfx_glist_t *it = (egfx_glist_t *) items; it; it = it->next) {
+		const char *name = (it->data && g_wk.wk_data_get_name)
+			? g_wk.wk_data_get_name(it->data) : NULL;
+		if (name && egfx_wv_domain_matches(name, req->match_host))
+			matched = g_wk.g_list_prepend(matched, it->data);
+	}
+	if (!matched) {
+		lx_site_clear_finish(req, true, "");
+		return;
+	}
+	req->matched_list = matched;
+	g_wk.wk_data_mgr_remove(req->mgr, req->mask, matched, NULL, lx_on_site_data_removed, req);
+}
+
+bool
+egfx_wv_clear_site_data (egfx_wv_t *wv, int64_t req_id,
+                         const char *origin, const char *domain,
+                         const char *types_csv)
+{
+	if (!wv || wv->destroyed || !wv->webview
+	    || !g_wk.wk_data_mgr_fetch || !g_wk.wk_data_mgr_fetch_finish
+	    || !g_wk.wk_data_mgr_remove || !g_wk.wk_data_get_name
+	    || !g_wk.g_list_prepend || !g_wk.g_list_free)
+		return false;
+	char match_host[256];
+	if (!((domain && domain[0] && egfx_wv_extract_host(domain, match_host, sizeof match_host))
+	      || (origin && origin[0] && egfx_wv_extract_host(origin, match_host, sizeof match_host))))
+		return false;
+	void *mgr = NULL;
+	if (g_wk.wk_view_get_mgr)
+		mgr = g_wk.wk_view_get_mgr(wv->webview);
+	if (!mgr && wv->ctx && g_wk.wk_ctx_get_mgr)
+		mgr = g_wk.wk_ctx_get_mgr(wv->ctx);
+	if (!mgr)
+		return false;
+	uint32_t mask = 0;
+	bool want_all = (!types_csv || !types_csv[0] || strstr(types_csv, "all") != NULL);
+	if (want_all) {
+		mask = EGFX_WK_DATA_ALL;
+	} else {
+		if (strstr(types_csv, "cookies") != NULL)
+			mask |= EGFX_WK_DATA_COOKIES;
+		if (strstr(types_csv, "cache") != NULL)
+			mask |= EGFX_WK_DATA_MEM_CACHE | EGFX_WK_DATA_DISK_CACHE | EGFX_WK_DATA_OFFLINE_APP;
+		if (strstr(types_csv, "storage") != NULL)
+			mask |= EGFX_WK_DATA_SESS_STOR | EGFX_WK_DATA_LOCAL_STOR
+				| EGFX_WK_DATA_WEBSQL | EGFX_WK_DATA_INDEXEDDB;
+	}
+	if (mask == 0) {
+		if (req_id > 0 && wv->cbs.on_site_data_cleared)
+			wv->cbs.on_site_data_cleared(wv->cb_ctx, req_id, true, "");
+		return true;
+	}
+	lx_site_clear_req_t *req = calloc(1, sizeof *req);
+	if (!req)
+		return false;
+	req->wv = wv;
+	req->mgr = mgr;
+	req->req_id = req_id;
+	req->mask = mask;
+	snprintf(req->match_host, sizeof req->match_host, "%s", match_host);
+	g_wk.wk_data_mgr_fetch(mgr, mask, NULL, lx_on_site_data_fetched, req);
+	return true;
+}
+
+typedef struct {
+	egfx_wv_t *wv;
+	int64_t    req_id;
+	bool       has_filter;
+	char       filter_host[256];
+} lx_get_cookies_req_t;
+
+static void
+lx_on_cookies_got (void *source_object, void *res, void *user_data)
+{
+	lx_get_cookies_req_t *req = (lx_get_cookies_req_t *) user_data;
+	if (!req)
+		return;
+	egfx_gerror_t *gerr = NULL;
+	void *list = g_wk.wk_cookie_get_cookies_finish(source_object, res, &gerr);
+	if (gerr) {
+		if (lx_wv_is_live(req->wv) && req->wv->cbs.on_cookies_list)
+			req->wv->cbs.on_cookies_list(req->wv->cb_ctx, req->req_id, false, "[]",
+			                             gerr->message ? gerr->message : "get_cookies failed");
+		g_wk.g_error_free(gerr);
+		free(req);
+		return;
+	}
+	if (lx_wv_is_live(req->wv) && req->wv->cbs.on_cookies_list) {
+		egfx_wv_strbuf_t sb;
+		egfx_wv_sb_init(&sb);
+		egfx_wv_sb_append(&sb, "[");
+		bool first = true;
+		for (egfx_glist_t *it = (egfx_glist_t *) list; it; it = it->next) {
+			void *sc = it->data;
+			if (!sc)
+				continue;
+			const char *cd = g_wk.soup_cookie_get_domain ? g_wk.soup_cookie_get_domain(sc) : "";
+			if (req->has_filter && (!cd || !egfx_wv_domain_matches(cd, req->filter_host)))
+				continue;
+			const char *cn = g_wk.soup_cookie_get_name ? g_wk.soup_cookie_get_name(sc) : "";
+			const char *cv = g_wk.soup_cookie_get_value ? g_wk.soup_cookie_get_value(sc) : "";
+			const char *cp = g_wk.soup_cookie_get_path ? g_wk.soup_cookie_get_path(sc) : "/";
+			bool ho = g_wk.soup_cookie_get_http_only ? (g_wk.soup_cookie_get_http_only(sc) != 0) : false;
+			bool sec = g_wk.soup_cookie_get_secure ? (g_wk.soup_cookie_get_secure(sc) != 0) : false;
+			void *exp_obj = g_wk.soup_cookie_get_expires ? g_wk.soup_cookie_get_expires(sc) : NULL;
+			double exp = 0.0;
+			if (exp_obj) {
+				if (g_wk.is_soup3 && g_wk.g_date_time_to_unix)
+					exp = (double) g_wk.g_date_time_to_unix(exp_obj);
+				else if (!g_wk.is_soup3 && g_wk.soup_date_to_time_t)
+					exp = (double) g_wk.soup_date_to_time_t(exp_obj);
+			}
+			egfx_wv_sb_append_cookie_json(&sb, &first,
+			                              cn ? cn : "",
+			                              cd ? cd : "",
+			                              cp ? cp : "/",
+			                              sec, ho, exp_obj == NULL, exp,
+			                              cv ? strlen(cv) : 0);
+		}
+		egfx_wv_sb_append(&sb, "]");
+		if (!sb.oom && sb.buf)
+			req->wv->cbs.on_cookies_list(req->wv->cb_ctx, req->req_id, true, sb.buf, "");
+		else
+			req->wv->cbs.on_cookies_list(req->wv->cb_ctx, req->req_id, false, "[]", "out of memory");
+		egfx_wv_sb_free(&sb);
+	}
+	if (list) {
+		if (g_wk.g_list_free_full && g_wk.soup_cookie_free)
+			g_wk.g_list_free_full(list, g_wk.soup_cookie_free);
+		else if (g_wk.g_list_free)
+			g_wk.g_list_free(list);
+	}
+	free(req);
+}
+
+bool
+egfx_wv_get_cookies (egfx_wv_t *wv, int64_t req_id, const char *url_or_domain)
+{
+	if (!wv || wv->destroyed || !wv->ctx
+	    || !g_wk.wk_ctx_get_cookie_mgr || !g_wk.wk_cookie_get_cookies
+	    || !g_wk.wk_cookie_get_cookies_finish || !g_wk.soup_cookie_get_name)
+		return false;
+	void *cm = g_wk.wk_ctx_get_cookie_mgr(wv->ctx);
+	if (!cm)
+		return false;
+	const char *uri = (url_or_domain && (strncmp(url_or_domain, "http://", 7) == 0
+	                                     || strncmp(url_or_domain, "https://", 8) == 0))
+		? url_or_domain : NULL;
+	char uri_buf[320];
+	char fhost[256];
+	bool has_filter = (url_or_domain && url_or_domain[0]
+	                   && egfx_wv_extract_host(url_or_domain, fhost, sizeof fhost));
+	if (!uri) {
+		if (wv->webview && g_wk.wk_get_uri)
+			uri = g_wk.wk_get_uri(wv->webview);
+		if ((!uri || (strncmp(uri, "http://", 7) != 0 && strncmp(uri, "https://", 8) != 0))
+		    && has_filter) {
+			snprintf(uri_buf, sizeof uri_buf, "https://%s/", fhost);
+			uri = uri_buf;
+		}
+	}
+	if (!uri || !uri[0])
+		return false;
+	lx_get_cookies_req_t *req = calloc(1, sizeof *req);
+	if (!req)
+		return false;
+	req->wv = wv;
+	req->req_id = req_id;
+	req->has_filter = has_filter;
+	if (has_filter)
+		snprintf(req->filter_host, sizeof req->filter_host, "%s", fhost);
+	g_wk.wk_cookie_get_cookies(cm, uri, NULL, lx_on_cookies_got, req);
+	return true;
+}
+
+bool
+egfx_wv_delete_profile_store (const char *profile_dir)
+{
+	if (!profile_dir || !profile_dir[0])
+		return false;
+	size_t plen = strlen(profile_dir);
+	while (plen > 1 && profile_dir[plen - 1] == '/')
+		plen--;
+	int dst = 0;
+	for (int i = 0; i < g_ctx_cache_count; i++) {
+		const char *nl = strchr(g_ctx_cache[i].key, '\n');
+		size_t klen = nl ? (size_t) (nl - g_ctx_cache[i].key) : strlen(g_ctx_cache[i].key);
+		while (klen > 1 && g_ctx_cache[i].key[klen - 1] == '/')
+			klen--;
+		if (klen == plen && memcmp(g_ctx_cache[i].key, profile_dir, plen) == 0) {
+			if (g_ctx_cache[i].ctx && g_wk.g_object_unref)
+				g_wk.g_object_unref(g_ctx_cache[i].ctx);
+		} else {
+			if (dst != i)
+				g_ctx_cache[dst] = g_ctx_cache[i];
+			dst++;
+		}
+	}
+	g_ctx_cache_count = dst;
 	return true;
 }
 

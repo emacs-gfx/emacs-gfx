@@ -609,6 +609,10 @@
 ;; Delete the browsing history entry on the current line.
 ;;;###autoload (autoload 'egfx-browser-history-delete-at-point "egfx-browser" nil t)
 ;;
+;; Function: egfx-browser-history-forget-site-at-point ()
+;; Forget the site/domain of the history entry on the current line.
+;;;###autoload (autoload 'egfx-browser-history-forget-site-at-point "egfx-browser" nil t)
+;;
 ;; Function: egfx-browser-history-copy-url-at-point ()
 ;; Copy the history URL on the current line to the kill ring.
 ;;;###autoload (autoload 'egfx-browser-history-copy-url-at-point "egfx-browser" nil t)
@@ -795,12 +799,20 @@
 ;; Import EasyList or hosts-format rules from FILE into the active profile.
 ;;;###autoload (autoload 'egfx-browser-adblock-import-file "egfx-browser" nil t)
 ;;
+;; Function: egfx-browser-clear-site-data (&optional target types)
+;; Clear website data (cookies, cache, storage) for a single site TARGET.
+;;;###autoload (autoload 'egfx-browser-clear-site-data "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-forget-site (&optional target)
+;; Completely forget TARGET site (data, domain history, and site overrides).
+;;;###autoload (autoload 'egfx-browser-forget-site "egfx-browser" nil t)
+;;
 ;; Function: egfx-browser-clear-data (&optional types since)
 ;; Clear browsing data TYPES from the active profile since SINCE.
 ;;;###autoload (autoload 'egfx-browser-clear-data "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-site-cookies (&optional full-buffer)
-;; Inspect accessible cookies and Web Storage counts for the current page.
+;; Inspect site cookies (including HttpOnly when supported) and Web Storage counts.
 ;;;###autoload (autoload 'egfx-browser-site-cookies "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-import-site-cookies (&optional browser profile domain)

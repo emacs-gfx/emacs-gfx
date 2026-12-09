@@ -34,16 +34,21 @@
 (defvar egfx-browser--profile-dir)
 (defvar egfx-browser--proxy)
 (defvar egfx-browser--user-agent)
+(defvar egfx-browser--zoom)
 
 (declare-function egfx-browser--ensure-buffer "egfx-browser-app" ())
 (declare-function egfx-browser--all-buffers "egfx-browser-app" ())
 (declare-function egfx-browser--refresh-all-chrome "egfx-browser-app" ())
+(declare-function egfx-browser--origin-of "egfx-browser-app" (url))
 (declare-function egfx-browser--open-with-options "egfx-browser-app"
                   (url-or-query &rest opts))
 (declare-function egfx-browser-eval-js "egfx-browser-app" (script &optional callback))
 (declare-function egfx-browser-reload "egfx-browser-app" (&optional ignore-cache))
 (declare-function egfx-browser-state "egfx-browser-app" (&optional buffer))
 (declare-function egfx-browser--enhance-sync-all "egfx-browser-enhance" (&optional apply-live force))
+(declare-function egfx-browser--enhance-sync-origin "egfx-browser-enhance"
+                  (origin profile-dir &optional skip-buffer force))
+(declare-function egfx-browser--history-refresh-buffer "egfx-browser-library" ())
 
 ;; ---------------------------------------------------------------------------
 ;; Customization Variables
@@ -221,6 +226,7 @@ Refuses to delete \"default\" or a profile with live open browser buffers."
           (user-error "Close open browser buffers using profile \"%s\" first" pname))))
     (let ((dir (egfx-browser--profile-dir-for pname)))
       (egfx-browser--store-close-dir dir)
+      (egfx-browser--delete-profile-store dir)
       (when (file-directory-p dir)
         (delete-directory dir t))
       (when (equal (egfx-browser--active-profile-name) pname)
@@ -599,6 +605,36 @@ Returns non-nil when an entry was removed."
         (egfx-browser--adblock-apply-all)
         t))))
 
+(defun egfx-browser--adblock-site-reset-domain (domain &optional profile-dir)
+  "Remove all persisted adblock allowlist entries matching DOMAIN or subdomain.
+Return the number of removed entries."
+  (let* ((d (egfx-browser--store-host-of-url domain))
+         (pdir (expand-file-name (or profile-dir (egfx-browser--active-profile-dir))))
+         (cur (and d (egfx-browser--adblock-store-allowlist-get pdir)))
+         (kept nil)
+         (removed 0))
+    (when cur
+      (dolist (entry cur)
+        (if (or (egfx-browser--store-domain-matches-p entry d)
+                (egfx-browser--store-domain-matches-p d entry))
+            (cl-incf removed)
+          (push entry kept)))
+      (when (> removed 0)
+        (egfx-browser--adblock-store-allowlist-set (nreverse kept) pdir)
+        (egfx-browser--adblock-apply-all)))
+    removed))
+
+(defun egfx-browser--adblock-allowlist-clear (&optional profile-dir)
+  "Clear all persisted adblock allowlist entries for PROFILE-DIR.
+Return the number of removed entries."
+  (let* ((pdir (expand-file-name (or profile-dir (egfx-browser--active-profile-dir))))
+         (cur (egfx-browser--adblock-store-allowlist-get pdir))
+         (cnt (length cur)))
+    (when (> cnt 0)
+      (egfx-browser--adblock-store-allowlist-set nil pdir)
+      (egfx-browser--adblock-apply-all))
+    cnt))
+
 (defun egfx-browser-adblock-toggle-site (&optional host)
   "Pause or resume content blocking for HOST (defaults to current page's host).
 Returns non-nil when HOST is now allowlisted (paused), nil when blocking."
@@ -706,13 +742,410 @@ Returns the count of active parsed blocking rules."
                   (file-exists-p b)
                   (file-equal-p a b))))))
 
+;; ---------------------------------------------------------------------------
+;; Async Native Privacy Callbacks, Root Domain Helpers & Site Data Cleanup
+;; ---------------------------------------------------------------------------
+
+(defvar egfx-browser--next-privacy-req-id 0
+  "Monotonic request counter for async native site-data and cookie queries.")
+
+(defvar egfx-browser--site-data-callbacks (make-hash-table :test #'eql)
+  "Map pending `clear-site-data' request IDs to completion callbacks `(OK ERR)'.")
+
+(defvar egfx-browser--cookies-list-callbacks (make-hash-table :test #'eql)
+  "Map pending `get-cookies' request IDs to completion callbacks `(OK JSON ERR)'.")
+
+(defconst egfx-browser--multi-part-tlds
+  '("co.uk" "org.uk" "ac.uk" "gov.uk"
+    "com.cn" "net.cn" "org.cn" "gov.cn" "edu.cn"
+    "com.hk" "org.hk" "edu.hk"
+    "com.tw" "org.tw" "edu.tw"
+    "co.jp" "ne.jp" "or.jp" "ac.jp"
+    "com.au" "net.au" "org.au" "edu.au"
+    "co.kr" "or.kr" "com.sg" "com.br" "co.in")
+  "Common two-label public suffixes for root-domain extraction.")
+
+(defun egfx-browser--privacy-root-domain (host-or-url)
+  "Extract the registrable root domain from HOST-OR-URL, or nil."
+  (when-let* ((h (egfx-browser--store-host-of-url host-or-url)))
+    (cond
+     ((or (string-match-p "\\`[0-9.]+\\'" h)
+          (string-match-p ":" h)
+          (not (string-match-p "\\." h)))
+      h)
+     (t
+      (let* ((parts (split-string h "\\." t))
+             (n (length parts)))
+        (cond
+         ((<= n 2) h)
+         ((and (>= n 3)
+               (member (concat (nth (- n 2) parts) "." (nth (- n 1) parts))
+                       egfx-browser--multi-part-tlds))
+          (mapconcat #'identity (last parts 3) "."))
+         (t
+          (mapconcat #'identity (last parts 2) "."))))))))
+
+(defun egfx-browser--handle-site-data-cleared (ev)
+  "Dispatch native `site-data-cleared' event EV to its waiting callback."
+  (let* ((id (plist-get ev :id))
+         (ok (and (plist-get ev :ok) t))
+         (err (or (plist-get ev :error) ""))
+         (cb (and (integerp id) (gethash id egfx-browser--site-data-callbacks))))
+    (when (integerp id)
+      (remhash id egfx-browser--site-data-callbacks))
+    (when (functionp cb)
+      (funcall cb ok err))))
+
+(defun egfx-browser--handle-cookies-list (ev)
+  "Dispatch native `cookies-list' event EV to its waiting callback."
+  (let* ((id (plist-get ev :id))
+         (ok (and (plist-get ev :ok) t))
+         (json (or (plist-get ev :json) "[]"))
+         (err (or (plist-get ev :error) ""))
+         (cb (and (integerp id) (gethash id egfx-browser--cookies-list-callbacks))))
+    (when (integerp id)
+      (remhash id egfx-browser--cookies-list-callbacks))
+    (when (functionp cb)
+      (funcall cb ok json err))))
+
+(defun egfx-browser--resolve-site-target (&optional target default-root)
+  "Resolve TARGET (URL, origin, host, or nil for current page) to a site plist.
+When DEFAULT-ROOT is non-nil and TARGET is omitted, `:domain' defaults to the
+registrable root domain (e.g., `bilibili.com'); otherwise uses exact host."
+  (let* ((raw (cond
+               ((and (stringp target) (not (string-empty-p (string-trim target))))
+                (string-trim target))
+               ((and (derived-mode-p 'egfx-browser-mode)
+                     (boundp 'egfx-browser--url)
+                     (stringp egfx-browser--url))
+                egfx-browser--url)
+               (t nil)))
+         (host (and raw (egfx-browser--store-host-of-url raw)))
+         (dom (when host
+                (if (and default-root (null target))
+                    (egfx-browser--privacy-root-domain host)
+                  host)))
+         (origin (cond
+                  ((and raw (string-match-p "\\`https?://" raw)
+                        (fboundp 'egfx-browser--origin-of))
+                   (egfx-browser--origin-of raw))
+                  ((and (derived-mode-p 'egfx-browser-mode)
+                        (boundp 'egfx-browser--url)
+                        (stringp egfx-browser--url)
+                        (string-match-p "\\`https?://" egfx-browser--url)
+                        dom
+                        (egfx-browser--store-domain-matches-p egfx-browser--url dom)
+                        (fboundp 'egfx-browser--origin-of))
+                   (egfx-browser--origin-of egfx-browser--url))
+                  (dom (concat "https://" dom))
+                  (t nil))))
+    (when dom
+      (list :domain dom :host host :origin origin))))
+
+(defun egfx-browser--dispatch-clear-site-data (pdir private-buf origin domain csv &optional on-done)
+  "Dispatch native `clear-site-data' for ORIGIN/DOMAIN across active views in PDIR.
+When PRIVATE-BUF is non-nil, targets only that ephemeral tab.  Invokes ON-DONE
+with `(OK ERR)' once all dispatched native requests settle.  Returns a plist
+`(:status ok|failed|no-live-view :dispatched N :req-ids LIST)'."
+  (let* ((targets nil)
+         (tried nil)
+         (req-ids nil))
+    (if (and private-buf (buffer-live-p private-buf))
+        (with-current-buffer private-buf
+          (when (and (boundp 'egfx-browser--canvas) egfx-browser--canvas)
+            (setq targets (list private-buf))))
+      (let* ((cur (current-buffer))
+             (all-bufs (and (fboundp 'egfx-browser--all-buffers)
+                            (egfx-browser--all-buffers)))
+             (ordered (if (memq cur all-bufs)
+                          (cons cur (delq cur (copy-sequence all-bufs)))
+                        all-bufs))
+             (by-proxy (make-hash-table :test #'equal)))
+        (dolist (b ordered)
+          (when (buffer-live-p b)
+            (with-current-buffer b
+              (when (and (boundp 'egfx-browser--canvas) egfx-browser--canvas
+                         (not (and (boundp 'egfx-browser--private) egfx-browser--private))
+                         (egfx-browser--same-dir-p
+                          (and (boundp 'egfx-browser--profile-dir) egfx-browser--profile-dir)
+                          pdir))
+                (let ((pkey (or (and (boundp 'egfx-browser--proxy) egfx-browser--proxy) "")))
+                  (puthash pkey (append (gethash pkey by-proxy) (list b)) by-proxy))))))
+        (maphash (lambda (_k blist) (push blist targets)) by-proxy)))
+    (let* ((pending 0)
+           (any-ok nil)
+           (last-err "")
+           (finished nil)
+           (finish-once
+            (lambda ()
+              (unless finished
+                (setq finished t)
+                (when (functionp on-done)
+                  (funcall on-done any-ok last-err))))))
+      (cl-flet ((try-buf (b)
+                  (with-current-buffer b
+                    (let ((rid (cl-incf egfx-browser--next-privacy-req-id)))
+                      (setq tried t)
+                      (puthash rid
+                               (lambda (ok err)
+                                 (when ok (setq any-ok t))
+                                 (when (and (not ok) (stringp err) (not (string-empty-p err)))
+                                   (setq last-err err))
+                                 (setq pending (1- pending))
+                                 (when (<= pending 0)
+                                   (funcall finish-once)))
+                               egfx-browser--site-data-callbacks)
+                      (if (egfx-browser--call egfx-browser--canvas
+                                              'clear-site-data rid (or origin "") domain csv)
+                          (progn
+                            (setq pending (1+ pending))
+                            (push rid req-ids)
+                            t)
+                        (remhash rid egfx-browser--site-data-callbacks)
+                        nil)))))
+        (if (and private-buf (buffer-live-p private-buf))
+            (dolist (b targets) (try-buf b))
+          (dolist (blist targets)
+            (ignore (cl-some #'try-buf blist)))))
+      (cond
+       ((> pending 0)
+        (let ((rids (copy-sequence req-ids)))
+          (run-at-time 5.0 nil
+                       (lambda ()
+                         (unless finished
+                           (dolist (r rids)
+                             (remhash r egfx-browser--site-data-callbacks))
+                           (unless any-ok
+                             (setq last-err "Timed out waiting for native clear-site-data"))
+                           (funcall finish-once)))))
+        (list :status 'ok :dispatched pending :req-ids (nreverse req-ids)))
+       (tried
+        (funcall finish-once)
+        (list :status 'failed :dispatched 0 :req-ids nil))
+       (t
+        (funcall finish-once)
+        (list :status 'no-live-view :dispatched 0 :req-ids nil))))))
+
+(defun egfx-browser--context-profile-info ()
+  "Return `(PROFILE-NAME . PROFILE-DIR)' for the current tab or active profile."
+  (if (and (derived-mode-p 'egfx-browser-mode)
+           (boundp 'egfx-browser--profile-dir)
+           egfx-browser--profile-dir)
+      (cons (or (and (boundp 'egfx-browser--profile-name) egfx-browser--profile-name)
+                "default")
+            egfx-browser--profile-dir)
+    (cons (egfx-browser--active-profile-name)
+          (egfx-browser--active-profile-dir))))
+
+(defun egfx-browser-clear-site-data (&optional target types)
+  "Clear website data (cookies, cache, storage) for a single site TARGET.
+Unlike `egfx-browser-clear-data' (which clears the entire active profile) and
+`egfx-browser-forget-site' (which also removes browsing history and browser
+overrides), this command clears only site-owned data for TARGET (defaults to
+the current page's registrable root domain).  TYPES is `all' or a list from
+`(cookies cache storage)'.  Returns a summary plist."
+  (interactive
+   (let* ((info (egfx-browser--context-profile-info))
+          (pname (car info))
+          (in-priv (and (derived-mode-p 'egfx-browser-mode)
+                        (boundp 'egfx-browser--private)
+                        egfx-browser--private))
+          (def-pl (egfx-browser--resolve-site-target nil t))
+          (def-dom (or (plist-get def-pl :domain) ""))
+          (input (string-trim
+                  (read-string
+                   (if (string-empty-p def-dom)
+                       "Clear site data for domain or URL: "
+                     (format "Clear site data for domain [%s]: " def-dom))
+                   nil nil def-dom))))
+     (when (string-empty-p input)
+       (user-error "Site domain cannot be empty"))
+     (let ((resolved (egfx-browser--resolve-site-target input nil)))
+       (unless resolved
+         (user-error "Invalid domain or URL: %s" input))
+       (unless (y-or-n-p
+                (format "Clear cookies, cache, and storage for \"%s\" (%s)? "
+                        (plist-get resolved :domain)
+                        (if in-priv "this private tab"
+                          (format "profile \"%s\"" pname))))
+         (user-error "Clear site data canceled"))
+       (list input 'all))))
+  (let* ((resolved (egfx-browser--resolve-site-target target (null target)))
+         (_ (unless resolved
+              (user-error "No valid HTTP(S) site to clear")))
+         (dom (plist-get resolved :domain))
+         (orig (plist-get resolved :origin))
+         (info (egfx-browser--context-profile-info))
+         (pname (car info))
+         (pdir (cdr info))
+         (in-priv (and (null target)
+                       (derived-mode-p 'egfx-browser-mode)
+                       (boundp 'egfx-browser--private)
+                       egfx-browser--private))
+         (priv-buf (and in-priv (current-buffer)))
+         (cur-buf (and (derived-mode-p 'egfx-browser-mode) (current-buffer)))
+         (interactive-p (called-interactively-p 'any))
+         (want-all (or (null types) (eq types 'all) (memq 'all (if (listp types) types nil))))
+         (tlist (if want-all '(cookies cache storage)
+                  (if (listp types) types (list types))))
+         (csv (if want-all
+                  "all"
+                (mapconcat #'identity
+                           (delq nil
+                                 (list (and (memq 'cookies tlist) "cookies")
+                                       (and (memq 'cache tlist) "cache")
+                                       (and (memq 'storage tlist) "storage")))
+                           ",")))
+         (dispatch
+          (egfx-browser--dispatch-clear-site-data
+           pdir priv-buf orig dom (if (string-empty-p csv) "all" csv)
+           (when interactive-p
+             (lambda (ok err)
+               (if ok
+                   (progn
+                     (message "Cleared site data for %s (%s)"
+                              dom (if in-priv "private tab" (format "profile \"%s\"" pname)))
+                     (when (and cur-buf (buffer-live-p cur-buf))
+                       (with-current-buffer cur-buf
+                         (when (and (boundp 'egfx-browser--url)
+                                    (egfx-browser--store-domain-matches-p egfx-browser--url dom))
+                           (egfx-browser-reload t)))))
+                 (when (and (stringp err) (not (string-empty-p err)))
+                   (message "WARNING: Failed to clear site data for %s: %s" dom err)))))))
+         (status (plist-get dispatch :status)))
+    (when interactive-p
+      (pcase status
+        ('failed
+         (message "WARNING: Native clear-site-data failed for %s (run C-u M-x egfx-install-native if module is outdated)"
+                  dom))
+        ('no-live-view
+         (message "Skipped native clear-site-data for %s (no open non-private tab in profile \"%s\")"
+                  dom pname))))
+    (list :domain dom
+          :origin orig
+          :profile pname
+          :profile-directory pdir
+          :types tlist
+          :native-cleared (eq status 'ok)
+          :native-status status)))
+
+(defun egfx-browser-forget-site (&optional target)
+  "Completely forget TARGET site/domain in the active profile.
+Equivalent to Firefox's \"Forget About This Site\": clears website data
+\(cookies including HttpOnly, cache, localStorage/IndexedDB/ServiceWorkers),
+all browsing history for the domain and its subdomains, and all persisted
+browser overrides (zoom, dark mode, custom font, permissions, adblock
+allowlist).  TARGET defaults to the current page's registrable root domain.
+Returns a summary plist."
+  (interactive
+   (let* ((info (egfx-browser--context-profile-info))
+          (pname (car info))
+          (def-pl (egfx-browser--resolve-site-target nil t))
+          (def-dom (or (plist-get def-pl :domain) ""))
+          (input (string-trim
+                  (read-string
+                   (if (string-empty-p def-dom)
+                       "Forget site (domain or URL): "
+                     (format "Forget site [%s]: " def-dom))
+                   nil nil def-dom))))
+     (when (string-empty-p input)
+       (user-error "Forget site canceled"))
+     (let ((resolved (egfx-browser--resolve-site-target input nil)))
+       (unless resolved
+         (user-error "Invalid domain or URL: %s" input))
+       (unless (y-or-n-p
+                (format "Forget \"%s\" in profile \"%s\" (cookies, cache, storage, history, site overrides)? "
+                        (plist-get resolved :domain) pname))
+         (user-error "Forget site canceled"))
+       (list input))))
+  (let* ((resolved (egfx-browser--resolve-site-target target (null target)))
+         (_ (unless resolved
+              (user-error "No valid HTTP(S) site to forget")))
+         (dom (plist-get resolved :domain))
+         (orig (plist-get resolved :origin))
+         (info (egfx-browser--context-profile-info))
+         (pname (car info))
+         (pdir (cdr info))
+         (cur-buf (and (derived-mode-p 'egfx-browser-mode) (current-buffer)))
+         (interactive-p (called-interactively-p 'any))
+         (egfx-browser--store-dir-override pdir)
+         (hist-n (egfx-browser--store-history-delete-domain dom))
+         (cleared-origins (egfx-browser--store-site-reset-domain dom))
+         (ab-n (egfx-browser--adblock-site-reset-domain dom pdir))
+         (ov-n (length cleared-origins)))
+    (when (fboundp 'egfx-browser--history-refresh-buffer)
+      (egfx-browser--history-refresh-buffer))
+    ;; Live-sync zoom, dark mode, and fonts on open tabs matching DOMAIN.
+    (when (fboundp 'egfx-browser--all-buffers)
+      (dolist (b (egfx-browser--all-buffers))
+        (when (and (buffer-live-p b)
+                   (not (buffer-local-value 'egfx-browser--private b)))
+          (let ((b-url (buffer-local-value 'egfx-browser--url b))
+                (b-pdir (buffer-local-value 'egfx-browser--profile-dir b)))
+            (when (and (egfx-browser--same-dir-p b-pdir pdir)
+                       (egfx-browser--store-domain-matches-p b-url dom))
+              (with-current-buffer b
+                (when (and (boundp 'egfx-browser--zoom)
+                           (> (abs (- (or egfx-browser--zoom 1.0) 1.0)) 0.01))
+                  (setq egfx-browser--zoom 1.0)
+                  (when egfx-browser--canvas
+                    (egfx-browser--call egfx-browser--canvas 'set-zoom 1.0))))
+              (when (and (fboundp 'egfx-browser--enhance-sync-origin)
+                         (fboundp 'egfx-browser--origin-of))
+                (when-let* ((bo (egfx-browser--origin-of b-url)))
+                  (egfx-browser--enhance-sync-origin bo pdir nil t))))))))
+    (dolist (co cleared-origins)
+      (when (fboundp 'egfx-browser--enhance-sync-origin)
+        (egfx-browser--enhance-sync-origin co pdir nil t)))
+    (when (fboundp 'egfx-browser--refresh-all-chrome)
+      (egfx-browser--refresh-all-chrome))
+    (let* ((dispatch
+            (egfx-browser--dispatch-clear-site-data
+             pdir nil orig dom "all"
+             (when interactive-p
+               (lambda (ok err)
+                 (if ok
+                     (progn
+                       (message "Forgot %s (history=%d overrides=%d adblock=%d native=ok)"
+                                dom hist-n ov-n ab-n)
+                       (when (and cur-buf (buffer-live-p cur-buf))
+                         (with-current-buffer cur-buf
+                           (when (and (not (and (boundp 'egfx-browser--private) egfx-browser--private))
+                                      (boundp 'egfx-browser--url)
+                                      (egfx-browser--store-domain-matches-p egfx-browser--url dom))
+                             (egfx-browser-reload t)))))
+                   (when (and (stringp err) (not (string-empty-p err)))
+                     (message "Forgot SQLite data for %s (history=%d overrides=%d adblock=%d), WARNING: native clear-site-data failed: %s"
+                              dom hist-n ov-n ab-n err)))))))
+           (status (plist-get dispatch :status)))
+      (when interactive-p
+        (pcase status
+          ('failed
+           (message "Forgot SQLite data for %s (history=%d overrides=%d adblock=%d), WARNING: native clear-site-data FAILED (cookies/cache/storage not cleared)"
+                    dom hist-n ov-n ab-n))
+          ('no-live-view
+           (message "Forgot SQLite data for %s (history=%d overrides=%d adblock=%d), native=skipped (no open non-private tab in profile \"%s\")"
+                    dom hist-n ov-n ab-n pname))))
+      (list :domain dom
+            :origin orig
+            :profile pname
+            :profile-directory pdir
+            :history hist-n
+            :site-overrides ov-n
+            :adblock ab-n
+            :native-cleared (eq status 'ok)
+            :native-status status))))
+
 (defun egfx-browser-clear-data (&optional types since)
   "Clear browsing data TYPES from the active profile since SINCE.
 TYPES is `all' or a list of symbols from `(history cookies cache storage
-downloads permissions zoom site-prefs)'.  SINCE is `nil'/`all' (everything),
-`hour', `day', `week', or a Unix epoch timestamp.  Returns a summary plist."
+downloads permissions zoom site-prefs)'.  When TYPES is `all', also clears
+persisted adblock site allowlist entries for the profile.  SINCE is
+`nil'/`all' (everything), `hour', `day', `week', or a Unix epoch timestamp.
+Returns a summary plist."
   (interactive
-   (let* ((scopes '("cookies+cache+storage" "cache" "cookies" "history"
+   (let* ((pname (car (egfx-browser--context-profile-info)))
+          (scopes '("cookies+cache+storage" "cache" "cookies" "history"
                     "storage" "downloads" "permissions" "zoom" "site-prefs" "all"))
           (ranges '("last hour" "last 24 hours" "last 7 days" "all time"))
           (scope-tbl (lambda (str pred action)
@@ -726,14 +1159,14 @@ downloads permissions zoom site-prefs)'.  SINCE is `nil'/`all' (everything),
                                       (cycle-sort-function . identity))
                          (complete-with-action action ranges str pred))))
           (scope (completing-read
-                  "Clear browsing data [cookies+cache+storage]: "
+                  (format "Clear profile \"%s\" data [cookies+cache+storage]: " pname)
                   scope-tbl nil t nil nil "cookies+cache+storage"))
           (range (completing-read
                   "Time range [last hour]: "
                   range-tbl nil t nil nil "last hour")))
      (when (or (string-empty-p scope) (string-empty-p range))
        (user-error "Clear browsing data canceled"))
-     (unless (y-or-n-p (format "Clear %s (%s)? " scope range))
+     (unless (y-or-n-p (format "Clear %s in profile \"%s\" (%s)? " scope pname range))
        (user-error "Clear browsing data canceled"))
      (list (pcase scope
              ("all" 'all)
@@ -749,17 +1182,16 @@ downloads permissions zoom site-prefs)'.  SINCE is `nil'/`all' (everything),
          (tlist (if want-all
                     '(history cookies cache storage downloads permissions zoom site-prefs)
                   (if (listp types) types (list types))))
-         (pdir (if (and (derived-mode-p 'egfx-browser-mode)
-                        (boundp 'egfx-browser--profile-dir)
-                        egfx-browser--profile-dir)
-                   egfx-browser--profile-dir
-                 (egfx-browser--active-profile-dir)))
+         (pinfo (egfx-browser--context-profile-info))
+         (pname (car pinfo))
+         (pdir (cdr pinfo))
          (egfx-browser--store-dir-override pdir)
          (hist-n 0)
          (dl-n 0)
          (perm-n 0)
          (zoom-n 0)
          (sp-n 0)
+         (ab-n 0)
          (native-cleared nil)
          (native-tried nil)
          (native-status 'not-requested))
@@ -777,6 +1209,8 @@ downloads permissions zoom site-prefs)'.  SINCE is `nil'/`all' (everything),
       (setq sp-n (egfx-browser--store-site-pref-clear-keys '(dark-mode font-override)))
       (when (fboundp 'egfx-browser--enhance-sync-all)
         (egfx-browser--enhance-sync-all t t)))
+    (when want-all
+      (setq ab-n (egfx-browser--adblock-allowlist-clear pdir)))
     ;; Dispatch native OS WebView clear-data for cookies / cache / storage
     ;; across every distinct proxy partition active for this profile.
     (let ((native-parts
@@ -814,95 +1248,244 @@ downloads permissions zoom site-prefs)'.  SINCE is `nil'/`all' (everything),
                                (native-cleared 'ok)
                                (native-tried 'failed)
                                (t 'no-live-view))))))
-    (let ((summary (list :profile-directory pdir
+    (let ((summary (list :profile pname
+                         :profile-directory pdir
                          :history hist-n
                          :downloads dl-n
                          :permissions perm-n
                          :zoom zoom-n
                          :site-prefs sp-n
+                         :adblock ab-n
                          :native-cleared (and native-cleared t)
                          :native-status native-status)))
       (when (called-interactively-p 'any)
         (pcase native-status
           ('failed
-           (message "Cleared SQLite data (history=%d downloads=%d perms=%d zoom=%d site-prefs=%d), WARNING: WebView clear-data FAILED (cookies/cache/storage not cleared)"
-                    hist-n dl-n perm-n zoom-n sp-n))
+           (message "Cleared SQLite data for profile \"%s\" (history=%d downloads=%d perms=%d zoom=%d site-prefs=%d), WARNING: WebView clear-data FAILED (cookies/cache/storage not cleared)"
+                    pname hist-n dl-n perm-n zoom-n sp-n))
           ('no-live-view
-           (message "Cleared SQLite data (history=%d downloads=%d perms=%d zoom=%d site-prefs=%d), native=skipped (no open non-private tab in this profile)"
-                    hist-n dl-n perm-n zoom-n sp-n))
+           (message "Cleared SQLite data for profile \"%s\" (history=%d downloads=%d perms=%d zoom=%d site-prefs=%d), native=skipped (no open non-private tab in this profile)"
+                    pname hist-n dl-n perm-n zoom-n sp-n))
           ('ok
-           (message "Cleared data (history=%d downloads=%d perms=%d zoom=%d site-prefs=%d native=ok)"
-                    hist-n dl-n perm-n zoom-n sp-n))
+           (message "Cleared profile \"%s\" data (history=%d downloads=%d perms=%d zoom=%d site-prefs=%d native=ok)"
+                    pname hist-n dl-n perm-n zoom-n sp-n))
           (_
-           (message "Cleared data (history=%d downloads=%d perms=%d zoom=%d site-prefs=%d)"
-                    hist-n dl-n perm-n zoom-n sp-n))))
+           (message "Cleared profile \"%s\" data (history=%d downloads=%d perms=%d zoom=%d site-prefs=%d)"
+                    pname hist-n dl-n perm-n zoom-n sp-n))))
       summary)))
 
-(defun egfx-browser--site-cookies-open-buffer (url ls ss pairs)
-  "Populate and display `*egfx-browser-cookies*' for URL, LS, SS, and PAIRS."
+(defun egfx-browser--format-native-cookie-row (c)
+  "Format native cookie alist C into a readable summary string."
+  (let* ((name (or (alist-get 'name c) ""))
+         (dom (or (alist-get 'domain c) ""))
+         (ho (eq (alist-get 'httpOnly c) t))
+         (sec (eq (alist-get 'secure c) t))
+         (sess (eq (alist-get 'session c) t))
+         (vlen (or (alist-get 'valueLen c) 0))
+         (flags (delq nil (list (and ho "HttpOnly")
+                                (and sec "Secure")
+                                (and sess "Session")))))
+    (format "%s  (%s, %dB)%s"
+            name dom vlen
+            (if flags (format "  [%s]" (string-join flags ", ")) ""))))
+
+(defun egfx-browser--site-cookies-open-buffer (url domain pname ls ss native-cookies js-pairs)
+  "Populate and display `*egfx-browser-cookies*' for current site."
   (with-current-buffer (get-buffer-create "*egfx-browser-cookies*")
     (let ((inhibit-read-only t))
       (erase-buffer)
       (insert "egfx-browser Site Cookies & Storage\n")
       (insert "===================================\n")
       (insert (format "URL:            %s\n" url))
+      (when (and (stringp domain) (not (string-empty-p domain)))
+        (insert (format "Root domain:    %s\n" domain)))
+      (insert (format "Profile:        %s\n" (or pname "default")))
       (insert (format "localStorage:   %s key(s)\n" (if (and (integerp ls) (>= ls 0)) ls "unavailable")))
       (insert (format "sessionStorage: %s key(s)\n\n" (if (and (integerp ss) (>= ss 0)) ss "unavailable")))
-      (if (null pairs)
-          (insert "(No document.cookie entries visible to JavaScript; HttpOnly cookies are hidden)\n")
-        (insert (format "Visible cookies (%d):\n" (length pairs)))
-        (dolist (p pairs)
-          (insert "  " p "\n")))
-      (insert "\nRun `M-x egfx-browser-clear-data' (`A X') to clear cookies, cache, and storage for the active profile.\n"))
+      (cond
+       ((listp native-cookies)
+        (let ((ho-n (cl-count-if (lambda (c) (eq (alist-get 'httpOnly c) t)) native-cookies)))
+          (if (null native-cookies)
+              (insert "(No cookies stored for this domain in the native cookie store)\n")
+            (insert (format "Cookies (%d total, %d HttpOnly):\n" (length native-cookies) ho-n))
+            (dolist (c native-cookies)
+              (insert "  " (egfx-browser--format-native-cookie-row c) "\n")))))
+       (t
+        (if (null js-pairs)
+            (insert "(No document.cookie entries visible to JavaScript; HttpOnly cookies are hidden)\n")
+          (insert (format "Visible cookies (%d; HttpOnly hidden):\n" (length js-pairs)))
+          (dolist (p js-pairs)
+            (insert "  " p "\n")))))
+      (insert "\nCommands:\n")
+      (insert "  `M-x egfx-browser-clear-site-data' (`A x')  Clear cookies, cache, storage for this site\n")
+      (insert "  `M-x egfx-browser-forget-site'     (`A D')  Forget this domain (data + history + overrides)\n")
+      (insert "  `M-x egfx-browser-clear-data'      (`A X')  Clear browsing data for entire active profile\n"))
     (special-mode)
     (goto-char (point-min))
     (egfx-browser--display-panel-buffer (current-buffer))))
 
 (defun egfx-browser-site-cookies (&optional full-buffer)
-  "Inspect accessible cookies and Web Storage counts for the current page.
+  "Inspect cookies (including HttpOnly when supported) and Web Storage counts.
 When called interactively on a GUI frame with `egfx-browser-panel-style' set
 to `popup' and without prefix argument FULL-BUFFER, opens a centered floating
-inspector card (press `X' to clear data or `E' for `*egfx-browser-cookies*')."
+inspector card (press `c' to clear this site's data, `F' to forget this site,
+`X' to clear the active profile, or `E' for `*egfx-browser-cookies*')."
   (interactive "P")
   (egfx-browser--ensure-buffer)
-  (let ((url (or egfx-browser--url ""))
-        (use-popup (and (not full-buffer)
-                        (called-interactively-p 'any)
-                        (display-graphic-p)
-                        (eq egfx-browser-panel-style 'popup))))
+  (let* ((buf (current-buffer))
+         (url (or egfx-browser--url ""))
+         (dom (or (egfx-browser--privacy-root-domain url) ""))
+         (in-priv (and (boundp 'egfx-browser--private) egfx-browser--private))
+         (pname (if in-priv "private (ephemeral)"
+                  (or (and (boundp 'egfx-browser--profile-name) egfx-browser--profile-name)
+                      "default")))
+         (use-popup (and (not full-buffer)
+                         (called-interactively-p 'any)
+                         (display-graphic-p)
+                         (eq egfx-browser-panel-style 'popup)))
+         (js-done nil)
+         (native-done nil)
+         (native-timer nil)
+         (ls -1)
+         (ss -1)
+         (js-pairs nil)
+         (native-cookies :unavailable)
+         (rendered-count 0)
+         (popup-was-live nil)
+         (do-render
+          (lambda ()
+            (when js-done
+              (let* ((has-native (listp native-cookies))
+                     (total-n (if has-native (length native-cookies) (length js-pairs)))
+                     (ho-n (if has-native
+                               (cl-count-if (lambda (c) (eq (alist-get 'httpOnly c) t))
+                                            native-cookies)
+                             0))
+                     (subtitle
+                      (if has-native
+                          (format "%d cookie%s (%d HttpOnly) · %s"
+                                  total-n (if (= total-n 1) "" "s") ho-n pname)
+                        (format "%d visible cookie%s · %s"
+                                total-n (if (= total-n 1) "" "s") pname)))
+                     (cookie-rows
+                      (cond
+                       (has-native
+                        (if (null native-cookies)
+                            (list "(No cookies stored for this domain)")
+                          (let* ((limit 10)
+                                 (shown (if (> (length native-cookies) limit)
+                                            (cl-subseq native-cookies 0 limit)
+                                          native-cookies))
+                                 (rows (mapcar #'egfx-browser--format-native-cookie-row shown)))
+                            (if (> (length native-cookies) limit)
+                                (append rows (list (format "… +%d more (press E for full list)"
+                                                           (- (length native-cookies) limit))))
+                              rows))))
+                       ((null js-pairs)
+                        (list "(No document.cookie visible to JS; HttpOnly cookies are hidden)"))
+                       (t js-pairs))))
+                (when (or (= rendered-count 0)
+                          (not use-popup)
+                          (not popup-was-live)
+                          (and (fboundp 'egfx-browser--info-card-live-p)
+                               (egfx-browser--info-card-live-p)))
+                  (setq rendered-count (1+ rendered-count))
+                  (if use-popup
+                      (progn
+                        (egfx-browser--popup-show-info-card
+                         :title "Site Cookies & Storage"
+                         :subtitle subtitle
+                         :sections
+                         (list (cons "Site & Storage"
+                                     (delq nil
+                                           (list (cons "URL" url)
+                                                 (unless (string-empty-p dom)
+                                                   (cons "Root domain" dom))
+                                                 (list "localStorage"
+                                                       (if (and (integerp ls) (>= ls 0))
+                                                           (format "%d key(s)" ls) "unavailable")
+                                                       (if (and (integerp ls) (> ls 0)) :accent :dim))
+                                                 (list "sessionStorage"
+                                                       (if (and (integerp ss) (>= ss 0))
+                                                           (format "%d key(s)" ss) "unavailable")
+                                                       (if (and (integerp ss) (> ss 0)) :accent :dim)))))
+                               (cons (if has-native
+                                         (format "Cookies (%d total, %d HttpOnly)" total-n ho-n)
+                                       (format "Visible Cookies (%d)" total-n))
+                                     cookie-rows))
+                         :actions
+                         (list (list "c" "Clear Site Data"
+                                     (lambda ()
+                                       (egfx-browser--info-card-close)
+                                       (when (buffer-live-p buf)
+                                         (with-current-buffer buf
+                                           (call-interactively #'egfx-browser-clear-site-data)))))
+                               (list "F" "Forget Site"
+                                     (lambda ()
+                                       (egfx-browser--info-card-close)
+                                       (when (buffer-live-p buf)
+                                         (with-current-buffer buf
+                                           (call-interactively #'egfx-browser-forget-site)))))
+                               (list "X" "Clear Profile Data"
+                                     (lambda ()
+                                       (egfx-browser--info-card-close)
+                                       (if (buffer-live-p buf)
+                                           (with-current-buffer buf
+                                             (call-interactively #'egfx-browser-clear-data))
+                                         (call-interactively #'egfx-browser-clear-data)))))
+                         :buffer-fn
+                         (lambda ()
+                           (egfx-browser--site-cookies-open-buffer
+                            url dom pname ls ss native-cookies js-pairs)))
+                        (when (and (fboundp 'egfx-browser--info-card-live-p)
+                                   (egfx-browser--info-card-live-p))
+                          (setq popup-was-live t)))
+                    (egfx-browser--site-cookies-open-buffer
+                     url dom pname ls ss native-cookies js-pairs))))))))
+    ;; 1. Query native OS cookie store (captures HttpOnly cookies) when supported.
+    (if (and (boundp 'egfx-browser--canvas) egfx-browser--canvas
+             (not (string-empty-p dom)))
+        (let ((rid (cl-incf egfx-browser--next-privacy-req-id)))
+          (puthash rid
+                   (lambda (ok json _err)
+                     (when (timerp native-timer)
+                       (cancel-timer native-timer)
+                       (setq native-timer nil))
+                     (when (and ok (stringp json))
+                       (let ((vec (ignore-errors
+                                    (json-parse-string json
+                                                       :object-type 'alist
+                                                       :array-type 'list
+                                                       :false-object :false))))
+                         (when (listp vec)
+                           (setq native-cookies vec))))
+                     (setq native-done t)
+                     (when (and js-done (listp native-cookies))
+                       (funcall do-render)))
+                   egfx-browser--cookies-list-callbacks)
+          (if (egfx-browser--call egfx-browser--canvas 'get-cookies rid dom)
+              (setq native-timer
+                    (run-at-time 2.0 nil
+                                 (lambda ()
+                                   (setq native-timer nil)
+                                   (unless native-done
+                                     (remhash rid egfx-browser--cookies-list-callbacks)
+                                     (setq native-done t)))))
+            (remhash rid egfx-browser--cookies-list-callbacks)
+            (setq native-done t)))
+      (setq native-done t))
+    ;; 2. Query JS Web Storage counts (and document.cookie fallback).
     (egfx-browser-eval-js
      "(function(){var c=document.cookie||'';var ls=-1,ss=-1;try{ls=localStorage.length;}catch(e){}try{ss=sessionStorage.length;}catch(e){}return JSON.stringify({cookie:c,localStorage:ls,sessionStorage:ss});})()"
      (lambda (ok val)
        (let* ((parsed (and ok (stringp val)
                            (ignore-errors (json-parse-string val :object-type 'alist))))
-              (raw-c (or (alist-get 'cookie parsed) ""))
-              (ls (alist-get 'localStorage parsed))
-              (ss (alist-get 'sessionStorage parsed))
-              (pairs (if (string-empty-p raw-c) nil (split-string raw-c ";[ \t]*" t))))
-         (if use-popup
-             (egfx-browser--popup-show-info-card
-              :title "Site Cookies & Storage"
-              :subtitle (format "%d visible cookie%s" (length pairs) (if (= (length pairs) 1) "" "s"))
-              :sections
-              (list (cons "Storage"
-                          (list (cons "URL" url)
-                                (list "localStorage"
-                                      (if (and (integerp ls) (>= ls 0)) (format "%d key(s)" ls) "unavailable")
-                                      (if (and (integerp ls) (> ls 0)) :accent :dim))
-                                (list "sessionStorage"
-                                      (if (and (integerp ss) (>= ss 0)) (format "%d key(s)" ss) "unavailable")
-                                      (if (and (integerp ss) (> ss 0)) :accent :dim))))
-                    (cons (format "Visible Cookies (%d)" (length pairs))
-                          (if (null pairs)
-                              (list "(No document.cookie visible to JS; HttpOnly cookies are hidden)")
-                            pairs)))
-              :actions
-              (list (list "X" "Clear Profile Data"
-                          (lambda ()
-                            (egfx-browser--info-card-close)
-                            (call-interactively #'egfx-browser-clear-data))))
-              :buffer-fn (lambda () (egfx-browser--site-cookies-open-buffer url ls ss pairs)))
-           (egfx-browser--site-cookies-open-buffer url ls ss pairs)))))))
+              (raw-c (or (alist-get 'cookie parsed) "")))
+         (setq ls (or (alist-get 'localStorage parsed) -1)
+               ss (or (alist-get 'sessionStorage parsed) -1)
+               js-pairs (if (string-empty-p raw-c) nil (split-string raw-c ";[ \t]*" t))
+               js-done t))
+       (funcall do-render)))))
 
 ;; ---------------------------------------------------------------------------
 ;; User-Agent & Proxy Switching

@@ -1816,7 +1816,11 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
            (when (hash-table-p egfx-browser--cookie-callbacks)
              (remhash id egfx-browser--cookie-callbacks))
            (when (functionp cb)
-             (funcall cb ok count err))))))))
+             (funcall cb ok count err))))
+        ('site-data-cleared
+         (egfx-browser--handle-site-data-cleared ev))
+        ('cookies-list
+         (egfx-browser--handle-cookies-list ev))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Keymap & Major Mode
@@ -3569,7 +3573,7 @@ cross-platform floating Emacs PiP mini-frame (or docks it if already open)."
       ('tab  (format "%s [tab only; %s]" (if on "ON" "off") fams))
       (_     (format "%s [global: %s; %s]" (if on "ON" "off") egfx-browser-font-override fams)))))
 
-(defun egfx-browser--page-info-open-buffer (st)
+(defun egfx-browser--page-info-open-buffer (st &optional perms-str)
   "Populate and display the full `*egfx-browser-info*' buffer from ST."
   (let* ((err (plist-get st :last-error))
          (caps (plist-get st :capabilities))
@@ -3589,6 +3593,8 @@ cross-platform floating Emacs PiP mini-frame (or docks it if already open)."
                           ((not (plist-get st :adblock-enabled)) "disabled")
                           ((plist-get st :adblock-site-allowed) "paused on this site")
                           (t "active")))
+                 (when perms-str
+                   (format "Permissions:    %s" perms-str))
                  (format "User-Agent:     %s" (or (plist-get st :user-agent) "engine default"))
                  (format "Proxy:          %s" (or (plist-get st :proxy) "system default"))
                  (format "Bookmarked:     %s" (if (plist-get st :bookmarked) "yes" "no"))
@@ -3623,12 +3629,12 @@ cross-platform floating Emacs PiP mini-frame (or docks it if already open)."
       (egfx-browser--display-panel-buffer (current-buffer)))))
 
 (defun egfx-browser-page-info (&optional full-buffer)
-  "Display security, site overrides, and capability info for the current page.
+  "Display security, overrides, permissions, and capabilities for this page.
 When called interactively on a GUI frame with `egfx-browser-panel-style' set
 to `popup' and without prefix argument FULL-BUFFER, opens a centered floating
-inspector card with quick toggles (`w' copy URL, `d' dark, `f' font, `a'
-adblock, `b' bookmark, `r' reset site overrides, `E' full buffer).  Always
-returns the page state plist."
+inspector card with quick actions (`w' copy URL, `d' dark, `f' font, `a'
+adblock, `b' bookmark, `c' cookies & data, `r' reset overrides, `X' forget
+site, `E' full buffer).  Always returns the page state plist."
   (interactive "P")
   (egfx-browser--ensure-buffer)
   (let* ((buf (current-buffer))
@@ -3639,6 +3645,18 @@ returns the page state plist."
                   ((not (plist-get st :adblock-enabled)) '("disabled" :dim))
                   ((plist-get st :adblock-site-allowed) '("paused on this site" :warn))
                   (t '("active" :ok))))
+         (site-perms
+          (when (and (not (plist-get st :private))
+                     (egfx-browser--store-trackable-url-p (plist-get st :url)))
+            (let* ((orig (egfx-browser--origin-of (plist-get st :url)))
+                   (egfx-browser--store-dir-override egfx-browser--profile-dir))
+              (cl-loop for e in (egfx-browser--store-permissions-all)
+                       when (equal (caar e) orig)
+                       collect (cons (cdar e) (cdr e))))))
+         (perms-str
+          (if site-perms
+              (mapconcat (lambda (p) (format "%s=%s" (car p) (cdr p))) site-perms ", ")
+            (format "default (%s)" egfx-browser-permission-policy)))
          (err (plist-get st :last-error))
          (use-popup (and (not full-buffer)
                          (called-interactively-p 'any)
@@ -3660,6 +3678,9 @@ returns the page state plist."
                                   (if (plist-get st :private) :accent :dim))))
                 (cons "Site Overrides & Controls"
                       (list (cons "Content block" ad-val)
+                            (list "Permissions"
+                                  perms-str
+                                  (if site-perms :warn :dim))
                             (list "Color scheme"
                                   (egfx-browser--format-dark-info st)
                                   (if (eq (plist-get st :color-scheme-source) 'site) :warn
@@ -3725,15 +3746,29 @@ returns the page state plist."
                          (with-current-buffer buf
                            (egfx-browser-bookmark-toggle)
                            (call-interactively #'egfx-browser-page-info)))))
-               (list "r" "Reset"
+               (list "c" "Cookies & Data"
+                     (lambda ()
+                       (egfx-browser--info-card-close)
+                       (when (buffer-live-p buf)
+                         (with-current-buffer buf
+                           (call-interactively #'egfx-browser-site-cookies)))))
+               (list "r" "Reset Overrides"
                      (lambda ()
                        (egfx-browser--info-card-close)
                        (when (buffer-live-p buf)
                          (with-current-buffer buf
                            (egfx-browser-reset-site)
-                           (call-interactively #'egfx-browser-page-info))))))
-         :buffer-fn (lambda () (egfx-browser--page-info-open-buffer st)))
-      (egfx-browser--page-info-open-buffer st))
+                           (call-interactively #'egfx-browser-page-info)))))
+               (list "X" (if (plist-get st :private) "Clear Site Data" "Forget Site")
+                     (lambda ()
+                       (egfx-browser--info-card-close)
+                       (when (buffer-live-p buf)
+                         (with-current-buffer buf
+                           (if (plist-get st :private)
+                               (call-interactively #'egfx-browser-clear-site-data)
+                             (call-interactively #'egfx-browser-forget-site)))))))
+         :buffer-fn (lambda () (egfx-browser--page-info-open-buffer st perms-str)))
+      (egfx-browser--page-info-open-buffer st perms-str))
     st))
 
 (defun egfx-browser--reset-site-origin (orig pdir)
@@ -4134,14 +4169,14 @@ inspector card with quick actions (`f' fonts, `D' dark engine, `y' tab style,
                              (egfx-browser--info-card-close)
                              (call-interactively #'egfx-browser-tab-style-set)))
                      (when buf
-                       (list "r" "Site"
+                       (list "r" "Reset Site"
                              (lambda ()
                                (egfx-browser--info-card-close)
                                (when (buffer-live-p buf)
                                  (with-current-buffer buf
                                    (egfx-browser-reset-site)
                                    (call-interactively #'egfx-browser-settings))))))
-                     (list "R" "Globals"
+                     (list "R" "Reset Globals"
                            (lambda ()
                              (egfx-browser--info-card-close)
                              (call-interactively #'egfx-browser-settings-reset)
@@ -4149,7 +4184,7 @@ inspector card with quick actions (`f' fonts, `D' dark engine, `y' tab style,
                                  (with-current-buffer buf
                                    (call-interactively #'egfx-browser-settings))
                                (call-interactively #'egfx-browser-settings))))
-                     (list "C" "Clear"
+                     (list "C" "Clear Site Prefs"
                            (lambda ()
                              (egfx-browser--info-card-close)
                              (when (y-or-n-p "Clear all dark-mode & font site overrides in this profile? ")

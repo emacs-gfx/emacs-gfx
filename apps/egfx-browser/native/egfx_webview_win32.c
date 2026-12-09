@@ -3568,7 +3568,7 @@ const char *
 egfx_wv_capabilities (void)
 {
 	return wv2_ensure_loaded()
-		? "web-message,downloads,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,cookies,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools"
+		? "web-message,downloads,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,clear-site-data,cookies,get-cookies,delete-profile-store,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools"
 		: "";
 }
 
@@ -4228,6 +4228,16 @@ typedef struct {
 } ICoreWebView2CookieVtbl;
 struct ICoreWebView2Cookie { const ICoreWebView2CookieVtbl *lpVtbl; };
 
+typedef struct ICoreWebView2CookieList ICoreWebView2CookieList;
+typedef struct {
+	HRESULT (STDMETHODCALLTYPE *QueryInterface)(ICoreWebView2CookieList *, REFIID, void **);
+	ULONG   (STDMETHODCALLTYPE *AddRef)(ICoreWebView2CookieList *);
+	ULONG   (STDMETHODCALLTYPE *Release)(ICoreWebView2CookieList *);
+	HRESULT (STDMETHODCALLTYPE *get_Count)(ICoreWebView2CookieList *, UINT *);
+	HRESULT (STDMETHODCALLTYPE *GetValueAtIndex)(ICoreWebView2CookieList *, UINT, ICoreWebView2Cookie **);
+} ICoreWebView2CookieListVtbl;
+struct ICoreWebView2CookieList { const ICoreWebView2CookieListVtbl *lpVtbl; };
+
 typedef struct ICoreWebView2CookieManager ICoreWebView2CookieManager;
 typedef struct {
 	HRESULT (STDMETHODCALLTYPE *QueryInterface)(ICoreWebView2CookieManager *, REFIID, void **);
@@ -4237,8 +4247,374 @@ typedef struct {
 	HRESULT (STDMETHODCALLTYPE *CopyCookie)(ICoreWebView2CookieManager *, ICoreWebView2Cookie *, ICoreWebView2Cookie **);
 	HRESULT (STDMETHODCALLTYPE *GetCookies)(ICoreWebView2CookieManager *, LPCWSTR, void *);
 	HRESULT (STDMETHODCALLTYPE *AddOrUpdateCookie)(ICoreWebView2CookieManager *, ICoreWebView2Cookie *);
+	HRESULT (STDMETHODCALLTYPE *DeleteCookie)(ICoreWebView2CookieManager *, ICoreWebView2Cookie *);
+	HRESULT (STDMETHODCALLTYPE *DeleteCookies)(ICoreWebView2CookieManager *, LPCWSTR, LPCWSTR);
+	HRESULT (STDMETHODCALLTYPE *DeleteCookiesWithDomainAndPath)(ICoreWebView2CookieManager *, LPCWSTR, LPCWSTR, LPCWSTR);
+	HRESULT (STDMETHODCALLTYPE *DeleteAllCookies)(ICoreWebView2CookieManager *);
 } ICoreWebView2CookieManagerVtbl;
 struct ICoreWebView2CookieManager { const ICoreWebView2CookieManagerVtbl *lpVtbl; };
+
+typedef struct {
+	HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *, REFIID, void **);
+	ULONG   (STDMETHODCALLTYPE *AddRef)(void *);
+	ULONG   (STDMETHODCALLTYPE *Release)(void *);
+	HRESULT (STDMETHODCALLTYPE *Invoke)(void *, HRESULT, ICoreWebView2CookieList *);
+} wv2_get_cookies_vtbl_t;
+
+typedef struct {
+	const wv2_get_cookies_vtbl_t *lpVtbl;
+	LONG                          ref;
+	egfx_wv_t                    *wv;
+	int64_t                       req_id;
+	bool                          has_filter;
+	char                          filter_host[256];
+} wv2_handler_get_cookies_t;
+
+static HRESULT STDMETHODCALLTYPE
+wv2_get_cookies_invoke (void *self, HRESULT hr, ICoreWebView2CookieList *list)
+{
+	wv2_handler_get_cookies_t *h = (wv2_handler_get_cookies_t *) self;
+	egfx_wv_t *wv = h->wv;
+	if (!wv2_is_live(wv) || !wv->cbs.on_cookies_list)
+		return S_OK;
+	if (FAILED(hr) || !list) {
+		wv->cbs.on_cookies_list(wv->cb_ctx, h->req_id, false, "[]", "GetCookies failed");
+		return S_OK;
+	}
+	egfx_wv_strbuf_t sb;
+	egfx_wv_sb_init(&sb);
+	egfx_wv_sb_append(&sb, "[");
+	bool first = true;
+	UINT count = 0;
+	if (SUCCEEDED(list->lpVtbl->get_Count(list, &count))) {
+		for (UINT i = 0; i < count; i++) {
+			ICoreWebView2Cookie *ck = NULL;
+			if (FAILED(list->lpVtbl->GetValueAtIndex(list, i, &ck)) || !ck)
+				continue;
+			LPWSTR wn = NULL, wval = NULL, wd = NULL, wp = NULL;
+			double exp = 0.0;
+			BOOL b_http = FALSE, b_sec = FALSE, b_sess = FALSE;
+			ck->lpVtbl->get_Name(ck, &wn);
+			ck->lpVtbl->get_Value(ck, &wval);
+			ck->lpVtbl->get_Domain(ck, &wd);
+			ck->lpVtbl->get_Path(ck, &wp);
+			ck->lpVtbl->get_Expires(ck, &exp);
+			ck->lpVtbl->get_IsHttpOnly(ck, &b_http);
+			ck->lpVtbl->get_IsSecure(ck, &b_sec);
+			ck->lpVtbl->get_IsSession(ck, &b_sess);
+			char *dn = wd ? wide_to_utf8(wd) : NULL;
+			if (!h->has_filter || (dn && egfx_wv_domain_matches(dn, h->filter_host))) {
+				char *nm = wn ? wide_to_utf8(wn) : NULL;
+				char *vl = wval ? wide_to_utf8(wval) : NULL;
+				char *pt = wp ? wide_to_utf8(wp) : NULL;
+				egfx_wv_sb_append_cookie_json(&sb, &first,
+				                              nm ? nm : "",
+				                              dn ? dn : "",
+				                              pt ? pt : "/",
+				                              b_sec ? true : false,
+				                              b_http ? true : false,
+				                              b_sess ? true : false,
+				                              (b_sess || exp <= 0.0) ? 0.0 : exp,
+				                              vl ? strlen(vl) : 0);
+				free(nm);
+				free(vl);
+				free(pt);
+			}
+			free(dn);
+			if (wn)   CoTaskMemFree(wn);
+			if (wval) CoTaskMemFree(wval);
+			if (wd)   CoTaskMemFree(wd);
+			if (wp)   CoTaskMemFree(wp);
+			ck->lpVtbl->Release(ck);
+		}
+	}
+	egfx_wv_sb_append(&sb, "]");
+	if (!sb.oom && sb.buf)
+		wv->cbs.on_cookies_list(wv->cb_ctx, h->req_id, true, sb.buf, "");
+	else
+		wv->cbs.on_cookies_list(wv->cb_ctx, h->req_id, false, "[]", "out of memory");
+	egfx_wv_sb_free(&sb);
+	return S_OK;
+}
+
+static const wv2_get_cookies_vtbl_t g_get_cookies_vtbl = {
+	gen_qi, gen_addref, gen_release, wv2_get_cookies_invoke
+};
+
+bool egfx_wv_get_cookies (egfx_wv_t *wv, int64_t req_id, const char *url_or_domain)
+{
+	if (!wv || wv->destroyed || !wv->view13)
+		return false;
+	void *cm_raw = NULL;
+	if (FAILED(wv->view13->lpVtbl->get_CookieManager(wv->view13, &cm_raw)) || !cm_raw)
+		return false;
+	ICoreWebView2CookieManager *cm = (ICoreWebView2CookieManager *) cm_raw;
+	wv2_handler_get_cookies_t *h = calloc(1, sizeof *h);
+	if (!h) {
+		cm->lpVtbl->Release(cm);
+		return false;
+	}
+	h->lpVtbl = &g_get_cookies_vtbl;
+	h->ref = 1;
+	h->wv = wv;
+	h->req_id = req_id;
+	if (url_or_domain && url_or_domain[0])
+		h->has_filter = egfx_wv_extract_host(url_or_domain, h->filter_host, sizeof h->filter_host);
+	HRESULT hr = cm->lpVtbl->GetCookies(cm, NULL, h);
+	h->lpVtbl->Release(h);
+	cm->lpVtbl->Release(cm);
+	return SUCCEEDED(hr);
+}
+
+typedef struct {
+	egfx_wv_t                  *wv;
+	int64_t                     req_id;
+	int                         remaining;
+	bool                        any_ok;
+	char                        match_host[256];
+	ICoreWebView2CookieManager *cm;
+} wv2_site_clear_ctx_t;
+
+static void
+wv2_site_clear_step_done (wv2_site_clear_ctx_t *ctx, bool ok)
+{
+	if (!ctx)
+		return;
+	if (ok)
+		ctx->any_ok = true;
+	ctx->remaining--;
+	if (ctx->remaining <= 0) {
+		if (ctx->req_id > 0 && wv2_is_live(ctx->wv) && ctx->wv->cbs.on_site_data_cleared)
+			ctx->wv->cbs.on_site_data_cleared(ctx->wv->cb_ctx, ctx->req_id,
+			                                  ctx->any_ok,
+			                                  ctx->any_ok ? "" : "clear-site-data failed");
+		if (ctx->cm)
+			ctx->cm->lpVtbl->Release(ctx->cm);
+		free(ctx);
+	}
+}
+
+typedef struct {
+	const wv2_get_cookies_vtbl_t *lpVtbl;
+	LONG                          ref;
+	wv2_site_clear_ctx_t         *ctx;
+} wv2_handler_del_cookies_t;
+
+static HRESULT STDMETHODCALLTYPE
+wv2_del_cookies_invoke (void *self, HRESULT hr, ICoreWebView2CookieList *list)
+{
+	wv2_handler_del_cookies_t *h = (wv2_handler_del_cookies_t *) self;
+	wv2_site_clear_ctx_t *ctx = h->ctx;
+	h->ctx = NULL;
+	if (!ctx)
+		return S_OK;
+	bool ok = SUCCEEDED(hr);
+	if (ok && list && ctx->cm) {
+		UINT count = 0;
+		if (SUCCEEDED(list->lpVtbl->get_Count(list, &count))) {
+			for (UINT i = 0; i < count; i++) {
+				ICoreWebView2Cookie *ck = NULL;
+				if (FAILED(list->lpVtbl->GetValueAtIndex(list, i, &ck)) || !ck)
+					continue;
+				LPWSTR wd = NULL;
+				if (SUCCEEDED(ck->lpVtbl->get_Domain(ck, &wd)) && wd) {
+					char *dn = wide_to_utf8(wd);
+					if (dn && egfx_wv_domain_matches(dn, ctx->match_host))
+						ctx->cm->lpVtbl->DeleteCookie(ctx->cm, ck);
+					free(dn);
+					CoTaskMemFree(wd);
+				}
+				ck->lpVtbl->Release(ck);
+			}
+		}
+	}
+	wv2_site_clear_step_done(ctx, ok);
+	return S_OK;
+}
+
+static const wv2_get_cookies_vtbl_t g_del_cookies_vtbl = {
+	gen_qi, gen_addref, gen_release, wv2_del_cookies_invoke
+};
+
+typedef struct {
+	HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *, REFIID, void **);
+	ULONG   (STDMETHODCALLTYPE *AddRef)(void *);
+	ULONG   (STDMETHODCALLTYPE *Release)(void *);
+	HRESULT (STDMETHODCALLTYPE *Invoke)(void *, HRESULT, LPCWSTR);
+} wv2_cdp_done_vtbl_t;
+
+typedef struct {
+	const wv2_cdp_done_vtbl_t *lpVtbl;
+	LONG                       ref;
+	wv2_site_clear_ctx_t      *ctx;
+} wv2_handler_cdp_clear_t;
+
+static HRESULT STDMETHODCALLTYPE
+wv2_cdp_clear_invoke (void *self, HRESULT hr, LPCWSTR json_res)
+{
+	(void) json_res;
+	wv2_handler_cdp_clear_t *h = (wv2_handler_cdp_clear_t *) self;
+	wv2_site_clear_ctx_t *ctx = h->ctx;
+	h->ctx = NULL;
+	wv2_site_clear_step_done(ctx, SUCCEEDED(hr));
+	return S_OK;
+}
+
+static const wv2_cdp_done_vtbl_t g_cdp_clear_vtbl = {
+	gen_qi, gen_addref, gen_release, wv2_cdp_clear_invoke
+};
+
+bool egfx_wv_clear_site_data (egfx_wv_t *wv, int64_t req_id,
+                              const char *origin, const char *domain,
+                              const char *types_csv)
+{
+	if (!wv || wv->destroyed || !wv->view || !wv->view13)
+		return false;
+	char match_host[256];
+	if (!((domain && domain[0] && egfx_wv_extract_host(domain, match_host, sizeof match_host))
+	      || (origin && origin[0] && egfx_wv_extract_host(origin, match_host, sizeof match_host))))
+		return false;
+
+	bool want_all = (!types_csv || !types_csv[0] || strstr(types_csv, "all") != NULL);
+	bool want_cookies = want_all || (types_csv && strstr(types_csv, "cookies") != NULL);
+	bool want_cache = want_all || (types_csv && strstr(types_csv, "cache") != NULL);
+	bool want_storage = want_all || (types_csv && strstr(types_csv, "storage") != NULL);
+
+	wv2_site_clear_ctx_t *ctx = calloc(1, sizeof *ctx);
+	if (!ctx)
+		return false;
+	ctx->wv = wv;
+	ctx->req_id = req_id;
+	ctx->remaining = 1; /* sentinel until all async steps are dispatched */
+	snprintf(ctx->match_host, sizeof ctx->match_host, "%s", match_host);
+
+	bool started = false;
+
+	/* 1. Delete matching cookies across domain + subdomains via CookieManager. */
+	if (want_cookies) {
+		void *cm_raw = NULL;
+		if (SUCCEEDED(wv->view13->lpVtbl->get_CookieManager(wv->view13, &cm_raw)) && cm_raw) {
+			ctx->cm = (ICoreWebView2CookieManager *) cm_raw;
+			wv2_handler_del_cookies_t *ch = calloc(1, sizeof *ch);
+			if (ch) {
+				ch->lpVtbl = &g_del_cookies_vtbl;
+				ch->ref = 1;
+				ch->ctx = ctx;
+				ctx->remaining++;
+				HRESULT hr = ctx->cm->lpVtbl->GetCookies(ctx->cm, NULL, ch);
+				ch->lpVtbl->Release(ch);
+				if (SUCCEEDED(hr)) {
+					started = true;
+				} else {
+					ctx->remaining--;
+				}
+			}
+		}
+	}
+
+	/* 2. Clear per-origin DOM storage, IndexedDB, CacheStorage, ServiceWorkers via CDP. */
+	if (want_storage || want_cache || want_cookies) {
+		const char *cdp_types = NULL;
+		if (want_all)
+			cdp_types = "cookies,local_storage,indexeddb,websql,cache_storage,service_workers,file_systems,storage_buckets";
+		else if (want_storage && want_cache)
+			cdp_types = want_cookies
+				? "cookies,local_storage,indexeddb,websql,cache_storage,service_workers,file_systems,storage_buckets"
+				: "local_storage,indexeddb,websql,cache_storage,service_workers,file_systems,storage_buckets";
+		else if (want_storage)
+			cdp_types = want_cookies
+				? "cookies,local_storage,indexeddb,websql,service_workers,file_systems,storage_buckets"
+				: "local_storage,indexeddb,websql,service_workers,file_systems,storage_buckets";
+		else if (want_cache)
+			cdp_types = want_cookies ? "cookies,cache_storage,shader_cache" : "cache_storage,shader_cache";
+
+		char origin_buf[320];
+		const char *use_origin = NULL;
+		if (origin && (strncmp(origin, "http://", 7) == 0 || strncmp(origin, "https://", 8) == 0)) {
+			use_origin = origin;
+		} else if (match_host[0]) {
+			snprintf(origin_buf, sizeof origin_buf, "https://%s", match_host);
+			use_origin = origin_buf;
+		}
+		if (cdp_types && use_origin) {
+			egfx_wv_strbuf_t sb;
+			egfx_wv_sb_init(&sb);
+			egfx_wv_sb_append(&sb, "{\"origin\":");
+			egfx_wv_sb_append_json_str(&sb, use_origin);
+			egfx_wv_sb_append(&sb, ",\"storageTypes\":");
+			egfx_wv_sb_append_json_str(&sb, cdp_types);
+			egfx_wv_sb_append(&sb, "}");
+			if (!sb.oom && sb.buf) {
+				wchar_t *wparams = utf8_to_wide(sb.buf);
+				if (wparams) {
+					wv2_handler_cdp_clear_t *dh = calloc(1, sizeof *dh);
+					if (dh) {
+						dh->lpVtbl = &g_cdp_clear_vtbl;
+						dh->ref = 1;
+						dh->ctx = ctx;
+						ctx->remaining++;
+						HRESULT hr = wv->view->lpVtbl->CallDevToolsProtocolMethod(
+							wv->view, L"Storage.clearDataForOrigin", wparams, dh);
+						dh->lpVtbl->Release(dh);
+						if (SUCCEEDED(hr)) {
+							started = true;
+						} else {
+							ctx->remaining--;
+						}
+					}
+					free(wparams);
+				}
+			}
+			egfx_wv_sb_free(&sb);
+		}
+	}
+
+	/* Release sentinel step; if nothing started, finalize immediately as failure. */
+	wv2_site_clear_step_done(ctx, false);
+	return started;
+}
+
+static bool
+wv2_same_profile_path (const char *a, const char *b)
+{
+	if (!a || !b || !a[0] || !b[0])
+		return false;
+	size_t la = strlen(a), lb = strlen(b);
+	while (la > 1 && (a[la - 1] == '/' || a[la - 1] == '\\')) la--;
+	while (lb > 1 && (b[lb - 1] == '/' || b[lb - 1] == '\\')) lb--;
+	if (la != lb)
+		return false;
+	for (size_t i = 0; i < la; i++) {
+		char ca = (a[i] == '\\') ? '/' : a[i];
+		char cb = (b[i] == '\\') ? '/' : b[i];
+		if (ca >= 'A' && ca <= 'Z') ca = (char) (ca - 'A' + 'a');
+		if (cb >= 'A' && cb <= 'Z') cb = (char) (cb - 'A' + 'a');
+		if (ca != cb)
+			return false;
+	}
+	return true;
+}
+
+bool egfx_wv_delete_profile_store (const char *profile_dir)
+{
+	if (!profile_dir || !profile_dir[0])
+		return false;
+	int dst = 0;
+	for (int i = 0; i < g_env_cache_count; i++) {
+		if (wv2_same_profile_path(g_env_cache[i].profile_dir, profile_dir)) {
+			if (g_env_cache[i].env)
+				g_env_cache[i].env->lpVtbl->Release(g_env_cache[i].env);
+			free(g_env_cache[i].env_key);
+			free(g_env_cache[i].profile_dir);
+		} else {
+			if (dst != i)
+				g_env_cache[dst] = g_env_cache[i];
+			dst++;
+		}
+	}
+	g_env_cache_count = dst;
+	return true;
+}
 
 bool egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id,
                           const egfx_wv_cookie_t *cookies, size_t ncookies)
