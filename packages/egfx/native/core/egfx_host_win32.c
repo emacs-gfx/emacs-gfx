@@ -375,12 +375,20 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			return HTTRANSPARENT;
 		return HTCLIENT;
 	case WM_MOUSEACTIVATE:
-		if (h && h->native_container)
+		if (h && h->native_container) {
+			egfx_request_tooltip_dismiss();
 			return MA_ACTIVATE;
+		}
 		if (!h || (atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) != EGFX_KEYBOARD_RAW
 		           && atomic_load_explicit(&h->pointer_mode, memory_order_acquire) != EGFX_POINTER_LOCK))
 			return MA_NOACTIVATE;
 		return MA_ACTIVATE;
+	case WM_PARENTNOTIFY:
+		if (LOWORD(wp) == WM_LBUTTONDOWN
+		    || LOWORD(wp) == WM_MBUTTONDOWN
+		    || LOWORD(wp) == WM_RBUTTONDOWN)
+			egfx_request_tooltip_dismiss();
+		break;
 	case WM_SETCURSOR:
 		if (h && h->native_container)
 			break;

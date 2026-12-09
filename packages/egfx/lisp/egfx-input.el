@@ -14,7 +14,11 @@
 (require 'egfx-core)
 
 (declare-function egfx--native-set-event-channel "egfx-core" (pipe-process))
+(declare-function egfx--native-consume-tooltip-dismiss "egfx-core" ())
 (declare-function egfx--native-surface-poll-events "egfx-core" (handle))
+
+(defvar tooltip-help-message)
+(defvar tooltip-timeout-id)
 
 (defvar egfx--event-pipe-process nil
   "Pipe process registered via `open_channel' for <1ms native event wakeup.")
@@ -162,8 +166,124 @@ KEY-SYM is a canonical key symbol such as `a', `\\1', `minus', `up', or
   "Return non-nil when at least one live native surface expects events."
   (cl-some #'egfx--surface-listens-events-p egfx--surfaces))
 
+(defun egfx--point-in-surface-p (surface frame px py)
+  "Return non-nil when pixel (PX, PY) on FRAME hits live visible native SURFACE."
+  (and (egfx-surface-p surface)
+       (egfx-surface-live-p surface)
+       (egfx-surface-visible surface)
+       (not (egfx-surface-occluded-p surface))
+       (egfx--native-backend-p (egfx-surface-backend surface))
+       (or (eq (egfx-surface-backend surface) 'native-container)
+           (not (eq (or (egfx-surface-pointer-mode surface) 'pass-through)
+                    'pass-through)))
+       (let ((geom (egfx-surface-last-geometry surface)))
+         (and geom
+              (plist-get geom :visible)
+              (eq (plist-get geom :frame) frame)
+              (let* ((sx (float (or (plist-get geom :x) 0)))
+                     (sy (float (or (plist-get geom :y) 0)))
+                     (sw (float (or (plist-get geom :w) 0)))
+                     (sh (float (or (plist-get geom :h) 0)))
+                     (clip (or (plist-get geom :clip) (list sx sy sw sh)))
+                     (vx1 (max sx (float (nth 0 clip))))
+                     (vy1 (max sy (float (nth 1 clip))))
+                     (vx2 (min (+ sx sw) (+ (float (nth 0 clip)) (float (nth 2 clip)))))
+                     (vy2 (min (+ sy sh) (+ (float (nth 1 clip)) (float (nth 3 clip))))))
+                (and (< vx1 vx2) (< vy1 vy2)
+                     (>= px vx1) (< px vx2)
+                     (>= py vy1) (< py vy2)
+                     (let ((lx (- px vx1))
+                           (ly (- py vy1)))
+                       (not (cl-some
+                             (lambda (hr)
+                               (let ((hx (float (nth 0 hr)))
+                                     (hy (float (nth 1 hr)))
+                                     (hw (float (nth 2 hr)))
+                                     (hh (float (nth 3 hr))))
+                                 (and (>= lx hx) (<= lx (+ hx hw))
+                                      (>= ly hy) (<= ly (+ hy hh)))))
+                             (egfx-surface-occlusion-holes surface))))))))))
+
+(defun egfx--pointer-over-surface-or-outside-p (&optional pos)
+  "Return non-nil when pointer POS lies over a native `egfx' view or outside Emacs.
+POS defaults to `(mouse-pixel-position)'."
+  (let* ((mp (or pos (and (display-graphic-p)
+                          (fboundp 'mouse-pixel-position)
+                          (mouse-pixel-position))))
+         (frame (car-safe mp))
+         (xy (cdr-safe mp))
+         (x (car-safe xy))
+         (y (cdr-safe xy)))
+    (cond
+     ((not (and (framep frame) (frame-live-p frame) (frame-visible-p frame)
+                (numberp x) (numberp y)))
+      t)
+     (t
+      (let ((fw (frame-pixel-width frame))
+            (fh (frame-pixel-height frame)))
+        (when (and (or (< x 0) (< y 0) (>= x fw) (>= y fh))
+                   (fboundp 'frame-parent)
+                   (frame-parent frame))
+          (let ((parent (frame-parent frame))
+                (fpos (frame-position frame)))
+            (when (and (frame-live-p parent) (frame-visible-p parent)
+                       (consp fpos) (numberp (car fpos)) (numberp (cdr fpos)))
+              (setq frame parent
+                    x (+ (car fpos) x)
+                    y (+ (cdr fpos) y)
+                    fw (frame-pixel-width parent)
+                    fh (frame-pixel-height parent)))))
+        (cond
+         ((or (< x 0) (< y 0) (>= x fw) (>= y fh))
+          t)
+         ;; If a visible child frame covers (x, y) on FRAME, the pointer is on
+         ;; Emacs child-frame UI rather than FRAME's underlying native surface.
+         ((and (fboundp 'frame-parent)
+               (cl-some (lambda (cf)
+                          (and (not (eq cf frame))
+                               (frame-live-p cf)
+                               (frame-visible-p cf)
+                               (eq (frame-parent cf) frame)
+                               (let ((cpos (frame-position cf))
+                                     (cw (frame-pixel-width cf))
+                                     (ch (frame-pixel-height cf)))
+                                 (and (consp cpos)
+                                      (numberp (car cpos)) (numberp (cdr cpos))
+                                      (>= x (car cpos)) (< x (+ (car cpos) cw))
+                                      (>= y (cdr cpos)) (< y (+ (cdr cpos) ch))))))
+                        (frame-list)))
+          nil)
+         (t
+          (and (cl-some (lambda (s) (egfx--point-in-surface-p s frame x y))
+                        egfx--surfaces)
+               t))))))))
+
+(defun egfx--dismiss-emacs-tooltip (&optional unconditional)
+  "Dismiss any active or pending Emacs tooltip when pointer left Emacs chrome.
+When UNCONDITIONAL is non-nil, dismiss without re-checking pointer coordinates."
+  (when (or unconditional (egfx--pointer-over-surface-or-outside-p))
+    (setq tooltip-help-message nil)
+    (when (functionp show-help-function)
+      (ignore-errors (funcall show-help-function nil)))
+    (when (fboundp 'tooltip-cancel-delayed-tip)
+      (ignore-errors (tooltip-cancel-delayed-tip)))
+    (when (display-graphic-p)
+      (if (fboundp 'tooltip-hide)
+          (ignore-errors (tooltip-hide))
+        (when (fboundp 'x-hide-tip)
+          (ignore-errors (x-hide-tip)))))))
+
+(defun egfx--tooltip-suppress-hook (_event)
+  "Prevent delayed Emacs tooltips from popping up over native `egfx' surfaces."
+  (when (and egfx--surfaces (egfx--pointer-over-surface-or-outside-p))
+    (egfx--dismiss-emacs-tooltip t)
+    t))
+
 (defun egfx--poll-all-events ()
   "Drain queued native events across all live surfaces."
+  (when (and (fboundp 'egfx--native-consume-tooltip-dismiss)
+             (egfx--native-consume-tooltip-dismiss))
+    (egfx--dismiss-emacs-tooltip))
   (if (not (egfx--any-interactive-surface-p))
       (egfx--input-update-timer)
     (dolist (s (copy-sequence egfx--surfaces))
@@ -181,7 +301,13 @@ KEY-SYM is a canonical key symbol such as `a', `\\1', `minus', `up', or
                    (cb (egfx-surface-on-event s)))
               (dolist (raw raw-events)
                 (when (egfx-surface-live-p s)
-                  (let ((ev (egfx--normalize-event raw)))
+                  (let* ((ev (egfx--normalize-event raw))
+                         (etype (plist-get ev :type)))
+                    (when (and (memq etype '(pointer-move pointer-down wheel focus-in))
+                               (or (not (eq etype 'pointer-move))
+                                   (bound-and-true-p tooltip-help-message)
+                                   (bound-and-true-p tooltip-timeout-id)))
+                      (egfx--dismiss-emacs-tooltip t))
                     (when (functionp cb)
                       (condition-case err
                           (funcall cb s ev)
@@ -231,15 +357,18 @@ KEY-SYM is a canonical key symbol such as `a', `\\1', `minus', `up', or
 (defun egfx--input-update-timer ()
   "Ensure the optimal event delivery channel (OS pipe or fallback timer) is active."
   (if (egfx--any-interactive-surface-p)
-      (if (egfx--ensure-event-pipe)
-          (when egfx--event-timer
-            (cancel-timer egfx--event-timer)
-            (setq egfx--event-timer nil))
-        (unless egfx--event-timer
-          (setq egfx--event-timer
-                (run-at-time egfx--event-poll-interval
-                             (max 0.008 egfx--event-poll-interval)
-                             #'egfx--poll-all-events))))
+      (progn
+        (add-hook 'tooltip-functions #'egfx--tooltip-suppress-hook -90)
+        (if (egfx--ensure-event-pipe)
+            (when egfx--event-timer
+              (cancel-timer egfx--event-timer)
+              (setq egfx--event-timer nil))
+          (unless egfx--event-timer
+            (setq egfx--event-timer
+                  (run-at-time egfx--event-poll-interval
+                               (max 0.008 egfx--event-poll-interval)
+                               #'egfx--poll-all-events)))))
+    (remove-hook 'tooltip-functions #'egfx--tooltip-suppress-hook)
     (egfx--stop-event-pipe)
     (when egfx--event-timer
       (cancel-timer egfx--event-timer)

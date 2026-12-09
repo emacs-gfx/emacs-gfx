@@ -353,10 +353,21 @@ Optional PAD-PX adds trailing right-edge padding in pixels on GUI frames."
 ;; Theme-Derived `#rrggbb' Chrome Palette & Stable Tab Ordering
 ;; ---------------------------------------------------------------------------
 
+(defun egfx-browser--parse-rgb (color)
+  "Parse COLOR (`#rrggbb' hex or named color) into `(R G B)' floats in 0.0..1.0.
+Parses 6-digit hex literals directly so daemon/TTY/batch frames never quantize
+24-bit colors through an 8-color ANSI terminal palette."
+  (when (stringp color)
+    (if (string-match "\\`#\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\'" color)
+        (list (/ (string-to-number (match-string 1 color) 16) 255.0)
+              (/ (string-to-number (match-string 2 color) 16) 255.0)
+              (/ (string-to-number (match-string 3 color) 16) 255.0))
+      (color-name-to-rgb color))))
+
 (defun egfx-browser--color-blend (c1 c2 alpha)
   "Blend color C1 toward C2 by ALPHA (0.0 = C1, 1.0 = C2)."
-  (let ((rgb1 (and (stringp c1) (color-name-to-rgb c1)))
-        (rgb2 (and (stringp c2) (color-name-to-rgb c2))))
+  (let ((rgb1 (egfx-browser--parse-rgb c1))
+        (rgb2 (egfx-browser--parse-rgb c2)))
     (if (and rgb1 rgb2)
         (apply #'color-rgb-to-hex
                (append (cl-mapcar (lambda (a b) (+ (* (- 1.0 alpha) a) (* alpha b)))
@@ -366,14 +377,14 @@ Optional PAD-PX adds trailing right-edge padding in pixels on GUI frames."
 
 (defun egfx-browser--color-hex (color fallback)
   "Convert COLOR (name or hex) into a standard `#rrggbb' hex string or FALLBACK."
-  (let ((rgb (and (stringp color) (color-name-to-rgb color))))
+  (let ((rgb (egfx-browser--parse-rgb color)))
     (if rgb
         (apply #'color-rgb-to-hex (append rgb (list 2)))
       fallback)))
 
 (defun egfx-browser--color-luminance (color)
   "Return perceptual luminance (0.0..1.0) of COLOR, or nil if invalid."
-  (let ((rgb (and (stringp color) (color-name-to-rgb color))))
+  (let ((rgb (egfx-browser--parse-rgb color)))
     (when rgb
       (+ (* 0.299 (nth 0 rgb))
          (* 0.587 (nth 1 rgb))
@@ -454,6 +465,7 @@ render with crisp contrast across all themes."
                            :strip-bg "#202124"
                            :toolbar-bg "#202124"
                            :pill-bg "#35363a"
+                           :pill-hover "#484a4f"
                            :hover-bg "#3c4043"
                            :tab-hover "#2d2f33"
                            :fg "#f1f3f4"
@@ -469,6 +481,7 @@ render with crisp contrast across all themes."
                          :strip-bg "#dee3ec"
                          :toolbar-bg "#dee3ec"
                          :pill-bg "#ffffff"
+                         :pill-hover "#e8eef7"
                          :hover-bg "#cfd6e2"
                          :tab-hover "#d3dae6"
                          :fg "#1f1f1f"
@@ -502,6 +515,9 @@ render with crisp contrast across all themes."
                       (pill-bg    (if dark-p
                                       (egfx-browser--color-blend bg fg 0.20)
                                     (egfx-browser--color-blend bg "#ffffff" 0.98)))
+                      (pill-hover (if dark-p
+                                      (egfx-browser--color-blend pill-bg fg 0.18)
+                                    (egfx-browser--color-blend pill-bg toolbar-bg 0.55)))
                       (hover-bg   (if dark-p
                                       (egfx-browser--color-blend toolbar-bg fg 0.14)
                                     (egfx-browser--color-blend toolbar-bg "#000000" 0.09)))
@@ -515,6 +531,7 @@ render with crisp contrast across all themes."
                        :strip-bg strip-bg
                        :toolbar-bg toolbar-bg
                        :pill-bg pill-bg
+                       :pill-hover pill-hover
                        :hover-bg hover-bg
                        :tab-hover tab-hover
                        :fg fg
@@ -528,6 +545,46 @@ render with crisp contrast across all themes."
                        :priv priv)))))
         (setq egfx-browser--chrome-palette-cache (cons key pal))
         pal))))
+
+(defun egfx-browser--contrast-fg (bg-hex)
+  "Return legible foreground (`#ffffff' or `#111827') over filled pill BG-HEX."
+  (let ((lum (egfx-browser--color-luminance bg-hex)))
+    (if (and lum (>= lum 0.56)) "#111827" "#ffffff")))
+
+(defun egfx-browser--button-pill-colors (pal kind)
+  "Return `(:bg BG :fg FG :hover-bg HBG :hover-fg HFG)' for KIND button in PAL.
+KIND is `primary' (accent action pill) or `secondary' (neutral action pill)
+rendered over `:toolbar-bg'.  Guarantees a distinct hover highlight shift
+without underlining, including on high-luminance pastel accents."
+  (let* ((bg (or (plist-get pal :toolbar-bg) "#202124"))
+         (fg (or (plist-get pal :fg) "#f1f3f4"))
+         (fgm (or (plist-get pal :fg-muted) fg))
+         (dark-p (if (plist-member pal :dark)
+                     (plist-get pal :dark)
+                   (< (or (egfx-browser--color-luminance bg) 0.2) 0.5))))
+    (pcase kind
+      ('primary
+       (let* ((acc (or (plist-get pal :accent) (if dark-p "#60a5fa" "#2563eb")))
+              (acc-lum (or (egfx-browser--color-luminance acc) 0.45))
+              ;; Pastel accents with luminance > 0.80 (e.g. `#fff59d') have
+              ;; almost no headroom toward `#ffffff'; tone resting fill gently
+              ;; toward card surface so hovering lifts brightly with full glow.
+              (rest-bg (if (and dark-p (> acc-lum 0.80))
+                           (egfx-browser--color-blend acc bg 0.18)
+                         acc))
+              (hov-bg  (egfx-browser--color-blend
+                        acc "#ffffff" (if dark-p 0.26 0.22))))
+         (list :bg rest-bg
+               :fg (egfx-browser--contrast-fg rest-bg)
+               :hover-bg hov-bg
+               :hover-fg (egfx-browser--contrast-fg hov-bg))))
+      (_
+       (let* ((rest-bg (egfx-browser--color-blend bg fg (if dark-p 0.13 0.08)))
+              (hov-bg  (egfx-browser--color-blend bg fg (if dark-p 0.26 0.18))))
+         (list :bg rest-bg
+               :fg fgm
+               :hover-bg hov-bg
+               :hover-fg fg))))))
 
 (defun egfx-browser--apply-chrome-faces (&optional buffer)
   "Apply theme-derived single-row `header-line' face remapping to BUFFER."

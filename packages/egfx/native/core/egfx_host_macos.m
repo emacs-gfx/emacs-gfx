@@ -291,7 +291,21 @@ static Class s_egfx_emacs_view_cls = Nil;
 static void (*s_egfx_orig_app_send_event)(id, SEL, NSEvent *) = NULL;
 static void (*s_egfx_super_app_send_event)(id, SEL, NSEvent *) = NULL;
 static void (*s_egfx_orig_view_mouse_moved)(id, SEL, NSEvent *) = NULL;
+static void (*s_egfx_orig_view_mouse_exited)(id, SEL, NSEvent *) = NULL;
 static void (*s_egfx_orig_view_add_cursor_rect)(id, SEL, NSRect, NSCursor *) = NULL;
+static BOOL s_egfx_pointer_over_clip = NO;
+
+static NSView *
+egfx_macos_find_emacs_view (NSWindow *win)
+{
+	if (!win || !win.contentView || !s_egfx_emacs_view_cls)
+		return nil;
+	for (NSView *sv in win.contentView.subviews) {
+		if ([sv isKindOfClass:s_egfx_emacs_view_cls])
+			return sv;
+	}
+	return nil;
+}
 
 static BOOL
 egfx_macos_clip_is_active_overlay (EgfxClipView *clip)
@@ -364,15 +378,58 @@ egfx_macos_subtract_rect (NSRect *rects, int count, int cap, NSRect cut)
 static void
 egfx_emacs_app_send_event (id self, SEL _cmd, NSEvent *ev)
 {
-	if (ev && ev.type == NSEventTypeMouseMoved && s_egfx_super_app_send_event) {
+	if (ev) {
+		NSEventType et = ev.type;
+		BOOL is_ptr = (et == NSEventTypeMouseMoved
+		               || et == NSEventTypeLeftMouseDown
+		               || et == NSEventTypeRightMouseDown
+		               || et == NSEventTypeOtherMouseDown
+		               || et == NSEventTypeScrollWheel);
 		NSWindow *win = ev.window;
-		if (win && (!s_egfx_emacs_win_cls || ![win isKindOfClass:s_egfx_emacs_win_cls])) {
+		if (is_ptr && win) {
+			if (s_egfx_emacs_win_cls && [win isKindOfClass:s_egfx_emacs_win_cls]) {
+				NSView *eview = egfx_macos_find_emacs_view(win);
+				BOOL over_clip = eview
+					&& egfx_macos_point_over_active_clip(eview, ev.locationInWindow);
+				if (over_clip) {
+					if (!s_egfx_pointer_over_clip) {
+						s_egfx_pointer_over_clip = YES;
+						/* Clear any lingering header-line/mode-line mouse-face
+						   on EmacsView without altering NSCursor, and wake Elisp
+						   to cancel any active or delayed Emacs tooltip. */
+						if (s_egfx_orig_view_mouse_exited)
+							s_egfx_orig_view_mouse_exited(
+								eview, @selector(mouseExited:), ev);
+						egfx_request_tooltip_dismiss();
+					} else if (et != NSEventTypeMouseMoved) {
+						egfx_request_tooltip_dismiss();
+					}
+				} else {
+					s_egfx_pointer_over_clip = NO;
+				}
+			} else {
+				if (!s_egfx_pointer_over_clip || et != NSEventTypeMouseMoved) {
+					s_egfx_pointer_over_clip = YES;
+					egfx_request_tooltip_dismiss();
+				}
+			}
+		}
+		if (et == NSEventTypeMouseMoved && s_egfx_super_app_send_event
+		    && win && (!s_egfx_emacs_win_cls || ![win isKindOfClass:s_egfx_emacs_win_cls])) {
 			s_egfx_super_app_send_event(self, _cmd, ev);
 			return;
 		}
 	}
 	if (s_egfx_orig_app_send_event)
 		s_egfx_orig_app_send_event(self, _cmd, ev);
+}
+
+static void
+egfx_emacs_view_mouse_exited (id self, SEL _cmd, NSEvent *ev)
+{
+	if (s_egfx_orig_view_mouse_exited)
+		s_egfx_orig_view_mouse_exited(self, _cmd, ev);
+	egfx_request_tooltip_dismiss();
 }
 
 static void
@@ -482,6 +539,15 @@ egfx_macos_install_emacs_hooks (void)
 			if (m_mm && m_mm != m_sup_mm) {
 				s_egfx_orig_view_mouse_moved = (void (*)(id, SEL, NSEvent *))
 					method_setImplementation(m_mm, (IMP) egfx_emacs_view_mouse_moved);
+			}
+
+			Method m_me = class_getInstanceMethod(
+				s_egfx_emacs_view_cls, @selector(mouseExited:));
+			Method m_sup_me = class_getInstanceMethod(
+				class_getSuperclass(s_egfx_emacs_view_cls), @selector(mouseExited:));
+			if (m_me && m_me != m_sup_me) {
+				s_egfx_orig_view_mouse_exited = (void (*)(id, SEL, NSEvent *))
+					method_setImplementation(m_me, (IMP) egfx_emacs_view_mouse_exited);
 			}
 
 			Method m_cr = class_getInstanceMethod(

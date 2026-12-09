@@ -20,11 +20,42 @@
 (require 'egfx)
 
 (declare-function egfx-browser--chrome-palette "egfx-browser-tabs" ())
+(declare-function egfx-browser--color-blend "egfx-browser-tabs" (c1 c2 alpha))
 (declare-function egfx-browser--color-luminance "egfx-browser-tabs" (color))
+(declare-function egfx-browser--button-pill-colors "egfx-browser-tabs" (pal kind))
 (declare-function egfx-browser--target-browser-window "egfx-browser-tabs" ())
 (declare-function egfx-browser--align-right-buffer-spec "egfx-browser-tabs" (right-str &optional pad-px))
 (declare-function egfx-browser--popover-live-p "egfx-browser-hub" ())
 (declare-function egfx-browser--popover-close "egfx-browser-hub" ())
+
+(defvar tooltip-help-message)
+(defvar tooltip-timeout-id)
+(defvar egfx-browser--tooltip-cleanup-timer nil
+  "Short post-event timer draining any queued `HELP_EVENT' after popup close.")
+
+(defun egfx-browser--popup-dismiss-tooltip (&optional post-tick)
+  "Cancel any active or pending Emacs tooltip cleanly.
+When POST-TICK is non-nil, also schedule a 20 ms follow-up pass so any C
+`HELP_EVENT' queued in `kbd_buffer' just before hiding a popup child frame
+cannot re-arm `tooltip-timeout-id' over the underlying WebView."
+  (setq tooltip-help-message nil)
+  (when (functionp show-help-function)
+    (ignore-errors (funcall show-help-function nil)))
+  (when (fboundp 'tooltip-cancel-delayed-tip)
+    (ignore-errors (tooltip-cancel-delayed-tip)))
+  (when (display-graphic-p)
+    (if (fboundp 'tooltip-hide)
+        (ignore-errors (tooltip-hide))
+      (when (fboundp 'x-hide-tip)
+        (ignore-errors (x-hide-tip)))))
+  (when (and post-tick (not noninteractive))
+    (when (timerp egfx-browser--tooltip-cleanup-timer)
+      (cancel-timer egfx-browser--tooltip-cleanup-timer))
+    (setq egfx-browser--tooltip-cleanup-timer
+          (run-at-time 0.02 nil
+                       (lambda ()
+                         (setq egfx-browser--tooltip-cleanup-timer nil)
+                         (egfx-browser--popup-dismiss-tooltip nil))))))
 
 (defcustom egfx-browser-panel-style 'popup
   "Presentation style for browser Hub and inspector panels.
@@ -276,6 +307,7 @@ FORCE is non-nil."
 Reusing a hidden child frame instead of calling `delete-frame' avoids the
 macOS NS `EmacsWindow dealloc' CoreAnimation crash during `C-g' unwinds and
 makes subsequent opens instantaneous."
+  (egfx-browser--popup-dismiss-tooltip t)
   (let ((parent (and (framep frame) (frame-live-p frame) (frame-parent frame))))
     (when (and (framep frame) (frame-live-p frame) (frame-visible-p frame))
       (ignore-errors (make-frame-invisible frame t)))
@@ -339,7 +371,7 @@ makes subsequent opens instantaneous."
           (acc (or (face-foreground 'link nil t) "#60a5fa"))
           (err (or (face-foreground 'error nil t) "#f87171"))
           (warn (or (face-foreground 'warning nil t) "#fbbf24")))
-      (list :toolbar-bg bg :pill-bg bg :hover-bg bg :tab-hover bg
+      (list :toolbar-bg bg :pill-bg bg :pill-hover bg :hover-bg bg :tab-hover bg
             :fg fg :fg-muted fg :fg-dim fgd :accent acc
             :sep fgd :err err :warn warn))))
 
@@ -670,6 +702,7 @@ is a zero-arg function opening the full Emacs buffer when pressing `E'."
 
 (defun egfx-browser--session-toast-close ()
   "Hide the top-right session restore popup cleanly without stealing focus."
+  (egfx-browser--popup-dismiss-tooltip t)
   (when (timerp egfx-browser--session-toast-timer)
     (cancel-timer egfx-browser--session-toast-timer)
     (setq egfx-browser--session-toast-timer nil))
@@ -693,14 +726,30 @@ Clicking Restore invokes RESTORE-FN after hiding the popup.
 Return `(BUFFER . PALETTE)'."
   (let* ((pal (egfx-browser--info-card-palette))
          (bg (plist-get pal :toolbar-bg))
-         (pill-bg (or (plist-get pal :pill-bg) (plist-get pal :hover-bg) bg))
          (hov-bg (or (plist-get pal :hover-bg) bg))
          (fg (plist-get pal :fg))
          (fgm (or (plist-get pal :fg-muted) fg))
          (fgd (plist-get pal :fg-dim))
          (acc (or (plist-get pal :accent) "#2563eb"))
          (err (or (plist-get pal :err) "#dc2626"))
-         (acc-fg (egfx-browser--session-toast-contrast-fg acc))
+         (pri (if (fboundp 'egfx-browser--button-pill-colors)
+                  (egfx-browser--button-pill-colors pal 'primary)
+                (let ((afg (egfx-browser--session-toast-contrast-fg acc)))
+                  (list :bg acc :fg afg :hover-bg acc :hover-fg afg))))
+         (sec (if (fboundp 'egfx-browser--button-pill-colors)
+                  (egfx-browser--button-pill-colors pal 'secondary)
+                (list :bg (or (plist-get pal :pill-bg) hov-bg)
+                      :fg fgm
+                      :hover-bg (or (plist-get pal :pill-hover) hov-bg)
+                      :hover-fg fg)))
+         (pri-bg (plist-get pri :bg))
+         (pri-fg (plist-get pri :fg))
+         (pri-hbg (plist-get pri :hover-bg))
+         (pri-hfg (plist-get pri :hover-fg))
+         (sec-bg (plist-get sec :bg))
+         (sec-fg (plist-get sec :fg))
+         (sec-hbg (plist-get sec :hover-bg))
+         (sec-hfg (plist-get sec :hover-fg))
          (buf (get-buffer-create egfx-browser--session-toast-buffer-name)))
     (with-current-buffer buf
       (let ((inhibit-read-only t)
@@ -737,8 +786,10 @@ Return `(BUFFER . PALETTE)'."
         ;; Row 1: Title + right-aligned close `×'
         (let ((xbtn (propertize " × "
                                 'face `(:background ,bg :foreground ,fgd :weight bold
+                                                    :underline nil
                                                     :box (:line-width (0 . 4) :color ,bg))
                                 'mouse-face `(:background ,hov-bg :foreground ,err :weight bold
+                                                          :underline nil
                                                           :box (:line-width (0 . 4) :color ,hov-bg))
                                 'help-echo "Dismiss"
                                 'keymap close-map)))
@@ -762,22 +813,27 @@ Return `(BUFFER . PALETTE)'."
                      'face `(:background ,bg :foreground ,fgd
                                          :box (:line-width (0 . 2) :color ,bg)))
          (propertize "\n" 'face `(:background ,bg :extend t)))
-        ;; Row 3: Primary Restore + Dismiss pill buttons
+        ;; Row 3: Primary Restore + Dismiss pill buttons (both use background
+        ;; highlight lift on hover with zero underline and zero layout shift).
         (insert
          (propertize " " 'face `(:background ,bg :box (:line-width (0 . 6) :color ,bg)))
          (propertize " Restore "
-                     'face `(:background ,acc :foreground ,acc-fg :weight bold
-                                         :box (:line-width (4 . 3) :color ,acc))
-                     'mouse-face `(:background ,acc :foreground ,acc-fg :weight bold :underline t
-                                               :box (:line-width (4 . 3) :color ,acc))
+                     'face `(:background ,pri-bg :foreground ,pri-fg :weight bold
+                                         :underline nil
+                                         :box (:line-width (4 . 3) :color ,pri-bg))
+                     'mouse-face `(:background ,pri-hbg :foreground ,pri-hfg :weight bold
+                                               :underline nil
+                                               :box (:line-width (4 . 3) :color ,pri-hbg))
                      'help-echo "Restore saved browser tabs lazily in the background"
                      'keymap restore-map)
          (propertize "  " 'face `(:background ,bg :box (:line-width (0 . 6) :color ,bg)))
          (propertize " Dismiss "
-                     'face `(:background ,pill-bg :foreground ,fgm
-                                         :box (:line-width (4 . 3) :color ,pill-bg))
-                     'mouse-face `(:background ,hov-bg :foreground ,fg
-                                               :box (:line-width (4 . 3) :color ,hov-bg))
+                     'face `(:background ,sec-bg :foreground ,sec-fg :weight semibold
+                                         :underline nil
+                                         :box (:line-width (4 . 3) :color ,sec-bg))
+                     'mouse-face `(:background ,sec-hbg :foreground ,sec-hfg :weight semibold
+                                               :underline nil
+                                               :box (:line-width (4 . 3) :color ,sec-hbg))
                      'help-echo "Keep browsing without restoring previous session"
                      'keymap close-map)
          (propertize "\n" 'face `(:background ,bg :extend t)))

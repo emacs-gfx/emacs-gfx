@@ -126,6 +126,7 @@ int plugin_is_GPL_compatible;
 
 static atomic_int g_event_fd = -1;
 static atomic_int g_event_notified = 0;
+static atomic_int g_tooltip_dismiss_pending = 0;
 static egfx_mutex_t g_event_mu;
 static egfx_mutex_t g_prov_mu;
 static bool g_locks_ready = false;
@@ -159,6 +160,13 @@ egfx_notify_event_channel (void)
 		if (r <= 0)
 			atomic_store_explicit(&g_event_notified, 0, memory_order_release);
 	}
+}
+
+void
+egfx_request_tooltip_dismiss (void)
+{
+	if (atomic_exchange_explicit(&g_tooltip_dismiss_pending, 1, memory_order_acq_rel) == 0)
+		egfx_notify_event_channel();
 }
 
 double
@@ -1579,6 +1587,17 @@ f_surface_call (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 }
 
 static emacs_value
+f_consume_tooltip_dismiss (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) env; (void) nargs; (void) args; (void) data;
+	if (atomic_exchange_explicit(&g_tooltip_dismiss_pending, 0, memory_order_acq_rel) != 0) {
+		atomic_store_explicit(&g_event_notified, 0, memory_order_release);
+		return g_syms.Qt;
+	}
+	return g_syms.Qnil;
+}
+
+static emacs_value
 f_surface_poll_events (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 {
 	(void) nargs; (void) data;
@@ -1914,8 +1933,9 @@ emacs_module_init (struct emacs_runtime *runtime)
 		{ "egfx--native-gamepads",              0, 0,  f_gamepads },
 		{ "egfx--native-abi-handle",            0, 0,  f_abi_handle },
 		{ "egfx--native-providers",             0, 0,  f_providers },
-		{ "egfx--native-set-event-channel",     1, 1,  f_set_event_channel },
-		{ "egfx--native-surface-create",        1, 16, f_surface_create },
+		{ "egfx--native-set-event-channel",       1, 1,  f_set_event_channel },
+		{ "egfx--native-consume-tooltip-dismiss", 0, 0,  f_consume_tooltip_dismiss },
+		{ "egfx--native-surface-create",          1, 16, f_surface_create },
 		{ "egfx--native-surface-configure",     17, 32, f_surface_configure },
 		{ "egfx--native-surface-set-provider",  2, 3,  f_surface_set_provider },
 		{ "egfx--native-surface-call",          2, 18, f_surface_call },

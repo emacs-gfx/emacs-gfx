@@ -1050,5 +1050,60 @@
       (let ((res (egfx--detect-child-frame-occlusion nil parent)))
         (should (equal res '(:holes ((1822.0 58.0 726.0 152.0)))))))))
 
+(ert-deftest egfx-test-tooltip-suppression-over-native-surface-and-holes ()
+  ;; Emacs tooltips must work on header-line chrome and visible child-frame
+  ;; overlays (occlusion holes), but cancel immediately over active native
+  ;; surfaces or when the pointer leaves visible Emacs frames.
+  (let* ((parent 'fake-parent-frame)
+         (child 'fake-toast-frame)
+         (child-vis t)
+         (surf (egfx--surface-make
+                :id 9999
+                :live-p t
+                :visible t
+                :backend 'native-container
+                :pointer-mode 'pass-through
+                :last-geometry (list :frame parent :visible t
+                                     :x 2.0 :y 48.0 :w 1436.0 :h 765.0
+                                     :clip '(2.0 48.0 1436.0 765.0))
+                :occlusion-holes '((1058.0 10.0 360.0 110.0))))
+         (egfx--surfaces (list surf)))
+    (cl-letf (((symbol-function 'framep) (lambda (f) (memq f (list parent child))))
+              ((symbol-function 'frame-live-p) (lambda (f) (memq f (list parent child))))
+              ((symbol-function 'frame-list) (lambda () (list parent child)))
+              ((symbol-function 'frame-parent) (lambda (f) (when (eq f child) parent)))
+              ((symbol-function 'frame-visible-p)
+               (lambda (f) (if (eq f child) child-vis (eq f parent))))
+              ((symbol-function 'frame-position)
+               (lambda (f) (if (eq f child) '(1060 . 58) '(0 . 0))))
+              ((symbol-function 'frame-pixel-width)
+               (lambda (f) (if (eq f child) 360 1440)))
+              ((symbol-function 'frame-pixel-height)
+               (lambda (f) (if (eq f child) 110 847))))
+      ;; Header-line chrome: allowed
+      (should-not (egfx--pointer-over-surface-or-outside-p (cons parent '(200 . 24))))
+      ;; Visible child-frame overlay (via child coords or parent hole coords): allowed
+      (should-not (egfx--pointer-over-surface-or-outside-p (cons child '(80 . 40))))
+      (should-not (egfx--pointer-over-surface-or-outside-p (cons parent '(1140 . 98))))
+      ;; Native surface body outside hole: suppressed
+      (should (egfx--pointer-over-surface-or-outside-p (cons parent '(600 . 300))))
+      ;; Child-frame relative coords falling outside child onto WebView body: suppressed
+      (should (egfx--pointer-over-surface-or-outside-p (cons child '(-200 . 200))))
+      ;; Child-frame relative coords falling outside child onto parent header-line: allowed
+      (should-not (egfx--pointer-over-surface-or-outside-p (cons child '(-100 . -34))))
+      ;; Outside parent frame or hidden child frame: suppressed
+      (should (egfx--pointer-over-surface-or-outside-p (cons parent '(1500 . 300))))
+      (setq child-vis nil)
+      (should (egfx--pointer-over-surface-or-outside-p (cons child '(80 . 40))))
+      ;; `tooltip-functions' guard cancels pending message over native surface
+      (let ((tooltip-help-message "Keep browsing without restoring previous session")
+            (cleared nil))
+        (let ((show-help-function (lambda (msg) (when (null msg) (setq cleared t)))))
+          (cl-letf (((symbol-function 'egfx--pointer-over-surface-or-outside-p)
+                     (lambda (&optional _) t)))
+            (should (eq (egfx--tooltip-suppress-hook nil) t))
+            (should (null tooltip-help-message))
+            (should cleared)))))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

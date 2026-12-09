@@ -646,6 +646,7 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
            (csz (plist-get hm :close-sz))
            (tbg  (plist-get pal :toolbar-bg))
            (pbg  (plist-get pal :pill-bg))
+           (phbg (or (plist-get pal :pill-hover) (plist-get pal :hover-bg)))
            (hbg  (plist-get pal :hover-bg))
            (fg   (plist-get pal :fg))
            (fgm  (plist-get pal :fg-muted))
@@ -665,6 +666,7 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
            (pl-pad (egfx-browser--px-space 6 pbg bv))
            (nav-face `(:background ,tbg :foreground ,fg :box (:line-width (0 . ,bv) :color ,tbg)))
            (nav-hover `(:background ,hbg :foreground ,fg :box (:line-width (0 . ,bv) :color ,hbg)))
+           (pill-hover `(:background ,phbg :foreground ,fg :box (:line-width (0 . ,bv) :color ,phbg)))
            (nav-dim `(:background ,tbg :foreground ,fgd :box (:line-width (0 . ,bv) :color ,tbg)))
          ;; Optional far-left sidebar toggle button (`sidebar' style)
          (sb-open (and (eq style 'sidebar) (egfx-browser--sidebar-open-p)))
@@ -785,29 +787,29 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                      (egfx-browser--hl-button
                       "!TLS" `(:background ,pbg :foreground ,err :weight bold
                                            :box (:line-width (0 . ,bv) :color ,pbg))
-                      "TLS error — click for page info (I)" #'egfx-browser-page-info nav-hover))
+                      "TLS error — click for page info (I)" #'egfx-browser-page-info pill-hover))
                     ((and egfx-browser--last-error (plist-get egfx-browser--last-error :crash))
                      (egfx-browser--hl-button
                       "!CRASH" `(:background ,pbg :foreground ,err :weight bold
                                              :box (:line-width (0 . ,bv) :color ,pbg))
-                      "Renderer terminated — click for page info (I)" #'egfx-browser-page-info nav-hover))
+                      "Renderer terminated — click for page info (I)" #'egfx-browser-page-info pill-hover))
                     ((eq sec-state 'error)
                      (egfx-browser--hl-button
                       "!ERR" `(:background ,pbg :foreground ,err :weight bold
                                            :box (:line-width (0 . ,bv) :color ,pbg))
-                      "Load error — click for page info (I)" #'egfx-browser-page-info nav-hover))
+                      "Load error — click for page info (I)" #'egfx-browser-page-info pill-hover))
                     ((eq sec-state 'insecure)
                      (egfx-browser--hl-button
                       "!HTTP" `(:background ,pbg :foreground ,warn :weight bold
                                             :box (:line-width (0 . ,bv) :color ,pbg))
-                      "Unencrypted HTTP — click for page info (I)" #'egfx-browser-page-info nav-hover))
+                      "Unencrypted HTTP — click for page info (I)" #'egfx-browser-page-info pill-hover))
                     ((eq sec-state 'secure)
                      (when (egfx-browser--svg-available-p)
                        (egfx-browser--hl-button
                         " " `(:background ,pbg :foreground ,fgm
                                           :box (:line-width (0 . ,bv) :color ,pbg))
                         "HTTPS connection — click for page info (I)"
-                        #'egfx-browser-page-info nav-hover nil nil
+                        #'egfx-browser-page-info pill-hover nil nil
                         (list 'lock fgm 18 18))))
                     (t nil)))
          (active-fav
@@ -841,7 +843,7 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                         (egfx-browser--hl-button
                          "PIN" `(:background ,pbg :foreground ,warn :weight bold
                                              :box (:line-width (0 . ,bv) :color ,pbg))
-                         "Pinned tab — click or press x to unpin" #'egfx-browser-toggle-pin nav-hover))
+                         "Pinned tab — click or press x to unpin" #'egfx-browser-toggle-pin pill-hover))
                       (when (and egfx-browser-adblock-enabled
                                  (egfx-browser--adblock-site-allowed-p
                                   egfx-browser--url egfx-browser--profile-dir))
@@ -849,13 +851,13 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                          "AD-OFF" `(:background ,pbg :foreground ,warn :weight bold
                                                 :box (:line-width (0 . ,bv) :color ,pbg))
                          "Content blocker paused on this site — click or press A a to resume"
-                         #'egfx-browser-adblock-toggle-site nav-hover))
+                         #'egfx-browser-adblock-toggle-site pill-hover))
                       (when egfx-browser--reader-active
                         (egfx-browser--hl-button
                          "READ" `(:background ,pbg :foreground ,acc :weight bold
                                               :box (:line-width (0 . ,bv) :color ,pbg))
                          "Reader Mode active — click or press R to exit"
-                         #'egfx-browser-reader-mode nav-hover))
+                         #'egfx-browser-reader-mode pill-hover))
                       (when (egfx-browser--font-override-effective (current-buffer))
                         (let ((fsrc (egfx-browser--font-override-source (current-buffer))))
                           (egfx-browser--hl-button
@@ -865,7 +867,7 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                                    (pcase fsrc ('site "site") ('tab "tab") (_ "global"))
                                    (or egfx-browser-font-latin "default")
                                    (or egfx-browser-font-cjk "default"))
-                           #'egfx-browser-font-toggle nav-hover)))
+                           #'egfx-browser-font-toggle pill-hover)))
                       sec-pill)))
          (tags-str (if tag-parts
                        (concat (mapconcat #'identity tag-parts pl-sp) pl-sp)
@@ -1541,6 +1543,7 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
            (sel (and (>= (length bits) 2) (eq (aref bits 1) ?1)))
            (user-act (and (>= (length bits) 3) (eq (aref bits 2) ?1))))
       (when is-click
+        (egfx-browser--popup-dismiss-tooltip)
         (egfx-browser--clear-echo))
       (setq egfx-browser--selection-active sel
             egfx-browser--input-active
@@ -1561,6 +1564,7 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
    ((string= msg "egfx:hints:cancel")
     (egfx-browser--hints-cancel-local (current-buffer)))
    ((string-prefix-p "egfx:hover:" msg)
+    (egfx-browser--popup-dismiss-tooltip)
     (let ((prev egfx-browser--hover-url)
           (u (substring msg 11)))
       (setq egfx-browser--hover-url (unless (string-empty-p u) u))
@@ -1731,6 +1735,8 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
                (had-badge (or egfx-browser--input-active
                               egfx-browser--passthrough
                               (not egfx-browser-auto-focus))))
+           (when focused
+             (egfx-browser--popup-dismiss-tooltip))
            (setq egfx-browser--web-focused focused)
            (unless focused
              (setq egfx-browser--input-active nil

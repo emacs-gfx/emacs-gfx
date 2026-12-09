@@ -176,6 +176,7 @@ void egfx_surface_release (egfx_surface_t *s);
 void egfx_surface_push_event (egfx_surface_t *s, const egfx_input_event_t *ev);
 void egfx_surface_emit_custom (egfx_surface_t *s, const char *event_type,
                                const egfx_kv_t *fields, size_t nfields);
+void egfx_request_tooltip_dismiss (void);
 int egfx_surface_pop_events_ex (egfx_surface_t *s, egfx_queued_event_t *out,
                                 int max_n, bool *out_more);
 void egfx_queued_event_free (egfx_queued_event_t *ev);

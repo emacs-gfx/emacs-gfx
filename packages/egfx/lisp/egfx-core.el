@@ -21,6 +21,7 @@
 (declare-function egfx--native-abi-handle "egfx-core" ())
 (declare-function egfx--native-providers "egfx-core" ())
 (declare-function egfx--native-set-event-channel "egfx-core" (pipe-process))
+(declare-function egfx--native-consume-tooltip-dismiss "egfx-core" ())
 (declare-function egfx--native-surface-create "egfx-core"
                   (provider &optional transparent opacity corner z-index
                             pointer-mode keyboard-mode pacing fps
