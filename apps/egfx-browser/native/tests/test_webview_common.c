@@ -215,6 +215,11 @@ test_bootstrap_js (void)
 	CHECK(strstr(js, "function isDrAdoptedSheet(") != NULL);
 	CHECK(strstr(js, "egfx:need-darkreader") != NULL);
 	CHECK(strstr(js, "darkReaderSuspended") != NULL);
+	/* Explicit selection cache control for programmatic clears (Issue #14) */
+	CHECK(strstr(js, "function clearSelection(") != NULL);
+	CHECK(strstr(js, "function syncSelection(") != NULL);
+	CHECK(strstr(js, "clearSelection:clearSelection") != NULL);
+	CHECK(strstr(js, "syncSelection:syncSelection") != NULL);
 	/* Lean state machine: no polling loops or CDN regex band-aids */
 	CHECK(strstr(js, "setInterval(") == NULL || strstr(js, "dkWaitPoll") == NULL);
 	CHECK(strstr(js, "dkCssPoll") == NULL);
