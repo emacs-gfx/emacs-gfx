@@ -148,9 +148,14 @@ typedef struct {
 	int surf_phys_h;
 	double surf_scale;
 
-	/* FPS tracking (worker thread only) */
+	/* FPS & periodic stats event tracking (worker thread only) */
 	double fps_win_sec;
 	int fps_frames;
+	double last_stats_emit;
+
+	/* Delayed key-up slot for synthetic menu-key / pulse-key (protected by ev_mu) */
+	SDL_Scancode pending_up_sc;
+	double pending_up_at;
 
 	/* SDL event ring queue (protected by ev_mu) */
 	SDL_Event evq[TYRIAN_EVQ_CAP];
@@ -313,6 +318,19 @@ egfx_tyrian_dequeue_event (SDL_Event *out_ev)
 {
 	if (!out_ev) return false;
 	tyr_mu_lock(&g_tyr.ev_mu);
+	if (g_tyr.pending_up_sc != SDL_SCANCODE_UNKNOWN
+	    && egfx_tyrian_now_sec() >= g_tyr.pending_up_at) {
+		SDL_Scancode sc = g_tyr.pending_up_sc;
+		g_tyr.pending_up_sc = SDL_SCANCODE_UNKNOWN;
+		g_tyr.pending_up_at = 0.0;
+		memset(out_ev, 0, sizeof *out_ev);
+		out_ev->type = SDL_KEYUP;
+		out_ev->key.state = SDL_RELEASED;
+		out_ev->key.keysym.scancode = sc;
+		out_ev->key.keysym.sym = egfx_tyrian_scancode_to_keycode(sc);
+		tyr_mu_unlock(&g_tyr.ev_mu);
+		return true;
+	}
 	if (g_tyr.evq_head == g_tyr.evq_tail) {
 		tyr_mu_unlock(&g_tyr.ev_mu);
 		return false;
@@ -381,11 +399,22 @@ egfx_tyrian_present_rgb0 (const uint32_t *rgb0_pixels, int width, int height)
 	/* Acquire inflight token without holding mutex across host->request_redraw! */
 	egfx_surface_t *surf = NULL;
 	const egfx_host_api_t *host = NULL;
+	bool emit_stats = false;
+	double stats_fps = 0.0;
+	bool stats_paused = false;
+	bool stats_muted = false;
 	tyr_mu_lock(&g_tyr.mu);
 	if (g_tyr.surf && g_tyr.host && !g_tyr.detaching) {
 		surf = g_tyr.surf;
 		host = g_tyr.host;
 		atomic_fetch_add_explicit(&g_tyr.host_inflight, 1, memory_order_acq_rel);
+		if (now - g_tyr.last_stats_emit >= 1.0) {
+			g_tyr.last_stats_emit = now;
+			emit_stats = true;
+			stats_fps = (double) atomic_load_explicit(&g_tyr.fps_milli, memory_order_relaxed) / 1000.0;
+			stats_paused = atomic_load_explicit(&g_tyr.paused, memory_order_relaxed) != 0;
+			stats_muted = g_tyr.muted_pref;
+		}
 	}
 	tyr_mu_unlock(&g_tyr.mu);
 
@@ -397,6 +426,14 @@ egfx_tyrian_present_rgb0 (const uint32_t *rgb0_pixels, int width, int height)
 		atomic_fetch_add_explicit(&g_tyr.frame_gen, 1u, memory_order_release);
 		if (host->request_redraw)
 			host->request_redraw(surf);
+		if (emit_stats && host->emit_event) {
+			egfx_kv_t kvs[3];
+			memset(kvs, 0, sizeof kvs);
+			kvs[0].key = "fps";    kvs[0].value.kind = EGFX_VAL_DOUBLE; kvs[0].value.as.d = stats_fps;
+			kvs[1].key = "paused"; kvs[1].value.kind = EGFX_VAL_BOOL;   kvs[1].value.as.b = stats_paused;
+			kvs[2].key = "muted";  kvs[2].value.kind = EGFX_VAL_BOOL;   kvs[2].value.as.b = stats_muted;
+			host->emit_event(surf, "stats", kvs, 3u);
+		}
 		atomic_fetch_sub_explicit(&g_tyr.host_inflight, 1, memory_order_acq_rel);
 	}
 }
@@ -570,7 +607,7 @@ tyr_ensure_portable_cfg (const char *save_dir)
 	/* Seed crisp native 320x200 VGA output so egfx GPU handles HiDPI scaling. */
 	f = fopen(cfg_path, "wb");
 	if (f) {
-		fputs("[video]\nfullscreen=-1\nscaler=None\nscaling_mode=Fit 8:5\n", f);
+		fputs("section 'video'\n\titem 'fullscreen' '-1'\n\titem 'scaler' 'None'\n\titem 'scaling_mode' 'Fit 8:5'\n\n", f);
 		fclose(f);
 	}
 }
@@ -610,7 +647,8 @@ tyrian_worker_fn (void *arg)
 
 		customDataDirPath = data_dir_copy;
 		char prog_name[] = "opentyrian";
-		char *argv[2] = { prog_name, NULL };
+		char flag_noxmas[] = "-x";
+		char *argv[3] = { prog_name, flag_noxmas, NULL };
 
 		/* Focus gained so OpenTyrian accepts keyboard + mouse immediately. */
 		SDL_Event fev;
@@ -622,7 +660,7 @@ tyrian_worker_fn (void *arg)
 		g_tyr.jmp_armed = true;
 		int j = setjmp(g_tyr.exit_jmp);
 		if (j == 0) {
-			int rc = opentyrian_main(1, argv);
+			int rc = opentyrian_main(2, argv);
 			g_tyr.jmp_armed = false;
 			if (rc != 0) {
 				tyr_mu_lock(&g_tyr.mu);
@@ -1030,8 +1068,18 @@ tyrian_call (void *user, const char *method,
 	}
 
 	if (strcmp(method, "menu-key") == 0) {
+		tyr_mu_lock(&g_tyr.ev_mu);
+		if (g_tyr.pending_up_sc != SDL_SCANCODE_UNKNOWN) {
+			SDL_Scancode prev = g_tyr.pending_up_sc;
+			g_tyr.pending_up_sc = SDL_SCANCODE_UNKNOWN;
+			tyr_mu_unlock(&g_tyr.ev_mu);
+			tyr_push_scancode(false, prev, KMOD_NONE, 0);
+			tyr_mu_lock(&g_tyr.ev_mu);
+		}
+		g_tyr.pending_up_sc = SDL_SCANCODE_ESCAPE;
+		g_tyr.pending_up_at = egfx_tyrian_now_sec() + 0.075;
+		tyr_mu_unlock(&g_tyr.ev_mu);
 		tyr_push_scancode(true, SDL_SCANCODE_ESCAPE, KMOD_NONE, 0);
-		tyr_push_scancode(false, SDL_SCANCODE_ESCAPE, KMOD_NONE, 0);
 		out->kind = EGFX_VAL_BOOL;
 		out->as.b = true;
 		return true;
@@ -1040,8 +1088,19 @@ tyrian_call (void *user, const char *method,
 	if (strcmp(method, "pulse-key") == 0) {
 		long hid = (long) tyr_arg_num(args, nargs, 0, 0.0);
 		if (hid > 0 && hid < 256) {
-			tyr_push_scancode(true, (SDL_Scancode) hid, KMOD_NONE, 0);
-			tyr_push_scancode(false, (SDL_Scancode) hid, KMOD_NONE, 0);
+			SDL_Scancode sc = (SDL_Scancode) hid;
+			tyr_mu_lock(&g_tyr.ev_mu);
+			if (g_tyr.pending_up_sc != SDL_SCANCODE_UNKNOWN) {
+				SDL_Scancode prev = g_tyr.pending_up_sc;
+				g_tyr.pending_up_sc = SDL_SCANCODE_UNKNOWN;
+				tyr_mu_unlock(&g_tyr.ev_mu);
+				tyr_push_scancode(false, prev, KMOD_NONE, 0);
+				tyr_mu_lock(&g_tyr.ev_mu);
+			}
+			g_tyr.pending_up_sc = sc;
+			g_tyr.pending_up_at = egfx_tyrian_now_sec() + 0.075;
+			tyr_mu_unlock(&g_tyr.ev_mu);
+			tyr_push_scancode(true, sc, KMOD_NONE, 0);
 		}
 		out->kind = EGFX_VAL_BOOL;
 		out->as.b = true;
