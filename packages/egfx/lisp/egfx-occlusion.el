@@ -123,13 +123,17 @@ Returns `(:holes ((X Y W H) ...))' in FRAME-relative logical pixels, or nil."
                    (frame-live-p cf)
                    (eq (frame-parent cf) frame)
                    (eq (frame-visible-p cf) t))
-          (let* ((edges (ignore-errors (frame-edges cf 'outer-edges)))
-                 (pos (and (not edges) (ignore-errors (frame-position cf))))
-                 (x (cond (edges (nth 0 edges))
-                          ((consp pos) (car pos))
+          (let* ((pos (ignore-errors (frame-position cf)))
+                 (edges (ignore-errors (frame-edges cf 'outer-edges)))
+                 ;; `frame-position' is always parent-inner-relative across
+                 ;; macOS, Linux, and Windows, whereas Windows `frame-edges'
+                 ;; returns display-absolute coordinates (shifted by the
+                 ;; parent window's screen origin + titlebar height).
+                 (x (cond ((consp pos) (car pos))
+                          (edges (nth 0 edges))
                           (t nil)))
-                 (y (cond (edges (nth 1 edges))
-                          ((consp pos) (cdr pos))
+                 (y (cond ((consp pos) (cdr pos))
+                          (edges (nth 1 edges))
                           (t nil)))
                  (w (if edges
                         (- (nth 2 edges) (nth 0 edges))

@@ -1025,5 +1025,30 @@
         (kill-buffer "*EGFX Packages*"))
       (ignore-errors (delete-directory tmp t)))))
 
+(ert-deftest egfx-test-child-frame-occlusion-uses-parent-relative-position ()
+  ;; Windows `frame-edges' returns display-absolute coordinates (offset by the
+  ;; parent frame's screen origin and titlebar height), while `frame-position'
+  ;; is parent-inner-relative across all platforms.  Ensure child-frame holes
+  ;; always use parent-inner-relative origin plus outer width/height.
+  (let ((parent 'fake-parent-frame)
+        (child 'fake-child-frame))
+    (cl-letf (((symbol-function 'framep) (lambda (f) (memq f (list parent child))))
+              ((symbol-function 'frame-live-p) (lambda (f) (memq f (list parent child))))
+              ((symbol-function 'frame-list) (lambda () (list parent child)))
+              ((symbol-function 'frame-parent) (lambda (f) (when (eq f child) parent)))
+              ((symbol-function 'frame-visible-p) (lambda (f) (when (eq f child) t)))
+              ((symbol-function 'frame-position)
+               (lambda (f) (if (eq f child) '(1822 . 58) '(100 . 60))))
+              ((symbol-function 'frame-edges)
+               (lambda (f _type)
+                 (if (eq f child)
+                     ;; Display-absolute coords shifted by parent (100, 100)
+                     '(1922 158 2648 310)
+                   '(100 100 2660 1576))))
+              ((symbol-function 'frame-pixel-width) (lambda (_f) 726))
+              ((symbol-function 'frame-pixel-height) (lambda (_f) 152)))
+      (let ((res (egfx--detect-child-frame-occlusion nil parent)))
+        (should (equal res '(:holes ((1822.0 58.0 726.0 152.0)))))))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here
