@@ -268,6 +268,10 @@ or a list of `(X Y W H)' frame-relative logical pixel rectangles.")
          (egfx--load-module)
          (fboundp 'egfx--native-gpu-available-p)
          (egfx--native-gpu-available-p)
+         (let ((pinfo (and (fboundp 'egfx--native-platform-info)
+                           (egfx--native-platform-info))))
+           (or (not (eq (plist-get pinfo :display) 'wayland))
+               (plist-get pinfo :subsurface)))
          t)))
 
 (defun egfx--native-container-ready-p (&optional frame)
@@ -552,6 +556,7 @@ backend is usable.  Recognized values: `gpu' (or `native-gpu'),
                             t)
           :backends backends
           :transparent (and gpu-ok (plist-get pinfo :transparent) t)
+          :subsurface (and mod-loaded (plist-get pinfo :subsurface) t)
           :region-mask (and gpu-ok (plist-get pinfo :region-mask) t)
           :gestures (and gpu-ok (plist-get pinfo :gestures) t)
           :capture-keys (and gpu-ok (plist-get pinfo :capture-keys) t)

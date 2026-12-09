@@ -285,6 +285,8 @@ typedef struct {
 	struct wl_event_queue *(*wl_display_create_queue)(struct wl_display *);
 	void (*wl_event_queue_destroy)(struct wl_event_queue *);
 	void (*wl_proxy_set_queue)(struct wl_proxy *, struct wl_event_queue *);
+	void *(*wl_proxy_create_wrapper)(void *);
+	void (*wl_proxy_wrapper_destroy)(void *);
 	int (*wl_display_flush)(struct wl_display *);
 	int (*wl_proxy_add_listener)(struct wl_proxy *, void (**)(void), void *);
 	void (*wl_proxy_destroy)(struct wl_proxy *);
@@ -559,6 +561,8 @@ lx_ensure_libs (void)
 	SYM(g_lx.wl_client, wl_display_create_queue, "wl_display_create_queue");
 	SYM(g_lx.wl_client, wl_event_queue_destroy, "wl_event_queue_destroy");
 	SYM(g_lx.wl_client, wl_proxy_set_queue, "wl_proxy_set_queue");
+	SYM(g_lx.wl_client, wl_proxy_create_wrapper, "wl_proxy_create_wrapper");
+	SYM(g_lx.wl_client, wl_proxy_wrapper_destroy, "wl_proxy_wrapper_destroy");
 	SYM(g_lx.wl_client, wl_display_flush, "wl_display_flush");
 	SYM(g_lx.wl_client, wl_proxy_add_listener, "wl_proxy_add_listener");
 	SYM(g_lx.wl_client, wl_proxy_destroy, "wl_proxy_destroy");
@@ -1875,6 +1879,7 @@ egfx_host_get_caps (egfx_platform_caps_t *out)
 	out->supports_capture_keys = !wl && (g_lx.XSelectInput != NULL);
 	out->supports_pointer_lock = !wl && (g_lx.XSelectInput != NULL);
 	out->supports_gamepad = egfx_gamepad_os_supported();
+	out->supports_subsurface = wl;
 }
 
 bool
@@ -2059,20 +2064,39 @@ egfx_host_create (egfx_surface_t *surf)
 		h->wl_parent = lx_gtk_surface_get_wl_surface(gs);
 		if (!h->wl_dpy || !h->wl_parent) goto fail;
 
-		struct wl_proxy *reg = lx_wl_new_proxy0(
-			(struct wl_proxy *) h->wl_dpy, 1, g_lx.wl_registry_iface);
-		if (!reg) goto fail;
 		struct wl_event_queue *q = NULL;
+		struct wl_proxy *dpy_proxy = (struct wl_proxy *) h->wl_dpy;
+		void *dpy_wrap = NULL;
 		if (g_lx.wl_display_create_queue && g_lx.wl_proxy_set_queue
 		    && g_lx.wl_display_roundtrip_queue && g_lx.wl_event_queue_destroy) {
 			q = g_lx.wl_display_create_queue(h->wl_dpy);
-			if (q)
-				g_lx.wl_proxy_set_queue(reg, q);
+			if (q && g_lx.wl_proxy_create_wrapper && g_lx.wl_proxy_wrapper_destroy) {
+				dpy_wrap = g_lx.wl_proxy_create_wrapper(h->wl_dpy);
+				if (dpy_wrap) {
+					g_lx.wl_proxy_set_queue((struct wl_proxy *) dpy_wrap, q);
+					dpy_proxy = (struct wl_proxy *) dpy_wrap;
+				}
+			}
 		}
+		struct wl_proxy *reg = lx_wl_new_proxy0(
+			dpy_proxy, 1, g_lx.wl_registry_iface);
+		if (dpy_wrap)
+			g_lx.wl_proxy_wrapper_destroy(dpy_wrap);
+		if (!reg) {
+			if (q)
+				g_lx.wl_event_queue_destroy(q);
+			goto fail;
+		}
+		if (q && !dpy_wrap)
+			g_lx.wl_proxy_set_queue(reg, q);
 		static const struct wl_registry_listener lst = { lx_wl_reg_global, lx_wl_reg_remove };
 		g_lx.wl_proxy_add_listener(reg, (void (**)(void)) &lst, h);
 		if (q) {
 			g_lx.wl_display_roundtrip_queue(h->wl_dpy, q);
+			if (h->wl_comp)
+				g_lx.wl_proxy_set_queue(h->wl_comp, NULL);
+			if (h->wl_subcomp)
+				g_lx.wl_proxy_set_queue(h->wl_subcomp, NULL);
 			g_lx.wl_proxy_destroy(reg);
 			g_lx.wl_event_queue_destroy(q);
 		} else {

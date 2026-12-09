@@ -1105,5 +1105,22 @@
             (should (null tooltip-help-message))
             (should cleared)))))))
 
+(ert-deftest egfx-test-wayland-native-gpu-requires-subsurface-cap ()
+  ;; Wayland native-gpu availability requires `:subsurface' in platform info so
+  ;; stale native binaries never create unqueued Wayland subsurfaces.
+  (let ((caps (egfx-capabilities)))
+    (should (plist-member caps :subsurface)))
+  (let ((noninteractive nil)
+        (subsurf nil))
+    (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _) t))
+              ((symbol-function 'egfx--load-module) (lambda () t))
+              ((symbol-function 'egfx--native-gpu-available-p) (lambda () t))
+              ((symbol-function 'egfx--native-platform-info)
+               (lambda () (list :platform 'linux :display 'wayland
+                                :gpu-api 'vulkan :subsurface subsurf))))
+      (should-not (egfx-available-p 'native-gpu))
+      (setq subsurf t)
+      (should (egfx-available-p 'native-gpu)))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

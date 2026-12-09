@@ -1161,8 +1161,11 @@ f_platform_info (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 {
 	(void) nargs; (void) args; (void) data;
 	egfx_platform_caps_t c;
+	memset(&c, 0, sizeof c);
 	egfx_host_get_caps(&c);
 	emacs_value acc = e_sym(env, "nil");
+	acc = e_cons(env, e_sym(env, c.supports_subsurface ? "t" : "nil"), acc);
+	acc = e_cons(env, e_sym(env, ":subsurface"), acc);
 #ifdef EGFX_EMACS_HAS_CANVAS
 	acc = e_cons(env, e_sym(env, "t"), acc);
 #else
