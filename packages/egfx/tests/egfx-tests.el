@@ -814,7 +814,7 @@
                                      (commit . "111111111111aaaa"))
                                     ((name . "egfx-audio")
                                      (version . "0.1.0")
-                                     (updated . "2026-12-08T09:15:00Z")
+                                     (updated . "2026-12-08T12:15:00Z")
                                      (commit . "ae18166abcdef012"))])))))
           ;; Create a fake local native binary in mirror dir
           (let ((coding-system-for-write 'binary))
@@ -830,7 +830,7 @@
             (should (package-installed-p 'egfx-audio))
             (should (file-exists-p (expand-file-name "archives/egfx/manifest.json" elpa-dir)))
             (let ((st (egfx-install-status 'egfx-audio)))
-              (should (equal (plist-get st :updated) "2026-12-08T09:15:00Z"))
+              (should (equal (plist-get st :updated) "2026-12-08T12:15:00Z"))
               (should (equal (plist-get st :commit) "ae18166abcdef012"))))
 
           ;; 2. Second `egfx-install-ensure' performs ZERO archive refresh when already installed
@@ -907,12 +907,12 @@
             (with-current-buffer mbuf
               (should (string-match-p "egfx-browser" (buffer-string)))
               (should (string-match-p "0\\.2\\.0" (buffer-string)))
-              (should (string-match-p "2026-12-08" (buffer-string)))
+              (should (string-match-p "2026-12-08 [0-9][0-9]:[0-9][0-9]" (buffer-string)))
               (should (cl-find "Updated" (append tabulated-list-format nil)
                                :key #'car :test #'equal))
               (save-excursion
                 (goto-char (point-min))
-                (should (search-forward "2026-12-08" nil t))
+                (should (re-search-forward "2026-12-08 [0-9][0-9]:[0-9][0-9]" nil t))
                 (let ((tip (get-text-property (match-beginning 0) 'help-echo)))
                   (should (stringp tip))
                   (should (string-match-p "Commit: ae18166abcde" tip))))

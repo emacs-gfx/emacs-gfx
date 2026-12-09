@@ -590,11 +590,17 @@ Failures are ignored so `package.el' operations stay resilient offline."
   (when (and (stringp stamp) (not (string-empty-p stamp)))
     (ignore-errors (parse-iso8601-time-string stamp))))
 
-(defun egfx-install--format-updated-date (stamp)
-  "Format ISO 8601 STAMP as compact local date `YYYY-MM-DD', or `—' when absent."
+(defun egfx-install--format-updated (stamp &optional with-time)
+  "Format ISO 8601 STAMP in local time, or `—' when absent.
+When WITH-TIME is non-nil, formats as `YYYY-MM-DD HH:MM'; else `YYYY-MM-DD'."
   (let ((parsed (egfx-install--parse-iso-time stamp)))
     (cond
-     (parsed (format-time-string "%Y-%m-%d" parsed))
+     (parsed
+      (format-time-string (if with-time "%Y-%m-%d %H:%M" "%Y-%m-%d") parsed))
+     ((and with-time (stringp stamp)
+           (string-match "\\`\\([0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\)[T ]\\([0-9]\\{2\\}:[0-9]\\{2\\}\\)"
+                         stamp))
+      (format "%s %s" (match-string 1 stamp) (match-string 2 stamp)))
      ((and (stringp stamp)
            (string-match "\\`\\([0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\)" stamp))
       (match-string 1 stamp))
@@ -1223,7 +1229,11 @@ When NO-CONFIRM is non-nil, skips interactive confirmation."
   (let* ((mode (cond ((>= total-width 112) 'wide)
                      ((>= total-width 86) 'compact)
                      (t 'narrow)))
-         (show-updated (eq mode 'wide))
+         (updated-style (cond ((>= total-width 126) 'datetime)
+                              ((>= total-width 112) 'date)
+                              (t nil)))
+         (show-updated (not (null updated-style)))
+         (updated-with-time (eq updated-style 'datetime))
          (gutter (if (eq mode 'narrow) 0 1))
          (h-status (if (eq mode 'narrow) "St" "Status"))
          (h-target "Target")
@@ -1258,8 +1268,9 @@ When NO-CONFIRM is non-nil, skips interactive confirmation."
          (updated-c (when show-updated
                       (funcall max-w
                                (lambda (s)
-                                 (string-width (egfx-install--format-updated-date
-                                                (plist-get s :updated))))
+                                 (string-width (egfx-install--format-updated
+                                                (plist-get s :updated)
+                                                updated-with-time)))
                                (string-width h-updated))))
          (run-nat (funcall max-w
                            (lambda (s) (string-width (or (plist-get s :runtime) "—")))
@@ -1320,6 +1331,7 @@ When NO-CONFIRM is non-nil, skips interactive confirmation."
                 deps-w (+ deps-w d-add (max 0 (- leftover t-extra)))))))
     (list :mode mode
           :show-updated show-updated
+          :updated-style updated-style
           :width total-width
           :gutter gutter
           :headers headers
@@ -1417,11 +1429,12 @@ When NO-CONFIRM is non-nil, skips interactive confirmation."
                  (propertize ver 'face 'shadow))))
     (egfx-install--manage-with-tooltip text tooltip)))
 
-(defun egfx-install--manage-updated-cell (status)
-  "Return the Updated cell for STATUS with timestamp and commit tooltip."
+(defun egfx-install--manage-updated-cell (status layout)
+  "Return the Updated cell for STATUS under LAYOUT with full tooltip."
   (let* ((stamp (plist-get status :updated))
          (commit (plist-get status :commit))
-         (text (egfx-install--format-updated-date stamp))
+         (with-time (eq (plist-get layout :updated-style) 'datetime))
+         (text (egfx-install--format-updated stamp with-time))
          (tip (or (egfx-install--format-updated-tooltip stamp commit)
                   "Press `g' to refresh archive metadata.")))
     (egfx-install--manage-with-tooltip (propertize text 'face 'shadow) tip)))
@@ -1501,7 +1514,7 @@ When NO-CONFIRM is non-nil, skips interactive confirmation."
          (list (plist-get status :package)
                (if show-updated
                    (vector c-status c-target c-group c-inst c-avail
-                           (egfx-install--manage-updated-cell status)
+                           (egfx-install--manage-updated-cell status layout)
                            c-run c-deps)
                  (vector c-status c-target c-group c-inst c-avail c-run c-deps)))))
      (egfx-install--manage-statuses))))
@@ -1740,7 +1753,7 @@ Keys: `i' install, `n' native module (`C-u' force), `u' update, `U' update all,
          ("Group" 12 t)
          ("Installed" 10 t)
          ("Available" 10 t)
-         ("Updated" 11 t)
+         ("Updated" 17 t)
          ("Runtime" 18 t)
          ("Depends on" 24 t)])
   (setq tabulated-list-padding 1)

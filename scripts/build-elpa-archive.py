@@ -433,7 +433,7 @@ def repo_slug_from_url(url: str) -> str:
 
 
 def git_last_change(pkg_dir: Path, shipped_relpaths: list[str]) -> tuple[str, str]:
-    """Return (commit_sha, author_iso_date) of newest commit touching shipped files."""
+    """Return (commit_sha, committer_iso_date) of newest commit touching shipped files."""
     repo_paths: list[str] = []
     for rel in shipped_relpaths:
         candidate = pkg_dir / rel
@@ -449,7 +449,7 @@ def git_last_change(pkg_dir: Path, shipped_relpaths: list[str]) -> tuple[str, st
             return "", ""
     try:
         proc = subprocess.run(
-            ["git", "--no-pager", "-C", str(ROOT), "log", "-n", "1", "--format=%H%x00%aI", "--", *repo_paths],
+            ["git", "--no-pager", "-C", str(ROOT), "log", "-n", "1", "--format=%H%x00%cI", "--", *repo_paths],
             capture_output=True,
             text=True,
             timeout=15,
