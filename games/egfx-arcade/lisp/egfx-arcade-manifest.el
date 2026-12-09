@@ -395,31 +395,40 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
     (nreverse out)))
 
 (defconst egfx-arcade--webgame-palettes
-  '(("slowroads"  "#38bdf8" "#0c4a6e")
-    ("townscaper" "#fb7185" "#881337")
-    ("polytrack"  "#f97316" "#7c2d12")
-    ("sandspiel"  "#f59e0b" "#78350f")
-    ("shapez"     "#34d399" "#065f46")
-    ("tetrio"     "#a78bfa" "#3b0764")
-    ("lichess"    "#94a3b8" "#1e293b")
-    ("adarkroom"  "#cbd5e1" "#111827")
-    ("hexgl"      "#22d3ee" "#164e63")
-    ("2048"       "#fbbf24" "#78350f"))
-  "Curated accent palette pairs for online WebGL/HTML5 titles.")
+  '(("slowroads"   "#38bdf8" "#0c4a6e")
+    ("townscaper"  "#fb7185" "#881337")
+    ("polytrack"   "#f97316" "#7c2d12")
+    ("sandspiel"   "#f59e0b" "#78350f")
+    ("spelunky-hd" "#fb923c" "#7c2d12")
+    ("shapez"      "#34d399" "#065f46")
+    ("tetrio"      "#a78bfa" "#3b0764")
+    ("lichess"     "#94a3b8" "#1e293b")
+    ("adarkroom"   "#cbd5e1" "#111827")
+    ("hexgl"       "#22d3ee" "#164e63")
+    ("2048"        "#fbbf24" "#78350f"))
+  "Curated accent palette pairs for WebGL/HTML5 titles.")
 
 (defun egfx-arcade--collect-webgames ()
-  "Collect curated ad-free WebGL/HTML5 gems and local bundles."
+  "Collect curated ad-free WebGL/HTML5 gems and offline local bundles."
   (let ((out nil))
     (dolist (g (egfx-arcade-webgame-catalog-entries))
       (let* ((gid (plist-get g :id))
              (eng (plist-get g :engine))
              (is-local (and (plist-get g :dir) t))
+             (has-archive (and (stringp (plist-get g :archive-url))
+                               (not (string-empty-p (plist-get g :archive-url)))))
+             (offline-capable (or is-local
+                                  (and has-archive
+                                       (or egfx-arcade-webgame-prefer-offline
+                                           (null (plist-get g :url))))))
              (custom-pal (cdr (assoc gid egfx-arcade--webgame-palettes)))
+             (lbl-en (if offline-capable "Local" "Web"))
+             (lbl-zh (if offline-capable "本地" "网页"))
              (pal (cond
-                   (is-local   '("#4ade80" "#14532d" "Local" "本地"))
-                   (custom-pal (list (nth 0 custom-pal) (nth 1 custom-pal) "Web" "网页"))
-                   ((eq eng 'webgl) '("#38bdf8" "#0c4a6e" "Web" "网页"))
-                   (t          '("#60a5fa" "#1e3a8a" "Web" "网页"))))
+                   (custom-pal      (list (nth 0 custom-pal) (nth 1 custom-pal) lbl-en lbl-zh))
+                   (is-local        '("#4ade80" "#14532d" "Local" "本地"))
+                   ((eq eng 'webgl) (list "#38bdf8" "#0c4a6e" lbl-en lbl-zh))
+                   (t               (list "#60a5fa" "#1e3a8a" lbl-en lbl-zh))))
              (genre (or (plist-get g :genre) '(:en "Web Game" :zh "网页游戏")))
              (controls (plist-get g :controls))
              (ctrl-note
@@ -442,16 +451,19 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
         (push (list :id (concat "web/" gid)
                     :title (plist-get g :title)
                     :engine 'webgame
-                    :offline is-local
+                    :offline offline-capable
                     :genre genre
                     :accent (nth 0 pal) :accent2 (nth 1 pal)
                     :badge (egfx-arcade--bilingual-badge (nth 2 pal) (nth 3 pal) genre)
                     :cover (egfx-arcade--cover-path gid)
-                    :installed t
+                    :installed (if offline-capable is-local t)
                     :summary (plist-get g :summary)
                     :goal (plist-get g :goal)
                     :controls controls
                     :controls-note ctrl-note
+                    :install-fn (when has-archive
+                                  (let ((id gid))
+                                    (lambda () (egfx-arcade-webgame-install id nil))))
                     :launch-fn (let ((id gid))
                                  (lambda () (egfx-arcade-webgame-play id))))
               out)))

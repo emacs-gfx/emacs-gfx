@@ -39,6 +39,7 @@
                                  "web/townscaper"
                                  "web/polytrack"
                                  "web/sandspiel"
+                                 "web/spelunky-hd"
                                  "web/shapez"
                                  "web/tetrio"
                                  "web/lichess"
@@ -61,7 +62,7 @@
                                         (ash (char-after (+ pos 2)) 8)
                                         (char-after (+ pos 3))))))
                           (cons (funcall u32 17) (funcall u32 21))))))))
-            (should (= (length base) 24))
+            (should (= (length base) 25))
             (should (= (length (cl-remove-duplicates ids :test #'equal)) (length ids)))
             (dolist (id expected-ids)
               (let ((g (egfx-arcade-find-game id)))
@@ -124,11 +125,12 @@
           (with-temp-file (expand-file-name "index.html" bundle)
             (insert "<!doctype html><title>Demo</title>"))
           (let ((entries (egfx-arcade-webgame-catalog-entries)))
-            (should (= (length entries) 11))
+            (should (= (length entries) 12))
             (should (cl-some (lambda (g) (equal (plist-get g :id) "local/demo-godot")) entries))
             (should (cl-some (lambda (g) (equal (plist-get g :id) "townscaper")) entries))
             (should (cl-some (lambda (g) (equal (plist-get g :id) "polytrack")) entries))
             (should (cl-some (lambda (g) (equal (plist-get g :id) "sandspiel")) entries))
+            (should (cl-some (lambda (g) (equal (plist-get g :id) "spelunky-hd")) entries))
             (should (cl-some (lambda (g) (equal (plist-get g :id) "shapez")) entries))
             (should (cl-some (lambda (g) (equal (plist-get g :id) "adarkroom")) entries))
             (should (cl-some (lambda (g) (equal (plist-get g :id) "hexgl")) entries))))
@@ -480,6 +482,100 @@ sys.stdout.buffer.flush()")
               (should-not (derived-mode-p 'egfx-arcade-mode)))))
       (when (and custom-buf (buffer-live-p custom-buf)) (kill-buffer custom-buf))
       (when (and buf (buffer-live-p buf)) (kill-buffer buf))
+      (ignore-errors (delete-directory tmp t)))))
+
+(ert-deftest egfx-arcade-test-webgame-offline-installer-and-sanitizers ()
+  (let* ((py (or (executable-find "python3") (executable-find "python")))
+         (tmp (make-temp-file "egfx-arcade-inst-" t))
+         (egfx-arcade-webgame-directory (expand-file-name "bundles" tmp))
+         (egfx-arcade-webgame-prefer-offline t)
+         (sand-zip (expand-file-name "sandspiel.zip" tmp))
+         (adr-zip (expand-file-name "adarkroom.zip" tmp))
+         (hex-zip (expand-file-name "hexgl.zip" tmp))
+         (make-file-url
+          (lambda (p)
+            (if (eq system-type 'windows-nt)
+                (concat "file:///" (replace-regexp-in-string "\\\\" "/" p))
+              (concat "file://" p)))))
+    (unless py
+      (ert-skip "python3 required to create test zip archives"))
+    (unwind-protect
+        (progn
+          ;; Build realistic GitHub-style single-root archives for offline install tests.
+          (should
+           (= 0
+              (call-process
+               py nil nil nil "-c"
+               "import sys, zipfile
+z1, z2, z3 = sys.argv[1:4]
+with zipfile.ZipFile(z1, 'w') as zf:
+    zf.writestr('sandspiel-gh-pages/index.html',
+                '<html><head><link rel=\"stylesheet\" href=\"/styles.css\"/>'
+                '<script async src=\"https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js\"></script>'
+                '<script defer src=\"/main.test.js\"></script></head>'
+                '<body><ins class=\"adsbygoogle\"></ins><canvas id=\"sand-canvas\"></canvas></body></html>')
+    zf.writestr('sandspiel-gh-pages/styles.css', 'body{margin:0}')
+    zf.writestr('sandspiel-gh-pages/main.test.js', 'var l={};l.p=\"/\";fetch(l.p+\"x.module.wasm\");')
+with zipfile.ZipFile(z2, 'w') as zf:
+    zf.writestr('adarkroom-main/index.html',
+                '<html><script src=\"https://ajax.googleapis.com/ajax/libs/jquery/1.10.1/jquery.min.js\"></script>'
+                '<script>if(!window.jQuery){document.write(\"local\");}</script></html>')
+with zipfile.ZipFile(z3, 'w') as zf:
+    zf.writestr('HexGL-master/index.html',
+                '<html><link rel=\"icon\" href=\"http://hexgl.bkcore.com/favicon.png\">'
+                '<script>var x=\"google-analytics.com\";</script><body>HexGL</body></html>')
+"
+               sand-zip adr-zip hex-zip)))
+          (let ((egfx-arcade-webgame-catalog
+                 (mapcar
+                  (lambda (g)
+                    (let ((copy (copy-sequence g)))
+                      (pcase (plist-get copy :id)
+                        ("sandspiel" (plist-put copy :archive-url (funcall make-file-url sand-zip)))
+                        ("adarkroom" (plist-put copy :archive-url (funcall make-file-url adr-zip)))
+                        ("hexgl"     (plist-put copy :archive-url (funcall make-file-url hex-zip))))
+                      copy))
+                  egfx-arcade-webgame-catalog)))
+            ;; Before installation, offline-capable catalog entry is marked not installed yet.
+            (should-not (egfx-arcade-webgame-installed-dir "sandspiel"))
+            (let ((before (egfx-arcade-find-game "web/sandspiel")))
+              (should before)
+              (should (plist-get before :offline))
+              (should-not (plist-get before :installed))
+              (should (functionp (plist-get before :install-fn))))
+            ;; Install Sandspiel offline bundle via file:// archive.
+            (let ((dir (egfx-arcade-webgame-install "sandspiel" nil)))
+              (should (stringp dir))
+              (should (equal dir (egfx-arcade-webgame-installed-dir "sandspiel")))
+              (let ((html (with-temp-buffer
+                            (insert-file-contents (expand-file-name "index.html" dir))
+                            (buffer-string)))
+                    (js (with-temp-buffer
+                          (insert-file-contents (expand-file-name "main.test.js" dir))
+                          (buffer-string))))
+                (should-not (string-match-p "adsbygoogle" html))
+                (should (string-match-p "href=\"\\./styles\\.css\"" html))
+                (should (string-match-p "src=\"\\./main\\.test\\.js\"" html))
+                (should (string-match-p "l\\.p=\"\\./\"" js))))
+            ;; Installed curated bundle upgrades its entry without duplicating `local/sandspiel'.
+            (let ((entries (egfx-arcade-webgame-catalog-entries))
+                  (after (egfx-arcade-find-game "web/sandspiel")))
+              (should-not (cl-some (lambda (g) (equal (plist-get g :id) "local/sandspiel")) entries))
+              (should (plist-get after :installed))
+              (should (plist-get after :offline)))
+            ;; Verify A Dark Room & HexGL offline sanitizers too.
+            (let ((adr-dir (egfx-arcade-webgame-install "adarkroom" nil))
+                  (hex-dir (egfx-arcade-webgame-install "hexgl" nil)))
+              (let ((adr-html (with-temp-buffer
+                                (insert-file-contents (expand-file-name "index.html" adr-dir))
+                                (buffer-string)))
+                    (hex-html (with-temp-buffer
+                                (insert-file-contents (expand-file-name "index.html" hex-dir))
+                                (buffer-string))))
+                (should-not (string-match-p "ajax\\.googleapis\\.com" adr-html))
+                (should (string-match-p "if(true){" adr-html))
+                (should-not (string-match-p "google-analytics\\.com" hex-html))
+                (should (string-match-p "href=\"favicon\\.png\"" hex-html))))))
       (ignore-errors (delete-directory tmp t)))))
 
 (provide 'egfx-arcade-tests)

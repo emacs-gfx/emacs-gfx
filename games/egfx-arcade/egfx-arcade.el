@@ -44,6 +44,9 @@
 ;; Variable: egfx-arcade-webgame-profile
 ;; Isolated `egfx-browser' profile name storing WebGL/HTML5 game saves.
 ;;
+;; Variable: egfx-arcade-webgame-prefer-offline
+;; When non-nil, open-source WebGL/HTML5 titles with `:archive-url' install locally.
+;;
 ;; Variable: egfx-arcade-webgame-catalog
 ;; Curated boutique catalog of high-aesthetic ad-free WebGL/HTML5 games.
 ;;
@@ -98,6 +101,14 @@
 ;; Function: egfx-arcade-webgame-open-dir (directory &optional title entry-file)
 ;; Serve local HTML5 / Godot 4 / itch.io bundle DIRECTORY over localhost HTTP.
 ;;;###autoload (autoload 'egfx-arcade-webgame-open-dir "egfx-arcade" nil t)
+;;
+;; Function: egfx-arcade-webgame-installed-dir (game-id)
+;; Return local bundle directory for installed GAME-ID, or nil if absent.
+;;;###autoload (autoload 'egfx-arcade-webgame-installed-dir "egfx-arcade" nil nil)
+;;
+;; Function: egfx-arcade-webgame-install (game-id &optional launch force)
+;; Download and install an offline HTML5/WASM bundle for curated GAME-ID.
+;;;###autoload (autoload 'egfx-arcade-webgame-install "egfx-arcade" nil t)
 ;;
 ;; --- Launcher UI & Global Boss Key ---
 ;;
