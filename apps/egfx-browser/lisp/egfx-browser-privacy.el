@@ -32,6 +32,7 @@
 (defvar egfx-browser--private)
 (defvar egfx-browser--profile-name)
 (defvar egfx-browser--profile-dir)
+(defvar egfx-browser--proxy)
 (defvar egfx-browser--user-agent)
 
 (declare-function egfx-browser--ensure-buffer "egfx-browser-app" ())
@@ -691,6 +692,20 @@ Returns the count of active parsed blocking rules."
     (max 0.0001 (/ (- (float-time) (float since)) 86400.0)))
    (t nil)))
 
+(defun egfx-browser--same-dir-p (dir-a dir-b)
+  "Return non-nil when DIR-A and DIR-B refer to the same directory."
+  (and (stringp dir-a) (stringp dir-b)
+       (not (string-empty-p dir-a))
+       (not (string-empty-p dir-b))
+       (let ((a (directory-file-name (expand-file-name dir-a)))
+             (b (directory-file-name (expand-file-name dir-b))))
+         (or (equal a b)
+             (and (memq system-type '(windows-nt ms-dos cygwin))
+                  (string-equal-ignore-case a b))
+             (and (file-exists-p a)
+                  (file-exists-p b)
+                  (file-equal-p a b))))))
+
 (defun egfx-browser-clear-data (&optional types since)
   "Clear browsing data TYPES from the active profile since SINCE.
 TYPES is `all' or a list of symbols from `(history cookies cache storage
@@ -745,7 +760,9 @@ downloads permissions zoom site-prefs)'.  SINCE is `nil'/`all' (everything),
          (perm-n 0)
          (zoom-n 0)
          (sp-n 0)
-         (native-cleared nil))
+         (native-cleared nil)
+         (native-tried nil)
+         (native-status 'not-requested))
     (when (memq 'history tlist)
       (setq hist-n (egfx-browser--store-history-clear (egfx-browser--since-to-days since)))
       (when (fboundp 'egfx-browser--history-refresh-buffer)
@@ -761,6 +778,7 @@ downloads permissions zoom site-prefs)'.  SINCE is `nil'/`all' (everything),
       (when (fboundp 'egfx-browser--enhance-sync-all)
         (egfx-browser--enhance-sync-all t t)))
     ;; Dispatch native OS WebView clear-data for cookies / cache / storage
+    ;; across every distinct proxy partition active for this profile.
     (let ((native-parts
            (if want-all
                '("all")
@@ -768,29 +786,56 @@ downloads permissions zoom site-prefs)'.  SINCE is `nil'/`all' (everything),
                    (list (and (memq 'cookies tlist) "cookies")
                          (and (memq 'cache tlist) "cache")
                          (and (memq 'storage tlist) "storage"))))))
-      (when (and native-parts (fboundp 'egfx-browser--all-buffers))
-        (let ((csv (mapconcat #'identity native-parts ","))
-              (epoch (egfx-browser--since-to-epoch since)))
-          (cl-dolist (b (egfx-browser--all-buffers))
+      (when native-parts
+        (let* ((csv (mapconcat #'identity native-parts ","))
+               (epoch (egfx-browser--since-to-epoch since))
+               (cur (current-buffer))
+               (all-bufs (and (fboundp 'egfx-browser--all-buffers)
+                              (egfx-browser--all-buffers)))
+               (ordered (if (memq cur all-bufs)
+                            (cons cur (delq cur (copy-sequence all-bufs)))
+                          all-bufs))
+               (cleared-proxies nil))
+          (dolist (b ordered)
             (when (buffer-live-p b)
               (with-current-buffer b
                 (when (and (boundp 'egfx-browser--canvas) egfx-browser--canvas
                            (not (and (boundp 'egfx-browser--private) egfx-browser--private))
-                           (equal (and (boundp 'egfx-browser--profile-dir) egfx-browser--profile-dir)
-                                  pdir))
-                  (when (egfx-browser--call egfx-browser--canvas 'clear-data csv epoch)
-                    (setq native-cleared t)
-                    (cl-return)))))))))
+                           (egfx-browser--same-dir-p
+                            (and (boundp 'egfx-browser--profile-dir) egfx-browser--profile-dir)
+                            pdir))
+                  (let ((pkey (or (and (boundp 'egfx-browser--proxy) egfx-browser--proxy) "")))
+                    (unless (member pkey cleared-proxies)
+                      (setq native-tried t)
+                      (when (egfx-browser--call egfx-browser--canvas 'clear-data csv epoch)
+                        (setq native-cleared t)
+                        (push pkey cleared-proxies))))))))
+          (setq native-status (cond
+                               (native-cleared 'ok)
+                               (native-tried 'failed)
+                               (t 'no-live-view))))))
     (let ((summary (list :profile-directory pdir
                          :history hist-n
                          :downloads dl-n
                          :permissions perm-n
                          :zoom zoom-n
                          :site-prefs sp-n
-                         :native-cleared (and native-cleared t))))
+                         :native-cleared (and native-cleared t)
+                         :native-status native-status)))
       (when (called-interactively-p 'any)
-        (message "Cleared data (history=%d downloads=%d perms=%d zoom=%d site-prefs=%d native=%s)"
-                 hist-n dl-n perm-n zoom-n sp-n (if native-cleared "ok" "skipped")))
+        (pcase native-status
+          ('failed
+           (message "Cleared SQLite data (history=%d downloads=%d perms=%d zoom=%d site-prefs=%d), WARNING: WebView clear-data FAILED (cookies/cache/storage not cleared)"
+                    hist-n dl-n perm-n zoom-n sp-n))
+          ('no-live-view
+           (message "Cleared SQLite data (history=%d downloads=%d perms=%d zoom=%d site-prefs=%d), native=skipped (no open non-private tab in this profile)"
+                    hist-n dl-n perm-n zoom-n sp-n))
+          ('ok
+           (message "Cleared data (history=%d downloads=%d perms=%d zoom=%d site-prefs=%d native=ok)"
+                    hist-n dl-n perm-n zoom-n sp-n))
+          (_
+           (message "Cleared data (history=%d downloads=%d perms=%d zoom=%d site-prefs=%d)"
+                    hist-n dl-n perm-n zoom-n sp-n))))
       summary)))
 
 (defun egfx-browser--site-cookies-open-buffer (url ls ss pairs)
@@ -808,7 +853,7 @@ downloads permissions zoom site-prefs)'.  SINCE is `nil'/`all' (everything),
         (insert (format "Visible cookies (%d):\n" (length pairs)))
         (dolist (p pairs)
           (insert "  " p "\n")))
-      (insert "\nRun `M-x egfx-browser-clear-data' (`A X') to clear cookies and site storage.\n"))
+      (insert "\nRun `M-x egfx-browser-clear-data' (`A X') to clear cookies, cache, and storage for the active profile.\n"))
     (special-mode)
     (goto-char (point-min))
     (egfx-browser--display-panel-buffer (current-buffer))))
@@ -852,7 +897,7 @@ inspector card (press `X' to clear data or `E' for `*egfx-browser-cookies*')."
                               (list "(No document.cookie visible to JS; HttpOnly cookies are hidden)")
                             pairs)))
               :actions
-              (list (list "X" "Clear Data"
+              (list (list "X" "Clear Profile Data"
                           (lambda ()
                             (egfx-browser--info-card-close)
                             (call-interactively #'egfx-browser-clear-data))))

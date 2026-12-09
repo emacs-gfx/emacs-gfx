@@ -630,10 +630,10 @@ static const GUID WV2_IID_ICoreWebView2_13 = {
 	0xF75F09A8, 0x667E, 0x4983, { 0x88, 0xD6, 0xC8, 0x77, 0x3F, 0x31, 0x5E, 0x84 }
 };
 static const GUID WV2_IID_ICoreWebView2Profile2 = {
-	0xFA764114, 0xED91, 0x4890, { 0x8B, 0xED, 0xF7, 0xEA, 0x16, 0x48, 0x42, 0xC7 }
+	0xFA740D4B, 0x5EAE, 0x4344, { 0xA8, 0xAD, 0x74, 0xBE, 0x31, 0x92, 0x53, 0x97 }
 };
 static const GUID WV2_IID_ICoreWebView2Settings2 = {
-	0xEEF4CFCD, 0x3D04, 0x442E, { 0xBF, 0x46, 0xD9, 0x53, 0x49, 0x54, 0x49, 0xA5 }
+	0xEE9A0F68, 0xF46C, 0x4E32, { 0xAC, 0x23, 0xEF, 0x8C, 0xAC, 0x22, 0x4D, 0x2A }
 };
 static const GUID WV2_IID_ICoreWebView2Environment10 = {
 	0xEE0EB9DF, 0x6F12, 0x46CE, { 0xB5, 0x3F, 0x3F, 0x47, 0xB9, 0xC9, 0x28, 0xE0 }
@@ -4132,6 +4132,23 @@ bool egfx_wv_set_content_rules (egfx_wv_t *wv, const char *rules_json)
 	return true;
 }
 
+typedef struct {
+	const wv2_clear_reload_vtbl_t *lpVtbl;
+	LONG                           ref;
+} wv2_handler_clear_noop_t;
+
+static HRESULT STDMETHODCALLTYPE
+wv2_clear_noop_invoke (void *self, HRESULT hr)
+{
+	(void) self;
+	(void) hr;
+	return S_OK;
+}
+
+static const wv2_clear_reload_vtbl_t g_clear_noop_vtbl = {
+	gen_qi, gen_addref, gen_release, wv2_clear_noop_invoke
+};
+
 bool egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoch)
 {
 	if (!wv || wv->destroyed || !wv->view13)
@@ -4146,13 +4163,11 @@ bool egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoc
 		return false;
 	ICoreWebView2Profile2 *prof2 = (ICoreWebView2Profile2 *) p2_out;
 	bool want_all = (!types_csv || !types_csv[0] || strstr(types_csv, "all") != NULL);
-	if (want_all && since_epoch <= 0.0) {
-		hr = prof2->lpVtbl->ClearBrowsingDataAll(prof2, NULL);
-	} else {
-		uint32_t kinds = 0;
+	uint32_t kinds = 0;
+	if (!(want_all && since_epoch <= 0.0)) {
 		if (want_all) {
 			kinds = WV2_BDATA_ALL_DOM | WV2_BDATA_COOKIES | WV2_BDATA_ALL_SITE
-				| WV2_BDATA_DISK_CACHE;
+				| WV2_BDATA_DISK_CACHE | WV2_BDATA_CACHE_STORAGE;
 		} else {
 			if (strstr(types_csv, "cookies") != NULL)
 				kinds |= WV2_BDATA_COOKIES;
@@ -4166,13 +4181,27 @@ bool egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoc
 			prof2->lpVtbl->Release(prof2);
 			return true;
 		}
-		if (since_epoch > 0.0) {
-			double now = (double) time(NULL);
-			hr = prof2->lpVtbl->ClearBrowsingDataInTimeRange(prof2, kinds, since_epoch, now, NULL);
-		} else {
-			hr = prof2->lpVtbl->ClearBrowsingData(prof2, kinds, NULL);
-		}
 	}
+	wv2_handler_clear_noop_t *h = calloc(1, sizeof *h);
+	if (!h) {
+		prof2->lpVtbl->Release(prof2);
+		return false;
+	}
+	h->lpVtbl = &g_clear_noop_vtbl;
+	h->ref = 1;
+	if (want_all && since_epoch <= 0.0) {
+		hr = prof2->lpVtbl->ClearBrowsingDataAll(prof2, h);
+	} else if (since_epoch > 0.0) {
+		/* ClearBrowsingDataInTimeRange clears [startTime, endTime) with
+		   endTime exclusive; add margin so items written in the current
+		   second are always included. */
+		double now = (double) time(NULL);
+		double end_time = (now > since_epoch ? now : since_epoch) + 60.0;
+		hr = prof2->lpVtbl->ClearBrowsingDataInTimeRange(prof2, kinds, since_epoch, end_time, h);
+	} else {
+		hr = prof2->lpVtbl->ClearBrowsingData(prof2, kinds, h);
+	}
+	h->lpVtbl->Release(h);
 	prof2->lpVtbl->Release(prof2);
 	return SUCCEEDED(hr);
 }

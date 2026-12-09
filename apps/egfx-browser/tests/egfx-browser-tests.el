@@ -3089,5 +3089,58 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
           (egfx-browser--startup-session-checked nil))
       (should (null (egfx-browser--maybe-restore-startup-session t))))))
 
+(ert-deftest egfx-browser-test-clear-data-native-status-and-proxy-partitions ()
+  (egfx-browser-test--with-profile
+    ;; 1. SQLite-only scope reports `not-requested' for native WebView clearing
+    (let ((res (egfx-browser-clear-data '(history) 'all)))
+      (should-not (plist-get res :native-cleared))
+      (should (eq (plist-get res :native-status) 'not-requested)))
+    ;; 2. Requesting cookies with no open non-private tab reports `no-live-view'
+    (let ((res (egfx-browser-clear-data '(cookies) 'all)))
+      (should-not (plist-get res :native-cleared))
+      (should (eq (plist-get res :native-status) 'no-live-view)))
+    ;; 3. Trailing-slash profile dir matches, and native failure reports `failed'
+    (let ((b1 (egfx-browser-open "https://clear-a.example/"))
+          (calls nil))
+      (with-current-buffer b1
+        (setq egfx-browser--profile-dir
+              (file-name-as-directory egfx-browser--profile-dir)))
+      (cl-letf (((symbol-function 'egfx-browser--call)
+                 (lambda (canvas method &rest args)
+                   (when (eq method 'clear-data)
+                     (push (list canvas args) calls)
+                     nil))))
+        (let ((res (with-current-buffer b1
+                     (egfx-browser-clear-data '(cookies cache storage) 'all))))
+          (should (= (length calls) 1))
+          (should-not (plist-get res :native-cleared))
+          (should (eq (plist-get res :native-status) 'failed))))
+      ;; 4. Distinct proxy partitions in the same profile are each cleared once,
+      ;;    and a failing first buffer falls back to the next live buffer in its partition.
+      (let* ((b1-dup (egfx-browser-open "https://clear-a2.example/"))
+             (egfx-browser-proxy "http://127.0.0.1:7890")
+             (b2 (egfx-browser-open "https://clear-b.example/"))
+             (c1 (buffer-local-value 'egfx-browser--canvas b1))
+             (c1-dup (buffer-local-value 'egfx-browser--canvas b1-dup))
+             (c2 (buffer-local-value 'egfx-browser--canvas b2))
+             (hit-canvases nil))
+        (cl-letf (((symbol-function 'egfx-browser--call)
+                   (lambda (canvas method &rest _args)
+                     (when (eq method 'clear-data)
+                       (push canvas hit-canvases)
+                       ;; Simulate b1 failing so b1-dup must handle the direct partition
+                       (not (eq canvas c1))))))
+          (let ((res (with-current-buffer b1
+                       (egfx-browser-clear-data 'all nil))))
+            (should (plist-get res :native-cleared))
+            (should (eq (plist-get res :native-status) 'ok))
+            (should (memq c1 hit-canvases))
+            (should (memq c1-dup hit-canvases))
+            (should (memq c2 hit-canvases))
+            (should (= (length hit-canvases) 3))))
+        (kill-buffer b2)
+        (kill-buffer b1-dup))
+      (kill-buffer b1))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here
