@@ -18,6 +18,8 @@
 #include <string.h>
 
 static egfx_blitter_ops_t g_blitter;
+static const egfx_provider_vtable_t *g_d2_vtable;
+static egfx_d2_subviewport_fn g_d2_subvp_fn;
 
 void
 egfx_core_set_pixel_blitter (const egfx_blitter_ops_t *ops)
@@ -26,6 +28,33 @@ egfx_core_set_pixel_blitter (const egfx_blitter_ops_t *ops)
 		g_blitter = *ops;
 	else
 		memset(&g_blitter, 0, sizeof g_blitter);
+}
+
+void
+egfx_core_set_d2_subviewport (const egfx_provider_vtable_t *vtable,
+                              egfx_d2_subviewport_fn fn)
+{
+	g_d2_vtable = vtable;
+	g_d2_subvp_fn = fn;
+}
+
+void
+egfx_core_set_surface_subviewport (egfx_surface_t *s,
+                                   int fb_w, int fb_h,
+                                   int vp_x, int vp_y)
+{
+	if (!s)
+		return;
+	egfx_mutex_lock(&s->mu);
+	s->subvp_fb_w = fb_w;
+	s->subvp_fb_h = fb_h;
+	s->subvp_x = vp_x;
+	s->subvp_y = vp_y;
+	egfx_mutex_unlock(&s->mu);
+	if (s->blit_px && g_blitter.set_subviewport)
+		g_blitter.set_subviewport(s->blit_px, fb_w, fb_h, vp_x, vp_y);
+	if (g_d2_subvp_fn && s->vtable == g_d2_vtable && s->provider_user)
+		g_d2_subvp_fn(s->provider_user, fb_w, fb_h, vp_x, vp_y);
 }
 
 void
@@ -75,6 +104,7 @@ egfx_sync_staged_to_blitter (egfx_surface_t *s, float clear_rgba[4])
 	bool need_upload = false;
 	int pw = 0, ph = 0;
 	int surf_w = 0, surf_h = 0;
+	int subvp_fb_w = 0, subvp_fb_h = 0, subvp_x = 0, subvp_y = 0;
 	egfx_fit_mode_t fit_mode = EGFX_FIT_FILL;
 	egfx_filter_mode_t filter_mode = EGFX_FILTER_LINEAR;
 	uint64_t gen = 0;
@@ -88,6 +118,10 @@ egfx_sync_staged_to_blitter (egfx_surface_t *s, float clear_rgba[4])
 	filter_mode = s->cfg.filter_mode;
 	surf_w = s->phys_w;
 	surf_h = s->phys_h;
+	subvp_fb_w = s->subvp_fb_w;
+	subvp_fb_h = s->subvp_fb_h;
+	subvp_x = s->subvp_x;
+	subvp_y = s->subvp_y;
 	has_staged = (s->staged_rgba && s->staged_w > 0 && s->staged_h > 0);
 	egfx_mutex_unlock(&s->mu);
 
@@ -102,6 +136,8 @@ egfx_sync_staged_to_blitter (egfx_surface_t *s, float clear_rgba[4])
 	}
 	if (g_blitter.set_present_mode)
 		g_blitter.set_present_mode(s->blit_px, fit_mode, filter_mode);
+	if (g_blitter.set_subviewport)
+		g_blitter.set_subviewport(s->blit_px, subvp_fb_w, subvp_fb_h, subvp_x, subvp_y);
 
 	egfx_mutex_lock(&s->mu);
 	uint64_t sg = atomic_load_explicit(&s->staged_gen, memory_order_acquire);
@@ -135,6 +171,16 @@ egfx_core_render_surface (egfx_surface_t *s, int phys_w, int phys_h)
 	    || atomic_load_explicit(&s->destroyed, memory_order_acquire))
 		return EGFX_RENDER_IDLE;
 	if (s->vtable && s->vtable->render && s->provider_user) {
+		if (g_d2_subvp_fn && s->vtable == g_d2_vtable) {
+			int sw = 0, sh = 0, sx = 0, sy = 0;
+			egfx_mutex_lock(&s->mu);
+			sw = s->subvp_fb_w;
+			sh = s->subvp_fb_h;
+			sx = s->subvp_x;
+			sy = s->subvp_y;
+			egfx_mutex_unlock(&s->mu);
+			g_d2_subvp_fn(s->provider_user, sw, sh, sx, sy);
+		}
 		if (s->vtable->render(s->provider_user, phys_w, phys_h, true))
 			return EGFX_RENDER_PRESENTED;
 	}

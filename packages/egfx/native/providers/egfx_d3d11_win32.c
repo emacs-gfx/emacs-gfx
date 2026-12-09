@@ -969,6 +969,13 @@ egfx_gpu_px_set_present_mode (egfx_gpu_px_t *g, egfx_fit_mode_t fit,
 	g->filter_mode = filter;
 }
 
+void
+egfx_gpu_px_set_subviewport (egfx_gpu_px_t *g, int fb_w, int fb_h,
+                             int vp_x, int vp_y)
+{
+	(void) g; (void) fb_w; (void) fb_h; (void) vp_x; (void) vp_y;
+}
+
 static void
 d3d_px_draw (egfx_gpu_px_t *g, ID3D11RenderTargetView *rtv,
              int w, int h, const float clear_rgba[4])
@@ -1169,6 +1176,13 @@ egfx_gpu_2d_resize (egfx_gpu_2d_t *g, int phys_w, int phys_h)
 		g->sc_w = g->sc_h = 0;
 	}
 	LeaveCriticalSection(&g->sh->ctx_mu);
+}
+
+void
+egfx_gpu_2d_set_subviewport (egfx_gpu_2d_t *g, int fb_w, int fb_h,
+                             int vp_x, int vp_y)
+{
+	(void) g; (void) fb_w; (void) fb_h; (void) vp_x; (void) vp_y;
 }
 
 void

@@ -1152,6 +1152,10 @@ struct egfx_gpu_px {
 	bool has_tex;
 	egfx_fit_mode_t fit_mode;
 	egfx_filter_mode_t filter_mode;
+	int subvp_fb_w;
+	int subvp_fb_h;
+	int subvp_x;
+	int subvp_y;
 	VkDescriptorPool dpool;
 	VkDescriptorSet ds;
 	VkDescriptorSet ds_nearest;
@@ -1252,6 +1256,18 @@ egfx_gpu_px_set_present_mode (egfx_gpu_px_t *g, egfx_fit_mode_t fit,
 }
 
 void
+egfx_gpu_px_set_subviewport (egfx_gpu_px_t *g, int fb_w, int fb_h,
+                             int vp_x, int vp_y)
+{
+	if (!g)
+		return;
+	g->subvp_fb_w = fb_w;
+	g->subvp_fb_h = fb_h;
+	g->subvp_x = vp_x;
+	g->subvp_y = vp_y;
+}
+
+void
 egfx_gpu_px_upload (egfx_gpu_px_t *g, const uint8_t *rgba, int w, int h)
 {
 	if (!g || !rgba || w <= 0 || h <= 0)
@@ -1291,7 +1307,9 @@ egfx_gpu_px_upload (egfx_gpu_px_t *g, const uint8_t *rgba, int w, int h)
 
 static void
 vk_px_record_pass (egfx_gpu_px_t *g, VkCommandBuffer cmd, int rp_idx,
-                   VkFramebuffer fb, uint32_t w, uint32_t h, const float clear_rgba[4])
+                   VkFramebuffer fb, uint32_t fb_w, uint32_t fb_h,
+                   int full_w, int full_h, int vp_ox, int vp_oy,
+                   const float clear_rgba[4])
 {
 	egfx_vk_shared_t *sh = g->sh;
 	float a = clear_rgba[3];
@@ -1307,18 +1325,19 @@ vk_px_record_pass (egfx_gpu_px_t *g, VkCommandBuffer cmd, int rp_idx,
 	rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
 	rpbi.renderPass = sh->rp[rp_idx];
 	rpbi.framebuffer = fb;
-	rpbi.renderArea.extent.width = w;
-	rpbi.renderArea.extent.height = h;
+	rpbi.renderArea.extent.width = fb_w;
+	rpbi.renderArea.extent.height = fb_h;
 	rpbi.clearValueCount = 1;
 	rpbi.pClearValues = &cv;
 	sh->vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 
-	int vx = 0, vy = 0, vpw = (int) w, vph = (int) h;
+	int vx = 0, vy = 0, vpw = full_w, vph = full_h;
 	if (g->has_tex)
 		egfx_px_compute_viewport(g->fit_mode, g->tex.w, g->tex.h,
-		                         (int) w, (int) h, &vx, &vy, &vpw, &vph);
-	VkViewport vp = { (float) vx, (float) vy, (float) vpw, (float) vph, 0.0f, 1.0f };
-	VkRect2D sc = { { 0, 0 }, { w, h } };
+		                         full_w, full_h, &vx, &vy, &vpw, &vph);
+	VkViewport vp = { (float) (vp_ox + vx), (float) (vp_oy + vy),
+	                  (float) vpw, (float) vph, 0.0f, 1.0f };
+	VkRect2D sc = { { 0, 0 }, { fb_w, fb_h } };
 	sh->vkCmdSetViewport(cmd, 0, 1, &vp);
 	sh->vkCmdSetScissor(cmd, 0, 1, &sc);
 
@@ -1339,8 +1358,11 @@ egfx_gpu_px_render (egfx_gpu_px_t *g, int phys_w, int phys_h, const float clear_
 	if (!g || phys_w <= 0 || phys_h <= 0)
 		return false;
 	egfx_vk_shared_t *sh = g->sh;
+	bool has_subvp = (g->subvp_fb_w > 0 && g->subvp_fb_h > 0);
+	int sc_w = has_subvp ? g->subvp_fb_w : phys_w;
+	int sc_h = has_subvp ? g->subvp_fb_h : phys_h;
 	bool want_alpha = clear_rgba && clear_rgba[3] < 0.999f;
-	if (!vk_sc_ensure(sh, &g->sc, phys_w, phys_h, want_alpha))
+	if (!vk_sc_ensure(sh, &g->sc, sc_w, sc_h, want_alpha))
 		return false;
 
 	int s = g->frame_slot;
@@ -1356,7 +1378,7 @@ egfx_gpu_px_render (egfx_gpu_px_t *g, int phys_w, int phys_h, const float clear_
 		sh->dev, g->sc.swapchain, EGFX_VK_FENCE_TIMEOUT, g->img_avail[s], VK_NULL_HANDLE, &img_idx);
 	if (r == VK_ERROR_OUT_OF_DATE_KHR) {
 		g->sc.needs_recreate = true;
-		if (!vk_sc_ensure(sh, &g->sc, phys_w, phys_h, want_alpha))
+		if (!vk_sc_ensure(sh, &g->sc, sc_w, sc_h, want_alpha))
 			return false;
 		r = sh->vkAcquireNextImageKHR(
 			sh->dev, g->sc.swapchain, EGFX_VK_FENCE_TIMEOUT, g->img_avail[s], VK_NULL_HANDLE, &img_idx);
@@ -1376,8 +1398,12 @@ egfx_gpu_px_render (egfx_gpu_px_t *g, int phys_w, int phys_h, const float clear_
 		VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL
 	};
 	sh->vkBeginCommandBuffer(g->cmds[s], &cbi);
+	int full_w = has_subvp ? phys_w : (int) g->sc.w;
+	int full_h = has_subvp ? phys_h : (int) g->sc.h;
+	int vp_ox  = has_subvp ? g->subvp_x : 0;
+	int vp_oy  = has_subvp ? g->subvp_y : 0;
 	vk_px_record_pass(g, g->cmds[s], g->sc.rp_idx, g->sc.fbs[img_idx],
-	                  g->sc.w, g->sc.h, clear_rgba);
+	                  g->sc.w, g->sc.h, full_w, full_h, vp_ox, vp_oy, clear_rgba);
 	sh->vkEndCommandBuffer(g->cmds[s]);
 
 	VkFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -1433,7 +1459,8 @@ egfx_gpu_px_grab (egfx_gpu_px_t *g, int w, int h,
 		VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL
 	};
 	sh->vkBeginCommandBuffer(cmd, &cbi);
-	vk_px_record_pass(g, cmd, 2, g->grab.fb, (uint32_t) w, (uint32_t) h, clear_rgba);
+	vk_px_record_pass(g, cmd, 2, g->grab.fb, (uint32_t) w, (uint32_t) h,
+	                  w, h, 0, 0, clear_rgba);
 	vk_cmd_record_grab_copy(sh, cmd, &g->grab, w, h);
 	sh->vkEndCommandBuffer(cmd);
 
@@ -1565,6 +1592,10 @@ struct egfx_gpu_2d {
 	int label_grow_hint;
 
 	vk_grab_t grab;
+	int subvp_fb_w;
+	int subvp_fb_h;
+	int subvp_x;
+	int subvp_y;
 
 	/* Active frame recording state */
 	bool in_frame;
@@ -1889,6 +1920,18 @@ egfx_gpu_2d_resize (egfx_gpu_2d_t *g, int phys_w, int phys_h)
 }
 
 void
+egfx_gpu_2d_set_subviewport (egfx_gpu_2d_t *g, int fb_w, int fb_h,
+                             int vp_x, int vp_y)
+{
+	if (!g)
+		return;
+	g->subvp_fb_w = fb_w;
+	g->subvp_fb_h = fb_h;
+	g->subvp_x = vp_x;
+	g->subvp_y = vp_y;
+}
+
+void
 egfx_gpu_2d_upload_shapes (egfx_gpu_2d_t *g, const float *packed, int count)
 {
 	if (!g)
@@ -2149,6 +2192,8 @@ egfx_gpu_2d_begin_frame (egfx_gpu_2d_t *g, int phys_w, int phys_h,
 	VkFramebuffer fb = VK_NULL_HANDLE;
 	int rp_idx = 0;
 	uint32_t fb_w = (uint32_t) phys_w, fb_h = (uint32_t) phys_h;
+	uint32_t full_w = (uint32_t) phys_w, full_h = (uint32_t) phys_h;
+	int vp_ox = 0, vp_oy = 0;
 	uint32_t img_idx = 0;
 	VkCommandBuffer cmd = NULL;
 
@@ -2159,14 +2204,17 @@ egfx_gpu_2d_begin_frame (egfx_gpu_2d_t *g, int phys_w, int phys_h,
 		rp_idx = 2;
 		cmd = g->grab_cmd;
 	} else {
+		bool has_subvp = (g->subvp_fb_w > 0 && g->subvp_fb_h > 0);
+		int sc_w = has_subvp ? g->subvp_fb_w : phys_w;
+		int sc_h = has_subvp ? g->subvp_fb_h : phys_h;
 		bool want_alpha = clear_rgba && clear_rgba[3] < 0.999f;
-		if (!vk_sc_ensure(sh, &g->sc, phys_w, phys_h, want_alpha))
+		if (!vk_sc_ensure(sh, &g->sc, sc_w, sc_h, want_alpha))
 			return false;
 		VkResult r = sh->vkAcquireNextImageKHR(
 			sh->dev, g->sc.swapchain, EGFX_VK_FENCE_TIMEOUT, g->img_avail[s], VK_NULL_HANDLE, &img_idx);
 		if (r == VK_ERROR_OUT_OF_DATE_KHR) {
 			g->sc.needs_recreate = true;
-			if (!vk_sc_ensure(sh, &g->sc, phys_w, phys_h, want_alpha))
+			if (!vk_sc_ensure(sh, &g->sc, sc_w, sc_h, want_alpha))
 				return false;
 			r = sh->vkAcquireNextImageKHR(
 				sh->dev, g->sc.swapchain, EGFX_VK_FENCE_TIMEOUT, g->img_avail[s], VK_NULL_HANDLE, &img_idx);
@@ -2183,6 +2231,10 @@ egfx_gpu_2d_begin_frame (egfx_gpu_2d_t *g, int phys_w, int phys_h,
 		rp_idx = g->sc.rp_idx;
 		fb_w = g->sc.w;
 		fb_h = g->sc.h;
+		full_w = has_subvp ? (uint32_t) phys_w : fb_w;
+		full_h = has_subvp ? (uint32_t) phys_h : fb_h;
+		vp_ox = has_subvp ? g->subvp_x : 0;
+		vp_oy = has_subvp ? g->subvp_y : 0;
 		cmd = g->cmds[s];
 	}
 
@@ -2218,7 +2270,8 @@ egfx_gpu_2d_begin_frame (egfx_gpu_2d_t *g, int phys_w, int phys_h,
 	rpbi.pClearValues = &cv;
 	sh->vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 
-	VkViewport vp = { 0.0f, 0.0f, (float) fb_w, (float) fb_h, 0.0f, 1.0f };
+	VkViewport vp = { (float) vp_ox, (float) vp_oy,
+	                  (float) full_w, (float) full_h, 0.0f, 1.0f };
 	VkRect2D sc = { { 0, 0 }, { fb_w, fb_h } };
 	sh->vkCmdSetViewport(cmd, 0, 1, &vp);
 	sh->vkCmdSetScissor(cmd, 0, 1, &sc);
@@ -2228,8 +2281,8 @@ egfx_gpu_2d_begin_frame (egfx_gpu_2d_t *g, int phys_w, int phys_h,
 	g->active_slot = s;
 	g->active_rp_idx = rp_idx;
 	g->active_img_idx = img_idx;
-	g->active_fb_w = fb_w;
-	g->active_fb_h = fb_h;
+	g->active_fb_w = full_w;
+	g->active_fb_h = full_h;
 	g->bound_pipe = 0;
 	g->bound_img_handle = 0;
 	g->cur_cmd = cmd;

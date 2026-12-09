@@ -11,6 +11,8 @@ void egfx_gpu_px_upload (egfx_gpu_px_t *g, const uint8_t *rgba, int w, int h)
 { (void) g; (void) rgba; (void) w; (void) h; }
 void egfx_gpu_px_set_present_mode (egfx_gpu_px_t *g, egfx_fit_mode_t fit, egfx_filter_mode_t filter)
 { (void) g; (void) fit; (void) filter; }
+void egfx_gpu_px_set_subviewport (egfx_gpu_px_t *g, int fb_w, int fb_h, int vp_x, int vp_y)
+{ (void) g; (void) fb_w; (void) fb_h; (void) vp_x; (void) vp_y; }
 bool egfx_gpu_px_render (egfx_gpu_px_t *g, int w, int h, const float clear_rgba[4])
 { (void) g; (void) w; (void) h; (void) clear_rgba; return false; }
 bool egfx_gpu_px_grab (egfx_gpu_px_t *g, int w, int h,
@@ -21,6 +23,8 @@ void egfx_gpu_px_destroy (egfx_gpu_px_t *g) { (void) g; }
 egfx_gpu_2d_t *egfx_gpu_2d_create (const egfx_gpu_desc_t *gpu)
 { (void) gpu; return NULL; }
 void egfx_gpu_2d_resize (egfx_gpu_2d_t *g, int w, int h) { (void) g; (void) w; (void) h; }
+void egfx_gpu_2d_set_subviewport (egfx_gpu_2d_t *g, int fb_w, int fb_h, int vp_x, int vp_y)
+{ (void) g; (void) fb_w; (void) fb_h; (void) vp_x; (void) vp_y; }
 void egfx_gpu_2d_upload_shapes (egfx_gpu_2d_t *g, const float *packed, int count)
 { (void) g; (void) packed; (void) count; }
 void egfx_gpu_2d_patch_shape_row (egfx_gpu_2d_t *g, int idx, const float row36[36])

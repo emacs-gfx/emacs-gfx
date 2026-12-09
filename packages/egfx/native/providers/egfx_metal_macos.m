@@ -636,6 +636,13 @@ egfx_gpu_px_set_present_mode (egfx_gpu_px_t *m, egfx_fit_mode_t fit,
 }
 
 void
+egfx_gpu_px_set_subviewport (egfx_gpu_px_t *m, int fb_w, int fb_h,
+                             int vp_x, int vp_y)
+{
+	(void) m; (void) fb_w; (void) fb_h; (void) vp_x; (void) vp_y;
+}
+
+void
 egfx_gpu_px_upload (egfx_gpu_px_t *m, const uint8_t *rgba, int w, int h)
 {
 	if (!m || !rgba || w <= 0 || h <= 0)
@@ -915,6 +922,13 @@ void
 egfx_gpu_2d_resize (egfx_gpu_2d_t *m, int phys_w, int phys_h)
 {
 	(void) m; (void) phys_w; (void) phys_h;
+}
+
+void
+egfx_gpu_2d_set_subviewport (egfx_gpu_2d_t *m, int fb_w, int fb_h,
+                             int vp_x, int vp_y)
+{
+	(void) m; (void) fb_w; (void) fb_h; (void) vp_x; (void) vp_y;
 }
 
 void

@@ -117,6 +117,7 @@ typedef struct {
 	void (*resize)(void *blitter, int phys_w, int phys_h);
 	void (*upload)(void *blitter, const uint8_t *rgba, int w, int h);
 	void (*set_present_mode)(void *blitter, egfx_fit_mode_t fit, egfx_filter_mode_t filter);
+	void (*set_subviewport)(void *blitter, int fb_w, int fb_h, int vp_x, int vp_y);
 	bool (*render)(void *blitter, int phys_w, int phys_h, const float clear_rgba[4]);
 	bool (*grab)(void *blitter, int w, int h, const float clear_rgba[4], uint8_t *dst_rgba);
 	void (*destroy)(void *blitter);
@@ -131,6 +132,7 @@ struct egfx_surface {
 	egfx_gpu_desc_t gpu_desc;
 	bool gpu_ready;
 	bool native_container;
+	bool external_swapchain;
 
 	/* Lazily created native pixel blitter for `host->upload_pixels' providers */
 	void *blit_px;
@@ -145,6 +147,10 @@ struct egfx_surface {
 	egfx_surface_config_t cfg;
 	int phys_w;
 	int phys_h;
+	int subvp_fb_w;
+	int subvp_fb_h;
+	int subvp_x;
+	int subvp_y;
 	double scale;
 	double mouse_x;
 	double mouse_y;
@@ -192,8 +198,16 @@ typedef bool (*egfx_text_measure_fn)(const char *utf8, float size_px,
                                      const char *family, uint32_t flags,
                                      float *out_w, float *out_h,
                                      float *out_ascent, float *out_descent);
+typedef void (*egfx_d2_subviewport_fn)(void *provider_user,
+                                       int fb_w, int fb_h,
+                                       int vp_x, int vp_y);
 void egfx_core_set_text_measurer (egfx_text_measure_fn fn);
 void egfx_core_set_pixel_blitter (const egfx_blitter_ops_t *ops);
+void egfx_core_set_d2_subviewport (const egfx_provider_vtable_t *vtable,
+                                   egfx_d2_subviewport_fn fn);
+void egfx_core_set_surface_subviewport (egfx_surface_t *s,
+                                        int fb_w, int fb_h,
+                                        int vp_x, int vp_y);
 extern void egfx_register_builtin_providers (const egfx_host_api_t *host);
 
 /* L0 surface render / resize / snapshot dispatch & TIFF encoder (egfx_dispatch.c) */

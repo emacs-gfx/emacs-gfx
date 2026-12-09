@@ -1736,8 +1736,20 @@ init_fail:
 					g_lx.XFlush(h->xdpy);
 				}
 			}
-			int next_w = h->wayland ? cw : rw;
-			int next_h = h->wayland ? ch : rh;
+			bool ext_sc = false;
+			if (h->wayland && h->surf) {
+				egfx_mutex_lock(&h->surf->mu);
+				ext_sc = h->surf->external_swapchain;
+				egfx_mutex_unlock(&h->surf->mu);
+			}
+			int next_w = ext_sc ? cw : rw;
+			int next_h = ext_sc ? ch : rh;
+			if (h->surf) {
+				if (h->wayland && !ext_sc)
+					egfx_core_set_surface_subviewport(h->surf, cw, ch, rx, ry);
+				else
+					egfx_core_set_surface_subviewport(h->surf, 0, 0, 0, 0);
+			}
 			if ((next_w != cur_w || next_h != cur_h || sc != cur_scale)
 			    && h->surf && next_w > 0 && next_h > 0) {
 				egfx_mutex_lock(&h->surf->mu);
@@ -2397,8 +2409,29 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 	Window target_xid = (!h->wayland && window_id > 0 && window_id <= 0xFFFFFFFFULL)
 		? (Window) window_id : 0;
 	int sc = 1;
-	int32_t wl_x = (int32_t) llround(vx1);
-	int32_t wl_y = (int32_t) llround(vy1);
+	int32_t wl_x = 0, wl_y = 0, wl_x2 = 0, wl_y2 = 0;
+	int32_t card_x = (int32_t) llround(x);
+	int32_t card_y = (int32_t) llround(y);
+	int32_t card_w = (int32_t) llround(w);
+	int32_t card_h = (int32_t) llround(hh);
+	if (card_w < 1) card_w = 1;
+	if (card_h < 1) card_h = 1;
+	if (h->wayland) {
+		int32_t clip_x1 = (cfg->clip_w > 0 && cfg->clip_h > 0)
+			? (int32_t) llround(cx) : card_x;
+		int32_t clip_y1 = (cfg->clip_w > 0 && cfg->clip_h > 0)
+			? (int32_t) llround(cy) : card_y;
+		int32_t clip_x2 = (cfg->clip_w > 0 && cfg->clip_h > 0)
+			? (int32_t) llround(cx + cw) : (card_x + card_w);
+		int32_t clip_y2 = (cfg->clip_w > 0 && cfg->clip_h > 0)
+			? (int32_t) llround(cy + ch) : (card_y + card_h);
+		wl_x  = card_x > clip_x1 ? card_x : clip_x1;
+		wl_y  = card_y > clip_y1 ? card_y : clip_y1;
+		wl_x2 = (card_x + card_w) < clip_x2 ? (card_x + card_w) : clip_x2;
+		wl_y2 = (card_y + card_h) < clip_y2 ? (card_y + card_h) : clip_y2;
+		if (wl_x2 <= wl_x || wl_y2 <= wl_y)
+			vis = false;
+	}
 	if (!h->wayland) {
 		void *gw = lx_find_gtk_win(title_hint, content_w, content_h);
 		void *gs = lx_gtk_get_surface(gw);
@@ -2421,16 +2454,20 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 	}
 	if (sc < 1) sc = 1;
 
-	int n_cx = (int) llround(vx1 * sc);
-	int n_cy = (int) llround(vy1 * sc);
-	int n_cw = h->wayland ? (int) (llround(vx2) - llround(vx1)) * sc
+	int n_cx = h->wayland ? (int) wl_x * sc : (int) llround(vx1 * sc);
+	int n_cy = h->wayland ? (int) wl_y * sc : (int) llround(vy1 * sc);
+	int n_cw = h->wayland ? (int) (wl_x2 - wl_x) * sc
 	                      : (int) llround(vw * sc);
-	int n_ch = h->wayland ? (int) (llround(vy2) - llround(vy1)) * sc
+	int n_ch = h->wayland ? (int) (wl_y2 - wl_y) * sc
 	                      : (int) llround(vh * sc);
-	int n_rx = (int) llround((x - vx1) * sc);
-	int n_ry = (int) llround((y - vy1) * sc);
-	int n_w  = (int) llround(w * sc);
-	int n_h  = (int) llround(hh * sc);
+	int n_rx = h->wayland ? (int) (card_x - wl_x) * sc
+	                      : (int) llround((x - vx1) * sc);
+	int n_ry = h->wayland ? (int) (card_y - wl_y) * sc
+	                      : (int) llround((y - vy1) * sc);
+	int n_w  = h->wayland ? (int) card_w * sc : (int) llround(w * sc);
+	int n_h  = h->wayland ? (int) card_h * sc : (int) llround(hh * sc);
+	if (n_w < sc) n_w = sc;
+	if (n_h < sc) n_h = sc;
 
 	bool holes_same = (cfg->hole_count == h->last_hole_count)
 		&& (cfg->hole_count == 0
@@ -2455,7 +2492,8 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		return true;
 
 	if (h->wayland && vis
-	    && (!h->has_last_cfg || h->last_wl_x != wl_x || h->last_wl_y != wl_y)) {
+	    && (!h->has_last_cfg || !h->last_vis
+	        || h->last_wl_x != wl_x || h->last_wl_y != wl_y)) {
 		lx_wl_set_position(h->wl_subsurf, wl_x, wl_y);
 		if (h->wl_parent)
 			lx_wl_void0(h->wl_parent, 6); /* commit parent so subsurface move applies */

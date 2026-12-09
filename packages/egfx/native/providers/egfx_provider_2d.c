@@ -2990,6 +2990,14 @@ d2_destroy (void *user)
 	free(st);
 }
 
+void
+egfx_d2_set_subviewport (void *user, int fb_w, int fb_h, int vp_x, int vp_y)
+{
+	d2_state_t *st = (d2_state_t *) user;
+	if (st && st->gpu)
+		egfx_gpu_2d_set_subviewport(st->gpu, fb_w, fb_h, vp_x, vp_y);
+}
+
 const egfx_provider_vtable_t egfx_provider_2d_vtable = {
 	.abi_version  = EGFX_ABI_VERSION,
 	.name         = "egfx-2d",

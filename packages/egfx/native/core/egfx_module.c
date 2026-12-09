@@ -566,6 +566,8 @@ abi_get_raw_handle (egfx_surface_t *surf, egfx_raw_window_handle_t *out)
 	if (!surf || atomic_load_explicit(&surf->destroyed, memory_order_acquire))
 		return false;
 	egfx_mutex_lock(&surf->mu);
+	if (!surf->native_container)
+		surf->external_swapchain = true;
 	egfx_host_t *h = surf->host;
 	egfx_mutex_unlock(&surf->mu);
 	return h && egfx_host_get_raw_handle(h, out);

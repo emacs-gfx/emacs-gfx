@@ -58,11 +58,16 @@ typedef struct {
 	void (*resize)(void *blitter, int phys_w, int phys_h);
 	void (*upload)(void *blitter, const uint8_t *rgba, int w, int h);
 	void (*set_present_mode)(void *blitter, egfx_fit_mode_t fit, egfx_filter_mode_t filter);
+	void (*set_subviewport)(void *blitter, int fb_w, int fb_h, int vp_x, int vp_y);
 	bool (*render)(void *blitter, int phys_w, int phys_h, const float clear_rgba[4]);
 	bool (*grab)(void *blitter, int w, int h, const float clear_rgba[4], uint8_t *dst_rgba);
 	void (*destroy)(void *blitter);
 } egfx_prov_blitter_ops_t;
 extern void egfx_core_set_pixel_blitter (const egfx_prov_blitter_ops_t *ops);
+extern void egfx_core_set_d2_subviewport (const egfx_provider_vtable_t *vtable,
+                                          void (*fn)(void *user, int fb_w, int fb_h,
+                                                     int vp_x, int vp_y));
+void egfx_d2_set_subviewport (void *user, int fb_w, int fb_h, int vp_x, int vp_y);
 
 /* Shared platform-neutral helpers (egfx_platform_common.c). */
 int egfx_font_stack_parse (const char *spec, egfx_font_entry_t *out, int cap);
@@ -121,6 +126,8 @@ void egfx_gpu_px_resize (egfx_gpu_px_t *g, int phys_w, int phys_h);
 void egfx_gpu_px_upload (egfx_gpu_px_t *g, const uint8_t *rgba, int w, int h);
 void egfx_gpu_px_set_present_mode (egfx_gpu_px_t *g, egfx_fit_mode_t fit,
                                    egfx_filter_mode_t filter);
+void egfx_gpu_px_set_subviewport (egfx_gpu_px_t *g, int fb_w, int fb_h,
+                                  int vp_x, int vp_y);
 bool egfx_gpu_px_render (egfx_gpu_px_t *g, int phys_w, int phys_h,
                          const float clear_rgba[4]);
 bool egfx_gpu_px_grab (egfx_gpu_px_t *g, int w, int h,
@@ -129,6 +136,8 @@ void egfx_gpu_px_destroy (egfx_gpu_px_t *g);
 
 egfx_gpu_2d_t *egfx_gpu_2d_create (const egfx_gpu_desc_t *gpu);
 void egfx_gpu_2d_resize (egfx_gpu_2d_t *g, int phys_w, int phys_h);
+void egfx_gpu_2d_set_subviewport (egfx_gpu_2d_t *g, int fb_w, int fb_h,
+                                  int vp_x, int vp_y);
 void egfx_gpu_2d_upload_shapes (egfx_gpu_2d_t *g, const float *packed, int count);
 void egfx_gpu_2d_patch_shape_row (egfx_gpu_2d_t *g, int idx, const float row36[36]);
 void egfx_gpu_2d_upload_groups (egfx_gpu_2d_t *g, const float *buf8, int count);
