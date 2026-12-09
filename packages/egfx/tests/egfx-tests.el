@@ -897,7 +897,32 @@
               ;; Second update sees matching SHA-256 and skips redundant native download
               (let ((nat-res2 (egfx-install-update 'egfx-audio)))
                 (should (null (plist-get nat-res2 :updated)))
-                (should (null (plist-get nat-res2 :native-installed))))))
+                (should (null (plist-get nat-res2 :native-installed))))
+              ;; Simulate macOS ad-hoc `codesign --force' mutating on-disk bytes after verify
+              (let ((system-type 'darwin)
+                    (orig-call (symbol-function 'call-process)))
+                (cl-letf (((symbol-function 'executable-find)
+                           (lambda (cmd &rest _)
+                             (if (equal cmd "codesign") "/usr/bin/codesign" nil)))
+                          ((symbol-function 'call-process)
+                           (lambda (prog &rest args)
+                             (if (equal prog "codesign")
+                                 (cond
+                                  ((member "-v" args) 1)
+                                  ((member "--force" args)
+                                   (let ((target (car (last args)))
+                                         (coding-system-for-write 'binary))
+                                     (with-temp-file target
+                                       (set-buffer-multibyte nil)
+                                       (insert nat-payload-v2 "SIGNED")))
+                                   0)
+                                  (t 0))
+                               (apply orig-call prog args)))))
+                  (let ((signed-dest (egfx-install-native 'egfx-audio t sha-v2)))
+                    (should (file-exists-p (concat signed-dest ".sha256")))
+                    (should (eq (plist-get (egfx-install-status 'egfx-audio) :native) 'ready))
+                    (let ((nat-res3 (egfx-install-update 'egfx-audio)))
+                      (should (null (plist-get nat-res3 :native-installed)))))))))
 
           ;; 5. `egfx-install-manage' takes full frame (single window) & renders `*EGFX Packages*' with Updated column
           (let ((mbuf (egfx-install-manage)))

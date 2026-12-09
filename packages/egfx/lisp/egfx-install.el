@@ -277,6 +277,40 @@ Optional URL is included in mismatch diagnostics."
                                 "")
                               actual expected)))))))
 
+(defun egfx--native-sha256-sidecar (file)
+  "Return sidecar digest file path associated with cached module FILE."
+  (concat file ".sha256"))
+
+(defun egfx--write-native-sha256-sidecar (file upstream-sha disk-sha)
+  "Record UPSTREAM-SHA and post-codesign DISK-SHA for FILE."
+  (let ((sidecar (egfx--native-sha256-sidecar file)))
+    (if (string= (downcase upstream-sha) (downcase disk-sha))
+        (when (file-exists-p sidecar)
+          (ignore-errors (delete-file sidecar)))
+      (let ((coding-system-for-write 'utf-8-unix))
+        (with-temp-file sidecar
+          (insert (downcase upstream-sha) " " (downcase disk-sha) "\n"))))))
+
+(defun egfx--native-module-matches-sha-p (file want-sha)
+  "Return non-nil when on-disk module FILE matches expected WANT-SHA.
+Accepts either an exact file SHA-256 match or a verified sidecar mapping from
+WANT-SHA to the current post-codesign file digest."
+  (when (and (stringp file) (file-exists-p file)
+             (stringp want-sha) (not (string-empty-p want-sha)))
+    (let ((want (downcase want-sha))
+          (disk (egfx--file-sha256 file)))
+      (or (string= disk want)
+          (let ((sidecar (egfx--native-sha256-sidecar file)))
+            (when (file-readable-p sidecar)
+              (let* ((parts (split-string
+                             (with-temp-buffer
+                               (insert-file-contents sidecar)
+                               (buffer-string))
+                             nil t)))
+                (and (= (length parts) 2)
+                     (string= (downcase (car parts)) want)
+                     (string= (downcase (cadr parts)) disk)))))))))
+
 (defun egfx--native-module-outdated-p (package &optional path)
   "Return non-nil when cached native module for PACKAGE mismatches SHA-256.
 Local source-built modules outside `egfx-native-cache-dir' are never flagged."
@@ -289,7 +323,7 @@ Local source-built modules outside `egfx-native-cache-dir' are never flagged."
       (let* ((entry (egfx--manifest-entry sym (egfx-native-platform)))
              (want (and entry (cdr (assoc "sha256" entry)))))
         (when (and (stringp want) (not (string-empty-p want)))
-          (not (string= (egfx--file-sha256 file) (downcase want))))))))
+          (not (egfx--native-module-matches-sha-p file want)))))))
 
 (defun egfx--manifest-entry (package platform)
   "Look up bundled `native/manifest.json' platform entry for PACKAGE on PLATFORM."
@@ -372,7 +406,7 @@ installed module file path."
                 (and (not force)
                      (file-exists-p dest)
                      (or (not (and (stringp want-sha) (not (string-empty-p want-sha))))
-                         (string= (egfx--file-sha256 dest) (downcase want-sha))))))
+                         (egfx--native-module-matches-sha-p dest want-sha)))))
     (if cache-valid-p
         (progn
           (message "egfx: %s already cached at %s" sym dest)
@@ -395,9 +429,12 @@ installed module file path."
               (signal (car last-err) (cdr last-err))
             (signal 'egfx-error
                     (list (format "No download URLs available for %s" sym)))))
-        (set-file-modes dest #o755)
-        (when (and (eq system-type 'darwin) (executable-find "codesign"))
-          (call-process "codesign" nil nil nil "--force" "--sign" "-" dest))
+        (let ((upstream-sha (egfx--file-sha256 dest)))
+          (set-file-modes dest #o755)
+          (when (and (eq system-type 'darwin) (executable-find "codesign"))
+            (unless (eql 0 (call-process "codesign" nil nil nil "-v" dest))
+              (call-process "codesign" nil nil nil "--force" "--sign" "-" dest)))
+          (egfx--write-native-sha256-sidecar dest upstream-sha (egfx--file-sha256 dest)))
         (when-let* ((state (gethash sym egfx--native-module-states)))
           (plist-put state :failed nil)
           (plist-put state :error nil))
