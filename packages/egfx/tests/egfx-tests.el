@@ -940,8 +940,22 @@
                 (should (null (plist-get nat-res2 :updated)))
                 (should (null (plist-get nat-res2 :native-installed))))
               ;; Simulate macOS ad-hoc `codesign --force' mutating on-disk bytes after verify
-              (let ((system-type 'darwin)
-                    (orig-call (symbol-function 'call-process)))
+              (let* ((system-type 'darwin)
+                     (darwin-plat (egfx-native-platform))
+                     (darwin-bin (expand-file-name
+                                  (format "egfx-audio-native-v1-%s.dylib" darwin-plat)
+                                  nat-dir))
+                     (orig-call (symbol-function 'call-process)))
+                (let ((coding-system-for-write 'binary))
+                  (with-temp-file darwin-bin
+                    (set-buffer-multibyte nil)
+                    (insert nat-payload-v2)))
+                (unless (equal plat darwin-plat)
+                  (with-temp-file (expand-file-name "native/manifest.json" audio-dir)
+                    (insert (json-encode
+                             `((modules . [((name . "egfx-audio-native")
+                                            (platforms . ((,(intern plat) . ((sha256 . ,sha-v2)))
+                                                          (,(intern darwin-plat) . ((sha256 . ,sha-v2))))))]))))))
                 (cl-letf (((symbol-function 'executable-find)
                            (lambda (cmd &rest _)
                              (if (equal cmd "codesign") "/usr/bin/codesign" nil)))

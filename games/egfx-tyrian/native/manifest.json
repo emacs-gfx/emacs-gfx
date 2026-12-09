@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "package": "egfx-tyrian",
+  "modules": [
+    {
+      "name": "egfx-tyrian-native",
+      "version": "1",
+      "description": "Zero-SDL native OpenTyrian vertical shoot-'em-up provider over egfx ABI v3 with AdLib OPL2 FM music & digital SFX.",
+      "platforms": {
+        "darwin-arm64": {
+          "file": "egfx-tyrian-native-v1-darwin-arm64.dylib",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-tyrian-native-v1-darwin-arm64.dylib"
+          ],
+          "sha256": "a6929dab514ea30f3b41b2be74d2a8a4b61d1740c61c6f19cc92ca95b227cff7",
+          "size": 680536
+        },
+        "darwin-x86_64": {
+          "file": "egfx-tyrian-native-v1-darwin-x86_64.dylib",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-tyrian-native-v1-darwin-x86_64.dylib"
+          ],
+          "sha256": "e291874532993ba56337f1add9cb10b46e437b882a11834eaf31b63770b15432",
+          "size": 745264
+        },
+        "linux-arm64": {
+          "file": "egfx-tyrian-native-v1-linux-arm64.so",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-tyrian-native-v1-linux-arm64.so"
+          ],
+          "sha256": "18a9f52145424cd2f85a44a1c76b3e0abcd9f5cface57f55a75d3ca1db3e2d52",
+          "size": 797176
+        },
+        "linux-x86_64": {
+          "file": "egfx-tyrian-native-v1-linux-x86_64.so",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-tyrian-native-v1-linux-x86_64.so"
+          ],
+          "sha256": "327330fda3e84440b569d53126c0c69e02852645d125efc42d76910b749d2e65",
+          "size": 789728
+        },
+        "windows-x86_64": {
+          "file": "egfx-tyrian-native-v1-windows-x86_64.dll",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-tyrian-native-v1-windows-x86_64.dll"
+          ],
+          "sha256": "a6a3e64ff60e463ccc705301b303f8e75f5b94b324fdf8733decb45ac41efbda",
+          "size": 839739
+        }
+      }
+    }
+  ]
+}
