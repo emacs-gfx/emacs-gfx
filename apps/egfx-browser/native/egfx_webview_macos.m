@@ -2386,8 +2386,8 @@ const char *
 egfx_wv_capabilities (void)
 {
 	if (@available(macOS 14.0, *))
-		return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,cookies,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools";
-	return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,cookies,user-agent,user-scripts,color-scheme,print,pdf,screenshot,devtools";
+		return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,cookies,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools,scroll-wheel";
+	return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,cookies,user-agent,user-scripts,color-scheme,print,pdf,screenshot,devtools,scroll-wheel";
 }
 
 static NSSet<NSString *> *
@@ -2903,9 +2903,11 @@ egfx_wv_scroll_wheel (egfx_wv_t *wv, double dx, double dy, bool page,
 		return false;
 	@autoreleasepool {
 		WKWebView *view = wv->webview;
-		if (!view.window || view.hidden)
+		if (!view.window || [view isHiddenOrHasHiddenAncestor])
 			return false;
 		NSSize size = view.bounds.size;
+		if (size.width <= 0.0 || size.height <= 0.0)
+			return false;
 		CGFloat zoom = view.pageZoom > 0 ? view.pageZoom : 1.0;
 		CGFloat px = page ? dx * size.width : dx * zoom;
 		CGFloat py = page ? dy * size.height : dy * zoom;
@@ -2915,6 +2917,7 @@ egfx_wv_scroll_wheel (egfx_wv_t *wv, double dx, double dy, bool page,
 			(int32_t) lround(-py), (int32_t) lround(-px), 0);
 		if (!cg)
 			return false;
+		CGEventSetFlags(cg, 0);
 		/* The event has no window, so AppKit reports its screen location
 		   as `locationInWindow'.  Put it at the target point in window
 		   coordinates, which is where WebKit then hit-tests.  CG locations
@@ -2922,12 +2925,13 @@ egfx_wv_scroll_wheel (egfx_wv_t *wv, double dx, double dy, bool page,
 		NSRect r = [view convertRect:view.bounds toView:nil];
 		NSPoint at = NSMakePoint(NSMidX(r), NSMidY(r));
 		if (x >= 0 && y >= 0) {
-			CGFloat vx = fmin(x * zoom, size.width - 1);
-			CGFloat vy = fmin(y * zoom, size.height - 1);
+			CGFloat vx = fmax(0.0, fmin(x * zoom, size.width - 1.0));
+			CGFloat vy = fmax(0.0, fmin(y * zoom, size.height - 1.0));
 			at = [view convertPoint:NSMakePoint(vx, view.isFlipped ? vy : size.height - vy)
 			                 toView:nil];
 		}
-		CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
+		NSScreen *primary = NSScreen.screens.firstObject;
+		CGFloat top = primary ? NSMaxY(primary.frame) : 0.0;
 		CGEventSetLocation(cg, CGPointMake(at.x, top - at.y));
 		NSEvent *ev = [NSEvent eventWithCGEvent:cg];
 		CFRelease(cg);
