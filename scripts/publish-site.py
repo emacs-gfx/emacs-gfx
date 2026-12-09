@@ -19,6 +19,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import archive_release
 import workspace_layout
 
 DEFAULT_REPO = "https://github.com/emacs-gfx/emacs-gfx.github.io.git"
@@ -169,8 +170,9 @@ def sync_and_publish(
     branch: str,
     yes: bool,
     short_sha: str,
+    allow_drift: bool = False,
 ) -> bool:
-    """Clone Pages repo into a temp directory, rsync dist, and preview or push.
+    """Clone Pages repo into a temp directory, verify immutability, rsync dist, and preview or push.
 
     Returns True when a new commit was pushed to origin, False otherwise.
     """
@@ -191,6 +193,14 @@ def sync_and_publish(
             ],
             timeout=180,
         )
+        local_manifest = dist_dir / "packages" / "manifest.json"
+        live_manifest = clone_dir / "packages" / "manifest.json"
+        if not allow_drift and local_manifest.is_file() and live_manifest.is_file():
+            report = archive_release.check_archive_drift(local_manifest, live_manifest)
+            if not report["ok"]:
+                raise RuntimeError(
+                    archive_release.format_drift_error(report, f"{repo} ({branch})")
+                )
         run_cmd(
             [
                 "rsync",
@@ -413,6 +423,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=10.0,
         help="Seconds between live verification retries (default: 10)",
     )
+    parser.add_argument(
+        "--allow-drift",
+        action="store_true",
+        help="Bypass immutable-archive SHA-256 drift check against live manifest.json (emergency only)",
+    )
     args = parser.parse_args(argv)
     if args.verify_only and args.yes:
         parser.error("--verify-only cannot be combined with --yes")
@@ -445,6 +460,7 @@ def main(argv: list[str] | None = None) -> int:
         branch=args.branch,
         yes=args.yes,
         short_sha=short_sha,
+        allow_drift=args.allow_drift,
     )
 
     if args.verify_live:

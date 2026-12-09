@@ -9,6 +9,7 @@
 
 (require 'ert)
 (require 'cl-lib)
+(require 'json)
 (require 'egfx)
 
 (defun egfx-test--solid-rgba (w h r g b &optional a)
@@ -777,6 +778,7 @@
          (package-selected-packages nil)
          (package-check-signature nil)
          (package--initialized nil)
+         (load-path (copy-sequence load-path))
          (egfx-install-archive-url archive-dir)
          (egfx-install-auto-native nil)
          (egfx-install-native-url nat-dir)
@@ -803,18 +805,33 @@
                     " (egfx . [(0 1 0) ((emacs (29 1))) \"Stub egfx\" single nil])\n"
                     " (egfx-audio . [(0 1 0) ((emacs (29 1)) (egfx (0 1 0))) \"Stub audio\" single nil])\n"
                     ")\n"))
+          (with-temp-file (expand-file-name "manifest.json" archive-dir)
+            (insert (json-encode
+                     `((schema . 1)
+                       (packages . [((name . "egfx")
+                                     (version . "0.1.0")
+                                     (updated . "2026-12-07T08:00:00Z")
+                                     (commit . "111111111111aaaa"))
+                                    ((name . "egfx-audio")
+                                     (version . "0.1.0")
+                                     (updated . "2026-12-08T09:15:00Z")
+                                     (commit . "ae18166abcdef012"))])))))
           ;; Create a fake local native binary in mirror dir
           (let ((coding-system-for-write 'binary))
             (with-temp-file nat-bin
               (set-buffer-multibyte nil)
               (insert nat-payload)))
 
-          ;; 1. `egfx-install-ensure' installs missing target + dependencies from local archive
+          ;; 1. `egfx-install-ensure' installs missing target + dependencies and caches manifest
           (let ((res (egfx-install-ensure '(egfx-audio))))
             (should (equal (plist-get res :installed) '(egfx-audio)))
             (should (null (plist-get res :already)))
             (should (package-installed-p 'egfx))
-            (should (package-installed-p 'egfx-audio)))
+            (should (package-installed-p 'egfx-audio))
+            (should (file-exists-p (expand-file-name "archives/egfx/manifest.json" elpa-dir)))
+            (let ((st (egfx-install-status 'egfx-audio)))
+              (should (equal (plist-get st :updated) "2026-12-08T09:15:00Z"))
+              (should (equal (plist-get st :commit) "ae18166abcdef012"))))
 
           ;; 2. Second `egfx-install-ensure' performs ZERO archive refresh when already installed
           (let ((refreshed nil))
@@ -849,7 +866,40 @@
             (should (equal (plist-get ures :updated) '(egfx-audio)))
             (should (equal (plist-get (egfx-install-status 'egfx-audio) :installed) "0.2.0")))
 
-          ;; 5. `egfx-install-manage' takes full frame (single window) & renders `*EGFX Packages*'
+          ;; 4b. Outdated native cache detection + selective SHA-256 refresh via `egfx-install-update'
+          (let* ((audio-lib (locate-library "egfx-audio"))
+                 (audio-dir (and audio-lib (file-name-directory audio-lib)))
+                 (nat-payload-v2 "FAKE-EGFX-AUDIO-NATIVE-BINARY-V2")
+                 (sha-v2 (with-temp-buffer
+                           (set-buffer-multibyte nil)
+                           (insert nat-payload-v2)
+                           (secure-hash 'sha256 (current-buffer)))))
+            (should (and audio-dir (file-in-directory-p audio-dir elpa-dir)))
+            (make-directory (expand-file-name "native" audio-dir) t)
+            (with-temp-file (expand-file-name "native/manifest.json" audio-dir)
+              (insert (json-encode
+                       `((modules . [((name . "egfx-audio-native")
+                                      (platforms . ((,(intern plat) . ((sha256 . ,sha-v2))))))])))))
+            ;; Cached V1 binary now mismatches V2 manifest -> reported as `outdated'
+            (let ((st-out (egfx-install-status 'egfx-audio)))
+              (should (eq (plist-get st-out :native) 'outdated))
+              (should (equal (plist-get st-out :runtime) "Update · native: n")))
+            ;; Publish V2 binary into local mirror and auto-refresh via `egfx-install-update'
+            (let ((coding-system-for-write 'binary))
+              (with-temp-file nat-bin
+                (set-buffer-multibyte nil)
+                (insert nat-payload-v2)))
+            (let ((egfx-install-auto-native t))
+              (let ((nat-res (egfx-install-update 'egfx-audio)))
+                (should (null (plist-get nat-res :updated)))
+                (should (assq 'egfx-audio (plist-get nat-res :native-installed)))
+                (should (eq (plist-get (egfx-install-status 'egfx-audio) :native) 'ready)))
+              ;; Second update sees matching SHA-256 and skips redundant native download
+              (let ((nat-res2 (egfx-install-update 'egfx-audio)))
+                (should (null (plist-get nat-res2 :updated)))
+                (should (null (plist-get nat-res2 :native-installed))))))
+
+          ;; 5. `egfx-install-manage' takes full frame (single window) & renders `*EGFX Packages*' with Updated column
           (let ((mbuf (egfx-install-manage)))
             (should (buffer-live-p mbuf))
             (should (eq (current-buffer) mbuf))
@@ -857,6 +907,15 @@
             (with-current-buffer mbuf
               (should (string-match-p "egfx-browser" (buffer-string)))
               (should (string-match-p "0\\.2\\.0" (buffer-string)))
+              (should (string-match-p "2026-12-08" (buffer-string)))
+              (should (cl-find "Updated" (append tabulated-list-format nil)
+                               :key #'car :test #'equal))
+              (save-excursion
+                (goto-char (point-min))
+                (should (search-forward "2026-12-08" nil t))
+                (let ((tip (get-text-property (match-beginning 0) 'help-echo)))
+                  (should (stringp tip))
+                  (should (string-match-p "Commit: ae18166abcde" tip))))
               (should (eq (car-safe mode-line-format) :eval))
               (should (string-match-p "EGFX Packages" (eval (cadr mode-line-format)))))
             (kill-buffer mbuf))

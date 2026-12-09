@@ -14,6 +14,7 @@
 (require 'cl-lib)
 (require 'json)
 (require 'package)
+(require 'parse-time)
 (require 'subr-x)
 (require 'tabulated-list)
 (require 'url)
@@ -254,15 +255,19 @@ Returns `(:ok BOOL :path PATH-OR-NIL :error ERR-OR-NIL :registered BOOL)'."
           dest)
       (when (file-exists-p tmp) (delete-file tmp)))))
 
+(defun egfx--file-sha256 (file)
+  "Return lowercase hex SHA-256 digest of FILE on disk."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally file)
+    (downcase (secure-hash 'sha256 (current-buffer)))))
+
 (defun egfx--verify-sha256 (file expected &optional url)
   "Verify FILE matches EXPECTED hex SHA-256 digest when EXPECTED is non-nil.
 Optional URL is included in mismatch diagnostics."
   (when (and (stringp expected) (not (string-empty-p expected)))
-    (let ((actual (with-temp-buffer
-                    (set-buffer-multibyte nil)
-                    (insert-file-contents-literally file)
-                    (secure-hash 'sha256 (current-buffer)))))
-      (unless (string= (downcase actual) (downcase expected))
+    (let ((actual (egfx--file-sha256 file)))
+      (unless (string= actual (downcase expected))
         (delete-file file)
         (signal 'egfx-error
                 (list (format "SHA-256 mismatch for %s%s (got %s, want %s). Update your Lisp package to match the latest GitHub Release or build locally with `make native'"
@@ -271,6 +276,20 @@ Optional URL is included in mismatch diagnostics."
                                   (format " from %s" url)
                                 "")
                               actual expected)))))))
+
+(defun egfx--native-module-outdated-p (package &optional path)
+  "Return non-nil when cached native module for PACKAGE mismatches SHA-256.
+Local source-built modules outside `egfx-native-cache-dir' are never flagged."
+  (let* ((sym (if (stringp package) (intern package) package))
+         (file (or path (ignore-errors (egfx-native-find-module sym))))
+         (cache-root (file-name-as-directory (expand-file-name (egfx-native-cache-dir)))))
+    (when (and (stringp file)
+               (file-exists-p file)
+               (file-in-directory-p (expand-file-name file) cache-root))
+      (let* ((entry (egfx--manifest-entry sym (egfx-native-platform)))
+             (want (and entry (cdr (assoc "sha256" entry)))))
+        (when (and (stringp want) (not (string-empty-p want)))
+          (not (string= (egfx--file-sha256 file) (downcase want))))))))
 
 (defun egfx--manifest-entry (package platform)
   "Look up bundled `native/manifest.json' platform entry for PACKAGE on PLATFORM."
@@ -320,33 +339,45 @@ manifest `urls' in ENTRY, and finally falls back to `egfx-native-module-url'."
      (delq nil (append (list override-url) manifest-urls (list fallback)))
      :test #'equal :from-end t)))
 
+(defun egfx-install--native-cache-path (package)
+  "Return canonical prebuilt native module cache file path for PACKAGE."
+  (pcase-let* ((`(,sym . ,spec) (egfx--native-package-spec package))
+               (ext (concat "." (egfx--module-extension)))
+               (mod (plist-get spec :module))
+               (ver (plist-get spec :version)))
+    (expand-file-name
+     (format "%s/%s/%s%s" sym ver mod ext)
+     (egfx-native-cache-dir))))
+
 (defun egfx-install-native (package &optional force expected-sha256)
   "Download and install the prebuilt native dynamic module for PACKAGE.
 When FORCE is non-nil (or with prefix arg), re-download even if cached.
-Tries mirror URLs from PACKAGE's bundled `native/manifest.json' in order before
-falling back to `egfx-native-module-url'.  Optional EXPECTED-SHA256 overrides
-any digest found in the manifest.  Returns installed module file path."
+Cached binaries whose SHA-256 differs from the bundled manifest are refreshed
+automatically even without FORCE.  Tries mirror URLs from PACKAGE's bundled
+`native/manifest.json' in order before falling back to `egfx-native-module-url'.
+Optional EXPECTED-SHA256 overrides any digest found in the manifest.  Returns
+installed module file path."
   (interactive
    (list (intern (completing-read
                   "Install prebuilt native module: "
                   (mapcar (lambda (e) (symbol-name (car e))) egfx-native-release-catalog)
                   nil t))
          current-prefix-arg))
-  (pcase-let* ((`(,sym . ,spec) (egfx--native-package-spec package))
+  (pcase-let* ((`(,sym . ,_spec) (egfx--native-package-spec package))
                (plat (egfx-native-platform))
-               (ext (concat "." (egfx--module-extension)))
-               (mod (plist-get spec :module))
-               (ver (plist-get spec :version))
-               (dest (expand-file-name
-                      (format "%s/%s/%s%s" sym ver mod ext)
-                      (egfx-native-cache-dir))))
-    (if (and (not force) (file-exists-p dest))
+               (dest (egfx-install--native-cache-path sym))
+               (entry (egfx--manifest-entry sym plat))
+               (want-sha (or expected-sha256 (and entry (cdr (assoc "sha256" entry)))))
+               (cache-valid-p
+                (and (not force)
+                     (file-exists-p dest)
+                     (or (not (and (stringp want-sha) (not (string-empty-p want-sha))))
+                         (string= (egfx--file-sha256 dest) (downcase want-sha))))))
+    (if cache-valid-p
         (progn
           (message "egfx: %s already cached at %s" sym dest)
           dest)
-      (let* ((entry (egfx--manifest-entry sym plat))
-             (urls (egfx--native-candidate-urls sym plat entry))
-             (want-sha (or expected-sha256 (and entry (cdr (assoc "sha256" entry)))))
+      (let* ((urls (egfx--native-candidate-urls sym plat entry))
              (downloaded nil)
              (last-err nil))
         (dolist (url urls)
@@ -411,6 +442,15 @@ remaining packages if one fails."
 (defvar egfx-install--restart-needed nil
   "Non-nil when an update replaced loaded Emacs GFX Lisp.")
 
+(defvar egfx-install--manifest-cache nil
+  "Cached archive `manifest.json' metadata alist keyed by package symbol.")
+
+(defvar egfx-install--manifest-source nil
+  "Key `(LOCATION . CACHE-FILE)' describing `egfx-install--manifest-cache'.")
+
+(defvar egfx-install--manifest-mtime nil
+  "Modification time of the file backing `egfx-install--manifest-cache'.")
+
 (defconst egfx-install--group-labels
   '((framework . "Framework")
     (application . "Application")
@@ -449,6 +489,132 @@ remaining packages if one fails."
       (ignore-errors (package-read-all-archive-contents)))
     loc))
 
+(defun egfx-install--manifest-cache-file ()
+  "Return local cache path for the `egfx' archive `manifest.json'."
+  (expand-file-name "archives/egfx/manifest.json" package-user-dir))
+
+(defun egfx-install--parse-manifest-file (file)
+  "Parse `manifest.json' FILE into an alist keyed by package symbol, or nil."
+  (when (and (stringp file) (file-readable-p file))
+    (condition-case nil
+        (let* ((json-object-type 'alist)
+               (json-array-type 'list)
+               (json-key-type 'string)
+               (data (json-read-file file))
+               (pkgs (and (listp data) (cdr (assoc "packages" data))))
+               (out nil))
+          (dolist (rec pkgs)
+            (when (listp rec)
+              (let ((name (cdr (assoc "name" rec))))
+                (when (and (stringp name) (not (string-empty-p name)))
+                  (push (cons (intern name)
+                              (list :version (cdr (assoc "version" rec))
+                                    :updated (cdr (assoc "updated" rec))
+                                    :commit (cdr (assoc "commit" rec))
+                                    :sha256 (cdr (assoc "sha256" rec))))
+                        out)))))
+          (nreverse out))
+      (error nil))))
+
+(defun egfx-install--sync-manifest (loc)
+  "Fetch or read `manifest.json' from archive location LOC into local cache.
+Failures are ignored so `package.el' operations stay resilient offline."
+  (let* ((cache-file (egfx-install--manifest-cache-file))
+         (parsed nil))
+    (condition-case nil
+        (if (string-match-p "\\`https?://" loc)
+            (let* ((url (concat (string-remove-suffix "/" loc) "/manifest.json"))
+                   (tmp (concat cache-file ".part")))
+              (make-directory (file-name-directory cache-file) t)
+              (when (file-exists-p tmp) (delete-file tmp))
+              (unwind-protect
+                  (progn
+                    (cond
+                     ((executable-find "curl")
+                      (let ((rc (call-process (executable-find "curl") nil nil nil
+                                              "-fsSL" "--connect-timeout" "8"
+                                              "--max-time" "15" "-o" tmp url)))
+                        (when (and (integerp rc) (= rc 0))
+                          (setq parsed (egfx-install--parse-manifest-file tmp)))))
+                     (t
+                      (let ((buf (url-retrieve-synchronously url t t 5)))
+                        (when (buffer-live-p buf)
+                          (unwind-protect
+                              (with-current-buffer buf
+                                (goto-char (point-min))
+                                (when (search-forward "\n\n" nil t)
+                                  (let ((coding-system-for-write 'utf-8-unix))
+                                    (write-region (point) (point-max) tmp nil 'silent))
+                                  (setq parsed (egfx-install--parse-manifest-file tmp))))
+                            (kill-buffer buf))))))
+                    (when parsed
+                      (rename-file tmp cache-file t)))
+                (when (file-exists-p tmp) (delete-file tmp))))
+          (let ((src (expand-file-name "manifest.json" loc)))
+            (when (file-readable-p src)
+              (setq parsed (egfx-install--parse-manifest-file src))
+              (when parsed
+                (make-directory (file-name-directory cache-file) t)
+                (copy-file src cache-file t)))))
+      (error nil))
+    (when parsed
+      (let* ((backing (if (string-match-p "\\`https?://" loc)
+                          cache-file
+                        (expand-file-name "manifest.json" loc)))
+             (attrs (and (file-exists-p backing) (file-attributes backing))))
+        (setq egfx-install--manifest-cache parsed
+              egfx-install--manifest-source (cons loc cache-file)
+              egfx-install--manifest-mtime (and attrs (file-attribute-modification-time attrs)))))
+    parsed))
+
+(defun egfx-install--manifest-package (sym)
+  "Return cached archive manifest metadata plist for SYM without network access."
+  (let* ((loc (egfx-install--archive-location))
+         (cache-file (egfx-install--manifest-cache-file))
+         (source-key (cons loc cache-file))
+         (backing (if (string-match-p "\\`https?://" loc)
+                      cache-file
+                    (let ((direct (expand-file-name "manifest.json" loc)))
+                      (if (file-readable-p direct) direct cache-file))))
+         (attrs (and (file-exists-p backing) (file-attributes backing)))
+         (mtime (and attrs (file-attribute-modification-time attrs))))
+    (unless (and (equal egfx-install--manifest-source source-key)
+                 (equal egfx-install--manifest-mtime mtime))
+      (setq egfx-install--manifest-source source-key
+            egfx-install--manifest-mtime mtime
+            egfx-install--manifest-cache (and mtime (egfx-install--parse-manifest-file backing))))
+    (cdr (assq sym egfx-install--manifest-cache))))
+
+(defun egfx-install--parse-iso-time (stamp)
+  "Parse ISO 8601 timestamp string STAMP into an Emacs time value, or nil."
+  (when (and (stringp stamp) (not (string-empty-p stamp)))
+    (ignore-errors (parse-iso8601-time-string stamp))))
+
+(defun egfx-install--format-updated-date (stamp)
+  "Format ISO 8601 STAMP as compact local date `YYYY-MM-DD', or `—' when absent."
+  (let ((parsed (egfx-install--parse-iso-time stamp)))
+    (cond
+     (parsed (format-time-string "%Y-%m-%d" parsed))
+     ((and (stringp stamp)
+           (string-match "\\`\\([0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\)" stamp))
+      (match-string 1 stamp))
+     (t "—"))))
+
+(defun egfx-install--format-updated-tooltip (stamp &optional commit)
+  "Format human-readable tooltip text for archive timestamp STAMP and COMMIT."
+  (let* ((parsed (egfx-install--parse-iso-time stamp))
+         (when-str (cond
+                    (parsed (format-time-string "%Y-%m-%d %H:%M %Z" parsed))
+                    ((and (stringp stamp) (not (string-empty-p stamp))) stamp)
+                    (t nil)))
+         (parts nil))
+    (when when-str
+      (push (format "Updated: %s" when-str) parts))
+    (when (and (stringp commit) (not (string-empty-p commit)))
+      (push (format "Commit: %s" (substring commit 0 (min 12 (length commit)))) parts))
+    (when parts
+      (mapconcat #'identity (nreverse parts) "\n"))))
+
 (defun egfx-install--refresh-archive ()
   "Refresh only the Emacs GFX archive index without clobbering other repos."
   (let ((loc (egfx-install--register-archive)))
@@ -458,6 +624,7 @@ remaining packages if one fails."
     ;; so `gnu', `melpa', `nongnu', and `etaf' stay populated in memory.
     (when (> (length package-archives) 1)
       (ignore-errors (package-read-all-archive-contents)))
+    (egfx-install--sync-manifest loc)
     t))
 
 (defun egfx-install--validate-package (package)
@@ -485,9 +652,10 @@ remaining packages if one fails."
       (visit package))
     (nreverse out)))
 
-(defun egfx-install--sync-native-for (packages &optional force)
+(defun egfx-install--sync-native-for (packages &optional force only-needed)
   "Install prebuilt native modules for PACKAGES and their `egfx' dependencies.
-Returns `(INSTALLED-ALIST . FAILED-ALIST)' without failing Lisp installation."
+When ONLY-NEEDED is non-nil and FORCE is nil, skips cached modules whose
+SHA-256 already matches the manifest.  Returns `(INSTALLED . FAILED)'."
   (let ((targets nil)
         (installed nil)
         (failed nil))
@@ -497,10 +665,15 @@ Returns `(INSTALLED-ALIST . FAILED-ALIST)' without failing Lisp installation."
                    (not (memq dep targets)))
           (push dep targets))))
     (dolist (sym (nreverse targets))
-      (condition-case err
-          (push (cons sym (egfx-install-native sym force)) installed)
-        (error
-         (push (cons sym (error-message-string err)) failed))))
+      (let* ((existing (and only-needed (not force)
+                            (ignore-errors (egfx-native-find-module sym))))
+             (skip-p (and existing
+                          (not (egfx--native-module-outdated-p sym existing)))))
+        (unless skip-p
+          (condition-case err
+              (push (cons sym (egfx-install-native sym force)) installed)
+            (error
+             (push (cons sym (error-message-string err)) failed))))))
     (cons (nreverse installed) (nreverse failed))))
 
 (defun egfx-install--live-descs (sym)
@@ -635,7 +808,7 @@ compatibility with Ivy, Vertico, Helm, and built-in completion."
         (user-error "No Emacs GFX package selected"))))
 
 (defun egfx-install-status (&optional package)
-  "Return installation and native-module status for PACKAGE or all targets.
+  "Return install, archive, and native-module status for PACKAGE or all targets.
 Does not perform network requests.  When PACKAGE is non-nil, returns a single
 plist; otherwise returns a list of plists in catalog order."
   (egfx-install--register-archive)
@@ -648,8 +821,11 @@ plist; otherwise returns a list of plists in catalog order."
              (let* ((spec (cdr (assq sym egfx-package-catalog)))
                     (inst-desc (egfx-install--newest-installed-desc sym))
                     (avail-desc (egfx-install--archive-desc sym))
+                    (manifest-rec (egfx-install--manifest-package sym))
                     (inst-ver (egfx-install--version-string inst-desc))
                     (avail-ver (egfx-install--version-string avail-desc))
+                    (updated-at (plist-get manifest-rec :updated))
+                    (commit (plist-get manifest-rec :commit))
                     (installed-p (not (null inst-desc)))
                     (source-file (unless installed-p
                                    (egfx-install--source-checkout-file sym)))
@@ -660,24 +836,33 @@ plist; otherwise returns a list of plists in catalog order."
                     (needs-native (and (plist-get spec :native) t))
                     (nat-path (when needs-native
                                 (ignore-errors (egfx-native-find-module sym))))
+                    (nat-outdated (and needs-native nat-path
+                                       (egfx--native-module-outdated-p sym nat-path)))
                     (nat-state (cond
                                 ((not needs-native) 'n/a)
+                                (nat-outdated 'outdated)
                                 (nat-path 'ready)
                                 (t 'missing)))
                     (active-p (or installed-p (not (null source-file))))
                     (runtime (cond
                               ((not active-p) "—")
                               ((eq nat-state 'ready) "Ready · native")
+                              ((eq nat-state 'outdated) "Update · native: n")
                               ((eq nat-state 'missing) "Ready · native: n")
                               (t "Ready")))
-                    (remedy (when (and active-p (eq nat-state 'missing))
-                              "Prebuilt native module missing: press `n' or run M-x egfx-install-native.")))
+                    (remedy (cond
+                             ((and active-p (eq nat-state 'outdated))
+                              "Prebuilt native module is outdated: press `n' or run M-x egfx-install-update.")
+                             ((and active-p (eq nat-state 'missing))
+                              "Prebuilt native module missing: press `n' or run M-x egfx-install-native."))))
                (list :package sym
                      :group (plist-get spec :group)
                      :installed inst-ver
                      :installed-p installed-p
                      :source-path source-file
                      :available avail-ver
+                     :updated updated-at
+                     :commit commit
                      :upgrade-p upgrade-p
                      :update upgrade-p
                      :native nat-state
@@ -801,13 +986,19 @@ network requests and returns immediately.  Returns a plist with `:installed',
 (defun egfx-install--format-update-summary (report)
   "Format a concise one-line status headline for `egfx-install-update' REPORT."
   (let ((updated (plist-get report :updated))
+        (native-updated (mapcar #'car (plist-get report :native-installed)))
         (failed (plist-get report :failed))
+        (nat-failed (plist-get report :native-failed))
         (restart (plist-get report :restart)))
-    (format "EGFX: %s%s%s"
-            (if updated
-                (format "updated %s" (mapconcat #'symbol-name updated ", "))
-              "no updates")
+    (format "EGFX: %s%s%s%s"
+            (cond
+             (updated
+              (format "updated %s" (mapconcat #'symbol-name updated ", ")))
+             (native-updated
+              (format "updated native %s" (mapconcat #'symbol-name native-updated ", ")))
+             (t "no updates"))
             (if failed (format "; %d failed" (length failed)) "")
+            (if nat-failed (format "; %d native failed" (length nat-failed)) "")
             (if restart "; restart Emacs to reload updated Lisp" ""))))
 
 (defun egfx-install-update (&optional package)
@@ -865,8 +1056,8 @@ directories, and refreshes prebuilt native modules when
                (push (cons pkg (error-message-string err)) failed))))))
       (setq updated (nreverse updated)
             failed (nreverse failed))
-      (let* ((nat (if (and egfx-install-auto-native updated)
-                      (egfx-install--sync-native-for updated t)
+      (let* ((nat (if egfx-install-auto-native
+                      (egfx-install--sync-native-for targets nil t)
                     (cons nil nil)))
              (report (list :updated updated
                            :failed failed
@@ -1032,12 +1223,14 @@ When NO-CONFIRM is non-nil, skips interactive confirmation."
   (let* ((mode (cond ((>= total-width 112) 'wide)
                      ((>= total-width 86) 'compact)
                      (t 'narrow)))
+         (show-updated (eq mode 'wide))
          (gutter (if (eq mode 'narrow) 0 1))
          (h-status (if (eq mode 'narrow) "St" "Status"))
          (h-target "Target")
          (h-group (if (eq mode 'wide) "Group" "Grp"))
          (h-inst (if (eq mode 'wide) "Installed" "Inst"))
          (h-avail (if (eq mode 'wide) "Available" "Avail"))
+         (h-updated "Updated")
          (h-run (if (eq mode 'narrow) "Run" "Runtime"))
          (h-deps (if (eq mode 'narrow) "Deps" "Depends on"))
          (max-w (lambda (fn floor)
@@ -1062,6 +1255,12 @@ When NO-CONFIRM is non-nil, skips interactive confirmation."
                                             (plist-get s :available)
                                             (plist-get s :update))))
                            (string-width h-avail)))
+         (updated-c (when show-updated
+                      (funcall max-w
+                               (lambda (s)
+                                 (string-width (egfx-install--format-updated-date
+                                                (plist-get s :updated))))
+                               (string-width h-updated))))
          (run-nat (funcall max-w
                            (lambda (s) (string-width (or (plist-get s :runtime) "—")))
                            (string-width h-run)))
@@ -1078,13 +1277,17 @@ When NO-CONFIRM is non-nil, skips interactive confirmation."
                                     (string-width (mapconcat #'symbol-name deps " · "))
                                   1)))
                             (string-width h-deps)))
-         ;; Tabulated-list adds 1 left padding + 6 inter-column spaces + 1 right safety cell.
-         (budget (max 48 (- total-width 8)))
+         (headers (if show-updated
+                      (list h-status h-target h-group h-inst h-avail h-updated h-run h-deps)
+                    (list h-status h-target h-group h-inst h-avail h-run h-deps)))
+         ;; Tabulated-list adds 1 left padding + (N - 1) inter-column spaces + 1 right safety cell.
+         (budget (max 48 (- total-width (+ 1 (length headers)))))
          (status-w (+ status-c gutter))
          (group-w (+ group-c gutter))
          (inst-w (+ inst-c gutter))
          (avail-w (+ avail-c gutter))
-         (fixed (+ status-w group-w inst-w avail-w))
+         (updated-w (if show-updated (+ updated-c gutter) 0))
+         (fixed (+ status-w group-w inst-w avail-w updated-w))
          (flex (max 28 (- budget fixed)))
          (run-want (+ run-nat gutter))
          (target-want (+ target-nat gutter))
@@ -1116,10 +1319,13 @@ When NO-CONFIRM is non-nil, skips interactive confirmation."
           (setq target-w (+ target-w t-share t-extra)
                 deps-w (+ deps-w d-add (max 0 (- leftover t-extra)))))))
     (list :mode mode
+          :show-updated show-updated
           :width total-width
           :gutter gutter
-          :headers (list h-status h-target h-group h-inst h-avail h-run h-deps)
-          :widths (list status-w target-w group-w inst-w avail-w run-w deps-w)
+          :headers headers
+          :widths (if show-updated
+                      (list status-w target-w group-w inst-w avail-w updated-w run-w deps-w)
+                    (list status-w target-w group-w inst-w avail-w run-w deps-w))
           :target-max (max 8 (- target-w gutter))
           :runtime-max (max 5 (- run-w gutter))
           :deps-max (max 6 deps-w))))
@@ -1203,12 +1409,36 @@ When NO-CONFIRM is non-nil, skips interactive confirmation."
          (full (egfx-install--manage-group-text status 'wide)))
     (egfx-install--manage-with-tooltip text (format "Group: %s" full))))
 
-(defun egfx-install--manage-version-cell (version &optional update)
-  "Return a version cell for VERSION, highlighting UPDATE availability."
-  (let ((ver (or version "—")))
-    (if update
-        (concat (propertize ver 'face 'font-lock-keyword-face) " ↑")
-      (propertize ver 'face 'shadow))))
+(defun egfx-install--manage-version-cell (version &optional update tooltip)
+  "Return a version cell for VERSION with UPDATE highlight and TOOLTIP."
+  (let* ((ver (or version "—"))
+         (text (if update
+                   (concat (propertize ver 'face 'font-lock-keyword-face) " ↑")
+                 (propertize ver 'face 'shadow))))
+    (egfx-install--manage-with-tooltip text tooltip)))
+
+(defun egfx-install--manage-updated-cell (status)
+  "Return the Updated cell for STATUS with timestamp and commit tooltip."
+  (let* ((stamp (plist-get status :updated))
+         (commit (plist-get status :commit))
+         (text (egfx-install--format-updated-date stamp))
+         (tip (or (egfx-install--format-updated-tooltip stamp commit)
+                  "Press `g' to refresh archive metadata.")))
+    (egfx-install--manage-with-tooltip (propertize text 'face 'shadow) tip)))
+
+(defun egfx-install--manage-available-tooltip (status)
+  "Return tooltip string for the Available column of STATUS."
+  (let* ((avail (plist-get status :available))
+         (updated-tip (egfx-install--format-updated-tooltip
+                       (plist-get status :updated)
+                       (plist-get status :commit)))
+         (parts nil))
+    (when avail
+      (push (format "Available: %s" avail) parts))
+    (when updated-tip
+      (push updated-tip parts))
+    (when parts
+      (mapconcat #'identity (nreverse parts) "\n"))))
 
 (defun egfx-install--manage-runtime-cell (status layout)
   "Return the runtime/native cell for STATUS fitted to LAYOUT with tooltip."
@@ -1224,6 +1454,9 @@ When NO-CONFIRM is non-nil, skips interactive confirmation."
                     runtime
                   (truncate-string-to-width runtime max-w nil nil "…")))
          (tip (cond
+               ((and remedy npath)
+                (format "%s\n%s\nNative module: %s\nPress ? for full diagnostics."
+                        runtime remedy npath))
                (npath (format "%s\nNative module: %s\nPress ? for full diagnostics."
                               runtime npath))
                (remedy (format "%s\n%s\nPress ? for full diagnostics."
@@ -1249,20 +1482,28 @@ When NO-CONFIRM is non-nil, skips interactive confirmation."
 
 (defun egfx-install--manage-entries ()
   "Build `tabulated-list-entries' for `*EGFX Packages*'."
-  (let ((layout (or egfx-install--manage-layout
-                    (egfx-install--manage-apply-layout))))
+  (let* ((layout (or egfx-install--manage-layout
+                     (egfx-install--manage-apply-layout)))
+         (show-updated (plist-get layout :show-updated)))
     (mapcar
      (lambda (status)
-       (list (plist-get status :package)
-             (vector (egfx-install--manage-status-cell status layout)
-                     (egfx-install--manage-target-cell status layout)
-                     (egfx-install--manage-group-cell status layout)
-                     (egfx-install--manage-version-cell (plist-get status :installed)
-                                                        (plist-get status :update))
-                     (egfx-install--manage-version-cell (plist-get status :available)
-                                                        (plist-get status :update))
-                     (egfx-install--manage-runtime-cell status layout)
-                     (egfx-install--manage-dependency-cell status layout))))
+       (let ((c-status (egfx-install--manage-status-cell status layout))
+             (c-target (egfx-install--manage-target-cell status layout))
+             (c-group (egfx-install--manage-group-cell status layout))
+             (c-inst (egfx-install--manage-version-cell (plist-get status :installed)
+                                                        (plist-get status :update)))
+             (c-avail (egfx-install--manage-version-cell
+                       (plist-get status :available)
+                       (plist-get status :update)
+                       (egfx-install--manage-available-tooltip status)))
+             (c-run (egfx-install--manage-runtime-cell status layout))
+             (c-deps (egfx-install--manage-dependency-cell status layout)))
+         (list (plist-get status :package)
+               (if show-updated
+                   (vector c-status c-target c-group c-inst c-avail
+                           (egfx-install--manage-updated-cell status)
+                           c-run c-deps)
+                 (vector c-status c-target c-group c-inst c-avail c-run c-deps)))))
      (egfx-install--manage-statuses))))
 
 (defconst egfx-install--manage-keys
@@ -1495,12 +1736,13 @@ Keys: `i' install, `n' native module (`C-u' force), `u' update, `U' update all,
   :keymap egfx-install--manage-mode-map
   (setq tabulated-list-format
         [("Status" 15 t)
-         ("Target" 48 t)
+         ("Target" 42 t)
          ("Group" 12 t)
          ("Installed" 10 t)
          ("Available" 10 t)
+         ("Updated" 11 t)
          ("Runtime" 18 t)
-         ("Depends on" 30 t)])
+         ("Depends on" 24 t)])
   (setq tabulated-list-padding 1)
   (setq tabulated-list-sort-key nil)
   (setq tabulated-list-entries #'egfx-install--manage-entries)

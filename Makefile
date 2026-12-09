@@ -9,7 +9,7 @@ PACKAGES_FROM_WS := $(shell $(PYTHON) -c 'import json; d = json.load(open("works
 PACKAGES := $(if $(strip $(PACKAGES_FROM_WS)),$(PACKAGES_FROM_WS),packages/egfx packages/egfx-audio packages/egfx-wgpu apps/egfx-browser games/egfx-game games/egfx-retro games/egfx-doom games/egfx-bevy games/egfx-arcade)
 NATIVE_PACKAGES := $(strip $(foreach dir,$(PACKAGES),$(if $(wildcard $(dir)/native/Makefile),$(dir))))
 
-.PHONY: all check compile test native clean autoloads archive site-build site-dev site-publish site-publish-preview
+.PHONY: all check compile test native clean autoloads archive archive-drift archive-bump site-build site-dev site-publish site-publish-preview
 
 all: check
 
@@ -42,6 +42,12 @@ autoloads:
 
 archive:
 	$(PYTHON) scripts/build-elpa-archive.py --out "$(SITE_DIST)/packages" --emacs "$(EMACS)" --verify
+
+archive-drift:
+	$(PYTHON) scripts/archive_release.py drift
+
+archive-bump:
+	$(PYTHON) scripts/archive_release.py bump --write
 
 site-build:
 	npm --prefix site run build
