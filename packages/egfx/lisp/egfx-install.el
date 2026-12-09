@@ -46,8 +46,17 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
      :summary "Cross-platform native WebView browser")
     (egfx-arcade
      :group application :native nil :open egfx-arcade :doctor nil
-     :deps (egfx egfx-game egfx-retro egfx-doom egfx-tyrian)
+     :deps (egfx egaf egfx-game egfx-retro egfx-doom egfx-tyrian)
      :summary "Unified Emacs GFX game hub & boutique arcade")
+    (egaf-monitor
+     :group application :native nil :open egaf-monitor :doctor nil :deps (egfx egaf)
+     :summary "Cross-host real-time system & Emacs telemetry monitor")
+    (egaf-mesh
+     :group application :native nil :open egaf-mesh-sidebar :doctor nil :deps (egfx egaf egfx-mesh)
+     :summary "Multi-machine persistent terminal, Dired & web workspace sidebar")
+    (egaf-netease
+     :group application :native nil :open egaf-netease :doctor nil :deps (egfx egaf)
+     :summary "Declarative GPU NetEase Cloud Music desktop player")
     (egfx-retro
      :group engine :native t :open egfx-retro-demo :doctor egfx-retro-doctor :deps (egfx egfx-game)
      :summary "Native libretro multi-system emulator host")
@@ -63,6 +72,12 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
     (egfx
      :group framework :native t :open egfx-doctor :doctor egfx-doctor :deps nil
      :summary "Hardware-accelerated canvas & native container host")
+    (egaf
+     :group framework :native nil :open egaf-monitor :doctor nil :deps (egfx)
+     :summary "Emacs Graphical Application Framework (reactive GPU UI & Text-DOM)")
+    (egfx-mesh
+     :group framework :native nil :open egfx-mesh :doctor nil :deps (egfx egaf)
+     :summary "Multi-machine persistent GPU terminal, /mesh: VFS & P2P runtime")
     (egfx-audio
      :group framework :native t :open nil :doctor egfx-audio-doctor :deps nil
      :summary "Cross-platform zero-dependency native PCM audio")

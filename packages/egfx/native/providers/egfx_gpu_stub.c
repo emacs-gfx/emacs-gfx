@@ -44,10 +44,11 @@ bool egfx_gpu_2d_begin_frame (egfx_gpu_2d_t *g, int w, int h,
 void egfx_gpu_2d_draw_shapes (egfx_gpu_2d_t *g, int w, int h, float scale, int base_idx, int count)
 { (void) g; (void) w; (void) h; (void) scale; (void) base_idx; (void) count; }
 void egfx_gpu_2d_draw_image (egfx_gpu_2d_t *g, uint32_t img_handle, int w, int h, float scale,
-                             const float rect[4], float radius, float opacity, const float clip[4])
+                             const float rect[4], float radius, float opacity,
+                             float angle, const float clip[4])
 {
 	(void) g; (void) img_handle; (void) w; (void) h; (void) scale;
-	(void) rect; (void) radius; (void) opacity; (void) clip;
+	(void) rect; (void) radius; (void) opacity; (void) angle; (void) clip;
 }
 void egfx_gpu_2d_draw_labels (egfx_gpu_2d_t *g, int w, int h, float scale,
                               const float *inst16, int count)

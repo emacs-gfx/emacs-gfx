@@ -390,14 +390,15 @@ egfx_text_measure (const char *utf8, float size_px, const char *family,
 }
 
 bool
-egfx_text_rasterize_ex (const char *utf8, float size_px, const char *family,
-                        uint32_t flags, const float *fg_rgb,
+egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
+                        const char *family, uint32_t flags, const float *fg_rgb,
                         uint8_t **out_rgba, int *out_w, int *out_h,
                         bool *out_is_color)
 {
 	if (!utf8 || !utf8[0] || !out_rgba || !out_w || !out_h)
 		return false;
 	if (out_is_color) *out_is_color = false;
+	float phys_sz = size_px * (scale > 0.25f ? scale : 1.0f);
 
 	pthread_once(&g_lx_init_once, lx_media_init_once);
 	if (!g_lxm.has_text)
@@ -405,7 +406,7 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, const char *family,
 
 	pthread_mutex_lock(&g_lx_text_mu);
 
-	void *desc = lx_make_font_desc(family, size_px, flags);
+	void *desc = lx_make_font_desc(family, phys_sz, flags);
 	void *layout = desc ? g_lxm.pango_layout_new(g_lxm.measure_ctx) : NULL;
 	if (!desc || !layout) {
 		if (desc) g_lxm.pango_font_description_free(desc);
@@ -463,7 +464,7 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, const char *family,
 	g_lxm.cairo_move_to(cr, pad + left_extra, pad);
 	g_lxm.pango_cairo_show_layout(cr, layout);
 
-	double thick = size_px >= 24.0f ? 2.0 : 1.0;
+	double thick = phys_sz >= 24.0f ? 2.0 : 1.0;
 	if (flags & EGFX_TEXT_UNDERLINE) {
 		double uy = pad + asc + fmax(1.5, dsc * 0.45);
 		if (uy + thick > (double) h) uy = fmax(0.0, (double) h - thick);

@@ -1050,6 +1050,29 @@
       (let ((res (egfx--detect-child-frame-occlusion nil parent)))
         (should (equal res '(:holes ((1822.0 58.0 726.0 152.0)))))))))
 
+(ert-deftest egfx-test-scene-four-corner-radii-packing ()
+  ;; Independent 4-corner radii `(tl tr br bl)' pack into `shape[5..8]' with
+  ;; sentinel `shape[9] = -1.0', while uniform 4-tuples normalize to scalar `r'.
+  (let ((fvec (make-vector 64 0.0)))
+    (egfx--scene-write-shape-row
+     fvec 0 :box '(:x 10 :y 20 :w 120 :h 60 :radius (18 4 12 0) :fill "#38bdf8"))
+    (should (= (aref fvec 0) 2.0))
+    (should (= (aref fvec 5) 18.0))
+    (should (= (aref fvec 6) 4.0))
+    (should (= (aref fvec 7) 12.0))
+    (should (= (aref fvec 8) 0.0))
+    (should (= (aref fvec 9) -1.0))
+    (egfx--scene-write-shape-row
+     fvec 32 :box '(:x 0 :y 0 :w 80 :h 40 :radius (14 14 14 14) :fill "#ffffff"))
+    (should (= (aref fvec 32) 2.0))
+    (should (= (aref fvec 37) 0.0))
+    (should (= (aref fvec 41) 14.0)))
+  (egfx-with-canvas (cv :in 'detached :backend 'mock :width 320 :height 200)
+    (should (egfx-scene-apply
+             cv '((:clear)
+                  (:box 1 :x 10 :y 10 :w 100 :h 50 :radius (16 4 16 4)
+                        :fill "#1e293b" :stroke "#38bdf8" :line-width 1.5))))))
+
 (ert-deftest egfx-test-tooltip-suppression-over-native-surface-and-holes ()
   ;; Emacs tooltips must work on header-line chrome and visible child-frame
   ;; overlays (occlusion holes), but cancel immediately over active native
@@ -1297,5 +1320,34 @@
             (should dep-pos)
             (should (< dep-pos pkg-pos))))))))
 
+(ert-deftest egfx-test-image-rotation-and-dominant-color ()
+  ;; Image scene ops pack 11 floats with radians rotation in slot 10, and
+  ;; `egfx-image-dominant-color' returns nil safely on mock/unreadable inputs.
+  (egfx-with-canvas (cv :in 'detached :backend 'mock :width 320 :height 200)
+    (should (egfx-scene-apply
+             cv '((:clear)
+                  (:image 10 :x 20 :y 30 :w 120 :h 120 :radius 60
+                          :rotation 90.0 :opacity 1.0 :file "/tmp/cover.png"))))
+    (should-not (egfx-image-dominant-color cv "/tmp/nonexistent-egfx-cover.png")))
+  ;; Verify exact binary float layout (11 floats, radians in slot 10) for native-gpu.
+  (egfx-with-canvas (cv :in 'detached :backend 'mock :width 320 :height 200)
+    (let* ((captured-fbuf nil)
+           (surf (egfx-canvas-surface cv))
+           (orig-be (egfx-surface-backend surf)))
+      (unwind-protect
+          (cl-letf (((symbol-function 'egfx--surface-call)
+                     (lambda (_s method _obuf fbuf _sbin)
+                       (when (eq method 'scene-apply)
+                         (setq captured-fbuf fbuf))
+                       t)))
+            (setf (egfx-surface-backend surf) 'native-gpu)
+            (egfx-scene-apply
+             cv '((:image 42 :x 10 :y 20 :w 100 :h 100 :radius 50
+                          :rotation 180.0 :blur 32.0 :opacity 0.9 :file "/tmp/disc.png")))
+            (should (vectorp captured-fbuf))
+            (should (= (length captured-fbuf) 12))
+            (should (< (abs (- (aref captured-fbuf 10) float-pi)) 0.001))
+            (should (= (aref captured-fbuf 11) 32.0)))
+        (setf (egfx-surface-backend surf) orig-be)))))
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

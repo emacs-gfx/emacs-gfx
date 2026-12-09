@@ -25,7 +25,7 @@
 
 #define EGFX_MTL_INFLIGHT    3
 #define EGFX_MTL_ATLAS_SIZE  2048
-#define EGFX_MTL_IMG_SLOTS   128
+#define EGFX_MTL_IMG_SLOTS   (EGFX_2D_IMG_CACHE_CAP + 32)
 #define EGFX_MTL_PATCH_RING  128
 
 /* -------------------------------------------------------------------------
@@ -201,6 +201,14 @@ static NSString *const k_egfx_msl_src = @
 "  return min(max(q.x, q.y), 0.0f) + length(max(q, 0.0f)) - r;\n"
 "}\n"
 "\n"
+"static inline float sdRoundBox4(float2 p, float2 b, float4 r4) {\n"
+"  float r = (p.x > 0.0f) ? ((p.y > 0.0f) ? r4.z : r4.y)\n"
+"                         : ((p.y > 0.0f) ? r4.w : r4.x);\n"
+"  r = min(max(r, 0.0f), min(b.x, b.y));\n"
+"  float2 q = abs(p) - b + r;\n"
+"  return min(max(q.x, q.y), 0.0f) + length(max(q, 0.0f)) - r;\n"
+"}\n"
+"\n"
 "static inline float sdSegment(float2 p, float2 a, float2 b) {\n"
 "  float2 pa = p - a, ba = b - a;\n"
 "  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);\n"
@@ -309,8 +317,12 @@ static NSString *const k_egfx_msl_src = @
 "  if (kind == 1 || kind == 2) {\n"
 "    float2 half_sz = float2(c0.w, c1.x) * 0.5f;\n"
 "    float2 center = float2(c0.y, c0.z) + half_sz;\n"
-"    float r = (kind == 2) ? min(c2.y, min(half_sz.x, half_sz.y)) : 0.0f;\n"
-"    d = sdRoundBox(v_px - center, half_sz, r);\n"
+"    if (kind == 2 && c2.y < 0.0f) {\n"
+"      d = sdRoundBox4(v_px - center, half_sz, float4(c1.y, c1.z, c1.w, c2.x));\n"
+"    } else {\n"
+"      float r = (kind == 2) ? min(c2.y, min(half_sz.x, half_sz.y)) : 0.0f;\n"
+"      d = sdRoundBox(v_px - center, half_sz, r);\n"
+"    }\n"
 "  } else if (kind == 3) {\n"
 "    d = length(v_px - float2(c0.y, c0.z)) - c0.w;\n"
 "  } else if (kind == 4) {\n"
@@ -351,7 +363,7 @@ static NSString *const k_egfx_msl_src = @
 "  float  scale;\n"
 "  float  radius;\n"
 "  float  opacity;\n"
-"  float  _pad0;\n"
+"  float  angle;\n"
 "  float  _pad1;\n"
 "  float  _pad2;\n"
 "};\n"
@@ -360,6 +372,7 @@ static NSString *const k_egfx_msl_src = @
 "  float4 pos [[position]];\n"
 "  float2 uv;\n"
 "  float2 px;\n"
+"  float2 local;\n"
 "};\n"
 "\n"
 "vertex ImgOut img_vs(uint vid [[vertex_id]],\n"
@@ -368,8 +381,19 @@ static NSString *const k_egfx_msl_src = @
 "                    (vid & 2u) ? 1.0f : 0.0f);\n"
 "  ImgOut o;\n"
 "  o.uv = c;\n"
-"  float2 lp = u.rect.xy + c * u.rect.zw;\n"
+"  float2 half_sz = u.rect.zw * 0.5f;\n"
+"  float2 center = u.rect.xy + half_sz;\n"
+"  float2 local_off = (c - 0.5f) * u.rect.zw;\n"
+"  float2 rot_off = local_off;\n"
+"  if (abs(u.angle) > 1e-5f) {\n"
+"    float ca = cos(u.angle);\n"
+"    float sa = sin(u.angle);\n"
+"    rot_off = float2(local_off.x * ca - local_off.y * sa,\n"
+"                     local_off.x * sa + local_off.y * ca);\n"
+"  }\n"
+"  float2 lp = center + rot_off;\n"
 "  o.px = lp;\n"
+"  o.local = local_off;\n"
 "  float2 ndc = (lp * u.scale / max(u.res, float2(1.0f))) * 2.0f - 1.0f;\n"
 "  ndc.y = -ndc.y;\n"
 "  o.pos = float4(ndc, 0.0f, 1.0f);\n"
@@ -389,9 +413,8 @@ static NSString *const k_egfx_msl_src = @
 "  float mask = u.opacity;\n"
 "  if (u.radius > 0.0f) {\n"
 "    float2 half_sz = u.rect.zw * 0.5f;\n"
-"    float2 center = u.rect.xy + half_sz;\n"
 "    float r = min(u.radius, min(half_sz.x, half_sz.y));\n"
-"    float d = sdRoundBox(in.px - center, half_sz, r);\n"
+"    float d = sdRoundBox(in.local, half_sz, r);\n"
 "    float aa = 0.75f / max(u.scale, 1.0f);\n"
 "    mask *= 1.0f - smoothstep(-aa, aa, d);\n"
 "  }\n"
@@ -745,8 +768,15 @@ mtl_px_encode (egfx_gpu_px_t *m, id<MTLTexture> target, bool is_rgba_rt,
 		     mipmapLevel:0];
 		return true;
 	}
-	if (drawable)
+	if (drawable) {
+		if (m->layer && m->layer.presentsWithTransaction) {
+			[cmd commit];
+			[cmd waitUntilScheduled];
+			[drawable present];
+			return true;
+		}
 		[cmd presentDrawable:drawable];
+	}
 	[cmd commit];
 	return true;
 }
@@ -817,7 +847,8 @@ typedef struct {
 	float scale;
 	float radius;
 	float opacity;
-	float pad[3];
+	float angle;
+	float pad[2];
 } mtl_img_uniforms_t;
 
 typedef struct {
@@ -1227,7 +1258,7 @@ void
 egfx_gpu_2d_draw_image (egfx_gpu_2d_t *m, uint32_t img_handle,
                         int phys_w, int phys_h, float scale,
                         const float rect[4], float radius,
-                        float opacity, const float clip[4])
+                        float opacity, float angle, const float clip[4])
 {
 	if (!m || !m->in_frame || !m->cur_enc || img_handle == 0 || img_handle > EGFX_MTL_IMG_SLOTS)
 		return;
@@ -1243,6 +1274,7 @@ egfx_gpu_2d_draw_image (egfx_gpu_2d_t *m, uint32_t img_handle,
 	u.scale = scale;
 	u.radius = radius;
 	u.opacity = opacity;
+	u.angle = angle;
 	id<MTLRenderCommandEncoder> enc = m->cur_enc;
 	if (m->last_pipe_kind != 2) {
 		[enc setRenderPipelineState:m->frame_offscreen ? m->sh->img_rgba : m->sh->img_bgra];
@@ -1337,8 +1369,15 @@ egfx_gpu_2d_end_frame (egfx_gpu_2d_t *m, uint8_t *grab_dst_rgba,
 			     mipmapLevel:0];
 			return true;
 		}
-		if (drawable)
+		if (drawable) {
+			if (m->layer && m->layer.presentsWithTransaction) {
+				[cmd commit];
+				[cmd waitUntilScheduled];
+				[drawable present];
+				return true;
+			}
 			[cmd presentDrawable:drawable];
+		}
 		[cmd commit];
 		return true;
 	}

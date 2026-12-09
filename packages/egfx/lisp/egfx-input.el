@@ -30,7 +30,8 @@
   '(pointer-move pointer-down pointer-up pointer-leave wheel pinch
                  key-down key-up focus-in focus-out
                  gamepad-connected gamepad-disconnected
-                 gamepad-button-down gamepad-button-up gamepad-axis)
+                 gamepad-button-down gamepad-button-up gamepad-axis
+                 text-input ime-preedit)
   "Built-in OS input event types normalized from C.")
 
 (defconst egfx--hid-key-names
@@ -117,6 +118,8 @@ KEY-SYM is a canonical key symbol such as `a', `\\1', `minus', `up', or
           ('wheel
            (append ev (list :dx (plist-get raw :dx)
                             :dy (plist-get raw :dy)
+                            :code code
+                            :precise (eq code 1)
                             :phase phase)))
           ('pinch
            (append ev (list :scale (plist-get raw :dx)
@@ -127,6 +130,10 @@ KEY-SYM is a canonical key symbol such as `a', `\\1', `minus', `up', or
                             :key-sym (egfx-hid-key-name code)
                             :key (plist-get raw :key)
                             :repeat (and (> (or (plist-get raw :clicks) 0) 0) t))))
+          ((or 'text-input 'ime-preedit)
+           (append ev (list :code code
+                            :phase phase
+                            :text (or (plist-get raw :key) ""))))
           ((or 'focus-in 'focus-out) ev)
           ('gamepad-connected
            (list :type type
@@ -157,7 +164,7 @@ KEY-SYM is a canonical key symbol such as `a', `\\1', `minus', `up', or
        (egfx-surface-native-handle surface)
        (or (not (eq (or (egfx-surface-pointer-mode surface) 'pass-through)
                     'pass-through))
-           (eq (egfx-surface-keyboard-mode surface) 'raw)
+           (memq (egfx-surface-keyboard-mode surface) '(raw ime))
            (and (functionp (egfx-surface-on-event surface))
                 (or (eq (egfx-surface-backend surface) 'native-container)
                     (not (memq (egfx-surface-provider surface) '(egfx-2d pixels))))))))
@@ -281,40 +288,41 @@ When UNCONDITIONAL is non-nil, dismiss without re-checking pointer coordinates."
 
 (defun egfx--poll-all-events ()
   "Drain queued native events across all live surfaces."
-  (when (and (fboundp 'egfx--native-consume-tooltip-dismiss)
-             (egfx--native-consume-tooltip-dismiss))
-    (egfx--dismiss-emacs-tooltip))
-  (if (not (egfx--any-interactive-surface-p))
-      (egfx--input-update-timer)
-    (dolist (s (copy-sequence egfx--surfaces))
-      (when (and (egfx--surface-listens-events-p s)
-                 (fboundp 'egfx--native-surface-poll-events))
-        (let ((batches 0)
-              (more t))
-          (while (and more (< batches 16) (egfx--surface-listens-events-p s))
-            (setq batches (1+ batches))
-            (let* ((handle (egfx-surface-native-handle s))
-                   (raw-events (and handle
-                                    (ignore-errors
-                                      (egfx--native-surface-poll-events handle))))
-                   (count (length raw-events))
-                   (cb (egfx-surface-on-event s)))
-              (dolist (raw raw-events)
-                (when (egfx-surface-live-p s)
-                  (let* ((ev (egfx--normalize-event raw))
-                         (etype (plist-get ev :type)))
-                    (when (and (memq etype '(pointer-move pointer-down wheel focus-in))
-                               (or (not (eq etype 'pointer-move))
-                                   (bound-and-true-p tooltip-help-message)
-                                   (bound-and-true-p tooltip-timeout-id)))
-                      (egfx--dismiss-emacs-tooltip t))
-                    (when (functionp cb)
-                      (condition-case err
-                          (funcall cb s ev)
-                        (error
-                         (when (functionp (egfx-surface-on-error s))
-                           (ignore-errors (funcall (egfx-surface-on-error s) s err)))))))))
-              (setq more (>= count 64)))))))))
+  (with-local-quit
+    (when (and (fboundp 'egfx--native-consume-tooltip-dismiss)
+               (egfx--native-consume-tooltip-dismiss))
+      (ignore-errors (egfx--dismiss-emacs-tooltip)))
+    (if (not (egfx--any-interactive-surface-p))
+        (egfx--input-update-timer)
+      (dolist (s (copy-sequence egfx--surfaces))
+        (when (and (egfx--surface-listens-events-p s)
+                   (fboundp 'egfx--native-surface-poll-events))
+          (let ((batches 0)
+                (more t))
+            (while (and more (< batches 16) (egfx--surface-listens-events-p s))
+              (setq batches (1+ batches))
+              (let* ((handle (egfx-surface-native-handle s))
+                     (raw-events (and handle
+                                      (ignore-errors
+                                        (egfx--native-surface-poll-events handle))))
+                     (count (length raw-events))
+                     (cb (egfx-surface-on-event s)))
+                (dolist (raw raw-events)
+                  (when (egfx-surface-live-p s)
+                    (let* ((ev (egfx--normalize-event raw))
+                           (etype (plist-get ev :type)))
+                      (when (and (memq etype '(pointer-move pointer-down wheel focus-in))
+                                 (or (not (eq etype 'pointer-move))
+                                     (bound-and-true-p tooltip-help-message)
+                                     (bound-and-true-p tooltip-timeout-id)))
+                        (ignore-errors (egfx--dismiss-emacs-tooltip t)))
+                      (when (functionp cb)
+                        (condition-case err
+                            (funcall cb s ev)
+                          (error
+                           (when (functionp (egfx-surface-on-error s))
+                             (ignore-errors (funcall (egfx-surface-on-error s) s err)))))))))
+                (setq more (>= count 64))))))))))
 
 (defun egfx--event-pipe-filter (_proc _chunk)
   "Wake immediately when C writes a byte to the `open_channel' pipe."

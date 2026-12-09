@@ -96,6 +96,7 @@ typedef struct {
 	float bg_rgba[4];
 	int hole_count;
 	egfx_rect_t holes[EGFX_MAX_HOLES];
+	double right_hit_inset;
 } egfx_surface_config_t;
 
 typedef struct {

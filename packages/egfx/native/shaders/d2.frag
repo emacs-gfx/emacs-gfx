@@ -26,6 +26,14 @@ float sdRoundBox(vec2 p, vec2 b, float r) {
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
 }
 
+float sdRoundBox4(vec2 p, vec2 b, vec4 r4) {
+    float r = (p.x > 0.0) ? ((p.y > 0.0) ? r4.z : r4.y)
+                          : ((p.y > 0.0) ? r4.w : r4.x);
+    r = min(max(r, 0.0), min(b.x, b.y));
+    vec2 q = abs(p) - b + r;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
 float sdSegment(vec2 p, vec2 a, vec2 b) {
     vec2 pa = p - a, ba = b - a;
     float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
@@ -140,8 +148,12 @@ void main() {
     if (kind == 1 || kind == 2) {
         vec2 half_sz = vec2(c0.w, c1.x) * 0.5;
         vec2 center = vec2(c0.y, c0.z) + half_sz;
-        float r = (kind == 2) ? min(c2.y, min(half_sz.x, half_sz.y)) : 0.0;
-        d = sdRoundBox(v_px - center, half_sz, r);
+        if (kind == 2 && c2.y < 0.0) {
+            d = sdRoundBox4(v_px - center, half_sz, vec4(c1.y, c1.z, c1.w, c2.x));
+        } else {
+            float r = (kind == 2) ? min(c2.y, min(half_sz.x, half_sz.y)) : 0.0;
+            d = sdRoundBox(v_px - center, half_sz, r);
+        }
     } else if (kind == 3) {
         d = length(v_px - vec2(c0.y, c0.z)) - c0.w;
     } else if (kind == 4) {

@@ -463,6 +463,7 @@ or a list of `(X Y W H)' frame-relative logical pixel rectangles.")
   (pcase mode
     ('emacs 0)
     ('raw 1)
+    ('ime 2)
     (_ (user-error "Unsupported egfx keyboard mode: %S" mode))))
 
 (defun egfx--resolve-input-modes (pointer keyboard)

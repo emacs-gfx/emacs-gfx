@@ -65,7 +65,8 @@ typedef enum {
 
 typedef enum {
 	EGFX_KEYBOARD_EMACS = 0, /* Keyboard always stays in Emacs keymap */
-	EGFX_KEYBOARD_RAW   = 1  /* Raw physical key-down/key-up for games */
+	EGFX_KEYBOARD_RAW   = 1, /* Raw physical key-down/key-up for games */
+	EGFX_KEYBOARD_IME   = 2  /* Native OS IME (NSTextInputClient) + terminal keys */
 } egfx_keyboard_mode_t;
 
 typedef enum {
@@ -100,7 +101,9 @@ typedef enum {
 	EGFX_EV_GAMEPAD_DISCONNECTED = 12,
 	EGFX_EV_GAMEPAD_BUTTON_DOWN  = 13,
 	EGFX_EV_GAMEPAD_BUTTON_UP    = 14,
-	EGFX_EV_GAMEPAD_AXIS         = 15
+	EGFX_EV_GAMEPAD_AXIS         = 15,
+	EGFX_EV_TEXT_INPUT           = 16,
+	EGFX_EV_IME_PREEDIT          = 17
 } egfx_event_type_t;
 
 /* Canonical cross-platform gamepad buttons (Standard Gamepad / SDL layout).

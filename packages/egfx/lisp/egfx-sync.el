@@ -20,7 +20,8 @@
                           x y w h clip-x clip-y clip-w clip-h visible
                           &optional transparent opacity corner z-index
                           pointer-mode keyboard-mode pacing fps
-                          bg-r bg-g bg-b bg-a holes fit-mode filter-mode))
+                          bg-r bg-g bg-b bg-a holes fit-mode filter-mode
+                          right-hit-inset))
 (declare-function egfx--native-surface-snapshot-tiff "egfx-core" (handle width height))
 (declare-function egfx--native-surface-set-focus "egfx-core" (handle &optional focused))
 (declare-function egfx--surface-destroy "egfx-surface" (surface))
@@ -166,6 +167,9 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
                 (egfx-surface-scale surface) scale
                 (egfx-surface-occlusion-holes surface) holes
                 (egfx-surface-last-geometry surface) geom)
+          ;; Run `on-resize' BEFORE native configure so the provider's newly
+          ;; relayouted scene is already staged when `egfx_host_configure'
+          ;; atomically resizes and presents in one CATransaction!
           (when resized
             (when (functionp (egfx-surface-on-resize surface))
               (ignore-errors (funcall (egfx-surface-on-resize surface) surface w h scale))))
@@ -194,17 +198,29 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
                        (fps (float (or (egfx-surface-fps surface) 60.0)))
                        (fit (egfx--fit-mode-code (or (egfx-surface-fit-mode surface) 'fill)))
                        (flt (egfx--filter-mode-code (or (egfx-surface-filter-mode surface) 'linear)))
+                       (rhi (float (or (plist-get geom :right-hit-inset) 0.0)))
+                       (has-33 (let ((mx (cdr-safe (func-arity #'egfx--native-surface-configure))))
+                                 (or (eq mx 'many) (and (integerp mx) (>= mx 33)))))
                        (cfg-key (list fg x y w h cx cy cw ch
-                                      trans opac cr zi pm km pac fps bg holes fit flt)))
+                                      trans opac cr zi pm km pac fps bg holes fit flt rhi)))
                   (unless (equal cfg-key (egfx-surface-last-configure-key surface))
-                    (when (egfx--native-surface-configure
-                           handle
-                           (nth 0 fg) (nth 1 fg) (nth 2 fg) (nth 3 fg)
-                           (nth 4 fg) (nth 5 fg) (nth 6 fg)
-                           x y w h cx cy cw ch
-                           t trans opac cr zi pm km pac fps
-                           (nth 0 bg) (nth 1 bg) (nth 2 bg) (nth 3 bg)
-                           holes fit flt)
+                    (when (if has-33
+                              (egfx--native-surface-configure
+                               handle
+                               (nth 0 fg) (nth 1 fg) (nth 2 fg) (nth 3 fg)
+                               (nth 4 fg) (nth 5 fg) (nth 6 fg)
+                               x y w h cx cy cw ch
+                               t trans opac cr zi pm km pac fps
+                               (nth 0 bg) (nth 1 bg) (nth 2 bg) (nth 3 bg)
+                               holes fit flt rhi)
+                            (egfx--native-surface-configure
+                             handle
+                             (nth 0 fg) (nth 1 fg) (nth 2 fg) (nth 3 fg)
+                             (nth 4 fg) (nth 5 fg) (nth 6 fg)
+                             x y w h cx cy cw ch
+                             t trans opac cr zi pm km pac fps
+                             (nth 0 bg) (nth 1 bg) (nth 2 bg) (nth 3 bg)
+                             holes fit flt))
                       (setf (egfx-surface-last-configure-key surface) cfg-key)))))))
           (egfx--sync-mirrors surface geom))))))
 
@@ -241,12 +257,17 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
       (when (and egfx--sync-dirty (<= egfx--sync-inhibit-depth 0))
         (setq egfx--sync-dirty nil)
         (egfx--sync-pass nil)
-        (setq egfx--sync-dirty nil)))))
+        (setq egfx--sync-dirty nil)))
+    ;; Drain any pointer events queued during a modal resize drag (`track-mouse').
+    (when (and (not noninteractive) (egfx--any-interactive-surface-p))
+      (egfx--poll-all-events))))
   t)
 
 (defun egfx--hook-sync-all (&rest _args)
-  "Hook adapter syncing all mounted surfaces."
-  (egfx--sync))
+  "Hook adapter syncing all mounted surfaces plus one post-redisplay follow-up."
+  (egfx--sync)
+  (when (and (not noninteractive) egfx--surfaces)
+    (egfx--schedule-deferred-sync)))
 
 (defun egfx--hook-sync-scroll (win _start)
   "Hook adapter syncing surfaces shown in scrolled WIN."
@@ -287,16 +308,27 @@ descendant views currently holds OS focus, so this never steals Emacs focus."
       (when (and (egfx-surface-live-p s)
                  (egfx--native-backend-p (egfx-surface-backend s))
                  (or (eq (egfx-surface-backend s) 'native-container)
-                     (eq (egfx-surface-keyboard-mode s) 'raw)
+                     (memq (egfx-surface-keyboard-mode s) '(raw ime))
                      (eq (egfx-surface-pointer-mode s) 'lock)))
         (when-let* ((h (egfx-surface-native-handle s)))
           (ignore-errors (egfx--native-surface-set-focus h nil)))))))
 
+(defun egfx--hook-pre-redisplay (&optional win)
+  "Synchronize surface geometry inside `redisplay_internal' before frame paint."
+  (when egfx--surfaces
+    (egfx--sync win)))
+
 (defun egfx--hook-minibuffer-setup ()
   "Release native OS focus and track minibuffer resizes across interactive typing."
   (egfx--release-native-focus)
+  (egfx--sync)
   (egfx--schedule-deferred-sync)
-  (add-hook 'post-command-hook #'egfx--schedule-deferred-sync nil t))
+  (add-hook 'post-command-hook #'egfx--hook-sync-all nil t))
+
+(defun egfx--hook-minibuffer-exit ()
+  "Synchronously restore surface bounds as soon as the minibuffer collapses."
+  (egfx--sync)
+  (egfx--schedule-deferred-sync))
 
 (defun egfx--close-surface-owner (surface)
   "Close SURFACE's owning canvas if registered, else destroy SURFACE directly."
@@ -330,6 +362,7 @@ descendant views currently holds OS focus, so this never steals Emacs focus."
     (cond
      ((and any-attached (not egfx--hooks-installed))
       (setq egfx--hooks-installed t)
+      (add-hook 'pre-redisplay-functions #'egfx--hook-pre-redisplay)
       (add-hook 'window-scroll-functions #'egfx--hook-sync-scroll)
       (add-hook 'window-configuration-change-hook #'egfx--hook-sync-all)
       (add-hook 'window-size-change-functions #'egfx--hook-sync-all)
@@ -337,7 +370,7 @@ descendant views currently holds OS focus, so this never steals Emacs focus."
       (add-hook 'move-frame-functions #'egfx--hook-sync-all)
       (add-hook 'after-make-frame-functions #'egfx--hook-sync-all)
       (add-hook 'minibuffer-setup-hook #'egfx--hook-minibuffer-setup)
-      (add-hook 'minibuffer-exit-hook #'egfx--schedule-deferred-sync)
+      (add-hook 'minibuffer-exit-hook #'egfx--hook-minibuffer-exit)
       (add-hook 'kill-buffer-hook #'egfx--hook-kill-buffer)
       (add-hook 'delete-frame-functions #'egfx--hook-delete-frame))
      ((not any-attached)
@@ -347,6 +380,7 @@ descendant views currently holds OS focus, so this never steals Emacs focus."
         (setq egfx--deferred-sync-timer nil))
       (when egfx--hooks-installed
         (setq egfx--hooks-installed nil)
+        (remove-hook 'pre-redisplay-functions #'egfx--hook-pre-redisplay)
         (remove-hook 'window-scroll-functions #'egfx--hook-sync-scroll)
         (remove-hook 'window-configuration-change-hook #'egfx--hook-sync-all)
         (remove-hook 'window-size-change-functions #'egfx--hook-sync-all)
@@ -354,7 +388,7 @@ descendant views currently holds OS focus, so this never steals Emacs focus."
         (remove-hook 'move-frame-functions #'egfx--hook-sync-all)
         (remove-hook 'after-make-frame-functions #'egfx--hook-sync-all)
         (remove-hook 'minibuffer-setup-hook #'egfx--hook-minibuffer-setup)
-        (remove-hook 'minibuffer-exit-hook #'egfx--schedule-deferred-sync)
+        (remove-hook 'minibuffer-exit-hook #'egfx--hook-minibuffer-exit)
         (remove-hook 'kill-buffer-hook #'egfx--hook-kill-buffer)
         (remove-hook 'delete-frame-functions #'egfx--hook-delete-frame))))))
 

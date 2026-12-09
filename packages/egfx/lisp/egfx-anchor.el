@@ -237,8 +237,29 @@ Format: `(WINDOW-ID TITLE OUTER-X OUTER-Y CONTENT-W CONTENT-H IS-CHILD)'."
          (when (and (windowp win) (window-live-p win))
            (let* ((frame (window-frame win))
                   (edges (window-inside-pixel-edges win))
+                  (p-edges (window-pixel-edges win))
+                  (out-r (max 0 (- (nth 2 p-edges) (nth 2 edges))))
+                  (has-right-neighbor (not (window-at-side-p win 'right)))
+                  (cw (max 4 (or (ignore-errors (frame-char-width frame)) 7)))
+                  (native-hit-inset-p
+                   (and (fboundp 'egfx--native-surface-configure)
+                        (let ((mx (cdr-safe (func-arity #'egfx--native-surface-configure))))
+                          (or (eq mx 'many) (and (integerp mx) (>= mx 33))))))
+                  (need-div-zone (and has-right-neighbor (< out-r 5)))
+                  ;; Preserve Emacs's 1px `vertical-border' visually, and expose a
+                  ;; 5px drag-resize hit zone (via invisible native hit-passthrough
+                  ;; when supported, or fallback right inset on older binaries).
+                  (div-vis-r (cond ((not need-div-zone) 0)
+                                   (native-hit-inset-p (if (= out-r 0) 1 0))
+                                   (t (min (1- cw) (max 1 (- 5 out-r))))))
+                  (hit-r (if (and need-div-zone native-hit-inset-p)
+                             (float (min (1- cw) (max 0 (- 6 out-r div-vis-r))))
+                           0.0))
                   (m (or (egfx--anchor-margins anchor) '(0 0 0 0)))
-                  (mt (nth 0 m)) (mr (nth 1 m)) (mb (nth 2 m)) (ml (nth 3 m))
+                  (mt (nth 0 m))
+                  (mr (+ (nth 1 m) div-vis-r))
+                  (mb (nth 2 m))
+                  (ml (nth 3 m))
                   (x (+ (nth 0 edges) ml))
                   (y (+ (nth 1 edges) mt))
                   (w (max 0 (- (nth 2 edges) (nth 0 edges) ml mr)))
@@ -248,6 +269,7 @@ Format: `(WINDOW-ID TITLE OUTER-X OUTER-Y CONTENT-W CONTENT-H IS-CHILD)'."
                    :buffer (window-buffer win)
                    :x x :y y :w w :h h
                    :clip (list x y w h)
+                   :right-hit-inset hit-r
                    :visible (and (> w 0) (> h 0) (eq (frame-visible-p frame) t) t))))))
       ('frame
        (let ((frame (egfx--anchor-frame anchor)))

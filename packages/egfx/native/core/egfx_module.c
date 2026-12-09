@@ -142,13 +142,16 @@ egfx_init_global_locks (void)
 }
 
 static void
-egfx_notify_event_channel (void)
+egfx_notify_event_channel_ex (bool force)
 {
 	if (!g_locks_ready)
 		return;
 	if (atomic_load_explicit(&g_event_fd, memory_order_acquire) < 0)
 		return;
-	if (atomic_exchange_explicit(&g_event_notified, 1, memory_order_acq_rel) == 0) {
+	bool should_write = force
+		? (atomic_store_explicit(&g_event_notified, 1, memory_order_release), true)
+		: (atomic_exchange_explicit(&g_event_notified, 1, memory_order_acq_rel) == 0);
+	if (should_write) {
 		egfx_mutex_lock(&g_event_mu);
 		int fd = atomic_load_explicit(&g_event_fd, memory_order_acquire);
 		ptrdiff_t r = -1;
@@ -157,9 +160,15 @@ egfx_notify_event_channel (void)
 			r = (ptrdiff_t) egfx_write_fd(fd, &b, 1);
 		}
 		egfx_mutex_unlock(&g_event_mu);
-		if (r <= 0)
+		if (r <= 0 && !force)
 			atomic_store_explicit(&g_event_notified, 0, memory_order_release);
 	}
+}
+
+static void
+egfx_notify_event_channel (void)
+{
+	egfx_notify_event_channel_ex(false);
 }
 
 void
@@ -331,6 +340,30 @@ egfx_surface_push_event (egfx_surface_t *s, const egfx_input_event_t *ev)
 	if (s->vtable && s->vtable->on_input && s->provider_user)
 		s->vtable->on_input(s->provider_user, ev);
 	egfx_mutex_lock(&s->mu);
+	if (s->ev_head != s->ev_tail) {
+		int last = (s->ev_tail - 1 + EGFX_EVENT_QUEUE_CAP) % EGFX_EVENT_QUEUE_CAP;
+		egfx_queued_event_t *prev = &s->ev_queue[last];
+		if (!prev->is_custom && prev->input.type == ev->type) {
+			if (ev->type == EGFX_EV_POINTER_MOVE) {
+				prev->input = *ev;
+				egfx_mutex_unlock(&s->mu);
+				egfx_notify_event_channel();
+				return;
+			}
+			if (ev->type == EGFX_EV_WHEEL
+			    && prev->input.modifiers == ev->modifiers
+			    && prev->input.code == ev->code) {
+				prev->input.dx += ev->dx;
+				prev->input.dy += ev->dy;
+				prev->input.x = ev->x;
+				prev->input.y = ev->y;
+				prev->input.phase = ev->phase;
+				egfx_mutex_unlock(&s->mu);
+				egfx_notify_event_channel();
+				return;
+			}
+		}
+	}
 	int next = (s->ev_tail + 1) % EGFX_EVENT_QUEUE_CAP;
 	if (next == s->ev_head) {
 		egfx_queued_event_free(&s->ev_queue[s->ev_head]);
@@ -342,7 +375,11 @@ egfx_surface_push_event (egfx_surface_t *s, const egfx_input_event_t *ev)
 	slot->input = *ev;
 	s->ev_tail = next;
 	egfx_mutex_unlock(&s->mu);
-	egfx_notify_event_channel();
+	bool discrete = (ev->type != EGFX_EV_POINTER_MOVE
+	                 && ev->type != EGFX_EV_WHEEL
+	                 && ev->type != EGFX_EV_PINCH
+	                 && ev->type != EGFX_EV_GAMEPAD_AXIS);
+	egfx_notify_event_channel_ex(discrete);
 }
 
 void
@@ -375,7 +412,7 @@ egfx_surface_emit_custom (egfx_surface_t *s, const char *event_type,
 	}
 	s->ev_tail = next;
 	egfx_mutex_unlock(&s->mu);
-	egfx_notify_event_channel();
+	egfx_notify_event_channel_ex(true);
 }
 
 int
@@ -695,6 +732,8 @@ typedef struct {
 	emacs_value Qev_gp_btn_down;
 	emacs_value Qev_gp_btn_up;
 	emacs_value Qev_gp_axis;
+	emacs_value Qev_text_input;
+	emacs_value Qev_ime_preedit;
 	emacs_value Qev_unknown;
 	emacs_value Qcur_hand;
 	emacs_value Qcur_pointer;
@@ -758,6 +797,8 @@ egfx_init_syms (emacs_env *env)
 	INIT_SYM(Qev_gp_btn_down, "gamepad-button-down");
 	INIT_SYM(Qev_gp_btn_up, "gamepad-button-up");
 	INIT_SYM(Qev_gp_axis, "gamepad-axis");
+	INIT_SYM(Qev_text_input, "text-input");
+	INIT_SYM(Qev_ime_preedit, "ime-preedit");
 	INIT_SYM(Qev_unknown, "unknown");
 	INIT_SYM(Qcur_hand, "hand");
 	INIT_SYM(Qcur_pointer, "pointer");
@@ -1503,6 +1544,8 @@ f_surface_configure (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *d
 		cfg.fit_mode = (egfx_fit_mode_t) env->extract_integer(env, args[30]);
 	if (nargs >= 32 && env->is_not_nil(env, args[31]))
 		cfg.filter_mode = (egfx_filter_mode_t) env->extract_integer(env, args[31]);
+	cfg.right_hit_inset = (nargs >= 33 && env->is_not_nil(env, args[32]))
+		? fmax(0.0, e_num(env, args[32])) : 0.0;
 	if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
 		free(title);
 		return g_syms.Qnil;
@@ -1648,6 +1691,8 @@ f_surface_poll_events (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void 
 			case EGFX_EV_GAMEPAD_BUTTON_DOWN:  tsym = g_syms.Qev_gp_btn_down; break;
 			case EGFX_EV_GAMEPAD_BUTTON_UP:    tsym = g_syms.Qev_gp_btn_up; break;
 			case EGFX_EV_GAMEPAD_AXIS:         tsym = g_syms.Qev_gp_axis; break;
+			case EGFX_EV_TEXT_INPUT:           tsym = g_syms.Qev_text_input; break;
+			case EGFX_EV_IME_PREEDIT:          tsym = g_syms.Qev_ime_preedit; break;
 			default: break;
 			}
 			if (ev->key_utf8[0]) {
@@ -1941,7 +1986,7 @@ emacs_module_init (struct emacs_runtime *runtime)
 		{ "egfx--native-set-event-channel",       1, 1,  f_set_event_channel },
 		{ "egfx--native-consume-tooltip-dismiss", 0, 0,  f_consume_tooltip_dismiss },
 		{ "egfx--native-surface-create",          1, 16, f_surface_create },
-		{ "egfx--native-surface-configure",     17, 32, f_surface_configure },
+		{ "egfx--native-surface-configure",     17, 33, f_surface_configure },
 		{ "egfx--native-surface-set-provider",  2, 3,  f_surface_set_provider },
 		{ "egfx--native-surface-call",          2, 18, f_surface_call },
 		{ "egfx--native-surface-invalidate",    1, 1,  f_surface_invalidate },

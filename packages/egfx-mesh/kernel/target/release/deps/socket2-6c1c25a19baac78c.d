@@ -1,0 +1,11 @@
+/Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/release/deps/socket2-6c1c25a19baac78c.d: /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/lib.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/sockaddr.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/socket.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/sockref.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/sys/unix.rs
+
+/Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/release/deps/libsocket2-6c1c25a19baac78c.rlib: /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/lib.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/sockaddr.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/socket.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/sockref.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/sys/unix.rs
+
+/Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/release/deps/libsocket2-6c1c25a19baac78c.rmeta: /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/lib.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/sockaddr.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/socket.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/sockref.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/sys/unix.rs
+
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/lib.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/sockaddr.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/socket.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/sockref.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/socket2-0.6.5/src/sys/unix.rs:

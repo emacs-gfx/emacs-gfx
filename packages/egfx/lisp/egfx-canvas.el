@@ -40,6 +40,8 @@
   pointer-lock-p
   on-click
   on-double-click
+  on-pointer-down
+  on-pointer-up
   on-hover
   on-drag
   on-wheel
@@ -178,11 +180,13 @@
   (cond
    ((egfx-canvas-pointer-lock-p canvas)
     'lock)
-   ((or (eq (egfx-canvas-key-mode canvas) 'raw)
+   ((or (memq (egfx-canvas-key-mode canvas) '(raw ime))
         (egfx-canvas-pan-p canvas)
         (egfx-canvas-zoom-p canvas)
         (functionp (egfx-canvas-on-click canvas))
         (functionp (egfx-canvas-on-double-click canvas))
+        (functionp (egfx-canvas-on-pointer-down canvas))
+        (functionp (egfx-canvas-on-pointer-up canvas))
         (functionp (egfx-canvas-on-drag canvas))
         (functionp (egfx-canvas-on-wheel canvas)))
     'capture)
@@ -782,19 +786,30 @@ preserve the O(1) group-transform update fast path."
          (mods (plist-get raw-ev :modifiers)))
     (pcase ty
       ('pointer-move
+       ;; Native `mouseMoved:' always sets `:button nil'; clear any stale press
+       ;; state if a previous `mouseUp:' was lost across a resize or focus shift.
+       (when (and (egfx-canvas-press-button canvas)
+                  (plist-member raw-ev :button)
+                  (null (plist-get raw-ev :button)))
+         (setf (egfx-canvas-press-id canvas) nil
+               (egfx-canvas-press-button canvas) nil
+               (egfx-canvas-dragging-p canvas) nil))
        (if (egfx-canvas-press-button canvas)
            (progn
              (unless (egfx-canvas-dragging-p canvas)
                (when (>= (egfx--canvas-hypot (- sx (or (egfx-canvas-press-sx canvas) sx))
                                              (- sy (or (egfx-canvas-press-sy canvas) sy)))
-                         3.0)
+                         6.0)
                  (setf (egfx-canvas-dragging-p canvas) t)
-                 (let ((pid (egfx-canvas-press-id canvas)))
+                 (let* ((pid (egfx-canvas-press-id canvas))
+                        (psx (float (or (egfx-canvas-press-sx canvas) sx)))
+                        (psy (float (or (egfx-canvas-press-sy canvas) sy)))
+                        (pw (egfx--canvas-screen-to-world canvas psx psy)))
                    (egfx--canvas-emit
                     canvas
                     (list :canvas canvas :type 'drag-start :id pid :target pid
                           :data (egfx--canvas-item-data canvas pid)
-                          :x sx :y sy :world-x wx :world-y wy
+                          :x psx :y psy :world-x (car pw) :world-y (cdr pw)
                           :dx 0.0 :dy 0.0 :screen-dx 0.0 :screen-dy 0.0
                           :button (egfx-canvas-press-button canvas)
                           :modifiers mods)
@@ -903,7 +918,14 @@ preserve the O(1) group-transform update fast path."
                (egfx-canvas-last-sy canvas) sy
                (egfx-canvas-last-wx canvas) wx
                (egfx-canvas-last-wy canvas) wy
-               (egfx-canvas-dragging-p canvas) nil)))
+               (egfx-canvas-dragging-p canvas) nil)
+         (when (functionp (egfx-canvas-on-pointer-down canvas))
+           (funcall (egfx-canvas-on-pointer-down canvas)
+                    (list :canvas canvas :type 'pointer-down
+                          :id top :target top
+                          :data (egfx--canvas-item-data canvas top)
+                          :x sx :y sy :world-x wx :world-y wy
+                          :button btn :modifiers mods)))))
       ('pointer-up
        (let ((was-drag (egfx-canvas-dragging-p canvas))
              (pid (egfx-canvas-press-id canvas))
@@ -912,13 +934,21 @@ preserve the O(1) group-transform update fast path."
          (setf (egfx-canvas-press-id canvas) nil
                (egfx-canvas-press-button canvas) nil
                (egfx-canvas-dragging-p canvas) nil)
+         (when (functionp (egfx-canvas-on-pointer-up canvas))
+           (let ((up-top (car (egfx-hit-test canvas sx sy))))
+             (funcall (egfx-canvas-on-pointer-up canvas)
+                      (list :canvas canvas :type 'pointer-up
+                            :id up-top :target up-top
+                            :data (egfx--canvas-item-data canvas up-top)
+                            :x sx :y sy :world-x wx :world-y wy
+                            :button btn :clicks clicks :modifiers mods))))
          (if was-drag
              (egfx--canvas-emit
               canvas
               (list :canvas canvas :type 'drag-end :id pid :target pid
                     :data (egfx--canvas-item-data canvas pid)
                     :x sx :y sy :world-x wx :world-y wy
-                    :button btn :modifiers mods)
+                    :button btn :clicks clicks :modifiers mods)
               :on-drag-end (egfx-canvas-on-drag canvas))
            (let ((top (car (egfx-hit-test canvas sx sy))))
              (egfx--canvas-emit
@@ -975,6 +1005,13 @@ preserve the O(1) group-transform update fast path."
         ((functionp (egfx-canvas-on-native-event canvas))
          (funcall (egfx-canvas-on-native-event canvas)
                   (append (list :canvas canvas) raw-ev)))))
+      ('focus-out
+       (setf (egfx-canvas-press-id canvas) nil
+             (egfx-canvas-press-button canvas) nil
+             (egfx-canvas-dragging-p canvas) nil)
+       (when (functionp (egfx-canvas-on-native-event canvas))
+         (funcall (egfx-canvas-on-native-event canvas)
+                  (append (list :canvas canvas) raw-ev))))
       (_
        (when (functionp (egfx-canvas-on-native-event canvas))
          (funcall (egfx-canvas-on-native-event canvas)
@@ -1133,6 +1170,32 @@ Returns `(ANCHOR . OWNED-OVERLAY)'."
    (t
     (user-error "Unsupported egfx-canvas :in target: %S" in))))
 
+(defun egfx--default-background (&optional frame)
+  "Return the active Emacs FRAME `default' face background as `#RRGGBB'."
+  (let* ((f (or (and (frame-live-p frame) frame) (selected-frame)))
+         (raw (or (and (facep 'default)
+                       (ignore-errors (face-attribute 'default :background f t)))
+                  (frame-parameter f 'background-color)))
+         (valid (and (stringp raw)
+                     (not (member raw '("unspecified" "unspecified-bg" "unspecified-fg")))))
+         (rgb (and valid
+                   (cond
+                    ((string-match "\\`#[0-9a-fA-F]\\{6\\}\\'" raw) (upcase raw))
+                    (t (when-let* ((ch (ignore-errors (color-name-to-rgb raw))))
+                         (when (cl-every #'numberp ch)
+                           (apply #'format "#%02X%02X%02X"
+                                  (mapcar (lambda (c)
+                                            (max 0 (min 255
+                                                        (round (* (if (> c 1.0)
+                                                                      (/ c 65535.0)
+                                                                    c)
+                                                                  255.0)))))
+                                          ch)))))))))
+    (or rgb
+        (if (eq (frame-parameter f 'background-mode) 'light)
+            "#ffffff"
+          "#191a1c"))))
+
 (cl-defun egfx-canvas
     (&key (in 'point)
           (columns 64)
@@ -1142,7 +1205,7 @@ Returns `(ANCHOR . OWNED-OVERLAY)'."
           (margins '(0 0 0 0))
           (x 0)
           (y 0)
-          (background "#0f172a")
+          (background nil)
           (corner-radius 0)
           (opacity 1.0)
           (transparent nil)
@@ -1163,6 +1226,8 @@ Returns `(ANCHOR . OWNED-OVERLAY)'."
           (backend nil)
           (on-click nil)
           (on-double-click nil)
+          (on-pointer-down nil)
+          (on-pointer-up nil)
           (on-hover nil)
           (on-drag nil)
           (on-wheel nil)
@@ -1189,11 +1254,12 @@ physical game input (automatically enabling click-to-focus).  FIT (`fill',
 how staged pixel buffers and `egfx-present-pixels' scale into the surface.
 ON-NATIVE-EVENT receives focus changes and custom provider events emitted
 by NATIVE-RENDERER."
-  (let* ((mounted (egfx--canvas-make-anchor in columns rows width height margins x y))
+  (let* ((bg (or background (egfx--default-background)))
+         (mounted (egfx--canvas-make-anchor in columns rows width height margins x y))
          (anchor (car mounted))
          (owned-ov (cdr mounted))
          (cv (egfx--canvas-make
-              :background background
+              :background bg
               :pan-p (and pan t)
               :zoom-p (and zoom t)
               :min-zoom (float (max 0.05 (or min-zoom 0.25)))
@@ -1202,6 +1268,8 @@ by NATIVE-RENDERER."
               :pointer-lock-p (and pointer-lock t)
               :on-click on-click
               :on-double-click on-double-click
+              :on-pointer-down on-pointer-down
+              :on-pointer-up on-pointer-up
               :on-hover on-hover
               :on-drag on-drag
               :on-wheel on-wheel
@@ -1221,7 +1289,7 @@ by NATIVE-RENDERER."
                 :transparent transparent
                 :opacity opacity
                 :corner-radius corner-radius
-                :background (or background "#000000")
+                :background bg
                 :z-index z-index
                 :pointer pm
                 :keyboard key-mode
@@ -1309,6 +1377,7 @@ by NATIVE-RENDERER."
         (setf (egfx-canvas-background canvas) bg)
         (setq surf-opts (plist-put surf-opts :background (or bg "#000000")))))
     (dolist (k '(:transparent :opacity :corner-radius :z-index :visible
+                 :width :height
                  :pacing :fps :fit :pixel-filter :occlusion :multi-window))
       (when (plist-member options k)
         (setq surf-opts (plist-put surf-opts k (plist-get options k)))))
@@ -1330,6 +1399,10 @@ by NATIVE-RENDERER."
       (setf (egfx-canvas-on-click canvas) (plist-get options :on-click)))
     (when (plist-member options :on-double-click)
       (setf (egfx-canvas-on-double-click canvas) (plist-get options :on-double-click)))
+    (when (plist-member options :on-pointer-down)
+      (setf (egfx-canvas-on-pointer-down canvas) (plist-get options :on-pointer-down)))
+    (when (plist-member options :on-pointer-up)
+      (setf (egfx-canvas-on-pointer-up canvas) (plist-get options :on-pointer-up)))
     (when (plist-member options :on-hover)
       (setf (egfx-canvas-on-hover canvas) (plist-get options :on-hover)))
     (when (plist-member options :on-drag)

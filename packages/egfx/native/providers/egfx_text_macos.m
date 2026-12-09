@@ -36,8 +36,216 @@ static pthread_mutex_t g_ct_font_mu = PTHREAD_MUTEX_INITIALIZER;
 static egfx_ct_font_entry_t g_ct_font_cache[EGFX_CT_FONT_CACHE_CAP];
 static uint64_t g_ct_font_clock = 0;
 
+static double
+egfx_ct_weight_for_flags (uint32_t style_flags)
+{
+	if (style_flags & EGFX_TEXT_BOLD)
+		return 0.40;
+	if (style_flags & EGFX_TEXT_SEMIBOLD)
+		return 0.23;
+	return 0.0;
+}
+
+static CFDictionaryRef
+egfx_ct_make_traits_dict (uint32_t style_flags, bool include_italic, bool include_weight)
+{
+	CFMutableDictionaryRef tr = CFDictionaryCreateMutable(
+		kCFAllocatorDefault, 2,
+		&kCFTypeDictionaryKeyCallBacks,
+		&kCFTypeDictionaryValueCallBacks);
+	if (!tr)
+		return NULL;
+	if (include_weight && (style_flags & (EGFX_TEXT_BOLD | EGFX_TEXT_SEMIBOLD))) {
+		double wt = egfx_ct_weight_for_flags(style_flags);
+		CFNumberRef wnum = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &wt);
+		if (wnum) {
+			CFDictionarySetValue(tr, kCTFontWeightTrait, wnum);
+			CFRelease(wnum);
+		}
+	}
+	if (include_italic && (style_flags & EGFX_TEXT_ITALIC)) {
+		uint32_t raw_traits = (uint32_t) kCTFontTraitItalic;
+		CFNumberRef inum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &raw_traits);
+		if (inum) {
+			CFDictionarySetValue(tr, kCTFontSymbolicTrait, inum);
+			CFRelease(inum);
+		}
+	}
+	if (CFDictionaryGetCount(tr) == 0) {
+		CFRelease(tr);
+		return NULL;
+	}
+	return tr;
+}
+
+static CFArrayRef
+egfx_ct_make_tabular_features (void)
+{
+	int ftype = kNumberSpacingType;
+	int fsel  = kMonospacedNumbersSelector;
+	CFNumberRef n_type = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &ftype);
+	CFNumberRef n_sel  = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &fsel);
+	if (!n_type || !n_sel) {
+		if (n_type) CFRelease(n_type);
+		if (n_sel) CFRelease(n_sel);
+		return NULL;
+	}
+	CFDictionaryRef entry = CFDictionaryCreate(
+		kCFAllocatorDefault,
+		(const void *[]) { kCTFontFeatureTypeIdentifierKey, kCTFontFeatureSelectorIdentifierKey },
+		(const void *[]) { n_type, n_sel }, 2,
+		&kCFTypeDictionaryKeyCallBacks,
+		&kCFTypeDictionaryValueCallBacks);
+	CFRelease(n_type);
+	CFRelease(n_sel);
+	if (!entry)
+		return NULL;
+	CFArrayRef arr = CFArrayCreate(
+		kCFAllocatorDefault, (const void *[]) { entry }, 1, &kCFTypeArrayCallBacks);
+	CFRelease(entry);
+	return arr;
+}
+
+static CTFontRef
+egfx_ct_apply_system_style (CTFontRef base, CGFloat pt, uint32_t style_flags, bool tabular)
+{
+	if (!base)
+		return NULL;
+	bool has_wt = (style_flags & (EGFX_TEXT_BOLD | EGFX_TEXT_SEMIBOLD)) != 0;
+	if (has_wt || tabular) {
+		CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
+			kCFAllocatorDefault, 2,
+			&kCFTypeDictionaryKeyCallBacks,
+			&kCFTypeDictionaryValueCallBacks);
+		if (attrs) {
+			if (has_wt) {
+				CFDictionaryRef tr = egfx_ct_make_traits_dict(style_flags, false, true);
+				if (tr) {
+					CFDictionarySetValue(attrs, kCTFontTraitsAttribute, tr);
+					CFRelease(tr);
+				}
+			}
+			if (tabular) {
+				CFArrayRef feats = egfx_ct_make_tabular_features();
+				if (feats) {
+					CFDictionarySetValue(attrs, kCTFontFeatureSettingsAttribute, feats);
+					CFRelease(feats);
+				}
+			}
+			CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes(attrs);
+			CFRelease(attrs);
+			if (desc) {
+				CTFontRef styled = CTFontCreateCopyWithAttributes(base, pt, NULL, desc);
+				CFRelease(desc);
+				if (styled) {
+					CFRelease(base);
+					base = styled;
+				}
+			}
+		}
+	}
+	if (style_flags & EGFX_TEXT_ITALIC) {
+		CTFontRef it = CTFontCreateCopyWithSymbolicTraits(
+			base, pt, NULL, kCTFontTraitItalic, kCTFontTraitItalic);
+		if (it) {
+			CFRelease(base);
+			base = it;
+		}
+	}
+	return base;
+}
+
+static CTFontRef
+egfx_ct_match_family (const char *name, CGFloat pt, uint32_t style_flags)
+{
+	if (!name || !name[0])
+		return NULL;
+	CFStringRef fname = CFStringCreateWithCString(
+		kCFAllocatorDefault, name, kCFStringEncodingUTF8);
+	if (!fname)
+		return NULL;
+
+	CTFontDescriptorRef matched = NULL;
+	bool want_wt = (style_flags & (EGFX_TEXT_BOLD | EGFX_TEXT_SEMIBOLD)) != 0;
+	bool want_it = (style_flags & EGFX_TEXT_ITALIC) != 0;
+
+	/* Attempt 1: family + weight + italic; fallback drops italic, then weight. */
+	for (int pass = 0; pass < 3 && !matched; pass++) {
+		bool use_it = (pass == 0) && want_it;
+		bool use_wt = (pass <= 1) && want_wt;
+		if (pass == 1 && !want_it)
+			continue;
+		if (pass == 2 && !want_wt && !want_it)
+			continue;
+		CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(
+			kCFAllocatorDefault, 2,
+			&kCFTypeDictionaryKeyCallBacks,
+			&kCFTypeDictionaryValueCallBacks);
+		if (!attrs)
+			break;
+		CFDictionarySetValue(attrs, kCTFontFamilyNameAttribute, fname);
+		CFDictionaryRef tr = egfx_ct_make_traits_dict(style_flags, use_it, use_wt);
+		if (tr) {
+			CFDictionarySetValue(attrs, kCTFontTraitsAttribute, tr);
+			CFRelease(tr);
+		}
+		CTFontDescriptorRef req = CTFontDescriptorCreateWithAttributes(attrs);
+		CFRelease(attrs);
+		if (req) {
+			matched = CTFontDescriptorCreateMatchingFontDescriptor(req, NULL);
+			CFRelease(req);
+		}
+	}
+
+	/* Attempt 2: exact PostScript / full font name match. */
+	if (!matched) {
+		CFDictionaryRef attrs = CFDictionaryCreate(
+			kCFAllocatorDefault,
+			(const void *[]) { kCTFontNameAttribute },
+			(const void *[]) { fname }, 1,
+			&kCFTypeDictionaryKeyCallBacks,
+			&kCFTypeDictionaryValueCallBacks);
+		if (attrs) {
+			CTFontDescriptorRef req = CTFontDescriptorCreateWithAttributes(attrs);
+			CFRelease(attrs);
+			if (req) {
+				matched = CTFontDescriptorCreateMatchingFontDescriptor(req, NULL);
+				CFRelease(req);
+			}
+		}
+	}
+	CFRelease(fname);
+	if (!matched)
+		return NULL;
+
+	CTFontRef font = CTFontCreateWithFontDescriptor(matched, pt, NULL);
+	CFRelease(matched);
+	if (!font)
+		return NULL;
+
+	/* Apply symbolic traits if the matched face did not already carry them. */
+	CTFontSymbolicTraits cur_tr = CTFontGetSymbolicTraits(font);
+	if (want_it && !(cur_tr & kCTFontTraitItalic)) {
+		CTFontRef it = CTFontCreateCopyWithSymbolicTraits(
+			font, pt, NULL, kCTFontTraitItalic, kCTFontTraitItalic);
+		if (it) {
+			CFRelease(font);
+			font = it;
+		}
+	}
+	if ((style_flags & EGFX_TEXT_BOLD) && !(cur_tr & kCTFontTraitBold)) {
+		CTFontRef bd = CTFontCreateCopyWithSymbolicTraits(
+			font, pt, NULL, kCTFontTraitBold, kCTFontTraitBold);
+		if (bd) {
+			CFRelease(font);
+			font = bd;
+		}
+	}
+	return font;
+}
+
 static CTFontDescriptorRef
-egfx_ct_make_cascade_desc (const char *name, CGFloat pt, CTFontSymbolicTraits want)
+egfx_ct_make_cascade_desc (const char *name, CGFloat pt, uint32_t style_flags)
 {
 	if (!name || !name[0])
 		return NULL;
@@ -55,22 +263,10 @@ egfx_ct_make_cascade_desc (const char *name, CGFloat pt, CTFontSymbolicTraits wa
 		CFDictionarySetValue(attrs, kCTFontSizeAttribute, size_num);
 		CFRelease(size_num);
 	}
-	if (want != 0) {
-		uint32_t raw_traits = (uint32_t) want;
-		CFNumberRef tr_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &raw_traits);
-		if (tr_num) {
-			CFDictionaryRef tr_dict = CFDictionaryCreate(
-				kCFAllocatorDefault,
-				(const void *[]) { kCTFontSymbolicTrait },
-				(const void *[]) { tr_num }, 1,
-				&kCFTypeDictionaryKeyCallBacks,
-				&kCFTypeDictionaryValueCallBacks);
-			if (tr_dict) {
-				CFDictionarySetValue(attrs, kCTFontTraitsAttribute, tr_dict);
-				CFRelease(tr_dict);
-			}
-			CFRelease(tr_num);
-		}
+	CFDictionaryRef tr = egfx_ct_make_traits_dict(style_flags, true, true);
+	if (tr) {
+		CFDictionarySetValue(attrs, kCTFontTraitsAttribute, tr);
+		CFRelease(tr);
 	}
 	CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes(attrs);
 	CFRelease(attrs);
@@ -104,63 +300,53 @@ egfx_ct_create_font (const char *family, float size_px, uint32_t flags)
 	CTFontRef base = NULL;
 	egfx_font_entry_t stack[EGFX_FONT_STACK_MAX];
 	int nstack = egfx_font_stack_parse(fam_key, stack, EGFX_FONT_STACK_MAX);
-	float primary_scale = (nstack > 0) ? stack[0].scale : 1.0f;
+	int primary_idx = -1;
+	float primary_scale = 1.0f;
 
-	if (nstack > 0 && stack[0].name[0]) {
-		const char *primary = stack[0].name;
-		if (egfx_font_is_mono_alias(primary)) {
-			base = CTFontCreateUIFontForLanguage(
-				kCTFontUIFontUserFixedPitch, pt * primary_scale, NULL);
-		} else if (!egfx_font_is_sans_alias(primary)) {
-			CFStringRef fname = CFStringCreateWithCString(
-				kCFAllocatorDefault, primary, kCFStringEncodingUTF8);
-			if (fname) {
-				base = CTFontCreateWithName(fname, pt * primary_scale, NULL);
-				CFRelease(fname);
+	for (int i = 0; i < nstack && !base; i++) {
+		const char *cand = stack[i].name;
+		if (!cand[0])
+			continue;
+		CGFloat cpt = pt * stack[i].scale;
+		if (egfx_font_is_tabular_alias(cand)) {
+			base = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, cpt, NULL);
+			base = egfx_ct_apply_system_style(base, cpt, style_flags, true);
+		} else if (egfx_font_is_sans_alias(cand)) {
+			base = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, cpt, NULL);
+			base = egfx_ct_apply_system_style(base, cpt, style_flags, false);
+		} else if (egfx_font_is_mono_alias(cand)) {
+			base = egfx_ct_match_family(".AppleSystemUIFontMonospaced", cpt, style_flags);
+			if (!base) {
+				base = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, cpt, NULL);
+				base = egfx_ct_apply_system_style(base, cpt, style_flags, false);
 			}
+		} else {
+			base = egfx_ct_match_family(cand, cpt, style_flags);
+		}
+		if (base) {
+			primary_idx = i;
+			primary_scale = stack[i].scale;
 		}
 	}
-	if (!base)
-		base = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, pt * primary_scale, NULL);
+
+	if (!base) {
+		primary_scale = (nstack > 0) ? stack[0].scale : 1.0f;
+		base = CTFontCreateUIFontForLanguage(
+			kCTFontUIFontSystem, pt * primary_scale, NULL);
+		base = egfx_ct_apply_system_style(base, pt * primary_scale, style_flags, false);
+	}
 	if (!base)
 		return NULL;
 
-	CTFontSymbolicTraits want = 0;
-	if (style_flags & (EGFX_TEXT_BOLD | EGFX_TEXT_SEMIBOLD))
-		want |= kCTFontTraitBold;
-	if (style_flags & EGFX_TEXT_ITALIC)
-		want |= kCTFontTraitItalic;
-
-	if (want != 0) {
-		CTFontRef styled = CTFontCreateCopyWithSymbolicTraits(
-			base, pt * primary_scale, NULL, want, want);
-		if (styled) {
-			CFRelease(base);
-			base = styled;
-		} else if ((want & kCTFontTraitBold) && (want & kCTFontTraitItalic)) {
-			CTFontRef b = CTFontCreateCopyWithSymbolicTraits(
-				base, pt * primary_scale, NULL, kCTFontTraitBold, kCTFontTraitBold);
-			if (b) {
-				CFRelease(base);
-				base = b;
-			}
-			CTFontRef bi = CTFontCreateCopyWithSymbolicTraits(
-				base, pt * primary_scale, NULL, kCTFontTraitItalic, kCTFontTraitItalic);
-			if (bi) {
-				CFRelease(base);
-				base = bi;
-			}
-		}
-	}
-
-	/* Attach comma-separated fallback families (e.g. Emacs CJK font) via CoreText
-	   cascade list so mixed Latin/CJK/Emoji strings shape in one CTLine pass. */
-	if (nstack > 1) {
+	/* Attach remaining comma-separated fallback families (e.g. CJK font) via
+	   CoreText cascade list so mixed Latin/CJK/Emoji shape in one CTLine pass. */
+	int fb_start = (primary_idx >= 0) ? (primary_idx + 1) : 1;
+	if (nstack > fb_start) {
 		CFMutableArrayRef cascades = CFArrayCreateMutable(
-			kCFAllocatorDefault, nstack - 1, &kCFTypeArrayCallBacks);
-		for (int i = 1; i < nstack; i++) {
+			kCFAllocatorDefault, nstack - fb_start, &kCFTypeArrayCallBacks);
+		for (int i = fb_start; i < nstack; i++) {
 			CTFontDescriptorRef cd = egfx_ct_make_cascade_desc(
-				stack[i].name, pt * stack[i].scale, want);
+				stack[i].name, pt * stack[i].scale, style_flags);
 			if (cd) {
 				CFArrayAppendValue(cascades, cd);
 				CFRelease(cd);
@@ -280,14 +466,20 @@ egfx_text_measure (const char *utf8, float size_px, const char *family,
 }
 
 bool
-egfx_text_rasterize_ex (const char *utf8, float size_px, const char *family,
-                        uint32_t flags, const float *fg_rgb, uint8_t **out_rgba,
-                        int *out_w, int *out_h, bool *out_is_color)
+egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
+                        const char *family, uint32_t flags, const float *fg_rgb,
+                        uint8_t **out_rgba, int *out_w, int *out_h,
+                        bool *out_is_color)
 {
 	if (!utf8 || !utf8[0] || !out_rgba || !out_w || !out_h)
 		return false;
 	if (out_is_color) *out_is_color = false;
 
+	double sc = (scale > 0.25f) ? (double) scale : 1.0;
+
+	/* Shape at logical `size_px' so optical-size fonts (e.g. macOS SF Pro)
+	   select the Text optical master and match `egfx_text_measure' 1:1, then
+	   rasterize at full physical resolution via CGContextScaleCTM(sc, sc). */
 	CTLineRef line = egfx_ct_create_line(utf8, size_px, family, flags);
 	if (!line)
 		return false;
@@ -300,8 +492,8 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, const char *family,
 	double left_extra = opt.origin.x < 0.0 ? (double) (-opt.origin.x) : 0.0;
 	double max_w = typo_w > (double) (opt.origin.x + opt.size.width)
 		? typo_w : (double) (opt.origin.x + opt.size.width);
-	int w = (int) ceil(left_extra + max_w + pad * 2.0);
-	int h = (int) ceil((double) (ascent + descent) + pad * 2.0);
+	int w = (int) ceil((left_extra + max_w) * sc + pad * 2.0);
+	int h = (int) ceil((double) (ascent + descent) * sc + pad * 2.0);
 	if (w < 1) w = 1;
 	if (h < 1) h = 1;
 	if (w > 2044) w = 2044;
@@ -331,25 +523,28 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, const char *family,
 	CGContextSetShouldAntialias(cg, true);
 	CGContextSetShouldSmoothFonts(cg, false);
 	CGContextSetAllowsFontSubpixelPositioning(cg, true);
+	CGContextSetShouldSubpixelPositionFonts(cg, true);
+	CGContextSetAllowsFontSubpixelQuantization(cg, false);
 	CGFloat fr = fg_rgb ? (CGFloat) fg_rgb[0] : 1.0;
 	CGFloat fg = fg_rgb ? (CGFloat) fg_rgb[1] : 1.0;
 	CGFloat fb = fg_rgb ? (CGFloat) fg_rgb[2] : 1.0;
 	CGContextSetRGBFillColor(cg, fr, fg, fb, 1.0);
 	CGContextSetRGBStrokeColor(cg, fr, fg, fb, 1.0);
+	CGFloat base_y = (CGFloat) (ceil((double) descent * sc) + pad);
+	CGContextTranslateCTM(cg, (CGFloat) (pad + left_extra * sc), base_y);
+	CGContextScaleCTM(cg, (CGFloat) sc, (CGFloat) sc);
 	CGContextSetTextMatrix(cg, CGAffineTransformIdentity);
-	CGFloat base_y = (CGFloat) (ceil(descent) + pad);
-	CGContextSetTextPosition(cg, (CGFloat) (pad + left_extra), base_y);
+	CGContextSetTextPosition(cg, 0.0, 0.0);
 	CTLineDraw(line, cg);
 
-	CGFloat thick = (CGFloat) (size_px >= 24.0f ? 2.0f : 1.0f);
+	CGFloat thick = (CGFloat) (size_px >= 18.0f ? 1.5f : 1.0f);
 	if (flags & EGFX_TEXT_UNDERLINE) {
-		CGFloat uy = base_y - (CGFloat) fmax(1.5, descent * 0.45);
-		if (uy < 0.5) uy = 0.5;
-		CGContextFillRect(cg, CGRectMake((CGFloat) (pad + left_extra), uy, (CGFloat) typo_w, thick));
+		CGFloat uy = -(CGFloat) fmax(1.2, descent * 0.45);
+		CGContextFillRect(cg, CGRectMake(0.0, uy, (CGFloat) typo_w, thick));
 	}
 	if (flags & EGFX_TEXT_STRIKE) {
-		CGFloat sy = base_y + (CGFloat) (ascent * 0.34);
-		CGContextFillRect(cg, CGRectMake((CGFloat) (pad + left_extra), sy, (CGFloat) typo_w, thick));
+		CGFloat sy = (CGFloat) (ascent * 0.34);
+		CGContextFillRect(cg, CGRectMake(0.0, sy, (CGFloat) typo_w, thick));
 	}
 
 	CGContextRelease(cg);

@@ -28,7 +28,7 @@
 #define EGFX_VK_INFLIGHT      2
 #define EGFX_VK_MAX_SC_IMGS   8
 #define EGFX_VK_ATLAS_SIZE    2048
-#define EGFX_VK_IMG_SLOTS     128
+#define EGFX_VK_IMG_SLOTS     (EGFX_2D_IMG_CACHE_CAP + 32)
 #define EGFX_VK_INIT_LABELS   2048
 #define EGFX_VK_PATCH_LOG_CAP 128
 #define EGFX_VK_FENCE_TIMEOUT 5000000000ULL
@@ -1525,7 +1525,8 @@ typedef struct {
 	float scale;
 	float radius;
 	float opacity;
-	float pad[3];
+	float angle;
+	float pad[2];
 } vk_img_push_t;
 
 typedef struct {
@@ -2318,7 +2319,7 @@ void
 egfx_gpu_2d_draw_image (egfx_gpu_2d_t *g, uint32_t img_handle,
                         int phys_w, int phys_h, float scale,
                         const float rect[4], float radius,
-                        float opacity, const float clip[4])
+                        float opacity, float angle, const float clip[4])
 {
 	(void) phys_w; (void) phys_h;
 	if (!g || !g->in_frame || !g->cur_cmd
@@ -2337,6 +2338,7 @@ egfx_gpu_2d_draw_image (egfx_gpu_2d_t *g, uint32_t img_handle,
 	u.scale = scale;
 	u.radius = radius;
 	u.opacity = opacity;
+	u.angle = angle;
 
 	if (g->bound_pipe != 2) {
 		sh->vkCmdBindPipeline(g->cur_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,

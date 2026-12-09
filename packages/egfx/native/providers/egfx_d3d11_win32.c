@@ -25,7 +25,7 @@
 #include <string.h>
 
 #define EGFX_D3D_ATLAS_SIZE    2048
-#define EGFX_D3D_IMG_SLOTS     128
+#define EGFX_D3D_IMG_SLOTS     (EGFX_2D_IMG_CACHE_CAP + 32)
 #define EGFX_D3D_INIT_LABELS   2048
 #define EGFX_D3DCOMPILE_OPT_L3 (1u << 15) /* D3DCOMPILE_OPTIMIZATION_LEVEL3 */
 #ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
@@ -215,6 +215,14 @@ static const char k_hlsl_d2[] =
 "  return min(max(q.x, q.y), 0.0f) + length(max(q, float2(0.0f, 0.0f))) - r;\n"
 "}\n"
 "\n"
+"float sdRoundBox4(float2 p, float2 b, float4 r4) {\n"
+"  float r = (p.x > 0.0f) ? ((p.y > 0.0f) ? r4.z : r4.y)\n"
+"                         : ((p.y > 0.0f) ? r4.w : r4.x);\n"
+"  r = min(max(r, 0.0f), min(b.x, b.y));\n"
+"  float2 q = abs(p) - b + float2(r, r);\n"
+"  return min(max(q.x, q.y), 0.0f) + length(max(q, float2(0.0f, 0.0f))) - r;\n"
+"}\n"
+"\n"
 "float sdSegment(float2 p, float2 a, float2 b) {\n"
 "  float2 pa = p - a, ba = b - a;\n"
 "  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);\n"
@@ -323,8 +331,12 @@ static const char k_hlsl_d2[] =
 "  if (kind == 1 || kind == 2) {\n"
 "    float2 half_sz = float2(c0.w, c1.x) * 0.5f;\n"
 "    float2 center = float2(c0.y, c0.z) + half_sz;\n"
-"    float r = (kind == 2) ? min(c2.y, min(half_sz.x, half_sz.y)) : 0.0f;\n"
-"    d = sdRoundBox(v_px - center, half_sz, r);\n"
+"    if (kind == 2 && c2.y < 0.0f) {\n"
+"      d = sdRoundBox4(v_px - center, half_sz, float4(c1.y, c1.z, c1.w, c2.x));\n"
+"    } else {\n"
+"      float r = (kind == 2) ? min(c2.y, min(half_sz.x, half_sz.y)) : 0.0f;\n"
+"      d = sdRoundBox(v_px - center, half_sz, r);\n"
+"    }\n"
 "  } else if (kind == 3) {\n"
 "    d = length(v_px - float2(c0.y, c0.z)) - c0.w;\n"
 "  } else if (kind == 4) {\n"
@@ -366,16 +378,18 @@ static const char k_hlsl_img[] =
 "  float  u_scale;\n"
 "  float  u_radius;\n"
 "  float  u_opacity;\n"
-"  float3 u_pad;\n"
+"  float  u_angle;\n"
+"  float2 u_pad;\n"
 "};\n"
 "\n"
 "Texture2D    u_tex  : register(t0);\n"
 "SamplerState u_samp : register(s0);\n"
 "\n"
 "struct ImgOut {\n"
-"  float4 pos : SV_Position;\n"
-"  float2 uv  : TEXCOORD0;\n"
-"  float2 px  : TEXCOORD1;\n"
+"  float4 pos   : SV_Position;\n"
+"  float2 uv    : TEXCOORD0;\n"
+"  float2 px    : TEXCOORD1;\n"
+"  float2 local : TEXCOORD2;\n"
 "};\n"
 "\n"
 "float sdRoundBox(float2 p, float2 b, float r) {\n"
@@ -388,8 +402,19 @@ static const char k_hlsl_img[] =
 "                    (vid & 2u) ? 1.0f : 0.0f);\n"
 "  ImgOut o;\n"
 "  o.uv = c;\n"
-"  float2 lp = u_rect.xy + c * u_rect.zw;\n"
+"  float2 half_sz = u_rect.zw * 0.5f;\n"
+"  float2 center = u_rect.xy + half_sz;\n"
+"  float2 local_off = (c - 0.5f) * u_rect.zw;\n"
+"  float2 rot_off = local_off;\n"
+"  if (abs(u_angle) > 1e-5f) {\n"
+"    float ca = cos(u_angle);\n"
+"    float sa = sin(u_angle);\n"
+"    rot_off = float2(local_off.x * ca - local_off.y * sa,\n"
+"                     local_off.x * sa + local_off.y * ca);\n"
+"  }\n"
+"  float2 lp = center + rot_off;\n"
 "  o.px = lp;\n"
+"  o.local = local_off;\n"
 "  float2 ndc = (lp * u_scale / max(u_res, float2(1.0f, 1.0f))) * 2.0f - 1.0f;\n"
 "  ndc.y = -ndc.y;\n"
 "  o.pos = float4(ndc, 0.0f, 1.0f);\n"
@@ -406,9 +431,8 @@ static const char k_hlsl_img[] =
 "  float mask = u_opacity;\n"
 "  if (u_radius > 0.0f) {\n"
 "    float2 half_sz = u_rect.zw * 0.5f;\n"
-"    float2 center = u_rect.xy + half_sz;\n"
 "    float r = min(u_radius, min(half_sz.x, half_sz.y));\n"
-"    float d = sdRoundBox(i.px - center, half_sz, r);\n"
+"    float d = sdRoundBox(i.local, half_sz, r);\n"
 "    float aa = 0.75f / max(u_scale, 1.0f);\n"
 "    mask *= 1.0f - smoothstep(-aa, aa, d);\n"
 "  }\n"
@@ -1069,7 +1093,8 @@ typedef struct {
 	float scale;
 	float radius;
 	float opacity;
-	float pad[3];
+	float angle;
+	float pad[2];
 } d3d_img_uniforms_t;
 
 typedef struct {
@@ -1411,7 +1436,7 @@ void
 egfx_gpu_2d_draw_image (egfx_gpu_2d_t *g, uint32_t img_handle,
                         int phys_w, int phys_h, float scale,
                         const float rect[4], float radius,
-                        float opacity, const float clip[4])
+                        float opacity, float angle, const float clip[4])
 {
 	if (!g || !g->in_frame || img_handle == 0 || img_handle > EGFX_D3D_IMG_SLOTS)
 		return;
@@ -1428,6 +1453,7 @@ egfx_gpu_2d_draw_image (egfx_gpu_2d_t *g, uint32_t img_handle,
 	u.scale = scale;
 	u.radius = radius;
 	u.opacity = opacity;
+	u.angle = angle;
 	d3d_upload_cbuffer(sh->ctx, sh->cb_img, &u, sizeof u);
 
 	if (g->bound_pipe != 2) {

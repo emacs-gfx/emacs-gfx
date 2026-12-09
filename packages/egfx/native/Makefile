@@ -104,7 +104,8 @@ PROV_C_SRCS := \
     providers/egfx_providers_init.c \
     providers/egfx_platform_common.c \
     providers/egfx_provider_pixels.c \
-    providers/egfx_provider_2d.c
+    providers/egfx_provider_2d.c \
+    providers/egfx_provider_term.c
 
 TEXT_CC := $(CC)
 
@@ -147,7 +148,7 @@ else ifeq ($(UNAME),Windows)
     TEXT_SRC := providers/egfx_text_win32.cpp
     TEXT_CFLAGS := $(CXXFLAGS)
     EXTRA_PROV_OBJS := $(OBJ_DIR)/prov_d3d11_win32.o
-    LDFLAGS := $(PORTABLE_LDFLAGS) -shared -lgdi32 -luser32 -lole32 -ld3d11 -ldxgi
+    LDFLAGS := $(PORTABLE_LDFLAGS) -shared -lgdi32 -luser32 -lole32 -ld3d11 -ldxgi -lws2_32
 else
     HOST_OBJ := $(OBJ_DIR)/core_host_stub.o
     HOST_SRC := core/egfx_host_stub.c

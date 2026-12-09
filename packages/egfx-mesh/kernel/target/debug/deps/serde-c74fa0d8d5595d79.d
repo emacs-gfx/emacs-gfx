@@ -1,0 +1,14 @@
+/Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/debug/deps/serde-c74fa0d8d5595d79.d: /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/lib.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/integer128.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/private/mod.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/private/de.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/private/ser.rs /Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/debug/build/serde-956ab501745f517e/out/private.rs
+
+/Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/debug/deps/libserde-c74fa0d8d5595d79.rlib: /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/lib.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/integer128.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/private/mod.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/private/de.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/private/ser.rs /Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/debug/build/serde-956ab501745f517e/out/private.rs
+
+/Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/debug/deps/libserde-c74fa0d8d5595d79.rmeta: /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/lib.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/integer128.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/private/mod.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/private/de.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/private/ser.rs /Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/debug/build/serde-956ab501745f517e/out/private.rs
+
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/lib.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/integer128.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/private/mod.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/private/de.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/serde-1.0.230/src/private/ser.rs:
+/Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/debug/build/serde-956ab501745f517e/out/private.rs:
+
+# env-dep:OUT_DIR=/Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/debug/build/serde-956ab501745f517e/out

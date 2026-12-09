@@ -72,12 +72,21 @@ egfx_font_is_mono_alias (const char *name)
 }
 
 bool
+egfx_font_is_tabular_alias (const char *name)
+{
+	return name && (strcmp(name, "tabular") == 0 ||
+	                strcmp(name, "sans-tabular") == 0 ||
+	                strcmp(name, "system-tabular") == 0);
+}
+
+bool
 egfx_font_is_sans_alias (const char *name)
 {
 	return name && (strcmp(name, "sans") == 0 ||
 	                strcmp(name, "sans-serif") == 0 ||
 	                strcmp(name, "system") == 0 ||
-	                strcmp(name, "default") == 0);
+	                strcmp(name, "default") == 0 ||
+	                egfx_font_is_tabular_alias(name));
 }
 
 void

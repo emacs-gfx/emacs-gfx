@@ -473,14 +473,15 @@ egfx_text_measure (const char *utf8, float size_px, const char *family,
 }
 
 extern "C" bool
-egfx_text_rasterize_ex (const char *utf8, float size_px, const char *family,
-                        uint32_t flags, const float *fg_rgb,
+egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
+                        const char *family, uint32_t flags, const float *fg_rgb,
                         uint8_t **out_rgba, int *out_w, int *out_h,
                         bool *out_is_color)
 {
 	if (!utf8 || !utf8[0] || !out_rgba || !out_w || !out_h)
 		return false;
 	if (out_is_color) *out_is_color = false;
+	float phys_sz = size_px * (scale > 0.25f ? scale : 1.0f);
 
 	InitOnceExecuteOnce(&g_w32_once, w32_once_init, NULL, NULL);
 	w32_ensure_com_thread();
@@ -488,7 +489,7 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, const char *family,
 		return false;
 
 	EnterCriticalSection(&g_w32.text_mu);
-	IDWriteTextLayout *layout = w32_create_layout_locked(utf8, size_px, family, flags);
+	IDWriteTextLayout *layout = w32_create_layout_locked(utf8, phys_sz, family, flags);
 	if (!layout) {
 		LeaveCriticalSection(&g_w32.text_mu);
 		return false;
@@ -509,7 +510,7 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, const char *family,
 
 	float typo_w = tm.widthIncludingTrailingWhitespace > tm.width
 		? tm.widthIncludingTrailingWhitespace : tm.width;
-	float typo_h = tm.height > 0.0f ? tm.height : size_px;
+	float typo_h = tm.height > 0.0f ? tm.height : phys_sz;
 	float left_extra = tm.left < 0.0f ? -tm.left : 0.0f;
 	float asc = (lc > 0 && lm.baseline > 0.0f) ? lm.baseline : (typo_h * 0.80f);
 	float dsc = typo_h > asc ? (typo_h - asc) : 0.0f;
@@ -547,7 +548,7 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, const char *family,
 	D2D1_POINT_2F origin = { pad + left_extra, pad };
 	rt->DrawTextLayout(origin, layout, brush, EGFX_D2D1_DRAW_TEXT_ENABLE_COLOR_FONT);
 
-	float thick = size_px >= 24.0f ? 2.0f : 1.0f;
+	float thick = phys_sz >= 24.0f ? 2.0f : 1.0f;
 	if (flags & EGFX_TEXT_UNDERLINE) {
 		float uy = pad + asc + fmaxf(1.5f, dsc * 0.45f);
 		if (uy + thick > (float) h) uy = fmaxf(0.0f, (float) h - thick);

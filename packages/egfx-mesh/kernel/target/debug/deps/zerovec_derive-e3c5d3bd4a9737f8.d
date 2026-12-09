@@ -1,0 +1,10 @@
+/Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/debug/deps/zerovec_derive-e3c5d3bd4a9737f8.d: /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/lib.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/make_ule.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/make_varule.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/ule.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/utils.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/varule.rs
+
+/Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/debug/deps/libzerovec_derive-e3c5d3bd4a9737f8.dylib: /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/lib.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/make_ule.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/make_varule.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/ule.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/utils.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/varule.rs
+
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/lib.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/make_ule.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/make_varule.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/ule.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/utils.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/varule.rs:

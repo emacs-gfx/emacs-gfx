@@ -15,11 +15,12 @@ egfx_text_measure (const char *utf8, float size_px, const char *family,
 }
 
 bool
-egfx_text_rasterize_ex (const char *utf8, float size_px, const char *family,
-                        uint32_t flags, const float *fg_rgb, uint8_t **out_rgba,
-                        int *out_w, int *out_h, bool *out_is_color)
+egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
+                        const char *family, uint32_t flags, const float *fg_rgb,
+                        uint8_t **out_rgba, int *out_w, int *out_h,
+                        bool *out_is_color)
 {
-	(void) utf8; (void) size_px; (void) family; (void) flags; (void) fg_rgb;
+	(void) utf8; (void) size_px; (void) scale; (void) family; (void) flags; (void) fg_rgb;
 	(void) out_rgba; (void) out_w; (void) out_h; (void) out_is_color;
 	return false;
 }

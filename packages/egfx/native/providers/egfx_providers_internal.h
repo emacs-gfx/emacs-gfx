@@ -45,6 +45,7 @@ typedef struct {
 
 extern const egfx_provider_vtable_t egfx_provider_pixels_vtable;
 extern const egfx_provider_vtable_t egfx_provider_2d_vtable;
+extern const egfx_provider_vtable_t egfx_provider_term_vtable;
 
 /* Bootstrap hooks exposed by L0 core (never includes core/egfx_internal.h). */
 typedef bool (*egfx_text_measure_fn)(const char *utf8, float size_px,
@@ -73,6 +74,7 @@ void egfx_d2_set_subviewport (void *user, int fb_w, int fb_h, int vp_x, int vp_y
 int egfx_font_stack_parse (const char *spec, egfx_font_entry_t *out, int cap);
 bool egfx_font_is_mono_alias (const char *name);
 bool egfx_font_is_sans_alias (const char *name);
+bool egfx_font_is_tabular_alias (const char *name);
 void egfx_text_finalize_pixels (uint8_t *buf, int w, int h,
                                 bool is_bgra, bool premul,
                                 const float *fg_rgb,
@@ -91,14 +93,18 @@ bool egfx_text_measure (const char *utf8, float size_px, const char *family,
                         float *out_ascent, float *out_descent);
 
 /* Platform native text rasterizer (CoreText / Pango+Cairo / DirectWrite+D2D).
+   `size_px' is the logical point/pixel size (so optical-size variable fonts
+   like SF Pro select the Text master and match `egfx_text_measure'), and
+   `scale' is the display backing scale (e.g. 2.0 on Retina).
    When `fg_rgb' is NULL, renders monochrome glyphs in white and auto-detects
    full-color glyphs (setting `*out_is_color = true' if present, else emitting
    premultiplied white coverage alpha for GPU tinting).  When `fg_rgb' is
    non-NULL, renders monochrome glyphs in `fg_rgb' alongside native color
    glyphs and emits premultiplied RGBA8 with `*out_is_color = true'.
    Caller frees `*out_rgba'. */
-bool egfx_text_rasterize_ex (const char *utf8, float size_px, const char *family,
-                             uint32_t flags, const float *fg_rgb,
+bool egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
+                             const char *family, uint32_t flags,
+                             const float *fg_rgb,
                              uint8_t **out_rgba, int *out_w, int *out_h,
                              bool *out_is_color);
 
@@ -117,6 +123,9 @@ bool egfx_image_load_file (const char *path,
      - Linux:   egfx_vulkan_linux.c (Vulkan 1.0+ / SPIR-V)
      - Other:   egfx_gpu_stub.c
    ------------------------------------------------------------------------- */
+
+/* Shared image texture cache / GPU slot budget for egfx-2d and all backends. */
+#define EGFX_2D_IMG_CACHE_CAP 256
 
 typedef struct egfx_gpu_px egfx_gpu_px_t;
 typedef struct egfx_gpu_2d egfx_gpu_2d_t;
@@ -154,7 +163,7 @@ void egfx_gpu_2d_draw_shapes (egfx_gpu_2d_t *g, int phys_w, int phys_h,
 void egfx_gpu_2d_draw_image (egfx_gpu_2d_t *g, uint32_t img_handle,
                              int phys_w, int phys_h, float scale,
                              const float rect[4], float radius,
-                             float opacity, const float clip[4]);
+                             float opacity, float angle, const float clip[4]);
 void egfx_gpu_2d_draw_labels (egfx_gpu_2d_t *g, int phys_w, int phys_h,
                               float scale, const float *inst16, int count);
 bool egfx_gpu_2d_end_frame (egfx_gpu_2d_t *g, uint8_t *grab_dst_rgba,

@@ -380,6 +380,7 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			return MA_ACTIVATE;
 		}
 		if (!h || (atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) != EGFX_KEYBOARD_RAW
+		           && atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) != EGFX_KEYBOARD_IME
 		           && atomic_load_explicit(&h->pointer_mode, memory_order_acquire) != EGFX_POINTER_LOCK))
 			return MA_NOACTIVATE;
 		return MA_ACTIVATE;
@@ -501,6 +502,7 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				else if (pmode == EGFX_POINTER_CAPTURE)
 					SetCapture(hwnd);
 				if (atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_RAW
+				    || atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_IME
 				    || pmode == EGFX_POINTER_LOCK)
 					SetFocus(hwnd);
 				egfx_mutex_lock(&h->surf->mu);
@@ -556,6 +558,7 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			egfx_gamepad_mark_focused(h->surf);
 		if (h && !h->native_container && h->surf
 		    && (atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_RAW
+		        || atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_IME
 		        || atomic_load_explicit(&h->pointer_mode, memory_order_acquire) == EGFX_POINTER_LOCK)) {
 			egfx_input_event_t ev;
 			memset(&ev, 0, sizeof ev);
@@ -570,6 +573,7 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_SYSKEYUP:
 		if (h && !h->native_container && h->surf
 		    && (atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_RAW
+		        || atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_IME
 		        || atomic_load_explicit(&h->pointer_mode, memory_order_acquire) == EGFX_POINTER_LOCK)) {
 			egfx_input_event_t ev;
 			memset(&ev, 0, sizeof ev);
@@ -1150,7 +1154,7 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		atomic_store_explicit(&h->visible, 0, memory_order_release);
 		if (h->pointer_locked)
 			w32_set_pointer_lock(h, h->hwnd, false);
-		if (h->native_container || cfg->keyboard_mode == EGFX_KEYBOARD_RAW)
+		if (h->native_container || cfg->keyboard_mode == EGFX_KEYBOARD_RAW || cfg->keyboard_mode == EGFX_KEYBOARD_IME)
 			w32_restore_emacs_focus(h);
 		if (IsWindowVisible(h->hwnd)) ShowWindow(h->hwnd, SW_HIDE);
 		if (h->wake_ev) SetEvent(h->wake_ev);
@@ -1459,7 +1463,8 @@ egfx_host_destroy (egfx_host_t *h)
 	if (h->pointer_locked)
 		w32_set_pointer_lock(h, h->hwnd, false);
 	if (h->native_container
-	    || atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_RAW)
+	    || atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_RAW
+	    || atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_IME)
 		w32_restore_emacs_focus(h);
 	if (h->native_container) {
 		if (h->surf && h->surf->vtable && h->surf->vtable->destroy

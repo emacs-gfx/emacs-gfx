@@ -1,0 +1,10 @@
+/Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/release/deps/zerovec_derive-b8298fade24cd21f.d: /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/lib.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/make_ule.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/make_varule.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/ule.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/utils.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/varule.rs
+
+/Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/release/deps/libzerovec_derive-b8298fade24cd21f.dylib: /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/lib.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/make_ule.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/make_varule.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/ule.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/utils.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/varule.rs
+
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/lib.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/make_ule.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/make_varule.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/ule.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/utils.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zerovec-derive-0.11.7/src/varule.rs:

@@ -1,0 +1,12 @@
+/Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/debug/deps/zeroize-fdcc325ee0cc4958.d: /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/lib.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/aarch64.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/barrier.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/bulk.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/stack.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/../README.md
+
+/Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/debug/deps/libzeroize-fdcc325ee0cc4958.rlib: /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/lib.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/aarch64.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/barrier.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/bulk.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/stack.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/../README.md
+
+/Users/geekinney/src/emacs-gfx/packages/egfx-mesh/kernel/target/debug/deps/libzeroize-fdcc325ee0cc4958.rmeta: /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/lib.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/aarch64.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/barrier.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/bulk.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/stack.rs /Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/../README.md
+
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/lib.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/aarch64.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/barrier.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/bulk.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/stack.rs:
+/Users/geekinney/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/zeroize-1.9.2/src/../README.md:

@@ -1368,7 +1368,7 @@ lx_drain_x11_events (egfx_host_t *h, egfx_pointer_mode_t pmode,
 				ev.code = b;
 				ev.clicks = (xev.type == LX_BUTTON_PRESS) ? 1u : 0u;
 				if (xev.type == LX_BUTTON_PRESS
-				    && (kmode == EGFX_KEYBOARD_RAW || pmode == EGFX_POINTER_LOCK)
+				    && (kmode == EGFX_KEYBOARD_RAW || kmode == EGFX_KEYBOARD_IME || pmode == EGFX_POINTER_LOCK)
 				    && g_lx.XSetInputFocus) {
 					egfx_gamepad_mark_focused(h->surf);
 					g_lx.XSetInputFocus(h->xdpy, h->x_win, LX_REVERT_PARENT, 0UL);
@@ -1382,15 +1382,16 @@ lx_drain_x11_events (egfx_host_t *h, egfx_pointer_mode_t pmode,
 				egfx_surface_push_event(h->surf, &ev);
 			}
 		} else if ((xev.type == LX_KEY_PRESS || xev.type == LX_KEY_RELEASE)
-		           && kmode == EGFX_KEYBOARD_RAW) {
+		           && (kmode == EGFX_KEYBOARD_RAW || kmode == EGFX_KEYBOARD_IME)) {
 			ev.type = (xev.type == LX_KEY_PRESS) ? EGFX_EV_KEY_DOWN : EGFX_EV_KEY_UP;
 			ev.code = egfx_key_from_x11(xev.in.detail);
 			egfx_surface_push_event(h->surf, &ev);
 			if (xev.type == LX_KEY_PRESS && ev.code == EGFX_KEY_ESCAPE && ev.modifiers == 0
+			    && kmode == EGFX_KEYBOARD_RAW
 			    && h->x_parent && g_lx.XSetInputFocus)
 				g_lx.XSetInputFocus(h->xdpy, h->x_parent, LX_REVERT_PARENT, 0UL);
 		} else if ((xev.type == LX_FOCUS_IN || xev.type == LX_FOCUS_OUT)
-		           && kmode == EGFX_KEYBOARD_RAW) {
+		           && (kmode == EGFX_KEYBOARD_RAW || kmode == EGFX_KEYBOARD_IME)) {
 			egfx_input_event_t fev;
 			memset(&fev, 0, sizeof fev);
 			fev.type = (xev.type == LX_FOCUS_IN) ? EGFX_EV_FOCUS_IN : EGFX_EV_FOCUS_OUT;
@@ -1729,7 +1730,7 @@ init_fail:
 							evmask |= LX_MASK_MOTION | LX_MASK_LEAVE;
 						else if (pmode == EGFX_POINTER_CAPTURE || pmode == EGFX_POINTER_LOCK)
 							evmask |= LX_MASK_MOTION | LX_MASK_LEAVE | LX_MASK_BTN_PRESS | LX_MASK_BTN_REL;
-						if (kmode == EGFX_KEYBOARD_RAW || pmode == EGFX_POINTER_LOCK)
+						if (kmode == EGFX_KEYBOARD_RAW || kmode == EGFX_KEYBOARD_IME || pmode == EGFX_POINTER_LOCK)
 							evmask |= LX_MASK_KEY_PRESS | LX_MASK_KEY_REL | LX_MASK_FOCUS;
 						g_lx.XSelectInput(h->xdpy, h->x_win, evmask);
 					}

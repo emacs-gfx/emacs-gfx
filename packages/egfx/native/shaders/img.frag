@@ -7,12 +7,14 @@ layout(push_constant) uniform ImgPush {
     float scale;
     float radius;
     float opacity;
+    float angle;
 } u;
 
 layout(set = 0, binding = 0) uniform sampler2D u_tex;
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec2 v_px;
+layout(location = 2) in vec2 v_local;
 layout(location = 0) out vec4 o_col;
 
 float sdRoundBox(vec2 p, vec2 b, float r) {
@@ -31,9 +33,8 @@ void main() {
     float mask = u.opacity;
     if (u.radius > 0.0) {
         vec2 half_sz = u.rect.zw * 0.5;
-        vec2 center = u.rect.xy + half_sz;
         float r = min(u.radius, min(half_sz.x, half_sz.y));
-        float d = sdRoundBox(v_px - center, half_sz, r);
+        float d = sdRoundBox(v_local, half_sz, r);
         float aa = 0.75 / max(u.scale, 1.0);
         mask *= 1.0 - smoothstep(-aa, aa, d);
     }

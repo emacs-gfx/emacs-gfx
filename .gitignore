@@ -7,6 +7,13 @@
 *.dll
 **/native/build/
 **/native/target/
+**/kernel/target/
+**/native/egfx-meshd
+**/native/egfx-meshd.exe
+**/native/egfx-browserd
+**/native/egfx-browserd.exe
+**/native/egfx-browser-host
+**/native/egfx-browser-host.exe
 site/dist/
 site/.astro/
 site/node_modules/

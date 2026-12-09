@@ -23,7 +23,7 @@
 #define D2_ATLAS_SIZE           2048
 #define D2_ATLAS_HASH_CAP       4096
 #define D2_MAX_LABELS           4096
-#define D2_IMG_CACHE_CAP        96
+#define D2_IMG_CACHE_CAP        EGFX_2D_IMG_CACHE_CAP
 #define D2_MAX_IMAGES           512
 
 /* Binary delta opcodes for `scene-apply'. */
@@ -43,6 +43,7 @@
 #define D2_BOX_FLAG_CLIP            4u
 #define D2_BOX_FLAG_RADIUS          32u
 #define D2_BOX_FLAG_LW              64u
+#define D2_BOX_FLAG_RADII4          128u
 #define D2_TEXT_FLAG_HAS_CLIP       0x01000000u
 
 /* Immediate-mode `submit-frame' meta opcodes. */
@@ -66,6 +67,7 @@ typedef struct {
 	bool used;
 	uint64_t hash;
 	int size_half_px;
+	int scale_q;
 	uint32_t flags;
 	uint32_t color_key; /* 0 = monochrome color-agnostic, else 0xFFRRGGBB */
 	char family[128];
@@ -80,6 +82,8 @@ typedef struct {
 	float x, y, w, h;
 	float radius;
 	float opacity;
+	float angle;
+	float blur;
 	float clip[4];
 	int group_slot;
 	bool is_rgba;
@@ -93,6 +97,7 @@ typedef struct {
 typedef struct {
 	bool used;
 	bool is_rgba;
+	int blur_q;
 	uint64_t hash;
 	char *path;
 	int src_w;
@@ -182,6 +187,7 @@ typedef struct {
 	float rect[4];
 	float radius;
 	float opacity;
+	float angle;
 	float clip[4];
 } d2_prep_img_t;
 
@@ -354,7 +360,7 @@ d2_hash_bytes (const uint8_t *data, size_t len, uint64_t seed)
 
 static uint64_t
 d2_hash_label (const char *text, const char *family, int size_half_px,
-               uint32_t flags, uint32_t color_key)
+               int scale_q, uint32_t flags, uint32_t color_key)
 {
 	uint64_t h = 14695981039346656037ULL;
 	for (const unsigned char *p = (const unsigned char *) text; *p; p++) {
@@ -365,6 +371,7 @@ d2_hash_label (const char *text, const char *family, int size_half_px,
 		h ^= *p; h *= 1099511628211ULL;
 	}
 	h ^= (uint64_t) size_half_px; h *= 1099511628211ULL;
+	h ^= (uint64_t) scale_q * 11400714819323198485ULL;
 	h ^= (uint64_t) flags * 2654435761ULL;
 	h ^= (uint64_t) color_key * 2246822519ULL;
 	return h;
@@ -531,9 +538,10 @@ d2_atlas_reset (d2_state_t *st)
 
 static d2_atlas_entry_t *
 d2_atlas_lookup (d2_state_t *st, const char *text, const char *fam,
-                 int size_q, uint32_t flags, uint32_t color_key, uint64_t *out_h)
+                 int size_q, int scale_q, uint32_t flags, uint32_t color_key,
+                 uint64_t *out_h)
 {
-	uint64_t h = d2_hash_label(text, fam, size_q, flags, color_key);
+	uint64_t h = d2_hash_label(text, fam, size_q, scale_q, flags, color_key);
 	if (out_h) *out_h = h;
 	uint32_t mask = D2_ATLAS_HASH_CAP - 1;
 	uint32_t idx = (uint32_t) (h & mask);
@@ -541,8 +549,8 @@ d2_atlas_lookup (d2_state_t *st, const char *text, const char *fam,
 		d2_atlas_entry_t *e = &st->atlas[(idx + probe) & mask];
 		if (!e->used)
 			return NULL;
-		if (e->hash == h && e->size_half_px == size_q && e->flags == flags
-		    && e->color_key == color_key
+		if (e->hash == h && e->size_half_px == size_q && e->scale_q == scale_q
+		    && e->flags == flags && e->color_key == color_key
 		    && strcmp(e->family, fam) == 0 && e->text && strcmp(e->text, text) == 0)
 			return e;
 	}
@@ -551,8 +559,8 @@ d2_atlas_lookup (d2_state_t *st, const char *text, const char *fam,
 
 static d2_atlas_entry_t *
 d2_atlas_get (d2_state_t *st, const char *text, const char *family,
-              float phys_size, uint32_t flags, const float fg_rgba[4],
-              bool allow_reset)
+              float logical_size, float scale, uint32_t flags,
+              const float fg_rgba[4], bool allow_reset)
 {
 	if (!text || !text[0] || !st->gpu) return NULL;
 	if (st->atlas_cx == 0) {
@@ -560,11 +568,14 @@ d2_atlas_get (d2_state_t *st, const char *text, const char *family,
 		st->atlas_cy = 1;
 	}
 	const char *fam = family ? family : "";
-	int size_q = (int) lroundf(phys_size * 2.0f);
+	int size_q = (int) lroundf(logical_size * 2.0f);
 	if (size_q < 8) size_q = 8;
+	int scale_q = (int) lroundf((scale > 0.25f ? scale : 1.0f) * 4.0f);
+	if (scale_q < 2) scale_q = 2;
 
 	uint64_t h_mono = 0;
-	d2_atlas_entry_t *hit = d2_atlas_lookup(st, text, fam, size_q, flags, 0u, &h_mono);
+	d2_atlas_entry_t *hit = d2_atlas_lookup(
+		st, text, fam, size_q, scale_q, flags, 0u, &h_mono);
 	if (hit)
 		return hit;
 
@@ -572,7 +583,8 @@ d2_atlas_get (d2_state_t *st, const char *text, const char *family,
 	uint64_t h_col = 0;
 	bool has_non_ascii = !d2_str_is_ascii(text);
 	if (has_non_ascii) {
-		hit = d2_atlas_lookup(st, text, fam, size_q, flags, fg_key, &h_col);
+		hit = d2_atlas_lookup(
+			st, text, fam, size_q, scale_q, flags, fg_key, &h_col);
 		if (hit)
 			return hit;
 	}
@@ -581,9 +593,10 @@ d2_atlas_get (d2_state_t *st, const char *text, const char *family,
 	int rw = 0, rh = 0;
 	bool is_color = false;
 	float rsize = (float) size_q * 0.5f;
-	if (!egfx_text_rasterize_ex(text, rsize, fam[0] ? fam : NULL, flags, NULL,
+	float rscale = (float) scale_q * 0.25f;
+	if (!egfx_text_rasterize_ex(text, rsize, rscale, fam[0] ? fam : NULL, flags, NULL,
 	                            &rgba, &rw, &rh, &is_color)) {
-		if (!d2_rasterize_ascii_fallback(text, rsize, &rgba, &rw, &rh))
+		if (!d2_rasterize_ascii_fallback(text, rsize * rscale, &rgba, &rw, &rh))
 			return NULL;
 	}
 
@@ -593,7 +606,7 @@ d2_atlas_get (d2_state_t *st, const char *text, const char *family,
 		uint8_t *tinted = NULL;
 		int tw = 0, th = 0;
 		bool tc = true;
-		if (egfx_text_rasterize_ex(text, rsize, fam[0] ? fam : NULL, flags,
+		if (egfx_text_rasterize_ex(text, rsize, rscale, fam[0] ? fam : NULL, flags,
 		                           fg_rgba, &tinted, &tw, &th, &tc) && tinted) {
 			free(rgba);
 			rgba = tinted;
@@ -632,7 +645,9 @@ d2_atlas_get (d2_state_t *st, const char *text, const char *family,
 	free(rgba);
 
 	uint32_t store_key = is_color ? fg_key : 0u;
-	uint64_t h = is_color ? (h_col ? h_col : d2_hash_label(text, fam, size_q, flags, store_key)) : h_mono;
+	uint64_t h = is_color
+		? (h_col ? h_col : d2_hash_label(text, fam, size_q, scale_q, flags, store_key))
+		: h_mono;
 	uint32_t mask = D2_ATLAS_HASH_CAP - 1;
 	uint32_t idx = (uint32_t) (h & mask);
 	d2_atlas_entry_t *slot = NULL;
@@ -654,6 +669,7 @@ d2_atlas_get (d2_state_t *st, const char *text, const char *family,
 	snprintf(slot->family, sizeof slot->family, "%s", fam);
 	slot->hash = h;
 	slot->size_half_px = size_q;
+	slot->scale_q = scale_q;
 	slot->flags = flags;
 	slot->color_key = store_key;
 	slot->phys_w = rw;
@@ -668,6 +684,196 @@ d2_atlas_get (d2_state_t *st, const char *text, const char *family,
 	return slot;
 }
 
+static bool
+d2_compute_dominant_rgb (const uint8_t *rgba, int w, int h, uint8_t out_rgb[3])
+{
+	if (!rgba || w <= 0 || h <= 0)
+		return false;
+	const int grid = 24;
+	int step_x = w > grid ? w / grid : 1;
+	int step_y = h > grid ? h / grid : 1;
+
+	double bin_w[12] = {0};
+	double bin_r[12] = {0}, bin_g[12] = {0}, bin_b[12] = {0};
+	double mean_r = 0.0, mean_g = 0.0, mean_b = 0.0, mean_n = 0.0;
+
+	for (int y = step_y / 2; y < h; y += step_y) {
+		for (int x = step_x / 2; x < w; x += step_x) {
+			const uint8_t *p = rgba + ((size_t) y * (size_t) w + (size_t) x) * 4u;
+			if (p[3] < 24)
+				continue;
+			float inv_a = 1.0f / (float) p[3];
+			float r = (float) p[0] * inv_a;
+			float g = (float) p[1] * inv_a;
+			float b = (float) p[2] * inv_a;
+			if (r > 1.0f) r = 1.0f;
+			if (g > 1.0f) g = 1.0f;
+			if (b > 1.0f) b = 1.0f;
+
+			mean_r += r;
+			mean_g += g;
+			mean_b += b;
+			mean_n += 1.0;
+
+			float cmax = r > g ? (r > b ? r : b) : (g > b ? g : b);
+			float cmin = r < g ? (r < b ? r : b) : (g < b ? g : b);
+			float delta = cmax - cmin;
+			float sat = cmax > 1e-4f ? (delta / cmax) : 0.0f;
+			if (cmax < 0.14f || (cmax > 0.94f && sat < 0.15f) || sat < 0.12f)
+				continue;
+
+			float hue = 0.0f;
+			if (delta > 1e-5f) {
+				if (cmax == r)
+					hue = fmodf((g - b) / delta + 6.0f, 6.0f);
+				else if (cmax == g)
+					hue = (b - r) / delta + 2.0f;
+				else
+					hue = (r - g) / delta + 4.0f;
+			}
+			int bi = ((int) floorf(hue * 2.0f)) % 12;
+			if (bi < 0) bi += 12;
+			float val_w = 1.0f - fabsf(cmax - 0.54f);
+			if (val_w < 0.15f) val_w = 0.15f;
+			double wt = (double) ((0.15f + sat * sat * 2.5f) * val_w);
+			bin_w[bi] += wt;
+			bin_r[bi] += wt * r;
+			bin_g[bi] += wt * g;
+			bin_b[bi] += wt * b;
+		}
+	}
+
+	int best = -1;
+	double best_w = 0.0;
+	for (int i = 0; i < 12; i++) {
+		if (bin_w[i] > best_w) {
+			best_w = bin_w[i];
+			best = i;
+		}
+	}
+
+	double rr, gg, bb;
+	if (best >= 0 && best_w > 0.5) {
+		rr = bin_r[best] / best_w;
+		gg = bin_g[best] / best_w;
+		bb = bin_b[best] / best_w;
+	} else if (mean_n > 0.0) {
+		rr = mean_r / mean_n;
+		gg = mean_g / mean_n;
+		bb = mean_b / mean_n;
+	} else {
+		return false;
+	}
+
+	int ri = (int) lround(rr * 255.0);
+	int gi = (int) lround(gg * 255.0);
+	int bi = (int) lround(bb * 255.0);
+	out_rgb[0] = (uint8_t) (ri < 0 ? 0 : (ri > 255 ? 255 : ri));
+	out_rgb[1] = (uint8_t) (gi < 0 ? 0 : (gi > 255 ? 255 : gi));
+	out_rgb[2] = (uint8_t) (bi < 0 ? 0 : (bi > 255 ? 255 : bi));
+	return true;
+}
+
+static uint8_t *
+d2_blur_rgba_premul (const uint8_t *src, int sw, int sh, float blur_px,
+                     int *out_w, int *out_h)
+{
+	/* Cross-platform multi-pass separable Gaussian blur for fluid backdrops
+	   and frosted artwork.  Downsamples inversely with blur_px and runs 3
+	   5-tap [1 4 6 4 1]/16 passes so GPU bilinear upscaling stays completely
+	   free of banding or ring artifacts at 1 texture sample/pixel. */
+	if (!src || sw <= 0 || sh <= 0 || blur_px < 0.5f)
+		return NULL;
+	float ds = fmaxf(1.0f, blur_px * 0.28f);
+	int dw = (int) lroundf((float) sw / ds);
+	int dh = (int) lroundf((float) sh / ds);
+	if (dw < 24) dw = sw < 24 ? sw : 24;
+	if (dh < 24) dh = sh < 24 ? sh : 24;
+	if (dw > 160) dw = 160;
+	if (dh > 160) dh = 160;
+
+	size_t n = (size_t) dw * (size_t) dh * 4u;
+	uint8_t *a = malloc(n);
+	uint8_t *b = malloc(n);
+	if (!a || !b) {
+		free(a);
+		free(b);
+		return NULL;
+	}
+	/* Area-averaged downsample into `a'. */
+	for (int y = 0; y < dh; y++) {
+		int y0 = (y * sh) / dh;
+		int y1 = ((y + 1) * sh) / dh;
+		if (y1 <= y0) y1 = y0 + 1;
+		if (y1 > sh) y1 = sh;
+		for (int x = 0; x < dw; x++) {
+			int x0 = (x * sw) / dw;
+			int x1 = ((x + 1) * sw) / dw;
+			if (x1 <= x0) x1 = x0 + 1;
+			if (x1 > sw) x1 = sw;
+			uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0, cnt = 0;
+			for (int sy = y0; sy < y1; sy++) {
+				const uint8_t *row = src + ((size_t) sy * (size_t) sw) * 4u;
+				for (int sx = x0; sx < x1; sx++) {
+					const uint8_t *p = row + (size_t) sx * 4u;
+					s0 += p[0]; s1 += p[1]; s2 += p[2]; s3 += p[3];
+					cnt++;
+				}
+			}
+			uint8_t *dst = a + ((size_t) y * (size_t) dw + (size_t) x) * 4u;
+			dst[0] = (uint8_t) (s0 / cnt);
+			dst[1] = (uint8_t) (s1 / cnt);
+			dst[2] = (uint8_t) (s2 / cnt);
+			dst[3] = (uint8_t) (s3 / cnt);
+		}
+	}
+	/* 3 passes of separable 5-tap Gaussian [1, 4, 6, 4, 1] / 16. */
+	int passes = blur_px >= 18.0f ? 4 : (blur_px >= 6.0f ? 3 : 2);
+	static const int kw[5] = { 1, 4, 6, 4, 1 };
+	for (int pass = 0; pass < passes; pass++) {
+		for (int y = 0; y < dh; y++) {
+			for (int x = 0; x < dw; x++) {
+				uint32_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+				for (int k = -2; k <= 2; k++) {
+					int xx = x + k;
+					if (xx < 0) xx = 0;
+					else if (xx >= dw) xx = dw - 1;
+					const uint8_t *p = a + ((size_t) y * (size_t) dw + (size_t) xx) * 4u;
+					uint32_t w = (uint32_t) kw[k + 2];
+					c0 += p[0] * w; c1 += p[1] * w; c2 += p[2] * w; c3 += p[3] * w;
+				}
+				uint8_t *dst = b + ((size_t) y * (size_t) dw + (size_t) x) * 4u;
+				dst[0] = (uint8_t) ((c0 + 8u) >> 4);
+				dst[1] = (uint8_t) ((c1 + 8u) >> 4);
+				dst[2] = (uint8_t) ((c2 + 8u) >> 4);
+				dst[3] = (uint8_t) ((c3 + 8u) >> 4);
+			}
+		}
+		for (int y = 0; y < dh; y++) {
+			for (int x = 0; x < dw; x++) {
+				uint32_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+				for (int k = -2; k <= 2; k++) {
+					int yy = y + k;
+					if (yy < 0) yy = 0;
+					else if (yy >= dh) yy = dh - 1;
+					const uint8_t *p = b + ((size_t) yy * (size_t) dw + (size_t) x) * 4u;
+					uint32_t w = (uint32_t) kw[k + 2];
+					c0 += p[0] * w; c1 += p[1] * w; c2 += p[2] * w; c3 += p[3] * w;
+				}
+				uint8_t *dst = a + ((size_t) y * (size_t) dw + (size_t) x) * 4u;
+				dst[0] = (uint8_t) ((c0 + 8u) >> 4);
+				dst[1] = (uint8_t) ((c1 + 8u) >> 4);
+				dst[2] = (uint8_t) ((c2 + 8u) >> 4);
+				dst[3] = (uint8_t) ((c3 + 8u) >> 4);
+			}
+		}
+	}
+	free(b);
+	*out_w = dw;
+	*out_h = dh;
+	return a;
+}
+
 static d2_img_cache_t *
 d2_get_image_tex (d2_state_t *st, const d2_image_t *img)
 {
@@ -675,6 +881,7 @@ d2_get_image_tex (d2_state_t *st, const d2_image_t *img)
 	if (!img->is_rgba && (!img->path || !img->path[0])) return NULL;
 	if (img->is_rgba && (!img->rgba || img->src_w <= 0 || img->src_h <= 0)) return NULL;
 
+	int blur_q = img->blur >= 0.5f ? (int) lroundf(fminf(img->blur, 120.0f)) : 0;
 	int64_t cur_mtime = 0, cur_fsize = 0;
 	if (!img->is_rgba && img->path) {
 		struct stat sb;
@@ -691,7 +898,7 @@ d2_get_image_tex (d2_state_t *st, const d2_image_t *img)
 		d2_img_cache_t *e = &st->img_cache[i];
 		if (e->used) {
 			bool hit = false;
-			if (e->is_rgba == img->is_rgba && e->hash == img->hash) {
+			if (e->is_rgba == img->is_rgba && e->blur_q == blur_q && e->hash == img->hash) {
 				if (img->is_rgba)
 					hit = (e->src_w == img->src_w && e->src_h == img->src_h);
 				else
@@ -735,6 +942,19 @@ d2_get_image_tex (d2_state_t *st, const d2_image_t *img)
 		pixels = decoded;
 	}
 
+	int up_w = iw, up_h = ih;
+	if (blur_q > 0) {
+		int bw = 0, bh = 0;
+		uint8_t *blurred = d2_blur_rgba_premul(pixels, iw, ih, (float) blur_q, &bw, &bh);
+		if (blurred) {
+			free(decoded);
+			decoded = blurred;
+			pixels = blurred;
+			up_w = bw;
+			up_h = bh;
+		}
+	}
+
 	d2_img_cache_t *slot = &st->img_cache[victim];
 	if (slot->used) {
 		if (slot->tex)
@@ -742,12 +962,13 @@ d2_get_image_tex (d2_state_t *st, const d2_image_t *img)
 		free(slot->path);
 		memset(slot, 0, sizeof *slot);
 	}
-	slot->tex = egfx_gpu_2d_img_create(st->gpu, iw, ih, pixels);
+	slot->tex = egfx_gpu_2d_img_create(st->gpu, up_w, up_h, pixels);
 	free(decoded);
 	if (!slot->tex)
 		return NULL;
 
 	slot->is_rgba = img->is_rgba;
+	slot->blur_q = blur_q;
 	slot->hash = img->hash;
 	slot->src_w = iw;
 	slot->src_h = ih;
@@ -1033,6 +1254,7 @@ d2_resolve_group (const d2_state_t *st, uint32_t gid)
 		chain[depth++] = g;
 		cur = g->parent_id;
 	}
+	bool clip_empty = false;
 	for (int i = depth - 1; i >= 0; i--) {
 		const d2_group_t *g = chain[i];
 		if (!g->visible || g->scale <= 0.001f) {
@@ -1040,7 +1262,7 @@ d2_resolve_group (const d2_state_t *st, uint32_t gid)
 			out.opacity = 0.0f;
 			return out;
 		}
-		if (g->clip[2] > 0.0f && g->clip[3] > 0.0f) {
+		if (!clip_empty && g->clip[2] > 0.0f && g->clip[3] > 0.0f) {
 			float gc[4] = {
 				out.tx + g->clip[0] * out.scale,
 				out.ty + g->clip[1] * out.scale,
@@ -1048,15 +1270,23 @@ d2_resolve_group (const d2_state_t *st, uint32_t gid)
 				g->clip[3] * out.scale
 			};
 			if (!d2_intersect_clip(&out.has_clip, out.clip, gc)) {
-				out.visible = false;
-				out.opacity = 0.0f;
-				return out;
+				/* Keep out.visible = true so d2_rebuild_scene_gl_cache
+				   retains temporarily clipped-out items (such as scroll
+				   overscan children) for subsequent O(1) group-transform
+				   scroll refreshes.  Zero opacity culls shapes, images,
+				   and labels in O(1) at render time. */
+				clip_empty = true;
+				out.has_clip = true;
+				out.clip[0] = 0.0f;
+				out.clip[1] = 0.0f;
+				out.clip[2] = 0.0f;
+				out.clip[3] = 0.0f;
 			}
 		}
 		out.tx += g->tx * out.scale;
 		out.ty += g->ty * out.scale;
 		out.scale *= g->scale;
-		out.opacity *= g->opacity;
+		out.opacity = clip_empty ? 0.0f : (out.opacity * g->opacity);
 		out.z_off += g->z_index;
 	}
 	return out;
@@ -1313,7 +1543,15 @@ d2_apply_scene_ops (d2_state_t *st,
 			memset(shape, 0, sizeof shape);
 			size_t fp = (size_t) foff + 4u;
 			float rad = 0.0f, lw = 0.0f;
-			if (bflags & D2_BOX_FLAG_RADIUS) {
+			bool has_r4 = (bflags & D2_BOX_FLAG_RADII4) != 0;
+			if (has_r4) {
+				if (fp + 4 > float_len) goto bad_float;
+				shape[5] = floats[fp++];
+				shape[6] = floats[fp++];
+				shape[7] = floats[fp++];
+				shape[8] = floats[fp++];
+				rad = -1.0f;
+			} else if (bflags & D2_BOX_FLAG_RADIUS) {
 				if (fp + 1 > float_len) goto bad_float;
 				rad = floats[fp++];
 			}
@@ -1321,7 +1559,7 @@ d2_apply_scene_ops (d2_state_t *st,
 				if (fp + 1 > float_len) goto bad_float;
 				lw = floats[fp++];
 			}
-			shape[0]  = (rad > 0.0f) ? 2.0f : 1.0f;
+			shape[0]  = (has_r4 || rad > 0.0f) ? 2.0f : 1.0f;
 			shape[1]  = floats[foff + 0];
 			shape[2]  = floats[foff + 1];
 			shape[3]  = floats[foff + 2];
@@ -1412,7 +1650,7 @@ d2_apply_scene_ops (d2_state_t *st,
 			uint32_t foff     = d2_read_u32(ops + pos); pos += 4;
 			uint32_t path_off = d2_read_u32(ops + pos); pos += 4;
 			uint32_t path_len = d2_read_u32(ops + pos); pos += 4;
-			if ((size_t) foff + 10 > float_len) goto bad_float;
+			if ((size_t) foff + 12 > float_len) goto bad_float;
 			if ((size_t) path_off + path_len > str_len) goto bad_str;
 			d2_scene_item_t *ex = d2_item_find(st, id);
 			bool patched = d2_can_patch_item(st, ex, D2_SITEM_IMAGE, gid, z, order, struct_dirty);
@@ -1439,6 +1677,8 @@ d2_apply_scene_ops (d2_state_t *st,
 				it->u.image.clip[1] = floats[foff + 7];
 				it->u.image.clip[2] = floats[foff + 8];
 				it->u.image.clip[3] = floats[foff + 9];
+				it->u.image.angle = floats[foff + 10];
+				it->u.image.blur = floats[foff + 11];
 				it->u.image.is_rgba = false;
 				it->u.image.path = malloc((size_t) path_len + 1u);
 				if (it->u.image.path) {
@@ -1690,8 +1930,18 @@ d2_prepare_frame (d2_state_t *st, int phys_w, int phys_h, float scale,
 				if (c[1] + c[3] < vb) vb = c[1] + c[3];
 				if (vr <= vl || vb <= vt) continue;
 			}
-			if (wx + ww < vl || wx > vr || wy + wh < vt || wy > vb)
+			if (fabsf(im->angle) > 1e-5f) {
+				float ca = fabsf(cosf(im->angle));
+				float sa = fabsf(sinf(im->angle));
+				float cx = wx + ww * 0.5f;
+				float cy = wy + wh * 0.5f;
+				float hw = 0.5f * (ww * ca + wh * sa);
+				float hh = 0.5f * (ww * sa + wh * ca);
+				if (cx + hw < vl || cx - hw > vr || cy + hh < vt || cy - hh > vb)
+					continue;
+			} else if (wx + ww < vl || wx > vr || wy + wh < vt || wy > vb) {
 				continue;
+			}
 
 			d2_img_cache_t *entry = d2_get_image_tex(st, im);
 			if (!entry || !entry->tex)
@@ -1709,6 +1959,7 @@ d2_prepare_frame (d2_state_t *st, int phys_w, int phys_h, float scale,
 			pi->rect[0] = wx; pi->rect[1] = wy; pi->rect[2] = ww; pi->rect[3] = wh;
 			pi->radius = im->radius > 0.0f ? im->radius * sc : 0.0f;
 			pi->opacity = wop;
+			pi->angle = im->angle;
 			pi->clip[0] = hc ? c[0] : 0.0f;
 			pi->clip[1] = hc ? c[1] : 0.0f;
 			pi->clip[2] = hc ? c[2] : 0.0f;
@@ -1794,9 +2045,8 @@ d2_prepare_frame (d2_state_t *st, int phys_w, int phys_h, float scale,
 					if (halign == 2 && wx < vl)
 						continue;
 
-					float phys_sz = wsz * scale;
 					d2_atlas_entry_t *entry = d2_atlas_get(
-						st, lb->text, lb->family, phys_sz, lb->flags,
+						st, lb->text, lb->family, wsz, scale, lb->flags,
 						lb->rgba, attempt == 0);
 					if (st->atlas_epoch != start_epoch && attempt == 0) {
 						restarted = true;
@@ -1812,6 +2062,12 @@ d2_prepare_frame (d2_state_t *st, int phys_w, int phys_h, float scale,
 					else if (halign == 2) lx -= lw;
 					if (valign == 1)      ly -= lh * 0.5f;
 					else if (valign == 2) ly -= lh;
+					/* Snap unscaled UI labels onto exact physical pixel boundaries so
+					   bilinear atlas sampling maps 1:1 to screen pixels with zero blur. */
+					if (fabsf(sc - 1.0f) < 1e-4f && scale > 0.0f) {
+						lx = floorf(lx * scale + 0.5f) / scale;
+						ly = floorf(ly * scale + 0.5f) / scale;
+					}
 
 					if (lx + lw < vl || lx > vr || ly + lh < vt || ly > vb)
 						continue;
@@ -1864,7 +2120,8 @@ d2_emit_prepared_batches (d2_state_t *st, int phys_w, int phys_h, float scale, i
 		for (int ii = pb->img_start; ii < pb->img_start + pb->img_count; ii++) {
 			const d2_prep_img_t *pi = &st->prep_images[ii];
 			egfx_gpu_2d_draw_image(st->gpu, pi->tex, phys_w, phys_h, scale,
-			                       pi->rect, pi->radius, pi->opacity, pi->clip);
+			                       pi->rect, pi->radius, pi->opacity,
+			                       pi->angle, pi->clip);
 		}
 		if (pb->lbl_count > 0) {
 			egfx_gpu_2d_draw_labels(st->gpu, phys_w, phys_h, scale,
@@ -2735,6 +2992,50 @@ d2_call (void *user, const char *method,
 		out_result->kind = EGFX_VAL_FLOAT_ARRAY;
 		out_result->as.f32.ptr = res;
 		out_result->as.f32.len = 3;
+		out_result->owned = true;
+		return true;
+	}
+
+	if (strcmp(method, "image-dominant-color") == 0) {
+		if (nargs < 1 || args[0].kind != EGFX_VAL_STRING
+		    || !args[0].as.str.ptr || args[0].as.str.len == 0) {
+			out_result->kind = EGFX_VAL_NIL;
+			return true;
+		}
+		size_t plen = args[0].as.str.len;
+		char *pbuf = malloc(plen + 1u);
+		if (!pbuf) {
+			out_result->kind = EGFX_VAL_NIL;
+			return true;
+		}
+		memcpy(pbuf, args[0].as.str.ptr, plen);
+		pbuf[plen] = '\0';
+		uint8_t *rgba = NULL;
+		int iw = 0, ih = 0;
+		uint8_t rgb[3] = {0, 0, 0};
+		bool ok = egfx_image_load_file(pbuf, &rgba, &iw, &ih);
+		free(pbuf);
+		if (!ok || !rgba) {
+			free(rgba);
+			out_result->kind = EGFX_VAL_NIL;
+			return true;
+		}
+		bool got = d2_compute_dominant_rgb(rgba, iw, ih, rgb);
+		free(rgba);
+		if (!got) {
+			out_result->kind = EGFX_VAL_NIL;
+			return true;
+		}
+		char *hex = malloc(8u);
+		if (!hex) {
+			out_result->kind = EGFX_VAL_NIL;
+			return true;
+		}
+		snprintf(hex, 8u, "#%02x%02x%02x",
+		         (unsigned) rgb[0], (unsigned) rgb[1], (unsigned) rgb[2]);
+		out_result->kind = EGFX_VAL_STRING;
+		out_result->as.str.ptr = hex;
+		out_result->as.str.len = 7u;
 		out_result->owned = true;
 		return true;
 	}

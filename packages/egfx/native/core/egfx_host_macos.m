@@ -120,6 +120,7 @@ struct egfx_host {
 	egfx_keyboard_mode_t last_keyboard_mode;
 	int last_hole_count;
 	egfx_rect_t last_holes[EGFX_MAX_HOLES];
+	double last_right_hit_inset;
 	int cursor_kind;
 	bool has_rect;
 	bool pointer_locked;
@@ -168,7 +169,12 @@ egfx_macos_set_pointer_lock (egfx_host_t *h, bool lock)
 static bool
 egfx_macos_point_in_hole (const egfx_host_t *h, NSView *clip_view, NSPoint pt_in_clip)
 {
-	if (!h || !clip_view || h->last_hole_count <= 0)
+	if (!h || !clip_view)
+		return false;
+	if (h->last_right_hit_inset > 0.0
+	    && pt_in_clip.x >= clip_view.bounds.size.width - h->last_right_hit_inset)
+		return true;
+	if (h->last_hole_count <= 0)
 		return false;
 	double ly = clip_view.bounds.size.height - pt_in_clip.y;
 	for (int i = 0; i < h->last_hole_count; i++) {
@@ -241,17 +247,12 @@ egfx_macos_restore_emacs_focus (NSView *view)
 	    && h->last_pointer_mode != EGFX_POINTER_CAPTURE
 	    && h->last_pointer_mode != EGFX_POINTER_LOCK)
 		return nil;
-	/* Pass pointer hits through occlusion holes to underlying Emacs. */
+	/* Pass pointer hits through occlusion holes & window-divider edge to Emacs. */
 	NSPoint local = [self convertPoint:point fromView:self.superview];
 	if (!NSPointInRect(local, self.bounds))
 		return nil;
-	double ly = self.bounds.size.height - local.y;
-	for (int i = 0; i < h->last_hole_count; i++) {
-		egfx_rect_t r = h->last_holes[i];
-		if (local.x >= r.x && local.x <= r.x + r.w &&
-		    ly >= r.y && ly <= r.y + r.h)
-			return nil;
-	}
+	if (egfx_macos_point_in_hole(h, self, local))
+		return nil;
 	return [super hitTest:point];
 }
 
@@ -266,7 +267,8 @@ egfx_macos_restore_emacs_focus (NSView *view)
 		&& (h->native_container
 		    || h->last_pointer_mode == EGFX_POINTER_CAPTURE
 		    || h->last_pointer_mode == EGFX_POINTER_LOCK
-		    || h->last_keyboard_mode == EGFX_KEYBOARD_RAW);
+		    || h->last_keyboard_mode == EGFX_KEYBOARD_RAW
+		    || h->last_keyboard_mode == EGFX_KEYBOARD_IME);
 }
 
 @end
@@ -293,6 +295,7 @@ static void (*s_egfx_super_app_send_event)(id, SEL, NSEvent *) = NULL;
 static void (*s_egfx_orig_view_mouse_moved)(id, SEL, NSEvent *) = NULL;
 static void (*s_egfx_orig_view_mouse_exited)(id, SEL, NSEvent *) = NULL;
 static void (*s_egfx_orig_view_add_cursor_rect)(id, SEL, NSRect, NSCursor *) = NULL;
+static NSRect (*s_egfx_orig_view_first_rect)(id, SEL, NSRange, NSRangePointer) = NULL;
 static BOOL s_egfx_pointer_over_clip = NO;
 
 static NSView *
@@ -478,7 +481,11 @@ egfx_emacs_view_add_cursor_rect (id self, SEL _cmd, NSRect rect, NSCursor *curso
 		EgfxClipView *clip = (EgfxClipView *) sv;
 		if (!egfx_macos_clip_is_active_overlay(clip))
 			continue;
-		NSRect cut = [view convertRect:clip.bounds fromView:clip];
+		NSRect cut_bounds = clip.bounds;
+		if (clip.host && clip.host->last_right_hit_inset > 0.0)
+			cut_bounds.size.width = fmax(
+				0.0, cut_bounds.size.width - (CGFloat) clip.host->last_right_hit_inset);
+		NSRect cut = [view convertRect:cut_bounds fromView:clip];
 		count = egfx_macos_subtract_rect(pieces, count, 64, cut);
 		egfx_host_t *h = clip.host;
 		if (h && h->last_hole_count > 0) {
@@ -497,6 +504,62 @@ egfx_emacs_view_add_cursor_rect (id self, SEL _cmd, NSRect rect, NSCursor *curso
 	}
 	for (int i = 0; i < count; i++)
 		s_egfx_orig_view_add_cursor_rect(self, _cmd, pieces[i], cursor);
+}
+
+static NSRect
+egfx_emacs_view_first_rect_for_char_range (id self, SEL _cmd,
+                                           NSRange range, NSRangePointer actualRange)
+{
+	NSView *view = [self isKindOfClass:[NSView class]] ? (NSView *) self : nil;
+	NSView *cv = view ? view.superview : nil;
+	NSWindow *win = view ? view.window : nil;
+	if (cv && win) {
+		for (NSView *sv in cv.subviews) {
+			if (![sv isKindOfClass:[EgfxClipView class]])
+				continue;
+			EgfxClipView *clip = (EgfxClipView *) sv;
+			egfx_host_t *h = clip.host;
+			if (!h || !h->surf || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+				continue;
+			if (!atomic_load_explicit(&h->visible, memory_order_acquire) || clip.isHidden)
+				continue;
+			if (!h->surf->vtable || !h->surf->vtable->call || !h->surf->provider_user)
+				continue;
+			egfx_val_t val;
+			memset(&val, 0, sizeof val);
+			char err[64] = {0};
+			BOOL matched = NO;
+			NSRect screenRect = NSZeroRect;
+			if (h->surf->vtable->call(h->surf->provider_user, "ime-cursor-rect",
+			                          NULL, 0, &val, err, sizeof err)
+			    && val.kind == EGFX_VAL_FLOAT_ARRAY
+			    && val.as.f32.ptr && val.as.f32.len >= 5
+			    && val.as.f32.ptr[4] > 0.5f) {
+				NSView *hview = (__bridge NSView *) h->host_view_ref;
+				if (hview && hview.window == win) {
+					double cx = val.as.f32.ptr[0];
+					double cy = val.as.f32.ptr[1];
+					double cw = val.as.f32.ptr[2];
+					double ch = val.as.f32.ptr[3];
+					double bh = hview.bounds.size.height;
+					NSRect local = NSMakeRect(cx, fmax(0.0, bh - cy - ch),
+					                          fmax(cw, 2.0), fmax(ch, 14.0));
+					NSRect winRect = [hview convertRect:local toView:nil];
+					screenRect = [win convertRectToScreen:winRect];
+					matched = YES;
+				}
+			}
+			egfx_val_free(&val);
+			if (matched) {
+				if (actualRange)
+					*actualRange = range;
+				return screenRect;
+			}
+		}
+	}
+	if (s_egfx_orig_view_first_rect)
+		return s_egfx_orig_view_first_rect(self, _cmd, range, actualRange);
+	return NSZeroRect;
 }
 
 static void
@@ -567,6 +630,25 @@ egfx_macos_install_emacs_hooks (void)
 							m_cr, (IMP) egfx_emacs_view_add_cursor_rect);
 				}
 			}
+
+			Method m_fr = class_getInstanceMethod(
+				s_egfx_emacs_view_cls,
+				@selector(firstRectForCharacterRange:actualRange:));
+			if (m_fr) {
+				IMP prev = method_getImplementation(m_fr);
+				const char *types = method_getTypeEncoding(m_fr);
+				s_egfx_orig_view_first_rect =
+					(NSRect (*)(id, SEL, NSRange, NSRangePointer)) prev;
+				if (!class_addMethod(s_egfx_emacs_view_cls,
+				                     @selector(firstRectForCharacterRange:actualRange:),
+				                     (IMP) egfx_emacs_view_first_rect_for_char_range,
+				                     types)) {
+					s_egfx_orig_view_first_rect =
+						(NSRect (*)(id, SEL, NSRange, NSRangePointer))
+						method_setImplementation(
+							m_fr, (IMP) egfx_emacs_view_first_rect_for_char_range);
+				}
+			}
 		}
 	});
 }
@@ -575,10 +657,58 @@ egfx_macos_install_emacs_hooks (void)
    Metal Host NSView (layer-backed CAMetalLayer)
    ------------------------------------------------------------------------- */
 
-@interface EgfxHostView : NSView
+@interface EgfxHostView : NSView <NSTextInputClient>
 @property (nonatomic, assign) egfx_host_t *host;
 @property (nonatomic, strong) NSTrackingArea *hoverArea;
+@property (nonatomic, strong) NSMutableAttributedString *markedAttr;
+@property (nonatomic, assign) NSRange selectedRangeVal;
+@property (nonatomic, assign) BOOL imeHandledEvent;
 @end
+
+static void
+egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
+                             const char *utf8, uint32_t code_first,
+                             uint32_t code_cont, bool bracket_paste)
+{
+	if (!surf || !utf8 || !utf8[0])
+		return;
+	size_t total = strlen(utf8);
+	size_t pos = 0;
+	bool first = true;
+	while (pos < total) {
+		size_t chunk = 0;
+		while (pos + chunk < total) {
+			uint8_t b = (uint8_t) utf8[pos + chunk];
+			size_t clen = 1;
+			if ((b & 0x80u) == 0) clen = 1;
+			else if ((b & 0xE0u) == 0xC0u) clen = 2;
+			else if ((b & 0xF0u) == 0xE0u) clen = 3;
+			else if ((b & 0xF8u) == 0xF0u) clen = 4;
+			if (pos + chunk + clen > total)
+				clen = total - (pos + chunk);
+			if (chunk > 0 && chunk + clen > 15)
+				break;
+			if (chunk == 0 && clen > 15)
+				clen = 15;
+			chunk += clen;
+		}
+		bool last = (pos + chunk >= total);
+		egfx_input_event_t ie;
+		memset(&ie, 0, sizeof ie);
+		ie.type = type;
+		if (bracket_paste) {
+			ie.code = (first && last) ? 3u : (first ? 1u : (last ? 2u : 0u));
+			ie.phase = first ? EGFX_PHASE_BEGIN : (last ? EGFX_PHASE_END : EGFX_PHASE_CHANGED);
+		} else {
+			ie.code = first ? code_first : code_cont;
+		}
+		memcpy(ie.key_utf8, utf8 + pos, chunk);
+		ie.key_utf8[chunk] = '\0';
+		egfx_surface_push_event(surf, &ie);
+		pos += chunk;
+		first = false;
+	}
+}
 
 @implementation EgfxHostView
 
@@ -613,6 +743,15 @@ egfx_macos_install_emacs_hooks (void)
 	ml.framebufferOnly = YES;
 	ml.opaque = !transparent;
 	ml.backgroundColor = nil;
+	ml.contentsGravity = kCAGravityTopLeft;
+	ml.actions = @{
+		@"bounds": [NSNull null],
+		@"position": [NSNull null],
+		@"frame": [NSNull null],
+		@"contents": [NSNull null],
+		@"contentsScale": [NSNull null],
+		@"sublayers": [NSNull null],
+	};
 	ml.maximumDrawableCount = 3;
 	CGColorSpaceRef srgb = egfx_macos_srgb_colorspace();
 	if (srgb)
@@ -640,6 +779,7 @@ egfx_macos_install_emacs_hooks (void)
 	egfx_host_t *h = _host;
 	return h && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
 		&& (h->last_keyboard_mode == EGFX_KEYBOARD_RAW
+		    || h->last_keyboard_mode == EGFX_KEYBOARD_IME
 		    || h->last_pointer_mode == EGFX_POINTER_LOCK);
 }
 
@@ -648,6 +788,7 @@ egfx_macos_install_emacs_hooks (void)
 	egfx_host_t *h = _host;
 	if (h && h->surf && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
 	    && (h->last_keyboard_mode == EGFX_KEYBOARD_RAW
+	        || h->last_keyboard_mode == EGFX_KEYBOARD_IME
 	        || h->last_pointer_mode == EGFX_POINTER_LOCK)) {
 		egfx_gamepad_mark_focused(h->surf);
 		egfx_input_event_t ie;
@@ -663,8 +804,11 @@ egfx_macos_install_emacs_hooks (void)
 	egfx_host_t *h = _host;
 	if (h && h->pointer_locked)
 		egfx_macos_set_pointer_lock(h, false);
+	if (_markedAttr && _markedAttr.length > 0)
+		[self unmarkText];
 	if (h && h->surf && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
 	    && (h->last_keyboard_mode == EGFX_KEYBOARD_RAW
+	        || h->last_keyboard_mode == EGFX_KEYBOARD_IME
 	        || h->last_pointer_mode == EGFX_POINTER_LOCK)) {
 		egfx_input_event_t ie;
 		memset(&ie, 0, sizeof ie);
@@ -683,7 +827,8 @@ egfx_macos_install_emacs_hooks (void)
 	return h && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
 		&& (h->last_pointer_mode == EGFX_POINTER_CAPTURE
 		    || h->last_pointer_mode == EGFX_POINTER_LOCK
-		    || h->last_keyboard_mode == EGFX_KEYBOARD_RAW);
+		    || h->last_keyboard_mode == EGFX_KEYBOARD_RAW
+		    || h->last_keyboard_mode == EGFX_KEYBOARD_IME);
 }
 
 - (void)cursorUpdate:(NSEvent *)ev
@@ -753,6 +898,7 @@ egfx_macos_install_emacs_hooks (void)
 - (void)mouseDown:(NSEvent *)ev
 {
 	if (_host && (_host->last_keyboard_mode == EGFX_KEYBOARD_RAW
+	              || _host->last_keyboard_mode == EGFX_KEYBOARD_IME
 	              || _host->last_pointer_mode == EGFX_POINTER_LOCK) && self.window)
 		[self.window makeFirstResponder:self];
 	if (_host && _host->last_pointer_mode == EGFX_POINTER_LOCK)
@@ -768,6 +914,7 @@ egfx_macos_install_emacs_hooks (void)
 - (void)rightMouseDown:(NSEvent *)ev
 {
 	if (_host && (_host->last_keyboard_mode == EGFX_KEYBOARD_RAW
+	              || _host->last_keyboard_mode == EGFX_KEYBOARD_IME
 	              || _host->last_pointer_mode == EGFX_POINTER_LOCK) && self.window)
 		[self.window makeFirstResponder:self];
 	[self egfxEmitPointer:EGFX_EV_POINTER_DOWN event:ev button:3];
@@ -803,6 +950,12 @@ egfx_macos_install_emacs_hooks (void)
 
 - (void)mouseDragged:(NSEvent *)ev
 {
+	egfx_host_t *h = _host;
+	if (h && !atomic_load_explicit(&h->destroyed, memory_order_acquire)) {
+		NSCursor *cur = egfx_macos_cursor_for_kind(h->cursor_kind);
+		if (cur)
+			[cur set];
+	}
 	[self egfxEmitPointer:EGFX_EV_POINTER_MOVE event:ev button:1];
 }
 
@@ -811,6 +964,19 @@ egfx_macos_install_emacs_hooks (void)
 	egfx_host_t *h = _host;
 	if (!h || !atomic_load_explicit(&h->visible, memory_order_acquire))
 		return;
+	/* If an earlier mouseUp: was lost (e.g. across a window divider resize or
+	   focus handoff), synthesize a clean release before normal hover tracking. */
+	if (h->surf && [NSEvent pressedMouseButtons] == 0) {
+		bool stuck_down = false;
+		egfx_mutex_lock(&h->surf->mu);
+		if (h->surf->mouse_down) {
+			h->surf->mouse_down = false;
+			stuck_down = true;
+		}
+		egfx_mutex_unlock(&h->surf->mu);
+		if (stuck_down)
+			[self egfxEmitPointer:EGFX_EV_POINTER_UP event:ev button:1];
+	}
 	NSView *clip_view = (__bridge NSView *) h->clip_view_ref;
 	if (clip_view && !h->pointer_locked) {
 		NSPoint cp = [clip_view convertPoint:ev.locationInWindow fromView:nil];
@@ -824,7 +990,7 @@ egfx_macos_install_emacs_hooks (void)
 - (void)mouseExited:(NSEvent *)ev
 {
 	egfx_host_t *h = _host;
-	if (h && h->surf) {
+	if (h && h->surf && [NSEvent pressedMouseButtons] == 0) {
 		egfx_mutex_lock(&h->surf->mu);
 		h->surf->mouse_down = false;
 		egfx_mutex_unlock(&h->surf->mu);
@@ -845,8 +1011,9 @@ egfx_macos_install_emacs_hooks (void)
 	ie.y = self.bounds.size.height - p.y;
 	ie.dx = ev.scrollingDeltaX;
 	ie.dy = ev.scrollingDeltaY;
+	ie.code = ev.hasPreciseScrollingDeltas ? 1u : 0u;
 	ie.modifiers = egfx_macos_modifiers(ev.modifierFlags);
-	ie.phase = egfx_macos_phase(ev.phase);
+	ie.phase = egfx_macos_phase(ev.phase != NSEventPhaseNone ? ev.phase : ev.momentumPhase);
 	egfx_surface_push_event(h->surf, &ie);
 }
 
@@ -888,8 +1055,228 @@ egfx_macos_install_emacs_hooks (void)
 	egfx_surface_push_event(h->surf, &ie);
 }
 
+- (BOOL)hasMarkedText
+{
+	return _markedAttr != nil && _markedAttr.length > 0;
+}
+
+- (NSRange)markedRange
+{
+	return (_markedAttr != nil && _markedAttr.length > 0)
+		? NSMakeRange(0, _markedAttr.length)
+		: NSMakeRange(NSNotFound, 0);
+}
+
+- (NSRange)selectedRange
+{
+	return _selectedRangeVal;
+}
+
+- (void)setMarkedText:(id)string
+        selectedRange:(NSRange)selectedRange
+     replacementRange:(NSRange)replacementRange
+{
+	(void) replacementRange;
+	NSString *plain = [string isKindOfClass:[NSAttributedString class]]
+		? [(NSAttributedString *) string string]
+		: ([string isKindOfClass:[NSString class]] ? (NSString *) string : @"");
+	if (!_markedAttr)
+		_markedAttr = [[NSMutableAttributedString alloc] init];
+	[_markedAttr replaceCharactersInRange:NSMakeRange(0, _markedAttr.length)
+	                           withString:(plain ?: @"")];
+	_selectedRangeVal = selectedRange;
+	_imeHandledEvent = YES;
+	egfx_host_t *h = _host;
+	if (!h || !h->surf || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+		return;
+	if (_markedAttr.length == 0) {
+		egfx_input_event_t ie;
+		memset(&ie, 0, sizeof ie);
+		ie.type = EGFX_EV_IME_PREEDIT;
+		ie.code = 0;
+		egfx_surface_push_event(h->surf, &ie);
+	} else {
+		const char *utf8 = [[_markedAttr string] UTF8String];
+		if (utf8 && utf8[0])
+			egfx_macos_emit_utf8_chunks(h->surf, EGFX_EV_IME_PREEDIT,
+			                            utf8, 1u, 2u, false);
+	}
+}
+
+- (void)unmarkText
+{
+	if (_markedAttr)
+		[_markedAttr replaceCharactersInRange:NSMakeRange(0, _markedAttr.length)
+		                           withString:@""];
+	_selectedRangeVal = NSMakeRange(0, 0);
+	egfx_host_t *h = _host;
+	if (h && h->surf && !atomic_load_explicit(&h->destroyed, memory_order_acquire)) {
+		egfx_input_event_t ie;
+		memset(&ie, 0, sizeof ie);
+		ie.type = EGFX_EV_IME_PREEDIT;
+		ie.code = 0;
+		egfx_surface_push_event(h->surf, &ie);
+	}
+}
+
+- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText
+{
+	return @[];
+}
+
+- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range
+                                                actualRange:(NSRangePointer)actualRange
+{
+	(void) range;
+	if (actualRange)
+		*actualRange = NSMakeRange(NSNotFound, 0);
+	return nil;
+}
+
+- (void)insertText:(id)string replacementRange:(NSRange)replacementRange
+{
+	(void) replacementRange;
+	NSString *plain = [string isKindOfClass:[NSAttributedString class]]
+		? [(NSAttributedString *) string string]
+		: ([string isKindOfClass:[NSString class]] ? (NSString *) string : @"");
+	if (_markedAttr && _markedAttr.length > 0)
+		[self unmarkText];
+	_imeHandledEvent = YES;
+	egfx_host_t *h = _host;
+	if (!h || !h->surf || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+		return;
+	const char *utf8 = plain ? [plain UTF8String] : NULL;
+	if (utf8 && utf8[0])
+		egfx_macos_emit_utf8_chunks(h->surf, EGFX_EV_TEXT_INPUT,
+		                            utf8, 0u, 0u, false);
+}
+
+- (NSUInteger)characterIndexForPoint:(NSPoint)point
+{
+	(void) point;
+	return 0;
+}
+
+- (NSRect)firstRectForCharacterRange:(NSRange)range
+                         actualRange:(NSRangePointer)actualRange
+{
+	if (actualRange)
+		*actualRange = range;
+	double cx = 12.0, cy = 24.0, cw = 8.0, ch = 18.0;
+	egfx_host_t *h = _host;
+	if (h && h->surf && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
+	    && h->surf->vtable && h->surf->vtable->call && h->surf->provider_user) {
+		egfx_val_t val;
+		memset(&val, 0, sizeof val);
+		char err[64] = {0};
+		if (h->surf->vtable->call(h->surf->provider_user, "ime-cursor-rect",
+		                          NULL, 0, &val, err, sizeof err)
+		    && val.kind == EGFX_VAL_FLOAT_ARRAY
+		    && val.as.f32.ptr && val.as.f32.len >= 4) {
+			cx = val.as.f32.ptr[0];
+			cy = val.as.f32.ptr[1];
+			cw = val.as.f32.ptr[2];
+			ch = val.as.f32.ptr[3];
+		}
+		egfx_val_free(&val);
+	}
+	double bh = self.bounds.size.height;
+	NSRect local = NSMakeRect(cx, fmax(0.0, bh - cy - ch), fmax(cw, 2.0), fmax(ch, 14.0));
+	NSRect winRect = [self convertRect:local toView:nil];
+	return self.window ? [self.window convertRectToScreen:winRect] : winRect;
+}
+
+- (void)doCommandBySelector:(SEL)selector
+{
+	(void) selector;
+}
+
 - (void)keyDown:(NSEvent *)ev
 {
+	egfx_host_t *h = _host;
+	if (h && h->surf && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
+	    && h->last_keyboard_mode == EGFX_KEYBOARD_IME) {
+		uint32_t key = egfx_key_from_macos(ev.keyCode);
+		uint32_t mods = egfx_macos_modifiers(ev.modifierFlags);
+		BOOL composing = [self hasMarkedText];
+
+		/* Seamless Emacs command & navigation passthrough in `:key-mode ime':
+		   - `C-x', `C-h', `C-s', `C-y' (Emacs prefixes, history search, kill-ring yank)
+		   - All `Super/Cmd' chords except `Cmd+C' / `Cmd+V' / `Cmd+A'
+		   - All `Ctrl+Meta' chords
+		   - All `Meta/Opt' chords (`M-o' ace-window, `M-x', `M-:', `M-0..9', `M-v', etc.)
+		     except shell-readline editing keys (`M-b/f/d/Backspace/Enter/.') and `M-w'
+		     while a terminal mouse selection is active. */
+		if (!composing && self.window) {
+			BOOL is_emacs_ctrl = (mods == EGFX_MOD_CTRL
+			                      && (key == EGFX_KEY_X
+			                          || key == EGFX_KEY_H
+			                          || key == EGFX_KEY_S
+			                          || key == EGFX_KEY_Y));
+			BOOL is_cmd = ((mods & EGFX_MOD_SUPER) != 0
+			               && !(mods == EGFX_MOD_SUPER
+			                    && (key == EGFX_KEY_C || key == EGFX_KEY_V || key == EGFX_KEY_A)));
+			BOOL is_ctrl_meta = ((mods & (EGFX_MOD_CTRL | EGFX_MOD_ALT))
+			                     == (EGFX_MOD_CTRL | EGFX_MOD_ALT));
+			BOOL is_term_meta = (mods == EGFX_MOD_ALT
+			                     && (key == EGFX_KEY_B
+			                         || key == EGFX_KEY_F
+			                         || key == EGFX_KEY_D
+			                         || key == EGFX_KEY_BACKSPACE
+			                         || key == EGFX_KEY_ENTER
+			                         || key == EGFX_KEY_PERIOD));
+			BOOL is_mw_with_sel = NO;
+			if (mods == EGFX_MOD_ALT && key == EGFX_KEY_W
+			    && h->surf->vtable && h->surf->vtable->call && h->surf->provider_user) {
+				egfx_val_t sval;
+				memset(&sval, 0, sizeof sval);
+				char serr[32] = {0};
+				if (h->surf->vtable->call(h->surf->provider_user, "has-selection",
+				                          NULL, 0, &sval, serr, sizeof serr)
+				    && sval.kind == EGFX_VAL_BOOL && sval.as.b)
+					is_mw_with_sel = YES;
+				egfx_val_free(&sval);
+			}
+			BOOL is_emacs_meta = ((mods & EGFX_MOD_ALT) != 0
+			                      && (mods & (EGFX_MOD_CTRL | EGFX_MOD_SUPER)) == 0
+			                      && !is_term_meta && !is_mw_with_sel);
+			if (is_emacs_ctrl || is_cmd || is_ctrl_meta || is_emacs_meta) {
+				egfx_macos_restore_emacs_focus(self);
+				NSResponder *fr = self.window.firstResponder;
+				if (fr && fr != self)
+					[fr keyDown:ev];
+				return;
+			}
+			if (mods == EGFX_MOD_SUPER && key == EGFX_KEY_V) {
+				NSString *clip = [[NSPasteboard generalPasteboard]
+				                  stringForType:NSPasteboardTypeString];
+				const char *utf8 = clip ? [clip UTF8String] : NULL;
+				if (utf8 && utf8[0])
+					egfx_macos_emit_utf8_chunks(h->surf, EGFX_EV_TEXT_INPUT,
+					                            utf8, 0u, 0u, true);
+				return;
+			}
+		}
+
+		BOOL nav_or_special =
+			(key == EGFX_KEY_ENTER || key == EGFX_KEY_ESCAPE
+			 || key == EGFX_KEY_BACKSPACE || key == EGFX_KEY_TAB
+			 || (key >= EGFX_KEY_F1 && key <= EGFX_KEY_UP));
+
+		if (composing
+		    || ((mods & (EGFX_MOD_CTRL | EGFX_MOD_ALT | EGFX_MOD_SUPER)) == 0
+		        && !nav_or_special)) {
+			_imeHandledEvent = NO;
+			NSTextInputContext *ic = self.inputContext;
+			BOOL consumed = ic ? [ic handleEvent:ev] : NO;
+			if (consumed || _imeHandledEvent)
+				return;
+		}
+
+		[self egfxEmitKey:EGFX_EV_KEY_DOWN event:ev];
+		return;
+	}
+
 	[self egfxEmitKey:EGFX_EV_KEY_DOWN event:ev];
 	/* Escape without modifiers releases pointer lock and yields focus back
 	   to Emacs so users are never trapped inside a game surface. */
@@ -1502,11 +1889,13 @@ egfx_host_configure (egfx_host_t *h,
 			|| (cfg->hole_count > 0 &&
 			    memcmp(h->last_holes, cfg->holes,
 			           (size_t) cfg->hole_count * sizeof(egfx_rect_t)) != 0);
+		bool hit_inset_changed = fabs(h->last_right_hit_inset - cfg->right_hit_inset) > 0.1;
+		h->last_right_hit_inset = cfg->right_hit_inset;
 		bool needs_redraw = win_changed || size_changed || style_changed || !prev_vis || clip_view.isHidden;
 
 		atomic_store_explicit(&h->visible, 1, memory_order_release);
 
-		if (needs_redraw || pos_changed || z_changed || holes_changed) {
+		if (needs_redraw || pos_changed || z_changed || holes_changed || hit_inset_changed) {
 			[CATransaction begin];
 			[CATransaction setDisableActions:YES];
 			NSWindow *prev_attached = (win_changed && clip_view.window && clip_view.window != win)
@@ -1517,7 +1906,7 @@ egfx_host_configure (egfx_host_t *h,
 				[cv addSubview:clip_view positioned:NSWindowAbove relativeTo:nil];
 				h->attached_win = (__bridge CFTypeRef) win;
 			}
-			if (z_changed) {
+			if (z_changed || size_changed || !prev_vis) {
 				clip_view.zOrder = cfg->z_index;
 				egfx_macos_sort_z_order(cv);
 				h->last_z = cfg->z_index;
@@ -1528,8 +1917,11 @@ egfx_host_configure (egfx_host_t *h,
 				clip_view.layer.masksToBounds = YES;
 				clip_view.layer.cornerRadius = (CGFloat) fmax(0.0, cfg->corner_radius);
 			}
-			if (view)
+			if (view) {
 				view.frame = NSMakeRect((CGFloat) rel_x, (CGFloat) rel_y, (CGFloat) w, (CGFloat) hh);
+				if (size_changed || win_changed || !prev_vis)
+					[view updateTrackingAreas];
+			}
 			if (ml && (win_changed || size_changed || style_changed)) {
 				ml.contentsScale = scale;
 				ml.opaque = !cfg->transparent;
@@ -1549,7 +1941,6 @@ egfx_host_configure (egfx_host_t *h,
 			}
 			if (clip_view.isHidden)
 				clip_view.hidden = NO;
-			[CATransaction commit];
 
 			h->last_x = rel_x; h->last_y = rel_y;
 			h->last_w = w;     h->last_h = hh;
@@ -1574,15 +1965,37 @@ egfx_host_configure (egfx_host_t *h,
 				egfx_mutex_unlock(&h->surf->mu);
 				egfx_core_resize_surface(h->surf, pw, ph, (double) scale);
 			}
-			if (h->native_container)
+
+			/* Present resized built-in Metal surfaces synchronously inside the
+			   same CATransaction as view/layer geometry so minibuffer & split
+			   resizes never flash a stretched or un-relayouted intermediate frame. */
+			bool sync_tx_present = !h->native_container
+				&& ml != nil
+				&& size_changed
+				&& needs_redraw
+				&& (!h->surf || !h->surf->vtable || !h->surf->vtable->name
+				    || (strcmp(h->surf->vtable->name, "egfx-2d") == 0
+				        || strcmp(h->surf->vtable->name, "pixels") == 0));
+			if (sync_tx_present) {
+				ml.presentsWithTransaction = YES;
+				atomic_store_explicit(&h->busy_retries, 0, memory_order_release);
+				egfx_macos_present_visible(h);
+			}
+			[CATransaction commit];
+			if (sync_tx_present) {
 				[CATransaction flush];
-			if (win_changed || pos_changed || size_changed || holes_changed || !prev_vis || ptr_changed) {
+				ml.presentsWithTransaction = NO;
+			} else if (h->native_container) {
+				[CATransaction flush];
+			}
+
+			if (win_changed || pos_changed || size_changed || holes_changed || hit_inset_changed || !prev_vis || ptr_changed) {
 				if (prev_attached)
 					egfx_macos_invalidate_emacs_cursor_rects(prev_attached);
 				egfx_macos_invalidate_emacs_cursor_rects(win);
 			}
 
-			if (!h->native_container && needs_redraw) {
+			if (!h->native_container && needs_redraw && !sync_tx_present) {
 				atomic_store_explicit(&h->busy_retries, 0, memory_order_release);
 				egfx_macos_present_visible(h);
 			}
@@ -1629,10 +2042,12 @@ egfx_host_request_redraw (egfx_host_t *h)
 		    && surf->host == h
 		    && !atomic_load_explicit(&h->destroyed, memory_order_acquire)) {
 			atomic_store_explicit(&h->pending_redraw, 0, memory_order_release);
-			if (atomic_load_explicit(&h->visible, memory_order_acquire))
-				egfx_macos_present_visible(h);
-			else
+			if (atomic_load_explicit(&h->visible, memory_order_acquire)) {
+				if (egfx_core_needs_redraw(surf))
+					egfx_macos_present_visible(h);
+			} else {
 				egfx_macos_drain_hidden(h);
+			}
 		}
 		egfx_surface_release(surf);
 	});
@@ -1642,8 +2057,6 @@ void
 egfx_host_set_cursor (egfx_host_t *h, int cursor_kind)
 {
 	if (!h || atomic_load_explicit(&h->destroyed, memory_order_acquire))
-		return;
-	if (h->cursor_kind == cursor_kind)
 		return;
 	h->cursor_kind = cursor_kind;
 	@autoreleasepool {
@@ -1695,6 +2108,7 @@ egfx_host_set_focus (egfx_host_t *h, bool focused)
 					return;
 				if (!h->native_container
 				    && h->last_keyboard_mode != EGFX_KEYBOARD_RAW
+				    && h->last_keyboard_mode != EGFX_KEYBOARD_IME
 				    && h->last_pointer_mode != EGFX_POINTER_LOCK)
 					return;
 				NSView *target = view;
