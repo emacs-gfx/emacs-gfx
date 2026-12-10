@@ -999,6 +999,10 @@
 ;; Cancel editing without modifying the web page field and close buffer.
 ;;;###autoload (autoload 'egfx-browser-edit-abort "egfx-browser" nil t)
 ;;
+;; Function: egfx-browser-fill-login ()
+;; Fill the current page's login form from `auth-source'.
+;;;###autoload (autoload 'egfx-browser-fill-login "egfx-browser" nil t)
+;;
 ;; --- Info, Permissions, Clipboard, State & Lifecycle ---
 ;;
 ;; Function: egfx-browser-page-info (&optional full-buffer)
@@ -1103,6 +1107,7 @@
 (require 'egfx-browser-enhance)
 (require 'egfx-browser-devtools)
 (require 'egfx-browser-integrations)
+(require 'egfx-browser-login)
 (require 'egfx-browser-app)
 (require 'egfx-browser-menu)
 

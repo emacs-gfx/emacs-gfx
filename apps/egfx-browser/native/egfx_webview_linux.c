@@ -704,6 +704,7 @@ struct egfx_wv {
 	bool                emacs_file_chooser;
 	bool                ephemeral;
 	bool                allow_web_focus;
+	bool                web_has_selection;
 	bool                restoring_focus;
 	bool                last_focused;
 	bool                muted;
@@ -974,6 +975,10 @@ sig_script_message (void *ucm, void *js_res, void *data)
 	case EGFX_WV_MSG_MALFORMED:
 		break;
 	case EGFX_WV_MSG_STATE:
+		wv->web_has_selection = parsed.as.state.selection;
+		if (wv->cbs.on_web_message)
+			wv->cbs.on_web_message(wv->cb_ctx, msg);
+		break;
 	case EGFX_WV_MSG_CUSTOM:
 		if (wv->cbs.on_web_message)
 			wv->cbs.on_web_message(wv->cb_ctx, msg);
@@ -992,6 +997,8 @@ sig_load_changed (void *obj, int load_event, void *data)
 	/* Main-frame only: 0=STARTED, 1=REDIRECTED, 2=COMMITTED. */
 	if (load_event != 0 && load_event != 1 && load_event != 2)
 		return;
+	if (load_event == 0)
+		wv->web_has_selection = false;
 	const char *uri = g_wk.wk_get_uri(wv->webview);
 	if (!uri || !uri[0])
 		return;
@@ -1742,7 +1749,11 @@ sig_key_press (void *widget, void *raw_ev, void *data)
 		uint32_t k = ev->keyval;
 		if (k >= 'A' && k <= 'Z')
 			k = k - 'A' + 'a';
-		if (k != 'c' && k != 'v' && k != 'x' && k != 'a' && k != 'z' && k != 'y')
+		/* Ctrl+C goes to Emacs (the C-c prefix) unless the page has a
+		   selection to copy, matching the Windows backend. */
+		if (k == 'c')
+			forward = has_shift || !wv->web_has_selection;
+		else if (k != 'v' && k != 'x' && k != 'a' && k != 'z' && k != 'y')
 			forward = true;
 	}
 	if (forward && g_wk.gtk_widget_event && wv->gtk_box) {

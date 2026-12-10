@@ -33,6 +33,7 @@
 (require 'egfx-browser-enhance)
 (require 'egfx-browser-devtools)
 (require 'egfx-browser-integrations)
+(require 'egfx-browser-login)
 
 (define-error 'egfx-browser-error "egfx-browser error")
 
@@ -494,8 +495,7 @@ One of `error', `secure', `insecure', or `local'."
    ((string-prefix-p "https://" (or egfx-browser--url ""))
     'secure)
    ((string-prefix-p "http://" (or egfx-browser--url ""))
-    (if (string-match-p "\\`http://\\(?:localhost\\|127\\.0\\.0\\.1\\|\\[::1\\]\\)\\(?:[:/]\\|\\'\\)"
-                        egfx-browser--url)
+    (if (string-match-p egfx-browser--login-loopback-regexp egfx-browser--url)
         'local
       'insecure))
    (t 'local)))
@@ -1393,8 +1393,59 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
        (lambda ()
          (egfx-browser--call egfx-browser--canvas 'permission-respond req-id nil)))))))
 
+(defun egfx-browser--auth-saved-allowed-p (host is-proxy)
+  "Return non-nil when an HTTP auth challenge may be offered saved entries.
+HOST is the challenge host; IS-PROXY is non-nil for a proxy challenge.
+That is a non-proxy challenge on a secure page whose host is HOST or
+shares its registrable domain."
+  (and (not is-proxy)
+       (not (string-empty-p host))
+       (egfx-browser--login-secure-url-p egfx-browser--url)
+       (let ((page-host (url-host (url-generic-parse-url egfx-browser--url))))
+         (and (stringp page-host)
+              (equal (egfx-browser--login-registrable-domain host)
+                     (egfx-browser--login-registrable-domain page-host))))))
+
+(defun egfx-browser--auth-saved-entries (host is-proxy)
+  "Return the saved login entries to offer for an HTTP auth challenge.
+HOST is the challenge host; IS-PROXY is non-nil for a proxy challenge.
+Return nil unless `egfx-browser--auth-saved-allowed-p', or when the
+`auth-source' lookup fails."
+  (when (egfx-browser--auth-saved-allowed-p host is-proxy)
+    (condition-case nil
+        (egfx-browser--login-search host)
+      (egfx-browser-login-lookup-failed nil))))
+
+(defun egfx-browser--auth-pick-saved (entries realm host)
+  "Ask whether to answer an HTTP auth challenge with one of ENTRIES.
+REALM is the challenge realm, shown when non-empty.  HOST is the challenge
+host, named in the prompt when it differs from the entry's host.  Return
+\(USER . SECRET) for the entry the user accepts, or nil to fall back to
+the manual prompt."
+  (let ((entry
+         (if (null (cdr entries))
+             (and (y-or-n-p
+                   (format "%s%s%s — use saved credentials? "
+                           (egfx-browser--login-label (car entries))
+                           (if (string-empty-p realm) "" (format " (%s)" realm))
+                           (if (equal host (plist-get (car entries) :host))
+                               ""
+                             (format " for %s" host))))
+                  (car entries))
+           (egfx-browser--login-read-entry
+            (format "HTTP credentials for %s%s: " host
+                    (if (string-empty-p realm) "" (format " (%s)" realm)))
+            entries nil "Type credentials manually"))))
+    (when entry
+      (let ((secret (condition-case nil
+                        (egfx-browser--login-secret entry)
+                      (error nil))))
+        (and secret (cons (plist-get entry :user) secret))))))
+
 (defun egfx-browser--handle-auth-request (ev)
-  "Handle native `auth-requested' event EV in current browser buffer."
+  "Handle native `auth-requested' event EV in current browser buffer.
+A saved `auth-source' entry is sent only after the user confirms it, and
+only for the page's own site on a secure page; otherwise prompt."
   (let* ((buf (current-buffer))
          (req-id (plist-get ev :id))
          (raw-host (or (plist-get ev :host) ""))
@@ -1406,22 +1457,32 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
     (egfx-browser--defer-interactive
      buf
      (lambda ()
-       (let ((found (and (not is-proxy)
-                         (not (string-empty-p host))
-                         (ignore-errors
-                           (car (auth-source-search :host host :max 1 :create nil)))))
+       ;; Focus first, so a gpg or keychain prompt from the lookup is seen.
+       (egfx-browser-focus-emacs)
+       (let ((picked nil)
              (sent nil))
-         (when found
-           (let* ((u (or (plist-get found :user) ""))
-                  (s (plist-get found :secret))
-                  (p (condition-case nil
-                         (if (functionp s) (funcall s) (or s ""))
-                       ((error quit) nil))))
-             (when (stringp p)
-               (egfx-browser--call egfx-browser--canvas 'auth-respond req-id t u p)
-               (setq sent t))))
+         ;; `quit' in the lookup or the choice cancels the challenge; an
+         ;; error there only drops the saved entries, so the manual prompt
+         ;; still runs.
+         (condition-case nil
+             (let ((entries (condition-case nil
+                                (egfx-browser--auth-saved-entries host is-proxy)
+                              (error nil))))
+               (when entries
+                 (setq picked (condition-case nil
+                                  (egfx-browser--auth-pick-saved entries realm host)
+                                (error nil)))
+                 ;; The page may have moved on while the prompt was open.
+                 (unless (egfx-browser--auth-saved-allowed-p host is-proxy)
+                   (setq picked nil))))
+           (quit
+            (egfx-browser--call egfx-browser--canvas 'auth-respond req-id nil "" "")
+            (setq sent t)))
+         (when (and picked (not sent))
+           (egfx-browser--call egfx-browser--canvas 'auth-respond
+                               req-id t (car picked) (cdr picked))
+           (setq sent t))
          (unless sent
-           (egfx-browser-focus-emacs)
            (let ((ok nil) (user "") (pass ""))
              (condition-case nil
                  (let* ((label (if (string-empty-p realm)
@@ -1979,6 +2040,7 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
     (define-key map (kbd "m") #'egfx-browser-toggle-mute)
     (define-key map (kbd "e") #'egfx-browser-edit-field)
     (define-key map (kbd "C-c C-e") #'egfx-browser-edit-field)
+    (define-key map (kbd "C-c C-f") #'egfx-browser-fill-login)
     (define-key map (kbd "C-c C-o") #'egfx-browser-clip-org)
     (define-key map (kbd "C-c C-l") #'egfx-browser-org-store-link)
     (define-key map (kbd "<f12>") #'egfx-browser-devtools)
@@ -2133,6 +2195,7 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
     (define-key map (kbd "0") #'egfx-browser-zoom-reset)
     (define-key map (kbd "e") #'egfx-browser-edit-field)
     (define-key map (kbd "C-c C-e") #'egfx-browser-edit-field)
+    (define-key map (kbd "C-c C-f") #'egfx-browser-fill-login)
     (define-key map (kbd "C-c C-o") #'egfx-browser-clip-org)
     (define-key map (kbd "C-c C-l") #'egfx-browser-org-store-link)
     (define-key map (kbd "<f12>") #'egfx-browser-devtools)

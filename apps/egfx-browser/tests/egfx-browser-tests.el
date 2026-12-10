@@ -3589,5 +3589,794 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
         (should (egfx-browser-session-delete "cross-prof"))
         (should-not (member "cross-prof" (egfx-browser-session-list)))))))
 
+;; ---------------------------------------------------------------------------
+;; Login fill from auth-source (CE-001)
+;; ---------------------------------------------------------------------------
+
+(defconst egfx-browser-test--login-secret "marker-not-a-real-secret-7f3a"
+  "Distinctive password used by login tests to detect leaks.")
+
+(defmacro egfx-browser-test--with-auth-entries (calls-sym entries &rest body)
+  "Run BODY with `auth-source-search' answering from ENTRIES.
+ENTRIES is a list of (HOST USER SECRET).  Each call's argument plist is
+pushed onto CALLS-SYM.  `egfx-browser--login-last-user' is isolated."
+  (declare (indent 2))
+  `(let ((,calls-sym nil)
+         (egfx-browser--login-last-user nil))
+     (cl-letf (((symbol-function 'auth-source-search)
+                (lambda (&rest spec)
+                  (push spec ,calls-sym)
+                  (let ((host (plist-get spec :host)))
+                    (delq nil
+                          (mapcar (lambda (e)
+                                    (when (equal (nth 0 e) host)
+                                      (let ((secret (nth 2 e)))
+                                        (list :host (nth 0 e) :user (nth 1 e)
+                                              :secret (lambda () secret)))))
+                                  ,entries))))))
+       ,@body)))
+
+(ert-deftest egfx-browser-test-login-url-domain-probe ()
+  ;; The host walk relies on these `url-domain' answers; a different Emacs
+  ;; build that answers differently must fail here, not change matching.
+  (dolist (case '(("accounts.github.com" . "github.com")
+                  ("foo.co.uk" . "foo.co.uk")
+                  ("github.com.evil.io" . "evil.io")
+                  ("a.b.github.io" . "b.github.io")
+                  ("localhost" . nil)
+                  ("127.0.0.1" . nil)
+                  ("co.uk" . nil)))
+    (should (equal (url-domain (url-generic-parse-url (concat "https://" (car case))))
+                   (cdr case)))))
+
+(ert-deftest egfx-browser-test-login-candidate-hosts ()
+  (should (equal (egfx-browser--login-candidate-hosts "accounts.github.com")
+                 '("accounts.github.com" "github.com")))
+  (should (equal (egfx-browser--login-candidate-hosts "github.com")
+                 '("github.com")))
+  (let ((evil (egfx-browser--login-candidate-hosts "github.com.evil.io")))
+    (should (equal evil '("github.com.evil.io" "com.evil.io" "evil.io")))
+    (should-not (member "github.com" evil)))
+  (should (equal (egfx-browser--login-candidate-hosts "evilgithub.com")
+                 '("evilgithub.com")))
+  (should (equal (egfx-browser--login-candidate-hosts "foo.co.uk") '("foo.co.uk")))
+  (should (equal (egfx-browser--login-candidate-hosts "x.a.b.github.io")
+                 '("x.a.b.github.io" "a.b.github.io" "b.github.io")))
+  (should (equal (egfx-browser--login-candidate-hosts "localhost") '("localhost")))
+  (should (equal (egfx-browser--login-candidate-hosts "127.0.0.1") '("127.0.0.1")))
+  (should (equal (egfx-browser--login-candidate-hosts "Accounts.GitHub.COM")
+                 '("accounts.github.com" "github.com"))))
+
+(ert-deftest egfx-browser-test-login-secure-url-p ()
+  (dolist (url '("https://x.com/" "https://accounts.github.com/login"
+                 "http://localhost:8080/" "http://localhost" "http://127.0.0.1/"
+                 "http://[::1]/" "HTTPS://X.COM/" "http://localhost?x=1"
+                 "http://127.0.0.1:3000#top"))
+    (should (egfx-browser--login-secure-url-p url)))
+  ;; Scheme and loopback host match in any case, whatever the caller's
+  ;; `case-fold-search'.
+  (dolist (fold '(nil t))
+    (let ((case-fold-search fold))
+      (should (egfx-browser--login-secure-url-p "HTTP://LOCALHOST/"))))
+  (dolist (url '("http://x.com/" "http://localhost.evil.io/" "http://127.0.0.1.evil.io/"
+                 "http://localhost:80@evil.example/" "http://127.0.0.1:1@evil.example/"
+                 "http://[::1]:x@evil.example/" "http://localhost@evil.example/"
+                 "file:///tmp/a.html" "about:blank" "data:text/html,x"
+                 "https://" "" nil))
+    (should-not (egfx-browser--login-secure-url-p url))))
+
+(ert-deftest egfx-browser-test-login-security-state-shares-loopback-rule ()
+  (egfx-browser-test--with-profile
+    (with-current-buffer (egfx-browser-open "https://example.com/")
+      (egfx-browser-goto "http://localhost:8080/test")
+      (should (eq (plist-get (egfx-browser-state) :security) 'local))
+      (egfx-browser-goto "http://[::1]/")
+      (should (eq (plist-get (egfx-browser-state) :security) 'local))
+      (egfx-browser-goto "http://example.org/plain")
+      (should (eq (plist-get (egfx-browser-state) :security) 'insecure))
+      ;; A userinfo URL is a remote host, not loopback.
+      (egfx-browser-goto "http://localhost:80@evil.example/")
+      (should (eq (plist-get (egfx-browser-state) :security) 'insecure))
+      (egfx-browser-goto "https://example.org/")
+      (should (eq (plist-get (egfx-browser-state) :security) 'secure)))))
+
+(ert-deftest egfx-browser-test-login-search-order-and-read-only ()
+  (egfx-browser-test--with-auth-entries calls
+      `(("accounts.github.com" "alice" ,egfx-browser-test--login-secret)
+        ("accounts.github.com" "bob" "pw-b")
+        ("accounts.github.com" "alice" "duplicate")
+        ("github.com" "carol" "pw-c")
+        ("com" "nobody" "pw-x"))
+    (let ((found (egfx-browser--login-search "accounts.github.com")))
+      (should (equal (mapcar (lambda (e) (cons (plist-get e :host) (plist-get e :user)))
+                             found)
+                     '(("accounts.github.com" . "alice")
+                       ("accounts.github.com" . "bob")
+                       ("github.com" . "carol"))))
+      (should (equal (egfx-browser--login-secret (car found))
+                     egfx-browser-test--login-secret)))
+    (should (equal (mapcar (lambda (spec) (plist-get spec :host)) (reverse calls))
+                   '("accounts.github.com" "github.com")))
+    (dolist (spec calls)
+      (should (plist-member spec :create))
+      (should-not (plist-get spec :create))))
+  ;; A look-alike host never reaches the real site's entry.
+  (egfx-browser-test--with-auth-entries calls '(("github.com" "alice" "pw"))
+    (should-not (egfx-browser--login-search "github.com.evil.io"))
+    (should-not (member "github.com" (mapcar (lambda (s) (plist-get s :host)) calls)))
+    (should-not (egfx-browser--login-search "evilgithub.com"))))
+
+(ert-deftest egfx-browser-test-login-search-failure ()
+  (let ((egfx-browser--login-last-user nil))
+    (cl-letf (((symbol-function 'auth-source-search)
+               (lambda (&rest _) (error "gpg: decryption failed"))))
+      (let ((err (should-error (egfx-browser--login-search "github.com")
+                               :type 'egfx-browser-login-lookup-failed)))
+        ;; The error data, which could carry secrets, is dropped.
+        (should-not (cdr err))))
+    (cl-letf (((symbol-function 'auth-source-search)
+               (lambda (&rest _) (signal 'quit nil))))
+      (should (eq (condition-case nil
+                      (progn (egfx-browser--login-search "github.com") 'returned)
+                    (quit 'quit))
+                  'quit)))))
+
+(ert-deftest egfx-browser-test-login-secret ()
+  (should (equal (egfx-browser--login-secret (list :secret (lambda () "pw"))) "pw"))
+  (should (equal (egfx-browser--login-secret (list :secret "pw")) "pw"))
+  (should-not (egfx-browser--login-secret (list :secret nil)))
+  (should-not (egfx-browser--login-secret (list :secret (lambda () 42)))))
+
+(ert-deftest egfx-browser-test-login-memory ()
+  (with-temp-buffer
+    (should-not (egfx-browser--login-recall "github.com"))
+    (egfx-browser--login-remember "github.com" "accounts.github.com" "alice")
+    (should-not (plist-member egfx-browser--login-memory :secret))
+    (should (equal (egfx-browser--login-recall "github.com")
+                   '("accounts.github.com" . "alice")))
+    ;; Another domain forgets the memory.
+    (should-not (egfx-browser--login-recall "example.com"))
+    (should-not egfx-browser--login-memory)
+    (should-not (egfx-browser--login-recall "github.com"))
+    ;; Older than the TTL forgets it too.
+    (egfx-browser--login-remember "github.com" "github.com" "alice")
+    (setq egfx-browser--login-memory
+          (plist-put egfx-browser--login-memory :time
+                     (- (float-time) (1+ egfx-browser--login-memory-ttl))))
+    (should-not (egfx-browser--login-recall "github.com"))
+    (should-not egfx-browser--login-memory)
+    ;; The memory is per buffer.
+    (egfx-browser--login-remember "github.com" "github.com" "alice")
+    (with-temp-buffer
+      (should-not (egfx-browser--login-recall "github.com")))
+    (should (egfx-browser--login-recall "github.com"))))
+
+(defmacro egfx-browser-test--with-login-page (url entries &rest body)
+  "Run BODY in a browser buffer at URL with `auth-source' answering ENTRIES.
+Binds `auth-calls' (each `auth-source-search' spec), `scripts' (each script
+sent to `egfx-browser-eval-js'), `reply' (the (OK VALUE) the stub answers
+with, settable), `prompts' (each `completing-read' call as (CANDIDATES
+DEFAULT)) and `pick' (the function choosing an answer from CANDIDATES)."
+  (declare (indent 2))
+  `(egfx-browser-test--with-profile
+     (egfx-browser-test--with-auth-entries auth-calls ,entries
+       (let ((scripts nil)
+             (reply (list t "11"))
+             (prompts nil)
+             (pick #'car))
+         (with-current-buffer (egfx-browser-open ,url)
+           (cl-letf (((symbol-function 'egfx-browser-eval-js)
+                      (lambda (script &optional cb)
+                        (push script scripts)
+                        (when cb (apply cb reply))
+                        1))
+                     ((symbol-function 'completing-read)
+                      (lambda (_prompt collection &optional _pred _req _init _hist def &rest _)
+                        (let ((cands (all-completions "" collection)))
+                          (push (list cands def) prompts)
+                          (funcall pick cands)))))
+             ,@body))))))
+
+(defun egfx-browser-test--messages-text ()
+  "Return the text of `*Messages*', or the empty string."
+  (if (get-buffer "*Messages*")
+      (with-current-buffer "*Messages*"
+        (buffer-substring-no-properties (point-min) (point-max)))
+    ""))
+
+(ert-deftest egfx-browser-test-login-fill-one-entry ()
+  (egfx-browser-test--with-login-page "https://accounts.github.com/login"
+      `(("github.com" "alice" ,egfx-browser-test--login-secret))
+    (egfx-browser-fill-login)
+    (should-not prompts)
+    (should (= (length scripts) 1))
+    (let ((script (car scripts)))
+      (should (string-match-p (regexp-quote (json-encode egfx-browser-test--login-secret))
+                              script))
+      (should (string-match-p (regexp-quote (json-encode "alice")) script)))
+    (let ((log (egfx-browser-test--messages-text)))
+      (should (string-match-p
+               "Filled username and password for alice@github\\.com on accounts\\.github\\.com"
+               log))
+      (should-not (string-match-p egfx-browser-test--login-secret log)))))
+
+(ert-deftest egfx-browser-test-login-fill-reports-what-was-filled ()
+  (dolist (case '(;; Anything but the flags counts as nothing filled.
+                  ("{\"user\":true,\"pass\":true}" . "No login fields found in the top frame")
+                  ("moved" . "Page changed before the fill; nothing filled")
+                  ("10" . "Filled username for alice@github\\.com")
+                  ("01" . "Filled password for alice@github\\.com")
+                  ("00" . "No login fields found in the top frame")))
+    (egfx-browser-test--with-login-page "https://github.com/login"
+        `(("github.com" "alice" ,egfx-browser-test--login-secret))
+      (setq reply (list t (car case)))
+      (let ((before (length (egfx-browser-test--messages-text))))
+        (egfx-browser-fill-login)
+        (let ((log (substring (egfx-browser-test--messages-text) before)))
+          (should (string-match-p (cdr case) log))
+          ;; The entry's own host needs no "on HOST".
+          (should-not (string-match-p " on " log))))))
+  ;; A failed eval says so without echoing its reason.
+  (egfx-browser-test--with-login-page "https://github.com/login"
+      `(("github.com" "alice" ,egfx-browser-test--login-secret))
+    (setq reply (list nil (concat "Navigation interrupted " egfx-browser-test--login-secret)))
+    (let ((before (length (egfx-browser-test--messages-text))))
+      (egfx-browser-fill-login)
+      (let ((log (substring (egfx-browser-test--messages-text) before)))
+        (should (string-match-p "Could not fill login fields" log))
+        (should-not (string-match-p "Navigation interrupted" log))
+        (should-not (string-match-p egfx-browser-test--login-secret log))))))
+
+(ert-deftest egfx-browser-test-login-fill-hands-focus-to-the-form ()
+  ;; C-c C-f from a page input moves OS focus to Emacs; a fill hands it back
+  ;; so Return submits the form, and only when something was filled.
+  (dolist (case '(((t "11") . 1) ((t "10") . 1) ((t "01") . 1)
+                  ((t "00") . 0) ((t "moved") . 0) ((t "{\"user\":true}") . 0)
+                  ((nil "Navigation interrupted") . 0)))
+    (egfx-browser-test--with-login-page "https://github.com/login"
+        `(("github.com" "alice" ,egfx-browser-test--login-secret))
+      (let ((grants nil))
+        (cl-letf (((symbol-function 'egfx-browser--enter-input-focus)
+                   (lambda () (push (current-buffer) grants) t)))
+          (switch-to-buffer (current-buffer))
+          (setq reply (car case))
+          (egfx-browser-fill-login)
+          (should (= (length grants) (cdr case)))
+          (should (cl-every (lambda (b) (eq b (current-buffer))) grants))))))
+  ;; A browser buffer no longer shown in the selected window keeps focus away.
+  (egfx-browser-test--with-login-page "https://github.com/login"
+      `(("github.com" "alice" ,egfx-browser-test--login-secret))
+    (let ((grants nil)
+          (page (current-buffer)))
+      (cl-letf (((symbol-function 'egfx-browser--enter-input-focus)
+                 (lambda () (push (current-buffer) grants) t)))
+        (switch-to-buffer (get-buffer-create " *egfx-other*"))
+        (with-current-buffer page
+          (egfx-browser-fill-login))
+        (should-not grants)))))
+
+(ert-deftest egfx-browser-test-login-fill-several-entries ()
+  (egfx-browser-test--with-login-page "https://accounts.github.com/login"
+      `(("github.com" "alice" "pw-alice")
+        ("accounts.github.com" "bob" "pw-bob")
+        ("github.com" "carol" ,egfx-browser-test--login-secret))
+    (setq egfx-browser--login-last-user '(("accounts.github.com" . "carol")))
+    (setq pick (lambda (cands) (nth 2 cands)))
+    (egfx-browser-fill-login)
+    (should (= (length prompts) 1))
+    (should (equal (car (car prompts))
+                   '("bob@accounts.github.com" "alice@github.com" "carol@github.com")))
+    (should (equal (cadr (car prompts)) "carol@github.com"))
+    (should (= (length scripts) 1))
+    (should (string-match-p (regexp-quote (json-encode egfx-browser-test--login-secret))
+                            (car scripts)))
+    (should-not (string-match-p "pw-alice" (car scripts)))
+    (should (equal (alist-get "accounts.github.com" egfx-browser--login-last-user
+                              nil nil #'equal)
+                   "carol"))))
+
+(ert-deftest egfx-browser-test-login-fill-quit-fills-nothing ()
+  (egfx-browser-test--with-login-page "https://github.com/login"
+      '(("github.com" "alice" "pw-a") ("github.com" "bob" "pw-b"))
+    (setq pick (lambda (_) (signal 'quit nil)))
+    (should (eq (condition-case nil (progn (egfx-browser-fill-login) 'returned)
+                  (quit 'quit))
+                'quit))
+    (should-not scripts)
+    (should-not egfx-browser--login-memory)
+    (should-not egfx-browser--login-last-user)))
+
+(ert-deftest egfx-browser-test-login-fill-refuses-insecure-pages ()
+  (dolist (url '("http://example.com/login" "about:blank"))
+    (egfx-browser-test--with-login-page url '(("example.com" "alice" "pw"))
+      (when (equal url "about:blank")
+        (egfx-browser-goto "about:blank"))
+      (should (equal (cadr (should-error (egfx-browser-fill-login) :type 'user-error))
+                     "Refusing to fill credentials on an insecure page"))
+      (should-not auth-calls)
+      (should-not scripts)))
+  ;; A loopback dev server is allowed.
+  (egfx-browser-test--with-login-page "http://localhost:8080/login"
+      '(("localhost" "alice" "pw"))
+    (egfx-browser-fill-login)
+    (should (= (length scripts) 1))))
+
+(ert-deftest egfx-browser-test-login-fill-no-entry ()
+  (egfx-browser-test--with-login-page "https://github.com/login" nil
+    (should (equal (cadr (should-error (egfx-browser-fill-login) :type 'user-error))
+                   "No auth-source entry for github.com"))
+    (should-not scripts))
+  (egfx-browser-test--with-login-page "https://github.com/login" nil
+    (cl-letf (((symbol-function 'auth-source-search)
+               (lambda (&rest _) (error "gpg: %s" egfx-browser-test--login-secret))))
+      (let ((err (should-error (egfx-browser-fill-login) :type 'user-error)))
+        (should (equal (cadr err) "auth-source lookup failed"))))
+    (should-not scripts)))
+
+(ert-deftest egfx-browser-test-login-fill-two-step-memory ()
+  (egfx-browser-test--with-login-page "https://example.com/signin"
+      '(("example.com" "alice" "pw-alice") ("example.com" "bob" "pw-bob"))
+    (setq pick #'cadr)
+    (egfx-browser-fill-login)
+    (should (= (length prompts) 1))
+    (should-not (plist-member egfx-browser--login-memory :secret))
+    ;; Second step, another URL of the same domain: no prompt, same entry.
+    (egfx-browser-goto "https://login.example.com/password")
+    (egfx-browser-fill-login)
+    (should (= (length prompts) 1))
+    (should (string-match-p "pw-bob" (car scripts)))
+    ;; Past the TTL it asks again.
+    (setq egfx-browser--login-memory
+          (plist-put egfx-browser--login-memory :time
+                     (- (float-time) (1+ egfx-browser--login-memory-ttl))))
+    (egfx-browser-fill-login)
+    (should (= (length prompts) 2))
+    ;; On another domain it asks again too.
+    (egfx-browser-goto "https://other.org/login")
+    (cl-letf (((symbol-function 'auth-source-search)
+               (lambda (&rest spec)
+                 (when (equal (plist-get spec :host) "other.org")
+                   (list (list :host "other.org" :user "u1" :secret "s1")
+                         (list :host "other.org" :user "u2" :secret "s2"))))))
+      (egfx-browser-fill-login))
+    (should (= (length prompts) 3))))
+
+(ert-deftest egfx-browser-test-login-fill-script-shape ()
+  (let ((script (egfx-browser--login-fill-script
+                 "al\"ice" (concat egfx-browser-test--login-secret "'\\</script>") t t
+                 "https:" "accounts.github.com")))
+    (should (string-match-p (regexp-quote (json-encode "al\"ice")) script))
+    (should (string-match-p
+             (regexp-quote (json-encode (concat egfx-browser-test--login-secret "'\\</script>")))
+             script))
+    (dolist (needle '("dispatchEvent(new Event('input'" "'change'"
+                      "getOwnPropertyDescriptor(" "'value'" "contentDocument"
+                      "(filledUser?'1':'0')+(filledPass?'1':'0')"
+                      "location.protocol!==expProto||location.hostname!==expHost"
+                      ",true,true,\"https:\",\"accounts.github.com\");"))
+      (should (string-match-p (regexp-quote needle) script)))
+    (let ((case-fold-search nil))
+      (dolist (banned '("submit" "requestSubmit" ".click(" "console." "JSON."))
+        (should-not (string-match-p (regexp-quote banned) script))))))
+
+(ert-deftest egfx-browser-test-login-fill-page-changed-while-choosing ()
+  ;; A navigation during the choice sends nothing.
+  (dolist (next '("https://other.example/login" "http://example.com/signin"))
+    (egfx-browser-test--with-login-page "https://example.com/signin"
+        '(("example.com" "alice" "pw-a") ("example.com" "bob" "pw-b"))
+      (setq pick (lambda (cands) (setq egfx-browser--url next) (car cands)))
+      (should (equal (cadr (should-error (egfx-browser-fill-login) :type 'user-error))
+                     "Page changed while choosing a login; nothing filled"))
+      (should-not scripts)
+      (should-not egfx-browser--login-memory))))
+
+(ert-deftest egfx-browser-test-login-fill-remembers-only-after-a-fill ()
+  (dolist (r (list (list t "00") (list nil "Navigation interrupted") (list t "moved")))
+    (egfx-browser-test--with-login-page "https://example.com/signin"
+        '(("example.com" "alice" "pw-a") ("example.com" "bob" "pw-b"))
+      (setq reply r pick #'cadr)
+      (egfx-browser-fill-login)
+      (should-not egfx-browser--login-memory)
+      (should-not egfx-browser--login-last-user)
+      ;; So the next fill asks again.
+      (egfx-browser-fill-login)
+      (should (= (length prompts) 2)))))
+
+(ert-deftest egfx-browser-test-login-fill-recall-keeps-choice-time ()
+  (egfx-browser-test--with-login-page "https://example.com/signin"
+      '(("example.com" "alice" "pw-a") ("example.com" "bob" "pw-b"))
+    (setq pick #'cadr)
+    (egfx-browser-fill-login)
+    (let ((old (- (float-time) 200)))
+      (setq egfx-browser--login-memory (plist-put egfx-browser--login-memory :time old))
+      (egfx-browser-fill-login)
+      (should (= (length prompts) 1))
+      ;; A recalled fill doesn't restart the TTL.
+      (should (= (plist-get egfx-browser--login-memory :time) old)))))
+
+(ert-deftest egfx-browser-test-login-fill-entry-without-secret-or-user ()
+  (egfx-browser-test--with-login-page "https://github.com/login"
+      '(("github.com" "alice" nil))
+    (should (equal (cadr (should-error (egfx-browser-fill-login) :type 'user-error))
+                   "auth-source entry has no password"))
+    (should-not scripts))
+  ;; An entry without a user fills the password only.
+  (egfx-browser-test--with-login-page "https://github.com/login"
+      `(("github.com" nil ,egfx-browser-test--login-secret))
+    (egfx-browser-fill-login)
+    (should (= (length scripts) 1))
+    (should (string-match-p
+             (regexp-quote (format "(\"\",%s,false,true,"
+                                   (json-encode egfx-browser-test--login-secret)))
+             (car scripts)))))
+
+(defconst egfx-browser-test--dir
+  (file-name-directory (or load-file-name buffer-file-name default-directory))
+  "Directory of this test file.")
+
+(defun egfx-browser-test--login-script-file ()
+  "Write the fill script for alice@example.com to a temp file; return it."
+  (make-temp-file "egfx-login-" nil ".js"
+                  (egfx-browser--login-fill-script
+                   "alice" "s3cret" t t "https:" "example.com")))
+
+(ert-deftest egfx-browser-test-login-fill-script-parses ()
+  (let ((node (executable-find "node")))
+    (unless node (ert-skip "node not found"))
+    (let ((file (egfx-browser-test--login-script-file)))
+      (unwind-protect
+          (should (eql (call-process node nil nil nil "--check" file) 0))
+        (delete-file file)))))
+
+(ert-deftest egfx-browser-test-login-fill-script-in-dom ()
+  ;; Runs the real script in jsdom (found through NODE_PATH or a local
+  ;; node_modules); skipped when node or jsdom is missing.
+  (let ((node (executable-find "node"))
+        (harness (expand-file-name "egfx-browser-login-fill.js" egfx-browser-test--dir)))
+    (unless node (ert-skip "node not found"))
+    (let ((file (egfx-browser-test--login-script-file)))
+      (unwind-protect
+          (with-temp-buffer
+            (let ((status (call-process node nil (list t nil) nil harness file)))
+              (when (eql status 3) (ert-skip "jsdom not found"))
+              (should (eql status 0))
+              (let* ((r (json-parse-string (buffer-string) :object-type 'alist
+                                           :array-type 'list :false-object nil
+                                           :null-object nil))
+                     (get (lambda (c k) (alist-get k (alist-get c r)))))
+                ;; Both fields filled through the native setter, with events,
+                ;; focus left in the form, never submitted.
+                (should (equal (funcall get 'both 'result) "11"))
+                (should (equal (funcall get 'both 'user) "alice"))
+                (should (equal (funcall get 'both 'pass) "s3cret"))
+                (should (equal (funcall get 'both 'events)
+                               '("input:u" "change:u" "input:p" "change:p")))
+                (should (equal (funcall get 'both 'active) "p"))
+                (should (equal (funcall get 'passOnly 'result) "01"))
+                (should (equal (funcall get 'passOnly 'pass) "s3cret"))
+                (should (equal (funcall get 'userOnly 'result) "10"))
+                (should (equal (funcall get 'userOnly 'user) "alice"))
+                (should (equal (funcall get 'userOnly 'other) ""))
+                (should (equal (funcall get 'hiddenDecoy 'result) "11"))
+                (should (equal (funcall get 'hiddenDecoy 'decoy) ""))
+                (should (equal (funcall get 'hiddenDecoy 'pass) "s3cret"))
+                (should (equal (funcall get 'sameOriginFrame 'result) "11"))
+                (should (equal (funcall get 'sameOriginFrame 'user) "alice"))
+                (should (equal (funcall get 'sameOriginFrame 'pass) "s3cret"))
+                ;; Another origin or a downgraded scheme touches nothing.
+                (should (equal (funcall get 'moved 'result) "moved"))
+                (should (equal (funcall get 'moved 'pass) ""))
+                (should-not (funcall get 'moved 'events))
+                (should (equal (funcall get 'downgraded 'result) "moved"))
+                (should (equal (funcall get 'downgraded 'pass) ""))
+                (should (equal (funcall get 'shadowedSetter 'result) "11"))
+                (should (equal (funcall get 'shadowedSetter 'pass) "s3cret")))))
+        (delete-file file)))))
+
+(ert-deftest egfx-browser-test-login-fill-never-hooked ()
+  (egfx-browser-test--with-profile
+    (with-current-buffer (egfx-browser-open "https://github.com/login")
+      (let ((hooks '(post-command-hook pre-command-hook after-init-hook
+                     window-configuration-change-hook window-buffer-change-functions
+                     buffer-list-update-hook)))
+        (mapatoms (lambda (sym)
+                    (when (and (boundp sym)
+                               (string-prefix-p "egfx-browser-" (symbol-name sym))
+                               (string-match-p "-\\(hook\\|functions\\)\\'" (symbol-name sym)))
+                      (push sym hooks))))
+        (dolist (hook hooks)
+          (when (boundp hook)
+            (dolist (value (list (symbol-value hook) (default-value hook)))
+              (should-not (memq 'egfx-browser-fill-login
+                                (if (functionp value) (list value) value)))))))))
+  ;; Only the command's own file, the keymaps and the menus name it.
+  (let* ((dir (file-name-directory (locate-library "egfx-browser-login")))
+         (users nil))
+    (dolist (file (directory-files dir t "\\`egfx-browser-.*\\.el\\'"))
+      (with-temp-buffer
+        (insert-file-contents file)
+        (when (search-forward "egfx-browser-fill-login" nil t)
+          (push (file-name-nondirectory file) users))))
+    (should (member "egfx-browser-login.el" users))
+    (dolist (file users)
+      (should (member file '("egfx-browser-login.el" "egfx-browser-app.el"
+                             "egfx-browser-menu.el"))))))
+
+(defmacro egfx-browser-test--with-auth-challenge (url entries &rest body)
+  "Run BODY with a browser buffer `buf' at URL and `auth-source' ENTRIES.
+Deferred prompts run at once.  Binds `emit' (send an `auth-requested'
+event plist), `responses' (each `auth-respond' argument list, oldest
+first), `confirms', `picks' and `typed' (prompts seen), `confirm-answer'
+and `pick-answer' (settable), and `auth-calls'."
+  (declare (indent 2))
+  `(egfx-browser-test--with-profile
+     (egfx-browser-test--with-native-harness calls native-emit
+       (egfx-browser-test--with-auth-entries auth-calls ,entries
+         (let* ((buf (egfx-browser-open ,url))
+                (confirms nil) (picks nil) (typed nil)
+                (confirm-answer t)
+                (pick-answer #'car)
+                (responses
+                 (lambda ()
+                   (mapcar #'caddr
+                           (seq-filter (lambda (c) (eq (nth 1 c) 'auth-respond))
+                                       (reverse calls)))))
+                (emit (lambda (ev)
+                        (funcall native-emit buf (append '(:type auth-requested :id 7) ev)))))
+           (cl-letf (((symbol-function 'egfx-browser--defer-interactive)
+                      (lambda (b fn &optional on-abort)
+                        (with-current-buffer b
+                          (let ((done nil))
+                            (unwind-protect (progn (funcall fn) (setq done t))
+                              (unless done (funcall on-abort)))))))
+                     ((symbol-function 'y-or-n-p)
+                      (lambda (prompt)
+                        (push prompt confirms)
+                        (if (functionp confirm-answer) (funcall confirm-answer) confirm-answer)))
+                     ((symbol-function 'completing-read)
+                      (lambda (_prompt collection &rest _)
+                        (let ((cands (all-completions "" collection)))
+                          (push cands picks)
+                          (funcall pick-answer cands))))
+                     ((symbol-function 'read-string)
+                      (lambda (prompt &rest _) (push prompt typed) "typed-user"))
+                     ((symbol-function 'read-passwd)
+                      (lambda (prompt &rest _) (push prompt typed) "typed-pass")))
+             ,@body))))))
+
+(ert-deftest egfx-browser-test-http-auth-confirms-saved-entry ()
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/"
+      `(("intranet.example.com" "alice" ,egfx-browser-test--login-secret))
+    (setq calls nil)
+    (let ((sizes (mapcar (lambda (b) (cons b (buffer-size b))) (buffer-list))))
+      (funcall emit '(:host "intranet.example.com" :realm "Staff"))
+      (should (equal confirms
+                     '("alice@intranet.example.com (Staff) — use saved credentials? ")))
+      (should-not typed)
+      (should (equal (funcall responses)
+                     `((7 t "alice" ,egfx-browser-test--login-secret))))
+      (dolist (spec auth-calls)
+        (should (plist-member spec :create))
+        (should-not (plist-get spec :create)))
+      ;; No buffer, `*Messages*' and the console included, gained the secret.
+      (dolist (b (buffer-list))
+        (with-current-buffer b
+          (let ((from (min (point-max)
+                           (+ (point-min) (or (alist-get b sizes) 0)))))
+            (should-not (string-match-p (regexp-quote egfx-browser-test--login-secret)
+                                        (buffer-substring-no-properties
+                                         from (point-max))))))))))
+
+(ert-deftest egfx-browser-test-http-auth-decline-falls-to-manual-prompt ()
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/"
+      '(("intranet.example.com" "alice" "pw"))
+    (setq confirm-answer nil calls nil)
+    (funcall emit '(:host "intranet.example.com" :realm ""))
+    (should (equal confirms '("alice@intranet.example.com — use saved credentials? ")))
+    (should (= (length typed) 2))
+    (should (equal (funcall responses) '((7 t "typed-user" "typed-pass"))))))
+
+(ert-deftest egfx-browser-test-http-auth-quit-in-confirm-cancels ()
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/"
+      '(("intranet.example.com" "alice" "pw"))
+    (setq confirm-answer (lambda () (signal 'quit nil)) calls nil)
+    (funcall emit '(:host "intranet.example.com"))
+    (should-not typed)
+    (should (equal (funcall responses) '((7 nil "" ""))))))
+
+(ert-deftest egfx-browser-test-http-auth-several-entries ()
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/"
+      '(("intranet.example.com" "alice" "pw-a") ("example.com" "bob" "pw-b"))
+    (setq pick-answer #'cadr calls nil)
+    (funcall emit '(:host "intranet.example.com" :realm "R"))
+    (should (equal picks '(("alice@intranet.example.com" "bob@example.com"
+                            "Type credentials manually"))))
+    (should-not confirms)
+    (should (equal (funcall responses) '((7 t "bob" "pw-b")))))
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/"
+      '(("intranet.example.com" "alice" "pw-a") ("example.com" "bob" "pw-b"))
+    (setq pick-answer (lambda (cands) (car (last cands))) calls nil)
+    (funcall emit '(:host "intranet.example.com" :realm "R"))
+    (should (= (length typed) 2))
+    (should (equal (funcall responses) '((7 t "typed-user" "typed-pass")))))
+  ;; Quitting the choice cancels the challenge, once.
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/"
+      '(("intranet.example.com" "alice" "pw-a") ("example.com" "bob" "pw-b"))
+    (setq pick-answer (lambda (_) (signal 'quit nil)) calls nil)
+    (funcall emit '(:host "intranet.example.com"))
+    (should-not typed)
+    (should (equal (funcall responses) '((7 nil "" ""))))))
+
+(ert-deftest egfx-browser-test-http-auth-names-challenge-host ()
+  ;; A parent-domain entry names the host asking for it.
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/"
+      '(("example.com" "bob" "pw-b"))
+    (setq calls nil)
+    (funcall emit '(:host "intranet.example.com" :realm "R"))
+    (should (equal confirms
+                   '("bob@example.com (R) for intranet.example.com — use saved credentials? ")))
+    (should (equal (funcall responses) '((7 t "bob" "pw-b"))))))
+
+(ert-deftest egfx-browser-test-http-auth-insecure-page-skips-saved-entry ()
+  (egfx-browser-test--with-auth-challenge "http://example.com/"
+      '(("example.com" "alice" "pw"))
+    (setq calls nil)
+    (funcall emit '(:host "example.com"))
+    (should-not confirms)
+    (should-not auth-calls)
+    (should (= (length typed) 2))
+    (should (equal (funcall responses) '((7 t "typed-user" "typed-pass"))))))
+
+(ert-deftest egfx-browser-test-http-auth-third-party-host ()
+  (egfx-browser-test--with-auth-challenge "https://example.com/"
+      '(("api.other.net" "alice" "pw") ("api.example.com" "bob" "pw-b"))
+    (setq calls nil)
+    (funcall emit '(:host "api.other.net"))
+    (should-not confirms)
+    (should-not auth-calls)
+    (should (equal (funcall responses) '((7 t "typed-user" "typed-pass"))))
+    ;; A host sharing the page's registrable domain is offered.
+    (setq calls nil typed nil)
+    (funcall emit '(:host "api.example.com"))
+    (should (equal confirms '("bob@api.example.com — use saved credentials? ")))
+    (should (equal (funcall responses) '((7 t "bob" "pw-b"))))))
+
+(ert-deftest egfx-browser-test-http-auth-windows-uri-host ()
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/"
+      '(("intranet.example.com" "alice" "pw"))
+    (setq calls nil)
+    (funcall emit '(:host "https://intranet.example.com/" :realm "R"))
+    (should (equal confirms '("alice@intranet.example.com (R) — use saved credentials? ")))
+    (should (equal (funcall responses) '((7 t "alice" "pw"))))))
+
+(ert-deftest egfx-browser-test-http-auth-proxy-and-no-entry ()
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/"
+      '(("intranet.example.com" "alice" "pw"))
+    (setq calls nil)
+    (funcall emit '(:host "intranet.example.com" :proxy t))
+    (should-not confirms)
+    (should-not auth-calls)
+    (should (string-prefix-p "Proxy username" (car (last typed))))
+    (should (equal (funcall responses) '((7 t "typed-user" "typed-pass")))))
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/" nil
+    (setq calls nil)
+    (funcall emit '(:host "intranet.example.com"))
+    (should-not confirms)
+    (should (equal (funcall responses) '((7 t "typed-user" "typed-pass")))))
+  ;; A failed lookup also falls to the manual prompt.
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/" nil
+    (cl-letf (((symbol-function 'auth-source-search)
+               (lambda (&rest _) (error "gpg failed"))))
+      (setq calls nil)
+      (funcall emit '(:host "intranet.example.com"))
+      (should-not confirms)
+      (should (equal (funcall responses) '((7 t "typed-user" "typed-pass")))))))
+
+(ert-deftest egfx-browser-test-http-auth-error-falls-to-manual-prompt ()
+  ;; An error in the confirm or the lookup only drops the saved entries.
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/"
+      '(("intranet.example.com" "alice" "pw"))
+    (setq confirm-answer (lambda () (error "Prompt blew up")) calls nil)
+    (funcall emit '(:host "intranet.example.com"))
+    (should (= (length typed) 2))
+    (should (equal (funcall responses) '((7 t "typed-user" "typed-pass")))))
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/"
+      '(("intranet.example.com" "alice" "pw"))
+    (cl-letf (((symbol-function 'egfx-browser--auth-saved-entries)
+               (lambda (&rest _) (error "Lookup blew up"))))
+      (setq calls nil)
+      (funcall emit '(:host "intranet.example.com"))
+      (should (= (length typed) 2))
+      (should (equal (funcall responses) '((7 t "typed-user" "typed-pass"))))))
+  ;; An entry whose secret can't be read falls to the manual prompt too.
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/"
+      '(("intranet.example.com" "alice" nil))
+    (setq calls nil)
+    (funcall emit '(:host "intranet.example.com"))
+    (should (= (length confirms) 1))
+    (should (equal (funcall responses) '((7 t "typed-user" "typed-pass"))))))
+
+(ert-deftest egfx-browser-test-http-auth-abort-responds-cancelled ()
+  ;; A handler that exits abnormally answers the challenge cancelled, once.
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/" nil
+    (cl-letf (((symbol-function 'read-string)
+               (lambda (&rest _) (error "Prompt blew up"))))
+      (setq calls nil)
+      (ignore-errors (funcall emit '(:host "intranet.example.com")))
+      (should (equal (funcall responses) '((7 nil "" "")))))))
+
+(ert-deftest egfx-browser-test-http-auth-lookup-focus-and-quit ()
+  ;; Emacs is focused before the lookup, which may prompt for a passphrase.
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/"
+      '(("intranet.example.com" "alice" "pw"))
+    (let ((focus-at nil))
+      (cl-letf (((symbol-function 'egfx-browser-focus-emacs)
+                 (lambda (&rest _) (push (length auth-calls) focus-at))))
+        (setq calls nil)
+        (funcall emit '(:host "intranet.example.com"))
+        (should (eql (car (last focus-at)) 0)))))
+  ;; C-g during the lookup cancels the challenge, once.
+  (egfx-browser-test--with-auth-challenge "https://intranet.example.com/" nil
+    (cl-letf (((symbol-function 'auth-source-search)
+               (lambda (&rest _) (signal 'quit nil))))
+      (setq calls nil)
+      (funcall emit '(:host "intranet.example.com"))
+      (should-not typed)
+      (should (equal (funcall responses) '((7 nil "" "")))))))
+
+(ert-deftest egfx-browser-test-http-auth-page-moved-during-confirm ()
+  ;; A "y" given after the page moved to plain http sends no saved secret.
+  (egfx-browser-test--with-auth-challenge "https://example.com/"
+      '(("example.com" "alice" "pw"))
+    (setq confirm-answer (lambda () (setq egfx-browser--url "http://sub.example.com/") t)
+          calls nil)
+    (funcall emit '(:host "sub.example.com"))
+    (should (= (length confirms) 1))
+    (should (= (length typed) 2))
+    (should (equal (funcall responses) '((7 t "typed-user" "typed-pass"))))))
+
+(ert-deftest egfx-browser-test-http-auth-same-site-gate-matrix ()
+  ;; (PAGE-URL CHALLENGE-HOST OFFERED)
+  (dolist (row '(("http://localhost:8080/" "localhost" t)
+                 ("http://localhost:8080/" "127.0.0.1" nil)
+                 ("http://127.0.0.1/" "127.0.0.1" t)
+                 ("https://10.0.0.1/" "10.0.0.1" t)
+                 ("https://10.0.0.1/" "10.0.0.2" nil)
+                 ("https://intranet/" "intranet" t)
+                 ("https://intranet/" "other" nil)
+                 ("https://example.com/" "com" nil)
+                 ("https://example.com/" "example.com.evil.io" nil)
+                 ("https://example.com/" "API.Example.COM" t)
+                 ("https://example.com/" "" nil)))
+    (egfx-browser-test--with-auth-challenge (nth 0 row)
+        `((,(downcase (nth 1 row)) "alice" "pw"))
+      (setq calls nil)
+      (funcall emit (list :host (nth 1 row)))
+      (should (equal (list (nth 0 row) (nth 1 row) (and confirms t)) row))
+      (should (= (length (funcall responses)) 1)))))
+
+(ert-deftest egfx-browser-test-login-fill-keys-and-menus ()
+  (dolist (map (list egfx-browser-mode-map egfx-browser-vimium-mode-map))
+    (should (eq (lookup-key map (kbd "C-c C-f")) #'egfx-browser-fill-login))
+    (should (eq (lookup-key map (kbd "C-c C-e")) #'egfx-browser-edit-field)))
+  ;; Transient releases store a suffix as [LEVEL CLASS PLIST] or (CLASS . PLIST).
+  (dolist (menu '(egfx-browser-menu egfx-browser-vimium-menu))
+    (let ((spec (transient-get-suffix menu "C-c C-f")))
+      (should (eq (plist-get (if (vectorp spec) (aref spec 2) (cdr spec)) :command)
+                  #'egfx-browser-fill-login))))
+  ;; The key runs the command from a selected browser buffer in both styles.
+  (dolist (style '(default vimium))
+    (egfx-browser-test--with-profile
+      (let ((egfx-browser-keymap-style style)
+            (ran nil))
+        (switch-to-buffer (egfx-browser-open "https://github.com/login"))
+        (should (eq (current-local-map)
+                    (if (eq style 'vimium) egfx-browser-vimium-mode-map
+                      egfx-browser-mode-map)))
+        (cl-letf (((symbol-function 'egfx-browser-fill-login)
+                   (lambda () (interactive) (setq ran (current-buffer)))))
+          (execute-kbd-macro (kbd "C-c C-f")))
+        (should (eq ran (current-buffer)))))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

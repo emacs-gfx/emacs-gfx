@@ -123,6 +123,7 @@ Every browser window keeps **strictly one top toolbar row** (`header-line-format
 | `H` | `egfx-browser-history` | Open `*Browser History*` manager |
 | `D` | `egfx-browser-downloads` | Open `*Browser Downloads*` manager |
 | `e`, `C-c C-e` | `egfx-browser-edit-field` | Edit active/primary web textarea or input in an Emacs buffer |
+| `C-c C-f` | `egfx-browser-fill-login` | Fill the page's login form from `auth-source` (never submits; both keymap styles) |
 | `w`, `y y` | `egfx-browser-copy-url` | Copy current URL to kill ring |
 | `M-w`, `s-c`, `y s` | `egfx-browser-copy-selection` | Copy page text selection to kill ring |
 | `y f` | `egfx-browser-hint-yank` | Copy hinted link URL to kill ring |
@@ -220,6 +221,19 @@ The privacy menu (`A`) and Page Info card (`I`) distinguish **This Site** action
 - **`bookmark.el`**: Standard `C-x r m` / `C-x r b` / `C-x 4 r b` works seamlessly across source files and web pages via `egfx-browser-bookmark-jump`.
 - **Org & Markdown Clipping**: `y l` / `C-c C-l` (and standard `M-x org-store-link`) stores Org links; `y o` / `C-c C-o` clips rich DOM selections or the full article (`C-u`) to native Org (or appends directly to `egfx-browser-clip-org-file`); `y m` clips to GFM Markdown. Both preserve tables (with alignment, escaping, and Org `colspan`/`rowspan` expansion), syntax-highlighted code blocks, inline formatting, resolved links/images, nested/task lists, definition lists, callouts, `<details>`, footnotes, and LaTeX math.
 - **Edit with Emacs (`e` / `C-c C-e`)**: Pulls the active/primary `<textarea>`, `<input>`, or `[contenteditable]` into `egfx-browser-edit-mode`; `C-c C-c` writes back with React/Vue-compatible `input`/`change` events and closes, `C-c C-s` syncs live without closing, `C-c C-k` aborts.
+
+### 4.6 Login Fill from `auth-source` (`C-c C-f`) & HTTP Authentication
+
+- **Manual only**: `C-c C-f` (`egfx-browser-fill-login`, also in the `?` menu in both keymap styles) fills the current page's login form from `auth-source` (`~/.authinfo`, `~/.authinfo.gpg`, the OS keychain). Nothing is ever filled on page load, navigation or focus.
+- **From inside a page input**: `C-c` chords (`C-c C-f`, `C-c C-e`, …) reach Emacs even while the caret is in a page text field, so you can click into the login form and press `C-c C-f` there. On Linux and Windows, `Ctrl+C` with text selected in the page stays in the page as Copy; on macOS Copy is `Cmd+C`, so `C-c` always reaches Emacs.
+- **Never submits**: the username and password are set through the native input value setter with `input`/`change` events (React/Vue see them), focus is left in the form, and you press Enter or the button yourself.
+- **Host matching**: entries are looked up for the page's exact host, then each parent domain down to the registrable domain (`url-domain`), never a public suffix: a `machine github.com` entry works on `accounts.github.com`, but never on `github.com.evil.io` or for `co.uk`.
+- **Choosing an entry**: one match fills at once; several open a `user@host` prompt, most specific host first, with the account you last chose for that host as the default. `C-g` fills nothing.
+- **Secure pages only**: `https://` pages, plus `http://localhost`, `http://127.0.0.1` and `http://[::1]`. Any other page refuses with "Refusing to fill credentials on an insecure page".
+- **Two-step logins**: whatever is present is filled (both fields, username only, or password only), and the chosen entry is remembered for that tab and domain for 5 minutes, so the password page fills without asking again. The memory never holds the password and is forgotten when the tab leaves the domain.
+- **Frames**: the top frame and same-origin iframes are searched; a login inside a cross-origin iframe is not reached, and a page without login fields reports "No login fields found in the top frame".
+- **Read-only and quiet**: `auth-source` is only read (no entry is created or saved), and the password never appears in `*Messages*`, `*Browser Console*` or the script's result. Private tabs behave the same as normal tabs.
+- **HTTP Basic / Digest authentication**: a saved `auth-source` entry is no longer sent silently. It is offered only for the page's own site (the challenge host is the page host or shares its registrable domain) on a secure page, and Emacs asks `alice@intranet.example.com (Realm) — use saved credentials?` first (a pick among several entries, or "Type credentials manually"). Declining, a third-party or insecure challenge, a proxy challenge, or no matching entry falls through to the usual username / password prompt.
 
 ---
 

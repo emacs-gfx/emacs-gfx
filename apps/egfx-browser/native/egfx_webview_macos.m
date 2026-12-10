@@ -1563,6 +1563,23 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 		BOOL has_opt = (mods & NSEventModifierFlagOption) != 0;
 		BOOL has_shift = (mods & NSEventModifierFlagShift) != 0;
 
+		/* Route core Emacs Ctrl chords (C-x, the C-c prefix, C-TAB / C-S-TAB)
+		   back to Emacs.  WebKit takes every Ctrl chord here while the page has
+		   focus, so they never reach `keyDown:'.  Copy is Cmd+C on macOS, so
+		   C-c needs no selection guard. */
+		if (has_ctrl && !has_cmd && !has_opt
+		    && ![self egfxInExternalFullscreen]
+		    && ![self egfxHasMarkedText]) {
+			NSString *ch = [ev.charactersIgnoringModifiers lowercaseString];
+			if ([ch isEqualToString:@"c"] || [ch isEqualToString:@"x"]
+			    || ev.keyCode == 48) {
+				if (self.owner)
+					self.owner->allow_web_focus = false;
+				egfx_macos_restore_emacs_focus(self);
+				return NO;
+			}
+		}
+
 		/* Route standard macOS editing chords natively to WKContentView
 		   even though Emacs owns the top-level macOS menu bar. */
 		if (has_cmd && !has_ctrl && !has_opt) {
@@ -1620,7 +1637,9 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 	if ([self egfxHandleEscapeKey:ev])
 		return;
 	/* Forward core Emacs chords (C-x, M-x, C-TAB / C-S-TAB) cleanly to Emacs
-	   without interfering with macOS text-editing Ctrl/Option bindings or IME. */
+	   without interfering with macOS text-editing Ctrl/Option bindings or IME.
+	   While the page has focus WebKit takes Ctrl chords in
+	   `performKeyEquivalent:', which forwards them before they get here. */
 	if ([self egfxIsFocusedInWindow] && ![self egfxInExternalFullscreen]
 	    && ![self egfxHasMarkedText]) {
 		NSEventModifierFlags mods = ev.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;

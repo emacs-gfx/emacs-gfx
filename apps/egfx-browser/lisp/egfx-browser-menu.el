@@ -567,6 +567,7 @@ Every key displayed here also works directly in `vimium' keymap style."
      :description egfx-browser--menu-mute-label)]
    ["Emacs & Copy (y ...)"
     ("e" "Edit text field in Emacs" egfx-browser-edit-field)
+    ("C-c C-f" "Fill login from auth-source" egfx-browser-fill-login)
     ("y y" "Copy current URL" egfx-browser-copy-url)
     ("y f" "Hint copy link URL" egfx-browser-hint-yank)
     ("y s" "Copy page selection (M-w)" egfx-browser-copy-selection)
@@ -644,6 +645,7 @@ is `vimium'."
     ("D" "Downloads" egfx-browser-downloads)]
    ["Emacs & Copy (y ...)"
     ("e" "Edit text field in Emacs" egfx-browser-edit-field)
+    ("C-c C-f" "Fill login from auth-source" egfx-browser-fill-login)
     ("w" "Copy current URL" egfx-browser-copy-url)
     ("y f" "Hint copy link URL" egfx-browser-hint-yank)
     ("y s" "Copy page selection (M-w)" egfx-browser-copy-selection)

@@ -128,6 +128,7 @@
 | `H` | `egfx-browser-history` | 打开 `*Browser History*` 历史记录管理器 |
 | `D` | `egfx-browser-downloads` | 打开 `*Browser Downloads*` 下载管理器 |
 | `e`, `C-c C-e` | `egfx-browser-edit-field` | **Edit with Emacs**：拉取当前/主输入框到 Emacs 编辑，`C-c C-c` 回填 |
+| `C-c C-f` | `egfx-browser-fill-login` | 从 `auth-source` 填充当前页面登录表单（从不提交；两种键位风格均可用） |
 | `w`, `y y` | `egfx-browser-copy-url` | 复制当前页面 URL 到 kill ring |
 | `M-w`, `s-c`, `y s` | `egfx-browser-copy-selection` | 复制网页选中文本到 kill ring |
 | `y f` | `egfx-browser-hint-yank` | 通过 Link Hints 复制任意链接地址 |
@@ -259,6 +260,19 @@ console.log("egfx-browser userscript active");
    - `C-c C-c`：写回网页（兼容 React/Vue 受控组件）并关闭编辑 buffer；
    - `C-c C-s`：实时同步到网页但保留编辑 buffer；
    - `C-c C-k`：放弃修改并关闭。
+
+### 4.7 从 `auth-source` 填充登录表单（`C-c C-f`）与 HTTP 认证
+
+- **只在手动触发时填充**：按 `C-c C-f`（`egfx-browser-fill-login`，两种键位风格的 `?` 菜单中也有）从 `auth-source`（`~/.authinfo`、`~/.authinfo.gpg`、系统钥匙串）填充当前页面的登录表单；页面加载、跳转或获得焦点时绝不自动填充。
+- **在页面输入框内也可用**：即使光标在页面文本框中，`C-c` 组合键（`C-c C-f`、`C-c C-e` 等）也会交给 Emacs，因此可以先点进登录表单再按 `C-c C-f`。在 Linux 和 Windows 上，页面中有选中文本时 `Ctrl+C` 仍留在页面中执行复制；macOS 上复制是 `Cmd+C`，所以 `C-c` 总是交给 Emacs。
+- **从不提交**：用户名和密码通过原生 input value setter 写入并派发 `input`/`change` 事件（React/Vue 能识别），焦点留在表单中，由你自己按回车或点击按钮提交。
+- **主机匹配**：先查页面的完整主机名，再逐级查父域名直到可注册域名（`url-domain`），绝不匹配公共后缀：`machine github.com` 条目可用于 `accounts.github.com`，但绝不会用于 `github.com.evil.io` 或 `co.uk`。
+- **选择条目**：只有一个匹配时直接填充；多个匹配时弹出 `user@host` 选择，最具体的主机排在最前，默认选中你上次为该主机选择的账号；`C-g` 不填充任何内容。
+- **仅限安全页面**：`https://` 页面，以及 `http://localhost`、`http://127.0.0.1`、`http://[::1]`；其他页面拒绝并提示 "Refusing to fill credentials on an insecure page"。
+- **两步登录**：页面上有什么就填什么（两个字段、仅用户名或仅密码），所选条目按标签页和域名记住 5 分钟，因此密码页无需再次选择；记忆中从不保存密码，标签页离开该域名即遗忘。
+- **框架**：搜索顶层页面和同源 iframe；跨源 iframe 中的登录表单无法触及，没有登录字段的页面提示 "No login fields found in the top frame"。
+- **只读且不泄露**：`auth-source` 只读（不会创建或保存条目），密码绝不出现在 `*Messages*`、`*Browser Console*` 或脚本返回值中。无痕标签页与普通标签页行为相同。
+- **HTTP Basic / Digest 认证**：不再静默发送已保存的 `auth-source` 条目。只有在安全页面上、且质询主机就是页面主机或与其同属一个可注册域名时才会提供，并先询问 `alice@intranet.example.com (Realm) — use saved credentials?`（多个条目时从列表中选择，或选 "Type credentials manually"）。拒绝、第三方或不安全页面的质询、代理质询、或没有匹配条目时，回到原来的用户名/密码提示。
 
 ---
 
