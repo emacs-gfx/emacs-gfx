@@ -3589,5 +3589,194 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
         (should (egfx-browser-session-delete "cross-prof"))
         (should-not (member "cross-prof" (egfx-browser-session-list)))))))
 
+(defconst egfx-browser-test--dir
+  (file-name-directory (or load-file-name buffer-file-name default-directory))
+  "Directory of this test file.")
+
+(defconst egfx-browser-test--edit-noview
+  "Code editor's text can't be reached (no CodeMirror 6 view on this page)"
+  "What Edit with Emacs says when a CodeMirror 6 view can't be reached.")
+
+(defun egfx-browser-test--edit-script-files ()
+  "Write the edit pick, commit and sync scripts to temp files; return them."
+  (list (make-temp-file "egfx-edit-pick-" nil ".js" (egfx-browser--edit-pick-script))
+        (make-temp-file "egfx-edit-commit-" nil ".js"
+                        (egfx-browser--edit-push-script "T" "new text" t t))
+        (make-temp-file "egfx-edit-sync-" nil ".js"
+                        (egfx-browser--edit-push-script "T" "new text" nil nil))))
+
+(ert-deftest egfx-browser-test-edit-scripts-shape ()
+  (let ((pick (egfx-browser--edit-pick-script))
+        (push (egfx-browser--edit-push-script "T" "100% \"x\"" t t)))
+    ;; Both scripts carry the one shared helper.
+    (dolist (script (list pick push))
+      (dolist (needle '("function editorOf(" "getValue()" "setValue(" "cmView"
+                        "doc.toString()" "dispatch(" "cm6-noview"))
+        (should (string-match-p (regexp-quote needle) script))))
+    (should (string-match-p (regexp-quote ".CodeMirror,.cm-editor") pick))
+    ;; The plain-field paths are unchanged.
+    (dolist (needle '("getOwnPropertyDescriptor(proto,'value')" "new Event('change'"
+                      "el.innerText=val" "pick.isContentEditable?(pick.innerText||''):(pick.value||'')"))
+      (should (string-match-p (regexp-quote needle) (concat pick push))))
+    (should (string-match-p (regexp-quote (concat "(\"T\"," (json-encode "100% \"x\"")
+                                                  ",true,true);"))
+                            push))
+    ;; The helper is concatenated, never formatted or quoted.
+    (should-not (string-match-p "[%\"]" egfx-browser--edit-js-helper))))
+
+(ert-deftest egfx-browser-test-edit-scripts-parse ()
+  (let ((node (executable-find "node")))
+    (unless node (ert-skip "node not found"))
+    (let ((files (egfx-browser-test--edit-script-files)))
+      (unwind-protect
+          (dolist (f files)
+            (should (eql (call-process node nil nil nil "--check" f) 0)))
+        (mapc #'delete-file files)))))
+
+(defun egfx-browser-test--lines (n)
+  "Return N lines \"line 1\" .. \"line N\", as the edit harness builds them."
+  (mapconcat (lambda (i) (format "line %d" i)) (number-sequence 1 n) "\n"))
+
+(ert-deftest egfx-browser-test-edit-scripts-in-dom ()
+  ;; Runs the real scripts against the harness's fake DOM and CodeMirror
+  ;; stubs; plain node, so it only skips when node is missing.
+  (let ((node (executable-find "node"))
+        (harness (expand-file-name "egfx-browser-edit.js" egfx-browser-test--dir)))
+    (unless node (ert-skip "node not found"))
+    (let ((files (egfx-browser-test--edit-script-files)))
+      (unwind-protect
+          (with-temp-buffer
+            (let ((status (apply #'call-process node nil (list t nil) nil harness files)))
+              (let* ((r (json-parse-string (buffer-string) :object-type 'alist
+                                           :array-type 'list :false-object nil
+                                           :null-object nil))
+                     (res (lambda (c k) (alist-get k (alist-get 'result (alist-get c r)))))
+                     (get (lambda (c k) (alist-get k (alist-get c r)))))
+                (should (equal (seq-filter (lambda (c) (alist-get 'error (cdr c))) r) nil))
+                (should (eql status 0))
+                ;; R1/R3: the whole document, from each place focus can be.
+                (dolist (c '(cm5Code cm5Input))
+                  (should (eq (funcall res c 'found) t))
+                  (should (equal (funcall res c 'value) (egfx-browser-test--lines 300)))
+                  (should (equal (funcall res c 'editor) "cm5"))
+                  (should (equal (funcall res c 'label) "code editor"))
+                  (should (equal (funcall get c 'target) "CodeMirror")))
+                (dolist (c '(cm6Content cm6Scan cm6LastEditable))
+                  (should (eq (funcall res c 'found) t))
+                  (should (equal (funcall res c 'value) (egfx-browser-test--lines 293)))
+                  (should (equal (funcall res c 'editor) "cm6"))
+                  (should (equal (funcall get c 'target) "cm-content")))
+                ;; R5: no view, no read.
+                (should-not (funcall res 'cm6NoView 'found))
+                (should (equal (funcall res 'cm6NoView 'reason) "cm6-noview"))
+                ;; Read-only editors are never read, through the editor or
+                ;; their DOM, from the scan or from focus.
+                (dolist (c '(cm5ReadOnly cm5ReadOnlyInputFocused cm5ReadOnlyCodeFocused))
+                  (should-not (funcall res c 'found))
+                  (should-not (member "getValue" (funcall get c 'log))))
+                (dolist (c '(cm6ReadOnlyState cm6ReadOnlyAttr))
+                  (should-not (funcall res c 'found))
+                  (should-not (member "toString" (funcall get c 'log))))
+                ;; The scan skips an editor it can't read and a hidden one,
+                ;; and scores an editor like a textarea, by size.
+                (should (equal (funcall res 'cm6NoViewScan 'value) "beside"))
+                (should (equal (funcall res 'hiddenEditorScan 'editor) "cm5"))
+                (should (equal (funcall get 'hiddenEditorScan 'target) "CodeMirror"))
+                (should (equal (funcall res 'textareaBeatsSmallEditor 'value) "big"))
+                (should-not (funcall res 'textareaBeatsSmallEditor 'editor))
+                (should-not (funcall res 'editorThrows 'found))
+                (should (equal (funcall res 'editorThrows 'reason) "editor-error"))
+                ;; R4: plain fields as before.
+                (dolist (c '((textarea "hello" "body" "TEXTAREA")
+                             (input "title" "title" "INPUT")
+                             (contenteditable "note" "Note" "DIV")))
+                  (should (eq (funcall res (car c) 'found) t))
+                  (should (equal (funcall res (car c) 'value) (nth 1 c)))
+                  (should (equal (funcall res (car c) 'label) (nth 2 c)))
+                  (should-not (funcall res (car c) 'editor))
+                  (should (equal (funcall get (car c) 'target) (nth 3 c))))
+                ;; R2: writes go through the editor, focus only on commit.
+                (should (eq (funcall res 'cm5Commit 'ok) t))
+                (should (eql (funcall res 'cm5Commit 'len) 8))
+                (should (equal (funcall get 'cm5Commit 'log)
+                               '("setValue:new text" "cm5.focus" "setCursor:1,0")))
+                (should-not (funcall get 'cm5Commit 'left))
+                (should (equal (funcall get 'cm5Sync 'log) '("setValue:new text")))
+                (should (equal (funcall get 'cm5Sync 'left) '("T")))
+                (let ((change "dispatch:{\"changes\":{\"from\":0,\"to\":8,\"insert\":\"new text\"}}"))
+                  (should (eq (funcall res 'cm6Commit 'ok) t))
+                  (should (equal (funcall get 'cm6Commit 'log)
+                                 (list change "cm6.focus" "dispatch:{\"selection\":{\"anchor\":8}}")))
+                  (should (equal (funcall get 'cm6Sync 'log) (list change))))
+                (should-not (funcall res 'cm6NoViewPush 'ok))
+                (should (equal (funcall res 'cm6NoViewPush 'reason) "cm6-noview"))
+                (should-not (funcall get 'cm6NoViewPush 'log))
+                ;; An editor that turned read-only is never written through
+                ;; its DOM; a throwing editor is reported as such.
+                (dolist (c '(cm6ReadOnlyAtPush cm5ReadOnlyAtPush))
+                  (should-not (funcall res c 'ok))
+                  (should (equal (funcall res c 'reason) "readonly"))
+                  (should-not (funcall get c 'log)))
+                (should (equal (funcall get 'cm6ReadOnlyAtPush 'text) "old text"))
+                (should (equal (funcall res 'cm5SetThrows 'reason) "editor-error"))
+                (should (equal (funcall get 'cm5SetThrows 'log) '("setValue:new text")))
+                (should (equal (funcall res 'missing 'reason) "missing"))
+                (should (equal (funcall get 'textareaCommit 'log)
+                               '("write:new text" "event:input:ta" "event:change:ta"
+                                 "focus:ta" "select:8,8")))
+                (should (equal (funcall get 'contenteditableCommit 'text) "new text"))
+                (should (equal (funcall get 'contenteditableCommit 'log)
+                               '("event:input:ce" "focus:ce"))))))
+        (mapc #'delete-file files)))))
+
+(ert-deftest egfx-browser-test-edit-cm6-noview-messages ()
+  (egfx-browser-test--with-profile
+    (with-current-buffer (egfx-browser-open "https://github.example/o/r/edit/main/README.md")
+      (let ((browser (current-buffer))
+            (egfx-browser-edit-focus-web-on-commit nil)
+            (notes nil) (reply nil) (opened nil)
+            (kill-ring nil) (kill-ring-yank-pointer nil)
+            (interprogram-cut-function nil))
+        (cl-letf (((symbol-function 'egfx-browser-eval-js)
+                   (lambda (_script &optional cb) (when cb (funcall cb t reply)) 1))
+                  ((symbol-function 'egfx-browser--notify)
+                   (lambda (fmt &rest args) (push (apply #'format fmt args) notes)))
+                  ((symbol-function 'egfx-browser--edit-open-buffer)
+                   (lambda (&rest _) (setq opened t))))
+          (dolist (c `(("{\"found\":false,\"reason\":\"cm6-noview\"}" ,egfx-browser-test--edit-noview)
+                       ("{\"found\":false,\"reason\":\"editor-error\"}"
+                        "Code editor raised an error; its text wasn't read or written")
+                       ("{\"found\":false}" "No editable textarea or input field found on page")))
+            (setq reply (car c) notes nil)
+            (with-current-buffer browser (egfx-browser-edit-field))
+            (should-not opened)
+            (should (equal notes (cdr c))))
+          (dolist (c `((egfx-browser-edit-sync "cm6-noview" ,egfx-browser-test--edit-noview)
+                       (egfx-browser-edit-sync "readonly" "Code editor is read-only; text not written")
+                       (egfx-browser-edit-sync "missing" "Failed to sync text back to web field")
+                       ;; Commit has already closed the edit buffer, so a failed
+                       ;; write keeps the text on the kill ring.
+                       (egfx-browser-edit-commit "cm6-noview"
+                        ,(concat egfx-browser-test--edit-noview "; text copied to kill ring") t)
+                       (egfx-browser-edit-commit "readonly"
+                        "Code editor is read-only; text not written; text copied to kill ring" t)
+                       (egfx-browser-edit-commit "editor-error"
+                        "Code editor raised an error; its text wasn't read or written; text copied to kill ring" t)
+                       (egfx-browser-edit-commit "missing"
+                        "Web field no longer exists in page; text copied to kill ring" t)))
+            (setq reply (format "{\"ok\":false,\"reason\":%S}" (nth 1 c)) notes nil
+                  kill-ring nil kill-ring-yank-pointer nil)
+            (let ((ebuf (generate-new-buffer "*egfx-edit-test*")))
+              (unwind-protect
+                  (with-current-buffer ebuf
+                    (insert "x")
+                    (setq egfx-browser-edit--target-buffer browser
+                          egfx-browser-edit--field-id "T")
+                    (egfx-browser-edit-mode 1)
+                    (funcall (car c)))
+                (when (buffer-live-p ebuf) (kill-buffer ebuf))))
+            (should (equal notes (list (nth 2 c))))
+            (should (equal kill-ring (and (nth 3 c) '("x"))))))))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

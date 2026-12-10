@@ -122,7 +122,7 @@ Every browser window keeps **strictly one top toolbar row** (`header-line-format
 | `B` | `egfx-browser-bookmarks` | Open `*Browser Bookmarks*` manager |
 | `H` | `egfx-browser-history` | Open `*Browser History*` manager |
 | `D` | `egfx-browser-downloads` | Open `*Browser Downloads*` manager |
-| `e`, `C-c C-e` | `egfx-browser-edit-field` | Edit active/primary web textarea or input in an Emacs buffer |
+| `e`, `C-c C-e` | `egfx-browser-edit-field` | Edit active/primary web textarea, input or CodeMirror 5/6 editor in an Emacs buffer |
 | `w`, `y y` | `egfx-browser-copy-url` | Copy current URL to kill ring |
 | `M-w`, `s-c`, `y s` | `egfx-browser-copy-selection` | Copy page text selection to kill ring |
 | `y f` | `egfx-browser-hint-yank` | Copy hinted link URL to kill ring |
@@ -219,7 +219,7 @@ The privacy menu (`A`) and Page Info card (`I`) distinguish **This Site** action
 
 - **`bookmark.el`**: Standard `C-x r m` / `C-x r b` / `C-x 4 r b` works seamlessly across source files and web pages via `egfx-browser-bookmark-jump`.
 - **Org & Markdown Clipping**: `y l` / `C-c C-l` (and standard `M-x org-store-link`) stores Org links; `y o` / `C-c C-o` clips rich DOM selections or the full article (`C-u`) to native Org (or appends directly to `egfx-browser-clip-org-file`); `y m` clips to GFM Markdown. Both preserve tables (with alignment, escaping, and Org `colspan`/`rowspan` expansion), syntax-highlighted code blocks, inline formatting, resolved links/images, nested/task lists, definition lists, callouts, `<details>`, footnotes, and LaTeX math.
-- **Edit with Emacs (`e` / `C-c C-e`)**: Pulls the active/primary `<textarea>`, `<input>`, or `[contenteditable]` into `egfx-browser-edit-mode`; `C-c C-c` writes back with React/Vue-compatible `input`/`change` events and closes, `C-c C-s` syncs live without closing, `C-c C-k` aborts.
+- **Edit with Emacs (`e` / `C-c C-e`)**: Pulls the active/primary `<textarea>`, `<input>`, `[contenteditable]`, or CodeMirror 5/6 code editor (its whole document, through the editor; e.g. GitHub's gist and repo file editors) into `egfx-browser-edit-mode`; `C-c C-c` writes back with React/Vue-compatible `input`/`change` events and closes, `C-c C-s` syncs live without closing, `C-c C-k` aborts.
 
 ---
 
