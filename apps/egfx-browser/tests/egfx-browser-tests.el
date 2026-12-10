@@ -4359,11 +4359,14 @@ and `pick-answer' (settable), and `auth-calls'."
   (dolist (map (list egfx-browser-mode-map egfx-browser-vimium-mode-map))
     (should (eq (lookup-key map (kbd "C-c C-f")) #'egfx-browser-fill-login))
     (should (eq (lookup-key map (kbd "C-c C-e")) #'egfx-browser-edit-field)))
-  ;; Transient releases store a suffix as [LEVEL CLASS PLIST] or (CLASS . PLIST).
+  ;; Transient releases store a suffix as [LEVEL CLASS PLIST],
+  ;; (LEVEL CLASS PLIST), or (CLASS . PLIST).
   (dolist (menu '(egfx-browser-menu egfx-browser-vimium-menu))
-    (let ((spec (transient-get-suffix menu "C-c C-f")))
-      (should (eq (plist-get (if (vectorp spec) (aref spec 2) (cdr spec)) :command)
-                  #'egfx-browser-fill-login))))
+    (let* ((spec (transient-get-suffix menu "C-c C-f"))
+           (plist (cond ((vectorp spec) (aref spec 2))
+                        ((integerp (car-safe spec)) (nth 2 spec))
+                        (t (cdr spec)))))
+      (should (eq (plist-get plist :command) #'egfx-browser-fill-login))))
   ;; The key runs the command from a selected browser buffer in both styles.
   (dolist (style '(default vimium))
     (egfx-browser-test--with-profile
