@@ -3589,5 +3589,240 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
         (should (egfx-browser-session-delete "cross-prof"))
         (should-not (member "cross-prof" (egfx-browser-session-list)))))))
 
+;; ---------------------------------------------------------------------------
+;; P1 fixes: HTTP Auth security (#23), CodeMirror 5/6 Edit (#24), Clipping (#28)
+;; ---------------------------------------------------------------------------
+
+(ert-deftest egfx-browser-test-secure-url-and-loopback-userinfo ()
+  (dolist (ok-url '("https://example.com/login"
+                    "HTTPS://ACCOUNTS.EXAMPLE.COM/"
+                    "http://localhost:8080/app"
+                    "http://localhost"
+                    "http://127.0.0.1:3000/"
+                    "http://[::1]:8000/"))
+    (should (egfx-browser--secure-url-p ok-url)))
+  (dolist (bad-url '("http://example.com/"
+                     "http://localhost.evil.io/"
+                     "http://127.0.0.1.evil.io/"
+                     "http://localhost:80@evil.example/"
+                     "http://127.0.0.1:1@evil.example/"
+                     "http://[::1]@evil.example/"
+                     "https://"
+                     "file:///tmp/index.html"
+                     "about:blank"
+                     ""
+                     nil))
+    (should-not (egfx-browser--secure-url-p bad-url)))
+  (egfx-browser-test--with-profile
+    (with-current-buffer (egfx-browser-open "https://example.com/")
+      (egfx-browser-goto "http://localhost:8080/test")
+      (should (eq (plist-get (egfx-browser-state) :security) 'local))
+      (egfx-browser-goto "http://localhost:80@evil.example/")
+      (should (eq (plist-get (egfx-browser-state) :security) 'insecure))
+      (egfx-browser-goto "https://example.com/")
+      (should (eq (plist-get (egfx-browser-state) :security) 'secure)))))
+
+(ert-deftest egfx-browser-test-http-auth-confirmation-port-filter-and-gating ()
+  ;; Real `.authinfo' file test: non-HTTP ports (SSH 22, Postgres 5432) MUST be excluded.
+  (let* ((auth-file (make-temp-file "egfx-auth-"))
+         (auth-sources (list auth-file))
+         (auth-source-cache-expiry nil))
+    (unwind-protect
+        (progn
+          (with-temp-file auth-file
+            (insert "machine intranet.example.com port 22 login root password ssh-secret\n"
+                    "machine intranet.example.com port 5432 login pg password db-secret\n"
+                    "machine intranet.example.com port https login webuser password web-secret\n"))
+          (egfx-browser-test--with-profile
+            (egfx-browser-test--with-native-harness calls emit
+              (let ((buf (egfx-browser-open "https://intranet.example.com/app"))
+                    (confirms nil)
+                    (typed nil)
+                    (confirm-ans t))
+                (cl-letf (((symbol-function 'egfx-browser--defer-interactive)
+                           (lambda (b fn &optional on-abort)
+                             (with-current-buffer b
+                               (let ((done nil))
+                                 (unwind-protect (progn (funcall fn) (setq done t))
+                                   (unless done (when on-abort (funcall on-abort))))))))
+                          ((symbol-function 'y-or-n-p)
+                           (lambda (prompt)
+                             (push prompt confirms)
+                             (if (functionp confirm-ans) (funcall confirm-ans) confirm-ans)))
+                          ((symbol-function 'read-string)
+                           (lambda (prompt &rest _) (push prompt typed) "manual-u"))
+                          ((symbol-function 'read-passwd)
+                           (lambda (prompt &rest _) (push prompt typed) "manual-p")))
+                  ;; 1. Single HTTPS entry confirmed -> sent; SSH/DB entries excluded.
+                  (setq calls nil confirms nil typed nil confirm-ans t)
+                  (funcall emit buf '(:type auth-requested :id 11
+                                            :host "intranet.example.com" :realm "Corp"))
+                  (should (= (length confirms) 1))
+                  (should (string-match-p "webuser@intranet\\.example\\.com:https (Corp)" (car confirms)))
+                  (should-not typed)
+                  (let ((resp (cl-find-if (lambda (c) (eq (nth 1 c) 'auth-respond)) calls)))
+                    (should (equal (nth 2 resp) '(11 t "webuser" "web-secret"))))
+                  ;; 2. Declining confirmation falls back to manual prompt.
+                  (setq calls nil confirms nil typed nil confirm-ans nil)
+                  (funcall emit buf '(:type auth-requested :id 12
+                                            :host "intranet.example.com" :realm "Corp"))
+                  (should (= (length confirms) 1))
+                  (should (= (length typed) 2))
+                  (let ((resp (cl-find-if (lambda (c) (eq (nth 1 c) 'auth-respond)) calls)))
+                    (should (equal (nth 2 resp) '(12 t "manual-u" "manual-p"))))
+                  ;; 3. Quitting (C-g) cancels challenge without manual prompt.
+                  (setq calls nil confirms nil typed nil
+                        confirm-ans (lambda () (signal 'quit nil)))
+                  (funcall emit buf '(:type auth-requested :id 13
+                                            :host "intranet.example.com" :realm ""))
+                  (should-not typed)
+                  (let ((resp (cl-find-if (lambda (c) (eq (nth 1 c) 'auth-respond)) calls)))
+                    (should (equal (nth 2 resp) '(13 nil "" ""))))
+                  ;; 4. Page navigation during prompt blocks stale credential send.
+                  (setq calls nil confirms nil typed nil
+                        confirm-ans (lambda ()
+                                      (setq egfx-browser--url "https://other.example/")
+                                      t))
+                  (funcall emit buf '(:type auth-requested :id 14
+                                            :host "intranet.example.com" :realm ""))
+                  (should (= (length typed) 2))
+                  (let ((resp (cl-find-if (lambda (c) (eq (nth 1 c) 'auth-respond)) calls)))
+                    (should (equal (nth 2 resp) '(14 t "manual-u" "manual-p"))))
+                  ;; 5. Third-party host, insecure page, mixed-content URI, and proxy skip auth-source.
+                  (with-current-buffer buf
+                    (setq egfx-browser--url "https://intranet.example.com/app"))
+                  (dolist (ev '((:type auth-requested :id 15 :host "evil.other.net" :realm "")
+                                (:type auth-requested :id 16 :host "intranet.example.com.evil.io" :realm "")
+                                (:type auth-requested :id 17 :host "http://sub.intranet.example.com/" :realm "")
+                                (:type auth-requested :id 18 :host "intranet.example.com" :proxy t :realm "")))
+                    (setq calls nil confirms nil typed nil confirm-ans t)
+                    (funcall emit buf ev)
+                    (should-not confirms)
+                    (should (= (length typed) 2)))
+                  (with-current-buffer buf
+                    (setq egfx-browser--url "http://intranet.example.com/plain"))
+                  (setq calls nil confirms nil typed nil confirm-ans t)
+                  (funcall emit buf '(:type auth-requested :id 19
+                                            :host "intranet.example.com" :realm ""))
+                  (should-not confirms)
+                  (should (= (length typed) 2)))
+                (kill-buffer buf)))))
+      (when (file-exists-p auth-file)
+        (delete-file auth-file)))))
+
+(ert-deftest egfx-browser-test-http-auth-multiple-entries-pick ()
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      (let ((buf (egfx-browser-open "https://sub.example.com/"))
+            (picks nil)
+            (typed nil)
+            (pick-fn #'cadr))
+        (cl-letf (((symbol-function 'egfx-browser--defer-interactive)
+                   (lambda (b fn &optional _abort) (with-current-buffer b (funcall fn))))
+                  ((symbol-function 'auth-source-search)
+                   (lambda (&rest spec)
+                     (pcase (plist-get spec :host)
+                       ("sub.example.com"
+                        (list (list :host "sub.example.com" :user "alice" :port "443"
+                                    :secret (lambda () "pw-a"))))
+                       ("example.com"
+                        (list (list :host "example.com" :user "bob" :port nil
+                                    :secret (lambda () "pw-b")))))))
+                  ((symbol-function 'completing-read)
+                   (lambda (_prompt table &rest _)
+                     (let ((cands (all-completions "" table)))
+                       (push cands picks)
+                       (funcall pick-fn cands))))
+                  ((symbol-function 'read-string)
+                   (lambda (p &rest _) (push p typed) "typed-u"))
+                  ((symbol-function 'read-passwd)
+                   (lambda (p &rest _) (push p typed) "typed-p")))
+          (setq calls nil)
+          (funcall emit buf '(:type auth-requested :id 21 :host "sub.example.com" :realm "R"))
+          (should (equal (car picks)
+                         '("alice@sub.example.com:443" "bob@example.com" "Type credentials manually")))
+          (should-not typed)
+          (let ((resp (cl-find-if (lambda (c) (eq (nth 1 c) 'auth-respond)) calls)))
+            (should (equal (nth 2 resp) '(21 t "bob" "pw-b"))))
+          ;; Picking manual option falls through to read-string/read-passwd.
+          (setq calls nil typed nil pick-fn (lambda (c) (car (last c))))
+          (funcall emit buf '(:type auth-requested :id 22 :host "sub.example.com" :realm "R"))
+          (should (= (length typed) 2))
+          (let ((resp (cl-find-if (lambda (c) (eq (nth 1 c) 'auth-respond)) calls)))
+            (should (equal (nth 2 resp) '(22 t "typed-u" "typed-p")))))
+        (kill-buffer buf)))))
+
+(ert-deftest egfx-browser-test-edit-codemirror-scripts-and-recovery ()
+  (let ((pick-js (egfx-browser--edit-pick-script))
+        (push-js (egfx-browser--edit-push-script "edit_1" "line1\nline2" t t)))
+    (dolist (needle '(".CodeMirror" ".cm-editor" "cmView" "state.doc.toString"
+                      "cm6-noview" "cm5-noapi" "lastLine"))
+      (should (string-match-p (regexp-quote needle) pick-js))
+      (should (string-match-p (regexp-quote needle) push-js))))
+  (egfx-browser-test--with-profile
+    (with-current-buffer (egfx-browser-open "https://github.com/o/r/edit/main/README.md")
+      (let ((browser (current-buffer))
+            (egfx-browser-edit-focus-web-on-commit nil)
+            (notes nil)
+            (reply nil)
+            (opened nil)
+            (kill-ring nil)
+            (kill-ring-yank-pointer nil)
+            (interprogram-cut-function nil))
+        (cl-letf (((symbol-function 'egfx-browser-eval-js)
+                   (lambda (_script &optional cb) (when cb (funcall cb t reply)) 1))
+                  ((symbol-function 'egfx-browser--notify)
+                   (lambda (fmt &rest args) (push (apply #'format fmt args) notes)))
+                  ((symbol-function 'egfx-browser--edit-open-buffer)
+                   (lambda (&rest _) (setq opened t))))
+          ;; Refusal messages on pick never open an edit buffer.
+          (dolist (case '(("{\"found\":false,\"reason\":\"cm6-noview\"}"
+                           "Code editor's text cannot be reached (no CodeMirror 6 view)")
+                          ("{\"found\":false,\"reason\":\"cm5-noapi\"}"
+                           "Code editor's text cannot be reached (no CodeMirror 5 API)")
+                          ("{\"found\":false,\"reason\":\"editor-error\"}"
+                           "Code editor raised an error; text was not read or written")
+                          ("{\"found\":false}"
+                           "No editable textarea or input field found on page")))
+            (setq reply (car case) notes nil opened nil)
+            (with-current-buffer browser (egfx-browser-edit-field))
+            (should-not opened)
+            (should (equal notes (list (cadr case)))))
+          ;; Failed commit copies text to kill-ring; successful commit does not.
+          (dolist (case '((egfx-browser-edit-commit "{\"ok\":false,\"reason\":\"cm6-noview\"}"
+                           "Code editor's text cannot be reached (no CodeMirror 6 view); text copied to kill ring" t)
+                          (egfx-browser-edit-commit "{\"ok\":false,\"reason\":\"readonly\"}"
+                           "Code editor is read-only; text not written; text copied to kill ring" t)
+                          (egfx-browser-edit-commit "{\"ok\":false,\"reason\":\"missing\"}"
+                           "Web field no longer exists in page; text copied to kill ring" t)
+                          (egfx-browser-edit-commit "{\"ok\":true,\"len\":12}"
+                           "Updated web field (12 chars)" nil)
+                          (egfx-browser-edit-sync "{\"ok\":false,\"reason\":\"readonly\"}"
+                           "Code editor is read-only; text not written" nil)))
+            (setq reply (nth 1 case) notes nil kill-ring nil kill-ring-yank-pointer nil)
+            (let ((ebuf (generate-new-buffer "*egfx-edit-cm-test*")))
+              (unwind-protect
+                  (with-current-buffer ebuf
+                    (insert "edited-value")
+                    (setq egfx-browser-edit--target-buffer browser
+                          egfx-browser-edit--field-id "T")
+                    (egfx-browser-edit-mode 1)
+                    (funcall (nth 0 case)))
+                (when (buffer-live-p ebuf) (kill-buffer ebuf))))
+            (should (equal notes (list (nth 2 case))))
+            (should (equal kill-ring (and (nth 3 case) '("edited-value"))))))))))
+
+(ert-deftest egfx-browser-test-clip-engine-sanitizes-ol-start-and-promotes-diagrams ()
+  (let* ((root (egfx-browser--package-root))
+         (engine-file (expand-file-name "assets/egfx-clip-engine.js" root))
+         (src (with-temp-buffer
+                (insert-file-contents engine-file)
+                (buffer-string))))
+    (should (string-match-p "function sanitizeOrderedListStarts" src))
+    (should (string-match-p "function promoteDiagramContainers" src))
+    (should (string-match-p "CLUTTER_IMAGE_WRAPPER_RE" src))
+    (should (string-match-p "sanitizeOrderedListStarts(workDoc)" src))
+    (should (string-match-p "sanitizeOrderedListStarts(holder)" src))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

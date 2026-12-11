@@ -265,6 +265,122 @@
     return out.join('\n');
   }
 
+  var CLUTTER_IMAGE_WRAPPER_RE = /(?:^|[\s_-])(?:ad|ads|advert|advertisement|sponsor|sponsored|promo|promotion|newsletter|subscribe|signup|sidebar|related|recommend|recommended|trending|popular|share|social|author|avatar|byline|profile|comment|comments|cta|banner|outbrain|taboola|cookie|consent|popup|modal|toast|nav|menu|footer|header)(?:$|[\s_-])/i;
+  var IMAGE_URL_RE = /\.(?:png|jpe?g|gif|webp|avif|svg|bmp|ico)(?:[?#].*)?$/i;
+
+  function sanitizeOrderedListStarts(rootNode) {
+    if (!rootNode || !rootNode.querySelectorAll) return;
+    var ols = rootNode.querySelectorAll('ol[start]');
+    for (var i = 0; i < ols.length; i++) {
+      var raw = (ols[i].getAttribute('start') || '').trim();
+      if (!/^-?\d+$/.test(raw)) {
+        ols[i].removeAttribute('start');
+      } else if (raw !== ols[i].getAttribute('start')) {
+        ols[i].setAttribute('start', raw);
+      }
+    }
+  }
+
+  function isContentImageEl(cloneImg, origImg, baseUrl) {
+    if (!cloneImg || cloneImg.tagName !== 'IMG') return false;
+    var src = getBestImageSrc(cloneImg, baseUrl);
+    if (!src) return false;
+    var alt = (cloneImg.getAttribute('alt') || '').trim();
+    var cls = typeof cloneImg.className === 'string' ? cloneImg.className : '';
+    var w = 0, h = 0;
+    if (origImg) {
+      w = Math.max(origImg.naturalWidth || 0,
+        typeof origImg.getBoundingClientRect === 'function' ? Math.round(origImg.getBoundingClientRect().width || 0) : 0);
+      h = Math.max(origImg.naturalHeight || 0,
+        typeof origImg.getBoundingClientRect === 'function' ? Math.round(origImg.getBoundingClientRect().height || 0) : 0);
+    }
+    if (!w) w = parseInt(cloneImg.getAttribute('width') || '0', 10) || 0;
+    if (!h) h = parseInt(cloneImg.getAttribute('height') || '0', 10) || 0;
+    if (w < 150 || h < 80) return false;
+    if (w <= 160 && h <= 160 && /(?:avatar|author|profile|logo|icon|badge|emoji)/i.test(cls + ' ' + alt + ' ' + src)) {
+      return false;
+    }
+    return true;
+  }
+
+  function promoteDiagramContainers(workDoc, origMap, baseUrl) {
+    if (!workDoc || !workDoc.body || !workDoc.body.querySelectorAll) return;
+    var imgs = Array.from(workDoc.body.querySelectorAll('img'));
+    var promoted = new WeakSet();
+    for (var i = 0; i < imgs.length; i++) {
+      var img = imgs[i];
+      if (!img.parentNode || !workDoc.body.contains(img)) continue;
+      if (img.closest && img.closest('figure, picture, pre, code, table, nav, aside, header, footer, form, ul, ol')) continue;
+      if (!isContentImageEl(img, origMap.get(img), baseUrl)) continue;
+      // Reject images wrapped in a non-image hyperlink (promo / related-post card)
+      var imgLink = img.closest && img.closest('a[href]');
+      if (imgLink) {
+        var lHref = (imgLink.getAttribute('href') || '').trim();
+        if (!IMAGE_URL_RE.test(lHref)) continue;
+      }
+
+      var best = null;
+      var cur = img.parentElement;
+      for (var depth = 0; depth < 4 && cur && cur !== workDoc.body; depth++, cur = cur.parentElement) {
+        var ctag = cur.tagName;
+        if (ctag !== 'DIV' && ctag !== 'SPAN') break;
+        if (promoted.has(cur)) break;
+        var idCls = ((cur.getAttribute('id') || '') + ' ' + (typeof cur.className === 'string' ? cur.className : '')).trim();
+        if (idCls && CLUTTER_IMAGE_WRAPPER_RE.test(idCls)) break;
+        if (cur.querySelector('h1,h2,h3,h4,h5,h6,ul,ol,pre,table,blockquote,form,input,textarea,select,iframe,figure,picture')) break;
+        if (cur.querySelectorAll('img').length !== 1) break;
+        var ps = cur.querySelectorAll('p');
+        if (ps.length > 1) break;
+        // Measure non-button caption text and link density
+        var cloneForMeasure = cur.cloneNode(true);
+        var rmNodes = cloneForMeasure.querySelectorAll('button, script, style, noscript, img, svg');
+        for (var r = 0; r < rmNodes.length; r++) {
+          if (rmNodes[r].parentNode) rmNodes[r].parentNode.removeChild(rmNodes[r]);
+        }
+        var capText = (cloneForMeasure.textContent || '').replace(/\s+/g, ' ').trim();
+        if (capText.length > 280) break;
+        var links = cloneForMeasure.querySelectorAll('a[href]');
+        if (links.length > 2) break;
+        if (links.length > 0 && capText.length > 0) {
+          var linkChars = 0;
+          for (var li = 0; li < links.length; li++) {
+            linkChars += ((links[li].textContent || '').replace(/\s+/g, ' ').trim()).length;
+          }
+          if (linkChars / capText.length > 0.5) break;
+        }
+        best = cur;
+      }
+      if (!best || !best.parentNode) continue;
+
+      var fig = workDoc.createElement('figure');
+      var imgClone = img.cloneNode(true);
+      fig.appendChild(imgClone);
+
+      var capWork = best.cloneNode(true);
+      var capStrip = capWork.querySelectorAll('img, button, script, style, noscript, svg');
+      for (var csIdx = 0; csIdx < capStrip.length; csIdx++) {
+        if (capStrip[csIdx].parentNode) capStrip[csIdx].parentNode.removeChild(capStrip[csIdx]);
+      }
+      var capEmpties = capWork.querySelectorAll('div, span, p');
+      for (var ceIdx = capEmpties.length - 1; ceIdx >= 0; ceIdx--) {
+        if (!(capEmpties[ceIdx].textContent || '').trim() && capEmpties[ceIdx].parentNode) {
+          capEmpties[ceIdx].parentNode.removeChild(capEmpties[ceIdx]);
+        }
+      }
+      var finalCapText = (capWork.textContent || '').replace(/\s+/g, ' ').trim();
+      if (finalCapText) {
+        var figcap = workDoc.createElement('figcaption');
+        while (capWork.firstChild) {
+          figcap.appendChild(capWork.firstChild);
+        }
+        fig.appendChild(figcap);
+      }
+
+      promoted.add(best);
+      best.parentNode.replaceChild(fig, best);
+    }
+  }
+
   // -------------------------------------------------------------------------
   // 1. Live-DOM Pre-Pass (Zero Mutation of Live Document)
   // -------------------------------------------------------------------------
@@ -681,6 +797,16 @@
       }
     }
 
+    // Sanitize invalid <ol start="..."> attributes (e.g. React's start="undefined")
+    // before Defuddle/Turndown parses them into NaN.
+    sanitizeOrderedListStarts(workDoc);
+
+    // Promote standalone content-diagram/image wrapper <div>s into semantic
+    // <figure>/<figcaption> so Defuddle's ContentScorer preserves them without
+    // weakening clutter removal on promo/sidebar/author cards.
+    var liveBaseUrl = (liveDoc.location && liveDoc.location.href) || '';
+    promoteDiagramContainers(workDoc, origMap, liveBaseUrl);
+
     return { workDoc: workDoc, preservedCodeMap: preservedCodeMap };
   }
 
@@ -900,6 +1026,9 @@
 
     var holder = parseHtmlFragment(ownerDoc, cleanHtml);
     var hDoc = holder.ownerDocument || ownerDoc;
+
+    // 0. Strip invalid non-integer <ol start="..."> (covers selection clips too)
+    sanitizeOrderedListStarts(holder);
 
     // 1. Protect block-level <details> outside tables
     var placeholders = {};

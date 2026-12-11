@@ -255,10 +255,11 @@ console.log("egfx-browser userscript active");
 
 2. **`bookmark.el` 跨文件与网页统一书签**：在浏览器里按标准 `C-x r m` 设书签，在任意代码 buffer 按 `C-x r b`（或 `C-x 4 r b`）直接跳回网页并复用已打开标签。
 3. **Org 与 Markdown 剪藏**：选中网页内容（含表格、代码块或富文本段落）后按 `y o`（Org）或 `y m`（Markdown）按真实 DOM 结构一键剪藏；未选中或加 `C-u` 时抽取整篇正文，完整保留表格（含对齐、`|` 转义与 Org 跨行跨列展开）、各类高亮代码块、行内格式、绝对链接与图片、嵌套与任务列表、定义列表、提示块、折叠块、脚注与 LaTeX 数学公式。若配置 `(setq egfx-browser-clip-org-file "~/org/inbox.org")`，`y o` 直接追加到该文件。
-4. **Edit with Emacs（`e`）**：在网页任意评论框、GitHub Issue、富文本区按 `e`（或 `C-c C-e`），拉进原生 Emacs buffer 用全部编辑能力写完后：
-   - `C-c C-c`：写回网页（兼容 React/Vue 受控组件）并关闭编辑 buffer；
+4. **Edit with Emacs（`e`）**：在网页任意评论框、GitHub Issue、富文本区或 CodeMirror 5/6 代码编辑器（通过编辑器 API 读写整篇文档，不截断虚拟滚动区域）按 `e`（或 `C-c C-e`），拉进原生 Emacs buffer 用全部编辑能力写完后：
+   - `C-c C-c`：写回网页（兼容 React/Vue 受控组件；若写回失败自动保留文本到 `kill-ring`）并关闭编辑 buffer；
    - `C-c C-s`：实时同步到网页但保留编辑 buffer；
    - `C-c C-k`：放弃修改并关闭。
+5. **HTTP Basic / Digest 认证确认**：已保存的 `auth-source` 凭据仅在 `https://` 或本机回环 `http://` 页面的同站质询下提供，并按 HTTP/HTTPS 端口过滤（避免混入 SSH / 数据库凭据），发送前始终要求用户显式确认；拒绝时自动回落到手动输入。
 
 ---
 

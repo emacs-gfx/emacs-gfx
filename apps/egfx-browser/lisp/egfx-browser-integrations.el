@@ -717,38 +717,164 @@ live without closing, or `C-c C-k' to abort without modifying the web page."
         #'text-mode))
    (t #'text-mode)))
 
+(defconst egfx-browser--edit-js-helper
+  "function inCodeEditor(el){
+  try{return !!(el&&el.closest&&(el.closest('.CodeMirror')||el.closest('.cm-editor')));}
+  catch(e){return false;}
+}
+function editorOf(el){
+  try{
+    if(!el||!el.closest)return null;
+    var w=el.closest('.CodeMirror');
+    if(w){
+      var cm=w.CodeMirror;
+      if(!(cm&&typeof cm.getValue==='function'&&typeof cm.setValue==='function'))
+        return {kind:'cm5',error:'cm5-noapi'};
+      if(typeof cm.getOption==='function'&&cm.getOption('readOnly'))
+        return {kind:'cm5',readonly:true};
+      return {kind:'cm5',node:w,
+        get:function(){return cm.getValue();},
+        set:function(t){cm.setValue(t);},
+        focus:function(){
+          cm.focus();
+          var last=(typeof cm.lastLine==='function')?cm.lastLine():Math.max(0,(cm.lineCount?cm.lineCount():1)-1);
+          var ch=(typeof cm.getLine==='function')?(cm.getLine(last)||'').length:0;
+          if(typeof cm.setCursor==='function')cm.setCursor({line:last,ch:ch});
+        }};
+    }
+    var e=el.closest('.cm-editor');
+    if(!e)return null;
+    var c=e.querySelector('.cm-content');
+    if(c&&c.getAttribute('contenteditable')==='false')
+      return {kind:'cm6',readonly:true};
+    var v=c&&c.cmView&&c.cmView.view;
+    if(!(v&&v.state&&v.state.doc&&typeof v.dispatch==='function'))
+      return {kind:'cm6',error:'cm6-noview'};
+    if(v.state.readOnly)
+      return {kind:'cm6',readonly:true};
+    return {kind:'cm6',node:c,
+      get:function(){return v.state.doc.toString();},
+      set:function(t){v.dispatch({changes:{from:0,to:v.state.doc.length,insert:t}});},
+      focus:function(){v.focus();v.dispatch({selection:{anchor:v.state.doc.length}});}};
+  }catch(e){return {kind:'error',error:'editor-error'};}
+}"
+  "Shared JS helper for Edit with Emacs read/write of CodeMirror 5 and 6 editors.
+Returns {kind,node,get,set,focus} for a writable editor, {kind,readonly:true}
+for a read-only editor, {kind,error} when an editor API is unreachable or
+throws, and null for ordinary form/contenteditable elements.")
+
+(defconst egfx-browser--edit-failure-messages
+  '(("cm6-noview" . "Code editor's text cannot be reached (no CodeMirror 6 view)")
+    ("cm5-noapi" . "Code editor's text cannot be reached (no CodeMirror 5 API)")
+    ("readonly" . "Code editor is read-only; text not written")
+    ("editor-error" . "Code editor raised an error; text was not read or written"))
+  "User-facing messages keyed by Edit with Emacs failure `:reason'.")
+
+(defun egfx-browser--edit-failure-message (res fallback)
+  "Return the message for Edit with Emacs failure plist RES, or FALLBACK."
+  (or (and (listp res)
+           (cdr (assoc (plist-get res :reason) egfx-browser--edit-failure-messages)))
+      fallback))
+
+(defun egfx-browser--edit-pick-script ()
+  "Build the JS that selects the editable field or CodeMirror editor and reads it."
+  (concat
+   "(function(){\n" egfx-browser--edit-js-helper "\n"
+   "function isEditable(el){
+  if(!el||el.nodeType!==1||el.disabled||el.readOnly)return false;
+  if(inCodeEditor(el)){var ce=editorOf(el);return !!(ce&&!ce.readonly);}
+  if(el.tagName==='TEXTAREA'||el.isContentEditable)return true;
+  if(el.tagName==='INPUT'){
+    var ty=(el.type||'text').toLowerCase();
+    return ty!=='hidden'&&ty!=='button'&&ty!=='submit'&&ty!=='reset'
+      &&ty!=='checkbox'&&ty!=='radio'&&ty!=='range'&&ty!=='file'
+      &&ty!=='image'&&ty!=='color';
+  }
+  return false;
+}
+var pick=isEditable(document.activeElement)?document.activeElement
+  :(isEditable(window.__egfxLastEditable)&&document.contains(window.__egfxLastEditable)
+    ?window.__egfxLastEditable:null);
+if(!pick){
+  var raw=document.querySelectorAll('textarea,[contenteditable=\"true\"],[contenteditable=\"\"],input:not([type=\"hidden\"]),.CodeMirror,.cm-editor');
+  var bestScore=-1e9,firstCodeErr=null;
+  for(var i=0;i<raw.length;i++){
+    var el=raw[i];
+    if(!isEditable(el))continue;
+    var ce=editorOf(el);
+    var cs=window.getComputedStyle(el);
+    if(!cs||cs.display==='none'||cs.visibility==='hidden')continue;
+    var r=el.getBoundingClientRect();
+    if(r.width<16||r.height<12)continue;
+    if(ce&&(ce.error||ce.readonly)){if(ce.error&&!firstCodeErr)firstCodeErr=ce.error;continue;}
+    var sc=(el.tagName==='TEXTAREA'||el.isContentEditable||ce?1000:200)+Math.min(500,r.width*r.height/500);
+    if(sc>bestScore){bestScore=sc;pick=el;}
+  }
+}
+if(!pick)return JSON.stringify(firstCodeErr?{found:false,reason:firstCodeErr}:{found:false});
+var ed=editorOf(pick);
+if(ed&&ed.error)return JSON.stringify({found:false,reason:ed.error});
+if(ed&&ed.readonly)return JSON.stringify({found:false,reason:'readonly'});
+window.__egfxEditTargets=window.__egfxEditTargets||{};
+var id='edit_'+Date.now()+'_'+Math.floor(Math.random()*1e6);
+var val,lbl;
+if(ed){
+  pick=ed.node;
+  try{val=ed.get();}catch(e){return JSON.stringify({found:false,reason:'editor-error'});}
+  lbl=(pick.getAttribute('aria-label')||'code editor').trim().slice(0,40);
+}else{
+  val=pick.isContentEditable?(pick.innerText||''):(pick.value||'');
+  lbl=(pick.getAttribute('aria-label')||pick.placeholder||pick.name||pick.id||pick.tagName.toLowerCase()).trim().slice(0,40);
+}
+window.__egfxEditTargets[id]=pick;
+return JSON.stringify({found:true,editId:id,value:val,label:lbl,tag:pick.tagName.toLowerCase(),contentEditable:!!pick.isContentEditable,editor:ed?ed.kind:null,url:location.href});
+})();"))
+
 (defun egfx-browser--edit-push-script (field-id text focus-p cleanup-p)
   "Build framework-compatible JS to write TEXT into tracked FIELD-ID."
-  (format
-   "(function(id,val,doFocus,doClean){
-var map=window.__egfxEditTargets||{};
+  (concat
+   "(function(id,val,doFocus,doClean){\n" egfx-browser--edit-js-helper "\n"
+   "var map=window.__egfxEditTargets||{};
 var el=map[id];
 if(!el||!document.contains(el))return JSON.stringify({ok:false,reason:'missing'});
-if(el.isContentEditable){
-  el.innerText=val;
-  el.dispatchEvent(new Event('input',{bubbles:true}));
+var ed=editorOf(el);
+if(ed&&ed.readonly)return JSON.stringify({ok:false,reason:'readonly'});
+if(ed&&ed.error)return JSON.stringify({ok:false,reason:ed.error});
+if(!ed&&inCodeEditor(el))return JSON.stringify({ok:false,reason:'editor-error'});
+if(ed){
+  try{ed.set(val);}catch(e){return JSON.stringify({ok:false,reason:'editor-error'});}
+  if(doFocus){
+    try{el.scrollIntoView({block:'center',inline:'nearest'});}catch(e){}
+    try{ed.focus();}catch(e){}
+  }
 }else{
-  var proto=(el.tagName==='TEXTAREA')
-    ?window.HTMLTextAreaElement.prototype
-    :window.HTMLInputElement.prototype;
-  var desc=proto&&Object.getOwnPropertyDescriptor(proto,'value');
-  if(desc&&desc.set)desc.set.call(el,val);
-  else el.value=val;
-  el.dispatchEvent(new Event('input',{bubbles:true}));
-  el.dispatchEvent(new Event('change',{bubbles:true}));
-}
-if(doFocus){
-  try{el.scrollIntoView({block:'center',inline:'nearest'});}catch(e){}
-  try{el.focus();}catch(e){}
-  try{if(typeof el.setSelectionRange==='function'&&el.value)el.setSelectionRange(el.value.length,el.value.length);}catch(e){}
+  if(el.isContentEditable){
+    el.innerText=val;
+    el.dispatchEvent(new Event('input',{bubbles:true}));
+  }else{
+    var proto=(el.tagName==='TEXTAREA')
+      ?window.HTMLTextAreaElement.prototype
+      :window.HTMLInputElement.prototype;
+    var desc=proto&&Object.getOwnPropertyDescriptor(proto,'value');
+    if(desc&&desc.set)desc.set.call(el,val);
+    else el.value=val;
+    el.dispatchEvent(new Event('input',{bubbles:true}));
+    el.dispatchEvent(new Event('change',{bubbles:true}));
+  }
+  if(doFocus){
+    try{el.scrollIntoView({block:'center',inline:'nearest'});}catch(e){}
+    try{el.focus();}catch(e){}
+    try{if(typeof el.setSelectionRange==='function'&&el.value)el.setSelectionRange(el.value.length,el.value.length);}catch(e){}
+  }
 }
 if(doClean)delete map[id];
 return JSON.stringify({ok:true,len:val.length});
-})(%s,%s,%s,%s);"
-   (json-encode field-id)
-   (json-encode text)
-   (if focus-p "true" "false")
-   (if cleanup-p "true" "false")))
+})("
+   (json-encode field-id) ","
+   (json-encode text) ","
+   (if focus-p "true" "false") ","
+   (if cleanup-p "true" "false")
+   ");"))
 
 (defun egfx-browser--edit-open-buffer (target-buf data)
   "Open an Emacs editing buffer for DOM field DATA from TARGET-BUF."
@@ -774,57 +900,24 @@ return JSON.stringify({ok:true,len:val.length});
 
 (defun egfx-browser-edit-field ()
   "Pull the active (or primary) web page text field into an Emacs buffer.
-Edit with normal Emacs commands, then press `C-c C-c' to commit back to the
-web page, `C-c C-s' to sync live, or `C-c C-k' to cancel."
+Supports `<textarea>', `<input>', `[contenteditable]', and CodeMirror 5/6
+code editors (full document via editor API).  Press `C-c C-c' to commit back,
+`C-c C-s' to sync live, or `C-c C-k' to cancel."
   (interactive)
   (egfx-browser--ensure-buffer)
   (egfx-browser-focus-emacs)
   (let ((buf (current-buffer)))
     (egfx-browser-eval-js
-     "(function(){
-function isEditable(el){
-  if(!el||el.nodeType!==1||el.disabled||el.readOnly)return false;
-  if(el.tagName==='TEXTAREA'||el.isContentEditable)return true;
-  if(el.tagName==='INPUT'){
-    var ty=(el.type||'text').toLowerCase();
-    return ty!=='hidden'&&ty!=='button'&&ty!=='submit'&&ty!=='reset'
-      &&ty!=='checkbox'&&ty!=='radio'&&ty!=='range'&&ty!=='file'
-      &&ty!=='image'&&ty!=='color';
-  }
-  return false;
-}
-var pick=isEditable(document.activeElement)?document.activeElement
-  :(isEditable(window.__egfxLastEditable)&&document.contains(window.__egfxLastEditable)
-    ?window.__egfxLastEditable:null);
-if(!pick){
-  var raw=document.querySelectorAll('textarea,[contenteditable=\"true\"],[contenteditable=\"\"],input:not([type=\"hidden\"])');
-  var bestScore=-1e9;
-  for(var i=0;i<raw.length;i++){
-    var el=raw[i];
-    if(!isEditable(el))continue;
-    var cs=window.getComputedStyle(el);
-    if(!cs||cs.display==='none'||cs.visibility==='hidden')continue;
-    var r=el.getBoundingClientRect();
-    if(r.width<16||r.height<12)continue;
-    var sc=(el.tagName==='TEXTAREA'||el.isContentEditable?1000:200)+Math.min(500,r.width*r.height/500);
-    if(sc>bestScore){bestScore=sc;pick=el;}
-  }
-}
-if(!pick)return JSON.stringify({found:false});
-window.__egfxEditTargets=window.__egfxEditTargets||{};
-var id='edit_'+Date.now()+'_'+Math.floor(Math.random()*1e6);
-window.__egfxEditTargets[id]=pick;
-var val=pick.isContentEditable?(pick.innerText||''):(pick.value||'');
-var lbl=(pick.getAttribute('aria-label')||pick.placeholder||pick.name||pick.id||pick.tagName.toLowerCase()).trim().slice(0,40);
-return JSON.stringify({found:true,editId:id,value:val,label:lbl,tag:pick.tagName.toLowerCase(),contentEditable:!!pick.isContentEditable,url:location.href});
-})();"
+     (egfx-browser--edit-pick-script)
      (lambda (ok val)
        (when (buffer-live-p buf)
          (let ((res (and ok (stringp val) (not (string-empty-p val))
                          (ignore-errors (json-parse-string val :object-type 'plist)))))
            (if (and (listp res) (eq (plist-get res :found) t))
                (egfx-browser--edit-open-buffer buf res)
-             (egfx-browser--notify "No editable textarea or input field found on page"))))))))
+             (egfx-browser--notify
+              "%s" (egfx-browser--edit-failure-message
+                    res "No editable textarea or input field found on page")))))))))
 
 (defun egfx-browser-edit-sync ()
   "Push current Emacs edit buffer text to the web field without closing."
@@ -844,7 +937,9 @@ return JSON.stringify({found:true,editId:id,value:val,label:lbl,tag:pick.tagName
                          (ignore-errors (json-parse-string val :object-type 'plist)))))
            (if (and (listp res) (eq (plist-get res :ok) t))
                (egfx-browser--notify "Synced %d chars to web page" (length text))
-             (egfx-browser--notify "Failed to sync text back to web field"))))))))
+             (egfx-browser--notify
+              "%s" (egfx-browser--edit-failure-message
+                    res "Failed to sync text back to web field")))))))))
 
 (defun egfx-browser-edit-commit ()
   "Write edited text back to the web page, close edit buffer, and return."
@@ -876,7 +971,11 @@ return JSON.stringify({found:true,editId:id,value:val,label:lbl,tag:pick.tagName
                          (ignore-errors (json-parse-string val :object-type 'plist)))))
            (if (and (listp res) (eq (plist-get res :ok) t))
                (egfx-browser--notify "Updated web field (%d chars)" (length text))
-             (egfx-browser--notify "Web field no longer exists in page"))))))))
+             (kill-new text)
+             (egfx-browser--notify
+              "%s; text copied to kill ring"
+              (egfx-browser--edit-failure-message
+               res "Web field no longer exists in page")))))))))
 
 (defun egfx-browser-edit-abort ()
   "Cancel editing without modifying the web page field and close buffer."

@@ -18,6 +18,7 @@
 (require 'subr-x)
 (require 'url-parse)
 (require 'url-util)
+(require 'url-domsuf)
 (require 'egfx)
 (require 'egfx-browser-backend)
 (require 'egfx-browser-store)
@@ -482,6 +483,21 @@ engine prefixes (`g query', `gh query', ...), or plain search queries."
             (format "%s://%s" scheme host)))
          (t s))))))
 
+(defconst egfx-browser--loopback-http-regexp
+  "\\`http://\\(?:localhost\\|127\\.0\\.0\\.1\\|\\[::1\\]\\)\\(?::[0-9]*\\)?\\(?:[/?#]\\|\\'\\)"
+  "Regexp matching plain-HTTP URLs strictly on the loopback interface.
+Rejects userinfo spoofing such as `http://localhost:80@evil.example/'.")
+
+(defun egfx-browser--secure-url-p (url)
+  "Return non-nil when URL is a secure context (HTTPS or loopback HTTP)."
+  (and (stringp url)
+       (or (let ((case-fold-search t))
+             (and (string-prefix-p "https://" url t)
+                  (let ((host (url-host (url-generic-parse-url url))))
+                    (and (stringp host) (not (string-empty-p host))))))
+           (let ((case-fold-search t))
+             (and (string-match-p egfx-browser--loopback-http-regexp url) t)))))
+
 (defun egfx-browser--security-state ()
   "Return the security symbol for the current browser buffer.
 One of `error', `secure', `insecure', or `local'."
@@ -491,13 +507,13 @@ One of `error', `secure', `insecure', or `local'."
              (plist-get egfx-browser--last-error :crash)
              (plist-get egfx-browser--last-error :code)))
     'error)
-   ((string-prefix-p "https://" (or egfx-browser--url ""))
+   ((string-prefix-p "https://" (or egfx-browser--url "") t)
     'secure)
-   ((string-prefix-p "http://" (or egfx-browser--url ""))
-    (if (string-match-p "\\`http://\\(?:localhost\\|127\\.0\\.0\\.1\\|\\[::1\\]\\)\\(?:[:/]\\|\\'\\)"
-                        egfx-browser--url)
-        'local
-      'insecure))
+   ((string-prefix-p "http://" (or egfx-browser--url "") t)
+    (let ((case-fold-search t))
+      (if (string-match-p egfx-browser--loopback-http-regexp egfx-browser--url)
+          'local
+        'insecure)))
    (t 'local)))
 
 (defun egfx-browser--truncate (str max-len)
@@ -1393,8 +1409,146 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
        (lambda ()
          (egfx-browser--call egfx-browser--canvas 'permission-respond req-id nil)))))))
 
+(defun egfx-browser--auth-candidate-hosts (host)
+  "Return candidate `auth-source' hosts for HOST, most specific first.
+Walks parent domains down to HOST's registrable domain (`url-domain'),
+never crossing onto a public suffix."
+  (let* ((h (downcase (or host "")))
+         (domain (and (not (string-empty-p h))
+                      (url-domain (url-generic-parse-url (concat "https://" h))))))
+    (cond
+     ((string-empty-p h) nil)
+     ((not (and domain
+                (or (equal h domain)
+                    (string-suffix-p (concat "." domain) h))))
+      (list h))
+     (t
+      (let ((cur h) (out nil))
+        (push cur out)
+        (while (not (equal cur domain))
+          (setq cur (substring cur (1+ (string-search "." cur))))
+          (push cur out))
+        (nreverse out))))))
+
+(defun egfx-browser--auth-registrable-domain (host)
+  "Return the registrable domain of HOST, or lowercased HOST when it has none."
+  (car (last (egfx-browser--auth-candidate-hosts host))))
+
+(defun egfx-browser--auth-http-ports (raw-host)
+  "Return the `auth-source' `:port' filter list for an HTTP auth challenge.
+RAW-HOST is the raw challenge host/URI; falls back to `egfx-browser--url'.
+Always restricts lookup to HTTP/HTTPS ports so non-web secrets (such as SSH
+port 22 or database credentials) in `~/.authinfo' are never offered."
+  (let* ((src (if (and (stringp raw-host) (string-match-p "\\`https?://" raw-host))
+                  raw-host
+                (or egfx-browser--url "")))
+         (parsed (url-generic-parse-url src))
+         (scheme (downcase (or (url-type parsed) "https")))
+         (port (url-portspec parsed))
+         (ports (if (string= scheme "http")
+                    (list "http" "80")
+                  (list "https" "443"))))
+    (if (and port (> port 0))
+        (cl-adjoin (number-to-string port) ports :test #'equal)
+      ports)))
+
+(defun egfx-browser--auth-saved-allowed-p (raw-host host is-proxy)
+  "Return non-nil when saved `auth-source' entries may be offered for HTTP auth.
+Requires a non-proxy challenge on a secure page (`https://' or loopback
+`http://'), a secure challenge URI when RAW-HOST is a full URI, and a
+challenge HOST that matches the page host or shares its registrable domain."
+  (and (not is-proxy)
+       (stringp host)
+       (not (string-empty-p host))
+       (egfx-browser--secure-url-p egfx-browser--url)
+       (or (not (and (stringp raw-host) (string-match-p "\\`https?://" raw-host)))
+           (egfx-browser--secure-url-p raw-host))
+       (let ((page-host (url-host (url-generic-parse-url egfx-browser--url))))
+         (and (stringp page-host)
+              (not (string-empty-p page-host))
+              (equal (egfx-browser--auth-registrable-domain host)
+                     (egfx-browser--auth-registrable-domain page-host))))))
+
+(defun egfx-browser--auth-saved-entries (raw-host host is-proxy)
+  "Return deduplicated `auth-source' entries for an HTTP auth challenge.
+Each entry is a plist (:host H :user U :port P :secret S).  Returns nil when
+disallowed or on lookup error; propagates `quit'."
+  (when (egfx-browser--auth-saved-allowed-p raw-host host is-proxy)
+    (let ((ports (egfx-browser--auth-http-ports raw-host))
+          (seen nil)
+          (entries nil))
+      (condition-case nil
+          (progn
+            (dolist (h (egfx-browser--auth-candidate-hosts host))
+              (dolist (found (auth-source-search :host h :port ports :max 50
+                                                 :require '(:secret)
+                                                 :create nil))
+                (let* ((user (or (plist-get found :user) ""))
+                       (port (let ((p (plist-get found :port)))
+                               (cond ((stringp p) p)
+                                     ((integerp p) (number-to-string p))
+                                     (t ""))))
+                       (key (list h user port)))
+                  (unless (member key seen)
+                    (push key seen)
+                    (push (list :host h :user user :port port
+                                :secret (plist-get found :secret))
+                          entries)))))
+            (nreverse entries))
+        (error nil)))))
+
+(defun egfx-browser--auth-entry-label (entry)
+  "Format saved `auth-source' ENTRY for user confirmation without secrets."
+  (let ((user (or (plist-get entry :user) ""))
+        (host (or (plist-get entry :host) ""))
+        (port (or (plist-get entry :port) "")))
+    (format "%s@%s%s" user host
+            (if (string-empty-p port) "" (format ":%s" port)))))
+
+(defun egfx-browser--auth-pick-saved (entries realm host)
+  "Prompt the user to confirm or select one of ENTRIES for HTTP auth.
+REALM and HOST are displayed for verification.  Returns (USER . SECRET) when
+confirmed, or nil to fall through to manual credential entry."
+  (let* ((manual-choice "Type credentials manually")
+         (entry
+          (if (null (cdr entries))
+              (let* ((e (car entries))
+                     (label (egfx-browser--auth-entry-label e))
+                     (realm-part (if (string-empty-p realm) "" (format " (%s)" realm)))
+                     (host-part (if (equal (downcase host) (downcase (plist-get e :host)))
+                                    ""
+                                  (format " for %s" host))))
+                (and (y-or-n-p (format "Use saved credentials %s%s%s? "
+                                       label realm-part host-part))
+                     e))
+            (let* ((labels (mapcar #'egfx-browser--auth-entry-label entries))
+                   (table (lambda (string pred action)
+                            (if (eq action 'metadata)
+                                '(metadata (display-sort-function . identity)
+                                           (cycle-sort-function . identity))
+                              (complete-with-action action
+                                                    (append labels (list manual-choice))
+                                                    string pred))))
+                   (prompt (format "HTTP credentials for %s%s: "
+                                   host
+                                   (if (string-empty-p realm) "" (format " (%s)" realm))))
+                   (choice (completing-read prompt table nil t)))
+              (unless (equal choice manual-choice)
+                (cl-find choice entries
+                         :key #'egfx-browser--auth-entry-label
+                         :test #'equal))))))
+    (when entry
+      (let* ((s (plist-get entry :secret))
+             (secret (condition-case nil
+                         (if (functionp s) (funcall s) s)
+                       (error nil))))
+        (and (stringp secret)
+             (cons (or (plist-get entry :user) "") secret))))))
+
 (defun egfx-browser--handle-auth-request (ev)
-  "Handle native `auth-requested' event EV in current browser buffer."
+  "Handle native `auth-requested' event EV in current browser buffer.
+Saved `auth-source' credentials are offered only on secure same-site pages
+with HTTP/HTTPS port filtering and require explicit user confirmation."
   (let* ((buf (current-buffer))
          (req-id (plist-get ev :id))
          (raw-host (or (plist-get ev :host) ""))
@@ -1406,22 +1560,27 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
     (egfx-browser--defer-interactive
      buf
      (lambda ()
-       (let ((found (and (not is-proxy)
-                         (not (string-empty-p host))
-                         (ignore-errors
-                           (car (auth-source-search :host host :max 1 :create nil)))))
+       ;; Return OS focus first so any GPG/Keychain or minibuffer prompt is visible.
+       (egfx-browser-focus-emacs)
+       (let ((picked nil)
              (sent nil))
-         (when found
-           (let* ((u (or (plist-get found :user) ""))
-                  (s (plist-get found :secret))
-                  (p (condition-case nil
-                         (if (functionp s) (funcall s) (or s ""))
-                       ((error quit) nil))))
-             (when (stringp p)
-               (egfx-browser--call egfx-browser--canvas 'auth-respond req-id t u p)
-               (setq sent t))))
+         (condition-case nil
+             (let ((entries (egfx-browser--auth-saved-entries raw-host host is-proxy)))
+               (when entries
+                 (setq picked (condition-case nil
+                                  (egfx-browser--auth-pick-saved entries realm host)
+                                (error nil)))
+                 ;; Re-check in case the tab navigated while waiting for confirmation.
+                 (unless (egfx-browser--auth-saved-allowed-p raw-host host is-proxy)
+                   (setq picked nil))))
+           (quit
+            (egfx-browser--call egfx-browser--canvas 'auth-respond req-id nil "" "")
+            (setq sent t)))
+         (when (and picked (not sent))
+           (egfx-browser--call egfx-browser--canvas 'auth-respond
+                               req-id t (car picked) (cdr picked))
+           (setq sent t))
          (unless sent
-           (egfx-browser-focus-emacs)
            (let ((ok nil) (user "") (pass ""))
              (condition-case nil
                  (let* ((label (if (string-empty-p realm)
