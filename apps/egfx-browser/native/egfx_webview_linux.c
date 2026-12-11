@@ -373,12 +373,48 @@ wk_sym (void *lib1, void *lib2, const char *name)
 	return p;
 }
 
+static void
+lx_configure_x11_webkit_env (void)
+{
+	/* Classic X11+GTK3 Emacs (e.g. Debian emacs-gtk, EXWM) installs a fatal
+	   Xlib error handler (x_error_quitter).  WebKitGTK 2.42+ defaults to a
+	   DMA-BUF/GLX accelerated renderer on X11 whose asynchronous GLXBadWindow
+	   errors arrive outside GDK's error trap and abort Emacs on first WebView
+	   mount.  Disable DMA-BUF on GdkX11Display unless the user explicitly set
+	   WEBKIT_DISABLE_DMABUF_RENDERER, leaving Wayland (GdkWaylandDisplay)
+	   untouched. */
+	if (getenv("WEBKIT_DISABLE_DMABUF_RENDERER") != NULL)
+		return;
+	void *gdk = dlopen("libgdk-3.so.0", RTLD_LAZY | RTLD_NOLOAD);
+	void *gobj = dlopen("libgobject-2.0.so.0", RTLD_LAZY | RTLD_NOLOAD);
+	void *(*gdk_display_get_default_fn)(void) = NULL;
+	const char *(*g_type_name_fn)(size_t) = NULL;
+	*(void **) (&gdk_display_get_default_fn) = wk_sym(gdk, NULL, "gdk_display_get_default");
+	*(void **) (&g_type_name_fn) = wk_sym(gobj, NULL, "g_type_name");
+	if (gdk_display_get_default_fn && g_type_name_fn) {
+		void *dpy = gdk_display_get_default_fn();
+		if (dpy) {
+			egfx_gtype_instance_t *inst = (egfx_gtype_instance_t *) dpy;
+			const char *tn = (inst->g_class && inst->g_class->g_type)
+				? g_type_name_fn(inst->g_class->g_type) : NULL;
+			if (tn && strstr(tn, "X11") != NULL)
+				setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0);
+		}
+	}
+	if (gdk)
+		dlclose(gdk);
+	if (gobj)
+		dlclose(gobj);
+}
+
 static bool
 wk_ensure_loaded (void)
 {
 	if (g_wk.loaded)
 		return g_wk.ok;
 	g_wk.loaded = true;
+
+	lx_configure_x11_webkit_env();
 
 	g_wk.lib_wk = dlopen("libwebkit2gtk-4.1.so.0", RTLD_LAZY | RTLD_LOCAL);
 	bool is_41 = (g_wk.lib_wk != NULL);
@@ -2092,6 +2128,7 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 		return NULL;
 	if (!wk_ensure_loaded())
 		return NULL;
+	lx_configure_x11_webkit_env();
 
 	egfx_wv_t *wv = calloc(1, sizeof *wv);
 	if (!wv)
