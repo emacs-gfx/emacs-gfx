@@ -41,7 +41,26 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
   :group 'egfx)
 
 (defconst egfx-package-catalog
-  '((egfx
+  '((egfx-browser
+     :group application :native t :open egfx-browser-open :doctor egfx-browser-doctor :deps (egfx)
+     :summary "Cross-platform native WebView browser")
+    (egfx-arcade
+     :group application :native nil :open egfx-arcade :doctor nil
+     :deps (egfx egfx-game egfx-retro egfx-doom egfx-tyrian)
+     :summary "Unified Emacs GFX game hub & boutique arcade")
+    (egfx-retro
+     :group engine :native t :open egfx-retro-demo :doctor egfx-retro-doctor :deps (egfx egfx-game)
+     :summary "Native libretro multi-system emulator host")
+    (egfx-doom
+     :group engine :native t :open egfx-doom-play :doctor egfx-doom-doctor :deps (egfx egfx-game)
+     :summary "Native Doom / Freedoom 3D FPS engine in Emacs")
+    (egfx-tyrian
+     :group engine :native t :open egfx-tyrian-play :doctor egfx-tyrian-doctor :deps (egfx egfx-game)
+     :summary "Native OpenTyrian vertical shoot-'em-up in Emacs")
+    (egfx-bevy
+     :group engine :native t :open egfx-bevy-play :doctor nil :deps (egfx egfx-wgpu egfx-game)
+     :summary "3D Bevy ECS game (Prism Orbit) & live editor")
+    (egfx
      :group framework :native t :open egfx-doctor :doctor egfx-doctor :deps nil
      :summary "Hardware-accelerated canvas & native container host")
     (egfx-audio
@@ -50,28 +69,9 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
     (egfx-wgpu
      :group framework :native t :open nil :doctor egfx-wgpu-doctor :deps (egfx)
      :summary "Hardware WebGPU 2D/3D compute & rendering engine")
-    (egfx-browser
-     :group application :native t :open egfx-browser-open :doctor egfx-browser-doctor :deps (egfx)
-     :summary "Cross-platform native WebView browser")
     (egfx-game
-     :group game :native nil :open nil :doctor nil :deps (egfx egfx-wgpu egfx-audio)
-     :summary "L1 60 Hz 2D game engine & sprite/tilemap framework")
-    (egfx-retro
-     :group game :native t :open egfx-retro-demo :doctor egfx-retro-doctor :deps (egfx egfx-game)
-     :summary "Native libretro multi-system emulator host")
-    (egfx-doom
-     :group game :native t :open egfx-doom-play :doctor egfx-doom-doctor :deps (egfx egfx-game)
-     :summary "Native Doom engine embedded in Emacs")
-    (egfx-tyrian
-     :group game :native t :open egfx-tyrian-play :doctor egfx-tyrian-doctor :deps (egfx egfx-game)
-     :summary "Native OpenTyrian vertical shoot-'em-up embedded in Emacs")
-    (egfx-bevy
-     :group game :native t :open egfx-bevy-play :doctor nil :deps (egfx egfx-wgpu egfx-game)
-     :summary "Native Bevy 3D ECS game runtime")
-    (egfx-arcade
-     :group game :native nil :open egfx-arcade :doctor nil
-     :deps (egfx egfx-game egfx-retro egfx-doom egfx-tyrian)
-     :summary "Unified Emacs GFX game hub & boutique arcade"))
+     :group framework :native nil :open nil :doctor nil :deps (egfx egfx-wgpu egfx-audio)
+     :summary "L1 60 Hz 2D sprite/tilemap game framework"))
   "Catalog of official Emacs GFX packages managed by `egfx-install'.")
 
 (defcustom egfx-native-release-catalog
@@ -551,17 +551,29 @@ remaining packages if one fails."
 (defvar egfx-install--manifest-mtime nil
   "Modification time of the file backing `egfx-install--manifest-cache'.")
 
+(defvar egfx-install--manifest-sync-gen 0
+  "Monotonic generation counter preventing stale async manifest writes.")
+
+(defvar egfx-install--manifest-sync-in-flight nil
+  "Target key `(LOCATION . CACHE-FILE)' while an async manifest fetch runs.")
+
 (defconst egfx-install--group-labels
-  '((framework . "Framework")
-    (application . "Application")
-    (game . "Game"))
-  "Full display labels for `egfx-package-catalog' groups.")
+  '((application . "Application")
+    (engine . "Game Engine")
+    (framework . "Framework"))
+  "Full display labels for `egfx-package-catalog' groups, in display order.")
 
 (defconst egfx-install--group-short-labels
-  '((framework . "Core")
-    (application . "App")
-    (game . "Game"))
+  '((application . "App")
+    (engine . "Engine")
+    (framework . "Core"))
   "Compact display labels for narrow `*EGFX Packages*' viewports.")
+
+(defconst egfx-install--group-descriptions
+  '((application . "Standalone end-user applications")
+    (engine . "Playable native game engines & backends (also launched via egfx-arcade)")
+    (framework . "Core libraries & frameworks (installed automatically as dependencies)"))
+  "Hover tooltip descriptions for `egfx-package-catalog' groups.")
 
 (defun egfx-install--archive-location ()
   "Return normalized `package-archives' URL or directory for Emacs GFX."
@@ -616,9 +628,23 @@ remaining packages if one fails."
           (nreverse out))
       (error nil))))
 
+(defun egfx-install--apply-manifest-cache (loc cache-file parsed)
+  "Update in-memory manifest cache for LOC and CACHE-FILE with PARSED."
+  (when parsed
+    (let* ((backing (if (string-match-p "\\`https?://" loc)
+                        cache-file
+                      (expand-file-name "manifest.json" loc)))
+           (attrs (and (file-exists-p backing) (file-attributes backing))))
+      (setq egfx-install--manifest-cache parsed
+            egfx-install--manifest-source (cons loc cache-file)
+            egfx-install--manifest-mtime
+            (and attrs (file-attribute-modification-time attrs)))))
+  parsed)
+
 (defun egfx-install--sync-manifest (loc)
   "Fetch or read `manifest.json' from archive location LOC into local cache.
 Failures are ignored so `package.el' operations stay resilient offline."
+  (setq egfx-install--manifest-sync-gen (1+ egfx-install--manifest-sync-gen))
   (let* ((cache-file (egfx-install--manifest-cache-file))
          (parsed nil))
     (condition-case nil
@@ -642,7 +668,7 @@ Failures are ignored so `package.el' operations stay resilient offline."
                           (unwind-protect
                               (with-current-buffer buf
                                 (goto-char (point-min))
-                                (when (search-forward "\n\n" nil t)
+                                (when (re-search-forward "\r?\n\r?\n" nil t)
                                   (let ((coding-system-for-write 'utf-8-unix))
                                     (write-region (point) (point-max) tmp nil 'silent))
                                   (setq parsed (egfx-install--parse-manifest-file tmp))))
@@ -657,15 +683,113 @@ Failures are ignored so `package.el' operations stay resilient offline."
                 (make-directory (file-name-directory cache-file) t)
                 (copy-file src cache-file t)))))
       (error nil))
-    (when parsed
-      (let* ((backing (if (string-match-p "\\`https?://" loc)
-                          cache-file
-                        (expand-file-name "manifest.json" loc)))
-             (attrs (and (file-exists-p backing) (file-attributes backing))))
-        (setq egfx-install--manifest-cache parsed
-              egfx-install--manifest-source (cons loc cache-file)
-              egfx-install--manifest-mtime (and attrs (file-attribute-modification-time attrs)))))
-    parsed))
+    (egfx-install--apply-manifest-cache loc cache-file parsed)))
+
+(defun egfx-install--manifest-needs-sync-p ()
+  "Return non-nil when remote archive `manifest.json' cache is missing or stale.
+Detects three cases without network I/O: missing/unreadable manifest cache,
+`archives/egfx/archive-contents' newer than `manifest.json' (e.g. after plain
+`package-refresh-contents'), or any package whose available version differs
+from its cached manifest version."
+  (let ((loc (egfx-install--archive-location)))
+    (when (and (stringp loc) (string-match-p "\\`https?://" loc))
+      (let* ((cache-file (egfx-install--manifest-cache-file))
+             (ac-file (expand-file-name "archives/egfx/archive-contents" package-user-dir))
+             (cache-attrs (and (file-exists-p cache-file) (file-attributes cache-file)))
+             (ac-attrs (and (file-exists-p ac-file) (file-attributes ac-file))))
+        (or (null cache-attrs)
+            (progn
+              ;; Prime in-memory cache from disk if needed.
+              (egfx-install--manifest-package (caar egfx-package-catalog))
+              (null egfx-install--manifest-cache))
+            (and ac-attrs
+                 (time-less-p (file-attribute-modification-time cache-attrs)
+                              (file-attribute-modification-time ac-attrs)))
+            (cl-some
+             (lambda (entry)
+               (let* ((sym (car entry))
+                      (avail-ver (egfx-install--version-string
+                                  (egfx-install--archive-desc sym)))
+                      (rec (egfx-install--manifest-package sym)))
+                 (and avail-ver
+                      (or (null rec)
+                          (not (equal (plist-get rec :version) avail-ver))
+                          (null (plist-get rec :updated))))))
+             egfx-package-catalog))))))
+
+(defun egfx-install--sync-manifest-async (loc &optional callback)
+  "Asynchronously fetch `manifest.json' from LOC into local cache.
+Calls CALLBACK with the parsed manifest alist on success (or nil on failure).
+Returns non-nil when a fetch was started or completed synchronously."
+  (if (not (and (stringp loc) (string-match-p "\\`https?://" loc)))
+      (let ((parsed (egfx-install--sync-manifest loc)))
+        (when (functionp callback)
+          (funcall callback parsed))
+        t)
+    (let* ((cache-file (egfx-install--manifest-cache-file))
+           (key (cons loc cache-file)))
+      (unless (equal egfx-install--manifest-sync-in-flight key)
+        (setq egfx-install--manifest-sync-gen (1+ egfx-install--manifest-sync-gen)
+              egfx-install--manifest-sync-in-flight key)
+        (let* ((gen egfx-install--manifest-sync-gen)
+               (url (concat (string-remove-suffix "/" loc) "/manifest.json"))
+               (tmp (format "%s.async-%d.part" cache-file gen))
+               (curl (executable-find "curl"))
+               (finish
+                (lambda (ok)
+                  (when (equal egfx-install--manifest-sync-in-flight key)
+                    (setq egfx-install--manifest-sync-in-flight nil))
+                  (let ((parsed nil))
+                    (unwind-protect
+                        (when (and ok
+                                   (= gen egfx-install--manifest-sync-gen)
+                                   (file-readable-p tmp))
+                          (setq parsed (egfx-install--parse-manifest-file tmp))
+                          (when parsed
+                            (make-directory (file-name-directory cache-file) t)
+                            (rename-file tmp cache-file t)
+                            (egfx-install--apply-manifest-cache loc cache-file parsed)))
+                      (when (file-exists-p tmp)
+                        (ignore-errors (delete-file tmp))))
+                    (when (functionp callback)
+                      (funcall callback parsed))))))
+          (condition-case nil
+              (progn
+                (make-directory (file-name-directory cache-file) t)
+                (when (file-exists-p tmp) (delete-file tmp))
+                (if curl
+                    (make-process
+                     :name "egfx-manifest-sync"
+                     :buffer nil
+                     :command (list curl "-fsSL" "--connect-timeout" "8"
+                                    "--max-time" "15" "-o" tmp url)
+                     :noquery t
+                     :connection-type 'pipe
+                     :sentinel
+                     (lambda (proc _event)
+                       (when (memq (process-status proc) '(exit signal))
+                         (funcall finish (and (eq (process-status proc) 'exit)
+                                              (= (process-exit-status proc) 0))))))
+                  (url-retrieve
+                   url
+                   (lambda (status)
+                     (let ((buf (current-buffer))
+                           (ok nil))
+                       (unwind-protect
+                           (unless (plist-get status :error)
+                             (goto-char (point-min))
+                             (when (re-search-forward "\r?\n\r?\n" nil t)
+                               (let ((coding-system-for-write 'utf-8-unix))
+                                 (write-region (point) (point-max) tmp nil 'silent))
+                               (setq ok t)))
+                         (when (buffer-live-p buf)
+                           (kill-buffer buf)))
+                       (funcall finish ok)))
+                   nil t t))
+                t)
+            (error
+             (funcall finish nil)
+             nil)))))))
 
 (defun egfx-install--manifest-package (sym)
   "Return cached archive manifest metadata plist for SYM without network access."
@@ -743,8 +867,9 @@ When WITH-TIME is non-nil, formats as `YYYY-MM-DD HH:MM'; else `YYYY-MM-DD'."
                              egfx-package-catalog ", ")))
     sym))
 
-(defun egfx-install--dep-closure (package)
-  "Return ordered dependency closure of PACKAGE (dependencies before target)."
+(defun egfx-install--dep-order (packages)
+  "Return PACKAGES and their catalog dependencies in topological order.
+Dependencies always appear before packages that depend on them."
   (let ((seen nil)
         (out nil))
     (cl-labels ((visit (sym)
@@ -755,8 +880,14 @@ When WITH-TIME is non-nil, formats as `YYYY-MM-DD HH:MM'; else `YYYY-MM-DD'."
                         (when (assq d egfx-package-catalog)
                           (visit d))))
                     (push sym out))))
-      (visit package))
+      (dolist (p packages)
+        (when (assq p egfx-package-catalog)
+          (visit p))))
     (nreverse out)))
+
+(defun egfx-install--dep-closure (package)
+  "Return ordered dependency closure of PACKAGE (dependencies before target)."
+  (egfx-install--dep-order (list package)))
 
 (defun egfx-install--sync-native-for (packages &optional force only-needed)
   "Install prebuilt native modules for PACKAGES and their `egfx' dependencies.
@@ -886,7 +1017,7 @@ SHA-256 already matches the manifest.  Returns `(INSTALLED . FAILED)'."
         choices)
     (unless items
       (user-error "No installed Emacs GFX packages found"))
-    (dolist (group '(framework application game))
+    (dolist (group (mapcar #'car egfx-install--group-labels))
       (dolist (entry (cl-remove-if-not
                       (lambda (e) (eq (plist-get (cdr e) :group) group))
                       items))
@@ -1127,7 +1258,8 @@ directories, and refreshes prebuilt native modules when
                          (egfx-install--dep-closure sym)))
                     (cl-remove-if-not
                      #'egfx-install--target-installed-p
-                     (mapcar #'car egfx-package-catalog)))))
+                     (egfx-install--dep-order
+                      (mapcar #'car egfx-package-catalog))))))
     (unless targets
       (user-error "No Emacs GFX packages are installed via package.el"))
     (egfx-install--refresh-archive)
@@ -1525,9 +1657,14 @@ When NO-CONFIRM is non-nil, skips interactive confirmation."
 (defun egfx-install--manage-group-cell (status layout)
   "Return the group cell for STATUS under LAYOUT."
   (let* ((mode (plist-get layout :mode))
+         (group (plist-get status :group))
          (text (egfx-install--manage-group-text status mode))
-         (full (egfx-install--manage-group-text status 'wide)))
-    (egfx-install--manage-with-tooltip text (format "Group: %s" full))))
+         (full (egfx-install--manage-group-text status 'wide))
+         (desc (cdr (assq group egfx-install--group-descriptions)))
+         (tip (if desc
+                  (format "Group: %s — %s" full desc)
+                (format "Group: %s" full))))
+    (egfx-install--manage-with-tooltip text tip)))
 
 (defun egfx-install--manage-version-cell (version &optional update tooltip)
   "Return a version cell for VERSION with UPDATE highlight and TOOLTIP."
@@ -1874,6 +2011,22 @@ Keys: `i' install, `n' native module (`C-u' force), `u' update, `U' update all,
   (hl-line-mode 1)
   (tabulated-list-init-header))
 
+(defun egfx-install--manage-maybe-sync-manifest (buf)
+  "Asynchronously populate `manifest.json' for `*EGFX Packages*' BUF if stale.
+Never blocks UI open; silently repaints BUF in place preserving point once
+metadata arrives."
+  (when (egfx-install--manifest-needs-sync-p)
+    (egfx-install--sync-manifest-async
+     (egfx-install--archive-location)
+     (lambda (parsed)
+       (when (and parsed (buffer-live-p buf))
+         (with-current-buffer buf
+           (when (derived-mode-p 'egfx-install--manage-mode)
+             (egfx-install--manage-invalidate)
+             (egfx-install--manage-apply-layout)
+             (tabulated-list-print t)
+             (force-mode-line-update))))))))
+
 (defun egfx-install-manage ()
   "Open the full-frame `*EGFX Packages*' management panel.
 Matches `etaf-install-manage': takes the current frame with responsive
@@ -1892,6 +2045,8 @@ keybinding hints (`i' install, `n' native, `u' update, `U' update all,
       (tabulated-list-print t)
       (unless (tabulated-list-get-id)
         (goto-char (point-min))))
+    (unless noninteractive
+      (egfx-install--manage-maybe-sync-manifest buf))
     (egfx-install--manage-echo)
     buf))
 

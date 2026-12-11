@@ -1122,5 +1122,180 @@
       (setq subsurf t)
       (should (egfx-available-p 'native-gpu)))))
 
+(ert-deftest egfx-test-manage-async-manifest-sync ()
+  ;; `*EGFX Packages*' must detect missing/stale `manifest.json' without
+  ;; blocking open, fetch asynchronously over HTTP, repaint in place while
+  ;; preserving cursor position, deduplicate concurrent requests, and reject
+  ;; stale async completions after a newer sync refresh.
+  (let* ((tmp (make-temp-file "egfx-async-manifest-" t))
+         (elpa-dir (expand-file-name "elpa" tmp))
+         (archives-dir (expand-file-name "archives/egfx" elpa-dir))
+         (ac-file (expand-file-name "archive-contents" archives-dir))
+         (cache-file (expand-file-name "manifest.json" archives-dir))
+         (payload (json-encode
+                   '((schema . 1)
+                     (packages . [((name . "egfx")
+                                   (version . "0.1.7")
+                                   (updated . "2026-12-10T09:30:00Z")
+                                   (commit . "aaaa111122223333"))
+                                  ((name . "egfx-browser")
+                                   (version . "0.6.8")
+                                   (updated . "2026-12-11T07:15:00Z")
+                                   (commit . "2fb26a3fd6859999"))]))))
+         (req-count 0)
+         (srv nil)
+         (mbuf nil))
+    (unwind-protect
+        (progn
+          (make-directory archives-dir t)
+          ;; Seed only `archive-contents' (exact state after plain `package-refresh-contents')
+          (with-temp-file ac-file
+            (insert "(1\n"
+                    " (egfx . [(0 1 7) ((emacs (29 1))) \"Stub egfx\" single nil])\n"
+                    " (egfx-browser . [(0 6 8) ((emacs (29 1)) (egfx (0 1 7))) \"Stub browser\" single nil])\n"
+                    ")\n"))
+          (setq srv
+                (make-network-process
+                 :name "egfx-test-manifest-http"
+                 :server t
+                 :host 'local
+                 :service 0
+                 :noquery t
+                 :coding 'binary
+                 :filter
+                 (lambda (proc chunk)
+                   (let ((acc (concat (or (process-get proc :req) "") chunk)))
+                     (process-put proc :req acc)
+                     (when (string-match-p "\r\n\r\n" acc)
+                       (setq req-count (1+ req-count))
+                       (let* ((body (encode-coding-string payload 'utf-8-unix))
+                              (resp (format
+                                     (concat "HTTP/1.1 200 OK\r\n"
+                                             "Content-Type: application/json\r\n"
+                                             "Content-Length: %d\r\n"
+                                             "Connection: close\r\n\r\n%s")
+                                     (string-bytes body) body)))
+                         (process-send-string proc resp)
+                         (delete-process proc)))))))
+          (let* ((port (process-contact srv :service))
+                 (url (format "http://127.0.0.1:%d/" port))
+                 (package-user-dir elpa-dir)
+                 (package-archives nil)
+                 (package-alist nil)
+                 (package-archive-contents nil)
+                 (package-selected-packages nil)
+                 (package-check-signature nil)
+                 (package--initialized nil)
+                 (egfx-install-archive-url url)
+                 (egfx-install--manifest-cache nil)
+                 (egfx-install--manifest-source nil)
+                 (egfx-install--manifest-mtime nil)
+                 (egfx-install--manifest-sync-in-flight nil)
+                 (egfx-install--manifest-sync-gen 0))
+            ;; 1. Missing `manifest.json' triggers needs-sync and initially shows `—'
+            (setq mbuf (egfx-install-manage))
+            (should (egfx-install--manifest-needs-sync-p))
+            (with-current-buffer mbuf
+              (should-not (string-match-p "2026-12-11" (buffer-string)))
+              ;; Move point onto `egfx-browser' row before async refresh arrives
+              (goto-char (point-min))
+              (while (and (not (eobp)) (not (eq (tabulated-list-get-id) 'egfx-browser)))
+                (forward-line 1))
+              (should (eq (tabulated-list-get-id) 'egfx-browser)))
+
+            ;; 2. Async sync populates cache and repaints `*EGFX Packages*' preserving point
+            (should (egfx-install--manage-maybe-sync-manifest mbuf))
+            ;; Second immediate call while in-flight is deduplicated
+            (should-not (egfx-install--sync-manifest-async url))
+            (let ((deadline (+ (float-time) 5.0)))
+              (while (and egfx-install--manifest-sync-in-flight
+                          (< (float-time) deadline))
+                (accept-process-output nil 0.05)))
+            (should-not egfx-install--manifest-sync-in-flight)
+            (should (= req-count 1))
+            (should (file-exists-p cache-file))
+            (with-current-buffer mbuf
+              (should (eq (tabulated-list-get-id) 'egfx-browser))
+              (should (string-match-p "2026-12-11 [0-9][0-9]:[0-9][0-9]" (buffer-string))))
+
+            ;; 3. Fresh matching cache no longer needs sync
+            (should-not (egfx-install--manifest-needs-sync-p))
+
+            ;; 4. Newer `archive-contents' marks manifest stale
+            (let ((future (time-add (current-time) 120)))
+              (set-file-times ac-file future))
+            (should (egfx-install--manifest-needs-sync-p))
+
+            ;; 5. Version mismatch marks manifest stale even when manifest mtime is newer
+            (let ((newer (time-add (current-time) 240)))
+              (set-file-times cache-file newer))
+            (should-not (egfx-install--manifest-needs-sync-p))
+            (with-temp-file cache-file
+              (insert (json-encode
+                       '((schema . 1)
+                         (packages . [((name . "egfx")
+                                       (version . "0.1.7")
+                                       (updated . "2026-12-10T09:30:00Z"))
+                                      ((name . "egfx-browser")
+                                       (version . "0.6.7")
+                                       (updated . "2026-12-09T01:00:00Z"))])))))
+            (set-file-times cache-file (time-add (current-time) 300))
+            (should (egfx-install--manifest-needs-sync-p))
+
+            ;; 6. Stale generation guard: newer sync gen prevents older async overwrite
+            (let ((cb-val :unset))
+              (should (egfx-install--sync-manifest-async
+                       url (lambda (val) (setq cb-val val))))
+              (setq egfx-install--manifest-sync-gen
+                    (1+ egfx-install--manifest-sync-gen))
+              (let ((deadline (+ (float-time) 5.0)))
+                (while (and (eq cb-val :unset) (< (float-time) deadline))
+                  (accept-process-output nil 0.05)))
+              (should (null cb-val))
+              (should (equal (plist-get (egfx-install--manifest-package 'egfx-browser)
+                                        :version)
+                             "0.6.7")))))
+      (when (and srv (process-live-p srv))
+        (ignore-errors (delete-process srv)))
+      (when (buffer-live-p mbuf)
+        (kill-buffer mbuf))
+      (ignore-errors (delete-directory tmp t)))))
+
+(ert-deftest egfx-test-catalog-groups-and-topological-dep-order ()
+  ;; Catalog displays top-level Applications first, Game Engines second, and
+  ;; Frameworks last, while `egfx-install--dep-order' still upgrades
+  ;; dependencies strictly before dependents.
+  (let ((groups (mapcar (lambda (e) (cons (car e) (plist-get (cdr e) :group)))
+                        egfx-package-catalog)))
+    (should (eq (cdr (assq 'egfx-browser groups)) 'application))
+    (should (eq (cdr (assq 'egfx-arcade groups)) 'application))
+    (should (eq (cdr (assq 'egfx-retro groups)) 'engine))
+    (should (eq (cdr (assq 'egfx-doom groups)) 'engine))
+    (should (eq (cdr (assq 'egfx-tyrian groups)) 'engine))
+    (should (eq (cdr (assq 'egfx-bevy groups)) 'engine))
+    (should (eq (cdr (assq 'egfx-game groups)) 'framework))
+    (should (eq (cdr (assq 'egfx groups)) 'framework))
+    ;; User-entry-first ordering puts Applications before Engines and Frameworks
+    (should (equal (mapcar #'car (cl-subseq egfx-package-catalog 0 2))
+                   '(egfx-browser egfx-arcade))))
+  ;; Interactive completion choices include every catalog target in group order
+  (let ((choices (egfx-install--target-choices)))
+    (should (= (length choices) (length egfx-package-catalog)))
+    (should (eq (cdr (car choices)) 'egfx-browser))
+    (should (string-match-p "(Application)\\'" (car (car choices))))
+    (should (cl-some (lambda (c) (string-match-p "(Game Engine)\\'" (car c))) choices))
+    (should (cl-some (lambda (c) (string-match-p "(Framework)\\'" (car c))) choices)))
+  ;; Topological dependency order always places every dependency before its consumer
+  (let ((ordered (egfx-install--dep-order (mapcar #'car egfx-package-catalog))))
+    (should (= (length ordered) (length egfx-package-catalog)))
+    (dolist (entry egfx-package-catalog)
+      (let* ((pkg (car entry))
+             (pkg-pos (cl-position pkg ordered)))
+        (should pkg-pos)
+        (dolist (dep (plist-get (cdr entry) :deps))
+          (let ((dep-pos (cl-position dep ordered)))
+            (should dep-pos)
+            (should (< dep-pos pkg-pos))))))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

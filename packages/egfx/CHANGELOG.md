@@ -4,6 +4,18 @@ All notable changes to `egfx` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-11
+
+### Changed
+
+- Reorganized `*EGFX Packages*` (`egfx-install-manage`) groups into `Application` (`egfx-browser`, `egfx-arcade`), `Game Engine` (`egfx-retro`, `egfx-doom`, `egfx-tyrian`, `egfx-bevy`), and `Framework` (`egfx`, `egfx-audio`, `egfx-wgpu`, `egfx-game`), with top-level applications displayed first, hover group descriptions, and topological dependency ordering preserved for `egfx-install-update`.
+
+### Fixed
+
+- Automatically synchronize archive `manifest.json` asynchronously when opening `*EGFX Packages*` if missing or stale, populating the `Updated` column in place without blocking panel open or requiring manual `g` refresh.
+
+## [0.1.7] - 2026-12-10
+
 ### Added
 
 - Standalone zero-ETAF-dependency `egfx` package targeting GNU Emacs 29.1+.
