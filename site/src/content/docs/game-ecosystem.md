@@ -69,7 +69,7 @@ M-x egfx-arcade
 | **L2 `egfx-tyrian` (1)** | *OpenTyrian* |
 | **L2 `egfx-bevy` (1)** | *Prism Orbit 3D* |
 | **L2 `egfx-retro` (9)** | *Celeste Classic*, *Apotris*, *Cave Story*, *LibreQuake*, *Celeste Classic 2*, *Beneath a Steel Sky*, *Tobu Tobu Girl Deluxe*, *uCity*, *Mr. Boom* |
-| **L3 WebGL2 / HTML5 (11)** | *Slow Roads*, *Townscaper*, *PolyTrack*, *Sandspiel* (offline), *Spelunky Classic HD* (offline), *shapez*, *TETR.IO*, *Lichess*, *A Dark Room* (offline), *HexGL* (offline), *2048* (offline) |
+| **L3 WebGL2 / HTML5 (11)** | *Slow Roads*, *Townscaper* (web demo), *PolyTrack*, *Sandspiel* (offline), *Spelunky Classic HD* (offline), *shapez* (web demo), *TETR.IO*, *Lichess*, *A Dark Room* (offline), *HexGL* (offline), *2048* (offline) |
 
 - **Unified Bilingual GPU Top Bar & Inspector Dock**: A single 62 px GPU navigation bar provides the `EGFX ARCADE` brand mark, segmented category filters (`All` / `Local` / `Web` / `Fav` or `全部` / `本地` / `网页` / `收藏`) with live counts, an interactive search box with clear button (`/`), and quick `Keys` / `Hide` actions. Switch languages anytime via `egfx-game-language` (`'auto`, `'en`, `'zh-cn`).
 - **Real Playtime Tracking**: Active pause-excluded playtime flushes automatically via `egfx-game-playtime-hook` and persists as `:seconds` alongside favorites and play counts in `~/.emacs.d/egfx-arcade/library.json`.

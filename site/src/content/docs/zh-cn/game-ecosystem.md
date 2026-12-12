@@ -69,7 +69,7 @@ M-x egfx-arcade
 | **L2 `egfx-tyrian`（1 款）** | *OpenTyrian* |
 | **L2 `egfx-bevy`（1 款）** | *Prism Orbit 3D* |
 | **L2 `egfx-retro`（9 款）** | *Celeste Classic*、*Apotris*、*Cave Story*、*LibreQuake*、*Celeste Classic 2*、*Beneath a Steel Sky*、*Tobu Tobu Girl Deluxe*、*uCity*、*Mr. Boom* |
-| **L3 WebGL2 / HTML5（11 款）** | *Slow Roads*、*Townscaper*、*PolyTrack*、*Sandspiel*（离线）、*Spelunky Classic HD*（离线）、*shapez*、*TETR.IO*、*Lichess*、*A Dark Room*（离线）、*HexGL*（离线）、*2048*（离线） |
+| **L3 WebGL2 / HTML5（11 款）** | *Slow Roads*、*Townscaper*（官方网页试玩）、*PolyTrack*、*Sandspiel*（离线）、*Spelunky Classic HD*（离线）、*shapez*（官方网页试玩）、*TETR.IO*、*Lichess*、*A Dark Room*（离线）、*HexGL*（离线）、*2048*（离线） |
 
 - **一体式双语 GPU 顶栏与底部详情栏**：顶部 62 px GPU 导航栏集成 `EGFX ARCADE` 标识、带实时计数的分段筛选（`全部` / `本地` / `网页` / `收藏` 或 `All` / `Local` / `Web` / `Fav`）、带清除按钮的搜索框（`/`）与 `按键` / `隐藏` 快捷操作；设置 `egfx-game-language`（`'auto` / `'en` / `'zh-cn`）统一切换双语文案。
 - **真实游玩时长统计**：游戏关闭或刷新时经 `egfx-game-playtime-hook` 自动结算扣减暂停时间后的游玩秒数，以 `:seconds` 持久化到 `~/.emacs.d/egfx-arcade/library.json`。

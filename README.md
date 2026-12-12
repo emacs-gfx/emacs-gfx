@@ -69,6 +69,7 @@ Development, issues, and pull requests happen in this monorepo (`emacs-gfx/emacs
 | Package | Path | Projected Repo | Description |
 | --- | --- | --- | --- |
 | **`egfx`** | [`packages/egfx`](packages/egfx) | [emacs-gfx/egfx](https://github.com/emacs-gfx/egfx) | Pure-Elisp 60 FPS GPU canvas, retained SDF scene protocol, floating child-frame occlusion hole-punching, geometry sync coalescing (`egfx-with-sync-inhibited`), relative Pointer Lock, native Gamepad, `< 1 ms` pipe events, canonical USB HID keymap (`egfx-hid-code`), unified native loader (`egfx-load-native-module`), 1-click multi-mirror prebuilt installer (`egfx-install-all-native`), and single-header versioned C Provider ABI v3 (`egfx_abi.h`) |
+| **`egaf`** | [`packages/egaf`](packages/egaf) | Monorepo & egfx Archive | **Emacs Graphical Application Framework**: five-layer declarative GPU GUI framework over `egfx` with fine-grained reactive signals/stores, non-blocking `egaf-process-run`, ECSS selector cascade, OKLCH host-face theme fusion, 2D Flex/Track-Grid/Virtual-Scroll layout, in-canvas `egaf-editable`, zero-style headless primitives, and responsive desktop widget kit (`egaf-toolbar`, `egaf-data-table`, `egaf-chart`, `M-x egaf-gallery`) |
 | **`egfx-audio`** | [`packages/egfx-audio`](packages/egfx-audio) | [emacs-gfx/egfx-audio](https://github.com/emacs-gfx/egfx-audio) | Zero-dependency OS-native streaming PCM sink and 32-voice stereo BGM/SFX mixer supporting WAV, OGG/Vorbis (`egfx-audio-load-ogg` / `egfx-audio-load-file`), procedural synthesis, and global mute hook (`egfx-audio-mute-hook`) |
 | **`egfx-wgpu`** | [`packages/egfx-wgpu`](packages/egfx-wgpu) | [emacs-gfx/egfx-wgpu](https://github.com/emacs-gfx/egfx-wgpu) | Zero-copy Rust `wgpu` direct-GPU provider with live WGSL hot-reload, PNG textures, 16K instanced 2D sprite batching, 3D depth meshes, and CRT/Bloom/Vignette post-processing |
 
@@ -77,6 +78,7 @@ Development, issues, and pull requests happen in this monorepo (`emacs-gfx/emacs
 | Package | Path | Projected Repo | Description |
 | --- | --- | --- | --- |
 | **`egfx-browser`** | [`apps/egfx-browser`](apps/egfx-browser) | [emacs-gfx/egfx-browser](https://github.com/emacs-gfx/egfx-browser) | Cross-platform native OS WebView browser mounted inside Emacs windows with Safari-style single-row compact tabs by default (`'compact`, plus `'sidebar`, `'popover`, `'none`), neutral default web fonts (`nil`; opt-in custom Latin/CJK typography), Link Hints, Edit with Emacs, Reader mode, SQLite history, adblock, and multi-profile isolation |
+| **`egaf-monitor`** | [`apps/egaf-monitor`](apps/egaf-monitor) | Monorepo & egfx Archive | Adaptive desktop Activity Monitor (`M-x egaf-monitor`) and docked sidebar (`M-x egaf-monitor-sidebar`) for OS processes, memory, disk volumes, network throughput, and Emacs internals, built declaratively on `egaf` in ~587 SLOC of UI code |
 
 ### Game Ecosystem (`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games))
 
@@ -143,6 +145,7 @@ make check
 
 - **Online Manual & Showcase**: [https://emacs-gfx.github.io](https://emacs-gfx.github.io) (English & 简体中文)
 - **egfx Package Archive**: [https://emacs-gfx.github.io/packages/](https://emacs-gfx.github.io/packages/)
+- **EGAF GUI Application Guide**: [Building GUI Applications with EGAF](docs/building-egaf-apps.md) · [`packages/egaf`](packages/egaf) · [`apps/egaf-monitor`](apps/egaf-monitor)
 - **Game Ecosystem Guide**: [Game Ecosystem & EGFX ARCADE](https://emacs-gfx.github.io/game-ecosystem/) · [Building Games with `egfx-game`](https://emacs-gfx.github.io/egfx-game/) · [Adding Games to EGFX ARCADE](docs/adding-games.md)
 - **Native Provider Guide (C / Rust)**: [Native Providers](https://emacs-gfx.github.io/native-providers/)
 - **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for monorepo layout, checks (`make check`, `make archive`, `make site-build`), and commit conventions.

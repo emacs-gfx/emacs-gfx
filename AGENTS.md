@@ -1,37 +1,33 @@
 # Emacs GFX Workspace Instructions
 
-Colocated Git + `jj` monorepo for the `emacs-gfx` ecosystem (`packages/`, `apps/`, `games/`, registered in `workspace.json`). All packages target GNU Emacs 29.1+ with zero external UI framework dependencies.
+Colocated Git + `jj` monorepo for `emacs-gfx` (`packages/`, `apps/`, `games/`, registered in `workspace.json`), targeting GNU Emacs 29.1+ with zero external UI dependencies.
 
-## Workflow & Commands
+## Workflow & On-Demand Guides
 
-- **Native builds**: `make native` (or `make -C packages/egfx native-build` and `make -C apps/egfx-browser native`).
-- **Validation**: `make check` (zero-warning byte-compilation, ERT acceptance tests, and public API Commentary checks).
-- **Public API boundary**: consumers and tests require only root `<pkg>.el` public APIs, never internal `lisp/` libraries or private `--` helpers.
-- **Native ABI isolation**: native providers compile strictly against `packages/egfx/native/include/egfx_abi.h` and `<emacs-module.h>` with zero cross-library linking against `egfx-core`.
-- **GUI verification**: run under the user's real Emacs configuration (`pi-skill eac` / `pi-skill eac instance open`); reserve `-Q --batch` strictly for compilation and headless ERT tests.
-- **On-demand `egfx-browser` notes**: read `apps/egfx-browser/docs/architecture.md` and `apps/egfx-browser/docs/pitfalls.md` before modifying `apps/egfx-browser/native/`, Dark Reader, Reader Mode, Document PiP, or header-line chrome.
+- **Builds & gates**: `make native` (dynamic modules), `PATH=/opt/homebrew/bin:$PATH make check` (zero-warning byte-compile, ERT suites, `scripts/check-api.el` public Commentary check), `make autoloads` (`~/.cache/emacs-gfx/dev-autoloads.el`), `make archive`.
+- **Public API & ABI isolation**: consumers and tests `require` only root `<pkg>.el` (never `lisp/*` or private `--` symbols); C/Rust providers compile strictly against `packages/egfx/native/include/egfx_abi.h` and `<emacs-module.h>` with zero linking against `egfx-core`.
+- **GUI verification**: always use the user's real Emacs configuration (`pi-skill eac` / `pi-skill eac instance open`, closing temp instances on exit); reserve `-Q --batch` strictly for compilation, ERT, and clean-room `make archive`.
+- **On-demand manuals**:
+  - EGAF GUI apps (`packages/egaf`, `apps/egaf-*`): read `docs/building-egaf-apps.md` first (scaffold via `M-x egaf-new-app` / `(egaf-new-app "<slug>")`; canonical app: `apps/egaf-monitor/`).
+  - Games (`games/*`): read `docs/adding-games.md`.
+  - Native browser (`apps/egfx-browser/`): read `apps/egfx-browser/docs/architecture.md` and `apps/egfx-browser/docs/pitfalls.md`.
 
-## Core Native Provider & Package Contracts
+## EGAF GUI Framework & Application Contracts
 
-Trigger: when implementing or debugging C/Rust native providers, games, or package-manager/ERT harnesses in `~/src/emacs-gfx`.
+- **Layering & pure host theme**: keep `egaf-runtime.el` skin-agnostic (`egaf-overlay-set`/`-clear` slots); put styled widgets/overlays in `egaf-widgets.el` on public Core APIs; split apps into `<app>.el` (`egaf-defapp`), `lisp/<app>-probe.el` (`egaf-process-run`), and pure `lisp/<app>-ui.el`. Default to `'emacs` (`egaf-default-palette` / `<app>-default-theme` = `'emacs`, `egfx-canvas` `:background nil`) and style bars/tracks/CTAs with OKLCH tokens (`:surface-chrome`, `:track`, `:accent`, `:cta-bg`), never hardcoded hexes.
+- **Reactivity, async & Text-UI keys**: resolve `:bind` at render time before closures; isolate hover/scrub state in `egaf-defcomponent` (`egaf-use-signal`); no sync `call-process` in `:render`/`:poll`; never hijack native Emacs keys (`<left>/<right>/<up>/<down>`, `C-b/f/p/n/a/e`, `C-v/M-v`, `C-l`, `q`) in `:shortcuts` (use `:on-escape` so `q` dismisses overlays then `quit-window`).
+- **Responsive layout**: adapt across `~500px`, `~860px`, `1050px+` (`egaf-toolbar` `:breakpoint`, `egaf-data-table` `:hide-below` + `(:minmax 120.0 (:fr 1))`, adaptive `egaf-split-pane`/docks, `:flex-shrink 0.0`); preserve `egfx-anchor`'s `1px` `vertical-border` + `5px` `:right-hit-inset` resize zone.
+- **Verification & hot-reload**: ERT tests dispatch real pointer events on `:bind` controls and test `500px` resize (never fake clicks via `egaf-set`); verify 3-width screenshots in `pi-skill eac instance open`; `(egaf-unmount old-app)` before reloading `.elc` in a live Emacs.
 
-- **Pointer/focus**: `egfx-canvas` defaults pointer routing to `pass-through` when no mouse callback is supplied, preventing click-to-focus and `:key-mode 'raw` delivery; always pass at least one pointer callback (e.g., `:on-click #'ignore`) alongside `:key-mode 'raw`.
-- **Threading boundaries**: `create`, `resize`, `render`, `grab_rgba`, and `destroy` run on the GPU presentation thread; `call` runs on the Emacs main thread (use `host->run_on_gpu` for GPU mutations, never block); `on_input` runs on the OS window thread (atomic/lock-free queues only); `destroy` must join worker threads before freeing state.
-- **Lock discipline**: never hold a per-surface mutex while calling `host->request_redraw` or `host->emit_event`; on macOS, `egfx_macos_present_visible` can synchronously re-enter `vtable->render` on the same thread and deadlock. Run heavy work (e.g., WGSL compilation) outside the mutex.
-- **Rendering paths**: (a) pixel-upload fast path (`host->upload_pixels`, `render` returns `false`, zero GPU code); (b) direct-GPU swapchain (`host->get_raw_handle`, `render` returns `true` + `needs_redraw` + `grab_rgba`); (c) native OS subview container (`render = NULL`, `:backend 'native-container`).
-- **Keyboard & bare `ESC`**: L0 normalizes `ev->code` to USB HID Usage IDs across OSes; bare `ESC` returns OS focus to Emacs, so pause or open a `transient` menu rather than trapping `ESC`.
-- **Audio & third-party libs**: never vendor multi-megabyte single-header C libraries (`jj` rejects files > 1 MiB); reuse `packages/egfx-audio` (`egfx_audio.h` / `egfx_audio.c` + `egfx-audio-mute-hook`).
-- **Subpackage `.gitignore`**: anchor nested build directories with `**/` (e.g., `**/native/target/`, `**/native/build/`), not bare `native/target/`.
-- **Cross-platform builds**: Linux GTK3 window discovery (`lx_score_gtk_win`) must heavily penalize transient `GtkDialog` and non-`EmacsFixed` toplevels; Linux C11 modules using `clock_gettime` need `_POSIX_C_SOURCE 200809L` before `<emacs-module.h>` + `-lrt`; Windows COM modules using `IID_IUnknown` link `-luuid`; Windows MinGW Rust staticlibs build with `--target x86_64-pc-windows-gnu`.
-- **60 Hz game loops & child-frame focus**: never allocate per-frame sprite cons lists or float vectors inside 60 Hz Elisp loops (reuse one pre-allocated float buffer with `sprite-count` and prefer `Mailbox`/`Immediate` swapchain presentation); `egfx-grab-focus` must ignore `no-accept-focus` child-frames and retry once after ~30 ms on macOS modal close; use `indent-rigidly` rather than `internal-border-width` on bordered child-frames.
-- **Package manager & Windows batch ERT**: clear `(setq package-alist nil)` before `(package-load-all-descriptors)` after `package-delete`, and prune superseded `<pkg>/lisp` dirs from `load-path` in `egfx-install-update`; declare internal panel major modes with `:interactive nil` and anonymous keymap lambdas so `scripts/check-api.el` stays clean; bind `native-comp-enable-subr-trampolines nil` alongside `native-comp-jit-compilation nil` in `scripts/run-acceptance.py` for Windows Emacs 30.1.
+## Native Provider, Game & Package Contracts
 
-## Prebuilt Native Releases, Site & Projections
+- **Pointer, focus & `ESC`**: `egfx-canvas` defaults to `pass-through` without mouse callbacks — always pass `:on-click #'ignore` with `:key-mode 'raw`; L0 normalizes `ev->code` to USB HID Usage IDs (`egfx-hid-code`); bare `ESC` returns focus to Emacs (pause or open `transient`, never trap `ESC`).
+- **Threading & locks**: `create`/`resize`/`render`/`grab_rgba`/`destroy` run on the GPU thread; `call` runs on the Emacs main thread (`host->run_on_gpu`, never block); `on_input` runs on the OS window thread (lock-free); `destroy` must join workers first; never hold a surface mutex across `host->request_redraw` or `host->emit_event` (macOS re-enters `render`).
+- **Rendering & audio**: choose (a) `host->upload_pixels` (`render` returns `false`), (b) `host->get_raw_handle` swapchain (`render` returns `true` + `needs_redraw` + `grab_rgba`), or (c) `:backend 'native-container` (`render = NULL`); reuse `packages/egfx-audio` (`egfx_audio.h` + `egfx-audio-mute-hook`) and never vendor files > 1 MiB.
+- **Cross-platform & 60 Hz**: anchor `.gitignore` build dirs with `**/`; Linux GTK3 `lx_score_gtk_win` penalizes `GtkDialog`/non-`EmacsFixed`, C11 `clock_gettime` sets `_POSIX_C_SOURCE 200809L` + `-lrt`; Windows links `-luuid` and builds Rust with `--target x86_64-pc-windows-gnu`; reuse pre-allocated sprite buffers at 60 Hz; `egfx-grab-focus` skips `no-accept-focus` child-frames and retries after ~30 ms; use `indent-rigidly` on bordered child-frames.
+- **Package manager & batch ERT**: reset `(setq package-alist nil)` before `(package-load-all-descriptors)` after `package-delete` and prune old `<pkg>/lisp` from `load-path`; mark internal modes `:interactive nil`; bind `native-comp-enable-subr-trampolines nil` in `scripts/run-acceptance.py`.
 
-Trigger: when maintaining `.github/workflows/native-modules.yml`, `*/native/manifest.json`, `site/`, `design/`, or `workspace.json`.
+## Releases, Site & Projections
 
-- **Native release workflow**: keep `*/native/manifest.json` excluded in `.github/workflows/native-modules.yml` triggers; keep `-Wl,--no-insert-timestamp` in Windows `PORTABLE_LDFLAGS` (`mk/native-common.mk` and standalone Makefiles) for deterministic PE hashes; after CI runs, sync via `python3 scripts/native-release.py sync-releases --write-packages` and verify 0 drift with `--check`.
-- **Legacy `etaf.top` boundary**: never overwrite or delete immutable `https://etaf.top/native/egfx/3` binaries (still used by `etaf-mono`); `emacs-gfx` distributes exclusively via GitHub Releases (`emacs-gfx/*/releases/download/native-v*`).
-- **GitHub projections (5 repos)**: `packages/egfx`, `packages/egfx-audio`, `packages/egfx-wgpu`, `apps/egfx-browser`, and aggregate `games/` (`egfx-games`), driven by `workspace.json` + `scripts/project-repos.py`.
-- **Site & brand assets**: build via `make site-build` (`site/dist/`), deploy incrementally to `emacs-gfx/emacs-gfx.github.io` preserving `site/public/.nojekyll`; convert `design/*.svg` typography to `<path>` outlines and use `rx="0"` full-bleed squares for org avatars. Org homepages live in GitHub `emacs-gfx/.github` and Forgejo `emacs-gfx/.profile`.
-- **Archive naming**: never call `https://emacs-gfx.github.io/packages/` "官方 ELPA 源" / "Official ELPA Archive" (easily confused with GNU Emacs's official ELPA); always use `egfx 归档源` / `egfx archive` / `egfx package archive` across docs, docstrings, site copy, and external issue/PR replies.
+- **Native CI & boundaries**: exclude `*/native/manifest.json` from `.github/workflows/native-modules.yml` triggers; keep `-Wl,--no-insert-timestamp` in Windows `PORTABLE_LDFLAGS`; sync via `python3 scripts/native-release.py sync-releases --write-packages` (`--check` = 0 drift); never touch legacy `https://etaf.top/native/egfx/3` binaries.
+- **Projections, site & naming**: 5 GitHub projections (`egfx`, `egfx-audio`, `egfx-wgpu`, `egfx-browser`, aggregate `egfx-games`) via `workspace.json` + `scripts/project-repos.py`; build site via `make site-build` preserving `site/public/.nojekyll` (`design/*.svg` text as `<path>`, `rx="0"` org avatars); always call `https://emacs-gfx.github.io/packages/` `egfx 归档源` / `egfx archive` (never "Official ELPA Archive").

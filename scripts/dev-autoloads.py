@@ -148,6 +148,17 @@ def generate(root: Path, extras: list[Path], output: Path, emacs: str) -> tuple[
         if proc.returncode != 0:
             sys.stderr.write(proc.stderr)
             raise SystemExit(proc.returncode)
+        # Smoke-test loading the generated autoloads file in a clean Emacs before replacing.
+        verify = subprocess.run(
+            [emacs, "-Q", "--batch", "-l", str(tmp_out)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if verify.returncode != 0:
+            sys.stderr.write("dev-autoloads: generated file failed clean-room load check:\n")
+            sys.stderr.write(verify.stderr)
+            raise SystemExit(verify.returncode)
         os.replace(tmp_out, output)
         lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
         pkg_count, form_count = (int(x) for x in lines[-1].split()) if lines else (len(entries), 0)

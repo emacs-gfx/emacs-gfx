@@ -7,9 +7,11 @@ Thank you for your interest in contributing to the Emacs GFX ecosystem.
 All first-party EGFX packages, native C/Objective-C/Win32/Linux/Rust backends, native GUI apps, the 60 FPS game ecosystem, the ELPA package archive builder, brand assets, and the bilingual documentation site are developed together in the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**:
 
 - `packages/egfx/` — core GPU 2D engine, retained scene protocol, OS child-view container host, prebuilt native module installer, and `native/include/egfx_abi.h` (projected to **[emacs-gfx/egfx](https://github.com/emacs-gfx/egfx)**).
+- `packages/egaf/` — five-layer declarative GPU GUI framework, ECSS stylesheet cascade, OKLCH host-theme fusion, headless primitives, and responsive desktop widget kit (see **[docs/building-egaf-apps.md](docs/building-egaf-apps.md)**).
 - `packages/egfx-audio/` — zero-dependency OS-native PCM stream and 32-voice stereo mixer (projected to **[emacs-gfx/egfx-audio](https://github.com/emacs-gfx/egfx-audio)**).
 - `packages/egfx-wgpu/` — zero-copy Rust `wgpu` direct-GPU provider, 16K 2D sprite batching, 3D meshes, Post-FX, and live WGSL shaders (projected to **[emacs-gfx/egfx-wgpu](https://github.com/emacs-gfx/egfx-wgpu)**).
 - `apps/egfx-browser/` — native OS WebView browser built on `egfx` containers (projected to **[emacs-gfx/egfx-browser](https://github.com/emacs-gfx/egfx-browser)**).
+- `apps/egaf-monitor/` — canonical adaptive desktop Activity Monitor built declaratively on `egaf`.
 - `games/` — layered 60 FPS game ecosystem (`egfx-game`, `egfx-retro`, `egfx-doom`, `egfx-bevy`, `egfx-arcade`, projected together to **[emacs-gfx/egfx-games](https://github.com/emacs-gfx/egfx-games)**).
 - `scripts/build-elpa-archive.py` — `egfx` `package.el` archive builder published to **[emacs-gfx.github.io/packages/](https://emacs-gfx.github.io/packages/)**.
 - `site/` — bilingual Astro + Starlight website published to **[emacs-gfx.github.io](https://emacs-gfx.github.io)**.
@@ -32,7 +34,7 @@ Contributors need **GNU Emacs 29.1+** (with dynamic module support), **Git**, **
 git clone https://github.com/emacs-gfx/emacs-gfx.git
 cd emacs-gfx
 make native      # compile native dynamic modules
-make check       # byte-compile, run ERT suites, and verify public APIs across all 9 packages
+make check       # byte-compile, run ERT suites, and verify public APIs across all 12 packages
 make archive     # build & clean-room verify the package.el ELPA archive
 make site-build  # build the Astro documentation site and ELPA archive together
 ```

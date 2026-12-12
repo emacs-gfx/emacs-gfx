@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "note": "Emacs GFX Monorepo: packages/ holds core infrastructure (egfx, egfx-audio, egfx-wgpu — projected individually); apps/ holds non-game graphical apps (egfx-browser — projected individually); games/ holds the layered game ecosystem (egfx-game, egfx-retro, egfx-doom, egfx-tyrian, egfx-bevy, egfx-arcade — projected together to emacs-gfx/egfx-games).",
+  "note": "Emacs GFX Monorepo: packages/ holds core infrastructure (egfx, egaf, egfx-audio, egfx-wgpu); apps/ holds non-game graphical apps (egfx-browser — projected individually); games/ holds the layered game ecosystem (egfx-game, egfx-retro, egfx-doom, egfx-tyrian, egfx-bevy, egfx-arcade — projected together to emacs-gfx/egfx-games).",
   "projections": {
     "egfx-games": {
       "prefix": "games",
@@ -16,6 +16,14 @@
       "repo": "emacs-gfx/egfx",
       "url": "https://github.com/emacs-gfx/egfx.git",
       "project": true
+    },
+    "egaf": {
+      "path": "packages/egaf",
+      "role": "library",
+      "branch": "main",
+      "repo": "emacs-gfx/egaf",
+      "url": "https://github.com/emacs-gfx/egaf.git",
+      "project": false
     },
     "egfx-audio": {
       "path": "packages/egfx-audio",
@@ -33,6 +41,14 @@
       "url": "https://github.com/emacs-gfx/egfx-wgpu.git",
       "project": true
     },
+    "egfx-mesh": {
+      "path": "packages/egfx-mesh",
+      "role": "library",
+      "branch": "main",
+      "repo": "emacs-gfx/egfx-mesh",
+      "url": "https://github.com/emacs-gfx/egfx-mesh.git",
+      "project": false
+    },
     "egfx-browser": {
       "path": "apps/egfx-browser",
       "role": "application",
@@ -40,6 +56,30 @@
       "repo": "emacs-gfx/egfx-browser",
       "url": "https://github.com/emacs-gfx/egfx-browser.git",
       "project": true
+    },
+    "egaf-monitor": {
+      "path": "apps/egaf-monitor",
+      "role": "application",
+      "branch": "main",
+      "repo": "emacs-gfx/egaf-monitor",
+      "url": "https://github.com/emacs-gfx/egaf-monitor.git",
+      "project": false
+    },
+    "egaf-mesh": {
+      "path": "apps/egaf-mesh",
+      "role": "application",
+      "branch": "main",
+      "repo": "emacs-gfx/egaf-mesh",
+      "url": "https://github.com/emacs-gfx/egaf-mesh.git",
+      "project": false
+    },
+    "egaf-netease": {
+      "path": "apps/egaf-netease",
+      "role": "application",
+      "branch": "main",
+      "repo": "emacs-gfx/egaf-netease",
+      "url": "https://github.com/emacs-gfx/egaf-netease.git",
+      "project": false
     },
     "egfx-game": {
       "path": "games/egfx-game",

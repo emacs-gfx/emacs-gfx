@@ -43,7 +43,8 @@ DEP_RE = re.compile(r'\(([a-z][a-z0-9-]*)\s+"([0-9]+(?:\.[0-9]+)*)"\)')
 GH_REPO_RE = re.compile(r"^https://github\.com/([^/\s]+/[^/\s]+?)(?:\.git)?/?$")
 
 SKIP_DIRS = {"target", "build", "__pycache__", "node_modules", "tests", ".git", ".jj"}
-SKIP_SUFFIXES = {".elc", ".eln", ".o", ".a", ".dylib", ".so", ".dll", ".obj", ".pdb", ".lib", ".exp"}
+SKIP_SUFFIXES = {".elc", ".eln", ".o", ".a", ".dylib", ".so", ".dll", ".exe", ".obj", ".pdb", ".lib", ".exp"}
+SKIP_NATIVE_BINS = {"egfx-browser-host", "egfx-browserd", "egfx-meshd"}
 NOTICE_PREFIXES = ("readme", "license", "copying", "changelog")
 
 GROUPS = (
@@ -580,10 +581,12 @@ def collect_package_files(pkg_dir: Path, name: str) -> dict[str, bytes]:
         rel_parent = Path(parent).relative_to(pkg_dir)
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS)
         if rel_parent == Path("."):
-            # Ship runtime Elisp, assets, native sources/manifests, and docs
-            dirs[:] = [d for d in dirs if d in ("lisp", "assets", "native", "docs", "examples")]
+            # Ship runtime Elisp, assets, native sources/manifests, server/CLI, and docs
+            dirs[:] = [d for d in dirs if d in ("lisp", "assets", "native", "server", "bin", "docs", "examples")]
         for fname in sorted(filenames):
             if fname.startswith(".") or fname.endswith("-pkg.el") or fname.endswith("-autoloads.el"):
+                continue
+            if rel_parent == Path("native") and fname in SKIP_NATIVE_BINS:
                 continue
             fpath = Path(parent) / fname
             if fpath.is_symlink() or not fpath.is_file():
@@ -625,7 +628,7 @@ def build_tar(out_dir: Path, pkg_dir: Path, name: str, ws_packages: dict) -> dic
         for rel, data in sorted(files.items()):
             ti = tarfile.TarInfo(f"{name}-{version}/{rel}")
             ti.size = len(data)
-            ti.mode = 0o644
+            ti.mode = 0o755 if rel.startswith("bin/") else 0o644
             ti.mtime = 0
             ti.uid = ti.gid = 0
             tf.addfile(ti, io.BytesIO(data))
@@ -1086,9 +1089,9 @@ def verify_clean_install(out_dir: Path, emacs: str) -> None:
         byte-compile-error-on-warn nil)
   (package-initialize)
   (package-refresh-contents)
-  (dolist (pkg '(egfx-browser egfx-arcade egfx-bevy))
+  (dolist (pkg '(egfx-browser egaf-monitor egaf-mesh egfx-arcade egfx-bevy))
     (package-install pkg))
-  (dolist (feat '(egfx egfx-audio egfx-wgpu egfx-browser egfx-game egfx-retro egfx-doom egfx-tyrian egfx-bevy egfx-arcade))
+  (dolist (feat '(egfx egaf egfx-mesh egfx-audio egfx-wgpu egfx-browser egaf-monitor egaf-mesh egfx-game egfx-retro egfx-doom egfx-tyrian egfx-bevy egfx-arcade))
     (require feat))
   (princ (format "VERIFIED_ELPA_OK: %d packages installed & loaded\\n"
                  (length package-activated-list))))

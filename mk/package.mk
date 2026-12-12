@@ -31,6 +31,8 @@ LOAD_PATH ?= -L . -L lisp -L tests
 
 # Shared dependency directory discovery (monorepo + standalone sibling checkouts).
 EGFX_DIR         ?= $(firstword $(wildcard ../../packages/egfx ../egfx ../../egfx))
+EGAF_DIR         ?= $(firstword $(wildcard ../../packages/egaf ../egaf ../../egaf))
+EGFX_MESH_DIR    ?= $(firstword $(wildcard ../../packages/egfx-mesh ../egfx-mesh ../../egfx-mesh))
 EGFX_AUDIO_DIR   ?= $(firstword $(wildcard ../../packages/egfx-audio ../egfx-audio ../../egfx-audio))
 EGFX_WGPU_DIR    ?= $(firstword $(wildcard ../../packages/egfx-wgpu ../egfx-wgpu ../../egfx-wgpu))
 EGFX_BROWSER_DIR ?= $(firstword $(wildcard ../../apps/egfx-browser ../egfx-browser ../../egfx-browser))

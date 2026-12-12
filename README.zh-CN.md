@@ -69,6 +69,7 @@
 | 包名 | 目录 | 独立投影仓 | 说明 |
 | --- | --- | --- | --- |
 | **`egfx`** | [`packages/egfx`](packages/egfx) | [emacs-gfx/egfx](https://github.com/emacs-gfx/egfx) | 纯 Elisp 60 FPS GPU 交互画布、保留式 SDF 场景引擎、浮动子 frame 实时挖洞、几何同步合并（`egfx-with-sync-inhibited`）、相对鼠标锁定、原生手柄、`< 1 ms` 管道事件、统一 USB HID 键码表（`egfx-hid-code`）、统一动态库加载器（`egfx-load-native-module`）、多镜像预编译一键下载器（`egfx-install-all-native`）与单头文件版本化 C Provider ABI v3（`egfx_abi.h`） |
+| **`egaf`** | [`packages/egaf`](packages/egaf) | Monorepo 与 egfx 归档源 | **Emacs 图形应用框架**：构建在 `egfx` 保留式 GPU 场景之上的五层声明式 GUI 框架，提供细粒度响应式 `egaf-ref` / `egaf-store`、非阻塞 `egaf-process-run`、ECSS 选择器层叠、OKLCH 宿主主题融合、2D Flex / Track Grid / 弹性虚拟滚动布局、画布内建 `egaf-editable` 编辑器、无样式行为原语与自适应桌面组件库（`egaf-toolbar`、`egaf-data-table`、`egaf-chart`、`M-x egaf-gallery`） |
 | **`egfx-audio`** | [`packages/egfx-audio`](packages/egfx-audio) | [emacs-gfx/egfx-audio](https://github.com/emacs-gfx/egfx-audio) | 零外部依赖三端原生低延迟 PCM 音频流与 32 声道立体声 BGM/SFX 混音器，支持 WAV、OGG/Vorbis（`egfx-audio-load-ogg` / `egfx-audio-load-file`）、程序合成波形与全局静音钩子（`egfx-audio-mute-hook`） |
 | **`egfx-wgpu`** | [`packages/egfx-wgpu`](packages/egfx-wgpu) | [emacs-gfx/egfx-wgpu](https://github.com/emacs-gfx/egfx-wgpu) | 零拷贝 Rust `wgpu` 直连 GPU 管线，支持 WGSL 着色器热重载、PNG 纹理、16K 硬件实例化 2D Sprite 合批、3D 深度网格与 CRT/Bloom/Vignette 后处理 |
 
@@ -77,6 +78,7 @@
 | 包名 | 目录 | 独立投影仓 | 说明 |
 | --- | --- | --- | --- |
 | **`egfx-browser`** | [`apps/egfx-browser`](apps/egfx-browser) | [emacs-gfx/egfx-browser](https://github.com/emacs-gfx/egfx-browser) | 基于 `egfx` 纯原生子视图容器的跨平台原生 GUI 浏览器，默认 Safari 风格单行紧凑标签栏（`'compact`，兼容 `'sidebar` / `'popover` / `'none`）、中性默认网页字体（`nil`，按需开启自定义中英文字体），内置 Link Hints、Edit with Emacs、阅读模式、SQLite 历史、广告拦截与多 Profile 隔离 |
+| **`egaf-monitor`** | [`apps/egaf-monitor`](apps/egaf-monitor) | Monorepo 与 egfx 归档源 | 自适应桌面系统与 Emacs 活动监视器（`M-x egaf-monitor` 与侧栏 `M-x egaf-monitor-sidebar`），用 ~587 行声明式 `egaf` UI 净代码实现进程树、内存、磁盘、网络吞吐与 Emacs 内部监控 |
 
 ### 游戏生态层（`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games)）
 
@@ -143,6 +145,7 @@ make check
 
 - **双语官网与在线手册**：[https://emacs-gfx.github.io/zh-cn/](https://emacs-gfx.github.io/zh-cn/)（English / 简体中文）
 - **egfx 归档源**：[https://emacs-gfx.github.io/packages/](https://emacs-gfx.github.io/packages/)
+- **EGAF GUI 应用开发指南**：[用 EGAF 开发 GUI 应用（英文）](docs/building-egaf-apps.md) · [`packages/egaf`](packages/egaf) · [`apps/egaf-monitor`](apps/egaf-monitor)
 - **游戏生态与开发指南**：[游戏生态与 EGFX ARCADE](https://emacs-gfx.github.io/zh-cn/game-ecosystem/) · [用 `egfx-game` 开发 GPU 游戏](https://emacs-gfx.github.io/zh-cn/egfx-game/) · [向 EGFX ARCADE 添加游戏（英文）](docs/adding-games.md)
 - **原生 C / Rust Provider 开发指南**：[原生扩展指南](https://emacs-gfx.github.io/zh-cn/native-providers/)
 - **贡献指南**：见 [CONTRIBUTING.md](CONTRIBUTING.md)（monorepo 分层、`make check` / `make archive` / `make site-build` 与提交规范）
