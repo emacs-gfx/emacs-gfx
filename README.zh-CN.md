@@ -3,9 +3,17 @@
 <p align="center">
   <a href="https://github.com/emacs-gfx/emacs-gfx"><img src="https://img.shields.io/badge/monorepo-emacs--gfx-0284c7" alt="Monorepo"></a>
   <a href="https://github.com/emacs-gfx/egfx"><img src="https://img.shields.io/badge/engine-egfx-0ea5e9" alt="Core Engine"></a>
+  <a href="https://github.com/emacs-gfx/egaf"><img src="https://img.shields.io/badge/ui-egaf-0ea5e9" alt="EGAF Framework"></a>
+  <a href="https://github.com/emacs-gfx/egfx-mesh"><img src="https://img.shields.io/badge/mesh-egfx--mesh-0ea5e9" alt="Mesh Kernel"></a>
   <a href="https://github.com/emacs-gfx/egfx-wgpu"><img src="https://img.shields.io/badge/gpu-egfx--wgpu-0ea5e9" alt="wgpu Provider"></a>
   <a href="https://github.com/emacs-gfx/egfx-audio"><img src="https://img.shields.io/badge/audio-egfx--audio-0ea5e9" alt="Audio Mixer"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/emacs-gfx/egfx-browser"><img src="https://img.shields.io/badge/app-egfx--browser-0ea5e9" alt="Native Browser"></a>
+  <a href="https://github.com/emacs-gfx/egaf-mesh"><img src="https://img.shields.io/badge/app-egaf--mesh-0ea5e9" alt="Mesh Workbench"></a>
+  <a href="https://github.com/emacs-gfx/egaf-monitor"><img src="https://img.shields.io/badge/app-egaf--monitor-0ea5e9" alt="Activity Monitor"></a>
+  <a href="https://github.com/emacs-gfx/egaf-ncm"><img src="https://img.shields.io/badge/app-egaf--ncm-0ea5e9" alt="NetEase Cloud Music"></a>
   <a href="https://github.com/emacs-gfx/egfx-games"><img src="https://img.shields.io/badge/games-egfx--games-0ea5e9" alt="Games Ecosystem"></a>
 </p>
 
@@ -21,7 +29,7 @@
   <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://emacs-gfx.github.io/zh-cn/">官网与参考手册</a> · <a href="https://emacs-gfx.github.io/packages/">egfx 归档源</a>
 </p>
 
-**Emacs GFX（`egfx`）** 是面向原版 **GNU Emacs 29.1+** 的跨平台硬件加速原生图形引擎、零拷贝系统子视图容器宿主、原生 GUI 浏览器与 60 FPS 游戏生态 monorepo。
+**Emacs GFX（`egfx`）** 是面向原版 **GNU Emacs 29.1+** 的跨平台硬件加速原生图形引擎、声明式 120 FPS GPU 应用框架（`egaf`）、多机持久工作区（`egfx-mesh` 与 `egaf-mesh`）、原生 GUI 浏览器（`egfx-browser`）与 60 FPS 游戏生态 monorepo。
 
 本组织全部包仅依赖原版 GNU Emacs 29.1+（零外部 UI 框架依赖），全程**零 OpenGL**，直接运行于三端现代原生图形与音频栈：
 
@@ -40,6 +48,16 @@
 <table>
   <tr>
     <td width="50%">
+      <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-monitor.webp" alt="EGAF 与 egaf-monitor：纯 Elisp 声明式编写的跨主机原生 GPU 活动监视器" width="100%">
+      <br><sub><strong>EGAF 与 egaf-monitor</strong>：声明式 GPU GUI 框架，自动同步 Emacs 主题并支持空间文本画布同构（<code>C-s</code> / <code>avy</code> / <code>C-x C-q</code> 零适配通吃）</sub>
+    </td>
+    <td width="50%">
+      <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-mesh.webp" alt="egfx-mesh 与 egaf-mesh：多机持久工作区侧边栏、120 FPS GPU 终端、原生 Dired 与 ace-window 跳窗透出" width="100%">
+      <br><sub><strong>egfx-mesh 与 egaf-mesh</strong>：多机持久工作区侧边栏、120 FPS 原生 GPU 终端、零阻塞 <code>/mesh:</code> Dired、远端服务直达与 <code>ace-window</code> 透出</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
       <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egfx-browser.webp" alt="egfx-browser 原生浏览器：默认 Safari 风格单行紧凑标签栏与原生 WKWebView 渲染" width="100%">
       <br><sub><strong>egfx-browser</strong>：原生系统 WebView，默认 Safari 风格单行紧凑标签、Link Hints 与 Edit with Emacs</sub>
     </td>
@@ -48,28 +66,19 @@
       <br><sub><strong>EGFX ARCADE</strong>：26 款精选作品统一 GPU 封面墙、中英双语界面、即时搜索与真实时长统计</sub>
     </td>
   </tr>
-  <tr>
-    <td width="50%">
-      <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/arcade-live-coding.webp" alt="Emacs 实时热重载：在运行中的 60 FPS egfx-game 窗口旁编辑 tuning.el 保存生效" width="100%">
-      <br><sub><strong>保存即热重载</strong>：在运行中的 60 FPS <code>egfx-game</code> 窗口旁编辑 <code>tuning.el</code>，按 <code>C-x C-s</code> 立即生效</sub>
-    </td>
-    <td width="50%">
-      <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/arcade-controls-modal.webp" alt="共享居中浮动玩法说明与实时改键子 frame 弹窗" width="100%">
-      <br><sub><strong>居中说明与实时改键</strong>：跨引擎双语浮动 child-frame 说明（<code>?</code>）与方向键优先改键面板（<code>K</code>）</sub>
-    </td>
-  </tr>
 </table>
 
 ## 仓库结构与独立投影仓
 
-全部开发、Issue 与 PR 都在本 monorepo（`emacs-gfx/emacs-gfx`）内统一维护，按安装边界自动投影到 5 个只读 GitHub 仓库：
+全部开发、Issue 与 PR 都在本 monorepo（`emacs-gfx/emacs-gfx`）内统一维护，按安装边界自动投影到 10 个只读 GitHub 仓库：
 
 ### 通用基础设施层（`packages/`）
 
 | 包名 | 目录 | 独立投影仓 | 说明 |
 | --- | --- | --- | --- |
-| **`egfx`** | [`packages/egfx`](packages/egfx) | [emacs-gfx/egfx](https://github.com/emacs-gfx/egfx) | 纯 Elisp 60 FPS GPU 交互画布、保留式 SDF 场景引擎、浮动子 frame 实时挖洞、几何同步合并（`egfx-with-sync-inhibited`）、相对鼠标锁定、原生手柄、`< 1 ms` 管道事件、统一 USB HID 键码表（`egfx-hid-code`）、统一动态库加载器（`egfx-load-native-module`）、多镜像预编译一键下载器（`egfx-install-all-native`）与单头文件版本化 C Provider ABI v3（`egfx_abi.h`） |
-| **`egaf`** | [`packages/egaf`](packages/egaf) | Monorepo 与 egfx 归档源 | **Emacs 图形应用框架**：构建在 `egfx` 保留式 GPU 场景之上的五层声明式 GUI 框架，提供细粒度响应式 `egaf-ref` / `egaf-store`、非阻塞 `egaf-process-run`、ECSS 选择器层叠、OKLCH 宿主主题融合、2D Flex / Track Grid / 弹性虚拟滚动布局、画布内建 `egaf-editable` 编辑器、无样式行为原语与自适应桌面组件库（`egaf-toolbar`、`egaf-data-table`、`egaf-chart`、`M-x egaf-gallery`） |
+| **`egfx`** | [`packages/egfx`](packages/egfx) | [emacs-gfx/egfx](https://github.com/emacs-gfx/egfx) | 纯 Elisp 60/120 FPS GPU 交互画布、保留式 SDF 场景引擎、内置 120 FPS GPU 终端（`egfx-term`）、系统原生中文输入法锚定、浮动子 frame 实时挖洞（`ace-window` / `avy`）、几何同步合并、相对鼠标锁定、原生手柄、`< 1 ms` 管道事件、多镜像预编译一键下载器（`egfx-install-all-native`）与单头文件版本化 C Provider ABI v3（`egfx_abi.h`） |
+| **`egaf`** | [`packages/egaf`](packages/egaf) | [emacs-gfx/egaf](https://github.com/emacs-gfx/egaf) | **Emacs 图形应用框架**：构建在 `egfx` 之上的五层声明式 GUI 框架，提供细粒度响应式 `egaf-ref` / `egaf-store`、非阻塞 `egaf-process-run`、ECSS 选择器层叠、OKLCH 宿主主题融合、2D Flex / Track Grid / 弹性虚拟滚动布局、**空间文本画布同构（`egaf-dom`）**（`isearch` / `swiper` / `consult-line` / `avy` 零适配直接在 GPU 画面生效，`M-w`/`C-y` 携带结构化对象，`C-x C-q` 不藏画布实时编辑）与无头可编程桥（`egaf-emacs`、`transient`、原生书签） |
+| **`egfx-mesh`** | [`packages/egfx-mesh`](packages/egfx-mesh) | [emacs-gfx/egfx-mesh](https://github.com/emacs-gfx/egfx-mesh) | 基于 Rust `egfx-meshd`（已提供 5 平台预编译二进制）的多机持久工作区内核：重开 Emacs 不丢现场的 120 FPS GPU 持久终端、零卡顿 `/mesh:<host>:<path>` 原生 Emacs Dired 与本地影子文件异步 Blake2b CAS 写回、SSH/P2P 免手工部署自举与跨主机端口转发 |
 | **`egfx-audio`** | [`packages/egfx-audio`](packages/egfx-audio) | [emacs-gfx/egfx-audio](https://github.com/emacs-gfx/egfx-audio) | 零外部依赖三端原生低延迟 PCM 音频流与 32 声道立体声 BGM/SFX 混音器，支持 WAV、OGG/Vorbis（`egfx-audio-load-ogg` / `egfx-audio-load-file`）、程序合成波形与全局静音钩子（`egfx-audio-mute-hook`） |
 | **`egfx-wgpu`** | [`packages/egfx-wgpu`](packages/egfx-wgpu) | [emacs-gfx/egfx-wgpu](https://github.com/emacs-gfx/egfx-wgpu) | 零拷贝 Rust `wgpu` 直连 GPU 管线，支持 WGSL 着色器热重载、PNG 纹理、16K 硬件实例化 2D Sprite 合批、3D 深度网格与 CRT/Bloom/Vignette 后处理 |
 
@@ -77,8 +86,10 @@
 
 | 包名 | 目录 | 独立投影仓 | 说明 |
 | --- | --- | --- | --- |
+| **`egaf-mesh`** | [`apps/egaf-mesh`](apps/egaf-mesh) | [emacs-gfx/egaf-mesh](https://github.com/emacs-gfx/egaf-mesh) | 左右可停靠的多机工作区侧边栏（`M-x egaf-mesh-sidebar`）与全窗工作台（`M-x egaf-mesh`）：图形化一键接入远程主机、管理持久 120 FPS 终端、一键打开 `/mesh:` 远程 Dired、自动发现远端 Web 服务并在右侧内置浏览器打开 |
+| **`egaf-monitor`** | [`apps/egaf-monitor`](apps/egaf-monitor) | [emacs-gfx/egaf-monitor](https://github.com/emacs-gfx/egaf-monitor) | 跨主机自适应桌面系统与 Emacs 活动监视器（`M-x egaf-monitor` 与侧栏 `M-x egaf-monitor-sidebar`），覆盖本机与远端进程树、内存、磁盘、网络吞吐与 Emacs 内部状态，支持 `C-s` 跨屏搜索与 `C-x C-q` 像 `proced`/`ibuffer` 一样直接编辑杀进程或关 buffer |
+| **`egaf-ncm`** | [`apps/egaf-ncm`](apps/egaf-ncm) | [emacs-gfx/egaf-ncm](https://github.com/emacs-gfx/egaf-ncm) | 长在 Emacs 里的网易云音乐 3.x 原生 GPU 桌面端（`M-x egaf-ncm`）与迷你侧边栏（`M-x egaf-ncm-sidebar`），支持无损 `mpv` 播放、黑胶同步歌词、无头后台 Elisp API、Magit 风格 `transient` 面板、`mode-line` 实时歌词与 Org 时间戳链接 |
 | **`egfx-browser`** | [`apps/egfx-browser`](apps/egfx-browser) | [emacs-gfx/egfx-browser](https://github.com/emacs-gfx/egfx-browser) | 基于 `egfx` 纯原生子视图容器的跨平台原生 GUI 浏览器，默认 Safari 风格单行紧凑标签栏（`'compact`，兼容 `'sidebar` / `'popover` / `'none`）、中性默认网页字体（`nil`，按需开启自定义中英文字体），内置 Link Hints、Edit with Emacs、阅读模式、SQLite 历史、广告拦截与多 Profile 隔离 |
-| **`egaf-monitor`** | [`apps/egaf-monitor`](apps/egaf-monitor) | Monorepo 与 egfx 归档源 | 自适应桌面系统与 Emacs 活动监视器（`M-x egaf-monitor` 与侧栏 `M-x egaf-monitor-sidebar`），用 ~587 行声明式 `egaf` UI 净代码实现进程树、内存、磁盘、网络吞吐与 Emacs 内部监控 |
 
 ### 游戏生态层（`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games)）
 
@@ -91,13 +102,13 @@
 | **L2 运行时** | **`egfx-doom`** | [`games/egfx-doom`](games/egfx-doom) | 原生 C 3D DOOM / *Freedoom*（Phase 1 与 Phase 2）射击宿主，集成纯 C MUS/FM（OPL2 风格）背景音乐合成器与 16 声道 DMX 音效、Pointer Lock 鼠标转向、手柄、`-file` PWAD 模组加载（`egfx-doom-play-pwad`）与一键下载 *Freedoom* WAD |
 | **L2 运行时** | **`egfx-tyrian`** | [`games/egfx-tyrian`](games/egfx-tyrian) | 零 SDL2 依赖纯 C 原生 **OpenTyrian** 纵版卷轴空战射击宿主（基于 `egfx_abi.h` v3），原生 320×200 VGA 像素输出、真实 AdLib OPL2 FM 合成配乐与数字音效直通 `egfx-audio`，支持键盘/鼠标/手柄与一键下载免费版 Tyrian 2.1 数据包 |
 | **L2 运行时** | **`egfx-bevy`** | [`games/egfx-bevy`](games/egfx-bevy) | 零拷贝 Rust Bevy 0.15 ECS 3D 宿主，内置 5+ 关卡 3D 动作游戏 *Prism Orbit*（`M-x egfx-bevy-play`），支持跟随视角移动、水晶连击、巡逻哨兵与 Emacs 侧边实时 ECS 关卡编辑器（`*egfx-bevy-ecs*`） |
-| **L3 统一大厅** | **`egfx-arcade`** | [`games/egfx-arcade`](games/egfx-arcade) | **EGFX ARCADE** 26 款双语精选作品统一 GPU 封面墙启动器：一体式 GPU 顶栏、分类筛选、即时搜索、收藏与真实游玩时长、解耦老板键，内置基于可选 `egfx-browser` 的 WebGL2/WASM 运行器（固定 `47890` 端口纯 Elisp COOP/COEP 本地服，支持 5 款开源 HTML5/WASM 作品一键离线安装、HTTP `Range`、`.gz`/`.br` 与持久化 `localStorage`/`IndexedDB`） |
+| **L3 统一大厅** | **`egfx-arcade`** | [`games/egfx-arcade`](games/egfx-arcade) | 基于 `egaf` 构建的 **EGFX ARCADE** 26 款双语精选作品统一 GPU 封面墙启动器：分类筛选、即时搜索、收藏与真实游玩时长、解耦老板键，内置基于可选 `egfx-browser` 的 WebGL2/WASM 运行器（固定 `47890` 端口纯 Elisp COOP/COEP 本地服，支持 5 款开源 HTML5/WASM 作品一键离线安装） |
 
 ## 快速开始
 
 ### 方式一：egfx 归档源一键安装（推荐）
 
-直接把 egfx 归档源 **`https://emacs-gfx.github.io/packages/`** 加入 `package-archives`，配合多镜像预编译原生模块无需本机 C / Rust 编译器：
+直接把 egfx 归档源 **`https://emacs-gfx.github.io/packages/`** 加入 `package-archives`，配合多镜像预编译原生产物（含 `egfx-meshd`），全程无需本机 C / Rust 编译器：
 
 ```elisp
 (require 'package)
@@ -105,9 +116,12 @@
              '("egfx" . "https://emacs-gfx.github.io/packages/") t)
 (package-initialize)
 ;; M-x package-refresh-contents RET
-;; M-x package-install RET egfx-browser RET   ;; 原生浏览器（自动拉取 egfx）
-;; M-x package-install RET egfx-arcade RET    ;; 完整游戏套件（自动拉齐依赖包）
-;; M-x egfx-install-all-native RET            ;; 一键下载全部经 SHA-256 校验的预编译原生模块
+;; M-x package-install RET egaf-mesh RET      ;; 多机持久工作区（自动拉取 egfx / egaf / egfx-mesh）
+;; M-x package-install RET egaf-monitor RET   ;; 跨主机 GPU 活动监视器
+;; M-x package-install RET egaf-ncm RET       ;; 网易云音乐原生 GPU 客户端
+;; M-x package-install RET egfx-browser RET   ;; 原生系统 WebView 浏览器
+;; M-x package-install RET egfx-arcade RET    ;; 完整 60 FPS 游戏套件
+;; M-x egfx-install-all-native RET            ;; 一键下载全部经 SHA-256 校验的预编译产物
 ```
 
 ### 方式二：从 Monorepo 源码构建
@@ -116,36 +130,32 @@
 git clone https://github.com/emacs-gfx/emacs-gfx.git
 cd emacs-gfx
 make native
+make autoloads
 make check
 ```
 
 ```elisp
-;; 核心引擎 + 原生浏览器：
-(add-to-list 'load-path "/path/to/emacs-gfx/packages/egfx")
-(add-to-list 'load-path "/path/to/emacs-gfx/apps/egfx-browser")
-(require 'egfx)
-(require 'egfx-browser)
-
-;; 可选：加载游戏生态并打开 EGFX ARCADE：
-(dolist (dir '("packages/egfx-audio" "packages/egfx-wgpu"
-               "games/egfx-game" "games/egfx-retro"
-               "games/egfx-doom" "games/egfx-bevy" "games/egfx-arcade"))
-  (add-to-list 'load-path (expand-file-name dir "/path/to/emacs-gfx")))
-(require 'egfx-arcade)
-;; M-x egfx-arcade
+;; 零启动开销按需加载全仓 15 个包：
+(load "~/.cache/emacs-gfx/dev-autoloads.el")
+;; M-x egaf-mesh-sidebar  ;; 多机持久工作区侧边栏
+;; M-x egaf-monitor       ;; 跨主机活动监视器
+;; M-x egaf-ncm           ;; 网易云音乐 GPU 客户端
+;; M-x egfx-browser-open  ;; 原生 WebView 浏览器
+;; M-x egfx-arcade        ;; 26 款作品 GPU 游戏大厅
 ```
 
-### 自检、演示与本地数据目录
+### 自检与本地数据目录
 
 - **后端自检**：在 GUI Emacs 中运行 `M-x egfx-doctor`、`M-x egfx-audio-doctor`、`M-x egfx-wgpu-doctor`、`M-x egfx-browser-doctor`、`M-x egfx-retro-doctor` 或 `M-x egfx-doom-doctor`。
-- **交互演示**：加载 `packages/egfx/examples/egfx-hero-showcase.el` 运行 `M-x egfx-hero-showcase`，或直接体验 `M-x egfx-wgpu-demo`、`M-x egfx-game-starlight-play`、`M-x egfx-game-neon-play`、`M-x egfx-bevy-play` 与 `M-x egfx-arcade`。
-- **本地存储路径**：预编译模块缓存在 `~/.cache/emacs-gfx/native/`；用户数据按包存放于 `~/.emacs.d/egfx-browser/profile/`、`~/.emacs.d/egfx-game/`、`~/.emacs.d/egfx-retro/`、`~/.emacs.d/egfx-doom/` 与 `~/.emacs.d/egfx-arcade/library.json`。
+- **本地存储路径**：预编译动态库与 `egfx-meshd` 缓存在 `~/.cache/emacs-gfx/native/`；用户数据按包存放于 `~/.emacs.d/egfx-browser/profile/`、`~/.emacs.d/egfx-game/`、`~/.emacs.d/egfx-retro/`、`~/.emacs.d/egfx-doom/` 与 `~/.emacs.d/egfx-arcade/library.json`。
 
 ## 官网、文档与参与贡献
 
 - **双语官网与在线手册**：[https://emacs-gfx.github.io/zh-cn/](https://emacs-gfx.github.io/zh-cn/)（English / 简体中文）
 - **egfx 归档源**：[https://emacs-gfx.github.io/packages/](https://emacs-gfx.github.io/packages/)
-- **EGAF GUI 应用开发指南**：[用 EGAF 开发 GUI 应用（英文）](docs/building-egaf-apps.md) · [`packages/egaf`](packages/egaf) · [`apps/egaf-monitor`](apps/egaf-monitor)
+- **EGAF 框架与 Emacs 生态融合**：[EGAF 手册](https://emacs-gfx.github.io/zh-cn/egaf/) · [用 EGAF 开发 GUI 应用（英文）](docs/building-egaf-apps.md)
+- **多机持久工作区**：[egfx-mesh 与 egaf-mesh 手册](https://emacs-gfx.github.io/zh-cn/egfx-mesh/)
+- **原生浏览器手册**：[egfx-browser 手册](https://emacs-gfx.github.io/zh-cn/egfx-browser/)
 - **游戏生态与开发指南**：[游戏生态与 EGFX ARCADE](https://emacs-gfx.github.io/zh-cn/game-ecosystem/) · [用 `egfx-game` 开发 GPU 游戏](https://emacs-gfx.github.io/zh-cn/egfx-game/) · [向 EGFX ARCADE 添加游戏（英文）](docs/adding-games.md)
 - **原生 C / Rust Provider 开发指南**：[原生扩展指南](https://emacs-gfx.github.io/zh-cn/native-providers/)
 - **贡献指南**：见 [CONTRIBUTING.md](CONTRIBUTING.md)（monorepo 分层、`make check` / `make archive` / `make site-build` 与提交规范）

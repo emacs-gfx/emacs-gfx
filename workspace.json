@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "note": "Emacs GFX Monorepo: packages/ holds core infrastructure (egfx, egaf, egfx-audio, egfx-wgpu); apps/ holds non-game graphical apps (egfx-browser — projected individually); games/ holds the layered game ecosystem (egfx-game, egfx-retro, egfx-doom, egfx-tyrian, egfx-bevy, egfx-arcade — projected together to emacs-gfx/egfx-games).",
+  "note": "Emacs GFX Monorepo: packages/ holds core infrastructure (egfx, egaf, egfx-audio, egfx-wgpu, egfx-mesh — each projected to emacs-gfx/<pkg>); apps/ holds native GUI apps (egfx-browser, egaf-monitor, egaf-mesh, egaf-ncm — each projected to emacs-gfx/<app>); games/ holds the layered game ecosystem (egfx-game, egfx-retro, egfx-doom, egfx-tyrian, egfx-bevy, egfx-arcade — projected together to emacs-gfx/egfx-games).",
   "projections": {
     "egfx-games": {
       "prefix": "games",
@@ -23,7 +23,7 @@
       "branch": "main",
       "repo": "emacs-gfx/egaf",
       "url": "https://github.com/emacs-gfx/egaf.git",
-      "project": false
+      "project": true
     },
     "egfx-audio": {
       "path": "packages/egfx-audio",
@@ -47,7 +47,7 @@
       "branch": "main",
       "repo": "emacs-gfx/egfx-mesh",
       "url": "https://github.com/emacs-gfx/egfx-mesh.git",
-      "project": false
+      "project": true
     },
     "egfx-browser": {
       "path": "apps/egfx-browser",
@@ -63,7 +63,7 @@
       "branch": "main",
       "repo": "emacs-gfx/egaf-monitor",
       "url": "https://github.com/emacs-gfx/egaf-monitor.git",
-      "project": false
+      "project": true
     },
     "egaf-mesh": {
       "path": "apps/egaf-mesh",
@@ -71,7 +71,7 @@
       "branch": "main",
       "repo": "emacs-gfx/egaf-mesh",
       "url": "https://github.com/emacs-gfx/egaf-mesh.git",
-      "project": false
+      "project": true
     },
     "egaf-ncm": {
       "path": "apps/egaf-ncm",
@@ -79,7 +79,7 @@
       "branch": "main",
       "repo": "emacs-gfx/egaf-ncm",
       "url": "https://github.com/emacs-gfx/egaf-ncm.git",
-      "project": false
+      "project": true
     },
     "egfx-game": {
       "path": "games/egfx-game",

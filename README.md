@@ -3,9 +3,17 @@
 <p align="center">
   <a href="https://github.com/emacs-gfx/emacs-gfx"><img src="https://img.shields.io/badge/monorepo-emacs--gfx-0284c7" alt="Monorepo"></a>
   <a href="https://github.com/emacs-gfx/egfx"><img src="https://img.shields.io/badge/engine-egfx-0ea5e9" alt="Core Engine"></a>
+  <a href="https://github.com/emacs-gfx/egaf"><img src="https://img.shields.io/badge/ui-egaf-0ea5e9" alt="EGAF Framework"></a>
+  <a href="https://github.com/emacs-gfx/egfx-mesh"><img src="https://img.shields.io/badge/mesh-egfx--mesh-0ea5e9" alt="Mesh Kernel"></a>
   <a href="https://github.com/emacs-gfx/egfx-wgpu"><img src="https://img.shields.io/badge/gpu-egfx--wgpu-0ea5e9" alt="wgpu Provider"></a>
   <a href="https://github.com/emacs-gfx/egfx-audio"><img src="https://img.shields.io/badge/audio-egfx--audio-0ea5e9" alt="Audio Mixer"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/emacs-gfx/egfx-browser"><img src="https://img.shields.io/badge/app-egfx--browser-0ea5e9" alt="Native Browser"></a>
+  <a href="https://github.com/emacs-gfx/egaf-mesh"><img src="https://img.shields.io/badge/app-egaf--mesh-0ea5e9" alt="Mesh Workbench"></a>
+  <a href="https://github.com/emacs-gfx/egaf-monitor"><img src="https://img.shields.io/badge/app-egaf--monitor-0ea5e9" alt="Activity Monitor"></a>
+  <a href="https://github.com/emacs-gfx/egaf-ncm"><img src="https://img.shields.io/badge/app-egaf--ncm-0ea5e9" alt="NetEase Cloud Music"></a>
   <a href="https://github.com/emacs-gfx/egfx-games"><img src="https://img.shields.io/badge/games-egfx--games-0ea5e9" alt="Games Ecosystem"></a>
 </p>
 
@@ -21,7 +29,7 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io">Website &amp; Manual</a> · <a href="https://emacs-gfx.github.io/packages/">egfx Archive</a>
 </p>
 
-**Emacs GFX (`egfx`)** is the official monorepo for a standalone, hardware-accelerated native graphics engine, zero-copy OS child-view container host, native GUI web browser, and cross-platform 60 FPS game ecosystem for stock **GNU Emacs 29.1+**.
+**Emacs GFX (`egfx`)** is the official monorepo for a standalone, hardware-accelerated native graphics engine, declarative 120 FPS GPU GUI framework (`egaf`), multi-host persistent workspace (`egfx-mesh` & `egaf-mesh`), zero-copy OS child-view browser (`egfx-browser`), and cross-platform 60 FPS game ecosystem for stock **GNU Emacs 29.1+**.
 
 All packages depend exclusively on stock GNU Emacs 29.1+ (zero external UI framework dependencies) and run natively on modern platform graphics stacks with **zero OpenGL**:
 
@@ -40,6 +48,16 @@ All packages depend exclusively on stock GNU Emacs 29.1+ (zero external UI frame
 <table>
   <tr>
     <td width="50%">
+      <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-monitor.webp" alt="EGAF and egaf-monitor — Cross-host native GPU Activity Monitor built declaratively in pure Elisp" width="100%">
+      <br><sub><strong>EGAF &amp; egaf-monitor</strong> — Declarative GPU GUI framework with OKLCH host-theme sync and zero-adapter Spatial Text-Canvas Isomorphism (<code>C-s</code> / <code>avy</code> / <code>C-x C-q</code>)</sub>
+    </td>
+    <td width="50%">
+      <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-mesh.webp" alt="egfx-mesh and egaf-mesh — Multi-host persistent workspace sidebar, 120 FPS GPU terminal, native Dired, and ace-window overlay badges" width="100%">
+      <br><sub><strong>egfx-mesh &amp; egaf-mesh</strong> — Multi-host persistent workspace with 120 FPS GPU terminals, zero-freeze <code>/mesh:</code> Dired, remote services, and native <code>ace-window</code> fusion</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
       <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egfx-browser.webp" alt="egfx-browser — Native OS WebView browser inside GNU Emacs with compact single-row inline tabs" width="100%">
       <br><sub><strong>egfx-browser</strong> — Native OS WebView with Safari-style compact inline tabs, Link Hints, and Edit with Emacs</sub>
     </td>
@@ -48,28 +66,19 @@ All packages depend exclusively on stock GNU Emacs 29.1+ (zero external UI frame
       <br><sub><strong>EGFX ARCADE</strong> — Unified 26-title GPU cover-wall launcher with bilingual UI, instant search, and playtime tracking</sub>
     </td>
   </tr>
-  <tr>
-    <td width="50%">
-      <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/arcade-live-coding.webp" alt="Live-coding hot-reload — Editing tuning.el beside a running 60 FPS egfx-game GPU window" width="100%">
-      <br><sub><strong>Live-Coding Hot-Reload</strong> — Edit <code>tuning.el</code> beside a live 60 FPS <code>egfx-game</code> window and press <code>C-x C-s</code></sub>
-    </td>
-    <td width="50%">
-      <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/arcade-controls-modal.webp" alt="Shared centered floating controls and live keybinding customizer child-frame modal" width="100%">
-      <br><sub><strong>Centered Controls &amp; Keybindings</strong> — Bilingual floating child-frame guide (<code>?</code>) and arrow-first rebinding (<code>K</code>)</sub>
-    </td>
-  </tr>
 </table>
 
 ## Repository Layout & Projected Repositories
 
-Development, issues, and pull requests happen in this monorepo (`emacs-gfx/emacs-gfx`). Stable installation surfaces are projected automatically to five read-only GitHub repositories:
+Development, issues, and pull requests happen in this monorepo (`emacs-gfx/emacs-gfx`). Stable installation surfaces are projected automatically to ten read-only GitHub repositories:
 
 ### Core Infrastructure (`packages/`)
 
 | Package | Path | Projected Repo | Description |
 | --- | --- | --- | --- |
-| **`egfx`** | [`packages/egfx`](packages/egfx) | [emacs-gfx/egfx](https://github.com/emacs-gfx/egfx) | Pure-Elisp 60 FPS GPU canvas, retained SDF scene protocol, floating child-frame occlusion hole-punching, geometry sync coalescing (`egfx-with-sync-inhibited`), relative Pointer Lock, native Gamepad, `< 1 ms` pipe events, canonical USB HID keymap (`egfx-hid-code`), unified native loader (`egfx-load-native-module`), 1-click multi-mirror prebuilt installer (`egfx-install-all-native`), and single-header versioned C Provider ABI v3 (`egfx_abi.h`) |
-| **`egaf`** | [`packages/egaf`](packages/egaf) | Monorepo & egfx Archive | **Emacs Graphical Application Framework**: five-layer declarative GPU GUI framework over `egfx` with fine-grained reactive signals/stores, non-blocking `egaf-process-run`, ECSS selector cascade, OKLCH host-face theme fusion, 2D Flex/Track-Grid/Virtual-Scroll layout, in-canvas `egaf-editable`, zero-style headless primitives, and responsive desktop widget kit (`egaf-toolbar`, `egaf-data-table`, `egaf-chart`, `M-x egaf-gallery`) |
+| **`egfx`** | [`packages/egfx`](packages/egfx) | [emacs-gfx/egfx](https://github.com/emacs-gfx/egfx) | Pure-Elisp 60/120 FPS GPU canvas, retained SDF scene protocol, built-in 120 FPS GPU terminal (`egfx-term`), native OS IME anchoring, floating child-frame occlusion hole-punching (`ace-window` / `avy`), geometry sync coalescing, relative Pointer Lock, native Gamepad, `< 1 ms` pipe events, unified native loader, 1-click multi-mirror prebuilt installer (`egfx-install-all-native`), and versioned C Provider ABI v3 (`egfx_abi.h`) |
+| **`egaf`** | [`packages/egaf`](packages/egaf) | [emacs-gfx/egaf](https://github.com/emacs-gfx/egaf) | **Emacs Graphical Application Framework**: five-layer declarative GPU GUI framework over `egfx` with fine-grained reactive signals/stores, non-blocking `egaf-process-run`, ECSS selector cascade, OKLCH host-face theme fusion, 2D Flex/Track-Grid/Virtual-Scroll layout, **Spatial Text-Canvas Isomorphism (`egaf-dom`)** (zero-adapter `isearch`/`swiper`/`consult-line`/`avy`, `M-w`/`C-y` structured objects, in-GUI `C-x C-q` live editing), and headless Elisp programmability (`egaf-emacs`, `transient`, bookmarks) |
+| **`egfx-mesh`** | [`packages/egfx-mesh`](packages/egfx-mesh) | [emacs-gfx/egfx-mesh](https://github.com/emacs-gfx/egfx-mesh) | Multi-host persistent workspace runtime backed by Rust `egfx-meshd` (prebuilt for 5 platforms): persistent 120 FPS GPU terminals that survive Emacs restarts, zero-freeze `/mesh:<host>:<path>` native Emacs Dired & shadow editing with async Blake2b CAS writes, SSH/P2P zero-config host bootstrap, and cross-host service forwarding |
 | **`egfx-audio`** | [`packages/egfx-audio`](packages/egfx-audio) | [emacs-gfx/egfx-audio](https://github.com/emacs-gfx/egfx-audio) | Zero-dependency OS-native streaming PCM sink and 32-voice stereo BGM/SFX mixer supporting WAV, OGG/Vorbis (`egfx-audio-load-ogg` / `egfx-audio-load-file`), procedural synthesis, and global mute hook (`egfx-audio-mute-hook`) |
 | **`egfx-wgpu`** | [`packages/egfx-wgpu`](packages/egfx-wgpu) | [emacs-gfx/egfx-wgpu](https://github.com/emacs-gfx/egfx-wgpu) | Zero-copy Rust `wgpu` direct-GPU provider with live WGSL hot-reload, PNG textures, 16K instanced 2D sprite batching, 3D depth meshes, and CRT/Bloom/Vignette post-processing |
 
@@ -77,8 +86,10 @@ Development, issues, and pull requests happen in this monorepo (`emacs-gfx/emacs
 
 | Package | Path | Projected Repo | Description |
 | --- | --- | --- | --- |
+| **`egaf-mesh`** | [`apps/egaf-mesh`](apps/egaf-mesh) | [emacs-gfx/egaf-mesh](https://github.com/emacs-gfx/egaf-mesh) | Dockable Left/Right multi-host workspace sidebar (`M-x egaf-mesh-sidebar`) and full workbench (`M-x egaf-mesh`) built on `egaf` and `egfx-mesh`: one-click SSH/P2P host onboarding, live persistent terminals, `/mesh:` remote Dired, verified remote Web services with local forwarding, and `egfx-browser` page sync |
+| **`egaf-monitor`** | [`apps/egaf-monitor`](apps/egaf-monitor) | [emacs-gfx/egaf-monitor](https://github.com/emacs-gfx/egaf-monitor) | Cross-host adaptive desktop Activity Monitor (`M-x egaf-monitor`) and docked sidebar (`M-x egaf-monitor-sidebar`) for local and remote OS processes, memory, disk volumes, network throughput, and Emacs internals, with `C-s` virtual search and `C-x C-q` live process/buffer editing |
+| **`egaf-ncm`** | [`apps/egaf-ncm`](apps/egaf-ncm) | [emacs-gfx/egaf-ncm](https://github.com/emacs-gfx/egaf-ncm) | NetEase Cloud Music 3.x native GPU desktop client (`M-x egaf-ncm`), mini-player sidebar (`M-x egaf-ncm-sidebar`), headless Elisp API, Magit-style `transient` panel, `mode-line` live lyrics, Org timestamp links, and lossless `mpv` playback |
 | **`egfx-browser`** | [`apps/egfx-browser`](apps/egfx-browser) | [emacs-gfx/egfx-browser](https://github.com/emacs-gfx/egfx-browser) | Cross-platform native OS WebView browser mounted inside Emacs windows with Safari-style single-row compact tabs by default (`'compact`, plus `'sidebar`, `'popover`, `'none`), neutral default web fonts (`nil`; opt-in custom Latin/CJK typography), Link Hints, Edit with Emacs, Reader mode, SQLite history, adblock, and multi-profile isolation |
-| **`egaf-monitor`** | [`apps/egaf-monitor`](apps/egaf-monitor) | Monorepo & egfx Archive | Adaptive desktop Activity Monitor (`M-x egaf-monitor`) and docked sidebar (`M-x egaf-monitor-sidebar`) for OS processes, memory, disk volumes, network throughput, and Emacs internals, built declaratively on `egaf` in ~587 SLOC of UI code |
 
 ### Game Ecosystem (`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games))
 
@@ -91,7 +102,7 @@ All six layered game packages project together to **[emacs-gfx/egfx-games](https
 | **L2 Runtime** | **`egfx-doom`** | [`games/egfx-doom`](games/egfx-doom) | Native C 3D DOOM / *Freedoom* (Phase 1 & Phase 2) FPS host with Pointer Lock mouse turning, Gamepad, pure-C MUS/FM (OPL2-style) background music + 16-channel DMX digital SFX, `-file` PWAD loading (`egfx-doom-play-pwad`), and 1-click *Freedoom* WAD download |
 | **L2 Runtime** | **`egfx-tyrian`** | [`games/egfx-tyrian`](games/egfx-tyrian) | Zero-SDL native C **OpenTyrian** vertical shoot-'em-up host over `egfx_abi.h` v3 with crisp 320×200 VGA output, authentic AdLib OPL2 FM music & digital SFX over `egfx-audio`, keyboard + mouse + Gamepad, and 1-click freeware Tyrian 2.1 data installer |
 | **L2 Runtime** | **`egfx-bevy`** | [`games/egfx-bevy`](games/egfx-bevy) | Zero-copy Rust Bevy 0.15 ECS 3D host featuring playable 5+ stage arcade game *Prism Orbit* (`M-x egfx-bevy-play`) with camera-relative controls, combo crystals, crimson sentinels, and real-time Emacs ECS level editing (`*egfx-bevy-ecs*`) |
-| **L3 Hub** | **`egfx-arcade`** | [`games/egfx-arcade`](games/egfx-arcade) | **EGFX ARCADE** unified 26-title bilingual GPU cover-wall launcher with integrated GPU top bar, category filters, instant search, favorites, real playtime tracking, decoupled Boss Key, and built-in WebGL2/WASM runner (fixed-port `47890` COOP/COEP localhost server with 1-click offline archive installer for open-source HTML5/WASM titles, HTTP `Range`, `.gz`/`.br`, and persistent `localStorage`/`IndexedDB`) |
+| **L3 Hub** | **`egfx-arcade`** | [`games/egfx-arcade`](games/egfx-arcade) | **EGFX ARCADE** unified 26-title bilingual GPU cover-wall launcher built on `egaf`, with category filters, instant search, favorites, real playtime tracking, decoupled Boss Key, and built-in WebGL2/WASM runner (fixed-port `47890` COOP/COEP localhost server with 1-click offline archive installer) |
 
 ## Quick Start
 
@@ -105,9 +116,12 @@ Install any package directly with Emacs's built-in `package.el` from **`https://
              '("egfx" . "https://emacs-gfx.github.io/packages/") t)
 (package-initialize)
 ;; M-x package-refresh-contents RET
-;; M-x package-install RET egfx-browser RET   ;; native browser (+ egfx)
-;; M-x package-install RET egfx-arcade RET    ;; full game suite (+ egfx/audio/wgpu/game/retro/doom/tyrian)
-;; M-x egfx-install-all-native RET            ;; 1-click install all SHA-256 verified prebuilt native modules
+;; M-x package-install RET egaf-mesh RET      ;; multi-host workspace (+ egfx, egaf, egfx-mesh)
+;; M-x package-install RET egaf-monitor RET   ;; native GPU Activity Monitor (+ egfx, egaf)
+;; M-x package-install RET egaf-ncm RET       ;; NetEase Cloud Music GPU client (+ egfx, egaf)
+;; M-x package-install RET egfx-browser RET   ;; native OS WebView browser (+ egfx)
+;; M-x package-install RET egfx-arcade RET    ;; full 60 FPS game suite
+;; M-x egfx-install-all-native RET            ;; 1-click install all SHA-256 verified prebuilt binaries
 ```
 
 ### Option 2: Build from Monorepo Source
@@ -116,36 +130,32 @@ Install any package directly with Emacs's built-in `package.el` from **`https://
 git clone https://github.com/emacs-gfx/emacs-gfx.git
 cd emacs-gfx
 make native
+make autoloads
 make check
 ```
 
 ```elisp
-;; Core engine + native browser:
-(add-to-list 'load-path "/path/to/emacs-gfx/packages/egfx")
-(add-to-list 'load-path "/path/to/emacs-gfx/apps/egfx-browser")
-(require 'egfx)
-(require 'egfx-browser)
-
-;; Optional: add the game ecosystem and launch EGFX ARCADE:
-(dolist (dir '("packages/egfx-audio" "packages/egfx-wgpu"
-               "games/egfx-game" "games/egfx-retro"
-               "games/egfx-doom" "games/egfx-bevy" "games/egfx-arcade"))
-  (add-to-list 'load-path (expand-file-name dir "/path/to/emacs-gfx")))
-(require 'egfx-arcade)
-;; M-x egfx-arcade
+;; Load all 15 workspace packages lazily with zero eager startup cost:
+(load "~/.cache/emacs-gfx/dev-autoloads.el")
+;; M-x egaf-mesh-sidebar  ;; multi-host persistent workspace sidebar
+;; M-x egaf-monitor       ;; cross-host Activity Monitor
+;; M-x egaf-ncm           ;; NetEase Cloud Music GPU client
+;; M-x egfx-browser-open  ;; native OS WebView browser
+;; M-x egfx-arcade        ;; 26-title GPU game launcher
 ```
 
-### Diagnostics, Demos & Local Data Paths
+### Diagnostics & Local Data Paths
 
 - **Diagnostics**: Run `M-x egfx-doctor`, `M-x egfx-audio-doctor`, `M-x egfx-wgpu-doctor`, `M-x egfx-browser-doctor`, `M-x egfx-retro-doctor`, or `M-x egfx-doom-doctor` inside GUI Emacs.
-- **Interactive Showcases**: Load `packages/egfx/examples/egfx-hero-showcase.el` (`M-x egfx-hero-showcase`), run `M-x egfx-wgpu-demo`, `M-x egfx-game-starlight-play`, `M-x egfx-game-neon-play`, `M-x egfx-bevy-play`, or launch `M-x egfx-arcade`.
-- **Local storage**: Prebuilt binaries live in `~/.cache/emacs-gfx/native/`; user data lives under `~/.emacs.d/egfx-browser/profile/`, `~/.emacs.d/egfx-game/`, `~/.emacs.d/egfx-retro/`, `~/.emacs.d/egfx-doom/`, and `~/.emacs.d/egfx-arcade/library.json`.
+- **Local storage**: Prebuilt binaries (`egfx`, `egfx-meshd`, `egfx-browser`, etc.) live in `~/.cache/emacs-gfx/native/`; user data lives under `~/.emacs.d/egfx-browser/profile/`, `~/.emacs.d/egfx-game/`, `~/.emacs.d/egfx-retro/`, `~/.emacs.d/egfx-doom/`, and `~/.emacs.d/egfx-arcade/library.json`.
 
 ## Documentation & Contributing
 
 - **Online Manual & Showcase**: [https://emacs-gfx.github.io](https://emacs-gfx.github.io) (English & 简体中文)
 - **egfx Package Archive**: [https://emacs-gfx.github.io/packages/](https://emacs-gfx.github.io/packages/)
-- **EGAF GUI Application Guide**: [Building GUI Applications with EGAF](docs/building-egaf-apps.md) · [`packages/egaf`](packages/egaf) · [`apps/egaf-monitor`](apps/egaf-monitor)
+- **EGAF GUI Framework & Emacs Fusion**: [EGAF Manual](https://emacs-gfx.github.io/egaf/) · [Building GUI Applications with EGAF](docs/building-egaf-apps.md)
+- **Multi-Host Persistent Workspace**: [egfx-mesh & egaf-mesh Manual](https://emacs-gfx.github.io/egfx-mesh/)
+- **Native Browser Guide**: [egfx-browser Manual](https://emacs-gfx.github.io/egfx-browser/)
 - **Game Ecosystem Guide**: [Game Ecosystem & EGFX ARCADE](https://emacs-gfx.github.io/game-ecosystem/) · [Building Games with `egfx-game`](https://emacs-gfx.github.io/egfx-game/) · [Adding Games to EGFX ARCADE](docs/adding-games.md)
 - **Native Provider Guide (C / Rust)**: [Native Providers](https://emacs-gfx.github.io/native-providers/)
 - **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for monorepo layout, checks (`make check`, `make archive`, `make site-build`), and commit conventions.

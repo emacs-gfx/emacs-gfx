@@ -47,6 +47,14 @@ export default defineConfig({
           ],
         },
         {
+          label: 'Frameworks & Workspace',
+          translations: { 'zh-CN': '应用框架与多机工作区' },
+          items: [
+            { slug: 'egaf' },
+            { slug: 'egfx-mesh' },
+          ],
+        },
+        {
           label: 'Applications',
           translations: { 'zh-CN': '原生应用' },
           items: [

@@ -3,7 +3,7 @@ title: Introduction & Installation
 description: Overview of the Emacs GFX ecosystem, egfx package archive, prebuilt native binaries, and source builds.
 ---
 
-**Emacs GFX (`egfx`)** is an independent, modern native graphics engine and OS child-view container host for stock **GNU Emacs 29.1+**.
+**Emacs GFX (`egfx`)** is an independent, modern native graphics engine, declarative GPU GUI framework (`egaf`), multi-host persistent workspace (`egfx-mesh`), and OS child-view container host for stock **GNU Emacs 29.1+**.
 
 Every package in this organization requires only stock GNU Emacs 29.1+ with zero external UI framework dependencies and zero OpenGL. Native rendering runs exclusively on each operating system's modern graphics stack:
 
@@ -15,27 +15,33 @@ Every package in this organization requires only stock GNU Emacs 29.1+ with zero
 
 ## Packages & Projected Repositories
 
-Development takes place in the [`emacs-gfx/emacs-gfx`](https://github.com/emacs-gfx/emacs-gfx) monorepo and projects automatically to five read-only standalone repositories:
+Development takes place in the [`emacs-gfx/emacs-gfx`](https://github.com/emacs-gfx/emacs-gfx) monorepo and projects automatically to ten read-only standalone repositories:
 
 ### Core Infrastructure (`packages/`)
 
-- **[`egfx`](https://github.com/emacs-gfx/egfx)**: Pure-Elisp 60 FPS GPU canvas (`egfx-canvas`), retained native SDF scene engine (`egfx-scene-apply`), floating child-frame occlusion hole-punching, relative Pointer Lock, native Gamepad, `< 1 ms` OS pipe events, versioned C Provider ABI (`egfx_abi.h` v3), and 1-click prebuilt module downloader (`egfx-install-native`).
+- **[`egfx`](https://github.com/emacs-gfx/egfx)**: Pure-Elisp 60/120 FPS GPU canvas (`egfx-canvas`), retained native SDF scene engine (`egfx-scene-apply`), built-in 120 FPS GPU terminal (`egfx-term`), native OS IME anchoring, floating child-frame occlusion hole-punching (`ace-window` / `avy`), relative Pointer Lock, native Gamepad, `< 1 ms` OS pipe events, versioned C Provider ABI (`egfx_abi.h` v3), and 1-click prebuilt binary installer (`egfx-install-all-native`).
+- **[`egaf`](https://github.com/emacs-gfx/egaf)**: Five-layer declarative GPU GUI framework with OKLCH host-theme fusion, **Spatial Text-Canvas Isomorphism (`egaf-dom`)** (zero-adapter `isearch`/`swiper`/`avy`/`C-x C-q` live editing), and headless Elisp programmability (`egaf-emacs`). See [EGAF Manual](/egaf/).
+- **[`egfx-mesh`](https://github.com/emacs-gfx/egfx-mesh)**: Multi-host persistent workspace kernel backed by Rust `egfx-meshd` (prebuilt for 5 platforms): persistent 120 FPS GPU terminals that survive Emacs restarts, zero-freeze `/mesh:` native Dired, and SSH/P2P auto-bootstrap. See [egfx-mesh Manual](/egfx-mesh/).
 - **[`egfx-audio`](https://github.com/emacs-gfx/egfx-audio)**: Zero-dependency OS-native streaming PCM & 32-voice BGM/SFX audio mixer (CoreAudio, WinMM, PulseAudio).
 - **[`egfx-wgpu`](https://github.com/emacs-gfx/egfx-wgpu)**: Zero-copy Rust `wgpu` direct-GPU provider with WGSL shader hot-reload, PNG textures, 16K instanced 2D Sprite Batch, 3D depth mesh pipeline, non-blocking presentation, and CRT/Bloom/Vignette Post-FX.
 
 ### Applications (`apps/`)
 
+- **[`egaf-mesh`](https://github.com/emacs-gfx/egaf-mesh)**: Dockable Left/Right multi-host workspace sidebar (`M-x egaf-mesh-sidebar`) and full workbench (`M-x egaf-mesh`) for persistent terminals, `/mesh:` Dired, and remote Web services.
+- **[`egaf-monitor`](https://github.com/emacs-gfx/egaf-monitor)**: Cross-host adaptive Activity Monitor (`M-x egaf-monitor` & `M-x egaf-monitor-sidebar`) for local and remote OS processes, memory, disks, network, and Emacs internals.
+- **[`egaf-ncm`](https://github.com/emacs-gfx/egaf-ncm)**: NetEase Cloud Music 3.x native GPU desktop client (`M-x egaf-ncm`), mini-player sidebar, headless Elisp API, `transient` panel, `mode-line` synced lyrics, and lossless `mpv` playback.
 - **[`egfx-browser`](https://github.com/emacs-gfx/egfx-browser)**: Cross-platform native GUI web browser mounted inside Emacs windows via `egfx`'s GPU-less native container host.
 
 ### Game Ecosystem (`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games))
 
-All five layered game packages project together into **[`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games)**:
+All six layered game packages project together into **[`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games)**:
 
-- **`egfx-game`** (L1): 60 Hz 2D GPU game framework (zero-allocation Sprite Batcher, Sprite Atlases, Tiled `.tmj` tilemaps, collisions, particles, JSON saves, live-coding hot-reload, `M-x egfx-new-game`), shared modal controls & arrow-first keybinding manager (`K`), and built-in 3-world pixel platformer *Starlight Meadow*.
-- **`egfx-retro`** (L2): Native Libretro console host (`mGBA`, `Snes9x`, `FCEUmm`, `TIC-80`, `WASM-4`, `2048`) with 1-click core/game installer (*Celeste Classic*, *Apotris*), 4-port Gamepad, TIFF save thumbnails, and rewind.
-- **`egfx-doom`** (L2): Native C 3D DOOM / *Freedoom* FPS host with Pointer Lock mouse turning, Gamepad, 16-channel DMX digital SFX, and 1-click *Freedoom* WAD download.
-- **`egfx-bevy`** (L2): Zero-copy Rust Bevy 0.15 ECS 3D host linking `egfx-wgpu-core` with a live Emacs ECS entity inspector.
-- **`egfx-arcade`** (L3): **EGFX ARCADE** unified GPU cover-wall launcher with integrated 62 px GPU top navigation bar, category filters, instant search, favorites, built-in WebGL2/WASM runner (over optional `egfx-browser` with pure-Elisp COOP/COEP localhost server), and global mute/hide.
+- **`egfx-game`** (L1): 60 Hz 2D GPU game framework (Sprite Batcher, Sprite Atlases, Tiled `.tmj` tilemaps, collisions, particles, JSON saves, live-coding hot-reload, `M-x egfx-new-game`), shared modal controls & keybinding manager (`K`), and built-in games *Starlight Meadow* and *Neon Survivors*.
+- **`egfx-retro`** (L2): Native Libretro console host (12 official cores, 9 open-source games with 1-click installer), 4-port Gamepad, TIFF save thumbnails, and rewind.
+- **`egfx-doom`** (L2): Native C 3D DOOM / *Freedoom* FPS host with Pointer Lock mouse turning, Gamepad, pure-C MUS/FM music + 16-channel DMX digital SFX, and 1-click *Freedoom* WAD download.
+- **`egfx-tyrian`** (L2): Zero-SDL native C **OpenTyrian** shoot-'em-up host over `egfx_abi.h` v3 with authentic OPL2 FM audio and 1-click freeware data installer.
+- **`egfx-bevy`** (L2): Zero-copy Rust Bevy 0.15 ECS 3D host featuring *Prism Orbit* and live Emacs ECS entity inspector.
+- **`egfx-arcade`** (L3): **EGFX ARCADE** unified 26-title bilingual GPU cover-wall launcher built on `egaf`, with category filters, instant search, favorites, real playtime tracking, and built-in WebGL2/WASM runner.
 
 ## Relationship with ETAF
 
@@ -45,7 +51,7 @@ Emacs GFX has zero dependency on [ETAF](https://etaf.top/). It is built for all 
 
 ### Option 1: egfx Package Archive (Recommended)
 
-Emacs GFX publishes the `egfx` package archive (`package.el`) at **[`https://emacs-gfx.github.io/packages/`](https://emacs-gfx.github.io/packages/)**. Paired with `M-x egfx-install-native`, it installs Elisp packages and SHA-256 verified prebuilt native binaries with zero local C or Rust compiler required:
+Emacs GFX publishes the `egfx` package archive (`package.el`) at **[`https://emacs-gfx.github.io/packages/`](https://emacs-gfx.github.io/packages/)**. Paired with `M-x egfx-install-all-native`, it installs Elisp packages and SHA-256 verified prebuilt native binaries (including `egfx-meshd`) with zero local C or Rust compiler required:
 
 ```elisp
 (require 'package)
@@ -58,12 +64,15 @@ Then inside GUI Emacs:
 
 ```elisp
 M-x package-refresh-contents
-M-x package-install RET egfx-browser RET   ;; native browser (+ egfx)
-M-x package-install RET egfx-arcade RET    ;; full game suite (+ dependencies)
-M-x egfx-install-native                    ;; download prebuilt native dynamic modules
+M-x package-install RET egaf-mesh RET      ;; multi-host workspace (+ egfx, egaf, egfx-mesh)
+M-x package-install RET egaf-monitor RET   ;; cross-host Activity Monitor
+M-x package-install RET egaf-ncm RET       ;; NetEase Cloud Music GPU client
+M-x package-install RET egfx-browser RET   ;; native OS WebView browser
+M-x package-install RET egfx-arcade RET    ;; full 60 FPS game suite
+M-x egfx-install-all-native                ;; download all prebuilt native modules & egfx-meshd
 ```
 
-`egfx-install-native` fetches prebuilt modules for macOS (`arm64` / `x86_64`), Linux (`x86_64` / `arm64`), and Windows (`x86_64`), verifies SHA-256 digests, ad-hoc signs them on macOS, and caches them under `~/.cache/emacs-gfx/native/`.
+`egfx-install-all-native` fetches prebuilt artifacts for macOS (`arm64` / `x86_64`), Linux (`x86_64` / `arm64`), and Windows (`x86_64`), verifies SHA-256 digests, ad-hoc signs them on macOS, and caches them under `~/.cache/emacs-gfx/native/`.
 
 ### Option 2: Build from Source
 
@@ -73,23 +82,14 @@ Clone the monorepo (recommended for contributors) or individual standalone repos
 git clone https://github.com/emacs-gfx/emacs-gfx.git
 cd emacs-gfx
 make native
+make autoloads
 make check
 ```
 
-Add the packages to your Emacs `init.el`:
+Add the lazy autoloads file to your Emacs `init.el`:
 
 ```elisp
-(add-to-list 'load-path "/path/to/emacs-gfx/packages/egfx")
-(add-to-list 'load-path "/path/to/emacs-gfx/apps/egfx-browser")
-(require 'egfx)
-(require 'egfx-browser)
-
-;; Optional: load the full game ecosystem
-(dolist (dir '("packages/egfx-audio" "packages/egfx-wgpu"
-               "games/egfx-game" "games/egfx-retro"
-               "games/egfx-doom" "games/egfx-bevy" "games/egfx-arcade"))
-  (add-to-list 'load-path (expand-file-name dir "/path/to/emacs-gfx")))
-(require 'egfx-arcade)
+(load "~/.cache/emacs-gfx/dev-autoloads.el")
 ```
 
 #### Source Build Prerequisites
@@ -97,11 +97,11 @@ Add the packages to your Emacs `init.el`:
 - **macOS**: Xcode Command Line Tools (`Metal.framework`, `CoreText`, `AudioToolbox`, and `WebKit.framework` ship with macOS).
 - **Linux**: C11 compiler (`gcc` or `clang`) and Emacs 29.1+ headers. Vulkan, Pango, GdkPixbuf, PulseAudio, and WebKitGTK load dynamically via `dlopen` at runtime — no `-dev` graphics headers are required.
 - **Windows**: MinGW-w64 `gcc` and Edge WebView2 Runtime (preinstalled on Windows 10/11).
-- **Optional Rust crates (`egfx-wgpu`, `egfx-bevy`)**: Rust `cargo` toolchain when compiling from source.
+- **Optional Rust crates (`egfx-mesh`, `egfx-wgpu`, `egfx-bevy`)**: Rust `cargo` toolchain only when compiling from source.
 
-## Verify Installation & Interactive Demos
+## Verify Installation & Interactive Entrypoints
 
-Run the package diagnostics inside GUI Emacs to check native GPU acceleration, display scale factor, `< 1 ms` OS pipe wakeup, audio sinks, and module readiness:
+Run package diagnostics inside GUI Emacs to check native GPU acceleration, display scale factor, `< 1 ms` OS pipe wakeup, audio sinks, and module readiness:
 
 ```elisp
 M-x egfx-doctor
@@ -112,9 +112,11 @@ M-x egfx-retro-doctor
 M-x egfx-doom-doctor
 ```
 
-Try the live demos right away:
+Launch core apps right away:
 
-- `M-x egfx-hero-showcase` (from `packages/egfx/examples/egfx-hero-showcase.el`) — the draggable architecture graph & 60 FPS GPU spectrum shown on the homepage
+- `M-x egaf-mesh-sidebar` — open the dockable multi-host persistent workspace sidebar
+- `M-x egaf-monitor` — open the cross-host GPU Activity Monitor
+- `M-x egaf-ncm` — open the NetEase Cloud Music 3.x GPU desktop client
 - `M-x egfx-browser-open` — open any URL inside a native OS WebView buffer
 - `M-x egfx-arcade` — open the **EGFX ARCADE** cover-wall launcher
 
@@ -122,7 +124,7 @@ Try the live demos right away:
 
 | Data | Default Path | Customization Variable |
 | --- | --- | --- |
-| Prebuilt native modules | `~/.cache/emacs-gfx/native/<pkg>/<ver>/` | `XDG_CACHE_HOME` |
+| Prebuilt native modules & `egfx-meshd` | `~/.cache/emacs-gfx/native/<pkg>/<ver>/` | `XDG_CACHE_HOME` |
 | `egfx-browser` profiles & SQLite DB | `~/.emacs.d/egfx-browser/profile/` | `egfx-browser-profile-directory` |
 | `egfx-browser` downloads | `~/Downloads/` | `egfx-browser-download-directory` |
 | Game keybindings & `egfx-game` saves | `~/.emacs.d/egfx-game/keybindings.json` | `egfx-game-keys-file` |
