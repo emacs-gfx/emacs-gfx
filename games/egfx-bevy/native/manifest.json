@@ -12,7 +12,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-darwin-arm64.dylib"
           ],
-          "sha256": "7f734595170ecdd1775e43afbe43e28862e1e4918bbcb71b1bd5f803a966f8f9",
+          "sha256": "6ef6ebc5c0c171f2c459028f9617624bce3a0643e6e8067dd62f8a663cfe2fa8",
           "size": 6014776
         },
         "darwin-x86_64": {
@@ -20,7 +20,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-darwin-x86_64.dylib"
           ],
-          "sha256": "ef998ac09aad98e8a8a1a74e5f790dc95f36869614bd10778ff308f61d3bc53d",
+          "sha256": "a33445d3935b344aea1838ceb81b5fa1a41a3f4d646e6b5960cd2d7b7fd6d83f",
           "size": 5963392
         },
         "linux-arm64": {
@@ -44,7 +44,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-windows-x86_64.dll"
           ],
-          "sha256": "4980dc92840a2c8cf1f25e12a061ab0f44dd2b1df6a859590c869e49675acd8d",
+          "sha256": "bfcee5d1f16ce9dbe11f2e19d4c484ed12cd2d6f5179141ee206d8f61715974b",
           "size": 11452855
         }
       }
