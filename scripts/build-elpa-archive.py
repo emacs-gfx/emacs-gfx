@@ -1089,9 +1089,9 @@ def verify_clean_install(out_dir: Path, emacs: str) -> None:
         byte-compile-error-on-warn nil)
   (package-initialize)
   (package-refresh-contents)
-  (dolist (pkg '(egfx-browser egaf-monitor egaf-mesh egfx-arcade egfx-bevy))
+  (dolist (pkg '(egfx-browser egaf-monitor egaf-mesh egaf-netease egfx-arcade egfx-bevy))
     (package-install pkg))
-  (dolist (feat '(egfx egaf egfx-mesh egfx-audio egfx-wgpu egfx-browser egaf-monitor egaf-mesh egfx-game egfx-retro egfx-doom egfx-tyrian egfx-bevy egfx-arcade))
+  (dolist (feat '(egfx egaf egfx-mesh egfx-audio egfx-wgpu egfx-browser egaf-monitor egaf-mesh egaf-netease egfx-game egfx-retro egfx-doom egfx-tyrian egfx-bevy egfx-arcade))
     (require feat))
   (princ (format "VERIFIED_ELPA_OK: %d packages installed & loaded\\n"
                  (length package-activated-list))))

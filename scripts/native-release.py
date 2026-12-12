@@ -296,11 +296,12 @@ def build_package(package: str, output: Path, emacs: str, arch: str | None = Non
         audio_dir = str(workspace_layout.package_path(ROOT, "egfx-audio") / "native")
         if is_binary and spec.get("rust"):
             built = Path(tmp) / f"{module_name}{suffix}"
-            env["CARGO_TARGET_DIR"] = str(Path(tmp) / "cargo-target")
+            cargo_dir = (Path(tmp) / "cargo-target").as_posix()
+            env["CARGO_TARGET_DIR"] = cargo_dir
             cmd = [
                 "make", "-C", str(native_src), "PROFILE=release",
-                f"CARGO_TARGET_DIR={env['CARGO_TARGET_DIR']}",
-                f"DEST_BIN={built}",
+                f"CARGO_TARGET_DIR={cargo_dir}",
+                f"DEST_BIN={built.as_posix()}",
             ]
             if arch and sys.platform == "darwin":
                 cmd.append(f"ARCH={arch}")

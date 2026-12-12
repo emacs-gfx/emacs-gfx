@@ -52,6 +52,7 @@ endif
 BUILT_BIN   := $(CARGO_TARGET_DIR)/$(TARGET_SUBDIR)$(RUST_PROFILE_DIR)/egfx-meshd$(EXE_EXT)
 DEFAULT_DEST := ../native/egfx-meshd$(EXE_EXT)
 DEST_BIN    ?= $(DEFAULT_DEST)
+DEST_BIN_POSIX := $(subst \,/,$(DEST_BIN))
 BROWSER_DIR := ../../../apps/egfx-browser
 COMPAT_BIN  := $(BROWSER_DIR)/native/egfx-browserd$(EXE_EXT)
 
@@ -61,13 +62,13 @@ all: build
 
 build:
 	$(CARGO) build $(CARGO_FLAGS)
-	mkdir -p "$(dir $(DEST_BIN))"
-	rm -f "$(DEST_BIN).tmp"
-	cp "$(BUILT_BIN)" "$(DEST_BIN).tmp"
-	chmod 755 "$(DEST_BIN).tmp"
-	@if [ "$(UNAME)" = "Darwin" ]; then codesign --force --sign - "$(DEST_BIN).tmp" >/dev/null 2>&1 || true; fi
-	mv -f "$(DEST_BIN).tmp" "$(DEST_BIN)"
-	@if [ "$(DEST_BIN)" = "$(DEFAULT_DEST)" ] && [ -d "$(BROWSER_DIR)" ]; then \
+	mkdir -p "$(dir $(DEST_BIN_POSIX))"
+	rm -f "$(DEST_BIN_POSIX).tmp"
+	cp "$(BUILT_BIN)" "$(DEST_BIN_POSIX).tmp"
+	chmod 755 "$(DEST_BIN_POSIX).tmp"
+	@if [ "$(UNAME)" = "Darwin" ]; then codesign --force --sign - "$(DEST_BIN_POSIX).tmp" >/dev/null 2>&1 || true; fi
+	mv -f "$(DEST_BIN_POSIX).tmp" "$(DEST_BIN_POSIX)"
+	@if [ "$(DEST_BIN_POSIX)" = "$(DEFAULT_DEST)" ] && [ -d "$(BROWSER_DIR)" ]; then \
 		mkdir -p "$(BROWSER_DIR)/native"; \
 		rm -f "$(COMPAT_BIN).tmp"; \
 		cp "$(BUILT_BIN)" "$(COMPAT_BIN).tmp"; \
@@ -75,7 +76,7 @@ build:
 		if [ "$(UNAME)" = "Darwin" ]; then codesign --force --sign - "$(COMPAT_BIN).tmp" >/dev/null 2>&1 || true; fi; \
 		mv -f "$(COMPAT_BIN).tmp" "$(COMPAT_BIN)"; \
 	fi
-	@echo "Built $(DEST_BIN)"
+	@echo "Built $(DEST_BIN_POSIX)"
 
 test:
 	$(CARGO) test

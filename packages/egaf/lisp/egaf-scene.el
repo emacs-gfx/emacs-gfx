@@ -2223,7 +2223,7 @@ back to `egaf--scene-flush' to pin sticky headers cleanly.  When SKIP-COORDS
 is non-nil, defers child screen-coord recalculation for lazy pointer sync."
   (when-let* ((canvas (and canvas (egfx-live-p canvas) canvas))
               (info (gethash scroll-id (egaf--scene-scroll-groups scene)))
-              (_ (not (plist-get info :has-sticky)))
+              ((not (plist-get info :has-sticky)))
               (gid (plist-get info :gid))
               (parent (plist-get info :parent))
               (clip (plist-get info :clip))

@@ -1311,7 +1311,7 @@ rest of the application tree.  Returns non-nil on success."
   (when-let* ((vr (and (egaf-lbox-p slb) (egaf-lbox-virtual-range slb)))
               (vcontent (car (egaf-lbox-children slb)))
               (total (plist-get vr :total))
-              (_ (> total 0)))
+              ((> total 0)))
     (let* ((node (egaf-lbox-node slb))
            (path-key (egaf-lbox-key slb))
            (box-w (egaf-lbox-w slb))
