@@ -1,0 +1,47 @@
+[package]
+name = "egfx-mesh-kernel"
+version = "2.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Emacs Mesh Runtime Kernel: multi-node P2P fabric, persistent VT100 PTY & AI Agent supervisor, anti-TRAMP CAS virtual filesystem, shared-identity web host, terminal-browser bridge, Browser Eye, and unified Attention Inbox."
+
+[[bin]]
+name = "egfx-meshd"
+path = "src/main.rs"
+
+[lib]
+name = "egfx_mesh_kernel"
+path = "src/lib.rs"
+
+[dependencies]
+blake2 = "0.10"
+flate2 = "1.0"
+hmac = "0.12"
+libc = "0.2"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+tokio = { version = "1.40", features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+ureq = { version = "2.10", default-features = false, features = [
+    "gzip",
+    "socks-proxy",
+    "tls",
+] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

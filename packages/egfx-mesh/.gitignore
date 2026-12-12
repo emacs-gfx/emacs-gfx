@@ -1,0 +1,8 @@
+*.elc
+*.eln
+**/kernel/target/
+**/native/egfx-meshd
+**/native/egfx-meshd.exe
+native/egfx-meshd
+native/egfx-meshd.exe
+kernel/target/

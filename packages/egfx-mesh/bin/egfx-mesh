@@ -1,0 +1,17 @@
+#!/bin/sh
+# Unified CLI entrypoint for the Emacs Mesh Runtime Kernel (`egfx-meshd`).
+set -e
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PKG_ROOT=$(CDPATH= cd -- "$SELF_DIR/.." && pwd)
+
+for CAND in \
+  "$PKG_ROOT/native/egfx-meshd" \
+  "$PKG_ROOT/native/egfx-meshd.exe" \
+  "$PKG_ROOT/../../apps/egfx-browser/native/egfx-browserd"; do
+  if [ -x "$CAND" ]; then
+    exec "$CAND" ctl "$@"
+  fi
+done
+
+echo "egfx-mesh: native/egfx-meshd binary not found (run: make -C packages/egfx-mesh native)" >&2
+exit 1

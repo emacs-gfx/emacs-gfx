@@ -1,0 +1,286 @@
+;;; egfx-mesh-tests.el --- ERT suite for egfx-mesh -*- lexical-binding: t; -*-
+
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'ert)
+(require 'egfx-mesh)
+
+(defmacro egfx-mesh-test--with-daemon (&rest body)
+  "Run BODY against an isolated temporary `egfx-meshd' instance."
+  (declare (indent 0))
+  `(let* ((tmp-root (make-temp-file "egfx-mesh-ert-" t))
+          (rdir (expand-file-name "runtime" tmp-root))
+          (sdir (expand-file-name "store" tmp-root))
+          (vdir (expand-file-name "shadow" tmp-root))
+          (egfx-mesh-shadow-directory vdir)
+          (process-environment
+           (append (list (concat "EGFX_BROWSER_RUNTIME_DIR=" rdir)
+                         (concat "EGFX_BROWSER_STORE_DIR=" sdir)
+                         "EGFX_BROWSER_WATCHDOG_SEC=0.25")
+                   process-environment)))
+     (unwind-protect
+         (progn
+           (when (and (fboundp 'egfx-mesh-connected-p)
+                      (egfx-mesh-connected-p))
+             (delete-process (get-process "egfx-mesh")))
+           ,@body)
+       (ignore-errors
+         (when-let* ((p (get-process "egfx-mesh")))
+           (delete-process p)))
+       (ignore-errors
+         (let ((bf (expand-file-name "broker.json" rdir)))
+           (when (file-exists-p bf)
+             (let* ((obj (json-parse-string
+                          (with-temp-buffer (insert-file-contents bf) (buffer-string))
+                          :object-type 'alist))
+                    (pid (alist-get 'pid obj)))
+               (delete-file bf)
+               (when (integerp pid)
+                 (signal-process pid 'TERM))))))
+       (dolist (b '("*Mesh Nodes*" "*Mesh Routes*" "*Mesh Browser Eye*"
+                    "*Mesh Inbox*" "*Mesh Search*"))
+         (when (get-buffer b) (kill-buffer b)))
+       (ignore-errors (delete-directory tmp-root t)))))
+
+(ert-deftest egfx-mesh-test-public-commands-and-zero-global-keymap-pollution ()
+  "Verify public commands exist and do not bind keys in `global-map'."
+  (dolist (cmd '(egfx-mesh-connect
+                 egfx-mesh-disconnect
+                 egfx-mesh-nodes
+                 egfx-mesh-route-add
+                 egfx-mesh-route-remove
+                 egfx-mesh-routes
+                 egfx-mesh-show
+                 egfx-mesh-eye
+                 egfx-mesh-shell
+                 egfx-mesh-agent
+                 egfx-mesh-term-list
+                 egfx-mesh-find-file
+                 egfx-mesh-rg
+                 egfx-mesh-inbox
+                 egfx-mesh-inbox-next
+                 egfx-mesh-mount-port
+                 egfx-mesh-unmount-port
+                 egfx-mesh-start-service
+                 egfx-mesh-broadcast
+                 egfx-mesh-beam
+                 egfx-mesh-clip-push
+                 egfx-mesh-clip-pull
+                 egfx-mesh-page-to-agent
+                 egfx-mesh-term-scroll-up
+                 egfx-mesh-term-scroll-down
+                 egfx-mesh-term-scroll-bottom
+                 egfx-mesh-file-show
+                 egfx-mesh-file-beam
+                 egfx-mesh-dired
+                 egfx-mesh-term-search-history
+                 egfx-mesh-send-context))
+    (should (commandp cmd))
+    (should-not (where-is-internal cmd (list (current-global-map))))))
+
+(ert-deftest egfx-mesh-test-live-kernel-pty-vfs-routes-eye-and-inbox ()
+  "Verify end-to-end Emacs <-> Rust `egfx-meshd' PTY, CAS VFS, routes, Eye & Inbox."
+  (skip-unless (egfx-mesh-cli-path))
+  (egfx-mesh-test--with-daemon
+    (should (egfx-mesh-ensure-connected t))
+    ;; 1. Multi-node telemetry & smart domain/CIDR routing rules
+    (let ((tel (egfx-mesh-nodes)))
+      (should (alist-get 'ok tel))
+      (should (>= (length (alist-get 'nodes tel)) 1)))
+    (let ((rt (egfx-mesh-route-add "10.0.0.0/8" "windows" "SDP Intranet")))
+      (should (alist-get 'ok rt))
+      (should (string-prefix-p "socks5h://127.0.0.1:" (alist-get 'router_proxy rt))))
+    (should (= (alist-get 'count (egfx-mesh-routes)) 1))
+    (egfx-mesh-route-remove "10.0.0.0/8")
+    (should (= (alist-get 'count (egfx-mesh-routes)) 0))
+
+    ;; 2. Persistent VT-grid PTY + Agent approval -> Inbox approve roundtrip
+    (let ((abuf (egfx-mesh-open-pty
+                 "local" "ert_agent" "codex"
+                 "printf 'Allow bash test? [y/n]\\n'; read ans; printf 'ANS=%s\\n' \"$ans\"; sleep 1"
+                 temporary-file-directory t)))
+      (unwind-protect
+          (progn
+            (let ((dl (+ (float-time) 3.0))
+                  (blocked nil))
+              (while (and (not blocked) (< (float-time) dl))
+                (accept-process-output nil 0.04)
+                (let ((ib (egfx-mesh-inbox-refresh)))
+                  (when (> (or (alist-get 'blocked_count ib) 0) 0)
+                    (setq blocked ib)))))
+            (let ((ib-buf (egfx-mesh-inbox)))
+              (with-current-buffer ib-buf
+                (goto-char (point-min))
+                (forward-line 2)
+                ;; Approve `[y]` directly from the unified Inbox!
+                (egfx-mesh-inbox-approve)))
+            (let ((dl2 (+ (float-time) 3.0))
+                  (confirmed nil))
+              (while (and (not confirmed) (< (float-time) dl2))
+                (accept-process-output nil 0.04)
+                (let* ((sc (egfx-mesh-rpc-sync
+                            "pty.screen"
+                            '(("node" . "local") ("pty_id" . "ert_agent") ("since_gen" . 0))
+                            3.0))
+                       (rows (append (alist-get 'dirty_rows (alist-get 'screen sc)) nil)))
+                  (when (cl-some (lambda (r) (string-search "ANS=y" (or (alist-get 't r) "")))
+                                 rows)
+                    (setq confirmed t))))
+              (should confirmed)))
+        (ignore-errors
+          (egfx-mesh-rpc-sync
+           "pty.kill" '(("node" . "local") ("pty_id" . "ert_agent") ("remove" . t)) 3.0))
+        (when (buffer-live-p abuf) (kill-buffer abuf))))
+
+    ;; 3. Native `/mesh:<host>:<path>' handler (`Dired', `find-file', `save-buffer', `mkdir', `rename', `delete') & `rg'
+    (let* ((src-dir (make-temp-file "mesh-vfs-proj-" t))
+           (src-f (expand-file-name "demo.el" src-dir))
+           (mesh-dir (concat "/mesh:local:" src-dir))
+           (mesh-f (concat "/mesh:local:" src-f)))
+      (unwind-protect
+          (progn
+            (write-region ";; line 1\n(defun mesh-v1 () 42)\n" nil src-f nil 'silent)
+            (should (file-exists-p mesh-f))
+            (should (file-directory-p mesh-dir))
+            (should (member "demo.el" (directory-files mesh-dir)))
+            ;; Open via `egfx-mesh-find-file' + edit + atomic save via `/mesh:' handler
+            (let ((fbuf (find-file-noselect mesh-f)))
+              (unwind-protect
+                  (with-current-buffer fbuf
+                    (should (string-search "mesh-v1" (buffer-string)))
+                    (goto-char (point-max))
+                    (insert ";; 中文同步测试\n")
+                    (save-buffer))
+                (when (buffer-live-p fbuf) (kill-buffer fbuf))))
+            (should (string-search "中文同步测试"
+                                   (with-temp-buffer
+                                     (insert-file-contents src-f)
+                                     (buffer-string))))
+            ;; Native `Dired' + `mkdir' + `rename-file' + `delete-file'
+            (let ((dbuf (dired-noselect mesh-dir)))
+              (unwind-protect
+                  (with-current-buffer dbuf
+                    (should (derived-mode-p 'dired-mode))
+                    (should (string-search "demo.el" (buffer-string))))
+                (when (buffer-live-p dbuf) (kill-buffer dbuf))))
+            (let ((sub-d (concat mesh-dir "/sub"))
+                  (ren-f (concat mesh-dir "/sub/renamed.el")))
+              (make-directory sub-d t)
+              (should (file-directory-p sub-d))
+              (rename-file mesh-f ren-f t)
+              (should (file-exists-p ren-f))
+              (delete-file ren-f)
+              (should-not (file-exists-p ren-f)))
+            (write-region "(defun mesh-v1 () 42)\n" nil src-f nil 'silent)
+            (let ((rg-res (egfx-mesh-rg "mesh-v1" "local" src-dir "*.el")))
+              (should (= (alist-get 'count rg-res) 1))))
+        (ignore-errors (delete-directory src-dir t))))
+
+    ;; 3b. Chinese UTF-8 input in terminal + `C-c @' context bus + `egfx-ctl' JSON RPC
+    (let ((cbuf (egfx-mesh-open-pty
+                 "local" "ert_cjk" "cjk-test"
+                 "cat"
+                 temporary-file-directory nil)))
+      (unwind-protect
+          (with-current-buffer cbuf
+            (egfx-mesh-term-send-string "你好Mesh终端\n")
+            (let ((dl (+ (float-time) 3.0))
+                  (got-cjk nil))
+              (while (and (not got-cjk) (< (float-time) dl))
+                (sleep-for 0.04)
+                (let* ((sc (egfx-mesh-rpc-sync
+                            "pty.screen"
+                            '(("node" . "local") ("pty_id" . "ert_cjk") ("since_gen" . 0))
+                            3.0))
+                       (rows (append (alist-get 'dirty_rows (alist-get 'screen sc)) nil)))
+                  (when (cl-some (lambda (r)
+                                   (string-search "你好Mesh终端" (or (alist-get 't r) "")))
+                                 rows)
+                    (setq got-cjk t))))
+              (should got-cjk))
+            ;; Verify `egfx-mesh-ctl-dispatch' JSON workspace introspection
+            (let ((ctx-json (json-parse-string (egfx-mesh-ctl-dispatch "context")
+                                               :object-type 'alist)))
+              (should (eq (alist-get 'ok ctx-json) t))))
+        (ignore-errors
+          (egfx-mesh-rpc-sync
+           "pty.kill" '(("node" . "local") ("pty_id" . "ert_cjk") ("remove" . t)) 3.0))
+        (when (buffer-live-p cbuf) (kill-buffer cbuf))))
+
+    ;; 4. Browser Eye report + query roundtrip
+    (egfx-mesh-rpc-sync
+     "eye.report"
+     '(("url" . "http://localhost:5173/app")
+       ("title" . "Dev App")
+       ("viewport_width" . 900)
+       ("scroll_width" . 1180)
+       ("console_errors" . [((level . "error") (message . "ReferenceError: foo"))]))
+     4.0)
+    (let ((eye (egfx-mesh-rpc-sync
+                "eye.status" '(("url" . "5173") ("live_audit" . :json-false)) 4.0)))
+      (should-not (alist-get 'healthy eye))
+      (should (= (alist-get 'console_error_count eye) 1))
+      (should (= (alist-get 'layout_issue_count eye) 1)))
+
+    ;; 5. Incremental terminal `scrollback_delta' + scroll-up lock + Broadcast + Beam + Clip
+    (let ((sbuf (egfx-mesh-open-pty
+                 "local" "ert_scroll" "scroll-test"
+                 "i=1; while [ $i -le 45 ]; do printf 'SBLINE_%02d\\n' $i; i=$((i+1)); done; sleep 1"
+                 temporary-file-directory nil)))
+      (unwind-protect
+          (with-current-buffer sbuf
+            (let ((dl (+ (float-time) 3.0))
+                  (has-sb nil))
+              (while (and (not has-sb) (< (float-time) dl))
+                (sleep-for 0.05)
+                (let ((res (egfx-mesh-rpc-sync
+                            "pty.screen"
+                            `(("node" . "local")
+                              ("pty_id" . "ert_scroll")
+                              ("since_gen" . ,egfx-mesh-term--gen)
+                              ("since_scrollback_seq" . ,egfx-mesh-term--sb-seq)
+                              ("scrollback_lines" . 0))
+                            3.0)))
+                  (egfx-mesh-term--apply-screen res)
+                  (when (and (string-search "SBLINE_01" (buffer-string))
+                             (string-search "SBLINE_45" (buffer-string)))
+                    (setq has-sb t))))
+              (should has-sb)
+              ;; Scrolling up locks viewport and preserves history above grid-marker!
+              (egfx-mesh-term-scroll-up 5)
+              (should egfx-mesh-term--scroll-locked)
+              (egfx-mesh-term-scroll-bottom)
+              (should-not egfx-mesh-term--scroll-locked)))
+        (ignore-errors
+          (egfx-mesh-rpc-sync
+           "pty.kill" '(("node" . "local") ("pty_id" . "ert_scroll") ("remove" . t)) 3.0))
+        (when (buffer-live-p sbuf) (kill-buffer sbuf))))
+
+    ;; Fleet Broadcast, P2P Beam & Shared Clipboard roundtrips
+    (let ((bcast (egfx-mesh-broadcast "printf 'MESH_BCAST_OK'")))
+      (should (alist-get 'ok bcast))
+      (should (>= (length (alist-get 'results bcast)) 1))
+      (should (string-search "MESH_BCAST_OK"
+                             (or (alist-get 'stdout (elt (alist-get 'results bcast) 0)) ""))))
+    (egfx-mesh-clip-push "shared-mesh-clip-42")
+    (should (equal (egfx-mesh-clip-pull) "shared-mesh-clip-42"))
+    (let* ((beam-dir (make-temp-file "mesh-beam-" t))
+           (src-p (expand-file-name "src.txt" beam-dir))
+           (dst-p (expand-file-name "dst.txt" beam-dir)))
+      (unwind-protect
+          (progn
+            (write-region "p2p-beam-blake2b-payload" nil src-p nil 'silent)
+            (let ((tr (egfx-mesh-beam "local" src-p "local" dst-p)))
+              (should (alist-get 'ok tr))
+              (should (file-exists-p dst-p))
+              (should (equal (with-temp-buffer
+                               (insert-file-contents dst-p)
+                               (buffer-string))
+                             "p2p-beam-blake2b-payload"))))
+        (ignore-errors (delete-directory beam-dir t))))))
+
+(provide 'egfx-mesh-tests)
+;;; egfx-mesh-tests.el ends here

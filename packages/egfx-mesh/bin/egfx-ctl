@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""egfx-ctl — Command-line & stdio MCP bridge to live Emacs EGAF + Mesh apps.
+
+Usage inside any Mesh terminal (or external AI agent):
+  egfx-ctl context
+  egfx-ctl apps
+  egfx-ctl query <app> [query] [arg-json ...]
+  egfx-ctl call  <app> <action> [arg-json ...]
+  egfx-ctl mcp   # stdio JSON-RPC 2.0 Model Context Protocol server
+"""
+
+import json
+import os
+import subprocess
+import sys
+
+
+def elisp_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def parse_cli_arg(raw: str):
+    try:
+        return json.loads(raw)
+    except Exception:
+        return raw
+
+
+def call_emacs(op: str, *args: str) -> dict:
+    server = os.environ.get("EGFX_EMACS_SERVER", "").strip()
+    cmd = ["emacsclient"]
+    if server:
+        cmd.extend(["-s", server])
+    quoted_args = " ".join(f'"{elisp_escape(a)}"' for a in args)
+    expr = f'(egfx-mesh-ctl-dispatch "{elisp_escape(op)}" {quoted_args})'
+    cmd.extend(["--eval", expr])
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    if proc.returncode != 0:
+        return {"ok": False, "error": proc.stderr.strip() or "emacsclient failed"}
+    out = proc.stdout.strip()
+    try:
+        unwrapped = json.loads(out)
+        if isinstance(unwrapped, str):
+            return json.loads(unwrapped)
+        if isinstance(unwrapped, dict):
+            return unwrapped
+    except Exception:
+        pass
+    return {"ok": False, "raw": out}
+
+
+MCP_TOOLS = [
+    {
+        "name": "workspace_context",
+        "description": "Read active Emacs buffer, remote /mesh: node, selection, and terminals.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "egaf_list_apps",
+        "description": "List registered and live EGAF GUI applications, actions, and queries.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "egaf_query",
+        "description": "Run a pure-data introspection query (e.g. :summary, :state, :nodes) on an EGAF app.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "app": {"type": "string", "description": "EGAF app name, e.g. egaf-monitor or egaf-netease"},
+                "query": {"type": "string", "description": "Query id, e.g. :summary or :state"},
+                "args": {"type": "array", "items": {}, "description": "Optional query arguments"},
+            },
+            "required": ["app"],
+        },
+    },
+    {
+        "name": "egaf_call",
+        "description": "Invoke a programmable action on a live or headless EGAF GUI application.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "app": {"type": "string", "description": "EGAF app name, e.g. egaf-monitor or egaf-netease"},
+                "action": {"type": "string", "description": "Action id, e.g. :set-node or :toggle-play"},
+                "args": {"type": "array", "items": {}, "description": "Optional action arguments"},
+            },
+            "required": ["app", "action"],
+        },
+    },
+]
+
+
+def run_mcp_stdio() -> int:
+    for line in sys.stdin:
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            req = json.loads(s)
+        except Exception:
+            continue
+        rid = req.get("id")
+        method = req.get("method", "")
+        params = req.get("params") or {}
+        if rid is None:
+            continue
+        if method == "initialize":
+            res = {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "egfx-ctl", "version": "0.2.0"},
+            }
+        elif method == "tools/list":
+            res = {"tools": MCP_TOOLS}
+        elif method == "tools/call":
+            tname = params.get("name", "")
+            targs = params.get("arguments") or {}
+            if tname == "workspace_context":
+                data = call_emacs("context")
+            elif tname == "egaf_list_apps":
+                data = call_emacs("apps")
+            elif tname == "egaf_query":
+                data = call_emacs(
+                    "query",
+                    str(targs.get("app", "")),
+                    str(targs.get("query", ":state")),
+                    json.dumps(targs.get("args") or []),
+                )
+            elif tname == "egaf_call":
+                data = call_emacs(
+                    "call",
+                    str(targs.get("app", "")),
+                    str(targs.get("action", "")),
+                    json.dumps(targs.get("args") or []),
+                )
+            else:
+                data = {"ok": False, "error": f"Unknown tool: {tname}"}
+            res = {
+                "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}],
+                "isError": not bool(data.get("ok", True)),
+            }
+        else:
+            res = {}
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        sys.stdout.write(__doc__.lstrip())
+        return 0
+    cmd = argv[0]
+    if cmd == "mcp":
+        return run_mcp_stdio()
+    if cmd == "context":
+        res = call_emacs("context")
+    elif cmd == "apps":
+        res = call_emacs("apps")
+    elif cmd == "query":
+        if len(argv) < 2:
+            sys.stderr.write("Usage: egfx-ctl query <app> [query] [arg-json ...]\n")
+            return 2
+        app = argv[1]
+        qry = argv[2] if len(argv) >= 3 else ":state"
+        extra = [parse_cli_arg(x) for x in argv[3:]]
+        res = call_emacs("query", app, qry, json.dumps(extra))
+    elif cmd == "call":
+        if len(argv) < 3:
+            sys.stderr.write("Usage: egfx-ctl call <app> <action> [arg-json ...]\n")
+            return 2
+        app = argv[1]
+        act = argv[2]
+        extra = [parse_cli_arg(x) for x in argv[3:]]
+        res = call_emacs("call", app, act, json.dumps(extra))
+    else:
+        sys.stderr.write(f"Unknown subcommand: {cmd}\n")
+        return 2
+    sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+    return 0 if res.get("ok", False) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
