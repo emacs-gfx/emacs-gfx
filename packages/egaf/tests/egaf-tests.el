@@ -1680,9 +1680,9 @@ harmonized `:cta-active' and `:border-focus'."
             (should (egaf-dispatch-key app "C-a"))
             (should (bolp))
             (should (eq (egaf-get app :sel) 'r0)))
-          (should (egaf-dispatch-key app "<end>"))
+          (should (egaf-dispatch-key app "M->"))
           (should (eq (egaf-get app :sel) 'r24))
-          (should (egaf-dispatch-key app "<home>"))
+          (should (egaf-dispatch-key app "M-<"))
           ;; Line 1 is `q-ed' placeholder, Line 2 is `"Track"' header, Line 3 is `r0':
           (should (egaf-dispatch-key app "<down>"))
           (should (egaf-dispatch-key app "<down>"))
