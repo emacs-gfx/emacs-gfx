@@ -46,7 +46,7 @@ When nil, interactive global changes apply to the current Emacs session only."
 (defvar egfx-browser--store-dir-override nil
   "When dynamically bound, forces `egfx-browser--store-path' to use this dir.")
 
-(defconst egfx-browser--store-schema-version "1"
+(defconst egfx-browser--store-schema-version "4"
   "Current SQLite schema version for `egfx-browser'.")
 
 (defvar egfx-browser--store-dbs (make-hash-table :test #'equal)
@@ -141,7 +141,12 @@ Each entry is `(KEY SYM TYPE CHOICES LABEL)'.")
                       :bookmarks (make-hash-table :test #'equal)
                       :site-prefs (make-hash-table :test #'equal)
                       :downloads nil
-                      :sessions (make-hash-table :test #'equal))))
+                      :sessions (make-hash-table :test #'equal)
+                      :v4-sessions (make-hash-table :test #'equal)
+                      :v4-tabs (make-hash-table :test #'equal)
+                      :v4-checkpoints (make-hash-table :test #'equal)
+                      :v4-leases (make-hash-table :test #'equal)
+                      :v4-pending nil)))
         (puthash path st egfx-browser--store-mem)
         st)))
 
@@ -216,6 +221,75 @@ Each entry is `(KEY SYM TYPE CHOICES LABEL)'.")
     )")
   (ignore-errors
     (sqlite-execute db "ALTER TABLE sessions ADD COLUMN profile TEXT NOT NULL DEFAULT 'default'"))
+  (sqlite-execute
+   db
+   "CREATE TABLE IF NOT EXISTS workspace_sessions (
+      session_id TEXT PRIMARY KEY,
+      label TEXT NOT NULL,
+      scope TEXT NOT NULL DEFAULT 'global',
+      project_root TEXT NOT NULL DEFAULT '',
+      active_tab_id TEXT NOT NULL DEFAULT '',
+      parent_id TEXT NOT NULL DEFAULT '',
+      created_at REAL NOT NULL,
+      updated_at REAL NOT NULL
+    )")
+  (sqlite-execute
+   db
+   "CREATE TABLE IF NOT EXISTS session_tabs (
+      tab_id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      position INTEGER NOT NULL,
+      url TEXT NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      profile TEXT NOT NULL DEFAULT 'default',
+      pinned INTEGER NOT NULL DEFAULT 0,
+      zoom REAL NOT NULL DEFAULT 1.0,
+      scroll_x INTEGER NOT NULL DEFAULT 0,
+      scroll_y INTEGER NOT NULL DEFAULT 0,
+      scroll_ratio REAL NOT NULL DEFAULT 0.0,
+      muted INTEGER NOT NULL DEFAULT 0,
+      host_mode TEXT NOT NULL DEFAULT 'embedded',
+      owner_client TEXT NOT NULL DEFAULT '',
+      act_state TEXT NOT NULL DEFAULT 'idle',
+      act_kind TEXT NOT NULL DEFAULT '',
+      act_msg TEXT NOT NULL DEFAULT '',
+      need_human INTEGER NOT NULL DEFAULT 0,
+      updated_at REAL NOT NULL
+    )")
+  (sqlite-execute
+   db "CREATE INDEX IF NOT EXISTS idx_session_tabs_sid_pos ON session_tabs(session_id, position)")
+  (sqlite-execute
+   db
+   "CREATE TABLE IF NOT EXISTS tab_checkpoints (
+      tab_id TEXT PRIMARY KEY,
+      history_json TEXT NOT NULL DEFAULT '[]',
+      drafts_json TEXT NOT NULL DEFAULT '{}',
+      media_time REAL NOT NULL DEFAULT 0.0,
+      anchor_json TEXT NOT NULL DEFAULT '{}',
+      updated_at REAL NOT NULL
+    )")
+  (sqlite-execute
+   db
+   "CREATE TABLE IF NOT EXISTS client_leases (
+      client_id TEXT PRIMARY KEY,
+      label TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'emacs-gui',
+      host TEXT NOT NULL,
+      pid INTEGER NOT NULL,
+      session_id TEXT NOT NULL,
+      remote_control INTEGER NOT NULL DEFAULT 0,
+      heartbeat_at REAL NOT NULL
+    )")
+  (sqlite-execute
+   db
+   "CREATE TABLE IF NOT EXISTS pending_queue (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT NOT NULL,
+      action TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      created_at REAL NOT NULL
+    )")
+  (egfx-browser--store-migrate-v3-sessions db)
   (sqlite-execute
    db "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)"
    (list egfx-browser--store-schema-version)))
@@ -1234,7 +1308,11 @@ Returns `(t . VALUE)' when valid, or nil if invalid/corrupt."
     (ignore-errors
       (egfx-browser--store-meta-set
        "global_prefs"
-       (if alist (json-serialize alist :null-object :null :false-object :false) nil)))))
+       (if alist
+           (decode-coding-string
+            (json-serialize alist :null-object :null :false-object :false)
+            'utf-8)
+         nil)))))
 
 (defun egfx-browser--prefs-ensure-hydrated (&optional force)
   "Hydrate persisted global preferences once for the default profile store.
@@ -1432,8 +1510,61 @@ sessions (explicit `egfx-browser--store-dir-override' is still honored)."
       egfx-browser--store-dir-override
     (egfx-browser--store-default-dir)))
 
+(defun egfx-browser--store-gen-id (prefix)
+  "Generate a collision-resistant random identifier starting with PREFIX."
+  (format "%s_%04x%04x%04x%04x"
+          prefix
+          (random 65536) (random 65536) (random 65536) (random 65536)))
+
+(defun egfx-browser--store-migrate-v3-sessions (db)
+  "Migrate legacy `sessions' rows into Schema v4 `workspace_sessions' once."
+  (ignore-errors
+    (let ((v4-count (caar (sqlite-select db "SELECT COUNT(*) FROM workspace_sessions")))
+          (v3-names (mapcar #'car (sqlite-select db "SELECT DISTINCT name FROM sessions"))))
+      (when (and (= (or v4-count 0) 0) v3-names)
+        (sqlite-transaction db)
+        (condition-case nil
+            (progn
+              (dolist (sname v3-names)
+                (let* ((rows (sqlite-select
+                              db
+                              "SELECT position, url, title, zoom, pinned, scroll_x, scroll_y, active, profile, saved_at
+                               FROM sessions WHERE name = ? ORDER BY position ASC"
+                              (list sname)))
+                       (now (float-time))
+                       (active-tid "")
+                       (saved-ts now))
+                  (dolist (r rows)
+                    (let* ((tid (egfx-browser--store-gen-id "tab"))
+                           (is-act (= (or (nth 7 r) 0) 1))
+                           (ts (float (or (nth 9 r) now))))
+                      (setq saved-ts ts)
+                      (when (or is-act (string-empty-p active-tid))
+                        (setq active-tid tid))
+                      (sqlite-execute
+                       db
+                       "INSERT OR REPLACE INTO session_tabs
+                          (tab_id, session_id, position, url, title, profile, pinned, zoom,
+                           scroll_x, scroll_y, scroll_ratio, muted, host_mode, owner_client,
+                           act_state, act_kind, act_msg, need_human, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0, 'embedded', '', 'idle', '', '', 0, ?)"
+                       (list tid sname (or (nth 0 r) 0) (or (nth 1 r) "")
+                             (or (nth 2 r) "") (or (nth 8 r) "default")
+                             (if (= (or (nth 4 r) 0) 1) 1 0)
+                             (float (or (nth 3 r) 1.0))
+                             (or (nth 5 r) 0) (or (nth 6 r) 0) ts))))
+                  (sqlite-execute
+                   db
+                   "INSERT OR REPLACE INTO workspace_sessions
+                      (session_id, label, scope, project_root, active_tab_id, parent_id, created_at, updated_at)
+                    VALUES (?, ?, ?, '', ?, '', ?, ?)"
+                   (list sname sname (if (string= sname "default") "global" "named")
+                         active-tid saved-ts saved-ts))))
+              (sqlite-commit db))
+          (error (ignore-errors (sqlite-rollback db))))))))
+
 (defun egfx-browser--store-session-save (name entries)
-  "Persist ordered list of tab ENTRIES under session NAME."
+  "Persist ordered list of tab ENTRIES under session NAME (v4 + v3 compat)."
   (let* ((egfx-browser--store-dir-override (egfx-browser--store-session-dir))
          (sname (if (and (stringp name) (not (string-empty-p (string-trim name))))
                     (string-trim name)
@@ -1444,10 +1575,23 @@ sessions (explicit `egfx-browser--store-dir-override' is still honored)."
         (progn
           (sqlite-transaction db)
           (condition-case err
-              (progn
+              (let ((pos 0)
+                    (active-tid "")
+                    (old-ids (mapcar #'car
+                                     (sqlite-select db "SELECT tab_id FROM session_tabs WHERE session_id = ?"
+                                                    (list sname))))
+                    (kept-ids nil))
                 (sqlite-execute db "DELETE FROM sessions WHERE name = ?" (list sname))
-                (let ((pos 0))
-                  (dolist (e entries)
+                (sqlite-execute db "DELETE FROM session_tabs WHERE session_id = ?" (list sname))
+                (dolist (e entries)
+                  (let* ((tid (or (and (stringp (plist-get e :tab-id))
+                                       (not (string-empty-p (plist-get e :tab-id)))
+                                       (plist-get e :tab-id))
+                                  (egfx-browser--store-gen-id "tab")))
+                         (is-act (and (plist-get e :active) t)))
+                    (push tid kept-ids)
+                    (when (or is-act (string-empty-p active-tid))
+                      (setq active-tid tid))
                     (sqlite-execute
                      db
                      "INSERT INTO sessions
@@ -1460,42 +1604,137 @@ sessions (explicit `egfx-browser--store-dir-override' is still honored)."
                            (if (plist-get e :pinned) 1 0)
                            (or (plist-get e :scroll-x) 0)
                            (or (plist-get e :scroll-y) 0)
-                           (if (plist-get e :active) 1 0)
+                           (if is-act 1 0)
                            (or (plist-get e :profile) "default")
                            now))
+                    (sqlite-execute
+                     db
+                     "INSERT OR REPLACE INTO session_tabs
+                        (tab_id, session_id, position, url, title, profile, pinned, zoom,
+                         scroll_x, scroll_y, scroll_ratio, muted, host_mode, owner_client,
+                         act_state, act_kind, act_msg, need_human, updated_at)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                     (list tid sname pos
+                           (or (plist-get e :url) "")
+                           (or (plist-get e :title) "")
+                           (or (plist-get e :profile) "default")
+                           (if (plist-get e :pinned) 1 0)
+                           (float (or (plist-get e :zoom) 1.0))
+                           (or (plist-get e :scroll-x) 0)
+                           (or (plist-get e :scroll-y) 0)
+                           (float (or (plist-get e :scroll-ratio) 0.0))
+                           (if (plist-get e :muted) 1 0)
+                           (or (plist-get e :host-mode) "embedded")
+                           (or (plist-get e :owner-client) "")
+                           (or (plist-get e :act-state) "idle")
+                           (or (plist-get e :act-kind) "")
+                           (or (plist-get e :act-msg) "")
+                           (if (plist-get e :need-human) 1 0)
+                           now))
                     (cl-incf pos)))
+                (dolist (oid old-ids)
+                  (unless (member oid kept-ids)
+                    (sqlite-execute db "DELETE FROM tab_checkpoints WHERE tab_id = ?" (list oid))))
+                (let ((existing-created
+                       (caar (sqlite-select db "SELECT created_at FROM workspace_sessions WHERE session_id = ?"
+                                            (list sname)))))
+                  (sqlite-execute
+                   db
+                   "INSERT OR REPLACE INTO workspace_sessions
+                      (session_id, label, scope, project_root, active_tab_id, parent_id, created_at, updated_at)
+                    VALUES (?, ?, COALESCE((SELECT scope FROM workspace_sessions WHERE session_id = ?), ?),
+                            COALESCE((SELECT project_root FROM workspace_sessions WHERE session_id = ?), ''),
+                            ?, COALESCE((SELECT parent_id FROM workspace_sessions WHERE session_id = ?), ''), ?, ?)"
+                   (list sname sname sname (if (string= sname "default") "global" "named")
+                         sname active-tid sname (or existing-created now) now)))
                 (sqlite-commit db))
             (error
              (ignore-errors (sqlite-rollback db))
              (signal (car err) (cdr err)))))
-      (puthash sname (mapcar #'copy-sequence entries)
-               (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path))
-                          :sessions)))
+      (let* ((mem (egfx-browser--store-mem-state (egfx-browser--store-path)))
+             (copied (mapcar (lambda (e)
+                               (let ((c (copy-sequence e)))
+                                 (unless (plist-get c :tab-id)
+                                   (setq c (plist-put c :tab-id (egfx-browser--store-gen-id "tab"))))
+                                 c))
+                             entries)))
+        (puthash sname copied (plist-get mem :sessions))
+        (puthash sname (list :session-id sname :label sname :updated-at now)
+                 (plist-get mem :v4-sessions))
+        (puthash sname copied (plist-get mem :v4-tabs))))
     (length entries)))
 
 (defun egfx-browser--store-session-load-current-db (sname)
-  "Load session SNAME from the currently selected store DB."
+  "Load session SNAME from the currently selected store DB (preferring v4)."
   (let ((db (egfx-browser--store-db)))
     (if db
-        (mapcar (lambda (r)
-                  (list :url (nth 0 r)
-                        :title (nth 1 r)
-                        :zoom (float (or (nth 2 r) 1.0))
-                        :pinned (= (or (nth 3 r) 0) 1)
-                        :scroll-x (or (nth 4 r) 0)
-                        :scroll-y (or (nth 5 r) 0)
-                        :active (= (or (nth 6 r) 0) 1)
-                        :profile (or (nth 7 r) "default")
-                        :saved-at (nth 8 r)))
-                (sqlite-select
-                 db
-                 "SELECT url, title, zoom, pinned, scroll_x, scroll_y, active, profile, saved_at
-                  FROM sessions WHERE name = ? ORDER BY position ASC"
-                 (list sname)))
-      (mapcar #'copy-sequence
-              (gethash sname
-                       (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path))
-                                  :sessions))))))
+        (let* ((meta-row (car (sqlite-select
+                               db
+                               "SELECT active_tab_id FROM workspace_sessions WHERE session_id = ?"
+                               (list sname))))
+               (active-tid (or (car meta-row) ""))
+               (v4-rows (sqlite-select
+                         db
+                         "SELECT tab_id, url, title, zoom, pinned, scroll_x, scroll_y,
+                                 scroll_ratio, muted, profile, host_mode, owner_client,
+                                 act_state, act_kind, act_msg, need_human, updated_at
+                          FROM session_tabs WHERE session_id = ? ORDER BY position ASC"
+                         (list sname))))
+          (if v4-rows
+              (mapcar (lambda (r)
+                        (let* ((tid (nth 0 r))
+                               (ckpt (car (sqlite-select
+                                           db
+                                           "SELECT history_json, drafts_json, media_time, anchor_json
+                                            FROM tab_checkpoints WHERE tab_id = ?"
+                                           (list tid)))))
+                          (list :tab-id tid
+                                :url (nth 1 r)
+                                :title (nth 2 r)
+                                :zoom (float (or (nth 3 r) 1.0))
+                                :pinned (= (or (nth 4 r) 0) 1)
+                                :scroll-x (or (nth 5 r) 0)
+                                :scroll-y (or (nth 6 r) 0)
+                                :scroll-ratio (float (or (nth 7 r) 0.0))
+                                :muted (= (or (nth 8 r) 0) 1)
+                                :active (and (not (string-empty-p active-tid))
+                                             (string= tid active-tid))
+                                :profile (or (nth 9 r) "default")
+                                :host-mode (or (nth 10 r) "embedded")
+                                :owner-client (or (nth 11 r) "")
+                                :act-state (or (nth 12 r) "idle")
+                                :act-kind (or (nth 13 r) "")
+                                :act-msg (or (nth 14 r) "")
+                                :need-human (= (or (nth 15 r) 0) 1)
+                                :saved-at (nth 16 r)
+                                :history-json (or (nth 0 ckpt) "[]")
+                                :drafts-json (or (nth 1 ckpt) "{}")
+                                :media-time (float (or (nth 2 ckpt) 0.0))
+                                :anchor-json (or (nth 3 ckpt) "{}"))))
+                      v4-rows)
+            (mapcar (lambda (r)
+                      (list :tab-id (egfx-browser--store-gen-id "tab")
+                            :url (nth 0 r)
+                            :title (nth 1 r)
+                            :zoom (float (or (nth 2 r) 1.0))
+                            :pinned (= (or (nth 3 r) 0) 1)
+                            :scroll-x (or (nth 4 r) 0)
+                            :scroll-y (or (nth 5 r) 0)
+                            :scroll-ratio 0.0
+                            :muted nil
+                            :active (= (or (nth 6 r) 0) 1)
+                            :profile (or (nth 7 r) "default")
+                            :host-mode "embedded"
+                            :saved-at (nth 8 r)))
+                    (sqlite-select
+                     db
+                     "SELECT url, title, zoom, pinned, scroll_x, scroll_y, active, profile, saved_at
+                      FROM sessions WHERE name = ? ORDER BY position ASC"
+                     (list sname)))))
+      (let ((mem (egfx-browser--store-mem-state (egfx-browser--store-path))))
+        (mapcar #'copy-sequence
+                (or (gethash sname (plist-get mem :v4-tabs))
+                    (gethash sname (plist-get mem :sessions))))))))
 
 (defun egfx-browser--store-session-load (name)
   "Return ordered list of saved tab plists for session NAME.
@@ -1518,12 +1757,21 @@ non-default profile DB if present."
   "Return saved session names from the currently selected store DB."
   (let ((db (egfx-browser--store-db)))
     (if db
-        (mapcar #'car
-                (sqlite-select db "SELECT DISTINCT name FROM sessions ORDER BY name ASC"))
-      (let ((names nil))
-        (maphash (lambda (k _v) (push k names))
-                 (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path))
-                            :sessions))
+        (let ((names nil))
+          (dolist (r (sqlite-select
+                      db
+                      "SELECT DISTINCT session_id FROM workspace_sessions
+                       WHERE EXISTS (SELECT 1 FROM session_tabs t WHERE t.session_id = workspace_sessions.session_id)"))
+            (cl-pushnew (car r) names :test #'equal))
+          (dolist (r (sqlite-select db "SELECT DISTINCT name FROM sessions"))
+            (cl-pushnew (car r) names :test #'equal))
+          (sort names #'string<))
+      (let ((names nil)
+            (mem (egfx-browser--store-mem-state (egfx-browser--store-path))))
+        (maphash (lambda (k v) (when v (cl-pushnew k names :test #'equal)))
+                 (plist-get mem :v4-tabs))
+        (maphash (lambda (k v) (when v (cl-pushnew k names :test #'equal)))
+                 (plist-get mem :sessions))
         (sort names #'string<)))))
 
 (defun egfx-browser--store-session-names ()
@@ -1539,16 +1787,35 @@ non-default profile DB if present."
             (cl-pushnew n names :test #'equal)))))
     (sort (copy-sequence names) #'string<)))
 
+(defun egfx-browser--store-session-delete-db (db sname)
+  "Delete session SNAME from v4 and v3 tables in SQLite handle DB."
+  (sqlite-transaction db)
+  (condition-case err
+      (progn
+        (sqlite-execute
+         db
+         "DELETE FROM tab_checkpoints WHERE tab_id IN (SELECT tab_id FROM session_tabs WHERE session_id = ?)"
+         (list sname))
+        (sqlite-execute db "DELETE FROM session_tabs WHERE session_id = ?" (list sname))
+        (sqlite-execute db "DELETE FROM workspace_sessions WHERE session_id = ?" (list sname))
+        (sqlite-execute db "DELETE FROM pending_queue WHERE session_id = ?" (list sname))
+        (sqlite-execute db "DELETE FROM sessions WHERE name = ?" (list sname))
+        (sqlite-commit db))
+    (error
+     (ignore-errors (sqlite-rollback db))
+     (signal (car err) (cdr err)))))
+
 (defun egfx-browser--store-session-delete (name)
   "Delete saved session NAME from the global store (and legacy profile DB if any)."
   (let ((sname (or name "default")))
     (let ((egfx-browser--store-dir-override (egfx-browser--store-session-dir)))
       (let ((db (egfx-browser--store-db)))
         (if db
-            (sqlite-execute db "DELETE FROM sessions WHERE name = ?" (list sname))
-          (remhash sname
-                   (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path))
-                              :sessions)))))
+            (egfx-browser--store-session-delete-db db sname)
+          (let ((mem (egfx-browser--store-mem-state (egfx-browser--store-path))))
+            (remhash sname (plist-get mem :sessions))
+            (remhash sname (plist-get mem :v4-sessions))
+            (remhash sname (plist-get mem :v4-tabs))))))
     (unless (and (stringp egfx-browser--store-dir-override)
                  (not (string-empty-p egfx-browser--store-dir-override)))
       (let ((cur-path (egfx-browser--store-path))
@@ -1556,10 +1823,384 @@ non-default profile DB if present."
         (unless (equal cur-path def-path)
           (let ((db (egfx-browser--store-db)))
             (if db
-                (sqlite-execute db "DELETE FROM sessions WHERE name = ?" (list sname))
-              (remhash sname
-                       (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path))
-                                  :sessions)))))))))
+                (egfx-browser--store-session-delete-db db sname)
+              (let ((mem (egfx-browser--store-mem-state (egfx-browser--store-path))))
+                (remhash sname (plist-get mem :sessions))
+                (remhash sname (plist-get mem :v4-sessions))
+                (remhash sname (plist-get mem :v4-tabs))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Schema v4 Incremental Session, Checkpoint, Lease & Offline Queue Operations
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--store-v4-ensure-session (session-id &optional label scope project-root parent-id)
+  "Ensure SESSION-ID exists in `workspace_sessions' and return its plist."
+  (let* ((egfx-browser--store-dir-override (egfx-browser--store-session-dir))
+         (sid (if (and (stringp session-id) (not (string-empty-p (string-trim session-id))))
+                  (string-trim session-id)
+                "default"))
+         (lbl (or (and (stringp label) (not (string-empty-p label)) label) sid))
+         (sc (or (and (stringp scope) (not (string-empty-p scope)) scope)
+                 (if (string= sid "default") "global" "named")))
+         (proj (or project-root ""))
+         (par (or parent-id ""))
+         (now (float-time))
+         (db (egfx-browser--store-db)))
+    (if db
+        (let ((row (car (sqlite-select
+                         db
+                         "SELECT label, scope, project_root, active_tab_id, parent_id, created_at, updated_at
+                          FROM workspace_sessions WHERE session_id = ?"
+                         (list sid)))))
+          (if row
+              (list :session-id sid
+                    :label (nth 0 row)
+                    :scope (nth 1 row)
+                    :project-root (nth 2 row)
+                    :active-tab-id (nth 3 row)
+                    :parent-id (nth 4 row)
+                    :created-at (nth 5 row)
+                    :updated-at (nth 6 row))
+            (sqlite-execute
+             db
+             "INSERT OR REPLACE INTO workspace_sessions
+                (session_id, label, scope, project_root, active_tab_id, parent_id, created_at, updated_at)
+              VALUES (?, ?, ?, ?, '', ?, ?, ?)"
+             (list sid lbl sc proj par now now))
+            (list :session-id sid :label lbl :scope sc :project-root proj
+                  :active-tab-id "" :parent-id par :created-at now :updated-at now)))
+      (let* ((mem (egfx-browser--store-mem-state (egfx-browser--store-path)))
+             (tbl (plist-get mem :v4-sessions))
+             (cur (gethash sid tbl)))
+        (or cur
+            (let ((rec (list :session-id sid :label lbl :scope sc :project-root proj
+                             :active-tab-id "" :parent-id par :created-at now :updated-at now)))
+              (puthash sid rec tbl)
+              rec))))))
+
+(defun egfx-browser--store-v4-list-sessions ()
+  "Return list of metadata plists for all known `workspace_sessions'."
+  (let* ((egfx-browser--store-dir-override (egfx-browser--store-session-dir))
+         (db (egfx-browser--store-db)))
+    (if db
+        (mapcar (lambda (r)
+                  (list :session-id (nth 0 r)
+                        :label (nth 1 r)
+                        :scope (nth 2 r)
+                        :project-root (nth 3 r)
+                        :active-tab-id (nth 4 r)
+                        :parent-id (nth 5 r)
+                        :created-at (nth 6 r)
+                        :updated-at (nth 7 r)
+                        :tab-count (or (nth 8 r) 0)
+                        :blocked-count (or (nth 9 r) 0)))
+                (sqlite-select
+                 db
+                 "SELECT s.session_id, s.label, s.scope, s.project_root, s.active_tab_id,
+                         s.parent_id, s.created_at, s.updated_at,
+                         (SELECT COUNT(*) FROM session_tabs t WHERE t.session_id = s.session_id),
+                         (SELECT COUNT(*) FROM session_tabs t WHERE t.session_id = s.session_id AND t.need_human = 1)
+                  FROM workspace_sessions s ORDER BY s.updated_at DESC"))
+      (let ((mem (egfx-browser--store-mem-state (egfx-browser--store-path)))
+            (res nil))
+        (maphash (lambda (sid rec)
+                   (let ((tabs (gethash sid (plist-get mem :v4-tabs))))
+                     (push (append (copy-sequence rec)
+                                   (list :tab-count (length tabs)
+                                         :blocked-count
+                                         (cl-count-if (lambda (e) (plist-get e :need-human)) tabs)))
+                           res)))
+                 (plist-get mem :v4-sessions))
+        res))))
+
+(defun egfx-browser--store-v4-sync-tabs (session-id entries &optional active-tab-id scope project-root)
+  "Atomically synchronize SESSION-ID's ordered tab ENTRIES into WAL (v4 + v3)."
+  (let* ((egfx-browser--store-dir-override (egfx-browser--store-session-dir))
+         (sid (if (and (stringp session-id) (not (string-empty-p (string-trim session-id))))
+                  (string-trim session-id)
+                "default"))
+         (now (float-time))
+         (db (egfx-browser--store-db)))
+    (if db
+        (progn
+          (sqlite-transaction db)
+          (condition-case err
+              (let ((pos 0)
+                    (act (or active-tab-id ""))
+                    (kept nil))
+                (egfx-browser--store-v4-ensure-session sid sid scope project-root)
+                (sqlite-execute db "DELETE FROM sessions WHERE name = ?" (list sid))
+                (dolist (e entries)
+                  (let* ((tid (plist-get e :tab-id))
+                         (is-act (or (and (not (string-empty-p act)) (equal tid act))
+                                     (and (string-empty-p act) (plist-get e :active)))))
+                    (when (and is-act (string-empty-p act))
+                      (setq act tid))
+                    (push tid kept)
+                    (sqlite-execute
+                     db
+                     "INSERT OR REPLACE INTO session_tabs
+                        (tab_id, session_id, position, url, title, profile, pinned, zoom,
+                         scroll_x, scroll_y, scroll_ratio, muted, host_mode, owner_client,
+                         act_state, act_kind, act_msg, need_human, updated_at)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                     (list tid sid pos
+                           (or (plist-get e :url) "")
+                           (or (plist-get e :title) "")
+                           (or (plist-get e :profile) "default")
+                           (if (plist-get e :pinned) 1 0)
+                           (float (or (plist-get e :zoom) 1.0))
+                           (or (plist-get e :scroll-x) 0)
+                           (or (plist-get e :scroll-y) 0)
+                           (float (or (plist-get e :scroll-ratio) 0.0))
+                           (if (plist-get e :muted) 1 0)
+                           (or (plist-get e :host-mode) "embedded")
+                           (or (plist-get e :owner-client) "")
+                           (or (plist-get e :act-state) "idle")
+                           (or (plist-get e :act-kind) "")
+                           (or (plist-get e :act-msg) "")
+                           (if (plist-get e :need-human) 1 0)
+                           now))
+                    (when (or (plist-get e :drafts-json)
+                              (plist-get e :history-json)
+                              (plist-get e :anchor-json)
+                              (and (numberp (plist-get e :media-time))
+                                   (> (plist-get e :media-time) 0)))
+                      (sqlite-execute
+                       db
+                       "INSERT OR REPLACE INTO tab_checkpoints
+                          (tab_id, history_json, drafts_json, media_time, anchor_json, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)"
+                       (list tid
+                             (or (plist-get e :history-json) "[]")
+                             (or (plist-get e :drafts-json) "{}")
+                             (float (or (plist-get e :media-time) 0.0))
+                             (or (plist-get e :anchor-json) "{}")
+                             now)))
+                    (sqlite-execute
+                     db
+                     "INSERT INTO sessions
+                        (name, position, url, title, zoom, pinned, scroll_x, scroll_y, active, profile, saved_at)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                     (list sid pos
+                           (or (plist-get e :url) "")
+                           (or (plist-get e :title) "")
+                           (float (or (plist-get e :zoom) 1.0))
+                           (if (plist-get e :pinned) 1 0)
+                           (or (plist-get e :scroll-x) 0)
+                           (or (plist-get e :scroll-y) 0)
+                           (if is-act 1 0)
+                           (or (plist-get e :profile) "default")
+                           now))
+                    (cl-incf pos)))
+                ;; Prune tabs removed from this session.  Detached `'worker'`
+                ;; rows not present in ENTRIES are preserved ONLY while a live
+                ;; `egfx-browserd` broker exists (and re-indexed after POS so
+                ;; positions never collide); when no broker is running, stale
+                ;; `'worker'` rows from dead sessions are pruned cleanly.
+                (let* ((broker-live-p
+                        (and (fboundp 'egfx-browser--client-read-broker-info)
+                             (egfx-browser--client-read-broker-info)
+                             t))
+                       (existing
+                        (mapcar #'car
+                                (sqlite-select
+                                 db
+                                 (if broker-live-p
+                                     "SELECT tab_id FROM session_tabs WHERE session_id = ? AND owner_client != 'worker'"
+                                   "SELECT tab_id FROM session_tabs WHERE session_id = ?")
+                                 (list sid)))))
+                  (dolist (old-tid existing)
+                    (unless (member old-tid kept)
+                      (sqlite-execute db "DELETE FROM session_tabs WHERE tab_id = ?" (list old-tid))
+                      (sqlite-execute db "DELETE FROM tab_checkpoints WHERE tab_id = ?" (list old-tid))))
+                  (when broker-live-p
+                    (dolist (wr (sqlite-select
+                                 db
+                                 "SELECT tab_id, url, title, zoom, pinned, scroll_x, scroll_y, profile
+                                  FROM session_tabs
+                                  WHERE session_id = ? AND owner_client = 'worker'
+                                  ORDER BY position ASC"
+                                 (list sid)))
+                      (let ((wtid (nth 0 wr)))
+                        (unless (member wtid kept)
+                          (sqlite-execute
+                           db "UPDATE session_tabs SET position = ? WHERE tab_id = ?"
+                           (list pos wtid))
+                          (sqlite-execute
+                           db
+                           "INSERT INTO sessions
+                              (name, position, url, title, zoom, pinned, scroll_x, scroll_y, active, profile, saved_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)"
+                           (list sid pos (or (nth 1 wr) "") (or (nth 2 wr) "")
+                                 (float (or (nth 3 wr) 1.0)) (or (nth 4 wr) 0)
+                                 (or (nth 5 wr) 0) (or (nth 6 wr) 0)
+                                 (or (nth 7 wr) "default") now))
+                          (cl-incf pos))))))
+                (sqlite-execute
+                 db
+                 "UPDATE workspace_sessions SET active_tab_id = ?, updated_at = ? WHERE session_id = ?"
+                 (list act now sid))
+                (sqlite-commit db))
+            (error
+             (ignore-errors (sqlite-rollback db))
+             (signal (car err) (cdr err)))))
+      (let* ((mem (egfx-browser--store-mem-state (egfx-browser--store-path)))
+             (copied (mapcar #'copy-sequence entries)))
+        (egfx-browser--store-v4-ensure-session sid sid scope project-root)
+        (puthash sid copied (plist-get mem :v4-tabs))
+        (puthash sid copied (plist-get mem :sessions))))
+    (length entries)))
+
+(defun egfx-browser--store-v4-fork-session (source-id new-id &optional new-label)
+  "Clone all tabs and checkpoints from SOURCE-ID into NEW-ID in O(1) SQL."
+  (let* ((egfx-browser--store-dir-override (egfx-browser--store-session-dir))
+         (src (or source-id "default"))
+         (dst (string-trim new-id))
+         (lbl (or (and (stringp new-label) (not (string-empty-p new-label)) new-label) dst))
+         (entries (egfx-browser--store-session-load src)))
+    (let ((cloned
+           (mapcar (lambda (e)
+                     (let ((c (copy-sequence e)))
+                       (setq c (plist-put c :tab-id (egfx-browser--store-gen-id "tab")))
+                       (setq c (plist-put c :host-mode "embedded"))
+                       (setq c (plist-put c :owner-client ""))
+                       c))
+                   entries)))
+      (egfx-browser--store-v4-ensure-session dst lbl "named" "" src)
+      (egfx-browser--store-v4-sync-tabs dst cloned nil "named" "")
+      (length cloned))))
+
+(defun egfx-browser--store-v4-upsert-lease (client-id label kind host pid session-id remote-control)
+  "Insert or refresh heartbeat for CLIENT-ID in `client_leases'."
+  (let* ((egfx-browser--store-dir-override (egfx-browser--store-session-dir))
+         (now (float-time))
+         (rec (list :client-id client-id
+                    :label (or label client-id)
+                    :kind (or kind "emacs-gui")
+                    :host (or host (system-name))
+                    :pid (or pid (emacs-pid))
+                    :session-id (or session-id "default")
+                    :remote-control (and remote-control t)
+                    :heartbeat-at now))
+         (db (egfx-browser--store-db)))
+    (if db
+        (sqlite-execute
+         db
+         "INSERT OR REPLACE INTO client_leases
+            (client_id, label, kind, host, pid, session_id, remote_control, heartbeat_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+         (list client-id (plist-get rec :label) (plist-get rec :kind)
+               (plist-get rec :host) (plist-get rec :pid)
+               (plist-get rec :session-id)
+               (if remote-control 1 0) now))
+      (puthash client-id rec
+               (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path))
+                          :v4-leases)))
+    rec))
+
+(defun egfx-browser--store-v4-remove-lease (client-id)
+  "Remove CLIENT-ID from `client_leases' and clear its non-worker tab ownership."
+  (when (and (stringp client-id) (not (string-empty-p client-id)))
+    (let* ((egfx-browser--store-dir-override (egfx-browser--store-session-dir))
+           (db (egfx-browser--store-db)))
+      (if db
+          (progn
+            (sqlite-execute db "DELETE FROM client_leases WHERE client_id = ?" (list client-id))
+            (sqlite-execute
+             db
+             "UPDATE session_tabs SET owner_client = '' WHERE owner_client = ?"
+             (list client-id)))
+        (remhash client-id
+                 (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path))
+                            :v4-leases))))))
+
+(defun egfx-browser--store-pid-alive-p (host pid)
+  "Return non-nil when PID on HOST appears alive."
+  (cond
+   ((not (and (integerp pid) (> pid 0))) nil)
+   ((not (equal host (system-name))) t)
+   (t
+    (condition-case err
+        (progn
+          (signal-process pid 0)
+          t)
+      (file-error
+       ;; EPERM (different user) still means process exists; ESRCH means dead.
+       (not (string-match-p "No such process" (error-message-string err))))
+      (error nil)))))
+
+(defun egfx-browser--store-v4-list-leases (&optional ttl-sec)
+  "Prune dead/expired leases older than TTL-SEC (30s) and return live ones."
+  (let* ((egfx-browser--store-dir-override (egfx-browser--store-session-dir))
+         (ttl (float (or ttl-sec 30.0)))
+         (cutoff (- (float-time) ttl))
+         (db (egfx-browser--store-db)))
+    (if db
+        (let ((rows (sqlite-select
+                     db
+                     "SELECT client_id, label, kind, host, pid, session_id, remote_control, heartbeat_at
+                      FROM client_leases ORDER BY heartbeat_at DESC"))
+              (live nil))
+          (dolist (r rows)
+            (let ((cid (nth 0 r))
+                  (host (nth 3 r))
+                  (pid (nth 4 r))
+                  (hb (float (or (nth 7 r) 0.0))))
+              (if (and (>= hb cutoff)
+                       (egfx-browser--store-pid-alive-p host pid))
+                  (push (list :client-id cid
+                              :label (nth 1 r)
+                              :kind (nth 2 r)
+                              :host host
+                              :pid pid
+                              :session-id (nth 5 r)
+                              :remote-control (= (or (nth 6 r) 0) 1)
+                              :heartbeat-at hb)
+                        live)
+                (egfx-browser--store-v4-remove-lease cid))))
+          (nreverse live))
+      (let* ((tbl (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path))
+                             :v4-leases))
+             (dead nil)
+             (live nil))
+        (maphash (lambda (cid rec)
+                   (if (and (>= (plist-get rec :heartbeat-at) cutoff)
+                            (egfx-browser--store-pid-alive-p
+                             (plist-get rec :host) (plist-get rec :pid)))
+                       (push (copy-sequence rec) live)
+                     (push cid dead)))
+                 tbl)
+        (dolist (cid dead) (remhash cid tbl))
+        live))))
+
+(defun egfx-browser--store-v4-drain-pending (session-id)
+  "Atomically read and delete queued offline actions for SESSION-ID."
+  (let* ((egfx-browser--store-dir-override (egfx-browser--store-session-dir))
+         (sid (or session-id "default"))
+         (db (egfx-browser--store-db)))
+    (if db
+        (progn
+          (sqlite-transaction db)
+          (condition-case err
+              (let ((rows (sqlite-select
+                           db
+                           "SELECT seq, action, payload_json, created_at
+                            FROM pending_queue WHERE session_id = ? ORDER BY seq ASC"
+                           (list sid))))
+                (when rows
+                  (sqlite-execute db "DELETE FROM pending_queue WHERE session_id = ?" (list sid)))
+                (sqlite-commit db)
+                (mapcar (lambda (r)
+                          (list :seq (nth 0 r)
+                                :action (nth 1 r)
+                                :payload-json (nth 2 r)
+                                :created-at (nth 3 r)))
+                        rows))
+            (error
+             (ignore-errors (sqlite-rollback db))
+             (signal (car err) (cdr err)))))
+      nil)))
 
 (provide 'egfx-browser-store)
 ;;; egfx-browser-store.el ends here

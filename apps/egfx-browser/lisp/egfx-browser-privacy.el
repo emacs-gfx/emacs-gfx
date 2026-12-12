@@ -37,11 +37,14 @@
 (defvar egfx-browser--proxy)
 (defvar egfx-browser--user-agent)
 (defvar egfx-browser--zoom)
+(defvar egfx-browser--active-session-id nil)
+(defvar egfx-browser-download-directory)
 
 (declare-function egfx-browser--ensure-buffer "egfx-browser-app" ())
 (declare-function egfx-browser--all-buffers "egfx-browser-app" ())
 (declare-function egfx-browser--refresh-all-chrome "egfx-browser-app" ())
 (declare-function egfx-browser--origin-of "egfx-browser-app" (url))
+(declare-function egfx-browser--notify "egfx-browser-app" (fmt &rest args))
 (declare-function egfx-browser--open-with-options "egfx-browser-app"
                   (url-or-query &rest opts))
 (declare-function egfx-browser-eval-js "egfx-browser-app" (script &optional callback))
@@ -51,6 +54,8 @@
 (declare-function egfx-browser--enhance-sync-origin "egfx-browser-enhance"
                   (origin profile-dir &optional skip-buffer force))
 (declare-function egfx-browser--history-refresh-buffer "egfx-browser-library" ())
+(declare-function egfx-browser--client-remote-entry-for "egfx-browser-client"
+                  (&optional profile session-id))
 
 ;; ---------------------------------------------------------------------------
 ;; Customization Variables
@@ -136,11 +141,32 @@ Accepts `nil' (OS default), `\"direct\"' (bypass proxy), or a URL such as
       (expand-file-name pname (expand-file-name egfx-browser-profiles-root)))))
 
 (defun egfx-browser--active-profile-name ()
-  "Return the normalized active profile name."
-  (if (and (stringp egfx-browser-active-profile)
-           (not (string-empty-p (string-trim egfx-browser-active-profile))))
-      (string-trim egfx-browser-active-profile)
-    "default"))
+  "Return the normalized active profile name.
+When `egfx-browser-active-profile' is \"default\" and this Emacs session is
+attached to a federated remote session (`remote:<slug>'), automatically
+returns that remote session's isolated profile (`remote-<slug>') so newly
+opened tabs share the remote session's WebView data store and tunnel."
+  (let ((explicit (if (and (stringp egfx-browser-active-profile)
+                           (not (string-empty-p (string-trim egfx-browser-active-profile))))
+                      (string-trim egfx-browser-active-profile)
+                    "default")))
+    (if (not (string= explicit "default"))
+        explicit
+      (let* ((sid (and (boundp 'egfx-browser--active-session-id)
+                       (stringp egfx-browser--active-session-id)
+                       egfx-browser--active-session-id))
+             (rem-prof
+              (and sid
+                   (or (when (fboundp 'egfx-browser--client-remote-entry-for)
+                         (alist-get 'profile
+                                    (egfx-browser--client-remote-entry-for nil sid)))
+                       (when (string-prefix-p "remote:" sid)
+                         (let ((cand (concat "remote-" (substring sid 7))))
+                           (and (egfx-browser--profile-valid-name-p cand)
+                                cand)))))))
+        (if (and (stringp rem-prof) (not (string-empty-p rem-prof)))
+            rem-prof
+          "default")))))
 
 (defun egfx-browser--active-profile-dir ()
   "Return the storage directory of the currently active profile."

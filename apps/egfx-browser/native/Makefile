@@ -92,21 +92,40 @@ ifeq ($(UNAME),Darwin)
     LDFLAGS := -shared -Wl,-install_name,egfx-browser-webview.dylib \
                -framework Cocoa -framework WebKit -framework Foundation -framework Network -framework QuartzCore \
                $(PORTABLE_LDFLAGS) $(ARCH_FLAGS)
+    HOST_PLATFORM_SRC := egfx_browser_host_macos.m
+    HOST_PLATFORM_OBJ := $(OBJ_DIR)/egfx_browser_host_macos.o
+    HOST_INFO_PLIST   := $(OBJ_DIR)/egfx-browser-host-Info.plist
+    HOST_EXTRA_DEPS   := $(HOST_INFO_PLIST)
+    HOST_LDFLAGS := -Wl,-sectcreate,__TEXT,__info_plist,$(HOST_INFO_PLIST) \
+                    -framework Cocoa -framework WebKit -framework Foundation -framework Network -framework QuartzCore \
+                    $(PORTABLE_LDFLAGS) $(ARCH_FLAGS)
 else ifeq ($(UNAME),Linux)
     BACKEND_SRC := egfx_webview_linux.c
     BACKEND_OBJ := $(OBJ_DIR)/egfx_webview_linux.o
     BACKEND_CFLAGS :=
     LDFLAGS := -shared -ldl -lpthread -lrt $(PORTABLE_LDFLAGS)
+    HOST_PLATFORM_SRC := egfx_browser_host_linux.c
+    HOST_PLATFORM_OBJ := $(OBJ_DIR)/egfx_browser_host_linux.o
+    HOST_EXTRA_DEPS   :=
+    HOST_LDFLAGS := -ldl -lpthread -lrt -lm $(PORTABLE_LDFLAGS)
 else ifeq ($(UNAME),Windows)
     BACKEND_SRC := egfx_webview_win32.c
     BACKEND_OBJ := $(OBJ_DIR)/egfx_webview_win32.o
     BACKEND_CFLAGS :=
     LDFLAGS := $(PORTABLE_LDFLAGS) -shared -luser32 -lole32 -ladvapi32 -lshlwapi -luuid
+    HOST_PLATFORM_SRC := egfx_browser_host_win32.c
+    HOST_PLATFORM_OBJ := $(OBJ_DIR)/egfx_browser_host_win32.o
+    HOST_EXTRA_DEPS   :=
+    HOST_LDFLAGS := $(PORTABLE_LDFLAGS) -mwindows -luser32 -lole32 -ladvapi32 -lshlwapi -luuid
 else
     BACKEND_SRC := egfx_webview_stub.c
     BACKEND_OBJ := $(OBJ_DIR)/egfx_webview_stub.o
     BACKEND_CFLAGS :=
     LDFLAGS := -shared $(PORTABLE_LDFLAGS)
+    HOST_PLATFORM_SRC := egfx_browser_host_stub.c
+    HOST_PLATFORM_OBJ := $(OBJ_DIR)/egfx_browser_host_stub.o
+    HOST_EXTRA_DEPS   :=
+    HOST_LDFLAGS := -lm $(PORTABLE_LDFLAGS)
 endif
 
 INC_FLAGS := -I.
@@ -117,16 +136,31 @@ ifneq ($(strip $(EMACS_INCLUDE)),)
     INC_FLAGS += -I$(EMACS_INCLUDE)
 endif
 
-MODULE ?= egfx-browser-webview.$(MODULE_EXT)
-OBJS   := $(OBJ_DIR)/egfx_webview_module.o $(OBJ_DIR)/egfx_webview_common.o $(BACKEND_OBJ)
+MODULE   ?= egfx-browser-webview.$(MODULE_EXT)
+OBJS     := $(OBJ_DIR)/egfx_webview_module.o $(OBJ_DIR)/egfx_webview_common.o $(BACKEND_OBJ)
+HOST_BIN ?= egfx-browser-host$(if $(filter Windows,$(UNAME)),.exe,)
+HOST_OBJS := $(OBJ_DIR)/egfx_browser_host.o $(HOST_PLATFORM_OBJ) $(OBJ_DIR)/egfx_webview_common.o $(BACKEND_OBJ)
 TEST_BIN := $(OBJ_DIR)/test_webview_common$(if $(filter Windows,$(UNAME)),.exe,)
 
-.PHONY: all clean test test-native
+.PHONY: all host clean test test-native
 
-all: $(MODULE)
+all: $(MODULE) $(HOST_BIN)
+
+host: $(HOST_BIN)
 
 $(OBJ_DIR):
 	mkdir -p $(OBJ_DIR)
+
+$(OBJ_DIR)/egfx-browser-host-Info.plist: | $(OBJ_DIR)
+	@printf '%s\n' \
+		'<?xml version="1.0" encoding="UTF-8"?>' \
+		'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+		'<plist version="1.0"><dict>' \
+		'<key>CFBundleIdentifier</key><string>io.github.emacs-gfx.browser-host</string>' \
+		'<key>CFBundleName</key><string>egfx-browser-host</string>' \
+		'<key>CFBundleVersion</key><string>0.4.0</string>' \
+		'<key>LSUIElement</key><true/>' \
+		'</dict></plist>' > $@
 
 $(OBJ_DIR)/egfx_webview_module.o: egfx_webview_module.c egfx_webview_internal.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(INC_FLAGS) -c $< -o $@
@@ -137,8 +171,18 @@ $(OBJ_DIR)/egfx_webview_common.o: egfx_webview_common.c egfx_webview_common.h eg
 $(BACKEND_OBJ): $(BACKEND_SRC) egfx_webview_internal.h egfx_webview_common.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(INC_FLAGS) $(BACKEND_CFLAGS) -c $< -o $@
 
+$(OBJ_DIR)/egfx_browser_host.o: egfx_browser_host.c egfx_browser_host.h egfx_webview_internal.h egfx_webview_common.h | $(OBJ_DIR)
+	$(CC) $(CFLAGS) $(INC_FLAGS) -c $< -o $@
+
+$(HOST_PLATFORM_OBJ): $(HOST_PLATFORM_SRC) egfx_browser_host.h egfx_webview_common.h | $(OBJ_DIR)
+	$(CC) $(CFLAGS) $(INC_FLAGS) $(BACKEND_CFLAGS) -c $< -o $@
+
 $(MODULE): $(OBJS)
 	$(CC) $(OBJS) $(LDFLAGS) -o $@
+	@echo "Built $@"
+
+$(HOST_BIN): $(HOST_OBJS) $(HOST_EXTRA_DEPS)
+	$(CC) $(HOST_OBJS) $(HOST_LDFLAGS) -o $@
 	@echo "Built $@"
 
 $(TEST_BIN): tests/test_webview_common.c egfx_webview_common.c egfx_webview_common.h egfx_webview_scripts.h | $(OBJ_DIR)
@@ -150,4 +194,4 @@ test-native: $(TEST_BIN)
 test: test-native
 
 clean:
-	rm -rf $(OBJ_DIR) egfx-browser-webview.dylib egfx-browser-webview.so egfx-browser-webview.dll *.o
+	rm -rf $(OBJ_DIR) egfx-browser-webview.dylib egfx-browser-webview.so egfx-browser-webview.dll egfx-browser-host egfx-browser-host.exe *.o

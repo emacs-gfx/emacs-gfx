@@ -21,6 +21,9 @@
 (defvar egfx-browser--pinned)
 (defvar egfx-browser--pending-load)
 (declare-function egfx-browser--all-buffers "egfx-browser-app" ())
+(declare-function egfx-browser--client-active-remote-dev-ports "egfx-browser-client" ())
+(declare-function egfx-browser--client-memory-search-fast "egfx-browser-client"
+                  (query &optional limit))
 
 (defcustom egfx-browser-search-engines
   '(("g"   "Google"     "https://www.google.com/search?q=%s")
@@ -97,6 +100,19 @@ plist with `:kind', `:url', `:buffer', and `:annotation'."
               (when (not (string-empty-p label))
                 (when (not (string-empty-p url)) (puthash url t seen-urls))
                 (add-cand label (list :kind 'buffer :buffer buf :url url :annotation ann)))))))
+      ;; 1b. Live listening dev ports on connected remote Browser Servers
+      (when (fboundp 'egfx-browser--client-active-remote-dev-ports)
+        (dolist (rp (ignore-errors (egfx-browser--client-active-remote-dev-ports)))
+          (let* ((url (or (plist-get rp :url) ""))
+                 (host (or (plist-get rp :host) "remote"))
+                 (port (or (plist-get rp :port) 0))
+                 (proc (or (plist-get rp :process) ""))
+                 (proc-sfx (if (string-empty-p proc) "" (concat " · " proc)))
+                 (label (format "%s  [%s%s]" url host proc-sfx))
+                 (ann (propertize (format " [REMOTE %s:%d%s]" host port proc-sfx)
+                                  'face 'font-lock-constant-face)))
+            (when (and (not (string-empty-p url)) (> port 0))
+              (add-cand label (append (list :kind 'remote-port :annotation ann) rp))))))
       ;; 2. Bookmarks
       (dolist (bm (egfx-browser--store-bookmark-list))
         (let* ((url (or (plist-get bm :url) ""))
@@ -138,8 +154,58 @@ plist with `:kind', `:url', `:buffer', and `:annotation'."
                           :annotation (propertize (format " [SEARCH %s]" name) 'face 'font-lock-keyword-face))))))
     (cons (nreverse order) table)))
 
+(defun egfx-browser--omnibar-with-memory (string base-cands table)
+  "Augment BASE-CANDS and TABLE dynamically with Page Memory hits for STRING."
+  (let* ((raw-q (if (and (stringp string)
+                         (not (string-empty-p (string-trim string))))
+                    string
+                  (if (minibufferp)
+                      (minibuffer-contents-no-properties)
+                    "")))
+         (q (string-trim raw-q)))
+    (if (or (< (string-bytes q) 3)
+            (not (fboundp 'egfx-browser--client-memory-search-fast)))
+        base-cands
+      (let ((hits (ignore-errors (egfx-browser--client-memory-search-fast q 12)))
+            (ql (downcase q))
+            (extra nil))
+        (dolist (h hits)
+          (let* ((url (or (alist-get 'url h) ""))
+                 (ttl (or (alist-get 'title h) ""))
+                 (already-matched
+                  (and (not (string-empty-p url))
+                       (string-search ql (downcase (concat ttl " " url))))))
+            (when (and (not (string-empty-p url))
+                       (or (not already-matched)
+                           (not (cl-some
+                                 (lambda (c)
+                                   (equal (plist-get (gethash c table) :url) url))
+                                 base-cands))))
+              (let* ((raw-snip (replace-regexp-in-string
+                                "[ \t\r\n]+" " "
+                                (string-trim (or (alist-get 'snippet h) ""))))
+                     (snip (truncate-string-to-width raw-snip 68 nil nil "…"))
+                     (head (if (string-empty-p ttl) url ttl))
+                     (label (format "%s%s  %s"
+                                    head
+                                    (if (string-empty-p snip) ""
+                                      (concat " · " snip))
+                                    url))
+                     (age (egfx-browser--omnibar-relative-time
+                           (alist-get 'captured_at h)))
+                     (ann (propertize
+                           (if (string-empty-p age)
+                               " [MEMORY]"
+                             (format " [MEMORY · %s]" age))
+                           'face 'font-lock-doc-face)))
+                (puthash label (list :kind 'memory :url url :annotation ann) table)
+                (push label extra)))))
+        (if extra
+            (append base-cands (nreverse extra))
+          base-cands)))))
+
 (defun egfx-browser--omnibar-read (prompt &optional initial-input allow-switch-buffer default)
-  "Read a URL, search query, bookmark, history entry, or open tab via Omnibar.
+  "Read a URL, search query, bookmark, history, memory hit, or tab via Omnibar.
 Returns either `(buffer . BUF)' when an open buffer candidate was selected
 and ALLOW-SWITCH-BUFFER is non-nil, or a target string."
   (let* ((built (egfx-browser--omnibar-candidates allow-switch-buffer))
@@ -154,7 +220,8 @@ and ALLOW-SWITCH-BUFFER is non-nil, or a target string."
                        (annotation-function
                         . ,(lambda (cand)
                              (or (plist-get (gethash cand table) :annotation) ""))))
-                   (complete-with-action action cands string pred))))
+                   (let ((all (egfx-browser--omnibar-with-memory string cands table)))
+                     (complete-with-action action all string pred)))))
          (hist (when history-add-new-input 'egfx-browser--url-history))
          (pick (completing-read prompt coll nil nil initial-input hist default))
          (meta (gethash pick table)))
@@ -163,6 +230,10 @@ and ALLOW-SWITCH-BUFFER is non-nil, or a target string."
            allow-switch-buffer
            (buffer-live-p (plist-get meta :buffer)))
       (cons 'buffer (plist-get meta :buffer)))
+     ((and meta (eq (plist-get meta :kind) 'remote-port))
+      (if allow-switch-buffer
+          (cons 'remote-port meta)
+        (plist-get meta :url)))
      ((and meta (eq (plist-get meta :kind) 'search))
       (let ((q (string-trim (read-string (format "%s search: " (or (plist-get meta :name) "Web"))))))
         (if (string-empty-p q)

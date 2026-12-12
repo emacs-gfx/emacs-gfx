@@ -685,11 +685,21 @@ is a zero-arg function opening the full Emacs buffer when pressing `E'."
 (defvar egfx-browser--session-toast-anchor-window nil
   "Anchor browser window for repositioning the session restore toast.")
 
+(defvar egfx-browser--session-toast-pending nil
+  "Non-nil while the startup session restore toast is scheduled to appear.
+Prevents continuous WAL autosave from clobbering the saved session on disk
+during `egfx-browser--startup-session-toast-delay' before the toast renders.")
+
 (defun egfx-browser--session-toast-live-p ()
   "Return non-nil when the top-right session restore popup is visible."
   (and (framep egfx-browser--session-toast-frame)
        (frame-live-p egfx-browser--session-toast-frame)
        (frame-visible-p egfx-browser--session-toast-frame)))
+
+(defun egfx-browser--session-toast-active-p ()
+  "Return non-nil when the startup session restore toast is pending or visible."
+  (or egfx-browser--session-toast-pending
+      (egfx-browser--session-toast-live-p)))
 
 (defun egfx-browser--session-toast-on-resize (frame)
   "Keep the top-right session restore toast anchored when FRAME resizes."
@@ -700,19 +710,29 @@ is a zero-arg function opening the full Emacs buffer when pressing `E'."
      egfx-browser--session-toast-anchor-window
      12 10)))
 
-(defun egfx-browser--session-toast-close ()
-  "Hide the top-right session restore popup cleanly without stealing focus."
-  (egfx-browser--popup-dismiss-tooltip t)
-  (when (timerp egfx-browser--session-toast-timer)
-    (cancel-timer egfx-browser--session-toast-timer)
-    (setq egfx-browser--session-toast-timer nil))
-  (remove-hook 'window-size-change-functions #'egfx-browser--session-toast-on-resize)
-  (let ((frame egfx-browser--session-toast-frame))
-    (setq egfx-browser--session-toast-anchor-window nil)
-    (when (and (framep frame) (frame-live-p frame) (frame-visible-p frame))
-      (ignore-errors (make-frame-invisible frame t))
-      (when (fboundp 'egfx-refresh)
-        (run-at-time 0 nil #'egfx-refresh)))))
+(defun egfx-browser--session-toast-close (&optional suppress-flush)
+  "Hide the top-right session restore popup cleanly without stealing focus.
+When SUPPRESS-FLUSH is nil and a pending or visible toast was pausing
+continuous WAL autosave, flush current open tabs now that the prompt closed."
+  (let ((was-active (egfx-browser--session-toast-active-p)))
+    (setq egfx-browser--session-toast-pending nil)
+    (egfx-browser--popup-dismiss-tooltip t)
+    (when (timerp egfx-browser--session-toast-timer)
+      (cancel-timer egfx-browser--session-toast-timer)
+      (setq egfx-browser--session-toast-timer nil))
+    (remove-hook 'window-size-change-functions #'egfx-browser--session-toast-on-resize)
+    (let ((frame egfx-browser--session-toast-frame))
+      (setq egfx-browser--session-toast-anchor-window nil)
+      (when (and (framep frame) (frame-live-p frame) (frame-visible-p frame))
+        (ignore-errors (make-frame-invisible frame t))
+        (when (fboundp 'egfx-refresh)
+          (run-at-time 0 nil #'egfx-refresh))))
+    (when (and was-active
+               (not suppress-flush)
+               (fboundp 'egfx-browser--all-buffers)
+               (egfx-browser--all-buffers)
+               (fboundp 'egfx-browser--session-mark-dirty))
+      (egfx-browser--session-mark-dirty t))))
 
 (defun egfx-browser--session-toast-contrast-fg (bg-hex)
   "Return legible button foreground (`#ffffff' or `#111827') over BG-HEX."
@@ -766,7 +786,7 @@ Return `(BUFFER . PALETTE)'."
                            (define-key m [mouse-1]
                                        (lambda (_e)
                                          (interactive "e")
-                                         (egfx-browser--session-toast-close)
+                                         (egfx-browser--session-toast-close t)
                                          (when (functionp fn)
                                            (funcall fn))))
                            m)))

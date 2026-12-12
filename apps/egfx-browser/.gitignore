@@ -11,4 +11,13 @@ __pycache__/
 *.so
 *.dylib
 *.dll
-native/build/
+**/native/build/
+**/kernel/target/
+**/native/egfx-browser-host
+**/native/egfx-browser-host.exe
+**/native/egfx-browserd
+**/native/egfx-browserd.exe
+native/egfx-browser-host
+native/egfx-browser-host.exe
+native/egfx-browserd
+native/egfx-browserd.exe

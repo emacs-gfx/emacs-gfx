@@ -41,6 +41,8 @@
 (declare-function egfx-browser-open "egfx-browser-app" (&optional url-or-query other-window))
 (declare-function egfx-browser-open-background "egfx-browser-app" (url-or-query))
 (declare-function egfx-browser-toggle-mute "egfx-browser-app" ())
+(declare-function egfx-browser--client-memory-search-fast "egfx-browser-client"
+                  (query &optional limit))
 
 (defconst egfx-browser--hub-sections '(tabs bookmarks history downloads)
   "Ordered sections displayed in the unified floating Browser Hub.")
@@ -50,7 +52,7 @@
                :empty "No open tabs (press t to open a page)")
     (bookmarks :label "Bookmarks" :key "B" :placeholder "bookmarks (title, folder, tag)"
                :empty "No bookmarks yet (press b on any page to bookmark)")
-    (history   :label "History"   :key "H" :placeholder "history (title, host, URL)"
+    (history   :label "History"   :key "H" :placeholder "history & page memory (title, text, URL)"
                :empty "No browsing history yet")
     (downloads :label "Downloads" :key "D" :placeholder "downloads (file, state, URL)"
                :empty "No downloads yet"))
@@ -156,7 +158,12 @@ filtering so the card never flickers.")
                  (title (egfx-browser--tab-display-title st))
                  (url (or (plist-get st :url) ""))
                  (host (egfx-browser--short-host url))
-                 (sc (egfx-browser--hub-score-pair q title (concat host " " url))))
+                 (tags (concat (if (plist-get st :need-human) "blocked human attention " "")
+                               (if (not (equal (or (plist-get st :host-mode) "embedded") "embedded"))
+                                   (concat "detached " (plist-get st :host-mode) " ")
+                                 "")
+                               (or (plist-get st :act-msg) "")))
+                 (sc (egfx-browser--hub-score-pair q title (concat tags " " host " " url))))
             (when sc
               (push (cons sc tb) scored))))
         (mapcar #'cdr (sort (nreverse scored)
@@ -201,6 +208,33 @@ filtering so the card never flickers.")
                        (concat state " " path " " url)))))))
             (when sc
               (push (cons sc it) scored))))
+        (when (and (eq section 'history)
+                   (>= (string-bytes q) 3)
+                   (fboundp 'egfx-browser--client-memory-search-fast))
+          (let ((seen (make-hash-table :test #'equal)))
+            (dolist (pair scored)
+              (when-let* ((u (plist-get (cdr pair) :url)))
+                (puthash u t seen)))
+            (dolist (h (ignore-errors (egfx-browser--client-memory-search-fast q 15)))
+              (let ((u (or (alist-get 'url h) "")))
+                (when (and (not (string-empty-p u))
+                           (not (gethash u seen)))
+                  (puthash u t seen)
+                  (let* ((ttl (or (alist-get 'title h) u))
+                         (snip (truncate-string-to-width
+                                (replace-regexp-in-string
+                                 "[ \t\r\n]+" " "
+                                 (string-trim (or (alist-get 'snippet h) "")))
+                                56 nil nil "…")))
+                    (push (cons 250
+                                (list :url u
+                                      :title (if (string-empty-p snip)
+                                                 (format "[Memory] %s" ttl)
+                                               (format "[Memory] %s · %s" ttl snip))
+                                      :visit-count 1
+                                      :last-visited (or (alist-get 'captured_at h)
+                                                        (float-time))))
+                          scored)))))))
         (mapcar #'cdr (sort (nreverse scored)
                             (lambda (a b) (> (car a) (car b))))))))))
 
@@ -506,13 +540,27 @@ Keeps the child frame alive and invisible for instant crash-free reuse."
        (let* ((st (egfx-browser--tabs-buffer-snapshot item))
               (url (or (plist-get st :url) ""))
               (host (egfx-browser--short-host url))
-              (pinned (plist-get st :pinned)))
+              (pinned (plist-get st :pinned))
+              (nhuman (plist-get st :need-human))
+              (hmode (or (plist-get st :host-mode) "embedded"))
+              (status-tag (cond
+                           (nhuman "HUMAN")
+                           ((equal hmode "floating") "DETACHED")
+                           ((equal hmode "headless") "HEADLESS")
+                           (t nil)))
+              (m-raw (cond
+                      ((and status-tag (not (string-empty-p host)))
+                       (format "%s · %s" status-tag host))
+                      (status-tag status-tag)
+                      ((and (not (string-empty-p host))
+                            (not (string= host (egfx-browser--tab-display-title st))))
+                       host)
+                      (t ""))))
          (setq icon-pair (egfx-browser--tab-status-icon st pal rbg 4)
                raw-title (egfx-browser--tab-display-title st)
-               meta-str (if (and (not (string-empty-p host))
-                                 (not (string= host raw-title)))
-                            (truncate-string-to-width host 16 nil nil "…")
-                          "")
+               meta-str (if (string-empty-p m-raw)
+                            ""
+                          (truncate-string-to-width m-raw 22 nil nil "…"))
                help-str (format "%s\n%s" raw-title url)
                can-delete (not pinned)
                del-tip "Close tab (d)")))

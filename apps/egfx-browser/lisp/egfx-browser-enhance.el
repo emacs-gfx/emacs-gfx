@@ -199,6 +199,9 @@ When nil, falls back to neutral system monospace fonts."
 (defvar-local egfx-browser--clip-engine-ready nil
   "Non-nil once bundled clip/reader JS assets are injected into this page.")
 
+(defvar-local egfx-browser--io-bus-ready nil
+  "Non-nil once bundled `assets/egfx-io-bus.js' is injected into this page.")
+
 (defvar-local egfx-browser--last-enhance-sig nil
   "Last enhancement bundle signature pushed to this WebView.")
 
@@ -213,6 +216,9 @@ When nil, falls back to neutral system monospace fonts."
 
 (defvar egfx-browser--clip-engine-source-cache nil
   "Lazily loaded cached source of bundled `assets/egfx-clip-engine.js'.")
+
+(defvar egfx-browser--io-bus-source-cache nil
+  "Lazily loaded cached source of bundled `assets/egfx-io-bus.js'.")
 
 ;; ---------------------------------------------------------------------------
 ;; URL Pattern Matching (Elisp + Compiled JS)
@@ -525,6 +531,82 @@ automatically self-heals if the page navigated or reloaded silently."
          (when (and ok (buffer-live-p buf))
            (with-current-buffer buf
              (setq egfx-browser--clip-engine-ready t)))
+         (funcall callback ok val))))))
+
+(defun egfx-browser--io-bus-asset-path ()
+  "Return absolute path to bundled `assets/egfx-io-bus.js', or nil."
+  (when-let* ((root (egfx-browser--package-root))
+              (f (expand-file-name "assets/egfx-io-bus.js" root)))
+    (and (file-readable-p f) f)))
+
+(defun egfx-browser--io-bus-source ()
+  "Return lazily cached `egfx-io-bus' JS bundle guarded against double load."
+  (or egfx-browser--io-bus-source-cache
+      (when-let* ((path (egfx-browser--io-bus-asset-path)))
+        (let ((raw (with-temp-buffer
+                     (insert-file-contents path)
+                     (buffer-string))))
+          (setq egfx-browser--io-bus-source-cache
+                (concat "if(!window.__egfxIoBus||window.__egfxIoBus.version!==1){\n"
+                        raw
+                        "\n}\n"))))))
+
+(defun egfx-browser--io-bus-build-script (expr require-clip &optional include-bundle)
+  "Build JS expression evaluating EXPR against `window.__egfxIoBus'.
+When REQUIRE-CLIP is non-nil, also require `window.__egfxClipEngine'.
+When INCLUDE-BUNDLE is non-nil, prepend lazy-guarded bundles."
+  (let ((call (format
+               "(function(){if(!window.__egfxIoBus||window.__egfxIoBus.version!==1)return '__EGFX_NEED_IO_BUS__';%sreturn (%s);})();"
+               (if require-clip
+                   "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==2)return '__EGFX_NEED_CLIP_ENGINE__';"
+                 "")
+               expr)))
+    (if include-bundle
+        (concat (if require-clip
+                    (concat (or (egfx-browser--defuddle-source) "")
+                            "\n"
+                            (or (egfx-browser--clip-engine-source) "")
+                            "\n")
+                  "")
+                (or (egfx-browser--io-bus-source) "")
+                "\n"
+                call)
+      call)))
+
+(defun egfx-browser--io-bus-eval (expr require-clip callback)
+  "Evaluate `window.__egfxIoBus' EXPR in current buffer and invoke CALLBACK.
+Lazily injects `assets/egfx-io-bus.js' (plus `defuddle.js' and
+`egfx-clip-engine.js' when REQUIRE-CLIP is non-nil) once per page and
+self-heals on navigation."
+  (let* ((buf (current-buffer))
+         (need-bundle (or (not egfx-browser--io-bus-ready)
+                          (and require-clip (not egfx-browser--clip-engine-ready))))
+         (script (egfx-browser--io-bus-build-script expr require-clip need-bundle)))
+    (egfx-browser-eval-js
+     script
+     (lambda (ok val)
+       (if (and ok
+                (member val '("__EGFX_NEED_IO_BUS__" "__EGFX_NEED_CLIP_ENGINE__"))
+                (not need-bundle)
+                (buffer-live-p buf))
+           (with-current-buffer buf
+             (setq egfx-browser--io-bus-ready nil)
+             (when require-clip
+               (setq egfx-browser--clip-engine-ready nil))
+             (egfx-browser-eval-js
+              (egfx-browser--io-bus-build-script expr require-clip t)
+              (lambda (ok2 val2)
+                (when (and ok2 (buffer-live-p buf))
+                  (with-current-buffer buf
+                    (setq egfx-browser--io-bus-ready t)
+                    (when require-clip
+                      (setq egfx-browser--clip-engine-ready t))))
+                (funcall callback ok2 val2))))
+         (when (and ok (buffer-live-p buf))
+           (with-current-buffer buf
+             (setq egfx-browser--io-bus-ready t)
+             (when require-clip
+               (setq egfx-browser--clip-engine-ready t))))
          (funcall callback ok val))))))
 
 (defun egfx-browser--font-quote-family (family)
@@ -917,8 +999,19 @@ any setting whose signature changed (or all settings when FORCE is non-nil)."
                (policy-sig (cons base-scheme overrides-csv))
                (bundles (egfx-browser--compile-user-bundles
                          base-scheme active-eng dk-opts font-cfg site-overrides))
+               (storage-preload
+                (if (and (not egfx-browser--private)
+                         egfx-browser--profile-dir
+                         (fboundp 'egfx-browser--import-build-profile-storage-preload-js))
+                    (egfx-browser--import-build-profile-storage-preload-js
+                     egfx-browser--profile-dir)
+                  ""))
+               (start-bundle
+                (cond ((string-empty-p storage-preload) (car bundles))
+                      ((string-empty-p (car bundles)) storage-preload)
+                      (t (concat storage-preload "\n" (car bundles)))))
                (sig (list egfx-browser--canvas scheme engine dk-opts font-cfg
-                          (car bundles) (cdr bundles) policy-sig))
+                          start-bundle (cdr bundles) policy-sig))
                (prev egfx-browser--last-enhance-sig)
                (same-canvas (and prev (eq (nth 0 prev) egfx-browser--canvas)))
                (scheme-changed (or force (not same-canvas) (not (eq (nth 1 prev) scheme))))
@@ -928,8 +1021,8 @@ any setting whose signature changed (or all settings when FORCE is non-nil)."
                (font-changed (or force (not same-canvas)
                                  (not (equal (nth 4 prev) font-cfg))))
                (scripts-changed (or force (not same-canvas)
-                                    (not (eq (nth 5 prev) (car bundles)))
-                                    (not (eq (nth 6 prev) (cdr bundles)))))
+                                    (not (equal (nth 5 prev) start-bundle))
+                                    (not (equal (nth 6 prev) (cdr bundles)))))
                (policy-changed (or force (not same-canvas)
                                    (not (equal (nth 7 prev) policy-sig)))))
           (when policy-changed
@@ -939,7 +1032,7 @@ any setting whose signature changed (or all settings when FORCE is non-nil)."
             (egfx-browser--call egfx-browser--canvas 'set-color-scheme (symbol-name scheme)))
           (when (and scripts-changed (not apply-live))
             (egfx-browser--call egfx-browser--canvas 'set-user-scripts
-                                (car bundles) (cdr bundles)))
+                                start-bundle (cdr bundles)))
           (when (or scheme-changed dark-changed font-changed scripts-changed policy-changed)
             (setq egfx-browser--last-enhance-sig sig))
           (when apply-live
@@ -1534,8 +1627,12 @@ buffer where custom fonts are off, activates them on the current site."
               (setq row-idx (1+ row-idx)))))
         (insert "\n")))))
 
-(defun egfx-browser--render-reader-emacs-buffer (data)
-  "Render extracted reader DATA plist inside a native Emacs buffer."
+(defun egfx-browser--reader-insert-document (data &optional link-action-fn numbered-links)
+  "Insert extracted reader DATA plist at point in the current buffer.
+LINK-ACTION-FN is called with `(HREF)' when a link button is activated
+\(defaults to `egfx-browser-open').  When NUMBERED-LINKS is non-nil, prefix
+each rendered link button with `[N] '.  Returns a list of `(NUM HREF TEXT)'
+link entries rendered in order."
   (let* ((title (let ((tl (plist-get data :title)))
                   (if (and (stringp tl) (not (string-empty-p (string-trim tl))))
                       (string-trim tl)
@@ -1544,17 +1641,41 @@ buffer where custom fonts are off, activates them on the current site."
          (published (let ((p (plist-get data :published))) (if (stringp p) (string-trim p) "")))
          (url (let ((u (plist-get data :url))) (if (stringp u) (string-trim u) "")))
          (blocks (let ((bs (plist-get data :blocks))) (and (listp bs) bs)))
-         (buf (get-buffer-create (format "*Browser Reader: %s*" title))))
-    (with-current-buffer buf
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (insert (propertize title 'face '(:height 1.35 :weight bold)) "\n")
-        (let ((meta (string-join (cl-remove-if #'string-empty-p (list byline published)) " · ")))
-          (when (not (string-empty-p meta))
-            (insert (propertize meta 'face 'shadow) "\n")))
-        (when (not (string-empty-p url))
-          (insert (propertize url 'face 'link) "\n"))
-        (insert (propertize (make-string 68 ?─) 'face 'shadow) "\n\n")
+         (nav-links (let ((nl (plist-get data :navLinks))) (and (listp nl) nl)))
+         (act-fn (or link-action-fn #'egfx-browser-open))
+         (link-idx 0)
+         (collected nil)
+         (insert-link
+          (lambda (href ltxt prefix)
+            (when (and (stringp href) (not (string-empty-p href))
+                       (string-prefix-p "http" href))
+              (cl-incf link-idx)
+              (let* ((num link-idx)
+                     (label (if (and (stringp ltxt)
+                                     (not (string-empty-p (string-trim ltxt))))
+                                (string-trim ltxt)
+                              href))
+                     (target href))
+                (push (list num target label) collected)
+                (insert prefix)
+                (insert-text-button
+                 (if numbered-links
+                     (format "[%d] %s" num label)
+                   (format "[%s]" label))
+                 'action (lambda (_btn) (funcall act-fn target))
+                 'egfx-browser-link-url target
+                 'egfx-browser-link-num num
+                 'help-echo target
+                 'follow-link t)
+                (insert "\n"))))))
+    (insert (propertize title 'face '(:height 1.35 :weight bold)) "\n")
+    (let ((meta (string-join (cl-remove-if #'string-empty-p (list byline published)) " · ")))
+      (when (not (string-empty-p meta))
+        (insert (propertize meta 'face 'shadow) "\n")))
+    (when (not (string-empty-p url))
+      (insert (propertize url 'face 'link) "\n"))
+    (insert (propertize (make-string 68 ?─) 'face 'shadow) "\n\n")
+    (if blocks
         (dolist (blk blocks)
           (when (listp blk)
             (let ((tag (let ((tg (plist-get blk :tag))) (if (stringp tg) tg "p")))
@@ -1606,18 +1727,29 @@ buffer where custom fonts are off, activates them on the current site."
                        (fill-region start (point)))))))
               (dolist (lk links)
                 (when (listp lk)
-                  (let ((href (plist-get lk :href))
-                        (ltxt (plist-get lk :text)))
-                    (when (and (stringp href) (not (string-empty-p href))
-                               (string-prefix-p "http" href))
-                      (insert "    ")
-                      (insert-text-button
-                       (format "[%s]" (if (and (stringp ltxt) (not (string-empty-p ltxt)))
-                                          ltxt href))
-                       'action (lambda (_btn) (egfx-browser-open href))
-                       'help-echo href
-                       'follow-link t)
-                      (insert "\n")))))))))
+                  (funcall insert-link (plist-get lk :href) (plist-get lk :text) "    "))))))
+      (let ((fallback (or (plist-get data :markdown) (plist-get data :text))))
+        (when (and (stringp fallback) (not (string-empty-p (string-trim fallback))))
+          (insert (string-trim fallback) "\n\n"))))
+    (when nav-links
+      (insert "\n" (propertize (make-string 48 ?─) 'face 'shadow) "\n"
+              (propertize "Page Links\n" 'face 'bold))
+      (dolist (lk nav-links)
+        (when (listp lk)
+          (funcall insert-link (plist-get lk :href) (plist-get lk :text) "  "))))
+    (nreverse collected)))
+
+(defun egfx-browser--render-reader-emacs-buffer (data)
+  "Render extracted reader DATA plist inside a native Emacs buffer."
+  (let* ((title (let ((tl (plist-get data :title)))
+                  (if (and (stringp tl) (not (string-empty-p (string-trim tl))))
+                      (string-trim tl)
+                    "Article")))
+         (buf (get-buffer-create (format "*Browser Reader: %s*" title))))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (egfx-browser--reader-insert-document data #'egfx-browser-open))
       (special-mode)
       (visual-line-mode 1)
       (goto-char (point-min))

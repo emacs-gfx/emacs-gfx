@@ -166,6 +166,33 @@ bool        egfx_wv_extract_host (const char *url_or_host,
 bool        egfx_wv_domain_matches (const char *candidate,
                                     const char *target_domain);
 
+#ifndef EGFX_WV_COOKIE_T_DEFINED
+#define EGFX_WV_COOKIE_T_DEFINED
+typedef struct {
+	const char *name;
+	const char *value;
+	const char *domain;
+	const char *path;
+	double      expires;
+	bool        secure;
+	bool        http_only;
+	const char *same_site;
+} egfx_wv_cookie_t;
+#endif
+
+/* Parse `egfx:scroll:<sx>:<sy>[:<ratio>]' reported by the document-start JS
+   scroll observer.  OUT_SX, OUT_SY, and OUT_RATIO may each be NULL. */
+bool        egfx_wv_parse_scroll_message (const char *msg,
+                                          int *out_sx,
+                                          int *out_sy,
+                                          double *out_ratio);
+
+/* Parse record-separated (\x1e) / unit-separated (\x1f) cookie payload in
+   place inside BUF (`name \x1f value \x1f domain \x1f path \x1f expires \x1f
+   secure \x1f httpOnly \x1f sameSite') and allocate *OUT_ARR (caller frees). */
+size_t      egfx_wv_parse_cookie_records (char *buf,
+                                          egfx_wv_cookie_t **out_arr);
+
 /* Lightweight growable buffer for building JSON arrays across OS backends. */
 typedef struct {
 	char  *buf;

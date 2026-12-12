@@ -189,10 +189,37 @@
 ;; Maximum number of recently closed tabs kept for `egfx-browser-undo-close'.
 ;;
 ;; Variable: egfx-browser-auto-save-session
-;; When non-nil, automatically save open `egfx-browser' tabs on Emacs exit.
+;; How `egfx-browser' auto-saves open tabs into SQLite WAL (`t', `exit-only', or nil).
 ;;
 ;; Variable: egfx-browser-restore-session-on-startup
 ;; Startup session restore behavior (`ask', `auto', or nil) when the first tab opens.
+;;
+;; Variable: egfx-browser-session-scope
+;; Default session binding policy (`global', `project', or `instance').
+;;
+;; Variable: egfx-browser-client-label
+;; Human-readable label identifying this Emacs client, or nil for `emacs-<pid>'.
+;;
+;; Variable: egfx-browser-restore-form-drafts
+;; When non-nil, include dirty non-sensitive form inputs in tab checkpoints.
+;;
+;; Variable: egfx-browser-server-policy
+;; Lifecycle policy (`on-demand', `always', or `disabled') for `egfx-browserd'.
+;;
+;; Variable: egfx-browser-remote-control
+;; When non-nil, allow authenticated local CLI and AI agents to control live tabs.
+;;
+;; Variable: egfx-browser-remote-notify-new-ports
+;; When non-nil, notify in echo area when a connected remote opens a dev port.
+;;
+;; Variable: egfx-browser-remote-download-target
+;; Where WebView downloads save when browsing a remote Browser Server (`local', `remote', or `ask').
+;;
+;; Variable: egfx-browser-memory-auto-index
+;; When non-nil, index settled non-private web pages into L3 Temporal Web Memory.
+;;
+;; Variable: egfx-browser-status-hook
+;; Hook run when a browser tab's activity status changes (`OSC 7501' parity).
 ;;
 ;; Variable: egfx-browser-keymap-style
 ;; Keyboard binding preset (`default' or `vimium') for `egfx-browser-mode'.
@@ -737,6 +764,114 @@
 ;; Delete saved browser session NAME.
 ;;;###autoload (autoload 'egfx-browser-session-delete "egfx-browser" nil t)
 ;;
+;; Function: egfx-browser-session-switch (&optional session-id)
+;; Switch this Emacs client to SESSION-ID, swapping open browser tabs cleanly.
+;;;###autoload (autoload 'egfx-browser-session-switch "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-session-fork (&optional new-name)
+;; Fork the current browser session into NEW-NAME without reloading live tabs.
+;;;###autoload (autoload 'egfx-browser-session-fork "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tab-set-activity (state &optional kind message need-human buffer)
+;; Set `OSC 7501'-style activity STATE on BUFFER.
+;;;###autoload (autoload 'egfx-browser-tab-set-activity "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-tab-resolve-activity (&optional tab-id-or-buffer)
+;; Clear `blocked' / `need=human' activity on TAB-ID-OR-BUFFER and wake waiters.
+;;;###autoload (autoload 'egfx-browser-tab-resolve-activity "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-remote-control-toggle (&optional arg)
+;; Toggle `egfx-browser-remote-control' for external CLI and AI agents.
+;;;###autoload (autoload 'egfx-browser-remote-control-toggle "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-server-connect ()
+;; Connect this Emacs client to `egfx-browserd' (spawning it if needed).
+;;;###autoload (autoload 'egfx-browser-server-connect "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-server-disconnect ()
+;; Disconnect this Emacs client from `egfx-browserd'.
+;;;###autoload (autoload 'egfx-browser-server-disconnect "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-server-status ()
+;; Return and optionally display `egfx-browserd' broker & client lease status.
+;;;###autoload (autoload 'egfx-browser-server-status "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-remote-connect (host &optional url remote-session)
+;; Connect local 120 FPS `egfx-browser' directly to remote HOST via P2P UDP or SSH.
+;;;###autoload (autoload 'egfx-browser-remote-connect "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-remote-ports (&optional host port)
+;; Discover and open listening web/dev ports on connected remote HOST.
+;;;###autoload (autoload 'egfx-browser-remote-ports "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-remote-open-file (&optional remote-path host background)
+;; Browse and open a remote static file or directory on HOST in local 120 FPS WebView.
+;;;###autoload (autoload 'egfx-browser-remote-open-file "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-remote-upload-file (&optional remote-path host selector)
+;; Pick REMOTE-PATH on remote HOST and attach it to `<input type="file">'.
+;;;###autoload (autoload 'egfx-browser-remote-upload-file "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-remote-download (&optional url dest-dir filename host)
+;; Download URL directly onto connected remote Browser Server HOST (`~/Downloads').
+;;;###autoload (autoload 'egfx-browser-remote-download "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-remote-egress-toggle (&optional mode host)
+;; Toggle Smart Split-Tunneling (`split') vs full remote egress (`full').
+;;;###autoload (autoload 'egfx-browser-remote-egress-toggle "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-remote-sync (&optional host)
+;; Force an immediate bidirectional tab and cookie sync with remote HOST.
+;;;###autoload (autoload 'egfx-browser-remote-sync "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-remote-disconnect (&optional host close-tabs)
+;; Disconnect active remote browser link HOST (or choose interactively).
+;;;###autoload (autoload 'egfx-browser-remote-disconnect "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-remote-status ()
+;; Return and optionally display active P2P/SSH remote browser connections.
+;;;###autoload (autoload 'egfx-browser-remote-status "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-keep-alive-toggle (&optional arg)
+;; Toggle 24/7 background Keep Alive on the current tab (`M g').
+;;;###autoload (autoload 'egfx-browser-keep-alive-toggle "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-process-list ()
+;; Display active and 24/7 background Keep-Alive pages across the workspace.
+;;;###autoload (autoload 'egfx-browser-process-list "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-process-bg (&optional transient)
+;; Keep the current tab running 24/7 in the background (`Keep Alive ON').
+;;;###autoload (autoload 'egfx-browser-process-bg "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-process-fg (&optional tab-id)
+;; Bring a 24/7 Keep-Alive or waiting background tab back to local Emacs.
+;;;###autoload (autoload 'egfx-browser-process-fg "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-memory-search (query &optional view-offline)
+;; Search full-text Page Memory across everything you have read for QUERY.
+;;;###autoload (autoload 'egfx-browser-memory-search "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-memory-diff (&optional url)
+;; Compare content changes between the latest two visits of URL (`M =').
+;;;###autoload (autoload 'egfx-browser-memory-diff "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-watch-add (selector-or-key &optional interval-sec trigger-spec)
+;; Watch a page or page section 24/7 for real changes (`M w').
+;;;###autoload (autoload 'egfx-browser-watch-add "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-watch-list (&optional check-now)
+;; Display watched pages and recent change alerts (`M W').
+;;;###autoload (autoload 'egfx-browser-watch-list "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-syscall-record (&optional name)
+;; Record or save a web interaction as a reusable Quick Action (`M a').
+;;;###autoload (autoload 'egfx-browser-syscall-record "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-syscall-run (name &optional args-alist force-browser)
+;; Run a saved Quick Action NAME and display its result (`M A').
+;;;###autoload (autoload 'egfx-browser-syscall-run "egfx-browser" nil t)
+;;
 ;; --- Downloads ---
 ;;
 ;; Function: egfx-browser-downloads (&optional full-buffer)
@@ -758,6 +893,10 @@
 ;; Function: egfx-browser-download-dired ()
 ;; Open Dired on the containing directory of the downloaded file at point.
 ;;;###autoload (autoload 'egfx-browser-download-dired "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-download-to-remote (&optional ask-dir)
+;; Redirect or download the entry at point directly onto the remote Browser Server.
+;;;###autoload (autoload 'egfx-browser-download-to-remote "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-download-cancel-at-point ()
 ;; Cancel the active download on the current line.
@@ -1111,6 +1250,8 @@
 (require 'egfx-browser-omnibar)
 (require 'egfx-browser-library)
 (require 'egfx-browser-favicon)
+(require 'egfx-browser-session)
+(require 'egfx-browser-client)
 (require 'egfx-browser-tabs)
 (require 'egfx-browser-hub)
 (require 'egfx-browser-hints)
@@ -1119,6 +1260,176 @@
 (require 'egfx-browser-integrations)
 (require 'egfx-browser-app)
 (require 'egfx-browser-menu)
+
+(defvar egfx-mesh-open-url-function)
+(defvar egfx-mesh-focus-tab-function)
+(defvar egfx-mesh-close-tab-function)
+(defvar egfx-mesh-remote-changed-hook)
+(defvar egfx-mesh-node-changed-hook)
+
+(defun egfx-browser--resolve-remote-for-node (node)
+  "Find live remote gateway alist for NODE, syncing local cache if needed."
+  (when (and (stringp node)
+             (not (string-empty-p node))
+             (not (equal node "local"))
+             (egfx-browser--client-ensure-connected t))
+    (let* ((st (ignore-errors
+                 (egfx-browser--client-rpc-sync "remote.status" nil 3.0)))
+           (rems (append (alist-get 'remotes st) nil))
+           (hit (cl-find-if
+                 (lambda (r)
+                   (or (string-equal-ignore-case (or (alist-get 'host r) "") node)
+                       (string-equal-ignore-case (or (alist-get 'slug r) "") node)))
+                 rems)))
+      (when hit
+        (egfx-browser--client-cache-remote-entry hit))
+      hit)))
+
+(defun egfx-browser--session-id-for-node (node)
+  "Return isolated browser session ID (`\"default\"' or `\"remote:<slug>\"') for NODE."
+  (if (or (null node) (string-empty-p node) (equal node "local"))
+      "default"
+    (let ((rem (egfx-browser--resolve-remote-for-node node)))
+      (or (alist-get 'session_id rem)
+          (concat "remote:"
+                  (replace-regexp-in-string "[^a-z0-9_-]" "-"
+                                            (downcase node)))))))
+
+(defun egfx-browser--ensure-node-session (node)
+  "Switch active browser session cleanly to NODE's isolated workspace."
+  (let ((target-sid (egfx-browser--session-id-for-node node)))
+    (when (or (not (equal target-sid (egfx-browser--active-session)))
+              (and (null (egfx-browser--all-buffers))
+                   (not egfx-browser--startup-session-checked)))
+      (ignore-errors (egfx-browser-session-switch target-sid))
+      (setq egfx-browser--active-session-id target-sid
+            egfx-browser--startup-session-checked t))
+    target-sid))
+
+(defun egfx-browser--mesh-open-url (url &optional node)
+  "Open Mesh OAuth, dev-port, or `show' URL inside Emacs at 120 FPS."
+  (prog1
+      (if (and (stringp node)
+               (not (string-empty-p node))
+               (not (equal node "local"))
+               (egfx-browser--client-ensure-connected t))
+          (let* ((rem (egfx-browser--resolve-remote-for-node node))
+                 (rprof (or (alist-get 'profile rem)
+                            (concat "remote-"
+                                    (replace-regexp-in-string "[^a-z0-9_-]" "-"
+                                                              (downcase node)))))
+                 (eff-url
+                  (if (string-match-p
+                       "\\`https?://\\(?:localhost\\|127\\.0\\.0\\.1\\|\\[::1\\]\\)"
+                       (or url ""))
+                      (let ((fwd (ignore-errors
+                                   (egfx-browser--client-rpc-sync
+                                    "remote.forward_url"
+                                    `(("host" . ,node) ("url" . ,url))
+                                    4.0))))
+                        (or (alist-get 'url fwd) url))
+                    url)))
+            (egfx-browser--ensure-node-session node)
+            (egfx-browser--open-with-options eff-url :profile-name rprof))
+        (egfx-browser--ensure-node-session "local")
+        (egfx-browser-open url))
+    (ignore-errors (egfx-browser--session-mark-dirty t))))
+
+(defun egfx-browser--mesh-focus-tab (tab-id &optional session-id url)
+  "Focus or open `egfx-browser' TAB-ID directly in the selected Emacs window."
+  (when (and (stringp session-id)
+             (not (string-empty-p session-id))
+             (string-prefix-p "remote:" session-id))
+    (egfx-browser--resolve-remote-for-node (substring session-id 7)))
+  (when (and (stringp session-id)
+             (not (string-empty-p session-id))
+             (not (equal session-id (egfx-browser--active-session))))
+    (ignore-errors (egfx-browser-session-switch session-id)))
+  (if-let* ((buf (and (stringp tab-id)
+                      (not (string-empty-p tab-id))
+                      (egfx-browser--client-find-buffer-by-tab-id tab-id))))
+      (progn
+        (switch-to-buffer buf)
+        (setq egfx-browser--last-browser-window (selected-window))
+        (egfx-browser--tabs-refresh-buffer)
+        buf)
+    (when (and (stringp url) (not (string-empty-p url)))
+      (let ((node (and (stringp session-id)
+                       (string-prefix-p "remote:" session-id)
+                       (substring session-id 7))))
+        (egfx-browser--mesh-open-url url node)))))
+
+(defun egfx-browser--mesh-close-tab (tab-id &optional session-id)
+  "Close TAB-ID across live Emacs buffers and SQLite WAL for 1:1 Mesh sync."
+  (let ((buf (and (stringp tab-id)
+                  (not (string-empty-p tab-id))
+                  (egfx-browser--client-find-buffer-by-tab-id tab-id))))
+    (when (buffer-live-p buf)
+      (egfx-browser--close-buffer buf))
+    (when (and (stringp session-id)
+               (equal session-id (egfx-browser--active-session)))
+      (ignore-errors (egfx-browser--session-flush-now session-id t)))
+    (when (and (stringp tab-id)
+               (not (string-empty-p tab-id))
+               (egfx-browser--client-ensure-connected t))
+      (ignore-errors
+        (egfx-browser--client-rpc
+         "tab.close"
+         `(("tab_id" . ,tab-id)
+           ("session_id" . ,(or session-id (egfx-browser--active-session)))))))))
+
+(defun egfx-browser--on-mesh-node-changed (node)
+  "Keep open `egfx-browser' workspace isolated to active Mesh machine NODE."
+  (let* ((target-sid (egfx-browser--session-id-for-node node))
+         (prev-sid (egfx-browser--active-session))
+         (bwin (cl-find-if
+                (lambda (w)
+                  (with-current-buffer (window-buffer w)
+                    (derived-mode-p 'egfx-browser-mode)))
+                (window-list (selected-frame) 'no-minibuf))))
+    (unless (equal target-sid prev-sid)
+      (cond
+       ((window-live-p bwin)
+        (save-selected-window
+          (select-window bwin)
+          (ignore-errors (egfx-browser-session-switch target-sid))))
+       ((egfx-browser--all-buffers)
+        (ignore-errors (egfx-browser--session-flush-now prev-sid))
+        (let ((egfx-browser--switching-session t))
+          (dolist (b (copy-sequence (egfx-browser--all-buffers)))
+            (when (and (buffer-live-p b)
+                       (not (buffer-local-value 'egfx-browser--private b)))
+              (kill-buffer b))))
+        (setq egfx-browser--active-session-id target-sid
+              egfx-browser--startup-session-checked nil))
+       (t
+        (setq egfx-browser--active-session-id target-sid
+              egfx-browser--startup-session-checked nil))))))
+
+(defun egfx-browser--on-mesh-remote-changed (action _host res)
+  "Synchronize `egfx-browser' workspace when `egfx-mesh' connects/disconnects."
+  (pcase action
+    ('connect
+     (when-let* ((rem (alist-get 'remote res)))
+       (egfx-browser--client-cache-remote-entry rem)
+       (if (egfx-browser--all-buffers)
+           (ignore-errors (egfx-browser--apply-remote-connect-result res nil))
+         (when-let* ((rsid (alist-get 'session_id rem))
+                     ((stringp rsid))
+                     ((not (string-empty-p rsid))))
+           (setq egfx-browser--active-session-id rsid)))))
+    ('disconnect
+     (egfx-browser--clear-remote-loopback-cache)
+     (egfx-browser--refresh-all-chrome))))
+
+(with-eval-after-load 'egfx-mesh
+  (setq egfx-mesh-open-url-function #'egfx-browser--mesh-open-url
+        egfx-mesh-focus-tab-function #'egfx-browser--mesh-focus-tab
+        egfx-mesh-close-tab-function #'egfx-browser--mesh-close-tab)
+  (add-hook 'egfx-mesh-remote-changed-hook
+            #'egfx-browser--on-mesh-remote-changed)
+  (add-hook 'egfx-mesh-node-changed-hook
+            #'egfx-browser--on-mesh-node-changed))
 
 (unless noninteractive
   (if after-init-time

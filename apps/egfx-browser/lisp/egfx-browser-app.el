@@ -28,6 +28,8 @@
 (require 'egfx-browser-omnibar)
 (require 'egfx-browser-library)
 (require 'egfx-browser-favicon)
+(require 'egfx-browser-session)
+(require 'egfx-browser-client)
 (require 'egfx-browser-tabs)
 (require 'egfx-browser-hub)
 (require 'egfx-browser-hints)
@@ -70,12 +72,30 @@
   :type 'boolean
   :group 'egfx-browser)
 
-(defcustom egfx-browser-file-chooser-style 'native
+(defcustom egfx-browser-file-chooser-style 'auto
   "Dialog style used for web `<input type=\"file\">' uploads.
-`native' uses the OS file panel; `emacs' prompts in the Emacs minibuffer
-when supported by the platform backend."
-  :type '(choice (const :tag "Native OS dialog" native)
+`auto' uses the Emacs remote/local chooser on remote Browser Server tabs and
+the OS file panel on local tabs; `native' always uses the OS file panel;
+`emacs' always prompts in the Emacs minibuffer."
+  :type '(choice (const :tag "Auto (remote-aware Emacs / local OS)" auto)
+                 (const :tag "Native OS dialog" native)
                  (const :tag "Emacs minibuffer" emacs))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-remote-notify-new-ports t
+  "When non-nil, notify in echo area when a connected remote opens a dev port."
+  :type 'boolean
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-remote-download-target 'local
+  "Where WebView file downloads save when browsing a remote Browser Server.
+`local' saves to `egfx-browser-download-directory' on this machine (press `R'
+in `*Browser Downloads*' or `M D' to download on the remote host); `remote'
+automatically redirects HTTP/HTTPS downloads onto the remote host's
+`~/Downloads'; `ask' prompts for each download."
+  :type '(choice (const :tag "Local disk (press R to send remote)" local)
+                 (const :tag "Remote server ~/Downloads" remote)
+                 (const :tag "Ask each time" ask))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-permission-policy 'ask
@@ -206,6 +226,9 @@ is unavailable or blocked by browser user-gesture policy."
 (defvar-local egfx-browser--loading nil
   "Non-nil while the WebView is currently loading.")
 
+(defvar-local egfx-browser--redirected-dl-ids nil
+  "List of native download integer IDs handed off to remote Browser Server.")
+
 (defvar-local egfx-browser--progress 0.0
   "Current page load progress in 0.0..1.0.")
 
@@ -311,11 +334,39 @@ is unavailable or blocked by browser user-gesture policy."
 (defvar-local egfx-browser--pending-scroll nil
   "Cons `(X . Y)' to restore once the page finishes loading, or nil.")
 
+(defvar-local egfx-browser--ckpt-guard-until 0.0
+  "Timestamp until which transient `(0, 0)' page-boot scroll events are ignored.")
+
 (defvar-local egfx-browser--tab-history nil
   "Ordered list of `(:url STR :title STR)' entries visited in this buffer.")
 
+(defvar-local egfx-browser--virtual-fwd-history nil
+  "Forward history entries popped by cross-restart virtual `egfx-browser-back'.")
+
+(defvar-local egfx-browser--native-nav-depth 0
+  "Number of in-session native WebView back steps available above restore root.")
+
+(defvar-local egfx-browser--in-virtual-history nil
+  "Non-nil while navigated behind the session-restore root via virtual Back.")
+
+(defvar-local egfx-browser--virtual-nav-in-progress nil
+  "Non-nil while a virtual cross-restart Back/Forward load is in flight.")
+
 (defvar-local egfx-browser--last-recorded-url nil
   "Last URL recorded into history for this buffer to deduplicate KVO updates.")
+
+(defvar-local egfx-browser--syscall-recording nil
+  "Non-nil while quick-action trace recording is active in this tab.")
+
+(defun egfx-browser--keep-alive-p (&optional buffer)
+  "Return non-nil when BUFFER is currently kept alive 24/7 in the background."
+  (let ((buf (or buffer (current-buffer))))
+    (and (buffer-live-p buf)
+         (with-current-buffer buf
+           (and (derived-mode-p 'egfx-browser-mode)
+                (or (equal egfx-browser--host-mode "server-live")
+                    (equal egfx-browser--act-state "daemon")
+                    (equal egfx-browser--act-kind "server-live")))))))
 
 (defvar-local egfx-browser--last-typed-url nil
   "Last URL explicitly typed by the user for frecency typed-count weighting.")
@@ -555,35 +606,48 @@ One of `error', `secure', `insecure', or `local'."
 (defun egfx-browser--record-navigation (url &optional title typed)
   "Record URL into SQLite history, per-tab history, and apply site zoom."
   (when (egfx-browser--store-trackable-url-p url)
-    (unless (equal url egfx-browser--last-recorded-url)
-      (setq egfx-browser--last-recorded-url url)
-      (unless egfx-browser--private
-        (let ((is-typed (or typed (equal url egfx-browser--last-typed-url))))
-          (when (equal url egfx-browser--last-typed-url)
-            (setq egfx-browser--last-typed-url nil))
-          (ignore-errors (egfx-browser--store-record-visit url (or title "") is-typed))))
-      (unless (and egfx-browser--tab-history
-                   (equal (plist-get (car egfx-browser--tab-history) :url) url))
-        (push (list :url url :title (or title "")) egfx-browser--tab-history))
-      ;; Apply remembered per-origin zoom when entering a new origin (non-private only).
-      (unless egfx-browser--private
-        (let ((orig (egfx-browser--origin-of url)))
-          (unless (equal orig egfx-browser--last-origin)
-            (setq egfx-browser--last-origin orig)
-            (let ((target-z (or (egfx-browser--store-site-zoom-get orig) 1.0)))
-              (when (> (abs (- target-z (or egfx-browser--zoom 1.0))) 0.01)
-                (setq egfx-browser--zoom target-z)
-                (when egfx-browser--canvas
-                  (egfx-browser--call egfx-browser--canvas 'set-zoom target-z))))))))))
+    (if egfx-browser--virtual-nav-in-progress
+        (progn
+          (setq egfx-browser--last-recorded-url url)
+          (when (and egfx-browser--tab-history
+                     (not (equal (plist-get (car egfx-browser--tab-history) :url) url)))
+            (plist-put (car egfx-browser--tab-history) :url url)))
+      (unless (equal url egfx-browser--last-recorded-url)
+        (setq egfx-browser--last-recorded-url url)
+        (unless egfx-browser--private
+          (let ((is-typed (or typed (equal url egfx-browser--last-typed-url))))
+            (when (equal url egfx-browser--last-typed-url)
+              (setq egfx-browser--last-typed-url nil))
+            (ignore-errors (egfx-browser--store-record-visit url (or title "") is-typed))))
+        (unless (and egfx-browser--tab-history
+                     (equal (plist-get (car egfx-browser--tab-history) :url) url))
+          (when egfx-browser--tab-history
+            (setq egfx-browser--native-nav-depth
+                  (1+ (or egfx-browser--native-nav-depth 0))))
+          (setq egfx-browser--virtual-fwd-history nil
+                egfx-browser--in-virtual-history nil)
+          (push (list :url url :title (or title "")) egfx-browser--tab-history))))
+    ;; Apply remembered per-origin zoom when entering a new origin (non-private only).
+    (unless egfx-browser--private
+      (let ((orig (egfx-browser--origin-of url)))
+        (unless (equal orig egfx-browser--last-origin)
+          (setq egfx-browser--last-origin orig)
+          (let ((target-z (or (egfx-browser--store-site-zoom-get orig) 1.0)))
+            (when (> (abs (- target-z (or egfx-browser--zoom 1.0))) 0.01)
+              (setq egfx-browser--zoom target-z)
+              (when egfx-browser--canvas
+                (egfx-browser--call egfx-browser--canvas 'set-zoom target-z)))))))))
 
 (defun egfx-browser--tab-history-entries ()
   "Return ordered per-tab history entries for the current browser buffer."
-  (let ((cur egfx-browser--url))
+  (let ((cur egfx-browser--url)
+        (past (reverse egfx-browser--tab-history))
+        (fwd egfx-browser--virtual-fwd-history))
     (mapcar (lambda (e)
               (list :url (plist-get e :url)
                     :title (plist-get e :title)
                     :current (equal (plist-get e :url) cur)))
-            (reverse egfx-browser--tab-history))))
+            (append past fwd))))
 
 ;; ---------------------------------------------------------------------------
 ;; Clickable Compact Header Line
@@ -592,6 +656,9 @@ One of `error', `secure', `insecure', or `local'."
 (defun egfx-browser--hl-escape (text)
   "Escape literal `%' in TEXT so `format-mode-line' prints it verbatim."
   (string-replace "%" "%%" (or text "")))
+
+(defvar egfx-browser--editing-url nil
+  "Browser buffer currently prompting for URL editing in the minibuffer, or nil.")
 
 (defun egfx-browser--hl-button (text face help command &optional hover-face shift-command disabled icon-spec drag-tab-buf)
   "Return a clickable `header-line' segment TEXT invoking public COMMAND.
@@ -605,15 +672,29 @@ while preserving TEXT as fallback."
           (if disabled
               #'ignore
             (lambda (event)
-              (let ((win (and (consp (event-start event))
-                              (posn-window (event-start event)))))
-                (when (window-live-p win)
-                  (select-window win)))
-              (when (and (derived-mode-p 'egfx-browser-mode)
-                         egfx-browser--web-focused
-                         (not (eq command #'egfx-browser-focus-emacs)))
-                (egfx-browser-focus-emacs))
-              (call-interactively command))))
+              (let* ((win (and (consp (event-start event))
+                               (posn-window (event-start event))))
+                     (mods (event-modifiers event))
+                     (multi-click (or (memq 'double mods) (memq 'triple mods))))
+                (cond
+                 ((and (eq command #'egfx-browser-edit-url) multi-click)
+                  nil)
+                 ((and (eq command #'egfx-browser-edit-url)
+                       (egfx-browser--frame-minibuffer-active-p win)
+                       (window-live-p win)
+                       (eq egfx-browser--editing-url (window-buffer win)))
+                  (egfx-browser--run-outside-minibuffer win nil))
+                 (t
+                  (egfx-browser--run-outside-minibuffer
+                   win
+                   (lambda ()
+                     (when (window-live-p win)
+                       (select-window win))
+                     (when (and (derived-mode-p 'egfx-browser-mode)
+                                egfx-browser--web-focused
+                                (not (eq command #'egfx-browser-focus-emacs)))
+                       (egfx-browser-focus-emacs))
+                     (call-interactively command)))))))))
          (map (make-sparse-keymap)))
     (if (and drag-tab-buf (not disabled))
         (progn
@@ -634,10 +715,14 @@ while preserving TEXT as fallback."
       (define-key map [header-line S-mouse-1]
                   (lambda (event)
                     (interactive "e")
-                    (let ((win (posn-window (event-start event))))
-                      (when (window-live-p win)
-                        (select-window win)))
-                    (funcall shift-command))))
+                    (let ((win (and (consp (event-start event))
+                                    (posn-window (event-start event)))))
+                      (egfx-browser--run-outside-minibuffer
+                       win
+                       (lambda ()
+                         (when (window-live-p win)
+                           (select-window win))
+                         (funcall shift-command)))))))
     (let* ((escaped (egfx-browser--hl-escape text))
            (img (when icon-spec
                   (egfx-browser--svg-icon (nth 0 icon-spec)
@@ -766,6 +851,39 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                   nil (list 'reload fg iw ih)))))
          ;; State & security pills (inside recessed address bar only when active)
          (badge (cond
+                 (egfx-browser--need-human
+                  (let ((short-msg (truncate-string-to-width
+                                    (if (and (stringp egfx-browser--act-msg)
+                                             (not (string-empty-p egfx-browser--act-msg)))
+                                        egfx-browser--act-msg
+                                      "ACTION NEEDED")
+                                    22 nil nil "…")))
+                    (egfx-browser--hl-button
+                     (format " ! %s " short-msg)
+                     `(:background ,warn :foreground ,pbg :weight bold
+                                   :box (:line-width (0 . ,bv) :color ,warn))
+                     "Tab waiting on human action — click or press C-c C-c to mark resolved"
+                     #'egfx-browser-tab-resolve-activity
+                     `(:background ,warn :foreground ,fg :weight bold
+                                   :box (:line-width (0 . ,bv) :color ,warn)))))
+                 (egfx-browser--syscall-recording
+                  (egfx-browser--hl-button
+                   " REC "
+                   `(:background ,err :foreground ,pbg :weight bold
+                                 :box (:line-width (0 . ,bv) :color ,err))
+                   "Recording quick action — click or press M a to save"
+                   #'egfx-browser-syscall-record
+                   `(:background ,err :foreground ,fg :weight bold
+                                 :box (:line-width (0 . ,bv) :color ,err))))
+                 ((egfx-browser--keep-alive-p)
+                  (egfx-browser--hl-button
+                   " KEEP-ALIVE "
+                   `(:background ,acc :foreground ,pbg :weight bold
+                                 :box (:line-width (0 . ,bv) :color ,acc))
+                   "Running 24/7 in background — click or press M g to bring back"
+                   #'egfx-browser-keep-alive-toggle
+                   `(:background ,acc :foreground ,fg :weight bold
+                                 :box (:line-width (0 . ,bv) :color ,acc))))
                  (egfx-browser--suspended
                   (egfx-browser--hl-button
                    " SUSP "
@@ -851,7 +969,9 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                       (when (and (not egfx-browser--private)
                                  (stringp egfx-browser--profile-name)
                                  (not (string-empty-p egfx-browser--profile-name))
-                                 (not (string= egfx-browser--profile-name "default")))
+                                 (not (string= egfx-browser--profile-name "default"))
+                                 (not (egfx-browser--client-remote-entry-for
+                                       egfx-browser--profile-name)))
                         (propertize (egfx-browser--hl-escape
                                      (format "[%s]" egfx-browser--profile-name))
                                     'face `(:background ,pbg :foreground ,acc :weight semibold
@@ -975,6 +1095,47 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                                                  :box (:line-width (0 . ,bv) :color ,tbg))
                                    "Open downloads manager (D)"
                                    #'egfx-browser-downloads nav-hover))))
+         (rem-entry (egfx-browser--client-remote-entry-for
+                     egfx-browser--profile-name
+                     (egfx-browser--active-session)))
+         (rem-part
+          (if (not rem-entry)
+              ""
+            (let* ((rhost (or (alist-get 'host rem-entry) "remote"))
+                   (short-h (egfx-browser--truncate
+                             (car (split-string rhost "@\\|\\.")) 12))
+                   (lstate (or (alist-get 'link_state rem-entry) "connected"))
+                   (tr (or (alist-get 'transport rem-entry) "ssh"))
+                   (p2p-p (string-match-p "p2p" tr))
+                   (rtt (alist-get 'rtt_ms rem-entry))
+                   (egress (or (alist-get 'egress_mode rem-entry) "split"))
+                   (reconn-p (member lstate '("reconnecting" "syncing" "connecting")))
+                   (offline-p (equal lstate "offline"))
+                   (label (cond
+                           (offline-p
+                            (format " %s:OFFLINE " short-h))
+                           (reconn-p
+                            (format " %s:SYNC " short-h))
+                           (t
+                            (format " %s:%s%s%s "
+                                    short-h
+                                    (if p2p-p "P2P" "SSH")
+                                    (if (and (numberp rtt) (> rtt 0))
+                                        (format " %dms" (max 1 (round rtt)))
+                                      "")
+                                    (if (equal egress "full") " FULL" "")))))
+                   (bcol (cond ((or offline-p reconn-p) warn) (p2p-p ok) (t acc)))
+                   (tip (if offline-p
+                            (format "Remote %s (offline cached mode; auto-syncs when reachable)"
+                                    rhost)
+                          (format "Remote %s (%s, %s egress) - Click: open dev ports (M O) | M e: toggle egress"
+                                  rhost tr egress))))
+              (concat tb-sp
+                      (egfx-browser--hl-button
+                       label
+                       `(:background ,pbg :foreground ,bcol :weight bold
+                                     :box (:line-width (0 . ,bv) :color ,pbg))
+                       tip #'egfx-browser-remote-ports nav-hover)))))
          (menu-btn (egfx-browser--hl-button
                     " ≡ " nav-face
                     "Command menu & shortcuts cheatsheet (? or C-c ;)"
@@ -984,7 +1145,7 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
          (char-w (if gui-p (max 1 (frame-char-width)) 1))
          (left-str (concat tb-sp (or sb-part "") back tb-sp fwd tb-sp rld
                            (if gui-p tb-gap tb-sp)))
-         (right-str (concat pop-part audio-part zoom-part find-part dl-part tb-sp menu-btn))
+         (right-str (concat rem-part pop-part audio-part zoom-part find-part dl-part tb-sp menu-btn))
          (right-block (concat right-str tb-sp))
          (left-px (egfx-browser--str-pixel-width left-str t))
          (right-px (egfx-browser--str-pixel-width right-block t))
@@ -1068,18 +1229,28 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                    (title-cap (if show-url-tail
                                   (min 38 (max 12 (/ (* inner-budget 42) 100)))
                                 inner-budget))
+                   (fixed-tab-tip
+                    (when (not url-allowed)
+                      (format "%s\n%s\nDrag to reorder tab · Press O / s-l to edit URL"
+                              title-raw (or egfx-browser--url ""))))
+                   (active-click-cmd (if url-allowed #'egfx-browser-edit-url #'ignore))
                    (mk-title-btn
                     (lambda (cap)
                       (egfx-browser--hl-button
                        (truncate-string-to-width title-raw (max 1 cap) nil nil "…")
                        `(:background ,pbg :foreground ,fg :weight bold
                                      :box (:line-width (0 . ,bv) :color ,pbg))
-                       (if drag-cur
-                           "Click or press O / s-l to edit URL · Drag to reorder tab"
-                         "Click or press O / s-l to edit URL")
-                       #'egfx-browser-edit-url
-                       `(:background ,pbg :foreground ,acc :weight bold
-                                     :box (:line-width (0 . ,bv) :color ,pbg))
+                       (if url-allowed
+                           (if drag-cur
+                               "Click or press O / s-l to edit URL · Drag to reorder tab"
+                             "Click or press O / s-l to edit URL")
+                         fixed-tab-tip)
+                       active-click-cmd
+                       (if url-allowed
+                           `(:background ,pbg :foreground ,acc :weight bold
+                                         :box (:line-width (0 . ,bv) :color ,pbg))
+                         `(:background ,pbg :foreground ,fg :weight bold
+                                       :box (:line-width (0 . ,bv) :color ,pbg)))
                        nil nil nil drag-cur)))
                    (title-str (truncate-string-to-width title-raw title-cap nil nil "…"))
                    (url-cap (max 12 (- inner-budget (string-width title-str) 4)))
@@ -1135,8 +1306,10 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                                               (egfx-browser--hl-button
                                                " "
                                                `(:background ,pbg :box (:line-width (0 . ,bv) :color ,pbg))
-                                               "Click or press O / s-l to edit URL"
-                                               #'egfx-browser-edit-url
+                                               (if url-allowed
+                                                   "Click or press O / s-l to edit URL"
+                                                 fixed-tab-tip)
+                                               active-click-cmd
                                                `(:background ,pbg :box (:line-width (0 . ,bv) :color ,pbg))
                                                nil nil nil drag-cur)
                                               'display `(space :width (,rem-px)))))
@@ -1169,8 +1342,10 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                                    (egfx-browser--hl-button
                                     " "
                                     `(:background ,pbg :box (:line-width (0 . ,bv) :color ,pbg))
-                                    "Click or press O / s-l to edit URL"
-                                    #'egfx-browser-edit-url
+                                    (if url-allowed
+                                        "Click or press O / s-l to edit URL"
+                                      fixed-tab-tip)
+                                    active-click-cmd
                                     `(:background ,pbg :box (:line-width (0 . ,bv) :color ,pbg))
                                     nil nil nil drag-cur)
                                    'display `(space :align-to (,(max 0 (- edge-px after-flex-px)))))
@@ -1647,6 +1822,124 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
        (lambda ()
          (egfx-browser--call egfx-browser--canvas 'dialog-respond req-id nil "")))))))
 
+(defun egfx-browser--active-online-remote-entry (&optional buffer)
+  "Return online remote gateway alist for BUFFER (or current session), or nil."
+  (let* ((buf (or buffer (current-buffer)))
+         (prof (and (buffer-live-p buf)
+                    (buffer-local-value 'egfx-browser--profile-name buf)))
+         (sid (egfx-browser--active-session))
+         (rem (egfx-browser--client-remote-entry-for prof sid)))
+    (when (and rem
+               (not (equal (alist-get 'link_state rem) "offline")))
+      rem)))
+
+(defun egfx-browser--effective-file-chooser-style (&optional profile-name session-id)
+  "Resolve effective `'native' or `'emacs' file chooser style for mount."
+  (cond
+   ((eq egfx-browser-file-chooser-style 'emacs) 'emacs)
+   ((eq egfx-browser-file-chooser-style 'native) 'native)
+   (t
+    (let ((prof (or profile-name egfx-browser--profile-name))
+          (sid (or session-id (egfx-browser--active-session))))
+      (if (or (and (stringp prof) (string-prefix-p "remote-" prof))
+              (and (stringp sid) (string-prefix-p "remote:" sid))
+              (egfx-browser--client-remote-entry-for prof sid))
+          'emacs
+        'native)))))
+
+(defun egfx-browser--format-remote-size (bytes)
+  "Format integer BYTES into a compact human-readable label."
+  (let ((n (float (max 0 (or bytes 0)))))
+    (cond
+     ((>= n (* 1024.0 1024.0 1024.0)) (format "%.1f GB" (/ n 1073741824.0)))
+     ((>= n (* 1024.0 1024.0)) (format "%.1f MB" (/ n 1048576.0)))
+     ((>= n 1024.0) (format "%.1f KB" (/ n 1024.0)))
+     (t (format "%d B" (round n))))))
+
+(defun egfx-browser--read-remote-file (prompt &optional host initial-dir allow-dir)
+  "Browse and pick a file (or directory if ALLOW-DIR) on remote HOST via P2P RPC."
+  (egfx-browser-server-connect)
+  (let ((cwd (or initial-dir ""))
+        (chosen nil))
+    (while (null chosen)
+      (let* ((res (egfx-browser--client-rpc-sync
+                   "remote.fs_list"
+                   `(("host" . ,(or host ""))
+                     ("path" . ,cwd))
+                   8.0))
+             (cur-dir (or (alist-get 'cwd res) "~/"))
+             (parent-dir (or (alist-get 'parent res) cur-dir))
+             (entries (append (alist-get 'entries res) nil))
+             (table (make-hash-table :test #'equal))
+             (ann-table (make-hash-table :test #'equal))
+             (order nil))
+        (cl-flet ((add-item (key meta ann)
+                    (puthash key meta table)
+                    (puthash key ann ann-table)
+                    (push key order)))
+          (when allow-dir
+            (add-item "./" (cons 'select cur-dir)
+                      (propertize " [SELECT THIS DIR]" 'face 'success)))
+          (unless (equal cur-dir parent-dir)
+            (add-item "../" (cons 'dir parent-dir)
+                      (propertize " [UP]" 'face 'shadow)))
+          (dolist (e entries)
+            (let* ((nm (or (alist-get 'name e) ""))
+                   (ep (or (alist-get 'path e) ""))
+                   (is-d (eq (alist-get 'is_dir e) t))
+                   (sz (or (alist-get 'size e) 0)))
+              (when (and (not (string-empty-p nm)) (not (string-empty-p ep)))
+                (if is-d
+                    (add-item nm (cons 'dir ep)
+                              (propertize " [DIR]" 'face 'font-lock-keyword-face))
+                  (unless nil
+                    (add-item nm (cons 'file ep)
+                              (propertize
+                               (format " [%s]" (egfx-browser--format-remote-size sz))
+                               'face 'shadow))))))))
+        (let* ((cands (nreverse order))
+               (coll (lambda (string pred action)
+                       (if (eq action 'metadata)
+                           `(metadata
+                             (display-sort-function . identity)
+                             (cycle-sort-function . identity)
+                             (annotation-function
+                              . ,(lambda (c) (or (gethash c ann-table) ""))))
+                         (complete-with-action action cands string pred))))
+               (full-prompt (format "[%s:%s] %s" (or host "remote") cur-dir prompt))
+               (pick (string-trim (completing-read full-prompt coll nil nil)))
+               (hit (gethash pick table)))
+          (cond
+           ((string-empty-p pick)
+            (setq chosen ""))
+           ((and hit (eq (car hit) 'dir))
+            (setq cwd (cdr hit)))
+           ((and hit (memq (car hit) '(file select)))
+            (setq chosen (cdr hit)))
+           ((or (string-prefix-p "/" pick) (string-prefix-p "~/" pick))
+            (if (and (not allow-dir) (string-suffix-p "/" pick))
+                (setq cwd pick)
+              (setq chosen pick)))
+           (t
+            (let ((joined (concat cur-dir pick)))
+              (if (and (not allow-dir) (string-suffix-p "/" joined))
+                  (setq cwd joined)
+                (setq chosen joined))))))))
+    (if (string-empty-p chosen) nil chosen)))
+
+(defun egfx-browser--stage-remote-upload-file (host remote-path)
+  "Pull REMOTE-PATH from HOST into local upload staging dir and return local path."
+  (message "Staging remote file %s:%s for upload..." host remote-path)
+  (let* ((res (egfx-browser--client-rpc-sync
+               "remote.stage_upload"
+               `(("host" . ,host)
+                 ("remote_path" . ,remote-path))
+               30.0))
+         (lpath (alist-get 'local_path res)))
+    (unless (and (stringp lpath) (file-exists-p lpath))
+      (error "Failed to stage remote file %s:%s" host remote-path))
+    lpath))
+
 (defun egfx-browser--handle-file-chooser (ev)
   "Handle native `file-chooser' event EV in current browser buffer."
   (let ((buf (current-buffer))
@@ -1657,29 +1950,57 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
      buf
      (lambda ()
        (egfx-browser-focus-emacs)
-       (let ((paths nil) (ok nil))
+       (let ((paths nil)
+             (ok nil)
+             (rem (and (not dirs) (egfx-browser--active-online-remote-entry buf))))
          (condition-case nil
              (if dirs
                  (let ((d (read-directory-name "Select directory for web upload: " nil nil t)))
                    (when (and (stringp d) (not (string-empty-p d)))
                      (setq paths (list (expand-file-name d))
                            ok t)))
-               (let ((first (read-file-name
-                             (if multi "Select file (first) for web upload: "
-                               "Select file for web upload: ")
-                             nil nil t)))
-                 (when (and (stringp first) (not (string-empty-p first)))
-                   (push (expand-file-name first) paths)
-                   (setq ok t)
-                   (when multi
-                     (let ((more t))
-                       (while more
-                         (let ((next (read-file-name
-                                      "Select another file (empty to finish): "
-                                      nil "" nil)))
-                           (if (or (null next) (string-empty-p (string-trim next)))
-                               (setq more nil)
-                             (push (expand-file-name next) paths)))))))))
+               (let* ((rhost (and rem (alist-get 'host rem)))
+                      (use-remote
+                       (and rhost
+                            (memq (read-char-choice
+                                   (format "Upload file from [r] Remote %s or [l] Local disk? (RET=r): "
+                                           rhost)
+                                   '(?r ?l ?\r ?\n))
+                                  '(?r ?\r ?\n)))))
+                 (if use-remote
+                     (let ((first-r (egfx-browser--read-remote-file
+                                     (if multi "Select remote file (first): "
+                                       "Select remote file for upload: ")
+                                     rhost)))
+                       (when (and (stringp first-r) (not (string-empty-p first-r)))
+                         (push (egfx-browser--stage-remote-upload-file rhost first-r) paths)
+                         (setq ok t)
+                         (when multi
+                           (let ((more t))
+                             (while more
+                               (let ((next-r (egfx-browser--read-remote-file
+                                              "Select another remote file (empty to finish): "
+                                              rhost)))
+                                 (if (or (null next-r) (string-empty-p next-r))
+                                     (setq more nil)
+                                   (push (egfx-browser--stage-remote-upload-file rhost next-r)
+                                         paths))))))))
+                   (let ((first (read-file-name
+                                 (if multi "Select file (first) for web upload: "
+                                   "Select file for web upload: ")
+                                 nil nil t)))
+                     (when (and (stringp first) (not (string-empty-p first)))
+                       (push (expand-file-name first) paths)
+                       (setq ok t)
+                       (when multi
+                         (let ((more t))
+                           (while more
+                             (let ((next (read-file-name
+                                          "Select another file (empty to finish): "
+                                          nil "" nil)))
+                               (if (or (null next) (string-empty-p (string-trim next)))
+                                   (setq more nil)
+                                 (push (expand-file-name next) paths)))))))))))
            (quit
             (setq ok nil paths nil)))
          (let ((ordered (nreverse paths)))
@@ -1783,6 +2104,58 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
         (egfx-browser--open-with-options u :background t
                                          :private egfx-browser--private
                                          :profile-name egfx-browser--profile-name))))
+   ((string-prefix-p "egfx:scroll:" msg)
+    (let* ((parts (split-string (substring msg 12) ":"))
+           (sx (and (car parts) (string-to-number (car parts))))
+           (sy (and (nth 1 parts) (string-to-number (nth 1 parts))))
+           (rat (and (nth 2 parts) (string-to-number (nth 2 parts)))))
+      (when (and (numberp sx) (numberp sy) (>= sx 0) (>= sy 0)
+                 (not (and (< sy 16)
+                           (> (or egfx-browser--scroll-y 0) 24)
+                           (or egfx-browser--pending-checkpoint
+                               (< (float-time) (or egfx-browser--ckpt-guard-until 0.0))))))
+        (setq egfx-browser--scroll-x (round sx)
+              egfx-browser--scroll-y (round sy))
+        (when (and (numberp rat) (>= rat 0.0) (<= rat 1.0))
+          (setq egfx-browser--scroll-ratio (float rat)))
+        (egfx-browser--session-mark-dirty))))
+   ((string-prefix-p "egfx:ckpt:" msg)
+    (let ((parsed (ignore-errors
+                    (json-parse-string (substring msg 10)
+                                       :object-type 'alist
+                                       :null-object nil
+                                       :false-object nil))))
+      (when parsed
+        (let* ((new-sy (alist-get 'sy parsed))
+               (guard-scroll (and (numberp new-sy)
+                                  (< new-sy 16)
+                                  (> (or egfx-browser--scroll-y 0) 24)
+                                  (or egfx-browser--pending-checkpoint
+                                      (< (float-time) (or egfx-browser--ckpt-guard-until 0.0))))))
+          (unless guard-scroll
+            (when (numberp (alist-get 'sx parsed))
+              (setq egfx-browser--scroll-x (round (alist-get 'sx parsed))))
+            (when (numberp new-sy)
+              (setq egfx-browser--scroll-y (round new-sy)))
+            (when (numberp (alist-get 'ratio parsed))
+              (setq egfx-browser--scroll-ratio (float (alist-get 'ratio parsed))))
+            (when (alist-get 'anchor parsed)
+              (setq egfx-browser--anchor-json
+                    (decode-coding-string
+                     (json-serialize (alist-get 'anchor parsed))
+                     'utf-8)))))
+        (when (numberp (alist-get 'mediaTime parsed))
+          (setq egfx-browser--media-time (float (alist-get 'mediaTime parsed))))
+        (when (and egfx-browser-restore-form-drafts
+                   (not egfx-browser--private)
+                   (alist-get 'drafts parsed))
+          (setq egfx-browser--drafts-json
+                (decode-coding-string
+                 (json-serialize (alist-get 'drafts parsed))
+                 'utf-8)))
+        (egfx-browser--session-mark-dirty))))
+   ((string= msg "egfx:auth-dirty")
+    (egfx-browser--schedule-remote-cookie-push (current-buffer)))
    ((string-prefix-p "egfx:console:" msg)
     (egfx-browser--console-handle-message msg))
    ((string-prefix-p "egfx:source:" msg)
@@ -1843,7 +2216,8 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
                        egfx-browser--hover-url nil)
                  (when base-changed
                    (egfx-browser--flush-pending-callbacks "Navigation interrupted")
-                   (setq egfx-browser--clip-engine-ready nil)
+                   (setq egfx-browser--clip-engine-ready nil
+                         egfx-browser--io-bus-ready nil)
                    (when egfx-browser--reader-active
                      (setq egfx-browser--reader-active nil)
                      (when egfx-browser--canvas
@@ -1859,32 +2233,73 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
                      (egfx-browser--release-web-focus)))
                  (egfx-browser--record-navigation u egfx-browser--title)))))
            (when (and loading (not was-loading))
-             (setq egfx-browser--clip-engine-ready nil))
+             (setq egfx-browser--clip-engine-ready nil
+                   egfx-browser--io-bus-ready nil))
+           (when (and (not loading)
+                      (null (plist-get ev :can-back))
+                      (<= (length egfx-browser--tab-history) 2)
+                      (null egfx-browser--virtual-fwd-history)
+                      (not egfx-browser--virtual-nav-in-progress)
+                      (= (or egfx-browser--native-nav-depth 0) 1))
+             ;; Initial HTTP 301/302 redirect replaced root entry without adding native back step
+             (setq egfx-browser--native-nav-depth 0))
+           (when (not loading)
+             (setq egfx-browser--virtual-nav-in-progress nil))
            (setq egfx-browser--loading (and loading (not egfx-browser--error-page-active))
                  egfx-browser--progress (float (or (plist-get ev :progress) 0.0))
-                 egfx-browser--can-back (and (plist-get ev :can-back) t)
-                 egfx-browser--can-forward (and (plist-get ev :can-forward) t))
+                 egfx-browser--can-back (if egfx-browser--in-virtual-history
+                                            (> (length egfx-browser--tab-history) 1)
+                                          (or (and (plist-get ev :can-back) t)
+                                              (> (length egfx-browser--tab-history) 1)))
+                 egfx-browser--can-forward (if egfx-browser--in-virtual-history
+                                               (consp egfx-browser--virtual-fwd-history)
+                                             (or (and (plist-get ev :can-forward) t)
+                                                 (consp egfx-browser--virtual-fwd-history))))
            (when (and (not loading) egfx-browser--canvas
                       (not egfx-browser--error-page-active)
                       (or was-loading url-changed))
              (egfx-browser--enhance-sync-buffer (current-buffer) t)
-             (egfx-browser--import-maybe-hydrate-origin (current-buffer) egfx-browser--url)
-             (egfx-browser-eval-js
-              (format "window.__egfxBridge&&window.__egfxBridge.setHoverBubble(%s);"
-                      (if (eq egfx-browser-hover-url-display 'overlay) "true" "false")))
-             (when (and (stringp egfx-browser--url)
-                        (string-match-p "\\`https?://" egfx-browser--url))
-               (egfx-browser--favicon-request
-                (egfx-browser--short-host egfx-browser--url)
-                egfx-browser--favicon-url
-                egfx-browser--private
-                (current-buffer))))
-           (when (and (not loading) egfx-browser--pending-scroll egfx-browser--canvas)
-             (let ((sx (car egfx-browser--pending-scroll))
-                   (sy (cdr egfx-browser--pending-scroll)))
-               (setq egfx-browser--pending-scroll nil)
-               (when (or (> sx 0) (> sy 0))
-                 (egfx-browser-eval-js (format "window.scrollTo(%d, %d);" sx sy)))))
+             (let ((hydrating
+                    (egfx-browser--import-maybe-hydrate-origin
+                     (current-buffer) egfx-browser--url)))
+               (egfx-browser-eval-js
+                (format "window.__egfxBridge&&window.__egfxBridge.setHoverBubble(%s);"
+                        (if (eq egfx-browser-hover-url-display 'overlay) "true" "false")))
+               (when (and (stringp egfx-browser--url)
+                          (string-match-p "\\`https?://" egfx-browser--url))
+                 (egfx-browser--favicon-request
+                  (egfx-browser--short-host egfx-browser--url)
+                  egfx-browser--favicon-url
+                  egfx-browser--private
+                  (current-buffer)))
+               (unless hydrating
+                 (egfx-browser--schedule-remote-cookie-push (current-buffer)))
+               (egfx-browser--schedule-memory-auto-ingest (current-buffer))))
+           (when (and (not loading) egfx-browser--canvas
+                      (not egfx-browser--error-page-active)
+                      (stringp u)
+                      (not (string-empty-p u))
+                      (not (string= u "about:blank"))
+                      (or egfx-browser--pending-checkpoint
+                          egfx-browser--pending-scroll))
+             (let ((ckpt egfx-browser--pending-checkpoint)
+                   (ps egfx-browser--pending-scroll))
+               (setq egfx-browser--pending-checkpoint nil
+                     egfx-browser--pending-scroll nil
+                     egfx-browser--ckpt-guard-until (+ (float-time) 1.8))
+               (if (and (stringp ckpt) (not (string-empty-p ckpt)))
+                   (let ((safe-ckpt (if (multibyte-string-p ckpt)
+                                        ckpt
+                                      (decode-coding-string ckpt 'utf-8))))
+                     (egfx-browser-eval-js
+                      (format "window.__egfxBridge&&window.__egfxBridge.restoreCheckpoint(%s);"
+                              (decode-coding-string (json-serialize safe-ckpt) 'utf-8))))
+                 (when ps
+                   (let ((sx (car ps)) (sy (cdr ps)))
+                     (when (or (> sx 0) (> sy 0))
+                       (egfx-browser-eval-js (format "window.scrollTo(%d, %d);" sx sy))))))))
+           (when (or url-changed (and (not loading) was-loading))
+             (egfx-browser--session-mark-dirty))
            (egfx-browser--update-buffer-name)
            (egfx-browser--refresh-chrome)
            (egfx-browser--tabs-schedule-refresh)))
@@ -1900,6 +2315,8 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
                                egfx-browser--url))
                (plist-put (car egfx-browser--tab-history) :title ttl)))
            (egfx-browser--update-buffer-name)
+           (egfx-browser--session-mark-dirty)
+           (egfx-browser--schedule-remote-cookie-push (current-buffer))
            (egfx-browser--refresh-chrome)
            (egfx-browser--tabs-schedule-refresh)))
         ('focus-changed
@@ -1913,7 +2330,8 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
            (unless focused
              (setq egfx-browser--input-active nil
                    egfx-browser--widget-active nil
-                   egfx-browser--passthrough nil))
+                   egfx-browser--passthrough nil)
+             (egfx-browser--schedule-remote-cookie-push (current-buffer)))
            ;; Avoid redundant chrome redraws on transient non-input page clicks.
            (when (or had-badge (not focused))
              (egfx-browser--refresh-chrome)
@@ -1969,7 +2387,33 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
               nil))
            (egfx-browser--refresh-chrome)))
         ('download-updated
-         (egfx-browser--downloads-record buffer ev))
+         (if-let* ((st (plist-get ev :state))
+                   ((or (eq st 'started) (equal st "started")))
+                   (dl-u (plist-get ev :url))
+                   ((and (stringp dl-u) (string-prefix-p "http" dl-u)))
+                   (rem (and (memq egfx-browser-remote-download-target '(remote ask))
+                             (egfx-browser--active-online-remote-entry buffer)))
+                   (nid (plist-get ev :id))
+                   ((not (memql nid (buffer-local-value 'egfx-browser--redirected-dl-ids buffer)))))
+             (let* ((rhost (alist-get 'host rem))
+                    (fname (or (plist-get ev :filename) ""))
+                    (go-remote
+                     (or (eq egfx-browser-remote-download-target 'remote)
+                         (y-or-n-p (format "Download %s directly onto remote %s:~/Downloads? "
+                                           (if (string-empty-p fname) dl-u fname)
+                                           rhost)))))
+               (with-current-buffer buffer
+                 (push nid egfx-browser--redirected-dl-ids))
+               (if go-remote
+                   (progn
+                     (when egfx-browser--canvas
+                       (egfx-browser--call egfx-browser--canvas 'download-cancel nid))
+                     (egfx-browser-remote-download dl-u nil fname rhost))
+                 (egfx-browser--downloads-record buffer ev)))
+           (unless (memql (plist-get ev :id)
+                          (and (buffer-live-p buffer)
+                               (buffer-local-value 'egfx-browser--redirected-dl-ids buffer)))
+             (egfx-browser--downloads-record buffer ev))))
         ('permission-requested
          (egfx-browser--handle-permission-request ev))
         ('auth-requested
@@ -2058,6 +2502,7 @@ reserved for native focus release and cannot be bound here."
     ;; Interactive Command Cheatsheet (`?' mirrors every key below 1:1; `C-c ;' or `≡' anytime)
     (define-key map (kbd "?") #'egfx-browser-menu)
     (define-key map (kbd "C-c ;") #'egfx-browser-menu)
+    (define-key map (kbd "C-c C-c") #'egfx-browser-tab-resolve-activity)
     ;; Passthrough toggle (send raw single-letter keys to rich web apps like GitHub/Figma)
     (define-key map (kbd "C-z") #'egfx-browser-toggle-passthrough)
     ;; Navigation
@@ -2196,6 +2641,7 @@ reserved for native focus release and cannot be bound here."
     ;; Interactive Command Cheatsheet (`?' opens the Vimium 1:1 mirror menu)
     (define-key map (kbd "?") #'egfx-browser-menu)
     (define-key map (kbd "C-c ;") #'egfx-browser-menu)
+    (define-key map (kbd "C-c C-c") #'egfx-browser-tab-resolve-activity)
     ;; Insert / Passthrough mode (Vimium `i' + `C-z')
     (define-key map (kbd "i") #'egfx-browser-toggle-passthrough)
     (define-key map (kbd "C-z") #'egfx-browser-toggle-passthrough)
@@ -2443,22 +2889,57 @@ bare ESC is refused to preserve native focus release."
 ;; ---------------------------------------------------------------------------
 
 (defun egfx-browser--buffer-session-entry (buffer active-p)
-  "Build a serializable tab snapshot plist for BUFFER."
+  "Build a serializable Schema v4 tab snapshot plist for BUFFER."
   (with-current-buffer buffer
-    (list :url (or egfx-browser--url "")
-          :title (or egfx-browser--title "")
-          :zoom (float (or egfx-browser--zoom 1.0))
-          :pinned (and egfx-browser--pinned t)
-          :private (and egfx-browser--private t)
-          :profile (or egfx-browser--profile-name "default")
-          :scroll-x (or egfx-browser--scroll-x 0)
-          :scroll-y (or egfx-browser--scroll-y 0)
-          :active (and active-p t))))
+    (let ((tid (egfx-browser--ensure-tab-id buffer))
+          (hist-json
+           (if egfx-browser--tab-history
+               (ignore-errors
+                 (decode-coding-string
+                  (json-serialize
+                   (vconcat
+                    (mapcar (lambda (h)
+                              (let ((ht (make-hash-table :test #'equal)))
+                                (puthash "url" (or (plist-get h :url) "") ht)
+                                (puthash "title" (or (plist-get h :title) "") ht)
+                                ht))
+                            (cl-subseq egfx-browser--tab-history
+                                       0 (min 20 (length egfx-browser--tab-history))))))
+                  'utf-8))
+             "[]")))
+      (list :tab-id tid
+            :url (or egfx-browser--url "")
+            :title (or egfx-browser--title "")
+            :zoom (float (or egfx-browser--zoom 1.0))
+            :pinned (and egfx-browser--pinned t)
+            :private (and egfx-browser--private t)
+            :profile (or egfx-browser--profile-name "default")
+            :scroll-x (or egfx-browser--scroll-x 0)
+            :scroll-y (or egfx-browser--scroll-y 0)
+            :scroll-ratio (float (or egfx-browser--scroll-ratio 0.0))
+            :muted (and egfx-browser--muted t)
+            :host-mode (or egfx-browser--host-mode "embedded")
+            :owner-client (cond
+                           ((not (equal (or egfx-browser--host-mode "embedded") "embedded"))
+                            "worker")
+                           ((and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
+                            (egfx-browser--client-id))
+                           (t (or egfx-browser--owner-client "")))
+            :act-state (or egfx-browser--act-state "idle")
+            :act-kind (or egfx-browser--act-kind "")
+            :act-msg (or egfx-browser--act-msg "")
+            :need-human (and egfx-browser--need-human t)
+            :history-json (or hist-json "[]")
+            :drafts-json (or egfx-browser--drafts-json "{}")
+            :media-time (float (or egfx-browser--media-time 0.0))
+            :anchor-json (or egfx-browser--anchor-json "{}")
+            :active (and active-p t)))))
 
 (defun egfx-browser--toggle-pin-buffer (buffer)
   "Toggle pinned state for BUFFER and return the new boolean value."
   (with-current-buffer buffer
     (setq egfx-browser--pinned (not egfx-browser--pinned))
+    (egfx-browser--session-mark-dirty t)
     (egfx-browser--refresh-chrome)
     egfx-browser--pinned))
 
@@ -2470,7 +2951,8 @@ bare ESC is refused to preserve native focus release."
         (egfx-browser--flush-pending-callbacks nil t)
         (setq egfx-browser--hints-state nil
               egfx-browser--reader-active nil
-              egfx-browser--clip-engine-ready nil)
+              egfx-browser--clip-engine-ready nil
+              egfx-browser--io-bus-ready nil)
         (when (eq (current-buffer) egfx-browser--pip-buffer)
     (egfx-browser-pip-close))
   (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
@@ -2482,7 +2964,9 @@ bare ESC is refused to preserve native focus release."
               egfx-browser--suspended t
               egfx-browser--pending-load t
               egfx-browser--manual-suspend-visible (and (get-buffer-window buffer t) t)
-              egfx-browser--pending-scroll (cons egfx-browser--scroll-x egfx-browser--scroll-y))
+              egfx-browser--pending-scroll (cons egfx-browser--scroll-x egfx-browser--scroll-y)
+              egfx-browser--pending-checkpoint (egfx-browser--build-restore-checkpoint-json buffer))
+        (egfx-browser--session-mark-dirty t)
         (egfx-browser--render-suspended-notice)
         (egfx-browser--refresh-chrome)
         t))))
@@ -2491,17 +2975,22 @@ bare ESC is refused to preserve native focus release."
   "Mount BUF's native WebView inside live window WIN and dispatch pending load."
   (when (and (buffer-live-p buf) (window-live-p win))
     (with-current-buffer buf
-      (when (and (derived-mode-p 'egfx-browser-mode)
-                 (null egfx-browser--canvas))
+      (cond
+       ((and (derived-mode-p 'egfx-browser-mode)
+             (null egfx-browser--canvas))
         (let ((inhibit-read-only t))
           (erase-buffer))
-        (let* ((pdir (or egfx-browser--profile-dir (egfx-browser--active-profile-dir)))
+        (let* ((pname (or egfx-browser--profile-name "default"))
+               (pdir (or egfx-browser--profile-dir (egfx-browser--active-profile-dir)))
+               (eff-proxy (or (egfx-browser--client-remote-proxy-for pname)
+                              egfx-browser--proxy))
+               (_ (setq egfx-browser--proxy eff-proxy))
                (cv (egfx-browser--mount-canvas
                     win
                     pdir
                     (lambda (ev) (egfx-browser--handle-native-event buf ev))
                     egfx-browser-download-directory
-                    egfx-browser-file-chooser-style
+                    (egfx-browser--effective-file-chooser-style pname)
                     egfx-browser--private
                     egfx-browser--user-agent
                     egfx-browser--proxy
@@ -2533,16 +3022,50 @@ bare ESC is refused to preserve native focus release."
                  ((and (stringp egfx-browser--url)
                        (not (string-empty-p egfx-browser--url)))
                   (egfx-browser--record-navigation egfx-browser--url egfx-browser--title)
-                  (egfx-browser--call cv 'load-url egfx-browser--url))))
+                  (egfx-browser--dispatch-canvas-load buf egfx-browser--url))))
             (egfx-browser--render-unavailable-notice egfx-browser--url))
           (egfx-browser--refresh-chrome)
           (egfx-browser--tabs-refresh-buffer)
-          cv)))))
+          cv))))))
+
+(defun egfx-browser--parse-restored-history-json (raw-json current-url title profile-name)
+  "Deserialize RAW-JSON into most-recent-first `(:url U :title T)' tab history."
+  (let* ((arr (and (stringp raw-json)
+                   (not (string-empty-p raw-json))
+                   (ignore-errors
+                     (json-parse-string raw-json
+                                        :object-type 'alist
+                                        :array-type 'list
+                                        :null-object nil
+                                        :false-object nil))))
+         (out nil))
+    (when (listp arr)
+      (dolist (item (reverse arr))
+        (let* ((raw-u (cond ((stringp item) item)
+                            ((listp item) (alist-get 'url item))
+                            (t nil)))
+               (ttl (if (listp item) (or (alist-get 'title item) "") ""))
+               (u (and (stringp raw-u)
+                       (not (string-empty-p raw-u))
+                       (not (string= raw-u "about:blank"))
+                       (egfx-browser--resolve-remote-loopback-url raw-u profile-name))))
+          (when (and u
+                     (not (and out (equal (plist-get (car out) :url) u))))
+            (push (list :url u :title ttl) out)))))
+    (when (and (stringp current-url)
+               (not (string-empty-p current-url))
+               (not (string= current-url "about:blank")))
+      (if (and out (equal (plist-get (car out) :url) current-url))
+          (when (and (stringp title) (not (string-empty-p title)))
+            (plist-put (car out) :title title))
+        (push (list :url current-url :title (or title "")) out)))
+    out))
 
 (defun egfx-browser--open-restored-tab (entry background)
   "Create a restored `egfx-browser' buffer from snapshot ENTRY.
 When BACKGROUND is non-nil, keep it lazy until first displayed."
   (let* ((url (egfx-browser--normalize-target (plist-get entry :url)))
+         (tid (or (plist-get entry :tab-id) (egfx-browser--store-gen-id "tab")))
          (ttl (or (plist-get entry :title) ""))
          (z (float (or (plist-get entry :zoom) 1.0)))
          (pin (and (plist-get entry :pinned) t))
@@ -2550,22 +3073,62 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
          (prof (or (plist-get entry :profile) (egfx-browser--active-profile-name)))
          (sx (or (plist-get entry :scroll-x) 0))
          (sy (or (plist-get entry :scroll-y) 0))
-         (buf (egfx-browser--create-buffer url nil background priv prof)))
+         (rat (float (or (plist-get entry :scroll-ratio) 0.0)))
+         (muted (and (plist-get entry :muted) t))
+         (astate (or (plist-get entry :act-state) "idle"))
+         (akind (or (plist-get entry :act-kind) ""))
+         (amsg (or (plist-get entry :act-msg) ""))
+         (nhuman (and (plist-get entry :need-human) t))
+         (hist-raw (or (plist-get entry :history-json) "[]"))
+         (drafts (or (plist-get entry :drafts-json) "{}"))
+         (mtime (float (or (plist-get entry :media-time) 0.0)))
+         (anchor (or (plist-get entry :anchor-json) "{}"))
+         (buf (let ((egfx-browser--switching-session t))
+                (egfx-browser--create-buffer url nil t priv prof))))
     (with-current-buffer buf
-      (setq egfx-browser--title ttl
-            egfx-browser--zoom z
-            egfx-browser--pinned pin
-            egfx-browser--scroll-x sx
-            egfx-browser--scroll-y sy
-            egfx-browser--pending-scroll (when (or (> sx 0) (> sy 0)) (cons sx sy)))
+      (let ((restored-hist
+             (egfx-browser--parse-restored-history-json
+              hist-raw egfx-browser--url ttl prof)))
+        (setq egfx-browser--tab-id tid
+              egfx-browser--title ttl
+              egfx-browser--zoom z
+              egfx-browser--pinned pin
+              egfx-browser--scroll-x sx
+              egfx-browser--scroll-y sy
+              egfx-browser--scroll-ratio rat
+              egfx-browser--muted muted
+              egfx-browser--host-mode "embedded"
+              egfx-browser--owner-client ""
+              egfx-browser--act-state astate
+              egfx-browser--act-kind akind
+              egfx-browser--act-msg amsg
+              egfx-browser--need-human nhuman
+              egfx-browser--tab-history restored-hist
+              egfx-browser--virtual-fwd-history nil
+              egfx-browser--native-nav-depth 0
+              egfx-browser--in-virtual-history nil
+              egfx-browser--virtual-nav-in-progress nil
+              egfx-browser--last-recorded-url egfx-browser--url
+              egfx-browser--can-back (> (length restored-hist) 1)
+              egfx-browser--can-forward nil
+              egfx-browser--drafts-json drafts
+              egfx-browser--media-time mtime
+              egfx-browser--anchor-json anchor
+              egfx-browser--ckpt-guard-until (if (> sy 24) (+ (float-time) 4.0) 0.0)
+              egfx-browser--pending-scroll (when (or (> sx 0) (> sy 0)) (cons sx sy))
+              egfx-browser--pending-checkpoint
+              (when (or (> sx 0) (> sy 0) (> rat 0.0) (> mtime 0.5)
+                        (not (equal drafts "{}")))
+                (egfx-browser--build-restore-checkpoint-json buf))))
       (when (> (abs (- z 1.0)) 0.01)
         (setq egfx-browser--last-origin (egfx-browser--origin-of url)))
       (egfx-browser--update-buffer-name)
-      (when egfx-browser--canvas
-        (when (> (abs (- z 1.0)) 0.01)
-          (egfx-browser--call egfx-browser--canvas 'set-zoom z))
-        (egfx-browser--record-navigation url ttl)
-        (egfx-browser--call egfx-browser--canvas 'load-url url))
+      (unless background
+        (let ((win (or (egfx-browser--target-browser-window)
+                       (selected-window))))
+          (set-window-buffer win buf)
+          (select-window win)
+          (egfx-browser--mount-in-window buf win)))
       (egfx-browser--refresh-chrome))
     buf))
 
@@ -2591,6 +3154,7 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
               (with-current-buffer buf
                 (setq egfx-browser--last-active (float-time))
                 (when (and egfx-browser--pending-load
+                           (equal (or egfx-browser--host-mode "embedded") "embedded")
                            (null egfx-browser--canvas)
                            (not egfx-browser--manual-suspend-visible))
                   (egfx-browser--mount-in-window buf w)))))))
@@ -2629,15 +3193,30 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
 
 (defun egfx-browser--on-kill-buffer ()
   "Record closed tab for undo, release native WebView, and clean hooks."
-  (when (derived-mode-p 'egfx-browser-mode)
+  (when (and (derived-mode-p 'egfx-browser-mode)
+             (not (bound-and-true-p egfx-browser--exiting-emacs)))
     (egfx-browser--tabs-record-closed
      (egfx-browser--buffer-session-entry (current-buffer) nil)))
-  (setq egfx-browser--live-buffers (delq (current-buffer) egfx-browser--live-buffers))
-  (egfx-browser--tab-unregister (current-buffer))
+  (let ((closing-tid egfx-browser--tab-id)
+        (closing-owner egfx-browser--owner-client)
+        (closing-priv egfx-browser--private))
+    (setq egfx-browser--live-buffers (delq (current-buffer) egfx-browser--live-buffers))
+    (egfx-browser--tab-unregister (current-buffer))
+    (when (and (not closing-priv)
+               (not (bound-and-true-p egfx-browser--exiting-emacs)))
+      (egfx-browser--session-mark-dirty t)
+      (when (and (not egfx-browser--switching-session)
+                 (not egfx-browser--client-reconciling)
+                 (stringp closing-tid)
+                 (equal closing-owner "worker")
+                 (egfx-browser--client-connected-p))
+        (ignore-errors
+          (egfx-browser--client-rpc "tab.close" `(("tab_id" . ,closing-tid)))))))
   (egfx-browser--flush-pending-callbacks nil t)
   (egfx-browser--hints-cancel-local (current-buffer))
   (setq egfx-browser--reader-active nil
         egfx-browser--clip-engine-ready nil
+        egfx-browser--io-bus-ready nil
         egfx-browser--input-active nil
         egfx-browser--widget-active nil
         egfx-browser--selection-active nil
@@ -2856,6 +3435,354 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
     (insert "    4. Press `&' to open this URL in your external browser, or `q' to close.\n")
     (goto-char (point-min))))
 
+(defvar egfx-browser--remote-loopback-cache (make-hash-table :test #'equal)
+  "Zero-blocking cache mapping `(PROFILE . ORIGIN)' to forwarded loopback origin.")
+
+(defvar egfx-browser--pending-profile-cookies (make-hash-table :test #'equal)
+  "Map expanded `profile-dir' to pre-navigation cookie plists.")
+
+(defvar egfx-browser--inflight-cookie-barriers (make-hash-table :test #'equal)
+  "Map expanded `profile-dir' to FIFO load thunks awaiting `set-cookies'.")
+
+(defvar-local egfx-browser--remote-cookie-timer nil
+  "Debounce timer pushing changed cookies and storage to remote broker.")
+
+(defvar-local egfx-browser--last-cookie-digest nil
+  "MD5 digest of last synced cookie set for this remote browser buffer.")
+
+(defvar-local egfx-browser--last-storage-digest nil
+  "MD5 digest of last synced `localStorage' snapshot for this remote buffer.")
+
+(defvar-local egfx-browser--had-nonempty-storage nil
+  "Non-nil once this buffer has observed or hydrated non-empty `localStorage'.")
+
+(defun egfx-browser--clear-remote-loopback-cache (&optional profile)
+  "Clear cached loopback URL mappings for PROFILE (or all profiles if nil)."
+  (if (not profile)
+      (clrhash egfx-browser--remote-loopback-cache)
+    (let ((drop nil))
+      (maphash (lambda (k _v)
+                 (when (equal (car k) profile)
+                   (push k drop)))
+               egfx-browser--remote-loopback-cache)
+      (dolist (k drop)
+        (remhash k egfx-browser--remote-loopback-cache)))))
+
+(defun egfx-browser--resolve-remote-loopback-url (url &optional profile-name)
+  "Ensure local loopback forwarder exists when loading localhost URL in remote tab."
+  (let ((prof (or profile-name egfx-browser--profile-name "default")))
+    (if (and (stringp url)
+             (string-match
+              "\\`\\(https?://\\(?:127\\.0\\.0\\.1\\|localhost\\|\\[::1\\]\\)\\(?::[0-9]+\\)?\\)\\(.*\\)\\'"
+              url)
+             (egfx-browser--client-remote-proxy-for prof))
+        (let* ((origin (match-string 1 url))
+               (rest (match-string 2 url))
+               (key (cons prof origin))
+               (cached (gethash key egfx-browser--remote-loopback-cache)))
+          (if cached
+              (concat cached rest)
+            (if (egfx-browser--client-ensure-connected t)
+                (let* ((res (ignore-errors
+                              (egfx-browser--client-rpc-sync
+                               "remote.forward_url"
+                               `(("url" . ,origin) ("profile" . ,prof))
+                               2.0)))
+                       (fwd (or (alist-get 'url res) origin)))
+                  (puthash key fwd egfx-browser--remote-loopback-cache)
+                  (concat fwd rest))
+              url)))
+      url)))
+
+(defun egfx-browser--json-key-string (key)
+  "Convert parsed JSON object KEY (symbol or string) into a plain string."
+  (cond
+   ((stringp key) key)
+   ((symbolp key) (symbol-name key))
+   (t (format "%s" key))))
+
+(defun egfx-browser--stage-remote-profile-cookies (profile-dir raw-cookies)
+  "Stage RAW-COOKIES for pre-navigation injection into PROFILE-DIR."
+  (let* ((pdir (expand-file-name profile-dir))
+         (cks (append raw-cookies nil))
+         (plists (egfx-browser--exported-json-cookies-to-plists cks)))
+    (when plists
+      (puthash pdir plists egfx-browser--pending-profile-cookies))))
+
+(defun egfx-browser--stage-remote-storage-origins (profile-dir origins-obj)
+  "Stage remote `localStorage' ORIGINS-OBJ alist/hash-table for PROFILE-DIR."
+  (when (and profile-dir origins-obj)
+    (let ((pdir (expand-file-name profile-dir))
+          (entries nil))
+      (cond
+       ((hash-table-p origins-obj)
+        (maphash (lambda (k v) (push (cons k v) entries)) origins-obj))
+       ((listp origins-obj)
+        (setq entries origins-obj)))
+      (dolist (entry entries)
+        (when (consp entry)
+          (let ((orig (egfx-browser--json-key-string (car entry)))
+                (kv-obj (cdr entry))
+                (pairs nil))
+            (cond
+             ((hash-table-p kv-obj)
+              (maphash (lambda (k v)
+                         (when (stringp v)
+                           (push (cons (egfx-browser--json-key-string k) v) pairs)))
+                       kv-obj))
+             ((listp kv-obj)
+              (dolist (kv kv-obj)
+                (when (consp kv)
+                  (let ((k (egfx-browser--json-key-string (car kv)))
+                        (v (cdr kv)))
+                    (when (stringp v)
+                      (push (cons k v) pairs)))))))
+            (when (and (string-prefix-p "http" orig) pairs)
+              (puthash (egfx-browser--import-storage-key pdir orig)
+                       (nreverse pairs)
+                       egfx-browser--pending-origin-storage)))))
+      ;; Refresh `document-start' UserScript bundle on any pre-mounted buffer
+      ;; sharing PROFILE-DIR before its initial `load-url' fires.
+      (dolist (b (egfx-browser--all-buffers))
+        (when (and (buffer-live-p b)
+                   (not (buffer-local-value 'egfx-browser--private b))
+                   (equal (and (stringp (buffer-local-value 'egfx-browser--profile-dir b))
+                               (expand-file-name
+                                (buffer-local-value 'egfx-browser--profile-dir b)))
+                          pdir)
+                   (buffer-local-value 'egfx-browser--canvas b))
+          (egfx-browser--enhance-sync-buffer b nil))))))
+
+(defun egfx-browser--run-after-cookie-barrier (buf thunk)
+  "Execute THUNK in BUF after committing any staged profile `HttpOnly' cookies."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (let ((pdir (and (not egfx-browser--private)
+                       (stringp egfx-browser--profile-dir)
+                       (expand-file-name egfx-browser--profile-dir))))
+        (cond
+         ((and pdir (gethash pdir egfx-browser--inflight-cookie-barriers))
+          (puthash pdir
+                   (append (gethash pdir egfx-browser--inflight-cookie-barriers)
+                           (list thunk))
+                   egfx-browser--inflight-cookie-barriers))
+         ((and pdir (gethash pdir egfx-browser--pending-profile-cookies))
+          (let ((ck-plists (gethash pdir egfx-browser--pending-profile-cookies))
+                (released nil))
+            (remhash pdir egfx-browser--pending-profile-cookies)
+            (puthash pdir (list thunk) egfx-browser--inflight-cookie-barriers)
+            (let ((release-fn
+                   (lambda (&rest _)
+                     (unless released
+                       (setq released t)
+                       (let ((waiters (gethash pdir egfx-browser--inflight-cookie-barriers)))
+                         (remhash pdir egfx-browser--inflight-cookie-barriers)
+                         (dolist (fn waiters)
+                           (ignore-errors (funcall fn))))))))
+              (run-at-time 0.6 nil release-fn)
+              (condition-case nil
+                  (egfx-browser--import-inject buf ck-plists nil nil release-fn nil)
+                (error (funcall release-fn))))))
+         (t
+          (funcall thunk)))))))
+
+(defun egfx-browser--dispatch-canvas-load (buf &optional target-url)
+  "Load TARGET-URL natively in BUF's WebView after cookie and storage preload.
+Commits remote `HttpOnly' cookies into `WKHTTPCookieStore' and refreshes
+`document-start' `localStorage'/`sessionStorage' preload scripts before the
+first HTTP request leaves WebKit."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
+        (let ((url (or target-url egfx-browser--url)))
+          (egfx-browser--run-after-cookie-barrier
+           buf
+           (lambda ()
+             (when (buffer-live-p buf)
+               (with-current-buffer buf
+                 (when (and egfx-browser--canvas
+                            (egfx-live-p egfx-browser--canvas)
+                            (stringp url)
+                            (not (string-empty-p url)))
+                   (when (> (hash-table-count egfx-browser--pending-origin-storage) 0)
+                     (egfx-browser--enhance-sync-buffer buf nil))
+                   (egfx-browser--call egfx-browser--canvas 'load-url url)))))))))))
+
+(defconst egfx-browser--capture-local-storage-js
+  "(function(){try{if(!location||!/^https?:$/.test(location.protocol))return \"\";var o={},ks=Object.keys(localStorage);for(var i=0;i<ks.length&&i<128;i++){var k=ks[i],v=localStorage.getItem(k);if(typeof v===\"string\"&&v.length<=32768&&k.indexOf(\"__egfx_ss__:\")!==0&&k.indexOf(\"__egfx_\")!==0)o[k]=v;}try{var sks=Object.keys(sessionStorage);for(var j=0;j<sks.length&&j<64;j++){var sk=sks[j],sv=sessionStorage.getItem(sk);if(typeof sv===\"string\"&&sv.length<=32768&&sk.indexOf(\"__egfx_\")!==0)o[\"__egfx_ss__:\"+sk]=sv;}}catch(e2){}return JSON.stringify({origin:location.origin,items:o});}catch(e){return \"\";}})();"
+  "JavaScript returning `{origin, items}' JSON for web storage.")
+
+(defun egfx-browser--push-remote-auth-for-buffer (buf &optional on-done)
+  "Export and delta-push cookies and `localStorage' for remote-profile BUF.
+Calls optional ON-DONE with no arguments when both async probes complete."
+  (if (not (and (buffer-live-p buf)
+                (not (buffer-local-value 'egfx-browser--private buf))
+                (egfx-browser--client-connected-p)))
+      (when on-done (funcall on-done))
+    (with-current-buffer buf
+      (let* ((prof egfx-browser--profile-name)
+             (pdir (and (stringp egfx-browser--profile-dir)
+                        (expand-file-name egfx-browser--profile-dir)))
+             (sid (egfx-browser--active-session))
+             (dom (or (and (stringp egfx-browser--url)
+                           (egfx-browser--store-host-of-url egfx-browser--url))
+                      ""))
+             (root (if (string-empty-p dom) "" (egfx-browser--privacy-root-domain dom))))
+        (if (or (not (egfx-browser--client-remote-proxy-for prof sid))
+                (null egfx-browser--canvas)
+                (not (egfx-live-p egfx-browser--canvas))
+                (and pdir
+                     (or (gethash pdir egfx-browser--pending-profile-cookies)
+                         (gethash pdir egfx-browser--inflight-cookie-barriers))))
+            (when on-done (funcall on-done))
+          (let ((pending 2))
+            (cl-labels ((step-done ()
+                          (setq pending (1- pending))
+                          (when (and (<= pending 0) on-done)
+                            (funcall on-done))))
+              (egfx-browser--export-buffer-cookies-async
+               buf
+               (lambda (cookies)
+                 (unwind-protect
+                     (when (and (buffer-live-p buf) (or cookies (not (string-empty-p root))))
+                       (let* ((vec (vconcat cookies))
+                              (act-doms (if (string-empty-p root) [] (vector root)))
+                              (dig (md5 (concat root ":" (json-encode vec)))))
+                         (with-current-buffer buf
+                           (unless (equal dig egfx-browser--last-cookie-digest)
+                             (setq egfx-browser--last-cookie-digest dig)
+                             (egfx-browser--client-rpc
+                              "remote.push_cookies"
+                              `(("session_id" . ,sid)
+                                ("profile" . ,prof)
+                                ("active_domains" . ,act-doms)
+                                ("cookies" . ,vec)))))))
+                   (step-done)))
+               t)
+              (if (not (and (stringp egfx-browser--url)
+                            (string-match-p "\\`https?://" egfx-browser--url)))
+                  (step-done)
+                (egfx-browser-eval-js
+                 egfx-browser--capture-local-storage-js
+                 (lambda (ok raw)
+                   (unwind-protect
+                       (when (and ok (stringp raw) (not (string-empty-p raw))
+                                  (buffer-live-p buf))
+                         (let* ((parsed (ignore-errors
+                                          (json-parse-string raw :object-type 'hash-table)))
+                                (orig (and (hash-table-p parsed) (gethash "origin" parsed)))
+                                (items (and (hash-table-p parsed) (gethash "items" parsed))))
+                           (when (and (stringp orig)
+                                      (string-prefix-p "http" orig)
+                                      (hash-table-p items))
+                             (let* ((cnt (hash-table-count items))
+                                    (dig (md5 raw)))
+                               (with-current-buffer buf
+                                 (when (and (not (equal dig egfx-browser--last-storage-digest))
+                                            (or (> cnt 0) egfx-browser--had-nonempty-storage))
+                                   (setq egfx-browser--last-storage-digest dig)
+                                   (when (> cnt 0)
+                                     (setq egfx-browser--had-nonempty-storage t))
+                                   (egfx-browser--client-rpc
+                                    "remote.push_storage"
+                                    `(("session_id" . ,sid)
+                                      ("profile" . ,prof)
+                                      ("origin" . ,orig)
+                                      ("items" . ,items)
+                                      ("allow_empty" . ,(if (= cnt 0) t :json-false))))))))))
+                     (step-done))))))))))))
+
+(defun egfx-browser--schedule-remote-cookie-push (buffer)
+  "Export and delta-push changed cookies and web storage for BUFFER."
+  (when (and (buffer-live-p buffer)
+             (not (buffer-local-value 'egfx-browser--private buffer))
+             (egfx-browser--client-connected-p))
+    (with-current-buffer buffer
+      (when (egfx-browser--client-remote-proxy-for
+             egfx-browser--profile-name (egfx-browser--active-session))
+        (when (timerp egfx-browser--remote-cookie-timer)
+          (cancel-timer egfx-browser--remote-cookie-timer))
+        (setq egfx-browser--remote-cookie-timer
+              (run-at-time
+               0.35 nil
+               (lambda (buf)
+                 (when (buffer-live-p buf)
+                   (with-current-buffer buf
+                     (setq egfx-browser--remote-cookie-timer nil))
+                   (egfx-browser--push-remote-auth-for-buffer buf)))
+               buffer))))))
+
+(defun egfx-browser--flush-remote-auth-sync (&optional max-wait only-buffer)
+  "Flush pending cookies and storage for remote buffers before close/exit.
+Waits up to MAX-WAIT seconds (default 0.25s; 0ms when no remote buffer)."
+  (when (and (not noninteractive)
+             (egfx-browser--client-connected-p))
+    (let* ((sid (egfx-browser--active-session))
+           (cands (if (bufferp only-buffer)
+                      (and (buffer-live-p only-buffer) (list only-buffer))
+                    (egfx-browser--all-buffers)))
+           (targets
+            (cl-remove-if-not
+             (lambda (b)
+               (and (buffer-live-p b)
+                    (with-current-buffer b
+                      (and (not egfx-browser--private)
+                           egfx-browser--canvas
+                           (egfx-live-p egfx-browser--canvas)
+                           (egfx-browser--client-remote-proxy-for
+                            egfx-browser--profile-name sid)))))
+             cands)))
+      (when targets
+        (let ((rem (length targets))
+              (deadline (+ (float-time) (or max-wait 0.25))))
+          (dolist (b targets)
+            (with-current-buffer b
+              (when (timerp egfx-browser--remote-cookie-timer)
+                (cancel-timer egfx-browser--remote-cookie-timer)
+                (setq egfx-browser--remote-cookie-timer nil)))
+            (egfx-browser--push-remote-auth-for-buffer
+             b (lambda () (setq rem (1- rem)))))
+          (while (and (> rem 0) (< (float-time) deadline))
+            (accept-process-output nil 0.015)))))))
+
+(defun egfx-browser--apply-remote-cookies-event (data)
+  "Inject live cookie updates pushed via `remote.cookies' DATA into remote profile."
+  (let* ((prof (alist-get 'profile data))
+         (raw-cks (append (alist-get 'cookies data) nil))
+         (plists (egfx-browser--exported-json-cookies-to-plists raw-cks)))
+    (when (and (stringp prof) plists)
+      (let* ((ser (json-encode (vconcat raw-cks)))
+             (dig (md5 ser))
+             (target-buf
+              (cl-find-if
+               (lambda (b)
+                 (and (buffer-live-p b)
+                      (equal (buffer-local-value 'egfx-browser--profile-name b) prof)
+                      (buffer-local-value 'egfx-browser--canvas b)))
+               (egfx-browser--all-buffers))))
+        (if (buffer-live-p target-buf)
+            (with-current-buffer target-buf
+              (unless (equal dig egfx-browser--last-cookie-digest)
+                (setq egfx-browser--last-cookie-digest dig)
+                (egfx-browser--import-inject target-buf plists nil nil #'ignore nil)))
+          (egfx-browser--stage-remote-profile-cookies
+           (egfx-browser--profile-dir-for prof) raw-cks))))))
+
+(defun egfx-browser--apply-remote-storage-event (data)
+  "Stage and hydrate `localStorage' updates pushed via `remote.storage' DATA."
+  (let* ((prof (alist-get 'profile data))
+         (origins (alist-get 'origins data)))
+    (when (and (stringp prof) origins)
+      (let ((pdir (egfx-browser--profile-dir-for prof)))
+        (egfx-browser--stage-remote-storage-origins pdir origins)
+        (dolist (b (egfx-browser--all-buffers))
+          (when (and (buffer-live-p b)
+                     (equal (buffer-local-value 'egfx-browser--profile-name b) prof)
+                     (buffer-local-value 'egfx-browser--canvas b))
+            (with-current-buffer b
+              (setq egfx-browser--had-nonempty-storage t)
+              (egfx-browser--import-maybe-hydrate-origin b egfx-browser--url))))))))
+
 (defun egfx-browser--create-buffer (initial-url other-window &optional background private profile-name)
   "Create and mount a new `egfx-browser-mode' buffer for INITIAL-URL.
 When BACKGROUND is non-nil, create a lazy buffer without switching windows.
@@ -2871,7 +3798,10 @@ PROFILE-NAME selects the isolated profile (defaults to active profile)."
                          (not (string-empty-p (string-trim profile-name)))
                          (string-trim profile-name))
                     (egfx-browser--active-profile-name)))
-         (pdir (egfx-browser--profile-dir-for pname))
+         (pdir (let ((d (egfx-browser--profile-dir-for pname)))
+                 (unless (string= pname "default")
+                   (ignore-errors (make-directory d t)))
+                 d))
          (buf (generate-new-buffer
                (format "*Browser%s: %s*"
                        (if private " (Private)" "")
@@ -2884,22 +3814,27 @@ PROFILE-NAME selects the isolated profile (defaults to active profile)."
                     (selected-window))))))
     (with-current-buffer buf
       (egfx-browser-mode)
-      (setq egfx-browser--url (or initial-url "")
+      (egfx-browser--ensure-tab-id buf)
+      (setq egfx-browser--url (egfx-browser--resolve-remote-loopback-url
+                               (or initial-url "") pname)
             egfx-browser--title ""
             egfx-browser--zoom 1.0
             egfx-browser--private (and private t)
             egfx-browser--profile-name pname
             egfx-browser--profile-dir pdir
             egfx-browser--user-agent egfx-browser-user-agent
-            egfx-browser--proxy egfx-browser-proxy)
-      (if background
-          (setq egfx-browser--pending-load t)
+            egfx-browser--proxy (or (egfx-browser--client-remote-proxy-for pname)
+                                    egfx-browser-proxy))
+      (cond
+       (background
+        (setq egfx-browser--pending-load t))
+       (t
         (let ((cv (egfx-browser--mount-canvas
                    win
                    pdir
                    (lambda (ev) (egfx-browser--handle-native-event buf ev))
                    egfx-browser-download-directory
-                   egfx-browser-file-chooser-style
+                   (egfx-browser--effective-file-chooser-style pname)
                    egfx-browser--private
                    egfx-browser--user-agent
                    egfx-browser--proxy
@@ -2913,11 +3848,17 @@ PROFILE-NAME selects the isolated profile (defaults to active profile)."
               (progn
                 (egfx-browser--adblock-apply-to-buffer buf)
                 (egfx-browser--enhance-sync-buffer buf nil))
-            (egfx-browser--render-unavailable-notice initial-url))))
+            (egfx-browser--render-unavailable-notice initial-url)))))
       (egfx-browser--refresh-chrome))
     (egfx-browser--tabs-refresh-buffer)
     (when first-tab-p
       (egfx-browser--on-first-tab-opened buf))
+    (unless private
+      (when (fboundp 'egfx-browser--client-ensure-watch-timer)
+        (egfx-browser--client-ensure-watch-timer))
+      (when (fboundp 'egfx-browser--client-maybe-auto-connect)
+        (egfx-browser--client-maybe-auto-connect))
+      (egfx-browser--session-mark-dirty t))
     buf))
 
 (cl-defun egfx-browser--open-with-options (url-or-query &key other-window background private profile-name)
@@ -2932,9 +3873,8 @@ PROFILE-NAME selects the isolated profile (defaults to active profile)."
     (unless background
       (with-current-buffer buf
         (setq egfx-browser--last-typed-url url)
-        (egfx-browser--record-navigation url "" t)
-        (when egfx-browser--canvas
-          (egfx-browser--call egfx-browser--canvas 'load-url url))))
+        (egfx-browser--record-navigation egfx-browser--url "" t)
+        (egfx-browser--dispatch-canvas-load buf egfx-browser--url)))
     buf))
 
 (defun egfx-browser-open-private (&optional url-or-query other-window)
@@ -2974,14 +3914,24 @@ directly.  When URL-OR-QUERY is nil or empty, opens `egfx-browser-home-url'."
           (pop-to-buffer buf)
         (switch-to-buffer buf))
       buf))
+   ((and (consp url-or-query) (eq (car url-or-query) 'remote-port))
+    (let* ((rp (cdr url-or-query))
+           (rsid (plist-get rp :session-id))
+           (rprof (plist-get rp :profile))
+           (rurl (plist-get rp :url)))
+      (when (and (stringp rsid) (not (string-empty-p rsid))
+                 (not (equal rsid (egfx-browser--active-session))))
+        (ignore-errors (egfx-browser-session-switch rsid)))
+      (egfx-browser--open-with-options rurl
+                                       :other-window other-window
+                                       :profile-name rprof)))
    (t
     (let* ((url (egfx-browser--normalize-target url-or-query))
            (buf (egfx-browser--create-buffer url other-window nil)))
       (with-current-buffer buf
         (setq egfx-browser--last-typed-url url)
-        (egfx-browser--record-navigation url "" t)
-        (when egfx-browser--canvas
-          (egfx-browser--call egfx-browser--canvas 'load-url url)))
+        (egfx-browser--record-navigation egfx-browser--url "" t)
+        (egfx-browser--dispatch-canvas-load buf egfx-browser--url))
       buf))))
 
 (defun egfx-browser-open-file (file &optional other-window)
@@ -3043,6 +3993,18 @@ assets, and OTHER-WINDOW displays in another window."
          (buffer-live-p (cdr url-or-query)))
     (switch-to-buffer (cdr url-or-query))
     (plist-get (egfx-browser-state (cdr url-or-query)) :url))
+   ((and (consp url-or-query) (eq (car url-or-query) 'remote-port))
+    (let* ((rp (cdr url-or-query))
+           (rprof (plist-get rp :profile))
+           (rsid (plist-get rp :session-id))
+           (rurl (plist-get rp :url)))
+      (if (and rprof (equal egfx-browser--profile-name rprof))
+          (egfx-browser-goto rurl)
+        (when (and (stringp rsid) (not (string-empty-p rsid))
+                   (not (equal rsid (egfx-browser--active-session))))
+          (ignore-errors (egfx-browser-session-switch rsid)))
+        (let ((nbuf (egfx-browser--open-with-options rurl :profile-name rprof)))
+          (plist-get (egfx-browser-state nbuf) :url)))))
    ((and (called-interactively-p 'any)
          (or (null url-or-query)
              (and (stringp url-or-query) (string-empty-p (string-trim url-or-query)))))
@@ -3050,7 +4012,8 @@ assets, and OTHER-WINDOW displays in another window."
    (t
     (egfx-browser--ensure-buffer)
     (let ((prev egfx-browser--url)
-          (url (egfx-browser--normalize-target url-or-query)))
+          (url (egfx-browser--resolve-remote-loopback-url
+                (egfx-browser--normalize-target url-or-query))))
       (egfx-browser--flush-pending-callbacks "Navigation interrupted")
       (setq egfx-browser--url-before-error prev
             egfx-browser--url url
@@ -3070,8 +4033,7 @@ assets, and OTHER-WINDOW displays in another window."
       (egfx-browser--record-navigation url "" t)
       (cond
        (egfx-browser--canvas
-        (egfx-browser--enhance-sync-buffer (current-buffer) nil)
-        (egfx-browser--call egfx-browser--canvas 'load-url url))
+        (egfx-browser--dispatch-canvas-load (current-buffer) url))
        ((not egfx-browser--pending-load)
         (egfx-browser--render-unavailable-notice url)))
       (egfx-browser--refresh-chrome)
@@ -3082,7 +4044,8 @@ assets, and OTHER-WINDOW displays in another window."
   "Edit the current page's URL in the minibuffer and navigate to it."
   (interactive)
   (egfx-browser--ensure-buffer)
-  (let* ((history-add-new-input (not egfx-browser--private))
+  (let* ((egfx-browser--editing-url (current-buffer))
+         (history-add-new-input (not egfx-browser--private))
          (next (read-string "URL: " egfx-browser--url
                             (unless egfx-browser--private 'egfx-browser--url-history))))
     (unless (string-empty-p (string-trim next))
@@ -3178,30 +4141,96 @@ assets, and OTHER-WINDOW displays in another window."
       (egfx-browser-goto root)))))
 
 (defun egfx-browser-back ()
-  "Navigate backward in the current browser buffer's history."
+  "Navigate backward in the current browser buffer's history.
+Falls back seamlessly to persisted per-tab `history_json' across Emacs restarts."
   (interactive)
   (egfx-browser--ensure-buffer)
-  (let ((ok (egfx-browser--call egfx-browser--canvas 'back)))
-    (if ok
-        (setq egfx-browser--error-page-active nil
-              egfx-browser--last-error nil
-              egfx-browser--error-url nil)
-      (when (called-interactively-p 'any)
-        (message "Already at oldest page in this tab")))
-    ok))
+  (cond
+   ((and (not egfx-browser--in-virtual-history)
+         (or (> (or egfx-browser--native-nav-depth 0) 0)
+             (<= (length egfx-browser--tab-history) 1))
+         (egfx-browser--call egfx-browser--canvas 'back))
+    (when (> (or egfx-browser--native-nav-depth 0) 0)
+      (setq egfx-browser--native-nav-depth (1- egfx-browser--native-nav-depth))
+      (when (cdr egfx-browser--tab-history)
+        (push (pop egfx-browser--tab-history) egfx-browser--virtual-fwd-history)))
+    (setq egfx-browser--virtual-nav-in-progress t
+          egfx-browser--error-page-active nil
+          egfx-browser--last-error nil
+          egfx-browser--error-url nil
+          egfx-browser--can-forward t)
+    (egfx-browser--refresh-chrome)
+    t)
+   ((cdr egfx-browser--tab-history)
+    (let* ((cur-entry (pop egfx-browser--tab-history))
+           (target (car egfx-browser--tab-history))
+           (turl (egfx-browser--resolve-remote-loopback-url
+                  (plist-get target :url) egfx-browser--profile-name)))
+      (push cur-entry egfx-browser--virtual-fwd-history)
+      (setq egfx-browser--in-virtual-history t
+            egfx-browser--virtual-nav-in-progress t
+            egfx-browser--url turl
+            egfx-browser--last-recorded-url turl
+            egfx-browser--error-page-active nil
+            egfx-browser--last-error nil
+            egfx-browser--error-url nil
+            egfx-browser--can-back (> (length egfx-browser--tab-history) 1)
+            egfx-browser--can-forward t)
+      (egfx-browser--update-buffer-name)
+      (when egfx-browser--canvas
+        (egfx-browser--dispatch-canvas-load (current-buffer) turl))
+      (egfx-browser--session-mark-dirty)
+      (egfx-browser--refresh-chrome)
+      t))
+   (t
+    (when (called-interactively-p 'any)
+      (message "Already at oldest page in this tab"))
+    nil)))
 
 (defun egfx-browser-forward ()
-  "Navigate forward in the current browser buffer's history."
+  "Navigate forward in the current browser buffer's history.
+Supports forward navigation after cross-restart virtual Back steps."
   (interactive)
   (egfx-browser--ensure-buffer)
-  (let ((ok (egfx-browser--call egfx-browser--canvas 'forward)))
-    (if ok
-        (setq egfx-browser--error-page-active nil
-              egfx-browser--last-error nil
-              egfx-browser--error-url nil)
-      (when (called-interactively-p 'any)
-        (message "Already at newest page in this tab")))
-    ok))
+  (cond
+   ((and egfx-browser--in-virtual-history
+         egfx-browser--virtual-fwd-history)
+    (let* ((target (pop egfx-browser--virtual-fwd-history))
+           (turl (egfx-browser--resolve-remote-loopback-url
+                  (plist-get target :url) egfx-browser--profile-name)))
+      (push target egfx-browser--tab-history)
+      (unless egfx-browser--virtual-fwd-history
+        (setq egfx-browser--in-virtual-history nil))
+      (setq egfx-browser--virtual-nav-in-progress t
+            egfx-browser--url turl
+            egfx-browser--last-recorded-url turl
+            egfx-browser--error-page-active nil
+            egfx-browser--last-error nil
+            egfx-browser--error-url nil
+            egfx-browser--can-back t
+            egfx-browser--can-forward (consp egfx-browser--virtual-fwd-history))
+      (egfx-browser--update-buffer-name)
+      (when egfx-browser--canvas
+        (egfx-browser--dispatch-canvas-load (current-buffer) turl))
+      (egfx-browser--session-mark-dirty)
+      (egfx-browser--refresh-chrome)
+      t))
+   ((and (not egfx-browser--in-virtual-history)
+         (egfx-browser--call egfx-browser--canvas 'forward))
+    (when egfx-browser--virtual-fwd-history
+      (setq egfx-browser--native-nav-depth (1+ (or egfx-browser--native-nav-depth 0)))
+      (push (pop egfx-browser--virtual-fwd-history) egfx-browser--tab-history))
+    (setq egfx-browser--virtual-nav-in-progress t
+          egfx-browser--error-page-active nil
+          egfx-browser--last-error nil
+          egfx-browser--error-url nil
+          egfx-browser--can-back t)
+    (egfx-browser--refresh-chrome)
+    t)
+   (t
+    (when (called-interactively-p 'any)
+      (message "Already at newest page in this tab"))
+    nil)))
 
 (defun egfx-browser-reload (&optional ignore-cache)
   "Reload the current web page, wake a suspended tab, or retry a failed URL.
@@ -3317,15 +4346,19 @@ Never steals focus while an Emacs minibuffer is active."
       t)))
 
 (defun egfx-browser-quit-or-clear-find ()
-  "Clear active find highlights or web focus, else signal `keyboard-quit'."
+  "Clear web focus, active minibuffer, or find highlights, else `keyboard-quit'."
   (interactive)
   (cond
+   ((and (derived-mode-p 'egfx-browser-mode) egfx-browser--web-focused)
+    (egfx-browser-focus-emacs))
+   ((and (> (minibuffer-depth) 0)
+         (not (minibufferp))
+         (egfx-browser--frame-minibuffer-active-p (selected-window)))
+    (abort-recursive-edit))
    ((and (derived-mode-p 'egfx-browser-mode)
          (stringp egfx-browser--find-query)
          (not (string-empty-p egfx-browser--find-query)))
     (egfx-browser-find-clear))
-   ((and (derived-mode-p 'egfx-browser-mode) egfx-browser--web-focused)
-    (egfx-browser-focus-emacs))
    (t
     (keyboard-quit))))
 
@@ -3340,11 +4373,8 @@ CALLBACK with `(nil REASON)' instead of leaving the request silent."
     (signal 'egfx-browser-error (list (format "Expected JS string: %S" script))))
   (when (and callback (not (functionp callback)))
     (signal 'wrong-type-argument (list 'functionp callback)))
-  (if (not (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas)))
-      (progn
-        (when (functionp callback)
-          (egfx-browser--invoke-js-callback callback nil "WebView is not live"))
-        nil)
+  (cond
+   ((and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
     (let ((id (cl-incf egfx-browser--js-seq)))
       (when (functionp callback)
         (unless (hash-table-p egfx-browser--js-callbacks)
@@ -3356,7 +4386,11 @@ CALLBACK with `(nil REASON)' instead of leaving the request silent."
           (remhash id egfx-browser--js-callbacks))
         (when (functionp callback)
           (egfx-browser--invoke-js-callback callback nil "Failed to dispatch JavaScript to WebView"))
-        nil))))
+        nil)))
+   (t
+    (when (functionp callback)
+      (egfx-browser--invoke-js-callback callback nil "WebView is not live"))
+    nil)))
 
 (defun egfx-browser--native-scroll-supported-p ()
   "Return non-nil when the current canvas may support native `scroll-wheel'.
@@ -4609,13 +5643,24 @@ BUFFER defaults to the current buffer."
       (let* ((cv egfx-browser--canvas)
              (live (and cv (egfx-live-p cv)))
              (info (and live (egfx-canvas-info cv))))
-        (list :url (or egfx-browser--url "")
+        (list :tab-id (egfx-browser--ensure-tab-id buf)
+              :session (egfx-browser--active-session)
+              :url (or egfx-browser--url "")
               :title (or egfx-browser--title "")
               :loading (and egfx-browser--loading t)
               :progress (float (or egfx-browser--progress 0.0))
               :can-back (and egfx-browser--can-back t)
               :can-forward (and egfx-browser--can-forward t)
               :zoom (float (or egfx-browser--zoom 1.0))
+              :scroll-x (or egfx-browser--scroll-x 0)
+              :scroll-y (or egfx-browser--scroll-y 0)
+              :scroll-ratio (float (or egfx-browser--scroll-ratio 0.0))
+              :host-mode (or egfx-browser--host-mode "embedded")
+              :owner-client (or egfx-browser--owner-client "")
+              :act-state (or egfx-browser--act-state "idle")
+              :act-kind (or egfx-browser--act-kind "")
+              :act-msg (or egfx-browser--act-msg "")
+              :need-human (and egfx-browser--need-human t)
               :zoom-override (and (not egfx-browser--private)
                                   (egfx-browser--store-trackable-url-p egfx-browser--url)
                                   (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
@@ -4673,6 +5718,7 @@ BUFFER defaults to the current buffer."
   "Close the current `egfx-browser' buffer and switch to an adjacent browser tab."
   (interactive)
   (egfx-browser--ensure-buffer)
+  (ignore-errors (egfx-browser--flush-remote-auth-sync 0.20 (current-buffer)))
   (egfx-browser--close-buffer (current-buffer))
   t)
 
@@ -4699,6 +5745,1898 @@ Prompts for confirmation interactively when closing more than one tab."
             (kill-buffer buf)
             (cl-incf count)))
         count))))
+
+;; ---------------------------------------------------------------------------
+;; Activity Status Bus (`OSC 7501' Parity) & Broker Reverse-RPC Actions
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser-tab-set-activity (state &optional kind message need-human buffer)
+  "Set `OSC 7501'-style activity STATE on BUFFER (default current).
+STATE is one of \"idle\", \"working\", \"blocked\", \"done\", or \"error\"."
+  (interactive
+   (list (completing-read "Tab activity state: "
+                          '("working" "blocked" "done" "error" "idle")
+                          nil t nil nil "blocked")
+         (read-string "Activity kind (auth/captcha/agent/custom): " "auth")
+         (read-string "Activity message: " "Action required")
+         t))
+  (let ((buf (or buffer (current-buffer))))
+    (unless (buffer-live-p buf)
+      (user-error "Browser buffer is not live"))
+    (with-current-buffer buf
+      (egfx-browser--ensure-buffer)
+      (let* ((st (or state "working"))
+             (nh (if (null need-human) (equal st "blocked") (and need-human t)))
+             (tid (egfx-browser--ensure-tab-id buf)))
+        (setq egfx-browser--act-state st
+              egfx-browser--act-kind (or kind "")
+              egfx-browser--act-msg (or message "")
+              egfx-browser--need-human nh)
+        (egfx-browser--session-mark-dirty t)
+        (when (egfx-browser--client-connected-p)
+          (egfx-browser--client-rpc
+           "activity.set"
+           `(("tab_id" . ,tid)
+             ("session_id" . ,(egfx-browser--active-session))
+             ("state" . ,st)
+             ("kind" . ,(or kind ""))
+             ("msg" . ,(or message ""))
+             ("need_human" . ,(if nh t :json-false)))))
+        (egfx-browser--refresh-chrome)
+        (egfx-browser--tabs-schedule-refresh)
+        (let ((pl (list :tab-id tid
+                        :session (egfx-browser--active-session)
+                        :state st
+                        :kind (or kind "")
+                        :message (or message "")
+                        :need-human nh
+                        :url egfx-browser--url
+                        :title egfx-browser--title)))
+          (run-hook-with-args 'egfx-browser-status-hook pl)
+          pl)))))
+
+(defun egfx-browser-tab-resolve-activity (&optional tab-id-or-buffer)
+  "Clear `blocked' / `need=human' activity on TAB-ID-OR-BUFFER and wake waiters."
+  (interactive)
+  (let* ((buf (cond
+               ((bufferp tab-id-or-buffer) tab-id-or-buffer)
+               ((stringp tab-id-or-buffer)
+                (egfx-browser--client-find-buffer-by-tab-id tab-id-or-buffer))
+               ((derived-mode-p 'egfx-browser-mode) (current-buffer))
+               (t (cl-find-if
+                   (lambda (b) (buffer-local-value 'egfx-browser--need-human b))
+                   (egfx-browser--ordered-tabs))))))
+    (unless (buffer-live-p buf)
+      (user-error "No blocked browser tab found"))
+    (with-current-buffer buf
+      (let ((tid (egfx-browser--ensure-tab-id buf)))
+        (setq egfx-browser--act-state "idle"
+              egfx-browser--act-kind ""
+              egfx-browser--act-msg ""
+              egfx-browser--need-human nil)
+        (egfx-browser--session-mark-dirty t)
+        (when (egfx-browser--client-connected-p)
+          (egfx-browser--client-rpc
+           "activity.resolve"
+           `(("tab_id" . ,tid)
+             ("session_id" . ,(egfx-browser--active-session)))))
+        (egfx-browser--refresh-chrome)
+        (egfx-browser--tabs-schedule-refresh)
+        (run-hook-with-args
+         'egfx-browser-status-hook
+         (list :tab-id tid
+               :session (egfx-browser--active-session)
+               :state "idle"
+               :kind ""
+               :message ""
+               :need-human nil
+               :url egfx-browser--url
+               :title egfx-browser--title))
+        (when (called-interactively-p 'any)
+          (message "Resolved human-action status for tab %s" tid))
+        t))))
+
+(defun egfx-browser--export-buffer-cookies-async (buffer callback &optional all-domains)
+  "Export `HttpOnly'-inclusive JSON cookie list for BUFFER and call CALLBACK.
+When ALL-DOMAINS is non-nil, exports all cookies in BUFFER's profile store."
+  (if (not (buffer-live-p buffer))
+      (funcall callback nil)
+    (with-current-buffer buffer
+      (if (and egfx-browser--canvas
+               (egfx-live-p egfx-browser--canvas)
+               (not egfx-browser--private))
+          (let* ((rid (cl-incf egfx-browser--next-privacy-req-id))
+                 (dom (if all-domains
+                          ""
+                        (or (and (stringp egfx-browser--url)
+                                 (egfx-browser--store-host-of-url egfx-browser--url))
+                            "")))
+                 (root (if (string-empty-p dom)
+                           ""
+                         (egfx-browser--privacy-root-domain dom)))
+                 (done nil)
+                 (tm nil))
+            (puthash rid
+                     (lambda (ok json _err)
+                       (unless done
+                         (setq done t)
+                         (when (timerp tm) (cancel-timer tm))
+                         (let ((arr (and ok (stringp json)
+                                         (ignore-errors
+                                           (json-parse-string json
+                                                              :object-type 'alist
+                                                              :array-type 'list
+                                                              :false-object :false)))))
+                           (funcall callback (if (listp arr) arr nil)))))
+                     egfx-browser--cookies-list-callbacks)
+            (if (egfx-browser--call egfx-browser--canvas 'export-cookies rid root)
+                (setq tm (run-at-time
+                          2.0 nil
+                          (lambda ()
+                            (unless done
+                              (setq done t)
+                              (remhash rid egfx-browser--cookies-list-callbacks)
+                              (funcall callback nil)))))
+              (remhash rid egfx-browser--cookies-list-callbacks)
+              (setq done t)
+              (funcall callback nil)))
+        (funcall callback nil)))))
+
+(defun egfx-browser--exported-json-cookies-to-plists (cookie-alists)
+  "Convert exported JSON COOKIE-ALISTS into `egfx-browser--import-inject' plists."
+  (let ((out nil))
+    (dolist (c cookie-alists)
+      (let ((nm (alist-get 'name c))
+            (vl (alist-get 'value c))
+            (dm (alist-get 'domain c)))
+        (when (and (stringp nm) (not (string-empty-p nm))
+                   (stringp dm) (not (string-empty-p dm))
+                   (stringp vl))
+          (push (list :name nm
+                      :value vl
+                      :domain dm
+                      :path (or (alist-get 'path c) "/")
+                      :expires (float (or (alist-get 'expires c) 0.0))
+                      :secure (eq (alist-get 'secure c) t)
+                      :http-only (eq (alist-get 'httpOnly c) t)
+                      :same-site (or (alist-get 'sameSite c) ""))
+                out))))
+    (nreverse out)))
+
+(defun egfx-browser--export-tab-handoff-async (buffer callback)
+  "Capture live checkpoint and `HttpOnly' cookies from BUFFER into CALLBACK."
+  (egfx-browser--capture-live-checkpoint
+   buffer
+   (lambda (_entry)
+     (egfx-browser--export-buffer-cookies-async
+      buffer
+      (lambda (cookies)
+        (if (buffer-live-p buffer)
+            (with-current-buffer buffer
+              (let ((ckpt (ignore-errors
+                            (json-parse-string
+                             (egfx-browser--build-restore-checkpoint-json buffer)
+                             :object-type 'alist))))
+                (funcall callback
+                         `(("url" . ,(or egfx-browser--url ""))
+                           ("title" . ,(or egfx-browser--title ""))
+                           ("cookies" . ,(vconcat cookies))
+                           ("checkpoint" . ,(or ckpt '()))))))
+          (funcall callback '(("cookies" . [])))))))))
+
+(defun egfx-browser--apply-attached-handoff (buf tab handoff)
+  "Mount BUF locally in Emacs after receiving HANDOFF cookies and checkpoint."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (let* ((new-url (or (alist-get 'url handoff)
+                          (alist-get 'url tab)
+                          egfx-browser--url))
+             (new-ttl (or (alist-get 'title handoff)
+                          (alist-get 'title tab)
+                          egfx-browser--title))
+             (ckpt (alist-get 'checkpoint handoff))
+             (raw-cks (append (alist-get 'cookies handoff) nil))
+             (raw-stg (alist-get 'storage handoff))
+             (ck-plists (egfx-browser--exported-json-cookies-to-plists raw-cks)))
+        (when (and raw-stg egfx-browser--profile-dir)
+          (egfx-browser--stage-remote-storage-origins egfx-browser--profile-dir raw-stg))
+        (setq egfx-browser--host-mode "embedded"
+              egfx-browser--owner-client (egfx-browser--client-id)
+              egfx-browser--url new-url
+              egfx-browser--title (or new-ttl ""))
+        (when ckpt
+          (when (numberp (alist-get 'sx ckpt))
+            (setq egfx-browser--scroll-x (round (alist-get 'sx ckpt))))
+          (when (numberp (alist-get 'sy ckpt))
+            (setq egfx-browser--scroll-y (round (alist-get 'sy ckpt))))
+          (when (numberp (alist-get 'ratio ckpt))
+            (setq egfx-browser--scroll-ratio (float (alist-get 'ratio ckpt))))
+          (when (numberp (alist-get 'mediaTime ckpt))
+            (setq egfx-browser--media-time (float (alist-get 'mediaTime ckpt))))
+          (when (alist-get 'drafts ckpt)
+            (setq egfx-browser--drafts-json (json-encode (alist-get 'drafts ckpt)))))
+        (setq egfx-browser--pending-checkpoint
+              (egfx-browser--build-restore-checkpoint-json buf))
+        (let ((win (or (get-buffer-window buf t)
+                       (egfx-browser--target-browser-window)
+                       (selected-window))))
+          (when (window-live-p win)
+            (set-window-buffer win buf)
+            (if (null ck-plists)
+                (egfx-browser--mount-in-window buf win)
+              (let ((target-url egfx-browser--url))
+                (setq egfx-browser--url "about:blank")
+                (egfx-browser--mount-in-window buf win)
+                (setq egfx-browser--url target-url)
+                (if egfx-browser--canvas
+                    (egfx-browser--import-inject
+                     buf ck-plists nil nil
+                     (lambda (_ok _cnt _err)
+                       (when (and (buffer-live-p buf)
+                                  (with-current-buffer buf egfx-browser--canvas))
+                         (egfx-browser--dispatch-canvas-load buf target-url)))
+                     nil)
+                  (setq egfx-browser--pending-load t))))))
+        (egfx-browser--session-mark-dirty t)
+        (egfx-browser--refresh-chrome)
+        (egfx-browser--tabs-refresh-buffer)))))
+
+(defun egfx-browser--resolve-action-buffer (tab-id)
+  "Locate live `egfx-browser-mode' buffer for reverse RPC TAB-ID."
+  (or (and (stringp tab-id)
+           (not (string-empty-p tab-id))
+           (egfx-browser--client-find-buffer-by-tab-id tab-id))
+      (egfx-browser--active-browser-buffer)
+      (car (egfx-browser--ordered-tabs))))
+
+(defun egfx-browser--ensure-mounted-for-action (buf after-fn err-fn)
+  "Ensure BUF has a live mounted WebView before running `(funcall AFTER-FN BUF)'."
+  (if (not (buffer-live-p buf))
+      (funcall err-fn "Target browser buffer is not open" "notfound")
+    (with-current-buffer buf
+      (if (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
+          (funcall after-fn buf)
+        (let ((win (or (get-buffer-window buf t)
+                       (egfx-browser--target-browser-window)
+                       (selected-window))))
+          (if (not (window-live-p win))
+              (funcall err-fn "No graphical window available to mount lazy tab")
+            (set-window-buffer win buf)
+            (egfx-browser--mount-in-window buf win)
+            (if (not (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas)))
+                (funcall err-fn "Native WebView failed to mount")
+              ;; Wait briefly for initial load to finish before running DOM action
+              (let ((tries 0)
+                    (poll nil))
+                (setq poll
+                      (lambda ()
+                        (if (not (buffer-live-p buf))
+                            (funcall err-fn "Buffer closed during load")
+                          (with-current-buffer buf
+                            (if (or (not egfx-browser--loading) (>= tries 40))
+                                (funcall after-fn buf)
+                              (cl-incf tries)
+                              (run-at-time 0.1 nil poll))))))
+                (run-at-time 0.15 nil poll)))))))))
+
+(defun egfx-browser--register-client-actions ()
+  "Register all reverse RPC `client.perform' handlers with `egfx-browser-client'."
+  (egfx-browser--client-register-action
+   "page.extract"
+   (lambda (tab-id args ok-fn err-fn)
+     (let ((buf (egfx-browser--resolve-action-buffer tab-id))
+           (fmt (or (alist-get 'format args) "md"))
+           (full (not (eq (alist-get 'full_page args) nil))))
+       (egfx-browser--ensure-mounted-for-action
+        buf
+        (lambda (b)
+          (with-current-buffer b
+            (let ((mode (cond ((equal fmt "reader") "reader-emacs")
+                              ((equal fmt "org") "clip-org")
+                              (t "clip-md"))))
+              (egfx-browser--clip-engine-eval
+               `((mode . ,mode) (fullPage . ,(if full t :json-false)))
+               (lambda (ok val)
+                 (if (not ok)
+                     (funcall err-fn "Clip engine evaluation failed")
+                   (let ((parsed (ignore-errors
+                                   (json-parse-string val
+                                                      :object-type 'alist
+                                                      :false-object :json-false
+                                                      :null-object nil))))
+                     (if parsed
+                         (progn
+                           (when (and (equal fmt "text")
+                                      (null (alist-get 'text parsed)))
+                             (push (cons 'text (or (alist-get 'markdown parsed)
+                                                   (alist-get 'org parsed)
+                                                   ""))
+                                   parsed))
+                           (funcall ok-fn parsed))
+                       (funcall ok-fn `(("ok" . t)
+                                        ("markdown" . ,(or val ""))
+                                        ("text" . ,(or val ""))))))))))))
+        err-fn))))
+
+  (egfx-browser--client-register-action
+   "page.eval"
+   (lambda (tab-id args ok-fn err-fn)
+     (let ((buf (egfx-browser--resolve-action-buffer tab-id))
+           (script (or (alist-get 'script args) "")))
+       (egfx-browser--ensure-mounted-for-action
+        buf
+        (lambda (b)
+          (with-current-buffer b
+            (egfx-browser-eval-js
+             script
+             (lambda (ok val)
+               (if ok
+                   (funcall ok-fn `(("ok" . t) ("value" . ,(or val ""))))
+                 (funcall err-fn (or val "JavaScript evaluation error")))))))
+        err-fn))))
+
+  (egfx-browser--client-register-action
+   "page.navigate"
+   (lambda (tab-id args ok-fn err-fn)
+     (let ((buf (egfx-browser--resolve-action-buffer tab-id))
+           (url (egfx-browser--normalize-target (or (alist-get 'url args) ""))))
+       (if (not (buffer-live-p buf))
+           (funcall err-fn "No browser buffer found" "notfound")
+         (with-current-buffer buf
+           (egfx-browser-goto url)
+           (funcall ok-fn `(("ok" . t) ("url" . ,url))))))))
+
+  (dolist (pair '(("page.reload"  . egfx-browser-reload)
+                  ("page.back"    . egfx-browser-back)
+                  ("page.forward" . egfx-browser-forward)))
+    (let ((act (car pair))
+          (fn (cdr pair)))
+      (egfx-browser--client-register-action
+       act
+       (lambda (tab-id _args ok-fn err-fn)
+         (let ((buf (egfx-browser--resolve-action-buffer tab-id)))
+           (if (not (buffer-live-p buf))
+               (funcall err-fn "No browser buffer found" "notfound")
+             (with-current-buffer buf
+               (funcall fn)
+               (funcall ok-fn '(("ok" . t))))))))))
+
+  (egfx-browser--client-register-action
+   "page.mute"
+   (lambda (tab-id args ok-fn err-fn)
+     (let ((buf (egfx-browser--resolve-action-buffer tab-id))
+           (muted (and (alist-get 'muted args) t)))
+       (if (not (buffer-live-p buf))
+           (funcall err-fn "No browser buffer found" "notfound")
+         (with-current-buffer buf
+           (setq egfx-browser--muted muted)
+           (when egfx-browser--canvas
+             (egfx-browser--call egfx-browser--canvas 'set-muted muted))
+           (egfx-browser--session-mark-dirty)
+           (egfx-browser--refresh-chrome)
+           (funcall ok-fn `(("ok" . t) ("muted" . ,(if muted t :json-false)))))))))
+
+  (egfx-browser--client-register-action
+   "page.zoom"
+   (lambda (tab-id args ok-fn err-fn)
+     (let ((buf (egfx-browser--resolve-action-buffer tab-id))
+           (z (float (or (alist-get 'zoom args) 1.0))))
+       (if (not (buffer-live-p buf))
+           (funcall err-fn "No browser buffer found" "notfound")
+         (with-current-buffer buf
+           (setq egfx-browser--zoom z)
+           (when egfx-browser--canvas
+             (egfx-browser--call egfx-browser--canvas 'set-zoom z))
+           (egfx-browser--session-mark-dirty)
+           (egfx-browser--refresh-chrome)
+           (funcall ok-fn `(("ok" . t) ("zoom" . ,z))))))))
+
+  (egfx-browser--client-register-action
+   "page.screenshot"
+   (lambda (tab-id args ok-fn err-fn)
+     (let ((buf (egfx-browser--resolve-action-buffer tab-id))
+           (path (or (alist-get 'path args) ""))
+           (full (and (alist-get 'full_page args) t)))
+       (egfx-browser--ensure-mounted-for-action
+        buf
+        (lambda (b)
+          (with-current-buffer b
+            (egfx-browser-screenshot
+             path full
+             (lambda (ok out err)
+               (if ok
+                   (funcall ok-fn `(("ok" . t) ("path" . ,out)))
+                 (funcall err-fn (or err "Screenshot failed")))))))
+        err-fn))))
+
+  (egfx-browser--client-register-action
+   "page.pdf"
+   (lambda (tab-id args ok-fn err-fn)
+     (let ((buf (egfx-browser--resolve-action-buffer tab-id))
+           (path (or (alist-get 'path args) "")))
+       (egfx-browser--ensure-mounted-for-action
+        buf
+        (lambda (b)
+          (with-current-buffer b
+            (egfx-browser-export-pdf
+             path
+             (lambda (ok out err)
+               (if ok
+                   (funcall ok-fn `(("ok" . t) ("path" . ,out)))
+                 (funcall err-fn (or err "PDF export failed")))))))
+        err-fn))))
+
+  (dolist (pair '(("page.cookies.get"    . get-cookies)
+                  ("page.cookies.export" . export-cookies)))
+    (let ((act (car pair))
+          (method (cdr pair)))
+      (egfx-browser--client-register-action
+       act
+       (lambda (tab-id args ok-fn err-fn)
+         (let ((buf (egfx-browser--resolve-action-buffer tab-id)))
+           (egfx-browser--ensure-mounted-for-action
+            buf
+            (lambda (b)
+              (with-current-buffer b
+                (let* ((rid (cl-incf egfx-browser--next-privacy-req-id))
+                       (arg-dom (alist-get 'domain args))
+                       (want-storage (and (equal act "page.cookies.export")
+                                          (alist-get 'include_storage args)
+                                          (not (eq (alist-get 'include_storage args) :json-false))))
+                       (cur-host (or (egfx-browser--store-host-of-url egfx-browser--url) ""))
+                       (cur-root (if (string-empty-p cur-host) ""
+                                   (egfx-browser--privacy-root-domain cur-host)))
+                       (filters (cond
+                                 ((and (stringp arg-dom) (not (string-empty-p (string-trim arg-dom))))
+                                  (egfx-browser--cookie-normalize-domain-filters arg-dom))
+                                 ((not (string-empty-p cur-root)) (list cur-root))
+                                 (t nil)))
+                       (target (cond
+                                ((eq filters 'all) "")
+                                ((and (listp filters) (= (length filters) 1)) (car filters))
+                                (t ""))))
+                  (puthash rid
+                           (lambda (ok json err)
+                             (if (not ok)
+                                 (funcall err-fn (or err "Cookie query failed"))
+                               (let* ((parsed (or (ignore-errors
+                                                    (json-parse-string json
+                                                                       :object-type 'alist
+                                                                       :array-type 'list
+                                                                       :false-object :json-false))
+                                                  nil))
+                                      (filtered (if (and (listp filters) filters)
+                                                    (cl-remove-if-not
+                                                     (lambda (c)
+                                                       (egfx-browser--cookie-domain-matches-filters-p
+                                                        (alist-get 'domain c) filters))
+                                                     parsed)
+                                                  parsed))
+                                      (arr (vconcat filtered)))
+                                 (if (and want-storage
+                                          (not (string-empty-p cur-host))
+                                          (egfx-browser--cookie-domain-matches-filters-p cur-host filters))
+                                     (egfx-browser--capture-origin-local-storage
+                                      b
+                                      (lambda (orig)
+                                        (let ((orig-vec
+                                               (if (and (listp orig) (alist-get 'origin orig))
+                                                   (vector
+                                                    `(("origin" . ,(alist-get 'origin orig))
+                                                      ("localStorage"
+                                                       . ,(vconcat (alist-get 'localStorage orig)))))
+                                                 [])))
+                                          (funcall ok-fn
+                                                   `(("ok" . t)
+                                                     ("cookies" . ,arr)
+                                                     ("origins" . ,orig-vec))))))
+                                   (funcall ok-fn `(("ok" . t) ("cookies" . ,arr)))))))
+                           egfx-browser--cookies-list-callbacks)
+                  (unless (egfx-browser--call egfx-browser--canvas method rid target)
+                    (remhash rid egfx-browser--cookies-list-callbacks)
+                    (funcall err-fn (format "Native backend lacks %s" method))))))
+            err-fn))))))
+
+  (egfx-browser--client-register-action
+   "tab.receive_attach"
+   (lambda (tab-id args ok-fn _err-fn)
+     (let* ((tab (alist-get 'tab args))
+            (handoff (alist-get 'handoff args))
+            (buf (or (egfx-browser--client-find-buffer-by-tab-id tab-id)
+                     (car (egfx-browser--restore-session-entries
+                           (list (egfx-browser--client-tab-alist-to-entry tab))
+                           t nil)))))
+       (egfx-browser--apply-attached-handoff buf tab handoff)
+       (funcall ok-fn '(("ok" . t))))))
+
+  (egfx-browser--client-register-action
+   "tab.yield"
+   (lambda (tab-id _args ok-fn _err-fn)
+     (if-let* ((buf (egfx-browser--client-find-buffer-by-tab-id tab-id)))
+         (egfx-browser--export-tab-handoff-async
+          buf
+          (lambda (h)
+            (when (buffer-live-p buf)
+              (egfx-browser--suspend-buffer buf))
+            (funcall ok-fn h)))
+       (funcall ok-fn '(("cookies" . []))))))
+
+  (egfx-browser--client-register-action
+   "ui.select_session"
+   (lambda (_tab-id args ok-fn _err-fn)
+     (let ((sid (or (alist-get 'session_id args) "default")))
+       (egfx-browser-session-switch sid)
+       (funcall ok-fn `(("ok" . t) ("session_id" . ,sid))))))
+
+  (egfx-browser--client-register-action
+   "ui.select_tab"
+   (lambda (tab-id _args ok-fn err-fn)
+     (let ((buf (egfx-browser--resolve-action-buffer tab-id)))
+       (if (not (buffer-live-p buf))
+           (funcall err-fn "Tab not found" "notfound")
+         (egfx-browser--switch-browser-window-to buf)
+         (funcall ok-fn '(("ok" . t)))))))
+
+  (egfx-browser--client-register-action
+   "page.io_bus"
+   (lambda (tab-id args ok-fn err-fn)
+     (let ((buf (egfx-browser--resolve-action-buffer tab-id))
+           (script (or (alist-get 'script args) "")))
+       (egfx-browser--ensure-mounted-for-action
+        buf
+        (lambda (b)
+          (with-current-buffer b
+            (egfx-browser-eval-js
+             script
+             (lambda (ok val)
+               (if ok
+                   (funcall ok-fn `(("ok" . t) ("value" . ,(or val ""))))
+                 (funcall err-fn (or val "I/O bus evaluation error")))))))
+        err-fn))))
+
+  (egfx-browser--client-register-action
+   "ui.sidebar_toggle"
+   (lambda (_tab-id _args ok-fn _err-fn)
+     (egfx-browser-sidebar-toggle)
+     (funcall ok-fn '(("ok" . t))))))
+
+(egfx-browser--register-client-actions)
+
+;; ---------------------------------------------------------------------------
+;; Multi-Path P2P UDP + SSH Remote Browser Federation Commands
+;; ---------------------------------------------------------------------------
+
+(defvar egfx-browser--remote-host-history nil
+  "Minibuffer history dedicated to `egfx-browser-remote-connect' hostnames.")
+
+(defun egfx-browser--remote-host-candidates ()
+  "Return completion candidates of active remotes and `~/.ssh/config' hosts."
+  (let ((hosts nil))
+    (dolist (r (ignore-errors (egfx-browser--client-read-live-remotes)))
+      (when-let* ((h (alist-get 'host r))
+                  ((stringp h))
+                  ((not (string-empty-p h))))
+        (push h hosts)))
+    (let ((cfg (expand-file-name "~/.ssh/config")))
+      (when (file-readable-p cfg)
+        (with-temp-buffer
+          (insert-file-contents cfg)
+          (goto-char (point-min))
+          (while (re-search-forward "^[ \t]*Host[ \t]+\\(.+\\)$" nil t)
+            (dolist (tok (split-string (match-string 1) "[ \t]+" t))
+              (unless (or (string-prefix-p "#" tok)
+                          (string-prefix-p "!" tok)
+                          (string-match-p "[*?]" tok))
+                (push tok hosts)))))))
+    (delete-dups (nreverse hosts))))
+
+(defun egfx-browser--sanitize-remote-slug (host)
+  "Convert HOST string into a profile-safe slug matching `remote_bridge.py'."
+  (let* ((raw (string-trim (or host "")))
+         (s1 (replace-regexp-in-string "[^A-Za-z0-9_-]+" "-" raw))
+         (s2 (replace-regexp-in-string "\\`[-_]+\\|[-_]+\\'" "" s1))
+         (s3 (if (or (string-empty-p s2)
+                     (not (string-match-p "\\`[A-Za-z0-9]" s2)))
+                 (if (string-empty-p s2) "ssh" (concat "h-" s2))
+               s2)))
+    (substring s3 0 (min 48 (length s3)))))
+
+(defun egfx-browser--preload-local-remote-vaults (session-id profile-dir)
+  "Pre-stage cached runtime cookies and web storage for SESSION-ID in <1ms."
+  (let* ((rdir (egfx-browser--client-runtime-dir))
+         (safe-sid (egfx-browser--sanitize-remote-slug
+                    (string-replace ":" "-" session-id)))
+         (ck-file (expand-file-name (format "cookies-%s.json" safe-sid) rdir))
+         (st-file (expand-file-name (format "storage-%s.json" safe-sid) rdir)))
+    (when (file-readable-p st-file)
+      (when-let* ((raw-st (ignore-errors
+                            (with-temp-buffer
+                              (insert-file-contents st-file)
+                              (json-parse-string (buffer-string)
+                                                 :object-type 'hash-table)))))
+        (egfx-browser--stage-remote-storage-origins profile-dir raw-st)))
+    (when (file-readable-p ck-file)
+      (when-let* ((raw-ck (ignore-errors
+                            (with-temp-buffer
+                              (insert-file-contents ck-file)
+                              (json-parse-string (buffer-string)
+                                                 :object-type 'alist
+                                                 :array-type 'list
+                                                 :false-object :false)))))
+        (egfx-browser--stage-remote-profile-cookies profile-dir raw-ck)))))
+
+(defun egfx-browser--reconcile-remote-session-tabs (rsid rprof proxy egress remote-tabs offline-cached otab)
+  "Diff-reconcile authoritative REMOTE-TABS into already-open RSID buffers.
+Updates changed URLs, titles, tab order, and closed tabs without reloading
+unchanged live WebViews."
+  (let ((egfx-browser--client-reconciling t)
+        (egfx-browser--switching-session t)
+        (seen (make-hash-table :test #'equal))
+        (ordered-bufs nil)
+        (otab-tid (and otab (alist-get 'tab_id otab))))
+    (dolist (rtab remote-tabs)
+      (let* ((tid (alist-get 'tab_id rtab))
+             (new-u (or (alist-get 'url rtab) ""))
+             (is-act (eq (alist-get 'active rtab) t))
+             (buf (and (stringp tid) (egfx-browser--client-find-buffer-by-tab-id tid))))
+        (when (stringp tid)
+          (puthash tid t seen))
+        (if (buffer-live-p buf)
+            (progn
+              (push buf ordered-bufs)
+              (with-current-buffer buf
+                (let ((old-proxy egfx-browser--proxy)
+                      (old-u egfx-browser--url)
+                      (had-err egfx-browser--error-page-active))
+                  (setq egfx-browser--profile-name (or rprof egfx-browser--profile-name)
+                        egfx-browser--proxy (or proxy egfx-browser--proxy)
+                        egfx-browser--pinned (and (eq (alist-get 'pinned rtab) t) t))
+                  (egfx-browser--client-apply-tab-meta buf rtab nil)
+                  (egfx-browser--update-buffer-name)
+                  (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
+                    (let ((rearm-ckpt
+                           (lambda ()
+                             (let ((rsx (or (alist-get 'scroll_x rtab) egfx-browser--scroll-x 0))
+                                   (rsy (or (alist-get 'scroll_y rtab) egfx-browser--scroll-y 0))
+                                   (rrat (float (or (alist-get 'scroll_ratio rtab)
+                                                    egfx-browser--scroll-ratio 0.0)))
+                                   (rdrafts (or (alist-get 'drafts_json rtab)
+                                                egfx-browser--drafts-json "{}"))
+                                   (rmtime (float (or (alist-get 'media_time rtab)
+                                                      egfx-browser--media-time 0.0)))
+                                   (ranch (or (alist-get 'anchor_json rtab)
+                                              egfx-browser--anchor-json "{}")))
+                               (setq egfx-browser--scroll-x rsx
+                                     egfx-browser--scroll-y rsy
+                                     egfx-browser--scroll-ratio rrat
+                                     egfx-browser--drafts-json rdrafts
+                                     egfx-browser--media-time rmtime
+                                     egfx-browser--anchor-json ranch
+                                     egfx-browser--pending-scroll
+                                     (when (or (> rsx 0) (> rsy 0)) (cons rsx rsy))
+                                     egfx-browser--pending-checkpoint
+                                     (when (or (> rsx 0) (> rsy 0) (> rrat 0.0) (> rmtime 0.5)
+                                               (not (equal rdrafts "{}")))
+                                       (egfx-browser--build-restore-checkpoint-json buf)))))))
+                      (cond
+                       ((and (null old-proxy) proxy
+                             (or had-err (equal egress "full")))
+                        (funcall rearm-ckpt)
+                        (let ((win (get-buffer-window buf t)))
+                          (egfx-browser--suspend-buffer buf)
+                          (setq egfx-browser--url new-u
+                                egfx-browser--error-page-active nil
+                                egfx-browser--last-error nil)
+                          (when (window-live-p win)
+                            (egfx-browser--mount-in-window buf win))))
+                       ((or had-err
+                            (and (not (string-empty-p new-u))
+                                 (not (string= new-u "about:blank"))
+                                 (not (equal new-u old-u))))
+                        (funcall rearm-ckpt)
+                        (setq egfx-browser--error-page-active nil
+                              egfx-browser--last-error nil
+                              egfx-browser--error-url nil
+                              egfx-browser--url new-u)
+                        (egfx-browser--dispatch-canvas-load buf new-u))))))))
+          (let* ((need-fg (and is-act (null (egfx-browser--active-browser-buffer))))
+                 (nbuf (car (egfx-browser--restore-session-entries
+                             (list (egfx-browser--client-tab-alist-to-entry rtab))
+                             (not need-fg) nil))))
+            (when (buffer-live-p nbuf)
+              (push nbuf ordered-bufs))))))
+    (unless offline-cached
+      (dolist (b (copy-sequence (egfx-browser--all-buffers)))
+        (when (and (buffer-live-p b)
+                   (not (buffer-local-value 'egfx-browser--private b)))
+          (let ((btid (buffer-local-value 'egfx-browser--tab-id b))
+                (bu (buffer-local-value 'egfx-browser--url b)))
+            (when (and (stringp btid)
+                       (not (equal btid otab-tid))
+                       (not (gethash btid seen))
+                       (not (and (null remote-tabs)
+                                 (string= (or bu "") "about:blank"))))
+              (kill-buffer b))))))
+    (when ordered-bufs
+      (setq egfx-browser--tab-order (nreverse ordered-bufs)))
+    (ignore-errors (egfx-browser--session-flush-now rsid t))))
+
+(defun egfx-browser--apply-remote-connect-result (res &optional interactive-p)
+  "Apply `remote.connect' RPC response RES non-destructively to local Emacs."
+  (let* ((rem (alist-get 'remote res))
+         (rsid (alist-get 'session_id rem))
+         (rprof (alist-get 'profile rem))
+         (proxy (alist-get 'proxy rem))
+         (lstate (or (alist-get 'link_state rem) "connected"))
+         (tr (or (alist-get 'transport rem) "ssh"))
+         (rtt (alist-get 'rtt_ms rem))
+         (egress (or (alist-get 'egress_mode rem) "split"))
+         (offline-cached (eq (alist-get 'offline_cached res) t))
+         (remote-tabs (append (alist-get 'tabs res) nil))
+         (synced (or (alist-get 'synced_tabs res) (length remote-tabs)))
+         (otab (alist-get 'opened_tab res))
+         (cks (or (alist-get 'handoff_cookies res) (alist-get 'cookies res)))
+         (stg (or (alist-get 'handoff_storage res) (alist-get 'storage res)))
+         (ckpt (alist-get 'handoff_checkpoint res)))
+    (egfx-browser--client-cache-remote-entry rem)
+    (when (and (fboundp 'egfx-mesh-set-active-node)
+               (stringp (alist-get 'host rem))
+               (not (string-empty-p (alist-get 'host rem))))
+      (funcall 'egfx-mesh-set-active-node (alist-get 'host rem)))
+    (when (and (stringp rprof) (not (string-empty-p rprof)))
+      (let* ((pdir (egfx-browser--profile-dir-for rprof))
+             (mounted-buf
+              (cl-find-if
+               (lambda (b)
+                 (and (buffer-live-p b)
+                      (equal (buffer-local-value 'egfx-browser--profile-name b) rprof)
+                      (buffer-local-value 'egfx-browser--canvas b)))
+               (egfx-browser--all-buffers))))
+        (unless (string= rprof "default")
+          (ignore-errors (make-directory pdir t)))
+        (egfx-browser--stage-remote-storage-origins pdir stg)
+        (if (and (buffer-live-p mounted-buf) (> (length cks) 0))
+            (let ((plists (egfx-browser--exported-json-cookies-to-plists
+                           (append cks nil))))
+              (when plists
+                (ignore-errors
+                  (egfx-browser--import-inject mounted-buf plists nil nil #'ignore nil))))
+          (egfx-browser--stage-remote-profile-cookies pdir cks))))
+    (if (and rsid (not (equal (egfx-browser--active-session) rsid)))
+        (ignore-errors (egfx-browser-session-switch rsid))
+      (when rsid
+        (egfx-browser--reconcile-remote-session-tabs
+         rsid rprof proxy egress remote-tabs offline-cached otab)))
+    (cond
+     ((and otab (let ((ou (alist-get 'url otab)))
+                  (and (stringp ou) (not (string-empty-p ou))
+                       (let ((tid (alist-get 'tab_id otab)))
+                         (not (cl-some (lambda (rt) (equal (alist-get 'tab_id rt) tid))
+                                       remote-tabs))))))
+      (let* ((tid (alist-get 'tab_id otab))
+             (existing-buf (egfx-browser--client-find-buffer-by-tab-id tid))
+             (buf (or existing-buf
+                      (car (egfx-browser--restore-session-entries
+                            (list (egfx-browser--client-tab-alist-to-entry otab))
+                            nil nil)))))
+        (when (and (buffer-live-p buf) (not existing-buf) (display-graphic-p))
+          (with-current-buffer buf
+            (setq egfx-browser--profile-name (or rprof egfx-browser--profile-name)
+                  egfx-browser--proxy (or proxy egfx-browser--proxy)))
+          (egfx-browser--apply-attached-handoff
+           buf otab
+           `((url . ,(alist-get 'url otab))
+             (title . ,(or (alist-get 'title otab) ""))
+             (cookies . ,(or cks []))
+             (storage . ,stg)
+             (checkpoint . ,(or ckpt '())))))))
+     ((and otab (alist-get 'tab_id otab))
+      (when-let* ((buf (egfx-browser--client-find-buffer-by-tab-id
+                        (alist-get 'tab_id otab))))
+        (with-current-buffer buf
+          (setq egfx-browser--profile-name (or rprof egfx-browser--profile-name)
+                egfx-browser--proxy (or proxy egfx-browser--proxy)))
+        (when (and (display-graphic-p)
+                   (not (eq buf (window-buffer (selected-window)))))
+          (egfx-browser--switch-browser-window-to buf))))
+     ((and (= synced 0) (null (egfx-browser--all-buffers)))
+      (egfx-browser--create-buffer "about:blank" nil nil nil rprof)))
+    (egfx-browser--refresh-all-chrome)
+    (egfx-browser--tabs-schedule-refresh)
+    (when interactive-p
+      (if (or offline-cached (equal lstate "offline"))
+          (message "Remote %s offline: restored %d cached tab(s); will auto-sync when reachable"
+                   (alist-get 'host rem) synced)
+        (message "Remote ready: %s [%s%s, %s egress, %d tab(s) synced]"
+                 (alist-get 'host rem)
+                 tr
+                 (if (and (numberp rtt) (> rtt 0))
+                     (format " %.1fms" rtt)
+                   "")
+                 egress
+                 synced)))
+    res))
+
+(defun egfx-browser-remote-connect (host &optional url remote-session)
+  "Connect local 120 FPS `egfx-browser' to Browser Server on HOST.
+Restores local cached tabs, `HttpOnly' cookies, `localStorage'/`sessionStorage',
+scroll checkpoints, form drafts, and per-tab history immediately in <30ms, then
+establishes encrypted P2P UDP hole-punching (or auto-healing SSH fallback) and
+reconciles authoritative remote state asynchronously without reloading
+unchanged tabs.  Works offline from local cache when HOST is unreachable.
+With prefix argument (`C-u'), also prompts for URL and REMOTE-SESSION."
+  (interactive
+   (let* ((live-hosts
+           (delq nil
+                 (mapcar (lambda (r) (alist-get 'host r))
+                         (ignore-errors (egfx-browser--client-read-live-remotes)))))
+          (cands (egfx-browser--remote-host-candidates))
+          (def (or (car egfx-browser--remote-host-history)
+                   (car live-hosts)))
+          (ordered (if def (cons def (delete def (copy-sequence cands))) cands))
+          (prompt (if def
+                      (format "Connect to Browser Server host (default %s): " def)
+                    "Connect to Browser Server host (e.g. lightos): "))
+          (picked (string-trim
+                   (completing-read prompt ordered nil nil nil
+                                    'egfx-browser--remote-host-history def))))
+     (if current-prefix-arg
+         (let ((u (string-trim
+                   (read-string "Also open new URL (optional, empty=none): ")))
+               (s (string-trim
+                   (read-string "Remote session name (default \"default\"): "
+                                nil nil "default"))))
+           (list picked
+                 (if (string-empty-p u) nil u)
+                 (if (string-empty-p s) "default" s)))
+       (list picked nil "default"))))
+  (let* ((clean-host (string-trim (or host "")))
+         (r-sess (if (and (stringp remote-session)
+                          (not (string-empty-p (string-trim remote-session))))
+                     (string-trim remote-session)
+                   "default"))
+         (interactive-p (called-interactively-p 'any)))
+    (when (string-empty-p clean-host)
+      (user-error "Remote host cannot be empty"))
+    (let* ((slug (egfx-browser--sanitize-remote-slug clean-host))
+           (rprof (format "remote-%s" slug))
+           (local-sid (if (string= r-sess "default")
+                          (format "remote:%s" slug)
+                        (format "remote:%s:%s"
+                                slug (egfx-browser--sanitize-remote-slug r-sess))))
+           (pdir (egfx-browser--profile-dir-for rprof))
+           (cached-entries (ignore-errors (egfx-browser--store-session-load local-sid)))
+           (rpc-params `(("host" . ,clean-host)
+                         ("url" . ,(or url ""))
+                         ("session_id" . ,local-sid)
+                         ("remote_session" . ,r-sess)
+                         ("open_mode" . "auto")
+                         ("allow_offline" . t)
+                         ("activate" . t))))
+      (ignore-errors (make-directory pdir t))
+      (egfx-browser--preload-local-remote-vaults local-sid pdir)
+      (egfx-browser-server-connect)
+      (if (not interactive-p)
+          (let ((res (egfx-browser--client-rpc-sync
+                      "remote.connect" rpc-params 25.0)))
+            (egfx-browser--apply-remote-connect-result res nil))
+        (unless (egfx-browser--client-remote-entry-for rprof local-sid)
+          (egfx-browser--client-cache-remote-entry
+           `((host . ,clean-host)
+             (slug . ,slug)
+             (session_id . ,local-sid)
+             (profile . ,rprof)
+             (transport . "p2p")
+             (link_state . "syncing")
+             (egress_mode . "split"))))
+        (when (and cached-entries
+                   (not (equal (egfx-browser--active-session) local-sid)))
+          (ignore-errors (egfx-browser-session-switch local-sid)))
+        (egfx-browser--refresh-all-chrome)
+        (if cached-entries
+            (message "Restored %d cached tab(s) for %s; syncing remote state..."
+                     (length cached-entries) clean-host)
+          (message "Connecting to Browser Server %s..." clean-host))
+        (egfx-browser--client-rpc
+         "remote.connect"
+         rpc-params
+         (lambda (res)
+           (egfx-browser--apply-remote-connect-result res t))
+         (lambda (err)
+           (let ((msg (or (alist-get 'message err) "Remote connection failed")))
+             (if cached-entries
+                 (progn
+                   (egfx-browser--client-cache-remote-entry
+                    `((host . ,clean-host)
+                      (slug . ,slug)
+                      (session_id . ,local-sid)
+                      (profile . ,rprof)
+                      (transport . "offline")
+                      (link_state . "offline")
+                      (egress_mode . "split")))
+                   (egfx-browser--refresh-all-chrome)
+                   (message "Remote %s offline (%s); working from local cache"
+                            clean-host msg))
+               (message "Failed to connect to %s: %s" clean-host msg)))))
+        nil))))
+
+(defun egfx-browser-remote-ports (&optional host port)
+  "Discover and open listening web/dev ports on connected remote HOST.
+Forwards `http://localhost:<PORT>' over the active P2P/SSH tunnel (binding
+the exact same local port whenever free so WebSocket HMR and OAuth callbacks
+work natively) and opens it at 120 FPS."
+  (interactive)
+  (egfx-browser-server-connect)
+  (let* ((res (egfx-browser--client-rpc-sync
+               "remote.ports"
+               (if host `(("host" . ,host)) nil)
+               8.0))
+         (rhost (or (alist-get 'host res) host "remote"))
+         (rsid (alist-get 'session_id res))
+         (rprof (alist-get 'profile res))
+         (ports (append (alist-get 'ports res) nil))
+         (chosen-port
+          (or port
+              (let* ((cands
+                      (mapcar
+                       (lambda (item)
+                         (let ((p (alist-get 'port item))
+                               (proc (or (alist-get 'process item) ""))
+                               (bind (or (alist-get 'bind item) "0.0.0.0")))
+                           (cons (format "http://localhost:%d  [%s%s on %s]"
+                                         p
+                                         (if (string-empty-p proc) "" (concat proc " @ "))
+                                         bind
+                                         rhost)
+                                 p)))
+                       ports))
+                     (prompt (if cands
+                                 (format "Open %s dev port (or enter port/URL): " rhost)
+                               (format "No listening web ports detected on %s; enter port: " rhost)))
+                     (pick (completing-read prompt (mapcar #'car cands) nil nil)))
+                (cond
+                 ((assoc pick cands) (cdr (assoc pick cands)))
+                 ((string-match "\\`[0-9]+\\'" (string-trim pick))
+                  (string-to-number (string-trim pick)))
+                 ((string-match ":\\([0-9]+\\)" pick)
+                  (string-to-number (match-string 1 pick)))
+                 (t (user-error "Invalid port selection: %s" pick)))))))
+    (let* ((fres (egfx-browser--client-rpc-sync
+                  "remote.ports"
+                  `(("host" . ,rhost) ("open_port" . ,chosen-port))
+                  5.0))
+           (furl (or (alist-get 'opened_url fres)
+                     (format "http://localhost:%d" chosen-port))))
+      (when (and rsid (not (equal rsid (egfx-browser--active-session))))
+        (ignore-errors (egfx-browser-session-switch rsid)))
+      (egfx-browser--open-with-options furl :profile-name rprof))))
+
+(defun egfx-browser-remote-egress-toggle (&optional mode host)
+  "Toggle Smart Split-Tunneling (`split') vs full remote egress (`full').
+In `split' mode (default), remote `localhost', private networks, and remote
+`/etc/hosts' domains route over the P2P/SSH tunnel while public CDN and web
+traffic uses fast local direct egress.  In `full' mode, all traffic exits
+through remote HOST."
+  (interactive)
+  (egfx-browser-server-connect)
+  (let* ((res (egfx-browser--client-rpc-sync
+               "remote.egress"
+               `(("mode" . ,(or mode "toggle"))
+                 ,@(when host `(("host" . ,host))))
+               5.0))
+         (rem (alist-get 'remote res))
+         (em (or (alist-get 'egress_mode res) "split")))
+    (when rem
+      (egfx-browser--client-cache-remote-entry rem)
+    (when (and (fboundp 'egfx-mesh-set-active-node)
+               (stringp (alist-get 'host rem))
+               (not (string-empty-p (alist-get 'host rem))))
+      (funcall 'egfx-mesh-set-active-node (alist-get 'host rem))))
+    (egfx-browser--refresh-all-chrome)
+    (when (called-interactively-p 'any)
+      (message "Remote %s egress switched to `%s' (%s)"
+               (or (alist-get 'host rem) "tunnel")
+               em
+               (if (equal em "full")
+                   "100% traffic via remote server"
+                 "remote intranet/localhost via tunnel, public web direct")))
+    res))
+
+(defun egfx-browser-remote-sync (&optional host)
+  "Force an immediate bidirectional tab and cookie sync with remote HOST."
+  (interactive)
+  (egfx-browser-server-connect)
+  (let* ((res (egfx-browser--client-rpc-sync
+               "remote.sync"
+               (if host `(("host" . ,host)) nil)
+               10.0))
+         (rem (alist-get 'remote res))
+         (cnt (or (alist-get 'synced_tabs res) 0)))
+    (when rem
+      (egfx-browser--client-cache-remote-entry rem)
+    (when (and (fboundp 'egfx-mesh-set-active-node)
+               (stringp (alist-get 'host rem))
+               (not (string-empty-p (alist-get 'host rem))))
+      (funcall 'egfx-mesh-set-active-node (alist-get 'host rem))))
+    (egfx-browser--refresh-all-chrome)
+    (when (called-interactively-p 'any)
+      (message "Synced %d tab(s) with remote %s"
+               cnt (or (alist-get 'host rem) "host")))
+    res))
+
+(defun egfx-browser-remote-disconnect (&optional host close-tabs)
+  "Disconnect active remote browser link HOST (or choose interactively).
+With prefix argument CLOSE-TABS (`C-u'), also close detached worker tabs
+using that remote profile."
+  (interactive
+   (let* ((live (if (egfx-browser--client-connected-p)
+                    (append (alist-get 'remotes
+                                       (ignore-errors
+                                         (egfx-browser--client-rpc-sync
+                                          "remote.status" nil 2.0)))
+                            nil)
+                  (egfx-browser--client-read-live-remotes)))
+          (hosts (mapcar (lambda (r) (alist-get 'host r)) live)))
+     (unless hosts
+       (user-error "No active remote browser connections"))
+     (list (if (= (length hosts) 1)
+               (car hosts)
+             (completing-read "Disconnect remote host: "
+                              (append hosts '("all")) nil t nil nil (car hosts)))
+           (and current-prefix-arg t))))
+  (egfx-browser-server-connect)
+  (let ((res (egfx-browser--client-rpc-sync
+              "remote.disconnect"
+              `(("host" . ,(or host "all"))
+                ("close_tabs" . ,(if close-tabs t :json-false)))
+              10.0)))
+    (egfx-browser--clear-remote-loopback-cache)
+    (when (fboundp 'egfx-mesh-set-active-node)
+      (funcall 'egfx-mesh-set-active-node nil))
+    (egfx-browser--refresh-all-chrome)
+    (when (called-interactively-p 'any)
+      (message "Disconnected %d remote browser connection(s)"
+               (or (alist-get 'count res) 0)))
+    res))
+
+(defun egfx-browser-remote-status ()
+  "Return and optionally display active P2P/SSH remote browser connections."
+  (interactive)
+  (let* ((raw (if (egfx-browser--client-connected-p)
+                  (alist-get 'remotes
+                             (ignore-errors
+                               (egfx-browser--client-rpc-sync "remote.status" nil 3.0)))
+                (egfx-browser--client-read-live-remotes)))
+         (items (append raw nil)))
+    (dolist (it items)
+      (egfx-browser--client-cache-remote-entry it))
+    (when (called-interactively-p 'any)
+      (if (null items)
+          (message "No active remote browser connections")
+        (message "Active remotes (%d): %s"
+                 (length items)
+                 (mapconcat
+                  (lambda (r)
+                    (format "%s [%s %sms, %s egress, %s%s]"
+                            (alist-get 'host r)
+                            (or (alist-get 'transport r) "ssh")
+                            (or (alist-get 'rtt_ms r) "-")
+                            (or (alist-get 'egress_mode r) "split")
+                            (alist-get 'profile r)
+                            (if (eq (alist-get 'has_remote_broker r) t)
+                                ", federated"
+                              "")))
+                  items "; "))))
+    items))
+
+(defun egfx-browser--on-remote-ports-changed (rem added)
+  "Notify when connected remote REM opens newly detected dev ports ADDED."
+  (when (and egfx-browser-remote-notify-new-ports added (not noninteractive))
+    (let* ((rhost (or (alist-get 'host rem) "remote"))
+           (desc (mapconcat
+                  (lambda (p)
+                    (let ((pnum (alist-get 'port p))
+                          (proc (or (alist-get 'process p) "")))
+                      (format "http://localhost:%s%s"
+                              pnum
+                              (if (string-empty-p proc) "" (format " [%s]" proc)))))
+                  added ", ")))
+      (message "Remote %s new port listening: %s (press o in browser to open)"
+               rhost desc))))
+
+(defun egfx-browser-remote-open-file (&optional remote-path host background)
+  "Browse and open a remote static file or directory on HOST at 120 FPS.
+Supports remote `.html' (with relative CSS/JS/images), `.md' / `.org', `.pdf',
+`.svg', images, and directories without starting `http.server' or copying."
+  (interactive
+   (let* ((rem (or (egfx-browser--active-online-remote-entry)
+                   (car (egfx-browser--client-read-live-remotes))))
+          (rhost (or (alist-get 'host rem)
+                     (completing-read "Remote host: "
+                                      (egfx-browser--remote-host-candidates))))
+          (picked (egfx-browser--read-remote-file
+                   "Open remote file or directory: " rhost nil t)))
+     (unless (and (stringp picked) (not (string-empty-p picked)))
+       (user-error "No remote file selected"))
+     (list picked rhost (and current-prefix-arg t))))
+  (egfx-browser-server-connect)
+  (let* ((res (egfx-browser--client-rpc-sync
+               "remote.open_file"
+               `(("host" . ,(or host ""))
+                 ("remote_path" . ,remote-path)
+                 ("background" . ,(if background t :json-false)))
+               12.0))
+         (rsid (alist-get 'session_id res))
+         (tab (alist-get 'tab res))
+         (tid (alist-get 'tab_id tab)))
+    (when (and (not background) rsid (not (equal rsid (egfx-browser--active-session))))
+      (ignore-errors (egfx-browser-session-switch rsid)))
+    (let ((buf (or (egfx-browser--client-find-buffer-by-tab-id tid)
+                   (car (egfx-browser--restore-session-entries
+                         (list (egfx-browser--client-tab-alist-to-entry tab))
+                         background nil)))))
+      (when (and (not background) (buffer-live-p buf))
+        (egfx-browser--switch-browser-window-to buf))
+      buf)))
+
+(defun egfx-browser-remote-upload-file (&optional remote-path host selector)
+  "Pick REMOTE-PATH on remote HOST and attach it to `<input type=\"file\">'.
+Allows keyboard-only remote file uploads without touching the mouse (`M U').
+Targets SELECTOR when given, otherwise the focused or first file input."
+  (interactive
+   (let* ((buf (egfx-browser--active-browser-buffer))
+          (rem (or (and buf (egfx-browser--active-online-remote-entry buf))
+                   (car (egfx-browser--client-read-live-remotes))))
+          (rhost (or (alist-get 'host rem)
+                     (completing-read "Upload file from remote host: "
+                                      (egfx-browser--remote-host-candidates))))
+          (picked (egfx-browser--read-remote-file
+                   "Select remote file for web upload: " rhost)))
+     (unless (and (stringp picked) (not (string-empty-p picked)))
+       (user-error "No remote file selected"))
+     (list picked rhost nil)))
+  (let* ((buf (or (egfx-browser--active-browser-buffer)
+                  (user-error "No active egfx-browser buffer")))
+         (rem (or (egfx-browser--active-online-remote-entry buf)
+                  (car (egfx-browser--client-read-live-remotes))))
+         (rhost (or host (alist-get 'host rem)
+                    (user-error "No connected remote Browser Server")))
+         (lpath (egfx-browser--stage-remote-upload-file rhost remote-path))
+         (fname (file-name-nondirectory lpath))
+         (b64 (with-temp-buffer
+                (set-buffer-multibyte nil)
+                (insert-file-contents-literally lpath)
+                (base64-encode-region (point-min) (point-max) t)
+                (buffer-string)))
+         (sel-json (decode-coding-string (json-serialize (or selector "")) 'utf-8))
+         (fn-json (decode-coding-string (json-serialize fname) 'utf-8))
+         (b64-json (decode-coding-string (json-serialize b64) 'utf-8)))
+    (with-current-buffer buf
+      (egfx-browser-eval-js
+       (format "(function(){
+         var sel=%s, fname=%s, b64=%s;
+         var el = (sel && document.querySelector(sel))
+           || (document.activeElement && document.activeElement.type==='file' && document.activeElement)
+           || document.querySelector('input[type=\"file\"]');
+         if(!el) return 'NO_FILE_INPUT';
+         var bin = atob(b64), arr = new Uint8Array(bin.length);
+         for(var i=0;i<bin.length;i++) arr[i] = bin.charCodeAt(i);
+         var dt = new DataTransfer();
+         dt.items.add(new File([arr], fname));
+         el.files = dt.files;
+         el.dispatchEvent(new Event('input', {bubbles:true}));
+         el.dispatchEvent(new Event('change', {bubbles:true}));
+         return 'UPLOADED:' + fname + ':' + arr.length;
+       })()" sel-json fn-json b64-json)))
+    (when (called-interactively-p 'any)
+      (message "Attached remote file %s:%s (%s)"
+               rhost remote-path
+               (egfx-browser--format-remote-size
+                (file-attribute-size (file-attributes lpath)))))
+    lpath))
+
+(defun egfx-browser-remote-download (&optional url dest-dir filename host)
+  "Download URL directly onto connected remote Browser Server HOST.
+Streams using the remote server's network and disk while carrying the active
+tab's `HttpOnly' session cookies, `Referer', and `User-Agent', and reports
+live progress in the local Emacs header-line and Downloads Hub."
+  (interactive
+   (let* ((buf (egfx-browser--active-browser-buffer))
+          (rem (or (and buf (egfx-browser--active-online-remote-entry buf))
+                   (car (egfx-browser--client-read-live-remotes))))
+          (rhost (or (alist-get 'host rem)
+                     (completing-read "Download onto remote host: "
+                                      (egfx-browser--remote-host-candidates))))
+          (def-u (and (buffer-live-p buf)
+                      (with-current-buffer buf
+                        (or (and (stringp egfx-browser--hover-url)
+                                 (string-prefix-p "http" egfx-browser--hover-url)
+                                 egfx-browser--hover-url)
+                            (and (stringp egfx-browser--url)
+                                 (string-prefix-p "http" egfx-browser--url)
+                                 egfx-browser--url)))))
+          (picked-u (string-trim
+                     (read-string
+                      (if def-u
+                          (format "Download URL to %s:~/Downloads [%s]: " rhost def-u)
+                        (format "Download URL to %s:~/Downloads: " rhost))
+                      nil nil def-u)))
+          (ddir (when current-prefix-arg
+                  (read-string (format "Remote destination folder on %s: " rhost)
+                               "~/Downloads"))))
+     (when (string-empty-p picked-u)
+       (user-error "Download URL cannot be empty"))
+     (list picked-u ddir nil rhost)))
+  (egfx-browser-server-connect)
+  (let* ((buf (egfx-browser--active-browser-buffer))
+         (ref (or (and (buffer-live-p buf)
+                       (buffer-local-value 'egfx-browser--url buf))
+                  ""))
+         (ua (or (and (buffer-live-p buf)
+                      (buffer-local-value 'egfx-browser--user-agent buf))
+                 ""))
+         (start-fn
+          (lambda (cookies)
+            (let ((res (egfx-browser--client-rpc-sync
+                        "remote.download_start"
+                        `(("host" . ,(or host ""))
+                          ("url" . ,url)
+                          ("dest_dir" . ,(or dest-dir ""))
+                          ("filename" . ,(or filename ""))
+                          ("cookies" . ,(vconcat cookies))
+                          ("referer" . ,ref)
+                          ("user_agent" . ,ua))
+                        12.0)))
+              (when (fboundp 'egfx-browser--downloads-record-remote)
+                (egfx-browser--downloads-record-remote res))
+              res))))
+    (if (and (buffer-live-p buf)
+             (not (buffer-local-value 'egfx-browser--private buf))
+             (with-current-buffer buf
+               (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))))
+        (let ((exported nil)
+              (done nil))
+          (egfx-browser--export-buffer-cookies-async
+           buf
+           (lambda (cks)
+             (setq exported cks done t)))
+          (let ((dl (+ (float-time) 0.4)))
+            (while (and (not done) (< (float-time) dl))
+              (accept-process-output nil 0.02)))
+          (funcall start-fn exported))
+      (funcall start-fn nil))))
+
+;; ---------------------------------------------------------------------------
+;; L1-L3 Distributed Web Runtime Kernel Commands
+;; (WebProcess bg/fg/ps, Temporal Web Memory FTS5, Semantic Watchers & Syscalls)
+;; ---------------------------------------------------------------------------
+
+(defcustom egfx-browser-memory-auto-index t
+  "When non-nil, index settled non-private web pages into L3 Temporal Web Memory.
+After an `http(s)://' page finishes loading and remains stable for 3.5 seconds,
+extracts clean article/block structure asynchronously via `egfx-io-bus.js' and
+sends `memory.ingest' to `egfx-browserd' (with zero UI blocking and automatic
+sensitive-URL exclusion)."
+  :type 'boolean
+  :group 'egfx-browser)
+
+(defvar-local egfx-browser--memory-ingest-timer nil
+  "Debounce timer for passive L3 Temporal Web Memory ingestion.")
+
+(defvar-local egfx-browser--last-ingested-url nil
+  "Last URL automatically ingested into Page Memory for this tab.")
+
+(defun egfx-browser--schedule-memory-auto-ingest (buffer)
+  "Schedule non-blocking L3 `memory.ingest' on BUFFER after 3.5s settle time."
+  (when (and egfx-browser-memory-auto-index
+             (not noninteractive)
+             (not (eq egfx-browser-server-policy 'disabled))
+             (buffer-live-p buffer))
+    (with-current-buffer buffer
+      (when (timerp egfx-browser--memory-ingest-timer)
+        (cancel-timer egfx-browser--memory-ingest-timer)
+        (setq egfx-browser--memory-ingest-timer nil))
+      (let ((target-url egfx-browser--url))
+        (when (and (not egfx-browser--private)
+                   (stringp target-url)
+                   (string-match-p "\\`https?://" target-url)
+                   (not (equal target-url egfx-browser--last-ingested-url)))
+          (setq egfx-browser--memory-ingest-timer
+                (run-at-time
+                 3.5 nil
+                 (lambda (b expected-u)
+                   (when (buffer-live-p b)
+                     (with-current-buffer b
+                       (setq egfx-browser--memory-ingest-timer nil)
+                       (when (and egfx-browser-memory-auto-index
+                                  (not egfx-browser--private)
+                                  (not egfx-browser--loading)
+                                  egfx-browser--canvas
+                                  (egfx-live-p egfx-browser--canvas)
+                                  (equal egfx-browser--url expected-u)
+                                  (or (egfx-browser--client-connected-p)
+                                      (egfx-browser--client-read-broker-info)))
+                         (egfx-browser--io-bus-eval
+                          "window.__egfxIoBus.docOut({maxChars: 120000})"
+                          t
+                          (lambda (ok raw)
+                            (when (and ok (stringp raw) (buffer-live-p b))
+                              (when-let* ((doc (ignore-errors
+                                                 (json-parse-string
+                                                  raw
+                                                  :object-type 'alist
+                                                  :false-object :json-false
+                                                  :null-object nil)))
+                                          ((alist-get 'ok doc)))
+                                (with-current-buffer b
+                                  (setq egfx-browser--last-ingested-url expected-u)
+                                  (when (egfx-browser--client-ensure-connected nil)
+                                    (egfx-browser--client-rpc
+                                     "memory.ingest"
+                                     `(("session_id" . ,(egfx-browser--active-session))
+                                       ("doc_out" . ,doc)))))))))))))
+                 buffer target-url)))))))
+
+(defun egfx-browser--show-kernel-report (buf-name lines)
+  "Display LINES in read-only special-mode workspace buffer BUF-NAME."
+  (let ((buf (get-buffer-create buf-name)))
+    (with-current-buffer buf
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert (mapconcat #'identity lines "\n") "\n"))
+      (special-mode)
+      (goto-char (point-min)))
+    (egfx-browser--display-workspace-buffer buf 'report)
+    buf))
+
+(defun egfx-browser--friendly-process-state (raw-state)
+  "Convert internal RAW-STATE string into a clear user-facing status label."
+  (pcase (downcase (or raw-state ""))
+    ((or "server_live" "server-live" "daemon") "KEEP-ALIVE")
+    ((or "client_native" "embedded") "LOCAL")
+    ("blocked_input" "WAITING")
+    (_ "SLEEPING")))
+
+(defun egfx-browser-process-list ()
+  "Display active and 24/7 background Keep-Alive pages across the workspace.
+Queries the connected remote host when active, or the local runtime."
+  (interactive)
+  (let* ((sid (egfx-browser--active-session))
+         (res (egfx-browser--client-rpc-sync
+               "proc.ps" `(("session_id" . ,sid)) 8.0))
+         (host (or (alist-get 'host res) (system-name)))
+         (live-n (or (alist-get 'server_live_count res) 0))
+         (procs (append (alist-get 'processes res) nil)))
+    (when (called-interactively-p 'any)
+      (let ((lines
+             (list
+              (format "Background & Active Pages  [Host: %s | Workspace: %s | Keep-Alive: %d]"
+                      host sid live-n)
+              (make-string 84 ?=)
+              (format "%-15s %-18s %-24s %s" "STATUS" "TAB ID" "TITLE" "URL")
+              (make-string 84 ?-))))
+        (if (null procs)
+            (setq lines (append lines '("  (no pages in active workspace)")))
+          (dolist (p procs)
+            (let* ((pst (alist-get 'process_state p))
+                   (st (egfx-browser--friendly-process-state
+                        (or (alist-get 'state pst)
+                            (alist-get 'host_mode p)
+                            "suspended")))
+                   (tid (or (alist-get 'tab_id p) ""))
+                   (ttl (truncate-string-to-width
+                         (or (alist-get 'title p) "-") 22 nil nil t))
+                   (url (or (alist-get 'url p) "")))
+              (setq lines
+                    (append lines
+                            (list (format "%-15s %-18s %-24s %s"
+                                          st tid ttl url)))))))
+        (egfx-browser--show-kernel-report "*Browser Background Pages*" lines)))
+    res))
+
+(defun egfx-browser-process-bg (&optional transient)
+  "Keep the current tab running 24/7 in the background (`Keep Alive ON').
+Syncs current cookies, Web Storage, and tab state first so the background
+page continues seamlessly (on the connected remote host or locally).
+With prefix argument TRANSIENT, allow automatic idle reclamation."
+  (interactive "P")
+  (egfx-browser--ensure-buffer)
+  (when egfx-browser--private
+    (user-error "Private tabs cannot use 24/7 Keep Alive"))
+  (let* ((buf (current-buffer))
+         (tid egfx-browser--tab-id)
+         (sid (egfx-browser--active-session))
+         (pinned (not transient)))
+    (egfx-browser--session-flush-now)
+    (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
+      (let ((done nil)
+            (cks nil))
+        (egfx-browser--export-buffer-cookies-async
+         buf (lambda (c) (setq cks c done t)))
+        (let ((dl (+ (float-time) 0.5)))
+          (while (and (not done) (< (float-time) dl))
+            (accept-process-output nil 0.02)))
+        (when cks
+          (ignore-errors
+            (egfx-browser--client-rpc-sync
+             "remote.push_cookies"
+             `(("session_id" . ,sid)
+               ("cookies" . ,(vconcat cks)))
+             4.0)))))
+    (let* ((res (egfx-browser--client-rpc-sync
+                 "proc.bg"
+                 `(("session_id" . ,sid)
+                   ("tab_id" . ,tid)
+                   ("pinned_daemon" . ,(if pinned t :json-false)))
+                 15.0))
+           (host (or (alist-get 'host res) "local"))
+           (tab (alist-get 'tab res)))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (setq egfx-browser--host-mode "server-live"))
+        (if tab
+            (egfx-browser--client-apply-tab-meta buf tab t)
+          (with-current-buffer buf
+            (egfx-browser--refresh-chrome))))
+      (when (called-interactively-p 'any)
+        (message "Keep Alive ON: page stays running 24/7 on %s (press M g to bring back)"
+                 host))
+      res)))
+
+(defun egfx-browser-process-fg (&optional tab-id)
+  "Bring a 24/7 Keep-Alive or waiting background tab back to local Emacs.
+Syncs any updated cookies and Web Storage back to your local view."
+  (interactive)
+  (let* ((sid (egfx-browser--active-session))
+         (tid (or tab-id
+                  (and (derived-mode-p 'egfx-browser-mode) egfx-browser--tab-id)
+                  (let* ((ps (egfx-browser--client-rpc-sync
+                              "proc.ps" `(("session_id" . ,sid)) 6.0))
+                         (cands
+                          (cl-loop
+                           for p in (append (alist-get 'processes ps) nil)
+                           for st = (or (alist-get 'state (alist-get 'process_state p)) "")
+                           when (member st '("server_live" "blocked_input"))
+                           collect (cons (format "%s [%s] %s (%s)"
+                                                 (alist-get 'tab_id p)
+                                                 (egfx-browser--friendly-process-state st)
+                                                 (or (alist-get 'title p) "")
+                                                 (or (alist-get 'url p) ""))
+                                         (alist-get 'tab_id p)))))
+                    (if cands
+                        (cdr (assoc (completing-read "Bring background page back to Emacs: "
+                                                     cands nil t)
+                                    cands))
+                      (user-error "No Keep-Alive background pages in workspace %s" sid)))))
+         (res (egfx-browser--client-rpc-sync
+               "proc.fg"
+               `(("session_id" . ,sid)
+                 ("tab_id" . ,tid))
+               15.0))
+         (cks-res (ignore-errors
+                    (egfx-browser--client-rpc-sync
+                     "cookies.sync"
+                     `(("session_id" . ,sid) ("direction" . "pull"))
+                     4.0))))
+    (when-let* ((cks (and cks-res (alist-get 'cookies cks-res))))
+      (ignore-errors
+        (egfx-browser--apply-remote-cookies-event
+         `(("session_id" . ,sid) ("cookies" . ,cks)))))
+    (let ((buf (or (egfx-browser--client-find-buffer-by-tab-id tid)
+                   (when-let* ((tab (alist-get 'tab res)))
+                     (car (egfx-browser--restore-session-entries
+                           (list (egfx-browser--client-tab-alist-to-entry tab))
+                           nil nil))))))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf
+          (setq egfx-browser--host-mode "embedded"))
+        (if-let* ((tab (alist-get 'tab res)))
+            (egfx-browser--client-apply-tab-meta buf tab t)
+          (with-current-buffer buf
+            (egfx-browser--refresh-chrome)))
+        (egfx-browser--switch-browser-window-to buf)
+        (with-current-buffer buf
+          (when egfx-browser--suspended
+            (egfx-browser-reload)))))
+    (when (called-interactively-p 'any)
+      (message "Keep Alive OFF: brought page back to local view"))
+    res))
+
+(defun egfx-browser-keep-alive-toggle (&optional arg)
+  "Toggle 24/7 background Keep Alive on the current tab (`M g').
+When OFF, hosts the current page 24/7 in the background (on your connected
+remote server or locally) so WebSockets and long tasks stay alive even if
+you quit Emacs.  When ON, brings the page back to local view.
+Outside a browser tab, prompts to bring an active Keep-Alive tab back."
+  (interactive "P")
+  (cond
+   ((not (derived-mode-p 'egfx-browser-mode))
+    (call-interactively #'egfx-browser-process-fg))
+   ((egfx-browser--keep-alive-p)
+    (let ((res (egfx-browser-process-fg egfx-browser--tab-id)))
+      (when (called-interactively-p 'any)
+        (message "Keep Alive OFF: brought page back to local view"))
+      res))
+   (t
+    (let* ((res (egfx-browser-process-bg arg))
+           (host (or (alist-get 'host res) "local")))
+      (when (called-interactively-p 'any)
+        (message "Keep Alive ON: page stays running 24/7 on %s (press M g to bring back)"
+                 host))
+      res))))
+
+(defun egfx-browser-memory-search (query &optional view-offline)
+  "Search full-text Page Memory across everything you have read for QUERY.
+Interactively lets you pick a matching page to open live in `egfx-browser'
+(or with prefix argument VIEW-OFFLINE, read the saved offline snapshot
+directly inside Emacs without network access)."
+  (interactive
+   (list (read-string "Search page memory: ")
+         current-prefix-arg))
+  (when (string-empty-p (string-trim (or query "")))
+    (user-error "Search query cannot be empty"))
+  (let* ((sid (egfx-browser--active-session))
+         (res (egfx-browser--client-rpc-sync
+               "memory.search"
+               `(("session_id" . ,sid)
+                 ("query" . ,query)
+                 ("limit" . 25))
+               6.0))
+         (hits (append (alist-get 'hits res) nil)))
+    (when (called-interactively-p 'any)
+      (if (null hits)
+          (message "No remembered pages matched \"%s\"" query)
+        (let* ((items
+                (mapcar
+                 (lambda (h)
+                   (let* ((ttl (or (alist-get 'title h) "(Untitled)"))
+                          (url (or (alist-get 'url h) ""))
+                          (snip (replace-regexp-in-string
+                                 "[\r\n]+" " " (or (alist-get 'snippet h) ""))))
+                     (cons (format "%s · %s  [%s]" ttl snip url) h)))
+                 hits))
+               (choice (completing-read
+                        (format "Page memory (%d match%s%s): "
+                                (length hits)
+                                (if (= (length hits) 1) "" "es")
+                                (if view-offline ", offline snapshot" ""))
+                        (mapcar #'car items) nil t))
+               (hit (cdr (assoc choice items))))
+          (when hit
+            (if view-offline
+                (let* ((doc-id (alist-get 'doc_id hit))
+                       (got (egfx-browser--client-rpc-sync
+                             "memory.get"
+                             `(("session_id" . ,sid) ("doc_id" . ,doc-id))
+                             5.0))
+                       (snap (alist-get 'snapshot got)))
+                  (egfx-browser--show-kernel-report
+                   "*Browser Memory Snapshot*"
+                   (list (format "# %s" (or (alist-get 'title snap) ""))
+                         (format "URL: %s" (or (alist-get 'url snap) ""))
+                         (make-string 72 ?-)
+                         (or (alist-get 'markdown snap) ""))))
+              (egfx-browser-open (alist-get 'url hit)))))))
+    res))
+
+(defun egfx-browser-memory-diff (&optional url)
+  "Compare content changes between the latest two visits of URL (`M =').
+When invoked inside an `egfx-browser-mode' buffer, snapshots the current
+page first so changes since your previous visit appear immediately."
+  (interactive)
+  (let ((sid (egfx-browser--active-session))
+        (target-url (or url
+                        (and (derived-mode-p 'egfx-browser-mode) egfx-browser--url)
+                        (read-string "Compare page changes for URL: "))))
+    (when (and (null url)
+               (derived-mode-p 'egfx-browser-mode)
+               (not egfx-browser--private)
+               egfx-browser--canvas
+               (egfx-live-p egfx-browser--canvas))
+      (let ((done nil)
+            (doc nil))
+        (egfx-browser--io-bus-eval
+         "window.__egfxIoBus.docOut({maxChars: 120000})"
+         t
+         (lambda (ok raw)
+           (when (and ok (stringp raw))
+             (setq doc (ignore-errors
+                         (json-parse-string raw
+                                            :object-type 'alist
+                                            :false-object :json-false
+                                            :null-object nil))))
+           (setq done t)))
+        (let ((dl (+ (float-time) 1.5)))
+          (while (and (not done) (< (float-time) dl))
+            (accept-process-output nil 0.02)))
+        (when (and doc (alist-get 'ok doc))
+          (ignore-errors
+            (egfx-browser--client-rpc-sync
+             "memory.ingest"
+             `(("session_id" . ,sid) ("doc_out" . ,doc))
+             5.0)))))
+    (let* ((res (egfx-browser--client-rpc-sync
+                 "memory.diff"
+                 `(("session_id" . ,sid) ("url" . ,target-url))
+                 6.0))
+           (changes (append (alist-get 'changes res) nil)))
+      (when (called-interactively-p 'any)
+        (let ((lines
+               (list (format "Changes Since Previous Visit: %s" target-url)
+                     (format "Changed sections: %d" (length changes))
+                     (make-string 76 ?=))))
+          (if (null changes)
+              (setq lines (append lines
+                                  (list (or (alist-get 'note res)
+                                            "No content changes since your previous visit."))))
+            (dolist (c changes)
+              (let ((kind (upcase (or (alist-get 'change c) "changed")))
+                    (hp (mapconcat #'identity
+                                   (append (alist-get 'heading_path c) nil) " > "))
+                    (before (alist-get 'before c))
+                    (after (alist-get 'after c)))
+                (setq lines
+                      (append lines
+                              (list (format "[%s] %s" kind (if (string-empty-p hp) "(content)" hp)))
+                              (when before (list (format "  - %s" before)))
+                              (when after (list (format "  + %s" after)))
+                              '(""))))))
+          (egfx-browser--show-kernel-report "*Browser Page Changes*" lines)))
+      res)))
+
+(defun egfx-browser-watch-add (selector-or-key &optional interval-sec trigger-spec)
+  "Watch a page or page section 24/7 for real changes (`M w').
+Automatically ignores timestamps, counters, and dynamic tokens.
+SELECTOR-OR-KEY may be a visible label (e.g. `Build Status'), a CSS
+selector (e.g. `#price'), or empty for the main page content.
+INTERVAL-SEC defaults to 60s.  TRIGGER-SPEC may be `any', `contains:<text>',
+`lt:<number>', or `gt:<number>'."
+  (interactive
+   (list (read-string "Area to watch (label or CSS selector, RET for main content): ")
+         (read-number "Check every N seconds: " 60)
+         (read-string "Notify when (any | contains:TEXT | lt:NUM | gt:NUM): "
+                      nil nil "any")))
+  (let* ((sid (egfx-browser--active-session))
+         (in-br (derived-mode-p 'egfx-browser-mode))
+         (url (if in-br egfx-browser--url (read-string "URL to watch: ")))
+         (sel-trim (string-trim (or selector-or-key "")))
+         (is-css (or (string-empty-p sel-trim)
+                     (string-match-p "\\`[#.\\[:a-zA-Z]" sel-trim)))
+         (trig-str (string-trim (or trigger-spec "any")))
+         (trigger
+          (cond
+           ((string-prefix-p "contains:" trig-str)
+            `(("kind" . "contains")
+              ("keyword" . ,(substring trig-str (length "contains:")))))
+           ((string-prefix-p "lt:" trig-str)
+            `(("kind" . "numeric_threshold")
+              ("op" . "lt")
+              ("value" . ,(string-to-number (substring trig-str 3)))))
+           ((string-prefix-p "gt:" trig-str)
+            `(("kind" . "numeric_threshold")
+              ("op" . "gt")
+              ("value" . ,(string-to-number (substring trig-str 3)))))
+           (t '(("kind" . "any_change")))))
+         (init-text nil)
+         (anchor `(("css_hint" . ,(if (string-empty-p sel-trim)
+                                      "main, article, body"
+                                    sel-trim))
+                   ("key_label" . ,(if is-css "" sel-trim)))))
+    (when (and in-br egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
+      (let ((done nil))
+        (egfx-browser--io-bus-eval
+         (format "window.__egfxIoBus.actIn(%s)"
+                 (json-encode `(("kind" . "extract_region")
+                                ("target" . ,anchor))))
+         nil
+         (lambda (ok raw)
+           (when (and ok (stringp raw))
+             (when-let* ((reg (ignore-errors
+                                (json-parse-string raw :object-type 'alist)))
+                         ((eq (alist-get 'ok reg) t)))
+               (setq init-text (alist-get 'text reg))
+               (when-let* ((a (alist-get 'anchor reg)))
+                 (setq anchor a))))
+           (setq done t)))
+        (let ((dl (+ (float-time) 1.2)))
+          (while (and (not done) (< (float-time) dl))
+            (accept-process-output nil 0.02)))))
+    (let* ((w-name (if (string-empty-p sel-trim)
+                       (or (and in-br egfx-browser--title) url)
+                     sel-trim))
+           (res (egfx-browser--client-rpc-sync
+                 "watch.add"
+                 `(("session_id" . ,sid)
+                   ("name" . ,w-name)
+                   ("url" . ,url)
+                   ("anchor" . ,anchor)
+                   ("trigger" . ,trigger)
+                   ("interval_sec" . ,(float (or interval-sec 60)))
+                   ("initial_text" . ,init-text))
+                 10.0))
+           (host (or (alist-get 'host res) "local")))
+      (when (called-interactively-p 'any)
+        (message "Watching \"%s\" on %s (every %ss, auto-ignoring timestamps & noise)"
+                 w-name host (or interval-sec 60)))
+      res)))
+
+(defun egfx-browser-watch-list (&optional check-now)
+  "Display watched pages and recent change alerts (`M W').
+With prefix argument CHECK-NOW, check all watched pages immediately."
+  (interactive "P")
+  (let* ((sid (egfx-browser--active-session))
+         (lst (egfx-browser--client-rpc-sync
+               "watch.list" `(("session_id" . ,sid)) 6.0))
+         (watchers (append (alist-get 'watchers lst) nil)))
+    (when (and check-now watchers)
+      (dolist (w watchers)
+        (when-let* ((wid (alist-get 'watch_id w)))
+          (ignore-errors
+            (egfx-browser--client-rpc-sync
+             "watch.check"
+             `(("session_id" . ,sid) ("watch_id" . ,wid))
+             25.0))))
+      (setq lst (egfx-browser--client-rpc-sync
+                 "watch.list" `(("session_id" . ,sid)) 6.0)
+            watchers (append (alist-get 'watchers lst) nil)))
+    (let* ((evs-res (egfx-browser--client-rpc-sync
+                     "watch.events" `(("session_id" . ,sid) ("limit" . 15)) 6.0))
+           (events (append (alist-get 'events evs-res) nil)))
+      (when (called-interactively-p 'any)
+        (let ((lines
+               (list (format "Watched Pages (%d active)" (length watchers))
+                     (make-string 80 ?=))))
+          (if (null watchers)
+              (setq lines (append lines
+                                  '("  (no watched pages yet — press M w on any page to watch changes)")))
+            (dolist (w watchers)
+              (setq lines
+                    (append lines
+                            (list (format "  [%s] %s  (alerts=%s, every %ss)"
+                                          (alist-get 'watch_id w)
+                                          (or (alist-get 'name w) "")
+                                          (or (alist-get 'fire_count w) 0)
+                                          (or (alist-get 'interval_sec w) 60))
+                                  (format "       URL: %s" (or (alist-get 'url w) ""))
+                                  (format "       Current: %s"
+                                          (truncate-string-to-width
+                                           (or (alist-get 'baseline_masked w) "(calibrating)")
+                                           66 nil nil t)))))))
+          (when events
+            (setq lines (append lines '("" "Recent Change Alerts:" "---------------------")))
+            (dolist (e events)
+              (setq lines
+                    (append lines
+                            (list (format "  #%s [%s] %s -> %s"
+                                          (or (alist-get 'event_id e) (alist-get 'id e) "?")
+                                          (alist-get 'watch_id e)
+                                          (truncate-string-to-width
+                                           (or (alist-get 'prev_sig e) (alist-get 'old_text e) "")
+                                           28 nil nil t)
+                                          (truncate-string-to-width
+                                           (or (alist-get 'new_text e) "")
+                                           36 nil nil t)))))))
+          (egfx-browser--show-kernel-report "*Browser Watched Pages*" lines)))
+      `((watchers . ,watchers) (events . ,events)))))
+
+(defun egfx-browser-syscall-record (&optional name)
+  "Record or save a web interaction as a reusable Quick Action (`M a').
+First press starts recording on the current tab.  Perform your search or
+button click on the web page, then press `M a' again to save it so you can
+run it anytime via `M A' or `egfx-browser-ctl syscall run <NAME>'."
+  (interactive)
+  (egfx-browser--ensure-buffer)
+  (let ((buf (current-buffer))
+        (sid (egfx-browser--active-session)))
+    (if (not egfx-browser--syscall-recording)
+        (progn
+          (let ((done nil)
+                (ok-start nil))
+            (egfx-browser--io-bus-eval
+             "window.__egfxIoBus.startTrace()"
+             nil
+             (lambda (ok _val)
+               (setq ok-start ok done t)))
+            (let ((dl (+ (float-time) 1.2)))
+              (while (and (not done) (< (float-time) dl))
+                (accept-process-output nil 0.02)))
+            (unless ok-start
+              (user-error "Could not start recording on current page")))
+          (setq egfx-browser--syscall-recording t)
+          (egfx-browser-tab-set-activity
+           "working" "record" "Recording quick action (perform action, then press M a)" nil buf)
+          (when (called-interactively-p 'any)
+            (message "Recording quick action... perform your search or click, then press M a again"))
+          '(:recording t))
+      (let* ((sc-name (or name
+                          (read-string "Save quick action name (e.g. search-issues): ")))
+             (trace-obj nil)
+             (done nil))
+        (when (string-empty-p (string-trim sc-name))
+          (user-error "Quick action name cannot be empty"))
+        (egfx-browser--io-bus-eval
+         "window.__egfxIoBus.stopTrace()"
+         nil
+         (lambda (ok raw)
+           (when (and ok (stringp raw))
+             (setq trace-obj (ignore-errors
+                               (json-parse-string raw
+                                                  :object-type 'hash-table
+                                                  :false-object :json-false
+                                                  :null-object nil))))
+           (setq done t)))
+        (let ((dl (+ (float-time) 1.5)))
+          (while (and (not done) (< (float-time) dl))
+            (accept-process-output nil 0.02)))
+        (setq egfx-browser--syscall-recording nil)
+        (egfx-browser-tab-resolve-activity buf)
+        (unless trace-obj
+          (user-error "No web request captured during recording"))
+        (let* ((res (egfx-browser--client-rpc-sync
+                     "syscall.compile"
+                     `(("session_id" . ,sid)
+                       ("name" . ,sc-name)
+                       ("trace" . ,trace-obj))
+                     8.0))
+               (spec (alist-get 'syscall res))
+               (params (append (alist-get 'params spec) nil))
+               (steps (append (alist-get 'steps spec) nil)))
+          (when (called-interactively-p 'any)
+            (message "Saved quick action `%s' (%d step%s, %d arg%s) — press M A to run"
+                     sc-name
+                     (length steps) (if (= (length steps) 1) "" "s")
+                     (length params) (if (= (length params) 1) "" "s")))
+          res)))))
+
+(defun egfx-browser-syscall-run (name &optional args-alist force-browser)
+  "Run a saved Quick Action NAME and display its result (`M A').
+Executes directly in milliseconds using your saved login session."
+  (interactive
+   (let* ((sid (egfx-browser--active-session))
+          (lst (egfx-browser--client-rpc-sync
+                "syscall.list" `(("session_id" . ,sid)) 6.0))
+          (specs (append (alist-get 'syscalls lst) nil)))
+     (unless specs
+       (user-error "No quick actions saved yet (press M a on any page to record one)"))
+     (let* ((names (mapcar (lambda (s) (alist-get 'name s)) specs))
+            (picked (completing-read "Run quick action: " names nil t))
+            (spec (cl-find-if (lambda (s) (equal (alist-get 'name s) picked)) specs))
+            (params (append (alist-get 'params spec) nil))
+            (collected nil))
+       (dolist (p params)
+         (let* ((pname (alist-get 'name p))
+                (def (or (alist-get 'default_value p) ""))
+                (val (read-string (format "Input `%s' (default %s): " pname def)
+                                  nil nil def)))
+           (push (cons pname val) collected)))
+       (list picked (nreverse collected) current-prefix-arg))))
+  (let* ((sid (egfx-browser--active-session))
+         (args-ht (make-hash-table :test #'equal)))
+    (dolist (kv args-alist)
+      (puthash (format "%s" (car kv)) (format "%s" (cdr kv)) args-ht))
+    (let ((res (egfx-browser--client-rpc-sync
+                "syscall.run"
+                `(("session_id" . ,sid)
+                  ("name" . ,name)
+                  ("args" . ,args-ht)
+                  ("force_browser" . ,(if force-browser t :json-false)))
+                25.0)))
+      (when (called-interactively-p 'any)
+        (let* ((body-json (or (alist-get 'data res)
+                              (alist-get 'body_json res)))
+               (pretty (if body-json
+                           (let ((json-encoding-pretty-print t))
+                             (json-encode body-json))
+                         (or (alist-get 'body_text res) ""))))
+          (egfx-browser--show-kernel-report
+           "*Browser Quick Action*"
+           (list (format "Quick Action: %s  [HTTP %s | %sms]"
+                         name
+                         (or (alist-get 'status res) "-")
+                         (or (alist-get 'elapsed_ms res) "-"))
+                 (make-string 76 ?=)
+                 pretty))))
+      res)))
 
 (provide 'egfx-browser-app)
 ;;; egfx-browser-app.el ends here

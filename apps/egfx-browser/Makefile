@@ -2,13 +2,20 @@
 .NOTPARALLEL:
 EMACS ?= emacs
 EGFX_DIR ?= $(if $(wildcard ../../packages/egfx),../../packages/egfx,$(if $(wildcard ../../libs/egfx),../../libs/egfx,$(if $(wildcard ../egfx/egfx.el),../egfx,../../egfx)))
+EGFX_MESH_KERNEL ?= ../../packages/egfx-mesh/kernel
 LOAD_PATH = -L . -L lisp -L tests -L $(EGFX_DIR)
-SOURCES = lisp/egfx-browser-backend.el lisp/egfx-browser-store.el lisp/egfx-browser-popup.el lisp/egfx-browser-downloads.el lisp/egfx-browser-privacy.el lisp/egfx-browser-import.el lisp/egfx-browser-omnibar.el lisp/egfx-browser-library.el lisp/egfx-browser-favicon.el lisp/egfx-browser-tabs.el lisp/egfx-browser-hub.el lisp/egfx-browser-hints.el lisp/egfx-browser-enhance.el lisp/egfx-browser-devtools.el lisp/egfx-browser-integrations.el lisp/egfx-browser-app.el lisp/egfx-browser-menu.el egfx-browser.el
+SOURCES = lisp/egfx-browser-backend.el lisp/egfx-browser-store.el lisp/egfx-browser-popup.el lisp/egfx-browser-downloads.el lisp/egfx-browser-privacy.el lisp/egfx-browser-import.el lisp/egfx-browser-omnibar.el lisp/egfx-browser-library.el lisp/egfx-browser-favicon.el lisp/egfx-browser-session.el lisp/egfx-browser-client.el lisp/egfx-browser-tabs.el lisp/egfx-browser-hub.el lisp/egfx-browser-hints.el lisp/egfx-browser-enhance.el lisp/egfx-browser-devtools.el lisp/egfx-browser-integrations.el lisp/egfx-browser-app.el lisp/egfx-browser-menu.el egfx-browser.el
 
-.PHONY: native compile load check clean structure-check setup-hooks acceptance api-check test
+.PHONY: native kernel compile load check clean structure-check setup-hooks acceptance api-check test server-test
 
 native:
 	$(MAKE) -C native EMACS="$(EMACS)"
+	@if [ -d "$(EGFX_MESH_KERNEL)" ] && (command -v cargo >/dev/null 2>&1 || [ -x "$(HOME)/.cargo/bin/cargo" ]); then \
+	  $(MAKE) -C "$(EGFX_MESH_KERNEL)" all; \
+	fi
+
+kernel:
+	$(MAKE) -C "$(EGFX_MESH_KERNEL)" all
 
 compile:
 	rm -f *.elc lisp/*.elc tests/*.elc
@@ -35,7 +42,13 @@ api-check:
 	  echo "Skipping api-check (standalone checkout without ../../scripts/check-api.el)"; \
 	fi
 
-test: acceptance
+test: acceptance server-test
+
+server-test:
+	@if [ -d "$(EGFX_MESH_KERNEL)" ] && (command -v cargo >/dev/null 2>&1 || [ -x "$(HOME)/.cargo/bin/cargo" ]); then \
+	  $(MAKE) -C "$(EGFX_MESH_KERNEL)" test; \
+	fi
+	python3 -m unittest discover -s server/tests
 
 clean:
 	rm -f *.elc lisp/*.elc tests/*.elc

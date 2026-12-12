@@ -27,9 +27,13 @@
 (defvar egfx-browser--canvas)
 (defvar egfx-browser--url)
 (defvar egfx-browser--title)
+(defvar egfx-browser--private)
 
 (declare-function egfx-browser--ensure-buffer "egfx-browser-app" ())
 (declare-function egfx-browser-eval-js "egfx-browser-app" (script &optional callback))
+(declare-function egfx-browser--client-connected-p "egfx-browser-client" ())
+(declare-function egfx-browser--client-rpc "egfx-browser-client"
+                  (method &optional params on-ok on-err))
 
 ;; ---------------------------------------------------------------------------
 ;; Customization Variables
@@ -208,6 +212,19 @@ When CALLBACK is non-nil, calls `(funcall CALLBACK OK PATH ERROR)' on finish."
                              :level (if (symbolp level) level (intern (format "%s" level)))
                              :text (or text ""))))
             (push entry egfx-browser--console-logs)
+            (when (and (eq (plist-get entry :level) 'error)
+                       (not egfx-browser--private)
+                       (stringp egfx-browser--url)
+                       (not (string-empty-p egfx-browser--url))
+                       (fboundp 'egfx-browser--client-connected-p)
+                       (egfx-browser--client-connected-p))
+              (ignore-errors
+                (egfx-browser--client-rpc
+                 "eye.report"
+                 `(("url" . ,egfx-browser--url)
+                   ("title" . ,(or egfx-browser--title ""))
+                   ("console_error" . (("level" . "error")
+                                       ("message" . ,(or text ""))))))))
             (let ((cap (max 10 (or egfx-browser-console-max-entries 500))))
               (when (> (length egfx-browser--console-logs) cap)
                 (setcdr (nthcdr (1- cap) egfx-browser--console-logs) nil)))

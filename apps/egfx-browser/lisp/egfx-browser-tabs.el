@@ -16,9 +16,12 @@
 (require 'color)
 (require 'subr-x)
 (require 'egfx)
+(require 'egfx-browser-backend)
 (require 'egfx-browser-store)
 (require 'egfx-browser-popup)
 (require 'egfx-browser-favicon)
+(require 'egfx-browser-session)
+(require 'egfx-browser-client)
 
 (defvar egfx-browser--suspended)
 (defvar egfx-browser--pending-load)
@@ -69,7 +72,7 @@ The top of every browser window always keeps a single `header-line' toolbar:
   (shrinking equally when crowded, or dividing the strip evenly when
   `egfx-browser-tab-max-width' is nil).  Active tabs show title only with no
   inline URL so switching tabs causes zero horizontal jitter; clicking the
-  active tab still edits the URL in the minibuffer.
+  active tab does not open the URL minibuffer (use `O' / `s-l' to edit URL).
 - `sidebar': Arc/Zen-style collapsible vertical tab sidebar (`v' / `s-b' or
   toolbar sidebar button), showing full titles without taking top height.
 - `popover': Floating `child-frame' tab switcher card triggered from the
@@ -154,8 +157,14 @@ more spacious toolbar on large or HiDPI monitors."
   :group 'egfx-browser)
 
 (defcustom egfx-browser-auto-save-session t
-  "When non-nil, automatically save open `egfx-browser' tabs on Emacs exit."
-  :type 'boolean
+  "How `egfx-browser' auto-saves open tabs into SQLite WAL.
+- `t': Continuously checkpoint tab mutations, real scroll offsets, and state
+  in real time (150 ms debounce, crash/SIGKILL safe) plus flush on exit.
+- `exit-only': Save open tabs only when Emacs exits cleanly.
+- nil: Disable automatic session saving."
+  :type '(choice (const :tag "Continuous crash-safe WAL + exit save" t)
+                 (const :tag "Save on clean Emacs exit only" exit-only)
+                 (const :tag "Disabled" nil))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-restore-session-on-startup 'ask
@@ -676,6 +685,7 @@ before).  Returns non-nil when the visual tab order changed."
                     (if src-pin
                         (append new-group other)
                       (append other new-group)))
+              (egfx-browser--session-mark-dirty)
               (egfx-browser--refresh-all-chrome)
               t)))))))
 
@@ -737,67 +747,82 @@ before).  Returns non-nil when the visual tab order changed."
 
 (defun egfx-browser--header-tab-mouse-down (buf event click-fn)
   "Handle `down-mouse-1' on header-line tab BUF: live drag-reorder or click.
-When pointer movement stays below 6 px, invokes CLICK-FN with EVENT."
+When pointer movement stays below 6 px, invokes CLICK-FN with EVENT.
+Never calls `select-window' while a minibuffer is active, and ignores
+transient `help-echo' or focus events while button 1 remains held."
   (let* ((start-pos (event-start event))
-         (win (and (consp start-pos) (posn-window start-pos))))
-    (when (window-live-p win)
-      (select-window win))
-    (let* ((mp0 (mouse-pixel-position))
-           (start-x (or (and (consp (cdr mp0)) (car (cdr mp0)))
-                        (and (consp start-pos) (car-safe (posn-x-y start-pos)))
-                        0))
-           (spans (egfx-browser--header-tab-spans win))
-           (dragging nil)
-           (done nil))
-      (track-mouse
-        (while (not done)
-          (let ((ev (read-event)))
-            (cond
-             ((mouse-movement-p ev)
-              (let* ((mp (mouse-pixel-position))
-                     (cur-x (and (consp (cdr mp)) (car (cdr mp)))))
-                (when (numberp cur-x)
-                  (when (and (not dragging) (>= (abs (- cur-x start-x)) 6))
-                    (setq dragging t))
-                  (when (and dragging spans)
-                    (let* ((tabs (egfx-browser--ordered-tabs))
-                           (src-idx (cl-position buf tabs))
-                           (hit nil)
-                           (after-p nil))
-                      (cond
-                       ((< cur-x (nth 1 (car spans)))
-                        (setq hit (car (car spans))
-                              after-p nil))
-                       ((> cur-x (nth 2 (car (last spans))))
-                        (setq hit (car (car (last spans)))
-                              after-p t))
-                       (t
-                        (dolist (sp spans)
-                          (when (and (>= cur-x (nth 1 sp)) (<= cur-x (nth 2 sp)))
-                            (setq hit (car sp))
-                            (let ((tgt-idx (cl-position hit tabs))
-                                  (mid (/ (+ (nth 1 sp) (nth 2 sp)) 2)))
-                              (setq after-p
-                                    (cond
-                                     ((and src-idx tgt-idx (< src-idx tgt-idx))
-                                      (>= cur-x mid))
-                                     ((and src-idx tgt-idx (> src-idx tgt-idx))
-                                      (> cur-x (nth 2 sp)))
-                                     (t (> cur-x mid)))))))))
-                      (when (and hit (not (eq hit buf))
-                                 (egfx-browser--tab-reorder buf hit after-p))
-                        (force-mode-line-update t)
-                        (unless noninteractive (redisplay t))
-                        (setq spans (egfx-browser--header-tab-spans win))))))))
-             (t
-              (setq done t))))))
-      (if dragging
-          (when (buffer-live-p buf)
-            (unless (and (window-live-p win) (eq (window-buffer win) buf))
-              (egfx-browser--switch-browser-window-to buf))
-            (egfx-browser--refresh-all-chrome))
-        (when (functionp click-fn)
-          (funcall click-fn event))))))
+         (win (and (consp start-pos) (posn-window start-pos)))
+         (mp0 (mouse-pixel-position))
+         (start-x (or (and (consp (cdr mp0)) (car (cdr mp0)))
+                      (and (consp start-pos) (car-safe (posn-x-y start-pos)))
+                      0))
+         (spans (egfx-browser--header-tab-spans win))
+         (dragging nil)
+         (released nil)
+         (done nil))
+    (track-mouse
+      (while (not done)
+        (let ((ev (read-event)))
+          (cond
+           ((mouse-movement-p ev)
+            (let* ((mp (mouse-pixel-position))
+                   (cur-x (and (consp (cdr mp)) (car (cdr mp)))))
+              (when (numberp cur-x)
+                (when (and (not dragging) (>= (abs (- cur-x start-x)) 6))
+                  (setq dragging t))
+                (when (and dragging spans)
+                  (let* ((tabs (egfx-browser--ordered-tabs))
+                         (src-idx (cl-position buf tabs))
+                         (hit nil)
+                         (after-p nil))
+                    (cond
+                     ((< cur-x (nth 1 (car spans)))
+                      (setq hit (car (car spans))
+                            after-p nil))
+                     ((> cur-x (nth 2 (car (last spans))))
+                      (setq hit (car (car (last spans)))
+                            after-p t))
+                     (t
+                      (dolist (sp spans)
+                        (when (and (>= cur-x (nth 1 sp)) (<= cur-x (nth 2 sp)))
+                          (setq hit (car sp))
+                          (let ((tgt-idx (cl-position hit tabs))
+                                (mid (/ (+ (nth 1 sp) (nth 2 sp)) 2)))
+                            (setq after-p
+                                  (cond
+                                   ((and src-idx tgt-idx (< src-idx tgt-idx))
+                                    (>= cur-x mid))
+                                   ((and src-idx tgt-idx (> src-idx tgt-idx))
+                                    (> cur-x (nth 2 sp)))
+                                   (t (> cur-x mid)))))))))
+                    (when (and hit (not (eq hit buf))
+                               (egfx-browser--tab-reorder buf hit after-p))
+                      (force-mode-line-update t)
+                      (unless noninteractive (redisplay t))
+                      (setq spans (egfx-browser--header-tab-spans win))))))))
+           ((memq (car-safe ev)
+                  '(help-echo switch-frame focus-in focus-out select-window drag-n-drop))
+            nil)
+           ((and (eq (event-basic-type ev) 'mouse-1)
+                 (not (memq 'down (event-modifiers ev))))
+            (setq done t
+                  released t))
+           (t
+            (setq done t))))))
+    (cond
+     (dragging
+      (when (buffer-live-p buf)
+        (egfx-browser--run-outside-minibuffer
+         win
+         (lambda ()
+           (when (window-live-p win)
+             (select-window win))
+           (when (buffer-live-p buf)
+             (unless (and (window-live-p win) (eq (window-buffer win) buf))
+               (egfx-browser--switch-browser-window-to buf))
+             (egfx-browser--refresh-all-chrome))))))
+     ((and released (functionp click-fn))
+      (funcall click-fn event)))))
 
 (defun egfx-browser--sidebar-tab-mouse-down (buf event)
   "Handle `down-mouse-1' on `*Browser Tabs*' row for BUF: drag-reorder or switch."
@@ -806,6 +831,7 @@ When pointer movement stays below 6 px, invokes CLICK-FN with EVENT."
          (mp0 (mouse-pixel-position))
          (start-y (or (and (consp (cdr mp0)) (cdr (cdr mp0))) 0))
          (dragging nil)
+         (released nil)
          (done nil))
     (track-mouse
       (while (not done)
@@ -830,10 +856,21 @@ When pointer movement stays below 6 px, invokes CLICK-FN with EVENT."
                   (when (and tbuf (not (eq tbuf buf)) si ti)
                     (when (egfx-browser--tab-reorder buf tbuf (< si ti))
                       (unless noninteractive (redisplay t))))))))
+           ((memq (car-safe ev)
+                  '(help-echo switch-frame focus-in focus-out select-window drag-n-drop))
+            nil)
+           ((and (eq (event-basic-type ev) 'mouse-1)
+                 (not (memq 'down (event-modifiers ev))))
+            (setq done t
+                  released t))
            (t
             (setq done t))))))
-    (when (buffer-live-p buf)
-      (egfx-browser--switch-browser-window-to buf))))
+    (when (and (or dragging released) (buffer-live-p buf))
+      (egfx-browser--run-outside-minibuffer
+       win
+       (lambda ()
+         (when (buffer-live-p buf)
+           (egfx-browser--switch-browser-window-to buf)))))))
 
 (defun egfx-browser--sidebar-window ()
   "Return the live window displaying `*Browser Tabs*' on the selected frame."
@@ -898,7 +935,8 @@ When pointer movement stays below 6 px, invokes CLICK-FN with EVENT."
 (defun egfx-browser--close-buffer (buf)
   "Close browser buffer BUF, switching visible windows to an adjacent tab."
   (when (buffer-live-p buf)
-    (let* ((tabs (egfx-browser--ordered-tabs))
+    (let* ((closing-priv (buffer-local-value 'egfx-browser--private buf))
+           (tabs (egfx-browser--ordered-tabs))
            (idx (cl-position buf tabs))
            (rest (delq buf (copy-sequence tabs)))
            (next (when rest
@@ -907,14 +945,28 @@ When pointer movement stays below 6 px, invokes CLICK-FN with EVENT."
         (dolist (w (get-buffer-window-list buf nil t))
           (when (window-live-p w)
             (set-window-buffer w next))))
-      (kill-buffer buf))))
+      (kill-buffer buf)
+      (when (and (null rest)
+                 (not closing-priv)
+                 (egfx-browser--continuous-autosave-active-p)
+                 (not (bound-and-true-p egfx-browser--exiting-emacs))
+                 (not egfx-browser--switching-session)
+                 (not egfx-browser--client-reconciling))
+        (egfx-browser--session-flush-now nil t)))))
 
 (defun egfx-browser--tab-display-title (st)
   "Return a clean human-readable title for tab snapshot plist ST."
-  (let ((ttl (string-trim (or (plist-get st :title) ""))))
-    (if (not (string-empty-p ttl))
-        ttl
-      (egfx-browser--short-host (plist-get st :url)))))
+  (let* ((ttl (string-trim (or (plist-get st :title) "")))
+         (base (if (not (string-empty-p ttl))
+                   ttl
+                 (egfx-browser--short-host (plist-get st :url))))
+         (hmode (or (plist-get st :host-mode) "embedded"))
+         (nhuman (plist-get st :need-human)))
+    (cond
+     (nhuman (concat "[!] " base))
+     ((equal hmode "floating") (concat "[EXT] " base))
+     ((equal hmode "headless") (concat "[BG] " base))
+     (t base))))
 
 (defun egfx-browser--px-space (px bg box-v)
   "Return a pixel-width space propertized with BG and vertical box padding BOX-V."
@@ -990,7 +1042,8 @@ the favicon slot fixed-width so loading state never shifts tabs."
             parts))
     (when (and (not priv) (not icon-only-pin) (stringp prof)
                (not (string-empty-p prof))
-               (not (string= prof "default")))
+               (not (string= prof "default"))
+               (not (and compact-p (egfx-browser--client-remote-entry-for prof))))
       (let ((tag (concat "[" prof "] ")))
         (setq cols (+ cols (string-width tag)))
         (push (propertize tag
@@ -1055,8 +1108,11 @@ GUI frames (or FIXED-PX display columns on TTY) for equal-width tabs."
          (switch-fn (lambda (event)
                       (let ((win (and (consp (event-start event))
                                       (posn-window (event-start event)))))
-                        (when (window-live-p win) (select-window win)))
-                      (egfx-browser--switch-browser-window-to buf)))
+                        (egfx-browser--run-outside-minibuffer
+                         win
+                         (lambda ()
+                           (when (window-live-p win) (select-window win))
+                           (egfx-browser--switch-browser-window-to buf))))))
          (tab-map (let ((m (make-sparse-keymap)))
                     (define-key m [header-line down-mouse-1]
                                 (lambda (event)
@@ -1072,9 +1128,13 @@ GUI frames (or FIXED-PX display columns on TTY) for equal-width tabs."
                       (define-key m [header-line mouse-2]
                                   (lambda (event)
                                     (interactive "e")
-                                    (let ((win (posn-window (event-start event))))
-                                      (when (window-live-p win) (select-window win)))
-                                    (egfx-browser--close-buffer buf))))
+                                    (let ((win (and (consp (event-start event))
+                                                    (posn-window (event-start event)))))
+                                      (egfx-browser--run-outside-minibuffer
+                                       win
+                                       (lambda ()
+                                         (when (window-live-p win) (select-window win))
+                                         (egfx-browser--close-buffer buf)))))))
                     m))
          (close-part
           (if pinned
@@ -1084,9 +1144,13 @@ GUI frames (or FIXED-PX display columns on TTY) for equal-width tabs."
                           (define-key m [header-line mouse-1]
                                       (lambda (event)
                                         (interactive "e")
-                                        (let ((win (posn-window (event-start event))))
-                                          (when (window-live-p win) (select-window win)))
-                                        (egfx-browser--close-buffer buf)))
+                                        (let ((win (and (consp (event-start event))
+                                                        (posn-window (event-start event)))))
+                                          (egfx-browser--run-outside-minibuffer
+                                           win
+                                           (lambda ()
+                                             (when (window-live-p win) (select-window win))
+                                             (egfx-browser--close-buffer buf))))))
                           m)))
               (concat
                (propertize
@@ -1385,28 +1449,43 @@ determine responsive tab compression and fixed-width tab sizing."
                                   (egfx-browser--sidebar-tab-mouse-down buf event)))
                     (define-key m [drag-mouse-1] #'ignore)
                     (define-key m [mouse-1]
-                                (lambda (_event)
+                                (lambda (event)
                                   (interactive "e")
-                                  (egfx-browser--switch-browser-window-to buf)))
+                                  (let ((win (and (consp (event-start event))
+                                                  (posn-window (event-start event)))))
+                                    (egfx-browser--run-outside-minibuffer
+                                     win
+                                     (lambda ()
+                                       (egfx-browser--switch-browser-window-to buf))))))
                     (unless pinned
                       (define-key m [down-mouse-2] #'ignore)
                       (define-key m [mouse-2]
-                                  (lambda (_event)
+                                  (lambda (event)
                                     (interactive "e")
-                                    (egfx-browser--close-buffer buf)
-                                    (egfx-browser--tabs-refresh-buffer)
-                                    (let ((bw (egfx-browser--target-browser-window)))
-                                      (when (window-live-p bw) (select-window bw))))))
+                                    (let ((win (and (consp (event-start event))
+                                                    (posn-window (event-start event)))))
+                                      (egfx-browser--run-outside-minibuffer
+                                       win
+                                       (lambda ()
+                                         (egfx-browser--close-buffer buf)
+                                         (egfx-browser--tabs-refresh-buffer)
+                                         (let ((bw (egfx-browser--target-browser-window)))
+                                           (when (window-live-p bw) (select-window bw)))))))))
                     m))
          (close-map (let ((m (make-sparse-keymap)))
                       (define-key m [down-mouse-1] #'ignore)
                       (define-key m [mouse-1]
-                                  (lambda (_event)
+                                  (lambda (event)
                                     (interactive "e")
-                                    (egfx-browser--close-buffer buf)
-                                    (egfx-browser--tabs-refresh-buffer)
-                                    (let ((bw (egfx-browser--target-browser-window)))
-                                      (when (window-live-p bw) (select-window bw)))))
+                                    (let ((win (and (consp (event-start event))
+                                                    (posn-window (event-start event)))))
+                                      (egfx-browser--run-outside-minibuffer
+                                       win
+                                       (lambda ()
+                                         (egfx-browser--close-buffer buf)
+                                         (egfx-browser--tabs-refresh-buffer)
+                                         (let ((bw (egfx-browser--target-browser-window)))
+                                           (when (window-live-p bw) (select-window bw))))))))
                       m))
          (bar (if active-p
                   (propertize "▎ " 'face `(:background ,bg :foreground ,(plist-get pal :accent)
@@ -1474,18 +1553,28 @@ determine responsive tab compression and fixed-width tab sizing."
               (let* ((new-map (let ((m (make-sparse-keymap)))
                                 (define-key m [down-mouse-1] #'ignore)
                                 (define-key m [mouse-1]
-                                            (lambda (_e)
+                                            (lambda (e)
                                               (interactive "e")
-                                              (let ((bw (egfx-browser--target-browser-window)))
-                                                (when (window-live-p bw) (select-window bw)))
-                                              (call-interactively #'egfx-browser-open)))
+                                              (let ((w (and (consp (event-start e))
+                                                            (posn-window (event-start e)))))
+                                                (egfx-browser--run-outside-minibuffer
+                                                 w
+                                                 (lambda ()
+                                                   (let ((bw (egfx-browser--target-browser-window)))
+                                                     (when (window-live-p bw) (select-window bw)))
+                                                   (call-interactively #'egfx-browser-open))))))
                                 m))
                      (cls-map (let ((m (make-sparse-keymap)))
                                 (define-key m [down-mouse-1] #'ignore)
                                 (define-key m [mouse-1]
-                                            (lambda (_e)
+                                            (lambda (e)
                                               (interactive "e")
-                                              (egfx-browser-sidebar-toggle)))
+                                              (let ((w (and (consp (event-start e))
+                                                            (posn-window (event-start e)))))
+                                                (egfx-browser--run-outside-minibuffer
+                                                 w
+                                                 (lambda ()
+                                                   (egfx-browser-sidebar-toggle))))))
                                 m))
                      (hdr-actions
                       (concat
@@ -1507,7 +1596,12 @@ determine responsive tab compression and fixed-width tab sizing."
                 (insert
                  (propertize "  Tabs" 'face `(:background ,sbg :foreground ,fg :weight semibold
                                                           :box (:line-width (0 . 6) :color ,sbg)))
-                 (propertize (format " · %d" (length tabs))
+                 (propertize (let ((sid (egfx-browser--active-session)))
+                               (if (equal sid "default")
+                                   (format " · %d" (length tabs))
+                                 (format " [%s] · %d"
+                                         (truncate-string-to-width sid 10 nil nil "…")
+                                         (length tabs))))
                              'face `(:background ,sbg :foreground ,fgd
                                                  :box (:line-width (0 . 6) :color ,sbg)))
                  (propertize " " 'display (egfx-browser--align-right-buffer-spec hdr-actions 6)
@@ -1544,8 +1638,11 @@ determine responsive tab compression and fixed-width tab sizing."
               (let* ((open-new (lambda (&rest _)
                                  (interactive)
                                  (let ((bw (egfx-browser--target-browser-window)))
-                                   (when (window-live-p bw) (select-window bw)))
-                                 (call-interactively #'egfx-browser-open)))
+                                   (egfx-browser--run-outside-minibuffer
+                                    bw
+                                    (lambda ()
+                                      (when (window-live-p bw) (select-window bw))
+                                      (call-interactively #'egfx-browser-open))))))
                      (new-row-map (let ((m (make-sparse-keymap)))
                                     (define-key m [down-mouse-1] #'ignore)
                                     (define-key m [mouse-1] open-new)
@@ -1566,8 +1663,11 @@ determine responsive tab compression and fixed-width tab sizing."
                 (let* ((undo-fn (lambda (&rest _)
                                   (interactive)
                                   (let ((bw (egfx-browser--target-browser-window)))
-                                    (when (window-live-p bw) (select-window bw)))
-                                  (egfx-browser-undo-close)))
+                                    (egfx-browser--run-outside-minibuffer
+                                     bw
+                                     (lambda ()
+                                       (when (window-live-p bw) (select-window bw))
+                                       (egfx-browser-undo-close))))))
                        (undo-map (let ((m (make-sparse-keymap)))
                                    (define-key m [down-mouse-1] #'ignore)
                                    (define-key m [mouse-1] undo-fn)
@@ -1802,7 +1902,8 @@ When FOCUS is non-nil, move focus into the sidebar for keyboard navigation."
 Avoids FFI capability queries and SQLite lookups."
   (when (buffer-live-p buf)
     (with-current-buffer buf
-      (list :live (and (egfx-browser--canvas-of buf) t)
+      (list :tab-id egfx-browser--tab-id
+            :live (and (egfx-browser--canvas-of buf) t)
             :suspended (and egfx-browser--suspended t)
             :pending-load (and egfx-browser--pending-load t)
             :web-focused (and egfx-browser--web-focused t)
@@ -1812,6 +1913,12 @@ Avoids FFI capability queries and SQLite lookups."
             :muted (and egfx-browser--muted t)
             :playing-audio (and egfx-browser--playing-audio t)
             :loading (and egfx-browser--loading t)
+            :host-mode (or egfx-browser--host-mode "embedded")
+            :owner-client (or egfx-browser--owner-client "")
+            :act-state (or egfx-browser--act-state "idle")
+            :act-kind (or egfx-browser--act-kind "")
+            :act-msg (or egfx-browser--act-msg "")
+            :need-human (and egfx-browser--need-human t)
             :last-active egfx-browser--last-active
             :title (or egfx-browser--title "")
             :url (or egfx-browser--url "")))))
@@ -1901,6 +2008,7 @@ STYLE is one of `compact', `fixed', `sidebar', `popover', or `none'."
   (egfx-browser--ensure-buffer)
   (let* ((entry (egfx-browser--buffer-session-entry (current-buffer) t))
          (copy (copy-sequence entry)))
+    (plist-put copy :tab-id nil)
     (plist-put copy :pinned nil)
     (let ((buf (egfx-browser--open-restored-tab copy nil)))
       (egfx-browser--tabs-refresh-buffer)
@@ -2129,8 +2237,10 @@ When BACKGROUND-ONLY is non-nil, mount every restored tab lazily in the
 background without replacing the currently active tab.  When SKIP-EXISTING is
 non-nil, skip entries whose URL is already open in a live non-private tab."
   (setq egfx-browser--startup-session-checked t)
-  (when (egfx-browser--session-toast-live-p)
-    (egfx-browser--session-toast-close))
+  (when (if (fboundp 'egfx-browser--session-toast-active-p)
+            (egfx-browser--session-toast-active-p)
+          (egfx-browser--session-toast-live-p))
+    (egfx-browser--session-toast-close t))
   (let ((existing (make-hash-table :test #'equal)))
     (when (and skip-existing (fboundp 'egfx-browser--all-buffers))
       (dolist (b (egfx-browser--all-buffers))
@@ -2217,43 +2327,53 @@ lazily when first displayed.  Returns the list of restored buffers."
   "Trigger one-shot startup session restore handling when first tab BUF opens.
 Runs regardless of entry point (`egfx-browser-open', bookmarks, `browse-url',
 or local files): in `ask' mode shows a non-blocking top-right popup offering
-to restore the saved \"default\" session; in `auto' mode restores saved tabs
-lazily in the background while keeping BUF active."
+to restore the active session; in `auto' mode restores saved tabs lazily in
+the background while keeping BUF active."
   (when (and (not egfx-browser--startup-session-checked)
              (not noninteractive)
              egfx-browser-restore-session-on-startup)
     (egfx-browser--prefs-ensure-hydrated)
     (setq egfx-browser--startup-session-checked t)
-    (let ((entries (ignore-errors (egfx-browser--store-session-load "default"))))
+    (let* ((sid (egfx-browser--active-session t))
+           (entries (ignore-errors (egfx-browser--store-session-load sid))))
+      (egfx-browser--drain-offline-queue sid)
       (when (consp entries)
         (pcase egfx-browser-restore-session-on-startup
           ('auto
            (let ((restored (egfx-browser--restore-session-entries entries t t)))
              (when restored
-               (message "Restored %d tab(s) from previous session (lazy background)"
-                        (length restored)))
+               (message "Restored %d tab(s) from session \"%s\" (lazy background)"
+                        (length restored) sid))
+             (egfx-browser--session-mark-dirty t)
              restored))
           ('ask
            (let* ((saved entries)
                   (show-fn
                    (lambda ()
-                     (when (and (buffer-live-p buf)
-                                (fboundp 'egfx-browser--all-buffers)
-                                (egfx-browser--all-buffers))
-                       (let ((anchor (or (get-buffer-window buf)
-                                         (egfx-browser--target-browser-window)
-                                         (selected-window))))
-                         (egfx-browser--popup-show-session-toast
-                          (length saved)
-                          (lambda ()
-                            (let ((restored
-                                   (egfx-browser--restore-session-entries saved t t)))
-                              (if restored
-                                  (message
-                                   "Restored %d tab(s) from previous session (lazy background)"
-                                   (length restored))
-                                (message "Previous session tabs are already open"))))
-                          anchor))))))
+                     (if (and (buffer-live-p buf)
+                              (fboundp 'egfx-browser--all-buffers)
+                              (egfx-browser--all-buffers))
+                         (let* ((anchor (or (get-buffer-window buf)
+                                            (egfx-browser--target-browser-window)
+                                            (selected-window)))
+                                (shown
+                                 (egfx-browser--popup-show-session-toast
+                                  (length saved)
+                                  (lambda ()
+                                    (let ((restored
+                                           (egfx-browser--restore-session-entries saved t t)))
+                                      (egfx-browser--session-mark-dirty t)
+                                      (if restored
+                                          (message
+                                           "Restored %d tab(s) from session \"%s\" (lazy background)"
+                                           (length restored) sid)
+                                        (message "Previous session tabs are already open"))))
+                                  anchor)))
+                           (setq egfx-browser--session-toast-pending nil)
+                           (unless (or shown (egfx-browser--session-toast-live-p))
+                             (egfx-browser--session-mark-dirty t)))
+                       (setq egfx-browser--session-toast-pending nil)))))
+             (setq egfx-browser--session-toast-pending t)
              (if (and (numberp egfx-browser--startup-session-toast-delay)
                       (> egfx-browser--startup-session-toast-delay 0))
                  (run-at-time egfx-browser--startup-session-toast-delay nil show-fn)
@@ -2262,7 +2382,7 @@ lazily in the background while keeping BUF active."
           (_ nil))))))
 
 (defun egfx-browser--maybe-restore-startup-session (&optional interactive-p)
-  "Auto-restore the saved \"default\" session before prompting for a URL.
+  "Auto-restore the active session before prompting for a URL.
 Runs at most once per Emacs session when no browser tabs are open yet,
 `noninteractive' is nil, and `egfx-browser-restore-session-on-startup' is
 `auto'.  In `ask' mode, startup prompting is handled non-blockingly via a
@@ -2273,23 +2393,20 @@ top-right popup when the first browser buffer opens through any entry point."
              (fboundp 'egfx-browser--all-buffers)
              (null (egfx-browser--all-buffers)))
     (egfx-browser--prefs-ensure-hydrated)
-    (let ((entries (ignore-errors (egfx-browser--store-session-load "default"))))
+    (let* ((sid (egfx-browser--active-session t))
+           (entries (ignore-errors (egfx-browser--store-session-load sid))))
       (setq egfx-browser--startup-session-checked t)
+      (egfx-browser--drain-offline-queue sid)
       (when (consp entries)
         (let ((restored (egfx-browser--restore-session-entries entries nil nil)))
           (when (and interactive-p restored)
-            (message "Restored %d tab(s) from previous session (lazy background)"
-                     (length restored)))
+            (message "Restored %d tab(s) from session \"%s\" (lazy background)"
+                     (length restored) sid))
           restored)))))
 
 (defun egfx-browser--tabs-on-kill-emacs ()
-  "Auto-save the default browser session when Emacs exits."
-  (when (and egfx-browser-auto-save-session
-             (fboundp 'egfx-browser--all-buffers)
-             (egfx-browser--all-buffers))
-    (ignore-errors (egfx-browser-session-save "default"))))
-
-(add-hook 'kill-emacs-hook #'egfx-browser--tabs-on-kill-emacs)
+  "Delegate exit session save to `egfx-browser--session-on-kill-emacs'."
+  (egfx-browser--session-on-kill-emacs))
 
 (provide 'egfx-browser-tabs)
 ;;; egfx-browser-tabs.el ends here

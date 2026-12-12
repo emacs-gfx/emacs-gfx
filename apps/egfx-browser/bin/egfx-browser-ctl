@@ -1,0 +1,1179 @@
+#!/usr/bin/env python3
+"""L4 Rex-style CLI controller (`egfx-browser-ctl`) for `egfx-browser`."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+APP_ROOT = Path(__file__).resolve().parent.parent
+if os.environ.get("EGFX_BROWSER_FORCE_PYTHON_CTL") != "1":
+    _sfx = ".exe" if sys.platform == "win32" else ""
+    for _cand in (
+        APP_ROOT.parent.parent / "packages" / "egfx-mesh" / "native" / f"egfx-meshd{_sfx}",
+        APP_ROOT / "native" / f"egfx-browserd{_sfx}",
+    ):
+        if _cand.is_file() and os.access(str(_cand), os.X_OK):
+            os.execv(str(_cand), [str(_cand), "ctl", *sys.argv[1:]])
+
+if str(APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(APP_ROOT))
+
+from server.protocol import (  # noqa: E402
+    ERR_USAGE,
+    RpcFail,
+    broker_is_stale,
+    decode_frame,
+    encode_frame,
+    gen_id,
+    has_local_desktop_gui,
+    pid_alive,
+    read_broker_info,
+    resolve_default_store_dir,
+    resolve_runtime_dir,
+)
+
+HELP_TEXT = """egfx-browser-ctl — 操作 egfx-browser 会话、活标签与人机接力
+
+用法:
+  egfx-browser-ctl <命令> [参数...] [--json] [--dry-run] [--session <S>] [--client <C>] [--tab <T>]
+
+核心命令:
+  check                                自检：server、在线客户端、Remote Control 开关与会话统计
+  sessions                             列出全部会话（含标签数、在线客户端与待人工处理数）
+  session <switch|create|fork|delete> <NAME> [DST]
+                                       切换、新建、分支克隆或删除会话
+  tabs                                 列出会话内全部标签（ID、宿主形态、活动状态、标题与 URL）
+  open <URL|FILE>... [--bg] [--pin] [--profile <P>] [--headless]
+                                       在目标会话打开链接或本地静态文件（支持远端 $BROWSER 秒弹本机 Emacs）
+  close [<TAB>]                        关闭指定或当前活跃标签
+  remote [<HOST>|connect|status|ports|egress|sync|disconnect] [<URL>] [--egress split|full] [--transport auto|p2p|ssh]
+                                       多路径 P2P UDP 打洞 + SSH 远程浏览器服务（本机 120 FPS 原生渲染 + 权威会话同步）
+  extract [<TAB>] [--format md|org|text|reader] [--selection]
+                                       提取活页 Defuddle 净化正文（需开启 Remote Control 或无头标签）
+  eval <JS> [<TAB>]                    在活页执行异步 JS 并取回结果（需 Remote Control 或无头标签）
+  nav <goto|back|forward|reload|mute|unmute|zoom> [ARG]
+                                       控制目标页导航、静音或缩放
+  cookies [<TAB>] [--export] [--format storage-state|json|netscape] [--domain <DOM|all>] [--out <FILE>]
+                                       读取或导出原生 Cookie（含 HttpOnly，支持 Playwright storageState.json）
+  shot <OUT.png> [--full-page]         截取目标页视口或全页 PNG
+  pdf <OUT.pdf>                        将目标页导出为矢量 PDF
+  status <list|set|resolve> ...        查看、设置或解除标签活动状态（支持 --need-human 人机接力）
+  events [--since <SEQ>] [--wait-resolved <TAB>]
+                                       订阅实时 NDJSON 事件流，或阻塞等待人工处理完成
+  stop                                 停止后台 egfx-browserd 守护进程
+  help                                 显示本帮助
+
+全局旗标:
+  --json               输出结构化 JSON（含 ok 字段）
+  --dry-run            仅预览将发送的 RPC 请求，不实际执行
+  --session <ID>       目标会话 ID（默认 default）
+  --client <LABEL>     目标 Emacs 客户端 label 或 client_id（默认 auto）
+  --tab <ID>           目标标签 ID 或后缀
+  --timeout <秒>       单次请求超时秒数（默认 20）
+  --runtime-dir <DIR>  覆盖 broker 运行目录
+  --store-dir <DIR>    覆盖 browser.sqlite 所在目录
+
+退出码: 0 成功；1 运行期拒绝或外部错误（error=blocked|notfound|conflict|timeout）；2 参数错误。"""
+
+
+class CtlClient:
+    """Synchronous socket client speaking NDJSON-RPC 2.0 to `egfx-browserd`."""
+
+    def __init__(
+        self,
+        runtime_dir: Path,
+        store_dir: Path,
+        timeout: float = 20.0,
+        session_id: str | None = None,
+    ) -> None:
+        self.runtime_dir = runtime_dir
+        self.store_dir = store_dir
+        self.timeout = timeout
+        self.session_id = session_id or "default"
+        self.sock: socket.socket | None = None
+        self.rfile: Any = None
+        self.info: dict[str, Any] = {}
+        self._req_id = 0
+
+    def _stop_stale_daemon(self, info: dict[str, Any]) -> None:
+        """Gracefully stop an outdated `egfx-browserd` so a fresh build takes over."""
+        pid = info.get("pid")
+        try:
+            s = self._open_raw_socket(info, 1.0)
+            try:
+                rf = s.makefile("rb")
+                s.sendall(
+                    encode_frame(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "client.hello",
+                            "params": {
+                                "token": info.get("token", ""),
+                                "client_id": gen_id("upgrader"),
+                                "label": "egfx-browser-upgrader",
+                                "kind": "cli",
+                                "pid": os.getpid(),
+                                "session_id": self.session_id,
+                                "store_dir": str(self.store_dir),
+                            },
+                        }
+                    )
+                )
+                rf.readline()
+                s.sendall(
+                    encode_frame(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "server.shutdown",
+                            "params": {},
+                        }
+                    )
+                )
+                rf.readline()
+            finally:
+                s.close()
+        except Exception:
+            pass
+        if isinstance(pid, int) and pid > 0 and pid != os.getpid():
+            deadline = time.time() + 1.2
+            while time.time() < deadline and pid_alive(pid):
+                time.sleep(0.05)
+            if pid_alive(pid):
+                if sys.platform == "win32":
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                else:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                    deadline = time.time() + 1.2
+                    while time.time() < deadline and pid_alive(pid):
+                        time.sleep(0.05)
+                    if pid_alive(pid):
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+
+    def ensure_daemon(self) -> dict[str, Any]:
+        info = read_broker_info(self.runtime_dir)
+        if info and self._can_connect(info) and not broker_is_stale(info, APP_ROOT):
+            return info
+        lock_path = self.runtime_dir / "broker.lock"
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if sys.platform != "win32":
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            info = read_broker_info(self.runtime_dir)
+            if info:
+                if self._can_connect(info) and not broker_is_stale(info, APP_ROOT):
+                    return info
+                self._stop_stale_daemon(info)
+            daemon_py = APP_ROOT / "server" / "egfx_browserd.py"
+            cmd = [
+                sys.executable,
+                str(daemon_py),
+                "--runtime-dir",
+                str(self.runtime_dir),
+                "--store-dir",
+                str(self.store_dir),
+            ]
+            kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if sys.platform == "win32":
+                kwargs["creationflags"] = getattr(
+                    subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+                ) | getattr(subprocess, "DETACHED_PROCESS", 0)
+            else:
+                kwargs["start_new_session"] = True
+            subprocess.Popen(cmd, **kwargs)
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                info = read_broker_info(self.runtime_dir)
+                if info and self._can_connect(info) and not broker_is_stale(info, APP_ROOT):
+                    return info
+                time.sleep(0.04)
+            raise RpcFail(
+                -32603,
+                "拉起 egfx-browserd 超时",
+                "timeout",
+                hint="检查 python3 环境或手动运行 python3 apps/egfx-browser/server/egfx_browserd.py",
+            )
+        finally:
+            os.close(fd)
+
+    def _can_connect(self, info: dict[str, Any]) -> bool:
+        try:
+            s = self._open_raw_socket(info, 0.5)
+            s.close()
+            return True
+        except Exception:
+            return False
+
+    def _open_raw_socket(
+        self, info: dict[str, Any], timeout: float
+    ) -> socket.socket:
+        if info.get("transport") == "tcp":
+            host, port_s = str(info["address"]).rsplit(":", 1)
+            s = socket.create_connection((host, int(port_s)), timeout=timeout)
+        else:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(timeout)
+            s.connect(str(info["address"]))
+        return s
+
+    def connect(self, autostart: bool = True) -> dict[str, Any]:
+        info = (
+            self.ensure_daemon()
+            if autostart
+            else (read_broker_info(self.runtime_dir) or {})
+        )
+        if not info:
+            raise RpcFail(
+                -32004,
+                "egfx-browserd 未运行",
+                "notfound",
+                hint="运行任意 egfx-browser-ctl 命令将自动拉起守护进程",
+            )
+        self.info = info
+        self.sock = self._open_raw_socket(info, self.timeout)
+        self.rfile = self.sock.makefile("rb")
+        hello = self.call(
+            "client.hello",
+            {
+                "token": info["token"],
+                "client_id": gen_id("ctl"),
+                "label": f"ctl-{os.getpid()}",
+                "kind": "cli",
+                "pid": os.getpid(),
+                "session_id": self.session_id,
+                "remote_control": False,
+            },
+        )
+        return hello
+
+    def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        assert self.sock and self.rfile
+        self._req_id += 1
+        rid = self._req_id
+        self.sock.sendall(
+            encode_frame(
+                {"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}
+            )
+        )
+        while True:
+            line = self.rfile.readline()
+            if not line:
+                raise RpcFail(-32603, "与 egfx-browserd 的连接意外关闭", "external")
+            msg = decode_frame(line)
+            if msg.get("id") == rid:
+                if "error" in msg and msg["error"]:
+                    err = msg["error"]
+                    data = err.get("data") or {}
+                    raise RpcFail(
+                        int(err.get("code", -32603)),
+                        str(err.get("message", "RPC error")),
+                        str(data.get("error", "external")),
+                        hint=data.get("hint"),
+                        need=data.get("need"),
+                        extra={
+                            k: v
+                            for k, v in data.items()
+                            if k not in ("error", "hint", "need")
+                        },
+                    )
+                return msg.get("result")
+
+    def close(self) -> None:
+        try:
+            if self.rfile:
+                self.rfile.close()
+        except Exception:
+            pass
+        try:
+            if self.sock:
+                self.sock.close()
+        except Exception:
+            pass
+
+
+def emit_output(
+    as_json: bool, headline: str | None, payload: dict[str, Any]
+) -> int:
+    if as_json:
+        print(json.dumps({"ok": True, **payload}, ensure_ascii=False, indent=2))
+        return 0
+    if headline:
+        print(headline)
+    for k, v in payload.items():
+        if isinstance(v, (dict, list)):
+            continue
+        if v is not None:
+            print(f"{k}={v}")
+    return 0
+
+
+def emit_error(as_json: bool, exc: RpcFail) -> int:
+    obj: dict[str, Any] = {
+        "ok": False,
+        "error": exc.error_tag,
+        "detail": exc.message,
+        **exc.extra,
+    }
+    if exc.need:
+        obj["need"] = exc.need
+    if exc.hint:
+        obj["hint"] = exc.hint
+    if as_json:
+        print(json.dumps(obj, ensure_ascii=False, indent=2))
+    else:
+        print(f"失败：{exc.message}")
+        for k, v in obj.items():
+            if k in ("ok", "detail"):
+                continue
+            print(f"{k}={v}")
+    return 2 if exc.error_tag == "usage" else 1
+
+
+def parse_cli(argv: list[str]) -> tuple[dict[str, Any], list[str]]:
+    opts: dict[str, Any] = {
+        "json": False,
+        "dry_run": False,
+        "session": None,
+        "client": "auto",
+        "tab": None,
+        "timeout": 20.0,
+        "runtime_dir": None,
+        "store_dir": None,
+        "all": False,
+        "bg": False,
+        "pin": False,
+        "profile": "default",
+        "headless": False,
+        "floating": False,
+        "full_page": False,
+        "selection": False,
+        "export": False,
+        "format": "md",
+        "format_set": False,
+        "domain": "",
+        "out": "",
+        "need_human": False,
+        "only_blocked": False,
+        "state": "working",
+        "kind": "",
+        "msg": "",
+        "since": 0,
+        "wait_resolved": None,
+        "proto": "auto",
+        "auto": False,
+        "keep": False,
+        "once": False,
+        "native": False,
+        "inline": False,
+        "focus": False,
+        "no_focus": False,
+        "no_open": False,
+        "reconnect": False,
+        "close_tabs": False,
+        "ssh_port": None,
+        "remote_session": "default",
+        "remote_dir": None,
+        "remote_runtime_dir": None,
+        "remote_store_dir": None,
+        "egress": "split",
+        "transport": "auto",
+        "open_port": None,
+    }
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--json":
+            opts["json"] = True
+        elif a == "--dry-run":
+            opts["dry_run"] = True
+        elif a == "--all":
+            opts["all"] = True
+        elif a in ("--bg", "--background"):
+            opts["bg"] = True
+        elif a == "--pin":
+            opts["pin"] = True
+        elif a == "--headless":
+            opts["headless"] = True
+        elif a == "--floating":
+            opts["floating"] = True
+        elif a == "--full-page":
+            opts["full_page"] = True
+        elif a == "--selection":
+            opts["selection"] = True
+        elif a == "--export":
+            opts["export"] = True
+        elif a == "--need-human":
+            opts["need_human"] = True
+        elif a == "--only-blocked":
+            opts["only_blocked"] = True
+        elif a == "--auto":
+            opts["auto"] = True
+        elif a == "--keep":
+            opts["keep"] = True
+        elif a == "--once":
+            opts["once"] = True
+        elif a == "--native":
+            opts["native"] = True
+        elif a == "--inline":
+            opts["inline"] = True
+        elif a == "--focus":
+            opts["focus"] = True
+        elif a == "--no-focus":
+            opts["no_focus"] = True
+        elif a == "--no-open":
+            opts["no_open"] = True
+        elif a == "--reconnect":
+            opts["reconnect"] = True
+        elif a == "--close-tabs":
+            opts["close_tabs"] = True
+        elif a in (
+            "--session",
+            "--client",
+            "--tab",
+            "--timeout",
+            "--runtime-dir",
+            "--store-dir",
+            "--profile",
+            "--format",
+            "--domain",
+            "--out",
+            "--state",
+            "--kind",
+            "--msg",
+            "--since",
+            "--wait-resolved",
+            "--proto",
+            "--ssh-port",
+            "--remote-session",
+            "--remote-dir",
+            "--remote-runtime-dir",
+            "--remote-store-dir",
+            "--egress",
+            "--transport",
+            "--open-port",
+        ):
+            if i + 1 >= len(argv):
+                raise RpcFail(ERR_USAGE, f"参数 {a} 缺少取值", "usage")
+            val = argv[i + 1]
+            i += 1
+            key = a[2:].replace("-", "_")
+            if key == "timeout":
+                opts[key] = float(val)
+            elif key in ("since", "ssh_port", "open_port"):
+                opts[key] = int(val)
+            else:
+                opts[key] = val
+                if key == "format":
+                    opts["format_set"] = True
+        elif a in ("-h", "--help"):
+            rest.insert(0, "help")
+        else:
+            rest.append(a)
+        i += 1
+    return opts, rest
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_args = sys.argv[1:] if argv is None else argv
+    as_json_peek = "--json" in raw_args
+    try:
+        opts, pos = parse_cli(raw_args)
+    except RpcFail as exc:
+        return emit_error(as_json_peek, exc)
+
+    as_json = bool(opts["json"])
+    cmd = pos[0] if pos else "help"
+    args = pos[1:]
+
+    if cmd == "help":
+        if as_json:
+            print(json.dumps({"ok": True, "help": HELP_TEXT}, ensure_ascii=False))
+        else:
+            print(HELP_TEXT)
+        return 0
+
+    rdir = resolve_runtime_dir(opts["runtime_dir"])
+    sdir = resolve_default_store_dir(opts["store_dir"])
+
+    if opts["dry_run"]:
+        return emit_output(
+            as_json,
+            f"预览（--dry-run）：{cmd}",
+            {"dry_run": True, "command": cmd, "args": args, "session": opts["session"] or "default"},
+        )
+
+    ctl = CtlClient(rdir, sdir, timeout=opts["timeout"], session_id=opts["session"])
+    try:
+        if cmd == "stop":
+            info = read_broker_info(rdir)
+            if not info:
+                return emit_output(as_json, "egfx-browserd 已处于停止状态", {"stopped": True})
+            ctl.connect(autostart=False)
+            ctl.call("server.shutdown", {})
+            return emit_output(as_json, "已发送停止指令给 egfx-browserd", {"stopped": True, "pid": info.get("pid")})
+
+        ctl.connect(autostart=True)
+        sid = opts["session"] or "default"
+
+        if cmd == "check":
+            st = ctl.call("server.status", {})
+            gui_clients = [c for c in st["clients"] if c["kind"] == "emacs-gui"]
+            rc = (
+                "no-app"
+                if not gui_clients
+                else ("on" if any(c["remote_control"] for c in gui_clients) else "off")
+            )
+            labels = ",".join(c["label"] for c in gui_clients) or "none"
+            headline = f"egfx-browserd 就绪 (PID {st['pid']})，GUI 客户端={labels}，Remote Control={rc}"
+            return emit_output(
+                as_json,
+                headline,
+                {
+                    "server_pid": st["pid"],
+                    "server_version": st["server_version"],
+                    "protocol_rev": st.get("protocol_rev", 1),
+                    "code_fingerprint": st.get("code_fingerprint", ""),
+                    "address": st["address"],
+                    "store_dir": st["store_dir"],
+                    "clients": st["clients"],
+                    "gui_clients": labels,
+                    "remote_control": rc,
+                    "worker_running": st["worker_running"],
+                    "worker_tab_count": len(st["worker_tabs"]),
+                    "session_count": len(st["sessions"]),
+                },
+            )
+
+        if cmd == "sessions":
+            res = ctl.call("session.list", {})
+            sessions = res["sessions"]
+            if not as_json:
+                print(f"共 {len(sessions)} 个会话：")
+                for s in sessions:
+                    cls = ",".join(s.get("clients") or []) or "-"
+                    blk = f" [!待处理:{s['blocked_count']}]" if s.get("blocked_count") else ""
+                    print(f"  {s['session_id']:<20} tabs={s['tab_count']:<3} clients={cls}{blk}")
+            return emit_output(
+                as_json,
+                None,
+                {"count": len(sessions), "sessions": sessions},
+            )
+
+        if cmd == "session":
+            if not args:
+                raise RpcFail(ERR_USAGE, "用法: egfx-browser-ctl session <switch|create|fork|delete> <NAME>", "usage")
+            sub = args[0]
+            if sub == "create":
+                if len(args) < 2:
+                    raise RpcFail(ERR_USAGE, "缺少会话名", "usage")
+                res = ctl.call("session.create", {"session_id": args[1], "label": args[1]})
+                return emit_output(as_json, f"会话已就绪: {res['session_id']}", res)
+            if sub == "fork":
+                src = args[1] if len(args) >= 3 else sid
+                dst = args[2] if len(args) >= 3 else (args[1] if len(args) >= 2 else f"{sid}-fork")
+                res = ctl.call("session.fork", {"source_session_id": src, "new_session_id": dst})
+                return emit_output(
+                    as_json,
+                    f"已克隆会话 {src} -> {dst} ({len(res['tabs'])} 个标签)",
+                    {"source": src, "session_id": dst, "tab_count": len(res["tabs"]), "session": res},
+                )
+            if sub == "delete":
+                if len(args) < 2:
+                    raise RpcFail(ERR_USAGE, "缺少待删除会话名", "usage")
+                res = ctl.call("session.delete", {"session_id": args[1]})
+                return emit_output(as_json, f"已删除会话 {args[1]}", res)
+            if sub == "switch":
+                if len(args) < 2:
+                    raise RpcFail(ERR_USAGE, "缺少目标会话名", "usage")
+                res = ctl.call(
+                    "client.perform",
+                    {
+                        "target_client": opts["client"],
+                        "session_id": sid,
+                        "action": "ui.select_session",
+                        "args": {"session_id": args[1]},
+                    },
+                )
+                return emit_output(as_json, f"客户端已切换至会话 {args[1]}", {"session_id": args[1], "result": res})
+            raise RpcFail(ERR_USAGE, f"未知 session 子命令: {sub}", "usage")
+
+        if cmd == "tabs":
+            target_sid = None if opts["all"] else sid
+            res = ctl.call("tab.list", {"session_id": target_sid})
+            tabs = res["tabs"]
+            if not as_json:
+                print(f"共 {len(tabs)} 个标签：")
+                for t in tabs:
+                    act_mark = "*" if t.get("active") else " "
+                    pin_mark = "P" if t.get("pinned") else "-"
+                    hm = t.get("host_mode") or "embedded"
+                    st = t.get("act_state") or "idle"
+                    badge = f" [!{st}:{t.get('act_kind') or 'human'}]" if t.get("need_human") else (f" [{st}]" if st != "idle" else "")
+                    ttl = (t.get("title") or "(无标题)")[:36]
+                    print(f"{act_mark}[{pin_mark}] {t['tab_id']} ({hm}){badge} {ttl} — {t['url']}")
+            return emit_output(as_json, None, {"count": len(tabs), "tabs": tabs})
+
+        if cmd == "open":
+            if not args:
+                raise RpcFail(ERR_USAGE, "用法: egfx-browser-ctl open <URL|FILE>... [--bg] [--headless]", "usage")
+            hmode = "headless" if opts["headless"] else "embedded"
+            opened_tabs: list[dict[str, Any]] = []
+            for raw_target in args:
+                t_str = str(raw_target).strip()
+                if not t_str:
+                    continue
+                is_local_file = False
+                if t_str.startswith("file://"):
+                    from urllib.parse import unquote, urlparse
+
+                    cand_p = Path(unquote(urlparse(t_str).path or "")).expanduser()
+                    if cand_p.exists():
+                        t_str = str(cand_p.resolve())
+                        is_local_file = True
+                elif "://" not in t_str and not t_str.startswith("about:"):
+                    cand_p = Path(t_str).expanduser()
+                    if cand_p.exists():
+                        t_str = str(cand_p.resolve())
+                        is_local_file = True
+                tab = ctl.call(
+                    "tab.open",
+                    {
+                        "session_id": sid,
+                        "url": t_str,
+                        "local_file": is_local_file,
+                        "serve_http": bool(
+                            is_local_file and not has_local_desktop_gui(APP_ROOT)
+                        ),
+                        "background": opts["bg"],
+                        "pin": opts["pin"],
+                        "profile": opts["profile"],
+                        "host_mode": hmode,
+                    },
+                )
+                opened_tabs.append(tab)
+            if not opened_tabs:
+                raise RpcFail(ERR_USAGE, "未提供有效 URL 或文件路径", "usage")
+            tab = opened_tabs[-1]
+            return emit_output(
+                as_json,
+                f"已打开标签 {tab['tab_id']} ({hmode}): {tab['url']}",
+                {
+                    "tab_id": tab["tab_id"],
+                    "session_id": tab["session_id"],
+                    "host_mode": hmode,
+                    "url": tab["url"],
+                    "tab": tab,
+                    "count": len(opened_tabs),
+                },
+            )
+
+        if cmd == "close":
+            tid = args[0] if args else opts["tab"]
+            res = ctl.call("tab.close", {"session_id": sid, "tab_id": tid or ""})
+            return emit_output(as_json, f"已关闭标签 {res['closed']}", res)
+
+        if cmd == "extract":
+            tid = args[0] if args else opts["tab"]
+            fmt = str(opts["format"] or "md")
+            res = ctl.call(
+                "client.perform",
+                {
+                    "target_client": opts["client"],
+                    "session_id": sid,
+                    "tab_id": tid or "",
+                    "action": "page.extract",
+                    "args": {"format": fmt, "full_page": not opts["selection"]},
+                    "timeout": opts["timeout"],
+                },
+            )
+            if not as_json and isinstance(res, dict):
+                body = res.get("org") if fmt == "org" else (res.get("text") if fmt == "text" else res.get("markdown"))
+                print(body or "")
+                return 0
+            return emit_output(as_json, None, res if isinstance(res, dict) else {"content": res})
+
+        if cmd == "eval":
+            if not args:
+                raise RpcFail(ERR_USAGE, "用法: egfx-browser-ctl eval <JS> [<TAB>]", "usage")
+            tid = args[1] if len(args) >= 2 else opts["tab"]
+            res = ctl.call(
+                "client.perform",
+                {
+                    "target_client": opts["client"],
+                    "session_id": sid,
+                    "tab_id": tid or "",
+                    "action": "page.eval",
+                    "args": {"script": args[0]},
+                    "timeout": opts["timeout"],
+                },
+            )
+            val = res.get("value") if isinstance(res, dict) else res
+            if not as_json:
+                print(val if val is not None else "")
+                return 0
+            return emit_output(as_json, None, {"value": val})
+
+        if cmd == "nav":
+            if not args:
+                raise RpcFail(ERR_USAGE, "用法: egfx-browser-ctl nav <goto|back|forward|reload|mute|unmute|zoom> [ARG]", "usage")
+            sub = args[0]
+            if sub == "goto":
+                if len(args) < 2 or not args[1].strip():
+                    raise RpcFail(ERR_USAGE, "nav goto 缺少目标 URL", "usage")
+                act, a_args = "page.navigate", {"url": args[1].strip()}
+            elif sub == "back":
+                act, a_args = "page.back", {}
+            elif sub == "forward":
+                act, a_args = "page.forward", {}
+            elif sub == "reload":
+                act, a_args = "page.reload", {}
+            elif sub == "mute":
+                act, a_args = "page.mute", {"muted": True}
+            elif sub == "unmute":
+                act, a_args = "page.mute", {"muted": False}
+            elif sub == "zoom":
+                try:
+                    zval = float(args[1]) if len(args) > 1 else 1.0
+                except ValueError as exc:
+                    raise RpcFail(ERR_USAGE, f"无效缩放倍率: {args[1]!r}", "usage") from exc
+                act, a_args = "page.zoom", {"zoom": zval}
+            else:
+                raise RpcFail(ERR_USAGE, f"未知 nav 子命令: {sub}", "usage")
+            res = ctl.call(
+                "client.perform",
+                {
+                    "target_client": opts["client"],
+                    "session_id": sid,
+                    "tab_id": opts["tab"] or "",
+                    "action": act,
+                    "args": a_args,
+                    "timeout": opts["timeout"],
+                },
+            )
+            return emit_output(as_json, f"已执行导航动作 {sub}", res if isinstance(res, dict) else {"result": res})
+
+        if cmd == "cookies":
+            tid = args[0] if args else opts["tab"]
+            fmt_raw = str(opts["format"]).strip().lower() if opts["format_set"] else ""
+            out_file = str(opts["out"] or "").strip()
+            dom_arg = str(opts["domain"] or "").strip()
+            want_export = bool(opts["export"] or fmt_raw or out_file)
+            fmt_norm = ""
+            if fmt_raw:
+                if fmt_raw in ("storage-state", "storage_state", "playwright", "storagestate"):
+                    fmt_norm = "storage-state"
+                elif fmt_raw in ("json", "json-array", "cdp"):
+                    fmt_norm = "json"
+                elif fmt_raw in ("netscape", "cookies.txt", "txt"):
+                    fmt_norm = "netscape"
+                else:
+                    raise RpcFail(
+                        ERR_USAGE,
+                        f"不支持的 Cookie 导出格式: {fmt_raw!r}（支持 storage-state / json / netscape）",
+                        "usage",
+                    )
+            elif out_file:
+                fmt_norm = "storage-state"
+            act = "page.cookies.export" if want_export else "page.cookies.get"
+            rpc_args: dict[str, Any] = {}
+            if dom_arg:
+                rpc_args["domain"] = dom_arg
+            if fmt_norm == "storage-state":
+                rpc_args["include_storage"] = True
+            res = ctl.call(
+                "client.perform",
+                {
+                    "target_client": opts["client"],
+                    "session_id": sid,
+                    "tab_id": tid or "",
+                    "action": act,
+                    "args": rpc_args,
+                    "timeout": opts["timeout"],
+                },
+            )
+            cks = res.get("cookies") if isinstance(res, dict) else []
+            origs = res.get("origins") if isinstance(res, dict) and isinstance(res.get("origins"), list) else []
+            if not fmt_norm:
+                return emit_output(as_json, f"共 {len(cks)} 条 Cookie", {"count": len(cks), "cookies": cks})
+
+            def _norm_ss(raw_val: Any, secure: bool, for_playwright: bool) -> str:
+                s = str(raw_val or "").strip().lower()
+                if s in ("strict", "2"):
+                    return "Strict"
+                if s in ("lax", "1"):
+                    return "Lax"
+                if s in ("none", "no_restriction", "0"):
+                    return "Lax" if (for_playwright and not secure) else "None"
+                return "Lax"
+
+            def _format_cookies(items: list[dict[str, Any]], origins: list[dict[str, Any]], fmt: str) -> str:
+                if fmt == "storage-state":
+                    pw_cks = []
+                    for c in items:
+                        sec = bool(c.get("secure"))
+                        exp = c.get("expires") or 0
+                        sess = bool(c.get("session")) or (not isinstance(exp, (int, float)) or exp <= 0)
+                        pw_cks.append(
+                            {
+                                "name": str(c.get("name") or ""),
+                                "value": str(c.get("value") or ""),
+                                "domain": str(c.get("domain") or ""),
+                                "path": str(c.get("path") or "/"),
+                                "expires": -1 if sess else int(exp),
+                                "httpOnly": bool(c.get("httpOnly")),
+                                "secure": sec,
+                                "sameSite": _norm_ss(c.get("sameSite"), sec, True),
+                            }
+                        )
+                    return json.dumps({"cookies": pw_cks, "origins": origins}, ensure_ascii=False, indent=2) + "\n"
+                if fmt == "json":
+                    arr = []
+                    for c in items:
+                        sec = bool(c.get("secure"))
+                        exp = c.get("expires") or 0
+                        sess = bool(c.get("session")) or (not isinstance(exp, (int, float)) or exp <= 0)
+                        arr.append(
+                            {
+                                "name": str(c.get("name") or ""),
+                                "value": str(c.get("value") or ""),
+                                "domain": str(c.get("domain") or ""),
+                                "path": str(c.get("path") or "/"),
+                                "expires": 0 if sess else int(exp),
+                                "httpOnly": bool(c.get("httpOnly")),
+                                "secure": sec,
+                                "sameSite": _norm_ss(c.get("sameSite"), sec, False),
+                            }
+                        )
+                    return json.dumps(arr, ensure_ascii=False, indent=2) + "\n"
+                lines = ["# Netscape HTTP Cookie File", "# Exported by egfx-browser", ""]
+                for c in items:
+                    clean = lambda x: str(x or "").replace("\t", "").replace("\r", "").replace("\n", "")
+                    dom = clean(c.get("domain"))
+                    ho = bool(c.get("httpOnly"))
+                    sub = "TRUE" if dom.startswith(".") else "FALSE"
+                    dom_col = f"#HttpOnly_{dom}" if ho else dom
+                    path = clean(c.get("path")) or "/"
+                    sec_col = "TRUE" if c.get("secure") else "FALSE"
+                    exp = c.get("expires") or 0
+                    sess = bool(c.get("session")) or (not isinstance(exp, (int, float)) or exp <= 0)
+                    exp_col = "0" if sess else str(int(exp))
+                    lines.append("\t".join([dom_col, sub, path, sec_col, exp_col, clean(c.get("name")), clean(c.get("value"))]))
+                return "\n".join(lines) + "\n"
+
+            rendered = _format_cookies(cks, origs, fmt_norm)
+            if out_file:
+                dest = Path(out_file).expanduser().resolve()
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if os.name == "posix":
+                    fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                            fh.write(rendered)
+                    finally:
+                        try:
+                            os.chmod(str(dest), 0o600)
+                        except OSError:
+                            pass
+                else:
+                    dest.write_text(rendered, encoding="utf-8")
+                return emit_output(
+                    as_json,
+                    f"已导出 {len(cks)} 条 Cookie ({fmt_norm}) 至 {dest} [0600]",
+                    {"path": str(dest), "format": fmt_norm, "count": len(cks), "origins": len(origs)},
+                )
+            if not as_json:
+                sys.stdout.write(rendered)
+                return 0
+            payload: dict[str, Any] = {"format": fmt_norm, "count": len(cks), "cookies": cks}
+            if fmt_norm == "storage-state":
+                payload["storage_state"] = json.loads(rendered)
+            elif fmt_norm == "netscape":
+                payload["text"] = rendered
+            return emit_output(True, "", payload)
+
+        if cmd in ("shot", "pdf"):
+            if not args:
+                raise RpcFail(ERR_USAGE, f"用法: egfx-browser-ctl {cmd} <输出文件路径>", "usage")
+            out_path = str(Path(args[0]).expanduser().resolve())
+            act = "page.screenshot" if cmd == "shot" else "page.pdf"
+            res = ctl.call(
+                "client.perform",
+                {
+                    "target_client": opts["client"],
+                    "session_id": sid,
+                    "tab_id": opts["tab"] or "",
+                    "action": act,
+                    "args": {"path": out_path, "full_page": opts["full_page"]},
+                    "timeout": opts["timeout"],
+                },
+            )
+            return emit_output(as_json, f"已导出至 {out_path}", {"path": out_path, **(res if isinstance(res, dict) else {})})
+
+        if cmd == "remote":
+            sub = args[0] if args else "status"
+            if sub in ("status", "list"):
+                res = ctl.call("remote.status", {})
+                rems = res["remotes"]
+                if not as_json:
+                    if not rems:
+                        print("当前没有活动的远端浏览器连接。")
+                    else:
+                        print(f"共 {len(rems)} 条活动远端连接：")
+                        for r in rems:
+                            tr = r.get("transport") or "ssh"
+                            rtt = r.get("rtt_ms")
+                            eg = r.get("egress_mode") or "split"
+                            fed = "federated" if r.get("has_remote_broker") else "network-only"
+                            print(
+                                f"  {r['host']} [{tr} {rtt}ms, egress={eg}, {fed}] -> {r['proxy']} "
+                                f"(session={r['session_id']} profile={r['profile']})"
+                            )
+                return emit_output(as_json, None, res)
+
+            if sub == "ports":
+                target = args[1] if len(args) > 1 else ""
+                res = ctl.call(
+                    "remote.ports",
+                    {"host": target, "open_port": opts["open_port"]},
+                )
+                ports = res.get("ports") or []
+                if not as_json:
+                    if not ports:
+                        print(f"远端 {res['host']} 当前未检测到监听中的 Web/开发端口。")
+                    else:
+                        print(f"远端 {res['host']} 监听端口 ({len(ports)})：")
+                        for it in ports:
+                            proc = f" ({it['process']})" if it.get("process") else ""
+                            print(f"  {it['url']}  <- {it['bind']}:{it['port']}{proc}")
+                return emit_output(as_json, None, res)
+
+            if sub == "egress":
+                mode = args[1] if len(args) > 1 else "toggle"
+                target = args[2] if len(args) > 2 else ""
+                res = ctl.call("remote.egress", {"mode": mode, "host": target})
+                rem = res["remote"]
+                return emit_output(
+                    as_json,
+                    f"远端 {rem['host']} 分流模式已切换为 {res['egress_mode']}",
+                    res,
+                )
+
+            if sub == "rebind":
+                target = args[1] if len(args) > 1 else ""
+                res = ctl.call("remote.rebind_p2p", {"host": target})
+                return emit_output(
+                    as_json,
+                    f"P2P 本地 UDP 端口已漫游切换至 {res['new_local_udp_port']} (roam_count={res['roam_count']})",
+                    res,
+                )
+
+            if sub in ("disconnect", "stop", "close"):
+                target = "all" if opts["all"] else (args[1] if len(args) > 1 else None)
+                res = ctl.call(
+                    "remote.disconnect",
+                    {"host": target or "", "close_tabs": bool(opts["close_tabs"])},
+                )
+                return emit_output(
+                    as_json,
+                    f"已断开 {res['count']} 条远端连接",
+                    res,
+                )
+
+            if sub == "sync":
+                target = args[1] if len(args) > 1 else ""
+                res = ctl.call("remote.sync", {"host": target})
+                rem = res["remote"]
+                return emit_output(
+                    as_json,
+                    f"已与远端 {rem['host']} 双向同步 {res['synced_tabs']} 个标签（会话 {rem['session_id']}）",
+                    res,
+                )
+
+            if sub == "connect":
+                if len(args) < 2:
+                    raise RpcFail(ERR_USAGE, "用法: egfx-browser-ctl remote [connect] <HOST> [<URL>]", "usage")
+                host = args[1]
+                open_url = args[2] if len(args) > 2 else ""
+            else:
+                host = sub
+                open_url = args[1] if len(args) > 1 else ""
+
+            open_mode = (
+                "none"
+                if opts["no_open"]
+                else ("headless" if opts["headless"] else "auto")
+            )
+            res = ctl.call(
+                "remote.connect",
+                {
+                    "host": host,
+                    "url": open_url,
+                    "ssh_port": opts["ssh_port"],
+                    "session_id": opts["session"],
+                    "remote_session": opts["remote_session"],
+                    "remote_dir": opts["remote_dir"],
+                    "remote_runtime_dir": opts["remote_runtime_dir"],
+                    "remote_store_dir": opts["remote_store_dir"],
+                    "egress_mode": opts["egress"],
+                    "transport": opts["transport"],
+                    "open_mode": open_mode,
+                    "activate": not bool(opts["no_focus"]),
+                    "reconnect": bool(opts["reconnect"]),
+                },
+            )
+            rem = res["remote"]
+            otab = res.get("opened_tab")
+            bdesc = "实时双向会话联邦" if rem.get("has_remote_broker") else "纯网络分流隧道"
+            tr = rem.get("transport") or "ssh"
+            rtt = rem.get("rtt_ms")
+            eg = rem.get("egress_mode") or "split"
+            headline = (
+                f"远端连接已就绪: {rem['host']} [{tr} {rtt}ms, egress={eg}] -> {rem['proxy']} "
+                f"({bdesc}，同步标签={res['synced_tabs']})"
+            )
+            if otab:
+                headline += f"\n已打开 ({otab.get('host_mode')}): {otab.get('url')}"
+            return emit_output(
+                as_json,
+                headline,
+                {
+                    "host": rem["host"],
+                    "proxy": rem["proxy"],
+                    "transport": tr,
+                    "rtt_ms": rtt,
+                    "egress_mode": eg,
+                    "ssh_pid": rem["ssh_pid"],
+                    "session_id": rem["session_id"],
+                    "profile": rem["profile"],
+                    "has_remote_broker": rem["has_remote_broker"],
+                    "reused": res["reused"],
+                    "synced_tabs": res["synced_tabs"],
+                    "tab_id": otab["tab_id"] if otab else None,
+                    "remote": rem,
+                    "opened_tab": otab,
+                },
+            )
+
+        if cmd == "status":
+            sub = args[0] if args else "list"
+            if sub == "list":
+                res = ctl.call(
+                    "activity.list",
+                    {"session_id": opts["session"], "only_blocked": opts["only_blocked"]},
+                )
+                acts = res["activities"]
+                return emit_output(as_json, f"活动标签 {len(acts)} 个", {"count": len(acts), "activities": acts})
+            if sub == "set":
+                tid = args[1] if len(args) > 1 else opts["tab"]
+                res = ctl.call(
+                    "activity.set",
+                    {
+                        "session_id": sid,
+                        "tab_id": tid or "",
+                        "state": opts["state"],
+                        "kind": opts["kind"],
+                        "msg": opts["msg"],
+                        "need_human": opts["need_human"] or (opts["state"] == "blocked"),
+                    },
+                )
+                t = res["tab"]
+                return emit_output(
+                    as_json,
+                    f"标签 {t['tab_id']} 状态已设为 {t['act_state']}",
+                    {"tab_id": t["tab_id"], "state": t["act_state"], "need_human": t["need_human"], "tab": t},
+                )
+            if sub == "resolve":
+                tid = args[1] if len(args) > 1 else opts["tab"]
+                res = ctl.call("activity.resolve", {"session_id": sid, "tab_id": tid or ""})
+                return emit_output(as_json, f"已解除标签 {res['tab_id']} 阻塞状态", res)
+            raise RpcFail(ERR_USAGE, f"未知 status 子命令: {sub}", "usage")
+
+        if cmd == "events":
+            wait_tid = opts["wait_resolved"]
+            sub = ctl.call("events.subscribe", {"since_seq": opts["since"]})
+            # Check if target tab is already resolved before blocking!
+            if wait_tid:
+                tabs_now = ctl.call("tab.list", {})["tabs"]
+                matched = [
+                    t
+                    for t in tabs_now
+                    if t["tab_id"] == wait_tid or t["tab_id"].endswith(wait_tid)
+                ]
+                if matched and not matched[0].get("need_human"):
+                    return emit_output(
+                        as_json,
+                        f"标签 {matched[0]['tab_id']} 已处于非阻塞状态",
+                        {"resolved": True, "tab_id": matched[0]["tab_id"], "url": matched[0]["url"]},
+                    )
+            for ev in sub.get("replayed") or []:
+                if wait_tid and ev["topic"] == "activity.resolved":
+                    etid = str(ev["data"].get("tab_id") or "")
+                    if etid == wait_tid or etid.endswith(wait_tid):
+                        return emit_output(as_json, f"标签 {etid} 已处理完成", ev["data"])
+                if not wait_tid:
+                    print(json.dumps(ev, ensure_ascii=False), flush=True)
+            assert ctl.sock and ctl.rfile
+            ctl.sock.settimeout(opts["timeout"] if wait_tid else None)
+            try:
+                while True:
+                    line = ctl.rfile.readline()
+                    if not line:
+                        break
+                    msg = decode_frame(line)
+                    if msg.get("method") != "event":
+                        continue
+                    ev = msg["params"]
+                    if wait_tid:
+                        if ev["topic"] == "activity.resolved":
+                            etid = str(ev["data"].get("tab_id") or "")
+                            if etid == wait_tid or etid.endswith(wait_tid):
+                                return emit_output(as_json, f"标签 {etid} 已处理完成", ev["data"])
+                    else:
+                        print(json.dumps(ev, ensure_ascii=False), flush=True)
+            except socket.timeout as exc:
+                raise RpcFail(
+                    -32005,
+                    f"等待人工处理标签 {wait_tid} 超时 ({opts['timeout']}s)",
+                    "timeout",
+                    need="human",
+                ) from exc
+            return 0
+
+        raise RpcFail(ERR_USAGE, f"未知命令: {cmd}", "usage", hint="执行 egfx-browser-ctl help 查看支持的命令")
+    except RpcFail as exc:
+        return emit_error(as_json, exc)
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        ctl.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

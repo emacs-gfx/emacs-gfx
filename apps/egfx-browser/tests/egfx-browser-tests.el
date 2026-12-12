@@ -42,6 +42,9 @@
           (egfx-browser-clip-org-file nil)
           (egfx-browser-edit-default-mode #'text-mode)
           (egfx-browser-edit-focus-web-on-commit t)
+          (egfx-browser-server-policy 'disabled)
+          (egfx-browser-remote-control nil)
+          (egfx-browser-status-hook nil)
           (egfx-browser-profile-directory
            (make-temp-file "egfx-browser-test-profile-" t))
           (egfx-browser-profiles-root
@@ -57,6 +60,11 @@
                                 '("*Browser Bookmarks*" "*Browser History*"
                                   "*Browser Tabs*" "*Browser Downloads*"
                                   "*Browser UserScripts*" "*Browser Settings*"
+                                  "*Browser Background Pages*"
+                                  "*Browser Memory Snapshot*"
+                                  "*Browser Page Changes*"
+                                  "*Browser Watched Pages*"
+                                  "*Browser Quick Action*"
                                   "*egfx-browser-info*" "*egfx-browser-permissions*"
                                   "*egfx-browser-cookies*" "*egfx-browser-doctor*"))
                         (string-prefix-p "*Browser Console:" (buffer-name b))
@@ -3635,6 +3643,876 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
           (dolist (b restored) (when (buffer-live-p b) (kill-buffer b))))
         (should (egfx-browser-session-delete "cross-prof"))
         (should-not (member "cross-prof" (egfx-browser-session-list)))))))
+
+(ert-deftest egfx-browser-test-wal-session-v4-switch-fork-and-checkpoints ()
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      (let* ((egfx-browser-auto-save-session t)
+             (b1 (egfx-browser-open "https://docs.example/ch1"))
+             (b2 (egfx-browser-open "https://docs.example/ch2"))
+             (tid1 (plist-get (egfx-browser-state b1) :tab-id)))
+        (should (stringp tid1))
+        (should (string-prefix-p "tab_" tid1))
+        (should (equal (plist-get (egfx-browser-state b1) :session) "default"))
+        ;; Passive `egfx:scroll:' message updates buffer scroll state and WAL store
+        (funcall emit b1 (list :type 'web-message :message "egfx:scroll:24:1280:0.4250"))
+        (let ((st1 (egfx-browser-state b1)))
+          (should (= (plist-get st1 :scroll-x) 24))
+          (should (= (plist-get st1 :scroll-y) 1280))
+          (should (< (abs (- (plist-get st1 :scroll-ratio) 0.425)) 0.001)))
+        (should (= (egfx-browser-session-save "default") 2))
+        ;; Zero-reload fork creates an independent session while keeping live buffers
+        (should (equal (egfx-browser-session-fork "experiment") "experiment"))
+        (should (buffer-live-p b1))
+        (should (buffer-live-p b2))
+        (should (equal (plist-get (egfx-browser-state b1) :session) "experiment"))
+        (should (member "default" (egfx-browser-session-list)))
+        (should (member "experiment" (egfx-browser-session-list)))
+        ;; Closing b2 inside `experiment' does not remove it from `default'
+        (kill-buffer b2)
+        (should (= (egfx-browser-session-save "experiment") 1))
+        (let ((switched (egfx-browser-session-switch "default")))
+          (should (= (length switched) 2))
+          (let* ((rb1 (cl-find-if (lambda (b)
+                                    (equal (plist-get (egfx-browser-state b) :url)
+                                           "https://docs.example/ch1"))
+                                  switched))
+                 (rst1 (and rb1 (egfx-browser-state rb1))))
+            (should rb1)
+            (should (= (plist-get rst1 :scroll-x) 24))
+            (should (= (plist-get rst1 :scroll-y) 1280))
+            ;; Wake lazy background tab via `egfx-browser-reload', then finish load -> `restoreCheckpoint' injected
+            (with-current-buffer rb1 (egfx-browser-reload))
+            (setq calls nil)
+            (funcall emit rb1 (list :type 'nav-changed
+                                    :url "https://docs.example/ch1"
+                                    :loading nil :progress 1.0
+                                    :can-back nil :can-fwd nil))
+            (should (cl-some (lambda (c)
+                               (and (eq (nth 1 c) 'eval-js)
+                                    (string-match-p "restoreCheckpoint"
+                                                    (or (nth 1 (nth 2 c)) ""))))
+                             calls))))))))
+
+(ert-deftest egfx-browser-test-activity-status-bus-and-remote-control ()
+  (egfx-browser-test--with-profile
+    (should (eq (lookup-key egfx-browser-mode-map (kbd "C-c C-c")) #'egfx-browser-tab-resolve-activity))
+    (should (eq (lookup-key egfx-browser-vimium-mode-map (kbd "C-c C-c")) #'egfx-browser-tab-resolve-activity))
+    ;; Redundant experimental modes (detach/attach/tty-graphics) must remain completely absent
+    (dolist (sym '(egfx-browser-tab-detach
+                   egfx-browser-tab-attach
+                   egfx-browser-tty-graphics-view
+                   egfx-browser-tty-native-view))
+      (should-not (fboundp sym)))
+    (dolist (k '("C-c C-d" "C-c C-a" "C-c C-v"))
+      (should-not (commandp (lookup-key egfx-browser-mode-map (kbd k))))
+      (should-not (commandp (lookup-key egfx-browser-vimium-mode-map (kbd k)))))
+    ;; Global keymap must remain completely untouched
+    (dolist (k '("C-c C-c" "M"))
+      (should-not (memq (lookup-key global-map (kbd k))
+                        '(egfx-browser-tab-resolve-activity
+                          egfx-browser-session-menu))))
+    (let* ((events nil)
+           (egfx-browser-status-hook (list (lambda (ev) (push ev events))))
+           (buf (egfx-browser-open "https://sso.example/auth")))
+      (with-current-buffer buf
+        (egfx-browser-tab-set-activity "blocked" "auth" "Scan 2FA QR" t buf)
+        (let ((st (egfx-browser-state buf))
+              (hl (egfx-browser-test--header-line nil buf)))
+          (should (equal (plist-get st :act-state) "blocked"))
+          (should (equal (plist-get st :act-kind) "auth"))
+          (should (equal (plist-get st :act-msg) "Scan 2FA QR"))
+          (should (eq (plist-get st :need-human) t))
+          (should (string-match-p "Scan 2FA QR" hl)))
+        (should (= (length events) 1))
+        (should (eq (plist-get (car events) :need-human) t))
+        ;; Resolve clears `need-human', updates header-line, and notifies status hook
+        (should (egfx-browser-tab-resolve-activity buf))
+        (let ((st2 (egfx-browser-state buf))
+              (hl2 (egfx-browser-test--header-line nil buf)))
+          (should (equal (plist-get st2 :act-state) "idle"))
+          (should-not (plist-get st2 :need-human))
+          (should-not (string-match-p "Scan 2FA QR" hl2)))
+        (should (= (length events) 2))
+        (should-not (plist-get (car events) :need-human)))
+      ;; Remote Control toggle obeys disabled server policy without spawning processes
+      (should (eq (egfx-browser-remote-control-toggle 1) t))
+      (should egfx-browser-remote-control)
+      (should-not (egfx-browser-remote-control-toggle -1))
+      (should-not egfx-browser-remote-control)
+      (let ((srv-st (egfx-browser-server-status)))
+        (should (null (plist-get srv-st :connected)))))))
+
+(ert-deftest egfx-browser-test-local-first-remote-restore-history-and-preload ()
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      ;; 1. Stale broker detector catches missing/old `protocol_rev'
+      (should (egfx-browser--client-broker-stale-p '((version . 1) (pid . 123))))
+      (should-not
+       (egfx-browser--client-broker-stale-p
+        `((protocol_rev . ,egfx-browser--client-min-protocol-rev)
+          (started_at . ,(+ (float-time) 60)))))
+
+      ;; 2. `document-start' preload UserScript covers both `localStorage' and
+      ;;    `__egfx_ss__:' `sessionStorage' BEFORE `load-url' (zero page reload).
+      (let ((pdir (egfx-browser--profile-dir-for "remote-lightos")))
+        (make-directory pdir t)
+        (clrhash egfx-browser--pending-origin-storage)
+        (egfx-browser--stage-remote-storage-origins
+         pdir '((http://127.0.0.1:8088 . ((token . "jwt_live_99")
+                                          (__egfx_ss__:tab_tok . "ss_42")))))
+        (let ((preload (egfx-browser--import-build-profile-storage-preload-js pdir)))
+          (should (string-match-p "jwt_live_99" preload))
+          (should (string-match-p "__egfx_ss__:tab_tok" preload))
+          (should (string-match-p "sessionStorage\\.setItem" preload))
+          (should (string-match-p "__egfxPreloadingStorage=true" preload)))
+        (setq calls nil)
+        (let ((buf (egfx-browser-open-in-profile
+                    "remote-lightos" "http://127.0.0.1:8088/workspace")))
+          (unwind-protect
+              (let ((script-calls
+                     (cl-remove-if-not (lambda (c) (eq (nth 1 c) 'set-user-scripts))
+                                       calls)))
+                (should script-calls)
+                (should (cl-some (lambda (c)
+                                   (string-match-p "jwt_live_99"
+                                                   (or (car (nth 2 c)) "")))
+                                 script-calls))
+                ;; Must load natively via `load-url' (never stripped `load-html')
+                (should (cl-some (lambda (c)
+                                   (and (eq (nth 1 c) 'load-url)
+                                        (equal (car (nth 2 c))
+                                               "http://127.0.0.1:8088/workspace")))
+                                 calls)))
+            (when (buffer-live-p buf) (kill-buffer buf)))))
+
+      ;; 3. Cross-restart per-tab `history_json' virtual Back (`l') & Forward (`r')
+      ;;    plus page-boot `(0, 0)' scroll guard (`egfx-browser--ckpt-guard-until').
+      (let* ((entry '(:tab-id "tab_hist_01"
+                      :url "https://site.example/page-2"
+                      :title "Page 2"
+                      :scroll-x 0
+                      :scroll-y 1280
+                      :scroll-ratio 0.65
+                      :history-json "[{\"url\":\"https://site.example/page-2\",\"title\":\"Page 2\"},{\"url\":\"https://site.example/page-1\",\"title\":\"Page 1\"}]"
+                      :drafts-json "{\"#note\":\"draft text\",\"#role\":\"__sel__:admin:2\"}"
+                      :active t))
+             (rbuf (egfx-browser--open-restored-tab entry nil)))
+        (unwind-protect
+            (with-current-buffer rbuf
+              (should (eq (plist-get (egfx-browser-state rbuf) :can-back) t))
+              (should-not (plist-get (egfx-browser-state rbuf) :can-forward))
+              (should (= (plist-get (egfx-browser-state rbuf) :tab-history-count) 2))
+              ;; Transient page-boot `egfx:scroll:0:0:0.0000' must NOT clobber `1280'
+              (funcall emit rbuf (list :type 'web-message
+                                       :message "egfx:scroll:0:0:0.0000"))
+              (should (= egfx-browser--scroll-y 1280))
+              ;; Pressing Back (`egfx-browser-back') crosses restart boundary to Page 1
+              (setq calls nil)
+              (should (egfx-browser-back))
+              (should (equal egfx-browser--url "https://site.example/page-1"))
+              (should-not egfx-browser--can-back)
+              (should egfx-browser--can-forward)
+              ;; Pressing Back again at oldest page returns nil instead of looping
+              (should-not (egfx-browser-back))
+              ;; Pressing Forward (`egfx-browser-forward') returns to Page 2
+              (should (egfx-browser-forward))
+              (should (equal egfx-browser--url "https://site.example/page-2"))
+              (should egfx-browser--can-back)
+              (should-not egfx-browser--can-forward))
+          (when (buffer-live-p rbuf) (kill-buffer rbuf))))
+
+      ;; 4. Non-destructive remote diff-reconcile preserves unchanged live WebViews
+      ;;    (zero reload), kills remotely closed tabs, and preserves tabs offline.
+      (egfx-browser-session-switch "remote:lightos")
+      (let ((b-keep (egfx-browser--open-restored-tab
+                     '(:tab-id "tab_keep"
+                       :url "https://bilibili.com/"
+                       :title "Old Title"
+                       :profile "remote-lightos"
+                       :active t)
+                     nil))
+            (b-drop (egfx-browser--open-restored-tab
+                     '(:tab-id "tab_drop"
+                       :url "https://closed-on-server.example/"
+                       :title "Closed"
+                       :profile "remote-lightos")
+                     t)))
+        (unwind-protect
+            (progn
+              (setq calls nil)
+              ;; Offline cached reconcile must NOT kill `b-drop' when `remote-tabs' is empty
+              (egfx-browser--reconcile-remote-session-tabs
+               "remote:lightos" "remote-lightos" "socks5h://127.0.0.1:1080"
+               "split" nil t nil)
+              (should (buffer-live-p b-keep))
+              (should (buffer-live-p b-drop))
+              ;; Authoritative online reconcile updates `b-keep' title with ZERO `load-url'
+              ;; reload while killing `b-drop' and adding new remote `tab_new'!
+              (setq calls nil)
+              (egfx-browser--reconcile-remote-session-tabs
+               "remote:lightos" "remote-lightos" "socks5h://127.0.0.1:1080"
+               "split"
+               '(((tab_id . "tab_keep")
+                  (url . "https://bilibili.com/")
+                  (title . "哔哩哔哩")
+                  (profile . "remote-lightos")
+                  (active . t))
+                 ((tab_id . "tab_new")
+                  (url . "https://emacs-china.org/")
+                  (title . "Emacs China")
+                  (profile . "remote-lightos")))
+               nil nil)
+              (should (buffer-live-p b-keep))
+              (should-not (buffer-live-p b-drop))
+              (should (equal (plist-get (egfx-browser-state b-keep) :title) "哔哩哔哩"))
+              ;; Unchanged active tab `b-keep' must NOT have received any `load-url' or `reload'!
+              (should-not (cl-some (lambda (c)
+                                     (memq (nth 1 c) '(load-url reload reload-bypass-cache)))
+                                   calls))
+              (should (buffer-live-p (egfx-browser--client-find-buffer-by-tab-id "tab_new")))
+              ;; 5. Non-ASCII (`·' + Chinese) checkpoint & storage preload must produce
+              ;;    multibyte UTF-8 strings and dispatch `restoreCheckpoint' without error.
+              (with-current-buffer b-keep
+                (setq egfx-browser--scroll-y 1160
+                      egfx-browser--anchor-json "{\"id\":\"sec\",\"h\":\"哔哩哔哩 · 章节\"}"
+                      egfx-browser--drafts-json "{\"#note\":\"中文细粒度草稿 · 测试\"}")
+                (let ((ckpt (egfx-browser--build-restore-checkpoint-json b-keep)))
+                  (should (multibyte-string-p ckpt))
+                  (setq egfx-browser--pending-checkpoint ckpt)
+                  (setq calls nil)
+                  (egfx-browser--handle-native-event
+                   b-keep '(:type nav-changed :url "https://bilibili.com/" :loading nil))
+                  (should (cl-some (lambda (c)
+                                     (let ((js (car-safe (cdr-safe (nth 2 c)))))
+                                       (and (eq (nth 1 c) 'eval-js)
+                                            (stringp js)
+                                            (string-match-p "restoreCheckpoint" js)
+                                            (string-match-p "中文细粒度草稿" js))))
+                                   calls)))))
+          (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers)))
+          (egfx-browser-session-switch "default"))))))
+
+(ert-deftest egfx-browser-test-first-bookmark-open-broker-attach-and-delayed-toast ()
+  "Regression test for first-time bookmark open against a running broker:
+1. Opening the first bookmark when `egfx-browserd' already holds historical
+   `session.synced' events from a previous Emacs session must anchor `last-seq'
+   to `client.hello''s `latest_seq' rather than replaying `since_seq=0' and
+   killing the newly opened bookmark buffer.
+2. Delayed startup session restore toast (`delay > 0') must keep
+   `egfx-browser--session-toast-pending' active so continuous WAL autosave does
+   not wipe the saved SQLite session during the delay window before toast show.
+3. Elisp `egfx-browser--client-code-fingerprint' matches Python
+   `server.protocol.server_code_fingerprint' 1-to-1, and offline restore of a
+   stale `worker'/`headless' entry heals back to `embedded'."
+  (egfx-browser-test--with-profile
+    ;; Seed a saved 2-tab session in SQLite before simulating a fresh Emacs start
+    (let ((s1 (egfx-browser-open "https://prev-one.example/"))
+          (s2 (egfx-browser-open "https://prev-two.example/")))
+      (should (= (egfx-browser-session-save "default") 2))
+      (kill-buffer s1)
+      (kill-buffer s2))
+    (should (null (egfx-browser--all-buffers)))
+
+    ;; Add a bookmark and simulate first-time bookmark open with:
+    ;; - `egfx-browser-auto-save-session' = t
+    ;; - `egfx-browser-restore-session-on-startup' = 'ask
+    ;; - `egfx-browser--startup-session-toast-delay' = 0.15 (delayed timer!)
+    ;; - a pre-existing broker at `latest_seq = 55' holding stale `seq = 40'
+    (egfx-browser-bookmark-add "https://github.com/emacs-gfx" "Emacs GFX")
+    (let ((noninteractive nil)
+          (egfx-browser-auto-save-session t)
+          (egfx-browser--force-continuous-autosave t)
+          (egfx-browser-restore-session-on-startup 'ask)
+          (egfx-browser--startup-session-checked nil)
+          (egfx-browser--startup-session-toast-delay 0.15)
+          (egfx-browser--session-toast-pending nil)
+          (egfx-browser-server-policy 'on-demand)
+          (egfx-browser--client-last-seq 0)
+          (egfx-browser--client-broker-epoch nil)
+          (egfx-browser--client-proc nil)
+          (egfx-browser--client-authed nil)
+          (subscribed-since nil)
+          (toast-timers nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'run-at-time)
+                     (lambda (time repeat fn &rest args)
+                       (if (and (numberp time) (> time 0) (null repeat))
+                           (progn (push (cons fn args) toast-timers) 'mock-timer)
+                         (apply fn args)
+                         'mock-timer)))
+                    ((symbol-function 'egfx-browser--client-ensure-watch-timer)
+                     #'ignore)
+                    ((symbol-function 'egfx-browser--client-read-broker-info)
+                     (lambda ()
+                       `((version . 1)
+                         (protocol_rev . ,egfx-browser--client-min-protocol-rev)
+                         (code_fingerprint . ,(egfx-browser--client-code-fingerprint))
+                         (pid . 42424)
+                         (transport . "unix")
+                         (address . "/tmp/mock-broker.sock")
+                         (token . "tok")
+                         (started_at . 1700000000.0))))
+                    ((symbol-function 'make-network-process)
+                     (lambda (&rest _) 'mock-proc))
+                    ((symbol-function 'process-live-p)
+                     (lambda (p) (eq p 'mock-proc)))
+                    ((symbol-function 'delete-process) #'ignore)
+                    ((symbol-function 'accept-process-output)
+                     (lambda (&rest _) t))
+                    ((symbol-function 'egfx-browser--client-rpc)
+                     (lambda (method params &optional on-ok _on-err)
+                       (pcase method
+                         ("client.hello"
+                          (when on-ok
+                            (funcall on-ok
+                                     `((protocol_rev . ,egfx-browser--client-min-protocol-rev)
+                                       (latest_seq . 55)))))
+                         ("events.subscribe"
+                          (let ((since (alist-get "since_seq" params nil nil #'equal)))
+                            (setq subscribed-since since)
+                            (when on-ok
+                              (funcall on-ok
+                                       `((subscribed . t)
+                                         (latest_seq . 55)
+                                         (resync_required . nil)
+                                         ;; If buggy client passed since_seq=0,
+                                         ;; broker would replay old seq=40 and kill tab!
+                                         (replayed
+                                          . ,(if (<= (or since 0) 0)
+                                                 `[((seq . 40)
+                                                    (topic . "session.synced")
+                                                    (data . ((session_id . "default")
+                                                             (source_client . "cli_old")
+                                                             (tabs . [((tab_id . "tab_old1")
+                                                                       (url . "https://prev-one.example/")
+                                                                       (title . "Prev"))]))))]
+                                               [])))))))))))
+            ;; Perform the exact Hub primary bookmark open action on the FIRST try
+            (let ((bm (car (egfx-browser-bookmark-list))))
+              (should bm)
+              (egfx-browser--hub-perform-action
+               (egfx-browser--hub-primary-action 'bookmarks bm)
+               (selected-window)))
+            ;; 1. Bookmark buffer MUST be live and displayed in selected window on FIRST open!
+            (let ((cur (window-buffer (selected-window))))
+              (should (buffer-live-p cur))
+              (with-current-buffer cur
+                (should (derived-mode-p 'egfx-browser-mode))
+                (should (equal egfx-browser--url "https://github.com/emacs-gfx"))))
+            ;; 2. Client subscribed at `latest_seq = 55', NOT `0'!
+            (should (eql subscribed-since 55))
+            (should (eql egfx-browser--client-last-seq 55))
+            ;; 3. During the 0.15s toast delay window, saved SQLite session is NOT clobbered!
+            (should egfx-browser--session-toast-pending)
+            (let ((on-disk (mapcar (lambda (e) (plist-get e :url))
+                                   (egfx-browser--store-session-load "default"))))
+              (should (equal on-disk
+                             '("https://prev-one.example/" "https://prev-two.example/"))))
+            ;; 4. Dismissing the pending toast flushes the new bookmark tab cleanly to WAL
+            (egfx-browser--session-toast-close)
+            (should-not egfx-browser--session-toast-pending)
+            (let ((flushed (mapcar (lambda (e) (plist-get e :url))
+                                   (egfx-browser--store-session-load "default"))))
+              (should (equal flushed '("https://github.com/emacs-gfx")))))
+        (setq egfx-browser--session-toast-pending nil
+              egfx-browser--client-proc nil
+              egfx-browser--client-authed nil
+              egfx-browser--client-broker-epoch nil
+              egfx-browser--client-last-seq 0)
+        (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers)))))
+
+    ;; 5. Offline restore of stale `worker'/`headless' entry heals to `embedded'
+    (cl-letf (((symbol-function 'egfx-browser--client-read-broker-info)
+               (lambda () nil)))
+      (let ((rbuf (egfx-browser--open-restored-tab
+                   '(:tab-id "tab_stale_wrk"
+                     :url "https://healed.example/"
+                     :title "Healed"
+                     :host-mode "headless"
+                     :owner-client "worker")
+                   t)))
+        (unwind-protect
+            (with-current-buffer rbuf
+              (should (equal egfx-browser--host-mode "embedded"))
+              (should (equal egfx-browser--owner-client ""))
+              (should egfx-browser--pending-load))
+          (when (buffer-live-p rbuf) (kill-buffer rbuf)))))
+
+    ;; 6. Elisp SHA-256 `code_fingerprint' matches Python `server_code_fingerprint' 1:1
+    (when-let* ((py (egfx-browser--client-find-python))
+                (root (egfx-browser--package-root))
+                (el-fp (egfx-browser--client-code-fingerprint root)))
+      (let ((py-fp
+             (string-trim
+              (with-output-to-string
+                (call-process
+                 py nil standard-output nil "-c"
+                 (format "import sys; sys.path.insert(0, %S); from pathlib import Path; from server.protocol import server_code_fingerprint; print(server_code_fingerprint(Path(%S)))"
+                         root root))))))
+        (should (equal el-fp py-fp))))))
+
+(ert-deftest egfx-browser-test-remote-profile-binding-hook-order-and-auth-barrier ()
+  "Regression test for cross-restart remote session tab & login persistence:
+1. `kill-emacs-hook' runs `egfx-browser--session-on-kill-emacs' BEFORE
+   `egfx-browser-server-disconnect' so final tab/cookie flushes reach the broker.
+2. Attaching to `remote:<slug>' binds `egfx-browser--active-profile-name' to
+   `remote-<slug>' so newly opened tabs (`egfx-browser-open' / `t') mount in the
+   remote profile store rather than leaking logins into \"default\".
+3. Closing the final open tab in `remote:<slug>' flushes 0 tabs to SQLite WAL
+   (both v4 `session_tabs' and v3 `sessions') instead of resurrecting it.
+4. `egfx-browser--stage-remote-profile-cookies' enforces a pre-navigation write
+   barrier before `load-url', and `egfx-browser--stage-remote-storage-origins'
+   normalizes JSON alist symbol keys cleanly."
+  (egfx-browser-test--with-profile
+    ;; 1. Verify `kill-emacs-hook' ordering
+    (let ((pos-save (cl-position #'egfx-browser--session-on-kill-emacs kill-emacs-hook))
+          (pos-disc (cl-position #'egfx-browser-server-disconnect kill-emacs-hook)))
+      (should (integerp pos-save))
+      (should (integerp pos-disc))
+      (should (< pos-save pos-disc)))
+
+    ;; 2. Verify automatic remote profile binding & clean revert to "default"
+    (let ((egfx-browser-auto-save-session t)
+          (egfx-browser--force-continuous-autosave t))
+      (egfx-browser-session-switch "remote:lightos")
+      (should (equal (egfx-browser--active-session) "remote:lightos"))
+      (should (equal (egfx-browser--active-profile-name) "remote-lightos"))
+      (let ((b1 (egfx-browser-open "https://logged-in.example/dashboard")))
+        (with-current-buffer b1
+          (should (equal egfx-browser--profile-name "remote-lightos"))
+          (should (string-suffix-p "remote-lightos"
+                                   (directory-file-name egfx-browser--profile-dir))))
+        (should (= (length (egfx-browser--store-session-load "remote:lightos")) 1))
+        ;; 3. Closing the final tab in `remote:lightos' persists 0 tabs (no resurrection)
+        (egfx-browser-close)
+        (should (null (egfx-browser--all-buffers)))
+        (should (null (egfx-browser--store-session-load "remote:lightos"))))
+      (egfx-browser-session-switch "default")
+      (should (equal (egfx-browser--active-profile-name) "default")))
+
+    ;; 4. Verify pre-navigation cookie barrier & JSON symbol-key storage staging
+    (let* ((pdir (egfx-browser--profile-dir-for "remote-lightos"))
+           (call-order nil))
+      (make-directory pdir t)
+      (clrhash egfx-browser--pending-profile-cookies)
+      (clrhash egfx-browser--inflight-cookie-barriers)
+      (clrhash egfx-browser--pending-origin-storage)
+      (egfx-browser--stage-remote-storage-origins
+       pdir '((http://127.0.0.1:8088 . ((token . "jwt_secret_42")))))
+      (should (equal (gethash (egfx-browser--import-storage-key
+                               pdir "http://127.0.0.1:8088")
+                              egfx-browser--pending-origin-storage)
+                     '(("token" . "jwt_secret_42"))))
+      (egfx-browser--stage-remote-profile-cookies
+       pdir [((name . "SID") (value . "v1") (domain . ".example.com")
+              (path . "/") (httpOnly . t) (expires . 0))])
+      (cl-letf (((symbol-function 'egfx-browser--call)
+                 (lambda (_cv method &rest args)
+                   (push (cons method args) call-order)
+                   t)))
+        (egfx-browser-session-switch "remote:lightos")
+        (let ((b2 (egfx-browser-open "https://app.example.com/")))
+          (unwind-protect
+              (let ((methods (mapcar #'car (nreverse call-order))))
+                ;; `set-cookies' MUST precede `load-url'!
+                (should (memq 'set-cookies methods))
+                (should (memq 'load-url methods))
+                (should (< (cl-position 'set-cookies methods)
+                           (cl-position 'load-url methods))))
+            (when (buffer-live-p b2) (kill-buffer b2))
+            (egfx-browser-session-switch "default")))))
+
+    ;; 5. Interactive `egfx-browser-remote-connect' prompts ONLY once (host)
+    ;;    by default so connecting never accidentally opens a stale history URL.
+    (let ((prompts nil)
+          (current-prefix-arg nil))
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (prompt &rest _)
+                   (push prompt prompts)
+                   "lightos"))
+                ((symbol-function 'read-string)
+                 (lambda (prompt &rest _)
+                   (push prompt prompts)
+                   "http://should-not-be-asked")))
+        (let ((spec (cadr (interactive-form #'egfx-browser-remote-connect))))
+          (should (equal (eval spec t) '("lightos" nil "default")))
+          (should (= (length prompts) 1)))))))
+
+(ert-deftest egfx-browser-test-remote-dev-workflow-omnibar-upload-and-downloads ()
+  "Verify remote dev-port Omnibar candidates, auto file-chooser, and remote downloads."
+  (egfx-browser-test--with-profile
+    (let ((egfx-browser--client-remote-health (make-hash-table :test #'equal))
+          (egfx-browser--downloads nil)
+          (egfx-browser--download-seq 0)
+          (egfx-browser--remote-download-key-map (make-hash-table :test #'equal))
+          (rpc-calls nil))
+      (cl-letf (((symbol-function 'egfx-browser--client-read-live-remotes)
+                 (lambda ()
+                   '(((host . "lightos")
+                      (slug . "lightos")
+                      (session_id . "remote:lightos")
+                      (profile . "remote-lightos")
+                      (link_state . "connected")
+                      (proxy . "socks5h://127.0.0.1:1089")
+                      (dev_ports . [((port . 5173)
+                                     (process . "vite")
+                                     (bind . "127.0.0.1")
+                                     (url . "http://localhost:5173"))])))))
+                ((symbol-function 'egfx-browser--client-rpc-sync)
+                 (lambda (method &optional params _timeout)
+                   (push (cons method params) rpc-calls)
+                   (pcase method
+                     ("remote.download_cancel" '((ok . t)))
+                     ("remote.download_start"
+                      '((id . "rdl_auto_1")
+                        (host . "lightos")
+                        (url . "https://huggingface.co/model.bin")
+                        (filename . "model.bin")
+                        (path . "/home/geekinney/Downloads/model.bin")
+                        (state . "started")))
+                     (_ '((ok . t)))))))
+        ;; 1. Omnibar surfaces `[REMOTE lightos:5173 · vite]' candidate
+        (let* ((built (egfx-browser--omnibar-candidates t))
+               (cands (car built))
+               (meta-tbl (cdr built))
+               (hit (cl-find-if (lambda (c) (string-match-p "5173.*lightos" c)) cands)))
+          (should hit)
+          (let ((m (gethash hit meta-tbl)))
+            (should (eq (plist-get m :kind) 'remote-port))
+            (should (= (plist-get m :port) 5173))
+            (should (equal (plist-get m :profile) "remote-lightos"))))
+
+        ;; 2. `auto' file-chooser resolves to `'native' locally and `'emacs' on remote tabs
+        (let ((egfx-browser-file-chooser-style 'auto))
+          (should (eq (egfx-browser--effective-file-chooser-style "default" "default")
+                      'native))
+          (should (eq (egfx-browser--effective-file-chooser-style
+                       "remote-lightos" "remote:lightos")
+                      'emacs)))
+
+        ;; 3. Remote download events populate progress badge, TRAMP path, and remote cancel
+        (let* ((rec (egfx-browser--downloads-record-remote
+                     '((id . "rdl_99")
+                       (host . "lightos")
+                       (url . "https://example.org/weights.safetensors")
+                       (filename . "weights.safetensors")
+                       (path . "/home/geekinney/Downloads/weights.safetensors")
+                       (state . "progress")
+                       (received . 524288)
+                       (total . 1048576))))
+               (gid (plist-get rec :id)))
+          (should (equal (egfx-browser--downloads-active-summary) " ↓1 50%"))
+          (should (equal (egfx-browser--downloads-tramp-or-local-path rec)
+                         "/ssh:lightos:/home/geekinney/Downloads/weights.safetensors"))
+          (should (egfx-browser-download-cancel gid))
+          (should (assoc "remote.download_cancel" rpc-calls)))
+
+        ;; 4. `egfx-browser-remote-download-target' = `'remote' auto-redirects WebView downloads
+        (let ((egfx-browser-remote-download-target 'remote)
+              (canceled-nids nil))
+          (egfx-browser-session-switch "remote:lightos")
+          (let ((rbuf (egfx-browser-open "https://huggingface.co/repo")))
+            (unwind-protect
+                (cl-letf (((symbol-function 'egfx-browser-server-connect) #'ignore)
+                          ((symbol-function 'egfx-browser--export-buffer-cookies-async)
+                           (lambda (_b cb) (funcall cb nil)))
+                          ((symbol-function 'egfx-browser--call)
+                           (lambda (_cv method &rest args)
+                             (when (eq method 'download-cancel)
+                               (push (car args) canceled-nids))
+                             t)))
+                  (setq rpc-calls nil)
+                  (egfx-browser--handle-native-event
+                   rbuf '(:type download-updated
+                          :id 77
+                          :state started
+                          :url "https://huggingface.co/model.bin"
+                          :filename "model.bin"))
+                  (should (equal canceled-nids '(77)))
+                  (should (assoc "remote.download_start" rpc-calls)))
+              (when (buffer-live-p rbuf) (kill-buffer rbuf))
+              (egfx-browser-session-switch "default"))))))))
+
+(ert-deftest egfx-browser-test-l1-l3-web-runtime-kernel-commands-and-keymaps ()
+  "Verify L1-L3 Web Runtime Kernel commands, I/O bus loader, and zero global key pollution."
+  (egfx-browser-test--with-profile
+    ;; 1. Customization & public commands exist without polluting `global-map'
+    (should (boundp 'egfx-browser-memory-auto-index))
+    (dolist (cmd '(egfx-browser-keep-alive-toggle
+                   egfx-browser-process-list
+                   egfx-browser-process-bg
+                   egfx-browser-process-fg
+                   egfx-browser-memory-search
+                   egfx-browser-memory-diff
+                   egfx-browser-watch-add
+                   egfx-browser-watch-list
+                   egfx-browser-syscall-record
+                   egfx-browser-syscall-run))
+      (should (commandp cmd))
+      (should-not (where-is-internal cmd (list (current-global-map)))))
+
+    ;; Productized `M' menu contains zero leaky internal jargon
+    (let ((layout-str (format "%S" (get 'egfx-browser-session-menu 'transient--layout))))
+      (dolist (jargon '("L1-L3" "WebSyscall" "FTS5" "SERVER_LIVE" "Broker & lease"))
+        (should-not (string-search jargon layout-str))))
+
+    ;; 2. `egfx-io-bus.js' lazy bundle loader caches cleanly and registers `page.io_bus'
+    (should (stringp (egfx-browser--io-bus-source)))
+    (should (string-match-p "__egfxIoBus" (egfx-browser--io-bus-source)))
+    (should (functionp (gethash "page.io_bus" egfx-browser--client-action-handlers)))
+
+    ;; 3. Exercise L1 WebProcess (`ps`/`bg`/`fg`) & L3 (`memory`/`watch`/`syscall`) RPC flows
+    (let ((rpc-log nil)
+          (buf (egfx-browser-open "https://docs.example/runtime")))
+      (unwind-protect
+          (cl-letf (((symbol-function 'egfx-browser--export-buffer-cookies-async)
+                     (lambda (_b cb) (funcall cb nil)))
+                    ((symbol-function 'egfx-browser--io-bus-eval)
+                     (lambda (expr _req-clip cb)
+                       (cond
+                        ((string-match-p "startTrace" expr)
+                         (funcall cb t "{\"ok\":true,\"active\":true}"))
+                        ((string-match-p "stopTrace" expr)
+                         (funcall cb t "{\"started_at\":1.0,\"page_url\":\"https://docs.example/runtime\",\"inputs\":[{\"value\":\"rust\"}],\"entries\":[{\"method\":\"GET\",\"url\":\"https://docs.example/api?q=rust\",\"status\":200,\"gesture_epoch\":1}]}"))
+                        ((string-match-p "extract_region" expr)
+                         (funcall cb t "{\"ok\":true,\"text\":\"Build: Passing\",\"anchor\":{\"css_hint\":\"#status\",\"key_label\":\"Build\"}}"))
+                        (t
+                         (funcall cb t "{\"ok\":true,\"url\":\"https://docs.example/runtime\",\"title\":\"Runtime\",\"markdown\":\"# Runtime\",\"blocks\":[]}")))))
+                    ((symbol-function 'egfx-browser--client-rpc-sync)
+                     (lambda (method params &optional _timeout)
+                       (push (cons method params) rpc-log)
+                       (pcase method
+                         ("proc.ps"
+                          `((ok . t) (host . "lightos") (server_live_count . 1)
+                            (processes . [((tab_id . "tab_rt1")
+                                           (title . "Runtime")
+                                           (url . "https://docs.example/runtime")
+                                           (process_state . ((state . "server_live"))))])))
+                         ("proc.bg"
+                          `((ok . t) (host . "lightos")
+                            (tab . ((tab_id . ,(alist-get "tab_id" params nil nil #'equal))
+                                    (url . "https://docs.example/runtime")
+                                    (title . "Runtime")
+                                    (act_state . "working")
+                                    (act_kind . "server-live")))))
+                         ("proc.fg"
+                          `((ok . t) (host . "lightos")
+                            (tab . ((tab_id . ,(alist-get "tab_id" params nil nil #'equal))
+                                    (url . "https://docs.example/runtime")
+                                    (title . "Runtime")
+                                    (act_state . "idle")))))
+                         ("cookies.sync" `((ok . t) (cookies . [])))
+                         ("memory.search"
+                          `((ok . t) (count . 1)
+                            (hits . [((doc_id . 7) (title . "Runtime")
+                                      (url . "https://docs.example/runtime")
+                                      (snippet . "Distributed Web Runtime"))])))
+                         ("memory.diff"
+                          `((ok . t) (older_doc_id . 6) (newer_doc_id . 7)
+                            (changes . [((change . "modified")
+                                         (heading_path . ["Runtime"])
+                                         (before . "v1")
+                                         (after . "v2"))])))
+                         ("watch.add"
+                          `((ok . t) (host . "lightos")
+                            (watcher . ((watch_id . "watch_01") (name . "#status")))))
+                         ("watch.list"
+                          `((ok . t) (count . 1)
+                            (watchers . [((watch_id . "watch_01") (name . "#status")
+                                          (url . "https://docs.example/runtime")
+                                          (interval_sec . 30))])))
+                         ("watch.events" `((ok . t) (count . 0) (events . [])))
+                         ("syscall.compile"
+                          `((ok . t)
+                            (syscall . ((name . "query-docs")
+                                        (params . [((name . "q") (default_value . "rust"))])
+                                        (steps . [((method . "GET"))])))))
+                         ("syscall.run"
+                          `((ok . t) (status . 200) (mode_used . "fast-http")
+                            (elapsed_ms . 12)
+                            (body_json . ((answer . "ok")))))))))
+            (with-current-buffer buf
+              (should (equal (alist-get 'host (egfx-browser-process-list)) "lightos"))
+              ;; Single-key Keep Alive toggle (OFF -> ON -> OFF)
+              (should-not (egfx-browser--keep-alive-p buf))
+              (should (equal (alist-get 'host (egfx-browser-keep-alive-toggle)) "lightos"))
+              (should (egfx-browser--keep-alive-p buf))
+              (should (alist-get 'ok (egfx-browser-keep-alive-toggle)))
+              (should-not (egfx-browser--keep-alive-p buf))
+              ;; Omnibar integrates Page Memory recall dynamically
+              (cl-letf (((symbol-function 'egfx-browser--client-memory-search-fast)
+                         (lambda (q &optional _lim)
+                           (when (string-search "Merkle" q)
+                             '(((doc_id . 7)
+                                (title . "Runtime")
+                                (url . "https://docs.example/runtime")
+                                (snippet . "Merkle block noise masking")
+                                (captured_at . 1700000000.0)))))))
+                (let* ((built (egfx-browser--omnibar-candidates t))
+                       (cands (egfx-browser--omnibar-with-memory
+                               "Merkle" (car built) (cdr built))))
+                  (should (cl-some (lambda (c) (string-search "Merkle" c)) cands))))
+              (should (= (alist-get 'count (egfx-browser-memory-search "Runtime")) 1))
+              (should (= (length (alist-get 'changes (egfx-browser-memory-diff "https://docs.example/runtime"))) 1))
+              (should (equal (alist-get 'watch_id (alist-get 'watcher (egfx-browser-watch-add "#status" 30 "contains:Passing")))
+                             "watch_01"))
+              (should (= (length (alist-get 'watchers (egfx-browser-watch-list))) 1))
+              ;; Two-phase WebSyscall record (start -> stop/compile) + run
+              (should (equal (egfx-browser-syscall-record) '(:recording t)))
+              (should egfx-browser--syscall-recording)
+              (let ((compiled (egfx-browser-syscall-record "query-docs")))
+                (should-not egfx-browser--syscall-recording)
+                (should (equal (alist-get 'name (alist-get 'syscall compiled)) "query-docs")))
+              (let ((ran (egfx-browser-syscall-run "query-docs" '(("q" . "elisp")))))
+                (should (= (alist-get 'status ran) 200))
+                (should (equal (alist-get 'mode_used ran) "fast-http")))))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
+(ert-deftest egfx-browser-test-header-tab-click-minibuffer-and-cg-escape ()
+  (egfx-browser-test--with-profile
+    (let* ((egfx-browser-tab-style 'fixed)
+           (b1 (egfx-browser-open "https://tab-one.example/"))
+           (b2 (egfx-browser-open "https://tab-two.example/"))
+           (win (selected-window)))
+      (unwind-protect
+          (with-current-buffer b2
+            (set-window-buffer win b2)
+            ;; 1. Stray `help-echo' during inactive tab `down-mouse-1' must NOT
+            ;;    terminate `track-mouse' early or drop the real `mouse-1' click.
+            (let* ((hl (egfx-browser-test--header-line win b2))
+                   (tab1-pos (string-match "tab-one" hl))
+                   (tmap (get-text-property tab1-pos 'local-map hl))
+                   (down-cmd (lookup-key tmap [header-line down-mouse-1]))
+                   (down-ev `(down-mouse-1 (,win header-line (40 . 10) 0 nil 0 (0 . 0) nil (0 . 0) (1 . 1))))
+                   (up-ev `(mouse-1 (,win header-line (40 . 10) 0 nil 0 (0 . 0) nil (0 . 0) (1 . 1))))
+                   (queue (list `(help-echo ,(selected-frame) "tooltip" ,win nil 0)
+                                '(focus-in)
+                                up-ev)))
+              (should (functionp down-cmd))
+              (cl-letf (((symbol-function 'read-event)
+                         (lambda (&rest _) (pop queue)))
+                        ((symbol-function 'mouse-pixel-position)
+                         (lambda () (cons (selected-frame) (cons 40 10)))))
+                (funcall down-cmd down-ev))
+              ;; Queue fully consumed including `up-ev', and window switched cleanly to b1.
+              (should (null queue))
+              (should (eq (window-buffer win) b1)))
+            ;; 2. Clicking an inactive tab while this frame's minibuffer is active
+            ;;    aborts the active minibuffer cleanly instead of calling `select-window'
+            ;;    and leaving an orphaned non-selected minibuffer, then switches tabs.
+            (set-window-buffer win b2)
+            (let* ((hl (egfx-browser-test--header-line win b2))
+                   (tab1-pos (string-match "tab-one" hl))
+                   (tmap (get-text-property tab1-pos 'local-map hl))
+                   (down-cmd (lookup-key tmap [header-line down-mouse-1]))
+                   (down-ev `(down-mouse-1 (,win header-line (40 . 10) 0 nil 0 (0 . 0) nil (0 . 0) (1 . 1))))
+                   (up-ev `(mouse-1 (,win header-line (40 . 10) 0 nil 0 (0 . 0) nil (0 . 0) (1 . 1))))
+                   (queue (list up-ev))
+                   (mbw (minibuffer-window (selected-frame)))
+                   (mb-depth 1)
+                   (aborted nil)
+                   (select-during-mb nil)
+                   (deferred nil))
+              (cl-letf (((symbol-function 'read-event)
+                         (lambda (&rest _) (pop queue)))
+                        ((symbol-function 'mouse-pixel-position)
+                         (lambda () (cons (selected-frame) (cons 40 10))))
+                        ((symbol-function 'minibuffer-depth)
+                         (lambda () mb-depth))
+                        ((symbol-function 'active-minibuffer-window)
+                         (lambda () (when (> mb-depth 0) mbw)))
+                        ((symbol-function 'select-window)
+                         (let ((orig (symbol-function 'select-window)))
+                           (lambda (w &optional norecord)
+                             (when (> mb-depth 0)
+                               (setq select-during-mb t))
+                             (funcall orig w norecord))))
+                        ((symbol-function 'run-at-time)
+                         (lambda (_sec _rep fn &rest args)
+                           (setq deferred (lambda () (apply fn args)))
+                           'fake-timer))
+                        ((symbol-function 'abort-recursive-edit)
+                         (lambda ()
+                           (setq aborted t mb-depth 0)
+                           (throw 'test-abort 'aborted))))
+                (should (eq (catch 'test-abort (funcall down-cmd down-ev) 'no-abort)
+                            'aborted))
+                (should aborted)
+                (should-not select-during-mb)
+                (should (functionp deferred))
+                (funcall deferred)
+                (should (eq (window-buffer win) b1))))
+            ;; 3a. In `fixed' tab style, clicking the active tab does NOT open the
+            ;;     URL minibuffer (only `O' / `s-l' edits URL), while still aborting
+            ;;     any active minibuffer cleanly.
+            (set-window-buffer win b2)
+            (let* ((hl (egfx-browser-test--header-line win b2))
+                   (tab2-pos (string-match "tab-two" hl))
+                   (amap (get-text-property tab2-pos 'local-map hl))
+                   (click-cmd (lookup-key amap [header-line mouse-1]))
+                   (sgl-ev `(mouse-1 (,win header-line (140 . 10) 0 nil 0 (0 . 0) nil (0 . 0) (1 . 1))))
+                   (edit-calls 0))
+              (should (functionp click-cmd))
+              (cl-letf (((symbol-function 'egfx-browser-edit-url)
+                         (lambda () (interactive) (cl-incf edit-calls))))
+                (funcall click-cmd sgl-ev)
+                (should (= edit-calls 0))))
+            ;; 3b. In `compact' style (address pill), double-clicking the active URL
+            ;;     pill does NOT invoke `egfx-browser-edit-url', and single-clicking
+            ;;     while URL edit is already open dismisses the URL minibuffer cleanly.
+            (set-window-buffer win b2)
+            (setq egfx-browser--title "TabTwo")
+            (let* ((egfx-browser-tab-style 'compact)
+                   (hl (egfx-browser-test--header-line win b2))
+                   (tab2-pos (string-match "TabTwo" hl))
+                   (amap (get-text-property tab2-pos 'local-map hl))
+                   (click-cmd (lookup-key amap [header-line mouse-1]))
+                   (dbl-ev `(double-mouse-1 (,win header-line (140 . 10) 0 nil 0 (0 . 0) nil (0 . 0) (1 . 1))))
+                   (sgl-ev `(mouse-1 (,win header-line (140 . 10) 0 nil 0 (0 . 0) nil (0 . 0) (1 . 1))))
+                   (edit-calls 0)
+                   (mbw (minibuffer-window (selected-frame)))
+                   (aborted nil)
+                   (deferred nil))
+              (should (functionp click-cmd))
+              (cl-letf (((symbol-function 'egfx-browser-edit-url)
+                         (lambda () (interactive) (cl-incf edit-calls))))
+                (funcall click-cmd dbl-ev)
+                (should (= edit-calls 0)))
+              (let ((egfx-browser--editing-url b2))
+                (cl-letf (((symbol-function 'minibuffer-depth) (lambda () 1))
+                          ((symbol-function 'active-minibuffer-window) (lambda () mbw))
+                          ((symbol-function 'run-at-time)
+                           (lambda (_sec _rep fn &rest args)
+                             (setq deferred (lambda () (apply fn args)))
+                             'fake-timer))
+                          ((symbol-function 'abort-recursive-edit)
+                           (lambda ()
+                             (setq aborted t)
+                             (throw 'test-abort 'aborted)))
+                          ((symbol-function 'egfx-browser-edit-url)
+                           (lambda () (interactive) (cl-incf edit-calls))))
+                  (should (eq (catch 'test-abort (funcall click-cmd sgl-ev) 'no-abort)
+                              'aborted))
+                  (should aborted)
+                  (should (null deferred))
+                  (should (= edit-calls 0)))))
+            ;; 4. Pressing `C-g' (`egfx-browser-quit-or-clear-find') inside a browser
+            ;;    buffer while an orphaned minibuffer is active aborts the minibuffer.
+            (set-window-buffer win b2)
+            (let ((mbw (minibuffer-window (selected-frame)))
+                  (aborted nil))
+              (cl-letf (((symbol-function 'minibuffer-depth) (lambda () 1))
+                        ((symbol-function 'active-minibuffer-window) (lambda () mbw))
+                        ((symbol-function 'abort-recursive-edit)
+                         (lambda ()
+                           (setq aborted t)
+                           (throw 'test-abort 'aborted))))
+                (should (eq (catch 'test-abort (egfx-browser-quit-or-clear-find) 'no-abort)
+                            'aborted))
+                (should aborted))))
+        (when (buffer-live-p b2) (kill-buffer b2))
+        (when (buffer-live-p b1) (kill-buffer b1))))))
 
 ;; ---------------------------------------------------------------------------
 ;; P1 fixes: HTTP Auth security (#23), CodeMirror 5/6 Edit (#24), Clipping (#28)

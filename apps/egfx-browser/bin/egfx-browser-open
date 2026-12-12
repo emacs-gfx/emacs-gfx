@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Zero-space `$BROWSER` / `xdg-open` launcher forwarding URLs and local files to `egfx-browser`."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+CTL_BIN = Path(__file__).resolve().with_name("egfx-browser-ctl")
+
+
+def main(argv: list[str]) -> int:
+    targets: list[str] = []
+    bg = False
+    session = os.environ.get("EGFX_BROWSER_SESSION", "").strip()
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            targets.extend(argv[i + 1 :])
+            break
+        if a in ("--bg", "--background"):
+            bg = True
+        elif a in ("--session",) and i + 1 < len(argv):
+            session = argv[i + 1]
+            i += 1
+        elif a.startswith("-") and not Path(a).exists():
+            # Ignore generic browser flags passed by CLI wrappers (`--new-tab`, `--new-window`, etc.)
+            pass
+        else:
+            targets.append(a)
+        i += 1
+
+    if not targets:
+        sys.stderr.write("用法: BROWSER=egfx-browser-open <command> 或 egfx-browser-open <URL|FILE>...\n")
+        return 2
+
+    cmd = [sys.executable, str(CTL_BIN), "open"]
+    if session:
+        cmd += ["--session", session]
+    if bg:
+        cmd.append("--bg")
+    cmd += targets
+    os.execv(sys.executable, cmd)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

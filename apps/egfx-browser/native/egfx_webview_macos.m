@@ -24,12 +24,15 @@
 #import <WebKit/WebKit.h>
 #import <objc/message.h>
 
+#include <fcntl.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "egfx_webview_internal.h"
 #include "egfx_webview_common.h"
@@ -442,11 +445,16 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 static void
 egfx_macos_apply_proxy (WKWebsiteDataStore *store, const char *proxy_str)
 {
-	if (!store || !proxy_str || !proxy_str[0])
+	if (!store)
 		return;
 	if (@available(macOS 14.0, *)) {
 		if (![store respondsToSelector:@selector(setProxyConfigurations:)])
 			return;
+		if (!proxy_str || !proxy_str[0]) {
+			if (store.proxyConfigurations && store.proxyConfigurations.count > 0)
+				store.proxyConfigurations = nil;
+			return;
+		}
 		if (strcmp(proxy_str, "direct") == 0) {
 			store.proxyConfigurations = @[];
 			return;
@@ -456,8 +464,9 @@ egfx_macos_apply_proxy (WKWebsiteDataStore *store, const char *proxy_str)
 		if (!u || !u.host || u.host.length == 0)
 			return;
 		NSString *scheme = [u.scheme lowercaseString] ?: @"http";
+		BOOL is_socks = [scheme isEqualToString:@"socks5"] || [scheme isEqualToString:@"socks5h"];
 		NSInteger port_val = u.port ? [u.port integerValue]
-			: ([scheme isEqualToString:@"socks5"] ? 1080
+			: (is_socks ? 1080
 			   : ([scheme isEqualToString:@"https"] ? 443 : 8080));
 		char port_buf[16];
 		snprintf(port_buf, sizeof port_buf, "%ld", (long) port_val);
@@ -468,7 +477,7 @@ egfx_macos_apply_proxy (WKWebsiteDataStore *store, const char *proxy_str)
 		if (!ep)
 			return;
 		nw_proxy_config_t pc = nil;
-		if ([scheme isEqualToString:@"socks5"] || [scheme isEqualToString:@"socks5h"]) {
+		if (is_socks) {
 			pc = nw_proxy_config_create_socksv5(ep);
 		} else if ([scheme isEqualToString:@"https"]) {
 			nw_protocol_options_t tls = nw_tls_create_options();
@@ -562,11 +571,17 @@ static void egfx_wv_emit_download (egfx_wv_t *wv, EgfxWKDownloadItem *item,
    EgfxWKWebView subclass: focus KVO + clipboard & Emacs-escape key routing
    ------------------------------------------------------------------------- */
 
+@interface NSObject (EgfxHostWindowDelegate)
+- (void)egfxHostReturnFocus;
+- (void)egfxHostFocusLocationBar;
+@end
+
 @interface EgfxWKWebView : WKWebView
 @property (nonatomic, assign) egfx_wv_t *owner;
 @property (nonatomic, unsafe_unretained) NSWindow *observedWindow;
 @property (nonatomic, assign) BOOL observingWindow;
 - (BOOL)egfxIsFocusedInWindow;
+- (BOOL)egfxInStandaloneHost;
 - (BOOL)egfxInExternalFullscreen;
 - (void)egfxDetachWindowObserver;
 @end
@@ -1328,7 +1343,9 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 	}
 	/* Reject programmatic focus hijacks (<input autofocus> / JS el.focus())
 	   while Emacs owns keyboard mode (`allow_web_focus == false'), except when
-	   WebKit reparented the view into an external HTML5 fullscreen window. */
+	   hosted inside standalone `egfx-browser-host' or external fullscreen. */
+	if ([wv->webview egfxInStandaloneHost])
+		wv->allow_web_focus = true;
 	if (focused && !wv->allow_web_focus) {
 		if ([wv->webview egfxInExternalFullscreen]) {
 			wv->allow_web_focus = true;
@@ -1358,7 +1375,7 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 			}
 		}
 	}
-	if (!focused)
+	if (!focused && ![wv->webview egfxInStandaloneHost])
 		wv->allow_web_focus = false;
 	if (focused != wv->last_focused) {
 		wv->last_focused = focused;
@@ -1373,8 +1390,10 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 {
 	if (!self.owner || self.owner->destroyed)
 		return NO;
-	if (self.owner->allow_web_focus)
+	if (self.owner->allow_web_focus || [self egfxInStandaloneHost]) {
+		self.owner->allow_web_focus = true;
 		return [super acceptsFirstResponder];
+	}
 	NSEvent *cev = [NSApp currentEvent];
 	if (cev && cev.window == self.window
 	    && (cev.type == NSEventTypeLeftMouseDown
@@ -1424,6 +1443,13 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 			return YES;
 	}
 	return NO;
+}
+
+- (BOOL)egfxInStandaloneHost
+{
+	NSWindow *win = self.window;
+	return win && win.delegate
+		&& [win.delegate respondsToSelector:@selector(egfxHostReturnFocus)];
 }
 
 - (BOOL)egfxInExternalFullscreen
@@ -1517,7 +1543,7 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 	BOOL has_opt = (mods & NSEventModifierFlagOption) != 0;
 	BOOL has_shift = (mods & NSEventModifierFlagShift) != 0;
 
-	/* Ctrl+g always escapes back to Emacs immediately, discarding active IME preedit. */
+	/* Ctrl+g always escapes back to Emacs/terminal immediately, discarding active IME preedit. */
 	if (has_ctrl && !has_cmd && !has_opt) {
 		NSString *ch = [ev.charactersIgnoringModifiers lowercaseString];
 		if ([ch isEqualToString:@"g"]) {
@@ -1528,23 +1554,48 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 				else if ([self inputContext])
 					[[self inputContext] discardMarkedText];
 			}
-			if (self.owner)
-				self.owner->allow_web_focus = false;
 			[self evaluateJavaScript:[NSString stringWithUTF8String:egfx_wv_escape_active_js(false)]
 			       completionHandler:nil];
-			egfx_macos_restore_emacs_focus(self);
+			if ([self egfxInStandaloneHost]) {
+				[(id) self.window.delegate egfxHostReturnFocus];
+			} else {
+				if (self.owner)
+					self.owner->allow_web_focus = false;
+				egfx_macos_restore_emacs_focus(self);
+			}
 			return YES;
 		}
 	}
 
-	/* Unmodified Esc escapes back to Emacs unless IME is composing text. */
+	/* Unmodified Esc escapes back to Emacs/terminal unless IME is composing text. */
 	if (ev.keyCode == 53 && !has_cmd && !has_ctrl && !has_opt && !has_shift) {
 		if (![self egfxHasMarkedText]) {
-			if (self.owner)
-				self.owner->allow_web_focus = false;
-			[self evaluateJavaScript:[NSString stringWithUTF8String:egfx_wv_escape_active_js(true)]
-			       completionHandler:nil];
-			egfx_macos_restore_emacs_focus(self);
+			if ([self egfxInStandaloneHost]) {
+				NSWindow *hostWin = self.window;
+				[self evaluateJavaScript:
+				 @"(function(){var a=document.activeElement;"
+				  "var ed=!!(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.tagName==='SELECT'||a.isContentEditable));"
+				  "var dlg=!!document.querySelector('dialog[open],[role=\"dialog\"][aria-modal=\"true\"]');"
+				  "if(window.__egfxBridge&&window.__egfxBridge.escapeActive)window.__egfxBridge.escapeActive(true);"
+				  "else if(ed&&a.blur)a.blur();"
+				  "return (ed||dlg)?'1':'0';})()"
+				       completionHandler:^(id res, NSError *err) {
+					(void) err;
+					if (![res isKindOfClass:[NSString class]]
+					    || ![(NSString *) res isEqualToString:@"1"]) {
+						if (hostWin && hostWin.delegate
+						    && [hostWin.delegate respondsToSelector:@selector(egfxHostReturnFocus)]) {
+							[(id) hostWin.delegate egfxHostReturnFocus];
+						}
+					}
+				}];
+			} else {
+				if (self.owner)
+					self.owner->allow_web_focus = false;
+				[self evaluateJavaScript:[NSString stringWithUTF8String:egfx_wv_escape_active_js(true)]
+				       completionHandler:nil];
+				egfx_macos_restore_emacs_focus(self);
+			}
 			return YES;
 		}
 	}
@@ -1584,11 +1635,58 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 			if (act && [NSApp sendAction:act to:nil from:self])
 				return YES;
 
+			if ([self egfxInStandaloneHost]
+			    && ![self egfxInExternalFullscreen]
+			    && ![self egfxHasMarkedText]) {
+				if ([ch isEqualToString:@"l"] && !has_shift) {
+					if ([self.window.delegate respondsToSelector:@selector(egfxHostFocusLocationBar)])
+						[(id) self.window.delegate egfxHostFocusLocationBar];
+					return YES;
+				}
+				if ([ch isEqualToString:@"r"]) {
+					if (has_shift)
+						[self reloadFromOrigin];
+					else
+						[self reload];
+					return YES;
+				}
+				if ([ch isEqualToString:@"["] && !has_shift) {
+					if ([self canGoBack])
+						[self goBack];
+					return YES;
+				}
+				if ([ch isEqualToString:@"]"] && !has_shift) {
+					if ([self canGoForward])
+						[self goForward];
+					return YES;
+				}
+				if ([ch isEqualToString:@"w"] && !has_shift) {
+					[self.window performClose:nil];
+					return YES;
+				}
+				if ([ch isEqualToString:@"="] || [ch isEqualToString:@"+"]) {
+					if (self.owner)
+						egfx_wv_set_zoom(self.owner, fmin(3.0, self.pageZoom + 0.1));
+					return YES;
+				}
+				if ([ch isEqualToString:@"-"] && !has_shift) {
+					if (self.owner)
+						egfx_wv_set_zoom(self.owner, fmax(0.3, self.pageZoom - 0.1));
+					return YES;
+				}
+				if ([ch isEqualToString:@"0"] && !has_shift) {
+					if (self.owner)
+						egfx_wv_set_zoom(self.owner, 1.0);
+					return YES;
+				}
+			}
+
 			/* Route macOS browser chrome chords (Cmd+L/R/F/T/W/B/[/]/{/}/+/-/0/1..9)
 			   back to Emacs so they work seamlessly even inside web inputs. */
 			BOOL is_digit = (ch.length == 1 && [ch characterAtIndex:0] >= '1'
 			                 && [ch characterAtIndex:0] <= '9');
-			if (![self egfxInExternalFullscreen]
+			if (![self egfxInStandaloneHost]
+			    && ![self egfxInExternalFullscreen]
 			    && ![self egfxHasMarkedText]
 			    && (is_digit
 			        || [ch isEqualToString:@"l"]
@@ -1658,6 +1756,10 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 	(void) sender;
 	if ([self egfxIsFocusedInWindow] && ![self egfxInExternalFullscreen]
 	    && ![self egfxHasMarkedText]) {
+		if ([self egfxInStandaloneHost]) {
+			[(id) self.window.delegate egfxHostReturnFocus];
+			return;
+		}
 		if (self.owner)
 			self.owner->allow_web_focus = false;
 		[self evaluateJavaScript:[NSString stringWithUTF8String:egfx_wv_escape_active_js(true)]
@@ -2686,8 +2788,8 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 		} else {
 			cfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
 		}
-		if (cfg_in && cfg_in->proxy && cfg_in->proxy[0])
-			egfx_macos_apply_proxy(cfg.websiteDataStore, cfg_in->proxy);
+		egfx_macos_apply_proxy(cfg.websiteDataStore,
+		                       (cfg_in && cfg_in->proxy) ? cfg_in->proxy : NULL);
 
 		/* Register shared document-start JS bridge and message handler. */
 		WKUserContentController *ucc = cfg.userContentController ?: [[WKUserContentController alloc] init];
@@ -4286,6 +4388,161 @@ egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_p
 			BOOL scrolled = (fabs(sx) >= 0.5 || fabs(sy) >= 0.5);
 			egfx_macos_take_snapshot_rect(live, req_id, nsPath, YES, CGRectMake(0, 0, w, h),
 			                              scrolled, sx, sy);
+		}];
+		return true;
+	}
+}
+
+static uint64_t
+egfx_macos_fast_cgimage_hash (CGImageRef cg)
+{
+	if (!cg)
+		return 0;
+	CGDataProviderRef prov = CGImageGetDataProvider(cg);
+	if (!prov)
+		return 0;
+	CFDataRef data = CGDataProviderCopyData(prov);
+	if (!data)
+		return 0;
+	const uint8_t *p = CFDataGetBytePtr(data);
+	size_t len = (size_t) CFDataGetLength(data);
+	uint64_t h = 14695981039346656037ULL;
+	h ^= (uint64_t) CGImageGetWidth(cg);
+	h *= 1099511628211ULL;
+	h ^= (uint64_t) CGImageGetHeight(cg);
+	h *= 1099511628211ULL;
+	/* Strided 64-bit FNV-1a sampling every 64 bytes across the entire frame (<0.15ms). */
+	size_t i = 0;
+	for (; i + 8 <= len; i += 64) {
+		uint64_t v = 0;
+		memcpy(&v, p + i, 8);
+		h ^= v;
+		h *= 1099511628211ULL;
+	}
+	if (len >= 8) {
+		uint64_t tail = 0;
+		memcpy(&tail, p + (len - 8), 8);
+		h ^= tail;
+		h *= 1099511628211ULL;
+	}
+	CFRelease(data);
+	return h ? h : 1ULL;
+}
+
+bool
+egfx_wv_capture_frame (egfx_wv_t *wv, int64_t req_id,
+                       const char *format, int quality,
+                       int max_width, uint64_t prev_hash,
+                       const char *shm_name)
+{
+	if (!wv || wv->destroyed || !wv->webview || !wv->cbs.on_frame_captured)
+		return false;
+	@autoreleasepool {
+		NSString *nsFmt = [NSString stringWithUTF8String:(format && format[0]) ? format : "jpeg"];
+		NSString *nsShm = (shm_name && shm_name[0]) ? [NSString stringWithUTF8String:shm_name] : nil;
+		int q = (quality >= 10 && quality <= 100) ? quality : 82;
+		EgfxWKDelegate *del = wv->delegate;
+
+		WKSnapshotConfiguration *sc = [[WKSnapshotConfiguration alloc] init];
+		CGFloat scale = (wv->webview.window && wv->webview.window.backingScaleFactor > 0.5)
+			? wv->webview.window.backingScaleFactor : 1.0;
+		if (max_width >= 160) {
+			CGFloat target_pts = (CGFloat) max_width / scale;
+			if (target_pts < 120.0)
+				target_pts = 120.0;
+			sc.snapshotWidth = @(target_pts);
+		} else if (wv->webview.bounds.size.width >= 160.0) {
+			sc.snapshotWidth = @(wv->webview.bounds.size.width / scale);
+		}
+
+		[wv->webview takeSnapshotWithConfiguration:sc
+		                         completionHandler:^(NSImage *image, NSError *error) {
+			egfx_wv_t *live = del.owner;
+			if (!live || live->destroyed || !live->cbs.on_frame_captured)
+				return;
+			if (error || !image) {
+				const char *em = error.localizedDescription
+					? [error.localizedDescription UTF8String] : "Frame capture failed";
+				live->cbs.on_frame_captured(live->cb_ctx, req_id, false,
+				                            [nsFmt UTF8String] ?: "jpeg",
+				                            0, 0, 0, false, NULL, 0, NULL, em ?: "");
+				return;
+			}
+			CGImageRef cg = [image CGImageForProposedRect:NULL context:nil hints:nil];
+			if (!cg) {
+				live->cbs.on_frame_captured(live->cb_ctx, req_id, false,
+				                            [nsFmt UTF8String] ?: "jpeg",
+				                            0, 0, 0, false, NULL, 0, NULL,
+				                            "Missing CGImage");
+				return;
+			}
+			int pw = (int) CGImageGetWidth(cg);
+			int ph = (int) CGImageGetHeight(cg);
+			uint64_t h = egfx_macos_fast_cgimage_hash(cg);
+			if (prev_hash != 0 && h == prev_hash) {
+				live->cbs.on_frame_captured(live->cb_ctx, req_id, true,
+				                            [nsFmt UTF8String] ?: "jpeg",
+				                            pw, ph, h, true, NULL, 0, NULL, "");
+				return;
+			}
+
+			/* Zero-base64 POSIX shared memory fast path for local Kitty / Ghostty. */
+			if ([nsFmt isEqualToString:@"rgba"] && nsShm && nsShm.length > 1) {
+				const char *sname = [nsShm UTF8String];
+				size_t bytes_len = (size_t) pw * (size_t) ph * 4u;
+				shm_unlink(sname);
+				int fd = shm_open(sname, O_CREAT | O_RDWR, 0600);
+				if (fd >= 0 && ftruncate(fd, (off_t) bytes_len) == 0) {
+					void *ptr = mmap(NULL, bytes_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+					if (ptr != MAP_FAILED) {
+						CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+						CGContextRef ctx = CGBitmapContextCreate(
+							ptr, (size_t) pw, (size_t) ph, 8, (size_t) pw * 4u, cs,
+							kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+						if (ctx) {
+							CGContextDrawImage(ctx, CGRectMake(0, 0, pw, ph), cg);
+							CGContextRelease(ctx);
+							CGColorSpaceRelease(cs);
+							munmap(ptr, bytes_len);
+							close(fd);
+							live->cbs.on_frame_captured(live->cb_ctx, req_id, true,
+							                            "rgba-shm", pw, ph, h, false,
+							                            NULL, bytes_len, sname, "");
+							return;
+						}
+						CGColorSpaceRelease(cs);
+						munmap(ptr, bytes_len);
+					}
+					close(fd);
+					shm_unlink(sname);
+				} else if (fd >= 0) {
+					close(fd);
+					shm_unlink(sname);
+				}
+			}
+
+			NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cg];
+			NSData *encoded = nil;
+			const char *out_fmt = "jpeg";
+			if ([nsFmt isEqualToString:@"png"]) {
+				out_fmt = "png";
+				encoded = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+			} else {
+				out_fmt = "jpeg";
+				encoded = [rep representationUsingType:NSBitmapImageFileTypeJPEG
+				                            properties:@{NSImageCompressionFactor: @((double) q / 100.0)}];
+			}
+			if (!encoded || encoded.length == 0) {
+				live->cbs.on_frame_captured(live->cb_ctx, req_id, false,
+				                            out_fmt, pw, ph, h, false,
+				                            NULL, 0, NULL, "Failed to encode frame");
+				return;
+			}
+			live->cbs.on_frame_captured(live->cb_ctx, req_id, true,
+			                            out_fmt, pw, ph, h, false,
+			                            (const uint8_t *) encoded.bytes,
+			                            (size_t) encoded.length,
+			                            NULL, "");
 		}];
 		return true;
 	}

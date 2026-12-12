@@ -368,6 +368,43 @@ Never disturbs an active minibuffer or messages from other commands."
            text)))
   text)
 
+(defun egfx-browser--frame-minibuffer-active-p (&optional window-or-frame)
+  "Return the active minibuffer window if it belongs to WINDOW-OR-FRAME's frame."
+  (let* ((mbw (active-minibuffer-window))
+         (frame (cond
+                 ((window-live-p window-or-frame) (window-frame window-or-frame))
+                 ((frame-live-p window-or-frame) window-or-frame)
+                 (t (selected-frame)))))
+    (when (and (window-live-p mbw)
+               (frame-live-p frame)
+               (eq mbw (minibuffer-window frame)))
+      mbw)))
+
+(defun egfx-browser--run-outside-minibuffer (win fn)
+  "Invoke zero-arg FN cleanly outside any active minibuffer on WIN's frame.
+When no minibuffer is active on WIN's frame, calls FN synchronously.
+Otherwise aborts the active minibuffer via `abort-recursive-edit' before
+running FN on the top-level event loop so clicking browser chrome never
+steals window focus while leaving an orphaned non-selected minibuffer."
+  (if (and (> (minibuffer-depth) 0)
+           (egfx-browser--frame-minibuffer-active-p win))
+      (let ((target-win win)
+            (action fn))
+        (when (functionp action)
+          (run-at-time
+           0 nil
+           (lambda ()
+             (let ((inhibit-quit nil))
+               (if (and (> (minibuffer-depth) 0)
+                        (egfx-browser--frame-minibuffer-active-p target-win))
+                   (egfx-browser--run-outside-minibuffer target-win action)
+                 (condition-case nil
+                     (funcall action)
+                   (quit nil)))))))
+        (abort-recursive-edit))
+    (when (functionp fn)
+      (funcall fn))))
+
 (defun egfx-browser--notify (fmt &rest args)
   "Display a transient browser notification formatted from FMT and ARGS.
 Logs to `*Messages*' as normal and clears the echo area automatically after

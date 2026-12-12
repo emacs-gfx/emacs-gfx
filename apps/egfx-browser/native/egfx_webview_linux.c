@@ -2762,7 +2762,13 @@ lx_apply_proxy_to_mgr (void *mgr, const char *proxy)
 	if (strcmp(proxy, "direct") == 0) {
 		g_wk.wk_data_mgr_set_proxy(mgr, EGFX_WK_PROXY_NO_PROXY, NULL);
 	} else if (g_wk.wk_proxy_settings_new && g_wk.wk_proxy_settings_free) {
-		void *ps = g_wk.wk_proxy_settings_new(proxy, NULL);
+		char norm_buf[512];
+		const char *eff = proxy;
+		if (strncmp(proxy, "socks5h://", 10) == 0) {
+			snprintf(norm_buf, sizeof norm_buf, "socks5://%s", proxy + 10);
+			eff = norm_buf;
+		}
+		void *ps = g_wk.wk_proxy_settings_new(eff, NULL);
 		if (ps) {
 			g_wk.wk_data_mgr_set_proxy(mgr, EGFX_WK_PROXY_CUSTOM, ps);
 			g_wk.wk_proxy_settings_free(ps);
@@ -4570,4 +4576,20 @@ egfx_wv_open_devtools (egfx_wv_t *wv, bool detach)
 	wv->inspector_pending_detach = false;
 	g_wk.wk_inspector_show(insp);
 	return EGFX_WV_DEVTOOLS_OPENED;
+}
+
+bool
+egfx_wv_capture_frame (egfx_wv_t *wv, int64_t req_id,
+                       const char *format, int quality,
+                       int max_width, uint64_t prev_hash,
+                       const char *shm_name)
+{
+	(void) wv;
+	(void) req_id;
+	(void) format;
+	(void) quality;
+	(void) max_width;
+	(void) prev_hash;
+	(void) shm_name;
+	return false;
 }

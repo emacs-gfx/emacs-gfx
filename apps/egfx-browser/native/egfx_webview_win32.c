@@ -3401,7 +3401,13 @@ wv2_format_proxy_arg (const char *raw_proxy, char *out, size_t cap)
 	clean[o] = '\0';
 	if (o == 0)
 		return false;
-	snprintf(out, cap, "--proxy-server=%s", clean);
+	if (strncmp(clean, "socks5h://", 10) == 0) {
+		snprintf(out, cap,
+		         "--proxy-server=socks5://%s --proxy-bypass-list=<-loopback>",
+		         clean + 10);
+	} else {
+		snprintf(out, cap, "--proxy-server=%s", clean);
+	}
 	return true;
 }
 
@@ -5124,4 +5130,20 @@ egfx_wv_open_devtools (egfx_wv_t *wv, bool detach)
 	}
 	return SUCCEEDED(wv->view->lpVtbl->OpenDevToolsWindow(wv->view))
 		? EGFX_WV_DEVTOOLS_OPENED : EGFX_WV_DEVTOOLS_UNAVAILABLE;
+}
+
+bool
+egfx_wv_capture_frame (egfx_wv_t *wv, int64_t req_id,
+                       const char *format, int quality,
+                       int max_width, uint64_t prev_hash,
+                       const char *shm_name)
+{
+	(void) wv;
+	(void) req_id;
+	(void) format;
+	(void) quality;
+	(void) max_width;
+	(void) prev_hash;
+	(void) shm_name;
+	return false;
 }

@@ -26,6 +26,8 @@
 (declare-function egfx-browser-goto "egfx-browser-app" (url-or-query))
 (declare-function egfx-browser-state "egfx-browser-app" (&optional buffer))
 (declare-function egfx-browser--tab-history-entries "egfx-browser-app" ())
+(declare-function egfx-browser--client-memory-search-fast "egfx-browser-client"
+                  (query &optional limit))
 
 (defconst egfx-browser--bookmarks-buffer-name "*Browser Bookmarks*"
   "Buffer name for the interactive bookmarks manager.")
@@ -281,7 +283,39 @@ Return the count of imported bookmarks."
       (with-current-buffer buf
         (when (derived-mode-p 'egfx-browser-history-mode)
           (let* ((saved-id (tabulated-list-get-id))
-                 (items (egfx-browser--store-history-list egfx-browser--history-filter 500)))
+                 (base-items (egfx-browser--store-history-list egfx-browser--history-filter 500))
+                 (items
+                  (if (and (stringp egfx-browser--history-filter)
+                           (>= (string-bytes egfx-browser--history-filter) 3)
+                           (fboundp 'egfx-browser--client-memory-search-fast))
+                      (let ((seen (make-hash-table :test #'equal))
+                            (extra nil))
+                        (dolist (it base-items)
+                          (when-let* ((u (plist-get it :url)))
+                            (puthash u t seen)))
+                        (dolist (h (ignore-errors
+                                     (egfx-browser--client-memory-search-fast
+                                      egfx-browser--history-filter 30)))
+                          (let ((u (or (alist-get 'url h) "")))
+                            (when (and (not (string-empty-p u))
+                                       (not (gethash u seen)))
+                              (puthash u t seen)
+                              (let* ((ttl (or (alist-get 'title h) u))
+                                     (snip (truncate-string-to-width
+                                            (replace-regexp-in-string
+                                             "[ \t\r\n]+" " "
+                                             (string-trim (or (alist-get 'snippet h) "")))
+                                            52 nil nil "…")))
+                                (push (list :url u
+                                            :title (if (string-empty-p snip)
+                                                       (format "[Memory] %s" ttl)
+                                                     (format "[Memory] %s · %s" ttl snip))
+                                            :visit-count 1
+                                            :last-visited (or (alist-get 'captured_at h)
+                                                              (float-time)))
+                                      extra)))))
+                        (append base-items (nreverse extra)))
+                    base-items)))
             (setq tabulated-list-entries
                   (mapcar
                    (lambda (h)

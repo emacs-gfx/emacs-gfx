@@ -73,8 +73,15 @@ typedef struct {
 	                             const char *error);
 	void (*on_cookies_list)(void *ctx, int64_t req_id, bool ok,
 	                        const char *json, const char *error);
+	void (*on_frame_captured)(void *ctx, int64_t req_id, bool ok,
+	                          const char *format, int width, int height,
+	                          uint64_t hash, bool unchanged,
+	                          const uint8_t *bytes, size_t len,
+	                          const char *shm_name, const char *error);
 } egfx_wv_callbacks_t;
 
+#ifndef EGFX_WV_COOKIE_T_DEFINED
+#define EGFX_WV_COOKIE_T_DEFINED
 typedef struct {
 	const char *name;
 	const char *value;
@@ -85,6 +92,7 @@ typedef struct {
 	bool        http_only;
 	const char *same_site;
 } egfx_wv_cookie_t;
+#endif
 
 /* Shared utility helpers implemented in egfx_webview_module.c */
 #define EGFX_WV_NAV_PROGRESS_INTERVAL_SEC 0.12
@@ -169,6 +177,10 @@ bool        egfx_wv_print (egfx_wv_t *wv);
 bool        egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path);
 bool        egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path,
                                 bool full_page);
+bool        egfx_wv_capture_frame (egfx_wv_t *wv, int64_t req_id,
+                                   const char *format, int quality,
+                                   int max_width, uint64_t prev_hash,
+                                   const char *shm_name);
 typedef enum {
 	EGFX_WV_DEVTOOLS_UNAVAILABLE = 0,
 	EGFX_WV_DEVTOOLS_OPENED      = 1,

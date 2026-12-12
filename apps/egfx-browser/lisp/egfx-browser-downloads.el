@@ -22,6 +22,10 @@
 (declare-function egfx-browser--hub-notify-changed "egfx-browser-hub" (section))
 (declare-function egfx-browser--refresh-all-chrome "egfx-browser-app" ())
 (declare-function egfx-browser--canvas-of "egfx-browser-app" (buffer))
+(declare-function egfx-browser--client-rpc-sync "egfx-browser-client"
+                  (method &optional params timeout))
+(declare-function egfx-browser-remote-download "egfx-browser-app"
+                  (&optional url dest-dir filename host))
 
 (defconst egfx-browser--downloads-buffer-name "*Browser Downloads*"
   "Name of the interactive downloads manager buffer.")
@@ -34,6 +38,9 @@
 
 (defvar egfx-browser--download-key-map (make-hash-table :test #'equal)
   "Map `(BUFFER . NATIVE-DL-ID)' to global integer download ID.")
+
+(defvar egfx-browser--remote-download-key-map (make-hash-table :test #'equal)
+  "Map remote download string ID (`rdl_...') to global integer download ID.")
 
 (defvar egfx-browser--downloads-loaded-store nil
   "Store path whose persisted download history was loaded into memory.")
@@ -225,6 +232,84 @@
     (egfx-browser--downloads-refresh-buffer)
     rec))
 
+(defun egfx-browser--downloads-record-remote (data)
+  "Ingest a `remote.download' event alist DATA from a connected Browser Server."
+  (egfx-browser--downloads-ensure-loaded)
+  (let* ((rdl-id (or (alist-get 'id data) ""))
+         (host (or (alist-get 'host data) "remote"))
+         (gid (or (and (not (string-empty-p rdl-id))
+                       (gethash rdl-id egfx-browser--remote-download-key-map))
+                  (let ((next (cl-incf egfx-browser--download-seq)))
+                    (unless (string-empty-p rdl-id)
+                      (puthash rdl-id next egfx-browser--remote-download-key-map))
+                    next)))
+         (raw-st (alist-get 'state data))
+         (state (cond ((symbolp raw-st) raw-st)
+                      ((stringp raw-st) (intern raw-st))
+                      (t 'started)))
+         (url (or (alist-get 'url data) ""))
+         (filename (or (alist-get 'filename data) ""))
+         (rpath (or (alist-get 'path data) ""))
+         (disp-path (if (string-empty-p rpath) "" (format "%s:%s" host rpath)))
+         (received (or (alist-get 'received data) 0))
+         (total (or (alist-get 'total data) -1))
+         (err (or (alist-get 'error data) ""))
+         (now (float-time))
+         (rec (egfx-browser--downloads-find gid))
+         (prev-state (and rec (plist-get rec :state))))
+    (if (and (memq prev-state '(completed failed canceled))
+             (memq state '(started progress)))
+        rec
+      (if rec
+          (progn
+            (unless (string-empty-p url) (plist-put rec :url url))
+            (unless (string-empty-p filename) (plist-put rec :filename filename))
+            (unless (string-empty-p disp-path) (plist-put rec :path disp-path))
+            (unless (string-empty-p rpath) (plist-put rec :remote-path rpath))
+            (plist-put rec :remote-host host)
+            (plist-put rec :remote-id rdl-id)
+            (plist-put rec :received received)
+            (plist-put rec :total total)
+            (plist-put rec :state state)
+            (plist-put rec :error err)
+            (plist-put rec :updated-at now))
+        (setq rec (list :id gid
+                        :remote-id rdl-id
+                        :remote-host host
+                        :remote-path rpath
+                        :private nil
+                        :url url
+                        :filename filename
+                        :path disp-path
+                        :received received
+                        :total total
+                        :state state
+                        :error err
+                        :started-at now
+                        :updated-at now))
+        (push rec egfx-browser--downloads))
+      (when (and (memq state '(completed failed canceled))
+                 (not (memq prev-state '(completed failed canceled))))
+        (ignore-errors (egfx-browser--store-download-save rec)))
+      (unless (eq prev-state state)
+        (pcase state
+          ('started
+           (egfx-browser--notify "Remote downloading on %s: %s..."
+                                 host (if (string-empty-p filename) url filename)))
+          ('completed
+           (egfx-browser--notify "Remote download complete (%s): %s"
+                                 host (if (string-empty-p rpath) filename rpath)))
+          ('failed
+           (egfx-browser--notify "Remote download failed on %s (%s): %s"
+                                 host filename err))
+          ('canceled
+           (egfx-browser--notify "Remote download canceled on %s: %s"
+                                 host filename))))
+      (when (fboundp 'egfx-browser--refresh-all-chrome)
+        (egfx-browser--refresh-all-chrome))
+      (egfx-browser--downloads-refresh-buffer)
+      rec)))
+
 ;; ---------------------------------------------------------------------------
 ;; Public Downloads API & Manager Mode
 ;; ---------------------------------------------------------------------------
@@ -236,6 +321,7 @@
     (define-key map (kbd "j") #'next-line)
     (define-key map (kbd "k") #'previous-line)
     (define-key map (kbd "d") #'egfx-browser-download-dired)
+    (define-key map (kbd "R") #'egfx-browser-download-to-remote)
     (define-key map (kbd "x") #'egfx-browser-download-cancel-at-point)
     (define-key map (kbd "c") #'egfx-browser-download-clear)
     map)
@@ -267,12 +353,22 @@ Return non-nil when the cancel request was delivered."
       (user-error "No download with ID %s" id))
     (unless (memq (plist-get rec :state) '(started progress))
       (user-error "Download %s is already %s" id (plist-get rec :state)))
-    (let* ((buf (plist-get rec :buffer))
+    (let* ((rid (plist-get rec :remote-id))
+           (rhost (plist-get rec :remote-host))
+           (buf (plist-get rec :buffer))
            (nid (plist-get rec :native-id))
            (cv (and (buffer-live-p buf)
                     (fboundp 'egfx-browser--canvas-of)
                     (egfx-browser--canvas-of buf)))
-           (ok (and cv (egfx-browser--call cv 'download-cancel nid))))
+           (ok (if (and (stringp rid) (not (string-empty-p rid)))
+                   (ignore-errors
+                     (alist-get 'ok
+                                (egfx-browser--client-rpc-sync
+                                 "remote.download_cancel"
+                                 `(("host" . ,(or rhost ""))
+                                   ("download_id" . ,rid))
+                                 5.0)))
+                 (and cv (egfx-browser--call cv 'download-cancel nid)))))
       (when ok
         (plist-put rec :state 'canceled)
         (plist-put rec :updated-at (float-time))
@@ -286,15 +382,30 @@ Return non-nil when the cancel request was delivered."
         (egfx-browser--downloads-refresh-buffer))
       (and ok t))))
 
+(defun egfx-browser--downloads-tramp-or-local-path (rec)
+  "Resolve local or `/ssh:HOST:PATH' file path for download plist REC."
+  (let ((rhost (plist-get rec :remote-host))
+        (rpath (plist-get rec :remote-path))
+        (path (plist-get rec :path)))
+    (cond
+     ((and (stringp rhost) (not (string-empty-p rhost))
+           (stringp rpath) (not (string-empty-p rpath)))
+      (format "/ssh:%s:%s" rhost rpath))
+     ((and (stringp path)
+           (string-match "\\`\\([A-Za-z0-9._-]+\\):\\(/.*\\)\\'" path)
+           (not (file-exists-p path)))
+      (format "/ssh:%s:%s" (match-string 1 path) (match-string 2 path)))
+     (t path))))
+
 (defun egfx-browser-download-open ()
-  "Open the downloaded file on the current line in Emacs."
+  "Open the downloaded file on the current line in Emacs (supports remote TRAMP)."
   (interactive)
   (let* ((id (tabulated-list-get-id))
          (rec (and id (egfx-browser--downloads-find id)))
-         (path (and rec (plist-get rec :path))))
+         (path (and rec (egfx-browser--downloads-tramp-or-local-path rec))))
     (unless (and (stringp path) (not (string-empty-p path)))
       (user-error "No downloaded file on this line"))
-    (unless (file-exists-p path)
+    (when (and (not (file-remote-p path)) (not (file-exists-p path)))
       (user-error "Downloaded file no longer exists: %s" path))
     (find-file path)))
 
@@ -303,15 +414,36 @@ Return non-nil when the cancel request was delivered."
   (interactive)
   (let* ((id (tabulated-list-get-id))
          (rec (and id (egfx-browser--downloads-find id)))
-         (path (and rec (plist-get rec :path))))
+         (path (and rec (egfx-browser--downloads-tramp-or-local-path rec))))
     (unless (and (stringp path) (not (string-empty-p path)))
       (user-error "No downloaded file on this line"))
     (let ((dir (file-name-directory path)))
-      (unless (and dir (file-directory-p dir))
+      (when (and (not (file-remote-p (or dir "")))
+                 (not (and dir (file-directory-p dir))))
         (user-error "Directory does not exist: %s" (or dir path)))
       (dired dir)
-      (when (file-exists-p path)
-        (dired-goto-file path)))))
+      (when (or (file-remote-p path) (file-exists-p path))
+        (ignore-errors (dired-goto-file path))))))
+
+(defun egfx-browser-download-to-remote (&optional ask-dir)
+  "Redirect or download the entry at point directly onto the remote Browser Server.
+If the entry at point is an in-progress local download, cancels the local
+download first and hands its URL and cookies off to the remote server.
+With prefix argument ASK-DIR (`C-u'), prompts for the remote destination folder."
+  (interactive "P")
+  (let* ((id (tabulated-list-get-id))
+         (rec (and id (egfx-browser--downloads-find id)))
+         (url (and rec (plist-get rec :url)))
+         (fname (and rec (plist-get rec :filename))))
+    (unless (and rec (stringp url) (string-prefix-p "http" url))
+      (user-error "No HTTP/HTTPS download URL on this line"))
+    (when (and (null (plist-get rec :remote-id))
+               (memq (plist-get rec :state) '(started progress)))
+      (ignore-errors (egfx-browser-download-cancel id)))
+    (let ((dest (when ask-dir
+                  (read-string "Remote destination directory (default ~/Downloads): "
+                               "~/Downloads"))))
+      (egfx-browser-remote-download url dest fname))))
 
 (defun egfx-browser-download-cancel-at-point ()
   "Cancel the active download on the current line."

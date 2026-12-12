@@ -3,6 +3,10 @@
    Copyright (C) 2026  ETAF contributors
    SPDX-License-Identifier: GPL-3.0-or-later  */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "egfx_webview_common.h"
 #include "egfx_webview_scripts.h"
 
@@ -10,6 +14,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#  include <direct.h>
+#  include <sys/stat.h>
+#else
+#  include <sys/stat.h>
+#  include <time.h>
+#  include <unistd.h>
+#endif
 
 /* Parse a strictly non-negative decimal int with no leading whitespace or sign. */
 static bool
@@ -964,7 +981,6 @@ egfx_wv_sb_append_cookie_json (egfx_wv_strbuf_t *sb,
 		return false;
 	return egfx_wv_sb_append_n(sb, tail, (size_t) n);
 }
-
 bool
 egfx_wv_sb_append_cookie_export_json (egfx_wv_strbuf_t *sb,
                                       bool *first,
@@ -1018,4 +1034,292 @@ egfx_wv_sb_append_cookie_export_json (egfx_wv_strbuf_t *sb,
 	if (n < 0 || (size_t) n >= sizeof tail)
 		return false;
 	return egfx_wv_sb_append_n(sb, tail, (size_t) n);
+}
+
+bool
+egfx_wv_parse_scroll_message (const char *msg,
+                              int *out_sx,
+                              int *out_sy,
+                              double *out_ratio)
+{
+	if (!msg || strncmp(msg, "egfx:scroll:", 12) != 0)
+		return false;
+	const char *p = msg + 12;
+	int sx = 0, sy = 0;
+	double ratio = 0.0;
+	if (!parse_nonneg_int(&p, &sx) || *p != ':')
+		return false;
+	p++;
+	if (!parse_nonneg_int(&p, &sy))
+		return false;
+	if (*p == ':') {
+		p++;
+		if (*p < '0' || *p > '9')
+			return false;
+		char *endp = NULL;
+		ratio = strtod(p, &endp);
+		if (!endp || endp == p || *endp != '\0')
+			return false;
+		if (ratio < 0.0)
+			ratio = 0.0;
+		else if (ratio > 1.0)
+			ratio = 1.0;
+	} else if (*p != '\0') {
+		return false;
+	}
+	if (out_sx)
+		*out_sx = sx;
+	if (out_sy)
+		*out_sy = sy;
+	if (out_ratio)
+		*out_ratio = ratio;
+	return true;
+}
+
+size_t
+egfx_wv_parse_cookie_records (char *buf, egfx_wv_cookie_t **out_arr)
+{
+	if (!out_arr)
+		return 0;
+	*out_arr = NULL;
+	if (!buf || !buf[0])
+		return 0;
+	size_t cap = 16;
+	size_t n = 0;
+	egfx_wv_cookie_t *arr = calloc(cap, sizeof *arr);
+	if (!arr)
+		return 0;
+	char *p = buf;
+	while (*p) {
+		char *rec = p;
+		char *rs = strchr(p, '\x1e');
+		if (rs) {
+			*rs = '\0';
+			p = rs + 1;
+		} else {
+			p += strlen(p);
+		}
+		if (!rec[0])
+			continue;
+		char *fields[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
+		int fi = 0;
+		char *fp = rec;
+		while (fi < 8) {
+			fields[fi++] = fp;
+			char *us = strchr(fp, '\x1f');
+			if (!us)
+				break;
+			*us = '\0';
+			fp = us + 1;
+		}
+		if (fi < 3 || !fields[0] || !fields[0][0] || !fields[2] || !fields[2][0])
+			continue;
+		if (n == cap) {
+			size_t ncap = cap * 2;
+			egfx_wv_cookie_t *grown = realloc(arr, ncap * sizeof *arr);
+			if (!grown)
+				break;
+			arr = grown;
+			cap = ncap;
+		}
+		egfx_wv_cookie_t *c = &arr[n++];
+		c->name = fields[0];
+		c->value = fields[1] ? fields[1] : "";
+		c->domain = fields[2];
+		c->path = (fields[3] && fields[3][0]) ? fields[3] : "/";
+		c->expires = (fields[4] && fields[4][0]) ? strtod(fields[4], NULL) : 0.0;
+		c->secure = (fields[5] && fields[5][0] == '1');
+		c->http_only = (fields[6] && fields[6][0] == '1');
+		c->same_site = (fields[7] && fields[7][0]) ? fields[7] : "";
+	}
+	if (n == 0) {
+		free(arr);
+		return 0;
+	}
+	*out_arr = arr;
+	return n;
+}
+
+double
+egfx_wv_now_sec (void)
+{
+#ifdef _WIN32
+	static LARGE_INTEGER freq;
+	if (freq.QuadPart == 0)
+		QueryPerformanceFrequency(&freq);
+	LARGE_INTEGER now;
+	QueryPerformanceCounter(&now);
+	return freq.QuadPart > 0 ? (double) now.QuadPart / (double) freq.QuadPart : 0.0;
+#else
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+		return (double) ts.tv_sec + (double) ts.tv_nsec * 1e-9;
+	return 0.0;
+#endif
+}
+
+const char *
+egfx_wv_default_download_dir (char *buf, size_t cap)
+{
+	if (!buf || cap == 0)
+		return "";
+	buf[0] = '\0';
+#ifdef _WIN32
+	const char *home = getenv("USERPROFILE");
+	if (!home || !home[0])
+		home = getenv("HOME");
+	if (home && home[0])
+		snprintf(buf, cap, "%s\\Downloads", home);
+	else
+		snprintf(buf, cap, ".");
+#else
+	const char *home = getenv("HOME");
+	if (home && home[0])
+		snprintf(buf, cap, "%s/Downloads", home);
+	else
+		snprintf(buf, cap, "/tmp");
+#endif
+	return buf;
+}
+
+static void
+egfx_cmn_mkdirs (const char *path)
+{
+	if (!path || !path[0])
+		return;
+	char tmp[1024];
+	snprintf(tmp, sizeof tmp, "%s", path);
+	size_t len = strlen(tmp);
+	if (len == 0)
+		return;
+	while (len > 1 && (tmp[len - 1] == '/' || tmp[len - 1] == '\\'))
+		tmp[--len] = '\0';
+	for (char *p = tmp + 1; *p; p++) {
+		if (*p == '/' || *p == '\\') {
+			char saved = *p;
+			*p = '\0';
+#ifdef _WIN32
+			if (!(p - tmp == 2 && tmp[1] == ':'))
+				_mkdir(tmp);
+#else
+			mkdir(tmp, 0755);
+#endif
+			*p = saved;
+		}
+	}
+#ifdef _WIN32
+	_mkdir(tmp);
+#else
+	mkdir(tmp, 0755);
+#endif
+}
+
+static bool
+egfx_cmn_path_exists (const char *path)
+{
+	if (!path || !path[0])
+		return false;
+#ifdef _WIN32
+	int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+	if (n <= 0)
+		return false;
+	wchar_t *w = malloc((size_t) n * sizeof(wchar_t));
+	if (!w)
+		return false;
+	MultiByteToWideChar(CP_UTF8, 0, path, -1, w, n);
+	DWORD attr = GetFileAttributesW(w);
+	free(w);
+	return attr != INVALID_FILE_ATTRIBUTES;
+#else
+	struct stat st;
+	return stat(path, &st) == 0;
+#endif
+}
+
+void
+egfx_wv_sanitize_filename (const char *in, char *out, size_t cap)
+{
+	if (!out || cap == 0)
+		return;
+	out[0] = '\0';
+	if (!in || !in[0]) {
+		snprintf(out, cap, "download");
+		return;
+	}
+	const char *base = in;
+	for (const char *p = in; *p; p++) {
+		if (*p == '/' || *p == '\\')
+			base = p + 1;
+	}
+	size_t pos = 0;
+	for (const char *p = base; *p && pos + 1 < cap; p++) {
+		unsigned char c = (unsigned char) *p;
+		if (c < 0x20 || c == '/' || c == '\\' || c == ':'
+		    || c == '*' || c == '?' || c == '"' || c == '<'
+		    || c == '>' || c == '|') {
+			out[pos++] = '_';
+		} else {
+			out[pos++] = (char) c;
+		}
+	}
+	out[pos] = '\0';
+	while (pos > 0 && (out[pos - 1] == ' ' || out[pos - 1] == '.'))
+		out[--pos] = '\0';
+	if (pos == 0 || strcmp(out, ".") == 0 || strcmp(out, "..") == 0)
+		snprintf(out, cap, "download");
+}
+
+char *
+egfx_wv_make_unique_path (const char *dir, const char *suggested_name)
+{
+	char d_buf[1024];
+	const char *use_dir = (dir && dir[0]) ? dir : egfx_wv_default_download_dir(d_buf, sizeof d_buf);
+	egfx_cmn_mkdirs(use_dir);
+
+	char clean[256];
+	egfx_wv_sanitize_filename(suggested_name, clean, sizeof clean);
+
+	char stem[256];
+	char ext[128];
+	ext[0] = '\0';
+	const char *dot = strrchr(clean, '.');
+	if (dot && dot != clean && strlen(dot) < sizeof(ext) - 16) {
+		const char *prev = NULL;
+		if (dot - clean >= 4 && strncmp(dot - 4, ".tar", 4) == 0 && (dot - 4) != clean)
+			prev = dot - 4;
+		const char *split = prev ? prev : dot;
+		size_t slen = (size_t) (split - clean);
+		if (slen >= sizeof stem) slen = sizeof(stem) - 1;
+		memcpy(stem, clean, slen);
+		stem[slen] = '\0';
+		snprintf(ext, sizeof ext, "%s", split);
+	} else {
+		snprintf(stem, sizeof stem, "%s", clean);
+	}
+
+#ifdef _WIN32
+	const char sep = '\\';
+#else
+	const char sep = '/';
+#endif
+	size_t dlen = strlen(use_dir);
+	bool has_sep = (dlen > 0 && (use_dir[dlen - 1] == '/' || use_dir[dlen - 1] == '\\'));
+
+	size_t cap = dlen + sizeof(clean) + 64;
+	char *candidate = malloc(cap);
+	if (!candidate)
+		return NULL;
+
+	snprintf(candidate, cap, "%s%s%s", use_dir, has_sep ? "" : (sep == '\\' ? "\\" : "/"), clean);
+	if (!egfx_cmn_path_exists(candidate))
+		return candidate;
+
+	for (int i = 1; i < 10000; i++) {
+		snprintf(candidate, cap, "%s%s%s (%d)%s",
+		         use_dir, has_sep ? "" : (sep == '\\' ? "\\" : "/"),
+		         stem, i, ext);
+		if (!egfx_cmn_path_exists(candidate))
+			return candidate;
+	}
+	return candidate;
 }

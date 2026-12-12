@@ -34,13 +34,21 @@
                  (const :tag "Bottom side window (default transient)" side-window))
   :group 'egfx-browser)
 
+(declare-function egfx-mesh "egfx-mesh" ())
+(declare-function egfx-mesh-shell "egfx-mesh" (&optional node name cwd))
+(declare-function egfx-mesh-find-file "egfx-mesh" (node path &optional line col))
+(declare-function egfx-mesh-rg "egfx-mesh" (query &optional node dir glob))
+(declare-function egfx-mesh-inbox "egfx-mesh" ())
+(declare-function egfx-mesh-open-cockpit "egfx-mesh" ())
+
 (defconst egfx-browser--menu-prefixes
   '(egfx-browser-menu
     egfx-browser-vimium-menu
     egfx-browser-session-menu
     egfx-browser-privacy-menu
-    egfx-browser-tools-menu)
-  "Transient prefix commands owned by `egfx-browser'.")
+    egfx-browser-tools-menu
+    egfx-mesh)
+  "Transient prefix commands rendered in `egfx-browser''s floating card.")
 
 (defvar egfx-browser--menu-frame nil
   "Currently active child frame displaying an `egfx-browser' transient menu.")
@@ -402,37 +410,118 @@ centering, and revealing it in a single atomic paint."
 
 (defun egfx-browser--menu-tab-style-label ()
   "Return dynamic label for switching `egfx-browser-tab-style'."
-  (format "Switch tab UI style [%s]" egfx-browser-tab-style))
+  (format "Tab bar [%s]" egfx-browser-tab-style))
 
 (defun egfx-browser--menu-header-line-label ()
   "Return dynamic label for toggling top header bar visibility."
   (with-current-buffer (egfx-browser--menu-target-buffer)
-    (format "Header bar [%s, tab]"
+    (format "Header bar [%s]"
             (if (and (boundp 'egfx-browser--show-header-line)
                      egfx-browser--show-header-line)
                 "shown"
               "hidden"))))
 
+(defun egfx-browser--menu-remote-control-label ()
+  "Return dynamic label for toggling `egfx-browser-remote-control'."
+  (format "AI / CLI access [%s]"
+          (if (and (boundp 'egfx-browser-remote-control)
+                   egfx-browser-remote-control)
+              "ON"
+            "OFF")))
+
+(defun egfx-browser--menu-active-remote ()
+  "Return active connected remote host alist for the target buffer, or nil."
+  (with-current-buffer (egfx-browser--menu-target-buffer)
+    (or (and (fboundp 'egfx-browser--active-online-remote-entry)
+             (egfx-browser--active-online-remote-entry (current-buffer)))
+        (and (fboundp 'egfx-browser--client-read-live-remotes)
+             (car (egfx-browser--client-read-live-remotes))))))
+
+(defun egfx-browser--menu-remote-connected-p ()
+  "Return non-nil when at least one remote host link is currently active."
+  (and (egfx-browser--menu-active-remote) t))
+
+(defun egfx-browser--menu-remote-label ()
+  "Return dynamic label for connecting or inspecting active remote host."
+  (if-let* ((rem (egfx-browser--menu-active-remote))
+            (host (alist-get 'host rem)))
+      (let ((rtt (alist-get 'rtt_ms rem)))
+        (if (numberp rtt)
+            (format "Remote [%s, %dms]" host (round rtt))
+          (format "Remote [%s, connected]" host)))
+    "Connect remote host..."))
+
+(defun egfx-browser--menu-remote-route-label ()
+  "Return dynamic label showing active remote network routing mode."
+  (let* ((rem (egfx-browser--menu-active-remote))
+         (em (or (and rem (alist-get 'egress_mode rem)) "split")))
+    (format "Network route [%s]" em)))
+
+(defun egfx-browser--menu-keep-alive-label ()
+  "Return dynamic label showing 24/7 Keep Alive state for current tab."
+  (with-current-buffer (egfx-browser--menu-target-buffer)
+    (if (and (fboundp 'egfx-browser--keep-alive-p)
+             (egfx-browser--keep-alive-p (current-buffer)))
+        (if-let* ((rem (egfx-browser--menu-active-remote))
+                  (host (alist-get 'host rem)))
+            (format "Keep alive 24/7 [ON, %s]" host)
+          "Keep alive 24/7 [ON]")
+      "Keep alive 24/7 [OFF]")))
+
+(defun egfx-browser--menu-quick-action-label ()
+  "Return dynamic label showing quick-action recording state."
+  (with-current-buffer (egfx-browser--menu-target-buffer)
+    (if (and (boundp 'egfx-browser--syscall-recording)
+             egfx-browser--syscall-recording)
+        "Save quick action [REC]"
+      "Record quick action")))
+
 ;; ---------------------------------------------------------------------------
-;; Sub-menus (Direct Prefixes: `M' Tabs & Sessions, `A' Privacy, `G' Tools)
+;; Sub-menus (Direct Prefixes: `M' Workspace/Remote/Memory, `A' Privacy, `G' Tools)
 ;; ---------------------------------------------------------------------------
 
 (transient-define-prefix egfx-browser-session-menu ()
-  "Manage `egfx-browser' tab UI styles and global tab sessions (direct prefix `M')."
-  [["Tab UI Layout (M ...)"
+  "Manage workspaces, remote hosts, page memory, and background automation (`M')."
+  [["Workspace & Remote (M ...)"
+    ("c" egfx-browser-remote-connect
+     :description egfx-browser--menu-remote-label)
+    ("e" egfx-browser-remote-egress-toggle
+     :description egfx-browser--menu-remote-route-label
+     :if egfx-browser--menu-remote-connected-p)
+    ("F" "Open remote file..." egfx-browser-remote-open-file
+     :if egfx-browser--menu-remote-connected-p)
+    ("D" "Download to remote..." egfx-browser-remote-download
+     :if egfx-browser--menu-remote-connected-p)
+    ("x" "Disconnect remote" egfx-browser-remote-disconnect
+     :if egfx-browser--menu-remote-connected-p)
+    ("S" "Switch workspace" egfx-browser-session-switch)
+    ("f" "Duplicate workspace" egfx-browser-session-fork)
     ("y" egfx-browser-tab-style-set
      :description egfx-browser--menu-tab-style-label)
-    ("b" "Toggle vertical sidebar (s-b)" egfx-browser-sidebar-toggle)
-    ("p" "Open Browser Hub (Tabs/B/H/D)" egfx-browser-hub)
+    ("b" "Toggle sidebar (s-b)" egfx-browser-sidebar-toggle)
     ("h" egfx-browser-toggle-header-line
-     :description egfx-browser--menu-header-line-label)
-    ("<" "Move tab left ([ T / M-S-<left>)" egfx-browser-tab-move-left)
-    (">" "Move tab right (] T / M-S-<right>)" egfx-browser-tab-move-right)]
-   ["Tab Sessions (URL layout, global)"
-    ("s" "Save current tabs as session" egfx-browser-session-save)
-    ("r" "Restore saved session (lazy)" egfx-browser-session-restore)
-    ("l" "List saved sessions" egfx-browser-session-list)
-    ("d" "Delete a saved session" egfx-browser-session-delete)]]
+     :description egfx-browser--menu-header-line-label)]
+   ["Keep Alive, Memory & Actions"
+    ("g" egfx-browser-keep-alive-toggle
+     :description egfx-browser--menu-keep-alive-label)
+    ("P" "Background pages" egfx-browser-process-list)
+    ("/" "Search page memory" egfx-browser-memory-search)
+    ("=" "Changes since last visit" egfx-browser-memory-diff)
+    ("w" "Watch page changes" egfx-browser-watch-add)
+    ("W" "Watched pages" egfx-browser-watch-list)
+    ("a" egfx-browser-syscall-record
+     :description egfx-browser--menu-quick-action-label)
+    ("A" "Run quick action" egfx-browser-syscall-run)
+    ("R" egfx-browser-remote-control-toggle
+     :description egfx-browser--menu-remote-control-label)]
+   ["Terminal, Files & Cockpit"
+    :if (lambda () (or (fboundp 'egfx-mesh) (not (null (locate-library "egfx-mesh")))))
+    ("m" "Unified Mesh Hub..." egfx-mesh)
+    ("t" "Open terminal" egfx-mesh-shell)
+    ("E" "Edit file..." egfx-mesh-find-file)
+    ("s" "Search code (rg)..." egfx-mesh-rg)
+    ("i" "Attention Inbox" egfx-mesh-inbox)
+    ("d" "120 FPS Cockpit" egfx-mesh-open-cockpit)]]
   (interactive)
   (egfx-browser--menu-setup 'egfx-browser-session-menu))
 
@@ -568,7 +657,7 @@ centering, and revealing it in a single atomic paint."
      ("y l" "Store Org link" egfx-browser-org-store-link)
      ("&" "Open external browser" egfx-browser-open-external))
     ;; 5: Sub-Menus & Tools
-    (("M" "Tab UI & Sessions..." egfx-browser-session-menu)
+    (("M" "Workspace, Remote & Memory..." egfx-browser-session-menu)
      ("A" egfx-browser-privacy-menu :description egfx-browser--menu-privacy-label)
      ("g G" "Export / DevTools / Scripts..." egfx-browser-tools-menu)
      ("," "Settings & site overrides" egfx-browser-settings)
@@ -630,7 +719,7 @@ centering, and revealing it in a single atomic paint."
      ("y l" "Store Org link" egfx-browser-org-store-link)
      ("&" "Open external browser" egfx-browser-open-external))
     ;; 5: Sub-Menus & Tools
-    (("M" "Tab UI & Sessions..." egfx-browser-session-menu)
+    (("M" "Workspace, Remote & Memory..." egfx-browser-session-menu)
      ("A" egfx-browser-privacy-menu :description egfx-browser--menu-privacy-label)
      ("G" "Export / DevTools / Scripts..." egfx-browser-tools-menu)
      ("," "Settings & site overrides" egfx-browser-settings)

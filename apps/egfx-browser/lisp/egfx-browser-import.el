@@ -884,11 +884,44 @@ Returns plist `(:format SYM :cookies LIST :origins ALIST)'."
    cookies
    "\x1e"))
 
-(defun egfx-browser--import-hydrate-origin-js (pairs)
-  "Build JavaScript setting localStorage key/value PAIRS safely."
-  (let ((json (json-serialize (vconcat (mapcar (lambda (kv) (vector (car kv) (cdr kv))) pairs)))))
-    (format "(function(){var a=%s,n=0;for(var i=0;i<a.length;i++){try{localStorage.setItem(a[i][0],a[i][1]);n++;}catch(e){}}return String(n);})()"
-            json)))
+(defun egfx-browser--import-hydrate-origin-js (pairs &optional expected-origin)
+  "Build JavaScript setting missing or changed web storage PAIRS safely."
+  (let ((json (decode-coding-string
+               (json-serialize
+                (vconcat (mapcar (lambda (kv) (vector (car kv) (cdr kv))) pairs)))
+               'utf-8))
+        (orig-check (if (and (stringp expected-origin) (not (string-empty-p expected-origin)))
+                        (format "if(!location||location.origin.toLowerCase()!==%s)return \"SKIP\";"
+                                (decode-coding-string
+                                 (json-serialize (downcase expected-origin))
+                                 'utf-8))
+                      "")))
+    (format "(function(){%svar a=%s,n=0;window.__egfxPreloadingStorage=true;try{for(var i=0;i<a.length;i++){try{var k=a[i][0],v=a[i][1];if(k.indexOf(\"__egfx_ss__:\")===0){var sk=k.slice(12);if(sessionStorage.getItem(sk)!==v){sessionStorage.setItem(sk,v);n++;}}else if(localStorage.getItem(k)!==v){localStorage.setItem(k,v);n++;}}catch(e){return \"SKIP\";}}}finally{window.__egfxPreloadingStorage=false;}return String(n);})()"
+            orig-check json)))
+
+(defun egfx-browser--import-build-profile-storage-preload-js (profile-dir)
+  "Build a `document-start' UserScript preloading staged web storage.
+Populates `localStorage' and `__egfx_ss__:' `sessionStorage' entries for
+PROFILE-DIR at millisecond 0 before SPA framework scripts execute."
+  (if (or (null profile-dir)
+          (<= (hash-table-count egfx-browser--pending-origin-storage) 0))
+      ""
+    (let ((pdir (expand-file-name profile-dir))
+          (origin-map (make-hash-table :test #'equal)))
+      (maphash
+       (lambda (key pairs)
+         (when (and (consp key)
+                    (equal (car key) pdir)
+                    (stringp (cdr key))
+                    pairs)
+           (puthash (downcase (cdr key))
+                    (vconcat (mapcar (lambda (kv) (vector (car kv) (cdr kv))) pairs))
+                    origin-map)))
+       egfx-browser--pending-origin-storage)
+      (if (<= (hash-table-count origin-map) 0)
+          ""
+        (format "(function(){try{if(!location||!location.origin)return;var m=%s,a=m[location.origin.toLowerCase()];if(!a)return;window.__egfxPreloadingStorage=true;try{for(var i=0;i<a.length;i++){var k=a[i][0],v=a[i][1];if(k.indexOf(\"__egfx_ss__:\")===0){var sk=k.slice(12);if(sessionStorage.getItem(sk)!==v)sessionStorage.setItem(sk,v);}else if(localStorage.getItem(k)!==v)localStorage.setItem(k,v);}}finally{window.__egfxPreloadingStorage=false;}}catch(e){window.__egfxPreloadingStorage=false;}})();"
+                (decode-coding-string (json-serialize origin-map) 'utf-8))))))
 
 (defun egfx-browser--import-storage-key (profile-dir origin)
   "Build profile-isolated key for pending `localStorage' hydration."
@@ -896,7 +929,8 @@ Returns plist `(:format SYM :cookies LIST :origins ALIST)'."
         (or (egfx-browser--import-url-origin origin) origin)))
 
 (defun egfx-browser--import-maybe-hydrate-origin (buffer url)
-  "Hydrate any pending `storageState' `localStorage' for URL in BUFFER once."
+  "Hydrate any pending `storageState' `localStorage' for URL in BUFFER once.
+Returns non-nil when pending origin storage was found and dispatched."
   (when (and (> (hash-table-count egfx-browser--pending-origin-storage) 0)
              (buffer-live-p buffer))
     (with-current-buffer buffer
@@ -907,13 +941,16 @@ Returns plist `(:format SYM :cookies LIST :origins ALIST)'."
                (key (and orig (egfx-browser--import-storage-key pdir orig)))
                (pairs (and key (gethash key egfx-browser--pending-origin-storage))))
           (when pairs
-            (remhash key egfx-browser--pending-origin-storage)
             (egfx-browser-eval-js
-             (egfx-browser--import-hydrate-origin-js pairs)
-             (lambda (ok _val)
-               (when (and ok (buffer-live-p buffer))
-                 (with-current-buffer buffer
-                   (egfx-browser-reload t)))))))))))
+             (egfx-browser--import-hydrate-origin-js pairs orig)
+             (lambda (ok val)
+               (when (and ok (stringp val) (not (equal val "SKIP")))
+                 (remhash key egfx-browser--pending-origin-storage)
+                 (when (and (buffer-live-p buffer)
+                            (> (string-to-number val) 0))
+                   (with-current-buffer buffer
+                     (egfx-browser-reload t))))))
+            t))))))
 
 (defun egfx-browser--import-target-buffer ()
   "Return a live non-private `egfx-browser' buffer for the active profile.
@@ -955,7 +992,8 @@ persistence.  Optional CALLBACK is called as `(CALLBACK OK COUNT ERROR)'."
                  egfx-browser--pending-origin-storage))
       (let* ((wire (egfx-browser--import-encode-wire cookies))
              (n (length cookies))
-             (cur-orig (egfx-browser--import-url-origin egfx-browser--url))
+             (cur-orig (and (or origins reload)
+                            (egfx-browser--import-url-origin egfx-browser--url)))
              (cur-key (and cur-orig (egfx-browser--import-storage-key pdir cur-orig)))
              (cur-ls (and cur-key (gethash cur-key egfx-browser--pending-origin-storage)))
              (req-id (setq egfx-browser--next-cookie-req-id
@@ -971,12 +1009,13 @@ persistence.  Optional CALLBACK is called as `(CALLBACK OK COUNT ERROR)'."
              (finish
               (lambda (ok count err)
                 (if (and ok cur-ls (buffer-live-p buffer))
-                    (progn
-                      (remhash cur-key egfx-browser--pending-origin-storage)
-                      (with-current-buffer buffer
-                        (egfx-browser-eval-js
-                         (egfx-browser--import-hydrate-origin-js cur-ls)
-                         (lambda (_ok _val) (funcall do-reload)))))
+                    (with-current-buffer buffer
+                      (egfx-browser-eval-js
+                       (egfx-browser--import-hydrate-origin-js cur-ls cur-orig)
+                       (lambda (jok jval)
+                         (when (and jok (stringp jval) (not (equal jval "SKIP")))
+                           (remhash cur-key egfx-browser--pending-origin-storage))
+                         (funcall do-reload))))
                   (when ok (funcall do-reload)))
                 (when (functionp callback)
                   (funcall callback ok count err))

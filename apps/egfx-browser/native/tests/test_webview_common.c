@@ -157,6 +157,12 @@ test_parse_state (void)
 	CHECK(m.as.state.user_initiated == true);
 	CHECK(m.as.state.widget == false);
 
+	CHECK(egfx_wv_parse_web_message("egfx:st:1011", &m) == EGFX_WV_MSG_STATE);
+	CHECK(m.as.state.editable == true);
+	CHECK(m.as.state.selection == false);
+	CHECK(m.as.state.user_initiated == true);
+	CHECK(m.as.state.widget == true);
+
 	/* Colon-separated forms */
 	CHECK(egfx_wv_parse_web_message("egfx:st:1:0", &m) == EGFX_WV_MSG_STATE);
 	CHECK(m.as.state.editable == true);
@@ -173,6 +179,12 @@ test_parse_state (void)
 	CHECK(egfx_wv_parse_web_message("egfx:st:0:0:1:1", &m) == EGFX_WV_MSG_STATE);
 	CHECK(m.as.state.editable == false);
 	CHECK(m.as.state.selection == false);
+	CHECK(m.as.state.user_initiated == true);
+	CHECK(m.as.state.widget == true);
+
+	CHECK(egfx_wv_parse_web_message("egfx:st:0:1:1:1", &m) == EGFX_WV_MSG_STATE);
+	CHECK(m.as.state.editable == false);
+	CHECK(m.as.state.selection == true);
 	CHECK(m.as.state.user_initiated == true);
 	CHECK(m.as.state.widget == true);
 
@@ -432,8 +444,7 @@ test_domain_matching_and_cookie_json (void)
 		CHECK(strcmp(sb.buf, want) == 0);
 	}
 	egfx_wv_sb_free(&sb);
-
-	/* Full cookie export JSON (includes value & sameSite) */
+	/* Full cookie export JSON (includes value & sameSite) & record parser */
 	egfx_wv_sb_init(&sb);
 	first = true;
 	CHECK(egfx_wv_sb_append(&sb, "["));
@@ -452,6 +463,24 @@ test_domain_matching_and_cookie_json (void)
 		CHECK(strstr(sb.buf, "\"valueLen\":7") != NULL);
 	}
 	egfx_wv_sb_free(&sb);
+
+	char raw_ck[] =
+		"sid\x1f" "sec_val\x1f" ".example.com\x1f" "/\x1f" "1900000000\x1f" "1\x1f" "1\x1f" "Lax\x1e"
+		"theme\x1f" "dark\x1f" "example.com\x1f" "/app\x1f" "0\x1f" "0\x1f" "0\x1f";
+	egfx_wv_cookie_t *parsed_ck = NULL;
+	size_t nck = egfx_wv_parse_cookie_records(raw_ck, &parsed_ck);
+	CHECK(nck == 2 && parsed_ck != NULL);
+	if (nck == 2 && parsed_ck) {
+		CHECK(strcmp(parsed_ck[0].name, "sid") == 0);
+		CHECK(strcmp(parsed_ck[0].value, "sec_val") == 0);
+		CHECK(strcmp(parsed_ck[0].domain, ".example.com") == 0);
+		CHECK(parsed_ck[0].secure && parsed_ck[0].http_only);
+		CHECK(strcmp(parsed_ck[0].same_site, "Lax") == 0);
+		CHECK(strcmp(parsed_ck[1].name, "theme") == 0);
+		CHECK(strcmp(parsed_ck[1].value, "dark") == 0);
+		CHECK(!parsed_ck[1].secure && !parsed_ck[1].http_only);
+	}
+	free(parsed_ck);
 }
 
 static void
@@ -510,6 +539,39 @@ test_parse_caret_and_im_rect (void)
 	CHECK(r.x == 120 && r.y == 80 && r.w == 2 && r.h == 22);
 }
 
+static void
+test_scroll_and_checkpoint_bridge (void)
+{
+	int sx = -1, sy = -1;
+	double ratio = -1.0;
+	CHECK(egfx_wv_parse_scroll_message("egfx:scroll:0:1240:0.4250", &sx, &sy, &ratio));
+	CHECK(sx == 0 && sy == 1240);
+	CHECK(ratio > 0.4249 && ratio < 0.4251);
+
+	CHECK(egfx_wv_parse_scroll_message("egfx:scroll:48:900", &sx, &sy, &ratio));
+	CHECK(sx == 48 && sy == 900 && ratio == 0.0);
+
+	CHECK(egfx_wv_parse_scroll_message("egfx:scroll:10:20:1.5", NULL, NULL, &ratio));
+	CHECK(ratio == 1.0);
+
+	CHECK(!egfx_wv_parse_scroll_message(NULL, &sx, &sy, &ratio));
+	CHECK(!egfx_wv_parse_scroll_message("egfx:scroll:", &sx, &sy, &ratio));
+	CHECK(!egfx_wv_parse_scroll_message("egfx:scroll:10", &sx, &sy, &ratio));
+	CHECK(!egfx_wv_parse_scroll_message("egfx:scroll:-1:20", &sx, &sy, &ratio));
+	CHECK(!egfx_wv_parse_scroll_message("egfx:scroll:10:20:abc", &sx, &sy, &ratio));
+	CHECK(!egfx_wv_parse_scroll_message("egfx:hover:https://x", &sx, &sy, &ratio));
+
+	size_t len = 0;
+	char *js = egfx_wv_build_bootstrap_js(&len);
+	CHECK(js != NULL && len > 1000);
+	if (js) {
+		CHECK(strstr(js, "egfx:scroll:") != NULL);
+		CHECK(strstr(js, "captureCheckpoint") != NULL);
+		CHECK(strstr(js, "restoreCheckpoint") != NULL);
+	}
+	free(js);
+}
+
 int
 main (void)
 {
@@ -524,6 +586,7 @@ main (void)
 	test_scheme_policy();
 	test_popup_classification();
 	test_domain_matching_and_cookie_json();
+	test_scroll_and_checkpoint_bridge();
 
 	printf("test_webview_common: %d passed, %d failed\n", g_passed, g_failed);
 	return g_failed == 0 ? 0 : 1;

@@ -2357,6 +2357,40 @@
     if (mode === 'reader-emacs') {
       var rData = extractArticleData(liveDoc, url);
       var blocks = extractReaderBlocks(rData.contentHtml, rData.url, liveDoc);
+      if (blocks.length === 0 && liveDoc && liveDoc.body) {
+        var rawText = (liveDoc.body.innerText || liveDoc.body.textContent || '') + '';
+        var rawLines = rawText.split(/\r?\n/);
+        for (var li = 0; li < rawLines.length && blocks.length < 200; li++) {
+          var ln = rawLines[li].replace(/\s+/g, ' ').trim();
+          if (ln) blocks.push({ tag: 'p', text: ln, links: [] });
+        }
+      }
+      var seenLinks = {};
+      for (var bi = 0; bi < blocks.length; bi++) {
+        var blks = blocks[bi] && blocks[bi].links;
+        if (blks) {
+          for (var lj = 0; lj < blks.length; lj++) {
+            if (blks[lj] && blks[lj].href) seenLinks[blks[lj].href] = true;
+          }
+        }
+      }
+      var navLinks = [];
+      if (liveDoc && liveDoc.querySelectorAll) {
+        var anchors = liveDoc.querySelectorAll('a[href]');
+        for (var ai = 0; ai < anchors.length && navLinks.length < 60; ai++) {
+          var aEl = anchors[ai];
+          var rawHref = (aEl.getAttribute('href') || '').trim();
+          if (!rawHref || rawHref === '#' || /^#(?!\/|!)/.test(rawHref) || /^javascript:/i.test(rawHref)) continue;
+          var absHref = '';
+          try { absHref = new URL(rawHref, rData.url || url || undefined).href; } catch (e) { absHref = rawHref; }
+          if (!/^https?:\/\//i.test(absHref) || seenLinks[absHref]) continue;
+          var aTxt = ((aEl.innerText || aEl.textContent || aEl.getAttribute('aria-label') || aEl.getAttribute('title') || '') + '')
+            .replace(/\s+/g, ' ').trim().slice(0, 120);
+          if (!aTxt) continue;
+          seenLinks[absHref] = true;
+          navLinks.push({ href: absHref, text: aTxt });
+        }
+      }
       return JSON.stringify({
         active: false,
         title: rData.title,
@@ -2364,7 +2398,8 @@
         published: rData.published,
         site: rData.site,
         url: rData.url,
-        blocks: blocks
+        blocks: blocks,
+        navLinks: navLinks
       });
     }
 
