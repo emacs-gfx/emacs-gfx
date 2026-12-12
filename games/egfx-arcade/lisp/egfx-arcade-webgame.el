@@ -70,12 +70,13 @@ and retain persistent `localStorage'/`IndexedDB' saves across Emacs restarts."
     (:id "townscaper"
      :title "Townscaper"
      :engine webgl
+     :demo t
      :genre (:en "Island Builder" :zh "海岛建造")
      :url "https://oskarstalberg.com/Townscaper/"
-     :summary (:en "Click on calm water to build colorful coastal towns with automatic arches, roofs, and lighthouses"
-               :zh "在海面上点击砌筑彩色小镇，算法自动衔接屋檐、拱桥与灯塔")
-     :goal (:en "Click on the sea to conjure cozy European cottages, stone bridges, courtyards, and lighthouses that snap together organically."
-            :zh "在平静海面上点击建造欧式小屋、拱桥、灯塔与庭院，建筑细节自动生长衔接。")
+     :summary (:en "Official web demo (oskarstalberg.com): click on calm water to build colorful coastal towns (full game on Steam)"
+               :zh "官方免费网页试玩版（Demo）：在海面上点击砌筑彩色小镇，自动衔接屋檐、拱桥与灯塔（完整版在 Steam）")
+     :goal (:en "Official online web demo: click on the sea to conjure cozy coastal cottages, bridges, and lighthouses (full version on Steam)."
+            :zh "官方在线免费试玩版：在平静海面上点击建造欧式小屋、拱桥与灯塔（网格范围受限，完整版在 Steam 售卖）。")
      :controls (((:en "Left Click" :zh "左键") . (:en "Build Block" :zh "建造方块"))
                 ((:en "Right Click" :zh "右键") . (:en "Remove Block" :zh "拆除方块"))
                 ((:en "Drag" :zh "拖拽") . (:en "Orbit Camera" :zh "旋转视角"))
@@ -136,12 +137,13 @@ and retain persistent `localStorage'/`IndexedDB' saves across Emacs restarts."
     (:id "shapez"
      :title "shapez"
      :engine html5
+     :demo t
      :genre (:en "Factory Puzzle" :zh "工厂解谜")
      :url "https://shapez.io/"
-     :summary (:en "Extract geometric shapes and design automated conveyor, cutter, rotator, and painter factories"
-               :zh "几何图形开采与流水线自动化解谜，搭建传送带与加工机器")
-     :goal (:en "Mine shapes, lay conveyor belts, and build cutting, rotating, and painting pipelines delivering targets to the central hub."
-            :zh "开采几何图形、搭建传送带与切割、旋转、染色流水线，持续向中央枢纽交付目标图形。")
+     :summary (:en "Official web demo (shapez.io): extract shapes and design automated conveyor, cutter, rotator, and painter factories (full game on Steam)"
+               :zh "官方免费网页试玩版（Demo）：开采几何图形并搭建传送带与加工流水线（免费试玩前 7 关，完整版在 Steam）")
+     :goal (:en "Official online web demo: mine shapes and build cutting, rotating, and painting pipelines (full version on Steam)."
+            :zh "官方在线免费试玩版：开采几何图形并搭建传送带与切割、旋转、染色流水线（完整版在 Steam 售卖）。")
      :controls (((:en "Arrows / Drag" :zh "方向键 / 拖拽") . (:en "Pan Canvas" :zh "平移画布"))
                 ((:en "Scroll" :zh "滚轮") . (:en "Zoom Map" :zh "缩放地图"))
                 ((:en "L / R Click" :zh "左键 / 右键") . (:en "Place / Delete" :zh "放置 / 拆除"))
@@ -232,6 +234,7 @@ and retain persistent `localStorage'/`IndexedDB' saves across Emacs restarts."
 
 (defvar-local egfx-arcade--wg-title nil)
 (defvar-local egfx-arcade--wg-engine nil)
+(defvar-local egfx-arcade--wg-demo nil)
 (defvar-local egfx-arcade--wg-server-root nil)
 (defvar-local egfx-arcade--wg-muted nil)
 (defvar-local egfx-arcade--wg-goal nil)
@@ -616,6 +619,10 @@ their curated manifest instead of duplicating as a separate `local/*' entry."
 (defun egfx-arcade--wg-header-line ()
   "Render restrained product-grade HUD in `header-line' for webgame viewport."
   (let ((title (or egfx-arcade--wg-title "WebGame"))
+        (demo-tag (when egfx-arcade--wg-demo
+                    (concat " "
+                            (propertize (egfx-game-t "[Web Demo]" "[网页试玩]")
+                                        'face '(:foreground "#7dd3fc")))))
         (sep (propertize "  │  " 'face 'shadow))
         (mute-lbl (if egfx-arcade--wg-muted
                       (egfx-game-t "Muted" "静音")
@@ -623,6 +630,7 @@ their curated manifest instead of duplicating as a separate `local/*' entry."
     (concat
      "  "
      (propertize title 'face '(:weight bold :foreground "#f8fafc"))
+     (or demo-tag "")
      sep
      (egfx-game-shell-hl-button
       (egfx-game-t "Focus" "聚焦")
@@ -691,10 +699,10 @@ their curated manifest instead of duplicating as a separate `local/*' entry."
         (force-mode-line-update))
     (remove-hook 'kill-buffer-hook #'egfx-arcade--wg-cleanup t)))
 
-(defun egfx-arcade--wg-launch (url title engine &optional server-root goal controls game-id)
+(defun egfx-arcade--wg-launch (url title engine &optional server-root goal controls game-id demo)
   "Open URL titled TITLE for ENGINE in a chromeless WebGame buffer.
-Optional SERVER-ROOT, GOAL, CONTROLS, and GAME-ID configure local server,
-popup guide, and `egfx-game-shell' session registration."
+Optional SERVER-ROOT, GOAL, CONTROLS, GAME-ID, and DEMO configure local
+server, popup guide, `egfx-game-shell' session registration, and demo badge."
   (unless (require 'egfx-browser nil t)
     (user-error "%s"
                 (egfx-game-t
@@ -708,6 +716,7 @@ popup guide, and `egfx-game-shell' session registration."
       (rename-buffer (generate-new-buffer-name (format "*egfx-webgame: %s*" title)))
       (setq egfx-arcade--wg-title title
             egfx-arcade--wg-engine engine
+            egfx-arcade--wg-demo (and demo t)
             egfx-arcade--wg-server-root server-root
             egfx-arcade--wg-goal goal
             egfx-arcade--wg-controls controls
@@ -780,11 +789,16 @@ over the shared fixed-port COOP/COEP localhost server."
                   (user-error "Unknown WebGame: %s" game))
             (let* ((labels
                     (mapcar (lambda (g)
-                              (cons (format "%-22s [%s]  %s"
-                                            (plist-get g :title)
-                                            (or (egfx-game-t (plist-get g :genre)) "")
-                                            (or (egfx-game-t (plist-get g :summary)) ""))
-                                    g))
+                              (let ((tag (concat
+                                          (if (plist-get g :demo)
+                                              (egfx-game-t "Web Demo · " "网页试玩 · ")
+                                            "")
+                                          (or (egfx-game-t (plist-get g :genre)) ""))))
+                                (cons (format "%-22s [%s]  %s"
+                                              (plist-get g :title)
+                                              tag
+                                              (or (egfx-game-t (plist-get g :summary)) ""))
+                                      g)))
                             entries))
                    (picked (completing-read
                             (egfx-game-t "Play WebGame: " "选择网页游戏: ")
@@ -814,7 +828,8 @@ over the shared fixed-port COOP/COEP localhost server."
                               nil
                               (plist-get choice :goal)
                               (plist-get choice :controls)
-                              (concat "web/" gid)))
+                              (concat "web/" gid)
+                              (plist-get choice :demo)))
      (t
       (user-error "WebGame `%s' has neither a local directory nor a launch URL" gid)))))
 

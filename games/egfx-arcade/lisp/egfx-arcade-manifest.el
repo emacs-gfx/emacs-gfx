@@ -463,9 +463,14 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
                                   (and has-archive
                                        (or egfx-arcade-webgame-prefer-offline
                                            (null (plist-get g :url))))))
+             (is-demo (and (plist-get g :demo) t))
              (custom-pal (cdr (assoc gid egfx-arcade--webgame-palettes)))
-             (lbl-en (if offline-capable "Local" "Web"))
-             (lbl-zh (if offline-capable "本地" "网页"))
+             (lbl-en (cond (offline-capable "Local")
+                           (is-demo "Web Demo")
+                           (t "Web")))
+             (lbl-zh (cond (offline-capable "本地")
+                           (is-demo "网页试玩")
+                           (t "网页")))
              (pal (cond
                    (custom-pal      (list (nth 0 custom-pal) (nth 1 custom-pal) lbl-en lbl-zh))
                    (is-local        '("#4ade80" "#14532d" "Local" "本地"))
@@ -494,6 +499,7 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
                     :title (plist-get g :title)
                     :engine 'webgame
                     :offline offline-capable
+                    :demo is-demo
                     :genre genre
                     :accent (nth 0 pal) :accent2 (nth 1 pal)
                     :badge (egfx-arcade--bilingual-badge (nth 2 pal) (nth 3 pal) genre)

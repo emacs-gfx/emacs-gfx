@@ -2,8 +2,9 @@
 .NOTPARALLEL:
 EMACS ?= emacs
 EGFX_DIR ?= $(if $(wildcard ../../packages/egfx/egfx.el),../../packages/egfx,../egfx)
+EGAF_DIR ?= $(if $(wildcard ../../packages/egaf/egaf.el),../../packages/egaf,../egaf)
 EGFX_GAME_DIR ?= $(if $(wildcard ../egfx-game/egfx-game.el),../egfx-game,../../games/egfx-game)
-LOAD_PATH = -L . -L lisp -L tests -L $(EGFX_DIR) -L $(EGFX_GAME_DIR) \
+LOAD_PATH = -L . -L lisp -L tests -L $(EGFX_DIR) -L $(EGAF_DIR) -L $(EGFX_GAME_DIR) \
             -L ../../packages/egfx-audio -L ../../apps/egfx-browser \
             -L ../egfx-retro -L ../egfx-doom -L ../egfx-tyrian
 SOURCES = lisp/egfx-arcade-store.el lisp/egfx-arcade-webgame-server.el \

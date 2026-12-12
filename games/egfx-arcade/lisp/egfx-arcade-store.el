@@ -46,10 +46,10 @@
   (let* ((db (egfx-arcade--store-read))
          (cell (assoc game-id db)))
     (unless cell
-      (setq cell (cons game-id '(("favorite" . :json-false)
-                                 ("plays" . 0)
-                                 ("last_played" . 0)
-                                 ("seconds" . 0))))
+      (setq cell (cons game-id (list (cons "favorite" :json-false)
+                                     (cons "plays" 0)
+                                     (cons "last_played" 0)
+                                     (cons "seconds" 0))))
       (push cell egfx-arcade--store-cache))
     (cdr cell)))
 

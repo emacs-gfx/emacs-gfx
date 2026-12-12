@@ -4,6 +4,7 @@
     ".",
     "tests",
     "../../packages/egfx",
+    "../../packages/egaf",
     "../../packages/egfx-audio",
     "../../apps/egfx-browser",
     "../egfx-game",

@@ -4,7 +4,7 @@
 
 ;; Author: ETAF contributors
 ;; Version: 0.1.1
-;; Package-Requires: ((emacs "29.1") (egfx "0.1.4") (egfx-game "0.1.0") (egfx-retro "0.1.0") (egfx-doom "0.1.0") (egfx-tyrian "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.1.4") (egaf "0.1.0") (egfx-game "0.1.0") (egfx-retro "0.1.0") (egfx-doom "0.1.0") (egfx-tyrian "0.1.0"))
 ;; Keywords: games, multimedia, gpu
 ;; URL: https://github.com/emacs-gfx/egfx-games
 
@@ -18,7 +18,8 @@
 ;;   - L2 `egfx-retro' (optional: Celeste Classic & Apotris via mGBA 60 FPS)
 ;;   - L2 `egfx-doom' (optional: Freedoom: Phase 1 native 3D FPS)
 ;;   - Built-in WebGL/HTML5 runner over optional `egfx-browser' (Slow Roads,
-;;     Townscaper, shapez, TETR.IO, Lichess, 2048 + local COOP/COEP bundles)
+;;     Townscaper web demo, shapez web demo, TETR.IO, Lichess, 2048 + local
+;;     COOP/COEP bundles)
 ;;
 ;; Displays real 16:9 HD gameplay cover art, a persistent bottom gameplay &
 ;; live controls preview bar, centered child-frame controls/rebind popups,
@@ -167,6 +168,7 @@
       (add-to-list 'load-path lisp-dir))))
 
 (require 'egfx)
+(require 'egaf)
 (require 'egfx-game)
 (require 'egfx-arcade-store)
 (require 'egfx-arcade-webgame-server)

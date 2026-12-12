@@ -45,7 +45,7 @@
 - **L2 原生 C 纵版空战（`egfx-tyrian`，1 款）**：*OpenTyrian*（4 大战役经典空战射击，内置真实 OPL2 FM 配乐）
 - **L2 原生 3D ECS（`egfx-bevy`，1 款）**：*Prism Orbit 3D*
 - **L2 复古主机与经典移植（`egfx-retro`，9 款）**：*Celeste Classic*、*Apotris*、*Cave Story*、*LibreQuake*、*Celeste Classic 2*、*Beneath a Steel Sky*、*Tobu Tobu Girl Deluxe*、*uCity*、*Mr. Boom*
-- **L3 网页 WebGL2 / HTML5（`egfx-arcade-webgame`，11 款）**：*Slow Roads*、*Townscaper*、*PolyTrack*、*Sandspiel*（一键离线）、*Spelunky Classic HD*（一键离线）、*shapez*、*TETR.IO*、*Lichess*、*A Dark Room*（一键离线）、*HexGL*（一键离线）、*2048*（一键离线），并自动发现本地离线 HTML5/Godot/WASM 包与用户注册作品
+- **L3 网页 WebGL2 / HTML5（`egfx-arcade-webgame`，11 款）**：*Slow Roads*、*Townscaper*（官方网页试玩）、*PolyTrack*、*Sandspiel*（一键离线）、*Spelunky Classic HD*（一键离线）、*shapez*（官方网页试玩）、*TETR.IO*、*Lichess*、*A Dark Room*（一键离线）、*HexGL*（一键离线）、*2048*（一键离线），并自动发现本地离线 HTML5/Godot/WASM 包与用户注册作品
 
 ## 安装
 

@@ -45,7 +45,7 @@
 - **L2 Native C Shoot-'Em-Up (`egfx-tyrian`, 1)**: *OpenTyrian* (4-episode vertical shmup with OPL2 FM synth)
 - **L2 Native 3D ECS (`egfx-bevy`, 1)**: *Prism Orbit 3D*
 - **L2 Retro Consoles (`egfx-retro`, 9)**: *Celeste Classic*, *Apotris*, *Cave Story*, *LibreQuake*, *Celeste Classic 2*, *Beneath a Steel Sky*, *Tobu Tobu Girl Deluxe*, *uCity*, *Mr. Boom*
-- **L3 WebGL2 / HTML5 (`egfx-arcade-webgame`, 11)**: *Slow Roads*, *Townscaper*, *PolyTrack*, *Sandspiel* (1-click offline), *Spelunky Classic HD* (1-click offline), *shapez*, *TETR.IO*, *Lichess*, *A Dark Room* (1-click offline), *HexGL* (1-click offline), *2048* (1-click offline) — plus auto-discovered offline HTML5/Godot/WASM bundles and user-registered games
+- **L3 WebGL2 / HTML5 (`egfx-arcade-webgame`, 11)**: *Slow Roads*, *Townscaper* (official web demo), *PolyTrack*, *Sandspiel* (1-click offline), *Spelunky Classic HD* (1-click offline), *shapez* (official web demo), *TETR.IO*, *Lichess*, *A Dark Room* (1-click offline), *HexGL* (1-click offline), *2048* (1-click offline) — plus auto-discovered offline HTML5/Godot/WASM bundles and user-registered games
 
 ## Installation
 
