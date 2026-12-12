@@ -11,6 +11,7 @@ import argparse
 from collections import defaultdict
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -58,11 +59,19 @@ def build_release_notes(repo: str, tag: str, items: list[tuple[dict, Path]]) -> 
     return "\n".join(lines) + "\n"
 
 
+def gh_env_for_repo(repo: str) -> dict[str, str]:
+    env = dict(os.environ)
+    if repo == env.get("GITHUB_REPOSITORY") and env.get("SELF_GH_TOKEN"):
+        env["GH_TOKEN"] = env["SELF_GH_TOKEN"]
+    return env
+
+
 def release_exists(repo: str, tag: str) -> bool:
     res = subprocess.run(
         ["gh", "release", "view", tag, "--repo", repo],
         capture_output=True,
         text=True,
+        env=gh_env_for_repo(repo),
     )
     return res.returncode == 0
 
@@ -77,21 +86,25 @@ def publish_group(repo: str, tag: str, items: list[tuple[dict, Path]], yes: bool
             print(f"  - {Path(f).name}")
         return
 
+    env = gh_env_for_repo(repo)
     if release_exists(repo, tag):
         print(f"Updating existing release {repo} @ {tag} ({len(files)} assets)...")
         subprocess.run(
             ["gh", "release", "upload", tag, "--repo", repo, "--clobber", *files],
             check=True,
+            env=env,
         )
         subprocess.run(
             ["gh", "release", "edit", tag, "--repo", repo, "--title", title, "--notes", notes],
             check=True,
+            env=env,
         )
     else:
         print(f"Creating release {repo} @ {tag} ({len(files)} assets)...")
         subprocess.run(
             ["gh", "release", "create", tag, "--repo", repo, "--title", title, "--notes", notes, *files],
             check=True,
+            env=env,
         )
 
 
@@ -101,6 +114,7 @@ def fetch_release_assets(repo: str, tag: str) -> dict[str, dict]:
         capture_output=True,
         text=True,
         check=True,
+        env=gh_env_for_repo(repo),
     )
     data = json.loads(res.stdout)
     out: dict[str, dict] = {}

@@ -26,6 +26,18 @@ PLATFORM_SUFFIX = {
     "windows-x86_64": ".dll",
 }
 
+BINARY_SUFFIX = {
+    "darwin-arm64": "",
+    "darwin-x86_64": "",
+    "linux-x86_64": "",
+    "linux-arm64": "",
+    "windows-x86_64": ".exe",
+}
+
+
+def platform_suffix(spec: dict, plat: str) -> str:
+    return BINARY_SUFFIX[plat] if spec.get("kind") == "binary" else PLATFORM_SUFFIX[plat]
+
 NATIVE_PACKAGES = {
     "egfx": {
         "module": "egfx-core",
@@ -147,6 +159,16 @@ NATIVE_PACKAGES = {
             '  (error "egfx-bevy--native-register-egfx missing")))'
         ),
     },
+    "egfx-mesh": {
+        "module": "egfx-meshd",
+        "kind": "binary",
+        "version": "1",
+        "repo": "emacs-gfx/emacs-gfx",
+        "rust": True,
+        "description": "Multi-machine Emacs Mesh Runtime daemon (P2P fabric, persistent GPU terminal PTY, /mesh: CAS VFS, Attention Inbox).",
+        "platforms": ("darwin-arm64", "darwin-x86_64", "linux-x86_64", "linux-arm64", "windows-x86_64"),
+        "smoke": "--version",
+    },
 }
 
 
@@ -228,7 +250,18 @@ def verify_macos_arch(module_path: Path, expected_arch: str) -> None:
 
 
 def smoke_verify(module_path: Path, package: str, emacs: str) -> None:
-    expr = f'(progn (module-load {json.dumps(str(module_path.resolve()))}) {NATIVE_PACKAGES[package]["smoke"]})'
+    spec = NATIVE_PACKAGES[package]
+    if spec.get("kind") == "binary":
+        res = subprocess.run(
+            [str(module_path.resolve()), spec["smoke"]],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if res.returncode != 0 or spec["module"] not in (res.stdout + res.stderr):
+            raise RuntimeError(f"Binary smoke test failed for {package} ({module_path}):\n{res.stdout}\n{res.stderr}")
+        return
+    expr = f'(progn (module-load {json.dumps(str(module_path.resolve()))}) {spec["smoke"]})'
     res = subprocess.run([emacs, "-Q", "--batch", "--eval", expr], capture_output=True, text=True, timeout=30)
     if res.returncode != 0:
         raise RuntimeError(f"Smoke test failed for {package} ({module_path}):\n{res.stdout}\n{res.stderr}")
@@ -244,9 +277,10 @@ def build_package(package: str, output: Path, emacs: str, arch: str | None = Non
         raise ValueError(f"Cross-compilation from {native_plat} to {plat} is only supported on macOS")
 
     pkg_dir = workspace_layout.package_path(ROOT, package)
-    native_src = pkg_dir / "native"
-    emacs_include = resolve_emacs_include(emacs)
-    suffix = PLATFORM_SUFFIX[plat]
+    is_binary = spec.get("kind") == "binary"
+    native_src = pkg_dir / ("kernel" if is_binary else "native")
+    emacs_include = "" if is_binary else resolve_emacs_include(emacs)
+    suffix = platform_suffix(spec, plat)
     module_name = spec["module"]
     version = spec["version"]
     out_filename = f"{module_name}-v{version}-{plat}{suffix}"
@@ -256,10 +290,22 @@ def build_package(package: str, output: Path, emacs: str, arch: str | None = Non
     with tempfile.TemporaryDirectory(prefix=f"egfx-native-{package}-") as tmp:
         env = dict(os.environ)
         env["EMACS"] = emacs
-        env["EMACS_INCLUDE"] = emacs_include
+        if emacs_include:
+            env["EMACS_INCLUDE"] = emacs_include
         egfx_inc = str(workspace_layout.package_path(ROOT, "egfx") / "native" / "include")
         audio_dir = str(workspace_layout.package_path(ROOT, "egfx-audio") / "native")
-        if spec.get("rust"):
+        if is_binary and spec.get("rust"):
+            built = Path(tmp) / f"{module_name}{suffix}"
+            env["CARGO_TARGET_DIR"] = str(Path(tmp) / "cargo-target")
+            cmd = [
+                "make", "-C", str(native_src), "PROFILE=release",
+                f"CARGO_TARGET_DIR={env['CARGO_TARGET_DIR']}",
+                f"DEST_BIN={built}",
+            ]
+            if arch and sys.platform == "darwin":
+                cmd.append(f"ARCH={arch}")
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+        elif spec.get("rust"):
             # Build in-tree so Cargo workspace/path deps resolve cleanly, with isolated target/obj dirs.
             work = native_src
             obj_dir = str(Path(tmp) / "obj")
@@ -385,7 +431,7 @@ def sync_releases(write_packages: bool, check_only: bool) -> int:
 
         plat_map: dict[str, dict] = {}
         for plat in sorted(spec["platforms"]):
-            suffix = PLATFORM_SUFFIX[plat]
+            suffix = platform_suffix(spec, plat)
             fname = f"{spec['module']}-v{ver}-{plat}{suffix}"
             asset = assets_by_name.get(fname)
             if not asset:

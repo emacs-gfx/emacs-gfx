@@ -4,14 +4,17 @@ set -e
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PKG_ROOT=$(CDPATH= cd -- "$SELF_DIR/.." && pwd)
 
+CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/emacs-gfx/native/egfx-mesh/1"
 for CAND in \
   "$PKG_ROOT/native/egfx-meshd" \
   "$PKG_ROOT/native/egfx-meshd.exe" \
+  "$CACHE_BASE/egfx-meshd" \
+  "$CACHE_BASE/egfx-meshd.exe" \
   "$PKG_ROOT/../../apps/egfx-browser/native/egfx-browserd"; do
   if [ -x "$CAND" ]; then
     exec "$CAND" ctl "$@"
   fi
 done
 
-echo "egfx-mesh: native/egfx-meshd binary not found (run: make -C packages/egfx-mesh native)" >&2
+echo "egfx-mesh: egfx-meshd binary not found (run M-x egfx-install-native RET egfx-mesh or make -C packages/egfx-mesh native)" >&2
 exit 1

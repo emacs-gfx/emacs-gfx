@@ -76,7 +76,7 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
      :group framework :native nil :open egaf-monitor :doctor nil :deps (egfx)
      :summary "Emacs Graphical Application Framework (reactive GPU UI & Text-DOM)")
     (egfx-mesh
-     :group framework :native nil :open egfx-mesh :doctor nil :deps (egfx egaf)
+     :group framework :native t :open egfx-mesh :doctor nil :deps (egfx egaf)
      :summary "Multi-machine persistent GPU terminal, /mesh: VFS & P2P runtime")
     (egfx-audio
      :group framework :native t :open nil :doctor egfx-audio-doctor :deps nil
@@ -97,7 +97,8 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
     (egfx-retro   :module "egfx-retro-native"    :version "1" :repo "emacs-gfx/egfx-games")
     (egfx-doom    :module "egfx-doom-native"     :version "1" :repo "emacs-gfx/egfx-games")
     (egfx-tyrian  :module "egfx-tyrian-native"   :version "1" :repo "emacs-gfx/egfx-games")
-    (egfx-bevy    :module "egfx-bevy-native"     :version "1" :repo "emacs-gfx/egfx-games"))
+    (egfx-bevy    :module "egfx-bevy-native"     :version "1" :repo "emacs-gfx/egfx-games")
+    (egfx-mesh    :module "egfx-meshd"           :kind binary :version "1" :repo "emacs-gfx/emacs-gfx"))
   "Catalog of prebuilt `emacs-gfx' native modules for `egfx-install-native'."
   :type '(alist :key-type symbol :value-type plist)
   :group 'egfx)
@@ -130,18 +131,28 @@ Optional SYS-TYPE and SYS-CONFIG override host detection."
       (user-error "Unknown native module package: %S" package))
     (cons sym spec)))
 
+(defun egfx--native-spec-ext (spec &optional platform)
+  "Return file suffix (with leading dot if non-empty) for SPEC on PLATFORM."
+  (let ((plat (or platform (egfx-native-platform))))
+    (if (eq (plist-get spec :kind) 'binary)
+        (if (string-prefix-p "windows-" plat) ".exe" "")
+      (cond
+       ((string-prefix-p "darwin-" plat) ".dylib")
+       ((string-prefix-p "windows-" plat) ".dll")
+       (t ".so")))))
+
 (defun egfx-native-find-module (package &optional explicit-file root-dir)
-  "Locate compiled native dynamic module for PACKAGE on disk, or return nil.
+  "Locate compiled native module or binary for PACKAGE on disk, or return nil.
 PACKAGE may be a symbol or string listed in `egfx-native-release-catalog'.
 Searches in order:
 1. EXPLICIT-FILE (when non-nil and existing).
-2. `<ROOT-DIR>/native/<module>.<ext>' (deriving ROOT-DIR via `locate-library'
+2. `<ROOT-DIR>/native/<module><ext>' (deriving ROOT-DIR via `locate-library'
    when omitted).
-3. `<egfx-native-cache-dir>/<package>/<version>/<module>.<ext>'."
+3. `<egfx-native-cache-dir>/<package>/<version>/<module><ext>'."
   (pcase-let* ((`(,sym . ,spec) (egfx--native-package-spec package))
                (mod (plist-get spec :module))
                (ver (plist-get spec :version))
-               (ext (egfx--module-extension))
+               (ext (egfx--native-spec-ext spec))
                (root (or root-dir
                          (let ((lib (ignore-errors (locate-library (symbol-name sym)))))
                            (and lib (not (string-suffix-p ".eln" lib))
@@ -151,9 +162,9 @@ Searches in order:
                       (list explicit-file
                             (and root
                                  (expand-file-name
-                                  (format "native/%s.%s" mod ext) root))
+                                  (format "native/%s%s" mod ext) root))
                             (expand-file-name
-                             (format "%s/%s/%s.%s" sym ver mod ext)
+                             (format "%s/%s/%s%s" sym ver mod ext)
                              (egfx-native-cache-dir))))))
     (cl-find-if (lambda (path) (and (stringp path) (file-exists-p path)))
                 candidates)))
@@ -230,10 +241,7 @@ Returns `(:ok BOOL :path PATH-OR-NIL :error ERR-OR-NIL :registered BOOL)'."
   "Return official prebuilt release download URL for PACKAGE on PLATFORM."
   (pcase-let* ((`(,_sym . ,spec) (egfx--native-package-spec package))
                (plat (or platform (egfx-native-platform)))
-               (ext (cond
-                     ((string-prefix-p "darwin-" plat) ".dylib")
-                     ((string-prefix-p "windows-" plat) ".dll")
-                     (t ".so")))
+               (ext (egfx--native-spec-ext spec plat))
                (mod (plist-get spec :module))
                (ver (plist-get spec :version))
                (repo (plist-get spec :repo))
@@ -416,10 +424,7 @@ manifest `urls' in ENTRY, and finally falls back to `egfx-native-module-url'."
           (when (and (stringp egfx-install-native-url)
                      (not (string-empty-p (string-trim egfx-install-native-url))))
             (pcase-let* ((`(,_sym . ,spec) (egfx--native-package-spec package))
-                         (ext (cond
-                               ((string-prefix-p "darwin-" platform) ".dylib")
-                               ((string-prefix-p "windows-" platform) ".dll")
-                               (t ".so")))
+                         (ext (egfx--native-spec-ext spec platform))
                          (fname (format "%s-v%s-%s%s"
                                         (plist-get spec :module)
                                         (plist-get spec :version)
@@ -441,9 +446,9 @@ manifest `urls' in ENTRY, and finally falls back to `egfx-native-module-url'."
      :test #'equal :from-end t)))
 
 (defun egfx-install--native-cache-path (package)
-  "Return canonical prebuilt native module cache file path for PACKAGE."
+  "Return canonical prebuilt native module/binary cache path for PACKAGE."
   (pcase-let* ((`(,sym . ,spec) (egfx--native-package-spec package))
-               (ext (concat "." (egfx--module-extension)))
+               (ext (egfx--native-spec-ext spec))
                (mod (plist-get spec :module))
                (ver (plist-get spec :version)))
     (expand-file-name

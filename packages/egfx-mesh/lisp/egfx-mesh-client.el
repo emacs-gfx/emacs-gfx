@@ -115,12 +115,15 @@ Never spawns an external OS browser."
           d)))))
 
 (defun egfx-mesh--daemon-binary ()
-  "Return path to `native/egfx-meshd' (or compatible `egfx-browserd'), or nil."
+  "Return path to `native/egfx-meshd' (cached prebuilt or source-built), or nil."
   (let* ((root (egfx-mesh--package-root))
          (ext (if (eq system-type 'windows-nt) ".exe" ""))
+         (prebuilt (and (fboundp 'egfx-native-find-module)
+                        (ignore-errors (egfx-native-find-module 'egfx-mesh nil root))))
          (cands
           (delq nil
                 (list (and root (expand-file-name (concat "native/egfx-meshd" ext) root))
+                      prebuilt
                       (and root (expand-file-name
                                  (concat "../../apps/egfx-browser/native/egfx-browserd" ext)
                                  root))))))
