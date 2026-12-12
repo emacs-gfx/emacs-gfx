@@ -7,7 +7,7 @@
 ;; Version: 0.1.0
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: gui, graphics, gpu, framework, tools
-;; Package-Requires: ((emacs "29.1") (egfx "0.1.4"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.0"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 

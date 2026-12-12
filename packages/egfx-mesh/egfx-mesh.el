@@ -7,7 +7,7 @@
 ;; Version: 0.1.0
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: processes, terminals, comm, files, tools
-;; Package-Requires: ((emacs "29.1") (egfx "0.1.0"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.0"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 

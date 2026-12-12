@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "package": "egfx-mesh",
+  "modules": [
+    {
+      "name": "egfx-meshd",
+      "version": "1",
+      "description": "Multi-machine Emacs Mesh Runtime daemon (P2P fabric, persistent GPU terminal PTY, /mesh: CAS VFS, Attention Inbox).",
+      "platforms": {
+        "darwin-arm64": {
+          "file": "egfx-meshd-v1-darwin-arm64",
+          "urls": [
+            "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-darwin-arm64"
+          ],
+          "sha256": "d39901449fd9e3ab4ed94bdfeee13bfc035cc7a0e1dec6d76f805551a2277c17",
+          "size": 8473840
+        },
+        "darwin-x86_64": {
+          "file": "egfx-meshd-v1-darwin-x86_64",
+          "urls": [
+            "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-darwin-x86_64"
+          ],
+          "sha256": "28a6bc86ef6729574c799c20023962a36a73c86a2b622f5ca9e412f2bc38ea8d",
+          "size": 9080048
+        },
+        "linux-arm64": {
+          "file": "egfx-meshd-v1-linux-arm64",
+          "urls": [
+            "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-linux-arm64"
+          ],
+          "sha256": "183a53dd171329de0b24555d2ffa2e92c522c3fc2a52359edf42a963c48e462d",
+          "size": 8540344
+        },
+        "linux-x86_64": {
+          "file": "egfx-meshd-v1-linux-x86_64",
+          "urls": [
+            "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-linux-x86_64"
+          ],
+          "sha256": "7d5bcac4c6177ce2394bbb7cb40093fb0b0a5eca3535b3a0e9ea911dc5ea3c52",
+          "size": 9549688
+        },
+        "windows-x86_64": {
+          "file": "egfx-meshd-v1-windows-x86_64.exe",
+          "urls": [
+            "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-windows-x86_64.exe"
+          ],
+          "sha256": "4c26ea031876825aafd62296af9fcd08f39eb4759b2d359627d53854fb7f6bbf",
+          "size": 9489408
+        }
+      }
+    }
+  ]
+}
