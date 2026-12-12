@@ -1,37 +1,70 @@
 # egaf
 
-**Emacs Graphical Application Framework** (`egaf`) is a universal, five-layer, declarative GPU-accelerated GUI system for GNU Emacs 29.1+, built directly on `egfx`'s native retained GPU scene protocol.
+<p>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io/egaf/">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">egfx Archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
+</p>
 
-Rather than locking applications inside a fixed widget skin or bloating core runtime code, `egaf` keeps a minimal, skin-agnostic reactive & layout core and builds its official desktop widget kit strictly on top of public core APIs — letting developers author everything from adaptive desktop tools (`M-x egaf-monitor`) to cardless editorial broadsheets, spatial glass panels, Neo-Brutalist posters, and docked Emacs IDE sidebars (`M-x egaf-gallery`).
+> **Read-only projection.** This repository mirrors `packages/egaf/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Please open all issues and pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
 
-> **Developer Guide**: Read **[Building GUI Applications with EGAF](../../docs/building-egaf-apps.md)** for the full package skeleton, responsive split-window rules, API reference, and real-GUI verification checklist.
+**Emacs Graphical Application Framework (`egaf`)** is a five-layer declarative 120 FPS GPU GUI framework for stock **GNU Emacs 29.1+**, built directly on [`egfx`](https://github.com/emacs-gfx/egfx)'s retained GPU scene protocol (Metal / Direct3D 11 / Vulkan, zero OpenGL, zero external UI dependencies).
+
+Unlike opaque embedded webviews or Electron shells, EGAF keeps Emacs's text-centric workflow intact through **Spatial Text-Canvas Isomorphism (`egaf-dom`)** and headless Elisp programmability (`egaf-emacs`): every GPU app adapts automatically to your active Emacs theme and works seamlessly with `isearch`, `swiper`, `consult-line`, `avy`, `ace-window`, `M-w`/`C-y`, `C-x C-q` live editing, `transient`, `bookmark.el`, and Org-mode.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-monitor.webp" alt="EGAF powering egaf-monitor cross-host GPU Activity Monitor inside GNU Emacs" width="100%">
+</p>
 
 ## Five-Layer Architecture
 
-- **L0 — Universal GPU 2D Paint & Vector Substrate**: Any `egaf-box` supports solid, angled linear-gradient (`(:linear deg c1 c2)`), and radial-gradient (`(:radial cx cy r c1 c2)`) fills, independent 4-corner border-radius (`'(tl tr br bl)`), independent 4-side borders (`:border-top`, `:border-right`, `:border-bottom`, `:border-left`), outer `:ring`, multi-layer `:shadow` and glow stacks, center-origin GPU `:transform` (`:tx`, `:ty`, `:scale`), scalable `<svg viewBox>` or pixel-exact (`:view-box 'pixel` + `:render (lambda (w h) ...)`) vector graphics (`egaf-vector`), and `:draw` procedural `<canvas>` escape hatches.
-- **L1 — Universal 2D Box, Track Grid, Elastic Virtualization & Rich Inline Layout Engine**: Algebraic units (`px`, `(:pct N)`, `(:vw N)`, `(:vh N)`, `fill`, `auto`, `(:calc +|-|*|/ A B)`), 4-side `padding` and `margin`, Flexbox (`row`/`column`, grow/shrink/wrap), full 2D CSS Track Grid (`:cols '(220 (:fr 2) (:fr 1) auto (:minmax 120 (:fr 1)))` with proportional narrow-viewport overflow protection and `:col-span`/`:row-span` Bento occupancy), layout-time elastic scroll virtualization (`:virtual-items` on `egaf-scroll` with `:flex 1.0` / `:height 'fill`), flowing multi-span `egaf-rich-text`, `relative`/`absolute`/`sticky`/`egaf-portal` positioning, 2D `overflow-x`/`overflow-y` scroll, and weak `:test 'eq` subtree layout memoization.
-- **L2 — Full ECSS Selector Cascade, OKLCH Host Theme & Physics/Easing Animation Engine**: Complete CSS selector specificity & combinator cascade (`egaf-stylesheet`, `egaf-css-read-rules`, component-scoped `:styles`), reusable style classes (`egaf-defstyle`, `:class`), scoped design variables (`egaf-vars`, `($ :brand "#38bdf8")` / `egaf-var`), OKLCH WCAG AA host-face palette synthesis (`egaf-host-theme-palette`, `'emacs` palette), universal pseudo-states (`:hover`, `:active`, `:focus`, `:focus-visible`, `:disabled`, `:selected`, `:checked`), `:container` width queries, and demand-driven 60 FPS animations (`:transition`, `egaf-transition`, `egaf-spring`, `egaf-animation-timeline`).
-- **L3 — Minimal Reactive Core, Path Store, Non-Blocking Async & In-Canvas Multi-Line Editor**: Fine-grained reactive `egaf-ref`, `egaf-computed`, `egaf-watch`, `egaf-batch`, and `egaf-effect-scope` (auto-disposed on component unmount), path-level `egaf-store-create` / `egaf-dispatch`, non-blocking `egaf-process-run` / `egaf-resource`, `egaf-defcomponent` (`egaf-use-signal`, `egaf-use-computed`, `egaf-use-memo`, `egaf-use-viewport`, visibility-paused `egaf-use-poll`), two-way `:bind` (accepting either `egaf-ref` or app state keywords `:bind :query`), declarative `egaf-defapp` / `egaf-app-open` shell (reactive `:palette :theme`, `egaf-cycle-palette`, `:toggle t`, visibility-paused `:poll`), skin-agnostic overlay slot host (`egaf-overlay-set` / `egaf-overlay-clear` + unified `ESC` stack `egaf-dismiss-or-escape`), and GPU-rendered single/multi-line `egaf-editable` / `egaf-textarea` (`C-/` undo, `kill-ring` sync, `C-c '` live Emacs buffer editing, OS IME).
-- **L4 — Zero-Style Headless Primitives, Desktop Widget Kit, Spatial Text-Canvas Isomorphism & Deep Emacs Programmability**: Headless behavior engines (`egaf-headless-button`, `egaf-headless-switch`, `egaf-headless-popover`, `egaf-headless-select`, `egaf-headless-dialog`, `egaf-headless-tabs`, `egaf-headless-split`), responsive desktop widgets (`egaf-toolbar` with 1-row/2-row `:breakpoint`, `egaf-scope-bar`, `egaf-statusbar`, zero-shift `egaf-segmented`, `egaf-data-table` with elastic virtualization, built-in `:filter`/`:where`, click-to-sort, `:tree-parent` hierarchy, `:hide-below` responsive columns, and `j/k/g/G/SPC/RET` navigation; component-isolated `egaf-chart`; `egaf-notify`, `egaf-confirm`, `egaf-popup-menu`), **Spatial Text-Canvas Isomorphism (`egaf-dom`)** (maps pure 2D UI text + full unclipped virtual collections 1-to-1 with 60 FPS GPU glyph coordinates, renders Emacs `point` (`egaf-visual-caret`), `C-SPC` / mouse drag `region`, and standard Emacs `overlays` (`isearch`, `lazy-highlight`, `avy` jump badges) directly on the live GPU canvas with zero per-plugin adapters, supports substring & `'egaf-object` `M-w`/`C-y` clipboard, in-GUI live `C-x C-q` `egaf-dom-toggle-edit` visual editing with `C-/` `undo` & `C-c C-c` `egaf-dom-commit`, and pure-Elisp `egaf-dom-apply-edit`), and universal Emacs ecosystem programmability (`:headless t` via `egaf-app-ensure`, `:actions` & `:queries` via `egaf-app-call` / `egaf-app-query`, `egaf-register-action` / `egaf-register-query`, `C-c C-a` `egaf-app-execute-action`, `egaf-define-transient`, `egaf-open-text-view`, `bookmark.el` `egaf-bookmark-jump-handler`, `egaf-command-button`, `egaf-mount-sidebar`, and `egaf-mount-inline`).
+- **L0 — GPU 2D Paint & Vector Substrate**: Solid, linear-gradient, and radial-gradient fills, independent 4-corner radii and 4-side borders, outer `:ring`, multi-layer `:shadow`, GPU `:transform`, `<svg viewBox>` / pixel-exact `egaf-vector`, and `:draw` procedural escape hatches.
+- **L1 — 2D Flexbox, CSS Track Grid & Elastic Virtualization**: Algebraic units (`px`, `:pct`, `:vw`, `:vh`, `fill`, `auto`, `:calc`), Flexbox (`row`/`column`/wrap), 2D Track Grid (`:cols` with `:fr`, `:minmax`, `:col-span`, `:row-span`), layout-time elastic scroll virtualization (`:virtual-items`), multi-span `egaf-rich-text`, `sticky`/`egaf-portal`, and subtree memoization.
+- **L2 — ECSS Selector Cascade, OKLCH Host Theme & Physics Animations**: Selector specificity cascade (`egaf-stylesheet`), reusable styles (`egaf-defstyle`), design variables (`egaf-vars`), automatic WCAG AA OKLCH host-face palette synthesis (`'emacs` default), pseudo-states (`:hover`, `:active`, `:focus`, `:selected`), `:container` queries, and demand-driven 60/120 FPS `egaf-spring` / `egaf-transition`.
+- **L3 — Reactive Core, Non-Blocking Async & In-Canvas Editor**: Fine-grained `egaf-ref`, `egaf-computed`, `egaf-watch`, `egaf-batch`, `egaf-store-create`, non-blocking `egaf-process-run`, component-scoped `egaf-defcomponent` (`egaf-use-signal`, visibility-paused `egaf-use-poll`), two-way `:bind`, `egaf-defapp`, skin-agnostic overlay slots (`egaf-overlay-set`), and GPU-rendered `egaf-editable` / `egaf-textarea` with OS IME and `C-c '` live buffer editing.
+- **L4 — Spatial Text-Canvas Isomorphism (`egaf-dom`), Headless Bridges (`egaf-emacs`) & Desktop Widgets**:
+  - **Zero-Adapter Emacs Plugin Fusion (`egaf-dom`)**: Projects all visible UI text and off-screen virtual-scroll rows into the underlying Emacs buffer in 2D visual reading order with an `O(log N)` sub-pixel coordinate map. Standard `C-s` (`isearch`), `swiper`, `consult-line`, `avy`, `ace-window`, `symbol-overlay`, and `iedit` composite highlights, selection capsules, and jump badges directly onto the GPU canvas (auto-scrolling off-screen matches in `< 1 ms`). `M-w` copies both text and structured `'egaf-object` plists; `C-x C-q` edits live **without hiding the GPU canvas** (`flush-lines`, `sort-lines`, `C-/` undo, `C-c C-c` commit).
+  - **Headless Elisp Programmability (`egaf-emacs`)**: Run apps headlessly via `egaf-app-ensure`, query pure data (`egaf-app-query`), invoke actions (`egaf-app-call`), register personal commands in `init.el` (`egaf-register-action`, auto-wired into `C-c C-a` and `?` `transient` menus), and bookmark app views (`C-x r m`).
+  - **Adaptive Desktop Widget Kit**: `egaf-toolbar` (`:breakpoint`), `egaf-segmented`, `egaf-data-table` (virtualized sorting, filtering, `:tree-parent` trees, `:hide-below` responsive columns), `egaf-chart`, `egaf-notify`, `egaf-confirm`, `egaf-popup-menu`, and `egaf-mount-sidebar`.
 
-## Quick Start
+## Production Apps Built on EGAF
+
+- **[`egaf-monitor`](https://github.com/emacs-gfx/egaf-monitor)** — Cross-host native GPU Activity Monitor & sidebar for local/remote OS processes, memory, disks, network, and Emacs internals.
+- **[`egaf-mesh`](https://github.com/emacs-gfx/egaf-mesh)** — Dockable multi-host workspace sidebar & workbench for persistent 120 FPS GPU terminals, `/mesh:` Dired, and remote Web services.
+- **[`egaf-ncm`](https://github.com/emacs-gfx/egaf-ncm)** — NetEase Cloud Music 3.x GPU desktop client, mini-player sidebar, headless Elisp API, and synced lyrics.
+- **[`egfx-arcade`](https://github.com/emacs-gfx/egfx-games)** — 26-title bilingual GPU cover-wall game launcher.
+
+## Installation
+
+### Option 1: egfx Package Archive (Recommended)
+
+```elisp
+(require 'package)
+(add-to-list 'package-archives
+             '("egfx" . "https://emacs-gfx.github.io/packages/") t)
+(package-initialize)
+;; M-x package-refresh-contents RET
+;; M-x package-install RET egaf RET
+;; M-x egfx-install-all-native RET
+```
+
+### Option 2: From Source
+
+```sh
+git clone https://github.com/emacs-gfx/egfx.git
+git clone https://github.com/emacs-gfx/egaf.git
+make -C egfx/native
+```
+
+```elisp
+(add-to-list 'load-path "/path/to/egfx")
+(add-to-list 'load-path "/path/to/egaf")
+(require 'egaf)
+```
+
+## Minimal Example: Responsive `egaf-defapp`
 
 ```elisp
 (require 'egaf)
 
-;; Open EGAF Studio (5 distinct Web-class worlds + L0-L4 sandbox):
-;; M-x egaf-gallery
-
-;; Open adaptive desktop Activity Monitor (~587 SLOC declarative UI):
-;; M-x egaf-monitor
-
-;; Scaffold a new responsive EGAF GUI application package in 1 second:
-;; M-x egaf-new-app RET egaf-notes RET
-```
-
-## Minimal Example: Responsive `egaf-defapp` + Keyword `:bind` + `egaf-data-table`
-
-```elisp
 (egaf-defapp my-tasks
   :doc "Open a responsive GPU task inspector."
   :buffer "*my-tasks*"
@@ -51,9 +84,6 @@ Rather than locking applications inside a fixed widget skin or bloating core run
       (egaf-vstack :width 'fill :height 'fill :bg (egaf-style-get st :bg)
         (egaf-toolbar
          :breakpoint 760.0
-         :left (egaf-button "Toast" :size 'xs
-                 :on-click (lambda (_e)
-                             (egaf-notify app "Ready" :variant 'success)))
          :center (egaf-segmented '((all "All") (core "Core") (ui "UI"))
                                  :bind :tab :item-width 68.0)
          :right (egaf-search-bar :bind :query :input-id 'tasks-search
@@ -64,7 +94,12 @@ Rather than locking applications inside a fixed widget skin or bloating core run
          :where (unless (eq tab 'all)
                   (lambda (r) (equal (plist-get r :kind) (symbol-name tab))))
          :rows (egaf-get app :rows)
-         :columns '((:key :name :title "Task"     :width (:minmax 120.0 (:fr 1)))
-                    (:key :kind :title "Layer"    :width 84.0 :hide-below 540 :mono t)
-                    (:key :ms   :title "Time"     :width 96.0 :align right :format "%.1f ms")))))))
+         :columns '((:key :name :title "Task"  :width (:minmax 120.0 (:fr 1)))
+                    (:key :kind :title "Layer" :width 84.0 :hide-below 540 :mono t)
+                    (:key :ms   :title "Time"  :width 96.0 :align right :format "%.1f ms")))))))
 ```
+
+## Documentation
+
+- Online manual: [https://emacs-gfx.github.io/egaf/](https://emacs-gfx.github.io/egaf/)
+- Developer guide: [`docs/building-egaf-apps.md`](https://github.com/emacs-gfx/emacs-gfx/blob/main/docs/building-egaf-apps.md)

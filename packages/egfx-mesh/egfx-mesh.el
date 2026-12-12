@@ -4,7 +4,7 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.1.0
+;; Version: 0.1.1
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: processes, terminals, comm, files, tools
 ;; Package-Requires: ((emacs "29.1") (egfx "0.2.0"))
