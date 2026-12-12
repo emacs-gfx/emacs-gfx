@@ -111,7 +111,7 @@
 (defun egaf-doccheck--ignored-sym-name-p (name)
   "Return non-nil when `egaf-*' token NAME is an app slug, ID, or file stem."
   (or (string-prefix-p "egaf-monitor" name)
-      (string-prefix-p "egaf-netease" name)
+      (string-prefix-p "egaf-ncm" name)
       (string-prefix-p "egaf-mesh" name)
       (string-prefix-p "egaf-notes" name)
       (string-prefix-p "egaf-sample" name)
@@ -384,7 +384,7 @@
        (guide-md (expand-file-name "docs/building-egaf-apps.md" root))
        (egaf-md (expand-file-name "packages/egaf/README.md" root))
        (mon-md (expand-file-name "apps/egaf-monitor/README.md" root))
-       (ncm-md (expand-file-name "apps/egaf-netease/README.md" root))
+       (ncm-md (expand-file-name "apps/egaf-ncm/README.md" root))
        (mesh-md (expand-file-name "apps/egaf-mesh/README.md" root))
        (total-blocks 0))
   (let ((app-count (egaf-doccheck--check-app-shortcuts root)))

@@ -54,8 +54,8 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
     (egaf-mesh
      :group application :native nil :open egaf-mesh-sidebar :doctor nil :deps (egfx egaf egfx-mesh)
      :summary "Multi-machine persistent terminal, Dired & web workspace sidebar")
-    (egaf-netease
-     :group application :native nil :open egaf-netease :doctor nil :deps (egfx egaf)
+    (egaf-ncm
+     :group application :native nil :open egaf-ncm :doctor nil :deps (egfx egaf)
      :summary "Declarative GPU NetEase Cloud Music desktop player")
     (egfx-retro
      :group engine :native t :open egfx-retro-demo :doctor egfx-retro-doctor :deps (egfx egfx-game)

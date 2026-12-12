@@ -1,10 +1,10 @@
-;;; egaf-netease-dom.el --- Semantic Text-DOM reconcilers for NetEase Cloud Music -*- lexical-binding: t; -*-
+;;; egaf-ncm-dom.el --- Semantic Text-DOM reconcilers for NetEase Cloud Music -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Kinney Zhang
 
 ;;; Commentary:
 ;; Domain-specific Text-DOM formatters and `wdired'-style write-back reconcilers
-;; for `egaf-netease' built strictly on `egaf''s public `egaf-dom-*' protocol:
+;; for `egaf-ncm' built strictly on `egaf''s public `egaf-dom-*' protocol:
 ;; - Play Queue (`queue'): delete (`flush-lines'), arbitrary reorder
 ;;   (`sort-lines' / `reverse-region'), cross-view `M-w' / `C-y' song yank, and
 ;;   `+ 歌名' plain-text search insertion synced gaplessly to `mpv.sock' &
@@ -24,20 +24,20 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'egaf)
-(require 'egaf-netease-api)
+(require 'egaf-ncm-api)
 
-(defvar egaf-netease-dom-confirm-destructive t
+(defvar egaf-ncm-dom-confirm-destructive t
   "When non-nil, prompt before deleting local audio files or user playlists.")
 
-(declare-function egaf-netease-ui--open-playlist "egaf-netease-ui" (app pl))
+(declare-function egaf-ncm-ui--open-playlist "egaf-ncm-ui" (app pl))
 
-(defun egaf-netease-dom--confirm (prompt)
+(defun egaf-ncm-dom--confirm (prompt)
   "Confirm destructive action PROMPT (auto-accepted in batch ERT when configured)."
-  (or (not egaf-netease-dom-confirm-destructive)
+  (or (not egaf-ncm-dom-confirm-destructive)
       noninteractive
       (y-or-n-p prompt)))
 
-(defun egaf-netease-dom--pad (str width &optional right-p)
+(defun egaf-ncm-dom--pad (str width &optional right-p)
   "Pad or truncate single-line STR to display column WIDTH."
   (let* ((clean (string-trim (replace-regexp-in-string "[ \t\r\n]+" " " (or str ""))))
          (sw (string-width clean)))
@@ -50,13 +50,13 @@
 
 ;;;; Row Formatters
 
-(defun egaf-netease-dom-format-song (song idx &optional current-id)
+(defun egaf-ncm-dom-format-song (song idx &optional current-id)
   "Format SONG plist at 0-based IDX as a rich propertized, aligned row.
 Matches GPU visual column order (`#' -> `Title + Badges' -> `Artist' ->
 `Album' -> `Duration') with pixel-aligned `(space :align-to COL)' tabstops
 and zero ASCII `|' pipes or title truncation."
   (let* ((playing-p (and current-id
-                         (egaf-netease-api--id-equal current-id (plist-get song :id))))
+                         (egaf-ncm-api--id-equal current-id (plist-get song :id))))
          (clean (lambda (s)
                   (string-trim
                    (replace-regexp-in-string "[ \t\r\n]+" " " (or s "")))))
@@ -67,7 +67,7 @@ and zero ASCII `|' pipes or title truncation."
          (artist (funcall clean (plist-get song :artist)))
          (album (funcall clean (plist-get song :album)))
          (dur (propertize (or (plist-get song :duration-str)
-                              (egaf-netease-api-format-ms (or (plist-get song :ms) 0)))
+                              (egaf-ncm-api-format-ms (or (plist-get song :ms) 0)))
                           'face 'egaf-dom-muted-face))
          (lv (plist-get song :level))
          (qtag (cond ((equal lv "hires") "Hi-Res")
@@ -98,7 +98,7 @@ and zero ASCII `|' pipes or title truncation."
             (egaf-dom-align-space 96)
             dur)))
 
-(defun egaf-netease-dom-format-playlist-item (pl idx)
+(defun egaf-ncm-dom-format-playlist-item (pl idx)
   "Format personal playlist entry PL at 0-based IDX with aligned metadata."
   (let* ((nm (propertize (or (plist-get pl :name) "未命名歌单")
                          'face 'egaf-dom-primary-face))
@@ -112,7 +112,7 @@ and zero ASCII `|' pipes or title truncation."
             (egaf-dom-align-space 42)
             meta)))
 
-(defun egaf-netease-dom--clean-playlist-rename (new-label)
+(defun egaf-ncm-dom--clean-playlist-rename (new-label)
   "Strip trailing `(N 首...)' metadata suffix from edited playlist NEW-LABEL."
   (string-trim
    (replace-regexp-in-string "[ \t]*([0-9]+[ \t]*首[^)]*)[ \t]*$" ""
@@ -120,13 +120,13 @@ and zero ASCII `|' pipes or title truncation."
 
 ;;;; Write-Back Reconcilers (`:on-dom-commit' Callbacks)
 
-(defun egaf-netease-dom-commit-queue (client app diff &optional _rollback)
+(defun egaf-ncm-dom-commit-queue (client app diff &optional _rollback)
   "Reconcile Text-DOM DIFF onto the NetEase Play Queue (`queue')."
   (let ((old-q (egaf-untracked (egaf-get app :queue)))
         (items (plist-get diff :items)))
-    (egaf-netease-api-queue-reconcile client app old-q items)))
+    (egaf-ncm-api-queue-reconcile client app old-q items)))
 
-(defun egaf-netease-dom--build-optimistic-songs (client app items apply-resolved-fn)
+(defun egaf-ncm-dom--build-optimistic-songs (client app items apply-resolved-fn)
   "Construct optimistic song list from DIFF `:items' and resolve `:inserted-text'."
   (let ((out nil)
         (added-objs nil)
@@ -158,14 +158,14 @@ and zero ASCII `|' pipes or title truncation."
     (dolist (pq pending-queries)
       (let ((ph-id (plist-get pq :ph-id))
             (qtxt (plist-get pq :query)))
-        (egaf-netease-api-resolve-song-query
+        (egaf-ncm-api-resolve-song-query
          client app qtxt
          (lambda (hit err)
            (when (egaf-live-p app)
              (funcall apply-resolved-fn ph-id qtxt hit err))))))
     (cons out added-objs)))
 
-(defun egaf-netease-dom-commit-playlist (client app playlist-id playlist-name diff &optional rollback)
+(defun egaf-ncm-dom-commit-playlist (client app playlist-id playlist-name diff &optional rollback)
   "Reconcile Text-DOM DIFF onto user-owned playlist PLAYLIST-ID."
   (let* ((prev-det (copy-sequence (egaf-untracked (egaf-get app :detail))))
          (rolled-back nil)
@@ -179,46 +179,46 @@ and zero ASCII `|' pipes or title truncation."
                 (funcall rollback err)))))
          (deleted-songs (mapcar (lambda (d) (plist-get d :object))
                                 (plist-get diff :deleted)))
-         (built (egaf-netease-dom--build-optimistic-songs
+         (built (egaf-ncm-dom--build-optimistic-songs
                  client app (plist-get diff :items)
                  (lambda (ph-id qtxt hit err)
                    (let* ((det (egaf-untracked (egaf-get app :detail)))
                           (cur-songs (plist-get det :songs)))
                      (if (or err (null hit))
                          (progn
-                           (when (and det (egaf-netease-api--id-equal (plist-get det :id) playlist-id))
+                           (when (and det (egaf-ncm-api--id-equal (plist-get det :id) playlist-id))
                              (egaf-set app :detail
                                        (plist-put (copy-sequence det) :songs
                                                   (cl-remove ph-id cur-songs
                                                              :key (lambda (s) (plist-get s :id))
                                                              :test #'equal))))
-                           (egaf-netease-api-notify
+                           (egaf-ncm-api-notify
                             app (format "未找到「%s」" qtxt) 'warning 2.2))
-                       (when (and det (egaf-netease-api--id-equal (plist-get det :id) playlist-id))
+                       (when (and det (egaf-ncm-api--id-equal (plist-get det :id) playlist-id))
                          (egaf-set app :detail
                                    (plist-put (copy-sequence det) :songs
                                               (mapcar (lambda (s)
                                                         (if (equal (plist-get s :id) ph-id) hit s))
                                                       cur-songs))))
-                       (egaf-netease-api-playlist-add-song
+                       (egaf-ncm-api-playlist-add-song
                         client app playlist-id playlist-name hit))))))
          (next-songs (car built))
          (added-objs (cdr built)))
-    (when (and prev-det (egaf-netease-api--id-equal (plist-get prev-det :id) playlist-id))
+    (when (and prev-det (egaf-ncm-api--id-equal (plist-get prev-det :id) playlist-id))
       (egaf-set app :detail (plist-put (copy-sequence prev-det) :songs next-songs)))
     (when deleted-songs
-      (egaf-netease-api-playlist-remove-songs
+      (egaf-ncm-api-playlist-remove-songs
        client app playlist-id deleted-songs do-rollback))
     (when added-objs
-      (egaf-netease-api-playlist-add-songs
+      (egaf-ncm-api-playlist-add-songs
        client app playlist-id playlist-name added-objs))
     (when (plist-get diff :reordered)
-      (egaf-netease-api-playlist-reorder-songs
+      (egaf-ncm-api-playlist-reorder-songs
        client app playlist-id
        (cl-remove-if (lambda (s) (< (or (plist-get s :id) 0) 0)) next-songs)
        do-rollback))))
 
-(defun egaf-netease-dom-commit-liked (client app diff &optional rollback)
+(defun egaf-ncm-dom-commit-liked (client app diff &optional rollback)
   "Reconcile Text-DOM DIFF onto Liked Music (`liked')."
   (let* ((prev-det (copy-sequence (egaf-untracked (egaf-get app :detail))))
          (prev-liked (copy-sequence (egaf-untracked (egaf-get app :liked-ids))))
@@ -234,7 +234,7 @@ and zero ASCII `|' pipes or title truncation."
          (del-songs (mapcar (lambda (d) (plist-get d :object))
                             (plist-get diff :deleted)))
          (del-ids (mapcar (lambda (s) (plist-get s :id)) del-songs))
-         (built (egaf-netease-dom--build-optimistic-songs
+         (built (egaf-ncm-dom--build-optimistic-songs
                  client app (plist-get diff :items)
                  (lambda (ph-id _qtxt hit err)
                    (let* ((det (egaf-untracked (egaf-get app :detail)))
@@ -256,25 +256,25 @@ and zero ASCII `|' pipes or title truncation."
                                                 (mapcar (lambda (s)
                                                           (if (equal (plist-get s :id) ph-id) hit s))
                                                         cur-songs)))))
-                       (egaf-netease-api-set-liked-batch client app (list hit) t do-rollback))))))
+                       (egaf-ncm-api-set-liked-batch client app (list hit) t do-rollback))))))
          (next-songs (car built))
          (added-objs (cdr built))
          (added-ids (mapcar (lambda (s) (plist-get s :id)) added-objs))
          (next-liked (append added-ids
                              (cl-remove-if
                               (lambda (id)
-                                (cl-member id del-ids :test #'egaf-netease-api--id-equal))
+                                (cl-member id del-ids :test #'egaf-ncm-api--id-equal))
                               prev-liked))))
     (egaf-batch
       (egaf-set app :liked-ids next-liked)
       (when (and prev-det (eq (egaf-untracked (egaf-get app :nav)) 'liked))
         (egaf-set app :detail (plist-put (copy-sequence prev-det) :songs next-songs))))
     (when del-songs
-      (egaf-netease-api-set-liked-batch client app del-songs nil do-rollback))
+      (egaf-ncm-api-set-liked-batch client app del-songs nil do-rollback))
     (when added-objs
-      (egaf-netease-api-set-liked-batch client app added-objs t do-rollback))))
+      (egaf-ncm-api-set-liked-batch client app added-objs t do-rollback))))
 
-(defun egaf-netease-dom-commit-downloads (client app diff &optional _rollback)
+(defun egaf-ncm-dom-commit-downloads (client app diff &optional _rollback)
   "Reconcile Text-DOM DIFF onto Local Downloads (`downloads').
 Deleting lines removes local FLAC/MP3 files after confirmation; yanking song
 objects or typing `+ 歌名' triggers lossless batch downloads!"
@@ -282,25 +282,25 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
                            (plist-get diff :deleted)))
         (ins-specs (plist-get diff :inserted)))
     (when (and del-songs
-               (egaf-netease-dom--confirm
+               (egaf-ncm-dom--confirm
                 (format "确认从本地下载目录永久删除 %d 个音频文件？ " (length del-songs))))
       (dolist (s del-songs)
-        (egaf-netease-api-delete-download client app s)))
+        (egaf-ncm-api-delete-download client app s)))
     (when ins-specs
       (let ((objs nil))
         (dolist (sp ins-specs)
           (if-let* ((obj (plist-get sp :object)))
               (push obj objs)
             (when-let* ((qtxt (plist-get sp :text)))
-              (egaf-netease-api-resolve-song-query
+              (egaf-ncm-api-resolve-song-query
                client app qtxt
                (lambda (hit err)
                  (when (and (null err) hit (egaf-live-p app))
-                   (egaf-netease-api-download client app hit)))))))
+                   (egaf-ncm-api-download client app hit)))))))
         (when objs
-          (egaf-netease-api-download-batch client app (nreverse objs)))))))
+          (egaf-ncm-api-download-batch client app (nreverse objs)))))))
 
-(defun egaf-netease-dom-commit-my-playlists (client app diff &optional _rollback)
+(defun egaf-ncm-dom-commit-my-playlists (client app diff &optional _rollback)
   "Reconcile Text-DOM DIFF onto user-owned playlists directory (`my-playlists')."
   (let ((deleted (plist-get diff :deleted))
         (updated (plist-get diff :updated))
@@ -311,34 +311,34 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
                     (and (listp (plist-get ins :object))
                          (plist-get (plist-get ins :object) :name)))))
         (when (and (stringp nm) (not (string-empty-p (string-trim nm))))
-          (egaf-netease-api-create-playlist client app (string-trim nm)))))
+          (egaf-ncm-api-create-playlist client app (string-trim nm)))))
     ;; 2. Rename edited playlists in place
     (dolist (upd updated)
       (let* ((pl (plist-get upd :object))
              (pid (plist-get upd :id))
              (special (equal (plist-get pl :special-type) 5))
-             (clean-nm (egaf-netease-dom--clean-playlist-rename
+             (clean-nm (egaf-ncm-dom--clean-playlist-rename
                         (plist-get upd :new-label))))
         (if special
-            (egaf-netease-api-notify app "系统「我喜欢的音乐」歌单名称不可修改" 'warning 2.0)
+            (egaf-ncm-api-notify app "系统「我喜欢的音乐」歌单名称不可修改" 'warning 2.0)
           (when (not (string-empty-p clean-nm))
-            (egaf-netease-api-update-playlist client app pid clean-nm "")))))
+            (egaf-ncm-api-update-playlist client app pid clean-nm "")))))
     ;; 3. Delete removed playlists (with confirmation)
     (let ((deletable (cl-remove-if
                       (lambda (d)
                         (equal (plist-get (plist-get d :object) :special-type) 5))
                       deleted)))
       (when (and deletable
-                 (egaf-netease-dom--confirm
+                 (egaf-ncm-dom--confirm
                   (format "确认永久删除 %d 个自建歌单？ " (length deletable))))
         (dolist (d deletable)
           (let ((pl (plist-get d :object)))
-            (egaf-netease-api-delete-playlist
+            (egaf-ncm-api-delete-playlist
              client app (plist-get d :id) (plist-get pl :name))))))))
 
-;;;; Declarative Props & Nodes for `egaf-netease-ui'
+;;;; Declarative Props & Nodes for `egaf-ncm-ui'
 
-(defun egaf-netease-dom-table-props (app &optional owned-playlist-id dl-mode
+(defun egaf-ncm-dom-table-props (app &optional owned-playlist-id dl-mode
                                          kind title)
   "Build `egaf-data-table' Text-DOM keyword arguments for a NetEase song table."
   (let* ((cl (egaf-untracked (egaf-get app :client)))
@@ -351,7 +351,7 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
                              ((eq nav 'liked) 'liked)
                              (t nav))))
          (fmt (lambda (row idx)
-                (egaf-netease-dom-format-song row idx cur-id))))
+                (egaf-ncm-dom-format-song row idx cur-id))))
     (cond
      (owned-playlist-id
       (list :dom-collection 'playlist-tracks
@@ -360,7 +360,7 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
             :dom-format-row fmt
             :on-dom-commit
             (lambda (diff rb)
-              (egaf-netease-dom-commit-playlist
+              (egaf-ncm-dom-commit-playlist
                cl app owned-playlist-id (or title "歌单") diff rb))))
      (dl-mode
       (list :dom-collection 'downloads
@@ -369,7 +369,7 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
             :dom-format-row fmt
             :on-dom-commit
             (lambda (diff rb)
-              (egaf-netease-dom-commit-downloads cl app diff rb))))
+              (egaf-ncm-dom-commit-downloads cl app diff rb))))
      ((eq eff-kind 'liked)
       (list :dom-collection 'liked
             :dom-title "我喜欢的音乐"
@@ -377,7 +377,7 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
             :dom-format-row fmt
             :on-dom-commit
             (lambda (diff rb)
-              (egaf-netease-dom-commit-liked cl app diff rb))))
+              (egaf-ncm-dom-commit-liked cl app diff rb))))
      (t
       (let ((cname (pcase eff-kind
                      ('daily 'daily-songs)
@@ -392,7 +392,7 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
               :dom-editable nil
               :dom-format-row fmt))))))
 
-(defun egaf-netease-dom-collection-header-nodes (app kind det-id title subtitle
+(defun egaf-ncm-dom-collection-header-nodes (app kind det-id title subtitle
                                                      owned-pl-p deletable-pl-p
                                                      sub-pl-p hero-cover songs)
   "Return zero-layout `egaf-dom-node' fields for collection metadata editing."
@@ -408,7 +408,7 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
         (lambda (new-title _rb)
           (let* ((det (egaf-untracked (egaf-get app :detail)))
                  (cur-desc (or (plist-get det :subtitle) subtitle "")))
-            (egaf-netease-api-update-playlist cl app det-id new-title cur-desc))))
+            (egaf-ncm-api-update-playlist cl app det-id new-title cur-desc))))
        (egaf-dom-node
         :role 'field :field :playlist-desc :label "Description"
         :value (or subtitle "") :editable t
@@ -416,7 +416,7 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
         (lambda (new-desc _rb)
           (let* ((det (egaf-untracked (egaf-get app :detail)))
                  (cur-title (or (plist-get det :title) title "")))
-            (egaf-netease-api-update-playlist cl app det-id cur-title new-desc))))))
+            (egaf-ncm-api-update-playlist cl app det-id cur-title new-desc))))))
      ;; Third-party public playlist: editable `Subscribed: yes/no'
      ((and (eq kind 'playlist) det-id (not owned-pl-p))
       (list
@@ -428,12 +428,12 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
           (let ((want-sub (member (downcase (string-trim new-val))
                                   '("yes" "true" "1" "on" "已收藏"))))
             (unless (eq (not (null want-sub)) (not (null sub-pl-p)))
-              (egaf-netease-api-toggle-subscribe-playlist
+              (egaf-ncm-api-toggle-subscribe-playlist
                cl app det-id sub-pl-p
                (list :title title :cover hero-cover :songs songs))))))))
      (t nil))))
 
-(defun egaf-netease-dom-lyrics-nodes (app)
+(defun egaf-ncm-dom-lyrics-nodes (app)
   "Return zero-layout `egaf-dom-node' descriptors for the Full-Screen Lyrics view."
   (let* ((cl (egaf-untracked (egaf-get app :client)))
          (song (egaf-get app :current-song))
@@ -442,12 +442,12 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
          (show-trans (egaf-get app :show-lyric-trans))
          (off (float (or (egaf-get app :lyric-offset) 0.0)))
          (pos (+ (float (or (egaf-get app :pos-sec) 0.0)) off))
-         (act-i (max 0 (egaf-netease-api-active-lyric-index lines pos)))
+         (act-i (max 0 (egaf-ncm-api-active-lyric-index lines pos)))
          (items (cl-loop for ln in lines for li from 0
                          for sec = (car ln)
                          for txt = (cdr ln)
                          for tr = (and show-trans
-                                       (egaf-netease-api-lyric-trans-at trans sec))
+                                       (egaf-ncm-api-lyric-trans-at trans sec))
                          collect (list :id li :index li :time sec
                                        :text txt :trans tr))))
     (list
@@ -466,7 +466,7 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
       (lambda (new-val _rb)
         (let ((parsed (string-to-number (string-trim new-val))))
           (egaf-set app :lyric-offset (max -15.0 (min 15.0 (float parsed))))
-          (egaf-netease-api-notify
+          (egaf-ncm-api-notify
            app (format "歌词时间轴偏移：%+.1fs" (egaf-untracked (egaf-get app :lyric-offset)))
            'info 1.6))))
      (egaf-dom-node
@@ -492,9 +492,9 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
       (lambda (it _id _idx)
         (let ((sec (float (or (plist-get it :time) 0.0)))
               (cur-off (float (or (egaf-untracked (egaf-get app :lyric-offset)) 0.0))))
-          (egaf-netease-api-seek cl app (max 0.0 (- sec cur-off)))))))))
+          (egaf-ncm-api-seek cl app (max 0.0 (- sec cur-off)))))))))
 
-(defun egaf-netease-dom-comments-nodes (app)
+(defun egaf-ncm-dom-comments-nodes (app)
   "Return zero-layout `egaf-dom-node' descriptors for the Song Comments drawer."
   (let* ((cl (egaf-untracked (egaf-get app :client)))
          (song (egaf-get app :comments-song))
@@ -515,7 +515,7 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
       :on-commit
       (lambda (txt _rb)
         (when (and sid (not (string-empty-p (string-trim txt))))
-          (egaf-netease-api-post-comment
+          (egaf-ncm-api-post-comment
            cl app sid (string-trim txt)
            (egaf-untracked (egaf-get app :comment-reply-target))))))
      (egaf-dom-node
@@ -539,12 +539,12 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
       (lambda (c _id _idx)
         (egaf-set app :comment-reply-target
                   (list :id (plist-get c :id) :user (plist-get c :user)))
-        (egaf-netease-api-notify
+        (egaf-ncm-api-notify
          app (format "已选择回复 @%s（C-x C-q 填写 New Reply 提交）"
                      (or (plist-get c :user) "乐迷"))
          'info 2.0))))))
 
-(defun egaf-netease-dom-background-nodes (app)
+(defun egaf-ncm-dom-background-nodes (app)
   "Return always-available Text-DOM nodes (`queue' and `my-playlists') for APP.
 When `queue' drawer is already open at top, `egaf-dom' deduplicates `queue'
 automatically so it never renders twice."
@@ -577,9 +577,9 @@ automatically so it never renders twice."
       :scroll-id 'ncm-q-scroll
       :item-height 52.0
       :editable t
-      :format-item (lambda (s idx) (egaf-netease-dom-format-song s idx cur-id))
-      :on-activate (lambda (_s _id idx) (egaf-netease-api-queue-jump cl app idx))
-      :on-commit (lambda (diff rb) (egaf-netease-dom-commit-queue cl app diff rb)))
+      :format-item (lambda (s idx) (egaf-ncm-dom-format-song s idx cur-id))
+      :on-activate (lambda (_s _id idx) (egaf-ncm-api-queue-jump cl app idx))
+      :on-commit (lambda (diff rb) (egaf-ncm-dom-commit-queue cl app diff rb)))
      ;; User-Owned Playlists directory (create `+ 新歌单', rename in place, delete)
      (when (consp my-pls)
        (egaf-dom-node
@@ -589,32 +589,32 @@ automatically so it never renders twice."
         :items my-pls
         :get-id (lambda (p i) (or (plist-get p :id) i))
         :editable '(:delete t :insert t :rename t :reorder nil)
-        :format-item #'egaf-netease-dom-format-playlist-item
+        :format-item #'egaf-ncm-dom-format-playlist-item
         :on-activate (lambda (pl _id _idx)
-                       (when (fboundp 'egaf-netease-ui--open-playlist)
-                         (egaf-netease-ui--open-playlist app pl)))
+                       (when (fboundp 'egaf-ncm-ui--open-playlist)
+                         (egaf-ncm-ui--open-playlist app pl)))
         :on-commit (lambda (diff rb)
-                     (egaf-netease-dom-commit-my-playlists cl app diff rb)))))))
+                     (egaf-ncm-dom-commit-my-playlists cl app diff rb)))))))
 
 ;;;; Optional Zero-Glue `Embark' Target Integration
 
 (defvar embark-keymap-alist)
 (defvar embark-target-finders)
 
-(defun egaf-netease-dom--embark-target ()
-  "Expose `'egaf-object' NetEase song plists at point as `egaf-netease-song'."
+(defun egaf-ncm-dom--embark-target ()
+  "Expose `'egaf-object' NetEase song plists at point as `egaf-ncm-song'."
   (when (derived-mode-p 'egaf-mode 'special-mode)
     (when-let* ((obj (get-text-property (line-beginning-position) 'egaf-object)))
       (when (and (listp obj) (plist-get obj :id) (plist-get obj :name)
                  (plist-member obj :artist))
-        (cons 'egaf-netease-song
+        (cons 'egaf-ncm-song
               (format "%s - %s (#%s)"
                       (plist-get obj :name)
                       (or (plist-get obj :artist) "")
                       (plist-get obj :id)))))))
 
 (with-eval-after-load 'embark
-  (add-hook 'embark-target-finders #'egaf-netease-dom--embark-target))
+  (add-hook 'embark-target-finders #'egaf-ncm-dom--embark-target))
 
-(provide 'egaf-netease-dom)
-;;; egaf-netease-dom.el ends here
+(provide 'egaf-ncm-dom)
+;;; egaf-ncm-dom.el ends here

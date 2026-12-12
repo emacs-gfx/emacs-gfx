@@ -555,7 +555,15 @@ def parse_metadata(pkg_dir: Path, name: str, ws_packages: dict) -> dict:
     if not reqs:
         reqs = [("emacs", "29.1")]
     ws_meta = ws_packages.get(name) if isinstance(ws_packages, dict) else None
-    repo = ws_meta.get("repo") if isinstance(ws_meta, dict) and isinstance(ws_meta.get("repo"), str) else ""
+    is_projected = (
+        isinstance(ws_meta, dict)
+        and (ws_meta.get("project") is True or bool(ws_meta.get("projection")))
+    )
+    repo = (
+        ws_meta.get("repo")
+        if is_projected and isinstance(ws_meta.get("repo"), str)
+        else MONOREPO_SLUG
+    )
     if not repo:
         repo = repo_slug_from_url(url)
     try:
@@ -756,8 +764,14 @@ def write_package_detail_page(
     summary = html.escape(rec["summary"])
     tarball = html.escape(rec["file"])
     repo = rec["repo"]
-    repo_url = html.escape(f"https://github.com/{repo}")
-    safe_repo = html.escape(repo)
+    relpath = rec.get("relpath") or ""
+    raw_repo_url = (
+        f"https://github.com/{repo}/tree/main/{relpath}"
+        if repo == MONOREPO_SLUG and relpath
+        else f"https://github.com/{repo}"
+    )
+    repo_url = html.escape(raw_repo_url)
+    safe_repo = html.escape(f"{repo}/{relpath}" if repo == MONOREPO_SLUG and relpath else repo)
     stamp = rec.get("updated", "")
     commit = rec.get("commit", "")
     size_label = format_size_kb(rec["size"])
@@ -1089,9 +1103,9 @@ def verify_clean_install(out_dir: Path, emacs: str) -> None:
         byte-compile-error-on-warn nil)
   (package-initialize)
   (package-refresh-contents)
-  (dolist (pkg '(egfx-browser egaf-monitor egaf-mesh egaf-netease egfx-arcade egfx-bevy))
+  (dolist (pkg '(egfx-browser egaf-monitor egaf-mesh egaf-ncm egfx-arcade egfx-bevy))
     (package-install pkg))
-  (dolist (feat '(egfx egaf egfx-mesh egfx-audio egfx-wgpu egfx-browser egaf-monitor egaf-mesh egaf-netease egfx-game egfx-retro egfx-doom egfx-tyrian egfx-bevy egfx-arcade))
+  (dolist (feat '(egfx egaf egfx-mesh egfx-audio egfx-wgpu egfx-browser egaf-monitor egaf-mesh egaf-ncm egfx-game egfx-retro egfx-doom egfx-tyrian egfx-bevy egfx-arcade))
     (require feat))
   (princ (format "VERIFIED_ELPA_OK: %d packages installed & loaded\\n"
                  (length package-activated-list))))

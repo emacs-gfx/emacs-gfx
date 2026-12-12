@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Persistent HTTP/1.1 Keep-Alive NDJSON worker for `egaf-netease'.
+// Persistent HTTP/1.1 Keep-Alive NDJSON worker for `egaf-ncm'.
 // Eliminates per-request Node.js cold start (~200ms) and TLS handshakes (~300ms),
 // cutting NetEase Cloud Music API latency from ~1000ms down to ~60-180ms.
 

@@ -73,12 +73,12 @@
       "url": "https://github.com/emacs-gfx/egaf-mesh.git",
       "project": false
     },
-    "egaf-netease": {
-      "path": "apps/egaf-netease",
+    "egaf-ncm": {
+      "path": "apps/egaf-ncm",
       "role": "application",
       "branch": "main",
-      "repo": "emacs-gfx/egaf-netease",
-      "url": "https://github.com/emacs-gfx/egaf-netease.git",
+      "repo": "emacs-gfx/egaf-ncm",
+      "url": "https://github.com/emacs-gfx/egaf-ncm.git",
       "project": false
     },
     "egfx-game": {
