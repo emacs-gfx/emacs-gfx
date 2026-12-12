@@ -1,0 +1,398 @@
+;;; check-egaf-docs.el --- Verify EGAF Markdown docs against live Public API -*- lexical-binding: t; -*-
+
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Commentary:
+;; Mechanical drift gate for EGAF documentation (`docs/building-egaf-apps.md',
+;; `packages/egaf/README.md', and `apps/egaf-monitor/README.md'):
+;; 1. Parses the live Public API inventory from `packages/egaf/egaf.el'.
+;; 2. Verifies 1:1 set equality between `egaf-defapp'/`egaf-app-open' live
+;;    `&key' parameters and the `Supported Shell Keywords' table in
+;;    `docs/building-egaf-apps.md'.
+;; 3. Verifies every backticked `egaf-*' symbol across Markdown docs exists in
+;;    `egaf.el''s Public API (or is a loaded subfeature / bound internal sym).
+;; 4. Byte-compiles (`byte-compile-error-on-warn') and headlessly mounts every
+;;    complete ```elisp block, and validates AST call heads & `&key' arguments
+;;    of partial `...' snippets against live function arglists.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'bytecomp)
+(require 'help-fns)
+(require 'subr-x)
+(require 'egfx)
+(require 'egaf)
+
+(defun egaf-doccheck--repo-root ()
+  "Locate monorepo root containing `workspace.json'."
+  (let* ((egaf-lib (or (locate-library "egaf") default-directory))
+         (root (locate-dominating-file egaf-lib "workspace.json")))
+    (unless root
+      (error "check-egaf-docs: could not locate workspace.json from %s" egaf-lib))
+    (expand-file-name root)))
+
+(defun egaf-doccheck--public-symbols (egaf-entry)
+  "Parse declared public symbols hash-table from EGAF-ENTRY Commentary."
+  (let ((tbl (make-hash-table :test #'eq)))
+    (puthash 'egaf t tbl)
+    (with-temp-buffer
+      (insert-file-contents egaf-entry)
+      (goto-char (point-min))
+      (let ((end (save-excursion (search-forward ";;; Code:"))))
+        (while (re-search-forward
+                "^;; \\(?:Function\\|Macro\\|Variable\\|Hook\\|Error\\): \\([^ ()\n]+\\)"
+                end t)
+          (puthash (intern (match-string 1)) t tbl))))
+    tbl))
+
+(defun egaf-doccheck--arglist-keywords (fn-sym)
+  "Return `(POS-COUNT . ALLOWED-KEYWORDS)' for FN-SYM, or nil if open."
+  (let* ((comp-impl (intern-soft (format "%s--egaf-render" fn-sym)))
+         (target (if (and comp-impl (fboundp comp-impl)) comp-impl fn-sym))
+         (usage-str (and (fboundp target)
+                         (car-safe (help-split-fundoc (documentation target t) target))))
+         (arglist (cond
+                   ((and (stringp usage-str) (string-prefix-p "(" usage-str))
+                    (cdr-safe (ignore-errors (read usage-str))))
+                   ((fboundp target)
+                    (help-function-arglist target t)))))
+    (when (and (listp arglist) (memq '&key arglist))
+      (let ((pos-count (cl-position '&key arglist))
+            (after (cdr (memq '&key arglist)))
+            (allow-other (memq '&allow-other-keys arglist))
+            (kws nil))
+        ;; `egaf-defcomponent' appends `&allow-other-keys' internally for `:children';
+        ;; treat component renderers without `&rest' as strict on declared keys + `:key'/`:id'/`:children'.
+        (when (and allow-other (not comp-impl))
+          (setq after nil))
+        (when after
+          (dolist (spec after)
+            (unless (memq spec '(&optional &rest &allow-other-keys &aux))
+              (let* ((var (if (consp spec) (car spec) spec))
+                     (kw-name (if (consp var)
+                                  (intern (downcase (symbol-name (car var))))
+                                (intern (concat ":" (downcase (symbol-name var)))))))
+                (push kw-name kws))))
+          (when comp-impl
+            (dolist (extra '(:key :id :children :slots))
+              (cl-pushnew extra kws)))
+          (cons (or pos-count 0) kws))))))
+
+(defun egaf-doccheck--check-shell-keyword-table (md-file)
+  "Verify `Supported Shell Keywords' table in MD-FILE matches `egaf-app-open'."
+  (let* ((info (egaf-doccheck--arglist-keywords 'egaf-app-open))
+         (live-kws (cl-sort (copy-sequence (cons :doc (cdr info)))
+                            #'string< :key #'symbol-name))
+         (doc-kws nil))
+    (with-temp-buffer
+      (insert-file-contents md-file)
+      (goto-char (point-min))
+      (unless (search-forward "### Supported Shell Keywords" nil t)
+        (error "%s: missing `### Supported Shell Keywords' section" md-file))
+      (let ((sec-end (save-excursion
+                       (if (re-search-forward "^###? " nil t)
+                           (point)
+                         (point-max)))))
+        (while (re-search-forward "^| \\([^|\n]+\\) |" sec-end t)
+          (let ((col1 (match-string 1)))
+            (save-match-data
+              (let ((pos 0))
+                (while (string-match "`:\\([a-z0-9-]+\\)`" col1 pos)
+                  (cl-pushnew (intern (concat ":" (match-string 1 col1))) doc-kws)
+                  (setq pos (match-end 0)))))))))
+    (setq doc-kws (cl-sort doc-kws #'string< :key #'symbol-name))
+    (let ((missing (cl-set-difference live-kws doc-kws))
+          (stale (cl-set-difference doc-kws live-kws)))
+      (when (or missing stale)
+        (error "%s: `Supported Shell Keywords' drift! missing=%S stale=%S"
+               (file-name-nondirectory md-file) missing stale)))))
+
+(defun egaf-doccheck--ignored-sym-name-p (name)
+  "Return non-nil when `egaf-*' token NAME is an app slug, ID, or file stem."
+  (or (string-prefix-p "egaf-monitor" name)
+      (string-prefix-p "egaf-netease" name)
+      (string-prefix-p "egaf-mesh" name)
+      (string-prefix-p "egaf-notes" name)
+      (string-prefix-p "egaf-sample" name)
+      (string-prefix-p "egaf-demo" name)
+      (string-prefix-p "egaf-verify" name)
+      (string-prefix-p "egaf-rt-" name)
+      (string-prefix-p "egaf-proc-" name)
+      (string-prefix-p "egaf-confirm-" name)
+      (string-prefix-p "egaf-search-" name)
+      (member name '("egaf-app" "egaf-node" "egaf-lbox" "egaf-store"
+                     "egaf-sidebar" "egaf-textarea" "egaf-table" "egaf-tbl"
+                     "egaf-toolbar" "egaf-scope-bar" "egaf-statusbar"
+                     "egaf-data-table" "egaf-chart"
+                     "egaf-object" "egaf-collection" "egaf-item-id"
+                     "egaf-on-activate" "egaf-role" "egaf-field" "egaf-dom"))))
+
+(defun egaf-doccheck--check-inline-symbols (md-file pub-tbl)
+  "Verify every backticked `egaf-*' symbol in MD-FILE against PUB-TBL."
+  (with-temp-buffer
+    (insert-file-contents md-file)
+    ;; Strip fenced code blocks first (checked separately by AST/bytecomp).
+    (goto-char (point-min))
+    (while (re-search-forward "^```[^\n]*\n\\(?:.*\n\\)*?```" nil t)
+      (replace-match ""))
+    (goto-char (point-min))
+    (while (re-search-forward "`\\([^`\n]+\\)`" nil t)
+      (let ((span (match-string 1))
+            (pos 0))
+        (unless (or (string-match-p "\\.\\(el\\|elc\\|tar\\|md\\)\\b" span)
+                    (string-match-p "\\*" span)
+                    (string-match-p "{" span)
+                    (string-prefix-p "--egaf-" span)
+                    (string-prefix-p "M-x " span))
+          (while (string-match "\\begaf--?[a-z0-9-]+" span pos)
+            (let* ((tok (match-string 0 span))
+                   (after-idx (match-end 0))
+                   (prev-ch (and (> (match-beginning 0) 0)
+                                 (aref span (1- (match-beginning 0)))))
+                   (next-ch (and (< after-idx (length span))
+                                 (aref span after-idx))))
+              (setq pos after-idx)
+              (unless (or (eq prev-ch ?-)
+                          (eq prev-ch ?/)
+                          (eq next-ch ?*)
+                          (eq next-ch ?/)
+                          (string-suffix-p "-" tok)
+                          (egaf-doccheck--ignored-sym-name-p tok))
+                (let ((sym (intern tok)))
+                  (if (string-prefix-p "egaf--" tok)
+                      (unless (or (fboundp sym) (boundp sym))
+                        (error "%s: backticked internal symbol `%s' does not exist"
+                               (file-name-nondirectory md-file) tok))
+                    (unless (or (gethash sym pub-tbl)
+                                (featurep sym))
+                      (error "%s: backticked symbol `%s' is not in egaf.el Public API"
+                             (file-name-nondirectory md-file) tok))))))))))))
+
+(defconst egaf-doccheck--reserved-text-ui-keys
+  '("<left>" "<right>" "<up>" "<down>"
+    "C-b" "C-f" "C-p" "C-n" "C-a" "C-e"
+    "<home>" "<end>" "M-<" "M->"
+    "C-v" "M-v" "<next>" "<prior>" "C-l" "q")
+  "Native Emacs text-UI keys that app `:shortcuts' must not hijack.")
+
+(defun egaf-doccheck--extract-shortcut-keys (form)
+  "Return list of string keys bound inside shortcut alist FORM."
+  (let ((keys nil))
+    (cl-labels
+        ((walk (f)
+           (when (consp f)
+             (cond
+              ((and (eq (car f) 'cons) (stringp (cadr f)))
+               (push (cadr f) keys))
+              ((and (eq (car f) 'quote) (consp (cadr f)))
+               (dolist (pair (cadr f))
+                 (when (and (consp pair) (stringp (car pair)))
+                   (push (car pair) keys))))
+              (t
+               (dolist (item f)
+                 (when (consp item) (walk item))))))))
+      (walk form))
+    (nreverse keys)))
+
+(defun egaf-doccheck--check-shortcuts-form (form label)
+  "Assert shortcut alist FORM under LABEL does not hijack reserved Emacs keys."
+  (dolist (k (egaf-doccheck--extract-shortcut-keys form))
+    (when (member k egaf-doccheck--reserved-text-ui-keys)
+      (error "%s: `:shortcuts' hijacks native Emacs key `%s' (use `:on-escape' for `q' or non-motion keys like `['/`]')"
+             label k))))
+
+(defun egaf-doccheck--check-app-shortcuts (root)
+  "Scan all `apps/egaf-*/*.el' `:shortcuts' definitions for reserved Emacs keys."
+  (let ((checked 0))
+    (dolist (file (file-expand-wildcards (expand-file-name "apps/egaf-*/*.el" root)))
+      (with-temp-buffer
+        (insert-file-contents file)
+        (goto-char (point-min))
+        (let ((defuns (make-hash-table :test #'eq))
+              (apps nil))
+          (condition-case nil
+              (while t
+                (let ((f (read (current-buffer))))
+                  (when (consp f)
+                    (cond
+                     ((and (eq (car f) 'defun) (symbolp (cadr f)))
+                      (puthash (cadr f) f defuns))
+                     ((eq (car f) 'egaf-defapp)
+                      (push f apps))))))
+            (end-of-file nil))
+          (dolist (app-form apps)
+            (setq checked (1+ checked))
+            (let ((p (cddr app-form)))
+              (while (and (consp p) (keywordp (car p)))
+                (when (eq (car p) :shortcuts)
+                  (let* ((val (cadr p))
+                         (src (if (and (consp val) (symbolp (car val))
+                                       (gethash (car val) defuns))
+                                  (gethash (car val) defuns)
+                                val)))
+                    (egaf-doccheck--check-shortcuts-form
+                     src (format "%s (%s)" (file-name-nondirectory file) (cadr app-form)))))
+                (setq p (cddr p))))))))
+    checked))
+
+(defun egaf-doccheck--walk-ast (form md-file pub-tbl local-defs)
+  "Recursively validate `egaf-*' calls and `&key' keywords in FORM."
+  (when (consp form)
+    (let ((head (car form)))
+      (when (memq head '(defun cl-defun defmacro defvar defconst defcustom egaf-defapp egaf-defcomponent))
+        (when (symbolp (cadr form))
+          (puthash (cadr form) t local-defs)))
+      (when (and (symbolp head)
+                 (not (memq head '(quote function \`)))
+                 (string-prefix-p "egaf-" (symbol-name head)))
+        (let ((hname (symbol-name head)))
+          (unless (or (gethash head local-defs)
+                      (egaf-doccheck--ignored-sym-name-p hname)
+                      (gethash head pub-tbl)
+                      (and (string-prefix-p "egaf--" hname) (fboundp head)))
+            (error "%s: code block calls undeclared public API `(%s ...)'"
+                   (file-name-nondirectory md-file) hname))
+          ;; Validate keyword arguments on `egaf-defapp' and `&key' functions!
+          (cond
+           ((eq head 'egaf-defapp)
+            (let* ((allowed (cons :doc (cdr (egaf-doccheck--arglist-keywords 'egaf-app-open))))
+                   (p (cddr form)))
+              (when (and p (listp (car p)) (null (car p)))
+                (error "%s: `(egaf-defapp %s () ...)' must not have `()' arglist"
+                       (file-name-nondirectory md-file) (cadr form)))
+              (while (and (consp p) (keywordp (car p)))
+                (unless (memq (car p) allowed)
+                  (error "%s: `(egaf-defapp %s ...)' uses invalid keyword `%s'"
+                         (file-name-nondirectory md-file) (cadr form) (car p)))
+                (when (eq (car p) :shortcuts)
+                  (egaf-doccheck--check-shortcuts-form
+                   (cadr p) (format "%s (`egaf-defapp %s')"
+                                    (file-name-nondirectory md-file) (cadr form))))
+                (setq p (cddr p)))))
+           (t
+            (when-let* ((kw-info (egaf-doccheck--arglist-keywords head))
+                        (pos-n (car kw-info))
+                        (allowed (cdr kw-info)))
+              (let ((args (nthcdr pos-n (cdr form))))
+                ;; Skip any remaining non-keyword optional positional args
+                (while (and (consp args) (not (keywordp (car args))))
+                  (setq args (cdr args)))
+                (while (and (consp args) (keywordp (car args)))
+                  (unless (memq (car args) allowed)
+                    (error "%s: `(%s ...)' uses invalid keyword `%s' (allowed: %S)"
+                           (file-name-nondirectory md-file) hname (car args) allowed))
+                  (setq args (cddr args)))))))))
+      (unless (eq head 'quote)
+        (let ((tail (cdr form)))
+          (while (consp tail)
+            (egaf-doccheck--walk-ast (car tail) md-file pub-tbl local-defs)
+            (setq tail (cdr tail))))))))
+
+(defun egaf-doccheck--compile-and-smoke-block (code md-file idx)
+  "Byte-compile complete Elisp block CODE from MD-FILE (#IDX) with 0 warnings."
+  (let* ((tmp-dir (make-temp-file "egaf-doc-compile-" t))
+         (full-pkg-p (string-match-p "\\`;;; \\([a-z0-9-]+\\)\\.el" (string-trim-left code)))
+         (fname (if (and full-pkg-p
+                         (string-match "\\`;;; \\([a-z0-9-]+\\.el\\)" (string-trim-left code)))
+                    (match-string 1 (string-trim-left code))
+                  (format "egaf-doc-snippet-%d.el" idx)))
+         (el-path (expand-file-name fname tmp-dir))
+         (defined-apps nil))
+    (unwind-protect
+        (progn
+          (with-temp-file el-path
+            (if full-pkg-p
+                (insert code "\n")
+              (insert ";;; -*- lexical-binding: t; -*-\n"
+                      "(require 'cl-lib)\n(require 'egfx)\n(require 'egaf)\n\n"
+                      code "\n")))
+          ;; Collect any `egaf-defapp' commands defined in this block for headless smoke mount.
+          (with-temp-buffer
+            (insert-file-contents el-path)
+            (goto-char (point-min))
+            (condition-case err
+                (while t
+                  (let ((f (read (current-buffer))))
+                    (when (and (consp f) (eq (car f) 'egaf-defapp) (symbolp (cadr f)))
+                      (push (cadr f) defined-apps))))
+              (end-of-file nil)
+              (error (error "%s (block #%d): Lisp read error: %S"
+                            (file-name-nondirectory md-file) idx err))))
+          (let ((byte-compile-error-on-warn t)
+                (load-prefer-newer t))
+            (unless (byte-compile-file el-path)
+              (error "%s (block #%d): byte-compilation failed"
+                     (file-name-nondirectory md-file) idx)))
+          ;; Smoke-mount any defined `egaf-defapp' command under `mock' backend!
+          (when defined-apps
+            (load (byte-compile-dest-file el-path) nil t)
+            (let ((egfx-default-backend 'mock)
+                  (egaf-motion-enabled nil))
+              (save-window-excursion
+                (dolist (cmd (nreverse defined-apps))
+                  (let ((buf (funcall cmd)))
+                    (unwind-protect
+                        (unless (and (buffer-live-p buf)
+                                     (egaf-live-p (egaf-buffer-app buf)))
+                          (error "%s (block #%d): `egaf-defapp' `%s' failed headless mount"
+                                 (file-name-nondirectory md-file) idx cmd))
+                      (when (buffer-live-p buf)
+                        (when-let* ((a (egaf-buffer-app buf)))
+                          (egaf-unmount a))
+                        (kill-buffer buf)))))))))
+      (ignore-errors (delete-directory tmp-dir t)))))
+
+(defun egaf-doccheck--check-code-blocks (md-file pub-tbl)
+  "Validate all ```elisp fenced blocks in MD-FILE against PUB-TBL and compiler."
+  (let ((blocks nil))
+    (with-temp-buffer
+      (insert-file-contents md-file)
+      (goto-char (point-min))
+      (while (re-search-forward "^```elisp[ \t]*\n\\(\\(?:.*\n\\)*?\\)```" nil t)
+        (push (match-string 1) blocks)))
+    (setq blocks (nreverse blocks))
+    (cl-loop
+     for idx from 1
+     for raw in blocks
+     for has-ellipsis = (string-match-p "\\.\\{3\\}" raw)
+     for sanitized = (replace-regexp-in-string "\\.\\{3\\}" "nil" raw)
+     for local-defs = (make-hash-table :test #'eq)
+     do
+     ;; Skip pure M-x comment-only quick-start blocks if they contain no S-exps,
+     ;; otherwise parse & AST-check every block!
+     (with-temp-buffer
+       (insert sanitized)
+       (goto-char (point-min))
+       (condition-case err
+           (while t
+             (let ((form (read (current-buffer))))
+               (egaf-doccheck--walk-ast form md-file pub-tbl local-defs)))
+         (end-of-file nil)
+         (error (error "%s (elisp block #%d): read/AST error: %S"
+                       (file-name-nondirectory md-file) idx err))))
+     ;; Complete blocks without `...' and without free partial placeholders
+     ;; must also byte-compile with zero warnings!
+     (unless (or has-ellipsis
+                 (string-match-p "\\bcap-down\\b" raw))
+       (egaf-doccheck--compile-and-smoke-block raw md-file idx)))
+    (length blocks)))
+
+(let* ((root (egaf-doccheck--repo-root))
+       (egaf-entry (expand-file-name "packages/egaf/egaf.el" root))
+       (pub-tbl (egaf-doccheck--public-symbols egaf-entry))
+       (guide-md (expand-file-name "docs/building-egaf-apps.md" root))
+       (egaf-md (expand-file-name "packages/egaf/README.md" root))
+       (mon-md (expand-file-name "apps/egaf-monitor/README.md" root))
+       (ncm-md (expand-file-name "apps/egaf-netease/README.md" root))
+       (mesh-md (expand-file-name "apps/egaf-mesh/README.md" root))
+       (total-blocks 0))
+  (let ((app-count (egaf-doccheck--check-app-shortcuts root)))
+    (egaf-doccheck--check-shell-keyword-table guide-md)
+    (dolist (f (list guide-md egaf-md mon-md ncm-md mesh-md))
+      (egaf-doccheck--check-inline-symbols f pub-tbl)
+      (setq total-blocks (+ total-blocks (egaf-doccheck--check-code-blocks f pub-tbl))))
+    (princ (format "EGAF docs verified: 5 files, %d elisp blocks, %d app shortcuts, shell keywords 1:1\n"
+                   total-blocks app-count))))
+
+;;; check-egaf-docs.el ends here

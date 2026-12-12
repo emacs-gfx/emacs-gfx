@@ -1,0 +1,1293 @@
+;;; egaf.el --- Emacs Graphical Application Framework over EGFX -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Kinney Zhang
+
+;; Author: Kinney Zhang <vhkdzszh@gmail.com>
+;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
+;; Version: 0.1.0
+;; URL: https://github.com/emacs-gfx/emacs-gfx
+;; Keywords: gui, graphics, gpu, framework, tools
+;; Package-Requires: ((emacs "29.1") (egfx "0.1.4"))
+
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Commentary:
+
+;; Emacs Graphical Application Framework (EGAF): a universal, five-layer,
+;; declarative GPU-accelerated GUI system for GNU Emacs 29.1+, built directly
+;; on `egfx''s native retained GPU scene protocol (`egfx-scene-apply').
+;;
+;; Five-Layer Universal Architecture (upper layers never seal lower layers):
+;; - L0 Universal GPU 2D Paint & Vector Substrate: full CSS Box Paint on any
+;;   `egaf-box' (solid / angled linear / radial gradients, 4-corner independent
+;;   border-radius, 4-side independent borders, outer `:ring', multi-layer
+;;   `:shadow' & glow stacks, center-origin GPU `:transform', `<svg viewBox>'
+;;   `egaf-vector', and `:draw' procedural `<canvas>' GPU escape hatch).
+;; - L1 Universal 2D Box, Track Grid & Rich Inline Layout Engine: algebraic
+;;   units (`px', `(:pct N)', `(:vw N)', `(:vh N)', `fill', `auto', `(:calc …)'),
+;;   4-side `padding' & `margin' (including `auto' centering & push), Flexbox,
+;;   full 2D CSS Track Grid (`(:fr N)', `(:minmax …)', `:col-span', `:row-span'),
+;;   multi-span flowing `egaf-rich-text' with inline pills & links, `relative' /
+;;   `absolute' / `sticky' / `egaf-portal' positioning, 2D `overflow-x' /
+;;   `overflow-y' GPU scroll, and weak `:test eq' subtree layout memoization.
+;; - L2 Stylesheet, Scoped `$var' Cascade & 60 FPS Transition Engine: reusable
+;;   classes (`egaf-defstyle', `:class'), arbitrary scoped design variables
+;;   (`egaf-vars', `($ :key fallback)'), universal pseudo-states (`:hover',
+;;   `:active', `:focus', `:focus-visible', `:disabled', `:selected', `:checked'),
+;;   `:container' width queries, and 60 FPS declarative `:transition'.
+;; - L3 Reactive Signals, Keyed Components with Slots, Scoped Emacs Keymaps &
+;;   Native In-Canvas Text Editor: `egaf-defcomponent' with named & scoped slots
+;;   (`egaf-slot'), `:model' two-way signal binding, Emacs lifecycle hooks
+;;   (`egaf-use-subscribe', `egaf-use-timer', `egaf-use-process',
+;;   `egaf-use-buffer'), hierarchical Emacs `:keymap' routing, and GPU-rendered
+;;   `egaf-editable' (live caret, mouse selection, Emacs chords, `kill-ring').
+;; - L4 Zero-Style Headless Primitives -> User-Land Styled Kit & 5-World Studio:
+;;   `egaf-headless-*' behavior engines, optional `egaf-widgets', Emacs bridges,
+;;   and `M-x egaf-gallery' showcasing five structurally distinct UI worlds.
+;;
+;; Public API
+;;
+;; Load this package with (require 'egaf) after adding `egfx' and this
+;; package root to `load-path'.  Only the interfaces listed below are
+;; supported for external consumers.  Do not require files below lisp/.
+;;
+;; --- Reactive Refs, Signals, Store, Async, Animation & Theme Kernels (L3) ---
+;;
+;; Function: egaf-ref-p (obj)
+;; Return non-nil when OBJ is a writable reactive `egaf-ref'.
+;;;###autoload (autoload 'egaf-ref-p "egaf" nil nil)
+;;
+;; Function: egaf-computed-p (obj)
+;; Return non-nil when OBJ is a derived reactive `egaf-computed'.
+;;;###autoload (autoload 'egaf-computed-p "egaf" nil nil)
+;;
+;; Function: egaf-ref (initial-value &key test name)
+;; Create a writable shallow reactive cell initialized to INITIAL-VALUE.
+;;;###autoload (autoload 'egaf-ref "egaf" nil nil)
+;;
+;; Function: egaf-value (source)
+;; Read reactive value of SOURCE (`egaf-ref' or `egaf-computed'; supports `setf').
+;;;###autoload (autoload 'egaf-value "egaf" nil nil)
+;;
+;; Function: egaf-set-value (source new-value)
+;; Write NEW-VALUE into writable `egaf-ref' SOURCE and return NEW-VALUE.
+;;;###autoload (autoload 'egaf-set-value "egaf" nil nil)
+;;
+;; Function: egaf-update-value (source function &rest arguments)
+;; Transform writable `egaf-ref' SOURCE by applying FUNCTION to its value.
+;;;###autoload (autoload 'egaf-update-value "egaf" nil nil)
+;;
+;; Macro: egaf-untracked (&rest body)
+;; Evaluate BODY without collecting reactive dependencies.
+;;
+;; Function: egaf-computed (getter &key test name)
+;; Create a lazy memoized derived reactive value computed by zero-arg GETTER.
+;;;###autoload (autoload 'egaf-computed "egaf" nil nil)
+;;
+;; Function: egaf-watch (source callback &key immediate (flush 'pre) test name)
+;; Watch reactive SOURCE and invoke CALLBACK `(new old)'; return stop function.
+;;;###autoload (autoload 'egaf-watch "egaf" nil nil)
+;;
+;; Function: egaf-watch-effect (function &key (flush 'pre) name)
+;; Run dependency-tracked effect FUNCTION immediately and on changes; return stop fn.
+;;;###autoload (autoload 'egaf-watch-effect "egaf" nil nil)
+;;
+;; Function: egaf-selector (source &key (test 'equal) name)
+;; Create an O(1) selection predicate function `(lambda (key) -> bool)' over SOURCE.
+;;;###autoload (autoload 'egaf-selector "egaf" nil nil)
+;;
+;; Function: egaf-effect-scope (&key detached name)
+;; Create a hierarchical reactive disposal scope.
+;;;###autoload (autoload 'egaf-effect-scope "egaf" nil nil)
+;;
+;; Function: egaf-current-effect-scope ()
+;; Return the currently active `egaf-effect-scope', or nil.
+;;;###autoload (autoload 'egaf-current-effect-scope "egaf" nil nil)
+;;
+;; Function: egaf-scope-run (scope function)
+;; Execute zero-arg FUNCTION inside reactive disposal SCOPE.
+;;;###autoload (autoload 'egaf-scope-run "egaf" nil nil)
+;;
+;; Function: egaf-on-scope-dispose (function)
+;; Register cleanup FUNCTION on the active `egaf-effect-scope'.
+;;;###autoload (autoload 'egaf-on-scope-dispose "egaf" nil nil)
+;;
+;; Function: egaf-scope-stop (scope)
+;; Dispose all effects, child scopes, and cleanups registered in SCOPE.
+;;;###autoload (autoload 'egaf-scope-stop "egaf" nil nil)
+;;
+;; Macro: egaf-batch (&rest body)
+;; Execute BODY coalescing all reactive ref, store, and app commits into one flush.
+;;
+;; Function: egaf-call-with-batch (function)
+;; Call zero-arg FUNCTION inside a coalesced reactive batch.
+;;;###autoload (autoload 'egaf-call-with-batch "egaf" nil nil)
+;;
+;; Function: egaf-next-tick (function)
+;; Queue FUNCTION to run immediately after the current reactive commit settles.
+;;;###autoload (autoload 'egaf-next-tick "egaf" nil nil)
+;;
+;; Function: egaf-transition-pending-p ()
+;; Return non-nil while any deferred `egaf-start-transition' update is pending.
+;;;###autoload (autoload 'egaf-transition-pending-p "egaf" nil nil)
+;;
+;; Function: egaf-start-transition (function &key pending on-complete)
+;; Schedule non-urgent state update FUNCTION on the next event-loop turn.
+;;;###autoload (autoload 'egaf-start-transition "egaf" nil nil)
+;;
+;; Function: egaf-signal-p (obj)
+;; Return non-nil when OBJ is an `egaf-ref' or `egaf-computed'.
+;;;###autoload (autoload 'egaf-signal-p "egaf" nil nil)
+;;
+;; Function: egaf-signal (initial)
+;; Create a fine-grained reactive signal initialized to INITIAL.
+;;;###autoload (autoload 'egaf-signal "egaf" nil nil)
+;;
+;; Function: egaf-sig-get (sig)
+;; Read SIG's value, auto-registering a dependency inside active observers.
+;;;###autoload (autoload 'egaf-sig-get "egaf" nil nil)
+;;
+;; Function: egaf-sig-peek (sig)
+;; Read SIG's current value without tracking any dependency.
+;;;###autoload (autoload 'egaf-sig-peek "egaf" nil nil)
+;;
+;; Function: egaf-sig-set (sig value)
+;; Set SIG to VALUE and return VALUE; notify subscribers when changed.
+;;;###autoload (autoload 'egaf-sig-set "egaf" nil nil)
+;;
+;; Function: egaf-sig-update (sig fn)
+;; Update SIG by applying FN to its current value.
+;;;###autoload (autoload 'egaf-sig-update "egaf" nil nil)
+;;
+;; Function: egaf-sig-subscribe (sig callback)
+;; Subscribe CALLBACK (called with new value) to SIG; return disposer fn.
+;;;###autoload (autoload 'egaf-sig-subscribe "egaf" nil nil)
+;;
+;; Function: egaf-effect (fn)
+;; Run reactive side-effect FN immediately and on dependency changes; return disposer.
+;;;###autoload (autoload 'egaf-effect "egaf" nil nil)
+;;
+;; Macro: egaf-batch-signals (&rest body)
+;; Execute BODY coalescing all signal notifications until the outermost batch exits.
+;;
+;; Function: egaf-store-create (initial-state &key name)
+;; Create a path-level reactive store initialized from plist INITIAL-STATE.
+;;;###autoload (autoload 'egaf-store-create "egaf" nil nil)
+;;
+;; Function: egaf-store-get (store &rest path)
+;; Read value at PATH from STORE, subscribing only to that path.
+;;;###autoload (autoload 'egaf-store-get "egaf" nil nil)
+;;
+;; Function: egaf-store-set (store path value)
+;; Set PATH in STORE to VALUE, notifying only readers of affected paths.
+;;;###autoload (autoload 'egaf-store-set "egaf" nil nil)
+;;
+;; Function: egaf-store-update (store path function &rest arguments)
+;; Update PATH in STORE by applying FUNCTION to its current value.
+;;;###autoload (autoload 'egaf-store-update "egaf" nil nil)
+;;
+;; Function: egaf-store-patch (store &rest pairs)
+;; Batch-apply multiple `PATH VALUE' PAIRS to STORE in a single commit.
+;;;###autoload (autoload 'egaf-store-patch "egaf" nil nil)
+;;
+;; Function: egaf-store-select (store path &optional projector)
+;; Return a memoized `egaf-computed' projecting PATH from STORE.
+;;;###autoload (autoload 'egaf-store-select "egaf" nil nil)
+;;
+;; Function: egaf-store-snapshot (store)
+;; Return an untracked deep snapshot plist of STORE.
+;;;###autoload (autoload 'egaf-store-snapshot "egaf" nil nil)
+;;
+;; Function: egaf-store-reset (store &optional new-state)
+;; Reset STORE back to its initial state or NEW-STATE.
+;;;###autoload (autoload 'egaf-store-reset "egaf" nil nil)
+;;
+;; Function: egaf-action-register (name function)
+;; Register named UI action NAME backed by FUNCTION.
+;;;###autoload (autoload 'egaf-action-register "egaf" nil nil)
+;;
+;; Macro: egaf-action-define (name arguments &rest body)
+;; Define and register named UI action NAME with ARGUMENTS and BODY.
+;;
+;; Function: egaf-dispatch (target-or-action &rest arguments)
+;; Dispatch named symbol or function TARGET-OR-ACTION inside a reactive batch.
+;;;###autoload (autoload 'egaf-dispatch "egaf" nil nil)
+;;
+;; Function: egaf-async (start)
+;; Run cancelable asynchronous task START `(lambda (resolve reject on-cancel) ...)'.
+;;;###autoload (autoload 'egaf-async "egaf" nil nil)
+;;
+;; Variable: egaf-current-target-node
+;; Active execution node (`nil', `"local"', or remote Mesh host) for `egaf-process-run'.
+;;
+;; Variable: egaf-remote-process-runner
+;; Optional remote runner function routing `egaf-process-run' to Mesh nodes.
+;;
+;; Function: egaf-process-run (command &key callback timeout environment directory (output 'string) (coding 'utf-8-unix) name node)
+;; Spawn non-blocking local or remote `:node' subprocess COMMAND with `'string' or `'json' output.
+;;;###autoload (autoload 'egaf-process-run "egaf" nil nil)
+;;
+;; Function: egaf-process-cancel (job)
+;; Cancel running subprocess handle JOB started by `egaf-process-run'.
+;;;###autoload (autoload 'egaf-process-cancel "egaf" nil nil)
+;;
+;; Function: egaf-process-live-p (job)
+;; Return non-nil when subprocess handle JOB is still running.
+;;;###autoload (autoload 'egaf-process-live-p "egaf" nil nil)
+;;
+;; Function: egaf-resource-result (value &key cleanup)
+;; Wrap resource VALUE with an automatic disposal CLEANUP callback.
+;;;###autoload (autoload 'egaf-resource-result "egaf" nil nil)
+;;
+;; Function: egaf-resource (loader &key (immediate t) scope name timeout keep-value)
+;; Create a reactive async resource tracking status, value, error, and cancellation.
+;;;###autoload (autoload 'egaf-resource "egaf" nil nil)
+;;
+;; Function: egaf-resource-status (resource)
+;; Read reactive status (`idle', `pending', `ready', `error') of RESOURCE.
+;;;###autoload (autoload 'egaf-resource-status "egaf" nil nil)
+;;
+;; Function: egaf-resource-value (resource)
+;; Read reactive value of RESOURCE.
+;;;###autoload (autoload 'egaf-resource-value "egaf" nil nil)
+;;
+;; Function: egaf-resource-error (resource)
+;; Read reactive error value of RESOURCE, or nil.
+;;;###autoload (autoload 'egaf-resource-error "egaf" nil nil)
+;;
+;; Function: egaf-resource-load (resource)
+;; Trigger or reload RESOURCE, superseding any in-flight request.
+;;;###autoload (autoload 'egaf-resource-load "egaf" nil nil)
+;;
+;; Function: egaf-resource-cancel (resource)
+;; Cancel any in-flight load on RESOURCE.
+;;;###autoload (autoload 'egaf-resource-cancel "egaf" nil nil)
+;;
+;; Function: egaf-resource-dispose (resource)
+;; Cancel and dispose RESOURCE and any owned cleanup.
+;;;###autoload (autoload 'egaf-resource-dispose "egaf" nil nil)
+;;
+;; Function: egaf-error-boundary-run (function handler &key name)
+;; Run FUNCTION catching reactive/render errors via HANDLER.
+;;;###autoload (autoload 'egaf-error-boundary-run "egaf" nil nil)
+;;
+;; Variable: egaf-image-cache-dir
+;; Directory caching remote HTTP(S) images loaded automatically by `egaf-image'.
+;;
+;; Function: egaf-image-resolve-url (url &optional on-ready)
+;; Resolve remote HTTP(S) image URL to a cached local file path asynchronously.
+;;;###autoload (autoload 'egaf-image-resolve-url "egaf" nil nil)
+;;
+;; Function: egaf-image-cache-clear ()
+;; Clear in-memory remote image cache tables.
+;;;###autoload (autoload 'egaf-image-cache-clear "egaf" nil t)
+;;
+;; Function: egaf-animation-interpolate (from to progress)
+;; Interpolate numbers, `#RRGGBB' colors, plists, or lists between FROM and TO.
+;;;###autoload (autoload 'egaf-animation-interpolate "egaf" nil nil)
+;;
+;; Function: egaf-transition (source &key (duration 0.2) (easing 'ease-out) (delay 0) name on-complete)
+;; Return a reactive ref smoothly tweening toward reactive SOURCE over DURATION.
+;;;###autoload (autoload 'egaf-transition "egaf" nil nil)
+;;
+;; Function: egaf-spring (source &key stiffness damping mass (precision 0.01) preset name on-complete)
+;; Return a velocity-preserving physical spring ref tracking reactive SOURCE.
+;;;###autoload (autoload 'egaf-spring "egaf" nil nil)
+;;
+;; Function: egaf-animation-frames (frames &key (interval 0.1) (loop t) name on-complete)
+;; Step through discrete FRAMES every INTERVAL seconds as a reactive ref.
+;;;###autoload (autoload 'egaf-animation-frames "egaf" nil nil)
+;;
+;; Function: egaf-animation-tick (callback &key (interval 0) name)
+;; Run frame tick CALLBACK `(dt elapsed)' until stopped; return stop function.
+;;;###autoload (autoload 'egaf-animation-tick "egaf" nil nil)
+;;
+;; Function: egaf-animation-timeline (steps &key loop name on-complete)
+;; Play multi-step declarative keyframe STEPS as a reactive ref.
+;;;###autoload (autoload 'egaf-animation-timeline "egaf" nil nil)
+;;
+;; Function: egaf-animation-stop (source)
+;; Stop active animation driving reactive ref SOURCE at its current value.
+;;;###autoload (autoload 'egaf-animation-stop "egaf" nil nil)
+;;
+;; Function: egaf-animation-finish (source)
+;; Jump active animation SOURCE immediately to its target value.
+;;;###autoload (autoload 'egaf-animation-finish "egaf" nil nil)
+;;
+;; Function: egaf-animation-active-p (source)
+;; Return non-nil while animation SOURCE is actively interpolating.
+;;;###autoload (autoload 'egaf-animation-active-p "egaf" nil nil)
+;;
+;; Function: egaf-appearance (&optional frame)
+;; Return system/frame appearance (`dark' or `light') for FRAME.
+;;;###autoload (autoload 'egaf-appearance "egaf" nil nil)
+;;
+;; Function: egaf-color-contrast (from to)
+;; Return WCAG contrast ratio (1.0..21.0) between colors FROM and TO.
+;;;###autoload (autoload 'egaf-color-contrast "egaf" nil nil)
+;;
+;; Function: egaf-color-legible (color background &optional ratio)
+;; Adjust COLOR to meet WCAG contrast RATIO (default 4.5) over BACKGROUND.
+;;;###autoload (autoload 'egaf-color-legible "egaf" nil nil)
+;;
+;; Function: egaf-host-theme-palette (&rest options)
+;; Derive an OKLCH-calmed, WCAG-legible semantic color palette from Emacs faces.
+;;;###autoload (autoload 'egaf-host-theme-palette "egaf" nil nil)
+;;
+;; Function: egaf-host-theme-css-vars (&rest options)
+;; Return `--egaf-*' ECSS custom property declarations for host theme palette.
+;;;###autoload (autoload 'egaf-host-theme-css-vars "egaf" nil nil)
+;;
+;; Function: egaf-host-theme-ref (&rest options)
+;; Return a reactive `egaf-computed' tracking live Emacs theme changes.
+;;;###autoload (autoload 'egaf-host-theme-ref "egaf" nil nil)
+;;
+;; Function: egaf-stylesheet (&rest rules)
+;; Compile ECSS selector RULES `(SELECTOR PROP VAL ...)' into a stylesheet.
+;;;###autoload (autoload 'egaf-stylesheet "egaf" nil nil)
+;;
+;; Function: egaf-css-read-rules (source)
+;; Parse CSS text string SOURCE into normalized EGAF ECSS rule forms.
+;;;###autoload (autoload 'egaf-css-read-rules "egaf" nil nil)
+;;
+;; Function: egaf-css-file-read (file)
+;; Read and parse `.css' FILE into normalized EGAF ECSS rule forms.
+;;;###autoload (autoload 'egaf-css-file-read "egaf" nil nil)
+;;
+;; Function: egaf-css-cascade-tree (root stylesheet &optional custom-vars)
+;; Cascade ECSS STYLESHEET and `--*' CUSTOM-VARS across `egaf-node' tree ROOT.
+;;;###autoload (autoload 'egaf-css-cascade-tree "egaf" nil nil)
+;;
+;; --- Stylesheets, Scoped `$var' Cascade & Optional Token Presets (L2) ---
+;;
+;; Variable: egaf-default-palette
+;; Default color palette (`emacs' following Emacs theme, `dark', `light', or custom token plist).
+;;
+;; Variable: egaf-default-aesthetic
+;; Default aesthetic preset (`modern', `editorial', `brutalist', `terminal', or registered name).
+;;
+;; Variable: egaf-font-family
+;; Optional default UI font family stack for EGAF text.
+;;
+;; Variable: egaf-mono-font-family
+;; Optional monospace font family stack for code and keycaps.
+;;
+;; Variable: egaf-motion-enabled
+;; When non-nil, enable smooth 60 FPS spring, tween, and declarative transitions.
+;;
+;; Function: egaf-color-alpha (color alpha)
+;; Return COLOR with opacity ALPHA (0.0..1.0) encoded as `#RRGGBBAA'.
+;;;###autoload (autoload 'egaf-color-alpha "egaf" nil nil)
+;;
+;; Function: egaf-color-mix (color-a color-b ratio)
+;; Linearly interpolate RGB between COLOR-A and COLOR-B by RATIO (0.0..1.0).
+;;;###autoload (autoload 'egaf-color-mix "egaf" nil nil)
+;;
+;; Function: egaf-color-lerp (color-a color-b ratio)
+;; Linearly interpolate full RGBA between COLOR-A and COLOR-B by RATIO (0.0..1.0).
+;;;###autoload (autoload 'egaf-color-lerp "egaf" nil nil)
+;;
+;; Function: egaf-color-ambient-gradient (color &optional angle)
+;; Build a WCAG-safe dark ambient gradient `(:linear ANGLE TOP BOT)' from COLOR.
+;;;###autoload (autoload 'egaf-color-ambient-gradient "egaf" nil nil)
+;;
+;; Function: egaf-register-class (name style-plist)
+;; Register a reusable L2 style class NAME with STYLE-PLIST (`:class' lookup).
+;;;###autoload (autoload 'egaf-register-class "egaf" nil nil)
+;;
+;; Macro: egaf-defstyle (name &rest style-plist)
+;; Define and register a reusable L2 style class NAME with STYLE-PLIST.
+;;
+;; Function: egaf-class-get (name)
+;; Return registered style plist for class NAME, or nil.
+;;;###autoload (autoload 'egaf-class-get "egaf" nil nil)
+;;
+;; Function: egaf-var (key &optional fallback)
+;; Construct a scoped design variable reference `($ KEY FALLBACK)'.
+;;;###autoload (autoload 'egaf-var "egaf" nil nil)
+;;
+;; Function: egaf-resolve-vars (form vars)
+;; Recursively resolve `($ :key fallback)' references in FORM against VARS plist.
+;;;###autoload (autoload 'egaf-resolve-vars "egaf" nil nil)
+;;
+;; Function: egaf-expand-node-style (props vars &optional avail-w)
+;; Expand `:class', `:container' queries, and `($ :var)' references in PROPS.
+;;;###autoload (autoload 'egaf-expand-node-style "egaf" nil nil)
+;;
+;; Function: egaf-register-style (name &key (extends 'modern) palette tokens render-overrides)
+;; Register a named optional token preset NAME extending EXTENDS.
+;;;###autoload (autoload 'egaf-register-style "egaf" nil nil)
+;;
+;; Function: egaf-style-resolve (&optional palette aesthetic overrides)
+;; Resolve PALETTE x AESTHETIC x OVERRIDES into a flat token plist.
+;;;###autoload (autoload 'egaf-style-resolve "egaf" nil nil)
+;;
+;; Function: egaf-style-get (style key &optional default)
+;; Return token KEY from resolved STYLE plist, or DEFAULT if absent.
+;;;###autoload (autoload 'egaf-style-get "egaf" nil nil)
+;;
+;; Function: egaf-style-override (style slot)
+;; Return custom widget renderer override function for SLOT in STYLE, or nil.
+;;;###autoload (autoload 'egaf-style-override "egaf" nil nil)
+;;
+;; Function: egaf-breakpoint (&optional width)
+;; Return mobile-first width tier symbol (`xs', `sm', `md', `lg', or `xl').
+;;;###autoload (autoload 'egaf-breakpoint "egaf" nil nil)
+;;
+;; Function: egaf-responsive (spec &optional width)
+;; Resolve mobile-first cascading value from breakpoint plist SPEC for WIDTH.
+;;;###autoload (autoload 'egaf-responsive "egaf" nil nil)
+;;
+;; Variable: egaf-scrollbar-visibility
+;; Overlay scrollbar visibility policy (`auto' default, `always', or `never').
+;;
+;; --- Universal Declarative Node, Rich Text, Editable & Vector DSL (L0 & L1) ---
+;;
+;; Function: egaf-box (&rest args)
+;; Create a universal L0/L1 box node supporting full CSS Box Paint and layout.
+;;;###autoload (autoload 'egaf-box "egaf" nil nil)
+;;
+;; Function: egaf-vstack (&rest args)
+;; Create a vertical Flex stack container (`:direction column') from ARGS.
+;;;###autoload (autoload 'egaf-vstack "egaf" nil nil)
+;;
+;; Function: egaf-hstack (&rest args)
+;; Create a horizontal Flex stack container (`:direction row') from ARGS.
+;;;###autoload (autoload 'egaf-hstack "egaf" nil nil)
+;;
+;; Function: egaf-zstack (&rest args)
+;; Create a layered overlay stack (`:direction z') from ARGS.
+;;;###autoload (autoload 'egaf-zstack "egaf" nil nil)
+;;
+;; Function: egaf-grid (&rest args)
+;; Create a 2D CSS Track & Bento Grid container (`:cols', `:col-span', `:row-span').
+;;;###autoload (autoload 'egaf-grid "egaf" nil nil)
+;;
+;; Function: egaf-scroll (&rest args)
+;; Create a GPU-clipped 1D/2D scrollable viewport container from ARGS.
+;;;###autoload (autoload 'egaf-scroll "egaf" nil nil)
+;;
+;; Function: egaf-portal (&rest args)
+;; Create a top-level Portal overlay hoisted above parent clips and z-layers.
+;;;###autoload (autoload 'egaf-portal "egaf" nil nil)
+;;
+;; Function: egaf-text (content &rest props)
+;; Create a native GPU text leaf node displaying CONTENT with style PROPS.
+;;;###autoload (autoload 'egaf-text "egaf" nil nil)
+;;
+;; Function: egaf-rich-text (&rest args)
+;; Create a multi-span flowing inline paragraph mixing fonts, code pills, and links.
+;;;###autoload (autoload 'egaf-rich-text "egaf" nil nil)
+;;
+;; Function: egaf-editable (&rest props)
+;; Create a native in-canvas GPU text editor (`:model', live caret, selection, IME).
+;;;###autoload (autoload 'egaf-editable "egaf" nil nil)
+;;
+;; Function: egaf-vector (&rest args)
+;; Create a `<svg viewBox>' scalable vector canvas rendering normalized SDF shapes.
+;;;###autoload (autoload 'egaf-vector "egaf" nil nil)
+;;
+;; Function: egaf-image (file &rest props)
+;; Create a GPU-textured rounded image leaf node for FILE with PROPS.
+;;;###autoload (autoload 'egaf-image "egaf" nil nil)
+;;
+;; Function: egaf-icon (name &rest props)
+;; Create a crisp SDF vector icon leaf node for built-in icon NAME with PROPS.
+;;;###autoload (autoload 'egaf-icon "egaf" nil nil)
+;;
+;; Function: egaf-shape (kind &rest props)
+;; Create a custom SDF vector shape leaf node of KIND with PROPS.
+;;;###autoload (autoload 'egaf-shape "egaf" nil nil)
+;;
+;; Function: egaf-spacer (&rest props)
+;; Create a flexible spacer leaf node (defaults to `:flex 1.0') with PROPS.
+;;;###autoload (autoload 'egaf-spacer "egaf" nil nil)
+;;
+;; Function: egaf-divider (&rest props)
+;; Create a crisp 1px horizontal or vertical divider leaf node with PROPS.
+;;;###autoload (autoload 'egaf-divider "egaf" nil nil)
+;;
+;; --- Component Entity Tree, Named/Scoped Slots, Vars & Lifecycle Hooks (L3) ---
+;;
+;; Function: egaf-component (name fn &rest args)
+;; Construct a stateful component invocation node for NAME using renderer FN.
+;;;###autoload (autoload 'egaf-component "egaf" nil nil)
+;;
+;; Macro: egaf-defcomponent (name params &rest body)
+;; Define a stateful keyed EGAF component NAME accepting PARAMS and evaluating BODY.
+;;
+;; Macro: egaf-provide (context-plist &rest body)
+;; Provide scoped Context values (including `:style' and `:vars') to BODY.
+;;
+;; Macro: egaf-vars (vars-plist &rest body)
+;; Bind scoped CSS-like design variables VARS-PLIST (`($ :key)') across BODY.
+;;
+;; Function: egaf-use-context (key &optional default)
+;; Read Context KEY from the nearest enclosing `egaf-provide' or app root.
+;;;###autoload (autoload 'egaf-use-context "egaf" nil nil)
+;;
+;; Function: egaf-use-app ()
+;; Return the currently rendering `egaf-app' instance from Context.
+;;;###autoload (autoload 'egaf-use-app "egaf" nil nil)
+;;
+;; Function: egaf-use-style ()
+;; Return the active resolved style plist from Context (or default style).
+;;;###autoload (autoload 'egaf-use-style "egaf" nil nil)
+;;
+;; Function: egaf-use-vars ()
+;; Return the active scoped `$var' plist from enclosing `egaf-vars'.
+;;;###autoload (autoload 'egaf-use-vars "egaf" nil nil)
+;;
+;; Function: egaf-slot (&optional name scope fallback)
+;; Render named or default slot NAME inside a component, passing optional SCOPE.
+;;;###autoload (autoload 'egaf-slot "egaf" nil nil)
+;;
+;; Function: egaf-use-signal (slot initial)
+;; Return or create a component-local `egaf-ref' for SLOT initialized to INITIAL.
+;;;###autoload (autoload 'egaf-use-signal "egaf" nil nil)
+;;
+;; Function: egaf-use-ref (slot initial)
+;; Return or create a component-local writable `egaf-ref' for SLOT.
+;;;###autoload (autoload 'egaf-use-ref "egaf" nil nil)
+;;
+;; Function: egaf-use-computed (slot fn)
+;; Return or create a component-local `egaf-computed' for SLOT backed by FN.
+;;;###autoload (autoload 'egaf-use-computed "egaf" nil nil)
+;;
+;; Function: egaf-use-memo (slot deps fn)
+;; Memoize zero-arg FN under SLOT across renders while DEPS remains `equal'.
+;;;###autoload (autoload 'egaf-use-memo "egaf" nil nil)
+;;
+;; Function: egaf-use-poll (slot interval-sec loader-fn &key (immediate t) paused initial on-data)
+;; Poll sync/async LOADER-FN every INTERVAL-SEC (auto-pausing when hidden).
+;;;###autoload (autoload 'egaf-use-poll "egaf" nil nil)
+;;
+;; Function: egaf-use-state (slot initial)
+;; Return `(VALUE . SETTER)' backed by a component-local signal for SLOT.
+;;;###autoload (autoload 'egaf-use-state "egaf" nil nil)
+;;
+;; Function: egaf-use-subscribe (slot hook-sym fn)
+;; Subscribe FN to Emacs hook HOOK-SYM for the component's lifetime with auto cleanup.
+;;;###autoload (autoload 'egaf-use-subscribe "egaf" nil nil)
+;;
+;; Function: egaf-use-timer (slot seconds repeat-p fn)
+;; Run timer FN every SECONDS while mounted and cancel automatically on unmount.
+;;;###autoload (autoload 'egaf-use-timer "egaf" nil nil)
+;;
+;; Function: egaf-use-process (slot command &key on-line)
+;; Spawn async subprocess COMMAND tied to component lifetime; return lines signal.
+;;;###autoload (autoload 'egaf-use-process "egaf" nil nil)
+;;
+;; Function: egaf-use-buffer (slot buffer-or-name)
+;; Reactively observe Emacs BUFFER-OR-NAME modifications; return revision signal.
+;;;###autoload (autoload 'egaf-use-buffer "egaf" nil nil)
+;;
+;; Function: egaf-use-effect (slot deps fn)
+;; Run side-effect FN when DEPS changes; run returned cleanup on re-run or unmount.
+;;;###autoload (autoload 'egaf-use-effect "egaf" nil nil)
+;;
+;; Function: egaf-use-unmount (slot fn)
+;; Register cleanup function FN to execute when the component instance unmounts.
+;;;###autoload (autoload 'egaf-use-unmount "egaf" nil nil)
+;;
+;; Function: egaf-use-viewport ()
+;; Return active logical viewport dimensions `(WIDTH . HEIGHT)' in context.
+;;;###autoload (autoload 'egaf-use-viewport "egaf" nil nil)
+;;
+;; --- Pure-Data Universal Layout Engine (L1) ---
+;;
+;; Variable: egaf-layout-engine
+;; Active layout engine backend (`elisp' or custom layout function).
+;;
+;; Function: egaf-layout-clear-memo ()
+;; Clear the weak subtree layout memoization cache.
+;;;###autoload (autoload 'egaf-layout-clear-memo "egaf" nil nil)
+;;
+;; Function: egaf-layout (root width height &key scroll-offsets)
+;; Lay out declarative tree ROOT within logical viewport WIDTH x HEIGHT.
+;;;###autoload (autoload 'egaf-layout "egaf" nil nil)
+;;
+;; Function: egaf-lbox-find (lbox id)
+;; Find first `egaf-lbox' with semantic `:id' equal to ID in LBOX tree.
+;;;###autoload (autoload 'egaf-lbox-find "egaf" nil nil)
+;;
+;; --- Reactive Runtime, Events, Keymaps, Editable, Scroll, Motion & Inspector ---
+;;
+;; Variable: egaf-mode-map
+;; Base keymap for `egaf-mode' buffers.
+;;
+;; Hook: egaf-app-mount-hook
+;; Normal hook run with `(APP)' when an EGAF app mounts or attaches a canvas.
+;;
+;; Hook: egaf-app-unmount-hook
+;; Normal hook run with `(APP)' right before an EGAF app unmounts.
+;;
+;; Hook: egaf-before-action-hook
+;; Abnormal hook run with `(APP ACTION ARGS)' before `egaf-app-call'.
+;;
+;; Hook: egaf-after-action-hook
+;; Abnormal hook run with `(APP ACTION ARGS RESULT)' after `egaf-app-call'.
+;;
+;; Variable: egaf-state-sync-function
+;; Optional hook `(ACTION APP KEY &optional VALUE)' syncing `:sync-keys' across Mesh devices.
+;;
+;; Variable: egaf-send-context-function
+;; Optional bridge `(CONTEXT-PLIST)' sending EGAF UI context to an AI terminal (`C-c @').
+;;
+;; Function: egaf-mode ()
+;; Base major mode for GPU-rendered EGAF applications.
+;;;###autoload (autoload 'egaf-mode "egaf" nil t)
+;;
+;; Function: egaf-mount (&key name buffer window in render state store styles palette aesthetic style-overrides backend fallback headless node sync-keys (width 1000) (height 680) (columns 60) (rows 14) (multi-window 'active-only) (occlusion t) (key-mode 'emacs) on-gamepad on-key on-escape on-unmount)
+;; Mount a reactive GPU `egaf-app' inside BUFFER / WINDOW (or `:headless t').
+;;;###autoload (autoload 'egaf-mount "egaf" nil nil)
+;;
+;; Function: egaf-app-open (&key name buffer render state store styles palette aesthetic style-overrides keymap shortcuts actions queries bookmark-make bookmark-jump poll on-mount on-unmount on-escape node sync-keys side (side-width 42) toggle headless (width 1080) (height 720) backend)
+;; Open, focus, toggle, or headlessly start a full EGAF application buffer.
+;;;###autoload (autoload 'egaf-app-open "egaf" nil nil)
+;;
+;; Macro: egaf-defapp (name &rest spec)
+;; Define and register an interactive EGAF GUI application command NAME.
+;;
+;; Function: egaf-unmount (app)
+;; Cleanly unmount APP, running component cleanups, stopping motion, closing canvas.
+;;;###autoload (autoload 'egaf-unmount "egaf" nil nil)
+;;
+;; Function: egaf-headless-p (app)
+;; Return non-nil when APP is running headlessly without a GPU canvas.
+;;;###autoload (autoload 'egaf-headless-p "egaf" nil nil)
+;;
+;; Function: egaf-live-p (app)
+;; Return non-nil when APP is a live mounted or headless `egaf-app'.
+;;;###autoload (autoload 'egaf-live-p "egaf" nil nil)
+;;
+;; Function: egaf-buffer-app (&optional buffer)
+;; Return the live `egaf-app' mounted in BUFFER (default current buffer).
+;;;###autoload (autoload 'egaf-buffer-app "egaf" nil nil)
+;;
+;; Function: egaf-app-name (cl-x)
+;; Return the registered application symbol of `egaf-app' CL-X, or nil.
+;;
+;; Function: egaf-app-buffer (cl-x)
+;; Return the Emacs buffer hosting mounted `egaf-app' CL-X.
+;;
+;; Function: egaf-app-store (cl-x)
+;; Return the optional `egaf-store' attached to mounted `egaf-app' CL-X.
+;;
+;; Function: egaf-app-node (cl-x)
+;; Return the execution target node (`nil' or remote Mesh host) of `egaf-app' CL-X.
+;;
+;; Function: egaf-set-app-node (app-or-name node)
+;; Bind execution target NODE (`nil', `"local"', or remote Mesh host) on APP-OR-NAME.
+;;;###autoload (autoload 'egaf-set-app-node "egaf" nil nil)
+;;
+;; Function: egaf-apply-remote-state (app-or-name key value)
+;; Apply incoming synced VALUE to reactive state KEY on live APP-OR-NAME.
+;;;###autoload (autoload 'egaf-apply-remote-state "egaf" nil nil)
+;;
+;; Function: egaf-send-context-at-point (&optional app)
+;; Send structured EGAF UI context at point to the active AI terminal (`C-c @').
+;;;###autoload (autoload 'egaf-send-context-at-point "egaf" nil t)
+;;
+;; Function: egaf-registered-apps ()
+;; Return sorted list of application symbols registered via `egaf-defapp'.
+;;;###autoload (autoload 'egaf-registered-apps "egaf" nil nil)
+;;
+;; Function: egaf-app-find (&optional app-or-name)
+;; Resolve APP-OR-NAME (`egaf-app', symbol, buffer, string, or nil) to live app.
+;;;###autoload (autoload 'egaf-app-find "egaf" nil nil)
+;;
+;; Function: egaf-app-ensure (app-name &key headless)
+;; Return live `egaf-app' for APP-NAME, starting or promoting it if needed.
+;;;###autoload (autoload 'egaf-app-ensure "egaf" nil nil)
+;;
+;; Function: egaf-register-action (app-name action fn &key doc keys)
+;; Register or override programmable ACTION on APP-NAME (`egaf-defapp' or app).
+;;;###autoload (autoload 'egaf-register-action "egaf" nil nil)
+;;
+;; Function: egaf-register-query (app-name query fn &key doc)
+;; Register or override domain QUERY on APP-NAME (`egaf-defapp' or app).
+;;;###autoload (autoload 'egaf-register-query "egaf" nil nil)
+;;
+;; Function: egaf-app-actions (&optional app-or-name)
+;; Return self-documenting action catalog `((ID :doc DOC :keys KEYS) ...)'.
+;;;###autoload (autoload 'egaf-app-actions "egaf" nil nil)
+;;
+;; Function: egaf-app-queries (&optional app-or-name)
+;; Return self-documenting query catalog `((ID :doc DOC) ...)' for APP-OR-NAME.
+;;;###autoload (autoload 'egaf-app-queries "egaf" nil nil)
+;;
+;; Function: egaf-app-call (app-or-name action &rest args)
+;; Invoke programmable ACTION with ARGS on APP-OR-NAME (auto-starting headlessly).
+;;;###autoload (autoload 'egaf-app-call "egaf" nil nil)
+;;
+;; Function: egaf-app-query (app-or-name query &rest args)
+;; Evaluate domain or built-in QUERY with ARGS on APP-OR-NAME.
+;;;###autoload (autoload 'egaf-app-query "egaf" nil nil)
+;;
+;; Function: egaf-app-state-plist (&optional app-or-name keys)
+;; Return an untracked reactive state snapshot plist for APP-OR-NAME.
+;;;###autoload (autoload 'egaf-app-state-plist "egaf" nil nil)
+;;
+;; Function: egaf-app-nodes (&optional app-or-name)
+;; Return laid-out semantic `:id' node descriptors in APP-OR-NAME.
+;;;###autoload (autoload 'egaf-app-nodes "egaf" nil nil)
+;;
+;; Function: egaf-app-click (app-or-name node-id)
+;; Programmatically click semantic NODE-ID on APP-OR-NAME without stealing focus.
+;;;###autoload (autoload 'egaf-app-click "egaf" nil nil)
+;;
+;; Function: egaf-app-set-input (app-or-name input-id text &optional submit)
+;; Programmatically set `egaf-editable' INPUT-ID on APP-OR-NAME to TEXT.
+;;;###autoload (autoload 'egaf-app-set-input "egaf" nil nil)
+;;
+;; Function: egaf-bookmark-jump-handler (bookmark)
+;; Restore an EGAF application view from Emacs BOOKMARK (`C-x r b').
+;;;###autoload (autoload 'egaf-bookmark-jump-handler "egaf" nil nil)
+;;
+;; Function: egaf-refresh (app)
+;; Run reconcile -> layout -> incremental GPU scene commit on APP.
+;;;###autoload (autoload 'egaf-refresh "egaf" nil nil)
+;;
+;; Function: egaf-get (app key &optional default)
+;; Read reactive state value for KEY in APP, auto-tracking inside components.
+;;;###autoload (autoload 'egaf-get "egaf" nil nil)
+;;
+;; Function: egaf-set (app key value)
+;; Set reactive state KEY to VALUE in APP, scheduling re-render if changed.
+;;;###autoload (autoload 'egaf-set "egaf" nil nil)
+;;
+;; Function: egaf-update (app key fn)
+;; Transform reactive state KEY in APP by applying FN to its current value.
+;;;###autoload (autoload 'egaf-update "egaf" nil nil)
+;;
+;; Function: egaf-bind (app key)
+;; Return the reactive `egaf-ref' cell backing state KEY on APP.
+;;;###autoload (autoload 'egaf-bind "egaf" nil nil)
+;;
+;; Variable: egaf-tooltip-render-function
+;; Optional `(lambda (text rect style vw vh) -> egaf-node)' tooltip renderer.
+;;
+;; Function: egaf-overlay-set (app slot node &key on-dismiss duration)
+;; Mount declarative overlay NODE (or builder `(lambda (style vw vh))') in SLOT.
+;;;###autoload (autoload 'egaf-overlay-set "egaf" nil nil)
+;;
+;; Function: egaf-overlay-clear (app &optional slot)
+;; Clear active overlay SLOT (or all interactive overlay slots if nil) on APP.
+;;;###autoload (autoload 'egaf-overlay-clear "egaf" nil nil)
+;;
+;; Function: egaf-notify (app message &key (variant 'info) (duration 2.4) icon (placement 'bottom-right) (bottom-offset 18.0))
+;; Show a runtime-managed auto-expiring floating toast MESSAGE on APP.
+;;;###autoload (autoload 'egaf-notify "egaf" nil nil)
+;;
+;; Function: egaf-confirm (app &key title subtitle (confirm-label "Confirm") (cancel-label "Cancel") danger extra-buttons on-confirm on-cancel)
+;; Open a runtime-managed focus-trapped confirmation dialog on APP.
+;;;###autoload (autoload 'egaf-confirm "egaf" nil nil)
+;;
+;; Function: egaf-popup-menu (app event-or-xy items)
+;; Open a runtime-managed Portal context menu on APP at EVENT-OR-XY.
+;;;###autoload (autoload 'egaf-popup-menu "egaf" nil nil)
+;;
+;; Function: egaf-close-overlays (app)
+;; Close any active runtime popup menu, confirmation modal, or tooltip on APP.
+;;;###autoload (autoload 'egaf-close-overlays "egaf" nil nil)
+;;
+;; Function: egaf-dismiss-or-escape (&optional app)
+;; Dismiss topmost active overlay, portal, or focused input on APP (`ESC').
+;;;###autoload (autoload 'egaf-dismiss-or-escape "egaf" nil t)
+;;
+;; Function: egaf-style (app)
+;; Return the resolved design token plist active on APP.
+;;;###autoload (autoload 'egaf-style "egaf" nil nil)
+;;
+;; Function: egaf-set-palette (app palette)
+;; Switch APP color palette (`dark', `light', `emacs', or plist) and redraw.
+;;;###autoload (autoload 'egaf-set-palette "egaf" nil nil)
+;;
+;; Function: egaf-cycle-palette (&optional app palettes)
+;; Cycle APP's active palette across PALETTES (default `(dark light emacs)').
+;;;###autoload (autoload 'egaf-cycle-palette "egaf" nil t)
+;;
+;; Function: egaf-set-aesthetic (app aesthetic)
+;; Switch APP aesthetic (`modern', `editorial', `brutalist', `terminal', or registered).
+;;;###autoload (autoload 'egaf-set-aesthetic "egaf" nil nil)
+;;
+;; Function: egaf-set-style (app &key palette aesthetic overrides)
+;; Atomically update PALETTE, AESTHETIC, and/or OVERRIDES on APP and redraw.
+;;;###autoload (autoload 'egaf-set-style "egaf" nil nil)
+;;
+;; Function: egaf-canvas-of (app)
+;; Return the underlying `egfx-canvas' owned by APP.
+;;;###autoload (autoload 'egaf-canvas-of "egaf" nil nil)
+;;
+;; Function: egaf-layout-rect (app id)
+;; Return resolved screen rect `(X Y W H)' for node ID in APP, or nil.
+;;;###autoload (autoload 'egaf-layout-rect "egaf" nil nil)
+;;
+;; Function: egaf-scene-patch-item (app node-id &rest prop-overrides)
+;; Patch retained GPU item properties for NODE-ID on APP in O(1) without layout.
+;;;###autoload (autoload 'egaf-scene-patch-item "egaf" nil nil)
+;;
+;; Function: egaf-scene-patch-batch (app patches)
+;; Apply a batch of O(1) compositor PATCHES `(NODE-ID :PROP VAL ...)' in one GPU commit.
+;;;###autoload (autoload 'egaf-scene-patch-batch "egaf" nil nil)
+;;
+;; Function: egaf-layout-cols (app grid-id)
+;; Return resolved column count of `egaf-grid' GRID-ID in APP, or 1.
+;;;###autoload (autoload 'egaf-layout-cols "egaf" nil nil)
+;;
+;; Function: egaf-app-stats (app)
+;; Return diagnostic counters plist for APP (renders, flushes, ops, texts, portals).
+;;;###autoload (autoload 'egaf-app-stats "egaf" nil nil)
+;;
+;; Function: egaf-toggle-inspector (&optional app)
+;; Toggle the Live Layout & GPU Scene Inspector overlay on APP (`F12').
+;;;###autoload (autoload 'egaf-toggle-inspector "egaf" nil t)
+;;
+;; Function: egaf-editable-type (app id-or-nil str)
+;; Programmatically insert STR into focused or specified `egaf-editable' on APP.
+;;;###autoload (autoload 'egaf-editable-type "egaf" nil nil)
+;;
+;; Function: egaf-dispatch-key (app key-str)
+;; Programmatically dispatch Emacs key description KEY-STR (e.g. `"C-a"', `"j"') on APP.
+;;;###autoload (autoload 'egaf-dispatch-key "egaf" nil nil)
+;;
+;; Function: egaf-focus (app id)
+;; Set keyboard focus in APP to node ID (or nil to clear).
+;;;###autoload (autoload 'egaf-focus "egaf" nil nil)
+;;
+;; Function: egaf-focus-next (app &optional backward)
+;; Cycle keyboard focus in APP respecting active Portal `:focus-trap'.
+;;;###autoload (autoload 'egaf-focus-next "egaf" nil nil)
+;;
+;; Function: egaf-activate-focused (app)
+;; Invoke `:on-click' on the currently focused node in APP, if any.
+;;;###autoload (autoload 'egaf-activate-focused "egaf" nil nil)
+;;
+;; Function: egaf-copy-focused-or-hovered (&optional app)
+;; Copy text of focused selection or hovered text node in APP to Emacs `kill-ring'.
+;;;###autoload (autoload 'egaf-copy-focused-or-hovered "egaf" nil t)
+;;
+;; Function: egaf-scroll-offset (app scroll-id)
+;; Return `(SX . SY)' current scroll offset for SCROLL-ID in APP.
+;;;###autoload (autoload 'egaf-scroll-offset "egaf" nil nil)
+;;
+;; Function: egaf-scroll-to-2d (app scroll-id x y &optional animate slb-hint)
+;; Scroll container SCROLL-ID in APP to 2D offset `(X, Y)'.
+;;;###autoload (autoload 'egaf-scroll-to-2d "egaf" nil nil)
+;;
+;; Function: egaf-scroll-to (app scroll-id y &optional animate)
+;; Scroll container SCROLL-ID in APP vertically to Y (optionally ANIMATE via spring).
+;;;###autoload (autoload 'egaf-scroll-to "egaf" nil nil)
+;;
+;; Function: egaf-scroll-into-view (app scroll-id target-id &optional margin animate)
+;; Ensure node TARGET-ID is visible inside scroll container SCROLL-ID in APP.
+;;;###autoload (autoload 'egaf-scroll-into-view "egaf" nil nil)
+;;
+;; Function: egaf-animate-signal (app sig target &key (kind 'spring) (duration 0.2) (ease 'ease-out) (stiffness 260.0) (damping 28.0) on-done)
+;; Smoothly animate numeric signal SIG on APP toward TARGET at 60 FPS.
+;;;###autoload (autoload 'egaf-animate-signal "egaf" nil nil)
+;;
+;; Function: egaf-animate-state (app key target &key (kind 'spring) (duration 0.2) (ease 'ease-out) (stiffness 260.0) (damping 28.0) on-done)
+;; Smoothly animate numeric reactive state KEY on APP toward TARGET at 60 FPS.
+;;;###autoload (autoload 'egaf-animate-state "egaf" nil nil)
+;;
+;; Function: egaf-stop-propagation (event)
+;; Stop Capture/Bubble propagation for synthetic input EVENT plist.
+;;;###autoload (autoload 'egaf-stop-propagation "egaf" nil nil)
+;;
+;; Function: egaf-prompt-input (app state-key prompt &optional on-submit)
+;; Edit text state STATE-KEY on APP using Emacs native minibuffer with full IME.
+;;;###autoload (autoload 'egaf-prompt-input "egaf" nil nil)
+;;
+;; --- Zero-Style Headless Behavioral Primitives (L4a) ---
+;;
+;; Function: egaf-headless-button (&rest args)
+;; Zero-style accessible button engine managing press/hover/focus/RET/SPC behavior.
+;;;###autoload (autoload 'egaf-headless-button "egaf" nil nil)
+;;
+;; Function: egaf-headless-switch (&rest args)
+;; Zero-style boolean switch engine supporting `:model' and render-prop children.
+;;;###autoload (autoload 'egaf-headless-switch "egaf" nil nil)
+;;
+;; Function: egaf-headless-popover (&rest args)
+;; Zero-style anchored Portal popover engine with outside-click dismissal.
+;;;###autoload (autoload 'egaf-headless-popover "egaf" nil nil)
+;;
+;; Function: egaf-headless-select (&rest args)
+;; Zero-style keyboard-navigable (`j'/`k'/`RET'/`ESC') Portal select engine.
+;;;###autoload (autoload 'egaf-headless-select "egaf" nil nil)
+;;
+;; Function: egaf-headless-dialog (&rest args)
+;; Zero-style focus-trapped modal dialog engine with `ESC' and backdrop dismissal.
+;;;###autoload (autoload 'egaf-headless-dialog "egaf" nil nil)
+;;
+;; Function: egaf-headless-tabs (&rest args)
+;; Zero-style roving-focus tab list & panel engine supporting `:model'.
+;;;###autoload (autoload 'egaf-headless-tabs "egaf" nil nil)
+;;
+;; Function: egaf-headless-split (&rest args)
+;; Zero-style mouse-draggable resizable split container (`ew-resize' / `ns-resize').
+;;;###autoload (autoload 'egaf-headless-split "egaf" nil nil)
+;;
+;; --- Optional Styled Widget Kit (L4b) ---
+;;
+;; Function: egaf-badge (text &key (variant 'neutral) icon dot key id (size 'sm) style)
+;; Create a pill badge displaying TEXT styled from active Context style.
+;;;###autoload (autoload 'egaf-badge "egaf" nil nil)
+;;
+;; Function: egaf-keycap (label &key key id (size 20.0) style)
+;; Create a subtle keyboard shortcut keycap badge displaying LABEL.
+;;;###autoload (autoload 'egaf-keycap "egaf" nil nil)
+;;
+;; Function: egaf-button (label &key (variant 'secondary) (size 'md) icon icon-right dot dot-color badge keycap disabled active tooltip radius width key id data on-click (focusable t) style)
+;; Create an interactive button respecting active style and `:render-button' override.
+;;;###autoload (autoload 'egaf-button "egaf" nil nil)
+;;
+;; Function: egaf-icon-button (icon &key (size 30.0) (variant 'secondary) active active-color active-border color hover-bg active-bg radius tooltip key id data on-click (focusable t) style)
+;; Create a compact square icon button displaying ICON.
+;;;###autoload (autoload 'egaf-icon-button "egaf" nil nil)
+;;
+;; Function: egaf-segmented (items &rest args)
+;; Create a zero-jump segmented tab control supporting `:bind'.
+;;;###autoload (autoload 'egaf-segmented "egaf" nil nil)
+;;
+;; Function: egaf-card (&rest args)
+;; Create an elevated surface card respecting active style and `:render-card' override.
+;;;###autoload (autoload 'egaf-card "egaf" nil nil)
+;;
+;; Function: egaf-search-bar (&rest args)
+;; Create an interactive search bar using native in-canvas `egaf-editable'.
+;;;###autoload (autoload 'egaf-search-bar "egaf" nil nil)
+;;
+;; Function: egaf-input (&rest args)
+;; Create a labeled in-canvas text input widget supporting `:bind'.
+;;;###autoload (autoload 'egaf-input "egaf" nil nil)
+;;
+;; Function: egaf-textarea (&key bind model value label (rows 4) (placeholder "Multiline text…") width height flex font read-only key id on-change on-submit style)
+;; Create a multi-line in-canvas text editor with undo and `C-c '' buffer sync.
+;;;###autoload (autoload 'egaf-textarea "egaf" nil nil)
+;;
+;; Function: egaf-toggle (&rest args)
+;; Create a compact-hit toggle switch supporting `:bind'.
+;;;###autoload (autoload 'egaf-toggle "egaf" nil nil)
+;;
+;; Function: egaf-checkbox (&rest args)
+;; Create a compact-hit checkbox with crisp SDF checkmark icon and `:bind'.
+;;;###autoload (autoload 'egaf-checkbox "egaf" nil nil)
+;;
+;; Function: egaf-progress (value &key label color (height 7.0) width show-pct key id style)
+;; Create a progress bar for VALUE in 0.0..1.0.
+;;;###autoload (autoload 'egaf-progress "egaf" nil nil)
+;;
+;; Function: egaf-slider (&rest args)
+;; Create an interactive click-and-drag slider supporting `:bind'.
+;;;###autoload (autoload 'egaf-slider "egaf" nil nil)
+;;
+;; Function: egaf-dropdown (&rest args)
+;; Stateful Portal dropdown component (`:items', `:value', `:width', `:on-change', `:key').
+;;;###autoload (autoload 'egaf-dropdown "egaf" nil nil)
+;;
+;; Function: egaf-context-menu (open x y items &key on-close key style)
+;; Create a top-level Portal right-click context menu anchored at `(X, Y)'.
+;;;###autoload (autoload 'egaf-context-menu "egaf" nil nil)
+;;
+;; Function: egaf-modal (open &key title subtitle (width 460.0) on-close footer key body style)
+;; Create a top-level Focus-Trapped Portal modal dialog when OPEN is non-nil.
+;;;###autoload (autoload 'egaf-modal "egaf" nil nil)
+;;
+;; Function: egaf-toast (visible message &key (variant 'info) icon key on-dismiss style)
+;; Create a floating bottom-right Portal toast banner when VISIBLE is non-nil.
+;;;###autoload (autoload 'egaf-toast "egaf" nil nil)
+;;
+;; Function: egaf-empty-state (title &key subtitle icon action key style)
+;; Create a centered empty-state placeholder with ICON, TITLE, SUBTITLE, and ACTION.
+;;;###autoload (autoload 'egaf-empty-state "egaf" nil nil)
+;;
+;; Function: egaf-split-pane (left right &key (ratio 0.25) ratio-model (orientation 'horizontal) (resizable t) key id style)
+;; Create a live mouse-draggable two-pane split container separating LEFT and RIGHT.
+;;;###autoload (autoload 'egaf-split-pane "egaf" nil nil)
+;;
+;; Function: egaf-table (&rest args)
+;; Create a sticky-header, sortable, `j'/`k'-navigable data table component.
+;;;###autoload (autoload 'egaf-table "egaf" nil nil)
+;;
+;; Function: egaf-virtual-list (app items &key (item-height 36.0) height (flex 1.0) (scroll-id 'vlist) (overscan 5) empty-node render-item dom-collection dom-title dom-id dom-format-item dom-editable on-select on-activate on-dom-commit key id style)
+;; Create a layout-time elastic virtual list handling 10,000+ ITEMS.
+;;;###autoload (autoload 'egaf-virtual-list "egaf" nil nil)
+;;
+;; Function: egaf-toolbar (&key left center right (height 44.0) (padding '(0 14)) (breakpoint 760.0) key id style)
+;; Create a responsive 3-slot desktop toolbar (`(:fr 1) auto (:fr 1)').
+;;;###autoload (autoload 'egaf-toolbar "egaf" nil nil)
+;;
+;; Function: egaf-scope-bar (&key left right (height 32.0) (padding '(0 14)) key id style)
+;; Create a secondary 32px scope, filter, and telemetry bar.
+;;;###autoload (autoload 'egaf-scope-bar "egaf" nil nil)
+;;
+;; Function: egaf-statusbar (&key left right (height 26.0) (padding '(0 14)) key id style)
+;; Create a compact bottom desktop status bar.
+;;;###autoload (autoload 'egaf-statusbar "egaf" nil nil)
+;;
+;; Function: egaf-kv-list (pairs &key (row-height 24.0) (font-size 12.0) (tabular t) mono key id style)
+;; Render aligned key-value telemetry rows with tabular figures.
+;;;###autoload (autoload 'egaf-kv-list "egaf" nil nil)
+;;
+;; Function: egaf-data-table (&rest args)
+;; Production virtualized, sortable, column-resizable, tree-capable data table.
+;;;###autoload (autoload 'egaf-data-table "egaf" nil nil)
+;;
+;; Function: egaf-chart (&rest args)
+;; Declarative pixel-exact GPU chart with isolated local hover scrubbing.
+;;;###autoload (autoload 'egaf-chart "egaf" nil nil)
+;;
+;; Function: egaf-tabs (items &rest args)
+;; Create an underline or pill horizontal tab bar supporting `:bind'.
+;;;###autoload (autoload 'egaf-tabs "egaf" nil nil)
+;;
+;; Function: egaf-section-header (title &key subtitle on-click right key id style)
+;; Create a section heading row with optional chevron action and right controls.
+;;;###autoload (autoload 'egaf-section-header "egaf" nil nil)
+;;
+;; Function: egaf-avatar (image &key (size 36.0) (radius 999.0) rotation fallback-text fallback-icon bg fg ring-color (ring-width 0.0) on-click tooltip key id style)
+;; Create a circular or rounded-square avatar / cover disc from file or URL.
+;;;###autoload (autoload 'egaf-avatar "egaf" nil nil)
+;;
+;; Function: egaf-media-card (&rest args)
+;; Create a poster / album / playlist cover card in `'below' or `'overlay' mode.
+;;;###autoload (autoload 'egaf-media-card "egaf" nil nil)
+;;
+;; Function: egaf-sidebar-nav (&key brand groups bind value on-change (width 204.0) (compact-below 760.0) hide-below bg border-color active-bg active-color footer (scroll-id 'egaf-sidebar-scroll) key id style)
+;; Create a responsive left navigation rail supporting `:bind', icons, and thumbs.
+;;;###autoload (autoload 'egaf-sidebar-nav "egaf" nil nil)
+;;
+;; Function: egaf-bottom-nav (items &key bind value on-change (height 50.0) bg border-color active-color key id style)
+;; Create a mobile bottom tab navigation bar for narrow viewports.
+;;;###autoload (autoload 'egaf-bottom-nav "egaf" nil nil)
+;;
+;; Function: egaf-drawer (open &key (side 'right) (width 380.0) (height 380.0) title subtitle header-right on-close body footer (z 210) key id style)
+;; Render a flush slide-over side or bottom drawer overlay when OPEN is non-nil.
+;;;###autoload (autoload 'egaf-drawer "egaf" nil nil)
+;;
+;; Function: egaf-skeleton (&key (width 'fill) (height 14.0) (radius 6.0) circle (lines 1) (gap 8.0) animate key id style)
+;; Render a theme-aware skeleton loading placeholder bar, circle, or text stack.
+;;;###autoload (autoload 'egaf-skeleton "egaf" nil nil)
+;;
+;; Function: egaf-popover (open &key anchor (placement 'bottom-start) (offset 6.0) (width 320.0) (z 155) (flip t) (dismiss-on-outside t) on-dismiss body key id style)
+;; Render an anchored elevated popover card via `egaf-portal' when OPEN is true.
+;;;###autoload (autoload 'egaf-popover "egaf" nil nil)
+;;
+;; Function: egaf-reorder-list (&rest args)
+;; Render a mouse-draggable reorderable vertical list with live drop indicator.
+;;;###autoload (autoload 'egaf-reorder-list "egaf" nil nil)
+;;
+;; --- Bidirectional Semantic Text-DOM & `wdired'-Style Editing (`egaf-dom') ---
+;;
+;; Variable: egaf-dom-enabled
+;; Non-nil enables live Text-DOM shadow buffer projection and bidirectional sync.
+;;
+;; Variable: egaf-dom-max-items
+;; Maximum items projected per virtualized collection into the Text-DOM buffer.
+;;
+;; Variable: egaf-dom-sync-delay
+;; Coalescing delay in seconds before structural UI commits rewrite buffer text.
+;;
+;; Variable: egaf-visual-caret
+;; Visibility policy (`window', `auto', `always', or nil) for the GPU cursor.
+;;
+;; Variable: egaf-dom-after-project-hook
+;; Normal hook run in the EGAF buffer after Spatial Buffer projection completes.
+;;
+;; Variable: egaf-dom-commit-hook
+;; Abnormal hook run with `(APP DIFF-RESULTS)' after `egaf-dom-commit'.
+;;
+;; Variable: egaf-edit-mode
+;; Buffer-local flag non-nil while in-GUI `egaf-edit-mode' (`C-x C-q') is active.
+;;
+;; Variable: egaf-edit-mode-map
+;; Keymap active while `egaf-edit-mode' (`C-x C-q') edits the live GPU view.
+;;
+;; Function: egaf-dom-ensure-synced (&optional app-or-name)
+;; Synchronize APP-OR-NAME's Spatial Buffer and return the buffer.
+;;;###autoload (autoload 'egaf-dom-ensure-synced "egaf" nil nil)
+;;
+;; Function: egaf-dom-object-at (&optional pos buffer)
+;; Return the backing domain object plist at POS in BUFFER (default `point').
+;;;###autoload (autoload 'egaf-dom-object-at "egaf" nil nil)
+;;
+;; Function: egaf-dom-collection-at (&optional pos buffer)
+;; Return the semantic collection symbol at POS in BUFFER (default `point').
+;;;###autoload (autoload 'egaf-dom-collection-at "egaf" nil nil)
+;;
+;; Function: egaf-dom-items (&optional collection app-or-name)
+;; Return list of backing domain objects in COLLECTION for APP-OR-NAME.
+;;;###autoload (autoload 'egaf-dom-items "egaf" nil nil)
+;;
+;; Function: egaf-dom-goto-collection (collection &optional app-or-name)
+;; Move `point' to the first row of COLLECTION in APP-OR-NAME (`C-c C-j').
+;;;###autoload (autoload 'egaf-dom-goto-collection "egaf" nil t)
+;;
+;; Function: egaf-dom-activate-at-point ()
+;; Invoke the UI control or collection row action at `point' (`RET').
+;;;###autoload (autoload 'egaf-dom-activate-at-point "egaf" nil t)
+;;
+;; Function: egaf-dom-next-line (&optional arg)
+;; Move cursor down ARG lines in Spatial Buffer (`j').
+;;;###autoload (autoload 'egaf-dom-next-line "egaf" nil t)
+;;
+;; Function: egaf-dom-prev-line (&optional arg)
+;; Move cursor up ARG lines in Spatial Buffer (`k').
+;;;###autoload (autoload 'egaf-dom-prev-line "egaf" nil t)
+;;
+;; Function: egaf-dom-scroll-up (&optional arg)
+;; Scroll GPU viewport and cursor forward by ARG lines or one page (`C-v').
+;;;###autoload (autoload 'egaf-dom-scroll-up "egaf" nil t)
+;;
+;; Function: egaf-dom-scroll-down (&optional arg)
+;; Scroll GPU viewport and cursor backward by ARG lines or one page (`M-v').
+;;;###autoload (autoload 'egaf-dom-scroll-down "egaf" nil t)
+;;
+;; Function: egaf-dom-recenter (&optional arg)
+;; Recenter enclosing GPU scroll viewport around cursor (`C-l').
+;;;###autoload (autoload 'egaf-dom-recenter "egaf" nil t)
+;;
+;; Function: egaf-dom-next-action (&optional backward)
+;; Jump `point' to next interactive control, field, or row (`TAB').
+;;;###autoload (autoload 'egaf-dom-next-action "egaf" nil t)
+;;
+;; Function: egaf-dom-prev-action ()
+;; Jump `point' to previous interactive control, field, or row (`S-TAB').
+;;;###autoload (autoload 'egaf-dom-prev-action "egaf" nil t)
+;;
+;; Function: egaf-dom-copy (&optional beg end)
+;; Copy selected substring or domain item(s) preserving `'egaf-object' (`M-w').
+;;;###autoload (autoload 'egaf-dom-copy "egaf" nil t)
+;;
+;; Function: egaf-dom-yank (&optional collection)
+;; Yank killed domain object(s) or text lines into COLLECTION (`C-y').
+;;;###autoload (autoload 'egaf-dom-yank "egaf" nil t)
+;;
+;; Function: egaf-dom-edit (&optional app-or-name)
+;; Enter in-GUI live visual edit mode (`C-x C-q') without hiding the GPU canvas.
+;;;###autoload (autoload 'egaf-dom-edit "egaf" nil t)
+;;
+;; Function: egaf-dom-toggle-edit ()
+;; Toggle in-GUI `egaf-edit-mode' (`C-x C-q'): enter edit mode, or commit if active.
+;;;###autoload (autoload 'egaf-dom-toggle-edit "egaf" nil t)
+;;
+;; Function: egaf-dom-commit ()
+;; Validate and commit live `C-x C-q' edits (`C-c C-c') to state and backends.
+;;;###autoload (autoload 'egaf-dom-commit "egaf" nil t)
+;;
+;; Function: egaf-dom-abort ()
+;; Abort `egaf-edit-mode' (`C-c C-k'), discarding drafts and restoring GPU view.
+;;;###autoload (autoload 'egaf-dom-abort "egaf" nil t)
+;;
+;; Function: egaf-dom-draft-items (app collection fallback-items)
+;; Return live `C-x C-q' draft items for COLLECTION on APP, or FALLBACK-ITEMS.
+;;
+;; Function: egaf-dom-align-space (column)
+;; Return a 2-space separator whose display tabstop aligns cleanly to COLUMN.
+;;;###autoload (autoload 'egaf-dom-draft-items "egaf" nil nil)
+;;
+;; Function: egaf-dom-draft-field (app field fallback-value)
+;; Return live `C-x C-q' draft string for FIELD on APP, or FALLBACK-VALUE.
+;;;###autoload (autoload 'egaf-dom-draft-field "egaf" nil nil)
+;;
+;; Function: egaf-dom-apply-edit (app-or-name edit-fn &optional collection)
+;; Run Emacs text transformation EDIT-FN on APP-OR-NAME (or COLLECTION) and commit.
+;;;###autoload (autoload 'egaf-dom-apply-edit "egaf" nil nil)
+;;
+;; Function: egaf-dom-node (&rest props)
+;; Construct a zero-layout semantic descriptor node with PROPS.
+;;;###autoload (autoload 'egaf-dom-node "egaf" nil nil)
+;;
+;; --- Emacs Ecosystem Bridges ---
+;;
+;; Function: egaf-app-execute-action (&optional app-or-name)
+;; Interactively choose and invoke a programmable action on APP-OR-NAME (`C-c C-a').
+;;;###autoload (autoload 'egaf-app-execute-action "egaf" nil t)
+;;
+;; Macro: egaf-define-transient (name app-name doc &rest body)
+;; Define a Magit-style `transient' control panel NAME driving APP-NAME.
+;;
+;; Function: egaf-open-text-view (buffer-name content &key mode keymap header-line (pop t) line)
+;; Project structured EGAF data CONTENT into native Emacs BUFFER-NAME.
+;;;###autoload (autoload 'egaf-open-text-view "egaf" nil nil)
+;;
+;; Function: egaf-command-keys (command)
+;; Return a human-readable primary keybinding string for Emacs COMMAND, or nil.
+;;;###autoload (autoload 'egaf-command-keys "egaf" nil nil)
+;;
+;; Function: egaf-command-button (command &key label icon (variant 'secondary) (size 'md) width key id style)
+;; Create a GPU button bound to Emacs COMMAND with live keybinding keycap.
+;;;###autoload (autoload 'egaf-command-button "egaf" nil nil)
+;;
+;; Function: egaf-mount-sidebar (&key (buffer "*egaf-sidebar*") render (side 'right) (width 38) state palette aesthetic style-overrides)
+;; Mount an EGAF GPU application inside a docked Emacs side-window.
+;;;###autoload (autoload 'egaf-mount-sidebar "egaf" nil nil)
+;;
+;; Function: egaf-mount-inline (&key buffer render (columns 58) (rows 10) state palette aesthetic style-overrides)
+;; Embed an interactive EGAF GPU widget inline at point in BUFFER (e.g. Org/Markdown).
+;;;###autoload (autoload 'egaf-mount-inline "egaf" nil nil)
+;;
+;; Function: egaf-workspace-sidebar ()
+;; Toggle or open the live GPU Emacs Workspace Sidebar beside code windows.
+;;;###autoload (autoload 'egaf-workspace-sidebar "egaf" nil t)
+;;
+;; --- Interactive Five-World Studio, Scaffolder & Architecture Sandbox ---
+;;
+;; Function: egaf-new-app (name &optional directory)
+;; Scaffold a zero-warning, responsive EGAF GUI application package in DIRECTORY.
+;;;###autoload (autoload 'egaf-new-app "egaf" nil t)
+;;
+;; Function: egaf-gallery ()
+;; Open EGAF Studio showcasing five diverse Web-class UI worlds and L0-L4 sandbox.
+;;;###autoload (autoload 'egaf-gallery "egaf" nil t)
+
+;;; Code:
+
+(eval-and-compile
+  (let ((lisp-dir
+         (catch 'found
+           (dolist (file (list (bound-and-true-p byte-compile-current-file)
+                               (and load-file-name
+                                    (not (string-suffix-p ".eln" load-file-name))
+                                    load-file-name)
+                               (locate-library "egaf")
+                               buffer-file-name))
+             (when (stringp file)
+               (let* ((dir (file-name-directory file))
+                      (sub (and dir (expand-file-name "lisp" dir))))
+                 (when (and sub
+                            (file-directory-p sub)
+                            (or (file-exists-p (expand-file-name "egaf.el" dir))
+                                (file-exists-p (expand-file-name "egaf.elc" dir))))
+                   (throw 'found sub))))))))
+    (when lisp-dir
+      (add-to-list 'load-path lisp-dir))))
+
+(require 'egfx)
+(require 'egaf-signal)
+(require 'egaf-store)
+(require 'egaf-async)
+(require 'egaf-animation)
+(require 'egaf-theme)
+(require 'egaf-css-selector)
+(require 'egaf-css-cascade)
+(require 'egaf-css)
+(require 'egaf-style)
+(require 'egaf-node)
+(require 'egaf-component)
+(require 'egaf-layout)
+(require 'egaf-motion)
+(require 'egaf-scene)
+(require 'egaf-runtime)
+(require 'egaf-headless)
+(require 'egaf-widgets)
+(require 'egaf-dom)
+(require 'egaf-emacs)
+(require 'egaf-scaffold)
+(require 'egaf-gallery)
+
+(provide 'egaf)
+;;; egaf.el ends here

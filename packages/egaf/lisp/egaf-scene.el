@@ -1,0 +1,2260 @@
+;;; egaf-scene.el --- Universal L0/L2 retained GPU scene compiler & transition engine -*- lexical-binding: t; -*-
+
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Commentary:
+;; Compiles an `egaf-lbox' geometry tree into minimal `egfx-scene-apply' binary
+;; delta operations:
+;; - Full CSS-equivalent Box Paint: solid/linear-gradient/radial-gradient fill,
+;;   4-corner independent `:radius', 4-side independent borders (`:border-top',
+;;   `:border-right', `:border-bottom', `:border-left'), outer `:ring',
+;;   multi-layer `:shadow' / colored glow stacks, and center-origin GPU
+;;   `:transform' (`:tx', `:ty', `:scale').
+;; - 60 FPS Declarative `:transition' interpolation for colors, opacity, and
+;;   transforms driven on demand via `egaf-motion' (0% idle CPU).
+;; - Scalable `<svg viewBox>' GPU vector graphics (`egaf-vector'), `:draw'
+;;   procedural GPU escape hatches, dual 2D scrollbars, and in-canvas native
+;;   editable caret & selection rendering (`egaf-editable').
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'subr-x)
+(require 'egfx)
+(require 'egaf-style)
+(require 'egaf-node)
+(require 'egaf-layout)
+(require 'egaf-motion)
+
+(declare-function egaf-image-resolve-url "egaf-async" (url &optional on-ready))
+
+(defcustom egaf-scrollbar-visibility 'auto
+  "When overlay scrollbars are displayed across EGAF scrollable views.
+`auto' (default) hides scrollbars at rest, reveals them during scrolling,
+and fades them out smoothly after brief inactivity.  `always' keeps them
+visible whenever content overflows; `never' disables scrollbars."
+  :type '(choice (const :tag "Auto-hide overlay (macOS style)" auto)
+                 (const :tag "Always visible" always)
+                 (const :tag "Never show" never))
+  :group 'egaf)
+
+(cl-defstruct (egaf--scene (:constructor egaf--scene-make) (:copier nil))
+  "Per-app retained GPU scene & declarative transition state."
+  (next-id 100)
+  (next-gid 1)
+  (key-to-id (make-hash-table :test #'equal))
+  (key-to-gid (make-hash-table :test #'equal))
+  (id-to-item (make-hash-table :test #'equal))
+  (live-items (make-hash-table :test #'eql))
+  (live-groups (make-hash-table :test #'eql))
+  (visited-items-scratch (make-hash-table :test #'eql))
+  (visited-groups-scratch (make-hash-table :test #'eql))
+  (scroll-groups (make-hash-table :test #'equal))
+  (scrollbar-alpha (make-hash-table :test #'equal))
+  (scrollbar-timers (make-hash-table :test #'equal))
+  (tr-targets (make-hash-table :test #'equal))
+  (tr-values (make-hash-table :test #'equal))
+  (last-bg nil)
+  (flush-count 0)
+  (last-op-count 0)
+  (last-scroll-only nil)
+  (last-texts nil)
+  (text-runs nil)
+  (lbox-runs (make-hash-table :test #'eq))
+  (vtext-items (make-hash-table :test #'eql)))
+
+(defvar egaf--scene-runs-acc nil
+  "Accumulator `(RUNS-LIST . LBOX-HT)' bound during `egaf--scene-flush'.")
+
+(defun egaf--scene-record-run (lbox line-idx text gid lx ly ix iy iw ih
+                                    ty lh sz font wt it align valign &optional clip)
+  "Record spatial glyph run metadata for LBOX during `egaf--scene-flush'."
+  (when (and egaf--scene-runs-acc
+             (stringp text)
+             (not (string-empty-p text)))
+    (let ((run (vector lbox line-idx text gid
+                       (float lx) (float ly)
+                       (float ix) (float iy) (float iw) (float ih)
+                       (float ty) (float lh) (float sz)
+                       font wt (list it align valign clip)))
+          (ht (cdr egaf--scene-runs-acc)))
+      (push run (car egaf--scene-runs-acc))
+      (puthash lbox (nconc (gethash lbox ht) (list run)) ht))))
+
+(defun egaf--scene-intern-id (scene key)
+  "Return stable positive integer item ID for KEY in SCENE."
+  (or (gethash key (egaf--scene-key-to-id scene))
+      (let ((id (egaf--scene-next-id scene)))
+        (setf (egaf--scene-next-id scene) (1+ id))
+        (puthash key id (egaf--scene-key-to-id scene))
+        id)))
+
+(defun egaf--scene-intern-gid (scene key)
+  "Return stable positive integer group ID for KEY in SCENE."
+  (or (gethash key (egaf--scene-key-to-gid scene))
+      (let ((gid (egaf--scene-next-gid scene)))
+        (setf (egaf--scene-next-gid scene) (1+ gid))
+        (puthash key gid (egaf--scene-key-to-gid scene))
+        gid)))
+
+(defun egaf--scene-emit-item (scene ops-cell visited-items op)
+  "Diff item OP against SCENE's live table; push onto OPS-CELL if changed."
+  (let* ((id (cadr op))
+         (live (egaf--scene-live-items scene))
+         (prev (gethash id live)))
+    (puthash id t visited-items)
+    (unless (equal prev op)
+      (puthash id op live)
+      (push op (car ops-cell)))))
+
+(defun egaf--scene-emit-group (scene ops-cell visited-groups op)
+  "Diff group OP against SCENE's live table; push onto OPS-CELL if changed."
+  (let* ((gid (cadr op))
+         (live (egaf--scene-live-groups scene))
+         (prev (gethash gid live)))
+    (puthash gid t visited-groups)
+    (unless (equal prev op)
+      (puthash gid op live)
+      (push op (car ops-cell)))))
+
+;;;; Universal Pseudo-State & Declarative Transition Resolution
+
+(defun egaf--resolve-effective-props (node hovered-p active-p focused-p focus-vis-p)
+  "Merge universal pseudo-states onto NODE's props in CSS specificity order."
+  (let* ((props (egaf-node-props node))
+         (dis-p (plist-get props :disabled))
+         (sel-p (plist-get props :selected))
+         (chk-p (plist-get props :checked))
+         (s-sel (and sel-p (or (plist-get props :selected-style)
+                               (and (consp sel-p) (keywordp (car sel-p)) sel-p))))
+         (s-chk (and chk-p (or (plist-get props :checked-style)
+                               (and (consp chk-p) (keywordp (car chk-p)) chk-p))))
+         (s-hov (and (not dis-p) hovered-p
+                     (or (plist-get props :hover) (plist-get props :hover-style))))
+         (s-foc (and (not dis-p) focused-p
+                     (or (plist-get props :focus) (plist-get props :focus-style))))
+         (s-fvis (and (not dis-p) focus-vis-p
+                      (plist-get props :focus-visible)))
+         (s-act (and (not dis-p) active-p
+                     (or (plist-get props :active) (plist-get props :active-style))))
+         (s-dis (and dis-p (plist-get props :disabled-style))))
+    (if (not (or s-sel s-chk s-hov s-foc s-fvis s-act s-dis))
+        props
+      (let ((out (copy-sequence props)))
+        (dolist (ov (list s-sel s-chk s-hov s-foc s-fvis s-act s-dis))
+          (when (and (consp ov) (keywordp (car ov)))
+            (let ((p ov))
+              (while p
+                (setq out (plist-put out (car p) (cadr p))
+                      p (cddr p))))))
+        out))))
+
+(defun egaf--transition-dur (spec prop)
+  "Return transition duration in seconds for PROP under `:transition' SPEC."
+  (cond
+   ((null spec) nil)
+   ((eq spec t) 0.16)
+   ((numberp spec) (float spec))
+   ((consp spec)
+    (let ((v (or (plist-get spec prop) (plist-get spec :all))))
+      (cond ((eq v t) 0.16)
+            ((numberp v) (float v))
+            (t nil))))
+   (t nil)))
+
+(defun egaf--apply-transitions (scene motion key props)
+  "Interpolate visual PROPS for node KEY when `:transition' is declared."
+  (let ((tr-spec (plist-get props :transition)))
+    (if (or (null tr-spec) (null motion) (not egaf-motion-enabled))
+        props
+      (let* ((targets (egaf--scene-tr-targets scene))
+             (values (egaf--scene-tr-values scene))
+             (prev-tgt (gethash key targets))
+             (cur-vals (gethash key values))
+             (tgt-bg (and (stringp (plist-get props :bg)) (plist-get props :bg)))
+             (tgt-op (float (if (plist-member props :opacity)
+                                (or (plist-get props :opacity) 1.0)
+                              1.0)))
+             (xf (plist-get props :transform))
+             (tgt-tx (float (or (plist-get xf :tx) 0.0)))
+             (tgt-ty (float (or (plist-get xf :ty) 0.0)))
+             (tgt-sc (float (or (plist-get xf :scale) 1.0)))
+             (new-tgt (list :bg tgt-bg :opacity tgt-op
+                            :tx tgt-tx :ty tgt-ty :scale tgt-sc)))
+        (if (null prev-tgt)
+            (progn
+              (puthash key new-tgt targets)
+              (puthash key (copy-sequence new-tgt) values)
+              props)
+          (unless (equal prev-tgt new-tgt)
+            (puthash key new-tgt targets)
+            ;; 1. Background color lerp transition
+            (let ((dur-bg (egaf--transition-dur tr-spec :bg))
+                  (from-bg (or (plist-get cur-vals :bg) (plist-get prev-tgt :bg))))
+              (when (and dur-bg (> dur-bg 0.0) (stringp from-bg) (stringp tgt-bg)
+                         (not (equal from-bg tgt-bg)))
+                (let ((c-from from-bg) (c-to tgt-bg))
+                  (egaf--motion-tween
+                   motion (format "tr:%s:bg" key) 0.0 1.0 :duration dur-bg
+                   :on-update (lambda (u)
+                                (let ((cv (or (gethash key values) (copy-sequence new-tgt))))
+                                  (puthash key (plist-put cv :bg (egaf-color-lerp c-from c-to u))
+                                           values)))))))
+            ;; 2. Numeric transform & opacity transitions
+            (dolist ( entry '((:opacity . :opacity)
+                              (:tx      . :transform)
+                              (:ty      . :transform)
+                              (:scale   . :transform)))
+              (let* ((field (car entry))
+                     (dur (or (egaf--transition-dur tr-spec field)
+                              (egaf--transition-dur tr-spec (cdr entry))))
+                     (from-v (float (or (plist-get cur-vals field)
+                                        (plist-get prev-tgt field)
+                                        (if (eq field :scale) 1.0 0.0))))
+                     (to-v (float (plist-get new-tgt field))))
+                (if (and dur (> dur 0.0) (> (abs (- to-v from-v)) 0.002))
+                    (let ((f field))
+                      (egaf--motion-tween
+                       motion (format "tr:%s:%s" key f) from-v to-v :duration dur
+                       :on-update (lambda (val)
+                                    (let ((cv (or (gethash key values) (copy-sequence new-tgt))))
+                                      (puthash key (plist-put cv f val) values)))))
+                  (let ((cv (or (gethash key values) (copy-sequence new-tgt))))
+                    (puthash key (plist-put cv field to-v) values))))))
+          ;; Overlay live interpolated values onto a shallow copy of props.
+          (let* ((live (or (gethash key values) new-tgt))
+                 (l-bg (plist-get live :bg))
+                 (l-op (plist-get live :opacity))
+                 (l-tx (plist-get live :tx))
+                 (l-ty (plist-get live :ty))
+                 (l-sc (plist-get live :scale))
+                 (out (copy-sequence props)))
+            (when (and l-bg (stringp (plist-get props :bg)))
+              (setq out (plist-put out :bg l-bg)))
+            (when l-op
+              (setq out (plist-put out :opacity l-op)))
+            (when (or (/= l-tx 0.0) (/= l-ty 0.0) (/= l-sc 1.0))
+              (setq out (plist-put out :transform
+                                   (list :tx l-tx :ty l-ty :scale l-sc))))
+            out))))))
+
+;;;; CSS-Equivalent Gradients, 4-Corner Radii & Per-Side Border Helpers
+
+(defun egaf--compile-gradient (spec lx ly w h)
+  "Compile declarative gradient SPEC over `(LX LY W H)'.
+Returns `(FROM-COLOR . EGFX-GRADIENT-PLIST)' or nil.
+Supports `(:linear ANGLE C1 C2)', `(:radial CX CY R C1 C2)',
+and legacy `(:dir v|h :from C1 :to C2)'."
+  (when (and (consp spec) (> w 0.0) (> h 0.0))
+    (cond
+     ;; (:linear 135 "#1e293b" "#0f172a") or (:linear 135 (0.0 c1) (1.0 c2))
+     ((eq (car spec) :linear)
+      (let ((arg1 (nth 1 spec)))
+        (if (and (consp arg1) (= (length arg1) 4) (numberp (car arg1)))
+            (cons (plist-get spec :from) spec)
+          (let* ((deg (float (if (numberp arg1) arg1 180.0)))
+                 (rad (* (- deg 90.0) (/ float-pi 180.0)))
+                 (dx (cos rad))
+                 (dy (sin rad))
+                 (cx (+ lx (* 0.5 w)))
+                 (cy (+ ly (* 0.5 h)))
+                 (half (+ (* 0.5 w (abs dx)) (* 0.5 h (abs dy))))
+                 (x1 (- cx (* dx half)))
+                 (y1 (- cy (* dy half)))
+                 (x2 (+ cx (* dx half)))
+                 (y2 (+ cy (* dy half)))
+                 (stops (cddr spec))
+                 (s1 (car stops))
+                 (s2 (car (last stops)))
+                 (c1 (if (consp s1) (cadr s1) s1))
+                 (c2 (if (consp s2) (cadr s2) s2)))
+            (when (and (stringp c1) (stringp c2))
+              (cons c1 (list :linear (list x1 y1 x2 y2) :to c2)))))))
+     ;; (:radial cx cy r c1 c2)
+     ((eq (car spec) :radial)
+      (let* ((rx (float (or (nth 1 spec) 0.5)))
+             (ry (float (or (nth 2 spec) 0.5)))
+             (rr (float (or (nth 3 spec) 0.7)))
+             (c1 (nth 4 spec))
+             (c2 (nth 5 spec))
+             (px (if (<= (abs rx) 1.5) (+ lx (* rx w)) (+ lx rx)))
+             (py (if (<= (abs ry) 1.5) (+ ly (* ry h)) (+ ly ry)))
+             (pr (max 1.0 (if (<= rr 2.0) (* rr (max w h)) rr))))
+        (when (and (stringp c1) (stringp c2))
+          (cons c1 (list :radial (list px py pr) :to c2)))))
+     ;; Legacy plist form (:dir 'v :to "#...") or (:linear (...) :to "#...")
+     ((keywordp (car spec))
+      (cond
+       ((plist-get spec :linear) (cons (plist-get spec :from) spec))
+       ((plist-get spec :radial) (cons (plist-get spec :from) spec))
+       ((eq (plist-get spec :dir) 'v)
+        (cons (plist-get spec :from)
+              (list :linear (list lx ly lx (+ ly h)) :to (plist-get spec :to))))
+       ((eq (plist-get spec :dir) 'h)
+        (cons (plist-get spec :from)
+              (list :linear (list lx ly (+ lx w) ly) :to (plist-get spec :to))))
+       ((plist-get spec :to)
+        (cons (plist-get spec :from)
+              (list :linear (list lx ly (+ lx w) (+ ly h)) :to (plist-get spec :to)))))))))
+
+(defun egaf--clamp-radius-spec (rad w h)
+  "Clamp uniform float or 2/3/4-corner list RAD to half of `(min W H)'."
+  (let ((lim (* 0.5 (min w h))))
+    (cond
+     ((numberp rad)
+      (let ((r (min lim (max 0.0 (float rad)))))
+        (and (> r 0.0) r)))
+     ((consp rad)
+      (let* ((len (length rad))
+             (r4 (cond
+                  ((>= len 4) (list (nth 0 rad) (nth 1 rad) (nth 2 rad) (nth 3 rad)))
+                  ((= len 3)  (list (nth 0 rad) (nth 1 rad) (nth 2 rad) (nth 1 rad)))
+                  ((= len 2)  (list (nth 0 rad) (nth 1 rad) (nth 0 rad) (nth 1 rad)))
+                  ((= len 1)  (let ((a (car rad))) (list a a a a))))))
+        (when r4
+          (let ((clamped (mapcar (lambda (v)
+                                   (min lim (max 0.0 (float (or v 0.0)))))
+                                 r4)))
+            (and (cl-some (lambda (v) (> v 0.0)) clamped) clamped)))))
+     (t nil))))
+
+(defun egaf--parse-border-spec (spec &optional default-w)
+  "Parse border SPEC (`\"#hex\"' or `(WIDTH \"#hex\")') into `(WIDTH . COLOR)'."
+  (cond
+   ((stringp spec)
+    (cons (float (or default-w 1.0)) spec))
+   ((and (consp spec) (numberp (car spec)) (stringp (cadr spec)))
+    (cons (float (car spec)) (cadr spec)))
+   ((and (consp spec) (stringp (car spec)) (numberp (cadr spec)))
+    (cons (float (cadr spec)) (car spec)))
+   (t nil)))
+
+;;;; Procedural HiDPI SDF Vector Icons & `<svg viewBox>' Vector Graphics
+
+(defun egaf--emit-icon-primitives (scene ops-cell visited-items key-prefix
+                                         gid z name x y w h color stroke-w opacity)
+  "Emit crisp SDF vector icon NAME inside rect (X Y W H)."
+  (let* ((cx (+ x (* w 0.5)))
+         (cy (+ y (* h 0.5)))
+         (u (/ (min w h) 16.0))
+         (sw (max 1.1 (float (or stroke-w (* 1.6 u)))))
+         (opac (float (or opacity 1.0)))
+         (col (or color "#cbd5e1"))
+         (local-ord 10)
+         (emit
+          (lambda (sub op-head &rest rest)
+            (let ((id (egaf--scene-intern-id scene (format "%s:ic:%s" key-prefix sub)))
+                  (ord local-ord))
+              (setq local-ord (1+ local-ord))
+              (egaf--scene-emit-item
+               scene ops-cell visited-items
+               (append (list op-head id :group gid :z z :order ord :opacity opac)
+                       rest))))))
+    (pcase name
+      ('search
+       (funcall emit 'c :circle :cx (- cx (* 1.3 u)) :cy (- cy (* 1.3 u))
+                :r (* 4.4 u) :stroke col :line-width sw)
+       (funcall emit 'h :line
+                :x1 (+ cx (* 1.9 u)) :y1 (+ cy (* 1.9 u))
+                :x2 (+ cx (* 5.4 u)) :y2 (+ cy (* 5.4 u))
+                :stroke col :line-width sw))
+      ('close
+       (funcall emit 'a :line
+                :x1 (- cx (* 4.0 u)) :y1 (- cy (* 4.0 u))
+                :x2 (+ cx (* 4.0 u)) :y2 (+ cy (* 4.0 u))
+                :stroke col :line-width sw)
+       (funcall emit 'b :line
+                :x1 (+ cx (* 4.0 u)) :y1 (- cy (* 4.0 u))
+                :x2 (- cx (* 4.0 u)) :y2 (+ cy (* 4.0 u))
+                :stroke col :line-width sw))
+      ('check
+       (funcall emit 'a :line
+                :x1 (- cx (* 4.5 u)) :y1 (+ cy (* 0.3 u))
+                :x2 (- cx (* 1.2 u)) :y2 (+ cy (* 3.6 u))
+                :stroke col :line-width sw)
+       (funcall emit 'b :line
+                :x1 (- cx (* 1.2 u)) :y1 (+ cy (* 3.6 u))
+                :x2 (+ cx (* 5.0 u)) :y2 (- cy (* 3.4 u))
+                :stroke col :line-width sw))
+      ('plus
+       (funcall emit 'h :line :x1 (- cx (* 4.5 u)) :y1 cy :x2 (+ cx (* 4.5 u)) :y2 cy
+                :stroke col :line-width sw)
+       (funcall emit 'v :line :x1 cx :y1 (- cy (* 4.5 u)) :x2 cx :y2 (+ cy (* 4.5 u))
+                :stroke col :line-width sw))
+      ('minus
+       (funcall emit 'h :line :x1 (- cx (* 4.5 u)) :y1 cy :x2 (+ cx (* 4.5 u)) :y2 cy
+                :stroke col :line-width sw))
+      ('play
+       (funcall emit 't :triangle
+                :p0 (list (- cx (* 3.4 u)) (- cy (* 4.8 u)))
+                :p1 (list (- cx (* 3.4 u)) (+ cy (* 4.8 u)))
+                :p2 (list (+ cx (* 5.0 u)) cy)
+                :fill col))
+      ('pause
+       (funcall emit 'l :box :x (- cx (* 4.0 u)) :y (- cy (* 4.6 u))
+                :w (* 2.8 u) :h (* 9.2 u) :radius (* 0.8 u) :fill col)
+       (funcall emit 'r :box :x (+ cx (* 1.2 u)) :y (- cy (* 4.6 u))
+                :w (* 2.8 u) :h (* 9.2 u) :radius (* 0.8 u) :fill col))
+      ('chevron-right
+       (funcall emit 'a :line :x1 (- cx (* 2.0 u)) :y1 (- cy (* 4.2 u))
+                :x2 (+ cx (* 2.4 u)) :y2 cy :stroke col :line-width sw)
+       (funcall emit 'b :line :x1 (+ cx (* 2.4 u)) :y1 cy
+                :x2 (- cx (* 2.0 u)) :y2 (+ cy (* 4.2 u)) :stroke col :line-width sw))
+      ('chevron-left
+       (funcall emit 'a :line :x1 (+ cx (* 2.0 u)) :y1 (- cy (* 4.2 u))
+                :x2 (- cx (* 2.4 u)) :y2 cy :stroke col :line-width sw)
+       (funcall emit 'b :line :x1 (- cx (* 2.4 u)) :y1 cy
+                :x2 (+ cx (* 2.0 u)) :y2 (+ cy (* 4.2 u)) :stroke col :line-width sw))
+      ('chevron-down
+       (funcall emit 'a :line :x1 (- cx (* 4.2 u)) :y1 (- cy (* 2.0 u))
+                :x2 cx :y2 (+ cy (* 2.4 u)) :stroke col :line-width sw)
+       (funcall emit 'b :line :x1 cx :y1 (+ cy (* 2.4 u))
+                :x2 (+ cx (* 4.2 u)) :y2 (- cy (* 2.0 u)) :stroke col :line-width sw))
+      ('chevron-up
+       (funcall emit 'a :line :x1 (- cx (* 4.2 u)) :y1 (+ cy (* 2.0 u))
+                :x2 cx :y2 (- cy (* 2.4 u)) :stroke col :line-width sw)
+       (funcall emit 'b :line :x1 cx :y1 (- cy (* 2.4 u))
+                :x2 (+ cx (* 4.2 u)) :y2 (+ cy (* 2.0 u)) :stroke col :line-width sw))
+      ('arrow-right
+       (funcall emit 's :line :x1 (- cx (* 5.0 u)) :y1 cy :x2 (+ cx (* 4.6 u)) :y2 cy
+                :stroke col :line-width sw)
+       (funcall emit 'a :line :x1 (+ cx (* 1.0 u)) :y1 (- cy (* 3.6 u))
+                :x2 (+ cx (* 4.8 u)) :y2 cy :stroke col :line-width sw)
+       (funcall emit 'b :line :x1 (+ cx (* 1.0 u)) :y1 (+ cy (* 3.6 u))
+                :x2 (+ cx (* 4.8 u)) :y2 cy :stroke col :line-width sw))
+      ('grid
+       (let ((s (* 4.6 u)) (g (* 1.6 u)))
+         (funcall emit 'a :box :x (- cx s (* 0.5 g)) :y (- cy s (* 0.5 g))
+                  :w s :h s :radius (* 1.2 u) :fill col)
+         (funcall emit 'b :box :x (+ cx (* 0.5 g)) :y (- cy s (* 0.5 g))
+                  :w s :h s :radius (* 1.2 u) :fill col)
+         (funcall emit 'c :box :x (- cx s (* 0.5 g)) :y (+ cy (* 0.5 g))
+                  :w s :h s :radius (* 1.2 u) :fill col)
+         (funcall emit 'd :box :x (+ cx (* 0.5 g)) :y (+ cy (* 0.5 g))
+                  :w s :h s :radius (* 1.2 u) :fill col)))
+      ('list
+       (dotimes (i 3)
+         (let ((ly (+ (- cy (* 3.8 u)) (* i (* 3.8 u)))))
+           (funcall emit (format "d%d" i) :circle :cx (- cx (* 4.5 u)) :cy ly
+                    :r (* 1.1 u) :fill col)
+           (funcall emit (format "l%d" i) :line
+                    :x1 (- cx (* 1.8 u)) :y1 ly :x2 (+ cx (* 5.2 u)) :y2 ly
+                    :stroke col :line-width sw))))
+      ('sliders
+       (let ((ys (list (- cy (* 3.6 u)) cy (+ cy (* 3.6 u))))
+             (xs (list (- cx (* 1.5 u)) (+ cx (* 2.2 u)) (- cx (* 2.6 u)))))
+         (cl-loop for i from 0 below 3
+                  for ly in ys for kx in xs do
+                  (funcall emit (format "s%d" i) :line
+                           :x1 (- cx (* 5.5 u)) :y1 ly :x2 (+ cx (* 5.5 u)) :y2 ly
+                           :stroke col :line-width (* 1.3 u))
+                  (funcall emit (format "k%d" i) :circle
+                           :cx kx :cy ly :r (* 1.7 u) :fill col))))
+      ('sparkles
+       (funcall emit 'a :triangle :p0 (list cx (- cy (* 5.8 u)))
+                :p1 (list (- cx (* 1.8 u)) cy) :p2 (list (+ cx (* 1.8 u)) cy) :fill col)
+       (funcall emit 'b :triangle :p0 (list cx (+ cy (* 5.8 u)))
+                :p1 (list (- cx (* 1.8 u)) cy) :p2 (list (+ cx (* 1.8 u)) cy) :fill col)
+       (funcall emit 'c :triangle :p0 (list (- cx (* 5.8 u)) cy)
+                :p1 (list cx (- cy (* 1.8 u))) :p2 (list cx (+ cy (* 1.8 u))) :fill col)
+       (funcall emit 'd :triangle :p0 (list (+ cx (* 5.8 u)) cy)
+                :p1 (list cx (- cy (* 1.8 u))) :p2 (list cx (+ cy (* 1.8 u))) :fill col))
+      ('layers
+       (funcall emit 'a :box :x (- cx (* 5.4 u)) :y (- cy (* 4.8 u))
+                :w (* 10.8 u) :h (* 4.2 u) :radius (* 1.2 u) :stroke col :line-width sw)
+       (funcall emit 'b :line :x1 (- cx (* 5.0 u)) :y1 (+ cy (* 1.8 u))
+                :x2 (+ cx (* 5.0 u)) :y2 (+ cy (* 1.8 u)) :stroke col :line-width sw)
+       (funcall emit 'c :line :x1 (- cx (* 4.0 u)) :y1 (+ cy (* 4.4 u))
+                :x2 (+ cx (* 4.0 u)) :y2 (+ cy (* 4.4 u)) :stroke col :line-width sw))
+      ('terminal
+       (funcall emit 'f :box :x (- cx (* 6.0 u)) :y (- cy (* 4.8 u))
+                :w (* 12.0 u) :h (* 9.6 u) :radius (* 1.4 u) :stroke col :line-width sw)
+       (funcall emit 'p1 :line :x1 (- cx (* 3.2 u)) :y1 (- cy (* 1.8 u))
+                :x2 (- cx (* 1.0 u)) :y2 (+ cy (* 0.2 u)) :stroke col :line-width sw)
+       (funcall emit 'p2 :line :x1 (- cx (* 3.2 u)) :y1 (+ cy (* 2.2 u))
+                :x2 (- cx (* 1.0 u)) :y2 (+ cy (* 0.2 u)) :stroke col :line-width sw)
+       (funcall emit 'u :line :x1 (+ cx (* 0.6 u)) :y1 (+ cy (* 2.2 u))
+                :x2 (+ cx (* 3.4 u)) :y2 (+ cy (* 2.2 u)) :stroke col :line-width sw))
+      ('sidebar
+       (funcall emit 'f :box :x (- cx (* 6.0 u)) :y (- cy (* 4.8 u))
+                :w (* 12.0 u) :h (* 9.6 u) :radius (* 1.4 u) :stroke col :line-width sw)
+       (funcall emit 'd :line :x1 (+ cx (* 1.6 u)) :y1 (- cy (* 4.8 u))
+                :x2 (+ cx (* 1.6 u)) :y2 (+ cy (* 4.8 u)) :stroke col :line-width sw))
+      ('code
+       (funcall emit 'l1 :line :x1 (- cx (* 2.6 u)) :y1 (- cy (* 3.4 u))
+                :x2 (- cx (* 5.8 u)) :y2 cy :stroke col :line-width sw)
+       (funcall emit 'l2 :line :x1 (- cx (* 5.8 u)) :y1 cy
+                :x2 (- cx (* 2.6 u)) :y2 (+ cy (* 3.4 u)) :stroke col :line-width sw)
+       (funcall emit 'r1 :line :x1 (+ cx (* 2.6 u)) :y1 (- cy (* 3.4 u))
+                :x2 (+ cx (* 5.8 u)) :y2 cy :stroke col :line-width sw)
+       (funcall emit 'r2 :line :x1 (+ cx (* 5.8 u)) :y1 cy
+                :x2 (+ cx (* 2.6 u)) :y2 (+ cy (* 3.4 u)) :stroke col :line-width sw))
+      ('bug
+       (funcall emit 'b :circle :cx cx :cy (+ cy (* 0.8 u)) :r (* 3.6 u) :stroke col :line-width sw)
+       (funcall emit 'h :circle :cx cx :cy (- cy (* 3.6 u)) :r (* 1.6 u) :fill col)
+       (funcall emit 'l1 :line :x1 (- cx (* 5.8 u)) :y1 (- cy (* 0.4 u))
+                :x2 (- cx (* 3.4 u)) :y2 (+ cy (* 0.4 u)) :stroke col :line-width sw)
+       (funcall emit 'r1 :line :x1 (+ cx (* 3.4 u)) :y1 (+ cy (* 0.4 u))
+                :x2 (+ cx (* 5.8 u)) :y2 (- cy (* 0.4 u)) :stroke col :line-width sw))
+      ('folder
+       (funcall emit 'f :box :x (- cx (* 5.8 u)) :y (- cy (* 3.2 u))
+                :w (* 11.6 u) :h (* 7.8 u) :radius (* 1.2 u) :stroke col :line-width sw)
+       (funcall emit 't :line :x1 (- cx (* 5.2 u)) :y1 (- cy (* 4.8 u))
+                :x2 (- cx (* 0.8 u)) :y2 (- cy (* 4.8 u)) :stroke col :line-width sw))
+      ('refresh
+       (funcall emit 'a :arc :cx cx :cy cy :r (* 4.8 u) :inner-r (* 3.4 u)
+                :start 40.0 :sweep 275.0 :fill col)
+       (funcall emit 'h :triangle
+                :p0 (list (+ cx (* 4.9 u)) (- cy (* 0.8 u)))
+                :p1 (list (+ cx (* 2.3 u)) (- cy (* 3.6 u)))
+                :p2 (list (+ cx (* 5.9 u)) (- cy (* 4.2 u)))
+                :fill col))
+      ('info
+       (funcall emit 'c :circle :cx cx :cy cy :r (* 5.6 u) :stroke col :line-width sw)
+       (funcall emit 'd :circle :cx cx :cy (- cy (* 2.2 u)) :r (* 0.9 u) :fill col)
+       (funcall emit 'l :line :x1 cx :y1 (- cy (* 0.2 u)) :x2 cx :y2 (+ cy (* 3.0 u))
+                :stroke col :line-width sw))
+      ('warning
+       (funcall emit 't :triangle :p0 (list cx (- cy (* 5.2 u)))
+                :p1 (list (- cx (* 5.6 u)) (+ cy (* 4.4 u)))
+                :p2 (list (+ cx (* 5.6 u)) (+ cy (* 4.4 u)))
+                :stroke col :line-width sw)
+       (funcall emit 'l :line :x1 cx :y1 (- cy (* 1.6 u)) :x2 cx :y2 (+ cy (* 1.4 u))
+                :stroke col :line-width sw))
+      ((or 'star 'star-filled)
+       (let ((id (egaf--scene-intern-id scene (format "%s:ic:star" key-prefix))))
+         (egaf--scene-emit-item
+          scene ops-cell visited-items
+          (list :text id :group gid :z z :order 10
+                :x cx :y cy :align 'center :valign 'middle
+                :size (* 14.0 u) :color col :opacity opac
+                :text (if (eq name 'star-filled) "★" "☆")))))
+      ('home
+       (funcall emit 'r1 :line :x1 (- cx (* 5.4 u)) :y1 (- cy (* 0.4 u))
+                :x2 cx :y2 (- cy (* 5.2 u)) :stroke col :line-width sw)
+       (funcall emit 'r2 :line :x1 cx :y1 (- cy (* 5.2 u))
+                :x2 (+ cx (* 5.4 u)) :y2 (- cy (* 0.4 u)) :stroke col :line-width sw)
+       (funcall emit 'b :box :x (- cx (* 3.8 u)) :y (- cy (* 0.4 u))
+                :w (* 7.6 u) :h (* 5.6 u) :radius (* 1.0 u) :stroke col :line-width sw))
+      ('music
+       (funcall emit 'n1 :circle :cx (- cx (* 3.0 u)) :cy (+ cy (* 3.4 u))
+                :r (* 2.0 u) :fill col)
+       (funcall emit 'n2 :circle :cx (+ cx (* 2.8 u)) :cy (+ cy (* 2.4 u))
+                :r (* 2.0 u) :fill col)
+       (funcall emit 's1 :line :x1 (- cx (* 1.2 u)) :y1 (+ cy (* 3.2 u))
+                :x2 (- cx (* 1.2 u)) :y2 (- cy (* 4.2 u)) :stroke col :line-width sw)
+       (funcall emit 's2 :line :x1 (+ cx (* 4.6 u)) :y1 (+ cy (* 2.2 u))
+                :x2 (+ cx (* 4.6 u)) :y2 (- cy (* 5.2 u)) :stroke col :line-width sw)
+       (funcall emit 'bm :line :x1 (- cx (* 1.2 u)) :y1 (- cy (* 4.2 u))
+                :x2 (+ cx (* 4.6 u)) :y2 (- cy (* 5.2 u)) :stroke col :line-width (* 2.0 u)))
+      ('radio
+       (funcall emit 'c :circle :cx cx :cy cy :r (* 1.6 u) :fill col)
+       (funcall emit 'l1 :arc :cx cx :cy cy :r (* 4.0 u) :inner-r (* 2.7 u)
+                :start 135.0 :sweep 90.0 :fill col)
+       (funcall emit 'r1 :arc :cx cx :cy cy :r (* 4.0 u) :inner-r (* 2.7 u)
+                :start 315.0 :sweep 90.0 :fill col)
+       (funcall emit 'l2 :arc :cx cx :cy cy :r (* 6.2 u) :inner-r (* 5.0 u)
+                :start 140.0 :sweep 80.0 :fill col)
+       (funcall emit 'r2 :arc :cx cx :cy cy :r (* 6.2 u) :inner-r (* 5.0 u)
+                :start 320.0 :sweep 80.0 :fill col))
+      ('infinity
+       (funcall emit 'l :circle :cx (- cx (* 2.8 u)) :cy cy :r (* 2.8 u)
+                :stroke col :line-width sw)
+       (funcall emit 'r :circle :cx (+ cx (* 2.8 u)) :cy cy :r (* 2.8 u)
+                :stroke col :line-width sw))
+      ((or 'heart 'heart-filled)
+       (let ((id (egaf--scene-intern-id scene (format "%s:ic:heart" key-prefix))))
+         (egaf--scene-emit-item
+          scene ops-cell visited-items
+          (list :text id :group gid :z z :order 10
+                :x cx :y cy :align 'center :valign 'middle
+                :size (* 14.5 u) :color col :opacity opac
+                :text (if (eq name 'heart-filled) "♥" "♡")))))
+      ('clock
+       (funcall emit 'c :circle :cx cx :cy cy :r (* 5.4 u) :stroke col :line-width sw)
+       (funcall emit 'h :line :x1 cx :y1 cy :x2 cx :y2 (- cy (* 3.0 u))
+                :stroke col :line-width sw)
+       (funcall emit 'm :line :x1 cx :y1 cy :x2 (+ cx (* 2.6 u)) :y2 (+ cy (* 1.2 u))
+                :stroke col :line-width sw))
+      ('download
+       (funcall emit 's :line :x1 cx :y1 (- cy (* 4.8 u)) :x2 cx :y2 (+ cy (* 2.2 u))
+                :stroke col :line-width sw)
+       (funcall emit 'l :line :x1 (- cx (* 3.0 u)) :y1 (- cy (* 0.6 u))
+                :x2 cx :y2 (+ cy (* 2.4 u)) :stroke col :line-width sw)
+       (funcall emit 'r :line :x1 (+ cx (* 3.0 u)) :y1 (- cy (* 0.6 u))
+                :x2 cx :y2 (+ cy (* 2.4 u)) :stroke col :line-width sw)
+       (funcall emit 'b :line :x1 (- cx (* 4.6 u)) :y1 (+ cy (* 4.8 u))
+                :x2 (+ cx (* 4.6 u)) :y2 (+ cy (* 4.8 u)) :stroke col :line-width sw))
+      ('skip-prev
+       (funcall emit 'bar :box :x (- cx (* 4.8 u)) :y (- cy (* 4.4 u))
+                :w (* 1.8 u) :h (* 8.8 u) :radius (* 0.6 u) :fill col)
+       (funcall emit 'tri :triangle
+                :p0 (list (+ cx (* 4.6 u)) (- cy (* 4.4 u)))
+                :p1 (list (+ cx (* 4.6 u)) (+ cy (* 4.4 u)))
+                :p2 (list (- cx (* 2.4 u)) cy)
+                :fill col))
+      ('skip-next
+       (funcall emit 'tri :triangle
+                :p0 (list (- cx (* 4.6 u)) (- cy (* 4.4 u)))
+                :p1 (list (- cx (* 4.6 u)) (+ cy (* 4.4 u)))
+                :p2 (list (+ cx (* 2.4 u)) cy)
+                :fill col)
+       (funcall emit 'bar :box :x (+ cx (* 3.0 u)) :y (- cy (* 4.4 u))
+                :w (* 1.8 u) :h (* 8.8 u) :radius (* 0.6 u) :fill col))
+      ((or 'repeat 'repeat-one)
+       (funcall emit 't :line :x1 (- cx (* 4.4 u)) :y1 (- cy (* 2.8 u))
+                :x2 (+ cx (* 4.2 u)) :y2 (- cy (* 2.8 u)) :stroke col :line-width sw)
+       (funcall emit 'ta :line :x1 (+ cx (* 2.2 u)) :y1 (- cy (* 4.8 u))
+                :x2 (+ cx (* 4.4 u)) :y2 (- cy (* 2.8 u)) :stroke col :line-width sw)
+       (funcall emit 'b :line :x1 (+ cx (* 4.4 u)) :y1 (+ cy (* 2.8 u))
+                :x2 (- cx (* 4.2 u)) :y2 (+ cy (* 2.8 u)) :stroke col :line-width sw)
+       (funcall emit 'ba :line :x1 (- cx (* 2.2 u)) :y1 (+ cy (* 4.8 u))
+                :x2 (- cx (* 4.4 u)) :y2 (+ cy (* 2.8 u)) :stroke col :line-width sw)
+       (when (eq name 'repeat-one)
+         (funcall emit 'one :circle :cx cx :cy cy :r (* 1.6 u) :fill col)))
+      ('shuffle
+       (funcall emit 'a :line :x1 (- cx (* 4.8 u)) :y1 (- cy (* 3.0 u))
+                :x2 (+ cx (* 4.8 u)) :y2 (+ cy (* 3.0 u)) :stroke col :line-width sw)
+       (funcall emit 'b :line :x1 (- cx (* 4.8 u)) :y1 (+ cy (* 3.0 u))
+                :x2 (+ cx (* 4.8 u)) :y2 (- cy (* 3.0 u)) :stroke col :line-width sw)
+       (funcall emit 'h1 :line :x1 (+ cx (* 2.4 u)) :y1 (- cy (* 4.4 u))
+                :x2 (+ cx (* 4.8 u)) :y2 (- cy (* 3.0 u)) :stroke col :line-width sw)
+       (funcall emit 'h2 :line :x1 (+ cx (* 2.4 u)) :y1 (+ cy (* 4.4 u))
+                :x2 (+ cx (* 4.8 u)) :y2 (+ cy (* 3.0 u)) :stroke col :line-width sw))
+      ((or 'volume 'volume-mute)
+       (funcall emit 'b :box :x (- cx (* 5.4 u)) :y (- cy (* 2.2 u))
+                :w (* 3.0 u) :h (* 4.4 u) :radius (* 0.6 u) :fill col)
+       (funcall emit 'c :triangle
+                :p0 (list (- cx (* 3.0 u)) cy)
+                :p1 (list (+ cx (* 0.8 u)) (- cy (* 4.6 u)))
+                :p2 (list (+ cx (* 0.8 u)) (+ cy (* 4.6 u)))
+                :fill col)
+       (if (eq name 'volume-mute)
+           (progn
+             (funcall emit 'x1 :line :x1 (+ cx (* 2.2 u)) :y1 (- cy (* 2.2 u))
+                      :x2 (+ cx (* 5.6 u)) :y2 (+ cy (* 2.2 u)) :stroke col :line-width sw)
+             (funcall emit 'x2 :line :x1 (+ cx (* 5.6 u)) :y1 (- cy (* 2.2 u))
+                      :x2 (+ cx (* 2.2 u)) :y2 (+ cy (* 2.2 u)) :stroke col :line-width sw))
+         (funcall emit 'w1 :arc :cx (+ cx (* 0.8 u)) :cy cy :r (* 4.2 u) :inner-r (* 3.0 u)
+                  :start 315.0 :sweep 90.0 :fill col)))
+      ('disc
+       (funcall emit 'o :circle :cx cx :cy cy :r (* 5.6 u) :stroke col :line-width sw)
+       (funcall emit 'i :circle :cx cx :cy cy :r (* 1.8 u) :fill col))
+      ('trash
+       (funcall emit 't :line :x1 (- cx (* 4.6 u)) :y1 (- cy (* 3.6 u))
+                :x2 (+ cx (* 4.6 u)) :y2 (- cy (* 3.6 u)) :stroke col :line-width sw)
+       (funcall emit 'b :box :x (- cx (* 3.6 u)) :y (- cy (* 3.2 u))
+                :w (* 7.2 u) :h (* 8.4 u) :radius (* 1.0 u) :stroke col :line-width sw)
+       (funcall emit 'l :line :x1 (- cx (* 1.2 u)) :y1 (- cy (* 1.2 u))
+                :x2 (- cx (* 1.2 u)) :y2 (+ cy (* 3.2 u)) :stroke col :line-width sw)
+       (funcall emit 'r :line :x1 (+ cx (* 1.2 u)) :y1 (- cy (* 1.2 u))
+                :x2 (+ cx (* 1.2 u)) :y2 (+ cy (* 3.2 u)) :stroke col :line-width sw))
+      ('user
+       (funcall emit 'h :circle :cx cx :cy (- cy (* 2.4 u)) :r (* 2.4 u)
+                :stroke col :line-width sw)
+       (funcall emit 'b :arc :cx cx :cy (+ cy (* 6.2 u)) :r (* 5.4 u) :inner-r (* 4.0 u)
+                :start 210.0 :sweep 120.0 :fill col))
+      ('flame
+       (funcall emit 'o :circle :cx cx :cy (+ cy (* 1.4 u)) :r (* 4.0 u) :fill col)
+       (funcall emit 't :triangle :p0 (list cx (- cy (* 5.8 u)))
+                :p1 (list (- cx (* 3.8 u)) (+ cy (* 1.6 u)))
+                :p2 (list (+ cx (* 3.8 u)) (+ cy (* 1.6 u))) :fill col))
+      ('more-horiz
+       (funcall emit 'a :circle :cx (- cx (* 4.2 u)) :cy cy :r (* 1.3 u) :fill col)
+       (funcall emit 'b :circle :cx cx :cy cy :r (* 1.3 u) :fill col)
+       (funcall emit 'c :circle :cx (+ cx (* 4.2 u)) :cy cy :r (* 1.3 u) :fill col))
+      ('menu
+       (funcall emit 'l1 :line :x1 (- cx (* 5.2 u)) :y1 (- cy (* 3.6 u))
+                :x2 (+ cx (* 5.2 u)) :y2 (- cy (* 3.6 u)) :stroke col :line-width sw)
+       (funcall emit 'l2 :line :x1 (- cx (* 5.2 u)) :y1 cy
+                :x2 (+ cx (* 5.2 u)) :y2 cy :stroke col :line-width sw)
+       (funcall emit 'l3 :line :x1 (- cx (* 5.2 u)) :y1 (+ cy (* 3.6 u))
+                :x2 (+ cx (* 5.2 u)) :y2 (+ cy (* 3.6 u)) :stroke col :line-width sw))
+      ('palette
+       (funcall emit 'o :circle :cx cx :cy cy :r (* 5.4 u) :stroke col :line-width sw)
+       (funcall emit 'd1 :circle :cx (- cx (* 2.0 u)) :cy (- cy (* 1.6 u)) :r (* 1.1 u) :fill col)
+       (funcall emit 'd2 :circle :cx (+ cx (* 1.6 u)) :cy (- cy (* 2.0 u)) :r (* 1.1 u) :fill col)
+       (funcall emit 'd3 :circle :cx (- cx (* 1.6 u)) :cy (+ cy (* 2.0 u)) :r (* 1.1 u) :fill col))
+      ('comment
+       (funcall emit 'b :box :x (- cx (* 5.4 u)) :y (- cy (* 4.4 u))
+                :w (* 10.8 u) :h (* 7.2 u) :radius (* 2.0 u) :stroke col :line-width sw)
+       (funcall emit 't :triangle
+                :p0 (list (- cx (* 2.4 u)) (+ cy (* 2.4 u)))
+                :p1 (list (- cx (* 3.4 u)) (+ cy (* 5.4 u)))
+                :p2 (list (+ cx (* 0.4 u)) (+ cy (* 2.4 u)))
+                :fill col))
+      (_
+       (funcall emit 'dot :circle :cx cx :cy cy :r (* 4.0 u) :fill col)))))
+
+(defun egaf--emit-vector-commands (scene ops-cell visited-items key-prefix
+                                         gid z props lx ly w h opac)
+  "Emit pixel-exact or scalable `<svg viewBox>' GPU commands for `egaf-vector'."
+  (let* ((vb (plist-get props :view-box))
+         (pixel-p (or (null vb) (memq vb '(pixel auto))))
+         (vbx (if (and (not pixel-p) (consp vb) (>= (length vb) 4)) (float (nth 0 vb)) 0.0))
+         (vby (if (and (not pixel-p) (consp vb) (>= (length vb) 4)) (float (nth 1 vb)) 0.0))
+         (vbw (max 1.0 (cond (pixel-p (max 1.0 w))
+                             ((and (consp vb) (>= (length vb) 4)) (float (nth 2 vb)))
+                             ((and (consp vb) (>= (length vb) 2)) (float (nth 0 vb)))
+                             (t (max 1.0 w)))))
+         (vbh (max 1.0 (cond (pixel-p (max 1.0 h))
+                             ((and (consp vb) (>= (length vb) 4)) (float (nth 3 vb)))
+                             ((and (consp vb) (>= (length vb) 2)) (float (nth 1 vb)))
+                             (t (max 1.0 h)))))
+         (sx (/ w vbw))
+         (sy (/ h vbh))
+         (sr (* 0.5 (+ sx sy)))
+         (mx (lambda (px) (+ lx (* (- (float (or px 0.0)) vbx) sx))))
+         (my (lambda (py) (+ ly (* (- (float (or py 0.0)) vby) sy))))
+         (mpt (lambda (pt)
+                (list (funcall mx (car pt))
+                      (funcall my (if (consp (cdr pt)) (cadr pt) (cdr pt))))))
+         (render-fn (plist-get props :render))
+         (dyn-cmds (and (functionp render-fn)
+                        (egaf--flatten-vector-cmds (funcall render-fn w h))))
+         (cmds (append (plist-get props :commands) dyn-cmds))
+         (ord 10)
+         (emit (lambda (sub head &rest args)
+                 (let ((id (egaf--scene-intern-id scene (format "%s:vec:%s" key-prefix sub)))
+                       (o ord))
+                   (setq ord (1+ ord))
+                   (egaf--scene-emit-item
+                    scene ops-cell visited-items
+                    (append (list head id :group gid :z z :order o :opacity opac) args))))))
+    (cl-loop
+     for cidx from 0
+     for cmd in cmds do
+     (let ((kind (car cmd))
+           (pl (cdr cmd)))
+       (pcase kind
+         (:line
+          (let ((fr (plist-get pl :from))
+                (to (plist-get pl :to)))
+            (funcall emit cidx :line
+                     :x1 (funcall mx (or (plist-get pl :x1) (car-safe fr)))
+                     :y1 (funcall my (or (plist-get pl :y1) (cadr fr)))
+                     :x2 (funcall mx (or (plist-get pl :x2) (car-safe to)))
+                     :y2 (funcall my (or (plist-get pl :y2) (cadr to)))
+                     :stroke (or (plist-get pl :stroke) (plist-get pl :color) "#3b82f6")
+                     :line-width (float (or (plist-get pl :line-width) 1.5)))))
+         (:curve
+          (funcall emit cidx :curve
+                   :p0 (funcall mpt (or (plist-get pl :p0) '(0 0)))
+                   :p1 (funcall mpt (or (plist-get pl :p1) '(0 0)))
+                   :p2 (funcall mpt (or (plist-get pl :p2) '(0 0)))
+                   :p3 (funcall mpt (or (plist-get pl :p3) '(0 0)))
+                   :stroke (or (plist-get pl :stroke) (plist-get pl :color) "#38bdf8")
+                   :line-width (float (or (plist-get pl :line-width) 2.0))))
+         (:polyline
+          (let* ((pts (mapcar mpt (plist-get pl :points)))
+                 (stroke (or (plist-get pl :stroke) (plist-get pl :color) "#38bdf8"))
+                 (lw (float (or (plist-get pl :line-width) 2.0)))
+                 (under (plist-get pl :fill-under))
+                 (base-y (+ ly h)))
+            (when (and under (cdr pts))
+              (cl-loop for sidx from 0
+                       for p on pts while (cdr p)
+                       for a = (car p) for b = (cadr p) do
+                       (funcall emit (format "%d:ua:%d" cidx sidx) :triangle
+                                :p0 a :p1 (list (car a) base-y) :p2 (list (car b) base-y)
+                                :fill under)
+                       (funcall emit (format "%d:ub:%d" cidx sidx) :triangle
+                                :p0 a :p1 (list (car b) base-y) :p2 b
+                                :fill under)))
+            (cl-loop for sidx from 0
+                     for p on pts while (cdr p)
+                     for a = (car p) for b = (cadr p) do
+                     (funcall emit (format "%d:pl:%d" cidx sidx) :line
+                              :x1 (car a) :y1 (cadr a) :x2 (car b) :y2 (cadr b)
+                              :stroke stroke :line-width lw))))
+         (:circle
+          (let ((args (list :cx (funcall mx (plist-get pl :cx))
+                            :cy (funcall my (plist-get pl :cy))
+                            :r (* sr (float (or (plist-get pl :r) 4.0))))))
+            (when-let* ((f (plist-get pl :fill))) (setq args (append args (list :fill f))))
+            (when-let* ((s (plist-get pl :stroke)))
+              (setq args (append args (list :stroke s :line-width (float (or (plist-get pl :line-width) 1.5))))))
+            (apply emit cidx :circle args)))
+         ((or :arc :pie)
+          (let ((args (list :cx (funcall mx (plist-get pl :cx))
+                            :cy (funcall my (plist-get pl :cy))
+                            :r (* sr (float (or (plist-get pl :r) 16.0)))
+                            :inner-r (* sr (float (or (plist-get pl :inner-r) 0.0)))
+                            :start (float (or (plist-get pl :start) 0.0))
+                            :sweep (float (or (plist-get pl :sweep) 360.0)))))
+            (when-let* ((f (plist-get pl :fill))) (setq args (append args (list :fill f))))
+            (when-let* ((s (plist-get pl :stroke)))
+              (setq args (append args (list :stroke s :line-width (float (or (plist-get pl :line-width) 1.5))))))
+            (apply emit cidx kind args)))
+         (:triangle
+          (let ((args (list :p0 (funcall mpt (plist-get pl :p0))
+                            :p1 (funcall mpt (plist-get pl :p1))
+                            :p2 (funcall mpt (plist-get pl :p2)))))
+            (when-let* ((f (plist-get pl :fill))) (setq args (append args (list :fill f))))
+            (when-let* ((s (plist-get pl :stroke)))
+              (setq args (append args (list :stroke s :line-width (float (or (plist-get pl :line-width) 1.5))))))
+            (apply emit cidx :triangle args)))
+         (:polygon
+          (let ((pts (mapcar mpt (plist-get pl :points)))
+                (fill (plist-get pl :fill))
+                (stroke (plist-get pl :stroke))
+                (lw (float (or (plist-get pl :line-width) 1.5))))
+            (when (and fill (>= (length pts) 3))
+              (let ((origin (car pts)))
+                (cl-loop for tidx from 0
+                         for p on (cdr pts) while (cdr p) do
+                         (funcall emit (format "%d:pgt:%d" cidx tidx) :triangle
+                                  :p0 origin :p1 (car p) :p2 (cadr p) :fill fill))))
+            (when (and stroke (>= (length pts) 2))
+              (let ((closed (append pts (list (car pts)))))
+                (cl-loop for lidx from 0
+                         for p on closed while (cdr p)
+                         for a = (car p) for b = (cadr p) do
+                         (funcall emit (format "%d:pgl:%d" cidx lidx) :line
+                                  :x1 (car a) :y1 (cadr a) :x2 (car b) :y2 (cadr b)
+                                  :stroke stroke :line-width lw))))))
+         (:rect
+          (let* ((rx (funcall mx (plist-get pl :x)))
+                 (ry (funcall my (plist-get pl :y)))
+                 (rw (* sx (float (or (plist-get pl :w) 10.0))))
+                 (rh (* sy (float (or (plist-get pl :h) 10.0))))
+                 (rr (egaf--clamp-radius-spec (plist-get pl :radius) rw rh))
+                 (args (list :x rx :y ry :w rw :h rh)))
+            (when rr (setq args (append args (list :radius rr))))
+            (when-let* ((f (plist-get pl :fill))) (setq args (append args (list :fill f))))
+            (when-let* ((g (plist-get pl :gradient)))
+              (when-let* ((cg (egaf--compile-gradient g rx ry rw rh)))
+                (when (and (car cg) (not (plist-get pl :fill)))
+                  (setq args (append args (list :fill (car cg)))))
+                (setq args (append args (list :gradient (cdr cg))))))
+            (when-let* ((s (plist-get pl :stroke)))
+              (setq args (append args (list :stroke s :line-width (float (or (plist-get pl :line-width) 1.0))))))
+            (apply emit cidx :box args)))
+         (:text
+          (let* ((txt (or (plist-get pl :text) ""))
+                 (args (list :x (funcall mx (plist-get pl :x))
+                             :y (funcall my (plist-get pl :y))
+                             :size (float (or (plist-get pl :size) 11.0))
+                             :color (or (plist-get pl :color) "#8b92a0")
+                             :text txt
+                             :align (or (plist-get pl :align) 'left)
+                             :valign (or (plist-get pl :valign) 'middle))))
+            (unless (string-empty-p txt)
+              (when-let* ((fnt (plist-get pl :font)))
+                (setq args (append args (list :font fnt))))
+              (when-let* ((wt (plist-get pl :weight)))
+                (setq args (append args (list :weight wt))))
+              (apply emit cidx :text args)))))))))
+
+;;;; In-Canvas Native Editable Text Renderer (`egaf-editable')
+
+(defun egaf--editable-line-records (str)
+  "Split STR by newline into `((LINE START-IDX END-IDX) ...)' records."
+  (let ((lines (split-string str "\n" nil))
+        (pos 0)
+        (out nil))
+    (dolist (ln lines)
+      (let ((end (+ pos (length ln))))
+        (push (list ln pos end) out)
+        (setq pos (1+ end))))
+    (nreverse out)))
+
+(defun egaf--emit-editable (scene ops-cell visited-items texts-cell
+                                  key gid z props lx ly w h opac style edit-state
+                                  &optional lbox)
+  "Render in-canvas editable text (single-line or `:multiline'), selection & caret."
+  (let* ((multiline (plist-get props :multiline))
+         (pad (egaf--norm-padding (or (plist-get props :padding)
+                                      (if multiline '(8 10) '(0 10)))))
+         (pt (nth 0 pad)) (pr (nth 1 pad)) (pb (nth 2 pad)) (pl (nth 3 pad))
+         (ix (+ lx pl))
+         (iy (+ ly pt))
+         (iw (max 4.0 (- w pl pr)))
+         (ih (max 4.0 (- h pt pb)))
+         (sz (float (or (plist-get props :size) 13.0)))
+         (font (or (plist-get props :font) (plist-get style :font-sans)))
+         (wt (plist-get props :weight))
+         (raw-val (or (and edit-state (plist-get edit-state :text))
+                      (let ((m (or (plist-get props :model) (plist-get props :bind))))
+                        (if (and m (fboundp 'egaf-signal-p) (funcall 'egaf-signal-p m))
+                            (funcall 'egaf-sig-peek m)
+                          (plist-get props :value)))
+                      ""))
+         (str (if (stringp raw-val) raw-val (format "%s" raw-val)))
+         (disp (if (plist-get props :password)
+                   (make-string (length str) ?•)
+                 str))
+         (placeholder (or (plist-get props :placeholder) ""))
+         (is-focused (and edit-state (plist-get edit-state :focused)))
+         (caret-pos (min (length disp) (max 0 (or (plist-get edit-state :caret) (length disp)))))
+         (mark-pos (and (plist-get edit-state :mark)
+                        (min (length disp) (max 0 (plist-get edit-state :mark)))))
+         (clip (list ix ly iw h)))
+    (if multiline
+        (let* ((lh (max (+ sz 4.0) (* sz 1.48)))
+               (recs (egaf--editable-line-records disp))
+               (caret-rec (or (cl-find-if (lambda (r)
+                                            (and (>= caret-pos (nth 1 r))
+                                                 (<= caret-pos (nth 2 r))))
+                                          recs)
+                              (car (last recs))))
+               (caret-ln-idx (or (cl-position caret-rec recs :test #'eq) 0))
+               (caret-col (- caret-pos (nth 1 caret-rec)))
+               (caret-px (egaf--measure-text-width
+                          (substring (nth 0 caret-rec) 0 caret-col) sz font wt nil))
+               (caret-y0 (* (float caret-ln-idx) lh))
+               (scroll-y (cond ((> (+ caret-y0 lh) ih) (- (+ caret-y0 lh) ih))
+                               (t 0.0)))
+               (scroll-x (if (> (+ caret-px 8.0) iw) (- (+ caret-px 8.0) iw) 0.0))
+               (mclip (list ix iy iw ih)))
+          (when (and is-focused (integerp mark-pos) (/= mark-pos caret-pos))
+            (let ((s0 (min mark-pos caret-pos))
+                  (s1 (max mark-pos caret-pos))
+                  (sel-col (or (plist-get props :selection-bg)
+                               (egaf-color-alpha (or (plist-get style :accent) "#3b82f6") 0.30))))
+              (cl-loop for r in recs
+                       for li from 0
+                       for lstr = (nth 0 r)
+                       for ls = (nth 1 r)
+                       for le = (nth 2 r)
+                       when (and (< s0 (1+ le)) (> s1 ls)) do
+                       (let* ((c0 (max 0 (- s0 ls)))
+                              (c1 (min (length lstr) (- s1 ls)))
+                              (x0 (- (+ ix (egaf--measure-text-width (substring lstr 0 c0) sz font wt nil))
+                                     scroll-x))
+                              (x1 (- (+ ix (egaf--measure-text-width (substring lstr 0 c1) sz font wt nil)
+                                        (if (> s1 le) 6.0 0.0))
+                                     scroll-x))
+                              (ry (- (+ iy (* (float li) lh)) scroll-y))
+                              (sid (egaf--scene-intern-id scene (format "%s:ed-sel:%d" key li))))
+                         (egaf--scene-emit-item
+                          scene ops-cell visited-items
+                          (list :box sid :group gid :z z :order 8
+                                :x x0 :y ry :w (max 2.0 (- x1 x0)) :h lh
+                                :radius 2.0 :fill sel-col :clip mclip :opacity opac))))))
+          (if (string-empty-p disp)
+              (unless (string-empty-p placeholder)
+                (push placeholder (car texts-cell))
+                (when lbox
+                  (egaf--scene-record-run
+                   lbox 0 placeholder gid lx ly ix iy iw ih
+                   (+ iy (* lh 0.5)) lh sz font wt nil 'left 'middle mclip))
+                (let* ((tid (egaf--scene-intern-id scene (format "%s:ed-ph" key)))
+                       (op (list :text tid :group gid :z z :order 10
+                                 :x ix :y (+ iy (* lh 0.5))
+                                 :size sz
+                                 :color (or (plist-get props :placeholder-color)
+                                            (plist-get style :text-subtle) "#6b7280")
+                                 :text placeholder :align 'left :valign 'middle
+                                 :clip mclip :opacity opac)))
+                  (when font (setq op (append op (list :font font))))
+                  (egaf--scene-emit-item scene ops-cell visited-items op)))
+            (let ((tcol (or (plist-get props :color) (plist-get style :text) "#f2f4f7")))
+              (cl-loop for r in recs
+                       for li from 0
+                       for lstr = (nth 0 r)
+                       for ry = (- (+ iy (* (+ (float li) 0.5) lh)) scroll-y)
+                       when (and (not (string-empty-p lstr))
+                                 (>= (+ ry lh) iy)
+                                 (<= (- ry lh) (+ iy ih)))
+                       do
+                       (push lstr (car texts-cell))
+                       (when lbox
+                         (egaf--scene-record-run
+                          lbox li lstr gid lx ly (- ix scroll-x) iy iw ih
+                          ry lh sz font wt nil 'left 'middle mclip))
+                       (let* ((tid (egaf--scene-intern-id scene (format "%s:ed-ln:%d" key li)))
+                              (op (list :text tid :group gid :z z :order (+ 10 li)
+                                        :x (- ix scroll-x) :y ry
+                                        :size sz :color tcol :text lstr
+                                        :align 'left :valign 'middle
+                                        :clip mclip :opacity opac)))
+                         (when font (setq op (append op (list :font font))))
+                         (when wt (setq op (append op (list :weight wt))))
+                         (egaf--scene-emit-item scene ops-cell visited-items op)))))
+          (when (and is-focused (not (plist-get props :read-only)))
+            (let* ((cx (- (+ ix caret-px) scroll-x))
+                   (cy (- (+ iy (* (+ (float caret-ln-idx) 0.5) lh)) scroll-y))
+                   (ccol (or (plist-get props :caret-color)
+                             (plist-get style :accent) "#3b82f6"))
+                   (cid (egaf--scene-intern-id scene (format "%s:ed-caret" key))))
+              (egaf--scene-emit-item
+               scene ops-cell visited-items
+               (list :box cid :group gid :z (1+ z) :order 30
+                     :x cx :y (- cy (* sz 0.64))
+                     :w 1.8 :h (* sz 1.28) :radius 1.0
+                     :fill ccol :clip mclip :opacity opac)))))
+      (let* ((pre-caret (substring disp 0 caret-pos))
+             (caret-px (egaf--measure-text-width pre-caret sz font wt nil))
+             (scroll-x (if (> (+ caret-px 8.0) iw)
+                           (- (+ caret-px 8.0) iw)
+                         0.0))
+             (cy (+ iy (* ih 0.5))))
+        ;; 1. Selection highlight rectangle if mark != caret
+        (when (and is-focused (integerp mark-pos) (/= mark-pos caret-pos))
+          (let* ((s0 (min mark-pos caret-pos))
+                 (s1 (max mark-pos caret-pos))
+                 (x0 (- (+ ix (egaf--measure-text-width (substring disp 0 s0) sz font wt nil)) scroll-x))
+                 (x1 (- (+ ix (egaf--measure-text-width (substring disp 0 s1) sz font wt nil)) scroll-x))
+                 (sel-col (or (plist-get props :selection-bg)
+                              (egaf-color-alpha (or (plist-get style :accent) "#3b82f6") 0.30)))
+                 (sid (egaf--scene-intern-id scene (format "%s:ed-sel" key))))
+            (egaf--scene-emit-item
+             scene ops-cell visited-items
+             (list :box sid :group gid :z z :order 8
+                   :x x0 :y (- cy (* sz 0.65))
+                   :w (max 2.0 (- x1 x0)) :h (* sz 1.32)
+                   :radius 2.0 :fill sel-col :clip clip :opacity opac))))
+        ;; 2. Visible text or placeholder
+        (let ((show-str (if (string-empty-p disp) placeholder disp))
+              (tcol (if (string-empty-p disp)
+                        (or (plist-get props :placeholder-color)
+                            (plist-get style :text-subtle) "#6b7280")
+                      (or (plist-get props :color)
+                          (plist-get style :text) "#f2f4f7"))))
+          (unless (string-empty-p show-str)
+            (push show-str (car texts-cell))
+            (when lbox
+              (egaf--scene-record-run
+               lbox 0 show-str gid lx ly (- ix scroll-x) iy iw ih
+               cy (max (+ sz 4.0) ih) sz font wt nil 'left 'middle clip))
+            (let* ((tid (egaf--scene-intern-id scene (format "%s:ed-txt" key)))
+                   (op (list :text tid :group gid :z z :order 10
+                             :x (- ix scroll-x) :y cy
+                             :size sz :color tcol :text show-str
+                             :align 'left :valign 'middle
+                             :clip clip :opacity opac)))
+              (when font (setq op (append op (list :font font))))
+              (when wt (setq op (append op (list :weight wt))))
+              (egaf--scene-emit-item scene ops-cell visited-items op))))
+        ;; 3. Crisp GPU Caret Bar when focused
+        (when (and is-focused (not (plist-get props :read-only)))
+          (let* ((cx (- (+ ix caret-px) scroll-x))
+                 (ccol (or (plist-get props :caret-color)
+                           (plist-get style :accent) "#3b82f6"))
+                 (cid (egaf--scene-intern-id scene (format "%s:ed-caret" key))))
+            (egaf--scene-emit-item
+             scene ops-cell visited-items
+             (list :box cid :group gid :z (1+ z) :order 12
+                   :x cx :y (- cy (* sz 0.64))
+                   :w 1.8 :h (* sz 1.28) :radius 1.0
+                   :fill ccol :clip clip :opacity opac))))))))
+
+;;;; Dual 2D Scrollbar & Recursive Scene Walk
+
+(defun egaf--scene-scrollbar-alpha-for (scene show scroll-id)
+  "Return effective overlay alpha (0.0..1.0) for SCROLL-ID given SHOW prop."
+  (cond
+   ((or (null show) (eq egaf-scrollbar-visibility 'never)) 0.0)
+   ((or (eq show 'always) (eq egaf-scrollbar-visibility 'always)) 1.0)
+   (t (float (or (gethash scroll-id (egaf--scene-scrollbar-alpha scene)) 0.0)))))
+
+(defun egaf--scene-emit-scrollbar (scene ops-cell visited-items lbox parent-gid
+                                         z style scroll-id sx sy)
+  "Emit sleek auto-hiding overlay GPU scrollbar thumbs for LBOX."
+  (let* ((props (egaf-node-props (egaf-lbox-node lbox)))
+         (show (if (plist-member props :show-scrollbar)
+                   (plist-get props :show-scrollbar)
+                 t))
+         (alpha (egaf--scene-scrollbar-alpha-for scene show scroll-id))
+         (ax (egaf-lbox-abs-x lbox))
+         (ay (egaf-lbox-abs-y lbox))
+         (vw (egaf-lbox-w lbox))
+         (vh (egaf-lbox-h lbox))
+         (cw (or (egaf-lbox-content-w lbox) vw))
+         (ch (or (egaf-lbox-content-h lbox) vh))
+         (max-sy (or (egaf-lbox-max-scroll-y lbox) 0.0))
+         (max-sx (or (egaf-lbox-max-scroll-x lbox) 0.0))
+         (thumb-col (or (plist-get props :scrollbar-color)
+                        (plist-get style :border-strong)
+                        "#475569"))
+         (opac (* 0.56 alpha))
+         (rad (min 2.5 (float (or (plist-get style :radius-control) 2.5)))))
+    (when (and (> alpha 0.01) (> max-sy 1.0) (> ch vh))
+      (let* ((margin 4.0)
+             (track-h (max 12.0 (- vh (* 2.0 margin))))
+             (thumb-h (max 26.0 (* track-h (/ vh ch))))
+             (travel (max 1.0 (- track-h thumb-h)))
+             (ratio (/ (max 0.0 (min max-sy sy)) max-sy))
+             (ty (+ ay margin (* travel ratio)))
+             (tx (- (+ ax vw) 7.0))
+             (tid (egaf--scene-intern-id scene (format "sb-v:%s" scroll-id))))
+        (egaf--scene-emit-item
+         scene ops-cell visited-items
+         (list :box tid :group parent-gid :z z :order 1
+               :x tx :y ty :w 4.5 :h thumb-h :radius rad
+               :fill thumb-col :opacity opac))))
+    (when (and (> alpha 0.01) (> max-sx 1.0) (> cw vw))
+      (let* ((margin 4.0)
+             (track-w (max 12.0 (- vw (* 2.0 margin))))
+             (thumb-w (max 26.0 (* track-w (/ vw cw))))
+             (travel (max 1.0 (- track-w thumb-w)))
+             (ratio (/ (max 0.0 (min max-sx sx)) max-sx))
+             (tx (+ ax margin (* travel ratio)))
+             (ty (- (+ ay vh) 7.0))
+             (tid (egaf--scene-intern-id scene (format "sb-h:%s" scroll-id))))
+        (egaf--scene-emit-item
+         scene ops-cell visited-items
+         (list :box tid :group parent-gid :z z :order 2
+               :x tx :y ty :w thumb-w :h 4.5 :radius rad
+               :fill thumb-col :opacity opac))))))
+
+(defun egaf--scene-update-scrollbar-alpha (scene canvas scroll-id alpha style)
+  "Fast O(1) GPU update for SCROLL-ID's overlay scrollbar fade ALPHA (0.0..1.0)."
+  (let ((a (max 0.0 (min 1.0 (float alpha)))))
+    (if (<= a 0.01)
+        (remhash scroll-id (egaf--scene-scrollbar-alpha scene))
+      (puthash scroll-id a (egaf--scene-scrollbar-alpha scene)))
+    (when-let* ((canvas (and canvas (egfx-live-p canvas) canvas))
+                (info (gethash scroll-id (egaf--scene-scroll-groups scene)))
+                (parent (plist-get info :parent))
+                (lbox (plist-get info :lbox)))
+      (let ((ops-cell (list nil))
+            (visited-items (make-hash-table :test #'eql))
+            (live (egaf--scene-live-items scene)))
+        (if (> a 0.01)
+            (egaf--scene-emit-scrollbar
+             scene ops-cell visited-items lbox parent
+             (plist-get info :sb-z) style scroll-id
+             (or (egaf-lbox-scroll-x lbox) 0.0)
+             (or (egaf-lbox-scroll-y lbox) 0.0))
+          (dolist (prefix '("sb-v:" "sb-h:"))
+            (when-let* ((tid (gethash (concat prefix (format "%s" scroll-id))
+                                      (egaf--scene-key-to-id scene))))
+              (when (gethash tid live)
+                (remhash tid live)
+                (push (list :remove tid) (car ops-cell))))))
+        (let ((ops (nreverse (car ops-cell))))
+          (when ops
+            (egfx-scene-apply canvas ops)))))))
+
+(defun egaf--lbox-has-sticky-p (lbox)
+  "Return non-nil if LBOX subtree contains a `:position sticky' descendant."
+  (or (numberp (egaf-lbox-sticky-offset lbox))
+      (cl-some #'egaf--lbox-has-sticky-p (egaf-lbox-children lbox))))
+
+(defvar egaf--image-size-cache (make-hash-table :test #'equal)
+  "Cache mapping local image paths to `(WIDTH . HEIGHT)' natural pixel sizes.")
+
+(defun egaf--u16-be (s i)
+  "Read big-endian unsigned 16-bit integer at index I of unibyte string S."
+  (+ (ash (aref s i) 8) (aref s (1+ i))))
+
+(defun egaf--u16-le (s i)
+  "Read little-endian unsigned 16-bit integer at index I of unibyte string S."
+  (+ (aref s i) (ash (aref s (1+ i)) 8)))
+
+(defun egaf--u32-be (s i)
+  "Read big-endian unsigned 32-bit integer at index I of unibyte string S."
+  (+ (ash (aref s i) 24)
+     (ash (aref s (+ i 1)) 16)
+     (ash (aref s (+ i 2)) 8)
+     (aref s (+ i 3))))
+
+(defun egaf--image-natural-size (file)
+  "Return `(WIDTH . HEIGHT)' in pixels for PNG/JPEG/GIF/WebP FILE, or nil."
+  (when (and (stringp file) (not (string-empty-p file)))
+    (let ((hit (gethash file egaf--image-size-cache 'miss)))
+      (if (not (eq hit 'miss))
+          hit
+        (let ((res
+               (condition-case nil
+                   (with-temp-buffer
+                     (set-buffer-multibyte nil)
+                     (insert-file-contents-literally file nil 0 32768)
+                     (let* ((s (buffer-string))
+                            (n (length s)))
+                       (cond
+                        ;; PNG: 8-byte sig + IHDR (w@16, h@20)
+                        ((and (>= n 24)
+                              (= (aref s 0) #x89) (= (aref s 1) ?P)
+                              (= (aref s 2) ?N)   (= (aref s 3) ?G))
+                         (cons (egaf--u32-be s 16) (egaf--u32-be s 20)))
+                        ;; GIF87a / GIF89a
+                        ((and (>= n 10)
+                              (= (aref s 0) ?G) (= (aref s 1) ?I) (= (aref s 2) ?F))
+                         (cons (egaf--u16-le s 6) (egaf--u16-le s 8)))
+                        ;; WebP RIFF....WEBP
+                        ((and (>= n 30)
+                              (= (aref s 0) ?R) (= (aref s 1) ?I)
+                              (= (aref s 8) ?W) (= (aref s 9) ?E))
+                         (let ((chunk (substring s 12 16)))
+                           (cond
+                            ((string= chunk "VP8X")
+                             (cons (1+ (+ (aref s 24) (ash (aref s 25) 8) (ash (aref s 26) 16)))
+                                   (1+ (+ (aref s 27) (ash (aref s 28) 8) (ash (aref s 29) 16)))))
+                            ((string= chunk "VP8 ")
+                             (cons (logand (egaf--u16-le s 26) #x3fff)
+                                   (logand (egaf--u16-le s 28) #x3fff)))
+                            ((string= chunk "VP8L")
+                             (let ((b (+ (aref s 21) (ash (aref s 22) 8)
+                                         (ash (aref s 23) 16) (ash (aref s 24) 24))))
+                               (cons (1+ (logand b #x3fff))
+                                     (1+ (logand (ash b -14) #x3fff))))))))
+                        ;; JPEG: scan markers for SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11
+                        ((and (>= n 4) (= (aref s 0) #xff) (= (aref s 1) #xd8))
+                         (let ((pos 2) (found nil))
+                           (while (and (null found) (< (+ pos 9) n))
+                             (while (and (< pos n) (/= (aref s pos) #xff))
+                               (setq pos (1+ pos)))
+                             (while (and (< pos n) (= (aref s pos) #xff))
+                               (setq pos (1+ pos)))
+                             (when (< (+ pos 7) n)
+                               (let ((m (aref s pos)))
+                                 (setq pos (1+ pos))
+                                 (cond
+                                  ((memq m '(#xc0 #xc1 #xc2 #xc3 #xc5 #xc6 #xc7 #xc9 #xca #xcb))
+                                   (setq found (cons (egaf--u16-be s (+ pos 5))
+                                                     (egaf--u16-be s (+ pos 3)))))
+                                  ((or (= m #xd9) (= m #xda))
+                                   (setq pos n))
+                                  ((and (>= m #xd0) (<= m #xd7))
+                                   nil)
+                                  (t
+                                   (let ((len (egaf--u16-be s pos)))
+                                     (if (< len 2) (setq pos n)
+                                       (setq pos (+ pos len)))))))))
+                           found)))))
+                 (error nil))))
+          (when (and (consp res) (> (car res) 0) (> (cdr res) 0))
+            (puthash file res egaf--image-size-cache))
+          res)))))
+
+(defun egaf--image-fit-geometry (fit lx ly w h nat-size rad)
+  "Compute `(DX DY DW DH EFF-RAD CLIP)' preserving image aspect ratio per FIT.
+FIT is `'cover' (default), `'contain', or `'fill'."
+  (if (or (eq fit 'fill) (null nat-size) (<= w 0.0) (<= h 0.0))
+      (list lx ly w h rad nil)
+    (let* ((nw (float (car nat-size)))
+           (nh (float (cdr nat-size)))
+           (nat-ar (/ nw nh))
+           (box-ar (/ w h)))
+      (if (< (abs (- (/ nat-ar box-ar) 1.0)) 0.025)
+          ;; Aspect ratio already matches within 2.5%: preserve full GPU rounded corners!
+          (list lx ly w h rad nil)
+        (if (eq fit 'contain)
+            (let* ((sc (min (/ w nw) (/ h nh)))
+                   (dw (* nw sc))
+                   (dh (* nh sc))
+                   (dx (+ lx (* 0.5 (- w dw))))
+                   (dy (+ ly (* 0.5 (- h dh)))))
+              (list dx dy dw dh rad nil))
+          ;; `'cover': center-crop preserving exact natural aspect ratio, clipped to box!
+          (let* ((sc (max (/ w nw) (/ h nh)))
+                 (dw (* nw sc))
+                 (dh (* nh sc))
+                 (dx (+ lx (* 0.5 (- w dw))))
+                 (dy (+ ly (* 0.5 (- h dh)))))
+            (list dx dy dw dh 0.0 (list lx ly w h))))))))
+
+(defun egaf--scene-walk (scene lbox gid off-x off-y stack-z depth
+                               ops-cell visited-items visited-groups
+                               texts-cell state &optional scroll-pin parent-opac)
+  "Walk laid-out LBOX emitting minimal retained GPU scene ops."
+  (let* ((node (egaf-lbox-node lbox))
+         (type (egaf-node-type node))
+         (key (egaf-lbox-key lbox))
+         (id-sym (egaf-lbox-id lbox))
+         (raw-props (egaf-node-props node))
+         (hovered-key (plist-get state :hovered-key))
+         (hovered-keys (plist-get state :hovered-keys))
+         (active-key (plist-get state :active-key))
+         (focused-id (plist-get state :focused-id))
+         (focus-visible (plist-get state :focus-visible))
+         (motion (plist-get state :motion))
+         (style (plist-get state :style))
+         (edit-map (plist-get state :editable-map))
+         (is-hovered (or (and hovered-keys (member key hovered-keys))
+                         (and hovered-key (equal key hovered-key))))
+         (is-active (and active-key (equal key active-key)))
+         (is-focused-any (and focused-id
+                              (or (and id-sym (equal id-sym focused-id))
+                                  (equal key focused-id))))
+         (is-focus-vis (and focus-visible is-focused-any))
+         (eff0 (egaf--resolve-effective-props
+                node is-hovered is-active is-focused-any is-focus-vis))
+         (props (egaf--apply-transitions scene motion key eff0))
+         (w (egaf-lbox-w lbox))
+         (h (egaf-lbox-h lbox))
+         (sticky-off (egaf-lbox-sticky-offset lbox))
+         (lx (+ off-x (egaf-lbox-x lbox)))
+         (ly0 (+ off-y (egaf-lbox-y lbox)))
+         ;; Inside a translated scroll group (`-sy'), sticky elements counter-shift by
+         ;; `(max 0 (- (+ scroll-top sy sticky-off) ly0))' and raise their z-order!
+         (sticky-pinned (and sticky-off scroll-pin
+                             (> (+ (car scroll-pin) (cdr scroll-pin) sticky-off) ly0)))
+         (ly (if sticky-pinned
+                 (+ (car scroll-pin) (cdr scroll-pin) sticky-off)
+               ly0))
+         (explicit-z (or (plist-get props :z) (and sticky-pinned 30)))
+         (my-stack-z (if (numberp explicit-z) (+ stack-z (* explicit-z 100)) stack-z))
+         (my-depth (if (numberp explicit-z) 0 depth))
+         (z0 (+ my-stack-z (* my-depth 2)))
+         (z1 (1+ z0))
+         (own-opac (float (if (plist-member props :opacity)
+                              (or (plist-get props :opacity) 1.0)
+                            1.0)))
+         (opac (* (float (or parent-opac 1.0)) own-opac))
+         (clip-self (or (plist-get props :clip)
+                        (eq (plist-get props :overflow) 'hidden)))
+         ;; Optional center-origin hardware GPU `:transform' group!
+         (xf (plist-get props :transform))
+         (xf-tx (float (or (plist-get xf :tx) 0.0)))
+         (xf-ty (float (or (plist-get xf :ty) 0.0)))
+         (xf-sc (float (or (plist-get xf :scale) 1.0)))
+         (has-xf (or (/= xf-tx 0.0) (/= xf-ty 0.0) (/= xf-sc 1.0)))
+         (eff-gid gid))
+    (when (> opac 0.001)
+      (when has-xf
+      (let* ((xgid (egaf--scene-intern-gid scene (format "xf:%s" key)))
+             (cx (+ lx (* 0.5 w)))
+             (cy (+ ly (* 0.5 h)))
+             (gtx (+ xf-tx (* cx (- 1.0 xf-sc))))
+             (gty (+ xf-ty (* cy (- 1.0 xf-sc)))))
+        (egaf--scene-emit-group
+         scene ops-cell visited-groups
+         (list :group xgid :parent gid :z 0 :visible t
+               :tx gtx :ty gty :scale xf-sc :opacity 1.0))
+        (setq eff-gid xgid)))
+    ;; 1. Shadow stack (single shadow preset/plist OR multi-layer shadow list!)
+    (when-let* ((sh-raw (plist-get props :shadow)))
+      (let* ((sh-list
+              (cond
+               ((and (consp sh-raw) (consp (car sh-raw))) sh-raw)
+               ((consp sh-raw) (list sh-raw))
+               ((eq sh-raw 'sm) (list (list :blur 8.0 :dy 2.0 :color (plist-get style :shadow-sm))))
+               ((eq sh-raw 'lg) (list (list :blur 24.0 :dy 8.0 :color (plist-get style :shadow-lg))))
+               (t (list (list :blur 14.0 :dy 4.0 :color (plist-get style :shadow-md))))))
+             (rad-num (let ((r (plist-get props :radius)))
+                        (cond ((numberp r) (float r))
+                              ((consp r) (float (or (car r) 0.0)))
+                              (t 0.0)))))
+        (cl-loop for sidx from 0
+                 for sh-pl in sh-list do
+                 (let* ((tuple-p (and (consp sh-pl) (numberp (car sh-pl))))
+                        (sh-dx (float (if tuple-p (or (nth 0 sh-pl) 0.0)
+                                        (or (plist-get sh-pl :x) (plist-get sh-pl :dx) 0.0))))
+                        (sh-dy (float (if tuple-p (or (nth 1 sh-pl) 4.0)
+                                        (or (plist-get sh-pl :y) (plist-get sh-pl :dy) 4.0))))
+                        (sh-blur (float (if tuple-p (or (nth 2 sh-pl) 14.0)
+                                          (or (plist-get sh-pl :blur) 14.0))))
+                        (sh-spread (float (if tuple-p
+                                              (if (numberp (nth 3 sh-pl)) (nth 3 sh-pl) 0.0)
+                                            (or (plist-get sh-pl :spread) 0.0))))
+                        (sh-col (or (if tuple-p
+                                        (if (stringp (nth 3 sh-pl)) (nth 3 sh-pl) (nth 4 sh-pl))
+                                      (plist-get sh-pl :color))
+                                    (plist-get style :shadow-md)
+                                    "#00000066"))
+                        (sid (egaf--scene-intern-id scene (format "%s:sh:%d" key sidx))))
+                   (if (<= sh-blur 0.05)
+                       (let ((r-spec (egaf--clamp-radius-spec (plist-get props :radius)
+                                                              (+ w (* 2.0 sh-spread))
+                                                              (+ h (* 2.0 sh-spread)))))
+                         (egaf--scene-emit-item
+                          scene ops-cell visited-items
+                          (append
+                           (list :box sid :group eff-gid :z z0 :order 0
+                                 :x (- (+ lx sh-dx) sh-spread)
+                                 :y (- (+ ly sh-dy) sh-spread)
+                                 :w (+ w (* 2.0 sh-spread))
+                                 :h (+ h (* 2.0 sh-spread))
+                                 :fill sh-col :opacity opac)
+                           (when r-spec (list :radius r-spec)))))
+                     (egaf--scene-emit-item
+                      scene ops-cell visited-items
+                      (list :shadow sid :group eff-gid :z z0 :order 0
+                            :x (+ lx sh-dx) :y (+ ly sh-dy) :w w :h h
+                            :radius rad-num :blur sh-blur :spread sh-spread
+                            :color sh-col :opacity opac)))))))
+    ;; 2. Box surface fill / linear or radial gradient / 4-corner radius / 4-side borders / ring
+    (let* ((raw-bg (plist-get props :bg))
+           (raw-grad (or (plist-get props :gradient)
+                         (and (consp raw-bg) raw-bg)))
+           (compiled-grad (and raw-grad (egaf--compile-gradient raw-grad lx ly w h)))
+           (bg (cond ((stringp raw-bg) raw-bg)
+                     (compiled-grad (car compiled-grad))))
+           (grad (and compiled-grad (cdr compiled-grad)))
+           (bd-spec (egaf--parse-border-spec
+                     (or (and is-focus-vis
+                              (not (plist-get raw-props :no-focus-ring))
+                              (or (plist-get raw-props :focusable) (eq type 'editable))
+                              (list 2.0 (or (plist-get style :border-focus) "#38bdf8")))
+                         (plist-get props :border))
+                     (plist-get props :border-width)))
+           (border (cdr bd-spec))
+           (bw (or (car bd-spec) 0.0))
+           (rad-spec (egaf--clamp-radius-spec (plist-get props :radius) w h)))
+      (when (and (> w 0.0) (> h 0.0) (or bg grad border))
+        (let* ((bid (egaf--scene-intern-id scene (format "%s:box" key)))
+               (op (list :box bid :group eff-gid :z z0 :order 1
+                         :x lx :y ly :w w :h h :opacity opac)))
+          (when rad-spec
+            (setq op (append op (list :radius rad-spec))))
+          (when bg (setq op (append op (list :fill bg))))
+          (when (and border (> bw 0.0))
+            (setq op (append op (list :stroke border :line-width bw))))
+          (when grad
+            (setq op (append op (list :gradient grad))))
+          (when id-sym
+            (puthash id-sym bid (egaf--scene-id-to-item scene)))
+          (egaf--scene-emit-item scene ops-cell visited-items op)))
+      ;; Per-side independent borders (:border-top, :border-right, :border-bottom, :border-left)
+      (when (and (> w 0.0) (> h 0.0))
+        (dolist (side '((:border-top    top)
+                        (:border-right  right)
+                        (:border-bottom bottom)
+                        (:border-left   left)))
+          (when-let* ((bs (egaf--parse-border-spec (plist-get props (car side)) 1.0)))
+            (let* ((sw (max 0.5 (car bs)))
+                   (scol (cdr bs))
+                   (sname (cadr side))
+                   (sid (egaf--scene-intern-id scene (format "%s:bd-%s" key sname)))
+                   (bx (if (eq sname 'right) (- (+ lx w) sw) lx))
+                   (by (if (eq sname 'bottom) (- (+ ly h) sw) ly))
+                   (bw-s (if (memq sname '(left right)) sw w))
+                   (bh-s (if (memq sname '(top bottom)) sw h)))
+              (egaf--scene-emit-item
+               scene ops-cell visited-items
+               (list :box sid :group eff-gid :z z1 :order 4
+                     :x bx :y by :w bw-s :h bh-s
+                     :fill scol :opacity opac)))))
+        ;; Outer focus/glow `:ring' without shifting layout geometry
+        (when-let* ((rspec (egaf--parse-border-spec (plist-get props :ring) 2.0)))
+          (let* ((rw (car rspec))
+                 (rcol (cdr rspec))
+                 (roff (float (or (plist-get props :ring-offset) 2.0)))
+                 (rid (egaf--scene-intern-id scene (format "%s:ring" key)))
+                 (rr (egaf--clamp-radius-spec
+                      (let ((r (plist-get props :radius)))
+                        (cond ((numberp r) (+ r roff))
+                              ((consp r) (mapcar (lambda (v) (+ (float v) roff)) r))))
+                      (+ w (* 2.0 roff)) (+ h (* 2.0 roff)))))
+            (egaf--scene-emit-item
+             scene ops-cell visited-items
+             (append (list :box rid :group eff-gid :z z1 :order 5
+                           :x (- lx roff) :y (- ly roff)
+                           :w (+ w (* 2.0 roff)) :h (+ h (* 2.0 roff))
+                           :stroke rcol :line-width rw :opacity opac)
+                     (when rr (list :radius rr))))))))
+    ;; 3. Custom `:draw' procedural `<canvas>' GPU escape hatch on ANY box!
+    (when-let* ((draw-fn (plist-get props :draw)))
+      (when (functionp draw-fn)
+        (let ((d-ord 20))
+          (funcall draw-fn
+                   (list lx ly w h)
+                   (lambda (a1 &optional a2 &rest rest)
+                     (let* ((direct (memq a1 '(:box :rect :rrect :shadow :circle
+                                               :line :curve :bezier :triangle
+                                               :arc :pie :text :image)))
+                            (o d-ord)
+                            (sub (if direct o a1))
+                            (head (if direct a1 a2))
+                            (args (if direct (if a2 (cons a2 rest) nil) rest))
+                            (did (egaf--scene-intern-id
+                                  scene (format "%s:dr:%s" key sub))))
+                       (setq d-ord (1+ d-ord))
+                       (egaf--scene-emit-item
+                        scene ops-cell visited-items
+                        (append (list head did :group eff-gid :z z1
+                                      :order o :opacity opac)
+                                args))))))))
+    ;; 4. Leaf rendering
+    (pcase type
+      ('text
+       (let* ((pad (egaf--norm-padding (plist-get props :padding)))
+              (pt (nth 0 pad)) (pr (nth 1 pad)) (pb (nth 2 pad)) (pl (nth 3 pad))
+              (ix (+ lx pl))
+              (iy (+ ly pt))
+              (iw (max 0.0 (- w pl pr)))
+              (ih (max 0.0 (- h pt pb)))
+              (lines (or (egaf-lbox-lines lbox) '("")))
+              (lh (float (or (egaf-lbox-line-h lbox) 18.0)))
+              (sz (float (or (plist-get props :size) 13.0)))
+              (col (or (plist-get props :color) (plist-get style :text) "#f2f4f7"))
+              (font (or (plist-get props :font) (plist-get style :font-sans)))
+              (wt (plist-get props :weight))
+              (it (plist-get props :italic))
+              (ul (plist-get props :underline))
+              (st (plist-get props :strike))
+              (align (or (plist-get props :align) 'left))
+              (valign (or (plist-get props :valign) (if (= (length lines) 1) 'middle 'top)))
+              (tx (pcase align
+                    ('center (+ ix (* iw 0.5)))
+                    ('right  (+ ix iw))
+                    (_       ix))))
+         (cl-loop for i from 0
+                  for ln in lines do
+                  (unless (string-empty-p ln)
+                    (push ln (car texts-cell))
+                    (let* ((ty (if (and (= (length lines) 1) (eq valign 'middle))
+                                   (+ iy (* ih 0.5))
+                                 (+ iy (* (float i) lh))))
+                           (tid (egaf--scene-intern-id scene (format "%s:t:%d" key i)))
+                           (op (list :text tid :group eff-gid :z z1 :order (+ 10 i)
+                                     :x tx :y ty :size sz :color col :text ln
+                                     :align align :valign valign :opacity opac)))
+                      (egaf--scene-record-run
+                       lbox i ln eff-gid lx ly ix iy iw ih
+                       ty lh sz font wt it align valign)
+                      (when font (setq op (append op (list :font font))))
+                      (when wt (setq op (append op (list :weight wt))))
+                      (when it (setq op (append op (list :italic t))))
+                      (when ul (setq op (append op (list :underline t))))
+                      (when st (setq op (append op (list :strike t))))
+                      (egaf--scene-emit-item scene ops-cell visited-items op))))))
+      ('editable
+       (let ((ed-st (and (hash-table-p edit-map)
+                         (or (and id-sym (gethash id-sym edit-map))
+                             (gethash key edit-map)))))
+         (egaf--emit-editable scene ops-cell visited-items texts-cell
+                              key eff-gid z1 props lx ly w h opac style ed-st
+                              lbox)))
+      ('vector
+       (egaf--emit-vector-commands scene ops-cell visited-items key
+                                   eff-gid z1 props lx ly w h opac))
+      ('image
+       (let* ((raw-file (plist-get props :file))
+              (is-url (and (stringp raw-file)
+                           (or (string-prefix-p "http://" raw-file)
+                               (string-prefix-p "https://" raw-file))))
+              (on-img-ready (plist-get state :on-image-ready))
+              (file (if is-url
+                        (and (fboundp 'egaf-image-resolve-url)
+                             (egaf-image-resolve-url raw-file on-img-ready))
+                      raw-file))
+              (rad (let ((r (plist-get props :radius)))
+                     (cond ((numberp r) (min (* 0.5 (min w h)) (max 0.0 (float r))))
+                           ((consp r) (min (* 0.5 (min w h)) (max 0.0 (float (or (car r) 0.0)))))
+                           (t 0.0))))
+              (readable (and (stringp file) (not (string-empty-p file))
+                             (let ((cache (plist-get state :file-cache)))
+                               (if (hash-table-p cache)
+                                   (or (gethash file cache)
+                                       (when (file-readable-p file)
+                                         (puthash file t cache)))
+                                 (file-readable-p file))))))
+         (if readable
+             (let* ((iid (egaf--scene-intern-id scene (format "%s:img" key)))
+                    (fit (or (plist-get props :fit) 'cover))
+                    (nat (unless (eq fit 'fill) (egaf--image-natural-size file)))
+                    (geom (egaf--image-fit-geometry fit lx ly w h nat rad))
+                    (dx (nth 0 geom)) (dy (nth 1 geom))
+                    (dw (nth 2 geom)) (dh (nth 3 geom))
+                    (erad (nth 4 geom)) (eclip (nth 5 geom))
+                    (rot (plist-get props :rotation))
+                    (blur (plist-get props :blur))
+                    (op (list :image iid :group eff-gid :z z0 :order 2
+                              :x dx :y dy :w dw :h dh :radius erad
+                              :opacity opac :file file)))
+               (when eclip (setq op (append op (list :clip eclip))))
+               (when (and (numberp rot) (/= rot 0))
+                 (setq op (append op (list :rotation (float rot)))))
+               (when (and (numberp blur) (> blur 0))
+                 (setq op (append op (list :blur (float blur)))))
+               (when id-sym
+                 (puthash id-sym iid (egaf--scene-id-to-item scene)))
+               (egaf--scene-emit-item scene ops-cell visited-items op)
+               (when-let* ((ibd (egaf--parse-border-spec (plist-get props :border)
+                                                         (plist-get props :border-width))))
+                 (let ((bid (egaf--scene-intern-id scene (format "%s:img-bd" key)))
+                       (ibop (float (or (plist-get props :border-opacity) 0.55))))
+                   (egaf--scene-emit-item
+                    scene ops-cell visited-items
+                    (list :box bid :group eff-gid :z z1 :order 3
+                          :x lx :y ly :w w :h h :radius rad
+                          :stroke (cdr ibd) :line-width (car ibd)
+                          :opacity (* opac ibop))))))
+           (let* ((fbg (or (plist-get props :fallback-bg) (plist-get style :surface-2) "#1e293b"))
+                  (fgrad (plist-get props :fallback-gradient))
+                  (ficon (plist-get props :fallback-icon))
+                  (fid (egaf--scene-intern-id scene (format "%s:img-fb" key)))
+                  (op (list :box fid :group eff-gid :z z0 :order 2
+                            :x lx :y ly :w w :h h :radius rad
+                            :fill fbg :opacity opac)))
+             (when fgrad
+               (setq op (append op (list :gradient
+                                         (list :linear (list lx ly (+ lx w) (+ ly h))
+                                               :to (if (stringp fgrad) fgrad
+                                                     (plist-get fgrad :to)))))))
+             (egaf--scene-emit-item scene ops-cell visited-items op)
+             (when ficon
+               (let* ((isz (max 14.0 (min 36.0 (* 0.34 (min w h)))))
+                      (ix (+ lx (* 0.5 (- w isz))))
+                      (iy (+ ly (* 0.5 (- h isz)))))
+                 (egaf--emit-icon-primitives
+                  scene ops-cell visited-items (format "%s:fbic" key)
+                  eff-gid z1 ficon ix iy isz isz
+                  (or (plist-get props :fallback-icon-color)
+                      (plist-get style :text-muted) "#94a3b8")
+                  nil (* opac 0.65))))))))
+      ('icon
+       (egaf--emit-icon-primitives
+        scene ops-cell visited-items key eff-gid z1
+        (plist-get props :name) lx ly w h
+        (or (plist-get props :color) (plist-get style :text-secondary))
+        (plist-get props :stroke-width)
+        opac))
+      ('divider
+       (let ((col (or (plist-get props :color) (plist-get style :border) "#1d2738"))
+             (did (egaf--scene-intern-id scene (format "%s:div" key))))
+         (egaf--scene-emit-item
+          scene ops-cell visited-items
+          (list :box did :group eff-gid :z z1 :order 3
+                :x lx :y ly :w (max 1.0 w) :h (max 1.0 h)
+                :fill col :opacity opac))))
+      ('shape
+       (let* ((sk (plist-get props :shape-kind))
+              (kw (intern (format ":%s" sk)))
+              (sid (egaf--scene-intern-id scene (format "%s:shp" key)))
+              (fill (plist-get props :fill))
+              (stroke (plist-get props :stroke))
+              (lw (float (or (plist-get props :line-width) 1.5)))
+              (op (pcase kw
+                    (:circle
+                     (list :circle sid :group eff-gid :z z0 :order 3
+                           :cx (+ lx (* w 0.5)) :cy (+ ly (* h 0.5))
+                           :r (float (or (plist-get props :r) (* 0.5 (min w h))))
+                           :opacity opac))
+                    ((or :arc :pie)
+                     (list kw sid :group eff-gid :z z0 :order 3
+                           :cx (+ lx (* w 0.5)) :cy (+ ly (* h 0.5))
+                           :r (float (or (plist-get props :r) (* 0.5 (min w h))))
+                           :inner-r (float (or (plist-get props :inner-r) 0.0))
+                           :start (float (or (plist-get props :start) 0.0))
+                           :sweep (float (or (plist-get props :sweep) 360.0))
+                           :opacity opac))
+                    (:line
+                     (list :line sid :group eff-gid :z z0 :order 3
+                           :x1 (+ lx (float (or (plist-get props :x1) 0.0)))
+                           :y1 (+ ly (float (or (plist-get props :y1) (* h 0.5))))
+                           :x2 (+ lx (float (or (plist-get props :x2) w)))
+                           :y2 (+ ly (float (or (plist-get props :y2) (* h 0.5))))
+                           :line-width lw :opacity opac))
+                    (_
+                     (list :box sid :group eff-gid :z z0 :order 3
+                           :x lx :y ly :w w :h h
+                           :radius (or (egaf--clamp-radius-spec (plist-get props :radius) w h) 0.0)
+                           :opacity opac)))))
+         (when fill (setq op (append op (list :fill fill))))
+         (when stroke (setq op (append op (list :stroke stroke :line-width lw))))
+         (egaf--scene-emit-item scene ops-cell visited-items op)))
+      (_ nil))
+    ;; 5. Recurse into children
+    (let ((children (egaf-lbox-children lbox)))
+      (when children
+        (cond
+         ((eq type 'scroll)
+          (let* ((scroll-id (or (plist-get props :scroll-id)
+                                (egaf-node-key node)
+                                id-sym
+                                key))
+                 (sgid (egaf--scene-intern-gid scene (format "scroll:%s" scroll-id)))
+                 (sx (or (egaf-lbox-scroll-x lbox) 0.0))
+                 (sy (or (egaf-lbox-scroll-y lbox) 0.0))
+                 (clip (list lx ly w h))
+                 (has-sticky (cl-some #'egaf--lbox-has-sticky-p children))
+                 (gop (list :group sgid :parent eff-gid :z 0 :visible t
+                            :tx (- sx) :ty (- sy) :scale 1.0 :opacity 1.0
+                            :clip clip)))
+            (egaf--scene-emit-group scene ops-cell visited-groups gop)
+            (puthash scroll-id
+                     (list :gid sgid :parent eff-gid :clip clip :lbox lbox
+                           :has-sticky has-sticky :sb-z (+ my-stack-z 80))
+                     (egaf--scene-scroll-groups scene))
+            (dolist (ch children)
+              (egaf--scene-walk scene ch sgid lx ly my-stack-z (1+ my-depth)
+                                ops-cell visited-items visited-groups
+                                texts-cell state (cons ly sy) opac))
+            (egaf--scene-emit-scrollbar scene ops-cell visited-items lbox eff-gid
+                                        (+ my-stack-z 80)
+                                        style scroll-id sx sy)))
+         (clip-self
+          (let* ((cgid (egaf--scene-intern-gid scene (format "clip:%s" key)))
+                 (gop (list :group cgid :parent eff-gid :z 0 :visible t
+                            :tx 0.0 :ty 0.0 :scale 1.0 :opacity 1.0
+                            :clip (list lx ly w h))))
+            (egaf--scene-emit-group scene ops-cell visited-groups gop)
+            (let ((is-z (eq (plist-get props :direction) 'z)))
+              (cl-loop for idx from 0
+                       for ch in children do
+                       (egaf--scene-walk scene ch cgid lx ly
+                                         (if is-z (+ z1 1 (* idx 20)) my-stack-z)
+                                         (if is-z 0 (1+ my-depth))
+                                         ops-cell visited-items visited-groups
+                                         texts-cell state scroll-pin opac)))))
+         (t
+          (let ((is-z (eq (plist-get props :direction) 'z)))
+            (cl-loop for idx from 0
+                     for ch in children do
+                     (egaf--scene-walk scene ch eff-gid lx ly
+                                       (if is-z (+ z1 1 (* idx 20)) my-stack-z)
+                                       (if is-z 0 (1+ my-depth))
+                                       ops-cell visited-items visited-groups
+                                       texts-cell state scroll-pin opac))))))))))
+
+;;;; Spatial Text Geometry & Top-Level GPU Visual Text Compositor
+
+(defun egaf--scene-run-line-x0 (run &optional full-w-override)
+  "Return group-local left X coordinate of RUN's rendered text."
+  (let* ((str (aref run 2))
+         (ix (aref run 6))
+         (iw (aref run 8))
+         (sz (aref run 12))
+         (font (aref run 13))
+         (wt (aref run 14))
+         (flags (aref run 15))
+         (it (nth 0 flags))
+         (align (nth 1 flags)))
+    (pcase align
+      ('center
+       (let ((fw (or full-w-override
+                     (egaf--measure-text-width str sz font wt it))))
+         (+ ix (* 0.5 (- iw fw)))))
+      ('right
+       (let ((fw (or full-w-override
+                     (egaf--measure-text-width str sz font wt it))))
+         (+ ix (- iw fw))))
+      (_ ix))))
+
+(defun egaf--scene-run-y-span (run)
+  "Return `(RY . RH)' vertical capsule bounds for RUN in its GPU group."
+  (let* ((ty (aref run 10))
+         (lh (aref run 11))
+         (sz (aref run 12))
+         (valign (nth 2 (aref run 15)))
+         (rh (max (+ sz 4.5) (min (max (+ sz 4.5) lh) (+ sz 8.0))))
+         (ry (pcase valign
+               ('middle (- ty (* 0.5 rh)))
+               ('bottom (- ty rh))
+               (_ (- ty 1.5)))))
+    (cons ry rh)))
+
+(defun egaf--scene-run-slice-rect (run c0 c1 &optional for-caret)
+  "Compute `(GID RX RY RW RH SZ CLIP)' for character range `[C0, C1)' in RUN.
+When FOR-CARET is non-nil, computes single-character width at C0."
+  (let* ((str (aref run 2))
+         (len (length str))
+         (gid (aref run 3))
+         (sz (aref run 12))
+         (font (aref run 13))
+         (wt (aref run 14))
+         (flags (aref run 15))
+         (it (nth 0 flags))
+         (align (nth 1 flags))
+         (clip (nth 3 flags))
+         (i0 (max 0 (min len c0)))
+         (i1 (if for-caret
+                 (min len (1+ i0))
+               (max i0 (min len c1))))
+         (full-w (when (memq align '(center right))
+                   (egaf--measure-text-width str sz font wt it)))
+         (x0 (egaf--scene-run-line-x0 run full-w))
+         (dx0 (if (= i0 0)
+                  0.0
+                (egaf--measure-text-width (substring str 0 i0) sz font wt it)))
+         (dx1 (cond
+               ((= i1 i0) dx0)
+               ((= i1 len)
+                (or full-w (egaf--measure-text-width str sz font wt it)))
+               (t (egaf--measure-text-width (substring str 0 i1) sz font wt it))))
+         (yspan (egaf--scene-run-y-span run))
+         (ry (car yspan))
+         (rh (cdr yspan))
+         (rx (+ x0 dx0))
+         (rw (if for-caret
+                 (if (< i0 len)
+                     (max (* sz 0.52) (- dx1 dx0))
+                   (max 7.0 (* sz 0.56)))
+               (max 3.0 (- dx1 dx0)))))
+    (list gid rx ry rw rh sz clip)))
+
+(defun egaf--scene-run-screen-rect (run)
+  "Return screen-space `(SX SY SW SH)' of RUN, or nil if clipped out of view."
+  (let* ((lb (aref run 0))
+         (ax (egaf-lbox-abs-x lb))
+         (ay (egaf-lbox-abs-y lb)))
+    (when (and (numberp ax) (numberp ay))
+      (let* ((str (aref run 2))
+             (lx (aref run 4))
+             (ly (aref run 5))
+             (sz (aref run 12))
+             (font (aref run 13))
+             (wt (aref run 14))
+             (it (nth 0 (aref run 15)))
+             (fw (egaf--measure-text-width str sz font wt it))
+             (gx (egaf--scene-run-line-x0 run fw))
+             (yspan (egaf--scene-run-y-span run))
+             (gy (car yspan))
+             (gh (cdr yspan))
+             (sx (+ gx (- ax lx)))
+             (sy (+ gy (- ay ly)))
+             (cr (egaf-lbox-clip-rect lb)))
+        (if (and cr
+                 (or (<= (+ sx fw) (nth 0 cr))
+                     (>= sx (+ (nth 0 cr) (nth 2 cr)))
+                     (<= (+ sy gh) (nth 1 cr))
+                     (>= sy (+ (nth 1 cr) (nth 3 cr)))))
+            nil
+          (list sx sy (max 4.0 fw) gh))))))
+
+(defun egaf--scene-run-x-to-char (run screen-x)
+  "Binary-search nearest character offset `0..LEN' in RUN for SCREEN-X."
+  (let* ((lb (aref run 0))
+         (str (aref run 2))
+         (len (length str))
+         (lx (aref run 4))
+         (ax (or (egaf-lbox-abs-x lb) lx))
+         (sz (aref run 12))
+         (font (aref run 13))
+         (wt (aref run 14))
+         (it (nth 0 (aref run 15)))
+         (fw (egaf--measure-text-width str sz font wt it))
+         (sx0 (+ (egaf--scene-run-line-x0 run fw) (- ax lx)))
+         (rel-x (- screen-x sx0)))
+    (cond
+     ((or (= len 0) (<= rel-x 0.0)) 0)
+     ((>= rel-x fw) len)
+     (t
+      (let ((lo 0)
+            (hi len))
+        (while (> (- hi lo) 1)
+          (let* ((mid (/ (+ lo hi) 2))
+                 (mw (egaf--measure-text-width (substring str 0 mid) sz font wt it)))
+            (if (<= mw rel-x)
+                (setq lo mid)
+              (setq hi mid))))
+        (let ((w-lo (if (= lo 0) 0.0
+                      (egaf--measure-text-width (substring str 0 lo) sz font wt it)))
+              (w-hi (if (= hi len) fw
+                      (egaf--measure-text-width (substring str 0 hi) sz font wt it))))
+          (if (< (- rel-x w-lo) (- w-hi rel-x)) lo hi)))))))
+
+(defun egaf--scene-xy-to-run-char (scene screen-x screen-y &optional max-dist)
+  "Map `(SCREEN-X, SCREEN-Y)' to `(RUN . CHAR-OFFSET)' on visible SCENE text.
+Prefers direct hit inside a text run's bounding box; falls back to the nearest
+visible text run within MAX-DIST pixels (default 0.0 for strict hit)."
+  (when-let* ((runs (and scene (egaf--scene-text-runs scene))))
+    (let ((limit (float (or max-dist 0.0)))
+          (best-run nil)
+          (best-score 1e12)
+          (n (length runs)))
+      (dotimes (i n)
+        (let* ((run (aref runs i))
+               (sr (egaf--scene-run-screen-rect run)))
+          (when sr
+            (let* ((rx (nth 0 sr))
+                   (ry (nth 1 sr))
+                   (rw (nth 2 sr))
+                   (rh (nth 3 sr))
+                   (dx (cond ((< screen-x rx) (- rx screen-x))
+                             ((> screen-x (+ rx rw)) (- screen-x (+ rx rw)))
+                             (t 0.0)))
+                   (dy (cond ((< screen-y ry) (- ry screen-y))
+                             ((> screen-y (+ ry rh)) (- screen-y (+ ry rh)))
+                             (t 0.0))))
+              (if (and (= dx 0.0) (= dy 0.0))
+                  ;; Exact bounding-box hit: prefer deepest/latest run (higher z/portals)
+                  (setq best-run run
+                        best-score -1.0)
+                (when (and (> best-score 0.0)
+                           (<= dy limit)
+                           (<= dx (* limit 3.0)))
+                  ;; Weight vertical line distance 4x stronger than horizontal distance
+                  (let ((score (+ (* dy 4.0) dx)))
+                    (when (< score best-score)
+                      (setq best-score score
+                            best-run run)))))))))
+      (when best-run
+        (cons best-run (egaf--scene-run-x-to-char best-run screen-x))))))
+
+(defun egaf--scene-clear-visual-text (scene canvas)
+  "Remove all retained Visual Text overlay items from SCENE and CANVAS."
+  (when scene
+    (let ((vt (egaf--scene-vtext-items scene))
+          (ops nil))
+      (when (> (hash-table-count vt) 0)
+        (maphash (lambda (id _op)
+                   (push (list :remove id) ops))
+                 vt)
+        (clrhash vt)
+        (when (and ops canvas (egfx-live-p canvas))
+          (egfx-scene-apply canvas ops))))))
+
+(defun egaf--scene-sync-visual-text (scene canvas spec style vw vh)
+  "Reconcile Visual Text layer SPEC onto CANVAS (`z = 89000..93000').
+SPEC keys:
+  `:selections' — list of `(GID X Y W H &optional CLIP)'
+  `:highlights' — list of `(GID X Y W H KIND-OR-BG &optional STROKE CLIP)'
+  `:badges'     — list of `(GID X Y H TEXT &optional BG FG CLIP)'
+  `:caret'      — `(GID X Y W H SZ EDITING-P &optional AT-END-P MARK-P CLIP)'
+  `:edit-pill'  — string HUD banner shown when `egaf-edit-mode' is active."
+  (when (and scene canvas (egfx-live-p canvas))
+    (let* ((vt (egaf--scene-vtext-items scene))
+           (next-vt (make-hash-table :test #'eql))
+           (ops nil)
+           (dark-p (plist-get style :dark))
+           (accent (or (plist-get style :accent) "#3b82f6"))
+           ;; Neutral system selection blue & cool-slate line focus (never brand-red pink!)
+           (sel-fill (if dark-p "#60a5fa3d" "#3b82f62e"))
+           (line-fill (if dark-p "#ffffff14" "#0f172a0f"))
+           (line-stroke (if dark-p "#ffffff26" "#0f172a20"))
+           (caret-ink (if dark-p "#f8fafc" "#0f172a"))
+           (z-line 88800)
+           (z-sel  89000)
+           (z-hl   89500)
+           (z-car  91000)
+           (z-bdg  92000)
+           (z-hud  93000))
+      (cl-labels
+          ((emit (key op)
+             (let* ((id (egaf--scene-intern-id scene key))
+                    (full-op (cons (car op) (cons id (cdr op))))
+                    (prev (gethash id vt)))
+               (puthash id full-op next-vt)
+               (unless (equal prev full-op)
+                 (push full-op ops)))))
+        ;; 1. Region Selection bands (macOS system sky-blue selection wash)
+        (cl-loop for s in (plist-get spec :selections)
+                 for idx from 0 do
+                 (pcase-let ((`(,gid ,x ,y ,w ,h ,clip) s))
+                   (let ((op (list :box :group gid :z z-sel :order idx
+                                   :x (- (float x) 0.5) :y (float y)
+                                   :w (+ (max 3.0 (float w)) 1.0) :h (float h)
+                                   :radius 3.0
+                                   :fill sel-fill)))
+                     (when clip (setq op (append op (list :clip clip))))
+                     (emit (format "egaf-vt:sel:%d" idx) op))))
+        ;; 2. Emacs Overlay Highlights (`line' neutral slate, `active'/'lazy' warm yellow)
+        (cl-loop for hl in (plist-get spec :highlights)
+                 for idx from 0 do
+                 (pcase-let ((`(,gid ,x ,y ,w ,h ,kind ,stroke-ov ,clip) hl))
+                   (let* ((line-p (eq kind 'line))
+                          (act-p (eq kind 'active))
+                          (fill (cond
+                                 (line-p line-fill)
+                                 (act-p (if dark-p "#facc1548" "#fde047b8"))
+                                 ((eq kind 'lazy) (if dark-p "#fde04726" "#fef08a85"))
+                                 ((stringp kind) kind)
+                                 (t (if dark-p "#ffffff18" "#0f172a12"))))
+                          (stroke (or stroke-ov
+                                      (cond
+                                       (line-p line-stroke)
+                                       (act-p (if dark-p "#fbbf2499" "#eab30888")))))
+                          (z (cond (line-p z-line)
+                                   (act-p (+ z-hl 80))
+                                   (t z-hl)))
+                          (pad-x (if line-p 6.0 1.5))
+                          (rad (cond (line-p 6.0) (act-p 3.5) (t 3.0)))
+                          (op (list :box :group gid :z z :order idx
+                                    :x (- (float x) pad-x) :y (float y)
+                                    :w (+ (max 4.0 (float w)) (* 2.0 pad-x))
+                                    :h (float h)
+                                    :radius rad
+                                    :fill fill)))
+                     (when stroke
+                       (setq op (append op (list :stroke stroke :line-width 1.0))))
+                     (when clip
+                       (setq op (append op (list :clip clip))))
+                     (emit (format "egaf-vt:hl:%d" idx) op))))
+        ;; 3. GPU Visual Caret (Crisp high-contrast 2px I-beam cursor + blue mark anchor)
+        (when-let* ((c (plist-get spec :caret)))
+          (pcase-let ((`(,gid ,x ,y ,_w ,h ,_sz ,_editing-p ,_at-end-p ,mark-p ,clip)
+                       (if (>= (length c) 9)
+                           c
+                         (list (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c)
+                               (nth 4 c) (nth 5 c) (nth 6 c) nil nil (nth 7 c)))))
+            (let ((fx (float x))
+                  (fy (float y))
+                  (fh (float h)))
+              (let ((rim (list :box :group gid :z (1+ z-car) :order 1
+                               :x (- fx 1.2) :y (- fy 0.5)
+                               :w 4.4 :h (+ fh 1.0) :radius 2.0
+                               :fill (if dark-p "#00000099" "#ffffffd8")))
+                    (beam (list :box :group gid :z (+ z-car 2) :order 2
+                                :x (- fx 0.2) :y fy
+                                :w 2.0 :h fh :radius 1.0
+                                :fill caret-ink)))
+                (when clip
+                  (setq rim (append rim (list :clip clip))
+                        beam (append beam (list :clip clip))))
+                (emit "egaf-vt:caret-rim" rim)
+                (emit "egaf-vt:caret-beam" beam))
+              (when mark-p
+                (let ((pin (list :circle :group gid :z (+ z-car 3) :order 3
+                                 :cx (+ fx 0.8) :cy (- fy 1.5) :r 3.0
+                                 :fill "#3b82f6"
+                                 :stroke (if dark-p "#0f172a" "#ffffff")
+                                 :line-width 1.1)))
+                  (when clip (setq pin (append pin (list :clip clip))))
+                  (emit "egaf-vt:caret-mark" pin))))))
+        ;; 4. Emacs Overlay Floating Keycap Badges (`avy' `[a][s][d]' jump tags, etc.)
+        (cl-loop for b in (plist-get spec :badges)
+                 for idx from 0 do
+                 (pcase-let ((`(,gid ,x ,y ,h ,txt ,bg-ov ,fg-ov ,clip) b))
+                   (when (and (stringp txt) (not (string-empty-p txt)))
+                     (let* ((bsz 11.5)
+                            (tw (float (or (plist-get (egfx-measure-text
+                                                       txt :size bsz :weight 'bold)
+                                                      :width)
+                                           12.0)))
+                            (bw (max 18.0 (+ tw 9.0)))
+                            (bh (max 17.0 (min 21.0 (float h))))
+                            (bx (max 0.0 (- (float x) 2.0)))
+                            (by (+ (float y) (* 0.5 (- (float h) bh))))
+                            (bg (or bg-ov "#e11d48"))
+                            (fg (or fg-ov "#ffffff"))
+                            (bop (list :box :group gid :z z-bdg :order (* idx 2)
+                                       :x bx :y by :w bw :h bh :radius 4.5
+                                       :fill bg :stroke "#ffffffcc" :line-width 1.2))
+                            (top (list :text :group gid :z (1+ z-bdg) :order (1+ (* idx 2))
+                                       :x (+ bx (* 0.5 bw)) :y (+ by (* 0.5 bh))
+                                       :align 'center :valign 'middle
+                                       :size bsz :weight 'bold :color fg :text txt)))
+                       (when clip
+                         (setq bop (append bop (list :clip clip))
+                               top (append top (list :clip clip))))
+                       (emit (format "egaf-vt:bdg-box:%d" idx) bop)
+                       (emit (format "egaf-vt:bdg-txt:%d" idx) top)))))
+        ;; 5. In-GUI Live `C-x C-q' Edit Mode Floating Status Pill
+        (when-let* ((pill (plist-get spec :edit-pill)))
+          (let* ((label (if (stringp pill)
+                            pill
+                          "EDIT MODE  ·  C-c C-c Commit  ·  C-c C-k Cancel"))
+                 (psz 11.5)
+                 (tw (float (or (plist-get (egfx-measure-text
+                                            label :size psz :weight 'semibold)
+                                           :width)
+                                280.0)))
+                 (pw (+ tw 26.0))
+                 (ph 26.0)
+                 (px (max 12.0 (- (float (or vw 1000.0)) pw 16.0)))
+                 (py (min (max 10.0 (- (float (or vh 680.0)) ph 10.0)) 54.0)))
+            (emit "egaf-vt:edit-pill-sh"
+                  (list :shadow :group 0 :z (1- z-hud) :order 0
+                        :x px :y (+ py 2.0) :w pw :h ph
+                        :radius 13.0 :blur 12.0 :spread 0.0 :color "#00000055"))
+            (emit "egaf-vt:edit-pill-bg"
+                  (list :box :group 0 :z z-hud :order 1
+                        :x px :y py :w pw :h ph :radius 13.0
+                        :fill (if dark-p "#0f172aee" "#ffffffee")
+                        :stroke accent :line-width 1.5))
+            (emit "egaf-vt:edit-pill-dot"
+                  (list :circle :group 0 :z (1+ z-hud) :order 2
+                        :cx (+ px 11.0) :cy (+ py (* 0.5 ph)) :r 3.6
+                        :fill accent))
+            (emit "egaf-vt:edit-pill-txt"
+                  (list :text :group 0 :z (1+ z-hud) :order 3
+                        :x (+ px 20.0) :y (+ py (* 0.5 ph))
+                        :valign 'middle :size psz :weight 'semibold
+                        :color (if dark-p "#f8fafc" "#0f172a")
+                        :text label)))))
+      ;; Remove any previous visual-text items no longer active
+      (maphash (lambda (id _op)
+                 (unless (gethash id next-vt)
+                   (push (list :remove id) ops)))
+               vt)
+      (clrhash vt)
+      (maphash (lambda (id op) (puthash id op vt)) next-vt)
+      (when ops
+        (egfx-scene-apply canvas (nreverse ops))
+        (length ops)))))
+
+;;;; Inspector Debug Overlay
+
+(defun egaf--scene-emit-inspector (scene ops-cell visited-items state)
+  "Emit Live Inspector bounding box and telemetry HUD when enabled."
+  (when-let* ((insp (plist-get state :inspector)))
+    (let* ((lb (plist-get insp :lbox))
+           (vw (float (or (plist-get insp :vw) 1000.0)))
+           (vh (float (or (plist-get insp :vh) 680.0)))
+           (hud (or (plist-get insp :hud) "EGAF Inspector"))
+           (z-ov 90000))
+      (when lb
+        (let* ((ax (egaf-lbox-abs-x lb))
+               (ay (egaf-lbox-abs-y lb))
+               (w (egaf-lbox-w lb))
+               (h (egaf-lbox-h lb))
+               (tag (format "%s  %.0f×%.0f @ (%.0f,%.0f)"
+                            (or (egaf-lbox-id lb) (egaf-node-type (egaf-lbox-node lb)))
+                            w h ax ay))
+               (tag-w (+ 14.0 (float (or (plist-get (egfx-measure-text tag :size 11.0) :width) 160.0))))
+               (tag-x (max 6.0 (min (- vw tag-w 6.0) ax)))
+               (tag-y (if (> ay 26.0) (- ay 22.0) (+ ay h 4.0))))
+          (egaf--scene-emit-item
+           scene ops-cell visited-items
+           (list :box (egaf--scene-intern-id scene "egaf-insp:box")
+                 :group 0 :z z-ov :order 1
+                 :x ax :y ay :w w :h h
+                 :fill "#38bdf822" :stroke "#38bdf8" :line-width 1.5))
+          (egaf--scene-emit-item
+           scene ops-cell visited-items
+           (list :box (egaf--scene-intern-id scene "egaf-insp:tag-bg")
+                 :group 0 :z (1+ z-ov) :order 1
+                 :x tag-x :y tag-y :w tag-w :h 20.0 :radius 4.0
+                 :fill "#0284c7"))
+          (egaf--scene-emit-item
+           scene ops-cell visited-items
+           (list :text (egaf--scene-intern-id scene "egaf-insp:tag-txt")
+                 :group 0 :z (+ z-ov 2) :order 2
+                 :x (+ tag-x 7.0) :y (+ tag-y 10.0) :valign 'middle
+                 :size 11.0 :color "#ffffff" :weight 'bold :text tag))))
+      (let* ((hw (+ 20.0 (float (or (plist-get (egfx-measure-text hud :size 11.0) :width) 360.0))))
+             (hx (max 12.0 (- vw hw 12.0))))
+        (egaf--scene-emit-item
+         scene ops-cell visited-items
+         (list :box (egaf--scene-intern-id scene "egaf-insp:hud-bg")
+               :group 0 :z (+ z-ov 3) :order 1
+               :x hx :y (- vh 36.0) :w hw :h 24.0 :radius 6.0
+               :fill "#0f172ae8" :stroke "#38bdf8" :line-width 1.2))
+        (egaf--scene-emit-item
+         scene ops-cell visited-items
+         (list :text (egaf--scene-intern-id scene "egaf-insp:hud-txt")
+               :group 0 :z (+ z-ov 4) :order 2
+               :x (+ hx 10.0) :y (- vh 24.0) :valign 'middle
+               :size 11.0 :color "#e0f2fe" :text hud))))))
+
+;;;; Public Scene Flush & O(1) Scroll Fast Path
+
+(defun egaf--scene-flush (scene canvas lbox bg state)
+  "Reconcile LBOX against SCENE and commit minimal ops to CANVAS."
+  (when (and canvas (egfx-live-p canvas) lbox)
+      (let ((ops-cell (list nil))
+          (visited-items (egaf--scene-visited-items-scratch scene))
+          (visited-groups (egaf--scene-visited-groups-scratch scene))
+          (texts-cell (list nil))
+          (lbox-runs-ht (egaf--scene-lbox-runs scene)))
+      (clrhash visited-items)
+      (clrhash visited-groups)
+      (clrhash (egaf--scene-scroll-groups scene))
+      (clrhash (egaf--scene-id-to-item scene))
+      (clrhash lbox-runs-ht)
+      (let ((egaf--scene-runs-acc (cons nil lbox-runs-ht)))
+        (when (and bg (not (equal bg (egaf--scene-last-bg scene))))
+          (setf (egaf--scene-last-bg scene) bg)
+          (push (list :bg bg) (car ops-cell)))
+        (egaf--scene-walk scene lbox 0 0.0 0.0 0 0
+                          ops-cell visited-items visited-groups
+                          texts-cell state nil)
+        (setf (egaf--scene-text-runs scene)
+              (vconcat (nreverse (car egaf--scene-runs-acc)))))
+      (egaf--scene-emit-inspector scene ops-cell visited-items state)
+      (let ((stale-items nil)
+            (stale-groups nil))
+        (maphash (lambda (id _op)
+                   (unless (gethash id visited-items)
+                     (push id stale-items)))
+                 (egaf--scene-live-items scene))
+        (dolist (id stale-items)
+          (remhash id (egaf--scene-live-items scene))
+          (push (list :remove id) (car ops-cell)))
+        (maphash (lambda (gid _op)
+                   (unless (gethash gid visited-groups)
+                     (push gid stale-groups)))
+                 (egaf--scene-live-groups scene))
+        (dolist (gid stale-groups)
+          (remhash gid (egaf--scene-live-groups scene))
+          (push (list :remove-group gid) (car ops-cell)))
+        (when stale-groups
+          (let ((stale-vt nil))
+            (maphash (lambda (id op)
+                       (when (memq (plist-get (cddr op) :group) stale-groups)
+                         (push id stale-vt)))
+                     (egaf--scene-vtext-items scene))
+            (dolist (id stale-vt)
+              (remhash id (egaf--scene-vtext-items scene))
+              (push (list :remove id) (car ops-cell))))))
+      (let ((ops (nreverse (car ops-cell))))
+        (cl-incf (egaf--scene-flush-count scene))
+        (setf (egaf--scene-last-op-count scene) (length ops)
+              (egaf--scene-last-scroll-only scene) nil
+              (egaf--scene-last-texts scene) (nreverse (car texts-cell)))
+        (when ops
+          (egfx-scene-apply canvas ops))
+        (length ops)))))
+
+(defun egaf--scene-patch-op (op prop-overrides)
+  "Return a copy of retained GPU scene item OP with PROP-OVERRIDES applied.
+Supports `:anchor-bottom t' alongside `:h' to keep the item's bottom edge fixed."
+  (let* ((head (list (nth 0 op) (nth 1 op)))
+         (plist (copy-sequence (nthcdr 2 op)))
+         (anchor-b (plist-get prop-overrides :anchor-bottom))
+         (old-h (and anchor-b (plist-get plist :h)))
+         (old-y (and anchor-b (plist-get plist :y)))
+         (p prop-overrides))
+    (while p
+      (let ((k (car p))
+            (v (cadr p)))
+        (unless (eq k :anchor-bottom)
+          (setq plist (plist-put plist k v)))
+        (setq p (cddr p))))
+    (when (and anchor-b (numberp old-h) (numberp old-y))
+      (let ((new-h (plist-get plist :h)))
+        (when (numberp new-h)
+          (setq plist (plist-put plist :y (+ old-y (- old-h new-h)))))))
+    (nconc head plist)))
+
+(defun egaf--scene-patch-batch (scene canvas patches)
+  "Apply O(1) compositor PATCHES directly to retained GPU items in SCENE.
+Each element of PATCHES is `(NODE-ID :PROP VAL ...)'.  Updates `live-items'
+and dispatches a single `egfx-scene-apply' with zero reconcile or layout."
+  (when (and scene canvas (egfx-live-p canvas) patches)
+    (let ((id-map (egaf--scene-id-to-item scene))
+          (live (egaf--scene-live-items scene))
+          (ops nil))
+      (dolist (entry patches)
+        (let* ((node-id (car entry))
+               (overrides (cdr entry))
+               (item-id (and node-id (gethash node-id id-map)))
+               (prev (and item-id (gethash item-id live))))
+          (when (and prev overrides)
+            (let ((next (egaf--scene-patch-op prev overrides)))
+              (unless (equal prev next)
+                (puthash item-id next live)
+                (push next ops))))))
+      (when ops
+        (egfx-scene-apply canvas (nreverse ops))
+        (length ops)))))
+
+(defun egaf--scene-scroll-fast (scene canvas scroll-id sx sy style &optional skip-coords)
+  "Apply O(1) GPU group-transform scroll update for SCROLL-ID to (SX, SY).
+Returns nil when SCROLL-ID contains `position: sticky' items so caller falls
+back to `egaf--scene-flush' to pin sticky headers cleanly.  When SKIP-COORDS
+is non-nil, defers child screen-coord recalculation for lazy pointer sync."
+  (when-let* ((canvas (and canvas (egfx-live-p canvas) canvas))
+              (info (gethash scroll-id (egaf--scene-scroll-groups scene)))
+              (_ (not (plist-get info :has-sticky)))
+              (gid (plist-get info :gid))
+              (parent (plist-get info :parent))
+              (clip (plist-get info :clip))
+              (lbox (plist-get info :lbox)))
+    (let* ((ops-cell (list nil))
+           (visited-items (egaf--scene-visited-items-scratch scene))
+           (visited-groups (egaf--scene-visited-groups-scratch scene))
+           (gop (list :group gid :parent parent :z 0 :visible t
+                      :tx (- (float sx)) :ty (- (float sy))
+                      :scale 1.0 :opacity 1.0 :clip clip)))
+      (clrhash visited-items)
+      (clrhash visited-groups)
+      (setf (egaf-lbox-scroll-x lbox) (float sx)
+            (egaf-lbox-scroll-y lbox) (float sy))
+      (unless skip-coords
+        (egaf--resolve-screen-coords
+         lbox
+         (- (egaf-lbox-abs-x lbox) (egaf-lbox-x lbox))
+         (- (egaf-lbox-abs-y lbox) (egaf-lbox-y lbox))
+         (egaf-lbox-clip-rect lbox)))
+      (egaf--scene-emit-group scene ops-cell visited-groups gop)
+      (egaf--scene-emit-scrollbar scene ops-cell visited-items lbox parent
+                                  (plist-get info :sb-z)
+                                  style scroll-id (float sx) (float sy))
+      (let ((ops (nreverse (car ops-cell))))
+        (when ops
+          (cl-incf (egaf--scene-flush-count scene))
+          (setf (egaf--scene-last-op-count scene) (length ops)
+                (egaf--scene-last-scroll-only scene) t)
+          (egfx-scene-apply canvas ops))
+        t))))
+
+(provide 'egaf-scene)
+;;; egaf-scene.el ends here

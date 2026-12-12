@@ -1,0 +1,780 @@
+;;; egaf-style.el --- L2 Stylesheet, $var cascade, classes & design tokens for EGAF -*- lexical-binding: t; -*-
+
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Commentary:
+;; Universal L2 styling and cascade engine for EGAF:
+;; 1. Scoped Design Variables (`($ :var)' / `($ :var fallback)') resolved across
+;;    colors, gradients, borders, shadows, radii, dimensions, and typography.
+;; 2. Reusable Style Classes & Recipes (`egaf-defstyle', `egaf-register-class',
+;;    `:class') supporting universal pseudo-states (`:hover', `:active',
+;;    `:focus', `:focus-visible', `:disabled', `:selected', `:checked'),
+;;    container width queries (`:container'), and declarative `:transition'.
+;; 3. RGBA color math (`egaf-color-alpha', `egaf-color-mix', `egaf-color-lerp').
+;; 4. Built-in Color Palettes (`dark', `light', `emacs' live face sync) x
+;;    Aesthetic Presets (`modern', `editorial', `brutalist', `terminal') and
+;;    custom style registration (`egaf-register-style').
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'color)
+(require 'egaf-theme)
+(require 'egaf-css)
+
+(defgroup egaf nil
+  "Emacs Graphical Application Framework built on `egfx'."
+  :group 'applications
+  :prefix "egaf-")
+
+(defcustom egaf-default-palette 'emacs
+  "Default color palette preset for EGAF applications.
+Defaults to `emacs' so every EGAF application adapts automatically to the
+active Emacs theme on startup.  Valid values are `emacs' (derive live from
+Emacs faces), `dark', `light', or a custom color token plist."
+  :type '(choice (const :tag "Sync with Emacs Theme" emacs)
+                 (const :tag "Dark" dark)
+                 (const :tag "Light" light)
+                 (plist :tag "Custom Color Plist"))
+  :group 'egaf)
+
+(defcustom egaf-default-aesthetic 'modern
+  "Default visual aesthetic preset for EGAF applications.
+Built-in aesthetics are `modern', `editorial', `brutalist', and `terminal';
+custom styles registered via `egaf-register-style' are also accepted."
+  :type '(choice (const :tag "Modern (Linear / Raycast)" modern)
+                 (const :tag "Editorial (Warm Paper & Ink)" editorial)
+                 (const :tag "Brutalist (Hard Borders & Offset Shadows)" brutalist)
+                 (const :tag "Terminal (Monospace Wireframe)" terminal)
+                 (symbol :tag "Custom Registered Style"))
+  :group 'egaf)
+
+(defcustom egaf-font-family nil
+  "Optional default proportional/UI font family stack for EGAF text."
+  :type '(choice (const :tag "Platform Default" nil)
+                 (string :tag "Font Family Stack"))
+  :group 'egaf)
+
+(defcustom egaf-mono-font-family nil
+  "Optional monospace font family stack for EGAF code and terminal UI."
+  :type '(choice (const :tag "Auto / Emacs Default" nil)
+                 (string :tag "Monospace Font Family"))
+  :group 'egaf)
+
+(defcustom egaf-motion-enabled t
+  "When non-nil, enable smooth 60 FPS spring and declarative transitions."
+  :type 'boolean
+  :group 'egaf)
+
+;;;; RGBA Color Math & Smooth Color Interpolation
+
+(defun egaf--parse-hex-rgba (color)
+  "Convert COLOR (hex `#RGB', `#RRGGBB', `#RRGGBBAA', or name) to `(R G B A)'."
+  (cond
+   ((and (stringp color)
+         (string-match
+          "\\`#\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\'"
+          color))
+    (list (/ (float (string-to-number (match-string 1 color) 16)) 255.0)
+          (/ (float (string-to-number (match-string 2 color) 16)) 255.0)
+          (/ (float (string-to-number (match-string 3 color) 16)) 255.0)
+          (/ (float (string-to-number (match-string 4 color) 16)) 255.0)))
+   ((and (stringp color)
+         (string-match
+          "\\`#\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\'"
+          color))
+    (list (/ (float (string-to-number (match-string 1 color) 16)) 255.0)
+          (/ (float (string-to-number (match-string 2 color) 16)) 255.0)
+          (/ (float (string-to-number (match-string 3 color) 16)) 255.0)
+          1.0))
+   ((and (stringp color)
+         (string-match
+          "\\`#\\([0-9a-fA-F]\\)\\([0-9a-fA-F]\\)\\([0-9a-fA-F]\\)\\'"
+          color))
+    (list (/ (float (string-to-number (match-string 1 color) 16)) 15.0)
+          (/ (float (string-to-number (match-string 2 color) 16)) 15.0)
+          (/ (float (string-to-number (match-string 3 color) 16)) 15.0)
+          1.0))
+   ((stringp color)
+    (let ((rgb (or (ignore-errors (color-name-to-rgb color)) '(0.5 0.5 0.5))))
+      (list (nth 0 rgb) (nth 1 rgb) (nth 2 rgb) 1.0)))
+   (t '(0.5 0.5 0.5 1.0))))
+
+(defun egaf--rgb-to-hex (r g b &optional alpha)
+  "Format R, G, B (and optional ALPHA) in 0..1 as `#RRGGBB' or `#RRGGBBAA'."
+  (let ((ri (round (* (max 0.0 (min 1.0 (float r))) 255.0)))
+        (gi (round (* (max 0.0 (min 1.0 (float g))) 255.0)))
+        (bi (round (* (max 0.0 (min 1.0 (float b))) 255.0))))
+    (if (and alpha (< (float alpha) 0.999))
+        (let ((ai (round (* (max 0.0 (min 1.0 (float alpha))) 255.0))))
+          (format "#%02x%02x%02x%02x" ri gi bi ai))
+      (if alpha
+          (let ((ai (round (* (max 0.0 (min 1.0 (float alpha))) 255.0))))
+            (format "#%02x%02x%02x%02x" ri gi bi ai))
+        (format "#%02x%02x%02x" ri gi bi)))))
+
+(defun egaf-color-alpha (color alpha)
+  "Return COLOR with opacity ALPHA (0.0..1.0) encoded as `#RRGGBBAA'."
+  (let ((rgba (egaf--parse-hex-rgba color)))
+    (egaf--rgb-to-hex (nth 0 rgba) (nth 1 rgba) (nth 2 rgba) alpha)))
+
+(defun egaf-color-mix (color-a color-b ratio)
+  "Linearly interpolate RGB between COLOR-A and COLOR-B by RATIO (0.0..1.0)."
+  (let* ((t0 (max 0.0 (min 1.0 (float ratio))))
+         (a (egaf--parse-hex-rgba color-a))
+         (b (egaf--parse-hex-rgba color-b)))
+    (egaf--rgb-to-hex
+     (+ (* (nth 0 a) (- 1.0 t0)) (* (nth 0 b) t0))
+     (+ (* (nth 1 a) (- 1.0 t0)) (* (nth 1 b) t0))
+     (+ (* (nth 2 a) (- 1.0 t0)) (* (nth 2 b) t0)))))
+
+(defun egaf-color-lerp (color-a color-b ratio)
+  "Interpolate RGBA (including alpha) between COLOR-A and COLOR-B by RATIO."
+  (let* ((t0 (max 0.0 (min 1.0 (float ratio))))
+         (a (if (stringp color-a) (egaf--parse-hex-rgba color-a) '(0.0 0.0 0.0 0.0)))
+         (b (if (stringp color-b) (egaf--parse-hex-rgba color-b) '(0.0 0.0 0.0 0.0)))
+         (ra (+ (* (nth 0 a) (- 1.0 t0)) (* (nth 0 b) t0)))
+         (ga (+ (* (nth 1 a) (- 1.0 t0)) (* (nth 1 b) t0)))
+         (ba (+ (* (nth 2 a) (- 1.0 t0)) (* (nth 2 b) t0)))
+         (aa (+ (* (nth 3 a) (- 1.0 t0)) (* (nth 3 b) t0))))
+    (if (>= aa 0.999)
+        (egaf--rgb-to-hex ra ga ba)
+      (egaf--rgb-to-hex ra ga ba aa))))
+
+(defun egaf-color-ambient-gradient (color &optional angle)
+  "Build a calm, WCAG-safe dark ambient gradient from dominant COLOR.
+Returns `(:linear ANGLE TOP-HEX BOT-HEX)' tuned so pure `#ffffff' text
+always achieves at least 7.0:1 WCAG 2.1 contrast over the upper stop
+while keeping COLOR's rich chromatic identity."
+  (let* ((rgba (egaf--parse-hex-rgba (or color "#1e4968")))
+         (hsl (color-rgb-to-hsl (nth 0 rgba) (nth 1 rgba) (nth 2 rgba)))
+         (raw-h (nth 0 hsl))
+         (raw-s (nth 1 hsl))
+         (mono-p (< raw-s 0.08))
+         (h1 (if mono-p 0.60 raw-h))
+         (s1 (if mono-p 0.14 (max 0.34 (min 0.58 (* raw-s 0.92)))))
+         (l1 0.26)
+         (h2 (mod (+ h1 0.03) 1.0))
+         (s2 (if mono-p 0.16 (min 0.62 (* s1 1.06))))
+         (l2 0.13)
+         (top-rgb (color-hsl-to-rgb h1 s1 l1))
+         (top-hex (egaf--rgb-to-hex (nth 0 top-rgb) (nth 1 top-rgb) (nth 2 top-rgb)))
+         (bot-rgb (color-hsl-to-rgb h2 s2 l2))
+         (bot-hex (egaf--rgb-to-hex (nth 0 bot-rgb) (nth 1 bot-rgb) (nth 2 bot-rgb))))
+    (dotimes (_ 16)
+      (when (< (egaf-color-contrast "#ffffff" top-hex) 7.2)
+        (setq l1 (* l1 0.88)
+              top-rgb (color-hsl-to-rgb h1 s1 l1)
+              top-hex (egaf--rgb-to-hex (nth 0 top-rgb) (nth 1 top-rgb) (nth 2 top-rgb)))))
+    (dotimes (_ 12)
+      (when (< (egaf-color-contrast "#ffffff" bot-hex) 10.5)
+        (setq l2 (* l2 0.86)
+              bot-rgb (color-hsl-to-rgb h2 s2 l2)
+              bot-hex (egaf--rgb-to-hex (nth 0 bot-rgb) (nth 1 bot-rgb) (nth 2 bot-rgb)))))
+    (list :linear (float (or angle 155.0)) top-hex bot-hex)))
+
+(defun egaf--merge-plists (base overrides)
+  "Return a new plist combining BASE with OVERRIDES."
+  (if (null base)
+      (copy-sequence overrides)
+    (if (null overrides)
+        (copy-sequence base)
+      (let ((out (copy-sequence base))
+            (p overrides))
+        (while p
+          (setq out (plist-put out (car p) (cadr p))
+                p (cddr p)))
+        out))))
+
+;;;; Universal Stylesheet Class Registry & `$var` Cascade
+
+(defvar egaf--class-registry (make-hash-table :test #'eq)
+  "Registry of reusable CSS-equivalent style class plists.")
+
+(defun egaf-register-class (name style-plist)
+  "Register or update reusable style class NAME with STYLE-PLIST."
+  (puthash name style-plist egaf--class-registry)
+  name)
+
+(defmacro egaf-defstyle (name &rest style-plist)
+  "Define a reusable declarative style class NAME with STYLE-PLIST.
+STYLE-PLIST supports all box/text layout & paint attributes, `($ :var)'
+references, `:hover', `:active', `:focus', `:focus-visible', `:disabled',
+`:selected', `:checked', `:container' queries, and `:transition'."
+  (declare (indent 1))
+  `(cl-flet (($ (key &optional fallback) (list '$ key fallback)))
+     (ignore #'$)
+     (egaf-register-class ',name (list ,@style-plist))))
+
+(defun egaf-class-get (name)
+  "Return registered style plist for class NAME, or nil."
+  (gethash name egaf--class-registry))
+
+(defun egaf-var (key &optional fallback)
+  "Construct a scoped design variable reference `($ KEY FALLBACK)'."
+  (list '$ key fallback))
+
+(defun egaf-resolve-vars (form vars)
+  "Recursively resolve `($ :key &optional default)' forms in FORM against VARS."
+  (cond
+   ((or (null vars) (not (consp form))) form)
+   ((eq (car form) '$)
+    (let* ((k (cadr form))
+           (fallback (nth 2 form))
+           (kw (if (keywordp k) k (intern (concat ":" (symbol-name k))))))
+      (if (plist-member vars kw)
+          (plist-get vars kw)
+        fallback)))
+   ;; Do not traverse into closures/functions or structs.
+   ((functionp form) form)
+   (t
+    (let ((changed nil)
+          (out nil)
+          (cur form))
+      (while (consp cur)
+        (let* ((item (car cur))
+               (res (egaf-resolve-vars item vars)))
+          (unless (eq res item) (setq changed t))
+          (push res out))
+        (setq cur (cdr cur)))
+      (if (and (not changed) (null cur))
+          form
+        (let ((rebuilt (nreverse out)))
+          (if cur (nconc rebuilt cur) rebuilt)))))))
+
+(defconst egaf--pseudo-keys
+  '(:hover :hover-style :active :active-style :focus :focus-style
+    :focus-visible :disabled-style :selected-style :checked-style)
+  "Pseudo-state plist keys merged (rather than overwritten) across classes.")
+
+(defun egaf--eval-container-rules (rules avail-w)
+  "Evaluate `:container' breakpoint RULES against width AVAIL-W."
+  (let ((acc nil)
+        (w (float (or avail-w 1000.0))))
+    (dolist (rule rules)
+      (let* ((head (car-safe rule))
+             (min-w (if (numberp head) head (and (listp head) (plist-get head :min-width))))
+             (max-w (and (listp head) (plist-get head :max-width)))
+             (body-pl (if (numberp head) (cdr rule) (cadr rule)))
+             (ok (and (or (null min-w) (>= w (float min-w)))
+                      (or (null max-w) (<= w (float max-w))))))
+        (when (and ok (listp body-pl) body-pl)
+          (setq acc (egaf--merge-plists acc body-pl)))))
+    acc))
+
+(defun egaf-expand-node-style (props vars &optional avail-w)
+  "Expand `:class', `:container' queries, and `($ :var)' in node PROPS."
+  (let* ((cls-spec (plist-get props :class))
+         (classes (cond ((null cls-spec) nil)
+                        ((symbolp cls-spec) (list cls-spec))
+                        ((listp cls-spec) cls-spec)))
+         (merged nil))
+    (when classes
+      (dolist (c classes)
+        (when-let* ((cpl (and c (gethash c egaf--class-registry))))
+          ;; Merge nested pseudo-state blocks cleanly across multiple classes.
+          (let ((next (egaf--merge-plists merged cpl)))
+            (dolist (pk '(:hover :active :focus :focus-visible))
+              (let ((old-p (plist-get merged pk))
+                    (new-p (plist-get cpl pk)))
+                (when (and old-p new-p (listp old-p) (listp new-p))
+                  (setq next (plist-put next pk (egaf--merge-plists old-p new-p))))))
+            (setq merged next)))))
+    ;; Overlay inline props over class rules (merging pseudo-state sub-plists).
+    (let ((eff (if merged
+                   (let ((res (egaf--merge-plists merged props)))
+                     (dolist (pk '(:hover :active :focus :focus-visible))
+                       (let ((old-p (plist-get merged pk))
+                             (new-p (plist-get props pk)))
+                         (when (and old-p new-p (listp old-p) (listp new-p))
+                           (setq res (plist-put res pk (egaf--merge-plists old-p new-p))))))
+                     res)
+                 props)))
+      ;; Evaluate `:container' responsive width breakpoints if present.
+      (when-let* ((crules (plist-get eff :container)))
+        (when-let* ((cmatched (egaf--eval-container-rules crules avail-w)))
+          (setq eff (egaf--merge-plists eff cmatched))))
+      ;; Resolve scoped `($ :var)' references across non-callback attributes.
+      (if vars
+          (let ((out nil)
+                (p eff)
+                (any-changed nil))
+            (while p
+              (let* ((k (car p))
+                     (v (cadr p))
+                     (rv (if (memq k '(:on-click :on-double-click :on-context-menu
+                                       :on-pointer-down :on-pointer-up :on-hover
+                                       :on-pointer-move :on-drag :on-wheel :on-key
+                                       :on-click-capture :on-change :on-submit
+                                       :draw :render :render-item :keymap :model :bind))
+                             v
+                           (egaf-resolve-vars v vars))))
+                (unless (eq rv v) (setq any-changed t))
+                (setq out (cons rv (cons k out))))
+              (setq p (cddr p)))
+            (if any-changed (nreverse out) eff))
+        eff))))
+
+;;;; Built-in Palettes, Aesthetics & Custom Style Presets
+
+(defconst egaf--dark-palette
+  (list
+   :palette 'dark
+   :dark t
+   :bg                "#16171a"
+   :bg-subtle         "#1c1d21"
+   :surface           "#202227"
+   :surface-2         "#282b31"
+   :surface-hover     "#30343c"
+   :surface-active    "#393e47"
+   :surface-elevated  "#262930"
+   :surface-chrome    "#141518"
+   :border-chrome     "#24272e"
+   :track             "#2e323a"
+   :input-bg          "#121316"
+   :scrim             "#08090cb8"
+   :border            "#2e323a"
+   :border-subtle     "#24272e"
+   :border-strong     "#454b57"
+   :border-focus      "#3b82f6"
+   :text              "#f2f4f7"
+   :text-secondary    "#c4c9d4"
+   :text-muted        "#8b92a0"
+   :text-subtle       "#646b78"
+   :text-inverse      "#16171a"
+   :accent            "#3b82f6"
+   :accent-hover      "#60a5fa"
+   :accent-soft       "#1d2a40"
+   :accent-border     "#2f4d7d"
+   :accent-text       "#ffffff"
+   :cta-bg            "#f2f4f7"
+   :cta-hover         "#ffffff"
+   :cta-active        "#d0d5dd"
+   :cta-text          "#16171a"
+   :success           "#34c759"
+   :success-soft      "#162c1e"
+   :warning           "#f59e0b"
+   :warning-soft      "#2d2212"
+   :danger            "#ef4444"
+   :danger-soft       "#30181b"
+   :gold              "#eab308"
+   :shadow-sm         "#00000036"
+   :shadow-md         "#0000005c"
+   :shadow-lg         "#0000008c")
+  "Calm desktop graphite dark color palette for EGAF.")
+
+(defconst egaf--light-palette
+  (list
+   :palette 'light
+   :dark nil
+   :bg                "#f6f7f9"
+   :bg-subtle         "#eef0f4"
+   :surface           "#ffffff"
+   :surface-2         "#eef0f4"
+   :surface-hover     "#e4e7ed"
+   :surface-active    "#d6dae2"
+   :surface-elevated  "#ffffff"
+   :surface-chrome    "#f3f5f8"
+   :border-chrome     "#e5e8ef"
+   :track             "#dfe3ea"
+   :input-bg          "#ffffff"
+   :scrim             "#1118274d"
+   :border            "#dfe3ea"
+   :border-subtle     "#eceff4"
+   :border-strong     "#b8c0cc"
+   :border-focus      "#2563eb"
+   :text              "#14171f"
+   :text-secondary    "#374151"
+   :text-muted        "#6b7280"
+   :text-subtle       "#9ca3af"
+   :text-inverse      "#ffffff"
+   :accent            "#2563eb"
+   :accent-hover      "#1d4ed8"
+   :accent-soft       "#e6effe"
+   :accent-border     "#93c5fd"
+   :accent-text       "#ffffff"
+   :cta-bg            "#14171f"
+   :cta-hover         "#272d3a"
+   :cta-active        "#374151"
+   :cta-text          "#ffffff"
+   :success           "#16a34a"
+   :success-soft      "#dcfce7"
+   :warning           "#d97706"
+   :warning-soft      "#fef3c7"
+   :danger            "#dc2626"
+   :danger-soft       "#fee2e2"
+   :gold              "#ca8a04"
+   :shadow-sm         "#0f172a0f"
+   :shadow-md         "#0f172a1c"
+   :shadow-lg         "#0f172a2e")
+  "Clean desktop daylight color palette for EGAF.")
+
+(defconst egaf--base-scale
+  (list
+   :radius-xs     4.0
+   :radius-sm     6.0
+   :radius-md     8.0
+   :radius-lg     12.0
+   :radius-xl     16.0
+   :radius-control 8.0
+   :radius-card   12.0
+   :radius-badge  999.0
+   :radius-toggle 999.0
+   :border-width  1.0
+   :card-border-width 1.0
+   :selected-border-width 2.0
+   :shadow-card   nil
+   :shadow-modal  'lg
+   :shadow-popover 'md
+   :shadow-button nil
+   :density       1.0
+   :space-1       4.0
+   :space-2       8.0
+   :space-3       12.0
+   :space-4       16.0
+   :space-5       20.0
+   :space-6       24.0
+   :space-8       32.0
+   :font-xs       11.0
+   :font-sm       12.0
+   :font-md       13.0
+   :font-lg       15.0
+   :font-xl       18.0
+   :font-2xl      24.0)
+  "Base geometric, elevation, and typographic scale tokens.")
+
+(defun egaf--face-hex (face attr &optional fallback)
+  "Read ATTR (`:foreground' or `:background') from FACE as `#RRGGBB', or FALLBACK."
+  (let ((raw (and (facep face) (face-attribute face attr nil t))))
+    (if (and (stringp raw)
+             (not (member raw '("unspecified" "unspecified-fg" "unspecified-bg"))))
+        (let ((rgba (egaf--parse-hex-rgba raw)))
+          (egaf--rgb-to-hex (nth 0 rgba) (nth 1 rgba) (nth 2 rgba)))
+      fallback)))
+
+(defun egaf--derive-emacs-palette ()
+  "Derive a pure OKLCH single-hue WCAG-legible palette from Emacs faces."
+  (let* ((hp (egaf-untracked (egaf-host-theme-palette :mode 'auto)))
+         (dark-p (plist-get hp :dark-p))
+         (base (if dark-p egaf--dark-palette egaf--light-palette))
+         (bg (or (plist-get hp :surface-0) (plist-get base :bg)))
+         (fg (or (plist-get hp :ink-1) (plist-get base :text)))
+         (accent (or (plist-get hp :accent) (plist-get base :accent)))
+         (accent-fg (or (plist-get hp :accent-fg) "#ffffff")))
+    (egaf--merge-plists
+     base
+     (append
+      hp
+      (list :palette 'emacs
+            :dark dark-p
+            :bg bg
+            :bg-subtle (or (plist-get hp :surface-1) bg)
+            :surface (or (plist-get hp :surface-1) bg)
+            :surface-2 (plist-get hp :surface-2)
+            :surface-hover (or (plist-get hp :hover) (plist-get hp :surface-2))
+            :surface-active (or (plist-get hp :select) (plist-get hp :surface-3))
+            :surface-elevated (or (plist-get hp :surface-2) bg)
+            :surface-chrome (or (plist-get hp :surface-chrome)
+                                (plist-get hp :surface-1)
+                                bg)
+            :border-chrome (plist-get hp :border-subtle)
+            :track (or (plist-get hp :track) (plist-get hp :border))
+            :input-bg (or (plist-get hp :sunken) (plist-get hp :surface-1) bg)
+            :border (plist-get hp :border)
+            :border-subtle (plist-get hp :border-subtle)
+            :border-strong (plist-get hp :border-strong)
+            :border-focus accent
+            :text fg
+            :text-secondary (egaf-color-mix fg bg 0.22)
+            :text-muted (plist-get hp :ink-2)
+            :text-subtle (plist-get hp :ink-3)
+            :text-inverse bg
+            :accent accent
+            :accent-hover (egaf-color-mix accent (if dark-p "#ffffff" "#000000") 0.14)
+            :accent-soft (plist-get hp :accent-soft)
+            :accent-border (plist-get hp :accent-border)
+            :accent-text accent-fg
+            :cta-bg accent
+            :cta-hover (egaf-color-mix accent (if dark-p "#ffffff" "#000000") 0.12)
+            :cta-active (egaf-color-mix accent "#000000" 0.16)
+            :cta-text accent-fg
+            :success (plist-get hp :ok)
+            :success-soft (plist-get hp :ok-soft)
+            :warning (plist-get hp :warn)
+            :warning-soft (plist-get hp :warn-soft)
+            :danger (plist-get hp :danger)
+            :danger-soft (plist-get hp :danger-soft))))))
+
+(defvar egaf--style-registry (make-hash-table :test #'eq)
+  "Registry of user-defined EGAF style presets (`NAME -> SPEC-PLIST').")
+
+(defun egaf--aesthetic-tokens (aesthetic dark-p mono-font)
+  "Return structural & material tokens for AESTHETIC under DARK-P."
+  (pcase aesthetic
+    ('editorial
+     (if dark-p
+         (list :aesthetic 'editorial
+               :font-sans "Georgia"
+               :bg "#161412" :bg-subtle "#1d1a17"
+               :surface "#211e1a" :surface-2 "#2b2621"
+               :surface-hover "#352f29" :surface-active "#403830"
+               :surface-elevated "#28231e" :input-bg "#141210"
+               :border "#38312a" :border-subtle "#2c2620" :border-strong "#574c41"
+               :text "#f5efe6" :text-secondary "#d6cbbd"
+               :text-muted "#9c8f80" :text-subtle "#73685c"
+               :accent "#e07a5f" :accent-hover "#eb947d"
+               :accent-soft "#36221d" :accent-border "#784133"
+               :cta-bg "#f5efe6" :cta-hover "#ffffff" :cta-text "#161412"
+               :radius-xs 2.0 :radius-sm 3.0 :radius-md 4.0 :radius-lg 6.0 :radius-xl 8.0
+               :radius-control 4.0 :radius-card 6.0 :radius-badge 4.0 :radius-toggle 999.0
+               :border-width 1.0 :card-border-width 1.0
+               :shadow-card nil :shadow-modal 'md :density 1.08)
+       (list :aesthetic 'editorial
+             :font-sans "Georgia"
+             :bg "#fbf8f1" :bg-subtle "#f3eee3"
+             :surface "#fffdf9" :surface-2 "#efe9dc"
+             :surface-hover "#e5decb" :surface-active "#d8cfb8"
+             :surface-elevated "#fffdf9" :input-bg "#fffdf9"
+             :border "#ded6c6" :border-subtle "#ebe5d8" :border-strong "#a89d89"
+             :text "#1c1917" :text-secondary "#44403c"
+             :text-muted "#78716c" :text-subtle "#a8a29e"
+             :accent "#b84a27" :accent-hover "#96391b"
+             :accent-soft "#f9e6de" :accent-border "#dfa08a"
+             :cta-bg "#1c1917" :cta-hover "#292524" :cta-text "#fbf8f1"
+             :radius-xs 2.0 :radius-sm 3.0 :radius-md 4.0 :radius-lg 6.0 :radius-xl 8.0
+             :radius-control 4.0 :radius-card 6.0 :radius-badge 4.0 :radius-toggle 999.0
+             :border-width 1.0 :card-border-width 1.0
+             :shadow-card nil :shadow-modal 'md :density 1.08)))
+    ('brutalist
+     (if dark-p
+         (list :aesthetic 'brutalist
+               :bg "#121212" :bg-subtle "#1a1a1a"
+               :surface "#1e1e1e" :surface-2 "#2a2a2a"
+               :surface-hover "#333333" :surface-active "#404040"
+               :surface-elevated "#242424" :input-bg "#0a0a0a"
+               :border "#f4f4f0" :border-subtle "#525252" :border-strong "#ffffff"
+               :border-focus "#facc15"
+               :text "#ffffff" :text-secondary "#e5e5e5"
+               :text-muted "#a3a3a3" :text-subtle "#737373"
+               :accent "#facc15" :accent-hover "#fde047"
+               :accent-soft "#3b3208" :accent-border "#facc15" :accent-text "#0a0a0a"
+               :cta-bg "#facc15" :cta-hover "#fde047" :cta-active "#eab308" :cta-text "#0a0a0a"
+               :radius-xs 0.0 :radius-sm 0.0 :radius-md 0.0 :radius-lg 0.0 :radius-xl 0.0
+               :radius-control 0.0 :radius-card 0.0 :radius-badge 0.0 :radius-toggle 0.0
+               :border-width 2.0 :card-border-width 2.0 :selected-border-width 3.0
+               :shadow-card '(:blur 0.0 :dx 4.0 :dy 4.0 :color "#facc15")
+               :shadow-button '(:blur 0.0 :dx 2.0 :dy 2.0 :color "#f4f4f0")
+               :shadow-popover '(:blur 0.0 :dx 4.0 :dy 4.0 :color "#facc15")
+               :shadow-modal '(:blur 0.0 :dx 6.0 :dy 6.0 :color "#facc15")
+               :density 1.0)
+       (list :aesthetic 'brutalist
+             :bg "#f4f0e6" :bg-subtle "#eae4d3"
+             :surface "#ffffff" :surface-2 "#e8e2d2"
+             :surface-hover "#fde047" :surface-active "#facc15"
+             :surface-elevated "#ffffff" :input-bg "#ffffff"
+             :border "#09090b" :border-subtle "#3f3f46" :border-strong "#09090b"
+             :border-focus "#ea580c"
+             :text "#09090b" :text-secondary "#18181b"
+             :text-muted "#52525b" :text-subtle "#71717a"
+             :accent "#ea580c" :accent-hover "#c2410c"
+             :accent-soft "#ffedd5" :accent-border "#09090b" :accent-text "#ffffff"
+             :cta-bg "#facc15" :cta-hover "#fde047" :cta-active "#eab308" :cta-text "#09090b"
+             :radius-xs 0.0 :radius-sm 0.0 :radius-md 0.0 :radius-lg 0.0 :radius-xl 0.0
+             :radius-control 0.0 :radius-card 0.0 :radius-badge 0.0 :radius-toggle 0.0
+             :border-width 2.0 :card-border-width 2.0 :selected-border-width 3.0
+             :shadow-card '(:blur 0.0 :dx 4.0 :dy 4.0 :color "#09090b")
+             :shadow-button '(:blur 0.0 :dx 2.0 :dy 2.0 :color "#09090b")
+             :shadow-popover '(:blur 0.0 :dx 4.0 :dy 4.0 :color "#09090b")
+             :shadow-modal '(:blur 0.0 :dx 6.0 :dy 6.0 :color "#09090b")
+             :density 1.0)))
+    ('terminal
+     (let ((mfont (or mono-font "Menlo")))
+       (list :aesthetic 'terminal
+             :font-sans mfont :font-mono mfont :mono-all t
+             :bg (if dark-p "#050a08" "#f2f7f4")
+             :bg-subtle (if dark-p "#08120e" "#e4efe9")
+             :surface (if dark-p "#0a1611" "#ffffff")
+             :surface-2 (if dark-p "#10241b" "#d9ebe1")
+             :surface-hover (if dark-p "#163326" "#c6e2d3")
+             :surface-active (if dark-p "#1e4635" "#b0d5c1")
+             :surface-elevated (if dark-p "#0d1d16" "#ffffff")
+             :input-bg (if dark-p "#030705" "#ffffff")
+             :border (if dark-p "#1d4a36" "#7fa893")
+             :border-subtle (if dark-p "#122e22" "#b7d1c3")
+             :border-strong (if dark-p "#22c55e" "#15803d")
+             :border-focus (if dark-p "#4ade80" "#15803d")
+             :text (if dark-p "#d1fae5" "#062c1b")
+             :text-secondary (if dark-p "#86efac" "#14532d")
+             :text-muted (if dark-p "#4d9c70" "#3f7a5a")
+             :text-subtle (if dark-p "#2e6b49" "#6ea186")
+             :accent (if dark-p "#22c55e" "#15803d")
+             :accent-hover (if dark-p "#4ade80" "#166534")
+             :accent-soft (if dark-p "#0d2e1e" "#dcfce7")
+             :accent-border (if dark-p "#22c55e" "#15803d")
+             :accent-text (if dark-p "#050a08" "#ffffff")
+             :cta-bg (if dark-p "#22c55e" "#15803d")
+             :cta-hover (if dark-p "#4ade80" "#166534")
+             :cta-active (if dark-p "#16a34a" "#14532d")
+             :cta-text (if dark-p "#050a08" "#ffffff")
+             :radius-xs 0.0 :radius-sm 0.0 :radius-md 0.0 :radius-lg 0.0 :radius-xl 0.0
+             :radius-control 0.0 :radius-card 0.0 :radius-badge 0.0 :radius-toggle 0.0
+             :border-width 1.0 :card-border-width 1.0
+             :shadow-card nil :shadow-modal nil :shadow-button nil :density 0.88)))
+    (_
+     (list :aesthetic 'modern))))
+
+(cl-defun egaf-register-style (name &key (extends 'modern) palette tokens render-overrides)
+  "Register a custom reusable style preset NAME in `egaf'.
+EXTENDS names a parent aesthetic (`modern', `editorial', `brutalist',
+`terminal', or another registered style).  PALETTE optionally overrides the
+default color mode.  TOKENS is a plist of color/geometry overrides.
+RENDER-OVERRIDES is a plist of widget render override functions (e.g.
+`:render-button', `:render-card')."
+  (puthash name
+           (list :name name
+                 :extends extends
+                 :palette palette
+                 :tokens tokens
+                 :render-overrides render-overrides)
+           egaf--style-registry)
+  name)
+
+(defun egaf-style-resolve (&optional palette aesthetic overrides)
+  "Resolve PALETTE x AESTHETIC x OVERRIDES into a complete EGAF style plist.
+PALETTE is `dark', `light', `emacs', or a color plist.
+AESTHETIC is `modern', `editorial', `brutalist', `terminal', or registered."
+  (let* ((aes-spec (or aesthetic egaf-default-aesthetic 'modern))
+         (custom-reg (and (symbolp aes-spec) (gethash aes-spec egaf--style-registry)))
+         (base-aes (if custom-reg (or (plist-get custom-reg :extends) 'modern) aes-spec))
+         (pal-spec (or palette
+                       (and custom-reg (plist-get custom-reg :palette))
+                       egaf-default-palette
+                       'emacs))
+         (pal-pl
+          (cond
+           ((eq pal-spec 'light) egaf--light-palette)
+           ((eq pal-spec 'emacs) (egaf--derive-emacs-palette))
+           ((and (listp pal-spec) (keywordp (car pal-spec)))
+            (let* ((dark-p-p (not (and (plist-member pal-spec :dark)
+                                       (null (plist-get pal-spec :dark)))))
+                   (base (if dark-p-p egaf--dark-palette egaf--light-palette))
+                   (res (egaf--merge-plists base pal-spec)))
+              ;; Auto-derive harmonized interactive tokens when custom palettes
+              ;; override `:cta-bg' or `:accent' without listing every derived shade.
+              (when (and (plist-member pal-spec :cta-bg)
+                         (stringp (plist-get pal-spec :cta-bg)))
+                (let ((cbg (plist-get pal-spec :cta-bg)))
+                  (unless (plist-member pal-spec :cta-hover)
+                    (setq res (plist-put res :cta-hover
+                                         (egaf-color-mix cbg (if dark-p-p "#ffffff" "#000000") 0.10))))
+                  (unless (plist-member pal-spec :cta-active)
+                    (setq res (plist-put res :cta-active
+                                         (egaf-color-mix cbg "#000000" 0.18))))))
+              (when (and (plist-member pal-spec :accent)
+                         (stringp (plist-get pal-spec :accent)))
+                (let ((acc (plist-get pal-spec :accent)))
+                  (unless (plist-member pal-spec :accent-hover)
+                    (setq res (plist-put res :accent-hover
+                                         (egaf-color-mix acc (if dark-p-p "#ffffff" "#000000") 0.12))))
+                  (unless (plist-member pal-spec :border-focus)
+                    (setq res (plist-put res :border-focus acc)))))
+              res))
+           (t egaf--dark-palette)))
+         (dark-p (plist-get pal-pl :dark))
+         (mono (or egaf-mono-font-family
+                   (let ((f (and (facep 'default)
+                                 (face-attribute 'default :family nil t))))
+                     (and (stringp f) (not (string-empty-p f)) f))))
+         (merged (egaf--merge-plists
+                  (append egaf--base-scale
+                          (list :font-sans egaf-font-family
+                                :font-mono mono))
+                  pal-pl))
+         (aes-toks (egaf--aesthetic-tokens base-aes dark-p mono)))
+    (if (eq pal-spec 'emacs)
+        (let ((geom-only nil)
+              (p aes-toks))
+          (while p
+            (let ((k (car p)) (v (cadr p)))
+              (when (memq k '(:aesthetic :radius-xs :radius-sm :radius-md :radius-lg
+                              :radius-xl :radius-control :radius-card :radius-badge
+                              :radius-toggle :border-width :card-border-width
+                              :selected-border-width :shadow-card :shadow-modal
+                              :shadow-button :density :font-sans :mono-all))
+                (setq geom-only (plist-put geom-only k v))))
+            (setq p (cddr p)))
+          (setq merged (egaf--merge-plists merged geom-only)))
+      (setq merged (egaf--merge-plists merged aes-toks)))
+    (when custom-reg
+      (setq merged (plist-put merged :aesthetic (plist-get custom-reg :name)))
+      (when-let* ((ct (plist-get custom-reg :tokens)))
+        (setq merged (egaf--merge-plists merged ct)))
+      (when-let* ((ro (plist-get custom-reg :render-overrides)))
+        (setq merged (plist-put merged :render-overrides
+                                (egaf--merge-plists
+                                 (plist-get merged :render-overrides) ro)))))
+    (if overrides
+        (egaf--merge-plists merged overrides)
+      merged)))
+
+(defun egaf-style-get (style key &optional default)
+  "Return token KEY from resolved STYLE plist, or DEFAULT if absent."
+  (let ((val (plist-get style key)))
+    (if (or val (plist-member style key)) val default)))
+
+(defun egaf-style-override (style slot)
+  "Return widget render override function for SLOT in STYLE, or nil."
+  (when-let* ((ov (plist-get style :render-overrides)))
+    (plist-get ov slot)))
+
+;;;; Mobile-to-Desktop Responsive Breakpoints
+
+(defconst egaf--breakpoint-order '(xs sm md lg xl)
+  "Ordered mobile-first responsive width breakpoint tiers.")
+
+(defun egaf-breakpoint (&optional width)
+  "Return responsive tier symbol (`xs', `sm', `md', `lg', or `xl') for WIDTH.
+When WIDTH is nil, reads the active render context viewport width.
+Tier thresholds:
+  `xs' < 480 px (mobile / narrow split)
+  `sm' 480..639 px (large mobile / compact split)
+  `md' 640..899 px (tablet / half split)
+  `lg' 900..1199 px (desktop)
+  `xl' >= 1200 px (wide desktop)."
+  (let ((w (float (or width
+                      (and (boundp 'egaf--current-context)
+                           (plist-get egaf--current-context :vw))
+                      1000.0))))
+    (cond
+     ((< w 480.0)  'xs)
+     ((< w 640.0)  'sm)
+     ((< w 900.0)  'md)
+     ((< w 1200.0) 'lg)
+     (t            'xl))))
+
+(defun egaf-responsive (spec &optional width)
+  "Resolve mobile-first responsive value from plist SPEC for WIDTH.
+SPEC maps breakpoint keywords `:xs', `:sm', `:md', `:lg', `:xl' (or `:base'
+as alias for `:xs') to values.  Returns the value at the active tier or the
+nearest smaller defined tier, falling back to the first defined tier."
+  (let* ((bp (egaf-breakpoint width))
+         (idx (or (cl-position bp egaf--breakpoint-order) 0))
+         (found nil)
+         (val nil))
+    (cl-loop for i from idx downto 0 until found do
+             (let* ((sym (nth i egaf--breakpoint-order))
+                    (kw (intern (format ":%s" sym))))
+               (cond
+                ((plist-member spec kw)
+                 (setq val (plist-get spec kw) found t))
+                ((and (= i 0) (plist-member spec :base))
+                 (setq val (plist-get spec :base) found t)))))
+    (unless found
+      (cl-loop for sym in egaf--breakpoint-order until found do
+               (let ((kw (intern (format ":%s" sym))))
+                 (when (plist-member spec kw)
+                   (setq val (plist-get spec kw) found t)))))
+    val))
+
+(provide 'egaf-style)
+;;; egaf-style.el ends here
