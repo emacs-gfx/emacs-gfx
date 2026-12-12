@@ -104,8 +104,11 @@
   "Write OBJ as valid UTF-8 JSON to PATH without coding-system prompts."
   (let ((dir (file-name-directory path)))
     (when dir (make-directory dir t)))
-  (let ((coding-system-for-write 'binary)
-        (bytes (json-serialize obj)))
+  (let* ((raw (json-serialize obj))
+         (bytes (if (multibyte-string-p raw)
+                    (encode-coding-string raw 'utf-8)
+                  raw))
+         (coding-system-for-write 'binary))
     (with-temp-buffer
       (set-buffer-multibyte nil)
       (insert bytes)
@@ -115,12 +118,13 @@
   "Safely parse JSON file at PATH as a plist/list structure, or nil."
   (when (and (stringp path) (file-readable-p path))
     (condition-case nil
-        (with-temp-buffer
-          (insert-file-contents path)
-          (json-parse-buffer :object-type 'plist
-                             :array-type 'list
-                             :null-object nil
-                             :false-object nil))
+        (let ((coding-system-for-read 'utf-8))
+          (with-temp-buffer
+            (insert-file-contents path)
+            (json-parse-buffer :object-type 'plist
+                               :array-type 'list
+                               :null-object nil
+                               :false-object nil)))
       (error nil))))
 
 (defun egaf-netease-api--worker-path ()
