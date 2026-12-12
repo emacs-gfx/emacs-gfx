@@ -4,6 +4,10 @@ All notable changes to `egfx` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux GTK3 native container (`egfx_host_linux.c`): wrap the provider `GtkBox` inside a `HAS_WINDOW` `GtkEventBox` (`h->gtk_frame`) so embedded GTK3 widgets (such as `WebKitWebView`) receive `(0, 0)` allocation inside their own `GdkWindow` origin instead of inheriting split-window/header-line offsets, while preserving `egfx_host_get_raw_handle` ABI compatibility and floating child-frame occlusion hole-punching.
+
 ## [0.1.8] - 2026-12-11
 
 ### Changed

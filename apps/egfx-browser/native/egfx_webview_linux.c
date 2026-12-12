@@ -31,6 +31,9 @@
 
 enum {
 	EGFX_G_SIGNAL_MATCH_DATA = 1 << 4,
+	EGFX_G_CONNECT_AFTER     = 1 << 0,
+	EGFX_PANGO_ATTR_UNDERLINE       = 11,
+	EGFX_PANGO_ATTR_UNDERLINE_COLOR = 18,
 	EGFX_GDK_SHIFT_MASK      = 1 << 0,
 	EGFX_GDK_CONTROL_MASK    = 1 << 2,
 	EGFX_GDK_MOD1_MASK       = 1 << 3,
@@ -100,6 +103,77 @@ typedef struct {
 	egfx_gtype_class_t *g_class;
 } egfx_gtype_instance_t;
 
+typedef struct {
+	int x;
+	int y;
+	int width;
+	int height;
+} egfx_gdk_rect_t;
+
+typedef struct {
+	double red;
+	double green;
+	double blue;
+	double alpha;
+} egfx_gdk_rgba_t;
+
+typedef struct {
+	size_t      type;
+	const char *type_name;
+	uint32_t    class_size;
+	uint32_t    instance_size;
+} egfx_gtype_query_t;
+
+typedef struct {
+	const void  *klass;
+	unsigned int start_index;
+	unsigned int end_index;
+} egfx_pango_attr_t;
+
+typedef struct {
+	egfx_pango_attr_t attr;
+	uint16_t          red;
+	uint16_t          green;
+	uint16_t          blue;
+} egfx_pango_attr_color_t;
+
+typedef struct {
+	size_t g_type;
+	void  *construct_properties;
+	void  *(*constructor)(size_t, unsigned int, void *);
+	void   (*set_property)(void *, unsigned int, const void *, void *);
+	void   (*get_property)(void *, unsigned int, void *, void *);
+	void   (*dispose)(void *);
+	void   (*finalize)(void *);
+	void   (*dispatch_properties_changed)(void *, unsigned int, void **);
+	void   (*notify)(void *, void *);
+	void   (*constructed)(void *);
+	size_t flags;
+	size_t n_construct_properties;
+	void  *pspecs;
+	size_t n_pspecs;
+	void  *pdummy[3];
+} egfx_gobject_class_t;
+
+typedef struct {
+	/* Signals */
+	void (*preedit_started)(void *context);
+	void (*preedit_changed)(void *context);
+	void (*preedit_finished)(void *context);
+	void (*committed)(void *context, const char *text);
+	void (*delete_surrounding)(void *context, int offset, unsigned int n_chars);
+	/* Virtual functions */
+	void (*set_enable_preedit)(void *context, int enabled);
+	void (*get_preedit)(void *context, char **text, void **underlines, unsigned int *cursor_offset);
+	int  (*filter_key_event)(void *context, void *key_event);
+	void (*notify_focus_in)(void *context);
+	void (*notify_focus_out)(void *context);
+	void (*notify_cursor_area)(void *context, int x, int y, int width, int height);
+	void (*notify_surrounding)(void *context, const char *text, unsigned int length,
+	                           unsigned int cursor_index, unsigned int selection_index);
+	void (*reset)(void *context);
+} egfx_wk_im_vtable_t;
+
 typedef void (*egfx_g_async_ready_cb)(void *source_object, void *res, void *user_data);
 
 typedef struct {
@@ -109,6 +183,8 @@ typedef struct {
 	void *lib_wk;
 	void *lib_jsc;
 	void *lib_gtk;
+	void *lib_gdk;
+	void *lib_pango;
 	void *lib_gobj;
 	void *lib_glib;
 	void *lib_cairo;
@@ -116,12 +192,15 @@ typedef struct {
 
 	/* GLib / GObject */
 	void          (*g_free)(void *mem);
+	char         *(*g_strdup)(const char *str);
 	void         *(*g_list_prepend)(void *list, void *data);
 	void          (*g_list_free)(void *list);
 	void          (*g_list_free_full)(void *list, void (*free_func)(void *));
 	int64_t       (*g_date_time_to_unix)(void *dt);
 	void         *(*g_bytes_new)(const void *data, size_t size);
 	void          (*g_bytes_unref)(void *bytes);
+	size_t        (*g_object_get_type)(void);
+	void         *(*g_object_new)(size_t object_type, const char *first_prop, ...);
 	void         *(*g_object_ref)(void *obj);
 	void          (*g_object_unref)(void *obj);
 	void          (*g_object_set)(void *obj, const char *first_prop, ...);
@@ -130,6 +209,15 @@ typedef struct {
 	int           (*g_mkdir_with_parents)(const char *path, int mode);
 	char         *(*g_filename_to_uri)(const char *filename, const char *hostname, egfx_gerror_t **err);
 	const char   *(*g_type_name)(size_t type);
+	void          (*g_type_query)(size_t type, egfx_gtype_query_t *query);
+	size_t        (*g_type_register_static_simple)(size_t parent_type, const char *type_name,
+	                                               unsigned int class_size,
+	                                               void (*class_init)(void *, void *),
+	                                               unsigned int instance_size,
+	                                               void (*instance_init)(void *, void *),
+	                                               int flags);
+	void         *(*g_type_class_peek_parent)(void *g_class);
+	void          (*g_signal_emit_by_name)(void *instance, const char *detailed_signal, ...);
 	unsigned long (*g_signal_connect_data)(void *instance, const char *detailed_signal,
 	                                       void *c_handler, void *data,
 	                                       void *destroy_data, int connect_flags);
@@ -139,7 +227,7 @@ typedef struct {
 	                                                      void *closure, void *func,
 	                                                      void *data);
 
-	/* GTK3 */
+	/* GTK3 / GDK3 / Pango */
 	void  (*gtk_box_pack_start)(void *box, void *child, int expand, int fill, unsigned int padding);
 	void  (*gtk_container_add)(void *container, void *widget);
 	void *(*gtk_window_new)(int type);
@@ -150,6 +238,27 @@ typedef struct {
 	void *(*gtk_widget_get_style_context)(void *widget);
 	void  (*gtk_style_context_add_provider)(void *ctx, void *prov, unsigned int prio);
 	int   (*gtk_widget_get_mapped)(void *widget);
+	int   (*gtk_widget_get_realized)(void *widget);
+	void *(*gtk_widget_get_window)(void *widget);
+	void  (*gtk_widget_get_allocation)(void *widget, egfx_gdk_rect_t *alloc);
+	int   (*gtk_widget_get_can_focus)(void *widget);
+	void  (*gdk_window_get_position)(void *window, int *x, int *y);
+	void *(*gtk_im_multicontext_new)(void);
+	void  (*gtk_im_context_set_client_window)(void *ctx, void *gdk_win);
+	void  (*gtk_im_context_set_use_preedit)(void *ctx, int use_preedit);
+	void  (*gtk_im_context_get_preedit_string)(void *ctx, char **str, void **attrs, int *cursor_pos);
+	int   (*gtk_im_context_filter_keypress)(void *ctx, void *ev);
+	void  (*gtk_im_context_focus_in)(void *ctx);
+	void  (*gtk_im_context_focus_out)(void *ctx);
+	void  (*gtk_im_context_set_cursor_location)(void *ctx, const egfx_gdk_rect_t *area);
+	void  (*gtk_im_context_set_surrounding)(void *ctx, const char *text, int len, int cursor_index);
+	void  (*gtk_im_context_reset)(void *ctx);
+	void *(*pango_attr_list_get_iterator)(void *list);
+	void  (*pango_attr_list_unref)(void *list);
+	void *(*pango_attr_iterator_get)(void *iter, int type);
+	void  (*pango_attr_iterator_range)(void *iter, int *start, int *end);
+	int   (*pango_attr_iterator_next)(void *iter);
+	void  (*pango_attr_iterator_destroy)(void *iter);
 	void  (*gtk_window_set_title)(void *window, const char *title);
 	void  (*gtk_window_set_default_size)(void *window, int width, int height);
 	void  (*gtk_window_set_keep_above)(void *window, int setting);
@@ -336,6 +445,14 @@ typedef struct {
 	int  (*wk_get_muted)(void *wv);
 	int  (*wk_is_playing_audio)(void *wv);
 
+	/* Input Method Context (WebKitGTK 2.28+) */
+	void         (*wk_view_set_im_ctx)(void *wv, void *ctx);
+	size_t       (*wk_im_ctx_get_type)(void);
+	int          (*wk_im_ctx_get_purpose)(void *ctx);
+	unsigned int (*wk_im_ctx_get_hints)(void *ctx);
+	void        *(*wk_im_underline_new)(unsigned int start_offset, unsigned int end_offset);
+	void         (*wk_im_underline_set_color)(void *underline, const egfx_gdk_rgba_t *rgba);
+
 	/* JS eval: modern (WebKitGTK 2.40+) + legacy fallback */
 	void  (*wk_eval_js)(void *wv, const char *script, ptrdiff_t len,
 	                    const char *world, const char *src_uri,
@@ -431,6 +548,8 @@ wk_ensure_loaded (void)
 	                            : "libjavascriptcoregtk-4.0.so.18",
 	                      RTLD_LAZY | RTLD_LOCAL);
 	g_wk.lib_gtk   = dlopen("libgtk-3.so.0", RTLD_LAZY | RTLD_LOCAL);
+	g_wk.lib_gdk   = dlopen("libgdk-3.so.0", RTLD_LAZY | RTLD_LOCAL);
+	g_wk.lib_pango = dlopen("libpango-1.0.so.0", RTLD_LAZY | RTLD_LOCAL);
 	g_wk.lib_gobj  = dlopen("libgobject-2.0.so.0", RTLD_LAZY | RTLD_LOCAL);
 	g_wk.lib_glib  = dlopen("libglib-2.0.so.0", RTLD_LAZY | RTLD_LOCAL);
 	g_wk.lib_cairo = dlopen("libcairo.so.2", RTLD_LAZY | RTLD_LOCAL);
@@ -448,12 +567,15 @@ wk_ensure_loaded (void)
 	(*(void **) (&g_wk.field) = wk_sym(lib1, lib2, sym))
 
 	REQ(g_free, g_wk.lib_glib, NULL, "g_free");
+	OPT(g_strdup, g_wk.lib_glib, NULL, "g_strdup");
 	OPT(g_list_prepend, g_wk.lib_glib, NULL, "g_list_prepend");
 	OPT(g_list_free, g_wk.lib_glib, NULL, "g_list_free");
 	OPT(g_list_free_full, g_wk.lib_glib, NULL, "g_list_free_full");
 	OPT(g_date_time_to_unix, g_wk.lib_glib, NULL, "g_date_time_to_unix");
 	OPT(g_bytes_new, g_wk.lib_glib, NULL, "g_bytes_new");
 	OPT(g_bytes_unref, g_wk.lib_glib, NULL, "g_bytes_unref");
+	OPT(g_object_get_type, g_wk.lib_gobj, NULL, "g_object_get_type");
+	OPT(g_object_new, g_wk.lib_gobj, NULL, "g_object_new");
 	OPT(g_object_ref, g_wk.lib_gobj, NULL, "g_object_ref");
 	REQ(g_object_unref, g_wk.lib_gobj, NULL, "g_object_unref");
 	OPT(g_object_set, g_wk.lib_gobj, NULL, "g_object_set");
@@ -462,6 +584,10 @@ wk_ensure_loaded (void)
 	OPT(g_mkdir_with_parents, g_wk.lib_glib, NULL, "g_mkdir_with_parents");
 	OPT(g_filename_to_uri, g_wk.lib_glib, NULL, "g_filename_to_uri");
 	OPT(g_type_name, g_wk.lib_gobj, NULL, "g_type_name");
+	OPT(g_type_query, g_wk.lib_gobj, NULL, "g_type_query");
+	OPT(g_type_register_static_simple, g_wk.lib_gobj, NULL, "g_type_register_static_simple");
+	OPT(g_type_class_peek_parent, g_wk.lib_gobj, NULL, "g_type_class_peek_parent");
+	OPT(g_signal_emit_by_name, g_wk.lib_gobj, NULL, "g_signal_emit_by_name");
 	REQ(g_signal_connect_data, g_wk.lib_gobj, NULL, "g_signal_connect_data");
 	REQ(g_signal_handlers_disconnect_matched, g_wk.lib_gobj, NULL,
 	    "g_signal_handlers_disconnect_matched");
@@ -475,6 +601,27 @@ wk_ensure_loaded (void)
 	OPT(gtk_widget_get_style_context, g_wk.lib_gtk, NULL, "gtk_widget_get_style_context");
 	OPT(gtk_style_context_add_provider, g_wk.lib_gtk, NULL, "gtk_style_context_add_provider");
 	OPT(gtk_widget_get_mapped, g_wk.lib_gtk, NULL, "gtk_widget_get_mapped");
+	OPT(gtk_widget_get_realized, g_wk.lib_gtk, NULL, "gtk_widget_get_realized");
+	OPT(gtk_widget_get_window, g_wk.lib_gtk, NULL, "gtk_widget_get_window");
+	OPT(gtk_widget_get_allocation, g_wk.lib_gtk, NULL, "gtk_widget_get_allocation");
+	OPT(gtk_widget_get_can_focus, g_wk.lib_gtk, NULL, "gtk_widget_get_can_focus");
+	OPT(gdk_window_get_position, g_wk.lib_gdk, g_wk.lib_gtk, "gdk_window_get_position");
+	OPT(gtk_im_multicontext_new, g_wk.lib_gtk, NULL, "gtk_im_multicontext_new");
+	OPT(gtk_im_context_set_client_window, g_wk.lib_gtk, NULL, "gtk_im_context_set_client_window");
+	OPT(gtk_im_context_set_use_preedit, g_wk.lib_gtk, NULL, "gtk_im_context_set_use_preedit");
+	OPT(gtk_im_context_get_preedit_string, g_wk.lib_gtk, NULL, "gtk_im_context_get_preedit_string");
+	OPT(gtk_im_context_filter_keypress, g_wk.lib_gtk, NULL, "gtk_im_context_filter_keypress");
+	OPT(gtk_im_context_focus_in, g_wk.lib_gtk, NULL, "gtk_im_context_focus_in");
+	OPT(gtk_im_context_focus_out, g_wk.lib_gtk, NULL, "gtk_im_context_focus_out");
+	OPT(gtk_im_context_set_cursor_location, g_wk.lib_gtk, NULL, "gtk_im_context_set_cursor_location");
+	OPT(gtk_im_context_set_surrounding, g_wk.lib_gtk, NULL, "gtk_im_context_set_surrounding");
+	OPT(gtk_im_context_reset, g_wk.lib_gtk, NULL, "gtk_im_context_reset");
+	OPT(pango_attr_list_get_iterator, g_wk.lib_pango, NULL, "pango_attr_list_get_iterator");
+	OPT(pango_attr_list_unref, g_wk.lib_pango, NULL, "pango_attr_list_unref");
+	OPT(pango_attr_iterator_get, g_wk.lib_pango, NULL, "pango_attr_iterator_get");
+	OPT(pango_attr_iterator_range, g_wk.lib_pango, NULL, "pango_attr_iterator_range");
+	OPT(pango_attr_iterator_next, g_wk.lib_pango, NULL, "pango_attr_iterator_next");
+	OPT(pango_attr_iterator_destroy, g_wk.lib_pango, NULL, "pango_attr_iterator_destroy");
 	OPT(gtk_window_set_title, g_wk.lib_gtk, NULL, "gtk_window_set_title");
 	OPT(gtk_window_set_default_size, g_wk.lib_gtk, NULL, "gtk_window_set_default_size");
 	OPT(gtk_window_set_keep_above, g_wk.lib_gtk, NULL, "gtk_window_set_keep_above");
@@ -640,6 +787,13 @@ wk_ensure_loaded (void)
 	OPT(wk_get_muted, g_wk.lib_wk, NULL, "webkit_web_view_get_is_muted");
 	OPT(wk_is_playing_audio, g_wk.lib_wk, NULL, "webkit_web_view_is_playing_audio");
 
+	OPT(wk_view_set_im_ctx, g_wk.lib_wk, NULL, "webkit_web_view_set_input_method_context");
+	OPT(wk_im_ctx_get_type, g_wk.lib_wk, NULL, "webkit_input_method_context_get_type");
+	OPT(wk_im_ctx_get_purpose, g_wk.lib_wk, NULL, "webkit_input_method_context_get_input_purpose");
+	OPT(wk_im_ctx_get_hints, g_wk.lib_wk, NULL, "webkit_input_method_context_get_input_hints");
+	OPT(wk_im_underline_new, g_wk.lib_wk, NULL, "webkit_input_method_underline_new");
+	OPT(wk_im_underline_set_color, g_wk.lib_wk, NULL, "webkit_input_method_underline_set_color");
+
 	OPT(wk_eval_js, g_wk.lib_wk, NULL, "webkit_web_view_evaluate_javascript");
 	OPT(wk_eval_js_finish, g_wk.lib_wk, NULL, "webkit_web_view_evaluate_javascript_finish");
 	OPT(wk_run_js, g_wk.lib_wk, NULL, "webkit_web_view_run_javascript");
@@ -720,6 +874,13 @@ struct egfx_wv {
 	void               *gtk_box;
 	void               *box_css_provider;
 	void               *webview;
+	void               *im_ctx;
+	bool                dom_caret_valid;
+	int                 dom_caret_x;
+	int                 dom_caret_y;
+	int                 dom_caret_w;
+	int                 dom_caret_h;
+	int                 dom_caret_vw;
 	char                color_scheme[16];
 	egfx_wv_scheme_policy_t scheme_policy;
 	void               *doc_pip_win;
@@ -769,6 +930,10 @@ static bool lx_wv_is_live (egfx_wv_t *wv);
 static void lx_set_gtk_prefer_dark (const char *scheme);
 static void lx_set_box_bg (egfx_wv_t *wv, const char *scheme);
 static void sig_webview_map (void *obj, void *data);
+static void lx_im_attach (egfx_wv_t *wv);
+static void lx_im_detach (egfx_wv_t *wv);
+static void lx_im_sync_client_window (egfx_wv_t *wv, bool realized);
+static void lx_im_push_cursor_location (egfx_wv_t *wv, bool force);
 
 typedef struct {
 	egfx_wv_t *wv;
@@ -874,21 +1039,587 @@ lx_dl_remove_and_free (lx_download_t *d)
 	free(d);
 }
 
+static void *
+lx_find_emacs_ancestor (egfx_wv_t *wv)
+{
+	if (!wv || !wv->gtk_box || !g_wk.gtk_widget_get_parent)
+		return NULL;
+	void *p = g_wk.gtk_widget_get_parent(wv->gtk_box);
+	void *fallback = NULL;
+	for (int depth = 0; p && depth < 12; depth++) {
+		if (g_wk.gtk_widget_get_can_focus && g_wk.gtk_widget_get_can_focus(p))
+			return p;
+		if (!fallback) {
+			const char *tn = NULL;
+			if (g_wk.g_type_name) {
+				egfx_gtype_instance_t *inst = (egfx_gtype_instance_t *) p;
+				if (inst->g_class && inst->g_class->g_type)
+					tn = g_wk.g_type_name(inst->g_class->g_type);
+			}
+			if (!tn || strcmp(tn, "GtkEventBox") != 0)
+				fallback = p;
+		}
+		p = g_wk.gtk_widget_get_parent(p);
+	}
+	return fallback ? fallback : g_wk.gtk_widget_get_parent(wv->gtk_box);
+}
+
 static void
 lx_restore_emacs_focus (egfx_wv_t *wv)
 {
 	if (!wv || !wv->gtk_box)
 		return;
-	void *par = g_wk.gtk_widget_get_parent(wv->gtk_box);
-	if (par) {
-		g_wk.gtk_widget_grab_focus(par);
-		return;
+	void *target = lx_find_emacs_ancestor(wv);
+	if (target) {
+		g_wk.gtk_widget_grab_focus(target);
+		bool still_here = (wv->webview && g_wk.gtk_widget_has_focus(wv->webview))
+			|| (wv->inspector_view && g_wk.gtk_widget_has_focus(wv->inspector_view));
+		if (!still_here)
+			return;
 	}
 	if (g_wk.gtk_widget_get_toplevel && g_wk.gtk_window_set_focus) {
 		void *top = g_wk.gtk_widget_get_toplevel(wv->gtk_box);
 		if (top)
 			g_wk.gtk_window_set_focus(top, NULL);
 	}
+}
+
+/* -------------------------------------------------------------------------
+   Custom WebKitInputMethodContext subclass (viewport-accurate IME caret)
+   ------------------------------------------------------------------------- */
+
+typedef struct {
+	egfx_wv_t        *wv;
+	void             *gtk_im;
+	void             *client_win;
+	char             *surrounding_text;
+	size_t            surrounding_len;
+	unsigned int      surrounding_cursor;
+	bool              im_focused;
+	bool              has_wk_rect;
+	int               wk_x;
+	int               wk_y;
+	int               wk_w;
+	int               wk_h;
+	bool              has_sent_rect;
+	egfx_wv_im_rect_t last_sent_rect;
+} lx_im_priv_t;
+
+static size_t   g_im_type = 0;
+static uint32_t g_im_vtable_offset = 0;
+static uint32_t g_im_priv_offset = 0;
+static void    *g_im_parent_class = NULL;
+static bool     g_im_has_gobj_finalize = false;
+
+static inline lx_im_priv_t *
+lx_im_priv (void *ctx)
+{
+	return (lx_im_priv_t *) ((char *) ctx + g_im_priv_offset);
+}
+
+static int
+lx_to_gtk_input_purpose (int wk_purpose)
+{
+	switch (wk_purpose) {
+	case 1: return 2; /* DIGITS */
+	case 2: return 3; /* NUMBER */
+	case 3: return 4; /* PHONE */
+	case 4: return 5; /* URL */
+	case 5: return 6; /* EMAIL */
+	case 6: return 8; /* PASSWORD */
+	default: return 0; /* FREE_FORM / SEARCH */
+	}
+}
+
+static unsigned int
+lx_to_gtk_input_hints (unsigned int wk_hints)
+{
+	unsigned int gh = (wk_hints & (1u << 0)) ? (1u << 0) : (1u << 1);
+	if (wk_hints & (1u << 1)) gh |= (1u << 3); /* LOWERCASE */
+	if (wk_hints & (1u << 2)) gh |= (1u << 4); /* UPPERCASE_CHARS */
+	if (wk_hints & (1u << 3)) gh |= (1u << 5); /* UPPERCASE_WORDS */
+	if (wk_hints & (1u << 4)) gh |= (1u << 6); /* UPPERCASE_SENTENCES */
+	if (wk_hints & (1u << 5)) gh |= (1u << 7); /* INHIBIT_OSK */
+	return gh;
+}
+
+static void
+lx_im_sync_purpose (void *im_ctx, void *pspec, void *data)
+{
+	(void) pspec; (void) data;
+	lx_im_priv_t *priv = lx_im_priv(im_ctx);
+	if (!priv || !priv->gtk_im || !g_wk.g_object_set || !g_wk.wk_im_ctx_get_purpose)
+		return;
+	int gp = lx_to_gtk_input_purpose(g_wk.wk_im_ctx_get_purpose(im_ctx));
+	g_wk.g_object_set(priv->gtk_im, "input-purpose", gp, (char *) NULL);
+}
+
+static void
+lx_im_sync_hints (void *im_ctx, void *pspec, void *data)
+{
+	(void) pspec; (void) data;
+	lx_im_priv_t *priv = lx_im_priv(im_ctx);
+	if (!priv || !priv->gtk_im || !g_wk.g_object_set || !g_wk.wk_im_ctx_get_hints)
+		return;
+	unsigned int gh = lx_to_gtk_input_hints(g_wk.wk_im_ctx_get_hints(im_ctx));
+	g_wk.g_object_set(priv->gtk_im, "input-hints", gh, (char *) NULL);
+}
+
+static void
+sig_im_preedit_start (void *gtk_im, void *data)
+{
+	(void) gtk_im;
+	if (data && g_wk.g_signal_emit_by_name)
+		g_wk.g_signal_emit_by_name(data, "preedit-started");
+}
+
+static void
+sig_im_preedit_changed (void *gtk_im, void *data)
+{
+	(void) gtk_im;
+	if (data && g_wk.g_signal_emit_by_name)
+		g_wk.g_signal_emit_by_name(data, "preedit-changed");
+}
+
+static void
+sig_im_preedit_end (void *gtk_im, void *data)
+{
+	(void) gtk_im;
+	if (data && g_wk.g_signal_emit_by_name)
+		g_wk.g_signal_emit_by_name(data, "preedit-finished");
+}
+
+static void
+sig_im_commit (void *gtk_im, const char *text, void *data)
+{
+	(void) gtk_im;
+	if (data && g_wk.g_signal_emit_by_name)
+		g_wk.g_signal_emit_by_name(data, "committed", text ? text : "");
+}
+
+static int
+sig_im_retrieve_surrounding (void *gtk_im, void *data)
+{
+	lx_im_priv_t *priv = data ? lx_im_priv(data) : NULL;
+	if (!priv || !gtk_im || !g_wk.gtk_im_context_set_surrounding)
+		return 0;
+	const char *txt = priv->surrounding_text ? priv->surrounding_text : "";
+	g_wk.gtk_im_context_set_surrounding(gtk_im, txt,
+	                                    (int) priv->surrounding_len,
+	                                    (int) priv->surrounding_cursor);
+	return 1;
+}
+
+static int
+sig_im_delete_surrounding (void *gtk_im, int offset, int n_chars, void *data)
+{
+	(void) gtk_im;
+	if (!data || n_chars <= 0 || !g_wk.g_signal_emit_by_name)
+		return 0;
+	g_wk.g_signal_emit_by_name(data, "delete-surrounding",
+	                           offset, (unsigned int) n_chars);
+	return 1;
+}
+
+static void
+lx_im_push_cursor_location (egfx_wv_t *wv, bool force)
+{
+	if (!wv || wv->destroyed || !wv->webview || !wv->im_ctx)
+		return;
+	lx_im_priv_t *priv = lx_im_priv(wv->im_ctx);
+	if (!priv || !priv->gtk_im || !priv->client_win)
+		return;
+	bool active = priv->im_focused
+		|| (wv->last_focused && g_wk.gtk_widget_has_focus(wv->webview));
+	if (!active)
+		return;
+	if (!wv->dom_caret_valid && !priv->has_wk_rect)
+		return;
+
+	egfx_gdk_rect_t alloc = { 0, 0, 0, 0 };
+	g_wk.gtk_widget_get_allocation(wv->webview, &alloc);
+	int gx = alloc.x, gy = alloc.y;
+	if (g_wk.gdk_window_get_position)
+		g_wk.gdk_window_get_position(priv->client_win, &gx, &gy);
+	bool gdk_at_origin = (alloc.x == 0 && alloc.y == 0) || (gx == 0 && gy == 0);
+
+	egfx_wv_im_rect_t r;
+	egfx_wv_compute_im_cursor_rect(wv->dom_caret_valid,
+	                               wv->dom_caret_x, wv->dom_caret_y,
+	                               wv->dom_caret_w, wv->dom_caret_h,
+	                               wv->dom_caret_vw,
+	                               priv->wk_x, priv->wk_y,
+	                               priv->wk_w, priv->wk_h,
+	                               alloc.x, alloc.y,
+	                               alloc.width, alloc.height,
+	                               gdk_at_origin, &r);
+	if (!force && priv->has_sent_rect
+	    && r.x == priv->last_sent_rect.x && r.y == priv->last_sent_rect.y
+	    && r.w == priv->last_sent_rect.w && r.h == priv->last_sent_rect.h)
+		return;
+	priv->has_sent_rect = true;
+	priv->last_sent_rect = r;
+
+	egfx_gdk_rect_t gr = { r.x, r.y, r.w, r.h };
+	g_wk.gtk_im_context_set_cursor_location(priv->gtk_im, &gr);
+}
+
+static void
+lx_im_set_enable_preedit (void *im_ctx, int enabled)
+{
+	lx_im_priv_t *priv = lx_im_priv(im_ctx);
+	if (priv && priv->gtk_im)
+		g_wk.gtk_im_context_set_use_preedit(priv->gtk_im, enabled);
+}
+
+static void
+lx_im_get_preedit (void *im_ctx, char **text, void **underlines, unsigned int *cursor_offset)
+{
+	lx_im_priv_t *priv = lx_im_priv(im_ctx);
+	if (!priv || !priv->gtk_im) {
+		if (text)
+			*text = g_wk.g_strdup ? g_wk.g_strdup("") : NULL;
+		if (underlines)
+			*underlines = NULL;
+		if (cursor_offset)
+			*cursor_offset = 0;
+		return;
+	}
+	void *attr_list = NULL;
+	int offset = 0;
+	g_wk.gtk_im_context_get_preedit_string(
+		priv->gtk_im, text, underlines ? &attr_list : NULL, &offset);
+	if (underlines) {
+		*underlines = NULL;
+		if (attr_list && g_wk.pango_attr_list_get_iterator
+		    && g_wk.pango_attr_iterator_get && g_wk.pango_attr_iterator_range
+		    && g_wk.pango_attr_iterator_next && g_wk.pango_attr_iterator_destroy
+		    && g_wk.wk_im_underline_new && g_wk.g_list_prepend) {
+			void *iter = g_wk.pango_attr_list_get_iterator(attr_list);
+			if (iter) {
+				do {
+					if (!g_wk.pango_attr_iterator_get(iter, EGFX_PANGO_ATTR_UNDERLINE))
+						continue;
+					int start = 0, end = 0;
+					g_wk.pango_attr_iterator_range(iter, &start, &end);
+					unsigned int us = start > 0 ? (unsigned int) start : 0u;
+					unsigned int ue = end > 0 ? (unsigned int) end : 0u;
+					void *ul = g_wk.wk_im_underline_new(us, ue);
+					if (ul) {
+						if (g_wk.wk_im_underline_set_color) {
+							egfx_pango_attr_color_t *ca = (egfx_pango_attr_color_t *)
+								g_wk.pango_attr_iterator_get(iter, EGFX_PANGO_ATTR_UNDERLINE_COLOR);
+							if (ca) {
+								egfx_gdk_rgba_t rgba = {
+									ca->red / 65535.0,
+									ca->green / 65535.0,
+									ca->blue / 65535.0,
+									1.0
+								};
+								g_wk.wk_im_underline_set_color(ul, &rgba);
+							}
+						}
+						*underlines = g_wk.g_list_prepend(*underlines, ul);
+					}
+				} while (g_wk.pango_attr_iterator_next(iter));
+				g_wk.pango_attr_iterator_destroy(iter);
+			}
+		}
+	}
+	if (attr_list && g_wk.pango_attr_list_unref)
+		g_wk.pango_attr_list_unref(attr_list);
+	if (cursor_offset)
+		*cursor_offset = offset > 0 ? (unsigned int) offset : 0u;
+}
+
+static int
+lx_im_filter_key_event (void *im_ctx, void *key_event)
+{
+	lx_im_priv_t *priv = lx_im_priv(im_ctx);
+	if (!priv || !priv->gtk_im)
+		return 0;
+	return g_wk.gtk_im_context_filter_keypress(priv->gtk_im, key_event);
+}
+
+static void
+lx_im_notify_focus_in (void *im_ctx)
+{
+	lx_im_priv_t *priv = lx_im_priv(im_ctx);
+	if (!priv || !priv->gtk_im)
+		return;
+	priv->im_focused = true;
+	priv->has_sent_rect = false;
+	g_wk.gtk_im_context_focus_in(priv->gtk_im);
+	if (priv->wv)
+		lx_im_push_cursor_location(priv->wv, true);
+}
+
+static void
+lx_im_notify_focus_out (void *im_ctx)
+{
+	lx_im_priv_t *priv = lx_im_priv(im_ctx);
+	if (!priv || !priv->gtk_im)
+		return;
+	priv->im_focused = false;
+	g_wk.gtk_im_context_focus_out(priv->gtk_im);
+}
+
+static void
+lx_im_notify_cursor_area (void *im_ctx, int x, int y, int width, int height)
+{
+	lx_im_priv_t *priv = lx_im_priv(im_ctx);
+	if (!priv || !priv->gtk_im)
+		return;
+	priv->has_wk_rect = true;
+	priv->wk_x = x;
+	priv->wk_y = y;
+	priv->wk_w = width;
+	priv->wk_h = height;
+	if (priv->wv) {
+		lx_im_push_cursor_location(priv->wv, false);
+	} else {
+		egfx_gdk_rect_t gr = { x, y, width > 0 ? width : 1, height > 0 ? height : 1 };
+		g_wk.gtk_im_context_set_cursor_location(priv->gtk_im, &gr);
+	}
+}
+
+static void
+lx_im_notify_surrounding (void *im_ctx, const char *text, unsigned int length,
+                          unsigned int cursor_index, unsigned int selection_index)
+{
+	(void) selection_index;
+	lx_im_priv_t *priv = lx_im_priv(im_ctx);
+	if (!priv)
+		return;
+	free(priv->surrounding_text);
+	priv->surrounding_text = NULL;
+	priv->surrounding_len = 0;
+	priv->surrounding_cursor = 0;
+	if (text && length > 0) {
+		char *copy = malloc((size_t) length + 1u);
+		if (copy) {
+			memcpy(copy, text, length);
+			copy[length] = '\0';
+			priv->surrounding_text = copy;
+			priv->surrounding_len = length;
+			priv->surrounding_cursor = cursor_index <= length ? cursor_index : length;
+		}
+	}
+}
+
+static void
+lx_im_reset (void *im_ctx)
+{
+	lx_im_priv_t *priv = lx_im_priv(im_ctx);
+	if (priv && priv->gtk_im)
+		g_wk.gtk_im_context_reset(priv->gtk_im);
+}
+
+static void
+lx_im_finalize (void *obj)
+{
+	lx_im_priv_t *priv = lx_im_priv(obj);
+	if (priv) {
+		if (priv->gtk_im) {
+			g_wk.g_signal_handlers_disconnect_matched(
+				priv->gtk_im, EGFX_G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, obj);
+			g_wk.gtk_im_context_set_client_window(priv->gtk_im, NULL);
+			g_wk.g_object_unref(priv->gtk_im);
+			priv->gtk_im = NULL;
+		}
+		free(priv->surrounding_text);
+		priv->surrounding_text = NULL;
+		priv->wv = NULL;
+	}
+	if (g_im_parent_class && g_im_has_gobj_finalize) {
+		egfx_gobject_class_t *pc = (egfx_gobject_class_t *) g_im_parent_class;
+		if (pc->finalize)
+			pc->finalize(obj);
+	}
+}
+
+static void
+lx_im_class_init (void *klass, void *class_data)
+{
+	(void) class_data;
+	if (g_wk.g_type_class_peek_parent)
+		g_im_parent_class = g_wk.g_type_class_peek_parent(klass);
+	if (g_im_has_gobj_finalize) {
+		egfx_gobject_class_t *oc = (egfx_gobject_class_t *) klass;
+		oc->finalize = lx_im_finalize;
+	}
+	egfx_wk_im_vtable_t *vt = (egfx_wk_im_vtable_t *) ((char *) klass + g_im_vtable_offset);
+	vt->set_enable_preedit = lx_im_set_enable_preedit;
+	vt->get_preedit        = lx_im_get_preedit;
+	vt->filter_key_event   = lx_im_filter_key_event;
+	vt->notify_focus_in    = lx_im_notify_focus_in;
+	vt->notify_focus_out   = lx_im_notify_focus_out;
+	vt->notify_cursor_area = lx_im_notify_cursor_area;
+	vt->notify_surrounding = lx_im_notify_surrounding;
+	vt->reset              = lx_im_reset;
+}
+
+static void
+lx_im_instance_init (void *instance, void *g_class)
+{
+	(void) g_class;
+	memset(lx_im_priv(instance), 0, sizeof(lx_im_priv_t));
+}
+
+static size_t
+lx_im_ensure_type (void)
+{
+	if (g_im_type != 0)
+		return g_im_type;
+	if (!g_wk.wk_view_set_im_ctx || !g_wk.wk_im_ctx_get_type
+	    || !g_wk.g_object_get_type || !g_wk.g_type_query
+	    || !g_wk.g_type_register_static_simple || !g_wk.g_object_new
+	    || !g_wk.g_signal_emit_by_name
+	    || !g_wk.gtk_im_multicontext_new
+	    || !g_wk.gtk_im_context_set_client_window
+	    || !g_wk.gtk_im_context_set_use_preedit
+	    || !g_wk.gtk_im_context_get_preedit_string
+	    || !g_wk.gtk_im_context_filter_keypress
+	    || !g_wk.gtk_im_context_focus_in
+	    || !g_wk.gtk_im_context_focus_out
+	    || !g_wk.gtk_im_context_set_cursor_location
+	    || !g_wk.gtk_im_context_reset
+	    || !g_wk.gtk_widget_get_window
+	    || !g_wk.gtk_widget_get_allocation)
+		return 0;
+
+	size_t obj_t = g_wk.g_object_get_type();
+	size_t wk_t = g_wk.wk_im_ctx_get_type();
+	if (!obj_t || !wk_t)
+		return 0;
+	egfx_gtype_query_t obj_q = { 0, NULL, 0, 0 };
+	egfx_gtype_query_t wk_q = { 0, NULL, 0, 0 };
+	g_wk.g_type_query(obj_t, &obj_q);
+	g_wk.g_type_query(wk_t, &wk_q);
+	if (obj_q.class_size == 0 || wk_q.instance_size == 0
+	    || wk_q.class_size < obj_q.class_size + (uint32_t) sizeof(egfx_wk_im_vtable_t))
+		return 0;
+
+	g_im_vtable_offset = obj_q.class_size;
+	g_im_priv_offset = (wk_q.instance_size + 15u) & ~15u;
+	g_im_has_gobj_finalize = (obj_q.class_size == (uint32_t) sizeof(egfx_gobject_class_t));
+
+	g_im_type = g_wk.g_type_register_static_simple(
+		wk_t, "EgfxWebKitIMContext",
+		wk_q.class_size, lx_im_class_init,
+		g_im_priv_offset + (uint32_t) sizeof(lx_im_priv_t), lx_im_instance_init,
+		0);
+	return g_im_type;
+}
+
+static void
+lx_im_sync_client_window (egfx_wv_t *wv, bool realized)
+{
+	if (!wv || !wv->im_ctx)
+		return;
+	lx_im_priv_t *priv = lx_im_priv(wv->im_ctx);
+	if (!priv || !priv->gtk_im)
+		return;
+	void *gwin = (realized && !wv->destroyed && wv->webview)
+		? g_wk.gtk_widget_get_window(wv->webview) : NULL;
+	if (gwin == priv->client_win)
+		return;
+	priv->client_win = gwin;
+	priv->has_sent_rect = false;
+	g_wk.gtk_im_context_set_client_window(priv->gtk_im, gwin);
+	if (gwin && priv->im_focused)
+		lx_im_push_cursor_location(wv, true);
+}
+
+static void
+sig_webview_realize (void *widget, void *data)
+{
+	(void) widget;
+	lx_im_sync_client_window((egfx_wv_t *) data, true);
+}
+
+static void
+sig_webview_unrealize (void *widget, void *data)
+{
+	(void) widget;
+	lx_im_sync_client_window((egfx_wv_t *) data, false);
+}
+
+static void
+lx_im_attach (egfx_wv_t *wv)
+{
+	if (!wv || !wv->webview || wv->im_ctx)
+		return;
+	size_t t = lx_im_ensure_type();
+	if (!t)
+		return;
+	void *im_ctx = g_wk.g_object_new(t, (char *) NULL);
+	if (!im_ctx)
+		return;
+	void *gtk_im = g_wk.gtk_im_multicontext_new();
+	if (!gtk_im) {
+		g_wk.g_object_unref(im_ctx);
+		return;
+	}
+	lx_im_priv_t *priv = lx_im_priv(im_ctx);
+	priv->wv = wv;
+	priv->gtk_im = gtk_im;
+
+	g_wk.g_signal_connect_data(im_ctx, "notify::input-purpose",
+	                           (void *) lx_im_sync_purpose, im_ctx, NULL, 0);
+	g_wk.g_signal_connect_data(im_ctx, "notify::input-hints",
+	                           (void *) lx_im_sync_hints, im_ctx, NULL, 0);
+	g_wk.g_signal_connect_data(gtk_im, "preedit-start",
+	                           (void *) sig_im_preedit_start, im_ctx, NULL, 0);
+	g_wk.g_signal_connect_data(gtk_im, "preedit-changed",
+	                           (void *) sig_im_preedit_changed, im_ctx, NULL, 0);
+	g_wk.g_signal_connect_data(gtk_im, "preedit-end",
+	                           (void *) sig_im_preedit_end, im_ctx, NULL, 0);
+	g_wk.g_signal_connect_data(gtk_im, "commit",
+	                           (void *) sig_im_commit, im_ctx, NULL, 0);
+	g_wk.g_signal_connect_data(gtk_im, "retrieve-surrounding",
+	                           (void *) sig_im_retrieve_surrounding, im_ctx, NULL, 0);
+	g_wk.g_signal_connect_data(gtk_im, "delete-surrounding",
+	                           (void *) sig_im_delete_surrounding, im_ctx, NULL, 0);
+	lx_im_sync_hints(im_ctx, NULL, im_ctx);
+
+	wv->im_ctx = im_ctx;
+	g_wk.wk_view_set_im_ctx(wv->webview, im_ctx);
+	if (g_wk.gtk_widget_get_realized && g_wk.gtk_widget_get_realized(wv->webview))
+		lx_im_sync_client_window(wv, true);
+}
+
+static void
+lx_im_detach (egfx_wv_t *wv)
+{
+	if (!wv || !wv->im_ctx)
+		return;
+	void *im_ctx = wv->im_ctx;
+	wv->im_ctx = NULL;
+	lx_im_priv_t *priv = lx_im_priv(im_ctx);
+	if (priv) {
+		bool was_focused = priv->im_focused;
+		priv->wv = NULL;
+		priv->im_focused = false;
+		priv->client_win = NULL;
+		g_wk.g_signal_handlers_disconnect_matched(
+			im_ctx, EGFX_G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, im_ctx);
+		if (priv->gtk_im) {
+			g_wk.g_signal_handlers_disconnect_matched(
+				priv->gtk_im, EGFX_G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, im_ctx);
+			if (was_focused)
+				g_wk.gtk_im_context_focus_out(priv->gtk_im);
+			g_wk.gtk_im_context_set_client_window(priv->gtk_im, NULL);
+			g_wk.g_object_unref(priv->gtk_im);
+			priv->gtk_im = NULL;
+		}
+		free(priv->surrounding_text);
+		priv->surrounding_text = NULL;
+		priv->surrounding_len = 0;
+	}
+	if (wv->webview && g_wk.wk_view_set_im_ctx)
+		g_wk.wk_view_set_im_ctx(wv->webview, NULL);
+	g_wk.g_object_unref(im_ctx);
 }
 
 static void
@@ -1014,6 +1745,19 @@ sig_script_message (void *ucm, void *js_res, void *data)
 				wv->cbs.on_audio_changed(wv->cb_ctx, wv->playing_audio, wv->muted);
 		}
 		break;
+	case EGFX_WV_MSG_CARET:
+		if (parsed.as.caret.active) {
+			wv->dom_caret_valid = true;
+			wv->dom_caret_x = parsed.as.caret.x;
+			wv->dom_caret_y = parsed.as.caret.y;
+			wv->dom_caret_w = parsed.as.caret.w;
+			wv->dom_caret_h = parsed.as.caret.h;
+			wv->dom_caret_vw = parsed.as.caret.viewport_w;
+			lx_im_push_cursor_location(wv, false);
+		} else {
+			wv->dom_caret_valid = false;
+		}
+		break;
 	case EGFX_WV_MSG_MALFORMED:
 		break;
 	case EGFX_WV_MSG_STATE:
@@ -1035,6 +1779,8 @@ sig_load_changed (void *obj, int load_event, void *data)
 	/* Main-frame only: 0=STARTED, 1=REDIRECTED, 2=COMMITTED. */
 	if (load_event != 0 && load_event != 1 && load_event != 2)
 		return;
+	if (load_event == 0 || load_event == 2)
+		wv->dom_caret_valid = false;
 	const char *uri = g_wk.wk_get_uri(wv->webview);
 	if (!uri || !uri[0])
 		return;
@@ -1789,7 +2535,7 @@ sig_key_press (void *widget, void *raw_ev, void *data)
 			forward = true;
 	}
 	if (forward && g_wk.gtk_widget_event && wv->gtk_box) {
-		void *par = g_wk.gtk_widget_get_parent(wv->gtk_box);
+		void *par = lx_find_emacs_ancestor(wv);
 		if (par) {
 			wv->allow_web_focus = false;
 			lx_restore_emacs_focus(wv);
@@ -1845,7 +2591,7 @@ sig_inspector_key_press (void *widget, void *raw_ev, void *data)
 		|| (mods == EGFX_GDK_MOD1_MASK
 		    && (ev->keyval == 'x' || ev->keyval == 'X'));
 	if (emacs_chord && g_wk.gtk_widget_event && wv->gtk_box) {
-		void *par = g_wk.gtk_widget_get_parent(wv->gtk_box);
+		void *par = lx_find_emacs_ancestor(wv);
 		if (par) {
 			lx_restore_emacs_focus(wv);
 			g_wk.gtk_widget_event(par, raw_ev);
@@ -2219,7 +2965,8 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 				char *full = egfx_wv_build_bootstrap_js(&full_len);
 				if (full) {
 					const char *pre = (g_wk.wk_view_new_with_related_view && g_wk.gtk_window_new)
-						? "window.__egfxHasDocPip=true;\n" : "";
+						? "window.__egfxHasDocPip=true;window.__egfxTrackCaret=true;\n"
+						: "window.__egfxTrackCaret=true;\n";
 					size_t plen = strlen(pre);
 					char *comb = malloc(plen + full_len + 1);
 					const char *src = full;
@@ -2288,6 +3035,11 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 	                           (void *) sig_key_press, wv, NULL, 0);
 	g_wk.g_signal_connect_data(wv->webview, "map",
 	                           (void *) sig_webview_map, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "realize",
+	                           (void *) sig_webview_realize, wv, NULL, EGFX_G_CONNECT_AFTER);
+	g_wk.g_signal_connect_data(wv->webview, "unrealize",
+	                           (void *) sig_webview_unrealize, wv, NULL, 0);
+	lx_im_attach(wv);
 
 	if (g_wk.wk_get_find_ctrl) {
 		wv->find_ctrl = g_wk.wk_get_find_ctrl(wv->webview);
@@ -2384,6 +3136,7 @@ egfx_wv_destroy (egfx_wv_t *wv)
 	if (wv->webview) {
 		if (g_wk.gtk_widget_has_focus(wv->webview))
 			lx_restore_emacs_focus(wv);
+		lx_im_detach(wv);
 		g_wk.g_signal_handlers_disconnect_matched(
 			wv->webview, EGFX_G_SIGNAL_MATCH_DATA, 0, 0, NULL, NULL, wv);
 		g_wk.wk_stop_loading(wv->webview);
@@ -2485,6 +3238,8 @@ bool egfx_wv_set_zoom (egfx_wv_t *wv, double zoom)
 	if (zoom < 0.25) zoom = 0.25;
 	if (zoom > 5.0)  zoom = 5.0;
 	g_wk.wk_set_zoom(wv->webview, zoom);
+	if (wv->dom_caret_valid)
+		egfx_wv_eval_js(wv, 0, "if(window.__egfxBridge&&window.__egfxBridge.syncCaret)window.__egfxBridge.syncCaret();");
 	return true;
 }
 
@@ -3449,6 +4204,17 @@ lx_set_box_bg (egfx_wv_t *wv, const char *scheme)
 		void *sctx = g_wk.gtk_widget_get_style_context(wv->gtk_box);
 		if (sctx)
 			g_wk.gtk_style_context_add_provider(sctx, wv->box_css_provider, 600u);
+		void *par = g_wk.gtk_widget_get_parent(wv->gtk_box);
+		if (par && g_wk.g_type_name) {
+			egfx_gtype_instance_t *inst = (egfx_gtype_instance_t *) par;
+			const char *tn = (inst->g_class && inst->g_class->g_type)
+				? g_wk.g_type_name(inst->g_class->g_type) : NULL;
+			if (tn && strcmp(tn, "GtkEventBox") == 0) {
+				void *pctx = g_wk.gtk_widget_get_style_context(par);
+				if (pctx)
+					g_wk.gtk_style_context_add_provider(pctx, wv->box_css_provider, 600u);
+			}
+		}
 	}
 	egfx_gerror_t *err = NULL;
 	g_wk.gtk_css_provider_load_from_data(wv->box_css_provider, css, -1, &err);
@@ -3461,9 +4227,11 @@ sig_webview_map (void *obj, void *data)
 {
 	(void) obj;
 	egfx_wv_t *wv = (egfx_wv_t *) data;
-	if (!wv || wv->destroyed || !wv->color_scheme[0])
+	if (!wv || wv->destroyed)
 		return;
-	lx_set_gtk_prefer_dark(wv->color_scheme);
+	lx_im_sync_client_window(wv, true);
+	if (wv->color_scheme[0])
+		lx_set_gtk_prefer_dark(wv->color_scheme);
 }
 
 bool

@@ -454,6 +454,62 @@ test_domain_matching_and_cookie_json (void)
 	egfx_wv_sb_free(&sb);
 }
 
+static void
+test_parse_caret_and_im_rect (void)
+{
+	egfx_wv_web_msg_t m;
+
+	CHECK(egfx_wv_parse_web_message("egfx:caret:none", &m) == EGFX_WV_MSG_CARET);
+	CHECK(!m.as.caret.active);
+
+	CHECK(egfx_wv_parse_web_message("egfx:caret:120:45:2:20:800", &m) == EGFX_WV_MSG_CARET);
+	CHECK(m.as.caret.active);
+	CHECK(m.as.caret.x == 120 && m.as.caret.y == 45);
+	CHECK(m.as.caret.w == 2 && m.as.caret.h == 20 && m.as.caret.viewport_w == 800);
+
+	/* Signed negative x/y when caret slightly scrolled off-edge */
+	CHECK(egfx_wv_parse_web_message("egfx:caret:-10:-4:1:18:640", &m) == EGFX_WV_MSG_CARET);
+	CHECK(m.as.caret.active && m.as.caret.x == -10 && m.as.caret.y == -4);
+
+	/* Malformed caret messages */
+	CHECK(egfx_wv_parse_web_message("egfx:caret:", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:caret:1:2:3:4", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:caret:1:2:3:4:0", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:caret:1:2:-3:4:800", &m) == EGFX_WV_MSG_MALFORMED);
+	CHECK(egfx_wv_parse_web_message("egfx:caret:1:2:3:4:800:extra", &m) == EGFX_WV_MSG_MALFORMED);
+
+	/* DOM caret with DPI 1.25x (alloc_w=1000, innerWidth=800 -> scale=1.25) */
+	egfx_wv_im_rect_t r;
+	egfx_wv_compute_im_cursor_rect(true, 100, 100, 2, 20, 800,
+	                               0, 756, 1, 20,
+	                               0, 0, 1000, 700, true, &r);
+	CHECK(r.x == 125 && r.y == 125 && r.w == 3 && r.h == 25);
+
+	/* DOM caret with zoom 1.5x + DPI 1.25x (alloc_w=1000, innerWidth=533 -> scale=1.876) */
+	egfx_wv_compute_im_cursor_rect(true, 100, 100, 2, 20, 533,
+	                               0, 1135, 1, 30,
+	                               0, 0, 1000, 700, true, &r);
+	CHECK(r.x == 188 && r.y == 188 && r.w == 4 && r.h == 38);
+
+	/* DOM caret scrolled out of bounds gets safely clamped inside viewport */
+	egfx_wv_compute_im_cursor_rect(true, -20, 900, 2, 24, 800,
+	                               0, 0, 1, 20,
+	                               0, 0, 800, 600, true, &r);
+	CHECK(r.x == 0 && r.y == 599 && r.w == 2 && r.h == 1);
+
+	/* Fallback without DOM caret on new GtkEventBox host (gdk_win_at_origin=true) */
+	egfx_wv_compute_im_cursor_rect(false, 0, 0, 0, 0, 0,
+	                               120, 80, 2, 22,
+	                               0, 0, 800, 600, true, &r);
+	CHECK(r.x == 120 && r.y == 80 && r.w == 2 && r.h == 22);
+
+	/* Fallback without DOM caret on legacy NO_WINDOW host (compensates double alloc offset) */
+	egfx_wv_compute_im_cursor_rect(false, 0, 0, 0, 0, 0,
+	                               320, 120, 2, 22,
+	                               200, 40, 800, 600, false, &r);
+	CHECK(r.x == 120 && r.y == 80 && r.w == 2 && r.h == 22);
+}
+
 int
 main (void)
 {
@@ -461,6 +517,7 @@ main (void)
 	test_parse_audio();
 	test_parse_state();
 	test_parse_custom_and_null();
+	test_parse_caret_and_im_rect();
 	test_bootstrap_js();
 	test_find_and_mute_js();
 	test_fnv1a_64();

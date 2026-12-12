@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- Linux WebKitGTK IME candidate window positioning (`fcitx5`, `ibus`, and Wayland `text-input-v3`): attach a custom `WebKitInputMethodContext` (`EgfxWebKitIMContext` wrapping `GtkIMMulticontext`) driven by live DOM viewport caret tracking (`egfx:caret:...`) so candidate popups track scrolled pages, inner scrollable containers, page zoom, HiDPI/DPI scaling, multi-line `<textarea>`, `contenteditable`, Shadow DOM, same-origin `<iframe>`, and split Emacs windows accurately; walk focus restoration and forwarded Emacs chords past `GtkEventBox` directly to focusable `EmacsFixed`.
+
 ### Added
 - Layered user keybinding customization (`egfx-browser-keybindings`, `egfx-browser-default-mode-map`, and dynamic `egfx-browser-mode-map` parenting across `default` and `vimium` styles) with `keymap-set`/`define-key`/`use-package :bind` survival across style switches, bare `ESC` focus-release protection, and dynamic 1:1 `?` `transient` cheatsheet mirroring with automatic prefix-collision resolution.
 - Native cross-platform cookie export (`export-cookies` across macOS `WKHTTPCookieStore`, Linux `WebKitCookieManager`, and Windows `ICoreWebView2CookieManager`, exposing `HttpOnly`, `Secure`, and `SameSite`) plus `egfx-browser-export-cookies` (`A E` and `A c` card `e` action) and `egfx-browser-export-cookies-async`, exporting Playwright `storageState.json` (cookies + active origin `localStorage`), Cookie JSON arrays, or Netscape `cookies.txt` (`#HttpOnly_`) with `0600` file permissions and private-tab refusal.

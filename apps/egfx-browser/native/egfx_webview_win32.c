@@ -2007,6 +2007,7 @@ ev_invoke (void *self, void *sender, void *args)
 						if (wv->cbs.on_web_message)
 							wv->cbs.on_web_message(wv->cb_ctx, u);
 						break;
+					case EGFX_WV_MSG_CARET:
 					case EGFX_WV_MSG_MALFORMED:
 						break;
 					}

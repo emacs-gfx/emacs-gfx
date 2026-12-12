@@ -1878,6 +1878,7 @@ egfx_macos_schedule_inspector_sync (EgfxWKDelegate *del, BOOL include_late_tick)
 		}
 		return;
 	}
+	case EGFX_WV_MSG_CARET:
 	case EGFX_WV_MSG_MALFORMED:
 		return;
 	case EGFX_WV_MSG_STATE:

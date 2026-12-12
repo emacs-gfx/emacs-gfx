@@ -30,6 +30,34 @@ parse_nonneg_int (const char **pp, int *out)
 	return true;
 }
 
+/* Parse a decimal int with optional leading '-' and no whitespace. */
+static bool
+parse_signed_int (const char **pp, int *out)
+{
+	const char *p = *pp;
+	if (!p)
+		return false;
+	bool neg = false;
+	if (*p == '-') {
+		neg = true;
+		p++;
+	}
+	int mag = 0;
+	if (!parse_nonneg_int(&p, &mag))
+		return false;
+	*pp = p;
+	*out = neg ? -mag : mag;
+	return true;
+}
+
+static int
+round_double_to_int (double v)
+{
+	if (v >= 0.0)
+		return (int) (v + 0.5);
+	return (int) (v - 0.5);
+}
+
 static bool
 is_bit_char (char c)
 {
@@ -169,10 +197,103 @@ egfx_wv_parse_web_message (const char *msg, egfx_wv_web_msg_t *out)
 		return tmp.kind;
 	}
 
+	if (strncmp(msg, "egfx:caret:", 11) == 0) {
+		const char *p = msg + 11;
+		if (strcmp(p, "none") == 0) {
+			tmp.kind = EGFX_WV_MSG_CARET;
+			tmp.as.caret.active = false;
+		} else {
+			int x = 0, y = 0, w = 0, h = 0, vw = 0;
+			if (parse_signed_int(&p, &x) && *p == ':'
+			    && (p++, parse_signed_int(&p, &y)) && *p == ':'
+			    && (p++, parse_nonneg_int(&p, &w)) && *p == ':'
+			    && (p++, parse_nonneg_int(&p, &h)) && *p == ':'
+			    && (p++, parse_nonneg_int(&p, &vw)) && *p == '\0'
+			    && vw > 0
+			    && x >= -100000 && x <= 100000
+			    && y >= -100000 && y <= 100000
+			    && w <= 100000 && h <= 100000 && vw <= 100000) {
+				tmp.kind = EGFX_WV_MSG_CARET;
+				tmp.as.caret.active = true;
+				tmp.as.caret.x = x;
+				tmp.as.caret.y = y;
+				tmp.as.caret.w = w;
+				tmp.as.caret.h = h;
+				tmp.as.caret.viewport_w = vw;
+			} else {
+				tmp.kind = EGFX_WV_MSG_MALFORMED;
+			}
+		}
+		if (out)
+			*out = tmp;
+		return tmp.kind;
+	}
+
 	tmp.kind = EGFX_WV_MSG_CUSTOM;
 	if (out)
 		*out = tmp;
 	return tmp.kind;
+}
+
+void
+egfx_wv_compute_im_cursor_rect (bool has_dom_caret,
+                                int dom_x, int dom_y,
+                                int dom_w, int dom_h, int dom_vw,
+                                int wk_x, int wk_y,
+                                int wk_w, int wk_h,
+                                int alloc_x, int alloc_y,
+                                int alloc_w, int alloc_h,
+                                bool gdk_win_at_origin,
+                                egfx_wv_im_rect_t *out)
+{
+	if (!out)
+		return;
+	int rx = 0, ry = 0, rw = 1, rh = 1;
+	if (has_dom_caret && dom_vw > 0 && alloc_w > 0 && alloc_h > 0) {
+		double scale = (double) alloc_w / (double) dom_vw;
+		if (scale < 0.1 || scale > 10.0)
+			scale = 1.0;
+		rx = round_double_to_int((double) dom_x * scale);
+		ry = round_double_to_int((double) dom_y * scale);
+		rw = round_double_to_int((double) dom_w * scale);
+		rh = round_double_to_int((double) dom_h * scale);
+	} else {
+		rx = gdk_win_at_origin ? wk_x : (wk_x - alloc_x);
+		ry = gdk_win_at_origin ? wk_y : (wk_y - alloc_y);
+		rw = wk_w;
+		rh = wk_h;
+	}
+	if (rw < 1)
+		rw = 1;
+	if (rh < 1)
+		rh = 1;
+	if (alloc_w > 0 && alloc_h > 0) {
+		if (rx < 0)
+			rx = 0;
+		else if (rx >= alloc_w)
+			rx = alloc_w - 1;
+		if (ry < 0)
+			ry = 0;
+		else if (ry >= alloc_h)
+			ry = alloc_h - 1;
+		if (rx + rw > alloc_w)
+			rw = alloc_w - rx;
+		if (ry + rh > alloc_h)
+			rh = alloc_h - ry;
+		if (rw < 1)
+			rw = 1;
+		if (rh < 1)
+			rh = 1;
+	} else {
+		if (rx < 0)
+			rx = 0;
+		if (ry < 0)
+			ry = 0;
+	}
+	out->x = rx;
+	out->y = ry;
+	out->w = rw;
+	out->h = rh;
 }
 
 char *

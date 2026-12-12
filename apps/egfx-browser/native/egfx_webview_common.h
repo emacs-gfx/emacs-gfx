@@ -25,6 +25,7 @@ typedef enum {
 	EGFX_WV_MSG_FIND,
 	EGFX_WV_MSG_AUDIO,
 	EGFX_WV_MSG_STATE,
+	EGFX_WV_MSG_CARET,
 	EGFX_WV_MSG_MALFORMED
 } egfx_wv_msg_kind_t;
 
@@ -47,6 +48,14 @@ typedef struct {
 			bool user_initiated;
 			bool widget;
 		} state;
+		struct {
+			bool active;
+			int  x;
+			int  y;
+			int  w;
+			int  h;
+			int  viewport_w;
+		} caret;
 	} as;
 } egfx_wv_web_msg_t;
 
@@ -54,11 +63,37 @@ typedef struct {
      - `egfx:find:<found>:<idx>:<total>' or `egfx:find:<idx>:<total>'
      - `egfx:audio:<playing>:<muted>' or `egfx:audio:<playing>'
      - `egfx:st:<ed><sel>[<user>[<widget>]]' or colon-separated form
+     - `egfx:caret:none' or `egfx:caret:<x>:<y>:<w>:<h>:<viewport_w>'
      - Any other non-NULL string -> EGFX_WV_MSG_CUSTOM (pass-through)
      - NULL or malformed internal message -> EGFX_WV_MSG_MALFORMED
    OUT may be NULL if only the classification kind is needed. */
 egfx_wv_msg_kind_t egfx_wv_parse_web_message (const char *msg,
                                               egfx_wv_web_msg_t *out);
+
+/* Resolved GTK/IME cursor rectangle in WebView client-window coordinates. */
+typedef struct {
+	int x;
+	int y;
+	int w;
+	int h;
+} egfx_wv_im_rect_t;
+
+/* Compute client-window-local IME cursor rectangle for Linux WebKitGTK.
+   When HAS_DOM_CARET is true and DOM_VW / ALLOC_W / ALLOC_H are positive,
+   converts DOM CSS viewport pixels (DOM_X, DOM_Y, DOM_W, DOM_H) using the
+   live scale factor ALLOC_W / DOM_VW (covering page zoom + DPI scaling) and
+   clamps inside the WebView viewport.  Otherwise falls back to WebKitGTK's
+   (WK_X, WK_Y, WK_W, WK_H), removing double allocation offset when the host
+   container does not isolate WebKitWebView's GdkWindow at (0, 0). */
+void egfx_wv_compute_im_cursor_rect (bool has_dom_caret,
+                                     int dom_x, int dom_y,
+                                     int dom_w, int dom_h, int dom_vw,
+                                     int wk_x, int wk_y,
+                                     int wk_w, int wk_h,
+                                     int alloc_x, int alloc_y,
+                                     int alloc_w, int alloc_h,
+                                     bool gdk_win_at_origin,
+                                     egfx_wv_im_rect_t *out);
 
 /* Assemble the complete 5-part document-start bootstrap JS into a newly
    allocated NUL-terminated buffer (caller frees).  Writes byte length into
