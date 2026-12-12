@@ -1052,19 +1052,27 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
     (should (get 'egfx-browser-session-menu 'transient--layout))
     (should (get 'egfx-browser-privacy-menu 'transient--layout))
     (should (get 'egfx-browser-tools-menu 'transient--layout))
-    ;; Strict 1:1 mirror invariant: every key in `egfx-browser-menu' matches
-    ;; the exact same direct command in `egfx-browser-mode-map'.
-    (cl-labels ((walk-layout (node)
-                  (cond
-                   ((vectorp node) (mapc #'walk-layout node))
-                   ((and (consp node) (listp (cdr node))
-                         (plist-get (cdr node) :key)
-                         (plist-get (cdr node) :command))
-                    (let ((k (plist-get (cdr node) :key))
-                          (cmd (plist-get (cdr node) :command)))
-                      (should (eq (lookup-key egfx-browser-mode-map (kbd k)) cmd))))
-                   ((consp node) (mapc #'walk-layout node)))))
-      (walk-layout (get 'egfx-browser-menu 'transient--layout)))
+    ;; Strict 1:1 mirror invariant: every resolved key in `egfx-browser-menu'
+    ;; matches the exact same direct command in `egfx-browser-mode-map'.
+    (let ((checked 0))
+      (cl-labels ((walk-layout (node)
+                    (cond
+                     ((and (vectorp node) (>= (length node) 2)
+                           (listp (aref node 1))
+                           (functionp (plist-get (aref node 1) :setup-children)))
+                      (mapc #'walk-layout
+                            (funcall (plist-get (aref node 1) :setup-children) nil)))
+                     ((vectorp node) (mapc #'walk-layout node))
+                     ((and (consp node) (listp (cdr node))
+                           (plist-get (cdr node) :key)
+                           (plist-get (cdr node) :command))
+                      (let ((k (plist-get (cdr node) :key))
+                            (cmd (plist-get (cdr node) :command)))
+                        (cl-incf checked)
+                        (should (eq (lookup-key egfx-browser-mode-map (kbd k)) cmd))))
+                     ((consp node) (mapc #'walk-layout node)))))
+        (walk-layout (get 'egfx-browser-menu 'transient--layout)))
+      (should (>= checked 40)))
     (should (eq egfx-browser-menu-display 'child-frame))
     (let ((egfx-browser-menu-display 'side-window))
       (should (eq egfx-browser-menu-display 'side-window)))
@@ -3240,17 +3248,28 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
           ;; Strict 1:1 mirror invariant for `egfx-browser-vimium-menu'
           (should (commandp #'egfx-browser-vimium-menu))
           (should (get 'egfx-browser-vimium-menu 'transient--layout))
-          (cl-labels ((walk-layout (node)
-                        (cond
-                         ((vectorp node) (mapc #'walk-layout node))
-                         ((and (consp node) (listp (cdr node))
-                               (plist-get (cdr node) :key)
-                               (plist-get (cdr node) :command))
-                          (let ((k (plist-get (cdr node) :key))
-                                (cmd (plist-get (cdr node) :command)))
-                            (should (eq (lookup-key egfx-browser-vimium-mode-map (kbd k)) cmd))))
-                         ((consp node) (mapc #'walk-layout node)))))
-            (walk-layout (get 'egfx-browser-vimium-menu 'transient--layout)))
+          (customize-set-variable 'egfx-browser-keymap-style 'vimium)
+          (let ((checked 0))
+            (cl-labels ((walk-layout (node)
+                          (cond
+                           ((and (vectorp node) (>= (length node) 2)
+                                 (listp (aref node 1))
+                                 (functionp (plist-get (aref node 1) :setup-children)))
+                            (mapc #'walk-layout
+                                  (funcall (plist-get (aref node 1) :setup-children) nil)))
+                           ((vectorp node) (mapc #'walk-layout node))
+                           ((and (consp node) (listp (cdr node))
+                                 (plist-get (cdr node) :key)
+                                 (plist-get (cdr node) :command))
+                            (let ((k (plist-get (cdr node) :key))
+                                  (cmd (plist-get (cdr node) :command)))
+                              (cl-incf checked)
+                              (should (eq (lookup-key egfx-browser-vimium-mode-map (kbd k)) cmd))
+                              (should (eq (lookup-key egfx-browser-mode-map (kbd k)) cmd))))
+                           ((consp node) (mapc #'walk-layout node)))))
+              (walk-layout (get 'egfx-browser-vimium-menu 'transient--layout)))
+            (should (>= checked 40)))
+          (customize-set-variable 'egfx-browser-keymap-style 'default)
           ;; Bare ESC must remain unbound for native focus release
           (should-not (lookup-key egfx-browser-vimium-mode-map (kbd "<escape>")))
           ;; Core official Vimium bindings
@@ -3296,12 +3315,15 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
           (let ((b1 (egfx-browser-open "https://github.com/emacs-gfx/egfx-browser/issues/20?tab=1#top"))
                 (b2 (egfx-browser-open "https://example.org:8080/a/b/c")))
             (with-current-buffer b1
-              (should (eq (current-local-map) egfx-browser-mode-map)))
+              (should (eq (current-local-map) egfx-browser-mode-map))
+              (should (eq (keymap-parent egfx-browser-mode-map) egfx-browser-default-mode-map)))
             (customize-set-variable 'egfx-browser-keymap-style 'vimium)
             (with-current-buffer b1
-              (should (eq (current-local-map) egfx-browser-vimium-mode-map)))
+              (should (eq (current-local-map) egfx-browser-mode-map))
+              (should (eq (keymap-parent egfx-browser-mode-map) egfx-browser-vimium-mode-map))
+              (should (eq (lookup-key (current-local-map) (kbd "H")) #'egfx-browser-back)))
             (should (eq (keymap-parent egfx-browser-tabs-mode-map)
-                        egfx-browser-vimium-mode-map))
+                        egfx-browser-mode-map))
             ;; `?' dispatches to `egfx-browser-vimium-menu' in `vimium' style
             (let ((opened-prefix nil))
               (cl-letf (((symbol-function 'egfx-browser--menu-setup)
@@ -3823,6 +3845,197 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
     (should (string-match-p "CLUTTER_IMAGE_WRAPPER_RE" src))
     (should (string-match-p "sanitizeOrderedListStarts(workDoc)" src))
     (should (string-match-p "sanitizeOrderedListStarts(holder)" src))))
+
+(ert-deftest egfx-browser-test-keybindings-customization-and-dynamic-menu ()
+  "Verify Issue #20 keybinding customization, style-switch survival, and dynamic `?' mirror."
+  (egfx-browser-test--with-profile
+    (let ((orig-style egfx-browser-keymap-style)
+          (orig-kb egfx-browser-keybindings)
+          (b1 nil))
+      (unwind-protect
+          (progn
+            ;; 1. Declarative `egfx-browser-keybindings' overrides on top of `vimium',
+            ;;    preserving sibling prefix keys (`g g' / `g t'), allowing unbinds (`nil'),
+            ;;    and refusing bare ESC.
+            (customize-set-variable 'egfx-browser-keymap-style 'vimium)
+            (customize-set-variable
+             'egfx-browser-keybindings
+             '(("h"        . egfx-browser-back)
+               ("l"        . egfx-browser-forward)
+               ("DEL"      . egfx-browser-back)
+               ("<"        . egfx-browser-scroll-top)
+               (">"        . egfx-browser-scroll-bottom)
+               ("w"        . egfx-browser-copy-url)
+               ("g x"      . egfx-browser-close)
+               ("C-s"      . nil)
+               ("<escape>" . egfx-browser-close)
+               ("ESC"      . egfx-browser-close)))
+            (setq b1 (egfx-browser-open "https://example.org/keys"))
+            (with-current-buffer b1
+              (should (eq (current-local-map) egfx-browser-mode-map))
+              (should (eq (lookup-key egfx-browser-mode-map (kbd "h")) #'egfx-browser-back))
+              (should (eq (lookup-key egfx-browser-mode-map (kbd "l")) #'egfx-browser-forward))
+              (should (eq (lookup-key egfx-browser-mode-map (kbd "DEL")) #'egfx-browser-back))
+              (should (eq (lookup-key egfx-browser-mode-map (kbd "<")) #'egfx-browser-scroll-top))
+              (should (eq (lookup-key egfx-browser-mode-map (kbd ">")) #'egfx-browser-scroll-bottom))
+              (should (eq (lookup-key egfx-browser-mode-map (kbd "w")) #'egfx-browser-copy-url))
+              ;; Multi-key override `g x' preserves sibling `g g' & `g t'
+              (should (eq (lookup-key egfx-browser-mode-map (kbd "g x")) #'egfx-browser-close))
+              (should (eq (lookup-key egfx-browser-mode-map (kbd "g g")) #'egfx-browser-scroll-top))
+              (should (eq (lookup-key egfx-browser-mode-map (kbd "g t")) #'egfx-browser-tab-next))
+              ;; Unbound key `C-s' is removed from the preset (falls through cleanly)
+              (should-not (lookup-key egfx-browser-mode-map (kbd "C-s")))
+              ;; Bare ESC remains strictly unbound (and Meta prefix stays intact)
+              (should-not (lookup-key egfx-browser-mode-map (kbd "<escape>")))
+              (should-not (eq (lookup-key egfx-browser-mode-map (kbd "ESC"))
+                              #'egfx-browser-close))
+              (should (eq (lookup-key egfx-browser-mode-map (kbd "M-i"))
+                          #'egfx-browser-focus-input))
+              ;; Base preset keymap stays unmutated
+              (should (eq (lookup-key egfx-browser-vimium-mode-map (kbd "h"))
+                          #'egfx-browser-scroll-left)))
+            ;; Sidebar inherits custom overrides through `egfx-browser-mode-map'
+            (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "h")) #'egfx-browser-back))
+            (should (eq (lookup-key egfx-browser-tabs-mode-map (kbd "w")) #'egfx-browser-copy-url))
+
+            ;; 2. Dynamic `?' transient menu mirrors overridden keys and resolves
+            ;;    cross-column `<' vs `< <' prefix collisions cleanly.
+            (let* ((groups (egfx-browser--menu-resolve-groups egfx-browser--vimium-menu-specs))
+                   (flat (apply #'append groups))
+                   (by-cmd (mapcar (lambda (sp) (cons (egfx-browser--menu-spec-command sp) (car sp)))
+                                   flat)))
+              (should (equal (alist-get 'egfx-browser-back by-cmd) "h"))
+              (should (equal (alist-get 'egfx-browser-forward by-cmd) "l"))
+              (should (equal (alist-get 'egfx-browser-scroll-top by-cmd) "<"))
+              (should (equal (alist-get 'egfx-browser-scroll-bottom by-cmd) ">"))
+              (should (equal (alist-get 'egfx-browser-copy-url by-cmd) "w"))
+              ;; `< <' was shadowed by `<' -> falls back to `[ T' without colliding
+              (should (equal (alist-get 'egfx-browser-tab-move-left by-cmd) "[ T"))
+              (should (equal (alist-get 'egfx-browser-tab-move-right by-cmd) "] T")))
+
+            ;; 3. Direct `keymap-set' on `egfx-browser-mode-map' works in BOTH styles
+            ;;    and survives live `egfx-browser-keymap-style' switches.
+            (customize-set-variable 'egfx-browser-keybindings nil)
+            (unwind-protect
+                (progn
+                  (keymap-set egfx-browser-mode-map "w" #'egfx-browser-copy-url)
+                  (should (eq (lookup-key egfx-browser-mode-map (kbd "w")) #'egfx-browser-copy-url))
+                  (customize-set-variable 'egfx-browser-keymap-style 'default)
+                  (should (eq (lookup-key egfx-browser-mode-map (kbd "w")) #'egfx-browser-copy-url))
+                  (customize-set-variable 'egfx-browser-keymap-style 'vimium)
+                  (should (eq (lookup-key egfx-browser-mode-map (kbd "w")) #'egfx-browser-copy-url)))
+              (keymap-unset egfx-browser-mode-map "w" t))
+
+            ;; 4. Plain `setq' (without `setopt') is picked up automatically on sync.
+            (setq egfx-browser-keybindings '(("h" . egfx-browser-back)))
+            (egfx-browser--active-mode-map)
+            (should (eq (lookup-key egfx-browser-mode-map (kbd "h")) #'egfx-browser-back)))
+        (when (buffer-live-p b1) (kill-buffer b1))
+        (customize-set-variable 'egfx-browser-keybindings orig-kb)
+        (customize-set-variable 'egfx-browser-keymap-style orig-style)))))
+
+(ert-deftest egfx-browser-test-cookie-export-formats-roundtrip-and-api ()
+  "Verify Issue #29 cookie export formats, 0600 permissions, round-trip import, and API."
+  (egfx-browser-test--with-profile
+    (let* ((tmp-dir (make-temp-file "egfx-ck-exp-" t))
+           (future (+ (truncate (float-time)) 86400))
+           (sample-raw
+            (list `((name . "SID") (value . "tok_secret_1") (domain . ".github.com")
+                    (path . "/") (expires . ,future) (secure . t) (httpOnly . t)
+                    (session . :false) (sameSite . "Lax"))
+                  `((name . "XSESSION") (value . "sess_val") (domain . "api.github.com")
+                    (path . "/v1") (expires . 0) (secure . :false) (httpOnly . :false)
+                    (session . t) (sameSite . "None"))
+                  `((name . "XSECURE") (value . "x_ok") (domain . ".github.com")
+                    (path . "/") (expires . ,future) (secure . t) (httpOnly . :false)
+                    (session . :false) (sameSite . "None"))
+                  `((name . "OTHER") (value . "other_site") (domain . ".example.org")
+                    (path . "/") (expires . ,future) (secure . t) (httpOnly . t)
+                    (session . :false) (sameSite . "Strict"))))
+           (sample-origins
+            '(((origin . "https://github.com")
+               (localStorage . (((name . "jwt") (value . "eyJ_mock_token")))))))
+           (b-pub nil)
+           (b-priv nil))
+      (unwind-protect
+          (progn
+            ;; 1. Pure serializer invariants & round-trip through `egfx-browser--import-parse-file'
+            (let* ((canon (egfx-browser--cookies-canonicalize sample-raw))
+                   (ss-file (expand-file-name "state.json" tmp-dir))
+                   (js-file (expand-file-name "cookies.json" tmp-dir))
+                   (ns-file (expand-file-name "cookies.txt" tmp-dir))
+                   (ss-txt (egfx-browser--cookies-serialize canon 'storage-state sample-origins))
+                   (js-txt (egfx-browser--cookies-serialize canon 'json))
+                   (ns-txt (egfx-browser--cookies-serialize canon 'netscape)))
+              (egfx-browser--write-secret-file ss-file ss-txt)
+              (egfx-browser--write-secret-file js-file js-txt)
+              (egfx-browser--write-secret-file ns-file ns-txt)
+              ;; Check 0600 permissions on POSIX
+              (unless (memq system-type '(windows-nt ms-dos))
+                (should (= (logand (file-modes ss-file) #o777) #o600)))
+              ;; Playwright storageState schema: session expires == -1, insecure SameSite=None -> Lax
+              (let* ((parsed-ss (json-parse-string ss-txt :object-type 'alist
+                                                   :array-type 'list :false-object :false))
+                     (pw-cks (alist-get 'cookies parsed-ss))
+                     (pw-xsess (cl-find "XSESSION" pw-cks :key (lambda (c) (alist-get 'name c)) :test #'equal))
+                     (pw-xsec (cl-find "XSECURE" pw-cks :key (lambda (c) (alist-get 'name c)) :test #'equal)))
+                (should (= (alist-get 'expires pw-xsess) -1))
+                (should (equal (alist-get 'sameSite pw-xsess) "Lax"))
+                (should (equal (alist-get 'sameSite pw-xsec) "None"))
+                (should (= (length (alist-get 'origins parsed-ss)) 1)))
+              ;; Netscape format starts with canonical header and `#HttpOnly_' prefix
+              (should (string-prefix-p "# Netscape HTTP Cookie File\n" ns-txt))
+              (should (string-match-p "^#HttpOnly_\\.github\\.com\tTRUE\t/\tTRUE\t" ns-txt))
+              ;; Round-trip import verification across all 3 formats
+              (let ((rt-ss (egfx-browser--import-parse-file ss-file))
+                    (rt-js (egfx-browser--import-parse-file js-file))
+                    (rt-ns (egfx-browser--import-parse-file ns-file)))
+                (should (eq (plist-get rt-ss :format) 'storage-state))
+                (should (= (length (plist-get rt-ss :cookies)) 4))
+                (should (= (length (plist-get rt-ss :origins)) 1))
+                (should (eq (plist-get rt-js :format) 'json-array))
+                (should (= (length (plist-get rt-js :cookies)) 4))
+                (should (eq (plist-get rt-ns :format) 'netscape))
+                (should (= (length (plist-get rt-ns :cookies)) 4))
+                (let ((sid (cl-find "SID" (plist-get rt-ns :cookies)
+                                    :key (lambda (c) (plist-get c :name)) :test #'equal)))
+                  (should (plist-get sid :http-only))
+                  (should (equal (plist-get sid :value) "tok_secret_1")))))
+
+            ;; 2. Public async & file export API with domain filtering + private-tab guard
+            (setq b-pub (egfx-browser-open "https://gist.github.com/u/1"))
+            (setq b-priv (egfx-browser-open-private "https://github.com/secret"))
+            (let ((egfx-browser--export-cookies-test-hook
+                   (lambda (_target _buf) sample-raw))
+                  (cb-res nil)
+                  (out-path (expand-file-name "gh-export.json" tmp-dir)))
+              ;; Refuses ephemeral private tabs
+              (with-current-buffer b-priv
+                (should-error (egfx-browser-export-cookies-async #'ignore) :type 'user-error))
+              ;; Default scope on gist.github.com exports github.com + api.github.com (3 cookies, excludes example.org)
+              (with-current-buffer b-pub
+                (egfx-browser-export-cookies
+                 out-path 'storage-state 'current-site nil
+                 (lambda (ok res err) (setq cb-res (list ok res err)))))
+              (should (car cb-res))
+              (should (= (plist-get (cadr cb-res) :count) 3))
+              (should (file-exists-p out-path))
+              ;; `all' scope exports all 4 cookies across domains
+              (setq cb-res nil)
+              (with-current-buffer b-pub
+                (egfx-browser-export-cookies-async
+                 (lambda (ok data err) (setq cb-res (list ok data err)))
+                 'all nil))
+              (should (car cb-res))
+              (should (= (length (plist-get (cadr cb-res) :cookies)) 4))
+              ;; Privacy menu exposes `E' -> `egfx-browser-export-cookies'
+              (should (string-match-p
+                       "egfx-browser-export-cookies"
+                       (format "%S" (get 'egfx-browser-privacy-menu 'transient--layout))))))
+        (when (buffer-live-p b-priv) (kill-buffer b-priv))
+        (when (buffer-live-p b-pub) (kill-buffer b-pub))
+        (when (file-directory-p tmp-dir)
+          (ignore-errors (delete-directory tmp-dir t)))))))
 
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

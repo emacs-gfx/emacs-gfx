@@ -3570,7 +3570,7 @@ const char *
 egfx_wv_capabilities (void)
 {
 	return wv2_ensure_loaded()
-		? "web-message,downloads,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,clear-site-data,cookies,get-cookies,delete-profile-store,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools"
+		? "web-message,downloads,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,clear-site-data,cookies,get-cookies,export-cookies,delete-profile-store,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools"
 		: "";
 }
 
@@ -4269,6 +4269,7 @@ typedef struct {
 	egfx_wv_t                    *wv;
 	int64_t                       req_id;
 	bool                          has_filter;
+	bool                          include_values;
 	char                          filter_host[256];
 } wv2_handler_get_cookies_t;
 
@@ -4296,28 +4297,47 @@ wv2_get_cookies_invoke (void *self, HRESULT hr, ICoreWebView2CookieList *list)
 			LPWSTR wn = NULL, wval = NULL, wd = NULL, wp = NULL;
 			double exp = 0.0;
 			BOOL b_http = FALSE, b_sec = FALSE, b_sess = FALSE;
+			int ss_kind = -1;
 			ck->lpVtbl->get_Name(ck, &wn);
 			ck->lpVtbl->get_Value(ck, &wval);
 			ck->lpVtbl->get_Domain(ck, &wd);
 			ck->lpVtbl->get_Path(ck, &wp);
 			ck->lpVtbl->get_Expires(ck, &exp);
 			ck->lpVtbl->get_IsHttpOnly(ck, &b_http);
+			ck->lpVtbl->get_SameSite(ck, &ss_kind);
 			ck->lpVtbl->get_IsSecure(ck, &b_sec);
 			ck->lpVtbl->get_IsSession(ck, &b_sess);
+			const char *ss_str = (ss_kind == 2) ? "Strict"
+			                   : (ss_kind == 1) ? "Lax"
+			                   : (ss_kind == 0) ? "None"
+			                   : "";
 			char *dn = wd ? wide_to_utf8(wd) : NULL;
 			if (!h->has_filter || (dn && egfx_wv_domain_matches(dn, h->filter_host))) {
 				char *nm = wn ? wide_to_utf8(wn) : NULL;
 				char *vl = wval ? wide_to_utf8(wval) : NULL;
 				char *pt = wp ? wide_to_utf8(wp) : NULL;
-				egfx_wv_sb_append_cookie_json(&sb, &first,
-				                              nm ? nm : "",
-				                              dn ? dn : "",
-				                              pt ? pt : "/",
-				                              b_sec ? true : false,
-				                              b_http ? true : false,
-				                              b_sess ? true : false,
-				                              (b_sess || exp <= 0.0) ? 0.0 : exp,
-				                              vl ? strlen(vl) : 0);
+				if (h->include_values) {
+					egfx_wv_sb_append_cookie_export_json(&sb, &first,
+					                                     nm ? nm : "",
+					                                     vl ? vl : "",
+					                                     dn ? dn : "",
+					                                     pt ? pt : "/",
+					                                     b_sec ? true : false,
+					                                     b_http ? true : false,
+					                                     b_sess ? true : false,
+					                                     (b_sess || exp <= 0.0) ? 0.0 : exp,
+					                                     ss_str);
+				} else {
+					egfx_wv_sb_append_cookie_json(&sb, &first,
+					                              nm ? nm : "",
+					                              dn ? dn : "",
+					                              pt ? pt : "/",
+					                              b_sec ? true : false,
+					                              b_http ? true : false,
+					                              b_sess ? true : false,
+					                              (b_sess || exp <= 0.0) ? 0.0 : exp,
+					                              vl ? strlen(vl) : 0);
+				}
 				free(nm);
 				free(vl);
 				free(pt);
@@ -4343,7 +4363,9 @@ static const wv2_get_cookies_vtbl_t g_get_cookies_vtbl = {
 	gen_qi, gen_addref, gen_release, wv2_get_cookies_invoke
 };
 
-bool egfx_wv_get_cookies (egfx_wv_t *wv, int64_t req_id, const char *url_or_domain)
+static bool
+wv2_query_cookies (egfx_wv_t *wv, int64_t req_id,
+                   const char *url_or_domain, bool include_values)
 {
 	if (!wv || wv->destroyed || !wv->view13)
 		return false;
@@ -4360,12 +4382,23 @@ bool egfx_wv_get_cookies (egfx_wv_t *wv, int64_t req_id, const char *url_or_doma
 	h->ref = 1;
 	h->wv = wv;
 	h->req_id = req_id;
+	h->include_values = include_values;
 	if (url_or_domain && url_or_domain[0])
 		h->has_filter = egfx_wv_extract_host(url_or_domain, h->filter_host, sizeof h->filter_host);
 	HRESULT hr = cm->lpVtbl->GetCookies(cm, NULL, h);
 	h->lpVtbl->Release(h);
 	cm->lpVtbl->Release(cm);
 	return SUCCEEDED(hr);
+}
+
+bool egfx_wv_get_cookies (egfx_wv_t *wv, int64_t req_id, const char *url_or_domain)
+{
+	return wv2_query_cookies(wv, req_id, url_or_domain, false);
+}
+
+bool egfx_wv_export_cookies (egfx_wv_t *wv, int64_t req_id, const char *url_or_domain)
+{
+	return wv2_query_cookies(wv, req_id, url_or_domain, true);
 }
 
 typedef struct {

@@ -154,6 +154,17 @@ bool        egfx_wv_sb_append_cookie_json (egfx_wv_strbuf_t *sb,
                                            bool session,
                                            double expires,
                                            size_t value_len);
+bool        egfx_wv_sb_append_cookie_export_json (egfx_wv_strbuf_t *sb,
+                                                  bool *first,
+                                                  const char *name,
+                                                  const char *value,
+                                                  const char *domain,
+                                                  const char *path,
+                                                  bool secure,
+                                                  bool http_only,
+                                                  bool session,
+                                                  double expires,
+                                                  const char *same_site);
 
 #ifdef __cplusplus
 }

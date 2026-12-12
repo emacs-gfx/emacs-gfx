@@ -78,13 +78,21 @@ make -C egfx-browser/native
   (setq egfx-browser-import-browser-directories
         '((firefox . "F:/App/Scoop/persist/firefox/profile")))
   ```
-- 顶栏主题、高度、Vimium 键位与重启会话恢复：
+- 顶栏主题、高度、Vimium 键位、自定义快捷键覆盖与重启会话恢复：
   ```elisp
   (setq egfx-browser-chrome-theme 'chrome              ; 'auto、'chrome、'light 或 'dark
         egfx-browser-header-height 40                  ; nil（紧凑默认）或 24-72 px
         egfx-browser-keymap-style 'vimium              ; 'default 或 'vimium（按 `?` 同步展示）
+        egfx-browser-keybindings                       ; 在任一预设上叠加自定义按键（`?` 面板同步反映）
+        '(("h"   . egfx-browser-back)
+          ("l"   . egfx-browser-forward)
+          ("DEL" . egfx-browser-back)
+          ("<"   . egfx-browser-scroll-top)
+          (">"   . egfx-browser-scroll-bottom)
+          ("w"   . egfx-browser-copy-url))
         egfx-browser-restore-session-on-startup 'ask)  ; 'ask（右上角气泡）、'auto 或 nil
   ```
+- 导出 Cookie（含 `HttpOnly`）与 `localStorage` 给 AI 浏览器（Playwright `storageState.json`、Cookie JSON、Netscape `cookies.txt`，落盘权限 `0600`）：按 `A E`（`M-x egfx-browser-export-cookies`），或在 Elisp 中调用 `egfx-browser-export-cookies-async`。
 
 ## UserScripts 与 UserStyles（用户脚本与样式）
 

@@ -83,13 +83,21 @@ Run `M-x egfx-browser-doctor` to inspect native module, engine, SQLite, and capa
   (setq egfx-browser-import-browser-directories
         '((firefox . "F:/App/Scoop/persist/firefox/profile")))
   ```
-- Chrome appearance, Vimium keymap, and startup session restore:
+- Chrome appearance, Vimium keymap, custom keybinding overrides, and startup session restore:
   ```elisp
   (setq egfx-browser-chrome-theme 'chrome              ; 'auto, 'chrome, 'light, or 'dark
         egfx-browser-header-height 40                  ; nil (compact) or 24-72 px
         egfx-browser-keymap-style 'vimium              ; 'default or 'vimium (`?' matches)
+        egfx-browser-keybindings                       ; override keys on top of either preset
+        '(("h"   . egfx-browser-back)
+          ("l"   . egfx-browser-forward)
+          ("DEL" . egfx-browser-back)
+          ("<"   . egfx-browser-scroll-top)
+          (">"   . egfx-browser-scroll-bottom)
+          ("w"   . egfx-browser-copy-url))
         egfx-browser-restore-session-on-startup 'ask)  ; 'ask (top-right popup), 'auto, or nil
   ```
+- Export cookies (`HttpOnly` included) & `localStorage` for AI browsers (Playwright `storageState.json`, Cookie JSON, Netscape `cookies.txt` saved with `0600` permissions): press `A E` (`M-x egfx-browser-export-cookies`) or call `egfx-browser-export-cookies-async` from Elisp.
 
 ## UserScripts & UserStyles
 

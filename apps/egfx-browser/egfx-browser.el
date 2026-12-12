@@ -197,6 +197,9 @@
 ;; Variable: egfx-browser-keymap-style
 ;; Keyboard binding preset (`default' or `vimium') for `egfx-browser-mode'.
 ;;
+;; Variable: egfx-browser-keybindings
+;; Alist of `(KEY . COMMAND)' user overrides applied on top of `egfx-browser-keymap-style'.
+;;
 ;; Variable: egfx-browser-auto-suspend-minutes
 ;; Idle minutes after which hidden browser tabs are suspended, or nil.
 ;;
@@ -291,10 +294,13 @@
 ;; When non-nil, hand focus back to the edited web field on `C-c C-c'.
 ;;
 ;; Variable: egfx-browser-mode-map
-;; Keymap active in `egfx-browser-mode' buffers (`default' keymap style).
+;; Keymap active in all `egfx-browser-mode' buffers (overlays active preset and survives style switches).
+;;
+;; Variable: egfx-browser-default-mode-map
+;; Emacs-first default preset keymap for `egfx-browser-mode' (`default' style).
 ;;
 ;; Variable: egfx-browser-vimium-mode-map
-;; Keymap active in `egfx-browser-mode' buffers when `egfx-browser-keymap-style' is `vimium'.
+;; Vimium-compatible preset keymap for `egfx-browser-mode' (`vimium' style).
 ;;
 ;; Variable: egfx-browser-downloads-mode-map
 ;; Keymap active in `egfx-browser-downloads-mode' buffers.
@@ -814,6 +820,14 @@
 ;; Function: egfx-browser-site-cookies (&optional full-buffer)
 ;; Inspect site cookies (including HttpOnly when supported) and Web Storage counts.
 ;;;###autoload (autoload 'egfx-browser-site-cookies "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-export-cookies-async (callback &optional domains include-storage buffer)
+;; Asynchronously export native cookies (including `HttpOnly') and optional `localStorage' to CALLBACK.
+;;;###autoload (autoload 'egfx-browser-export-cookies-async "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-export-cookies (&optional file format scope domains callback)
+;; Export cookies (Playwright `storageState.json', Cookie JSON, or Netscape `cookies.txt') to FILE (`0600').
+;;;###autoload (autoload 'egfx-browser-export-cookies "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-import-site-cookies (&optional browser profile domain)
 ;; Import login cookies for the current site from a desktop browser and reload.

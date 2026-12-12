@@ -1331,13 +1331,16 @@ wv_prov_call (void *user, const char *method,
 		return true;
 	}
 
-	if (strcmp(method, "get-cookies") == 0) {
+	if (strcmp(method, "get-cookies") == 0
+	    || strcmp(method, "export-cookies") == 0) {
 		int64_t req_id = nargs >= 1 ? val_to_int64(&args[0], 0) : 0;
 		const char *target = "";
 		char *tmp = NULL;
 		if (nargs >= 2 && args[1].kind != EGFX_VAL_NIL)
 			val_to_cstr(&args[1], &target, &tmp);
-		bool ok = egfx_wv_get_cookies(p->wv, req_id, target);
+		bool ok = (strcmp(method, "export-cookies") == 0)
+			? egfx_wv_export_cookies(p->wv, req_id, target)
+			: egfx_wv_get_cookies(p->wv, req_id, target);
 		free(tmp);
 		*out_result = mk_bool(ok);
 		return true;

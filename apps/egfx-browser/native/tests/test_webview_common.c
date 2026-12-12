@@ -432,6 +432,26 @@ test_domain_matching_and_cookie_json (void)
 		CHECK(strcmp(sb.buf, want) == 0);
 	}
 	egfx_wv_sb_free(&sb);
+
+	/* Full cookie export JSON (includes value & sameSite) */
+	egfx_wv_sb_init(&sb);
+	first = true;
+	CHECK(egfx_wv_sb_append(&sb, "["));
+	CHECK(egfx_wv_sb_append_cookie_export_json(&sb, &first, "sid", "tok\"123",
+	                                           ".example.com", "/", true, true,
+	                                           false, 1900000000.0, "Lax"));
+	CHECK(egfx_wv_sb_append_cookie_export_json(&sb, &first, "xsite", "v2",
+	                                           ".example.com", "/", true, false,
+	                                           true, 0.0, "none"));
+	CHECK(egfx_wv_sb_append(&sb, "]"));
+	CHECK(!sb.oom && sb.buf != NULL);
+	if (sb.buf) {
+		CHECK(strstr(sb.buf, "\"value\":\"tok\\\"123\"") != NULL);
+		CHECK(strstr(sb.buf, "\"sameSite\":\"Lax\"") != NULL);
+		CHECK(strstr(sb.buf, "\"sameSite\":\"None\"") != NULL);
+		CHECK(strstr(sb.buf, "\"valueLen\":7") != NULL);
+	}
+	egfx_wv_sb_free(&sb);
 }
 
 int

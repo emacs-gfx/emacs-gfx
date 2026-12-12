@@ -26,7 +26,9 @@
 (require 'egfx-browser-popup)
 (require 'egfx-browser-downloads)
 
+(defvar egfx-default-backend)
 (defvar egfx-browser-profile-directory)
+(defvar egfx-browser-download-directory)
 (defvar egfx-browser--url)
 (defvar egfx-browser--canvas)
 (defvar egfx-browser--private)
@@ -1317,6 +1319,7 @@ Returns a summary plist."
           (dolist (p js-pairs)
             (insert "  " p "\n")))))
       (insert "\nCommands:\n")
+      (insert "  `M-x egfx-browser-export-cookies'  (`A E')  Export cookies / storageState.json for AI browsers\n")
       (insert "  `M-x egfx-browser-clear-site-data' (`A x')  Clear cookies, cache, storage for this site\n")
       (insert "  `M-x egfx-browser-forget-site'     (`A D')  Forget this domain (data + history + overrides)\n")
       (insert "  `M-x egfx-browser-clear-data'      (`A X')  Clear browsing data for entire active profile\n"))
@@ -1414,7 +1417,13 @@ inspector card (press `c' to clear this site's data, `F' to forget this site,
                                        (format "Visible Cookies (%d)" total-n))
                                      cookie-rows))
                          :actions
-                         (list (list "c" "Clear Site Data"
+                         (list (list "e" "Export Cookies"
+                                     (lambda ()
+                                       (egfx-browser--info-card-close)
+                                       (when (buffer-live-p buf)
+                                         (with-current-buffer buf
+                                           (call-interactively #'egfx-browser-export-cookies)))))
+                               (list "c" "Clear Site Data"
                                      (lambda ()
                                        (egfx-browser--info-card-close)
                                        (when (buffer-live-p buf)
@@ -1486,6 +1495,551 @@ inspector card (press `c' to clear this site's data, `F' to forget this site,
                js-pairs (if (string-empty-p raw-c) nil (split-string raw-c ";[ \t]*" t))
                js-done t))
        (funcall do-render)))))
+
+;; ---------------------------------------------------------------------------
+;; Cookie Export (Playwright storageState.json, Cookie JSON & Netscape)
+;; ---------------------------------------------------------------------------
+
+(defvar egfx-browser--export-cookies-test-hook nil
+  "Optional test hook `(FN TARGET-DOMAIN BUFFER)' returning mock cookie alists.")
+
+(defun egfx-browser--cookie-normalize-samesite (val &optional default-val)
+  "Normalize SameSite string VAL to `Strict', `Lax', `None', or DEFAULT-VAL."
+  (let ((s (downcase (string-trim (if (stringp val) val "")))))
+    (cond
+     ((member s '("strict" "2")) "Strict")
+     ((member s '("lax" "1")) "Lax")
+     ((member s '("none" "no_restriction" "0")) "None")
+     (t (or default-val "")))))
+
+(defun egfx-browser--cookie-normalize-domain-filters (domains)
+  "Normalize DOMAINS (string, list, symbol `all', or nil) into lowercase hosts.
+Returns `all' for `all'/`\"all\"'/`\"*\"', nil when empty, or a list of hosts."
+  (cond
+   ((or (eq domains 'all)
+        (and (stringp domains)
+             (member (downcase (string-trim domains)) '("all" "*"))))
+    'all)
+   ((null domains) nil)
+   (t
+    (let ((raw (cond
+                ((stringp domains) (split-string domains "[,; \t\n]+" t))
+                ((listp domains) domains)
+                (t nil)))
+          (out nil))
+      (dolist (d raw)
+        (when (stringp d)
+          (let* ((s (downcase (string-trim d)))
+                 (s (if (string-match-p "\\`https?://" s)
+                        (or (egfx-browser--store-host-of-url s) s)
+                      s))
+                 (s (if (string-prefix-p "." s) (substring s 1) s)))
+            (unless (string-empty-p s)
+              (cl-pushnew s out :test #'equal)))))
+      (nreverse out)))))
+
+(defun egfx-browser--cookie-domain-matches-filters-p (cookie-domain filters)
+  "Return non-nil when COOKIE-DOMAIN matches FILTERS (`all', nil, or host list)."
+  (if (or (null filters) (eq filters 'all))
+      t
+    (let* ((cd (downcase (string-trim (or cookie-domain ""))))
+           (cd-bare (if (string-prefix-p "." cd) (substring cd 1) cd)))
+      (and (not (string-empty-p cd-bare))
+           (cl-some (lambda (flt)
+                      (or (string= cd-bare flt)
+                          (string-suffix-p (concat "." flt) cd-bare)
+                          (string-suffix-p (concat "." cd-bare) flt)))
+                    filters)))))
+
+(defun egfx-browser--cookies-canonicalize (raw-cookies)
+  "Normalize native exported RAW-COOKIES into canonical cookie alists."
+  (let ((out nil))
+    (dolist (c raw-cookies)
+      (when (listp c)
+        (let* ((nm (alist-get 'name c))
+               (vl (or (alist-get 'value c) ""))
+               (dm (alist-get 'domain c))
+               (pt (alist-get 'path c))
+               (exp (alist-get 'expires c))
+               (sec (eq (alist-get 'secure c) t))
+               (ho (eq (alist-get 'httpOnly c) t))
+               (sess (or (eq (alist-get 'session c) t)
+                         (not (and (numberp exp) (> exp 0)))))
+               (ss (egfx-browser--cookie-normalize-samesite (alist-get 'sameSite c) "")))
+          (when (and (stringp nm) (not (string-empty-p nm))
+                     (stringp dm) (not (string-empty-p dm)))
+            (push `((name . ,nm)
+                    (value . ,(if (stringp vl) vl (format "%s" vl)))
+                    (domain . ,dm)
+                    (path . ,(if (and (stringp pt) (not (string-empty-p pt))) pt "/"))
+                    (expires . ,(if (and (not sess) (numberp exp) (> exp 0))
+                                    (truncate exp)
+                                  0))
+                    (secure . ,sec)
+                    (httpOnly . ,ho)
+                    (session . ,sess)
+                    (sameSite . ,ss))
+                  out)))))
+    (nreverse out)))
+
+(defun egfx-browser--json-pretty-encode (obj)
+  "Serialize OBJ with `json-serialize' and return pretty-printed UTF-8 JSON."
+  (let ((compact (decode-coding-string (json-serialize obj) 'utf-8)))
+    (with-temp-buffer
+      (insert compact)
+      (json-pretty-print-buffer)
+      (unless (eq (char-before) ?\n)
+        (insert "\n"))
+      (buffer-string))))
+
+(defun egfx-browser--cookies-serialize-storage-state (cookies &optional origins)
+  "Serialize COOKIES and optional ORIGINS into Playwright `storageState.json'."
+  (let ((ck-vec
+         (vconcat
+          (mapcar
+           (lambda (c)
+             (let* ((sec (eq (alist-get 'secure c) t))
+                    (ho (eq (alist-get 'httpOnly c) t))
+                    (sess (eq (alist-get 'session c) t))
+                    (exp (or (alist-get 'expires c) 0))
+                    (raw-ss (egfx-browser--cookie-normalize-samesite
+                             (alist-get 'sameSite c) "Lax"))
+                    ;; Playwright rejects SameSite=None unless Secure is true.
+                    (ss (if (and (string= raw-ss "None") (not sec)) "Lax" raw-ss)))
+               `((name . ,(or (alist-get 'name c) ""))
+                 (value . ,(or (alist-get 'value c) ""))
+                 (domain . ,(or (alist-get 'domain c) ""))
+                 (path . ,(or (alist-get 'path c) "/"))
+                 (expires . ,(if (or sess (not (numberp exp)) (<= exp 0))
+                                 -1
+                               (truncate exp)))
+                 (httpOnly . ,(if ho t :false))
+                 (secure . ,(if sec t :false))
+                 (sameSite . ,ss))))
+           cookies)))
+        (orig-vec
+         (vconcat
+          (delq nil
+                (mapcar
+                 (lambda (o)
+                   (let ((orig (alist-get 'origin o))
+                         (ls (alist-get 'localStorage o)))
+                     (when (and (stringp orig) (not (string-empty-p orig)))
+                       `((origin . ,orig)
+                         (localStorage
+                          . ,(vconcat
+                              (mapcar
+                               (lambda (kv)
+                                 `((name . ,(or (alist-get 'name kv) ""))
+                                   (value . ,(or (alist-get 'value kv) ""))))
+                               (if (vectorp ls) (append ls nil) ls))))))))
+                 origins)))))
+    (egfx-browser--json-pretty-encode
+     `((cookies . ,ck-vec)
+       (origins . ,orig-vec)))))
+
+(defun egfx-browser--cookies-serialize-json (cookies)
+  "Serialize COOKIES into a standard Cookie JSON array (CDP / Puppeteer)."
+  (let ((ck-vec
+         (vconcat
+          (mapcar
+           (lambda (c)
+             (let* ((sec (eq (alist-get 'secure c) t))
+                    (ho (eq (alist-get 'httpOnly c) t))
+                    (sess (eq (alist-get 'session c) t))
+                    (exp (or (alist-get 'expires c) 0))
+                    (ss (egfx-browser--cookie-normalize-samesite
+                         (alist-get 'sameSite c) "Lax")))
+               `((name . ,(or (alist-get 'name c) ""))
+                 (value . ,(or (alist-get 'value c) ""))
+                 (domain . ,(or (alist-get 'domain c) ""))
+                 (path . ,(or (alist-get 'path c) "/"))
+                 (expires . ,(if (or sess (not (numberp exp)) (<= exp 0))
+                                 0
+                               (truncate exp)))
+                 (httpOnly . ,(if ho t :false))
+                 (secure . ,(if sec t :false))
+                 (sameSite . ,ss))))
+           cookies))))
+    (egfx-browser--json-pretty-encode ck-vec)))
+
+(defun egfx-browser--cookie-netscape-clean (s)
+  "Strip tabs and line breaks from Netscape `cookies.txt' field S."
+  (replace-regexp-in-string "[\t\r\n]" "" (or s "")))
+
+(defun egfx-browser--cookies-serialize-netscape (cookies)
+  "Serialize COOKIES into Netscape `cookies.txt' format (with `#HttpOnly_')."
+  (let ((lines (list ""
+                     "# Exported by egfx-browser"
+                     "# Netscape HTTP Cookie File")))
+    (dolist (c cookies)
+      (let* ((dom (egfx-browser--cookie-netscape-clean (alist-get 'domain c)))
+             (ho (eq (alist-get 'httpOnly c) t))
+             (sub (if (string-prefix-p "." dom) "TRUE" "FALSE"))
+             (dom-col (if ho (concat "#HttpOnly_" dom) dom))
+             (path (egfx-browser--cookie-netscape-clean (or (alist-get 'path c) "/")))
+             (sec (if (eq (alist-get 'secure c) t) "TRUE" "FALSE"))
+             (sess (eq (alist-get 'session c) t))
+             (exp (or (alist-get 'expires c) 0))
+             (exp-col (if (or sess (not (numberp exp)) (<= exp 0))
+                          "0"
+                        (format "%d" (truncate exp))))
+             (name (egfx-browser--cookie-netscape-clean (alist-get 'name c)))
+             (val (egfx-browser--cookie-netscape-clean (alist-get 'value c))))
+        (push (mapconcat #'identity
+                         (list dom-col sub (if (string-empty-p path) "/" path)
+                               sec exp-col name val)
+                         "\t")
+              lines)))
+    (concat (mapconcat #'identity (nreverse lines) "\n") "\n")))
+
+(defun egfx-browser--cookies-normalize-format (format)
+  "Normalize cookie export FORMAT into `storage-state', `json', or `netscape'."
+  (let ((f (cond
+            ((null format) 'storage-state)
+            ((symbolp format) format)
+            ((stringp format) (intern (downcase (string-trim format))))
+            (t 'storage-state))))
+    (pcase f
+      ((or 'storage-state 'storage_state 'playwright 'storagestate) 'storage-state)
+      ((or 'json 'json-array 'cdp) 'json)
+      ((or 'netscape 'cookies.txt 'txt) 'netscape)
+      (_ (user-error "Unsupported cookie export format: %S (expected storage-state, json, or netscape)"
+                     format)))))
+
+(defun egfx-browser--cookies-serialize (cookies format &optional origins)
+  "Serialize COOKIES (and optional ORIGINS) in FORMAT."
+  (pcase (egfx-browser--cookies-normalize-format format)
+    ('storage-state (egfx-browser--cookies-serialize-storage-state cookies origins))
+    ('json (egfx-browser--cookies-serialize-json cookies))
+    ('netscape (egfx-browser--cookies-serialize-netscape cookies))))
+
+(defun egfx-browser--write-secret-file (file content)
+  "Write sensitive CONTENT to FILE with owner-only `0600' permissions."
+  (let* ((dest (expand-file-name file))
+         (dir (file-name-directory dest)))
+    (when (and dir (not (file-directory-p dir)))
+      (make-directory dir t))
+    (let ((coding-system-for-write 'utf-8-unix))
+      (with-file-modes #o600
+        (with-temp-file dest
+          (insert content))))
+    (ignore-errors (set-file-modes dest #o600))
+    dest))
+
+(defun egfx-browser--capture-origin-local-storage (buffer callback)
+  "Asynchronously capture `localStorage' entries for BUFFER's current origin.
+Calls `(funcall CALLBACK ENTRY)' with `((origin . O) (localStorage . LIST))',
+or nil when unavailable or empty."
+  (if (or (and (boundp 'egfx-default-backend) (eq egfx-default-backend 'mock))
+          (not (and (buffer-live-p buffer)
+                    (with-current-buffer buffer
+                      (and (derived-mode-p 'egfx-browser-mode)
+                           (boundp 'egfx-browser--canvas)
+                           egfx-browser--canvas
+                           (boundp 'egfx-browser--url)
+                           (stringp egfx-browser--url)
+                           (string-match-p "\\`https?://" egfx-browser--url))))))
+      (funcall callback nil)
+    (with-current-buffer buffer
+      (let* ((done nil)
+             (tm (run-at-time 2.0 nil
+                              (lambda ()
+                                (unless done
+                                  (setq done t)
+                                  (funcall callback nil))))))
+        (egfx-browser-eval-js
+         "(function(){try{if(!location||!/^https?:$/i.test(location.protocol))return \"\";var out=[];for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);if(k!==null)out.push({name:k,value:String(localStorage.getItem(k)||\"\")});}return JSON.stringify({origin:location.origin,localStorage:out});}catch(e){return \"\";}})()"
+         (lambda (ok val)
+           (unless done
+             (setq done t)
+             (when (timerp tm) (cancel-timer tm))
+             (let ((entry (and ok (stringp val) (not (string-empty-p val))
+                               (ignore-errors
+                                 (json-parse-string val
+                                                    :object-type 'alist
+                                                    :array-type 'list)))))
+               (if (and (listp entry)
+                        (stringp (alist-get 'origin entry))
+                        (listp (alist-get 'localStorage entry))
+                        (> (length (alist-get 'localStorage entry)) 0))
+                   (funcall callback entry)
+                 (funcall callback nil))))))))))
+
+(defun egfx-browser--export-target-buffer (&optional buffer)
+  "Return a live non-private `egfx-browser' buffer with a mounted WebView.
+Refuses ephemeral private tabs."
+  (let ((buf (cond
+              ((bufferp buffer) buffer)
+              ((derived-mode-p 'egfx-browser-mode) (current-buffer))
+              (t (let ((active-dir (egfx-browser--active-profile-dir)))
+                   (cl-find-if
+                    (lambda (b)
+                      (and (buffer-live-p b)
+                           (with-current-buffer b
+                             (and (boundp 'egfx-browser--canvas)
+                                  egfx-browser--canvas
+                                  (not (and (boundp 'egfx-browser--private)
+                                            egfx-browser--private))
+                                  (egfx-browser--same-dir-p
+                                   (and (boundp 'egfx-browser--profile-dir)
+                                        egfx-browser--profile-dir)
+                                   active-dir)))))
+                    (and (fboundp 'egfx-browser--all-buffers)
+                         (egfx-browser--all-buffers))))))))
+    (unless (and (bufferp buf) (buffer-live-p buf))
+      (user-error "Open a non-private `egfx-browser' tab in the active profile before exporting cookies"))
+    (with-current-buffer buf
+      (unless (derived-mode-p 'egfx-browser-mode)
+        (user-error "Target buffer %s is not an `egfx-browser-mode' buffer" (buffer-name buf)))
+      (when (and (boundp 'egfx-browser--private) egfx-browser--private)
+        (user-error "Refusing to export cookies from an ephemeral private tab"))
+      (unless (or egfx-browser--export-cookies-test-hook
+                  (and (boundp 'egfx-browser--canvas) egfx-browser--canvas))
+        (user-error "Browser WebView is not mounted in %s" (buffer-name buf))))
+    buf))
+
+(defun egfx-browser-export-cookies-async (callback &optional domains include-storage buffer)
+  "Asynchronously export native cookies (including `HttpOnly') to CALLBACK.
+CALLBACK is called as `(CALLBACK OK DATA ERR)'.  When OK is non-nil, DATA is a
+plist `(:cookies LIST :origins LIST :domains SCOPE :profile PROFILE)'.
+
+DOMAINS selects the export scope:
+- nil: defaults to BUFFER's current page registrable root domain;
+- `all', `\"all\"', or `\"*\"': all cookies stored in the active profile;
+- a domain/URL string, comma-separated domains, or list of domains.
+
+When INCLUDE-STORAGE is non-nil and BUFFER's active URL matches DOMAINS,
+also snapshots the active page's `localStorage' into `:origins' (ready for
+Playwright `storageState.json').  Refuses ephemeral private tabs and never
+logs cookie values."
+  (unless (functionp callback)
+    (user-error "CALLBACK must be a function"))
+  (let* ((buf (egfx-browser--export-target-buffer buffer))
+         (info (with-current-buffer buf (egfx-browser--context-profile-info)))
+         (pname (car info))
+         (cur-url (with-current-buffer buf (or egfx-browser--url "")))
+         (cur-host (egfx-browser--store-host-of-url cur-url))
+         (cur-root (and cur-host (egfx-browser--privacy-root-domain cur-host)))
+         (norm-doms (cond
+                     ((null domains)
+                      (unless (and cur-root (not (string-empty-p cur-root)))
+                        (user-error "Current page has no HTTP(S) host; specify DOMAINS or `all'"))
+                      (list cur-root))
+                     (t
+                      (let ((f (egfx-browser--cookie-normalize-domain-filters domains)))
+                        (unless f
+                          (user-error "No valid target domain(s) specified for cookie export"))
+                        f))))
+         (native-target (cond
+                         ((eq norm-doms 'all) "")
+                         ((= (length norm-doms) 1) (car norm-doms))
+                         (t "")))
+         (want-storage (and include-storage
+                            cur-host
+                            (egfx-browser--cookie-domain-matches-filters-p cur-host norm-doms)))
+         (finish-with-cookies
+          (lambda (raw-cks)
+            (let* ((canon (egfx-browser--cookies-canonicalize raw-cks))
+                   (filtered (cl-remove-if-not
+                              (lambda (c)
+                                (egfx-browser--cookie-domain-matches-filters-p
+                                 (alist-get 'domain c) norm-doms))
+                              canon)))
+              (if want-storage
+                  (egfx-browser--capture-origin-local-storage
+                   buf
+                   (lambda (orig-entry)
+                     (funcall callback t
+                              (list :cookies filtered
+                                    :origins (if orig-entry (list orig-entry) nil)
+                                    :domains norm-doms
+                                    :profile pname)
+                              "")))
+                (funcall callback t
+                         (list :cookies filtered
+                               :origins nil
+                               :domains norm-doms
+                               :profile pname)
+                         ""))))))
+    (if (functionp egfx-browser--export-cookies-test-hook)
+        (funcall finish-with-cookies
+                 (funcall egfx-browser--export-cookies-test-hook native-target buf))
+      (with-current-buffer buf
+        (let* ((rid (cl-incf egfx-browser--next-privacy-req-id))
+               (done nil)
+               (tm nil))
+          (puthash rid
+                   (lambda (ok json err)
+                     (unless done
+                       (setq done t)
+                       (when (timerp tm) (cancel-timer tm))
+                       (if (not ok)
+                           (funcall callback nil nil (or err "Native cookie export failed"))
+                         (let ((arr (and (stringp json)
+                                         (ignore-errors
+                                           (json-parse-string json
+                                                              :object-type 'alist
+                                                              :array-type 'list
+                                                              :false-object :false)))))
+                           (funcall finish-with-cookies (if (listp arr) arr nil))))))
+                   egfx-browser--cookies-list-callbacks)
+          (if (egfx-browser--call egfx-browser--canvas 'export-cookies rid native-target)
+              (setq tm (run-at-time
+                        5.0 nil
+                        (lambda ()
+                          (unless done
+                            (setq done t)
+                            (remhash rid egfx-browser--cookies-list-callbacks)
+                            (funcall callback nil nil "Timed out waiting for native export-cookies")))))
+            (remhash rid egfx-browser--cookies-list-callbacks)
+            (setq done t)
+            (funcall callback nil nil
+                     "Native backend does not support export-cookies (rebuild native module)")))))))
+
+(defun egfx-browser--export-default-filename (scope domains format)
+  "Build a default cookie export filename for SCOPE, DOMAINS, and FORMAT."
+  (let* ((dir (file-name-as-directory
+               (expand-file-name
+                (if (and (boundp 'egfx-browser-download-directory)
+                         (stringp egfx-browser-download-directory)
+                         (not (string-empty-p egfx-browser-download-directory)))
+                    egfx-browser-download-directory
+                  default-directory))))
+         (slug (cond
+                ((eq scope 'all) "egfx-browser-all")
+                ((and (listp domains) (stringp (car domains)) (not (string-empty-p (car domains))))
+                 (replace-regexp-in-string "[^[:alnum:].-]" "_" (car domains)))
+                (t "egfx-browser")))
+         (suffix (pcase (egfx-browser--cookies-normalize-format format)
+                   ('storage-state "-storage-state.json")
+                   ('json "-cookies.json")
+                   ('netscape "-cookies.txt"))))
+    (expand-file-name (concat slug suffix) dir)))
+
+(defun egfx-browser-export-cookies (&optional file format scope domains callback)
+  "Export cookies (including `HttpOnly') from `egfx-browser' to FILE (`0600').
+Intended for handing off authenticated sessions to AI browsers (Playwright,
+CDP/Puppeteer) or CLI tools (`curl', `yt-dlp').
+
+FORMAT is one of:
+- `storage-state' (default): Playwright `storageState.json' (cookies plus
+  current page's `localStorage' in `origins');
+- `json': standard Cookie JSON array;
+- `netscape': Netscape `cookies.txt' with `#HttpOnly_' prefixes.
+
+SCOPE is `current-site' (default), `domains' (using DOMAINS), or `all'
+\(entire active profile; requires explicit confirmation interactively).
+Writes FILE with owner-only `0600' permissions and never logs cookie values.
+Optional CALLBACK is invoked as `(CALLBACK OK RESULT ERR)'."
+  (interactive
+   (let* ((buf (egfx-browser--export-target-buffer))
+          (info (with-current-buffer buf (egfx-browser--context-profile-info)))
+          (pname (car info))
+          (cur-url (with-current-buffer buf (or egfx-browser--url "")))
+          (cur-dom (egfx-browser--privacy-root-domain cur-url))
+          (scope-choices
+           (delq nil
+                 (list (when (and cur-dom (not (string-empty-p cur-dom)))
+                         (format "current-site (%s)" cur-dom))
+                       "domains (enter comma-separated domains)"
+                       (format "all (entire profile \"%s\")" pname))))
+          (scope-tbl (lambda (str pred action)
+                       (if (eq action 'metadata)
+                           '(metadata (display-sort-function . identity)
+                                      (cycle-sort-function . identity))
+                         (complete-with-action action scope-choices str pred))))
+          (scope-pick (completing-read "Cookie export scope: "
+                                       scope-tbl nil t nil nil (car scope-choices)))
+          (sc (cond
+               ((string-prefix-p "current-site" scope-pick) 'current-site)
+               ((string-prefix-p "all" scope-pick) 'all)
+               (t 'domains)))
+          (doms (pcase sc
+                  ('current-site (list cur-dom))
+                  ('domains
+                   (let ((norm (egfx-browser--cookie-normalize-domain-filters
+                                (read-string "Domains (comma-separated, e.g. github.com, bilibili.com): "))))
+                     (unless (and (listp norm) norm)
+                       (user-error "No valid target domain(s) specified"))
+                     norm))
+                  ('all
+                   (unless (y-or-n-p
+                            (format "Export ALL cookies (including HttpOnly credentials) from profile \"%s\"? "
+                                    pname))
+                     (user-error "Cookie export canceled"))
+                   'all)))
+          (fmt-choices
+           '("storage-state (Playwright / AI browsers — cookies + localStorage)"
+             "json (Cookie JSON array / CDP / Puppeteer)"
+             "netscape (cookies.txt — curl / yt-dlp)"))
+          (fmt-tbl (lambda (str pred action)
+                     (if (eq action 'metadata)
+                         '(metadata (display-sort-function . identity)
+                                    (cycle-sort-function . identity))
+                       (complete-with-action action fmt-choices str pred))))
+          (fmt-pick (completing-read "Export format: "
+                                     fmt-tbl nil t nil nil (car fmt-choices)))
+          (fmt (cond
+                ((string-prefix-p "json" fmt-pick) 'json)
+                ((string-prefix-p "netscape" fmt-pick) 'netscape)
+                (t 'storage-state)))
+          (def-path (egfx-browser--export-default-filename sc doms fmt))
+          (out-file (read-file-name "Export cookies to file (0600): "
+                                    (file-name-directory def-path)
+                                    def-path
+                                    nil
+                                    (file-name-nondirectory def-path))))
+     (when (or (null out-file) (string-empty-p (string-trim out-file)))
+       (user-error "Export destination path cannot be empty"))
+     (list (expand-file-name out-file) fmt sc doms nil)))
+  (let* ((fmt (egfx-browser--cookies-normalize-format format))
+         (sc (or scope (if domains 'domains 'current-site)))
+         (target-doms (pcase sc
+                        ('all 'all)
+                        ('current-site (or domains nil))
+                        (_ (or domains
+                               (user-error "DOMAINS must be provided when SCOPE is `domains'")))))
+         (dest (if (and (stringp file) (not (string-empty-p (string-trim file))))
+                   (expand-file-name file)
+                 (egfx-browser--export-default-filename
+                  sc (and (listp target-doms) target-doms) fmt)))
+         (interactive-p (called-interactively-p 'any)))
+    (egfx-browser-export-cookies-async
+     (lambda (ok data err)
+       (if (not ok)
+           (progn
+             (when interactive-p
+               (if (fboundp 'egfx-browser--notify)
+                   (egfx-browser--notify "Cookie export failed: %s" (or err "unknown error"))
+                 (message "Cookie export failed: %s" (or err "unknown error"))))
+             (when (functionp callback)
+               (funcall callback nil nil err)))
+         (let* ((cks (plist-get data :cookies))
+                (origs (plist-get data :origins))
+                (content (egfx-browser--cookies-serialize cks fmt origs))
+                (written (egfx-browser--write-secret-file dest content))
+                (res (list :file written
+                           :format fmt
+                           :count (length cks)
+                           :origins (length origs)
+                           :domains (plist-get data :domains)
+                           :profile (plist-get data :profile))))
+           (when interactive-p
+             (let ((msg (format "Exported %d cookie(s)%s (%s) to %s [0600]"
+                                (length cks)
+                                (if (> (length origs) 0)
+                                    (format " + %d localStorage origin(s)" (length origs))
+                                  "")
+                                fmt
+                                (abbreviate-file-name written))))
+               (if (fboundp 'egfx-browser--notify)
+                   (egfx-browser--notify "%s" msg)
+                 (message "%s" msg))))
+           (when (functionp callback)
+             (funcall callback t res "")))))
+     target-doms
+     (eq fmt 'storage-state))))
 
 ;; ---------------------------------------------------------------------------
 ;; User-Agent & Proxy Switching

@@ -16,7 +16,7 @@
 | 焦点与透传 | 无感自动切入输入框 + 原生 IME；给网页让出单键快捷键 | 自动切换；`i`/`M-i` 进输入框；`C-z` 透传；`ESC`/`C-g` 返回 | `egfx-browser-focus-input`, `egfx-browser-toggle-passthrough`, `egfx-browser-focus-emacs` | `egfx-browser-auto-focus` |
 | 键盘浏览与查找 | 无鼠标 Link Hints、滚动、缩放、计数页内查找 | `f`, `F`, `y f`, `j/k/SPC`, `+/-`/`0`, `/`, `N`/`P` | `egfx-browser-hint-follow`, `egfx-browser-find`, `egfx-browser-zoom-in` | `egfx-browser-hint-chars`, `egfx-browser-hints-on-scroll`, `egfx-browser-zoom-step` |
 | 书签、历史与下载 | 内置 SQLite 持久化、Netscape HTML 互通、下载管线 | `b`, `B`, `H`, `D` | `egfx-browser-bookmark-toggle`, `egfx-browser-bookmarks`, `egfx-browser-history`, `egfx-browser-downloads` | `egfx-browser-profile-directory`, `egfx-browser-download-directory` |
-| 隐私、无痕与多 Profile | 无痕标签、多账号隔离 Profile、单站清数据 / 遗忘站点、HttpOnly Cookie 检视、桌面登录态导入、广告拦截、UA/代理 | `E`, `A`（`c/x/D/a/r/R/X/P/O/N/L/K/I/B/S/F/M/t/i/s/u/p`） | `egfx-browser-open-private`, `egfx-browser-clear-site-data`, `egfx-browser-forget-site`, `egfx-browser-clear-data`, `egfx-browser-site-cookies`, `egfx-browser-open-in-profile`, `egfx-browser-profile-switch` | `egfx-browser-profiles-root`, `egfx-browser-active-profile`, `egfx-browser-adblock-enabled`, `egfx-browser-proxy`, `egfx-browser-user-agent` |
+| 隐私、无痕与多 Profile | 无痕标签、多账号隔离 Profile、单站清数据 / 遗忘站点、HttpOnly Cookie 检视与导出、桌面登录态导入、广告拦截、UA/代理 | `E`, `A`（`c/x/D/a/r/R/X/P/O/N/L/K/E/I/B/S/F/M/t/i/s/u/p`） | `egfx-browser-open-private`, `egfx-browser-clear-site-data`, `egfx-browser-forget-site`, `egfx-browser-clear-data`, `egfx-browser-site-cookies`, `egfx-browser-export-cookies`, `egfx-browser-open-in-profile`, `egfx-browser-profile-switch` | `egfx-browser-profiles-root`, `egfx-browser-active-profile`, `egfx-browser-adblock-enabled`, `egfx-browser-proxy`, `egfx-browser-user-agent` |
 | 页面增强 | 自适应配色、阅读模式、自定义 UserScripts / UserStyles | `d`, `R`, `m`, `G u`, `G U` | `egfx-browser-color-scheme-toggle`, `egfx-browser-reader-mode`, `egfx-browser-userscripts-reload` | `egfx-browser-color-scheme`, `egfx-browser-dark-reader`, `egfx-browser-userscripts-directory`, `egfx-browser-userscripts`, `egfx-browser-userstyles` |
 | 导出与调试 | 打印、PDF、可视/整页截图、DevTools、Console REPL、源码 | `G`（`p/P/s/h/v/c/d/i`）, `I`, `<f12>` | `egfx-browser-export-pdf`, `egfx-browser-screenshot`, `egfx-browser-console`, `egfx-browser-view-source`, `egfx-browser-page-info` | `egfx-browser-console-max-entries` |
 | Emacs 生态融合 | `browse-url` 分流、`bookmark.el`、Org/MD 剪藏、Emacs 编文本框 | `e`, `y o`, `y m`, `y l`, `G b`, `C-x r m`/`b` | `egfx-browser-edit-field`, `egfx-browser-clip-org`, `egfx-browser-clip-markdown`, `egfx-browser-browse-url-install` | `egfx-browser-browse-url-rules`, `egfx-browser-clip-org-file`, `egfx-browser-edit-default-mode` |
@@ -63,6 +63,24 @@
 ---
 
 ## 3. 完整快捷键总表（`egfx-browser-mode`）
+
+### 3.0 键位预设与自定义覆盖
+
+`egfx-browser` 内置两套键位预设（`egfx-browser-keymap-style` 设为 `'default` Emacs 优先或 `'vimium` 官方 Vimium 预设），并把 `egfx-browser-mode-map` 动态叠在当前预设之上，支持两种方式自由改键，且切换预设时不丢失：
+
+- **声明式覆盖（`egfx-browser-keybindings`）**：配置 `(按键 . 命令)` 列表，值为 `nil` 可解除预设中对应按键（裸 `ESC` 固定用于交还焦点，不可覆盖）：
+  ```elisp
+  (setq egfx-browser-keymap-style 'vimium
+        egfx-browser-keybindings
+        '(("h"   . egfx-browser-back)
+          ("l"   . egfx-browser-forward)
+          ("DEL" . egfx-browser-back)
+          ("<"   . egfx-browser-scroll-top)
+          (">"   . egfx-browser-scroll-bottom)
+          ("w"   . egfx-browser-copy-url)))
+  ```
+- **标准 Emacs 改键方式**：直接对 `egfx-browser-mode-map` 使用 `keymap-set`、`define-key` 或 `use-package :bind`，优先级高于两套预设（`egfx-browser-default-mode-map` / `egfx-browser-vimium-mode-map`），实时切换 `egfx-browser-keymap-style` 时保持生效。
+- **动态 `?` 速查面板**：按 `?` 打开的 `transient` 菜单实时同步用户改键，自动避让前缀键冲突。
 
 ### 3.1 导航与翻页
 
@@ -145,6 +163,7 @@
 | `A X` | `clear-data` | 按类型与时间清理当前 Profile 全部浏览数据 |
 | `A a` / `A t` / `A i` / `A s` | `adblock-toggle-site` / `toggle` / `import-file` / `status` | 单站暂停广告拦截 / 全局开关 / 导入规则文件 / 查看状态 |
 | `A P` / `A O` / `A N` / `A L` / `A K` | `profile-switch` / `open-in-profile` / `create` / `list` / `delete` | 切换默认 Profile / 在指定 Profile 开页 / 新建 / 列出 / 删除 |
+| `A E` | `egfx-browser-export-cookies` | 导出原生 Cookie（含 `HttpOnly`）与 `localStorage` 为 Playwright `storageState.json`、Cookie JSON 或 Netscape `cookies.txt`（`0600` 权限） |
 | `A I` / `A B` / `A S` / `A F` / `A M` | `import-site-cookies` / `import-browser-cookies` / `sync-domain-cookies` / `import-cookies-file` / `import-browser-bookmarks` | 复用桌面浏览器登录态（当前站 / 指定范围 / 常用域名 / 文件）与导入书签 |
 | `A u` / `A p` / `A r` / `A R` | `set-user-agent` / `set-proxy` / `permissions` / `reset-permissions` | 切换 User-Agent / 设置代理 / 查看与重置站点权限 |
 | `G p` / `G P` / `G s` / `G h` / `G v` | `print` / `export-pdf` / `screenshot` / `save-page` / `view-source` | 打印 / 导出 PDF / 截图（`C-u` 整页）/ 保存 HTML / 查看源码 |
@@ -187,6 +206,18 @@
 4. **通用文件导入（`A F` / `M-x egfx-browser-import-cookies-file`）**：自动识别 Netscape `cookies.txt`（支持 `#HttpOnly_`）、Cookie JSON 数组与 Playwright `storageState.json`（同时恢复 Cookie 与各 origin 的 `localStorage`，不触发 macOS 钥匙串弹窗）。
 5. **一键导入 Chrome / Arc / Edge / Brave 书签（`A M` / `M-x egfx-browser-import-browser-bookmarks`）**：直接读取明文 JSON 书签文件并保留目录标签，不弹钥匙串授权。
 6. **边界说明**：macOS 上首次解密 Chromium Cookie 会弹一次系统钥匙串授权（`Chrome Safe Storage` 等），密钥只驻留内存且不打印明文；导入为单向快照并在 Profile 内持久化，无痕标签（`PRIV`）拒绝导入持久化桌面 Cookie；极少数绑定浏览器设备指纹的站点仍需在 `egfx-browser` 内登录一次。
+
+### 4.1.2 导出 Cookie 与登录态给 AI 浏览器（`A E`）
+
+在 `egfx-browser` 中登录网站后，按 **`A E`**（`M-x egfx-browser-export-cookies`，或在 `A c` 站点 Cookie 卡片里按 `e`），即可把完整原生 Cookie（包含 `HttpOnly`）导出给 Playwright、Puppeteer/CDP、AI 浏览器或 `curl` / `yt-dlp`：
+
+1. **三种导出格式**：
+   - **`storage-state`（默认，Playwright `storageState.json`）**：导出含 `HttpOnly`/`Secure`/`SameSite` 的 Cookie 与当前页 `localStorage`（`origins`），可直接传给 Playwright `newContext({ storageState })` 或 Playwright MCP `--storage-state`。
+   - **`json`**：标准 Cookie JSON 数组，适配 CDP `Network.setCookies` 与 Puppeteer `page.setCookie`。
+   - **`netscape`**：标准 Netscape `cookies.txt`（含 `#HttpOnly_` 前缀），可直接给 `curl -b` 或 `yt-dlp --cookies` 使用。
+2. **默认安全边界**：默认只导出当前站根域名（`current-site`），也可选手动输入多个域名（`domains`）或导出整个 Profile（`all`，交互执行需二次确认）；无痕标签（`PRIV`）拒绝导出；导出文件自动设为仅当前用户可读写的 `0600` 权限，全程不把 Cookie 明文写入日志。
+3. **Elisp 编程接口**：支持 `(egfx-browser-export-cookies FILE FORMAT SCOPE DOMAINS CALLBACK)` 直接落盘，或 `(egfx-browser-export-cookies-async CALLBACK DOMAINS INCLUDE-STORAGE BUFFER)` 在 Elisp 中异步获取结构化 Cookie 与 `localStorage` 数据。
+4. **原生模块要求**：导出能力依赖原生 `export-cookies` 调用（macOS `WKHTTPCookieStore`、Linux `WebKitCookieManager`、Windows `ICoreWebView2CookieManager`）。如 `M-x egfx-browser-doctor` 未列出 `export-cookies`，请运行 `C-u M-x egfx-install-native` 更新预编译原生模块。
 
 ### 4.2 标签会话（`M`）与内存休眠（`z`）
 

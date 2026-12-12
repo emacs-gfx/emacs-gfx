@@ -340,6 +340,20 @@ wv_strncaseeq (const char *a, const char *b, size_t n)
 	return true;
 }
 
+static bool
+wv_streq_ci (const char *a, const char *b)
+{
+	if (!a || !b)
+		return false;
+	while (*a && *b) {
+		if (wv_ascii_lower(*a) != wv_ascii_lower(*b))
+			return false;
+		a++;
+		b++;
+	}
+	return *a == '\0' && *b == '\0';
+}
+
 void
 egfx_wv_scheme_policy_init (egfx_wv_scheme_policy_t *p)
 {
@@ -824,6 +838,61 @@ egfx_wv_sb_append_cookie_json (egfx_wv_strbuf_t *sb,
 	                 http_only ? "true" : "false",
 	                 session ? "true" : "false",
 	                 exp_i,
+	                 value_len);
+	if (n < 0 || (size_t) n >= sizeof tail)
+		return false;
+	return egfx_wv_sb_append_n(sb, tail, (size_t) n);
+}
+
+bool
+egfx_wv_sb_append_cookie_export_json (egfx_wv_strbuf_t *sb,
+                                      bool *first,
+                                      const char *name,
+                                      const char *value,
+                                      const char *domain,
+                                      const char *path,
+                                      bool secure,
+                                      bool http_only,
+                                      bool session,
+                                      double expires,
+                                      const char *same_site)
+{
+	if (!sb || !first)
+		return false;
+	if (!*first) {
+		if (!egfx_wv_sb_append_n(sb, ",", 1))
+			return false;
+	}
+	*first = false;
+	const char *val_s = value ? value : "";
+	size_t value_len = strlen(val_s);
+	const char *ss_norm = "";
+	if (same_site && same_site[0]) {
+		if (wv_streq_ci(same_site, "Strict"))
+			ss_norm = "Strict";
+		else if (wv_streq_ci(same_site, "Lax"))
+			ss_norm = "Lax";
+		else if (wv_streq_ci(same_site, "None"))
+			ss_norm = "None";
+	}
+	if (!egfx_wv_sb_append(sb, "{\"name\":")
+	    || !egfx_wv_sb_append_json_str(sb, name ? name : "")
+	    || !egfx_wv_sb_append(sb, ",\"value\":")
+	    || !egfx_wv_sb_append_json_str(sb, val_s)
+	    || !egfx_wv_sb_append(sb, ",\"domain\":")
+	    || !egfx_wv_sb_append_json_str(sb, domain ? domain : "")
+	    || !egfx_wv_sb_append(sb, ",\"path\":")
+	    || !egfx_wv_sb_append_json_str(sb, (path && path[0]) ? path : "/"))
+		return false;
+	char tail[192];
+	long long exp_i = (expires > 0.0) ? (long long) expires : 0;
+	int n = snprintf(tail, sizeof tail,
+	                 ",\"secure\":%s,\"httpOnly\":%s,\"session\":%s,\"expires\":%lld,\"sameSite\":\"%s\",\"valueLen\":%zu}",
+	                 secure ? "true" : "false",
+	                 http_only ? "true" : "false",
+	                 session ? "true" : "false",
+	                 exp_i,
+	                 ss_norm,
 	                 value_len);
 	if (n < 0 || (size_t) n >= sizeof tail)
 		return false;

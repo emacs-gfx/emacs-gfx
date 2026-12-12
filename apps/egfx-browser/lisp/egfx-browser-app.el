@@ -2032,8 +2032,29 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
            (egfx-browser--sync-keymap-style)))
   :group 'egfx-browser)
 
-(defvar egfx-browser-mode-map
+(defcustom egfx-browser-keybindings nil
+  "User keybinding overrides applied on top of `egfx-browser-keymap-style'.
+Each element has the form `(KEY . COMMAND)', where KEY is a `kbd' string
+\(e.g. \"h\", \"DEL\", \"<\", \"g x\") and COMMAND is an interactive command
+function/symbol, or nil to unbind KEY from the active preset so parent/global
+bindings apply.
+
+Direct `keymap-set' / `define-key' / `use-package :bind' changes on
+`egfx-browser-mode-map' also take precedence over every preset and survive
+live `egfx-browser-keymap-style' switches.  Bare `<escape>' (`ESC') is
+reserved for native focus release and cannot be bound here."
+  :type '(alist :key-type (string :tag "Key (kbd syntax)")
+                :value-type (choice (const :tag "Unbind from preset" nil)
+                                    (function :tag "Command")))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (fboundp 'egfx-browser--sync-keymap-style)
+           (egfx-browser--sync-keymap-style)))
+  :group 'egfx-browser)
+
+(defvar egfx-browser-default-mode-map
   (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map special-mode-map)
     ;; Interactive Command Cheatsheet (`?' mirrors every key below 1:1; `C-c ;' or `≡' anytime)
     (define-key map (kbd "?") #'egfx-browser-menu)
     (define-key map (kbd "C-c ;") #'egfx-browser-menu)
@@ -2167,10 +2188,11 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
     (define-key map (kbd "s-0") #'egfx-browser-zoom-reset)
     (define-key map (kbd "s-c") #'egfx-browser-copy-selection)
     map)
-  "Keymap active in `egfx-browser-mode' buffers.")
+  "Emacs-first default preset keymap for `egfx-browser-mode' (`default' style).")
 
 (defvar egfx-browser-vimium-mode-map
   (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map special-mode-map)
     ;; Interactive Command Cheatsheet (`?' opens the Vimium 1:1 mirror menu)
     (define-key map (kbd "?") #'egfx-browser-menu)
     (define-key map (kbd "C-c ;") #'egfx-browser-menu)
@@ -2320,24 +2342,98 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
     (define-key map (kbd "s-0") #'egfx-browser-zoom-reset)
     (define-key map (kbd "s-c") #'egfx-browser-copy-selection)
     map)
-  "Vimium-compatible keymap active when `egfx-browser-keymap-style' is `vimium'.")
+  "Vimium-compatible preset keymap for `egfx-browser-mode' (`vimium' style).")
+
+(defvar egfx-browser-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map egfx-browser-default-mode-map)
+    map)
+  "Keymap active in all `egfx-browser-mode' buffers regardless of preset.
+Its parent dynamically tracks `egfx-browser-keymap-style' (`default' or
+`vimium') overlaid with `egfx-browser-keybindings', so bindings added directly
+via `keymap-set', `define-key', or `use-package :bind' apply in every style
+and survive live style switches.")
+
+(defvar egfx-browser--synced-keymap-sig nil
+  "Cached `(STYLE . OVERRIDES)' signature of the last applied keymap sync.")
+
+(defun egfx-browser--key-vec (key)
+  "Normalize KEY (kbd string or key vector) into a key vector, or nil."
+  (cond
+   ((vectorp key) (and (> (length key) 0) key))
+   ((and (stringp key) (not (string-empty-p (string-trim key))))
+    (let ((parsed (ignore-errors (kbd key))))
+      (and parsed (> (length parsed) 0) (vconcat parsed))))
+   (t nil)))
+
+(defun egfx-browser--key-is-escape-p (vec)
+  "Return non-nil when key vector VEC is bare ESC / `<escape>'."
+  (and (vectorp vec)
+       (= (length vec) 1)
+       (memq (aref vec 0) '(escape 27))))
+
+(defun egfx-browser--apply-keybinding-overrides (preset-map overrides)
+  "Return PRESET-MAP or a copy of it with OVERRIDES applied safely.
+Multi-key sequences clear conflicting non-keymap prefixes on the copy, nil
+commands remove preset bindings so global/parent bindings shine through, and
+bare ESC is refused to preserve native focus release."
+  (if (null overrides)
+      preset-map
+    (let ((m (copy-keymap preset-map)))
+      (dolist (entry overrides)
+        (when (consp entry)
+          (let* ((raw-key (car entry))
+                 (cmd (cdr entry))
+                 (vec (egfx-browser--key-vec raw-key)))
+            (cond
+             ((null vec) nil)
+             ((egfx-browser--key-is-escape-p vec)
+              (message "egfx-browser: ignoring binding on bare ESC (reserved for focus release)"))
+             ((null cmd)
+              (if (and (stringp raw-key) (fboundp 'keymap-unset))
+                  (ignore-errors (keymap-unset m raw-key t))
+                (define-key m vec nil)))
+             (t
+              (let ((n (length vec)))
+                (dotimes (i (1- n))
+                  (let* ((pfx (cl-subseq vec 0 (1+ i)))
+                         (existing (lookup-key m pfx)))
+                    (when (and existing
+                               (not (keymapp existing))
+                               (not (integerp existing)))
+                      (define-key m pfx nil)))))
+              (define-key m vec cmd))))))
+      m)))
+
+(defun egfx-browser--ensure-keymap-synced ()
+  "Sync `egfx-browser-mode-map' if style or `egfx-browser-keybindings' changed."
+  (let ((sig (cons egfx-browser-keymap-style egfx-browser-keybindings)))
+    (unless (equal sig egfx-browser--synced-keymap-sig)
+      (egfx-browser--sync-keymap-style))))
 
 (defun egfx-browser--active-mode-map ()
-  "Return the active `egfx-browser-mode' keymap for `egfx-browser-keymap-style'."
-  (if (eq egfx-browser-keymap-style 'vimium)
-      egfx-browser-vimium-mode-map
-    egfx-browser-mode-map))
+  "Return the active `egfx-browser-mode' keymap (`egfx-browser-mode-map')."
+  (egfx-browser--ensure-keymap-synced)
+  egfx-browser-mode-map)
 
 (defun egfx-browser--sync-keymap-style ()
-  "Apply `egfx-browser-keymap-style' to all live browser buffers and sidebar."
-  (let ((kmap (egfx-browser--active-mode-map)))
+  "Apply `egfx-browser-keymap-style' and `egfx-browser-keybindings' live."
+  (let* ((preset (if (eq egfx-browser-keymap-style 'vimium)
+                     egfx-browser-vimium-mode-map
+                   egfx-browser-default-mode-map))
+         (base (egfx-browser--apply-keybinding-overrides
+                preset egfx-browser-keybindings)))
+    (set-keymap-parent egfx-browser-mode-map base)
+    (setq egfx-browser--synced-keymap-sig
+          (cons egfx-browser-keymap-style
+                (copy-tree egfx-browser-keybindings)))
     (when (boundp 'egfx-browser-tabs-mode-map)
-      (set-keymap-parent egfx-browser-tabs-mode-map kmap))
+      (set-keymap-parent egfx-browser-tabs-mode-map egfx-browser-mode-map))
     (dolist (buf (egfx-browser--all-buffers))
       (when (buffer-live-p buf)
         (with-current-buffer buf
           (when (derived-mode-p 'egfx-browser-mode)
-            (use-local-map kmap)))))))
+            (use-local-map egfx-browser-mode-map)))))))
 
 ;; Share active browser shortcuts seamlessly with the `*Browser Tabs*' sidebar.
 (egfx-browser--sync-keymap-style)

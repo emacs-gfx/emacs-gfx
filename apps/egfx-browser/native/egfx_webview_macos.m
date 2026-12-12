@@ -2530,8 +2530,8 @@ const char *
 egfx_wv_capabilities (void)
 {
 	if (@available(macOS 14.0, *))
-		return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,clear-site-data,cookies,get-cookies,delete-profile-store,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools,scroll-wheel";
-	return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,clear-site-data,cookies,get-cookies,user-agent,user-scripts,color-scheme,print,pdf,screenshot,devtools,scroll-wheel";
+		return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,clear-site-data,cookies,get-cookies,export-cookies,delete-profile-store,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools,scroll-wheel";
+	return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,clear-site-data,cookies,get-cookies,export-cookies,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools,scroll-wheel";
 }
 
 static NSSet<NSString *> *
@@ -3632,8 +3632,9 @@ egfx_wv_clear_site_data (egfx_wv_t *wv, int64_t req_id,
 	}
 }
 
-bool
-egfx_wv_get_cookies (egfx_wv_t *wv, int64_t req_id, const char *url_or_domain)
+static bool
+egfx_macos_query_cookies (egfx_wv_t *wv, int64_t req_id,
+                          const char *url_or_domain, bool include_values)
 {
 	if (!wv || wv->destroyed || !wv->webview)
 		return false;
@@ -3663,16 +3664,42 @@ egfx_wv_get_cookies (egfx_wv_t *wv, int64_t req_id, const char *url_or_domain)
 				const char *cn = c.name.UTF8String;
 				const char *cp = c.path.UTF8String;
 				double exp = c.expiresDate ? [c.expiresDate timeIntervalSince1970] : 0.0;
-				size_t vlen = c.value ? (size_t) [c.value lengthOfBytesUsingEncoding:NSUTF8StringEncoding] : 0;
-				egfx_wv_sb_append_cookie_json(&sb, &first,
-				                              cn ? cn : "",
-				                              cd ? cd : "",
-				                              cp ? cp : "/",
-				                              c.isSecure ? true : false,
-				                              c.isHTTPOnly ? true : false,
-				                              c.isSessionOnly ? true : false,
-				                              exp,
-				                              vlen);
+				if (include_values) {
+					const char *cv = c.value ? c.value.UTF8String : "";
+					const char *ss = "";
+					if (@available(macOS 10.15, *)) {
+						NSHTTPCookieStringPolicy pol = c.sameSitePolicy;
+						if (pol) {
+							if ([pol isEqualToString:NSHTTPCookieSameSiteStrict])
+								ss = "Strict";
+							else if ([pol isEqualToString:NSHTTPCookieSameSiteLax])
+								ss = "Lax";
+							else if ([pol caseInsensitiveCompare:@"None"] == NSOrderedSame)
+								ss = "None";
+						}
+					}
+					egfx_wv_sb_append_cookie_export_json(&sb, &first,
+					                                     cn ? cn : "",
+					                                     cv ? cv : "",
+					                                     cd ? cd : "",
+					                                     cp ? cp : "/",
+					                                     c.isSecure ? true : false,
+					                                     c.isHTTPOnly ? true : false,
+					                                     c.isSessionOnly ? true : false,
+					                                     exp,
+					                                     ss);
+				} else {
+					size_t vlen = c.value ? (size_t) [c.value lengthOfBytesUsingEncoding:NSUTF8StringEncoding] : 0;
+					egfx_wv_sb_append_cookie_json(&sb, &first,
+					                              cn ? cn : "",
+					                              cd ? cd : "",
+					                              cp ? cp : "/",
+					                              c.isSecure ? true : false,
+					                              c.isHTTPOnly ? true : false,
+					                              c.isSessionOnly ? true : false,
+					                              exp,
+					                              vlen);
+				}
 			}
 			egfx_wv_sb_append(&sb, "]");
 			if (!sb.oom && sb.buf)
@@ -3683,6 +3710,18 @@ egfx_wv_get_cookies (egfx_wv_t *wv, int64_t req_id, const char *url_or_domain)
 		}];
 		return true;
 	}
+}
+
+bool
+egfx_wv_get_cookies (egfx_wv_t *wv, int64_t req_id, const char *url_or_domain)
+{
+	return egfx_macos_query_cookies(wv, req_id, url_or_domain, false);
+}
+
+bool
+egfx_wv_export_cookies (egfx_wv_t *wv, int64_t req_id, const char *url_or_domain)
+{
+	return egfx_macos_query_cookies(wv, req_id, url_or_domain, true);
 }
 
 bool

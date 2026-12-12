@@ -16,7 +16,7 @@ This manual is structured for both **human users** and **AI agents**: start with
 | Focus & Passthrough | Automatic input focus + native OS IME; single-key web-app passthrough | Automatic; `i`/`M-i` input; `C-z` passthrough; `ESC`/`C-g` exit | `egfx-browser-focus-input`, `egfx-browser-toggle-passthrough`, `egfx-browser-focus-emacs` | `egfx-browser-auto-focus` |
 | Keyboard Browsing & Find | Prefix-free Link Hints, scrolling, per-origin zoom, counted in-page find | `f`, `F`, `y f`, `j/k/SPC`, `+/-`/`0`, `/`, `N`/`P` | `egfx-browser-hint-follow`, `egfx-browser-find`, `egfx-browser-zoom-in` | `egfx-browser-hint-chars`, `egfx-browser-hints-on-scroll`, `egfx-browser-zoom-step` |
 | Library & Downloads | Built-in SQLite store, Netscape HTML bookmarks, download manager | `b`, `B`, `H`, `D` | `egfx-browser-bookmark-toggle`, `egfx-browser-bookmarks`, `egfx-browser-history`, `egfx-browser-downloads` | `egfx-browser-profile-directory`, `egfx-browser-download-directory` |
-| Privacy, Profiles & Login Reuse | Incognito tabs, isolated multi-profiles, per-site data clear / forget site, HttpOnly cookie inspector, desktop cookie & bookmark import, native adblock, UA/proxy | `E`, `A` (`c/x/D/a/r/R/X/P/O/N/L/K/I/B/S/F/M/t/i/s/u/p`) | `egfx-browser-open-private`, `egfx-browser-clear-site-data`, `egfx-browser-forget-site`, `egfx-browser-clear-data`, `egfx-browser-site-cookies`, `egfx-browser-open-in-profile`, `egfx-browser-profile-switch`, `egfx-browser-import-site-cookies` | `egfx-browser-profiles-root`, `egfx-browser-active-profile`, `egfx-browser-cookie-import-browser`, `egfx-browser-cookie-import-profile`, `egfx-browser-cookie-sync-domains`, `egfx-browser-adblock-enabled`, `egfx-browser-proxy` |
+| Privacy, Profiles & Login Reuse | Incognito tabs, isolated multi-profiles, per-site data clear / forget site, HttpOnly cookie inspector & export, desktop cookie & bookmark import, native adblock, UA/proxy | `E`, `A` (`c/x/D/a/r/R/X/P/O/N/L/K/E/I/B/S/F/M/t/i/s/u/p`) | `egfx-browser-open-private`, `egfx-browser-clear-site-data`, `egfx-browser-forget-site`, `egfx-browser-clear-data`, `egfx-browser-site-cookies`, `egfx-browser-export-cookies`, `egfx-browser-open-in-profile`, `egfx-browser-profile-switch`, `egfx-browser-import-site-cookies` | `egfx-browser-profiles-root`, `egfx-browser-active-profile`, `egfx-browser-cookie-import-browser`, `egfx-browser-cookie-import-profile`, `egfx-browser-cookie-sync-domains`, `egfx-browser-adblock-enabled`, `egfx-browser-proxy` |
 | Page Enhancement | Adaptive color scheme, Reader Mode, native UserScripts & UserStyles | `d`, `R`, `m`, `G u`, `G U` | `egfx-browser-color-scheme-toggle`, `egfx-browser-reader-mode`, `egfx-browser-userscripts-reload` | `egfx-browser-color-scheme`, `egfx-browser-dark-reader`, `egfx-browser-userscripts-directory`, `egfx-browser-userscripts`, `egfx-browser-userstyles` |
 | Export & DevTools | Native print, PDF export, viewport/full PNG, DevTools, Console REPL, Source | `G` (`p/P/s/h/v/c/d/i`), `I`, `<f12>` | `egfx-browser-export-pdf`, `egfx-browser-screenshot`, `egfx-browser-console`, `egfx-browser-view-source`, `egfx-browser-page-info` | `egfx-browser-console-max-entries` |
 | Emacs Ecosystem | `browse-url` routing, `bookmark.el`, Org/Markdown clipping, Edit with Emacs | `e`, `y o`, `y m`, `y l`, `G b`, `C-x r m`/`b` | `egfx-browser-edit-field`, `egfx-browser-clip-org`, `egfx-browser-clip-markdown`, `egfx-browser-browse-url-install` | `egfx-browser-browse-url-rules`, `egfx-browser-clip-org-file`, `egfx-browser-edit-default-mode` |
@@ -58,6 +58,24 @@ Every browser window keeps **strictly one top toolbar row** (`header-line-format
 ---
 
 ## 3. Complete Keybinding Reference (`egfx-browser-mode`)
+
+### 3.0 Keymap Styles & User Customization
+
+`egfx-browser` ships two built-in keymap presets via `egfx-browser-keymap-style` (`'default` Emacs-first or `'vimium` official Vimium preset), and layers `egfx-browser-mode-map` dynamically on top of the active preset so every customization method works cleanly across both presets and survives live style switches:
+
+- **Declarative overrides (`egfx-browser-keybindings`)**: Set an alist of `(KEY . COMMAND)` pairs (or `(KEY . nil)` to unbind a preset key). Bare `<escape>` (`ESC`) is reserved for native focus release and cannot be overridden.
+  ```elisp
+  (setq egfx-browser-keymap-style 'vimium
+        egfx-browser-keybindings
+        '(("h"   . egfx-browser-back)
+          ("l"   . egfx-browser-forward)
+          ("DEL" . egfx-browser-back)
+          ("<"   . egfx-browser-scroll-top)
+          (">"   . egfx-browser-scroll-bottom)
+          ("w"   . egfx-browser-copy-url)))
+  ```
+- **Standard Emacs keymap APIs**: Direct `keymap-set` / `define-key` / `use-package :bind` changes on `egfx-browser-mode-map` take precedence over both presets (`egfx-browser-default-mode-map` and `egfx-browser-vimium-mode-map`) and remain intact when switching `egfx-browser-keymap-style`.
+- **Dynamic `?` cheatsheet**: `egfx-browser-menu` (`?`) dynamically mirrors active user overrides and resolves prefix conflicts automatically.
 
 ### 3.1 Navigation & Pagination
 
@@ -140,6 +158,7 @@ Every browser window keeps **strictly one top toolbar row** (`header-line-format
 | `A X` | `clear-data` | Clear browsing data across the active profile by scope & time |
 | `A a` / `A t` / `A i` / `A s` | `adblock-toggle-site` / `toggle` / `import-file` / `status` | Pause site adblock / toggle global / import EasyList / status |
 | `A P` / `A O` / `A N` / `A L` / `A K` | `profile-switch` / `open-in-profile` / `create` / `list` / `delete` | Switch active profile / open tab in profile / create / list / delete |
+| `A E` | `egfx-browser-export-cookies` | Export native cookies (incl. `HttpOnly`) & `localStorage` as Playwright `storageState.json`, Cookie JSON, or Netscape `cookies.txt` (`0600`) |
 | `A I` / `A B` / `A S` / `A F` / `A M` | `import-site-cookies` / `import-browser-cookies` / `sync-domain-cookies` / `import-cookies-file` / `import-browser-bookmarks` | Reuse desktop logins (current site / browser scope / domain list / file) or import Chromium bookmarks |
 | `A u` / `A p` / `A r` / `A R` | `set-user-agent` / `set-proxy` / `permissions` / `reset-permissions` | Set User-Agent / proxy / view or reset site permissions |
 | `G p` / `G P` / `G s` / `G h` / `G v` | `print` / `export-pdf` / `screenshot` / `save-page` / `view-source` | Print / PDF / PNG screenshot (`C-u` full) / save HTML / view source |
@@ -172,6 +191,18 @@ Each `egfx-browser` profile uses its own native WebView data store (`WKWebsiteDa
 - **Universal file import (`A F` / `M-x egfx-browser-import-cookies-file`)**: Auto-detects Netscape `cookies.txt` (`#HttpOnly_` supported), cookie JSON arrays (EditThisCookie / Cookie-Editor / CDP), and Playwright `storageState.json` (injecting both cookies and per-origin `localStorage` entries without touching macOS Keychain).
 - **Desktop Chromium bookmarks (`A M` / `M-x egfx-browser-import-browser-bookmarks`)**: Imports plain-JSON bookmarks from Chrome/Arc/Edge/Brave/Chromium/Vivaldi with folder tags and zero Keychain prompt.
 - **Security & scope notes**: On macOS, decrypting Chromium cookies prompts native macOS Keychain once for `<Browser> Safe Storage`; keys stay only in session memory and cookie values are never logged. Imports are one-way snapshots persisted inside `egfx-browser`'s profile store and are refused inside private (`PRIV`) tabs. Sites relying purely on device-bound credentials may still require one sign-in inside `egfx-browser`.
+
+### 4.1.2 Exporting Cookies & Auth State for AI Browsers (`A E`)
+
+To hand off authenticated sessions logged into `egfx-browser` to Playwright, Puppeteer/CDP, AI browser agents, or CLI tools (`curl`, `yt-dlp`), press **`A E`** (`M-x egfx-browser-export-cookies`, or press `e` inside the `A c` Site Cookies card):
+
+- **Three standard output formats**:
+  1. **`storage-state` (default, Playwright `storageState.json`)**: Native cookies (including `HttpOnly`, `Secure`, `SameSite`, with session `expires: -1` and `SameSite=None` guarded for non-secure cookies) plus the active page's `localStorage` in `origins`, ready for `browser.newContext({ storageState: "state.json" })` or Playwright MCP `--storage-state`.
+  2. **`json`**: Standard Cookie JSON array compatible with CDP `Network.setCookies` and Puppeteer `page.setCookie`.
+  3. **`netscape`**: Standard Netscape `cookies.txt` with `#HttpOnly_` prefixes for `curl -b` and `yt-dlp --cookies`.
+- **Scoped & safe by default**: Choose `current-site` (default, current registrable root domain), `domains` (comma-separated domain filter), or `all` (entire active profile, requires explicit `y-or-n-p` confirmation interactively). Ephemeral private (`PRIV`) tabs are refused, exported files are written with owner-only `0600` permissions, and cookie values are never logged.
+- **Programmatic Elisp API**: Call `(egfx-browser-export-cookies FILE FORMAT SCOPE DOMAINS CALLBACK)` to write directly, or `(egfx-browser-export-cookies-async CALLBACK DOMAINS INCLUDE-STORAGE BUFFER)` to consume structured cookie + `localStorage` data asynchronously in Elisp.
+- **Native module requirement**: Cookie export uses the native `export-cookies` provider call (`WKHTTPCookieStore` on macOS, `WebKitCookieManager` on Linux, `ICoreWebView2CookieManager` on Windows). Run `M-x egfx-install-native` (or `C-u M-x egfx-install-native` to refresh cached binaries) if `egfx-browser-doctor` does not list `export-cookies`.
 
 ### 4.2 Tab Sessions (`M`) & RAM Hibernation (`z`)
 

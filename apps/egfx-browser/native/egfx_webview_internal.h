@@ -152,6 +152,8 @@ bool        egfx_wv_clear_site_data (egfx_wv_t *wv, int64_t req_id,
                                      const char *types_csv);
 bool        egfx_wv_get_cookies (egfx_wv_t *wv, int64_t req_id,
                                  const char *url_or_domain);
+bool        egfx_wv_export_cookies (egfx_wv_t *wv, int64_t req_id,
+                                    const char *url_or_domain);
 bool        egfx_wv_delete_profile_store (const char *profile_dir);
 bool        egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id,
                                  const egfx_wv_cookie_t *cookies,

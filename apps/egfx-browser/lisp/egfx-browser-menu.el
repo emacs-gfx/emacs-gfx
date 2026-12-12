@@ -273,6 +273,8 @@ centering, and revealing it in a single atomic paint."
 (defun egfx-browser--menu-prepare ()
   "Ensure browser buffer focus and buffer-local `transient' display action."
   (egfx-browser--prefs-ensure-hydrated)
+  (when (fboundp 'egfx-browser--ensure-keymap-synced)
+    (egfx-browser--ensure-keymap-synced))
   (when (and (fboundp 'egfx-browser--session-toast-live-p)
              (egfx-browser--session-toast-live-p)
              (fboundp 'egfx-browser--session-toast-close))
@@ -451,7 +453,8 @@ centering, and revealing it in a single atomic paint."
     ("N" "Create new profile" egfx-browser-profile-create)
     ("L" "List profiles" egfx-browser-profile-list)
     ("K" "Delete profile" egfx-browser-profile-delete)]]
-  [["Reuse Desktop Logins & Import"
+  [["Logins, Cookies & Bookmarks"
+    ("E" "Export cookies / storageState" egfx-browser-export-cookies)
     ("I" "Import current site cookies (Chrome...)" egfx-browser-import-site-cookies)
     ("B" "Import browser cookies (Chrome/Arc/...)" egfx-browser-import-browser-cookies)
     ("S" "Sync configured domain cookies" egfx-browser-sync-domain-cookies)
@@ -498,168 +501,400 @@ centering, and revealing it in a single atomic paint."
 
 ;; ---------------------------------------------------------------------------
 ;; Top-Level 1:1 Mirror Command Cheatsheet (`?' / `C-c ;' / header-line `≡')
-;; Every key below is bound identically in `egfx-browser-mode-map'.
+;; Dynamically reflects `egfx-browser-keymap-style', `egfx-browser-keybindings',
+;; and direct user overrides in `egfx-browser-mode-map'.
 ;; ---------------------------------------------------------------------------
+
+(defconst egfx-browser--vimium-menu-specs
+  '(;; 0: Navigate
+    (("o" "Open / Search (current tab)" egfx-browser-goto)
+     ("O" "Open / Search (new tab)" egfx-browser-open)
+     ("H" "Back (s-[)" egfx-browser-back)
+     ("L" "Forward (s-])" egfx-browser-forward)
+     ("r" "Reload / Wake (C-u hard)" egfx-browser-reload)
+     ("S" "Stop loading" egfx-browser-stop)
+     ("g e" "Edit URL (s-l)" egfx-browser-edit-url)
+     ("g u" "Go up URL hierarchy" egfx-browser-url-up)
+     ("g U" "Go to URL root" egfx-browser-url-root)
+     ("[ [" "Previous page" egfx-browser-prev-page)
+     ("] ]" "Next page" egfx-browser-next-page)
+     ("g s" "View HTML source" egfx-browser-view-source))
+    ;; 1: Tabs
+    (("t" "New tab (s-t)" egfx-browser-open)
+     ("E" "Private (incognito) tab" egfx-browser-open-private)
+     ("K" "Next tab (gt / C-TAB)" egfx-browser-tab-next)
+     ("J" "Prev tab (gT / C-S-TAB)" egfx-browser-tab-previous)
+     ("^" "Previously visited tab" egfx-browser-tab-previous-visited)
+     ("T" "Search open tabs" egfx-browser-switch-tab)
+     ("v" egfx-browser-tabs :description egfx-browser--menu-tabs-label)
+     ("x" "Close tab (s-w)" egfx-browser-close)
+     ("X" "Restore closed tab (s-T)" egfx-browser-undo-close)
+     ("y t" "Duplicate tab" egfx-browser-duplicate)
+     ("M-p" egfx-browser-toggle-pin :description egfx-browser--menu-pin-label)
+     ("< <" "Move tab left" egfx-browser-tab-move-left)
+     ("> >" "Move tab right" egfx-browser-tab-move-right)
+     ("z z" "Suspend tab (free RAM)" egfx-browser-suspend)
+     ("Q" "Close all unpinned" egfx-browser-close-all))
+    ;; 2: Scroll, Hints & Find
+    (("d" "Scroll half-page down (j/k)" egfx-browser-scroll-half-page-down)
+     ("u" "Scroll half-page up (h/l)" egfx-browser-scroll-half-page-up)
+     ("g g" "Scroll to top" egfx-browser-scroll-top)
+     ("G" "Scroll to bottom" egfx-browser-scroll-bottom)
+     ("f" "Link Hints (follow)" egfx-browser-hint-follow)
+     ("F" "Link Hints (background)" egfx-browser-hint-follow-background)
+     ("g i" "Focus text input (M-i)" egfx-browser-focus-input)
+     ("i" egfx-browser-toggle-passthrough :description egfx-browser--menu-pass-label)
+     ("/" "Find in page (n/N next/prev)" egfx-browser-find)
+     ("+" egfx-browser-zoom-in :description egfx-browser--menu-zoom-label)
+     ("-" "Zoom out" egfx-browser-zoom-out)
+     ("0" "Zoom reset (100%)" egfx-browser-zoom-reset))
+    ;; 3: Library & Page
+    (("b" "Bookmarks (Hub / B)" egfx-browser-bookmarks)
+     ("g b" egfx-browser-bookmark-toggle :description egfx-browser--menu-bookmark-label)
+     ("g h" "History" egfx-browser-history)
+     ("g D" "Downloads" egfx-browser-downloads)
+     ("g d" egfx-browser-color-scheme-toggle :description egfx-browser--menu-dark-label)
+     ("g a" egfx-browser-font-toggle :description egfx-browser--menu-font-label)
+     ("R" egfx-browser-reader-mode :description egfx-browser--menu-reader-label)
+     ("W" "Picture-in-Picture (C-u frame)" egfx-browser-toggle-pip)
+     ("m" egfx-browser-toggle-mute :description egfx-browser--menu-mute-label))
+    ;; 4: Emacs & Copy
+    (("e" "Edit text field in Emacs" egfx-browser-edit-field)
+     ("y y" "Copy current URL" egfx-browser-copy-url)
+     ("y f" "Hint copy link URL" egfx-browser-hint-yank)
+     ("y s" "Copy page selection (M-w)" egfx-browser-copy-selection)
+     ("y o" "Clip -> Org" egfx-browser-clip-org)
+     ("y m" "Clip -> Markdown" egfx-browser-clip-markdown)
+     ("y l" "Store Org link" egfx-browser-org-store-link)
+     ("&" "Open external browser" egfx-browser-open-external))
+    ;; 5: Sub-Menus & Tools
+    (("M" "Tab UI & Sessions..." egfx-browser-session-menu)
+     ("A" egfx-browser-privacy-menu :description egfx-browser--menu-privacy-label)
+     ("g G" "Export / DevTools / Scripts..." egfx-browser-tools-menu)
+     ("," "Settings & site overrides" egfx-browser-settings)
+     ("I" "Page security & info" egfx-browser-page-info)
+     ("<f12>" "DevTools (C-u detach)" egfx-browser-devtools)))
+  "Column suffix specifications for `egfx-browser-vimium-menu'.")
+
+(defconst egfx-browser--default-menu-specs
+  '(;; 0: Navigate
+    (("o" "Open / Search (Omnibar)" egfx-browser-goto)
+     ("O" "Edit URL (s-l)" egfx-browser-edit-url)
+     ("l" "Back (s-[)" egfx-browser-back)
+     ("r" "Forward (s-])" egfx-browser-forward)
+     ("L" "Tab history jump" egfx-browser-tab-history)
+     ("g" "Reload / Wake (C-u hard)" egfx-browser-reload)
+     ("S" "Stop loading" egfx-browser-stop)
+     ("[ [" "Previous page" egfx-browser-prev-page)
+     ("] ]" "Next page" egfx-browser-next-page))
+    ;; 1: Tabs
+    (("t" "New tab (s-t)" egfx-browser-open)
+     ("T" "New background tab" egfx-browser-open-background)
+     ("E" "Private (incognito) tab" egfx-browser-open-private)
+     ("] t" "Next tab (C-TAB / s-})" egfx-browser-tab-next)
+     ("[ t" "Prev tab (C-S-TAB / s-{)" egfx-browser-tab-previous)
+     ("v" egfx-browser-tabs :description egfx-browser--menu-tabs-label)
+     ("V" "Switch open tab" egfx-browser-switch-tab)
+     ("u" "Undo closed tab (s-T)" egfx-browser-undo-close)
+     ("c" "Duplicate tab" egfx-browser-duplicate)
+     ("x" egfx-browser-toggle-pin :description egfx-browser--menu-pin-label)
+     ("z" "Suspend tab (free RAM)" egfx-browser-suspend)
+     ("q" "Close tab (s-w)" egfx-browser-close)
+     ("Q" "Close all unpinned" egfx-browser-close-all))
+    ;; 2: Page & View
+    (("d" egfx-browser-color-scheme-toggle :description egfx-browser--menu-dark-label)
+     ("a" egfx-browser-font-toggle :description egfx-browser--menu-font-label)
+     ("R" egfx-browser-reader-mode :description egfx-browser--menu-reader-label)
+     ("W" "Picture-in-Picture (C-u frame)" egfx-browser-toggle-pip)
+     ("m" egfx-browser-toggle-mute :description egfx-browser--menu-mute-label)
+     ("f" "Link Hints (follow)" egfx-browser-hint-follow)
+     ("F" "Link Hints (background)" egfx-browser-hint-follow-background)
+     ("i" "Focus text input (M-i)" egfx-browser-focus-input)
+     ("C-z" egfx-browser-toggle-passthrough :description egfx-browser--menu-pass-label)
+     ("+" egfx-browser-zoom-in :description egfx-browser--menu-zoom-label)
+     ("-" "Zoom out" egfx-browser-zoom-out)
+     ("0" "Zoom reset (100%)" egfx-browser-zoom-reset)
+     ("/" "Find in page (N/P next/prev)" egfx-browser-find))
+    ;; 3: Library
+    (("b" egfx-browser-bookmark-toggle :description egfx-browser--menu-bookmark-label)
+     ("B" "Bookmarks" egfx-browser-bookmarks)
+     ("H" "History" egfx-browser-history)
+     ("D" "Downloads" egfx-browser-downloads))
+    ;; 4: Emacs & Copy
+    (("e" "Edit text field in Emacs" egfx-browser-edit-field)
+     ("w" "Copy current URL" egfx-browser-copy-url)
+     ("y f" "Hint copy link URL" egfx-browser-hint-yank)
+     ("y s" "Copy page selection (M-w)" egfx-browser-copy-selection)
+     ("y o" "Clip -> Org" egfx-browser-clip-org)
+     ("y m" "Clip -> Markdown" egfx-browser-clip-markdown)
+     ("y l" "Store Org link" egfx-browser-org-store-link)
+     ("&" "Open external browser" egfx-browser-open-external))
+    ;; 5: Sub-Menus & Tools
+    (("M" "Tab UI & Sessions..." egfx-browser-session-menu)
+     ("A" egfx-browser-privacy-menu :description egfx-browser--menu-privacy-label)
+     ("G" "Export / DevTools / Scripts..." egfx-browser-tools-menu)
+     ("," "Settings & site overrides" egfx-browser-settings)
+     ("I" "Page security & info" egfx-browser-page-info)
+     ("<f12>" "DevTools (C-u detach)" egfx-browser-devtools)))
+  "Column suffix specifications for `egfx-browser-menu'.")
+
+(defvar egfx-browser--menu-resolved-cache nil
+  "Per-invocation cache `(PREFIX . RESOLVED-GROUPS)' for dynamic transient columns.")
+
+(defun egfx-browser--menu-spec-command (spec)
+  "Extract the command symbol from transient suffix SPEC."
+  (if (stringp (nth 1 spec))
+      (nth 2 spec)
+    (nth 1 spec)))
+
+(defun egfx-browser--menu-key-vec (key-str)
+  "Convert kbd string KEY-STR into a key vector, or nil."
+  (let ((parsed (and (stringp key-str) (ignore-errors (kbd key-str)))))
+    (and parsed (> (length parsed) 0) (vconcat parsed))))
+
+(defun egfx-browser--menu-vec-conflicts-p (vec used-vecs)
+  "Return non-nil if VEC equals or prefix-collides with any vector in USED-VECS."
+  (let ((vlen (length vec)))
+    (cl-some
+     (lambda (u)
+       (let ((m (min vlen (length u))))
+         (and (> m 0)
+              (let ((same t)
+                    (i 0))
+                (while (and same (< i m))
+                  (unless (equal (aref vec i) (aref u i))
+                    (setq same nil))
+                  (setq i (1+ i)))
+                same))))
+     used-vecs)))
+
+(defun egfx-browser--menu-displayable-vec-p (vec)
+  "Return non-nil when key vector VEC is a keyboard chord usable in `transient'."
+  (and (vectorp vec)
+       (> (length vec) 0)
+       (not (egfx-browser--key-is-escape-p vec))
+       (cl-every
+        (lambda (ev)
+          (not (or (eq ev 'remap)
+                   (and (symbolp ev)
+                        (string-match-p
+                         "\\`\\(?:.*-\\)?\\(?:mouse\\|wheel\\|drag\\|double-mouse\\|triple-mouse\\)"
+                         (symbol-name ev))))))
+        (append vec nil))))
+
+(defun egfx-browser--menu-collect-own-bindings (keymap &optional prefix)
+  "Collect `(VEC . CMD)' pairs directly defined on KEYMAP (ignoring its parent)."
+  (let ((acc nil))
+    (when (keymapp keymap)
+      (let ((saved-parent (keymap-parent keymap)))
+        (unwind-protect
+            (progn
+              (set-keymap-parent keymap nil)
+              (map-keymap
+               (lambda (ev def)
+                 (let ((vec (vconcat prefix (vector ev))))
+                   (cond
+                    ((keymapp def)
+                     (setq acc (nconc acc (egfx-browser--menu-collect-own-bindings def vec))))
+                    ((and (symbolp def) (not (null def))
+                          (egfx-browser--menu-displayable-vec-p vec))
+                     (setq acc (nconc acc (list (cons vec def))))))))
+               keymap))
+          (set-keymap-parent keymap saved-parent))))
+    acc))
+
+(defun egfx-browser--menu-collect-user-keys (active-map)
+  "Return hash table `CMD -> (KEY-STR ...)' of active user-customized bindings."
+  (let ((tbl (make-hash-table :test #'eq))
+        (candidates nil))
+    ;; 1. Direct bindings added on `egfx-browser-mode-map' (keymap-set / use-package :bind).
+    (dolist (pair (egfx-browser--menu-collect-own-bindings egfx-browser-mode-map))
+      (push pair candidates))
+    ;; 2. Declarative overrides from `egfx-browser-keybindings'.
+    (dolist (entry egfx-browser-keybindings)
+      (when (and (consp entry) (cdr entry))
+        (when-let* ((vec (egfx-browser--key-vec (if (stringp (car entry))
+                                                    (car entry)
+                                                  (key-description (car entry))))))
+          (when (egfx-browser--menu-displayable-vec-p vec)
+            (push (cons vec (cdr entry)) candidates)))))
+    ;; Preserve declaration order (direct mode-map first, then keybindings alist).
+    (dolist (pair (nreverse candidates))
+      (let ((vec (car pair))
+            (cmd (cdr pair)))
+        (when (eq (lookup-key active-map vec) cmd)
+          (let ((kstr (key-description vec)))
+            (unless (member kstr (gethash cmd tbl))
+              (puthash cmd (append (gethash cmd tbl) (list kstr)) tbl))))))
+    tbl))
+
+(defun egfx-browser--menu-key-score (vec)
+  "Lower score means nicer primary shortcut for `transient' display."
+  (let* ((kstr (key-description vec))
+         (len (length vec))
+         (has-super (string-match-p "\\bs-" kstr))
+         (has-meta (string-match-p "\\bM-" kstr))
+         (has-ctrl (string-match-p "\\bC-" kstr))
+         (is-special (string-match-p "<.*>" kstr)))
+    (+ (* len 10)
+       (if has-super 100 0)
+       (if has-meta 40 0)
+       (if has-ctrl 20 0)
+       (if is-special 15 0))))
+
+(defun egfx-browser--menu-fallback-key (cmd active-map used-vecs)
+  "Find the best active non-conflicting key for CMD in ACTIVE-MAP, or nil."
+  (let* ((raw (where-is-internal cmd (list active-map)))
+         (cands nil))
+    (dolist (k raw)
+      (let ((vec (vconcat k)))
+        (when (and (egfx-browser--menu-displayable-vec-p vec)
+                   (eq (lookup-key active-map vec) cmd)
+                   (not (egfx-browser--menu-vec-conflicts-p vec used-vecs)))
+          (push vec cands))))
+    (when cands
+      (setq cands (sort cands (lambda (a b)
+                                (< (egfx-browser--menu-key-score a)
+                                   (egfx-browser--menu-key-score b)))))
+      (key-description (car cands)))))
+
+(defun egfx-browser--menu-resolve-groups (groups-spec &optional active-map)
+  "Resolve GROUPS-SPEC against ACTIVE-MAP so `?' mirrors user keybindings 1:1.
+Two-pass allocation reserves user-overridden keys across all columns before
+assigning preset defaults so cross-column prefix overrides (e.g. binding `<'
+over `< <') never collide."
+  (when (fboundp 'egfx-browser--ensure-keymap-synced)
+    (egfx-browser--ensure-keymap-synced))
+  (let* ((kmap (or active-map (egfx-browser--active-mode-map)))
+         (user-tbl (egfx-browser--menu-collect-user-keys kmap))
+         (ng (length groups-spec))
+         (resolved (make-vector ng nil))
+         (used-vecs nil))
+    ;; Initialize per-group mutable vectors of resolved specs (nil = unresolved).
+    (dotimes (gi ng)
+      (aset resolved gi (make-vector (length (nth gi groups-spec)) nil)))
+    ;; Pass 1: Claim keys for commands that have explicit user overrides.
+    (let ((claimed-cmds (make-hash-table :test #'eq)))
+      (dotimes (gi ng)
+        (let ((items (nth gi groups-spec))
+              (rvec (aref resolved gi)))
+          (cl-loop for spec in items
+                   for ii from 0
+                   do (let* ((cmd (egfx-browser--menu-spec-command spec))
+                             (ukeys (and (not (gethash cmd claimed-cmds))
+                                         (gethash cmd user-tbl))))
+                        (when ukeys
+                          (let ((pick (cl-find-if
+                                       (lambda (ks)
+                                         (let ((v (egfx-browser--menu-key-vec ks)))
+                                           (and v (not (egfx-browser--menu-vec-conflicts-p v used-vecs)))))
+                                       ukeys)))
+                            (when pick
+                              (puthash cmd t claimed-cmds)
+                              (push (egfx-browser--menu-key-vec pick) used-vecs)
+                              (aset rvec ii (cons pick (cdr spec)))))))))))
+    ;; Pass 2: Assign remaining entries (default key if still bound -> fallback -> omit).
+    (dotimes (gi ng)
+      (let ((items (nth gi groups-spec))
+            (rvec (aref resolved gi)))
+        (cl-loop for spec in items
+                 for ii from 0
+                 when (null (aref rvec ii))
+                 do (let* ((def-key (car spec))
+                           (def-vec (egfx-browser--menu-key-vec def-key))
+                           (cmd (egfx-browser--menu-spec-command spec))
+                           (bound-at-def (and def-vec (lookup-key kmap def-vec)))
+                           (chosen
+                            (cond
+                             ;; Default key still points to this exact command & doesn't collide
+                             ((and def-vec
+                                   (eq bound-at-def cmd)
+                                   (not (egfx-browser--menu-vec-conflicts-p def-vec used-vecs)))
+                              def-key)
+                             ;; Command has another live key in active-map
+                             ((egfx-browser--menu-fallback-key cmd kmap used-vecs))
+                             ;; Completely unbound key with no collision: still invocable via menu
+                             ((and def-vec
+                                   (null bound-at-def)
+                                   (not (egfx-browser--menu-vec-conflicts-p def-vec used-vecs)))
+                              def-key)
+                             (t nil))))
+                      (when chosen
+                        (push (egfx-browser--menu-key-vec chosen) used-vecs)
+                        (aset rvec ii (cons chosen (cdr spec))))))))
+    (cl-loop for gi below ng
+             collect (delq nil (append (aref resolved gi) nil)))))
+
+(defun egfx-browser--menu-group-children (prefix groups-spec group-idx)
+  "Build dynamic `transient' children for GROUP-IDX of PREFIX."
+  (when (or (= group-idx 0)
+            (not (eq (car-safe egfx-browser--menu-resolved-cache) prefix)))
+    (setq egfx-browser--menu-resolved-cache
+          (cons prefix (egfx-browser--menu-resolve-groups groups-spec))))
+  (transient-parse-suffixes prefix (nth group-idx (cdr egfx-browser--menu-resolved-cache))))
 
 (transient-define-prefix egfx-browser-vimium-menu ()
   "Interactive 1:1 Vimium keybinding cheatsheet & command menu for `egfx-browser'.
-Every key displayed here also works directly in `vimium' keymap style."
+Dynamically reflects `egfx-browser-keybindings' and `egfx-browser-mode-map'."
   [["Navigate (Vimium)"
-    ("o" "Open / Search (current tab)" egfx-browser-goto)
-    ("O" "Open / Search (new tab)" egfx-browser-open)
-    ("H" "Back (s-[)" egfx-browser-back)
-    ("L" "Forward (s-])" egfx-browser-forward)
-    ("r" "Reload / Wake (C-u hard)" egfx-browser-reload)
-    ("S" "Stop loading" egfx-browser-stop)
-    ("g e" "Edit URL (s-l)" egfx-browser-edit-url)
-    ("g u" "Go up URL hierarchy" egfx-browser-url-up)
-    ("g U" "Go to URL root" egfx-browser-url-root)
-    ("[ [" "Previous page" egfx-browser-prev-page)
-    ("] ]" "Next page" egfx-browser-next-page)
-    ("g s" "View HTML source" egfx-browser-view-source)]
+    :class transient-column
+    :setup-children (lambda (_) (egfx-browser--menu-group-children
+                                 'egfx-browser-vimium-menu egfx-browser--vimium-menu-specs 0))]
    ["Tabs (g0/g$ first/last)"
-    ("t" "New tab (s-t)" egfx-browser-open)
-    ("E" "Private (incognito) tab" egfx-browser-open-private)
-    ("K" "Next tab (gt / C-TAB)" egfx-browser-tab-next)
-    ("J" "Prev tab (gT / C-S-TAB)" egfx-browser-tab-previous)
-    ("^" "Previously visited tab" egfx-browser-tab-previous-visited)
-    ("T" "Search open tabs" egfx-browser-switch-tab)
-    ("v" egfx-browser-tabs
-     :description egfx-browser--menu-tabs-label)
-    ("x" "Close tab (s-w)" egfx-browser-close)
-    ("X" "Restore closed tab (s-T)" egfx-browser-undo-close)
-    ("y t" "Duplicate tab" egfx-browser-duplicate)
-    ("M-p" egfx-browser-toggle-pin
-     :description egfx-browser--menu-pin-label)
-    ("< <" "Move tab left" egfx-browser-tab-move-left)
-    ("> >" "Move tab right" egfx-browser-tab-move-right)
-    ("z z" "Suspend tab (free RAM)" egfx-browser-suspend)
-    ("Q" "Close all unpinned" egfx-browser-close-all)]
+    :class transient-column
+    :setup-children (lambda (_) (egfx-browser--menu-group-children
+                                 'egfx-browser-vimium-menu egfx-browser--vimium-menu-specs 1))]
    ["Scroll, Hints & Find"
-    ("d" "Scroll half-page down (j/k)" egfx-browser-scroll-half-page-down)
-    ("u" "Scroll half-page up (h/l)" egfx-browser-scroll-half-page-up)
-    ("g g" "Scroll to top" egfx-browser-scroll-top)
-    ("G" "Scroll to bottom" egfx-browser-scroll-bottom)
-    ("f" "Link Hints (follow)" egfx-browser-hint-follow)
-    ("F" "Link Hints (background)" egfx-browser-hint-follow-background)
-    ("g i" "Focus text input (M-i)" egfx-browser-focus-input)
-    ("i" egfx-browser-toggle-passthrough
-     :description egfx-browser--menu-pass-label)
-    ("/" "Find in page (n/N next/prev)" egfx-browser-find)
-    ("+" egfx-browser-zoom-in
-     :description egfx-browser--menu-zoom-label)
-    ("-" "Zoom out" egfx-browser-zoom-out)
-    ("0" "Zoom reset (100%)" egfx-browser-zoom-reset)]]
+    :class transient-column
+    :setup-children (lambda (_) (egfx-browser--menu-group-children
+                                 'egfx-browser-vimium-menu egfx-browser--vimium-menu-specs 2))]]
   [["Library & Page"
-    ("b" "Bookmarks (Hub / B)" egfx-browser-bookmarks)
-    ("g b" egfx-browser-bookmark-toggle
-     :description egfx-browser--menu-bookmark-label)
-    ("g h" "History" egfx-browser-history)
-    ("g D" "Downloads" egfx-browser-downloads)
-    ("g d" egfx-browser-color-scheme-toggle
-     :description egfx-browser--menu-dark-label)
-    ("g a" egfx-browser-font-toggle
-     :description egfx-browser--menu-font-label)
-    ("R" egfx-browser-reader-mode
-     :description egfx-browser--menu-reader-label)
-    ("W" "Picture-in-Picture (C-u frame)" egfx-browser-toggle-pip)
-    ("m" egfx-browser-toggle-mute
-     :description egfx-browser--menu-mute-label)]
+    :class transient-column
+    :setup-children (lambda (_) (egfx-browser--menu-group-children
+                                 'egfx-browser-vimium-menu egfx-browser--vimium-menu-specs 3))]
    ["Emacs & Copy (y ...)"
-    ("e" "Edit text field in Emacs" egfx-browser-edit-field)
-    ("y y" "Copy current URL" egfx-browser-copy-url)
-    ("y f" "Hint copy link URL" egfx-browser-hint-yank)
-    ("y s" "Copy page selection (M-w)" egfx-browser-copy-selection)
-    ("y o" "Clip -> Org" egfx-browser-clip-org)
-    ("y m" "Clip -> Markdown" egfx-browser-clip-markdown)
-    ("y l" "Store Org link" egfx-browser-org-store-link)
-    ("&" "Open external browser" egfx-browser-open-external)]
+    :class transient-column
+    :setup-children (lambda (_) (egfx-browser--menu-group-children
+                                 'egfx-browser-vimium-menu egfx-browser--vimium-menu-specs 4))]
    ["Sub-Menus & Tools"
-    ("M" "Tab UI & Sessions..." egfx-browser-session-menu)
-    ("A" egfx-browser-privacy-menu
-     :description egfx-browser--menu-privacy-label)
-    ("g G" "Export / DevTools / Scripts..." egfx-browser-tools-menu)
-    ("," "Settings & site overrides" egfx-browser-settings)
-    ("I" "Page security & info" egfx-browser-page-info)
-    ("<f12>" "DevTools (C-u detach)" egfx-browser-devtools)]]
+    :class transient-column
+    :setup-children (lambda (_) (egfx-browser--menu-group-children
+                                 'egfx-browser-vimium-menu egfx-browser--vimium-menu-specs 5))]]
   (interactive)
+  (setq egfx-browser--menu-resolved-cache nil)
   (egfx-browser--menu-setup 'egfx-browser-vimium-menu))
 
 (transient-define-prefix egfx-browser-menu ()
   "Interactive 1:1 keybinding cheatsheet & command menu for `egfx-browser'.
-Every key displayed here also works directly without opening `?' first.
-Automatically opens `egfx-browser-vimium-menu' when `egfx-browser-keymap-style'
-is `vimium'."
+Every key displayed here mirrors `egfx-browser-mode-map' (including user
+overrides via `egfx-browser-keybindings' or `keymap-set').  Automatically opens
+`egfx-browser-vimium-menu' when `egfx-browser-keymap-style' is `vimium'."
   [["Navigate"
-    ("o" "Open / Search (Omnibar)" egfx-browser-goto)
-    ("O" "Edit URL (s-l)" egfx-browser-edit-url)
-    ("l" "Back (s-[)" egfx-browser-back)
-    ("r" "Forward (s-])" egfx-browser-forward)
-    ("L" "Tab history jump" egfx-browser-tab-history)
-    ("g" "Reload / Wake (C-u hard)" egfx-browser-reload)
-    ("S" "Stop loading" egfx-browser-stop)
-    ("[ [" "Previous page" egfx-browser-prev-page)
-    ("] ]" "Next page" egfx-browser-next-page)]
+    :class transient-column
+    :setup-children (lambda (_) (egfx-browser--menu-group-children
+                                 'egfx-browser-menu egfx-browser--default-menu-specs 0))]
    ["Tabs (s-1..9 / C-TAB)"
-    ("t" "New tab (s-t)" egfx-browser-open)
-    ("T" "New background tab" egfx-browser-open-background)
-    ("E" "Private (incognito) tab" egfx-browser-open-private)
-    ("] t" "Next tab (C-TAB / s-})" egfx-browser-tab-next)
-    ("[ t" "Prev tab (C-S-TAB / s-{)" egfx-browser-tab-previous)
-    ("v" egfx-browser-tabs
-     :description egfx-browser--menu-tabs-label)
-    ("V" "Switch open tab" egfx-browser-switch-tab)
-    ("u" "Undo closed tab (s-T)" egfx-browser-undo-close)
-    ("c" "Duplicate tab" egfx-browser-duplicate)
-    ("x" egfx-browser-toggle-pin
-     :description egfx-browser--menu-pin-label)
-    ("z" "Suspend tab (free RAM)" egfx-browser-suspend)
-    ("q" "Close tab (s-w)" egfx-browser-close)
-    ("Q" "Close all unpinned" egfx-browser-close-all)]
+    :class transient-column
+    :setup-children (lambda (_) (egfx-browser--menu-group-children
+                                 'egfx-browser-menu egfx-browser--default-menu-specs 1))]
    ["Page & View"
-    ("d" egfx-browser-color-scheme-toggle
-     :description egfx-browser--menu-dark-label)
-    ("a" egfx-browser-font-toggle
-     :description egfx-browser--menu-font-label)
-    ("R" egfx-browser-reader-mode
-     :description egfx-browser--menu-reader-label)
-    ("W" "Picture-in-Picture (C-u frame)" egfx-browser-toggle-pip)
-    ("m" egfx-browser-toggle-mute
-     :description egfx-browser--menu-mute-label)
-    ("f" "Link Hints (follow)" egfx-browser-hint-follow)
-    ("F" "Link Hints (background)" egfx-browser-hint-follow-background)
-    ("i" "Focus text input (M-i)" egfx-browser-focus-input)
-    ("C-z" egfx-browser-toggle-passthrough
-     :description egfx-browser--menu-pass-label)
-    ("+" egfx-browser-zoom-in
-     :description egfx-browser--menu-zoom-label)
-    ("-" "Zoom out" egfx-browser-zoom-out)
-    ("0" "Zoom reset (100%)" egfx-browser-zoom-reset)
-    ("/" "Find in page (N/P next/prev)" egfx-browser-find)]]
+    :class transient-column
+    :setup-children (lambda (_) (egfx-browser--menu-group-children
+                                 'egfx-browser-menu egfx-browser--default-menu-specs 2))]]
   [["Library (Hub / C-u full)"
-    ("b" egfx-browser-bookmark-toggle
-     :description egfx-browser--menu-bookmark-label)
-    ("B" "Bookmarks" egfx-browser-bookmarks)
-    ("H" "History" egfx-browser-history)
-    ("D" "Downloads" egfx-browser-downloads)]
+    :class transient-column
+    :setup-children (lambda (_) (egfx-browser--menu-group-children
+                                 'egfx-browser-menu egfx-browser--default-menu-specs 3))]
    ["Emacs & Copy (y ...)"
-    ("e" "Edit text field in Emacs" egfx-browser-edit-field)
-    ("w" "Copy current URL" egfx-browser-copy-url)
-    ("y f" "Hint copy link URL" egfx-browser-hint-yank)
-    ("y s" "Copy page selection (M-w)" egfx-browser-copy-selection)
-    ("y o" "Clip -> Org" egfx-browser-clip-org)
-    ("y m" "Clip -> Markdown" egfx-browser-clip-markdown)
-    ("y l" "Store Org link" egfx-browser-org-store-link)
-    ("&" "Open external browser" egfx-browser-open-external)]
+    :class transient-column
+    :setup-children (lambda (_) (egfx-browser--menu-group-children
+                                 'egfx-browser-menu egfx-browser--default-menu-specs 4))]
    ["Sub-Menus & Tools (direct!)"
-    ("M" "Tab UI & Sessions..." egfx-browser-session-menu)
-    ("A" egfx-browser-privacy-menu
-     :description egfx-browser--menu-privacy-label)
-    ("G" "Export / DevTools / Scripts..." egfx-browser-tools-menu)
-    ("," "Settings & site overrides" egfx-browser-settings)
-    ("I" "Page security & info" egfx-browser-page-info)
-    ("<f12>" "DevTools (C-u detach)" egfx-browser-devtools)]]
+    :class transient-column
+    :setup-children (lambda (_) (egfx-browser--menu-group-children
+                                 'egfx-browser-menu egfx-browser--default-menu-specs 5))]]
   (interactive)
+  (setq egfx-browser--menu-resolved-cache nil)
   (egfx-browser--menu-setup
    (if (eq egfx-browser-keymap-style 'vimium)
        'egfx-browser-vimium-menu
