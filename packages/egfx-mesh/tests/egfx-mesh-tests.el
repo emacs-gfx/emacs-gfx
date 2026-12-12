@@ -282,5 +282,32 @@
                              "p2p-beam-blake2b-payload"))))
         (ignore-errors (delete-directory beam-dir t))))))
 
+(ert-deftest egfx-mesh-test-term-auth-error-refreshes-token ()
+  "A `term-auth-error' native event must refresh the broker token on the canvas."
+  (let* ((buf (generate-new-buffer " *mesh-term-auth-test*"))
+         (fake-cv (egfx-canvas :in 'detached :width 320 :height 200 :backend 'mock))
+         (connect-calls nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local egfx-mesh-term--canvas fake-cv
+                      egfx-mesh-term--node "local"
+                      egfx-mesh-term--pty-id "sh-1"
+                      egfx-mesh-term--connected-key '("/tmp/b.sock" "old-tok" "local" "sh-1"))
+          (cl-letf (((symbol-function 'egfx-mesh--read-broker-info)
+                     (lambda () '((address . "/tmp/b.sock") (token . "fresh-tok"))))
+                    ((symbol-function 'egfx-native-call)
+                     (lambda (_cv cmd &rest args)
+                       (push (cons cmd args) connect-calls))))
+            (egfx-mesh-term--on-native-event buf '(:type term-auth-error))
+            (should (equal connect-calls
+                           '((connect "/tmp/b.sock" "fresh-tok" "local" "sh-1"))))
+            (should (equal egfx-mesh-term--connected-key
+                           '("/tmp/b.sock" "fresh-tok" "local" "sh-1")))
+            ;; Duplicate auth-error with same fresh token must be a no-op (no reconnect storm).
+            (egfx-mesh-term--on-native-event buf '(:type term-auth-error))
+            (should (= (length connect-calls) 1))))
+      (when (egfx-live-p fake-cv) (egfx-close fake-cv))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'egfx-mesh-tests)
 ;;; egfx-mesh-tests.el ends here

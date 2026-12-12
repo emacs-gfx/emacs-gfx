@@ -2664,5 +2664,92 @@ visible timestamp surgical diffing without losing `mark' or `window-point'."
       (when (and app (egaf-live-p app)) (egaf-unmount app))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+(ert-deftest egaf-test-reattach-canvas-resets-retained-scene ()
+  "Re-attaching a fresh canvas after closing a window must emit 100% of scene ops.
+Regression test for missing sidebar/app text labels when reopening a live
+EGAF buffer in a new window (`delete-window' / `quit-window' -> reopen)."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (egaf-dom-sync-delay 0.0)
+         (buf (generate-new-buffer " *egaf-reattach-scene-test*"))
+         (app nil)
+         (captured-by-cv (make-hash-table :test #'eq))
+         (orig-apply (symbol-function 'egfx-scene-apply)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'egfx-scene-apply)
+                   (lambda (cv ops)
+                     (puthash cv (append (gethash cv captured-by-cv) ops)
+                              captured-by-cv)
+                     (funcall orig-apply cv ops))))
+          (with-current-buffer buf
+            (egaf-mode)
+            (setq app
+                  (egaf-mount
+                   :buffer buf :backend 'mock :width 300 :height 640
+                   :render
+                   (lambda (_a st _vw _vh)
+                     (egaf-vstack :width 'fill :height 'fill :padding 10.0 :gap 8.0
+                       (egaf-hstack :width 'fill :overflow 'hidden
+                         (egaf-text "This Mac" :weight 'semibold
+                                    :color (egaf-style-get st :text)))
+                       (egaf-vstack :width 'fill :overflow 'hidden :radius 7.0
+                                    :bg (egaf-style-get st :surface)
+                         (egaf-text "Terminals" :weight 'semibold)
+                         (egaf-text "vdemo-clean")
+                         (egaf-text "Pages" :weight 'semibold)
+                         (egaf-text "Services" :weight 'semibold)))))))
+          (egaf-dom-ensure-synced app)
+          (let* ((cv1 (egaf-app-canvas app))
+                 (ops1 (gethash cv1 captured-by-cv))
+                 (texts1 (cl-loop for op in ops1
+                                  when (eq (car op) :text)
+                                  collect (plist-get (cddr op) :text)))
+                 (groups1 (cl-count-if (lambda (op) (eq (car op) :group)) ops1)))
+            (should (member "This Mac" texts1))
+            (should (member "Terminals" texts1))
+            (should (member "vdemo-clean" texts1))
+            (should (member "Pages" texts1))
+            (should (member "Services" texts1))
+            (should (> groups1 0))
+            ;; 1. Simulate window close + reopen (`egfx-close` + `egaf--attach-canvas-to-app`):
+            ;;    dimensions and tree are IDENTICAL, yet 100% of texts, groups, and `:bg'
+            ;;    must be committed to the fresh canvas `cv2'.
+            (egfx-close cv1)
+            (egaf--attach-canvas-to-app app :backend 'mock)
+            (let* ((cv2 (egaf-app-canvas app))
+                   (ops2 (gethash cv2 captured-by-cv))
+                   (texts2 (cl-loop for op in ops2
+                                    when (eq (car op) :text)
+                                    collect (plist-get (cddr op) :text)))
+                   (groups2 (cl-count-if (lambda (op) (eq (car op) :group)) ops2)))
+              (should-not (eq cv1 cv2))
+              (should (cl-some (lambda (op) (eq (car op) :bg)) ops2))
+              (should (= groups2 groups1))
+              (dolist (lbl '("This Mac" "Terminals" "vdemo-clean" "Pages" "Services"))
+                (should (member lbl texts2)))
+              ;; Visual-text signature was also reset so caret/overlay sync emits onto `cv2'.
+              (let ((egaf-visual-caret 'always))
+                (egaf-dom--sync-visuals app nil)
+                (should (> (hash-table-count (egaf--scene-vtext-items (egaf-app-scene app))) 0)))
+              ;; 2. Defense-in-depth: flushing directly onto a third fresh canvas without
+              ;;    explicitly calling `egaf--scene-reset' must still auto-reset via
+              ;;    `last-canvas' identity guard and emit every label and group.
+              (let ((cv3 (egfx-canvas :in 'detached :width 300 :height 640 :backend 'mock)))
+                (unwind-protect
+                    (progn
+                      (egaf--scene-flush (egaf-app-scene app) cv3 (egaf-app-lbox app)
+                                         (plist-get (egaf-app-style app) :bg)
+                                         (list :style (egaf-app-style app)))
+                      (let* ((ops3 (gethash cv3 captured-by-cv))
+                             (texts3 (cl-loop for op in ops3
+                                              when (eq (car op) :text)
+                                              collect (plist-get (cddr op) :text))))
+                        (should (cl-some (lambda (op) (eq (car op) :bg)) ops3))
+                        (dolist (lbl '("This Mac" "Terminals" "vdemo-clean" "Pages" "Services"))
+                          (should (member lbl texts3)))))
+                  (egfx-close cv3))))))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

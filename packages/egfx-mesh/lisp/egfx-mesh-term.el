@@ -348,7 +348,23 @@ opens in `/mesh:<node>:<cwd>/'."
            (when (stringp tit)
              (setq egfx-mesh-term--title tit))
            (setq egfx-mesh-term--alive (not (null al)))
-           (egfx-mesh-term--refresh-header)))))))
+           (egfx-mesh-term--refresh-header)))
+        ('term-auth-error
+         ;; Broker restarted with a new auth token: refresh and re-authenticate
+         ;; the live GPU terminal cleanly without spinning.
+         (when (and egfx-mesh-term--canvas (egfx-live-p egfx-mesh-term--canvas))
+           (let* ((info (ignore-errors (egfx-mesh--read-broker-info)))
+                  (addr (alist-get 'address info))
+                  (tok (alist-get 'token info))
+                  (nd (or egfx-mesh-term--node "local"))
+                  (pid egfx-mesh-term--pty-id)
+                  (conn-key (list addr tok nd pid)))
+             (when (and addr tok pid
+                        (not (equal egfx-mesh-term--connected-key conn-key)))
+               (ignore-errors
+                 (egfx-native-call egfx-mesh-term--canvas
+                                   'connect addr tok nd pid))
+               (setq egfx-mesh-term--connected-key conn-key)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Non-GPU Fallback Polling (Strictly for `-nw' TTY and `--batch' ERT)
@@ -940,7 +956,7 @@ shortcuts, prefix keys (`C-c c t', `C-x'), `which-key', and `ace-window' native.
             (let* ((info (egfx-mesh--read-broker-info))
                    (addr (alist-get 'address info))
                    (tok (alist-get 'token info))
-                   (conn-key (list addr eff-node real-id))
+                   (conn-key (list addr tok eff-node real-id))
                    (already-live (and egfx-mesh-term--canvas
                                       (egfx-live-p egfx-mesh-term--canvas)))
                    (need-connect (and addr tok

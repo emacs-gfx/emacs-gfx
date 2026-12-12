@@ -904,6 +904,25 @@ term_read_json_line (term_sock_t fd, term_line_reader_t *lr)
 	}
 }
 
+static void
+term_sleep_interruptible (term_state_t *st, int expected_epoch, int total_ms)
+{
+	int rem = total_ms;
+	while (rem > 0
+	       && !atomic_load_explicit(&st->stop_io, memory_order_acquire)
+	       && (expected_epoch < 0
+	           || atomic_load_explicit(&st->io_session_epoch, memory_order_acquire) == expected_epoch)) {
+		int step = rem > 25 ? 25 : rem;
+#ifdef _WIN32
+		Sleep((DWORD) step);
+#else
+		struct timespec ts = { 0, (long) step * 1000000L };
+		nanosleep(&ts, NULL);
+#endif
+		rem -= step;
+	}
+}
+
 #ifdef _WIN32
 static DWORD WINAPI
 term_io_worker (LPVOID arg)
@@ -915,6 +934,8 @@ term_io_worker (void *arg)
 	term_state_t *st = (term_state_t *) arg;
 	term_line_reader_t lr = { NULL, 0, 0 };
 	int active_epoch = -1;
+	int auth_err_notified_epoch = -1;
+	int conn_backoff_ms = 100;
 	uint64_t since_gen = 0;
 	uint64_t since_sb = 0;
 	uint64_t poll_id = 10;
@@ -937,12 +958,7 @@ term_io_worker (void *arg)
 		egfx_pmutex_unlock(&st->mu);
 
 		if (!addr[0] || !pid[0]) {
-#ifdef _WIN32
-			Sleep(20);
-#else
-			struct timespec ts = { 0, 20000000L };
-			nanosleep(&ts, NULL);
-#endif
+			term_sleep_interruptible(st, cur_epoch, 50);
 			continue;
 		}
 
@@ -950,16 +966,13 @@ term_io_worker (void *arg)
 			active_epoch = cur_epoch;
 			since_gen = 0;
 			since_sb = 0;
+			conn_backoff_ms = 100;
 		}
 
 		term_sock_t fd = term_connect_daemon_sock(addr);
 		if (fd == TERM_INVALID_SOCK) {
-#ifdef _WIN32
-			Sleep(80);
-#else
-			struct timespec ts = { 0, 80000000L };
-			nanosleep(&ts, NULL);
-#endif
+			term_sleep_interruptible(st, active_epoch, conn_backoff_ms);
+			conn_backoff_ms = conn_backoff_ms < 2000 ? conn_backoff_ms * 2 : 2000;
 			continue;
 		}
 
@@ -970,16 +983,27 @@ term_io_worker (void *arg)
 		                  tok);
 		if (hn <= 0 || !term_sock_write_all(fd, hello, (size_t) hn)) {
 			term_close_sock_raw(fd);
+			term_sleep_interruptible(st, active_epoch, conn_backoff_ms);
+			conn_backoff_ms = conn_backoff_ms < 2000 ? conn_backoff_ms * 2 : 2000;
 			continue;
 		}
 		lr.len = 0;
 		char *hresp = term_read_json_line(fd, &lr);
 		if (!hresp || strstr(hresp, "\"error\"")) {
+			bool is_auth_err = (hresp && strstr(hresp, "auth") != NULL);
 			free(hresp);
 			term_close_sock_raw(fd);
+			if (is_auth_err && auth_err_notified_epoch != active_epoch
+			    && st->host && st->host->emit_event) {
+				auth_err_notified_epoch = active_epoch;
+				st->host->emit_event(st->surf, "term-auth-error", NULL, 0);
+			}
+			term_sleep_interruptible(st, active_epoch, conn_backoff_ms);
+			conn_backoff_ms = conn_backoff_ms < 2000 ? conn_backoff_ms * 2 : 2000;
 			continue;
 		}
 		free(hresp);
+		conn_backoff_ms = 100;
 
 		egfx_pmutex_lock(&st->io_mu);
 		if (st->sock_fd != TERM_INVALID_SOCK)
@@ -989,6 +1013,7 @@ term_io_worker (void *arg)
 
 		term_send_pty_resize(st, init_r, init_c);
 
+		int rpc_backoff_ms = 200;
 		while (!atomic_load_explicit(&st->stop_io, memory_order_acquire)
 		       && atomic_load_explicit(&st->io_session_epoch, memory_order_acquire) == active_epoch) {
 			char req[512];
@@ -1010,6 +1035,8 @@ term_io_worker (void *arg)
 
 			/* Read lines until we get our `my_id' response (skipping pipelined input acks). */
 			bool got_poll_reply = false;
+			bool got_rpc_error = false;
+			bool pty_exited = false;
 			while (!got_poll_reply && !atomic_load_explicit(&st->stop_io, memory_order_acquire)) {
 				char *line = term_read_json_line(fd, &lr);
 				if (!line) {
@@ -1019,6 +1046,12 @@ term_io_worker (void *arg)
 				uint64_t resp_id = 0;
 				if (term_json_u64(line, "\"id\"", &resp_id) && resp_id == my_id) {
 					got_poll_reply = true;
+					if (strstr(line, "\"error\"") != NULL) {
+						got_rpc_error = true;
+						free(line);
+						break;
+					}
+					rpc_backoff_ms = 200;
 					uint64_t ng = since_gen, nsb = since_sb;
 					if (term_json_u64(line, "\"gen\"", &ng))
 						since_gen = ng;
@@ -1039,6 +1072,8 @@ term_io_worker (void *arg)
 
 					/* Sync cwd / title / alive metadata changes to Emacs without polling. */
 					bool alive_now = (strstr(line, "\"alive\":false") == NULL);
+					if (!alive_now)
+						pty_exited = true;
 					const char *cwd_s = NULL, *tit_s = NULL;
 					size_t cwd_n = 0, tit_n = 0;
 					char new_cwd[512] = {0}, new_tit[256] = {0};
@@ -1094,6 +1129,12 @@ term_io_worker (void *arg)
 			}
 			if (!ok_w)
 				break;
+			if (got_rpc_error) {
+				term_sleep_interruptible(st, active_epoch, rpc_backoff_ms);
+				rpc_backoff_ms = rpc_backoff_ms < 2000 ? rpc_backoff_ms * 2 : 2000;
+			} else if (pty_exited) {
+				term_sleep_interruptible(st, active_epoch, 1000);
+			}
 		}
 
 		egfx_pmutex_lock(&st->io_mu);
@@ -1101,6 +1142,11 @@ term_io_worker (void *arg)
 			st->sock_fd = TERM_INVALID_SOCK;
 		egfx_pmutex_unlock(&st->io_mu);
 		term_close_sock_raw(fd);
+		if (!atomic_load_explicit(&st->stop_io, memory_order_acquire)
+		    && atomic_load_explicit(&st->io_session_epoch, memory_order_acquire) == active_epoch) {
+			term_sleep_interruptible(st, active_epoch, conn_backoff_ms);
+			conn_backoff_ms = conn_backoff_ms < 2000 ? conn_backoff_ms * 2 : 2000;
+		}
 	}
 
 	free(lr.buf);

@@ -2014,6 +2014,12 @@ move `(window-point WIN)' without running buffer-local `post-command-hook'."
                      (setf (egaf--dom-state-timer st) nil)
                      (egaf--dom-project app)))))))))))
 
+(defun egaf--dom-reset-visuals (app)
+  "Clear cached visual-text signature on APP before attaching a new canvas."
+  (when-let* ((st (and (egaf-app-p app) (egaf-app-dom app))))
+    (setf (egaf--dom-state-visual-sig st) nil
+          (egaf--dom-state-scene-flush-seen st) -1)))
+
 (defun egaf--dom-cleanup (app)
   "Dispose timers and edit mode hooks on APP unmount."
   (when-let* ((st (and (egaf-app-p app) (egaf-app-dom app))))

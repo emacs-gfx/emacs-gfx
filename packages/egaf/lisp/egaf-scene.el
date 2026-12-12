@@ -55,6 +55,7 @@ visible whenever content overflows; `never' disables scrollbars."
   (tr-targets (make-hash-table :test #'equal))
   (tr-values (make-hash-table :test #'equal))
   (last-bg nil)
+  (last-canvas nil)
   (flush-count 0)
   (last-op-count 0)
   (last-scroll-only nil)
@@ -2116,10 +2117,42 @@ SPEC keys:
 
 ;;;; Public Scene Flush & O(1) Scroll Fast Path
 
+(defun egaf--scene-reset (scene)
+  "Clear GPU-retained diff caches in SCENE before attaching a fresh canvas.
+Cancels pending scrollbar fade timers and clears cached live items, groups,
+visual-text overlays, transition state, and background so the next flush
+commits the full scene cleanly to the new `egfx-canvas'."
+  (when (egaf--scene-p scene)
+    (when-let* ((sb-tms (egaf--scene-scrollbar-timers scene)))
+      (maphash (lambda (_k tm)
+                 (when (timerp tm) (ignore-errors (cancel-timer tm))))
+               sb-tms)
+      (clrhash sb-tms))
+    (clrhash (egaf--scene-id-to-item scene))
+    (clrhash (egaf--scene-live-items scene))
+    (clrhash (egaf--scene-live-groups scene))
+    (clrhash (egaf--scene-visited-items-scratch scene))
+    (clrhash (egaf--scene-visited-groups-scratch scene))
+    (clrhash (egaf--scene-scroll-groups scene))
+    (clrhash (egaf--scene-scrollbar-alpha scene))
+    (clrhash (egaf--scene-tr-targets scene))
+    (clrhash (egaf--scene-tr-values scene))
+    (clrhash (egaf--scene-lbox-runs scene))
+    (clrhash (egaf--scene-vtext-items scene))
+    (setf (egaf--scene-last-bg scene) nil
+          (egaf--scene-last-canvas scene) nil
+          (egaf--scene-last-op-count scene) 0
+          (egaf--scene-last-scroll-only scene) nil
+          (egaf--scene-last-texts scene) nil
+          (egaf--scene-text-runs scene) nil)))
+
 (defun egaf--scene-flush (scene canvas lbox bg state)
   "Reconcile LBOX against SCENE and commit minimal ops to CANVAS."
   (when (and canvas (egfx-live-p canvas) lbox)
-      (let ((ops-cell (list nil))
+    (unless (eq canvas (egaf--scene-last-canvas scene))
+      (egaf--scene-reset scene)
+      (setf (egaf--scene-last-canvas scene) canvas))
+    (let ((ops-cell (list nil))
           (visited-items (egaf--scene-visited-items-scratch scene))
           (visited-groups (egaf--scene-visited-groups-scratch scene))
           (texts-cell (list nil))

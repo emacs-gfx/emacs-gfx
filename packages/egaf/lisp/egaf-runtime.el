@@ -37,6 +37,7 @@
 
 (defvar bookmark-make-record-function)
 (declare-function egaf--dom-notify-flush "egaf-dom" (app))
+(declare-function egaf--dom-reset-visuals "egaf-dom" (app))
 (declare-function egaf--dom-cleanup "egaf-dom" (app))
 (declare-function egaf--dom-xy-to-pos "egaf-dom" (app screen-x screen-y &optional max-dist))
 (declare-function egaf--dom-place-point-at-xy "egaf-dom" (app screen-x screen-y reveal-caret))
@@ -2844,9 +2845,28 @@ silently dropping the user's click."
          (resolved-style (egaf-app-style app))
          (on-key (egaf-app-on-key app))
          (on-gamepad (egaf-app-on-gamepad app)))
+    ;; Dispose timers, motion state, and retained GPU diff cache from any prior
+    ;; canvas so the freshly created canvas receives 100% of items, groups, bg,
+    ;; and visual-text overlays on its first flush.
+    (egaf--cancel-recommit-timer app)
+    (egaf--cancel-flush-timer app)
+    (when (egaf-app-motion app)
+      (egaf--motion-clear (egaf-app-motion app))
+      (setf (egaf-app-motion app) nil))
+    (egaf--scene-reset (egaf-app-scene app))
+    (when (fboundp 'egaf--dom-reset-visuals)
+      (egaf--dom-reset-visuals app))
     (setf (egaf-app-window app) window
           (egaf-app-headless app) nil
-          (egaf-app-root-dirty app) t)
+          (egaf-app-root-dirty app) t
+          (egaf-app-hovered-key app) nil
+          (egaf-app-hovered-keys app) nil
+          (egaf-app-hovered-id app) nil
+          (egaf-app-hovered-lbox app) nil
+          (egaf-app-active-key app) nil
+          (egaf-app-press-target-key app) nil
+          (egaf-app-press-click-targets app) nil
+          (egaf-app-last-cursor app) 'default)
     (with-current-buffer buf
       (add-hook 'kill-buffer-hook #'egaf--buffer-cleanup nil t)
       (let ((cv (egfx-canvas
