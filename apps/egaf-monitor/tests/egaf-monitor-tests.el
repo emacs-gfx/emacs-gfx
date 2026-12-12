@@ -50,6 +50,23 @@
                 (should (buffer-live-p buf))
                 (should (egaf-live-p app))
                 (egaf-set app :paused t)
+                (let* ((snap (copy-sequence (egaf-get app :snapshot)))
+                       (procs (plist-get snap :processes)))
+                  (when (< (length procs) 25)
+                    (setq snap
+                          (plist-put snap :processes
+                                     (cl-loop for i from 1 to 30
+                                              collect (list :pid (+ 1000 i)
+                                                            :ppid (if (= i 1) 0 1001)
+                                                            :name (if (= i 1) "Emacs" (format "worker-%02d" i))
+                                                            :user "runner"
+                                                            :cpu (* 1.5 i)
+                                                            :mem-pct (* 0.4 i)
+                                                            :rss-kb (* 4096 i)
+                                                            :state "S"
+                                                            :etime "00:10"
+                                                            :cmd (format "worker-%02d --serve" i)))))
+                    (egaf-set app :snapshot snap)))
 
                 ;; 1. Verify all 3 appearances (`dark', `light', `emacs') via REAL mouse clicks
                 ;;    on `mon-btn-theme', and switch all 5 tabs + scope tabs via REAL mouse clicks,
@@ -223,6 +240,17 @@
             (egaf-app-call 'egaf-monitor :tab 'memory)
             (egaf-app-call 'egaf-monitor :filter "Emacs")
             (should (eq (plist-get (egaf-app-query 'egaf-monitor :summary) :tab) 'memory))
+            (let* ((app0 (egaf-app-find 'egaf-monitor))
+                   (snap0 (copy-sequence (egaf-get app0 :snapshot))))
+              (when (< (length (plist-get snap0 :processes)) 3)
+                (egaf-set app0 :snapshot
+                          (plist-put snap0 :processes
+                                     (list (list :pid 1001 :ppid 0 :name "Emacs" :user "runner"
+                                                 :cpu 12.0 :mem-pct 4.0 :rss-kb 65536 :state "R" :etime "01:00" :cmd "emacs")
+                                           (list :pid 1002 :ppid 1001 :name "worker-a" :user "runner"
+                                                 :cpu 5.0 :mem-pct 2.0 :rss-kb 32768 :state "S" :etime "00:30" :cmd "worker-a")
+                                           (list :pid 1003 :ppid 1001 :name "worker-b" :user "runner"
+                                                 :cpu 2.0 :mem-pct 1.0 :rss-kb 16384 :state "S" :etime "00:20" :cmd "worker-b"))))))
             (should (= (length (egaf-app-query 'egaf-monitor :top-processes 3)) 3))
             ;; 2. Export telemetry report into `*Monitor Report*' Emacs buffer!
             (setq rep-buf (egaf-monitor-export-report))

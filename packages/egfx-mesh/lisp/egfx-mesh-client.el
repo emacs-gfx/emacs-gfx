@@ -130,12 +130,13 @@ Never spawns an external OS browser."
     (cl-find-if #'file-executable-p cands)))
 
 (defun egfx-mesh--cli-binary ()
-  "Return path to `bin/egfx-mesh' or `native/egfx-meshd' for async CLI calls."
-  (let* ((root (egfx-mesh--package-root))
-         (script (and root (expand-file-name "bin/egfx-mesh" root))))
-    (if (and script (file-executable-p script))
-        script
-      (egfx-mesh--daemon-binary))))
+  "Return path to `bin/egfx-mesh' or `native/egfx-meshd' when daemon exists."
+  (when-let* ((daemon (egfx-mesh--daemon-binary)))
+    (let* ((root (egfx-mesh--package-root))
+           (script (and root (expand-file-name "bin/egfx-mesh" root))))
+      (if (and script (file-executable-p script))
+          script
+        daemon))))
 
 (defun egfx-mesh--runtime-dir ()
   "Return the unified `0700' runtime directory shared with `egfx-meshd'."
