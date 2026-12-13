@@ -258,8 +258,12 @@ test_bootstrap_js (void)
 	CHECK(strstr(js, "function syncSelection(") != NULL);
 	CHECK(strstr(js, "clearSelection:clearSelection") != NULL);
 	CHECK(strstr(js, "syncSelection:syncSelection") != NULL);
-	/* Interactive ARIA widget & modal focus tracking + Escape dismissal (Issue #22) */
+	/* Interactive ARIA widget & modal focus tracking + Escape dismissal (Issue #22, #31) */
 	CHECK(strstr(js, "function isWidgetEl(") != NULL);
+	CHECK(strstr(js, "function isPopupBox(") != NULL);
+	CHECK(strstr(js, "function controlledPopupOf(") != NULL);
+	CHECK(strstr(js, "function activePopupWidget(") != NULL);
+	CHECK(strstr(js, "aria-controls") != NULL);
 	CHECK(strstr(js, "function watchWidget(") != NULL);
 	CHECK(strstr(js, "function watchRoot(") != NULL);
 	CHECK(strstr(js, "function escapeActive(") != NULL);

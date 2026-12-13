@@ -45,7 +45,7 @@
 
 ### 2.2 单行矢量工具栏与可配置多 Tab 展示（`egfx-browser-tab-style`）
 
-浏览器顶部严格只保留 **一行** 自适应深浅主题的 `header-line` 地址导航栏（绝不私自开启额外 `tab-line` 造成顶部套娃，同时完整保留 Emacs `mode-line`），全部图标采用缓存的 Retina 矢量 SVG 绘制（终端下自动降级为文本符号）：
+浏览器顶部严格只保留 **一行** 自适应深浅主题的 `header-line` 地址导航栏（绝不私自开启额外 `tab-line` 造成顶部套娃，默认保留 Emacs `mode-line`；若想隐藏浏览器缓冲区 `mode-line`，可通过 `(add-hook 'egfx-browser-mode-hook (lambda () (setq-local mode-line-format nil)))` 配置），全部图标采用缓存的 Retina 矢量 SVG 绘制（终端下自动降级为文本符号）：
 
 - **导航与地址栏**：矢量后退 / 前进（不可用时自动柔暗且取消 hover 高亮，与键盘 `l`/`r`、macOS 触摸板双指滑共用历史栈）、刷新 / 停止（Shift+点击或 `C-u g` 绕过 HTTP 缓存硬刷新）、居中胶囊地址栏（含状态徽标、`↗` 悬停链接预览与星标收藏按钮）、矢量声音开关（`m`）、缩放 `[120%]`、查找计数 `[/词 3/17]`、下载进度与 `≡` 菜单按钮。
 - **五种可配置 Tab 展示风格**（通过 `egfx-browser-tab-style` 配置，或随时按 `M y` / `M-x egfx-browser-tab-style-set` 实时切换）：

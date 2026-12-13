@@ -92,6 +92,11 @@ make -C egfx-browser/native
           ("w"   . egfx-browser-copy-url))
         egfx-browser-restore-session-on-startup 'ask)  ; 'ask（右上角气泡）、'auto 或 nil
   ```
+- 通过 `egfx-browser-mode-hook` 按缓冲区自定义浏览器界面（例如隐藏浏览器 buffer 的 `mode-line`）：
+  ```elisp
+  (add-hook 'egfx-browser-mode-hook
+            (lambda () (setq-local mode-line-format nil)))
+  ```
 - 导出 Cookie（含 `HttpOnly`）与 `localStorage` 给 AI 浏览器（Playwright `storageState.json`、Cookie JSON、Netscape `cookies.txt`，落盘权限 `0600`）：按 `A E`（`M-x egfx-browser-export-cookies`），或在 Elisp 中调用 `egfx-browser-export-cookies-async`。
 
 ## UserScripts 与 UserStyles（用户脚本与样式）

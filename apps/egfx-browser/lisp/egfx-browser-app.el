@@ -3257,10 +3257,12 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
 
 (define-derived-mode egfx-browser-mode special-mode "Browser"
   "Major mode for native cross-platform WebView browser buffers.
-Preserves Emacs `mode-line' and provides unified keyboard browsing: shortcuts
-work by default while clicking editable page inputs automatically hands focus
-and native OS IME to the WebView.  Press `ESC' or click outside an input to
-return seamlessly, or press `C-z' for explicit raw-key passthrough."
+Preserves Emacs `mode-line' by default (customize per-buffer settings such as
+hiding `mode-line-format' via `egfx-browser-mode-hook') and provides unified
+keyboard browsing: shortcuts work by default while clicking editable page
+inputs automatically hands focus and native OS IME to the WebView.  Press `ESC'
+or click outside an input to return seamlessly, or press `C-z' for explicit
+raw-key passthrough."
   (setq-local buffer-read-only t)
   (use-local-map (egfx-browser--active-mode-map))
   (setq-local cursor-type nil)

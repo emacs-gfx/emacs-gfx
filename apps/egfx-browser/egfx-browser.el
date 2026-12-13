@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 ETAF contributors
 
 ;; Author: ETAF contributors
-;; Version: 0.7.1
+;; Version: 0.7.2
 ;; Package-Requires: ((emacs "29.1") (egfx "0.2.1"))
 ;; Keywords: hypermedia, web, tools
 ;; URL: https://github.com/emacs-gfx/egfx-browser
@@ -346,6 +346,10 @@
 ;;
 ;; Variable: egfx-browser-edit-mode-map
 ;; Keymap active in `egfx-browser-edit-mode' buffers.
+;;
+;; Hook: egfx-browser-mode-hook
+;; Normal hook run after entering `egfx-browser-mode' (e.g., to hide `mode-line-format').
+;;;###autoload (defvar egfx-browser-mode-hook nil "Normal hook run after entering `egfx-browser-mode'.")
 ;;
 ;; Hook: egfx-browser-message-hook
 ;; Abnormal hook called with `(BUFFER MESSAGE)' on custom page web messages.

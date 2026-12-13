@@ -40,7 +40,7 @@ This manual is structured for both **human users** and **AI agents**: start with
 
 ### 2.2 Single-Row Modern Toolbar & Configurable Tab UI (`egfx-browser-tab-style`)
 
-Every browser window keeps **strictly one top toolbar row** (`header-line-format`, leaving Emacs's `mode-line` and any user `tab-bar-mode` untouched without stacking extra horizontal bars), using cached Retina vector SVG icons with contrast-guarded dark/light colors:
+Every browser window keeps **strictly one top toolbar row** (`header-line-format`, leaving Emacs's `mode-line` and any user `tab-bar-mode` untouched without stacking extra horizontal bars; to hide `mode-line` in browser buffers, add `(lambda () (setq-local mode-line-format nil))` to `egfx-browser-mode-hook`), using cached Retina vector SVG icons with contrast-guarded dark/light colors:
 
 - **Toolbar controls**: crisp vector Back / Forward (dimmed with no hover highlight when unavailable; shares native history stack with `l`/`r` and macOS trackpad swipe), Reload / Stop (`Shift`-click or `C-u g` hard-reloads bypassing HTTP cache), recessed address pill (active state badges `INPUT`/`PASS`/`PRIV`/`[profile]`/`PIN`/`AD-OFF`/`READ`/`!HTTP`/`!TLS`, bold title & URL or `↗` hover target, right-aligned bookmark star), audio speaker (`m`), zoom `[120%]`, find counter `[/query 3/17]`, downloads badge, and `≡` menu button.
 - **Five configurable Tab UI styles** via `egfx-browser-tab-style` (or live switch with `M y` / `M-x egfx-browser-tab-style-set`):

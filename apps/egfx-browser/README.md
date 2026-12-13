@@ -97,6 +97,11 @@ Run `M-x egfx-browser-doctor` to inspect native module, engine, SQLite, and capa
           ("w"   . egfx-browser-copy-url))
         egfx-browser-restore-session-on-startup 'ask)  ; 'ask (top-right popup), 'auto, or nil
   ```
+- Per-buffer mode customization via `egfx-browser-mode-hook` (for example, hiding `mode-line` in browser buffers):
+  ```elisp
+  (add-hook 'egfx-browser-mode-hook
+            (lambda () (setq-local mode-line-format nil)))
+  ```
 - Export cookies (`HttpOnly` included) & `localStorage` for AI browsers (Playwright `storageState.json`, Cookie JSON, Netscape `cookies.txt` saved with `0600` permissions): press `A E` (`M-x egfx-browser-export-cookies`) or call `egfx-browser-export-cookies-async` from Elisp.
 
 ## UserScripts & UserStyles

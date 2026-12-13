@@ -4940,5 +4940,33 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
         (when (file-directory-p tmp-dir)
           (ignore-errors (delete-directory tmp-dir t)))))))
 
+(ert-deftest egfx-browser-test-mode-hook-and-hide-mode-line ()
+  "Verify Issue #32 `egfx-browser-mode-hook' fires and preserves hidden `mode-line-format'."
+  (egfx-browser-test--with-profile
+    (let* ((ran nil)
+           (hide-ml (lambda ()
+                      (push (current-buffer) ran)
+                      (setq-local mode-line-format nil)))
+           (egfx-browser-mode-hook (cons hide-ml egfx-browser-mode-hook))
+           (buf nil))
+      (should (boundp 'egfx-browser-mode-hook))
+      (unwind-protect
+          (progn
+            (setq buf (egfx-browser-open "https://example.com/hook-test"))
+            (should (memq buf ran))
+            (with-current-buffer buf
+              (should (derived-mode-p 'egfx-browser-mode))
+              (should (local-variable-p 'mode-line-format))
+              (should (null mode-line-format))
+              ;; Simulate PiP entering and closing: saved local `nil' must remain `nil'
+              (setq egfx-browser--pip-saved-mode-line
+                    (cons (local-variable-p 'mode-line-format) mode-line-format))
+              (setq-local mode-line-format '(:eval (egfx-browser--pip-mode-line)))
+              (setq egfx-browser--pip-buffer buf)
+              (egfx-browser-pip-close)
+              (should (local-variable-p 'mode-line-format))
+              (should (null mode-line-format))))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here
