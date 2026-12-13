@@ -8,6 +8,11 @@
 
 **`egaf-ncm`** 是基于 [`egaf`](https://github.com/emacs-gfx/egaf) 与 [`egfx`](https://github.com/emacs-gfx/egfx) 声明式构建的网易云音乐 3.x 原生 GPU 桌面客户端（`M-x egaf-ncm`）、迷你播放侧栏（`M-x egaf-ncm-sidebar`）与视图解耦的无头可编程音乐引擎，面向原版 **GNU Emacs 29.1+**。
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-04-search-and-ret-play.webp" alt="在 egaf-ncm 歌单中用 C-s / swiper 搜索高亮目标歌曲并按 RET 播放" width="49%">
+  <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-05-vinyl-set-mark-copy-lyrics.webp" alt="在 60 FPS 旋转黑胶全屏 GPU 歌词页直接用 C-SPC 框选复制歌词到 Org 笔记" width="49%">
+</p>
+
 ## 一、核心架构与功能体系
 
 1. **自适应桌面界面与宿主主题融合**：完整还原网易云 3.1 桌面端视觉结构，包含窄分屏自动折叠为 `60px` 图标栏的自适应导航轨、实时联想搜索框与 `76px` 常驻播放控制栏；默认采用 `'emacs` 主题自动贴合当前 Emacs 配色，同时内置 `netease-light` 与 `netease-dark` 双品牌主题。

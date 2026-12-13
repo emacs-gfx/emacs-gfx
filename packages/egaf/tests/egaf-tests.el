@@ -2751,5 +2751,37 @@ EGAF buffer in a new window (`delete-window' / `quit-window' -> reopen)."
       (when (and app (egaf-live-p app)) (egaf-unmount app))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+(ert-deftest egaf-test-mount-inline-preserves-host-document ()
+  "Mounting an inline widget via `egaf-mount-inline' must never erase host prose,
+set `buffer-read-only', or hijack `face-remapping-alist' on the host document."
+  (let ((egfx-default-backend 'mock)
+        (buf (generate-new-buffer " *egaf-test-inline-org*"))
+        (app nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (insert "#+TITLE: Inline Host Doc\n\n* Heading Above\n\n")
+          (let ((mount-pt (point)))
+            (insert "\n\n* Heading Below\nBody paragraph stays editable.\n")
+            (goto-char mount-pt)
+            (setq app
+                  (egaf-mount-inline
+                   :buffer buf :columns 40 :rows 4 :palette 'emacs
+                   :state '(:n 1)
+                   :render (lambda (a _st _vw _vh)
+                             (egaf-text (format "Inline Card %d" (egaf-get a :n 0))))))
+            (egaf-dom-ensure-synced app)
+            (egaf-set app :n 2)
+            (egaf-dom-ensure-synced app)
+            (should (not buffer-read-only))
+            (should (null (egaf-buffer-app buf)))
+            (should (null face-remapping-alist))
+            (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
+              (should (string-match-p "Heading Above" txt))
+              (should (string-match-p "Heading Below" txt))
+              (should (string-match-p "Body paragraph stays editable" txt)))))
+      (when (buffer-live-p buf)
+        (kill-buffer buf))
+      (should-not (and app (egaf-live-p app))))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

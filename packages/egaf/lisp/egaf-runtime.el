@@ -153,10 +153,14 @@
   (height 680.0)
   dom
   on-gamepad
-  on-key)
+  on-key
+  (inline nil))
 
 (defvar-local egaf--buffer-app nil
   "Active `egaf-app' mounted in the current buffer.")
+
+(defvar-local egaf--inline-apps nil
+  "Inline `:in \\='point' / overlay `egaf-app' widgets mounted in the buffer.")
 
 (defvar-local egaf--emulation-maps nil
   "Buffer-local `emulation-mode-map-alists' table for editable & scoped keymaps.")
@@ -280,9 +284,10 @@ Automatically subscribes only the reading component (or root) to KEY."
 (defun egaf--sync-buffer-bg (app bg)
   "Match APP buffer's local `default' face background (and GUI mask fg) to BG.
 Masking GUI foreground to BG keeps Text-DOM shadow text invisible behind the
-Metal view so fast window-divider drags never leak raw text characters."
+Metal view so fast window-divider drags never leak raw text characters.
+Skipped for inline widgets (`egaf-mount-inline') sharing a host prose buffer."
   (let ((buf (egaf-app-buffer app)))
-    (when (and (stringp bg) buf (buffer-live-p buf))
+    (when (and (not (egaf-app-inline app)) (stringp bg) buf (buffer-live-p buf))
       (with-current-buffer buf
         (when-let* ((old (egaf-app-face-cookie app)))
           (ignore-errors (face-remap-remove-relative old)))
@@ -2644,7 +2649,8 @@ silently dropping the user's click."
         (with-current-buffer buf
           (setq egaf--emulation-maps nil
                 emulation-mode-map-alists
-                (delq 'egaf--emulation-maps emulation-mode-map-alists))
+                (delq 'egaf--emulation-maps emulation-mode-map-alists)
+                egaf--inline-apps (delq app egaf--inline-apps))
           (when (eq egaf--buffer-app app)
             (setq egaf--buffer-app nil))))
       (when (and cv (egfx-live-p cv))
@@ -2652,9 +2658,14 @@ silently dropping the user's click."
   t)
 
 (defun egaf--buffer-cleanup ()
-  "Buffer-local `kill-buffer-hook' unmounting any live `egaf-app'."
-  (when (and egaf--buffer-app (null (buffer-base-buffer)))
-    (egaf-unmount egaf--buffer-app)))
+  "Buffer-local `kill-buffer-hook' unmounting any live `egaf-app' instances."
+  (when (null (buffer-base-buffer))
+    (when egaf--buffer-app
+      (egaf-unmount egaf--buffer-app))
+    (dolist (inl (copy-sequence egaf--inline-apps))
+      (when (egaf-live-p inl)
+        (egaf-unmount inl)))
+    (setq egaf--inline-apps nil)))
 
 (defun egaf--bookmark-make-record ()
   "Construct an Emacs `bookmark.el' record for the current `egaf-mode' buffer."
@@ -2858,6 +2869,7 @@ silently dropping the user's click."
       (egaf--dom-reset-visuals app))
     (setf (egaf-app-window app) window
           (egaf-app-headless app) nil
+          (egaf-app-inline app) (or (eq in 'point) (overlayp in))
           (egaf-app-root-dirty app) t
           (egaf-app-hovered-key app) nil
           (egaf-app-hovered-keys app) nil
@@ -2900,7 +2912,8 @@ silently dropping the user's click."
                :on-tick (lambda ()
                           (when (egaf-live-p app)
                             (egaf--recommit-scene app)))))
-        (unless (eq target-in 'point)
+        (if (egaf-app-inline app)
+            (cl-pushnew app egaf--inline-apps)
           (setq egaf--buffer-app app)))
       (egaf-refresh app))
     app))
@@ -2936,9 +2949,11 @@ RENDER is `(lambda (app style width height) -> egaf-node)'."
                                    styles
                                  (egaf-stylesheet styles))))
          (st-tbl (make-hash-table :test #'equal))
+         (inline-p (or (eq in 'point) (overlayp in)))
          (app (egaf--app-make
                :name name
                :headless (not (null headless))
+               :inline inline-p
                :buffer buf
                :window window
                :render-fn render
@@ -2986,10 +3001,11 @@ RENDER is `(lambda (app style width height) -> egaf-node)'."
             (when th (egaf-set-palette app th)))))))
     (egaf--sync-buffer-bg app (plist-get resolved-style :bg))
     (with-current-buffer buf
-      (when (and (not (eq in 'point)) egaf--buffer-app)
+      (when (and (not inline-p) egaf--buffer-app)
         (egaf-unmount egaf--buffer-app))
       (add-hook 'kill-buffer-hook #'egaf--buffer-cleanup nil t)
-      (unless (eq in 'point)
+      (if inline-p
+          (cl-pushnew app egaf--inline-apps)
         (setq egaf--buffer-app app)))
     (when name
       (puthash name app egaf--live-apps))

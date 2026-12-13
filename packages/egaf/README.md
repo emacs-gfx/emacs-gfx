@@ -13,6 +13,10 @@ EGAF establishes an architectural isomorphism between modern 2D desktop graphics
 <p align="center">
   <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-monitor.webp" alt="EGAF powering egaf-monitor cross-host GPU Activity Monitor inside GNU Emacs" width="100%">
 </p>
+<p align="center">
+  <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-05-vinyl-set-mark-copy-lyrics.webp" alt="C-SPC set-mark region selection right on the 60 FPS GPU rotating vinyl lyrics screen" width="49%">
+  <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-08-org-inline-gpu-and-timestamp-links.webp" alt="Live interactive 120 FPS GPU card embedded inline inside Org prose via egaf-mount-inline" width="49%">
+</p>
 
 ## 1. Five-Layer Architectural Stack
 

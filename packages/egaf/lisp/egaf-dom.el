@@ -1160,6 +1160,7 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
   (when (and egaf-dom-enabled
              (egaf-live-p app)
              (not (egaf-app-headless app))
+             (not (egaf-app-inline app))
              (egaf-app-lbox app)
              (egaf-app-concrete-tree app))
     (let* ((st (egaf--dom-ensure-state app))
@@ -1984,7 +1985,10 @@ move `(window-point WIN)' without running buffer-local `post-command-hook'."
 
 (defun egaf--dom-notify-flush (app)
   "Notify `egaf-dom' that APP finished a layout/scene flush."
-  (when (and egaf-dom-enabled (egaf-live-p app) (not (egaf-app-headless app)))
+  (when (and egaf-dom-enabled
+             (egaf-live-p app)
+             (not (egaf-app-headless app))
+             (not (egaf-app-inline app)))
     (let ((st (egaf--dom-ensure-state app)))
       (setf (egaf--dom-state-dirty st) t)
       (cond
@@ -2035,7 +2039,7 @@ move `(window-point WIN)' without running buffer-local `post-command-hook'."
 
 (defun egaf--dom-xy-to-pos (app screen-x screen-y &optional max-dist)
   "Map GPU `(SCREEN-X, SCREEN-Y)' to Spatial Buffer character position in APP."
-  (when (and egaf-dom-enabled (egaf-live-p app))
+  (when (and egaf-dom-enabled (egaf-live-p app) (not (egaf-app-inline app)))
     (egaf-dom-ensure-synced app)
     (when-let* ((st (egaf-app-dom app))
                 (scene (egaf-app-scene app))
@@ -2059,7 +2063,7 @@ move `(window-point WIN)' without running buffer-local `post-command-hook'."
 
 (defun egaf--dom-place-point-at-xy (app screen-x screen-y reveal-caret)
   "Place `(point)' & `window-point' at `(SCREEN-X, SCREEN-Y)'."
-  (when (and egaf-dom-enabled (egaf-live-p app))
+  (when (and egaf-dom-enabled (egaf-live-p app) (not (egaf-app-inline app)))
     (let ((buf (egaf-app-buffer app)))
       (when (buffer-live-p buf)
         (with-current-buffer buf
@@ -2463,7 +2467,7 @@ Delegates when:
   (let ((app (cond ((egaf-app-p app-or-name) app-or-name)
                    ((null app-or-name) (egaf-buffer-app))
                    (t (egaf-app-find app-or-name)))))
-    (when (and app (egaf-live-p app))
+    (when (and app (egaf-live-p app) (not (egaf-app-inline app)))
       (when (egaf-app-root-dirty app)
         (egaf--flush-app app))
       (let ((st (egaf--dom-ensure-state app)))

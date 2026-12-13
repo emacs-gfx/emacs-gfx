@@ -7,7 +7,7 @@ description: "Daemon-decoupled multi-host persistent workspace for GNU Emacs 29.
 
 Rather than treating remote shells, file access, port forwarding, and host monitoring as disconnected tools tied to a fragile UI session, `egfx-mesh` consolidates **terminal processes, filesystems, network services, and host telemetry** across your local machine and remote Linux/macOS servers into one daemon-owned session fabric decoupled from the Emacs process lifecycle.
 
-![egaf-mesh sidebar, 120 FPS GPU terminal, native Dired, and ace-window overlay badges inside GNU Emacs](/showcase/egaf-mesh.webp)
+![egaf-mesh sidebar, remote 120 FPS GPU terminal with cursor-anchored Chinese IME preedit, /mesh: remote Dired, and ace-window jump badges](/showcase/mesh-02-gpu-term-ime-ace-window.webp)
 
 ## 1. Three-Layer Architectural Overview
 
@@ -33,10 +33,16 @@ The workspace stack is structured into three progressive layers:
 - **Local Shadow Cache + Async Blake2b Atomic CAS**: Directory listings and file reads synchronize over the persistent daemon channel into a fast local shadow cache so syntax highlighting, Tree-sitter, and editing never stall Emacs's UI thread. Saving (`C-x C-s`) performs an atomic 32-byte Blake2b compare-and-swap write on the remote host, automatically launching three-way `ediff` merge if a remote task modified the file concurrently.
 - **Streaming Remote Search**: `M-x egfx-mesh-rg` executes multi-core remote `ripgrep` over the mesh channel and streams structured matches directly into Emacs.
 
+![Blake2b CAS concurrent edit protection automatically opens native side-by-side Ediff instead of overwriting remote changes](/showcase/mesh-03-remote-wdired-and-ediff.webp)
+
 ### 3. Zero-Config Host Onboarding & Inline Remote Web Services
 
 - **One-Step SSH/P2P Node Bootstrap**: Click `+` in the sidebar or run `M-x egfx-mesh-connect` with any `user@host` or `~/.ssh/config` alias. `egfx-mesh` detects the remote OS/CPU architecture, bootstraps `egfx-meshd`, and establishes an encrypted LAN-P2P or SSH-tunneled channel automatically.
 - **Auto-Discovered HTTP Services & Side-by-Side Preview**: Listening HTTP ports on each host are detected automatically and forwarded to `127.0.0.1` on click, opening side-by-side inside native [`egfx-browser`](/egfx-browser/).
+
+![Inline zero-preinstall SSH onboarding drawer beside the single-page M-x egfx-mesh Magit-style command hub](/showcase/mesh-01-sidebar-and-command-hub.webp)
+
+![Three-pane remote Web workflow: lightos sidebar, live remote HTTP server terminal, and side-by-side in-Emacs egfx-browser](/showcase/mesh-04-remote-web-three-pane.webp)
 
 ## 3. Host-Isolated Control Plane & Cross-Host App Bus (`egaf-mesh`)
 
@@ -45,6 +51,10 @@ The workspace stack is structured into three progressive layers:
   - Top action bar provides **`Term`** (new persistent GPU terminal), **`Dired`** (native `/mesh:` directory), and **`Web`** (synced `egfx-browser` window);
   - **`Terminals`**, **`Pages`**, and **`Services`** track the selected host strictly `1:1`, synchronizing focus and close actions bidirectionally with your active Emacs windows.
 - **Cross-Host EGAF Application Bus**: Every connected Mesh host is immediately available to EGAF applications — switch the host badge in [`egaf-monitor`](/egaf/) to inspect remote Linux CPU/memory waveforms, expand remote process trees, send `SIGTERM`/`SIGKILL`, or jump straight into remote `/mesh:` `Dired`.
+
+![Multi-host Attention Inbox with [!Mesh:1 waiting] mode-line alert and one-key 3ms remote [y] approval](/showcase/mesh-05-ai-context-and-inbox.webp)
+
+![egaf-monitor inspecting remote 16-core Linux (lightos) waveforms, systemd process tree, and live PID Inspector drawer](/showcase/mesh-06-cross-host-linux-monitor.webp)
 
 ## 4. Installation & Quick Start (Zero Rust Toolchain Required)
 

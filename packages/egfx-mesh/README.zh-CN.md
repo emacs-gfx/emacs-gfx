@@ -13,6 +13,10 @@
 <p align="center">
   <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-mesh.webp" alt="GNU Emacs 内运行的 egfx-mesh 120 FPS 持久 GPU 终端、原生 Dired 与 ace-window 跳窗透出" width="100%">
 </p>
+<p align="center">
+  <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/mesh-04-remote-web-three-pane.webp" alt="左侧 lightos 侧栏、中间远程 Web 服务终端与右侧内置 egfx-browser 实时网页三栏同框" width="49%">
+  <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/mesh-06-cross-host-linux-monitor.webp" alt="egaf-monitor 监控远程 16 核 Linux 实时波形与 systemd 进程树" width="49%">
+</p>
 
 ## 一、三层架构与核心能力
 

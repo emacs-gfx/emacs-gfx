@@ -13,6 +13,10 @@ EGAF 致力于在现代桌面级二维图形排版与 Emacs 纯文本缓冲区�
 <p align="center">
   <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-monitor.webp" alt="基于 EGAF 在 GNU Emacs 内运行的跨主机 GPU 活动监视器 egaf-monitor" width="100%">
 </p>
+<p align="center">
+  <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-05-vinyl-set-mark-copy-lyrics.webp" alt="在 60 FPS 黑胶 GPU 歌词画面上直接 C-SPC 框选复制歌词" width="49%">
+  <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-08-org-inline-gpu-and-timestamp-links.webp" alt="Org 文档内嵌活的 120 FPS GPU 卡片（egaf-mount-inline）与自动快捷键侧栏" width="49%">
+</p>
 
 ## 一、自底向上的五层架构体系
 

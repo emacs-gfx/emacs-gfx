@@ -7,7 +7,7 @@ description: 面向原版 GNU Emacs 29.1+ 的五层声明式 120 FPS 原生 GPU 
 
 EGAF 的核心设计目标，是在提供现代桌面级 120 FPS 二维排版与矢量渲染能力的同时，完整继承 Emacs 以文本缓冲区为核心的交互与可编程体系。通过**空间文本画布同构（`egaf-dom`）**与**视图解耦的无头可编程架构（`egaf-emacs`）**，每一款 EGAF 图形应用默认融入当前 Emacs 主题，并原生具备与纯文本 buffer 一致的检索、光标导航、结构化剪贴板、原位文本编辑与 Elisp 脚本编排能力。
 
-![EGAF 与 egaf-monitor 在 GNU Emacs 内以 Metal GPU 实时运行](/showcase/egaf-monitor.webp)
+![EGAF 与 egaf-monitor：700+ 折叠父子进程树、右侧详情抽屉与 60 秒负载波形](/showcase/egaf-01-monitor-tree-inspector.webp)
 
 ## 一、自底向上的五层架构总览
 
@@ -32,6 +32,12 @@ EGAF 由五个职责正交的层级递进组成：下四层负责硬件绘制、
 3. **双模态结构化剪贴板**：复制操作（`M-w`）在写入人类可读纯文本的同时，附带完整的 `'egaf-object` 领域对象属性（如进程快照、曲目元数据或歌单实体）；粘贴操作（`C-y`）可在不同集合视图、播放队列与普通文本 buffer 之间无损传递业务对象。
 4. **不隐藏画布的原位缓冲区重整（`C-x C-q`）**：切入 `egaf-edit-mode` 后，GPU 图形界面保持实时可见，标准文本行编辑、正则批处理、排序与撤销命令（如 `flush-lines`、`sort-lines`、`reverse-region`、`C-/`）即时反映到画布预览；按 `C-c C-c` 将文本差异统一对账归约为业务状态变更，按 `C-c C-k` 无损回滚。
 
+![在歌单中直接用 C-s / swiper 搜索高亮目标歌曲并按 RET 播放](/showcase/egaf-04-search-and-ret-play.webp)
+
+![在 60 FPS 旋转黑胶全屏 GPU 歌词画面上直接按 C-SPC 框选双语歌词并复制到右侧 Org 笔记](/showcase/egaf-05-vinyl-set-mark-copy-lyrics.webp)
+
+![不隐藏 GPU 画布的 C-x C-q 原位队列编辑与纯文本手敲歌名自动搜歌入队](/showcase/egaf-07-live-cx-cq-queue-and-text-add.webp)
+
 ## 三、视图解耦的无头可编程与视觉统一（`egaf-emacs`）
 
 在 EGAF 的运行时模型中，GPU 窗口只是响应式应用状态机的可选视图投影，应用本体对外暴露标准化的**纯数据查询（Queries）**、**状态动作（Actions）**与**生命周期钩子（Hooks）**：
@@ -39,6 +45,10 @@ EGAF 由五个职责正交的层级递进组成：下四层负责硬件绘制、
 - **无头后台服务与视图无缝接管**：任何 EGAF 应用均可不开启窗口先在后台运行（`egaf-app-ensure`），供 Elisp 脚本、定时器、Org 文档或 `mode-line` 通过 `egaf-app-query` 读取结构化状态、通过 `egaf-app-call` 触发控制动作；后续随时打开 GPU 窗口即可零状态丢失接管同一运行实例。
 - **标准化交互面与用户级扩展**：应用内置动作与用户在 `init.el` 中通过 `egaf-register-action`、`egaf-register-query` 注册的个人命令，自动汇入 `C-c C-a`（`egaf-app-execute-action`）命令面板与 `?` 唤出的 Magit 风格 `transient` 面板，并原生接入 `bookmark.el` 书签体系（`C-x r m` / `C-x r b`）。
 - **OKLCH 宿主主题自适应合成**：全部应用默认启用 `:theme 'emacs`，从当前 Emacs 主题核心 face 提取基准色度，在 OKLCH 感知均匀色彩空间自动派生符合 WCAG AA 对比度的多级背景、轨道、边框与强调色，执行 `load-theme` 时全窗口实时同步。
+
+![Org 文档正文行间内嵌活的 120 FPS GPU 交互卡片（egaf-mount-inline）、时间戳链接与自动读取个人快捷键的工作区侧栏](/showcase/egaf-08-org-inline-gpu-and-timestamp-links.webp)
+
+![执行 load-theme 时，Elisp 代码窗口与两个 GPU 应用实时同步切换至浅色主题](/showcase/egaf-03-light-dark-host-theme.webp)
 
 ## 四、生产级应用生态矩阵
 
@@ -48,6 +58,10 @@ EGAF 由五个职责正交的层级递进组成：下四层负责硬件绘制、
 提供全窗工作台（`M-x egaf-monitor`）与紧凑停靠侧栏（`M-x egaf-monitor-sidebar`），统一观测本机与 [`egfx-mesh`](/zh-cn/egfx-mesh/) 已连接远程 Linux 主机的五大运行时维度：
 - **五大实时观测视图**：支持 700+ 进程的弹性虚拟化进程表与可折叠父子进程树（`h`）、Inspector 详情抽屉（`i`）、60 秒悬停回看负载波形图，覆盖 **CPU**、**Memory**、**Disk**（`RET` 直达本机或 `/mesh:` 远程 `Dired`）、**Network** 与 **Emacs** 内部状态（`Buffers`、`Timers` 源码跳转、`Subprocesses` 与 Lisp 堆 GC）。
 - **文本同构与无头编排**：支持 `C-x C-q` 删行终止进程或关闭 buffer、`E` 导出 `*Monitor Report*` Org 快照，任意脚本可调用 `(egaf-app-query 'egaf-monitor :top-processes 5 :cpu)` 获取实时遥测数据。
+
+![代码窗口旁停靠紧凑资源侧边栏 egaf-monitor-sidebar](/showcase/egaf-02-responsive-and-sidebars.webp)
+
+![在 egaf-monitor 定时器页按 RET 经 find-function-other-window 直接跳入对应 Elisp 函数定义源码](/showcase/egaf-06-avy-and-ret-jump-source.webp)
 
 ### 2. `egaf-ncm`：网易云音乐 3.x 原生 GPU 桌面客户端
 提供完整桌面端（`M-x egaf-ncm`）、迷你侧栏（`M-x egaf-ncm-sidebar`）、全局 `transient` 控制面板（`M-x egaf-ncm-dispatch`）与 `mode-line` 实时歌词（`M-x egaf-ncm-mode-line-mode`）：

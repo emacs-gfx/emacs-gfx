@@ -8,6 +8,11 @@
 
 **`egaf-ncm`** is a NetEase Cloud Music 3.x native GPU desktop client (`M-x egaf-ncm`), docked mini-player sidebar (`M-x egaf-ncm-sidebar`), and view-decoupled headless Elisp music engine for stock **GNU Emacs 29.1+**, built declaratively on [`egaf`](https://github.com/emacs-gfx/egaf) and [`egfx`](https://github.com/emacs-gfx/egfx).
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-04-search-and-ret-play.webp" alt="Locate songs via C-s / swiper on the GPU table and press RET directly to play" width="49%">
+  <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-05-vinyl-set-mark-copy-lyrics.webp" alt="Press C-SPC set-mark directly on the 60 FPS GPU rotating vinyl lyrics screen to copy lyrics to Org" width="49%">
+</p>
+
 ## 1. Architecture & Core Capabilities
 
 1. **Adaptive Desktop Chrome & Host-Theme Unity**: Full NetEase 3.1 desktop layout with a responsive left navigation rail (collapsing automatically to a `60px` icon rail in narrow split windows), autocomplete search popover, and `76px` persistent player bar; defaults to `'emacs` OKLCH host-theme synthesis alongside `netease-light` and `netease-dark` brand palettes.

@@ -13,6 +13,10 @@ It unifies **terminal processes, filesystems, listening HTTP services, and host 
 <p align="center">
   <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-mesh.webp" alt="egfx-mesh persistent 120 FPS GPU terminal, native Dired, and ace-window jump badges inside GNU Emacs" width="100%">
 </p>
+<p align="center">
+  <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/mesh-04-remote-web-three-pane.webp" alt="Three-pane remote Web workflow: lightos sidebar, remote HTTP server terminal, and side-by-side egfx-browser" width="49%">
+  <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/mesh-06-cross-host-linux-monitor.webp" alt="egaf-monitor inspecting remote 16-core Linux waveforms and systemd process tree" width="49%">
+</p>
 
 ## 1. Three-Layer Architecture & Capabilities
 

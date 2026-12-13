@@ -7,7 +7,7 @@ description: Five-layer declarative 120 FPS native GPU GUI framework for stock G
 
 EGAF is designed around a single architectural premise: delivering modern 120 FPS 2D layout and vector graphics inside Emacs while preserving 100% of Emacs's text-buffer interaction model and Lisp programmability. Through **Spatial Text-Canvas Isomorphism (`egaf-dom`)** and **View-Decoupled Headless Programmability (`egaf-emacs`)**, every EGAF application inherits your active Emacs theme automatically and behaves as a first-class text and Elisp citizen across search, motion, structured clipboards, in-place buffer editing, and headless automation.
 
-![EGAF and egaf-monitor running live on Metal GPU inside GNU Emacs](/showcase/egaf-monitor.webp)
+![EGAF and egaf-monitor: 700+ collapsible process hierarchy tree, Inspector drawer, and 60s CPU load waveform](/showcase/egaf-01-monitor-tree-inspector.webp)
 
 ## 1. Five-Layer Architectural Overview
 
@@ -32,6 +32,12 @@ Because this isomorphism operates at the framework substrate, any built-in Emacs
 3. **Bimodal Structured Clipboard**: Copying (`M-w`) places human-readable text onto the kill-ring while carrying typed `'egaf-object` domain metadata (such as process records, tracks, or playlists); yanking (`C-y`) transfers structured domain entities seamlessly across queues, collections, and text buffers.
 4. **In-GUI Live Buffer Reconciliation (`C-x C-q`)**: Entering `egaf-edit-mode` keeps the live GPU interface visible while full Emacs text-editing commands (`flush-lines`, `sort-lines`, `reverse-region`, `C-/` undo) stream draft updates straight to the GPU canvas. Pressing `C-c C-c` reconciles the buffer diff back into domain state; `C-c C-k` rolls back cleanly.
 
+![Locate any track on the GPU song table via C-s / swiper and press RET directly to play](/showcase/egaf-04-search-and-ret-play.webp)
+
+![Press C-SPC (set-mark) directly on the 60 FPS GPU rotating black-vinyl lyrics canvas to select and copy lyrics into Org](/showcase/egaf-05-vinyl-set-mark-copy-lyrics.webp)
+
+![In-GUI C-x C-q Play Queue editing with plain-text song search insertion while keeping the GPU canvas live](/showcase/egaf-07-live-cx-cq-queue-and-text-add.webp)
+
 ## 3. View-Decoupled Headless Programmability & Visual Unity (`egaf-emacs`)
 
 In EGAF, a GPU window is an optional view projection over a reactive state machine that exposes standardized **Queries**, **Actions**, and **Lifecycle Hooks**:
@@ -39,6 +45,10 @@ In EGAF, a GPU window is an optional view projection over a reactive state machi
 - **Headless Service Execution & Live View Promotion**: Any EGAF application can run in the background without opening a window (`egaf-app-ensure`). Scripts, timers, Org workflows, and `mode-line` segments query structured data via `egaf-app-query` and invoke commands via `egaf-app-call`; opening the GUI later attaches directly to the running instance with zero state loss.
 - **Unified Command Surfaces & User Extensibility**: Built-in app commands and user-defined extensions registered in `init.el` (`egaf-register-action`, `egaf-register-query`) populate the annotated `completing-read` palette (`C-c C-a`) and Magit-style `transient` menu (`?`) automatically, alongside native `bookmark.el` state persistence (`C-x r m` / `C-x r b`).
 - **OKLCH Host-Theme Synthesis**: All applications default to `:theme 'emacs`, deriving WCAG AA-compliant surfaces, borders, tracks, and accents in perceptually uniform OKLCH space directly from your active Emacs faces and updating live on `load-theme`.
+
+![Live interactive 120 FPS GPU widget embedded inline inside Org prose (egaf-mount-inline) beside auto-discovered personal keycaps](/showcase/egaf-08-org-inline-gpu-and-timestamp-links.webp)
+
+![Zero-config host theme inheritance: Elisp code buffer and two GPU apps switching to Modus Operandi Light in lockstep](/showcase/egaf-03-light-dark-host-theme.webp)
 
 ## 4. Production Application Matrix
 
@@ -48,6 +58,10 @@ Four production packages demonstrate EGAF across system telemetry, distributed w
 Provides both a full desktop monitor (`M-x egaf-monitor`) and a compact docked strip (`M-x egaf-monitor-sidebar`) unifying telemetry across your local workstation and connected [`egfx-mesh`](/egfx-mesh/) remote Linux hosts:
 - **Five Telemetry Domains**: Virtualized 700+ row process table with collapsible parent-child trees (`h`), toggleable Inspector drawer (`i`), and 60-second hover-scrubbable waveforms across **CPU**, **Memory**, **Disk** (`RET` opens local or remote `/mesh:` `Dired`), **Network**, and **Emacs** internals (`Buffers`, `Timers` source jump, `Subprocesses`, and Lisp heap GC).
 - **Text Isomorphism & Headless Queries**: Delete rows in `C-x C-q` to terminate processes or kill buffers, export Org snapshots (`E`), or query `(egaf-app-query 'egaf-monitor :top-processes 5 :cpu)` from any Elisp function.
+
+![Compact docked resource strip (egaf-monitor-sidebar) beside an Elisp code buffer](/showcase/egaf-02-responsive-and-sidebars.webp)
+
+![Pressing RET on an active Emacs timer row jumps straight to its Elisp defun source via find-function-other-window](/showcase/egaf-06-avy-and-ret-jump-source.webp)
 
 ### 2. `egaf-ncm` — NetEase Cloud Music 3.x Native GPU Client
 Delivers a full desktop client (`M-x egaf-ncm`), mini-player sidebar (`M-x egaf-ncm-sidebar`), global `transient` controller (`M-x egaf-ncm-dispatch`), and live `mode-line` lyric ticker (`M-x egaf-ncm-mode-line-mode`):
