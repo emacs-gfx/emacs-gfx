@@ -383,10 +383,11 @@ egfx_emacs_app_send_event (id self, SEL _cmd, NSEvent *ev)
 {
 	if (ev) {
 		NSEventType et = ev.type;
-		BOOL is_ptr = (et == NSEventTypeMouseMoved
-		               || et == NSEventTypeLeftMouseDown
-		               || et == NSEventTypeRightMouseDown
-		               || et == NSEventTypeOtherMouseDown
+		BOOL is_click = (et == NSEventTypeLeftMouseDown
+		                 || et == NSEventTypeRightMouseDown
+		                 || et == NSEventTypeOtherMouseDown);
+		BOOL is_ptr = (is_click
+		               || et == NSEventTypeMouseMoved
 		               || et == NSEventTypeScrollWheel);
 		NSWindow *win = ev.window;
 		if (is_ptr && win) {
@@ -404,14 +405,14 @@ egfx_emacs_app_send_event (id self, SEL _cmd, NSEvent *ev)
 							s_egfx_orig_view_mouse_exited(
 								eview, @selector(mouseExited:), ev);
 						egfx_request_tooltip_dismiss();
-					} else if (et != NSEventTypeMouseMoved) {
+					} else if (is_click) {
 						egfx_request_tooltip_dismiss();
 					}
 				} else {
 					s_egfx_pointer_over_clip = NO;
 				}
 			} else {
-				if (!s_egfx_pointer_over_clip || et != NSEventTypeMouseMoved) {
+				if (!s_egfx_pointer_over_clip || is_click) {
 					s_egfx_pointer_over_clip = YES;
 					egfx_request_tooltip_dismiss();
 				}

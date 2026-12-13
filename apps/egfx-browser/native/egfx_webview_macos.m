@@ -215,6 +215,7 @@ struct egfx_wv {
 	uint64_t                 rules_gen;
 	double                   last_progress_emit_sec;
 	int                      last_progress_pct;
+	int                      last_color_scheme;
 	int                      cache_flush_pending;
 	int                      doc_pip_w;
 	int                      doc_pip_h;
@@ -4084,33 +4085,41 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 {
 	if (!wv || wv->destroyed || !wv->webview)
 		return false;
+	int code = (scheme && strcmp(scheme, "dark") == 0) ? 3
+		: ((scheme && strcmp(scheme, "light") == 0) ? 2 : 1);
+	if (wv->last_color_scheme == code)
+		return true;
+	wv->last_color_scheme = code;
 	@autoreleasepool {
 		[CATransaction begin];
 		[CATransaction setDisableActions:YES];
-		if (scheme && strcmp(scheme, "dark") == 0) {
+		if (code == 3) {
 			NSColor *darkBg = [NSColor colorWithSRGBRed:0.094 green:0.102 blue:0.106 alpha:1.0];
 			if (![wv->webview.appearance.name isEqualToString:NSAppearanceNameDarkAqua])
 				wv->webview.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-			if (@available(macOS 12.0, *))
+			BOOL use_under_page = NO;
+			if (@available(macOS 12.0, *)) {
 				wv->webview.underPageBackgroundColor = darkBg;
-			wv->webview.wantsLayer = YES;
-			wv->webview.layer.backgroundColor = darkBg.CGColor;
+				use_under_page = YES;
+			}
 			if (wv->parent_view) {
 				wv->parent_view.wantsLayer = YES;
 				wv->parent_view.layer.backgroundColor = darkBg.CGColor;
 			}
 			@try {
-				[wv->webview setValue:@NO forKey:@"drawsBackground"];
+				/* Keep WKWebView opaque (`drawsBackground = YES') on macOS 12+
+				   so WebKit uses its opaque tiled compositing fast path during
+				   scrolling; `underPageBackgroundColor' + `EgfxClipView' paint
+				   the dark backdrop without forcing alpha-blended scroll tiles. */
+				[wv->webview setValue:(use_under_page ? @YES : @NO) forKey:@"drawsBackground"];
 			} @catch (NSException *ex) {
 				(void) ex;
 			}
-		} else if (scheme && strcmp(scheme, "light") == 0) {
+		} else if (code == 2) {
 			if (![wv->webview.appearance.name isEqualToString:NSAppearanceNameAqua])
 				wv->webview.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
 			if (@available(macOS 12.0, *))
 				wv->webview.underPageBackgroundColor = [NSColor whiteColor];
-			wv->webview.wantsLayer = YES;
-			wv->webview.layer.backgroundColor = [NSColor whiteColor].CGColor;
 			if (wv->parent_view) {
 				wv->parent_view.wantsLayer = YES;
 				wv->parent_view.layer.backgroundColor = [NSColor whiteColor].CGColor;
@@ -4125,8 +4134,6 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 				wv->webview.appearance = nil;
 			if (@available(macOS 12.0, *))
 				wv->webview.underPageBackgroundColor = nil;
-			if (wv->webview.layer)
-				wv->webview.layer.backgroundColor = nil;
 			if (wv->parent_view && wv->parent_view.layer)
 				wv->parent_view.layer.backgroundColor = nil;
 			@try {

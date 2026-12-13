@@ -272,6 +272,10 @@ test_bootstrap_js (void)
 	CHECK(strstr(js, "escapeActive:escapeActive") != NULL);
 	CHECK(strstr(js, "markUserAct:markUser") != NULL);
 	CHECK(strstr(js, "focusVisible:true") != NULL);
+	/* Scroll-gated hover preview & fast scroll-target metrics */
+	CHECK(strstr(js, "function flushHoverIpc(") != NULL);
+	CHECK(strstr(js, "lastScrollAt") != NULL);
+	CHECK(strstr(js, "lastScrollEl") != NULL);
 	/* Escape JS snippet generator */
 	CHECK(strstr(egfx_wv_escape_active_js(true), "escapeActive(true)") != NULL);
 	CHECK(strstr(egfx_wv_escape_active_js(false), "escapeActive(false)") != NULL);

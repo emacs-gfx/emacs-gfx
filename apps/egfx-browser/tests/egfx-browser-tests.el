@@ -1786,7 +1786,17 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
           (funcall emit buf '(:type audio-changed :playing nil :muted nil))
           ;; 2. Web-message hover preview, autofocus anti-hijack, user input focus, console & custom hook
           ;; Default hover display (`overlay') keeps header-line jitter-free; `header' mode renders inline
-          (funcall emit buf '(:type web-message :message "egfx:hover:https://target.example/doc"))
+          ;; Idle hover messages must not invoke tooltip teardown unless a tooltip is active/pending.
+          (let ((tooltip-help-message nil)
+                (tooltip-timeout-id nil)
+                (dismiss-calls 0))
+            (cl-letf (((symbol-function 'egfx-browser--popup-dismiss-tooltip)
+                       (lambda (&rest _) (setq dismiss-calls (1+ dismiss-calls)))))
+              (funcall emit buf '(:type web-message :message "egfx:hover:https://target.example/doc"))
+              (should (= dismiss-calls 0))
+              (setq tooltip-help-message "Header tip")
+              (funcall emit buf '(:type web-message :message "egfx:hover:https://target.example/doc"))
+              (should (= dismiss-calls 1))))
           (should (equal (plist-get (egfx-browser-state) :hover-url) "https://target.example/doc"))
           (should-not (string-match-p "target\\.example/doc" (egfx-browser-test--header-line)))
           (let ((egfx-browser-hover-url-display 'header))

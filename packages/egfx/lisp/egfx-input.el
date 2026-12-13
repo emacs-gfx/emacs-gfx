@@ -265,20 +265,33 @@ POS defaults to `(mouse-pixel-position)'."
                         egfx--surfaces)
                t))))))))
 
+(defun egfx--tooltip-active-p ()
+  "Return non-nil when an Emacs tooltip or delayed help timer is active."
+  (or (bound-and-true-p tooltip-help-message)
+      (bound-and-true-p tooltip-timeout-id)))
+
 (defun egfx--dismiss-emacs-tooltip (&optional unconditional)
   "Dismiss any active or pending Emacs tooltip when pointer left Emacs chrome.
 When UNCONDITIONAL is non-nil, dismiss without re-checking pointer coordinates."
   (when (or unconditional (egfx--pointer-over-surface-or-outside-p))
-    (setq tooltip-help-message nil)
-    (when (functionp show-help-function)
-      (ignore-errors (funcall show-help-function nil)))
-    (when (fboundp 'tooltip-cancel-delayed-tip)
-      (ignore-errors (tooltip-cancel-delayed-tip)))
-    (when (display-graphic-p)
-      (if (fboundp 'tooltip-hide)
-          (ignore-errors (tooltip-hide))
-        (when (fboundp 'x-hide-tip)
-          (ignore-errors (x-hide-tip)))))))
+    (let ((had-help (bound-and-true-p tooltip-help-message))
+          (hid-via-show-help nil))
+      (setq tooltip-help-message nil)
+      (cond
+       ((eq show-help-function #'tooltip-show-help)
+        (ignore-errors (funcall show-help-function nil))
+        (setq hid-via-show-help t))
+       ((and (functionp show-help-function)
+             (or had-help (not (eq show-help-function #'tooltip-show-help-non-mode))))
+        (ignore-errors (funcall show-help-function nil))))
+      (unless hid-via-show-help
+        (when (fboundp 'tooltip-cancel-delayed-tip)
+          (ignore-errors (tooltip-cancel-delayed-tip)))
+        (when (display-graphic-p)
+          (if (fboundp 'tooltip-hide)
+              (ignore-errors (tooltip-hide))
+            (when (fboundp 'x-hide-tip)
+              (ignore-errors (x-hide-tip)))))))))
 
 (defun egfx--tooltip-suppress-hook (_event)
   "Prevent delayed Emacs tooltips from popping up over native `egfx' surfaces."
@@ -312,9 +325,8 @@ When UNCONDITIONAL is non-nil, dismiss without re-checking pointer coordinates."
                     (let* ((ev (egfx--normalize-event raw))
                            (etype (plist-get ev :type)))
                       (when (and (memq etype '(pointer-move pointer-down wheel focus-in))
-                                 (or (not (eq etype 'pointer-move))
-                                     (bound-and-true-p tooltip-help-message)
-                                     (bound-and-true-p tooltip-timeout-id)))
+                                 (or (not (memq etype '(pointer-move wheel)))
+                                     (egfx--tooltip-active-p)))
                         (ignore-errors (egfx--dismiss-emacs-tooltip t)))
                       (when (functionp cb)
                         (condition-case err
