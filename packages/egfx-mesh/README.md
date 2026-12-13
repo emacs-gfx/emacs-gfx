@@ -6,27 +6,30 @@
 
 > **Read-only projection.** This repository mirrors `packages/egfx-mesh/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Please open all issues and pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
 
-**`egfx-mesh`** is the multi-host persistent workspace runtime for stock **GNU Emacs 29.1+**, powered by the Rust daemon **`egfx-meshd`** (prebuilt for all 5 platforms) and [`egfx`](https://github.com/emacs-gfx/egfx)'s 120 FPS native GPU terminal renderer.
+**`egfx-mesh`** is the multi-host persistent workspace runtime for stock **GNU Emacs 29.1+**, powered by the resident cross-platform Rust daemon **`egfx-meshd`** (prebuilt for 5 platforms) and [`egfx`](https://github.com/emacs-gfx/egfx)'s 120 FPS native GPU terminal renderer.
 
-It replaces fragmented `vterm` + `tmux` + `TRAMP` + manual `ssh -L` setups with one unified session fabric across your local machine and remote Linux/macOS servers.
+It unifies **terminal processes, filesystems, listening HTTP services, and host telemetry** across your local workstation and remote Linux/macOS servers into a single daemon-owned session fabric decoupled from the Emacs UI process lifecycle.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-mesh.webp" alt="egfx-mesh persistent 120 FPS GPU terminal, native Dired, and ace-window jump badges inside GNU Emacs" width="100%">
 </p>
 
-## Core Features
+## 1. Three-Layer Architecture & Capabilities
 
-- **Persistent 120 FPS GPU Terminals (`M-x egfx-mesh-shell`)**: Hardware-accelerated GPU glyph rendering (`egfx-term` on Metal / Direct3D 11 / Vulkan) with cursor-anchored native OS IME (CJK preedit), true Emacs single-event-loop keymaps (`C-c`, `which-key`, live theme changes, `ace-window` / `avy` floating jump badges), and daemon-owned PTYs that survive Emacs restarts, laptop sleep, and network switches intact.
-- **Zero-Freeze `/mesh:<host>:<path>` Native Dired (`M-x egfx-mesh-find-file`)**: Standard Emacs `Dired` and standard file buffers backed by local shadow caches and asynchronous Blake2b compare-and-swap writes over the persistent mesh channel (launching `ediff` if a remote agent edited the same file concurrently).
-- **Streaming Remote Search (`M-x egfx-mesh-rg`)**: Runs remote `ripgrep` over the mesh channel straight into Emacs's grep/compilation jump workflow.
-- **Zero-Config SSH & Encrypted P2P Bootstrap (`M-x egfx-mesh-connect`)**: Connect to any `user@host` or `~/.ssh/config` alias; `egfx-mesh` detects the remote architecture, bootstraps `egfx-meshd`, and establishes an encrypted LAN-P2P or SSH-tunneled link with automatic remote HTTP port discovery and 1-click `127.0.0.1` forwarding.
-- **Cross-Host EGAF App Fabric**: Exposes connected hosts and live telemetry to EGAF apps such as [`egaf-mesh`](https://github.com/emacs-gfx/egaf-mesh) and [`egaf-monitor`](https://github.com/emacs-gfx/egaf-monitor).
+1. **Daemon-Decoupled Sessions & Zero-Config Encrypted Mesh (`egfx-meshd` / `M-x egfx-mesh-connect`)**:
+   - Session state lives inside resident `egfx-meshd` daemons on each host; quitting and restarting Emacs, sleeping your laptop, or changing networks reattaches every local and remote session intact.
+   - Supplying any `user@host` or `~/.ssh/config` alias auto-detects the remote OS/CPU architecture, bootstraps `egfx-meshd`, and establishes an encrypted LAN-P2P link with seamless SSH-tunnel fallback.
+2. **Native Unification of Three Cross-Host Primitives**:
+   - **120 FPS Native GPU Persistent Terminals (`M-x egfx-mesh-shell`)**: Hardware glyph rendering (`egfx-term` on Metal / Direct3D 11 / Vulkan) with cursor-anchored native OS IME (CJK preedit) inside Emacs's single event loop — preserving `C-c` / `C-x` prefix keys, live theme updates, and `ace-window` / `avy` floating jump badges.
+   - **Zero-Blocking Unified Remote Filesystem (`/mesh:<host>:<path>` / `M-x egfx-mesh-find-file`)**: Standard Emacs `file-name-handler-alist` integration backing native `Dired`, normal file buffers, and streaming remote search (`M-x egfx-mesh-rg`) via local shadow caches and asynchronous Blake2b atomic compare-and-swap writes (launching three-way `ediff` merge on concurrent edits).
+   - **Automatic Remote Web Service Discovery & Forwarding (`M-x egfx-mesh-forward`)**: Detects listening HTTP ports per node and forwards them to local `127.0.0.1` for side-by-side preview in `egfx-browser`.
+3. **Cross-Host EGAF Application Bus**: Exposes live node connectivity, process management, and host telemetry to [`egaf-mesh`](https://github.com/emacs-gfx/egaf-mesh) and [`egaf-monitor`](https://github.com/emacs-gfx/egaf-monitor).
 
-## Installation
+## 2. Installation (Zero Rust Toolchain Required)
 
-### Option 1: egfx Package Archive (Recommended — Zero Rust Toolchain Required)
+### Option 1: egfx Package Archive (Recommended)
 
-Prebuilt `egfx-meshd` binaries for macOS (`arm64` / `x86_64`), Linux (`x86_64` / `arm64`), and Windows (`x86_64`) are installed automatically via `M-x egfx-install-all-native`:
+Prebuilt `egfx-meshd` binaries for macOS (`arm64` / `x86_64`), Linux (`x86_64` / `arm64`), and Windows (`x86_64`) are downloaded and SHA-256 verified automatically by `M-x egfx-install-all-native`:
 
 ```elisp
 (require 'package)
@@ -53,17 +56,18 @@ make -C egfx-mesh/kernel
 (require 'egfx-mesh)
 ```
 
-## Key Commands
+## 3. Core Commands
 
 | Command | Description |
 | --- | --- |
+| `M-x egfx-mesh` | Open single-page multi-host workspace hub |
 | `M-x egfx-mesh-connect` | Connect and auto-bootstrap a remote host (`user@host` or SSH alias) |
 | `M-x egfx-mesh-shell` | Open or reattach a persistent 120 FPS GPU terminal on local or remote host |
 | `M-x egfx-mesh-find-file` | Open `/mesh:<host>:<path>` in standard Emacs `Dired` or file buffer |
-| `M-x egfx-mesh-rg` | Streaming remote `ripgrep` search across a connected host |
+| `M-x egfx-mesh-rg` | Streaming multi-core remote `ripgrep` search on a connected host |
 | `M-x egfx-mesh-forward` | Create a local `127.0.0.1` forward to a remote service port |
 
-For the dockable sidebar & multi-host workbench UI, pair with **[`egaf-mesh`](https://github.com/emacs-gfx/egaf-mesh)** (`M-x egaf-mesh-sidebar`).
+Pair with **[`egaf-mesh`](https://github.com/emacs-gfx/egaf-mesh)** (`M-x egaf-mesh-sidebar`) for the dockable multi-host workspace sidebar and workbench.
 
 ## Documentation
 

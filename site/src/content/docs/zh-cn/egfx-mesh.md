@@ -1,44 +1,54 @@
 ---
 title: "egfx-mesh 与 egaf-mesh 多机持久工作区"
-description: "重开 Emacs 不丢现场的 120 FPS GPU 持久终端、零卡顿 /mesh: 原生 Dired、免手工部署 SSH/P2P 组网、远端 Web 服务直达与跨主机 EGAF 应用联动。"
+description: "基于常驻守护内核的多机持久工作区：解耦 Emacs 生命周期的 120 FPS GPU 终端、零阻塞 /mesh: 原生 Dired、免配置加密组网、远端 Web 服务同屏预览与跨主机 EGAF 应用总线。"
 ---
 
-**`egfx-mesh`**（Rust 守护内核 `egfx-meshd` 与 Emacs 运行时）与 **`egaf-mesh`**（左右可停靠侧边栏与全窗工作台）把持久终端、远程文件系统、远端 Web 服务与跨主机 EGAF 应用统一收进同一个原生 GNU Emacs 工作区。
+**`egfx-mesh`**（跨平台 Rust 守护内核 `egfx-meshd` 与 Emacs 运行时）与 **`egaf-mesh`**（可翻转停靠侧边栏与全窗工作台）在原版 **GNU Emacs 29.1+** 内构建统一的**多机持久工作区（Multi-Host Persistent Workspace）**。
 
-不再需要手工拼凑 `vterm`、`tmux`、`TRAMP` 与零散的 SSH 端口转发：`egfx-mesh` 在本机与多台 Linux/macOS 服务器之间维护统一的持久会话层。哪怕关掉 Emacs、电脑合盖休眠或切换网络，重新打开后终端现场与工作区状态原样接回。
+其核心架构将分散在本机与多台远程 Linux/macOS 服务器上的**终端进程、文件系统、网络服务与主机遥测**，收拢进独立于 Emacs UI 进程生命周期的统一持久会话网格：所有计算与有状态进程在各自节点的守护内核中持续演进，本地 Emacs 以原生 120 FPS 视图与标准文件缓冲区随时接入、切换或重连。
 
 ![GNU Emacs 内运行 egaf-mesh 侧边栏、120 FPS GPU 终端、原生 Dired 与 ace-window 跳窗透出](/showcase/egaf-mesh.webp)
 
-## 核心能力
+## 一、三层架构总览
 
-### 1. 120 FPS 原生 GPU 持久终端（`egfx-term`）
+整套多机工作区由底向上分为三个正交层级：
 
-- **硬件 GPU 字形渲染与原生中文输入法**：终端直接运行在 `egfx` 硬件 GPU 管线（Metal / Direct3D 11 / Vulkan）之上，支持 120 FPS 丝滑滚动与光标锚定的系统原生中/日/韩输入法预编辑。
-- **真正融入 Emacs 按键体系**：终端共享 Emacs 单一事件循环，`C-c` / `C-x` 前缀、`which-key` 提示、实时切换 Emacs 主题、`ace-window` 与 `avy` 浮窗角标全部直接透出，不劫持快捷键。
-- **关闭 Emacs 不丢现场**：PTY 托管在 `egfx-meshd` 守护进程中（本机与远程主机一致）。关闭并重开 Emacs 后，直接接回原屏幕矩阵、滚动历史与正在运行的构建或 CLI Agent（`pi`、`claude`、`codex`）。
+| 层级 | 架构职责 | 核心机制 |
+| --- | --- | --- |
+| **1. 守护内核与加密传输网格（`egfx-meshd`）** | 会话生命周期解耦、免手工配置节点自举与跨网传输 | 本机与远端常驻守护进程、SSH 架构自动探测自举、加密局域网 P2P 直连与 SSH 隧道无缝回退 |
+| **2. 三大跨机核心原语（`egfx-mesh`）** | 将远程与本机的终端、文件、Web 端口映射为 Emacs 一等公民 | 120 FPS 原生 GPU 终端（`egfx-term`）、零阻塞 `/mesh:<host>:<path>` 文件名处理器、监听服务自动发现与本地端口映射 |
+| **3. 主机隔离控制面与应用总线（`egaf-mesh`）** | 多节点可视化调度与跨主机 EGAF 遥测共享 | `240px+` 自适应左右停靠侧边栏、按主机 1:1 隔离的实时资源列表、面向 [`egaf-monitor`](/zh-cn/egaf/) 等应用的多机数据总线 |
 
-### 2. 零卡顿 `/mesh:` 原生 Dired 与影子文件编辑
+## 二、三大跨机核心原语
 
-- **直接用原生 Emacs `Dired`**：访问 `/mesh:<host>:<path>` 直接调用标准 `Dired` 与普通文件 buffer，无需学习额外的自定义文件管理器。
-- **本地影子缓存 + 异步 Blake2b CAS 写回**：避开 TRAMP 同步阻塞主线程的问题，目录枚举与文件读写走常驻守护通道与本地影子缓存，保存时执行原子 Blake2b 校验写回（遇到远端并发修改自动触发 `ediff` 合并）。
-- **流式远程搜索**：`M-x egfx-mesh-rg` 通过守护通道流式拉回远程 `ripgrep` 命中结果，直接接入 Emacs 跳转流。
+### 1. 守护解耦的 120 FPS 原生 GPU 持久终端（`egfx-term`）
 
-### 3. 免手工部署加主机与远端 Web 服务直达
+- **会话与 UI 生命周期彻底解耦**：伪终端进程树（Shell、编译构建与 `pi` / `claude` / `codex` 等命令行 Agent）直接由各节点的 `egfx-meshd` 托管。关闭重启 Emacs、合盖休眠或切换网络后重新接入，毫秒级恢复完整屏幕字符矩阵、真彩色属性与滚动历史。
+- **硬件字形渲染与光标锚定原生输入法**：终端直接运行在 `egfx` 硬件 GPU 渲染器（Metal / Direct3D 11 / Vulkan）之上，支持 120 FPS 滚动与精确锚定在终端光标处的系统原生中/日/韩输入法预编辑框。
+- **Emacs 单一事件循环深度融合**：终端窗口作为标准 Emacs window 参与全局事件分发，`C-c` / `C-x` 前缀键、`which-key` 提示、实时主题切换与 `ace-window` / `avy` 跨窗跳转角标全部原样生效。
 
-- **图形化一键加主机（`+`）**：点侧边栏 `+`（或执行 `M-x egfx-mesh-connect`）输入 `user@host` 或 `~/.ssh/config` 别名即可接入新机器。系统自动识别远端平台架构、自举 `egfx-meshd` 并建立加密的局域网 P2P 或 SSH 隧道通道。
-- **远端 Web 服务自动发现与直达**：自动识别远端正在监听的 HTTP 开发端口，点击即可建立本地 `127.0.0.1` 转发并在右侧 [`egfx-browser`](/zh-cn/egfx-browser/) 内置浏览器打开。
-- **跨主机 EGAF 应用联动**：[`egaf-monitor`](/zh-cn/egaf/) 等 EGAF 应用自动感知已连接的 Mesh 主机，一键切到远端 Linux 查看实时 CPU/内存/进程树、发送杀进程信号或直接进入远程 `/mesh:` `Dired`。
+### 2. 零阻塞统一远程文件系统（`/mesh:<host>:<path>`）
 
-## 侧边栏与工作台（`egaf-mesh`）
+- **标准 Emacs 文件接口透明承载**：`/mesh:<host>:<path>` 注册为原生 Emacs `file-name-handler-alist` 处理器，直接复用标准 `Dired`、常规文件编辑 buffer 与编译跳转工作流。
+- **本地影子缓存与异步 Blake2b 原子写回**：目录枚举与文件读取通过常驻守护通道同步至本地高速影子缓存，语法高亮、LSP 与编辑全程不阻塞 Emacs 主线程；保存（`C-x C-s`）时执行 32 字节 Blake2b 修订哈希原子对比写回（CAS），若远端文件被后台任务并发修改，自动拉起 `ediff` 三路合并。
+- **流式远程全文检索**：`M-x egfx-mesh-rg` 通过守护通道直接驱动远端多核 `ripgrep`，流式返回匹配行并接入 Emacs 标准跳转。
 
-- `M-x egaf-mesh-sidebar`：开关常驻侧边栏（默认贴合 Emacs 主题 `'emacs`，支持左右边缘停靠，点击 `⇄` 或按 `L` / `M-x egaf-mesh-sidebar-flip` 实时翻转；窄至 `240px` 仍零横向滚动）。
-- `M-x egaf-mesh`：打开全窗口多机工作台。
-- **三个直达按钮（`Term` / `Dired` / `Web`）**：针对当前选中主机新建 120 FPS 持久终端、打开原生 `/mesh:` `Dired`、或打开右侧同步浏览器。
-- **三组实时同步列表（`Terminals` / `Pages` / `Services`）**：按主机严格隔离，实时反映该主机的活跃终端、已开网页与监听服务。
+### 3. 免配置节点接入与远端 Web 服务同屏预览
 
-## 安装方式（无需安装 Rust 工具链）
+- **一键自举接入新节点**：在侧边栏点 `+` 或执行 `M-x egfx-mesh-connect`，输入任意 `user@host` 或 `~/.ssh/config` 主机别名，内核自动识别远端操作系统与 CPU 架构、完成远端 `egfx-meshd` 自举，并建立加密局域网 P2P 或 SSH 传输链路。
+- **远端 HTTP 服务自动感知与并排预览**：内核实时探测各主机监听的 Web 服务端口，点击即可在本地 `127.0.0.1` 建立安全转发，并在右侧原生 [`egfx-browser`](/zh-cn/egfx-browser/) 窗口中同屏打开。
 
-`egfx-meshd` 已通过 GitHub Actions 提供 5 平台预编译二进制（`darwin-arm64`、`darwin-x86_64`、`linux-x86_64`、`linux-arm64`、`windows-x86_64`），配合 `egfx-install-all-native` 开箱即用：
+## 三、主机隔离控制面与跨机应用联动（`egaf-mesh`）
+
+- **可翻转自适应停靠侧边栏（`M-x egaf-mesh-sidebar`）与全窗工作台（`M-x egaf-mesh`）**：默认采用 `'emacs` 主题同步宿主配色；支持左/右窗口边缘停靠（按 `L`、点 `⇄` 或执行 `M-x egaf-mesh-sidebar-flip` 实时翻转），窄至 `240px` 仍保持零横向滚动的多机平铺布局。
+- **统一三动作与严格按主机 1:1 隔离的三列表**：
+  - 顶部动作栏提供 **`Term`**（新建持久 GPU 终端）、**`Dired`**（打开当前主机 `/mesh:` 原生目录）与 **`Web`**（打开同步浏览器）三个标准入口；
+  - 下方 **`Terminals`**、**`Pages`**、**`Services`** 三组列表严格跟随当前选中主机实时切换，点击切换或关闭项与右侧工作窗口保持 1:1 双向同步。
+- **跨主机 EGAF 应用总线**：所有接入 `egfx-mesh` 的主机自动暴露给 EGAF 应用生态；在 [`egaf-monitor`](/zh-cn/egaf/) 左上角切换主机徽章，即可实时观测远端 Linux 的 CPU/内存波形、折叠进程树、发送进程信号或一键跳入远端 `Dired`。
+
+## 四、快速安装与启动（免装 Rust 工具链）
+
+GitHub Releases 已发布 5 平台预编译 `egfx-meshd` 二进制（`darwin-arm64`、`darwin-x86_64`、`linux-x86_64`、`linux-arm64`、`windows-x86_64`），通过 `egfx 归档源` 一键装齐：
 
 ```elisp
 ;; 将 ("egfx" . "https://emacs-gfx.github.io/packages/") 加入 package-archives 后：
@@ -47,15 +57,16 @@ M-x package-install RET egaf-mesh RET        ;; 自动安装 egfx + egaf + egfx-
 M-x egfx-install-all-native RET              ;; 一键下载经 SHA-256 校验的 egfx 与 egfx-meshd
 ```
 
-安装完成后直接启动：
+安装后即可在 GUI Emacs 内直接使用：
 
 ```elisp
-M-x egaf-mesh-sidebar   ;; 打开多机持久工作区侧边栏
-M-x egfx-mesh-shell     ;; 直接打开 120 FPS GPU 持久终端
-M-x egfx-mesh-find-file ;; 用 Dired 或 find-file 打开 /mesh:<host>:<path>
+M-x egaf-mesh-sidebar   ;; 开关多机持久工作区侧边栏
+M-x egfx-mesh-connect   ;; 接入新的远程 SSH 主机
+M-x egfx-mesh-shell     ;; 在本机或远程主机新建/接回 120 FPS GPU 持久终端
+M-x egfx-mesh-find-file ;; 用原生 Dired 或 find-file 打开 /mesh:<host>:<path>
 ```
 
-### 从源码编译 `egfx-meshd`（可选）
+### 从源码构建守护内核（可选）
 
 ```sh
 git clone https://github.com/emacs-gfx/emacs-gfx.git

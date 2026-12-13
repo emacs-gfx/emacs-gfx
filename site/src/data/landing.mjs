@@ -51,8 +51,8 @@ export function landing(language) {
           body: '静态界面零定时器、零后台 CPU；交互、终端滚动与动效按需拉满 60/120 FPS 保留式增量更新，停止即回收。',
         },
         {
-          title: 'Emacs 生态零适配融合',
-          body: '空间文本画布同构（egaf-dom）让 isearch、swiper、avy、ace-window、C-x C-q 原位编辑与系统输入法直接在 GPU 画面生效。',
+          title: 'Emacs 生态同构继承',
+          body: '空间文本画布同构将 GPU 字形空间双向映射至 Emacs 文本原语，搭配无头可编程总线，免适配继承全文检索、视觉跳转、原位编辑与 Elisp 自动化。',
         },
         {
           title: '开放 C / Rust ABI',
@@ -69,7 +69,7 @@ export function landing(language) {
           alt: 'GNU Emacs 内基于 EGAF 声明式框架运行的 egaf-monitor 跨主机原生 GPU 活动监视器',
           width: 1600,
           height: 1001,
-          caption: '纯 Elisp 五层声明式 GPU GUI 框架（egaf），自动融合 Emacs 主题并通过空间文本画布同构兼容原生插件；配套跨主机活动监视器（egaf-monitor）与网易云音乐客户端（egaf-ncm）。',
+          caption: '纯 Elisp 五层声明式 GPU 界面框架（egaf）：内置 OKLCH 宿主主题合成、空间文本画布同构与无头可编程总线，支撑跨主机活动监视器（egaf-monitor）与桌面音乐客户端（egaf-ncm）。',
         },
         {
           name: 'egfx-mesh & egaf-mesh',
@@ -78,7 +78,7 @@ export function landing(language) {
           alt: 'GNU Emacs 内运行的 egaf-mesh 侧边栏、120 FPS 原生 GPU 终端、Dired 与 ace-window 跳窗透出',
           width: 1600,
           height: 1001,
-          caption: '多机持久工作区：重开 Emacs 不丢现场的 120 FPS GPU 持久终端（支持原生中文输入法与 ace-window）、零卡顿 /mesh: 原生 Dired、免手工部署加主机与远端 Web 服务直达。',
+          caption: '跨主机持久工作区：独立守护内核托管会话生命周期，统一整合 120 FPS 原生 GPU 持久终端、零阻塞 /mesh: 原生 Dired 文件系统与远程 Web 服务自动发现直达。',
         },
         {
           name: 'egfx-browser',
@@ -87,7 +87,7 @@ export function landing(language) {
           alt: 'GNU Emacs 内实机运行原生 WKWebView 浏览器与默认单行紧凑标签栏',
           width: 1600,
           height: 1000,
-          caption: '零 CEF、零像素拷贝的系统原生 WebView 浏览器（WKWebView / WebKitGTK / Edge WebView2），默认 Safari 风格单行紧凑标签、SQLite 历史、Link Hints、广告拦截与 Edit with Emacs。',
+          caption: '零 CEF、零像素拷贝的系统原生 WebView 浏览器（WKWebView / WebKitGTK / Edge WebView2），内置紧凑标签管理、SQLite 历史书签、Link Hints、广告拦截与 Edit with Emacs。',
         },
         {
           name: 'EGFX ARCADE (egfx-games)',
@@ -168,8 +168,8 @@ export function landing(language) {
         body: 'Static views hold zero Emacs timers and burn 0% CPU. Animations, terminals, and retained scene deltas scale effortlessly to 60/120 FPS and release immediately on idle.',
       },
       {
-        title: 'Zero-Adapter Emacs Fusion',
-        body: 'Spatial Text-Canvas Isomorphism (egaf-dom) brings native isearch, swiper, avy, ace-window, C-x C-q live editing, and OS IME straight onto live GPU interfaces.',
+        title: 'Isomorphic Emacs Fusion',
+        body: 'Spatial Text-Canvas Isomorphism maps GPU glyphs bidirectionally to Emacs buffer primitives, pairing with a headless action/query bus for zero-adapter search, navigation, live editing, and Elisp scripting.',
       },
       {
         title: 'Open C / Rust ABI',
@@ -186,7 +186,7 @@ export function landing(language) {
         alt: 'egaf-monitor cross-host native GPU Activity Monitor built declaratively on EGAF inside GNU Emacs',
         width: 1600,
         height: 1001,
-        caption: 'Five-layer pure-Elisp declarative GPU GUI framework (egaf) with OKLCH host-theme fusion and zero-adapter Spatial Text-Canvas Isomorphism — powering egaf-monitor and egaf-ncm.',
+        caption: 'Five-layer pure-Elisp declarative GPU GUI framework (egaf) combining OKLCH host-theme synthesis, Spatial Text-Canvas Isomorphism, and headless Elisp programmability — powering egaf-monitor and egaf-ncm.',
       },
       {
         name: 'egfx-mesh & egaf-mesh',
@@ -195,7 +195,7 @@ export function landing(language) {
         alt: 'egaf-mesh workspace sidebar beside a 120 FPS GPU terminal, native Dired, and ace-window jump badges inside GNU Emacs',
         width: 1600,
         height: 1001,
-        caption: 'Multi-host persistent workspace: 120 FPS GPU terminals that survive Emacs restarts with OS IME and ace-window support, zero-freeze /mesh: native Dired, and 1-click remote Web services.',
+        caption: 'Multi-host persistent workspace: daemon-backed session lifetimes unifying 120 FPS native GPU terminals, zero-blocking /mesh: native Dired filesystems, and automatic remote Web service forwarding.',
       },
       {
         name: 'egfx-browser',
@@ -204,7 +204,7 @@ export function landing(language) {
         alt: 'egfx-browser hosting live native WKWebView inside GNU Emacs with compact single-row inline tabs',
         width: 1600,
         height: 1000,
-        caption: 'Cross-platform native OS WebView browser (WKWebView, WebKitGTK, Edge WebView2) with Safari-style compact inline tabs by default, SQLite history, Link Hints, ad blocking, and Edit with Emacs.',
+        caption: 'Cross-platform native OS WebView browser (WKWebView, WebKitGTK, Edge WebView2) with compact inline tabs, SQLite history & bookmarks, Link Hints, ad blocking, and Edit with Emacs.',
       },
       {
         name: 'EGFX ARCADE (egfx-games)',

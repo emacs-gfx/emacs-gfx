@@ -3,9 +3,13 @@ title: 简介与快速安装
 description: Emacs GFX 生态概览、egfx 归档源一键安装、5 平台预编译产物与源码编译步骤。
 ---
 
-**Emacs GFX（`egfx`）** 是面向原版 **GNU Emacs 29.1+** 的跨平台原生图形引擎、声明式 GPU 应用框架（`egaf`）、多机持久工作区（`egfx-mesh`）与系统子视图容器宿主。
+**Emacs GFX（`egfx`）** 是面向原版 **GNU Emacs 29.1+** 的原生图形与应用运行时体系。在不修改 Emacs C 源码、零外部 UI 框架依赖、全程零 OpenGL 的前提下，它将系统由底向上构建为三个清晰的递进层次：
 
-本组织下全部包仅依赖原版 GNU Emacs 29.1+，零外部 UI 框架依赖，全程零 OpenGL，三端原生图形与音频栈如下：
+1. **原生硬件微内核层（`egfx`、`egfx-audio`、`egfx-wgpu`）**：直接调度三端现代原生 GPU 管线、系统子视图容器与低延迟音频输出，提供静息 0% CPU、交互按需 60/120 FPS 的硬件合成底座。
+2. **核心运行时框架层（`egaf`、`egfx-mesh`）**：向上提供纯 Elisp 声明式桌面 GUI 框架 **EGAF**（通过空间文本画布同构与无头可编程总线无缝继承 Emacs 生态）与跨主机持久会话内核 **`egfx-mesh`**（统一管理本机与远端主机的持久终端、文件系统与网络服务）。
+3. **原生应用与游戏生态层（`apps/*`、`games/*`）**：在同一套底座上交付多机工作台（`egaf-mesh`）、跨主机活动监视器（`egaf-monitor`）、原生 WebView 浏览器（`egfx-browser`）、桌面音乐客户端（`egaf-ncm`）与 60 FPS 游戏套件（`egfx-arcade` 等）。
+
+三端底层图形与音频栈如下：
 
 | 平台 | 原生 GPU 管线 | 字体与图像解码 | 原生浏览器引擎（`egfx-browser`） | 原生音频（`egfx-audio`） |
 | --- | --- | --- | --- | --- |

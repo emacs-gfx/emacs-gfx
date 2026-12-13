@@ -1,60 +1,64 @@
 ---
 title: EGAF 声明式 GPU 应用框架与 Emacs 生态融合
-description: 基于 egfx 的纯 Elisp 120 FPS 声明式 GUI 框架、空间文本画布同构（egaf-dom）、零适配 Emacs 生态融合，含 egaf-monitor 与 egaf-ncm 实战应用。
+description: 面向原版 GNU Emacs 29.1+ 的五层声明式 120 FPS 原生 GPU 图形框架、空间文本画布同构（egaf-dom）、无头可编程架构（egaf-emacs）与生产级应用矩阵。
 ---
 
-**EGAF（`egaf`）** 全称 **Emacs Graphical Application Framework**，是直接构建在 `egfx` 保留式 GPU 场景之上的五层声明式桌面 GUI 框架，面向原版 **GNU Emacs 29.1+**。
+**EGAF（`egaf`，Emacs Graphical Application Framework）** 是构建在 `egfx` 保留式硬件渲染管线之上的五层声明式原生 GPU 图形应用框架，面向原版 **GNU Emacs 29.1+**（macOS Metal、Windows Direct3D 11、Linux Vulkan，零外部 UI 工具包依赖）。
 
-传统把图形界面塞进 Emacs 的做法，常把窗口变成脱离 Emacs 编辑生态的孤岛。EGAF 通过**空间文本画布同构（`egaf-dom`）**与**无头可编程桥（`egaf-emacs`）**打破这道墙：120 FPS 原生 GPU 应用默认自动贴合当前 Emacs 主题，并免适配直接融入 `isearch`、`swiper`、`consult-line`、`avy`、`ace-window`、`M-w`/`C-y`、`C-x C-q` 原位编辑、`transient`、原生书签与 Org-mode。
+EGAF 的核心设计目标，是在提供现代桌面级 120 FPS 二维排版与矢量渲染能力的同时，完整继承 Emacs 以文本缓冲区为核心的交互与可编程体系。通过**空间文本画布同构（`egaf-dom`）**与**视图解耦的无头可编程架构（`egaf-emacs`）**，每一款 EGAF 图形应用默认融入当前 Emacs 主题，并原生具备与纯文本 buffer 一致的检索、光标导航、结构化剪贴板、原位文本编辑与 Elisp 脚本编排能力。
 
 ![EGAF 与 egaf-monitor 在 GNU Emacs 内以 Metal GPU 实时运行](/showcase/egaf-monitor.webp)
 
-## 五层架构
+## 一、自底向上的五层架构总览
 
-| 层级 | 职责 | 核心原语 |
+EGAF 由五个职责正交的层级递进组成：下四层负责硬件绘制、响应式二维排版、宿主主题合成与并发状态驱动；顶层将整棵 GPU 视图树双向锚定回 Emacs 内核原语。
+
+| 层级 | 核心职责 | 代表原语 |
 | --- | --- | --- |
-| **L0 绘制与矢量** | 硬件 2D 表面、线性/径向渐变、多阴影、GPU 变换与矢量图形 | `egaf-box`、四角独立圆角、`:shadow`、`egaf-vector`、`:draw` |
-| **L1 2D 布局** | Flexbox、CSS Track Grid、弹性虚拟滚动与富文本换行 | `:cols`（`:fr` / `:minmax` / `:col-span`）、`:virtual-items`、`egaf-rich-text`、`sticky` / `egaf-portal` |
-| **L2 样式与动效** | ECSS 选择器层叠、OKLCH 宿主主题合成与按需 60 FPS 物理过渡 | `egaf-stylesheet`、`egaf-defstyle`、`egaf-host-theme-palette`（`'emacs`）、`:hover`/`:focus`、`egaf-spring` |
-| **L3 响应式运行时** | 细粒度信号、路径 Store、非阻塞异步任务与画布内编辑器 | `egaf-ref`、`egaf-computed`、`egaf-store-create`、`egaf-process-run`、`egaf-defcomponent`、`egaf-defapp`、`egaf-editable` |
-| **L4 组件与生态融合** | 无样式行为原语、自适应桌面组件、空间文本同构与生态桥 | `egaf-toolbar`、`egaf-data-table`、`egaf-chart`、`egaf-dom`、`egaf-emacs`、`egaf-define-transient` |
+| **L0 硬件绘制与矢量层** | 2D 几何表面、线性与径向渐变、独立圆角与边框、多层阴影、GPU 矩阵变换与矢量图形 | `egaf-box`、`:shadow`、`egaf-vector`、`:draw` |
+| **L1 二维排版与虚拟化层** | Flexbox、二维 CSS Track Grid、布局期弹性虚拟滚动、多段富文本换行与子树布局记忆化 | `:cols`（`:fr` / `:minmax` / `:col-span`）、`:virtual-items`、`egaf-rich-text`、`egaf-portal` |
+| **L2 样式层叠与宿主主题层** | ECSS 选择器层叠、OKLCH 宿主主题自动合成、容器宽度断点查询与按需物理过渡动效 | `egaf-stylesheet`、`egaf-defstyle`、`egaf-host-theme-palette`（`'emacs`）、`egaf-spring` |
+| **L3 响应式状态与并发层** | 细粒度信号、路径 Store、非阻塞子进程 I/O、组件作用域状态与原生输入法画布编辑器 | `egaf-ref`、`egaf-computed`、`egaf-store-create`、`egaf-process-run`、`egaf-defcomponent`、`egaf-defapp`、`egaf-editable` |
+| **L4 桌面组件与生态同构层** | 自适应桌面控件库、空间文本画布同构引擎与无头 Emacs 生态桥接协议 | `egaf-toolbar`、`egaf-data-table`、`egaf-chart`、`egaf-dom`、`egaf-emacs`、`egaf-define-transient` |
 
-## 空间文本画布同构（`egaf-dom`）
+## 二、空间文本画布同构（`egaf-dom`）
 
-`egaf-dom` 在 Emacs 内核的 4 个文本原语（`Buffer Text`、`point`、`region`、标准 `overlay`）与 GPU 字形几何之间建立双向亚像素映射，带来三项核心能力：
+`egaf-dom` 在 GPU 画布上的二维视觉字形空间（含虚拟滚动列表中尚未滚入视口的完整数据集）与 Emacs C 内核的四大文本原语（`Buffer Text`、`point`、`region`、`overlays`）之间维护 `O(log N)` 双向亚像素区间映射。
 
-- **零适配通吃 Emacs 插件**：应用内全部可见文字与虚拟滚动列表里未滚进屏幕的完整条目，按 2D 视觉阅读顺序映射进底层 buffer，并以 `O(log N)` 区间表对齐亚像素坐标。无需为单个插件写适配代码，`C-s`（`isearch`）、`swiper`、`consult-line`、`avy`、`ace-window`、`symbol-overlay` 与 `iedit` 的高亮胶囊、选区和跳转角标直接合成到 GPU 画面上；光标落到屏外虚拟行时在 `< 1 ms` 内自动滚入视野。
-- **一致的光标移动与结构化剪贴板**：方向键、`C-b/f/p/n/a/e`、`C-v/M-v`、`C-l`、`C-SPC` 与鼠标拖选与普通文本窗口保持一致。`M-w` 同时复制纯文本与 `'egaf-object` 结构化对象（进程、歌曲、歌单），`C-y` 可直接粘贴进播放队列、歌单或可编辑集合。
-- **不隐藏画布的原位实时编辑（`C-x C-q`）**：按 `C-x C-q` 进入 `egaf-edit-mode`，60/120 FPS GPU 界面保持可见，所有原生编辑命令（`flush-lines`、`sort-lines`、`reverse-region`、`kill-line`、`C-/` 撤销）按键即同步刷新到 GPU 画面；按 `C-c C-c` 提交变更到真实后端（发送 `SIGTERM`、关闭 buffer 或同步网易云播放队列），按 `C-c C-k` 无损回滚。
+依托这一同构层，所有面向 Emacs 文本缓冲区的内置机制与第三方插件无需编写专用适配层，即可在 GPU 界面上自动获得四类通用能力：
 
-## 无头可编程与主题原生融合（`egaf-emacs`）
+1. **空间光标导航与视口自动对齐**：基于 `point` 的原生方向移动（`C-b/f/p/n/a/e`、方向键）、翻页（`C-v/M-v`、`C-l`）、选区激活（`C-SPC`）与鼠标拖选直接在二维 GPU 文字流上生效；当光标落入视口外的虚拟行时，引擎在 `< 1 ms` 内自动将其滚入可见区域。
+2. **全文检索、过滤与视觉覆盖层实时合成**：所有读取 buffer 文本或创建标准 `overlay` 的检索与跳转工具（如 `isearch`、`swiper`、`consult-line`、`avy`、`ace-window`、`symbol-overlay`、`iedit`），其匹配高亮胶囊、激活选区与跳窗角标均按亚像素几何直接合成至 120 FPS GPU 画面。
+3. **双模态结构化剪贴板**：复制操作（`M-w`）在写入人类可读纯文本的同时，附带完整的 `'egaf-object` 领域对象属性（如进程快照、曲目元数据或歌单实体）；粘贴操作（`C-y`）可在不同集合视图、播放队列与普通文本 buffer 之间无损传递业务对象。
+4. **不隐藏画布的原位缓冲区重整（`C-x C-q`）**：切入 `egaf-edit-mode` 后，GPU 图形界面保持实时可见，标准文本行编辑、正则批处理、排序与撤销命令（如 `flush-lines`、`sort-lines`、`reverse-region`、`C-/`）即时反映到画布预览；按 `C-c C-c` 将文本差异统一对账归约为业务状态变更，按 `C-c C-k` 无损回滚。
 
-- **无头后台运行**：任何 EGAF 应用都支持不开界面先以无头方式运行（`egaf-app-ensure`）。可在脚本、定时器、Org-mode 或 `mode-line` 里用 `egaf-app-query` 读纯数据、用 `egaf-app-call` 调动作；随后打开 GPU 窗口无缝接管同一会话。
-- **用户级扩展注册**：在 `init.el` 中调用 `egaf-register-action` 或 `egaf-register-query` 注册自定义命令，会自动挂进 `C-c C-a`（`egaf-app-execute-action`）命令面板与 `?` 唤出的 Magit 风格 `transient` 面板。
-- **默认跟随 Emacs 主题**：全部 EGAF 应用默认采用 `:theme 'emacs`，基于当前 Emacs face 在 OKLCH 色彩空间自动合成满足 WCAG AA 对比度的背景、边栏、轨道与强调色，执行 `load-theme` 切主题时实时联动。
+## 三、视图解耦的无头可编程与视觉统一（`egaf-emacs`）
 
-## 基于 EGAF 的代表应用
+在 EGAF 的运行时模型中，GPU 窗口只是响应式应用状态机的可选视图投影，应用本体对外暴露标准化的**纯数据查询（Queries）**、**状态动作（Actions）**与**生命周期钩子（Hooks）**：
 
-### `egaf-monitor`：跨主机活动监视器
+- **无头后台服务与视图无缝接管**：任何 EGAF 应用均可不开启窗口先在后台运行（`egaf-app-ensure`），供 Elisp 脚本、定时器、Org 文档或 `mode-line` 通过 `egaf-app-query` 读取结构化状态、通过 `egaf-app-call` 触发控制动作；后续随时打开 GPU 窗口即可零状态丢失接管同一运行实例。
+- **标准化交互面与用户级扩展**：应用内置动作与用户在 `init.el` 中通过 `egaf-register-action`、`egaf-register-query` 注册的个人命令，自动汇入 `C-c C-a`（`egaf-app-execute-action`）命令面板与 `?` 唤出的 Magit 风格 `transient` 面板，并原生接入 `bookmark.el` 书签体系（`C-x r m` / `C-x r b`）。
+- **OKLCH 宿主主题自适应合成**：全部应用默认启用 `:theme 'emacs`，从当前 Emacs 主题核心 face 提取基准色度，在 OKLCH 感知均匀色彩空间自动派生符合 WCAG AA 对比度的多级背景、轨道、边框与强调色，执行 `load-theme` 时全窗口实时同步。
 
-提供全窗（`M-x egaf-monitor`）与停靠侧栏（`M-x egaf-monitor-sidebar`）两种形态，同时支持监控本机与 `egfx-mesh` 已连接的远程 Linux 主机：
+## 四、生产级应用生态矩阵
 
-- **弹性虚拟化进程表与进程树（`h`）**：流畅承载 700+ 进程，支持可折叠父子进程树、可开关的 Inspector 详情抽屉（`i`）、悬停回看 60 秒负载波形图，直接发送 `SIGTERM` / `SIGKILL`。
-- **Emacs 生态联动**：磁盘页按 `RET` 直接在 `Dired`（远程主机走 `/mesh:`）打开挂载点；Emacs 定时任务页按 `RET` 经 `find-function-other-window` 跳到 Elisp 源码；按 `C-x C-q` 像 `proced` / `ibuffer` 一样删行即可杀进程或关 buffer。
-- **无头数据查询**：任意 Elisp 代码可调用 `(egaf-app-query 'egaf-monitor :top-processes 5 :cpu)` 获取实时数据。
+围绕 EGAF 的通用架构，官方仓库提供覆盖系统观测、分布式工作区、桌面多媒体与游戏交互大厅的四款正式应用：
 
-### `egaf-ncm`：网易云音乐 3.x 原生 GPU 客户端
+### 1. `egaf-monitor`：跨主机原生 GPU 活动监视器
+提供全窗工作台（`M-x egaf-monitor`）与紧凑停靠侧栏（`M-x egaf-monitor-sidebar`），统一观测本机与 [`egfx-mesh`](/zh-cn/egfx-mesh/) 已连接远程 Linux 主机的五大运行时维度：
+- **五大实时观测视图**：支持 700+ 进程的弹性虚拟化进程表与可折叠父子进程树（`h`）、Inspector 详情抽屉（`i`）、60 秒悬停回看负载波形图，覆盖 **CPU**、**Memory**、**Disk**（`RET` 直达本机或 `/mesh:` 远程 `Dired`）、**Network** 与 **Emacs** 内部状态（`Buffers`、`Timers` 源码跳转、`Subprocesses` 与 Lisp 堆 GC）。
+- **文本同构与无头编排**：支持 `C-x C-q` 删行终止进程或关闭 buffer、`E` 导出 `*Monitor Report*` Org 快照，任意脚本可调用 `(egaf-app-query 'egaf-monitor :top-processes 5 :cpu)` 获取实时遥测数据。
 
-提供全窗客户端（`M-x egaf-ncm`）、迷你侧边栏（`M-x egaf-ncm-sidebar`）、全局 `transient` 面板（`M-x egaf-ncm-dispatch`）与 `mode-line` 实时歌词（`M-x egaf-ncm-mode-line-mode`）：
+### 2. `egaf-ncm`：网易云音乐 3.x 原生 GPU 桌面客户端
+提供完整桌面端（`M-x egaf-ncm`）、迷你侧栏（`M-x egaf-ncm-sidebar`）、全局 `transient` 控制面板（`M-x egaf-ncm-dispatch`）与 `mode-line` 实时歌词（`M-x egaf-ncm-mode-line-mode`）：
+- **完整曲库与无损音频管线**：自适应折叠导航栏、联想搜索、推荐/歌单/榜单/歌手/播客/私人漫游、本地无损 FLAC 下载、60 FPS 黑胶唱片动效与 YRC 逐字双语歌词，底层通过非阻塞 `mpv.sock` IPC 驱动播放、均衡器与倍速控制。
+- **深度 Emacs 工作流协同**：支持无窗口后台播放、`C-x C-q` 与 `egaf-dom-apply-edit` 批量重排播放队列、`L` 打开交互式 `*NetEase Lyrics*` 歌词 buffer（按 `RET` 跳至对应秒数）与 `[[netease:song:<id>@<sec>]]` Org 时间戳链接（`egaf-ncm-org-insert-link`）。
 
-- **桌面端完整体验与无损播放**：自适应导航栏、联想搜索、推荐/精选/榜单/播客/私人漫游、个人歌单与本地无损 FLAC 下载、黑胶唱片与逐字/双语同步歌词、评论与播放队列抽屉、均衡器/倍速/定时关闭，音频通过非阻塞 `mpv.sock` IPC 驱动。
-- **深度 Emacs 联动**：按 `L` 打开原生 `*NetEase Lyrics*` 歌词 buffer（任意行按 `RET` 跳转到对应秒数播放），支持 `[[netease:song:<id>@<sec>]]` Org 时间戳链接（`egaf-ncm-org-insert-link`）、`C-x r m` 原生书签与纯 Elisp 队列批处理（`egaf-dom-apply-edit`）。
+### 3. `egaf-mesh` 与 `egfx-arcade`
+- **[`egaf-mesh`](/zh-cn/egfx-mesh/)**：多机持久工作区可翻转停靠侧边栏与全窗工作台，统一调度本机与远程 120 FPS 持久终端、`/mesh:` 原生 `Dired` 与远端 Web 服务。
+- **[`EGFX ARCADE`](/zh-cn/game-ecosystem/)**：26 款双语精选作品的 GPU 封面墙游戏大厅。
 
-### `egaf-mesh` 与 `egfx-arcade`
-
-多机持久工作区工作台（[`egaf-mesh`](/zh-cn/egfx-mesh/)）与 26 款作品 GPU 游戏大厅（[`EGFX ARCADE`](/zh-cn/game-ecosystem/)）均基于 EGAF 声明式编写。
-
-## 安装方式
+## 五、快速安装与最小声明式示例
 
 通过 [`egfx 归档源`](/zh-cn/introduction/#方式一egfx-归档源一键安装推荐) 一键安装：
 
@@ -65,7 +69,7 @@ M-x package-install RET egaf-ncm RET       ;; 自动安装 egfx + egaf + egaf-nc
 M-x egfx-install-all-native RET            ;; 一键下载预编译 egfx GPU 引擎
 ```
 
-## 最小 `egaf-defapp` 示例
+下面这段纯 Elisp 代码利用 `egaf-defapp` 声明了一个带窄屏自适应工具栏、双向 `:bind` 搜索过滤与弹性虚拟化数据表的完整 120 FPS GPU 应用，并自动获得上述全部 `egaf-dom` 与 `egaf-emacs` 生态能力：
 
 ```elisp
 (require 'egaf)
@@ -104,4 +108,4 @@ M-x egfx-install-all-native RET            ;; 一键下载预编译 egfx GPU 引
                     (:key :ms   :title "Time"  :width 96.0 :align right :format "%.1f ms")))))))
 ```
 
-完整组件契约、窄屏断点规范与真实 GUI 验收清单见仓库 [`docs/building-egaf-apps.md`](https://github.com/emacs-gfx/emacs-gfx/blob/main/docs/building-egaf-apps.md)。
+完整组件 API 契约、响应式断点规范与真实 GUI 验收标准见 [`docs/building-egaf-apps.md`](https://github.com/emacs-gfx/emacs-gfx/blob/main/docs/building-egaf-apps.md)。

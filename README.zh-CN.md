@@ -29,9 +29,19 @@
   <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://emacs-gfx.github.io/zh-cn/">官网与参考手册</a> · <a href="https://emacs-gfx.github.io/packages/">egfx 归档源</a>
 </p>
 
-**Emacs GFX（`egfx`）** 是面向原版 **GNU Emacs 29.1+** 的跨平台硬件加速原生图形引擎、声明式 120 FPS GPU 应用框架（`egaf`）、多机持久工作区（`egfx-mesh` 与 `egaf-mesh`）、原生 GUI 浏览器（`egfx-browser`）与 60 FPS 游戏生态 monorepo。
+**Emacs GFX（`egfx`）** 是一套面向原版 **GNU Emacs 29.1+** 的原生图形与应用运行时体系。它在不修改 Emacs C 源码、不依赖外部 UI 框架、全程零 OpenGL 的前提下，把现代硬件加速渲染、声明式桌面 GUI、跨主机持久工作区与原生应用生态引入标准 Emacs 环境。
 
-本组织全部包仅依赖原版 GNU Emacs 29.1+（零外部 UI 框架依赖），全程**零 OpenGL**，直接运行于三端现代原生图形与音频栈：
+## 整体架构：自底向上的三层体系
+
+整套系统围绕「硬件性能达到原生桌面水准，交互与可编程性 100% 归属 Emacs 生态」这一核心目标，自下而上划分为三个正交层级：
+
+| 层级 | 核心包 | 解决的通用命题 | 关键机制 |
+| --- | --- | --- | --- |
+| **1. 原生硬件微内核层** | `egfx`、`egfx-audio`、`egfx-wgpu` | 如何在原版 Emacs 窗口内获得零拷贝、低延迟的跨平台图形、系统子视图容器与音频底座 | Metal / Direct3D 11 / Vulkan 保留式场景合成、`< 1 ms` 管道唤醒、系统输入法光标锚定、浮动子 frame 遮挡透出、静息 0% CPU 与按需 60/120 FPS 驱动 |
+| **2. 核心运行时框架层** | `egaf`、`egfx-mesh` | 如何用纯 Elisp 声明式构建融合宿主生态的桌面 GUI，并将跨主机计算资源统一为持久会话 | **空间文本画布同构（`egaf-dom`）** 实现文本生态零适配通吃；**无头可编程总线（`egaf-emacs`）** 解耦界面与状态；**持久会话内核（`egfx-meshd`）** 统一多机终端、文件与网络服务 |
+| **3. 原生应用与游戏生态层** | `apps/*`、`games/*` | 如何在统一底座上交付开箱即用的日常生产力工具与高性能交互体验 | 多机持久工作台 `egaf-mesh`、跨主机活动监视器 `egaf-monitor`、原生 WebView 浏览器 `egfx-browser`、桌面音乐客户端 `egaf-ncm`、26 款作品 GPU 游戏大厅 `egfx-arcade` |
+
+三端底层图形、字体、容器与音频均直接调用操作系统现代原生接口：
 
 | 平台 | 原生 GPU 管线 | 字体与图像解码 | 原生容器（`egfx-browser`） | 原生音频（`egfx-audio`） |
 | --- | --- | --- | --- | --- |
@@ -77,8 +87,8 @@
 | 包名 | 目录 | 独立投影仓 | 说明 |
 | --- | --- | --- | --- |
 | **`egfx`** | [`packages/egfx`](packages/egfx) | [emacs-gfx/egfx](https://github.com/emacs-gfx/egfx) | 纯 Elisp 60/120 FPS GPU 交互画布、保留式 SDF 场景引擎、内置 120 FPS GPU 终端（`egfx-term`）、系统原生中文输入法锚定、浮动子 frame 实时挖洞（`ace-window` / `avy`）、几何同步合并、相对鼠标锁定、原生手柄、`< 1 ms` 管道事件、多镜像预编译一键下载器（`egfx-install-all-native`）与单头文件版本化 C Provider ABI v3（`egfx_abi.h`） |
-| **`egaf`** | [`packages/egaf`](packages/egaf) | [emacs-gfx/egaf](https://github.com/emacs-gfx/egaf) | **Emacs 图形应用框架**：构建在 `egfx` 之上的五层声明式 GUI 框架，提供细粒度响应式 `egaf-ref` / `egaf-store`、非阻塞 `egaf-process-run`、ECSS 选择器层叠、OKLCH 宿主主题融合、2D Flex / Track Grid / 弹性虚拟滚动布局、**空间文本画布同构（`egaf-dom`）**（`isearch` / `swiper` / `consult-line` / `avy` 零适配直接在 GPU 画面生效，`M-w`/`C-y` 携带结构化对象，`C-x C-q` 不藏画布实时编辑）与无头可编程桥（`egaf-emacs`、`transient`、原生书签） |
-| **`egfx-mesh`** | [`packages/egfx-mesh`](packages/egfx-mesh) | [emacs-gfx/egfx-mesh](https://github.com/emacs-gfx/egfx-mesh) | 基于 Rust `egfx-meshd`（已提供 5 平台预编译二进制）的多机持久工作区内核：重开 Emacs 不丢现场的 120 FPS GPU 持久终端、零卡顿 `/mesh:<host>:<path>` 原生 Emacs Dired 与本地影子文件异步 Blake2b CAS 写回、SSH/P2P 免手工部署自举与跨主机端口转发 |
+| **`egaf`** | [`packages/egaf`](packages/egaf) | [emacs-gfx/egaf](https://github.com/emacs-gfx/egaf) | **Emacs 图形应用框架**：五层纯 Elisp 声明式 GPU GUI 框架。内置细粒度响应式状态、非阻塞异步进程、ECSS 样式表与 OKLCH 宿主主题实时合成；通过**空间文本画布同构（`egaf-dom`）**将 GPU 字形空间双向映射至 Emacs 文本原语（免适配继承导航、检索、结构化剪贴板与画布常驻的 `C-x C-q` 原位编辑），并通过**无头可编程总线（`egaf-emacs`）**统一暴露数据查询、可扩展动作与 `transient` / 书签集成 |
+| **`egfx-mesh`** | [`packages/egfx-mesh`](packages/egfx-mesh) | [emacs-gfx/egfx-mesh](https://github.com/emacs-gfx/egfx-mesh) | **跨主机持久工作区内核**：基于独立 Rust 守护进程 `egfx-meshd`（提供 5 平台预编译二进制），将本机与远程主机的持久会话同 Emacs 界面进程解耦，统一提供 120 FPS 原生 GPU 持久终端、零阻塞 `/mesh:<host>:<path>` 原生 `Dired` 文件系统（本地影子缓存 + 异步 Blake2b 原子校验写回）、零配置 SSH/P2P 组网与远程服务映射 |
 | **`egfx-audio`** | [`packages/egfx-audio`](packages/egfx-audio) | [emacs-gfx/egfx-audio](https://github.com/emacs-gfx/egfx-audio) | 零外部依赖三端原生低延迟 PCM 音频流与 32 声道立体声 BGM/SFX 混音器，支持 WAV、OGG/Vorbis（`egfx-audio-load-ogg` / `egfx-audio-load-file`）、程序合成波形与全局静音钩子（`egfx-audio-mute-hook`） |
 | **`egfx-wgpu`** | [`packages/egfx-wgpu`](packages/egfx-wgpu) | [emacs-gfx/egfx-wgpu](https://github.com/emacs-gfx/egfx-wgpu) | 零拷贝 Rust `wgpu` 直连 GPU 管线，支持 WGSL 着色器热重载、PNG 纹理、16K 硬件实例化 2D Sprite 合批、3D 深度网格与 CRT/Bloom/Vignette 后处理 |
 
@@ -89,7 +99,7 @@
 | **`egaf-mesh`** | [`apps/egaf-mesh`](apps/egaf-mesh) | [emacs-gfx/egaf-mesh](https://github.com/emacs-gfx/egaf-mesh) | 左右可停靠的多机工作区侧边栏（`M-x egaf-mesh-sidebar`）与全窗工作台（`M-x egaf-mesh`）：图形化一键接入远程主机、管理持久 120 FPS 终端、一键打开 `/mesh:` 远程 Dired、自动发现远端 Web 服务并在右侧内置浏览器打开 |
 | **`egaf-monitor`** | [`apps/egaf-monitor`](apps/egaf-monitor) | [emacs-gfx/egaf-monitor](https://github.com/emacs-gfx/egaf-monitor) | 跨主机自适应桌面系统与 Emacs 活动监视器（`M-x egaf-monitor` 与侧栏 `M-x egaf-monitor-sidebar`），覆盖本机与远端进程树、内存、磁盘、网络吞吐与 Emacs 内部状态，支持 `C-s` 跨屏搜索与 `C-x C-q` 像 `proced`/`ibuffer` 一样直接编辑杀进程或关 buffer |
 | **`egaf-ncm`** | [`apps/egaf-ncm`](apps/egaf-ncm) | [emacs-gfx/egaf-ncm](https://github.com/emacs-gfx/egaf-ncm) | 长在 Emacs 里的网易云音乐 3.x 原生 GPU 桌面端（`M-x egaf-ncm`）与迷你侧边栏（`M-x egaf-ncm-sidebar`），支持无损 `mpv` 播放、黑胶同步歌词、无头后台 Elisp API、Magit 风格 `transient` 面板、`mode-line` 实时歌词与 Org 时间戳链接 |
-| **`egfx-browser`** | [`apps/egfx-browser`](apps/egfx-browser) | [emacs-gfx/egfx-browser](https://github.com/emacs-gfx/egfx-browser) | 基于 `egfx` 纯原生子视图容器的跨平台原生 GUI 浏览器，默认 Safari 风格单行紧凑标签栏（`'compact`，兼容 `'sidebar` / `'popover` / `'none`）、中性默认网页字体（`nil`，按需开启自定义中英文字体），内置 Link Hints、Edit with Emacs、阅读模式、SQLite 历史、广告拦截与多 Profile 隔离 |
+| **`egfx-browser`** | [`apps/egfx-browser`](apps/egfx-browser) | [emacs-gfx/egfx-browser](https://github.com/emacs-gfx/egfx-browser) | 基于 `egfx` 原生系统子视图容器的跨平台 GUI 浏览器（`WKWebView` / `WebKitGTK` / `WebView2`），内置紧凑标签管理、Link Hints、Edit with Emacs、阅读模式、SQLite 历史与书签、广告拦截与多 Profile 隔离 |
 
 ### 游戏生态层（`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games)）
 

@@ -1,71 +1,75 @@
 ---
 title: EGAF — Declarative GPU GUI & Emacs Fusion
-description: Pure-Elisp 120 FPS declarative GUI framework with Spatial Text-Canvas Isomorphism (egaf-dom), zero-adapter Emacs ecosystem integration, egaf-monitor, and egaf-ncm.
+description: Five-layer declarative 120 FPS native GPU GUI framework for stock GNU Emacs 29.1+ with Spatial Text-Canvas Isomorphism (egaf-dom), headless Elisp programmability (egaf-emacs), and production desktop applications.
 ---
 
-**EGAF (`egaf`)** — the **Emacs Graphical Application Framework** — is a five-layer declarative GPU GUI framework built directly on `egfx` for stock **GNU Emacs 29.1+**.
+**EGAF (`egaf`, Emacs Graphical Application Framework)** is a five-layer declarative native GPU GUI framework built directly on `egfx`'s retained hardware rendering pipeline for stock **GNU Emacs 29.1+** (macOS Metal, Windows Direct3D 11, and Linux Vulkan with zero external UI toolkit dependencies).
 
-Rather than turning GPU windows into opaque Electron-like islands, EGAF preserves Emacs's core text-centric model through **Spatial Text-Canvas Isomorphism (`egaf-dom`)** and headless Elisp programmability (`egaf-emacs`): every 120 FPS GPU application blends with the active Emacs theme by default and participates seamlessly in `isearch`, `swiper`, `consult-line`, `avy`, `ace-window`, `M-w`/`C-y`, `C-x C-q` live editing, `transient`, `bookmark.el`, and Org-mode.
+EGAF is designed around a single architectural premise: delivering modern 120 FPS 2D layout and vector graphics inside Emacs while preserving 100% of Emacs's text-buffer interaction model and Lisp programmability. Through **Spatial Text-Canvas Isomorphism (`egaf-dom`)** and **View-Decoupled Headless Programmability (`egaf-emacs`)**, every EGAF application inherits your active Emacs theme automatically and behaves as a first-class text and Elisp citizen across search, motion, structured clipboards, in-place buffer editing, and headless automation.
 
 ![EGAF and egaf-monitor running live on Metal GPU inside GNU Emacs](/showcase/egaf-monitor.webp)
 
-## Five-Layer Architecture
+## 1. Five-Layer Architectural Overview
 
-| Layer | Responsibility | Key Primitives |
+EGAF is organized into five orthogonal layers. Layers L0 through L3 provide hardware-accelerated 2D rendering, responsive layout virtualization, host-theme synthesis, and reactive concurrency; Layer L4 anchors the entire GPU view tree bidirectionally back into Emacs's core primitives.
+
+| Layer | Architectural Responsibility | Core Primitives |
 | --- | --- | --- |
-| **L0 Paint & Vector** | Hardware 2D surfaces, gradients, shadows, transforms, vector icons | `egaf-box`, linear/radial gradients, 4-corner radii, `:shadow`, `egaf-vector`, `:draw` |
-| **L1 2D Layout** | Flexbox, 2D CSS Track Grid, elastic scroll virtualization, rich text | `:cols` (`:fr`, `:minmax`, `:col-span`), `:virtual-items`, `egaf-rich-text`, `sticky`/`egaf-portal` |
-| **L2 Style & Motion** | ECSS selector cascade, OKLCH host-theme synthesis, physics transitions | `egaf-stylesheet`, `egaf-defstyle`, `egaf-host-theme-palette` (`'emacs`), `:hover`/`:focus`, `egaf-spring` |
-| **L3 Reactive Runtime** | Fine-grained signals, path stores, non-blocking async, in-canvas editor | `egaf-ref`, `egaf-computed`, `egaf-store-create`, `egaf-process-run`, `egaf-defcomponent`, `egaf-defapp`, `egaf-editable` |
-| **L4 Widgets & Emacs Fusion** | Headless primitives, desktop widgets, Spatial Text-DOM, ecosystem bridges | `egaf-toolbar`, `egaf-data-table`, `egaf-chart`, `egaf-dom`, `egaf-emacs`, `egaf-define-transient` |
+| **L0 Hardware Paint & Vector** | 2D surfaces, linear/radial gradients, independent radii & borders, multi-shadows, transforms, and vector paths | `egaf-box`, `:shadow`, `egaf-vector`, `:draw` |
+| **L1 2D Layout & Virtualization** | Flexbox, 2D CSS Track Grid, layout-time elastic scroll virtualization, multi-span rich text, and subtree memoization | `:cols` (`:fr`, `:minmax`, `:col-span`), `:virtual-items`, `egaf-rich-text`, `egaf-portal` |
+| **L2 Style Cascade & Host Theme** | ECSS selector cascade, WCAG AA OKLCH host-theme synthesis, container queries, and demand-driven physics motion | `egaf-stylesheet`, `egaf-defstyle`, `egaf-host-theme-palette` (`'emacs`), `egaf-spring` |
+| **L3 Reactive State & Concurrency** | Fine-grained signals, path stores, non-blocking async I/O, component state, and native-IME canvas text editors | `egaf-ref`, `egaf-computed`, `egaf-store-create`, `egaf-process-run`, `egaf-defcomponent`, `egaf-defapp`, `egaf-editable` |
+| **L4 Widgets & Ecosystem Isomorphism** | Adaptive desktop widget kit, Spatial Text-Canvas Isomorphism engine, and headless Emacs ecosystem bridges | `egaf-toolbar`, `egaf-data-table`, `egaf-chart`, `egaf-dom`, `egaf-emacs`, `egaf-define-transient` |
 
-## Spatial Text-Canvas Isomorphism (`egaf-dom`)
+## 2. Spatial Text-Canvas Isomorphism (`egaf-dom`)
 
-Traditional GUI toolkits embedded in Emacs force every package to either reimplement search, selection, and jumping from scratch or abandon Emacs plugins altogether. `egaf-dom` solves this at the framework root by maintaining a bidirectional, sub-pixel spatial mapping between Emacs's four C-kernel buffer primitives (`Buffer Text`, `point`, `region`, and `overlays`) and live GPU glyph geometry:
+`egaf-dom` maintains an `O(log N)` bidirectional sub-pixel mapping between the 2D visual glyph geometry on the GPU canvas (including unclipped off-screen rows inside virtualized collections) and Emacs's four C-kernel buffer primitives: `Buffer Text`, `point`, `region`, and `overlays`.
 
-- **Zero-Adapter Ecosystem Compatibility**: All visible text — plus unclipped off-screen virtual-scroll rows — is projected into the app's underlying Emacs buffer in 2D visual reading order with an `O(log N)` interval table. Native `C-s` (`isearch`), `swiper`, `consult-line`, `avy`, `ace-window`, `symbol-overlay`, and `iedit` render highlights, selection capsules, and jump badges directly onto the 60/120 FPS GPU canvas with zero per-plugin adapters. When `point` lands on an off-screen virtual row, EGAF scrolls it into view in under 1 ms.
-- **Native Motion & Structured Clipboard**: Arrow keys, `C-b/f/p/n/a/e`, `C-v/M-v`, `C-l`, `C-SPC`, and mouse text drag behave identically to text buffers. `M-w` copies both plain text and structured `'egaf-object` plists (processes, songs, playlists), while `C-y` yanks them back into queues, playlists, or editable collections.
-- **In-GUI Live Visual Editing (`C-x C-q`)**: Pressing `C-x C-q` enters `egaf-edit-mode` **without hiding the GPU canvas**. Standard Emacs editing commands (`flush-lines`, `sort-lines`, `reverse-region`, `kill-line`, `C-/` undo) stream live drafts straight to the GPU; `C-c C-c` reconciles changes against the backing API (sending `SIGTERM`, killing Emacs buffers, or updating a music queue) and `C-c C-k` rolls back cleanly.
+Because this isomorphism operates at the framework substrate, any built-in Emacs mechanism or third-party package that reads buffer text, moves `point`, or places overlays works out of the box across four universal capability classes:
 
-## Headless Programmability & Emacs Bridges (`egaf-emacs`)
+1. **Spatial Cursor Motion & Viewport Synchronization**: Standard Emacs motion commands (`C-b/f/p/n/a/e`, arrow keys), paging (`C-v/M-v`, `C-l`), mark selection (`C-SPC`), and mouse text drag traverse the 2D GPU glyph stream directly. Moving `point` onto an off-screen virtualized row scrolls it smoothly into view in under `1 ms`.
+2. **Full-Text Search, Filtering & Visual Overlay Composition**: Every search, navigation, and multi-cursor package (`isearch`, `swiper`, `consult-line`, `avy`, `ace-window`, `symbol-overlay`, `iedit`) composites its highlight capsules, active regions, and jump badges directly onto the 120 FPS GPU surface with zero per-package adapter code.
+3. **Bimodal Structured Clipboard**: Copying (`M-w`) places human-readable text onto the kill-ring while carrying typed `'egaf-object` domain metadata (such as process records, tracks, or playlists); yanking (`C-y`) transfers structured domain entities seamlessly across queues, collections, and text buffers.
+4. **In-GUI Live Buffer Reconciliation (`C-x C-q`)**: Entering `egaf-edit-mode` keeps the live GPU interface visible while full Emacs text-editing commands (`flush-lines`, `sort-lines`, `reverse-region`, `C-/` undo) stream draft updates straight to the GPU canvas. Pressing `C-c C-c` reconciles the buffer diff back into domain state; `C-c C-k` rolls back cleanly.
 
-- **Headless-First Lifecycle**: Any EGAF app can run without opening a GUI window (`egaf-app-ensure`). Callers query live state (`egaf-app-query`) or trigger actions (`egaf-app-call`) from Elisp, Org-mode, timers, or `mode-line`, then promote the same live session into a GPU window later with zero state loss.
-- **User Extensibility**: `egaf-register-action` and `egaf-register-query` let users add custom commands in `init.el` that automatically appear in `C-c C-a` (`egaf-app-execute-action`) and the app's Magit-style `?` `transient` panel.
-- **Pure Host Theme by Default**: All EGAF apps default to `:theme 'emacs`, synthesizing accessible WCAG AA surface, border, track, and accent tokens in OKLCH space directly from the active Emacs theme (`load-theme` updates live apps automatically).
+## 3. View-Decoupled Headless Programmability & Visual Unity (`egaf-emacs`)
 
-## Production Applications Built on EGAF
+In EGAF, a GPU window is an optional view projection over a reactive state machine that exposes standardized **Queries**, **Actions**, and **Lifecycle Hooks**:
 
-### `egaf-monitor` — Cross-Host Activity Monitor
+- **Headless Service Execution & Live View Promotion**: Any EGAF application can run in the background without opening a window (`egaf-app-ensure`). Scripts, timers, Org workflows, and `mode-line` segments query structured data via `egaf-app-query` and invoke commands via `egaf-app-call`; opening the GUI later attaches directly to the running instance with zero state loss.
+- **Unified Command Surfaces & User Extensibility**: Built-in app commands and user-defined extensions registered in `init.el` (`egaf-register-action`, `egaf-register-query`) populate the annotated `completing-read` palette (`C-c C-a`) and Magit-style `transient` menu (`?`) automatically, alongside native `bookmark.el` state persistence (`C-x r m` / `C-x r b`).
+- **OKLCH Host-Theme Synthesis**: All applications default to `:theme 'emacs`, deriving WCAG AA-compliant surfaces, borders, tracks, and accents in perceptually uniform OKLCH space directly from your active Emacs faces and updating live on `load-theme`.
 
-`M-x egaf-monitor` (full window) and `M-x egaf-monitor-sidebar` (docked strip) provide real-time CPU, Memory, Disk, Network, and Emacs internal telemetry across both the local machine and connected `egfx-mesh` remote Linux hosts:
+## 4. Production Application Matrix
 
-- **Virtualized Process Table & Hierarchy (`h`)**: Handles 700+ processes effortlessly with collapsible parent-child trees, toggleable Inspector drawer (`i`), live 60 s load waveform with hover scrub, and remote `SIGTERM` / `SIGKILL`.
-- **Emacs-Native Actions**: `RET` on Disk opens the mount point in `Dired` (or remote `/mesh:` `Dired`); `RET` on Emacs Timers jumps to the Elisp source via `find-function-other-window`; `C-x C-q` lets you delete rows like `proced` / `ibuffer` to terminate processes or kill buffers.
-- **Headless Queries**: `(egaf-app-query 'egaf-monitor :top-processes 5 :cpu)` works from any Elisp function or status bar.
+Four production packages demonstrate EGAF across system telemetry, distributed workspaces, desktop media, and high-concurrency visual catalogs:
 
-### `egaf-ncm` — NetEase Cloud Music 3.x Client
+### 1. `egaf-monitor` — Cross-Host Native GPU Activity Monitor
+Provides both a full desktop monitor (`M-x egaf-monitor`) and a compact docked strip (`M-x egaf-monitor-sidebar`) unifying telemetry across your local workstation and connected [`egfx-mesh`](/egfx-mesh/) remote Linux hosts:
+- **Five Telemetry Domains**: Virtualized 700+ row process table with collapsible parent-child trees (`h`), toggleable Inspector drawer (`i`), and 60-second hover-scrubbable waveforms across **CPU**, **Memory**, **Disk** (`RET` opens local or remote `/mesh:` `Dired`), **Network**, and **Emacs** internals (`Buffers`, `Timers` source jump, `Subprocesses`, and Lisp heap GC).
+- **Text Isomorphism & Headless Queries**: Delete rows in `C-x C-q` to terminate processes or kill buffers, export Org snapshots (`E`), or query `(egaf-app-query 'egaf-monitor :top-processes 5 :cpu)` from any Elisp function.
 
-`M-x egaf-ncm` (full desktop client), `M-x egaf-ncm-sidebar` (mini-player sidebar), `M-x egaf-ncm-dispatch` (global `transient` panel), and `M-x egaf-ncm-mode-line-mode` (live clickable song & synced lyric in `mode-line`):
+### 2. `egaf-ncm` — NetEase Cloud Music 3.x Native GPU Client
+Delivers a full desktop client (`M-x egaf-ncm`), mini-player sidebar (`M-x egaf-ncm-sidebar`), global `transient` controller (`M-x egaf-ncm-dispatch`), and live `mode-line` lyric ticker (`M-x egaf-ncm-mode-line-mode`):
+- **Desktop Media Chrome & Lossless Audio**: Collapsible navigation rail, autocomplete search, recommendations, playlists, charts, artist pages, podcasts, personal FM, lossless FLAC downloads, and 60 FPS vinyl playback with word-timed YRC/LRC lyrics over non-blocking `mpv.sock` IPC.
+- **Emacs Workflow Synergy**: Headless background playback, batch queue editing via `C-x C-q` or `egaf-dom-apply-edit`, interactive `*NetEase Lyrics*` buffer (`L`, where `RET` seeks to any line), and `[[netease:song:<id>@<sec>]]` Org timestamp links (`egaf-ncm-org-insert-link`).
 
-- **Desktop Chrome & Lossless Playback**: Responsive left navigation rail, autocomplete search, home recommendations, personal playlists, charts, podcast FM, vinyl turntable with YRC/LRC synced lyrics, comments & play queue drawers, EQ presets, speed control, and sleep timer over non-blocking `mpv.sock` IPC.
-- **Deep Emacs Integration**: Interactive `*NetEase Lyrics*` buffer (`L`, where `RET` seeks `mpv` to any lyric line), `[[netease:song:<id>@<sec>]]` Org timestamp links (`egaf-ncm-org-insert-link`), `C-x r m` bookmarks, and full `egaf-dom-apply-edit` batch queue editing in pure Elisp.
+### 3. `egaf-mesh` & `egfx-arcade`
+- **[`egaf-mesh`](/egfx-mesh/)**: Dockable multi-host persistent workspace sidebar and workbench orchestrating 120 FPS persistent GPU terminals, `/mesh:` native `Dired`, and remote Web services.
+- **[`EGFX ARCADE`](/game-ecosystem/)**: 26-title bilingual GPU cover-wall game launcher.
 
-### `egaf-mesh` & `egfx-arcade`
+## 5. Installation & Minimal Declarative Example
 
-Both the multi-host workspace workbench ([`egaf-mesh`](/egfx-mesh/)) and the 26-title GPU game library ([`EGFX ARCADE`](/game-ecosystem/)) are built declaratively on EGAF.
-
-## Installation
-
-Install from the [`egfx` package archive](/introduction/#option-1-egfx-package-archive-recommended):
+Install directly from the [`egfx` package archive](/introduction/#option-1-egfx-package-archive-recommended):
 
 ```elisp
 ;; After adding ("egfx" . "https://emacs-gfx.github.io/packages/") to package-archives:
 M-x package-install RET egaf-monitor RET   ;; installs egfx + egaf + egaf-monitor
 M-x package-install RET egaf-ncm RET       ;; installs egfx + egaf + egaf-ncm
-M-x egfx-install-all-native RET            ;; download prebuilt egfx GPU engine
+M-x egfx-install-all-native RET            ;; downloads prebuilt egfx GPU engine
 ```
 
-## Minimal `egaf-defapp` Example
+The following self-contained `egaf-defapp` defines a 120 FPS responsive GPU application with an adaptive toolbar, two-way `:bind` filtering, and a virtualized data table — automatically inheriting full `egaf-dom` and `egaf-emacs` integration:
 
 ```elisp
 (require 'egaf)
@@ -104,4 +108,4 @@ M-x egfx-install-all-native RET            ;; download prebuilt egfx GPU engine
                     (:key :ms   :title "Time"  :width 96.0 :align right :format "%.1f ms")))))))
 ```
 
-For full component contracts, responsive layout breakpoints, and real-GUI testing rules, see [`docs/building-egaf-apps.md`](https://github.com/emacs-gfx/emacs-gfx/blob/main/docs/building-egaf-apps.md).
+For complete component contracts, responsive layout rules, and GUI verification standards, see [`docs/building-egaf-apps.md`](https://github.com/emacs-gfx/emacs-gfx/blob/main/docs/building-egaf-apps.md).

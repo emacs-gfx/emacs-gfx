@@ -1,44 +1,54 @@
 ---
 title: "egfx-mesh & egaf-mesh — Multi-Host Persistent Workspace"
-description: "Persistent 120 FPS GPU terminals that survive Emacs restarts, zero-freeze /mesh: native Dired, SSH/P2P auto-bootstrap, remote Web services, and cross-host EGAF apps."
+description: "Daemon-decoupled multi-host persistent workspace for GNU Emacs 29.1+: 120 FPS GPU terminals that survive restarts, zero-blocking /mesh: native Dired, zero-config SSH/P2P mesh networking, inline remote Web services, and cross-host EGAF apps."
 ---
 
-**`egfx-mesh`** (Rust daemon `egfx-meshd` + Emacs runtime) and **`egaf-mesh`** (dockable sidebar & full-window workbench) unify persistent terminals, remote files, remote Web services, and cross-host EGAF apps into one native GNU Emacs workspace.
+**`egfx-mesh`** (cross-platform Rust daemon `egfx-meshd` + Emacs runtime) and **`egaf-mesh`** (dockable sidebar & full-window workbench) build a unified **Multi-Host Persistent Workspace** inside stock **GNU Emacs 29.1+**.
 
-Instead of stitching together `vterm`, `tmux`, `TRAMP`, and manual SSH port forwarding, `egfx-mesh` maintains a single persistent session fabric across your local machine and remote Linux/macOS servers. Close Emacs, sleep your laptop, or switch networks: every terminal and workspace state reconnects intact.
+Rather than treating remote shells, file access, port forwarding, and host monitoring as disconnected tools tied to a fragile UI session, `egfx-mesh` consolidates **terminal processes, filesystems, network services, and host telemetry** across your local machine and remote Linux/macOS servers into one daemon-owned session fabric decoupled from the Emacs process lifecycle.
 
 ![egaf-mesh sidebar, 120 FPS GPU terminal, native Dired, and ace-window overlay badges inside GNU Emacs](/showcase/egaf-mesh.webp)
 
-## Core Capabilities
+## 1. Three-Layer Architectural Overview
 
-### 1. Persistent 120 FPS GPU Terminals (`egfx-term`)
+The workspace stack is structured into three progressive layers:
 
-- **Native GPU Text Rendering & OS IME**: Terminal buffers render directly on `egfx`'s hardware GPU backend (Metal / Direct3D 11 / Vulkan) at up to 120 FPS with full native OS Input Method Editor (Chinese / Japanese / Korean preedit anchored cleanly at the cursor).
-- **True Emacs Keymap Integration**: Terminal windows participate natively in Emacs's single event loop. Prefix keys (`C-c`, `C-x`, `which-key`), live theme switching, and `ace-window` / `avy` floating jump badges work seamlessly without trapping keyboard focus.
-- **Survives Emacs Restarts**: PTYs live inside `egfx-meshd` (locally and on remote hosts). Closing Emacs or reconnecting from another session reattaches to the exact live screen matrix, scrollback, and running CLI processes (`pi`, `claude`, `codex`, builds).
+| Layer | Architectural Responsibility | Key Mechanisms |
+| --- | --- | --- |
+| **1. Daemon Kernel & Encrypted Transport (`egfx-meshd`)** | Decouples session lifetimes from the Emacs UI and automates multi-node connectivity | Local & remote resident daemons, automatic SSH architecture detection & bootstrap, encrypted LAN-P2P links with seamless SSH-tunnel fallback |
+| **2. Cross-Host Core Primitives (`egfx-mesh`)** | Projects local and remote terminals, filesystems, and HTTP ports as first-class Emacs primitives | 120 FPS native GPU terminals (`egfx-term`), zero-blocking `/mesh:<host>:<path>` file-name handler, automatic HTTP port discovery & `127.0.0.1` forwarding |
+| **3. Host-Isolated Control Plane & App Bus (`egaf-mesh`)** | Orchestrates multi-host resources visually and exposes live cluster telemetry to EGAF apps | `240px+` responsive Left/Right dockable sidebar, `1:1` host-isolated resource lists, shared multi-host bus for [`egaf-monitor`](/egaf/) |
 
-### 2. Zero-Freeze `/mesh:` Native Dired & Shadow File Editing
+## 2. Three Unified Cross-Host Primitives
 
-- **Native Emacs `Dired` Everywhere**: Opening `/mesh:<host>:<path>` uses standard Emacs `Dired` and standard file buffers — no custom file-browser widget required.
-- **Local NVMe Shadow + Async Blake2b CAS**: Rather than blocking Emacs's UI thread on synchronous TRAMP shell probes, `egfx-mesh` synchronizes directory listings and edited files over its persistent daemon channel using local shadow caches and atomic Blake2b compare-and-swap writes (surfacing `ediff` if a remote agent modified the same file concurrently).
-- **Streaming Remote Search**: `M-x egfx-mesh-rg` runs remote `ripgrep` over the mesh channel straight into Emacs's compilation/grep workflow.
+### 1. Daemon-Decoupled 120 FPS Native GPU Terminals (`egfx-term`)
 
-### 3. Zero-Config Multi-Host Onboarding & Remote Web Services
+- **Session Lifetime Decoupled from Emacs**: PTY process trees (shells, builds, and CLI agents such as `pi`, `claude`, and `codex`) live inside `egfx-meshd` on each host. Quitting and restarting Emacs, sleeping your laptop, or switching networks reattaches cleanly to the exact live screen matrix, 24-bit attributes, and scrollback buffer in milliseconds.
+- **Hardware Glyph Rendering & Cursor-Anchored OS IME**: Terminal surfaces render directly on `egfx`'s hardware GPU backend (Metal / Direct3D 11 / Vulkan) at up to 120 FPS with system-native CJK Input Method Editor preedit anchored accurately at the terminal cursor.
+- **Native Emacs Single-Event-Loop Integration**: Terminal windows participate directly in Emacs's global key dispatch — prefix keys (`C-c`, `C-x`, `which-key`), live `load-theme` updates, and floating `ace-window` / `avy` window-jump badges work seamlessly without keyboard trapping.
 
-- **One-Click Host Onboarding (`+`)**: Click `+` in `egaf-mesh-sidebar` (or run `M-x egfx-mesh-connect`) to add any host by SSH target (`user@host` or `~/.ssh/config` alias). `egfx-mesh` automatically detects the remote architecture, bootstraps `egfx-meshd`, and establishes an encrypted LAN-P2P or SSH-tunneled link.
-- **Auto-Discovered Remote Web Services**: Listening HTTP/dev ports on each host appear automatically in the `Services` list with 1-click `127.0.0.1` forwarding that opens straight inside [`egfx-browser`](/egfx-browser/) beside your terminal.
-- **Cross-Host EGAF App Linkage**: EGAF applications such as [`egaf-monitor`](/egaf/) discover connected mesh hosts automatically — switch the host badge to inspect remote Linux CPU/memory/processes, terminate remote PIDs, or jump straight into remote `/mesh:` `Dired`.
+### 2. Zero-Blocking Unified Remote Filesystem (`/mesh:<host>:<path>`)
 
-## Sidebar & Workbench (`egaf-mesh`)
+- **Transparent Native Emacs File Interface**: Registered directly in `file-name-handler-alist`, `/mesh:<host>:<path>` drives standard Emacs `Dired`, normal file buffers, and compilation jump workflows out of the box.
+- **Local Shadow Cache + Async Blake2b Atomic CAS**: Directory listings and file reads synchronize over the persistent daemon channel into a fast local shadow cache so syntax highlighting, Tree-sitter, and editing never stall Emacs's UI thread. Saving (`C-x C-s`) performs an atomic 32-byte Blake2b compare-and-swap write on the remote host, automatically launching three-way `ediff` merge if a remote task modified the file concurrently.
+- **Streaming Remote Search**: `M-x egfx-mesh-rg` executes multi-core remote `ripgrep` over the mesh channel and streams structured matches directly into Emacs.
 
-- `M-x egaf-mesh-sidebar`: Toggle the dockable workspace sidebar (`Left` or `Right`, flipped live with `⇄` / `L` / `M-x egaf-mesh-sidebar-flip`). Adapts cleanly down to narrow widths (`240px`) with zero horizontal scrolling even across dozens of hosts.
-- `M-x egaf-mesh`: Open the full-window multi-host workbench.
-- **Three Action Buttons (`Term` / `Dired` / `Web`)**: Spawn a persistent 120 FPS GPU terminal, open `/mesh:<host>:~` in native `Dired`, or open `egfx-browser` synced to the selected machine.
-- **Three Live Lists (`Terminals` / `Pages` / `Services`)**: Every list tracks the currently selected host 1-to-1 and follows the active Emacs theme (`'emacs`) by default.
+### 3. Zero-Config Host Onboarding & Inline Remote Web Services
 
-## Installation (Zero Rust Toolchain Required)
+- **One-Step SSH/P2P Node Bootstrap**: Click `+` in the sidebar or run `M-x egfx-mesh-connect` with any `user@host` or `~/.ssh/config` alias. `egfx-mesh` detects the remote OS/CPU architecture, bootstraps `egfx-meshd`, and establishes an encrypted LAN-P2P or SSH-tunneled channel automatically.
+- **Auto-Discovered HTTP Services & Side-by-Side Preview**: Listening HTTP ports on each host are detected automatically and forwarded to `127.0.0.1` on click, opening side-by-side inside native [`egfx-browser`](/egfx-browser/).
 
-Prebuilt `egfx-meshd` binaries for all 5 platforms (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`) are published on GitHub Releases and installed automatically via `egfx-install-all-native`:
+## 3. Host-Isolated Control Plane & Cross-Host App Bus (`egaf-mesh`)
+
+- **Dockable Left/Right Sidebar (`M-x egaf-mesh-sidebar`) & Full Workbench (`M-x egaf-mesh`)**: Follows your active Emacs theme (`'emacs`) by default, flips live between the Left and Right window edges (`⇄`, `L`, or `M-x egaf-mesh-sidebar-flip`), and reflows down to `240px` with zero horizontal scrolling across dozens of machines.
+- **Three Unified Actions & Strictly Host-Isolated Live Lists**:
+  - Top action bar provides **`Term`** (new persistent GPU terminal), **`Dired`** (native `/mesh:` directory), and **`Web`** (synced `egfx-browser` window);
+  - **`Terminals`**, **`Pages`**, and **`Services`** track the selected host strictly `1:1`, synchronizing focus and close actions bidirectionally with your active Emacs windows.
+- **Cross-Host EGAF Application Bus**: Every connected Mesh host is immediately available to EGAF applications — switch the host badge in [`egaf-monitor`](/egaf/) to inspect remote Linux CPU/memory waveforms, expand remote process trees, send `SIGTERM`/`SIGKILL`, or jump straight into remote `/mesh:` `Dired`.
+
+## 4. Installation & Quick Start (Zero Rust Toolchain Required)
+
+Prebuilt `egfx-meshd` binaries for all 5 platforms (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`) are published on GitHub Releases and installed automatically from the `egfx` archive:
 
 ```elisp
 ;; After adding ("egfx" . "https://emacs-gfx.github.io/packages/") to package-archives:
@@ -47,12 +57,13 @@ M-x package-install RET egaf-mesh RET        ;; installs egfx + egaf + egfx-mesh
 M-x egfx-install-all-native RET              ;; downloads SHA-256 verified egfx + egfx-meshd
 ```
 
-Launch immediately inside GUI Emacs:
+Start immediately inside GUI Emacs:
 
 ```elisp
-M-x egaf-mesh-sidebar   ;; open dockable multi-host sidebar
-M-x egfx-mesh-shell     ;; open a persistent 120 FPS GPU terminal directly
-M-x egfx-mesh-find-file ;; open /mesh:<host>:<path> in Dired or find-file
+M-x egaf-mesh-sidebar   ;; toggle dockable multi-host workspace sidebar
+M-x egfx-mesh-connect   ;; onboard a remote SSH host automatically
+M-x egfx-mesh-shell     ;; open or reattach a persistent 120 FPS GPU terminal
+M-x egfx-mesh-find-file ;; open /mesh:<host>:<path> in native Dired or find-file
 ```
 
 ### Building `egfx-meshd` from Source (Optional)

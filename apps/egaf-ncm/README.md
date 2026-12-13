@@ -6,20 +6,20 @@
 
 > **Read-only projection.** This repository mirrors `apps/egaf-ncm/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Please open all issues and pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
 
-NetEase Cloud Music 3.x native GPU desktop client (`M-x egaf-ncm`), mini-player sidebar (`M-x egaf-ncm-sidebar`), and headless programmable Elisp music engine for stock **GNU Emacs 29.1+**, built declaratively on [`egaf`](https://github.com/emacs-gfx/egaf) and [`egfx`](https://github.com/emacs-gfx/egfx).
+**`egaf-ncm`** is a NetEase Cloud Music 3.x native GPU desktop client (`M-x egaf-ncm`), docked mini-player sidebar (`M-x egaf-ncm-sidebar`), and view-decoupled headless Elisp music engine for stock **GNU Emacs 29.1+**, built declaratively on [`egaf`](https://github.com/emacs-gfx/egaf) and [`egfx`](https://github.com/emacs-gfx/egfx).
 
-## Features
+## 1. Architecture & Core Capabilities
 
-- **1:1 NetEase 3.1 Desktop Chrome**: Responsive left navigation rail (auto-collapsing to a `60px` icon rail in split windows), autocomplete search popover, `76px` vinyl player bar, and three themes (`emacs` pure OKLCH host-theme sync by default, plus authentic `#FC3D49` `netease-light` and `netease-dark`).
-- **Full Discovery & Personal Library**: Home banners, daily picks, editorial posters, official playlists, top charts, artists (biography & album tabs), podcast FM tuner, personal roaming FM, liked songs, subscribed albums/artists/podcasts, listening rank, multi-select batch actions, and local lossless FLAC downloads.
-- **Immersive 60 FPS Playback**: O(1) GPU-patched black vinyl turntable and equalizer, YRC word-timed & bilingual LRC lyrics, slide-over comments & play queue drawers, EQ presets, variable playback speed, sleep timer, and non-blocking `mpv.sock` IPC.
-- **First-Class Emacs Programmability & Ecosystem Fusion**:
-  - **Spatial Text-Canvas Isomorphism & Live `C-x C-q` Editing**: `isearch`, `swiper`, `consult-line`, and `avy` composite directly onto the live GPU canvas across full virtualized tables; `M-w` copies substrings or `'egaf-object` songs and `C-y` yanks them into the play queue or playlists; `C-x C-q` edits queues and playlists in place without hiding the GPU canvas (`flush-lines`, `sort-lines`, `reverse-region`, `C-/` undo, `C-c C-c` commit).
-  - **Headless Background Engine**: Call any `egaf-ncm-*` Elisp function or enable `egaf-ncm-mode-line-mode` without opening `*egaf-ncm*`; opening `M-x egaf-ncm` later promotes the live headless session into a GPU window with zero state loss.
-  - **Magit-Style `transient` Control Panel**: `M-x egaf-ncm-dispatch` (or `?` inside `*egaf-ncm*`) controls transport, EQ, speed, quality, repeat, sleep timer, and one-key playback from any buffer.
-  - **Interactive `*NetEase Lyrics*` Buffer & Org Links**: `M-x egaf-ncm-lyrics-buffer` (`L`) opens native bilingual `[MM:SS]` lyrics where `RET` seeks `mpv` to any line; `M-x egaf-ncm-org-insert-link` inserts `[[netease:song:<id>@<sec>]]` Org timestamp links; `C-x r m` bookmarks playlists, albums, artists, or timestamps.
+1. **Adaptive Desktop Chrome & Host-Theme Unity**: Full NetEase 3.1 desktop layout with a responsive left navigation rail (collapsing automatically to a `60px` icon rail in narrow split windows), autocomplete search popover, and `76px` persistent player bar; defaults to `'emacs` OKLCH host-theme synthesis alongside `netease-light` and `netease-dark` brand palettes.
+2. **Full Music Catalog, Personal Library & 60 FPS Lossless Audio**:
+   - Covers home recommendations, daily picks, editorial playlists, top charts, artist discographies, podcast FM, personal roaming FM, liked tracks, personal playlists, listening ranks, and local lossless FLAC downloads;
+   - Driven by non-blocking `mpv.sock` IPC with 60 FPS vinyl turntable motion, word-timed YRC and bilingual LRC synced lyrics, slide-over comments and queue drawers, EQ presets, variable playback speed, and sleep timers.
+3. **Headless Audio Service & Deep Emacs Ecosystem Synergy**:
+   - **Spatial Text-Canvas Isomorphism & Live Queue Editing**: Search and jump across full virtualized catalogs on the GPU canvas (`isearch`, `swiper`, `consult-line`, `avy`), copy/yank typed `'egaf-object` track entities (`M-w` / `C-y`), and edit play queues or playlists live via `C-x C-q` without hiding the GPU interface (`flush-lines`, `sort-lines`, `reverse-region`, `C-/` undo, `C-c C-c` commit);
+   - **Headless Background Execution**: Run `egaf-ncm-mode-line-mode`, `egaf-ncm-dispatch`, or Elisp playback commands without opening `*egaf-ncm*`, then open the GPU client at any time to attach seamlessly to the active session;
+   - **Interactive Lyrics Buffer, Org Timestamp Links & Bookmarks**: Open native bilingual `[MM:SS]` lyrics in `*NetEase Lyrics*` (`L`, where `RET` seeks `mpv` to any line), insert `[[netease:song:<id>@<sec>]]` links in Org notes (`M-x egaf-ncm-org-insert-link`), and bookmark views or timestamps (`C-x r m`).
 
-## Installation
+## 2. Installation
 
 ### Option 1: egfx Package Archive (Recommended)
 
@@ -49,7 +49,7 @@ make autoloads
 ;; M-x egaf-ncm
 ```
 
-## Interactive Commands & Keys
+## 3. Interactive Commands & Keys
 
 ```elisp
 ;; M-x egaf-ncm                ;; Open full GPU desktop client
@@ -72,7 +72,7 @@ make autoloads
 | `/` / `t` / `g` / `1`–`8` | Focus search / Cycle theme / Refresh catalog / Switch navigation views |
 | `C-s` / `C-SPC` / `M-w` / `C-y` / `C-x C-q` | Live search, visual select, object copy/yank, and in-GUI live visual edit |
 
-## Programmable Elisp API
+## 4. Programmable Elisp API
 
 ```elisp
 (require 'egaf-ncm)

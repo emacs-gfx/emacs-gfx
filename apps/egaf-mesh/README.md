@@ -6,22 +6,24 @@
 
 > **Read-only projection.** This repository mirrors `apps/egaf-mesh/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Please open all issues and pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
 
-Minimalist 120 FPS multi-host persistent workspace sidebar (`M-x egaf-mesh-sidebar`) and full-window workbench (`M-x egaf-mesh`) for stock **GNU Emacs 29.1+**, built declaratively on [`egaf`](https://github.com/emacs-gfx/egaf) and [`egfx-mesh`](https://github.com/emacs-gfx/egfx-mesh).
+**`egaf-mesh`** is the 120 FPS multi-host persistent workspace control plane for stock **GNU Emacs 29.1+**, providing a dockable Left/Right sidebar (`M-x egaf-mesh-sidebar`) and full-window workbench (`M-x egaf-mesh`) built declaratively on [`egaf`](https://github.com/emacs-gfx/egaf) and [`egfx-mesh`](https://github.com/emacs-gfx/egfx-mesh).
+
+It organizes persistent GPU terminals, remote `/mesh:` filesystems, and listening Web services across your local machine and remote servers into strictly host-isolated views synchronized `1:1` with your active Emacs windows.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/site/public/showcase/egaf-mesh.webp" alt="egaf-mesh workspace sidebar beside a 120 FPS GPU terminal, native Dired, and ace-window jump badges inside GNU Emacs" width="100%">
 </p>
 
-## Features
+## 1. Architecture & Interaction Model
 
-- **Host-Theme Default & Dockable Left/Right Sidebar**: Inherits your active Emacs theme (`'emacs`) automatically and docks cleanly on either window edge (`egaf-mesh-sidebar-side`, flipped live with `⇄` / `L` / `M-x egaf-mesh-sidebar-flip`). Adapts down to `240px` with zero horizontal scrolling even across dozens of hosts.
-- **One-Click Host Onboarding (`+`)**: Click `+` to connect any SSH host (`user@host` or `~/.ssh/config` alias); `egfx-mesh` auto-bootstraps `egfx-meshd` and establishes an encrypted LAN-P2P or SSH-tunneled link.
-- **Three Crisp Core Actions (`Term` / `Dired` / `Web`)**: Spawn or reattach persistent 120 FPS GPU terminals with native OS IME (`Term`), open zero-freeze `/mesh:<host>:<path>` native Emacs `Dired` (`Dired`), or launch synced [`egfx-browser`](https://github.com/emacs-gfx/egfx-browser) pages beside your workspace (`Web`).
-- **Three `1:1` Live-Synced Host Lists (`Terminals` / `Pages` / `Services`)**: Isolated per host — tracks running persistent terminals (including foreground CLI agents like `pi`, `claude`, `codex`), open browser tabs, and verified remote HTTP dev services with 1-click `127.0.0.1` forwarding.
+- **Host-Theme Sync & Zero-Horizontal-Scroll Responsive Layout**: Inherits your active Emacs theme (`'emacs`) by default, docks on either frame edge (`egaf-mesh-sidebar-side`, flipped live with `⇄` / `L` / `M-x egaf-mesh-sidebar-flip`), and reflows cleanly down to `240px` across dozens of connected hosts.
+- **Inline Zero-Config Host Onboarding (`+`)**: Click `+` to open the inline host drawer (`user@host` or `~/.ssh/config` host entries); `egfx-mesh` detects the remote platform automatically, bootstraps `egfx-meshd`, and establishes an encrypted LAN-P2P or SSH-tunneled channel.
+- **Three Unified Host Actions (`Term` / `Dired` / `Web`)**: For the active host, spawn or reattach a persistent 120 FPS GPU terminal with native OS IME (`Term`), open zero-blocking `/mesh:<host>:<path>` native Emacs `Dired` (`Dired`), or launch a synced [`egfx-browser`](https://github.com/emacs-gfx/egfx-browser) window (`Web`).
+- **Three Strictly Host-Isolated Live Lists (`Terminals` / `Pages` / `Services`)**: Switching nodes switches all three lists in lockstep — tracking active persistent PTYs (with live foreground CLI/Agent detection), open browser tabs, and listening HTTP services (with 1-click `127.0.0.1` forwarding and inline preview).
 
-## Installation
+## 2. Installation (Zero Rust Toolchain Required)
 
-### Option 1: egfx Package Archive (Recommended — Zero Rust Toolchain Required)
+### Option 1: egfx Package Archive (Recommended)
 
 ```elisp
 (require 'package)
@@ -47,14 +49,15 @@ make autoloads
 ;; M-x egaf-mesh-sidebar
 ```
 
-## Commands & Keys
+## 3. Commands & Keys
 
-- `M-x egaf-mesh-sidebar`: Toggle docked workspace sidebar
-- `M-x egaf-mesh`: Open full-window multi-host workbench
-- `M-x egaf-mesh-sidebar-flip` (`L` or `⇄`): Flip sidebar live between Left and Right edges
-- `+`: Open inline Add Machine drawer (`user@host` or SSH alias)
-- `t`: Cycle theme (`emacs` / `dark` / `light`)
-- `g`: Refresh live host telemetry immediately
+| Command / Key | Description |
+| --- | --- |
+| `M-x egaf-mesh-sidebar` | Toggle docked multi-host workspace sidebar |
+| `M-x egaf-mesh` | Open full-window multi-host workbench |
+| `M-x egaf-mesh-sidebar-flip` (`L` or `⇄`) | Flip sidebar live between Left and Right window edges |
+| `+` | Open inline Add Machine drawer (`user@host` or SSH alias) |
+| `t` / `g` | Cycle theme (`emacs` / `dark` / `light`) / Refresh host telemetry |
 
 ## Documentation
 

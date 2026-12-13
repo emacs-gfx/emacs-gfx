@@ -3,9 +3,13 @@ title: Introduction & Installation
 description: Overview of the Emacs GFX ecosystem, egfx package archive, prebuilt native binaries, and source builds.
 ---
 
-**Emacs GFX (`egfx`)** is an independent, modern native graphics engine, declarative GPU GUI framework (`egaf`), multi-host persistent workspace (`egfx-mesh`), and OS child-view container host for stock **GNU Emacs 29.1+**.
+**Emacs GFX (`egfx`)** is a native graphics and application runtime stack for stock **GNU Emacs 29.1+**. Without patching Emacs's C core, pulling in external UI toolkits, or using OpenGL, the ecosystem is structured from the bottom up across three progressive layers:
 
-Every package in this organization requires only stock GNU Emacs 29.1+ with zero external UI framework dependencies and zero OpenGL. Native rendering runs exclusively on each operating system's modern graphics stack:
+1. **Native Hardware Microkernel (`egfx`, `egfx-audio`, `egfx-wgpu`)**: Drives modern OS-native GPU composition, zero-copy child-view containers, and low-latency audio with 0% idle CPU and on-demand 60/120 FPS pacing.
+2. **Core Runtime Frameworks (`egaf`, `egfx-mesh`)**: Provides **EGAF**, a pure-Elisp declarative desktop GUI framework that inherits Emacs's text and Elisp ecosystems via Spatial Text-Canvas Isomorphism and headless programmability, alongside **`egfx-mesh`**, a persistent multi-host session kernel unifying local and remote terminals, filesystems, and network services.
+3. **Native Applications & Game Suite (`apps/*`, `games/*`)**: Delivers daily-driver tools and 60 FPS experiences on one shared foundation, including `egaf-mesh`, `egaf-monitor`, `egfx-browser`, `egaf-ncm`, and `egfx-arcade`.
+
+Native platform backends across operating systems:
 
 | Platform | Native GPU Pipeline | Text & Image Engine | Native Browser Engine (`egfx-browser`) | Native Audio (`egfx-audio`) |
 | --- | --- | --- | --- | --- |
