@@ -904,5 +904,43 @@ comment posting, and zero buffer text rewrites during `:pos-sec' playback ticks.
           (when (and app (egaf-live-p app)) (egaf-unmount app))
           (when (buffer-live-p buf) (kill-buffer buf)))))))
 
+(ert-deftest egaf-ncm-test-non-mock-load-home-and-worker-timeout-guard ()
+  "Verify live non-mock `egaf-ncm-api-load-home' dispatches all 8 steps (including
+`downloads-list' and `w/nuser/account/get') over the real `run-at-time' worker
+RPC path with zero `Invalid time specification' errors."
+  (let ((egfx-default-backend 'mock)
+        (egaf-motion-enabled nil)
+        (sent-payloads nil)
+        (dummy-proc (make-process :name "egaf-ncm-dummy-worker"
+                                  :command '("cat")
+                                  :connection-type 'pipe
+                                  :noquery t)))
+    (unwind-protect
+        (save-window-excursion
+          (let* ((buf (egaf-ncm))
+                 (app (and buf (egaf-buffer-app buf)))
+                 (cl (and app (egaf-untracked (egaf-get app :client)))))
+            (unwind-protect
+                (cl-letf (((symbol-function 'egaf-ncm-api--mock-p) (lambda () nil))
+                          ((symbol-function 'egaf-ncm-api--ensure-worker)
+                           (lambda (_c) dummy-proc))
+                          ((symbol-function 'egaf-ncm-api-poll-status) #'ignore)
+                          ((symbol-function 'process-send-string)
+                           (lambda (_p str) (push str sent-payloads))))
+                  (egaf-ncm-api-load-home cl app)
+                  ;; All home requests including step 7 `downloads-list' AND step 8
+                  ;; `w/nuser/account/get' must have been enqueued without error!
+                  (let ((joined (apply #'concat (nreverse sent-payloads))))
+                    (should (string-search "\"downloads-list\"" joined))
+                    (should (string-search "\"w/nuser/account/get\"" joined)))
+                  ;; Also verify defensive non-numeric timeout coercion in `--run-node'
+                  (egaf-ncm-api--run-node cl '("downloads-list") #'ignore t)
+                  (egaf-ncm-api--run-node cl '("downloads-list") #'ignore -5))
+              (when cl (egaf-ncm-api-cancel-all cl))
+              (when (and app (egaf-live-p app)) (egaf-unmount app))
+              (when (buffer-live-p buf) (kill-buffer buf)))))
+      (when (process-live-p dummy-proc)
+        (ignore-errors (delete-process dummy-proc))))))
+
 (provide 'egaf-ncm-tests)
 ;;; egaf-ncm-tests.el ends here

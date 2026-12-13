@@ -561,8 +561,11 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
             (let* ((rid (cl-incf (egaf-ncm-client-worker-seq client)))
                    (cookie (or (egaf-ncm-api--read-cookie) ""))
                    (pend (egaf-ncm-client-worker-pending client))
+                   (eff-timeout (if (and (numberp timeout) (> timeout 0))
+                                    (float timeout)
+                                  15.0))
                    (tm (run-at-time
-                        (or timeout 15.0) nil
+                        eff-timeout nil
                         (lambda ()
                           (when-let* ((entry (gethash rid pend)))
                             (remhash rid pend)
@@ -1085,8 +1088,7 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
                                                          (egaf-ncm-api-format-ms ms)
                                                        "FLAC"))
                                  d)))))
-                        dls)))))))))))
-     t)
+                        dls))))))))))))
     ;; 8. Account profile & personal playlists (real `session' + `w/nuser/account/get')
     (egaf-ncm-api--run-node
      client '("raw" "w/nuser/account/get" "{}")
