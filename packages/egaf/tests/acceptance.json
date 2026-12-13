@@ -2,6 +2,7 @@
   "schema": 1,
   "load_path": [
     ".",
+    "examples",
     "tests",
     "../egfx"
   ]

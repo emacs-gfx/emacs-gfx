@@ -233,11 +233,19 @@ Returns a cons `(ESCAPE-SEQ . PLACEHOLDER-STRING)'."
     (when (overlayp ov)
       (delete-overlay ov))
     (setf (egfx-surface-fallback-overlay surface) nil))
-  (let ((anchor (egfx-surface-anchor surface)))
-    (when (and anchor (eq (egfx--anchor-kind anchor) 'overlay)
-               (overlayp (egfx--anchor-overlay anchor))
-               (overlay-buffer (egfx--anchor-overlay anchor)))
-      (overlay-put (egfx--anchor-overlay anchor) 'display nil))))
+  (let* ((anchor (egfx-surface-anchor surface))
+         (ov (and anchor (eq (egfx--anchor-kind anchor) 'overlay)
+                  (egfx--anchor-overlay anchor))))
+    (when (and (overlayp ov) (overlay-buffer ov))
+      (if (and (egfx-surface-live-p surface)
+               (overlay-get ov 'egfx-inline-box)
+               (memq (egfx-surface-backend surface)
+                     '(native-gpu native-container mock)))
+          (egfx--sync-overlay-box
+           ov
+           (or (egfx-surface-width surface) (egfx--anchor-pixel-width anchor) 64)
+           (or (egfx-surface-height surface) (egfx--anchor-pixel-height anchor) 64))
+        (overlay-put ov 'display nil)))))
 
 (defun egfx--fallback-present-rgba (surface rgba width height)
   "Present RGBA8 buffer through SURFACE's active non-GPU backend."

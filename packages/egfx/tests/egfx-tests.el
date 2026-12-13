@@ -100,7 +100,68 @@
       (should (eq (plist-get (egfx-canvas-info cv) :animating) t)))
     (kill-buffer buf)
     (should-not (egfx-live-p cv))
-    (should-not (plist-get (egfx-canvas-info cv) :animating))))
+    (should-not (plist-get (egfx-canvas-info cv) :animating)))
+  ;; Atomic single-char pixel box (`:in 'point' & `:in overlay'): zero multi-line
+  ;; space pollution, outside-only typing, live `egfx-configure' box resize,
+  ;; clean programmatic removal, and instant auto-close on `Backspace' delete!
+  (let ((buf (generate-new-buffer " *egfx-atomic-box-test*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (insert "Before\n")
+          (let* ((pt (point))
+                 (_ (insert "\nAfter\n"))
+                 (base-str (buffer-string)))
+            (goto-char pt)
+            (let ((cv1 (egfx-canvas :in 'point :width 420 :height 180 :backend 'mock)))
+              ;; Only 1 placeholder char inserted, covered by atomic `(space :width (420) :height (180))'
+              (should (= (buffer-size) (1+ (length base-str))))
+              (let ((ov (car (overlays-at pt))))
+                (should (overlayp ov))
+                (should (= (overlay-start ov) pt))
+                (should (= (overlay-end ov) (1+ pt)))
+                (should (equal (overlay-get ov 'display)
+                               '(space :width (420) :height (180))))
+                ;; Typing at `pt' (`front-advance = t') lands BEFORE the overlay, never inside/behind it
+                (goto-char pt)
+                (insert "L")
+                (should (= (overlay-start ov) (1+ pt)))
+                (should (= (overlay-end ov) (+ pt 2)))
+                ;; Typing at `(overlay-end ov)' (`rear-advance = nil') lands AFTER the overlay
+                (goto-char (overlay-end ov))
+                (insert "R")
+                (should (= (- (overlay-end ov) (overlay-start ov)) 1))
+                ;; Dynamic `egfx-configure' updates the atomic pixel display box in lockstep
+                (egfx-configure cv1 :width 500 :height 240)
+                (should (equal (overlay-get ov 'display)
+                               '(space :width (500) :height (240))))
+                ;; Programmatic `egfx-close' removes the 1 placeholder char cleanly
+                (delete-region (+ pt 2) (+ pt 3))
+                (delete-region pt (1+ pt))
+                (egfx-close cv1)
+                (should (equal (buffer-string) base-str))))
+            ;; Deleting the 1 placeholder char in the buffer evaporates the overlay
+            ;; and synchronously auto-closes the canvas!
+            (goto-char pt)
+            (let ((cv2 (egfx-canvas :in 'point :width 300 :height 120 :backend 'mock)))
+              (should (egfx-live-p cv2))
+              (delete-region pt (1+ pt))
+              (should-not (egfx-live-p cv2))
+              (should (equal (buffer-string) base-str)))
+            ;; Caller-provided `:in overlay' folds an existing block into a pixel box
+            ;; and unfolds it back to plain text on `egfx-close' without deleting text!
+            (goto-char pt)
+            (insert "#+BEGIN_CARD\ndata\n#+END_CARD")
+            (let* ((end-blk (point))
+                   (uov (make-overlay pt end-blk buf t nil))
+                   (cv3 (egfx-canvas :in uov :width 360 :height 140 :backend 'mock)))
+              (should (equal (overlay-get uov 'display)
+                             '(space :width (360) :height (140))))
+              (egfx-close cv3)
+              (should (null (overlay-get uov 'display)))
+              (should (string-match-p "#\\+BEGIN_CARD\ndata\n#\\+END_CARD"
+                                      (buffer-string)))
+              (delete-overlay uov))))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
 
 (ert-deftest egfx-test-retained-items-connectors-and-batch ()
   (egfx-with-canvas (cv :in 'detached :backend 'mock :width 640 :height 400)
@@ -1349,5 +1410,31 @@
             (should (< (abs (- (aref captured-fbuf 10) float-pi)) 0.001))
             (should (= (aref captured-fbuf 11) 32.0)))
         (setf (egfx-surface-backend surf) orig-be)))))
+
+(ert-deftest egfx-test-on-demand-auto-native-first-run ()
+  ;; When a user installs via `package-install' and launches a GUI app before
+  ;; running `egfx-install-native', `egfx-install--maybe-auto-native' triggers
+  ;; `egfx-install-native' at most once per package per session (and never in
+  ;; batch or `'mock' mode).
+  (let ((calls nil)
+        (egfx-install--auto-native-attempted (make-hash-table :test #'eq))
+        (egfx-install--auto-native-busy nil))
+    (cl-letf (((symbol-function 'egfx-install-native)
+               (lambda (pkg &rest _)
+                 (push pkg calls)
+                 "/tmp/fake-module.dylib"))
+              ((symbol-function 'display-graphic-p) (lambda (&optional _f) t)))
+      ;; Batch mode (`noninteractive' = t) never auto-downloads.
+      (should-not (egfx-install--maybe-auto-native 'egfx))
+      (should (null calls))
+      ;; Interactive GUI mode downloads once and deduplicates repeat calls.
+      (let ((noninteractive nil)
+            (egfx-default-backend 'auto)
+            (egfx-install-auto-native t))
+        (should (equal (egfx-install--maybe-auto-native 'egfx) "/tmp/fake-module.dylib"))
+        (should (equal calls '(egfx)))
+        (should-not (egfx-install--maybe-auto-native 'egfx))
+        (should (equal calls '(egfx)))))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

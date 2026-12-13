@@ -268,12 +268,14 @@ such as `<open>', `<menu>', `<find>', or `<help>'."
 Ideal for embedding live cards, charts, or controls inside Org or Markdown."
   (let ((buf (or buffer (current-buffer))))
     (with-current-buffer buf
-      (egaf-mount :buffer buf :in 'point
-                  :columns columns :rows rows
-                  :width (* columns 9) :height (* rows 18)
-                  :render render :state state
-                  :palette palette :aesthetic aesthetic
-                  :style-overrides style-overrides))))
+      (let ((cw (if (display-graphic-p) (max 6 (frame-char-width)) 9))
+            (lh (if (display-graphic-p) (max 12 (line-pixel-height)) 18)))
+        (egaf-mount :buffer buf :in 'point
+                    :columns columns :rows rows
+                    :width (* columns cw) :height (* rows lh)
+                    :render render :state state
+                    :palette palette :aesthetic aesthetic
+                    :style-overrides style-overrides)))))
 
 ;;;; Built-in Live Emacs Workspace Sidebar (`M-x egaf-workspace-sidebar')
 

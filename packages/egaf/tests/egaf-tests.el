@@ -2775,13 +2775,159 @@ set `buffer-read-only', or hijack `face-remapping-alist' on the host document."
             (should (not buffer-read-only))
             (should (null (egaf-buffer-app buf)))
             (should (null face-remapping-alist))
-            (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
+            (let ((txt (buffer-substring-no-properties (point-min) (point-max)))
+                  (ov (car (overlays-at mount-pt))))
+              (should (overlayp ov))
+              (should (= (- (overlay-end ov) (overlay-start ov)) 1))
+              (should (eq (car-safe (overlay-get ov 'display)) 'space))
               (should (string-match-p "Heading Above" txt))
               (should (string-match-p "Heading Below" txt))
-              (should (string-match-p "Body paragraph stays editable" txt)))))
+              (should (string-match-p "Body paragraph stays editable" txt))
+              ;; Deleting the 1-char image-like placeholder auto-unmounts the EGAF app!
+              (delete-region (overlay-start ov) (overlay-end ov))
+              (should-not (egaf-live-p app)))))
       (when (buffer-live-p buf)
         (kill-buffer buf))
       (should-not (and app (egaf-live-p app))))))
+
+(ert-deftest egaf-test-demo-org-lens-bidirectional-tblfm-dom-undo-and-inline ()
+  "Verify `egaf-demo-org-lens' live Org <-> GPU sync, `#+TBLFM:' recalc on real
+slider pointer events, single-step Emacs `undo', `C-x C-q' `flush-lines' +
+row insertion write-back, 500px responsive toolbar wrap, and inline Org card."
+  (require 'egaf-demo-org-lens)
+  (let ((egfx-default-backend 'mock)
+        (egaf-motion-enabled nil)
+        (orig-canvas (symbol-function 'egfx-canvas))
+        (cap-down nil)
+        (cap-up nil)
+        (cap-click nil)
+        (cap-resize nil)
+        (org-buf (generate-new-buffer " *egaf-test-org-lens*"))
+        (lens-buf nil)
+        (inline-app nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'egfx-canvas)
+                   (lambda (&rest args)
+                     (setq cap-down (plist-get args :on-pointer-down)
+                           cap-up (plist-get args :on-pointer-up)
+                           cap-click (plist-get args :on-click)
+                           cap-resize (plist-get args :on-resize))
+                     (apply orig-canvas args))))
+          (with-current-buffer org-buf
+            (org-mode)
+            (buffer-enable-undo)
+            (insert "#+TITLE: Test Plan\n\n"
+                    "| Stream         | Owner | Hours | Rate | Cost | Progress | Status   |\n"
+                    "|----------------+-------+-------+------+------+----------+----------|\n"
+                    "| Metal Renderer | Alice |    42 |  120 | 5040 |       92 | Active   |\n"
+                    "| Layout Engine  | Bob   |    36 |  110 | 3960 |       85 | Active   |\n"
+                    "| Legacy Adapter | Eve   |    14 |   95 | 1330 |       30 | Archived |\n"
+                    "#+TBLFM: $5=$3*$4\n\n"
+                    "* Notes Below\nProse stays intact.\n")
+            (undo-boundary)
+            (goto-char (point-min))
+            (search-forward "| Metal Renderer")
+            (setq lens-buf (egaf-demo-org-lens 'mock)))
+          (let ((app (egaf-buffer-app lens-buf)))
+            (should (egaf-live-p app))
+            (cl-flet ((click-at (id &optional frac)
+                        (let ((r (egaf-layout-rect app id)))
+                          (should r)
+                          (let ((cx (+ (nth 0 r) (* (or frac 0.5) (nth 2 r))))
+                                (cy (+ (nth 1 r) (* 0.5 (nth 3 r)))))
+                            (funcall cap-down (list :type 'pointer-down :button 'left :x cx :y cy))
+                            (funcall cap-up (list :type 'pointer-up :button 'left :x cx :y cy))
+                            (funcall cap-click (list :type 'click :button 'left :x cx :y cy))))))
+              ;; 1. Real GPU pointer click on `lens-slider' at 80% of [0..75] (= 60 Hours)
+              ;;    must write back to Org AND recalculate `#+TBLFM: $5=$3*$4' -> Cost 7200!
+              (click-at 'lens-slider 0.8)
+              (with-current-buffer org-buf
+                (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
+                  (should (string-match-p "| Metal Renderer | Alice |[ \t]+60 |[ \t]+120 |[ \t]+7200 |" txt)))
+                ;; Single Emacs `undo' in the Org buffer reverts BOTH Org & live GPU state!
+                (undo-only)
+                (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
+                  (should (string-match-p "| Metal Renderer | Alice |[ \t]+42 |[ \t]+120 |[ \t]+5040 |" txt))))
+              (let* ((m1 (egaf-app-query 'egaf-demo-org-lens :table))
+                     (r1 (car (plist-get m1 :rows))))
+                (should (equal (nth 2 (plist-get r1 :cells)) "42"))
+                (should (equal (nth 4 (plist-get r1 :cells)) "5040")))
+
+              ;; 2. Direct typing in `.org' buffer reactively updates GPU lens via `egaf-use-buffer'!
+              (with-current-buffer org-buf
+                (save-excursion
+                  (goto-char (point-min))
+                  (search-forward "|    36 |")
+                  (replace-match "|    50 |" t t)
+                  (org-table-recalculate 'all t)
+                  (org-table-align)))
+              (let* ((m2 (egaf-app-query 'egaf-demo-org-lens :table))
+                     (r2 (nth 1 (plist-get m2 :rows))))
+                (should (equal (nth 2 (plist-get r2 :cells)) "50"))
+                (should (equal (nth 4 (plist-get r2 :cells)) "5500")))
+
+              ;; 3. Real pointer clicks on `+ Row' & `Delete', plus 500px split-window wrap!
+              (click-at 'lens-btn-add)
+              (should (= (length (plist-get (egaf-app-query 'egaf-demo-org-lens :table) :rows)) 4))
+              (click-at 'lens-btn-del)
+              (should (= (length (plist-get (egaf-app-query 'egaf-demo-org-lens :table) :rows)) 3))
+              (egfx-configure (egaf-canvas-of app) :width 500 :height 720)
+              (when (functionp cap-resize)
+                (funcall cap-resize (egaf-canvas-of app) 500 720))
+              (let ((r-seg (egaf-layout-rect app 'lens-metrics))
+                    (r-add (egaf-layout-rect app 'lens-btn-add)))
+                (should (and r-seg r-add))
+                (should (>= (nth 1 r-add) (+ (nth 1 r-seg) (nth 3 r-seg)))))
+
+              ;; 4. In-GUI `C-x C-q' (`egaf-dom-edit'): `flush-lines "Archived"' + typed
+              ;;    new pipe row -> `C-c C-c' (`egaf-dom-commit') writes straight to `.org'
+              ;;    and evaluates `#+TBLFM:' (`30 * 130 = 3900')!
+              (with-current-buffer lens-buf
+                (egaf-dom-goto-collection 'org-rows)
+                (egaf-dom-edit)
+                (goto-char (point-min))
+                (flush-lines "Archived")
+                (egaf-dom-goto-collection 'org-rows)
+                (end-of-line)
+                (insert "\n+ Vulkan Backend | Frank | 30 | 130 | 0 | 65 | Active")
+                (egaf-dom-commit))
+              (with-current-buffer org-buf
+                (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
+                  (should-not (string-match-p "Legacy Adapter" txt))
+                  (should (string-match-p "| Vulkan Backend | Frank |[ \t]+30 |[ \t]+130 |[ \t]+3900 |" txt))))
+
+              ;; 5. Inline Org Document Card (`egaf-demo-org-lens-inline'): mounts below
+              ;;    `#+TBLFM:', preserves host prose, and real pointer click on inline slider
+              ;;    updates the Org table right above it!
+              (egaf-unmount app)
+              (with-current-buffer org-buf
+                (goto-char (point-min))
+                (search-forward "| Metal Renderer")
+                (setq inline-app (egaf-demo-org-lens-inline))
+                (should (egaf-live-p inline-app))
+                (should (not buffer-read-only))
+                (let ((r-row3 (egaf-layout-rect inline-app 'inline-row-3)))
+                  (should r-row3)
+                  (let ((cx (+ (nth 0 r-row3) (* 0.5 (nth 2 r-row3))))
+                        (cy (+ (nth 1 r-row3) (* 0.5 (nth 3 r-row3)))))
+                    (funcall cap-down (list :type 'pointer-down :button 'left :x cx :y cy))
+                    (funcall cap-up (list :type 'pointer-up :button 'left :x cx :y cy))
+                    (funcall cap-click (list :type 'click :button 'left :x cx :y cy))))
+                (should (eql (egaf-get inline-app :selected) 3))
+                (let ((r-sl (egaf-layout-rect inline-app 'inline-lens-slider)))
+                  (should r-sl)
+                  (let ((cx (+ (nth 0 r-sl) (* 0.4 (nth 2 r-sl))))
+                        (cy (+ (nth 1 r-sl) (* 0.5 (nth 3 r-sl)))))
+                    (funcall cap-down (list :type 'pointer-down :button 'left :x cx :y cy))
+                    (funcall cap-up (list :type 'pointer-up :button 'left :x cx :y cy))
+                    (funcall cap-click (list :type 'click :button 'left :x cx :y cy))))
+                (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
+                  (should (string-match-p "| Layout Engine  | Bob   |[ \t]+30 |[ \t]+110 |[ \t]+3300 |" txt))
+                  (should (string-match-p "Notes Below" txt))
+                  (should (string-match-p "Prose stays intact" txt)))))))
+      (when (and inline-app (egaf-live-p inline-app)) (egaf-unmount inline-app))
+      (when (buffer-live-p lens-buf) (kill-buffer lens-buf))
+      (when (buffer-live-p org-buf) (kill-buffer org-buf)))))
 
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

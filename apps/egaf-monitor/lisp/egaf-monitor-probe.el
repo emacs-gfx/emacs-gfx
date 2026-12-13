@@ -136,25 +136,63 @@
 
 ;;;; 2. Host OS Probe Parsing (`ps`, `vm_stat`, `df -Pk`, `netstat -ibn`, `/proc`)
 
+(defun egaf-monitor--windows-powershell ()
+  "Locate `powershell.exe' or `pwsh.exe' on Windows, or nil."
+  (or (executable-find "powershell.exe")
+      (executable-find "powershell")
+      (executable-find "pwsh.exe")
+      (executable-find "pwsh")
+      (let ((sys (expand-file-name
+                  "System32/WindowsPowerShell/v1.0/powershell.exe"
+                  (or (getenv "SystemRoot") "C:/Windows"))))
+        (and (file-executable-p sys) sys))))
+
 (defun egaf-monitor--shell-command ()
-  "Return single batched OS-agnostic POSIX `/bin/sh' probe command list."
-  (list "/bin/sh" "-c"
-        (concat
-         "os=$(uname -s 2>/dev/null || echo Unknown); echo \"===OS:$os===\"; "
-         "if [ \"$os\" = Darwin ]; then "
-         "sysctl -n hw.ncpu hw.memsize vm.loadavg 2>/dev/null; "
-         "echo '===VM==='; vm_stat 2>/dev/null; "
-         "echo '===DF==='; df -Pk 2>/dev/null; "
-         "echo '===NET==='; netstat -ibn 2>/dev/null; "
-         "echo '===PS==='; ps -Aceo pid=,ppid=,pcpu=,pmem=,rss=,state=,user=,comm= 2>/dev/null; "
-         "else "
-         "nproc 2>/dev/null || echo 4; cat /proc/loadavg 2>/dev/null; "
-         "echo '===CPU==='; head -n 1 /proc/stat 2>/dev/null; "
-         "echo '===VM==='; head -n 20 /proc/meminfo 2>/dev/null; "
-         "echo '===DF==='; df -Pk 2>/dev/null; "
-         "echo '===NET==='; cat /proc/net/dev 2>/dev/null; "
-         "echo '===PS==='; ps -eo pid=,ppid=,pcpu=,pmem=,rss=,state=,user=,comm= 2>/dev/null; "
-         "fi")))
+  "Return single batched OS telemetry probe command list."
+  (if (eq system-type 'windows-nt)
+      (when-let* ((ps (egaf-monitor--windows-powershell)))
+        (list ps "-NoProfile" "-NonInteractive" "-Command"
+              (concat
+               "$ic = [System.Globalization.CultureInfo]::InvariantCulture; "
+               "Write-Output '===OS:Windows_NT==='; "
+               "Write-Output ([Environment]::ProcessorCount); "
+               "$cpu = (Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | "
+               "Measure-Object -Property LoadPercentage -Average).Average; "
+               "if ($null -eq $cpu) { $cpu = 5.0 }; "
+               "Write-Output ([double]$cpu).ToString('F2', $ic); "
+               "Write-Output '===VM==='; "
+               "$os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue; "
+               "if ($os) { Write-Output ('{0}|{1}' -f $os.TotalVisibleMemorySize, $os.FreePhysicalMemory) }; "
+               "Write-Output '===DF==='; "
+               "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue | "
+               "ForEach-Object { Write-Output ('{0}|{1}|{2}' -f $_.DeviceID, $_.Size, $_.FreeSpace) }; "
+               "Write-Output '===NET==='; "
+               "[System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | "
+               "Where-Object { $_.NetworkInterfaceType -ne 'Loopback' -and $_.OperationalStatus -eq 'Up' } | "
+               "ForEach-Object { $st = $_.GetIPv4Statistics(); "
+               "Write-Output ('{0}|{1}|{2}|{3}|{4}' -f $_.Name, $st.BytesReceived, $st.UnicastPacketsReceived, $st.BytesSent, $st.UnicastPacketsSent) }; "
+               "Write-Output '===PS==='; "
+               "Get-Process -ErrorAction SilentlyContinue | "
+               "ForEach-Object { $c = if ($null -eq $_.CPU) { 0.0 } else { [double]$_.CPU }; "
+               "Write-Output ('{0}|{1}|{2}|{3}' -f $_.Id, $c.ToString('F2', $ic), $_.WorkingSet64, $_.ProcessName) }")))
+    (list "/bin/sh" "-c"
+          (concat
+           "LC_ALL=C; export LC_ALL; "
+           "os=$(uname -s 2>/dev/null || echo Unknown); echo \"===OS:$os===\"; "
+           "if [ \"$os\" = Darwin ]; then "
+           "sysctl -n hw.ncpu hw.memsize vm.loadavg 2>/dev/null; "
+           "echo '===VM==='; vm_stat 2>/dev/null; "
+           "echo '===DF==='; df -Pk 2>/dev/null; "
+           "echo '===NET==='; netstat -ibn 2>/dev/null; "
+           "echo '===PS==='; ps -Aceo pid=,ppid=,pcpu=,pmem=,rss=,state=,user=,comm= 2>/dev/null; "
+           "else "
+           "nproc 2>/dev/null || echo 4; cat /proc/loadavg 2>/dev/null; "
+           "echo '===CPU==='; head -n 1 /proc/stat 2>/dev/null; "
+           "echo '===VM==='; head -n 20 /proc/meminfo 2>/dev/null; "
+           "echo '===DF==='; df -Pk 2>/dev/null; "
+           "echo '===NET==='; cat /proc/net/dev 2>/dev/null; "
+           "echo '===PS==='; ps -eo pid=,ppid=,pcpu=,pmem=,rss=,state=,user=,comm= 2>/dev/null; "
+           "fi"))))
 
 (defun egaf-monitor--parse-df-lines (lines)
   "Parse POSIX `df -Pk' LINES into mounted filesystem plists."
@@ -355,6 +393,76 @@
               :emacs-cpu-pct (or (and my-proc (plist-get my-proc :cpu)) 0.0)
               :processes procs)))))
 
+(defun egaf-monitor--parse-windows-raw (raw)
+  "Parse batched Windows PowerShell telemetry string RAW into an OS metrics plist."
+  (let* ((clean (replace-regexp-in-string "\r" "" (or raw "")))
+         (parts (split-string clean "===\\(?:VM\\|DF\\|NET\\|PS\\)===\n?"))
+         (hdr (split-string (string-trim (or (nth 0 parts) "")) "\n" t))
+         (ncpu (max 1 (string-to-number (or (nth 0 hdr) "8"))))
+         (cpu-pct (min 100.0 (max 0.0 (float (string-to-number (or (nth 1 hdr) "5.0"))))))
+         (vm-cols (split-string (string-trim (or (nth 1 parts) "")) "|" t))
+         (mem-total (max 1073741824.0 (* 1024.0 (float (string-to-number (or (nth 0 vm-cols) "16777216"))))))
+         (mem-free (* 1024.0 (float (string-to-number (or (nth 1 vm-cols) "8388608")))))
+         (used-b (max 0.0 (- mem-total mem-free)))
+         (vols nil)
+         (ifaces nil)
+         (rx-b 0.0)
+         (tx-b 0.0)
+         (procs nil)
+         (my-pid (emacs-pid))
+         (my-proc nil)
+         (usr (or (user-login-name) "user")))
+    (dolist (ln (split-string (or (nth 2 parts) "") "\n" t))
+      (let ((cols (split-string (string-trim ln) "|" t)))
+        (when (>= (length cols) 3)
+          (let* ((dev (nth 0 cols))
+                 (tot (float (string-to-number (nth 1 cols))))
+                 (avail (float (string-to-number (nth 2 cols))))
+                 (used (max 0.0 (- tot avail)))
+                 (pct (if (> tot 0.0) (* 100.0 (/ used tot)) 0.0)))
+            (when (> tot 0.0)
+              (push (list :device dev :mount (concat dev "\\")
+                          :total-bytes tot :used-bytes used
+                          :avail-bytes avail :pct pct)
+                    vols))))))
+    (dolist (ln (split-string (or (nth 3 parts) "") "\n" t))
+      (let ((cols (split-string (string-trim ln) "|" t)))
+        (when (>= (length cols) 5)
+          (let ((nm (nth 0 cols))
+                (ib (float (string-to-number (nth 1 cols))))
+                (ip (float (string-to-number (nth 2 cols))))
+                (ob (float (string-to-number (nth 3 cols))))
+                (op (float (string-to-number (nth 4 cols)))))
+            (setq rx-b (+ rx-b ib)
+                  tx-b (+ tx-b ob))
+            (push (list :name nm :mtu "1500" :mac "" :ipv4 ""
+                        :ipkts ip :ibytes ib :opkts op :obytes ob)
+                  ifaces)))))
+    (dolist (ln (split-string (or (nth 4 parts) "") "\n" t))
+      (let ((cols (split-string (string-trim ln) "|" t)))
+        (when (>= (length cols) 4)
+          (let* ((pid (string-to-number (nth 0 cols)))
+                 (ws (float (string-to-number (nth 2 cols))))
+                 (mem-mb (/ ws 1048576.0))
+                 (pmem (if (> mem-total 0.0) (* 100.0 (/ ws mem-total)) 0.0))
+                 (nm (string-trim (nth 3 cols)))
+                 (row (list :pid pid :ppid 0 :cpu 0.0 :mem-pct pmem :mem-mb mem-mb
+                            :state-label "Running" :user usr :name nm
+                            :command nm :is-emacs (= pid my-pid))))
+            (when (= pid my-pid) (setq my-proc row))
+            (push row procs)))))
+    (list :ncpu ncpu :cpu-pct cpu-pct :cpu-idle (max 0.0 (- 100.0 cpu-pct))
+          :load-1 (/ (* cpu-pct ncpu) 100.0) :load-5 0.0 :load-15 0.0
+          :mem-total mem-total :mem-used used-b :mem-active used-b
+          :mem-wired 0.0 :mem-compressed 0.0 :mem-cached 0.0 :mem-free mem-free
+          :mem-pct (if (> mem-total 0.0) (* 100.0 (/ used-b mem-total)) 0.0)
+          :volumes (nreverse vols)
+          :interfaces (nreverse ifaces) :rx-bytes rx-b :tx-bytes tx-b
+          :running-count (max 1 (length procs))
+          :emacs-rss-mb (or (and my-proc (plist-get my-proc :mem-mb)) 120.0)
+          :emacs-cpu-pct 0.0
+          :processes (nreverse procs))))
+
 (defun egaf-monitor--fallback-os-raw ()
   "Fallback OS snapshot on platforms without POSIX `ps'."
   (list :ncpu 8 :cpu-pct 12.5 :cpu-idle 87.5 :load-1 1.2 :load-5 1.0 :load-15 0.9
@@ -434,14 +542,17 @@
 
 (defun egaf-monitor--parse-raw (raw tracker)
   "Parse local or remote shell probe output RAW with TRACKER."
-  (let* ((s (or raw ""))
+  (let* ((s (replace-regexp-in-string "\r" "" (or raw "")))
          (is-darwin (string-prefix-p "===OS:Darwin===" s))
          (is-linux (string-prefix-p "===OS:Linux===" s))
+         (is-win (string-prefix-p "===OS:Windows_NT===" s))
          (body (if (string-match "\\`===OS:[^\n]*===\n?" s)
                    (substring s (match-end 0))
                  s)))
     (cond
-     ((and (or is-darwin (and (not is-linux) (eq system-type 'darwin)))
+     ((and is-win (not (string-empty-p body)))
+      (egaf-monitor--parse-windows-raw body))
+     ((and (or is-darwin (and (not is-linux) (not is-win) (eq system-type 'darwin)))
            (not (string-empty-p body)))
       (egaf-monitor--parse-darwin-raw body))
      ((and (or is-linux (eq system-type 'gnu/linux))
@@ -454,7 +565,11 @@
   (let* ((tr (or tracker (egaf-monitor--make-tracker)))
          (now (float-time))
          (cmd (egaf-monitor--shell-command))
-         (raw (when cmd (ignore-errors (shell-command-to-string (nth 2 cmd))))))
+         (raw (when (consp cmd)
+                (ignore-errors
+                  (with-temp-buffer
+                    (when (eq 0 (apply #'call-process (car cmd) nil t nil (cdr cmd)))
+                      (buffer-string)))))))
     (egaf-monitor--finalize-snapshot
      tr (egaf-monitor--parse-raw raw tr)
      (egaf-monitor--collect-emacs-kernel tr now) now)))

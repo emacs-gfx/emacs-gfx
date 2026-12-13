@@ -29,7 +29,8 @@ Existing `package-archives' entries and TLS verification policy are preserved."
 
 (defcustom egfx-install-auto-native t
   "When non-nil, automatically download and verify prebuilt native modules
-during `egfx-install', `egfx-install-ensure', and `egfx-install-update'."
+during `egfx-install', `egfx-install-ensure', `egfx-install-update', and
+on first interactive GUI launch when installed via `package-install'."
   :type 'boolean
   :group 'egfx)
 
@@ -110,6 +111,36 @@ Each entry maps a package symbol to a plist:
 
 (defvar egfx-install--restart-needed nil
   "Non-nil when an update replaced loaded Emacs GFX Lisp or native modules.")
+
+(defvar egfx-install--auto-native-attempted (make-hash-table :test #'eq)
+  "Packages for which on-demand `egfx-install-native' was already attempted.")
+
+(defvar egfx-install--auto-native-busy nil
+  "Non-nil while an on-demand native module download is in progress.")
+
+(defun egfx-install--maybe-auto-native (package)
+  "Attempt one-time on-demand prebuilt download for PACKAGE in GUI Emacs.
+Triggered when a user installs via `M-x package-install' and launches an app
+directly without first running `M-x egfx-install-native'.  Returns installed
+file path on success, or nil without signaling."
+  (let ((sym (if (stringp package) (intern package) package)))
+    (when (and (not noninteractive)
+               (not egfx-install--auto-native-busy)
+               egfx-install-auto-native
+               (not (eq egfx-default-backend 'mock))
+               (display-graphic-p)
+               (assq sym egfx-native-release-catalog)
+               (not (gethash sym egfx-install--auto-native-attempted)))
+      (puthash sym t egfx-install--auto-native-attempted)
+      (let ((egfx-install--auto-native-busy t))
+        (condition-case err
+            (progn
+              (message "[egfx] First-run setup: downloading prebuilt native module for `%s'..." sym)
+              (egfx-install-native sym))
+          (error
+           (message "[egfx] Auto-download of `%s' failed (%s); run M-x egfx-install-native RET %s"
+                    sym (error-message-string err) sym)
+           nil))))))
 
 (defun egfx-native-platform (&optional sys-type sys-config)
   "Return canonical prebuilt platform tag (e.g. `\"darwin-arm64\"').
@@ -202,7 +233,9 @@ Returns `(:ok BOOL :path PATH-OR-NIL :error ERR-OR-NIL :registered BOOL)'."
      ((not (fboundp 'module-load))
       (plist-put state :error "Emacs built without dynamic module support"))
      (t
-      (let ((file (egfx-native-find-module sym explicit-file root-dir)))
+      (let ((file (or (egfx-native-find-module sym explicit-file root-dir)
+                      (and (null explicit-file)
+                           (egfx-install--maybe-auto-native sym)))))
         (if (not file)
             (plist-put state :error
                        (format "%s.%s not found (run M-x egfx-install-native or build from source)"

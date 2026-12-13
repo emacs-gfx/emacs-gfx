@@ -284,14 +284,23 @@ Automatically subscribes only the reading component (or root) to KEY."
 (defun egaf--sync-buffer-bg (app bg)
   "Match APP buffer's local `default' face background (and GUI mask fg) to BG.
 Masking GUI foreground to BG keeps Text-DOM shadow text invisible behind the
-Metal view so fast window-divider drags never leak raw text characters.
+Metal view so fast window-divider drags never leak raw text characters, while
+preserving readable text whenever APP falls back to a software/text backend.
 Skipped for inline widgets (`egaf-mount-inline') sharing a host prose buffer."
   (let ((buf (egaf-app-buffer app)))
     (when (and (not (egaf-app-inline app)) (stringp bg) buf (buffer-live-p buf))
       (with-current-buffer buf
         (when-let* ((old (egaf-app-face-cookie app)))
           (ignore-errors (face-remap-remove-relative old)))
-        (let ((mask-fg (and (display-graphic-p) (not (egaf-headless-p app)))))
+        (let* ((cv (egaf-app-canvas app))
+               (gpu-overlay-p
+                (if (and cv (egfx-live-p cv))
+                    (memq (plist-get (egfx-canvas-info cv) :backend)
+                          '(native-gpu native-container))
+                  (egfx-available-p 'native-gpu)))
+               (mask-fg (and (display-graphic-p)
+                             (not (egaf-headless-p app))
+                             gpu-overlay-p)))
           (setf (egaf-app-face-cookie app)
                 (if mask-fg
                     (face-remap-add-relative 'default :background bg :foreground bg)
@@ -2847,7 +2856,9 @@ silently dropping the user's click."
          (use-mock (or (eq backend 'mock) (eq egfx-default-backend 'mock)))
          (eff-backend (or backend (if use-mock 'mock 'native-gpu)))
          (eff-fallback (or fallback (if use-mock '(mock) '(ascii))))
+         (inline-target-p (or (eq in 'point) (overlayp in)))
          (target-in (cond
+                     (inline-target-p in)
                      (use-mock 'detached)
                      (in in)
                      (t (or window (get-buffer-window buf) (selected-window)))))
@@ -2904,7 +2915,11 @@ silently dropping the user's click."
                                       (egaf-app-height app) (float h))
                                 (egaf-refresh app)))
                  :on-key on-key
-                 :on-gamepad on-gamepad)))
+                 :on-gamepad on-gamepad
+                 :on-native-event (lambda (ev)
+                                    (when (and (eq (plist-get ev :type) 'closed)
+                                               (egaf-live-p app))
+                                      (egaf-unmount app))))))
         (setf (egaf-app-canvas app) cv
               (egaf-app-motion app)
               (egaf--motion-make
@@ -2914,7 +2929,13 @@ silently dropping the user's click."
                             (egaf--recommit-scene app)))))
         (if (egaf-app-inline app)
             (cl-pushnew app egaf--inline-apps)
-          (setq egaf--buffer-app app)))
+          (setq egaf--buffer-app app))
+        (when (and (not use-mock) (display-graphic-p))
+          (let ((be (plist-get (egfx-canvas-info cv) :backend)))
+            (unless (memq be '(native-gpu native-container))
+              (egaf--sync-buffer-bg app (plist-get resolved-style :bg))
+              (message "[egaf] Hardware GPU backend unavailable (active: %s); run M-x egfx-install-native RET egfx or M-x egfx-doctor"
+                       be)))))
       (egaf-refresh app))
     app))
 

@@ -40,6 +40,7 @@
 (declare-function egfx-browser--session-toast-active-p "egfx-browser-popup" ())
 (declare-function egfx-browser--on-remote-ports-changed "egfx-browser-app" (rem added))
 (declare-function egfx-browser--downloads-record-remote "egfx-browser-downloads" (data))
+(declare-function egfx-native-find-module "egfx" (package &optional explicit-file root-dir))
 
 (defvar egfx-browser--title)
 (defvar egfx-browser--url)
@@ -711,9 +712,11 @@ Signals `egfx-browser-error' on failure or timeout."
                     "/usr/bin/python3"))))
 
 (defun egfx-browser--client-rust-daemon-bin (&optional root)
-  "Return executable path of compiled Rust `native/egfx-browserd', or nil."
+  "Return executable path of compiled Rust `egfx-meshd' / `egfx-browserd', or nil."
   (let* ((pkg-root (or root (egfx-browser--package-root)))
          (sfx (if (eq system-type 'windows-nt) ".exe" ""))
+         (cached (and (fboundp 'egfx-native-find-module)
+                      (ignore-errors (egfx-native-find-module 'egfx-mesh))))
          (cands
           (delq nil
                 (list (and pkg-root
@@ -723,7 +726,8 @@ Signals `egfx-browser-error' on failure or timeout."
                       (and pkg-root
                            (expand-file-name
                             (concat "native/egfx-browserd" sfx)
-                            pkg-root))))))
+                            pkg-root))
+                      cached))))
     (cl-find-if #'file-executable-p cands)))
 
 (defun egfx-browser--client-spawn-daemon ()

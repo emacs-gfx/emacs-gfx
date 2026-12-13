@@ -336,11 +336,30 @@ descendant views currently holds OS focus, so this never steals Emacs focus."
       (ignore-errors (funcall (egfx-surface-on-destroy surface) surface))
     (ignore-errors (egfx--surface-destroy surface))))
 
+(defvar egfx--killing-buffer)
+
+(defun egfx--overlay-evaporated-p (surface)
+  "Return non-nil when SURFACE was pinned to an overlay that has evaporated."
+  (let* ((a (egfx-surface-anchor surface))
+         (ov (and a (eq (egfx--anchor-kind a) 'overlay)
+                  (egfx--anchor-overlay a))))
+    (and (overlayp ov) (null (overlay-buffer ov)))))
+
+(defun egfx--hook-after-change (&rest _args)
+  "Auto-close inline overlay surfaces whose placeholder was deleted in buffer."
+  (when egfx--surfaces
+    (dolist (s (copy-sequence egfx--surfaces))
+      (when (and (egfx-surface-live-p s)
+                 (egfx--overlay-evaporated-p s))
+        (egfx--close-surface-owner s)))))
+
 (defun egfx--hook-kill-buffer ()
   "Auto-close canvases anchored to the buffer being killed."
-  (let ((buf (current-buffer)))
+  (let ((buf (current-buffer))
+        (egfx--killing-buffer t))
     (dolist (s (copy-sequence egfx--surfaces))
-      (when (eq (egfx--anchor-live-buffer (egfx-surface-anchor s)) buf)
+      (when (or (eq (egfx--anchor-live-buffer (egfx-surface-anchor s)) buf)
+                (egfx--overlay-evaporated-p s))
         (egfx--close-surface-owner s)))))
 
 (defun egfx--hook-delete-frame (frame)
@@ -363,6 +382,7 @@ descendant views currently holds OS focus, so this never steals Emacs focus."
      ((and any-attached (not egfx--hooks-installed))
       (setq egfx--hooks-installed t)
       (add-hook 'pre-redisplay-functions #'egfx--hook-pre-redisplay)
+      (add-hook 'after-change-functions #'egfx--hook-after-change)
       (add-hook 'window-scroll-functions #'egfx--hook-sync-scroll)
       (add-hook 'window-configuration-change-hook #'egfx--hook-sync-all)
       (add-hook 'window-size-change-functions #'egfx--hook-sync-all)
@@ -381,6 +401,7 @@ descendant views currently holds OS focus, so this never steals Emacs focus."
       (when egfx--hooks-installed
         (setq egfx--hooks-installed nil)
         (remove-hook 'pre-redisplay-functions #'egfx--hook-pre-redisplay)
+        (remove-hook 'after-change-functions #'egfx--hook-after-change)
         (remove-hook 'window-scroll-functions #'egfx--hook-sync-scroll)
         (remove-hook 'window-configuration-change-hook #'egfx--hook-sync-all)
         (remove-hook 'window-size-change-functions #'egfx--hook-sync-all)

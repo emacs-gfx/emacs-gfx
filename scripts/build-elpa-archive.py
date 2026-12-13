@@ -45,7 +45,12 @@ GH_REPO_RE = re.compile(r"^https://github\.com/([^/\s]+/[^/\s]+?)(?:\.git)?/?$")
 SKIP_DIRS = {"target", "build", "__pycache__", "node_modules", "tests", ".git", ".jj"}
 SKIP_SUFFIXES = {".elc", ".eln", ".o", ".a", ".dylib", ".so", ".dll", ".exe", ".obj", ".pdb", ".lib", ".exp"}
 SKIP_NATIVE_BINS = {"egfx-browser-host", "egfx-browserd", "egfx-meshd"}
+SKIP_SCRIPT_FILES = {"gpu-verify.py", "egfx-gpu-verify.el"}
 NOTICE_PREFIXES = ("readme", "license", "copying", "changelog")
+RUNTIME_CODE_SUFFIXES = {".el", ".mjs", ".js", ".py", ".sh"}
+HOST_LEAK_RE = re.compile(
+    rb"(?:~/\.pi\b|/\.pi/agent\b|\"pi-skill\"|'pi-skill'|/Users/geekinney\b|/home/geekinney\b)"
+)
 
 GROUPS = (
     ("framework", "Framework"),
@@ -589,12 +594,18 @@ def collect_package_files(pkg_dir: Path, name: str) -> dict[str, bytes]:
         rel_parent = Path(parent).relative_to(pkg_dir)
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS)
         if rel_parent == Path("."):
-            # Ship runtime Elisp, assets, native sources/manifests, server/CLI, and docs
-            dirs[:] = [d for d in dirs if d in ("lisp", "assets", "native", "server", "bin", "docs", "examples")]
+            # Ship runtime Elisp, assets, native sources/manifests, server/CLI/workers, and docs
+            dirs[:] = [
+                d
+                for d in dirs
+                if d in ("lisp", "assets", "native", "server", "bin", "scripts", "docs", "examples")
+            ]
         for fname in sorted(filenames):
             if fname.startswith(".") or fname.endswith("-pkg.el") or fname.endswith("-autoloads.el"):
                 continue
             if rel_parent == Path("native") and fname in SKIP_NATIVE_BINS:
+                continue
+            if rel_parent == Path("scripts") and fname in SKIP_SCRIPT_FILES:
                 continue
             fpath = Path(parent) / fname
             if fpath.is_symlink() or not fpath.is_file():
@@ -605,7 +616,15 @@ def collect_package_files(pkg_dir: Path, name: str) -> dict[str, bytes]:
             if len(rel.parts) == 1:
                 if fname != f"{name}.el" and not fname.lower().startswith(NOTICE_PREFIXES):
                     continue
-            files[rel.as_posix()] = fpath.read_bytes()
+            raw_bytes = fpath.read_bytes()
+            if rel.parts[0] != "docs" and fpath.suffix.lower() in RUNTIME_CODE_SUFFIXES:
+                m_leak = HOST_LEAK_RE.search(raw_bytes)
+                if m_leak:
+                    token = m_leak.group(0).decode("utf-8", errors="replace")
+                    raise ValueError(
+                        f"{name}: developer host environment leak {token!r} in shipped file {rel.as_posix()}"
+                    )
+            files[rel.as_posix()] = raw_bytes
     if f"{name}.el" not in files:
         raise ValueError(f"{name}: entry file missing from collected sources")
     # Ensure LICENSE exists inside every tarball (fallback to monorepo GPL-3.0)
@@ -636,7 +655,7 @@ def build_tar(out_dir: Path, pkg_dir: Path, name: str, ws_packages: dict) -> dic
         for rel, data in sorted(files.items()):
             ti = tarfile.TarInfo(f"{name}-{version}/{rel}")
             ti.size = len(data)
-            ti.mode = 0o755 if rel.startswith("bin/") else 0o644
+            ti.mode = 0o755 if rel.startswith(("bin/", "scripts/")) else 0o644
             ti.mtime = 0
             ti.uid = ti.gid = 0
             tf.addfile(ti, io.BytesIO(data))
@@ -1090,9 +1109,14 @@ def write_archive_files(out_dir: Path, records: list[dict]) -> None:
 
 
 def verify_clean_install(out_dir: Path, emacs: str) -> None:
-    """Install egfx-browser, egfx-arcade, and egfx-bevy in a clean emacs -Q sandbox."""
+    """Install all leaf apps & games in an isolated empty-HOME emacs -Q sandbox."""
     with tempfile.TemporaryDirectory(prefix="egfx-elpa-verify-") as tmp:
-        elpa_dir = Path(tmp) / "elpa"
+        tmp_path = Path(tmp)
+        clean_home = tmp_path / "home"
+        clean_cache = tmp_path / "cache"
+        elpa_dir = clean_home / ".emacs.d" / "elpa"
+        clean_home.mkdir(parents=True, exist_ok=True)
+        clean_cache.mkdir(parents=True, exist_ok=True)
         archive_uri = out_dir.resolve().as_posix().rstrip("/") + "/"
         expr = f"""
 (progn
@@ -1107,18 +1131,62 @@ def verify_clean_install(out_dir: Path, emacs: str) -> None:
     (package-install pkg))
   (dolist (feat '(egfx egaf egfx-mesh egfx-audio egfx-wgpu egfx-browser egaf-monitor egaf-mesh egaf-ncm egfx-game egfx-retro egfx-doom egfx-tyrian egfx-bevy egfx-arcade))
     (require feat))
-  (princ (format "VERIFIED_ELPA_OK: %d packages installed & loaded\\n"
+  ;; Verify packaged runtime worker exists inside installed `egaf-ncm' tarball
+  (let* ((ncm-lib (locate-library "egaf-ncm"))
+         (ncm-dir (and ncm-lib (file-name-directory (file-truename ncm-lib))))
+         (worker (and ncm-dir (expand-file-name "scripts/netease-worker.mjs" ncm-dir))))
+    (unless (and worker (file-readable-p worker))
+      (error "Installed egaf-ncm tarball missing scripts/netease-worker.mjs: %S" worker)))
+  ;; Verify first-run mock mount of every EGAF app & arcade inside empty HOME (zero ~/.pi)
+  (let ((egfx-default-backend 'mock)
+        (egaf-motion-enabled nil))
+    (dolist (fn '(egaf-ncm egaf-monitor egaf-mesh egfx-arcade))
+      (let ((buf (funcall fn)))
+        (unless (buffer-live-p buf)
+          (error "First-run mount failed for %S in clean HOME" fn))
+        (when-let* ((app (and (fboundp 'egaf-buffer-app) (egaf-buffer-app buf))))
+          (egaf-unmount app))
+        (kill-buffer buf))))
+  (princ (format "VERIFIED_ELPA_OK: %d packages installed, loaded & mounted in clean HOME\\n"
                  (length package-activated-list))))
 """
+        clean_env = dict(os.environ)
+        clean_env["HOME"] = str(clean_home)
+        clean_env["XDG_CACHE_HOME"] = str(clean_cache)
+        # Strip personal ~/.local/bin or ~/.pi paths so verification never relies on host skills
+        raw_path = clean_env.get("PATH", "")
+        clean_env["PATH"] = os.pathsep.join(
+            p for p in raw_path.split(os.pathsep) if ".pi" not in p and ".local/bin" not in p
+        )
         proc = subprocess.run(
             [emacs, "-Q", "--batch", "--eval", expr],
             capture_output=True,
             text=True,
+            env=clean_env,
             timeout=180,
         )
         if proc.returncode != 0 or "VERIFIED_ELPA_OK:" not in proc.stdout:
             sys.stderr.write(proc.stdout + "\n" + proc.stderr + "\n")
             raise RuntimeError(f"Clean-room package.el install verification failed (rc={proc.returncode})")
+
+        # Also verify the installed `scripts/netease-worker.mjs` boots and answers RPC in clean HOME
+        node_bin = shutil.which("node", path=clean_env["PATH"]) or shutil.which("node")
+        if node_bin:
+            workers = list(elpa_dir.glob("egaf-ncm-*/scripts/netease-worker.mjs"))
+            if not workers:
+                raise RuntimeError("Installed elpa/egaf-ncm-*/scripts/netease-worker.mjs not found")
+            wproc = subprocess.run(
+                [node_bin, str(workers[0]), "--state-dir", str(clean_home / ".emacs.d" / "egaf-ncm")],
+                input=json.dumps({"id": 1, "args": ["downloads-list"]}) + "\n",
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                timeout=15,
+            )
+            if wproc.returncode != 0 or '"ok":true' not in wproc.stdout:
+                raise RuntimeError(
+                    f"Installed netease-worker.mjs handshake failed: rc={wproc.returncode} out={wproc.stdout!r} err={wproc.stderr!r}"
+                )
         print(proc.stdout.strip())
 
 

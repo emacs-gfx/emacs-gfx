@@ -74,7 +74,8 @@ make -C egfx/native
 (require 'egaf)
 ```
 
-## 参考文档
+## 参考文档与可运行示例
 
+- 单文件活体双向 Org 表格 ↔ GPU 透镜示例：[`examples/egaf-demo-org-lens.el`](examples/egaf-demo-org-lens.el)（`M-x egaf-demo-org-lens-sample`、`M-x egaf-demo-org-lens`、`M-x egaf-demo-org-lens-inline`）
 - 中文手册：[https://emacs-gfx.github.io/zh-cn/egaf/](https://emacs-gfx.github.io/zh-cn/egaf/)
 - 开发指南（英文）：[`docs/building-egaf-apps.md`](https://github.com/emacs-gfx/emacs-gfx/blob/main/docs/building-egaf-apps.md)

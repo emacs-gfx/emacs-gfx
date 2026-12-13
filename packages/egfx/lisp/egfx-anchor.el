@@ -36,6 +36,24 @@
   occluded-fn
   placeholder-fn)
 
+(declare-function egfx--schedule-deferred-sync "egfx-sync" (&rest args))
+
+(defun egfx--inline-box-spec (width height)
+  "Build an atomic pixel-exact Emacs `display' space box of WIDTH x HEIGHT px."
+  (list 'space
+        :width (list (max 1 (round width)))
+        :height (list (max 1 (round height)))))
+
+(defun egfx--sync-overlay-box (ov width height)
+  "Idempotently synchronize inline display box on OV to WIDTH x HEIGHT px.
+Returns non-nil only when OV's `display' property actually changed."
+  (when (and (overlayp ov) (overlay-buffer ov) (overlay-get ov 'egfx-inline-box))
+    (let ((spec (egfx--inline-box-spec width height)))
+      (unless (equal (overlay-get ov 'display) spec)
+        (overlay-put ov 'display spec)
+        (overlay-put ov 'cursor 1)
+        t))))
+
 (defun egfx--make-anchor-overlay (overlay &rest options)
   "Create an internal anchor pinning a surface onto buffer OVERLAY."
   (unless (overlayp overlay)
@@ -147,25 +165,46 @@ Format: `(WINDOW-ID TITLE OUTER-X OUTER-Y CONTENT-W CONTENT-H IS-CHILD)'."
            (extra-windows (and win (delq win (copy-sequence windows))))
            (frame (and win (window-live-p win) (window-frame win))))
       (when (and win frame (frame-live-p frame))
-        (let* ((cw (frame-char-width frame))  ; frame metric
-               (ch (frame-char-height frame)) ; frame metric
-               (disp-w (or (egfx--anchor-pixel-width anchor)
-                           (and (egfx--anchor-columns anchor)
-                                (* (egfx--anchor-columns anchor) cw))
-                           (egfx-surface-width surface)
-                           (* 64 cw)))
-               (disp-h (or (egfx--anchor-pixel-height anchor)
-                           (and (egfx--anchor-rows anchor)
-                                (* (egfx--anchor-rows anchor) ch))
-                           (egfx-surface-height surface)
-                           (* 20 ch)))
-               (wstart (window-start win))
-               (wend (window-end win t))
+        (let* ((cw (max 4 (frame-char-width frame)))
+               (ch (max 8 (frame-char-height frame)))
                (edges (window-inside-pixel-edges win))
                (wl (nth 0 edges))
                (wt (nth 1 edges))
                (wr (nth 2 edges))
                (wb (nth 3 edges))
+               (win-w (max 0 (- wr wl)))
+               (lnum-w (or (with-current-buffer buffer
+                             (ignore-errors (line-number-display-width t)))
+                           0))
+               (avail-w (if (> win-w 0) (max 64 (- win-w lnum-w 8)) nil))
+               (req-w (or (egfx--anchor-pixel-width anchor)
+                          (and (egfx--anchor-columns anchor)
+                               (* (egfx--anchor-columns anchor) cw))
+                          (egfx-surface-width surface)
+                          (* 64 cw)))
+               (req-h (or (egfx--anchor-pixel-height anchor)
+                          (and (egfx--anchor-rows anchor)
+                               (* (egfx--anchor-rows anchor) ch))
+                          (egfx-surface-height surface)
+                          (* 20 ch)))
+               (ov (and (eq (egfx--anchor-kind anchor) 'overlay)
+                        (egfx--anchor-overlay anchor)))
+               (inline-box-p (and (overlayp ov) (overlay-get ov 'egfx-inline-box)))
+               (disp-w (if (and inline-box-p avail-w)
+                           (max 64 (min (round req-w) avail-w))
+                         (max 1 (round req-w))))
+               (disp-h (max 1 (round req-h)))
+               (_ (when (and inline-box-p
+                             (egfx-surface-p surface)
+                             (not (egfx-surface-occluded-p surface))
+                             (memq (egfx-surface-backend surface)
+                                   '(native-gpu native-container mock)))
+                    (when (egfx--sync-overlay-box ov disp-w disp-h)
+                      (when (fboundp 'egfx--schedule-deferred-sync)
+                        (egfx--schedule-deferred-sync)))))
+               (wstart (window-start win))
+               (wend (window-end win t))
+               (vscroll (or (ignore-errors (window-vscroll win t)) 0))
                (ti (max 0 (or (egfx--anchor-top-inset anchor) 0)))
                (bi (max 0 (or (egfx--anchor-bottom-inset anchor) 0)))
                (visible-p (and (< beg wend) (> end wstart)))
@@ -181,8 +220,15 @@ Format: `(WINDOW-ID TITLE OUTER-X OUTER-Y CONTENT-W CONTENT-H IS-CHILD)'."
                   (let ((posn (posn-at-point wstart win)))
                     (setq anchor-xy (and posn (posn-x-y posn))))))))
           (when anchor-xy
-            (let* ((fx (+ wl (car anchor-xy)))
-                   (fy (+ wt (- (cdr anchor-xy) (* hidden-lines ch)) ti))
+            (let* ((raw-y (cdr anchor-xy))
+                   ;; Emacs clamps visual row 0's `posn-x-y' Y to 0 even when
+                   ;; `window-vscroll' has scrolled the top of that tall glyph
+                   ;; above the window top edge (`0 <= vscroll < row0-height').
+                   (eff-y (if (and (= raw-y 0) (> vscroll 0) (= hidden-lines 0))
+                              (- vscroll)
+                            raw-y))
+                   (fx (+ wl (car anchor-xy)))
+                   (fy (+ wt (- eff-y (* hidden-lines ch)) ti))
                    (fw (max 1 disp-w))
                    (fh (max 1 (- disp-h ti bi)))
                    (clip-x wl)
@@ -293,8 +339,9 @@ Format: `(WINDOW-ID TITLE OUTER-X OUTER-Y CONTENT-W CONTENT-H IS-CHILD)'."
   "Return the live owner buffer associated with ANCHOR, or nil."
   (when anchor
     (let ((buf (pcase (egfx--anchor-kind anchor)
-                 ('overlay (and (overlayp (egfx--anchor-overlay anchor))
-                                (overlay-buffer (egfx--anchor-overlay anchor))))
+                 ('overlay (or (and (overlayp (egfx--anchor-overlay anchor))
+                                    (overlay-buffer (egfx--anchor-overlay anchor)))
+                               (egfx--anchor-buffer anchor)))
                  ('window (or (egfx--anchor-buffer anchor)
                               (and (window-live-p (egfx--anchor-window anchor))
                                    (window-buffer (egfx--anchor-window anchor)))))

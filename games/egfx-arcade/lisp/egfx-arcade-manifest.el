@@ -380,11 +380,20 @@ MANIFEST must include `:id', `:title', `:engine', and `:launch-fn'."
                   :controls-note '(:en "WASD/Arrows Move   Space Jump   Drag Orbit 3D   i ECS Editor   ESC Emacs"
                                    :zh "WASD/方向键 移动   空格 跳跃   拖拽 旋转 3D   i 实体编辑   ESC 返回")
                   :launch-fn (lambda ()
-                               (unless (egfx-arcade--safe-require 'egfx-bevy)
+                               (unless (or (egfx-arcade--safe-require 'egfx-bevy)
+                                           (and (not noninteractive)
+                                                (fboundp 'egfx-install-ensure)
+                                                (y-or-n-p
+                                                 (egfx-game-t
+                                                  "Install `egfx-bevy' from egfx archive now? "
+                                                  "立即从 egfx 归档源安装 `egfx-bevy' 吗？ "))
+                                                (progn
+                                                  (egfx-install-ensure 'egfx-bevy)
+                                                  (egfx-arcade--safe-require 'egfx-bevy))))
                                  (user-error "%s"
                                              (egfx-game-t
-                                              "Prism Orbit 3D requires `egfx-bevy' on `load-path'"
-                                              "运行 Prism Orbit 3D 需要先将 `egfx-bevy' 加入 `load-path'")))
+                                              "Prism Orbit 3D requires `egfx-bevy' (run M-x egfx-install RET egfx-bevy)"
+                                              "运行 Prism Orbit 3D 需先安装 `egfx-bevy'（执行 M-x egfx-install 选择 egfx-bevy）")))
                                (egfx-bevy-play t)))
             out))
     (nreverse out)))

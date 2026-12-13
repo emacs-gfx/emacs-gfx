@@ -198,12 +198,12 @@
           :blocked-count (or (alist-get 'blocked_count ib-obj) 0))))
 
 (defun egaf-mesh--poll-async (tracker done)
-  "Poll `egfx-mesh --json telemetry' asynchronously via `egaf-process-run'."
-  (when-let* ((cli (egfx-mesh-cli-path)))
+  "Poll `egfx-meshd ctl --json telemetry' asynchronously via `egaf-process-run'."
+  (when-let* ((cmd (egfx-mesh-ctl-command "--json" "telemetry")))
     (egaf-mesh--stop-tracker tracker)
     (setf (egaf-mesh-tracker-job tracker)
           (egaf-process-run
-           (list cli "--json" "telemetry")
+           cmd
            :timeout 4.5
            :output 'string
            :callback
@@ -220,10 +220,10 @@
                  (funcall done (egaf-mesh--normalize-payload parsed tracker)))))))))
 
 (defun egaf-mesh--run-inbox-action-async (item-id action on-done)
-  "Execute `egfx-mesh inbox ACTION ITEM-ID' asynchronously and call ON-DONE."
-  (when-let* ((cli (egfx-mesh-cli-path)))
+  "Execute `egfx-meshd ctl inbox ACTION ITEM-ID' asynchronously and call ON-DONE."
+  (when-let* ((cmd (egfx-mesh-ctl-command "--json" "inbox" action item-id)))
     (egaf-process-run
-     (list cli "--json" "inbox" action item-id)
+     cmd
      :timeout 5.0
      :output 'string
      :callback
@@ -235,9 +235,10 @@
 
 (defun egaf-mesh--kill-pty-async (node pty-id on-done)
   "Terminate persistent PTY-ID on NODE asynchronously and call ON-DONE."
-  (when-let* ((cli (egfx-mesh-cli-path)))
+  (when-let* ((cmd (egfx-mesh-ctl-command "--json" "pty" "kill" pty-id
+                                          "--node" (or node "local"))))
     (egaf-process-run
-     (list cli "--json" "pty" "kill" pty-id "--node" (or node "local"))
+     cmd
      :timeout 5.0
      :output 'string
      :callback
@@ -247,10 +248,11 @@
 
 (defun egaf-mesh--toggle-mount-port-async (host port unmount-p on-done on-err)
   "Mount or unmount remote HOST:PORT onto local `127.0.0.1' asynchronously."
-  (when-let* ((cli (egfx-mesh-cli-path)))
+  (when-let* ((cmd (egfx-mesh-ctl-command "--json"
+                                          (if unmount-p "unmount" "mount")
+                                          host (number-to-string port))))
     (egaf-process-run
-     (list cli "--json" (if unmount-p "unmount" "mount")
-           host (number-to-string port))
+     cmd
      :timeout 6.0
      :output 'string
      :callback

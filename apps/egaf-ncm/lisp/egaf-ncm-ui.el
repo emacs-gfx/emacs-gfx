@@ -397,7 +397,7 @@
       0))
 
 (defun egaf-ncm-ui--open-login (app &optional tab)
-  "Open the dual-tab Login modal on APP, defaulting to TAB (`sms' or `qr')."
+  "Open the Login modal on APP, defaulting to TAB (`sms', `qr', or `cookie')."
   (let ((cl (egaf-ncm-ui--client app))
         (tname (or tab 'sms)))
     (egaf-ncm-api-qr-cancel cl)
@@ -405,9 +405,10 @@
       (egaf-set app :login-tab tname)
       (egaf-set app :login-status nil)
       (egaf-set app :login-open t))
-    (if (eq tname 'qr)
-        (egaf-ncm-api-qr-start cl app)
-      (egaf-focus app 'ncm-phone-ed))))
+    (pcase tname
+      ('qr (egaf-ncm-api-qr-start cl app))
+      ('cookie (egaf-focus app 'ncm-cookie-ed))
+      (_ (egaf-focus app 'ncm-phone-ed)))))
 
 (defun egaf-ncm-ui--close-login (app)
   "Close the Login modal and cancel any in-flight QR poll."
@@ -3793,10 +3794,10 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                                      :flex 1.0 :size 12.5
                                      :color (egaf-style-get st :text) :ellipsis t))))))))))))
 
-;;;; Dual-Tab Login Modal (SMS + QR Scan via `egaf-modal')
+;;;; Multi-Tab Login Modal (SMS + Built-in QR Scan + Direct Cookie Paste)
 
 (defun egaf-ncm-ui--render-login-modal (app st &optional vw)
-  "Render dual-tab SMS + QR code login dialog via `egaf-modal'."
+  "Render SMS, QR code, and Cookie login dialog via `egaf-modal'."
   (let* ((open (egaf-get app :login-open))
          (cl (egaf-ncm-ui--client app))
          (tab (if open (or (egaf-get app :login-tab) 'sms) 'sms))
@@ -3807,56 +3808,75 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
          (qr-sz (if tight 156.0 180.0)))
     (egaf-modal
      open
-     :key 'ncm-login-modal :width 420.0 :style st
+     :key 'ncm-login-modal :width 432.0 :style st
      :title "登录网易云音乐"
-     :subtitle "支持短信验证码与 App 扫码登录，解锁个人歌单、红心与日推"
+     :subtitle "支持短信验证码、App 扫码与 Cookie 直连，解锁个人歌单、红心与日推"
      :on-close (lambda () (egaf-ncm-ui--close-login app))
      :body
      (when open
        (egaf-vstack :width 'fill :gap 14.0
-         (egaf-tabs '((sms "短信验证码") (qr "手机扫码登录"))
+         (egaf-tabs '((sms "短信验证码") (qr "手机扫码") (cookie "Cookie 直连"))
                     tab :id 'ncm-login-tabs
                     :accent (egaf-ncm-ui--accent st) :style st
                     :on-change (lambda (next)
                                  (egaf-set app :login-tab next)
-                                 (if (eq next 'qr)
-                                     (egaf-ncm-api-qr-start cl app)
-                                   (egaf-ncm-api-qr-cancel cl)
-                                   (egaf-set app :login-status nil)
-                                   (egaf-focus app 'ncm-phone-ed))))
-         (if (eq tab 'qr)
-             (egaf-vstack :width 'fill :align 'center :gap 12.0 :padding '(6 0)
-               (egaf-box :width (+ qr-sz 16.0) :height (+ qr-sz 16.0)
-                         :radius 12.0 :padding 8.0 :bg "#FFFFFF"
-                         :border (egaf-style-get st :border) :border-width 1.0
-                         :align 'center :justify 'center
-                 (if (and (stringp qr-path) (file-readable-p qr-path))
-                     (egaf-image qr-path :width qr-sz :height qr-sz :fit 'contain
-                                 :radius 6.0 :fallback-bg "#FFFFFF" :fallback-icon 'sparkles)
-                   (egaf-text "正在生成二维码…" :size 12.5 :color "#64748B")))
-               (egaf-button "刷新二维码" :id 'ncm-qr-refresh-btn
-                            :icon 'refresh :variant 'secondary :size 'sm :style st
-                            :on-click (lambda (_e) (egaf-ncm-api-qr-start cl app))))
-           (egaf-vstack :width 'fill :gap 12.0
-             (egaf-hstack :width 'fill :gap 8.0 :align 'center
-               (egaf-input :key 'ncm-phone :id 'ncm-phone-ed :bind :login-phone
-                           :placeholder "手机号 (11 位)" :flex 1.0 :style st
-                           :on-submit (lambda (_v) (egaf-focus app 'ncm-code-ed)))
-               (egaf-button (if (> cd 0)
-                                (format (if tight "%ds" "%ds 后重发") cd)
-                              (if tight "发码" "发送验证码"))
-                            :id 'ncm-sms-send-btn
-                            :variant 'secondary :size 'sm :disabled (> cd 0) :style st
-                            :on-click (lambda (_e)
-                                        (egaf-ncm-api-sms-send
-                                         cl app (egaf-untracked (egaf-get app :login-phone))))))
-             (egaf-input :key 'ncm-code :id 'ncm-code-ed :bind :login-code
-                         :placeholder "4 位短信验证码" :width 'fill :style st
-                         :on-submit (lambda (_v)
-                                      (egaf-ncm-api-sms-login
-                                       cl app
-                                       (egaf-untracked (egaf-get app :login-phone))
-                                       (egaf-untracked (egaf-get app :login-code)))))))
+                                 (pcase next
+                                   ('qr
+                                    (egaf-ncm-api-qr-start cl app))
+                                   ('cookie
+                                    (egaf-ncm-api-qr-cancel cl)
+                                    (egaf-set app :login-status nil)
+                                    (egaf-focus app 'ncm-cookie-ed))
+                                   (_
+                                    (egaf-ncm-api-qr-cancel cl)
+                                    (egaf-set app :login-status nil)
+                                    (egaf-focus app 'ncm-phone-ed)))))
+         (pcase tab
+           ('qr
+            (egaf-vstack :width 'fill :align 'center :gap 12.0 :padding '(6 0)
+              (egaf-box :width (+ qr-sz 16.0) :height (+ qr-sz 16.0)
+                        :radius 12.0 :padding 8.0 :bg "#FFFFFF"
+                        :border (egaf-style-get st :border) :border-width 1.0
+                        :align 'center :justify 'center
+                (if (and (stringp qr-path) (file-readable-p qr-path))
+                    (egaf-image qr-path :width qr-sz :height qr-sz :fit 'contain
+                                :radius 6.0 :fallback-bg "#FFFFFF" :fallback-icon 'sparkles)
+                  (egaf-text "正在生成二维码…" :size 12.5 :color "#64748B")))
+              (egaf-button "刷新二维码" :id 'ncm-qr-refresh-btn
+                           :icon 'refresh :variant 'secondary :size 'sm :style st
+                           :on-click (lambda (_e) (egaf-ncm-api-qr-start cl app)))))
+           ('cookie
+            (egaf-vstack :width 'fill :gap 10.0
+              (egaf-input :key 'ncm-cookie :id 'ncm-cookie-ed :bind :login-cookie
+                          :placeholder "粘贴 MUSIC_U=...（按 C-y 粘贴）"
+                          :width 'fill :style st
+                          :on-submit (lambda (_v)
+                                       (egaf-ncm-api-cookie-login
+                                        cl app
+                                        (egaf-untracked (egaf-get app :login-cookie)))))
+              (egaf-text "浏览器登录 music.163.com 后，从开发者工具复制 MUSIC_U 值或整段 Cookie 粘贴即可（可绕过异地扫码风控）。"
+                         :size 11.5 :color (egaf-style-get st :text-muted) :wrap t)))
+           (_
+            (egaf-vstack :width 'fill :gap 12.0
+              (egaf-hstack :width 'fill :gap 8.0 :align 'center
+                (egaf-input :key 'ncm-phone :id 'ncm-phone-ed :bind :login-phone
+                            :placeholder "手机号 (11 位)" :flex 1.0 :style st
+                            :on-submit (lambda (_v) (egaf-focus app 'ncm-code-ed)))
+                (egaf-button (if (> cd 0)
+                                 (format (if tight "%ds" "%ds 后重发") cd)
+                               (if tight "发码" "发送验证码"))
+                             :id 'ncm-sms-send-btn
+                             :variant 'secondary :size 'sm :disabled (> cd 0) :style st
+                             :on-click (lambda (_e)
+                                         (egaf-ncm-api-sms-send
+                                          cl app (egaf-untracked (egaf-get app :login-phone))))))
+              (egaf-input :key 'ncm-code :id 'ncm-code-ed :bind :login-code
+                          :placeholder "4–6 位短信验证码" :width 'fill :style st
+                          :on-submit (lambda (_v)
+                                       (egaf-ncm-api-sms-login
+                                        cl app
+                                        (egaf-untracked (egaf-get app :login-phone))
+                                        (egaf-untracked (egaf-get app :login-code))))))))
          (when (and (stringp status) (not (string-empty-p status)))
            (egaf-box :width 'fill :padding '(8 10) :radius 8.0
                      :bg (egaf-style-get st :accent-soft)
@@ -3868,14 +3888,18 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
          (egaf-button "取消" :id 'ncm-login-cancel-btn
                       :variant 'ghost :size 'sm :style st
                       :on-click (lambda (_e) (egaf-ncm-ui--close-login app)))
-         (when (eq tab 'sms)
+         (when (memq tab '(sms cookie))
            (egaf-button "登录" :id 'ncm-login-submit-btn
                         :variant 'cta :size 'sm :style st
                         :on-click (lambda (_e)
-                                    (egaf-ncm-api-sms-login
-                                     cl app
-                                     (egaf-untracked (egaf-get app :login-phone))
-                                     (egaf-untracked (egaf-get app :login-code)))))))))))
+                                    (if (eq tab 'cookie)
+                                        (egaf-ncm-api-cookie-login
+                                         cl app
+                                         (egaf-untracked (egaf-get app :login-cookie)))
+                                      (egaf-ncm-api-sms-login
+                                       cl app
+                                       (egaf-untracked (egaf-get app :login-phone))
+                                       (egaf-untracked (egaf-get app :login-code))))))))))))
 
 ;;;; Search Popover (History, Trending Hot Searches & Live Autocomplete)
 

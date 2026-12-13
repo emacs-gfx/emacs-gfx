@@ -82,7 +82,12 @@ Automatically upgraded by `egfx-browser' when loaded to open at 120 FPS."
   (format "mesh_emacs_%d_%04x" (emacs-pid) (random 65535))
   "Unique client identifier for this Emacs process.")
 
+(defvar egfx-mesh--auto-install-attempted nil
+  "Non-nil once on-demand `egfx-install-native' for `egfx-mesh' ran.")
+
 (declare-function egfx-browser-open "egfx-browser" (&optional url other-window))
+(declare-function egfx-native-find-module "egfx" (package &optional explicit-file root-dir))
+(declare-function egfx-install-native "egfx" (package &optional force expected-sha256))
 (declare-function egfx-mesh-open-pty "egfx-mesh-term"
                   (node pty-id &optional label command cwd is-agent))
 (declare-function eww "eww" (url &optional arg buffer))
@@ -127,14 +132,27 @@ Never spawns an external OS browser."
                       (and root (expand-file-name
                                  (concat "../../apps/egfx-browser/native/egfx-browserd" ext)
                                  root))))))
-    (cl-find-if #'file-executable-p cands)))
+    (or (cl-find-if #'file-executable-p cands)
+        (when (and (not noninteractive)
+                   (display-graphic-p)
+                   (not egfx-mesh--auto-install-attempted)
+                   (or (fboundp 'egfx-install-native)
+                       (and (require 'egfx nil t)
+                            (fboundp 'egfx-install-native)))
+                   (bound-and-true-p egfx-install-auto-native)
+                   (not (eq (bound-and-true-p egfx-default-backend) 'mock)))
+          (setq egfx-mesh--auto-install-attempted t)
+          (let ((dl (ignore-errors (egfx-install-native 'egfx-mesh))))
+            (and (stringp dl) (file-executable-p dl) dl))))))
 
 (defun egfx-mesh--cli-binary ()
-  "Return path to `bin/egfx-mesh' or `native/egfx-meshd' when daemon exists."
+  "Return path to `bin/egfx-mesh' (POSIX) or `egfx-meshd' when daemon exists."
   (when-let* ((daemon (egfx-mesh--daemon-binary)))
     (let* ((root (egfx-mesh--package-root))
            (script (and root (expand-file-name "bin/egfx-mesh" root))))
-      (if (and script (file-executable-p script))
+      (if (and (not (eq system-type 'windows-nt))
+               script
+               (file-executable-p script))
           script
         daemon))))
 
@@ -1132,6 +1150,19 @@ and attaches the supervised Agent terminal with a clean `@file' reference."
 (defun egfx-mesh-cli-path ()
   "Return executable path to `egfx-mesh' CLI (or `egfx-meshd'), or nil."
   (egfx-mesh--cli-binary))
+
+(defun egfx-mesh-ctl-command (&rest args)
+  "Return cross-platform argv list invoking `egfx-meshd ctl ARGS...', or nil.
+Invokes the compiled `egfx-meshd' binary directly with `\"ctl\"' so Windows
+never attempts to execute a `/bin/sh' wrapper and leading flags such as
+`--json' always dispatch to `ctl' mode."
+  (if-let* ((daemon (egfx-mesh--daemon-binary)))
+      (cons daemon (cons "ctl" args))
+    (when-let* ((cli (egfx-mesh-cli-path)))
+      (if (string-match-p "\\`egfx-mesh\\(?:\\.exe\\)?\\'"
+                          (file-name-nondirectory cli))
+          (cons cli args)
+        (cons cli (cons "ctl" args))))))
 
 (provide 'egfx-mesh-client)
 ;;; egfx-mesh-client.el ends here

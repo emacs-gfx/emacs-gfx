@@ -4,10 +4,10 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.1.5
+;; Version: 0.1.6
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: processes, terminals, comm, files, tools
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.1"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.2"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -91,6 +91,10 @@
 ;; Function: egfx-mesh-cli-path ()
 ;; Return executable path to `egfx-mesh' CLI (or `egfx-meshd'), or nil.
 ;;;###autoload (autoload 'egfx-mesh-cli-path "egfx-mesh" nil nil)
+;;
+;; Function: egfx-mesh-ctl-command (&rest args)
+;; Return cross-platform argv list invoking `egfx-meshd ctl ARGS...', or nil.
+;;;###autoload (autoload 'egfx-mesh-ctl-command "egfx-mesh" nil nil)
 ;;
 ;; Function: egfx-mesh-connected-p ()
 ;; Return non-nil when connected and authenticated to `egfx-meshd'.

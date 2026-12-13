@@ -11,6 +11,7 @@
 (require 'subr-x)
 
 (declare-function egfx-native-find-module "egfx" (package &optional explicit-file root-dir))
+(declare-function egfx-install-native "egfx" (package &optional force expected-sha256))
 (declare-function egfx-audio--native-version "egfx-audio-native" ())
 (declare-function egfx-audio--native-start "egfx-audio-native" (&optional sample-rate))
 (declare-function egfx-audio--native-stop "egfx-audio-native" ())
@@ -65,6 +66,7 @@ single Boss Key or global mute silences every active game.")
 (defvar egfx-audio--module-path nil)
 (defvar egfx-audio--module-error nil)
 (defvar egfx-audio--global-muted nil)
+(defvar egfx-audio--auto-install-attempted nil)
 
 ;; Mock state used exclusively when `egfx-audio--backend' is `mock'.
 (defvar egfx-audio--mock-state nil)
@@ -134,11 +136,21 @@ single Boss Key or global mute silences every active game.")
     (setq egfx-audio--module-error "Emacs built without dynamic module support")
     nil)
    (t
-    (let ((path (egfx-audio--discover-module)))
+    (let ((path (or (egfx-audio--discover-module)
+                    (when (and (not noninteractive)
+                               (display-graphic-p)
+                               (not egfx-audio--auto-install-attempted)
+                               (or (fboundp 'egfx-install-native)
+                                   (and (require 'egfx nil t)
+                                        (fboundp 'egfx-install-native)))
+                               (bound-and-true-p egfx-install-auto-native)
+                               (not (eq (bound-and-true-p egfx-default-backend) 'mock)))
+                      (setq egfx-audio--auto-install-attempted t)
+                      (ignore-errors (egfx-install-native 'egfx-audio))))))
       (if (not path)
           (progn
             (setq egfx-audio--module-error
-                  (format "egfx-audio-native.%s not found (run make -C packages/egfx-audio native)"
+                  (format "egfx-audio-native.%s not found (run M-x egfx-install-native RET egfx-audio or build from source)"
                           (egfx-audio--module-ext)))
             nil)
         (condition-case err

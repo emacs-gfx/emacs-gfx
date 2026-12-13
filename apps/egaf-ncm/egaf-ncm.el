@@ -2,8 +2,8 @@
 
 ;; Copyright (C) 2026 Kinney Zhang
 ;; Author: Kinney Zhang <kinneyzhang666@gmail.com>
-;; Version: 0.1.3
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.1") (egaf "0.1.4"))
+;; Version: 0.1.4
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.2") (egaf "0.1.5"))
 ;; Keywords: multimedia, applications, ui, egaf
 
 ;;; Commentary:
@@ -22,8 +22,17 @@
 ;; Variable: egaf-ncm-poll-interval
 ;; Polling interval in seconds for syncing live `mpv' playback status.
 ;;
-;; Variable: egaf-ncm-skill-dir
-;; Directory containing the local `netease-music' skill scripts.
+;; Variable: egaf-ncm-state-dir
+;; Local directory storing NetEase session config, playback queue, and search history.
+;;
+;; Variable: egaf-ncm-download-dir
+;; Default directory for local lossless audio downloads.
+;;
+;; Variable: egaf-ncm-node-program
+;; Node.js 18+ executable name or path used for the built-in NetEase worker.
+;;
+;; Variable: egaf-ncm-mpv-program
+;; `mpv' executable name or path used for background lossless audio playback.
 ;;
 ;; Variable: egaf-ncm-mode-line-max-width
 ;; Maximum character width for `egaf-ncm-mode-line-mode'.
@@ -231,9 +240,24 @@ Defaults to `emacs' (follow active Emacs theme); also supports
   :type 'number
   :group 'egaf-ncm)
 
-(defcustom egaf-ncm-skill-dir "~/.pi/agent/shared/skills/netease-music"
-  "Directory containing `scripts/netease-api.mjs' from the `netease-music' skill."
+(defcustom egaf-ncm-state-dir (locate-user-emacs-file "egaf-ncm")
+  "Local directory storing NetEase session config, queue, and search history."
   :type 'directory
+  :group 'egaf-ncm)
+
+(defcustom egaf-ncm-download-dir "~/Music/网易云音乐"
+  "Default directory for local lossless audio downloads."
+  :type 'directory
+  :group 'egaf-ncm)
+
+(defcustom egaf-ncm-node-program "node"
+  "Node.js 18+ executable name or path for the built-in NetEase worker."
+  :type 'string
+  :group 'egaf-ncm)
+
+(defcustom egaf-ncm-mpv-program "mpv"
+  "`mpv' executable name or path for background lossless audio playback."
+  :type 'string
   :group 'egaf-ncm)
 
 (defun egaf-ncm--initial-state ()
@@ -343,6 +367,7 @@ Defaults to `emacs' (follow active Emacs theme); also supports
         :login-tab 'sms
         :login-phone ""
         :login-code ""
+        :login-cookie ""
         :login-status nil
         :login-qr-path nil
         :login-qr-key nil

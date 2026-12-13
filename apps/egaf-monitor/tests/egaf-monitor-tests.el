@@ -329,5 +329,28 @@ via Text-DOM line deletion on `egaf-monitor'."
             (when (buffer-live-p buf) (kill-buffer buf))
             (when (buffer-live-p victim-buf) (kill-buffer victim-buf))))))))
 
+(ert-deftest egaf-monitor-test-windows-telemetry-parser ()
+  (let ((win-sample
+         (format
+          (concat "===OS:Windows_NT===\r\n16\r\n18.75\r\n"
+                  "===VM===\r\n33554432|20971520\r\n"
+                  "===DF===\r\nC:|512000000000|300000000000\r\n"
+                  "===NET===\r\nEthernet|2097152|1500|1048576|900\r\n"
+                  "===PS===\r\n%d|12.40|157286400|emacs\r\n4096|3.20|67108864|node\r\n")
+          (emacs-pid))))
+    (cl-letf (((symbol-function 'call-process)
+               (lambda (_prog &optional _in dest &rest _args)
+                 (when (eq dest t)
+                   (insert win-sample))
+                 0)))
+      (let ((snap (egaf-monitor-collect-snapshot)))
+        (should (= (plist-get snap :ncpu) 16))
+        (should (< (abs (- (plist-get snap :cpu-pct) 18.75)) 0.01))
+        (should (> (plist-get snap :mem-total) 30000000000.0))
+        (should (equal (plist-get (car (plist-get snap :volumes)) :device) "C:"))
+        (should (equal (plist-get (car (plist-get snap :interfaces)) :name) "Ethernet"))
+        (should (= (length (plist-get snap :processes)) 2))
+        (should (< (abs (- (plist-get snap :emacs-rss-mb) 150.0)) 0.1))))))
+
 (provide 'egaf-monitor-tests)
 ;;; egaf-monitor-tests.el ends here

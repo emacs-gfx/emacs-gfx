@@ -703,11 +703,20 @@ their curated manifest instead of duplicating as a separate `local/*' entry."
   "Open URL titled TITLE for ENGINE in a chromeless WebGame buffer.
 Optional SERVER-ROOT, GOAL, CONTROLS, GAME-ID, and DEMO configure local
 server, popup guide, `egfx-game-shell' session registration, and demo badge."
-  (unless (require 'egfx-browser nil t)
+  (unless (or (require 'egfx-browser nil t)
+              (and (not noninteractive)
+                   (fboundp 'egfx-install-ensure)
+                   (y-or-n-p
+                    (egfx-game-t
+                     "Install `egfx-browser' from egfx archive now? "
+                     "立即从 egfx 归档源安装 `egfx-browser' 吗？ "))
+                   (progn
+                     (egfx-install-ensure 'egfx-browser)
+                     (require 'egfx-browser nil t))))
     (user-error "%s"
                 (egfx-game-t
-                 "WebGL games require `egfx-browser' on `load-path'"
-                 "运行网页游戏需要先将 `egfx-browser' 加入 `load-path'")))
+                 "WebGL games require `egfx-browser' (run M-x egfx-install RET egfx-browser)"
+                 "运行网页游戏需先安装 `egfx-browser'（执行 M-x egfx-install 选择 egfx-browser）")))
   (let* ((egfx-browser-tab-style 'none)
          (egfx-browser-dark-mode 'never)
          (egfx-browser-font-override 'never)

@@ -113,7 +113,8 @@ make -C egfx/native
                     (:key :ms   :title "Time"  :width 96.0 :align right :format "%.1f ms")))))))
 ```
 
-## Documentation
+## Documentation & Runnable Examples
 
+- Self-contained Live Org Table ↔ GPU Lens demo: [`examples/egaf-demo-org-lens.el`](examples/egaf-demo-org-lens.el) (`M-x egaf-demo-org-lens-sample`, `M-x egaf-demo-org-lens`, `M-x egaf-demo-org-lens-inline`)
 - Online manual: [https://emacs-gfx.github.io/egaf/](https://emacs-gfx.github.io/egaf/)
 - Developer guide: [`docs/building-egaf-apps.md`](https://github.com/emacs-gfx/emacs-gfx/blob/main/docs/building-egaf-apps.md)
