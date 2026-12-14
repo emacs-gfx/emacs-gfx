@@ -47,10 +47,12 @@
 #  define CO_E_NOTINITIALIZED ((HRESULT) 0x800401F0L)
 #endif
 
-/* APTTYPE values from <objidlbase.h>. */
-#define EGFX_APTTYPE_STA     0
-#define EGFX_APTTYPE_MTA     1
-#define EGFX_APTTYPE_MAINSTA 3
+/* APTTYPE & APTTYPEQUALIFIER values from <objidlbase.h>. */
+#define EGFX_APTTYPE_STA          0
+#define EGFX_APTTYPE_MTA          1
+#define EGFX_APTTYPE_MAINSTA      3
+#define EGFX_APTQUAL_NONE         0
+#define EGFX_APTQUAL_IMPLICIT_MTA 1
 
 typedef HRESULT (WINAPI *pfn_CoGetApartmentType)(int *apt_type, int *apt_qual);
 
@@ -213,6 +215,20 @@ running_under_wine (void)
 	return ntdll && GetProcAddress(ntdll, "wine_get_version") != NULL;
 }
 
+/* True when the calling thread owns zero explicit CoInitializeEx references:
+   either COM is completely uninitialized (`CO_E_NOTINITIALIZED'), or another
+   thread in the process (such as Edge WebView2's internal IPC thread pool)
+   holds MTA so uninitialized threads sit in `APTTYPEQUALIFIER_IMPLICIT_MTA'. */
+static bool
+thread_has_no_explicit_com (HRESULT hr, int apt, int qual)
+{
+	if (hr == CO_E_NOTINITIALIZED)
+		return true;
+	return SUCCEEDED(hr)
+		&& apt == EGFX_APTTYPE_MTA
+		&& qual == EGFX_APTQUAL_IMPLICIT_MTA;
+}
+
 static DWORD WINAPI
 render_worker_proc (LPVOID arg)
 {
@@ -222,9 +238,9 @@ render_worker_proc (LPVOID arg)
 
 	int apt = -1, qual = -1;
 	HRESULT hr = a->co_get_apt(&apt, &qual);
-	if (hr != CO_E_NOTINITIALIZED) {
-		fprintf(stderr, "Worker expected uninitialized COM at start, got hr=0x%08lX\n",
-		        (unsigned long) hr);
+	if (!thread_has_no_explicit_com(hr, apt, qual)) {
+		fprintf(stderr, "Worker expected no explicit COM at start, got hr=0x%08lX apt=%d qual=%d\n",
+		        (unsigned long) hr, apt, qual);
 		return 1;
 	}
 
@@ -266,17 +282,17 @@ render_worker_proc (LPVOID arg)
 	free(img);
 
 	hr = a->co_get_apt(&apt, &qual);
-	if (FAILED(hr) || apt != EGFX_APTTYPE_MTA) {
-		fprintf(stderr, "Worker expected MTA (1), got hr=0x%08lX apt=%d\n",
-		        (unsigned long) hr, apt);
+	if (FAILED(hr) || apt != EGFX_APTTYPE_MTA || qual != EGFX_APTQUAL_NONE) {
+		fprintf(stderr, "Worker expected explicit MTA (apt=1 qual=0), got hr=0x%08lX apt=%d qual=%d\n",
+		        (unsigned long) hr, apt, qual);
 		return 1;
 	}
 
 	a->text_cleanup();
 	hr = a->co_get_apt(&apt, &qual);
-	if (hr != CO_E_NOTINITIALIZED) {
-		fprintf(stderr, "Worker expected CoUninitialize back to CO_E_NOTINITIALIZED, got 0x%08lX\n",
-		        (unsigned long) hr);
+	if (!thread_has_no_explicit_com(hr, apt, qual)) {
+		fprintf(stderr, "Worker expected CoUninitialize back to unowned/implicit MTA, got hr=0x%08lX apt=%d qual=%d\n",
+		        (unsigned long) hr, apt, qual);
 		return 1;
 	}
 
