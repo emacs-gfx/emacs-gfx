@@ -832,10 +832,10 @@ Return `(BUFFER . PALETTE)'."
                        'face `(:background ,bg :box (:line-width (0 . 4) :color ,bg)))
            xbtn
            (propertize "\n" 'face `(:background ,bg :extend t))))
-        ;; Row 2: Tab count summary
+        ;; Row 2: Tab count summary (including keyboard shortcut hint)
         (insert
          (propertize (truncate-string-to-width
-                      (format " %d saved %s · lazy background"
+                      (format " %d saved %s · lazy · M r"
                               count (if (= count 1) "tab" "tabs"))
                       (max 20 (- card-w 2)) nil nil "…")
                      'face `(:background ,bg :foreground ,fgd

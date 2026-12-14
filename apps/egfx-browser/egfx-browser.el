@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 ETAF contributors
 
 ;; Author: ETAF contributors
-;; Version: 0.7.7
+;; Version: 0.7.8
 ;; Package-Requires: ((emacs "29.1") (egfx "0.2.5"))
 ;; Keywords: hypermedia, web, tools
 ;; URL: https://github.com/emacs-gfx/egfx-browser
@@ -66,7 +66,7 @@
 ;; Root error signaled when an `egfx-browser' operation fails.
 ;;
 ;; Variable: egfx-browser-home-url
-;; Default URL opened when `egfx-browser-open' is invoked with no target.
+;; Default URL opened by `egfx-browser' and by `egfx-browser-open' with no target (defaults to built-in offline `"about:start"').
 ;;
 ;; Variable: egfx-browser-search-url-format
 ;; URL template containing `%s' used when navigating to a plain search query.
@@ -418,6 +418,10 @@
 ;;
 ;; --- Opening & Navigation ---
 ;;
+;; Function: egfx-browser (&optional new-tab)
+;; Open or switch to `egfx-browser' directly without prompting for a URL.
+;;;###autoload (autoload 'egfx-browser "egfx-browser" nil t)
+;;
 ;; Function: egfx-browser-open (&optional url-or-query other-window)
 ;; Open URL-OR-QUERY in a new native `egfx-browser' buffer and return it.
 ;;;###autoload (autoload 'egfx-browser-open "egfx-browser" nil t)
@@ -757,11 +761,12 @@
 ;;;###autoload (autoload 'egfx-browser-session-save "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-session-restore (&optional name)
-;; Restore saved session NAME with lazy background tabs.
+;; Restore saved local session NAME (switching workspaces cleanly when NAME
+;; differs from the active session; excludes isolated `remote:*' workspaces).
 ;;;###autoload (autoload 'egfx-browser-session-restore "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-session-list ()
-;; Return the list of saved session names.
+;; Return the list of saved local session names.
 ;;;###autoload (autoload 'egfx-browser-session-list "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-session-delete (name)
@@ -1262,6 +1267,7 @@
 (require 'egfx-browser-enhance)
 (require 'egfx-browser-devtools)
 (require 'egfx-browser-integrations)
+(require 'egfx-browser-start)
 (require 'egfx-browser-app)
 (require 'egfx-browser-menu)
 
@@ -1384,31 +1390,33 @@
 
 (defun egfx-browser--on-mesh-node-changed (node)
   "Keep open `egfx-browser' workspace isolated to active Mesh machine NODE."
-  (let* ((target-sid (egfx-browser--session-id-for-node node))
-         (prev-sid (egfx-browser--active-session))
-         (bwin (cl-find-if
-                (lambda (w)
-                  (with-current-buffer (window-buffer w)
-                    (derived-mode-p 'egfx-browser-mode)))
-                (window-list (selected-frame) 'no-minibuf))))
-    (unless (equal target-sid prev-sid)
-      (cond
-       ((window-live-p bwin)
-        (save-selected-window
-          (select-window bwin)
-          (ignore-errors (egfx-browser-session-switch target-sid))))
-       ((egfx-browser--all-buffers)
-        (ignore-errors (egfx-browser--session-flush-now prev-sid))
-        (let ((egfx-browser--switching-session t))
-          (dolist (b (copy-sequence (egfx-browser--all-buffers)))
-            (when (and (buffer-live-p b)
-                       (not (buffer-local-value 'egfx-browser--private b)))
-              (kill-buffer b))))
-        (setq egfx-browser--active-session-id target-sid
-              egfx-browser--startup-session-checked nil))
-       (t
-        (setq egfx-browser--active-session-id target-sid
-              egfx-browser--startup-session-checked nil))))))
+  (unless (bound-and-true-p egfx-browser--syncing-mesh-node)
+    (let* ((egfx-browser--syncing-mesh-node t)
+           (target-sid (egfx-browser--session-id-for-node node))
+           (prev-sid (egfx-browser--active-session))
+           (bwin (cl-find-if
+                  (lambda (w)
+                    (with-current-buffer (window-buffer w)
+                      (derived-mode-p 'egfx-browser-mode)))
+                  (window-list (selected-frame) 'no-minibuf))))
+      (unless (equal target-sid prev-sid)
+        (cond
+         ((window-live-p bwin)
+          (save-selected-window
+            (select-window bwin)
+            (ignore-errors (egfx-browser-session-switch target-sid))))
+         ((egfx-browser--all-buffers)
+          (let ((egfx-browser--switching-session t))
+            (ignore-errors (egfx-browser--session-flush-now prev-sid))
+            (dolist (b (copy-sequence (egfx-browser--all-buffers)))
+              (when (and (buffer-live-p b)
+                         (not (buffer-local-value 'egfx-browser--private b)))
+                (kill-buffer b))))
+          (setq egfx-browser--active-session-id target-sid
+                egfx-browser--startup-session-checked nil))
+         (t
+          (setq egfx-browser--active-session-id target-sid
+                egfx-browser--startup-session-checked nil)))))))
 
 (defun egfx-browser--on-mesh-remote-changed (action _host res)
   "Synchronize `egfx-browser' workspace when `egfx-mesh' connects/disconnects."

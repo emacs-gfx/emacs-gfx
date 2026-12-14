@@ -62,6 +62,10 @@ make -C egfx-browser/native
 
 ```elisp
 (require 'egfx-browser)
+;; 直接打开或切回浏览器（内置离线起始页，无需先输链接；C-u 新开起始页标签）：
+;; M-x egfx-browser RET
+(egfx-browser)
+;; 或直接打开指定链接：
 (egfx-browser-open "https://emacs-gfx.github.io/zh-cn/")
 ;; 打开本地 PDF、HTML（如 Org 导出文件）、图片等：
 ;; M-x egfx-browser-open-file RET（或在浏览器内按 `G o`，也可直接给 `egfx-browser-open` 传本地路径）

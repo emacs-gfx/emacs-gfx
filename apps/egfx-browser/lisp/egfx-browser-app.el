@@ -36,6 +36,7 @@
 (require 'egfx-browser-enhance)
 (require 'egfx-browser-devtools)
 (require 'egfx-browser-integrations)
+(require 'egfx-browser-start)
 
 (define-error 'egfx-browser-error "egfx-browser error")
 
@@ -44,9 +45,13 @@
   :group 'applications
   :prefix "egfx-browser-")
 
-(defcustom egfx-browser-home-url "https://duckduckgo.com/"
-  "Default URL opened when `egfx-browser-open' is invoked with no target."
-  :type 'string
+(defcustom egfx-browser-home-url egfx-browser--start-page-url
+  "Default URL opened by `egfx-browser' and by `egfx-browser-open' with no target.
+Defaults to \"about:start\", which renders the built-in offline start page
+with search, bookmarks, frequently visited sites, and session restore.
+Set to any \"https://...\" URL to use an external homepage instead."
+  :type `(choice (const :tag "Built-in offline start page" ,egfx-browser--start-page-url)
+                 (string :tag "Custom URL"))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-search-url-format "https://duckduckgo.com/?q=%s"
@@ -577,7 +582,9 @@ One of `error', `secure', `insecure', or `local'."
 (defun egfx-browser--short-host (url)
   "Extract a readable short host or label from URL."
   (cond
-   ((or (null url) (string-empty-p url)) "New Tab")
+   ((or (null url) (string-empty-p url)
+        (egfx-browser--start-page-url-p url))
+    egfx-browser--start-page-title)
    ((string-match "\\`https?://\\(?:www\\.\\)?\\([^/:?#]+\\)" url)
     (match-string 1 url))
    ((string-prefix-p "file://" url)
@@ -950,8 +957,9 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                         #'egfx-browser-page-info pill-hover nil nil
                         (list 'lock fgm 18 18))))
                     (t nil)))
+         (start-p (egfx-browser--start-page-url-p egfx-browser--url))
          (active-fav
-          (when (and egfx-browser-show-favicons (display-graphic-p))
+          (when (and egfx-browser-show-favicons (display-graphic-p) (not start-p))
             (let* ((host (egfx-browser--short-host egfx-browser--url))
                    (fstr (egfx-browser--favicon-str host pal egfx-browser--private " ")))
               (unless (string-empty-p fstr)
@@ -1165,19 +1173,22 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
          (left-visual-cols (if gui-p (ceiling left-px (float char-w)) left-px))
          (right-visual-cols (if gui-p (ceiling right-px (float char-w)) right-px))
          (bookmarked (and (not egfx-browser--private)
+                          (not start-p)
                           (egfx-browser--store-bookmark-p egfx-browser--url)))
-         (bm-btn (egfx-browser--hl-button
-                  (if bookmarked " ★ " " ☆ ")
-                  `(:background ,pbg :foreground ,(if bookmarked warn fgm)
-                                :box (:line-width (0 . ,bv) :color ,pbg))
-                  (if bookmarked "Bookmarked — click or press b to remove (C-u b edits)"
-                    "Bookmark this page (b)")
-                  #'egfx-browser-bookmark-toggle
-                  `(:background ,hbg :foreground ,(if bookmarked warn fg)
-                                :box (:line-width (0 . ,bv) :color ,hbg))
-                  nil nil
-                  (list (if bookmarked 'star-filled 'star-empty)
-                        (if bookmarked warn fgm) sw ih)))
+         (bm-btn (if start-p
+                     ""
+                   (egfx-browser--hl-button
+                    (if bookmarked " ★ " " ☆ ")
+                    `(:background ,pbg :foreground ,(if bookmarked warn fgm)
+                                  :box (:line-width (0 . ,bv) :color ,pbg))
+                    (if bookmarked "Bookmarked — click or press b to remove (C-u b edits)"
+                      "Bookmark this page (b)")
+                    #'egfx-browser-bookmark-toggle
+                    `(:background ,hbg :foreground ,(if bookmarked warn fg)
+                                  :box (:line-width (0 . ,bv) :color ,hbg))
+                    nil nil
+                    (list (if bookmarked 'star-filled 'star-empty)
+                          (if bookmarked warn fgm) sw ih))))
          (tab-close-btn
           (if (and (memq style '(compact fixed))
                    (not egfx-browser--pinned))
@@ -1225,7 +1236,7 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                                     (if tight-tty 0 1)
                                     (string-width (string-replace "%%" "%" pill-tail)))))
                    (inner-budget (max (if tight-tty 1 3) (- budget fixed-cols)))
-                   (show-url-tail (and url-allowed has-title has-url (>= inner-budget 36)))
+                   (show-url-tail (and url-allowed (not start-p) has-title has-url (>= inner-budget 36)))
                    (title-cap (if show-url-tail
                                   (min 38 (max 12 (/ (* inner-budget 42) 100)))
                                 inner-budget))
@@ -2162,6 +2173,7 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
     (egfx-browser--console-handle-message msg))
    ((string-prefix-p "egfx:source:" msg)
     (egfx-browser--source-handle-message msg))
+   ((egfx-browser--start-handle-message msg))
    ((string= msg "egfx:cmd:reload")
     (when egfx-browser--error-page-active
       (egfx-browser-reload)))
@@ -3619,20 +3631,22 @@ Commits remote `HttpOnly' cookies into `WKHTTPCookieStore' and refreshes
 first HTTP request leaves WebKit."
   (when (buffer-live-p buf)
     (with-current-buffer buf
-      (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
-        (let ((url (or target-url egfx-browser--url)))
-          (egfx-browser--run-after-cookie-barrier
-           buf
-           (lambda ()
-             (when (buffer-live-p buf)
-               (with-current-buffer buf
-                 (when (and egfx-browser--canvas
-                            (egfx-live-p egfx-browser--canvas)
-                            (stringp url)
-                            (not (string-empty-p url)))
-                   (when (> (hash-table-count egfx-browser--pending-origin-storage) 0)
-                     (egfx-browser--enhance-sync-buffer buf nil))
-                   (egfx-browser--call egfx-browser--canvas 'load-url url)))))))))))
+      (let ((url (or target-url egfx-browser--url)))
+        (if (egfx-browser--start-page-url-p url)
+            (egfx-browser--start-page-load-in-buffer buf)
+          (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
+            (egfx-browser--run-after-cookie-barrier
+             buf
+             (lambda ()
+               (when (buffer-live-p buf)
+                 (with-current-buffer buf
+                   (when (and egfx-browser--canvas
+                              (egfx-live-p egfx-browser--canvas)
+                              (stringp url)
+                              (not (string-empty-p url)))
+                     (when (> (hash-table-count egfx-browser--pending-origin-storage) 0)
+                       (egfx-browser--enhance-sync-buffer buf nil))
+                     (egfx-browser--call egfx-browser--canvas 'load-url url))))))))))))
 
 (defconst egfx-browser--capture-local-storage-js
   "(function(){try{if(!location||!/^https?:$/.test(location.protocol))return \"\";var o={},ks=Object.keys(localStorage);for(var i=0;i<ks.length&&i<128;i++){var k=ks[i],v=localStorage.getItem(k);if(typeof v===\"string\"&&v.length<=32768&&k.indexOf(\"__egfx_ss__:\")!==0&&k.indexOf(\"__egfx_\")!==0)o[k]=v;}try{var sks=Object.keys(sessionStorage);for(var j=0;j<sks.length&&j<64;j++){var sk=sks[j],sv=sessionStorage.getItem(sk);if(typeof sv===\"string\"&&sv.length<=32768&&sk.indexOf(\"__egfx_\")!==0)o[\"__egfx_ss__:\"+sk]=sv;}}catch(e2){}return JSON.stringify({origin:location.origin,items:o});}catch(e){return \"\";}})();"
@@ -3916,6 +3930,36 @@ sessions into SQLite."
                                    :other-window other-window
                                    :private t))
 
+(defun egfx-browser (&optional new-tab)
+  "Open or switch to `egfx-browser' directly without prompting for a URL.
+When browser tabs are already open and NEW-TAB is nil, switch to the most
+recently active browser tab (selecting its window if already visible on the
+current frame).  When no browser tabs are open yet, restore the saved
+session automatically if `egfx-browser-restore-session-on-startup' is
+`auto'; otherwise open `egfx-browser-home-url' directly without prompting.
+With prefix argument NEW-TAB (`C-u'), always open a fresh tab at
+`egfx-browser-home-url'."
+  (interactive "P")
+  (let* ((existing (and (not new-tab) (egfx-browser--active-browser-buffer)))
+         (restored (and (not new-tab)
+                        (not (buffer-live-p existing))
+                        (null (egfx-browser--all-buffers))
+                        (egfx-browser--maybe-restore-startup-session
+                         (called-interactively-p 'any)))))
+    (cond
+     ((buffer-live-p existing)
+      (let ((win (get-buffer-window existing (selected-frame))))
+        (if (window-live-p win)
+            (select-window win)
+          (switch-to-buffer existing)))
+      (setq egfx-browser--last-browser-window (selected-window))
+      existing)
+     (restored
+      (or (egfx-browser--active-browser-buffer)
+          (car restored)))
+     (t
+      (egfx-browser--open-with-options egfx-browser-home-url)))))
+
 (defun egfx-browser-open (&optional url-or-query other-window)
   "Open URL-OR-QUERY in a new native `egfx-browser' buffer and return it.
 When `egfx-browser-restore-session-on-startup' is `auto' and no browser tabs
@@ -4072,7 +4116,10 @@ assets, and OTHER-WINDOW displays in another window."
   (egfx-browser--ensure-buffer)
   (let* ((egfx-browser--editing-url (current-buffer))
          (history-add-new-input (not egfx-browser--private))
-         (next (read-string "URL: " egfx-browser--url
+         (init (if (egfx-browser--start-page-url-p egfx-browser--url)
+                   ""
+                 egfx-browser--url))
+         (next (read-string "URL: " init
                             (unless egfx-browser--private 'egfx-browser--url-history))))
     (unless (string-empty-p (string-trim next))
       (egfx-browser-goto next))))
@@ -4278,6 +4325,9 @@ With prefix argument IGNORE-CACHE (`C-u g' or `s-R'), bypass HTTP cache."
             egfx-browser--error-page-active nil)
       (egfx-browser--refresh-chrome)
       (egfx-browser--call egfx-browser--canvas 'load-url retry-url)))
+   ((and egfx-browser--canvas
+         (egfx-browser--start-page-url-p egfx-browser--url))
+    (egfx-browser--start-page-load-in-buffer (current-buffer)))
    (ignore-cache
     (egfx-browser--call egfx-browser--canvas 'reload-bypass-cache))
    (t
@@ -6528,11 +6578,11 @@ unchanged live WebViews."
                 (ignore-errors
                   (egfx-browser--import-inject mounted-buf plists nil nil #'ignore nil))))
           (egfx-browser--stage-remote-profile-cookies pdir cks))))
-    (if (and rsid (not (equal (egfx-browser--active-session) rsid)))
-        (ignore-errors (egfx-browser-session-switch rsid))
-      (when rsid
-        (egfx-browser--reconcile-remote-session-tabs
-         rsid rprof proxy egress remote-tabs offline-cached otab)))
+    (when (and rsid (not (equal (egfx-browser--active-session) rsid)))
+      (ignore-errors (egfx-browser-session-switch rsid)))
+    (when rsid
+      (egfx-browser--reconcile-remote-session-tabs
+       rsid rprof proxy egress remote-tabs offline-cached otab))
     (cond
      ((and otab (let ((ou (alist-get 'url otab)))
                   (and (stringp ou) (not (string-empty-p ou))

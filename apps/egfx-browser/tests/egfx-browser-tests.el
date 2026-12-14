@@ -16,6 +16,7 @@
   "Run BODY with mock backend and isolated temporary profile directories."
   (declare (indent 0))
   `(let* ((egfx-default-backend 'mock)
+          (egfx-browser--active-session-id nil)
           (egfx-browser-auto-save-session nil)
           (egfx-browser-auto-suspend-minutes nil)
           (egfx-browser-active-profile "default")
@@ -4978,6 +4979,127 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
               (should (null mode-line-format))))
         (when (buffer-live-p buf) (kill-buffer buf))))))
 
+(ert-deftest egfx-browser-test-direct-entry-start-page-and-session-restore ()
+  "Verify `egfx-browser', built-in offline start page, and `M r' session restore."
+  (egfx-browser-test--with-profile
+    (let ((egfx-browser--start-session-dismissed nil)
+          (loaded-html nil)
+          (loaded-urls nil))
+      (cl-letf (((symbol-function 'egfx-browser--call)
+                 (lambda (_cv action &rest args)
+                   (pcase action
+                     ('load-html (setq loaded-html (car args)) t)
+                     ('load-url (push (car args) loaded-urls) t)
+                     (_ t)))))
+        ;; Seed a bookmark, a distinct history item, and a saved session
+        (egfx-browser--store-bookmark-put "https://docs.example/guide" "Guide Docs" "Work")
+        (egfx-browser--store-record-visit "https://docs.example/guide" "Guide Docs" t)
+        (egfx-browser--store-record-visit "https://news.example/today" "Daily News" nil)
+        (let ((s1 (egfx-browser-open "https://alpha.example/one"))
+              (s2 (egfx-browser-open "https://beta.example/two")))
+          (with-current-buffer s1 (setq egfx-browser--title "Alpha One"))
+          (with-current-buffer s2 (setq egfx-browser--title "Beta Two"))
+          (should (= (egfx-browser-session-save "default") 2))
+          (kill-buffer s1)
+          (kill-buffer s2))
+        (should (null (egfx-browser--all-buffers)))
+
+        ;; 1. `egfx-browser' opens built-in offline start page without prompting
+        (let* ((egfx-browser-home-url "about:start")
+               (egfx-browser-restore-session-on-startup 'ask)
+               (egfx-browser--startup-session-checked nil)
+               (start-buf (egfx-browser)))
+          (unwind-protect
+              (progn
+                (should (buffer-live-p start-buf))
+                (should (equal (plist-get (egfx-browser-state start-buf) :url) "about:start"))
+                (should (equal (plist-get (egfx-browser-state start-buf) :title) "New Tab"))
+                (should (string-match-p "New Tab" (buffer-name start-buf)))
+                (should (stringp loaded-html))
+                ;; Start page includes search form, bookmarks, deduplicated history,
+                ;; engine chips, shortcut hints, and previous-session restore banner.
+                (should (string-match-p "data-egfx-start='1'" loaded-html))
+                (should (string-match-p "Guide Docs" loaded-html))
+                (should (string-match-p "Daily News" loaded-html))
+                (should (string-match-p "Restore previous session" loaded-html))
+                (should (string-match-p "2 tabs" loaded-html))
+                (should (string-match-p "Alpha One" loaded-html))
+                ;; Bookmarking start page is rejected; session save skips start page
+                (with-current-buffer start-buf
+                  (should-error (egfx-browser-bookmark-toggle) :type 'user-error)
+                  (should (= (egfx-browser-session-save "tmp-empty") 0)))
+                ;; Calling `egfx-browser' again switches to existing tab without opening another
+                (let ((other (get-buffer-create "*egfx-browser-test-scratch*")))
+                  (unwind-protect
+                      (progn
+                        (switch-to-buffer other)
+                        (should (eq (egfx-browser) start-buf))
+                        (should (= (length (egfx-browser--all-buffers)) 1)))
+                    (when (buffer-live-p other) (kill-buffer other))))
+                ;; Prefix arg (`C-u') opens a fresh start-page tab
+                (let ((second (egfx-browser '(4))))
+                  (should (buffer-live-p second))
+                  (should-not (eq second start-buf))
+                  (should (equal (plist-get (egfx-browser-state second) :url) "about:start"))
+                  (kill-buffer second))
+                ;; `egfx-browser-edit-url' starts with empty initial text on start page
+                (let ((seen-init :unset))
+                  (cl-letf (((symbol-function 'read-string)
+                             (lambda (_p &optional init &rest _)
+                               (setq seen-init init)
+                               "")))
+                    (with-current-buffer start-buf
+                      (egfx-browser-edit-url))
+                    (should (equal seen-init ""))))
+                ;; Bridge `egfx:start:open-bg:' opens background tab; foreign pages are blocked
+                (with-current-buffer start-buf
+                  (egfx-browser--handle-web-message "egfx:start:open-bg:https://bg.example/"))
+                (let ((bg-buf (cl-find-if
+                               (lambda (b)
+                                 (equal (plist-get (egfx-browser-state b) :url)
+                                        "https://bg.example/"))
+                               (egfx-browser--all-buffers))))
+                  (should (buffer-live-p bg-buf))
+                  (with-current-buffer bg-buf
+                    ;; Must ignore spoofed `egfx:start:*' from non-start URL
+                    (egfx-browser--handle-web-message "egfx:start:open:https://evil.example/")
+                    (should (equal egfx-browser--url "https://bg.example/")))
+                  (kill-buffer bg-buf))
+                ;; Bridge `egfx:start:restore' restores saved tabs and closes sole empty start tab
+                (with-current-buffer start-buf
+                  (egfx-browser--handle-web-message "egfx:start:restore"))
+                (should-not (buffer-live-p start-buf))
+                (let ((urls (mapcar (lambda (b) (plist-get (egfx-browser-state b) :url))
+                                    (egfx-browser--ordered-tabs))))
+                  (should (= (length urls) 2))
+                  (should (member "https://alpha.example/one" urls))
+                  (should (member "https://beta.example/two" urls))))
+            (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers)))))
+
+        ;; 2. `M' session menu exposes `r'/`v'/`l'/`X' with zero collisions,
+        ;;    and single-session interactive `egfx-browser-session-restore' needs no prompt.
+        (let ((layout-str (format "%S" (get 'egfx-browser-session-menu 'transient--layout))))
+          (should (string-match-p "egfx-browser-session-restore" layout-str))
+          (should (string-match-p "egfx-browser-session-save" layout-str))
+          (should (string-match-p "egfx-browser-session-list" layout-str))
+          (should (string-match-p "egfx-browser-session-delete" layout-str)))
+        (let ((toast-buf (car (egfx-browser--session-toast-render 2 #'ignore 38))))
+          (unwind-protect
+              (with-current-buffer toast-buf
+                (should (string-match-p "M r" (buffer-string))))
+            (when (buffer-live-p toast-buf) (kill-buffer toast-buf))))
+        (egfx-browser-session-delete "tmp-empty")
+        (let ((prompted nil))
+          (cl-letf (((symbol-function 'completing-read)
+                     (lambda (&rest _) (setq prompted t) "default")))
+            (let ((start-only (egfx-browser)))
+              (should (buffer-live-p start-only))
+              (call-interactively #'egfx-browser-session-restore)
+              (should-not prompted)
+              (should-not (buffer-live-p start-only))
+              (should (= (length (egfx-browser--ordered-tabs)) 2))
+              (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers))))))))))
+
 (ert-deftest egfx-browser-test-kernel-capability-gate-and-fallback-upgrade ()
   "Verify Issue #33 root fixes: capability gating before Quick Action recording,
 Python fallback upgrade detection, and `egfx-browser-doctor' kernel reporting."
@@ -5184,6 +5306,228 @@ Python fallback upgrade detection, and `egfx-browser-doctor' kernel reporting."
                   (ignore-errors (delete-directory tmp-pkg t)))))
           (when (buffer-live-p buf) (kill-buffer buf))
           (when (buffer-live-p priv-buf) (kill-buffer priv-buf)))))))
+
+(ert-deftest egfx-browser-test-scratch-session-gc-and-start-close-preserves-default ()
+  "Verify dead `scratch-<pid>' sessions are pruned/hidden and closing empty start page keeps `default'."
+  (egfx-browser-test--with-profile
+    (let* ((dead-sid "scratch-99999999")
+           (live-sid (format "scratch-%d" (emacs-pid)))
+           (b1 (egfx-browser-open "https://keep-me.example/1"))
+           (b2 (egfx-browser-open "https://keep-me.example/2")))
+      (should (= (egfx-browser-session-save "default") 2))
+      (should (= (egfx-browser-session-save dead-sid) 2))
+      (should (= (egfx-browser-session-save live-sid) 2))
+      (kill-buffer b1)
+      (kill-buffer b2)
+      ;; Simulate a v4 session with 0 tabs that still had a stale v3 `sessions' row
+      (egfx-browser--store-v4-ensure-session "remote:ghost" "remote:ghost" "named" "")
+      (when-let* ((db (egfx-browser--store-db)))
+        (sqlite-execute
+         db
+         "INSERT OR REPLACE INTO sessions
+            (name, position, url, title, zoom, pinned, scroll_x, scroll_y, active, profile, saved_at)
+          VALUES ('remote:ghost', 0, 'https://ghost.example/', 'Ghost', 1.0, 0, 0, 0, 1, 'default', 1.0)"))
+      ;; 1. Listing sessions prunes dead `scratch-<pid>', hides live `scratch-<pid>',
+      ;;    and refuses to resurrect 0-tab v4 sessions from legacy `sessions' rows.
+      (let ((names (egfx-browser--store-session-names))
+            (all-with-scratch (egfx-browser--store-session-names t)))
+        (should (equal names '("default")))
+        (should-not (member dead-sid all-with-scratch))
+        (should (member live-sid all-with-scratch))
+        (should (null (egfx-browser--store-session-load "remote:ghost")))
+        (should (null (egfx-browser--store-session-load dead-sid))))
+      ;; 2. `egfx-browser--session-on-kill-emacs' removes active ephemeral `scratch-<pid>'
+      (let ((egfx-browser--active-session-id live-sid)
+            (egfx-browser--exiting-emacs nil))
+        (egfx-browser--session-on-kill-emacs)
+        (should-not (member live-sid (egfx-browser--store-session-names t))))
+      ;; 3. Closing a sole empty `about:start' tab never wipes saved `default' session
+      (let ((egfx-browser-home-url "about:start")
+            (egfx-browser--active-session-id "default")
+            (egfx-browser--force-continuous-autosave t)
+            (egfx-browser--exiting-emacs nil))
+        (let ((start-buf (egfx-browser)))
+          (should (buffer-live-p start-buf))
+          (egfx-browser--close-buffer start-buf)
+          (should-not (buffer-live-p start-buf))
+          (should (= (length (egfx-browser--store-session-load "default")) 2)))))))
+
+(ert-deftest egfx-browser-test-session-remote-isolation-and-restore-semantics ()
+  "Verify strict isolation between local sessions and federated `remote:*' hosts:
+1. `remote:*' workspaces are excluded from `egfx-browser-session-list' and `M r'
+   (`egfx-browser-session-restore') while remaining available to `M S' (`session-switch').
+2. Restoring a different local session via `egfx-browser-session-restore' switches
+   workspaces cleanly instead of appending tabs into the current session, and never
+   steals `tab_id' rows from the source session.
+3. Restoring a `remote:*' session via `egfx-browser-session-restore' is rejected;
+   interactive `egfx-browser-session-switch' on `remote:*' delegates to
+   `egfx-browser-remote-connect'.
+4. SQLite WAL refuses to persist `remote-*' profile tabs into local sessions or
+   hijack `tab_id's owned by another session, and `remote:*' keeps `scope = \"remote\"'.
+5. `about:start' never falls back from an empty remote or named workspace to \"default\"."
+  (egfx-browser-test--with-profile
+    (let ((egfx-browser-auto-save-session t)
+          (egfx-browser--force-continuous-autosave t))
+      ;; Seed two local sessions (`default' and `work') plus one remote workspace (`remote:lightos')
+      (let ((d1 (egfx-browser-open "https://local-a.example/"))
+            (d2 (egfx-browser-open "https://local-b.example/")))
+        (should (buffer-live-p d1))
+        (should (buffer-live-p d2))
+        (should (= (egfx-browser-session-save "default") 2)))
+      (egfx-browser-session-switch "work")
+      (let ((w1 (egfx-browser-open "https://work-only.example/")))
+        (should (buffer-live-p w1))
+        (should (= (egfx-browser-session-save "work") 1)))
+      (egfx-browser-session-switch "remote:lightos")
+      (let ((r1 (egfx-browser-open "https://remote-bili.example/")))
+        (with-current-buffer r1
+          (should (equal egfx-browser--profile-name "remote-lightos")))
+        (egfx-browser--session-flush-now "remote:lightos")
+        ;; Verify `remote:lightos' persists with canonical `scope = "remote"'
+        (let ((meta (cl-find-if (lambda (s)
+                                  (equal (plist-get s :session-id) "remote:lightos"))
+                                (egfx-browser--store-v4-list-sessions))))
+          (should meta)
+          (should (equal (plist-get meta :scope) "remote")))
+        ;; Cannot manually save a local snapshot or fork while attached to a remote host
+        (should-error (egfx-browser-session-save "bad-local") :type 'user-error)
+        (should-error (egfx-browser-session-fork "bad-fork") :type 'user-error)
+        ;; Simulate fresh Emacs attached to `remote:lightos' with 0 mounted buffers
+        ;; while 1 cached remote tab exists on disk.
+        (let ((egfx-browser--switching-session t))
+          (kill-buffer r1)))
+
+      ;; Switching away from 0-buffer `remote:lightos' back to `default' MUST preserve
+      ;; `remote:lightos' on disk (never wipe its cached remote tabs).
+      (egfx-browser-session-switch "default")
+      (should (= (length (egfx-browser--store-session-load "remote:lightos")) 1))
+      (should (= (length (egfx-browser--ordered-tabs)) 2))
+
+      ;; 1. `session-list' and default `store-session-names' exclude `remote:lightos';
+      ;;    `include-remote = t' includes it for workspace switching (`M S').
+      (let ((local-names (egfx-browser-session-list))
+            (all-names (egfx-browser--store-session-names nil t)))
+        (should (member "default" local-names))
+        (should (member "work" local-names))
+        (should-not (member "remote:lightos" local-names))
+        (should (member "remote:lightos" all-names)))
+
+      ;; 2. `egfx-browser-session-restore' rejects `remote:*' and `session-save' rejects `remote:*'
+      (should-error (egfx-browser-session-restore "remote:lightos") :type 'user-error)
+      (should-error (egfx-browser-session-save "remote:other") :type 'user-error)
+      (should-error (egfx-browser-session-fork "remote:other") :type 'user-error)
+
+      ;; 3. Restoring a DIFFERENT local session (`work') while `default' is open switches
+      ;;    cleanly (isolated) without mixing `default' tabs or stealing `tab_id's.
+      (let ((restored (egfx-browser-session-restore "work")))
+        (should (equal (egfx-browser--active-session) "work"))
+        (should (= (length restored) 1))
+        (should (equal (mapcar (lambda (b) (plist-get (egfx-browser-state b) :url))
+                               (egfx-browser--ordered-tabs))
+                       '("https://work-only.example/")))
+        ;; `default' and `remote:lightos' remain completely intact on disk
+        (should (= (length (egfx-browser--store-session-load "default")) 2))
+        (should (= (length (egfx-browser--store-session-load "remote:lightos")) 1)))
+
+      ;; 4. Restoring the SAME local session (`default') when 1 of its tabs is open restores
+      ;;    only the missing tab in background without duplicating open tabs.
+      (egfx-browser-session-switch "default")
+      (let ((to-close (cl-find-if (lambda (b)
+                                    (equal (plist-get (egfx-browser-state b) :url)
+                                           "https://local-b.example/"))
+                                  (egfx-browser--ordered-tabs))))
+        (should (buffer-live-p to-close))
+        ;; Save `default' with both URLs, then kill one without autosave wiping disk
+        (let ((egfx-browser--switching-session t))
+          (kill-buffer to-close))
+        (should (= (length (egfx-browser--ordered-tabs)) 1))
+        (let ((added (egfx-browser-session-restore "default")))
+          (should (= (length added) 1))
+          (should (equal (plist-get (egfx-browser-state (car added)) :url)
+                         "https://local-b.example/"))
+          (should (= (length (egfx-browser--ordered-tabs)) 2))))
+
+      ;; 5. Interactive `egfx-browser-session-switch' to `remote:lightos' delegates to
+      ;;    `egfx-browser-remote-connect' (full tunnel + vault + Mesh sync).
+      (let ((connect-args nil))
+        (cl-letf (((symbol-function 'egfx-browser-remote-connect)
+                   (lambda (host &optional url rsess)
+                     (interactive)
+                     (setq connect-args (list host url rsess))
+                     'delegated)))
+          (should (eq (funcall-interactively #'egfx-browser-session-switch "remote:lightos")
+                      'delegated))
+          (should (equal connect-args '("lightos" nil "default")))))
+
+      ;; 6. SQLite storage layer refuses both `remote-*' profile leakage into `default'
+      ;;    and cross-session `tab_id' theft.
+      (let* ((rem-entry (car (egfx-browser--store-session-load "remote:lightos")))
+             (rem-tid (plist-get rem-entry :tab-id))
+             (work-entry (car (egfx-browser--store-session-load "work")))
+             (work-tid (plist-get work-entry :tab-id)))
+        (should (stringp rem-tid))
+        (should (stringp work-tid))
+        (egfx-browser--store-v4-sync-tabs
+         "default"
+         (list (list :tab-id "tab_local_keep" :url "https://local-keep.example/"
+                     :title "Local" :profile "default" :active t)
+               ;; Attempt to sneak a `remote-lightos' tab into `default'
+               (list :tab-id rem-tid :url "https://remote-bili.example/"
+                     :title "Remote Bili" :profile "remote-lightos")
+               ;; Attempt to pass `work''s `tab_id' with a local profile into `default'
+               (list :tab-id work-tid :url "https://work-copy.example/"
+                     :title "Work Copy" :profile "default")))
+        (let ((def-tabs (egfx-browser--store-session-load "default"))
+              (rem-tabs (egfx-browser--store-session-load "remote:lightos"))
+              (work-tabs (egfx-browser--store-session-load "work")))
+          ;; `remote-lightos' entry was stripped from `default'
+          (should (= (length def-tabs) 2))
+          (should-not (cl-some (lambda (e) (equal (plist-get e :profile) "remote-lightos"))
+                               def-tabs))
+          ;; Neither `remote:lightos' nor `work' had its `tab_id' stolen!
+          (should (= (length rem-tabs) 1))
+          (should (equal (plist-get (car rem-tabs) :tab-id) rem-tid))
+          (should (= (length work-tabs) 1))
+          (should (equal (plist-get (car work-tabs) :tab-id) work-tid))
+          (should-not (cl-some (lambda (e) (equal (plist-get e :tab-id) work-tid))
+                               def-tabs)))
+        ;; Even if a legacy dirty `remote-*' row exists directly inside SQLite under
+        ;; `default', loading `default' strips it on read so it never resurrects locally.
+        (when-let* ((db (egfx-browser--store-db)))
+          (sqlite-execute
+           db
+           "INSERT OR REPLACE INTO session_tabs
+              (tab_id, session_id, position, url, title, profile, pinned, zoom,
+               scroll_x, scroll_y, scroll_ratio, muted, host_mode, owner_client,
+               act_state, act_kind, act_msg, need_human, updated_at)
+            VALUES ('tab_legacy_dirty', 'default', 99, 'https://leaked-remote.example/',
+                    'Leaked', 'remote-lightos', 0, 1.0, 0, 0, 0.0, 0,
+                    'embedded', '', 'idle', '', '', 0, 1.0)")
+          (let ((loaded (egfx-browser--store-session-load "default")))
+            (should-not (cl-some (lambda (e) (equal (plist-get e :tab-id) "tab_legacy_dirty"))
+                                 loaded)))))
+
+      ;; 7. `about:start' on an empty remote or empty named workspace NEVER falls back to `default'
+      (egfx-browser-session-switch "remote:emptybox")
+      (should (null (egfx-browser--start-restorable-session)))
+      (egfx-browser-session-switch "empty-local-ws")
+      (should (null (egfx-browser--start-restorable-session)))
+
+      ;; 8. Switching from `remote:lightos' to local `work' syncs Mesh node back to `local'
+      ;;    without `egfx-browser--on-mesh-node-changed' bouncing the session back to `default'.
+      (let ((mesh-node "lightos"))
+        (cl-letf (((symbol-function 'egfx-mesh-current-node) (lambda () mesh-node))
+                  ((symbol-function 'egfx-mesh-set-active-node)
+                   (lambda (n)
+                     (setq mesh-node n)
+                     (egfx-browser--on-mesh-node-changed n))))
+          (egfx-browser-session-switch "remote:lightos")
+          (should (equal mesh-node "lightos"))
+          (egfx-browser-session-switch "work")
+          (should (equal mesh-node "local"))
+          (should (equal (egfx-browser--active-session) "work"))))
+
+      (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers))))))
 
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

@@ -153,7 +153,8 @@ external OS browser when native `egfx-browser' hosting is unavailable (outside
          (can-embed (or (eq egfx-default-backend 'mock)
                         (egfx-browser-available-p))))
     (cond
-     ((functionp action)
+     ((and (functionp action)
+           (not (memq action '(egfx-browser external background private))))
       (funcall action url new-window))
      ((or (eq action 'external) (not can-embed))
       (egfx-browser--external-open-url url new-window))

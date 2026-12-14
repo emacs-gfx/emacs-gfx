@@ -26,6 +26,8 @@
 (declare-function egfx-browser-goto "egfx-browser-app" (url-or-query))
 (declare-function egfx-browser-state "egfx-browser-app" (&optional buffer))
 (declare-function egfx-browser--tab-history-entries "egfx-browser-app" ())
+(declare-function egfx-browser--start-page-url-p "egfx-browser-start" (url))
+(declare-function egfx-browser--start-page-refresh-all "egfx-browser-start" ())
 (declare-function egfx-browser--client-memory-search-fast "egfx-browser-client"
                   (query &optional limit))
 
@@ -72,7 +74,9 @@
                           (not (equal (tabulated-list-get-id) saved-id)))
                 (forward-line 1))))))))
   (when (fboundp 'egfx-browser--hub-notify-changed)
-    (egfx-browser--hub-notify-changed 'bookmarks)))
+    (egfx-browser--hub-notify-changed 'bookmarks))
+  (when (fboundp 'egfx-browser--start-page-refresh-all)
+    (egfx-browser--start-page-refresh-all)))
 
 (defvar egfx-browser-bookmarks-mode-map
   (let ((map (make-sparse-keymap)))
@@ -151,8 +155,10 @@ With prefix argument EDIT, open the interactive metadata editor instead."
     (let* ((st (egfx-browser-state))
            (url (or (plist-get st :url) ""))
            (ttl (or (plist-get st :title) "")))
-      (when (string-empty-p url)
-        (user-error "No URL in current browser buffer"))
+      (when (or (string-empty-p url)
+                (and (fboundp 'egfx-browser--start-page-url-p)
+                     (egfx-browser--start-page-url-p url)))
+        (user-error "Cannot bookmark the built-in start page"))
       (if (egfx-browser--store-bookmark-p url)
           (progn
             (egfx-browser--store-bookmark-delete url)

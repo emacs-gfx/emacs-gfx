@@ -67,6 +67,10 @@ Build prerequisites:
 
 ```elisp
 (require 'egfx-browser)
+;; Open or switch to egfx-browser directly (offline start page, no URL prompt):
+;; M-x egfx-browser RET  (C-u M-x egfx-browser opens a fresh start-page tab)
+(egfx-browser)
+;; Or open a specific URL directly:
 (egfx-browser-open "https://emacs-gfx.github.io")
 ;; Open local PDF, HTML (e.g., Org export), images, or files directly:
 ;; M-x egfx-browser-open-file RET  (or `G o', or pass a file path to `egfx-browser-open')

@@ -10,9 +10,9 @@
 
 | 功能域 | 能做什么 | 快捷键入口 | 核心公开命令 | 关键配置变量 |
 | --- | --- | --- | --- | --- |
-| 打开与导航 | 智能 Omnibar、编辑 URL、前进后退、强刷、停止、翻页 | `o` / `O` / `l` / `r` / `L` / `g` / `S` / `[[` / `]]` | `egfx-browser-open`, `egfx-browser-goto`, `egfx-browser-reload` | `egfx-browser-home-url`, `egfx-browser-search-engines` |
+| 打开与导航 | 免输链接一键启动 + 内置离线起始页、智能 Omnibar、编辑 URL、前进后退、强刷、停止、翻页 | `M-x egfx-browser`, `o` / `O` / `l` / `r` / `L` / `g` / `S` / `[[` / `]]` | `egfx-browser`, `egfx-browser-open`, `egfx-browser-goto`, `egfx-browser-reload` | `egfx-browser-home-url`, `egfx-browser-search-engines` |
 | 可配置多 Tab 展示 | 顶部严格单行 + 五种可切换风格（紧凑 / 固定等宽 / 侧边栏 / 悬浮卡 / 极简） | 点击侧边栏/`[N ▾]`/标签；`v`, `s-b`, `M y`, `s-1..9`, `C-<tab>`, `] t`, `[ t`, `V` | `egfx-browser-tabs`, `egfx-browser-sidebar-toggle`, `egfx-browser-tabs-popover`, `egfx-browser-tab-style-set`, `egfx-browser-tab-next`, `egfx-browser-tab-select` | `egfx-browser-tab-style`, `egfx-browser-sidebar-width`, `egfx-browser-sidebar-side`, `egfx-browser-tab-max-width` |
-| 标签生命周期与会话 | 后台懒加载、复制、固定、休眠省内存、撤销关闭、崩溃零丢页 WAL 会话、切换与分叉、24/7 远程浏览器服务 | `T`, `c`, `x`, `z`, `u`, `q`, `Q`, `M`（`s/r/l/d/S/f/c/x/O/e/g`） | `egfx-browser-suspend`, `egfx-browser-toggle-pin`, `egfx-browser-session-save`, `egfx-browser-session-restore`, `egfx-browser-session-switch`, `egfx-browser-session-fork`, `egfx-browser-remote-connect` | `egfx-browser-auto-save-session`, `egfx-browser-session-scope`, `egfx-browser-restore-form-drafts`, `egfx-browser-auto-suspend-minutes`, `egfx-browser-closed-tabs-max` |
+| 标签生命周期与会话 | 后台懒加载、复制、固定、休眠省内存、撤销关闭、崩溃零丢页 WAL 会话、切换与分叉、24/7 远程浏览器服务 | `T`, `c`, `x`, `z`, `u`, `q`, `Q`, `M`（`r/v/l/X/S/f/c/x/F/D/e/g`） | `egfx-browser-suspend`, `egfx-browser-toggle-pin`, `egfx-browser-session-save`, `egfx-browser-session-restore`, `egfx-browser-session-switch`, `egfx-browser-session-fork`, `egfx-browser-remote-connect` | `egfx-browser-auto-save-session`, `egfx-browser-session-scope`, `egfx-browser-restore-form-drafts`, `egfx-browser-auto-suspend-minutes`, `egfx-browser-closed-tabs-max` |
 | 分布式运行时内核与 CLI | Rust L0-L4 网页运行时内核（`ps`/`bg`/`fg` 进程托管、`FTS5` 全文记忆库、双周期抗噪语义守望者、`WebSyscall` 接口编译器）、显式 Remote Control 门禁与 `need=human` 人机接力 | `C-c C-c`, `M`（`R/B/P/g/j//=/w/W/a/A`） | `egfx-browser-process-list`, `egfx-browser-process-bg`, `egfx-browser-process-fg`, `egfx-browser-memory-search`, `egfx-browser-memory-diff`, `egfx-browser-watch-add`, `egfx-browser-watch-list`, `egfx-browser-syscall-record`, `egfx-browser-syscall-run`, `egfx-browser-remote-control-toggle`, `egfx-browser-server-status` | `egfx-browser-server-policy`, `egfx-browser-remote-control`, `egfx-browser-memory-auto-index`, `egfx-browser-client-label`, `egfx-browser-status-hook` |
 | 焦点与透传 | 无感自动切入输入框 + 原生 IME；给网页让出单键快捷键 | 自动切换；`i`/`M-i` 进输入框；`C-z` 透传；`ESC`/`C-g` 返回 | `egfx-browser-focus-input`, `egfx-browser-toggle-passthrough`, `egfx-browser-focus-emacs` | `egfx-browser-auto-focus` |
 | 键盘浏览与查找 | 无鼠标 Link Hints、滚动、缩放、计数页内查找 | `f`, `F`, `y f`, `j/k/SPC`, `+/-`/`0`, `/`, `N`/`P` | `egfx-browser-hint-follow`, `egfx-browser-find`, `egfx-browser-zoom-in` | `egfx-browser-hint-chars`, `egfx-browser-hints-on-scroll`, `egfx-browser-zoom-step` |
@@ -159,7 +159,7 @@
 
 | 前缀与连按 | 命令 | 说明 |
 | --- | --- | --- |
-| `M s` / `M r` / `M l` / `M d` | `session-save` / `restore` / `list` / `delete` | 保存、懒恢复、列出、删除全局标签会话（跨 Profile 的 URL 布局） |
+| `M S` / `M r` / `M v` / `M l` / `M X` | `session-switch` / `restore` / `save` / `list` / `delete` | 隔离切换工作区（选 `remote:*` 自动走远程连接），或恢复/保存/列出/删除本地标签会话（不混开、不串表） |
 | `A c` / `A x` / `A D` | `site-cookies` / `clear-site-data` / `forget-site` | 检视当前站 Cookie（含 `HttpOnly`）与存储 / 清除单站数据 / 遗忘单站（数据+历史+覆写） |
 | `A X` | `clear-data` | 按类型与时间清理当前 Profile 全部浏览数据 |
 | `A a` / `A t` / `A i` / `A s` | `adblock-toggle-site` / `toggle` / `import-file` / `status` | 单站暂停广告拦截 / 全局开关 / 导入规则文件 / 查看状态 |
@@ -227,8 +227,8 @@
 
 标签会话（Tab Sessions）记录的是一组打开的标签页 URL、固定状态与各自所属 Profile（全局可见，与网页登录态 Cookie / Auth Session 相互独立）。
 
-- **自动保存**：`egfx-browser-auto-save-session` 默认开启，退出 Emacs 时自动把所有非无痕标签保存到 `"default"` 会话；下次启动运行 `M r` 选 `default` 即可恢复，且**只立即加载当前活动页，其余标签全部懒挂载，打开几十个标签也不卡不占内存**。
-- **按项目存多组标签**：例如查资料开了 8 个网页，按 `M s` 存为 `"research"`；切走做别的后，无论当前激活哪个 Profile，随时按 `M r` 选 `"research"` 都能一键找回。
+- **自动保存**：`egfx-browser-auto-save-session` 默认开启，退出 Emacs 时自动把所有非无痕标签保存到 `"default"` 会话；下次启动按 `M r`（仅一个保存会话时免确认直达）或在起始页点击「Restore」即可恢复，且**只立即加载当前活动页，其余标签全部懒挂载，打开几十个标签也不卡不占内存**。
+- **按项目存多组标签**：例如查资料开了 8 个网页，按 `M v` 存为 `"research"`；切走做别的后，无论当前激活哪个 Profile，随时按 `M r` 选 `"research"` 都能一键找回。
 - **手动/自动休眠**：对占内存的后台网页按 `z` 立即释放原生 WebView 进程（保留 URL、标题、缩放和滚动位置，切回或按 `g` 秒醒）；或配置 `(setq egfx-browser-auto-suspend-minutes 30)` 自动休眠超过 30 分钟未看的非固定静音标签。
 
 ### 4.3 原生广告与追踪拦截（`A`）

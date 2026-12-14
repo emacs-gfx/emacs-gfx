@@ -10,9 +10,9 @@ This manual is structured for both **human users** and **AI agents**: start with
 
 | Domain | Capabilities | Keys | Public Entry Commands | Key `defcustom` Variables |
 | --- | --- | --- | --- | --- |
-| Open & Navigate | Smart Omnibar, URL edit, back/forward, hard reload, stop, pagination | `o`, `O`, `l`, `r`, `L`, `g`, `S`, `[[`, `]]` | `egfx-browser-open`, `egfx-browser-goto`, `egfx-browser-reload` | `egfx-browser-home-url`, `egfx-browser-search-engines` |
+| Open & Navigate | Direct launch + built-in offline start page, smart Omnibar, URL edit, back/forward, hard reload, stop, pagination | `M-x egfx-browser`, `o`, `O`, `l`, `r`, `L`, `g`, `S`, `[[`, `]]` | `egfx-browser`, `egfx-browser-open`, `egfx-browser-goto`, `egfx-browser-reload` | `egfx-browser-home-url`, `egfx-browser-search-engines` |
 | Configurable Tab UI | Single-row top bar + 5 switchable styles (`compact`, `fixed`, `sidebar`, `popover`, `none`) + live fuzzy search | Click sidebar/`[N ▾]`/tab; `v`, `s-b`, `M y`, `s-1..9`, `C-<tab>`, `] t`, `[ t`, `V` | `egfx-browser-tabs`, `egfx-browser-sidebar-toggle`, `egfx-browser-tabs-popover`, `egfx-browser-tab-style-set`, `egfx-browser-tab-next`, `egfx-browser-tab-select` | `egfx-browser-tab-style`, `egfx-browser-sidebar-width`, `egfx-browser-sidebar-side`, `egfx-browser-tab-max-width`, `egfx-browser-popover-auto-search` |
-| Tab Lifecycle & Sessions | Background lazy tabs, duplicate, pin, RAM hibernation, undo close, crash-safe WAL sessions, switch/fork, 24/7 Remote Browser Server | `T`, `c`, `x`, `z`, `u`, `q`, `Q`, `M` (`s/r/l/d/S/f/c/x/O/e/g`) | `egfx-browser-suspend`, `egfx-browser-toggle-pin`, `egfx-browser-session-save`, `egfx-browser-session-restore`, `egfx-browser-session-switch`, `egfx-browser-session-fork`, `egfx-browser-remote-connect` | `egfx-browser-auto-save-session`, `egfx-browser-session-scope`, `egfx-browser-restore-form-drafts`, `egfx-browser-auto-suspend-minutes`, `egfx-browser-closed-tabs-max` |
+| Tab Lifecycle & Sessions | Background lazy tabs, duplicate, pin, RAM hibernation, undo close, crash-safe WAL sessions, switch/fork, 24/7 Remote Browser Server | `T`, `c`, `x`, `z`, `u`, `q`, `Q`, `M` (`r/v/l/X/S/f/c/x/F/D/e/g`) | `egfx-browser-suspend`, `egfx-browser-toggle-pin`, `egfx-browser-session-save`, `egfx-browser-session-restore`, `egfx-browser-session-switch`, `egfx-browser-session-fork`, `egfx-browser-remote-connect` | `egfx-browser-auto-save-session`, `egfx-browser-session-scope`, `egfx-browser-restore-form-drafts`, `egfx-browser-auto-suspend-minutes`, `egfx-browser-closed-tabs-max` |
 | Broker, Kernel CLI & Human Relay | Rust L0-L4 Web Runtime Kernel (`ps`/`bg`/`fg`, `FTS5` Web Memory, 24/7 Semantic Watchers, WebSyscall compiler), opt-in Remote Control gate, `need=human` relay | `C-c C-c`, `M` (`R/B/P/g/j//=/w/W/a/A`) | `egfx-browser-process-list`, `egfx-browser-process-bg`, `egfx-browser-process-fg`, `egfx-browser-memory-search`, `egfx-browser-memory-diff`, `egfx-browser-watch-add`, `egfx-browser-watch-list`, `egfx-browser-syscall-record`, `egfx-browser-syscall-run`, `egfx-browser-remote-control-toggle`, `egfx-browser-server-status` | `egfx-browser-server-policy`, `egfx-browser-remote-control`, `egfx-browser-memory-auto-index`, `egfx-browser-client-label`, `egfx-browser-status-hook` |
 | Focus & Passthrough | Automatic input focus + native OS IME; single-key web-app passthrough | Automatic; `i`/`M-i` input; `C-z` passthrough; `ESC`/`C-g` exit | `egfx-browser-focus-input`, `egfx-browser-toggle-passthrough`, `egfx-browser-focus-emacs` | `egfx-browser-auto-focus` |
 | Keyboard Browsing & Find | Prefix-free Link Hints, scrolling, per-origin zoom, counted in-page find | `f`, `F`, `y f`, `j/k/SPC`, `+/-`/`0`, `/`, `N`/`P` | `egfx-browser-hint-follow`, `egfx-browser-find`, `egfx-browser-zoom-in` | `egfx-browser-hint-chars`, `egfx-browser-hints-on-scroll`, `egfx-browser-zoom-step` |
@@ -154,7 +154,7 @@ Every browser window keeps **strictly one top toolbar row** (`header-line-format
 
 | Keys | Command | Description |
 | --- | --- | --- |
-| `M s` / `M r` / `M l` / `M d` | `session-save` / `restore` / `list` / `delete` | Save, lazily restore, list, or delete global tab sessions (URL layout across profiles) |
+| `M S` / `M r` / `M v` / `M l` / `M X` | `session-switch` / `restore` / `save` / `list` / `delete` | Switch isolated workspaces (delegating `remote:*` to `remote-connect`), or restore/save/list/delete local tab sessions without mixing workspaces |
 | `A c` / `A x` / `A D` | `site-cookies` / `clear-site-data` / `forget-site` | Inspect site cookies (incl. `HttpOnly`) & storage / clear this site data / forget site (data + history + overrides) |
 | `A X` | `clear-data` | Clear browsing data across the active profile by scope & time |
 | `A a` / `A t` / `A i` / `A s` | `adblock-toggle-site` / `toggle` / `import-file` / `status` | Pause site adblock / toggle global / import EasyList / status |
@@ -212,8 +212,8 @@ To hand off authenticated sessions logged into `egfx-browser` to Playwright, Pup
 
 Tab Sessions record open tab URLs, pinned state, and per-tab profile names globally (independent of login cookies/auth sessions, which live inside each Profile's OS WebView store).
 
-- When `egfx-browser-auto-save-session` is non-nil (default), exiting Emacs saves open non-private tabs to `"default"`. Run `M r` to restore lazily (only the active tab mounts immediately).
-- Save topic-specific tab groups with `M s` (e.g. `"work"`, `"reading"`), inspect with `M l`, remove with `M d`. All saved sessions stay visible regardless of the active profile.
+- When `egfx-browser-auto-save-session` is non-nil (default), exiting Emacs saves open non-private tabs to `"default"`. Press `M r` (restores immediately without prompting when only one saved session exists) or click Restore on the built-in start page to restore lazily (only the active tab mounts immediately).
+- Save topic-specific tab groups with `M v` (e.g. `"work"`, `"reading"`), inspect with `M l`, remove with `M X`. All saved sessions stay visible regardless of the active profile.
 - Press `z` to release a tab's WebView process immediately (revisit or press `g` to wake), or set `egfx-browser-auto-suspend-minutes` to automatically suspend idle hidden tabs.
 
 ### 4.3 Site Data Inspection, Per-Site & Profile Cleanup, Adblock & Network (`A`, `I`)

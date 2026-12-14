@@ -38,6 +38,8 @@
 (declare-function egfx-browser--safe-css-color "egfx-browser-app" (color fallback))
 (declare-function egfx-browser-eval-js "egfx-browser-app" (script &optional callback))
 (declare-function egfx-browser-open "egfx-browser-app" (&optional url-or-query other-window))
+(declare-function egfx-browser--start-page-url-p "egfx-browser-start" (url))
+(declare-function egfx-browser--start-page-refresh-all "egfx-browser-start" ())
 
 ;; ---------------------------------------------------------------------------
 ;; Customization Variables
@@ -980,10 +982,12 @@ any setting whose signature changed (or all settings when FORCE is non-nil)."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (when (and (derived-mode-p 'egfx-browser-mode) egfx-browser--canvas)
-        (let* ((scheme (egfx-browser--dark-mode-effective buffer))
+        (let* ((start-p (and (fboundp 'egfx-browser--start-page-url-p)
+                             (egfx-browser--start-page-url-p egfx-browser--url)))
+               (scheme (egfx-browser--dark-mode-effective buffer))
                (base-scheme (egfx-browser--dark-mode-base buffer))
                (active-eng (egfx-browser--dark-mode-effective-engine))
-               (engine (if (eq scheme 'dark) active-eng 'native))
+               (engine (if (and (eq scheme 'dark) (not start-p)) active-eng 'native))
                (dk-opts (egfx-browser--dark-mode-opts-alist))
                (font-on (egfx-browser--font-override-effective buffer))
                (font-cfg (egfx-browser--font-config-alist font-on))
@@ -1110,6 +1114,8 @@ their native policy and `document-start' map.  Skips SKIP-BUFFER."
     (setq egfx-browser--chrome-palette-cache nil))
   (when (fboundp 'egfx-browser--refresh-all-chrome)
     (egfx-browser--refresh-all-chrome))
+  (when (fboundp 'egfx-browser--start-page-refresh-all)
+    (egfx-browser--start-page-refresh-all))
   (when (eq egfx-browser-color-scheme 'auto)
     (egfx-browser--enhance-sync-all t)))
 

@@ -60,6 +60,8 @@
 (declare-function egfx-browser--popover-close "egfx-browser-hub" ())
 (declare-function egfx-browser--hub-notify-changed "egfx-browser-hub" (section))
 (declare-function egfx-browser-tabs-popover "egfx-browser-hub" ())
+(declare-function egfx-browser--start-page-url-p "egfx-browser-start" (url))
+(declare-function egfx-browser--start-page-refresh-all "egfx-browser-start" ())
 
 (defcustom egfx-browser-tab-style 'compact
   "How `egfx-browser' presents open browser tabs without stacking top bars.
@@ -936,6 +938,12 @@ transient `help-echo' or focus events while button 1 remains held."
   "Close browser buffer BUF, switching visible windows to an adjacent tab."
   (when (buffer-live-p buf)
     (let* ((closing-priv (buffer-local-value 'egfx-browser--private buf))
+           (closing-url (or (buffer-local-value 'egfx-browser--url buf) ""))
+           (closing-ephemeral-page
+            (or (string-empty-p closing-url)
+                (string= closing-url "about:blank")
+                (and (fboundp 'egfx-browser--start-page-url-p)
+                     (egfx-browser--start-page-url-p closing-url))))
            (tabs (egfx-browser--ordered-tabs))
            (idx (cl-position buf tabs))
            (rest (delq buf (copy-sequence tabs)))
@@ -948,6 +956,7 @@ transient `help-echo' or focus events while button 1 remains held."
       (kill-buffer buf)
       (when (and (null rest)
                  (not closing-priv)
+                 (not closing-ephemeral-page)
                  (egfx-browser--continuous-autosave-active-p)
                  (not (bound-and-true-p egfx-browser--exiting-emacs))
                  (not egfx-browser--switching-session)
@@ -2207,8 +2216,9 @@ Prompts before closing a pinned tab unless FORCE (`C-u') is non-nil."
     (egfx-browser--tabs-refresh-buffer)))
 
 (defun egfx-browser-session-save (&optional name)
-  "Save all open `egfx-browser' tabs under session NAME (default \"default\").
-Return the number of saved tabs."
+  "Save open local `egfx-browser' tabs under session NAME (default \"default\").
+Remote host workspaces (`remote:*') sync automatically and are isolated from
+manual local snapshots.  Return the number of saved tabs."
   (interactive
    (list (let ((s (read-string "Save session name (default \"default\"): "
                                nil nil "default")))
@@ -2216,15 +2226,25 @@ Return the number of saved tabs."
   (let* ((sname (if (and (stringp name) (not (string-empty-p (string-trim name))))
                     (string-trim name)
                   "default"))
+         (cur-sid (egfx-browser--active-session))
          (cur (egfx-browser--active-browser-buffer))
          (bufs (egfx-browser--ordered-tabs))
          (entries nil))
+    (when (egfx-browser--store-remote-session-p sname)
+      (user-error "Cannot save manually into remote workspace \"%s\"; remote sessions sync automatically"
+                  sname))
+    (when (egfx-browser--store-remote-session-p cur-sid)
+      (user-error "Remote workspace \"%s\" syncs automatically; switch to a local session before saving a local snapshot"
+                  cur-sid))
     (dolist (b bufs)
       (let ((e (egfx-browser--buffer-session-entry b (eq b cur))))
         (when (and (not (plist-get e :private))
+                   (not (egfx-browser--store-remote-profile-p (plist-get e :profile)))
                    (stringp (plist-get e :url))
                    (not (string-empty-p (plist-get e :url)))
-                   (not (string= (plist-get e :url) "about:blank")))
+                   (not (string= (plist-get e :url) "about:blank"))
+                   (not (and (fboundp 'egfx-browser--start-page-url-p)
+                             (egfx-browser--start-page-url-p (plist-get e :url)))))
           (push e entries))))
     (let ((n (egfx-browser--store-session-save sname (nreverse entries))))
       (when (called-interactively-p 'any)
@@ -2249,7 +2269,9 @@ non-nil, skip entries whose URL is already open in a live non-private tab."
           (let ((u (buffer-local-value 'egfx-browser--url b)))
             (when (and (stringp u) (not (string-empty-p u)))
               (puthash u t existing))))))
-    (let* ((filtered
+    (let* ((scoped (egfx-browser--store-filter-entries-for-session
+                    (egfx-browser--active-session) entries))
+           (filtered
             (if skip-existing
                 (cl-remove-if
                  (lambda (e)
@@ -2258,8 +2280,8 @@ non-nil, skip entries whose URL is already open in a live non-private tab."
                                     (egfx-browser--normalize-target raw)
                                   raw)))
                      (or (gethash raw existing) (gethash norm existing))))
-                 entries)
-              entries))
+                 scoped)
+              scoped))
            (active-entry (unless background-only
                            (or (cl-find-if (lambda (e) (plist-get e :active)) filtered)
                                (car (last filtered)))))
@@ -2274,34 +2296,85 @@ non-nil, skip entries whose URL is already open in a live non-private tab."
       (nreverse restored))))
 
 (defun egfx-browser-session-restore (&optional name)
-  "Restore saved session NAME (default \"default\") with lazy background tabs.
-Only the active tab is mounted immediately; all other restored tabs mount
-lazily when first displayed.  Returns the list of restored buffers."
+  "Restore saved local session NAME (default \"default\") with strict isolation.
+When NAME matches the active session, restores any unopened saved tabs lazily
+\(closing a sole empty `about:start' tab).  When NAME names a different local
+session, performs an isolated workspace switch (`egfx-browser-session-switch')
+so tabs from different sessions never mix or overwrite each other.
+Remote host workspaces (`remote:*') are excluded and must be entered via
+`egfx-browser-remote-connect' (`M c') or `egfx-browser-session-switch' (`M S').
+When only a single saved local session exists and no prefix argument is
+supplied, restores it immediately without prompting.
+Returns the list of restored buffers."
   (interactive
    (let ((names (egfx-browser--store-session-names)))
      (unless names
-       (user-error "No saved browser sessions"))
-     (let ((def (if (member "default" names) "default" (car names))))
-       (list (completing-read (format "Restore session [%s]: " def)
-                              names nil t nil nil def)))))
+       (user-error "No saved local browser sessions"))
+     (let* ((cur (egfx-browser--active-session))
+            (def (cond ((member cur names) cur)
+                       ((member "default" names) "default")
+                       (t (car names)))))
+       (list (if (and (= (length names) 1) (not current-prefix-arg))
+                 def
+               (completing-read (format "Restore local session [%s]: " def)
+                                names nil t nil nil def))))))
   (let* ((sname (if (and (stringp name) (not (string-empty-p (string-trim name))))
                     (string-trim name)
-                  "default"))
-         (entries (egfx-browser--store-session-load sname)))
-    (unless entries
-      (user-error "No saved browser session named \"%s\"" sname))
-    (let ((restored (egfx-browser--restore-session-entries entries nil nil)))
-      (when (called-interactively-p 'any)
-        (message "Restored %d tab(s) from session \"%s\" (lazy background)"
-                 (length restored) sname))
-      restored)))
+                  "default")))
+    (when (egfx-browser--store-remote-session-p sname)
+      (user-error "Remote workspace \"%s\" is isolated; use `egfx-browser-remote-connect' (M c) or `egfx-browser-session-switch' (M S)"
+                  sname))
+    (let ((entries (egfx-browser--store-session-load sname)))
+      (unless entries
+        (user-error "No saved browser session named \"%s\"" sname))
+      (let ((cur-sid (egfx-browser--active-session)))
+        (if (not (equal sname cur-sid))
+            (let ((restored (egfx-browser-session-switch sname)))
+              (when (called-interactively-p 'any)
+                (message "Switched to session \"%s\" (%d tab(s), lazy background)"
+                         sname (length restored)))
+              restored)
+          (egfx-browser--active-session t)
+          (let* ((live-before (and (fboundp 'egfx-browser--all-buffers)
+                                   (egfx-browser--all-buffers)))
+                 (sole-start-buf
+                  (when (and (= (length live-before) 1)
+                             (buffer-live-p (car live-before))
+                             (fboundp 'egfx-browser--start-page-url-p)
+                             (egfx-browser--start-page-url-p
+                              (buffer-local-value 'egfx-browser--url (car live-before))))
+                    (car live-before)))
+                 (has-real-tabs
+                  (cl-some
+                   (lambda (b)
+                     (and (buffer-live-p b)
+                          (not (buffer-local-value 'egfx-browser--private b))
+                          (let ((u (buffer-local-value 'egfx-browser--url b)))
+                            (and (stringp u)
+                                 (not (string-empty-p u))
+                                 (not (string= u "about:blank"))
+                                 (not (and (fboundp 'egfx-browser--start-page-url-p)
+                                           (egfx-browser--start-page-url-p u)))))))
+                   live-before))
+                 (restored (egfx-browser--restore-session-entries
+                            entries has-real-tabs has-real-tabs)))
+            (when (and restored (buffer-live-p sole-start-buf))
+              (egfx-browser--close-buffer sole-start-buf))
+            (when (fboundp 'egfx-browser--start-page-refresh-all)
+              (egfx-browser--start-page-refresh-all))
+            (when (called-interactively-p 'any)
+              (if restored
+                  (message "Restored %d tab(s) from session \"%s\" (lazy background)"
+                           (length restored) sname)
+                (message "All tabs from session \"%s\" are already open" sname)))
+            restored))))))
 
 (defun egfx-browser-session-list ()
-  "Return the list of saved session names."
+  "Return the list of saved local session names."
   (interactive)
   (let ((names (egfx-browser--store-session-names)))
     (when (called-interactively-p 'any)
-      (message "Saved sessions: %s" (if names (string-join names ", ") "(none)")))
+      (message "Saved local sessions: %s" (if names (string-join names ", ") "(none)")))
     names))
 
 (defun egfx-browser-session-delete (name)
@@ -2309,8 +2382,8 @@ lazily when first displayed.  Returns the list of restored buffers."
   (interactive
    (let ((names (egfx-browser--store-session-names)))
      (unless names
-       (user-error "No saved browser sessions"))
-     (let ((pick (completing-read "Delete session: " names nil t nil nil (car names))))
+       (user-error "No saved local browser sessions"))
+     (let ((pick (completing-read "Delete local session: " names nil t nil nil (car names))))
        (when (string-empty-p (string-trim (or pick "")))
          (user-error "Session deletion canceled"))
        (unless (y-or-n-p (format "Delete saved session \"%s\"? " pick))
@@ -2319,6 +2392,10 @@ lazily when first displayed.  Returns the list of restored buffers."
   (when (string-empty-p (string-trim (or name "")))
     (user-error "Session name cannot be empty"))
   (egfx-browser--store-session-delete name)
+  (when (and (equal name (bound-and-true-p egfx-browser--active-session-id))
+             (not (equal name "default")))
+    (setq egfx-browser--active-session-id "default")
+    (egfx-browser--refresh-lease))
   (when (called-interactively-p 'any)
     (message "Deleted session \"%s\"" name))
   t)
@@ -2347,38 +2424,43 @@ the background while keeping BUF active."
              (egfx-browser--session-mark-dirty t)
              restored))
           ('ask
-           (let* ((saved entries)
-                  (show-fn
-                   (lambda ()
-                     (if (and (buffer-live-p buf)
-                              (fboundp 'egfx-browser--all-buffers)
-                              (egfx-browser--all-buffers))
-                         (let* ((anchor (or (get-buffer-window buf)
-                                            (egfx-browser--target-browser-window)
-                                            (selected-window)))
-                                (shown
-                                 (egfx-browser--popup-show-session-toast
-                                  (length saved)
-                                  (lambda ()
-                                    (let ((restored
-                                           (egfx-browser--restore-session-entries saved t t)))
-                                      (egfx-browser--session-mark-dirty t)
-                                      (if restored
-                                          (message
-                                           "Restored %d tab(s) from session \"%s\" (lazy background)"
-                                           (length restored) sid)
-                                        (message "Previous session tabs are already open"))))
-                                  anchor)))
-                           (setq egfx-browser--session-toast-pending nil)
-                           (unless (or shown (egfx-browser--session-toast-live-p))
-                             (egfx-browser--session-mark-dirty t)))
-                       (setq egfx-browser--session-toast-pending nil)))))
-             (setq egfx-browser--session-toast-pending t)
-             (if (and (numberp egfx-browser--startup-session-toast-delay)
-                      (> egfx-browser--startup-session-toast-delay 0))
-                 (run-at-time egfx-browser--startup-session-toast-delay nil show-fn)
-               (funcall show-fn))
-             t))
+           (unless (and (display-graphic-p)
+                        (buffer-live-p buf)
+                        (fboundp 'egfx-browser--start-page-url-p)
+                        (egfx-browser--start-page-url-p
+                         (buffer-local-value 'egfx-browser--url buf)))
+             (let* ((saved entries)
+                    (show-fn
+                     (lambda ()
+                       (if (and (buffer-live-p buf)
+                                (fboundp 'egfx-browser--all-buffers)
+                                (egfx-browser--all-buffers))
+                           (let* ((anchor (or (get-buffer-window buf)
+                                              (egfx-browser--target-browser-window)
+                                              (selected-window)))
+                                  (shown
+                                   (egfx-browser--popup-show-session-toast
+                                    (length saved)
+                                    (lambda ()
+                                      (let ((restored
+                                             (egfx-browser--restore-session-entries saved t t)))
+                                        (egfx-browser--session-mark-dirty t)
+                                        (if restored
+                                            (message
+                                             "Restored %d tab(s) from session \"%s\" (lazy background)"
+                                             (length restored) sid)
+                                          (message "Previous session tabs are already open"))))
+                                    anchor)))
+                             (setq egfx-browser--session-toast-pending nil)
+                             (unless (or shown (egfx-browser--session-toast-live-p))
+                               (egfx-browser--session-mark-dirty t)))
+                         (setq egfx-browser--session-toast-pending nil)))))
+               (setq egfx-browser--session-toast-pending t)
+               (if (and (numberp egfx-browser--startup-session-toast-delay)
+                        (> egfx-browser--startup-session-toast-delay 0))
+                   (run-at-time egfx-browser--startup-session-toast-delay nil show-fn)
+                 (funcall show-fn))
+               t)))
           (_ nil))))))
 
 (defun egfx-browser--maybe-restore-startup-session (&optional interactive-p)

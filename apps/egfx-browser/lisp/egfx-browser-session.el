@@ -35,16 +35,29 @@
                   (entries &optional background-only skip-existing))
 (declare-function egfx-browser--session-toast-live-p "egfx-browser-popup" ())
 (declare-function egfx-browser--session-toast-active-p "egfx-browser-popup" ())
+(declare-function egfx-browser--start-page-url-p "egfx-browser-start" (url))
+(declare-function egfx-browser--start-page-refresh-all "egfx-browser-start" ())
 (declare-function egfx-browser--refresh-all-chrome "egfx-browser-app" ())
 (declare-function egfx-browser--tabs-refresh-buffer "egfx-browser-tabs" ())
+(declare-function egfx-browser--target-browser-window "egfx-browser-tabs" ())
 (declare-function egfx-browser-eval-js "egfx-browser-app" (script &optional callback))
+(declare-function egfx-browser-open "egfx-browser-app" (&optional url-or-query other-window))
+(declare-function egfx-browser-remote-connect "egfx-browser-app" (host &optional url remote-session))
+(declare-function egfx-browser--preload-local-remote-vaults "egfx-browser-app" (session-id profile-dir))
+(declare-function egfx-browser--remote-host-candidates "egfx-browser-app" ())
+(declare-function egfx-browser--sanitize-remote-slug "egfx-browser-app" (host))
 (declare-function egfx-browser--client-connected-p "egfx-browser-client" ())
+(declare-function egfx-browser--client-remote-entry-for "egfx-browser-client" (&optional profile session-id))
+(declare-function egfx-browser--client-read-live-remotes "egfx-browser-client" ())
 (declare-function egfx-browser--client-on-session-flushed "egfx-browser-client" (session-id entries))
 (declare-function egfx-browser--client-on-session-switched "egfx-browser-client" (session-id))
 (declare-function egfx-browser--flush-remote-auth-sync "egfx-browser-app"
                   (&optional max-wait only-buffer))
+(declare-function egfx-mesh-set-active-node "egfx-mesh" (node))
+(declare-function egfx-mesh-current-node "egfx-mesh" ())
 
 (defvar egfx-browser-auto-save-session)
+(defvar egfx-browser-home-url)
 (defvar egfx-browser-remote-control nil)
 (defvar egfx-browser--client-reconciling nil)
 (defvar egfx-browser--client-proc nil)
@@ -145,6 +158,9 @@ inputs are always excluded, and private tabs never persist checkpoints."
 
 (defvar egfx-browser--switching-session nil
   "Non-nil while `egfx-browser-session-switch' is swapping buffer sets.")
+
+(defvar egfx-browser--syncing-mesh-node nil
+  "Non-nil while syncing active machine between `egfx-browser' and `egfx-mesh'.")
 
 (defvar egfx-browser--exiting-emacs nil
   "Non-nil while Emacs is shutting down (`kill-emacs-hook').")
@@ -294,9 +310,39 @@ inputs are always excluded, and private tabs never persist checkpoints."
               (and (fboundp 'egfx-browser--session-toast-live-p)
                    (egfx-browser--session-toast-live-p))))))
 
-(defun egfx-browser--collect-session-entries ()
-  "Collect serializable v4 tab plists for all open non-private browser buffers."
-  (let* ((cur (and (fboundp 'egfx-browser--active-browser-buffer)
+(defun egfx-browser--remote-session-target (session-id)
+  "Resolve remote SESSION-ID (`remote:<slug>[:<rsess>]') to `(HOST . RSESS)'.
+Prefers live/cached remote metadata or matching SSH config aliases so
+sanitized slugs map back to the original SSH host specification."
+  (when (egfx-browser--store-remote-session-p session-id)
+    (let* ((rest (substring session-id 7))
+           (colon (string-search ":" rest))
+           (slug (if colon (substring rest 0 colon) rest))
+           (rsess (if (and colon (< (1+ colon) (length rest)))
+                      (substring rest (1+ colon))
+                    "default"))
+           (rem (and (fboundp 'egfx-browser--client-remote-entry-for)
+                     (egfx-browser--client-remote-entry-for nil session-id)))
+           (cand-host
+            (when (and (null rem)
+                       (fboundp 'egfx-browser--remote-host-candidates)
+                       (fboundp 'egfx-browser--sanitize-remote-slug))
+              (cl-find-if
+               (lambda (h)
+                 (string-equal-ignore-case
+                  (egfx-browser--sanitize-remote-slug h) slug))
+               (ignore-errors (egfx-browser--remote-host-candidates)))))
+           (host (or (and rem (alist-get 'host rem)) cand-host slug)))
+      (when (and (stringp host) (not (string-empty-p host)))
+        (cons host rsess)))))
+
+(defun egfx-browser--collect-session-entries (&optional session-id)
+  "Collect serializable v4 tab plists for all open non-private browser buffers.
+When SESSION-ID is local (not `remote:*'), excludes tabs carrying an isolated
+`remote-*' profile so remote host tabs never leak into local sessions."
+  (let* ((sid (or session-id (egfx-browser--active-session)))
+         (remote-p (egfx-browser--store-remote-session-p sid))
+         (cur (and (fboundp 'egfx-browser--active-browser-buffer)
                    (egfx-browser--active-browser-buffer)))
          (bufs (if (fboundp 'egfx-browser--ordered-tabs)
                    (egfx-browser--ordered-tabs)
@@ -306,9 +352,14 @@ inputs are always excluded, and private tabs never persist checkpoints."
       (when (buffer-live-p b)
         (let ((e (egfx-browser--buffer-session-entry b (eq b cur))))
           (when (and (not (plist-get e :private))
+                     (or remote-p
+                         (not (egfx-browser--store-remote-profile-p
+                               (plist-get e :profile))))
                      (stringp (plist-get e :url))
                      (not (string-empty-p (plist-get e :url)))
-                     (not (string= (plist-get e :url) "about:blank")))
+                     (not (string= (plist-get e :url) "about:blank"))
+                     (not (and (fboundp 'egfx-browser--start-page-url-p)
+                               (egfx-browser--start-page-url-p (plist-get e :url)))))
             (push e entries)))))
     (nreverse entries)))
 
@@ -321,10 +372,10 @@ wipes the session."
     (cancel-timer egfx-browser--session-dirty-timer)
     (setq egfx-browser--session-dirty-timer nil))
   (let* ((sid (or session-id (egfx-browser--active-session t)))
-         (entries (egfx-browser--collect-session-entries))
+         (entries (egfx-browser--collect-session-entries sid))
          (eff-allow-empty (and (not egfx-browser--exiting-emacs)
                                (or allow-empty
-                                   (and (string-prefix-p "remote:" sid)
+                                   (and (egfx-browser--store-remote-session-p sid)
                                         (not egfx-browser--switching-session)
                                         (not egfx-browser--client-reconciling)))))
          (act-entry (or (cl-find-if (lambda (e) (plist-get e :active)) entries)
@@ -333,12 +384,7 @@ wipes the session."
     (when (or entries eff-allow-empty)
       (let* ((proj-pair (and (eq egfx-browser-session-scope 'project)
                              (egfx-browser--project-session-id)))
-             (scope (cond ((string-prefix-p "proj:" sid) "project")
-                          ((or (string-prefix-p "inst:" sid)
-                               (string-prefix-p "scratch-" sid))
-                           "instance")
-                          ((string= sid "default") "global")
-                          (t "named"))))
+             (scope (egfx-browser--store-session-scope sid)))
         (ignore-errors
           (egfx-browser--store-v4-sync-tabs
            sid entries act-tid scope (or (cdr proj-pair) "")))
@@ -468,14 +514,23 @@ WebView is not mounted)."
 (defun egfx-browser-session-switch (&optional session-id)
   "Switch this Emacs client to SESSION-ID, swapping open browser tabs cleanly.
 Flushes the current session to SQLite WAL, unloads current non-private tabs,
-updates this client's lease, and lazily restores SESSION-ID's tabs."
+updates this client's lease, and lazily restores SESSION-ID's tabs.
+When called interactively with a federated remote workspace (`remote:<host>'),
+delegates to `egfx-browser-remote-connect' so isolated cookie/storage vaults,
+tunnel transport, and Mesh node focus are established automatically."
   (interactive
    (let* ((cur (egfx-browser--active-session t))
+          (live-rem-sids
+           (delq nil
+                 (mapcar (lambda (r) (alist-get 'session_id r))
+                         (and (fboundp 'egfx-browser--client-read-live-remotes)
+                              (ignore-errors (egfx-browser--client-read-live-remotes))))))
           (known (delete-dups
                   (append (list cur "default")
+                          live-rem-sids
                           (mapcar (lambda (s) (plist-get s :session-id))
                                   (egfx-browser--store-v4-list-sessions))
-                          (egfx-browser--store-session-names))))
+                          (egfx-browser--store-session-names nil t))))
           (pick (completing-read (format "Switch to browser session [current: %s]: " cur)
                                  known nil nil nil nil cur)))
      (list (if (string-empty-p (string-trim pick)) cur (string-trim pick)))))
@@ -483,32 +538,68 @@ updates this client's lease, and lazily restores SESSION-ID's tabs."
                           (not (string-empty-p (string-trim session-id))))
                      (string-trim session-id)
                    "default"))
-         (prev (egfx-browser--active-session t)))
-    (unless (equal target prev)
-      (egfx-browser--session-flush-now prev))
-    (let ((egfx-browser--switching-session t))
-      (dolist (b (copy-sequence (egfx-browser--all-buffers)))
-        (when (and (buffer-live-p b)
-                   (not (buffer-local-value 'egfx-browser--private b)))
-          (kill-buffer b)))
-      (setq egfx-browser--active-session-id target
-            egfx-browser--startup-session-checked t)
-      (egfx-browser--store-v4-ensure-session target target)
-      (egfx-browser--refresh-lease)
-      (egfx-browser--ensure-lease-timer)
-      (let* ((entries (egfx-browser--store-session-load target))
-             (restored (when entries
-                         (egfx-browser--restore-session-entries entries nil nil))))
-        (egfx-browser--drain-offline-queue target)
-        (when (fboundp 'egfx-browser--client-on-session-switched)
-          (ignore-errors (egfx-browser--client-on-session-switched target)))
-        (egfx-browser--refresh-all-chrome)
-        (egfx-browser--tabs-refresh-buffer)
-        (when (called-interactively-p 'any)
-          (message "Switched to session \"%s\" (%d tab%s)"
-                   target (length restored)
-                   (if (= (length restored) 1) "" "s")))
-        restored))))
+         (rem-target (egfx-browser--remote-session-target target)))
+    (if (and (called-interactively-p 'any)
+             rem-target
+             (fboundp 'egfx-browser-remote-connect))
+        (funcall-interactively #'egfx-browser-remote-connect
+                               (car rem-target) nil (cdr rem-target))
+      (let* ((prev (egfx-browser--active-session t))
+             (bwin (and (fboundp 'egfx-browser--target-browser-window)
+                        (egfx-browser--target-browser-window))))
+        (unless (equal target prev)
+          ;; Flush open tabs of PREV without wiping PREV's on-disk snapshot when
+          ;; zero buffers are currently mounted.
+          (let ((egfx-browser--switching-session t))
+            (egfx-browser--session-flush-now prev)))
+        (let ((egfx-browser--switching-session t))
+          (dolist (b (copy-sequence (egfx-browser--all-buffers)))
+            (when (and (buffer-live-p b)
+                       (not (buffer-local-value 'egfx-browser--private b)))
+              (kill-buffer b)))
+          (setq egfx-browser--active-session-id target
+                egfx-browser--startup-session-checked t)
+          (egfx-browser--store-v4-ensure-session
+           target target (egfx-browser--store-session-scope target))
+          (when (and rem-target
+                     (fboundp 'egfx-browser--preload-local-remote-vaults))
+            (let* ((slug (car (split-string (substring target 7) ":")))
+                   (rprof (format "remote-%s" slug))
+                   (pdir (egfx-browser--profile-dir-for rprof)))
+              (ignore-errors (make-directory pdir t))
+              (ignore-errors (egfx-browser--preload-local-remote-vaults target pdir))))
+          (egfx-browser--refresh-lease)
+          (egfx-browser--ensure-lease-timer)
+          (let* ((entries (egfx-browser--store-session-load target))
+                 (restored (when entries
+                             (egfx-browser--restore-session-entries entries nil nil))))
+            (egfx-browser--drain-offline-queue target)
+            (when (and (called-interactively-p 'any)
+                       (not noninteractive)
+                       (null restored)
+                       (window-live-p bwin)
+                       (fboundp 'egfx-browser-open))
+              (with-selected-window bwin
+                (ignore-errors (egfx-browser-open egfx-browser-home-url))))
+            (when (fboundp 'egfx-browser--client-on-session-switched)
+              (ignore-errors (egfx-browser--client-on-session-switched target)))
+            (when (and (not egfx-browser--syncing-mesh-node)
+                       (fboundp 'egfx-mesh-set-active-node))
+              (let ((egfx-browser--syncing-mesh-node t))
+                (if rem-target
+                    (ignore-errors (egfx-mesh-set-active-node (car rem-target)))
+                  (when (and (fboundp 'egfx-mesh-current-node)
+                             (not (equal (egfx-mesh-current-node) "local")))
+                    (ignore-errors (egfx-mesh-set-active-node "local"))))))
+            (egfx-browser--refresh-all-chrome)
+            (egfx-browser--tabs-refresh-buffer)
+            (when (fboundp 'egfx-browser--start-page-refresh-all)
+              (egfx-browser--start-page-refresh-all))
+            (when (called-interactively-p 'any)
+              (message "Switched to session \"%s\" (%d tab%s)"
+                       target (length restored)
+                       (if (= (length restored) 1) "" "s")))
+            restored))))))
 
 (defun egfx-browser-session-fork (&optional new-name)
   "Fork the current browser session into NEW-NAME without reloading live tabs.
@@ -525,6 +616,10 @@ Emacs client to NEW-NAME immediately."
          (dst (if (and (stringp new-name) (not (string-empty-p (string-trim new-name))))
                   (string-trim new-name)
                 (format "%s-fork" src))))
+    (when (egfx-browser--store-remote-session-p src)
+      (user-error "Cannot fork isolated remote workspace \"%s\"; switch to a local session first" src))
+    (when (egfx-browser--store-remote-session-p dst)
+      (user-error "Session prefix \"remote:\" is reserved for remote hosts"))
     (when (equal src dst)
       (user-error "Fork target session \"%s\" must differ from current session" dst))
     (egfx-browser--session-flush-now src)
@@ -556,17 +651,23 @@ Emacs client to NEW-NAME immediately."
 (defun egfx-browser--session-on-kill-emacs ()
   "Flush active session snapshot and lease on exit (signal-handler safe).
 Never calls `accept-process-output' because macOS Cocoa `SIGTERM' runs
-`kill-emacs-hook' inside `_sigtramp', where re-entering `NSApplication' hangs."
+`kill-emacs-hook' inside `_sigtramp', where re-entering `NSApplication' hangs.
+Ephemeral `scratch-<pid>' isolation sessions are removed cleanly on exit
+instead of persisting stale entries into SQLite."
   (setq egfx-browser--exiting-emacs t)
   (when (timerp egfx-browser--lease-timer)
     (cancel-timer egfx-browser--lease-timer)
     (setq egfx-browser--lease-timer nil))
-  (when (and egfx-browser-auto-save-session
-             (fboundp 'egfx-browser--all-buffers)
-             (egfx-browser--all-buffers))
-    (let ((egfx-browser--switching-session nil))
-      (ignore-errors
-        (egfx-browser--session-flush-now (egfx-browser--active-session t)))))
+  (let ((cur-sid egfx-browser--active-session-id))
+    (cond
+     ((and cur-sid (egfx-browser--store-scratch-session-p cur-sid))
+      (ignore-errors (egfx-browser--store-session-delete cur-sid)))
+     ((and egfx-browser-auto-save-session
+           (fboundp 'egfx-browser--all-buffers)
+           (egfx-browser--all-buffers))
+      (let ((egfx-browser--switching-session nil))
+        (ignore-errors
+          (egfx-browser--session-flush-now (egfx-browser--active-session t)))))))
   (when egfx-browser--client-id
     (ignore-errors
       (egfx-browser--store-v4-remove-lease egfx-browser--client-id))))

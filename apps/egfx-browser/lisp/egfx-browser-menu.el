@@ -468,6 +468,13 @@ centering, and revealing it in a single atomic paint."
           "Keep alive 24/7 [ON]")
       "Keep alive 24/7 [OFF]")))
 
+(defun egfx-browser--menu-kernel-section-label ()
+  "Return dynamic heading for kernel-backed automation commands."
+  (if (and (fboundp 'egfx-browser--client-kernel-ready-p)
+           (egfx-browser--client-kernel-ready-p))
+      "Keep Alive, Memory & Actions"
+    "Keep Alive, Memory & Actions [needs Rust kernel]"))
+
 (defun egfx-browser--menu-quick-action-label ()
   "Return dynamic label showing quick-action recording state."
   (with-current-buffer (egfx-browser--menu-target-buffer)
@@ -475,13 +482,6 @@ centering, and revealing it in a single atomic paint."
              egfx-browser--syscall-recording)
         "Save quick action [REC]"
       "Record quick action")))
-
-(defun egfx-browser--menu-kernel-section-label ()
-  "Return section heading indicating whether the Rust runtime kernel is ready."
-  (if (and (fboundp 'egfx-browser--client-kernel-ready-p)
-           (egfx-browser--client-kernel-ready-p))
-      "Keep Alive, Memory & Actions"
-    "Keep Alive, Memory & Actions [needs Rust kernel]"))
 
 ;; ---------------------------------------------------------------------------
 ;; Sub-menus (Direct Prefixes: `M' Workspace/Remote/Memory, `A' Privacy, `G' Tools)
@@ -503,6 +503,10 @@ centering, and revealing it in a single atomic paint."
      :if egfx-browser--menu-remote-connected-p)
     ("S" "Switch workspace" egfx-browser-session-switch)
     ("f" "Duplicate workspace" egfx-browser-session-fork)
+    ("r" "Restore local session" egfx-browser-session-restore)
+    ("v" "Save local session" egfx-browser-session-save)
+    ("l" "List local sessions" egfx-browser-session-list)
+    ("X" "Delete local session" egfx-browser-session-delete)
     ("y" egfx-browser-tab-style-set
      :description egfx-browser--menu-tab-style-label)
     ("b" "Toggle sidebar (s-b)" egfx-browser-sidebar-toggle)
