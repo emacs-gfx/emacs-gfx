@@ -74,6 +74,7 @@
 (defvar egfx-browser--find-count)
 (defvar egfx-browser--find-index)
 (defvar egfx-browser--find-case-sensitive)
+(defvar egfx-browser--host-window)
 (defvar egfx-browser-auto-focus)
 (defvar egfx-browser-home-url)
 (defvar egfx-browser-active-profile)
@@ -82,6 +83,7 @@
 (defvar egfx-browser-font-latin)
 (defvar egfx-browser-font-cjk)
 (defvar egfx-browser-chrome-layout)
+(defvar egfx-browser-ui-scale)
 (defvar egfx-browser-topbar-height)
 (defvar egfx-browser-tab-max-width)
 (defvar egfx-browser-pinned-tab-style)
@@ -172,14 +174,34 @@
                  (const :tag "Classic Emacs text chrome" text))
   :set (lambda (sym val)
          (set-default sym val)
-         (when (fboundp 'egfx-browser--shell-sync)
+         (when (and (fboundp 'egfx-browser--all-buffers)
+                    (egfx-browser--all-buffers t)
+                    (fboundp 'egfx-browser--shell-sync))
            (egfx-browser--shell-sync t)))
   :group 'egfx-browser)
 
-(defcustom egfx-browser-narrow-drawer-threshold 900
-  "Window pixel width below which the sidebar opens as an overlay drawer.
-Prevents side-by-side Emacs code + browser splits from squeezing web pages."
-  :type 'integer
+(defcustom egfx-browser-narrow-drawer-threshold 'auto
+  "Window width below which the sidebar opens as a floating overlay drawer.
+Prevents side-by-side Emacs code + browser splits from squeezing web pages.
+- `auto' (or nil, default): Automatically derives `~50em' (`900 dp' scaled by
+  `egfx-browser--ui-scale').
+- integer N: Threshold in Emacs character columns (like `split-width-threshold',
+  e.g. 100).
+- float F (0.0-1.0): Fraction of parent frame width.
+- float F (>= 1.0): Multiple of frame font height (`em').
+- `(dp . N)': Explicit logical pixels (scaled by OS DPI / font).
+- `(px . N)' or `(text-pixels . N)': Raw unscaled frame pixels."
+  :type '(choice (const :tag "Automatic (scale with DPI & font)" auto)
+                 (integer :tag "Threshold in character columns (e.g. 100)")
+                 (float :tag "Frame ratio (0.0-1.0) or em multiple (>= 1.0)")
+                 (cons :tag "Logical pixels (dp)" (const dp) (integer :tag "dp"))
+                 (cons :tag "Raw pixels (px)" (const px) (integer :tag "px")))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (and (fboundp 'egfx-browser--all-buffers)
+                    (egfx-browser--all-buffers t)
+                    (fboundp 'egfx-browser--shell-sync))
+           (egfx-browser--shell-sync t)))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-hover-preview t
@@ -339,29 +361,80 @@ Prevents side-by-side Emacs code + browser splits from squeezing web pages."
 ;; Emacs Frame Font Stack & 1:1 Original `egfx-browser--chrome-palette' Bridge
 ;; ---------------------------------------------------------------------------
 
-(defun egfx-browser--shell-effective-topbar-height ()
-  "Return effective top-bar pixel height honoring `egfx-browser-topbar-height'."
-  (let ((h (or (and (boundp 'egfx-browser-topbar-height)
-                    egfx-browser-topbar-height)
-               40)))
-    (max 24 (min 72 (if (integerp h) h 40)))))
+(defun egfx-browser--shell-ui-scale-override ()
+  "Return per-app UI scale override for browser EGAF apps (`inherit' default)."
+  (if (boundp 'egfx-browser-ui-scale)
+      egfx-browser-ui-scale
+    'inherit))
 
-(defun egfx-browser--shell-effective-sidebar-width (&optional frame)
-  "Return effective sidebar pixel width honoring `egfx-browser-sidebar-width'.
-Integers >= 80 are logical pixels; legacy integers < 80 are character columns."
-  (let* ((f (if (and (framep frame) (frame-live-p frame)) frame (selected-frame)))
-         (cw (max 7 (or (ignore-errors (frame-char-width f)) 9)))
-         (pref (and (boundp 'egfx-browser-sidebar-width)
-                    (integerp egfx-browser-sidebar-width)
-                    (> egfx-browser-sidebar-width 0)
-                    egfx-browser-sidebar-width)))
-    (cond
-     ((null pref) 260)
-     ((< pref 80) (max 180 (min 420 (* pref cw))))
-     (t (max 180 (min 420 pref))))))
+(defun egfx-browser--shell-modal-size (dp-w dp-h &optional parent)
+  "Return scaled `(WIDTH . HEIGHT)' for a floating modal clamped inside PARENT."
+  (let* ((f (or (and (framep parent) (frame-live-p parent)
+                     (or (frame-parent parent) parent))
+                (let ((sf (selected-frame)))
+                  (and (frame-live-p sf) (or (frame-parent sf) sf)))))
+         (sc (egfx-browser--ui-scale f))
+         (fw (if (and f (display-graphic-p f))
+                 (max (round (* 280.0 sc)) (- (frame-pixel-width f) (round (* 32.0 sc))))
+               (round (* 1248.0 sc))))
+         (fh (if (and f (display-graphic-p f))
+                 (max (round (* 180.0 sc)) (- (frame-pixel-height f) (round (* 48.0 sc))))
+               (round (* 752.0 sc)))))
+    (cons (min fw (round (* (float dp-w) sc)))
+          (min fh (round (* (float dp-h) sc))))))
+
+(defun egfx-browser--shell-effective-topbar-height (&optional frame win-h)
+  "Return effective top-bar pixel height honoring `egfx-browser-topbar-height'."
+  (let ((spec (and (boundp 'egfx-browser-topbar-height)
+                   egfx-browser-topbar-height)))
+    (round (egfx-browser--resolve-dim
+            spec :axis 'y :default-dp 40.0 :container-px win-h
+            :min-dp 24.0 :max-dp 72.0 :frame frame))))
+
+(defun egfx-browser--shell-topbar-height-dp (&optional app)
+  "Return effective top-bar height in logical EGAF `dp' units for APP."
+  (let ((sc (max 0.5 (if (egaf-app-p app)
+                         (egaf-app-effective-ui-scale app)
+                       (egfx-browser--ui-scale)))))
+    (/ (float (egfx-browser--shell-effective-topbar-height)) sc)))
+
+(defun egfx-browser--shell-effective-sidebar-width (&optional frame win-w)
+  "Return effective sidebar pixel width honoring `egfx-browser-sidebar-width'."
+  (let ((spec (and (boundp 'egfx-browser-sidebar-width)
+                   egfx-browser-sidebar-width)))
+    (round (egfx-browser--resolve-dim
+            spec :axis 'x :default-dp 260.0 :container-px win-w
+            :min-dp 180.0 :max-dp 420.0 :frame frame))))
+
+(defun egfx-browser--shell-effective-narrow-threshold (&optional frame)
+  "Return effective narrow-drawer width threshold in FRAME pixels."
+  (let ((spec (and (boundp 'egfx-browser-narrow-drawer-threshold)
+                   egfx-browser-narrow-drawer-threshold)))
+    (round (egfx-browser--resolve-dim
+            spec :axis 'x :default-dp 900.0 :min-dp 560.0 :frame frame))))
+
+(defun egfx-browser--shell-effective-tab-max-width (strip-viewport-w vw &optional frame)
+  "Return max tab width in logical `dp', or nil when `egfx-browser-tab-max-width'
+is nil or `fill' (no cap, evenly fill visible strip)."
+  (let ((spec (if (boundp 'egfx-browser-tab-max-width)
+                  egfx-browser-tab-max-width
+                'auto)))
+    (unless (or (null spec) (eq spec 'fill))
+      (let* ((sc (max 0.5 (egfx-browser--ui-scale frame)))
+             (resolved-px (egfx-browser--resolve-dim
+                           spec :axis 'x :default-dp 188.0
+                           :container-px (and strip-viewport-w
+                                              (* (float strip-viewport-w) sc))
+                           :min-dp 96.0 :max-dp 360.0 :frame frame))
+             (resolved-dp (/ resolved-px sc)))
+        (if (< (float vw) 640.0)
+            (min resolved-dp 144.0)
+          resolved-dp)))))
 
 (defun egfx-browser--shell-font-spec (&optional frame)
-  "Return `(FONT-STACK . BASE-PX)' matching FRAME's real Latin + CJK fonts."
+  "Return `(FONT-STACK . BASE-DP)' matching FRAME's real Latin + CJK fonts.
+BASE-DP stays in logical 1x `dp' because EGAF scales the entire GPU scene
+and rasterizes glyphs natively at `dp * ui-scale * OS-DPI'."
   (let* ((f (if (and (framep frame) (frame-live-p frame)) frame (selected-frame)))
          (def-fam (let ((v (and (facep 'default)
                                 (ignore-errors (face-attribute 'default :family f t)))))
@@ -384,11 +457,7 @@ Integers >= 80 are logical pixels; legacy integers < 80 are character columns."
                        (not (string-empty-p egfx-browser-font-cjk))
                        egfx-browser-font-cjk))
          (parts nil)
-         (raw-ht (and (facep 'default)
-                      (ignore-errors (face-attribute 'default :height f t))))
-         (base-px (if (and (integerp raw-ht) (> raw-ht 60))
-                      (max 12.5 (min 16.0 (/ (float raw-ht) 10.0)))
-                    13.5)))
+         (base-px 13.5))
     (dolist (cand (list latin cjk-live cjk-cfg "LXGW WenKai" "PingFang SC"))
       (when (and (stringp cand)
                  (not (string-empty-p (string-trim cand)))
@@ -525,6 +594,49 @@ Integers >= 80 are logical pixels; legacy integers < 80 are character columns."
       (when (fboundp 'egfx-browser--modal-scrim-sync)
         (egfx-browser--modal-scrim-sync)))))
 
+(defun egfx-browser--shell-on-ui-scale-change ()
+  "Propagate `egaf-ui-scale' or `egfx-browser-ui-scale' to browser EGAF apps."
+  (let ((ov (egfx-browser--shell-ui-scale-override)))
+    (dolist (a (list egfx-browser--shell-app
+                     egfx-browser--drawer-app
+                     egfx-browser--preview-app
+                     egfx-browser--omni-app
+                     egfx-browser--info-egaf-app
+                     egfx-browser--toast-egaf-app
+                     egfx-browser--cmd-egaf-app))
+      (when (egaf-live-p a)
+        (egaf-set-ui-scale a ov)))
+    (when (and egfx-browser--omni-open-p
+               (not egfx-browser--force-egaf-shell)
+               (framep egfx-browser--omni-frame)
+               (frame-live-p egfx-browser--omni-frame)
+               (frame-visible-p egfx-browser--omni-frame))
+      (let* ((frame-resize-pixelwise t)
+             (parent (or egfx-browser--omni-parent-frame (selected-frame)))
+             (win (if (window-live-p egfx-browser--omni-source-window)
+                      egfx-browser--omni-source-window
+                    (selected-window)))
+             (msz (egfx-browser--shell-modal-size 780 496 parent)))
+        (set-frame-size egfx-browser--omni-frame (car msz) (cdr msz) t)
+        (when-let* ((cv (and (egaf-live-p egfx-browser--omni-app)
+                             (egaf-canvas-of egfx-browser--omni-app))))
+          (egfx-configure cv :width (car msz) :height (cdr msz)))
+        (egfx-browser--popup-center-frame egfx-browser--omni-frame win)
+        (when (fboundp 'egfx-refresh) (egfx-refresh))
+        (when (egaf-live-p egfx-browser--omni-app)
+          (egaf-refresh egfx-browser--omni-app))))
+    (when (and egfx-browser--cmd-egaf-open-p
+               (fboundp 'egfx-browser--cmd-egaf-sync-geometry))
+      (egfx-browser--cmd-egaf-sync-geometry))
+    (when (and (fboundp 'egfx-browser--all-buffers)
+               (egfx-browser--all-buffers t))
+      (when (fboundp 'egfx-browser--shell-sync)
+        (egfx-browser--shell-sync t))
+      (when (fboundp 'egfx-refresh)
+        (run-at-time 0 nil #'egfx-refresh)))))
+
+(add-hook 'egaf-ui-scale-change-hook #'egfx-browser--shell-on-ui-scale-change)
+
 ;; ---------------------------------------------------------------------------
 ;; Pure 3-State Shell & Dual-WebView Split Geometry Engine
 ;; ---------------------------------------------------------------------------
@@ -566,16 +678,17 @@ Integers >= 80 are logical pixels; legacy integers < 80 are character columns."
 (cl-defun egfx-browser--compute-shell-geometry
     (win-x win-y win-w win-h
      &key (show-chrome t) sidebar-open split-active (split-ratio 0.5)
-          (right-div 0) (right-hit 0.0))
+          (right-div 0) (right-hit 0.0) frame)
   "Compute deterministic 3-state fluid chrome and Split-View pixel rects.
 Returns plist with `:mode' (`topbar', `sidebar', `drawer', or `none'),
 `:chrome-rect', `:drawer-rect', `:content-rect', `:primary-rect',
 `:secondary-rect', `:primary-hit-r', and `:secondary-hit-r'."
-  (let* ((top-h (egfx-browser--shell-effective-topbar-height))
-         (sb-w (egfx-browser--shell-effective-sidebar-width))
+  (let* ((sc (egfx-browser--ui-scale frame))
+         (top-h (egfx-browser--shell-effective-topbar-height frame win-h))
+         (sb-w (egfx-browser--shell-effective-sidebar-width frame win-w))
          (right-side-p (and (boundp 'egfx-browser-sidebar-side)
                             (eq egfx-browser-sidebar-side 'right)))
-         (narrow-th (max 560 (or egfx-browser-narrow-drawer-threshold 900)))
+         (narrow-th (egfx-browser--shell-effective-narrow-threshold frame))
          (usable-w (max 1 (- win-w right-div)))
          (usable-h (max 1 win-h))
          (mode (cond
@@ -583,15 +696,18 @@ Returns plist with `:mode' (`topbar', `sidebar', `drawer', or `none'),
                 ((and sidebar-open (>= win-w narrow-th)) 'sidebar)
                 (sidebar-open 'drawer)
                 (t 'topbar)))
-         (eff-sb-w (min sb-w (max 1 (- usable-w 120))))
-         (eff-dr-w (min 268 (max 190 (- usable-w 36))))
+         (eff-sb-w (min sb-w (max 1 (- usable-w (round (* 120.0 sc))))))
+         (eff-dr-w (min (round (* 268.0 sc))
+                        (max (round (* 190.0 sc))
+                             (- usable-w (round (* 36.0 sc))))))
          (chrome-rect
           (pcase mode
             ('none nil)
             ('sidebar (if right-side-p
                           (list (+ win-x (- usable-w eff-sb-w)) win-y eff-sb-w usable-h)
                         (list win-x win-y eff-sb-w usable-h)))
-            (_ (list win-x win-y usable-w (min top-h (max 1 (- usable-h 40)))))))
+            (_ (list win-x win-y usable-w
+                     (min top-h (max 1 (- usable-h (round (* 40.0 sc)))))))))
          (drawer-rect
           (when (eq mode 'drawer)
             (if right-side-p
@@ -632,27 +748,49 @@ Returns plist with `:mode' (`topbar', `sidebar', `drawer', or `none'),
           :secondary-hit-r (if can-split right-hit 0.0))))
 
 (defun egfx-browser--primary-browser-window (&optional frame)
-  "Return the active visible window displaying an `egfx-browser-mode' buffer."
+  "Return the active visible window displaying an `egfx-browser-mode' buffer.
+Preserves `egfx-browser--last-browser-window' when `selected-window' is a
+transient native-split duplicate (`C-x 3' / `C-x 2') showing the exact same
+browser buffer, preventing the chrome and WebView from ping-ponging across
+windows when the user moves focus into the newly split window."
   (let* ((f (or frame
                 (and egfx-browser--omni-open-p
                      (frame-live-p egfx-browser--omni-parent-frame)
                      egfx-browser--omni-parent-frame)
                 (selected-frame)))
          (pip-f (and (boundp 'egfx-browser--pip-frame) egfx-browser--pip-frame))
-         (sel (selected-window)))
+         (sel (selected-window))
+         (last egfx-browser--last-browser-window)
+         (last-browser-p
+          (and (window-live-p last)
+               (eq (window-frame last) f)
+               (not (eq f pip-f))
+               (with-current-buffer (window-buffer last)
+                 (derived-mode-p 'egfx-browser-mode))))
+         (sel-browser-p
+          (and (window-live-p sel)
+               (eq (window-frame sel) f)
+               (not (eq f pip-f))
+               (with-current-buffer (window-buffer sel)
+                 (derived-mode-p 'egfx-browser-mode))))
+         (host (and sel-browser-p
+                    (buffer-local-value 'egfx-browser--host-window
+                                        (window-buffer sel))))
+         (host-same-buf-p
+          (and (window-live-p host)
+               (not (eq host sel))
+               (eq (window-frame host) f)
+               (not (eq f pip-f))
+               (eq (window-buffer host) (window-buffer sel)))))
     (cond
-     ((and (window-live-p sel)
-           (eq (window-frame sel) f)
-           (not (eq f pip-f))
-           (with-current-buffer (window-buffer sel)
-             (derived-mode-p 'egfx-browser-mode)))
-      sel)
-     ((and (window-live-p egfx-browser--last-browser-window)
-           (eq (window-frame egfx-browser--last-browser-window) f)
-           (not (eq f pip-f))
-           (with-current-buffer (window-buffer egfx-browser--last-browser-window)
-             (derived-mode-p 'egfx-browser-mode)))
-      egfx-browser--last-browser-window)
+     ;; Duplicate split clone of the exact same buffer: stay anchored on LAST or HOST!
+     ((and last-browser-p sel-browser-p
+           (not (eq sel last))
+           (eq (window-buffer last) (window-buffer sel)))
+      last)
+     (host-same-buf-p host)
+     (sel-browser-p sel)
+     (last-browser-p last)
      (t
       (cl-find-if
        (lambda (w)
@@ -661,6 +799,33 @@ Returns plist with `:mode' (`topbar', `sidebar', `drawer', or `none'),
               (with-current-buffer (window-buffer w)
                 (derived-mode-p 'egfx-browser-mode))))
        (window-list f 'no-minibuf))))))
+
+(defun egfx-browser--buffer-host-window (buffer)
+  "Return the sticky non-PiP Emacs window hosting BUFFER's native WebView.
+When native `C-x 3' / `C-x 2' splits clone BUFFER into a second window, keeps
+BUFFER anchored on its existing `egfx-browser--host-window' while that window
+remains live and still displays BUFFER.  Re-anchors cleanly as soon as the
+original host window closes or switches to a different buffer."
+  (when (buffer-live-p buffer)
+    (let* ((pip-f (and (boundp 'egfx-browser--pip-frame) egfx-browser--pip-frame))
+           (sticky (buffer-local-value 'egfx-browser--host-window buffer)))
+      (if (and (window-live-p sticky)
+               (not (eq (window-frame sticky) pip-f))
+               (eq (window-buffer sticky) buffer))
+          sticky
+        (let* ((wins (cl-remove-if
+                      (lambda (w)
+                        (or (not (window-live-p w))
+                            (eq (window-frame w) pip-f)))
+                      (get-buffer-window-list buffer nil t)))
+               (sel (selected-window))
+               (win (cond
+                     ((memq sel wins) sel)
+                     (t (car wins)))))
+          (when (window-live-p win)
+            (with-current-buffer buffer
+              (setq egfx-browser--host-window win)))
+          win)))))
 
 (defun egfx-browser--split-live-secondary (primary-buf)
   "Return live Split-View secondary buffer paired with PRIMARY-BUF, or nil."
@@ -692,7 +857,8 @@ Returns plist with `:mode' (`topbar', `sidebar', `drawer', or `none'),
        :split-active (and sec t)
        :split-ratio egfx-browser--split-ratio
        :right-div (car insets)
-       :right-hit (cdr insets)))))
+       :right-hit (cdr insets)
+       :frame (window-frame win)))))
 
 (defun egfx-browser--shell-webview-rect (buffer)
   "Custom `egfx' `:rect-fn' positioning BUFFER's native WebView container."
@@ -711,10 +877,11 @@ Returns plist with `:mode' (`topbar', `sidebar', `drawer', or `none'),
         (list :frame egfx-browser--pip-frame :window w :buffer buffer
               :x x :y y :w pw :h ph :clip (list x y pw ph)
               :visible (eq (frame-visible-p egfx-browser--pip-frame) t))))
-     ((let ((win (get-buffer-window buffer t)))
+     ((let ((win (egfx-browser--buffer-host-window buffer)))
         (when (window-live-p win)
           (let ((frame (window-frame win)))
-            (if (egfx-browser--shell-active-p win)
+            (if (and (egfx-browser--shell-active-p win)
+                     (eq win (egfx-browser--primary-browser-window frame)))
                 (let* ((geom (egfx-browser--window-shell-geometry win))
                        (r (plist-get geom :primary-rect))
                        (hit-r (plist-get geom :primary-hit-r))
@@ -1422,15 +1589,16 @@ Schedules automatic echo-area cleanup for any notification emitted by FN."
                       ((plist-get st :suspended) "Suspended · 0 MB")
                       ((not (plist-get st :live)) "Lazy background")
                       (t "Active")))
-             (card-w 260)
-             (card-h 184)
+             (psz (egfx-browser--shell-modal-size 260 184 parent))
+             (card-w (car psz))
+             (card-h (cdr psz))
              (edges (window-inside-pixel-edges win))
              (wx (nth 0 edges))
              (wy (nth 1 edges))
              (ww (- (nth 2 edges) wx))
-             (top-h (egfx-browser--shell-effective-topbar-height))
+             (top-h (egfx-browser--shell-effective-topbar-height parent))
              (px (max wx (min (- (+ wx ww) card-w 6) (round anchor-x))))
-             (py (+ wy top-h 4))
+             (py (+ wy top-h (round (* 4.0 (egfx-browser--ui-scale parent)))))
              (toks (egfx-browser--shell-theme-tokens parent)))
         (when (and (null thumb) (plist-get st :live) (not (plist-get st :private)))
           (egfx-browser--shell-capture-thumb buf))
@@ -1463,6 +1631,7 @@ Schedules automatic echo-area cleanup for any notification emitted by FN."
                               :in egfx-browser--preview-frame
                               :palette 'emacs
                               :style-overrides toks
+                              :ui-scale (egfx-browser--shell-ui-scale-override)
                               :width card-w :height card-h
                               :state (list :title title :host host :url url
                                            :status status :thumb thumb :rev 0)
@@ -1476,6 +1645,9 @@ Schedules automatic echo-area cleanup for any notification emitted by FN."
             (egaf-set egfx-browser--preview-app :thumb thumb)))
         (let ((frame-resize-pixelwise t))
           (set-frame-size egfx-browser--preview-frame card-w card-h t)
+          (when-let* ((cv (and (egaf-live-p egfx-browser--preview-app)
+                               (egaf-canvas-of egfx-browser--preview-app))))
+            (egfx-configure cv :width card-w :height card-h))
           (set-frame-position egfx-browser--preview-frame px py))
         (unless (frame-visible-p egfx-browser--preview-frame)
           (make-frame-visible egfx-browser--preview-frame))
@@ -1504,7 +1676,8 @@ Schedules automatic echo-area cleanup for any notification emitted by FN."
                               (nth 0 (window-inside-pixel-edges win))
                             0))
                       (r (egaf-layout-rect app item-id))
-                      (ax (+ wx (if r (nth 0 r) 40.0))))
+                      (sc (egaf-app-effective-ui-scale app))
+                      (ax (+ wx (if r (* (nth 0 r) sc) (* 40.0 sc)))))
                  (egfx-browser--shell-show-hover-preview buf ax))))))))
 
 (defun egfx-browser--shell-disarm-hover-preview ()
@@ -1946,8 +2119,132 @@ when the sidebar renders the padlock inline inside the address box)."
 ;; Declarative EGAF 40px Native-Styled Single-Row Top Bar Renderer
 ;; ---------------------------------------------------------------------------
 
+(defun egfx-browser--topbar-group-cap-width (gtitle member-count st base-px &optional cap-max)
+  "Return exact logical `dp' width of topbar group cap for GTITLE / MEMBER-COUNT."
+  (let* ((chip-font (egaf-style-get st :font-sans))
+         (cnt-str (format "%d" member-count))
+         (title-w (float (or (plist-get (egfx-measure-text
+                                         gtitle :size (- base-px 1.5)
+                                         :font chip-font :weight 'semibold)
+                                        :width)
+                             0.0)))
+         (cnt-w (float (or (plist-get (egfx-measure-text
+                                       cnt-str :size (- base-px 2.5)
+                                       :font chip-font :weight 'semibold)
+                                      :width)
+                           0.0))))
+    (min (float (or cap-max 156.0))
+         (float (ceiling (+ 16.0 10.0 9.5 title-w cnt-w 2.0))))))
+
+(defun egfx-browser--topbar-compute-layout
+    (regular active strip-viewport-w max-tab-px st base-px)
+  "Compute Chrome-style shrink-to-fit topbar tab width and density profile in `dp'.
+Returns plist with `:tab-w', `:strip-gap', `:show-vsep', `:cap-max',
+`:shrinking', `:overflow', and `:vis-reg'.  Invariant across active-tab
+clicks on visible tabs (0.0px layout jitter)."
+  (let ((vis-reg 0)
+        (grp-specs nil)
+        (top-items-base 0)
+        (ungrouped-adj 0)
+        (pk nil)
+        (seen (make-hash-table :test #'equal)))
+    (dolist (b regular)
+      (let* ((gid (or (buffer-local-value 'egfx-browser--group-id b) ""))
+             (grp (and (not (string-empty-p gid)) (egfx-browser--group-get gid))))
+        (cond
+         (grp
+          (unless (gethash gid seen)
+            (puthash gid t seen)
+            (let* ((gtitle (or (plist-get grp :title) "Stack"))
+                   (gcol-p (plist-get grp :collapsed))
+                   (mems (cl-remove-if-not
+                          (lambda (x)
+                            (equal (buffer-local-value 'egfx-browser--group-id x) gid))
+                          regular))
+                   (vmems (if gcol-p
+                              (cl-remove-if-not (lambda (x) (eq x active)) mems)
+                            mems))
+                   (vcnt (length vmems)))
+              (push (list gtitle (length mems) vcnt) grp-specs)
+              (setq vis-reg (+ vis-reg vcnt)
+                    top-items-base (1+ top-items-base)
+                    pk 'tray))))
+         (t
+          (when (eq pk 'ungrouped)
+            (setq ungrouped-adj (1+ ungrouped-adj)))
+          (setq vis-reg (1+ vis-reg)
+                top-items-base (1+ top-items-base)
+                pk 'ungrouped)))))
+    (let ((cap-w max-tab-px)
+          (floor-w 28.0))
+      (cl-labels
+          ((compute-fit (cap-max sgap show-vsep)
+             (let* ((grp-fixed
+                     (cl-reduce #'+ grp-specs
+                                :initial-value 0.0
+                                :key (lambda (gs)
+                                       (+ (egfx-browser--topbar-group-cap-width
+                                           (nth 0 gs) (nth 1 gs) st base-px cap-max)
+                                          (float (max 0 (1- (nth 2 gs))))))))
+                    (vsep-cnt (if show-vsep ungrouped-adj 0))
+                    (total-items (+ top-items-base vsep-cnt))
+                    (gaps (* sgap (float (max 0 (1- total-items)))))
+                    (fixed-w (+ grp-fixed (float vsep-cnt)))
+                    (avail (max 0.0 (- strip-viewport-w fixed-w gaps 1.0))))
+               (if (<= vis-reg 0)
+                   (or cap-w 188.0)
+                 (float (floor (/ avail (float vis-reg))))))))
+        (let* ((fit-normal (compute-fit 156.0 3.0 t))
+               (cap-max 156.0)
+               (sgap 3.0)
+               (show-vsep t)
+               (raw-fit fit-normal))
+          (when (< fit-normal 68.0)
+            (let ((fit-compact (compute-fit 112.0 2.0 nil)))
+              (if (>= fit-compact 48.0)
+                  (setq cap-max 112.0 sgap 2.0 show-vsep nil raw-fit fit-compact)
+                (setq cap-max 88.0 sgap 1.5 show-vsep nil
+                      raw-fit (compute-fit 88.0 1.5 nil)))))
+          (let* ((target-w (if cap-w (min cap-w raw-fit) raw-fit))
+                 (tab-w (max floor-w target-w))
+                 (overflow-p (and (> vis-reg 0) (< raw-fit floor-w)))
+                 (shrinking-p (and (> vis-reg 0)
+                                   (or (null cap-w) (<= raw-fit cap-w)))))
+            (list :tab-w tab-w
+                  :strip-gap sgap
+                  :show-vsep show-vsep
+                  :cap-max cap-max
+                  :shrinking shrinking-p
+                  :overflow overflow-p
+                  :vis-reg vis-reg)))))))
+
+(defun egfx-browser--topbar-measure-node-w (node st base-px)
+  "Estimate exact rendered `dp' width of a topbar chip/icon NODE."
+  (if (not (egaf-node-p node))
+      0.0
+    (let* ((props (egaf-node-props node))
+           (explicit-w (plist-get props :width)))
+      (cond
+       ((numberp explicit-w) (float explicit-w))
+       (t
+        (let* ((children (egaf-node-children node))
+               (txt-node (cl-find-if (lambda (c) (and (egaf-node-p c) (eq (egaf-node-type c) 'text)))
+                                     children))
+               (txt (and txt-node (or (plist-get (egaf-node-props txt-node) :text) "")))
+               (sz (float (or (and txt-node (plist-get (egaf-node-props txt-node) :size))
+                              (- base-px 2.0))))
+               (wt (or (and txt-node (plist-get (egaf-node-props txt-node) :weight)) 'bold))
+               (tw (if (and (stringp txt) (not (string-empty-p txt)))
+                       (float (or (plist-get (egfx-measure-text
+                                              txt :size sz :font (egaf-style-get st :font-sans)
+                                              :weight wt)
+                                             :width)
+                                  (* (length txt) (* sz 0.62))))
+                     14.0)))
+          (+ 12.0 tw)))))))
+
 (defun egfx-browser--render-topbar (app st vw _vh)
-  "Render 40px architectural single-row EGAF top bar matching original aesthetic."
+  "Render architectural single-row EGAF top bar in logical `dp'."
   (let* ((_rev (egaf-get app :rev 0))
          (base-px (float (or (egaf-style-get st :shell-base-px) 13.5)))
          (active (egfx-browser--active-browser-buffer))
@@ -1978,7 +2275,7 @@ when the sidebar renders the padlock inline inside the address box)."
                           (not (and (buffer-live-p active)
                                     (buffer-local-value 'egfx-browser--private active)))
                           (egfx-browser--store-bookmark-p act-url)))
-         (top-h (float (egfx-browser--shell-effective-topbar-height)))
+         (top-h (egfx-browser--shell-topbar-height-dp app))
          (chrome-layout (egfx-browser--effective-chrome-layout))
          (legacy-style (with-suppressed-warnings ((obsolete egfx-browser-tab-style))
                          (or egfx-browser-tab-style 'compact)))
@@ -1989,36 +2286,6 @@ when the sidebar renders the padlock inline inside the address box)."
                             'icon))
          (pin-title-p (and (boundp 'egfx-browser-pinned-tab-style)
                            (eq egfx-browser-pinned-tab-style 'icon-title)))
-         (char-w (float (max 7 (or (ignore-errors (frame-char-width)) 9))))
-         (raw-max-w (and (boundp 'egfx-browser-tab-max-width)
-                         (integerp egfx-browser-tab-max-width)
-                         (> egfx-browser-tab-max-width 0)
-                         egfx-browser-tab-max-width))
-         ;; Pixels when >= 60 (canonical), or legacy column count * char-w when < 60
-         (max-tab-px (when raw-max-w
-                       (max 96.0 (min 360.0
-                                      (if (< raw-max-w 60)
-                                          (* (float raw-max-w) char-w)
-                                        (float raw-max-w))))))
-         ;; Deterministic uniform width for EVERY unpinned tab (active == inactive):
-         ;; clicking any tab changes ONLY highlight colors with 0.0px layout shift!
-         (uniform-tab-w
-          (cond
-           ((null max-tab-px)
-            (let* ((vis-reg (max 1 (cl-count-if
-                                    (lambda (b)
-                                      (let* ((gid (or (buffer-local-value 'egfx-browser--group-id b) ""))
-                                             (grp (and (not (string-empty-p gid))
-                                                       (egfx-browser--group-get gid))))
-                                        (or (null grp)
-                                            (not (plist-get grp :collapsed))
-                                            (eq b active))))
-                                    regular)))
-                   (pin-w (* (float (length pinned)) (if pin-title-p 110.0 34.0)))
-                   (avail (max 120.0 (- vw 300.0 pin-w))))
-              (max 104.0 (/ avail (float vis-reg)))))
-           ((< vw 640.0) (min max-tab-px 144.0))
-           (t (min max-tab-px 240.0))))
          (chrome-bg (egaf-style-get st :surface-chrome))
          (bdr-chrome (egaf-style-get st :border-chrome))
          (elev-bg (egaf-style-get st :surface-elevated))
@@ -2035,6 +2302,95 @@ when the sidebar renders the padlock inline inside the address box)."
          (right-dyn (egfx-browser--shell-right-dynamic-nodes active st vw base-px))
          (hairline (egaf-color-alpha fg (if dark-p 0.13 0.14)))
          (act-gleam (egaf-color-alpha fg (if dark-p 0.14 0.15)))
+         (tab-h (min (- top-h 4.0) 28.0))
+         ;; Exact visible tab-strip viewport width in logical `dp'
+         (strip-viewport-w
+          (if addr-only-p
+              (max 80.0 (- vw 280.0))
+            (let* ((l-cnt (if (eq legacy-style 'none) 3 4))
+                   (left-w (+ (* (float l-cnt) 28.0)
+                              (* (float (max 0 (1- l-cnt))) 2.0)
+                              (if (and loading (eq load-prog-style 'percent)) 32.0 0.0)))
+                   (pin-w (if pinned
+                              (let ((pw 6.0)
+                                    (pn (length pinned)))
+                                (dolist (pb pinned)
+                                  (let* ((pst (egfx-browser--tabs-buffer-snapshot pb))
+                                         (phome (or (plist-get pst :pinned-home-url) ""))
+                                         (purl (or (plist-get pst :url) ""))
+                                         (drifted (and (not (string-empty-p phome))
+                                                       (not (equal phome purl))))
+                                         (paud (or (plist-get pst :playing-audio)
+                                                   (plist-get pst :muted)))
+                                         (pttl (and pin-title-p
+                                                    (egfx-browser--tab-display-title pst)))
+                                         (tw (+ 16.0 14.0 2.0
+                                                (if (and pttl (not (string-empty-p pttl)))
+                                                    (+ 5.0
+                                                       (float (or (plist-get
+                                                                   (egfx-measure-text
+                                                                    pttl :size (- base-px 1.0)
+                                                                    :font (egaf-style-get st :font-sans))
+                                                                   :width)
+                                                                  48.0)))
+                                                  0.0)
+                                                (if drifted 9.5 0.0)
+                                                (if paud 21.0 0.0))))
+                                    (setq pw (+ pw (if pin-title-p (min 132.0 tw) tw)))))
+                                (+ pw (* (float pn) 2.0) 9.0))
+                            0.0))
+                   (act-badges-w
+                    (if act-badges
+                        (+ (cl-reduce #'+ (mapcar (lambda (n)
+                                                    (egfx-browser--topbar-measure-node-w n st base-px))
+                                                  act-badges)
+                                      :initial-value 0.0)
+                           (* 4.0 (float (max 0 (1- (length act-badges))))))
+                      0.0))
+                   (right-dyn-w
+                    (if right-dyn
+                        (+ (cl-reduce #'+ (mapcar (lambda (n)
+                                                    (egfx-browser--topbar-measure-node-w n st base-px))
+                                                  right-dyn)
+                                      :initial-value 0.0)
+                           (* 2.0 (float (max 0 (1- (length right-dyn))))))
+                      0.0))
+                   (r-fixed-cnt (+ (if (>= vw 620.0) 1 0)
+                                   (if (>= vw 560.0) 1 0)
+                                   1  ; split
+                                   (if (eq legacy-style 'none) 0 1) ; omni
+                                   1)) ; menu
+                   (omni-extra (if (eq legacy-style 'popover) 24.0 0.0))
+                   (r-items (+ (if act-badges 1 0)
+                               (length right-dyn)
+                               r-fixed-cnt))
+                   (right-w (+ act-badges-w right-dyn-w
+                               (* (float r-fixed-cnt) 28.0) omni-extra
+                               (* 2.0 (float (max 0 (1- r-items))))))
+                   (top-children (+ 1 (if pinned 1 0) 1 1 1))
+                   (outer-gaps (* 4.0 (float (max 0 (1- top-children))))))
+              (max 80.0
+                   (- vw 16.0 left-w pin-w 28.0 right-w outer-gaps 2.0)))))
+         (max-tab-px (egfx-browser--shell-effective-tab-max-width strip-viewport-w vw))
+         ;; Chrome-style Shrink-to-Fit layout: both capped (`auto'/cols/dp) and `nil'/`fill'
+         ;; shrink uniformly to keep ALL tabs visible inside `strip-viewport-w' with
+         ;; zero horizontal scrolling across 4 progressive density tiers!
+         (tb-layout (if addr-only-p
+                        (list :tab-w 188.0 :strip-gap 3.0 :show-vsep t
+                              :cap-max 156.0 :shrinking nil :overflow nil :vis-reg 0)
+                      (egfx-browser--topbar-compute-layout
+                       regular active strip-viewport-w max-tab-px st base-px)))
+         (uniform-tab-w (plist-get tb-layout :tab-w))
+         (strip-gap (plist-get tb-layout :strip-gap))
+         (show-vsep-p (plist-get tb-layout :show-vsep))
+         (group-cap-max (plist-get tb-layout :cap-max))
+         (shrinking-p (plist-get tb-layout :shrinking))
+         (overflow-p (plist-get tb-layout :overflow))
+         (vis-reg (plist-get tb-layout :vis-reg))
+         ;; 4 Progressive Density Tiers (pure 1x dp, identical width -> 0.0px click shift!)
+         (icon-only-p (< uniform-tab-w 48.0))
+         (micro-title-p (and (not icon-only-p) (< uniform-tab-w 68.0)))
+         (compact-p (and (not icon-only-p) (not micro-title-p) (< uniform-tab-w 96.0)))
          ;; Fully opaque blended icon tones -> zero alpha-overlap hotspots at joints!
          (dim-close (egfx-browser--color-blend chrome-bg fg (if dark-p 0.44 0.46)))
          (dis-ico (egfx-browser--color-blend chrome-bg fg (if dark-p 0.34 0.34)))
@@ -2052,7 +2408,7 @@ when the sidebar renders the padlock inline inside the address box)."
          (emitted-groups (make-hash-table :test #'equal)))
     (cl-labels
         ((make-vsep (h visible-p)
-           ;; Always occupies exact 1.0px slot so active-tab switches shift 0.0px!
+           ;; Always occupies exact 1.0dp slot so active-tab switches shift 0.0px!
            (egaf-box :width 1.0 :height h
                      :bg (if visible-p hairline 'transparent)
                      :flex-shrink 0.0))
@@ -2072,26 +2428,38 @@ when the sidebar renders the padlock inline inside the address box)."
                   (tab-id-sym (intern (format "shell-tab-%s" tid)))
                   (cls-id-sym (intern (format "shell-close-%s" tid)))
                   (mut-id-sym (intern (format "shell-mute-%s" tid)))
-                  ;; Unified architectural 28px datum & crisp 3px micro-radius;
+                  ;; Unified architectural 28dp datum & crisp 3dp micro-radius;
                   ;; in-group tabs sit 100% flush top/bottom with zero nested border!
-                  (tab-h 28.0)
                   (tab-r (cond
                           ((not in-group-p) 3.0)
                           (last-in-group-p '(0.0 3.0 3.0 0.0))
                           (t 0.0)))
-                  (tab-w uniform-tab-w))
+                  (tab-w uniform-tab-w)
+                  (tab-pad (cond (icon-only-p '(0 2))
+                                 ((or compact-p micro-title-p) '(0 5))
+                                 (t '(0 8))))
+                  (tab-gap (cond (icon-only-p 0.0)
+                                 (compact-p 3.5)
+                                 (micro-title-p 4.0)
+                                 (t 6.0)))
+                  (show-close-p (cond (icon-only-p nil)
+                                      (micro-title-p nil)
+                                      (compact-p is-act)
+                                      (t t)))
+                  (cls-sz (if compact-p 16.0 18.0)))
              (cons
               tab-w
               (egaf-hstack
                :key tab-id-sym :id tab-id-sym
-               :width tab-w :height tab-h :padding '(0 8) :gap 6.0 :radius tab-r
-               :align 'center :flex-shrink 0.0 :overflow 'hidden :cursor 'pointer
+               :width tab-w :height tab-h :padding tab-pad :gap tab-gap :radius tab-r
+               :align 'center :justify (when icon-only-p 'center)
+               :flex-shrink 0.0 :overflow 'hidden :cursor 'pointer
                ;; Clean transparent gap under dragged tab (native Chrome/Safari feel, zero empty box!)
                :bg (cond (is-dragging 'transparent)
                          (is-act elev-bg)
                          (is-sec (egaf-color-alpha accent 0.11))
                          (t 'transparent))
-               ;; Ungrouped tabs keep permanent 1px border slot (0px jump);
+               ;; Ungrouped tabs keep permanent 1dp border slot (0px jump);
                ;; grouped tabs fill flush inside the outer group frame (zero double border!).
                :border (unless in-group-p
                          (list 1.0
@@ -2127,34 +2495,54 @@ when the sidebar renders the padlock inline inside the address box)."
                   (t
                    (egfx-browser--shell-activate-tab b))))
                (unless is-dragging
-                 (list
-                  (if (and nhuman (not is-act))
-                      (egaf-box :width 15.0 :height 15.0 :align 'center :justify 'center
+                 (if icon-only-p
+                     ;; Tier 4: Centered 16dp favicon with corner audio/attention dot
+                     (list
+                      (egaf-zstack :width 18.0 :height 18.0
+                                   :align 'center :justify 'center
+                                   :flex-shrink 0.0
+                        (egfx-browser--shell-favicon burl st bpriv b 16.0)
+                        (when (or (and nhuman (not is-act)) audio muted)
+                          (egaf-box :position 'absolute :right 0.0 :bottom 0.0
+                                    :width 6.0 :height 6.0 :radius 99.0
+                                    :bg (cond ((and nhuman (not is-act)) warn-col)
+                                              (muted fg-mut)
+                                              (t ok-col))
+                                    :border (list 1.0 chrome-bg)))))
+                   (list
+                    (if (and nhuman (not is-act))
+                        (egaf-box :width 15.0 :height 15.0
+                                  :align 'center :justify 'center
+                                  :flex-shrink 0.0
+                          (egaf-box :width 7.0 :height 7.0
+                                    :radius 99.0 :bg warn-col))
+                      (egfx-browser--shell-favicon burl st bpriv b 15.0))
+                    (egaf-text ttl :size (- base-px 0.5)
+                               :weight (if is-act 'semibold 'normal)
+                               :color (cond (is-act fg) (susp fg-susp) (t fg-sec))
+                               :flex 1.0 :ellipsis t)
+                    (when (and (or audio muted) (not micro-title-p))
+                      (egaf-box :key mut-id-sym :id mut-id-sym
+                                :width cls-sz :height cls-sz :radius 3.0
+                                :align 'center :justify 'center
+                                :flex-shrink 0.0 :hover (list :bg hov-bg)
+                                :on-click (lambda (ev)
+                                            (egaf-stop-propagation ev)
+                                            (egfx-browser-toggle-mute-buffer b))
+                        (egfx-browser--vec-speaker (if muted fg-mut ok-col) muted t)))
+                    (when show-close-p
+                      (egaf-box :key cls-id-sym :id cls-id-sym
+                                :width cls-sz :height cls-sz :radius 3.0
+                                :align 'center :justify 'center
                                 :flex-shrink 0.0
-                        (egaf-box :width 7.0 :height 7.0 :radius 99.0 :bg warn-col))
-                    (egfx-browser--shell-favicon burl st bpriv b 15.0))
-                  (egaf-text ttl :size (- base-px 0.5)
-                             :weight (if is-act 'semibold 'normal)
-                             :color (cond (is-act fg) (susp fg-susp) (t fg-sec))
-                             :flex 1.0 :ellipsis t)
-                  (when (or audio muted)
-                    (egaf-box :key mut-id-sym :id mut-id-sym
-                              :width 18.0 :height 18.0 :radius 3.0 :align 'center :justify 'center
-                              :flex-shrink 0.0 :hover (list :bg hov-bg)
-                              :on-click (lambda (ev)
-                                          (egaf-stop-propagation ev)
-                                          (egfx-browser-toggle-mute-buffer b))
-                      (egfx-browser--vec-speaker (if muted fg-mut ok-col) muted t)))
-                  (egaf-box :key cls-id-sym :id cls-id-sym
-                            :width 18.0 :height 18.0 :radius 3.0 :align 'center :justify 'center
-                            :flex-shrink 0.0
-                            :hover (list :bg (egaf-color-alpha (egaf-style-get st :danger) 0.20))
-                            :on-click (lambda (ev)
-                                        (egaf-stop-propagation ev)
-                                        (egfx-browser--shell-call-in-browser
-                                         (lambda () (egfx-browser--close-buffer b))))
-                    (egfx-browser--vec-stop (if is-act fg-sec dim-close) 11.0)))))))))
-      ;; Scheme A: Architectural flush-fit 3px micro-radius group blocks (zero inner gutter!)
+                                :hover (list :bg (egaf-color-alpha (egaf-style-get st :danger) 0.20))
+                                :on-click (lambda (ev)
+                                            (egaf-stop-propagation ev)
+                                            (egfx-browser--shell-call-in-browser
+                                             (lambda () (egfx-browser--close-buffer b))))
+                        (egfx-browser--vec-stop (if is-act fg-sec dim-close)
+                                                (if compact-p 10.0 11.0))))))))))))
+      ;; Scheme A: Architectural flush-fit 3dp micro-radius group blocks (zero inner gutter!)
       (unless addr-only-p
         (dolist (b regular)
           (let* ((gid (or (buffer-local-value 'egfx-browser--group-id b) ""))
@@ -2178,29 +2566,21 @@ when the sidebar renders the padlock inline inside the address box)."
                        (vis-cnt (length vis-members))
                        (chip-font (egaf-style-get st :font-sans))
                        (cnt-str (format "%d" (length members)))
-                       (title-w (float (or (plist-get (egfx-measure-text
-                                                       gtitle :size (- base-px 1.5)
-                                                       :font chip-font :weight 'semibold)
-                                                      :width)
-                                           0.0)))
-                       (cnt-w (float (or (plist-get (egfx-measure-text
-                                                     cnt-str :size (- base-px 2.5)
-                                                     :font chip-font :weight 'semibold)
-                                                    :width)
-                                         0.0)))
-                       ;; Exact flush cap width: padding(16) + 2*gap(10) + icon(9.5) + text + count
-                       (chip-w (min 156.0 (+ 16.0 10.0 9.5 title-w cnt-w)))
+                       ;; Exact flush cap width shared with `egfx-browser--topbar-compute-layout'
+                       (chip-w (egfx-browser--topbar-group-cap-width
+                                gtitle (length members) st base-px group-cap-max))
                        (chip-id (intern (format "shell-grp-%s" gid)))
                        (tray-id (intern (format "shell-tray-%s" gid)))
                        (inner-nodes nil)
                        (inner-w chip-w)
                        (m-prev-kind 'chip)
                        (m-idx 0))
-                  ;; Flush left cap: fills 100% top/bottom/left of the 28px group frame (0px air gap!)
+                  ;; Flush left cap: fills 100% top/bottom/left of the 28dp group frame (0px air gap!)
                   (push
                    (egaf-hstack
                     :key chip-id :id chip-id
-                    :height 28.0 :max-width 156.0 :padding '(0 8) :gap 5.0
+                    :width chip-w :height tab-h :padding '(0 8)
+                    :gap 5.0
                     :radius (if vis-members '(3.0 0.0 0.0 3.0) 3.0)
                     :align 'center :overflow 'hidden :flex-shrink 0.0 :cursor 'pointer
                     :bg gcol
@@ -2227,8 +2607,9 @@ when the sidebar renders the padlock inline inside the address box)."
                            (is-last (= m-idx vis-cnt))
                            (pair (render-top-tab mb t is-last)))
                       (when (memq m-prev-kind '(active inactive))
-                        (push (make-vsep 16.0 (or (eq m-prev-kind 'active) m-act
-                                                  (and (eq m-prev-kind 'inactive) (not m-act))))
+                        (push (make-vsep 16.0
+                                         (or (eq m-prev-kind 'active) m-act
+                                             (and (eq m-prev-kind 'inactive) (not m-act))))
                               inner-nodes)
                         (setq inner-w (+ inner-w 1.0)))
                       (push (cdr pair) inner-nodes)
@@ -2237,15 +2618,14 @@ when the sidebar renders the padlock inline inside the address box)."
                   (setq strip-natural-w (+ strip-natural-w inner-w)
                         strip-item-cnt (1+ strip-item-cnt)
                         prev-kind 'tray)
-                  ;; Flush architectural group container (H=28, R=3, padding=0, gap=0):
-                  ;; overlay 1px frame stays crisp on top of active/inactive member fills.
+                  ;; Flush architectural group container (28dp height, 3dp radius, 0 gutter):
                   (push
                    (egaf-zstack
                     :key tray-id :id tray-id
-                    :width inner-w :height 28.0 :radius 3.0
+                    :width inner-w :height tab-h :radius 3.0
                     :flex-shrink 0.0 :overflow 'hidden
                     :bg (egaf-color-alpha gcol (if vis-members (if dark-p 0.09 0.055) 0.0))
-                    (egaf-hstack :width 'fill :height 28.0 :padding 0.0 :gap 0.0
+                    (egaf-hstack :width 'fill :height tab-h :padding 0.0 :gap 0.0
                                  :align 'center :overflow 'hidden
                       (nreverse inner-nodes))
                     (when (or vis-members is-drop-tgt)
@@ -2258,9 +2638,10 @@ when the sidebar renders the padlock inline inside the address box)."
              (t
               (let* ((is-act (eq b active))
                      (pair (render-top-tab b nil)))
-                ;; Constant 1px separator slot between every adjacent pair of ungrouped tabs!
-                (when (memq prev-kind '(active inactive))
-                  (push (make-vsep 14.0 (and (eq prev-kind 'inactive) (not is-act)))
+                ;; Constant 1dp separator slot between adjacent ungrouped tabs in Normal density
+                (when (and show-vsep-p (memq prev-kind '(active inactive)))
+                  (push (make-vsep 14.0
+                                   (and (eq prev-kind 'inactive) (not is-act)))
                         pill-nodes)
                   (setq strip-natural-w (+ strip-natural-w 1.0)
                         strip-item-cnt (1+ strip-item-cnt)))
@@ -2269,8 +2650,9 @@ when the sidebar renders the padlock inline inside the address box)."
                       strip-item-cnt (1+ strip-item-cnt)
                       prev-kind (if is-act 'active 'inactive)))))))))
     (egaf-zstack :width 'fill :height 'fill :bg chrome-bg
-      ;; Absolute 1px bottom hairline so inner hstack keeps exact `top-h' matching Sidebar nav row!
-      (egaf-hstack :width 'fill :height top-h :padding '(0 8) :gap 4.0 :align 'center
+      ;; Absolute 1dp bottom hairline so inner hstack keeps exact `top-h' matching Sidebar nav row!
+      (egaf-hstack :width 'fill :height top-h :padding '(0 8)
+                   :gap 4.0 :align 'center
         ;; 1. Left uniform borderless ghost navigation controls (exact 0.0px anchor with Sidebar!)
         (egaf-hstack :gap 2.0 :align 'center :flex-shrink 0.0
           (unless (eq legacy-style 'none)
@@ -2310,7 +2692,8 @@ when the sidebar renders the padlock inline inside the address box)."
                        :size (- base-px 2.0) :weight 'semibold :color warn-col :ellipsis nil)))
         ;; 2. Flush borderless Pinned Dock icon slots (or icon+title per `pinned-tab-style')
         (when (and pinned (not addr-only-p))
-          (egaf-hstack :gap 2.0 :align 'center :flex-shrink 0.0 :padding '(0 2 0 4)
+          (egaf-hstack :gap 2.0 :align 'center :flex-shrink 0.0
+                       :padding '(0 2 0 4)
             (mapcar
              (lambda (pb)
                (let* ((pst (egfx-browser--tabs-buffer-snapshot pb))
@@ -2326,7 +2709,8 @@ when the sidebar renders the padlock inline inside the address box)."
                       (pmut-sym (intern (format "shell-pin-mute-%s" ptid))))
                  (egaf-hstack
                   :key pid-sym :id pid-sym
-                  :height 28.0 :padding '(0 7) :gap 5.0 :radius 3.0 :align 'center
+                  :height tab-h :padding '(0 7) :gap 5.0
+                  :radius 3.0 :align 'center
                   :max-width (when pin-title-p 132.0)
                   :flex-shrink 0.0 :overflow 'hidden :cursor 'pointer
                   :bg (if is-act elev-bg 'transparent)
@@ -2349,7 +2733,8 @@ when the sidebar renders the padlock inline inside the address box)."
                                :weight (if is-act 'semibold 'normal)
                                :color (if is-act fg fg-sec) :ellipsis t))
                   (when drifted
-                    (egaf-box :width 4.5 :height 4.5 :radius 99.0 :bg accent))
+                    (egaf-box :width 4.5 :height 4.5
+                              :radius 99.0 :bg accent))
                   (when (or paudio pmuted)
                     (egaf-box :key pmut-sym :id pmut-sym
                               :width 16.0 :height 16.0 :radius 3.0
@@ -2360,20 +2745,23 @@ when the sidebar renders the padlock inline inside the address box)."
                                           (egfx-browser-toggle-mute-buffer pb))
                       (egfx-browser--vec-speaker (if pmuted fg-mut ok-col) pmuted t))))))
              pinned)
-            (egaf-box :width 1.0 :height 16.0 :margin '(0 4) :bg hairline :flex-shrink 0.0)))
-        ;; 3. Either single-row Address Pill (`minimal') OR Fluid Scrollable Tab Strip
+            (egaf-box :width 1.0 :height 16.0
+                      :margin '(0 4) :bg hairline :flex-shrink 0.0)))
+        ;; 3. Either single-row Address Pill (`minimal') OR Fluid Shrink-to-Fit Tab Strip
         (if addr-only-p
             (let* ((ast (and (buffer-live-p active) (egfx-browser--tabs-buffer-snapshot active)))
                    (attl (if ast (egfx-browser--tab-display-title ast) "New Tab"))
                    (ahost (or (egfx-browser--short-host act-url) "")))
-              (egaf-hstack :id 'shell-addr-bar :flex 1.0 :height 28.0 :padding '(0 10)
-                           :gap 7.0 :radius 3.0 :align 'center :cursor 'pointer
+              (egaf-hstack :id 'shell-addr-bar :flex 1.0 :height tab-h
+                           :padding '(0 10) :gap 7.0 :radius 3.0
+                           :align 'center :cursor 'pointer
                            :bg elev-bg :border (list 1.0 act-gleam)
                            :on-click (lambda (_e)
                                        (egfx-browser--shell-call-in-browser
                                         #'egfx-browser-edit-url))
                 (when act-badges
-                  (egaf-hstack :gap 4.0 :align 'center :flex-shrink 0.0 act-badges))
+                  (egaf-hstack :gap 4.0 :align 'center
+                               :flex-shrink 0.0 act-badges))
                 (unless start-p
                   (egfx-browser--shell-favicon act-url st
                                                (and ast (plist-get ast :private))
@@ -2384,7 +2772,8 @@ when the sidebar renders the padlock inline inside the address box)."
                 (egaf-spacer)
                 (when (not start-p)
                   (egaf-box :key 'shell-btn-bookmark :id 'shell-btn-bookmark
-                            :width 22.0 :height 22.0 :radius 3.0 :align 'center :justify 'center
+                            :width 22.0 :height 22.0 :radius 3.0
+                            :align 'center :justify 'center
                             :flex-shrink 0.0 :cursor 'pointer :hover (list :bg hov-bg)
                             :on-click (lambda (ev)
                                         (egaf-stop-propagation ev)
@@ -2394,12 +2783,19 @@ when the sidebar renders the padlock inline inside the address box)."
                     (egfx-browser--vec-star (if bookmarked warn-col fg-mut) bookmarked)))))
           (list
            (when (> strip-item-cnt 0)
-             (egaf-scroll :id 'shell-top-tabs :scroll-id 'shell-top-tabs
-                          :width (+ strip-natural-w (* 3.0 (float (max 0 (1- strip-item-cnt)))) 1.0)
-                          :min-width 48.0 :flex-shrink 1.0 :height 28.0
-                          :direction 'row :overflow-x 'auto :show-scrollbar nil
-               (egaf-hstack :height 28.0 :gap 3.0 :align 'center :flex-shrink 0.0
-                 (nreverse pill-nodes))))
+             (let* ((natural-strip-w (+ strip-natural-w
+                                        (* strip-gap (float (max 0 (1- strip-item-cnt))))
+                                        1.0))
+                    (use-flex-p (or overflow-p
+                                    (> natural-strip-w strip-viewport-w)
+                                    (and (> vis-reg 0) shrinking-p))))
+               (egaf-scroll :id 'shell-top-tabs :scroll-id 'shell-top-tabs
+                            :width (unless use-flex-p natural-strip-w)
+                            :flex (when use-flex-p 1.0)
+                            :min-width 48.0 :flex-shrink 1.0 :height tab-h
+                            :direction 'row :overflow-x 'auto :show-scrollbar nil
+                 (egaf-hstack :height tab-h :gap strip-gap :align 'center :flex-shrink 0.0
+                   (nreverse pill-nodes)))))
            (egfx-browser--shell-icon-btn
             'shell-btn-new
             (egfx-browser--vec-plus ico-hi 15.0)
@@ -2445,9 +2841,10 @@ when the sidebar renders the padlock inline inside the address box)."
                        (egfx-browser--shell-call-in-browser
                         #'egfx-browser-split-toggle)))
           (cond
-           ((eq legacy-style 'popover)
-            (egaf-hstack :id 'shell-btn-omni :height 26.0 :padding '(0 8) :gap 5.0
-                         :radius 3.0 :align 'center :cursor 'pointer
+           ((or (eq legacy-style 'popover) overflow-p)
+            (egaf-hstack :id 'shell-btn-omni :height 26.0
+                         :padding '(0 7) :gap 4.0 :radius 3.0
+                         :align 'center :cursor 'pointer
                          :bg (egaf-style-get st :surface-2) :hover (list :bg hov-bg)
                          :on-click (lambda (_e)
                                      (egfx-browser--shell-call-in-browser
@@ -2471,11 +2868,11 @@ when the sidebar renders the padlock inline inside the address box)."
                        (egfx-browser--shell-call-in-browser #'egfx-browser-menu)))))
       (egaf-box :position 'absolute :left 0.0 :right 0.0 :bottom 0.0
                 :height 1.0 :bg bdr-chrome :pointer-events 'none)
-      ;; Smooth 2px bottom loading progress bar (honors `egfx-browser-show-load-progress')
+      ;; Smooth bottom loading progress bar (honors `egfx-browser-show-load-progress')
       (when (and progress load-prog-style (> progress 0.0))
         (egaf-box :position 'absolute :left 0.0 :bottom 0.0
-                  :width (* vw (min 1.0 (max 0.06 progress))) :height 2.0
-                  :bg accent))
+                  :width (* vw (min 1.0 (max 0.06 progress)))
+                  :height 2.0 :bg accent))
       ;; 120 FPS lifted floating tab pill with native GPU drop shadow & clean border
       (when drag-st
         (let* ((dst (egfx-browser--tabs-buffer-snapshot drag-buf))
@@ -2495,15 +2892,23 @@ when the sidebar renders the padlock inline inside the address box)."
           (egaf-hstack
            :id 'shell-drag-ghost
            :position 'absolute :left gx :top gy
-           :width dw :height dh :padding '(0 8) :gap 6.0 :radius 3.0
-           :align 'center :overflow 'hidden :pointer-events 'none
+           :width dw :height dh
+           :padding (if (< dw 48.0) '(0 2) (if (< dw 96.0) '(0 5) '(0 8)))
+           :gap (if (< dw 48.0) 0.0 (if (< dw 96.0) 4.0 6.0))
+           :radius 3.0
+           :align 'center :justify (when (< dw 48.0) 'center)
+           :overflow 'hidden :pointer-events 'none
            :bg elev-bg
            :border (list 1.0 ghost-bdr)
-           :shadow (list :blur 14.0 :dy 3.0 :color (if dark-p "#00000080" "#00000028"))
-           (egfx-browser--shell-favicon durl st (plist-get dst :private) drag-buf 15.0)
-           (egaf-text dttl :size (- base-px 0.5) :weight 'semibold :color fg
-                      :flex 1.0 :ellipsis t)
-           (egfx-browser--vec-stop fg-sec 11.0)))))))
+           :shadow (list :blur 14.0 :dy 3.0
+                         :color (if dark-p "#00000080" "#00000028"))
+           (egfx-browser--shell-favicon durl st (plist-get dst :private) drag-buf
+                                        (if (< dw 48.0) 16.0 15.0))
+           (when (>= dw 48.0)
+             (egaf-text dttl :size (- base-px 0.5) :weight 'semibold :color fg
+                        :flex 1.0 :ellipsis t))
+           (when (>= dw 68.0)
+             (egfx-browser--vec-stop fg-sec 11.0))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Declarative EGAF 260px Full-Height Sidebar & Floating Drawer Renderer
@@ -2694,7 +3099,7 @@ when the sidebar renders the padlock inline inside the address box)."
                    tabs))
          (earlier (egfx-browser--earlier-tabs))
          (spaces (egfx-browser-space-list))
-         (top-h (float (egfx-browser--shell-effective-topbar-height)))
+         (top-h (egfx-browser--shell-topbar-height-dp app))
          (sb-bg (egaf-style-get st :surface-chrome))
          (bdr-chrome (egaf-style-get st :border-chrome))
          (elev-bg (egaf-style-get st :surface-elevated))
@@ -3111,6 +3516,7 @@ when the sidebar renders the padlock inline inside the address box)."
              :backend (when egfx-browser--force-egaf-shell 'mock)
              :palette 'emacs
              :style-overrides toks
+             :ui-scale (egfx-browser--shell-ui-scale-override)
              :width 1200 :height (egfx-browser--shell-effective-topbar-height)
              :state '(:rev 0)
              :render #'egfx-browser--render-shell)))))
@@ -3175,12 +3581,16 @@ when the sidebar renders the padlock inline inside the address box)."
                    :in egfx-browser--drawer-frame
                    :palette 'emacs
                    :style-overrides toks
+                   :ui-scale (egfx-browser--shell-ui-scale-override)
                    :width dw :height dh
                    :state '(:rev 0)
                    :render (lambda (a s w h)
                              (egfx-browser--render-sidebar a s w h t))))))
         (let ((frame-resize-pixelwise t))
           (set-frame-size egfx-browser--drawer-frame dw dh t)
+          (when-let* ((cv (and (egaf-live-p egfx-browser--drawer-app)
+                               (egaf-canvas-of egfx-browser--drawer-app))))
+            (egfx-configure cv :width dw :height dh))
           (set-frame-position egfx-browser--drawer-frame dx dy))
         (when (egaf-live-p egfx-browser--drawer-app)
           (egaf-update egfx-browser--drawer-app :rev #'1+))
@@ -4194,9 +4604,10 @@ while the parent Emacs frame keeps rock-solid OS keyboard & IME focus."
 
 (defun egfx-browser--omni-ensure-app (&optional parent-frame)
   "Create or reuse the non-focus-stealing in-card EGAF Browser Hub app."
-  (let ((card-w 780)
-        (card-h 496)
-        (toks (egfx-browser--shell-theme-tokens parent-frame)))
+  (let* ((msz (egfx-browser--shell-modal-size 780 496 parent-frame))
+         (card-w (car msz))
+         (card-h (cdr msz))
+         (toks (egfx-browser--shell-theme-tokens parent-frame)))
     (cond
      (egfx-browser--force-egaf-shell
       (unless (egaf-live-p egfx-browser--omni-app)
@@ -4205,6 +4616,7 @@ while the parent Emacs frame keeps rock-solid OS keyboard & IME focus."
                 (egaf-mount :name 'egfx-browser-omni
                             :buffer obuf :in 'detached :backend 'mock
                             :palette 'emacs :style-overrides toks
+                            :ui-scale (egfx-browser--shell-ui-scale-override)
                             :width card-w :height card-h
                             :state '(:rev 0 :query "" :scope all :selected-idx 0)
                             :render #'egfx-browser--omni-render))))
@@ -4239,10 +4651,17 @@ while the parent Emacs frame keeps rock-solid OS keyboard & IME focus."
                   (egaf-mount :name 'egfx-browser-omni
                               :buffer obuf :in egfx-browser--omni-frame
                               :palette 'emacs :style-overrides toks
+                              :ui-scale (egfx-browser--shell-ui-scale-override)
                               :width card-w :height card-h
                               :state '(:rev 0 :query "" :scope all :selected-idx 0)
                               :render #'egfx-browser--omni-render))))
-        egfx-browser--omni-app)))))
+        egfx-browser--omni-app)))
+    (when (egaf-live-p egfx-browser--omni-app)
+      (when-let* ((cv (egaf-canvas-of egfx-browser--omni-app)))
+        (egfx-configure cv :width card-w :height card-h))
+      (egaf-set-ui-scale egfx-browser--omni-app
+                         (egfx-browser--shell-ui-scale-override)))
+    egfx-browser--omni-app))
 
 (defun egfx-browser--omni-close ()
   "Hide the floating EGAF Browser Hub card and restore parent bindings."
@@ -4318,8 +4737,11 @@ SECTION is one of `all', `tabs', `bookmarks', `history', `downloads', `memory'."
         (when (and (not egfx-browser--force-egaf-shell)
                    (framep egfx-browser--omni-frame)
                    (frame-live-p egfx-browser--omni-frame))
-          (let ((frame-resize-pixelwise t))
-            (set-frame-size egfx-browser--omni-frame 780 496 t)
+          (let* ((frame-resize-pixelwise t)
+                 (msz (egfx-browser--shell-modal-size 780 496 parent)))
+            (set-frame-size egfx-browser--omni-frame (car msz) (cdr msz) t)
+            (when-let* ((cv (egaf-canvas-of app)))
+              (egfx-configure cv :width (car msz) :height (cdr msz)))
             (egfx-browser--popup-center-frame egfx-browser--omni-frame win))
           (unless (frame-visible-p egfx-browser--omni-frame)
             (make-frame-visible egfx-browser--omni-frame))
@@ -4483,9 +4905,11 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
   (egfx-browser--toast-egaf-close)
   (let* ((win (or (egfx-browser--primary-browser-window) (selected-window)))
          (parent (window-frame win))
-         (card-w 540)
          (row-est (+ 8 (cl-loop for s in sections sum (+ 2 (length (cdr s))))))
-         (card-h (max 300 (min 500 (+ 110 (* row-est 22)))))
+         (dp-h (max 300 (min 500 (+ 110 (* row-est 22)))))
+         (msz (egfx-browser--shell-modal-size 540 dp-h parent))
+         (card-w (car msz))
+         (card-h (cdr msz))
          (toks (egfx-browser--shell-theme-tokens parent)))
     (cond
      (egfx-browser--force-egaf-shell
@@ -4495,6 +4919,7 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
                 (egaf-mount :name 'egfx-browser-info
                             :buffer ibuf :in 'detached :backend 'mock
                             :palette 'emacs :style-overrides toks
+                            :ui-scale (egfx-browser--shell-ui-scale-override)
                             :width card-w :height card-h
                             :state '(:rev 0)
                             :render #'egfx-browser--info-egaf-render)))))
@@ -4527,11 +4952,16 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
                 (egaf-mount :name 'egfx-browser-info
                             :buffer ibuf :in egfx-browser--info-egaf-frame
                             :palette 'emacs :style-overrides toks
+                            :ui-scale (egfx-browser--shell-ui-scale-override)
                             :width card-w :height card-h
                             :state '(:rev 0)
                             :render #'egfx-browser--info-egaf-render))))))
     (let ((app egfx-browser--info-egaf-app)
           (km (make-sparse-keymap)))
+      (when (egaf-live-p app)
+        (when-let* ((cv (egaf-canvas-of app)))
+          (egfx-configure cv :width card-w :height card-h))
+        (egaf-set-ui-scale app (egfx-browser--shell-ui-scale-override)))
       (define-key km (kbd "j") (lambda () (interactive) (egfx-browser--info-egaf-scroll 48)))
       (define-key km (kbd "n") (lambda () (interactive) (egfx-browser--info-egaf-scroll 48)))
       (define-key km (kbd "C-n") (lambda () (interactive) (egfx-browser--info-egaf-scroll 48)))
@@ -4597,6 +5027,8 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
                  (frame-live-p egfx-browser--info-egaf-frame))
         (let ((frame-resize-pixelwise t))
           (set-frame-size egfx-browser--info-egaf-frame card-w card-h t)
+          (when-let* ((cv (egaf-canvas-of app)))
+            (egfx-configure cv :width card-w :height card-h))
           (egfx-browser--popup-center-frame egfx-browser--info-egaf-frame win))
         (unless (frame-visible-p egfx-browser--info-egaf-frame)
           (make-frame-visible egfx-browser--info-egaf-frame))
@@ -4685,8 +5117,9 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
                  (egfx-browser--primary-browser-window)
                  (selected-window)))
          (parent (if (window-live-p sw) (window-frame sw) (selected-frame)))
-         (card-w 336)
-         (card-h 110)
+         (msz (egfx-browser--shell-modal-size 336 110 parent))
+         (card-w (car msz))
+         (card-h (cdr msz))
          (toks (egfx-browser--shell-theme-tokens parent)))
     (when (timerp egfx-browser--toast-egaf-timer)
       (cancel-timer egfx-browser--toast-egaf-timer)
@@ -4700,6 +5133,7 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
                 (egaf-mount :name 'egfx-browser-toast
                             :buffer tbuf :in 'detached :backend 'mock
                             :palette 'emacs :style-overrides toks
+                            :ui-scale (egfx-browser--shell-ui-scale-override)
                             :width card-w :height card-h
                             :state '(:rev 0 :count 0)
                             :render #'egfx-browser--toast-egaf-render)))))
@@ -4732,10 +5166,16 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
                 (egaf-mount :name 'egfx-browser-toast
                             :buffer tbuf :in egfx-browser--toast-egaf-frame
                             :palette 'emacs :style-overrides toks
+                            :ui-scale (egfx-browser--shell-ui-scale-override)
                             :width card-w :height card-h
                             :state '(:rev 0 :count 0)
                             :render #'egfx-browser--toast-egaf-render))))))
     (setq egfx-browser--toast-egaf-open-p t)
+    (when (egaf-live-p egfx-browser--toast-egaf-app)
+      (when-let* ((cv (egaf-canvas-of egfx-browser--toast-egaf-app)))
+        (egfx-configure cv :width card-w :height card-h))
+      (egaf-set-ui-scale egfx-browser--toast-egaf-app
+                         (egfx-browser--shell-ui-scale-override)))
     (egfx-browser--shell-sync-app-styles parent)
     (egaf-batch
       (egaf-set egfx-browser--toast-egaf-app :count count)
@@ -4751,6 +5191,9 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
              (top-off (+ (nth 1 edges) (egfx-browser--shell-effective-topbar-height) 10))
              (left-x (max (+ (nth 0 edges) 10) (- (nth 2 edges) card-w 14))))
         (set-frame-size egfx-browser--toast-egaf-frame card-w card-h t)
+        (when-let* ((cv (and (egaf-live-p egfx-browser--toast-egaf-app)
+                             (egaf-canvas-of egfx-browser--toast-egaf-app))))
+          (egfx-configure cv :width card-w :height card-h))
         (set-frame-position egfx-browser--toast-egaf-frame left-x top-off))
       (unless (frame-visible-p egfx-browser--toast-egaf-frame)
         (make-frame-visible egfx-browser--toast-egaf-frame))
@@ -4852,21 +5295,21 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
                (let ((current-prefix-arg pfx))
                  (call-interactively cmd))))))))))
 
-(defun egfx-browser--cmd-egaf-card-size (view search-p &optional buf)
-  "Return `(WIDTH . HEIGHT)' in pixels for Command Palette VIEW."
-  (let* ((w 768)
-         (h (cond
-             (search-p 460)
-             ((eq view 'main) 476)
-             (t
-              (let* ((data (and (fboundp 'egfx-browser--menu-view-data)
-                                (egfx-browser--menu-view-data view buf)))
-                     (cols (plist-get data :columns))
-                     (max-rows (if cols
-                                   (cl-loop for c in cols maximize (length (cdr c)))
-                                 5)))
-                (max 248 (min 476 (+ 134 (* max-rows 27)))))))))
-    (cons w h)))
+(defun egfx-browser--cmd-egaf-card-size (view search-p &optional buf parent)
+  "Return scaled `(WIDTH . HEIGHT)' in pixels for Command Palette VIEW."
+  (let* ((dp-w 768)
+         (dp-h (cond
+                (search-p 460)
+                ((eq view 'main) 476)
+                (t
+                 (let* ((data (and (fboundp 'egfx-browser--menu-view-data)
+                                   (egfx-browser--menu-view-data view buf)))
+                        (cols (plist-get data :columns))
+                        (max-rows (if cols
+                                      (cl-loop for c in cols maximize (length (cdr c)))
+                                    5)))
+                   (max 248 (min 476 (+ 134 (* max-rows 27)))))))))
+    (egfx-browser--shell-modal-size dp-w dp-h parent)))
 
 (defun egfx-browser--cmd-egaf-sync-geometry (&optional view search-p)
   "Resize and re-center the live Command Palette child frame for VIEW."
@@ -4879,7 +5322,9 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
            (sp (if (null view)
                    (egaf-untracked (egaf-get app :search-mode))
                  search-p))
-           (sz (egfx-browser--cmd-egaf-card-size v sp egfx-browser--cmd-egaf-source-buffer))
+           (sz (egfx-browser--cmd-egaf-card-size
+                v sp egfx-browser--cmd-egaf-source-buffer
+                egfx-browser--cmd-egaf-parent))
            (cw (car sz))
            (ch (cdr sz))
            (win (if (window-live-p egfx-browser--cmd-egaf-source-window)
@@ -4890,6 +5335,8 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
       (when-let* ((cv (egaf-canvas-of app)))
         (egfx-configure cv :width cw :height ch))
       (egfx-browser--popup-center-frame egfx-browser--cmd-egaf-frame win)
+      (when (fboundp 'egfx-refresh) (egfx-refresh))
+      (egaf-refresh app)
       (egfx-browser--modal-scrim-sync))))
 
 (defun egfx-browser--cmd-egaf-switch-view (view)
@@ -5450,7 +5897,7 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
                     ((window-live-p win) (window-buffer win))
                     (t (egfx-browser--active-browser-buffer))))
              (parent (if (window-live-p win) (window-frame win) (selected-frame)))
-             (sz (egfx-browser--cmd-egaf-card-size target nil sbuf))
+             (sz (egfx-browser--cmd-egaf-card-size target nil sbuf parent))
              (card-w (car sz))
              (card-h (cdr sz))
              (toks (egfx-browser--shell-theme-tokens parent)))
@@ -5466,6 +5913,7 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
                     (egaf-mount :name 'egfx-browser-cmd
                                 :buffer cbuf :in 'detached :backend 'mock
                                 :palette 'emacs :style-overrides toks
+                                :ui-scale (egfx-browser--shell-ui-scale-override)
                                 :width card-w :height card-h
                                 :state '(:rev 0 :view main :prefix-arg nil
                                               :key-prefix "" :search-mode nil
@@ -5500,6 +5948,7 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
                     (egaf-mount :name 'egfx-browser-cmd
                                 :buffer cbuf :in egfx-browser--cmd-egaf-frame
                                 :palette 'emacs :style-overrides toks
+                                :ui-scale (egfx-browser--shell-ui-scale-override)
                                 :width card-w :height card-h
                                 :state '(:rev 0 :view main :prefix-arg nil
                                               :key-prefix "" :search-mode nil
@@ -5509,6 +5958,11 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
               egfx-browser--cmd-egaf-source-window win
               egfx-browser--cmd-egaf-source-buffer sbuf
               egfx-browser--cmd-egaf-open-p t)
+        (when (egaf-live-p egfx-browser--cmd-egaf-app)
+          (when-let* ((cv (egaf-canvas-of egfx-browser--cmd-egaf-app)))
+            (egfx-configure cv :width card-w :height card-h))
+          (egaf-set-ui-scale egfx-browser--cmd-egaf-app
+                             (egfx-browser--shell-ui-scale-override)))
         (egfx-browser--shell-sync-app-styles parent)
         (egaf-batch
           (egaf-set egfx-browser--cmd-egaf-app :view target)

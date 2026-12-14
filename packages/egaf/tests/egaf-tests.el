@@ -3118,5 +3118,218 @@ supports real pointer clicks across tabs, toolbar buttons, scrub slider, inline
         (when-let* ((b (get-buffer bn)))
           (kill-buffer b))))))
 
+(ert-deftest egaf-popup-pool-stack-and-read-contract ()
+  "Verify `egaf-popup' pooling, nested emulation stack, IME routing & blocking read."
+  (let* ((typed-log nil)
+         (closed-log nil)
+         (render-fn
+          (lambda (app _st vw _vh)
+            (egaf-vstack :width 'fill :height 'fill :id 'pop-root
+              (egaf-editable :id 'pop-input :model (egaf-bind app :q) :width 'fill :height 28.0)
+              (egaf-text (format "w=%d" (round vw)) :id 'pop-dim)))))
+    (unwind-protect
+        (let* ((p1 (egaf-popup-open
+                    :name 'test-pop-1 :backend 'mock :width 760 :height 480
+                    :state '(:q "") :input-id 'pop-input :render render-fn
+                    :on-close (lambda (_p ab) (push (cons 'p1 ab) closed-log))))
+               (app1 (egaf-popup-app p1)))
+          (should (egaf-popup-p p1))
+          (should (egaf-popup-live-p p1))
+          (should (eq (egaf-popup-active) p1))
+          (should (eq (car emulation-mode-map-alists) 'egaf--popup-emulation-alist))
+          ;; Verify ASCII and CJK Unicode IME character routing into input-id.
+          (let* ((emap (cdr (car egaf--popup-emulation-alist)))
+                 (fn-a (lookup-key emap (vector ?a)))
+                 (fn-zh (lookup-key emap [t])))
+            (should (commandp fn-a))
+            (should (commandp fn-zh))
+            (let ((last-command-event ?a))
+              (funcall fn-a))
+            (let ((last-command-event ?中))
+              (funcall fn-zh))
+            (should (equal (egaf-get app1 :q) "a中")))
+          ;; Verify dynamic resize updates layout rect.
+          (egaf-popup-resize p1 540 360)
+          (let ((r (egaf-layout-rect app1 'pop-root)))
+            (should r)
+            (should (= (round (nth 2 r)) 540)))
+          ;; Verify nested second popup stacks cleanly and restores p1 on close.
+          (let ((p2 (egaf-popup-open
+                     :name 'test-pop-2 :backend 'mock :width 420 :height 300
+                     :state '(:q "") :input-id 'pop-input :render render-fn
+                     :on-self-insert (lambda (ch) (push ch typed-log)))))
+            (should (eq (egaf-popup-active) p2))
+            (let* ((emap2 (cdr (car egaf--popup-emulation-alist)))
+                   (fn-x (lookup-key emap2 (vector ?x))))
+              (let ((last-command-event ?x))
+                (funcall fn-x))
+              (should (equal typed-log (list ?x))))
+            (egaf-popup-close p2)
+            (should-not (egaf-popup-live-p p2))
+            (should (eq (egaf-popup-active) p1))
+            (should (eq (car emulation-mode-map-alists) 'egaf--popup-emulation-alist)))
+          ;; Closing p1 restores emulation list and keeps pooled handle warm.
+          (egaf-popup-close p1)
+          (should-not (egaf-popup-live-p p1))
+          (should (null (egaf-popup-active)))
+          (should-not (memq 'egaf--popup-emulation-alist emulation-mode-map-alists))
+          (should (equal (car closed-log) '(p1 . nil)))
+          ;; Reopening same name reuses the pooled popup and app.
+          (let ((p1-reused (egaf-popup-open
+                            :name 'test-pop-1 :backend 'mock :width 760 :height 480
+                            :state '(:q "reused") :input-id 'pop-input :render render-fn)))
+            (should (eq p1-reused p1))
+            (should (eq (egaf-popup-app p1-reused) app1))
+            (should (equal (egaf-get app1 :q) "reused"))
+            (egaf-popup-close p1-reused))
+          ;; Verify blocking `egaf-popup-read' finish and abort paths.
+          (let* ((timer (run-at-time 0.0 nil
+                                     (lambda ()
+                                       (when-let* ((act (egaf-popup-active)))
+                                         (egaf-popup-finish act "picked-ok")))))
+                 (res (unwind-protect
+                          (egaf-popup-read
+                           :name 'test-pop-read :backend 'mock :width 520 :height 320
+                           :state '(:q "") :input-id 'pop-input :render render-fn)
+                        (cancel-timer timer))))
+            (should (equal res "picked-ok"))
+            (should (null (egaf-popup-active))))
+          (let* ((timer (run-at-time 0.0 nil
+                                     (lambda ()
+                                       (when-let* ((act (egaf-popup-active)))
+                                         (egaf-popup-abort act)))))
+                 (aborted
+                  (condition-case nil
+                      (unwind-protect
+                          (egaf-popup-read
+                           :name 'test-pop-read :backend 'mock :width 520 :height 320
+                           :state '(:q "") :input-id 'pop-input :render render-fn)
+                        (cancel-timer timer))
+                    (quit 'aborted))))
+            (should (eq aborted 'aborted))
+            (should (null (egaf-popup-active)))))
+      (egaf-popup-destroy 'test-pop-1)
+      (egaf-popup-destroy 'test-pop-2)
+      (egaf-popup-destroy 'test-pop-read))))
+
+(ert-deftest egaf-test-ui-scale-gpu-root-pointer-zoom-and-resolve-dim ()
+  "Verify framework-wide `egaf-ui-scale', GPU root scale group, pointer `/ S', zoom, and `egaf-resolve-dim'."
+  (let ((egaf-ui-scale 'auto))
+    ;; 1. Scale resolution & composition on headless/batch (18 px baseline = 1.0x).
+    (should (= (egaf-ui-scale) 1.0))
+    (should (= (egaf-ui-scale nil 'inherit) 1.0))
+    (should (= (egaf-ui-scale nil 1.5) 1.5))
+    (should (= (egaf-ui-scale nil '(:fixed . 1.25)) 1.25))
+    (let ((egaf-ui-scale 1.5))
+      (should (= (egaf-ui-scale) 1.5))
+      (should (= (egaf-ui-scale nil 'inherit) 1.5))
+      (should (= (egaf-ui-scale nil 'auto) 1.0))
+      (should (< (abs (- (egaf-ui-scale nil 1.2) 1.8)) 0.001))
+      (should (= (egaf-ui-scale nil '(:fixed . 0.8)) 0.8))
+      (should (= (egaf-dp->px 40) 60.0)))
+    ;; 2. `egaf-resolve-dim' typed Emacs-idiomatic units without magic heuristics.
+    (let ((egaf-ui-scale 1.0))
+      ;; `auto' / nil -> default-dp * scale
+      (should (= (egaf-resolve-dim 'auto :axis 'x :default-dp 260) 260.0))
+      (should (= (egaf-resolve-dim nil :axis 'y :default-dp 40) 40.0))
+      ;; Integer = columns (9 px) / lines (16 px) cleanly even for large values (>= 80).
+      (should (= (egaf-resolve-dim 30 :axis 'x :default-dp 260) 270.0))
+      (should (= (egaf-resolve-dim 100 :axis 'x :default-dp 900) 900.0))
+      (should (= (egaf-resolve-dim 2 :axis 'y :default-dp 40) 32.0))
+      ;; Float < 1.0 = container fraction; float >= 1.0 = em multiple (16 px * scale).
+      (should (= (egaf-resolve-dim 0.25 :axis 'x :container-px 1200) 300.0))
+      (should (= (egaf-resolve-dim 2.5 :axis 'y :default-dp 40) 40.0))
+      ;; Typed `(dp . N)' vs raw `(px . N)' / `(text-pixels . N)'.
+      (should (= (egaf-resolve-dim '(dp . 200) :axis 'x) 200.0))
+      (should (= (egaf-resolve-dim '(px . 300) :axis 'x) 300.0))
+      (should (= (egaf-resolve-dim '(text-pixels . 310) :axis 'x) 310.0)))
+    (let ((egaf-ui-scale 2.0))
+      ;; `(dp . N)', `auto', and `em' scale by 2.0x; `(px . N)' stays raw physical px.
+      (should (= (egaf-resolve-dim 'auto :axis 'x :default-dp 260) 520.0))
+      (should (= (egaf-resolve-dim '(dp . 200) :axis 'x) 400.0))
+      (should (= (egaf-resolve-dim 2.5 :axis 'y :default-dp 40) 80.0))
+      (should (= (egaf-resolve-dim '(px . 300) :axis 'x) 300.0))
+      ;; Bounds clamp scaled dp cleanly.
+      (should (= (egaf-resolve-dim '(dp . 10) :axis 'x :min-dp 32 :max-dp 60) 64.0))
+      (should (= (egaf-resolve-dim '(dp . 100) :axis 'x :min-dp 32 :max-dp 60) 120.0))))
+  ;; 3. Mounted EGAF app at 2.0x scale: logical dp viewport, GPU root group, pointer / S, zoom.
+  (let* ((egaf-ui-scale 2.0)
+         (seen-dims nil)
+         (clicks 0)
+         (buf (generate-new-buffer " *egaf-scale-test*")))
+    (unwind-protect
+        (let ((app (egaf-mount
+                    :buffer buf
+                    :backend 'mock
+                    :width 1200 :height 800
+                    :render
+                    (lambda (_a _s vw vh)
+                      (setq seen-dims (cons vw vh))
+                      (egaf-box :key "root" :width vw :height vh
+                                :direction 'column :padding '(20 40)
+                        (egaf-box :id 'scale-btn :key "scale-btn"
+                                  :width 80 :height 40
+                                  :on-click (lambda (_ev) (cl-incf clicks))
+                          (egaf-text "Click" :size 13.0)))))))
+          (egaf-refresh app)
+          ;; Logical viewport is physical 1200x800 / 2.0 = 600x400 dp.
+          (should (equal seen-dims '(600.0 . 400.0)))
+          (should (= (egaf-app-effective-scale app) 2.0))
+          ;; GPU scene emitted a scaled root group with `:scale 2.0'.
+          (let* ((scene (egaf-app-scene app))
+                 (rg (egaf--scene-root-gid scene))
+                 (gop (and (> rg 0) (gethash rg (egaf--scene-live-groups scene)))))
+            (should (> rg 0))
+            (should (listp gop))
+            (should (= (plist-get gop :scale) 2.0)))
+          ;; Button sits at logical dp rect (x=40..120, y=20..60) -> raw canvas px (80..240, 40..120).
+          (let ((btn-rect (egaf-layout-rect app 'scale-btn)))
+            (should btn-rect)
+            (should (< (abs (- (nth 0 btn-rect) 40.0)) 0.5))
+            (should (< (abs (- (nth 1 btn-rect) 20.0)) 0.5)))
+          ;; Dispatch raw pointer click at canvas px (160, 80) -> logical (80, 40) hits button!
+          (let ((cv (egaf-app-canvas app)))
+            (egfx--canvas-handle-event cv nil '(:type pointer-down :button left :x 160.0 :y 80.0))
+            (egfx--canvas-handle-event cv nil '(:type pointer-up :button left :x 160.0 :y 80.0 :clicks 1))
+            (should (= clicks 1))
+            ;; Clicking raw (60, 30) -> logical (30, 15) is outside button (40..120, 20..60)!
+            (egfx--canvas-handle-event cv nil '(:type pointer-down :button left :x 60.0 :y 30.0))
+            (egfx--canvas-handle-event cv nil '(:type pointer-up :button left :x 60.0 :y 30.0 :clicks 1))
+            (should (= clicks 1)))
+          ;; Per-app `egaf-set-ui-scale' and interactive `egaf-zoom-*' update live viewport & GPU group.
+          (with-current-buffer buf
+            (egaf-set-ui-scale app '(:fixed . 1.0))
+            (should (= (egaf-app-effective-scale app) 1.0))
+            (should (= (egaf--scene-root-gid (egaf-app-scene app)) 0))
+            (should (equal seen-dims '(1200.0 . 800.0)))
+            (egaf-zoom-reset)
+            ;; Resetting restores `inherit' -> global `egaf-ui-scale' (2.0).
+            (should (= (egaf-app-effective-scale app) 2.0))
+            (should (> (egaf--scene-root-gid (egaf-app-scene app)) 0))
+            (egaf-zoom-in)
+            (should (< (abs (- (egaf-app-effective-scale app) 2.2)) 0.01))
+            (egaf-zoom-out)
+            (should (< (abs (- (egaf-app-effective-scale app) 2.0)) 0.01)))
+          (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf))))
+  ;; 4. `egaf-popup' scales physical geometry by `egaf-ui-scale' while preserving logical dp layout.
+  (let ((egaf-ui-scale 1.5))
+    (unwind-protect
+        (let* ((pop (egaf-popup-open
+                     :name 'test-pop-scale :backend 'mock :width 500 :height 300
+                     :render (lambda (_a _s vw vh)
+                               (egaf-box :id 'sc-pop-root :key "sc-pop-root"
+                                         :width vw :height vh))))
+               (app (egaf-popup-app pop))
+               (cv-sz (egfx-canvas-size (egaf-app-canvas app)))
+               (r (egaf-layout-rect app 'sc-pop-root)))
+          (should (= (round (car cv-sz)) 750))
+          (should (= (round (cdr cv-sz)) 450))
+          (should r)
+          (should (= (round (nth 2 r)) 500))
+          (should (= (round (nth 3 r)) 300))
+          (egaf-popup-close pop))
+      (egaf-popup-destroy 'test-pop-scale))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

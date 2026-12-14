@@ -776,5 +776,157 @@ nearest smaller defined tier, falling back to the first defined tier."
                    (setq val (plist-get spec kw) found t)))))
     val))
 
+;;;; Cross-Platform UI Scaling & Emacs-Idiomatic Dimension Resolution
+
+(defvar egaf-ui-scale-change-hook nil
+  "Normal hook run after `egaf-ui-scale' changes via `setopt' / Customize.")
+
+(defcustom egaf-ui-scale 'auto
+  "Global UI scale for all EGAF applications (`egaf-ncm', `egfx-browser', etc.).
+- `auto' (or nil, default): Automatically scale to match the host Emacs frame's
+  OS DPI and base font height (16 px `1rem' baseline = 1.0x), harmonizing macOS
+  Retina, Windows 150%/200% DPI-aware frames, Linux Wayland/X11 `Xft.dpi', and
+  custom Emacs font sizes with zero manual tuning.
+- Positive number (e.g. 0.9, 1.25, 1.5): Multiply the automatic OS/font scale
+  by this relative density preference across all EGAF apps and popups.
+- `(:fixed . N)' or `(fixed . N)': Lock exact raw scale factor N (0.5-3.5)
+  ignoring automatic font/DPI scaling."
+  :type '(choice (const :tag "Automatic (match frame DPI & font)" auto)
+                 (number :tag "Relative scale multiplier (e.g. 0.9, 1.25)")
+                 (cons :tag "Fixed raw scale" (const :fixed) (number :tag "Scale")))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (fboundp 'egaf--refresh-all-ui-scales)
+           (egaf--refresh-all-ui-scales))
+         (run-hooks 'egaf-ui-scale-change-hook))
+  :group 'egaf)
+
+(defun egaf--frame-em-px (&optional frame)
+  "Return base font glyph height in FRAME coordinates, ignoring `line-spacing'.
+Unwraps child-frames to their parent frame.  Returns 16.0 on TTY/batch frames
+for deterministic 1.0x headless layout and tests."
+  (let* ((f (or (and (framep frame) (frame-live-p frame)
+                     (or (frame-parent frame) frame))
+                (let ((sf (selected-frame)))
+                  (and (frame-live-p sf) (or (frame-parent sf) sf)))))
+         (graphic-p (and f (display-graphic-p f)))
+         (raw-h (and graphic-p
+                     (ignore-errors
+                       (let ((sp (frame-parameter f 'line-spacing))
+                             (fch (frame-char-height f)))
+                         (cond
+                          ((integerp sp) (max 8 (- fch sp)))
+                          ((floatp sp)
+                           (max 8 (round (/ (float fch) (+ 1.0 (max 0.0 sp))))))
+                          (t fch)))))))
+    (if (and (numberp raw-h) (>= raw-h 8))
+        (float raw-h)
+      16.0)))
+
+(defun egaf--resolve-scale-spec (spec &optional frame)
+  "Resolve UI scale SPEC (`auto', number multiplier, or `(:fixed . N)') on FRAME."
+  (let* ((em (egaf--frame-em-px frame))
+         (auto-sc (max 0.75 (min 3.0 (/ em 16.0)))))
+    (cond
+     ((or (null spec) (eq spec 'auto) (eq spec 'inherit))
+      auto-sc)
+     ((and (consp spec) (memq (car spec) '(:fixed fixed))
+           (numberp (cdr spec)) (> (cdr spec) 0))
+      (max 0.5 (min 3.5 (float (cdr spec)))))
+     ((and (numberp spec) (> spec 0))
+      (max 0.5 (min 3.5 (* auto-sc (float spec)))))
+     (t auto-sc))))
+
+(defun egaf-ui-scale (&optional frame override)
+  "Return effective UI scale factor for FRAME (1.0 at standard 18 px baseline).
+When OVERRIDE is provided (and not nil/`inherit'), composes it on top of
+`egaf-ui-scale': a positive number multiplies the global scale, `(:fixed . N)'
+locks an exact raw scale, and `auto' uses pure frame DPI/font scaling."
+  (let ((global-sc (egaf--resolve-scale-spec egaf-ui-scale frame)))
+    (cond
+     ((or (null override) (eq override 'inherit))
+      global-sc)
+     ((eq override 'auto)
+      (egaf--resolve-scale-spec 'auto frame))
+     ((and (consp override) (memq (car override) '(:fixed fixed))
+           (numberp (cdr override)) (> (cdr override) 0))
+      (max 0.5 (min 3.5 (float (cdr override)))))
+     ((and (numberp override) (> override 0))
+      (max 0.5 (min 3.5 (* global-sc (float override)))))
+     (t global-sc))))
+
+(defun egaf-dp->px (dp &optional frame override)
+  "Convert density-independent logical pixels DP to FRAME pixels."
+  (* (float dp) (egaf-ui-scale frame override)))
+
+(defun egaf--frame-char-w (&optional frame override)
+  "Return effective character column width in FRAME coordinate pixels."
+  (let* ((f (or (and (framep frame) (frame-live-p frame)
+                     (or (frame-parent frame) frame))
+                (let ((sf (selected-frame)))
+                  (and (frame-live-p sf) (or (frame-parent sf) sf)))))
+         (sc (egaf-ui-scale f override)))
+    (if (and f (display-graphic-p f))
+        (float (max 4 (or (ignore-errors (frame-char-width f)) 9)))
+      (* 9.0 sc))))
+
+(defun egaf--frame-char-h (&optional frame override)
+  "Return effective text line height in FRAME coordinate pixels."
+  (let* ((f (or (and (framep frame) (frame-live-p frame)
+                     (or (frame-parent frame) frame))
+                (let ((sf (selected-frame)))
+                  (and (frame-live-p sf) (or (frame-parent sf) sf)))))
+         (sc (egaf-ui-scale f override)))
+    (if (and f (display-graphic-p f))
+        (float (max 8 (or (ignore-errors (frame-char-height f)) 16)))
+      (* 16.0 sc))))
+
+(cl-defun egaf-resolve-dim
+    (spec &key (axis 'x) default-dp container-px min-dp max-dp frame scale-override)
+  "Resolve Emacs-idiomatic dimension SPEC into FRAME coordinate pixels.
+SPEC may be:
+- `auto' or nil: DEFAULT-DP scaled by `egaf-ui-scale'.
+- integer N (> 0): Emacs character columns (AXIS `x') or text lines (AXIS `y').
+- float F (0.0 < F < 1.0): fraction of CONTAINER-PX (or FRAME pixel dimension).
+- float F (>= 1.0): multiple of frame base font height (`em').
+- `(dp . N)': density-independent logical pixels (scaled by `egaf-ui-scale').
+- `(px . N)' or `(text-pixels . N)': raw unscaled frame pixels.
+Clamps to `[MIN-DP * scale, MAX-DP * scale]' when bounds are provided."
+  (let* ((f (or (and (framep frame) (frame-live-p frame)
+                     (or (frame-parent frame) frame))
+                (let ((sf (selected-frame)))
+                  (and (frame-live-p sf) (or (frame-parent sf) sf)))))
+         (sc (egaf-ui-scale f scale-override))
+         (fallback-box
+          (float
+           (or container-px
+               (and f (display-graphic-p f)
+                    (if (eq axis 'x) (frame-pixel-width f) (frame-pixel-height f)))
+               (if (eq axis 'x) (* 1280.0 sc) (* 800.0 sc)))))
+         (raw
+          (cond
+           ((or (null spec) (eq spec 'auto))
+            (* (float (or default-dp 0.0)) sc))
+           ((and (consp spec) (eq (car spec) 'dp)
+                 (numberp (cdr spec)) (> (cdr spec) 0))
+            (* (float (cdr spec)) sc))
+           ((and (consp spec)
+                 (memq (car spec) '(px text-pixels))
+                 (numberp (cdr spec)) (> (cdr spec) 0))
+            (float (cdr spec)))
+           ((and (integerp spec) (> spec 0))
+            (* (float spec)
+               (if (eq axis 'x)
+                   (egaf--frame-char-w f scale-override)
+                 (egaf--frame-char-h f scale-override))))
+           ((and (floatp spec) (> spec 0.0) (< spec 1.0))
+            (* spec fallback-box))
+           ((and (floatp spec) (>= spec 1.0))
+            (* spec 16.0 sc))
+           (t (* (float (or default-dp 0.0)) sc))))
+         (val (if min-dp (max (* (float min-dp) sc) raw) raw))
+         (val (if max-dp (min (* (float max-dp) sc) val) val)))
+    (float val)))
+
 (provide 'egaf-style)
 ;;; egaf-style.el ends here

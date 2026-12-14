@@ -164,6 +164,8 @@ by `egfx-browser''s internal bridge."
   :type 'hook
   :group 'egfx-browser)
 
+(defvar egfx-browser--show-header-line)
+
 (define-obsolete-variable-alias 'egfx-browser-show-header-line
   'egfx-browser-show-chrome "0.8.0")
 (defcustom egfx-browser-show-chrome t
@@ -171,6 +173,18 @@ by `egfx-browser''s internal bridge."
 Set to nil for full-bleed browsing; toggle per buffer at any time with
 `egfx-browser-toggle-header-line'."
   :type 'boolean
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (and (fboundp 'egfx-browser--all-buffers)
+                    (egfx-browser--all-buffers t))
+           (dolist (b (egfx-browser--all-buffers t))
+             (when (buffer-live-p b)
+               (with-current-buffer b
+                 (setq egfx-browser--show-header-line val))))
+           (when (fboundp 'egfx-browser--refresh-all-chrome)
+             (egfx-browser--refresh-all-chrome))
+           (when (fboundp 'egfx-browser--shell-sync)
+             (egfx-browser--shell-sync t))))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-show-load-progress 'icon
@@ -182,6 +196,12 @@ Set to nil for full-bleed browsing; toggle per buffer at any time with
   :type '(choice (const :tag "Fixed-width icon only (no tab jitter)" icon)
                  (const :tag "Icon with numeric percentage" percent)
                  (const :tag "Disabled" nil))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (and (fboundp 'egfx-browser--all-buffers)
+                    (egfx-browser--all-buffers t)
+                    (fboundp 'egfx-browser--refresh-all-chrome))
+           (egfx-browser--refresh-all-chrome)))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-hover-url-display 'overlay
@@ -197,9 +217,17 @@ Set to nil for full-bleed browsing; toggle per buffer at any time with
                  (const :tag "Disabled" nil))
   :group 'egfx-browser)
 
-(defcustom egfx-browser-pip-frame-size '(480 . 270)
-  "Default `(WIDTH . HEIGHT)' in pixels for `egfx-browser-pip-frame'."
-  :type '(cons (integer :tag "Width px") (integer :tag "Height px"))
+(defcustom egfx-browser-pip-frame-size 'auto
+  "Default size for `egfx-browser-pip-frame'.
+- `auto' (or nil, default): Automatically derives 16:9 `480x270 dp' scaled by
+  `egfx-browser--ui-scale' across OS DPIs and font sizes.
+- `(WIDTH . HEIGHT)' cons pair where each component may be:
+  - integer (Emacs columns / lines, e.g. `(56 . 16)')
+  - float 0.0-1.0 (fraction of parent frame, e.g. `(0.32 . 0.32)')
+  - `(dp . N)' (logical pixels scaled by UI scale)
+  - `(px . N)' / `(text-pixels . N)' (raw frame pixels)."
+  :type '(choice (const :tag "Automatic (16:9 scaled with DPI & font)" auto)
+                 (cons :tag "(WIDTH . HEIGHT)" sexp sexp))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-pip-frame-position 'bottom-right
@@ -234,6 +262,12 @@ is unavailable or blocked by browser user-gesture policy."
 
 (defvar-local egfx-browser--canvas nil
   "Live `egfx-canvas' hosting the native WebView for this buffer.")
+
+(defvar-local egfx-browser--host-window nil
+  "Sticky Emacs window currently hosting this buffer's native WebView.
+Prevents native `split-window-right' (`C-x 3') / `split-window-below' (`C-x 2')
+duplicate buffer clones from teleporting the WebView when focus moves to the
+newly split window before the user switches its buffer.")
 
 (defvar-local egfx-browser--url ""
   "Current URL displayed in this browser buffer.")
@@ -3112,6 +3146,7 @@ bare ESC is refused to preserve native focus release."
                       (let ((egfx-browser--store-dir-override pdir))
                         (ignore-errors (egfx-browser--store-dark-mode-overrides-csv)))))))
           (setq egfx-browser--canvas cv
+                egfx-browser--host-window win
                 egfx-browser--pending-load nil
                 egfx-browser--suspended nil
                 egfx-browser--manual-suspend-visible nil
@@ -3271,8 +3306,19 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
         (when (window-live-p w)
           (let ((buf (window-buffer w)))
             (when (memq buf egfx-browser--live-buffers)
-              (when (eq w (selected-window))
-                (setq egfx-browser--last-browser-window w))
+              (let ((host (buffer-local-value 'egfx-browser--host-window buf)))
+                (when (and (eq w (selected-window))
+                           (not (and (window-live-p egfx-browser--last-browser-window)
+                                     (not (eq egfx-browser--last-browser-window w))
+                                     (eq (window-frame egfx-browser--last-browser-window)
+                                         (window-frame w))
+                                     (eq (window-buffer egfx-browser--last-browser-window)
+                                         buf)))
+                           (not (and (window-live-p host)
+                                     (not (eq host w))
+                                     (eq (window-frame host) (window-frame w))
+                                     (eq (window-buffer host) buf))))
+                  (setq egfx-browser--last-browser-window w)))
               (with-current-buffer buf
                 (setq egfx-browser--last-active (float-time))
                 (when egfx-browser--archived-earlier
@@ -4974,8 +5020,9 @@ Call again (or run `egfx-browser-pip-close') to dock the tab back."
         (user-error "Floating PiP frame requires a graphical Emacs display"))
       (let* ((parent (selected-frame))
              (ret-win (or (get-buffer-window buf parent) (selected-window)))
-             (w (max 240 (or (car-safe egfx-browser-pip-frame-size) 480)))
-             (h (max 150 (or (cdr-safe egfx-browser-pip-frame-size) 270)))
+             (pip-sz (egfx-browser--resolve-pip-size parent))
+             (w (car pip-sz))
+             (h (cdr pip-sz))
              (coords (egfx-browser--pip-frame-coords parent w h))
              (frame-resize-pixelwise t)
              (f (let ((default-frame-alist nil)

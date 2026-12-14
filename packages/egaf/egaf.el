@@ -4,10 +4,10 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.1.7
+;; Version: 0.1.8
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: gui, graphics, gpu, framework, tools
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.6"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.8"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -441,6 +441,24 @@
 ;; Variable: egaf-scrollbar-visibility
 ;; Overlay scrollbar visibility policy (`auto' default, `always', or `never').
 ;;
+;; Variable: egaf-ui-scale
+;; Global UI density & HiDPI scale (`auto' default, number multiplier, or `(:fixed . N)').
+;;
+;; Variable: egaf-ui-scale-change-hook
+;; Normal hook run after `egaf-ui-scale' changes via `setopt' / Customize.
+;;
+;; Function: egaf-ui-scale (&optional frame override)
+;; Return effective UI scale factor for FRAME (combining DPI, font height, and OVERRIDE).
+;;;###autoload (autoload 'egaf-ui-scale "egaf" nil nil)
+;;
+;; Function: egaf-dp->px (dp &optional frame override)
+;; Convert density-independent logical pixels DP to FRAME coordinate pixels.
+;;;###autoload (autoload 'egaf-dp->px "egaf" nil nil)
+;;
+;; Function: egaf-resolve-dim (spec &key (axis 'x) default-dp container-px min-dp max-dp frame scale-override)
+;; Resolve Emacs-idiomatic dimension SPEC (`auto', cols/lines, ratio, em, dp, px) to pixels.
+;;;###autoload (autoload 'egaf-resolve-dim "egaf" nil nil)
+;;
 ;; --- Universal Declarative Node, Rich Text, Editable & Vector DSL (L0 & L1) ---
 ;;
 ;; Function: egaf-box (&rest args)
@@ -638,7 +656,7 @@
 ;; Base major mode for GPU-rendered EGAF applications.
 ;;;###autoload (autoload 'egaf-mode "egaf" nil t)
 ;;
-;; Function: egaf-mount (&key name buffer window in render state store styles palette aesthetic style-overrides backend fallback headless node sync-keys (width 1000) (height 680) (columns 60) (rows 14) (multi-window 'active-only) (occlusion t) (key-mode 'emacs) on-gamepad on-key on-escape on-unmount)
+;; Function: egaf-mount (&key name buffer window in render state store styles palette aesthetic style-overrides backend fallback headless node sync-keys (ui-scale 'inherit) (width 1000) (height 680) (columns 60) (rows 14) (multi-window 'active-only) (occlusion t) (key-mode 'emacs) on-gamepad on-key on-escape on-unmount)
 ;; Mount a reactive GPU `egaf-app' inside BUFFER / WINDOW (or `:headless t').
 ;;;###autoload (autoload 'egaf-mount "egaf" nil nil)
 ;;
@@ -815,6 +833,26 @@
 ;; Function: egaf-set-style (app &key palette aesthetic overrides)
 ;; Atomically update PALETTE, AESTHETIC, and/or OVERRIDES on APP and redraw.
 ;;;###autoload (autoload 'egaf-set-style "egaf" nil nil)
+;;
+;; Function: egaf-app-effective-ui-scale (app)
+;; Return resolved UI scale factor currently active for EGAF APP.
+;;;###autoload (autoload 'egaf-app-effective-ui-scale "egaf" nil nil)
+;;
+;; Function: egaf-set-ui-scale (app scale)
+;; Set per-app UI scale override SCALE on APP and redraw immediately.
+;;;###autoload (autoload 'egaf-set-ui-scale "egaf" nil nil)
+;;
+;; Function: egaf-zoom-in (&optional app)
+;; Increase UI scale by +10% for current EGAF APP (or global `egaf-ui-scale').
+;;;###autoload (autoload 'egaf-zoom-in "egaf" nil t)
+;;
+;; Function: egaf-zoom-out (&optional app)
+;; Decrease UI scale by -10% for current EGAF APP (or global `egaf-ui-scale').
+;;;###autoload (autoload 'egaf-zoom-out "egaf" nil t)
+;;
+;; Function: egaf-zoom-reset (&optional app)
+;; Reset UI scale for current EGAF APP to `inherit' (or global `egaf-ui-scale' to `auto').
+;;;###autoload (autoload 'egaf-zoom-reset "egaf" nil t)
 ;;
 ;; Function: egaf-canvas-of (app)
 ;; Return the underlying `egfx-canvas' owned by APP.
@@ -1234,6 +1272,64 @@
 ;; Toggle or open the live GPU Emacs Workspace Sidebar beside code windows.
 ;;;###autoload (autoload 'egaf-workspace-sidebar "egaf" nil t)
 ;;
+;; --- Floating Child-Frame Popup Host (`egaf-popup') ---
+;;
+;; Function: egaf-popup-p (cl-x)
+;; Return non-nil when CL-X is a floating `egaf-popup' handle.
+;;;###autoload (autoload 'egaf-popup-p "egaf" nil nil)
+;;
+;; Function: egaf-popup-live-p (popup)
+;; Return non-nil when POPUP is currently open and backed by a live `egaf-app'.
+;;;###autoload (autoload 'egaf-popup-live-p "egaf" nil nil)
+;;
+;; Function: egaf-popup-active ()
+;; Return the topmost currently open `egaf-popup' on the stack, or nil.
+;;;###autoload (autoload 'egaf-popup-active "egaf" nil nil)
+;;
+;; Function: egaf-popup-app (cl-x)
+;; Return the underlying `egaf-app' mounted inside `egaf-popup' CL-X.
+;;;###autoload (autoload 'egaf-popup-app "egaf" nil nil)
+;;
+;; Function: egaf-popup-frame (cl-x)
+;; Return the floating `child-frame' of `egaf-popup' CL-X, or nil in mock mode.
+;;;###autoload (autoload 'egaf-popup-frame "egaf" nil nil)
+;;
+;; Function: egaf-popup-parent-frame (cl-x)
+;; Return the parent Emacs frame of `egaf-popup' CL-X.
+;;;###autoload (autoload 'egaf-popup-parent-frame "egaf" nil nil)
+;;
+;; Function: egaf-popup-source-window (cl-x)
+;; Return the Emacs window that was active when `egaf-popup' CL-X opened.
+;;;###autoload (autoload 'egaf-popup-source-window "egaf" nil nil)
+;;
+;; Function: egaf-popup-open (&key (name 'egaf-popup) render state store styles (palette 'emacs) aesthetic style-overrides (width 780) (height 496) (placement 'center) anchor-window (margin 12) (top-ratio 0.16) input-id keymap on-self-insert on-edit-key on-outside-click on-close (close-on-outside-click t) backend headless parent-frame)
+;; Open or reuse a pooled floating `child-frame' EGAF popup surface.
+;;;###autoload (autoload 'egaf-popup-open "egaf" nil nil)
+;;
+;; Function: egaf-popup-resize (popup width height &optional placement anchor-window)
+;; Resize an open `egaf-popup' to WIDTH x HEIGHT pixels and update placement.
+;;;###autoload (autoload 'egaf-popup-resize "egaf" nil nil)
+;;
+;; Function: egaf-popup-close (popup &optional abort)
+;; Hide POPUP (keeping its pooled frame warm) and restore parent focus/bindings.
+;;;###autoload (autoload 'egaf-popup-close "egaf" nil nil)
+;;
+;; Function: egaf-popup-destroy (popup-or-name &optional parent-frame)
+;; Permanently unmount and delete pooled popup POPUP-OR-NAME.
+;;;###autoload (autoload 'egaf-popup-destroy "egaf" nil nil)
+;;
+;; Function: egaf-popup-read (&rest open-args)
+;; Open a floating EGAF popup with OPEN-ARGS and block via `recursive-edit'.
+;;;###autoload (autoload 'egaf-popup-read "egaf" nil nil)
+;;
+;; Function: egaf-popup-finish (popup value)
+;; Resolve a blocking `egaf-popup-read' POPUP with VALUE and close it.
+;;;###autoload (autoload 'egaf-popup-finish "egaf" nil nil)
+;;
+;; Function: egaf-popup-abort (popup)
+;; Abort POPUP, closing it and exiting any blocking `egaf-popup-read' with `quit'.
+;;;###autoload (autoload 'egaf-popup-abort "egaf" nil nil)
+;;
 ;; --- Interactive Five-World Studio, Scaffolder & Architecture Sandbox ---
 ;;
 ;; Function: egaf-new-app (name &optional directory)
@@ -1286,6 +1382,7 @@
 (require 'egaf-motion)
 (require 'egaf-scene)
 (require 'egaf-runtime)
+(require 'egaf-popup)
 (require 'egaf-headless)
 (require 'egaf-widgets)
 (require 'egaf-dom)

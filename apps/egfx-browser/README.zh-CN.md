@@ -86,19 +86,25 @@ make -C egfx-browser/native
   (setq egfx-browser-import-browser-directories
         '((firefox . "F:/App/Scoop/persist/firefox/profile")))
   ```
-- 顶栏主题、高度、Vimium 键位、自定义快捷键覆盖与重启会话恢复：
+- 全局缩放、顶栏布局、Vimium 键位、自定义快捷键覆盖与重启会话恢复：
   ```elisp
-  (setq egfx-browser-chrome-theme 'chrome              ; 'auto、'chrome、'light 或 'dark
-        egfx-browser-header-height 40                  ; nil（紧凑默认）或 24-72 px
-        egfx-browser-keymap-style 'vimium              ; 'default 或 'vimium（按 `?` 同步展示）
-        egfx-browser-keybindings                       ; 在任一预设上叠加自定义按键（`?` 面板同步反映）
-        '(("h"   . egfx-browser-back)
-          ("l"   . egfx-browser-forward)
-          ("DEL" . egfx-browser-back)
-          ("<"   . egfx-browser-scroll-top)
-          (">"   . egfx-browser-scroll-bottom)
-          ("w"   . egfx-browser-copy-url))
-        egfx-browser-restore-session-on-startup 'ask)  ; 'ask（右上角气泡）、'auto 或 nil
+  ;; 全局 EGAF 缩放（统一作用于 egfx-browser 壳层、Omni-Switcher、GPU 命令面板、egaf-ncm 等全部 EGAF 应用）：
+  (setopt egaf-ui-scale 'auto                          ; 'auto（随系统 DPI 与字体高度）、倍率（如 1.25）或 '(:fixed . 1.2)
+          egfx-browser-ui-scale 'inherit               ; 'inherit（默认继承 egaf-ui-scale）、'auto、倍率或 '(:fixed . N)
+          egfx-browser-chrome-layout 'topbar           ; 'topbar、'sidebar 或 'minimal
+          egfx-browser-topbar-height 'auto             ; 'auto、行数整数（2）、em（2.2）、'(dp . 40) 或 '(px . 40)
+          egfx-browser-sidebar-width 'auto             ; 'auto、列数整数（30）、比例（0.2）、'(dp . 260) 或 '(px . 260)
+          egfx-browser-tab-max-width 'auto             ; 'auto（Chrome 式四档压缩）、nil/'fill 均分、列数整数（22）或 '(dp . 188)
+          egfx-browser-chrome-theme 'auto              ; 'auto（跟随 Emacs 主题）、'chrome、'light 或 'dark
+          egfx-browser-keymap-style 'vimium            ; 'default 或 'vimium（按 `?` 同步展示）
+          egfx-browser-keybindings                     ; 在任一预设上叠加自定义按键（`?` 面板同步反映）
+          '(("h"   . egfx-browser-back)
+            ("l"   . egfx-browser-forward)
+            ("DEL" . egfx-browser-back)
+            ("<"   . egfx-browser-scroll-top)
+            (">"   . egfx-browser-scroll-bottom)
+            ("w"   . egfx-browser-copy-url))
+          egfx-browser-restore-session-on-startup 'ask) ; 'ask（右上角气泡）、'auto 或 nil
   ```
 - 通过 `egfx-browser-mode-hook` 按缓冲区自定义浏览器界面（例如隐藏浏览器 buffer 的 `mode-line`）：
   ```elisp

@@ -151,6 +151,8 @@
   (render-count 0)
   (width 1000.0)
   (height 680.0)
+  (ui-scale 'inherit)
+  (effective-scale 1.0)
   dom
   on-gamepad
   on-key
@@ -1046,12 +1048,17 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                     entries)))
           (setq egaf--emulation-maps entries)
           (if entries
-              ;; Keep `egaf--emulation-maps' at the very front of
-              ;; `emulation-mode-map-alists' so focused editables outrank
-              ;; global modal / override emulation maps as well as shortcuts.
-              (setq emulation-mode-map-alists
-                    (cons 'egaf--emulation-maps
-                          (delq 'egaf--emulation-maps emulation-mode-map-alists)))
+              ;; Keep `egaf--emulation-maps' ahead of modal/override maps, while
+              ;; preserving any active floating `egaf-popup' at index 0.
+              (let ((rest (delq 'egaf--emulation-maps emulation-mode-map-alists)))
+                (if (and (bound-and-true-p egaf--popup-active-p)
+                         (memq 'egaf--popup-emulation-alist rest))
+                    (setq emulation-mode-map-alists
+                          (cons 'egaf--popup-emulation-alist
+                                (cons 'egaf--emulation-maps
+                                      (delq 'egaf--popup-emulation-alist rest))))
+                  (setq emulation-mode-map-alists
+                        (cons 'egaf--emulation-maps rest))))
             (setq emulation-mode-map-alists
                   (delq 'egaf--emulation-maps emulation-mode-map-alists))))))))
 
@@ -2285,6 +2292,114 @@ silently dropping the user's click."
                              (when (egaf-live-p app)
                                (egaf--recommit-scene app)))))))))
 
+(defun egaf--app-frame (app)
+  "Return host parent Emacs frame for EGAF APP."
+  (let* ((buf (and (egaf-app-p app) (egaf-app-buffer app)))
+         (win (or (and (buffer-live-p buf) (get-buffer-window buf t))
+                  (and (egaf-app-p app) (window-live-p (egaf-app-window app))
+                       (egaf-app-window app))))
+         (f (if (window-live-p win) (window-frame win) (selected-frame))))
+    (when (and (framep f) (frame-live-p f))
+      (or (frame-parent f) f))))
+
+(defun egaf-app-effective-ui-scale (app)
+  "Return resolved UI scale factor currently active for EGAF APP."
+  (if (egaf-app-p app)
+      (egaf-ui-scale (egaf--app-frame app) (egaf-app-ui-scale app))
+    (egaf-ui-scale)))
+
+(defun egaf--scale-pointer-event (app ev &optional wheel-p)
+  "Convert raw canvas pointer coordinates in EV into logical `dp' for APP."
+  (let ((sc (if (egaf-app-p app) (float (or (egaf-app-effective-scale app) 1.0)) 1.0)))
+    (if (or (not (listp ev)) (<= (abs (- sc 1.0)) 0.001))
+        ev
+      (let ((copy (copy-sequence ev)))
+        (when (numberp (plist-get copy :x))
+          (setq copy (plist-put copy :x (/ (float (plist-get copy :x)) sc))))
+        (when (numberp (plist-get copy :y))
+          (setq copy (plist-put copy :y (/ (float (plist-get copy :y)) sc))))
+        (when (numberp (plist-get copy :start-x))
+          (setq copy (plist-put copy :start-x (/ (float (plist-get copy :start-x)) sc))))
+        (when (numberp (plist-get copy :start-y))
+          (setq copy (plist-put copy :start-y (/ (float (plist-get copy :start-y)) sc))))
+        (unless wheel-p
+          (when (numberp (plist-get copy :dx))
+            (setq copy (plist-put copy :dx (/ (float (plist-get copy :dx)) sc))))
+          (when (numberp (plist-get copy :dy))
+            (setq copy (plist-put copy :dy (/ (float (plist-get copy :dy)) sc)))))
+        copy))))
+
+(defun egaf-set-ui-scale (app scale)
+  "Set per-app UI scale override SCALE on APP and refresh immediately.
+SCALE may be `inherit' (follow global `egaf-ui-scale'), `auto', a positive
+relative multiplier (e.g. 1.2), or `(:fixed . N)'."
+  (when (egaf-app-p app)
+    (setf (egaf-app-ui-scale app) scale)
+    (when (egaf-live-p app)
+      (egaf-refresh app))
+    (egaf-app-effective-ui-scale app)))
+
+(defun egaf--refresh-all-ui-scales ()
+  "Recompute UI scale and refresh all live mounted EGAF applications."
+  (let ((seen (make-hash-table :test #'eq)))
+    (maphash (lambda (_k app)
+               (when (and (egaf-live-p app) (not (gethash app seen)))
+                 (puthash app t seen)
+                 (egaf-refresh app)))
+             egaf--live-apps)
+    (dolist (buf (buffer-list))
+      (when (buffer-live-p buf)
+        (let ((bapp (buffer-local-value 'egaf--buffer-app buf)))
+          (when (and (egaf-live-p bapp) (not (gethash bapp seen)))
+            (puthash bapp t seen)
+            (egaf-refresh bapp)))
+        (dolist (iapp (buffer-local-value 'egaf--inline-apps buf))
+          (when (and (egaf-live-p iapp) (not (gethash iapp seen)))
+            (puthash iapp t seen)
+            (egaf-refresh iapp)))))))
+
+(defun egaf-zoom-in (&optional app)
+  "Increase UI scale by +10% for current EGAF APP (or global `egaf-ui-scale')."
+  (interactive)
+  (let* ((target (or app (egaf-buffer-app)))
+         (cur-spec (if (egaf-app-p target) (egaf-app-ui-scale target) egaf-ui-scale))
+         (cur-mult (if (and (numberp cur-spec) (> cur-spec 0)) (float cur-spec) 1.0))
+         (next (min 2.5 (/ (float (round (* (+ cur-mult 0.1) 10.0))) 10.0))))
+    (if (egaf-app-p target)
+        (progn
+          (egaf-set-ui-scale target next)
+          (message "EGAF UI scale: %d%%"
+                   (round (* (egaf-app-effective-ui-scale target) 100.0))))
+      (setopt egaf-ui-scale next)
+      (message "Global EGAF UI scale: %d%%" (round (* next 100.0))))))
+
+(defun egaf-zoom-out (&optional app)
+  "Decrease UI scale by -10% for current EGAF APP (or global `egaf-ui-scale')."
+  (interactive)
+  (let* ((target (or app (egaf-buffer-app)))
+         (cur-spec (if (egaf-app-p target) (egaf-app-ui-scale target) egaf-ui-scale))
+         (cur-mult (if (and (numberp cur-spec) (> cur-spec 0)) (float cur-spec) 1.0))
+         (next (max 0.6 (/ (float (round (* (- cur-mult 0.1) 10.0))) 10.0))))
+    (if (egaf-app-p target)
+        (progn
+          (egaf-set-ui-scale target next)
+          (message "EGAF UI scale: %d%%"
+                   (round (* (egaf-app-effective-ui-scale target) 100.0))))
+      (setopt egaf-ui-scale next)
+      (message "Global EGAF UI scale: %d%%" (round (* next 100.0))))))
+
+(defun egaf-zoom-reset (&optional app)
+  "Reset UI scale for current EGAF APP to `inherit' (or global `egaf-ui-scale')."
+  (interactive)
+  (let ((target (or app (egaf-buffer-app))))
+    (if (egaf-app-p target)
+        (progn
+          (egaf-set-ui-scale target 'inherit)
+          (message "EGAF UI scale reset (%d%%)"
+                   (round (* (egaf-app-effective-ui-scale target) 100.0))))
+      (setopt egaf-ui-scale 'auto)
+      (message "Global EGAF UI scale reset (auto)"))))
+
 (defun egaf--recommit-scene (app)
   "Re-flush APP's existing laid-out `lbox' (hover/active/focus/transition)."
   (when (and (egaf-live-p app)
@@ -2307,6 +2422,7 @@ silently dropping the user's click."
              :motion (egaf-app-motion app)
              :editable-map (egaf-app-editable-map app)
              :style st
+             :ui-scale (egaf-app-effective-scale app)
              :inspector (egaf--inspector-state app)
              :file-cache (egaf-app-file-cache app)
              :on-image-ready (egaf--on-image-ready-for app))))))
@@ -2480,22 +2596,31 @@ silently dropping the user's click."
           (egaf-app-last-flush-time app) (float-time))
     (let* ((cv (egaf-app-canvas app))
            (min-dim (egaf--min-viewport-dim app))
+           (sc (egaf-app-effective-ui-scale app))
+           (prev-sc (float (or (egaf-app-effective-scale app) 1.0)))
            (sz (or (egfx-canvas-size cv)
-                   (cons (egaf-app-width app) (egaf-app-height app))))
-           (vw (max min-dim (float (or (car-safe sz) (egaf-app-width app) 1000.0))))
-           (vh (max min-dim (float (or (cdr-safe sz) (egaf-app-height app) 680.0))))
-           (size-changed (or (/= vw (egaf-app-width app))
-                             (/= vh (egaf-app-height app))))
+                   (cons (* (egaf-app-width app) prev-sc)
+                         (* (egaf-app-height app) prev-sc))))
+           (raw-w (float (or (car-safe sz) (* (egaf-app-width app) prev-sc) 1000.0)))
+           (raw-h (float (or (cdr-safe sz) (* (egaf-app-height app) prev-sc) 680.0)))
+           (vw (max min-dim (/ raw-w sc)))
+           (vh (max min-dim (/ raw-h sc)))
+           (scale-changed (> (abs (- sc prev-sc)) 0.001))
+           (size-changed (or scale-changed
+                             (> (abs (- vw (egaf-app-width app))) 0.05)
+                             (> (abs (- vh (egaf-app-height app))) 0.05)))
            (style (egaf-app-style app))
            (root-ctx (list :app app
                            :vw vw :vh vh
+                           :ui-scale sc
                            :style style
                            :styles (egaf-app-styles app)
                            :palette (plist-get style :palette)
                            :aesthetic (plist-get style :aesthetic)))
            (egaf--current-context root-ctx)
            (egaf--current-app app))
-      (setf (egaf-app-width app) vw
+      (setf (egaf-app-effective-scale app) sc
+            (egaf-app-width app) vw
             (egaf-app-height app) vh)
       (cl-incf (egaf-app-render-count app))
       (let* ((need-root (or (egaf-app-root-dirty app)
@@ -2598,6 +2723,7 @@ silently dropping the user's click."
                  :motion (egaf-app-motion app)
                  :editable-map (egaf-app-editable-map app)
                  :style style
+                 :ui-scale sc
                  :inspector (egaf--inspector-state app)
                  :file-cache (egaf-app-file-cache app)
                  :on-image-ready (egaf--on-image-ready-for app)))
@@ -2834,7 +2960,11 @@ silently dropping the user's click."
                 (unless (and egaf--buffer-app
                              (egaf-dismiss-or-escape egaf--buffer-app))
                   (quit-window)))
-  "Q"         #'kill-current-buffer)
+  "Q"         #'kill-current-buffer
+  "C-x C-+"   #'egaf-zoom-in
+  "C-x C-="   #'egaf-zoom-in
+  "C-x C--"   #'egaf-zoom-out
+  "C-x C-0"   #'egaf-zoom-reset)
 
 (defun egaf--disable-modal ()
   "Keep modal prose and line-wrap minor modes off in GPU EGAF buffers."
@@ -2925,17 +3055,19 @@ silently dropping the user's click."
                  :key-mode key-mode
                  :occlusion occlusion
                  :multi-window multi-window
-                 :on-click (lambda (ev) (egaf--handle-click app ev))
-                 :on-double-click (lambda (ev) (egaf--handle-double-click app ev))
-                 :on-pointer-down (lambda (ev) (egaf--handle-pointer-down app ev))
-                 :on-pointer-up (lambda (ev) (egaf--handle-pointer-up app ev))
-                 :on-hover (lambda (ev) (egaf--handle-hover app ev))
-                 :on-drag (lambda (ev) (egaf--handle-drag app ev))
-                 :on-wheel (lambda (ev) (egaf--handle-wheel app ev))
+                 :on-click (lambda (ev) (egaf--handle-click app (egaf--scale-pointer-event app ev)))
+                 :on-double-click (lambda (ev) (egaf--handle-double-click app (egaf--scale-pointer-event app ev)))
+                 :on-pointer-down (lambda (ev) (egaf--handle-pointer-down app (egaf--scale-pointer-event app ev)))
+                 :on-pointer-up (lambda (ev) (egaf--handle-pointer-up app (egaf--scale-pointer-event app ev)))
+                 :on-hover (lambda (ev) (egaf--handle-hover app (egaf--scale-pointer-event app ev)))
+                 :on-drag (lambda (ev) (egaf--handle-drag app (egaf--scale-pointer-event app ev)))
+                 :on-wheel (lambda (ev) (egaf--handle-wheel app (egaf--scale-pointer-event app ev t)))
                  :on-resize (lambda (_cv w h)
                               (when (and (egaf-app-p app) (> w 0) (> h 0))
-                                (setf (egaf-app-width app) (float w)
-                                      (egaf-app-height app) (float h))
+                                (let ((sc (egaf-app-effective-ui-scale app)))
+                                  (setf (egaf-app-effective-scale app) sc
+                                        (egaf-app-width app) (/ (float w) sc)
+                                        (egaf-app-height app) (/ (float h) sc)))
                                 (when (egaf-live-p app)
                                   (egaf-refresh app))))
                  :on-key on-key
@@ -2947,8 +3079,10 @@ silently dropping the user's click."
         (when-let* ((sz (egfx-canvas-size cv)))
           (when (and (numberp (car sz)) (> (car sz) 0)
                      (numberp (cdr sz)) (> (cdr sz) 0))
-            (setf (egaf-app-width app) (float (car sz))
-                  (egaf-app-height app) (float (cdr sz)))))
+            (let ((sc (egaf-app-effective-ui-scale app)))
+              (setf (egaf-app-effective-scale app) sc
+                    (egaf-app-width app) (/ (float (car sz)) sc)
+                    (egaf-app-height app) (/ (float (cdr sz)) sc)))))
         (setf (egaf-app-canvas app) cv
               (egaf-app-motion app)
               (egaf--motion-make
@@ -2972,6 +3106,7 @@ silently dropping the user's click."
                            palette aesthetic style-overrides
                            backend fallback headless
                            node sync-keys
+                           (ui-scale 'inherit)
                            (width 1000) (height 680)
                            (columns 60) (rows 14)
                            (multi-window 'active-only) (occlusion t)
@@ -3025,6 +3160,8 @@ RENDER is `(lambda (app style width height) -> egaf-node)'."
                :file-cache (make-hash-table :test #'equal)
                :width (float width)
                :height (float height)
+               :ui-scale ui-scale
+               :effective-scale (egaf-ui-scale nil ui-scale)
                :node (if (or (null node) (equal node "local")) nil node)
                :sync-keys sync-keys
                :on-escape on-escape

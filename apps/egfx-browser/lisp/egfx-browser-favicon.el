@@ -31,6 +31,12 @@
 Falls back to a deterministic 16x16 domain-initial vector badge while loading,
 offline, or in private tabs (which never touch disk or issue icon fetches)."
   :type 'boolean
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (and (fboundp 'egfx-browser--all-buffers)
+                    (egfx-browser--all-buffers t)
+                    (fboundp 'egfx-browser--refresh-all-chrome))
+           (egfx-browser--refresh-all-chrome)))
   :group 'egfx-browser)
 
 (defvar egfx-browser--favicon-cache (make-hash-table :test #'equal)

@@ -45,3 +45,22 @@ make -C /path/to/emacs-gfx/apps/egfx-browser native
 ```
 
 Run `M-x egfx-browser-doctor` to inspect engine readiness, SQLite storage, active profile, and capabilities.
+
+## Common Configuration
+
+```elisp
+;; Global UI scale & browser chrome layout (take effect immediately on setopt)
+(setopt egaf-ui-scale 'auto                       ; 'auto (OS DPI & font) | multiplier (e.g. 1.25) | '(:fixed . N)
+        egfx-browser-ui-scale 'inherit            ; 'inherit (default) | 'auto | multiplier | '(:fixed . N)
+        egfx-browser-chrome-layout 'topbar        ; 'topbar | 'sidebar | 'minimal
+        egfx-browser-chrome-theme 'auto           ; 'auto | 'chrome | 'light | 'dark
+        egfx-browser-topbar-height 'auto          ; 'auto | lines int (2) | em (2.2) | '(dp . 40) | '(px . 40)
+        egfx-browser-sidebar-width 'auto          ; 'auto | cols int (30) | ratio (0.2) | '(dp . 260) | '(px . 260)
+        egfx-browser-tab-max-width 'auto          ; 'auto (Chrome-style shrink-to-fit) | nil/'fill | cols int (22) | '(dp . 188)
+        egfx-browser-show-chrome t                ; show/hide top bar & sidebar chrome
+        egfx-browser-color-scheme 'auto           ; 'auto | 'dark | 'light
+        egfx-browser-dark-reader 'auto            ; 'auto | 'force | nil
+        egfx-browser-restore-session-on-startup 'ask) ; 'ask | 'auto | nil
+```
+
+Full reference of all customizable variables and keybindings: [manual.md](https://github.com/emacs-gfx/egfx-browser/blob/main/docs/manual.md).

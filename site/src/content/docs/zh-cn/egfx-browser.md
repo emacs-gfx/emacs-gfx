@@ -45,3 +45,18 @@ make -C /path/to/emacs-gfx/apps/egfx-browser native
 ```
 
 执行 `M-x egfx-browser-doctor` 检查当前平台原生引擎、SQLite 存储、活跃 Profile 与全部能力。
+
+## 常用配置
+
+日常布局收敛为 4 个核心正交变量（完整清单见包内 [manual.zh-CN.md](https://github.com/emacs-gfx/egfx-browser/blob/main/docs/manual.zh-CN.md)）：
+
+```elisp
+(setopt egaf-ui-scale 'auto                         ; 全局 EGAF 缩放：'auto（随 DPI/字号）| 倍率（如 1.25）| '(:fixed . N)
+        egfx-browser-ui-scale 'inherit              ; 浏览器单独覆写：默认 'inherit 继承 egaf-ui-scale
+        egfx-browser-chrome-layout 'topbar          ; 'topbar | 'sidebar | 'minimal
+        egfx-browser-topbar-height 'auto            ; 'auto | 行数整数（2）| em（2.2）| '(dp . 40) | '(px . 40)
+        egfx-browser-sidebar-width 'auto            ; 'auto | 列数整数（30）| 比例（0.2）| '(dp . 260) | '(px . 260)
+        egfx-browser-tab-max-width 'auto            ; 'auto（Chrome 式四档等比压缩）| nil/'fill 均分 | 列数整数（22）| '(dp . 188)
+        egfx-browser-show-chrome t                  ; nil 隐藏壳层进入全屏沉浸浏览
+        egfx-browser-narrow-drawer-threshold 'auto) ; 'auto | 列数整数（100）| 比例 | '(dp . 900) | '(px . 900)
+```

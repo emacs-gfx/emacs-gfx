@@ -4,6 +4,18 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.3] - 2026-12-15
+
+### Added
+- Framework-wide EGAF UI scaling (`egaf-ui-scale` default `'auto` matching OS DPI and Emacs font height across macOS Retina, Windows 150%/200% DPI, and Linux `Xft.dpi`, with optional multiplier e.g. `1.25` or `'(:fixed . N)`, plus interactive `C-x C-+` / `C-x C--` / `C-x C-0` zoom in EGAF buffers) automatically scaling `egfx-browser` top bar, sidebar, floating drawer, dual-pane Omni-Switcher, GPU Command Palette, Page Info, Session Toast, and hover preview cards alongside `egaf-ncm` and all other EGAF apps with crisp native HiDPI glyph rasterization and normalized pointer hit-testing.
+- Per-browser override `egfx-browser-ui-scale` (default `'inherit`) and unified Emacs-idiomatic dimension units via `egaf-resolve-dim` (`'auto`, character columns/lines integer, container ratio float `< 1.0`, `em` multiple float `>= 1.0`, `'(dp . N)`, `'(px . N)` / `'(text-pixels . N)`) across `egfx-browser-topbar-height`, `egfx-browser-sidebar-width`, `egfx-browser-tab-max-width`, `egfx-browser-narrow-drawer-threshold`, and `egfx-browser-pip-frame-size`.
+- Chrome-style 4-stage Shrink-to-Fit top tab bar (`Normal` → `Compact` hiding inactive `×` → `Micro-Title` → `Favicon-Only` down to a `28 dp` floor + widened Omni-Switcher count badge) keeping all open tabs visible with zero horizontal scrolling and `0.0 px` active-tab click jitter.
+
+### Fixed
+- Native Emacs split windows (`C-x 3` / `C-x 2`) ping-ponging browser buffers into newly focused windows: pin the browser shell to its sticky host window (`egfx-browser--host-window`) so switching buffers in adjacent Emacs splits works like standard Emacs.
+- `egfx-browser-tab-max-width = nil` (or `'fill`) now divides the exact visible tab-strip width evenly across visible tabs with zero horizontal overflow.
+- Live `:set` handlers added for `egfx-browser-show-chrome`, `egfx-browser-show-favicons`, `egfx-browser-show-load-progress`, and `egfx-browser-narrow-drawer-threshold`, plus warm-reused modal child-frames synchronize canvas pixel dimensions immediately on `egaf-ui-scale` changes (requiring `egfx >= 0.2.8` and `egaf >= 0.1.8`).
+
 ## [0.8.2] - 2026-12-15
 
 ### Changed

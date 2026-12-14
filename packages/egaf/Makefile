@@ -6,7 +6,7 @@ SOURCES = lisp/egaf-signal.el lisp/egaf-store.el lisp/egaf-async.el \
           lisp/egaf-css-selector.el lisp/egaf-css-cascade.el lisp/egaf-css.el \
           lisp/egaf-style.el lisp/egaf-node.el \
           lisp/egaf-component.el lisp/egaf-layout.el lisp/egaf-motion.el \
-          lisp/egaf-scene.el lisp/egaf-runtime.el lisp/egaf-headless.el \
+          lisp/egaf-scene.el lisp/egaf-runtime.el lisp/egaf-popup.el lisp/egaf-headless.el \
           lisp/egaf-widgets.el lisp/egaf-dom.el lisp/egaf-emacs.el \
           lisp/egaf-scaffold.el lisp/egaf-gallery.el egaf.el \
           examples/egaf-demo-org-lens.el \

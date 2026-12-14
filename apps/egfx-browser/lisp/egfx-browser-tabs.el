@@ -16,6 +16,7 @@
 (require 'color)
 (require 'subr-x)
 (require 'egfx)
+(require 'egaf)
 (require 'egfx-browser-backend)
 (require 'egfx-browser-store)
 (require 'egfx-browser-popup)
@@ -32,6 +33,8 @@
 (defvar egfx-browser--muted)
 (defvar egfx-browser--playing-audio)
 (defvar egfx-browser--loading)
+(defvar egfx-browser--canvas)
+(defvar egfx-browser--host-window)
 (defvar egfx-browser--title)
 (defvar egfx-browser--url)
 (defvar egfx-browser--last-active)
@@ -149,30 +152,128 @@ Honors `egfx-browser-chrome-layout' and dynamic bindings of obsolete
       (egfx-browser--chrome-layout-from-legacy leg))
      (t 'topbar))))
 
-(define-obsolete-variable-alias 'egfx-browser-header-height
-  'egfx-browser-topbar-height "0.8.0")
-(defcustom egfx-browser-topbar-height 40
-  "Logical pixel height (24-72) of the `egfx-browser' single-row top bar.
-Set to nil to use compact automatic height in text-mode fallback."
-  :type '(choice (integer :tag "Height in logical pixels (24-72)")
-                 (const :tag "Automatic compact height" nil))
+(defcustom egfx-browser-ui-scale 'inherit
+  "UI density & HiDPI scale override for `egfx-browser' GPU chrome and popups.
+- `inherit' (or nil, default): Follow global `egaf-ui-scale' (which defaults to
+  `auto', harmonizing macOS Retina, Windows 150%/200% DPI-aware frames, Linux
+  Wayland/X11 `Xft.dpi', and custom Emacs font sizes across all EGAF apps).
+- `auto': Use pure automatic frame DPI/font scaling, ignoring `egaf-ui-scale'.
+- Positive number (e.g. 0.9, 1.15): Multiply global `egaf-ui-scale' for
+  `egfx-browser' only.
+- `(:fixed . N)' or `(fixed . N)': Lock exact raw scale factor N (0.5-3.5)."
+  :type '(choice (const :tag "Inherit global egaf-ui-scale (default)" inherit)
+                 (const :tag "Automatic (match frame DPI & font)" auto)
+                 (number :tag "Relative scale multiplier (e.g. 0.9, 1.15)")
+                 (cons :tag "Fixed raw scale" (const :fixed) (number :tag "Scale")))
   :set (lambda (sym val)
          (set-default sym val)
-         (when (fboundp 'egfx-browser--refresh-all-chrome)
-           (egfx-browser--refresh-all-chrome))
-         (when (fboundp 'egfx-refresh)
-           (run-at-time 0 nil #'egfx-refresh)))
+         (when (fboundp 'egfx-browser--shell-on-ui-scale-change)
+           (egfx-browser--shell-on-ui-scale-change))
+         (when (and (fboundp 'egfx-browser--all-buffers)
+                    (egfx-browser--all-buffers t)
+                    (fboundp 'egfx-browser--refresh-all-chrome))
+           (egfx-browser--refresh-all-chrome)))
+  :group 'egfx-browser)
+
+(defun egfx-browser--ui-scale (&optional frame)
+  "Return effective UI scale factor for `egfx-browser' on FRAME.
+Delegates to EGAF's `egaf-ui-scale' composed with `egfx-browser-ui-scale'."
+  (egaf-ui-scale frame (and (boundp 'egfx-browser-ui-scale)
+                            egfx-browser-ui-scale)))
+
+(defun egfx-browser--frame-char-w (&optional frame)
+  "Return character column width in FRAME coordinate pixels."
+  (let* ((f (or (and (framep frame) (frame-live-p frame)
+                     (or (frame-parent frame) frame))
+                (let ((sf (selected-frame)))
+                  (and (frame-live-p sf) (or (frame-parent sf) sf)))))
+         (sc (egfx-browser--ui-scale f)))
+    (if (and f (display-graphic-p f))
+        (float (max 4 (or (ignore-errors (frame-char-width f)) 9)))
+      (* 9.0 sc))))
+
+(cl-defun egfx-browser--resolve-dim
+    (spec &key (axis 'x) default-dp container-px min-dp max-dp frame)
+  "Resolve Emacs-idiomatic dimension SPEC into FRAME coordinate pixels.
+Delegates to EGAF's `egaf-resolve-dim' with `egfx-browser-ui-scale'."
+  (egaf-resolve-dim spec
+                    :axis axis
+                    :default-dp default-dp
+                    :container-px container-px
+                    :min-dp min-dp
+                    :max-dp max-dp
+                    :frame frame
+                    :scale-override (and (boundp 'egfx-browser-ui-scale)
+                                         egfx-browser-ui-scale)))
+
+(defun egfx-browser--resolve-pip-size (&optional frame)
+  "Return `(WIDTH . HEIGHT)' in FRAME coordinate pixels for PiP mini-frame."
+  (let* ((f (or (and (framep frame) (frame-live-p frame)
+                     (or (frame-parent frame) frame))
+                (let ((sf (selected-frame)))
+                  (and (frame-live-p sf) (or (frame-parent sf) sf)))))
+         (spec (and (boundp 'egfx-browser-pip-frame-size) egfx-browser-pip-frame-size))
+         (w-spec (if (consp spec) (car spec) 'auto))
+         (h-spec (if (consp spec) (cdr spec) 'auto))
+         (fw (and f (display-graphic-p f) (frame-pixel-width f)))
+         (fh (and f (display-graphic-p f) (frame-pixel-height f)))
+         (w (round (egfx-browser--resolve-dim
+                    w-spec :axis 'x :default-dp 480.0 :container-px fw
+                    :min-dp 240.0 :frame f)))
+         (h (round (egfx-browser--resolve-dim
+                    h-spec :axis 'y :default-dp 270.0 :container-px fh
+                    :min-dp 150.0 :frame f))))
+    (cons w h)))
+
+(define-obsolete-variable-alias 'egfx-browser-header-height
+  'egfx-browser-topbar-height "0.8.0")
+(defcustom egfx-browser-topbar-height 'auto
+  "Height of the `egfx-browser' single-row top bar.
+- `auto' (default): Automatically derives `~2.2em' (`40 dp' scaled by
+  `egfx-browser--ui-scale') so macOS, Windows 150%/200%, and Linux match.
+- integer N: Height in Emacs text lines (e.g. 2).
+- float F (>= 1.0): Multiple of frame font height (`em', e.g. 2.2).
+- float F (0.0-1.0): Fraction of browser window height.
+- `(dp . N)': Explicit logical pixels (scaled by OS DPI / font).
+- `(px . N)' or `(text-pixels . N)': Raw unscaled frame pixels.
+- nil: Compact automatic height in text-mode fallback (`auto' in EGAF)."
+  :type '(choice (const :tag "Automatic (scale with DPI & font)" auto)
+                 (const :tag "Automatic compact (text-mode fallback)" nil)
+                 (integer :tag "Height in text lines (e.g. 2)")
+                 (float :tag "Font em multiple (>= 1.0) or window ratio (< 1.0)")
+                 (cons :tag "Logical pixels (dp)" (const dp) (integer :tag "dp"))
+                 (cons :tag "Raw pixels (px)" (const px) (integer :tag "px")))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (and (fboundp 'egfx-browser--all-buffers)
+                    (egfx-browser--all-buffers t))
+           (when (fboundp 'egfx-browser--refresh-all-chrome)
+             (egfx-browser--refresh-all-chrome))
+           (when (fboundp 'egfx-refresh)
+             (run-at-time 0 nil #'egfx-refresh))))
   :group 'egfx-browser)
 
 (define-obsolete-variable-alias 'egfx-browser-sidebar-pixel-width
   'egfx-browser-sidebar-width "0.8.0")
-(defcustom egfx-browser-sidebar-width 260
-  "Logical pixel width (180-420) of the collapsible vertical browser sidebar.
-Legacy column integers below 80 are scaled automatically by frame char width."
-  :type 'integer
+(defcustom egfx-browser-sidebar-width 'auto
+  "Width of the collapsible vertical browser sidebar.
+- `auto' (or nil, default): Automatically derives `~14.5em' (`260 dp' scaled
+  by `egfx-browser--ui-scale') across all OS DPIs and font aspect ratios.
+- integer N: Width in Emacs character columns (e.g. 30).
+- float F (0.0-1.0): Fraction of browser window width (e.g. 0.2).
+- float F (>= 1.0): Multiple of frame font height (`em', e.g. 15.0).
+- `(dp . N)': Explicit logical pixels (scaled by OS DPI / font).
+- `(px . N)' or `(text-pixels . N)': Raw unscaled frame pixels."
+  :type '(choice (const :tag "Automatic (scale with DPI & font)" auto)
+                 (integer :tag "Width in character columns (e.g. 30)")
+                 (float :tag "Window fraction (0.0-1.0) or em multiple (>= 1.0)")
+                 (cons :tag "Logical pixels (dp)" (const dp) (integer :tag "dp"))
+                 (cons :tag "Raw pixels (px)" (const px) (integer :tag "px")))
   :set (lambda (sym val)
          (set-default sym val)
-         (when (fboundp 'egfx-browser--refresh-all-chrome)
+         (when (and (fboundp 'egfx-browser--all-buffers)
+                    (egfx-browser--all-buffers t)
+                    (fboundp 'egfx-browser--refresh-all-chrome))
            (egfx-browser--refresh-all-chrome)))
   :group 'egfx-browser)
 
@@ -182,18 +283,37 @@ Legacy column integers below 80 are scaled automatically by frame char width."
                  (const :tag "Right" right))
   :set (lambda (sym val)
          (set-default sym val)
-         (when (fboundp 'egfx-browser--refresh-all-chrome)
+         (when (and (fboundp 'egfx-browser--all-buffers)
+                    (egfx-browser--all-buffers t)
+                    (fboundp 'egfx-browser--refresh-all-chrome))
            (egfx-browser--refresh-all-chrome)))
   :group 'egfx-browser)
 
-(defcustom egfx-browser-tab-max-width 188
-  "Target logical pixel width for uniform top-bar tabs, or nil to fill evenly.
-Legacy column integers below 60 are scaled automatically by frame char width."
-  :type '(choice (integer :tag "Width in logical pixels (96-360)")
-                 (const :tag "No cap (divide bar evenly)" nil))
+(defcustom egfx-browser-tab-max-width 'auto
+  "Maximum width for uniform top-bar tabs.
+When tabs exceed the visible strip, all visible tabs shrink uniformly
+(Chrome-style) across four density tiers down to centered favicons with zero
+horizontal scrolling.
+- `auto' (default): Automatically derives `~10.5em' (`188 dp' scaled by
+  `egfx-browser--ui-scale').
+- nil or `fill': No upper cap; divide the exact visible tab strip evenly.
+- integer N: Maximum width in Emacs character columns (e.g. 22).
+- float F (0.0-1.0): Fraction of the visible tab strip width (e.g. 0.25).
+- float F (>= 1.0): Multiple of frame font height (`em', e.g. 11.0).
+- `(dp . N)': Explicit logical pixels (scaled by OS DPI / font).
+- `(px . N)' or `(text-pixels . N)': Raw unscaled frame pixels."
+  :type '(choice (const :tag "Automatic (scale with DPI & font)" auto)
+                 (const :tag "No cap — nil (fill visible strip evenly)" nil)
+                 (const :tag "No cap — fill (fill visible strip evenly)" fill)
+                 (integer :tag "Max width in character columns (e.g. 22)")
+                 (float :tag "Strip fraction (0.0-1.0) or em multiple (>= 1.0)")
+                 (cons :tag "Logical pixels (dp)" (const dp) (integer :tag "dp"))
+                 (cons :tag "Raw pixels (px)" (const px) (integer :tag "px")))
   :set (lambda (sym val)
          (set-default sym val)
-         (when (fboundp 'egfx-browser--refresh-all-chrome)
+         (when (and (fboundp 'egfx-browser--all-buffers)
+                    (egfx-browser--all-buffers t)
+                    (fboundp 'egfx-browser--refresh-all-chrome))
            (egfx-browser--refresh-all-chrome)))
   :group 'egfx-browser)
 
@@ -231,25 +351,45 @@ Legacy column integers below 60 are scaled automatically by frame char width."
 
 (defun egfx-browser--tabs-sidebar-columns (&optional frame)
   "Return text-mode sidebar width in columns from `egfx-browser-sidebar-width'."
-  (let* ((val (and (integerp egfx-browser-sidebar-width)
-                   (> egfx-browser-sidebar-width 0)
-                   egfx-browser-sidebar-width))
+  (let* ((spec (and (boundp 'egfx-browser-sidebar-width)
+                    egfx-browser-sidebar-width))
          (f (if (and (framep frame) (frame-live-p frame)) frame (selected-frame)))
-         (cw (max 7 (or (ignore-errors (frame-char-width f)) 9))))
+         (cw (egfx-browser--frame-char-w f)))
     (cond
-     ((null val) 28)
-     ((< val 80) (max 18 (min 60 val)))
-     (t (max 18 (min 60 (round (/ (float val) (float cw)))))))))
+     ((or (null spec) (eq spec 'auto))
+      (max 18 (min 60 (round (/ (egfx-browser--resolve-dim
+                                 'auto :axis 'x :default-dp 260.0
+                                 :min-dp 180.0 :max-dp 420.0 :frame f)
+                                cw)))))
+     ((and (integerp spec) (> spec 0))
+      (max 18 (min 60 spec)))
+     (t
+      (max 18 (min 60 (round (/ (egfx-browser--resolve-dim
+                                 spec :axis 'x :default-dp 260.0
+                                 :min-dp 180.0 :max-dp 420.0 :frame f)
+                                cw))))))))
 
 (defun egfx-browser--tabs-max-width-cols (&optional frame)
-  "Return text-mode max tab width in columns from `egfx-browser-tab-max-width'."
-  (when (and (integerp egfx-browser-tab-max-width)
-             (> egfx-browser-tab-max-width 0))
-    (if (< egfx-browser-tab-max-width 60)
-        egfx-browser-tab-max-width
-      (let* ((f (if (and (framep frame) (frame-live-p frame)) frame (selected-frame)))
-             (cw (max 7 (or (ignore-errors (frame-char-width f)) 9))))
-        (max 10 (round (/ (float egfx-browser-tab-max-width) (float cw))))))))
+  "Return text-mode max tab width in columns from `egfx-browser-tab-max-width'.
+Returns nil when `egfx-browser-tab-max-width' is nil or `fill' (no cap)."
+  (let* ((spec (and (boundp 'egfx-browser-tab-max-width)
+                    egfx-browser-tab-max-width))
+         (f (if (and (framep frame) (frame-live-p frame)) frame (selected-frame)))
+         (cw (egfx-browser--frame-char-w f)))
+    (cond
+     ((or (null spec) (eq spec 'fill)) nil)
+     ((eq spec 'auto)
+      (max 10 (round (/ (egfx-browser--resolve-dim
+                         'auto :axis 'x :default-dp 188.0
+                         :min-dp 96.0 :max-dp 360.0 :frame f)
+                        cw))))
+     ((and (integerp spec) (> spec 0))
+      (max 8 spec))
+     (t
+      (max 8 (round (/ (egfx-browser--resolve-dim
+                        spec :axis 'x :default-dp 188.0
+                        :min-dp 96.0 :max-dp 360.0 :frame f)
+                       cw)))))))
 
 (defcustom egfx-browser-closed-tabs-max 50
   "Maximum number of recently closed tabs kept for `egfx-browser-undo-close'."
@@ -544,8 +684,12 @@ Parses 6-digit hex literals directly so daemon/TTY/batch frames never quantize
   "Return derived pixel metrics plist for the top `header-line' toolbar.
 Honors `egfx-browser-topbar-height' as a single source of truth so buttons,
 pills, separators, icons, and the outer `header-line' box stay aligned."
-  (let* ((target (and (integerp egfx-browser-topbar-height)
-                      (max 24 (min 72 egfx-browser-topbar-height))))
+  (let* ((spec (and (boundp 'egfx-browser-topbar-height)
+                    egfx-browser-topbar-height))
+         (target (unless (or (null spec) (eq spec 'auto))
+                   (round (egfx-browser--resolve-dim
+                           spec :axis 'y :default-dp 40.0
+                           :min-dp 24.0 :max-dp 72.0))))
          (gui-p (display-graphic-p))
          (ch (if gui-p (max 14 (frame-char-height)) 16))
          (icon-h (cond
@@ -1159,17 +1303,35 @@ transient `help-echo' or focus events while button 1 remains held."
 
 (defun egfx-browser--target-browser-window ()
   "Return the best live non-sidebar window for displaying browser tabs."
-  (let ((sb-win (egfx-browser--sidebar-window)))
+  (let* ((sb-win (egfx-browser--sidebar-window))
+         (sel (selected-window))
+         (last egfx-browser--last-browser-window)
+         (last-valid (and (window-live-p last)
+                          (eq (window-frame last) (selected-frame))
+                          (not (eq last sb-win))))
+         (sel-browser-p (and (window-live-p sel)
+                             (not (eq sel sb-win))
+                             (with-current-buffer (window-buffer sel)
+                               (derived-mode-p 'egfx-browser-mode))))
+         (host (and sel-browser-p
+                    (buffer-local-value 'egfx-browser--host-window
+                                        (window-buffer sel))))
+         (host-same-buf-p (and (window-live-p host)
+                               (not (eq host sel))
+                               (not (eq host sb-win))
+                               (eq (window-frame host) (selected-frame))
+                               (eq (window-buffer host) (window-buffer sel)))))
     (cond
-     ((and (window-live-p (selected-window))
-           (not (eq (selected-window) sb-win))
-           (with-current-buffer (window-buffer (selected-window))
-             (derived-mode-p 'egfx-browser-mode)))
-      (selected-window))
-     ((and (window-live-p egfx-browser--last-browser-window)
-           (eq (window-frame egfx-browser--last-browser-window) (selected-frame))
-           (not (eq egfx-browser--last-browser-window sb-win)))
-      egfx-browser--last-browser-window)
+     ;; If the user split a browser window (`C-x 3'/`C-x 2') and moved focus to
+     ;; the duplicate clone showing the exact same buffer, keep LAST/HOST as the
+     ;; browser host window so browser chrome/navigation never ping-pongs.
+     ((and last-valid sel-browser-p
+           (not (eq sel last))
+           (eq (window-buffer last) (window-buffer sel)))
+      last)
+     (host-same-buf-p host)
+     (sel-browser-p sel)
+     (last-valid last)
      (t
       (or (cl-find-if
            (lambda (w)
@@ -1197,6 +1359,8 @@ transient `help-echo' or focus events while button 1 remains held."
         (egfx-browser-focus-emacs))
       (switch-to-buffer target)
       (setq egfx-browser--last-browser-window (selected-window))
+      (with-current-buffer target
+        (setq egfx-browser--host-window (selected-window)))
       (egfx-browser--refresh-all-chrome)
       target)))
 

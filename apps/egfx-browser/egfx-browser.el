@@ -3,8 +3,8 @@
 ;; Copyright (C) 2026 ETAF contributors
 
 ;; Author: ETAF contributors
-;; Version: 0.8.2
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.7") (egaf "0.1.7"))
+;; Version: 0.8.3
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.8") (egaf "0.1.8"))
 ;; Keywords: hypermedia, web, tools
 ;; URL: https://github.com/emacs-gfx/egfx-browser
 
@@ -143,14 +143,17 @@
 ;; Variable: egfx-browser-chrome-engine
 ;; Chrome rendering engine (`egaf' 120 FPS GPU fluid shell on GUI, or `text' fallback).
 ;;
+;; Variable: egfx-browser-ui-scale
+;; Per-browser UI scale override (`inherit' default follows `egaf-ui-scale', `auto', multiplier, or `(:fixed . N)').
+;;
 ;; Variable: egfx-browser-topbar-height
-;; Logical pixel height (24-72) of the single-row top bar (default 40; aliases `header-height').
+;; Height of the single-row top bar (`auto' default, lines int, em/ratio float, `(dp . N)', `(px . N)', or nil).
 ;;
 ;; Variable: egfx-browser-sidebar-pixel-width
 ;; Obsolete alias for `egfx-browser-sidebar-width'.
 ;;
 ;; Variable: egfx-browser-narrow-drawer-threshold
-;; Window pixel width below which the sidebar opens as a floating overlay drawer (default 900).
+;; Width threshold below which the sidebar opens as a floating drawer (`auto' default, columns int, ratio/em float, `(dp . N)', `(px . N)').
 ;;
 ;; Variable: egfx-browser-hover-preview
 ;; When non-nil, hovering inactive top-bar tabs shows a live WebView preview card.
@@ -171,13 +174,13 @@
 ;; When non-nil, automatically switch browser Space to match Emacs `project.el'.
 ;;
 ;; Variable: egfx-browser-sidebar-width
-;; Logical pixel width (180-420) of the collapsible vertical sidebar (default 260).
+;; Width of the collapsible vertical sidebar (`auto' default, columns int, ratio/em float, `(dp . N)', `(px . N)').
 ;;
 ;; Variable: egfx-browser-sidebar-side
 ;; Window side (`left' or `right') used by the collapsible vertical tab sidebar.
 ;;
 ;; Variable: egfx-browser-tab-max-width
-;; Target logical pixel width for uniform top-bar tabs (default 188, or nil to fill evenly).
+;; Maximum width for uniform top-bar tabs (`auto' default, nil/`fill' to fill evenly, columns int, ratio/em float, `(dp . N)', `(px . N)').
 ;;
 ;; Variable: egfx-browser-show-chrome
 ;; When non-nil, display the browser chrome (top tab bar or sidebar) by default.
@@ -201,10 +204,10 @@
 ;; Chrome color theme (`auto', `chrome', `light', or `dark') for top bar, sidebar, and Hub.
 ;;
 ;; Variable: egfx-browser-header-height
-;; Optional target pixel height (24-72) for the top `header-line' toolbar, or nil.
+;; Obsolete alias for `egfx-browser-topbar-height'.
 ;;
 ;; Variable: egfx-browser-pip-frame-size
-;; Default `(WIDTH . HEIGHT)' pixel dimensions for `egfx-browser-pip-frame'.
+;; Size for `egfx-browser-pip-frame' (`auto' default, or `(WIDTH . HEIGHT)' in cols/lines, ratio, em, `(dp . N)', `(px . N)').
 ;;
 ;; Variable: egfx-browser-pip-frame-position
 ;; Screen corner (`bottom-right', `top-right', `bottom-left', `top-left') for PiP frame.

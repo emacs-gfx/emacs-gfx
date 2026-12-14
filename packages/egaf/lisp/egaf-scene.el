@@ -62,7 +62,8 @@ visible whenever content overflows; `never' disables scrollbars."
   (last-texts nil)
   (text-runs nil)
   (lbox-runs (make-hash-table :test #'eq))
-  (vtext-items (make-hash-table :test #'eql)))
+  (vtext-items (make-hash-table :test #'eql))
+  (root-gid 0))
 
 (defvar egaf--scene-runs-acc nil
   "Accumulator `(RUNS-LIST . LBOX-HT)' bound during `egaf--scene-flush'.")
@@ -2029,27 +2030,28 @@ SPEC keys:
                                 280.0)))
                  (pw (+ tw 26.0))
                  (ph 26.0)
-                 (px (max 12.0 (- (float (or vw 1000.0)) pw 16.0)))
-                 (py (min (max 10.0 (- (float (or vh 680.0)) ph 10.0)) 54.0)))
-            (emit "egaf-vt:edit-pill-sh"
-                  (list :shadow :group 0 :z (1- z-hud) :order 0
-                        :x px :y (+ py 2.0) :w pw :h ph
-                        :radius 13.0 :blur 12.0 :spread 0.0 :color "#00000055"))
-            (emit "egaf-vt:edit-pill-bg"
-                  (list :box :group 0 :z z-hud :order 1
-                        :x px :y py :w pw :h ph :radius 13.0
-                        :fill (if dark-p "#0f172aee" "#ffffffee")
-                        :stroke accent :line-width 1.5))
-            (emit "egaf-vt:edit-pill-dot"
-                  (list :circle :group 0 :z (1+ z-hud) :order 2
-                        :cx (+ px 11.0) :cy (+ py (* 0.5 ph)) :r 3.6
-                        :fill accent))
-            (emit "egaf-vt:edit-pill-txt"
-                  (list :text :group 0 :z (1+ z-hud) :order 3
-                        :x (+ px 20.0) :y (+ py (* 0.5 ph))
-                        :valign 'middle :size psz :weight 'semibold
-                        :color (if dark-p "#f8fafc" "#0f172a")
-                        :text label)))))
+                  (px (max 12.0 (- (float (or vw 1000.0)) pw 16.0)))
+                  (py (min (max 10.0 (- (float (or vh 680.0)) ph 10.0)) 54.0))
+                  (rg (or (egaf--scene-root-gid scene) 0)))
+             (emit "egaf-vt:edit-pill-sh"
+                   (list :shadow :group rg :z (1- z-hud) :order 0
+                         :x px :y (+ py 2.0) :w pw :h ph
+                         :radius 13.0 :blur 12.0 :spread 0.0 :color "#00000055"))
+             (emit "egaf-vt:edit-pill-bg"
+                   (list :box :group rg :z z-hud :order 1
+                         :x px :y py :w pw :h ph :radius 13.0
+                         :fill (if dark-p "#0f172aee" "#ffffffee")
+                         :stroke accent :line-width 1.5))
+             (emit "egaf-vt:edit-pill-dot"
+                   (list :circle :group rg :z (1+ z-hud) :order 2
+                         :cx (+ px 11.0) :cy (+ py (* 0.5 ph)) :r 3.6
+                         :fill accent))
+             (emit "egaf-vt:edit-pill-txt"
+                   (list :text :group rg :z (1+ z-hud) :order 3
+                         :x (+ px 20.0) :y (+ py (* 0.5 ph))
+                         :valign 'middle :size psz :weight 'semibold
+                         :color (if dark-p "#f8fafc" "#0f172a")
+                         :text label)))))
       ;; Remove any previous visual-text items no longer active
       (maphash (lambda (id _op)
                  (unless (gethash id next-vt)
@@ -2064,13 +2066,14 @@ SPEC keys:
 
 ;;;; Inspector Debug Overlay
 
-(defun egaf--scene-emit-inspector (scene ops-cell visited-items state)
+(defun egaf--scene-emit-inspector (scene ops-cell visited-items state &optional root-gid)
   "Emit Live Inspector bounding box and telemetry HUD when enabled."
   (when-let* ((insp (plist-get state :inspector)))
     (let* ((lb (plist-get insp :lbox))
            (vw (float (or (plist-get insp :vw) 1000.0)))
            (vh (float (or (plist-get insp :vh) 680.0)))
            (hud (or (plist-get insp :hud) "EGAF Inspector"))
+           (rg (or root-gid 0))
            (z-ov 90000))
       (when lb
         (let* ((ax (egaf-lbox-abs-x lb))
@@ -2086,19 +2089,19 @@ SPEC keys:
           (egaf--scene-emit-item
            scene ops-cell visited-items
            (list :box (egaf--scene-intern-id scene "egaf-insp:box")
-                 :group 0 :z z-ov :order 1
+                 :group rg :z z-ov :order 1
                  :x ax :y ay :w w :h h
                  :fill "#38bdf822" :stroke "#38bdf8" :line-width 1.5))
           (egaf--scene-emit-item
            scene ops-cell visited-items
            (list :box (egaf--scene-intern-id scene "egaf-insp:tag-bg")
-                 :group 0 :z (1+ z-ov) :order 1
+                 :group rg :z (1+ z-ov) :order 1
                  :x tag-x :y tag-y :w tag-w :h 20.0 :radius 4.0
                  :fill "#0284c7"))
           (egaf--scene-emit-item
            scene ops-cell visited-items
            (list :text (egaf--scene-intern-id scene "egaf-insp:tag-txt")
-                 :group 0 :z (+ z-ov 2) :order 2
+                 :group rg :z (+ z-ov 2) :order 2
                  :x (+ tag-x 7.0) :y (+ tag-y 10.0) :valign 'middle
                  :size 11.0 :color "#ffffff" :weight 'bold :text tag))))
       (let* ((hw (+ 20.0 (float (or (plist-get (egfx-measure-text hud :size 11.0) :width) 360.0))))
@@ -2106,13 +2109,13 @@ SPEC keys:
         (egaf--scene-emit-item
          scene ops-cell visited-items
          (list :box (egaf--scene-intern-id scene "egaf-insp:hud-bg")
-               :group 0 :z (+ z-ov 3) :order 1
+               :group rg :z (+ z-ov 3) :order 1
                :x hx :y (- vh 36.0) :w hw :h 24.0 :radius 6.0
                :fill "#0f172ae8" :stroke "#38bdf8" :line-width 1.2))
         (egaf--scene-emit-item
          scene ops-cell visited-items
          (list :text (egaf--scene-intern-id scene "egaf-insp:hud-txt")
-               :group 0 :z (+ z-ov 4) :order 2
+               :group rg :z (+ z-ov 4) :order 2
                :x (+ hx 10.0) :y (- vh 24.0) :valign 'middle
                :size 11.0 :color "#e0f2fe" :text hud))))))
 
@@ -2145,7 +2148,8 @@ commits the full scene cleanly to the new `egfx-canvas'."
           (egaf--scene-last-op-count scene) 0
           (egaf--scene-last-scroll-only scene) nil
           (egaf--scene-last-texts scene) nil
-          (egaf--scene-text-runs scene) nil)))
+          (egaf--scene-text-runs scene) nil
+          (egaf--scene-root-gid scene) 0)))
 
 (defun egaf--scene-flush (scene canvas lbox bg state)
   "Reconcile LBOX against SCENE and commit minimal ops to CANVAS."
@@ -2163,16 +2167,26 @@ commits the full scene cleanly to the new `egfx-canvas'."
       (clrhash (egaf--scene-scroll-groups scene))
       (clrhash (egaf--scene-id-to-item scene))
       (clrhash lbox-runs-ht)
-      (let ((egaf--scene-runs-acc (cons nil lbox-runs-ht)))
+      (let* ((ui-sc (float (or (plist-get state :ui-scale) 1.0)))
+             (root-gid (if (> (abs (- ui-sc 1.0)) 0.001)
+                           (let ((rg (egaf--scene-intern-gid scene "__egaf_ui_scale_root__")))
+                             (egaf--scene-emit-group
+                              scene ops-cell visited-groups
+                              (list :group rg :parent 0 :z 0 :visible t
+                                    :tx 0.0 :ty 0.0 :scale ui-sc :opacity 1.0))
+                             rg)
+                         0))
+             (egaf--scene-runs-acc (cons nil lbox-runs-ht)))
+        (setf (egaf--scene-root-gid scene) root-gid)
         (when (and bg (not (equal bg (egaf--scene-last-bg scene))))
           (setf (egaf--scene-last-bg scene) bg)
           (push (list :bg bg) (car ops-cell)))
-        (egaf--scene-walk scene lbox 0 0.0 0.0 0 0
+        (egaf--scene-walk scene lbox root-gid 0.0 0.0 0 0
                           ops-cell visited-items visited-groups
                           texts-cell state nil)
         (setf (egaf--scene-text-runs scene)
-              (vconcat (nreverse (car egaf--scene-runs-acc)))))
-      (egaf--scene-emit-inspector scene ops-cell visited-items state)
+              (vconcat (nreverse (car egaf--scene-runs-acc))))
+        (egaf--scene-emit-inspector scene ops-cell visited-items state root-gid))
       (let ((stale-items nil)
             (stale-groups nil))
         (maphash (lambda (id _op)

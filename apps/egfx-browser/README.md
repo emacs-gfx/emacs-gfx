@@ -91,19 +91,26 @@ Run `M-x egfx-browser-doctor` to inspect native module, engine, SQLite, and capa
   (setq egfx-browser-import-browser-directories
         '((firefox . "F:/App/Scoop/persist/firefox/profile")))
   ```
-- Chrome appearance, Vimium keymap, custom keybinding overrides, and startup session restore:
+- Chrome layout, cross-platform UI scaling, Vimium keymap, custom keybinding overrides, and startup session restore:
   ```elisp
-  (setq egfx-browser-chrome-theme 'chrome              ; 'auto, 'chrome, 'light, or 'dark
-        egfx-browser-header-height 40                  ; nil (compact) or 24-72 px
-        egfx-browser-keymap-style 'vimium              ; 'default or 'vimium (`?' matches)
-        egfx-browser-keybindings                       ; override keys on top of either preset
-        '(("h"   . egfx-browser-back)
-          ("l"   . egfx-browser-forward)
-          ("DEL" . egfx-browser-back)
-          ("<"   . egfx-browser-scroll-top)
-          (">"   . egfx-browser-scroll-bottom)
-          ("w"   . egfx-browser-copy-url))
-        egfx-browser-restore-session-on-startup 'ask)  ; 'ask (top-right popup), 'auto, or nil
+  ;; Global EGAF UI scale (applies to egfx-browser chrome, Omni-Switcher,
+  ;; Command Palette, egaf-ncm, egaf-monitor, and all EGAF popups):
+  (setopt egaf-ui-scale 'auto                          ; 'auto (OS DPI & font), multiplier (e.g. 1.25), or '(:fixed . 1.2)
+          egfx-browser-ui-scale 'inherit               ; 'inherit (default), 'auto, multiplier, or '(:fixed . N)
+          egfx-browser-chrome-layout 'topbar           ; 'topbar, 'sidebar, or 'minimal
+          egfx-browser-topbar-height 'auto             ; 'auto (~2.2em), lines int (2), em (2.2), '(dp . 40), '(px . 40)
+          egfx-browser-sidebar-width 'auto             ; 'auto (~14.5em), cols int (30), ratio (0.2), '(dp . 260), '(px . 260)
+          egfx-browser-tab-max-width 'auto             ; 'auto (~10.5em, Chrome-style shrink-to-fit), nil/'fill, cols int (22), ratio, '(dp . 188)
+          egfx-browser-chrome-theme 'auto              ; 'auto (Emacs theme), 'chrome, 'light, or 'dark
+          egfx-browser-keymap-style 'vimium            ; 'default or 'vimium (`?' matches)
+          egfx-browser-keybindings                     ; override keys on top of either preset
+          '(("h"   . egfx-browser-back)
+            ("l"   . egfx-browser-forward)
+            ("DEL" . egfx-browser-back)
+            ("<"   . egfx-browser-scroll-top)
+            (">"   . egfx-browser-scroll-bottom)
+            ("w"   . egfx-browser-copy-url))
+          egfx-browser-restore-session-on-startup 'ask) ; 'ask (top-right popup), 'auto, or nil
   ```
 - Per-buffer mode customization via `egfx-browser-mode-hook` (for example, hiding `mode-line` in browser buffers):
   ```elisp
