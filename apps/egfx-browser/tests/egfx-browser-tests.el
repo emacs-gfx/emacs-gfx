@@ -5019,7 +5019,9 @@ Python fallback upgrade detection, and `egfx-browser-doctor' kernel reporting."
                   (should-error (egfx-browser-process-list) :type 'user-error)))
 
               ;; 2. Stale check upgrades running Python fallback once a Rust kernel exists.
-              (let ((fake-bin (make-temp-file "egfx-meshd-stub-")))
+              (let ((fake-bin (make-temp-file
+                               "egfx-meshd-stub-" nil
+                               (if (eq system-type 'windows-nt) ".exe" ""))))
                 (unwind-protect
                     (progn
                       (set-file-modes fake-bin #o755)
