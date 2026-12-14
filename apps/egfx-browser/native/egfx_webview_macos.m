@@ -2801,7 +2801,7 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 			NSString *full_js = [NSString stringWithUTF8String:full_c];
 			free(full_c);
 			if (full_js) {
-				NSString *mac_js = [@"window.__egfxHasDocPip=true;\n" stringByAppendingString:full_js];
+				NSString *mac_js = [@"window.__egfxHasDocPip=true;window.__egfxMacWebKit=true;\n" stringByAppendingString:full_js];
 				WKUserScript *us = [[WKUserScript alloc] initWithSource:mac_js
 				                                          injectionTime:WKUserScriptInjectionTimeAtDocumentStart
 				                                       forMainFrameOnly:YES];

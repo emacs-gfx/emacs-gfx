@@ -276,6 +276,11 @@ test_bootstrap_js (void)
 	CHECK(strstr(js, "function flushHoverIpc(") != NULL);
 	CHECK(strstr(js, "lastScrollAt") != NULL);
 	CHECK(strstr(js, "lastScrollEl") != NULL);
+	/* macOS WebKit MSE missing-'ended' watchdog */
+	CHECK(strstr(js, "window.__egfxMacWebKit") != NULL);
+	CHECK(strstr(js, "function mediaEndStuck(") != NULL);
+	CHECK(strstr(js, "function recoverEndedMedia(") != NULL);
+	CHECK(strstr(js, "function watchMediaDoc(") != NULL);
 	/* Escape JS snippet generator */
 	CHECK(strstr(egfx_wv_escape_active_js(true), "escapeActive(true)") != NULL);
 	CHECK(strstr(egfx_wv_escape_active_js(false), "escapeActive(false)") != NULL);
