@@ -19,6 +19,13 @@
 (require 'url-parse)
 (require 'url-util)
 (require 'url-domsuf)
+;; Invalidate stale Emacs 31 `load-path-filter-cache-directory-files' caches
+;; if `documentation' / `which-key--update' reloads this `.elc' after new
+;; sibling `lisp/*.el' modules (such as `egfx-browser-shell') appear on disk.
+(eval-and-compile
+  (when (bound-and-true-p load-path-filter--cache)
+    (set 'load-path-filter--cache nil)))
+
 (require 'egfx)
 (require 'egfx-browser-backend)
 (require 'egfx-browser-store)
@@ -35,6 +42,7 @@
 (require 'egfx-browser-hints)
 (require 'egfx-browser-enhance)
 (require 'egfx-browser-devtools)
+(require 'egfx-browser-shell)
 (require 'egfx-browser-integrations)
 (require 'egfx-browser-start)
 
@@ -156,10 +164,12 @@ by `egfx-browser''s internal bridge."
   :type 'hook
   :group 'egfx-browser)
 
-(defcustom egfx-browser-show-header-line t
-  "When non-nil, display the top `header-line' address and tab bar.
-Set to nil to reclaim the top bar height for full-bleed browsing; toggle
-per buffer at any time with `egfx-browser-toggle-header-line'."
+(define-obsolete-variable-alias 'egfx-browser-show-header-line
+  'egfx-browser-show-chrome "0.8.0")
+(defcustom egfx-browser-show-chrome t
+  "When non-nil, display the browser chrome (top tab bar or vertical sidebar).
+Set to nil for full-bleed browsing; toggle per buffer at any time with
+`egfx-browser-toggle-header-line'."
   :type 'boolean
   :group 'egfx-browser)
 
@@ -417,8 +427,17 @@ is unavailable or blocked by browser user-gesture policy."
            (egfx-live-p egfx-browser--canvas)
            egfx-browser--canvas))))
 
-(defun egfx-browser--all-buffers ()
-  "Return all live `egfx-browser-mode' buffers in `buffer-list' order."
+(defun egfx-browser--buffer-in-space-p (buf space-id)
+  "Return non-nil when live browser BUF belongs to SPACE-ID (or is private)."
+  (and (buffer-live-p buf)
+       (or (buffer-local-value 'egfx-browser--private buf)
+           (let ((bsid (buffer-local-value 'egfx-browser--space-id buf)))
+             (or (null bsid) (equal bsid space-id))))))
+
+(defun egfx-browser--all-buffers (&optional all-spaces)
+  "Return live `egfx-browser-mode' buffers in `buffer-list' order.
+By default returns buffers belonging to the active Space (plus private tabs).
+When ALL-SPACES is non-nil, returns live buffers across every warm Space."
   (when egfx-browser--live-buffers
     (setq egfx-browser--live-buffers
           (cl-remove-if-not
@@ -427,9 +446,13 @@ is unavailable or blocked by browser user-gesture policy."
                   (with-current-buffer buf (derived-mode-p 'egfx-browser-mode))))
            egfx-browser--live-buffers))
     (when egfx-browser--live-buffers
-      (cl-remove-if-not
-       (lambda (buf) (memq buf egfx-browser--live-buffers))
-       (buffer-list)))))
+      (let ((cur-sid (unless all-spaces (egfx-browser--active-session))))
+        (cl-remove-if-not
+         (lambda (buf)
+           (and (memq buf egfx-browser--live-buffers)
+                (or all-spaces
+                    (egfx-browser--buffer-in-space-p buf cur-sid))))
+         (buffer-list))))))
 
 ;; ---------------------------------------------------------------------------
 ;; URL / Origin / Security Normalization & Buffer Naming
@@ -768,7 +791,8 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
            (ok   (plist-get pal :ok))
            (err  (plist-get pal :err))
            (priv (plist-get pal :priv))
-           (style egfx-browser-tab-style)
+           (style (with-suppressed-warnings ((obsolete egfx-browser-tab-style))
+                    egfx-browser-tab-style))
            (cur-buf (current-buffer))
            (drag-cur (and (memq style '(compact fixed)) cur-buf))
            (tab-count (max 1 (length (egfx-browser--ordered-tabs))))
@@ -1381,15 +1405,19 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
         (concat left-str (funcall make-addr-pill addr-budget t) (if gui-p tb-sp "") right-block))))))
 
 (defun egfx-browser--refresh-chrome ()
-  "Force single-row `header-line' redraw for the current browser buffer."
+  "Force browser chrome redraw (EGAF 120 FPS shell or TTY `header-line')."
   (when (derived-mode-p 'egfx-browser-mode)
+    (when (fboundp 'egfx-browser--shell-sync)
+      (egfx-browser--shell-sync))
     (force-mode-line-update t)))
 
 (defun egfx-browser--refresh-all-chrome ()
-  "Force single-row `header-line' and tab UI redraw across all live buffers."
+  "Force browser chrome and tab UI redraw across all live buffers."
   (dolist (buf (egfx-browser--all-buffers))
     (when (buffer-live-p buf)
       (egfx-browser--apply-chrome-faces buf)))
+  (when (fboundp 'egfx-browser--shell-sync)
+    (egfx-browser--shell-sync))
   (egfx-browser--tabs-refresh-buffer)
   (force-mode-line-update t))
 
@@ -2116,7 +2144,8 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
       (when (not (string-empty-p u))
         (egfx-browser--open-with-options u :background t
                                          :private egfx-browser--private
-                                         :profile-name egfx-browser--profile-name))))
+                                         :profile-name egfx-browser--profile-name
+                                         :parent-buffer (current-buffer)))))
    ((string-prefix-p "egfx:scroll:" msg)
     (let* ((parts (split-string (substring msg 12) ":"))
            (sx (and (car parts) (string-to-number (car parts))))
@@ -2313,7 +2342,13 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
                      (when (or (> sx 0) (> sy 0))
                        (egfx-browser-eval-js (format "window.scrollTo(%d, %d);" sx sy))))))))
            (when (or url-changed (and (not loading) was-loading))
-             (egfx-browser--session-mark-dirty))
+             (egfx-browser--session-mark-dirty)
+             (when (and (not loading)
+                        (not egfx-browser--private)
+                        (fboundp 'egfx-browser--shell-schedule-thumb))
+               (egfx-browser--shell-schedule-thumb (current-buffer) 0.35)))
+           (when url-changed
+             (egfx-browser--butler-reconcile-auto-stacks (current-buffer)))
            (egfx-browser--update-buffer-name)
            (egfx-browser--refresh-chrome)
            (egfx-browser--tabs-schedule-refresh)))
@@ -2356,7 +2391,8 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
              (egfx-browser--open-with-options
               u :background egfx-browser-new-window-in-background
               :private egfx-browser--private
-              :profile-name egfx-browser--profile-name))))
+              :profile-name egfx-browser--profile-name
+              :parent-buffer (current-buffer)))))
         ('js-result
          (let* ((id (plist-get ev :id))
                 (ok (and (plist-get ev :ok) t))
@@ -2465,6 +2501,7 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
 
 (declare-function egfx-browser-menu "egfx-browser-menu" ())
 (declare-function egfx-browser-vimium-menu "egfx-browser-menu" ())
+(declare-function egfx-browser-group-menu "egfx-browser-menu" ())
 (declare-function egfx-browser-session-menu "egfx-browser-menu" ())
 (declare-function egfx-browser-privacy-menu "egfx-browser-menu" ())
 (declare-function egfx-browser-tools-menu "egfx-browser-menu" ())
@@ -2546,6 +2583,7 @@ reserved for native focus release and cannot be bound here."
     (define-key map (kbd "C-<iso-lefttab>") #'egfx-browser-tab-previous)
     (define-key map (kbd "v") #'egfx-browser-tabs)
     (define-key map (kbd "V") #'egfx-browser-switch-tab)
+    (define-key map (kbd "s") #'egfx-browser-group-menu)
     (define-key map (kbd "u") #'egfx-browser-undo-close)
     (define-key map (kbd "c") #'egfx-browser-duplicate)
     (define-key map (kbd "x") #'egfx-browser-toggle-pin)
@@ -2624,8 +2662,12 @@ reserved for native focus release and cannot be bound here."
     (define-key map (kbd "w") #'egfx-browser-copy-url)
     (define-key map [remap kill-ring-save] #'egfx-browser-copy-selection)
     (define-key map (kbd "&") #'egfx-browser-open-external)
+    (define-key map (kbd "|") #'egfx-browser-split-toggle)
     ;; Familiar macOS / Super browser chords (buffer-local only)
     (define-key map (kbd "s-b") #'egfx-browser-sidebar-toggle)
+    (define-key map (kbd "s-g") #'egfx-browser-group-menu)
+    (define-key map (kbd "s-k") #'egfx-browser-omni-switcher)
+    (define-key map (kbd "s-\\") #'egfx-browser-split-toggle)
     (define-key map (kbd "s-l") #'egfx-browser-edit-url)
     (define-key map (kbd "s-r") #'egfx-browser-reload)
     (define-key map (kbd "s-R") (lambda () (interactive) (egfx-browser-reload t)))
@@ -2737,6 +2779,7 @@ reserved for native focus release and cannot be bound here."
     (define-key map (kbd "C-S-<tab>") #'egfx-browser-tab-previous)
     (define-key map (kbd "C-<iso-lefttab>") #'egfx-browser-tab-previous)
     (define-key map (kbd "v") #'egfx-browser-tabs)
+    (define-key map (kbd "s") #'egfx-browser-group-menu)
     (define-key map (kbd "x") #'egfx-browser-close)
     (define-key map (kbd "X") #'egfx-browser-undo-close)
     (define-key map (kbd "M-p") #'egfx-browser-toggle-pin)
@@ -2779,8 +2822,12 @@ reserved for native focus release and cannot be bound here."
     (define-key map (kbd "<f12>") #'egfx-browser-devtools)
     (define-key map [remap kill-ring-save] #'egfx-browser-copy-selection)
     (define-key map (kbd "&") #'egfx-browser-open-external)
+    (define-key map (kbd "|") #'egfx-browser-split-toggle)
     ;; Familiar macOS / Super browser chords (buffer-local only)
     (define-key map (kbd "s-b") #'egfx-browser-sidebar-toggle)
+    (define-key map (kbd "s-g") #'egfx-browser-group-menu)
+    (define-key map (kbd "s-k") #'egfx-browser-omni-switcher)
+    (define-key map (kbd "s-\\") #'egfx-browser-split-toggle)
     (define-key map (kbd "s-l") #'egfx-browser-edit-url)
     (define-key map (kbd "s-r") #'egfx-browser-reload)
     (define-key map (kbd "s-R") (lambda () (interactive) (egfx-browser-reload t)))
@@ -2947,14 +2994,25 @@ bare ESC is refused to preserve native focus release."
             :drafts-json (or egfx-browser--drafts-json "{}")
             :media-time (float (or egfx-browser--media-time 0.0))
             :anchor-json (or egfx-browser--anchor-json "{}")
+            :parent-tab-id (or egfx-browser--parent-tab-id "")
+            :group-id (or egfx-browser--group-id "")
+            :pinned-home-url (or egfx-browser--pinned-home-url "")
+            :archived-earlier (and egfx-browser--archived-earlier t)
+            :last-active (float (or egfx-browser--last-active (float-time)))
             :active (and active-p t)))))
 
 (defun egfx-browser--toggle-pin-buffer (buffer)
-  "Toggle pinned state for BUFFER and return the new boolean value."
+  "Toggle pinned state for BUFFER (anchoring home URL in Pinned Dock)."
   (with-current-buffer buffer
     (setq egfx-browser--pinned (not egfx-browser--pinned))
+    (if egfx-browser--pinned
+        (setq egfx-browser--pinned-home-url (or egfx-browser--url "")
+              egfx-browser--group-id ""
+              egfx-browser--archived-earlier nil)
+      (setq egfx-browser--pinned-home-url ""))
+    (egfx-browser--butler-prune-empty-groups)
     (egfx-browser--session-mark-dirty t)
-    (egfx-browser--refresh-chrome)
+    (egfx-browser--refresh-all-chrome)
     egfx-browser--pinned))
 
 (defun egfx-browser--suspend-buffer (buffer)
@@ -3097,6 +3155,11 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
          (drafts (or (plist-get entry :drafts-json) "{}"))
          (mtime (float (or (plist-get entry :media-time) 0.0)))
          (anchor (or (plist-get entry :anchor-json) "{}"))
+         (ptid (or (plist-get entry :parent-tab-id) ""))
+         (gid (or (plist-get entry :group-id) ""))
+         (phome (or (plist-get entry :pinned-home-url) (if pin url "")))
+         (earlier (and (not pin) (plist-get entry :archived-earlier) t))
+         (lact (float (or (plist-get entry :last-active) (plist-get entry :saved-at) (float-time))))
          (buf (let ((egfx-browser--switching-session t))
                 (egfx-browser--create-buffer url nil t priv prof))))
     (with-current-buffer buf
@@ -3104,6 +3167,11 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
              (egfx-browser--parse-restored-history-json
               hist-raw egfx-browser--url ttl prof)))
         (setq egfx-browser--tab-id tid
+              egfx-browser--parent-tab-id ptid
+              egfx-browser--group-id (if pin "" gid)
+              egfx-browser--pinned-home-url (if pin phome "")
+              egfx-browser--archived-earlier earlier
+              egfx-browser--last-active lact
               egfx-browser--title ttl
               egfx-browser--zoom z
               egfx-browser--pinned pin
@@ -3151,7 +3219,7 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
   (when egfx-browser--live-buffers
     ;; Clear manual-suspend pause once a suspended buffer leaves all windows so
     ;; switching back to it later wakes it automatically.
-    (dolist (b (egfx-browser--all-buffers))
+    (dolist (b (egfx-browser--all-buffers t))
       (when (and (buffer-live-p b) (not (get-buffer-window b t)))
         (with-current-buffer b
           (setq egfx-browser--manual-suspend-visible nil))))
@@ -3167,13 +3235,22 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
                 (setq egfx-browser--last-browser-window w))
               (with-current-buffer buf
                 (setq egfx-browser--last-active (float-time))
+                (when egfx-browser--archived-earlier
+                  (setq egfx-browser--archived-earlier nil)
+                  (egfx-browser--session-mark-dirty))
                 (when (and egfx-browser--pending-load
                            (equal (or egfx-browser--host-mode "embedded") "embedded")
                            (null egfx-browser--canvas)
                            (not egfx-browser--manual-suspend-visible))
                   (egfx-browser--mount-in-window buf w)))))))
+      (when (fboundp 'egfx-browser--shell-sync)
+        (egfx-browser--shell-sync))
       (when (egfx-browser--sidebar-open-p)
-        (egfx-browser--tabs-schedule-refresh)))))
+        (egfx-browser--tabs-schedule-refresh))
+      (when (and (window-live-p (selected-window))
+                 (with-current-buffer (window-buffer (selected-window))
+                   (derived-mode-p 'egfx-browser-mode)))
+        (egfx-browser--maybe-schedule-current-echo)))))
 
 (defun egfx-browser--release-focus-native (canvas)
   "Release OS keyboard focus from native WebView CANVAS cleanly back to Emacs."
@@ -3185,7 +3262,7 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
 (defun egfx-browser--on-minibuffer-setup ()
   "Ensure Emacs owns OS keyboard focus whenever a minibuffer activates."
   (when egfx-browser--live-buffers
-    (dolist (buf (egfx-browser--all-buffers))
+    (dolist (buf (egfx-browser--all-buffers t))
       (with-current-buffer buf
         (when (and egfx-browser--canvas
                    (egfx-live-p egfx-browser--canvas)
@@ -3243,9 +3320,12 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
         egfx-browser--web-focused nil
         egfx-browser--pending-load nil
         egfx-browser--suspended nil)
-  (unless (egfx-browser--all-buffers)
+  (unless (egfx-browser--all-buffers t)
     (when (fboundp 'egfx-browser--session-toast-close)
       (egfx-browser--session-toast-close))
+    (when (fboundp 'egfx-browser--shell-teardown-if-idle)
+      (egfx-browser--shell-teardown-if-idle))
+    (egfx-browser--stop-echo-idle-timer)
     (remove-hook 'minibuffer-setup-hook #'egfx-browser--on-minibuffer-setup)
     (remove-hook 'window-buffer-change-functions #'egfx-browser--on-window-buffer-change))
   (unless (timerp egfx-browser--kill-refresh-timer)
@@ -3259,15 +3339,7 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
 
 (defun egfx-browser--on-post-command ()
   "Auto-clear transient echo-area messages displayed in `egfx-browser-mode'."
-  (unless (or noninteractive
-              (active-minibuffer-window)
-              (and (boundp 'egfx-browser--hints-state)
-                   egfx-browser--hints-state))
-    (when-let* ((msg (current-message)))
-      (unless (and (eq egfx-browser-hover-url-display 'echo)
-                   (stringp egfx-browser--hover-url)
-                   (equal msg egfx-browser--hover-url))
-        (egfx-browser--schedule-echo-clear msg)))))
+  (egfx-browser--maybe-schedule-current-echo))
 
 (define-derived-mode egfx-browser-mode special-mode "Browser"
   "Major mode for native cross-platform WebView browser buffers.
@@ -3281,12 +3353,15 @@ raw-key passthrough."
   (use-local-map (egfx-browser--active-mode-map))
   (setq-local cursor-type nil)
   (setq-local truncate-lines t)
-  (setq-local egfx-browser--show-header-line (and egfx-browser-show-header-line t))
+  (setq-local egfx-browser--show-header-line (and egfx-browser-show-chrome t))
   (setq-local header-line-format
-              (when egfx-browser--show-header-line
+              (when (and egfx-browser--show-header-line
+                         (not (and (fboundp 'egfx-browser--shell-active-p)
+                                   (egfx-browser--shell-active-p))))
                 '(:eval (egfx-browser--header-line))))
   (setq-local bookmark-make-record-function #'egfx-browser--bookmark-make-record)
   (setq-local egfx-browser--find-case-sensitive egfx-browser-find-case-sensitive)
+  (setq-local egfx-browser--space-id (egfx-browser--active-session))
   (setq-local egfx-browser--last-active (float-time))
   (setq-local egfx-browser--js-callbacks (make-hash-table :test #'eql))
   (setq-local egfx-browser--cookie-callbacks (make-hash-table :test #'eql))
@@ -3296,6 +3371,7 @@ raw-key passthrough."
   (egfx-browser--tab-register (current-buffer))
   (egfx-browser--apply-chrome-faces (current-buffer))
   (egfx-browser--refresh-all-chrome)
+  (egfx-browser--ensure-echo-idle-timer)
   (add-hook 'minibuffer-setup-hook #'egfx-browser--on-minibuffer-setup)
   (add-hook 'window-buffer-change-functions #'egfx-browser--on-window-buffer-change)
   (add-hook 'post-command-hook #'egfx-browser--on-post-command nil t)
@@ -3823,12 +3899,15 @@ Waits up to MAX-WAIT seconds (default 0.25s; 0ms when no remote buffer)."
               (setq egfx-browser--had-nonempty-storage t)
               (egfx-browser--import-maybe-hydrate-origin b egfx-browser--url))))))))
 
-(defun egfx-browser--create-buffer (initial-url other-window &optional background private profile-name)
+(defun egfx-browser--create-buffer (initial-url other-window &optional background private profile-name parent-buffer)
   "Create and mount a new `egfx-browser-mode' buffer for INITIAL-URL.
 When BACKGROUND is non-nil, create a lazy buffer without switching windows.
 When PRIVATE is non-nil, mount an ephemeral incognito WebView.
-PROFILE-NAME selects the isolated profile (defaults to active profile)."
+PROFILE-NAME selects the isolated profile (defaults to active profile).
+Optional PARENT-BUFFER places the new tab adjacent to its parent tab."
   (egfx-browser--prefs-ensure-hydrated)
+  (unless private
+    (egfx-browser--maybe-follow-project-space))
   (let* ((first-tab-p (and (not private)
                            (not egfx-browser--startup-session-checked)
                            (not noninteractive)
@@ -3854,6 +3933,9 @@ PROFILE-NAME selects the isolated profile (defaults to active profile)."
                     (selected-window))))))
     (with-current-buffer buf
       (egfx-browser-mode)
+      (when (and (bufferp parent-buffer) (buffer-live-p parent-buffer))
+        (egfx-browser--tab-unregister buf)
+        (egfx-browser--tab-register buf parent-buffer))
       (egfx-browser--ensure-tab-id buf)
       (setq egfx-browser--url (egfx-browser--resolve-remote-loopback-url
                                (or initial-url "") pname)
@@ -3894,6 +3976,8 @@ PROFILE-NAME selects the isolated profile (defaults to active profile)."
     (when first-tab-p
       (egfx-browser--on-first-tab-opened buf))
     (unless private
+      (unless egfx-browser--switching-session
+        (egfx-browser--butler-reconcile-auto-stacks buf parent-buffer))
       (when (fboundp 'egfx-browser--client-ensure-watch-timer)
         (egfx-browser--client-ensure-watch-timer))
       (when (fboundp 'egfx-browser--client-maybe-auto-connect)
@@ -3901,7 +3985,7 @@ PROFILE-NAME selects the isolated profile (defaults to active profile)."
       (egfx-browser--session-mark-dirty t))
     buf))
 
-(cl-defun egfx-browser--open-with-options (url-or-query &key other-window background private profile-name)
+(cl-defun egfx-browser--open-with-options (url-or-query &key other-window background private profile-name parent-buffer)
   "Open URL-OR-QUERY with explicit privacy, profile, and placement options."
   (let* ((target (if (and (consp url-or-query) (eq (car url-or-query) 'buffer))
                      (if (buffer-live-p (cdr url-or-query))
@@ -3909,7 +3993,7 @@ PROFILE-NAME selects the isolated profile (defaults to active profile)."
                        egfx-browser-home-url)
                    url-or-query))
          (url (egfx-browser--normalize-target target))
-         (buf (egfx-browser--create-buffer url other-window background private profile-name)))
+         (buf (egfx-browser--create-buffer url other-window background private profile-name parent-buffer)))
     (unless background
       (with-current-buffer buf
         (setq egfx-browser--last-typed-url url)
@@ -3940,6 +4024,7 @@ session automatically if `egfx-browser-restore-session-on-startup' is
 With prefix argument NEW-TAB (`C-u'), always open a fresh tab at
 `egfx-browser-home-url'."
   (interactive "P")
+  (egfx-browser--maybe-follow-project-space)
   (let* ((existing (and (not new-tab) (egfx-browser--active-browser-buffer)))
          (restored (and (not new-tab)
                         (not (buffer-live-p existing))
@@ -4422,9 +4507,19 @@ Never steals focus while an Emacs minibuffer is active."
       t)))
 
 (defun egfx-browser-quit-or-clear-find ()
-  "Clear web focus, active minibuffer, or find highlights, else `keyboard-quit'."
+  "Clear web focus, floating overlay, minibuffer, or find highlights."
   (interactive)
   (cond
+   ((and (bound-and-true-p egfx-browser--omni-open-p)
+         (fboundp 'egfx-browser--omni-close))
+    (egfx-browser--omni-close))
+   ((and (fboundp 'egfx-browser--info-egaf-live-p)
+         (egfx-browser--info-egaf-live-p)
+         (fboundp 'egfx-browser--info-egaf-close))
+    (egfx-browser--info-egaf-close))
+   ((and (fboundp 'egfx-browser--shell-drawer-visible-p)
+         (egfx-browser--shell-drawer-visible-p))
+    (egfx-browser--shell-dismiss-drawer))
    ((and (derived-mode-p 'egfx-browser-mode) egfx-browser--web-focused)
     (egfx-browser-focus-emacs))
    ((and (> (minibuffer-depth) 0)
@@ -4937,15 +5032,23 @@ cross-platform floating Emacs PiP mini-frame (or docks it if already open)."
            (egfx-browser--notify "Native PiP unavailable (%s); opened floating Emacs PiP frame"
                                  (if ok val (or val "eval failed"))))))))))
 
+(defun egfx-browser-toggle-mute-buffer (buffer)
+  "Toggle audio mute on browser BUFFER and return the new mute state."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (egfx-browser--ensure-buffer)
+      (let ((next (not egfx-browser--muted)))
+        (setq egfx-browser--muted next)
+        (egfx-browser--call egfx-browser--canvas 'set-muted next)
+        (egfx-browser--session-mark-dirty)
+        (egfx-browser--refresh-all-chrome)
+        next))))
+
 (defun egfx-browser-toggle-mute ()
   "Toggle audio mute for the current `egfx-browser' buffer."
   (interactive)
   (egfx-browser--ensure-buffer)
-  (let ((next (not egfx-browser--muted)))
-    (setq egfx-browser--muted next)
-    (egfx-browser--call egfx-browser--canvas 'set-muted next)
-    (egfx-browser--refresh-chrome)
-    (egfx-browser--tabs-refresh-buffer)
+  (let ((next (egfx-browser-toggle-mute-buffer (current-buffer))))
     (when (called-interactively-p 'any)
       (message "Browser audio %s" (if next "muted" "unmuted")))
     next))
@@ -5244,7 +5347,7 @@ Restores startup `init.el' / `defcustom' baselines and re-syncs all open tabs."
              (not (y-or-n-p "Reset all saved global egfx-browser settings to init.el/defaults? ")))
     (user-error "Reset canceled"))
   (let ((cleared (egfx-browser--prefs-reset-all)))
-    (when (and (not (eq egfx-browser-tab-style 'sidebar))
+    (when (and (not (eq (egfx-browser--effective-chrome-layout) 'sidebar))
                (fboundp 'egfx-browser--sidebar-open-p)
                (egfx-browser--sidebar-open-p))
       (egfx-browser--tabs-quit-sidebar))
@@ -5458,7 +5561,7 @@ Restores startup `init.el' / `defcustom' baselines and re-syncs all open tabs."
            (fc (gget "font-cjk"))
            (ml (gget "font-mono-latin"))
            (mc (gget "font-mono-cjk"))
-           (ts (gget "tab-style"))
+           (cl (or (gget "chrome-layout") (gget "tab-style")))
            (ab (gget "adblock-enabled"))
            (pr (gget "active-profile"))
            (ua (gget "user-agent"))
@@ -5466,7 +5569,7 @@ Restores startup `init.el' / `defcustom' baselines and re-syncs all open tabs."
            (cs-src (egfx-browser--settings-merge-source (plist-get cs :source) (plist-get dr :source)))
            (ft-src (egfx-browser--settings-merge-source (plist-get fo :source) (plist-get fl :source) (plist-get fc :source)))
            (mo-src (egfx-browser--settings-merge-source (plist-get ml :source) (plist-get mc :source)))
-           (ui-src (egfx-browser--settings-merge-source (plist-get ts :source) (plist-get ab :source)))
+           (ui-src (egfx-browser--settings-merge-source (plist-get cl :source) (plist-get ab :source)))
            (pr-src (plist-get pr :source))
            (nw-src (egfx-browser--settings-merge-source (plist-get ua :source) (plist-get px :source))))
       (list
@@ -5491,9 +5594,9 @@ Restores startup `init.el' / `defcustom' baselines and re-syncs all open tabs."
                      (egfx-browser--settings-format-val (plist-get mc :value))
                      (egfx-browser--settings-source-tag mo-src))
              (egfx-browser--settings-source-tone mo-src))
-       (list "Tabs / Ads"
+       (list "Layout / Ads"
              (format "%s · adblock %s [%s]"
-                     (egfx-browser--settings-format-val (plist-get ts :value))
+                     (egfx-browser--settings-format-val (plist-get cl :value))
                      (egfx-browser--settings-format-val (plist-get ab :value))
                      (egfx-browser--settings-source-tag ui-src))
              (egfx-browser--settings-source-tone ui-src))
@@ -5567,10 +5670,10 @@ inspector card with quick actions (`f' fonts, `D' dark engine, `y' tab style,
                            (lambda ()
                              (egfx-browser--info-card-close)
                              (call-interactively #'egfx-browser-dark-reader-set)))
-                     (list "y" "Tabs"
+                     (list "y" "Layout"
                            (lambda ()
                              (egfx-browser--info-card-close)
-                             (call-interactively #'egfx-browser-tab-style-set)))
+                             (call-interactively #'egfx-browser-chrome-layout-set)))
                      (when buf
                        (list "r" "Reset Site"
                              (lambda ()
@@ -5790,13 +5893,38 @@ BUFFER defaults to the current buffer."
               :backend (and info (plist-get info :backend))
               :live (and live t))))))
 
-(defun egfx-browser-close ()
-  "Close the current `egfx-browser' buffer and switch to an adjacent browser tab."
-  (interactive)
+(defun egfx-browser-close (&optional force)
+  "Close current `egfx-browser' buffer and focus its parent or adjacent tab.
+Pinned Dock tabs are protected from accidental `q' / close: without prefix arg
+FORCE (`C-u'), drifted pinned tabs snap back to their anchored home URL and
+already-home pinned tabs switch focus away without closing."
+  (interactive "P")
   (egfx-browser--ensure-buffer)
-  (ignore-errors (egfx-browser--flush-remote-auth-sync 0.20 (current-buffer)))
-  (egfx-browser--close-buffer (current-buffer))
-  t)
+  (if (and egfx-browser--pinned (not force))
+      (let ((home (string-trim (or egfx-browser--pinned-home-url ""))))
+        (if (and (not (string-empty-p home))
+                 (not (equal home egfx-browser--url)))
+            (progn
+              (egfx-browser-pinned-reset (current-buffer))
+              (when (called-interactively-p 'any)
+                (egfx-browser--notify
+                 "Pinned Dock reset to home URL (use C-u q or unpin to close)")))
+          (let* ((others (delq (current-buffer)
+                               (copy-sequence (egfx-browser--ordered-tabs))))
+                 (unpinned (cl-find-if-not
+                            (lambda (b) (buffer-local-value 'egfx-browser--pinned b))
+                            others))
+                 (next (or unpinned (car others))))
+            (if (buffer-live-p next)
+                (egfx-browser--switch-browser-window-to next)
+              (quit-window))
+            (when (called-interactively-p 'any)
+              (egfx-browser--notify
+               "Pinned Dock tab kept alive (use C-u q or unpin to close)"))))
+        t)
+    (ignore-errors (egfx-browser--flush-remote-auth-sync 0.20 (current-buffer)))
+    (egfx-browser--close-buffer (current-buffer))
+    t))
 
 (defun egfx-browser-close-all (&optional include-pinned)
   "Close all live `egfx-browser' buffers.
@@ -7295,7 +7423,7 @@ Syncs any updated cookies and Web Storage back to your local view."
                                          (alist-get 'tab_id p)))))
                     (if cands
                         (cdr (assoc (completing-read "Bring background page back to Emacs: "
-                                                     cands nil t)
+                                                     (mapcar #'car cands) nil t)
                                     cands))
                       (user-error "No Keep-Alive background pages in workspace %s" sid)))))
          (res (egfx-browser--client-rpc-sync

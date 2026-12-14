@@ -1453,6 +1453,22 @@ f_surface_set_provider (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void
 	return e_sym(env, ok ? "t" : "nil");
 }
 
+static emacs_value
+f_sync_batch_begin (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) nargs; (void) args; (void) data;
+	egfx_host_sync_batch_begin();
+	return e_sym(env, "t");
+}
+
+static emacs_value
+f_sync_batch_end (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) nargs; (void) args; (void) data;
+	egfx_host_sync_batch_end();
+	return e_sym(env, "t");
+}
+
 /* (egfx--native-surface-configure
      HANDLE WID TITLE OUTER-X OUTER-Y CONTENT-W CONTENT-H IS-CHILD
      X Y W H CLIP-X CLIP-Y CLIP-W CLIP-H VISIBLE
@@ -2000,6 +2016,8 @@ emacs_module_init (struct emacs_runtime *runtime)
 		{ "egfx--native-set-event-channel",       1, 1,  f_set_event_channel },
 		{ "egfx--native-consume-tooltip-dismiss", 0, 0,  f_consume_tooltip_dismiss },
 		{ "egfx--native-surface-create",          1, 16, f_surface_create },
+		{ "egfx--native-sync-batch-begin",       0, 0,  f_sync_batch_begin },
+		{ "egfx--native-sync-batch-end",         0, 0,  f_sync_batch_end },
 		{ "egfx--native-surface-configure",     17, 33, f_surface_configure },
 		{ "egfx--native-surface-set-provider",  2, 3,  f_surface_set_provider },
 		{ "egfx--native-surface-call",          2, 18, f_surface_call },

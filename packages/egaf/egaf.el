@@ -1264,7 +1264,11 @@
                                 (file-exists-p (expand-file-name "egaf.elc" dir))))
                    (throw 'found sub))))))))
     (when lisp-dir
-      (add-to-list 'load-path lisp-dir))))
+      (add-to-list 'load-path lisp-dir)))
+  ;; Invalidate stale Emacs 31 `load-path-filter-cache-directory-files' caches
+  ;; so newly added sibling `lisp/*.el' modules always resolve cleanly.
+  (when (bound-and-true-p load-path-filter--cache)
+    (set 'load-path-filter--cache nil)))
 
 (require 'egfx)
 (require 'egaf-signal)

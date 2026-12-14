@@ -131,13 +131,20 @@ or local/remote boundaries."
                       :entries missing
                       :count (length missing))))))))))
 
-(defun egfx-browser--start-cached-favicon-data-uri (host)
-  "Return cached local favicon `data:' URI for HOST without hitting network."
+(defun egfx-browser--start-cached-favicon-data-uri (host &optional dark-p)
+  "Return cached theme-adapted local favicon `(DATA-URI . STYLE)' for HOST."
   (when (and (stringp host) (not (string-empty-p host))
              (fboundp 'egfx-browser--favicon-disk-path))
     (when-let* ((disk (ignore-errors (egfx-browser--favicon-disk-path host)))
-                (path (car disk))
-                (type (cdr disk))
+                (raw-path (car disk))
+                (raw-type (cdr disk))
+                (adapted (if (and (eq raw-type 'png)
+                                  (fboundp 'egfx-browser--favicon-adapt-png))
+                             (ignore-errors (egfx-browser--favicon-adapt-png raw-path dark-p))
+                           (list :path raw-path :style 'normal)))
+                (path (or (plist-get adapted :path) raw-path))
+                (style (or (plist-get adapted :style) 'normal))
+                (type (if (string-suffix-p ".png" (downcase path)) 'png raw-type))
                 (attrs (file-attributes path))
                 (size (file-attribute-size attrs))
                 ((and (numberp size) (> size 8) (<= size 65536)))
@@ -154,17 +161,24 @@ or local/remote boundaries."
                      (set-buffer-multibyte nil)
                      (insert-file-contents-literally path)
                      (buffer-string))))
-          (concat "data:" mime ";base64," (base64-encode-string raw t)))))))
+          (cons (concat "data:" mime ";base64," (base64-encode-string raw t))
+                style))))))
 
-(defun egfx-browser--start-badge-html (host &optional private-p)
-  "Return HTML snippet for HOST's cached favicon or colored letter badge."
+(defun egfx-browser--start-badge-html (host &optional private-p dark-p)
+  "Return HTML snippet for HOST's theme-adapted favicon or letter badge."
   (let* ((clean (if (stringp host)
                     (replace-regexp-in-string "\\`www\\." "" (downcase (string-trim host)))
                   ""))
-         (uri (unless private-p
-                (egfx-browser--start-cached-favicon-data-uri clean))))
+         (pair (unless private-p
+                 (egfx-browser--start-cached-favicon-data-uri clean dark-p)))
+         (uri (car pair))
+         (style (cdr pair)))
     (if uri
-        (format "<span class='tile-ico'><img src='%s' alt='' width='18' height='18'></span>"
+        (format "<span class='tile-ico%s'><img src='%s' alt='' width='18' height='18'></span>"
+                (pcase style
+                  ('dark-opaque " tile-ico-rim-dark")
+                  ('light-opaque " tile-ico-rim-light")
+                  (_ ""))
                 (egfx-browser--html-escape uri))
       (let* ((ch (if (string-match "[a-z0-9]" clean)
                      (upcase (match-string 0 clean))
@@ -182,19 +196,19 @@ or local/remote boundaries."
   "Return concise `(KEY . LABEL)' pairs for `egfx-browser-keymap-style'."
   (if (eq (bound-and-true-p egfx-browser-keymap-style) 'vimium)
       '(("o" . "Address bar")
+        ("s-k" . "Switcher")
         ("i" . "Type in page")
         ("f" . "Link hints")
         ("b" . "Bookmarks")
         ("g h" . "History")
-        ("M r" . "Restore session")
-        ("?" . "All shortcuts"))
+        ("?" . "Shortcuts"))
     '(("o" . "Address bar")
+      ("s-k" . "Switcher")
       ("i" . "Search box")
       ("f" . "Link hints")
       ("B" . "Bookmarks")
       ("H" . "History")
-      ("M r" . "Restore session")
-      ("?" . "All shortcuts"))))
+      ("?" . "Shortcuts"))))
 
 (defun egfx-browser--start-entry-title (title url)
   "Return a clean display title for an entry with TITLE and URL."
@@ -224,24 +238,23 @@ or local/remote boundaries."
          (dark (if pal
                    (and (plist-get pal :dark) t)
                  (eq (frame-parameter nil 'background-mode) 'dark)))
-         (bg (egfx-browser--safe-css-color
-              (face-background 'default nil t)
-              (if dark "#16181d" "#f8fafc")))
-         (fg (egfx-browser--safe-css-color
-              (face-foreground 'default nil t)
-              (if dark "#e5e7eb" "#1f2937")))
-         (surface (egfx-browser--safe-css-color
-                   (or (plist-get pal :toolbar-bg) (plist-get pal :pill-bg))
-                   (if dark "#1f242c" "#eef2f7")))
-         (surface-hi (egfx-browser--safe-css-color
-                      (or (plist-get pal :hover-bg) (plist-get pal :pill-hover))
-                      (if dark "#2a313c" "#e2e8f0")))
-         (input-bg (egfx-browser--safe-css-color
-                    (plist-get pal :pill-bg)
-                    (if dark "#1c2128" "#ffffff")))
-         (border (egfx-browser--safe-css-color
-                  (plist-get pal :sep)
-                  (if dark "#30363d" "#d0d7de")))
+         (explicit-theme (and (boundp 'egfx-browser-chrome-theme)
+                              (memq egfx-browser-chrome-theme '(dark light chrome))))
+         (bg (if explicit-theme
+                 (if dark "#1c2128" "#f6f8fa")
+               (egfx-browser--safe-css-color
+                (face-background 'default nil t)
+                (if dark "#16181d" "#f6f8fa"))))
+         (fg (if explicit-theme
+                 (or (plist-get pal :fg) (if dark "#f1f3f4" "#1f2328"))
+               (egfx-browser--safe-css-color
+                (face-foreground 'default nil t)
+                (if dark "#e5e7eb" "#1f2328"))))
+         (pure-white-bg (and (not dark)
+                             (>= (or (and (fboundp 'egfx-browser--color-luminance)
+                                          (ignore-errors (egfx-browser--color-luminance bg)))
+                                     0.0)
+                                 0.96)))
          (muted (egfx-browser--safe-css-color
                  (plist-get pal :fg-muted)
                  (if dark "#9ca3af" "#57606a")))
@@ -360,7 +373,7 @@ or local/remote boundaries."
                                (format "%s · %s" esc-h (egfx-browser--html-escape fld)))))
                   (concat
                    "<a class='tile' href='" esc-u "' data-start-url='" esc-u "' title='" esc-u "'>"
-                   (egfx-browser--start-badge-html host priv)
+                   (egfx-browser--start-badge-html host priv dark)
                    "<div class='tile-body'>"
                    "<div class='tile-title'>" esc-t "</div>"
                    "<div class='tile-meta'>" meta "</div>"
@@ -392,7 +405,7 @@ or local/remote boundaries."
                        (meta (if (string-empty-p age) esc-h (format "%s · %s" esc-h age))))
                   (concat
                    "<a class='hist-row' href='" esc-u "' data-start-url='" esc-u "' title='" esc-u "'>"
-                   (egfx-browser--start-badge-html host priv)
+                   (egfx-browser--start-badge-html host priv dark)
                    "<div class='tile-body'>"
                    "<div class='tile-title'>" esc-t "</div>"
                    "<div class='tile-meta'>" meta "</div>"
@@ -433,86 +446,120 @@ or local/remote boundaries."
      "<title>" egfx-browser--start-page-title "</title>"
      "<style class='darkreader'>"
      ":root{color-scheme:" (if dark "dark" "light") ";"
-     "--bg:" bg ";--fg:" fg ";--surface:" surface ";--surface-hi:" surface-hi ";"
-     "--input-bg:" input-bg ";--border:" border ";--muted:" muted ";--dim:" dim ";"
+     "--bg:" bg ";--fg:" fg ";"
+     "--card:" (cond (dark "color-mix(in srgb,var(--fg) 4.8%,var(--bg))")
+                     (pure-white-bg "color-mix(in srgb,var(--fg) 3.2%,var(--bg))")
+                     (t "#ffffff")) ";"
+     "--card-hi:" (cond (dark "color-mix(in srgb,var(--fg) 8.5%,var(--bg))")
+                        (pure-white-bg "color-mix(in srgb,var(--fg) 6.0%,var(--bg))")
+                        (t "color-mix(in srgb,var(--fg) 3.5%,#ffffff)")) ";"
+     "--search-bg:" (cond (dark "color-mix(in srgb,var(--fg) 6.5%,var(--bg))")
+                          (pure-white-bg "color-mix(in srgb,var(--fg) 3.0%,var(--bg))")
+                          (t "#ffffff")) ";"
+     "--hairline:" (if dark "color-mix(in srgb,var(--fg) 8.5%,transparent)" "color-mix(in srgb,var(--fg) 9%,transparent)") ";"
+     "--hairline-hi:" (if dark "color-mix(in srgb,var(--fg) 16%,transparent)" "color-mix(in srgb,var(--fg) 18%,transparent)") ";"
+     "--soft:" (if dark "color-mix(in srgb,var(--fg) 7%,transparent)" "color-mix(in srgb,var(--fg) 6%,transparent)") ";"
+     "--soft-hi:" (if dark "color-mix(in srgb,var(--fg) 12%,transparent)" "color-mix(in srgb,var(--fg) 10%,transparent)") ";"
+     "--muted:" muted ";--dim:" dim ";"
      "--accent:" accent ";--accent-fg:" accent-fg ";--priv:" priv-col ";}"
      "*{box-sizing:border-box;}"
      "html,body{margin:0;padding:0;min-height:100vh;background:var(--bg);color:var(--fg);"
-     "font:16px/1.5 'PragmataPro','LXGW WenKai','霞鹜文楷','PingFang SC',-apple-system,BlinkMacSystemFont,sans-serif;"
+     "background-image:"
+     (if dark
+         "radial-gradient(ellipse 68% 42% at 50% -10%,color-mix(in srgb,var(--fg) 5.5%,transparent),transparent 72%);"
+       "radial-gradient(ellipse 68% 42% at 50% -10%,color-mix(in srgb,var(--accent) 6%,transparent),transparent 72%);")
+     "font:15.5px/1.55 'PragmataPro','LXGW WenKai','霞鹜文楷','PingFang SC',-apple-system,BlinkMacSystemFont,sans-serif;"
      "-webkit-font-smoothing:antialiased;}"
      "code,kbd{font-family:'PragmataPro','LXGW WenKai Mono','霞鹜文楷等宽',ui-monospace,SFMono-Regular,Menlo,monospace;}"
-     ".page{max-width:780px;margin:0 auto;padding:clamp(28px,7vh,68px) 24px 44px;display:flex;flex-direction:column;gap:24px;}"
+     ".page{max-width:760px;margin:0 auto;padding:clamp(36px,8.5vh,76px) 24px 44px;display:flex;flex-direction:column;gap:26px;}"
      ".hero{display:flex;flex-direction:column;align-items:center;gap:14px;}"
-     ".brand{display:flex;align-items:center;gap:10px;user-select:none;}"
-     ".brand-mark{width:28px;height:28px;border-radius:8px;background:var(--accent);color:var(--accent-fg);"
+     ".brand{display:flex;align-items:center;gap:10px;user-select:none;margin-bottom:2px;}"
+     ".brand-mark{width:28px;height:28px;border-radius:8px;background:var(--soft-hi);color:var(--fg);"
+     "border:1px solid var(--hairline-hi);"
      "display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:15px;letter-spacing:-0.02em;}"
-     ".brand-name{font-size:21px;font-weight:700;letter-spacing:-0.02em;}"
-     ".pill{font-size:12px;font-weight:600;padding:2px 9px;border-radius:999px;}"
-     ".pill-priv{background:var(--surface);color:var(--priv);border:1px solid var(--priv);background:color-mix(in srgb,var(--priv) 18%,transparent);border-color:color-mix(in srgb,var(--priv) 45%,transparent);}"
-     ".pill-prof{background:var(--surface);color:var(--accent);border:1px solid var(--accent);background:color-mix(in srgb,var(--accent) 16%,transparent);border-color:color-mix(in srgb,var(--accent) 40%,transparent);}"
-     ".search-form{width:100%;display:flex;align-items:center;gap:8px;padding:6px 6px 6px 16px;"
-     "background:var(--surface);border:1px solid var(--border);border-radius:12px;"
-     "transition:border-color .15s ease,box-shadow .15s ease;}"
-     ".search-form:hover{border-color:color-mix(in srgb,var(--accent) 40%,var(--border));}"
-     ".search-form:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent);}"
-     ".search-input{flex:1;min-width:0;border:none;outline:none;background:transparent;color:var(--fg);font:inherit;font-size:16px;padding:7px 2px;}"
-     ".search-input::placeholder{color:var(--muted);}"
-     ".btn-primary{border:none;border-radius:8px;padding:8px 15px;background:var(--accent);color:var(--accent-fg);"
-     "font:inherit;font-size:14px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:7px;white-space:nowrap;}"
-     ".btn-primary:hover{filter:brightness(1.08);}"
-     ".btn-primary kbd{font-size:12px;padding:1px 5px;border-radius:4px;background:color-mix(in srgb,var(--accent-fg) 16%,transparent);color:var(--accent-fg);}"
-     ".btn-secondary{border:1px solid var(--border);border-radius:8px;padding:7px 13px;background:var(--surface);color:var(--fg);"
-     "font:inherit;font-size:14px;cursor:pointer;}"
-     ".btn-secondary:hover{background:var(--surface-hi);}"
-     ".btn-ghost{border:1px solid transparent;border-radius:8px;padding:6px 10px;background:transparent;color:var(--muted);font-size:18px;line-height:1;cursor:pointer;}"
-     ".btn-ghost:hover{background:var(--surface-hi);color:var(--fg);}"
-     ".chips{width:100%;display:flex;flex-wrap:wrap;justify-content:center;gap:7px;}"
-     ".chip{border:1px solid var(--border);border-radius:999px;padding:3px 10px;background:var(--surface);color:var(--muted);"
-     "font:inherit;font-size:13px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;}"
-     ".chip code{color:var(--accent);font-weight:600;}"
-     ".chip:hover{background:var(--surface-hi);color:var(--fg);border-color:color-mix(in srgb,var(--accent) 45%,var(--border));}"
+     ".brand-name{font-size:20px;font-weight:600;letter-spacing:-0.025em;color:color-mix(in srgb,var(--fg) 92%,transparent);}"
+     ".pill{font-size:11.5px;font-weight:600;padding:2px 9px;border-radius:999px;}"
+     ".pill-priv{color:var(--priv);background:color-mix(in srgb,var(--priv) 14%,transparent);border:1px solid color-mix(in srgb,var(--priv) 32%,transparent);}"
+     ".pill-prof{color:var(--fg);background:var(--soft);border:1px solid var(--hairline);}"
+     ".search-form{width:100%;max-width:650px;display:flex;align-items:center;gap:10px;padding:6px 6px 6px 16px;"
+     "background:var(--search-bg);border:1px solid var(--hairline-hi);border-radius:14px;"
+     "box-shadow:" (if dark "0 10px 30px rgba(0,0,0,0.22);" "0 8px 24px rgba(15,23,42,0.06);")
+     "transition:border-color .16s ease,box-shadow .16s ease,background .16s ease;}"
+     ".search-form:hover{border-color:color-mix(in srgb,var(--fg) 24%,transparent);}"
+     ".search-form:focus-within{border-color:color-mix(in srgb,var(--accent) 55%,var(--hairline-hi));"
+     "box-shadow:" (if dark "0 12px 34px rgba(0,0,0,0.28),0 0 0 3px color-mix(in srgb,var(--accent) 14%,transparent);"
+                     "0 8px 24px rgba(15,23,42,0.08),0 0 0 3px color-mix(in srgb,var(--accent) 14%,transparent);") "}"
+     ".search-ico{width:16px;height:16px;flex:0 0 16px;color:var(--muted);opacity:0.75;}"
+     ".search-input{flex:1;min-width:0;border:none;outline:none;background:transparent;color:var(--fg);font:inherit;font-size:15.5px;padding:8px 2px;}"
+     ".search-input::placeholder{color:color-mix(in srgb,var(--muted) 78%,transparent);}"
+     ".btn-primary{border:1px solid var(--hairline-hi);border-radius:9px;padding:7px 14px;"
+     "background:var(--soft-hi);color:var(--fg);"
+     "font:inherit;font-size:13.5px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:7px;white-space:nowrap;"
+     "transition:background .14s ease,border-color .14s ease;}"
+     ".btn-primary:hover{background:color-mix(in srgb,var(--fg) 18%,transparent);border-color:color-mix(in srgb,var(--fg) 26%,transparent);}"
+     ".search-form:focus-within .btn-primary{background:color-mix(in srgb,var(--accent) 22%,var(--soft-hi));border-color:color-mix(in srgb,var(--accent) 42%,transparent);}"
+     ".btn-primary kbd{font-size:11.5px;padding:1px 5px;border-radius:4px;background:var(--soft);color:var(--muted);}"
+     ".btn-secondary{border:1px solid var(--hairline);border-radius:9px;padding:7px 13px;background:var(--card);color:var(--fg);"
+     "font:inherit;font-size:13.5px;cursor:pointer;transition:background .14s ease,border-color .14s ease;}"
+     ".btn-secondary:hover{background:var(--card-hi);border-color:var(--hairline-hi);}"
+     ".btn-ghost{border:none;border-radius:8px;padding:6px 10px;background:transparent;color:var(--muted);font-size:17px;line-height:1;cursor:pointer;}"
+     ".btn-ghost:hover{background:var(--soft);color:var(--fg);}"
+     ".chips{width:100%;max-width:650px;display:flex;flex-wrap:wrap;justify-content:center;gap:4px 6px;}"
+     ".chip{border:1px solid transparent;border-radius:8px;padding:4px 9px;background:transparent;color:var(--muted);"
+     "font:inherit;font-size:12.5px;cursor:pointer;display:inline-flex;align-items:center;gap:6px;"
+     "transition:background .13s ease,color .13s ease,border-color .13s ease;}"
+     ".chip code{font-size:11.5px;padding:1px 5px;border-radius:4px;background:var(--soft);color:color-mix(in srgb,var(--fg) 85%,transparent);font-weight:600;}"
+     ".chip:hover{background:var(--card);color:var(--fg);border-color:var(--hairline);}"
      ".restore-banner{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;"
-     "padding:14px 16px;border-radius:12px;background:var(--surface);border:1px solid var(--accent);"
-     "border-color:color-mix(in srgb,var(--accent) 45%,var(--border));}"
+     "padding:13px 16px;border-radius:12px;background:var(--card);border:1px solid var(--hairline);"
+     "border-left:3px solid color-mix(in srgb,var(--accent) 65%,var(--fg));}"
      ".restore-copy{min-width:0;flex:1 1 240px;}"
-     ".restore-title{font-size:15px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap;}"
-     ".restore-count{font-size:12px;font-weight:600;padding:1px 8px;border-radius:999px;"
-     "background:var(--input-bg);background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--accent);}"
-     ".restore-preview{font-size:13px;color:var(--muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}"
+     ".restore-title{font-size:14.5px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap;}"
+     ".restore-count{font-size:11.5px;font-weight:600;padding:1px 8px;border-radius:999px;"
+     "background:var(--soft);color:var(--muted);}"
+     ".restore-preview{font-size:12.5px;color:var(--muted);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}"
      ".restore-actions{display:flex;align-items:center;gap:6px;}"
      ".section{display:flex;flex-direction:column;gap:10px;}"
-     ".section-head{display:flex;align-items:center;justify-content:space-between;}"
-     ".section-head h2{margin:0;font-size:13px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:var(--muted);}"
-     ".section-link{border:none;background:transparent;color:var(--muted);font:inherit;font-size:13px;cursor:pointer;padding:2px 4px;}"
-     ".section-link:hover{color:var(--accent);}"
-     ".tile-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:10px;}"
-     ".hist-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:8px;}"
-     ".tile,.hist-row{display:flex;align-items:center;gap:11px;min-width:0;text-decoration:none;color:var(--fg);"
-     "padding:10px 12px;border-radius:10px;background:var(--surface);border:1px solid var(--border);"
-     "transition:background .12s ease,border-color .12s ease;}"
-     ".tile:hover,.hist-row:hover{background:var(--surface-hi);border-color:color-mix(in srgb,var(--accent) 45%,var(--border));}"
-     ".tile-ico{width:28px;height:28px;border-radius:7px;flex:0 0 28px;display:inline-flex;align-items:center;justify-content:center;"
-     "background:var(--input-bg);overflow:hidden;}"
+     ".section-head{display:flex;align-items:center;justify-content:space-between;padding:0 2px;}"
+     ".section-head h2{margin:0;font-size:12px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:color-mix(in srgb,var(--muted) 82%,transparent);}"
+     ".section-link{border:none;background:transparent;color:var(--muted);font:inherit;font-size:12.5px;cursor:pointer;padding:2px 6px;border-radius:6px;}"
+     ".section-link:hover{background:var(--soft);color:var(--fg);}"
+     ".tile-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:10px;}"
+     ".hist-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:4px 10px;}"
+     ".tile{display:flex;align-items:center;gap:11px;min-width:0;text-decoration:none;color:var(--fg);"
+     "padding:11px 13px;border-radius:12px;background:var(--card);border:1px solid var(--hairline);"
+     "transition:background .14s ease,border-color .14s ease,transform .14s ease;}"
+     ".tile:hover{background:var(--card-hi);border-color:var(--hairline-hi);transform:translateY(-1px);}"
+     ".hist-row{display:flex;align-items:center;gap:11px;min-width:0;text-decoration:none;color:var(--fg);"
+     "padding:9px 11px;border-radius:10px;background:transparent;border:1px solid transparent;"
+     "transition:background .13s ease,border-color .13s ease;}"
+     ".hist-row:hover{background:var(--card);border-color:var(--hairline);}"
+     ".tile-ico{width:30px;height:30px;border-radius:8px;flex:0 0 30px;display:inline-flex;align-items:center;justify-content:center;"
+     "background:var(--soft);overflow:hidden;}"
+     ".tile-ico-rim-dark{box-shadow:inset 0 0 0 1px rgba(255,255,255,0.20);}"
+     ".tile-ico-rim-light{box-shadow:inset 0 0 0 1px rgba(0,0,0,0.14);}"
      ".tile-ico img{width:18px;height:18px;object-fit:contain;display:block;}"
      ".tile-letter{color:#fff;font-size:13px;font-weight:700;}"
      ".tile-body{min-width:0;flex:1;}"
-     ".tile-title{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}"
-     ".tile-meta{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px;}"
-     ".empty-card{padding:20px 22px;border-radius:12px;background:var(--surface);border:1px solid var(--border);display:flex;flex-direction:column;gap:10px;}"
-     ".empty-title{font-size:16px;font-weight:600;}"
-     ".empty-desc{font-size:14px;color:var(--muted);}"
+     ".tile-title{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}"
+     ".tile-meta{font-size:12px;color:color-mix(in srgb,var(--muted) 80%,transparent);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px;}"
+     ".empty-card{padding:20px 22px;border-radius:12px;background:var(--card);border:1px solid var(--hairline);display:flex;flex-direction:column;gap:10px;}"
+     ".empty-title{font-size:15.5px;font-weight:600;}"
+     ".empty-desc{font-size:13.5px;color:var(--muted);}"
      ".empty-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:4px;}"
-     ".shortcuts{display:flex;flex-wrap:wrap;justify-content:center;gap:10px 18px;padding-top:10px;"
-     "border-top:1px solid var(--border);color:var(--muted);font-size:13px;}"
+     ".shortcuts{display:flex;flex-wrap:wrap;justify-content:center;gap:8px 18px;padding-top:6px;"
+     "color:color-mix(in srgb,var(--muted) 78%,transparent);font-size:12.5px;}"
      ".sc-item{display:inline-flex;align-items:center;gap:6px;}"
-     ".sc-item kbd{font-size:12px;padding:1px 6px;border-radius:5px;background:var(--surface);border:1px solid var(--border);color:var(--fg);}"
-     "@media (max-width:560px){.page{padding:20px 14px 28px;gap:18px;}.hist-grid{grid-template-columns:1fr;}}"
+     ".sc-item kbd{font-size:11.5px;padding:2px 6px;border-radius:5px;background:var(--soft);border:none;color:color-mix(in srgb,var(--fg) 84%,transparent);}"
+     "@media (max-width:560px){.page{padding:24px 14px 32px;gap:20px;}.hist-grid{grid-template-columns:1fr;}}"
      "</style></head><body>"
      "<main class='page'>"
      "<header class='hero'>"
      "<div class='brand'><span class='brand-mark'>e</span><span class='brand-name'>egfx-browser</span>"
      badge-pill "</div>"
      "<form class='search-form' id='searchForm' autocomplete='off'>"
+     "<svg class='search-ico' viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='1.65' aria-hidden='true'>"
+     "<circle cx='7' cy='7' r='4.6'/><line x1='10.5' y1='10.5' x2='14' y2='14' stroke-linecap='round'/></svg>"
      "<input class='search-input' id='q' type='text' spellcheck='false' "
      "placeholder='Search or enter URL (g, gh, w, mdn, or ~/file)...' aria-label='Search or enter URL'>"
      "<button type='submit' class='btn-primary'>Go</button>"

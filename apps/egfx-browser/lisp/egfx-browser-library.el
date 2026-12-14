@@ -23,6 +23,8 @@
 (declare-function egfx-browser--refresh-all-chrome "egfx-browser-app" ())
 (declare-function egfx-browser-open "egfx-browser-app" (&optional url-or-query other-window))
 (declare-function egfx-browser-open-background "egfx-browser-app" (url-or-query))
+(declare-function egfx-browser--open-folder-entries-as-group "egfx-browser-tabs"
+                  (title bookmarks))
 (declare-function egfx-browser-goto "egfx-browser-app" (url-or-query))
 (declare-function egfx-browser-state "egfx-browser-app" (&optional buffer))
 (declare-function egfx-browser--tab-history-entries "egfx-browser-app" ())
@@ -92,6 +94,8 @@
     (define-key map (kbd "/") #'egfx-browser-bookmarks-filter)
     (define-key map (kbd "I") #'egfx-browser-bookmarks-import-html)
     (define-key map (kbd "E") #'egfx-browser-bookmarks-export-html)
+    (define-key map (kbd "M") #'egfx-browser-bookmark-move-folder)
+    (define-key map (kbd "G") #'egfx-browser-bookmark-open-folder-as-group)
     map)
   "Keymap active in `egfx-browser-bookmarks-mode' buffers.")
 
@@ -108,6 +112,71 @@
 (defun egfx-browser-bookmark-list (&optional query folder tag)
   "Return a list of bookmark plists matching optional QUERY, FOLDER, and TAG."
   (egfx-browser--store-bookmark-list query folder tag))
+
+(defun egfx-browser-bookmark-folders ()
+  "Return sorted list of hierarchical slash-delimited bookmark folder paths."
+  (egfx-browser--store-bookmark-folders))
+
+(defun egfx-browser-bookmark-tree (&optional query)
+  "Return nested hierarchical bookmark folder tree matching optional QUERY."
+  (egfx-browser--store-bookmark-tree query))
+
+(defun egfx-browser-bookmark-move-folder (old-folder new-folder)
+  "Move or rename bookmark folder OLD-FOLDER (and subfolders) to NEW-FOLDER.
+Pass empty string for NEW-FOLDER to move bookmarks back to the root level."
+  (interactive
+   (let* ((folders (egfx-browser--store-bookmark-folders))
+          (_ (unless folders
+               (user-error "No bookmark folders exist yet")))
+          (cur-bm (and (derived-mode-p 'egfx-browser-bookmarks-mode)
+                       (tabulated-list-get-id)
+                       (egfx-browser--store-bookmark-get (tabulated-list-get-id))))
+          (def-old (or (and cur-bm
+                            (not (string-empty-p (or (plist-get cur-bm :folder) "")))
+                            (plist-get cur-bm :folder))
+                       (car folders)))
+          (old (completing-read "Move/rename bookmark folder: "
+                                folders nil t nil nil def-old))
+          (new (read-string (format "New folder path for \"%s\" (empty = root): " old)
+                            old)))
+     (list old new)))
+  (let ((n (egfx-browser--store-bookmark-rename-folder old-folder new-folder)))
+    (egfx-browser--bookmarks-refresh-buffer)
+    (when (fboundp 'egfx-browser--refresh-all-chrome)
+      (egfx-browser--refresh-all-chrome))
+    (when (called-interactively-p 'any)
+      (message "Moved %d bookmark(s) from \"%s\" -> \"%s\""
+               n old-folder (egfx-browser--store-normalize-folder new-folder)))
+    n))
+
+(defun egfx-browser-bookmark-open-folder-as-group (folder)
+  "Open all bookmarks inside hierarchical FOLDER as a live colored tab group."
+  (interactive
+   (let* ((folders (egfx-browser--store-bookmark-folders))
+          (_ (unless folders
+               (user-error "No bookmark folders exist yet")))
+          (cur-bm (and (derived-mode-p 'egfx-browser-bookmarks-mode)
+                       (tabulated-list-get-id)
+                       (egfx-browser--store-bookmark-get (tabulated-list-get-id))))
+          (def (or (and cur-bm
+                        (not (string-empty-p (or (plist-get cur-bm :folder) "")))
+                        (plist-get cur-bm :folder))
+                   (car folders))))
+     (list (completing-read "Open bookmark folder as tab group: "
+                            folders nil t nil nil def))))
+  (let* ((norm (egfx-browser--store-normalize-folder folder))
+         (items (egfx-browser--store-bookmark-list-under-folder norm))
+         (leaf (car (last (split-string norm "/" t)))))
+    (unless items
+      (user-error "No bookmarks found in folder \"%s\"" norm))
+    (when (fboundp 'egfx-browser--open-folder-entries-as-group)
+      (let ((opened (egfx-browser--open-folder-entries-as-group
+                     (or leaf norm) (reverse items))))
+        (when (called-interactively-p 'any)
+          (message "Opened folder \"%s\" as tab group (%d tab%s)"
+                   (or leaf norm) (length opened)
+                   (if (= (length opened) 1) "" "s")))
+        opened))))
 
 (defun egfx-browser-bookmark-add (&optional url title folder tags notes)
   "Add or update a bookmark for URL with TITLE, FOLDER, TAGS, and NOTES.

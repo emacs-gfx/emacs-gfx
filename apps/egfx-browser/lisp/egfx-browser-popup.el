@@ -95,13 +95,11 @@ Applies to `*Browser Console*', `*Browser Edit:*', `*Browser Source:*', and
   :group 'egfx-browser)
 
 (defcustom egfx-browser-popover-auto-search t
-  "When non-nil, opening the floating Browser Hub starts live fuzzy search.
-You can immediately type (including OS IME) to filter tabs, bookmarks, history,
-or downloads, use `C-n'/`C-p'/arrows to move, `TAB'/`S-TAB' to switch sections,
-and `RET' to open.  When nil, the Hub opens in single-key navigation mode
-\(`1-9', `j'/`k', `TAB', `d', `E') and `/` starts fuzzy search."
+  "Obsolete legacy text-Hub option; EGAF Omni-Switcher always searches live.
+When non-nil, opening the legacy text Browser Hub starts live fuzzy search."
   :type 'boolean
   :group 'egfx-browser)
+(make-obsolete-variable 'egfx-browser-popover-auto-search nil "0.8.0")
 
 (defun egfx-browser--display-panel-buffer (buf)
   "Display manager or inspector buffer BUF honoring `egfx-browser-panel-style'."
@@ -351,13 +349,19 @@ makes subsequent opens instantaneous."
   "Non-nil while replacing an active inspector card in place without hiding it.")
 
 (defun egfx-browser--info-card-live-p ()
-  "Return non-nil when the floating inspector card child frame is visible."
-  (and (framep egfx-browser--info-card-frame)
-       (frame-live-p egfx-browser--info-card-frame)
-       (frame-visible-p egfx-browser--info-card-frame)))
+  "Return non-nil when the floating inspector card (EGAF or fallback) is visible."
+  (or (and (fboundp 'egfx-browser--info-egaf-live-p)
+           (egfx-browser--info-egaf-live-p))
+      (and (framep egfx-browser--info-card-frame)
+           (frame-live-p egfx-browser--info-card-frame)
+           (frame-visible-p egfx-browser--info-card-frame))))
 
 (defun egfx-browser--info-card-close ()
   "Hide the floating inspector card and restore focus + `egfx' occlusion."
+  (when (and (fboundp 'egfx-browser--info-egaf-close)
+             (fboundp 'egfx-browser--info-egaf-live-p)
+             (egfx-browser--info-egaf-live-p))
+    (egfx-browser--info-egaf-close))
   (unless egfx-browser--info-card-replacing
     (let ((exit-fn egfx-browser--info-card-exit-fn)
           (frame egfx-browser--info-card-frame)
@@ -562,7 +566,13 @@ is a zero-arg function opening the full Emacs buffer when pressing `E'."
     (egfx-browser--popover-close))
   (when (egfx-browser--session-toast-live-p)
     (egfx-browser--session-toast-close))
-  (let* ((parent (selected-frame))
+  (if (and (fboundp 'egfx-browser--shell-active-p)
+           (fboundp 'egfx-browser--info-egaf-show)
+           (egfx-browser--shell-active-p))
+      (egfx-browser--info-egaf-show
+       :title title :subtitle subtitle :sections sections
+       :actions actions :buffer-fn buffer-fn)
+    (let* ((parent (selected-frame))
          (sw (if (fboundp 'egfx-browser--target-browser-window)
                  (egfx-browser--target-browser-window)
                (selected-window)))
@@ -628,14 +638,35 @@ is a zero-arg function opening the full Emacs buffer when pressing `E'."
                        (when (window-live-p w)
                          (with-selected-window w
                            (ignore-errors (scroll-up delta))))))))))
-          (define-key kmap (kbd "j") (funcall scroll-fn 2))
-          (define-key kmap (kbd "n") (funcall scroll-fn 2))
-          (define-key kmap (kbd "<down>") (funcall scroll-fn 2))
-          (define-key kmap (kbd "SPC") (funcall scroll-fn 8))
-          (define-key kmap (kbd "k") (funcall scroll-fn -2))
-          (define-key kmap (kbd "p") (funcall scroll-fn -2))
-          (define-key kmap (kbd "<up>") (funcall scroll-fn -2))
-          (define-key kmap (kbd "DEL") (funcall scroll-fn -8))
+          (let ((jump-fn
+                 (lambda (to-end)
+                   (lambda ()
+                     (interactive)
+                     (when (egfx-browser--info-card-live-p)
+                       (let ((w (frame-root-window egfx-browser--info-card-frame)))
+                         (when (window-live-p w)
+                           (with-selected-window w
+                             (goto-char (if to-end (point-max) (point-min)))
+                             (set-window-start w (if to-end (max (point-min) (- (point-max) 200)) (point-min)))))))))))
+            (define-key kmap (kbd "j") (funcall scroll-fn 2))
+            (define-key kmap (kbd "n") (funcall scroll-fn 2))
+            (define-key kmap (kbd "C-n") (funcall scroll-fn 2))
+            (define-key kmap (kbd "<down>") (funcall scroll-fn 2))
+            (define-key kmap (kbd "SPC") (funcall scroll-fn 8))
+            (define-key kmap (kbd "<next>") (funcall scroll-fn 8))
+            (define-key kmap (kbd "C-v") (funcall scroll-fn 8))
+            (define-key kmap (kbd "k") (funcall scroll-fn -2))
+            (define-key kmap (kbd "p") (funcall scroll-fn -2))
+            (define-key kmap (kbd "C-p") (funcall scroll-fn -2))
+            (define-key kmap (kbd "<up>") (funcall scroll-fn -2))
+            (define-key kmap (kbd "DEL") (funcall scroll-fn -8))
+            (define-key kmap (kbd "<backspace>") (funcall scroll-fn -8))
+            (define-key kmap (kbd "<prior>") (funcall scroll-fn -8))
+            (define-key kmap (kbd "M-v") (funcall scroll-fn -8))
+            (define-key kmap (kbd "<home>") (funcall jump-fn nil))
+            (define-key kmap (kbd "M-<") (funcall jump-fn nil))
+            (define-key kmap (kbd "<end>") (funcall jump-fn t))
+            (define-key kmap (kbd "M->") (funcall jump-fn t)))
           (dolist (act actions)
             (let ((k (nth 0 act))
                   (fn (nth 2 act)))
@@ -675,7 +706,7 @@ is a zero-arg function opening the full Emacs buffer when pressing `E'."
                                      (and (window-live-p w)
                                           (eq (window-frame w) egfx-browser--info-card-frame))))))))
                  #'egfx-browser--info-card-close)))
-        f))))
+        f)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Non-Blocking Top-Right Session Restore Toast Popup
@@ -700,9 +731,11 @@ during `egfx-browser--startup-session-toast-delay' before the toast renders.")
 
 (defun egfx-browser--session-toast-live-p ()
   "Return non-nil when the top-right session restore popup is visible."
-  (and (framep egfx-browser--session-toast-frame)
-       (frame-live-p egfx-browser--session-toast-frame)
-       (frame-visible-p egfx-browser--session-toast-frame)))
+  (or (and (fboundp 'egfx-browser--toast-egaf-live-p)
+           (egfx-browser--toast-egaf-live-p))
+      (and (framep egfx-browser--session-toast-frame)
+           (frame-live-p egfx-browser--session-toast-frame)
+           (frame-visible-p egfx-browser--session-toast-frame))))
 
 (defun egfx-browser--session-toast-active-p ()
   "Return non-nil when the startup session restore toast is pending or visible."
@@ -724,6 +757,8 @@ When SUPPRESS-FLUSH is nil and a pending or visible toast was pausing
 continuous WAL autosave, flush current open tabs now that the prompt closed."
   (let ((was-active (egfx-browser--session-toast-active-p)))
     (setq egfx-browser--session-toast-pending nil)
+    (when (fboundp 'egfx-browser--toast-egaf-close)
+      (egfx-browser--toast-egaf-close suppress-flush))
     (egfx-browser--popup-dismiss-tooltip t)
     (when (timerp egfx-browser--session-toast-timer)
       (cancel-timer egfx-browser--session-toast-timer)
@@ -874,11 +909,16 @@ Clicking Restore closes the popup and calls RESTORE-FN.  ANCHOR-WINDOW
 defaults to the active browser window.  Auto-dismisses after TIMEOUT seconds
 \(default 20; pass 0 to disable auto-dismiss).  Falls back to a non-blocking
 echo-area hint on TTY frames."
-  (if (not (display-graphic-p))
-      (progn
-        (message "Previous browser session has %d %s — run M-x egfx-browser-session-restore (M r) to restore"
-                 count (if (= count 1) "tab" "tabs"))
-        nil)
+  (cond
+   ((and (fboundp 'egfx-browser--shell-active-p)
+         (fboundp 'egfx-browser--toast-egaf-show)
+         (egfx-browser--shell-active-p))
+    (egfx-browser--toast-egaf-show count restore-fn anchor-window timeout))
+   ((not (display-graphic-p))
+    (message "Previous browser session has %d %s — run M-x egfx-browser-session-restore (M r) to restore"
+             count (if (= count 1) "tab" "tabs"))
+    nil)
+   (t
     (let* ((sw (or (and (window-live-p anchor-window) anchor-window)
                    (and (fboundp 'egfx-browser--target-browser-window)
                         (egfx-browser--target-browser-window))
@@ -949,7 +989,7 @@ echo-area hint on TTY frames."
           (when (and (numberp secs) (> secs 0))
             (setq egfx-browser--session-toast-timer
                   (run-at-time secs nil #'egfx-browser--session-toast-close))))
-        f))))
+        f)))))
 
 (provide 'egfx-browser-popup)
 ;;; egfx-browser-popup.el ends here

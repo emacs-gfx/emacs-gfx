@@ -11,8 +11,8 @@
 | 功能域 | 能做什么 | 快捷键入口 | 核心公开命令 | 关键配置变量 |
 | --- | --- | --- | --- | --- |
 | 打开与导航 | 免输链接一键启动 + 内置离线起始页、智能 Omnibar、编辑 URL、前进后退、强刷、停止、翻页 | `M-x egfx-browser`, `o` / `O` / `l` / `r` / `L` / `g` / `S` / `[[` / `]]` | `egfx-browser`, `egfx-browser-open`, `egfx-browser-goto`, `egfx-browser-reload` | `egfx-browser-home-url`, `egfx-browser-search-engines` |
-| 可配置多 Tab 展示 | 顶部严格单行 + 五种可切换风格（紧凑 / 固定等宽 / 侧边栏 / 悬浮卡 / 极简） | 点击侧边栏/`[N ▾]`/标签；`v`, `s-b`, `M y`, `s-1..9`, `C-<tab>`, `] t`, `[ t`, `V` | `egfx-browser-tabs`, `egfx-browser-sidebar-toggle`, `egfx-browser-tabs-popover`, `egfx-browser-tab-style-set`, `egfx-browser-tab-next`, `egfx-browser-tab-select` | `egfx-browser-tab-style`, `egfx-browser-sidebar-width`, `egfx-browser-sidebar-side`, `egfx-browser-tab-max-width` |
-| 标签生命周期与会话 | 后台懒加载、复制、固定、休眠省内存、撤销关闭、崩溃零丢页 WAL 会话、切换与分叉、24/7 远程浏览器服务 | `T`, `c`, `x`, `z`, `u`, `q`, `Q`, `M`（`r/v/l/X/S/f/c/x/F/D/e/g`） | `egfx-browser-suspend`, `egfx-browser-toggle-pin`, `egfx-browser-session-save`, `egfx-browser-session-restore`, `egfx-browser-session-switch`, `egfx-browser-session-fork`, `egfx-browser-remote-connect` | `egfx-browser-auto-save-session`, `egfx-browser-session-scope`, `egfx-browser-restore-form-drafts`, `egfx-browser-auto-suspend-minutes`, `egfx-browser-closed-tabs-max` |
+| 三态流体外壳与双页并排 | EGAF 120 FPS 硬件加速外壳（`40px` 顶栏 + 实时悬停缩略图、`0px` 顶栏 + `260px` 全高侧栏、`<900px` 窄分屏浮动抽屉）、卡片内直输双栏瞬移总控、内置双网页并排分屏 | `s-k`, `v`, `s-b`, `\|`, `s-\`, `M y`, `s-1..9`, `C-<tab>`, `] t`, `[ t` | `egfx-browser-omni-switcher`, `egfx-browser-sidebar-toggle`, `egfx-browser-split-toggle`, `egfx-browser-split-view`, `egfx-browser-split-swap`, `egfx-browser-split-close` | `egfx-browser-chrome-engine`, `egfx-browser-topbar-height`, `egfx-browser-sidebar-pixel-width`, `egfx-browser-sidebar-overlay-breakpoint`, `egfx-browser-hover-preview` |
+| 自动管家、空间与层级书签 | 4 宫格常驻磁贴（首页锚点 + 防 `q` 误关 + 角标一键静音）、紧邻父页生长、零打字自动成组、30m 静默休眠 + 12h 早些时候收纳、三合一空间（标签+Cookie+路由）、标签组 ⇄ 层级书签夹 | `T`, `c`, `x`, `z`, `u`, `q`, `Q`, `M`（`S/N/E/G/r/v/l/X/f/c/x/F/D/e/g`） | `egfx-browser-space-switch`, `egfx-browser-space-create`, `egfx-browser-space-configure`, `egfx-browser-group-create`, `egfx-browser-group-archive-to-bookmarks`, `egfx-browser-bookmark-open-folder-as-group`, `egfx-browser-earlier-restore` | `egfx-browser-auto-stack`, `egfx-browser-auto-suspend-minutes`, `egfx-browser-auto-archive-hours`, `egfx-browser-auto-project-space`, `egfx-browser-auto-save-session` |
 | 分布式运行时内核与 CLI | Rust L0-L4 网页运行时内核（`ps`/`bg`/`fg` 进程托管、`FTS5` 全文记忆库、双周期抗噪语义守望者、`WebSyscall` 接口编译器）、显式 Remote Control 门禁与 `need=human` 人机接力 | `C-c C-c`, `M`（`R/B/P/g/j//=/w/W/a/A`） | `egfx-browser-process-list`, `egfx-browser-process-bg`, `egfx-browser-process-fg`, `egfx-browser-memory-search`, `egfx-browser-memory-diff`, `egfx-browser-watch-add`, `egfx-browser-watch-list`, `egfx-browser-syscall-record`, `egfx-browser-syscall-run`, `egfx-browser-remote-control-toggle`, `egfx-browser-server-status` | `egfx-browser-server-policy`, `egfx-browser-remote-control`, `egfx-browser-memory-auto-index`, `egfx-browser-client-label`, `egfx-browser-status-hook` |
 | 焦点与透传 | 无感自动切入输入框 + 原生 IME；给网页让出单键快捷键 | 自动切换；`i`/`M-i` 进输入框；`C-z` 透传；`ESC`/`C-g` 返回 | `egfx-browser-focus-input`, `egfx-browser-toggle-passthrough`, `egfx-browser-focus-emacs` | `egfx-browser-auto-focus` |
 | 键盘浏览与查找 | 无鼠标 Link Hints、滚动、缩放、计数页内查找 | `f`, `F`, `y f`, `j/k/SPC`, `+/-`/`0`, `/`, `N`/`P` | `egfx-browser-hint-follow`, `egfx-browser-find`, `egfx-browser-zoom-in` | `egfx-browser-hint-chars`, `egfx-browser-hints-on-scroll`, `egfx-browser-zoom-step` |
@@ -43,17 +43,23 @@
 (setq egfx-browser-menu-display 'side-window)
 ```
 
-### 2.2 单行矢量工具栏与可配置多 Tab 展示（`egfx-browser-tab-style`）
+### 2.2 EGAF 120 FPS 三态流体外壳、自动管家与双网页并排分屏
 
-浏览器顶部严格只保留 **一行** 自适应深浅主题的 `header-line` 地址导航栏（绝不私自开启额外 `tab-line` 造成顶部套娃，默认保留 Emacs `mode-line`；若想隐藏浏览器缓冲区 `mode-line`，可通过 `(add-hook 'egfx-browser-mode-hook (lambda () (setq-local mode-line-format nil)))` 配置），全部图标采用缓存的 Retina 矢量 SVG 绘制（终端下自动降级为文本符号）：
+GUI 窗口下，`egfx-browser` 默认通过常驻 `egaf` 120 FPS GPU 画布渲染标签栏与导航栏（`egfx-browser-chrome-engine` 默认为 `'egaf`，彻底移除字符 `header-line-format`，终端 TTY 下自动回退 `'text`）：
 
-- **导航与地址栏**：矢量后退 / 前进（不可用时自动柔暗且取消 hover 高亮，与键盘 `l`/`r`、macOS 触摸板双指滑共用历史栈）、刷新 / 停止（Shift+点击或 `C-u g` 绕过 HTTP 缓存硬刷新）、居中胶囊地址栏（含状态徽标、`↗` 悬停链接预览与星标收藏按钮）、矢量声音开关（`m`）、缩放 `[120%]`、查找计数 `[/词 3/17]`、下载进度与 `≡` 菜单按钮。
-- **五种可配置 Tab 展示风格**（通过 `egfx-browser-tab-style` 配置，或随时按 `M y` / `M-x egfx-browser-tab-style-set` 实时切换）：
-  1. **`'compact`（默认，Safari 紧凑单行融合栏）**：将全部标签融入顶部同一行，当前标签自动展开为可编辑地址胶囊（标题 + URL），其余标签以紧凑可点击胶囊并排展示（带 `×` 关闭与 `+` 新建，超出宽度自动收进 `[+N ▾]` 悬浮卡片）。
-  2. **`'fixed`（固定等宽单行标签）**：所有非固定标签（含当前激活标签）保持统一固定宽度，上限由 `egfx-browser-tab-max-width` 控制（默认 24 列，标签变多时等比收窄；设为 `nil` 则始终平分整栏）。当前标签只显示图标与标题，不拉宽也不内联 URL，切换零跳动；点击当前激活标签不会弹出 minibuffer（使用 `O` / `s-l` 编辑 URL）。
-  3. **`'sidebar`（Arc / Zen 风格可折叠垂直侧边栏）**：顶栏最左侧提供带数量显示的侧边栏按钮（点击或按 `v` / `s-b` 瞬时展开/收起）。侧边栏无多余表头与 mode-line，完整显示中英文标题、置顶分组、音频/无痕/Profile 图标、单击切换、`×`/中键关闭与 `+ New Tab`，宽度与停靠边由 `egfx-browser-sidebar-width`、`egfx-browser-sidebar-side` 控制。
-  4. **`'popover`（居中悬浮 Tab 卡片）**：顶栏右侧展示 `[N ▾]` 标签计数按钮，点击或按 `v` 在浏览器窗口正中央弹出 `child-frame` 悬浮标签列表，绝不挤压网页或视频画面。支持鼠标点击/`×`、数字 `1`–`9` 直达、`j`/`k`/`RET`、`d` 关闭、`x` 固定、`t` 新建，`ESC` 或点外部即收起。
-  5. **`'none`（极简模式）**：顶部只保留单行导航地址栏，搭配你原有的 Emacs `tab-bar-mode` 或 `V` / `s-1..9` / `C-<tab>` 切换。
+- **三种视口自适应形态**：
+  1. **40 px 流体单行顶栏（`topbar`，默认）**：自动同步当前 Emacs frame 中英文字体栈与扁平配色，渲染真实 `16x16` 网站图标与完整工具栏状态角标（`INPUT`/`PASS`/`KEEP-ALIVE`/`125%`/查找计数/下载进度/底部 `2px` 加载进度条），支持丝滑横向滚动、拖拽重排、中键关页、右键上下文菜单、常驻磁贴一键静音角标、内联彩色自动分组块（`● GitHub · 3`），鼠标悬停非激活标签自动弹出**真实网页缩略图预览卡**（`egfx-browser-hover-preview`）。
+  2. **0 顶栏 · 260 px 全高侧栏（`sidebar`，宽窗 `>= 900 px` 下按 `s-b`）**：将后退/前进/刷新、双页分屏、星标收藏、菜单与可点击地址/瞬移搜索栏直接内嵌到侧栏顶部，彻底消灭顶部高度损耗（`y = 0`），把 100% 垂直高度还给网页内容。
+  3. **窄分屏浮动抽屉（`drawer`，Emacs 分屏 `< 900 px` 下按 `s-b`）**：左边写代码、右边开窄浏览器窗时，侧栏自动转为悬浮 `child-frame` 抽屉叠在左缘（底层 `egfx` 精准打洞，0 像素挤压网页排版），选完标签即自动收起。
+- **零心智自动管家**：
+  - **4 宫格常驻磁贴（Pinned Dock，`x`）**：固定时锚定 `pinned-home-url`；对跑偏的常驻页按 `q` 先一键跳回锚定首页（`egfx-browser-pinned-reset`），已在首页按 `q` 则切走焦点绝不误杀（`C-u q` 才强关）；后台发声磁贴角标支持免切页一键静音。
+  - **紧邻父页生长与零打字自动成组（`egfx-browser-auto-stack`）**：页面点开的子链接紧贴父页右侧生长，关掉子页自动回父页；同一父页连开 `>= 2` 子页或同域名 `>= 3` 页自动聚合成彩色折叠组。
+  - **两段式时间衰减**：Stage 1（`egfx-browser-auto-suspend-minutes` = `30`）静默释放闲置后台 WebView 内存归 `0 MB`（自动豁免可见/分屏、常驻磁贴、放歌、`need=human` 与 24/7 保活页）；Stage 2（`egfx-browser-auto-archive-hours` = `12`）把隔夜临时页自动折入侧栏底部的「早些时候 · 自动收纳」抽屉。
+- **三合一空间（Spaces）、层级书签树、双栏瞬移总控与双页并排**：
+  - **三合一空间（`M S` 切换、`M N` 新建、`M E` 配置）**：一个 Space 原子绑定**标签集合 + Cookie 账号 Profile + 代理/远端路由**，可选 `egfx-browser-auto-project-space` 随 `project.el` 自动切换。
+  - **标签组 ⇄ 层级书签夹双向流转（`M G`，书签页 `M` 移动目录 / `G` 整夹打开）**：支持 `/` 分隔多级书签树（如 `"Research/2026/Rust"`）；点分组旁「归档」（`M G`）一键存入层级书签夹并释放内存，随时整夹重新展开为彩色标签组。
+  - **双栏瞬移总控（Omni-Switcher，`s-k` / `v`）**：焦点直接落在居中悬浮卡片顶部输入框内（零底部 minibuffer 提示），一框统搜已开标签、早些时候、层级书签夹与 `FTS5` 读过的网页正文，完整支持系统中文输入法、右侧实时网页缩略图预览与 `C-j` 直接并排对照打开。
+  - **内置双网页并排分屏（Split View，`|` / `s-\`）**：不打乱外部 Emacs 窗口布局，在单个浏览器窗口内左右并排挂载两个原生 WebView（`egfx-browser-split-toggle` / `egfx-browser-split-view` / `egfx-browser-split-swap` / `egfx-browser-split-close`）。
 
 ### 2.3 无感自动焦点与透传（`C-z`）
 
@@ -107,8 +113,10 @@
 | `] t`, `C-<tab>`, `s-}` | `egfx-browser-tab-next` | 切到下一个浏览器标签 |
 | `[ t`, `C-S-<tab>`, `s-{` | `egfx-browser-tab-previous` | 切到上一个浏览器标签 |
 | `s-1` .. `s-9` | `egfx-browser-tab-select` | 直达第 1..9 个标签（`s-9` 超过 9 个时跳末尾标签） |
-| `v` | `egfx-browser-tabs` | 展开/收起当前配置的 Tab 界面（垂直侧边栏或悬浮卡片） |
-| `s-b` | `egfx-browser-sidebar-toggle` | 直接展开/收起 Arc/Zen 垂直标签侧边栏 |
+| `s-k` | `egfx-browser-omni-switcher` | 打开双栏 EGAF 瞬移总控（`C-j` 直接双页并排对照打开） |
+| `v` | `egfx-browser-tabs` | 打开 EGAF 瞬移总控（侧栏风格下展开/收起侧栏） |
+| `s-b` | `egfx-browser-sidebar-toggle` | 切换 260px 全高侧栏（宽窗）或窄分屏浮动抽屉（`<900px`） |
+| `\|`, `s-\` | `egfx-browser-split-toggle` | 开关内置双网页左右并排分屏（Split View） |
 | `M y` | `egfx-browser-tab-style-set` | 实时切换 Tab 风格（`compact` / `fixed` / `sidebar` / `popover` / `none`） |
 | `M p` | `egfx-browser-tabs-popover` | 直接打开悬浮 `child-frame` 标签卡片 |
 | `V` | `egfx-browser-switch-tab` | 通过 `completing-read` 模糊切换已打开标签 |

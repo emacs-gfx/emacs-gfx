@@ -2,9 +2,10 @@
 .NOTPARALLEL:
 EMACS ?= emacs
 EGFX_DIR ?= $(if $(wildcard ../../packages/egfx),../../packages/egfx,$(if $(wildcard ../../libs/egfx),../../libs/egfx,$(if $(wildcard ../egfx/egfx.el),../egfx,../../egfx)))
+EGAF_DIR ?= $(if $(wildcard ../../packages/egaf),../../packages/egaf,$(if $(wildcard ../../libs/egaf),../../libs/egaf,$(if $(wildcard ../egaf/egaf.el),../egaf,../../egaf)))
 EGFX_MESH_KERNEL ?= ../../packages/egfx-mesh/kernel
-LOAD_PATH = -L . -L lisp -L tests -L $(EGFX_DIR)
-SOURCES = lisp/egfx-browser-backend.el lisp/egfx-browser-store.el lisp/egfx-browser-popup.el lisp/egfx-browser-downloads.el lisp/egfx-browser-privacy.el lisp/egfx-browser-import.el lisp/egfx-browser-omnibar.el lisp/egfx-browser-library.el lisp/egfx-browser-favicon.el lisp/egfx-browser-session.el lisp/egfx-browser-client.el lisp/egfx-browser-tabs.el lisp/egfx-browser-hub.el lisp/egfx-browser-hints.el lisp/egfx-browser-enhance.el lisp/egfx-browser-devtools.el lisp/egfx-browser-integrations.el lisp/egfx-browser-start.el lisp/egfx-browser-app.el lisp/egfx-browser-menu.el egfx-browser.el
+LOAD_PATH = -L . -L lisp -L tests -L $(EGFX_DIR) -L $(EGAF_DIR)
+SOURCES = lisp/egfx-browser-backend.el lisp/egfx-browser-store.el lisp/egfx-browser-popup.el lisp/egfx-browser-downloads.el lisp/egfx-browser-privacy.el lisp/egfx-browser-import.el lisp/egfx-browser-omnibar.el lisp/egfx-browser-library.el lisp/egfx-browser-favicon.el lisp/egfx-browser-session.el lisp/egfx-browser-client.el lisp/egfx-browser-tabs.el lisp/egfx-browser-hub.el lisp/egfx-browser-hints.el lisp/egfx-browser-enhance.el lisp/egfx-browser-devtools.el lisp/egfx-browser-shell.el lisp/egfx-browser-integrations.el lisp/egfx-browser-start.el lisp/egfx-browser-app.el lisp/egfx-browser-menu.el egfx-browser.el
 
 .PHONY: native kernel compile load check clean structure-check setup-hooks acceptance api-check test server-test
 

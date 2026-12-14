@@ -2873,3 +2873,13 @@ egfx_host_set_focus (egfx_host_t *h, bool focused)
 	lx_focus_req_t req = { h, focused };
 	return egfx_host_run_on_gpu(h, lx_set_focus_cb, &req);
 }
+
+void
+egfx_host_sync_batch_begin (void)
+{
+}
+
+void
+egfx_host_sync_batch_end (void)
+{
+}

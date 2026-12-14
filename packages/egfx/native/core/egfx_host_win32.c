@@ -1530,3 +1530,13 @@ egfx_host_set_focus (egfx_host_t *h, bool focused)
 	w32_restore_emacs_focus(h);
 	return true;
 }
+
+void
+egfx_host_sync_batch_begin (void)
+{
+}
+
+void
+egfx_host_sync_batch_end (void)
+{
+}

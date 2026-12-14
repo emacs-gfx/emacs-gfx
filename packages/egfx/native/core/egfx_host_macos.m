@@ -1746,6 +1746,39 @@ egfx_macos_init_metal (egfx_host_t *h, egfx_surface_t *surf)
 	return true;
 }
 
+static int g_sync_batch_depth = 0;
+static bool g_sync_batch_needs_flush = false;
+static NSMutableArray<CAMetalLayer *> *g_sync_batch_tx_layers = nil;
+
+void
+egfx_host_sync_batch_begin (void)
+{
+	if (g_sync_batch_depth++ == 0) {
+		g_sync_batch_needs_flush = false;
+		[CATransaction begin];
+		[CATransaction setDisableActions:YES];
+	}
+}
+
+void
+egfx_host_sync_batch_end (void)
+{
+	if (g_sync_batch_depth <= 0)
+		return;
+	if (--g_sync_batch_depth == 0) {
+		[CATransaction commit];
+		if (g_sync_batch_needs_flush) {
+			[CATransaction flush];
+			g_sync_batch_needs_flush = false;
+		}
+		if (g_sync_batch_tx_layers && g_sync_batch_tx_layers.count > 0) {
+			for (CAMetalLayer *ml in g_sync_batch_tx_layers)
+				ml.presentsWithTransaction = NO;
+			[g_sync_batch_tx_layers removeAllObjects];
+		}
+	}
+}
+
 egfx_host_t *
 egfx_host_create (egfx_surface_t *surf)
 {
@@ -1838,7 +1871,10 @@ egfx_host_configure (egfx_host_t *h,
 				[CATransaction setDisableActions:YES];
 				clip_view.hidden = YES;
 				[CATransaction commit];
-				[CATransaction flush];
+				if (g_sync_batch_depth > 0)
+					g_sync_batch_needs_flush = true;
+				else
+					[CATransaction flush];
 			}
 			if (was_shown && prev_win)
 				egfx_macos_invalidate_emacs_cursor_rects(prev_win);
@@ -1983,11 +2019,22 @@ egfx_host_configure (egfx_host_t *h,
 				egfx_macos_present_visible(h);
 			}
 			[CATransaction commit];
-			if (sync_tx_present) {
-				[CATransaction flush];
-				ml.presentsWithTransaction = NO;
-			} else if (h->native_container) {
-				[CATransaction flush];
+			if (g_sync_batch_depth > 0) {
+				if (sync_tx_present) {
+					g_sync_batch_needs_flush = true;
+					if (!g_sync_batch_tx_layers)
+						g_sync_batch_tx_layers = [[NSMutableArray alloc] init];
+					[g_sync_batch_tx_layers addObject:ml];
+				} else if (h->native_container) {
+					g_sync_batch_needs_flush = true;
+				}
+			} else {
+				if (sync_tx_present) {
+					[CATransaction flush];
+					ml.presentsWithTransaction = NO;
+				} else if (h->native_container) {
+					[CATransaction flush];
+				}
 			}
 
 			if (win_changed || pos_changed || size_changed || holes_changed || hit_inset_changed || !prev_vis || ptr_changed) {

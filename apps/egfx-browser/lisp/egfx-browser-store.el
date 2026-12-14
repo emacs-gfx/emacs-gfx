@@ -81,7 +81,8 @@ When nil, interactive global changes apply to the current Emacs session only."
     ("font-cjk"         egfx-browser-font-cjk         string  nil "CJK body font")
     ("font-mono-latin"  egfx-browser-font-mono-latin  string  nil "Latin mono font")
     ("font-mono-cjk"    egfx-browser-font-mono-cjk    string  nil "CJK mono font")
-    ("tab-style"        egfx-browser-tab-style        symbol  (compact fixed sidebar popover none) "Tab UI style")
+    ("chrome-layout"    egfx-browser-chrome-layout    symbol  (topbar sidebar minimal) "Chrome layout")
+    ("tab-style"        egfx-browser-tab-style        symbol  (compact fixed sidebar popover none) "Legacy tab UI style")
     ("adblock-enabled"  egfx-browser-adblock-enabled  boolean nil "Global adblock")
     ("active-profile"   egfx-browser-active-profile   profile nil "Active profile")
     ("user-agent"       egfx-browser-user-agent       string  nil "Global User-Agent")
@@ -144,6 +145,7 @@ Each entry is `(KEY SYM TYPE CHOICES LABEL)'.")
                       :sessions (make-hash-table :test #'equal)
                       :v4-sessions (make-hash-table :test #'equal)
                       :v4-tabs (make-hash-table :test #'equal)
+                      :v4-groups (make-hash-table :test #'equal)
                       :v4-checkpoints (make-hash-table :test #'equal)
                       :v4-leases (make-hash-table :test #'equal)
                       :v4-pending nil)))
@@ -230,9 +232,33 @@ Each entry is `(KEY SYM TYPE CHOICES LABEL)'.")
       project_root TEXT NOT NULL DEFAULT '',
       active_tab_id TEXT NOT NULL DEFAULT '',
       parent_id TEXT NOT NULL DEFAULT '',
+      profile TEXT NOT NULL DEFAULT '',
+      proxy TEXT NOT NULL DEFAULT '',
+      color TEXT NOT NULL DEFAULT '',
+      icon TEXT NOT NULL DEFAULT '',
       created_at REAL NOT NULL,
       updated_at REAL NOT NULL
     )")
+  (dolist (col '("profile TEXT NOT NULL DEFAULT ''"
+                 "proxy TEXT NOT NULL DEFAULT ''"
+                 "color TEXT NOT NULL DEFAULT ''"
+                 "icon TEXT NOT NULL DEFAULT ''"))
+    (ignore-errors
+      (sqlite-execute db (concat "ALTER TABLE workspace_sessions ADD COLUMN " col))))
+  (sqlite-execute
+   db
+   "CREATE TABLE IF NOT EXISTS tab_groups (
+      group_id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      color TEXT NOT NULL DEFAULT '#38bdf8',
+      collapsed INTEGER NOT NULL DEFAULT 0,
+      auto_created INTEGER NOT NULL DEFAULT 1,
+      position INTEGER NOT NULL DEFAULT 0,
+      updated_at REAL NOT NULL
+    )")
+  (sqlite-execute
+   db "CREATE INDEX IF NOT EXISTS idx_tab_groups_sid_pos ON tab_groups(session_id, position)")
   (sqlite-execute
    db
    "CREATE TABLE IF NOT EXISTS session_tabs (
@@ -254,8 +280,20 @@ Each entry is `(KEY SYM TYPE CHOICES LABEL)'.")
       act_kind TEXT NOT NULL DEFAULT '',
       act_msg TEXT NOT NULL DEFAULT '',
       need_human INTEGER NOT NULL DEFAULT 0,
+      parent_tab_id TEXT NOT NULL DEFAULT '',
+      group_id TEXT NOT NULL DEFAULT '',
+      pinned_home_url TEXT NOT NULL DEFAULT '',
+      archived_earlier INTEGER NOT NULL DEFAULT 0,
+      last_active REAL NOT NULL DEFAULT 0.0,
       updated_at REAL NOT NULL
     )")
+  (dolist (col '("parent_tab_id TEXT NOT NULL DEFAULT ''"
+                 "group_id TEXT NOT NULL DEFAULT ''"
+                 "pinned_home_url TEXT NOT NULL DEFAULT ''"
+                 "archived_earlier INTEGER NOT NULL DEFAULT 0"
+                 "last_active REAL NOT NULL DEFAULT 0.0"))
+    (ignore-errors
+      (sqlite-execute db (concat "ALTER TABLE session_tabs ADD COLUMN " col))))
   (sqlite-execute
    db "CREATE INDEX IF NOT EXISTS idx_session_tabs_sid_pos ON session_tabs(session_id, position)")
   (sqlite-execute
@@ -629,10 +667,17 @@ last N days; string DOMAIN clears entries whose URL contains DOMAIN."
                                                :bookmarks))))
           (copy-sequence v))))))
 
+(defun egfx-browser--store-normalize-folder (folder)
+  "Normalize hierarchical slash-delimited bookmark FOLDER path."
+  (let* ((raw (string-trim (or folder "")))
+         (parts (cl-remove-if #'string-empty-p
+                              (mapcar #'string-trim (split-string raw "/" t)))))
+    (string-join parts "/")))
+
 (defun egfx-browser--store-bookmark-put (url title &optional folder tags notes)
   "Insert or update bookmark for URL with TITLE, FOLDER, TAGS, and NOTES."
   (let* ((ttl (string-trim (or title "")))
-         (fld (string-trim (or folder "")))
+         (fld (egfx-browser--store-normalize-folder folder))
          (tgs (string-trim (or tags "")))
          (nts (string-trim (or notes "")))
          (now (float-time))
@@ -706,6 +751,92 @@ last N days; string DOMAIN clears entries whose URL contains DOMAIN."
                 (string-match-p (regexp-quote q) (downcase (or (plist-get b :tags) "")))
                 (string-match-p (regexp-quote q) (downcase (or (plist-get b :notes) ""))))))
      all)))
+
+(defun egfx-browser--store-bookmark-folders ()
+  "Return sorted distinct hierarchical bookmark folder paths (including parents)."
+  (let ((seen (make-hash-table :test #'equal))
+        (out nil))
+    (dolist (b (egfx-browser--store-bookmark-list))
+      (let* ((fld (egfx-browser--store-normalize-folder (plist-get b :folder)))
+             (segs (and (not (string-empty-p fld)) (split-string fld "/" t)))
+             (acc nil))
+        (dolist (seg segs)
+          (setq acc (if acc (concat acc "/" seg) seg))
+          (unless (gethash acc seen)
+            (puthash acc t seen)
+            (push acc out)))))
+    (sort out #'string<)))
+
+(defun egfx-browser--store-bookmark-list-under-folder (folder &optional direct-only)
+  "Return bookmarks inside hierarchical FOLDER.
+Includes nested subfolders unless DIRECT-ONLY is non-nil."
+  (let* ((norm (egfx-browser--store-normalize-folder folder))
+         (prefix (concat norm "/")))
+    (cl-remove-if-not
+     (lambda (b)
+       (let ((bf (egfx-browser--store-normalize-folder (plist-get b :folder))))
+         (if (string-empty-p norm)
+             (if direct-only (string-empty-p bf) t)
+           (or (string= bf norm)
+               (and (not direct-only) (string-prefix-p prefix bf))))))
+     (egfx-browser--store-bookmark-list))))
+
+(defun egfx-browser--store-bookmark-rename-folder (old-folder new-folder)
+  "Move or rename bookmark OLD-FOLDER (and descendants) to NEW-FOLDER.
+Returns the number of updated bookmarks."
+  (let* ((src (egfx-browser--store-normalize-folder old-folder))
+         (dst (egfx-browser--store-normalize-folder new-folder)))
+    (if (or (string-empty-p src) (string= src dst))
+        0
+      (let ((prefix (concat src "/"))
+            (count 0))
+        (dolist (b (egfx-browser--store-bookmark-list))
+          (let ((bf (egfx-browser--store-normalize-folder (plist-get b :folder))))
+            (when (or (string= bf src) (string-prefix-p prefix bf))
+              (let* ((tail (if (string= bf src) "" (substring bf (length src))))
+                     (next (egfx-browser--store-normalize-folder
+                            (if (string-empty-p dst)
+                                (string-remove-prefix "/" tail)
+                              (concat dst tail)))))
+                (egfx-browser--store-bookmark-put
+                 (plist-get b :url)
+                 (plist-get b :title)
+                 next
+                 (plist-get b :tags)
+                 (plist-get b :notes))
+                (cl-incf count)))))
+        count))))
+
+(defun egfx-browser--store-bookmark-tree (&optional query)
+  "Build a nested hierarchical bookmark folder tree matching optional QUERY.
+Returns root plist `(:name \"\" :path \"\" :bookmarks LIST :children LIST)'."
+  (let* ((items (egfx-browser--store-bookmark-list query))
+         (nodes (make-hash-table :test #'equal))
+         (root (list :name "" :path "" :bookmarks nil :children nil)))
+    (puthash "" root nodes)
+    (cl-labels ((ensure-node (path)
+                  (or (gethash path nodes)
+                      (let* ((slash (cl-position ?/ path :from-end t))
+                             (parent-path (if slash (substring path 0 slash) ""))
+                             (leaf (if slash (substring path (1+ slash)) path))
+                             (parent (ensure-node parent-path))
+                             (node (list :name leaf :path path :bookmarks nil :children nil)))
+                        (puthash path node nodes)
+                        (plist-put parent :children
+                                   (append (plist-get parent :children) (list node)))
+                        node)))
+                (sort-node (node)
+                  (let ((kids (sort (copy-sequence (plist-get node :children))
+                                    (lambda (a b)
+                                      (string< (plist-get a :name) (plist-get b :name))))))
+                    (plist-put node :children (mapcar #'sort-node kids))
+                    (plist-put node :bookmarks (nreverse (plist-get node :bookmarks)))
+                    node)))
+      (dolist (b items)
+        (let* ((fld (egfx-browser--store-normalize-folder (plist-get b :folder)))
+               (node (ensure-node fld)))
+          (plist-put node :bookmarks (cons b (plist-get node :bookmarks)))))
+      (sort-node root))))
 
 (defun egfx-browser--store-xml-escape (s)
   "Escape HTML entities in string S for Netscape bookmark export."
@@ -1653,8 +1784,10 @@ Local sessions never persist tabs carrying an isolated `remote-*' profile."
                      "INSERT OR REPLACE INTO session_tabs
                         (tab_id, session_id, position, url, title, profile, pinned, zoom,
                          scroll_x, scroll_y, scroll_ratio, muted, host_mode, owner_client,
-                         act_state, act_kind, act_msg, need_human, updated_at)
-                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                         act_state, act_kind, act_msg, need_human,
+                         parent_tab_id, group_id, pinned_home_url, archived_earlier, last_active,
+                         updated_at)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                      (list tid sname pos
                            (or (plist-get e :url) "")
                            (or (plist-get e :title) "")
@@ -1671,23 +1804,39 @@ Local sessions never persist tabs carrying an isolated `remote-*' profile."
                            (or (plist-get e :act-kind) "")
                            (or (plist-get e :act-msg) "")
                            (if (plist-get e :need-human) 1 0)
+                           (or (plist-get e :parent-tab-id) "")
+                           (or (plist-get e :group-id) "")
+                           (or (plist-get e :pinned-home-url) "")
+                           (if (plist-get e :archived-earlier) 1 0)
+                           (float (or (plist-get e :last-active) now))
                            now))
                     (cl-incf pos)))
                 (dolist (oid old-ids)
                   (unless (member oid kept-ids)
                     (sqlite-execute db "DELETE FROM tab_checkpoints WHERE tab_id = ?" (list oid))))
-                (let ((existing-created
-                       (caar (sqlite-select db "SELECT created_at FROM workspace_sessions WHERE session_id = ?"
-                                            (list sname)))))
+                (let ((existing (car (sqlite-select
+                                      db
+                                      "SELECT label, scope, project_root, parent_id, profile, proxy, color, icon, created_at
+                                       FROM workspace_sessions WHERE session_id = ?"
+                                      (list sname)))))
                   (sqlite-execute
                    db
                    "INSERT OR REPLACE INTO workspace_sessions
-                      (session_id, label, scope, project_root, active_tab_id, parent_id, created_at, updated_at)
-                    VALUES (?, ?, COALESCE((SELECT scope FROM workspace_sessions WHERE session_id = ?), ?),
-                            COALESCE((SELECT project_root FROM workspace_sessions WHERE session_id = ?), ''),
-                            ?, COALESCE((SELECT parent_id FROM workspace_sessions WHERE session_id = ?), ''), ?, ?)"
-                   (list sname sname sname (egfx-browser--store-session-scope sname)
-                         sname active-tid sname (or existing-created now) now)))
+                      (session_id, label, scope, project_root, active_tab_id, parent_id,
+                       profile, proxy, color, icon, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                   (list sname
+                         (or (nth 0 existing) sname)
+                         (or (nth 1 existing) (egfx-browser--store-session-scope sname))
+                         (or (nth 2 existing) "")
+                         active-tid
+                         (or (nth 3 existing) "")
+                         (or (nth 4 existing) "")
+                         (or (nth 5 existing) "")
+                         (or (nth 6 existing) "")
+                         (or (nth 7 existing) "")
+                         (or (nth 8 existing) now)
+                         now)))
                 (sqlite-commit db))
             (error
              (ignore-errors (sqlite-rollback db))
@@ -1721,7 +1870,9 @@ Enforces strict local vs remote isolation on read as well as write so legacy
                                db
                                "SELECT tab_id, url, title, zoom, pinned, scroll_x, scroll_y,
                                        scroll_ratio, muted, profile, host_mode, owner_client,
-                                       act_state, act_kind, act_msg, need_human, updated_at
+                                       act_state, act_kind, act_msg, need_human, updated_at,
+                                       parent_tab_id, group_id, pinned_home_url,
+                                       archived_earlier, last_active
                                 FROM session_tabs WHERE session_id = ? ORDER BY position ASC"
                                (list sname))))
                 (cond
@@ -1752,6 +1903,11 @@ Enforces strict local vs remote isolation on read as well as write so legacy
                                     :act-msg (or (nth 14 r) "")
                                     :need-human (= (or (nth 15 r) 0) 1)
                                     :saved-at (nth 16 r)
+                                    :parent-tab-id (or (nth 17 r) "")
+                                    :group-id (or (nth 18 r) "")
+                                    :pinned-home-url (or (nth 19 r) "")
+                                    :archived-earlier (= (or (nth 20 r) 0) 1)
+                                    :last-active (float (or (nth 21 r) (nth 16 r) 0.0))
                                     :history-json (or (nth 0 ckpt) "[]")
                                     :drafts-json (or (nth 1 ckpt) "{}")
                                     :media-time (float (or (nth 2 ckpt) 0.0))
@@ -1914,6 +2070,7 @@ workspaces unless INCLUDE-REMOTE is non-nil."
          "DELETE FROM tab_checkpoints WHERE tab_id IN (SELECT tab_id FROM session_tabs WHERE session_id = ?)"
          (list sname))
         (sqlite-execute db "DELETE FROM session_tabs WHERE session_id = ?" (list sname))
+        (sqlite-execute db "DELETE FROM tab_groups WHERE session_id = ?" (list sname))
         (sqlite-execute db "DELETE FROM workspace_sessions WHERE session_id = ?" (list sname))
         (sqlite-execute db "DELETE FROM pending_queue WHERE session_id = ?" (list sname))
         (sqlite-execute db "DELETE FROM sessions WHERE name = ?" (list sname))
@@ -1932,6 +2089,7 @@ workspaces unless INCLUDE-REMOTE is non-nil."
           (let ((mem (egfx-browser--store-mem-state (egfx-browser--store-path))))
             (remhash sname (plist-get mem :sessions))
             (remhash sname (plist-get mem :v4-sessions))
+            (remhash sname (plist-get mem :v4-groups))
             (remhash sname (plist-get mem :v4-tabs))))))
     (unless (and (stringp egfx-browser--store-dir-override)
                  (not (string-empty-p egfx-browser--store-dir-override)))
@@ -1966,7 +2124,8 @@ workspaces unless INCLUDE-REMOTE is non-nil."
     (if db
         (let ((row (car (sqlite-select
                          db
-                         "SELECT label, scope, project_root, active_tab_id, parent_id, created_at, updated_at
+                         "SELECT label, scope, project_root, active_tab_id, parent_id,
+                                 profile, proxy, color, icon, created_at, updated_at
                           FROM workspace_sessions WHERE session_id = ?"
                          (list sid)))))
           (if row
@@ -1976,24 +2135,125 @@ workspaces unless INCLUDE-REMOTE is non-nil."
                     :project-root (nth 2 row)
                     :active-tab-id (nth 3 row)
                     :parent-id (nth 4 row)
-                    :created-at (nth 5 row)
-                    :updated-at (nth 6 row))
+                    :profile (or (nth 5 row) "")
+                    :proxy (or (nth 6 row) "")
+                    :color (or (nth 7 row) "")
+                    :icon (or (nth 8 row) "")
+                    :created-at (nth 9 row)
+                    :updated-at (nth 10 row))
             (sqlite-execute
              db
              "INSERT OR REPLACE INTO workspace_sessions
-                (session_id, label, scope, project_root, active_tab_id, parent_id, created_at, updated_at)
-              VALUES (?, ?, ?, ?, '', ?, ?, ?)"
+                (session_id, label, scope, project_root, active_tab_id, parent_id,
+                 profile, proxy, color, icon, created_at, updated_at)
+              VALUES (?, ?, ?, ?, '', ?, '', '', '', '', ?, ?)"
              (list sid lbl sc proj par now now))
             (list :session-id sid :label lbl :scope sc :project-root proj
-                  :active-tab-id "" :parent-id par :created-at now :updated-at now)))
+                  :active-tab-id "" :parent-id par
+                  :profile "" :proxy "" :color "" :icon ""
+                  :created-at now :updated-at now)))
       (let* ((mem (egfx-browser--store-mem-state (egfx-browser--store-path)))
              (tbl (plist-get mem :v4-sessions))
              (cur (gethash sid tbl)))
         (or cur
             (let ((rec (list :session-id sid :label lbl :scope sc :project-root proj
-                             :active-tab-id "" :parent-id par :created-at now :updated-at now)))
+                             :active-tab-id "" :parent-id par
+                             :profile "" :proxy "" :color "" :icon ""
+                             :created-at now :updated-at now)))
               (puthash sid rec tbl)
               rec))))))
+
+(cl-defun egfx-browser--store-space-configure (session-id &key label profile proxy color icon)
+  "Update Space 3-in-1 bindings on SESSION-ID.
+Optional keys: LABEL, PROFILE, PROXY, COLOR, and ICON."
+  (let* ((egfx-browser--store-dir-override (egfx-browser--store-session-dir))
+         (sid (if (and (stringp session-id) (not (string-empty-p (string-trim session-id))))
+                  (string-trim session-id)
+                "default"))
+         (cur (egfx-browser--store-v4-ensure-session sid label))
+         (next-lbl (if (stringp label) (string-trim label) (or (plist-get cur :label) sid)))
+         (next-prof (if (stringp profile) (string-trim profile) (or (plist-get cur :profile) "")))
+         (next-prx (if (stringp proxy) (string-trim proxy) (or (plist-get cur :proxy) "")))
+         (next-col (if (stringp color) (string-trim color) (or (plist-get cur :color) "")))
+         (next-ico (if (stringp icon) (string-trim icon) (or (plist-get cur :icon) "")))
+         (now (float-time))
+         (db (egfx-browser--store-db)))
+    (if db
+        (sqlite-execute
+         db
+         "UPDATE workspace_sessions
+          SET label = ?, profile = ?, proxy = ?, color = ?, icon = ?, updated_at = ?
+          WHERE session_id = ?"
+         (list (if (string-empty-p next-lbl) sid next-lbl)
+               next-prof next-prx next-col next-ico now sid))
+      (let* ((mem (egfx-browser--store-mem-state (egfx-browser--store-path)))
+             (tbl (plist-get mem :v4-sessions))
+             (updated (copy-sequence cur)))
+        (setq updated (plist-put updated :label (if (string-empty-p next-lbl) sid next-lbl)))
+        (setq updated (plist-put updated :profile next-prof))
+        (setq updated (plist-put updated :proxy next-prx))
+        (setq updated (plist-put updated :color next-col))
+        (setq updated (plist-put updated :icon next-ico))
+        (setq updated (plist-put updated :updated-at now))
+        (puthash sid updated tbl)))
+    (egfx-browser--store-v4-ensure-session sid)))
+
+(defun egfx-browser--store-groups-list (session-id)
+  "Return ordered list of `tab_groups' plists for SESSION-ID."
+  (let* ((egfx-browser--store-dir-override (egfx-browser--store-session-dir))
+         (sid (or session-id "default"))
+         (db (egfx-browser--store-db)))
+    (if db
+        (mapcar (lambda (r)
+                  (list :group-id (nth 0 r)
+                        :session-id (nth 1 r)
+                        :title (or (nth 2 r) "")
+                        :color (or (nth 3 r) "#38bdf8")
+                        :collapsed (= (or (nth 4 r) 0) 1)
+                        :auto-created (= (or (nth 5 r) 0) 1)
+                        :position (or (nth 6 r) 0)
+                        :updated-at (nth 7 r)))
+                (sqlite-select
+                 db
+                 "SELECT group_id, session_id, title, color, collapsed, auto_created, position, updated_at
+                  FROM tab_groups WHERE session_id = ? ORDER BY position ASC"
+                 (list sid)))
+      (let ((mem (egfx-browser--store-mem-state (egfx-browser--store-path))))
+        (mapcar #'copy-sequence (gethash sid (plist-get mem :v4-groups)))))))
+
+(defun egfx-browser--store-groups-sync (session-id groups)
+  "Replace stored `tab_groups' for SESSION-ID with ordered plist list GROUPS."
+  (let* ((egfx-browser--store-dir-override (egfx-browser--store-session-dir))
+         (sid (or session-id "default"))
+         (now (float-time))
+         (db (egfx-browser--store-db)))
+    (if db
+        (progn
+          (sqlite-transaction db)
+          (condition-case err
+              (let ((pos 0))
+                (sqlite-execute db "DELETE FROM tab_groups WHERE session_id = ?" (list sid))
+                (dolist (g groups)
+                  (let ((gid (or (plist-get g :group-id) (egfx-browser--store-gen-id "grp"))))
+                    (sqlite-execute
+                     db
+                     "INSERT OR REPLACE INTO tab_groups
+                        (group_id, session_id, title, color, collapsed, auto_created, position, updated_at)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                     (list gid sid
+                           (or (plist-get g :title) "")
+                           (or (plist-get g :color) "#38bdf8")
+                           (if (plist-get g :collapsed) 1 0)
+                           (if (plist-get g :auto-created) 1 0)
+                           pos now))
+                    (cl-incf pos)))
+                (sqlite-commit db))
+            (error
+             (ignore-errors (sqlite-rollback db))
+             (signal (car err) (cdr err)))))
+      (let ((mem (egfx-browser--store-mem-state (egfx-browser--store-path))))
+        (puthash sid (mapcar #'copy-sequence groups) (plist-get mem :v4-groups))))
+    (length groups)))
 
 (defun egfx-browser--store-v4-list-sessions (&optional include-scratch)
   "Return list of metadata plists for known `workspace_sessions'.
@@ -2011,14 +2271,19 @@ unless INCLUDE-SCRATCH is non-nil."
                                :project-root (nth 3 r)
                                :active-tab-id (nth 4 r)
                                :parent-id (nth 5 r)
-                               :created-at (nth 6 r)
-                               :updated-at (nth 7 r)
-                               :tab-count (or (nth 8 r) 0)
-                               :blocked-count (or (nth 9 r) 0)))
+                               :profile (or (nth 6 r) "")
+                               :proxy (or (nth 7 r) "")
+                               :color (or (nth 8 r) "")
+                               :icon (or (nth 9 r) "")
+                               :created-at (nth 10 r)
+                               :updated-at (nth 11 r)
+                               :tab-count (or (nth 12 r) 0)
+                               :blocked-count (or (nth 13 r) 0)))
                        (sqlite-select
                         db
                         "SELECT s.session_id, s.label, s.scope, s.project_root, s.active_tab_id,
-                                s.parent_id, s.created_at, s.updated_at,
+                                s.parent_id, s.profile, s.proxy, s.color, s.icon,
+                                s.created_at, s.updated_at,
                                 (SELECT COUNT(*) FROM session_tabs t WHERE t.session_id = s.session_id),
                                 (SELECT COUNT(*) FROM session_tabs t WHERE t.session_id = s.session_id AND t.need_human = 1)
                          FROM workspace_sessions s ORDER BY s.updated_at DESC"))
@@ -2087,8 +2352,10 @@ tabs into local sessions) and never steals a `tab_id' owned by another session."
                      "INSERT OR REPLACE INTO session_tabs
                         (tab_id, session_id, position, url, title, profile, pinned, zoom,
                          scroll_x, scroll_y, scroll_ratio, muted, host_mode, owner_client,
-                         act_state, act_kind, act_msg, need_human, updated_at)
-                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                         act_state, act_kind, act_msg, need_human,
+                         parent_tab_id, group_id, pinned_home_url, archived_earlier, last_active,
+                         updated_at)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                      (list tid sid pos
                            (or (plist-get e :url) "")
                            (or (plist-get e :title) "")
@@ -2105,6 +2372,11 @@ tabs into local sessions) and never steals a `tab_id' owned by another session."
                            (or (plist-get e :act-kind) "")
                            (or (plist-get e :act-msg) "")
                            (if (plist-get e :need-human) 1 0)
+                           (or (plist-get e :parent-tab-id) "")
+                           (or (plist-get e :group-id) "")
+                           (or (plist-get e :pinned-home-url) "")
+                           (if (plist-get e :archived-earlier) 1 0)
+                           (float (or (plist-get e :last-active) now))
                            now))
                     (when (or (plist-get e :drafts-json)
                               (plist-get e :history-json)
@@ -2198,21 +2470,37 @@ tabs into local sessions) and never steals a `tab_id' owned by another session."
     (length clean-entries)))
 
 (defun egfx-browser--store-v4-fork-session (source-id new-id &optional new-label)
-  "Clone all tabs and checkpoints from SOURCE-ID into NEW-ID in O(1) SQL."
+  "Clone all tabs, groups, and checkpoints from SOURCE-ID into NEW-ID in O(1) SQL."
   (let* ((egfx-browser--store-dir-override (egfx-browser--store-session-dir))
          (src (or source-id "default"))
          (dst (string-trim new-id))
          (lbl (or (and (stringp new-label) (not (string-empty-p new-label)) new-label) dst))
+         (src-groups (egfx-browser--store-groups-list src))
+         (gid-map (make-hash-table :test #'equal))
+         (dst-groups
+          (mapcar (lambda (g)
+                    (let ((old-g (plist-get g :group-id))
+                          (new-g (egfx-browser--store-gen-id "grp"))
+                          (cg (copy-sequence g)))
+                      (when (and (stringp old-g) (not (string-empty-p old-g)))
+                        (puthash old-g new-g gid-map))
+                      (setq cg (plist-put cg :group-id new-g))
+                      (setq cg (plist-put cg :session-id dst))
+                      cg))
+                  src-groups))
          (entries (egfx-browser--store-session-load src)))
     (let ((cloned
            (mapcar (lambda (e)
-                     (let ((c (copy-sequence e)))
+                     (let* ((c (copy-sequence e))
+                            (old-gid (or (plist-get c :group-id) "")))
                        (setq c (plist-put c :tab-id (egfx-browser--store-gen-id "tab")))
+                       (setq c (plist-put c :group-id (or (gethash old-gid gid-map) "")))
                        (setq c (plist-put c :host-mode "embedded"))
                        (setq c (plist-put c :owner-client ""))
                        c))
                    entries)))
       (egfx-browser--store-v4-ensure-session dst lbl "named" "" src)
+      (egfx-browser--store-groups-sync dst dst-groups)
       (egfx-browser--store-v4-sync-tabs dst cloned nil "named" "")
       (length cloned))))
 

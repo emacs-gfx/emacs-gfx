@@ -43,7 +43,7 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
 
 (defconst egfx-package-catalog
   '((egfx-browser
-     :group application :native t :native-deps (egfx-mesh egfx-browser-host) :open egfx-browser-open :doctor egfx-browser-doctor :deps (egfx)
+     :group application :native t :native-deps (egfx-mesh egfx-browser-host) :open egfx-browser :doctor egfx-browser-doctor :deps (egfx egaf)
      :summary "Cross-platform native WebView browser")
     (egfx-arcade
      :group application :native nil :open egfx-arcade :doctor nil

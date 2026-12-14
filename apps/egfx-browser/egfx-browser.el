@@ -4,7 +4,7 @@
 
 ;; Author: ETAF contributors
 ;; Version: 0.7.8
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.5"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.5") (egaf "0.1.6"))
 ;; Keywords: hypermedia, web, tools
 ;; URL: https://github.com/emacs-gfx/egfx-browser
 
@@ -134,20 +134,56 @@
 ;; Variable: egfx-browser-find-case-sensitive
 ;; When non-nil, in-page find defaults to case-sensitive matching.
 ;;
+;; Variable: egfx-browser-chrome-layout
+;; Default layout for the EGAF GPU chrome shell (`topbar', `sidebar', or `minimal').
+;;
 ;; Variable: egfx-browser-tab-style
-;; Single-row tab presentation style (`compact', `fixed', `sidebar', `popover', or `none').
+;; Obsolete legacy tab presentation variable; prefer `egfx-browser-chrome-layout'.
+;;
+;; Variable: egfx-browser-chrome-engine
+;; Chrome rendering engine (`egaf' 120 FPS GPU fluid shell on GUI, or `text' fallback).
+;;
+;; Variable: egfx-browser-topbar-height
+;; Logical pixel height (24-72) of the single-row top bar (default 40; aliases `header-height').
+;;
+;; Variable: egfx-browser-sidebar-pixel-width
+;; Obsolete alias for `egfx-browser-sidebar-width'.
+;;
+;; Variable: egfx-browser-narrow-drawer-threshold
+;; Window pixel width below which the sidebar opens as a floating overlay drawer (default 900).
+;;
+;; Variable: egfx-browser-hover-preview
+;; When non-nil, hovering inactive top-bar tabs shows a live WebView preview card.
+;;
+;; Variable: egfx-browser-auto-archive-hours
+;; Idle hours after which untouched unpinned tabs fold into the `Earlier' drawer (default 12).
+;;
+;; Variable: egfx-browser-auto-stack
+;; When non-nil, automatically bundle related child or same-domain tabs into colored stacks.
+;;
+;; Variable: egfx-browser-auto-stack-children-threshold
+;; Child-tab count spawned from one parent page that triggers Auto-Stacking (default 2).
+;;
+;; Variable: egfx-browser-auto-stack-domain-threshold
+;; Same-domain unpinned tab count that triggers automatic domain stacking (default 3).
+;;
+;; Variable: egfx-browser-auto-project-space
+;; When non-nil, automatically switch browser Space to match Emacs `project.el'.
 ;;
 ;; Variable: egfx-browser-sidebar-width
-;; Column width of the collapsible `*Browser Tabs*' vertical sidebar.
+;; Logical pixel width (180-420) of the collapsible vertical sidebar (default 260).
 ;;
 ;; Variable: egfx-browser-sidebar-side
 ;; Window side (`left' or `right') used by the collapsible vertical tab sidebar.
 ;;
 ;; Variable: egfx-browser-tab-max-width
-;; Maximum column width for tabs in `compact' / `fixed' styles (nil divides evenly).
+;; Target logical pixel width for uniform top-bar tabs (default 188, or nil to fill evenly).
+;;
+;; Variable: egfx-browser-show-chrome
+;; When non-nil, display the browser chrome (top tab bar or sidebar) by default.
 ;;
 ;; Variable: egfx-browser-show-header-line
-;; When non-nil, display the top `header-line' address and tab bar by default.
+;; Obsolete alias for `egfx-browser-show-chrome'.
 ;;
 ;; Variable: egfx-browser-show-favicons
 ;; When non-nil, display 16x16 website favicons in tabs and address pills.
@@ -375,6 +411,10 @@
 ;; Function: egfx-browser-vimium-menu ()
 ;; Open the interactive 1:1 Vimium keybinding cheatsheet & command menu.
 ;;;###autoload (autoload 'egfx-browser-vimium-menu "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-group-menu ()
+;; Open the `transient' sub-menu for creating, organizing, and archiving Tab Groups (`s' / `s-g').
+;;;###autoload (autoload 'egfx-browser-group-menu "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-session-menu ()
 ;; Open the `transient' sub-menu for managing named browser tab sessions.
@@ -704,8 +744,12 @@
 ;; Toggle the floating Browser Hub on the `tabs' section without resizing the page.
 ;;;###autoload (autoload 'egfx-browser-tabs-popover "egfx-browser" nil t)
 ;;
+;; Function: egfx-browser-chrome-layout-set (layout)
+;; Switch `egfx-browser-chrome-layout' live (`topbar', `sidebar', or `minimal').
+;;;###autoload (autoload 'egfx-browser-chrome-layout-set "egfx-browser" nil t)
+;;
 ;; Function: egfx-browser-tab-style-set (style)
-;; Switch `egfx-browser-tab-style' live across all open tabs (`compact', `fixed', `sidebar', `popover', or `none').
+;; Obsolete alias command; prefer `egfx-browser-chrome-layout-set'.
 ;;;###autoload (autoload 'egfx-browser-tab-style-set "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-switch-tab ()
@@ -1203,9 +1247,125 @@
 ;; Return a detached status plist describing `egfx-browser' BUFFER.
 ;;;###autoload (autoload 'egfx-browser-state "egfx-browser" nil nil)
 ;;
-;; Function: egfx-browser-close ()
-;; Close the current `egfx-browser' buffer and release its native WebView.
+;; Function: egfx-browser-close (&optional force)
+;; Close the current `egfx-browser' buffer (protecting Pinned Dock tabs unless FORCE).
 ;;;###autoload (autoload 'egfx-browser-close "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-toggle-mute-buffer (buffer)
+;; Toggle audio mute on browser BUFFER (foreground or background) and return state.
+;;;###autoload (autoload 'egfx-browser-toggle-mute-buffer "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-omni-switcher ()
+;; Open the unified EGAF Omni-Switcher (Tabs + Earlier + Bookmark Tree + Memory) with live preview.
+;;;###autoload (autoload 'egfx-browser-omni-switcher "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-split-view (&optional secondary)
+;; Display SECONDARY (tab buffer or URL) side-by-side in Dual-WebView Split View.
+;;;###autoload (autoload 'egfx-browser-split-view "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-split-toggle ()
+;; Toggle built-in Dual-WebView Split View inside the active browser window.
+;;;###autoload (autoload 'egfx-browser-split-toggle "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-split-swap ()
+;; Swap left and right WebView panes in Split View.
+;;;###autoload (autoload 'egfx-browser-split-swap "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-split-close ()
+;; Exit Dual-WebView Split View, keeping both tabs open in the tab list.
+;;;###autoload (autoload 'egfx-browser-split-close "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-space-list ()
+;; Return ordered list of 3-in-1 Space plists (Tabs + Cookie Profile + Route).
+;;;###autoload (autoload 'egfx-browser-space-list "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-space-create (name &optional profile proxy color)
+;; Create and switch to a new 3-in-1 browser Space NAME.
+;;;###autoload (autoload 'egfx-browser-space-create "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-space-configure (space-id &key label profile proxy color)
+;; Configure 3-in-1 Space SPACE-ID (`:label', `:profile', `:proxy', `:color').
+;;;###autoload (autoload 'egfx-browser-space-configure "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-space-switch (&optional space-id)
+;; Switch active browser Space (Tabs + Cookie Profile + Route) to SPACE-ID.
+;;;###autoload (autoload 'egfx-browser-space-switch "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-group-list ()
+;; Return active tab group plists enriched with member `:buffers' and `:count'.
+;;;###autoload (autoload 'egfx-browser-group-list "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-group-create (title &optional buffers color)
+;; Create a colored tab group TITLE containing BUFFERS (defaults to current tab).
+;;;###autoload (autoload 'egfx-browser-group-create "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-group-add-tab (&optional group-id buffer)
+;; Add browser BUFFER (default active tab) to tab group GROUP-ID.
+;;;###autoload (autoload 'egfx-browser-group-add-tab "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-group-remove-tab (&optional buffer)
+;; Remove browser BUFFER (default active tab) from its tab group.
+;;;###autoload (autoload 'egfx-browser-group-remove-tab "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-group-set-color (group-id color)
+;; Set accent color of tab group GROUP-ID to COLOR (swatch name or `#rrggbb').
+;;;###autoload (autoload 'egfx-browser-group-set-color "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-group-new-tab (group-id &optional url)
+;; Open a new browser tab inside tab group GROUP-ID.
+;;;###autoload (autoload 'egfx-browser-group-new-tab "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-group-toggle-collapse (group-id)
+;; Toggle collapsed state of tab group GROUP-ID and return new boolean state.
+;;;###autoload (autoload 'egfx-browser-group-toggle-collapse "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-group-rename (group-id new-title)
+;; Rename tab group GROUP-ID to NEW-TITLE.
+;;;###autoload (autoload 'egfx-browser-group-rename "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-group-ungroup (group-id)
+;; Dissolve tab group GROUP-ID while keeping all its member tabs open.
+;;;###autoload (autoload 'egfx-browser-group-ungroup "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-group-close (group-id)
+;; Close all member tabs of GROUP-ID and remove the group.
+;;;###autoload (autoload 'egfx-browser-group-close "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-group-archive-to-bookmarks (group-id &optional folder)
+;; Archive all tabs in GROUP-ID into hierarchical bookmark FOLDER and close them.
+;;;###autoload (autoload 'egfx-browser-group-archive-to-bookmarks "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-pinned-reset (&optional buffer)
+;; Navigate pinned BUFFER (default current) back to its anchored home URL.
+;;;###autoload (autoload 'egfx-browser-pinned-reset "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-earlier-archive (&optional buffer)
+;; Move unpinned BUFFER (default current) into the `Earlier' drawer immediately.
+;;;###autoload (autoload 'egfx-browser-earlier-archive "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-earlier-restore (buffer)
+;; Restore BUFFER from the `Earlier' drawer into the active tab workspace.
+;;;###autoload (autoload 'egfx-browser-earlier-restore "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-earlier-clear ()
+;; Close all tabs currently folded into the `Earlier' auto-archive drawer.
+;;;###autoload (autoload 'egfx-browser-earlier-clear "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-bookmark-folders ()
+;; Return sorted list of hierarchical slash-delimited bookmark folder paths.
+;;;###autoload (autoload 'egfx-browser-bookmark-folders "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-bookmark-tree (&optional query)
+;; Return nested hierarchical bookmark folder tree matching optional QUERY.
+;;;###autoload (autoload 'egfx-browser-bookmark-tree "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-bookmark-move-folder (old-folder new-folder)
+;; Move or rename hierarchical bookmark folder OLD-FOLDER (and subfolders) to NEW-FOLDER.
+;;;###autoload (autoload 'egfx-browser-bookmark-move-folder "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-bookmark-open-folder-as-group (folder)
+;; Open all bookmarks inside hierarchical FOLDER as a live colored tab group.
+;;;###autoload (autoload 'egfx-browser-bookmark-open-folder-as-group "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-close-all (&optional include-pinned)
 ;; Close all live `egfx-browser' buffers (preserving pinned unless forced).
@@ -1247,9 +1407,14 @@
                                 (file-exists-p (expand-file-name "egfx-browser.elc" dir))))
                    (throw 'found sub))))))))
     (when lisp-dir
-      (add-to-list 'load-path lisp-dir))))
+      (add-to-list 'load-path lisp-dir)))
+  ;; Invalidate stale Emacs 31 `load-path-filter-cache-directory-files' caches
+  ;; so newly added sibling `lisp/*.el' modules always resolve cleanly.
+  (when (bound-and-true-p load-path-filter--cache)
+    (set 'load-path-filter--cache nil)))
 
 (require 'egfx)
+(require 'egaf)
 (require 'egfx-browser-backend)
 (require 'egfx-browser-store)
 (require 'egfx-browser-popup)
@@ -1266,6 +1431,7 @@
 (require 'egfx-browser-hints)
 (require 'egfx-browser-enhance)
 (require 'egfx-browser-devtools)
+(require 'egfx-browser-shell)
 (require 'egfx-browser-integrations)
 (require 'egfx-browser-start)
 (require 'egfx-browser-app)

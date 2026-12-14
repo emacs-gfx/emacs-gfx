@@ -15,6 +15,8 @@
 (require 'egfx-occlusion)
 (require 'egfx-input)
 
+(declare-function egfx--native-sync-batch-begin "egfx-core" ())
+(declare-function egfx--native-sync-batch-end "egfx-core" ())
 (declare-function egfx--native-surface-configure "egfx-core"
                   (handle window-id title outer-x outer-y content-w content-h is-child
                           x y w h clip-x clip-y clip-w clip-h visible
@@ -226,24 +228,31 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
 
 (defun egfx--sync-pass (target)
   "Execute one synchronization pass for TARGET (surface, buffer, window, or all)."
-  (cond
-   ((egfx-surface-p target)
-    (ignore-errors (egfx--sync-one target)))
-   ((bufferp target)
-    (dolist (s (copy-sequence egfx--surfaces))
-      (when (eq (egfx--anchor-live-buffer (egfx-surface-anchor s)) target)
-        (ignore-errors (egfx--sync-one s)))))
-   ((windowp target)
-    (let ((buf (and (window-live-p target) (window-buffer target))))
-      (dolist (s (copy-sequence egfx--surfaces))
-        (let ((a (egfx-surface-anchor s)))
-          (when (or (eq (and a (egfx--anchor-window a)) target)
-                    (and buf (eq (egfx--anchor-live-buffer a) buf)))
-            (ignore-errors (egfx--sync-one s)))))))
-   (t
-    (dolist (s (copy-sequence egfx--surfaces))
-      (when (egfx-surface-anchor s)
-        (ignore-errors (egfx--sync-one s)))))))
+  (let ((batched (and (fboundp 'egfx--native-sync-batch-begin)
+                      (fboundp 'egfx--native-sync-batch-end))))
+    (when batched
+      (egfx--native-sync-batch-begin))
+    (unwind-protect
+        (cond
+         ((egfx-surface-p target)
+          (ignore-errors (egfx--sync-one target)))
+         ((bufferp target)
+          (dolist (s (copy-sequence egfx--surfaces))
+            (when (eq (egfx--anchor-live-buffer (egfx-surface-anchor s)) target)
+              (ignore-errors (egfx--sync-one s)))))
+         ((windowp target)
+          (let ((buf (and (window-live-p target) (window-buffer target))))
+            (dolist (s (copy-sequence egfx--surfaces))
+              (let ((a (egfx-surface-anchor s)))
+                (when (or (eq (and a (egfx--anchor-window a)) target)
+                          (and buf (eq (egfx--anchor-live-buffer a) buf)))
+                  (ignore-errors (egfx--sync-one s)))))))
+         (t
+          (dolist (s (copy-sequence egfx--surfaces))
+            (when (egfx-surface-anchor s)
+              (ignore-errors (egfx--sync-one s))))))
+      (when batched
+        (egfx--native-sync-batch-end)))))
 
 (defun egfx--sync (&optional target)
   "Synchronize mounted internal surfaces with Emacs window geometry."

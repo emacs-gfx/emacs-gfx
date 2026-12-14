@@ -1,0 +1,5450 @@
+;;; egfx-browser-shell.el --- EGAF 120 FPS native-styled multi-tab shell, Omni-Switcher & Split View -*- lexical-binding: t; -*-
+
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Commentary:
+;; Hardware-accelerated 120 FPS GPU browser shell for `egfx-browser' built on
+;; `egaf' while faithfully preserving `egfx-browser''s crisp Emacs-native
+;; architectural dark-slate aesthetic, frame font stack, full-size icons, real
+;; cached 16x16 website favicons, and 100% of original toolbar badges/controls:
+;;   1. Fluid 3-State Adaptive Chrome (`topbar' 40px single-row toolbar with
+;;      live WebView hover thumbnail preview cards, `sidebar' 260px full-height
+;;      rail with 0px top bar on wide windows, and `drawer' floating child-frame
+;;      overlay on `< 900px' Emacs split windows so pages never squish).
+;;   2. Zero-Effort Butler UI: 4-column Pinned Dock with real favicons,
+;;      home-URL reset, and 1-click audio badge mute; colored Auto-Stack & named
+;;      groups with 1-click collapse and archive-to-bookmarks; quiet `Earlier'
+;;      auto-archive drawer; middle-click close & right-click context menu; and
+;;      3-in-1 Space switcher footer (Tabs + Cookie Profile + Route).
+;;   3. Unified In-Card EGAF Omni-Switcher (`egfx-browser-omni-switcher') with
+;;      direct in-card typing + native OS IME (zero bottom minibuffer split),
+;;      searching open tabs, `Earlier' drawer, hierarchical bookmark folders,
+;;      and FTS5 full-text page memory with a live WebView snapshot preview.
+;;   4. Built-in Dual-WebView Split View (`egfx-browser-split-view',
+;;      `egfx-browser-split-toggle', `egfx-browser-split-swap',
+;;      `egfx-browser-split-close') mounting two native WebViews side-by-side.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'subr-x)
+(require 'egfx)
+(require 'egaf)
+(require 'egfx-browser-backend)
+(require 'egfx-browser-store)
+(require 'egfx-browser-popup)
+(require 'egfx-browser-downloads)
+(require 'egfx-browser-privacy)
+(require 'egfx-browser-favicon)
+(require 'egfx-browser-session)
+(require 'egfx-browser-tabs)
+(require 'egfx-browser-hub)
+(require 'egfx-browser-enhance)
+(require 'egfx-browser-devtools)
+
+(defvar egfx-browser--can-back)
+(defvar egfx-browser--can-forward)
+(defvar egfx-browser--show-header-line)
+(defvar egfx-browser--pip-frame)
+(defvar egfx-browser--pip-buffer)
+(defvar egfx-browser--url)
+(defvar egfx-browser--title)
+(defvar egfx-browser--private)
+(defvar egfx-browser--profile-name)
+(defvar egfx-browser--profile-dir)
+(defvar egfx-browser--loading)
+(defvar egfx-browser--progress)
+(defvar egfx-browser--playing-audio)
+(defvar egfx-browser--muted)
+(defvar egfx-browser--pinned)
+(defvar egfx-browser--suspended)
+(defvar egfx-browser--pending-load)
+(defvar egfx-browser--passthrough)
+(defvar egfx-browser--web-focused)
+(defvar egfx-browser--input-active)
+(defvar egfx-browser--reader-active)
+(defvar egfx-browser--syscall-recording)
+(defvar egfx-browser--need-human)
+(defvar egfx-browser--act-msg)
+(defvar egfx-browser--hover-url)
+(defvar egfx-browser--last-error)
+(defvar egfx-browser--zoom)
+(defvar egfx-browser--find-query)
+(defvar egfx-browser--find-found)
+(defvar egfx-browser--find-count)
+(defvar egfx-browser--find-index)
+(defvar egfx-browser--find-case-sensitive)
+(defvar egfx-browser-auto-focus)
+(defvar egfx-browser-home-url)
+(defvar egfx-browser-active-profile)
+(defvar egfx-browser-proxy)
+(defvar egfx-browser-adblock-enabled)
+(defvar egfx-browser-font-latin)
+(defvar egfx-browser-font-cjk)
+(defvar egfx-browser-chrome-layout)
+(defvar egfx-browser-topbar-height)
+(defvar egfx-browser-tab-max-width)
+(defvar egfx-browser-pinned-tab-style)
+(defvar egfx-browser-sidebar-width)
+(defvar egfx-browser-sidebar-side)
+(defvar egfx-browser-chrome-theme)
+(defvar egfx-browser-show-favicons)
+(defvar egfx-browser-show-load-progress)
+
+(declare-function egfx-browser--all-buffers "egfx-browser-app" (&optional all-spaces))
+(declare-function egfx-browser--header-line "egfx-browser-app" ())
+(declare-function egfx-browser--canvas-of "egfx-browser-app" (buffer))
+(declare-function egfx-browser--short-host "egfx-browser-app" (url))
+(declare-function egfx-browser--security-state "egfx-browser-app" ())
+(declare-function egfx-browser--keep-alive-p "egfx-browser-app" (&optional buf))
+(declare-function egfx-browser--mount-in-window "egfx-browser-app" (buf win))
+(declare-function egfx-browser--refresh-all-chrome "egfx-browser-app" ())
+(declare-function egfx-browser-state "egfx-browser-app" (&optional buffer))
+(declare-function egfx-browser-open "egfx-browser-app" (&optional url-or-query other-window))
+(declare-function egfx-browser--open-with-options "egfx-browser-app" (url-or-query &rest args))
+(declare-function egfx-browser-goto "egfx-browser-app" (url-or-query))
+(declare-function egfx-browser-edit-url "egfx-browser-app" ())
+(declare-function egfx-browser-back "egfx-browser-app" ())
+(declare-function egfx-browser-forward "egfx-browser-app" ())
+(declare-function egfx-browser-reload "egfx-browser-app" (&optional bypass-cache))
+(declare-function egfx-browser-stop "egfx-browser-app" ())
+(declare-function egfx-browser-close "egfx-browser-app" (&optional force))
+(declare-function egfx-browser-focus-emacs "egfx-browser-app" ())
+(declare-function egfx-browser-toggle-mute "egfx-browser-app" ())
+(declare-function egfx-browser-toggle-mute-buffer "egfx-browser-app" (buffer))
+(declare-function egfx-browser-duplicate "egfx-browser-app" ())
+(declare-function egfx-browser-suspend "egfx-browser-app" ())
+(declare-function egfx-browser--suspend-buffer "egfx-browser-app" (buf))
+(declare-function egfx-browser--toggle-pin-buffer "egfx-browser-app" (buf))
+(declare-function egfx-browser-screenshot "egfx-browser-devtools"
+                  (&optional file full-page callback))
+(declare-function egfx-browser-zoom-reset "egfx-browser-app" ())
+(declare-function egfx-browser-find-next "egfx-browser-app" ())
+(declare-function egfx-browser-find-clear "egfx-browser-app" ())
+(declare-function egfx-browser-page-info "egfx-browser-app" ())
+(declare-function egfx-browser-tab-resolve-activity "egfx-browser-app" (&optional buffer))
+(declare-function egfx-browser-syscall-record "egfx-browser-app" ())
+(declare-function egfx-browser-keep-alive-toggle "egfx-browser-app" ())
+(declare-function egfx-browser-remote-ports "egfx-browser-app" ())
+(declare-function egfx-browser-reader-mode "egfx-browser-enhance" (&optional to-buffer))
+(declare-function egfx-browser-font-toggle "egfx-browser-enhance" (&optional global))
+(declare-function egfx-browser--font-override-effective "egfx-browser-enhance" (&optional buf))
+(declare-function egfx-browser-adblock-toggle-site "egfx-browser-privacy" ())
+(declare-function egfx-browser--adblock-site-allowed-p "egfx-browser-privacy" (url &optional profile-dir))
+(declare-function egfx-browser-downloads "egfx-browser-downloads" (&optional full-buffer))
+(declare-function egfx-browser-download-list "egfx-browser-downloads" ())
+(declare-function egfx-browser-download-cancel "egfx-browser-downloads" (id))
+(declare-function egfx-browser-download-clear "egfx-browser-downloads" ())
+(declare-function egfx-browser--downloads-active-summary "egfx-browser-downloads" ())
+(declare-function egfx-browser--downloads-progress-text "egfx-browser-downloads" (rec))
+(declare-function egfx-browser--downloads-tramp-or-local-path "egfx-browser-downloads" (rec))
+(declare-function egfx-browser-bookmarks "egfx-browser-library" (&optional full-buffer))
+(declare-function egfx-browser-history "egfx-browser-library" (&optional full-buffer))
+(declare-function egfx-browser-bookmark-toggle "egfx-browser-library" (&optional edit))
+(declare-function egfx-browser-bookmark-open-folder-as-group "egfx-browser-library" (folder))
+(declare-function egfx-browser--omnibar-relative-time "egfx-browser-omnibar" (ts))
+(declare-function egfx-browser--info-card-close "egfx-browser-popup" ())
+(declare-function egfx-browser--session-toast-close "egfx-browser-popup" (&optional suppress-flush))
+(declare-function egfx-browser-menu "egfx-browser-menu" ())
+(declare-function egfx-browser-group-menu "egfx-browser-menu" ())
+(declare-function egfx-browser--menu-view-data "egfx-browser-menu" (view &optional buf))
+(declare-function egfx-browser--menu-all-search-items "egfx-browser-menu" (&optional buf))
+(declare-function egfx-browser-group-add-tab "egfx-browser-tabs" (&optional group-id buffer))
+(declare-function egfx-browser-group-remove-tab "egfx-browser-tabs" (&optional buffer))
+(declare-function egfx-browser-group-set-color "egfx-browser-tabs" (group-id color))
+(declare-function egfx-browser-group-new-tab "egfx-browser-tabs" (group-id &optional url))
+(declare-function egfx-browser--client-memory-search-fast "egfx-browser-client"
+                  (query &optional limit))
+(declare-function egfx-browser--client-remote-entry-for "egfx-browser-client"
+                  (profile-name &optional session-id))
+(declare-function egfx-browser--start-page-url-p "egfx-browser-start" (url))
+
+;; ---------------------------------------------------------------------------
+;; Public Shell Customization (Zero `-mode' Suffixes)
+;; ---------------------------------------------------------------------------
+
+(defcustom egfx-browser-chrome-engine 'egaf
+  "Rendering engine used for `egfx-browser' tab chrome and command palette.
+- `egaf': 120 FPS hardware-accelerated EGAF GPU fluid shell on GUI frames
+  (falls back automatically to `text' on TTY terminals).
+- `text': Classic Emacs character `header-line', side-window, and `transient'."
+  :type '(choice (const :tag "EGAF 120 FPS GPU fluid shell (default)" egaf)
+                 (const :tag "Classic Emacs text chrome" text))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (fboundp 'egfx-browser--shell-sync)
+           (egfx-browser--shell-sync t)))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-narrow-drawer-threshold 900
+  "Window pixel width below which the sidebar opens as an overlay drawer.
+Prevents side-by-side Emacs code + browser splits from squeezing web pages."
+  :type 'integer
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-hover-preview t
+  "When non-nil, hovering inactive top-bar tabs shows a live page preview card."
+  :type 'boolean
+  :group 'egfx-browser)
+
+;; ---------------------------------------------------------------------------
+;; Internal Shell, Drawer, Preview, Omni-Switcher & Split-View State
+;; ---------------------------------------------------------------------------
+
+(defvar egfx-browser--force-egaf-shell nil
+  "When bound non-nil in headless ERT tests, activates the EGAF shell on `'mock'.")
+
+(defvar egfx-browser--shell-sidebar-expanded nil
+  "Non-nil when the EGAF vertical sidebar / floating drawer is toggled open.")
+
+(defvar egfx-browser--shell-earlier-expanded nil
+  "Non-nil when the bottom `Earlier' auto-archive drawer is expanded.")
+
+(defvar egfx-browser--shell-app nil
+  "Persistent mounted `egaf-app' rendering the active browser chrome.")
+
+(defvar egfx-browser--shell-buffer nil
+  "Internal hidden buffer hosting `egfx-browser--shell-app'.")
+
+(defvar egfx-browser--shell-last-style-sig nil
+  "Cached `(FONT-STACK BASE-SZ PALETTE)' signature synced into live EGAF apps.")
+
+(defvar egfx-browser--drawer-frame nil
+  "Hide-and-reuse floating `child-frame' for `< 900px' narrow overlay drawer.")
+
+(defvar egfx-browser--drawer-app nil
+  "Mounted `egaf-app' inside `egfx-browser--drawer-frame'.")
+
+(defvar egfx-browser--preview-frame nil
+  "Hide-and-reuse floating `child-frame' for top-bar tab hover preview cards.")
+
+(defvar egfx-browser--preview-app nil
+  "Mounted `egaf-app' inside `egfx-browser--preview-frame'.")
+
+(defvar egfx-browser--preview-timer nil
+  "Debounce timer triggering top-bar tab hover preview cards.")
+
+(defvar egfx-browser--preview-hide-timer nil
+  "Short grace timer hiding the hover preview card when pointer leaves.")
+
+(defvar egfx-browser--omni-frame nil
+  "Hide-and-reuse centered floating `child-frame' for `egfx-browser-omni-switcher'.")
+
+(defvar egfx-browser--omni-app nil
+  "Mounted `egaf-app' driving `egfx-browser-omni-switcher'.")
+
+(defvar egfx-browser--omni-open-p nil
+  "Non-nil while the floating Omni-Switcher card is visible.")
+
+(defvar egfx-browser--omni-parent-frame nil
+  "Parent Emacs frame saved when `egfx-browser-omni-switcher' opens.")
+
+(defvar egfx-browser--omni-source-window nil
+  "Browser window saved when `egfx-browser-omni-switcher' opens.")
+
+(defvar egfx-browser--info-egaf-frame nil
+  "Hide-and-reuse centered floating `child-frame' for EGAF Page Info card.")
+
+(defvar egfx-browser--info-egaf-app nil
+  "Mounted `egaf-app' driving the EGAF Page Info card.")
+
+(defvar egfx-browser--info-egaf-open-p nil
+  "Non-nil while the EGAF Page Info card is visible.")
+
+(defvar egfx-browser--info-egaf-parent nil
+  "Parent Emacs frame saved when the EGAF Page Info card opens.")
+
+(defvar egfx-browser--info-egaf-source-window nil
+  "Browser window saved when the EGAF Page Info card opens.")
+
+(defvar egfx-browser--info-egaf-emulation-map nil
+  "Top-priority keymap active while the EGAF Page Info card is open.")
+
+(defvar egfx-browser--info-egaf-emulation-alist nil
+  "Emulation alist `(egfx-browser--info-egaf-open-p . MAP)' at top priority.")
+
+(defvar egfx-browser--toast-egaf-frame nil
+  "Hide-and-reuse top-right `child-frame' for EGAF Session Restore Toast.")
+
+(defvar egfx-browser--toast-egaf-app nil
+  "Mounted `egaf-app' driving the EGAF Session Restore Toast.")
+
+(defvar egfx-browser--toast-egaf-open-p nil
+  "Non-nil while the EGAF Session Restore Toast is visible.")
+
+(defvar egfx-browser--toast-egaf-timer nil
+  "Auto-dismiss timer for the EGAF Session Restore Toast.")
+
+(defvar egfx-browser--toast-egaf-anchor-window nil
+  "Anchor browser window for positioning the EGAF Session Restore Toast.")
+
+(defvar egfx-browser--cmd-egaf-frame nil
+  "Hide-and-reuse centered floating `child-frame' for the EGAF Command Palette.")
+
+(defvar egfx-browser--cmd-egaf-app nil
+  "Mounted `egaf-app' driving the EGAF GPU Command Palette.")
+
+(defvar egfx-browser--cmd-egaf-open-p nil
+  "Non-nil while the EGAF GPU Command Palette is visible.")
+
+(defvar egfx-browser--cmd-egaf-parent nil
+  "Parent Emacs frame saved when the EGAF Command Palette opens.")
+
+(defvar egfx-browser--cmd-egaf-source-window nil
+  "Browser window saved when the EGAF Command Palette opens.")
+
+(defvar egfx-browser--cmd-egaf-source-buffer nil
+  "Browser buffer saved when the EGAF Command Palette opens.")
+
+(defvar egfx-browser--cmd-egaf-emulation-map nil
+  "Top-priority keymap active while the EGAF Command Palette is open.")
+
+(defvar egfx-browser--cmd-egaf-emulation-alist nil
+  "Emulation alist `(egfx-browser--cmd-egaf-open-p . MAP)' at top priority.")
+
+(defvar egfx-browser--modal-scrim-canvas nil
+  "Reusable transparent GPU backdrop scrim dimmed beneath centered modals.")
+
+(defvar egfx-browser--modal-scrim-buffer nil
+  "Internal hidden buffer hosting `egfx-browser--modal-scrim-canvas'.")
+
+(defconst egfx-browser--modal-scrim-dark-alpha 0.44
+  "Subtle backdrop dimming opacity beneath centered modals in dark themes.")
+
+(defconst egfx-browser--modal-scrim-light-alpha 0.24
+  "Subtle backdrop dimming opacity beneath centered modals in light themes.")
+
+(defconst egfx-browser--modal-scrim-z-index 250
+  "GPU layer z-index placing the modal scrim above WebView and chrome bars.")
+
+(defvar egfx-browser--split-secondary-buffer nil
+  "Secondary `egfx-browser-mode' buffer paired side-by-side in Split View.")
+
+(defvar egfx-browser--split-ratio 0.5
+  "Horizontal fraction `(0.25..0.75)' allocated to the left Split View pane.")
+
+(defvar egfx-browser--split-focused-pane 'primary
+  "Currently active pane symbol in Split View (`primary' or `secondary').")
+
+(defvar egfx-browser--thumb-timers (make-hash-table :test #'eq)
+  "Per-buffer debounce timers scheduling async WebView PNG thumbnail snapshots.")
+
+(defvar egfx-browser--shell-sync-timer nil
+  "Coalesced 0ms timer synchronizing EGAF shell and WebView geometry.")
+
+(defvar egfx-browser--drag-tab-state nil
+  "Active horizontal top-bar drag state `(:buf BUF :start-x X)' or nil.")
+
+;; ---------------------------------------------------------------------------
+;; Emacs Frame Font Stack & 1:1 Original `egfx-browser--chrome-palette' Bridge
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--shell-effective-topbar-height ()
+  "Return effective top-bar pixel height honoring `egfx-browser-topbar-height'."
+  (let ((h (or (and (boundp 'egfx-browser-topbar-height)
+                    egfx-browser-topbar-height)
+               40)))
+    (max 24 (min 72 (if (integerp h) h 40)))))
+
+(defun egfx-browser--shell-effective-sidebar-width (&optional frame)
+  "Return effective sidebar pixel width honoring `egfx-browser-sidebar-width'.
+Integers >= 80 are logical pixels; legacy integers < 80 are character columns."
+  (let* ((f (if (and (framep frame) (frame-live-p frame)) frame (selected-frame)))
+         (cw (max 7 (or (ignore-errors (frame-char-width f)) 9)))
+         (pref (and (boundp 'egfx-browser-sidebar-width)
+                    (integerp egfx-browser-sidebar-width)
+                    (> egfx-browser-sidebar-width 0)
+                    egfx-browser-sidebar-width)))
+    (cond
+     ((null pref) 260)
+     ((< pref 80) (max 180 (min 420 (* pref cw))))
+     (t (max 180 (min 420 pref))))))
+
+(defun egfx-browser--shell-font-spec (&optional frame)
+  "Return `(FONT-STACK . BASE-PX)' matching FRAME's real Latin + CJK fonts."
+  (let* ((f (if (and (framep frame) (frame-live-p frame)) frame (selected-frame)))
+         (def-fam (let ((v (and (facep 'default)
+                                (ignore-errors (face-attribute 'default :family f t)))))
+                    (and (stringp v)
+                         (not (string-empty-p v))
+                         (not (string= v "unspecified"))
+                         v)))
+         (latin (or def-fam
+                    (and (boundp 'egfx-browser-font-latin)
+                         (stringp egfx-browser-font-latin)
+                         (not (string-empty-p egfx-browser-font-latin))
+                         egfx-browser-font-latin)))
+         (cjk-live (when (and (display-graphic-p f) (fboundp 'font-at))
+                     (ignore-errors
+                       (let ((cf (font-get (font-at 0 nil "中") :family)))
+                         (cond ((symbolp cf) (symbol-name cf))
+                               ((stringp cf) cf))))))
+         (cjk-cfg (and (boundp 'egfx-browser-font-cjk)
+                       (stringp egfx-browser-font-cjk)
+                       (not (string-empty-p egfx-browser-font-cjk))
+                       egfx-browser-font-cjk))
+         (parts nil)
+         (raw-ht (and (facep 'default)
+                      (ignore-errors (face-attribute 'default :height f t))))
+         (base-px (if (and (integerp raw-ht) (> raw-ht 60))
+                      (max 12.5 (min 16.0 (/ (float raw-ht) 10.0)))
+                    13.5)))
+    (dolist (cand (list latin cjk-live cjk-cfg "LXGW WenKai" "PingFang SC"))
+      (when (and (stringp cand)
+                 (not (string-empty-p (string-trim cand)))
+                 (not (member (string-trim cand) parts)))
+        (push (string-trim cand) parts)))
+    (cons (string-join (nreverse parts) ", ") base-px)))
+
+(defun egfx-browser--shell-theme-tokens (&optional frame)
+  "Build refined, theme-adaptive EGAF style tokens harmonized with FRAME."
+  (let* ((pframe (or (and (framep frame) (frame-live-p frame)
+                          (not (frame-parent frame)) frame)
+                     (let ((sf (selected-frame)))
+                       (or (frame-parent sf) sf))))
+         (pal (egfx-browser--chrome-palette pframe))
+         (fspec (egfx-browser--shell-font-spec pframe))
+         (fstack (car fspec))
+         (base-px (cdr fspec))
+         (dark-p (plist-get pal :dark))
+         (explicit-theme (and (boundp 'egfx-browser-chrome-theme)
+                              (memq egfx-browser-chrome-theme '(dark light chrome))))
+         (host-bg (if explicit-theme
+                      (or (plist-get pal :toolbar-bg) (if dark-p "#202124" "#f1f3f5"))
+                    (let ((v (and (facep 'default)
+                                  (ignore-errors (face-background 'default pframe t)))))
+                      (if (and (stringp v) (string-match-p "\\`#[0-9a-fA-F]\\{6\\}\\'" v))
+                          v
+                        (if dark-p "#263238" "#f8fafc")))))
+         (fg (or (plist-get pal :fg) (if dark-p "#f1f3f4" "#1f2328")))
+         (fgm (or (plist-get pal :fg-muted) (if dark-p "#c4c7cc" "#424a53")))
+         (fgd (or (plist-get pal :fg-dim) (if dark-p "#8e99a2" "#656d76")))
+         ;; Calm recessed chrome bar derived seamlessly from Emacs host `bg'.
+         (tbg (if dark-p
+                  (egfx-browser--color-blend host-bg "#0b1014" 0.32)
+                (egfx-browser--color-blend host-bg "#0f172a" 0.055)))
+         ;; Elevated matte active tab & selected row — lifted gently above `tbg'.
+         (act-bg (if dark-p
+                     (egfx-browser--color-blend host-bg fg 0.09)
+                   "#ffffff"))
+         ;; Soft translucent hover/chip/hairline surfaces (zero harsh chalk outlines).
+         (surf2 (egaf-color-alpha fg (if dark-p 0.065 0.055)))
+         (hbg (egaf-color-alpha fg (if dark-p 0.10 0.085)))
+         (pbg (if dark-p
+                  (egfx-browser--color-blend host-bg fg 0.06)
+                "#ffffff"))
+         (sunken-bg (if dark-p
+                        (egfx-browser--color-blend tbg "#000000" 0.16)
+                      "#ffffff"))
+         (bdr-sub (egaf-color-alpha fg (if dark-p 0.08 0.10)))
+         (bdr (egaf-color-alpha fg (if dark-p 0.14 0.16)))
+         (bdr-modal (egaf-color-alpha fg (if dark-p 0.22 0.20)))
+         (acc (or (plist-get pal :accent) (if dark-p "#8ab4f8" "#1a73e8")))
+         (acc-fg (egfx-browser--contrast-fg acc))
+         ;; Tasteful elevated primary action button (calm contrast, never glaring).
+         (cta-bg (if dark-p
+                     (egfx-browser--color-blend host-bg fg 0.19)
+                   (egfx-browser--color-blend host-bg fg 0.84)))
+         (cta-hov (if dark-p
+                      (egfx-browser--color-blend host-bg fg 0.27)
+                    (egfx-browser--color-blend host-bg fg 0.94)))
+         (cta-fg (if dark-p fg "#ffffff"))
+         (warn (or (plist-get pal :warn) (if dark-p "#fbbf24" "#b45309")))
+         (ok (or (plist-get pal :ok) (if dark-p "#4ade80" "#15803d")))
+         (err (or (plist-get pal :err) (if dark-p "#f87171" "#dc2626")))
+         (priv (or (plist-get pal :priv) (if dark-p "#c084fc" "#7c3aed"))))
+    (list :dark dark-p
+          :font-sans fstack
+          :font-mono fstack
+          :shell-base-px base-px
+          :bg tbg
+          :surface tbg
+          :surface-chrome tbg
+          :surface-elevated act-bg
+          :surface-2 surf2
+          :surface-hover hbg
+          :surface-active act-bg
+          :pill-bg pbg
+          :input-bg sunken-bg
+          :border bdr
+          :border-chrome bdr-sub
+          :border-subtle bdr-sub
+          :border-strong bdr-modal
+          :border-modal bdr-modal
+          :border-focus (egaf-color-alpha acc 0.55)
+          :text fg
+          :text-secondary fgm
+          :text-muted fgd
+          :text-subtle fgd
+          :accent acc
+          :accent-text acc-fg
+          :cta-bg cta-bg
+          :cta-hover cta-hov
+          :cta-text cta-fg
+          :warning warn
+          :success ok
+          :danger err
+          :priv priv
+          :radius-xs 2.0
+          :radius-sm 3.0
+          :radius-md 4.0
+          :radius-lg 6.0
+          :radius-control 3.0
+          :radius-card 6.0
+          :radius-badge 3.0)))
+
+(defun egfx-browser--shell-sync-app-styles (&optional frame)
+  "Synchronize ALL live EGAF browser apps & child-frames with FRAME theme."
+  (let ((toks (egfx-browser--shell-theme-tokens frame)))
+    (unless (equal toks egfx-browser--shell-last-style-sig)
+      (setq egfx-browser--shell-last-style-sig toks)
+      (let ((cbg (plist-get toks :surface-chrome))
+            (cfg (plist-get toks :text)))
+        (dolist (f (list egfx-browser--drawer-frame
+                         egfx-browser--preview-frame
+                         egfx-browser--omni-frame
+                         egfx-browser--info-egaf-frame
+                         egfx-browser--toast-egaf-frame
+                         egfx-browser--cmd-egaf-frame))
+          (when (and (framep f) (frame-live-p f))
+            (ignore-errors
+              (modify-frame-parameters
+               f `((background-color . ,cbg)
+                   (foreground-color . ,cfg)))))))
+      (dolist (a (list egfx-browser--shell-app
+                       egfx-browser--drawer-app
+                       egfx-browser--preview-app
+                       egfx-browser--omni-app
+                       egfx-browser--info-egaf-app
+                       egfx-browser--toast-egaf-app
+                       egfx-browser--cmd-egaf-app))
+        (when (egaf-live-p a)
+          (egaf-set-style a :palette 'emacs :overrides toks)
+          (ignore-errors (egaf-update a :rev #'1+))
+          (ignore-errors (egaf-refresh a))))
+      (when (fboundp 'egfx-browser--modal-scrim-sync)
+        (egfx-browser--modal-scrim-sync)))))
+
+;; ---------------------------------------------------------------------------
+;; Pure 3-State Shell & Dual-WebView Split Geometry Engine
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--shell-active-p (&optional window)
+  "Return non-nil when the EGAF 120 FPS GPU chrome shell should drive WINDOW."
+  (and (eq egfx-browser-chrome-engine 'egaf)
+       (or egfx-browser--force-egaf-shell
+           (let ((f (if (window-live-p window)
+                        (window-frame window)
+                      (selected-frame))))
+             (and (not noninteractive)
+                  (display-graphic-p f)
+                  (egfx-available-p 'native-gpu f))))
+       t))
+
+(defun egfx-browser--shell-sidebar-open-p ()
+  "Return non-nil when the EGAF sidebar or narrow floating drawer is open."
+  (or egfx-browser--shell-sidebar-expanded
+      (eq (egfx-browser--effective-chrome-layout) 'sidebar)))
+
+(defun egfx-browser--window-divider-insets (win)
+  "Return `(DIV-VIS-R . HIT-R)' preserving Emacs right-neighbor resize border."
+  (if (not (window-live-p win))
+      (cons 0 0.0)
+    (let* ((frame (window-frame win))
+           (edges (window-inside-pixel-edges win))
+           (p-edges (window-pixel-edges win))
+           (out-r (max 0 (- (nth 2 p-edges) (nth 2 edges))))
+           (has-right-neighbor (not (window-at-side-p win 'right)))
+           (cw (max 4 (or (ignore-errors (frame-char-width frame)) 7)))
+           (need-div (and has-right-neighbor (< out-r 5)))
+           (div-r (if (and need-div (= out-r 0)) 1 0))
+           (hit-r (if need-div
+                      (float (min (1- cw) (max 0 (- 6 out-r div-r))))
+                    0.0)))
+      (cons div-r hit-r))))
+
+(cl-defun egfx-browser--compute-shell-geometry
+    (win-x win-y win-w win-h
+     &key (show-chrome t) sidebar-open split-active (split-ratio 0.5)
+          (right-div 0) (right-hit 0.0))
+  "Compute deterministic 3-state fluid chrome and Split-View pixel rects.
+Returns plist with `:mode' (`topbar', `sidebar', `drawer', or `none'),
+`:chrome-rect', `:drawer-rect', `:content-rect', `:primary-rect',
+`:secondary-rect', `:primary-hit-r', and `:secondary-hit-r'."
+  (let* ((top-h (egfx-browser--shell-effective-topbar-height))
+         (sb-w (egfx-browser--shell-effective-sidebar-width))
+         (right-side-p (and (boundp 'egfx-browser-sidebar-side)
+                            (eq egfx-browser-sidebar-side 'right)))
+         (narrow-th (max 560 (or egfx-browser-narrow-drawer-threshold 900)))
+         (usable-w (max 1 (- win-w right-div)))
+         (usable-h (max 1 win-h))
+         (mode (cond
+                ((not show-chrome) 'none)
+                ((and sidebar-open (>= win-w narrow-th)) 'sidebar)
+                (sidebar-open 'drawer)
+                (t 'topbar)))
+         (eff-sb-w (min sb-w (max 1 (- usable-w 120))))
+         (eff-dr-w (min 268 (max 190 (- usable-w 36))))
+         (chrome-rect
+          (pcase mode
+            ('none nil)
+            ('sidebar (if right-side-p
+                          (list (+ win-x (- usable-w eff-sb-w)) win-y eff-sb-w usable-h)
+                        (list win-x win-y eff-sb-w usable-h)))
+            (_ (list win-x win-y usable-w (min top-h (max 1 (- usable-h 40)))))))
+         (drawer-rect
+          (when (eq mode 'drawer)
+            (if right-side-p
+                (list (+ win-x (- usable-w eff-dr-w)) win-y eff-dr-w usable-h)
+              (list win-x win-y eff-dr-w usable-h))))
+         (content-rect
+          (pcase mode
+            ('none (list win-x win-y usable-w usable-h))
+            ('sidebar
+             (let ((cw (nth 2 chrome-rect)))
+               (if right-side-p
+                   (list win-x win-y (max 1 (- usable-w cw)) usable-h)
+                 (list (+ win-x cw) win-y (max 1 (- usable-w cw)) usable-h))))
+            (_
+             (let ((ch (nth 3 chrome-rect)))
+               (list win-x (+ win-y ch) usable-w (max 1 (- usable-h ch)))))))
+         (cx (nth 0 content-rect))
+         (cy (nth 1 content-rect))
+         (cw (nth 2 content-rect))
+         (ch (nth 3 content-rect))
+         (ratio (max 0.25 (min 0.75 (float (or split-ratio 0.5)))))
+         (can-split (and split-active (>= cw 320)))
+         (gap 2)
+         (left-w (if can-split
+                     (max 140 (min (- cw 140 gap) (round (* (- cw gap) ratio))))
+                   cw))
+         (right-w (if can-split (max 1 (- cw left-w gap)) 0))
+         (primary-rect (list cx cy left-w ch))
+         (secondary-rect (when can-split
+                           (list (+ cx left-w gap) cy right-w ch))))
+    (list :mode mode
+          :chrome-rect chrome-rect
+          :drawer-rect drawer-rect
+          :content-rect content-rect
+          :primary-rect primary-rect
+          :secondary-rect secondary-rect
+          :primary-hit-r (if can-split 0.0 right-hit)
+          :secondary-hit-r (if can-split right-hit 0.0))))
+
+(defun egfx-browser--primary-browser-window (&optional frame)
+  "Return the active visible window displaying an `egfx-browser-mode' buffer."
+  (let* ((f (or frame
+                (and egfx-browser--omni-open-p
+                     (frame-live-p egfx-browser--omni-parent-frame)
+                     egfx-browser--omni-parent-frame)
+                (selected-frame)))
+         (pip-f (and (boundp 'egfx-browser--pip-frame) egfx-browser--pip-frame))
+         (sel (selected-window)))
+    (cond
+     ((and (window-live-p sel)
+           (eq (window-frame sel) f)
+           (not (eq f pip-f))
+           (with-current-buffer (window-buffer sel)
+             (derived-mode-p 'egfx-browser-mode)))
+      sel)
+     ((and (window-live-p egfx-browser--last-browser-window)
+           (eq (window-frame egfx-browser--last-browser-window) f)
+           (not (eq f pip-f))
+           (with-current-buffer (window-buffer egfx-browser--last-browser-window)
+             (derived-mode-p 'egfx-browser-mode)))
+      egfx-browser--last-browser-window)
+     (t
+      (cl-find-if
+       (lambda (w)
+         (and (window-live-p w)
+              (not (eq (window-frame w) pip-f))
+              (with-current-buffer (window-buffer w)
+                (derived-mode-p 'egfx-browser-mode))))
+       (window-list f 'no-minibuf))))))
+
+(defun egfx-browser--split-live-secondary (primary-buf)
+  "Return live Split-View secondary buffer paired with PRIMARY-BUF, or nil."
+  (let ((sec egfx-browser--split-secondary-buffer))
+    (when (and (bufferp sec)
+               (buffer-live-p sec)
+               (not (eq sec primary-buf))
+               (with-current-buffer sec (derived-mode-p 'egfx-browser-mode)))
+      sec)))
+
+(defun egfx-browser--window-shell-geometry (win)
+  "Resolve live 3-state shell geometry plist for Emacs browser window WIN."
+  (when (window-live-p win)
+    (let* ((buf (window-buffer win))
+           (edges (window-inside-pixel-edges win))
+           (wx (nth 0 edges))
+           (wy (nth 1 edges))
+           (ww (max 1 (- (nth 2 edges) wx)))
+           (wh (max 1 (- (nth 3 edges) wy)))
+           (insets (egfx-browser--window-divider-insets win))
+           (show-hl (with-current-buffer buf
+                      (and (derived-mode-p 'egfx-browser-mode)
+                           egfx-browser--show-header-line)))
+           (sec (egfx-browser--split-live-secondary buf)))
+      (egfx-browser--compute-shell-geometry
+       wx wy ww wh
+       :show-chrome show-hl
+       :sidebar-open (egfx-browser--shell-sidebar-open-p)
+       :split-active (and sec t)
+       :split-ratio egfx-browser--split-ratio
+       :right-div (car insets)
+       :right-hit (cdr insets)))))
+
+(defun egfx-browser--shell-webview-rect (buffer)
+  "Custom `egfx' `:rect-fn' positioning BUFFER's native WebView container."
+  (when (buffer-live-p buffer)
+    (cond
+     ((and (boundp 'egfx-browser--pip-buffer)
+           (eq buffer egfx-browser--pip-buffer)
+           (framep egfx-browser--pip-frame)
+           (frame-live-p egfx-browser--pip-frame))
+      (let* ((w (frame-root-window egfx-browser--pip-frame))
+             (edges (window-inside-pixel-edges w))
+             (x (nth 0 edges))
+             (y (nth 1 edges))
+             (pw (max 1 (- (nth 2 edges) x)))
+             (ph (max 1 (- (nth 3 edges) y))))
+        (list :frame egfx-browser--pip-frame :window w :buffer buffer
+              :x x :y y :w pw :h ph :clip (list x y pw ph)
+              :visible (eq (frame-visible-p egfx-browser--pip-frame) t))))
+     ((let ((win (get-buffer-window buffer t)))
+        (when (window-live-p win)
+          (let ((frame (window-frame win)))
+            (if (egfx-browser--shell-active-p win)
+                (let* ((geom (egfx-browser--window-shell-geometry win))
+                       (r (plist-get geom :primary-rect))
+                       (hit-r (plist-get geom :primary-hit-r))
+                       (rx (nth 0 r)) (ry (nth 1 r))
+                       (rw (nth 2 r)) (rh (nth 3 r)))
+                  (list :frame frame :window win :buffer buffer
+                        :x rx :y ry :w rw :h rh
+                        :clip (list rx ry rw rh)
+                        :right-hit-inset hit-r
+                        :visible (and (> rw 0) (> rh 0)
+                                      (eq (frame-visible-p frame) t) t)))
+              (let* ((edges (window-inside-pixel-edges win))
+                     (insets (egfx-browser--window-divider-insets win))
+                     (rx (nth 0 edges))
+                     (ry (nth 1 edges))
+                     (rw (max 0 (- (nth 2 edges) rx (car insets))))
+                     (rh (max 0 (- (nth 3 edges) ry))))
+                (list :frame frame :window win :buffer buffer
+                      :x rx :y ry :w rw :h rh
+                      :clip (list rx ry rw rh)
+                      :right-hit-inset (cdr insets)
+                      :visible (and (> rw 0) (> rh 0)
+                                    (eq (frame-visible-p frame) t) t))))))))
+     ((eq buffer egfx-browser--split-secondary-buffer)
+      (when-let* ((win (egfx-browser--primary-browser-window))
+                  ((not (eq (window-buffer win) buffer)))
+                  (frame (window-frame win))
+                  (geom (egfx-browser--window-shell-geometry win))
+                  (r (plist-get geom :secondary-rect)))
+        (let ((rx (nth 0 r)) (ry (nth 1 r))
+              (rw (nth 2 r)) (rh (nth 3 r))
+              (hit-r (plist-get geom :secondary-hit-r)))
+          (list :frame frame :window win :buffer buffer
+                :x rx :y ry :w rw :h rh
+                :clip (list rx ry rw rh)
+                :right-hit-inset hit-r
+                :visible (and (> rw 0) (> rh 0)
+                              (eq (frame-visible-p frame) t) t))))))))
+
+(defun egfx-browser--shell-webview-target (buffer window)
+  "Return `egfx-canvas' `:in' target for BUFFER mounted in WINDOW."
+  (if (or (egfx-browser--shell-active-p window)
+          egfx-browser--split-secondary-buffer)
+      (list :buffer buffer
+            :rect-fn (lambda () (egfx-browser--shell-webview-rect buffer)))
+    window))
+
+(defun egfx-browser--shell-chrome-rect ()
+  "Custom `egfx' `:rect-fn' positioning the persistent EGAF chrome surface."
+  (when-let* ((win (egfx-browser--primary-browser-window))
+              ((egfx-browser--shell-active-p win))
+              (frame (window-frame win))
+              (geom (egfx-browser--window-shell-geometry win))
+              (r (plist-get geom :chrome-rect)))
+    (let ((rx (nth 0 r)) (ry (nth 1 r))
+          (rw (nth 2 r)) (rh (nth 3 r)))
+      (list :frame frame :window win :buffer egfx-browser--shell-buffer
+            :x rx :y ry :w rw :h rh
+            :clip (list rx ry rw rh)
+            :visible (and (> rw 0) (> rh 0)
+                          (eq (frame-visible-p frame) t) t)))))
+
+;; ---------------------------------------------------------------------------
+;; Async WebView PNG Viewport Thumbnail Cache (Zero Private-Tab Disk Writes)
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--shell-thumb-dir ()
+  "Return cache directory storing per-tab PNG viewport preview thumbnails."
+  (let* ((nat-dir (directory-file-name (egfx-native-cache-dir)))
+         (root (file-name-directory nat-dir)))
+    (expand-file-name "tab-thumbs" root)))
+
+(defun egfx-browser--shell-thumb-path (tab-id)
+  "Return PNG file path for durable TAB-ID."
+  (when (and (stringp tab-id) (not (string-empty-p tab-id)))
+    (let ((safe (replace-regexp-in-string "[^A-Za-z0-9_-]" "_" tab-id)))
+      (expand-file-name (concat safe ".png") (egfx-browser--shell-thumb-dir)))))
+
+(defun egfx-browser--shell-existing-thumb (tab-id)
+  "Return readable PNG thumbnail path for TAB-ID when already cached, or nil."
+  (let ((p (egfx-browser--shell-thumb-path tab-id)))
+    (when (and p (file-readable-p p) (> (or (file-attribute-size (file-attributes p)) 0) 64))
+      p)))
+
+(defun egfx-browser--shell-capture-thumb (buf)
+  "Asynchronously capture a viewport PNG thumbnail for live non-private BUF."
+  (when (and (not noninteractive)
+             (buffer-live-p buf)
+             (not (buffer-local-value 'egfx-browser--private buf))
+             (egfx-browser--canvas-of buf))
+    (let* ((tid (egfx-browser--ensure-tab-id buf))
+           (path (egfx-browser--shell-thumb-path tid))
+           (url (or (buffer-local-value 'egfx-browser--url buf) "")))
+      (when (and path
+                 (not (string-empty-p url))
+                 (not (string= url "about:blank")))
+        (ignore-errors
+          (let ((dir (file-name-directory path)))
+            (unless (file-directory-p dir)
+              (make-directory dir t)
+              (set-file-modes dir #o700))))
+        (with-current-buffer buf
+          (when (and (egfx-browser--canvas-of buf)
+                     (fboundp 'egfx-browser-screenshot))
+            (ignore-errors
+              (egfx-browser-screenshot
+               path nil
+               (lambda (ok _out-path _err)
+                 (when (and ok (file-exists-p path))
+                   (ignore-errors (set-file-modes path #o600))
+                   (when (and egfx-browser--preview-frame
+                              (frame-live-p egfx-browser--preview-frame)
+                              (frame-visible-p egfx-browser--preview-frame)
+                              (egaf-live-p egfx-browser--preview-app))
+                     (egaf-update egfx-browser--preview-app :rev #'1+))
+                   (when (and egfx-browser--omni-open-p
+                              (egaf-live-p egfx-browser--omni-app))
+                     (egaf-update egfx-browser--omni-app :rev #'1+))))))))))))
+
+(defun egfx-browser--shell-schedule-thumb (buf &optional delay)
+  "Schedule a debounced async thumbnail capture for BUF after DELAY seconds."
+  (when (and (not noninteractive) (buffer-live-p buf))
+    (when-let* ((old (gethash buf egfx-browser--thumb-timers)))
+      (when (timerp old) (cancel-timer old)))
+    (puthash buf
+             (run-at-time (or delay 0.55) nil
+                          (lambda ()
+                            (remhash buf egfx-browser--thumb-timers)
+                            (egfx-browser--shell-capture-thumb buf)))
+             egfx-browser--thumb-timers)))
+
+;; ---------------------------------------------------------------------------
+;; Crisp 1:1 Pixel-Aligned Vector Icons (16x16 Integer Grid, Analytical SDF Arc)
+;; & Real Cached 16x16 Website Favicons
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--vec-back (color)
+  "Render razor-sharp 1:1 `←' Back vector icon in opaque COLOR."
+  (egaf-vector
+   :width 16.0 :height 16.0 :view-box '(0 0 16 16) :dom-ignore t
+   :render (lambda (_w _h)
+             (list (list :line :x1 12.8 :y1 8.0 :x2 4.4 :y2 8.0
+                         :stroke color :line-width 1.55)
+                   (list :line :x1 7.8 :y1 4.0 :x2 3.8 :y2 8.0
+                         :stroke color :line-width 1.55)
+                   (list :line :x1 3.8 :y1 8.0 :x2 7.8 :y2 12.0
+                         :stroke color :line-width 1.55)))))
+
+(defun egfx-browser--vec-forward (color)
+  "Render razor-sharp 1:1 `→' Forward vector icon in opaque COLOR."
+  (egaf-vector
+   :width 16.0 :height 16.0 :view-box '(0 0 16 16) :dom-ignore t
+   :render (lambda (_w _h)
+             (list (list :line :x1 3.2 :y1 8.0 :x2 11.6 :y2 8.0
+                         :stroke color :line-width 1.55)
+                   (list :line :x1 8.2 :y1 4.0 :x2 12.2 :y2 8.0
+                         :stroke color :line-width 1.55)
+                   (list :line :x1 12.2 :y1 8.0 :x2 8.2 :y2 12.0
+                         :stroke color :line-width 1.55)))))
+
+(defun egfx-browser--vec-reload (color)
+  "Render smooth analytical SDF `↻' Reload vector icon in opaque COLOR.
+Uses native GPU `:arc' + solid `:triangle' arrowhead (zero segmented kinks)."
+  (egaf-vector
+   :width 16.0 :height 16.0 :view-box '(0 0 16 16) :dom-ignore t
+   :render (lambda (_w _h)
+             (list (list :arc :cx 8.0 :cy 8.0 :r 5.55 :inner-r 4.05
+                         :start 22.0 :sweep 296.0 :fill color)
+                   (list :triangle :p0 '(13.4 2.4) :p1 '(13.4 6.2) :p2 '(9.6 6.2)
+                         :fill color)))))
+
+(defun egfx-browser--vec-stop (color &optional size)
+  "Render crisp `×' Stop/Close vector icon in COLOR at SIZE."
+  (let ((sz (float (or size 14.0))))
+    (egaf-vector
+     :width sz :height sz :view-box '(0 0 16 16) :dom-ignore t
+     :render (lambda (_w _h)
+               (list (list :line :x1 4.2 :y1 4.2 :x2 11.8 :y2 11.8
+                           :stroke color :line-width 1.5)
+                     (list :line :x1 11.8 :y1 4.2 :x2 4.2 :y2 11.8
+                           :stroke color :line-width 1.5))))))
+
+(defun egfx-browser--vec-plus (color &optional size)
+  "Render crisp `+' New-Tab vector icon in COLOR at SIZE."
+  (let ((sz (float (or size 16.0))))
+    (egaf-vector
+     :width sz :height sz :view-box '(0 0 16 16) :dom-ignore t
+     :render (lambda (_w _h)
+               (list (list :line :x1 8.0 :y1 3.2 :x2 8.0 :y2 12.8
+                           :stroke color :line-width 1.55)
+                     (list :line :x1 3.2 :y1 8.0 :x2 12.8 :y2 8.0
+                           :stroke color :line-width 1.55))))))
+
+(defun egfx-browser--vec-more (color &optional size)
+  "Render crisp three-dot `⋯' More-Actions vector icon in COLOR at SIZE."
+  (let ((sz (float (or size 14.0))))
+    (egaf-vector
+     :width sz :height sz :view-box '(0 0 16 16) :dom-ignore t
+     :render (lambda (_w _h)
+               (list (list :circle :cx 3.5 :cy 8.0 :r 1.2 :fill color)
+                     (list :circle :cx 8.0 :cy 8.0 :r 1.2 :fill color)
+                     (list :circle :cx 12.5 :cy 8.0 :r 1.2 :fill color))))))
+
+(defun egfx-browser--vec-menu (color)
+  "Render razor-sharp 1:1 three-bar `≡' Menu vector icon in COLOR."
+  (egaf-vector
+   :width 16.0 :height 16.0 :view-box '(0 0 16 16) :dom-ignore t
+   :render (lambda (_w _h)
+             (list (list :line :x1 2.8 :y1 4.25 :x2 13.2 :y2 4.25
+                         :stroke color :line-width 1.5)
+                   (list :line :x1 2.8 :y1 8.0 :x2 13.2 :y2 8.0
+                         :stroke color :line-width 1.5)
+                   (list :line :x1 2.8 :y1 11.75 :x2 13.2 :y2 11.75
+                         :stroke color :line-width 1.5)))))
+
+(defun egfx-browser--vec-sidebar (color)
+  "Render razor-sharp 1:1 Sidebar toggle vector icon in COLOR."
+  (egaf-vector
+   :width 16.0 :height 16.0 :view-box '(0 0 16 16) :dom-ignore t
+   :render (lambda (_w _h)
+             (list (list :rect :x 2.0 :y 2.75 :w 12.0 :h 10.5 :radius 1.75
+                         :stroke color :line-width 1.45)
+                   (list :line :x1 6.0 :y1 3.0 :x2 6.0 :y2 13.0
+                         :stroke color :line-width 1.4)))))
+
+(defun egfx-browser--vec-split (color)
+  "Render razor-sharp 1:1 side-by-side Split-View vector icon in COLOR."
+  (egaf-vector
+   :width 16.0 :height 16.0 :view-box '(0 0 16 16) :dom-ignore t
+   :render (lambda (_w _h)
+             (list (list :rect :x 2.0 :y 2.75 :w 12.0 :h 10.5 :radius 1.75
+                         :stroke color :line-width 1.45)
+                   (list :line :x1 8.0 :y1 3.0 :x2 8.0 :y2 13.0
+                         :stroke color :line-width 1.4)))))
+
+(defun egfx-browser--vec-star (color filled-p)
+  "Render authentic 5-pointed star `☆' / `★' vector icon in COLOR."
+  (egaf-vector
+   :width 16.0 :height 16.0 :view-box '(0 0 16 16) :dom-ignore t
+   :render
+   (lambda (_w _h)
+     (let ((pts '((8.0 1.8) (9.85 5.65) (14.1 6.2) (11.0 9.2) (11.75 13.45)
+                  (8.0 11.45) (4.25 13.45) (5.0 9.2) (1.9 6.2) (6.15 5.65))))
+       (if filled-p
+           (let ((cx 8.0) (cy 8.15) (tris nil)
+                 (ring (append pts (list (car pts)))))
+             (while (cdr ring)
+               (let ((a (car ring)) (b (cadr ring)))
+                 (push (list :triangle :p0 (list cx cy) :p1 a :p2 b :fill color)
+                       tris))
+               (setq ring (cdr ring)))
+             (nreverse tris))
+         (list (list :polygon :points pts :stroke color :line-width 1.4)))))))
+
+(defun egfx-browser--vec-speaker (color muted-p &optional compact-p)
+  "Render speaker cone + sound waves (or `×' when MUTED-P) in COLOR."
+  (let ((sz (if compact-p 14.0 16.0)))
+    (egaf-vector
+     :width sz :height sz :view-box '(0 0 18 18) :dom-ignore t
+     :render
+     (lambda (_w _h)
+       (let ((cone (list :polygon
+                         :points '((2.4 6.6) (5.8 6.6) (10.0 3.2)
+                                   (10.0 14.8) (5.8 11.4) (2.4 11.4))
+                         :fill color)))
+         (if muted-p
+             (list cone
+                   (list :line :x1 12.2 :y1 6.5 :x2 16.0 :y2 11.5
+                         :stroke color :line-width 1.75)
+                   (list :line :x1 16.0 :y1 6.5 :x2 12.2 :y2 11.5
+                         :stroke color :line-width 1.75))
+           (list cone
+                 (list :polyline :points '((12.3 6.3) (13.6 9.0) (12.3 11.7))
+                       :stroke color :line-width 1.65)
+                 (list :polyline :points '((14.5 4.4) (16.3 9.0) (14.5 13.6))
+                       :stroke color :line-width 1.65))))))))
+
+(defun egfx-browser--vec-lock (color)
+  "Render crisp HTTPS padlock vector icon in COLOR."
+  (egaf-vector
+   :width 14.0 :height 14.0 :view-box '(0 0 16 16) :dom-ignore t
+   :render (lambda (_w _h)
+             (list (list :rect :x 3.4 :y 7.4 :w 9.2 :h 6.6 :radius 1.4
+                         :stroke color :line-width 1.5)
+                   (list :polyline :points '((5.3 7.4) (5.3 5.2) (6.4 3.6)
+                                             (9.6 3.6) (10.7 5.2) (10.7 7.4))
+                         :stroke color :line-width 1.5)))))
+
+(defun egfx-browser--vec-globe (color &optional size)
+  "Render clean web globe fallback vector icon in COLOR."
+  (let ((sz (float (or size 15.0))))
+    (egaf-vector
+     :width sz :height sz :view-box '(0 0 16 16) :dom-ignore t
+     :render (lambda (_w _h)
+               (list (list :circle :cx 8.0 :cy 8.0 :r 5.8
+                           :stroke color :line-width 1.4)
+                     (list :line :x1 2.4 :y1 8.0 :x2 13.6 :y2 8.0
+                           :stroke color :line-width 1.25)
+                     (list :polyline :points '((8.0 2.3) (6.1 5.2) (6.1 10.8) (8.0 13.7))
+                           :stroke color :line-width 1.2)
+                     (list :polyline :points '((8.0 2.3) (9.9 5.2) (9.9 10.8) (8.0 13.7))
+                           :stroke color :line-width 1.2))))))
+
+(defun egfx-browser--vec-doc (color &optional size)
+  "Render clean local document fallback vector icon in COLOR."
+  (let ((sz (float (or size 15.0))))
+    (egaf-vector
+     :width sz :height sz :view-box '(0 0 16 16) :dom-ignore t
+     :render (lambda (_w _h)
+               (list (list :polygon :points '((3.5 2.2) (9.8 2.2) (12.5 4.9)
+                                              (12.5 13.8) (3.5 13.8))
+                           :stroke color :line-width 1.4)
+                     (list :line :x1 5.6 :y1 7.6 :x2 10.4 :y2 7.6
+                           :stroke color :line-width 1.3)
+                     (list :line :x1 5.6 :y1 10.4 :x2 9.4 :y2 10.4
+                           :stroke color :line-width 1.3))))))
+
+(defun egfx-browser--vec-search (color &optional size)
+  "Render crisp magnifying-glass vector icon in COLOR."
+  (let ((sz (float (or size 14.5))))
+    (egaf-vector
+     :width sz :height sz :view-box '(0 0 16 16) :dom-ignore t
+     :render (lambda (_w _h)
+               (list (list :circle :cx 7.0 :cy 7.0 :r 4.4
+                           :stroke color :line-width 1.65)
+                     (list :line :x1 10.3 :y1 10.3 :x2 13.8 :y2 13.8
+                           :stroke color :line-width 1.75))))))
+
+(defun egfx-browser--shell-favicon (url st &optional private-p buf size)
+  "Render contrast-adapted 16x16 website favicon for URL (honors `show-favicons')."
+  (let* ((sz (float (or size 16.0)))
+         (u (or url ""))
+         (fgm (egaf-style-get st :text-secondary))
+         (dark-p (egaf-style-get st :dark))
+         (priv-col (or (egaf-style-get st :priv) "#c084fc")))
+    (cond
+     ((and (boundp 'egfx-browser-show-favicons) (not egfx-browser-show-favicons))
+      nil)
+     ((egfx-browser--start-page-url-p u)
+      (egfx-browser--vec-globe fgm (max 14.0 (- sz 1.0))))
+     (private-p
+      (egaf-box :width sz :height sz :radius 4.0 :align 'center :justify 'center
+                :flex-shrink 0.0 :bg (egaf-color-alpha priv-col 0.22)
+        (egaf-text "P" :size (* sz 0.68) :weight 'bold :color priv-col :ellipsis nil)))
+     ((string-prefix-p "file://" u)
+      (egfx-browser--vec-doc fgm sz))
+     (t
+      (let* ((host (egfx-browser--short-host u))
+             (info (and (fboundp 'egfx-browser--favicon-adapted-info)
+                        (egfx-browser--favicon-adapted-info host dark-p private-p buf)))
+             (fav (plist-get info :path))
+             (fstyle (plist-get info :style)))
+        (cond
+         ((and (stringp fav) (file-readable-p fav) (eq fstyle 'dark-opaque))
+          (egaf-box :width (+ sz 2.0) :height (+ sz 2.0) :radius 4.0
+                    :align 'center :justify 'center :flex-shrink 0.0
+                    :border (list 1.0 (egaf-color-alpha "#ffffff" 0.24))
+            (egaf-image fav :width sz :height sz :fit 'contain :radius 3.0)))
+         ((and (stringp fav) (file-readable-p fav) (eq fstyle 'light-opaque))
+          (egaf-box :width (+ sz 2.0) :height (+ sz 2.0) :radius 4.0
+                    :align 'center :justify 'center :flex-shrink 0.0
+                    :border (list 1.0 (egaf-color-alpha "#000000" 0.16))
+            (egaf-image fav :width sz :height sz :fit 'contain :radius 3.0)))
+         ((and (stringp fav) (file-readable-p fav))
+          (egaf-image fav :width sz :height sz :fit 'contain :radius 3.0))
+         (t
+          (egfx-browser--vec-globe fgm sz))))))))
+
+(defun egfx-browser--shell-icon-btn (id icon-node &rest props)
+  "Render a clean borderless `28x28' ghost toolbar button around ICON-NODE."
+  (let* ((st (plist-get props :style))
+         (disabled (plist-get props :disabled))
+         (active-p (plist-get props :active))
+         (sz (float (or (plist-get props :size) 28.0)))
+         (hov-bg (egaf-style-get st :surface-hover))
+         (act-bg (egaf-style-get st :surface-2)))
+    (egaf-box
+     :key id :id id
+     :width sz :height sz :radius 4.0
+     :align 'center :justify 'center :flex-shrink 0.0
+     :cursor (if disabled 'default 'pointer)
+     :bg (if active-p act-bg 'transparent)
+     :hover (unless disabled (list :bg hov-bg))
+     :on-click (unless disabled (plist-get props :on-click))
+     :on-pointer-up (plist-get props :on-pointer-up)
+     icon-node)))
+
+;; ---------------------------------------------------------------------------
+;; Navigation Helpers & Native Right-Click Tab Context Menu
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--shell-call-in-browser (fn)
+  "Run zero-arg FN safely inside the active browser window outside minibuffers.
+Schedules automatic echo-area cleanup for any notification emitted by FN."
+  (let ((win (or (egfx-browser--primary-browser-window)
+                 (egfx-browser--target-browser-window)
+                 (selected-window))))
+    (egfx-browser--run-outside-minibuffer
+     win
+     (lambda ()
+       (egfx-browser--shell-hide-hover-preview)
+       (when (window-live-p win)
+         (select-window win))
+       (with-current-buffer (if (window-live-p win)
+                                (window-buffer win)
+                              (current-buffer))
+         (unwind-protect
+             (if (commandp fn)
+                 (call-interactively fn)
+               (funcall fn))
+           (egfx-browser--maybe-schedule-current-echo)))))))
+
+(defun egfx-browser--shell-activate-tab (buf &optional from-drawer)
+  "Switch active browser pane to BUF (capturing outgoing thumbnail first)."
+  (egfx-browser--shell-call-in-browser
+   (lambda ()
+     (when-let* ((cur (egfx-browser--active-browser-buffer)))
+       (unless (eq cur buf)
+         (egfx-browser--shell-capture-thumb cur)))
+     (when from-drawer
+       (setq egfx-browser--shell-sidebar-expanded nil)
+       (egfx-browser--shell-hide-drawer))
+     (when (buffer-live-p buf)
+       (if (and (eq egfx-browser--split-focused-pane 'secondary)
+                (buffer-live-p egfx-browser--split-secondary-buffer)
+                (not (eq buf (egfx-browser--active-browser-buffer))))
+           (progn
+             (setq egfx-browser--split-secondary-buffer buf)
+             (egfx-browser--shell-ensure-split-mounted)
+             (egfx-browser--shell-sync t))
+         (egfx-browser--switch-browser-window-to buf))))))
+
+(defun egfx-browser--shell-tab-context-menu (buf)
+  "Pop up native OS right-click context menu for browser tab BUF."
+  (when (and (not noninteractive) (display-graphic-p) (buffer-live-p buf))
+    (let* ((st (egfx-browser--tabs-buffer-snapshot buf))
+           (pinned (plist-get st :pinned))
+           (muted (plist-get st :muted))
+           (gid (or (plist-get st :group-id) ""))
+           (has-grp (and (not (string-empty-p gid)) (egfx-browser--group-get gid)))
+           (groups (egfx-browser-group-list))
+           (other-groups (cl-remove-if
+                          (lambda (g) (equal (plist-get g :group-id) gid))
+                          groups))
+           (menu
+            (list (egfx-browser--tab-display-title st)
+                  (append
+                   (list "Tab Actions"
+                         (cons (if pinned "Unpin Tab (x)" "Pin Tab (x)") 'pin)
+                         (cons (if muted "Unmute Tab (m)" "Mute Tab (m)") 'mute)
+                         (cons "Open in Split View (|)" 'split)
+                         (cons "Duplicate Tab (c)" 'dup)
+                         (cons "Suspend Tab (z)" 'suspend))
+                   (unless pinned
+                     (list (cons "Move to Earlier" 'earlier)))
+                   (list (cons "Add to New Group… (s n)" 'group-new))
+                   (mapcar (lambda (g)
+                             (cons (format "Add to Group: %s" (plist-get g :title))
+                                   (cons 'group-add (plist-get g :group-id))))
+                           other-groups)
+                   (when has-grp
+                     (list (cons "Remove from Group (s r)" 'group-remove)
+                           (cons "Rename Group… (s R)" 'group-rename)
+                           (cons "Change Group Color… (s C)" 'group-color)
+                           (cons "Archive Group to Bookmarks (s A)" 'archive-group)
+                           (cons "Ungroup Tabs (s u)" 'ungroup)
+                           (cons "Close Group (s X)" 'group-close)))
+                   (list (cons "Close Other Unpinned Tabs" 'close-others)
+                         (cons (if pinned "Force Close Pinned Tab" "Close Tab (q)") 'close)))))
+           (choice (ignore-errors (x-popup-menu t menu))))
+      (when choice
+        (egfx-browser--shell-call-in-browser
+         (lambda ()
+           (when (buffer-live-p buf)
+             (pcase choice
+               ('pin (egfx-browser--toggle-pin-buffer buf))
+               ('mute (egfx-browser-toggle-mute-buffer buf))
+               ('split (egfx-browser-split-view buf))
+               ('dup (with-current-buffer buf (egfx-browser-duplicate)))
+               ('suspend (egfx-browser--suspend-buffer buf)
+                         (egfx-browser--refresh-all-chrome))
+               ('earlier (egfx-browser-earlier-archive buf))
+               ('group-new
+                (let ((nm (string-trim (read-string "New tab group title: "))))
+                  (when (not (string-empty-p nm))
+                    (egfx-browser-group-create nm (list buf)))))
+               (`(group-add . ,target-gid)
+                (egfx-browser-group-add-tab target-gid buf))
+               ('group-remove (egfx-browser-group-remove-tab buf))
+               ('group-rename
+                (let* ((cur-ttl (or (plist-get has-grp :title) ""))
+                       (nt (string-trim (read-string "Rename tab group: " cur-ttl))))
+                  (when (not (string-empty-p nt))
+                    (egfx-browser-group-rename gid nt))))
+               ('group-color
+                (let ((current-prefix-arg nil))
+                  (egfx-browser-group-set-color
+                   gid
+                   (completing-read
+                    "Group color: "
+                    (mapcar #'car egfx-browser--group-color-choices)
+                    nil nil))))
+               ('archive-group (egfx-browser-group-archive-to-bookmarks gid))
+               ('ungroup (egfx-browser-group-ungroup gid))
+               ('group-close (egfx-browser-group-close gid))
+               ('close-others
+                (dolist (ob (copy-sequence (egfx-browser--ordered-tabs)))
+                  (when (and (not (eq ob buf))
+                             (not (buffer-local-value 'egfx-browser--pinned ob)))
+                    (egfx-browser--close-buffer ob))))
+               ('close
+                (if pinned
+                    (with-current-buffer buf (egfx-browser-close t))
+                  (egfx-browser--close-buffer buf)))))))))))
+
+(defun egfx-browser--shell-group-context-menu (gid)
+  "Pop up native OS right-click context menu for tab group GID."
+  (when (and (not noninteractive) (display-graphic-p))
+    (when-let* ((grp (egfx-browser--group-get gid)))
+      (let* ((ttl (or (plist-get grp :title) "Group"))
+             (collapsed (plist-get grp :collapsed))
+             (menu
+              (list (format "Group: %s" ttl)
+                    (list "Tab Group Actions"
+                          (cons "New Tab in Group (s t)" 'new-tab)
+                          (cons (if collapsed "Expand Group (s c)" "Collapse Group (s c)") 'toggle)
+                          (cons "Rename Group… (s R)" 'rename)
+                          (cons "Change Color… (s C)" 'color)
+                          (cons "Archive to Bookmarks (s A)" 'archive)
+                          (cons "Ungroup Tabs (s u)" 'ungroup)
+                          (cons "Close All Tabs in Group (s X)" 'close))))
+             (choice (ignore-errors (x-popup-menu t menu))))
+        (when choice
+          (egfx-browser--shell-call-in-browser
+           (lambda ()
+             (pcase choice
+               ('new-tab (egfx-browser-group-new-tab gid))
+               ('toggle (egfx-browser-group-toggle-collapse gid))
+               ('rename
+                (let ((nt (string-trim (read-string "Rename tab group: " ttl))))
+                  (when (not (string-empty-p nt))
+                    (egfx-browser-group-rename gid nt))))
+               ('color
+                (egfx-browser-group-set-color
+                 gid
+                 (completing-read
+                  "Group color: "
+                  (mapcar #'car egfx-browser--group-color-choices)
+                  nil nil)))
+               ('archive (egfx-browser-group-archive-to-bookmarks gid))
+               ('ungroup (egfx-browser-group-ungroup gid))
+               ('close (egfx-browser-group-close gid))))))))))
+
+(defun egfx-browser--shell-space-context-menu (sid)
+  "Pop up native OS right-click context menu for workspace Space SID."
+  (when (and (not noninteractive) (display-graphic-p) (stringp sid))
+    (let* ((cur (egfx-browser--active-session))
+           (is-act (equal sid cur))
+           (is-def (equal sid "default"))
+           (is-rem (egfx-browser--store-remote-session-p sid))
+           (menu
+            (list (format "Space: %s" sid)
+                  (append
+                   (list "Space Actions")
+                   (unless is-act
+                     (list (cons "Switch to Space" 'switch)))
+                   (unless is-rem
+                     (list (cons "Configure Space (Label / Profile / Proxy / Color)…" 'configure)))
+                   (when (and is-act (not is-rem))
+                     (list (cons "Fork / Duplicate Space…" 'fork)))
+                   (unless (or is-def is-rem)
+                     (list (cons "Delete Space…" 'delete))))))
+           (choice (ignore-errors (x-popup-menu t menu))))
+      (when choice
+        (egfx-browser--shell-call-in-browser
+         (lambda ()
+           (pcase choice
+             ('switch (egfx-browser-space-switch sid))
+             ('configure
+              (let* ((meta (egfx-browser--store-v4-ensure-session sid))
+                     (lbl (read-string "Space label: " (or (plist-get meta :label) sid)))
+                     (prof (read-string "Bound Cookie profile (empty = default): "
+                                        (or (plist-get meta :profile) "")))
+                     (prx (read-string "Bound proxy URL or \"direct\" (empty = global): "
+                                       (or (plist-get meta :proxy) "")))
+                     (col (read-string "Accent hex color (e.g. #38bdf8): "
+                                       (or (plist-get meta :color) ""))))
+                (egfx-browser-space-configure
+                 sid :label lbl :profile prof :proxy prx :color col)))
+             ('fork (call-interactively #'egfx-browser-session-fork))
+             ('delete
+              (when (y-or-n-p (format "Delete Space \"%s\"? " sid))
+                (egfx-browser-session-delete sid)
+                (egfx-browser--refresh-all-chrome))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Top-Bar Hover Thumbnail Preview Card (Hide-and-Reuse EGAF Child-Frame)
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--preview-render (app st _vw _vh)
+  "Render EGAF live WebView hover thumbnail preview card on APP with style ST."
+  (let* ((title (or (egaf-get app :title) "New Tab"))
+         (host (or (egaf-get app :host) ""))
+         (url (or (egaf-get app :url) ""))
+         (status (or (egaf-get app :status) ""))
+         (thumb (egaf-get app :thumb))
+         (base-px (float (or (egaf-style-get st :shell-base-px) 13.5)))
+         (accent (egaf-style-get st :accent))
+         (surf (egaf-style-get st :surface-elevated))
+         (surf2 (egaf-style-get st :input-bg))
+         (bdr (egaf-style-get st :border)))
+    (egaf-vstack :width 'fill :height 'fill :padding 8.0 :gap 7.0
+                 :bg surf :border (list 1.0 bdr) :radius 6.0
+      (if (and (stringp thumb) (file-readable-p thumb))
+          (egaf-box :width 'fill :height 118.0 :radius 4.0 :overflow 'hidden
+                    :bg surf2 :border (list 1.0 (egaf-style-get st :border-subtle))
+            (egaf-image thumb :width 244.0 :height 118.0 :radius 4.0))
+        (egaf-vstack :width 'fill :height 118.0 :radius 4.0 :align 'center
+                     :justify 'center :gap 6.0 :bg surf2
+                     :border (list 1.0 (egaf-style-get st :border-subtle))
+          (egfx-browser--shell-favicon url st nil nil 24.0)
+          (egaf-text (if (string-empty-p host) "Click to wake" host)
+                     :size (- base-px 1.5)
+                     :color (egaf-style-get st :text-secondary) :ellipsis t)))
+      (egaf-vstack :width 'fill :gap 3.0
+        (egaf-text title :size (- base-px 0.5) :weight 'semibold
+                   :color (egaf-style-get st :text) :max-lines 1 :ellipsis t)
+        (egaf-hstack :width 'fill :justify 'between :align 'center :gap 6.0
+          (egaf-text host :size (- base-px 2.0)
+                     :color (egaf-style-get st :text-muted) :ellipsis t)
+          (egaf-text status :size (- base-px 2.0) :weight 'semibold
+                     :color accent :flex-shrink 0.0))))))
+
+(defun egfx-browser--shell-hide-hover-preview ()
+  "Cancel timers and hide the top-bar hover thumbnail preview child-frame."
+  (when (timerp egfx-browser--preview-timer)
+    (cancel-timer egfx-browser--preview-timer)
+    (setq egfx-browser--preview-timer nil))
+  (when (timerp egfx-browser--preview-hide-timer)
+    (cancel-timer egfx-browser--preview-hide-timer)
+    (setq egfx-browser--preview-hide-timer nil))
+  (when (and (framep egfx-browser--preview-frame)
+             (frame-live-p egfx-browser--preview-frame)
+             (frame-visible-p egfx-browser--preview-frame))
+    (make-frame-invisible egfx-browser--preview-frame t)
+    (when (fboundp 'egfx-refresh)
+      (egfx-refresh))))
+
+(defun egfx-browser--shell-show-hover-preview (buf anchor-x)
+  "Display the live hover thumbnail preview card for BUF below ANCHOR-X."
+  (when (and egfx-browser-hover-preview
+             (not noninteractive)
+             (display-graphic-p)
+             (buffer-live-p buf)
+             (not (eq buf (egfx-browser--active-browser-buffer))))
+    (when-let* ((win (egfx-browser--primary-browser-window))
+                (parent (window-frame win))
+                ((frame-live-p parent)))
+      (let* ((st (egfx-browser--tabs-buffer-snapshot buf))
+             (tid (plist-get st :tab-id))
+             (url (or (plist-get st :url) ""))
+             (title (egfx-browser--tab-display-title st))
+             (host (or (egfx-browser--short-host url) ""))
+             (thumb (unless (plist-get st :private)
+                      (egfx-browser--shell-existing-thumb tid)))
+             (status (cond
+                      ((plist-get st :playing-audio) "Playing audio")
+                      ((plist-get st :muted) "Muted")
+                      ((plist-get st :suspended) "Suspended · 0 MB")
+                      ((not (plist-get st :live)) "Lazy background")
+                      (t "Active")))
+             (card-w 260)
+             (card-h 184)
+             (edges (window-inside-pixel-edges win))
+             (wx (nth 0 edges))
+             (wy (nth 1 edges))
+             (ww (- (nth 2 edges) wx))
+             (top-h (egfx-browser--shell-effective-topbar-height))
+             (px (max wx (min (- (+ wx ww) card-w 6) (round anchor-x))))
+             (py (+ wy top-h 4))
+             (toks (egfx-browser--shell-theme-tokens parent)))
+        (when (and (null thumb) (plist-get st :live) (not (plist-get st :private)))
+          (egfx-browser--shell-capture-thumb buf))
+        (unless (and (framep egfx-browser--preview-frame)
+                     (frame-live-p egfx-browser--preview-frame)
+                     (eq (frame-parent egfx-browser--preview-frame) parent))
+          (when (egaf-live-p egfx-browser--preview-app)
+            (ignore-errors (egaf-unmount egfx-browser--preview-app)))
+          (setq egfx-browser--preview-app nil)
+          (let ((frame-resize-pixelwise t)
+                (pbuf (get-buffer-create " *egfx-browser-preview*")))
+            (setq egfx-browser--preview-frame
+                  (egfx-browser--popup-make-frame
+                   parent :width 34 :height 11 :fringe 0
+                   :bg (plist-get toks :surface-elevated)
+                   :fg (plist-get toks :text)
+                   :border-color (plist-get toks :border)
+                   :extra-params `((width . (text-pixels . ,card-w))
+                                   (height . (text-pixels . ,card-h))
+                                   (internal-border-width . 0)
+                                   (child-frame-border-width . 0))))
+            (with-current-buffer pbuf
+              (setq-local mode-line-format nil
+                          header-line-format nil
+                          cursor-type nil))
+            (set-window-buffer (frame-root-window egfx-browser--preview-frame) pbuf)
+            (setq egfx-browser--preview-app
+                  (egaf-mount :name 'egfx-browser-preview
+                              :buffer pbuf
+                              :in egfx-browser--preview-frame
+                              :palette 'emacs
+                              :style-overrides toks
+                              :width card-w :height card-h
+                              :state (list :title title :host host :url url
+                                           :status status :thumb thumb :rev 0)
+                              :render #'egfx-browser--preview-render))))
+        (when (egaf-live-p egfx-browser--preview-app)
+          (egaf-batch
+            (egaf-set egfx-browser--preview-app :title title)
+            (egaf-set egfx-browser--preview-app :host host)
+            (egaf-set egfx-browser--preview-app :url url)
+            (egaf-set egfx-browser--preview-app :status status)
+            (egaf-set egfx-browser--preview-app :thumb thumb)))
+        (let ((frame-resize-pixelwise t))
+          (set-frame-size egfx-browser--preview-frame card-w card-h t)
+          (set-frame-position egfx-browser--preview-frame px py))
+        (unless (frame-visible-p egfx-browser--preview-frame)
+          (make-frame-visible egfx-browser--preview-frame))
+        (when (eq (selected-frame) egfx-browser--preview-frame)
+          (select-frame parent))
+        (when (fboundp 'egfx-refresh)
+          (egfx-refresh))))))
+
+(defun egfx-browser--shell-arm-hover-preview (app item-id buf)
+  "Arm debounced hover preview timer for BUF anchored at ITEM-ID in APP."
+  (unless egfx-browser--drag-tab-state
+    (when (timerp egfx-browser--preview-hide-timer)
+      (cancel-timer egfx-browser--preview-hide-timer)
+      (setq egfx-browser--preview-hide-timer nil))
+    (when (timerp egfx-browser--preview-timer)
+      (cancel-timer egfx-browser--preview-timer))
+    (setq egfx-browser--preview-timer
+          (run-at-time
+           0.26 nil
+           (lambda ()
+             (setq egfx-browser--preview-timer nil)
+             (when (and (not egfx-browser--drag-tab-state)
+                        (egaf-live-p app) (buffer-live-p buf))
+               (let* ((win (egfx-browser--primary-browser-window))
+                      (wx (if (window-live-p win)
+                              (nth 0 (window-inside-pixel-edges win))
+                            0))
+                      (r (egaf-layout-rect app item-id))
+                      (ax (+ wx (if r (nth 0 r) 40.0))))
+                 (egfx-browser--shell-show-hover-preview buf ax))))))))
+
+(defun egfx-browser--shell-disarm-hover-preview ()
+  "Cancel pending hover timer and fade out any visible preview card."
+  (when (timerp egfx-browser--preview-timer)
+    (cancel-timer egfx-browser--preview-timer)
+    (setq egfx-browser--preview-timer nil))
+  (when (and (framep egfx-browser--preview-frame)
+             (frame-live-p egfx-browser--preview-frame)
+             (frame-visible-p egfx-browser--preview-frame))
+    (when (timerp egfx-browser--preview-hide-timer)
+      (cancel-timer egfx-browser--preview-hide-timer))
+    (setq egfx-browser--preview-hide-timer
+          (run-at-time 0.10 nil #'egfx-browser--shell-hide-hover-preview))))
+
+;; ---------------------------------------------------------------------------
+;; Complete Active-Page Status Badges & Right-Side Dynamic Controls
+;; (100% Feature Parity with `egfx-browser--header-line')
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--shell-chip (id label bg-col fg-col base-px on-click &optional on-right)
+  "Render a crisp `3px'-radius architectural status badge LABEL."
+  (egaf-box
+   :key id :id id
+   :height 21.0 :padding '(0 6) :radius 3.0
+   :align 'center :justify 'center :flex-shrink 0.0
+   :cursor (if on-click 'pointer 'default)
+   :bg bg-col
+   :hover (when on-click
+            (list :bg (egfx-browser--color-blend bg-col fg-col 0.14)))
+   :on-click (when on-click
+               (lambda (ev)
+                 (egaf-stop-propagation ev)
+                 (egfx-browser--shell-call-in-browser on-click)))
+   :on-pointer-up (when on-right
+                    (lambda (ev)
+                      (when (eq (plist-get ev :button) 'right)
+                        (egaf-stop-propagation ev)
+                        (egfx-browser--shell-call-in-browser on-right))))
+   (egaf-text label :size (- base-px 2.0) :weight 'bold :color fg-col :ellipsis nil)))
+
+(defun egfx-browser--shell-active-badges (active st base-px &optional omit-security)
+  "Build clickable state & site-override badge nodes for ACTIVE browser buffer.
+When OMIT-SECURITY is non-nil, omits the standalone HTTPS padlock icon (e.g.
+when the sidebar renders the padlock inline inside the address box)."
+  (when (buffer-live-p active)
+    (with-current-buffer active
+      (let* ((acc (egaf-style-get st :accent))
+             (acc-fg (egaf-style-get st :accent-text))
+             (warn (egaf-style-get st :warning))
+             (warn-fg (egfx-browser--contrast-fg warn))
+             (ok (egaf-style-get st :success))
+             (ok-fg (egfx-browser--contrast-fg ok))
+             (err (egaf-style-get st :danger))
+             (err-fg (egfx-browser--contrast-fg err))
+             (priv-col (or (egaf-style-get st :priv) "#c084fc"))
+             (surf2 (egaf-style-get st :surface-2))
+             (fg (egaf-style-get st :text))
+             (fgm (egaf-style-get st :text-secondary))
+             (start-p (egfx-browser--start-page-url-p egfx-browser--url))
+             (sec-state (and (not start-p) (egfx-browser--security-state)))
+             (out nil))
+        ;; 1. Primary mode / attention state badge
+        (cond
+         (egfx-browser--need-human
+          (let ((msg (truncate-string-to-width
+                      (if (and (stringp egfx-browser--act-msg)
+                               (not (string-empty-p egfx-browser--act-msg)))
+                          egfx-browser--act-msg
+                        "NEED HUMAN")
+                      18 nil nil "…")))
+            (push (egfx-browser--shell-chip
+                   'shell-badge-human (concat "! " msg) warn warn-fg base-px
+                   #'egfx-browser-tab-resolve-activity)
+                  out)))
+         (egfx-browser--syscall-recording
+          (push (egfx-browser--shell-chip
+                 'shell-badge-rec "REC" err err-fg base-px
+                 #'egfx-browser-syscall-record)
+                out))
+         ((egfx-browser--keep-alive-p active)
+          (push (egfx-browser--shell-chip
+                 'shell-badge-keepalive "KEEP-ALIVE" acc acc-fg base-px
+                 #'egfx-browser-keep-alive-toggle)
+                out))
+         (egfx-browser--passthrough
+          (push (egfx-browser--shell-chip
+                 'shell-badge-pass "PASS" warn warn-fg base-px
+                 #'egfx-browser-focus-emacs)
+                out))
+         ((and egfx-browser--web-focused
+               (or egfx-browser--input-active (not egfx-browser-auto-focus)))
+          (push (egfx-browser--shell-chip
+                 'shell-badge-input "INPUT" ok ok-fg base-px
+                 #'egfx-browser-focus-emacs)
+                out))
+         (egfx-browser--suspended
+          (push (egfx-browser--shell-chip
+                 'shell-badge-susp "SUSP" surf2 fgm base-px
+                 #'egfx-browser-reload)
+                out)))
+        ;; 2. Privacy, Profile & Site-Override badges
+        (when egfx-browser--private
+          (push (egfx-browser--shell-chip
+                 'shell-badge-priv "PRIV" (egaf-color-alpha priv-col 0.22)
+                 priv-col base-px nil)
+                out))
+        (when (and (not egfx-browser--private)
+                   (stringp egfx-browser--profile-name)
+                   (not (string-empty-p egfx-browser--profile-name))
+                   (not (string= egfx-browser--profile-name "default"))
+                   (not (and (fboundp 'egfx-browser--client-remote-entry-for)
+                             (egfx-browser--client-remote-entry-for
+                              egfx-browser--profile-name))))
+          (push (egfx-browser--shell-chip
+                 'shell-badge-profile (format "[%s]" egfx-browser--profile-name)
+                 surf2 acc base-px nil)
+                out))
+        (when (and egfx-browser-adblock-enabled
+                   (not start-p)
+                   (fboundp 'egfx-browser--adblock-site-allowed-p)
+                   (egfx-browser--adblock-site-allowed-p
+                    egfx-browser--url egfx-browser--profile-dir))
+          (push (egfx-browser--shell-chip
+                 'shell-badge-adoff "AD-OFF" (egaf-color-alpha warn 0.20)
+                 warn base-px #'egfx-browser-adblock-toggle-site)
+                out))
+        (when egfx-browser--reader-active
+          (push (egfx-browser--shell-chip
+                 'shell-badge-read "READ" (egaf-color-alpha acc 0.20)
+                 acc base-px #'egfx-browser-reader-mode)
+                out))
+        (when (and (not start-p)
+                   (fboundp 'egfx-browser--font-override-effective)
+                   (egfx-browser--font-override-effective active))
+          (push (egfx-browser--shell-chip
+                 'shell-badge-font "Aa" surf2 fg base-px
+                 #'egfx-browser-font-toggle)
+                out))
+        ;; 3. TLS / Security status indicator
+        (cond
+         ((and egfx-browser--last-error (plist-get egfx-browser--last-error :tls))
+          (push (egfx-browser--shell-chip
+                 'shell-badge-sec "!TLS" err err-fg base-px #'egfx-browser-page-info)
+                out))
+         ((and egfx-browser--last-error (plist-get egfx-browser--last-error :crash))
+          (push (egfx-browser--shell-chip
+                 'shell-badge-sec "!CRASH" err err-fg base-px #'egfx-browser-page-info)
+                out))
+         ((eq sec-state 'error)
+          (push (egfx-browser--shell-chip
+                 'shell-badge-sec "!ERR" err err-fg base-px #'egfx-browser-page-info)
+                out))
+         ((eq sec-state 'insecure)
+          (push (egfx-browser--shell-chip
+                 'shell-badge-sec "!HTTP" (egaf-color-alpha warn 0.22)
+                 warn base-px #'egfx-browser-page-info)
+                out))
+         ((and (not omit-security) (eq sec-state 'secure))
+          (push (egaf-box :key 'shell-badge-lock :id 'shell-badge-lock
+                          :width 20.0 :height 20.0 :radius 3.0
+                          :align 'center :justify 'center :flex-shrink 0.0
+                          :cursor 'pointer :hover (list :bg surf2)
+                          :on-click (lambda (ev)
+                                      (egaf-stop-propagation ev)
+                                      (egfx-browser--shell-call-in-browser
+                                       #'egfx-browser-page-info))
+                  (egfx-browser--vec-lock fgm))
+                out)))
+        (nreverse out)))))
+
+(defun egfx-browser--shell-right-dynamic-nodes (active st vw base-px)
+  "Build right-side dynamic status & control pills (Remote/Audio/Zoom/Find/DL)."
+  (when (and (buffer-live-p active) (>= vw 620.0))
+    (with-current-buffer active
+      (let* ((acc (egaf-style-get st :accent))
+             (warn (egaf-style-get st :warning))
+             (ok (egaf-style-get st :success))
+             (err (egaf-style-get st :danger))
+             (fgm (egaf-style-get st :text-secondary))
+             (fgd (egaf-style-get st :text-muted))
+             (surf2 (egaf-style-get st :surface-2))
+             (out nil))
+        ;; 1. Remote Browser Server P2P / SSH status pill
+        (when-let* ((rem (and (fboundp 'egfx-browser--client-remote-entry-for)
+                              (egfx-browser--client-remote-entry-for
+                               egfx-browser--profile-name
+                               (egfx-browser--active-session)))))
+          (let* ((rhost (or (alist-get 'host rem) "remote"))
+                 (short-h (car (split-string rhost "@\\|\\.")))
+                 (lstate (or (alist-get 'link_state rem) "connected"))
+                 (tr (or (alist-get 'transport rem) "ssh"))
+                 (p2p-p (string-match-p "p2p" tr))
+                 (rtt (alist-get 'rtt_ms rem))
+                 (offline-p (equal lstate "offline"))
+                 (reconn-p (member lstate '("reconnecting" "syncing" "connecting")))
+                 (lbl (cond (offline-p (format "%s:OFFLINE" short-h))
+                            (reconn-p (format "%s:SYNC" short-h))
+                            (t (format "%s:%s%s" short-h (if p2p-p "P2P" "SSH")
+                                       (if (and (numberp rtt) (> rtt 0))
+                                           (format " %dms" (max 1 (round rtt)))
+                                         "")))))
+                 (bcol (cond ((or offline-p reconn-p) warn) (p2p-p ok) (t acc))))
+            (push (egfx-browser--shell-chip
+                   'shell-btn-remote lbl surf2 bcol base-px
+                   #'egfx-browser-remote-ports)
+                  out)))
+        ;; 2. Active-page Audio Mute speaker button
+        (when (or egfx-browser--playing-audio egfx-browser--muted)
+          (push (egfx-browser--shell-icon-btn
+                 'shell-btn-audio
+                 (egfx-browser--vec-speaker (if egfx-browser--muted fgd ok)
+                                            egfx-browser--muted)
+                 :style st :size 28.0
+                 :on-click (lambda (_e)
+                             (egfx-browser--shell-call-in-browser
+                              #'egfx-browser-toggle-mute)))
+                out))
+        ;; 3. Non-100% Zoom badge (`125%' -> click resets to 100%)
+        (when (and (numberp egfx-browser--zoom)
+                   (> (abs (- egfx-browser--zoom 1.0)) 0.01))
+          (push (egfx-browser--shell-chip
+                 'shell-btn-zoom
+                 (format "%d%%" (round (* 100.0 egfx-browser--zoom)))
+                 surf2 fgm base-px #'egfx-browser-zoom-reset)
+                out))
+        ;; 4. Counted In-Page Find pill (`/query 3/17' -> left next, right clear)
+        (when (and (stringp egfx-browser--find-query)
+                   (not (string-empty-p egfx-browser--find-query)))
+          (let* ((cnt (cond
+                       ((eq egfx-browser--find-found 'pending) " …")
+                       ((> (or egfx-browser--find-count 0) 0)
+                        (if (> (or egfx-browser--find-index 0) 0)
+                            (format " %d/%d" egfx-browser--find-index egfx-browser--find-count)
+                          (format " %d" egfx-browser--find-count)))
+                       ((eq egfx-browser--find-found nil) " 0/0")
+                       (t "")))
+                 (qshort (truncate-string-to-width egfx-browser--find-query 14 nil nil "…"))
+                 (fcol (if (eq egfx-browser--find-found nil) err acc)))
+            (push (egfx-browser--shell-chip
+                   'shell-btn-find (format "/%s%s" qshort cnt)
+                   surf2 fcol base-px
+                   #'egfx-browser-find-next #'egfx-browser-find-clear)
+                  out)))
+        ;; 5. Active Download progress pill (`↓ 42%')
+        (let ((dls (and (fboundp 'egfx-browser--downloads-active-summary)
+                        (egfx-browser--downloads-active-summary))))
+          (when (and (stringp dls) (not (string-empty-p (string-trim dls))))
+            (push (egfx-browser--shell-chip
+                   'shell-btn-dl (string-trim dls) surf2 warn base-px
+                   #'egfx-browser-downloads)
+                  out)))
+        (nreverse out)))))
+
+;; ---------------------------------------------------------------------------
+;; 120 FPS Cursor-Following Tab Drag & Group Drop Engine (Topbar + Sidebar)
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--shell-drag-hit-group (app axis x y exclude-gid)
+  "Return target group ID when pointer (X, Y) hovers a group badge/header in APP."
+  (let ((prefix (if (eq axis 'x) "shell-grp-" "sb-grp-"))
+        (pad 4.0)
+        (hit nil))
+    (dolist (g egfx-browser--tab-groups)
+      (unless hit
+        (let ((gid (plist-get g :group-id)))
+          (when (and (stringp gid) (not (string-empty-p gid))
+                     (not (equal gid exclude-gid)))
+            (when-let* ((r (egaf-layout-rect app (intern (concat prefix gid)))))
+              (let ((rx (- (nth 0 r) pad))
+                    (ry (- (nth 1 r) pad))
+                    (rw (+ (nth 2 r) (* 2.0 pad)))
+                    (rh (+ (nth 3 r) (* 2.0 pad))))
+                (when (and (>= x rx) (<= x (+ rx rw))
+                           (>= y ry) (<= y (+ ry rh)))
+                  (setq hit gid))))))))
+    hit))
+
+(defun egfx-browser--shell-drag-neighbor-center (app axis src-buf nbr-buf)
+  "Return visual midpoint along AXIS of NBR-BUF (or its collapsed group tray)."
+  (let* ((sgid (or (buffer-local-value 'egfx-browser--group-id src-buf) ""))
+         (ngid (or (buffer-local-value 'egfx-browser--group-id nbr-buf) ""))
+         (ngrp (and (not (string-empty-p ngid))
+                    (not (equal sgid ngid))
+                    (egfx-browser--group-get ngid)))
+         (use-group (and ngrp (plist-get ngrp :collapsed)))
+         (r (if use-group
+                (egaf-layout-rect
+                 app (intern (format "%s-%s"
+                                     (if (eq axis 'x) "shell-tray" "sb-grp-box")
+                                     ngid)))
+              (let ((tid (or (buffer-local-value 'egfx-browser--tab-id nbr-buf)
+                             (buffer-name nbr-buf))))
+                (egaf-layout-rect
+                 app (intern (format "%s-%s"
+                                     (if (eq axis 'x) "shell-tab" "sb-tab")
+                                     tid)))))))
+    (when r
+      (if (eq axis 'x)
+          (+ (nth 0 r) (* 0.5 (nth 2 r)))
+        (+ (nth 1 r) (* 0.5 (nth 3 r)))))))
+
+(defun egfx-browser--shell-handle-tab-drag (app axis buf item-id ev)
+  "Handle 120 FPS cursor-following drag for tab BUF along AXIS (`x' or `y')."
+  (let ((phase (plist-get ev :phase))
+        (ex (float (or (plist-get ev :x) 0.0)))
+        (ey (float (or (plist-get ev :y) 0.0))))
+    (pcase phase
+      ('start
+       (when (and (eq (or (plist-get ev :button) 'left) 'left)
+                  (buffer-live-p buf)
+                  (not (buffer-local-value 'egfx-browser--pinned buf)))
+         (egfx-browser--shell-hide-hover-preview)
+         (let* ((r (or (egaf-layout-rect app item-id)
+                       (plist-get ev :rect)
+                       (list ex ey (if (eq axis 'x) 188.0 240.0)
+                             (if (eq axis 'x) 28.0 38.0))))
+                (strip-r (and (eq axis 'x) (egaf-layout-rect app 'shell-top-tabs)))
+                (strip-min (if strip-r (max 8.0 (- (float (nth 0 strip-r)) 4.0)) 8.0))
+                (rx (float (nth 0 r)))
+                (ry (float (nth 1 r)))
+                (rw (float (nth 2 r)))
+                (rh (float (nth 3 r)))
+                (grab (if (eq axis 'x) (- ex rx) (- ey ry))))
+           (setq egfx-browser--drag-tab-state
+                 (list :buf buf :axis axis :grab-offset grab
+                       :strip-min strip-min
+                       :cur-x ex :cur-y ey
+                       :tab-x rx :tab-y ry :tab-w rw :tab-h rh
+                       :hover-group nil))
+           (when (egaf-live-p app)
+             (egaf-update app :rev #'1+)
+             (when (egaf-app-dirty app)
+               (ignore-errors (egaf-refresh app)))))))
+      ('move
+       (when (and egfx-browser--drag-tab-state
+                  (eq (plist-get egfx-browser--drag-tab-state :buf) buf)
+                  (eq (plist-get egfx-browser--drag-tab-state :axis) axis))
+         (let* ((st egfx-browser--drag-tab-state)
+                (grab (plist-get st :grab-offset))
+                (tw (plist-get st :tab-w))
+                (th (plist-get st :tab-h))
+                (cur-gid (or (buffer-local-value 'egfx-browser--group-id buf) ""))
+                (hover-gid (egfx-browser--shell-drag-hit-group app axis ex ey cur-gid))
+                (ghost-pos (if (eq axis 'x) (- ex grab) (- ey grab)))
+                (ghost-mid (+ ghost-pos (* 0.5 (if (eq axis 'x) tw th))))
+                (reordered nil))
+           (plist-put st :cur-x ex)
+           (plist-put st :cur-y ey)
+           (plist-put st :hover-group hover-gid)
+           (unless hover-gid
+             (let* ((ord (cl-remove-if
+                          (lambda (x) (buffer-local-value 'egfx-browser--pinned x))
+                          (egfx-browser--ordered-tabs)))
+                    (idx (cl-position buf ord))
+                    (len (length ord))
+                    (cur-members (and (not (string-empty-p cur-gid))
+                                      (egfx-browser--group-get cur-gid)
+                                      (cl-remove-if-not
+                                       (lambda (x)
+                                         (equal (buffer-local-value 'egfx-browser--group-id x)
+                                                cur-gid))
+                                       ord)))
+                    (chip-r (and (> (length cur-members) 1)
+                                 (eq buf (car cur-members))
+                                 (egaf-layout-rect
+                                  app (intern (format "%s-%s"
+                                                      (if (eq axis 'x) "shell-grp" "sb-grp")
+                                                      cur-gid)))))
+                    (chip-mid (and chip-r
+                                   (if (eq axis 'x)
+                                       (+ (nth 0 chip-r) (* 0.5 (nth 2 chip-r)))
+                                     (+ (nth 1 chip-r) (* 0.5 (nth 3 chip-r))))))
+                    (tray-r (and (> (length cur-members) 1)
+                                 (eq buf (car (last cur-members)))
+                                 (egaf-layout-rect
+                                  app (intern (format "%s-%s"
+                                                      (if (eq axis 'x) "shell-tray" "sb-grp-box")
+                                                      cur-gid)))))
+                    (tray-end (and tray-r
+                                   (if (eq axis 'x)
+                                       (+ (nth 0 tray-r) (nth 2 tray-r))
+                                     (+ (nth 1 tray-r) (nth 3 tray-r)))))
+                    (prev-b nil) (prev-mid nil)
+                    (next-b nil) (next-mid nil))
+               (when idx
+                 (let ((i (1- idx)))
+                   (while (and (>= i 0) (null prev-mid))
+                     (let* ((cand (nth i ord))
+                            (mid (egfx-browser--shell-drag-neighbor-center app axis buf cand)))
+                       (when mid (setq prev-b cand prev-mid mid)))
+                     (setq i (1- i))))
+                 (let ((i (1+ idx)))
+                   (while (and (< i len) (null next-mid))
+                     (let* ((cand (nth i ord))
+                            (mid (egfx-browser--shell-drag-neighbor-center app axis buf cand)))
+                       (when mid (setq next-b cand next-mid mid)))
+                     (setq i (1+ i))))
+                 (cond
+                  ;; Pop first member cleanly out to the left/top past its group badge
+                  ((and chip-mid (< ghost-mid (- chip-mid 2.0)))
+                   (with-current-buffer buf
+                     (setq egfx-browser--group-id ""))
+                   (egfx-browser--butler-prune-empty-groups)
+                   (egfx-browser--session-mark-dirty)
+                   (setq reordered t))
+                  ;; Pop last member cleanly out to the right/bottom when at strip edge
+                  ((and tray-end (null next-b) (> ghost-mid (+ tray-end 18.0)))
+                   (with-current-buffer buf
+                     (setq egfx-browser--group-id ""))
+                   (egfx-browser--butler-prune-empty-groups)
+                   (egfx-browser--session-mark-dirty)
+                   (setq reordered t))
+                  ((and prev-mid (< ghost-mid (- prev-mid 4.0)))
+                   (setq reordered (egfx-browser--tab-reorder buf prev-b nil t)))
+                  ((and next-mid (> ghost-mid (+ next-mid 4.0)))
+                   (setq reordered (egfx-browser--tab-reorder buf next-b t t)))))))
+           (when (egaf-live-p app)
+             (egaf-update app :rev #'1+)
+             (when (and reordered (egaf-app-dirty app))
+               (ignore-errors (egaf-refresh app)))))))
+      ('end
+       (when (and egfx-browser--drag-tab-state
+                  (eq (plist-get egfx-browser--drag-tab-state :buf) buf))
+         (let* ((cur-gid (and (buffer-live-p buf)
+                              (or (buffer-local-value 'egfx-browser--group-id buf) "")))
+                (drop-gid (or (plist-get egfx-browser--drag-tab-state :hover-group)
+                              (egfx-browser--shell-drag-hit-group app axis ex ey cur-gid))))
+           (setq egfx-browser--drag-tab-state nil)
+           (when (and drop-gid (buffer-live-p buf))
+             (egfx-browser--shell-call-in-browser
+              (lambda () (egfx-browser-group-add-tab drop-gid buf))))
+           (when (egaf-live-p app)
+             (egaf-update app :rev #'1+)
+             (when (egaf-app-dirty app)
+               (ignore-errors (egaf-refresh app))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Declarative EGAF 40px Native-Styled Single-Row Top Bar Renderer
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--render-topbar (app st vw _vh)
+  "Render 40px architectural single-row EGAF top bar matching original aesthetic."
+  (let* ((_rev (egaf-get app :rev 0))
+         (base-px (float (or (egaf-style-get st :shell-base-px) 13.5)))
+         (active (egfx-browser--active-browser-buffer))
+         (sec-buf (and active (egfx-browser--split-live-secondary active)))
+         (tabs (egfx-browser--ordered-tabs))
+         (pinned (cl-remove-if-not
+                  (lambda (b) (buffer-local-value 'egfx-browser--pinned b))
+                  tabs))
+         (regular (cl-remove-if
+                   (lambda (b) (buffer-local-value 'egfx-browser--pinned b))
+                   tabs))
+         (can-back (and (buffer-live-p active)
+                        (buffer-local-value 'egfx-browser--can-back active)))
+         (can-fwd (and (buffer-live-p active)
+                       (buffer-local-value 'egfx-browser--can-forward active)))
+         (loading (and (buffer-live-p active)
+                       (buffer-local-value 'egfx-browser--loading active)))
+         (progress (and loading (buffer-live-p active)
+                        (float (or (buffer-local-value 'egfx-browser--progress active) 0.15))))
+         (act-url (or (and (buffer-live-p active)
+                           (buffer-local-value 'egfx-browser--url active))
+                      ""))
+         (start-p (egfx-browser--start-page-url-p act-url))
+         (sec-state (and (buffer-live-p active) (not start-p)
+                         (with-current-buffer active (egfx-browser--security-state))))
+         (bookmarked (and (not start-p)
+                          (not (string-empty-p act-url))
+                          (not (and (buffer-live-p active)
+                                    (buffer-local-value 'egfx-browser--private active)))
+                          (egfx-browser--store-bookmark-p act-url)))
+         (top-h (float (egfx-browser--shell-effective-topbar-height)))
+         (chrome-layout (egfx-browser--effective-chrome-layout))
+         (legacy-style (with-suppressed-warnings ((obsolete egfx-browser-tab-style))
+                         (or egfx-browser-tab-style 'compact)))
+         (fixed-style-p (eq legacy-style 'fixed))
+         (addr-only-p (eq chrome-layout 'minimal))
+         (load-prog-style (if (boundp 'egfx-browser-show-load-progress)
+                              egfx-browser-show-load-progress
+                            'icon))
+         (pin-title-p (and (boundp 'egfx-browser-pinned-tab-style)
+                           (eq egfx-browser-pinned-tab-style 'icon-title)))
+         (char-w (float (max 7 (or (ignore-errors (frame-char-width)) 9))))
+         (raw-max-w (and (boundp 'egfx-browser-tab-max-width)
+                         (integerp egfx-browser-tab-max-width)
+                         (> egfx-browser-tab-max-width 0)
+                         egfx-browser-tab-max-width))
+         ;; Pixels when >= 60 (canonical), or legacy column count * char-w when < 60
+         (max-tab-px (when raw-max-w
+                       (max 96.0 (min 360.0
+                                      (if (< raw-max-w 60)
+                                          (* (float raw-max-w) char-w)
+                                        (float raw-max-w))))))
+         ;; Deterministic uniform width for EVERY unpinned tab (active == inactive):
+         ;; clicking any tab changes ONLY highlight colors with 0.0px layout shift!
+         (uniform-tab-w
+          (cond
+           ((null max-tab-px)
+            (let* ((vis-reg (max 1 (cl-count-if
+                                    (lambda (b)
+                                      (let* ((gid (or (buffer-local-value 'egfx-browser--group-id b) ""))
+                                             (grp (and (not (string-empty-p gid))
+                                                       (egfx-browser--group-get gid))))
+                                        (or (null grp)
+                                            (not (plist-get grp :collapsed))
+                                            (eq b active))))
+                                    regular)))
+                   (pin-w (* (float (length pinned)) (if pin-title-p 110.0 34.0)))
+                   (avail (max 120.0 (- vw 300.0 pin-w))))
+              (max 104.0 (/ avail (float vis-reg)))))
+           ((< vw 640.0) (min max-tab-px 144.0))
+           (t (min max-tab-px 240.0))))
+         (chrome-bg (egaf-style-get st :surface-chrome))
+         (bdr-chrome (egaf-style-get st :border-chrome))
+         (elev-bg (egaf-style-get st :surface-elevated))
+         (hov-bg (egaf-style-get st :surface-hover))
+         (dark-p (egaf-style-get st :dark))
+         (fg (egaf-style-get st :text))
+         (fg-sec (egaf-style-get st :text-secondary))
+         (fg-mut (egaf-style-get st :text-muted))
+         (fg-susp (egfx-browser--color-blend chrome-bg fg (if dark-p 0.56 0.52)))
+         (accent (egaf-style-get st :accent))
+         (warn-col (egaf-style-get st :warning))
+         (ok-col (egaf-style-get st :success))
+         (act-badges (egfx-browser--shell-active-badges active st base-px t))
+         (right-dyn (egfx-browser--shell-right-dynamic-nodes active st vw base-px))
+         (hairline (egaf-color-alpha fg (if dark-p 0.13 0.14)))
+         (act-gleam (egaf-color-alpha fg (if dark-p 0.14 0.15)))
+         ;; Fully opaque blended icon tones -> zero alpha-overlap hotspots at joints!
+         (dim-close (egfx-browser--color-blend chrome-bg fg (if dark-p 0.44 0.46)))
+         (dis-ico (egfx-browser--color-blend chrome-bg fg (if dark-p 0.34 0.34)))
+         (ico-hi (egfx-browser--color-blend chrome-bg fg (if dark-p 0.88 0.86)))
+         (drag-st (and egfx-browser--drag-tab-state
+                       (eq (plist-get egfx-browser--drag-tab-state :axis) 'x)
+                       (buffer-live-p (plist-get egfx-browser--drag-tab-state :buf))
+                       egfx-browser--drag-tab-state))
+         (drag-buf (and drag-st (plist-get drag-st :buf)))
+         (drag-hover-gid (and drag-st (plist-get drag-st :hover-group)))
+         (pill-nodes nil)
+         (strip-natural-w 0.0)
+         (strip-item-cnt 0)
+         (prev-kind nil)
+         (emitted-groups (make-hash-table :test #'equal)))
+    (cl-labels
+        ((make-vsep (h visible-p)
+           ;; Always occupies exact 1.0px slot so active-tab switches shift 0.0px!
+           (egaf-box :width 1.0 :height h
+                     :bg (if visible-p hairline 'transparent)
+                     :flex-shrink 0.0))
+         (render-top-tab (b in-group-p &optional last-in-group-p)
+           (let* ((bst (egfx-browser--tabs-buffer-snapshot b))
+                  (tid (or (plist-get bst :tab-id) (buffer-name b)))
+                  (is-act (eq b active))
+                  (is-sec (eq b sec-buf))
+                  (is-dragging (eq b drag-buf))
+                  (burl (or (plist-get bst :url) ""))
+                  (bpriv (plist-get bst :private))
+                  (ttl (egfx-browser--tab-display-title bst))
+                  (audio (plist-get bst :playing-audio))
+                  (muted (plist-get bst :muted))
+                  (susp (plist-get bst :suspended))
+                  (nhuman (plist-get bst :need-human))
+                  (tab-id-sym (intern (format "shell-tab-%s" tid)))
+                  (cls-id-sym (intern (format "shell-close-%s" tid)))
+                  (mut-id-sym (intern (format "shell-mute-%s" tid)))
+                  ;; Unified architectural 28px datum & crisp 3px micro-radius;
+                  ;; in-group tabs sit 100% flush top/bottom with zero nested border!
+                  (tab-h 28.0)
+                  (tab-r (cond
+                          ((not in-group-p) 3.0)
+                          (last-in-group-p '(0.0 3.0 3.0 0.0))
+                          (t 0.0)))
+                  (tab-w uniform-tab-w))
+             (cons
+              tab-w
+              (egaf-hstack
+               :key tab-id-sym :id tab-id-sym
+               :width tab-w :height tab-h :padding '(0 8) :gap 6.0 :radius tab-r
+               :align 'center :flex-shrink 0.0 :overflow 'hidden :cursor 'pointer
+               ;; Clean transparent gap under dragged tab (native Chrome/Safari feel, zero empty box!)
+               :bg (cond (is-dragging 'transparent)
+                         (is-act elev-bg)
+                         (is-sec (egaf-color-alpha accent 0.11))
+                         (t 'transparent))
+               ;; Ungrouped tabs keep permanent 1px border slot (0px jump);
+               ;; grouped tabs fill flush inside the outer group frame (zero double border!).
+               :border (unless in-group-p
+                         (list 1.0
+                               (cond
+                                (is-dragging 'transparent)
+                                (is-act act-gleam)
+                                (is-sec (egaf-color-alpha accent 0.28))
+                                (t 'transparent))))
+               :hover (unless (or is-act is-dragging) (list :bg hov-bg))
+               :on-pointer-enter
+               (lambda (_e)
+                 (unless (or is-act egfx-browser--drag-tab-state)
+                   (egfx-browser--shell-arm-hover-preview app tab-id-sym b)))
+               :on-pointer-leave
+               (lambda (_e)
+                 (egfx-browser--shell-disarm-hover-preview))
+               :on-pointer-up
+               (lambda (ev)
+                 (when (eq (plist-get ev :button) 'right)
+                   (egaf-stop-propagation ev)
+                   (egfx-browser--shell-tab-context-menu b)))
+               :on-drag
+               (lambda (ev)
+                 (egfx-browser--shell-handle-tab-drag app 'x b tab-id-sym ev))
+               :on-click
+               (lambda (ev)
+                 (cond
+                  ((eq (plist-get ev :button) 'middle)
+                   (egfx-browser--shell-call-in-browser
+                    (lambda () (egfx-browser--close-buffer b))))
+                  ((and is-act (not fixed-style-p))
+                   (egfx-browser--shell-call-in-browser #'egfx-browser-edit-url))
+                  (t
+                   (egfx-browser--shell-activate-tab b))))
+               (unless is-dragging
+                 (list
+                  (if (and nhuman (not is-act))
+                      (egaf-box :width 15.0 :height 15.0 :align 'center :justify 'center
+                                :flex-shrink 0.0
+                        (egaf-box :width 7.0 :height 7.0 :radius 99.0 :bg warn-col))
+                    (egfx-browser--shell-favicon burl st bpriv b 15.0))
+                  (egaf-text ttl :size (- base-px 0.5)
+                             :weight (if is-act 'semibold 'normal)
+                             :color (cond (is-act fg) (susp fg-susp) (t fg-sec))
+                             :flex 1.0 :ellipsis t)
+                  (when (or audio muted)
+                    (egaf-box :key mut-id-sym :id mut-id-sym
+                              :width 18.0 :height 18.0 :radius 3.0 :align 'center :justify 'center
+                              :flex-shrink 0.0 :hover (list :bg hov-bg)
+                              :on-click (lambda (ev)
+                                          (egaf-stop-propagation ev)
+                                          (egfx-browser-toggle-mute-buffer b))
+                      (egfx-browser--vec-speaker (if muted fg-mut ok-col) muted t)))
+                  (egaf-box :key cls-id-sym :id cls-id-sym
+                            :width 18.0 :height 18.0 :radius 3.0 :align 'center :justify 'center
+                            :flex-shrink 0.0
+                            :hover (list :bg (egaf-color-alpha (egaf-style-get st :danger) 0.20))
+                            :on-click (lambda (ev)
+                                        (egaf-stop-propagation ev)
+                                        (egfx-browser--shell-call-in-browser
+                                         (lambda () (egfx-browser--close-buffer b))))
+                    (egfx-browser--vec-stop (if is-act fg-sec dim-close) 11.0)))))))))
+      ;; Scheme A: Architectural flush-fit 3px micro-radius group blocks (zero inner gutter!)
+      (unless addr-only-p
+        (dolist (b regular)
+          (let* ((gid (or (buffer-local-value 'egfx-browser--group-id b) ""))
+                 (grp (and (not (string-empty-p gid)) (egfx-browser--group-get gid))))
+            (cond
+             (grp
+              (unless (gethash gid emitted-groups)
+                (puthash gid t emitted-groups)
+                (let* ((gcol (or (plist-get grp :color) accent))
+                       (gfg (egfx-browser--contrast-fg gcol))
+                       (gtitle (or (plist-get grp :title) "Stack"))
+                       (gcollapsed (plist-get grp :collapsed))
+                       (is-drop-tgt (equal gid drag-hover-gid))
+                       (members (cl-remove-if-not
+                                 (lambda (x)
+                                   (equal (buffer-local-value 'egfx-browser--group-id x) gid))
+                                 regular))
+                       (vis-members (if gcollapsed
+                                        (cl-remove-if-not (lambda (x) (eq x active)) members)
+                                      members))
+                       (vis-cnt (length vis-members))
+                       (chip-font (egaf-style-get st :font-sans))
+                       (cnt-str (format "%d" (length members)))
+                       (title-w (float (or (plist-get (egfx-measure-text
+                                                       gtitle :size (- base-px 1.5)
+                                                       :font chip-font :weight 'semibold)
+                                                      :width)
+                                           0.0)))
+                       (cnt-w (float (or (plist-get (egfx-measure-text
+                                                     cnt-str :size (- base-px 2.5)
+                                                     :font chip-font :weight 'semibold)
+                                                    :width)
+                                         0.0)))
+                       ;; Exact flush cap width: padding(16) + 2*gap(10) + icon(9.5) + text + count
+                       (chip-w (min 156.0 (+ 16.0 10.0 9.5 title-w cnt-w)))
+                       (chip-id (intern (format "shell-grp-%s" gid)))
+                       (tray-id (intern (format "shell-tray-%s" gid)))
+                       (inner-nodes nil)
+                       (inner-w chip-w)
+                       (m-prev-kind 'chip)
+                       (m-idx 0))
+                  ;; Flush left cap: fills 100% top/bottom/left of the 28px group frame (0px air gap!)
+                  (push
+                   (egaf-hstack
+                    :key chip-id :id chip-id
+                    :height 28.0 :max-width 156.0 :padding '(0 8) :gap 5.0
+                    :radius (if vis-members '(3.0 0.0 0.0 3.0) 3.0)
+                    :align 'center :overflow 'hidden :flex-shrink 0.0 :cursor 'pointer
+                    :bg gcol
+                    :border (when is-drop-tgt (list 1.5 fg))
+                    :hover (list :bg (egfx-browser--color-blend gcol gfg 0.14))
+                    :on-pointer-up (lambda (ev)
+                                     (when (eq (plist-get ev :button) 'right)
+                                       (egaf-stop-propagation ev)
+                                       (egfx-browser--shell-group-context-menu gid)))
+                    :on-click (lambda (_e)
+                                (egfx-browser--shell-call-in-browser
+                                 (lambda () (egfx-browser-group-toggle-collapse gid))))
+                    (egaf-icon (if gcollapsed 'chevron-right 'chevron-down)
+                               :size 9.5 :color gfg)
+                    (egaf-text gtitle :size (- base-px 1.5) :font chip-font
+                               :weight 'semibold :color gfg :ellipsis t)
+                    (egaf-text cnt-str :size (- base-px 2.5) :font chip-font
+                               :weight 'semibold
+                               :color (egfx-browser--color-blend gcol gfg 0.72) :ellipsis nil))
+                   inner-nodes)
+                  (dolist (mb vis-members)
+                    (setq m-idx (1+ m-idx))
+                    (let* ((m-act (eq mb active))
+                           (is-last (= m-idx vis-cnt))
+                           (pair (render-top-tab mb t is-last)))
+                      (when (memq m-prev-kind '(active inactive))
+                        (push (make-vsep 16.0 (or (eq m-prev-kind 'active) m-act
+                                                  (and (eq m-prev-kind 'inactive) (not m-act))))
+                              inner-nodes)
+                        (setq inner-w (+ inner-w 1.0)))
+                      (push (cdr pair) inner-nodes)
+                      (setq inner-w (+ inner-w (car pair))
+                            m-prev-kind (if m-act 'active 'inactive))))
+                  (setq strip-natural-w (+ strip-natural-w inner-w)
+                        strip-item-cnt (1+ strip-item-cnt)
+                        prev-kind 'tray)
+                  ;; Flush architectural group container (H=28, R=3, padding=0, gap=0):
+                  ;; overlay 1px frame stays crisp on top of active/inactive member fills.
+                  (push
+                   (egaf-zstack
+                    :key tray-id :id tray-id
+                    :width inner-w :height 28.0 :radius 3.0
+                    :flex-shrink 0.0 :overflow 'hidden
+                    :bg (egaf-color-alpha gcol (if vis-members (if dark-p 0.09 0.055) 0.0))
+                    (egaf-hstack :width 'fill :height 28.0 :padding 0.0 :gap 0.0
+                                 :align 'center :overflow 'hidden
+                      (nreverse inner-nodes))
+                    (when (or vis-members is-drop-tgt)
+                      (egaf-box :position 'absolute :left 0.0 :top 0.0 :right 0.0 :bottom 0.0
+                                :radius 3.0 :pointer-events 'none
+                                :border (list 1.0
+                                              (if is-drop-tgt gcol
+                                                (egaf-color-alpha gcol (if dark-p 0.56 0.48)))))))
+                   pill-nodes))))
+             (t
+              (let* ((is-act (eq b active))
+                     (pair (render-top-tab b nil)))
+                ;; Constant 1px separator slot between every adjacent pair of ungrouped tabs!
+                (when (memq prev-kind '(active inactive))
+                  (push (make-vsep 14.0 (and (eq prev-kind 'inactive) (not is-act)))
+                        pill-nodes)
+                  (setq strip-natural-w (+ strip-natural-w 1.0)
+                        strip-item-cnt (1+ strip-item-cnt)))
+                (push (cdr pair) pill-nodes)
+                (setq strip-natural-w (+ strip-natural-w (car pair))
+                      strip-item-cnt (1+ strip-item-cnt)
+                      prev-kind (if is-act 'active 'inactive)))))))))
+    (egaf-zstack :width 'fill :height 'fill :bg chrome-bg
+      ;; Absolute 1px bottom hairline so inner hstack keeps exact `top-h' matching Sidebar nav row!
+      (egaf-hstack :width 'fill :height top-h :padding '(0 8) :gap 4.0 :align 'center
+        ;; 1. Left uniform borderless ghost navigation controls (exact 0.0px anchor with Sidebar!)
+        (egaf-hstack :gap 2.0 :align 'center :flex-shrink 0.0
+          (unless (eq legacy-style 'none)
+            (egfx-browser--shell-icon-btn
+             'shell-btn-sidebar
+             (egfx-browser--vec-sidebar (if (egfx-browser--shell-sidebar-open-p) fg ico-hi))
+             :style st :active (egfx-browser--shell-sidebar-open-p)
+             :on-click (lambda (_e)
+                         (egfx-browser--shell-call-in-browser
+                          #'egfx-browser-sidebar-toggle))))
+          (egfx-browser--shell-icon-btn
+           'shell-btn-back
+           (egfx-browser--vec-back (if can-back ico-hi dis-ico))
+           :style st :disabled (not can-back)
+           :on-click (lambda (_e)
+                       (egfx-browser--shell-call-in-browser #'egfx-browser-back)))
+          (egfx-browser--shell-icon-btn
+           'shell-btn-fwd
+           (egfx-browser--vec-forward (if can-fwd ico-hi dis-ico))
+           :style st :disabled (not can-fwd)
+           :on-click (lambda (_e)
+                       (egfx-browser--shell-call-in-browser #'egfx-browser-forward)))
+          (egfx-browser--shell-icon-btn
+           'shell-btn-reload
+           (if (and loading load-prog-style)
+               (egfx-browser--vec-stop warn-col 14.0)
+             (egfx-browser--vec-reload ico-hi))
+           :style st
+           :on-click (lambda (ev)
+                       (let ((hard (memq 'shift (plist-get ev :modifiers))))
+                         (egfx-browser--shell-call-in-browser
+                          (if loading
+                              #'egfx-browser-stop
+                            (lambda () (egfx-browser-reload hard)))))))
+          (when (and loading (eq load-prog-style 'percent))
+            (egaf-text (format "%d%%" (min 99 (max 1 (round (* 100.0 (or progress 0.1))))))
+                       :size (- base-px 2.0) :weight 'semibold :color warn-col :ellipsis nil)))
+        ;; 2. Flush borderless Pinned Dock icon slots (or icon+title per `pinned-tab-style')
+        (when (and pinned (not addr-only-p))
+          (egaf-hstack :gap 2.0 :align 'center :flex-shrink 0.0 :padding '(0 2 0 4)
+            (mapcar
+             (lambda (pb)
+               (let* ((pst (egfx-browser--tabs-buffer-snapshot pb))
+                      (ptid (or (plist-get pst :tab-id) (buffer-name pb)))
+                      (is-act (eq pb active))
+                      (phome (or (plist-get pst :pinned-home-url) ""))
+                      (purl (or (plist-get pst :url) ""))
+                      (pttl (egfx-browser--tab-display-title pst))
+                      (drifted (and (not (string-empty-p phome)) (not (equal phome purl))))
+                      (paudio (plist-get pst :playing-audio))
+                      (pmuted (plist-get pst :muted))
+                      (pid-sym (intern (format "shell-pin-%s" ptid)))
+                      (pmut-sym (intern (format "shell-pin-mute-%s" ptid))))
+                 (egaf-hstack
+                  :key pid-sym :id pid-sym
+                  :height 28.0 :padding '(0 7) :gap 5.0 :radius 3.0 :align 'center
+                  :max-width (when pin-title-p 132.0)
+                  :flex-shrink 0.0 :overflow 'hidden :cursor 'pointer
+                  :bg (if is-act elev-bg 'transparent)
+                  :border (list 1.0 (if is-act act-gleam 'transparent))
+                  :hover (unless is-act (list :bg hov-bg))
+                  :on-pointer-up
+                  (lambda (ev)
+                    (when (eq (plist-get ev :button) 'right)
+                      (egaf-stop-propagation ev)
+                      (egfx-browser--shell-tab-context-menu pb)))
+                  :on-click
+                  (lambda (_e)
+                    (if (and is-act drifted)
+                        (egfx-browser--shell-call-in-browser
+                         (lambda () (egfx-browser-pinned-reset pb)))
+                      (egfx-browser--shell-activate-tab pb)))
+                  (egfx-browser--shell-favicon purl st (plist-get pst :private) pb 16.0)
+                  (when pin-title-p
+                    (egaf-text pttl :size (- base-px 1.0)
+                               :weight (if is-act 'semibold 'normal)
+                               :color (if is-act fg fg-sec) :ellipsis t))
+                  (when drifted
+                    (egaf-box :width 4.5 :height 4.5 :radius 99.0 :bg accent))
+                  (when (or paudio pmuted)
+                    (egaf-box :key pmut-sym :id pmut-sym
+                              :width 16.0 :height 16.0 :radius 3.0
+                              :align 'center :justify 'center
+                              :hover (list :bg hov-bg)
+                              :on-click (lambda (ev)
+                                          (egaf-stop-propagation ev)
+                                          (egfx-browser-toggle-mute-buffer pb))
+                      (egfx-browser--vec-speaker (if pmuted fg-mut ok-col) pmuted t))))))
+             pinned)
+            (egaf-box :width 1.0 :height 16.0 :margin '(0 4) :bg hairline :flex-shrink 0.0)))
+        ;; 3. Either single-row Address Pill (`minimal') OR Fluid Scrollable Tab Strip
+        (if addr-only-p
+            (let* ((ast (and (buffer-live-p active) (egfx-browser--tabs-buffer-snapshot active)))
+                   (attl (if ast (egfx-browser--tab-display-title ast) "New Tab"))
+                   (ahost (or (egfx-browser--short-host act-url) "")))
+              (egaf-hstack :id 'shell-addr-bar :flex 1.0 :height 28.0 :padding '(0 10)
+                           :gap 7.0 :radius 3.0 :align 'center :cursor 'pointer
+                           :bg elev-bg :border (list 1.0 act-gleam)
+                           :on-click (lambda (_e)
+                                       (egfx-browser--shell-call-in-browser
+                                        #'egfx-browser-edit-url))
+                (when act-badges
+                  (egaf-hstack :gap 4.0 :align 'center :flex-shrink 0.0 act-badges))
+                (unless start-p
+                  (egfx-browser--shell-favicon act-url st
+                                               (and ast (plist-get ast :private))
+                                               active 15.0))
+                (egaf-text attl :size (- base-px 0.5) :weight 'semibold :color fg :ellipsis t)
+                (when (and (not start-p) (not (string-empty-p ahost)))
+                  (egaf-text (concat "· " ahost) :size (- base-px 2.0) :color fg-mut :ellipsis t))
+                (egaf-spacer)
+                (when (not start-p)
+                  (egaf-box :key 'shell-btn-bookmark :id 'shell-btn-bookmark
+                            :width 22.0 :height 22.0 :radius 3.0 :align 'center :justify 'center
+                            :flex-shrink 0.0 :cursor 'pointer :hover (list :bg hov-bg)
+                            :on-click (lambda (ev)
+                                        (egaf-stop-propagation ev)
+                                        (let ((edit-p (memq 'shift (plist-get ev :modifiers))))
+                                          (egfx-browser--shell-call-in-browser
+                                           (lambda () (egfx-browser-bookmark-toggle edit-p)))))
+                    (egfx-browser--vec-star (if bookmarked warn-col fg-mut) bookmarked)))))
+          (list
+           (when (> strip-item-cnt 0)
+             (egaf-scroll :id 'shell-top-tabs :scroll-id 'shell-top-tabs
+                          :width (+ strip-natural-w (* 3.0 (float (max 0 (1- strip-item-cnt)))) 1.0)
+                          :min-width 48.0 :flex-shrink 1.0 :height 28.0
+                          :direction 'row :overflow-x 'auto :show-scrollbar nil
+               (egaf-hstack :height 28.0 :gap 3.0 :align 'center :flex-shrink 0.0
+                 (nreverse pill-nodes))))
+           (egfx-browser--shell-icon-btn
+            'shell-btn-new
+            (egfx-browser--vec-plus ico-hi 15.0)
+            :style st :size 28.0
+            :on-click (lambda (_e)
+                        (egfx-browser--shell-call-in-browser
+                         (lambda ()
+                           (egfx-browser--open-with-options
+                            egfx-browser-home-url)))))))
+        ;; 4. Right dynamic status pills + fixed-slot Lock / Bookmark / Split / Omni / Menu
+        (egaf-hstack :gap 2.0 :align 'center :flex-shrink 0.0
+                     :margin-left (unless addr-only-p 'auto)
+          (when (and (not addr-only-p) act-badges)
+            (egaf-hstack :gap 4.0 :align 'center :flex-shrink 0.0 act-badges))
+          right-dyn
+          ;; Fixed-slot Page Security / Info button (0.0px shift across all tabs!)
+          (when (and (>= vw 620.0) (not addr-only-p))
+            (egfx-browser--shell-icon-btn
+             'shell-badge-lock
+             (egfx-browser--vec-lock (if (eq sec-state 'secure) ico-hi dis-ico))
+             :style st :size 28.0 :disabled start-p
+             :on-click (lambda (_e)
+                         (egfx-browser--shell-call-in-browser
+                          #'egfx-browser-page-info))))
+          ;; Fixed-slot Bookmark Star button (0.0px shift across start/web/pinned tabs!)
+          (when (and (>= vw 560.0) (not addr-only-p))
+            (egfx-browser--shell-icon-btn
+             'shell-btn-bookmark
+             (egfx-browser--vec-star (cond (start-p dis-ico)
+                                           (bookmarked warn-col)
+                                           (t ico-hi))
+                                     bookmarked)
+             :style st :size 28.0 :disabled start-p
+             :on-click (lambda (ev)
+                         (let ((edit-p (memq 'shift (plist-get ev :modifiers))))
+                           (egfx-browser--shell-call-in-browser
+                            (lambda () (egfx-browser-bookmark-toggle edit-p)))))))
+          (egfx-browser--shell-icon-btn
+           'shell-btn-split
+           (egfx-browser--vec-split (if sec-buf fg ico-hi))
+           :style st :size 28.0 :active (and sec-buf t)
+           :on-click (lambda (_e)
+                       (egfx-browser--shell-call-in-browser
+                        #'egfx-browser-split-toggle)))
+          (cond
+           ((eq legacy-style 'popover)
+            (egaf-hstack :id 'shell-btn-omni :height 26.0 :padding '(0 8) :gap 5.0
+                         :radius 3.0 :align 'center :cursor 'pointer
+                         :bg (egaf-style-get st :surface-2) :hover (list :bg hov-bg)
+                         :on-click (lambda (_e)
+                                     (egfx-browser--shell-call-in-browser
+                                      #'egfx-browser-omni-switcher))
+              (egfx-browser--vec-search ico-hi 13.0)
+              (egaf-text (format "%d" (length tabs))
+                         :size (- base-px 1.5) :weight 'semibold :color fg)))
+           ((not (eq legacy-style 'none))
+            (egfx-browser--shell-icon-btn
+             'shell-btn-omni
+             (egfx-browser--vec-search ico-hi 14.5)
+             :style st :size 28.0
+             :on-click (lambda (_e)
+                         (egfx-browser--shell-call-in-browser
+                          #'egfx-browser-omni-switcher)))))
+          (egfx-browser--shell-icon-btn
+           'shell-btn-menu
+           (egfx-browser--vec-menu ico-hi)
+           :style st :size 28.0
+           :on-click (lambda (_e)
+                       (egfx-browser--shell-call-in-browser #'egfx-browser-menu)))))
+      (egaf-box :position 'absolute :left 0.0 :right 0.0 :bottom 0.0
+                :height 1.0 :bg bdr-chrome :pointer-events 'none)
+      ;; Smooth 2px bottom loading progress bar (honors `egfx-browser-show-load-progress')
+      (when (and progress load-prog-style (> progress 0.0))
+        (egaf-box :position 'absolute :left 0.0 :bottom 0.0
+                  :width (* vw (min 1.0 (max 0.06 progress))) :height 2.0
+                  :bg accent))
+      ;; 120 FPS lifted floating tab pill with native GPU drop shadow & clean border
+      (when drag-st
+        (let* ((dst (egfx-browser--tabs-buffer-snapshot drag-buf))
+               (durl (or (plist-get dst :url) ""))
+               (dttl (egfx-browser--tab-display-title dst))
+               (dw (plist-get drag-st :tab-w))
+               (dh (plist-get drag-st :tab-h))
+               (min-x (float (or (plist-get drag-st :strip-min) 8.0)))
+               (gx (max min-x (min (- vw dw 8.0)
+                                   (- (plist-get drag-st :cur-x)
+                                      (plist-get drag-st :grab-offset)))))
+               (gy (max 2.0 (- (float (plist-get drag-st :tab-y)) 1.0)))
+               (drop-grp (and drag-hover-gid (egfx-browser--group-get drag-hover-gid)))
+               (ghost-bdr (if drop-grp
+                              (or (plist-get drop-grp :color) accent)
+                            (egaf-color-alpha fg (if dark-p 0.20 0.16)))))
+          (egaf-hstack
+           :id 'shell-drag-ghost
+           :position 'absolute :left gx :top gy
+           :width dw :height dh :padding '(0 8) :gap 6.0 :radius 3.0
+           :align 'center :overflow 'hidden :pointer-events 'none
+           :bg elev-bg
+           :border (list 1.0 ghost-bdr)
+           :shadow (list :blur 14.0 :dy 3.0 :color (if dark-p "#00000080" "#00000028"))
+           (egfx-browser--shell-favicon durl st (plist-get dst :private) drag-buf 15.0)
+           (egaf-text dttl :size (- base-px 0.5) :weight 'semibold :color fg
+                      :flex 1.0 :ellipsis t)
+           (egfx-browser--vec-stop fg-sec 11.0)))))))
+
+;; ---------------------------------------------------------------------------
+;; Declarative EGAF 260px Full-Height Sidebar & Floating Drawer Renderer
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--render-sidebar (app st _vw _vh &optional in-drawer)
+  "Render 260px full-height EGAF sidebar (0px top bar!) or floating IN-DRAWER."
+  (let* ((_rev (egaf-get app :rev 0))
+         (base-px (float (or (egaf-style-get st :shell-base-px) 13.5)))
+         (active (egfx-browser--active-browser-buffer))
+         (sec-buf (and active (egfx-browser--split-live-secondary active)))
+         (act-st (and (buffer-live-p active) (egfx-browser--tabs-buffer-snapshot active)))
+         (act-url (or (plist-get act-st :url) ""))
+         (act-hover (and (buffer-live-p active)
+                         (buffer-local-value 'egfx-browser--hover-url active)))
+         (start-p (egfx-browser--start-page-url-p act-url))
+         (act-host (cond
+                    ((and (stringp act-hover) (not (string-empty-p act-hover)))
+                     (concat "↗ " act-hover))
+                    (start-p "Search or enter URL…")
+                    ((not (string-empty-p (or (egfx-browser--short-host act-url) "")))
+                     (egfx-browser--short-host act-url))
+                    ((not (string-empty-p act-url)) act-url)
+                    (t "Search or enter URL…")))
+         (sec-state (and (buffer-live-p active) (not start-p)
+                         (with-current-buffer active (egfx-browser--security-state))))
+         (can-back (and (buffer-live-p active)
+                        (buffer-local-value 'egfx-browser--can-back active)))
+         (can-fwd (and (buffer-live-p active)
+                       (buffer-local-value 'egfx-browser--can-forward active)))
+         (loading (plist-get act-st :loading))
+         (bookmarked (and (not (string-empty-p act-url))
+                          (not start-p)
+                          (not (plist-get act-st :private))
+                          (egfx-browser--store-bookmark-p act-url)))
+         (act-badges (egfx-browser--shell-active-badges active st base-px t))
+         (tabs (egfx-browser--ordered-tabs))
+         (pinned (cl-remove-if-not
+                  (lambda (b) (buffer-local-value 'egfx-browser--pinned b))
+                  tabs))
+         (regular (cl-remove-if
+                   (lambda (b) (buffer-local-value 'egfx-browser--pinned b))
+                   tabs))
+         (earlier (egfx-browser--earlier-tabs))
+         (spaces (egfx-browser-space-list))
+         (top-h (float (egfx-browser--shell-effective-topbar-height)))
+         (sb-bg (egaf-style-get st :surface-chrome))
+         (bdr-chrome (egaf-style-get st :border-chrome))
+         (elev-bg (egaf-style-get st :surface-elevated))
+         (surf2 (egaf-style-get st :surface-2))
+         (hov-bg (egaf-style-get st :surface-hover))
+         (dark-p (egaf-style-get st :dark))
+         (fg (egaf-style-get st :text))
+         (fg-sec (egaf-style-get st :text-secondary))
+         (fg-mut (egaf-style-get st :text-muted))
+         (ico-hi (egfx-browser--color-blend sb-bg fg (if dark-p 0.88 0.86)))
+         (dis-ico (egfx-browser--color-blend sb-bg fg (if dark-p 0.34 0.34)))
+         (accent (egaf-style-get st :accent))
+         (warn-col (egaf-style-get st :warning))
+         (ok-col (egaf-style-get st :success))
+         (drag-st (and egfx-browser--drag-tab-state
+                       (eq (plist-get egfx-browser--drag-tab-state :axis) 'y)
+                       (buffer-live-p (plist-get egfx-browser--drag-tab-state :buf))
+                       egfx-browser--drag-tab-state))
+         (drag-buf (and drag-st (plist-get drag-st :buf)))
+         (drag-hover-gid (and drag-st (plist-get drag-st :hover-group)))
+         (emitted-groups (make-hash-table :test #'equal))
+         (tree-nodes nil))
+    (cl-labels
+        ((render-tab-row (b &optional group-color)
+           (let* ((bst (egfx-browser--tabs-buffer-snapshot b))
+                  (tid (or (plist-get bst :tab-id) (buffer-name b)))
+                  (burl (or (plist-get bst :url) ""))
+                  (bstart-p (egfx-browser--start-page-url-p burl))
+                  (bpriv (plist-get bst :private))
+                  (is-act (eq b active))
+                  (is-sec (eq b sec-buf))
+                  (is-dragging (eq b drag-buf))
+                  (ttl (egfx-browser--tab-display-title bst))
+                  (host (or (egfx-browser--short-host burl) ""))
+                  (audio (plist-get bst :playing-audio))
+                  (muted (plist-get bst :muted))
+                  (susp (plist-get bst :suspended))
+                  (nhuman (plist-get bst :need-human))
+                  (row-id (intern (format "sb-tab-%s" tid)))
+                  (cls-id (intern (format "sb-close-%s" tid)))
+                  (mut-id (intern (format "sb-mute-%s" tid))))
+             (egaf-hstack
+              :key row-id :id row-id
+              :width 'fill :height 36.0 :padding (if group-color '(0 7 0 9) '(0 9))
+              :gap 8.0 :radius 3.0 :align 'center :overflow 'hidden :cursor 'pointer
+              :bg (cond (is-dragging 'transparent)
+                        (is-act elev-bg)
+                        (is-sec (egaf-color-alpha accent 0.10))
+                        (t 'transparent))
+              :border (list 1.0
+                            (cond
+                             (is-dragging 'transparent)
+                             (is-act (egaf-style-get st :border-subtle))
+                             (is-sec (egaf-color-alpha accent 0.28))
+                             (t 'transparent)))
+              :hover (unless (or is-act is-dragging) (list :bg hov-bg))
+              :on-pointer-up
+              (lambda (ev)
+                (when (eq (plist-get ev :button) 'right)
+                  (egaf-stop-propagation ev)
+                  (egfx-browser--shell-tab-context-menu b)))
+              :on-drag
+              (lambda (ev)
+                (egfx-browser--shell-handle-tab-drag app 'y b row-id ev))
+              :on-click
+              (lambda (ev)
+                (if (eq (plist-get ev :button) 'middle)
+                    (egfx-browser--shell-call-in-browser
+                     (lambda () (egfx-browser--close-buffer b)))
+                  (egfx-browser--shell-activate-tab b in-drawer)))
+              (unless is-dragging
+                (list
+                 (if nhuman
+                     (egaf-box :width 8.0 :height 8.0 :radius 2.0 :bg warn-col :flex-shrink 0.0)
+                   (egfx-browser--shell-favicon burl st bpriv b 16.0))
+                 (egaf-vstack :flex 1.0 :gap 1.0 :overflow 'hidden
+                   (egaf-text ttl :size (- base-px 0.5)
+                              :weight (if is-act 'semibold 'normal)
+                              :color (cond (is-act fg) (susp fg-mut) (t fg-sec))
+                              :ellipsis t)
+                   (egaf-text (cond (is-sec (concat "Split · " (if bstart-p "Start Page" host)))
+                                    (bstart-p "Start Page")
+                                    (susp (if (string-empty-p host) "Suspended · 0 MB" (concat host " · Suspended")))
+                                    (t host))
+                              :size (- base-px 2.5) :color fg-mut :ellipsis t))
+                 (when (or audio muted)
+                   (egaf-box :key mut-id :id mut-id
+                             :width 24.0 :height 24.0 :radius 3.0 :align 'center :justify 'center
+                             :flex-shrink 0.0 :hover (list :bg hov-bg)
+                             :on-click (lambda (ev)
+                                         (egaf-stop-propagation ev)
+                                         (egfx-browser-toggle-mute-buffer b))
+                     (egfx-browser--vec-speaker (if muted fg-mut ok-col) muted t)))
+                 (egaf-box :key cls-id :id cls-id
+                           :width 22.0 :height 22.0 :radius 3.0 :align 'center :justify 'center
+                           :flex-shrink 0.0
+                           :hover (list :bg (egaf-color-alpha (egaf-style-get st :danger) 0.22))
+                           :on-click (lambda (ev)
+                                       (egaf-stop-propagation ev)
+                                       (egfx-browser--shell-call-in-browser
+                                        (lambda () (egfx-browser--close-buffer b))))
+                   (egfx-browser--vec-stop fg-sec 12.5))))))))
+      (dolist (b regular)
+        (let* ((gid (or (buffer-local-value 'egfx-browser--group-id b) ""))
+               (grp (and (not (string-empty-p gid)) (egfx-browser--group-get gid))))
+          (if (null grp)
+              (push (render-tab-row b nil) tree-nodes)
+            (unless (gethash gid emitted-groups)
+              (puthash gid t emitted-groups)
+              (let* ((gcol (or (plist-get grp :color) accent))
+                     (gfg (egfx-browser--contrast-fg gcol))
+                     (gtitle (or (plist-get grp :title) "Stack"))
+                     (gcollapsed (plist-get grp :collapsed))
+                     (is-drop-tgt (equal gid drag-hover-gid))
+                     (members (cl-remove-if-not
+                               (lambda (x)
+                                 (equal (buffer-local-value 'egfx-browser--group-id x) gid))
+                               regular))
+                     (gbox-id (intern (format "sb-grp-box-%s" gid)))
+                     (ghdr-id (intern (format "sb-grp-%s" gid)))
+                     (gnew-id (intern (format "sb-grp-new-%s" gid)))
+                     (gmenu-id (intern (format "sb-grp-menu-%s" gid))))
+                ;; Architectural twin of the topbar group block: crisp 4px frame +
+                ;; flush-style 3px title badge + quiet `+` / `⋯` icon actions.
+                (push
+                 (egaf-vstack
+                  :key gbox-id :id gbox-id
+                  :width 'fill :radius 4.0 :overflow 'hidden :gap 0.0
+                  :bg (if gcollapsed 'transparent
+                        (egaf-color-alpha gcol (if dark-p 0.045 0.035)))
+                  :border (list 1.0
+                                (cond
+                                 (is-drop-tgt gcol)
+                                 (gcollapsed 'transparent)
+                                 (t (egaf-color-alpha gcol (if dark-p 0.48 0.42)))))
+                  (egaf-hstack
+                   :key ghdr-id :id ghdr-id
+                   :width 'fill :height 28.0 :padding '(0 4 0 0) :gap 4.0
+                   :align 'center :cursor 'pointer
+                   :bg 'transparent
+                   :hover (list :bg hov-bg)
+                   :on-pointer-up (lambda (ev)
+                                    (when (eq (plist-get ev :button) 'right)
+                                      (egaf-stop-propagation ev)
+                                      (egfx-browser--shell-group-context-menu gid)))
+                   :on-click (lambda (_e)
+                               (egfx-browser--shell-call-in-browser
+                                (lambda () (egfx-browser-group-toggle-collapse gid))))
+                   ;; Crisp flush left title cap matching topbar `[⌄ Title N]`
+                   (egaf-hstack
+                    :height 28.0 :max-width 164.0 :padding '(0 8) :gap 5.0
+                    :radius (if gcollapsed 3.0 '(3.0 0.0 3.0 0.0))
+                    :align 'center :overflow 'hidden :flex-shrink 0.0
+                    :bg gcol
+                    :border (when is-drop-tgt (list 1.0 fg))
+                    (egaf-icon (if gcollapsed 'chevron-right 'chevron-down)
+                               :size 9.0 :color gfg)
+                    (egaf-text gtitle :size (- base-px 1.5) :weight 'semibold
+                               :color gfg :ellipsis t)
+                    (egaf-text (format "%d" (length members))
+                               :size (- base-px 2.5) :weight 'semibold
+                               :color (egfx-browser--color-blend gcol gfg 0.72) :ellipsis nil))
+                   (egaf-spacer)
+                   ;; High-frequency non-destructive `+` (new tab in group) & `⋯` (group menu)
+                   (egaf-box :key gnew-id :id gnew-id
+                             :width 20.0 :height 20.0 :radius 3.0
+                             :align 'center :justify 'center :flex-shrink 0.0
+                             :bg 'transparent :hover (list :bg hov-bg)
+                             :on-click (lambda (ev)
+                                         (egaf-stop-propagation ev)
+                                         (egfx-browser--shell-call-in-browser
+                                          (lambda () (egfx-browser-group-new-tab gid))))
+                     (egfx-browser--vec-plus fg-mut 11.5))
+                   (egaf-box :key gmenu-id :id gmenu-id
+                             :width 20.0 :height 20.0 :radius 3.0
+                             :align 'center :justify 'center :flex-shrink 0.0
+                             :bg 'transparent :hover (list :bg hov-bg)
+                             :on-click (lambda (ev)
+                                         (egaf-stop-propagation ev)
+                                         (egfx-browser--shell-group-context-menu gid))
+                     (egfx-browser--vec-more fg-mut 12.5)))
+                  (unless gcollapsed
+                    (egaf-vstack :width 'fill :padding '(3 4 4 4) :gap 2.0
+                      (mapcar (lambda (mb) (render-tab-row mb gcol)) members))))
+                 tree-nodes)))))))
+    (let ((right-side-p (and (boundp 'egfx-browser-sidebar-side)
+                             (eq egfx-browser-sidebar-side 'right))))
+      (egaf-zstack
+       :width 'fill :height 'fill :bg sb-bg
+       :border-left (when right-side-p (list 1.0 bdr-chrome))
+       :border-right (unless right-side-p (list 1.0 bdr-chrome))
+       (egaf-vstack :width 'fill :height 'fill
+     ;; 1. Embedded Navigation (0.0px locked anchor with Topbar!) & Fixed-Height Address Box
+     (egaf-vstack :width 'fill :gap 0.0
+                  :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+       ;; Exact `top-h' row with `padding (0 8)' -> `[|] ← → ↻` stay at identical (x, y) on toggle!
+       (egaf-hstack :width 'fill :height top-h :padding '(0 8) :justify 'between :align 'center
+         (egaf-hstack :gap 2.0 :align 'center
+           (egfx-browser--shell-icon-btn
+            'sb-btn-collapse (egfx-browser--vec-sidebar fg)
+            :style st :size 28.0 :active t
+            :on-click (lambda (_e)
+                        (egfx-browser--shell-call-in-browser
+                         #'egfx-browser-sidebar-toggle)))
+           (egfx-browser--shell-icon-btn
+            'sb-btn-back (egfx-browser--vec-back (if can-back ico-hi dis-ico))
+            :style st :size 28.0 :disabled (not can-back)
+            :on-click (lambda (_e)
+                        (egfx-browser--shell-call-in-browser #'egfx-browser-back)))
+           (egfx-browser--shell-icon-btn
+            'sb-btn-fwd (egfx-browser--vec-forward (if can-fwd ico-hi dis-ico))
+            :style st :size 28.0 :disabled (not can-fwd)
+            :on-click (lambda (_e)
+                        (egfx-browser--shell-call-in-browser #'egfx-browser-forward)))
+           (egfx-browser--shell-icon-btn
+            'sb-btn-reload
+            (if loading
+                (egfx-browser--vec-stop warn-col 14.0)
+              (egfx-browser--vec-reload ico-hi))
+            :style st :size 28.0
+            :on-click (lambda (ev)
+                        (let ((hard (memq 'shift (plist-get ev :modifiers))))
+                          (egfx-browser--shell-call-in-browser
+                           (if loading
+                               #'egfx-browser-stop
+                             (lambda () (egfx-browser-reload hard))))))))
+         (egaf-hstack :gap 2.0 :align 'center
+           (egfx-browser--shell-icon-btn
+            'sb-btn-split (egfx-browser--vec-split (if sec-buf fg ico-hi))
+            :style st :size 28.0 :active (and sec-buf t)
+            :on-click (lambda (_e)
+                        (egfx-browser--shell-call-in-browser
+                         #'egfx-browser-split-toggle)))
+           (egfx-browser--shell-icon-btn
+            'sb-btn-bookmark
+            (egfx-browser--vec-star (cond (start-p dis-ico)
+                                          (bookmarked warn-col)
+                                          (t ico-hi))
+                                    bookmarked)
+            :style st :size 28.0 :disabled start-p
+            :on-click (lambda (ev)
+                        (let ((edit-p (memq 'shift (plist-get ev :modifiers))))
+                          (egfx-browser--shell-call-in-browser
+                           (lambda () (egfx-browser-bookmark-toggle edit-p))))))
+           (egfx-browser--shell-icon-btn
+            'sb-btn-menu (egfx-browser--vec-menu ico-hi)
+            :style st :size 28.0
+            :on-click (lambda (_e)
+                        (egfx-browser--shell-call-in-browser #'egfx-browser-menu)))))
+       ;; Fixed-height 32px Address / Hub Box with inline security padlock + inline status
+       ;; badges (`Aa`, `PRIV`, `READ`, etc.) -> 0.0px vertical jitter across ALL tab switches!
+       (egaf-box :width 'fill :padding '(0 8 8 8)
+         (egaf-hstack :id 'sb-addr-pill :width 'fill :height 32.0 :padding '(0 7)
+                      :gap 5.0 :radius 4.0 :align 'center :overflow 'hidden :cursor 'pointer
+                      :bg (egaf-style-get st :input-bg)
+                      :border (list 1.0 (egaf-style-get st :border-subtle))
+                      :hover (list :bg hov-bg)
+                      :on-click (lambda (_e)
+                                  (egfx-browser--shell-call-in-browser
+                                   #'egfx-browser-omni-switcher))
+           (if (eq sec-state 'secure)
+               (egaf-box :id 'sb-addr-lock :width 18.0 :height 18.0 :radius 3.0
+                         :align 'center :justify 'center :flex-shrink 0.0
+                         :hover (list :bg surf2)
+                         :on-click (lambda (ev)
+                                     (egaf-stop-propagation ev)
+                                     (egfx-browser--shell-call-in-browser
+                                      #'egfx-browser-page-info))
+                 (egfx-browser--vec-lock fg-mut))
+             (egfx-browser--vec-search fg-mut 13.5))
+           (egaf-text act-host :size (- base-px 1.0)
+                      :color (if act-hover accent fg-sec)
+                      :flex 1.0 :min-width 42.0 :ellipsis t)
+           (when act-badges
+             (egaf-hstack :id 'sb-addr-badges :gap 3.0 :align 'center
+                          :flex-shrink 0.0 :overflow 'hidden
+               act-badges))
+           (egaf-box :id 'sb-addr-edit :height 20.0 :padding '(0 5) :radius 3.0
+                     :align 'center :justify 'center :flex-shrink 0.0
+                     :bg surf2 :hover (list :bg elev-bg)
+                     :on-click (lambda (ev)
+                                 (egaf-stop-propagation ev)
+                                 (egfx-browser--shell-call-in-browser
+                                  #'egfx-browser-edit-url))
+             (egaf-text "URL" :size (- base-px 2.5) :weight 'semibold :color fg-sec)))))
+     ;; 2. 4-Column Pinned Dock Grid with Real 16x16 Favicons
+     (when pinned
+       (egaf-box :width 'fill :padding '(8 10 4 10)
+         (egaf-grid :id 'sb-pinned-grid :width 'fill
+                    :cols '((:fr 1) (:fr 1) (:fr 1) (:fr 1)) :gap 6.0
+           (mapcar
+            (lambda (pb)
+              (let* ((pst (egfx-browser--tabs-buffer-snapshot pb))
+                     (ptid (or (plist-get pst :tab-id) (buffer-name pb)))
+                     (is-act (eq pb active))
+                     (phome (or (plist-get pst :pinned-home-url) ""))
+                     (purl (or (plist-get pst :url) ""))
+                     (drifted (and (not (string-empty-p phome)) (not (equal phome purl))))
+                     (paudio (plist-get pst :playing-audio))
+                     (pmuted (plist-get pst :muted))
+                     (pid-sym (intern (format "sb-pin-%s" ptid)))
+                     (pmut-sym (intern (format "sb-pin-mute-%s" ptid))))
+                (egaf-zstack
+                 :key pid-sym :id pid-sym
+                 :height 36.0 :radius 4.0 :cursor 'pointer
+                 :bg (if is-act elev-bg surf2)
+                 :border (list 1.0 (if is-act (egaf-style-get st :border) 'transparent))
+                 :hover (list :bg hov-bg)
+                 :on-pointer-up
+                 (lambda (ev)
+                   (when (eq (plist-get ev :button) 'right)
+                     (egaf-stop-propagation ev)
+                     (egfx-browser--shell-tab-context-menu pb)))
+                 :on-click
+                 (lambda (_e)
+                   (if (and is-act drifted)
+                       (egfx-browser--shell-call-in-browser
+                        (lambda () (egfx-browser-pinned-reset pb)))
+                     (egfx-browser--shell-activate-tab pb in-drawer)))
+                 (egaf-hstack :width 'fill :height 'fill :align 'center :justify 'center :gap 4.0
+                   (egfx-browser--shell-favicon purl st (plist-get pst :private) pb 18.0)
+                   (when drifted
+                     (egaf-box :width 5.0 :height 5.0 :radius 99.0 :bg accent)))
+                 (when (or paudio pmuted)
+                   (egaf-box :key pmut-sym :id pmut-sym
+                             :position 'absolute :right 2.0 :top 2.0
+                             :width 17.0 :height 17.0 :radius 3.0
+                             :align 'center :justify 'center :bg elev-bg
+                             :on-click (lambda (ev)
+                                         (egaf-stop-propagation ev)
+                                         (egfx-browser-toggle-mute-buffer pb))
+                     (egfx-browser--vec-speaker (if pmuted fg-mut ok-col) pmuted t))))))
+            pinned))))
+     ;; 3. Scrollable Main Tab Tree + `+ New Tab` / `+ Group` + `Earlier` Drawer
+     (egaf-scroll :scroll-id 'sb-tabs-scroll :flex 1.0 :width 'fill :padding '(6 8)
+       (egaf-vstack :width 'fill :gap 3.0
+         (nreverse tree-nodes)
+         (egaf-hstack :width 'fill :gap 5.0 :align 'center
+           (egaf-hstack :id 'sb-btn-new :flex 1.0 :height 30.0 :padding '(0 10)
+                        :gap 8.0 :radius 3.0 :align 'center :cursor 'pointer
+                        :hover (list :bg hov-bg)
+                        :on-click (lambda (_e)
+                                    (egfx-browser--shell-call-in-browser
+                                     (lambda ()
+                                       (when in-drawer
+                                         (setq egfx-browser--shell-sidebar-expanded nil)
+                                         (egfx-browser--shell-hide-drawer))
+                                       (egfx-browser--open-with-options
+                                        egfx-browser-home-url))))
+             (egfx-browser--vec-plus fg-sec 14.0)
+             (egaf-text "New Tab" :size (- base-px 0.5) :color fg-sec))
+           (egaf-hstack :id 'sb-btn-new-group :height 26.0 :padding '(0 8)
+                        :gap 4.0 :radius 3.0 :align 'center :flex-shrink 0.0
+                        :cursor 'pointer :bg 'transparent :hover (list :bg hov-bg)
+                        :on-click (lambda (_e)
+                                    (egfx-browser--shell-call-in-browser
+                                     #'egfx-browser-group-menu))
+             (egfx-browser--vec-plus fg-mut 11.5)
+             (egaf-text "Group" :size (- base-px 1.5) :color fg-mut :ellipsis nil)))
+         ;; Quiet `Earlier` (12h+ auto-archived) collapsible drawer
+         (when earlier
+           (egaf-vstack :width 'fill :margin '(8 0 0 0) :padding '(6 0 0 0) :gap 3.0
+                        :border-top (list 1.0 (egaf-style-get st :border-subtle))
+             (egaf-hstack :id 'sb-earlier-toggle :width 'fill :height 28.0
+                          :padding '(0 8) :gap 6.0 :radius 4.0 :align 'center :cursor 'pointer
+                          :hover (list :bg hov-bg)
+                          :on-click (lambda (_e)
+                                      (setq egfx-browser--shell-earlier-expanded
+                                            (not egfx-browser--shell-earlier-expanded))
+                                      (egfx-browser--shell-bump))
+               (egaf-icon (if egfx-browser--shell-earlier-expanded
+                              'chevron-down 'chevron-right)
+                          :size 11.0 :color fg-mut)
+               (egaf-text (format "Earlier (%d)" (length earlier))
+                          :size (- base-px 1.5) :weight 'semibold :color fg-sec
+                          :flex 1.0 :ellipsis t)
+               (egaf-box :id 'sb-earlier-clear :height 20.0 :padding '(0 7) :radius 3.0
+                         :align 'center :justify 'center :hover (list :bg surf2)
+                         :on-click (lambda (ev)
+                                     (egaf-stop-propagation ev)
+                                     (egfx-browser--shell-call-in-browser
+                                      #'egfx-browser-earlier-clear))
+                 (egaf-text "Clear" :size (- base-px 2.5) :color fg-mut)))
+             (when egfx-browser--shell-earlier-expanded
+               (egaf-vstack :width 'fill :gap 2.0
+                 (mapcar
+                  (lambda (eb)
+                    (let* ((est (egfx-browser--tabs-buffer-snapshot eb))
+                           (etid (or (plist-get est :tab-id) (buffer-name eb)))
+                           (ettl (egfx-browser--tab-display-title est))
+                           (eid (intern (format "sb-earlier-%s" etid))))
+                      (egaf-hstack :key eid :id eid
+                                   :width 'fill :height 30.0 :padding '(0 10) :gap 7.0
+                                   :radius 4.0 :align 'center :cursor 'pointer
+                                   :hover (list :bg hov-bg)
+                                   :on-click (lambda (_e)
+                                               (egfx-browser--shell-activate-tab eb in-drawer))
+                        (egfx-browser--shell-favicon (plist-get est :url) st
+                                                     (plist-get est :private) eb 14.0)
+                        (egaf-text ettl :size (- base-px 1.0) :color fg-sec
+                                   :flex 1.0 :ellipsis t))))
+                  earlier)))))))
+     ;; 4. Bottom Flat Auto-Wrapping Space Grid (all Spaces visible at a glance)
+     (egaf-vstack :width 'fill :padding '(7 9 9 9) :gap 6.0
+                  :border-top (list 1.0 (egaf-style-get st :border-subtle))
+       (egaf-hstack :width 'fill :justify 'between :align 'center
+         (egaf-text "SPACES" :size (- base-px 3.0) :weight 'semibold :color fg-mut)
+         (egfx-browser--shell-icon-btn
+          'sb-space-add (egfx-browser--vec-plus fg-sec 12.5)
+          :style st :size 22.0
+          :on-click (lambda (_e)
+                      (egfx-browser--shell-call-in-browser
+                       #'egfx-browser-space-create))))
+       (egaf-hstack :id 'sb-spaces-grid :width 'fill :wrap t :gap 5.0 :align 'center
+         (mapcar
+          (lambda (sp)
+            (let* ((sid (plist-get sp :session-id))
+                   (lbl (plist-get sp :display-label))
+                   (col (or (plist-get sp :display-color) accent))
+                   (is-act (plist-get sp :active))
+                   (prof (or (plist-get sp :profile) ""))
+                   (sp-id (intern (format "sb-space-%s" sid))))
+              (egaf-hstack
+               :key sp-id :id sp-id
+               :height 26.0 :padding '(0 8) :gap 5.0 :radius 3.0
+               :max-width 232.0 :overflow 'hidden
+               :align 'center :flex-shrink 0.0 :cursor 'pointer
+               :bg (if is-act elev-bg surf2)
+               :border (list 1.0 (if is-act (egaf-style-get st :border) 'transparent))
+               :hover (unless is-act (list :bg hov-bg))
+               :on-pointer-up (lambda (ev)
+                                (when (eq (plist-get ev :button) 'right)
+                                  (egaf-stop-propagation ev)
+                                  (egfx-browser--shell-space-context-menu sid)))
+               :on-click (lambda (_e)
+                           (unless is-act
+                             (egfx-browser--shell-call-in-browser
+                              (lambda () (egfx-browser-space-switch sid)))))
+               (egaf-box :width 6.0 :height 6.0 :radius 99.0 :bg col :flex-shrink 0.0)
+               (egaf-text (if (and is-act (not (string-empty-p prof))
+                                   (not (string= prof "default")))
+                              (format "%s · %s" lbl prof)
+                            lbl)
+                          :size (- base-px 1.5)
+                          :weight (if is-act 'semibold 'normal)
+                          :color (if is-act fg fg-sec) :ellipsis t))))
+          spaces))))
+       ;; 120 FPS lifted floating sidebar tab row glued directly to the user's cursor!
+       (when drag-st
+         (let* ((dst (egfx-browser--tabs-buffer-snapshot drag-buf))
+                (durl (or (plist-get dst :url) ""))
+                (dttl (egfx-browser--tab-display-title dst))
+                (dhost (or (egfx-browser--short-host durl) ""))
+                (dw (plist-get drag-st :tab-w))
+                (dh (plist-get drag-st :tab-h))
+                (gx (plist-get drag-st :tab-x))
+                (gy (max 48.0 (min (- (float (or (egaf-app-height app) 700.0)) dh 48.0)
+                                   (- (plist-get drag-st :cur-y)
+                                      (plist-get drag-st :grab-offset)))))
+                (drop-grp (and drag-hover-gid (egfx-browser--group-get drag-hover-gid)))
+                (ghost-bdr (if drop-grp
+                               (or (plist-get drop-grp :color) accent)
+                             (egaf-color-alpha fg (if dark-p 0.20 0.16)))))
+           (egaf-hstack
+            :id 'sb-drag-ghost
+            :position 'absolute :left gx :top gy
+            :width dw :height dh :padding '(0 9) :gap 8.0 :radius 7.0
+            :align 'center :overflow 'hidden :pointer-events 'none
+            :bg elev-bg
+            :border (list 1.0 ghost-bdr)
+            :shadow (list :blur 14.0 :dy 4.0 :color (if dark-p "#00000078" "#00000024"))
+            (egfx-browser--shell-favicon durl st (plist-get dst :private) drag-buf 16.0)
+            (egaf-vstack :flex 1.0 :gap 1.0 :overflow 'hidden
+              (egaf-text dttl :size (- base-px 0.5) :weight 'semibold :color fg :ellipsis t)
+              (egaf-text (if (egfx-browser--start-page-url-p durl) "Start Page" dhost)
+                         :size (- base-px 2.5) :color fg-mut :ellipsis t)))))))))
+
+(defun egfx-browser--render-shell (app st vw vh)
+  "Root EGAF chrome dispatcher switching smoothly between top bar and sidebar."
+  (if (and (>= vh 120.0) (<= vw 420.0))
+      (egfx-browser--render-sidebar app st vw vh nil)
+    (egfx-browser--render-topbar app st vw vh)))
+
+;; ---------------------------------------------------------------------------
+;; Persistent EGAF Shell & Narrow `< 900px' Floating Drawer Lifecycle
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--shell-ensure-app ()
+  "Ensure the persistent EGAF browser chrome app is mounted and return it."
+  (if (and (egaf-live-p egfx-browser--shell-app)
+           (buffer-live-p egfx-browser--shell-buffer))
+      (progn
+        (egfx-browser--shell-sync-app-styles)
+        egfx-browser--shell-app)
+    (let ((buf (get-buffer-create " *egfx-browser-chrome*"))
+          (toks (egfx-browser--shell-theme-tokens)))
+      (with-current-buffer buf
+        (setq-local mode-line-format nil
+                    header-line-format nil
+                    cursor-type nil))
+      (setq egfx-browser--shell-last-style-sig toks
+            egfx-browser--shell-buffer buf
+            egfx-browser--shell-app
+            (egaf-mount
+             :name 'egfx-browser-chrome
+             :buffer buf
+             :in (if egfx-browser--force-egaf-shell
+                     'detached
+                   (list :buffer buf
+                         :rect-fn #'egfx-browser--shell-chrome-rect))
+             :backend (when egfx-browser--force-egaf-shell 'mock)
+             :palette 'emacs
+             :style-overrides toks
+             :width 1200 :height (egfx-browser--shell-effective-topbar-height)
+             :state '(:rev 0)
+             :render #'egfx-browser--render-shell)))))
+
+(defun egfx-browser--shell-drawer-visible-p ()
+  "Return non-nil when the narrow split-window floating drawer is visible."
+  (and (framep egfx-browser--drawer-frame)
+       (frame-live-p egfx-browser--drawer-frame)
+       (frame-visible-p egfx-browser--drawer-frame)))
+
+(defun egfx-browser--shell-dismiss-drawer ()
+  "Dismiss the narrow split-window floating drawer cleanly (e.g. on `ESC')."
+  (setq egfx-browser--shell-sidebar-expanded nil)
+  (egfx-browser--shell-hide-drawer)
+  (egfx-browser--shell-sync))
+
+(defun egfx-browser--shell-hide-drawer ()
+  "Hide the narrow split-window floating drawer child-frame without deleting it."
+  (when (egfx-browser--shell-drawer-visible-p)
+    (make-frame-invisible egfx-browser--drawer-frame t)
+    (when (fboundp 'egfx-refresh)
+      (egfx-refresh))))
+
+(defun egfx-browser--shell-sync-drawer (win geom)
+  "Show, position, or hide the floating `< 900px' overlay drawer for WIN / GEOM."
+  (let ((drect (and geom (plist-get geom :drawer-rect))))
+    (if (or (null drect) noninteractive (not (display-graphic-p)))
+        (egfx-browser--shell-hide-drawer)
+      (let* ((parent (window-frame win))
+             (toks (egfx-browser--shell-theme-tokens parent))
+             (dx (nth 0 drect))
+             (dy (nth 1 drect))
+             (dw (nth 2 drect))
+             (dh (nth 3 drect)))
+        (unless (and (framep egfx-browser--drawer-frame)
+                     (frame-live-p egfx-browser--drawer-frame)
+                     (eq (frame-parent egfx-browser--drawer-frame) parent))
+          (when (egaf-live-p egfx-browser--drawer-app)
+            (ignore-errors (egaf-unmount egfx-browser--drawer-app)))
+          (setq egfx-browser--drawer-app nil)
+          (let ((frame-resize-pixelwise t)
+                (dbuf (get-buffer-create " *egfx-browser-drawer*")))
+            (setq egfx-browser--drawer-frame
+                  (egfx-browser--popup-make-frame
+                   parent :width 34 :height 24 :fringe 0
+                   :bg (plist-get toks :surface-chrome)
+                   :fg (plist-get toks :text)
+                   :border-color (plist-get toks :border)
+                   :extra-params `((width . (text-pixels . ,dw))
+                                   (height . (text-pixels . ,dh))
+                                   (internal-border-width . 0)
+                                   (child-frame-border-width . 1))))
+            (with-current-buffer dbuf
+              (setq-local mode-line-format nil
+                          header-line-format nil
+                          cursor-type nil))
+            (set-window-buffer (frame-root-window egfx-browser--drawer-frame) dbuf)
+            (setq egfx-browser--drawer-app
+                  (egaf-mount
+                   :name 'egfx-browser-drawer
+                   :buffer dbuf
+                   :in egfx-browser--drawer-frame
+                   :palette 'emacs
+                   :style-overrides toks
+                   :width dw :height dh
+                   :state '(:rev 0)
+                   :render (lambda (a s w h)
+                             (egfx-browser--render-sidebar a s w h t))))))
+        (let ((frame-resize-pixelwise t))
+          (set-frame-size egfx-browser--drawer-frame dw dh t)
+          (set-frame-position egfx-browser--drawer-frame dx dy))
+        (when (egaf-live-p egfx-browser--drawer-app)
+          (egaf-update egfx-browser--drawer-app :rev #'1+))
+        (unless (frame-visible-p egfx-browser--drawer-frame)
+          (make-frame-visible egfx-browser--drawer-frame))
+        (when (eq (selected-frame) egfx-browser--drawer-frame)
+          (select-frame parent))))))
+
+(defun egfx-browser--shell-bump ()
+  "Increment reactive `:rev' on live EGAF shell/drawer/omni apps."
+  (when (egaf-live-p egfx-browser--shell-app)
+    (egaf-update egfx-browser--shell-app :rev #'1+))
+  (when (egaf-live-p egfx-browser--drawer-app)
+    (egaf-update egfx-browser--drawer-app :rev #'1+))
+  (when (and egfx-browser--omni-open-p (egaf-live-p egfx-browser--omni-app))
+    (egaf-update egfx-browser--omni-app :rev #'1+)))
+
+(defun egfx-browser--shell-sync-now ()
+  "Synchronize `header-line-format', EGAF chrome surface, drawer, and Split View."
+  (let* ((win (egfx-browser--primary-browser-window))
+         (active-p (egfx-browser--shell-active-p win)))
+    (dolist (b (egfx-browser--all-buffers t))
+      (when (buffer-live-p b)
+        (with-current-buffer b
+          (unless (and (boundp 'egfx-browser--pip-buffer)
+                       (eq b egfx-browser--pip-buffer))
+            (let ((want-hl (and egfx-browser--show-header-line (not active-p))))
+              (if want-hl
+                  (unless header-line-format
+                    (setq-local header-line-format '(:eval (egfx-browser--header-line))))
+                (when header-line-format
+                  (setq-local header-line-format nil))))))))
+    (if (not active-p)
+        (progn
+          (egfx-browser--shell-hide-hover-preview)
+          (egfx-browser--shell-hide-drawer)
+          (when (fboundp 'egfx-refresh)
+            (egfx-refresh)))
+      (egfx-browser--shell-ensure-app)
+      (when (window-live-p win)
+        (egfx-browser--shell-sync-app-styles (window-frame win))
+        (let ((geom (egfx-browser--window-shell-geometry win)))
+          (egfx-browser--shell-sync-drawer win geom)))
+      (egfx-browser--shell-ensure-split-mounted)
+      ;; Single atomic CATransaction pass: `egfx-refresh' fires `:on-resize'
+      ;; (rendering the new sidebar/topbar layout BEFORE native configure) and
+      ;; commits Chrome + WebView geometry on the exact same VSync frame!
+      (let* ((app egfx-browser--shell-app)
+             (pre-w (and (egaf-live-p app) (float (egaf-app-width app))))
+             (pre-h (and (egaf-live-p app) (float (egaf-app-height app)))))
+        (when (fboundp 'egfx-refresh)
+          (egfx-refresh))
+        (when (egaf-live-p app)
+          (let* ((crect (egfx-browser--shell-chrome-rect))
+                 (cw (and crect (plist-get crect :w)))
+                 (ch (and crect (plist-get crect :h)))
+                 (did-resize (and pre-w pre-h
+                                  (or (/= pre-w (float (egaf-app-width app)))
+                                      (/= pre-h (float (egaf-app-height app)))))))
+            (when (and (numberp cw) (> cw 0) (numberp ch) (> ch 0)
+                       (or (/= (float cw) (float (egaf-app-width app)))
+                           (/= (float ch) (float (egaf-app-height app)))))
+              (setf (egaf-app-width app) (float cw)
+                    (egaf-app-height app) (float ch))
+              (setq did-resize nil))
+            (if did-resize
+                ;; Chrome already refreshed synchronously inside `egfx-refresh';
+                ;; only bump auxiliary drawer/omni apps if open.
+                (progn
+                  (when (egaf-live-p egfx-browser--drawer-app)
+                    (egaf-update egfx-browser--drawer-app :rev #'1+))
+                  (when (and egfx-browser--omni-open-p (egaf-live-p egfx-browser--omni-app))
+                    (egaf-update egfx-browser--omni-app :rev #'1+)))
+              (egfx-browser--shell-bump)
+              (ignore-errors (egaf-refresh app)))))))))
+
+(defun egfx-browser--shell-sync (&optional immediate)
+  "Coalesce or immediately execute EGAF shell & WebView synchronization."
+  (if (or immediate egfx-browser--force-egaf-shell)
+      (progn
+        (when (timerp egfx-browser--shell-sync-timer)
+          (cancel-timer egfx-browser--shell-sync-timer)
+          (setq egfx-browser--shell-sync-timer nil))
+        (egfx-browser--shell-sync-now))
+    (unless (timerp egfx-browser--shell-sync-timer)
+      (setq egfx-browser--shell-sync-timer
+            (run-at-time 0 nil
+                         (lambda ()
+                           (setq egfx-browser--shell-sync-timer nil)
+                           (egfx-browser--shell-sync-now)))))))
+
+(defun egfx-browser--shell-sidebar-toggle (&optional _focus)
+  "Toggle the EGAF full-height sidebar (wide) or floating overlay drawer (narrow)."
+  (egfx-browser--shell-hide-hover-preview)
+  (if (eq (egfx-browser--effective-chrome-layout) 'sidebar)
+      (progn
+        (setq egfx-browser-chrome-layout 'topbar
+              egfx-browser--shell-sidebar-expanded nil)
+        (with-suppressed-warnings ((obsolete egfx-browser-tab-style))
+          (setq egfx-browser-tab-style 'compact)))
+    (setq egfx-browser--shell-sidebar-expanded
+          (not egfx-browser--shell-sidebar-expanded)))
+  (egfx-browser--shell-sync t)
+  egfx-browser--shell-sidebar-expanded)
+
+(defun egfx-browser--shell-teardown-if-idle ()
+  "Dispose persistent EGAF shell surfaces when all browser tabs have closed."
+  (unless (egfx-browser--all-buffers t)
+    (setq egfx-browser--split-secondary-buffer nil
+          egfx-browser--split-focused-pane 'primary
+          egfx-browser--drag-tab-state nil
+          egfx-browser--shell-sidebar-expanded nil)
+    (egfx-browser--shell-hide-hover-preview)
+    (egfx-browser--shell-hide-drawer)
+    (egfx-browser--omni-close)
+    (egfx-browser--info-egaf-close)
+    (egfx-browser--cmd-egaf-close)
+    (egfx-browser--toast-egaf-close t)
+    (egfx-browser--modal-scrim-teardown)
+    (when (egaf-live-p egfx-browser--shell-app)
+      (ignore-errors (egaf-unmount egfx-browser--shell-app)))
+    (setq egfx-browser--shell-app nil)
+    (when (buffer-live-p egfx-browser--shell-buffer)
+      (ignore-errors (kill-buffer egfx-browser--shell-buffer)))
+    (setq egfx-browser--shell-buffer nil)))
+
+(add-hook 'window-size-change-functions
+          (lambda (_frame)
+            (when (and (fboundp 'egfx-browser--all-buffers)
+                       (egfx-browser--all-buffers))
+              (egfx-browser--shell-sync)
+              (when (fboundp 'egfx-browser--modal-scrim-sync)
+                (egfx-browser--modal-scrim-sync)))))
+
+;; ---------------------------------------------------------------------------
+;; Unified GPU Modal Backdrop Scrim & Soft Elevation Shadow
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--modal-scrim-active-target ()
+  "Return active centered modal plist `(:parent :modal-frame :radius)', or nil."
+  (cond
+   (egfx-browser--cmd-egaf-open-p
+    (list :kind 'cmd
+          :parent egfx-browser--cmd-egaf-parent
+          :modal-frame egfx-browser--cmd-egaf-frame
+          :radius 6.0))
+   (egfx-browser--omni-open-p
+    (list :kind 'omni
+          :parent egfx-browser--omni-parent-frame
+          :modal-frame egfx-browser--omni-frame
+          :radius 6.0))
+   (egfx-browser--info-egaf-open-p
+    (list :kind 'info
+          :parent egfx-browser--info-egaf-parent
+          :modal-frame egfx-browser--info-egaf-frame
+          :radius 6.0))
+   (t nil)))
+
+(defun egfx-browser--modal-scrim-dismiss ()
+  "Dismiss whichever centered EGAF modal is currently open."
+  (cond
+   (egfx-browser--cmd-egaf-open-p (egfx-browser--cmd-egaf-close))
+   (egfx-browser--omni-open-p (egfx-browser--omni-close))
+   (egfx-browser--info-egaf-open-p (egfx-browser--info-egaf-close))))
+
+(defun egfx-browser--modal-scrim-rect ()
+  "Reactive `:rect-fn' covering the parent frame while a centered modal is open."
+  (when-let* ((tgt (egfx-browser--modal-scrim-active-target))
+              (parent (plist-get tgt :parent)))
+    (when (and (framep parent)
+               (frame-live-p parent)
+               (display-graphic-p parent))
+      (list :frame parent
+            :x 0
+            :y 0
+            :w (max 1 (frame-pixel-width parent))
+            :h (max 1 (frame-pixel-height parent))
+            :visible t))))
+
+(defun egfx-browser--modal-scrim-paint (cv &optional target)
+  "Render translucent backdrop veil and soft GPU elevation shadow on CV."
+  (when (egfx-live-p cv)
+    (let* ((tgt (or target (egfx-browser--modal-scrim-active-target)))
+           (parent (plist-get tgt :parent))
+           (cf (plist-get tgt :modal-frame))
+           (rad (float (or (plist-get tgt :radius) 6.0)))
+           (toks (egfx-browser--shell-theme-tokens parent))
+           (dark-p (plist-get toks :dark))
+           (scrim-col (if dark-p
+                          (egaf-color-alpha "#05070c" egfx-browser--modal-scrim-dark-alpha)
+                        (egaf-color-alpha "#0f172a" egfx-browser--modal-scrim-light-alpha)))
+           (ops (list '(:clear) (list :bg scrim-col))))
+      (when (and (framep cf) (frame-live-p cf) (not egfx-browser--force-egaf-shell))
+        (let* ((pos (ignore-errors (frame-position cf)))
+               (mx (and (consp pos) (float (car pos))))
+               (my (and (consp pos) (float (cdr pos))))
+               (mw (float (max 0 (frame-pixel-width cf))))
+               (mh (float (max 0 (frame-pixel-height cf)))))
+          (when (and mx my (> mw 16.0) (> mh 16.0))
+            (setq ops
+                  (append ops
+                          (list
+                           ;; Deep soft ambient elevation shadow radiating behind modal card
+                           (list :shadow 2 :z 1 :order 1
+                                 :x mx :y (+ my 10.0) :w mw :h mh
+                                 :radius rad :blur 28.0 :spread 2.0
+                                 :color (if dark-p "#00000084" "#0f172a36"))
+                           ;; Tight contact rim shadow grounding card against scrim
+                           (list :shadow 3 :z 1 :order 2
+                                 :x mx :y (+ my 2.0) :w mw :h mh
+                                 :radius rad :blur 8.0 :spread 0.0
+                                 :color (if dark-p "#00000058" "#0f172a1e"))))))))
+      (ignore-errors (egfx-scene-apply cv ops)))))
+
+(defun egfx-browser--modal-scrim-ensure ()
+  "Ensure the reusable GPU modal backdrop scrim canvas exists and return it."
+  (if (egfx-live-p egfx-browser--modal-scrim-canvas)
+      egfx-browser--modal-scrim-canvas
+    (let ((sbuf (get-buffer-create " *egfx-browser-scrim*")))
+      (with-current-buffer sbuf
+        (setq-local mode-line-format nil
+                    header-line-format nil
+                    cursor-type nil))
+      (setq egfx-browser--modal-scrim-buffer sbuf
+            egfx-browser--modal-scrim-canvas
+            (egfx-canvas
+             :in (if egfx-browser--force-egaf-shell
+                     'detached
+                   (list :buffer sbuf :rect-fn #'egfx-browser--modal-scrim-rect))
+             :backend (when egfx-browser--force-egaf-shell 'mock)
+             :transparent t
+             :background "#00000000"
+             :z-index egfx-browser--modal-scrim-z-index
+             :occlusion 'mask
+             :width 1200 :height 800
+             :on-pointer-down (lambda (_e) (egfx-browser--modal-scrim-dismiss))
+             :on-click #'ignore
+             :on-resize (lambda (cv _w _h) (egfx-browser--modal-scrim-paint cv)))))))
+
+(defun egfx-browser--modal-scrim-sync ()
+  "Show, repaint, or hide the translucent GPU modal backdrop scrim."
+  (let ((tgt (egfx-browser--modal-scrim-active-target)))
+    (if (and tgt
+             (or egfx-browser--force-egaf-shell
+                 (let ((parent (plist-get tgt :parent)))
+                   (and (not noninteractive)
+                        (framep parent)
+                        (frame-live-p parent)
+                        (display-graphic-p parent)
+                        (egfx-available-p 'native-gpu parent)))))
+        (let ((cv (egfx-browser--modal-scrim-ensure)))
+          (egfx-browser--modal-scrim-paint cv tgt)
+          (when (and (not egfx-browser--force-egaf-shell)
+                     (fboundp 'egfx-refresh))
+            (egfx-refresh)))
+      (when (egfx-live-p egfx-browser--modal-scrim-canvas)
+        (ignore-errors (egfx-scene-apply egfx-browser--modal-scrim-canvas '((:clear))))
+        (when (and (not egfx-browser--force-egaf-shell)
+                   (fboundp 'egfx-refresh))
+          (egfx-refresh))))))
+
+(defun egfx-browser--modal-scrim-teardown ()
+  "Close the reusable modal backdrop scrim canvas and helper buffer."
+  (when (egfx-live-p egfx-browser--modal-scrim-canvas)
+    (ignore-errors (egfx-close egfx-browser--modal-scrim-canvas)))
+  (setq egfx-browser--modal-scrim-canvas nil)
+  (when (buffer-live-p egfx-browser--modal-scrim-buffer)
+    (ignore-errors (kill-buffer egfx-browser--modal-scrim-buffer)))
+  (setq egfx-browser--modal-scrim-buffer nil))
+
+;; ---------------------------------------------------------------------------
+;; Built-in Dual-WebView Split View
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--shell-ensure-split-mounted ()
+  "Mount Split-View secondary buffer's native WebView inside the active window."
+  (when-let* ((win (egfx-browser--primary-browser-window))
+              (pri (window-buffer win))
+              (sec (egfx-browser--split-live-secondary pri)))
+    (unless (egfx-browser--canvas-of sec)
+      (egfx-browser--mount-in-window sec win))))
+
+(defun egfx-browser--split-on-buffer-closed (buf)
+  "Cleanly exit or promote Split View when BUF closes."
+  (when (and egfx-browser--drag-tab-state
+             (eq buf (plist-get egfx-browser--drag-tab-state :buf)))
+    (setq egfx-browser--drag-tab-state nil))
+  (cond
+   ((eq buf egfx-browser--split-secondary-buffer)
+    (setq egfx-browser--split-secondary-buffer nil
+          egfx-browser--split-focused-pane 'primary)
+    (egfx-browser--shell-sync))
+   ((and (buffer-live-p egfx-browser--split-secondary-buffer)
+         (let ((win (egfx-browser--primary-browser-window)))
+           (and (window-live-p win) (eq (window-buffer win) buf))))
+    (let ((sec egfx-browser--split-secondary-buffer))
+      (setq egfx-browser--split-secondary-buffer nil
+            egfx-browser--split-focused-pane 'primary)
+      (dolist (w (get-buffer-window-list buf nil t))
+        (when (window-live-p w)
+          (set-window-buffer w sec)))))))
+
+(defun egfx-browser-split-view (&optional secondary)
+  "Display SECONDARY (tab buffer or URL) side-by-side in Split View."
+  (interactive
+   (let* ((cur (egfx-browser--active-browser-buffer))
+          (others (delq cur (copy-sequence (egfx-browser--ordered-tabs t)))))
+     (if others
+        (let* ((pairs (mapcar (lambda (b)
+                                 (let ((st (egfx-browser--tabs-buffer-snapshot b)))
+                                   (cons (format "%s  (%s)"
+                                                 (egfx-browser--tab-display-title st)
+                                                 (plist-get st :url))
+                                         b)))
+                               others))
+                (pick (completing-read "Split View right tab (or type URL): "
+                                       (mapcar #'car pairs) nil nil)))
+           (list (or (cdr (assoc pick pairs)) pick)))
+       (list (read-string "Open URL in right Split View pane: "
+                          nil nil egfx-browser-home-url)))))
+  (let* ((pri (or (egfx-browser--active-browser-buffer)
+                  (egfx-browser--open-with-options egfx-browser-home-url)))
+         (sec-buf
+          (cond
+           ((and (bufferp secondary) (buffer-live-p secondary)) secondary)
+           ((and (stringp secondary) (not (string-empty-p (string-trim secondary))))
+            (egfx-browser--open-with-options secondary :background t
+                                             :parent-buffer pri))
+           (t
+            (or (cl-find-if (lambda (b) (not (eq b pri)))
+                            (egfx-browser--ordered-tabs))
+                (egfx-browser--open-with-options egfx-browser-home-url
+                                                 :background t))))))
+    (when (eq sec-buf pri)
+      (user-error "Cannot pair a tab with itself in Split View"))
+    (with-current-buffer sec-buf
+      (when egfx-browser--archived-earlier
+        (setq egfx-browser--archived-earlier nil)))
+    (setq egfx-browser--split-secondary-buffer sec-buf
+          egfx-browser--split-focused-pane 'primary)
+    (egfx-browser--shell-ensure-split-mounted)
+    (egfx-browser--shell-sync t)
+    (when (called-interactively-p 'any)
+      (egfx-browser--notify "Split View active: %s | %s" (buffer-name pri) (buffer-name sec-buf)))
+    sec-buf))
+
+(defun egfx-browser-split-close ()
+  "Exit Dual-WebView Split View, keeping both tabs open in the tab list."
+  (interactive)
+  (when egfx-browser--split-secondary-buffer
+    (setq egfx-browser--split-secondary-buffer nil
+          egfx-browser--split-focused-pane 'primary)
+    (egfx-browser--shell-sync t)
+    (when (called-interactively-p 'any)
+      (egfx-browser--notify "Closed Split View"))
+    t))
+
+(defun egfx-browser-split-swap ()
+  "Swap left and right WebView panes in Split View."
+  (interactive)
+  (let* ((win (egfx-browser--primary-browser-window))
+         (pri (and (window-live-p win) (window-buffer win)))
+         (sec (and pri (egfx-browser--split-live-secondary pri))))
+    (unless (and (buffer-live-p pri) (buffer-live-p sec))
+      (user-error "Split View is not currently active"))
+    (setq egfx-browser--split-secondary-buffer pri)
+    (set-window-buffer win sec)
+    (egfx-browser--shell-sync t)
+    sec))
+
+(defun egfx-browser-split-toggle ()
+  "Toggle built-in Dual-WebView Split View inside the active browser window."
+  (interactive)
+  (let* ((pri (egfx-browser--active-browser-buffer))
+         (sec (and pri (egfx-browser--split-live-secondary pri))))
+    (if sec
+        (progn (egfx-browser-split-close) nil)
+      (egfx-browser-split-view))))
+
+;; ---------------------------------------------------------------------------
+;; Unified In-Card 6-Section EGAF Browser Hub (`v` / `s-k` / `B` / `H` / `D`)
+;; Single EGAF Modal for All · Tabs · Bookmarks · History · Downloads · Memory
+;; ---------------------------------------------------------------------------
+
+(defconst egfx-browser--hub-egaf-sections
+  '((all . "All")
+    (tabs . "Tabs")
+    (bookmarks . "Bookmarks")
+    (history . "History")
+    (downloads . "Downloads")
+    (memory . "Memory"))
+  "Ordered `(SECTION . LABEL)' tabs in the unified EGAF Browser Hub.")
+
+(defun egfx-browser--omni-collect-candidates (query scope)
+  "Collect fuzzy-ranked Browser Hub items for QUERY and SCOPE.
+SCOPE is `all', `tabs', `bookmarks', `history', `downloads', or `memory'."
+  (let* ((q (string-trim (or query "")))
+         (items nil)
+         (seen-urls (make-hash-table :test #'equal)))
+    ;; 1. Open active tabs + `Earlier' auto-archived tabs
+    (when (memq scope '(all tabs))
+      (let ((active (egfx-browser--active-browser-buffer)))
+        (dolist (b (egfx-browser--ordered-tabs t))
+          (let* ((st (egfx-browser--tabs-buffer-snapshot b))
+                 (tid (plist-get st :tab-id))
+                 (ttl (egfx-browser--tab-display-title st))
+                 (url (or (plist-get st :url) ""))
+                 (gid (or (plist-get st :group-id) ""))
+                 (grp (and (not (string-empty-p gid)) (egfx-browser--group-get gid)))
+                 (earlier-p (plist-get st :archived-earlier))
+                 (hay (concat ttl " " url " " (or (plist-get grp :title) "")))
+                 (sc (egfx-browser--popover-fuzzy-score q hay)))
+            (when sc
+              (puthash url t seen-urls)
+              (push (list :kind (if earlier-p 'earlier 'tab)
+                          :score (+ sc (if earlier-p 10 40) (if (eq b active) 8 0))
+                          :buffer b
+                          :private (plist-get st :private)
+                          :tab-id tid
+                          :title ttl
+                          :subtitle (or (egfx-browser--short-host url) url)
+                          :url url
+                          :badge (cond
+                                  (earlier-p "Earlier")
+                                  ((plist-get st :pinned) "Pinned")
+                                  (grp (plist-get grp :title))
+                                  ((plist-get st :suspended) "0 MB")
+                                  (t "Open"))
+                          :badge-color (and grp (plist-get grp :color))
+                          :thumb (unless (plist-get st :private)
+                                   (egfx-browser--shell-existing-thumb tid)))
+                    items))))))
+    ;; 2. Hierarchical Bookmark Folders & Individual Bookmarks
+    (when (memq scope '(all bookmarks))
+      (dolist (fld (egfx-browser--store-bookmark-folders))
+        (let ((sc (egfx-browser--popover-fuzzy-score q fld)))
+          (when sc
+            (let ((cnt (length (egfx-browser--store-bookmark-list-under-folder fld))))
+              (push (list :kind 'folder
+                          :score (+ sc 25)
+                          :folder fld
+                          :title (format "Folder · %s" fld)
+                          :subtitle (format "%d %s · RET to open as group"
+                                            cnt (if (= cnt 1) "bookmark" "bookmarks"))
+                          :url ""
+                          :badge "Folder")
+                    items)))))
+      (dolist (bm (egfx-browser--store-bookmark-list nil))
+        (let* ((u (or (plist-get bm :url) ""))
+               (ttl (or (plist-get bm :title) u))
+               (fld (or (plist-get bm :folder) ""))
+               (hay (concat ttl " " u " " fld " " (or (plist-get bm :tags) "")))
+               (sc (egfx-browser--popover-fuzzy-score q hay)))
+          (when (and sc (not (and (eq scope 'all) (gethash u seen-urls))))
+            (puthash u t seen-urls)
+            (push (list :kind 'bookmark
+                        :score (+ sc 18)
+                        :title (if (string-empty-p ttl) u ttl)
+                        :subtitle (if (string-empty-p fld)
+                                      (or (egfx-browser--short-host u) u)
+                                    (format "%s · %s" fld (or (egfx-browser--short-host u) u)))
+                        :folder fld
+                        :url u
+                        :badge "Bookmark")
+                  items)))))
+    ;; 3. Browsing History
+    (when (memq scope '(all history))
+      (dolist (h (egfx-browser--store-history-list
+                  (unless (string-empty-p q) q)
+                  (if (eq scope 'history) 80 30)))
+        (let* ((u (or (plist-get h :url) ""))
+               (ttl (or (plist-get h :title) u))
+               (host (or (egfx-browser--short-host u) u))
+               (age (if (fboundp 'egfx-browser--omnibar-relative-time)
+                        (egfx-browser--omnibar-relative-time (plist-get h :last-visited))
+                      ""))
+               (sub (if (and (stringp age) (not (string-empty-p age)))
+                        (format "%s · %s" host age)
+                      host))
+               (sc (egfx-browser--popover-fuzzy-score q (concat ttl " " u))))
+          (when (and sc (not (and (eq scope 'all) (gethash u seen-urls))))
+            (puthash u t seen-urls)
+            (push (list :kind 'history
+                        :score sc
+                        :title (if (string-empty-p ttl) u ttl)
+                        :subtitle sub
+                        :url u
+                        :badge "History")
+                  items)))))
+    ;; 4. Downloads
+    (when (or (eq scope 'downloads)
+              (and (eq scope 'all) (not (string-empty-p q))))
+      (dolist (dl (and (fboundp 'egfx-browser-download-list)
+                       (ignore-errors (egfx-browser-download-list))))
+        (let* ((fname (or (plist-get dl :filename)
+                          (and (stringp (plist-get dl :path))
+                               (file-name-nondirectory (plist-get dl :path)))
+                          (plist-get dl :url)
+                          "Download"))
+               (u (or (plist-get dl :url) ""))
+               (dpath (or (and (fboundp 'egfx-browser--downloads-tramp-or-local-path)
+                               (egfx-browser--downloads-tramp-or-local-path dl))
+                          (plist-get dl :path)
+                          ""))
+               (state (or (plist-get dl :state) 'started))
+               (prog (if (fboundp 'egfx-browser--downloads-progress-text)
+                         (egfx-browser--downloads-progress-text dl)
+                       (symbol-name state)))
+               (hay (concat fname " " u " " dpath " " (symbol-name state)))
+               (sc (egfx-browser--popover-fuzzy-score q hay)))
+          (when sc
+            (push (list :kind 'download
+                        :score (+ sc (if (eq state 'started) 30 12))
+                        :download dl
+                        :download-id (plist-get dl :id)
+                        :path dpath
+                        :title fname
+                        :subtitle (if (string-empty-p dpath) u (abbreviate-file-name dpath))
+                        :url u
+                        :badge (or prog (capitalize (symbol-name state))))
+                  items)))))
+    ;; 5. FTS5 Full-Text Page Memory
+    (when (memq scope '(all memory))
+      (when (and (>= (string-bytes q) 3)
+                 (fboundp 'egfx-browser--client-memory-search-fast))
+        (dolist (m (ignore-errors (egfx-browser--client-memory-search-fast q 20)))
+          (let ((u (or (alist-get 'url m) "")))
+            (when (and (not (string-empty-p u))
+                       (not (and (eq scope 'all) (gethash u seen-urls))))
+              (puthash u t seen-urls)
+              (let ((ttl (or (alist-get 'title m) u))
+                    (snip (replace-regexp-in-string
+                           "[ \t\r\n]+" " "
+                           (string-trim (or (alist-get 'snippet m) "")))))
+                (push (list :kind 'memory
+                            :score 65
+                            :title ttl
+                            :subtitle (or (egfx-browser--short-host u) u)
+                            :snippet snip
+                            :url u
+                            :badge "Memory")
+                      items)))))))
+    (let ((sorted (sort items (lambda (a b) (> (plist-get a :score) (plist-get b :score))))))
+      (if (> (length sorted) 50)
+          (cl-subseq sorted 0 50)
+        sorted))))
+
+(defun egfx-browser--omni-selected-item ()
+  "Return currently selected item plist in the live EGAF Browser Hub, or nil."
+  (when (egaf-live-p egfx-browser--omni-app)
+    (let* ((app egfx-browser--omni-app)
+           (q (string-trim (or (egaf-untracked (egaf-get app :query "")) "")))
+           (sc (or (egaf-untracked (egaf-get app :scope 'all)) 'all))
+           (cands (egfx-browser--omni-collect-candidates q sc))
+           (idx (or (egaf-untracked (egaf-get app :selected-idx 0)) 0)))
+      (and cands (nth (max 0 (min (1- (length cands)) idx)) cands)))))
+
+(defun egfx-browser--omni-activate-item (item &optional in-split)
+  "Execute primary action (or Split View when IN-SPLIT) for Browser Hub ITEM."
+  (when item
+    (let ((kind (plist-get item :kind))
+          (buf (plist-get item :buffer))
+          (url (plist-get item :url))
+          (fld (plist-get item :folder))
+          (dpath (plist-get item :path)))
+      (egfx-browser--omni-close)
+      (egfx-browser--shell-call-in-browser
+       (lambda ()
+         (cond
+          ((eq kind 'download)
+           (cond
+            ((and (stringp dpath) (not (string-empty-p dpath)) (file-exists-p dpath))
+             (find-file dpath))
+            ((and (stringp url) (not (string-empty-p url)))
+             (egfx-browser-open url))))
+          (in-split
+           (cond
+            ((and (bufferp buf) (buffer-live-p buf))
+             (egfx-browser-split-view buf))
+            ((and (stringp url) (not (string-empty-p url)))
+             (egfx-browser-split-view url))))
+          ((and (memq kind '(tab earlier)) (buffer-live-p buf))
+           (egfx-browser--switch-browser-window-to buf))
+          ((eq kind 'folder)
+           (egfx-browser-bookmark-open-folder-as-group fld))
+          ((and (stringp url) (not (string-empty-p url)))
+           (egfx-browser-open url))))))))
+
+(defun egfx-browser--omni-copy-item (item)
+  "Copy URL or file path of Browser Hub ITEM to the kill ring."
+  (when item
+    (let ((val (if (eq (plist-get item :kind) 'download)
+                   (or (let ((p (plist-get item :path)))
+                         (and (stringp p) (not (string-empty-p p)) p))
+                       (plist-get item :url))
+                 (plist-get item :url))))
+      (when (and (stringp val) (not (string-empty-p val)))
+        (kill-new val)
+        (egfx-browser--notify "Copied: %s" val)))))
+
+(defun egfx-browser--omni-delete-item (item)
+  "Close or delete Browser Hub ITEM in place and refresh the Hub list."
+  (when item
+    (let ((kind (plist-get item :kind))
+          (buf (plist-get item :buffer))
+          (url (plist-get item :url))
+          (dl-id (plist-get item :download-id)))
+      (pcase kind
+        ((or 'tab 'earlier)
+         (when (buffer-live-p buf)
+           (egfx-browser--close-buffer buf)))
+        ('bookmark
+         (when (and (stringp url) (not (string-empty-p url)))
+           (egfx-browser--store-bookmark-delete url)))
+        ('history
+         (when (and (stringp url) (not (string-empty-p url)))
+           (egfx-browser--store-history-delete url)))
+        ('download
+         (when (and dl-id (fboundp 'egfx-browser-download-cancel))
+           (ignore-errors (egfx-browser-download-cancel dl-id)))))
+      (when (egaf-live-p egfx-browser--omni-app)
+        (egaf-update egfx-browser--omni-app :rev #'1+)))))
+
+(defun egfx-browser--omni-expand-full-buffer ()
+  "Close the Browser Hub and open the full Emacs manager buffer for its section."
+  (let ((sc (and (egaf-live-p egfx-browser--omni-app)
+                 (egaf-untracked (egaf-get egfx-browser--omni-app :scope 'all)))))
+    (egfx-browser--omni-close)
+    (egfx-browser--shell-call-in-browser
+     (lambda ()
+       (pcase sc
+         ('bookmarks (egfx-browser-bookmarks t))
+         ('history (egfx-browser-history t))
+         ('downloads (egfx-browser-downloads t))
+         (_ (egfx-browser-sidebar-toggle t)))))))
+
+(defun egfx-browser--omni-submit-current (&optional in-split)
+  "Activate currently selected Browser Hub item (or search query directly)."
+  (when (egaf-live-p egfx-browser--omni-app)
+    (let* ((app egfx-browser--omni-app)
+           (q (string-trim (or (egaf-untracked (egaf-get app :query "")) "")))
+           (picked (egfx-browser--omni-selected-item)))
+      (cond
+       (picked
+        (egfx-browser--omni-activate-item picked in-split))
+       ((not (string-empty-p q))
+        (egfx-browser--omni-close)
+        (egfx-browser--shell-call-in-browser
+         (lambda ()
+           (if in-split
+               (egfx-browser-split-view q)
+             (egfx-browser-open q)))))))))
+
+(defun egfx-browser--omni-render (app st _vw _vh)
+  "Render unified 6-section two-pane EGAF Browser Hub with direct in-card input."
+  (let* ((_rev (egaf-get app :rev 0))
+         (base-px (float (or (egaf-style-get st :shell-base-px) 13.5)))
+         (query (or (egaf-get app :query) ""))
+         (scope (or (egaf-get app :scope) 'all))
+         (cands (egfx-browser--omni-collect-candidates query scope))
+         (n (length cands))
+         (raw-idx (or (egaf-get app :selected-idx) 0))
+         (sel-idx (if (> n 0) (max 0 (min (1- n) raw-idx)) 0))
+         (sel-item (and (> n 0) (nth sel-idx cands)))
+         (surf (egaf-style-get st :surface-chrome))
+         (elev (egaf-style-get st :surface-elevated))
+         (surf2 (egaf-style-get st :surface-2))
+         (in-bg (egaf-style-get st :input-bg))
+         (hov-bg (egaf-style-get st :surface-hover))
+         (bdr (egaf-style-get st :border))
+         (bdr-sub (egaf-style-get st :border-subtle))
+         (fg (egaf-style-get st :text))
+         (fg-sec (egaf-style-get st :text-secondary))
+         (fg-mut (egaf-style-get st :text-muted))
+         (accent (egaf-style-get st :accent))
+         (danger (egaf-style-get st :danger))
+         (cta-bg (egaf-style-get st :cta-bg))
+         (cta-hov (egaf-style-get st :cta-hover))
+         (cta-fg (egaf-style-get st :cta-text))
+         (ph (pcase scope
+               ('tabs "Filter open tabs, groups, or Earlier…")
+               ('bookmarks "Filter bookmarks and folders…")
+               ('history "Filter browsing history…")
+               ('downloads "Filter downloads…")
+               ('memory "Search full-text page memory (3+ chars)…")
+               (_ "Search tabs, bookmarks, history, downloads, or memory…")))
+         (idx -1))
+    (egaf-vstack :width 'fill :height 'fill :bg surf
+                 :border (list 1.0 (or (egaf-style-get st :border-modal) bdr)) :radius 6.0
+                 :override-keymap (egfx-browser--omni-keymap app)
+      ;; Row 1: Unified Section Tabs + Contextual Action
+      (egaf-hstack :width 'fill :height 40.0 :padding '(0 12) :gap 4.0 :align 'center
+                   :border-bottom (list 1.0 bdr-sub)
+        (mapcar
+         (lambda (pair)
+           (let* ((sc-sym (car pair))
+                  (sc-lbl (cdr pair))
+                  (is-cur (eq scope sc-sym))
+                  (sc-id (intern (format "hub-sec-%s" sc-sym))))
+             (egaf-box :key sc-id :id sc-id
+                       :height 26.0 :padding '(0 10) :radius 6.0
+                       :align 'center :justify 'center :cursor 'pointer
+                       :bg (if is-cur elev 'transparent)
+                       :border (when is-cur (list 1.0 bdr-sub))
+                       :hover (unless is-cur (list :bg hov-bg))
+                       :on-click (lambda (_e)
+                                   (egaf-batch
+                                     (egaf-set app :scope sc-sym)
+                                     (egaf-set app :selected-idx 0)))
+               (egaf-text sc-lbl :size (- base-px 1.0)
+                          :weight (if is-cur 'semibold 'normal)
+                          :color (if is-cur fg fg-sec) :ellipsis nil))))
+         egfx-browser--hub-egaf-sections)
+        (egaf-spacer)
+        (when (memq scope '(bookmarks history downloads))
+          (egaf-box :id 'hub-btn-expand :height 24.0 :padding '(0 9) :radius 6.0
+                    :align 'center :justify 'center :cursor 'pointer
+                    :bg surf2 :hover (list :bg hov-bg)
+                    :on-click (lambda (_e)
+                                (egfx-browser--omni-expand-full-buffer))
+            (egaf-text "Full Buffer ↗" :size (- base-px 2.0) :weight 'semibold :color fg-sec)))
+        (when (eq scope 'downloads)
+          (egaf-box :id 'hub-btn-dl-clear :height 24.0 :padding '(0 9) :radius 6.0
+                    :align 'center :justify 'center :cursor 'pointer
+                    :bg surf2 :hover (list :bg hov-bg)
+                    :on-click (lambda (_e)
+                                (when (fboundp 'egfx-browser-download-clear)
+                                  (egfx-browser-download-clear)
+                                  (egaf-update app :rev #'1+)))
+            (egaf-text "Clear Finished" :size (- base-px 2.0) :color fg-mut))))
+      ;; Row 2: Full-width in-card direct-typing search bar
+      (egaf-hstack :width 'fill :height 46.0 :padding '(0 12) :gap 8.0 :align 'center
+                   :border-bottom (list 1.0 bdr-sub)
+        (egaf-search-bar
+         :bind :query :id 'omni-search :input-id 'omni-search-input
+         :placeholder ph
+         :flex 1.0
+         :on-change (lambda (_txt)
+                      (egaf-set app :selected-idx 0))
+         :on-submit (lambda (_txt)
+                      (egfx-browser--omni-submit-current nil))))
+      ;; Row 3: Two-pane body: Left candidate list + Right live preview & actions
+      (egaf-hstack :width 'fill :flex 1.0 :overflow 'hidden
+        (egaf-scroll :scroll-id 'omni-list-scroll :flex 1.0 :height 'fill :padding 8.0
+          (if (null cands)
+              (egaf-vstack :width 'fill :height 270.0 :align 'center :justify 'center :gap 6.0
+                (egaf-text "No matching items" :size base-px :weight 'semibold :color fg-sec)
+                (egaf-text "Press RET to search or open your query directly"
+                           :size (- base-px 1.5) :color fg-mut))
+            (egaf-vstack :width 'fill :gap 2.0
+              (mapcar
+               (lambda (it)
+                 (setq idx (1+ idx))
+                 (let* ((i idx)
+                        (is-sel (= i sel-idx))
+                        (row-id (intern (format "omni-row-%d" i)))
+                        (bcol (or (plist-get it :badge-color) accent))
+                        (iurl (or (plist-get it :url) ""))
+                        (ikind (plist-get it :kind)))
+                   (egaf-hstack
+                    :key row-id :id row-id
+                    :width 'fill :height 42.0 :padding '(0 10) :gap 9.0 :radius 7.0
+                    :align 'center :cursor 'pointer
+                    :bg (if is-sel elev 'transparent)
+                    :border (when is-sel (list 1.0 bdr-sub))
+                    :hover (unless is-sel (list :bg hov-bg))
+                    :on-pointer-enter (lambda (_e) (egaf-set app :selected-idx i))
+                    :on-click (lambda (_e) (egfx-browser--omni-activate-item it))
+                    (if (memq ikind '(folder download))
+                        (egfx-browser--vec-doc accent 16.0)
+                      (egfx-browser--shell-favicon iurl st (plist-get it :private)
+                                                   (plist-get it :buffer) 16.0))
+                    (egaf-vstack :flex 1.0 :gap 1.0 :overflow 'hidden
+                      (egaf-text (or (plist-get it :title) "") :size (- base-px 0.5)
+                                 :weight (if is-sel 'semibold 'normal)
+                                 :color fg :ellipsis t)
+                      (egaf-text (or (plist-get it :snippet) (plist-get it :subtitle) "")
+                                 :size (- base-px 2.0) :color fg-mut :ellipsis t))
+                    (egaf-hstack :height 20.0 :padding '(0 7) :gap 4.0 :radius 5.0
+                                 :align 'center :justify 'center :flex-shrink 0.0
+                                 :bg (if (plist-get it :badge-color)
+                                         (egaf-color-alpha bcol 0.14)
+                                       surf2)
+                      (when (plist-get it :badge-color)
+                        (egaf-box :width 5.5 :height 5.5 :radius 99.0 :bg bcol :flex-shrink 0.0))
+                      (egaf-text (or (plist-get it :badge) "")
+                                 :size (- base-px 2.5) :weight 'semibold :color fg-sec)))))
+               cands))))
+        ;; Right live snapshot & quick-actions preview pane
+        (egaf-vstack :width 268.0 :height 'fill :padding 12.0 :gap 10.0
+                     :bg in-bg :border-left (list 1.0 bdr-sub) :flex-shrink 0.0
+          (if (null sel-item)
+              (egaf-spacer)
+            (let ((thumb (plist-get sel-item :thumb))
+                  (ttl (or (plist-get sel-item :title) ""))
+                  (sub (or (plist-get sel-item :subtitle) ""))
+                  (iurl (or (plist-get sel-item :url) ""))
+                  (ikind (plist-get sel-item :kind))
+                  (snip (plist-get sel-item :snippet)))
+              (list
+               (if (and (stringp thumb) (file-readable-p thumb))
+                   (egaf-box :width 'fill :height 140.0 :radius 6.0 :overflow 'hidden
+                             :bg surf2 :border (list 1.0 bdr-sub)
+                     (egaf-image thumb :width 244.0 :height 140.0 :radius 6.0))
+                 (egaf-vstack :width 'fill :height 140.0 :radius 6.0
+                              :align 'center :justify 'center :gap 8.0
+                              :bg surf2 :border (list 1.0 bdr-sub)
+                   (if (memq ikind '(folder download))
+                       (egfx-browser--vec-doc accent 26.0)
+                     (egfx-browser--shell-favicon iurl st (plist-get sel-item :private)
+                                                  (plist-get sel-item :buffer) 26.0))
+                   (egaf-text (or (plist-get sel-item :badge) "Preview")
+                              :size (- base-px 1.5) :color fg-sec)))
+               (egaf-vstack :width 'fill :gap 4.0
+                 (egaf-text ttl :size base-px :weight 'bold :color fg
+                            :max-lines 2 :ellipsis t)
+                 (egaf-text sub :size (- base-px 2.0) :color fg-mut :ellipsis t)
+                 (when (and (stringp snip) (not (string-empty-p snip)))
+                   (egaf-box :width 'fill :padding 8.0 :radius 5.0 :bg surf2
+                     (egaf-text snip :size (- base-px 2.0) :color fg-sec
+                                :max-lines 3 :ellipsis t))))
+               (egaf-spacer)
+               (egaf-vstack :width 'fill :gap 6.0
+                 (egaf-hstack :width 'fill :gap 8.0
+                   (egaf-box :id 'omni-btn-open :height 32.0 :flex 1.0 :radius 7.0
+                             :align 'center :justify 'center :cursor 'pointer
+                             :bg cta-bg :border (list 1.0 bdr)
+                             :hover (list :bg cta-hov)
+                             :on-click (lambda (_e)
+                                         (egfx-browser--omni-activate-item sel-item))
+                     (egaf-text (if (eq ikind 'folder) "Open Group" "Open")
+                                :size (- base-px 1.0) :weight 'semibold
+                                :color cta-fg :ellipsis nil))
+                   (unless (memq ikind '(folder download))
+                     (egaf-box :id 'omni-btn-split :height 32.0 :flex 1.0 :radius 7.0
+                               :align 'center :justify 'center :cursor 'pointer
+                               :bg surf2 :border (list 1.0 bdr-sub)
+                               :hover (list :bg hov-bg)
+                               :on-click (lambda (_e)
+                                           (egfx-browser--omni-activate-item sel-item t))
+                       (egaf-text "Split View" :size (- base-px 1.0) :weight 'semibold
+                                  :color fg-sec :ellipsis nil))))
+                 (unless (eq ikind 'folder)
+                   (egaf-hstack :width 'fill :gap 8.0
+                     (egaf-box :id 'omni-btn-copy :height 26.0 :flex 1.0 :radius 6.0
+                               :align 'center :justify 'center :cursor 'pointer
+                               :bg surf2 :hover (list :bg hov-bg)
+                               :on-click (lambda (_e)
+                                           (egfx-browser--omni-copy-item sel-item))
+                       (egaf-text "Copy (M-w)" :size (- base-px 2.0) :color fg-sec))
+                     (when (memq ikind '(tab earlier bookmark history download))
+                       (egaf-box :id 'omni-btn-delete :height 26.0 :flex 1.0 :radius 6.0
+                                 :align 'center :justify 'center :cursor 'pointer
+                                 :bg surf2 :hover (list :bg (egaf-color-alpha danger 0.18))
+                                 :on-click (lambda (_e)
+                                             (egfx-browser--omni-delete-item sel-item))
+                         (egaf-text (if (memq ikind '(tab earlier)) "Close (M-d)" "Delete (M-d)")
+                                    :size (- base-px 2.0) :color fg-sec)))))))))))
+      ;; Row 4: Bottom shortcut hint bar
+      (egaf-hstack :width 'fill :height 28.0 :padding '(0 12) :justify 'between :align 'center
+                   :border-top (list 1.0 bdr-sub)
+        (egaf-text "Type to filter · ↑/↓ PgUp/PgDn · TAB Section · RET Open · C-j Split · M-w Copy · M-d Remove · ESC Close"
+                   :size (- base-px 2.5) :color fg-mut :ellipsis t)
+        (egaf-text (format "%d %s" n (if (= n 1) "item" "items"))
+                   :size (- base-px 2.0) :color fg-sec)))))
+
+(defvar egfx-browser--omni-emulation-map nil
+  "Top-priority keymap active while the EGAF Browser Hub is open.")
+
+(defvar egfx-browser--omni-emulation-alist nil
+  "Emulation alist `(egfx-browser--omni-open-p . MAP)' at top priority.")
+
+(defun egfx-browser--omni-move-selection (delta &optional absolute-p)
+  "Move Browser Hub selection by DELTA (or to ABSOLUTE-P index when non-nil)."
+  (let ((app egfx-browser--omni-app))
+    (when (egaf-live-p app)
+      (let* ((q (egaf-untracked (egaf-get app :query "")))
+             (sc (egaf-untracked (egaf-get app :scope 'all)))
+             (n (length (egfx-browser--omni-collect-candidates q sc)))
+             (cur-i (egaf-untracked (egaf-get app :selected-idx 0))))
+        (when (> n 0)
+          (let ((next-i
+                 (cond
+                  (absolute-p (max 0 (min (1- n) delta)))
+                  ((> (abs delta) 1) (max 0 (min (1- n) (+ cur-i delta))))
+                  (t (mod (+ cur-i delta) n)))))
+            (egaf-set app :selected-idx next-i)
+            (ignore-errors
+              (egaf-scroll-into-view
+               app 'omni-list-scroll
+               (intern (format "omni-row-%d" next-i)) 6.0))))))))
+
+(defun egfx-browser--omni-cycle-scope (delta)
+  "Cycle Browser Hub section by DELTA."
+  (let ((app egfx-browser--omni-app)
+        (scopes (mapcar #'car egfx-browser--hub-egaf-sections)))
+    (when (egaf-live-p app)
+      (let* ((cur-s (egaf-untracked (egaf-get app :scope 'all)))
+             (pos (or (cl-position cur-s scopes) 0))
+             (next-s (nth (mod (+ pos delta) (length scopes)) scopes)))
+        (egaf-batch
+          (egaf-set app :scope next-s)
+          (egaf-set app :selected-idx 0))))))
+
+(defun egfx-browser--omni-self-insert ()
+  "Insert typed ASCII or OS IME Unicode/CJK character into `omni-search-input'."
+  (when (and egfx-browser--omni-open-p
+             (egaf-live-p egfx-browser--omni-app)
+             (characterp last-command-event)
+             (>= last-command-event 32))
+    (egaf-focus egfx-browser--omni-app 'omni-search-input)
+    (egaf-editable-type egfx-browser--omni-app 'omni-search-input
+                        (char-to-string last-command-event))))
+
+(defun egfx-browser--omni-edit-key (key-str)
+  "Forward editing key KEY-STR into `omni-search-input' on the live Hub app."
+  (when (and egfx-browser--omni-open-p (egaf-live-p egfx-browser--omni-app))
+    (egaf-focus egfx-browser--omni-app 'omni-search-input)
+    (egaf-dispatch-key egfx-browser--omni-app key-str)))
+
+(defun egfx-browser--omni-keymap (_app)
+  "Build shared Browser Hub keymap supporting direct typing, arrows & paging."
+  (let ((km (make-sparse-keymap)))
+    (define-key km (kbd "<down>") (lambda () (interactive) (egfx-browser--omni-move-selection 1)))
+    (define-key km (kbd "C-n") (lambda () (interactive) (egfx-browser--omni-move-selection 1)))
+    (define-key km (kbd "M-n") (lambda () (interactive) (egfx-browser--omni-move-selection 1)))
+    (define-key km (kbd "<up>") (lambda () (interactive) (egfx-browser--omni-move-selection -1)))
+    (define-key km (kbd "C-p") (lambda () (interactive) (egfx-browser--omni-move-selection -1)))
+    (define-key km (kbd "M-p") (lambda () (interactive) (egfx-browser--omni-move-selection -1)))
+    (define-key km (kbd "<next>") (lambda () (interactive) (egfx-browser--omni-move-selection 6)))
+    (define-key km (kbd "C-v") (lambda () (interactive) (egfx-browser--omni-move-selection 6)))
+    (define-key km (kbd "<prior>") (lambda () (interactive) (egfx-browser--omni-move-selection -6)))
+    (define-key km (kbd "M-v") (lambda () (interactive) (egfx-browser--omni-move-selection -6)))
+    (define-key km (kbd "M-<") (lambda () (interactive) (egfx-browser--omni-move-selection 0 t)))
+    (define-key km (kbd "<home>") (lambda () (interactive) (egfx-browser--omni-move-selection 0 t)))
+    (define-key km (kbd "M->") (lambda () (interactive) (egfx-browser--omni-move-selection 999999 t)))
+    (define-key km (kbd "<end>") (lambda () (interactive) (egfx-browser--omni-move-selection 999999 t)))
+    (define-key km (kbd "TAB") (lambda () (interactive) (egfx-browser--omni-cycle-scope 1)))
+    (define-key km (kbd "<tab>") (lambda () (interactive) (egfx-browser--omni-cycle-scope 1)))
+    (define-key km (kbd "M-<right>") (lambda () (interactive) (egfx-browser--omni-cycle-scope 1)))
+    (define-key km (kbd "C-<tab>") (lambda () (interactive) (egfx-browser--omni-cycle-scope 1)))
+    (define-key km (kbd "<backtab>") (lambda () (interactive) (egfx-browser--omni-cycle-scope -1)))
+    (define-key km (kbd "S-TAB") (lambda () (interactive) (egfx-browser--omni-cycle-scope -1)))
+    (define-key km (kbd "M-<left>") (lambda () (interactive) (egfx-browser--omni-cycle-scope -1)))
+    (define-key km (kbd "C-S-<tab>") (lambda () (interactive) (egfx-browser--omni-cycle-scope -1)))
+    (define-key km (kbd "RET") (lambda () (interactive) (egfx-browser--omni-submit-current nil)))
+    (define-key km (kbd "<return>") (lambda () (interactive) (egfx-browser--omni-submit-current nil)))
+    (define-key km (kbd "C-j") (lambda () (interactive) (egfx-browser--omni-submit-current t)))
+    (define-key km (kbd "M-o") (lambda () (interactive) (egfx-browser--omni-submit-current t)))
+    (define-key km (kbd "M-w") (lambda () (interactive)
+                                 (egfx-browser--omni-copy-item (egfx-browser--omni-selected-item))))
+    (define-key km (kbd "M-d") (lambda () (interactive)
+                                 (egfx-browser--omni-delete-item (egfx-browser--omni-selected-item))))
+    (define-key km (kbd "C-S-k") (lambda () (interactive)
+                                   (egfx-browser--omni-delete-item (egfx-browser--omni-selected-item))))
+    (define-key km (kbd "M-e") (lambda () (interactive) (egfx-browser--omni-expand-full-buffer)))
+    (define-key km (kbd "s-k") (lambda () (interactive) (egfx-browser--omni-close)))
+    (define-key km (kbd "<escape>") (lambda () (interactive) (egfx-browser--omni-close)))
+    (define-key km (kbd "C-g") (lambda () (interactive) (egfx-browser--omni-close)))
+    km))
+
+(defun egfx-browser--omni-build-emulation-map ()
+  "Build top-priority global emulation keymap while the EGAF Browser Hub is open.
+Routes arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, ESC, editing keys,
+ASCII, and OS IME Unicode/CJK characters directly into `omni-search-input'
+while the parent Emacs frame keeps rock-solid OS keyboard & IME focus."
+  (let ((km (copy-keymap (egfx-browser--omni-keymap egfx-browser--omni-app)))
+        (self-cmd (lambda () (interactive) (egfx-browser--omni-self-insert))))
+    ;; Printable ASCII overrides major-mode single-key maps & modal modes
+    (cl-loop for ch from 32 to 126 do
+             (define-key km (vector ch) self-cmd))
+    (define-key km [remap self-insert-command] self-cmd)
+    ;; Editing keys forwarded straight into `omni-search-input'
+    (dolist (spec '(("DEL" . "DEL")
+                    ("<backspace>" . "DEL")
+                    ("<delete>" . "<delete>")
+                    ("C-d" . "C-d")
+                    ("<left>" . "<left>")
+                    ("C-b" . "C-b")
+                    ("<right>" . "<right>")
+                    ("C-f" . "C-f")
+                    ("C-a" . "C-a")
+                    ("C-e" . "C-e")
+                    ("C-k" . "C-k")
+                    ("C-u" . "C-u")
+                    ("C-w" . "C-w")
+                    ("C-y" . "C-y")
+                    ("s-v" . "s-v")))
+      (let ((k (car spec))
+            (fwd (cdr spec)))
+        (define-key km (kbd k)
+                    (lambda () (interactive) (egfx-browser--omni-edit-key fwd)))))
+    ;; Clicking outside the floating card on the parent Emacs buffer closes cleanly
+    (define-key km [down-mouse-1]
+                (lambda (ev)
+                  (interactive "e")
+                  (let* ((pos (and (listp ev) (event-start ev)))
+                         (w (and (consp pos) (posn-window pos))))
+                    (unless (and (window-live-p w)
+                                 (eq (window-frame w) egfx-browser--omni-frame))
+                      (egfx-browser--omni-close)))))
+    ;; Fallback for non-ASCII / CJK IME committed characters (`>= 128')
+    (define-key km [t]
+                (lambda ()
+                  (interactive)
+                  (when (and (characterp last-command-event)
+                             (>= last-command-event 32))
+                    (egfx-browser--omni-self-insert))))
+    km))
+
+(defun egfx-browser--omni-ensure-app (&optional parent-frame)
+  "Create or reuse the non-focus-stealing in-card EGAF Browser Hub app."
+  (let ((card-w 780)
+        (card-h 496)
+        (toks (egfx-browser--shell-theme-tokens parent-frame)))
+    (cond
+     (egfx-browser--force-egaf-shell
+      (unless (egaf-live-p egfx-browser--omni-app)
+        (let ((obuf (get-buffer-create " *egfx-browser-omni*")))
+          (setq egfx-browser--omni-app
+                (egaf-mount :name 'egfx-browser-omni
+                            :buffer obuf :in 'detached :backend 'mock
+                            :palette 'emacs :style-overrides toks
+                            :width card-w :height card-h
+                            :state '(:rev 0 :query "" :scope all :selected-idx 0)
+                            :render #'egfx-browser--omni-render))))
+      egfx-browser--omni-app)
+     (t
+      (let ((parent (or parent-frame (selected-frame))))
+        (unless (and (framep egfx-browser--omni-frame)
+                     (frame-live-p egfx-browser--omni-frame)
+                     (eq (frame-parent egfx-browser--omni-frame) parent)
+                     (egaf-live-p egfx-browser--omni-app))
+          (when (egaf-live-p egfx-browser--omni-app)
+            (ignore-errors (egaf-unmount egfx-browser--omni-app)))
+          (let ((frame-resize-pixelwise t)
+                (obuf (get-buffer-create " *egfx-browser-omni*")))
+            (setq egfx-browser--omni-frame
+                  (egfx-browser--popup-make-frame
+                   parent :width 94 :height 28 :fringe 0
+                   :bg (plist-get toks :surface-chrome)
+                   :fg (plist-get toks :text)
+                   :border-color (plist-get toks :border)
+                   :extra-params `((no-accept-focus . t)
+                                   (width . (text-pixels . ,card-w))
+                                   (height . (text-pixels . ,card-h))
+                                   (internal-border-width . 0)
+                                   (child-frame-border-width . 0))))
+            (with-current-buffer obuf
+              (setq-local mode-line-format nil
+                          header-line-format nil
+                          cursor-type nil))
+            (set-window-buffer (frame-root-window egfx-browser--omni-frame) obuf)
+            (setq egfx-browser--omni-app
+                  (egaf-mount :name 'egfx-browser-omni
+                              :buffer obuf :in egfx-browser--omni-frame
+                              :palette 'emacs :style-overrides toks
+                              :width card-w :height card-h
+                              :state '(:rev 0 :query "" :scope all :selected-idx 0)
+                              :render #'egfx-browser--omni-render))))
+        egfx-browser--omni-app)))))
+
+(defun egfx-browser--omni-close ()
+  "Hide the floating EGAF Browser Hub card and restore parent bindings."
+  (let ((was-open egfx-browser--omni-open-p)
+        (parent egfx-browser--omni-parent-frame)
+        (sw egfx-browser--omni-source-window))
+    (setq egfx-browser--omni-open-p nil
+          egfx-browser--omni-emulation-alist nil
+          emulation-mode-map-alists
+          (delq 'egfx-browser--omni-emulation-alist emulation-mode-map-alists))
+    (when (and (framep egfx-browser--omni-frame)
+               (frame-live-p egfx-browser--omni-frame)
+               (frame-visible-p egfx-browser--omni-frame))
+      (make-frame-invisible egfx-browser--omni-frame t))
+    (egfx-browser--modal-scrim-sync)
+    (when (and was-open (framep parent) (frame-live-p parent))
+      (select-frame parent)
+      (when (window-live-p sw)
+        (select-window sw)))
+    (when (and was-open (fboundp 'egfx-refresh))
+      (egfx-refresh))))
+
+(defun egfx-browser--hub-egaf-open (&optional section)
+  "Open, switch, or toggle the unified EGAF Browser Hub on SECTION.
+SECTION is one of `all', `tabs', `bookmarks', `history', `downloads', `memory'."
+  (let* ((valid (mapcar #'car egfx-browser--hub-egaf-sections))
+         (target (if (memq section valid) section 'all)))
+    (cond
+     ((and egfx-browser--omni-open-p
+           (egaf-live-p egfx-browser--omni-app)
+           (eq (egaf-untracked (egaf-get egfx-browser--omni-app :scope 'all)) target))
+      (egfx-browser--omni-close)
+      nil)
+     ((and egfx-browser--omni-open-p (egaf-live-p egfx-browser--omni-app))
+      (egaf-batch
+        (egaf-set egfx-browser--omni-app :scope target)
+        (egaf-set egfx-browser--omni-app :selected-idx 0)
+        (egaf-update egfx-browser--omni-app :rev #'1+))
+      egfx-browser--omni-app)
+     (t
+      (egfx-browser--shell-hide-hover-preview)
+      (egfx-browser--info-egaf-close)
+      (egfx-browser--cmd-egaf-close)
+      (egfx-browser--toast-egaf-close)
+      (when (fboundp 'egfx-browser--info-card-close)
+        (egfx-browser--info-card-close))
+      (when-let* ((cur (egfx-browser--active-browser-buffer)))
+        (when (with-current-buffer cur
+                (and (derived-mode-p 'egfx-browser-mode) egfx-browser--web-focused))
+          (with-current-buffer cur (egfx-browser-focus-emacs)))
+        (egfx-browser--shell-capture-thumb cur))
+      (let* ((win (or (egfx-browser--primary-browser-window) (selected-window)))
+             (parent (window-frame win))
+             (app (egfx-browser--omni-ensure-app parent)))
+        (setq egfx-browser--omni-parent-frame parent
+              egfx-browser--omni-source-window win
+              egfx-browser--omni-open-p t
+              egfx-browser--omni-emulation-map (egfx-browser--omni-build-emulation-map)
+              egfx-browser--omni-emulation-alist
+              (list (cons 'egfx-browser--omni-open-p egfx-browser--omni-emulation-map)))
+        (egfx-browser--shell-sync-app-styles parent)
+        (ignore-errors (egaf-app-set-input app 'omni-search-input ""))
+        (egaf-batch
+          (egaf-set app :query "")
+          (egaf-set app :scope target)
+          (egaf-set app :selected-idx 0)
+          (egaf-update app :rev #'1+))
+        (egaf-focus app 'omni-search-input)
+        ;; Install strictly FIRST (ahead of `egaf--emulation-maps' and modal modes)
+        (setq emulation-mode-map-alists
+              (cons 'egfx-browser--omni-emulation-alist
+                    (delq 'egfx-browser--omni-emulation-alist emulation-mode-map-alists)))
+        (when (and (not egfx-browser--force-egaf-shell)
+                   (framep egfx-browser--omni-frame)
+                   (frame-live-p egfx-browser--omni-frame))
+          (let ((frame-resize-pixelwise t))
+            (set-frame-size egfx-browser--omni-frame 780 496 t)
+            (egfx-browser--popup-center-frame egfx-browser--omni-frame win))
+          (unless (frame-visible-p egfx-browser--omni-frame)
+            (make-frame-visible egfx-browser--omni-frame))
+          (select-frame parent)
+          (when (window-live-p win)
+            (select-window win)))
+        (egfx-browser--modal-scrim-sync)
+        app)))))
+
+(defun egfx-browser-omni-switcher ()
+  "Toggle unified in-card EGAF Browser Hub (All/Tabs/Bookmarks/History/DL/Mem).
+Keeps OS keyboard & IME focus rock-solid on the parent frame while routing all
+typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
+  (interactive)
+  (if (not (egfx-browser--shell-active-p))
+      (call-interactively #'egfx-browser-tabs-popover)
+    (egfx-browser--hub-egaf-open 'all)))
+
+;; ---------------------------------------------------------------------------
+;; Unified EGAF Page Info / Inspector Card (`I' / `egfx-browser-page-info')
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--info-egaf-live-p ()
+  "Return non-nil when the EGAF Page Info floating card is visible."
+  (and egfx-browser--info-egaf-open-p
+       (egaf-live-p egfx-browser--info-egaf-app)))
+
+(defun egfx-browser--info-egaf-close ()
+  "Hide the EGAF Page Info floating card and restore parent bindings."
+  (let ((was-open egfx-browser--info-egaf-open-p)
+        (parent egfx-browser--info-egaf-parent)
+        (sw egfx-browser--info-egaf-source-window))
+    (setq egfx-browser--info-egaf-open-p nil
+          egfx-browser--info-egaf-emulation-alist nil
+          emulation-mode-map-alists
+          (delq 'egfx-browser--info-egaf-emulation-alist emulation-mode-map-alists))
+    (when (and (framep egfx-browser--info-egaf-frame)
+               (frame-live-p egfx-browser--info-egaf-frame)
+               (frame-visible-p egfx-browser--info-egaf-frame))
+      (make-frame-invisible egfx-browser--info-egaf-frame t))
+    (egfx-browser--modal-scrim-sync)
+    (when (and was-open (framep parent) (frame-live-p parent))
+      (select-frame parent)
+      (when (window-live-p sw)
+        (select-window sw)))
+    (when (and was-open (fboundp 'egfx-refresh))
+      (egfx-refresh))))
+
+(defun egfx-browser--info-egaf-scroll (delta &optional absolute-y)
+  "Scroll the EGAF Page Info body by DELTA pixels (or to ABSOLUTE-Y)."
+  (when (egaf-live-p egfx-browser--info-egaf-app)
+    (let* ((app egfx-browser--info-egaf-app)
+           (off (ignore-errors (egaf-scroll-offset app 'info-card-scroll)))
+           (cur (cond ((consp off) (float (or (cdr off) 0.0)))
+                      ((numberp off) (float off))
+                      (t 0.0)))
+           (next (if absolute-y (float absolute-y) (max 0.0 (+ cur (float delta))))))
+      (ignore-errors (egaf-scroll-to app 'info-card-scroll next)))))
+
+(defun egfx-browser--info-egaf-render (app st _vw _vh)
+  "Render unified EGAF Page Info floating card using host theme tokens."
+  (let* ((_rev (egaf-get app :rev 0))
+         (title (or (egaf-get app :title) "Page Info"))
+         (subtitle (or (egaf-get app :subtitle) ""))
+         (sections (egaf-get app :sections))
+         (actions (egaf-get app :actions))
+         (buffer-fn (egaf-get app :buffer-fn))
+         (base-px (float (or (egaf-style-get st :shell-base-px) 13.5)))
+         (surf (egaf-style-get st :surface-chrome))
+         (elev (egaf-style-get st :surface-elevated))
+         (surf2 (egaf-style-get st :surface-2))
+         (hov (egaf-style-get st :surface-hover))
+         (bdr (egaf-style-get st :border))
+         (bdr-sub (egaf-style-get st :border-subtle))
+         (fg (egaf-style-get st :text))
+         (fg-sec (egaf-style-get st :text-secondary))
+         (fg-mut (egaf-style-get st :text-muted))
+         (acc (egaf-style-get st :accent))
+         (ok (egaf-style-get st :success))
+         (warn (egaf-style-get st :warning))
+         (err (egaf-style-get st :danger))
+         (all-acts (append actions
+                           (when (functionp buffer-fn)
+                             (list (list "E" "Full Buffer"
+                                         (lambda ()
+                                           (let ((sw egfx-browser--info-egaf-source-window))
+                                             (egfx-browser--info-egaf-close)
+                                             (when (window-live-p sw) (select-window sw))
+                                             (funcall buffer-fn)))))))))
+    (egaf-vstack :width 'fill :height 'fill :bg surf
+                 :border (list 1.0 (or (egaf-style-get st :border-modal) bdr)) :radius 6.0
+      ;; Header
+      (egaf-hstack :width 'fill :padding '(12 14 10 14) :gap 10.0 :align 'center
+                   :border-bottom (list 1.0 bdr-sub)
+        (egaf-vstack :flex 1.0 :gap 2.0 :overflow 'hidden
+          (egaf-text title :size (+ base-px 1.0) :weight 'bold :color fg :ellipsis t)
+          (unless (string-empty-p subtitle)
+            (egaf-text subtitle :size (- base-px 2.0) :color fg-mut :ellipsis t)))
+        (egfx-browser--shell-icon-btn
+         'info-btn-close (egfx-browser--vec-stop fg-sec 13.0)
+         :style st :size 26.0
+         :on-click (lambda (_e) (egfx-browser--info-egaf-close))))
+      ;; Scrollable Sections
+      (egaf-scroll :scroll-id 'info-card-scroll :flex 1.0 :width 'fill :padding '(10 14)
+        (egaf-vstack :width 'fill :gap 12.0
+          (mapcar
+           (lambda (sec)
+             (let ((hdr (car sec))
+                   (items (cdr sec)))
+               (egaf-vstack :width 'fill :gap 5.0
+                 (when (and (stringp hdr) (not (string-empty-p hdr)))
+                   (egaf-text (upcase hdr) :size (- base-px 3.0) :weight 'semibold
+                              :color fg-mut :ellipsis t))
+                 (egaf-vstack :width 'fill :padding '(8 10) :gap 5.0 :radius 7.0
+                              :bg elev :border (list 1.0 bdr-sub)
+                   (mapcar
+                    (lambda (item)
+                      (cond
+                       ((stringp item)
+                        (egaf-text item :size (- base-px 1.0) :color fg-sec
+                                   :max-lines 2 :ellipsis t))
+                       ((consp item)
+                        (let* ((lbl (format "%s" (car item)))
+                               (val (if (consp (cdr item)) (nth 1 item) (cdr item)))
+                               (tone (and (consp (cdr item)) (nth 2 item)))
+                               (vcol (pcase tone
+                                       ('ok ok) ('warn warn) ('err err) ('accent acc)
+                                       (_ fg))))
+                          (egaf-hstack :width 'fill :gap 10.0 :align 'center
+                            (egaf-text lbl :size (- base-px 1.5) :color fg-mut
+                                       :width 128.0 :flex-shrink 0.0 :ellipsis t)
+                            (egaf-text (format "%s" (or val "")) :size (- base-px 1.0)
+                                       :weight (if tone 'semibold 'normal)
+                                       :color vcol :flex 1.0 :ellipsis t))))))
+                    items)))))
+           sections)))
+      ;; Action Pill Bar
+      (when all-acts
+        (egaf-hstack :width 'fill :padding '(9 12) :gap 6.0 :align 'center :wrap t
+                     :border-top (list 1.0 bdr-sub)
+          (mapcar
+           (lambda (act)
+             (let ((k (nth 0 act))
+                   (lbl (nth 1 act))
+                   (fn (nth 2 act)))
+               (egaf-hstack :height 26.0 :padding '(0 9) :gap 5.0 :radius 6.0
+                            :align 'center :cursor 'pointer
+                            :bg surf2 :border (list 1.0 bdr-sub)
+                            :hover (list :bg hov)
+                            :on-click (lambda (_e)
+                                        (when (functionp fn) (funcall fn)))
+                 (egaf-text k :size (- base-px 2.0) :weight 'bold :color acc :ellipsis nil)
+                 (egaf-text lbl :size (- base-px 1.5) :color fg-sec :ellipsis nil))))
+           all-acts))))))
+
+(cl-defun egfx-browser--info-egaf-show
+    (&key title subtitle sections actions buffer-fn)
+  "Display the unified EGAF floating Page Info card with top-priority key routing."
+  (egfx-browser--omni-close)
+  (egfx-browser--cmd-egaf-close)
+  (egfx-browser--toast-egaf-close)
+  (let* ((win (or (egfx-browser--primary-browser-window) (selected-window)))
+         (parent (window-frame win))
+         (card-w 540)
+         (row-est (+ 8 (cl-loop for s in sections sum (+ 2 (length (cdr s))))))
+         (card-h (max 300 (min 500 (+ 110 (* row-est 22)))))
+         (toks (egfx-browser--shell-theme-tokens parent)))
+    (cond
+     (egfx-browser--force-egaf-shell
+      (unless (egaf-live-p egfx-browser--info-egaf-app)
+        (let ((ibuf (get-buffer-create " *egfx-browser-info-egaf*")))
+          (setq egfx-browser--info-egaf-app
+                (egaf-mount :name 'egfx-browser-info
+                            :buffer ibuf :in 'detached :backend 'mock
+                            :palette 'emacs :style-overrides toks
+                            :width card-w :height card-h
+                            :state '(:rev 0)
+                            :render #'egfx-browser--info-egaf-render)))))
+     (t
+      (unless (and (framep egfx-browser--info-egaf-frame)
+                   (frame-live-p egfx-browser--info-egaf-frame)
+                   (eq (frame-parent egfx-browser--info-egaf-frame) parent)
+                   (egaf-live-p egfx-browser--info-egaf-app))
+        (when (egaf-live-p egfx-browser--info-egaf-app)
+          (ignore-errors (egaf-unmount egfx-browser--info-egaf-app)))
+        (let ((frame-resize-pixelwise t)
+              (ibuf (get-buffer-create " *egfx-browser-info-egaf*")))
+          (setq egfx-browser--info-egaf-frame
+                (egfx-browser--popup-make-frame
+                 parent :width 68 :height 24 :fringe 0
+                 :bg (plist-get toks :surface-chrome)
+                 :fg (plist-get toks :text)
+                 :border-color (plist-get toks :border)
+                 :extra-params `((no-accept-focus . t)
+                                 (width . (text-pixels . ,card-w))
+                                 (height . (text-pixels . ,card-h))
+                                 (internal-border-width . 0)
+                                 (child-frame-border-width . 0))))
+          (with-current-buffer ibuf
+            (setq-local mode-line-format nil
+                        header-line-format nil
+                        cursor-type nil))
+          (set-window-buffer (frame-root-window egfx-browser--info-egaf-frame) ibuf)
+          (setq egfx-browser--info-egaf-app
+                (egaf-mount :name 'egfx-browser-info
+                            :buffer ibuf :in egfx-browser--info-egaf-frame
+                            :palette 'emacs :style-overrides toks
+                            :width card-w :height card-h
+                            :state '(:rev 0)
+                            :render #'egfx-browser--info-egaf-render))))))
+    (let ((app egfx-browser--info-egaf-app)
+          (km (make-sparse-keymap)))
+      (define-key km (kbd "j") (lambda () (interactive) (egfx-browser--info-egaf-scroll 48)))
+      (define-key km (kbd "n") (lambda () (interactive) (egfx-browser--info-egaf-scroll 48)))
+      (define-key km (kbd "C-n") (lambda () (interactive) (egfx-browser--info-egaf-scroll 48)))
+      (define-key km (kbd "<down>") (lambda () (interactive) (egfx-browser--info-egaf-scroll 48)))
+      (define-key km (kbd "SPC") (lambda () (interactive) (egfx-browser--info-egaf-scroll 180)))
+      (define-key km (kbd "<next>") (lambda () (interactive) (egfx-browser--info-egaf-scroll 180)))
+      (define-key km (kbd "C-v") (lambda () (interactive) (egfx-browser--info-egaf-scroll 180)))
+      (define-key km (kbd "k") (lambda () (interactive) (egfx-browser--info-egaf-scroll -48)))
+      (define-key km (kbd "p") (lambda () (interactive) (egfx-browser--info-egaf-scroll -48)))
+      (define-key km (kbd "C-p") (lambda () (interactive) (egfx-browser--info-egaf-scroll -48)))
+      (define-key km (kbd "<up>") (lambda () (interactive) (egfx-browser--info-egaf-scroll -48)))
+      (define-key km (kbd "DEL") (lambda () (interactive) (egfx-browser--info-egaf-scroll -180)))
+      (define-key km (kbd "<backspace>") (lambda () (interactive) (egfx-browser--info-egaf-scroll -180)))
+      (define-key km (kbd "<prior>") (lambda () (interactive) (egfx-browser--info-egaf-scroll -180)))
+      (define-key km (kbd "M-v") (lambda () (interactive) (egfx-browser--info-egaf-scroll -180)))
+      (define-key km (kbd "<home>") (lambda () (interactive) (egfx-browser--info-egaf-scroll 0 0)))
+      (define-key km (kbd "M-<") (lambda () (interactive) (egfx-browser--info-egaf-scroll 0 0)))
+      (define-key km (kbd "<end>") (lambda () (interactive) (egfx-browser--info-egaf-scroll 0 99999)))
+      (define-key km (kbd "M->") (lambda () (interactive) (egfx-browser--info-egaf-scroll 0 99999)))
+      (dolist (act actions)
+        (let ((k (nth 0 act))
+              (fn (nth 2 act)))
+          (when (and (stringp k) (functionp fn))
+            (define-key km (kbd k) (lambda () (interactive) (funcall fn))))))
+      (when (functionp buffer-fn)
+        (let ((bfn buffer-fn))
+          (define-key km (kbd "E")
+                      (lambda ()
+                        (interactive)
+                        (let ((sw egfx-browser--info-egaf-source-window))
+                          (egfx-browser--info-egaf-close)
+                          (when (window-live-p sw) (select-window sw))
+                          (funcall bfn))))))
+      (dolist (qkey '("q" "<escape>" "C-g" "I"))
+        (define-key km (kbd qkey) (lambda () (interactive) (egfx-browser--info-egaf-close))))
+      (define-key km [down-mouse-1]
+                  (lambda (ev)
+                    (interactive "e")
+                    (let* ((pos (and (listp ev) (event-start ev)))
+                           (w (and (consp pos) (posn-window pos))))
+                      (unless (and (window-live-p w)
+                                   (eq (window-frame w) egfx-browser--info-egaf-frame))
+                        (egfx-browser--info-egaf-close)))))
+      (setq egfx-browser--info-egaf-parent parent
+            egfx-browser--info-egaf-source-window win
+            egfx-browser--info-egaf-open-p t
+            egfx-browser--info-egaf-emulation-map km
+            egfx-browser--info-egaf-emulation-alist
+            (list (cons 'egfx-browser--info-egaf-open-p km)))
+      (egfx-browser--shell-sync-app-styles parent)
+      (egaf-batch
+        (egaf-set app :title title)
+        (egaf-set app :subtitle subtitle)
+        (egaf-set app :sections sections)
+        (egaf-set app :actions actions)
+        (egaf-set app :buffer-fn buffer-fn)
+        (egaf-update app :rev #'1+))
+      (setq emulation-mode-map-alists
+            (cons 'egfx-browser--info-egaf-emulation-alist
+                  (delq 'egfx-browser--info-egaf-emulation-alist emulation-mode-map-alists)))
+      (when (and (not egfx-browser--force-egaf-shell)
+                 (framep egfx-browser--info-egaf-frame)
+                 (frame-live-p egfx-browser--info-egaf-frame))
+        (let ((frame-resize-pixelwise t))
+          (set-frame-size egfx-browser--info-egaf-frame card-w card-h t)
+          (egfx-browser--popup-center-frame egfx-browser--info-egaf-frame win))
+        (unless (frame-visible-p egfx-browser--info-egaf-frame)
+          (make-frame-visible egfx-browser--info-egaf-frame))
+        (select-frame parent)
+        (when (window-live-p win) (select-window win)))
+      (egfx-browser--modal-scrim-sync)
+      app)))
+
+;; ---------------------------------------------------------------------------
+;; Unified EGAF Session Restore Toast (Top-Right Non-Blocking Card)
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--toast-egaf-live-p ()
+  "Return non-nil when the EGAF Session Restore Toast is visible."
+  (and egfx-browser--toast-egaf-open-p
+       (egaf-live-p egfx-browser--toast-egaf-app)))
+
+(defun egfx-browser--toast-egaf-close (&optional _suppress-flush)
+  "Hide the EGAF Session Restore Toast cleanly."
+  (when (timerp egfx-browser--toast-egaf-timer)
+    (cancel-timer egfx-browser--toast-egaf-timer)
+    (setq egfx-browser--toast-egaf-timer nil))
+  (let ((was-open egfx-browser--toast-egaf-open-p))
+    (setq egfx-browser--toast-egaf-open-p nil)
+    (when (and (framep egfx-browser--toast-egaf-frame)
+               (frame-live-p egfx-browser--toast-egaf-frame)
+               (frame-visible-p egfx-browser--toast-egaf-frame))
+      (make-frame-invisible egfx-browser--toast-egaf-frame t))
+    (when (and was-open (fboundp 'egfx-refresh))
+      (egfx-refresh))))
+
+(defun egfx-browser--toast-egaf-render (app st _vw _vh)
+  "Render sleek top-right EGAF Session Restore Toast using host theme tokens."
+  (let* ((_rev (egaf-get app :rev 0))
+         (cnt (or (egaf-get app :count) 0))
+         (rfn (egaf-get app :restore-fn))
+         (base-px (float (or (egaf-style-get st :shell-base-px) 13.5)))
+         (surf (egaf-style-get st :surface-chrome))
+         (surf2 (egaf-style-get st :surface-2))
+         (hov (egaf-style-get st :surface-hover))
+         (bdr (egaf-style-get st :border))
+         (bdr-sub (egaf-style-get st :border-subtle))
+         (fg (egaf-style-get st :text))
+         (fg-sec (egaf-style-get st :text-secondary))
+         (fg-mut (egaf-style-get st :text-muted))
+         (cta-bg (egaf-style-get st :cta-bg))
+         (cta-hov (egaf-style-get st :cta-hover))
+         (cta-fg (egaf-style-get st :cta-text)))
+    (egaf-vstack :width 'fill :height 'fill :padding '(11 13) :gap 8.0
+                 :bg surf :border (list 1.0 bdr) :radius 10.0
+      (egaf-hstack :width 'fill :align 'center :justify 'between :gap 8.0
+        (egaf-text "Restore previous session?" :size (- base-px 0.5) :weight 'bold :color fg)
+        (egfx-browser--shell-icon-btn
+         'toast-btn-close (egfx-browser--vec-stop fg-mut 11.5)
+         :style st :size 22.0
+         :on-click (lambda (_e)
+                     (if (fboundp 'egfx-browser--session-toast-close)
+                         (egfx-browser--session-toast-close)
+                       (egfx-browser--toast-egaf-close)))))
+      (egaf-text (format "%d saved %s · lazy · M r" cnt (if (= cnt 1) "tab" "tabs"))
+                 :size (- base-px 2.0) :color fg-mut :ellipsis t)
+      (egaf-hstack :width 'fill :gap 8.0 :align 'center
+        (egaf-box :id 'toast-btn-restore :height 28.0 :padding '(0 13) :radius 6.0
+                  :align 'center :justify 'center :cursor 'pointer
+                  :bg cta-bg :border (list 1.0 bdr)
+                  :hover (list :bg cta-hov)
+                  :on-click (lambda (_e)
+                              (if (fboundp 'egfx-browser--session-toast-close)
+                                  (egfx-browser--session-toast-close t)
+                                (egfx-browser--toast-egaf-close t))
+                              (when (functionp rfn) (funcall rfn)))
+          (egaf-text "Restore" :size (- base-px 1.5) :weight 'semibold :color cta-fg))
+        (egaf-box :id 'toast-btn-dismiss :height 28.0 :padding '(0 12) :radius 6.0
+                  :align 'center :justify 'center :cursor 'pointer
+                  :bg surf2 :border (list 1.0 bdr-sub)
+                  :hover (list :bg hov)
+                  :on-click (lambda (_e)
+                              (if (fboundp 'egfx-browser--session-toast-close)
+                                  (egfx-browser--session-toast-close)
+                                (egfx-browser--toast-egaf-close)))
+          (egaf-text "Dismiss" :size (- base-px 1.5) :color fg-sec))))))
+
+(defun egfx-browser--toast-egaf-show (count restore-fn &optional anchor-window timeout)
+  "Display non-blocking top-right EGAF Session Restore Toast for COUNT tabs."
+  (let* ((sw (or (and (window-live-p anchor-window) anchor-window)
+                 (egfx-browser--primary-browser-window)
+                 (selected-window)))
+         (parent (if (window-live-p sw) (window-frame sw) (selected-frame)))
+         (card-w 336)
+         (card-h 110)
+         (toks (egfx-browser--shell-theme-tokens parent)))
+    (when (timerp egfx-browser--toast-egaf-timer)
+      (cancel-timer egfx-browser--toast-egaf-timer)
+      (setq egfx-browser--toast-egaf-timer nil))
+    (setq egfx-browser--toast-egaf-anchor-window sw)
+    (cond
+     (egfx-browser--force-egaf-shell
+      (unless (egaf-live-p egfx-browser--toast-egaf-app)
+        (let ((tbuf (get-buffer-create " *egfx-browser-toast-egaf*")))
+          (setq egfx-browser--toast-egaf-app
+                (egaf-mount :name 'egfx-browser-toast
+                            :buffer tbuf :in 'detached :backend 'mock
+                            :palette 'emacs :style-overrides toks
+                            :width card-w :height card-h
+                            :state '(:rev 0 :count 0)
+                            :render #'egfx-browser--toast-egaf-render)))))
+     (t
+      (unless (and (framep egfx-browser--toast-egaf-frame)
+                   (frame-live-p egfx-browser--toast-egaf-frame)
+                   (eq (frame-parent egfx-browser--toast-egaf-frame) parent)
+                   (egaf-live-p egfx-browser--toast-egaf-app))
+        (when (egaf-live-p egfx-browser--toast-egaf-app)
+          (ignore-errors (egaf-unmount egfx-browser--toast-egaf-app)))
+        (let ((frame-resize-pixelwise t)
+              (tbuf (get-buffer-create " *egfx-browser-toast-egaf*")))
+          (setq egfx-browser--toast-egaf-frame
+                (egfx-browser--popup-make-frame
+                 parent :width 40 :height 6 :fringe 0
+                 :bg (plist-get toks :surface-chrome)
+                 :fg (plist-get toks :text)
+                 :border-color (plist-get toks :border)
+                 :extra-params `((no-accept-focus . t)
+                                 (width . (text-pixels . ,card-w))
+                                 (height . (text-pixels . ,card-h))
+                                 (internal-border-width . 0)
+                                 (child-frame-border-width . 0))))
+          (with-current-buffer tbuf
+            (setq-local mode-line-format nil
+                        header-line-format nil
+                        cursor-type nil))
+          (set-window-buffer (frame-root-window egfx-browser--toast-egaf-frame) tbuf)
+          (setq egfx-browser--toast-egaf-app
+                (egaf-mount :name 'egfx-browser-toast
+                            :buffer tbuf :in egfx-browser--toast-egaf-frame
+                            :palette 'emacs :style-overrides toks
+                            :width card-w :height card-h
+                            :state '(:rev 0 :count 0)
+                            :render #'egfx-browser--toast-egaf-render))))))
+    (setq egfx-browser--toast-egaf-open-p t)
+    (egfx-browser--shell-sync-app-styles parent)
+    (egaf-batch
+      (egaf-set egfx-browser--toast-egaf-app :count count)
+      (egaf-set egfx-browser--toast-egaf-app :restore-fn restore-fn)
+      (egaf-update egfx-browser--toast-egaf-app :rev #'1+))
+    (when (and (not egfx-browser--force-egaf-shell)
+               (framep egfx-browser--toast-egaf-frame)
+               (frame-live-p egfx-browser--toast-egaf-frame))
+      (let* ((frame-resize-pixelwise t)
+             (edges (if (window-live-p sw)
+                        (window-inside-pixel-edges sw)
+                      (list 0 0 (frame-pixel-width parent) (frame-pixel-height parent))))
+             (top-off (+ (nth 1 edges) (egfx-browser--shell-effective-topbar-height) 10))
+             (left-x (max (+ (nth 0 edges) 10) (- (nth 2 edges) card-w 14))))
+        (set-frame-size egfx-browser--toast-egaf-frame card-w card-h t)
+        (set-frame-position egfx-browser--toast-egaf-frame left-x top-off))
+      (unless (frame-visible-p egfx-browser--toast-egaf-frame)
+        (make-frame-visible egfx-browser--toast-egaf-frame))
+      (when (eq (selected-frame) egfx-browser--toast-egaf-frame)
+        (select-frame parent))
+      (when (fboundp 'egfx-refresh) (egfx-refresh)))
+    (let ((secs (if (numberp timeout) timeout 20)))
+      (when (> secs 0)
+        (setq egfx-browser--toast-egaf-timer
+              (run-at-time secs nil
+                           (lambda ()
+                             (setq egfx-browser--toast-egaf-timer nil)
+                             (if (fboundp 'egfx-browser--session-toast-close)
+                                 (egfx-browser--session-toast-close)
+                               (egfx-browser--toast-egaf-close)))))))
+    egfx-browser--toast-egaf-frame))
+
+;; ---------------------------------------------------------------------------
+;; Unified EGAF GPU Command Palette (`?' / `s' / `M' / `A' / `G' / `≡')
+;; Declarative Single Source of Truth + Live Quick Toggles + Keycaps + Search
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--cmd-egaf-live-p ()
+  "Return non-nil when the EGAF GPU Command Palette is visible."
+  (and egfx-browser--cmd-egaf-open-p
+       (egaf-live-p egfx-browser--cmd-egaf-app)))
+
+(defun egfx-browser--cmd-egaf-close ()
+  "Hide the EGAF GPU Command Palette and restore parent bindings cleanly."
+  (let ((was-open egfx-browser--cmd-egaf-open-p)
+        (parent egfx-browser--cmd-egaf-parent)
+        (sw egfx-browser--cmd-egaf-source-window))
+    (setq egfx-browser--cmd-egaf-open-p nil
+          egfx-browser--cmd-egaf-emulation-alist nil
+          emulation-mode-map-alists
+          (delq 'egfx-browser--cmd-egaf-emulation-alist emulation-mode-map-alists))
+    (when (and (framep egfx-browser--cmd-egaf-frame)
+               (frame-live-p egfx-browser--cmd-egaf-frame)
+               (frame-visible-p egfx-browser--cmd-egaf-frame))
+      (make-frame-invisible egfx-browser--cmd-egaf-frame t))
+    (egfx-browser--modal-scrim-sync)
+    (when (and was-open (framep parent) (frame-live-p parent))
+      (select-frame parent)
+      (when (window-live-p sw)
+        (select-window sw)))
+    (when (and was-open (fboundp 'egfx-refresh))
+      (egfx-refresh))))
+
+(defun egfx-browser--cmd-egaf-search-candidates (query &optional buf)
+  "Return fuzzy-ranked command list across all views for QUERY."
+  (let* ((q (string-trim (or query "")))
+         (all (if (fboundp 'egfx-browser--menu-all-search-items)
+                  (egfx-browser--menu-all-search-items buf)
+                nil))
+         (out nil))
+    (dolist (it all)
+      (let* ((k (or (plist-get it :key) ""))
+             (lbl (or (plist-get it :label) ""))
+             (sec (or (plist-get it :section) ""))
+             (cmd (or (plist-get it :cmd) 'ignore))
+             (hay (concat lbl " " k " " sec " " (symbol-name cmd)))
+             (sc (egfx-browser--popover-fuzzy-score q hay)))
+        (when sc
+          (push (plist-put (copy-sequence it) :score sc) out))))
+    (sort out (lambda (a b) (> (plist-get a :score) (plist-get b :score))))))
+
+(defun egfx-browser--cmd-egaf-execute (cmd &optional keep-open)
+  "Run command CMD on the target browser buffer with armed `C-u' prefix arg."
+  (let* ((app egfx-browser--cmd-egaf-app)
+         (pfx (and (egaf-live-p app)
+                   (egaf-untracked (egaf-get app :prefix-arg))))
+         (sw egfx-browser--cmd-egaf-source-window)
+         (sbuf (or (and (buffer-live-p egfx-browser--cmd-egaf-source-buffer)
+                        egfx-browser--cmd-egaf-source-buffer)
+                   (and (window-live-p sw) (window-buffer sw))
+                   (egfx-browser--active-browser-buffer))))
+    (if keep-open
+        (progn
+          (when (buffer-live-p sbuf)
+            (with-current-buffer sbuf
+              (let ((current-prefix-arg pfx))
+                (call-interactively cmd))))
+          (when (egaf-live-p app)
+            (egaf-batch
+              (egaf-set app :prefix-arg nil)
+              (egaf-set app :key-prefix "")
+              (egaf-update app :rev #'1+))
+            (egfx-browser--cmd-egaf-sync-keymap)))
+      (egfx-browser--cmd-egaf-close)
+      (egfx-browser--shell-call-in-browser
+       (lambda ()
+         (when (buffer-live-p sbuf)
+           (if (window-live-p sw)
+               (with-selected-window sw
+                 (with-current-buffer sbuf
+                   (let ((current-prefix-arg pfx))
+                     (call-interactively cmd))))
+             (with-current-buffer sbuf
+               (let ((current-prefix-arg pfx))
+                 (call-interactively cmd))))))))))
+
+(defun egfx-browser--cmd-egaf-card-size (view search-p &optional buf)
+  "Return `(WIDTH . HEIGHT)' in pixels for Command Palette VIEW."
+  (let* ((w 768)
+         (h (cond
+             (search-p 460)
+             ((eq view 'main) 476)
+             (t
+              (let* ((data (and (fboundp 'egfx-browser--menu-view-data)
+                                (egfx-browser--menu-view-data view buf)))
+                     (cols (plist-get data :columns))
+                     (max-rows (if cols
+                                   (cl-loop for c in cols maximize (length (cdr c)))
+                                 5)))
+                (max 248 (min 476 (+ 134 (* max-rows 27)))))))))
+    (cons w h)))
+
+(defun egfx-browser--cmd-egaf-sync-geometry (&optional view search-p)
+  "Resize and re-center the live Command Palette child frame for VIEW."
+  (when (and (not egfx-browser--force-egaf-shell)
+             (framep egfx-browser--cmd-egaf-frame)
+             (frame-live-p egfx-browser--cmd-egaf-frame)
+             (egaf-live-p egfx-browser--cmd-egaf-app))
+    (let* ((app egfx-browser--cmd-egaf-app)
+           (v (or view (egaf-untracked (egaf-get app :view 'main))))
+           (sp (if (null view)
+                   (egaf-untracked (egaf-get app :search-mode))
+                 search-p))
+           (sz (egfx-browser--cmd-egaf-card-size v sp egfx-browser--cmd-egaf-source-buffer))
+           (cw (car sz))
+           (ch (cdr sz))
+           (win (if (window-live-p egfx-browser--cmd-egaf-source-window)
+                    egfx-browser--cmd-egaf-source-window
+                  (or (egfx-browser--primary-browser-window) (selected-window))))
+           (frame-resize-pixelwise t))
+      (set-frame-size egfx-browser--cmd-egaf-frame cw ch t)
+      (when-let* ((cv (egaf-canvas-of app)))
+        (egfx-configure cv :width cw :height ch))
+      (egfx-browser--popup-center-frame egfx-browser--cmd-egaf-frame win)
+      (egfx-browser--modal-scrim-sync))))
+
+(defun egfx-browser--cmd-egaf-switch-view (view)
+  "Switch the live EGAF Command Palette in-place to VIEW."
+  (when (egaf-live-p egfx-browser--cmd-egaf-app)
+    (let ((app egfx-browser--cmd-egaf-app))
+      (egaf-batch
+        (egaf-set app :view view)
+        (egaf-set app :key-prefix "")
+        (egaf-set app :search-mode nil)
+        (egaf-set app :query "")
+        (egaf-set app :selected-idx 0)
+        (egaf-update app :rev #'1+))
+      (egfx-browser--cmd-egaf-sync-geometry view nil)
+      (egaf-refresh app)
+      (egfx-browser--cmd-egaf-sync-keymap)
+      (when (fboundp 'egfx-refresh) (egfx-refresh)))))
+
+(defun egfx-browser--cmd-egaf-enter-search ()
+  "Switch the live EGAF Command Palette into live fuzzy command search."
+  (when (egaf-live-p egfx-browser--cmd-egaf-app)
+    (let ((app egfx-browser--cmd-egaf-app))
+      (egaf-batch
+        (egaf-set app :search-mode t)
+        (egaf-set app :key-prefix "")
+        (egaf-set app :query "")
+        (egaf-set app :selected-idx 0)
+        (egaf-update app :rev #'1+))
+      (egfx-browser--cmd-egaf-sync-geometry
+       (or (egaf-untracked (egaf-get app :view 'main)) 'main) t)
+      (egaf-refresh app)
+      (egaf-layout-rect app 'cmd-search-input)
+      (egaf-focus app 'cmd-search-input)
+      (egfx-browser--cmd-egaf-sync-keymap)
+      (when (fboundp 'egfx-refresh) (egfx-refresh)))))
+
+(defun egfx-browser--cmd-egaf-exit-search ()
+  "Return from command search back to direct single-key mode."
+  (when (egaf-live-p egfx-browser--cmd-egaf-app)
+    (let* ((app egfx-browser--cmd-egaf-app)
+           (view (or (egaf-untracked (egaf-get app :view 'main)) 'main)))
+      (egaf-batch
+        (egaf-set app :search-mode nil)
+        (egaf-set app :query "")
+        (egaf-set app :selected-idx 0)
+        (egaf-update app :rev #'1+))
+      (egfx-browser--cmd-egaf-sync-geometry view nil)
+      (egaf-refresh app)
+      (egfx-browser--cmd-egaf-sync-keymap)
+      (when (fboundp 'egfx-refresh) (egfx-refresh)))))
+
+(defun egfx-browser--cmd-egaf-move-search (delta)
+  "Move search result cursor by DELTA rows."
+  (when (egaf-live-p egfx-browser--cmd-egaf-app)
+    (let* ((app egfx-browser--cmd-egaf-app)
+           (q (or (egaf-untracked (egaf-get app :query "")) ""))
+           (cands (egfx-browser--cmd-egaf-search-candidates
+                   q egfx-browser--cmd-egaf-source-buffer))
+           (n (length cands)))
+      (when (> n 0)
+        (let* ((cur (or (egaf-untracked (egaf-get app :selected-idx 0)) 0))
+               (next (max 0 (min (1- n) (+ cur delta)))))
+          (egaf-set app :selected-idx next))))))
+
+(defun egfx-browser--cmd-egaf-submit-search ()
+  "Execute the currently selected search command."
+  (when (egaf-live-p egfx-browser--cmd-egaf-app)
+    (let* ((app egfx-browser--cmd-egaf-app)
+           (q (or (egaf-untracked (egaf-get app :query "")) ""))
+           (cands (egfx-browser--cmd-egaf-search-candidates
+                   q egfx-browser--cmd-egaf-source-buffer))
+           (idx (or (egaf-untracked (egaf-get app :selected-idx 0)) 0))
+           (item (and cands (nth (max 0 (min (1- (length cands)) idx)) cands))))
+      (when-let* ((cmd (plist-get item :cmd)))
+        (egfx-browser--cmd-egaf-execute cmd)))))
+
+(defun egfx-browser--cmd-egaf-self-insert ()
+  "Insert typed ASCII or OS IME character into `cmd-search-input'."
+  (when (and egfx-browser--cmd-egaf-open-p
+             (egaf-live-p egfx-browser--cmd-egaf-app)
+             (characterp last-command-event)
+             (>= last-command-event 32))
+    (egaf-focus egfx-browser--cmd-egaf-app 'cmd-search-input)
+    (egaf-editable-type egfx-browser--cmd-egaf-app 'cmd-search-input
+                        (char-to-string last-command-event))))
+
+(defun egfx-browser--cmd-egaf-edit-key (key-str)
+  "Forward editing key KEY-STR into `cmd-search-input'."
+  (when (and egfx-browser--cmd-egaf-open-p (egaf-live-p egfx-browser--cmd-egaf-app))
+    (egaf-focus egfx-browser--cmd-egaf-app 'cmd-search-input)
+    (egaf-dispatch-key egfx-browser--cmd-egaf-app key-str)))
+
+(defun egfx-browser--cmd-egaf-prefix-continuations (items pfx)
+  "Return continuation entries `(:key K2 :full-key K :label L :cmd C)' under PFX."
+  (let ((out nil))
+    (dolist (it items)
+      (let* ((k (or (plist-get it :key) ""))
+             (parts (split-string k " " t)))
+        (when (and (>= (length parts) 2)
+                   (string= (car parts) pfx))
+          (push (list :key (mapconcat #'identity (cdr parts) " ")
+                      :full-key k
+                      :label (plist-get it :label)
+                      :cmd (plist-get it :cmd)
+                      :subview (plist-get it :subview))
+                out))))
+    (nreverse out)))
+
+(defun egfx-browser--cmd-egaf-build-keymap ()
+  "Build top-priority emulation keymap for the current Command Palette state."
+  (let* ((app egfx-browser--cmd-egaf-app)
+         (view (or (and (egaf-live-p app) (egaf-untracked (egaf-get app :view 'main))) 'main))
+         (search-p (and (egaf-live-p app) (egaf-untracked (egaf-get app :search-mode))))
+         (key-pfx (or (and (egaf-live-p app) (egaf-untracked (egaf-get app :key-prefix ""))) ""))
+         (km (make-sparse-keymap)))
+    (define-key km [down-mouse-1]
+                (lambda (ev)
+                  (interactive "e")
+                  (let* ((pos (and (listp ev) (event-start ev)))
+                         (w (and (consp pos) (posn-window pos))))
+                    (unless (and (window-live-p w)
+                                 (eq (window-frame w) egfx-browser--cmd-egaf-frame))
+                      (egfx-browser--cmd-egaf-close)))))
+    (if search-p
+        (let ((self-cmd (lambda () (interactive) (egfx-browser--cmd-egaf-self-insert))))
+          (cl-loop for ch from 32 to 126 do (define-key km (vector ch) self-cmd))
+          (define-key km [remap self-insert-command] self-cmd)
+          (dolist (spec '(("DEL" . "DEL") ("<backspace>" . "DEL")
+                          ("<delete>" . "<delete>") ("C-d" . "C-d")
+                          ("<left>" . "<left>") ("C-b" . "C-b")
+                          ("<right>" . "<right>") ("C-f" . "C-f")
+                          ("C-a" . "C-a") ("C-e" . "C-e")
+                          ("C-k" . "C-k") ("C-w" . "C-w")))
+            (let ((k (car spec)) (fwd (cdr spec)))
+              (define-key km (kbd k) (lambda () (interactive) (egfx-browser--cmd-egaf-edit-key fwd)))))
+          (dolist (k '("<down>" "C-n"))
+            (define-key km (kbd k) (lambda () (interactive) (egfx-browser--cmd-egaf-move-search 1))))
+          (dolist (k '("<up>" "C-p"))
+            (define-key km (kbd k) (lambda () (interactive) (egfx-browser--cmd-egaf-move-search -1))))
+          (dolist (k '("<next>" "C-v"))
+            (define-key km (kbd k) (lambda () (interactive) (egfx-browser--cmd-egaf-move-search 6))))
+          (dolist (k '("<prior>" "M-v"))
+            (define-key km (kbd k) (lambda () (interactive) (egfx-browser--cmd-egaf-move-search -6))))
+          (dolist (k '("RET" "<return>"))
+            (define-key km (kbd k) (lambda () (interactive) (egfx-browser--cmd-egaf-submit-search))))
+          (define-key km (kbd "<escape>") (lambda () (interactive) (egfx-browser--cmd-egaf-exit-search)))
+          (define-key km (kbd "C-g") (lambda () (interactive) (egfx-browser--cmd-egaf-close)))
+          (define-key km [t]
+                      (lambda ()
+                        (interactive)
+                        (when (and (characterp last-command-event)
+                                   (>= last-command-event 32))
+                          (egfx-browser--cmd-egaf-self-insert)))))
+      ;; Direct single-key / prefix-key dispatch mode
+      (let* ((data (if (fboundp 'egfx-browser--menu-view-data)
+                       (egfx-browser--menu-view-data view egfx-browser--cmd-egaf-source-buffer)
+                     nil))
+             (items (plist-get data :all-items))
+             (zoom-cmds '(egfx-browser-zoom-in egfx-browser-zoom-out egfx-browser-zoom-reset)))
+        (define-key km (kbd "C-u")
+                    (lambda ()
+                      (interactive)
+                      (when (egaf-live-p egfx-browser--cmd-egaf-app)
+                        (let ((cur (egaf-untracked (egaf-get egfx-browser--cmd-egaf-app :prefix-arg))))
+                          (egaf-set egfx-browser--cmd-egaf-app :prefix-arg (if cur nil '(4)))))))
+        (define-key km (kbd "C-g") (lambda () (interactive) (egfx-browser--cmd-egaf-close)))
+        (define-key km (kbd "?") (lambda () (interactive) (egfx-browser--cmd-egaf-close)))
+        (cond
+         ((not (string-empty-p key-pfx))
+          (define-key km (kbd "<escape>")
+                      (lambda ()
+                        (interactive)
+                        (when (egaf-live-p egfx-browser--cmd-egaf-app)
+                          (egaf-set egfx-browser--cmd-egaf-app :key-prefix "")
+                          (egfx-browser--cmd-egaf-sync-keymap))))
+          (dolist (bk '("DEL" "<backspace>"))
+            (define-key km (kbd bk)
+                        (lambda ()
+                          (interactive)
+                          (when (egaf-live-p egfx-browser--cmd-egaf-app)
+                            (egaf-set egfx-browser--cmd-egaf-app :key-prefix "")
+                            (egfx-browser--cmd-egaf-sync-keymap)))))
+          (dolist (cit (egfx-browser--cmd-egaf-prefix-continuations items key-pfx))
+            (let* ((k2 (plist-get cit :key))
+                   (cmd (plist-get cit :cmd))
+                   (sv (plist-get cit :subview))
+                   (vec (ignore-errors (kbd k2))))
+              (when (and vec (> (length vec) 0))
+                (define-key km vec
+                            (lambda ()
+                              (interactive)
+                              (if sv
+                                  (egfx-browser--cmd-egaf-switch-view sv)
+                                (egfx-browser--cmd-egaf-execute cmd (memq cmd zoom-cmds)))))))))
+         (t
+          (define-key km (kbd "<escape>") (lambda () (interactive) (egfx-browser--cmd-egaf-close)))
+          (dolist (sk '("SPC" "C-s"))
+            (define-key km (kbd sk) (lambda () (interactive) (egfx-browser--cmd-egaf-enter-search))))
+          (when (not (eq view 'main))
+            (dolist (bk '("DEL" "<backspace>"))
+              (define-key km (kbd bk)
+                          (lambda () (interactive) (egfx-browser--cmd-egaf-switch-view 'main)))))
+          (let ((bound-prefixes (make-hash-table :test #'equal)))
+            (dolist (it items)
+              (let* ((k (or (plist-get it :key) ""))
+                     (parts (split-string k " " t))
+                     (cmd (plist-get it :cmd))
+                     (sv (plist-get it :subview)))
+                (cond
+                 ((= (length parts) 1)
+                  (let ((vec (ignore-errors (kbd k))))
+                    (when (and vec (> (length vec) 0))
+                      (define-key km vec
+                                  (lambda ()
+                                    (interactive)
+                                    (if sv
+                                        (egfx-browser--cmd-egaf-switch-view sv)
+                                      (egfx-browser--cmd-egaf-execute cmd (memq cmd zoom-cmds))))))))
+                 ((>= (length parts) 2)
+                  (let ((p1 (car parts)))
+                    (unless (gethash p1 bound-prefixes)
+                      (puthash p1 t bound-prefixes)
+                      (let ((vec (ignore-errors (kbd p1))))
+                        (when (and vec (> (length vec) 0))
+                          (define-key km vec
+                                      (lambda ()
+                                        (interactive)
+                                        (when (egaf-live-p egfx-browser--cmd-egaf-app)
+                                          (egaf-set egfx-browser--cmd-egaf-app :key-prefix p1)
+                                          (egfx-browser--cmd-egaf-sync-keymap)))))))))))))))))
+    km))
+
+(defun egfx-browser--cmd-egaf-sync-keymap ()
+  "Rebuild and install top-priority Command Palette emulation map."
+  (when egfx-browser--cmd-egaf-open-p
+    (let ((km (egfx-browser--cmd-egaf-build-keymap)))
+      (setq egfx-browser--cmd-egaf-emulation-map km
+            egfx-browser--cmd-egaf-emulation-alist
+            (list (cons 'egfx-browser--cmd-egaf-open-p km))
+            emulation-mode-map-alists
+            (cons 'egfx-browser--cmd-egaf-emulation-alist
+                  (delq 'egfx-browser--cmd-egaf-emulation-alist emulation-mode-map-alists))))))
+
+(defun egfx-browser--cmd-egaf-render (app st _vw _vh)
+  "Render architectural EGAF GPU Command Palette on APP with host theme ST."
+  (let* ((_rev (egaf-get app :rev 0))
+         (view (or (egaf-get app :view) 'main))
+         (pfx-arg (egaf-get app :prefix-arg))
+         (key-pfx (or (egaf-get app :key-prefix) ""))
+         (search-p (egaf-get app :search-mode))
+         (query (or (egaf-get app :query) ""))
+         (raw-idx (or (egaf-get app :selected-idx) 0))
+         (base-px (float (or (egaf-style-get st :shell-base-px) 13.5)))
+         (surf (egaf-style-get st :surface-chrome))
+         (elev (egaf-style-get st :surface-elevated))
+         (surf2 (egaf-style-get st :surface-2))
+         (in-bg (egaf-style-get st :input-bg))
+         (hov (egaf-style-get st :surface-hover))
+         (bdr (egaf-style-get st :border))
+         (bdr-sub (egaf-style-get st :border-subtle))
+         (fg (egaf-style-get st :text))
+         (fg-sec (egaf-style-get st :text-secondary))
+         (fg-mut (egaf-style-get st :text-muted))
+         (acc (egaf-style-get st :accent))
+         (ok (egaf-style-get st :success))
+         (warn (egaf-style-get st :warning))
+         (data (if (fboundp 'egfx-browser--menu-view-data)
+                   (egfx-browser--menu-view-data view egfx-browser--cmd-egaf-source-buffer)
+                 nil))
+         (title (or (plist-get data :title) "Command Palette"))
+         (subtitle (or (plist-get data :subtitle) ""))
+         (toggles (plist-get data :toggles))
+         (columns (plist-get data :columns))
+         (submenus (plist-get data :submenus))
+         (all-items (plist-get data :all-items))
+         (conts (unless (string-empty-p key-pfx)
+                  (egfx-browser--cmd-egaf-prefix-continuations all-items key-pfx)))
+         (zoom-cmds '(egfx-browser-zoom-in egfx-browser-zoom-out egfx-browser-zoom-reset)))
+    (cl-labels
+        ((render-keycap (k &optional active-p)
+           (egaf-box :height 20.0 :min-width 22.0 :padding '(0 5) :radius 3.0
+                     :align 'center :justify 'center :flex-shrink 0.0
+                     :bg (if active-p (egaf-color-alpha acc 0.22) surf2)
+                     :border (list 1.0 (if active-p (egaf-color-alpha acc 0.55) bdr-sub))
+             (egaf-text (or k "") :size (- base-px 2.5) :weight 'bold
+                        :color (if active-p acc fg) :ellipsis nil)))
+         (tone-color (tone)
+           (pcase tone ('ok ok) ('warn warn) ('accent acc) (_ fg-mut)))
+         (render-action-row (it idx-key)
+           (let ((k (plist-get it :key))
+                 (lbl (plist-get it :label))
+                 (hint (plist-get it :hint))
+                 (cmd (plist-get it :cmd))
+                 (sv (plist-get it :subview)))
+             (egaf-hstack
+              :key idx-key :id idx-key
+              :width 'fill :height 25.0 :padding '(0 5) :gap 7.0 :radius 3.0
+              :align 'center :overflow 'hidden :cursor 'pointer
+              :hover (list :bg hov)
+              :on-click (lambda (_e)
+                          (if sv
+                              (egfx-browser--cmd-egaf-switch-view sv)
+                            (egfx-browser--cmd-egaf-execute cmd (memq cmd zoom-cmds))))
+              (render-keycap k (and (not (string-empty-p key-pfx))
+                                    (string-prefix-p (concat key-pfx " ") (or k ""))))
+              (egaf-text lbl :size (- base-px 1.2) :color fg-sec
+                         :flex 1.0 :ellipsis t)
+              (when (and (stringp hint) (not (string-empty-p hint)))
+                (egaf-text hint :size (- base-px 3.0)
+                           :weight (if (string= hint "ON") 'bold 'normal)
+                           :color (if (string= hint "ON") ok fg-mut)
+                           :flex-shrink 0.0 :ellipsis nil))))))
+      (egaf-vstack :width 'fill :height 'fill :bg surf
+                   :border (list 1.0 (or (egaf-style-get st :border-modal) bdr)) :radius 6.0
+        ;; Row 1: Architectural Header Bar (Breadcrumb / Search Input / C-u pill / Close)
+        (egaf-hstack :width 'fill :height 42.0 :padding '(0 12) :gap 8.0 :align 'center
+                     :border-bottom (list 1.0 bdr-sub)
+          (if search-p
+              (list
+               (egaf-search-bar
+                :bind :query :id 'cmd-search :input-id 'cmd-search-input
+                :keycap nil :height 28.0 :radius 3.0 :flex 1.0
+                :placeholder "Filter all 65+ browser commands (key, name, or section)…"
+                :on-change (lambda (_val) (egaf-set app :selected-idx 0))
+                :on-submit (lambda (_val) (egfx-browser--cmd-egaf-submit-search)))
+               (egaf-box :id 'cmd-btn-exit-search :height 24.0 :padding '(0 8) :radius 3.0
+                         :align 'center :justify 'center :cursor 'pointer
+                         :bg surf2 :border (list 1.0 bdr-sub) :hover (list :bg hov)
+                         :on-click (lambda (_e) (egfx-browser--cmd-egaf-exit-search))
+                 (egaf-text "ESC Keys" :size (- base-px 2.5) :color fg-sec :ellipsis nil)))
+            (list
+             (when (not (eq view 'main))
+               (egaf-box :id 'cmd-btn-back :height 24.0 :padding '(0 8) :radius 3.0
+                         :align 'center :justify 'center :cursor 'pointer :flex-shrink 0.0
+                         :bg surf2 :border (list 1.0 bdr-sub) :hover (list :bg hov)
+                         :on-click (lambda (_e) (egfx-browser--cmd-egaf-switch-view 'main))
+                 (egaf-text "← Back" :size (- base-px 2.0) :weight 'semibold :color fg-sec :ellipsis nil)))
+             (egaf-text title :size (+ base-px 0.5) :weight 'bold :color fg :flex-shrink 0.0 :ellipsis nil)
+             (unless (string-empty-p subtitle)
+               (egaf-text (concat "· " subtitle) :size (- base-px 1.8) :color fg-mut
+                          :flex 1.0 :ellipsis t))
+             (when (string-empty-p subtitle)
+               (egaf-spacer))
+             (when pfx-arg
+               (egaf-box :id 'cmd-pfx-pill :height 22.0 :padding '(0 7) :radius 3.0
+                         :align 'center :justify 'center :flex-shrink 0.0
+                         :bg (egaf-color-alpha warn 0.22)
+                         :border (list 1.0 (egaf-color-alpha warn 0.55))
+                 (egaf-text "C-u" :size (- base-px 2.0) :weight 'bold :color warn :ellipsis nil)))
+             (egaf-hstack :id 'cmd-btn-search :height 26.0 :padding '(0 9) :gap 6.0
+                          :radius 3.0 :align 'center :cursor 'pointer :flex-shrink 0.0
+                          :bg in-bg :border (list 1.0 bdr-sub) :hover (list :bg hov)
+                          :on-click (lambda (_e) (egfx-browser--cmd-egaf-enter-search))
+               (egfx-browser--vec-search fg-mut 12.5)
+               (egaf-text "Search commands…" :size (- base-px 2.0) :color fg-mut :ellipsis nil)
+               (egaf-box :height 17.0 :padding '(0 4) :radius 2.0 :align 'center :justify 'center
+                         :bg surf2
+                 (egaf-text "SPC" :size (- base-px 3.2) :weight 'semibold :color fg-mut :ellipsis nil)))
+             (egfx-browser--shell-icon-btn
+              'cmd-btn-close (egfx-browser--vec-stop fg-sec 13.0)
+              :style st :size 26.0
+              :on-click (lambda (_e) (egfx-browser--cmd-egaf-close))))))
+        ;; Optional Live Multi-Key Prefix Continuation Strip (e.g., `y -> f / s / o / m / l')
+        (when (and (not search-p) conts)
+          (egaf-hstack :id 'cmd-prefix-strip :width 'fill :padding '(6 12) :gap 8.0
+                       :align 'center :wrap t
+                       :bg (egaf-color-alpha acc 0.12)
+                       :border-bottom (list 1.0 (egaf-color-alpha acc 0.35))
+            (egaf-text (format "Prefix %s ›" key-pfx) :size (- base-px 1.8) :weight 'bold
+                       :color acc :flex-shrink 0.0 :ellipsis nil)
+            (mapcar
+             (lambda (cit)
+               (let ((k2 (plist-get cit :key))
+                     (lbl (plist-get cit :label))
+                     (cmd (plist-get cit :cmd)))
+                 (egaf-hstack :height 24.0 :padding '(0 6) :gap 5.0 :radius 3.0
+                              :align 'center :cursor 'pointer :bg elev
+                              :border (list 1.0 bdr-sub) :hover (list :bg hov)
+                              :on-click (lambda (_e) (egfx-browser--cmd-egaf-execute cmd))
+                   (render-keycap k2 t)
+                   (egaf-text lbl :size (- base-px 2.0) :color fg :ellipsis nil))))
+             conts)))
+        ;; Body: Either Live Search Results OR Quick Toggles + Keycap Columns
+        (if search-p
+            (let* ((cands (egfx-browser--cmd-egaf-search-candidates
+                           query egfx-browser--cmd-egaf-source-buffer))
+                   (n (length cands))
+                   (sel-idx (if (> n 0) (max 0 (min (1- n) raw-idx)) 0))
+                   (ri -1))
+              (egaf-scroll :scroll-id 'cmd-search-scroll :flex 1.0 :width 'fill :padding '(8 12)
+                (if (= n 0)
+                    (egaf-vstack :width 'fill :height 180.0 :align 'center :justify 'center
+                      (egaf-text "No matching commands" :size base-px :color fg-mut))
+                  (egaf-vstack :width 'fill :gap 3.0
+                    (mapcar
+                     (lambda (cit)
+                       (setq ri (1+ ri))
+                       (let ((is-sel (= ri sel-idx))
+                             (cmd (plist-get cit :cmd))
+                             (rid (intern (format "cmd-res-%d" ri))))
+                         (egaf-hstack :key rid :id rid :width 'fill :height 30.0
+                                      :padding '(0 8) :gap 8.0 :radius 3.0 :align 'center
+                                      :cursor 'pointer
+                                      :bg (if is-sel elev 'transparent)
+                                      :border (list 1.0 (if is-sel bdr 'transparent))
+                                      :hover (unless is-sel (list :bg hov))
+                                      :on-click (lambda (_e) (egfx-browser--cmd-egaf-execute cmd))
+                           (egaf-box :height 18.0 :min-width 52.0 :padding '(0 5) :radius 2.0
+                                     :align 'center :justify 'center :bg surf2 :flex-shrink 0.0
+                             (egaf-text (plist-get cit :section) :size (- base-px 3.2)
+                                        :weight 'semibold :color fg-mut :ellipsis nil))
+                           (render-keycap (plist-get cit :key) is-sel)
+                           (egaf-text (plist-get cit :label) :size (- base-px 1.0)
+                                      :weight (if is-sel 'semibold 'normal)
+                                      :color (if is-sel fg fg-sec) :flex 1.0 :ellipsis t)
+                           (egaf-text (symbol-name cmd) :size (- base-px 3.0)
+                                      :color fg-mut :flex-shrink 0.0 :ellipsis t))))
+                     cands)))))
+          (list
+           ;; Main View Row 2: Live Page Quick Toggles Strip
+           (when (and (eq view 'main) toggles)
+             (egaf-hstack :id 'cmd-quick-toggles :width 'fill :padding '(10 12 4 12) :gap 6.0
+                          :align 'center
+               (mapcar
+                (lambda (tg)
+                  (let ((tid (plist-get tg :id))
+                        (kind (plist-get tg :kind))
+                        (act (plist-get tg :active))
+                        (tcol (tone-color (plist-get tg :tone))))
+                    (if (eq kind 'zoom)
+                        (egaf-vstack :key tid :id tid :flex 1.15 :height 46.0
+                                     :padding '(5 8) :gap 3.0 :radius 4.0 :justify 'center
+                                     :bg elev :border (list 1.0 (if act (egaf-color-alpha acc 0.45) bdr-sub))
+                          (egaf-hstack :width 'fill :justify 'between :align 'center
+                            (egaf-text "Zoom" :size (- base-px 2.2) :color fg-mut :ellipsis nil)
+                            (egaf-text (plist-get tg :state) :size (- base-px 2.0) :weight 'bold
+                                       :color (if act acc fg-sec) :ellipsis nil))
+                          (egaf-hstack :width 'fill :gap 4.0 :align 'center
+                            (egaf-box :id 'cmd-zoom-out :flex 1.0 :height 18.0 :radius 3.0
+                                      :align 'center :justify 'center :cursor 'pointer
+                                      :bg surf2 :hover (list :bg hov)
+                                      :on-click (lambda (_e)
+                                                  (egfx-browser--cmd-egaf-execute
+                                                   'egfx-browser-zoom-out t))
+                              (egaf-text (plist-get tg :key-out) :size (- base-px 2.2)
+                                         :weight 'bold :color fg-sec :ellipsis nil))
+                            (egaf-box :id 'cmd-zoom-reset :flex 1.0 :height 18.0 :radius 3.0
+                                      :align 'center :justify 'center :cursor 'pointer
+                                      :bg surf2 :hover (list :bg hov)
+                                      :on-click (lambda (_e)
+                                                  (egfx-browser--cmd-egaf-execute
+                                                   'egfx-browser-zoom-reset t))
+                              (egaf-text (plist-get tg :key-reset) :size (- base-px 2.2)
+                                         :weight 'bold :color fg-sec :ellipsis nil))
+                            (egaf-box :id 'cmd-zoom-in :flex 1.0 :height 18.0 :radius 3.0
+                                      :align 'center :justify 'center :cursor 'pointer
+                                      :bg surf2 :hover (list :bg hov)
+                                      :on-click (lambda (_e)
+                                                  (egfx-browser--cmd-egaf-execute
+                                                   'egfx-browser-zoom-in t))
+                              (egaf-text (plist-get tg :key-in) :size (- base-px 2.2)
+                                         :weight 'bold :color fg-sec :ellipsis nil))))
+                      (let ((cmd (plist-get tg :cmd)))
+                        (egaf-vstack :key tid :id tid :flex 1.0 :height 46.0
+                                     :padding '(5 8) :gap 3.0 :radius 4.0 :justify 'center
+                                     :cursor 'pointer
+                                     :bg elev
+                                     :border (list 1.0 (if act (egaf-color-alpha tcol 0.45) bdr-sub))
+                                     :hover (list :bg hov)
+                                     :on-click (lambda (_e) (egfx-browser--cmd-egaf-execute cmd))
+                          (egaf-hstack :width 'fill :justify 'between :align 'center
+                            (render-keycap (plist-get tg :key) act)
+                            (egaf-box :width 6.0 :height 6.0 :radius 99.0
+                                      :bg (if act tcol bdr)))
+                          (egaf-hstack :width 'fill :justify 'between :align 'center :gap 4.0
+                            (egaf-text (plist-get tg :label) :size (- base-px 2.0)
+                                       :color fg-sec :ellipsis t)
+                            (egaf-text (plist-get tg :state) :size (- base-px 2.4)
+                                       :weight (if act 'semibold 'normal)
+                                       :color (if act tcol fg-mut) :flex-shrink 0.0 :ellipsis nil)))))))
+                toggles)))
+           ;; Row 3: Clean Multi-Column Keycap Action Grid
+           (egaf-scroll :scroll-id 'cmd-body-scroll :flex 1.0 :width 'fill :padding '(6 12 8 12)
+             (egaf-hstack :width 'fill :gap 10.0 :align 'start
+               (let ((ci -1))
+                 (mapcar
+                  (lambda (col)
+                    (setq ci (1+ ci))
+                    (let ((ctitle (car col))
+                          (citems (cdr col))
+                          (ii -1))
+                      (egaf-vstack :key (intern (format "cmd-col-%d" ci))
+                                   :flex 1.0 :padding '(8 8) :gap 2.0 :radius 4.0
+                                   :bg elev :border (list 1.0 bdr-sub)
+                        (egaf-text (upcase ctitle) :size (- base-px 3.2) :weight 'semibold
+                                   :color fg-mut :margin '(0 0 4 4) :ellipsis t)
+                        (mapcar
+                         (lambda (it)
+                           (setq ii (1+ ii))
+                           (render-action-row it (intern (format "cmd-it-%d-%d" ci ii))))
+                         citems))))
+                  columns))))
+           ;; Row 4 (Main View): 4 Crisp Sub-Workspace Dock Cards
+           (when (and (eq view 'main) submenus)
+             (egaf-hstack :id 'cmd-submenus :width 'fill :padding '(0 12 8 12) :gap 6.0 :align 'center
+               (mapcar
+                (lambda (sm)
+                  (let ((sv (plist-get sm :subview))
+                        (badge (plist-get sm :badge))
+                        (sid (intern (format "cmd-sub-%s" (plist-get sm :subview)))))
+                    (egaf-hstack :key sid :id sid :flex 1.0 :height 36.0 :padding '(0 8)
+                                 :gap 6.0 :radius 4.0 :align 'center :cursor 'pointer
+                                 :bg elev :border (list 1.0 bdr-sub) :hover (list :bg hov)
+                                 :on-click (lambda (_e) (egfx-browser--cmd-egaf-switch-view sv))
+                      (render-keycap (plist-get sm :key))
+                      (egaf-vstack :flex 1.0 :gap 0.0 :overflow 'hidden
+                        (egaf-text (plist-get sm :label) :size (- base-px 1.6)
+                                   :weight 'semibold :color fg :ellipsis t)
+                        (when (and (stringp badge) (not (string-empty-p badge)))
+                          (egaf-text badge :size (- base-px 3.2) :color fg-mut :ellipsis t)))
+                      (egaf-text "›" :size base-px :color fg-mut :flex-shrink 0.0 :ellipsis nil))))
+                submenus)))))
+        ;; Footer Hint Bar
+        (egaf-hstack :width 'fill :height 26.0 :padding '(0 12) :gap 12.0 :align 'center
+                     :border-top (list 1.0 bdr-sub)
+          (egaf-text
+           (cond
+            (search-p "↑/↓ Select  ·  RET Execute  ·  ESC Keys  ·  C-g Close")
+            ((not (string-empty-p key-pfx))
+             (format "Press 2nd key after `%s'  ·  DEL/ESC Cancel prefix" key-pfx))
+            ((not (eq view 'main))
+             "Press key or click  ·  DEL Back to Main  ·  SPC Search all  ·  C-u Prefix  ·  ESC Close")
+            (t
+             "Press key or click  ·  SPC / C-s Search all 65+ commands  ·  C-u Prefix  ·  ESC Close"))
+           :size (- base-px 3.0) :color fg-mut :ellipsis t))))))
+
+(defun egfx-browser--cmd-egaf-open (&optional view)
+  "Open or switch the unified EGAF GPU Command Palette on VIEW."
+  (let ((target (or view 'main)))
+    (cond
+     ((and egfx-browser--cmd-egaf-open-p
+           (egaf-live-p egfx-browser--cmd-egaf-app)
+           (eq (egaf-untracked (egaf-get egfx-browser--cmd-egaf-app :view 'main)) target)
+           (eq target 'main))
+      (egfx-browser--cmd-egaf-close)
+      nil)
+     ((and egfx-browser--cmd-egaf-open-p (egaf-live-p egfx-browser--cmd-egaf-app))
+      (egfx-browser--cmd-egaf-switch-view target)
+      egfx-browser--cmd-egaf-app)
+     (t
+      (egfx-browser--shell-hide-hover-preview)
+      (egfx-browser--omni-close)
+      (egfx-browser--info-egaf-close)
+      (egfx-browser--toast-egaf-close)
+      (let* ((win (or (egfx-browser--primary-browser-window) (selected-window)))
+             (sbuf (cond
+                    ((derived-mode-p 'egfx-browser-mode) (current-buffer))
+                    ((window-live-p win) (window-buffer win))
+                    (t (egfx-browser--active-browser-buffer))))
+             (parent (if (window-live-p win) (window-frame win) (selected-frame)))
+             (sz (egfx-browser--cmd-egaf-card-size target nil sbuf))
+             (card-w (car sz))
+             (card-h (cdr sz))
+             (toks (egfx-browser--shell-theme-tokens parent)))
+        (when (and (buffer-live-p sbuf)
+                   (with-current-buffer sbuf
+                     (and (derived-mode-p 'egfx-browser-mode) egfx-browser--web-focused)))
+          (with-current-buffer sbuf (egfx-browser-focus-emacs)))
+        (cond
+         (egfx-browser--force-egaf-shell
+          (unless (egaf-live-p egfx-browser--cmd-egaf-app)
+            (let ((cbuf (get-buffer-create " *egfx-browser-cmd-egaf*")))
+              (setq egfx-browser--cmd-egaf-app
+                    (egaf-mount :name 'egfx-browser-cmd
+                                :buffer cbuf :in 'detached :backend 'mock
+                                :palette 'emacs :style-overrides toks
+                                :width card-w :height card-h
+                                :state '(:rev 0 :view main :prefix-arg nil
+                                              :key-prefix "" :search-mode nil
+                                              :query "" :selected-idx 0)
+                                :render #'egfx-browser--cmd-egaf-render)))))
+         (t
+          (unless (and (framep egfx-browser--cmd-egaf-frame)
+                       (frame-live-p egfx-browser--cmd-egaf-frame)
+                       (eq (frame-parent egfx-browser--cmd-egaf-frame) parent)
+                       (egaf-live-p egfx-browser--cmd-egaf-app))
+            (when (egaf-live-p egfx-browser--cmd-egaf-app)
+              (ignore-errors (egaf-unmount egfx-browser--cmd-egaf-app)))
+            (let ((frame-resize-pixelwise t)
+                  (cbuf (get-buffer-create " *egfx-browser-cmd-egaf*")))
+              (setq egfx-browser--cmd-egaf-frame
+                    (egfx-browser--popup-make-frame
+                     parent :width 92 :height 28 :fringe 0
+                     :bg (plist-get toks :surface-chrome)
+                     :fg (plist-get toks :text)
+                     :border-color (plist-get toks :border)
+                     :extra-params `((no-accept-focus . t)
+                                     (width . (text-pixels . ,card-w))
+                                     (height . (text-pixels . ,card-h))
+                                     (internal-border-width . 0)
+                                     (child-frame-border-width . 0))))
+              (with-current-buffer cbuf
+                (setq-local mode-line-format nil
+                            header-line-format nil
+                            cursor-type nil))
+              (set-window-buffer (frame-root-window egfx-browser--cmd-egaf-frame) cbuf)
+              (setq egfx-browser--cmd-egaf-app
+                    (egaf-mount :name 'egfx-browser-cmd
+                                :buffer cbuf :in egfx-browser--cmd-egaf-frame
+                                :palette 'emacs :style-overrides toks
+                                :width card-w :height card-h
+                                :state '(:rev 0 :view main :prefix-arg nil
+                                              :key-prefix "" :search-mode nil
+                                              :query "" :selected-idx 0)
+                                :render #'egfx-browser--cmd-egaf-render))))))
+        (setq egfx-browser--cmd-egaf-parent parent
+              egfx-browser--cmd-egaf-source-window win
+              egfx-browser--cmd-egaf-source-buffer sbuf
+              egfx-browser--cmd-egaf-open-p t)
+        (egfx-browser--shell-sync-app-styles parent)
+        (egaf-batch
+          (egaf-set egfx-browser--cmd-egaf-app :view target)
+          (egaf-set egfx-browser--cmd-egaf-app :prefix-arg nil)
+          (egaf-set egfx-browser--cmd-egaf-app :key-prefix "")
+          (egaf-set egfx-browser--cmd-egaf-app :search-mode nil)
+          (egaf-set egfx-browser--cmd-egaf-app :query "")
+          (egaf-set egfx-browser--cmd-egaf-app :selected-idx 0)
+          (egaf-update egfx-browser--cmd-egaf-app :rev #'1+))
+        (egfx-browser--cmd-egaf-sync-keymap)
+        (when (and (not egfx-browser--force-egaf-shell)
+                   (framep egfx-browser--cmd-egaf-frame)
+                   (frame-live-p egfx-browser--cmd-egaf-frame))
+          (egfx-browser--cmd-egaf-sync-geometry target nil)
+          (unless (frame-visible-p egfx-browser--cmd-egaf-frame)
+            (make-frame-visible egfx-browser--cmd-egaf-frame))
+          (select-frame parent)
+          (when (window-live-p win) (select-window win))
+          (egaf-refresh egfx-browser--cmd-egaf-app))
+        (egfx-browser--modal-scrim-sync)
+        egfx-browser--cmd-egaf-app)))))
+
+(provide 'egfx-browser-shell)
+;;; egfx-browser-shell.el ends here

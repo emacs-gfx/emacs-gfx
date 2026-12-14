@@ -20,6 +20,7 @@
 (declare-function egfx-browser--native-capabilities "egfx-browser-webview" ())
 (declare-function egfx-browser--native-register-egfx "egfx-browser-webview" (abi-handle))
 (declare-function egfx-browser--native-delete-profile-store "egfx-browser-webview" (profile-dir))
+(declare-function egfx-browser--shell-webview-target "egfx-browser-shell" (buffer window))
 
 (defvar egfx-browser--native-module-file nil
   "Explicit path to the compiled `egfx-browser-webview' dynamic module, or nil.")
@@ -298,8 +299,11 @@ available."
                      (egfx-browser--notify "egfx-browser: event error (%S): %s"
                                            (and (listp ev) (plist-get ev :type))
                                            (error-message-string err)))))))
+             (in-target (or (and (fboundp 'egfx-browser--shell-webview-target)
+                                 (egfx-browser--shell-webview-target (current-buffer) window))
+                            window))
              (cv (egfx-canvas
-                  :in window
+                  :in in-target
                   :backend backend
                   :fallback (if use-mock '(mock) '(ascii))
                   :background (if (equal color-scheme "light") "#ffffff" "#181a1b")
@@ -329,8 +333,14 @@ available."
 (defvar egfx-browser--echo-clear-timer nil
   "One-shot timer clearing transient `egfx-browser' echo-area notifications.")
 
+(defvar egfx-browser--echo-idle-timer nil
+  "Idle safety-net timer clearing stray echo messages in `egfx-browser-mode'.")
+
 (defvar egfx-browser--last-echo-text nil
   "Exact echo-area text last scheduled by `egfx-browser--schedule-echo-clear'.")
+
+(defvar egfx-browser--force-echo-clear nil
+  "When non-nil in tests, enables echo-clear scheduling in batch mode.")
 
 (defconst egfx-browser--echo-timeout 3.0
   "Seconds before transient `egfx-browser' echo-area notifications auto-clear.")
@@ -343,7 +353,7 @@ Never disturbs an active minibuffer or messages from other commands."
     (setq egfx-browser--echo-clear-timer nil))
   (let ((expected egfx-browser--last-echo-text))
     (setq egfx-browser--last-echo-text nil)
-    (when (and (not noninteractive)
+    (when (and (or (not noninteractive) egfx-browser--force-echo-clear)
                (stringp expected)
                (not (active-minibuffer-window))
                (equal (current-message) expected))
@@ -352,7 +362,7 @@ Never disturbs an active minibuffer or messages from other commands."
 
 (defun egfx-browser--schedule-echo-clear (text)
   "Schedule clearing TEXT from the echo area after `egfx-browser--echo-timeout'."
-  (when (and (not noninteractive)
+  (when (and (or (not noninteractive) egfx-browser--force-echo-clear)
              (stringp text)
              (not (string-empty-p text)))
     (when (timerp egfx-browser--echo-clear-timer)
@@ -371,6 +381,61 @@ Never disturbs an active minibuffer or messages from other commands."
                  (message nil))))
            text)))
   text)
+
+(defun egfx-browser--echo-busy-p ()
+  "Return non-nil when the echo area is actively owned by minibuffer/hints/menu."
+  (or (active-minibuffer-window)
+      (and (boundp 'egfx-browser--hints-state) egfx-browser--hints-state)
+      (and (boundp 'transient--window) (window-live-p transient--window))))
+
+(defun egfx-browser--maybe-schedule-current-echo (&optional msg-override)
+  "Schedule auto-clear for the current echo-area message if non-empty.
+Ignores active minibuffers, Link Hints, transient menus, and live hover URLs."
+  (unless (or (and noninteractive (not egfx-browser--force-echo-clear))
+              (egfx-browser--echo-busy-p))
+    (when-let* ((msg (or msg-override (current-message)))
+                ((stringp msg))
+                ((not (string-empty-p msg))))
+      (let* ((buf (window-buffer (selected-window)))
+             (hover (and (buffer-live-p buf)
+                         (boundp 'egfx-browser-hover-url-display)
+                         (eq egfx-browser-hover-url-display 'echo)
+                         (buffer-local-value 'egfx-browser--hover-url buf))))
+        (unless (and (stringp hover) (equal msg hover))
+          (egfx-browser--schedule-echo-clear msg))))))
+
+(defun egfx-browser--echo-idle-sweep ()
+  "Idle safety net clearing stale echo-area messages while in `egfx-browser-mode'."
+  (when (and (not noninteractive)
+             (not (egfx-browser--echo-busy-p))
+             (window-live-p (selected-window))
+             (with-current-buffer (window-buffer (selected-window))
+               (derived-mode-p 'egfx-browser-mode)))
+    (when-let* ((msg (current-message))
+                ((stringp msg))
+                ((not (string-empty-p msg))))
+      (let* ((buf (window-buffer (selected-window)))
+             (hover (and (boundp 'egfx-browser-hover-url-display)
+                         (eq egfx-browser-hover-url-display 'echo)
+                         (buffer-local-value 'egfx-browser--hover-url buf))))
+        (unless (and (stringp hover) (equal msg hover))
+          (setq egfx-browser--last-echo-text nil)
+          (let ((message-log-max nil))
+            (message nil)))))))
+
+(defun egfx-browser--ensure-echo-idle-timer ()
+  "Ensure the echo-area idle safety-net timer is running on GUI/interactive Emacs."
+  (when (and (not noninteractive)
+             (not (timerp egfx-browser--echo-idle-timer)))
+    (setq egfx-browser--echo-idle-timer
+          (run-with-idle-timer egfx-browser--echo-timeout t
+                               #'egfx-browser--echo-idle-sweep))))
+
+(defun egfx-browser--stop-echo-idle-timer ()
+  "Cancel the echo-area idle safety-net timer when all browser tabs close."
+  (when (timerp egfx-browser--echo-idle-timer)
+    (cancel-timer egfx-browser--echo-idle-timer)
+    (setq egfx-browser--echo-idle-timer nil)))
 
 (defun egfx-browser--frame-minibuffer-active-p (&optional window-or-frame)
   "Return the active minibuffer window if it belongs to WINDOW-OR-FRAME's frame."

@@ -35,10 +35,21 @@
 (defvar egfx-browser--title)
 (defvar egfx-browser--url)
 (defvar egfx-browser--last-active)
+(defvar egfx-browser--parent-tab-id)
+(defvar egfx-browser--group-id)
+(defvar egfx-browser--pinned-home-url)
+(defvar egfx-browser--archived-earlier)
+(defvar egfx-browser--tab-groups)
+(defvar egfx-browser--space-id)
+(defvar egfx-browser--space-last-buffer)
+(defvar egfx-browser--space-groups-cache)
+(defvar egfx-browser--space-split-secondary)
+(defvar egfx-browser--split-secondary-buffer nil)
 (defvar egfx-browser-show-load-progress)
 
 (declare-function egfx-browser--ensure-buffer "egfx-browser-app" ())
-(declare-function egfx-browser--all-buffers "egfx-browser-app" ())
+(declare-function egfx-browser--all-buffers "egfx-browser-app" (&optional all-spaces))
+(declare-function egfx-browser--buffer-in-space-p "egfx-browser-app" (buf space-id))
 (declare-function egfx-browser--active-mode-map "egfx-browser-app" ())
 (declare-function egfx-browser--normalize-target "egfx-browser-app" (input))
 (declare-function egfx-browser--canvas-of "egfx-browser-app" (buffer))
@@ -52,10 +63,19 @@
 (declare-function egfx-browser--toggle-pin-buffer "egfx-browser-app" (buffer))
 (declare-function egfx-browser--open-restored-tab "egfx-browser-app" (entry background))
 (declare-function egfx-browser--buffer-session-entry "egfx-browser-app" (buffer active-p))
+(declare-function egfx-browser-goto "egfx-browser-app" (url-or-query))
 (declare-function egfx-browser-open "egfx-browser-app" (&optional url-or-query other-window))
+(declare-function egfx-browser--open-with-options "egfx-browser-app" (url-or-query &rest args))
 (declare-function egfx-browser-focus-emacs "egfx-browser-app" ())
 (declare-function egfx-browser-state "egfx-browser-app" (&optional buffer))
 (declare-function egfx-browser-toggle-mute "egfx-browser-app" ())
+(declare-function egfx-browser-bookmark-add "egfx-browser-library"
+                  (&optional url title folder tags notes))
+(declare-function egfx-browser--shell-active-p "egfx-browser-shell" (&optional window))
+(declare-function egfx-browser--shell-sidebar-toggle "egfx-browser-shell" (&optional focus))
+(declare-function egfx-browser--shell-sidebar-open-p "egfx-browser-shell" ())
+(declare-function egfx-browser-omni-switcher "egfx-browser-shell" ())
+(declare-function egfx-browser--split-on-buffer-closed "egfx-browser-shell" (buf))
 (declare-function egfx-browser--popover-live-p "egfx-browser-hub" ())
 (declare-function egfx-browser--popover-close "egfx-browser-hub" ())
 (declare-function egfx-browser--hub-notify-changed "egfx-browser-hub" (section))
@@ -63,63 +83,134 @@
 (declare-function egfx-browser--start-page-url-p "egfx-browser-start" (url))
 (declare-function egfx-browser--start-page-refresh-all "egfx-browser-start" ())
 
+(defcustom egfx-browser-chrome-layout 'topbar
+  "Default layout for `egfx-browser''s GPU chrome shell.
+- `topbar': Single-row uniform-width top tab bar; toggle the vertical sidebar
+  at any time via `v', `s-b', or the top-left sidebar button (default).
+- `sidebar': Open the collapsible full-height vertical sidebar by default
+  (floats as a non-resizing drawer on narrow windows).
+- `minimal': Compact single-row address bar only (rely on Emacs `tab-bar-mode'
+  or `V' Omni-Switcher)."
+  :type '(choice (const :tag "Single-row top tab bar (default)" topbar)
+                 (const :tag "Vertical sidebar open by default" sidebar)
+                 (const :tag "Minimal address bar only" minimal))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (boundp 'egfx-browser-tab-style)
+           (set-default 'egfx-browser-tab-style
+                        (pcase val
+                          ('sidebar 'sidebar)
+                          ('minimal 'none)
+                          (_ 'compact))))
+         (when (fboundp 'egfx-browser--refresh-all-chrome)
+           (egfx-browser--refresh-all-chrome)))
+  :group 'egfx-browser)
+
 (defcustom egfx-browser-tab-style 'compact
-  "How `egfx-browser' presents open browser tabs without stacking top bars.
-The top of every browser window always keeps a single `header-line' toolbar:
-- `compact': Safari-style compact single-bar merging inline tabs with the
-  expanded active address pill (title + URL) inside the top `header-line'
-  (default).
-- `fixed': Fixed-width single-bar tabs where every unpinned tab (active and
-  inactive alike) shares the same width up to `egfx-browser-tab-max-width'
-  (shrinking equally when crowded, or dividing the strip evenly when
-  `egfx-browser-tab-max-width' is nil).  Active tabs show title only with no
-  inline URL so switching tabs causes zero horizontal jitter; clicking the
-  active tab does not open the URL minibuffer (use `O' / `s-l' to edit URL).
-- `sidebar': Arc/Zen-style collapsible vertical tab sidebar (`v' / `s-b' or
-  toolbar sidebar button), showing full titles without taking top height.
-- `popover': Floating `child-frame' tab switcher card triggered from the
-  toolbar `[N ▾]' button or `v' / `s-b', never resizing the page or video.
-- `none': Minimal single-row address bar only (rely on Emacs `tab-bar-mode'
-  or keyboard switchers `V' / `s-1..9' / `C-<tab>')."
+  "Obsolete legacy tab presentation variable; prefer `egfx-browser-chrome-layout'.
+Maps `sidebar' -> `sidebar', `popover'/`none' -> `minimal', and
+`compact'/`fixed' -> `topbar'."
   :type '(choice (const :tag "Safari compact single-bar" compact)
                  (const :tag "Fixed-width single-bar tabs" fixed)
                  (const :tag "Arc/Zen vertical sidebar" sidebar)
                  (const :tag "Floating tab popover card" popover)
                  (const :tag "None (minimal address bar only)" none))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (boundp 'egfx-browser-chrome-layout)
+           (set-default 'egfx-browser-chrome-layout
+                        (pcase val
+                          ('sidebar 'sidebar)
+                          ((or 'popover 'none) 'minimal)
+                          (_ 'topbar))))
+         (when (fboundp 'egfx-browser--refresh-all-chrome)
+           (egfx-browser--refresh-all-chrome)))
+  :group 'egfx-browser)
+(make-obsolete-variable 'egfx-browser-tab-style 'egfx-browser-chrome-layout "0.8.0")
+
+(defun egfx-browser--chrome-layout-from-legacy (style)
+  "Map legacy `egfx-browser-tab-style' STYLE to canonical chrome layout."
+  (pcase style
+    ('sidebar 'sidebar)
+    ((or 'popover 'none) 'minimal)
+    (_ 'topbar)))
+
+(defun egfx-browser--effective-chrome-layout ()
+  "Return active canonical layout (`topbar', `sidebar', or `minimal').
+Honors `egfx-browser-chrome-layout' and dynamic bindings of obsolete
+`egfx-browser-tab-style'."
+  (let ((lay (if (boundp 'egfx-browser-chrome-layout)
+                 egfx-browser-chrome-layout
+               'topbar))
+        (leg (and (boundp 'egfx-browser-tab-style) egfx-browser-tab-style)))
+    (cond
+     ((memq lay '(sidebar minimal)) lay)
+     ((memq leg '(sidebar popover none))
+      (egfx-browser--chrome-layout-from-legacy leg))
+     (t 'topbar))))
+
+(define-obsolete-variable-alias 'egfx-browser-header-height
+  'egfx-browser-topbar-height "0.8.0")
+(defcustom egfx-browser-topbar-height 40
+  "Logical pixel height (24-72) of the `egfx-browser' single-row top bar.
+Set to nil to use compact automatic height in text-mode fallback."
+  :type '(choice (integer :tag "Height in logical pixels (24-72)")
+                 (const :tag "Automatic compact height" nil))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (fboundp 'egfx-browser--refresh-all-chrome)
+           (egfx-browser--refresh-all-chrome))
+         (when (fboundp 'egfx-refresh)
+           (run-at-time 0 nil #'egfx-refresh)))
   :group 'egfx-browser)
 
-(defcustom egfx-browser-sidebar-width 28
-  "Column width of the collapsible `*Browser Tabs*' vertical sidebar."
+(define-obsolete-variable-alias 'egfx-browser-sidebar-pixel-width
+  'egfx-browser-sidebar-width "0.8.0")
+(defcustom egfx-browser-sidebar-width 260
+  "Logical pixel width (180-420) of the collapsible vertical browser sidebar.
+Legacy column integers below 80 are scaled automatically by frame char width."
   :type 'integer
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (fboundp 'egfx-browser--refresh-all-chrome)
+           (egfx-browser--refresh-all-chrome)))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-sidebar-side 'left
-  "Window side used by the collapsible `*Browser Tabs*' vertical sidebar."
+  "Window side used by the collapsible vertical browser sidebar and drawer."
   :type '(choice (const :tag "Left" left)
                  (const :tag "Right" right))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (fboundp 'egfx-browser--refresh-all-chrome)
+           (egfx-browser--refresh-all-chrome)))
   :group 'egfx-browser)
 
-(defcustom egfx-browser-tab-max-width 24
-  "Maximum display column width for top-bar tabs in `compact' and `fixed' styles.
-- In `compact' style: caps inactive tab titles while the active tab expands.
-- In `fixed' style: sets the target uniform width of every unpinned tab (active
-  and inactive alike); tabs shrink equally only when crowded, or divide the
-  entire tab bar evenly when set to nil."
-  :type '(choice (integer :tag "Maximum width in columns")
-                 (const :tag "No cap (divide bar evenly in fixed style)" nil))
+(defcustom egfx-browser-tab-max-width 188
+  "Target logical pixel width for uniform top-bar tabs, or nil to fill evenly.
+Legacy column integers below 60 are scaled automatically by frame char width."
+  :type '(choice (integer :tag "Width in logical pixels (96-360)")
+                 (const :tag "No cap (divide bar evenly)" nil))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (fboundp 'egfx-browser--refresh-all-chrome)
+           (egfx-browser--refresh-all-chrome)))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-pinned-tab-style 'icon-only
-  "How pinned tabs render in the top tab bar (`compact' and `fixed' styles).
-- `icon-only': Show only a compact website favicon without a pin glyph or
-  title text (Chrome-style, default).
-- `icon-title': Show a pin badge together with a short title."
-  :type '(choice (const :tag "Website icon only (Chrome-style)" icon-only)
-                 (const :tag "Pin icon with short title" icon-title))
+  "How pinned tabs render in the top tab bar.
+- `icon-only': Show only a compact website favicon without title text (default).
+- `icon-title': Show website favicon together with a short title."
+  :type '(choice (const :tag "Website icon only (default)" icon-only)
+                 (const :tag "Icon with short title" icon-title))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (fboundp 'egfx-browser--refresh-all-chrome)
+           (egfx-browser--refresh-all-chrome)))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-chrome-theme 'auto
-  "Color theme used for `egfx-browser' chrome (`header-line', sidebar, and Hub).
+  "Color theme used for `egfx-browser' chrome (top bar, sidebar, and cards).
 - `auto': Derive colors from the active Emacs theme with a readability floor
   so tab labels remain legible even under low-contrast themes (default).
 - `chrome': Use a built-in high-contrast Chrome-style palette that follows only
@@ -138,20 +229,27 @@ The top of every browser window always keeps a single `header-line' toolbar:
            (egfx-browser--refresh-all-chrome)))
   :group 'egfx-browser)
 
-(defcustom egfx-browser-header-height nil
-  "Target pixel height for the `egfx-browser' top `header-line', or nil.
-When nil, uses the default compact bar height (~30-34 px depending on font).
-Set to an integer pixel height (24-72, e.g. 38, 42, or 46) for a taller,
-more spacious toolbar on large or HiDPI monitors."
-  :type '(choice (const :tag "Default compact height" nil)
-                 (integer :tag "Target height in pixels (24-72)"))
-  :set (lambda (sym val)
-         (set-default sym val)
-         (when (fboundp 'egfx-browser--refresh-all-chrome)
-           (egfx-browser--refresh-all-chrome))
-         (when (fboundp 'egfx-refresh)
-           (run-at-time 0 nil #'egfx-refresh)))
-  :group 'egfx-browser)
+(defun egfx-browser--tabs-sidebar-columns (&optional frame)
+  "Return text-mode sidebar width in columns from `egfx-browser-sidebar-width'."
+  (let* ((val (and (integerp egfx-browser-sidebar-width)
+                   (> egfx-browser-sidebar-width 0)
+                   egfx-browser-sidebar-width))
+         (f (if (and (framep frame) (frame-live-p frame)) frame (selected-frame)))
+         (cw (max 7 (or (ignore-errors (frame-char-width f)) 9))))
+    (cond
+     ((null val) 28)
+     ((< val 80) (max 18 (min 60 val)))
+     (t (max 18 (min 60 (round (/ (float val) (float cw)))))))))
+
+(defun egfx-browser--tabs-max-width-cols (&optional frame)
+  "Return text-mode max tab width in columns from `egfx-browser-tab-max-width'."
+  (when (and (integerp egfx-browser-tab-max-width)
+             (> egfx-browser-tab-max-width 0))
+    (if (< egfx-browser-tab-max-width 60)
+        egfx-browser-tab-max-width
+      (let* ((f (if (and (framep frame) (frame-live-p frame)) frame (selected-frame)))
+             (cw (max 7 (or (ignore-errors (frame-char-width f)) 9))))
+        (max 10 (round (/ (float egfx-browser-tab-max-width) (float cw))))))))
 
 (defcustom egfx-browser-closed-tabs-max 50
   "Maximum number of recently closed tabs kept for `egfx-browser-undo-close'."
@@ -189,11 +287,45 @@ bookmarks, `browse-url', or `egfx-browser-open-file'):
 (defvar egfx-browser--startup-session-toast-delay 0.15
   "Seconds to wait after first tab creation before showing the restore popup.")
 
-(defcustom egfx-browser-auto-suspend-minutes nil
-  "Idle minutes after which hidden browser tabs are suspended, or nil to disable."
+(defcustom egfx-browser-auto-suspend-minutes 30
+  "Idle minutes after which hidden browser tabs release WebView RAM (Stage 1).
+Defaults to 30 minutes (0 MB when sleeping, <30 ms wake with scroll and form
+drafts intact; audio-playing, visible, Split-View, `need=human', and 24/7
+keep-alive tabs are automatically exempt).  Set to nil to disable."
   :type '(choice (const :tag "Disabled" nil)
                  (integer :tag "Minutes"))
   :group 'egfx-browser)
+
+(defcustom egfx-browser-auto-archive-hours 12
+  "Idle hours after which untouched unpinned tabs fold into `Earlier' (Stage 2).
+Moves stale temporary tabs out of the main tab list into the quiet collapsible
+`Earlier' drawer at the bottom of the sidebar without deleting them.
+Set to nil to disable automatic `Earlier' folding."
+  :type '(choice (const :tag "Disabled" nil)
+                 (number :tag "Hours"))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-auto-stack t
+  "When non-nil, automatically bundle related tabs into colored stacks.
+Triggers with zero manual typing when a parent page spawns at least
+`egfx-browser-auto-stack-children-threshold' child tabs or when at least
+`egfx-browser-auto-stack-domain-threshold' open unpinned tabs share a domain."
+  :type 'boolean
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-auto-stack-children-threshold 2
+  "Child-tab count spawned from one parent page that triggers Auto-Stacking."
+  :type 'integer
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-auto-stack-domain-threshold 3
+  "Same-domain unpinned tab count that triggers automatic domain stacking."
+  :type 'integer
+  :group 'egfx-browser)
+
+(defconst egfx-browser--group-palette
+  '("#e5c07b" "#61afef" "#98c379" "#c678dd" "#e06c75" "#56b6c2")
+  "Restrained, dark-slate-harmonized accent palette for automatic tab stacks.")
 
 (defconst egfx-browser--tabs-buffer-name "*Browser Tabs*"
   "Name of the interactive vertical tab sidebar buffer.")
@@ -410,10 +542,10 @@ Parses 6-digit hex literals directly so daemon/TTY/batch frames never quantize
 
 (defun egfx-browser--header-metrics ()
   "Return derived pixel metrics plist for the top `header-line' toolbar.
-Honors `egfx-browser-header-height' as a single source of truth so buttons,
+Honors `egfx-browser-topbar-height' as a single source of truth so buttons,
 pills, separators, icons, and the outer `header-line' box stay aligned."
-  (let* ((target (and (integerp egfx-browser-header-height)
-                      (max 24 (min 72 egfx-browser-header-height))))
+  (let* ((target (and (integerp egfx-browser-topbar-height)
+                      (max 24 (min 72 egfx-browser-topbar-height))))
          (gui-p (display-graphic-p))
          (ch (if gui-p (max 14 (frame-char-height)) 16))
          (icon-h (cond
@@ -438,12 +570,15 @@ pills, separators, icons, and the outer `header-line' box stay aligned."
           :sep-h sep-h
           :close-sz close-sz)))
 
-(defun egfx-browser--chrome-palette ()
-  "Return surface and foreground colors for browser chrome.
+(defun egfx-browser--chrome-palette (&optional frame)
+  "Return surface and foreground colors for browser chrome on FRAME.
 Honors `egfx-browser-chrome-theme' (`auto', `chrome', `light', or `dark') and
 returns standard `#rrggbb' hex strings so Emacs faces and vector SVG icons
 render with crisp contrast across all themes."
-  (let* ((frame (selected-frame))
+  (let* ((frame (or (and (framep frame) (frame-live-p frame)
+                         (not (frame-parent frame)) frame)
+                    (let ((sf (selected-frame)))
+                      (or (frame-parent sf) sf))))
          (mode (or egfx-browser-chrome-theme 'auto))
          (raw-bg (face-background 'default frame t))
          (raw-fg (face-foreground 'default frame t))
@@ -614,41 +749,129 @@ without underlining, including on high-luminance pastel accents."
                                         :box (:line-width (0 . ,ov) :color ,tbg)
                                         :underline nil :overline nil))))))))))
 
-(defun egfx-browser--tab-register (buffer)
-  "Register BUFFER at the end of `egfx-browser--tab-order'."
+(defun egfx-browser--tab-register (buffer &optional parent-buf)
+  "Register BUFFER in `egfx-browser--tab-order', adjacent to optional PARENT-BUF."
   (when (and (buffer-live-p buffer)
              (not (memq buffer egfx-browser--tab-order)))
-    (setq egfx-browser--tab-order (append egfx-browser--tab-order (list buffer)))))
+    (if (and (bufferp parent-buf)
+             (buffer-live-p parent-buf)
+             (not (eq buffer parent-buf))
+             (memq parent-buf egfx-browser--tab-order))
+        (let* ((ptid (egfx-browser--ensure-tab-id parent-buf))
+               (pgrp (or (buffer-local-value 'egfx-browser--group-id parent-buf) ""))
+               (ppin (buffer-local-value 'egfx-browser--pinned parent-buf)))
+          (with-current-buffer buffer
+            (setq egfx-browser--parent-tab-id ptid)
+            (when (and (not ppin)
+                       (not egfx-browser--pinned)
+                       (not (string-empty-p pgrp)))
+              (setq egfx-browser--group-id pgrp)))
+          (if ppin
+              ;; Child of a Pinned Dock tile opens right after the pinned partition.
+              (let ((pinned nil)
+                    (rest nil))
+                (dolist (b egfx-browser--tab-order)
+                  (if (buffer-local-value 'egfx-browser--pinned b)
+                      (push b pinned)
+                    (push b rest)))
+                (setq egfx-browser--tab-order
+                      (append (nreverse pinned) (list buffer) (nreverse rest))))
+            ;; Insert right after PARENT-BUF and its contiguous existing children.
+            (let* ((idx (or (cl-position parent-buf egfx-browser--tab-order) 0))
+                   (ins (1+ idx))
+                   (len (length egfx-browser--tab-order)))
+              (while (and (< ins len)
+                          (equal (buffer-local-value 'egfx-browser--parent-tab-id
+                                                     (nth ins egfx-browser--tab-order))
+                                 ptid))
+                (setq ins (1+ ins)))
+              (setq egfx-browser--tab-order
+                    (append (cl-subseq egfx-browser--tab-order 0 ins)
+                            (list buffer)
+                            (cl-subseq egfx-browser--tab-order ins))))))
+      (setq egfx-browser--tab-order (append egfx-browser--tab-order (list buffer))))))
 
 (defun egfx-browser--tab-unregister (buffer)
-  "Remove BUFFER from `egfx-browser--tab-order'."
-  (setq egfx-browser--tab-order (delq buffer egfx-browser--tab-order)))
+  "Remove BUFFER from `egfx-browser--tab-order' and prune empty auto-groups."
+  (setq egfx-browser--tab-order (delq buffer egfx-browser--tab-order))
+  (egfx-browser--butler-prune-empty-groups buffer))
 
-(defun egfx-browser--ordered-tabs ()
+(defun egfx-browser--earlier-tabs ()
+  "Return ordered list of live buffers folded into the `Earlier' drawer."
+  (let ((live (and (fboundp 'egfx-browser--all-buffers)
+                   (egfx-browser--all-buffers))))
+    (cl-remove-if-not
+     (lambda (b)
+       (and (memq b live)
+            (not (buffer-local-value 'egfx-browser--pinned b))
+            (buffer-local-value 'egfx-browser--archived-earlier b)))
+     egfx-browser--tab-order)))
+
+(defun egfx-browser--ordered-tabs (&optional include-earlier)
   "Return live `egfx-browser-mode' buffers in stable visual tab order.
-Pinned tabs appear first (in creation order), followed by unpinned tabs."
-  (let ((live (if (fboundp 'egfx-browser--all-buffers)
-                  (egfx-browser--all-buffers)
-                nil)))
+Pinned tabs appear first, followed by active workspace tabs (with grouped
+members clustered contiguously).  When INCLUDE-EARLIER is non-nil, appends
+tabs folded into the `Earlier' auto-archive drawer at the end."
+  (let* ((all-live (if (fboundp 'egfx-browser--all-buffers)
+                       (egfx-browser--all-buffers t)
+                     nil))
+         (live (if (fboundp 'egfx-browser--all-buffers)
+                   (egfx-browser--all-buffers)
+                 nil)))
+    ;; Prune against ALL warm Spaces so switching Spaces preserves visual tab order!
     (setq egfx-browser--tab-order
-          (cl-remove-if-not (lambda (b) (memq b live)) egfx-browser--tab-order))
-    (dolist (b live)
+          (cl-remove-if-not (lambda (b) (memq b all-live)) egfx-browser--tab-order))
+    (dolist (b all-live)
       (unless (memq b egfx-browser--tab-order)
         (setq egfx-browser--tab-order (append egfx-browser--tab-order (list b)))))
     (let ((pinned nil)
-          (regular nil))
+          (regular nil)
+          (earlier nil))
       (dolist (b egfx-browser--tab-order)
-        (if (buffer-local-value 'egfx-browser--pinned b)
-            (push b pinned)
-          (push b regular)))
-      (nconc (nreverse pinned) (nreverse regular)))))
+        (when (memq b live)
+          (cond
+           ((buffer-local-value 'egfx-browser--pinned b)
+            (push b pinned))
+           ((buffer-local-value 'egfx-browser--archived-earlier b)
+            (push b earlier))
+           (t
+            (push b regular)))))
+      (setq pinned (nreverse pinned)
+            regular (nreverse regular)
+            earlier (nreverse earlier))
+      ;; Keep members of the same `tab_group' contiguous at their first appearance.
+      (let ((seen (make-hash-table :test #'eq))
+            (by-grp (make-hash-table :test #'equal))
+            (clustered nil))
+        (dolist (b regular)
+          (let ((gid (or (buffer-local-value 'egfx-browser--group-id b) "")))
+            (unless (string-empty-p gid)
+              (puthash gid (append (gethash gid by-grp) (list b)) by-grp))))
+        (dolist (b regular)
+          (unless (gethash b seen)
+            (let ((gid (or (buffer-local-value 'egfx-browser--group-id b) "")))
+              (if (and (not (string-empty-p gid))
+                       (egfx-browser--group-get gid))
+                  (dolist (gb (gethash gid by-grp))
+                    (unless (gethash gb seen)
+                      (puthash gb t seen)
+                      (push gb clustered)))
+                (puthash b t seen)
+                (push b clustered)))))
+        (nconc pinned (nreverse clustered) (when include-earlier earlier))))))
 
-(defun egfx-browser--tab-reorder (source-buf target-buf &optional after-p)
+(defun egfx-browser--tab-reorder (source-buf target-buf &optional after-p join-expanded-p)
   "Move SOURCE-BUF relative to TARGET-BUF inside `egfx-browser--tab-order'.
-Keeps pinned tabs partitioned before unpinned tabs; dragging across the
-partition clamps SOURCE-BUF to the boundary of its own partition.  When
-AFTER-P is non-nil, inserts SOURCE-BUF immediately after TARGET-BUF (else
-before).  Returns non-nil when the visual tab order changed."
+Keeps pinned tabs partitioned before unpinned tabs, preserves warm background
+Spaces, and handles group boundaries smoothly:
+- When JOIN-EXPANDED-P is non-nil and TARGET-BUF belongs to an expanded group,
+  SOURCE-BUF smoothly joins that group at TARGET-BUF (Chrome/Arc style).
+- Crossing a collapsed group (or when JOIN-EXPANDED-P is nil) anchors past the
+  full group block so clustering never traps SOURCE-BUF.
+- Dragging one member out of a multi-tab group past an ungrouped tab detaches
+  it cleanly.
+When AFTER-P is non-nil, inserts SOURCE-BUF immediately after TARGET-BUF (else
+before).  Returns non-nil when order or group membership changed."
   (let* ((tabs (egfx-browser--ordered-tabs)))
     (when (and (bufferp source-buf) (buffer-live-p source-buf)
                (bufferp target-buf) (buffer-live-p target-buf)
@@ -664,29 +887,77 @@ before).  Returns non-nil when the visual tab order changed."
              (other (cl-remove-if
                      (lambda (b)
                        (eq (and (buffer-local-value 'egfx-browser--pinned b) t) src-pin))
-                     tabs)))
+                     tabs))
+             (other-spaces (cl-remove-if (lambda (b) (memq b tabs))
+                                         egfx-browser--tab-order)))
         (when (> (length group) 1)
-          (let* ((without (delq source-buf (copy-sequence group)))
+          (let* ((src-gid (or (buffer-local-value 'egfx-browser--group-id source-buf) ""))
+                 (tgt-gid (or (buffer-local-value 'egfx-browser--group-id target-buf) ""))
+                 (src-has-grp (and (not src-pin)
+                                   (not (string-empty-p src-gid))
+                                   (egfx-browser--group-get src-gid)))
+                 (tgt-has-grp (and (not src-pin)
+                                   (not (string-empty-p tgt-gid))
+                                   (egfx-browser--group-get tgt-gid)))
+                 (tgt-expanded (and tgt-has-grp (not (plist-get tgt-has-grp :collapsed))))
+                 (src-grp-cnt (if src-has-grp
+                                  (cl-count-if
+                                   (lambda (b)
+                                     (equal (buffer-local-value 'egfx-browser--group-id b) src-gid))
+                                   group)
+                                0))
+                 (grp-changed nil)
+                 ;; 1. Dragging into an expanded group joins it seamlessly (Chrome/Arc).
+                 (_ (cond
+                     ((and join-expanded-p tgt-expanded (not (equal src-gid tgt-gid))
+                           (or (not src-has-grp) (> src-grp-cnt 1)))
+                      (with-current-buffer source-buf
+                        (setq egfx-browser--group-id tgt-gid))
+                      (setq src-gid tgt-gid
+                            src-has-grp tgt-has-grp
+                            grp-changed t))
+                     ;; 2. Dragging one member out of a multi-tab group past an
+                     ;;    outside tab detaches it cleanly.
+                     ((and src-has-grp (> src-grp-cnt 1)
+                           (not (equal src-gid tgt-gid)))
+                      (with-current-buffer source-buf
+                        (setq egfx-browser--group-id ""))
+                      (setq src-gid ""
+                            src-has-grp nil
+                            grp-changed t))))
+                 (without (delq source-buf (copy-sequence group)))
+                 ;; Crossing a collapsed or unjoined target group anchors to its
+                 ;; leading/trailing edge so clustering never traps SOURCE-BUF.
+                 (anchor-buf
+                  (if (and tgt-has-grp (not (equal src-gid tgt-gid)))
+                      (let ((members (cl-remove-if-not
+                                      (lambda (b)
+                                        (equal (buffer-local-value 'egfx-browser--group-id b) tgt-gid))
+                                      without)))
+                        (if after-p
+                            (or (car (last members)) target-buf)
+                          (or (car members) target-buf)))
+                    target-buf))
                  (new-group
                   (cond
                    ((not (eq src-pin tgt-pin))
-                    ;; Dragging an unpinned tab onto a pinned tab clamps to front of
-                    ;; unpinned group; dragging a pinned tab onto an unpinned tab
-                    ;; clamps to end of pinned group.
                     (if src-pin
                         (append without (list source-buf))
                       (cons source-buf without)))
                    (t
-                    (let* ((pos (or (cl-position target-buf without) 0))
+                    (let* ((pos (or (cl-position anchor-buf without) 0))
                            (ins (if after-p (1+ pos) pos)))
                       (append (cl-subseq without 0 ins)
                               (list source-buf)
                               (cl-subseq without ins)))))))
-            (unless (equal new-group group)
+            (when (or grp-changed (not (equal new-group group)))
               (setq egfx-browser--tab-order
-                    (if src-pin
-                        (append new-group other)
-                      (append other new-group)))
+                    (append (if src-pin
+                                (append new-group other)
+                              (append other new-group))
+                            other-spaces))
+              (when grp-changed
+                (egfx-browser--butler-prune-empty-groups))
               (egfx-browser--session-mark-dirty)
               (egfx-browser--refresh-all-chrome)
               t)))))))
@@ -881,8 +1152,10 @@ transient `help-echo' or focus events while button 1 remains held."
       (get-buffer-window buf (selected-frame)))))
 
 (defun egfx-browser--sidebar-open-p ()
-  "Return non-nil when the `*Browser Tabs*' vertical sidebar is open."
-  (window-live-p (egfx-browser--sidebar-window)))
+  "Return non-nil when the vertical tabs sidebar is open."
+  (or (and (fboundp 'egfx-browser--shell-sidebar-open-p)
+           (egfx-browser--shell-sidebar-open-p))
+      (window-live-p (egfx-browser--sidebar-window))))
 
 (defun egfx-browser--target-browser-window ()
   "Return the best live non-sidebar window for displaying browser tabs."
@@ -912,6 +1185,11 @@ transient `help-echo' or focus events while button 1 remains held."
 (defun egfx-browser--switch-browser-window-to (target)
   "Switch the active browser window to buffer TARGET safely."
   (when (buffer-live-p target)
+    (with-current-buffer target
+      (when egfx-browser--archived-earlier
+        (setq egfx-browser--archived-earlier nil)
+        (egfx-browser--session-mark-dirty))
+      (setq egfx-browser--last-active (float-time)))
     (let ((win (egfx-browser--target-browser-window)))
       (when (window-live-p win)
         (select-window win))
@@ -919,26 +1197,44 @@ transient `help-echo' or focus events while button 1 remains held."
         (egfx-browser-focus-emacs))
       (switch-to-buffer target)
       (setq egfx-browser--last-browser-window (selected-window))
-      (egfx-browser--tabs-refresh-buffer)
+      (egfx-browser--refresh-all-chrome)
       target)))
 
+(defun egfx-browser--find-tab-by-id (tab-id)
+  "Return live `egfx-browser-mode' buffer with durable TAB-ID, or nil."
+  (when (and (stringp tab-id) (not (string-empty-p tab-id))
+             (fboundp 'egfx-browser--all-buffers))
+    (cl-find-if (lambda (b)
+                  (and (buffer-live-p b)
+                       (equal (buffer-local-value 'egfx-browser--tab-id b) tab-id)))
+                (egfx-browser--all-buffers))))
+
 (defun egfx-browser--active-browser-buffer ()
-  "Return the currently active `egfx-browser-mode' buffer, or nil."
-  (let ((win (egfx-browser--target-browser-window)))
+  "Return the currently active `egfx-browser-mode' buffer in this Space."
+  (let ((win (egfx-browser--target-browser-window))
+        (sid (egfx-browser--active-session)))
     (cond
      ((and (window-live-p win)
            (with-current-buffer (window-buffer win)
-             (derived-mode-p 'egfx-browser-mode)))
+             (derived-mode-p 'egfx-browser-mode))
+           (or (not (fboundp 'egfx-browser--buffer-in-space-p))
+               (egfx-browser--buffer-in-space-p (window-buffer win) sid)))
       (window-buffer win))
-     ((derived-mode-p 'egfx-browser-mode)
+     ((and (derived-mode-p 'egfx-browser-mode)
+           (or (not (fboundp 'egfx-browser--buffer-in-space-p))
+               (egfx-browser--buffer-in-space-p (current-buffer) sid)))
       (current-buffer))
-     (t (car (egfx-browser--ordered-tabs))))))
+     (t (or (car (egfx-browser--ordered-tabs))
+            (car (egfx-browser--ordered-tabs t)))))))
 
 (defun egfx-browser--close-buffer (buf)
-  "Close browser buffer BUF, switching visible windows to an adjacent tab."
+  "Close browser buffer BUF, returning to its parent or adjacent tab."
   (when (buffer-live-p buf)
+    (when (fboundp 'egfx-browser--split-on-buffer-closed)
+      (ignore-errors (egfx-browser--split-on-buffer-closed buf)))
     (let* ((closing-priv (buffer-local-value 'egfx-browser--private buf))
            (closing-url (or (buffer-local-value 'egfx-browser--url buf) ""))
+           (closing-ptid (or (buffer-local-value 'egfx-browser--parent-tab-id buf) ""))
            (closing-ephemeral-page
             (or (string-empty-p closing-url)
                 (string= closing-url "about:blank")
@@ -947,14 +1243,36 @@ transient `help-echo' or focus events while button 1 remains held."
            (tabs (egfx-browser--ordered-tabs))
            (idx (cl-position buf tabs))
            (rest (delq buf (copy-sequence tabs)))
-           (next (when rest
-                   (nth (min (or idx 0) (1- (length rest))) rest))))
+           (adj (when rest
+                  (nth (min (or idx 0) (1- (length rest))) rest)))
+           (parent-buf (and (not (string-empty-p closing-ptid))
+                            (egfx-browser--find-tab-by-id closing-ptid)))
+           ;; Return to parent tab when closing a child tab unless another
+           ;; sibling child of the same parent immediately follows.
+           (next (cond
+                  ((and adj
+                        (not (string-empty-p closing-ptid))
+                        (equal (buffer-local-value 'egfx-browser--parent-tab-id adj)
+                               closing-ptid))
+                   adj)
+                  ((and (buffer-live-p parent-buf)
+                        (memq parent-buf rest))
+                   parent-buf)
+                  (adj adj)
+                  (t (car (egfx-browser--earlier-tabs))))))
       (when (and next (buffer-live-p next))
+        (with-current-buffer next
+          (when egfx-browser--archived-earlier
+            (setq egfx-browser--archived-earlier nil)))
         (dolist (w (get-buffer-window-list buf nil t))
           (when (window-live-p w)
             (set-window-buffer w next))))
       (kill-buffer buf)
-      (when (and (null rest)
+      (when (and next (buffer-live-p next)
+                 (eq (window-buffer (selected-window)) next))
+        (set-buffer next))
+      (egfx-browser--butler-prune-empty-groups)
+      (when (and (null (egfx-browser--ordered-tabs t))
                  (not closing-priv)
                  (not closing-ephemeral-page)
                  (egfx-browser--continuous-autosave-active-p)
@@ -1261,10 +1579,7 @@ determine responsive tab compression and fixed-width tab sizing."
          (fgm (plist-get pal :fg-muted))
          (gui-p (display-graphic-p))
          (fixed-p (eq egfx-browser-tab-style 'fixed))
-         (max-w (if (and (integerp egfx-browser-tab-max-width)
-                         (> egfx-browser-tab-max-width 0))
-                    egfx-browser-tab-max-width
-                  nil))
+         (max-w (egfx-browser--tabs-max-width-cols))
          (compact-cap (or max-w 24))
          (sep-px (if fixed-p 4 3))
          (tight-sp (egfx-browser--px-space sep-px tbg bv))
@@ -1549,7 +1864,7 @@ determine responsive tab compression and fixed-width tab sizing."
              (win (egfx-browser--sidebar-window))
              (width (max 22 (if (window-live-p win)
                                 (window-body-width win)
-                              egfx-browser-sidebar-width))))
+                              (egfx-browser--tabs-sidebar-columns)))))
         (with-current-buffer buf
           (when (derived-mode-p 'egfx-browser-tabs-mode)
             (let ((saved-tab (egfx-browser--tabs-buffer-at-point))
@@ -1837,12 +2152,16 @@ Makes `*Browser Tabs*' feel like one unified browser with the main WebView pane.
     buf))
 
 (defun egfx-browser-sidebar-toggle (&optional focus)
-  "Toggle the Arc/Zen-style vertical `*Browser Tabs*' sidebar atomically.
-Suppresses intermediate 50/50 split hooks during `display-buffer-in-side-window'
-so the native WebView resizes in a single flicker-free step after Emacs paints.
-When FOCUS is non-nil, move focus into the sidebar for keyboard navigation."
+  "Toggle the vertical browser tabs sidebar (or floating drawer in narrow splits).
+On GUI frames with the EGAF 120 FPS shell active, toggles the full-height
+240px EGAF sidebar (with 0px top bar!) on wide windows or slides out a floating
+EGAF overlay drawer on narrow `< 900px' split windows.  On TTY/text fallback,
+toggles the `*Browser Tabs*' side-window."
   (interactive)
-  (let ((sw (egfx-browser--sidebar-window)))
+  (if (and (fboundp 'egfx-browser--shell-active-p)
+           (egfx-browser--shell-active-p))
+      (egfx-browser--shell-sidebar-toggle focus)
+    (let ((sw (egfx-browser--sidebar-window)))
     (if (window-live-p sw)
         (progn
           (egfx-browser--tabs-quit-sidebar)
@@ -1857,7 +2176,7 @@ When FOCUS is non-nil, move focus into the sidebar for keyboard navigation."
                      buf
                      `((side . ,egfx-browser-sidebar-side)
                        (slot . -1)
-                       (window-width . ,egfx-browser-sidebar-width)
+                       (window-width . ,(egfx-browser--tabs-sidebar-columns))
                        (dedicated . t)
                        (window-parameters . ((no-delete-other-windows . t))))))
           (when (window-live-p win)
@@ -1872,7 +2191,7 @@ When FOCUS is non-nil, move focus into the sidebar for keyboard navigation."
             (redisplay t)))
         (when (fboundp 'egfx-refresh)
           (egfx-refresh))
-        buf))))
+        buf)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Closed-Tab History, Idle Auto-Suspend & Lightweight Buffer Snapshots
@@ -1894,11 +2213,14 @@ When FOCUS is non-nil, move focus into the sidebar for keyboard navigation."
               (cl-subseq egfx-browser--closed-tabs 0 egfx-browser-closed-tabs-max))))))
 
 (defun egfx-browser--tabs-update-auto-suspend-timer ()
-  "Ensure the idle auto-suspend timer matches `egfx-browser-auto-suspend-minutes'."
+  "Ensure the background Butler decay timer runs while tabs are open."
   (let ((has-tabs (and (fboundp 'egfx-browser--all-buffers)
                        (egfx-browser--all-buffers)))
-        (mins egfx-browser-auto-suspend-minutes))
-    (if (and has-tabs (numberp mins) (> mins 0))
+        (mins egfx-browser-auto-suspend-minutes)
+        (hrs egfx-browser-auto-archive-hours))
+    (if (and has-tabs
+             (or (and (numberp mins) (> mins 0))
+                 (and (numberp hrs) (> hrs 0))))
         (unless (timerp egfx-browser--auto-suspend-timer)
           (setq egfx-browser--auto-suspend-timer
                 (run-with-timer 60 60 #'egfx-browser--tabs-auto-suspend-tick)))
@@ -1912,6 +2234,10 @@ Avoids FFI capability queries and SQLite lookups."
   (when (buffer-live-p buf)
     (with-current-buffer buf
       (list :tab-id egfx-browser--tab-id
+            :parent-tab-id (or egfx-browser--parent-tab-id "")
+            :group-id (or egfx-browser--group-id "")
+            :pinned-home-url (or egfx-browser--pinned-home-url "")
+            :archived-earlier (and egfx-browser--archived-earlier t)
             :live (and (egfx-browser--canvas-of buf) t)
             :suspended (and egfx-browser--suspended t)
             :pending-load (and egfx-browser--pending-load t)
@@ -1932,38 +2258,721 @@ Avoids FFI capability queries and SQLite lookups."
             :title (or egfx-browser--title "")
             :url (or egfx-browser--url "")))))
 
-(defun egfx-browser--tabs-auto-suspend-tick ()
-  "Suspend hidden non-pinned browser buffers idle beyond threshold."
-  (when (and (numberp egfx-browser-auto-suspend-minutes)
-             (> egfx-browser-auto-suspend-minutes 0)
-             (fboundp 'egfx-browser--all-buffers))
-    (let ((cutoff (- (float-time) (* (float egfx-browser-auto-suspend-minutes) 60.0))))
-      (dolist (buf (egfx-browser--all-buffers))
-        (when (and (buffer-live-p buf)
-                   (not (get-buffer-window buf t)))
+(defun egfx-browser--tab-decay-exempt-p (buf st)
+  "Return non-nil when BUF (snapshot ST) is exempt from idle decay."
+  (or (get-buffer-window buf t)
+      (eq buf egfx-browser--split-secondary-buffer)
+      (plist-get st :pinned)
+      (plist-get st :playing-audio)
+      (plist-get st :need-human)
+      (not (equal (or (plist-get st :host-mode) "embedded") "embedded"))))
+
+(defun egfx-browser--butler-decay-tick (&optional now)
+  "Execute Two-Stage Time Decay at timestamp NOW (default `float-time').
+Stage 1 (`egfx-browser-auto-suspend-minutes'): silently releases WebView RAM.
+Stage 2 (`egfx-browser-auto-archive-hours'): folds stale unpinned tabs into
+the `Earlier' drawer.  Returns `(SUSPENDED . ARCHIVED)'."
+  (let* ((ts (float (or now (float-time))))
+         (susp-cutoff (and (numberp egfx-browser-auto-suspend-minutes)
+                           (> egfx-browser-auto-suspend-minutes 0)
+                           (- ts (* (float egfx-browser-auto-suspend-minutes) 60.0))))
+         (arch-cutoff (and (numberp egfx-browser-auto-archive-hours)
+                           (> egfx-browser-auto-archive-hours 0)
+                           (- ts (* (float egfx-browser-auto-archive-hours) 3600.0))))
+         (n-susp 0)
+         (n-arch 0))
+    (when (and (or susp-cutoff arch-cutoff)
+               (fboundp 'egfx-browser--all-buffers))
+      ;; Sweep across ALL warm Spaces so idle background Spaces release WebView RAM too!
+      (dolist (buf (egfx-browser--all-buffers t))
+        (when (buffer-live-p buf)
           (let ((st (egfx-browser--tabs-buffer-snapshot buf)))
-            (when (and st
-                       (plist-get st :live)
-                       (not (plist-get st :pinned))
-                       (not (plist-get st :playing-audio))
-                       (< (or (plist-get st :last-active) (float-time)) cutoff))
-              (egfx-browser--suspend-buffer buf))))))))
+            (when (and st (not (egfx-browser--tab-decay-exempt-p buf st)))
+              (let ((last (float (or (plist-get st :last-active) ts))))
+                (when (and susp-cutoff (plist-get st :live) (< last susp-cutoff))
+                  (egfx-browser--suspend-buffer buf)
+                  (cl-incf n-susp))
+                (when (and arch-cutoff
+                           (not (plist-get st :archived-earlier))
+                           (< last arch-cutoff))
+                  (when (plist-get st :live)
+                    (egfx-browser--suspend-buffer buf))
+                  (with-current-buffer buf
+                    (setq egfx-browser--archived-earlier t))
+                  (cl-incf n-arch)))))))
+      (when (> n-arch 0)
+        (egfx-browser--butler-prune-empty-groups)
+        (egfx-browser--session-mark-dirty)
+        (egfx-browser--refresh-all-chrome)))
+    (cons n-susp n-arch)))
+
+(defun egfx-browser--tabs-auto-suspend-tick ()
+  "Periodic background Butler tick running Stage-1 suspend and Stage-2 archive."
+  (egfx-browser--butler-decay-tick))
+
+;; ---------------------------------------------------------------------------
+;; Automatic Butler: Tab Groups, Auto-Stacking, Pinned Dock & Earlier Drawer
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser--group-get (group-id)
+  "Return group plist for GROUP-ID in `egfx-browser--tab-groups', or nil."
+  (and (stringp group-id)
+       (not (string-empty-p group-id))
+       (cl-find-if (lambda (g) (equal (plist-get g :group-id) group-id))
+                   egfx-browser--tab-groups)))
+
+(defun egfx-browser--next-group-color (&optional seed)
+  "Pick a harmonious hex color from `egfx-browser--group-palette'."
+  (let* ((used (mapcar (lambda (g) (plist-get g :color)) egfx-browser--tab-groups))
+         (free (cl-find-if-not (lambda (c) (member c used))
+                               egfx-browser--group-palette)))
+    (or free
+        (nth (mod (if (stringp seed)
+                      (abs (sxhash-equal seed))
+                    (length egfx-browser--tab-groups))
+                  (length egfx-browser--group-palette))
+             egfx-browser--group-palette))))
+
+(defun egfx-browser--butler-brand-for-url (url)
+  "Derive a clean `(KEY . LABEL)' brand/domain pair for URL, or nil."
+  (when (and (stringp url)
+             (not (string-empty-p url))
+             (not (string-prefix-p "about:" url)))
+    (let* ((host (downcase (or (egfx-browser--store-host-of-url url) "")))
+           (clean (replace-regexp-in-string "\\`www\\." "" host)))
+      (when (not (string-empty-p clean))
+        (cond
+         ((or (string= clean "github.com") (string-suffix-p ".github.com" clean))
+          (cons "github.com" "GitHub"))
+         ((or (string= clean "gitlab.com") (string-suffix-p ".gitlab.com" clean))
+          (cons "gitlab.com" "GitLab"))
+         ((string-suffix-p "emacs-china.org" clean)
+          (cons "emacs-china.org" "Emacs China"))
+         ((string= clean "news.ycombinator.com")
+          (cons "news.ycombinator.com" "Hacker News"))
+         ((or (string= clean "bilibili.com") (string-suffix-p ".bilibili.com" clean))
+          (cons "bilibili.com" "Bilibili"))
+         ((or (string= clean "youtube.com") (string-suffix-p ".youtube.com" clean)
+              (string= clean "youtu.be"))
+          (cons "youtube.com" "YouTube"))
+         ((or (string= clean "reddit.com") (string-suffix-p ".reddit.com" clean))
+          (cons "reddit.com" "Reddit"))
+         ((string-suffix-p "stackoverflow.com" clean)
+          (cons "stackoverflow.com" "Stack Overflow"))
+         ((string= clean "developer.mozilla.org")
+          (cons "developer.mozilla.org" "MDN"))
+         ((member clean '("localhost" "127.0.0.1" "::1"))
+          (cons "localhost" "Local Dev"))
+         (t
+          (let* ((parts (split-string clean "\\." t))
+                 (n (length parts))
+                 (base (cond
+                        ((and (>= n 3)
+                              (member (nth (- n 2) parts) '("co" "com" "org" "net" "edu" "gov")))
+                         (nth (- n 3) parts))
+                        ((>= n 2)
+                         (nth (- n 2) parts))
+                        (t clean)))
+                 (key (if (>= n 2)
+                          (string-join (last parts 2) ".")
+                        clean)))
+            (cons key (capitalize base)))))))))
+
+(defun egfx-browser--butler-prune-empty-groups (&optional closing-buf)
+  "Remove groups that have zero remaining active unarchived member tabs."
+  (when egfx-browser--tab-groups
+    (let ((live (and (fboundp 'egfx-browser--all-buffers)
+                     (egfx-browser--all-buffers)))
+          (active-gids (make-hash-table :test #'equal)))
+      (dolist (b live)
+        (when (and (buffer-live-p b)
+                   (not (eq b closing-buf))
+                   (not (buffer-local-value 'egfx-browser--pinned b))
+                   (not (buffer-local-value 'egfx-browser--archived-earlier b)))
+          (let ((gid (or (buffer-local-value 'egfx-browser--group-id b) "")))
+            (unless (string-empty-p gid)
+              (puthash gid (1+ (or (gethash gid active-gids) 0)) active-gids)))))
+      (setq egfx-browser--tab-groups
+            (cl-remove-if
+             (lambda (g)
+               (let* ((gid (plist-get g :group-id))
+                      (cnt (or (gethash gid active-gids) 0)))
+                 (= cnt 0)))
+             egfx-browser--tab-groups)))))
+
+(defun egfx-browser--butler-ensure-group (title &optional auto-p color)
+  "Find an open group titled TITLE or create a new one."
+  (or (cl-find-if (lambda (g)
+                    (string-equal-ignore-case (or (plist-get g :title) "") title))
+                  egfx-browser--tab-groups)
+      (let ((grp (list :group-id (egfx-browser--store-gen-id "grp")
+                       :title title
+                       :color (or color (egfx-browser--next-group-color title))
+                       :collapsed nil
+                       :auto-created (and auto-p t))))
+        (setq egfx-browser--tab-groups
+              (append egfx-browser--tab-groups (list grp)))
+        grp)))
+
+(defun egfx-browser--butler-hydrate-groups (session-id)
+  "Reconcile `egfx-browser--tab-groups' after restoring tabs in SESSION-ID."
+  (unless egfx-browser--tab-groups
+    (setq egfx-browser--tab-groups
+          (ignore-errors (egfx-browser--store-groups-list session-id))))
+  (dolist (b (egfx-browser--ordered-tabs))
+    (let ((gid (or (buffer-local-value 'egfx-browser--group-id b) "")))
+      (when (and (not (string-empty-p gid))
+                 (not (egfx-browser--group-get gid)))
+        (let* ((u (or (buffer-local-value 'egfx-browser--url b) ""))
+               (brand (cdr (egfx-browser--butler-brand-for-url u)))
+               (grp (list :group-id gid
+                          :title (or brand "Group")
+                          :color (egfx-browser--next-group-color gid)
+                          :collapsed nil
+                          :auto-created t)))
+          (setq egfx-browser--tab-groups
+                (append egfx-browser--tab-groups (list grp)))))))
+  (egfx-browser--butler-prune-empty-groups))
+
+(defun egfx-browser--butler-reconcile-auto-stacks (&optional _trigger-buf parent-buf)
+  "Bundle related unpinned tabs into colored stacks when auto-stacking is on."
+  (when egfx-browser-auto-stack
+    (let ((tabs (cl-remove-if
+                 (lambda (b)
+                   (or (buffer-local-value 'egfx-browser--pinned b)
+                       (buffer-local-value 'egfx-browser--archived-earlier b)))
+                 (egfx-browser--ordered-tabs)))
+          (changed nil))
+      ;; 1. Parent-lineage auto-stack: parent + >= threshold open children.
+      (when (and (bufferp parent-buf)
+                 (buffer-live-p parent-buf)
+                 (not (buffer-local-value 'egfx-browser--pinned parent-buf))
+                 (not (buffer-local-value 'egfx-browser--archived-earlier parent-buf)))
+        (let* ((ptid (egfx-browser--ensure-tab-id parent-buf))
+               (kids (cl-remove-if-not
+                      (lambda (b)
+                        (equal (buffer-local-value 'egfx-browser--parent-tab-id b) ptid))
+                      tabs)))
+          (when (>= (length kids) (max 1 (or egfx-browser-auto-stack-children-threshold 2)))
+            (let* ((existing-gid (buffer-local-value 'egfx-browser--group-id parent-buf))
+                   (grp (or (and (not (string-empty-p (or existing-gid "")))
+                                 (egfx-browser--group-get existing-gid))
+                            (let* ((pu (buffer-local-value 'egfx-browser--url parent-buf))
+                                   (pt (string-trim (or (buffer-local-value 'egfx-browser--title parent-buf) "")))
+                                   (lbl (or (cdr (egfx-browser--butler-brand-for-url pu))
+                                            (and (not (string-empty-p pt))
+                                                 (truncate-string-to-width pt 16 nil nil "…"))
+                                            "Stack")))
+                              (egfx-browser--butler-ensure-group lbl t))))
+                   (gid (plist-get grp :group-id)))
+              (dolist (b (cons parent-buf kids))
+                (with-current-buffer b
+                  (when (string-empty-p (or egfx-browser--group-id ""))
+                    (setq egfx-browser--group-id gid
+                          changed t))))))))
+      ;; 2. Same-domain auto-stack: >= threshold ungrouped tabs sharing a domain.
+      (let ((by-domain (make-hash-table :test #'equal))
+            (labels (make-hash-table :test #'equal)))
+        (dolist (b tabs)
+          (let* ((u (buffer-local-value 'egfx-browser--url b))
+                 (pair (egfx-browser--butler-brand-for-url u)))
+            (when pair
+              (puthash (car pair) (cdr pair) labels)
+              (puthash (car pair) (append (gethash (car pair) by-domain) (list b))
+                       by-domain))))
+        (maphash
+         (lambda (dkey members)
+           (when (>= (length members)
+                     (max 2 (or egfx-browser-auto-stack-domain-threshold 3)))
+             (let* ((existing-gid
+                     (cl-some (lambda (b)
+                                (let ((g (buffer-local-value 'egfx-browser--group-id b)))
+                                  (and (stringp g) (not (string-empty-p g))
+                                       (egfx-browser--group-get g) g)))
+                              members))
+                    (grp (or (and existing-gid (egfx-browser--group-get existing-gid))
+                             (egfx-browser--butler-ensure-group
+                              (gethash dkey labels "Group") t)))
+                    (gid (plist-get grp :group-id)))
+               (dolist (b members)
+                 (with-current-buffer b
+                   (when (string-empty-p (or egfx-browser--group-id ""))
+                     (setq egfx-browser--group-id gid
+                           changed t)))))))
+         by-domain))
+      (egfx-browser--butler-prune-empty-groups)
+      (when changed
+        (egfx-browser--session-mark-dirty)
+        (egfx-browser--refresh-all-chrome))
+      changed)))
+
+(defun egfx-browser-group-list ()
+  "Return active tab group plists enriched with member `:buffers' and `:count'."
+  (egfx-browser--butler-prune-empty-groups)
+  (let ((tabs (egfx-browser--ordered-tabs)))
+    (mapcar
+     (lambda (g)
+       (let* ((gid (plist-get g :group-id))
+              (members (cl-remove-if-not
+                        (lambda (b)
+                          (equal (buffer-local-value 'egfx-browser--group-id b) gid))
+                        tabs)))
+         (append (copy-sequence g)
+                 (list :buffers members :count (length members)))))
+     egfx-browser--tab-groups)))
+
+(defun egfx-browser-group-create (title &optional buffers color)
+  "Create a colored tab group TITLE containing BUFFERS (defaults to current tab)."
+  (interactive
+   (list (string-trim (read-string "New tab group title: "))
+         (list (or (egfx-browser--active-browser-buffer) (current-buffer)))
+         nil))
+  (let* ((lbl (if (string-empty-p (string-trim (or title ""))) "Group" (string-trim title)))
+         (targets (or buffers
+                      (let ((b (egfx-browser--active-browser-buffer)))
+                        (and b (list b)))))
+         (grp (list :group-id (egfx-browser--store-gen-id "grp")
+                    :title lbl
+                    :color (or color (egfx-browser--next-group-color lbl))
+                    :collapsed nil
+                    :auto-created nil))
+         (gid (plist-get grp :group-id)))
+    (setq egfx-browser--tab-groups (append egfx-browser--tab-groups (list grp)))
+    (dolist (b targets)
+      (when (buffer-live-p b)
+        (with-current-buffer b
+          (setq egfx-browser--pinned nil
+                egfx-browser--archived-earlier nil
+                egfx-browser--group-id gid))))
+    (egfx-browser--butler-prune-empty-groups)
+    (egfx-browser--session-mark-dirty t)
+    (egfx-browser--refresh-all-chrome)
+    (when (called-interactively-p 'any)
+      (egfx-browser--notify "Created tab group \"%s\"" lbl))
+    grp))
+
+(defconst egfx-browser--group-color-choices
+  '(("Amber (#e5c07b)" . "#e5c07b")
+    ("Blue (#61afef)" . "#61afef")
+    ("Green (#98c379)" . "#98c379")
+    ("Purple (#c678dd)" . "#c678dd")
+    ("Coral (#e06c75)" . "#e06c75")
+    ("Cyan (#56b6c2)" . "#56b6c2"))
+  "Curated named color swatches for tab groups.")
+
+(defun egfx-browser--resolve-group-color (input)
+  "Resolve swatch name or `#rrggbb' hex INPUT to a normalized hex color string."
+  (let ((raw (string-trim (or input ""))))
+    (or (cdr (assoc-string raw egfx-browser--group-color-choices t))
+        (and (string-match "\\(#[0-9a-fA-F]\\{6\\}\\)" raw)
+             (downcase (match-string 1 raw)))
+        (user-error "Invalid group color %S (pick a swatch or #rrggbb hex)" input))))
+
+(defun egfx-browser--read-group-alist (gs &optional include-new-p)
+  "Build unique `(LABEL . VALUE)' alist from tab groups GS.
+Returns unique display labels so callers pass pure string lists to
+`completing-read' across vanilla Emacs, Ivy, Vertico, and Helm."
+  (let ((seen (make-hash-table :test #'equal))
+        (out nil))
+    (dolist (g gs)
+      (let* ((base (format "%s (%d)"
+                           (or (plist-get g :title) "Group")
+                           (or (plist-get g :count) 0)))
+             (n (1+ (or (gethash base seen) 0)))
+             (lbl (if (= n 1) base (format "%s <%d>" base n))))
+        (puthash base n seen)
+        (push (cons lbl (plist-get g :group-id)) out)))
+    (setq out (nreverse out))
+    (if include-new-p
+        (append out (list (cons "+ Create New Group…" :new)))
+      out)))
+
+(defun egfx-browser--prompt-group-id (prompt &optional prefer-active-or-sole)
+  "Prompt interactively for an active tab group ID using pure string completion.
+When PREFER-ACTIVE-OR-SOLE is non-nil (and no `C-u' prefix arg), picks the
+current tab's group or the sole active group without an extra prompt."
+  (let ((gs (egfx-browser-group-list)))
+    (unless gs (user-error "No active tab groups"))
+    (let* ((abuf (or (egfx-browser--active-browser-buffer) (current-buffer)))
+           (cur-gid (and (buffer-live-p abuf)
+                         (with-current-buffer abuf
+                           (and (derived-mode-p 'egfx-browser-mode)
+                                (not (string-empty-p (or egfx-browser--group-id "")))
+                                (egfx-browser--group-get egfx-browser--group-id)
+                                egfx-browser--group-id)))))
+      (cond
+       ((and prefer-active-or-sole (not current-prefix-arg) cur-gid)
+        cur-gid)
+       ((and prefer-active-or-sole (not current-prefix-arg) (= (length gs) 1))
+        (plist-get (car gs) :group-id))
+       (t
+        (let* ((by-lbl (egfx-browser--read-group-alist gs))
+               (pick (completing-read prompt (mapcar #'car by-lbl) nil t)))
+          (or (cdr (assoc pick by-lbl))
+              (user-error "Unknown tab group: %s" pick))))))))
+
+(defun egfx-browser-group-add-tab (&optional group-id buffer)
+  "Add browser BUFFER (default active tab) to tab group GROUP-ID.
+Interactively lets you pick an existing group or create a new group in one step."
+  (interactive
+   (let* ((buf (or (egfx-browser--active-browser-buffer) (current-buffer)))
+          (gs (egfx-browser-group-list))
+          (by-lbl (egfx-browser--read-group-alist gs t))
+          (pick (if gs
+                    (completing-read "Add tab to group: " (mapcar #'car by-lbl) nil t)
+                  "+ Create New Group…"))
+          (choice (cdr (assoc pick by-lbl))))
+     (if (eq choice :new)
+         (let ((ttl (string-trim (read-string "New tab group title: "))))
+           (when (string-empty-p ttl)
+             (user-error "Group title cannot be empty"))
+           (list (list :create ttl) buf))
+       (list choice buf))))
+  (let ((buf (or buffer (egfx-browser--active-browser-buffer) (current-buffer))))
+    (unless (and (bufferp buf) (buffer-live-p buf)
+                 (with-current-buffer buf (derived-mode-p 'egfx-browser-mode)))
+      (user-error "No active browser tab to add to group"))
+    (if (and (consp group-id) (eq (car group-id) :create))
+        (egfx-browser-group-create (cadr group-id) (list buf))
+      (let ((grp (egfx-browser--group-get group-id)))
+        (unless grp (user-error "Unknown tab group: %S" group-id))
+        (with-current-buffer buf
+          (setq egfx-browser--pinned nil
+                egfx-browser--archived-earlier nil
+                egfx-browser--group-id group-id))
+        (egfx-browser--butler-prune-empty-groups)
+        (egfx-browser--session-mark-dirty t)
+        (egfx-browser--refresh-all-chrome)
+        (when (called-interactively-p 'any)
+          (egfx-browser--notify "Added tab to group \"%s\"" (plist-get grp :title)))
+        grp))))
+
+(defun egfx-browser-group-remove-tab (&optional buffer)
+  "Remove browser BUFFER (default active tab) from its tab group."
+  (interactive)
+  (let ((buf (or buffer (egfx-browser--active-browser-buffer) (current-buffer))))
+    (unless (and (bufferp buf) (buffer-live-p buf)
+                 (with-current-buffer buf (derived-mode-p 'egfx-browser-mode)))
+      (user-error "No active browser tab"))
+    (let* ((gid (or (buffer-local-value 'egfx-browser--group-id buf) ""))
+           (grp (and (not (string-empty-p gid)) (egfx-browser--group-get gid))))
+      (when (string-empty-p gid)
+        (user-error "Current tab is not in a group"))
+      (with-current-buffer buf
+        (setq egfx-browser--group-id ""))
+      (egfx-browser--butler-prune-empty-groups)
+      (egfx-browser--session-mark-dirty t)
+      (egfx-browser--refresh-all-chrome)
+      (when (called-interactively-p 'any)
+        (egfx-browser--notify "Removed tab from group \"%s\""
+                              (or (and grp (plist-get grp :title)) gid)))
+      t)))
+
+(defun egfx-browser-group-set-color (group-id color)
+  "Set accent color of tab group GROUP-ID to COLOR (swatch name or `#rrggbb')."
+  (interactive
+   (let* ((gid (egfx-browser--prompt-group-id "Change color of group: " t))
+          (pick (completing-read "Group color (or #rrggbb hex): "
+                                 (mapcar #'car egfx-browser--group-color-choices)
+                                 nil nil)))
+     (list gid pick)))
+  (let* ((grp (egfx-browser--group-get group-id))
+         (_ (unless grp (user-error "Unknown tab group: %S" group-id)))
+         (hex (egfx-browser--resolve-group-color color)))
+    (plist-put grp :color hex)
+    (plist-put grp :auto-created nil)
+    (egfx-browser--session-mark-dirty t)
+    (egfx-browser--refresh-all-chrome)
+    (when (called-interactively-p 'any)
+      (egfx-browser--notify "Updated color for group \"%s\" -> %s"
+                            (plist-get grp :title) hex))
+    hex))
+
+(defun egfx-browser-group-new-tab (group-id &optional url)
+  "Open a new browser tab inside tab group GROUP-ID (or `egfx-browser-home-url')."
+  (interactive
+   (list (egfx-browser--prompt-group-id "New tab in group: " t) nil))
+  (let* ((grp (egfx-browser--group-get group-id))
+         (_ (unless grp (user-error "Unknown tab group: %S" group-id)))
+         (target-url (or (and (stringp url) (not (string-empty-p (string-trim url))) url)
+                         (bound-and-true-p egfx-browser-home-url)
+                         "about:start"))
+         (buf (egfx-browser--open-with-options target-url)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (setq egfx-browser--pinned nil
+              egfx-browser--archived-earlier nil
+              egfx-browser--group-id group-id))
+      (plist-put grp :collapsed nil)
+      (egfx-browser--session-mark-dirty t)
+      (egfx-browser--refresh-all-chrome))
+    buf))
+
+(defun egfx-browser-group-toggle-collapse (group-id)
+  "Toggle collapsed state of tab group GROUP-ID and return new boolean state."
+  (interactive
+   (list (egfx-browser--prompt-group-id "Toggle group collapse: " t)))
+  (let ((grp (egfx-browser--group-get group-id)))
+    (unless grp (user-error "Unknown tab group: %S" group-id))
+    (let ((next (not (plist-get grp :collapsed))))
+      (plist-put grp :collapsed next)
+      (egfx-browser--session-mark-dirty)
+      (egfx-browser--refresh-all-chrome)
+      next)))
+
+(defun egfx-browser-group-rename (group-id new-title)
+  "Rename tab group GROUP-ID to NEW-TITLE."
+  (interactive
+   (let* ((gid (egfx-browser--prompt-group-id "Rename group: " t))
+          (cur-ttl (or (plist-get (egfx-browser--group-get gid) :title) ""))
+          (nt (read-string "New group title: " cur-ttl)))
+     (list gid nt)))
+  (let ((grp (egfx-browser--group-get group-id)))
+    (unless grp (user-error "Unknown tab group: %S" group-id))
+    (let ((clean (string-trim (or new-title ""))))
+      (when (string-empty-p clean)
+        (user-error "Group title cannot be empty"))
+      (plist-put grp :title clean)
+      (plist-put grp :auto-created nil)
+      (egfx-browser--session-mark-dirty t)
+      (egfx-browser--refresh-all-chrome)
+      (when (called-interactively-p 'any)
+        (egfx-browser--notify "Renamed tab group to \"%s\"" clean))
+      clean)))
+
+(defun egfx-browser-group-ungroup (group-id)
+  "Dissolve tab group GROUP-ID while keeping all its member tabs open."
+  (interactive
+   (list (egfx-browser--prompt-group-id "Ungroup: " t)))
+  (dolist (b (egfx-browser--ordered-tabs t))
+    (when (equal (buffer-local-value 'egfx-browser--group-id b) group-id)
+      (with-current-buffer b
+        (setq egfx-browser--group-id ""))))
+  (setq egfx-browser--tab-groups
+        (cl-remove-if (lambda (g) (equal (plist-get g :group-id) group-id))
+                      egfx-browser--tab-groups))
+  (egfx-browser--session-mark-dirty t)
+  (egfx-browser--refresh-all-chrome)
+  (when (called-interactively-p 'any)
+    (egfx-browser--notify "Ungrouped tabs"))
+  t)
+
+(defun egfx-browser-group-close (group-id)
+  "Close all member tabs of GROUP-ID and remove the group."
+  (interactive
+   (list (egfx-browser--prompt-group-id "Close tab group: " nil)))
+  (let ((members (cl-remove-if-not
+                  (lambda (b)
+                    (equal (buffer-local-value 'egfx-browser--group-id b) group-id))
+                  (egfx-browser--ordered-tabs t))))
+    (dolist (b members)
+      (when (buffer-live-p b)
+        (egfx-browser--close-buffer b)))
+    (setq egfx-browser--tab-groups
+          (cl-remove-if (lambda (g) (equal (plist-get g :group-id) group-id))
+                        egfx-browser--tab-groups))
+    (egfx-browser--session-mark-dirty t)
+    (egfx-browser--refresh-all-chrome)
+    (length members)))
+
+(defun egfx-browser-group-archive-to-bookmarks (group-id &optional folder)
+  "Archive all tabs in GROUP-ID into hierarchical bookmark FOLDER and close them.
+FOLDER defaults to `\"Archived/<Group Title>\"'.  Returns saved bookmark count."
+  (interactive
+   (let* ((gid (egfx-browser--prompt-group-id "Archive group to bookmark folder: " t))
+          (cur-ttl (or (plist-get (egfx-browser--group-get gid) :title) "Group"))
+          (def-fld (format "Archived/%s" cur-ttl))
+          (fld (read-string "Target bookmark folder path: " def-fld)))
+     (list gid fld)))
+  (let* ((grp (egfx-browser--group-get group-id))
+         (_ (unless grp (user-error "Unknown tab group: %S" group-id)))
+         (ttl (or (plist-get grp :title) "Group"))
+         (dest (egfx-browser--store-normalize-folder
+                (if (and (stringp folder) (not (string-empty-p (string-trim folder))))
+                    folder
+                  (format "Archived/%s" ttl))))
+         (members (cl-remove-if-not
+                   (lambda (b)
+                     (equal (buffer-local-value 'egfx-browser--group-id b) group-id))
+                   (egfx-browser--ordered-tabs t)))
+         (saved 0))
+    (dolist (b members)
+      (when (buffer-live-p b)
+        (let* ((st (egfx-browser--tabs-buffer-snapshot b))
+               (u (or (plist-get st :url) ""))
+               (t0 (or (plist-get st :title) "")))
+          (when (and (not (plist-get st :private))
+                     (not (string-empty-p u))
+                     (not (string-prefix-p "about:" u)))
+            (egfx-browser-bookmark-add u (if (string-empty-p t0) u t0) dest "" "")
+            (cl-incf saved)))))
+    (egfx-browser-group-close group-id)
+    (when (called-interactively-p 'any)
+      (egfx-browser--notify "Archived group \"%s\" (%d tab%s) -> bookmark folder \"%s\""
+                            ttl saved (if (= saved 1) "" "s") dest))
+    saved))
+
+(defun egfx-browser--open-folder-entries-as-group (title bookmarks)
+  "Open BOOKMARKS list as a live colored tab group titled TITLE."
+  (let* ((grp (egfx-browser-group-create title nil))
+         (gid (plist-get grp :group-id))
+         (opened nil)
+         (first t))
+    (dolist (bm bookmarks)
+      (let ((u (plist-get bm :url)))
+        (when (and (stringp u) (not (string-empty-p u)))
+          (let ((buf (egfx-browser--open-with-options u :background (not first))))
+            (setq first nil)
+            (when (buffer-live-p buf)
+              (with-current-buffer buf
+                (setq egfx-browser--group-id gid
+                      egfx-browser--pinned nil
+                      egfx-browser--archived-earlier nil))
+              (push buf opened))))))
+    (egfx-browser--butler-prune-empty-groups)
+    (egfx-browser--session-mark-dirty t)
+    (egfx-browser--refresh-all-chrome)
+    (nreverse opened)))
+
+(defun egfx-browser-pinned-reset (&optional buffer)
+  "Navigate pinned BUFFER (default current) back to its anchored home URL."
+  (interactive)
+  (let ((buf (or buffer (egfx-browser--active-browser-buffer) (current-buffer))))
+    (unless (buffer-live-p buf)
+      (user-error "Browser buffer is not live"))
+    (with-current-buffer buf
+      (unless egfx-browser--pinned
+        (user-error "Current tab is not pinned"))
+      (let ((home (string-trim (or egfx-browser--pinned-home-url ""))))
+        (when (string-empty-p home)
+          (setq home (or egfx-browser--url "")
+                egfx-browser--pinned-home-url home))
+        (unless (equal home egfx-browser--url)
+          (egfx-browser-goto home))
+        home))))
+
+(defun egfx-browser-earlier-archive (&optional buffer)
+  "Move unpinned BUFFER (default current) into the `Earlier' drawer immediately."
+  (interactive)
+  (let ((buf (or buffer (egfx-browser--active-browser-buffer) (current-buffer))))
+    (unless (buffer-live-p buf)
+      (user-error "Browser buffer is not live"))
+    (with-current-buffer buf
+      (when egfx-browser--pinned
+        (user-error "Pinned Dock tabs cannot be moved to `Earlier'"))
+      (let* ((active-tabs (egfx-browser--ordered-tabs))
+             (idx (cl-position buf active-tabs))
+             (rest (delq buf (copy-sequence active-tabs)))
+             (next (and rest (nth (min (or idx 0) (1- (length rest))) rest))))
+        (when (and next (buffer-live-p next))
+          (dolist (w (get-buffer-window-list buf nil t))
+            (when (window-live-p w)
+              (set-window-buffer w next))))
+        (when (egfx-browser--canvas-of buf)
+          (egfx-browser--suspend-buffer buf))
+        (setq egfx-browser--archived-earlier t)))
+    (egfx-browser--butler-prune-empty-groups)
+    (egfx-browser--session-mark-dirty t)
+    (egfx-browser--refresh-all-chrome)
+    buf))
+
+(defun egfx-browser-earlier-restore (buffer)
+  "Restore BUFFER from the `Earlier' drawer into the active tab workspace."
+  (interactive
+   (let ((ebufs (egfx-browser--earlier-tabs)))
+     (unless ebufs (user-error "No tabs in `Earlier' drawer"))
+     (let* ((by-lbl (mapcar (lambda (b)
+                              (cons (or (and (not (string-empty-p (buffer-local-value 'egfx-browser--title b)))
+                                             (buffer-local-value 'egfx-browser--title b))
+                                        (buffer-local-value 'egfx-browser--url b)
+                                        (buffer-name b))
+                                    b))
+                            ebufs)))
+       (list (cdr (assoc (completing-read "Restore from Earlier: "
+                                          (mapcar #'car by-lbl) nil t)
+                         by-lbl))))))
+  (when (buffer-live-p buffer)
+    (egfx-browser--switch-browser-window-to buffer)))
+
+(defun egfx-browser-earlier-clear ()
+  "Close all tabs currently folded into the `Earlier' auto-archive drawer."
+  (interactive)
+  (let ((ebufs (copy-sequence (egfx-browser--earlier-tabs)))
+        (count 0))
+    (dolist (b ebufs)
+      (when (buffer-live-p b)
+        (kill-buffer b)
+        (cl-incf count)))
+    (when (> count 0)
+      (egfx-browser--session-mark-dirty t)
+      (egfx-browser--refresh-all-chrome))
+    (when (called-interactively-p 'any)
+      (message "Cleared %d tab(s) from Earlier drawer" count))
+    count))
 
 ;; ---------------------------------------------------------------------------
 ;; Public Tab & Session Commands
 ;; ---------------------------------------------------------------------------
 
+(defconst egfx-browser--chrome-layout-descriptions
+  '(("topbar"  . "Single-row uniform top tab bar (toggle sidebar anytime with v / s-b)")
+    ("sidebar" . "Collapsible full-height vertical sidebar open by default")
+    ("minimal" . "Minimal single-row address bar only (use Emacs tab-bar or V)"))
+  "Ordered alist of canonical chrome layout names and descriptions.")
+
+(defun egfx-browser-chrome-layout-set (layout)
+  "Switch `egfx-browser-chrome-layout' live to LAYOUT.
+LAYOUT is one of `topbar', `sidebar', or `minimal'."
+  (interactive
+   (progn
+     (egfx-browser--prefs-ensure-hydrated)
+     (let* ((cur (symbol-name (egfx-browser--effective-chrome-layout)))
+            (cands (mapcar #'car egfx-browser--chrome-layout-descriptions))
+            (table
+             (lambda (str pred action)
+               (if (eq action 'metadata)
+                   `(metadata
+                     (display-sort-function . identity)
+                     (cycle-sort-function . identity)
+                     (annotation-function
+                      . ,(lambda (cand)
+                           (let ((desc (cdr (assoc cand egfx-browser--chrome-layout-descriptions))))
+                             (format "  %s%s"
+                                     (or desc "")
+                                     (if (string= cand cur) " [current]" ""))))))
+                 (complete-with-action action cands str pred)))))
+       (list (intern
+              (completing-read
+               (format "Browser chrome layout (current: %s): " cur)
+               table nil t nil nil cur))))))
+  (unless (memq layout '(topbar sidebar minimal))
+    (user-error "Unknown chrome layout: %S (expected topbar, sidebar, or minimal)" layout))
+  (let ((saved (egfx-browser--pref-set 'egfx-browser-chrome-layout layout))
+        (leg (pcase layout ('sidebar 'sidebar) ('minimal 'none) (_ 'compact))))
+    (setq egfx-browser-tab-style leg)
+    (when (boundp 'egfx-browser--shell-sidebar-expanded)
+      (setq egfx-browser--shell-sidebar-expanded (eq layout 'sidebar)))
+    (when (egfx-browser--popover-live-p)
+      (egfx-browser--popover-close))
+    (when (and (not (eq layout 'sidebar)) (egfx-browser--sidebar-open-p))
+      (egfx-browser--tabs-quit-sidebar))
+    (egfx-browser--refresh-all-chrome)
+    (when (called-interactively-p 'any)
+      (egfx-browser--notify "Browser chrome layout set to %s [%s]"
+                            layout (if saved "saved" "session only")))
+    layout))
+
 (defconst egfx-browser--tab-style-descriptions
-  '(("compact" . "Safari compact single-bar (active tab expands with URL, default)")
-    ("fixed"   . "Fixed-width single-bar tabs (title only, zero switch jitter)")
-    ("sidebar" . "Arc/Zen collapsible vertical sidebar (v / s-b)")
-    ("popover" . "Centered floating child-frame tab card (v)")
-    ("none"    . "Minimal single-row address bar only"))
-  "Ordered alist of tab UI style names and descriptions for completion.")
+  '(("compact" . "Safari compact single-bar (legacy alias for topbar)")
+    ("fixed"   . "Fixed-width single-bar tabs (legacy alias for topbar)")
+    ("sidebar" . "Vertical sidebar open by default (legacy alias for sidebar)")
+    ("popover" . "Minimal bar + floating tab card (legacy alias for minimal)")
+    ("none"    . "Minimal single-row address bar only (legacy alias for minimal)"))
+  "Ordered alist of legacy tab UI style names and descriptions.")
 
 (defun egfx-browser-tab-style-set (style)
-  "Switch `egfx-browser-tab-style' live to STYLE across all open tabs.
-STYLE is one of `compact', `fixed', `sidebar', `popover', or `none'."
+  "Obsolete compatibility command; prefer `egfx-browser-chrome-layout-set'.
+Switch `egfx-browser-tab-style' live to STYLE across all open tabs."
   (interactive
    (progn
      (egfx-browser--prefs-ensure-hydrated)
@@ -1988,16 +2997,21 @@ STYLE is one of `compact', `fixed', `sidebar', `popover', or `none'."
                table nil t nil nil cur))))))
   (unless (memq style '(compact fixed sidebar popover none))
     (user-error "Unknown tab style: %S (expected compact, fixed, sidebar, popover, or none)" style))
-  (let ((saved (egfx-browser--pref-set 'egfx-browser-tab-style style)))
+  (let ((saved (egfx-browser--pref-set 'egfx-browser-tab-style style))
+        (lay (egfx-browser--chrome-layout-from-legacy style)))
+    (setq egfx-browser-chrome-layout lay)
+    (when (boundp 'egfx-browser--shell-sidebar-expanded)
+      (setq egfx-browser--shell-sidebar-expanded (eq lay 'sidebar)))
     (when (egfx-browser--popover-live-p)
       (egfx-browser--popover-close))
     (when (and (not (eq style 'sidebar)) (egfx-browser--sidebar-open-p))
       (egfx-browser--tabs-quit-sidebar))
     (egfx-browser--refresh-all-chrome)
     (when (called-interactively-p 'any)
-      (message "Browser tab style set to %s [%s]"
-               style (if saved "saved" "session only")))
+      (egfx-browser--notify "Browser tab style set to %s [%s]"
+                            style (if saved "saved" "session only")))
     style))
+(make-obsolete 'egfx-browser-tab-style-set 'egfx-browser-chrome-layout-set "0.8.0")
 
 (defun egfx-browser-undo-close ()
   "Reopen the most recently closed `egfx-browser' tab and return its buffer."
@@ -2051,18 +3065,21 @@ automatically when next displayed or reloaded."
       ok)))
 
 (defun egfx-browser-tabs ()
-  "Open or toggle the browser tabs UI according to `egfx-browser-tab-style'.
-In `popover', `compact', or `fixed' style when called interactively on a GUI
-frame, toggles the floating `child-frame' tab popover.  Otherwise opens or
-focuses the vertical `*Browser Tabs*' sidebar and returns its buffer."
+  "Open or toggle the browser tabs UI (EGAF Omni-Switcher or sidebar)."
   (interactive)
-  (if (and (called-interactively-p 'any)
-           (display-graphic-p)
-           (memq egfx-browser-tab-style '(popover compact fixed)))
-      (call-interactively #'egfx-browser-tabs-popover)
+  (cond
+   ((and (called-interactively-p 'any)
+         (fboundp 'egfx-browser--shell-active-p)
+         (egfx-browser--shell-active-p))
+    (egfx-browser--shell-sidebar-toggle t))
+   ((and (called-interactively-p 'any)
+         (display-graphic-p)
+         (memq egfx-browser-tab-style '(popover compact fixed)))
+    (call-interactively #'egfx-browser-tabs-popover))
+   (t
     (if (and (called-interactively-p 'any) (egfx-browser--sidebar-open-p))
         (egfx-browser--tabs-quit-sidebar)
-      (egfx-browser-sidebar-toggle t))))
+      (egfx-browser-sidebar-toggle t)))))
 
 (defun egfx-browser-tab-next ()
   "Switch to the next open `egfx-browser' tab in visual tab order."
@@ -2072,7 +3089,7 @@ focuses the vertical `*Browser Tabs*' sidebar and returns its buffer."
     (cond
      ((<= n 1)
       (when (called-interactively-p 'any)
-        (message "Only one browser tab open"))
+        (egfx-browser--notify "Only one browser tab open"))
       (car tabs))
      (t
       (let* ((cur (egfx-browser--active-browser-buffer))
@@ -2088,7 +3105,7 @@ focuses the vertical `*Browser Tabs*' sidebar and returns its buffer."
     (cond
      ((<= n 1)
       (when (called-interactively-p 'any)
-        (message "Only one browser tab open"))
+        (egfx-browser--notify "Only one browser tab open"))
       (car tabs))
      (t
       (let* ((cur (egfx-browser--active-browser-buffer))
@@ -2119,7 +3136,7 @@ focuses the vertical `*Browser Tabs*' sidebar and returns its buffer."
     (if target
         (egfx-browser--switch-browser-window-to target)
       (when (called-interactively-p 'any)
-        (message "No previously visited browser tab"))
+        (egfx-browser--notify "No previously visited browser tab"))
       nil)))
 
 (defun egfx-browser-switch-tab ()
@@ -2248,7 +3265,7 @@ manual local snapshots.  Return the number of saved tabs."
           (push e entries))))
     (let ((n (egfx-browser--store-session-save sname (nreverse entries))))
       (when (called-interactively-p 'any)
-        (message "Saved %d browser tab(s) to session \"%s\"" n sname))
+        (egfx-browser--notify "Saved %d browser tab(s) to session \"%s\"" n sname))
       n)))
 
 (defun egfx-browser--restore-session-entries (entries &optional background-only skip-existing)
@@ -2291,6 +3308,7 @@ non-nil, skip entries whose URL is already open in a live non-private tab."
                (buf (egfx-browser--open-restored-tab e (not is-active))))
           (when (buffer-live-p buf)
             (push buf restored))))
+      (egfx-browser--butler-hydrate-groups (egfx-browser--active-session))
       (egfx-browser--refresh-all-chrome)
       (egfx-browser--tabs-refresh-buffer)
       (nreverse restored))))
@@ -2331,8 +3349,9 @@ Returns the list of restored buffers."
         (if (not (equal sname cur-sid))
             (let ((restored (egfx-browser-session-switch sname)))
               (when (called-interactively-p 'any)
-                (message "Switched to session \"%s\" (%d tab(s), lazy background)"
-                         sname (length restored)))
+                (egfx-browser--notify "Switched to Space \"%s\" (%d tab%s)"
+                                      sname (length restored)
+                                      (if (= (length restored) 1) "" "s")))
               restored)
           (egfx-browser--active-session t)
           (let* ((live-before (and (fboundp 'egfx-browser--all-buffers)
@@ -2364,9 +3383,9 @@ Returns the list of restored buffers."
               (egfx-browser--start-page-refresh-all))
             (when (called-interactively-p 'any)
               (if restored
-                  (message "Restored %d tab(s) from session \"%s\" (lazy background)"
-                           (length restored) sname)
-                (message "All tabs from session \"%s\" are already open" sname)))
+                  (egfx-browser--notify "Restored %d tab(s) from session \"%s\" (lazy background)"
+                                        (length restored) sname)
+                (egfx-browser--notify "All tabs from session \"%s\" are already open" sname)))
             restored))))))
 
 (defun egfx-browser-session-list ()
@@ -2378,7 +3397,7 @@ Returns the list of restored buffers."
     names))
 
 (defun egfx-browser-session-delete (name)
-  "Delete saved browser session NAME."
+  "Delete saved browser session / Space NAME and dispose any warm tabs in it."
   (interactive
    (let ((names (egfx-browser--store-session-names)))
      (unless names
@@ -2391,14 +3410,27 @@ Returns the list of restored buffers."
        (list pick))))
   (when (string-empty-p (string-trim (or name "")))
     (user-error "Session name cannot be empty"))
-  (egfx-browser--store-session-delete name)
-  (when (and (equal name (bound-and-true-p egfx-browser--active-session-id))
-             (not (equal name "default")))
-    (setq egfx-browser--active-session-id "default")
-    (egfx-browser--refresh-lease))
-  (when (called-interactively-p 'any)
-    (message "Deleted session \"%s\"" name))
-  t)
+  (let ((was-active (equal name (bound-and-true-p egfx-browser--active-session-id))))
+    ;; Dispose any warm live buffers owned by the deleted Space.
+    (when (fboundp 'egfx-browser--all-buffers)
+      (let ((egfx-browser--switching-session t))
+        (dolist (b (copy-sequence (egfx-browser--all-buffers t)))
+          (when (and (buffer-live-p b)
+                     (not (buffer-local-value 'egfx-browser--private b))
+                     (equal (buffer-local-value 'egfx-browser--space-id b) name))
+            (kill-buffer b)))))
+    (when (boundp 'egfx-browser--space-last-buffer)
+      (remhash name egfx-browser--space-last-buffer))
+    (when (boundp 'egfx-browser--space-groups-cache)
+      (remhash name egfx-browser--space-groups-cache))
+    (when (boundp 'egfx-browser--space-split-secondary)
+      (remhash name egfx-browser--space-split-secondary))
+    (egfx-browser--store-session-delete name)
+    (when (and was-active (not (equal name "default")))
+      (egfx-browser-session-switch "default"))
+    (when (called-interactively-p 'any)
+      (egfx-browser--notify "Deleted Space \"%s\"" name))
+    t))
 
 (defun egfx-browser--on-first-tab-opened (buf)
   "Trigger one-shot startup session restore handling when first tab BUF opens.
@@ -2446,10 +3478,10 @@ the background while keeping BUF active."
                                              (egfx-browser--restore-session-entries saved t t)))
                                         (egfx-browser--session-mark-dirty t)
                                         (if restored
-                                            (message
+                                            (egfx-browser--notify
                                              "Restored %d tab(s) from session \"%s\" (lazy background)"
                                              (length restored) sid)
-                                          (message "Previous session tabs are already open"))))
+                                          (egfx-browser--notify "Previous session tabs are already open"))))
                                     anchor)))
                              (setq egfx-browser--session-toast-pending nil)
                              (unless (or shown (egfx-browser--session-toast-live-p))

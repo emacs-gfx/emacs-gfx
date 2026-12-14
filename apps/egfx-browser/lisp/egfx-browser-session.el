@@ -27,10 +27,13 @@
 (require 'egfx-browser-store)
 (require 'egfx-browser-privacy)
 
-(declare-function egfx-browser--all-buffers "egfx-browser-app" ())
+(declare-function egfx-browser--all-buffers "egfx-browser-app" (&optional all-spaces))
 (declare-function egfx-browser--active-browser-buffer "egfx-browser-app" ())
 (declare-function egfx-browser--buffer-session-entry "egfx-browser-app" (buffer active-p))
-(declare-function egfx-browser--ordered-tabs "egfx-browser-tabs" ())
+(declare-function egfx-browser--ordered-tabs "egfx-browser-tabs" (&optional include-earlier))
+(declare-function egfx-browser--switch-browser-window-to "egfx-browser-tabs" (buf))
+(declare-function egfx-browser--shell-sync "egfx-browser-shell" (&optional immediate))
+(declare-function egfx-browser--butler-hydrate-groups "egfx-browser-tabs" (session-id))
 (declare-function egfx-browser--restore-session-entries "egfx-browser-tabs"
                   (entries &optional background-only skip-existing))
 (declare-function egfx-browser--session-toast-live-p "egfx-browser-popup" ())
@@ -67,6 +70,7 @@
 (defvar egfx-browser--url)
 (defvar egfx-browser--scroll-x)
 (defvar egfx-browser--scroll-y)
+(defvar egfx-browser--split-secondary-buffer)
 
 ;; ---------------------------------------------------------------------------
 ;; Public Customization (zero `-mode' suffixes on non-mode variables)
@@ -100,12 +104,53 @@ inputs are always excluded, and private tabs never persist checkpoints."
   :type 'boolean
   :group 'egfx-browser)
 
+(defcustom egfx-browser-auto-project-space nil
+  "When non-nil, automatically switch browser Space to match Emacs `project.el'.
+Opening or invoking `egfx-browser' from a project buffer activates that
+project's dedicated Space (creating it lazily on first visit) while preserving
+isolated remote workspaces."
+  :type 'boolean
+  :group 'egfx-browser)
+
 ;; ---------------------------------------------------------------------------
-;; Buffer-Local Per-Tab Durable State
+;; Buffer-Local Per-Tab Durable State & Active Space Groups
 ;; ---------------------------------------------------------------------------
+
+(defvar egfx-browser--tab-groups nil
+  "Ordered list of `tab_groups' plists active in the current Space.")
+
+(defvar egfx-browser--space-last-buffer (make-hash-table :test #'equal)
+  "Map `SPACE-ID -> last active live buffer' for zero-reload Space switching.")
+
+(defvar egfx-browser--space-groups-cache (make-hash-table :test #'equal)
+  "Map `SPACE-ID -> tab-groups list' preserved across warm Space switches.")
+
+(defvar egfx-browser--space-split-secondary (make-hash-table :test #'equal)
+  "Map `SPACE-ID -> Split-View secondary buffer' preserved per Space.")
+
+(defvar egfx-browser--space-baseline-profile nil
+  "Saved global profile before entering a profile-bound Space.")
+
+(defvar egfx-browser--space-baseline-proxy :unset
+  "Saved global `egfx-browser-proxy' before entering a proxy-bound Space.")
+
+(defvar-local egfx-browser--space-id nil
+  "Space/session identifier owning this live browser buffer.")
 
 (defvar-local egfx-browser--tab-id nil
   "Stable durable identifier (`tab_<16hex>') for this browser buffer.")
+
+(defvar-local egfx-browser--parent-tab-id ""
+  "Durable `tab_id' of the parent tab from which this tab was opened, or \"\".")
+
+(defvar-local egfx-browser--group-id ""
+  "Group identifier (`grp_<16hex>') of this tab's stack/group, or \"\".")
+
+(defvar-local egfx-browser--pinned-home-url ""
+  "Home URL anchored when this tab was added to the Pinned Dock, or \"\".")
+
+(defvar-local egfx-browser--archived-earlier nil
+  "Non-nil when idle time-decay moved this tab into the `Earlier' drawer.")
 
 (defvar-local egfx-browser--scroll-ratio 0.0
   "Last reported normalized vertical scroll ratio (0.0..1.0).")
@@ -294,7 +339,15 @@ inputs are always excluded, and private tabs never persist checkpoints."
 (defun egfx-browser--active-session (&optional ensure)
   "Return active session ID; when ENSURE is non-nil, initialize and lease it."
   (when (and ensure (null egfx-browser--active-session-id))
-    (setq egfx-browser--active-session-id (egfx-browser--resolve-initial-session))
+    (let ((sid (egfx-browser--resolve-initial-session)))
+      (setq egfx-browser--active-session-id sid)
+      (dolist (g (ignore-errors (egfx-browser--store-groups-list sid)))
+        (unless (cl-find (plist-get g :group-id) egfx-browser--tab-groups
+                         :key (lambda (x) (plist-get x :group-id))
+                         :test #'equal)
+          (setq egfx-browser--tab-groups
+                (append egfx-browser--tab-groups (list g)))))
+      (ignore-errors (egfx-browser--apply-space-bindings sid)))
     (egfx-browser--refresh-lease)
     (egfx-browser--ensure-lease-timer))
   (or egfx-browser--active-session-id "default"))
@@ -337,15 +390,18 @@ sanitized slugs map back to the original SSH host specification."
         (cons host rsess)))))
 
 (defun egfx-browser--collect-session-entries (&optional session-id)
-  "Collect serializable v4 tab plists for all open non-private browser buffers.
+  "Collect serializable v4 tab plists for open non-private buffers in SESSION-ID.
 When SESSION-ID is local (not `remote:*'), excludes tabs carrying an isolated
 `remote-*' profile so remote host tabs never leak into local sessions."
   (let* ((sid (or session-id (egfx-browser--active-session)))
+         (egfx-browser--active-session-id sid)
          (remote-p (egfx-browser--store-remote-session-p sid))
-         (cur (and (fboundp 'egfx-browser--active-browser-buffer)
-                   (egfx-browser--active-browser-buffer)))
+         (cur (or (and (equal sid (or session-id sid))
+                       (gethash sid egfx-browser--space-last-buffer))
+                  (and (fboundp 'egfx-browser--active-browser-buffer)
+                       (egfx-browser--active-browser-buffer))))
          (bufs (if (fboundp 'egfx-browser--ordered-tabs)
-                   (egfx-browser--ordered-tabs)
+                   (egfx-browser--ordered-tabs t)
                  (egfx-browser--all-buffers)))
          (entries nil))
     (dolist (b bufs)
@@ -371,7 +427,11 @@ wipes the session."
   (when (timerp egfx-browser--session-dirty-timer)
     (cancel-timer egfx-browser--session-dirty-timer)
     (setq egfx-browser--session-dirty-timer nil))
-  (let* ((sid (or session-id (egfx-browser--active-session t)))
+  (let* ((cur-sid (egfx-browser--active-session t))
+         (sid (or session-id cur-sid))
+         (groups (if (equal sid cur-sid)
+                     egfx-browser--tab-groups
+                   (gethash sid egfx-browser--space-groups-cache)))
          (entries (egfx-browser--collect-session-entries sid))
          (eff-allow-empty (and (not egfx-browser--exiting-emacs)
                                (or allow-empty
@@ -386,6 +446,7 @@ wipes the session."
                              (egfx-browser--project-session-id)))
              (scope (egfx-browser--store-session-scope sid)))
         (ignore-errors
+          (egfx-browser--store-groups-sync sid groups)
           (egfx-browser--store-v4-sync-tabs
            sid entries act-tid scope (or (cdr proj-pair) "")))
         (egfx-browser--refresh-lease)
@@ -511,10 +572,225 @@ WebView is not mounted)."
 ;; Interactive First-Class Session Commands (Switch & Fork)
 ;; ---------------------------------------------------------------------------
 
+(defvar egfx-browser-active-profile)
+(defvar egfx-browser-proxy)
+
+(defun egfx-browser--apply-space-bindings (session-id)
+  "Apply Space 3-in-1 Profile and Proxy bindings configured for SESSION-ID."
+  (unless (egfx-browser--store-remote-session-p session-id)
+    (let* ((meta (egfx-browser--store-v4-ensure-session session-id))
+           (sprof (string-trim (or (plist-get meta :profile) "")))
+           (sprx (string-trim (or (plist-get meta :proxy) ""))))
+      (unless egfx-browser--space-baseline-profile
+        (setq egfx-browser--space-baseline-profile
+              (or (and (boundp 'egfx-browser-active-profile)
+                       egfx-browser-active-profile)
+                  "default")))
+      (when (eq egfx-browser--space-baseline-proxy :unset)
+        (setq egfx-browser--space-baseline-proxy
+              (and (boundp 'egfx-browser-proxy) egfx-browser-proxy)))
+      (let ((eff-prof (if (not (string-empty-p sprof))
+                          sprof
+                        (or egfx-browser--space-baseline-profile "default")))
+            (eff-prx (if (not (string-empty-p sprx))
+                         (if (string= sprx "direct") "direct" sprx)
+                       egfx-browser--space-baseline-proxy)))
+        (when (boundp 'egfx-browser-active-profile)
+          (setq egfx-browser-active-profile eff-prof)
+          (unless (string= eff-prof "default")
+            (ignore-errors (make-directory (egfx-browser--profile-dir-for eff-prof) t))))
+        (when (boundp 'egfx-browser-proxy)
+          (setq egfx-browser-proxy eff-prx))))))
+
+(defun egfx-browser-space-list ()
+  "Return ordered list of user-facing 3-in-1 Space plists."
+  (let* ((cur (egfx-browser--active-session t))
+         (v4 (egfx-browser--store-v4-list-sessions))
+         (live-remotes (and (fboundp 'egfx-browser--client-read-live-remotes)
+                            (ignore-errors (egfx-browser--client-read-live-remotes))))
+         (live-remote-ids (make-hash-table :test #'equal))
+         (by-id (make-hash-table :test #'equal))
+         (out nil))
+    (dolist (s v4)
+      (puthash (plist-get s :session-id) s by-id))
+    (unless (gethash "default" by-id)
+      (puthash "default"
+               (append (egfx-browser--store-v4-ensure-session "default" "Default" "global")
+                       (list :tab-count 0 :blocked-count 0))
+               by-id))
+    (unless (gethash cur by-id)
+      (puthash cur
+               (append (egfx-browser--store-v4-ensure-session cur cur)
+                       (list :tab-count 0 :blocked-count 0))
+               by-id))
+    (dolist (r live-remotes)
+      (let ((rsid (alist-get 'session_id r)))
+        (when (and (stringp rsid) (not (string-empty-p rsid)))
+          (puthash rsid t live-remote-ids)
+          (unless (gethash rsid by-id)
+            (puthash rsid
+                     (list :session-id rsid
+                           :label (or (alist-get 'host r) rsid)
+                           :scope "remote"
+                           :profile (or (alist-get 'profile r) "")
+                           :proxy (or (alist-get 'socks_proxy r) "remote")
+                           :color "#34d399"
+                           :tab-count 0
+                           :blocked-count 0)
+                     by-id)))))
+    (maphash
+     (lambda (sid rec)
+       (unless (or (egfx-browser--store-scratch-session-p sid)
+                   (and (string-prefix-p "remote:" sid)
+                        (not (equal sid cur))
+                        (not (gethash sid live-remote-ids))))
+         (let* ((raw-lbl (or (plist-get rec :label) sid))
+                (lbl (cond
+                      ((and (string= sid "default")
+                            (member raw-lbl '("default" "" "日常")))
+                       "Default")
+                      ((string-prefix-p "remote:" sid)
+                       (if (string-prefix-p "remote:" raw-lbl)
+                           (substring raw-lbl 7)
+                         raw-lbl))
+                      ((string-prefix-p "proj:" sid)
+                       (if (string-prefix-p "proj:" raw-lbl)
+                           (replace-regexp-in-string "-[0-9a-f]\\{6\\}\\'" ""
+                                                     (substring raw-lbl 5))
+                         raw-lbl))
+                      (t raw-lbl)))
+                (col (let ((c (or (plist-get rec :color) "")))
+                       (cond
+                        ((not (string-empty-p c)) c)
+                        ((string= sid "default") "#38bdf8")
+                        ((string-prefix-p "remote:" sid) "#34d399")
+                        ((string-prefix-p "proj:" sid) "#a78bfa")
+                        (t "#f59e0b")))))
+           (push (append (copy-sequence rec)
+                         (list :display-label lbl
+                               :display-color col
+                               :active (equal sid cur)))
+                 out))))
+     by-id)
+    (sort out
+          (lambda (a b)
+            (let ((sa (plist-get a :session-id))
+                  (sb (plist-get b :session-id)))
+              (cond
+               ((string= sa "default") t)
+               ((string= sb "default") nil)
+               ((and (not (string-prefix-p "remote:" sa))
+                     (string-prefix-p "remote:" sb))
+                t)
+               ((and (string-prefix-p "remote:" sa)
+                     (not (string-prefix-p "remote:" sb)))
+                nil)
+               (t (string< sa sb))))))))
+
+(cl-defun egfx-browser-space-configure (space-id &key label profile proxy color)
+  "Configure 3-in-1 Space SPACE-ID (`:label', `:profile', `:proxy', `:color').
+Applies immediately if SPACE-ID is the currently active Space."
+  (interactive
+   (let* ((cur (egfx-browser--active-session t))
+          (meta (egfx-browser--store-v4-ensure-session cur))
+          (lbl (read-string "Space label: " (or (plist-get meta :label) cur)))
+          (prof (read-string "Bound Cookie profile (empty = default): "
+                             (or (plist-get meta :profile) "")))
+          (prx (read-string "Bound proxy URL or \"direct\" (empty = global): "
+                            (or (plist-get meta :proxy) "")))
+          (col (read-string "Accent hex color (e.g. #38bdf8): "
+                            (or (plist-get meta :color) ""))))
+     (list cur :label lbl :profile prof :proxy prx :color col)))
+  (let ((rec (egfx-browser--store-space-configure
+              space-id :label label :profile profile :proxy proxy :color color)))
+    (when (equal (plist-get rec :session-id) (egfx-browser--active-session))
+      (egfx-browser--apply-space-bindings (plist-get rec :session-id))
+      (when (fboundp 'egfx-browser--refresh-all-chrome)
+        (egfx-browser--refresh-all-chrome)))
+    rec))
+
+(defun egfx-browser-space-create (name &optional profile proxy color)
+  "Create and switch to a new 3-in-1 browser Space NAME.
+Optional PROFILE isolates cookies/logins and PROXY sets per-Space routing."
+  (interactive
+   (let* ((nm (string-trim (read-string "New Space name (e.g. work, research): ")))
+          (slug (string-trim (replace-regexp-in-string "[^A-Za-z0-9_-]+" "-" (downcase nm))
+                             "[-_]+" "[-_]+"))
+          (def-prof (if (and (not (string-empty-p slug))
+                             (string-match-p "\\`[A-Za-z0-9]" slug))
+                        slug
+                      (format "space-%04x" (mod (abs (sxhash-equal nm)) 65536))))
+          (prof (when (not (string-empty-p nm))
+                  (string-trim
+                   (read-string (format "Cookie profile for \"%s\" (RET for isolated \"%s\", \"default\" to share): "
+                                        nm def-prof)
+                                nil nil def-prof))))
+          (prx (when (not (string-empty-p nm))
+                 (string-trim
+                  (read-string "Optional proxy URL (empty = inherit global): ")))))
+     (list nm prof prx nil)))
+  (let* ((raw (string-trim (or name "")))
+         (sid (downcase (replace-regexp-in-string "[ \t/]+" "-" raw))))
+    (when (string-empty-p sid)
+      (user-error "Space name cannot be empty"))
+    (when (egfx-browser--store-remote-session-p sid)
+      (user-error "Space prefix \"remote:\" is reserved for remote hosts"))
+    (egfx-browser--store-v4-ensure-session sid raw "named" "")
+    (egfx-browser--store-space-configure
+     sid
+     :label raw
+     :profile (if (equal profile "default") "" (or profile ""))
+     :proxy (or proxy "")
+     :color (or color ""))
+    (egfx-browser-space-switch sid)
+    (egfx-browser--refresh-all-chrome)
+    sid))
+
+(defun egfx-browser-space-switch (&optional space-id)
+  "Switch active browser Space (Tabs + Cookie Profile + Route) to SPACE-ID."
+  (interactive
+   (let* ((spaces (egfx-browser-space-list))
+          (cur (egfx-browser--active-session t))
+          (by-choice (make-hash-table :test #'equal))
+          (choices nil))
+     (dolist (s spaces)
+       (let* ((sid (plist-get s :session-id))
+              (lbl (plist-get s :display-label))
+              (prof (plist-get s :profile))
+              (prx (plist-get s :proxy))
+              (tag (format "%s (%s%s%s)"
+                           lbl sid
+                           (if (and (stringp prof) (not (string-empty-p prof)))
+                               (format " · profile:%s" prof) "")
+                           (if (and (stringp prx) (not (string-empty-p prx)))
+                               (format " · route:%s" prx) ""))))
+         (puthash tag sid by-choice)
+         (puthash sid sid by-choice)
+         (push tag choices)))
+     (let* ((pick (completing-read "Switch Space: " (nreverse choices) nil nil nil nil cur))
+            (resolved (or (gethash pick by-choice) (string-trim pick))))
+       (list (if (string-empty-p resolved) cur resolved)))))
+  (egfx-browser-session-switch space-id))
+
+(defun egfx-browser--maybe-follow-project-space (&optional dir)
+  "Switch to DIR's project Space when `egfx-browser-auto-project-space' is set."
+  (when (and egfx-browser-auto-project-space
+             (not egfx-browser--switching-session)
+             (not (egfx-browser--store-remote-session-p (egfx-browser--active-session))))
+    (when-let* ((pair (egfx-browser--project-session-id dir))
+                (psid (car pair))
+                (proot (cdr pair)))
+      (unless (equal psid (egfx-browser--active-session))
+        (let ((lbl (file-name-nondirectory (directory-file-name proot))))
+          (egfx-browser--store-v4-ensure-session psid lbl "project" proot)
+          (egfx-browser-session-switch psid))))))
+
 (defun egfx-browser-session-switch (&optional session-id)
-  "Switch this Emacs client to SESSION-ID, swapping open browser tabs cleanly.
-Flushes the current session to SQLite WAL, unloads current non-private tabs,
-updates this client's lease, and lazily restores SESSION-ID's tabs.
+  "Switch this Emacs client to Space / SESSION-ID with zero-reload preservation.
+Keeps outgoing Space tabs and live WebViews warm in memory (automatically
+idle-suspended after `egfx-browser-auto-suspend-minutes'), flushes a crash-safe
+WAL snapshot, and swaps immediately to warm live tabs if SESSION-ID was already
+visited in this Emacs session, or lazily restores from SQLite on first visit.
 When called interactively with a federated remote workspace (`remote:<host>'),
 delegates to `egfx-browser-remote-connect' so isolated cookie/storage vaults,
 tunnel transport, and Mesh node focus are established automatically."
@@ -546,21 +822,42 @@ tunnel transport, and Mesh node focus are established automatically."
                                (car rem-target) nil (cdr rem-target))
       (let* ((prev (egfx-browser--active-session t))
              (bwin (and (fboundp 'egfx-browser--target-browser-window)
-                        (egfx-browser--target-browser-window))))
+                        (egfx-browser--target-browser-window)))
+             (prev-cur (and (fboundp 'egfx-browser--active-browser-buffer)
+                            (egfx-browser--active-browser-buffer))))
         (unless (equal target prev)
+          ;; Remember outgoing Space's active tab, tab groups, and Split-View pane
+          ;; while keeping every live buffer & WebView warm in memory (zero reload!).
+          (when (and (buffer-live-p prev-cur)
+                     (not (buffer-local-value 'egfx-browser--private prev-cur)))
+            (puthash prev prev-cur egfx-browser--space-last-buffer))
+          (puthash prev egfx-browser--tab-groups egfx-browser--space-groups-cache)
+          (when (boundp 'egfx-browser--split-secondary-buffer)
+            (puthash prev egfx-browser--split-secondary-buffer
+                     egfx-browser--space-split-secondary)
+            (setq egfx-browser--split-secondary-buffer nil))
           ;; Flush open tabs of PREV without wiping PREV's on-disk snapshot when
           ;; zero buffers are currently mounted.
           (let ((egfx-browser--switching-session t))
             (egfx-browser--session-flush-now prev)))
         (let ((egfx-browser--switching-session t))
-          (dolist (b (copy-sequence (egfx-browser--all-buffers)))
-            (when (and (buffer-live-p b)
-                       (not (buffer-local-value 'egfx-browser--private b)))
-              (kill-buffer b)))
           (setq egfx-browser--active-session-id target
                 egfx-browser--startup-session-checked t)
           (egfx-browser--store-v4-ensure-session
            target target (egfx-browser--store-session-scope target))
+          (egfx-browser--apply-space-bindings target)
+          (setq egfx-browser--tab-groups
+                (or (gethash target egfx-browser--space-groups-cache)
+                    (egfx-browser--store-groups-list target)))
+          (when (boundp 'egfx-browser--split-secondary-buffer)
+            (let ((saved-sec (gethash target egfx-browser--space-split-secondary)))
+              (setq egfx-browser--split-secondary-buffer
+                    (and (bufferp saved-sec)
+                         (buffer-live-p saved-sec)
+                         (equal (buffer-local-value 'egfx-browser--space-id saved-sec) target)
+                         saved-sec))))
+          (when (fboundp 'egfx-browser--butler-hydrate-groups)
+            (egfx-browser--butler-hydrate-groups target))
           (when (and rem-target
                      (fboundp 'egfx-browser--preload-local-remote-vaults))
             (let* ((slug (car (split-string (substring target 7) ":")))
@@ -570,17 +867,42 @@ tunnel transport, and Mesh node focus are established automatically."
               (ignore-errors (egfx-browser--preload-local-remote-vaults target pdir))))
           (egfx-browser--refresh-lease)
           (egfx-browser--ensure-lease-timer)
-          (let* ((entries (egfx-browser--store-session-load target))
-                 (restored (when entries
-                             (egfx-browser--restore-session-entries entries nil nil))))
+          (let* ((warm (cl-remove-if
+                        (lambda (b) (buffer-local-value 'egfx-browser--private b))
+                        (if (fboundp 'egfx-browser--ordered-tabs)
+                            (egfx-browser--ordered-tabs t)
+                          (egfx-browser--all-buffers))))
+                 (restored nil)
+                 (reused-p nil))
+            (if warm
+                ;; Instant zero-reload switch to warm live buffers in TARGET!
+                (let* ((last-b (gethash target egfx-browser--space-last-buffer))
+                       (pick (if (and (buffer-live-p last-b) (memq last-b warm))
+                                 last-b
+                               (car warm))))
+                  (setq restored warm
+                        reused-p t)
+                  (when (buffer-live-p pick)
+                    (cond
+                     ((fboundp 'egfx-browser--switch-browser-window-to)
+                      (egfx-browser--switch-browser-window-to pick))
+                     ((window-live-p bwin)
+                      (set-window-buffer bwin pick)))))
+              ;; First visit to TARGET in this Emacs session: cold-restore lazily from SQLite.
+              (let ((entries (egfx-browser--store-session-load target)))
+                (when entries
+                  (setq restored (egfx-browser--restore-session-entries entries nil nil)))))
             (egfx-browser--drain-offline-queue target)
-            (when (and (called-interactively-p 'any)
-                       (not noninteractive)
+            ;; On interactive GUI Emacs, switching to a brand-new empty Space opens
+            ;; a clean Start Page inside TARGET instead of leaving PREV's page visible.
+            (when (and (not noninteractive)
                        (null restored)
                        (window-live-p bwin)
                        (fboundp 'egfx-browser-open))
               (with-selected-window bwin
-                (ignore-errors (egfx-browser-open egfx-browser-home-url))))
+                (let ((fresh (ignore-errors (egfx-browser-open egfx-browser-home-url))))
+                  (when (buffer-live-p fresh)
+                    (setq restored (list fresh))))))
             (when (fboundp 'egfx-browser--client-on-session-switched)
               (ignore-errors (egfx-browser--client-on-session-switched target)))
             (when (and (not egfx-browser--syncing-mesh-node)
@@ -592,13 +914,17 @@ tunnel transport, and Mesh node focus are established automatically."
                              (not (equal (egfx-mesh-current-node) "local")))
                     (ignore-errors (egfx-mesh-set-active-node "local"))))))
             (egfx-browser--refresh-all-chrome)
+            (when (fboundp 'egfx-browser--shell-sync)
+              (egfx-browser--shell-sync t))
             (egfx-browser--tabs-refresh-buffer)
             (when (fboundp 'egfx-browser--start-page-refresh-all)
               (egfx-browser--start-page-refresh-all))
             (when (called-interactively-p 'any)
-              (message "Switched to session \"%s\" (%d tab%s)"
-                       target (length restored)
-                       (if (= (length restored) 1) "" "s")))
+              (egfx-browser--notify
+               "Switched to Space \"%s\" (%d tab%s%s)"
+               target (length restored)
+               (if (= (length restored) 1) "" "s")
+               (if reused-p ", instant" "")))
             restored))))))
 
 (defun egfx-browser-session-fork (&optional new-name)
@@ -628,7 +954,9 @@ Emacs client to NEW-NAME immediately."
         (when (and (buffer-live-p b)
                    (not (buffer-local-value 'egfx-browser--private b)))
           (with-current-buffer b
-            (setq egfx-browser--tab-id (egfx-browser--store-gen-id "tab"))))))
+            (setq egfx-browser--tab-id (egfx-browser--store-gen-id "tab")
+                  egfx-browser--space-id dst)))))
+    (remhash src egfx-browser--space-last-buffer)
     (setq egfx-browser--active-session-id dst
           egfx-browser--startup-session-checked t)
     (egfx-browser--store-v4-ensure-session dst dst "named" "" src)
@@ -638,8 +966,8 @@ Emacs client to NEW-NAME immediately."
       (egfx-browser--refresh-all-chrome)
       (egfx-browser--tabs-refresh-buffer)
       (when (called-interactively-p 'any)
-        (message "Forked session \"%s\" -> \"%s\" (%d live tab%s kept)"
-                 src dst count (if (= count 1) "" "s")))
+        (egfx-browser--notify "Forked Space \"%s\" -> \"%s\" (%d live tab%s kept)"
+                              src dst count (if (= count 1) "" "s")))
       dst)))
 
 (defun egfx-browser--session-pre-kill-query ()
@@ -649,7 +977,7 @@ Emacs client to NEW-NAME immediately."
   t)
 
 (defun egfx-browser--session-on-kill-emacs ()
-  "Flush active session snapshot and lease on exit (signal-handler safe).
+  "Flush all warm Spaces' snapshots and lease on exit (signal-handler safe).
 Never calls `accept-process-output' because macOS Cocoa `SIGTERM' runs
 `kill-emacs-hook' inside `_sigtramp', where re-entering `NSApplication' hangs.
 Ephemeral `scratch-<pid>' isolation sessions are removed cleanly on exit
@@ -664,10 +992,23 @@ instead of persisting stale entries into SQLite."
       (ignore-errors (egfx-browser--store-session-delete cur-sid)))
      ((and egfx-browser-auto-save-session
            (fboundp 'egfx-browser--all-buffers)
-           (egfx-browser--all-buffers))
-      (let ((egfx-browser--switching-session nil))
-        (ignore-errors
-          (egfx-browser--session-flush-now (egfx-browser--active-session t)))))))
+           (egfx-browser--all-buffers t))
+      (let ((egfx-browser--switching-session nil)
+            (sids nil))
+        (dolist (b (egfx-browser--all-buffers t))
+          (when (and (buffer-live-p b)
+                     (not (buffer-local-value 'egfx-browser--private b)))
+            (let ((bsid (or (buffer-local-value 'egfx-browser--space-id b)
+                            cur-sid "default")))
+              (unless (or (member bsid sids)
+                          (egfx-browser--store-scratch-session-p bsid))
+                (push bsid sids)))))
+        (when (and cur-sid
+                   (not (member cur-sid sids))
+                   (not (egfx-browser--store-scratch-session-p cur-sid)))
+          (push cur-sid sids))
+        (dolist (sid sids)
+          (ignore-errors (egfx-browser--session-flush-now sid)))))))
   (when egfx-browser--client-id
     (ignore-errors
       (egfx-browser--store-v4-remove-lease egfx-browser--client-id))))

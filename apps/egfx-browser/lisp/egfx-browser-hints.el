@@ -455,7 +455,8 @@ return JSON.stringify(out);
                       (egfx-browser--open-with-options
                        href :background t
                        :private egfx-browser--private
-                       :profile-name egfx-browser--profile-name)
+                       :profile-name egfx-browser--profile-name
+                       :parent-buffer (current-buffer))
                       (egfx-browser--notify "Opened in background: %s" href))
                   (egfx-browser--notify "Hint [%s] has no target URL" (upcase label))))
                ('yank
