@@ -12,7 +12,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-darwin-arm64.dylib"
           ],
-          "sha256": "2fed59beeadfa378e9298a8438d1ded877249d18316facd1b25921cb5ff0dc22",
+          "sha256": "79a32f2791618b8dd576b34121383dcd2d6c11fc64dba6326921aad33092c4e6",
           "size": 350792
         },
         "darwin-x86_64": {
@@ -20,7 +20,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-darwin-x86_64.dylib"
           ],
-          "sha256": "9600065bea18896729462307cd01c69fd53ef672a7bc980c3e39501bc29b1e2b",
+          "sha256": "aa5f6fd0fdee965f674c1a589443fae7b815e98629736280b40338692606c372",
           "size": 328224
         },
         "linux-arm64": {
@@ -28,7 +28,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-linux-arm64.so"
           ],
-          "sha256": "5019c4eb933dafcaac313c30ededd4e9ce9c159aad043418ce30ae29638be226",
+          "sha256": "414682616e3434b5dc178c19c3aa39504fe8b0b2529fa54adda627d0d409d634",
           "size": 279368
         },
         "linux-x86_64": {
@@ -36,16 +36,16 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-linux-x86_64.so"
           ],
-          "sha256": "278d5b3a93abb4fa4b1dc6fed8a505850c4f88e327aba568ab4fec21ee821397",
-          "size": 220680
+          "sha256": "25d6358723b439b2245fc9ea63a8bbce5114955081d555d56711fea4e8486d08",
+          "size": 224776
         },
         "windows-x86_64": {
           "file": "egfx-browser-webview-v2-windows-x86_64.dll",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-windows-x86_64.dll"
           ],
-          "sha256": "fd30fbc7c6ceefb6d970685fb9663bd02ac09f15368d68278809010d7805c204",
-          "size": 318709
+          "sha256": "f97ffc83899b607640aae5528f65155e7b7f3953cfc47a32b648f707e96048dd",
+          "size": 321781
         }
       }
     }
