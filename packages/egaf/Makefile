@@ -9,7 +9,8 @@ SOURCES = lisp/egaf-signal.el lisp/egaf-store.el lisp/egaf-async.el \
           lisp/egaf-scene.el lisp/egaf-runtime.el lisp/egaf-headless.el \
           lisp/egaf-widgets.el lisp/egaf-dom.el lisp/egaf-emacs.el \
           lisp/egaf-scaffold.el lisp/egaf-gallery.el egaf.el \
-          examples/egaf-demo-org-lens.el
+          examples/egaf-demo-org-lens.el \
+          examples/egaf-demo-playbook.el
 
 -include ../../mk/package.mk
 

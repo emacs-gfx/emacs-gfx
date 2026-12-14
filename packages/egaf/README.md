@@ -115,6 +115,7 @@ make -C egfx/native
 
 ## Documentation & Runnable Examples
 
+- 7-stage Elisp ↔ 120 FPS GPU interactive playbook & target workbench: [`examples/egaf-demo-playbook.el`](examples/egaf-demo-playbook.el) (`M-x egaf-demo-playbook`, `M-x egaf-demo-playbook-run-all`, `M-x egaf-demo-studio`)
 - Self-contained Live Org Table ↔ GPU Lens demo: [`examples/egaf-demo-org-lens.el`](examples/egaf-demo-org-lens.el) (`M-x egaf-demo-org-lens-sample`, `M-x egaf-demo-org-lens`, `M-x egaf-demo-org-lens-inline`)
 - Online manual: [https://emacs-gfx.github.io/egaf/](https://emacs-gfx.github.io/egaf/)
 - Developer guide: [`docs/building-egaf-apps.md`](https://github.com/emacs-gfx/emacs-gfx/blob/main/docs/building-egaf-apps.md)

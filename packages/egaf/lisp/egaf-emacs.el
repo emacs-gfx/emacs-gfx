@@ -268,8 +268,8 @@ such as `<open>', `<menu>', `<find>', or `<help>'."
 Ideal for embedding live cards, charts, or controls inside Org or Markdown."
   (let ((buf (or buffer (current-buffer))))
     (with-current-buffer buf
-      (let ((cw (if (display-graphic-p) (max 6 (frame-char-width)) 9))
-            (lh (if (display-graphic-p) (max 12 (line-pixel-height)) 18)))
+      (let ((cw (if (display-graphic-p) (max 4 (frame-char-width)) 9))
+            (lh (if (display-graphic-p) (max 8 (frame-char-height)) 18)))
         (egaf-mount :buffer buf :in 'point
                     :columns columns :rows rows
                     :width (* columns cw) :height (* rows lh)

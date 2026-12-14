@@ -76,6 +76,7 @@ make -C egfx/native
 
 ## 参考文档与可运行示例
 
+- 7 阶递进 Elisp ↔ 120 FPS GPU 交互剧本与靶场应用：[`examples/egaf-demo-playbook.el`](examples/egaf-demo-playbook.el)（`M-x egaf-demo-playbook`、`M-x egaf-demo-playbook-run-all`、`M-x egaf-demo-studio`）
 - 单文件活体双向 Org 表格 ↔ GPU 透镜示例：[`examples/egaf-demo-org-lens.el`](examples/egaf-demo-org-lens.el)（`M-x egaf-demo-org-lens-sample`、`M-x egaf-demo-org-lens`、`M-x egaf-demo-org-lens-inline`）
 - 中文手册：[https://emacs-gfx.github.io/zh-cn/egaf/](https://emacs-gfx.github.io/zh-cn/egaf/)
 - 开发指南（英文）：[`docs/building-egaf-apps.md`](https://github.com/emacs-gfx/emacs-gfx/blob/main/docs/building-egaf-apps.md)

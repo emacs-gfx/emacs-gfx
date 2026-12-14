@@ -2765,10 +2765,16 @@ set `buffer-read-only', or hijack `face-remapping-alist' on the host document."
             (goto-char mount-pt)
             (setq app
                   (egaf-mount-inline
-                   :buffer buf :columns 40 :rows 4 :palette 'emacs
+                   :buffer buf :columns 40 :rows 3 :palette 'emacs
                    :state '(:n 1)
                    :render (lambda (a _st _vw _vh)
-                             (egaf-text (format "Inline Card %d" (egaf-get a :n 0))))))
+                             (egaf-box :id 'inl-root :width 'fill :height 'fill
+                               (egaf-text (format "Inline Card %d" (egaf-get a :n 0)))))))
+            ;; Compact inline cards (< 120px tall, e.g. 3 rows = 54px) must lay out
+            ;; at their true compact height without being clamped up to 120px!
+            (let ((rr (egaf-layout-rect app 'inl-root)))
+              (should rr)
+              (should (< (nth 3 rr) 90.0)))
             (egaf-dom-ensure-synced app)
             (egaf-set app :n 2)
             (egaf-dom-ensure-synced app)
@@ -2928,6 +2934,189 @@ row insertion write-back, 500px responsive toolbar wrap, and inline Org card."
       (when (and inline-app (egaf-live-p inline-app)) (egaf-unmount inline-app))
       (when (buffer-live-p lens-buf) (kill-buffer lens-buf))
       (when (buffer-live-p org-buf) (kill-buffer org-buf)))))
+
+(ert-deftest egaf-test-demo-playbook-seven-stages-and-responsive ()
+  "Verify `egaf-demo-playbook' executes all 7 Elisp x 120 FPS GPU stages cleanly,
+supports real pointer clicks across tabs, toolbar buttons, scrub slider, inline
+1-char atomic card, and custom user HUD, wraps cleanly at 500px, and resets."
+  (require 'egaf-demo-playbook)
+  (let ((egfx-default-backend 'mock)
+        (egaf-motion-enabled nil)
+        (orig-canvas (symbol-function 'egfx-canvas))
+        (cv-cbs (make-hash-table :test #'eq))
+        (pbuf nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'egfx-canvas)
+                   (lambda (&rest args)
+                     (let ((cv (apply orig-canvas args)))
+                       (puthash cv
+                                (list :down (plist-get args :on-pointer-down)
+                                      :up (plist-get args :on-pointer-up)
+                                      :click (plist-get args :on-click)
+                                      :resize (plist-get args :on-resize))
+                                cv-cbs)
+                       cv))))
+          (setq pbuf (egaf-demo-playbook 'mock))
+          (should (buffer-live-p pbuf))
+          (with-current-buffer pbuf
+            (should (null org-confirm-babel-evaluate)))
+
+          (cl-flet ((click-app (target-app id &optional frac)
+                      (let* ((r (egaf-layout-rect target-app id))
+                             (cv (egaf-canvas-of target-app))
+                             (cbs (and cv (gethash cv cv-cbs))))
+                        (should (and r cbs))
+                        (let ((cx (+ (nth 0 r) (* (or frac 0.5) (nth 2 r))))
+                              (cy (+ (nth 1 r) (* 0.5 (nth 3 r)))))
+                          (funcall (plist-get cbs :down)
+                                   (list :type 'pointer-down :button 'left :x cx :y cy))
+                          (funcall (plist-get cbs :up)
+                                   (list :type 'pointer-up :button 'left :x cx :y cy))
+                          (funcall (plist-get cbs :click)
+                                   (list :type 'click :button 'left :x cx :y cy))))))
+
+            ;; Stage 1: Headless boot + RPC mutation -> zero-loss 120 FPS GUI promotion
+            (with-current-buffer pbuf
+              (goto-char (point-min))
+              (search-forward "#+NAME: stage1-headless")
+              (forward-line 1)
+              (org-babel-execute-src-block))
+            (let ((s1a (egaf-app-query 'egaf-demo-studio :summary)))
+              (should (eq (plist-get s1a :headless) t))
+              (should (= (plist-get s1a :count) 7)))
+            (with-current-buffer pbuf
+              (goto-char (point-min))
+              (search-forward "#+NAME: stage1-promote")
+              (forward-line 1)
+              (org-babel-execute-src-block))
+            (let ((s1b (egaf-app-query 'egaf-demo-studio :summary)))
+              (should (null (plist-get s1b :headless)))
+              (should (= (plist-get s1b :count) 7))
+              (should (cl-find "WGSL Raymarcher"
+                               (egaf-app-query 'egaf-demo-studio :tasks)
+                               :key (lambda (r) (plist-get r :name))
+                               :test #'equal)))
+
+            ;; Stage 2: Org table <-> GPU bidirectional pipe + 1-char atomic inline card
+            (let ((s2b (with-current-buffer pbuf
+                         (goto-char (point-min))
+                         (search-forward "#+NAME: stage2-send-org")
+                         (forward-line 1)
+                         (org-babel-execute-src-block)
+                         (search-forward "#+NAME: stage2-pull-org")
+                         (forward-line 1)
+                         (org-babel-execute-src-block))))
+              ;; Exported Org table cells must be clean property-free strings!
+              (should-not (string-match-p "#(" (format "%S" s2b))))
+            (with-current-buffer pbuf
+              (goto-char (point-min))
+              (search-forward "#+NAME: stage2-inline")
+              (forward-line 1)
+              (org-babel-execute-src-block))
+            (with-current-buffer pbuf
+              (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
+                (should (string-match-p "| Metal Command Queue | gpu   |[ \t]+95 | Active" txt)))
+              ;; Verify 1-char atomic pixel-box overlay at `stage2-inline-slot'
+              (save-excursion
+                (goto-char (point-min))
+                (search-forward "#+NAME: stage2-inline-slot")
+                (forward-line 1)
+                (let ((ov (cl-find-if (lambda (o)
+                                        (eq (car-safe (overlay-get o 'display)) 'space))
+                                      (overlays-in (point) (min (point-max) (+ (point) 4))))))
+                  (should (overlayp ov))
+                  (should (= (- (overlay-end ov) (overlay-start ov)) 1))
+                  ;; Deleting the single placeholder char evaporates the inline card cleanly!
+                  (delete-region (overlay-start ov) (overlay-end ov))
+                  (should-not (cl-find-if (lambda (o)
+                                            (eq (car-safe (overlay-get o 'display)) 'space))
+                                          (overlays-in (point) (min (point-max) (+ (point) 4))))))))
+
+            ;; Stage 3: Spatial Buffer pure-Elisp text surgery (`flush-lines' + `reverse-region')
+            (egaf-demo-playbook-run-stage 3)
+            (let ((names (mapcar (lambda (r) (plist-get r :name))
+                                 (egaf-dom-items 'tasks 'egaf-demo-studio))))
+              (should (equal names '("OKLCH Face Synth"
+                                     "Spatial Span Tree"
+                                     "Metal Command Queue"))))
+            (with-current-buffer "*egaf-demo-studio*"
+              (egaf-dom-goto-collection 'tasks)
+              (should (equal (plist-get (egaf-dom-object-at) :name) "OKLCH Face Synth")))
+
+            ;; Stage 4: UI geometry introspection & zero-focus-steal automation
+            (with-current-buffer pbuf
+              (egaf-demo-playbook-run-stage 4)
+              (should (eq (current-buffer) pbuf)))
+            (should (consp egaf-demo-playbook--last-watch))
+            (should (>= (length (egaf-app-nodes 'egaf-demo-studio)) 10))
+
+            ;; Stage 5: Non-invasive user action/query, AOP hook, and clickable GPU HUD
+            (egaf-demo-playbook-run-stage 5)
+            (let ((app (egaf-app-find 'egaf-demo-studio))
+                  (hot (egaf-app-query 'egaf-demo-studio :hot-stages 80)))
+              (should (= (length hot) 3))
+              (should (equal (plist-get (car egaf-demo-playbook--audit-log) :action)
+                             :rebalance-loads))
+              (should (egaf-layout-rect app 'studio-user-hud))
+              ;; Real pointer click on floating user HUD dismisses `:user-hud' overlay!
+              (click-app app 'studio-user-hud)
+              (should-not (egaf-layout-rect app 'studio-user-hud)))
+
+            ;; Stage 6: Live component hot-swap, aesthetic morph & 4-bar O(1) GPU patch
+            (let ((s6 (read (egaf-demo-playbook-run-stage 6))))
+              (should (eq (plist-get s6 :aesthetic) 'brutalist))
+              (should (= (plist-get s6 :o1-patched-bars) 4)))
+
+            ;; Stage 7: Cross-surface Lisp pipeline + zero-disk `egfx-snapshot' report
+            (egaf-demo-playbook-run-stage 7)
+            (let ((rep (get-buffer "*EGAF Pipeline Report*")))
+              (should (buffer-live-p rep))
+              (with-current-buffer rep
+                (should (string-match-p "Automated GPU Pipeline Snapshot" (buffer-string)))
+                (let ((pos (text-property-not-all (point-min) (point-max) 'display nil)))
+                  (should pos)
+                  (should (eq (car-safe (get-text-property pos 'display)) 'image)))))
+
+            ;; Real GPU pointer interactions & 500px narrow split-window toolbar wrap
+            (let ((app (egaf-app-find 'egaf-demo-studio)))
+              (click-app app 'studio-tabs-gpu)
+              (should (eq (egaf-get app :tab) 'gpu))
+              (click-app app 'studio-tabs-all)
+              (should (eq (egaf-get app :tab) 'all))
+              (click-app app 'studio-btn-add)
+              (should (= (length (egaf-get app :items)) 4))
+              (click-app app 'studio-load-slider 0.5)
+              (let* ((sel (egaf-get app :selected))
+                     (row (cl-find sel (egaf-get app :items)
+                                   :key (lambda (r) (plist-get r :id)))))
+                (should (= (plist-get row :load) 50)))
+              (let* ((cv (egaf-canvas-of app))
+                     (cbs (gethash cv cv-cbs)))
+                (egfx-configure cv :width 500 :height 720)
+                (when (functionp (plist-get cbs :resize))
+                  (funcall (plist-get cbs :resize) cv 500 720)))
+              (let ((r-add (egaf-layout-rect app 'studio-btn-add))
+                    (r-tabs (egaf-layout-rect app 'studio-tabs)))
+                (should (and r-add r-tabs))
+                (should (>= (nth 1 r-add) (+ (nth 1 r-tabs) (nth 3 r-tabs))))))
+
+            ;; Clean reset back to baseline
+            (egaf-demo-playbook-reset)
+            (let ((app (egaf-app-find 'egaf-demo-studio)))
+              (should (= (length (egaf-get app :items)) 6))
+              (should (null egaf-demo-playbook--audit-log))
+              (should-not (memq #'egaf-demo-playbook--audit-hook
+                                egaf-after-action-hook)))))
+      (remove-hook 'egaf-after-action-hook #'egaf-demo-playbook--audit-hook)
+      (when (functionp egaf-demo-playbook--watch-stop)
+        (ignore-errors (funcall egaf-demo-playbook--watch-stop))
+        (setq egaf-demo-playbook--watch-stop nil))
+      (egaf-demo-studio--install-default-hero)
+      (when-let* ((app (egaf-app-find 'egaf-demo-studio)))
+        (egaf-unmount app))
+      (dolist (bn '("*EGAF Elisp Playbook*" "*egaf-demo-studio*" "*EGAF Pipeline Report*"))
+        (when-let* ((b (get-buffer bn)))
+          (kill-buffer b))))))
 
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

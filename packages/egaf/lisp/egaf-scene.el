@@ -2058,7 +2058,8 @@ SPEC keys:
       (clrhash vt)
       (maphash (lambda (id op) (puthash id op vt)) next-vt)
       (when ops
-        (egfx-scene-apply canvas (nreverse ops))
+        (setq ops (nreverse ops))
+        (egfx-scene-apply canvas ops)
         (length ops)))))
 
 ;;;; Inspector Debug Overlay
@@ -2246,7 +2247,8 @@ and dispatches a single `egfx-scene-apply' with zero reconcile or layout."
                 (puthash item-id next live)
                 (push next ops))))))
       (when ops
-        (egfx-scene-apply canvas (nreverse ops))
+        (setq ops (nreverse ops))
+        (egfx-scene-apply canvas ops)
         (length ops)))))
 
 (defun egaf--scene-scroll-fast (scene canvas scroll-id sx sy style &optional skip-coords)

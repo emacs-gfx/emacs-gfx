@@ -2385,13 +2385,18 @@ silently dropping the user's click."
         (egaf--sync-editables app lbox)
         (egaf--recommit-scene app)))))
 
+(defun egaf--min-viewport-dim (app)
+  "Return minimum positive layout dimension in pixels for APP."
+  (if (and (egaf-app-p app) (egaf-app-inline app)) 16.0 120.0))
+
 (defun egaf--ensure-layout-tree (app)
   "Compute APP's concrete tree and `egaf-lbox' without requiring a GPU canvas."
   (when (egaf-live-p app)
     (setf (egaf-app-dirty app) nil
           (egaf-app-dirty-scroll-coords app) nil)
-    (let* ((vw (max 120.0 (float (or (egaf-app-width app) 1000.0))))
-           (vh (max 120.0 (float (or (egaf-app-height app) 680.0))))
+    (let* ((min-dim (egaf--min-viewport-dim app))
+           (vw (max min-dim (float (or (egaf-app-width app) 1000.0))))
+           (vh (max min-dim (float (or (egaf-app-height app) 680.0))))
            (style (egaf-app-style app))
            (root-ctx (list :app app
                            :vw vw :vh vh
@@ -2457,10 +2462,11 @@ silently dropping the user's click."
           (egaf-app-dirty-scroll-coords app) nil
           (egaf-app-last-flush-time app) (float-time))
     (let* ((cv (egaf-app-canvas app))
+           (min-dim (egaf--min-viewport-dim app))
            (sz (or (egfx-canvas-size cv)
                    (cons (egaf-app-width app) (egaf-app-height app))))
-           (vw (max 120.0 (float (or (car-safe sz) (egaf-app-width app) 1000.0))))
-           (vh (max 120.0 (float (or (cdr-safe sz) (egaf-app-height app) 680.0))))
+           (vw (max min-dim (float (or (car-safe sz) (egaf-app-width app) 1000.0))))
+           (vh (max min-dim (float (or (cdr-safe sz) (egaf-app-height app) 680.0))))
            (size-changed (or (/= vw (egaf-app-width app))
                              (/= vh (egaf-app-height app))))
            (style (egaf-app-style app))
@@ -2910,16 +2916,22 @@ silently dropping the user's click."
                  :on-drag (lambda (ev) (egaf--handle-drag app ev))
                  :on-wheel (lambda (ev) (egaf--handle-wheel app ev))
                  :on-resize (lambda (_cv w h)
-                              (when (egaf-live-p app)
+                              (when (and (egaf-app-p app) (> w 0) (> h 0))
                                 (setf (egaf-app-width app) (float w)
                                       (egaf-app-height app) (float h))
-                                (egaf-refresh app)))
+                                (when (egaf-live-p app)
+                                  (egaf-refresh app))))
                  :on-key on-key
                  :on-gamepad on-gamepad
                  :on-native-event (lambda (ev)
                                     (when (and (eq (plist-get ev :type) 'closed)
                                                (egaf-live-p app))
                                       (egaf-unmount app))))))
+        (when-let* ((sz (egfx-canvas-size cv)))
+          (when (and (numberp (car sz)) (> (car sz) 0)
+                     (numberp (cdr sz)) (> (cdr sz) 0))
+            (setf (egaf-app-width app) (float (car sz))
+                  (egaf-app-height app) (float (cdr sz)))))
         (setf (egaf-app-canvas app) cv
               (egaf-app-motion app)
               (egaf--motion-make
