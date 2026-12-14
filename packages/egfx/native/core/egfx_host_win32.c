@@ -973,6 +973,7 @@ cleanup:
 		egfx_core_destroy_blitter(h->surf);
 	}
 	w32_release_swapchain(h);
+	egfx_core_notify_thread_exit();
 	return 0;
 }
 

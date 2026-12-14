@@ -77,62 +77,71 @@ struct w32_fmt_entry_t {
 	uint64_t lru;
 };
 
-struct w32_media_t {
-	CRITICAL_SECTION text_mu;
-	CRITICAL_SECTION img_mu;
-	DWORD com_tls;
-	HMODULE mod_dwrite;
-	HMODULE mod_d2d1;
-	IDWriteFactory *dwrite;
-	IDWriteFontCollection *sys_coll;
-	ID2D1Factory *d2d;
-	IWICImagingFactory *wic_text;
-	IWICImagingFactory *wic_img;
-
-	/* Cached IDWriteTextFormat entries (guarded by text_mu). */
-	w32_fmt_entry_t fmt_cache[W32_FMT_CACHE_CAP];
-	uint64_t fmt_clock;
-
-	/* Reusable scratch rasterization target (guarded by text_mu). */
+struct w32_tls_t {
+	IWICImagingFactory *wic;
 	IWICBitmap *scratch_bmp;
 	ID2D1RenderTarget *scratch_rt;
 	ID2D1SolidColorBrush *scratch_brush;
 	int scratch_w;
 	int scratch_h;
+	bool com_owned;
+	bool is_main_thread;
+};
+
+struct w32_media_t {
+	CRITICAL_SECTION text_mu;
+	DWORD com_tls;
+	bool once_done;
+	HMODULE mod_dwrite;
+	HMODULE mod_d2d1;
+	IDWriteFactory *dwrite;
+	IDWriteFontCollection *sys_coll;
+	ID2D1Factory *d2d;
+
+	/* Cached IDWriteTextFormat entries (guarded by text_mu). */
+	w32_fmt_entry_t fmt_cache[W32_FMT_CACHE_CAP];
+	uint64_t fmt_clock;
 };
 
 static INIT_ONCE g_w32_once = INIT_ONCE_STATIC_INIT;
 static w32_media_t g_w32;
+static DWORD g_w32_main_tid = 0;
 
-static void
-w32_ensure_com_thread (void)
+extern "C" void
+egfx_text_platform_init (void)
 {
-	if (g_w32.com_tls != TLS_OUT_OF_INDEXES) {
-		if (TlsGetValue(g_w32.com_tls))
-			return;
-		HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-		(void) hr; /* RPC_E_CHANGED_MODE is fine when Emacs already initialized STA. */
-		TlsSetValue(g_w32.com_tls, (LPVOID) 1);
-	} else {
-		HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-		(void) hr;
-	}
+	g_w32_main_tid = GetCurrentThreadId();
+}
+
+extern "C" void
+egfx_text_thread_cleanup (void)
+{
+	if (!g_w32.once_done || g_w32.com_tls == TLS_OUT_OF_INDEXES)
+		return;
+	w32_tls_t *tls = (w32_tls_t *) TlsGetValue(g_w32.com_tls);
+	if (!tls)
+		return;
+	TlsSetValue(g_w32.com_tls, NULL);
+	if (tls->scratch_brush) { tls->scratch_brush->Release(); tls->scratch_brush = NULL; }
+	if (tls->scratch_rt)    { tls->scratch_rt->Release();    tls->scratch_rt = NULL; }
+	if (tls->scratch_bmp)   { tls->scratch_bmp->Release();   tls->scratch_bmp = NULL; }
+	if (tls->wic)           { tls->wic->Release();           tls->wic = NULL; }
+	if (tls->com_owned && !tls->is_main_thread)
+		CoUninitialize();
+	free(tls);
 }
 
 static BOOL CALLBACK
-w32_once_init (PINIT_ONCE once, PVOID param, PVOID *ctx)
+w32_dwrite_once_init (PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
 	(void) once; (void) param; (void) ctx;
 	InitializeCriticalSection(&g_w32.text_mu);
-	InitializeCriticalSection(&g_w32.img_mu);
 	g_w32.com_tls = TlsAlloc();
-	w32_ensure_com_thread();
+	g_w32.once_done = true;
 
-	CoCreateInstance(k_clsid_wic_factory, NULL, CLSCTX_INPROC_SERVER,
-	                 k_iid_wic_factory, (void **) &g_w32.wic_text);
-	CoCreateInstance(k_clsid_wic_factory, NULL, CLSCTX_INPROC_SERVER,
-	                 k_iid_wic_factory, (void **) &g_w32.wic_img);
-
+	/* DirectWrite and Direct2D use pure DLL factory entry points and do NOT
+	   touch COM; keep them completely decoupled from CoInitializeEx so calling
+	   `egfx_text_measure' on Emacs's Lisp thread never mutates thread COM mode. */
 	g_w32.mod_dwrite = LoadLibraryExA("dwrite.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
 	if (!g_w32.mod_dwrite)
 		g_w32.mod_dwrite = LoadLibraryA("dwrite.dll");
@@ -162,6 +171,59 @@ w32_once_init (PINIT_ONCE once, PVOID param, PVOID *ctx)
 		}
 	}
 	return TRUE;
+}
+
+static w32_tls_t *
+w32_ensure_tls_wic (void)
+{
+	if (g_w32.com_tls == TLS_OUT_OF_INDEXES)
+		return NULL;
+	w32_tls_t *tls = (w32_tls_t *) TlsGetValue(g_w32.com_tls);
+	if (tls)
+		return tls->wic ? tls : NULL;
+
+	tls = (w32_tls_t *) calloc(1, sizeof *tls);
+	if (!tls)
+		return NULL;
+
+	/* Emacs's Lisp thread (recorded in `egfx_text_platform_init' during
+	   `emacs_module_init') must use STA so subsequent in-process STA consumers
+	   such as Edge WebView2 (`egfx-browser') never hit RPC_E_CHANGED_MODE
+	   (0x80010106).  All background render worker threads have no Win32 message
+	   pump and must use MTA (never `IsGUIThread', which turns true once GDI/D2D
+	   touches win32u and would wrongly claim APTTYPE_MAINSTA on a worker). */
+	DWORD tid = GetCurrentThreadId();
+	bool is_main = (g_w32_main_tid != 0 && tid == g_w32_main_tid);
+	DWORD coinit = is_main ? COINIT_APARTMENTTHREADED : COINIT_MULTITHREADED;
+	HRESULT hr = CoInitializeEx(NULL, coinit);
+	if (SUCCEEDED(hr)) {
+		tls->com_owned = true;
+	} else if (hr == RPC_E_CHANGED_MODE) {
+		tls->com_owned = false;
+	} else {
+		free(tls);
+		return NULL;
+	}
+	tls->is_main_thread = is_main;
+
+	HRESULT whr = CoCreateInstance(k_clsid_wic_factory, NULL, CLSCTX_INPROC_SERVER,
+	                               k_iid_wic_factory, (void **) &tls->wic);
+	if (FAILED(whr) || !tls->wic) {
+		tls->wic = NULL;
+		if (tls->com_owned && !tls->is_main_thread)
+			CoUninitialize();
+		free(tls);
+		return NULL;
+	}
+
+	if (!TlsSetValue(g_w32.com_tls, tls)) {
+		tls->wic->Release();
+		if (tls->com_owned && !tls->is_main_thread)
+			CoUninitialize();
+		free(tls);
+		return NULL;
+	}
+	return tls;
 }
 
 static int
@@ -275,6 +337,32 @@ w32_get_cached_format_locked (const char *family, float sz, uint32_t flags)
 			break;
 		}
 	}
+	if (primary_idx < 0 && sys_coll && !w32_family_exists(sys_coll, primary)) {
+		static const WCHAR *const k_fallbacks[] = {
+			L"Arial", L"Tahoma", L"DejaVu Sans", L"Consolas"
+		};
+		bool found = false;
+		for (size_t i = 0; i < sizeof(k_fallbacks) / sizeof(k_fallbacks[0]); i++) {
+			if (w32_family_exists(sys_coll, k_fallbacks[i])) {
+				wcsncpy(primary, k_fallbacks[i], 127);
+				primary[127] = L'\0';
+				found = true;
+				break;
+			}
+		}
+		if (!found && sys_coll->GetFontFamilyCount() > 0) {
+			IDWriteFontFamily *fam = NULL;
+			if (SUCCEEDED(sys_coll->GetFontFamily(0, &fam)) && fam) {
+				IDWriteLocalizedStrings *names = NULL;
+				if (SUCCEEDED(fam->GetFamilyNames(&names)) && names) {
+					if (names->GetCount() > 0)
+						names->GetString(0, primary, 127);
+					names->Release();
+				}
+				fam->Release();
+			}
+		}
+	}
 
 	WCHAR secondary[128] = { 0 };
 	float secondary_scale = 1.0f;
@@ -366,14 +454,16 @@ w32_create_layout_locked (const char *utf8, float size_px,
 }
 
 static bool
-w32_ensure_scratch_locked (int need_w, int need_h)
+w32_ensure_scratch (w32_tls_t *tls, int need_w, int need_h)
 {
-	if (g_w32.scratch_bmp && g_w32.scratch_rt && g_w32.scratch_brush
-	    && g_w32.scratch_w >= need_w && g_w32.scratch_h >= need_h)
+	if (!tls || !tls->wic || !g_w32.d2d)
+		return false;
+	if (tls->scratch_bmp && tls->scratch_rt && tls->scratch_brush
+	    && tls->scratch_w >= need_w && tls->scratch_h >= need_h)
 		return true;
 
-	int nw = g_w32.scratch_w > 256 ? g_w32.scratch_w : 256;
-	int nh = g_w32.scratch_h > 64 ? g_w32.scratch_h : 64;
+	int nw = tls->scratch_w > 256 ? tls->scratch_w : 256;
+	int nh = tls->scratch_h > 64 ? tls->scratch_h : 64;
 	while (nw < need_w) nw *= 2;
 	while (nh < need_h) nh *= 2;
 	if (nw > 2044) nw = 2044;
@@ -381,14 +471,14 @@ w32_ensure_scratch_locked (int need_w, int need_h)
 	if (nw < need_w) nw = need_w;
 	if (nh < need_h) nh = need_h;
 
-	if (g_w32.scratch_brush) { g_w32.scratch_brush->Release(); g_w32.scratch_brush = NULL; }
-	if (g_w32.scratch_rt)    { g_w32.scratch_rt->Release();    g_w32.scratch_rt = NULL; }
-	if (g_w32.scratch_bmp)   { g_w32.scratch_bmp->Release();   g_w32.scratch_bmp = NULL; }
-	g_w32.scratch_w = g_w32.scratch_h = 0;
+	if (tls->scratch_brush) { tls->scratch_brush->Release(); tls->scratch_brush = NULL; }
+	if (tls->scratch_rt)    { tls->scratch_rt->Release();    tls->scratch_rt = NULL; }
+	if (tls->scratch_bmp)   { tls->scratch_bmp->Release();   tls->scratch_bmp = NULL; }
+	tls->scratch_w = tls->scratch_h = 0;
 
-	if (FAILED(g_w32.wic_text->CreateBitmap((UINT) nw, (UINT) nh, k_wic_fmt_pbgra32,
-	                                        WICBitmapCacheOnLoad, &g_w32.scratch_bmp))
-	    || !g_w32.scratch_bmp)
+	if (FAILED(tls->wic->CreateBitmap((UINT) nw, (UINT) nh, k_wic_fmt_pbgra32,
+	                                  WICBitmapCacheOnLoad, &tls->scratch_bmp))
+	    || !tls->scratch_bmp)
 		return false;
 
 	D2D1_RENDER_TARGET_PROPERTIES rt_props;
@@ -400,24 +490,24 @@ w32_ensure_scratch_locked (int need_w, int need_h)
 	rt_props.dpiY = 96.0f;
 
 	if (FAILED(g_w32.d2d->CreateWicBitmapRenderTarget(
-		    g_w32.scratch_bmp, &rt_props, &g_w32.scratch_rt)) || !g_w32.scratch_rt) {
-		g_w32.scratch_bmp->Release();
-		g_w32.scratch_bmp = NULL;
+		    tls->scratch_bmp, &rt_props, &tls->scratch_rt)) || !tls->scratch_rt) {
+		tls->scratch_bmp->Release();
+		tls->scratch_bmp = NULL;
 		return false;
 	}
 
 	D2D1_COLOR_F white = { 1.0f, 1.0f, 1.0f, 1.0f };
-	if (FAILED(g_w32.scratch_rt->CreateSolidColorBrush(&white, NULL, &g_w32.scratch_brush))
-	    || !g_w32.scratch_brush) {
-		g_w32.scratch_rt->Release();
-		g_w32.scratch_rt = NULL;
-		g_w32.scratch_bmp->Release();
-		g_w32.scratch_bmp = NULL;
+	if (FAILED(tls->scratch_rt->CreateSolidColorBrush(&white, NULL, &tls->scratch_brush))
+	    || !tls->scratch_brush) {
+		tls->scratch_rt->Release();
+		tls->scratch_rt = NULL;
+		tls->scratch_bmp->Release();
+		tls->scratch_bmp = NULL;
 		return false;
 	}
 
-	g_w32.scratch_w = nw;
-	g_w32.scratch_h = nh;
+	tls->scratch_w = nw;
+	tls->scratch_h = nh;
 	return true;
 }
 
@@ -434,8 +524,7 @@ egfx_text_measure (const char *utf8, float size_px, const char *family,
 		return true;
 	}
 
-	InitOnceExecuteOnce(&g_w32_once, w32_once_init, NULL, NULL);
-	w32_ensure_com_thread();
+	InitOnceExecuteOnce(&g_w32_once, w32_dwrite_once_init, NULL, NULL);
 	if (!g_w32.dwrite)
 		return false;
 
@@ -483,9 +572,11 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
 	if (out_is_color) *out_is_color = false;
 	float phys_sz = size_px * (scale > 0.25f ? scale : 1.0f);
 
-	InitOnceExecuteOnce(&g_w32_once, w32_once_init, NULL, NULL);
-	w32_ensure_com_thread();
-	if (!g_w32.dwrite || !g_w32.d2d || !g_w32.wic_text)
+	InitOnceExecuteOnce(&g_w32_once, w32_dwrite_once_init, NULL, NULL);
+	if (!g_w32.dwrite || !g_w32.d2d)
+		return false;
+	w32_tls_t *tls = w32_ensure_tls_wic();
+	if (!tls || !tls->wic)
 		return false;
 
 	EnterCriticalSection(&g_w32.text_mu);
@@ -523,14 +614,14 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
 	if (w > 2044) w = 2044;
 	if (h > 512) h = 512;
 
-	if (!w32_ensure_scratch_locked(w, h)) {
+	if (!w32_ensure_scratch(tls, w, h)) {
 		layout->Release();
 		LeaveCriticalSection(&g_w32.text_mu);
 		return false;
 	}
 
-	ID2D1RenderTarget *rt = g_w32.scratch_rt;
-	ID2D1SolidColorBrush *brush = g_w32.scratch_brush;
+	ID2D1RenderTarget *rt = tls->scratch_rt;
+	ID2D1SolidColorBrush *brush = tls->scratch_brush;
 	D2D1_COLOR_F fg_col = {
 		fg_rgb ? fg_rgb[0] : 1.0f,
 		fg_rgb ? fg_rgb[1] : 1.0f,
@@ -568,7 +659,7 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
 	if (SUCCEEDED(hr)) {
 		WICRect rect = { 0, 0, w, h };
 		IWICBitmapLock *lock = NULL;
-		if (SUCCEEDED(g_w32.scratch_bmp->Lock(&rect, WICBitmapLockRead, &lock)) && lock) {
+		if (SUCCEEDED(tls->scratch_bmp->Lock(&rect, WICBitmapLockRead, &lock)) && lock) {
 			UINT cb = 0, stride = 0;
 			BYTE *ptr = NULL;
 			if (SUCCEEDED(lock->GetStride(&stride)) &&
@@ -607,36 +698,31 @@ egfx_image_load_file (const char *path,
 	if (!wpath)
 		return false;
 
-	InitOnceExecuteOnce(&g_w32_once, w32_once_init, NULL, NULL);
-	w32_ensure_com_thread();
-	if (!g_w32.wic_img) {
+	InitOnceExecuteOnce(&g_w32_once, w32_dwrite_once_init, NULL, NULL);
+	w32_tls_t *tls = w32_ensure_tls_wic();
+	if (!tls || !tls->wic) {
 		free(wpath);
 		return false;
 	}
 
-	EnterCriticalSection(&g_w32.img_mu);
+	IWICImagingFactory *wic = tls->wic;
 	IWICBitmapDecoder *decoder = NULL;
-	HRESULT hr = g_w32.wic_img->CreateDecoderFromFilename(
+	HRESULT hr = wic->CreateDecoderFromFilename(
 		wpath, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
 	free(wpath);
-	if (FAILED(hr) || !decoder) {
-		LeaveCriticalSection(&g_w32.img_mu);
+	if (FAILED(hr) || !decoder)
 		return false;
-	}
 
 	IWICBitmapFrameDecode *frame = NULL;
 	hr = decoder->GetFrame(0, &frame);
 	decoder->Release();
-	if (FAILED(hr) || !frame) {
-		LeaveCriticalSection(&g_w32.img_mu);
+	if (FAILED(hr) || !frame)
 		return false;
-	}
 
 	UINT src_w = 0, src_h = 0;
 	hr = frame->GetSize(&src_w, &src_h);
 	if (FAILED(hr) || src_w == 0 || src_h == 0) {
 		frame->Release();
-		LeaveCriticalSection(&g_w32.img_mu);
 		return false;
 	}
 
@@ -645,7 +731,7 @@ egfx_image_load_file (const char *path,
 	IWICBitmapScaler *scaler = NULL;
 	if (w > EGFX_IMAGE_MAX_DIM || h > EGFX_IMAGE_MAX_DIM) {
 		egfx_image_fit_bounds(w, h, EGFX_IMAGE_MAX_DIM, &w, &h);
-		if (SUCCEEDED(g_w32.wic_img->CreateBitmapScaler(&scaler)) && scaler) {
+		if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) && scaler) {
 			if (SUCCEEDED(scaler->Initialize(frame, (UINT) w, (UINT) h,
 			                                 WICBitmapInterpolationModeFant))) {
 				source = scaler;
@@ -659,12 +745,11 @@ egfx_image_load_file (const char *path,
 	if (w <= 0 || h <= 0 || w > EGFX_IMAGE_HARD_LIMIT || h > EGFX_IMAGE_HARD_LIMIT) {
 		if (scaler) scaler->Release();
 		frame->Release();
-		LeaveCriticalSection(&g_w32.img_mu);
 		return false;
 	}
 
 	IWICFormatConverter *conv = NULL;
-	hr = g_w32.wic_img->CreateFormatConverter(&conv);
+	hr = wic->CreateFormatConverter(&conv);
 	uint8_t *buf = NULL;
 	if (SUCCEEDED(hr) && conv) {
 		hr = conv->Initialize(source, k_wic_fmt_rgba32, WICBitmapDitherTypeNone,
@@ -685,7 +770,6 @@ egfx_image_load_file (const char *path,
 
 	if (scaler) scaler->Release();
 	frame->Release();
-	LeaveCriticalSection(&g_w32.img_mu);
 
 	if (!buf)
 		return false;

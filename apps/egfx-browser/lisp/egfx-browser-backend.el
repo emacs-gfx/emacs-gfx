@@ -312,14 +312,18 @@ available."
             cv
           (when (and cv (egfx-live-p cv))
             (egfx-close cv))
-          (setq egfx-browser--last-mount-error
-                (cond
-                 ((egfx-browser--module-outdated-p)
-                  "Loaded egfx-browser-webview module is outdated; run M-x egfx-install-native to fetch the latest GitHub Release")
-                 ((and (stringp proxy) (not (string-empty-p proxy)))
-                  (format "Native WebView failed to initialize with proxy %S (check proxy URL or runtime environment)" proxy))
-                 (t
-                  "Native WebView surface creation failed (run M-x egfx-browser-doctor for diagnostics)")))
+          (let ((native-err (and (fboundp 'egfx-browser--native-last-error)
+                                 (egfx-browser--native-last-error))))
+            (setq egfx-browser--last-mount-error
+                  (cond
+                   ((and (stringp native-err) (not (string-empty-p native-err)))
+                    native-err)
+                   ((egfx-browser--module-outdated-p)
+                    "Loaded egfx-browser-webview module is outdated; run M-x egfx-install-native to fetch the latest GitHub Release")
+                   ((and (stringp proxy) (not (string-empty-p proxy)))
+                    (format "Native WebView failed to initialize with proxy %S (check proxy URL or runtime environment)" proxy))
+                   (t
+                    "Native WebView surface creation failed (run M-x egfx-browser-doctor for diagnostics)"))))
           nil)))))
 
 (defvar egfx-browser--echo-clear-timer nil

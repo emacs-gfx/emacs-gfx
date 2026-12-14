@@ -680,6 +680,7 @@ wv_prov_create (egfx_surface_t *surf, const egfx_host_api_t *host,
 		.on_site_data_cleared  = cb_site_data_cleared,
 		.on_cookies_list       = cb_cookies_list,
 	};
+	egfx_wv_set_last_error("");
 	p->wv = egfx_wv_create(&raw, &cfg, &cbs, p);
 	free(overrides_buf);
 	if (!p->wv) {
@@ -1331,6 +1332,16 @@ f_native_delete_profile_store (emacs_env *env, ptrdiff_t nargs, emacs_value *arg
 	return e_sym(env, ok ? "t" : "nil");
 }
 
+static emacs_value
+f_native_last_error (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) nargs; (void) args; (void) data;
+	const char *err = egfx_wv_get_last_error();
+	if (!err || !err[0])
+		return e_sym(env, "nil");
+	return env->make_string(env, err, (ptrdiff_t) strlen(err));
+}
+
 static void
 bind_fn (emacs_env *env, const char *name, ptrdiff_t min_a, ptrdiff_t max_a,
          emacs_value (*fn)(emacs_env *, ptrdiff_t, emacs_value *, void *),
@@ -1365,6 +1376,9 @@ emacs_module_init (struct emacs_runtime *ert)
 	bind_fn(env, "egfx-browser--native-delete-profile-store", 1, 1,
 	        f_native_delete_profile_store,
 	        "Delete the OS-level persistent WebView data store for PROFILE-DIR.");
+	bind_fn(env, "egfx-browser--native-last-error", 0, 0,
+	        f_native_last_error,
+	        "Return the last native WebView creation error message, or nil.");
 
 	emacs_value feat[1] = { e_sym(env, "egfx-browser-webview") };
 	env->funcall(env, e_sym(env, "provide"), 1, feat);

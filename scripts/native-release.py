@@ -267,6 +267,64 @@ def smoke_verify(module_path: Path, package: str, emacs: str) -> None:
         raise RuntimeError(f"Smoke test failed for {package} ({module_path}):\n{res.stdout}\n{res.stderr}")
 
 
+def windows_com_interop_smoke(output: Path, emacs: str, plat: str) -> None:
+    """Verify Windows COM STA/MTA startup-order compatibility between egfx-core and egfx-browser-webview."""
+    core_spec = NATIVE_PACKAGES["egfx"]
+    wv_spec = NATIVE_PACKAGES["egfx-browser"]
+    core_dll = output / "egfx" / core_spec["version"] / f"{core_spec['module']}-v{core_spec['version']}-{plat}.dll"
+    wv_dll = output / "egfx-browser" / wv_spec["version"] / f"{wv_spec['module']}-v{wv_spec['version']}-{plat}.dll"
+    if not (core_dll.is_file() and wv_dll.is_file()):
+        return
+
+    # 1. Joint Emacs Lisp main-thread load + DirectWrite measure + provider registration.
+    joint_expr = (
+        "(progn "
+        f"(module-load {json.dumps(str(core_dll.resolve()))}) "
+        f"(module-load {json.dumps(str(wv_dll.resolve()))}) "
+        '(let ((m (egfx--native-measure-text "EGAF 你好" 14.0 "Segoe UI" 0))) '
+        '  (unless (and (vectorp m) (> (aref m 0) 0.0) (> (aref m 1) 0.0)) '
+        '    (error "egfx--native-measure-text returned invalid metrics: %S" m))) '
+        '(unless (egfx-browser--native-register-egfx (egfx--native-abi-handle)) '
+        '  (error "egfx-browser--native-register-egfx failed after text measure")))'
+    )
+    res = subprocess.run([emacs, "-Q", "--batch", "--eval", joint_expr], capture_output=True, text=True, timeout=30)
+    if res.returncode != 0:
+        raise RuntimeError(f"Windows joint Emacs smoke test failed:\n{res.stdout}\n{res.stderr}")
+
+    # 2. Native Win32 COM apartment & live WebView2 startup-order regression binary.
+    test_src = workspace_layout.package_path(ROOT, "egfx-browser") / "native" / "tests" / "test_win32_com_interop.c"
+    egfx_inc = workspace_layout.package_path(ROOT, "egfx") / "native" / "include"
+    wv_inc = workspace_layout.package_path(ROOT, "egfx-browser") / "native"
+    cc = os.environ.get("CC", "gcc")
+    with tempfile.TemporaryDirectory(prefix="egfx-win32-com-smoke-") as tmp:
+        exe = Path(tmp) / "test_win32_com_interop.exe"
+        comp = subprocess.run(
+            [
+                cc, "-std=c11", "-Wall", "-Wextra", "-O2",
+                f"-I{egfx_inc}", f"-I{wv_inc}",
+                str(test_src), "-o", str(exe),
+                "-luser32", "-lole32",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if comp.returncode != 0 or not exe.is_file():
+            raise RuntimeError(f"Failed to compile test_win32_com_interop.c:\n{comp.stdout}\n{comp.stderr}")
+        run = subprocess.run(
+            [str(exe), str(core_dll.resolve()), str(wv_dll.resolve())],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        if run.returncode != 0:
+            raise RuntimeError(
+                f"Windows COM startup-order interop test failed (exit={run.returncode}):\n"
+                f"{run.stdout}\n{run.stderr}"
+            )
+        print(run.stdout.strip())
+
+
 def build_package(package: str, output: Path, emacs: str, arch: str | None = None,
                   portable: bool = True, skip_smoke: bool = False) -> dict:
     spec = NATIVE_PACKAGES[package]
@@ -509,6 +567,9 @@ def main() -> int:
         for pkg in args.packages:
             rec = build_package(pkg, args.output, args.emacs, args.arch, skip_smoke=args.skip_smoke)
             print(f"Built {rec['package']} ({rec['platform']}): {rec['file']} [{rec['sha256'][:12]}]")
+        plat = host_platform(args.arch)
+        if not args.skip_smoke and plat.startswith("windows-"):
+            windows_com_interop_smoke(args.output, args.emacs, plat)
     elif args.cmd == "manifest":
         assemble_manifests(args.input, args.write_packages)
     elif args.cmd == "sync-releases":

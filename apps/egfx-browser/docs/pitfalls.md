@@ -4,7 +4,8 @@ On-demand engineering notes for modifying `apps/egfx-browser/native/`, Dark Read
 
 ## Native WebView Backends
 
-- **Windows WebView2 environment options & proxy isolation (`native/egfx_webview_win32.c`)**:
+- **Windows WebView2 environment options, COM STA & proxy isolation (`native/egfx_webview_win32.c`, `packages/egfx/native/providers/egfx_text_win32.cpp`)**:
+  - Edge WebView2 requires a COM STA (`COINIT_APARTMENTTHREADED`) thread; `egfx_text_measure` uses DirectWrite without touching COM, main/GUI-thread WIC decoding initializes STA, background `w32_render_thread` workers use thread-local WIC in MTA with paired `CoUninitialize`, and `egfx_wv_create` fails fast reporting `HRESULT` via `egfx_wv_get_last_error` if external code locked the thread into MTA (`0x80010106`).
   - `ICoreWebView2EnvironmentOptions::get_TargetCompatibleBrowserVersion` must return the detected registry runtime version (or `NULL` for `WebView2Loader.dll`), and `get_Language` must return `NULL` (never `L""`, which breaks `CreateWebViewEnvironmentWithOptionsInternal`).
   - Switching proxy mid-session on the same `userDataFolder` hits `ERROR_INVALID_STATE` (`0x8007139F`); isolate proxy environments into `<profile>\wv2-proxy-<hash>` / `wv2-direct` with retry.
   - Set initial dark background `#181a1b` via `ICoreWebView2Controller2::put_DefaultBackgroundColor` before `put_IsVisible(TRUE)`.

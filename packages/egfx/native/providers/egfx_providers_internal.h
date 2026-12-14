@@ -52,7 +52,17 @@ typedef bool (*egfx_text_measure_fn)(const char *utf8, float size_px,
                                      const char *family, uint32_t flags,
                                      float *out_w, float *out_h,
                                      float *out_ascent, float *out_descent);
+typedef void (*egfx_thread_exit_fn)(void);
 extern void egfx_core_set_text_measurer (egfx_text_measure_fn fn);
+extern void egfx_core_set_thread_cleanup (egfx_thread_exit_fn fn);
+
+#ifdef _WIN32
+void egfx_text_platform_init (void);
+void egfx_text_thread_cleanup (void);
+#else
+static inline void egfx_text_platform_init (void) {}
+static inline void egfx_text_thread_cleanup (void) {}
+#endif
 
 typedef struct {
 	void *(*create)(const egfx_gpu_desc_t *gpu);

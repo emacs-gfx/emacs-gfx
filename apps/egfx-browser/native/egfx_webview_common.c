@@ -1323,3 +1323,21 @@ egfx_wv_make_unique_path (const char *dir, const char *suggested_name)
 	}
 	return candidate;
 }
+
+static char g_wv_last_error[384];
+
+void
+egfx_wv_set_last_error (const char *msg)
+{
+	if (!msg || !msg[0]) {
+		g_wv_last_error[0] = '\0';
+		return;
+	}
+	snprintf(g_wv_last_error, sizeof g_wv_last_error, "%s", msg);
+}
+
+const char *
+egfx_wv_get_last_error (void)
+{
+	return g_wv_last_error;
+}

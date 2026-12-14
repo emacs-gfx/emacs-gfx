@@ -1841,11 +1841,25 @@ f_canvas_blit (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 }
 
 static egfx_text_measure_fn g_text_measurer = NULL;
+static egfx_thread_exit_fn g_thread_cleanup = NULL;
 
 void
 egfx_core_set_text_measurer (egfx_text_measure_fn fn)
 {
 	g_text_measurer = fn;
+}
+
+void
+egfx_core_set_thread_cleanup (egfx_thread_exit_fn fn)
+{
+	g_thread_cleanup = fn;
+}
+
+void
+egfx_core_notify_thread_exit (void)
+{
+	if (g_thread_cleanup)
+		g_thread_cleanup();
 }
 
 static emacs_value

@@ -228,6 +228,9 @@ bool        egfx_wv_sb_append_cookie_export_json (egfx_wv_strbuf_t *sb,
                                                   double expires,
                                                   const char *same_site);
 
+void        egfx_wv_set_last_error (const char *msg);
+const char *egfx_wv_get_last_error (void);
+
 #ifdef __cplusplus
 }
 #endif

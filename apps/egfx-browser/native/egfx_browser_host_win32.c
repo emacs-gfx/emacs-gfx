@@ -125,7 +125,9 @@ egfx_host_platform_init (int *argc, char ***argv)
 {
 	(void) argc;
 	(void) argv;
-	CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+	HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+	if (FAILED(hr))
+		return false;
 	g_hinst = GetModuleHandleW(NULL);
 
 	WNDCLASSEXW mc;

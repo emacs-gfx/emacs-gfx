@@ -3581,6 +3581,32 @@ egfx_wv_capabilities (void)
 		: "";
 }
 
+static INIT_ONCE g_wv2_sta_once = INIT_ONCE_STATIC_INIT;
+static DWORD g_wv2_sta_tls = TLS_OUT_OF_INDEXES;
+
+static BOOL CALLBACK
+wv2_sta_once_cb (PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+	(void) once; (void) param; (void) ctx;
+	g_wv2_sta_tls = TlsAlloc();
+	return TRUE;
+}
+
+/* Ensure the calling thread is initialized as a COM STA exactly once so
+   opening/closing tabs does not leak per-thread COM refcounts, and fail fast
+   with a diagnostic HRESULT if external code locked this thread into MTA. */
+static HRESULT
+wv2_ensure_sta_thread (void)
+{
+	InitOnceExecuteOnce(&g_wv2_sta_once, wv2_sta_once_cb, NULL, NULL);
+	if (g_wv2_sta_tls != TLS_OUT_OF_INDEXES && TlsGetValue(g_wv2_sta_tls))
+		return S_OK;
+	HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+	if (SUCCEEDED(hr) && g_wv2_sta_tls != TLS_OUT_OF_INDEXES)
+		TlsSetValue(g_wv2_sta_tls, (LPVOID) 1);
+	return hr;
+}
+
 egfx_wv_t *
 egfx_wv_create (const egfx_raw_window_handle_t *raw,
                 const egfx_wv_config_t *cfg_in,
@@ -3592,7 +3618,17 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 	if (!wv2_ensure_loaded())
 		return NULL;
 
-	CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+	HRESULT hr_com = wv2_ensure_sta_thread();
+	if (FAILED(hr_com)) {
+		char err[256];
+		snprintf(err, sizeof err,
+		         "WebView2 requires a COM STA thread, but CoInitializeEx(COINIT_APARTMENTTHREADED) "
+		         "failed on thread 0x%lX (HRESULT 0x%08lX)",
+		         (unsigned long) GetCurrentThreadId(),
+		         (unsigned long) hr_com);
+		egfx_wv_set_last_error(err);
+		return NULL;
+	}
 
 	egfx_wv_t *wv = calloc(1, sizeof *wv);
 	if (!wv)
@@ -3665,6 +3701,12 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 	free(isolated_dir);
 
 	if (FAILED(hr)) {
+		char err[256];
+		snprintf(err, sizeof err,
+		         "WebView2 environment launch failed on thread 0x%lX (HRESULT 0x%08lX)",
+		         (unsigned long) GetCurrentThreadId(),
+		         (unsigned long) hr);
+		egfx_wv_set_last_error(err);
 		wv->destroyed = true;
 		egfx_wv_scheme_policy_free(&wv->scheme_policy);
 		free(wv->profile_dir);
