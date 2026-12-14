@@ -61,6 +61,7 @@ NATIVE_PACKAGES = {
         "module": "egfx-browser-webview",
         "version": "2",
         "repo": "emacs-gfx/egfx-browser",
+        "include_manifests": ("egfx-mesh", "egfx-browser-host"),
         "description": "Cross-platform native OS WebView provider for egfx-browser (macOS WKWebView, Linux dlopen WebKitGTK, Windows Edge WebView2).",
         "platforms": ("darwin-arm64", "darwin-x86_64", "linux-x86_64", "linux-arm64", "windows-x86_64"),
         "smoke": (
@@ -72,6 +73,18 @@ NATIVE_PACKAGES = {
             '(unless (fboundp (quote egfx-browser--native-register-egfx)) '
             '  (error "egfx-browser--native-register-egfx missing")))'
         ),
+    },
+    "egfx-browser-host": {
+        "source_package": "egfx-browser",
+        "module": "egfx-browser-host",
+        "kind": "binary",
+        "make_target": "host",
+        "write_manifest": False,
+        "version": "2",
+        "repo": "emacs-gfx/egfx-browser",
+        "description": "Standalone headless/floating native OS WebView host binary for egfx-browser (24/7 Keep Alive, --headless tabs, Semantic Watchers, and WebKit syscall fallback).",
+        "platforms": ("darwin-arm64", "darwin-x86_64", "linux-x86_64", "linux-arm64", "windows-x86_64"),
+        "smoke": "--version",
     },
     "egfx-audio": {
         "module": "egfx-audio-native",
@@ -334,9 +347,10 @@ def build_package(package: str, output: Path, emacs: str, arch: str | None = Non
     if cross and sys.platform != "darwin":
         raise ValueError(f"Cross-compilation from {native_plat} to {plat} is only supported on macOS")
 
-    pkg_dir = workspace_layout.package_path(ROOT, package)
+    source_pkg = spec.get("source_package", package)
+    pkg_dir = workspace_layout.package_path(ROOT, source_pkg)
     is_binary = spec.get("kind") == "binary"
-    native_src = pkg_dir / ("kernel" if is_binary else "native")
+    native_src = pkg_dir / ("kernel" if (is_binary and spec.get("rust")) else "native")
     emacs_include = "" if is_binary else resolve_emacs_include(emacs)
     suffix = platform_suffix(spec, plat)
     module_name = spec["module"]
@@ -390,14 +404,17 @@ def build_package(package: str, output: Path, emacs: str, arch: str | None = Non
             cmd = [
                 "make", "-C", str(work), "PROFILE=portable",
                 f"EMACS={emacs}",
-                f"EMACS_INCLUDE={emacs_include}",
                 f"EGFX_INCLUDE={egfx_inc}",
                 f"EGFX_AUDIO_ROOT={audio_dir}",
             ]
+            if emacs_include:
+                cmd.append(f"EMACS_INCLUDE={emacs_include}")
             if portable:
                 cmd.append("PORTABLE=1")
             if arch and sys.platform == "darwin":
                 cmd.append(f"ARCH={arch}")
+            if spec.get("make_target"):
+                cmd.append(str(spec["make_target"]))
             res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
             built = work / f"{module_name}{suffix}"
         if res.returncode != 0 or not built.is_file():
@@ -434,6 +451,7 @@ def assemble_manifests(input_dir: Path, write_packages: bool) -> None:
         rec = json.loads(rec_file.read_text(encoding="utf-8"))
         by_pkg.setdefault(rec["package"], {})[rec["platform"]] = rec
 
+    module_entries: dict[str, dict] = {}
     for pkg, platforms in sorted(by_pkg.items()):
         spec = NATIVE_PACKAGES[pkg]
         ver = spec["version"]
@@ -448,17 +466,32 @@ def assemble_manifests(input_dir: Path, write_packages: bool) -> None:
                 "sha256": rec["sha256"],
                 "size": rec["size"],
             }
+        module_entries[pkg] = {
+            "name": spec["module"],
+            "version": ver,
+            "description": spec["description"],
+            "platforms": plat_map,
+        }
+
+    for pkg, entry in sorted(module_entries.items()):
+        spec = NATIVE_PACKAGES[pkg]
+        if not spec.get("write_manifest", True):
+            continue
+        modules = [entry]
+        for extra_pkg in spec.get("include_manifests", ()):
+            extra_entry = module_entries.get(extra_pkg)
+            if extra_entry is None and NATIVE_PACKAGES[extra_pkg].get("write_manifest", True):
+                extra_dst = workspace_layout.package_path(ROOT, extra_pkg) / "native" / "manifest.json"
+                if extra_dst.is_file():
+                    existing = json.loads(extra_dst.read_text(encoding="utf-8"))
+                    if existing.get("modules"):
+                        extra_entry = existing["modules"][0]
+            if extra_entry is not None:
+                modules.append(extra_entry)
         manifest = {
             "schema": 1,
             "package": pkg,
-            "modules": [
-                {
-                    "name": spec["module"],
-                    "version": ver,
-                    "description": spec["description"],
-                    "platforms": plat_map,
-                }
-            ],
+            "modules": modules,
         }
         if write_packages:
             dst = workspace_layout.package_path(ROOT, pkg) / "native" / "manifest.json"
@@ -471,6 +504,7 @@ def sync_releases(write_packages: bool, check_only: bool) -> int:
     release_cache: dict[tuple[str, str], dict[str, dict]] = {}
     mismatches: list[str] = []
     updated = 0
+    module_entries: dict[str, dict] = {}
 
     for pkg, spec in sorted(NATIVE_PACKAGES.items()):
         repo = spec["repo"]
@@ -508,17 +542,27 @@ def sync_releases(write_packages: bool, check_only: bool) -> int:
                 "size": size,
             }
 
+        module_entries[pkg] = {
+            "name": spec["module"],
+            "version": ver,
+            "description": spec["description"],
+            "platforms": plat_map,
+        }
+
+    for pkg, spec in sorted(NATIVE_PACKAGES.items()):
+        if not spec.get("write_manifest", True):
+            continue
+        repo = spec["repo"]
+        tag = f"native-v{spec['version']}"
+        modules = [module_entries[pkg]]
+        for extra_pkg in spec.get("include_manifests", ()):
+            extra_mod = module_entries.get(extra_pkg)
+            if extra_mod and extra_mod.get("platforms"):
+                modules.append(extra_mod)
         manifest = {
             "schema": 1,
             "package": pkg,
-            "modules": [
-                {
-                    "name": spec["module"],
-                    "version": ver,
-                    "description": spec["description"],
-                    "platforms": plat_map,
-                }
-            ],
+            "modules": modules,
         }
         dst = workspace_layout.package_path(ROOT, pkg) / "native" / "manifest.json"
         rendered = json.dumps(manifest, indent=2) + "\n"

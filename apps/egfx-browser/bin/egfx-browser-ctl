@@ -14,20 +14,59 @@ from pathlib import Path
 from typing import Any
 
 APP_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _discover_rust_kernel_bin(app_root: Path) -> Path | None:
+    """Locate compiled/prebuilt Rust `egfx-meshd` / `egfx-browserd` binary."""
+    sfx = ".exe" if sys.platform == "win32" else ""
+    cands: list[Path] = []
+    env_bin = os.environ.get("EGFX_BROWSER_KERNEL_BIN", "").strip()
+    if env_bin:
+        cands.append(Path(env_bin).expanduser())
+    cands.append(app_root.parent.parent / "packages" / "egfx-mesh" / "native" / f"egfx-meshd{sfx}")
+    cands.append(app_root / "native" / f"egfx-browserd{sfx}")
+    # Prebuilt cache matching `egfx-native-cache-dir` across macOS, Linux, and Windows
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        cands.append(Path(xdg).expanduser() / "emacs-gfx" / "native" / "egfx-mesh" / "1" / f"egfx-meshd{sfx}")
+    for env_key in ("HOME", "USERPROFILE"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            cands.append(Path(raw).expanduser() / ".cache" / "emacs-gfx" / "native" / "egfx-mesh" / "1" / f"egfx-meshd{sfx}")
+    cands.append(Path.home() / ".cache" / "emacs-gfx" / "native" / "egfx-mesh" / "1" / f"egfx-meshd{sfx}")
+    # Sibling ELPA `egfx-mesh-*` install directory
+    try:
+        for ent in sorted(app_root.parent.iterdir(), reverse=True):
+            if ent.is_dir() and ent.name.startswith("egfx-mesh"):
+                cands.append(ent / "native" / f"egfx-meshd{sfx}")
+    except OSError:
+        pass
+    seen: set[Path] = set()
+    for cand in cands:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            return cand
+    return None
+
+
 if os.environ.get("EGFX_BROWSER_FORCE_PYTHON_CTL") != "1":
-    _sfx = ".exe" if sys.platform == "win32" else ""
-    for _cand in (
-        APP_ROOT.parent.parent / "packages" / "egfx-mesh" / "native" / f"egfx-meshd{_sfx}",
-        APP_ROOT / "native" / f"egfx-browserd{_sfx}",
-    ):
-        if _cand.is_file() and os.access(str(_cand), os.X_OK):
-            os.execv(str(_cand), [str(_cand), "ctl", *sys.argv[1:]])
+    _rust_bin = _discover_rust_kernel_bin(APP_ROOT)
+    if _rust_bin is not None:
+        os.environ.setdefault("EGFX_BROWSER_APP_ROOT", str(APP_ROOT))
+        if sys.platform == "win32":
+            raise SystemExit(subprocess.call([str(_rust_bin), "ctl", *sys.argv[1:]]))
+        os.execv(str(_rust_bin), [str(_rust_bin), "ctl", *sys.argv[1:]])
 
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
 from server.protocol import (  # noqa: E402
+    ERR_METHOD_NOT_FOUND,
     ERR_USAGE,
+    FALLBACK_ENGINE,
+    RUST_KERNEL_INSTALL_HINT,
     RpcFail,
     broker_is_stale,
     decode_frame,
@@ -40,13 +79,39 @@ from server.protocol import (  # noqa: E402
     resolve_runtime_dir,
 )
 
-HELP_TEXT = """egfx-browser-ctl — 操作 egfx-browser 会话、活标签与人机接力
+RUST_KERNEL_ONLY_COMMANDS = frozenset(
+    {
+        "ps",
+        "bg",
+        "fg",
+        "suspend",
+        "memory",
+        "watch",
+        "syscall",
+        "eye",
+        "show",
+        "pty",
+        "fs",
+        "rg",
+        "route",
+        "inbox",
+        "nodes",
+        "telemetry",
+    }
+)
+
+HELP_TEXT = """egfx-browser-ctl [python-fallback] — 操作 egfx-browser 会话、活标签与人机接力
+
+当前运行模式: Python 回退运行时（未检测到 Rust 内核 `egfx-meshd`）。
+如需启用 Quick Actions (`syscall`)、全文记忆 (`memory`)、语义盯盘 (`watch`)、后台保活 (`ps`/`bg`/`fg`/`suspend`)、
+Browser Eye (`eye`) 与多机 Mesh (`pty`/`fs`/`rg`/`route`/`inbox`/`show`)，请在 Emacs 中执行:
+  M-x egfx-install-native RET egfx-mesh   (或 M-x egfx-install-update)
 
 用法:
   egfx-browser-ctl <命令> [参数...] [--json] [--dry-run] [--session <S>] [--client <C>] [--tab <T>]
 
-核心命令:
-  check                                自检：server、在线客户端、Remote Control 开关与会话统计
+Python 回退支持命令:
+  check                                自检：server、引擎类型、能力集、Remote Control 开关与会话统计
   sessions                             列出全部会话（含标签数、在线客户端与待人工处理数）
   session <switch|create|fork|delete> <NAME> [DST]
                                        切换、新建、分支克隆或删除会话
@@ -71,6 +136,13 @@ HELP_TEXT = """egfx-browser-ctl — 操作 egfx-browser 会话、活标签与人
   stop                                 停止后台 egfx-browserd 守护进程
   help                                 显示本帮助
 
+需 Rust 内核 (`egfx-meshd`) 的命令:
+  syscall <start|stop|list|show|run|remove> ...
+  memory <search|recent|show|diff|ingest> ...
+  watch <add|list|check|events|remove> ...
+  ps | bg | fg | suspend
+  eye | show | pty | fs | rg | route | inbox | nodes | telemetry
+
 全局旗标:
   --json               输出结构化 JSON（含 ok 字段）
   --dry-run            仅预览将发送的 RPC 请求，不实际执行
@@ -81,7 +153,7 @@ HELP_TEXT = """egfx-browser-ctl — 操作 egfx-browser 会话、活标签与人
   --runtime-dir <DIR>  覆盖 broker 运行目录
   --store-dir <DIR>    覆盖 browser.sqlite 所在目录
 
-退出码: 0 成功；1 运行期拒绝或外部错误（error=blocked|notfound|conflict|timeout）；2 参数错误。"""
+退出码: 0 成功；1 运行期拒绝、能力缺失或外部错误（error=blocked|unsupported|notfound|conflict|timeout）；2 参数错误。"""
 
 
 class CtlClient:
@@ -529,6 +601,19 @@ def main(argv: list[str] | None = None) -> int:
             {"dry_run": True, "command": cmd, "args": args, "session": opts["session"] or "default"},
         )
 
+    if cmd in RUST_KERNEL_ONLY_COMMANDS:
+        return emit_error(
+            as_json,
+            RpcFail(
+                ERR_METHOD_NOT_FOUND,
+                f"Command `{cmd}` requires the native Rust kernel (`egfx-meshd`); "
+                f"running `{FALLBACK_ENGINE}` because no Rust kernel binary was found.",
+                "unsupported",
+                need="rust-kernel",
+                hint=RUST_KERNEL_INSTALL_HINT,
+            ),
+        )
+
     ctl = CtlClient(rdir, sdir, timeout=opts["timeout"], session_id=opts["session"])
     try:
         if cmd == "stop":
@@ -551,14 +636,18 @@ def main(argv: list[str] | None = None) -> int:
                 else ("on" if any(c["remote_control"] for c in gui_clients) else "off")
             )
             labels = ",".join(c["label"] for c in gui_clients) or "none"
-            headline = f"egfx-browserd 就绪 (PID {st['pid']})，GUI 客户端={labels}，Remote Control={rc}"
+            engine = st.get("engine", FALLBACK_ENGINE)
+            caps = st.get("capabilities") or []
+            headline = f"egfx-browserd 就绪 [{engine}] (PID {st['pid']})，GUI 客户端={labels}，Remote Control={rc}"
             return emit_output(
                 as_json,
                 headline,
                 {
                     "server_pid": st["pid"],
                     "server_version": st["server_version"],
+                    "engine": engine,
                     "protocol_rev": st.get("protocol_rev", 1),
+                    "capabilities": caps,
                     "code_fingerprint": st.get("code_fingerprint", ""),
                     "address": st["address"],
                     "store_dir": st["store_dir"],
@@ -566,6 +655,7 @@ def main(argv: list[str] | None = None) -> int:
                     "gui_clients": labels,
                     "remote_control": rc,
                     "worker_running": st["worker_running"],
+                    "worker_available": bool(st.get("worker_available")),
                     "worker_tab_count": len(st["worker_tabs"]),
                     "session_count": len(st["sessions"]),
                 },

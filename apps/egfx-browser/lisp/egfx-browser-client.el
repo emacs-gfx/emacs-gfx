@@ -41,6 +41,8 @@
 (declare-function egfx-browser--on-remote-ports-changed "egfx-browser-app" (rem added))
 (declare-function egfx-browser--downloads-record-remote "egfx-browser-downloads" (data))
 (declare-function egfx-native-find-module "egfx" (package &optional explicit-file root-dir))
+(declare-function egfx-install-native "egfx" (package &optional force expected-sha256))
+(declare-function egfx-native-cache-dir "egfx" ())
 
 (defvar egfx-browser--title)
 (defvar egfx-browser--url)
@@ -68,6 +70,126 @@
 
 (defvar egfx-browser--client-authed nil
   "Non-nil once `client.hello' succeeded on `egfx-browser--client-proc'.")
+
+(defvar egfx-browser--client-engine nil
+  "Active broker engine string (`\"rust-kernel\"' or `\"python-fallback\"'), or nil.")
+
+(defvar egfx-browser--client-capabilities nil
+  "List of capability strings advertised by the connected broker, or nil.")
+
+(defvar egfx-browser--client-kernel-auto-install-attempted nil
+  "Non-nil once on-demand `egfx-install-native' for `egfx-mesh' ran this session.")
+
+(defvar egfx-browser--client-host-auto-install-attempted nil
+  "Non-nil once on-demand `egfx-install-native' for `egfx-browser-host' ran.")
+
+(defconst egfx-browser--client-rust-base-capabilities
+  '("sessions" "tabs" "remote" "proc" "memory" "watch" "syscall"
+    "eye" "show" "pty" "vfs" "inbox" "route")
+  "Base capabilities provided by the native Rust `egfx-meshd' kernel.")
+
+(defconst egfx-browser--client-fallback-base-capabilities
+  '("sessions" "tabs" "remote")
+  "Base capabilities provided by the zero-binary Python fallback broker.")
+
+(defun egfx-browser--client-update-capabilities (info)
+  "Update cached engine and capability list from broker INFO alist."
+  (when (listp info)
+    (let* ((eng (alist-get 'engine info))
+           (raw-caps (alist-get 'capabilities info))
+           (worker-avail (eq (alist-get 'worker_available info) t))
+           (eff-eng (cond
+                     ((and (stringp eng) (not (string-empty-p eng))) eng)
+                     ((and (integerp (alist-get 'protocol_rev info))
+                           (>= (alist-get 'protocol_rev info) 14))
+                      "rust-kernel")
+                     (t "python-fallback")))
+           (caps (cond
+                  ((or (vectorp raw-caps) (listp raw-caps))
+                   (let ((lst (cl-remove-if-not #'stringp (append raw-caps nil))))
+                     (or lst
+                         (if (equal eff-eng "rust-kernel")
+                             (append egfx-browser--client-rust-base-capabilities
+                                     (when worker-avail '("headless-host")))
+                           (append egfx-browser--client-fallback-base-capabilities
+                                   (when worker-avail '("headless-host")))))))
+                  ((equal eff-eng "rust-kernel")
+                   (append egfx-browser--client-rust-base-capabilities
+                           (when worker-avail '("headless-host"))))
+                  (t
+                   (append egfx-browser--client-fallback-base-capabilities
+                           (when worker-avail '("headless-host")))))))
+      (setq egfx-browser--client-engine eff-eng
+            egfx-browser--client-capabilities caps)))
+  egfx-browser--client-capabilities)
+
+(defun egfx-browser--client-has-capability-p (capability)
+  "Return non-nil when the active broker supports CAPABILITY string."
+  (when (and (stringp capability) (not (string-empty-p capability)))
+    (let ((caps (or egfx-browser--client-capabilities
+                    (when-let* ((info (egfx-browser--client-read-broker-info)))
+                      (egfx-browser--client-update-capabilities info)))))
+      (and (member capability caps) t))))
+
+(defun egfx-browser--client-kernel-ready-p ()
+  "Return non-nil when the Rust runtime kernel is running or available on disk."
+  (and (not (equal (getenv "EGFX_BROWSER_FORCE_PYTHON_CTL") "1"))
+       (or (equal egfx-browser--client-engine "rust-kernel")
+           (let ((info (egfx-browser--client-read-broker-info)))
+             (and info (equal (alist-get 'engine info) "rust-kernel")))
+           (not (null (egfx-browser--client-rust-daemon-bin nil nil))))
+       t))
+
+(defun egfx-browser--client-missing-capability-message (capability feature)
+  "Build an actionable error message for missing CAPABILITY on FEATURE."
+  (let* ((eng (or egfx-browser--client-engine "python-fallback"))
+         (label (or feature "This feature"))
+         (verb (if (and (stringp label) (string-suffix-p "s" label))
+                   "require"
+                 "requires")))
+    (if (equal capability "headless-host")
+        (format "%s %s `egfx-browser-host' (or a connected remote host), which is not installed locally. Run `M-x egfx-install-native RET egfx-browser-host' (or `make -C apps/egfx-browser/native host') and try again"
+                label verb)
+      (format "%s %s the native Rust runtime kernel (`egfx-meshd'), but `egfx-browser' is running `%s'. Run `M-x egfx-install-native RET egfx-mesh' (or `M-x egfx-install-update') and try again"
+              label verb eng))))
+
+(defun egfx-browser--client-require-capability (capability feature)
+  "Ensure the broker supports CAPABILITY for FEATURE, or signal `user-error'.
+Attempts one-time on-demand installation of `egfx-meshd' (with live upgrade
+from Python fallback) or `egfx-browser-host' when auto-install is enabled."
+  (let ((try-upgrade
+         (lambda ()
+           (if (equal capability "headless-host")
+               (when (egfx-browser--client-headless-host-bin nil t)
+                 (when-let* ((st (ignore-errors
+                                   (egfx-browser--client-rpc-sync
+                                    "server.status" nil 3.0))))
+                   (egfx-browser--client-update-capabilities st)))
+             (when (egfx-browser--client-rust-daemon-bin nil t)
+               (egfx-browser-server-disconnect)
+               (egfx-browser--client-ensure-connected t))))))
+    (cond
+     ((and (egfx-browser--client-connected-p)
+           (egfx-browser--client-has-capability-p capability))
+      t)
+     ((egfx-browser--client-connected-p)
+      (funcall try-upgrade)
+      (unless (egfx-browser--client-has-capability-p capability)
+        (signal 'user-error
+                (list (egfx-browser--client-missing-capability-message
+                       capability feature))))
+      t)
+     (t
+      (let ((st (egfx-browser--client-rpc-sync "server.status" nil 4.0)))
+        (when (consp st)
+          (egfx-browser--client-update-capabilities st)
+          (unless (egfx-browser--client-has-capability-p capability)
+            (funcall try-upgrade))
+          (unless (egfx-browser--client-has-capability-p capability)
+            (signal 'user-error
+                    (list (egfx-browser--client-missing-capability-message
+                           capability feature)))))
+        t)))))
 
 (defun egfx-browser--client-push-heartbeat ()
   "Push updated `remote_control' and active session to `egfx-browserd'."
@@ -690,6 +812,8 @@ Signals `egfx-browser-error' on failure or timeout."
   (when (eq proc egfx-browser--client-proc)
     (setq egfx-browser--client-proc nil
           egfx-browser--client-authed nil
+          egfx-browser--client-engine nil
+          egfx-browser--client-capabilities nil
           egfx-browser--client-rx-buf "")
     (maphash (lambda (_id cbs)
                (when (cdr cbs)
@@ -711,32 +835,120 @@ Signals `egfx-browser-error' on failure or timeout."
                     "/usr/local/bin/python3"
                     "/usr/bin/python3"))))
 
-(defun egfx-browser--client-rust-daemon-bin (&optional root)
-  "Return executable path of compiled Rust `egfx-meshd' / `egfx-browserd', or nil."
+(defun egfx-browser--client-rust-daemon-bin (&optional root allow-install)
+  "Return executable path of Rust `egfx-meshd' / `egfx-browserd', or nil.
+When ALLOW-INSTALL is non-nil in GUI Emacs with `egfx-install-auto-native',
+performs a one-time on-demand download of `egfx-meshd'."
+  (unless (equal (getenv "EGFX_BROWSER_FORCE_PYTHON_CTL") "1")
+    (let* ((pkg-root (or root (egfx-browser--package-root)))
+           (sfx (if (eq system-type 'windows-nt) ".exe" ""))
+           (env-bin (getenv "EGFX_BROWSER_KERNEL_BIN"))
+           (cached (and (fboundp 'egfx-native-find-module)
+                        (ignore-errors (egfx-native-find-module 'egfx-mesh))))
+           (cands
+            (delq nil
+                  (list (and (stringp env-bin)
+                             (not (string-empty-p (string-trim env-bin)))
+                             (expand-file-name (string-trim env-bin)))
+                        (and pkg-root
+                             (expand-file-name
+                              (concat "../../packages/egfx-mesh/native/egfx-meshd" sfx)
+                              pkg-root))
+                        (and pkg-root
+                             (expand-file-name
+                              (concat "native/egfx-browserd" sfx)
+                              pkg-root))
+                        cached))))
+      (or (cl-find-if #'file-executable-p cands)
+          (when (and allow-install
+                     (not noninteractive)
+                     (display-graphic-p)
+                     (not egfx-browser--client-kernel-auto-install-attempted)
+                     (bound-and-true-p egfx-install-auto-native)
+                     (not (eq (bound-and-true-p egfx-default-backend) 'mock))
+                     (or (fboundp 'egfx-install-native)
+                         (and (require 'egfx nil t)
+                              (fboundp 'egfx-install-native))))
+            (setq egfx-browser--client-kernel-auto-install-attempted t)
+            (let ((dl (condition-case err
+                          (progn
+                            (message "[egfx-browser] First-run setup: downloading prebuilt Rust runtime kernel (`egfx-meshd')...")
+                            (egfx-install-native 'egfx-mesh))
+                        (error
+                         (message "[egfx-browser] Auto-download of `egfx-meshd' failed (%s); falling back to Python broker"
+                                  (error-message-string err))
+                         nil))))
+              (and (stringp dl) (file-executable-p dl) dl)))))))
+
+(defun egfx-browser--client-headless-host-bin (&optional root allow-install)
+  "Return executable path of standalone `egfx-browser-host', or nil.
+When ALLOW-INSTALL is non-nil in GUI Emacs with `egfx-install-auto-native',
+performs a one-time on-demand download of `egfx-browser-host'."
   (let* ((pkg-root (or root (egfx-browser--package-root)))
          (sfx (if (eq system-type 'windows-nt) ".exe" ""))
+         (env-bin (getenv "EGFX_BROWSER_HOST_BIN"))
          (cached (and (fboundp 'egfx-native-find-module)
-                      (ignore-errors (egfx-native-find-module 'egfx-mesh))))
+                      (ignore-errors
+                        (egfx-native-find-module 'egfx-browser-host nil pkg-root))))
+         (cache-dir (and (fboundp 'egfx-native-cache-dir)
+                         (ignore-errors (egfx-native-cache-dir))))
          (cands
           (delq nil
-                (list (and pkg-root
-                           (expand-file-name
-                            (concat "../../packages/egfx-mesh/native/egfx-meshd" sfx)
-                            pkg-root))
+                (list (and (stringp env-bin)
+                           (not (string-empty-p (string-trim env-bin)))
+                           (expand-file-name (string-trim env-bin)))
                       (and pkg-root
+                           (expand-file-name (concat "native/egfx-browser-host" sfx) pkg-root))
+                      (and pkg-root
+                           (expand-file-name (concat "native/build/egfx-browser-host" sfx) pkg-root))
+                      cached
+                      (and cache-dir
                            (expand-file-name
-                            (concat "native/egfx-browserd" sfx)
-                            pkg-root))
-                      cached))))
-    (cl-find-if #'file-executable-p cands)))
+                            (concat "egfx-browser-host/2/egfx-browser-host" sfx)
+                            cache-dir))
+                      (and cache-dir
+                           (expand-file-name
+                            (concat "egfx-browser/2/egfx-browser-host" sfx)
+                            cache-dir))))))
+    (or (cl-find-if #'file-executable-p cands)
+        (when (and allow-install
+                   (not noninteractive)
+                   (display-graphic-p)
+                   (not egfx-browser--client-host-auto-install-attempted)
+                   (bound-and-true-p egfx-install-auto-native)
+                   (not (eq (bound-and-true-p egfx-default-backend) 'mock))
+                   (or (fboundp 'egfx-install-native)
+                       (and (require 'egfx nil t)
+                            (fboundp 'egfx-install-native))))
+          (setq egfx-browser--client-host-auto-install-attempted t)
+          (let ((dl (condition-case err
+                        (progn
+                          (message "[egfx-browser] First-run setup: downloading prebuilt headless host (`egfx-browser-host')...")
+                          (egfx-install-native 'egfx-browser-host))
+                      (error
+                       (message "[egfx-browser] Auto-download of `egfx-browser-host' failed (%s)"
+                                (error-message-string err))
+                       nil))))
+            (and (stringp dl) (file-executable-p dl) dl))))))
 
-(defun egfx-browser--client-spawn-daemon ()
-  "Spawn detached `egfx-browserd' (preferring native Rust kernel) and return info."
+(defun egfx-browser--client-spawn-daemon (&optional allow-install)
+  "Spawn detached `egfx-browserd' (preferring Rust kernel) and return info.
+Passes `EGFX_BROWSER_APP_ROOT' and `default-directory' so a cached
+`egfx-meshd' resolves `assets/egfx-io-bus.js' and matches `code_fingerprint'."
   (let* ((root (egfx-browser--package-root))
-         (rust-bin (egfx-browser--client-rust-daemon-bin root))
+         (rust-bin (egfx-browser--client-rust-daemon-bin root allow-install))
          (ctl (and root (expand-file-name "bin/egfx-browser-ctl" root)))
          (rdir (egfx-browser--client-runtime-dir))
-         (sdir (egfx-browser--store-session-dir)))
+         (sdir (egfx-browser--store-session-dir))
+         (process-environment
+          (if (and (stringp root) (file-directory-p root))
+              (cons (concat "EGFX_BROWSER_APP_ROOT=" (directory-file-name (expand-file-name root)))
+                    process-environment)
+            process-environment))
+         (default-directory
+          (if (and (stringp root) (file-directory-p root))
+              (file-name-as-directory (expand-file-name root))
+            default-directory)))
     (cond
      (rust-bin
       (ignore-errors
@@ -797,28 +1009,36 @@ Signals `egfx-browser-error' on failure or timeout."
   "Return non-nil when running broker INFO predates current kernel or assets."
   (when info
     (let* ((rev (or (alist-get 'protocol_rev info) 0))
+           (eng (alist-get 'engine info))
+           (ver (alist-get 'version info))
            (fp (alist-get 'code_fingerprint info))
            (started (or (alist-get 'started_at info) 0))
            (addr (alist-get 'address info))
            (live-addr-p (or (equal (alist-get 'transport info) "tcp")
                             (and (stringp addr) (file-exists-p addr))))
            (root (egfx-browser--package-root))
-           (bins (if (eq system-type 'windows-nt)
-                     '("native/egfx-browserd.exe" "native/egfx-browser-host.exe")
-                   '("native/egfx-browserd" "native/egfx-browser-host"))))
+           (rust-bin (egfx-browser--client-rust-daemon-bin root nil))
+           (bins (delq nil
+                       (append
+                        (list rust-bin)
+                        (mapcar (lambda (rel) (and root (expand-file-name rel root)))
+                                (if (eq system-type 'windows-nt)
+                                    '("native/egfx-browserd.exe" "native/egfx-browser-host.exe")
+                                  '("native/egfx-browserd" "native/egfx-browser-host")))))))
       (or (not (integerp rev))
           (< rev egfx-browser--client-min-protocol-rev)
+          (and rust-bin
+               (or (equal eng "python-fallback")
+                   (and (eql ver 1) (null eng))))
           (if (and (stringp fp) (not (string-empty-p fp)))
               (or (when-let* ((local-fp (egfx-browser--client-code-fingerprint root)))
                     (not (equal fp local-fp)))
                   (and live-addr-p
-                       root
                        (numberp started)
                        (> started 0)
                        (cl-some
-                        (lambda (rel)
-                          (let* ((f (expand-file-name rel root))
-                                 (attrs (and (file-exists-p f) (file-attributes f))))
+                        (lambda (f)
+                          (let ((attrs (and (stringp f) (file-exists-p f) (file-attributes f))))
                             (and attrs
                                  (> (float-time (file-attribute-modification-time attrs))
                                     (+ started 0.5)))))
@@ -837,8 +1057,9 @@ Signals `egfx-browser-error' on failure or timeout."
 
 (defun egfx-browser--client-ensure-connected (&optional spawn-if-missing)
   "Connect and authenticate to `egfx-browserd'.
-When SPAWN-IF-MISSING is non-nil, start `egfx_browserd.py' if not running.
-Automatically upgrades a running broker whose protocol or source code is stale."
+When SPAWN-IF-MISSING is non-nil, start `egfx-meshd' (auto-downloading the
+prebuilt Rust binary if needed, or falling back to `server/egfx_browserd.py').
+Upgrades a running broker whose protocol, engine, or assets are stale."
   (cond
    ((eq egfx-browser-server-policy 'disabled) nil)
    ((egfx-browser--client-connected-p) t)
@@ -846,9 +1067,9 @@ Automatically upgrades a running broker whose protocol or source code is stale."
     (let* ((raw-info (egfx-browser--client-read-broker-info))
            (info (cond
                   ((and raw-info (egfx-browser--client-broker-stale-p raw-info))
-                   (or (egfx-browser--client-spawn-daemon) raw-info))
+                   (or (egfx-browser--client-spawn-daemon spawn-if-missing) raw-info))
                   (raw-info raw-info)
-                  (spawn-if-missing (egfx-browser--client-spawn-daemon))
+                  (spawn-if-missing (egfx-browser--client-spawn-daemon t))
                   (t nil))))
       (when info
         (condition-case nil
@@ -900,6 +1121,7 @@ Automatically upgrades a running broker whose protocol or source code is stale."
                                 (<= egfx-browser--client-last-seq srv-seq))))
                      (setq egfx-browser--client-broker-epoch epoch
                            egfx-browser--client-authed t)
+                     (egfx-browser--client-update-capabilities (or res info))
                      ;; On initial attach (or after a broker restart), anchor
                      ;; `last-seq` to the broker's current `latest_seq` so stale
                      ;; historical events from dead Emacs sessions are NEVER
@@ -1030,6 +1252,8 @@ Automatically upgrades a running broker whose protocol or source code is stale."
     (delete-process egfx-browser--client-proc))
   (setq egfx-browser--client-proc nil
         egfx-browser--client-authed nil
+        egfx-browser--client-engine nil
+        egfx-browser--client-capabilities nil
         egfx-browser--client-rx-buf "")
   (when (called-interactively-p 'any)
     (message "Disconnected from egfx-browserd"))
@@ -1068,11 +1292,20 @@ connects to (or starts) `egfx-browserd' when enabled."
                       (egfx-browser--client-read-live-remotes)))
          (engine (or (and st (alist-get 'engine st))
                      (and info (alist-get 'engine info))
-                     "python"))
+                     egfx-browser--client-engine
+                     "python-fallback"))
+         (caps (if (or st info)
+                   (egfx-browser--client-update-capabilities (or st info))
+                 egfx-browser--client-capabilities))
+         (kernel-bin (egfx-browser--client-rust-daemon-bin nil nil))
+         (host-bin (egfx-browser--client-headless-host-bin nil))
          (server-live (or (and st (alist-get 'server_live_tabs st))
                           (length (and st (append (alist-get 'worker_tabs st) nil)))))
          (res (list :connected connected
                     :engine engine
+                    :capabilities caps
+                    :kernel-bin kernel-bin
+                    :host-bin host-bin
                     :protocol-rev (or (and info (alist-get 'protocol_rev info)) 0)
                     :client-id (egfx-browser--client-id)
                     :client-label (egfx-browser--effective-client-label)
@@ -1093,6 +1326,10 @@ connects to (or starts) `egfx-browserd' when enabled."
               "======================================"
               (format "Kernel engine:   %s (protocol rev %s)"
                       engine (plist-get res :protocol-rev))
+              (format "Kernel binary:   %s"
+                      (or kernel-bin "(not installed; run M-x egfx-install-native RET egfx-mesh)"))
+              (format "Capabilities:    %s"
+                      (if caps (mapconcat #'identity caps ", ") "(offline)"))
               (format "Client:          %s (%s)"
                       (egfx-browser--effective-client-label)
                       (egfx-browser--client-id))
@@ -1109,10 +1346,15 @@ connects to (or starts) `egfx-browserd' when enabled."
                             (info (format "running (PID %s, detached)"
                                           (alist-get 'pid info)))
                             (t "offline (local SQLite WAL active)")))
-              (format "Headless host:   %s (%d server-live tab%s)"
-                      (if (plist-get res :worker-running) "running" "idle")
+              (format "Headless host:   %s (%d server-live tab%s%s)"
+                      (if (plist-get res :worker-running)
+                          "running"
+                        (if host-bin "ready/idle" "not installed"))
                       server-live
-                      (if (= server-live 1) "" "s"))
+                      (if (= server-live 1) "" "s")
+                      (if host-bin
+                          (format ", %s" host-bin)
+                        "; run M-x egfx-install-native RET egfx-browser-host"))
               (format "Remote links:    %d%s"
                       (length remotes)
                       (if remotes
@@ -1176,7 +1418,8 @@ local has zero hits, and memoizes results for 1.5s across completion passes."
                    (and (not noninteractive)
                         (not (eq egfx-browser-server-policy 'disabled))
                         (egfx-browser--client-read-broker-info)
-                        (ignore-errors (egfx-browser--client-ensure-connected nil)))))
+                        (ignore-errors (egfx-browser--client-ensure-connected nil))))
+               (egfx-browser--client-has-capability-p "memory"))
       (let* ((sid (egfx-browser--active-session))
              (ckey (list sid q cap))
              (now (float-time)))

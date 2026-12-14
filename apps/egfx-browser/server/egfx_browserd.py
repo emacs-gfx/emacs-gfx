@@ -36,14 +36,19 @@ from server.protocol import (  # noqa: E402
     ERR_BLOCKED,
     ERR_CONFLICT,
     ERR_INTERNAL,
+    ERR_METHOD_NOT_FOUND,
     ERR_NOT_FOUND,
     ERR_TIMEOUT,
     ERR_USAGE,
+    FALLBACK_ENGINE,
+    RUST_KERNEL_INSTALL_HINT,
+    RUST_KERNEL_ONLY_RPC_PREFIXES,
     SERVER_VERSION,
     EventRingBuffer,
     RpcFail,
     decode_frame,
     encode_frame,
+    fallback_capabilities,
     gen_id,
     generate_token,
     has_local_desktop_gui,
@@ -2642,9 +2647,13 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
                     exclude_client=conn.client_id,
                 )
                 self._sync_remote_peer_presence()
+            worker_avail = self.worker.binary_path() is not None
             return {
                 "server_version": SERVER_VERSION,
+                "engine": FALLBACK_ENGINE,
                 "protocol_rev": BROKER_PROTOCOL_REV,
+                "capabilities": fallback_capabilities(worker_avail),
+                "worker_available": worker_avail,
                 "code_fingerprint": self.code_fingerprint,
                 "pid": os.getpid(),
                 "session_id": conn.session_id,
@@ -2663,9 +2672,12 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
             for slug, gw in self._remote_gateways.items():
                 live_map[slug] = gw.to_entry()
             remotes = [public_remote_view(v) for v in live_map.values()]
+            worker_avail = self.worker.binary_path() is not None
             return {
                 "server_version": SERVER_VERSION,
+                "engine": FALLBACK_ENGINE,
                 "protocol_rev": BROKER_PROTOCOL_REV,
+                "capabilities": fallback_capabilities(worker_avail),
                 "code_fingerprint": self.code_fingerprint,
                 "pid": os.getpid(),
                 "uptime_sec": round(time.time() - self.started_at, 2),
@@ -2673,6 +2685,7 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
                 "store_dir": str(self.store.store_dir),
                 "latest_seq": self.events.seq,
                 "worker_running": self.worker.running(),
+                "worker_available": worker_avail,
                 "worker_tabs": sorted(self.worker.active_tabs),
                 "remotes": remotes,
                 "clients": [
@@ -3910,6 +3923,16 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
         if method == "client.perform":
             return await self._handle_client_perform(p)
 
+        if method.startswith(RUST_KERNEL_ONLY_RPC_PREFIXES):
+            raise RpcFail(
+                ERR_METHOD_NOT_FOUND,
+                f"RPC method `{method}` requires the native Rust kernel (`egfx-meshd`); "
+                f"currently running `{FALLBACK_ENGINE}`.",
+                "unsupported",
+                need="rust-kernel",
+                hint=RUST_KERNEL_INSTALL_HINT,
+            )
+
         raise RpcFail(ERR_USAGE, f"未知 RPC 方法: {method}", "usage")
 
     def _resolve_tab_id(self, p: dict[str, Any]) -> str:
@@ -4315,12 +4338,16 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
     # ------------------------------------------------------------------
 
     def _write_runtime_info(self) -> None:
+        worker_avail = self.worker.binary_path() is not None
         write_broker_info(
             self.runtime_dir,
             {
                 "version": 1,
                 "server_version": SERVER_VERSION,
+                "engine": FALLBACK_ENGINE,
                 "protocol_rev": BROKER_PROTOCOL_REV,
+                "capabilities": fallback_capabilities(worker_avail),
+                "worker_available": worker_avail,
                 "code_fingerprint": self.code_fingerprint,
                 "pid": os.getpid(),
                 "transport": self.transport,

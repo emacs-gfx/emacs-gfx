@@ -4978,5 +4978,210 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
               (should (null mode-line-format))))
         (when (buffer-live-p buf) (kill-buffer buf))))))
 
+(ert-deftest egfx-browser-test-kernel-capability-gate-and-fallback-upgrade ()
+  "Verify Issue #33 root fixes: capability gating before Quick Action recording,
+Python fallback upgrade detection, and `egfx-browser-doctor' kernel reporting."
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness _calls _emit
+      (let* ((buf (egfx-browser-open "https://example.com/quick-action"))
+             (trace-started nil)
+             (egfx-browser--client-proc nil)
+             (egfx-browser--client-authed nil)
+             (egfx-browser--client-engine nil)
+             (egfx-browser--client-capabilities nil)
+             (process-environment
+              (cons "EGFX_BROWSER_FORCE_PYTHON_CTL=1" process-environment)))
+        (unwind-protect
+            (progn
+              ;; 1. Under Python fallback, `egfx-browser-syscall-record' fails fast BEFORE
+              ;;    invoking `startTrace()' and never leaves `egfx-browser--syscall-recording' set.
+              (cl-letf (((symbol-function 'egfx-browser--io-bus-eval)
+                         (lambda (expr _req-clip cb)
+                           (when (string-match-p "startTrace" expr)
+                             (setq trace-started t))
+                           (funcall cb t "{\"ok\":true}")))
+                        ((symbol-function 'egfx-browser--client-rpc-sync)
+                         (lambda (method _params &optional _timeout)
+                           (pcase method
+                             ("server.status"
+                              '((engine . "python-fallback")
+                                (protocol_rev . 13)
+                                (capabilities . ["sessions" "tabs" "remote"])))
+                             (_ (error "Unexpected RPC on fallback: %s" method))))))
+                (with-current-buffer buf
+                  (let ((err (should-error (egfx-browser-syscall-record) :type 'user-error)))
+                    (should (string-match-p "egfx-meshd" (error-message-string err)))
+                    (should (string-match-p "egfx-install-native" (error-message-string err))))
+                  (should-not trace-started)
+                  (should-not egfx-browser--syscall-recording)
+                  (should-error (egfx-browser-memory-search "rust") :type 'user-error)
+                  (should-error (egfx-browser-watch-list) :type 'user-error)
+                  (should-error (egfx-browser-process-list) :type 'user-error)))
+
+              ;; 2. Stale check upgrades running Python fallback once a Rust kernel exists.
+              (let ((fake-bin (make-temp-file "egfx-meshd-stub-")))
+                (unwind-protect
+                    (progn
+                      (set-file-modes fake-bin #o755)
+                      (let ((process-environment
+                             (cons (concat "EGFX_BROWSER_KERNEL_BIN=" fake-bin)
+                                   (cl-remove-if
+                                    (lambda (s) (string-prefix-p "EGFX_BROWSER_FORCE_PYTHON_CTL=" s))
+                                    process-environment))))
+                        (should (equal (egfx-browser--client-rust-daemon-bin nil nil) fake-bin))
+                        (should (egfx-browser--client-broker-stale-p
+                                 `((engine . "python-fallback")
+                                   (protocol_rev . 13)
+                                   (code_fingerprint . ,(egfx-browser--client-code-fingerprint))
+                                   (started_at . ,(+ (float-time) 60)))))
+                        (should (egfx-browser--client-broker-stale-p
+                                 `((version . 1)
+                                   (protocol_rev . 13)
+                                   (code_fingerprint . ,(egfx-browser--client-code-fingerprint))
+                                   (started_at . ,(+ (float-time) 60)))))
+                        (should-not (egfx-browser--client-broker-stale-p
+                                     `((engine . "rust-kernel")
+                                       (protocol_rev . 14)
+                                       (code_fingerprint . ,(egfx-browser--client-code-fingerprint))
+                                       (started_at . ,(+ (float-time) 60)))))))
+                  (ignore-errors (delete-file fake-bin))))
+
+              ;; 3. `egfx-browser-doctor' surfaces runtime kernel & headless host diagnostics.
+              (let ((doc (egfx-browser-doctor)))
+                (should (plist-member doc :kernel-engine))
+                (should (plist-member doc :kernel-binary))
+                (should (plist-member doc :headless-host-binary))
+                (should (cl-some (lambda (item)
+                                   (string-match-p "Rust runtime kernel" (car item)))
+                                 (plist-get doc :optional)))
+                (should (cl-some (lambda (item)
+                                   (string-match-p "egfx-install-native RET egfx-browser-host" (nth 2 item)))
+                                 (plist-get doc :optional)))))
+          (when (buffer-live-p buf) (kill-buffer buf)))))))
+
+(ert-deftest egfx-browser-test-syscall-httponly-cookie-sync-and-headless-host-gate ()
+  "Verify Quick Action save flushes HttpOnly cookies, and headless-host gating works."
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness _calls _emit
+      (let* ((buf (egfx-browser-open "https://auth.example/app"))
+             (priv-buf (egfx-browser-open-private "https://auth.example/private"))
+             (rpc-seq nil)
+             (egfx-browser--client-proc nil)
+             (egfx-browser--client-authed nil)
+             (egfx-browser--client-engine nil)
+             (egfx-browser--client-capabilities nil)
+             (fake-cookies
+              '(((name . "SESSION") (value . "secret_http_only")
+                 (domain . "auth.example") (path . "/")
+                 (httpOnly . t) (secure . :json-false)))))
+        (unwind-protect
+            (progn
+              ;; 1. Non-private Quick Action save pushes HttpOnly cookies BEFORE `syscall.compile'.
+              (cl-letf (((symbol-function 'egfx-browser--export-buffer-cookies-async)
+                         (lambda (_b cb) (funcall cb fake-cookies)))
+                        ((symbol-function 'egfx-browser--io-bus-eval)
+                         (lambda (expr _req-clip cb)
+                           (if (string-match-p "startTrace" expr)
+                               (funcall cb t "{\"ok\":true}")
+                             (funcall cb t "{\"started_at\":1.0,\"page_url\":\"https://auth.example/app\",\"inputs\":[],\"entries\":[{\"method\":\"GET\",\"url\":\"https://auth.example/api\",\"status\":200,\"gesture_epoch\":1}]}"))))
+                        ((symbol-function 'egfx-browser--client-rpc-sync)
+                         (lambda (method params &optional _timeout)
+                           (push (cons method params) rpc-seq)
+                           (pcase method
+                             ("server.status"
+                              '((engine . "rust-kernel")
+                                (protocol_rev . 14)
+                                (capabilities . ["sessions" "tabs" "remote" "proc" "syscall"])))
+                             ("remote.push_cookies" '((ok . t) (count . 1)))
+                             ("syscall.compile"
+                              '((ok . t) (syscall . ((name . "authed-call") (params . []) (steps . [((method . "GET"))])))))))))
+                (with-current-buffer buf
+                  (should (equal (egfx-browser-syscall-record) '(:recording t)))
+                  (let ((compiled (egfx-browser-syscall-record "authed-call")))
+                    (should (alist-get 'ok compiled))))
+                (let* ((ordered (nreverse (copy-sequence rpc-seq)))
+                       (methods (mapcar #'car ordered))
+                       (push-pos (cl-position "remote.push_cookies" methods :test #'equal))
+                       (comp-pos (cl-position "syscall.compile" methods :test #'equal))
+                       (push-params (cdr (assoc "remote.push_cookies" ordered))))
+                  (should (integerp push-pos))
+                  (should (integerp comp-pos))
+                  (should (< push-pos comp-pos))
+                  (should (= (length (alist-get "cookies" push-params nil nil #'equal)) 1))))
+
+              ;; 2. Private tab recording never pushes cookies into persistent OriginVault.
+              (setq rpc-seq nil)
+              (cl-letf (((symbol-function 'egfx-browser--export-buffer-cookies-async)
+                         (lambda (_b _cb) (error "Private tab must not export cookies")))
+                        ((symbol-function 'egfx-browser--io-bus-eval)
+                         (lambda (expr _req-clip cb)
+                           (if (string-match-p "startTrace" expr)
+                               (funcall cb t "{\"ok\":true}")
+                             (funcall cb t "{\"started_at\":1.0,\"page_url\":\"https://auth.example/private\",\"inputs\":[],\"entries\":[{\"method\":\"GET\",\"url\":\"https://auth.example/api\",\"status\":200,\"gesture_epoch\":1}]}"))))
+                        ((symbol-function 'egfx-browser--client-rpc-sync)
+                         (lambda (method params &optional _timeout)
+                           (push (cons method params) rpc-seq)
+                           (pcase method
+                             ("server.status"
+                              '((engine . "rust-kernel")
+                                (protocol_rev . 14)
+                                (capabilities . ["sessions" "tabs" "remote" "proc" "syscall"])))
+                             ("syscall.compile"
+                              '((ok . t) (syscall . ((name . "priv-call") (params . []) (steps . [((method . "GET"))])))))))))
+                (with-current-buffer priv-buf
+                  (should (equal (egfx-browser-syscall-record) '(:recording t)))
+                  (should (alist-get 'ok (egfx-browser-syscall-record "priv-call"))))
+                (should-not (assoc "remote.push_cookies" rpc-seq)))
+
+              ;; 3. Local Keep Alive (`proc.bg`) & force-browser Quick Action fail fast
+              ;;    when `headless-host' capability is absent, with actionable hint & grammar.
+              (cl-letf (((symbol-function 'egfx-browser--active-online-remote-entry)
+                         (lambda (&optional _b) nil))
+                        ((symbol-function 'egfx-browser--client-headless-host-bin)
+                         (lambda (&optional _r _allow) nil))
+                        ((symbol-function 'egfx-browser--client-rpc-sync)
+                         (lambda (method _params &optional _timeout)
+                           (pcase method
+                             ("server.status"
+                              '((engine . "rust-kernel")
+                                (protocol_rev . 14)
+                                (worker_available . nil)
+                                (capabilities . ["sessions" "tabs" "remote" "proc" "syscall"])))
+                             (_ (error "Unexpected RPC without headless-host: %s" method))))))
+                (with-current-buffer buf
+                  (let ((err-bg (should-error (egfx-browser-process-bg) :type 'user-error))
+                        (err-fb (should-error (egfx-browser-syscall-run "authed-call" nil t)
+                                              :type 'user-error)))
+                    (should (string-match-p "24/7 Keep Alive requires `egfx-browser-host'"
+                                            (error-message-string err-bg)))
+                    (should (string-match-p "egfx-install-native RET egfx-browser-host"
+                                            (error-message-string err-bg)))
+                    (should (string-match-p "Browser-mode Quick Actions require `egfx-browser-host'"
+                                            (error-message-string err-fb))))))
+
+              ;; 4. Cached `egfx-browser-host' is discovered under `<XDG_CACHE_HOME>/emacs-gfx/native/egfx-browser-host/2/'.
+              (let* ((tmp-xdg (make-temp-file "egfx-host-xdg-" t))
+                     (tmp-pkg (make-temp-file "egfx-host-pkg-" t))
+                     (sfx (if (eq system-type 'windows-nt) ".exe" ""))
+                     (cached-host (expand-file-name
+                                   (concat "emacs-gfx/native/egfx-browser-host/2/egfx-browser-host" sfx)
+                                   tmp-xdg)))
+                (unwind-protect
+                    (progn
+                      (make-directory (file-name-directory cached-host) t)
+                      (write-region "#!/bin/sh\necho egfx-browser-host\n" nil cached-host nil 'silent)
+                      (set-file-modes cached-host #o755)
+                      (let ((process-environment
+                             (cons (concat "XDG_CACHE_HOME=" tmp-xdg)
+                                   (cl-remove-if
+                                    (lambda (s) (string-prefix-p "EGFX_BROWSER_HOST_BIN=" s))
+                                    process-environment))))
+                        (should (equal (egfx-browser--client-headless-host-bin tmp-pkg nil)
+                                       cached-host))))
+                  (ignore-errors (delete-directory tmp-xdg t))
+                  (ignore-errors (delete-directory tmp-pkg t)))))
+          (when (buffer-live-p buf) (kill-buffer buf))
+          (when (buffer-live-p priv-buf) (kill-buffer priv-buf)))))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

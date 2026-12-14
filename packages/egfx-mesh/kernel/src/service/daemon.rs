@@ -20,9 +20,9 @@ use crate::fabric::{
 use crate::pty::PtySupervisor;
 use crate::service::inbox::AttentionInbox;
 use crate::service::protocol::{
-    compute_code_fingerprint, has_local_desktop_gui, load_live_remotes_file, resolve_app_root,
-    sanitize_remote_slug, write_atomic_0600, EventRingBuffer, RpcFail, BROKER_PROTOCOL_REV,
-    ERR_AUTH, ERR_METHOD_NOT_FOUND, SERVER_VERSION,
+    compute_code_fingerprint, has_local_desktop_gui, kernel_capabilities, load_live_remotes_file,
+    resolve_app_root, sanitize_remote_slug, write_atomic_0600, EventRingBuffer, RpcFail,
+    BROKER_PROTOCOL_REV, ERR_AUTH, ERR_METHOD_NOT_FOUND, SERVER_VERSION,
 };
 use crate::vault::{
     bool_field, f64_field, gen_id, generate_token, i64_field, local_hostname, normalize_session_id,
@@ -310,12 +310,15 @@ impl KernelDaemon {
         }
 
         let my_pid = std::process::id() as i64;
+        let caps = kernel_capabilities(self.kernel.host.binary_path().is_some());
         let info = json!({
             "pid": my_pid,
             "version": SERVER_VERSION,
             "engine": "rust-kernel",
             "protocol_rev": BROKER_PROTOCOL_REV,
+            "capabilities": caps,
             "code_fingerprint": self.code_fingerprint,
+            "app_root": self.app_root.to_string_lossy(),
             "transport": transport_name,
             "address": bind_addr,
             "router_proxy": router_proxy_url,
@@ -693,6 +696,7 @@ impl KernelDaemon {
                 );
             }
             let latest_seq = self.events.lock().await.seq;
+            let worker_available = self.kernel.host.binary_path().is_some();
             return Ok(json!({
                 "ok": true,
                 "client_id": cid,
@@ -700,6 +704,8 @@ impl KernelDaemon {
                 "version": SERVER_VERSION,
                 "engine": "rust-kernel",
                 "protocol_rev": BROKER_PROTOCOL_REV,
+                "capabilities": kernel_capabilities(worker_available),
+                "worker_available": worker_available,
                 "code_fingerprint": self.code_fingerprint,
                 "store_dir": self.db.store_dir().to_string_lossy(),
                 "latest_seq": latest_seq,
@@ -767,6 +773,7 @@ impl KernelDaemon {
                     "off"
                 };
                 let worker_running = self.kernel.host.is_running().await;
+                let worker_available = self.kernel.host.binary_path().is_some();
                 let server_live_count = self.kernel.live_count().await;
                 Ok(json!({
                     "ok": true,
@@ -774,12 +781,14 @@ impl KernelDaemon {
                     "version": SERVER_VERSION,
                     "engine": "rust-kernel",
                     "protocol_rev": BROKER_PROTOCOL_REV,
+                    "capabilities": kernel_capabilities(worker_available),
                     "code_fingerprint": self.code_fingerprint,
+                    "app_root": self.app_root.to_string_lossy(),
                     "runtime_dir": self.runtime_dir.to_string_lossy(),
                     "store_dir": self.db.store_dir().to_string_lossy(),
                     "remote_control": rc_status,
                     "worker_running": worker_running,
-                    "worker_available": self.kernel.host.binary_path().is_some(),
+                    "worker_available": worker_available,
                     "server_live_tabs": server_live_count,
                     "sessions": sessions,
                     "clients": leases,

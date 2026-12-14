@@ -1460,5 +1460,78 @@
         (should-not (egfx-install--maybe-auto-native 'egfx))
         (should (equal calls '(egfx)))))))
 
+(ert-deftest egfx-test-native-deps-and-cross-package-manifest ()
+  ;; `egfx-browser' declares `:native-deps (egfx-mesh egfx-browser-host)', so
+  ;; `egfx-install' syncs both `egfx-meshd' and `egfx-browser-host' alongside
+  ;; `egfx-browser-webview' AND verifies their SHA-256 via
+  ;; `egfx-browser/native/manifest.json' even without `egfx-mesh' installed.
+  (let ((targets (egfx-install--native-targets '(egfx-browser))))
+    (should (memq 'egfx targets))
+    (should (memq 'egfx-browser targets))
+    (should (memq 'egfx-mesh targets))
+    (should (memq 'egfx-browser-host targets)))
+  (let ((host-spec (cdr (assq 'egfx-browser-host egfx-native-release-catalog))))
+    (should (eq (plist-get host-spec :kind) 'binary))
+    (should (eq (plist-get host-spec :root-package) 'egfx-browser))
+    (should (equal (plist-get host-spec :module) "egfx-browser-host")))
+  (let* ((tmp-pkg (make-temp-file "egfx-cross-man-" t))
+         (tmp-xdg (make-temp-file "egfx-cross-xdg-" t))
+         (plat (egfx-native-platform))
+         (want-sha "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (want-host-sha "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+         (load-path (list tmp-pkg))
+         (process-environment (cons (concat "XDG_CACHE_HOME=" tmp-xdg) process-environment))
+         (egfx-package-catalog
+          '((egfx-fake-app :group application :native t
+                           :native-deps (egfx-fake-kern egfx-fake-host)
+                           :deps nil :summary "Fake app")
+            (egfx-fake-kern :group framework :native t :deps nil :summary "Fake kernel")))
+         (egfx-native-release-catalog
+          '((egfx-fake-app  :module "egfx-fake-app-mod" :version "2" :repo "emacs-gfx/test")
+            (egfx-fake-kern :module "egfx-fake-meshd" :kind binary :version "1" :repo "emacs-gfx/test")
+            (egfx-fake-host :module "egfx-fake-host" :kind binary :version "2"
+                            :repo "emacs-gfx/test" :root-package egfx-fake-app))))
+    (unwind-protect
+        (progn
+          (write-region "(provide 'egfx-fake-app)\n" nil
+                        (expand-file-name "egfx-fake-app.el" tmp-pkg) nil 'silent)
+          (make-directory (expand-file-name "native" tmp-pkg) t)
+          (write-region
+           (json-encode
+            `((schema . 1)
+              (package . "egfx-fake-app")
+              (modules . [((name . "egfx-fake-app-mod")
+                           (version . "2")
+                           (platforms . ((,(intern plat) . ((sha256 . "1111111111111111111111111111111111111111111111111111111111111111"))))))
+                          ((name . "egfx-fake-meshd")
+                           (version . "1")
+                           (platforms . ((,(intern plat) . ((sha256 . ,want-sha)
+                                                            (urls . ["https://example.invalid/egfx-fake-meshd"]))))))
+                          ((name . "egfx-fake-host")
+                           (version . "2")
+                           (platforms . ((,(intern plat) . ((sha256 . ,want-host-sha)
+                                                            (urls . ["https://example.invalid/egfx-fake-host"]))))))])))
+           nil (expand-file-name "native/manifest.json" tmp-pkg) nil 'silent)
+          ;; Cross-package manifest resolution works for both `:native-deps'.
+          (let ((entry (egfx--manifest-entry 'egfx-fake-kern plat))
+                (host-entry (egfx--manifest-entry 'egfx-fake-host plat)))
+            (should (equal (cdr (assoc "sha256" entry)) want-sha))
+            (should (equal (cdr (assoc "urls" entry))
+                           '("https://example.invalid/egfx-fake-meshd")))
+            (should (equal (cdr (assoc "sha256" host-entry)) want-host-sha)))
+          ;; `:root-package' delegates local lookup and falls back to per-package cache.
+          (let* ((ext (if (eq system-type 'windows-nt) ".exe" ""))
+                 (cached-host (expand-file-name
+                               (format "emacs-gfx/native/egfx-fake-host/2/egfx-fake-host%s" ext)
+                               tmp-xdg))
+                 (local-host (expand-file-name (format "native/egfx-fake-host%s" ext) tmp-pkg)))
+            (make-directory (file-name-directory cached-host) t)
+            (write-region "cached" nil cached-host nil 'silent)
+            (should (equal (egfx-native-find-module 'egfx-fake-host) cached-host))
+            (write-region "local" nil local-host nil 'silent)
+            (should (equal (egfx-native-find-module 'egfx-fake-host) local-host))))
+      (ignore-errors (delete-directory tmp-pkg t))
+      (ignore-errors (delete-directory tmp-xdg t)))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

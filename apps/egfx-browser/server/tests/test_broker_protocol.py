@@ -1593,6 +1593,301 @@ class TestStandaloneNativeWorkerIntegration(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_python_fallback_reports_unsupported_and_cached_rust_kernel_upgrades(self) -> None:
+        """Issue #33 regression: Python fallback fails fast with `unsupported`/`rust-kernel`,
+        while an isolated installed package without `native/egfx-browserd` auto-discovers
+        cached `egfx-meshd`, upgrades any running Python broker, and runs `syscall` end-to-end.
+        """
+        import shutil
+        import socket as sock_mod
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, urlparse
+
+        from server.protocol import server_code_fingerprint
+
+        py_env = dict(os.environ)
+        py_env["EGFX_BROWSER_FORCE_PYTHON_CTL"] = "1"
+        py_env.pop("EGFX_BROWSER_KERNEL_BIN", None)
+
+        def run_ctl_custom(ctl_path: Path, env: dict[str, str], *args: str) -> tuple[int, dict]:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ctl_path),
+                    "--runtime-dir",
+                    str(self.rdir),
+                    "--store-dir",
+                    str(self.sdir),
+                    "--json",
+                    *args,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env=env,
+            )
+            out = proc.stdout.strip()
+            return proc.returncode, (json.loads(out) if out else {})
+
+        # 1. Forced Python fallback: CLI `check` advertises `python-fallback` + capabilities
+        code, st = run_ctl_custom(CTL_BIN, py_env, "check")
+        self.assertEqual(code, 0, st)
+        self.assertEqual(st.get("engine"), "python-fallback")
+        self.assertIn("sessions", st.get("capabilities") or [])
+        self.assertNotIn("syscall", st.get("capabilities") or [])
+
+        # 2. Forced Python fallback: `syscall list` exits 1 with `error=unsupported`, `need=rust-kernel`
+        code, sc_err = run_ctl_custom(CTL_BIN, py_env, "syscall", "list")
+        self.assertEqual(code, 1, sc_err)
+        self.assertFalse(sc_err.get("ok"))
+        self.assertEqual(sc_err.get("error"), "unsupported")
+        self.assertEqual(sc_err.get("need"), "rust-kernel")
+        self.assertIn("egfx-install-native", sc_err.get("hint", ""))
+
+        # 3. Direct RPC `syscall.compile` / `syscall.list` on Python fallback returns -32601 unsupported
+        py_info = read_broker_info(self.rdir)
+        assert py_info is not None
+        self.assertEqual(py_info.get("engine"), "python-fallback")
+        if py_info.get("transport") == "tcp":
+            host, port_s = str(py_info["address"]).rsplit(":", 1)
+            sk = sock_mod.create_connection((host, int(port_s)), timeout=5.0)
+        else:
+            sk = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+            sk.settimeout(5.0)
+            sk.connect(str(py_info["address"]))
+        try:
+            rf = sk.makefile("rb")
+            sk.sendall(
+                encode_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "client.hello",
+                        "params": {
+                            "token": py_info["token"],
+                            "client_id": "test_py_rpc",
+                            "kind": "cli",
+                            "pid": os.getpid(),
+                        },
+                    }
+                )
+            )
+            hello = decode_frame(rf.readline())["result"]
+            self.assertEqual(hello.get("engine"), "python-fallback")
+            self.assertNotIn("syscall", hello.get("capabilities") or [])
+            sk.sendall(
+                encode_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "syscall.compile",
+                        "params": {"session_id": "default", "name": "demo", "trace": {}},
+                    }
+                )
+            )
+            resp = decode_frame(rf.readline())
+            err = resp.get("error") or {}
+            self.assertEqual(err.get("code"), -32601)
+            self.assertEqual((err.get("data") or {}).get("error"), "unsupported")
+            self.assertEqual((err.get("data") or {}).get("need"), "rust-kernel")
+        finally:
+            sk.close()
+
+        # 4. Simulated ELPA install (no `native/egfx-browserd`, no sibling `packages/egfx-mesh`)
+        #    with prebuilt `egfx-meshd` in `XDG_CACHE_HOME/emacs-gfx/native/egfx-mesh/1/`.
+        sfx = ".exe" if sys.platform == "win32" else ""
+        src_kernel = next(
+            (
+                p
+                for p in (
+                    APP_ROOT.parent.parent / "packages" / "egfx-mesh" / "native" / f"egfx-meshd{sfx}",
+                    APP_ROOT / "native" / f"egfx-browserd{sfx}",
+                )
+                if p.is_file() and os.access(str(p), os.X_OK)
+            ),
+            None,
+        )
+        if src_kernel is None:
+            self.skipTest("Rust egfx-meshd kernel binary not built")
+
+        elpa_pkg = self.root / "elpa" / "egfx-browser-0.7.5"
+        (elpa_pkg / "bin").mkdir(parents=True)
+        shutil.copy2(CTL_BIN, elpa_pkg / "bin" / "egfx-browser-ctl")
+        shutil.copytree(APP_ROOT / "server", elpa_pkg / "server", ignore=shutil.ignore_patterns("__pycache__", "tests"))
+        shutil.copytree(APP_ROOT / "assets", elpa_pkg / "assets")
+
+        fake_xdg = self.root / "xdg-cache"
+        cached_bin = fake_xdg / "emacs-gfx" / "native" / "egfx-mesh" / "1" / f"egfx-meshd{sfx}"
+        cached_bin.parent.mkdir(parents=True)
+        shutil.copy2(src_kernel, cached_bin)
+        os.chmod(cached_bin, 0o755)
+
+        rust_env = dict(os.environ)
+        rust_env.pop("EGFX_BROWSER_FORCE_PYTHON_CTL", None)
+        rust_env.pop("EGFX_BROWSER_KERNEL_BIN", None)
+        rust_env.pop("EGFX_BROWSER_APP_ROOT", None)
+        rust_env["XDG_CACHE_HOME"] = str(fake_xdg)
+
+        # Calling isolated `bin/egfx-browser-ctl check` seamlessly upgrades the live Python broker
+        # to the cached Rust kernel AND computes the exact matching `code_fingerprint`!
+        code, st2 = run_ctl_custom(elpa_pkg / "bin" / "egfx-browser-ctl", rust_env, "check")
+        self.assertEqual(code, 0, st2)
+        self.assertEqual(st2.get("engine"), "rust-kernel")
+        self.assertIn("syscall", st2.get("capabilities") or [])
+        self.assertEqual(st2.get("code_fingerprint"), server_code_fingerprint(elpa_pkg))
+
+        code, sl = run_ctl_custom(elpa_pkg / "bin" / "egfx-browser-ctl", rust_env, "syscall", "list")
+        self.assertEqual(code, 0, sl)
+        self.assertTrue(sl.get("ok"))
+
+        # End-to-end `remote.push_cookies` (HttpOnly) + `syscall.compile` + `syscall run` via fast-http
+        class EchoHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                parsed = urlparse(self.path)
+                msg = (parse_qs(parsed.query).get("msg") or [""])[0]
+                cookie_hdr = self.headers.get("Cookie", "")
+                if "EGFX_AUTH=httponly_secret_33" not in cookie_hdr:
+                    body = json.dumps({"error": "unauthorized"}).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = json.dumps({"echo": msg, "authed": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), EchoHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            rust_info = read_broker_info(self.rdir)
+            assert rust_info is not None
+            self.assertEqual(rust_info.get("engine"), "rust-kernel")
+            if rust_info.get("transport") == "tcp":
+                host, port_s = str(rust_info["address"]).rsplit(":", 1)
+                sk2 = sock_mod.create_connection((host, int(port_s)), timeout=5.0)
+            else:
+                sk2 = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+                sk2.settimeout(5.0)
+                sk2.connect(str(rust_info["address"]))
+            try:
+                rf2 = sk2.makefile("rb")
+                sk2.sendall(
+                    encode_frame(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "client.hello",
+                            "params": {
+                                "token": rust_info["token"],
+                                "client_id": "test_rust_rpc",
+                                "kind": "cli",
+                                "pid": os.getpid(),
+                            },
+                        }
+                    )
+                )
+                decode_frame(rf2.readline())
+                sk2.sendall(
+                    encode_frame(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "remote.push_cookies",
+                            "params": {
+                                "session_id": "default",
+                                "cookies": [
+                                    {
+                                        "name": "EGFX_AUTH",
+                                        "value": "httponly_secret_33",
+                                        "domain": "127.0.0.1",
+                                        "path": "/",
+                                        "httpOnly": True,
+                                        "secure": False,
+                                    }
+                                ],
+                            },
+                        }
+                    )
+                )
+                ck_resp = decode_frame(rf2.readline())
+                self.assertIn("result", ck_resp, ck_resp)
+                self.assertTrue(ck_resp["result"]["ok"])
+
+                trace = {
+                    "started_at": 1.0,
+                    "ended_at": 2.0,
+                    "page_url": f"http://127.0.0.1:{port}/",
+                    "inputs": [{"epoch": 1, "key": "msg", "value": "hello-world", "ts": 1.5}],
+                    "entries": [
+                        {
+                            "method": "GET",
+                            "url": f"http://127.0.0.1:{port}/echo?msg=hello-world",
+                            "status": 200,
+                            "gesture_epoch": 1,
+                            "response_body": "{\"echo\":\"hello-world\",\"authed\":true}",
+                        }
+                    ],
+                }
+                sk2.sendall(
+                    encode_frame(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "syscall.compile",
+                            "params": {"session_id": "default", "name": "echo-msg", "trace": trace},
+                        }
+                    )
+                )
+                comp_resp = decode_frame(rf2.readline())
+                self.assertIn("result", comp_resp, comp_resp)
+                self.assertTrue(comp_resp["result"]["ok"])
+            finally:
+                sk2.close()
+
+            code, ran = run_ctl_custom(
+                elpa_pkg / "bin" / "egfx-browser-ctl",
+                rust_env,
+                "syscall",
+                "run",
+                "echo-msg",
+                "msg=fixed-issue-33",
+            )
+            self.assertEqual(code, 0, ran)
+            self.assertEqual(ran.get("status"), 200)
+            self.assertEqual(ran.get("mode_used"), "fast-http")
+            self.assertEqual((ran.get("data") or {}).get("echo"), "fixed-issue-33")
+            self.assertTrue((ran.get("data") or {}).get("authed"))
+
+            # Verify dynamic cached `egfx-browser-host` discovery under `<XDG_CACHE_HOME>/emacs-gfx/native/egfx-browser-host/2/`
+            # with NO `native/egfx-browser-host` inside the isolated ELPA package directory.
+            rust_env.pop("EGFX_BROWSER_HOST_BIN", None)
+            code, st_no_host = run_ctl_custom(elpa_pkg / "bin" / "egfx-browser-ctl", rust_env, "check")
+            self.assertEqual(code, 0, st_no_host)
+            self.assertFalse(st_no_host.get("worker_available"))
+            self.assertNotIn("headless-host", st_no_host.get("capabilities") or [])
+
+            cached_host = fake_xdg / "emacs-gfx" / "native" / "egfx-browser-host" / "2" / f"egfx-browser-host{sfx}"
+            cached_host.parent.mkdir(parents=True, exist_ok=True)
+            cached_host.write_text("#!/bin/sh\necho egfx-browser-host 0.4.0\n", encoding="utf-8")
+            os.chmod(cached_host, 0o755)
+
+            code, st_with_host = run_ctl_custom(elpa_pkg / "bin" / "egfx-browser-ctl", rust_env, "check")
+            self.assertEqual(code, 0, st_with_host)
+            self.assertTrue(st_with_host.get("worker_available"))
+            self.assertIn("headless-host", st_with_host.get("capabilities") or [])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

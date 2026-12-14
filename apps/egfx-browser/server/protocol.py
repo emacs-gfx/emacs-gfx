@@ -16,6 +16,26 @@ from typing import Any
 
 SERVER_VERSION = "2.1.0"
 BROKER_PROTOCOL_REV = 13
+FALLBACK_ENGINE = "python-fallback"
+FALLBACK_BASE_CAPABILITIES: tuple[str, ...] = ("sessions", "tabs", "remote")
+RUST_KERNEL_ONLY_RPC_PREFIXES: tuple[str, ...] = (
+    "proc.",
+    "memory.",
+    "watch.",
+    "syscall.",
+    "eye.",
+    "show.",
+    "pty.",
+    "vfs.",
+    "inbox.",
+    "route.",
+    "telemetry.",
+    "node.",
+)
+RUST_KERNEL_INSTALL_HINT = (
+    "Install the prebuilt Rust kernel via `M-x egfx-install-native RET egfx-mesh` "
+    "(or `M-x egfx-install-update`), or build `packages/egfx-mesh/kernel`."
+)
 
 _FINGERPRINT_FILES = (
     "assets/egfx-clip-engine.js",
@@ -27,8 +47,35 @@ ERR_BLOCKED = -32001
 ERR_CONFLICT = -32002
 ERR_NOT_FOUND = -32004
 ERR_TIMEOUT = -32005
+ERR_METHOD_NOT_FOUND = -32601
 ERR_USAGE = -32602
 ERR_INTERNAL = -32603
+
+
+def fallback_capabilities(worker_available: bool = False) -> list[str]:
+    """Return advertised capability list for the Python fallback broker."""
+    caps = list(FALLBACK_BASE_CAPABILITIES)
+    if worker_available:
+        caps.append("headless-host")
+    return caps
+
+
+def native_cache_dirs() -> list[Path]:
+    """Return candidate prebuilt native cache roots matching `egfx-native-cache-dir`."""
+    dirs: list[Path] = []
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        dirs.append(Path(xdg).expanduser() / "emacs-gfx" / "native")
+    for env_key in ("HOME", "USERPROFILE"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            p = Path(raw).expanduser() / ".cache" / "emacs-gfx" / "native"
+            if p not in dirs:
+                dirs.append(p)
+    home_p = Path.home() / ".cache" / "emacs-gfx" / "native"
+    if home_p not in dirs:
+        dirs.append(home_p)
+    return dirs
 
 
 class RpcFail(Exception):
@@ -209,6 +256,8 @@ def has_local_desktop_gui(
     candidates = [
         app_root / "native" / exe,
         app_root / "native" / "build" / exe,
+        *(d / "egfx-browser-host" / "2" / exe for d in native_cache_dirs()),
+        *(d / "egfx-browser" / "2" / exe for d in native_cache_dirs()),
     ]
     env_bin = e.get("EGFX_BROWSER_HOST_BIN")
     if env_bin:

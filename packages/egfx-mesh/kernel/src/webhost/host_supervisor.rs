@@ -80,6 +80,10 @@ impl HostSupervisor {
         }
         candidates.push(self.app_root.join("native").join(exe));
         candidates.push(self.app_root.join("native").join("build").join(exe));
+        if let Some(cache) = crate::service::protocol::native_cache_dir() {
+            candidates.push(cache.join("egfx-browser-host").join("2").join(exe));
+            candidates.push(cache.join("egfx-browser").join("2").join(exe));
+        }
         candidates.into_iter().find(|p| is_executable_file(p))
     }
 

@@ -14,6 +14,42 @@ use std::time::Duration;
 pub const SERVER_VERSION: &str = "2.1.0";
 pub const BROKER_PROTOCOL_REV: i64 = 14;
 
+pub const KERNEL_BASE_CAPABILITIES: &[&str] = &[
+    "sessions", "tabs", "remote", "proc", "memory", "watch", "syscall", "eye", "show", "pty",
+    "vfs", "inbox", "route",
+];
+
+pub fn kernel_capabilities(worker_available: bool) -> Vec<&'static str> {
+    let mut caps = KERNEL_BASE_CAPABILITIES.to_vec();
+    if worker_available {
+        caps.push("headless-host");
+    }
+    caps
+}
+
+pub fn native_cache_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("emacs-gfx").join("native"));
+        }
+    }
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })?;
+    Some(
+        PathBuf::from(home)
+            .join(".cache")
+            .join("emacs-gfx")
+            .join("native"),
+    )
+}
+
 pub const ERR_AUTH: i64 = -32000;
 pub const ERR_BLOCKED: i64 = -32001;
 pub const ERR_CONFLICT: i64 = -32002;
@@ -219,6 +255,60 @@ pub fn resolve_default_store_dir(explicit: Option<&str>) -> PathBuf {
     std::fs::canonicalize(&p).unwrap_or(p)
 }
 
+fn find_installed_browser_root() -> Option<PathBuf> {
+    let mut elpa_dirs: Vec<PathBuf> = Vec::new();
+    let mut direct_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            let base = PathBuf::from(trimmed).join("emacs");
+            elpa_dirs.push(base.join("elpa"));
+            direct_dirs.push(base.join("straight/repos/egfx-browser"));
+            direct_dirs.push(base.join("straight/build/egfx-browser"));
+        }
+    }
+    for env_key in ["HOME", "USERPROFILE"] {
+        if let Ok(home) = std::env::var(env_key) {
+            let trimmed = home.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let h = PathBuf::from(trimmed);
+            for base in [h.join(".emacs.d"), h.join(".config/emacs")] {
+                elpa_dirs.push(base.join("elpa"));
+                direct_dirs.push(base.join("straight/repos/egfx-browser"));
+                direct_dirs.push(base.join("straight/build/egfx-browser"));
+            }
+        }
+    }
+    for d in direct_dirs {
+        if d.join("assets/egfx-io-bus.js").is_file() {
+            return Some(d);
+        }
+    }
+    let mut best: Option<(String, PathBuf)> = None;
+    for elpa in elpa_dirs {
+        if let Ok(rd) = fs::read_dir(&elpa) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name.starts_with("egfx-browser")
+                        && p.join("assets/egfx-io-bus.js").is_file()
+                    {
+                        let replace = best
+                            .as_ref()
+                            .is_none_or(|(prev, _)| name > prev.as_str());
+                        if replace {
+                            best = Some((name.to_string(), p));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 pub fn resolve_app_root() -> PathBuf {
     let pick_browser_or_self = |base: &Path| -> PathBuf {
         if base.join("assets/egfx-io-bus.js").is_file() {
@@ -233,36 +323,76 @@ pub fn resolve_app_root() -> PathBuf {
         }
         if let Some(elpa_dir) = base.parent() {
             if let Ok(rd) = fs::read_dir(elpa_dir) {
+                let mut best: Option<(String, PathBuf)> = None;
                 for ent in rd.flatten() {
                     let p = ent.path();
-                    if p.file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|n| n.starts_with("egfx-browser"))
-                        && p.join("assets/egfx-io-bus.js").is_file()
-                    {
-                        return p;
+                    if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                        if name.starts_with("egfx-browser")
+                            && p.join("assets/egfx-io-bus.js").is_file()
+                        {
+                            let replace = best
+                                .as_ref()
+                                .is_none_or(|(prev, _)| name > prev.as_str());
+                            if replace {
+                                best = Some((name.to_string(), p));
+                            }
+                        }
                     }
+                }
+                if let Some((_, p)) = best {
+                    return p;
                 }
             }
         }
         base.to_path_buf()
     };
 
+    if let Ok(explicit) = std::env::var("EGFX_BROWSER_APP_ROOT") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let cand = crate::fabric::remote_gateway::expand_tilde(trimmed);
+            if cand.is_dir() {
+                let picked = pick_browser_or_self(&cand);
+                if picked.join("assets/egfx-io-bus.js").is_file() || cand.is_dir() {
+                    return picked;
+                }
+            }
+        }
+    }
+
     if let Ok(exe) = std::env::current_exe() {
         let real = std::fs::canonicalize(&exe).unwrap_or(exe);
         if let Some(parent) = real.parent() {
             if parent.file_name().and_then(|s| s.to_str()) == Some("native") {
                 if let Some(root) = parent.parent() {
-                    return pick_browser_or_self(root);
+                    let picked = pick_browser_or_self(root);
+                    if picked.join("assets/egfx-io-bus.js").is_file() {
+                        return picked;
+                    }
                 }
             }
             for anc in real.ancestors() {
                 if anc.join("egfx-browser.el").is_file() || anc.join("egfx-mesh.el").is_file() {
-                    return pick_browser_or_self(anc);
+                    let picked = pick_browser_or_self(anc);
+                    if picked.join("assets/egfx-io-bus.js").is_file() {
+                        return picked;
+                    }
                 }
             }
         }
     }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let picked = pick_browser_or_self(&cwd);
+        if picked.join("assets/egfx-io-bus.js").is_file() {
+            return picked;
+        }
+    }
+
+    if let Some(installed) = find_installed_browser_root() {
+        return installed;
+    }
+
     pick_browser_or_self(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
@@ -289,6 +419,10 @@ pub fn compute_code_fingerprint(app_root: &Path) -> String {
 }
 
 pub fn broker_is_stale(info: &Value, app_root: &Path) -> bool {
+    let engine = info.get("engine").and_then(|v| v.as_str()).unwrap_or("");
+    if engine != "rust-kernel" {
+        return true;
+    }
     let rev = info
         .get("protocol_rev")
         .and_then(|v| v.as_i64())
@@ -308,7 +442,7 @@ pub fn broker_is_stale(info: &Value, app_root: &Path) -> bool {
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
     if started > 0.0 {
-        for exe_name in [
+        let mut bins: Vec<PathBuf> = [
             if cfg!(windows) {
                 "egfx-browser-host.exe"
             } else {
@@ -324,8 +458,14 @@ pub fn broker_is_stale(info: &Value, app_root: &Path) -> bool {
             } else {
                 "egfx-meshd"
             },
-        ] {
-            let bin = app_root.join("native").join(exe_name);
+        ]
+        .into_iter()
+        .map(|exe_name| app_root.join("native").join(exe_name))
+        .collect();
+        if let Ok(cur) = std::env::current_exe() {
+            bins.push(cur);
+        }
+        for bin in bins {
             if let Ok(meta) = fs::metadata(&bin) {
                 if let Ok(mt) = meta.modified() {
                     if let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH) {
@@ -465,8 +605,24 @@ pub fn has_local_desktop_gui(app_root: &Path) -> bool {
     } else {
         "egfx-browser-host"
     };
-    let has_bin = app_root.join("native").join(exe).is_file()
+    let mut has_bin = app_root.join("native").join(exe).is_file()
         || app_root.join("native").join("build").join(exe).is_file();
+    if !has_bin {
+        if let Ok(env_bin) = std::env::var("EGFX_BROWSER_HOST_BIN") {
+            if !env_bin.trim().is_empty() && PathBuf::from(env_bin).is_file() {
+                has_bin = true;
+            }
+        }
+    }
+    if !has_bin {
+        if let Some(cache) = native_cache_dir() {
+            if cache.join("egfx-browser-host").join("2").join(exe).is_file()
+                || cache.join("egfx-browser").join("2").join(exe).is_file()
+            {
+                has_bin = true;
+            }
+        }
+    }
     if !has_bin {
         return false;
     }
@@ -475,4 +631,78 @@ pub fn has_local_desktop_gui(app_root: &Path) -> bool {
     }
     !std::env::var("DISPLAY").unwrap_or_default().is_empty()
         || !std::env::var("WAYLAND_DISPLAY").unwrap_or_default().is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel_capabilities_include_syscall_and_optional_headless_host() {
+        let without_host = kernel_capabilities(false);
+        assert!(without_host.contains(&"syscall"));
+        assert!(without_host.contains(&"memory"));
+        assert!(without_host.contains(&"watch"));
+        assert!(without_host.contains(&"proc"));
+        assert!(!without_host.contains(&"headless-host"));
+
+        let with_host = kernel_capabilities(true);
+        assert!(with_host.contains(&"headless-host"));
+    }
+
+    #[test]
+    fn broker_is_stale_upgrades_python_fallback_to_rust_kernel() {
+        let tmp = std::env::temp_dir().join(format!(
+            "egfx_proto_test_{}_{}",
+            std::process::id(),
+            (now_sec() * 1000.0) as u64
+        ));
+        let assets = tmp.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("egfx-clip-engine.js"), b"// clip").unwrap();
+        fs::write(assets.join("egfx-io-bus.js"), b"// bus").unwrap();
+
+        let fp = compute_code_fingerprint(&tmp);
+        let py_info = json!({
+            "version": 1,
+            "engine": "python-fallback",
+            "protocol_rev": 13,
+            "code_fingerprint": fp,
+            "started_at": now_sec() + 60.0,
+        });
+        assert!(broker_is_stale(&py_info, &tmp));
+
+        let rust_info = json!({
+            "version": SERVER_VERSION,
+            "engine": "rust-kernel",
+            "protocol_rev": BROKER_PROTOCOL_REV,
+            "code_fingerprint": fp,
+            "started_at": now_sec() + 60.0,
+        });
+        assert!(!broker_is_stale(&rust_info, &tmp));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_app_root_honors_env_override() {
+        let tmp = std::env::temp_dir().join(format!(
+            "egfx_approot_test_{}_{}",
+            std::process::id(),
+            (now_sec() * 1000.0) as u64
+        ));
+        let assets = tmp.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        fs::write(assets.join("egfx-io-bus.js"), b"// bus").unwrap();
+
+        let prev = std::env::var("EGFX_BROWSER_APP_ROOT").ok();
+        std::env::set_var("EGFX_BROWSER_APP_ROOT", &tmp);
+        let resolved = resolve_app_root();
+        match prev {
+            Some(v) => std::env::set_var("EGFX_BROWSER_APP_ROOT", v),
+            None => std::env::remove_var("EGFX_BROWSER_APP_ROOT"),
+        }
+        assert_eq!(resolved, tmp);
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

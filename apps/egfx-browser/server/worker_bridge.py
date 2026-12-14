@@ -10,7 +10,14 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from .protocol import ERR_INTERNAL, ERR_NOT_FOUND, ERR_TIMEOUT, RpcFail, encode_frame
+from .protocol import (
+    ERR_INTERNAL,
+    ERR_NOT_FOUND,
+    ERR_TIMEOUT,
+    RpcFail,
+    encode_frame,
+    native_cache_dirs,
+)
 
 
 class WorkerBridge:
@@ -50,6 +57,8 @@ class WorkerBridge:
         candidates = [
             self.app_root / "native" / exe,
             self.app_root / "native" / "build" / exe,
+            *(d / "egfx-browser-host" / "2" / exe for d in native_cache_dirs()),
+            *(d / "egfx-browser" / "2" / exe for d in native_cache_dirs()),
         ]
         env_bin = os.environ.get("EGFX_BROWSER_HOST_BIN")
         if env_bin:

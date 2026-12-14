@@ -191,6 +191,7 @@ impl SyncCtlClient {
             "--store-dir",
             &self.store_dir.to_string_lossy(),
         ])
+        .env("EGFX_BROWSER_APP_ROOT", &self.app_root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -356,6 +357,10 @@ pub fn run_ctl_cli(raw_args: &[String]) -> i32 {
             "--store-dir" if i + 1 < raw_args.len() => {
                 i += 1;
                 store_dir_opt = Some(raw_args[i].clone());
+            }
+            "--app-root" if i + 1 < raw_args.len() => {
+                i += 1;
+                std::env::set_var("EGFX_BROWSER_APP_ROOT", &raw_args[i]);
             }
             "-h" | "--help" if pos.is_empty() => {
                 println!("{HELP_TEXT}");

@@ -43,7 +43,7 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
 
 (defconst egfx-package-catalog
   '((egfx-browser
-     :group application :native t :open egfx-browser-open :doctor egfx-browser-doctor :deps (egfx)
+     :group application :native t :native-deps (egfx-mesh egfx-browser-host) :open egfx-browser-open :doctor egfx-browser-doctor :deps (egfx)
      :summary "Cross-platform native WebView browser")
     (egfx-arcade
      :group application :native nil :open egfx-arcade :doctor nil
@@ -91,15 +91,16 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
   "Catalog of official Emacs GFX packages managed by `egfx-install'.")
 
 (defcustom egfx-native-release-catalog
-  '((egfx         :module "egfx-core"            :version "3" :repo "emacs-gfx/egfx")
-    (egfx-audio   :module "egfx-audio-native"    :version "1" :repo "emacs-gfx/egfx-audio")
-    (egfx-wgpu    :module "egfx-wgpu-native"     :version "2" :repo "emacs-gfx/egfx-wgpu")
-    (egfx-browser :module "egfx-browser-webview" :version "2" :repo "emacs-gfx/egfx-browser")
-    (egfx-retro   :module "egfx-retro-native"    :version "1" :repo "emacs-gfx/egfx-games")
-    (egfx-doom    :module "egfx-doom-native"     :version "1" :repo "emacs-gfx/egfx-games")
-    (egfx-tyrian  :module "egfx-tyrian-native"   :version "1" :repo "emacs-gfx/egfx-games")
-    (egfx-bevy    :module "egfx-bevy-native"     :version "1" :repo "emacs-gfx/egfx-games")
-    (egfx-mesh    :module "egfx-meshd"           :kind binary :version "1" :repo "emacs-gfx/emacs-gfx"))
+  '((egfx              :module "egfx-core"            :version "3" :repo "emacs-gfx/egfx")
+    (egfx-audio        :module "egfx-audio-native"    :version "1" :repo "emacs-gfx/egfx-audio")
+    (egfx-wgpu         :module "egfx-wgpu-native"     :version "2" :repo "emacs-gfx/egfx-wgpu")
+    (egfx-browser      :module "egfx-browser-webview" :version "2" :repo "emacs-gfx/egfx-browser")
+    (egfx-browser-host :module "egfx-browser-host"    :kind binary :version "2" :repo "emacs-gfx/egfx-browser" :root-package egfx-browser)
+    (egfx-retro        :module "egfx-retro-native"    :version "1" :repo "emacs-gfx/egfx-games")
+    (egfx-doom         :module "egfx-doom-native"     :version "1" :repo "emacs-gfx/egfx-games")
+    (egfx-tyrian       :module "egfx-tyrian-native"   :version "1" :repo "emacs-gfx/egfx-games")
+    (egfx-bevy         :module "egfx-bevy-native"     :version "1" :repo "emacs-gfx/egfx-games")
+    (egfx-mesh         :module "egfx-meshd"           :kind binary :version "1" :repo "emacs-gfx/emacs-gfx"))
   "Catalog of prebuilt `emacs-gfx' native modules for `egfx-install-native'."
   :type '(alist :key-type symbol :value-type plist)
   :group 'egfx)
@@ -184,8 +185,9 @@ Searches in order:
                (mod (plist-get spec :module))
                (ver (plist-get spec :version))
                (ext (egfx--native-spec-ext spec))
+               (root-sym (or (plist-get spec :root-package) sym))
                (root (or root-dir
-                         (let ((lib (ignore-errors (locate-library (symbol-name sym)))))
+                         (let ((lib (ignore-errors (locate-library (symbol-name root-sym)))))
                            (and lib (not (string-suffix-p ".eln" lib))
                                 (file-name-directory lib)))))
                (candidates
@@ -433,21 +435,52 @@ Local source-built modules outside `egfx-native-cache-dir' are never flagged."
         (when (and (stringp want) (not (string-empty-p want)))
           (not (egfx--native-module-matches-sha-p file want)))))))
 
+(defun egfx--manifest-path-for-package (package)
+  "Return readable `native/manifest.json' path for PACKAGE, or nil."
+  (when-let* ((lib (ignore-errors (locate-library (symbol-name package))))
+              ((not (string-suffix-p ".eln" lib))))
+    (let* ((dir (file-name-directory lib))
+           (real-dir (file-name-directory (file-truename lib)))
+           (cand1 (and dir (expand-file-name "native/manifest.json" dir)))
+           (cand2 (and real-dir (expand-file-name "native/manifest.json" real-dir))))
+      (cond
+       ((and cand1 (file-exists-p cand1)) cand1)
+       ((and cand2 (file-exists-p cand2)) cand2)
+       (t nil)))))
+
+(defun egfx--manifest-entry-from-file (mpath want-mod platform &optional allow-first-fallback)
+  "Read platform entry for WANT-MOD on PLATFORM from manifest file MPATH."
+  (when (and (stringp mpath) (file-exists-p mpath))
+    (condition-case nil
+        (let* ((json-object-type 'alist)
+               (json-array-type 'list)
+               (json-key-type 'string)
+               (data (json-read-file mpath))
+               (mods (cdr (assoc "modules" data)))
+               (mod (or (and (stringp want-mod)
+                             (cl-find-if (lambda (m)
+                                           (equal (cdr (assoc "name" m)) want-mod))
+                                         mods))
+                        (and allow-first-fallback (car mods))))
+               (plats (and mod (cdr (assoc "platforms" mod)))))
+          (and plats (cdr (assoc platform plats))))
+      (error nil))))
+
 (defun egfx--manifest-entry (package platform)
-  "Look up bundled `native/manifest.json' platform entry for PACKAGE on PLATFORM."
-  (let* ((lib (ignore-errors (locate-library (symbol-name package))))
-         (dir (and lib (not (string-suffix-p ".eln" lib)) (file-name-directory lib)))
-         (mpath (and dir (expand-file-name "native/manifest.json" dir))))
-    (when (and mpath (file-exists-p mpath))
-      (condition-case nil
-          (let* ((json-object-type 'alist)
-                 (json-array-type 'list)
-                 (json-key-type 'string)
-                 (data (json-read-file mpath))
-                 (mods (cdr (assoc "modules" data)))
-                 (plats (and mods (cdr (assoc "platforms" (car mods))))))
-            (and plats (cdr (assoc platform plats))))
-        (error nil)))))
+  "Look up bundled `native/manifest.json' platform entry for PACKAGE on PLATFORM.
+Checks PACKAGE's own `native/manifest.json' first, then any installed catalog
+package declaring PACKAGE in `:native-deps' (matching by module name)."
+  (let* ((sym (if (stringp package) (intern package) package))
+         (spec (cdr (assq sym egfx-native-release-catalog)))
+         (want-mod (plist-get spec :module)))
+    (or (egfx--manifest-entry-from-file
+         (egfx--manifest-path-for-package sym) want-mod platform t)
+        (cl-some
+         (lambda (entry)
+           (when (memq sym (plist-get (cdr entry) :native-deps))
+             (egfx--manifest-entry-from-file
+              (egfx--manifest-path-for-package (car entry)) want-mod platform nil)))
+         egfx-package-catalog))))
 
 (defun egfx--native-candidate-urls (package platform &optional entry)
   "Return ordered mirror download URLs for PACKAGE on PLATFORM.
@@ -942,19 +975,28 @@ Dependencies always appear before packages that depend on them."
   "Return ordered dependency closure of PACKAGE (dependencies before target)."
   (egfx-install--dep-order (list package)))
 
-(defun egfx-install--sync-native-for (packages &optional force only-needed)
-  "Install prebuilt native modules for PACKAGES and their `egfx' dependencies.
-When ONLY-NEEDED is non-nil and FORCE is nil, skips cached modules whose
-SHA-256 already matches the manifest.  Returns `(INSTALLED . FAILED)'."
-  (let ((targets nil)
-        (installed nil)
-        (failed nil))
+(defun egfx-install--native-targets (packages)
+  "Return ordered native release targets for PACKAGES and their native deps."
+  (let ((targets nil))
     (dolist (pkg packages)
       (dolist (dep (egfx-install--dep-closure pkg))
         (when (and (assq dep egfx-native-release-catalog)
                    (not (memq dep targets)))
-          (push dep targets))))
-    (dolist (sym (nreverse targets))
+          (push dep targets))
+        (dolist (nd (plist-get (cdr (assq dep egfx-package-catalog)) :native-deps))
+          (when (and (assq nd egfx-native-release-catalog)
+                     (not (memq nd targets)))
+            (push nd targets)))))
+    (nreverse targets)))
+
+(defun egfx-install--sync-native-for (packages &optional force only-needed)
+  "Install prebuilt native modules for PACKAGES and their `egfx' dependencies.
+When ONLY-NEEDED is non-nil and FORCE is nil, skips cached modules whose
+SHA-256 already matches the manifest.  Returns `(INSTALLED . FAILED)'."
+  (let ((targets (egfx-install--native-targets packages))
+        (installed nil)
+        (failed nil))
+    (dolist (sym targets)
       (let* ((existing (and only-needed (not force)
                             (ignore-errors (egfx-native-find-module sym))))
              (skip-p (and existing
@@ -1124,15 +1166,31 @@ plist; otherwise returns a list of plists in catalog order."
                                                     (package-desc-version avail-desc))
                                     t))
                     (needs-native (and (plist-get spec :native) t))
+                    (nat-deps (cl-remove-if-not
+                               (lambda (d) (assq d egfx-native-release-catalog))
+                               (plist-get spec :native-deps)))
                     (nat-path (when needs-native
                                 (ignore-errors (egfx-native-find-module sym))))
-                    (nat-outdated (and needs-native nat-path
-                                       (egfx--native-module-outdated-p sym nat-path)))
+                    (nat-dep-states
+                     (mapcar (lambda (d)
+                               (let ((p (ignore-errors (egfx-native-find-module d))))
+                                 (cond
+                                  ((null p) 'missing)
+                                  ((egfx--native-module-outdated-p d p) 'outdated)
+                                  (t 'ready))))
+                             nat-deps))
+                    (nat-outdated (and needs-native
+                                       (or (and nat-path
+                                                (egfx--native-module-outdated-p sym nat-path))
+                                           (memq 'outdated nat-dep-states))))
+                    (nat-missing (and needs-native
+                                      (or (null nat-path)
+                                          (memq 'missing nat-dep-states))))
                     (nat-state (cond
                                 ((not needs-native) 'n/a)
                                 (nat-outdated 'outdated)
-                                (nat-path 'ready)
-                                (t 'missing)))
+                                (nat-missing 'missing)
+                                (t 'ready)))
                     (active-p (or installed-p (not (null source-file))))
                     (runtime (cond
                               ((not active-p) "—")
@@ -1957,11 +2015,17 @@ When NO-CONFIRM is non-nil, skips interactive confirmation."
     (unless (or (egfx-install--target-installed-p sym)
                 (egfx-install--source-checkout-file sym))
       (user-error "Install %s first (press `i')" sym))
-    (if (assq sym egfx-native-release-catalog)
-        (egfx-install-native sym force)
-      (let ((res (egfx-install--sync-native-for (list sym) force)))
-        (message "EGFX: synced %d native dependency module(s) for %s"
-                 (length (car res)) sym)))
+    (let* ((spec (cdr (assq sym egfx-package-catalog)))
+           (has-native-deps (plist-get spec :native-deps)))
+      (if (and (assq sym egfx-native-release-catalog)
+               (not has-native-deps))
+          (egfx-install-native sym force)
+        (let ((res (egfx-install--sync-native-for (list sym) force)))
+          (message "EGFX: synced %d native module(s) for %s%s"
+                   (length (car res)) sym
+                   (if (cdr res)
+                       (format " (%d failed)" (length (cdr res)))
+                     "")))))
     (egfx-install--manage-reprint (current-message))))
 
 (defun egfx-install--manage-do-update (all-p)

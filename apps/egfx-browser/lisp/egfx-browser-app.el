@@ -3329,6 +3329,13 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
          (gui-ok (and (not noninteractive) (display-graphic-p) t))
          (container-ok (and (egfx-available-p 'native-container) t))
          (toolkit-hint (and (not container-ok) (egfx-browser--linux-toolkit-hint)))
+         (kernel-bin (egfx-browser--client-rust-daemon-bin nil nil))
+         (host-bin (egfx-browser--client-headless-host-bin nil))
+         (broker-info (egfx-browser--client-read-broker-info))
+         (kernel-engine
+          (or egfx-browser--client-engine
+              (and broker-info (alist-get 'engine broker-info))
+              (if kernel-bin "rust-kernel (idle)" "python-fallback (idle)")))
          (ready (egfx-browser-available-p))
          (required
           (list
@@ -3346,7 +3353,13 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
           (list
            (list "Emacs built-in SQLite"
                  sqlite-ok
-                 "Build Emacs 29.1+ with SQLite3 support for persistent history, bookmarks, site settings, and sessions.")))
+                 "Build Emacs 29.1+ with SQLite3 support for persistent history, bookmarks, site settings, and sessions.")
+           (list "Rust runtime kernel (egfx-meshd)"
+                 (not (null kernel-bin))
+                 "Install via M-x egfx-install-native RET egfx-mesh (or M-x egfx-install-update) to enable Quick Actions, Page Memory, Page Watchers, and Background Pages.")
+           (list "Headless WebView host (egfx-browser-host)"
+                 (not (null host-bin))
+                 "Install via M-x egfx-install-native RET egfx-browser-host (or M-x egfx-install-update, or build with make -C apps/egfx-browser/native host) for local 24/7 Keep Alive and --headless tabs.")))
          (info (list :ready ready
                      :required required
                      :optional optional
@@ -3357,6 +3370,9 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
                      :module-loaded mod-loaded
                      :module-outdated mod-outdated
                      :module-path mod-path
+                     :kernel-engine kernel-engine
+                     :kernel-binary kernel-bin
+                     :headless-host-binary host-bin
                      :active-profile (egfx-browser--active-profile-name)
                      :profile-directory (egfx-browser--active-profile-dir)
                      :adblock-enabled (and egfx-browser-adblock-enabled t)
@@ -3396,6 +3412,12 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
                      " (OUTDATED; run C-u M-x egfx-install-native and restart Emacs)")
                     (t "")))
            (format "Module path:            %s" (or mod-path "(not built)"))
+           (format "Runtime kernel:         %s (%s)"
+                   kernel-engine
+                   (or kernel-bin "not installed; run M-x egfx-install-native RET egfx-mesh"))
+           (format "Headless host:          %s"
+                   (or host-bin
+                       "not installed; run M-x egfx-install-native RET egfx-browser-host"))
            (format "Download directory:     %s" egfx-browser-download-directory))))
     (when (called-interactively-p 'any)
       (if noninteractive
@@ -5870,7 +5892,7 @@ When ALL-DOMAINS is non-nil, exports all cookies in BUFFER's profile store."
                                            (json-parse-string json
                                                               :object-type 'alist
                                                               :array-type 'list
-                                                              :false-object :false)))))
+                                                              :false-object :json-false)))))
                            (funcall callback (if (listp arr) arr nil)))))
                      egfx-browser--cookies-list-callbacks)
             (if (egfx-browser--call egfx-browser--canvas 'export-cookies rid root)
@@ -7059,7 +7081,8 @@ sensitive-URL exclusion)."
                                   (egfx-live-p egfx-browser--canvas)
                                   (equal egfx-browser--url expected-u)
                                   (or (egfx-browser--client-connected-p)
-                                      (egfx-browser--client-read-broker-info)))
+                                      (egfx-browser--client-read-broker-info))
+                                  (egfx-browser--client-has-capability-p "memory"))
                          (egfx-browser--io-bus-eval
                           "window.__egfxIoBus.docOut({maxChars: 120000})"
                           t
@@ -7074,7 +7097,8 @@ sensitive-URL exclusion)."
                                           ((alist-get 'ok doc)))
                                 (with-current-buffer b
                                   (setq egfx-browser--last-ingested-url expected-u)
-                                  (when (egfx-browser--client-ensure-connected nil)
+                                  (when (and (egfx-browser--client-ensure-connected nil)
+                                             (egfx-browser--client-has-capability-p "memory"))
                                     (egfx-browser--client-rpc
                                      "memory.ingest"
                                      `(("session_id" . ,(egfx-browser--active-session))
@@ -7105,6 +7129,7 @@ sensitive-URL exclusion)."
   "Display active and 24/7 background Keep-Alive pages across the workspace.
 Queries the connected remote host when active, or the local runtime."
   (interactive)
+  (egfx-browser--client-require-capability "proc" "Background Pages")
   (let* ((sid (egfx-browser--active-session))
          (res (egfx-browser--client-rpc-sync
                "proc.ps" `(("session_id" . ,sid)) 8.0))
@@ -7138,6 +7163,27 @@ Queries the connected remote host when active, or the local runtime."
         (egfx-browser--show-kernel-report "*Browser Background Pages*" lines)))
     res))
 
+(defun egfx-browser--sync-tab-cookies-to-vault (buf sid)
+  "Export `HttpOnly' cookies from live non-private BUF into OriginVault SID."
+  (when (and (buffer-live-p buf)
+             (not (buffer-local-value 'egfx-browser--private buf))
+             (with-current-buffer buf
+               (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))))
+    (let ((done nil)
+          (cks nil))
+      (egfx-browser--export-buffer-cookies-async
+       buf (lambda (c) (setq cks c done t)))
+      (let ((dl (+ (float-time) 0.5)))
+        (while (and (not done) (< (float-time) dl))
+          (accept-process-output nil 0.02)))
+      (when cks
+        (ignore-errors
+          (egfx-browser--client-rpc-sync
+           "remote.push_cookies"
+           `(("session_id" . ,sid)
+             ("cookies" . ,(vconcat cks)))
+           4.0))))))
+
 (defun egfx-browser-process-bg (&optional transient)
   "Keep the current tab running 24/7 in the background (`Keep Alive ON').
 Syncs current cookies, Web Storage, and tab state first so the background
@@ -7147,26 +7193,15 @@ With prefix argument TRANSIENT, allow automatic idle reclamation."
   (egfx-browser--ensure-buffer)
   (when egfx-browser--private
     (user-error "Private tabs cannot use 24/7 Keep Alive"))
+  (egfx-browser--client-require-capability "proc" "24/7 Keep Alive")
+  (unless (egfx-browser--active-online-remote-entry (current-buffer))
+    (egfx-browser--client-require-capability "headless-host" "24/7 Keep Alive"))
   (let* ((buf (current-buffer))
          (tid egfx-browser--tab-id)
          (sid (egfx-browser--active-session))
          (pinned (not transient)))
     (egfx-browser--session-flush-now)
-    (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
-      (let ((done nil)
-            (cks nil))
-        (egfx-browser--export-buffer-cookies-async
-         buf (lambda (c) (setq cks c done t)))
-        (let ((dl (+ (float-time) 0.5)))
-          (while (and (not done) (< (float-time) dl))
-            (accept-process-output nil 0.02)))
-        (when cks
-          (ignore-errors
-            (egfx-browser--client-rpc-sync
-             "remote.push_cookies"
-             `(("session_id" . ,sid)
-               ("cookies" . ,(vconcat cks)))
-             4.0)))))
+    (egfx-browser--sync-tab-cookies-to-vault buf sid)
     (let* ((res (egfx-browser--client-rpc-sync
                  "proc.bg"
                  `(("session_id" . ,sid)
@@ -7191,6 +7226,7 @@ With prefix argument TRANSIENT, allow automatic idle reclamation."
   "Bring a 24/7 Keep-Alive or waiting background tab back to local Emacs.
 Syncs any updated cookies and Web Storage back to your local view."
   (interactive)
+  (egfx-browser--client-require-capability "proc" "24/7 Keep Alive")
   (let* ((sid (egfx-browser--active-session))
          (tid (or tab-id
                   (and (derived-mode-p 'egfx-browser-mode) egfx-browser--tab-id)
@@ -7279,6 +7315,7 @@ directly inside Emacs without network access)."
          current-prefix-arg))
   (when (string-empty-p (string-trim (or query "")))
     (user-error "Search query cannot be empty"))
+  (egfx-browser--client-require-capability "memory" "Page Memory")
   (let* ((sid (egfx-browser--active-session))
          (res (egfx-browser--client-rpc-sync
                "memory.search"
@@ -7328,6 +7365,7 @@ directly inside Emacs without network access)."
 When invoked inside an `egfx-browser-mode' buffer, snapshots the current
 page first so changes since your previous visit appear immediately."
   (interactive)
+  (egfx-browser--client-require-capability "memory" "Page Memory")
   (let ((sid (egfx-browser--active-session))
         (target-url (or url
                         (and (derived-mode-p 'egfx-browser-mode) egfx-browser--url)
@@ -7396,10 +7434,13 @@ selector (e.g. `#price'), or empty for the main page content.
 INTERVAL-SEC defaults to 60s.  TRIGGER-SPEC may be `any', `contains:<text>',
 `lt:<number>', or `gt:<number>'."
   (interactive
-   (list (read-string "Area to watch (label or CSS selector, RET for main content): ")
-         (read-number "Check every N seconds: " 60)
-         (read-string "Notify when (any | contains:TEXT | lt:NUM | gt:NUM): "
-                      nil nil "any")))
+   (progn
+     (egfx-browser--client-require-capability "watch" "Page Watchers")
+     (list (read-string "Area to watch (label or CSS selector, RET for main content): ")
+           (read-number "Check every N seconds: " 60)
+           (read-string "Notify when (any | contains:TEXT | lt:NUM | gt:NUM): "
+                        nil nil "any"))))
+  (egfx-browser--client-require-capability "watch" "Page Watchers")
   (let* ((sid (egfx-browser--active-session))
          (in-br (derived-mode-p 'egfx-browser-mode))
          (url (if in-br egfx-browser--url (read-string "URL to watch: ")))
@@ -7468,6 +7509,7 @@ INTERVAL-SEC defaults to 60s.  TRIGGER-SPEC may be `any', `contains:<text>',
   "Display watched pages and recent change alerts (`M W').
 With prefix argument CHECK-NOW, check all watched pages immediately."
   (interactive "P")
+  (egfx-browser--client-require-capability "watch" "Page Watchers")
   (let* ((sid (egfx-browser--active-session))
          (lst (egfx-browser--client-rpc-sync
                "watch.list" `(("session_id" . ,sid)) 6.0))
@@ -7530,6 +7572,7 @@ button click on the web page, then press `M a' again to save it so you can
 run it anytime via `M A' or `egfx-browser-ctl syscall run <NAME>'."
   (interactive)
   (egfx-browser--ensure-buffer)
+  (egfx-browser--client-require-capability "syscall" "Quick Actions")
   (let ((buf (current-buffer))
         (sid (egfx-browser--active-session)))
     (if (not egfx-browser--syscall-recording)
@@ -7576,6 +7619,9 @@ run it anytime via `M A' or `egfx-browser-ctl syscall run <NAME>'."
         (egfx-browser-tab-resolve-activity buf)
         (unless trace-obj
           (user-error "No web request captured during recording"))
+        ;; Flush the current tab's HttpOnly session cookies into OriginVault so
+        ;; fast-HTTP and CLI Quick Action replays carry live auth credentials.
+        (egfx-browser--sync-tab-cookies-to-vault buf sid)
         (let* ((res (egfx-browser--client-rpc-sync
                      "syscall.compile"
                      `(("session_id" . ,sid)
@@ -7596,24 +7642,30 @@ run it anytime via `M A' or `egfx-browser-ctl syscall run <NAME>'."
   "Run a saved Quick Action NAME and display its result (`M A').
 Executes directly in milliseconds using your saved login session."
   (interactive
-   (let* ((sid (egfx-browser--active-session))
-          (lst (egfx-browser--client-rpc-sync
-                "syscall.list" `(("session_id" . ,sid)) 6.0))
-          (specs (append (alist-get 'syscalls lst) nil)))
-     (unless specs
-       (user-error "No quick actions saved yet (press M a on any page to record one)"))
-     (let* ((names (mapcar (lambda (s) (alist-get 'name s)) specs))
-            (picked (completing-read "Run quick action: " names nil t))
-            (spec (cl-find-if (lambda (s) (equal (alist-get 'name s) picked)) specs))
-            (params (append (alist-get 'params spec) nil))
-            (collected nil))
-       (dolist (p params)
-         (let* ((pname (alist-get 'name p))
-                (def (or (alist-get 'default_value p) ""))
-                (val (read-string (format "Input `%s' (default %s): " pname def)
-                                  nil nil def)))
-           (push (cons pname val) collected)))
-       (list picked (nreverse collected) current-prefix-arg))))
+   (progn
+     (egfx-browser--client-require-capability "syscall" "Quick Actions")
+     (let* ((sid (egfx-browser--active-session))
+            (lst (egfx-browser--client-rpc-sync
+                  "syscall.list" `(("session_id" . ,sid)) 6.0))
+            (specs (append (alist-get 'syscalls lst) nil)))
+       (unless specs
+         (user-error "No quick actions saved yet (press M a on any page to record one)"))
+       (let* ((names (mapcar (lambda (s) (alist-get 'name s)) specs))
+              (picked (completing-read "Run quick action: " names nil t))
+              (spec (cl-find-if (lambda (s) (equal (alist-get 'name s) picked)) specs))
+              (params (append (alist-get 'params spec) nil))
+              (collected nil))
+         (dolist (p params)
+           (let* ((pname (alist-get 'name p))
+                  (def (or (alist-get 'default_value p) ""))
+                  (val (read-string (format "Input `%s' (default %s): " pname def)
+                                    nil nil def)))
+             (push (cons pname val) collected)))
+         (list picked (nreverse collected) current-prefix-arg)))))
+  (egfx-browser--client-require-capability "syscall" "Quick Actions")
+  (when (and force-browser
+             (not (egfx-browser--active-online-remote-entry)))
+    (egfx-browser--client-require-capability "headless-host" "Browser-mode Quick Actions"))
   (let* ((sid (egfx-browser--active-session))
          (args-ht (make-hash-table :test #'equal)))
     (dolist (kv args-alist)

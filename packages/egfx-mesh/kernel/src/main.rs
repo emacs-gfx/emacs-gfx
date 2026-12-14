@@ -55,6 +55,10 @@ fn run_daemon_cli(raw_args: &[String]) -> i32 {
                 i += 1;
                 sdir_opt = Some(raw_args[i].clone());
             }
+            "--app-root" if i + 1 < raw_args.len() => {
+                i += 1;
+                std::env::set_var("EGFX_BROWSER_APP_ROOT", &raw_args[i]);
+            }
             _ => {}
         }
         i += 1;

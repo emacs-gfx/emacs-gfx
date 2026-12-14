@@ -44,19 +44,19 @@ jobs:
           - label: macOS arm64 + x86_64
             os: macos-latest
             platform_group: darwin
-            packages: egfx egfx-audio egfx-browser egfx-retro egfx-doom egfx-tyrian egfx-wgpu egfx-bevy egfx-mesh
+            packages: egfx egfx-audio egfx-browser egfx-browser-host egfx-retro egfx-doom egfx-tyrian egfx-wgpu egfx-bevy egfx-mesh
           - label: Linux x86_64
             os: ubuntu-22.04
             platform_group: linux-x86_64
-            packages: egfx egfx-audio egfx-browser egfx-retro egfx-doom egfx-tyrian egfx-wgpu egfx-bevy egfx-mesh
+            packages: egfx egfx-audio egfx-browser egfx-browser-host egfx-retro egfx-doom egfx-tyrian egfx-wgpu egfx-bevy egfx-mesh
           - label: Linux arm64
             os: ubuntu-24.04-arm
             platform_group: linux-arm64
-            packages: egfx egfx-audio egfx-browser egfx-retro egfx-doom egfx-tyrian egfx-wgpu egfx-bevy egfx-mesh
+            packages: egfx egfx-audio egfx-browser egfx-browser-host egfx-retro egfx-doom egfx-tyrian egfx-wgpu egfx-bevy egfx-mesh
           - label: Windows x86_64
             os: windows-latest
             platform_group: windows-x86_64
-            packages: egfx egfx-audio egfx-browser egfx-retro egfx-doom egfx-tyrian egfx-wgpu egfx-bevy egfx-mesh
+            packages: egfx egfx-audio egfx-browser egfx-browser-host egfx-retro egfx-doom egfx-tyrian egfx-wgpu egfx-bevy egfx-mesh
     env:
       PYTHONUTF8: '1'
     steps:

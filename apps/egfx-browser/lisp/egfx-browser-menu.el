@@ -476,6 +476,13 @@ centering, and revealing it in a single atomic paint."
         "Save quick action [REC]"
       "Record quick action")))
 
+(defun egfx-browser--menu-kernel-section-label ()
+  "Return section heading indicating whether the Rust runtime kernel is ready."
+  (if (and (fboundp 'egfx-browser--client-kernel-ready-p)
+           (egfx-browser--client-kernel-ready-p))
+      "Keep Alive, Memory & Actions"
+    "Keep Alive, Memory & Actions [needs Rust kernel]"))
+
 ;; ---------------------------------------------------------------------------
 ;; Sub-menus (Direct Prefixes: `M' Workspace/Remote/Memory, `A' Privacy, `G' Tools)
 ;; ---------------------------------------------------------------------------
@@ -501,7 +508,7 @@ centering, and revealing it in a single atomic paint."
     ("b" "Toggle sidebar (s-b)" egfx-browser-sidebar-toggle)
     ("h" egfx-browser-toggle-header-line
      :description egfx-browser--menu-header-line-label)]
-   ["Keep Alive, Memory & Actions"
+   [:description egfx-browser--menu-kernel-section-label
     ("g" egfx-browser-keep-alive-toggle
      :description egfx-browser--menu-keep-alive-label)
     ("P" "Background pages" egfx-browser-process-list)
