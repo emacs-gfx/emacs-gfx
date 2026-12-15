@@ -144,6 +144,10 @@
 ;; Function: egfx-arcade-boss-key ()
 ;; Globally mute all audio, pause all active games, and switch back to code.
 ;;;###autoload (autoload 'egfx-arcade-boss-key "egfx-arcade" nil t)
+;;
+;; Function: egfx-arcade-quit ()
+;; Close all active games and `*egfx-arcade*', returning to previous buffer.
+;;;###autoload (autoload 'egfx-arcade-quit "egfx-arcade" nil t)
 
 ;;; Code:
 

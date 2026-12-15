@@ -993,9 +993,17 @@ preserve the O(1) group-transform update fast path."
                   raw-ev)
           :on-wheel (egfx-canvas-on-wheel canvas))))
       ((or 'key-down 'key-up)
-       (when (functionp (egfx-canvas-on-key canvas))
+       (cond
+        ((functionp (egfx-canvas-on-key canvas))
          (funcall (egfx-canvas-on-key canvas)
-                  (append (list :canvas canvas) raw-ev))))
+                  (append (list :canvas canvas) raw-ev)))
+        ((and (eq (plist-get raw-ev :type) 'key-down)
+              (eq (plist-get raw-ev :key-sym) 'escape)
+              (null (plist-get raw-ev :modifiers))
+              (not (plist-get raw-ev :repeat))
+              (functionp (egfx-canvas-on-native-event canvas)))
+         (funcall (egfx-canvas-on-native-event canvas)
+                  (append (list :canvas canvas) raw-ev)))))
       ((or 'gamepad-connected 'gamepad-disconnected
            'gamepad-button-down 'gamepad-button-up 'gamepad-axis)
        (cond
@@ -1310,6 +1318,7 @@ by NATIVE-RENDERER."
                 :z-index z-index
                 :pointer pm
                 :keyboard key-mode
+                :gamepad (and (functionp on-gamepad) t)
                 :pacing pacing
                 :fps fps
                 :fit fit
@@ -1436,7 +1445,9 @@ by NATIVE-RENDERER."
     (when (plist-member options :on-key)
       (setf (egfx-canvas-on-key canvas) (plist-get options :on-key)))
     (when (plist-member options :on-gamepad)
-      (setf (egfx-canvas-on-gamepad canvas) (plist-get options :on-gamepad)))
+      (let ((gp-fn (plist-get options :on-gamepad)))
+        (setf (egfx-canvas-on-gamepad canvas) gp-fn)
+        (setq surf-opts (plist-put surf-opts :gamepad (and (functionp gp-fn) t)))))
     (when (plist-member options :on-focus-change)
       (setf (egfx-canvas-on-focus-change canvas) (plist-get options :on-focus-change)))
     (when (plist-member options :on-native-event)

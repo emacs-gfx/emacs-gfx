@@ -1562,6 +1562,8 @@ f_surface_configure (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *d
 		cfg.filter_mode = (egfx_filter_mode_t) env->extract_integer(env, args[31]);
 	cfg.right_hit_inset = (nargs >= 33 && env->is_not_nil(env, args[32]))
 		? fmax(0.0, e_num(env, args[32])) : 0.0;
+	if (nargs >= 34)
+		cfg.gamepad_enabled = env->is_not_nil(env, args[33]);
 	if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
 		free(title);
 		return g_syms.Qnil;
@@ -1573,10 +1575,12 @@ f_surface_configure (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *d
 	egfx_host_t *h = s->host;
 	egfx_mutex_unlock(&s->mu);
 
+	bool was_vis = atomic_load_explicit(&s->visible, memory_order_acquire) != 0;
 	bool ok = h && egfx_host_configure(h, wid, title, outer_x, outer_y,
 	                                   content_w, content_h, is_child, &cfg);
-	atomic_store_explicit(&s->visible, (ok && cfg.visible) ? 1 : 0, memory_order_release);
-	egfx_gamepad_update_surface(s);
+	bool now_vis = ok && cfg.visible;
+	atomic_store_explicit(&s->visible, now_vis ? 1 : 0, memory_order_release);
+	egfx_gamepad_update_surface(s, now_vis && !was_vis);
 	if (ok && present_changed)
 		egfx_host_request_redraw(h);
 	free(title);
@@ -2018,7 +2022,7 @@ emacs_module_init (struct emacs_runtime *runtime)
 		{ "egfx--native-surface-create",          1, 16, f_surface_create },
 		{ "egfx--native-sync-batch-begin",       0, 0,  f_sync_batch_begin },
 		{ "egfx--native-sync-batch-end",         0, 0,  f_sync_batch_end },
-		{ "egfx--native-surface-configure",     17, 33, f_surface_configure },
+		{ "egfx--native-surface-configure",     17, 34, f_surface_configure },
 		{ "egfx--native-surface-set-provider",  2, 3,  f_surface_set_provider },
 		{ "egfx--native-surface-call",          2, 18, f_surface_call },
 		{ "egfx--native-surface-invalidate",    1, 1,  f_surface_invalidate },

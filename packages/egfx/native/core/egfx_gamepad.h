@@ -21,7 +21,7 @@ typedef struct {
 void egfx_gamepad_init (void);
 void egfx_gamepad_register_surface (egfx_surface_t *surf);
 void egfx_gamepad_unregister_surface (egfx_surface_t *surf);
-void egfx_gamepad_update_surface (egfx_surface_t *surf);
+void egfx_gamepad_update_surface (egfx_surface_t *surf, bool became_visible);
 void egfx_gamepad_mark_focused (egfx_surface_t *surf);
 void egfx_gamepad_tick (void);
 int  egfx_gamepad_snapshot (egfx_gamepad_pad_t out[EGFX_MAX_GAMEPADS]);

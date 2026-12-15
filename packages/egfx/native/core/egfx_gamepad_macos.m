@@ -51,6 +51,34 @@ egfx_gamepad_os_stop (void)
 	});
 }
 
+static bool
+mac_has_nintendo_diamond (GCController *c)
+{
+	NSString *cat = nil;
+	if (@available(macOS 12.0, *))
+		cat = c.productCategory;
+	NSString *name = c.vendorName;
+	NSArray<NSString *> *vals = @[ cat ?: @"", name ?: @"" ];
+	for (NSString *s in vals) {
+		if (s.length == 0)
+			continue;
+		if ([s hasSuffix:@"(L)"] || [s hasSuffix:@"(R)"])
+			return false;
+	}
+	for (NSString *s in vals) {
+		if (s.length == 0)
+			continue;
+		if ([s rangeOfString:@"Nintendo" options:NSCaseInsensitiveSearch].location != NSNotFound
+		    || [s rangeOfString:@"Joy-Con" options:NSCaseInsensitiveSearch].location != NSNotFound
+		    || [s rangeOfString:@"Switch" options:NSCaseInsensitiveSearch].location != NSNotFound
+		    || [s rangeOfString:@"Pro Controller" options:NSCaseInsensitiveSearch].location != NSNotFound
+		    || [s rangeOfString:@"SNES" options:NSCaseInsensitiveSearch].location != NSNotFound
+		    || [s rangeOfString:@"Famicom" options:NSCaseInsensitiveSearch].location != NSNotFound)
+			return true;
+	}
+	return false;
+}
+
 void
 egfx_gamepad_os_poll (egfx_gamepad_pad_t out[EGFX_MAX_GAMEPADS])
 {
@@ -76,10 +104,21 @@ egfx_gamepad_os_poll (egfx_gamepad_pad_t out[EGFX_MAX_GAMEPADS])
 			uint32_t mask = 0u;
 			GCExtendedGamepad *eg = c.extendedGamepad;
 			if (eg) {
-				if (eg.buttonA.pressed)          mask |= (1u << EGFX_GP_BTN_SOUTH);
-				if (eg.buttonB.pressed)          mask |= (1u << EGFX_GP_BTN_EAST);
-				if (eg.buttonX.pressed)          mask |= (1u << EGFX_GP_BTN_WEST);
-				if (eg.buttonY.pressed)          mask |= (1u << EGFX_GP_BTN_NORTH);
+				/* Apple GameController reports Switch Pro & paired Joy-Con (L/R)
+				   face buttons by printed label (A=East, B=South, X=North, Y=West)
+				   rather than Xbox diamond position; normalize to canonical
+				   physical positions per `egfx_abi.h' (matching SDL_mfijoystick). */
+				if (mac_has_nintendo_diamond(c)) {
+					if (eg.buttonB.pressed) mask |= (1u << EGFX_GP_BTN_SOUTH);
+					if (eg.buttonA.pressed) mask |= (1u << EGFX_GP_BTN_EAST);
+					if (eg.buttonY.pressed) mask |= (1u << EGFX_GP_BTN_WEST);
+					if (eg.buttonX.pressed) mask |= (1u << EGFX_GP_BTN_NORTH);
+				} else {
+					if (eg.buttonA.pressed) mask |= (1u << EGFX_GP_BTN_SOUTH);
+					if (eg.buttonB.pressed) mask |= (1u << EGFX_GP_BTN_EAST);
+					if (eg.buttonX.pressed) mask |= (1u << EGFX_GP_BTN_WEST);
+					if (eg.buttonY.pressed) mask |= (1u << EGFX_GP_BTN_NORTH);
+				}
 				if (eg.leftShoulder.pressed)     mask |= (1u << EGFX_GP_BTN_L1);
 				if (eg.rightShoulder.pressed)    mask |= (1u << EGFX_GP_BTN_R1);
 				if (eg.leftTrigger.value > 0.35f)  mask |= (1u << EGFX_GP_BTN_L2);

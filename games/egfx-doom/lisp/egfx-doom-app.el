@@ -178,9 +178,13 @@
                           (cons (format "%s / ESC" (funcall k 'menu))
                                 (egfx-game-t "In-Game Menu / Release Mouse & Return to Emacs"
                                              "游戏内菜单 / 释放鼠标退回 Emacs")))
-          :gamepad (egfx-game-t
-                    "Gamepad: Left Stick Move · Right Stick Turn · RT Fire · A Use"
-                    "手柄：左摇杆移动 · 右摇杆转向 · RT 开火 · A 开门")
+          :gamepad (if (egfx-game-gamepad-nintendo-p)
+                       (egfx-game-t
+                        "Menu: Stick/D-Pad Move · A/+ Confirm · B/ZL Back | Play: L-Stick Move · R-Stick Turn · ZR/A Fire · B Use · X Weapon · Home/-++ Hub"
+                        "菜单: 左摇杆/方向 选择 · A/+ 确认 · B/ZL 返回 | 战斗: 左摇杆移动 · 右摇杆转向 · ZR/A 开火 · B 开门 · X 切武器 · Home/-++ 菜单")
+                     (egfx-game-t
+                      "Menu: Stick/D-Pad Move · A/+ Confirm · B/LT Back | Play: L-Stick Move · R-Stick Turn · RT Fire · A Use · Y Weapon · Home/Menu"
+                      "菜单: 左摇杆/方向 选择 · 下键/+ 确认 · 右键/LT 返回 | 战斗: 左摇杆移动 · 右摇杆转向 · RT 开火 · 下键 开门 · 上键 切武器"))
           :emacs-keys (list (cons "Enter" (egfx-game-t "Focus Game" "回到游戏"))
                             (cons "p" (egfx-game-t "Pause" "暂停"))
                             (cons "g" (egfx-game-t "Game Menu" "游戏菜单"))
@@ -274,27 +278,37 @@
                   #'egfx-doom--return-hub
                   (egfx-game-t "Return to Arcade hub (b)" "返回游戏库 (b)")
                   'shadow))
-       ""))))
+       "")
+     "  "
+     (egfx-game-shell-hl-button
+      (egfx-game-t "Quit" "退出")
+      #'egfx-game-shell-quit
+      (egfx-game-t "Quit game (q)" "退出游戏 (q)")
+      'shadow))))
 
 (defun egfx-doom--handle-event (buffer ev)
   "Handle native provider event EV for `egfx-doom' BUFFER."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
-      (pcase (plist-get ev :type)
-        ('stats
-         (let ((was-paused egfx-doom--paused))
-           (setq egfx-doom--fps (float (or (plist-get ev :fps) 0.0))
-                 egfx-doom--paused (and (plist-get ev :paused) t)
-                 egfx-doom--muted (and (plist-get ev :muted) t))
-           (unless (eq was-paused egfx-doom--paused)
-             (egfx-game-shell-set-paused buffer egfx-doom--paused)))
-         (force-mode-line-update))
-        ((or 'focus-in 'focus-gained)
-         (setq egfx-doom--focused t)
-         (force-mode-line-update))
-        ((or 'focus-out 'focus-lost)
-         (setq egfx-doom--focused nil)
-         (force-mode-line-update))))))
+      (unless (egfx-game-shell-handle-gamepad buffer ev #'egfx-doom--toggle-guide)
+        (pcase (plist-get ev :type)
+          ('stats
+           (let ((was-paused egfx-doom--paused))
+             (setq egfx-doom--fps (float (or (plist-get ev :fps) 0.0))
+                   egfx-doom--paused (and (plist-get ev :paused) t)
+                   egfx-doom--muted (and (plist-get ev :muted) t))
+             (unless (eq was-paused egfx-doom--paused)
+               (egfx-game-shell-set-paused buffer egfx-doom--paused)))
+           (force-mode-line-update))
+          ('doom-quit
+           (message "%s" (egfx-game-t "DOOM exited cleanly" "DOOM 已正常退出"))
+           (egfx-game-shell-quit))
+          ((or 'focus-in 'focus-gained)
+           (setq egfx-doom--focused t)
+           (force-mode-line-update))
+          ((or 'focus-out 'focus-lost)
+           (setq egfx-doom--focused nil)
+           (force-mode-line-update)))))))
 
 (defun egfx-doom--cleanup-buffer ()
   "Close live `egfx-doom' canvas cleanly when buffer is killed."
@@ -305,10 +319,7 @@
 (defvar-keymap egfx-doom-mode-map
   :doc "Keymap for `egfx-doom-mode' when Emacs holds keyboard focus."
   "RET" (lambda () (interactive) (egfx-doom--focus-canvas))
-  "<up>" (lambda () (interactive) (egfx-doom--focus-canvas))
-  "<down>" (lambda () (interactive) (egfx-doom--focus-canvas))
-  "<left>" (lambda () (interactive) (egfx-doom--focus-canvas))
-  "<right>" (lambda () (interactive) (egfx-doom--focus-canvas))
+  "<escape>" (lambda () (interactive) (egfx-doom--toggle-guide))
   "?" (lambda () (interactive) (egfx-doom--toggle-guide))
   "h" (lambda () (interactive) (egfx-doom--toggle-guide))
   "K" (lambda () (interactive) (egfx-doom--open-keybindings))
@@ -321,8 +332,8 @@
   "f" #'egfx-doom-cycle-fit
   "n" #'egfx-doom-cycle-filter
   "c" #'egfx-doom-snapshot
-  "q" #'quit-window
-  "Q" #'kill-current-buffer)
+  "q" #'egfx-game-shell-quit
+  "Q" (lambda () (interactive) (egfx-game-shell-quit t)))
 
 (define-derived-mode egfx-doom-mode special-mode "Doom"
   "Major mode hosting native 3D DOOM / Freedoom over `egfx'."
@@ -434,6 +445,10 @@ via Doom's `-file' flag."
           (condition-case err
               (progn
                 (ignore-errors (egfx-doom--call cv 'set-keymap (egfx-doom--encode-keymap)))
+                (ignore-errors
+                  (egfx-doom--call cv 'set-confirm-style
+                                   (symbol-name egfx-game-gamepad-confirm-style)
+                                   (and (egfx-game-gamepad-nintendo-p) t)))
                 (egfx-doom--call cv 'set-volume (float egfx-doom-default-volume))
                 (egfx-doom--call cv 'set-mouse-sens (float egfx-doom-mouse-sensitivity))
                 (apply #'egfx-doom--call cv 'load chosen

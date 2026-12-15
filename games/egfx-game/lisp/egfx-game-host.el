@@ -413,7 +413,13 @@ Optional WORK-DT subtracts the tick's execution duration to maintain 60 FPS."
                     #'egfx-game--return-hub
                     (egfx-game-t "Return to game hub (b)" "返回游戏库 (b)")
                     'shadow))
-         "")))))
+         "")
+       "  "
+       (egfx-game-shell-hl-button
+        (egfx-game-t "Quit" "退出")
+        #'egfx-game-shell-quit
+        (egfx-game-t "Quit game (q)" "退出游戏 (q)")
+        'shadow)))))
 
 (defun egfx-game--cleanup-buffer ()
   "Tear down session, timer, audio mixer, and GPU canvas when game buffer closes."
@@ -448,8 +454,9 @@ Optional WORK-DT subtracts the tick's execution duration to maintain 60 FPS."
   "p" #'egfx-game-toggle-pause
   "x" #'egfx-game-cycle-postfx
   "m" #'egfx-game-toggle-mute
-  "q" #'quit-window
-  "Q" #'kill-current-buffer)
+  "<escape>" (lambda () (interactive) (egfx-game--toggle-guide))
+  "q" #'egfx-game-shell-quit
+  "Q" (lambda () (interactive) (egfx-game-shell-quit t)))
 
 (define-derived-mode egfx-game-mode special-mode "EGFX-Game"
   "Major mode hosting an `egfx-game' 60 FPS GPU game."
@@ -526,25 +533,31 @@ immediately."
                      :fps fps
                      :background "#0d1322"
                      :on-key (lambda (ev)
-                               (egfx-game-input-feed-event (egfx-game-app-input app) ev)
-                               (when (egfx-game-app-paused app)
-                                 (egfx-game--poll-paused-toggle app)))
-                     :on-event (lambda (ev)
+                               (if (egfx-game-shell-handle-gamepad
+                                    buf ev #'egfx-game--toggle-guide t)
+                                   (egfx-game-input-reset (egfx-game-app-input app))
                                  (egfx-game-input-feed-event (egfx-game-app-input app) ev)
-                                 (let ((ty (plist-get ev :type)))
-                                   (when (and (egfx-game-app-paused app)
-                                              (memq ty '(gamepad-button-down gamepad-button-up
-                                                         gamepad-button key key-down key-up)))
-                                     (egfx-game--poll-paused-toggle app))
-                                   (pcase ty
-                                     ((or 'focus-gained 'focus-in)
-                                      (setf (egfx-game-app-focused app) t)
-                                      (when (buffer-live-p buf)
-                                        (with-current-buffer buf (force-mode-line-update))))
-                                     ((or 'focus-lost 'focus-out)
-                                      (setf (egfx-game-app-focused app) nil)
-                                      (when (buffer-live-p buf)
-                                        (with-current-buffer buf (force-mode-line-update))))))))
+                                 (when (egfx-game-app-paused app)
+                                   (egfx-game--poll-paused-toggle app))))
+                     :on-event (lambda (ev)
+                                 (if (egfx-game-shell-handle-gamepad
+                                      buf ev #'egfx-game--toggle-guide t)
+                                     (egfx-game-input-reset (egfx-game-app-input app))
+                                   (egfx-game-input-feed-event (egfx-game-app-input app) ev)
+                                   (let ((ty (plist-get ev :type)))
+                                     (when (and (egfx-game-app-paused app)
+                                                (memq ty '(gamepad-button-down gamepad-button-up
+                                                           gamepad-button key key-down key-up)))
+                                       (egfx-game--poll-paused-toggle app))
+                                     (pcase ty
+                                       ((or 'focus-gained 'focus-in)
+                                        (setf (egfx-game-app-focused app) t)
+                                        (when (buffer-live-p buf)
+                                          (with-current-buffer buf (force-mode-line-update))))
+                                       ((or 'focus-lost 'focus-out)
+                                        (setf (egfx-game-app-focused app) nil)
+                                        (when (buffer-live-p buf)
+                                          (with-current-buffer buf (force-mode-line-update)))))))))
                   (error
                    (when (and audio (fboundp 'egfx-audio-stop-all))
                      (ignore-errors (egfx-audio-stop-all)))

@@ -89,7 +89,7 @@ Compile an isolated Emacs dynamic module strictly against `packages/egfx/native/
    - Always supply at least one pointer callback (e.g., `:on-click #'ignore`) alongside `:key-mode 'raw` so click-to-focus works on macOS and Windows.
    - Never hold a per-surface mutex across `host->request_redraw` or `host->emit_event`.
    - Join all worker threads inside `destroy` before freeing state.
-   - Handle canonical USB HID keycodes (`egfx-hid-code` / `egfx-hid-key-name`) and treat bare `ESC` as focus return to Emacs rather than trapping it.
+   - Handle canonical USB HID keycodes (`egfx-hid-code` / `egfx-hid-key-name`), route `ESC` and gamepad menu triggers through `egfx-game-shell-handle-gamepad` so bare `ESC` pauses gameplay and opens the centered pause/exit modal, and bind `q` / `Q` to `egfx-game-shell-quit`.
    - Reuse shared `packages/egfx-audio/native/include/egfx_audio.h` (plus `egfx-audio-mute-hook`) instead of vendoring large third-party audio headers.
    - Anchor nested build output paths in `.gitignore` with leading `**/` (e.g., `**/native/target/`).
 
@@ -141,7 +141,7 @@ What this gives your game automatically:
   - Build crisp clickable `header-line` controls with `egfx-game-shell-hl-button`.
   - Render consistent active/unfocused status badges with `egfx-game-shell-focus-indicator`.
   - Hand raw OS keyboard focus to your canvas with `egfx-game-shell-grab-focus` (handles macOS post-modal focus handoff cleanly).
-  - Show centered controls overlays with `egfx-game-guide-show`, return to the hub with `egfx-game-open-hub`, and register arrow-first rebindable schemas with `egfx-game-keys-register`.
+  - Show centered pause/controls modals with `egfx-game-guide-show`, route `ESC` and gamepad menu chords (`Home`, `-`, `-`+`+`) via `egfx-game-shell-handle-gamepad`, close active games cleanly via `egfx-game-shell-quit` / `egfx-game-open-hub`, and register arrow-first rebindable schemas with `egfx-game-keys-register`.
 
 ### Bilingual Copy (`egfx-game-i18n`)
 
@@ -235,7 +235,7 @@ Run all automated and real-GUI checks before opening a pull request against `ema
 3. **Real GUI Emacs verification** (always run under your full GUI Emacs configuration, never `emacs -Q` for GUI checks):
    - Launch `M-x egfx-arcade` and verify the new card renders crisp 960×540 cover art with zero clipping or letterbox bars.
    - Switch `egfx-game-language` between `'en` and `'zh-cn` and confirm badge, summary, goal, controls preview, and `?` guide modal display cleanly in both languages.
-   - Launch the game from `EGFX ARCADE`: verify immediate input response (arrow keys / WASD / mouse / gamepad), `ESC` returning focus cleanly to Emacs, `?` toggling the centered controls guide, and `K` updating live keybindings (when using a registered profile).
+   - Launch the game from `EGFX ARCADE`: verify immediate input response (arrow keys / WASD / mouse / gamepad), bare `ESC` (or gamepad `Home` / `-`) pausing the game and opening the centered pause/exit menu, `q` cleanly killing the game buffer and returning to the selected card in `EGFX ARCADE` (`Q` exiting straight back to Emacs), `?` toggling the controls guide, and `K` updating live keybindings (when using a registered profile).
    - Press `B` (`egfx-arcade-boss-key`) to verify audio mutes and simulation pauses immediately.
    - Close the game buffer and verify `:plays` and `:seconds` update in `~/.emacs.d/egfx-arcade/library.json`.
    - For games using `egfx-game`, verify 60 FPS stability with flat memory (no per-frame GC stalls).

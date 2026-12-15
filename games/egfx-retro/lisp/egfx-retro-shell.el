@@ -200,8 +200,8 @@
                                 (egfx-game-t "Start / In-game Pause"
                                              "开始 / 游戏内暂停（Start）"))
                           (cons "ESC"
-                                (egfx-game-t "Release game focus and return to Emacs"
-                                             "释放游戏焦点，切回 Emacs 控制")))
+                                (egfx-game-t "Pause & open game menu (Resume / Hub / Quit)"
+                                             "暂停并打开游戏菜单（继续 / 回大厅 / 退出）")))
           :gamepad (egfx-game-t
                     "Plug-and-play gamepad: D-Pad/Stick Move · B/A Action · Start"
                     "手柄即插即用：十字键/左摇杆 移动 · B/A 动作 · Start 开始")
@@ -326,7 +326,12 @@
                       (egfx-game-t " Hub " " 返回 ")
                       #'egfx-retro--return-hub
                       (egfx-game-t "Return to game hub (b)" "返回游戏库 (b)") 'shadow))
-       ""))))
+       "")
+     " "
+     (egfx-game-shell-hl-button
+      (egfx-game-t " Quit " " 退出 ")
+      #'egfx-game-shell-quit
+      (egfx-game-t "Quit game (q)" "退出游戏 (q)") 'shadow))))
 
 (defun egfx-retro--refresh-hud (&optional buffer)
   "Force `header-line' redraw in BUFFER (default current buffer)."
@@ -339,28 +344,29 @@
   "Handle native provider event EV for game BUFFER."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
-      (pcase (plist-get ev :type)
-        ('stats
-         (let ((was-paused egfx-retro--paused))
-           (setq egfx-retro--fps (float (or (plist-get ev :fps) 0.0))
-                 egfx-retro--paused (and (plist-get ev :paused) t)
-                 egfx-retro--muted (and (plist-get ev :muted) t)
-                 egfx-retro--frame-w (or (plist-get ev :width) egfx-retro--frame-w)
-                 egfx-retro--frame-h (or (plist-get ev :height) egfx-retro--frame-h))
-           (unless (eq was-paused egfx-retro--paused)
-             (egfx-game-shell-set-paused buffer egfx-retro--paused)))
-         (force-mode-line-update))
-        ((or 'focus-in 'focus-gained)
-         (setq egfx-retro--game-focused t)
-         (force-mode-line-update))
-        ((or 'focus-out 'focus-lost)
-         (setq egfx-retro--game-focused nil)
-         (when (and egfx-retro-auto-pause-on-blur
-                    (not egfx-retro--paused)
-                    egfx-retro--canvas
-                    (egfx-live-p egfx-retro--canvas))
-           (ignore-errors (egfx-retro-pause t)))
-         (force-mode-line-update))))))
+      (unless (egfx-game-shell-handle-gamepad buffer ev #'egfx-retro--toggle-guide)
+        (pcase (plist-get ev :type)
+          ('stats
+           (let ((was-paused egfx-retro--paused))
+             (setq egfx-retro--fps (float (or (plist-get ev :fps) 0.0))
+                   egfx-retro--paused (and (plist-get ev :paused) t)
+                   egfx-retro--muted (and (plist-get ev :muted) t)
+                   egfx-retro--frame-w (or (plist-get ev :width) egfx-retro--frame-w)
+                   egfx-retro--frame-h (or (plist-get ev :height) egfx-retro--frame-h))
+             (unless (eq was-paused egfx-retro--paused)
+               (egfx-game-shell-set-paused buffer egfx-retro--paused)))
+           (force-mode-line-update))
+          ((or 'focus-in 'focus-gained)
+           (setq egfx-retro--game-focused t)
+           (force-mode-line-update))
+          ((or 'focus-out 'focus-lost)
+           (setq egfx-retro--game-focused nil)
+           (when (and egfx-retro-auto-pause-on-blur
+                      (not egfx-retro--paused)
+                      egfx-retro--canvas
+                      (egfx-live-p egfx-retro--canvas))
+             (ignore-errors (egfx-retro-pause t)))
+           (force-mode-line-update)))))))
 
 (defun egfx-retro--cleanup-buffer ()
   "Close the live `egfx-canvas' cleanly when this `egfx-retro' buffer is killed."
@@ -377,10 +383,7 @@
 (defvar-keymap egfx-retro-mode-map
   :doc "Keymap for `egfx-retro-mode' when Emacs holds keyboard focus."
   "RET" (lambda () (interactive) (egfx-retro--focus-canvas))
-  "<up>" (lambda () (interactive) (egfx-retro--focus-canvas))
-  "<down>" (lambda () (interactive) (egfx-retro--focus-canvas))
-  "<left>" (lambda () (interactive) (egfx-retro--focus-canvas))
-  "<right>" (lambda () (interactive) (egfx-retro--focus-canvas))
+  "<escape>" (lambda () (interactive) (egfx-retro--toggle-guide))
   "?" (lambda () (interactive) (egfx-retro--toggle-guide))
   "h" (lambda () (interactive) (egfx-retro--toggle-guide))
   "K" (lambda () (interactive) (egfx-retro--open-keybindings))
@@ -400,8 +403,8 @@
   "n" #'egfx-retro-cycle-filter
   "TAB" #'egfx-retro-toggle-fast-forward
   "g" (lambda () (interactive) (when egfx-retro--canvas (egfx-refresh egfx-retro--canvas)))
-  "q" #'quit-window
-  "Q" #'kill-current-buffer
+  "q" #'egfx-game-shell-quit
+  "Q" (lambda () (interactive) (egfx-game-shell-quit t))
   "0" (lambda () (interactive) (egfx-retro-select-slot 0))
   "1" (lambda () (interactive) (egfx-retro-select-slot 1))
   "2" (lambda () (interactive) (egfx-retro-select-slot 2))

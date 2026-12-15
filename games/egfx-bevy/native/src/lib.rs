@@ -32,13 +32,20 @@ const EGFX_KEY_UP: u32 = 82;
 
 // Canonical Gamepad buttons and axes (from `egfx_abi.h`).
 const EGFX_GP_BTN_SOUTH: u32 = 0;
+const EGFX_GP_BTN_WEST: u32 = 2;
+const EGFX_GP_BTN_NORTH: u32 = 3;
+const EGFX_GP_BTN_L1: u32 = 4;
+const EGFX_GP_BTN_R1: u32 = 5;
 const EGFX_GP_BTN_START: u32 = 9;
+const EGFX_GP_BTN_R3: u32 = 11;
 const EGFX_GP_BTN_DPAD_UP: u32 = 12;
 const EGFX_GP_BTN_DPAD_DOWN: u32 = 13;
 const EGFX_GP_BTN_DPAD_LEFT: u32 = 14;
 const EGFX_GP_BTN_DPAD_RIGHT: u32 = 15;
 const EGFX_GP_AXIS_LEFT_X: u32 = 0;
 const EGFX_GP_AXIS_LEFT_Y: u32 = 1;
+const EGFX_GP_AXIS_RIGHT_X: u32 = 2;
+const EGFX_GP_AXIS_RIGHT_Y: u32 = 3;
 
 // Arena & gameplay tuning constants (single source of truth).
 const FLOOR_Y: f32 = 0.0;
@@ -214,6 +221,10 @@ struct InputState {
     dpad_right: bool,
     stick_x: f32,
     stick_y: f32,
+    cam_stick_x: f32,
+    cam_stick_y: f32,
+    zoom_in: bool,
+    zoom_out: bool,
     jump_pressed: bool,
     cam_yaw: f32,
 }
@@ -231,6 +242,10 @@ impl Default for InputState {
             dpad_right: false,
             stick_x: 0.0,
             stick_y: 0.0,
+            cam_stick_x: 0.0,
+            cam_stick_y: 0.0,
+            zoom_in: false,
+            zoom_out: false,
             jump_pressed: false,
             cam_yaw: DEFAULT_CAM_YAW,
         }
@@ -1441,12 +1456,22 @@ impl PrismOrbitSim {
             EGFX_GP_BTN_DPAD_DOWN => self.world.resource_mut::<InputState>().dpad_down = down,
             EGFX_GP_BTN_DPAD_LEFT => self.world.resource_mut::<InputState>().dpad_left = down,
             EGFX_GP_BTN_DPAD_RIGHT => self.world.resource_mut::<InputState>().dpad_right = down,
+            EGFX_GP_BTN_L1 => self.world.resource_mut::<InputState>().zoom_out = down,
+            EGFX_GP_BTN_R1 => self.world.resource_mut::<InputState>().zoom_in = down,
             EGFX_GP_BTN_SOUTH if down => {
                 if self.session().state == GameState::GameOver {
                     self.reset_game(Some(1));
                 } else if self.session().state == GameState::Playing {
                     self.world.resource_mut::<InputState>().jump_pressed = true;
                 }
+            }
+            EGFX_GP_BTN_WEST if down => {
+                self.reset_game(Some(1));
+            }
+            EGFX_GP_BTN_NORTH | EGFX_GP_BTN_R3 if down => {
+                self.cam_yaw = DEFAULT_CAM_YAW;
+                self.cam_pitch = DEFAULT_CAM_PITCH;
+                self.cam_zoom = DEFAULT_CAM_ZOOM;
             }
             EGFX_GP_BTN_START if down => {
                 if self.session().state == GameState::GameOver {
@@ -1464,6 +1489,8 @@ impl PrismOrbitSim {
         match axis {
             EGFX_GP_AXIS_LEFT_X => inp.stick_x = val.clamp(-1.0, 1.0),
             EGFX_GP_AXIS_LEFT_Y => inp.stick_y = val.clamp(-1.0, 1.0),
+            EGFX_GP_AXIS_RIGHT_X => inp.cam_stick_x = val.clamp(-1.0, 1.0),
+            EGFX_GP_AXIS_RIGHT_Y => inp.cam_stick_y = val.clamp(-1.0, 1.0),
             _ => {}
         }
     }
@@ -1473,6 +1500,20 @@ impl PrismOrbitSim {
             return;
         }
         let dt = dt.clamp(0.0, 0.05);
+        {
+            let inp = self.world.resource::<InputState>();
+            if inp.cam_stick_x.abs() > 0.15 {
+                self.cam_yaw += inp.cam_stick_x * 2.4 * dt;
+            }
+            if inp.cam_stick_y.abs() > 0.15 {
+                self.cam_pitch = (self.cam_pitch + inp.cam_stick_y * 1.6 * dt).clamp(0.12, 1.18);
+            }
+            if inp.zoom_in && !inp.zoom_out {
+                self.cam_zoom = (self.cam_zoom * (1.0 - 1.1 * dt)).clamp(0.45, 2.8);
+            } else if inp.zoom_out && !inp.zoom_in {
+                self.cam_zoom = (self.cam_zoom * (1.0 + 1.1 * dt)).clamp(0.45, 2.8);
+            }
+        }
         self.elapsed += dt as f64;
         let el = self.elapsed as f32;
         {
@@ -2954,6 +2995,22 @@ mod tests {
         sim.handle_key(EGFX_KEY_R, true, false);
         assert_eq!(sim.session().score, 0);
         assert_eq!(sim.session().stage, 1);
+
+        // Right stick orbits 3D camera, R1 zooms in, North resets camera defaults.
+        let yaw0 = sim.cam_yaw;
+        let zoom0 = sim.cam_zoom;
+        sim.handle_gamepad_axis(EGFX_GP_AXIS_RIGHT_X, 0.9);
+        sim.handle_gamepad_button(EGFX_GP_BTN_R1, true);
+        for _ in 0..15 {
+            sim.step(1.0 / 60.0);
+        }
+        assert!(sim.cam_yaw > yaw0 + 0.2, "right stick should orbit yaw");
+        assert!(sim.cam_zoom < zoom0 - 0.1, "R1 should zoom camera in");
+        sim.handle_gamepad_axis(EGFX_GP_AXIS_RIGHT_X, 0.0);
+        sim.handle_gamepad_button(EGFX_GP_BTN_R1, false);
+        sim.handle_gamepad_button(EGFX_GP_BTN_NORTH, true);
+        assert!((sim.cam_yaw - DEFAULT_CAM_YAW).abs() < 1e-4);
+        assert!((sim.cam_zoom - DEFAULT_CAM_ZOOM).abs() < 1e-4);
     }
 
     #[test]

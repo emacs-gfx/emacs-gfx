@@ -505,6 +505,7 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				h->surf->mouse_y = ev.y;
 				egfx_mutex_unlock(&h->surf->mu);
 			} else if (msg == WM_LBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_RBUTTONDOWN) {
+				egfx_gamepad_mark_focused(h->surf);
 				ev.type = EGFX_EV_POINTER_DOWN;
 				ev.code = (msg == WM_LBUTTONDOWN) ? 1u : (msg == WM_MBUTTONDOWN) ? 2u : 3u;
 				ev.clicks = 1u;
@@ -594,8 +595,22 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				(uint32_t) ((lp >> 16) & 0xFFu), ((lp >> 24) & 1) != 0);
 			ev.modifiers = win32_mods();
 			ev.clicks = (is_down && ((lp >> 30) & 1)) ? 1u : 0u;
+			bool raw_escape = is_down && (
+				(ev.code == EGFX_KEY_ESCAPE && ev.modifiers == 0)
+				|| (ev.modifiers == EGFX_MOD_CTRL
+				    && (ev.code == EGFX_KEY_G || ev.code == EGFX_KEY_X || ev.code == EGFX_KEY_H))
+				|| (ev.modifiers == EGFX_MOD_ALT && ev.code == EGFX_KEY_X));
+			if (raw_escape && !(ev.code == EGFX_KEY_ESCAPE && ev.modifiers == 0)) {
+				if (h->pointer_locked)
+					w32_set_pointer_lock(h, hwnd, false);
+				if (h->parent_hwnd) {
+					SetFocus(h->parent_hwnd);
+					PostMessageW(h->parent_hwnd, msg, wp, lp);
+				}
+				return 0;
+			}
 			egfx_surface_push_event(h->surf, &ev);
-			if (is_down && ev.code == EGFX_KEY_ESCAPE && ev.modifiers == 0) {
+			if (raw_escape) {
 				if (h->pointer_locked)
 					w32_set_pointer_lock(h, hwnd, false);
 				if (h->parent_hwnd && IsWindow(h->parent_hwnd))

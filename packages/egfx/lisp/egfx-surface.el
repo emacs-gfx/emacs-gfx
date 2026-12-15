@@ -58,6 +58,7 @@
           (z-index 0)
           (pointer 'pass-through)
           (keyboard 'emacs)
+          (gamepad nil)
           (pacing 'on-demand)
           (fps 60)
           (fit 'fill)
@@ -127,6 +128,7 @@
                  :z-index z-index
                  :pointer-mode pm
                  :keyboard-mode km
+                 :gamepad-enabled (and gamepad t)
                  :pacing pacing
                  :fps (float (or fps 60.0))
                  :fit-mode fit
@@ -254,6 +256,8 @@
            (modes (egfx--resolve-input-modes pm km)))
       (setf (egfx-surface-pointer-mode surface) (nth 0 modes)
             (egfx-surface-keyboard-mode surface) (nth 1 modes))))
+  (when (plist-member options :gamepad)
+    (setf (egfx-surface-gamepad-enabled surface) (and (plist-get options :gamepad) t)))
   (when (plist-member options :pacing)
     (let ((pac (or (plist-get options :pacing) 'on-demand)))
       (egfx--pacing-code pac)

@@ -925,6 +925,8 @@ egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
 
 - (void)mouseDown:(NSEvent *)ev
 {
+	if (_host && _host->surf)
+		egfx_gamepad_mark_focused(_host->surf);
 	if (_host && (_host->last_keyboard_mode == EGFX_KEYBOARD_RAW
 	              || _host->last_keyboard_mode == EGFX_KEYBOARD_IME
 	              || _host->last_pointer_mode == EGFX_POINTER_LOCK) && self.window)
@@ -1303,6 +1305,44 @@ egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
 
 		[self egfxEmitKey:EGFX_EV_KEY_DOWN event:ev];
 		return;
+	}
+
+	/* Raw game mode: never trap core Emacs system chords (`C-x', `C-g', `C-h',
+	   `M-x', `M-:', `C-M-*', and macOS `Cmd+*').  Release pointer lock, clear
+	   any latched raw modifiers, hand focus back to Emacs, and forward the key
+	   so `C-x k', `C-g', `M-x', and window commands work on the first press. */
+	if (h && h->surf && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
+	    && self.window) {
+		uint32_t rkey = egfx_key_from_macos(ev.keyCode);
+		uint32_t rmods = egfx_macos_modifiers(ev.modifierFlags);
+		BOOL raw_emacs_escape =
+			(rmods == EGFX_MOD_CTRL
+			 && (rkey == EGFX_KEY_X || rkey == EGFX_KEY_G || rkey == EGFX_KEY_H))
+			|| ((rmods & EGFX_MOD_SUPER) != 0)
+			|| (rmods == EGFX_MOD_ALT && rkey == EGFX_KEY_X)
+			|| (rmods == (EGFX_MOD_ALT | EGFX_MOD_SHIFT) && rkey == EGFX_KEY_SEMICOLON)
+			|| ((rmods & (EGFX_MOD_CTRL | EGFX_MOD_ALT)) == (EGFX_MOD_CTRL | EGFX_MOD_ALT));
+		if (raw_emacs_escape) {
+			if (h->pointer_locked)
+				egfx_macos_set_pointer_lock(h, false);
+			static const uint32_t mod_keys[] = {
+				EGFX_KEY_LCTRL, EGFX_KEY_RCTRL,
+				EGFX_KEY_LALT, EGFX_KEY_RALT,
+				EGFX_KEY_LSHIFT, EGFX_KEY_RSHIFT
+			};
+			for (size_t mi = 0; mi < sizeof(mod_keys) / sizeof(mod_keys[0]); mi++) {
+				egfx_input_event_t rel;
+				memset(&rel, 0, sizeof rel);
+				rel.type = EGFX_EV_KEY_UP;
+				rel.code = mod_keys[mi];
+				egfx_surface_push_event(h->surf, &rel);
+			}
+			egfx_macos_restore_emacs_focus(self);
+			NSResponder *fr = self.window.firstResponder;
+			if (fr && fr != self)
+				[fr keyDown:ev];
+			return;
+		}
 	}
 
 	[self egfxEmitKey:EGFX_EV_KEY_DOWN event:ev];

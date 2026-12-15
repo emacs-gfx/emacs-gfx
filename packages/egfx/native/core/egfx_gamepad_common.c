@@ -26,12 +26,18 @@ static egfx_surface_t *g_gp_focused = NULL;
 static egfx_gamepad_pad_t g_gp_prev[EGFX_MAX_GAMEPADS];
 
 static bool
+gp_surface_is_raw_game (const egfx_surface_t *s)
+{
+	return s->cfg.keyboard_mode == EGFX_KEYBOARD_RAW
+		|| s->cfg.pointer_mode == EGFX_POINTER_LOCK;
+}
+
+static bool
 gp_surface_wants_gamepad (const egfx_surface_t *s)
 {
 	if (!s || atomic_load_explicit(&s->destroyed, memory_order_acquire))
 		return false;
-	return s->cfg.keyboard_mode == EGFX_KEYBOARD_RAW
-		|| s->cfg.pointer_mode == EGFX_POINTER_LOCK;
+	return gp_surface_is_raw_game(s) || s->cfg.gamepad_enabled;
 }
 
 static bool
@@ -130,16 +136,23 @@ egfx_gamepad_unregister_surface (egfx_surface_t *surf)
 }
 
 void
-egfx_gamepad_update_surface (egfx_surface_t *surf)
+egfx_gamepad_update_surface (egfx_surface_t *surf, bool became_visible)
 {
 	if (!surf || !g_gp_inited)
 		return;
 	bool do_start = false, do_stop = false;
 	egfx_mutex_lock(&g_gp_mu);
-	if (gp_surface_wants_gamepad(surf)
-	    && atomic_load_explicit(&surf->visible, memory_order_acquire)
-	    && !g_gp_focused)
-		g_gp_focused = surf;
+	bool wants = gp_surface_wants_gamepad(surf);
+	bool vis = atomic_load_explicit(&surf->visible, memory_order_acquire) != 0;
+	if (wants && vis) {
+		bool focus_invalid = !g_gp_focused
+			|| !gp_surface_wants_gamepad(g_gp_focused)
+			|| !atomic_load_explicit(&g_gp_focused->visible, memory_order_acquire);
+		if (became_visible || focus_invalid)
+			g_gp_focused = surf;
+	} else if (g_gp_focused == surf) {
+		g_gp_focused = NULL;
+	}
 	gp_sync_poller_locked(&do_start, &do_stop);
 	egfx_mutex_unlock(&g_gp_mu);
 	if (do_start) egfx_gamepad_os_start();
@@ -180,6 +193,16 @@ gp_pick_target_locked (void)
 	    && atomic_load_explicit(&g_gp_focused->visible, memory_order_acquire)) {
 		egfx_surface_retain(g_gp_focused);
 		return g_gp_focused;
+	}
+	/* Prefer live raw/pointer-lock game surfaces over emacs-mode hubs when both are visible. */
+	for (int i = g_gp_surf_count - 1; i >= 0; i--) {
+		egfx_surface_t *s = g_gp_surfs[i];
+		if (s && gp_surface_wants_gamepad(s) && gp_surface_is_raw_game(s)
+		    && atomic_load_explicit(&s->visible, memory_order_acquire)) {
+			g_gp_focused = s;
+			egfx_surface_retain(s);
+			return s;
+		}
 	}
 	for (int i = g_gp_surf_count - 1; i >= 0; i--) {
 		egfx_surface_t *s = g_gp_surfs[i];

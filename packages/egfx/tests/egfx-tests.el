@@ -1691,5 +1691,52 @@ into multibyte strings, extended non-Unicode Emacs chars, lone surrogates,
       (should-not (advice-function-member-p #'egfx--hook-focus-change
                                             after-focus-change-function)))))
 
+(ert-deftest egfx-test-on-gamepad-enables-native-gamepad-flag-on-emacs-key-mode ()
+  ;; Passing `:on-gamepad' on an `:key-mode 'emacs' canvas (like `*egfx-arcade*')
+  ;; must enable `gamepad-enabled' on the underlying surface and forward it as
+  ;; the 34th argument to `egfx--native-surface-configure', and toggling it via
+  ;; `egfx-configure' must update the cached configure state.
+  (let ((fake-handle (list 'fake-gp-surface))
+        (configured-args nil))
+    (cl-letf (((symbol-function 'egfx-available-p)
+               (lambda (backend &optional _frame)
+                 (memq backend '(native-gpu mock))))
+              ((symbol-function 'egfx--native-surface-create)
+               (lambda (&rest _args) fake-handle))
+              ((symbol-function 'egfx--native-surface-configure)
+               (lambda (&rest args)
+                 (setq configured-args args)
+                 t))
+              ((symbol-function 'egfx--native-surface-destroy)
+               (lambda (&rest _args) t))
+              ((symbol-function 'egfx--native-surface-poll-events)
+               (lambda (&rest _args) nil))
+              ((symbol-function 'egfx--native-surface-frame-count)
+               (lambda (&rest _args) 0))
+              ((symbol-function 'egfx--native-surface-invalidate)
+               (lambda (&rest _args) t))
+              ((symbol-function 'egfx--frame-geometry)
+               (lambda (_f) (list 1 "test" 0.0 0.0 800.0 600.0 nil)))
+              ((symbol-function 'egfx--anchor-resolve)
+               (lambda (&rest _args) (list :frame (selected-frame) :visible t
+                                           :x 0.0 :y 0.0 :w 800.0 :h 600.0 :scale 2.0
+                                           :clip '(0.0 0.0 800.0 600.0) :right-hit-inset 0.0))))
+      (let ((cv (egfx-canvas :in '(:rect-fn (lambda () '(0 0 800 600)))
+                             :backend 'native-gpu
+                             :key-mode 'emacs
+                             :on-gamepad #'ignore)))
+        (unwind-protect
+            (let ((surf (egfx-canvas-surface cv)))
+              (should (egfx-surface-gamepad-enabled surf))
+              (egfx--sync-one surf)
+              (should (= (length configured-args) 34))
+              (should (eq (nth 33 configured-args) t))
+              (egfx-configure cv :on-gamepad nil)
+              (should-not (egfx-surface-gamepad-enabled surf))
+              (egfx--sync-one surf)
+              (should (= (length configured-args) 34))
+              (should (eq (nth 33 configured-args) nil)))
+          (egfx-close cv))))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

@@ -1367,10 +1367,11 @@ lx_drain_x11_events (egfx_host_t *h, egfx_pointer_mode_t pmode,
 				ev.type = (xev.type == LX_BUTTON_PRESS) ? EGFX_EV_POINTER_DOWN : EGFX_EV_POINTER_UP;
 				ev.code = b;
 				ev.clicks = (xev.type == LX_BUTTON_PRESS) ? 1u : 0u;
+				if (xev.type == LX_BUTTON_PRESS)
+					egfx_gamepad_mark_focused(h->surf);
 				if (xev.type == LX_BUTTON_PRESS
 				    && (kmode == EGFX_KEYBOARD_RAW || kmode == EGFX_KEYBOARD_IME || pmode == EGFX_POINTER_LOCK)
 				    && g_lx.XSetInputFocus) {
-					egfx_gamepad_mark_focused(h->surf);
 					g_lx.XSetInputFocus(h->xdpy, h->x_win, LX_REVERT_PARENT, 0UL);
 				}
 				egfx_mutex_lock(&h->surf->mu);
@@ -1385,10 +1386,14 @@ lx_drain_x11_events (egfx_host_t *h, egfx_pointer_mode_t pmode,
 		           && (kmode == EGFX_KEYBOARD_RAW || kmode == EGFX_KEYBOARD_IME)) {
 			ev.type = (xev.type == LX_KEY_PRESS) ? EGFX_EV_KEY_DOWN : EGFX_EV_KEY_UP;
 			ev.code = egfx_key_from_x11(xev.in.detail);
-			egfx_surface_push_event(h->surf, &ev);
-			if (xev.type == LX_KEY_PRESS && ev.code == EGFX_KEY_ESCAPE && ev.modifiers == 0
-			    && kmode == EGFX_KEYBOARD_RAW
-			    && h->x_parent && g_lx.XSetInputFocus)
+			bool lx_escape = (xev.type == LX_KEY_PRESS && kmode == EGFX_KEYBOARD_RAW) && (
+				(ev.code == EGFX_KEY_ESCAPE && ev.modifiers == 0)
+				|| (ev.modifiers == EGFX_MOD_CTRL
+				    && (ev.code == EGFX_KEY_G || ev.code == EGFX_KEY_X || ev.code == EGFX_KEY_H))
+				|| (ev.modifiers == EGFX_MOD_ALT && ev.code == EGFX_KEY_X));
+			if (!(lx_escape && ev.code != EGFX_KEY_ESCAPE))
+				egfx_surface_push_event(h->surf, &ev);
+			if (lx_escape && h->x_parent && g_lx.XSetInputFocus)
 				g_lx.XSetInputFocus(h->xdpy, h->x_parent, LX_REVERT_PARENT, 0UL);
 		} else if ((xev.type == LX_FOCUS_IN || xev.type == LX_FOCUS_OUT)
 		           && (kmode == EGFX_KEYBOARD_RAW || kmode == EGFX_KEYBOARD_IME)) {

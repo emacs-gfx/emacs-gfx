@@ -224,31 +224,37 @@
                   #'egfx-tyrian--return-hub
                   (egfx-game-t "Return to Arcade hub (b)" "返回游戏库 (b)")
                   'shadow))
-       ""))))
+       "")
+     "  "
+     (egfx-game-shell-hl-button
+      (egfx-game-t "Quit" "退出")
+      #'egfx-game-shell-quit
+      (egfx-game-t "Quit game (q)" "退出游戏 (q)")
+      'shadow))))
 
 (defun egfx-tyrian--handle-event (buffer ev)
   "Handle native provider event EV for `egfx-tyrian' BUFFER."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
-      (pcase (plist-get ev :type)
-        ('stats
-         (let ((was-paused egfx-tyrian--paused))
-           (setq egfx-tyrian--fps (float (or (plist-get ev :fps) 0.0))
-                 egfx-tyrian--paused (and (plist-get ev :paused) t)
-                 egfx-tyrian--muted (and (plist-get ev :muted) t))
-           (unless (eq was-paused egfx-tyrian--paused)
-             (egfx-game-shell-set-paused buffer egfx-tyrian--paused)))
-         (force-mode-line-update))
-        ('tyrian-quit
-         (message "%s" (egfx-game-t "OpenTyrian exited cleanly" "OpenTyrian 已正常退出"))
-         (when (buffer-live-p buffer)
-           (kill-buffer buffer)))
-        ((or 'focus-in 'focus-gained)
-         (setq egfx-tyrian--focused t)
-         (force-mode-line-update))
-        ((or 'focus-out 'focus-lost)
-         (setq egfx-tyrian--focused nil)
-         (force-mode-line-update))))))
+      (unless (egfx-game-shell-handle-gamepad buffer ev #'egfx-tyrian--toggle-guide t)
+        (pcase (plist-get ev :type)
+          ('stats
+           (let ((was-paused egfx-tyrian--paused))
+             (setq egfx-tyrian--fps (float (or (plist-get ev :fps) 0.0))
+                   egfx-tyrian--paused (and (plist-get ev :paused) t)
+                   egfx-tyrian--muted (and (plist-get ev :muted) t))
+             (unless (eq was-paused egfx-tyrian--paused)
+               (egfx-game-shell-set-paused buffer egfx-tyrian--paused)))
+           (force-mode-line-update))
+          ('tyrian-quit
+           (message "%s" (egfx-game-t "OpenTyrian exited cleanly" "OpenTyrian 已正常退出"))
+           (egfx-game-shell-quit))
+          ((or 'focus-in 'focus-gained)
+           (setq egfx-tyrian--focused t)
+           (force-mode-line-update))
+          ((or 'focus-out 'focus-lost)
+           (setq egfx-tyrian--focused nil)
+           (force-mode-line-update)))))))
 
 (defun egfx-tyrian--cleanup-buffer ()
   "Close live `egfx-tyrian' canvas cleanly when buffer is killed."
@@ -259,10 +265,7 @@
 (defvar-keymap egfx-tyrian-mode-map
   :doc "Keymap for `egfx-tyrian-mode' when Emacs holds keyboard focus."
   "RET" (lambda () (interactive) (egfx-tyrian--focus-canvas))
-  "<up>" (lambda () (interactive) (egfx-tyrian--focus-canvas))
-  "<down>" (lambda () (interactive) (egfx-tyrian--focus-canvas))
-  "<left>" (lambda () (interactive) (egfx-tyrian--focus-canvas))
-  "<right>" (lambda () (interactive) (egfx-tyrian--focus-canvas))
+  "<escape>" (lambda () (interactive) (egfx-tyrian--toggle-guide))
   "?" (lambda () (interactive) (egfx-tyrian--toggle-guide))
   "h" (lambda () (interactive) (egfx-tyrian--toggle-guide))
   "K" (lambda () (interactive) (egfx-tyrian--open-keybindings))
@@ -274,8 +277,8 @@
   "f" #'egfx-tyrian-cycle-fit
   "n" #'egfx-tyrian-cycle-filter
   "c" #'egfx-tyrian-snapshot
-  "q" #'quit-window
-  "Q" #'kill-current-buffer)
+  "q" #'egfx-game-shell-quit
+  "Q" (lambda () (interactive) (egfx-game-shell-quit t)))
 
 (define-derived-mode egfx-tyrian-mode special-mode "OpenTyrian"
   "Major mode hosting native OpenTyrian vertical shoot-'em-up over `egfx'."

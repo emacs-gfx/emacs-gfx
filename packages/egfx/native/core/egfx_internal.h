@@ -97,6 +97,7 @@ typedef struct {
 	int hole_count;
 	egfx_rect_t holes[EGFX_MAX_HOLES];
 	double right_hit_inset;
+	bool gamepad_enabled;
 } egfx_surface_config_t;
 
 typedef struct {

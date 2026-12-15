@@ -798,8 +798,9 @@
       (gethash code (egfx-game-input-hid-pulse inp))))
 
 (defun egfx-game-neon--poll-key-mask (inp)
-  "Build compact integer bitmask of current raw HID control keys in INP."
-  (let ((m 0))
+  "Build compact integer bitmask of current raw HID and gamepad keys in INP."
+  (let ((m 0)
+        (gps (egfx-game-input-gp-down inp)))
     (when (egfx-game-neon--hid-down-p inp egfx-game-neon--hid-1) (setq m (logior m 1)))
     (when (egfx-game-neon--hid-down-p inp egfx-game-neon--hid-2) (setq m (logior m 2)))
     (when (egfx-game-neon--hid-down-p inp egfx-game-neon--hid-3) (setq m (logior m 4)))
@@ -811,6 +812,13 @@
       (setq m (logior m 64)))
     (when (egfx-game-neon--hid-down-p inp egfx-game-neon--hid-r) (setq m (logior m 128)))
     (when (egfx-game-neon--hid-down-p inp egfx-game-neon--hid-c) (setq m (logior m 256)))
+    ;; Gamepad modal / upgrade controls (West/L1=1, North=2, East/R1=3, Confirm/Start=retry/continue)
+    (when (or (gethash 2 gps) (gethash 4 gps)) (setq m (logior m 512)))
+    (when (gethash 3 gps)                      (setq m (logior m 1024)))
+    (when (or (gethash 1 gps) (gethash 5 gps)) (setq m (logior m 2048)))
+    (when (or (gethash (if (egfx-game-gamepad-nintendo-p) 1 0) gps)
+              (gethash 9 gps))
+      (setq m (logior m 4096)))
     m))
 
 ;; ---------------------------------------------------------------------------
@@ -1248,9 +1256,9 @@
       (pcase phase
         ('levelup
          (let ((choice (cond
-                        ((/= (logand pressed-mask 9) 0) 1)   ; 1 or Z
-                        ((/= (logand pressed-mask 18) 0) 2)  ; 2 or X
-                        ((/= (logand pressed-mask 36) 0) 3)  ; 3 or Space
+                        ((/= (logand pressed-mask 521) 0) 1)   ; 1, Z, or GP West/L1
+                        ((/= (logand pressed-mask 1042) 0) 2)  ; 2, X, or GP North
+                        ((/= (logand pressed-mask 2084) 0) 3)  ; 3, Space, or GP East/R1
                         (t nil))))
            (if choice
                (egfx-game-neon--apply-upgrade app st choice)
@@ -1262,7 +1270,7 @@
         ('gameover
          (when (> dt 0.0)
            (cl-incf (egfx-game-neon--state-phase-timer st) dt))
-         (when (/= (logand pressed-mask 32) 0) ; Space retries
+         (when (/= (logand pressed-mask 4128) 0) ; Space or GP South/Start retries
            (egfx-game-neon--reset-run app)))
         ('victory
          (when (> dt 0.0)
@@ -1280,8 +1288,8 @@
                              ((= cidx 1) egfx-game-neon--col-magenta)
                              (t egfx-game-neon--col-gold))
                 :gravity 0.0))))
-         ;; Space or C enters Endless Mode (Wave 6+).
-         (when (/= (logand pressed-mask 288) 0)
+         ;; Space, C, or GP South/Start enters Endless Mode (Wave 6+).
+         (when (/= (logand pressed-mask 4384) 0)
            (setf (egfx-game-neon--state-endless-p st) t
                  (egfx-game-neon--state-phase st) 'play
                  (egfx-game-neon--state-wave st) 6
@@ -1669,7 +1677,7 @@
          (egfx-game-draw-text batch "[3] ORBIT BLADE  +1 SHIELD"
                               (+ cx 56.0) (+ cy 106.5)
                               :scale 1.0 :r 0.28 :g 1.0 :b 0.62 :shadow t)
-         (egfx-game-draw-text batch "KEYS 1/2/3 OR Z/X/SPACE"
+         (egfx-game-draw-text batch "1/2/3  OR  GP L1/X/R1"
                               (+ cx 160.0) (+ cy 124.0)
                               :scale 0.85 :r 0.78 :g 0.88 :b 1.0
                               :align 'center :shadow t)

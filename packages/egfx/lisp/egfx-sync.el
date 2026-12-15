@@ -23,7 +23,7 @@
                           &optional transparent opacity corner z-index
                           pointer-mode keyboard-mode pacing fps
                           bg-r bg-g bg-b bg-a holes fit-mode filter-mode
-                          right-hit-inset))
+                          right-hit-inset gamepad-enabled))
 (declare-function egfx--native-surface-snapshot-tiff "egfx-core" (handle width height))
 (declare-function egfx--native-surface-set-focus "egfx-core" (handle &optional focused))
 (declare-function egfx--native-surface-invalidate "egfx-core" (handle))
@@ -215,21 +215,18 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
                        (fit (egfx--fit-mode-code (or (egfx-surface-fit-mode surface) 'fill)))
                        (flt (egfx--filter-mode-code (or (egfx-surface-filter-mode surface) 'linear)))
                        (rhi (float (or (plist-get geom :right-hit-inset) 0.0)))
-                       (has-33 (let ((mx (cdr-safe (func-arity #'egfx--native-surface-configure))))
-                                 (or (eq mx 'many) (and (integerp mx) (>= mx 33)))))
+                       (gp-on (and (egfx-surface-gamepad-enabled surface) t))
+                       (cfg-arity (cdr-safe (func-arity #'egfx--native-surface-configure)))
+                       (has-34 (or (eq cfg-arity 'many)
+                                   (and (integerp cfg-arity) (>= cfg-arity 34))))
+                       (has-33 (or has-34
+                                   (and (integerp cfg-arity) (>= cfg-arity 33))))
                        (cfg-key (list fg x y w h cx cy cw ch
-                                      trans opac cr zi pm km pac fps bg holes fit flt rhi)))
+                                      trans opac cr zi pm km pac fps bg holes fit flt rhi gp-on)))
                   (unless (equal cfg-key (egfx-surface-last-configure-key surface))
                     (egfx--ensure-native-sync-batch)
-                    (when (if has-33
-                              (egfx--native-surface-configure
-                               handle
-                               (nth 0 fg) (nth 1 fg) (nth 2 fg) (nth 3 fg)
-                               (nth 4 fg) (nth 5 fg) (nth 6 fg)
-                               x y w h cx cy cw ch
-                               t trans opac cr zi pm km pac fps
-                               (nth 0 bg) (nth 1 bg) (nth 2 bg) (nth 3 bg)
-                               holes fit flt rhi)
+                    (when (cond
+                           (has-34
                             (egfx--native-surface-configure
                              handle
                              (nth 0 fg) (nth 1 fg) (nth 2 fg) (nth 3 fg)
@@ -237,7 +234,25 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
                              x y w h cx cy cw ch
                              t trans opac cr zi pm km pac fps
                              (nth 0 bg) (nth 1 bg) (nth 2 bg) (nth 3 bg)
-                             holes fit flt))
+                             holes fit flt rhi gp-on))
+                           (has-33
+                            (egfx--native-surface-configure
+                             handle
+                             (nth 0 fg) (nth 1 fg) (nth 2 fg) (nth 3 fg)
+                             (nth 4 fg) (nth 5 fg) (nth 6 fg)
+                             x y w h cx cy cw ch
+                             t trans opac cr zi pm km pac fps
+                             (nth 0 bg) (nth 1 bg) (nth 2 bg) (nth 3 bg)
+                             holes fit flt rhi))
+                           (t
+                            (egfx--native-surface-configure
+                             handle
+                             (nth 0 fg) (nth 1 fg) (nth 2 fg) (nth 3 fg)
+                             (nth 4 fg) (nth 5 fg) (nth 6 fg)
+                             x y w h cx cy cw ch
+                             t trans opac cr zi pm km pac fps
+                             (nth 0 bg) (nth 1 bg) (nth 2 bg) (nth 3 bg)
+                             holes fit flt)))
                       (setf (egfx-surface-last-configure-key surface) cfg-key)))))))
           (egfx--sync-mirrors surface geom))))))
 

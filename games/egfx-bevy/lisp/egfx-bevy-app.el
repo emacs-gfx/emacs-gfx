@@ -263,8 +263,8 @@ Respects local mute, global Boss Key mute, and headless test silence."
                            (egfx-game-t "Return keyboard focus to Emacs"
                                         "释放键盘焦点返回 Emacs")))
      :gamepad (egfx-game-t
-               "Gamepad: Left Stick / D-Pad Move · A Jump · Start Pause"
-               "手柄：左摇杆 / 十字键移动 · A 跳跃 · Start 暂停")
+               "L-Stick/D-Pad Move · R-Stick Orbit · L/R Zoom · South Jump · North Reset Cam · Home/-++ Menu"
+               "左摇杆/方向 移动 · 右摇杆 旋转镜头 · L/R 缩放 · 下键 跳跃 · 上键 重置镜头 · Home/-++ 菜单")
      :emacs-keys (list (cons "Enter" (egfx-game-t "Play / Focus" "切入操控"))
                        (cons "c" (egfx-game-t "+Crystal" "+水晶"))
                        (cons "h" (egfx-game-t "+Hazard" "+哨兵"))
@@ -366,7 +366,13 @@ Respects local mute, global Boss Key mute, and headless test silence."
                   #'egfx-game-open-hub
                   (egfx-game-t "Return to Arcade hub (b)" "返回游戏库 (b)")
                   'shadow))
-       ""))))
+       "")
+     " "
+     (egfx-game-shell-hl-button
+      (egfx-game-t "Quit" "退出")
+      #'egfx-game-shell-quit
+      (egfx-game-t "Quit game (q)" "退出游戏 (q)")
+      'shadow))))
 
 ;; ---------------------------------------------------------------------------
 ;; Live Native Event Dispatch
@@ -383,8 +389,9 @@ Respects local mute, global Boss Key mute, and headless test silence."
   "Process native provider event EV emitted for `egfx-bevy' game buffer BUF."
   (when (buffer-live-p buf)
     (with-current-buffer buf
-      (pcase (plist-get ev :type)
-        ('stats
+      (unless (egfx-game-shell-handle-gamepad buf ev #'egfx-bevy-guide t)
+        (pcase (plist-get ev :type)
+          ('stats
          (let ((was-paused egfx-bevy--paused))
            (setq egfx-bevy--fps (float (or (plist-get ev :fps) egfx-bevy--fps))
                  egfx-bevy--entities (or (plist-get ev :entities) egfx-bevy--entities)
@@ -429,7 +436,7 @@ Respects local mute, global Boss Key mute, and headless test silence."
          (force-mode-line-update))
         ((or 'focus-out 'focus-lost)
          (setq egfx-bevy--focused nil)
-         (force-mode-line-update))))))
+         (force-mode-line-update)))))))
 
 (defun egfx-bevy--cleanup-buffer ()
   "Close live Bevy 3D GPU canvas when buffer is killed."
@@ -458,8 +465,9 @@ Respects local mute, global Boss Key mute, and headless test silence."
           (setq egfx-bevy--muted (not egfx-bevy--muted))
           (force-mode-line-update)))
   "b" (lambda () (interactive) (egfx-game-open-hub))
-  "q" #'quit-window
-  "Q" #'kill-current-buffer)
+  "<escape>" #'egfx-bevy-guide
+  "q" #'egfx-game-shell-quit
+  "Q" (lambda () (interactive) (egfx-game-shell-quit t)))
 
 (define-derived-mode egfx-bevy-mode special-mode "PrismOrbit"
   "Major mode hosting a live zero-copy Bevy 0.15 ECS 3D game over `egfx'."

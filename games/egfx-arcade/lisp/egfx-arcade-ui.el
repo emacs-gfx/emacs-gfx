@@ -35,6 +35,7 @@
 (defvar-local egfx-arcade--cols 5)
 (defvar-local egfx-arcade--gp-axis-dir nil)
 (defvar-local egfx-arcade--gp-axis-last-time 0.0)
+(defvar-local egfx-arcade--gp-trigger-mask 0)
 (defvar-local egfx-arcade--return-buf nil)
 
 (defconst egfx-arcade--gp-axis-deadzone 0.5
@@ -282,15 +283,18 @@
                                       (or (egfx-game-t (cdr pair)) "")
                                       (or (cdr (assq sym counts)) 0))))
                             egfx-arcade--filters))
+         (pad-x (if (>= vw 620.0) 28 16))
+         (btn-w (if (>= vw 860.0) 58.0 52.0))
          (search-w (cond ((>= vw 1120.0) 196.0)
                          ((>= vw 860.0)  146.0)
-                         (t 112.0)))
+                         ((>= vw 620.0)  112.0)
+                         (t 96.0)))
          (seg-w (if (>= vw 980.0) 74.0 64.0)))
-    (egaf-hstack :key 'topbar :width 'fill :height 62.0 :padding '(0 28)
+    (egaf-hstack :key 'topbar :width 'fill :height 62.0 :padding (list 0 pad-x)
                  :align 'center :justify 'between
                  :bg (egaf-style-get style :bg-subtle) :z 20
       (egfx-arcade--render-brand)
-      (when (>= vw 760.0)
+      (when (>= vw 800.0)
         (egaf-segmented seg-items egfx-arcade--filter
                         :key 'filter-seg :item-width seg-w :height 34.0
                         :on-change (lambda (sym) (egfx-arcade-set-filter sym))))
@@ -303,12 +307,16 @@
          :on-clear (lambda (_ev) (egfx-arcade-search "")))
         (egaf-button (egfx-game-t "Keys" "按键")
                      :key 'btn-keys :id 'arcade-keys :variant 'secondary
-                     :width 58.0 :focusable nil
+                     :width btn-w :focusable nil
                      :on-click (lambda (_ev) (egfx-arcade--open-keys)))
         (egaf-button (egfx-game-t "Hide" "隐藏")
                      :key 'btn-hide :id 'arcade-hide :variant 'secondary
-                     :width 58.0 :focusable nil
-                     :on-click (lambda (_ev) (egfx-arcade-boss-key)))))))
+                     :width btn-w :focusable nil
+                     :on-click (lambda (_ev) (egfx-arcade-boss-key)))
+        (egaf-button (egfx-game-t "Quit" "退出")
+                     :key 'btn-quit :id 'arcade-quit :variant 'secondary
+                     :width btn-w :focusable nil
+                     :on-click (lambda (_ev) (egfx-arcade-quit)))))))
 
 (defun egfx-arcade--render-card (g idx selected)
   "Render one responsive 16:9 game poster card for manifest G at IDX."
@@ -504,7 +512,15 @@ from disk; otherwise reuse `egfx-arcade--cached-catalog' with zero disk I/O."
            :goal (or (egfx-game-t (plist-get game :goal))
                      (egfx-game-t (plist-get game :summary)))
            :controls (egfx-arcade--guide-controls game)
+           :gamepad (if (egfx-game-gamepad-nintendo-p)
+                        (egfx-game-t
+                         "Stick/D-Pad Move · L/R Tabs · A/+ Play · B Back · X Fav · Home/-++ Menu"
+                         "摇杆/方向 选游戏 · L/R 切分类 · A/+ 启动 · B 返回 · X 收藏 · Home/-++ 游戏菜单")
+                      (egfx-game-t
+                       "Stick/D-Pad Move · L/R Tabs · South/+ Play · East Back · North Fav · Home/-++ Menu"
+                       "摇杆/方向 选游戏 · L/R 切分类 · 下键/+ 启动 · 右键 返回 · 上键 收藏 · Home/-++ 游戏菜单"))
            :key-profile (plist-get game :key-profile)
+           :hide-hub t
            :owner (current-buffer))
      t)))
 
@@ -579,6 +595,12 @@ filters `installed', `game', `retro', and `3d'."
     (let ((buf (current-buffer))
           (id (plist-get game :id))
           (fn (plist-get game :launch-fn)))
+      ;; Cleanly close any previously left-open game session so two games never
+      ;; compete for audio or background threads simultaneously.
+      (dolist (sess (egfx-game-shell-active-sessions))
+        (let ((sbuf (plist-get sess :buffer)))
+          (when (and (buffer-live-p sbuf) (not (eq sbuf buf)))
+            (kill-buffer sbuf))))
       (egfx-arcade-record-launch id)
       (unwind-protect
           (funcall fn)
@@ -634,67 +656,126 @@ filters `installed', `game', `retro', and `3d'."
                        paused))
       paused)))
 
+(defun egfx-arcade-quit ()
+  "Close all active games and `*egfx-arcade*', returning to previous buffer."
+  (interactive)
+  (when (fboundp 'egfx-game-guide-hide)
+    (ignore-errors (egfx-game-guide-hide)))
+  (dolist (sess (egfx-game-shell-active-sessions))
+    (let ((sbuf (plist-get sess :buffer)))
+      (when (buffer-live-p sbuf)
+        (kill-buffer sbuf))))
+  (when (fboundp 'egfx-audio-stop-all)
+    (ignore-errors (egfx-audio-stop-all)))
+  (let* ((arcade-buf (or (and (derived-mode-p 'egfx-arcade-mode)
+                              (current-buffer))
+                         (get-buffer "*egfx-arcade*")))
+         (return-buf (and arcade-buf
+                          (buffer-live-p arcade-buf)
+                          (with-current-buffer arcade-buf
+                            (and (buffer-live-p egfx-arcade--return-buf)
+                                 (not (eq egfx-arcade--return-buf arcade-buf))
+                                 egfx-arcade--return-buf)))))
+    (when (and arcade-buf (buffer-live-p arcade-buf))
+      (kill-buffer arcade-buf))
+    (when (and return-buf (buffer-live-p return-buf))
+      (switch-to-buffer return-buf))
+    t))
+
+(defun egfx-arcade--cycle-filter (delta)
+  "Cycle active Arcade category tab by DELTA (+1 next, -1 previous)."
+  (let* ((tabs (mapcar #'car egfx-arcade--filters))
+         (n (length tabs))
+         (cur (or (cl-position egfx-arcade--filter tabs) 0))
+         (next (nth (mod (+ cur delta) n) tabs)))
+    (egfx-arcade-set-filter next)))
+
 (defun egfx-arcade--gamepad-back ()
-  "Handle Gamepad East (B / Circle) back action inside `egfx-arcade'."
+  "Handle Gamepad back action (Switch B / Xbox East) inside `egfx-arcade'."
   (cond
    ((not (string-empty-p (string-trim (or egfx-arcade--query ""))))
     (egfx-arcade-search ""))
    ((not (eq egfx-arcade--filter 'all))
     (egfx-arcade-set-filter 'all))
    (t
-    (quit-window))))
+    (egfx-arcade-quit))))
 
 (defun egfx-arcade--handle-gamepad (buf ev)
   "Handle L0 native Gamepad button and left-stick events inside `egfx-arcade' BUF."
   (when (buffer-live-p buf)
     (with-current-buffer buf
       (when (derived-mode-p 'egfx-arcade-mode)
-        (pcase (plist-get ev :type)
-          ('gamepad-button-down
-           (pcase (plist-get ev :button)
-             ('dpad-left  (egfx-arcade-move -1))
-             ('dpad-right (egfx-arcade-move 1))
-             ('dpad-up    (egfx-arcade-move (- egfx-arcade--cols)))
-             ('dpad-down  (egfx-arcade-move egfx-arcade--cols))
-             ((or 'south 'start) (egfx-arcade-launch-selected))
-             ('east       (egfx-arcade--gamepad-back))
-             ('north      (egfx-arcade-favorite-selected))))
-          ('gamepad-axis
-           (let* ((axis (or (plist-get ev :axis)
-                            (pcase (plist-get ev :code)
-                              (0 'left-x)
-                              (1 'left-y)
-                              (_ nil))))
-                  (val (float (or (plist-get ev :value) 0.0)))
-                  (dir nil)
-                  (delta 0))
-             (cond
-              ((eq axis 'left-x)
+        (if (and (fboundp 'egfx-game-guide-visible-p)
+                 (egfx-game-guide-visible-p))
+            (egfx-game-guide-handle-gamepad ev)
+          (pcase (plist-get ev :type)
+            ('gamepad-disconnected
+             (setq egfx-arcade--gp-trigger-mask 0
+                   egfx-arcade--gp-axis-dir nil))
+            ('gamepad-button-up
+             (pcase (plist-get ev :button)
+               ('l2 (setq egfx-arcade--gp-trigger-mask
+                          (logand egfx-arcade--gp-trigger-mask (lognot 1))))
+               ('r2 (setq egfx-arcade--gp-trigger-mask
+                          (logand egfx-arcade--gp-trigger-mask (lognot 2))))))
+            ('gamepad-button-down
+             (pcase (egfx-game-gamepad-ui-role (plist-get ev :button) (plist-get ev :pad))
+               ('dpad-left  (egfx-arcade-move -1))
+               ('dpad-right (egfx-arcade-move 1))
+               ('dpad-up    (egfx-arcade-move (- egfx-arcade--cols)))
+               ('dpad-down  (egfx-arcade-move egfx-arcade--cols))
+               ('l1         (egfx-arcade--cycle-filter -1))
+               ('r1         (egfx-arcade--cycle-filter 1))
+               ('l2
+                (setq egfx-arcade--gp-trigger-mask (logior egfx-arcade--gp-trigger-mask 1))
+                (when (= egfx-arcade--gp-trigger-mask 3)
+                  (setq egfx-arcade--gp-trigger-mask 0)
+                  (egfx-arcade-boss-key)))
+               ('r2
+                (setq egfx-arcade--gp-trigger-mask (logior egfx-arcade--gp-trigger-mask 2))
+                (when (= egfx-arcade--gp-trigger-mask 3)
+                  (setq egfx-arcade--gp-trigger-mask 0)
+                  (egfx-arcade-boss-key)))
+               ((or 'confirm 'start) (egfx-arcade-launch-selected))
+               ('back       (egfx-arcade--gamepad-back))
+               ('north      (egfx-arcade-favorite-selected))
+               ((or 'west 'select) (egfx-arcade--show-selected-guide))))
+            ('gamepad-axis
+             (let* ((axis (or (plist-get ev :axis)
+                              (pcase (plist-get ev :code)
+                                (0 'left-x)
+                                (1 'left-y)
+                                (_ nil))))
+                    (val (float (or (plist-get ev :value) 0.0)))
+                    (dir nil)
+                    (delta 0))
                (cond
-                ((< val (- egfx-arcade--gp-axis-deadzone))
-                 (setq dir 'left delta -1))
-                ((> val egfx-arcade--gp-axis-deadzone)
-                 (setq dir 'right delta 1))
-                ((and (< (abs val) egfx-arcade--gp-axis-release)
-                      (memq egfx-arcade--gp-axis-dir '(left right)))
-                 (setq egfx-arcade--gp-axis-dir nil))))
-              ((eq axis 'left-y)
-               (cond
-                ((< val (- egfx-arcade--gp-axis-deadzone))
-                 (setq dir 'up delta (- egfx-arcade--cols)))
-                ((> val egfx-arcade--gp-axis-deadzone)
-                 (setq dir 'down delta egfx-arcade--cols))
-                ((and (< (abs val) egfx-arcade--gp-axis-release)
-                      (memq egfx-arcade--gp-axis-dir '(up down)))
-                 (setq egfx-arcade--gp-axis-dir nil)))))
-             (when dir
-               (let ((now (float-time)))
-                 (when (or (not (eq dir egfx-arcade--gp-axis-dir))
-                           (>= (- now egfx-arcade--gp-axis-last-time)
-                               egfx-arcade--gp-axis-cooldown))
-                   (setq egfx-arcade--gp-axis-dir dir
-                         egfx-arcade--gp-axis-last-time now)
-                   (egfx-arcade-move delta)))))))))))
+                ((eq axis 'left-x)
+                 (cond
+                  ((< val (- egfx-arcade--gp-axis-deadzone))
+                   (setq dir 'left delta -1))
+                  ((> val egfx-arcade--gp-axis-deadzone)
+                   (setq dir 'right delta 1))
+                  ((and (< (abs val) egfx-arcade--gp-axis-release)
+                        (memq egfx-arcade--gp-axis-dir '(left right)))
+                   (setq egfx-arcade--gp-axis-dir nil))))
+                ((eq axis 'left-y)
+                 (cond
+                  ((< val (- egfx-arcade--gp-axis-deadzone))
+                   (setq dir 'up delta (- egfx-arcade--cols)))
+                  ((> val egfx-arcade--gp-axis-deadzone)
+                   (setq dir 'down delta egfx-arcade--cols))
+                  ((and (< (abs val) egfx-arcade--gp-axis-release)
+                        (memq egfx-arcade--gp-axis-dir '(up down)))
+                   (setq egfx-arcade--gp-axis-dir nil)))))
+               (when dir
+                 (let ((now (float-time)))
+                   (when (or (not (eq dir egfx-arcade--gp-axis-dir))
+                             (>= (- now egfx-arcade--gp-axis-last-time)
+                                 egfx-arcade--gp-axis-cooldown))
+                     (setq egfx-arcade--gp-axis-dir dir
+                           egfx-arcade--gp-axis-last-time now)
+                     (egfx-arcade-move delta))))))))))))
 
 (defun egfx-arcade--cleanup-buffer ()
   "Unmount `egaf' app and close GPU canvas when `egfx-arcade' buffer dies."
@@ -721,10 +802,16 @@ filters `installed', `game', `retro', and `3d'."
   "h"       (lambda () (interactive) (egfx-arcade-move -1))
   "<down>"  (lambda () (interactive) (egfx-arcade-move egfx-arcade--cols))
   "j"       (lambda () (interactive) (egfx-arcade-move egfx-arcade--cols))
-  "<up>"    (lambda () (interactive) (egfx-arcade-move (- egfx-arcade--cols)))
-  "k"       (lambda () (interactive) (egfx-arcade-move (- egfx-arcade--cols)))
-  "q"       #'quit-window
-  "Q"       #'kill-current-buffer)
+  "<up>"     (lambda () (interactive) (egfx-arcade-move (- egfx-arcade--cols)))
+  "k"        (lambda () (interactive) (egfx-arcade-move (- egfx-arcade--cols)))
+  "<escape>" (lambda ()
+               (interactive)
+               (if (and (fboundp 'egfx-game-guide-visible-p)
+                        (egfx-game-guide-visible-p))
+                   (egfx-game-guide-hide)
+                 (egfx-arcade-quit)))
+  "q"        #'egfx-arcade-quit
+  "Q"        #'egfx-arcade-quit)
 
 (define-derived-mode egfx-arcade-mode special-mode "Arcade"
   "Major mode hosting the `egfx-arcade' GPU cover-wall game launcher."
@@ -744,24 +831,51 @@ filters `installed', `game', `retro', and `3d'."
   "Open the unified `egfx-arcade' GPU cover-wall game hub."
   (interactive)
   (let* ((prev (current-buffer))
-         (buf (get-buffer-create "*egfx-arcade*"))
+         (existing (get-buffer "*egfx-arcade*"))
+         (reentering (and existing
+                          (buffer-live-p existing)
+                          (with-current-buffer existing
+                            (derived-mode-p 'egfx-arcade-mode))))
+         (buf (or existing (get-buffer-create "*egfx-arcade*")))
+         (saved-ret (and reentering
+                         (buffer-local-value 'egfx-arcade--return-buf buf)))
+         (saved-flt (if reentering
+                        (buffer-local-value 'egfx-arcade--filter buf)
+                      'all))
+         (saved-q (if reentering
+                      (buffer-local-value 'egfx-arcade--query buf)
+                    ""))
+         (saved-sel (if reentering
+                        (buffer-local-value 'egfx-arcade--selected buf)
+                      0))
+         (valid-prev (and (buffer-live-p prev)
+                          (not (eq prev buf))
+                          (not (string-match-p "\\`\\s-*\\*egfx-"
+                                               (buffer-name prev)))
+                          prev))
          (win (progn (pop-to-buffer-same-window buf) (selected-window)))
          (use-mock (eq egfx-default-backend 'mock)))
     (with-current-buffer buf
       (when egfx-arcade--app
         (egaf-unmount egfx-arcade--app))
       (egfx-arcade-mode)
-      (setq egfx-arcade--return-buf (and (buffer-live-p prev) prev)
-            egfx-arcade--filter 'all
-            egfx-arcade--query ""
+      (setq egfx-arcade--return-buf (or valid-prev
+                                        (and (buffer-live-p saved-ret) saved-ret))
+            egfx-arcade--filter (or saved-flt 'all)
+            egfx-arcade--query (or saved-q "")
             egfx-arcade--cached-catalog nil
             egfx-arcade--cached-counts nil
-            egfx-arcade--selected 0
+            egfx-arcade--selected (max 0 (or saved-sel 0))
             egfx-arcade--gp-axis-dir nil
-            egfx-arcade--gp-axis-last-time 0.0)
+            egfx-arcade--gp-axis-last-time 0.0
+            egfx-arcade--gp-trigger-mask 0)
       (egfx-arcade--rebuild-catalog)
-      (setq egfx-arcade--items (egfx-arcade--filtered-items)
-            egfx-arcade--app
+      (setq egfx-arcade--items (egfx-arcade--filtered-items))
+      (when (> (length egfx-arcade--items) 0)
+        (setq egfx-arcade--selected
+              (max 0 (min (1- (length egfx-arcade--items))
+                          egfx-arcade--selected))))
+      (setq egfx-arcade--app
             (egaf-mount
              :buffer buf
              :window win
@@ -777,7 +891,12 @@ filters `installed', `game', `retro', and `3d'."
             egfx-arcade--canvas (egaf-canvas-of egfx-arcade--app))
       (let ((cols (egaf-layout-cols egfx-arcade--app 'arcade-grid)))
         (when (and (integerp cols) (> cols 0))
-          (setq egfx-arcade--cols cols))))
+          (setq egfx-arcade--cols cols)))
+      (when (and reentering (> egfx-arcade--selected 0)
+                 egfx-arcade--app (egaf-live-p egfx-arcade--app))
+        (ignore-errors
+          (egaf-scroll-into-view egfx-arcade--app 'arcade-scroll
+                                 (cons 'card egfx-arcade--selected) 20.0 nil))))
     buf))
 
 (provide 'egfx-arcade-ui)

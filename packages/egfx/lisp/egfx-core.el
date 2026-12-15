@@ -32,7 +32,8 @@
                           x y w h clip-x clip-y clip-w clip-h visible
                           &optional transparent opacity corner z-index
                           pointer-mode keyboard-mode pacing fps
-                          bg-r bg-g bg-b bg-a holes fit-mode filter-mode))
+                          bg-r bg-g bg-b bg-a holes fit-mode filter-mode
+                          right-hit-inset gamepad-enabled))
 (declare-function egfx--native-surface-set-provider "egfx-core"
                   (handle provider &optional init-args))
 (declare-function egfx--native-surface-call "egfx-core"
@@ -144,6 +145,7 @@ or a list of `(X Y W H)' frame-relative logical pixel rectangles.")
   z-index
   pointer-mode
   keyboard-mode
+  gamepad-enabled
   pacing
   fps
   fit-mode

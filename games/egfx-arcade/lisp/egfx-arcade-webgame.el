@@ -582,7 +582,7 @@ their curated manifest instead of duplicating as a separate `local/*' entry."
                             (cons "C-c g r" (egfx-game-t "Reload" "刷新"))
                             (cons "?" (egfx-game-t "Controls" "隐/显说明"))
                             (cons "b" (egfx-game-t "Arcade" "返回大厅"))
-                            (cons "C-c g q" (egfx-game-t "Close" "关闭")))
+                            (cons "q" (egfx-game-t "Quit" "退出游戏")))
           :owner buf
           :focus-fn (lambda ()
                       (when (buffer-live-p buf)
@@ -664,16 +664,101 @@ their curated manifest instead of duplicating as a separate `local/*' entry."
       '(:weight medium))
      "  "
      (egfx-game-shell-hl-button
-      (egfx-game-t "Close" "关闭")
-      (lambda () (ignore-errors (egfx-browser-close)))
-      (egfx-game-t "Close game (C-c g q)" "关闭游戏 (C-c g q)")
+      (egfx-game-t "Quit" "退出")
+      #'egfx-game-shell-quit
+      (egfx-game-t "Quit game (q)" "退出游戏 (q)")
       '(:weight medium)))))
+
+(defvar egfx-arcade--wg-gp-timer nil
+  "Lightweight timer polling Home / Select+Start while a WebGame is active.")
+
+(defvar egfx-arcade--wg-gp-prev-buttons nil
+  "Previous gamepad button state per pad index for WebGame shell chords.")
+
+(defun egfx-arcade--wg-live-visible-buffer ()
+  "Return the currently visible `egfx-arcade-webgame-mode' buffer, or nil."
+  (let ((sel-buf (window-buffer (selected-window))))
+    (cond
+     ((and (buffer-live-p sel-buf)
+           (buffer-local-value 'egfx-arcade-webgame-mode sel-buf))
+      sel-buf)
+     (t
+      (cl-find-if (lambda (b)
+                    (and (buffer-live-p b)
+                         (buffer-local-value 'egfx-arcade-webgame-mode b)
+                         (get-buffer-window b t)))
+                  (buffer-list))))))
+
+(defun egfx-arcade--wg-any-live-p ()
+  "Return non-nil if any live buffer has `egfx-arcade-webgame-mode' enabled."
+  (cl-some (lambda (b)
+             (and (buffer-live-p b)
+                  (buffer-local-value 'egfx-arcade-webgame-mode b)))
+           (buffer-list)))
+
+(defun egfx-arcade--wg-gp-poll ()
+  "Poll `egfx-gamepads' for menu/hub chords while a WebGame buffer is visible."
+  (if (not (egfx-arcade--wg-any-live-p))
+      (egfx-arcade--wg-gp-stop)
+    (when-let* ((buf (egfx-arcade--wg-live-visible-buffer))
+                (pads (and (fboundp 'egfx-gamepads) (ignore-errors (egfx-gamepads)))))
+      (dolist (pad pads)
+        (let* ((id (or (plist-get pad :id) 0))
+               (btns (plist-get pad :buttons))
+               (prev (cdr (assq id egfx-arcade--wg-gp-prev-buttons))))
+          (setf (alist-get id egfx-arcade--wg-gp-prev-buttons) btns)
+          (dolist (b prev)
+            (unless (memq b btns)
+              (egfx-game-shell-handle-gamepad
+               buf (list :type 'gamepad-button-up :pad id :button b)
+               #'egfx-arcade--wg-toggle-guide t)))
+          (dolist (b btns)
+            (unless (memq b prev)
+              (egfx-game-shell-handle-gamepad
+               buf (list :type 'gamepad-button-down :pad id :button b)
+               #'egfx-arcade--wg-toggle-guide t)))
+          (when (and (fboundp 'egfx-game-guide-visible-p)
+                     (egfx-game-guide-visible-p))
+            (let* ((axes (plist-get pad :axes))
+                   (lx (cond
+                        ((vectorp axes)
+                         (and (> (length axes) 0) (aref axes 0)))
+                        ((and (consp axes) (keywordp (car axes)))
+                         (plist-get axes :left-x))
+                        ((consp axes) (car axes))
+                        (t nil))))
+              (when (numberp lx)
+                (egfx-game-shell-handle-gamepad
+                 buf (list :type 'gamepad-axis :pad id :axis 'left-x
+                           :value (float lx))
+                 #'egfx-arcade--wg-toggle-guide t)))))))))
+
+(defun egfx-arcade--wg-gp-start ()
+  "Start lightweight 10 Hz gamepad shell watcher for active WebGame buffers."
+  (unless (or noninteractive (timerp egfx-arcade--wg-gp-timer))
+    (setq egfx-arcade--wg-gp-prev-buttons nil
+          egfx-arcade--wg-gp-timer
+          (run-at-time 0.1 0.1 #'egfx-arcade--wg-gp-poll))))
+
+(defun egfx-arcade--wg-gp-stop ()
+  "Stop WebGame gamepad shell watcher timer."
+  (when (timerp egfx-arcade--wg-gp-timer)
+    (cancel-timer egfx-arcade--wg-gp-timer))
+  (setq egfx-arcade--wg-gp-timer nil
+        egfx-arcade--wg-gp-prev-buttons nil))
 
 (defun egfx-arcade--wg-cleanup ()
   "Release localhost static HTTP server when a local webgame buffer is killed."
   (when egfx-arcade--wg-server-root
     (egfx-arcade--webgame-server-release egfx-arcade--wg-server-root)
-    (setq egfx-arcade--wg-server-root nil)))
+    (setq egfx-arcade--wg-server-root nil))
+  (let ((dying (current-buffer)))
+    (unless (cl-some (lambda (b)
+                       (and (not (eq b dying))
+                            (buffer-live-p b)
+                            (buffer-local-value 'egfx-arcade-webgame-mode b)))
+                     (buffer-list))
+      (egfx-arcade--wg-gp-stop))))
 
 (defvar egfx-arcade-webgame-mode-map
   (let ((map (make-sparse-keymap)))
@@ -681,10 +766,13 @@ their curated manifest instead of duplicating as a separate `local/*' entry."
     (define-key map (kbd "C-c g e") (lambda () (interactive) (ignore-errors (egfx-browser-focus-emacs))))
     (define-key map (kbd "C-c g m") (lambda () (interactive) (egfx-arcade--wg-sync-mute (not egfx-arcade--wg-muted))))
     (define-key map (kbd "C-c g r") (lambda () (interactive) (ignore-errors (egfx-browser-reload t))))
-    (define-key map (kbd "C-c g q") (lambda () (interactive) (ignore-errors (egfx-browser-close))))
+    (define-key map (kbd "C-c g q") #'egfx-game-shell-quit)
     (define-key map (kbd "C-c g ?") (lambda () (interactive) (egfx-arcade--wg-toggle-guide)))
+    (define-key map (kbd "<escape>") (lambda () (interactive) (egfx-arcade--wg-toggle-guide)))
     (define-key map (kbd "?") (lambda () (interactive) (egfx-arcade--wg-toggle-guide)))
     (define-key map (kbd "b") #'egfx-game-open-hub)
+    (define-key map (kbd "q") #'egfx-game-shell-quit)
+    (define-key map (kbd "Q") (lambda () (interactive) (egfx-game-shell-quit t)))
     map)
   "Keymap active inside `egfx-arcade-webgame-mode' buffers.")
 
@@ -696,8 +784,11 @@ their curated manifest instead of duplicating as a separate `local/*' entry."
       (progn
         (setq-local header-line-format '(:eval (egfx-arcade--wg-header-line)))
         (add-hook 'kill-buffer-hook #'egfx-arcade--wg-cleanup nil t)
+        (egfx-arcade--wg-gp-start)
         (force-mode-line-update))
-    (remove-hook 'kill-buffer-hook #'egfx-arcade--wg-cleanup t)))
+    (remove-hook 'kill-buffer-hook #'egfx-arcade--wg-cleanup t)
+    (unless (egfx-arcade--wg-any-live-p)
+      (egfx-arcade--wg-gp-stop))))
 
 (defun egfx-arcade--wg-launch (url title engine &optional server-root goal controls game-id demo)
   "Open URL titled TITLE for ENGINE in a chromeless WebGame buffer.

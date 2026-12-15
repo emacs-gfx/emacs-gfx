@@ -22,9 +22,11 @@
 
 #include "egfx_abi.h"
 #include "doomgeneric/doomgeneric.h"
+#include "doomgeneric/doomdef.h"
 #include "doomgeneric/doomkeys.h"
 #include "doomgeneric/d_event.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <setjmp.h>
 #include <stdatomic.h>
@@ -75,6 +77,12 @@ extern void egfx_doom_audio_set_mute(bool muted);
 extern void egfx_doom_audio_set_volume(float vol);
 extern void egfx_doom_audio_clear(void);
 extern void egfx_doom_audio_mix_tic(void);
+
+/* Doom engine menu/state globals (read exclusively on Doom thread). */
+extern boolean menuactive;
+extern int messageToPrint;
+extern boolean messageNeedsInput;
+extern gamestate_t gamestate;
 
 typedef struct {
 	int pressed;
@@ -127,7 +135,16 @@ typedef struct {
 	int gp_fwd;
 	int gp_strafe;
 	int gp_btns;
+	int gp_weapon_slot;
 	bool gp_dirty;
+	unsigned char gp_btn_active_key[EGFX_GP_BTN_COUNT];
+	int gp_menu_dir_x;
+	int gp_menu_dir_y;
+	double gp_menu_rep_x;
+	double gp_menu_rep_y;
+	atomic_int menu_state;          /* bit1: menu/title, bit2: Y/N prompt, bit4: menuactive */
+	atomic_int gp_nintendo;         /* 1 = Nintendo (East/A confirm, South/B back) */
+	atomic_int gp_confirm_explicit; /* 1 = locked by set-confirm-style RPC */
 
 	/* Timing & pixel conversion buffer (Doom thread only) */
 	double start_sec;
@@ -239,6 +256,41 @@ doom_parse_pwad_spec_locked (const char *spec, bool allow_bare)
 /* -------------------------------------------------------------------------
    Input Queue & HID Mapping
    ------------------------------------------------------------------------- */
+
+static bool
+doom_str_contains_ci (const char *hay, const char *needle)
+{
+	if (!hay || !needle || !needle[0])
+		return false;
+	for (const char *p = hay; *p; p++) {
+		const char *a = p, *b = needle;
+		while (*a && *b && tolower((unsigned char) *a) == tolower((unsigned char) *b)) {
+			a++;
+			b++;
+		}
+		if (!*b)
+			return true;
+	}
+	return false;
+}
+
+static bool
+doom_name_is_nintendo (const char *name)
+{
+	return doom_str_contains_ci(name, "joy-con")
+		|| doom_str_contains_ci(name, "pro controller")
+		|| doom_str_contains_ci(name, "nintendo")
+		|| doom_str_contains_ci(name, "switch")
+		|| doom_str_contains_ci(name, "snes")
+		|| doom_str_contains_ci(name, "famicom");
+}
+
+static double
+doom_now_sec (void)
+{
+	const egfx_host_api_t *host = g_doom.host;
+	return (host && host->now_sec) ? host->now_sec() : 0.0;
+}
 
 static void
 doom_push_key (int pressed, unsigned char key)
@@ -473,8 +525,46 @@ egfx_doom_poll_extra_events (void)
 	bool send_mouse = false;
 	int g_turn = 0, g_fwd = 0, g_strafe = 0, g_btns = 0;
 	bool send_gp = false;
+	unsigned char rep_keys[4];
+	int rep_pressed[4];
+	int nrep = 0;
 
+	int mstate = 0;
+	if (menuactive || gamestate == GS_DEMOSCREEN)
+		mstate |= 1;
+	if (messageToPrint && messageNeedsInput)
+		mstate |= 2;
+	if (menuactive)
+		mstate |= 4;
+	atomic_store_explicit(&g_doom.menu_state, mstate, memory_order_release);
+
+	double now = doom_now_sec();
 	doom_mutex_lock(&g_doom.input_mu);
+	if (mstate & 1) {
+		if (g_doom.gp_menu_dir_y != 0 && now >= g_doom.gp_menu_rep_y && nrep + 2 <= 4) {
+			unsigned char k = (g_doom.gp_menu_dir_y < 0) ? KEY_UPARROW : KEY_DOWNARROW;
+			rep_pressed[nrep] = 0; rep_keys[nrep++] = k;
+			rep_pressed[nrep] = 1; rep_keys[nrep++] = k;
+			g_doom.gp_menu_rep_y = now + 0.16;
+		}
+		if (g_doom.gp_menu_dir_x != 0 && now >= g_doom.gp_menu_rep_x && nrep + 2 <= 4) {
+			unsigned char k = (g_doom.gp_menu_dir_x < 0) ? KEY_LEFTARROW : KEY_RIGHTARROW;
+			rep_pressed[nrep] = 0; rep_keys[nrep++] = k;
+			rep_pressed[nrep] = 1; rep_keys[nrep++] = k;
+			g_doom.gp_menu_rep_x = now + 0.16;
+		}
+	} else {
+		if (g_doom.gp_menu_dir_y != 0 && nrep < 4) {
+			rep_pressed[nrep] = 0;
+			rep_keys[nrep++] = (g_doom.gp_menu_dir_y < 0) ? KEY_UPARROW : KEY_DOWNARROW;
+			g_doom.gp_menu_dir_y = 0;
+		}
+		if (g_doom.gp_menu_dir_x != 0 && nrep < 4) {
+			rep_pressed[nrep] = 0;
+			rep_keys[nrep++] = (g_doom.gp_menu_dir_x < 0) ? KEY_LEFTARROW : KEY_RIGHTARROW;
+			g_doom.gp_menu_dir_x = 0;
+		}
+	}
 	if (g_doom.mouse_dirty) {
 		dx = g_doom.mouse_dx_acc;
 		dy = g_doom.mouse_dy_acc;
@@ -493,6 +583,9 @@ egfx_doom_poll_extra_events (void)
 		send_gp = true;
 	}
 	doom_mutex_unlock(&g_doom.input_mu);
+
+	for (int i = 0; i < nrep; i++)
+		doom_push_key(rep_pressed[i], rep_keys[i]);
 
 	if (send_mouse) {
 		event_t ev;
@@ -661,6 +754,16 @@ static void *doom_worker_main (void *raw)
 			egfx_doom_audio_mix_tic();
 		} else {
 			g_doom.jmp_armed = false;
+			if (jrc == 2) {
+				egfx_surface_t *qsurf = NULL;
+				const egfx_host_api_t *qhost = NULL;
+				doom_mutex_lock(&g_doom.mu);
+				qsurf = g_doom.surf;
+				qhost = g_doom.host;
+				doom_mutex_unlock(&g_doom.mu);
+				if (qsurf && qhost && qhost->emit_event)
+					qhost->emit_event(qsurf, "doom-quit", NULL, 0u);
+			}
 			continue;
 		}
 		g_doom.jmp_armed = false;
@@ -809,41 +912,158 @@ doom_on_input (void *user, const egfx_input_event_t *ev)
 		}
 		break;
 	}
+	case EGFX_EV_GAMEPAD_CONNECTED: {
+		if (!atomic_load_explicit(&g_doom.gp_confirm_explicit, memory_order_acquire)
+		    && ev->key_utf8[0]) {
+			atomic_store_explicit(&g_doom.gp_nintendo,
+			                      doom_name_is_nintendo(ev->key_utf8) ? 1 : 0,
+			                      memory_order_release);
+		}
+		break;
+	}
+	case EGFX_EV_GAMEPAD_DISCONNECTED: {
+		unsigned char rel[EGFX_GP_BTN_COUNT];
+		int nrel = 0;
+		doom_mutex_lock(&g_doom.input_mu);
+		for (int i = 0; i < EGFX_GP_BTN_COUNT; i++) {
+			if (g_doom.gp_btn_active_key[i]) {
+				rel[nrel++] = g_doom.gp_btn_active_key[i];
+				g_doom.gp_btn_active_key[i] = 0;
+			}
+		}
+		g_doom.gp_fwd = 0;
+		g_doom.gp_strafe = 0;
+		g_doom.gp_turn = 0;
+		g_doom.gp_dirty = true;
+		g_doom.gp_menu_dir_x = 0;
+		g_doom.gp_menu_dir_y = 0;
+		doom_mutex_unlock(&g_doom.input_mu);
+		for (int i = 0; i < nrel; i++)
+			doom_push_key(0, rel[i]);
+		break;
+	}
 	case EGFX_EV_GAMEPAD_BUTTON_DOWN:
 	case EGFX_EV_GAMEPAD_BUTTON_UP: {
+		if (ev->code >= EGFX_GP_BTN_COUNT)
+			break;
 		int down = (ev->type == EGFX_EV_GAMEPAD_BUTTON_DOWN) ? 1 : 0;
-		switch (ev->code) {
-		case EGFX_GP_BTN_R2:
-		case EGFX_GP_BTN_EAST:       doom_push_key(down, KEY_FIRE); break;
-		case EGFX_GP_BTN_SOUTH:      doom_push_key(down, KEY_USE); break;
-		case EGFX_GP_BTN_WEST:       doom_push_key(down, KEY_RSHIFT); break;
-		case EGFX_GP_BTN_START:      doom_push_key(down, KEY_ENTER); break;
-		case EGFX_GP_BTN_SELECT:     doom_push_key(down, KEY_TAB); break;
-		case EGFX_GP_BTN_DPAD_UP:    doom_push_key(down, KEY_UPARROW); break;
-		case EGFX_GP_BTN_DPAD_DOWN:  doom_push_key(down, KEY_DOWNARROW); break;
-		case EGFX_GP_BTN_DPAD_LEFT:  doom_push_key(down, KEY_LEFTARROW); break;
-		case EGFX_GP_BTN_DPAD_RIGHT: doom_push_key(down, KEY_RIGHTARROW); break;
-		case EGFX_GP_BTN_L1:         doom_push_key(down, KEY_STRAFE_L); break;
-		case EGFX_GP_BTN_R1:         doom_push_key(down, KEY_STRAFE_R); break;
-		default: break;
+		if (!down) {
+			unsigned char prev_dk = 0;
+			doom_mutex_lock(&g_doom.input_mu);
+			prev_dk = g_doom.gp_btn_active_key[ev->code];
+			g_doom.gp_btn_active_key[ev->code] = 0;
+			doom_mutex_unlock(&g_doom.input_mu);
+			if (prev_dk != 0)
+				doom_push_key(0, prev_dk);
+			break;
+		}
+		int mstate = atomic_load_explicit(&g_doom.menu_state, memory_order_acquire);
+		bool nintendo = atomic_load_explicit(&g_doom.gp_nintendo, memory_order_acquire) != 0;
+		unsigned char dk = 0;
+		if (mstate & 1) {
+			/* Menu or title/demo screen: Nintendo A/East confirm, B/South back
+			   (or Xbox South confirm, East back); Start/+ confirm, L2/ZL back. */
+			bool is_confirm = (ev->code == EGFX_GP_BTN_START)
+				|| (nintendo ? (ev->code == EGFX_GP_BTN_EAST)
+				             : (ev->code == EGFX_GP_BTN_SOUTH));
+			bool is_back = (ev->code == EGFX_GP_BTN_L2)
+				|| (nintendo ? (ev->code == EGFX_GP_BTN_SOUTH)
+				             : (ev->code == EGFX_GP_BTN_EAST));
+			if (is_confirm) {
+				dk = (mstate & 2) ? (unsigned char) 'y' : KEY_ENTER;
+			} else if (is_back) {
+				dk = (mstate & 2) ? (unsigned char) 'n' : KEY_ESCAPE;
+			} else {
+				switch (ev->code) {
+				case EGFX_GP_BTN_DPAD_UP:    dk = KEY_UPARROW; break;
+				case EGFX_GP_BTN_DPAD_DOWN:  dk = KEY_DOWNARROW; break;
+				case EGFX_GP_BTN_DPAD_LEFT:
+				case EGFX_GP_BTN_L1:         dk = KEY_LEFTARROW; break;
+				case EGFX_GP_BTN_DPAD_RIGHT:
+				case EGFX_GP_BTN_R1:         dk = KEY_RIGHTARROW; break;
+				default: break;
+				}
+			}
+		} else {
+			/* Active FPS level controls. */
+			switch (ev->code) {
+			case EGFX_GP_BTN_R2:
+			case EGFX_GP_BTN_EAST:       dk = KEY_FIRE; break;
+			case EGFX_GP_BTN_SOUTH:      dk = KEY_USE; break;
+			case EGFX_GP_BTN_WEST:       dk = KEY_RSHIFT; break;
+			case EGFX_GP_BTN_NORTH: {
+				int slot = g_doom.gp_weapon_slot;
+				slot = (slot < 1 || slot >= 7) ? 2 : (slot + 1);
+				g_doom.gp_weapon_slot = slot;
+				dk = (unsigned char) ('0' + slot);
+				break;
+			}
+			case EGFX_GP_BTN_L2:         dk = KEY_ESCAPE; break;
+			case EGFX_GP_BTN_START:      dk = KEY_ENTER; break;
+			case EGFX_GP_BTN_SELECT:     dk = KEY_TAB; break;
+			case EGFX_GP_BTN_DPAD_UP:    dk = KEY_UPARROW; break;
+			case EGFX_GP_BTN_DPAD_DOWN:  dk = KEY_DOWNARROW; break;
+			case EGFX_GP_BTN_DPAD_LEFT:  dk = KEY_LEFTARROW; break;
+			case EGFX_GP_BTN_DPAD_RIGHT: dk = KEY_RIGHTARROW; break;
+			case EGFX_GP_BTN_L1:         dk = KEY_STRAFE_L; break;
+			case EGFX_GP_BTN_R1:         dk = KEY_STRAFE_R; break;
+			default: break;
+			}
+		}
+		if (dk != 0) {
+			doom_mutex_lock(&g_doom.input_mu);
+			g_doom.gp_btn_active_key[ev->code] = dk;
+			doom_mutex_unlock(&g_doom.input_mu);
+			doom_push_key(1, dk);
 		}
 		break;
 	}
 	case EGFX_EV_GAMEPAD_AXIS: {
 		double v = ev->x;
-		if (fabs(v) < 0.2) v = 0.0;
+		int mstate = atomic_load_explicit(&g_doom.menu_state, memory_order_acquire);
+		unsigned char up_k = 0, down_k = 0;
+		double now = doom_now_sec();
 		doom_mutex_lock(&g_doom.input_mu);
-		if (ev->code == EGFX_GP_AXIS_LEFT_Y) {
-			g_doom.gp_fwd = (int) llround(v * 2.0);
-			g_doom.gp_dirty = true;
-		} else if (ev->code == EGFX_GP_AXIS_LEFT_X) {
-			g_doom.gp_strafe = (int) llround(v * 2.0);
-			g_doom.gp_dirty = true;
-		} else if (ev->code == EGFX_GP_AXIS_RIGHT_X) {
-			g_doom.gp_turn = (int) llround(v * 2.0);
-			g_doom.gp_dirty = true;
+		if (mstate & 1) {
+			if (ev->code == EGFX_GP_AXIS_LEFT_Y) {
+				int old_d = g_doom.gp_menu_dir_y;
+				int nd = (v < -0.5) ? -1 : (v > 0.5) ? 1 : (fabs(v) < 0.25 ? 0 : old_d);
+				if (nd != old_d) {
+					if (old_d != 0) up_k = (old_d < 0) ? KEY_UPARROW : KEY_DOWNARROW;
+					if (nd != 0) down_k = (nd < 0) ? KEY_UPARROW : KEY_DOWNARROW;
+					g_doom.gp_menu_dir_y = nd;
+					g_doom.gp_menu_rep_y = now + 0.32;
+				}
+				g_doom.gp_fwd = 0;
+				g_doom.gp_dirty = true;
+			} else if (ev->code == EGFX_GP_AXIS_LEFT_X) {
+				int old_d = g_doom.gp_menu_dir_x;
+				int nd = (v < -0.5) ? -1 : (v > 0.5) ? 1 : (fabs(v) < 0.25 ? 0 : old_d);
+				if (nd != old_d) {
+					if (old_d != 0) up_k = (old_d < 0) ? KEY_LEFTARROW : KEY_RIGHTARROW;
+					if (nd != 0) down_k = (nd < 0) ? KEY_LEFTARROW : KEY_RIGHTARROW;
+					g_doom.gp_menu_dir_x = nd;
+					g_doom.gp_menu_rep_x = now + 0.32;
+				}
+				g_doom.gp_strafe = 0;
+				g_doom.gp_dirty = true;
+			}
+		} else {
+			if (fabs(v) < 0.2) v = 0.0;
+			if (ev->code == EGFX_GP_AXIS_LEFT_Y) {
+				g_doom.gp_fwd = (int) llround(v * 2.0);
+				g_doom.gp_dirty = true;
+			} else if (ev->code == EGFX_GP_AXIS_LEFT_X) {
+				g_doom.gp_strafe = (int) llround(v * 2.0);
+				g_doom.gp_dirty = true;
+			} else if (ev->code == EGFX_GP_AXIS_RIGHT_X) {
+				g_doom.gp_turn = (int) llround(v * 2.0);
+				g_doom.gp_dirty = true;
+			}
 		}
 		doom_mutex_unlock(&g_doom.input_mu);
+		if (up_k != 0) doom_push_key(0, up_k);
+		if (down_k != 0) doom_push_key(1, down_k);
 		break;
 	}
 	case EGFX_EV_FOCUS_OUT: {
@@ -1008,6 +1228,28 @@ doom_call (void *user, const char *method,
 		doom_apply_keymap(spec);
 		out->kind = EGFX_VAL_BOOL;
 		out->as.b = true;
+		return true;
+	}
+
+	if (strcmp(method, "set-confirm-style") == 0) {
+		const char *style = doom_arg_str(args, nargs, 0);
+		if (style && strcmp(style, "nintendo") == 0) {
+			atomic_store_explicit(&g_doom.gp_confirm_explicit, 1, memory_order_release);
+			atomic_store_explicit(&g_doom.gp_nintendo, 1, memory_order_release);
+		} else if (style && strcmp(style, "xbox") == 0) {
+			atomic_store_explicit(&g_doom.gp_confirm_explicit, 1, memory_order_release);
+			atomic_store_explicit(&g_doom.gp_nintendo, 0, memory_order_release);
+		} else {
+			atomic_store_explicit(&g_doom.gp_confirm_explicit, 0, memory_order_release);
+			if (nargs >= 2) {
+				bool det = (args[1].kind == EGFX_VAL_BOOL) ? args[1].as.b
+					: (args[1].kind == EGFX_VAL_INT ? args[1].as.i != 0
+					   : args[1].kind != EGFX_VAL_NIL);
+				atomic_store_explicit(&g_doom.gp_nintendo, det ? 1 : 0, memory_order_release);
+			}
+		}
+		out->kind = EGFX_VAL_BOOL;
+		out->as.b = atomic_load_explicit(&g_doom.gp_nintendo, memory_order_acquire) != 0;
 		return true;
 	}
 

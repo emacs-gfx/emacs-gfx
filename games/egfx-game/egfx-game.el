@@ -56,6 +56,9 @@
 ;; Hook: egfx-game-keys-change-hook
 ;; Hook run with `(PROFILE)' whenever keybindings for PROFILE are updated.
 ;;
+;; Option: egfx-game-gamepad-confirm-style
+;; UI menu confirm/back style (`auto', `nintendo', or `xbox'; default `auto').
+;;
 ;; Hook: egfx-game-playtime-hook
 ;; Hook run with `(GAME-ID ELAPSED-SECONDS)' when a game session finishes or flushes playtime.
 ;;
@@ -118,6 +121,22 @@
 ;; Hand OS raw keyboard focus to live CANVAS with one bounded post-modal retry.
 ;;;###autoload (autoload 'egfx-game-shell-grab-focus "egfx-game" nil nil)
 ;;
+;; Function: egfx-game-shell-quit (&optional exit-all)
+;; Cleanly close and kill the current game buffer (and return to hub or Emacs).
+;;;###autoload (autoload 'egfx-game-shell-quit "egfx-game" nil t)
+;;
+;; Function: egfx-game-shell-handle-gamepad (buffer ev &optional guide-fn instant-select)
+;; Route ESC and gamepad menu/hub triggers and modal navigation for BUFFER.
+;;;###autoload (autoload 'egfx-game-shell-handle-gamepad "egfx-game" nil nil)
+;;
+;; Function: egfx-game-gamepad-nintendo-p (&optional pad-id)
+;; Return non-nil when UI menus should use Nintendo East/A-confirm convention.
+;;;###autoload (autoload 'egfx-game-gamepad-nintendo-p "egfx-game" nil nil)
+;;
+;; Function: egfx-game-gamepad-ui-role (button &optional pad-id)
+;; Map canonical gamepad BUTTON to UI role (`confirm', `back', or BUTTON).
+;;;###autoload (autoload 'egfx-game-gamepad-ui-role "egfx-game" nil nil)
+;;
 ;; --- Centered Controls Popup & Hub Callback ---
 ;;
 ;; Function: egfx-game-guide-show (spec &optional toggle)
@@ -127,6 +146,14 @@
 ;; Function: egfx-game-guide-hide ()
 ;; Close the centered `*egfx-controls*' floating popup cleanly.
 ;;;###autoload (autoload 'egfx-game-guide-hide "egfx-game" nil t)
+;;
+;; Function: egfx-game-guide-visible-p ()
+;; Return non-nil when the centered `*egfx-controls*' popup is currently open.
+;;;###autoload (autoload 'egfx-game-guide-visible-p "egfx-game" nil nil)
+;;
+;; Function: egfx-game-guide-handle-gamepad (ev)
+;; Handle gamepad navigation and confirmation inside `*egfx-controls*'.
+;;;###autoload (autoload 'egfx-game-guide-handle-gamepad "egfx-game" nil nil)
 ;;
 ;; Function: egfx-game-open-hub ()
 ;; Close active game popups and invoke `egfx-game-hub-function' when set.

@@ -670,5 +670,190 @@
         (kill-buffer (egfx-game-app-buffer app)))
       (ignore-errors (delete-directory tmp-dir t)))))
 
+(ert-deftest egfx-game-test-gamepad-menu-hub-and-neon-upgrades ()
+  ;; 1. Shell Home and Select+Start chords pause active game, open guide, and return to hub.
+  (let* ((egfx-default-backend 'mock)
+         (egfx-game-gamepad-confirm-style 'xbox)
+         (buf (generate-new-buffer " *egfx-gp-shell-test*"))
+         (paused nil)
+         (resumed nil)
+         (focused nil)
+         (hub-called nil)
+         (egfx-game-hub-function (lambda () (setq hub-called t)))
+         (guide-opened 0))
+    (unwind-protect
+        (progn
+          (egfx-game-shell-register-session
+           :buffer buf
+           :game-id "test/gp-menu"
+           :title "GP Menu Test"
+           :pause-fn (lambda () (setq paused t))
+           :resume-fn (lambda () (setq paused nil resumed t))
+           :focus-fn (lambda () (setq focused t)))
+          (let ((open-guide
+                 (lambda ()
+                   (setq guide-opened (1+ guide-opened))
+                   (egfx-game-guide-show
+                    (list :title "GP Menu Test"
+                          :owner buf
+                          :controls '(("A" . "Jump")))))))
+            ;; Select+Start chord pauses game and opens centered controls modal.
+            (should-not (egfx-game-shell-handle-gamepad
+                         buf '(:type gamepad-button-down :pad 0 :button select) open-guide))
+            (should (egfx-game-shell-handle-gamepad
+                     buf '(:type gamepad-button-down :pad 0 :button start) open-guide))
+            (should paused)
+            (should (= guide-opened 1))
+            (should (egfx-game-guide-visible-p))
+            ;; Release chord cleanly.
+            (should (egfx-game-shell-handle-gamepad
+                     buf '(:type gamepad-button-up :pad 0 :button select) open-guide))
+            (should (egfx-game-shell-handle-gamepad
+                     buf '(:type gamepad-button-up :pad 0 :button start) open-guide))
+            ;; East button dismisses guide, auto-resumes session, and restores focus.
+            (should (egfx-game-shell-handle-gamepad
+                     buf '(:type gamepad-button-down :pad 0 :button east) open-guide))
+            (should-not (egfx-game-guide-visible-p))
+            (should resumed)
+            (should-not paused)
+            (should focused)
+            ;; Home button re-opens guide; navigating right to Arcade Hub and pressing South
+            ;; kills the active game session buffer and opens hub.
+            (should (egfx-game-shell-handle-gamepad
+                     buf '(:type gamepad-button-down :pad 0 :button home) open-guide))
+            (should (egfx-game-guide-visible-p))
+            (should (egfx-game-shell-handle-gamepad
+                     buf '(:type gamepad-button-down :pad 0 :button dpad-right) open-guide))
+            (should (egfx-game-shell-handle-gamepad
+                     buf '(:type gamepad-button-down :pad 0 :button south) open-guide))
+            (should hub-called)
+            (should paused)
+            (should-not (buffer-live-p buf))
+            (should-not (egfx-game-guide-visible-p))))
+      (ignore-errors (egfx-game-guide-hide))
+      (when (buffer-live-p buf) (kill-buffer buf))))
+  ;; 2. Bare ESC, instant Select (`-'), Nintendo A/B confirm, and `egfx-game-shell-quit'.
+  (let* ((egfx-default-backend 'mock)
+         (egfx-game-gamepad-confirm-style 'nintendo)
+         (egfx-game-hub-function nil)
+         (buf (generate-new-buffer " *egfx-esc-quit-test*"))
+         (paused nil))
+    (unwind-protect
+        (progn
+          (egfx-game-shell-register-session
+           :buffer buf
+           :game-id "test/esc-quit"
+           :title "ESC Quit Test"
+           :pause-fn (lambda () (setq paused t))
+           :resume-fn (lambda () (setq paused nil))
+           :focus-fn #'ignore)
+          (let ((open-guide
+                 (lambda ()
+                   (egfx-game-guide-show
+                    (list :title "ESC Quit Test"
+                          :owner buf
+                          :controls '(("ESC" . "Pause Menu")))))))
+            ;; Bare ESC pauses game and opens centered modal.
+            (should (egfx-game-shell-handle-gamepad
+                     buf '(:type key-down :key-sym escape :modifiers nil :repeat nil)
+                     open-guide t))
+            (should paused)
+            (should (egfx-game-guide-visible-p))
+            ;; Second bare ESC closes modal and auto-resumes game.
+            (should (egfx-game-shell-handle-gamepad
+                     buf '(:type key-down :key-sym escape :modifiers nil :repeat nil)
+                     open-guide t))
+            (should-not paused)
+            (should-not (egfx-game-guide-visible-p))
+            ;; Instant Select (`-') pauses and opens modal; Nintendo B(south) backs out & resumes.
+            (should (egfx-game-shell-handle-gamepad
+                     buf '(:type gamepad-button-down :pad 0 :button select)
+                     open-guide t))
+            (should paused)
+            (should (egfx-game-guide-visible-p))
+            (should (egfx-game-shell-handle-gamepad
+                     buf '(:type gamepad-button-down :pad 0 :button south)
+                     open-guide t))
+            (should-not paused)
+            (should-not (egfx-game-guide-visible-p))
+            ;; Re-open via instant Select, move right to Quit Game (q), press Nintendo A(east) -> kills game buffer!
+            (should (egfx-game-shell-handle-gamepad
+                     buf '(:type gamepad-button-down :pad 0 :button select)
+                     open-guide t))
+            (should (egfx-game-shell-handle-gamepad
+                     buf '(:type gamepad-button-down :pad 0 :button dpad-right)
+                     open-guide t))
+            (should (egfx-game-shell-handle-gamepad
+                     buf '(:type gamepad-button-down :pad 0 :button east)
+                     open-guide t))
+            (should-not (egfx-game-guide-visible-p))
+            (should-not (buffer-live-p buf))
+            (should (null (egfx-game-shell-active-sessions)))))
+      (ignore-errors (egfx-game-guide-hide))
+      (when (buffer-live-p buf) (kill-buffer buf))))
+  ;; 3. Neon Survivors supports full gamepad upgrade drafts, victory endless, and gameover retry.
+  (let* ((egfx-default-backend 'mock)
+         (egfx-game-gamepad-confirm-style 'xbox)
+         (egfx-game-neon-postfx 'none)
+         (egfx-game-saves-directory (make-temp-file "egfx-neon-gp-saves-" t))
+         (app nil))
+    (unwind-protect
+        (progn
+          (setq app (egfx-game-neon-play nil))
+          (let* ((st (egfx-game-app-user-data app))
+                 (inp (egfx-game-app-input app))
+                 (dt (egfx-game-app-fixed-dt app)))
+            ;; Level-up draft choice 1 via GP West (code 2).
+            (egfx-game-neon--trigger-levelup app st)
+            (should (eq (egfx-game-neon--state-phase st) 'levelup))
+            (egfx-game-input-feed-event inp '(:type gamepad-button-down :button west :code 2))
+            (egfx-game-step-once app dt)
+            (egfx-game-input-feed-event inp '(:type gamepad-button-up :button west :code 2))
+            (should (eq (egfx-game-neon--state-phase st) 'play))
+            (should (= (egfx-game-neon--state-bonus-fire-rate st) 1))
+            ;; Level-up draft choice 2 via GP North (code 3).
+            (egfx-game-neon--trigger-levelup app st)
+            (egfx-game-input-feed-event inp '(:type gamepad-button-down :button north :code 3))
+            (egfx-game-step-once app dt)
+            (egfx-game-input-feed-event inp '(:type gamepad-button-up :button north :code 3))
+            (should (= (egfx-game-neon--state-bonus-spread st) 1))
+            ;; Level-up draft choice 3 via GP R1 (code 5).
+            (egfx-game-neon--trigger-levelup app st)
+            (egfx-game-input-feed-event inp '(:type gamepad-button-down :button r1 :code 5))
+            (egfx-game-step-once app dt)
+            (egfx-game-input-feed-event inp '(:type gamepad-button-up :button r1 :code 5))
+            (should (= (egfx-game-neon--state-blade-count st) 1))
+            ;; Game Over retry via GP South (code 0).
+            (setf (egfx-game-neon--state-phase st) 'gameover)
+            (egfx-game-input-feed-event inp '(:type gamepad-button-down :button south :code 0))
+            (egfx-game-step-once app dt)
+            (egfx-game-input-feed-event inp '(:type gamepad-button-up :button south :code 0))
+            (should (eq (egfx-game-neon--state-phase st) 'play))
+            (should (= (egfx-game-neon--state-level st) 1))))
+      (when (and app (buffer-live-p (egfx-game-app-buffer app)))
+        (kill-buffer (egfx-game-app-buffer app)))
+      (ignore-errors (delete-directory egfx-game-saves-directory t))))
+  ;; 3. Nintendo auto-detection swaps UI menu confirm/back to A(east)/B(south).
+  (cl-letf (((symbol-function 'egfx-gamepads)
+             (lambda () '((:id 0 :name "Joy-Con (L/R)" :buttons nil :axes nil)))))
+    (let ((egfx-game-gamepad-confirm-style 'auto))
+      (should (egfx-game-gamepad-nintendo-p 0))
+      (should (eq (egfx-game-gamepad-ui-role 'east 0) 'confirm))
+      (should (eq (egfx-game-gamepad-ui-role 'south 0) 'back)))
+    (let ((egfx-game-gamepad-confirm-style 'xbox))
+      (should-not (egfx-game-gamepad-nintendo-p 0))
+      (should (eq (egfx-game-gamepad-ui-role 'south 0) 'confirm))
+      (should (eq (egfx-game-gamepad-ui-role 'east 0) 'back))))
+  (cl-letf (((symbol-function 'egfx-gamepads)
+             (lambda () '((:id 0 :name "Xbox Wireless Controller" :buttons nil :axes nil)))))
+    (let ((egfx-game-gamepad-confirm-style 'auto))
+      (should-not (egfx-game-gamepad-nintendo-p 0))
+      (should (eq (egfx-game-gamepad-ui-role 'south 0) 'confirm))
+      (should (eq (egfx-game-gamepad-ui-role 'east 0) 'back)))
+    (let ((egfx-game-gamepad-confirm-style 'nintendo))
+      (should (egfx-game-gamepad-nintendo-p 0))
+      (should (eq (egfx-game-gamepad-ui-role 'east 0) 'confirm))
+      (should (eq (egfx-game-gamepad-ui-role 'south 0) 'back)))))
+
 (provide 'egfx-game-tests)
 ;;; egfx-game-tests.el ends here
