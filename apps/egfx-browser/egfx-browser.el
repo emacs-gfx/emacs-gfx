@@ -351,6 +351,9 @@
 ;; Normal hook run after entering `egfx-browser-mode' (e.g., to hide `mode-line-format').
 ;;;###autoload (defvar egfx-browser-mode-hook nil "Normal hook run after entering `egfx-browser-mode'.")
 ;;
+;; Variable: egfx-browser-caret-mode-map
+;; Keymap of `egfx-browser-caret-mode', the same in both key styles.
+;;
 ;; Hook: egfx-browser-message-hook
 ;; Abnormal hook called with `(BUFFER MESSAGE)' on custom page web messages.
 ;;
@@ -415,6 +418,18 @@
 ;; Function: egfx-browser-edit-mode (&optional arg)
 ;; Minor mode for editing a web page input field inside an Emacs buffer.
 ;;;###autoload (autoload 'egfx-browser-edit-mode "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-caret-mode (&optional arg)
+;; Move a caret through page text and select from the keyboard.
+;;;###autoload (autoload 'egfx-browser-caret-mode "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-caret-toggle-mark ()
+;; Toggle the mark in caret mode.
+;;;###autoload (autoload 'egfx-browser-caret-toggle-mark "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-caret-exit ()
+;; Leave caret mode, keeping the page selection.
+;;;###autoload (autoload 'egfx-browser-caret-exit "egfx-browser" nil t)
 ;;
 ;; --- Opening & Navigation ---
 ;;
@@ -1268,6 +1283,7 @@
 (require 'egfx-browser-devtools)
 (require 'egfx-browser-integrations)
 (require 'egfx-browser-start)
+(require 'egfx-browser-caret)
 (require 'egfx-browser-app)
 (require 'egfx-browser-menu)
 
