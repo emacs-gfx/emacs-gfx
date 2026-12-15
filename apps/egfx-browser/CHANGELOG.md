@@ -4,6 +4,14 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.1] - 2026-12-15
+
+### Fixed
+- macOS vertical scroll tearing / ripples ("波纹") and mid-scroll frame drops on 60 Hz Apple Silicon displays (requiring `egfx` `>= 0.2.7`): enable `CAMetalLayer.displaySyncEnabled = YES` with triple buffering (`allowsNextDrawableTimeout = NO`), mark opaque `EgfxClipView` / `EgfxHostView` / `EgfxWKWebView` backing layers `opaque = YES`, enable `masksToBounds` on `native_container` clip views only when clipping/corners/holes are active, and lazily open native `CATransaction` batches only when surface geometry changes.
+- Eliminate mid-scroll UIProcess stalls during SPA `history.replaceState` navigation (e.g. Discourse topic scroll-spy): GPU-downscale tab preview thumbnails to `360px` wide and offload PNG encoding + atomic file writes to a background GCD utility queue (dropping main-thread time from `57 ms` to `< 0.5 ms`), defer thumbnail capture while scrolling, remove the duplicate `egaf-refresh` flush in `egfx-browser--shell-sync-now`, update same-origin in-document SPA URLs in place without mid-scroll DOM teardown / JS re-injection / synchronous SQLite history writes / no-op chrome redraws, and use a `1.2s` trailing quiet-period debounce for scroll WAL checkpoints.
+- Enforce `cursor-type = nil` across `after-change-major-mode-hook` and `pre-redisplay-functions` so global modal minor modes cannot re-enable cursor blinking (`EmacsLayer` 20 MB `IOSurface` copies) underneath `WKWebView`.
+- Batch custom-font `MutationObserver` icon checks into two-phase read-then-write slices deferred until scrolling settles, make `applyFont` idempotent, drop redundant `history.pushState`/`replaceState` auth-dirty hooks, and tag synthesized macOS keyboard wheel events as continuous for WebKit's async ScrollingTree.
+
 ## [0.8.0] - 2026-12-15
 
 ### Added
