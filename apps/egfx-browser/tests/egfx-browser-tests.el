@@ -779,6 +779,7 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
     (should (eq (lookup-key egfx-browser-mode-map (kbd "f")) #'egfx-browser-hint-follow))
     (should (eq (lookup-key egfx-browser-mode-map (kbd "F")) #'egfx-browser-hint-follow-background))
     (should (eq (lookup-key egfx-browser-mode-map (kbd "y f")) #'egfx-browser-hint-yank))
+    (should (eq (lookup-key egfx-browser-mode-map (kbd "y c")) #'egfx-browser-hint-copy-code))
     (should (eq (lookup-key egfx-browser-mode-map (kbd "M-i")) #'egfx-browser-focus-input))
     (should (eq (lookup-key egfx-browser-mode-map (kbd "[ [")) #'egfx-browser-prev-page))
     (should (eq (lookup-key egfx-browser-mode-map (kbd "] ]")) #'egfx-browser-next-page))
@@ -795,6 +796,7 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
         (should (integerp (egfx-browser-hint-follow)))
         (should (integerp (egfx-browser-hint-follow-background)))
         (should (integerp (egfx-browser-hint-yank)))
+        (should (integerp (egfx-browser-hint-copy-code)))
         (should (integerp (egfx-browser-focus-input)))
         (should (integerp (egfx-browser-focus-input 2)))
         (should (integerp (egfx-browser-next-page)))
@@ -7384,5 +7386,183 @@ resolves all 5 `'auto' Emacs-idiomatic dimension variables cleanly."
           (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers t)))
           (egfx-browser--shell-teardown-if-idle))))))
 
+(ert-deftest egfx-browser-test-code-hints ()
+  ;; `code' Link Hints mode copies a code block's text.
+  (let ((code-js (egfx-browser--hints-collect-script 'code "asdf"))
+        (follow-js (egfx-browser--hints-collect-script 'follow "asdf")))
+    ;; Code blocks only, through the clip engine's extractor when loaded.
+    (should (string-match-p "pre,\\.CodeMirror-code,\\.cm-content" code-js))
+    (should (string-match-p "isGutterCode" code-js))
+    (should (string-match-p "codeText" code-js))
+    ;; One script serves every mode, picked at run time: the code-block
+    ;; checks run only in code mode.
+    (should (string-match-p "if(mode==='code'){[^}]*isGutterCode" follow-js))
+    (should (string-suffix-p "})(\"follow\",\"asdf\",\"reposition\");" follow-js))
+    ;; Copying needs no scroll: code mode returns before `scrollIntoView'.
+    (should (< (string-match "m==='code'" code-js)
+               (string-match "scrollIntoView" code-js)))
+    ;; A prelude runs first, inside a `try', and the collect script stays
+    ;; last so its value is still the reply.
+    (should (equal (egfx-browser--hints-script 'code "asdf" "PRELUDE;")
+                   (concat "try{\nPRELUDE;\n}catch(e){}\n" code-js)))
+    ;; A function prelude sends a probe instead of the source.
+    (let ((probe (egfx-browser--hints-script 'code "asdf" #'ignore)))
+      (should (string-prefix-p "if(window.__egfxClipEngine&&typeof window.__egfxClipEngine.codeText==='function'){\n" probe))
+      (should (string-match-p (regexp-quote code-js) probe))
+      (should (string-suffix-p "}else{\"__egfx_need_engine__\"}" probe)))
+    (should (equal (egfx-browser--hints-script 'code "asdf" nil) code-js))
+    (should (equal (egfx-browser--hints-script 'code "asdf" "") code-js))
+    ;; IO Bus script builder must stay synchronized with `__egfxClipEngine.version'.
+    (should (string-match-p
+             (format "window\\.__egfxClipEngine\\.version!==%d"
+                     egfx-browser--clip-engine-version)
+             (egfx-browser--io-bus-build-script "window.__egfxIoBus.docOut()" t nil))))
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      (let ((buf (egfx-browser-open "https://docs.example/code"))
+            (egfx-browser-hint-chars "asdfghjkl")
+            (notes nil)
+            (kill-ring nil) (kill-ring-yank-pointer nil)
+            (interprogram-cut-function nil)
+            (items "[{\"label\":\"sa\",\"tag\":\"pre\",\"text\":\"a\"},{\"label\":\"sd\",\"tag\":\"pre\",\"text\":\"x\"}]"))
+        (cl-letf (((symbol-function 'egfx-browser--notify)
+                   (lambda (fmt &rest args) (push (apply #'format fmt args) notes))))
+          (with-current-buffer buf
+            (cl-flet* ((eval-call (re)
+                         (cl-find-if (lambda (c)
+                                       (and (eq (nth 1 c) 'eval-js)
+                                            (stringp (nth 1 (nth 2 c)))
+                                            (string-match-p re (nth 1 (nth 2 c)))))
+                                     calls))
+                       (start (prelude reply)
+                         (setq calls nil notes nil)
+                         (let ((hid (egfx-browser--hints-start 'code prelude)))
+                           (funcall emit buf (list :type 'js-result :id hid :ok t
+                                                   :value reply))
+                           hid))
+                       (choose (label reply)
+                         ;; Type LABEL, then answer its activate call with REPLY.
+                         (setq calls nil notes nil)
+                         (dolist (ch (string-to-list label))
+                           (funcall (lookup-key overriding-terminal-local-map
+                                                (char-to-string ch))))
+                         (let ((act (eval-call (format "activate(\"%s\",\"code\")" label))))
+                           (should act)
+                           (funcall emit buf (list :type 'js-result :id (car (nth 2 act))
+                                                   :ok t :value reply)))))
+              ;; The prelude goes out first in the one collect eval.
+              (start "/*ENGINE*/" items)
+              (let ((script (nth 1 (nth 2 (eval-call "__egfxHints")))))
+                (should (string-prefix-p "try{\n/*ENGINE*/\n}catch(e){}\n" script))
+                (should (string-suffix-p
+                         (egfx-browser--hints-collect-script 'code "asdfghjkl") script)))
+              (should (keymapp overriding-terminal-local-map))
+              ;; Choosing a block copies its text and counts its lines.
+              (choose "sa" "{\"ok\":true,\"action\":\"code\",\"code\":\"a\\nb\\nc\"}")
+              (should (equal (car kill-ring) "a\nb\nc"))
+              (should (equal notes '("Copied code block [SA]: 3 lines")))
+              (start nil items)
+              (choose "sd" "{\"ok\":true,\"action\":\"code\",\"code\":\"x = 1\"}")
+              (should (equal (car kill-ring) "x = 1"))
+              (should (equal notes '("Copied code block [SD]: 1 line")))
+              ;; No text, or no block: the kill ring is left alone.
+              (dolist (reply '("{\"ok\":false}" "{\"ok\":true,\"action\":\"code\",\"code\":\"\"}"))
+                (start nil items)
+                (choose "sa" reply)
+                (should (equal kill-ring '("x = 1" "a\nb\nc")))
+                (should (equal notes '("Hint [SA] has no code text"))))
+              ;; Nothing to badge.
+              (start nil "[]")
+              (should (equal notes '("No code blocks in viewport")))
+              (should-not egfx-browser--hints-state)
+              ;; A failed eval says so, not that the page has no blocks.
+              (setq calls nil notes nil)
+              (let ((hid (egfx-browser--hints-start 'code "throw 1;")))
+                (funcall emit buf (list :type 'js-result :id hid :ok nil :value "Error")))
+              (should (equal notes '("Link Hints failed on this page")))
+              (should-not egfx-browser--hints-state)
+              ;; Other modes keep their message.
+              (setq notes nil)
+              (let ((hid (egfx-browser--hints-start 'follow)))
+                (funcall emit buf (list :type 'js-result :id hid :ok t :value "[]")))
+              (should (equal notes '("No clickable elements in viewport"))))))))))
+
+(ert-deftest egfx-browser-test-hint-copy-code-command ()
+  ;; `y c' in both key styles and both menus, and the clip engine
+  ;; injected with the collect script without marking the clipper ready.
+  (should (commandp #'egfx-browser-hint-copy-code))
+  (dolist (map (list egfx-browser-default-mode-map egfx-browser-vimium-mode-map))
+    (should (eq (lookup-key map (kbd "y c")) #'egfx-browser-hint-copy-code)))
+  ;; Both `?' menus list it; their columns are resolved from the spec tables.
+  (pcase-dolist (`(,specs . ,map)
+                 `((,egfx-browser--default-menu-specs . ,egfx-browser-default-mode-map)
+                   (,egfx-browser--vimium-menu-specs . ,egfx-browser-vimium-mode-map)))
+    (let ((found (cl-loop for sp in (apply #'append
+                                           (egfx-browser--menu-resolve-groups specs map))
+                          when (equal (car sp) "y c")
+                          collect (egfx-browser--menu-spec-command sp))))
+      (should (equal found '(egfx-browser-hint-copy-code)))))
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      (let ((buf (egfx-browser-open "https://docs.example/code"))
+            (egfx-browser-hint-chars "asdf"))
+        (with-current-buffer buf
+          (cl-flet ((collect-script ()
+                      (nth 1 (nth 2 (cl-find-if
+                                     (lambda (c)
+                                       (and (eq (nth 1 c) 'eval-js)
+                                            (string-match-p "__egfxHints"
+                                                            (nth 1 (nth 2 c)))))
+                                     calls)))))
+            ;; The first eval only asks whether the page has the engine.
+            (setq calls nil)
+            (let ((hid (egfx-browser-hint-copy-code)))
+              (should (integerp hid))
+              (should (equal (collect-script)
+                             (egfx-browser--hints-script 'code "asdf" #'ignore)))
+              ;; A page that has it answers with items: nothing more is sent.
+              (funcall emit buf (list :type 'js-result :id hid :ok t :value "[]"))
+              (should (eql (cl-count-if (lambda (c)
+                                          (and (eq (nth 1 c) 'eval-js)
+                                               (string-match-p "__egfxHints\\.map\\|window\\.__egfxHints="
+                                                               (nth 1 (nth 2 c)))))
+                                        calls)
+                           1)))
+            ;; A page without it gets the bundled engine in a second eval.
+            (setq calls nil)
+            (let ((hid (egfx-browser-hint-copy-code)))
+              (setq calls nil)
+              (funcall emit buf (list :type 'js-result :id hid :ok t
+                                      :value egfx-browser--hints-need-engine))
+              (should (string-prefix-p (concat "try{\n" (egfx-browser--clip-engine-source))
+                                       (collect-script)))
+              (should (string-prefix-p "try{\nif(!window.__egfxClipEngine||window.__egfxClipEngine.version!==3)"
+                                       (collect-script))))
+            (should-not egfx-browser--clip-engine-ready)
+            ;; The next clip still sends Defuddle with the engine.
+            (setq calls nil)
+            (egfx-browser--clip-engine-eval '((mode . "clip-markdown")) #'ignore)
+            (should (cl-some (lambda (c)
+                               (and (eq (nth 1 c) 'eval-js)
+                                    (string-match-p "window\\.Defuddle" (nth 1 (nth 2 c)))))
+                             calls))
+            ;; An unreadable asset sends the collect script alone.
+            (cl-letf (((symbol-function 'egfx-browser--clip-engine-source) #'ignore))
+              (let ((hid (egfx-browser-hint-copy-code)))
+                (setq calls nil)
+                (funcall emit buf (list :type 'js-result :id hid :ok t
+                                        :value egfx-browser--hints-need-engine)))
+              (should (equal (collect-script)
+                             (egfx-browser--hints-collect-script 'code "asdf")))
+              (should-not egfx-browser--clip-engine-ready))
+            ;; So does one that signals while it is read.
+            (cl-letf (((symbol-function 'egfx-browser--clip-engine-source)
+                       (lambda () (error "Read failed"))))
+              (let ((hid (egfx-browser-hint-copy-code)))
+                (setq calls nil)
+                (funcall emit buf (list :type 'js-result :id hid :ok t
+                                        :value egfx-browser--hints-need-engine)))
+              (should (equal (collect-script)
+                             (egfx-browser--hints-collect-script 'code "asdf"))))))))))
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

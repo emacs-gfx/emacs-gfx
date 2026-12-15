@@ -13,6 +13,8 @@
 ;;   - `org-mode' integration (`org-link-set-parameters' for `org-store-link'
 ;;     plus `egfx-browser:' links, and one-key Org / Markdown clipping of the
 ;;     active selection or extracted article)
+;;   - Code block copy (`egfx-browser-hint-copy-code'): Link Hints on code
+;;     blocks, copied through the clip engine's gutter-aware extractor
 ;;   - Edit with Emacs (`egfx-browser-edit-field' & `egfx-browser-edit-mode'):
 ;;     pull any `<textarea>', text `<input>', or `contenteditable' into a native
 ;;     Emacs editing buffer and push changes back with framework-compatible
@@ -30,6 +32,7 @@
 (require 'egfx-browser-backend)
 (require 'egfx-browser-privacy)
 (require 'egfx-browser-enhance)
+(require 'egfx-browser-hints)
 
 (defvar egfx-browser-external-browser-function)
 (defvar egfx-browser--url)
@@ -671,6 +674,16 @@ Copies the result to the kill ring and opens `*Browser Clip: <Title>.md*'.
 With prefix arg FULL-PAGE, clips the entire extracted article."
   (interactive "P")
   (egfx-browser--clip-capture 'markdown full-page))
+
+(defun egfx-browser-hint-copy-code ()
+  "Show Link Hints on visible code blocks and copy the chosen block's text.
+The text comes from the clip engine's extractor, so line-number gutters are
+left out.  The engine is sent with the hint script only when the page
+answers that it lacks it; Defuddle is not, so the clipper is not marked
+ready."
+  (interactive)
+  (egfx-browser--hints-start
+   'code (lambda () (ignore-errors (egfx-browser--clip-engine-source)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Edit with Emacs (`egfx-browser-edit-field' & `egfx-browser-edit-mode')

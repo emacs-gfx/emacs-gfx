@@ -44,6 +44,7 @@
 (require 'egfx-browser-devtools)
 (require 'egfx-browser-shell)
 (require 'egfx-browser-integrations)
+(require 'egfx-browser-caret)
 (require 'egfx-browser-start)
 
 (define-error 'egfx-browser-error "egfx-browser error")
@@ -975,6 +976,15 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                    #'egfx-browser-focus-emacs
                    `(:background ,warn :foreground ,fg :weight bold
                                  :box (:line-width (0 . ,bv) :color ,warn))))
+                 (egfx-browser-caret-mode
+                  (egfx-browser--hl-button
+                   (if egfx-browser--caret-visual " VISUAL " " CARET ")
+                   `(:background ,ok :foreground ,pbg :weight bold
+                                 :box (:line-width (0 . ,bv) :color ,ok))
+                   "Caret mode — click or press ESC / C-g to leave"
+                   #'egfx-browser-caret-exit
+                   `(:background ,ok :foreground ,fg :weight bold
+                                 :box (:line-width (0 . ,bv) :color ,ok))))
                  ((and egfx-browser--web-focused
                        (or egfx-browser--input-active
                            (not egfx-browser-auto-focus)))
@@ -2660,6 +2670,7 @@ reserved for native focus release and cannot be bound here."
     (define-key map (kbd "s") #'egfx-browser-group-menu)
     (define-key map (kbd "u") #'egfx-browser-undo-close)
     (define-key map (kbd "c") #'egfx-browser-duplicate)
+    (define-key map (kbd "C") #'egfx-browser-caret-mode)
     (define-key map (kbd "x") #'egfx-browser-toggle-pin)
     (define-key map (kbd "z") #'egfx-browser-suspend)
     (define-key map (kbd "q") #'egfx-browser-close)
@@ -2706,6 +2717,7 @@ reserved for native focus release and cannot be bound here."
     (define-key map (kbd "M-i") #'egfx-browser-focus-input)
     (define-key map (kbd "y y") #'egfx-browser-copy-url)
     (define-key map (kbd "y f") #'egfx-browser-hint-yank)
+    (define-key map (kbd "y c") #'egfx-browser-hint-copy-code)
     (define-key map (kbd "y s") #'egfx-browser-copy-selection)
     (define-key map (kbd "y l") #'egfx-browser-org-store-link)
     (define-key map (kbd "y o") #'egfx-browser-clip-org)
@@ -2825,11 +2837,13 @@ reserved for native focus release and cannot be bound here."
     (define-key map (kbd "M-i") #'egfx-browser-focus-input)
     (define-key map (kbd "y y") #'egfx-browser-copy-url)
     (define-key map (kbd "y f") #'egfx-browser-hint-yank)
+    (define-key map (kbd "y c") #'egfx-browser-hint-copy-code)
     (define-key map (kbd "y s") #'egfx-browser-copy-selection)
     (define-key map (kbd "y l") #'egfx-browser-org-store-link)
     (define-key map (kbd "y o") #'egfx-browser-clip-org)
     (define-key map (kbd "y m") #'egfx-browser-clip-markdown)
     (define-key map (kbd "y t") #'egfx-browser-duplicate)
+    (define-key map (kbd "c") #'egfx-browser-caret-mode)
     ;; Tabs (Vimium `J/K', `gT/gt', `g0/g$', `^', `t', `x/X', `T', `M-p', `M-m', `<</>>')
     (define-key map (kbd "t") #'egfx-browser-open)
     (define-key map (kbd "T") #'egfx-browser-switch-tab)

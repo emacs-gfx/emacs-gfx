@@ -15,7 +15,7 @@
 | 自动管家、空间与层级书签 | 4 宫格常驻磁贴（首页锚点 + 防 `q` 误关 + 角标一键静音）、紧邻父页生长、零打字自动成组、30m 静默休眠 + 12h 早些时候收纳、三合一空间（标签+Cookie+路由）、标签组 ⇄ 层级书签夹 | `T`, `c`, `x`, `z`, `u`, `q`, `Q`, `M`（`S/N/E/G/r/v/l/X/f/c/x/F/D/e/g`） | `egfx-browser-space-switch`, `egfx-browser-space-create`, `egfx-browser-space-configure`, `egfx-browser-group-create`, `egfx-browser-group-archive-to-bookmarks`, `egfx-browser-bookmark-open-folder-as-group`, `egfx-browser-earlier-restore` | `egfx-browser-auto-stack`, `egfx-browser-auto-suspend-minutes`, `egfx-browser-auto-archive-hours`, `egfx-browser-auto-project-space`, `egfx-browser-auto-save-session` |
 | 分布式运行时内核与 CLI | Rust L0-L4 网页运行时内核（`ps`/`bg`/`fg` 进程托管、`FTS5` 全文记忆库、双周期抗噪语义守望者、`WebSyscall` 接口编译器）、显式 Remote Control 门禁与 `need=human` 人机接力 | `C-c C-c`, `M`（`R/B/P/g/j//=/w/W/a/A`） | `egfx-browser-process-list`, `egfx-browser-process-bg`, `egfx-browser-process-fg`, `egfx-browser-memory-search`, `egfx-browser-memory-diff`, `egfx-browser-watch-add`, `egfx-browser-watch-list`, `egfx-browser-syscall-record`, `egfx-browser-syscall-run`, `egfx-browser-remote-control-toggle`, `egfx-browser-server-status` | `egfx-browser-server-policy`, `egfx-browser-remote-control`, `egfx-browser-memory-auto-index`, `egfx-browser-client-label`, `egfx-browser-status-hook` |
 | 焦点与透传 | 无感自动切入输入框 + 原生 IME；给网页让出单键快捷键 | 自动切换；`i`/`M-i` 进输入框；`C-z` 透传；`ESC`/`C-g` 返回 | `egfx-browser-focus-input`, `egfx-browser-toggle-passthrough`, `egfx-browser-focus-emacs` | `egfx-browser-auto-focus` |
-| 键盘浏览与查找 | 无鼠标 Link Hints、滚动、缩放、计数页内查找 | `f`, `F`, `y f`, `j/k/SPC`, `+/-`/`0`, `/`, `N`/`P` | `egfx-browser-hint-follow`, `egfx-browser-find`, `egfx-browser-zoom-in` | `egfx-browser-hint-chars`, `egfx-browser-hints-on-scroll`, `egfx-browser-zoom-step` |
+| 键盘浏览与查找 | 无鼠标 Link Hints、Caret 光标选区、滚动、缩放、计数页内查找 | `f`, `F`, `y f`, `y c`, `C`, `j/k/SPC`, `+/-`/`0`, `/`, `N`/`P` | `egfx-browser-hint-follow`, `egfx-browser-hint-copy-code`, `egfx-browser-caret-mode`, `egfx-browser-find`, `egfx-browser-zoom-in` | `egfx-browser-hint-chars`, `egfx-browser-hints-on-scroll`, `egfx-browser-zoom-step` |
 | 书签、历史与下载 | 内置 SQLite 持久化、Netscape HTML 互通、下载管线 | `b`, `B`, `H`, `D` | `egfx-browser-bookmark-toggle`, `egfx-browser-bookmarks`, `egfx-browser-history`, `egfx-browser-downloads` | `egfx-browser-profile-directory`, `egfx-browser-download-directory` |
 | 隐私、无痕与多 Profile | 无痕标签、多账号隔离 Profile、单站清数据 / 遗忘站点、HttpOnly Cookie 检视与导出、桌面登录态导入、广告拦截、UA/代理 | `E`, `A`（`c/x/D/a/r/R/X/P/O/N/L/K/E/I/B/S/F/M/t/i/s/u/p`） | `egfx-browser-open-private`, `egfx-browser-clear-site-data`, `egfx-browser-forget-site`, `egfx-browser-clear-data`, `egfx-browser-site-cookies`, `egfx-browser-export-cookies`, `egfx-browser-open-in-profile`, `egfx-browser-profile-switch` | `egfx-browser-profiles-root`, `egfx-browser-active-profile`, `egfx-browser-adblock-enabled`, `egfx-browser-proxy`, `egfx-browser-user-agent` |
 | 页面增强 | 自适应配色、阅读模式、自定义 UserScripts / UserStyles | `d`, `R`, `m`, `G u`, `G U` | `egfx-browser-color-scheme-toggle`, `egfx-browser-reader-mode`, `egfx-browser-userscripts-reload` | `egfx-browser-color-scheme`, `egfx-browser-dark-reader`, `egfx-browser-userscripts-directory`, `egfx-browser-userscripts`, `egfx-browser-userstyles` |
@@ -32,7 +32,7 @@
 
 - **所有功能直接按键即可触发**，不需要先弹菜单。
 - 高频操作是单键（如 `o`、`l`、`r`、`t`、`b`、`d`、`R`、`m`、`f`、`e`、`v`、`x`、`z`、`q`），低频归类操作统一用 **4 组语义前缀**：
-  - `y`：复制与剪藏（`y y` / `y f` / `y s` / `y o` / `y m` / `y l`）
+  - `y`：复制与剪藏（`y y` / `y f` / `y c` / `y s` / `y o` / `y m` / `y l`）
   - `M`：Tab 界面模式与命名会话（`M y` 实时切换 Tab 风格、`M b` 垂直侧边栏、`M p` 悬浮标签卡、`M s`/`r`/`l`/`d` 存取会话）
   - `A`：隐私、广告拦截、Profile、代理与权限（按 `A` 即刻弹出分组面板，或直按 `A a` / `A P` / `A O` / `A X`）
   - `G`：导出、截图、DevTools、Console、UserScripts 与 `browse-url`（按 `G` 弹出，或直按 `G s` / `G P` / `G c`）
@@ -158,6 +158,8 @@ GUI 窗口下，`egfx-browser` 默认通过常驻 `egaf` 120 FPS GPU 画布渲�
 | `w`, `y y` | `egfx-browser-copy-url` | 复制当前页面 URL 到 kill ring |
 | `M-w`, `s-c`, `y s` | `egfx-browser-copy-selection` | 复制网页选中文本到 kill ring |
 | `y f` | `egfx-browser-hint-yank` | 通过 Link Hints 复制任意链接地址 |
+| `y c` | `egfx-browser-hint-copy-code` | 通过 Link Hints 复制代码块（自动去除行号栏与按钮） |
+| `C`（Vimium `c`） | `egfx-browser-caret-mode` | 键盘 Caret 光标浏览与 Visual 选区（`v`/`C-SPC` 标记，`y s`/`y o`/`y m` 复制剪藏，`ESC`/`C-g` 退出） |
 | `y o`, `C-c C-o` | `egfx-browser-clip-org` | 剪藏网页选中内容（无选区或 `C-u` 时剪藏整篇正文）为 Org |
 | `y m` | `egfx-browser-clip-markdown` | 剪藏选中内容或整篇正文为 Markdown |
 | `y l`, `C-c C-l` | `egfx-browser-org-store-link` | 存入标准 Org 链接 `[[URL][标题]]`（也支持原生 `M-x org-store-link`） |

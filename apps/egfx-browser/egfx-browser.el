@@ -386,6 +386,9 @@
 ;; Variable: egfx-browser-edit-mode-map
 ;; Keymap active in `egfx-browser-edit-mode' buffers.
 ;;
+;; Variable: egfx-browser-caret-mode-map
+;; Keymap of `egfx-browser-caret-mode', the same in both key styles.
+;;
 ;; Hook: egfx-browser-mode-hook
 ;; Normal hook run after entering `egfx-browser-mode' (e.g., to hide `mode-line-format').
 ;;;###autoload (defvar egfx-browser-mode-hook nil "Normal hook run after entering `egfx-browser-mode'.")
@@ -458,6 +461,18 @@
 ;; Function: egfx-browser-edit-mode (&optional arg)
 ;; Minor mode for editing a web page input field inside an Emacs buffer.
 ;;;###autoload (autoload 'egfx-browser-edit-mode "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-caret-mode (&optional arg)
+;; Move a caret through page text and select from the keyboard.
+;;;###autoload (autoload 'egfx-browser-caret-mode "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-caret-toggle-mark ()
+;; Toggle the mark in caret mode.
+;;;###autoload (autoload 'egfx-browser-caret-toggle-mark "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-caret-exit ()
+;; Leave caret mode, keeping the page selection.
+;;;###autoload (autoload 'egfx-browser-caret-exit "egfx-browser" nil t)
 ;;
 ;; --- Opening & Navigation ---
 ;;
@@ -1066,6 +1081,10 @@
 ;; Show keyboard Link Hints to copy a target link's URL to the kill ring.
 ;;;###autoload (autoload 'egfx-browser-hint-yank "egfx-browser" nil t)
 ;;
+;; Function: egfx-browser-hint-copy-code ()
+;; Show Link Hints on visible code blocks and copy the chosen block's text.
+;;;###autoload (autoload 'egfx-browser-hint-copy-code "egfx-browser" nil t)
+;;
 ;; Function: egfx-browser-focus-input (&optional index)
 ;; Focus the primary visible text input (or 1-based INDEX) and enter `[WEB]' mode.
 ;;;###autoload (autoload 'egfx-browser-focus-input "egfx-browser" nil t)
@@ -1436,6 +1455,7 @@
 (require 'egfx-browser-devtools)
 (require 'egfx-browser-shell)
 (require 'egfx-browser-integrations)
+(require 'egfx-browser-caret)
 (require 'egfx-browser-start)
 (require 'egfx-browser-app)
 (require 'egfx-browser-menu)

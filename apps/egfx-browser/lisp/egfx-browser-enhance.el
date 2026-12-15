@@ -481,6 +481,9 @@ return true;}\n"
               (f (expand-file-name "assets/egfx-clip-engine.js" root)))
     (and (file-readable-p f) f)))
 
+(defconst egfx-browser--clip-engine-version 3
+  "Expected `window.__egfxClipEngine.version' from `assets/egfx-clip-engine.js'.")
+
 (defun egfx-browser--clip-engine-source ()
   "Return lazily cached `egfx-clip-engine' JS bundle guarded against double load."
   (or egfx-browser--clip-engine-source-cache
@@ -489,7 +492,8 @@ return true;}\n"
                      (insert-file-contents path)
                      (buffer-string))))
           (setq egfx-browser--clip-engine-source-cache
-                (concat "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==2){\n"
+                (concat (format "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==%d){\n"
+                                egfx-browser--clip-engine-version)
                         raw
                         "\n}\n"))))))
 
@@ -498,7 +502,8 @@ return true;}\n"
 When INCLUDE-BUNDLE is non-nil, prepend lazy-guarded `assets/defuddle.js' and
 `assets/egfx-clip-engine.js' so the engine loads on demand on first use."
   (let ((call (format
-               "(function(o){if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==2)return '__EGFX_NEED_CLIP_ENGINE__';return window.__egfxClipEngine.run(o);})(%s);"
+               "(function(o){if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==%d)return '__EGFX_NEED_CLIP_ENGINE__';return window.__egfxClipEngine.run(o);})(%s);"
+               egfx-browser--clip-engine-version
                (json-encode opts))))
     (if include-bundle
         (concat (or (egfx-browser--defuddle-source) "")
@@ -560,7 +565,8 @@ When INCLUDE-BUNDLE is non-nil, prepend lazy-guarded bundles."
   (let ((call (format
                "(function(){if(!window.__egfxIoBus||window.__egfxIoBus.version!==1)return '__EGFX_NEED_IO_BUS__';%sreturn (%s);})();"
                (if require-clip
-                   "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==2)return '__EGFX_NEED_CLIP_ENGINE__';"
+                   (format "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==%d)return '__EGFX_NEED_CLIP_ENGINE__';"
+                           egfx-browser--clip-engine-version)
                  "")
                expr)))
     (if include-bundle

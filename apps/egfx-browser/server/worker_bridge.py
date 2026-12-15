@@ -246,7 +246,7 @@ class WorkerBridge:
                 else ""
             )
             self._clip_cache = (
-                "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==2){\n"
+                "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==3){\n"
                 + raw_ce
                 + "\n}\n"
                 if raw_ce
@@ -269,7 +269,7 @@ class WorkerBridge:
         opts = json.dumps({"mode": mode, "fullPage": bool(full_page)})
         probe = (
             "(function(o){"
-            "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==2)"
+            "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==3)"
             "return '__EGFX_NEED_CLIP_ENGINE__';"
             "return window.__egfxClipEngine.run(o);"
             f"}})({opts})"

@@ -47,7 +47,7 @@ impl IoScriptBundle {
             }
             if !raw_ce.is_empty() {
                 out.push_str(
-                    "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==2){\n",
+                    "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==3){\n",
                 );
                 out.push_str(&raw_ce);
                 out.push_str("\n}\n");

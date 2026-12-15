@@ -1,0 +1,56 @@
+<!doctype html>
+<html>
+<head>
+<title>Code blocks</title>
+<!-- jsdom does not inherit white-space, so give pre's descendants the
+     value a browser would. -->
+<style>pre, pre * { white-space: pre; }</style>
+</head>
+<body>
+<article>
+<h1>Code block fixtures</h1>
+<p>Each element with a data-case attribute is one code block, in the order the
+clipper preserves them.  Gutter pres carry data-gutter and are never preserved.</p>
+<p>Links get no code hint: <a href="https://example.com/one">one</a>,
+<a href="https://example.com/two">two</a>.</p>
+
+<h2>Plain</h2>
+<pre data-case="plain">
+
+    indented first line
+second line
+
+</pre>
+
+<h2>Nested code element</h2>
+<pre data-case="nested"><code class="language-js">const a = 1;
+const b = 2;</code></pre>
+
+<h2>highlight.js line numbers</h2>
+<pre data-case="hljs"><code class="hljs language-python"><table class="hljs-ln"><tbody><tr><td class="hljs-ln-line hljs-ln-numbers" data-line-number="1"><div class="hljs-ln-n">1</div></td><td class="hljs-ln-line hljs-ln-code" data-line-number="1">def f():</td></tr><tr><td class="hljs-ln-line hljs-ln-numbers" data-line-number="2"><div class="hljs-ln-n">2</div></td><td class="hljs-ln-line hljs-ln-code" data-line-number="2">    return x</td></tr></tbody></table></code></pre>
+
+<h2>Rouge table</h2>
+<div class="highlight"><table class="rouge-table"><tbody><tr><td class="rouge-gutter gl"><pre class="lineno" data-gutter="rouge">1
+2
+3</pre></td><td class="rouge-code"><pre data-case="rouge">x = alpha
+y = beta
+z = gamma</pre></td></tr></tbody></table></div>
+
+<h2>Pygments inline linenos</h2>
+<pre data-case="linenos"><span class="linenos">1</span>a = one
+<span class="linenos">2</span>b = two</pre>
+
+<h2>Unselectable line numbers</h2>
+<pre data-case="unselectable"><span style="user-select: none; -webkit-user-select: none">7 </span>foo()
+<span style="user-select: none; -webkit-user-select: none">8 </span>bar()</pre>
+
+<h2>Copy button</h2>
+<pre data-case="button"><button>Copy</button>echo hello</pre>
+
+<h2>CodeMirror 6</h2>
+<div class="cm-editor"><div class="cm-scroller"><div class="cm-content" data-case="cm"><div class="cm-line">let q = 0;</div><div class="cm-line">q += 1;</div></div></div></div>
+
+<p>End of fixtures.</p>
+</article>
+</body>
+</html>

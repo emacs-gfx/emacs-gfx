@@ -62,6 +62,8 @@
 (defvar egfx-browser--passthrough)
 (defvar egfx-browser--web-focused)
 (defvar egfx-browser--input-active)
+(defvar egfx-browser-caret-mode)
+(defvar egfx-browser--caret-visual)
 (defvar egfx-browser--reader-active)
 (defvar egfx-browser--syscall-recording)
 (defvar egfx-browser--need-human)
@@ -108,6 +110,7 @@
 (declare-function egfx-browser-edit-url "egfx-browser-app" ())
 (declare-function egfx-browser-back "egfx-browser-app" ())
 (declare-function egfx-browser-forward "egfx-browser-app" ())
+(declare-function egfx-browser-caret-exit "egfx-browser-caret" ())
 (declare-function egfx-browser-reload "egfx-browser-app" (&optional bypass-cache))
 (declare-function egfx-browser-stop "egfx-browser-app" ())
 (declare-function egfx-browser-close "egfx-browser-app" (&optional force))
@@ -1762,6 +1765,13 @@ when the sidebar renders the padlock inline inside the address box)."
           (push (egfx-browser--shell-chip
                  'shell-badge-pass "PASS" warn warn-fg base-px
                  #'egfx-browser-focus-emacs)
+                out))
+         ((bound-and-true-p egfx-browser-caret-mode)
+          (push (egfx-browser--shell-chip
+                 'shell-badge-caret
+                 (if (bound-and-true-p egfx-browser--caret-visual) "VISUAL" "CARET")
+                 ok ok-fg base-px
+                 #'egfx-browser-caret-exit)
                 out))
          ((and egfx-browser--web-focused
                (or egfx-browser--input-active (not egfx-browser-auto-focus)))
@@ -3756,12 +3766,18 @@ clicks on visible tabs (0.0px layout jitter)."
    (egfx-browser--info-egaf-open-p (egfx-browser--info-egaf-close))))
 
 (defun egfx-browser--modal-scrim-rect ()
-  "Reactive `:rect-fn' covering the parent frame while a centered modal is open."
+  "Reactive `:rect-fn' covering the parent frame while a centered modal is open.
+Requires the modal child frame itself to be visible so the scrim never appears
+before `egfx--detect-child-frame-occlusion' can punch its hole."
   (when-let* ((tgt (egfx-browser--modal-scrim-active-target))
-              (parent (plist-get tgt :parent)))
+              (parent (plist-get tgt :parent))
+              (cf (plist-get tgt :modal-frame)))
     (when (and (framep parent)
                (frame-live-p parent)
-               (display-graphic-p parent))
+               (display-graphic-p parent)
+               (framep cf)
+               (frame-live-p cf)
+               (eq (frame-visible-p cf) t))
       (list :frame parent
             :x 0
             :y 0
@@ -5335,7 +5351,8 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
       (egfx-browser--popup-center-frame egfx-browser--cmd-egaf-frame win)
       (when (fboundp 'egfx-refresh) (egfx-refresh))
       (egaf-refresh app)
-      (egfx-browser--modal-scrim-sync))))
+      (when (eq (frame-visible-p egfx-browser--cmd-egaf-frame) t)
+        (egfx-browser--modal-scrim-sync)))))
 
 (defun egfx-browser--cmd-egaf-switch-view (view)
   "Switch the live EGAF Command Palette in-place to VIEW."

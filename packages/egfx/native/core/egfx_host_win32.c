@@ -1136,7 +1136,8 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 	bool vis = cfg->visible && (vx2 - vx1) >= 1.0 && (vy2 - vy1) >= 1.0;
 
 	if (!vis) {
-		bool same_hidden = h->has_last_cfg && !h->last_vis
+		bool hwnd_vis = (GetWindowLongPtrW(h->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+		bool same_hidden = h->has_last_cfg && !h->last_vis && !hwnd_vis
 			&& h->last_pointer_mode == cfg->pointer_mode
 			&& h->last_keyboard_mode == cfg->keyboard_mode
 			&& h->last_pacing == cfg->pacing
@@ -1157,7 +1158,7 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 			w32_set_pointer_lock(h, h->hwnd, false);
 		if (h->native_container || cfg->keyboard_mode == EGFX_KEYBOARD_RAW || cfg->keyboard_mode == EGFX_KEYBOARD_IME)
 			w32_restore_emacs_focus(h);
-		if (IsWindowVisible(h->hwnd)) ShowWindow(h->hwnd, SW_HIDE);
+		if (hwnd_vis) ShowWindow(h->hwnd, SW_HIDE);
 		if (h->wake_ev) SetEvent(h->wake_ev);
 		return true;
 	}

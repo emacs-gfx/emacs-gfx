@@ -4,7 +4,7 @@
 (function (root) {
   'use strict';
 
-  if (root.__egfxClipEngine && root.__egfxClipEngine.version === 2) {
+  if (root.__egfxClipEngine && root.__egfxClipEngine.version === 3) {
     return;
   }
 
@@ -385,18 +385,12 @@
   // 1. Live-DOM Pre-Pass (Zero Mutation of Live Document)
   // -------------------------------------------------------------------------
 
-  function prepareWorkDocument(liveDoc) {
-    var workDoc = liveDoc.cloneNode(true);
-    var origMap = new WeakMap();
-    var dirtySet = new WeakSet();
-    var excludedSet = new WeakSet();
-    var preservedCodeMap = {};
-    var preservedSeq = 0;
-
-    if (liveDoc.documentElement && workDoc.documentElement) {
-      origMap.set(workDoc.documentElement, liveDoc.documentElement);
-    }
-
+  // Gutter-aware code text extraction, shared by the clip's code-block pass
+  // and `codeText'.  ORIGOF maps an element to its live counterpart (the
+  // clone-to-live map in the clip, identity on the live page); DIRTYSET
+  // holds elements whose live innerText would no longer match, and
+  // EXCLUDEDSET the nodes left out of the text.
+  function createCodeExtractor(view, origOf, dirtySet, excludedSet) {
     function markDirty(el) {
       var p = el;
       while (p && !dirtySet.has(p)) {
@@ -405,27 +399,9 @@
       }
     }
 
-    function removeNode(el) {
-      if (el && el.parentNode) {
-        markDirty(el.parentNode);
-        el.parentNode.removeChild(el);
-      }
-    }
-
-    function mapSubtree(origRoot, cloneRoot) {
-      if (!origRoot || !cloneRoot || !origRoot.querySelectorAll || !cloneRoot.querySelectorAll) return;
-      var oAll = origRoot.querySelectorAll('*');
-      var cAll = cloneRoot.querySelectorAll('*');
-      if (oAll.length !== cAll.length) return;
-      for (var i = 0; i < oAll.length; i++) {
-        origMap.set(cAll[i], oAll[i]);
-      }
-    }
-
     function getCS(el) {
-      var oe = origMap.get(el);
+      var oe = origOf(el);
       if (!oe || oe.nodeType !== 1) return null;
-      var view = liveDoc.defaultView || (typeof window !== 'undefined' ? window : null);
       if (!view || typeof view.getComputedStyle !== 'function') return null;
       try {
         return view.getComputedStyle(oe);
@@ -548,8 +524,8 @@
     }
 
     function sameVisualRow(prevEl, curEl) {
-      var po = origMap.get(prevEl);
-      var co = origMap.get(curEl);
+      var po = origOf(prevEl);
+      var co = origOf(curEl);
       if (!isRendered(po) || !isRendered(co)) return false;
       var pr = po.getBoundingClientRect();
       var cr = co.getBoundingClientRect();
@@ -569,7 +545,7 @@
       }
       if (node.nodeType !== 1) return '';
       if (node.tagName === 'BR') return '\n';
-      var orig = origMap.get(node);
+      var orig = origOf(node);
       if (!dirtySet.has(node) && isRendered(orig) && typeof orig.innerText === 'string') {
         return orig.innerText.replace(/\r\n?/g, '\n');
       }
@@ -629,7 +605,7 @@
           isBlk = false;
         }
         var ct = visibleText(ch, isPre);
-        var chOrig = origMap.get(ch);
+        var chOrig = origOf(ch);
         var emptyLine = false;
         if (!ct && isPre && isBlk && isRendered(chOrig) && chOrig.getBoundingClientRect().height > 0) {
           ct = '\n';
@@ -649,6 +625,97 @@
       }
       return out;
     }
+
+    return {
+      markDirty: markDirty,
+      getCS: getCS,
+      markUnselectableInCode: markUnselectableInCode,
+      isGutterCodeNode: isGutterCodeNode,
+      visibleText: visibleText
+    };
+  }
+
+  function liveCodeExtractor(el) {
+    var view = el.ownerDocument && el.ownerDocument.defaultView;
+    return createCodeExtractor(view, function (n) { return n; }, new WeakSet(), new WeakSet());
+  }
+
+  // Return the text of the live code block EL as the clipper keeps it:
+  // gutters, buttons and unselectable decorations left out, surrounding
+  // blank lines trimmed.  Virtualized CodeMirror 5/6 editors return the
+  // full document via their editor API when attached.  A table is read
+  // through its code pre.  The page is not modified.
+  function codeText(el) {
+    if (!el || el.nodeType !== 1 || !el.isConnected) return '';
+    try {
+      var cm5 = el.closest && el.closest('.CodeMirror');
+      if (cm5 && cm5.CodeMirror && typeof cm5.CodeMirror.getValue === 'function') {
+        return trimCode(String(cm5.CodeMirror.getValue()).replace(/\r\n?/g, '\n'));
+      }
+      var cm6 = (el.classList && el.classList.contains('cm-content'))
+        ? el
+        : (el.closest && el.closest('.cm-content'));
+      if (cm6 && cm6.cmView && cm6.cmView.view && cm6.cmView.view.state && cm6.cmView.view.state.doc) {
+        return trimCode(String(cm6.cmView.view.state.doc.toString()).replace(/\r\n?/g, '\n'));
+      }
+    } catch (_e) {}
+    var cx = liveCodeExtractor(el);
+    if (el.tagName === 'TABLE') {
+      var pres = el.querySelectorAll('pre');
+      var code = null;
+      for (var i = 0; i < pres.length && !code; i++) {
+        if (!cx.isGutterCodeNode(pres[i])) code = pres[i];
+      }
+      if (!code) return '';
+      el = code;
+    }
+    cx.markUnselectableInCode(el);
+    return trimCode(cx.visibleText(el, true));
+  }
+
+  // Return true when the live element EL is a line-number gutter.
+  function isGutterCode(el) {
+    if (!el || el.nodeType !== 1) return false;
+    return liveCodeExtractor(el).isGutterCodeNode(el);
+  }
+
+  function prepareWorkDocument(liveDoc) {
+    var workDoc = liveDoc.cloneNode(true);
+    var origMap = new WeakMap();
+    var dirtySet = new WeakSet();
+    var excludedSet = new WeakSet();
+    var preservedCodeMap = {};
+    var preservedSeq = 0;
+
+    if (liveDoc.documentElement && workDoc.documentElement) {
+      origMap.set(workDoc.documentElement, liveDoc.documentElement);
+    }
+
+    function removeNode(el) {
+      if (el && el.parentNode) {
+        markDirty(el.parentNode);
+        el.parentNode.removeChild(el);
+      }
+    }
+
+    function mapSubtree(origRoot, cloneRoot) {
+      if (!origRoot || !cloneRoot || !origRoot.querySelectorAll || !cloneRoot.querySelectorAll) return;
+      var oAll = origRoot.querySelectorAll('*');
+      var cAll = cloneRoot.querySelectorAll('*');
+      if (oAll.length !== cAll.length) return;
+      for (var i = 0; i < oAll.length; i++) {
+        origMap.set(cAll[i], oAll[i]);
+      }
+    }
+
+    var cx = createCodeExtractor(
+      liveDoc.defaultView || (typeof window !== 'undefined' ? window : null),
+      function (el) { return origMap.get(el); }, dirtySet, excludedSet);
+    var markDirty = cx.markDirty;
+    var getCS = cx.getCS;
+    var markUnselectableInCode = cx.markUnselectableInCode;
+    var isGutterCodeNode = cx.isGutterCodeNode;
+    var visibleText = cx.visibleText;
 
     function findCodeWrapperTable(node) {
       var tbl = node.closest && node.closest('table');
@@ -2451,9 +2518,11 @@
   }
 
   root.__egfxClipEngine = {
-    version: 2,
+    version: 3,
     run: run,
     prepareWorkDocument: prepareWorkDocument,
+    codeText: codeText,
+    isGutterCode: isGutterCode,
     extractArticleData: extractArticleData,
     htmlToMarkdown: htmlToMarkdown,
     htmlToOrg: htmlToOrg,

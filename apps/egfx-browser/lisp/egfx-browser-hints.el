@@ -120,13 +120,17 @@ hides off-screen targets.  `cancel' dismisses hints immediately on scroll."
 
 (defun egfx-browser--hints-collect-script (mode alphabet)
   "Build JS snippet collecting visible interactive elements and rendering hints.
-MODE is `follow', `background', or `yank'.  ALPHABET is the hint char string."
+MODE is `follow', `background', `yank', or `code'.  ALPHABET is the hint
+char string.  In `code' mode the targets are code blocks, and activating one
+returns its text, through the clip engine's extractor when it is loaded."
   (format
    "(function(mode,abc,onScroll){
 if(window.__egfxHints&&window.__egfxHints.clear)window.__egfxHints.clear();
 var vw=window.innerWidth||document.documentElement.clientWidth||800;
 var vh=window.innerHeight||document.documentElement.clientHeight||600;
-var sel=(mode==='background'||mode==='yank')
+var sel=mode==='code'
+  ?'pre,.CodeMirror-code,.cm-content'
+  :(mode==='background'||mode==='yank')
   ?'a[href],area[href],[role=\"link\"]'
   :'a[href],area[href],button,input:not([type=\"hidden\"]),textarea,select,summary,'
    +'[role=\"button\"],[role=\"link\"],[role=\"tab\"],[role=\"menuitem\"],'
@@ -196,6 +200,15 @@ for(var i=0;i<raw.length;i++){
   if(!cs||cs.display==='none'||cs.visibility==='hidden'||parseFloat(cs.opacity)<0.05)continue;
   var r=visRect(el,vw,vh);
   if(!r)continue;
+  var ctext='';
+  if(mode==='code'){
+    var E=window.__egfxClipEngine,g=false;
+    try{g=!!(E&&typeof E.isGutterCode==='function'&&E.isGutterCode(el));}catch(e){}
+    if(g)continue;
+    if(el.parentElement&&el.parentElement.closest(sel))continue;
+    ctext=(el.innerText||el.textContent||'').trim();
+    if(!ctext)continue;
+  }
   var href=linkHref(el);
   if((mode==='background'||mode==='yank')&&!href)continue;
   var dup=false;
@@ -207,7 +220,7 @@ for(var i=0;i<raw.length;i++){
   if(dup)continue;
   seenRect.push(r);
   cand.push({el:el,r:r,href:href,edit:isEdit(el),widget:isWidget(el),tag:el.tagName.toLowerCase(),
-             text:(el.innerText||el.value||el.getAttribute('aria-label')||el.title||'').trim().slice(0,60)});
+             text:(mode==='code'?ctext:(el.innerText||el.value||el.getAttribute('aria-label')||el.title||'').trim()).slice(0,60)});
   if(cand.length>=300)break;
 }
 cand.sort(function(a,b){
@@ -343,6 +356,13 @@ window.__egfxHints={
     this.clear();
     if(!it||!it.el)return JSON.stringify({ok:false});
     var el=it.el;
+    if(m==='code'){
+      var E=window.__egfxClipEngine;
+      var code=null;
+      try{if(E&&typeof E.codeText==='function')code=E.codeText(el);}catch(e){}
+      if(typeof code!=='string')code=el.innerText||el.textContent||'';
+      return JSON.stringify({ok:true,action:'code',code:code,text:it.text});
+    }
     try{el.scrollIntoView({block:'nearest',inline:'nearest'});}catch(e){}
     if(m==='follow'){
       if(window.__egfxBridge&&window.__egfxBridge.markUserAct)window.__egfxBridge.markUserAct();
@@ -467,7 +487,15 @@ return JSON.stringify(out);
                       (progn
                         (kill-new copied)
                         (egfx-browser--notify "Copied link: %s" copied))
-                    (egfx-browser--notify "Hint [%s] has no URL to copy" (upcase label)))))))))))))
+                    (egfx-browser--notify "Hint [%s] has no URL to copy" (upcase label)))))
+               ('code
+                (let ((code (and (listp parsed) (plist-get parsed :code))))
+                  (if (and (stringp code) (not (string-empty-p code)))
+                      (let ((n (1+ (cl-count ?\n code))))
+                        (kill-new code)
+                        (egfx-browser--notify "Copied code block [%s]: %d line%s"
+                                              (upcase label) n (if (= n 1) "" "s")))
+                    (egfx-browser--notify "Hint [%s] has no code text" (upcase label)))))))))))))
 
 (defun egfx-browser--hints-step (buf char)
   "Append CHAR to the active hint prefix in BUF and filter or activate."
@@ -588,32 +616,64 @@ return JSON.stringify(out);
                           (buffer-local-value 'egfx-browser--hints-state buf))
                  (egfx-browser--hints-clear-overlay buf))))))))
 
-(defun egfx-browser--hints-start (mode)
+(defconst egfx-browser--hints-need-engine "__egfx_need_engine__"
+  "Value a hint script sent with a function prelude returns instead of items.
+It means the page has no clip engine with `codeText' yet.")
+
+(defun egfx-browser--hints-script (mode alphabet &optional prelude)
+  "Return the JS that starts Link Hints for MODE with ALPHABET.
+A non-empty PRELUDE string runs first in the same evaluation, inside a
+`try', so one that throws still lets the collect script run; the collect
+script stays last, so its value is still the items JSON.  A function
+PRELUDE sends no source: when the page has no clip engine with `codeText',
+the script returns `egfx-browser--hints-need-engine' instead of collecting."
+  (let ((collect (egfx-browser--hints-collect-script mode alphabet)))
+    (cond
+     ((functionp prelude)
+      (format "if(window.__egfxClipEngine&&typeof window.__egfxClipEngine.codeText==='function'){\n%s\n}else{%s}"
+              collect (json-encode egfx-browser--hints-need-engine)))
+     ((and (stringp prelude) (not (string-empty-p prelude)))
+      (concat "try{\n" prelude "\n}catch(e){}\n" collect))
+     (t collect))))
+
+(defun egfx-browser--hints-start (mode &optional prelude)
   "Start an interactive Link Hints session for MODE.
-MODE is `follow', `background', or `yank'."
+MODE is `follow', `background', `yank', or `code'.  A non-empty PRELUDE
+string is evaluated before the collect script, in the same evaluation.  A
+function PRELUDE is called for that string only when the page answers that
+it lacks the clip engine, and the session then starts again with it."
   (egfx-browser--ensure-buffer)
   (egfx-browser-focus-emacs)
   (let ((buf (current-buffer))
         (abc (egfx-browser--hints-alphabet)))
     (egfx-browser--hints-clear-overlay buf)
     (egfx-browser-eval-js
-     (egfx-browser--hints-collect-script mode abc)
+     (egfx-browser--hints-script mode abc prelude)
      (lambda (ok val)
        (when (and (buffer-live-p buf)
                   (or noninteractive (eq (window-buffer (selected-window)) buf)))
          (with-current-buffer buf
-           (let ((items (and ok (stringp val) (not (string-empty-p val))
-                             (ignore-errors
-                               (json-parse-string val
-                                                  :object-type 'plist
-                                                  :array-type 'list)))))
-             (if (not (and (listp items) (> (length items) 0)))
-                 (egfx-browser--notify "No clickable elements in viewport")
-               (setq egfx-browser--hints-state
-                     (list :mode mode :prefix "" :items items))
-               (egfx-browser--hints-install-map buf abc)
-               (message "Hint [%s]: type label (%d targets, ESC cancel)"
-                        mode (length items))))))))))
+           (if (and ok (functionp prelude)
+                    (equal val egfx-browser--hints-need-engine))
+               (egfx-browser--hints-start mode (funcall prelude))
+             (let ((items (and ok (stringp val) (not (string-empty-p val))
+                               (ignore-errors
+                                 (json-parse-string val
+                                                    :object-type 'plist
+                                                    :array-type 'list)))))
+               (cond
+                ((not ok)
+                 (egfx-browser--notify "Link Hints failed on this page"))
+                ((not (and (listp items) (> (length items) 0)))
+                 (egfx-browser--notify (if (eq mode 'code)
+                                           "No code blocks in viewport"
+                                         "No clickable elements in viewport")))
+                (t
+                 (setq egfx-browser--hints-state
+                       (list :mode mode :prefix "" :items items))
+                 (egfx-browser--hints-install-map buf abc)
+                 (message "Hint [%s]: type label (%d targets, ESC cancel)"
+                          mode (length items))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Public Link Hints, Input Focus, Horizontal Scroll & Pagination Commands
