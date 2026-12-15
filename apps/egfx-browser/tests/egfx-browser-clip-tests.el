@@ -100,8 +100,9 @@ Skips when node or jsdom is missing."
     (unless node (ert-skip "node not found"))
     (unwind-protect
         (progn
-          (with-temp-file file
-            (insert (egfx-browser--hints-script (or mode 'code) "asdf" prelude)))
+          (let ((coding-system-for-write 'utf-8-unix))
+            (with-temp-file file
+              (insert (egfx-browser--hints-script (or mode 'code) "asdf" prelude))))
           (with-temp-buffer
             (let ((status (apply #'call-process node nil (list t nil) nil harness
                                  (egfx-browser-clip-test--asset)
