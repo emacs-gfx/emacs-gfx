@@ -489,7 +489,7 @@ return true;}\n"
                      (insert-file-contents path)
                      (buffer-string))))
           (setq egfx-browser--clip-engine-source-cache
-                (concat "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==2){\n"
+                (concat "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==3){\n"
                         raw
                         "\n}\n"))))))
 
@@ -498,7 +498,7 @@ return true;}\n"
 When INCLUDE-BUNDLE is non-nil, prepend lazy-guarded `assets/defuddle.js' and
 `assets/egfx-clip-engine.js' so the engine loads on demand on first use."
   (let ((call (format
-               "(function(o){if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==2)return '__EGFX_NEED_CLIP_ENGINE__';return window.__egfxClipEngine.run(o);})(%s);"
+               "(function(o){if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==3)return '__EGFX_NEED_CLIP_ENGINE__';return window.__egfxClipEngine.run(o);})(%s);"
                (json-encode opts))))
     (if include-bundle
         (concat (or (egfx-browser--defuddle-source) "")

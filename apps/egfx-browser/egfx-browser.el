@@ -1019,6 +1019,10 @@
 ;; Show keyboard Link Hints to copy a target link's URL to the kill ring.
 ;;;###autoload (autoload 'egfx-browser-hint-yank "egfx-browser" nil t)
 ;;
+;; Function: egfx-browser-hint-copy-code ()
+;; Show Link Hints on visible code blocks and copy the chosen block's text.
+;;;###autoload (autoload 'egfx-browser-hint-copy-code "egfx-browser" nil t)
+;;
 ;; Function: egfx-browser-focus-input (&optional index)
 ;; Focus the primary visible text input (or 1-based INDEX) and enter `[WEB]' mode.
 ;;;###autoload (autoload 'egfx-browser-focus-input "egfx-browser" nil t)
