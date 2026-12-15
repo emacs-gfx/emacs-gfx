@@ -4,6 +4,20 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.0] - 2026-12-15
+
+### Added
+- EGAF 120 FPS fluid 3-state adaptive GPU browser shell (`egfx-browser-chrome-engine` = `'egaf`, automatic `'text` fallback on TTY): architectural `3 px` micro-radius flush-fit `40 px` top bar (`topbar`) with smooth horizontal scrolling, cursor-tracking drag-to-reorder, live WebView hover preview cards, and colored flush-fit Tab Group caps; `260 px` full-height left/right sidebar (`sidebar` via `v` / `s-b`) with `0 px` top bar, `0.0 px` zero-jitter `[| ] ← → ↻` button lock, 4-column Pinned Dock, flat-wrapped Spaces bar, and zero-jitter `Aa` font badge; and `< 900 px` narrow-split floating overlay drawer.
+- Built-in Dual-WebView Split View (`|` / `s-\`, `egfx-browser-split-toggle` / `egfx-browser-split-view` / `egfx-browser-split-swap`) hosting two live native WebViews side-by-side in a single Emacs window.
+- Automatic Tab Butler, Tab Groups & 3-in-1 Spaces (`s` Tab Groups menu, `egfx-browser-group-create` / `add-tab` / `remove-tab` / `rename` / `set-color` / `toggle-collapse` / `archive-to-bookmarks`, `egfx-browser-auto-stack`, 2-stage auto-suspend & 12h `Earlier` drawer, and warm background Space switching without forced page reloads).
+- Unified EGAF GPU Command Palette (`?` / `s` / `M` / `A` / `G` / `≡`) with live 6-tile Quick Page Toggles strip, 3-column keycap grid, in-place compact sub-workspace panels, multi-key prefix continuation strip (`y`), `C-u` prefix badge, `SPC` / `C-s` cross-command fuzzy search across all 65+ commands, and automatic `transient` fallback on TTY / `'text`.
+- Unified two-pane EGAF Omni-Switcher (`V` / `s-k`, `egfx-browser-omni-switcher`) and Page Info / Inspector GPU cards (`I` / `,`) with shared translucent GPU modal backdrop scrim, dual-layer Gaussian elevation shadow, and click-outside dismiss.
+- Retina 1:1 pixel-grid vector toolbar icons with native GPU analytical `:arc` + `:triangle` reload icon and opaque blended strokes.
+
+### Changed
+- Converged overlapping chrome layout/size options into four orthogonal pixel-based variables (`egfx-browser-chrome-layout`, `egfx-browser-topbar-height`, `egfx-browser-sidebar-width`, `egfx-browser-tab-max-width`) plus `egfx-browser-show-chrome`, retaining `obsolete` compatibility aliases (`0.8.0`) for legacy settings.
+- Added atomic `CATransaction` batch synchronization in `egfx` (`egfx_host_sync_batch_begin/end`) eliminating layout jitter during sidebar toggles and theme switches.
+
 ## [Unreleased]
 
 ### Added

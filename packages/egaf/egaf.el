@@ -4,10 +4,10 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.1.6
+;; Version: 0.1.7
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: gui, graphics, gpu, framework, tools
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.5"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.6"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 

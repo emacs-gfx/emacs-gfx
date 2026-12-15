@@ -15,11 +15,11 @@ description: 基于 egfx 纯原生容器的跨平台 Emacs 内嵌浏览器（WKW
 
 ## 核心能力
 
-- **一页一 buffer 与五种可切换单行标签风格**：沿用 `C-x b`、分屏与 `q` 关闭，支持后台懒加载标签（`T`、中键、`Cmd`/`Ctrl+Click`）、关闭撤销栈（`u`）、复制（`c`）、固定（`x`）、休眠释内存（`z` 或空闲自动休眠）与按需懒挂载命名会话。`egfx-browser-tab-style` 默认为 `'compact`（Safari 风格单行 `header-line` 内嵌标签，当前标签展开显标题与 URL），通过 `M y` / `M-x egfx-browser-tab-style-set` 可随时切换为 `'fixed`（固定等宽单行标签，宽度由 `egfx-browser-tab-max-width` 控制，设为 `nil` 平分整栏，只显标题防切换跳动）、`'sidebar`（可折叠左侧 `*Browser Tabs*` 侧栏）、`'popover`（居中模糊搜索浮层 `v` / `M p`，支持 `1..9` 直达）或 `'none`（极简单行地址栏）。
+- **EGAF 120 FPS 三态流体外壳、标签分组、空间与双网页并排**：沿用 `C-x b`、分屏与 `q` 关闭，并在 GUI 下启用 EGAF 120 FPS 硬件加速外壳（`egfx-browser-chrome-layout` 正交切换 `'topbar` `40 px` 贴边微圆角顶栏 + 彩色分组头与悬停缩略图、`'sidebar` `260 px` 全高零顶栏侧栏与 `0 px` 零抖动导航锁位，或 `'minimal` 极简），支持 `< 900 px` 窄分屏浮动抽屉、内置双网页并排分屏（`|` / `s-\`）、4 宫格常驻磁贴（`x`）、彩色标签分组（`s`）、热切换三合一空间（`M S`）与暗化背景遮罩下的双栏 Omni-Switcher（`V` / `s-k`）。
 - **统一 Omnibar 与内置 SQLite**：`o` / `t` 唤起 `completing-read` 地址栏，聚合已打开标签、书签、按 frecency 排序的历史与多引擎前缀（`g`、`ddg`、`gh`、`w`、`mdn`、`b`），直接复用 Emacs 29.1+ 内置 SQLite（`browser.sqlite`，WAL 模式）。
 - **桌面浏览器 Cookie 与书签一键导入**：无需重复登录常用网站。纯 Elisp GnuTLS 实现 Chromium 加密库解密（支持 Chrome、Arc、Edge、Brave、Vivaldi、Opera，`A i` / `A s`），同时支持 Firefox `cookies.sqlite`、Netscape `cookies.txt`、Playwright `storageState.json`（`A I`）与桌面浏览器书签导入（`A B` / `A F`）。
 - **原生优先暗色（内置 MIT Dark Reader）与按需自定义网页字体**：自适应暗色引擎（`d`、`G D`、`G R`）先以九宫格亮度采样识别网站自带暗色主题并原样保留，仅对纯亮色站点启用内置 MIT Dark Reader 动态 CSS，切换零闪白，支持亮度/对比度/护眼暖色微调（`G B` / `G C` / `G S`）。网页字体变量（`egfx-browser-font-latin`、`egfx-browser-font-cjk`、`egfx-browser-font-mono-latin`、`egfx-browser-font-mono-cjk`）默认保持中性（`nil`），原样尊重站点与系统排版；按需用 `a`、`C-u a`、`G f`、`G r` 开启自定义中英文字体或 `emacs-frame` 预设，同时精确保护图标字体、Emoji、数学公式（KaTeX/MathJax）与等宽代码高亮块。
-- **无感自动焦点与 `?` 浮动菜单**：键盘焦点默认留在 Emacs，点进输入框自动切原生输入法，按 `C-z` 全键透传、`ESC` 秒退；按 `?`（或点击顶栏 `≡`）弹出居中的浮动子 frame `transient` 菜单，网页与播放中的视频绝不收缩跳动。
+- **无感自动焦点与 EGAF GPU 命令面板（`?`）**：键盘焦点默认留在 Emacs，点进输入框自动切原生输入法，按 `C-z` 全键透传、`ESC` 秒退；按 `?`（或点击 `≡`）在半透明暗化遮罩之上弹出 EGAF GPU 命令面板，内置 6 枚页面实时开关、3 栏键帽网格、原位子工作区（`s`/`M`/`A`/`G`）与 `SPC` 全量命令模糊搜索（TTY 下自动回退 `transient`）。
 - **隐私隔离、多 Profile 与原生广告拦截**：纯内存无痕标签（`? E`）、命名多 Profile 隔离（`? A`）、三端原生内容拦截（`WKContentRuleListStore` / `WebKitUserContentFilterStore` / `WebResourceRequested`，支持 EasyList/hosts 导入）、按域名记忆缩放与权限、自定义 User-Agent 与代理路由。
 - **全键盘 Link Hints、UserScripts 与阅读模式**：无阻塞前缀自由 Link Hints（`f` / `F` / `y f`）、原生 `document-start`/`document-end` 脚本样式注入与一键阅读模式（`R` / `C-u R`）。
 - **深度 Emacs 生态联动**：按正则分流 `browse-url`、原生 `bookmark.el`（`C-x r m` / `C-x r b`）、`org-mode` 链接捕获与一键 Org/Markdown 剪藏（`y o` / `y m`）、免插件 **Edit with Emacs**（`e` 拉入任意网页文本框编辑并 `C-c C-c` 回填）、PDF 导出、整页截图、原生 DevTools（`<f12>`）与 `*Browser Console*` JS REPL。
