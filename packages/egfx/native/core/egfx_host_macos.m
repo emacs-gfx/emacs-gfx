@@ -234,7 +234,24 @@ egfx_macos_restore_emacs_focus (NSView *view)
 @property (nonatomic, assign) NSInteger zOrder;
 @end
 
+static BOOL
+egfx_macos_host_is_opaque (const egfx_host_t *h)
+{
+	return h
+		&& !atomic_load_explicit(&h->destroyed, memory_order_acquire)
+		&& atomic_load_explicit(&h->visible, memory_order_acquire)
+		&& !h->last_transparent
+		&& h->last_opacity >= 0.999
+		&& h->last_corner <= 0.25
+		&& h->last_hole_count <= 0;
+}
+
 @implementation EgfxClipView
+
+- (BOOL)isOpaque
+{
+	return egfx_macos_host_is_opaque(_host);
+}
 
 - (NSView *)hitTest:(NSPoint)point
 {
@@ -713,6 +730,11 @@ egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
 
 @implementation EgfxHostView
 
+- (BOOL)isOpaque
+{
+	return egfx_macos_host_is_opaque(_host);
+}
+
 - (void)updateTrackingAreas
 {
 	[super updateTrackingAreas];
@@ -758,7 +780,12 @@ egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
 	if (srgb)
 		ml.colorspace = srgb;
 	if (@available(macOS 10.13, *)) {
-		ml.displaySyncEnabled = NO;
+		/* Keep CAMetalLayer synchronized to display VSync so QuartzCore /
+		   WindowServer never tears or drops out of direct scanout on 60 Hz
+		   Apple Silicon panels while sibling WKWebViews scroll.
+		   Triple buffering (`maximumDrawableCount = 3') with non-blocking
+		   `allowsNextDrawableTimeout = NO' prevents main-thread stalls. */
+		ml.displaySyncEnabled = YES;
 		ml.allowsNextDrawableTimeout = NO;
 	}
 	return ml;
@@ -1950,9 +1977,24 @@ egfx_host_configure (egfx_host_t *h,
 			}
 			clip_view.frame = NSMakeRect((CGFloat) vx1, clip_ay, (CGFloat) vw, (CGFloat) vh);
 			clip_view.alphaValue = (CGFloat) fmax(0.0, fmin(1.0, cfg->opacity));
+			bool is_opaque = !cfg->transparent
+				&& cfg->opacity >= 0.999
+				&& cfg->corner_radius <= 0.25
+				&& cfg->hole_count <= 0;
+			bool need_clip = !h->native_container
+				|| cfg->corner_radius > 0.25
+				|| cfg->hole_count > 0
+				|| fabs(vw - w) > 0.5
+				|| fabs(vh - hh) > 0.5;
+			if (@available(macOS 14.0, *)) {
+				BOOL want_clips = need_clip ? YES : NO;
+				if (clip_view.clipsToBounds != want_clips)
+					clip_view.clipsToBounds = want_clips;
+			}
 			if (clip_view.layer) {
-				clip_view.layer.masksToBounds = YES;
+				clip_view.layer.masksToBounds = need_clip ? YES : NO;
 				clip_view.layer.cornerRadius = (CGFloat) fmax(0.0, cfg->corner_radius);
+				clip_view.layer.opaque = is_opaque ? YES : NO;
 			}
 			if (view) {
 				view.frame = NSMakeRect((CGFloat) rel_x, (CGFloat) rel_y, (CGFloat) w, (CGFloat) hh);

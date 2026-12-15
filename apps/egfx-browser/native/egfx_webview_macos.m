@@ -3176,6 +3176,7 @@ egfx_wv_scroll_wheel (egfx_wv_t *wv, double dx, double dy, bool page,
 		if (!cg)
 			return false;
 		CGEventSetFlags(cg, 0);
+		CGEventSetIntegerValueField(cg, kCGScrollWheelEventIsContinuous, 1);
 		/* The event has no window, so AppKit reports its screen location
 		   as `locationInWindow'.  Put it at the target point in window
 		   coordinates, which is where WebKit then hit-tests.  CG locations
@@ -4093,6 +4094,7 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 	@autoreleasepool {
 		[CATransaction begin];
 		[CATransaction setDisableActions:YES];
+		BOOL draws_bg = YES;
 		if (code == 3) {
 			NSColor *darkBg = [NSColor colorWithSRGBRed:0.094 green:0.102 blue:0.106 alpha:1.0];
 			if (![wv->webview.appearance.name isEqualToString:NSAppearanceNameDarkAqua])
@@ -4102,6 +4104,7 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 				wv->webview.underPageBackgroundColor = darkBg;
 				use_under_page = YES;
 			}
+			draws_bg = use_under_page;
 			if (wv->parent_view) {
 				wv->parent_view.wantsLayer = YES;
 				wv->parent_view.layer.backgroundColor = darkBg.CGColor;
@@ -4142,6 +4145,9 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 				(void) ex;
 			}
 		}
+		wv->webview.wantsLayer = YES;
+		if (wv->webview.layer)
+			wv->webview.layer.opaque = draws_bg;
 		[CATransaction commit];
 		egfx_macos_sync_inspector_appearance(wv);
 		return true;
@@ -4245,7 +4251,7 @@ egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path)
 
 static void
 egfx_macos_take_snapshot_rect (egfx_wv_t *wv, int64_t req_id, NSString *nsPath,
-                               BOOL hasRect, CGRect rect,
+                               BOOL hasRect, CGRect rect, int maxWidthPx,
                                BOOL restoreScroll, double savedScrollX, double savedScrollY)
 {
 	if (!wv || wv->destroyed || !wv->webview)
@@ -4253,10 +4259,22 @@ egfx_macos_take_snapshot_rect (egfx_wv_t *wv, int64_t req_id, NSString *nsPath,
 	EgfxWKDelegate *del = wv->delegate;
 	NSRect origFrame = wv->webview.frame;
 	BOOL resized = NO;
+	BOOL prevParentClips = YES;
+	BOOL prevParentMasks = YES;
 	if (hasRect && (rect.size.width > origFrame.size.width + 1.0
 	                || rect.size.height > origFrame.size.height + 1.0)) {
 		/* Temporarily size WKWebView inside its clipping container so WebKit
 		   rasterizes off-screen tiles for full-page snapshots. */
+		if (wv->parent_view) {
+			if (@available(macOS 14.0, *)) {
+				prevParentClips = wv->parent_view.clipsToBounds;
+				wv->parent_view.clipsToBounds = YES;
+			}
+			if (wv->parent_view.layer) {
+				prevParentMasks = wv->parent_view.layer.masksToBounds;
+				wv->parent_view.layer.masksToBounds = YES;
+			}
+		}
 		wv->webview.frame = NSMakeRect(origFrame.origin.x, origFrame.origin.y,
 		                               MAX(origFrame.size.width, rect.size.width),
 		                               MAX(origFrame.size.height, rect.size.height));
@@ -4271,6 +4289,12 @@ egfx_macos_take_snapshot_rect (egfx_wv_t *wv, int64_t req_id, NSString *nsPath,
 		if (hasRect && rect.size.width >= 1.0 && rect.size.height >= 1.0) {
 			sc.rect = rect;
 			sc.snapshotWidth = @(rect.size.width);
+		} else if (maxWidthPx > 0) {
+			CGFloat scale = (cur->webview.window && cur->webview.window.backingScaleFactor > 0.5)
+				? cur->webview.window.backingScaleFactor : 1.0;
+			CGFloat targetPts = fmax(120.0, (CGFloat) maxWidthPx / scale);
+			if (cur->webview.bounds.size.width > targetPts)
+				sc.snapshotWidth = @(targetPts);
 		}
 		[cur->webview takeSnapshotWithConfiguration:sc
 		                          completionHandler:^(NSImage *image, NSError *error) {
@@ -4285,6 +4309,12 @@ egfx_macos_take_snapshot_rect (egfx_wv_t *wv, int64_t req_id, NSString *nsPath,
 							? p.bounds : origFrame;
 					}
 					[live->webview layoutSubtreeIfNeeded];
+					if (live->parent_view) {
+						if (@available(macOS 14.0, *))
+							live->parent_view.clipsToBounds = prevParentClips;
+						if (live->parent_view.layer)
+							live->parent_view.layer.masksToBounds = prevParentMasks;
+					}
 				}
 				if (restoreScroll) {
 					NSString *rjs = [NSString stringWithFormat:
@@ -4303,31 +4333,49 @@ egfx_macos_take_snapshot_rect (egfx_wv_t *wv, int64_t req_id, NSString *nsPath,
 				return;
 			}
 			CGImageRef cg = [image CGImageForProposedRect:NULL context:nil hints:nil];
-			NSData *png = nil;
-			if (cg) {
-				NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cg];
-				png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-			} else {
-				NSData *tiff = [image TIFFRepresentation];
-				if (tiff) {
-					NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
-					png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-				}
-			}
-			if (!png) {
+			NSData *fallbackTiff = cg ? nil : [image TIFFRepresentation];
+			if (!cg && !fallbackTiff) {
 				live->cbs.on_export_result(live->cb_ctx, req_id, false, "screenshot", cp,
-				                           "Failed to encode PNG");
+				                           "Failed to extract snapshot image");
 				return;
 			}
-			NSError *werr = nil;
-			BOOL wrote = [png writeToFile:nsPath options:NSDataWritingAtomic error:&werr];
-			if (!wrote) {
-				const char *em = werr.localizedDescription
-					? [werr.localizedDescription UTF8String] : "Failed to write PNG file";
-				live->cbs.on_export_result(live->cb_ctx, req_id, false, "screenshot", cp, em ?: "");
-				return;
-			}
-			live->cbs.on_export_result(live->cb_ctx, req_id, true, "screenshot", cp, "");
+			if (cg)
+				CGImageRetain(cg);
+			NSString *pathCopy = [nsPath copy];
+			/* Offload PNG zlib compression and atomic file I/O from the Cocoa
+			   main thread so viewport / tab-preview snapshots never stall
+			   60/120 Hz WebKit scrolling or Emacs event dispatch. */
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+				@autoreleasepool {
+					NSData *png = nil;
+					if (cg) {
+						NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cg];
+						png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+						CGImageRelease(cg);
+					} else if (fallbackTiff) {
+						NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:fallbackTiff];
+						png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+					}
+					NSError *werr = nil;
+					BOOL wrote = png
+						? [png writeToFile:pathCopy options:NSDataWritingAtomic error:&werr]
+						: NO;
+					NSString *errStr = !png ? @"Failed to encode PNG"
+						: (!wrote ? (werr.localizedDescription ?: @"Failed to write PNG file") : nil);
+					dispatch_async(dispatch_get_main_queue(), ^{
+						egfx_wv_t *fin = del.owner;
+						if (!fin || fin->destroyed || !fin->cbs.on_export_result)
+							return;
+						const char *fcp = [pathCopy UTF8String] ?: "";
+						if (errStr) {
+							const char *fem = [errStr UTF8String] ?: "Screenshot failed";
+							fin->cbs.on_export_result(fin->cb_ctx, req_id, false, "screenshot", fcp, fem);
+						} else {
+							fin->cbs.on_export_result(fin->cb_ctx, req_id, true, "screenshot", fcp, "");
+						}
+					});
+				}
+			});
 		}];
 	};
 	if (resized || restoreScroll) {
@@ -4339,7 +4387,8 @@ egfx_macos_take_snapshot_rect (egfx_wv_t *wv, int64_t req_id, NSString *nsPath,
 }
 
 bool
-egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_page)
+egfx_wv_screenshot_scaled (egfx_wv_t *wv, int64_t req_id, const char *path,
+                           bool full_page, int max_width)
 {
 	if (!wv || wv->destroyed || !wv->webview || !path || !path[0])
 		return false;
@@ -4349,7 +4398,8 @@ egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_p
 			return false;
 		egfx_macos_ensure_parent_dir(nsPath);
 		if (!full_page) {
-			egfx_macos_take_snapshot_rect(wv, req_id, nsPath, NO, CGRectNull, NO, 0.0, 0.0);
+			egfx_macos_take_snapshot_rect(wv, req_id, nsPath, NO, CGRectNull,
+			                              max_width, NO, 0.0, 0.0);
 			return true;
 		}
 		EgfxWKDelegate *del = wv->delegate;
@@ -4394,10 +4444,16 @@ egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_p
 			if (h > 16384.0) h = 16384.0;
 			BOOL scrolled = (fabs(sx) >= 0.5 || fabs(sy) >= 0.5);
 			egfx_macos_take_snapshot_rect(live, req_id, nsPath, YES, CGRectMake(0, 0, w, h),
-			                              scrolled, sx, sy);
+			                              0, scrolled, sx, sy);
 		}];
 		return true;
 	}
+}
+
+bool
+egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_page)
+{
+	return egfx_wv_screenshot_scaled(wv, req_id, path, full_page, 0);
 }
 
 static uint64_t

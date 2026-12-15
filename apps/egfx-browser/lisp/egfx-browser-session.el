@@ -219,6 +219,12 @@ isolated remote workspaces."
 (defconst egfx-browser--checkpoint-debounce-sec 0.15
   "Debounce interval in seconds for coalescing continuous WAL checkpoints.")
 
+(defconst egfx-browser--scroll-checkpoint-debounce-sec 1.2
+  "Trailing quiet-period interval in seconds before flushing scroll checkpoints.")
+
+(defvar egfx-browser--last-lease-refresh-time 0.0
+  "Timestamp (`float-time') of last `egfx-browser--refresh-lease' write.")
+
 (defconst egfx-browser--lease-heartbeat-sec 10.0
   "Heartbeat interval in seconds for refreshing `client_leases'.")
 
@@ -317,6 +323,7 @@ isolated remote workspaces."
   "Write or refresh this Emacs instance's lease in `client_leases'."
   (when (or (not noninteractive) egfx-browser--force-continuous-autosave)
     (when egfx-browser--active-session-id
+      (setq egfx-browser--last-lease-refresh-time (float-time))
       (ignore-errors
         (egfx-browser--store-v4-upsert-lease
          (egfx-browser--client-id)
@@ -449,7 +456,8 @@ wipes the session."
           (egfx-browser--store-groups-sync sid groups)
           (egfx-browser--store-v4-sync-tabs
            sid entries act-tid scope (or (cdr proj-pair) "")))
-        (egfx-browser--refresh-lease)
+        (when (>= (- (float-time) egfx-browser--last-lease-refresh-time) 5.0)
+          (egfx-browser--refresh-lease))
         (when (fboundp 'egfx-browser--client-on-session-flushed)
           (ignore-errors (egfx-browser--client-on-session-flushed sid entries)))
         (when (fboundp 'egaf-mesh-refresh)
@@ -458,19 +466,32 @@ wipes the session."
               (run-at-time 0.04 nil #'egaf-mesh-refresh mb))))))
     (length entries)))
 
-(defun egfx-browser--session-mark-dirty (&optional immediate)
-  "Schedule a coalesced WAL checkpoint flush (or flush now if IMMEDIATE)."
+(defun egfx-browser--session-mark-dirty (&optional immediate trailing-delay)
+  "Schedule a coalesced WAL checkpoint flush (or flush now if IMMEDIATE).
+When TRAILING-DELAY is a positive number, reschedules the pending timer to
+fire after TRAILING-DELAY seconds of quiet so continuous scroll/SPA updates
+never trigger synchronous SQLite commits mid-scroll."
   (when (egfx-browser--continuous-autosave-active-p)
     (egfx-browser--active-session t)
-    (if immediate
-        (egfx-browser--session-flush-now)
-      (unless (timerp egfx-browser--session-dirty-timer)
-        (setq egfx-browser--session-dirty-timer
-              (run-at-time egfx-browser--checkpoint-debounce-sec nil
-                           (lambda ()
-                             (setq egfx-browser--session-dirty-timer nil)
-                             (when (egfx-browser--continuous-autosave-active-p)
-                               (egfx-browser--session-flush-now)))))))))
+    (cond
+     (immediate
+      (egfx-browser--session-flush-now))
+     ((and (numberp trailing-delay) (> trailing-delay 0))
+      (when (timerp egfx-browser--session-dirty-timer)
+        (cancel-timer egfx-browser--session-dirty-timer))
+      (setq egfx-browser--session-dirty-timer
+            (run-at-time trailing-delay nil
+                         (lambda ()
+                           (setq egfx-browser--session-dirty-timer nil)
+                           (when (egfx-browser--continuous-autosave-active-p)
+                             (egfx-browser--session-flush-now))))))
+     ((not (timerp egfx-browser--session-dirty-timer))
+      (setq egfx-browser--session-dirty-timer
+            (run-at-time egfx-browser--checkpoint-debounce-sec nil
+                         (lambda ()
+                           (setq egfx-browser--session-dirty-timer nil)
+                           (when (egfx-browser--continuous-autosave-active-p)
+                             (egfx-browser--session-flush-now)))))))))
 
 (defun egfx-browser--capture-live-checkpoint (buffer &optional callback)
   "Capture scroll, media time, and optional form drafts from BUFFER's WebView.

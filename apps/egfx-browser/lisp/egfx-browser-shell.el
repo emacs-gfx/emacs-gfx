@@ -799,40 +799,52 @@ Returns plist with `:mode' (`topbar', `sidebar', `drawer', or `none'),
     (when (and p (file-readable-p p) (> (or (file-attribute-size (file-attributes p)) 0) 64))
       p)))
 
+(defvar egfx-browser--last-scroll-activity-time 0.0
+  "Timestamp (`float-time') of the latest web page scroll activity.")
+
+(declare-function egfx-browser--screenshot-to-file "egfx-browser-devtools"
+                  (file full-page callback &optional max-width))
+
 (defun egfx-browser--shell-capture-thumb (buf)
-  "Asynchronously capture a viewport PNG thumbnail for live non-private BUF."
+  "Asynchronously capture a 360px PNG thumbnail for live non-private BUF.
+Defers capture while BUF is loading or actively scrolling so WebKit snapshots
+never compete with 60/120 Hz scroll compositing."
   (when (and (not noninteractive)
              (buffer-live-p buf)
              (not (buffer-local-value 'egfx-browser--private buf))
              (egfx-browser--canvas-of buf))
-    (let* ((tid (egfx-browser--ensure-tab-id buf))
-           (path (egfx-browser--shell-thumb-path tid))
-           (url (or (buffer-local-value 'egfx-browser--url buf) "")))
-      (when (and path
-                 (not (string-empty-p url))
-                 (not (string= url "about:blank")))
-        (ignore-errors
-          (let ((dir (file-name-directory path)))
-            (unless (file-directory-p dir)
-              (make-directory dir t)
-              (set-file-modes dir #o700))))
-        (with-current-buffer buf
-          (when (and (egfx-browser--canvas-of buf)
-                     (fboundp 'egfx-browser-screenshot))
-            (ignore-errors
-              (egfx-browser-screenshot
-               path nil
-               (lambda (ok _out-path _err)
-                 (when (and ok (file-exists-p path))
-                   (ignore-errors (set-file-modes path #o600))
-                   (when (and egfx-browser--preview-frame
-                              (frame-live-p egfx-browser--preview-frame)
-                              (frame-visible-p egfx-browser--preview-frame)
-                              (egaf-live-p egfx-browser--preview-app))
-                     (egaf-update egfx-browser--preview-app :rev #'1+))
-                   (when (and egfx-browser--omni-open-p
-                              (egaf-live-p egfx-browser--omni-app))
-                     (egaf-update egfx-browser--omni-app :rev #'1+))))))))))))
+    (if (or (buffer-local-value 'egfx-browser--loading buf)
+            (< (- (float-time) egfx-browser--last-scroll-activity-time) 0.9))
+        (egfx-browser--shell-schedule-thumb buf 0.95)
+      (let* ((tid (egfx-browser--ensure-tab-id buf))
+             (path (egfx-browser--shell-thumb-path tid))
+             (url (or (buffer-local-value 'egfx-browser--url buf) "")))
+        (when (and path
+                   (not (string-empty-p url))
+                   (not (string= url "about:blank")))
+          (ignore-errors
+            (let ((dir (file-name-directory path)))
+              (unless (file-directory-p dir)
+                (make-directory dir t)
+                (set-file-modes dir #o700))))
+          (with-current-buffer buf
+            (when (and (egfx-browser--canvas-of buf)
+                       (fboundp 'egfx-browser--screenshot-to-file))
+              (ignore-errors
+                (egfx-browser--screenshot-to-file
+                 path nil
+                 (lambda (ok _out-path _err)
+                   (when (and ok (file-exists-p path))
+                     (ignore-errors (set-file-modes path #o600))
+                     (when (and egfx-browser--preview-frame
+                                (frame-live-p egfx-browser--preview-frame)
+                                (frame-visible-p egfx-browser--preview-frame)
+                                (egaf-live-p egfx-browser--preview-app))
+                       (egaf-update egfx-browser--preview-app :rev #'1+))
+                     (when (and egfx-browser--omni-open-p
+                                (egaf-live-p egfx-browser--omni-app))
+                       (egaf-update egfx-browser--omni-app :rev #'1+))))
+                 360)))))))))
 
 (defun egfx-browser--shell-schedule-thumb (buf &optional delay)
   "Schedule a debounced async thumbnail capture for BUF after DELAY seconds."
@@ -840,7 +852,7 @@ Returns plist with `:mode' (`topbar', `sidebar', `drawer', or `none'),
     (when-let* ((old (gethash buf egfx-browser--thumb-timers)))
       (when (timerp old) (cancel-timer old)))
     (puthash buf
-             (run-at-time (or delay 0.55) nil
+             (run-at-time (or delay 0.75) nil
                           (lambda ()
                             (remhash buf egfx-browser--thumb-timers)
                             (egfx-browser--shell-capture-thumb buf)))
@@ -3170,8 +3182,9 @@ when the sidebar renders the padlock inline inside the address box)."
                     (egaf-update egfx-browser--drawer-app :rev #'1+))
                   (when (and egfx-browser--omni-open-p (egaf-live-p egfx-browser--omni-app))
                     (egaf-update egfx-browser--omni-app :rev #'1+)))
-              (egfx-browser--shell-bump)
-              (ignore-errors (egaf-refresh app)))))))))
+              ;; `egfx-browser--shell-bump' already flushes `app' once via
+              ;; `egaf-update'; do not call `egaf-refresh' a second time!
+              (egfx-browser--shell-bump))))))))
 
 (defun egfx-browser--shell-sync (&optional immediate)
   "Coalesce or immediately execute EGAF shell & WebView synchronization."

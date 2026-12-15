@@ -1229,7 +1229,10 @@ wv_prov_call (void *user, const char *method,
 			return false;
 		}
 		bool full_page = nargs >= 3 ? val_to_bool(&args[2]) : false;
-		bool ok = egfx_wv_screenshot(p->wv, req_id, path, full_page);
+		int max_width = nargs >= 4 ? (int) val_to_int64(&args[3], 0) : 0;
+		bool ok = (max_width > 0)
+			? egfx_wv_screenshot_scaled(p->wv, req_id, path, full_page, max_width)
+			: egfx_wv_screenshot(p->wv, req_id, path, full_page);
 		free(tmp);
 		*out_result = mk_bool(ok);
 		return true;

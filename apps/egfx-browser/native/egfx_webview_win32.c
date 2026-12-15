@@ -5128,6 +5128,14 @@ static const wv2_snap_vtbl_t g_snap_vtbl = {
 };
 
 bool
+egfx_wv_screenshot_scaled (egfx_wv_t *wv, int64_t req_id, const char *path,
+                           bool full_page, int max_width)
+{
+	(void) max_width;
+	return egfx_wv_screenshot(wv, req_id, path, full_page);
+}
+
+bool
 egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_page)
 {
 	(void) full_page;

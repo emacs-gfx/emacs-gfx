@@ -46,6 +46,18 @@
 (defvar egfx--post-attach-sync-timer nil
   "Coalesced short-delay timer running a follow-up sync after native attach.")
 
+(defvar egfx--sync-batch-active nil
+  "Non-nil inside `egfx--sync-pass' when lazy native batching is available.")
+
+(defvar egfx--sync-batch-opened nil
+  "Non-nil once `egfx--native-sync-batch-begin' has opened in current pass.")
+
+(defsubst egfx--ensure-native-sync-batch ()
+  "Lazily open the native `CATransaction' batch before the first configure call."
+  (when (and egfx--sync-batch-active (not egfx--sync-batch-opened))
+    (setq egfx--sync-batch-opened t)
+    (egfx--native-sync-batch-begin)))
+
 (defmacro egfx-with-sync-inhibited (&rest body)
   "Execute BODY while coalescing all `egfx--sync' triggers into a single pass.
 Nested calls are supported.  If any sync trigger arrives while BODY runs,
@@ -120,6 +132,7 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
   (unless (eq (egfx-surface-last-configure-key surface) 'hidden)
     (when-let* ((h (egfx-surface-native-handle surface)))
       (when (fboundp 'egfx--native-surface-configure)
+        (egfx--ensure-native-sync-batch)
         (egfx--native-surface-configure
          h nil "" 0.0 0.0 0.0 0.0 nil
          0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 nil)
@@ -206,6 +219,7 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
                        (cfg-key (list fg x y w h cx cy cw ch
                                       trans opac cr zi pm km pac fps bg holes fit flt rhi)))
                   (unless (equal cfg-key (egfx-surface-last-configure-key surface))
+                    (egfx--ensure-native-sync-batch)
                     (when (if has-33
                               (egfx--native-surface-configure
                                handle
@@ -228,10 +242,9 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
 
 (defun egfx--sync-pass (target)
   "Execute one synchronization pass for TARGET (surface, buffer, window, or all)."
-  (let ((batched (and (fboundp 'egfx--native-sync-batch-begin)
-                      (fboundp 'egfx--native-sync-batch-end))))
-    (when batched
-      (egfx--native-sync-batch-begin))
+  (let ((egfx--sync-batch-active (and (fboundp 'egfx--native-sync-batch-begin)
+                                      (fboundp 'egfx--native-sync-batch-end)))
+        (egfx--sync-batch-opened nil))
     (unwind-protect
         (cond
          ((egfx-surface-p target)
@@ -251,7 +264,7 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
           (dolist (s (copy-sequence egfx--surfaces))
             (when (egfx-surface-anchor s)
               (ignore-errors (egfx--sync-one s))))))
-      (when batched
+      (when egfx--sync-batch-opened
         (egfx--native-sync-batch-end)))))
 
 (defun egfx--sync (&optional target)

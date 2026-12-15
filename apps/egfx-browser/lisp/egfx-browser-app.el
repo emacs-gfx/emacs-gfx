@@ -229,6 +229,9 @@ is unavailable or blocked by browser user-gesture policy."
 (defvar egfx-browser--live-buffers nil
   "Tracked list of live `egfx-browser-mode' buffers for O(1) hook checks.")
 
+(defvar egfx-browser--last-scroll-activity-time 0.0
+  "Timestamp (`float-time') of the latest web page scroll activity.")
+
 (defvar-local egfx-browser--canvas nil
   "Live `egfx-canvas' hosting the native WebView for this buffer.")
 
@@ -2147,6 +2150,7 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
                                          :profile-name egfx-browser--profile-name
                                          :parent-buffer (current-buffer)))))
    ((string-prefix-p "egfx:scroll:" msg)
+    (setq egfx-browser--last-scroll-activity-time (float-time))
     (let* ((parts (split-string (substring msg 12) ":"))
            (sx (and (car parts) (string-to-number (car parts))))
            (sy (and (nth 1 parts) (string-to-number (nth 1 parts))))
@@ -2160,7 +2164,8 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
               egfx-browser--scroll-y (round sy))
         (when (and (numberp rat) (>= rat 0.0) (<= rat 1.0))
           (setq egfx-browser--scroll-ratio (float rat)))
-        (egfx-browser--session-mark-dirty))))
+        (egfx-browser--session-mark-dirty
+         nil egfx-browser--scroll-checkpoint-debounce-sec))))
    ((string-prefix-p "egfx:ckpt:" msg)
     (let ((parsed (ignore-errors
                     (json-parse-string (substring msg 10)
@@ -2228,7 +2233,11 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
          (let ((u (plist-get ev :url))
                (loading (and (plist-get ev :loading) t))
                (was-loading egfx-browser--loading)
-               (url-changed nil))
+               (prev-can-back egfx-browser--can-back)
+               (prev-can-fwd egfx-browser--can-forward)
+               (prev-buf-name (buffer-name))
+               (url-changed nil)
+               (in-doc-spa-p nil))
            (cond
             (egfx-browser--error-page-active
              (when (and (stringp u)
@@ -2248,15 +2257,29 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
              (unless (string= u "about:blank")
                (let* ((prev-u egfx-browser--url)
                       (changed (not (equal u prev-u)))
+                      (same-doc-spa
+                       (and changed
+                            (not loading)
+                            (not was-loading)
+                            (stringp prev-u)
+                            (not (string-empty-p prev-u))
+                            (not (string= prev-u "about:blank"))
+                            (not (and (fboundp 'egfx-browser--start-page-url-p)
+                                      (egfx-browser--start-page-url-p prev-u)))
+                            (equal (egfx-browser--origin-of u)
+                                   (egfx-browser--origin-of prev-u))))
                       (base-changed
                        (and changed
+                            (not same-doc-spa)
                             (not (equal (car (split-string (or u "") "#"))
                                         (car (split-string (or prev-u "") "#")))))))
                  (setq url-changed changed
+                       in-doc-spa-p same-doc-spa
                        egfx-browser--url u
                        egfx-browser--last-error nil
-                       egfx-browser--error-url nil
-                       egfx-browser--hover-url nil)
+                       egfx-browser--error-url nil)
+                 (unless same-doc-spa
+                   (setq egfx-browser--hover-url nil))
                  (when base-changed
                    (egfx-browser--flush-pending-callbacks "Navigation interrupted")
                    (setq egfx-browser--clip-engine-ready nil
@@ -2274,7 +2297,16 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
                    (egfx-browser--hints-clear-overlay (current-buffer))
                    (when (and egfx-browser-auto-focus egfx-browser--web-focused)
                      (egfx-browser--release-web-focus)))
-                 (egfx-browser--record-navigation u egfx-browser--title)))))
+                 (if (and same-doc-spa
+                          (< (- (float-time) egfx-browser--last-scroll-activity-time) 1.2))
+                     ;; Scroll-spy `history.replaceState' (e.g. Discourse post
+                     ;; URL updates while scrolling): update top entry in-place
+                     ;; without synchronous SQLite history commits mid-scroll.
+                     (progn
+                       (setq egfx-browser--last-recorded-url u)
+                       (when egfx-browser--tab-history
+                         (plist-put (car egfx-browser--tab-history) :url u)))
+                   (egfx-browser--record-navigation u egfx-browser--title))))))
            (when (and loading (not was-loading))
              (setq egfx-browser--clip-engine-ready nil
                    egfx-browser--io-bus-ready nil))
@@ -2300,6 +2332,7 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
                                                  (consp egfx-browser--virtual-fwd-history))))
            (when (and (not loading) egfx-browser--canvas
                       (not egfx-browser--error-page-active)
+                      (not in-doc-spa-p)
                       (or was-loading url-changed))
              (egfx-browser--enhance-sync-buffer (current-buffer) t)
              (let ((hydrating
@@ -2342,16 +2375,23 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
                      (when (or (> sx 0) (> sy 0))
                        (egfx-browser-eval-js (format "window.scrollTo(%d, %d);" sx sy))))))))
            (when (or url-changed (and (not loading) was-loading))
-             (egfx-browser--session-mark-dirty)
+             (egfx-browser--session-mark-dirty
+              nil (when in-doc-spa-p egfx-browser--scroll-checkpoint-debounce-sec))
              (when (and (not loading)
+                        (not in-doc-spa-p)
                         (not egfx-browser--private)
                         (fboundp 'egfx-browser--shell-schedule-thumb))
-               (egfx-browser--shell-schedule-thumb (current-buffer) 0.35)))
-           (when url-changed
+               (egfx-browser--shell-schedule-thumb (current-buffer) 0.75)))
+           (when (and url-changed (not in-doc-spa-p))
              (egfx-browser--butler-reconcile-auto-stacks (current-buffer)))
            (egfx-browser--update-buffer-name)
-           (egfx-browser--refresh-chrome)
-           (egfx-browser--tabs-schedule-refresh)))
+           (when (or (not in-doc-spa-p)
+                     header-line-format
+                     (not (eq prev-can-back egfx-browser--can-back))
+                     (not (eq prev-can-fwd egfx-browser--can-forward))
+                     (not (equal prev-buf-name (buffer-name))))
+             (egfx-browser--refresh-chrome)
+             (egfx-browser--tabs-schedule-refresh))))
         ('title-changed
          (let ((ttl (or (plist-get ev :title) "")))
            (setq egfx-browser--title ttl)
@@ -3337,8 +3377,17 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
                          (egfx-browser--refresh-all-chrome)
                          (egfx-browser--tabs-refresh-buffer))))))
 
+(defun egfx-browser--enforce-no-cursor (&optional _win)
+  "Keep Emacs buffer cursor hidden behind WebView even if modal modes override it."
+  (when (derived-mode-p 'egfx-browser-mode)
+    (when cursor-type
+      (setq-local cursor-type nil))
+    (when cursor-in-non-selected-windows
+      (setq-local cursor-in-non-selected-windows nil))))
+
 (defun egfx-browser--on-post-command ()
-  "Auto-clear transient echo-area messages displayed in `egfx-browser-mode'."
+  "Auto-clear transient echo-area messages and keep hidden cursor disabled."
+  (egfx-browser--enforce-no-cursor)
   (egfx-browser--maybe-schedule-current-echo))
 
 (define-derived-mode egfx-browser-mode special-mode "Browser"
@@ -3351,7 +3400,10 @@ or click outside an input to return seamlessly, or press `C-z' for explicit
 raw-key passthrough."
   (setq-local buffer-read-only t)
   (use-local-map (egfx-browser--active-mode-map))
-  (setq-local cursor-type nil)
+  (setq-local cursor-type nil
+              cursor-in-non-selected-windows nil)
+  (add-hook 'after-change-major-mode-hook #'egfx-browser--enforce-no-cursor 95 t)
+  (add-hook 'pre-redisplay-functions #'egfx-browser--enforce-no-cursor nil t)
   (setq-local truncate-lines t)
   (setq-local egfx-browser--show-header-line (and egfx-browser-show-chrome t))
   (setq-local header-line-format
@@ -4584,6 +4636,7 @@ WebKit's composited overflow scrollers unpainted (their text vanishes),
 while a wheel event scrolls like the mouse.  Return nil where the native
 module lacks wheel injection."
   (when (egfx-browser--native-scroll-supported-p)
+    (setq egfx-browser--last-scroll-activity-time (float-time))
     (ignore-errors
       (apply #'egfx-browser--call egfx-browser--canvas 'scroll-wheel dx dy
              (cond (point (list (and page t) (car point) (cdr point)))

@@ -154,6 +154,28 @@ When CALLBACK is non-nil, calls `(funcall CALLBACK OK PATH ERROR)' on finish."
       (message "Exporting PDF to %s..." dest))
     id))
 
+(defun egfx-browser--screenshot-to-file (file full-page callback &optional max-width)
+  "Internal screenshot worker supporting optional integer MAX-WIDTH downscaling."
+  (egfx-browser--ensure-buffer)
+  (unless egfx-browser--canvas
+    (user-error "No live WebView in current buffer"))
+  (let* ((dest (expand-file-name (or file (egfx-browser--export-default-file "png"))))
+         (id (egfx-browser--register-export-cb callback))
+         (ok (if (and (integerp max-width) (> max-width 0))
+                 (or (ignore-errors
+                       (egfx-browser--call egfx-browser--canvas
+                                           'screenshot id dest (and full-page t)
+                                           max-width))
+                     (egfx-browser--call egfx-browser--canvas
+                                         'screenshot id dest (and full-page t)))
+               (egfx-browser--call egfx-browser--canvas
+                                   'screenshot id dest (and full-page t)))))
+    (unless ok
+      (when (hash-table-p egfx-browser--export-callbacks)
+        (remhash id egfx-browser--export-callbacks))
+      (user-error "Native screenshot is unavailable on this backend"))
+    id))
+
 (defun egfx-browser-screenshot (&optional file full-page callback)
   "Save a PNG screenshot of the current `egfx-browser' page to FILE.
 With prefix arg FULL-PAGE, capture the entire document height where supported.
@@ -168,15 +190,8 @@ When CALLBACK is non-nil, calls `(funcall CALLBACK OK PATH ERROR)' on finish."
                              (file-name-directory def) def nil
                              (file-name-nondirectory def))
              (and current-prefix-arg t)))))
-  (egfx-browser--ensure-buffer)
-  (unless egfx-browser--canvas
-    (user-error "No live WebView in current buffer"))
   (let* ((dest (expand-file-name (or file (egfx-browser--export-default-file "png"))))
-         (id (egfx-browser--register-export-cb callback)))
-    (unless (egfx-browser--call egfx-browser--canvas 'screenshot id dest (and full-page t))
-      (when (hash-table-p egfx-browser--export-callbacks)
-        (remhash id egfx-browser--export-callbacks))
-      (user-error "Native screenshot is unavailable on this backend"))
+         (id (egfx-browser--screenshot-to-file dest full-page callback)))
     (when (called-interactively-p 'any)
       (message "Capturing %s screenshot to %s..."
                (if full-page "full-page" "viewport") dest))

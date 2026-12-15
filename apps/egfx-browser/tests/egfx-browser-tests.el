@@ -6914,5 +6914,46 @@ orthogonal 4-variable config + aliases, and EGAF GPU Command Palette."
             (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers t)))
             (egfx-browser--shell-teardown-if-idle)))))))
 
+(ert-deftest egfx-browser-test-scroll-spa-replace-state-and-cursor-suppression ()
+  "Verify scroll-spy `replaceState' skips mid-scroll teardown/JS/SQLite churn
+and buffer-local hooks keep `cursor-type' nil even after modal-mode overrides."
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      (let ((buf (egfx-browser-open "https://emacs-china.org/t/egfx-browser-emacs/32244/16")))
+        (unwind-protect
+            (with-current-buffer buf
+              ;; Complete initial document load
+              (funcall emit buf '(:type nav-changed
+                                  :url "https://emacs-china.org/t/egfx-browser-emacs/32244/16"
+                                  :loading nil :progress 1.0 :can-back nil :can-forward nil))
+              (funcall emit buf '(:type title-changed :title "egfx-browser Showcase"))
+              ;; Simulate active user selection + scroll activity
+              (setq egfx-browser--selection-active t
+                    egfx-browser--clip-engine-ready t
+                    egfx-browser--io-bus-ready t)
+              (funcall emit buf '(:type web-message :message "egfx:scroll:0:640:0.1850"))
+              (setq calls nil)
+              ;; Same-origin in-document SPA `history.replaceState' while scrolling
+              (funcall emit buf '(:type nav-changed
+                                  :url "https://emacs-china.org/t/egfx-browser-emacs/32244/17"
+                                  :loading nil :progress 1.0 :can-back nil :can-forward nil))
+              (should (equal egfx-browser--url
+                             "https://emacs-china.org/t/egfx-browser-emacs/32244/17"))
+              (should (equal (plist-get (car egfx-browser--tab-history) :url)
+                             "https://emacs-china.org/t/egfx-browser-emacs/32244/17"))
+              ;; Live DOM state must NOT be torn down and zero mid-scroll JS re-injected
+              (should egfx-browser--selection-active)
+              (should egfx-browser--clip-engine-ready)
+              (should egfx-browser--io-bus-ready)
+              (should-not (cl-some (lambda (c) (eq (nth 1 c) 'eval-js)) calls))
+              ;; Simulate a global modal minor mode overwriting `cursor-type' to `bar'
+              (setq-local cursor-type 'bar
+                          cursor-in-non-selected-windows t)
+              (run-hook-with-args 'pre-redisplay-functions (selected-window))
+              (should-not cursor-type)
+              (should-not cursor-in-non-selected-windows))
+          (when (buffer-live-p buf)
+            (kill-buffer buf)))))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here
