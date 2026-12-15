@@ -930,6 +930,30 @@ Uses native GPU `:arc' + solid `:triangle' arrowhead (zero segmented kinks)."
                      (list :circle :cx 8.0 :cy 8.0 :r 1.2 :fill color)
                      (list :circle :cx 12.5 :cy 8.0 :r 1.2 :fill color))))))
 
+(defun egfx-browser--group-tone (gcol dark-p)
+  "Return contrast-tuned accent tone for group color GCOL under DARK-P."
+  (if dark-p
+      gcol
+    (egfx-browser--color-blend gcol "#000000" 0.24)))
+
+(defun egfx-browser--vec-folder (stroke fill open-p &optional size)
+  "Render a crisp pixel-aligned folder icon in STROKE / FILL.
+When OPEN-P is non-nil, renders an open-pocket folder silhouette."
+  (let ((sz (float (or size 15.0))))
+    (egaf-vector
+     :width sz :height sz :view-box '(0 0 16 16) :dom-ignore t
+     :render
+     (lambda (_w _h)
+       (if open-p
+           (list (list :rect :x 1.75 :y 2.75 :w 5.5 :h 2.6 :radius 0.9 :fill stroke)
+                 (list :rect :x 1.75 :y 4.5 :w 12.5 :h 8.75 :radius 1.75
+                       :stroke stroke :line-width 1.2)
+                 (list :rect :x 1.75 :y 6.8 :w 12.5 :h 6.45 :radius 1.6
+                       :fill fill :stroke stroke :line-width 1.3))
+         (list (list :rect :x 1.75 :y 2.75 :w 5.5 :h 2.8 :radius 0.9 :fill stroke)
+               (list :rect :x 1.75 :y 4.7 :w 12.5 :h 8.55 :radius 1.75
+                     :fill fill :stroke stroke :line-width 1.3)))))))
+
 (defun egfx-browser--vec-menu (color)
   "Render razor-sharp 1:1 three-bar `≡' Menu vector icon in COLOR."
   (egaf-vector
@@ -2485,6 +2509,151 @@ when the sidebar renders the padlock inline inside the address box)."
 ;; Declarative EGAF 260px Full-Height Sidebar & Floating Drawer Renderer
 ;; ---------------------------------------------------------------------------
 
+(egaf-defcomponent egfx-browser--sb-tab-row
+    (&key key app buf in-drawer is-act is-sec is-dragging
+          tid burl bstart-p bpriv ttl host audio muted susp nhuman
+          base-px st elev-bg hov-bg accent warn-col ok-col fg fg-sec fg-mut)
+  "Sidebar tab row with local hover-isolated close button (0px jitter)."
+  (let* ((hov-sig (egaf-use-signal :hov nil))
+         (hovered (egaf-sig-get hov-sig))
+         (row-id (intern (format "sb-tab-%s" tid)))
+         (cls-id (intern (format "sb-close-%s" tid)))
+         (mut-id (intern (format "sb-mute-%s" tid)))
+         (close-op (cond (hovered 1.0)
+                         (is-act 0.55)
+                         (t 0.0))))
+    (egaf-hstack
+     :key (or key row-id) :id row-id
+     :width 'fill :height 36.0 :padding '(0 6 0 8)
+     :gap 8.0 :radius 4.0 :align 'center :overflow 'hidden :cursor 'pointer
+     :bg (cond (is-dragging 'transparent)
+               (is-act elev-bg)
+               (is-sec (egaf-color-alpha accent 0.10))
+               (t 'transparent))
+     :border (list 1.0
+                   (cond
+                    (is-dragging 'transparent)
+                    (is-act (egaf-style-get st :border))
+                    (is-sec (egaf-color-alpha accent 0.28))
+                    (t 'transparent)))
+     :hover (unless (or is-act is-dragging) (list :bg hov-bg))
+     :on-hover (lambda (ev)
+                 (egaf-sig-set hov-sig (eq (plist-get ev :type) 'hover-enter)))
+     :on-pointer-up
+     (lambda (ev)
+       (when (eq (plist-get ev :button) 'right)
+         (egaf-stop-propagation ev)
+         (egfx-browser--shell-tab-context-menu buf)))
+     :on-drag
+     (lambda (ev)
+       (egfx-browser--shell-handle-tab-drag app 'y buf row-id ev))
+     :on-click
+     (lambda (ev)
+       (if (eq (plist-get ev :button) 'middle)
+           (egfx-browser--shell-call-in-browser
+            (lambda () (egfx-browser--close-buffer buf)))
+         (egfx-browser--shell-activate-tab buf in-drawer)))
+     (unless is-dragging
+       (list
+        (if nhuman
+            (egaf-box :width 8.0 :height 8.0 :radius 2.0 :bg warn-col :flex-shrink 0.0)
+          (egfx-browser--shell-favicon burl st bpriv buf 16.0))
+        (egaf-vstack :flex 1.0 :gap 1.0 :overflow 'hidden
+          (egaf-text ttl :size (- base-px 0.5)
+                     :weight (if is-act 'semibold 'normal)
+                     :color (cond (is-act fg) (susp fg-mut) (t fg-sec))
+                     :ellipsis t)
+          (egaf-text (cond (is-sec (concat "Split · " (if bstart-p "Start Page" host)))
+                           (bstart-p "Start Page")
+                           (susp (if (string-empty-p host) "Suspended · 0 MB" (concat host " · Suspended")))
+                           (t host))
+                     :size (- base-px 2.5) :color fg-mut :ellipsis t))
+        (when (or audio muted)
+          (egaf-box :key mut-id :id mut-id
+                    :width 24.0 :height 24.0 :radius 3.0 :align 'center :justify 'center
+                    :flex-shrink 0.0 :hover (list :bg hov-bg)
+                    :on-click (lambda (ev)
+                                (egaf-stop-propagation ev)
+                                (egfx-browser-toggle-mute-buffer buf))
+            (egfx-browser--vec-speaker (if muted fg-mut ok-col) muted t)))
+        (egaf-box :key cls-id :id cls-id
+                  :width 20.0 :height 20.0 :radius 3.0 :align 'center :justify 'center
+                  :flex-shrink 0.0 :opacity close-op
+                  :hover (list :bg (egaf-color-alpha (egaf-style-get st :danger) 0.22))
+                  :on-click (lambda (ev)
+                              (egaf-stop-propagation ev)
+                              (egfx-browser--shell-call-in-browser
+                               (lambda () (egfx-browser--close-buffer buf))))
+          (egfx-browser--vec-stop (if hovered fg fg-sec) 11.5)))))))
+
+(egaf-defcomponent egfx-browser--sb-group-header
+    (&key key gid gtitle gtone gfill count collapsed dark-p
+          base-px surf2 hov-bg fg fg-sec fg-mut)
+  "Quiet folder-tree group header row with hover-revealed `+` / `⋯` actions."
+  (let* ((hov-sig (egaf-use-signal :hov nil))
+         (hovered (egaf-sig-get hov-sig))
+         (ghdr-id (intern (format "sb-grp-%s" gid)))
+         (gnew-id (intern (format "sb-grp-new-%s" gid)))
+         (gmenu-id (intern (format "sb-grp-menu-%s" gid))))
+    (egaf-hstack
+     :key (or key ghdr-id) :id ghdr-id
+     :width 'fill :height 30.0 :padding '(0 5 0 6) :gap 6.0
+     :radius 4.0 :align 'center :cursor 'pointer
+     :bg 'transparent
+     :hover (list :bg hov-bg)
+     :on-hover (lambda (ev)
+                 (egaf-sig-set hov-sig (eq (plist-get ev :type) 'hover-enter)))
+     :on-pointer-up (lambda (ev)
+                      (when (eq (plist-get ev :button) 'right)
+                        (egaf-stop-propagation ev)
+                        (egfx-browser--shell-group-context-menu gid)))
+     :on-click (lambda (_e)
+                 (egfx-browser--shell-call-in-browser
+                  (lambda () (egfx-browser-group-toggle-collapse gid))))
+     ;; Fixed 12px chevron cell -> center sits at x=12px, aligned with tree guide below
+     (egaf-box :width 12.0 :height 16.0 :align 'center :justify 'center :flex-shrink 0.0
+       (egaf-icon (if collapsed 'chevron-right 'chevron-down)
+                  :size 9.0 :color (if hovered fg-sec fg-mut)))
+     ;; Crisp color-coded vector folder icon (open vs closed, zero neon brick!)
+     (egfx-browser--vec-folder gtone gfill (not collapsed) 15.0)
+     ;; Calm legible group name
+     (egaf-text gtitle :size (- base-px 1.0)
+                :weight (if collapsed 'medium 'semibold)
+                :color (if (or hovered (not collapsed)) fg fg-sec)
+                :flex 1.0 :ellipsis t)
+     ;; Zero-jitter right action slot: quiet count at rest <-> `+` / `⋯` on hover
+     (egaf-zstack :width 42.0 :height 22.0 :flex-shrink 0.0
+       (egaf-hstack :width 'fill :height 'fill :align 'center :justify 'end
+                    :padding '(0 3 0 0) :pointer-events 'none
+                    :opacity (if hovered 0.0 1.0)
+         (if collapsed
+             (egaf-box :height 17.0 :min-width 18.0 :padding '(0 5) :radius 3.0
+                       :align 'center :justify 'center
+                       :bg (egaf-color-alpha gtone (if dark-p 0.14 0.10))
+               (egaf-text (format "%d" count)
+                          :size (- base-px 2.5) :weight 'medium :color gtone :ellipsis nil))
+           (egaf-text (format "%d" count)
+                      :size (- base-px 2.5) :color fg-mut :ellipsis nil)))
+       (egaf-hstack :width 'fill :height 'fill :gap 2.0 :align 'center :justify 'end
+                    :opacity (if hovered 1.0 0.0)
+         (egaf-box :key gnew-id :id gnew-id
+                   :width 20.0 :height 20.0 :radius 3.0
+                   :align 'center :justify 'center :flex-shrink 0.0
+                   :bg 'transparent :hover (list :bg surf2)
+                   :on-click (lambda (ev)
+                               (egaf-stop-propagation ev)
+                               (egfx-browser--shell-call-in-browser
+                                (lambda () (egfx-browser-group-new-tab gid))))
+           (egfx-browser--vec-plus fg-sec 11.5))
+         (egaf-box :key gmenu-id :id gmenu-id
+                   :width 20.0 :height 20.0 :radius 3.0
+                   :align 'center :justify 'center :flex-shrink 0.0
+                   :bg 'transparent :hover (list :bg surf2)
+                   :on-click (lambda (ev)
+                               (egaf-stop-propagation ev)
+                               (egfx-browser--shell-group-context-menu gid))
+           (egfx-browser--vec-more fg-sec 12.5)))))))
+
 (defun egfx-browser--render-sidebar (app st _vw _vh &optional in-drawer)
   "Render 260px full-height EGAF sidebar (0px top bar!) or floating IN-DRAWER."
   (let* ((_rev (egaf-get app :rev 0))
@@ -2549,94 +2718,39 @@ when the sidebar renders the padlock inline inside the address box)."
          (emitted-groups (make-hash-table :test #'equal))
          (tree-nodes nil))
     (cl-labels
-        ((render-tab-row (b &optional group-color)
+        ((render-tab-row (b)
            (let* ((bst (egfx-browser--tabs-buffer-snapshot b))
                   (tid (or (plist-get bst :tab-id) (buffer-name b)))
-                  (burl (or (plist-get bst :url) ""))
-                  (bstart-p (egfx-browser--start-page-url-p burl))
-                  (bpriv (plist-get bst :private))
-                  (is-act (eq b active))
-                  (is-sec (eq b sec-buf))
-                  (is-dragging (eq b drag-buf))
-                  (ttl (egfx-browser--tab-display-title bst))
-                  (host (or (egfx-browser--short-host burl) ""))
-                  (audio (plist-get bst :playing-audio))
-                  (muted (plist-get bst :muted))
-                  (susp (plist-get bst :suspended))
-                  (nhuman (plist-get bst :need-human))
-                  (row-id (intern (format "sb-tab-%s" tid)))
-                  (cls-id (intern (format "sb-close-%s" tid)))
-                  (mut-id (intern (format "sb-mute-%s" tid))))
-             (egaf-hstack
-              :key row-id :id row-id
-              :width 'fill :height 36.0 :padding (if group-color '(0 7 0 9) '(0 9))
-              :gap 8.0 :radius 3.0 :align 'center :overflow 'hidden :cursor 'pointer
-              :bg (cond (is-dragging 'transparent)
-                        (is-act elev-bg)
-                        (is-sec (egaf-color-alpha accent 0.10))
-                        (t 'transparent))
-              :border (list 1.0
-                            (cond
-                             (is-dragging 'transparent)
-                             (is-act (egaf-style-get st :border-subtle))
-                             (is-sec (egaf-color-alpha accent 0.28))
-                             (t 'transparent)))
-              :hover (unless (or is-act is-dragging) (list :bg hov-bg))
-              :on-pointer-up
-              (lambda (ev)
-                (when (eq (plist-get ev :button) 'right)
-                  (egaf-stop-propagation ev)
-                  (egfx-browser--shell-tab-context-menu b)))
-              :on-drag
-              (lambda (ev)
-                (egfx-browser--shell-handle-tab-drag app 'y b row-id ev))
-              :on-click
-              (lambda (ev)
-                (if (eq (plist-get ev :button) 'middle)
-                    (egfx-browser--shell-call-in-browser
-                     (lambda () (egfx-browser--close-buffer b)))
-                  (egfx-browser--shell-activate-tab b in-drawer)))
-              (unless is-dragging
-                (list
-                 (if nhuman
-                     (egaf-box :width 8.0 :height 8.0 :radius 2.0 :bg warn-col :flex-shrink 0.0)
-                   (egfx-browser--shell-favicon burl st bpriv b 16.0))
-                 (egaf-vstack :flex 1.0 :gap 1.0 :overflow 'hidden
-                   (egaf-text ttl :size (- base-px 0.5)
-                              :weight (if is-act 'semibold 'normal)
-                              :color (cond (is-act fg) (susp fg-mut) (t fg-sec))
-                              :ellipsis t)
-                   (egaf-text (cond (is-sec (concat "Split · " (if bstart-p "Start Page" host)))
-                                    (bstart-p "Start Page")
-                                    (susp (if (string-empty-p host) "Suspended · 0 MB" (concat host " · Suspended")))
-                                    (t host))
-                              :size (- base-px 2.5) :color fg-mut :ellipsis t))
-                 (when (or audio muted)
-                   (egaf-box :key mut-id :id mut-id
-                             :width 24.0 :height 24.0 :radius 3.0 :align 'center :justify 'center
-                             :flex-shrink 0.0 :hover (list :bg hov-bg)
-                             :on-click (lambda (ev)
-                                         (egaf-stop-propagation ev)
-                                         (egfx-browser-toggle-mute-buffer b))
-                     (egfx-browser--vec-speaker (if muted fg-mut ok-col) muted t)))
-                 (egaf-box :key cls-id :id cls-id
-                           :width 22.0 :height 22.0 :radius 3.0 :align 'center :justify 'center
-                           :flex-shrink 0.0
-                           :hover (list :bg (egaf-color-alpha (egaf-style-get st :danger) 0.22))
-                           :on-click (lambda (ev)
-                                       (egaf-stop-propagation ev)
-                                       (egfx-browser--shell-call-in-browser
-                                        (lambda () (egfx-browser--close-buffer b))))
-                   (egfx-browser--vec-stop fg-sec 12.5))))))))
+                  (burl (or (plist-get bst :url) "")))
+             (egfx-browser--sb-tab-row
+              :key (intern (format "sb-tab-cmp-%s" tid))
+              :app app :buf b :in-drawer in-drawer
+              :is-act (eq b active) :is-sec (eq b sec-buf)
+              :is-dragging (eq b drag-buf)
+              :tid tid :burl burl
+              :bstart-p (egfx-browser--start-page-url-p burl)
+              :bpriv (plist-get bst :private)
+              :ttl (egfx-browser--tab-display-title bst)
+              :host (or (egfx-browser--short-host burl) "")
+              :audio (plist-get bst :playing-audio)
+              :muted (plist-get bst :muted)
+              :susp (plist-get bst :suspended)
+              :nhuman (plist-get bst :need-human)
+              :base-px base-px :st st
+              :elev-bg elev-bg :hov-bg hov-bg
+              :accent accent :warn-col warn-col :ok-col ok-col
+              :fg fg :fg-sec fg-sec :fg-mut fg-mut))))
       (dolist (b regular)
         (let* ((gid (or (buffer-local-value 'egfx-browser--group-id b) ""))
                (grp (and (not (string-empty-p gid)) (egfx-browser--group-get gid))))
           (if (null grp)
-              (push (render-tab-row b nil) tree-nodes)
+              (push (render-tab-row b) tree-nodes)
             (unless (gethash gid emitted-groups)
               (puthash gid t emitted-groups)
               (let* ((gcol (or (plist-get grp :color) accent))
-                     (gfg (egfx-browser--contrast-fg gcol))
+                     (gtone (egfx-browser--group-tone gcol dark-p))
+                     (gfill (egaf-color-alpha gtone (if dark-p 0.22 0.16)))
+                     (gguide (egaf-color-alpha gtone (if dark-p 0.36 0.34)))
                      (gtitle (or (plist-get grp :title) "Stack"))
                      (gcollapsed (plist-get grp :collapsed))
                      (is-drop-tgt (equal gid drag-hover-gid))
@@ -2644,72 +2758,30 @@ when the sidebar renders the padlock inline inside the address box)."
                                (lambda (x)
                                  (equal (buffer-local-value 'egfx-browser--group-id x) gid))
                                regular))
-                     (gbox-id (intern (format "sb-grp-box-%s" gid)))
-                     (ghdr-id (intern (format "sb-grp-%s" gid)))
-                     (gnew-id (intern (format "sb-grp-new-%s" gid)))
-                     (gmenu-id (intern (format "sb-grp-menu-%s" gid))))
-                ;; Architectural twin of the topbar group block: crisp 4px frame +
-                ;; flush-style 3px title badge + quiet `+` / `⋯` icon actions.
+                     (gbox-id (intern (format "sb-grp-box-%s" gid))))
+                ;; Clean Arc/Linear-style folder tree: colored vector folder header +
+                ;; 18px indented member list with a single 1.5px translucent tree guide.
+                ;; Zero neon brick header, zero 4-sided card box, zero static action noise.
                 (push
                  (egaf-vstack
                   :key gbox-id :id gbox-id
-                  :width 'fill :radius 4.0 :overflow 'hidden :gap 0.0
-                  :bg (if gcollapsed 'transparent
-                        (egaf-color-alpha gcol (if dark-p 0.045 0.035)))
-                  :border (list 1.0
-                                (cond
-                                 (is-drop-tgt gcol)
-                                 (gcollapsed 'transparent)
-                                 (t (egaf-color-alpha gcol (if dark-p 0.48 0.42)))))
-                  (egaf-hstack
-                   :key ghdr-id :id ghdr-id
-                   :width 'fill :height 28.0 :padding '(0 4 0 0) :gap 4.0
-                   :align 'center :cursor 'pointer
-                   :bg 'transparent
-                   :hover (list :bg hov-bg)
-                   :on-pointer-up (lambda (ev)
-                                    (when (eq (plist-get ev :button) 'right)
-                                      (egaf-stop-propagation ev)
-                                      (egfx-browser--shell-group-context-menu gid)))
-                   :on-click (lambda (_e)
-                               (egfx-browser--shell-call-in-browser
-                                (lambda () (egfx-browser-group-toggle-collapse gid))))
-                   ;; Crisp flush left title cap matching topbar `[⌄ Title N]`
-                   (egaf-hstack
-                    :height 28.0 :max-width 164.0 :padding '(0 8) :gap 5.0
-                    :radius (if gcollapsed 3.0 '(3.0 0.0 3.0 0.0))
-                    :align 'center :overflow 'hidden :flex-shrink 0.0
-                    :bg gcol
-                    :border (when is-drop-tgt (list 1.0 fg))
-                    (egaf-icon (if gcollapsed 'chevron-right 'chevron-down)
-                               :size 9.0 :color gfg)
-                    (egaf-text gtitle :size (- base-px 1.5) :weight 'semibold
-                               :color gfg :ellipsis t)
-                    (egaf-text (format "%d" (length members))
-                               :size (- base-px 2.5) :weight 'semibold
-                               :color (egfx-browser--color-blend gcol gfg 0.72) :ellipsis nil))
-                   (egaf-spacer)
-                   ;; High-frequency non-destructive `+` (new tab in group) & `⋯` (group menu)
-                   (egaf-box :key gnew-id :id gnew-id
-                             :width 20.0 :height 20.0 :radius 3.0
-                             :align 'center :justify 'center :flex-shrink 0.0
-                             :bg 'transparent :hover (list :bg hov-bg)
-                             :on-click (lambda (ev)
-                                         (egaf-stop-propagation ev)
-                                         (egfx-browser--shell-call-in-browser
-                                          (lambda () (egfx-browser-group-new-tab gid))))
-                     (egfx-browser--vec-plus fg-mut 11.5))
-                   (egaf-box :key gmenu-id :id gmenu-id
-                             :width 20.0 :height 20.0 :radius 3.0
-                             :align 'center :justify 'center :flex-shrink 0.0
-                             :bg 'transparent :hover (list :bg hov-bg)
-                             :on-click (lambda (ev)
-                                         (egaf-stop-propagation ev)
-                                         (egfx-browser--shell-group-context-menu gid))
-                     (egfx-browser--vec-more fg-mut 12.5)))
+                  :width 'fill :radius 5.0 :overflow 'hidden :gap 0.0
+                  :bg (if is-drop-tgt
+                          (egaf-color-alpha gtone (if dark-p 0.12 0.09))
+                        'transparent)
+                  :border (list 1.0 (if is-drop-tgt gtone 'transparent))
+                  (egfx-browser--sb-group-header
+                   :key (intern (format "sb-grp-hdr-cmp-%s" gid))
+                   :gid gid :gtitle gtitle :gtone gtone :gfill gfill
+                   :count (length members) :collapsed gcollapsed :dark-p dark-p
+                   :base-px base-px :surf2 surf2 :hov-bg hov-bg
+                   :fg fg :fg-sec fg-sec :fg-mut fg-mut)
                   (unless gcollapsed
-                    (egaf-vstack :width 'fill :padding '(3 4 4 4) :gap 2.0
-                      (mapcar (lambda (mb) (render-tab-row mb gcol)) members))))
+                    ;; Native 1.5px hairline tree guide at x=11.5px (aligned directly under chevron)
+                    (egaf-box :width 'fill :padding '(2 0 4 11)
+                      (egaf-vstack :width 'fill :padding '(1 0 1 7) :gap 2.0 :overflow 'hidden
+                                   :border-left (list 1.5 gguide)
+                        (mapcar #'render-tab-row members)))))
                  tree-nodes)))))))
     (let ((right-side-p (and (boundp 'egfx-browser-sidebar-side)
                              (eq egfx-browser-sidebar-side 'right))))

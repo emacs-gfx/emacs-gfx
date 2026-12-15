@@ -4,6 +4,12 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.2] - 2026-12-15
+
+### Changed
+- Redesign Sidebar Tab Groups into a clean folder-tree hierarchy (`egfx-browser-shell.el`): replace solid colored pill headers and 4-sided group outline boxes with custom open/closed colored vector folder icons (`egfx-browser--vec-folder`), `18px` member indentation anchored by a single `1.5px` translucent group-colored tree guide aligned under the chevron, and adaptive light-theme contrast deepening (`egfx-browser--group-tone`) so active tabs lead visual hierarchy cleanly across both dark and light Emacs themes.
+- Isolate Sidebar group-header and tab-row hover states in `egaf-defcomponent` local signals (`egfx-browser--sb-group-header`, `egfx-browser--sb-tab-row`): group headers display a quiet tab count at rest (tinted badge when collapsed) and cross-fade in-place (`0.0px` shift) to `+` / `⋯` on hover; inactive tab close buttons (`×`) remain hidden until hovered.
+
 ## [0.8.1] - 2026-12-15
 
 ### Fixed
