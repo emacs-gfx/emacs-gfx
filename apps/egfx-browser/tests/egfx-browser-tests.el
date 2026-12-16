@@ -7684,5 +7684,93 @@ and `auto-archive-hours' alone does not destroy live WebViews."
           (cancel-timer egfx-browser--auto-suspend-timer)
           (setq egfx-browser--auto-suspend-timer orig-timer))))))
 
+(ert-deftest egfx-browser-test-win32-webview2-inline-data-url-navigation ()
+  "Ignore WebView2 synthetic `data:text/html;...' nav events on inline pages.
+Edge WebView2 emits `NavigationStarting' with a base64 `data:text/html;...'
+URI during `NavigateToString' (`load-html').  Ignoring it preserves
+`about:start' bridge commands, error-page actions, and `open-html' URLs
+without blocking explicit user navigation to a `data:text/html,' URL."
+  (egfx-browser-test--with-profile
+    (let ((egfx-browser--start-session-dismissed nil)
+          (synth-data "data:text/html;charset=utf-8;base64,PCFkb2N0eXBlIGh0bWw+PGh0bWw+PC9odG1sPg==")
+          (loaded-urls nil))
+      (cl-letf (((symbol-function 'egfx-browser--call)
+                 (lambda (_cv action &rest args)
+                   (when (eq action 'load-url)
+                     (push (car args) loaded-urls))
+                   t)))
+        ;; Seed a restorable session first.
+        (let ((s1 (egfx-browser-open "https://restore.example/one")))
+          (with-current-buffer s1 (setq egfx-browser--title "Restore One"))
+          (should (= (egfx-browser-session-save "default") 1))
+          (kill-buffer s1))
+        (setq loaded-urls nil)
+
+        ;; 1. Start page survives WebView2 synthetic data:text/html nav events.
+        (let* ((egfx-browser-home-url "about:start")
+               (egfx-browser--startup-session-checked t)
+               (start-buf (egfx-browser)))
+          (unwind-protect
+              (progn
+                (egfx-browser--handle-native-event
+                 start-buf (list :type 'nav-changed :url synth-data :loading t :progress 0.5))
+                (egfx-browser--handle-native-event
+                 start-buf (list :type 'nav-changed :url "about:blank" :loading nil :progress 1.0))
+                (should (equal (buffer-local-value 'egfx-browser--url start-buf) "about:start"))
+                ;; Clicking Restore Session still works on Start Page.
+                (with-current-buffer start-buf
+                  (egfx-browser--handle-web-message "egfx:start:restore"))
+                (should-not (buffer-live-p start-buf))
+                (should (cl-some
+                         (lambda (b)
+                           (equal (buffer-local-value 'egfx-browser--url b)
+                                  "https://restore.example/one"))
+                         (egfx-browser--all-buffers)))
+                ;; Open a fresh Start Page, inject synthetic data URL again, then click a tile.
+                (let ((start2 (egfx-browser '(4))))
+                  (egfx-browser--handle-native-event
+                   start2 (list :type 'nav-changed :url synth-data :loading t :progress 0.5))
+                  (should (equal (buffer-local-value 'egfx-browser--url start2) "about:start"))
+                  (with-current-buffer start2
+                    (egfx-browser--handle-web-message
+                     "egfx:start:open:https://github.com/emacs-gfx/egfx-browser"))
+                  (should (equal (buffer-local-value 'egfx-browser--url start2)
+                                 "https://github.com/emacs-gfx/egfx-browser"))
+                  (should (equal (car loaded-urls)
+                                 "https://github.com/emacs-gfx/egfx-browser"))
+                  ;; 2. Error page survives synthetic data:text/html nav event and Retry works.
+                  (setq loaded-urls nil)
+                  (egfx-browser--handle-native-event
+                   start2 (list :type 'load-error
+                                :url "https://offline.example/fail"
+                                :code 13
+                                :message "Host name not resolved"))
+                  (egfx-browser--handle-native-event
+                   start2 (list :type 'nav-changed :url synth-data :loading t :progress 0.5))
+                  (should (buffer-local-value 'egfx-browser--error-page-active start2))
+                  (should (equal (buffer-local-value 'egfx-browser--url start2)
+                                 "https://offline.example/fail"))
+                  (with-current-buffer start2
+                    (egfx-browser--handle-web-message "egfx:cmd:reload"))
+                  (should (equal (car loaded-urls) "https://offline.example/fail"))
+                  (should-not (buffer-local-value 'egfx-browser--error-page-active start2))
+                  ;; 3. Explicit user navigation to a data:text/html URL still commits.
+                  (let ((user-data "data:text/html,<h1>Explicit</h1>"))
+                    (with-current-buffer start2
+                      (egfx-browser-goto user-data))
+                    (egfx-browser--handle-native-event
+                     start2 (list :type 'nav-changed :url user-data :loading nil :progress 1.0))
+                    (should (equal (buffer-local-value 'egfx-browser--url start2) user-data)))))
+            (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers)))))
+
+        ;; 4. `egfx-browser-open-html' ignores WebView2 synthetic data:text/html URI.
+        (let ((html-buf (egfx-browser-open-html "<h1>Preview</h1>" :title "Preview")))
+          (unwind-protect
+              (progn
+                (egfx-browser--handle-native-event
+                 html-buf (list :type 'nav-changed :url synth-data :loading t :progress 0.5))
+                (should (equal (buffer-local-value 'egfx-browser--url html-buf) "about:blank")))
+            (when (buffer-live-p html-buf) (kill-buffer html-buf))))))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

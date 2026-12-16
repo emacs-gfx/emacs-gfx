@@ -1324,6 +1324,40 @@ egfx_wv_make_unique_path (const char *dir, const char *suggested_name)
 	return candidate;
 }
 
+bool
+egfx_wv_is_data_html_uri (const char *uri)
+{
+	if (!uri)
+		return false;
+	static const char prefix[] = "data:text/html";
+	for (size_t i = 0; i < sizeof(prefix) - 1; i++) {
+		unsigned char c = (unsigned char) uri[i];
+		if (c >= 'A' && c <= 'Z')
+			c = (unsigned char) (c + ('a' - 'A'));
+		if ((char) c != prefix[i])
+			return false;
+	}
+	char next = uri[sizeof(prefix) - 1];
+	return next == ';' || next == ',';
+}
+
+const char *
+egfx_wv_normalize_inline_nav_url (bool *inline_html_nav, const char *url)
+{
+	if (!url || !url[0])
+		return url;
+	if (egfx_wv_is_data_html_uri(url)) {
+		if (inline_html_nav && *inline_html_nav)
+			return "about:blank";
+		return url;
+	}
+	if (wv_streq_ci(url, "about:blank"))
+		return url;
+	if (inline_html_nav)
+		*inline_html_nav = false;
+	return url;
+}
+
 static char g_wv_last_error[384];
 
 void

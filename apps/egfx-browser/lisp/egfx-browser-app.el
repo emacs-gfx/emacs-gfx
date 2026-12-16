@@ -436,6 +436,9 @@ newly split window before the user switches its buffer.")
 (defvar-local egfx-browser--error-page-active nil
   "Non-nil while the built-in error/crash page is currently displayed.")
 
+(defvar-local egfx-browser--inline-html-active nil
+  "Non-nil while the WebView holds inline HTML loaded via `load-html'.")
+
 (defvar-local egfx-browser--url-before-error nil
   "Last URL active prior to a failed navigation, ignored by error-page KVO.")
 
@@ -2268,6 +2271,20 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
 ;; Native event handling (<1ms OS pipe from WebView)
 ;; ---------------------------------------------------------------------------
 
+(defun egfx-browser--synthetic-inline-url-p (url)
+  "Return non-nil when URL is a synthetic inline-HTML document URI.
+Edge WebView2 reports `data:text/html;charset=utf-8;base64,...' during
+`NavigateToString' (`load-html') where WKWebView and WebKitGTK report
+`about:blank'."
+  (and (stringp url)
+       (or (string= url "about:blank")
+           (and (or egfx-browser--inline-html-active
+                    egfx-browser--error-page-active
+                    (and (fboundp 'egfx-browser--start-page-url-p)
+                         (egfx-browser--start-page-url-p egfx-browser--url)))
+                (let ((case-fold-search t))
+                  (string-match-p "\\`data:text/html[;,]" url))))))
+
 (defun egfx-browser--handle-native-event (buffer ev)
   "Handle custom native WebView event EV targeting BUFFER."
   (when (buffer-live-p buffer)
@@ -2286,19 +2303,20 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
             (egfx-browser--error-page-active
              (when (and (stringp u)
                         (not (string-empty-p u))
-                        (not (string= u "about:blank"))
+                        (not (egfx-browser--synthetic-inline-url-p u))
                         (not (equal u egfx-browser--error-url))
                         (not (equal u egfx-browser--url-before-error)))
                (setq url-changed t
                      egfx-browser--url u
                      egfx-browser--error-page-active nil
+                     egfx-browser--inline-html-active nil
                      egfx-browser--last-error nil
                      egfx-browser--error-url nil
                      egfx-browser--url-before-error nil
                      egfx-browser--hover-url nil)
                (egfx-browser--record-navigation u egfx-browser--title)))
             ((and (stringp u) (not (string-empty-p u)))
-             (unless (string= u "about:blank")
+             (unless (egfx-browser--synthetic-inline-url-p u)
                (let* ((prev-u egfx-browser--url)
                       (changed (not (equal u prev-u)))
                       (same-doc-spa
@@ -2320,6 +2338,7 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
                  (setq url-changed changed
                        in-doc-spa-p same-doc-spa
                        egfx-browser--url u
+                       egfx-browser--inline-html-active nil
                        egfx-browser--last-error nil
                        egfx-browser--error-url nil)
                  (unless same-doc-spa
@@ -2497,7 +2516,7 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
         ('load-error
          (let* ((url (let ((u (plist-get ev :url)))
                        (if (and (stringp u) (not (string-empty-p u))
-                                (not (string= u "about:blank")))
+                                (not (egfx-browser--synthetic-inline-url-p u)))
                            u
                          (or egfx-browser--error-url egfx-browser--url ""))))
                 (code (or (plist-get ev :code) -1))
@@ -2513,7 +2532,8 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
                  egfx-browser--loading nil
                  egfx-browser--last-error (list :url url :code code
                                                 :message msg :tls tls :crash crash)
-                 egfx-browser--error-page-active t)
+                 egfx-browser--error-page-active t
+                 egfx-browser--inline-html-active t)
            (when egfx-browser--canvas
              (egfx-browser--call
               egfx-browser--canvas 'load-html
@@ -3178,7 +3198,8 @@ bare ESC is refused to preserve native focus release."
                  (egfx-browser--pending-html
                   (let ((html (car egfx-browser--pending-html))
                         (base (cdr egfx-browser--pending-html)))
-                    (setq egfx-browser--pending-html nil)
+                    (setq egfx-browser--pending-html nil
+                          egfx-browser--inline-html-active t)
                     (egfx-browser--call cv 'load-html html base)))
                  ((and (stringp egfx-browser--url)
                        (not (string-empty-p egfx-browser--url)))
@@ -3836,6 +3857,7 @@ first HTTP request leaves WebKit."
                               (not (string-empty-p url)))
                      (when (> (hash-table-count egfx-browser--pending-origin-storage) 0)
                        (egfx-browser--enhance-sync-buffer buf nil))
+                     (setq egfx-browser--inline-html-active nil)
                      (egfx-browser--call egfx-browser--canvas 'load-url url))))))))))))
 
 (defconst egfx-browser--capture-local-storage-js
@@ -4245,6 +4267,7 @@ assets, and OTHER-WINDOW displays in another window."
         (setq egfx-browser--title title)
         (egfx-browser--update-buffer-name))
       (when egfx-browser--canvas
+        (setq egfx-browser--inline-html-active t)
         (egfx-browser--call egfx-browser--canvas 'load-html html base-url))
       (egfx-browser--refresh-chrome))
     buf))
@@ -4291,6 +4314,7 @@ assets, and OTHER-WINDOW displays in another window."
             egfx-browser--last-error nil
             egfx-browser--error-url nil
             egfx-browser--error-page-active nil
+            egfx-browser--inline-html-active nil
             egfx-browser--find-query nil
             egfx-browser--find-found nil
             egfx-browser--find-index 0
@@ -4521,7 +4545,8 @@ With prefix argument IGNORE-CACHE (`C-u g' or `s-R'), bypass HTTP cache."
     (let ((retry-url egfx-browser--error-url))
       (setq egfx-browser--last-error nil
             egfx-browser--error-url nil
-            egfx-browser--error-page-active nil)
+            egfx-browser--error-page-active nil
+            egfx-browser--inline-html-active nil)
       (egfx-browser--refresh-chrome)
       (egfx-browser--call egfx-browser--canvas 'load-url retry-url)))
    ((and egfx-browser--canvas

@@ -1248,6 +1248,8 @@ struct egfx_wv {
 	wv2_pending_t             *pending;
 	wv2_download_t            *downloads;
 	bool                       loading;
+	bool                       inline_html_nav;
+	bool                       has_inline_html_entry;
 	bool                       allow_web_focus;
 	bool                       focused;
 	bool                       web_editable;
@@ -1460,6 +1462,13 @@ wv2_emit_nav_ex (egfx_wv_t *wv, const char *override_url)
 		wv->view->lpVtbl->get_Source(wv->view, &wurl);
 		url = wide_to_utf8(wurl);
 		if (wurl) CoTaskMemFree(wurl);
+	}
+	if (url && url[0]) {
+		const char *norm = egfx_wv_normalize_inline_nav_url(&wv->inline_html_nav, url);
+		if (norm != url) {
+			free(url);
+			url = wv2_strdup(norm);
+		}
 	}
 	wv->view->lpVtbl->get_CanGoBack(wv->view, &back);
 	wv->view->lpVtbl->get_CanGoForward(wv->view, &fwd);
@@ -1851,9 +1860,17 @@ ev_invoke (void *self, void *sender, void *args)
 				CoTaskMemFree(wuri);
 			}
 		}
-		if (target_uri && target_uri[0])
-			egfx_wv_set_color_scheme(
-				wv, egfx_wv_scheme_policy_resolve(&wv->scheme_policy, target_uri));
+		if (target_uri && target_uri[0]) {
+			const char *norm = egfx_wv_normalize_inline_nav_url(
+				&wv->inline_html_nav, target_uri);
+			if (norm != target_uri) {
+				free(target_uri);
+				target_uri = wv2_strdup(norm);
+			}
+			if (target_uri && target_uri[0])
+				egfx_wv_set_color_scheme(
+					wv, egfx_wv_scheme_policy_resolve(&wv->scheme_policy, target_uri));
+		}
 		wv2_emit_nav_ex(wv, target_uri);
 		free(target_uri);
 		break;
@@ -3836,6 +3853,7 @@ egfx_wv_load_url (egfx_wv_t *wv, const char *url)
 	}
 	wchar_t *w = utf8_to_wide(url);
 	if (!w) return false;
+	wv->inline_html_nav = false;
 	HRESULT hr = wv->view->lpVtbl->Navigate(wv->view, w);
 	free(w);
 	return SUCCEEDED(hr);
@@ -3854,21 +3872,44 @@ egfx_wv_load_html (egfx_wv_t *wv, const char *html, const char *base_url)
 	}
 	wchar_t *w = utf8_to_wide(html);
 	if (!w) return false;
+	bool prev_inline = wv->inline_html_nav;
+	wv->inline_html_nav = true;
+	wv->has_inline_html_entry = true;
 	HRESULT hr = wv->view->lpVtbl->NavigateToString(wv->view, w);
 	free(w);
-	return SUCCEEDED(hr);
+	if (FAILED(hr)) {
+		wv->inline_html_nav = prev_inline;
+		return false;
+	}
+	return true;
 }
 
 bool egfx_wv_go_back (egfx_wv_t *wv)
 {
 	if (!wv || wv->destroyed || !wv->view) return false;
-	return SUCCEEDED(wv->view->lpVtbl->GoBack(wv->view));
+	bool prev_inline = wv->inline_html_nav;
+	if (wv->has_inline_html_entry)
+		wv->inline_html_nav = true;
+	HRESULT hr = wv->view->lpVtbl->GoBack(wv->view);
+	if (FAILED(hr)) {
+		wv->inline_html_nav = prev_inline;
+		return false;
+	}
+	return true;
 }
 
 bool egfx_wv_go_forward (egfx_wv_t *wv)
 {
 	if (!wv || wv->destroyed || !wv->view) return false;
-	return SUCCEEDED(wv->view->lpVtbl->GoForward(wv->view));
+	bool prev_inline = wv->inline_html_nav;
+	if (wv->has_inline_html_entry)
+		wv->inline_html_nav = true;
+	HRESULT hr = wv->view->lpVtbl->GoForward(wv->view);
+	if (FAILED(hr)) {
+		wv->inline_html_nav = prev_inline;
+		return false;
+	}
+	return true;
 }
 
 bool egfx_wv_reload (egfx_wv_t *wv)
@@ -4042,6 +4083,13 @@ char *egfx_wv_copy_url (egfx_wv_t *wv)
 	wv->view->lpVtbl->get_Source(wv->view, &wu);
 	char *u = wide_to_utf8(wu);
 	if (wu) CoTaskMemFree(wu);
+	if (u && u[0]) {
+		const char *norm = egfx_wv_normalize_inline_nav_url(&wv->inline_html_nav, u);
+		if (norm != u) {
+			free(u);
+			u = wv2_strdup(norm);
+		}
+	}
 	return u;
 }
 

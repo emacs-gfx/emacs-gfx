@@ -585,6 +585,46 @@ test_scroll_and_checkpoint_bridge (void)
 	free(js);
 }
 
+static void
+test_inline_nav_url_normalization (void)
+{
+	CHECK(egfx_wv_is_data_html_uri("data:text/html;charset=utf-8;base64,PCFkb2N0eXBl"));
+	CHECK(egfx_wv_is_data_html_uri("DATA:TEXT/HTML;base64,AAAA"));
+	CHECK(egfx_wv_is_data_html_uri("data:text/html,<h1>Hi</h1>"));
+	CHECK(!egfx_wv_is_data_html_uri("data:image/png;base64,AAAA"));
+	CHECK(!egfx_wv_is_data_html_uri("data:text/htmlx,foo"));
+	CHECK(!egfx_wv_is_data_html_uri("https://example.com/"));
+	CHECK(!egfx_wv_is_data_html_uri("about:blank"));
+	CHECK(!egfx_wv_is_data_html_uri(""));
+	CHECK(!egfx_wv_is_data_html_uri(NULL));
+
+	bool inline_nav = true;
+	const char *synth = "data:text/html;charset=utf-8;base64,PCFkb2N0eXBlIGh0bWw+";
+	const char *res = egfx_wv_normalize_inline_nav_url(&inline_nav, synth);
+	CHECK(res != NULL && strcmp(res, "about:blank") == 0);
+	CHECK(inline_nav == true);
+
+	/* about:blank keeps inline_nav active across NavigateToString completion */
+	const char *blank = "about:blank";
+	CHECK(egfx_wv_normalize_inline_nav_url(&inline_nav, blank) == blank);
+	CHECK(inline_nav == true);
+
+	/* Empty or NULL URLs leave inline_nav unchanged */
+	CHECK(egfx_wv_normalize_inline_nav_url(&inline_nav, "")[0] == '\0');
+	CHECK(egfx_wv_normalize_inline_nav_url(&inline_nav, NULL) == NULL);
+	CHECK(inline_nav == true);
+
+	/* Real navigation clears inline_nav and returns original URL */
+	const char *real_url = "https://github.com/emacs-gfx/egfx-browser";
+	CHECK(egfx_wv_normalize_inline_nav_url(&inline_nav, real_url) == real_url);
+	CHECK(inline_nav == false);
+
+	/* Once cleared, explicit user data:text/html navigations pass through unchanged */
+	const char *user_data = "data:text/html,<h1>User</h1>";
+	CHECK(egfx_wv_normalize_inline_nav_url(&inline_nav, user_data) == user_data);
+	CHECK(inline_nav == false);
+}
+
 int
 main (void)
 {
@@ -600,6 +640,7 @@ main (void)
 	test_popup_classification();
 	test_domain_matching_and_cookie_json();
 	test_scroll_and_checkpoint_bridge();
+	test_inline_nav_url_normalization();
 
 	printf("test_webview_common: %d passed, %d failed\n", g_passed, g_failed);
 	return g_failed == 0 ? 0 : 1;

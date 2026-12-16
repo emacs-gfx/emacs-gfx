@@ -30,6 +30,7 @@
 (defvar egfx-browser--last-error)
 (defvar egfx-browser--error-url)
 (defvar egfx-browser--error-page-active)
+(defvar egfx-browser--inline-html-active)
 (defvar egfx-browser--startup-session-checked)
 (defvar egfx-browser-keymap-style)
 (defvar egfx-browser-search-engines)
@@ -604,7 +605,8 @@ or local/remote boundaries."
             egfx-browser--loading nil
             egfx-browser--last-error nil
             egfx-browser--error-url nil
-            egfx-browser--error-page-active nil)
+            egfx-browser--error-page-active nil
+            egfx-browser--inline-html-active t)
       (egfx-browser--update-buffer-name)
       (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
         (egfx-browser--call egfx-browser--canvas 'load-html
@@ -623,6 +625,7 @@ or local/remote boundaries."
                   (buffer-local-value 'egfx-browser--url b)))
         (with-current-buffer b
           (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
+            (setq egfx-browser--inline-html-active t)
             (egfx-browser--call egfx-browser--canvas 'load-html
                                 (egfx-browser--start-page-html b)
                                 nil)))))))

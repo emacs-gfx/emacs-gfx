@@ -228,6 +228,19 @@ bool        egfx_wv_sb_append_cookie_export_json (egfx_wv_strbuf_t *sb,
                                                   double expires,
                                                   const char *same_site);
 
+/* Return true when URI is an inline HTML data URI (`data:text/html;...' or
+   `data:text/html,...', ASCII case-insensitive). */
+bool        egfx_wv_is_data_html_uri (const char *uri);
+
+/* Normalize a navigation URL against inline-HTML (`load_html' / WebView2
+   `NavigateToString') state.  When *INLINE_HTML_NAV is true and URL is a
+   synthetic `data:text/html[;,]...' URI, returns `"about:blank"' so Win32
+   WebView2 matches WKWebView and WebKitGTK.  When URL is any non-blank,
+   non-data-HTML URL (e.g. navigating away to https://...), clears
+   *INLINE_HTML_NAV to false and returns URL unchanged. */
+const char *egfx_wv_normalize_inline_nav_url (bool *inline_html_nav,
+                                              const char *url);
+
 void        egfx_wv_set_last_error (const char *msg);
 const char *egfx_wv_get_last_error (void);
 
