@@ -19,12 +19,12 @@ All first-party EGFX packages, native C/Objective-C/Win32/Linux/Rust backends, n
 ### Pull Requests
 
 - **Open all pull requests against [emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx/pulls).**
-- All five standalone repositories (`egfx`, `egfx-audio`, `egfx-wgpu`, `egfx-browser`, `egfx-games`) are automated read-only projections of the monorepo to prevent history divergence.
-- Opening a PR in `emacs-gfx/emacs-gfx` automatically runs Elisp byte-compilation (`byte-compile-error-on-warn`), ERT acceptance suites, public API verification, native module builds, ELPA archive generation, and site build checks.
+- Standalone package/app repositories (`egfx`, `egaf`, `egfx-mesh`, `egfx-audio`, `egfx-wgpu`, `egfx-browser`, `egaf-monitor`, `egaf-ncm`, `egaf-mesh`, `egfx-games`) are automated read-only code projections of the monorepo to prevent history divergence.
+- Opening a PR in `emacs-gfx/emacs-gfx` automatically runs Elisp byte-compilation (`byte-compile-error-on-warn`), ERT acceptance suites, public API verification, native module builds, `egfx` package archive generation, and site build checks.
 
 ### Issues
 
-- **Open all issues in [emacs-gfx/emacs-gfx/issues](https://github.com/emacs-gfx/emacs-gfx/issues)** (issues are disabled on read-only projection repositories).
+- **Package/app-specific issues** may be opened directly in the corresponding projection repository (such as `emacs-gfx/egaf`, `emacs-gfx/egfx-browser`, `emacs-gfx/egfx`, or `emacs-gfx/egfx-mesh`), or in **[emacs-gfx/emacs-gfx/issues](https://github.com/emacs-gfx/emacs-gfx/issues)** for cross-package and monorepo topics.
 
 ## Local Checks
 

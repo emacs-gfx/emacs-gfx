@@ -4,7 +4,7 @@
   <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://emacs-gfx.github.io/zh-cn/egaf/">参考手册</a> · <a href="https://emacs-gfx.github.io/packages/">egfx 归档源</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">主仓 Monorepo</a>
 </p>
 
-> **只读投影仓。** 本仓库自动镜像自 **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)** 的 `packages/egaf/` 目录。提交 Issue 或 PR 请前往 **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**。
+> **只读投影仓。** 本仓库自动镜像自 **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)** 的 `packages/egaf/` 目录。欢迎直接在本仓提交 Issue，Pull Request 请统一提交到 **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**。
 
 **EGAF（Emacs Graphical Application Framework）** 是构建在 [`egfx`](https://github.com/emacs-gfx/egfx) 保留式硬件渲染管线之上的五层声明式 120 FPS 原生 GPU 图形应用框架，面向原版 **GNU Emacs 29.1+**（macOS Metal、Windows Direct3D 11、Linux Vulkan，零外部 UI 工具包依赖）。
 
@@ -83,4 +83,4 @@ make -C egfx/native
 
 ## 问题反馈与 PR
 
-`emacs-gfx/egaf` 为主仓 `packages/egaf` 的只读投影仓库。所有 bug 反馈、功能需求与 PR 统一提交到 [emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx/issues)，并在表单组件下拉框中选择 **`egaf`**。
+`emacs-gfx/egaf` 为主仓 `packages/egaf` 的只读投影仓库。`egaf` 相关的 bug 反馈与功能需求可直接提交到 [emacs-gfx/egaf/issues](https://github.com/emacs-gfx/egaf/issues)（也可在主仓 [emacs-gfx/emacs-gfx/issues](https://github.com/emacs-gfx/emacs-gfx/issues) 选择 `egaf`），Pull Request 请统一提交到 [emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx/pulls)。

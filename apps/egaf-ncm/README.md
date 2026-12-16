@@ -4,7 +4,7 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io/egaf/">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">egfx Archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
 </p>
 
-> **Read-only projection.** This repository mirrors `apps/egaf-ncm/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Please open all issues and pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
+> **Read-only projection.** This repository mirrors `apps/egaf-ncm/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Issues are welcome here (or in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**); please submit pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
 
 **`egaf-ncm`** is a NetEase Cloud Music 3.x native GPU desktop client (`M-x egaf-ncm`), docked mini-player sidebar (`M-x egaf-ncm-sidebar`), and view-decoupled headless Elisp music engine for stock **GNU Emacs 29.1+**, built declaratively on [`egaf`](https://github.com/emacs-gfx/egaf) and [`egfx`](https://github.com/emacs-gfx/egfx).
 

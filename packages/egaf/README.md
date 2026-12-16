@@ -4,7 +4,7 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io/egaf/">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">egfx Archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
 </p>
 
-> **Read-only projection.** This repository mirrors `packages/egaf/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Please open all issues and pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
+> **Read-only projection.** This repository mirrors `packages/egaf/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Issues are welcome here (or in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**); please submit pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
 
 **Emacs Graphical Application Framework (`egaf`)** is a five-layer declarative 120 FPS native GPU GUI framework for stock **GNU Emacs 29.1+**, built directly on [`egfx`](https://github.com/emacs-gfx/egfx)'s retained hardware rendering pipeline (macOS Metal, Windows Direct3D 11, and Linux Vulkan with zero external UI toolkit dependencies).
 
@@ -122,4 +122,4 @@ make -C egfx/native
 
 ## Issues & Pull Requests
 
-`emacs-gfx/egaf` is a read-only projection of `packages/egaf` in the `emacs-gfx` monorepo. Please file bug reports, feature requests, and pull requests at [emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx/issues) and select **`egaf`** as the affected component.
+`emacs-gfx/egaf` is a read-only projection of `packages/egaf` in the `emacs-gfx` monorepo. Please file `egaf` bug reports and feature requests directly in [emacs-gfx/egaf/issues](https://github.com/emacs-gfx/egaf/issues) (or in [emacs-gfx/emacs-gfx/issues](https://github.com/emacs-gfx/emacs-gfx/issues) under component `egaf`), and open all pull requests in [emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx/pulls).

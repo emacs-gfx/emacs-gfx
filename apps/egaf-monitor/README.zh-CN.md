@@ -4,7 +4,7 @@
   <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://emacs-gfx.github.io/zh-cn/egaf/">参考手册</a> · <a href="https://emacs-gfx.github.io/packages/">egfx 归档源</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">主仓 Monorepo</a>
 </p>
 
-> **只读投影仓。** 本仓库自动镜像自 **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)** 的 `apps/egaf-monitor/` 目录。提交 Issue 或 PR 请前往 **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**。
+> **只读投影仓。** 本仓库自动镜像自 **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)** 的 `apps/egaf-monitor/` 目录。欢迎直接在本仓提交 Issue，Pull Request 请统一提交到 **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**。
 
 **`egaf-monitor`** 是基于 [`egaf`](https://github.com/emacs-gfx/egaf) 纯 Emacs Lisp 声明式构建的跨主机 120 FPS 原生 GPU 活动监视器（`M-x egaf-monitor`）与紧凑停靠侧栏（`M-x egaf-monitor-sidebar`），统一覆盖本机工作站与 [`egfx-mesh`](https://github.com/emacs-gfx/egfx-mesh) 已连接远程 Linux 主机的操作系统与 Emacs 运行时遥测。
 

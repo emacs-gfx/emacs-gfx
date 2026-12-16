@@ -4,7 +4,7 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io/game-ecosystem/">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">egfx Archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
 </p>
 
-> **Read-only projection.** This repository mirrors `games/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Please open all issues and pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
+> **Read-only projection.** This repository mirrors `games/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Issues are welcome here (or in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**); please submit pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
 
 **EGFX Games** bundles the complete cross-platform 60 FPS native game ecosystem for stock **GNU Emacs 29.1+** built on [`egfx`](https://github.com/emacs-gfx/egfx), [`egfx-audio`](https://github.com/emacs-gfx/egfx-audio) (WAV, OGG/Vorbis, and procedural synthesis), and [`egfx-wgpu`](https://github.com/emacs-gfx/egfx-wgpu).
 
@@ -112,7 +112,7 @@ If you do not have a local C/Rust toolchain, run `M-x egfx-install-all-native` i
 
 ## Contributing
 
-This repository is a read-only projection. Please open issues and pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)** following [CONTRIBUTING.md](https://github.com/emacs-gfx/emacs-gfx/blob/main/CONTRIBUTING.md).
+This repository is a read-only projection. Please feel free to open issues here, and submit pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)** following [CONTRIBUTING.md](https://github.com/emacs-gfx/emacs-gfx/blob/main/CONTRIBUTING.md).
 
 ## License
 

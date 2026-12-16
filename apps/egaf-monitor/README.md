@@ -4,7 +4,7 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io/egaf/">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">egfx Archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
 </p>
 
-> **Read-only projection.** This repository mirrors `apps/egaf-monitor/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Please open all issues and pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
+> **Read-only projection.** This repository mirrors `apps/egaf-monitor/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Issues are welcome here (or in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**); please submit pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
 
 **`egaf-monitor`** is a cross-host 120 FPS native GPU Activity Monitor (`M-x egaf-monitor`) and compact docked sidebar (`M-x egaf-monitor-sidebar`) built declaratively on [`egaf`](https://github.com/emacs-gfx/egaf) in pure Emacs Lisp, unifying OS and Emacs runtime telemetry across your local workstation and connected [`egfx-mesh`](https://github.com/emacs-gfx/egfx-mesh) remote Linux hosts.
 
