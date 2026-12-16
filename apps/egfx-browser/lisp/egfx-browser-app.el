@@ -3446,7 +3446,9 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
       (setq-local cursor-in-non-selected-windows nil))))
 
 (defun egfx-browser--on-post-command ()
-  "Auto-clear transient echo-area messages and keep hidden cursor disabled."
+  "Record browser activity, keep cursor hidden, and clear transient echo."
+  (when (derived-mode-p 'egfx-browser-mode)
+    (setq egfx-browser--last-active (float-time)))
   (egfx-browser--enforce-no-cursor)
   (egfx-browser--maybe-schedule-current-echo))
 

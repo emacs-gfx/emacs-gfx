@@ -7609,5 +7609,80 @@ resolves all 5 `'auto' Emacs-idiomatic dimension variables cleanly."
       (when (egfx-live-p cv)
         (egfx-close cv)))))
 
+(ert-deftest egfx-browser-test-auto-suspend-defaults-and-visible-last-active ()
+  "Verify auto-suspend/auto-archive default to nil, visible tabs keep
+`last-active' fresh so switching away does not immediately suspend them,
+and `auto-archive-hours' alone does not destroy live WebViews."
+  (should (null (default-value 'egfx-browser-auto-suspend-minutes)))
+  (should (null (default-value 'egfx-browser-auto-archive-hours)))
+  (egfx-browser-test--with-profile
+    (let ((egfx-browser-auto-suspend-minutes nil)
+          (egfx-browser-auto-archive-hours nil)
+          (egfx-browser-auto-save-session nil)
+          (egfx-browser-auto-stack nil)
+          (orig-timer egfx-browser--auto-suspend-timer)
+          (tab-a nil)
+          (tab-b nil))
+      (unwind-protect
+          (progn
+            (setq tab-a (egfx-browser-open "https://keep-alive.example/a")
+                  tab-b (egfx-browser-open "https://keep-alive.example/b"))
+            ;; 1. Defaults (nil/nil): timer stays inactive and old tabs remain live.
+            (egfx-browser--tabs-update-auto-suspend-timer)
+            (should-not (timerp egfx-browser--auto-suspend-timer))
+            (let ((now 2000000.0))
+              (with-current-buffer tab-a
+                (setq egfx-browser--last-active (- now (* 24 3600.0))))
+              (should (equal (egfx-browser--butler-decay-tick now) '(0 . 0)))
+              (should-not (buffer-local-value 'egfx-browser--suspended tab-a))
+              (should-not (buffer-local-value 'egfx-browser--archived-earlier tab-a))
+              ;; 2. Opt-in auto-suspend: visible tab open >35m refreshes `last-active'
+              ;;    on tick, so hiding it 10s later must NOT immediately suspend it!
+              (let ((egfx-browser-auto-suspend-minutes 30))
+                (set-window-buffer (selected-window) tab-a)
+                (with-current-buffer tab-a
+                  (setq egfx-browser--last-active (- now (* 35 60.0))))
+                (should (equal (egfx-browser--butler-decay-tick now) '(0 . 0)))
+                (should (= (buffer-local-value 'egfx-browser--last-active tab-a) now))
+                ;; Switch away to tab-b and tick 10 seconds later: tab-a stays alive!
+                (set-window-buffer (selected-window) tab-b)
+                (should (equal (egfx-browser--butler-decay-tick (+ now 10.0)) '(0 . 0)))
+                (should-not (buffer-local-value 'egfx-browser--suspended tab-a))
+                ;; After genuinely being hidden for 31 minutes, tab-a suspends cleanly.
+                (should (equal (egfx-browser--butler-decay-tick (+ now (* 31 60.0)))
+                               '(1 . 0)))
+                (should (buffer-local-value 'egfx-browser--suspended tab-a)))
+              ;; 3. Opt-in `auto-archive-hours' WITHOUT `auto-suspend-minutes' folds
+              ;;    stale hidden tabs into `Earlier' without killing their live WebView.
+              (let ((egfx-browser-auto-suspend-minutes nil)
+                    (egfx-browser-auto-archive-hours 12)
+                    (tab-c (egfx-browser-open "https://archive-only.example/c")))
+                (unwind-protect
+                    (progn
+                      (set-window-buffer (selected-window) tab-b)
+                      (with-current-buffer tab-c
+                        (setq egfx-browser--last-active (- now (* 14 3600.0))))
+                      (should (equal (egfx-browser--butler-decay-tick now) '(0 . 1)))
+                      (should (buffer-local-value 'egfx-browser--archived-earlier tab-c))
+                      (should-not (buffer-local-value 'egfx-browser--suspended tab-c))
+                      (should (egfx-browser--canvas-of tab-c)))
+                  (when (buffer-live-p tab-c) (kill-buffer tab-c))))
+              ;; 4. Live `:set' starts and cancels the decay timer automatically.
+              (let ((saved-susp (default-value 'egfx-browser-auto-suspend-minutes)))
+                (unwind-protect
+                    (progn
+                      (customize-set-variable 'egfx-browser-auto-suspend-minutes 45)
+                      (should (timerp egfx-browser--auto-suspend-timer))
+                      (customize-set-variable 'egfx-browser-auto-suspend-minutes nil)
+                      (should-not (timerp egfx-browser--auto-suspend-timer)))
+                  (set-default 'egfx-browser-auto-suspend-minutes saved-susp)
+                  (egfx-browser--tabs-update-auto-suspend-timer)))))
+        (when (buffer-live-p tab-a) (kill-buffer tab-a))
+        (when (buffer-live-p tab-b) (kill-buffer tab-b))
+        (when (and (timerp egfx-browser--auto-suspend-timer)
+                   (not (eq egfx-browser--auto-suspend-timer orig-timer)))
+          (cancel-timer egfx-browser--auto-suspend-timer)
+          (setq egfx-browser--auto-suspend-timer orig-timer))))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

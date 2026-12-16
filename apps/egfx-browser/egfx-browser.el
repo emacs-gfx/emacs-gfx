@@ -159,7 +159,7 @@
 ;; When non-nil, hovering inactive top-bar tabs shows a live WebView preview card.
 ;;
 ;; Variable: egfx-browser-auto-archive-hours
-;; Idle hours after which untouched unpinned tabs fold into the `Earlier' drawer (default 12).
+;; Optional idle hours before untouched unpinned tabs fold into `Earlier' (default nil).
 ;;
 ;; Variable: egfx-browser-auto-stack
 ;; When non-nil, automatically bundle related child or same-domain tabs into colored stacks.
@@ -267,7 +267,7 @@
 ;; Alist of `(KEY . COMMAND)' user overrides applied on top of `egfx-browser-keymap-style'.
 ;;
 ;; Variable: egfx-browser-auto-suspend-minutes
-;; Idle minutes after which hidden browser tabs are suspended, or nil.
+;; Optional idle minutes before hidden browser tabs are suspended (default nil).
 ;;
 ;; Variable: egfx-browser-zoom-step
 ;; Zoom increment or decrement applied by zoom commands.

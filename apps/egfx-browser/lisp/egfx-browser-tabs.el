@@ -427,22 +427,32 @@ bookmarks, `browse-url', or `egfx-browser-open-file'):
 (defvar egfx-browser--startup-session-toast-delay 0.15
   "Seconds to wait after first tab creation before showing the restore popup.")
 
-(defcustom egfx-browser-auto-suspend-minutes 30
+(defcustom egfx-browser-auto-suspend-minutes nil
   "Idle minutes after which hidden browser tabs release WebView RAM (Stage 1).
-Defaults to 30 minutes (0 MB when sleeping, <30 ms wake with scroll and form
-drafts intact; audio-playing, visible, Split-View, `need=human', and 24/7
-keep-alive tabs are automatically exempt).  Set to nil to disable."
-  :type '(choice (const :tag "Disabled" nil)
+Defaults to nil (disabled — open tabs stay alive without forced reloads;
+press `z' to suspend a tab manually).  Set to a positive integer (e.g. 30)
+to release hidden WebView processes after that many idle minutes away from
+the tab (visible, Split-View, pinned, audio-playing, `need=human', and 24/7
+keep-alive tabs are automatically exempt)."
+  :type '(choice (const :tag "Disabled (keep tabs alive)" nil)
                  (integer :tag "Minutes"))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (fboundp 'egfx-browser--tabs-update-auto-suspend-timer)
+           (egfx-browser--tabs-update-auto-suspend-timer)))
   :group 'egfx-browser)
 
-(defcustom egfx-browser-auto-archive-hours 12
+(defcustom egfx-browser-auto-archive-hours nil
   "Idle hours after which untouched unpinned tabs fold into `Earlier' (Stage 2).
-Moves stale temporary tabs out of the main tab list into the quiet collapsible
-`Earlier' drawer at the bottom of the sidebar without deleting them.
-Set to nil to disable automatic `Earlier' folding."
+Defaults to nil (disabled).  Set to a positive number of hours (e.g. 12) to
+fold stale temporary tabs out of the main tab list into the collapsible
+`Earlier' drawer at the bottom of the sidebar without deleting them."
   :type '(choice (const :tag "Disabled" nil)
                  (number :tag "Hours"))
+  :set (lambda (sym val)
+         (set-default sym val)
+         (when (fboundp 'egfx-browser--tabs-update-auto-suspend-timer)
+           (egfx-browser--tabs-update-auto-suspend-timer)))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-auto-stack t
@@ -2450,20 +2460,26 @@ the `Earlier' drawer.  Returns `(SUSPENDED . ARCHIVED)'."
       ;; Sweep across ALL warm Spaces so idle background Spaces release WebView RAM too!
       (dolist (buf (egfx-browser--all-buffers t))
         (when (buffer-live-p buf)
-          (let ((st (egfx-browser--tabs-buffer-snapshot buf)))
-            (when (and st (not (egfx-browser--tab-decay-exempt-p buf st)))
-              (let ((last (float (or (plist-get st :last-active) ts))))
-                (when (and susp-cutoff (plist-get st :live) (< last susp-cutoff))
-                  (egfx-browser--suspend-buffer buf)
-                  (cl-incf n-susp))
-                (when (and arch-cutoff
-                           (not (plist-get st :archived-earlier))
-                           (< last arch-cutoff))
-                  (when (plist-get st :live)
-                    (egfx-browser--suspend-buffer buf))
-                  (with-current-buffer buf
-                    (setq egfx-browser--archived-earlier t))
-                  (cl-incf n-arch)))))))
+          (if (or (get-buffer-window buf t)
+                  (eq buf egfx-browser--split-secondary-buffer))
+              ;; Refresh `last-active' while visible so idle duration only starts
+              ;; after the user actually switches away from this tab.
+              (with-current-buffer buf
+                (setq egfx-browser--last-active ts))
+            (let ((st (egfx-browser--tabs-buffer-snapshot buf)))
+              (when (and st (not (egfx-browser--tab-decay-exempt-p buf st)))
+                (let ((last (float (or (plist-get st :last-active) ts))))
+                  (when (and susp-cutoff (plist-get st :live) (< last susp-cutoff))
+                    (egfx-browser--suspend-buffer buf)
+                    (cl-incf n-susp))
+                  (when (and arch-cutoff
+                             (not (plist-get st :archived-earlier))
+                             (< last arch-cutoff))
+                    (when (and susp-cutoff (plist-get st :live))
+                      (egfx-browser--suspend-buffer buf))
+                    (with-current-buffer buf
+                      (setq egfx-browser--archived-earlier t))
+                    (cl-incf n-arch))))))))
       (when (> n-arch 0)
         (egfx-browser--butler-prune-empty-groups)
         (egfx-browser--session-mark-dirty)

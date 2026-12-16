@@ -3390,7 +3390,7 @@ clicks on visible tabs (0.0px layout jitter)."
                                      #'egfx-browser-group-menu))
              (egfx-browser--vec-plus fg-mut 11.5)
              (egaf-text "Group" :size (- base-px 1.5) :color fg-mut :ellipsis nil)))
-         ;; Quiet `Earlier` (12h+ auto-archived) collapsible drawer
+         ;; Quiet `Earlier` (archived) collapsible drawer
          (when earlier
            (egaf-vstack :width 'fill :margin '(8 0 0 0) :padding '(6 0 0 0) :gap 3.0
                         :border-top (list 1.0 (egaf-style-get st :border-subtle))
