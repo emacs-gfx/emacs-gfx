@@ -12,7 +12,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-darwin-arm64.dylib"
           ],
-          "sha256": "d69b20a792b981e690e4421f9748361ee3fd973245e4b1347986970d0399c700",
+          "sha256": "56a37ac2e410eaaee462300a05220ef3ec4c0067e9d2eaee4d1afb7430cd2cbf",
           "size": 294464
         },
         "darwin-x86_64": {
@@ -20,7 +20,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-darwin-x86_64.dylib"
           ],
-          "sha256": "ee9c89c98112e22982d54ee0d303e05ce68b72e58f3b94da63e685ff21666706",
+          "sha256": "f3655631f1518402ec422e6175b34a7cc00a38f74d05756255297db0d8b0fe6b",
           "size": 269896
         },
         "linux-arm64": {
@@ -28,7 +28,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-linux-arm64.so"
           ],
-          "sha256": "bea3125ac1390748303cf2aaa911106abc5759c0450a2816e7bf3e2b0a04d7aa",
+          "sha256": "f153c61a9ba1aebe6c85635423fa2edf3ebb3c4f7a27c847838d9f36481eab04",
           "size": 288880
         },
         "linux-x86_64": {
@@ -36,7 +36,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-linux-x86_64.so"
           ],
-          "sha256": "f669395ad14cbd1cd59e19d6573fc1835cc6effc9a279e24721b274f5aa36887",
+          "sha256": "dae529cfd7213780c3a12edc9411d0644b29c432457e5ff7868f4d2fd3fb7d6e",
           "size": 302040
         },
         "windows-x86_64": {
@@ -44,8 +44,8 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-windows-x86_64.dll"
           ],
-          "sha256": "faa15b56533fbfc58bd276515dc0511d8d97250f2e5c0587a662c925511ff20d",
-          "size": 316555
+          "sha256": "1a306a56ae428a6ade0544c660930d2aee7db67632ac6dd5c90a121c0c607989",
+          "size": 318596
         }
       }
     }
