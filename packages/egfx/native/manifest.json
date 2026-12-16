@@ -28,7 +28,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-linux-arm64.so"
           ],
-          "sha256": "3c54e513774817faea77971250c6a1a1520478daddf7f56bac00fa72858b3646",
+          "sha256": "f153c61a9ba1aebe6c85635423fa2edf3ebb3c4f7a27c847838d9f36481eab04",
           "size": 288880
         },
         "linux-x86_64": {
@@ -36,7 +36,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-linux-x86_64.so"
           ],
-          "sha256": "33030c0d8121965fe6816a640938e2f41eb98df12e9b89c518523fdb4f63c259",
+          "sha256": "dae529cfd7213780c3a12edc9411d0644b29c432457e5ff7868f4d2fd3fb7d6e",
           "size": 302040
         },
         "windows-x86_64": {

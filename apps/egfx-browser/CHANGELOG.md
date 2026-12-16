@@ -4,6 +4,12 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.8] - 2026-12-16
+
+### Fixed
+
+- **Windows WebView2 start page & error page actions unresponsive**: Normalize Edge WebView2's synthetic base64 `data:text/html;...` navigation URIs from `NavigateToString` (`load-html`) to `about:blank` in the Win32 native backend (`egfx_webview_win32.c` / `egfx_webview_common.c`), and ignore synthetic `data:text/html[;,]` navigation/load-error events during inline HTML display in Elisp (`egfx-browser-app.el` / `egfx-browser-start.el`) so clicking start-page tiles, session restore, search, quick commands, and built-in error-page buttons works reliably on Windows (including with older native DLLs), while keeping explicit user `data:text/html,` navigation intact.
+
 ## [0.8.7] - 2026-12-16
 
 ### Fixed

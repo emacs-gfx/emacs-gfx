@@ -12,7 +12,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-darwin-arm64.dylib"
           ],
-          "sha256": "18d288cadf741d9b9aa272c5a64f42cf8dd232114c4bc194a6107d062509c687",
+          "sha256": "8793798da12ed83e0daee7690b340407ac822b6cf1224d9dfa0ee3f954be002c",
           "size": 6014776
         },
         "darwin-x86_64": {
@@ -20,7 +20,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-darwin-x86_64.dylib"
           ],
-          "sha256": "457ccbac90ba13319b3f48c29f346cc39179703dd5bfc98e9d8040e5e3cca8e3",
+          "sha256": "a1e1f1aae8bbd2f2eb1ddd5218c5d43a684d9938a204bcd36247c6e7149f9820",
           "size": 5963392
         },
         "linux-arm64": {
@@ -28,7 +28,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-linux-arm64.so"
           ],
-          "sha256": "909e5a074d76cbf9201cfc18d38d4dcef4af5fd1ad77de5bf28c64abdd73a8e3",
+          "sha256": "f4f93253366490fdcbb527d13a5234843412fb44f0eabeeefb91f97e968240b0",
           "size": 11072040
         },
         "linux-x86_64": {
@@ -36,7 +36,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-linux-x86_64.so"
           ],
-          "sha256": "fce35548bc6aad0f886e3a499906649cb1b4159c9b06ed2ca9bf99f014000c86",
+          "sha256": "9a9333152a3774b997cd8ccfff48e414e326fa6b8f5fda92d10bd6c00a4dfa2d",
           "size": 10861440
         },
         "windows-x86_64": {
@@ -44,7 +44,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-windows-x86_64.dll"
           ],
-          "sha256": "79ab4b41f7e80ec34ac9e834349701d811bca53c342c5182051effb4d92f0b0b",
+          "sha256": "30cab3b369f3a5ff0f54f9accd0fcb243ff5bdc43203188c59260456a1ab1ace",
           "size": 11452855
         }
       }
