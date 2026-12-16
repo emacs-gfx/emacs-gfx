@@ -2153,20 +2153,36 @@
 
   function extractSelectionHtml(doc, url) {
     if (typeof window === 'undefined' || !window.getSelection) return null;
+    var bridge = window.__egfxBridge;
     var sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0) return null;
-    var plain = sel.toString().trim();
+    var bridgeRange = bridge && typeof bridge.selectedRange === 'function' ? bridge.selectedRange() : null;
+    var bridgeText = bridge && typeof bridge.selectedText === 'function' ? String(bridge.selectedText() || '').trim() : '';
+    var plain = (sel ? sel.toString().trim() : '') || bridgeText;
     if (!plain) return null;
 
     var container = doc.createElement('div');
     var firstAncestor = null;
-    for (var i = 0; i < sel.rangeCount; i++) {
-      var range = sel.getRangeAt(i);
-      if (!firstAncestor) {
-        var ca = range.commonAncestorContainer;
-        firstAncestor = ca && ca.nodeType === 1 ? ca : (ca && ca.parentElement);
+    if (bridgeRange) {
+      var bca = bridgeRange.commonAncestorContainer;
+      firstAncestor = bca && bca.nodeType === 1 ? bca : (bca && bca.parentElement);
+      container.appendChild(bridgeRange.cloneContents());
+    } else if (sel && sel.rangeCount > 0) {
+      for (var i = 0; i < sel.rangeCount; i++) {
+        var range = sel.getRangeAt(i);
+        if (!firstAncestor) {
+          var ca = range.commonAncestorContainer;
+          firstAncestor = ca && ca.nodeType === 1 ? ca : (ca && ca.parentElement);
+        }
+        container.appendChild(range.cloneContents());
       }
-      container.appendChild(range.cloneContents());
+    }
+    if (!container.textContent.trim()) {
+      var lines = plain.split(/\n+/);
+      for (var li = 0; li < lines.length; li++) {
+        var p = doc.createElement('p');
+        p.textContent = lines[li];
+        container.appendChild(p);
+      }
     }
 
     // Remove noise nodes inside cloned selection

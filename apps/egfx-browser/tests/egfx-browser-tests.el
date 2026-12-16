@@ -2066,9 +2066,17 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
                 (should (string-match-p "ChatGPT" hl1))
                 (should-not (string-match-p "https://chatgpt\\.com" hl1))
                 (should (<= (abs (- (string-width hl1) (string-width hl2))) 2)))))
-          ;; Copy selection queries `window.__egfxBridge.selectedText'
+          ;; Copy selection and Org store-link both query `window.__egfxBridge.selectedText'
           (setq calls nil)
           (egfx-browser-copy-selection)
+          (should (cl-find-if (lambda (c)
+                                (and (eq (nth 1 c) 'eval-js)
+                                     (string-match-p "selectedText" (or (nth 1 (nth 2 c)) ""))))
+                              calls))
+          (setq calls nil)
+          (cl-letf (((symbol-function 'egfx-canvas-info)
+                     (lambda (_cv) '(:backend native-container))))
+            (egfx-browser-org-store-link))
           (should (cl-find-if (lambda (c)
                                 (and (eq (nth 1 c) 'eval-js)
                                      (string-match-p "selectedText" (or (nth 1 (nth 2 c)) ""))))

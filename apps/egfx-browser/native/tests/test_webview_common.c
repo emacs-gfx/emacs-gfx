@@ -251,11 +251,17 @@ test_bootstrap_js (void)
 	CHECK(strstr(js, "function isDrAdoptedSheet(") != NULL);
 	CHECK(strstr(js, "egfx:need-darkreader") != NULL);
 	CHECK(strstr(js, "darkReaderSuspended") != NULL);
-	/* Selection preservation focus-loss gating + explicit cache control (Issue #14 / PR #3) */
+	/* Selection preservation focus-loss gating + Shadow DOM composed ranges (Issue #14 / PR #3) */
 	CHECK(strstr(js, "winFocused") != NULL);
 	CHECK(strstr(js, "function restoreSel(fromBlur)") != NULL);
 	CHECK(strstr(js, "function clearSelection(") != NULL);
 	CHECK(strstr(js, "function syncSelection(") != NULL);
+	CHECK(strstr(js, "function deepSelRange(") != NULL);
+	CHECK(strstr(js, "function snapSel(") != NULL);
+	CHECK(strstr(js, "function ensureSelCssIn(") != NULL);
+	CHECK(strstr(js, "getComposedRanges") != NULL);
+	CHECK(strstr(js, "setBaseAndExtent") != NULL);
+	CHECK(strstr(js, "selectedRange:selectedRange") != NULL);
 	CHECK(strstr(js, "clearSelection:clearSelection") != NULL);
 	CHECK(strstr(js, "syncSelection:syncSelection") != NULL);
 	/* Interactive ARIA widget & modal focus tracking + Escape dismissal (Issue #22, #31) */

@@ -297,7 +297,7 @@ the kill ring.  If text is selected on the web page, appends a quote block."
                                  :backend)
                       'mock)))
         (egfx-browser-eval-js
-         "(window.getSelection?window.getSelection().toString().trim():'')"
+         "(window.__egfxBridge&&window.__egfxBridge.selectedText?window.__egfxBridge.selectedText().trim():(window.getSelection?window.getSelection().toString().trim():''))"
          (lambda (ok sel)
            (let ((out (if (and ok (stringp sel) (not (string-empty-p sel)))
                           (format "%s\n#+begin_quote\n%s\n#+end_quote\n" org-link sel)
