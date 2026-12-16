@@ -1227,6 +1227,35 @@ When OPEN-P is non-nil, renders an open-pocket folder silhouette."
                                              (9.6 3.6) (10.7 5.2) (10.7 7.4))
                          :stroke color :line-width 1.5)))))
 
+(defun egfx-browser--vec-tune (color)
+  "Render crisp Page Controls sliders vector icon in COLOR."
+  (egaf-vector
+   :width 15.0 :height 15.0 :view-box '(0 0 16 16) :dom-ignore t
+   :render (lambda (_w _h)
+             (list (list :line :x1 2.4 :y1 5.0 :x2 7.8 :y2 5.0
+                         :stroke color :line-width 1.45)
+                   (list :line :x1 12.2 :y1 5.0 :x2 13.6 :y2 5.0
+                         :stroke color :line-width 1.45)
+                   (list :circle :cx 10.0 :cy 5.0 :r 2.0
+                         :stroke color :line-width 1.45)
+                   (list :line :x1 2.4 :y1 11.0 :x2 3.8 :y2 11.0
+                         :stroke color :line-width 1.45)
+                   (list :line :x1 8.2 :y1 11.0 :x2 13.6 :y2 11.0
+                         :stroke color :line-width 1.45)
+                   (list :circle :cx 6.0 :cy 11.0 :r 2.0
+                         :stroke color :line-width 1.45)))))
+
+(defun egfx-browser--vec-alert (color)
+  "Render crisp security warning/error alert triangle icon in COLOR."
+  (egaf-vector
+   :width 15.0 :height 15.0 :view-box '(0 0 16 16) :dom-ignore t
+   :render (lambda (_w _h)
+             (list (list :polygon :points '((8.0 2.3) (14.2 13.3) (1.8 13.3))
+                         :stroke color :line-width 1.45)
+                   (list :line :x1 8.0 :y1 6.0 :x2 8.0 :y2 9.4
+                         :stroke color :line-width 1.55)
+                   (list :circle :cx 8.0 :cy 11.35 :r 0.85 :fill color)))))
+
 (defun egfx-browser--vec-globe (color &optional size)
   "Render clean web globe fallback vector icon in COLOR."
   (let ((sz (float (or size 15.0))))
@@ -1877,8 +1906,176 @@ when the sidebar renders the padlock inline inside the address box)."
                 out)))
         (nreverse out)))))
 
+(defun egfx-browser--shell-page-controls-info (active)
+  "Return fixed-slot Page Controls metadata plist for ACTIVE browser buffer.
+Keys: `:start-p', `:security' (`error', `insecure', `secure', or `local'),
+`:dot-kind' (`warn', `priv', `accent', or nil), and `:overrides' (list of tags)."
+  (if (not (buffer-live-p active))
+      (list :start-p t :security 'local :dot-kind nil :overrides nil)
+    (with-current-buffer active
+      (let* ((url (or egfx-browser--url ""))
+             (start-p (egfx-browser--start-page-url-p url))
+             (sec-raw (and (not start-p) (egfx-browser--security-state)))
+             (sec (cond
+                   ((and egfx-browser--last-error
+                         (or (plist-get egfx-browser--last-error :tls)
+                             (plist-get egfx-browser--last-error :crash)))
+                    'error)
+                   ((eq sec-raw 'error) 'error)
+                   ((eq sec-raw 'insecure) 'insecure)
+                   ((eq sec-raw 'secure) 'secure)
+                   (t 'local)))
+             (priv-p (and egfx-browser--private t))
+             (prof-p (and (not priv-p)
+                          (stringp egfx-browser--profile-name)
+                          (not (string-empty-p egfx-browser--profile-name))
+                          (not (string= egfx-browser--profile-name "default"))
+                          (not (and (fboundp 'egfx-browser--client-remote-entry-for)
+                                    (egfx-browser--client-remote-entry-for
+                                     egfx-browser--profile-name)))))
+             (adoff-p (and egfx-browser-adblock-enabled
+                           (not start-p)
+                           (fboundp 'egfx-browser--adblock-site-allowed-p)
+                           (egfx-browser--adblock-site-allowed-p
+                            url egfx-browser--profile-dir)))
+             (read-p (and egfx-browser--reader-active t))
+             (font-p (and (not start-p)
+                          (fboundp 'egfx-browser--font-override-effective)
+                          (egfx-browser--font-override-effective active)))
+             (zoom-p (and (numberp egfx-browser--zoom)
+                          (> (abs (- egfx-browser--zoom 1.0)) 0.01)))
+             (ka-p (and (fboundp 'egfx-browser--keep-alive-p)
+                        (egfx-browser--keep-alive-p active)))
+             (ov (delq nil
+                       (list (when adoff-p "AD-OFF")
+                             (when priv-p "PRIV")
+                             (when font-p "Aa")
+                             (when zoom-p (format "%d%%" (round (* 100.0 egfx-browser--zoom))))
+                             (when read-p "READ")
+                             (when ka-p "KEEP-ALIVE")
+                             (when prof-p (format "[%s]" egfx-browser--profile-name)))))
+             (dot-kind (cond
+                        (adoff-p 'warn)
+                        (priv-p 'priv)
+                        (ov 'accent)
+                        (t nil))))
+        (list :start-p start-p :security sec :dot-kind dot-kind :overrides ov)))))
+
+(defun egfx-browser--shell-right-global-nodes (active st vw base-px)
+  "Build session/global right-side status pills (Remote/DL) that never jitter tabs."
+  (when (and (buffer-live-p active) (>= vw 620.0))
+    (with-current-buffer active
+      (let* ((acc (egaf-style-get st :accent))
+             (warn (egaf-style-get st :warning))
+             (ok (egaf-style-get st :success))
+             (surf2 (egaf-style-get st :surface-2))
+             (out nil))
+        ;; 1. Remote Browser Server P2P / SSH status pill (session-scoped)
+        (when-let* ((rem (and (fboundp 'egfx-browser--client-remote-entry-for)
+                              (egfx-browser--client-remote-entry-for
+                               egfx-browser--profile-name
+                               (egfx-browser--active-session)))))
+          (let* ((rhost (or (alist-get 'host rem) "remote"))
+                 (short-h (car (split-string rhost "@\\|\\.")))
+                 (lstate (or (alist-get 'link_state rem) "connected"))
+                 (tr (or (alist-get 'transport rem) "ssh"))
+                 (p2p-p (string-match-p "p2p" tr))
+                 (rtt (alist-get 'rtt_ms rem))
+                 (offline-p (equal lstate "offline"))
+                 (reconn-p (member lstate '("reconnecting" "syncing" "connecting")))
+                 (lbl (cond (offline-p (format "%s:OFFLINE" short-h))
+                            (reconn-p (format "%s:SYNC" short-h))
+                            (t (format "%s:%s%s" short-h (if p2p-p "P2P" "SSH")
+                                       (if (and (numberp rtt) (> rtt 0))
+                                           (format " %dms" (max 1 (round rtt)))
+                                         "")))))
+                 (bcol (cond ((or offline-p reconn-p) warn) (p2p-p ok) (t acc))))
+            (push (egfx-browser--shell-chip
+                   'shell-btn-remote lbl surf2 bcol base-px
+                   #'egfx-browser-remote-ports)
+                  out)))
+        ;; 2. Active Download progress pill (`↓ 42%', global across tabs)
+        (let ((dls (and (fboundp 'egfx-browser--downloads-active-summary)
+                        (egfx-browser--downloads-active-summary))))
+          (when (and (stringp dls) (not (string-empty-p (string-trim dls))))
+            (push (egfx-browser--shell-chip
+                   'shell-btn-dl (string-trim dls) surf2 warn base-px
+                   #'egfx-browser-downloads)
+                  out)))
+        (nreverse out)))))
+
+(defun egfx-browser--shell-topbar-transient-nodes (active st base-px)
+  "Build transient interactive mode & find pills for the non-reflowing topbar HUD.
+Covers live keyboard/agent states (`! NEED HUMAN', `REC', `PASS', `CARET'/
+`VISUAL', `INPUT') and active in-page Find (`/query 3/17') without altering
+tab-strip layout width (0.0px tab jitter)."
+  (when (buffer-live-p active)
+    (with-current-buffer active
+      (let* ((acc (egaf-style-get st :accent))
+             (warn (egaf-style-get st :warning))
+             (warn-fg (egfx-browser--contrast-fg warn))
+             (ok (egaf-style-get st :success))
+             (ok-fg (egfx-browser--contrast-fg ok))
+             (err (egaf-style-get st :danger))
+             (err-fg (egfx-browser--contrast-fg err))
+             (surf2 (egaf-style-get st :surface-2))
+             (out nil))
+        (cond
+         (egfx-browser--need-human
+          (let ((msg (truncate-string-to-width
+                      (if (and (stringp egfx-browser--act-msg)
+                               (not (string-empty-p egfx-browser--act-msg)))
+                          egfx-browser--act-msg
+                        "NEED HUMAN")
+                      18 nil nil "…")))
+            (push (egfx-browser--shell-chip
+                   'shell-badge-human (concat "! " msg) warn warn-fg base-px
+                   #'egfx-browser-tab-resolve-activity)
+                  out)))
+         (egfx-browser--syscall-recording
+          (push (egfx-browser--shell-chip
+                 'shell-badge-rec "REC" err err-fg base-px
+                 #'egfx-browser-syscall-record)
+                out))
+         (egfx-browser--passthrough
+          (push (egfx-browser--shell-chip
+                 'shell-badge-pass "PASS" warn warn-fg base-px
+                 #'egfx-browser-focus-emacs)
+                out))
+         ((bound-and-true-p egfx-browser-caret-mode)
+          (push (egfx-browser--shell-chip
+                 'shell-badge-caret
+                 (if (bound-and-true-p egfx-browser--caret-visual) "VISUAL" "CARET")
+                 ok ok-fg base-px
+                 #'egfx-browser-caret-exit)
+                out))
+         ((and egfx-browser--web-focused
+               (or egfx-browser--input-active (not egfx-browser-auto-focus)))
+          (push (egfx-browser--shell-chip
+                 'shell-badge-input "INPUT" ok ok-fg base-px
+                 #'egfx-browser-focus-emacs)
+                out)))
+        (when (and (stringp egfx-browser--find-query)
+                   (not (string-empty-p egfx-browser--find-query)))
+          (let* ((cnt (cond
+                       ((eq egfx-browser--find-found 'pending) " …")
+                       ((> (or egfx-browser--find-count 0) 0)
+                        (if (> (or egfx-browser--find-index 0) 0)
+                            (format " %d/%d" egfx-browser--find-index egfx-browser--find-count)
+                          (format " %d" egfx-browser--find-count)))
+                       ((eq egfx-browser--find-found nil) " 0/0")
+                       (t "")))
+                 (qshort (truncate-string-to-width egfx-browser--find-query 14 nil nil "…"))
+                 (fcol (if (eq egfx-browser--find-found nil) err acc)))
+            (push (egfx-browser--shell-chip
+                   'shell-btn-find (format "/%s%s" qshort cnt)
+                   surf2 fcol base-px
+                   #'egfx-browser-find-next #'egfx-browser-find-clear)
+                  out)))
+        (nreverse out)))))
+
 (defun egfx-browser--shell-right-dynamic-nodes (active st vw base-px)
-  "Build right-side dynamic status & control pills (Remote/Audio/Zoom/Find/DL)."
+  "Build right-side dynamic status & control pills for `minimal' address bar."
   (when (and (buffer-live-p active) (>= vw 620.0))
     (with-current-buffer active
       (let* ((acc (egaf-style-get st :accent))
@@ -1913,7 +2110,7 @@ when the sidebar renders the padlock inline inside the address box)."
                    'shell-btn-remote lbl surf2 bcol base-px
                    #'egfx-browser-remote-ports)
                   out)))
-        ;; 2. Active-page Audio Mute speaker button
+        ;; 2. Active-page Audio Mute speaker button (minimal mode has no tab pills)
         (when (or egfx-browser--playing-audio egfx-browser--muted)
           (push (egfx-browser--shell-icon-btn
                  'shell-btn-audio
@@ -2296,8 +2493,6 @@ clicks on visible tabs (0.0px layout jitter)."
                            (buffer-local-value 'egfx-browser--url active))
                       ""))
          (start-p (egfx-browser--start-page-url-p act-url))
-         (sec-state (and (buffer-live-p active) (not start-p)
-                         (with-current-buffer active (egfx-browser--security-state))))
          (bookmarked (and (not start-p)
                           (not (string-empty-p act-url))
                           (not (and (buffer-live-p active)
@@ -2326,79 +2521,77 @@ clicks on visible tabs (0.0px layout jitter)."
          (accent (egaf-style-get st :accent))
          (warn-col (egaf-style-get st :warning))
          (ok-col (egaf-style-get st :success))
-         (act-badges (egfx-browser--shell-active-badges active st base-px t))
-         (right-dyn (egfx-browser--shell-right-dynamic-nodes active st vw base-px))
+         (err-col (egaf-style-get st :danger))
+         (priv-col (or (egaf-style-get st :priv) "#c084fc"))
+         (act-badges (when addr-only-p
+                       (egfx-browser--shell-active-badges active st base-px t)))
+         (right-dyn (if addr-only-p
+                        (egfx-browser--shell-right-dynamic-nodes active st vw base-px)
+                      (egfx-browser--shell-right-global-nodes active st vw base-px)))
+         (page-ctrl (unless addr-only-p
+                      (egfx-browser--shell-page-controls-info active)))
+         (transient-nodes (unless addr-only-p
+                            (egfx-browser--shell-topbar-transient-nodes active st base-px)))
          (hairline (egaf-color-alpha fg (if dark-p 0.13 0.14)))
          (act-gleam (egaf-color-alpha fg (if dark-p 0.14 0.15)))
          (tab-h (min (- top-h 4.0) 28.0))
-         ;; Exact visible tab-strip viewport width in logical `dp'
+         ;; Invariant tab-strip viewport geometry in logical `dp' (0.0px shift across ALL tab switches!)
+         (l-cnt (if (eq legacy-style 'none) 3 4))
+         (left-w (+ (* (float l-cnt) 28.0)
+                    (* (float (max 0 (1- l-cnt))) 2.0)))
+         (pin-w (if (and pinned (not addr-only-p))
+                    (let ((pw 6.0)
+                          (pn (length pinned)))
+                      (dolist (pb pinned)
+                        (let* ((pst (egfx-browser--tabs-buffer-snapshot pb))
+                               (phome (or (plist-get pst :pinned-home-url) ""))
+                               (purl (or (plist-get pst :url) ""))
+                               (drifted (and (not (string-empty-p phome))
+                                             (not (equal phome purl))))
+                               (paud (or (plist-get pst :playing-audio)
+                                         (plist-get pst :muted)))
+                               (pttl (and pin-title-p
+                                          (egfx-browser--tab-display-title pst)))
+                               (tw (+ 16.0 14.0 2.0
+                                      (if (and pttl (not (string-empty-p pttl)))
+                                          (+ 5.0
+                                             (float (or (plist-get
+                                                         (egfx-measure-text
+                                                          pttl :size (- base-px 1.0)
+                                                          :font (egaf-style-get st :font-sans))
+                                                         :width)
+                                                        48.0)))
+                                        0.0)
+                                      (if drifted 9.5 0.0)
+                                      (if paud 21.0 0.0))))
+                          (setq pw (+ pw (if pin-title-p (min 132.0 tw) tw)))))
+                      (+ pw (* (float pn) 2.0) 9.0))
+                  0.0))
+         (right-dyn-w
+          (if right-dyn
+              (+ (cl-reduce #'+ (mapcar (lambda (n)
+                                          (egfx-browser--topbar-measure-node-w n st base-px))
+                                        right-dyn)
+                            :initial-value 0.0)
+                 (* 2.0 (float (max 0 (1- (length right-dyn))))))
+            0.0))
+         (r-fixed-cnt (+ (if (>= vw 620.0) 1 0)
+                         (if (>= vw 560.0) 1 0)
+                         1  ; split
+                         (if (eq legacy-style 'none) 0 1) ; omni
+                         1)) ; menu
+         (omni-extra (if (eq legacy-style 'popover) 24.0 0.0))
+         (r-items (+ (length right-dyn) r-fixed-cnt))
+         (right-w (+ right-dyn-w
+                     (* (float r-fixed-cnt) 28.0) omni-extra
+                     (* 2.0 (float (max 0 (1- r-items))))))
+         (top-children (+ 1 (if pinned 1 0) 1 1 1))
+         (outer-gaps (* 4.0 (float (max 0 (1- top-children)))))
          (strip-viewport-w
           (if addr-only-p
               (max 80.0 (- vw 280.0))
-            (let* ((l-cnt (if (eq legacy-style 'none) 3 4))
-                   (left-w (+ (* (float l-cnt) 28.0)
-                              (* (float (max 0 (1- l-cnt))) 2.0)
-                              (if (and loading (eq load-prog-style 'percent)) 32.0 0.0)))
-                   (pin-w (if pinned
-                              (let ((pw 6.0)
-                                    (pn (length pinned)))
-                                (dolist (pb pinned)
-                                  (let* ((pst (egfx-browser--tabs-buffer-snapshot pb))
-                                         (phome (or (plist-get pst :pinned-home-url) ""))
-                                         (purl (or (plist-get pst :url) ""))
-                                         (drifted (and (not (string-empty-p phome))
-                                                       (not (equal phome purl))))
-                                         (paud (or (plist-get pst :playing-audio)
-                                                   (plist-get pst :muted)))
-                                         (pttl (and pin-title-p
-                                                    (egfx-browser--tab-display-title pst)))
-                                         (tw (+ 16.0 14.0 2.0
-                                                (if (and pttl (not (string-empty-p pttl)))
-                                                    (+ 5.0
-                                                       (float (or (plist-get
-                                                                   (egfx-measure-text
-                                                                    pttl :size (- base-px 1.0)
-                                                                    :font (egaf-style-get st :font-sans))
-                                                                   :width)
-                                                                  48.0)))
-                                                  0.0)
-                                                (if drifted 9.5 0.0)
-                                                (if paud 21.0 0.0))))
-                                    (setq pw (+ pw (if pin-title-p (min 132.0 tw) tw)))))
-                                (+ pw (* (float pn) 2.0) 9.0))
-                            0.0))
-                   (act-badges-w
-                    (if act-badges
-                        (+ (cl-reduce #'+ (mapcar (lambda (n)
-                                                    (egfx-browser--topbar-measure-node-w n st base-px))
-                                                  act-badges)
-                                      :initial-value 0.0)
-                           (* 4.0 (float (max 0 (1- (length act-badges))))))
-                      0.0))
-                   (right-dyn-w
-                    (if right-dyn
-                        (+ (cl-reduce #'+ (mapcar (lambda (n)
-                                                    (egfx-browser--topbar-measure-node-w n st base-px))
-                                                  right-dyn)
-                                      :initial-value 0.0)
-                           (* 2.0 (float (max 0 (1- (length right-dyn))))))
-                      0.0))
-                   (r-fixed-cnt (+ (if (>= vw 620.0) 1 0)
-                                   (if (>= vw 560.0) 1 0)
-                                   1  ; split
-                                   (if (eq legacy-style 'none) 0 1) ; omni
-                                   1)) ; menu
-                   (omni-extra (if (eq legacy-style 'popover) 24.0 0.0))
-                   (r-items (+ (if act-badges 1 0)
-                               (length right-dyn)
-                               r-fixed-cnt))
-                   (right-w (+ act-badges-w right-dyn-w
-                               (* (float r-fixed-cnt) 28.0) omni-extra
-                               (* 2.0 (float (max 0 (1- r-items))))))
-                   (top-children (+ 1 (if pinned 1 0) 1 1 1))
-                   (outer-gaps (* 4.0 (float (max 0 (1- top-children))))))
-              (max 80.0
-                   (- vw 16.0 left-w pin-w 28.0 right-w outer-gaps 2.0)))))
+            (max 80.0
+                 (- vw 16.0 left-w pin-w 28.0 right-w outer-gaps 2.0))))
          (max-tab-px (egfx-browser--shell-effective-tab-max-width strip-viewport-w vw))
          ;; Chrome-style Shrink-to-Fit layout: both capped (`auto'/cols/dp) and `nil'/`fill'
          ;; shrink uniformly to keep ALL tabs visible inside `strip-viewport-w' with
@@ -2453,6 +2646,9 @@ clicks on visible tabs (0.0px layout jitter)."
                   (muted (plist-get bst :muted))
                   (susp (plist-get bst :suspended))
                   (nhuman (plist-get bst :need-human))
+                  (ka (and (fboundp 'egfx-browser--keep-alive-p)
+                           (egfx-browser--keep-alive-p b)))
+                  (tab-surf (if is-act elev-bg chrome-bg))
                   (tab-id-sym (intern (format "shell-tab-%s" tid)))
                   (cls-id-sym (intern (format "shell-close-%s" tid)))
                   (mut-id-sym (intern (format "shell-mute-%s" tid)))
@@ -2524,52 +2720,69 @@ clicks on visible tabs (0.0px layout jitter)."
                    (egfx-browser--shell-activate-tab b))))
                (unless is-dragging
                  (if icon-only-p
-                     ;; Tier 4: Centered 16dp favicon with corner audio/attention dot
+                     ;; Tier 4: Centered 16dp favicon with corner audio/attention/keep-alive dot
                      (list
                       (egaf-zstack :width 18.0 :height 18.0
                                    :align 'center :justify 'center
                                    :flex-shrink 0.0
                         (egfx-browser--shell-favicon burl st bpriv b 16.0)
-                        (when (or (and nhuman (not is-act)) audio muted)
+                        (when (or (and nhuman (not is-act)) audio muted ka)
                           (egaf-box :position 'absolute :right 0.0 :bottom 0.0
                                     :width 6.0 :height 6.0 :radius 99.0
                                     :bg (cond ((and nhuman (not is-act)) warn-col)
                                               (muted fg-mut)
-                                              (t ok-col))
-                                    :border (list 1.0 chrome-bg)))))
-                   (list
-                    (if (and nhuman (not is-act))
+                                              (audio ok-col)
+                                              (t accent))
+                                    :border (list 1.0 tab-surf)))))
+                   (let ((fav-dot (cond
+                                   ((and micro-title-p muted) fg-mut)
+                                   ((and micro-title-p audio) ok-col)
+                                   (ka accent)
+                                   (t nil))))
+                     (list
+                      (cond
+                       ((and nhuman (not is-act))
                         (egaf-box :width 15.0 :height 15.0
                                   :align 'center :justify 'center
                                   :flex-shrink 0.0
                           (egaf-box :width 7.0 :height 7.0
-                                    :radius 99.0 :bg warn-col))
-                      (egfx-browser--shell-favicon burl st bpriv b 15.0))
-                    (egaf-text ttl :size (- base-px 0.5)
-                               :weight (if is-act 'semibold 'normal)
-                               :color (cond (is-act fg) (susp fg-susp) (t fg-sec))
-                               :flex 1.0 :ellipsis t)
-                    (when (and (or audio muted) (not micro-title-p))
-                      (egaf-box :key mut-id-sym :id mut-id-sym
-                                :width cls-sz :height cls-sz :radius 3.0
-                                :align 'center :justify 'center
-                                :flex-shrink 0.0 :hover (list :bg hov-bg)
-                                :on-click (lambda (ev)
-                                            (egaf-stop-propagation ev)
-                                            (egfx-browser-toggle-mute-buffer b))
-                        (egfx-browser--vec-speaker (if muted fg-mut ok-col) muted t)))
-                    (when show-close-p
-                      (egaf-box :key cls-id-sym :id cls-id-sym
-                                :width cls-sz :height cls-sz :radius 3.0
-                                :align 'center :justify 'center
-                                :flex-shrink 0.0
-                                :hover (list :bg (egaf-color-alpha (egaf-style-get st :danger) 0.20))
-                                :on-click (lambda (ev)
-                                            (egaf-stop-propagation ev)
-                                            (egfx-browser--shell-call-in-browser
-                                             (lambda () (egfx-browser--close-buffer b))))
-                        (egfx-browser--vec-stop (if is-act fg-sec dim-close)
-                                                (if compact-p 10.0 11.0))))))))))))
+                                    :radius 99.0 :bg warn-col)))
+                       (fav-dot
+                        (egaf-zstack :width 17.0 :height 17.0
+                                     :align 'center :justify 'center
+                                     :flex-shrink 0.0
+                          (egfx-browser--shell-favicon burl st bpriv b 15.0)
+                          (egaf-box :position 'absolute :right 0.0 :bottom 0.0
+                                    :width 6.0 :height 6.0 :radius 99.0
+                                    :bg fav-dot
+                                    :border (list 1.0 tab-surf))))
+                       (t
+                        (egfx-browser--shell-favicon burl st bpriv b 15.0)))
+                      (egaf-text ttl :size (- base-px 0.5)
+                                 :weight (if is-act 'semibold 'normal)
+                                 :color (cond (is-act fg) (susp fg-susp) (t fg-sec))
+                                 :flex 1.0 :ellipsis t)
+                      (when (and (or audio muted) (not micro-title-p))
+                        (egaf-box :key mut-id-sym :id mut-id-sym
+                                  :width cls-sz :height cls-sz :radius 3.0
+                                  :align 'center :justify 'center
+                                  :flex-shrink 0.0 :hover (list :bg hov-bg)
+                                  :on-click (lambda (ev)
+                                              (egaf-stop-propagation ev)
+                                              (egfx-browser-toggle-mute-buffer b))
+                          (egfx-browser--vec-speaker (if muted fg-mut ok-col) muted t)))
+                      (when show-close-p
+                        (egaf-box :key cls-id-sym :id cls-id-sym
+                                  :width cls-sz :height cls-sz :radius 3.0
+                                  :align 'center :justify 'center
+                                  :flex-shrink 0.0
+                                  :hover (list :bg (egaf-color-alpha (egaf-style-get st :danger) 0.20))
+                                  :on-click (lambda (ev)
+                                              (egaf-stop-propagation ev)
+                                              (egfx-browser--shell-call-in-browser
+                                               (lambda () (egfx-browser--close-buffer b))))
+                          (egfx-browser--vec-stop (if is-act fg-sec dim-close)
+                                                  (if compact-p 10.0 11.0)))))))))))))
       ;; Scheme A: Architectural flush-fit 3dp micro-radius group blocks (zero inner gutter!)
       (unless addr-only-p
         (dolist (b regular)
@@ -2705,19 +2918,21 @@ clicks on visible tabs (0.0px layout jitter)."
                        (egfx-browser--shell-call-in-browser #'egfx-browser-forward)))
           (egfx-browser--shell-icon-btn
            'shell-btn-reload
-           (if (and loading load-prog-style)
-               (egfx-browser--vec-stop warn-col 14.0)
-             (egfx-browser--vec-reload ico-hi))
+           (cond
+            ((and loading (eq load-prog-style 'percent))
+             (egaf-text (format "%d%%" (min 99 (max 1 (round (* 100.0 (or progress 0.1))))))
+                        :size (- base-px 3.0) :weight 'bold :color warn-col :ellipsis nil))
+            ((and loading load-prog-style)
+             (egfx-browser--vec-stop warn-col 14.0))
+            (t
+             (egfx-browser--vec-reload ico-hi)))
            :style st
            :on-click (lambda (ev)
                        (let ((hard (memq 'shift (plist-get ev :modifiers))))
                          (egfx-browser--shell-call-in-browser
                           (if loading
                               #'egfx-browser-stop
-                            (lambda () (egfx-browser-reload hard)))))))
-          (when (and loading (eq load-prog-style 'percent))
-            (egaf-text (format "%d%%" (min 99 (max 1 (round (* 100.0 (or progress 0.1))))))
-                       :size (- base-px 2.0) :weight 'semibold :color warn-col :ellipsis nil)))
+                            (lambda () (egfx-browser-reload hard))))))))
         ;; 2. Flush borderless Pinned Dock icon slots (or icon+title per `pinned-tab-style')
         (when (and pinned (not addr-only-p))
           (egaf-hstack :gap 2.0 :align 'center :flex-shrink 0.0
@@ -2833,21 +3048,54 @@ clicks on visible tabs (0.0px layout jitter)."
                          (lambda ()
                            (egfx-browser--open-with-options
                             egfx-browser-home-url)))))))
-        ;; 4. Right dynamic status pills + fixed-slot Lock / Bookmark / Split / Omni / Menu
+        ;; 4. Right global status pills + fixed-slot Page Controls / Bookmark / Split / Omni / Menu
+        ;; Per-page overrides (`Aa', Zoom, `READ', `AD-OFF', `PRIV', `!HTTP'/`!TLS') consolidate into
+        ;; the constant 28x28dp Page Controls button (`shell-badge-lock') -> 0.0px shift across ALL tabs!
         (egaf-hstack :gap 2.0 :align 'center :flex-shrink 0.0
                      :margin-left (unless addr-only-p 'auto)
-          (when (and (not addr-only-p) act-badges)
-            (egaf-hstack :gap 4.0 :align 'center :flex-shrink 0.0 act-badges))
           right-dyn
-          ;; Fixed-slot Page Security / Info button (0.0px shift across all tabs!)
+          ;; Fixed-slot Page Controls & Security button (28x28dp ALWAYS, 0.0px shift!)
           (when (and (>= vw 620.0) (not addr-only-p))
-            (egfx-browser--shell-icon-btn
-             'shell-badge-lock
-             (egfx-browser--vec-lock (if (eq sec-state 'secure) ico-hi dis-ico))
-             :style st :size 28.0 :disabled start-p
-             :on-click (lambda (_e)
-                         (egfx-browser--shell-call-in-browser
-                          #'egfx-browser-page-info))))
+            (let* ((pc-sec (plist-get page-ctrl :security))
+                   (pc-dot (plist-get page-ctrl :dot-kind))
+                   (pc-dis (and (plist-get page-ctrl :start-p)
+                                (null pc-dot)
+                                (not (memq pc-sec '(error insecure)))))
+                   (pc-err-p (eq pc-sec 'error))
+                   (pc-warn-p (eq pc-sec 'insecure))
+                   (pc-bg (cond (pc-err-p (egaf-color-alpha err-col 0.16))
+                                (pc-warn-p (egaf-color-alpha warn-col 0.14))
+                                (t 'transparent)))
+                   (pc-hov (cond (pc-err-p (egaf-color-alpha err-col 0.24))
+                                 (pc-warn-p (egaf-color-alpha warn-col 0.22))
+                                 (t hov-bg)))
+                   (pc-ico (cond (pc-err-p (egfx-browser--vec-alert err-col))
+                                 (pc-warn-p (egfx-browser--vec-alert warn-col))
+                                 (t (egfx-browser--vec-tune (if pc-dis dis-ico ico-hi)))))
+                   (pc-dot-col (pcase pc-dot
+                                 ('warn warn-col)
+                                 ('priv priv-col)
+                                 ('accent accent)
+                                 (_ nil))))
+              (egaf-zstack
+               :key 'shell-badge-lock :id 'shell-badge-lock
+               :width 28.0 :height 28.0 :radius 4.0
+               :align 'center :justify 'center :flex-shrink 0.0
+               :cursor (if pc-dis 'default 'pointer)
+               :bg pc-bg
+               :hover (unless pc-dis (list :bg pc-hov))
+               :on-click (unless pc-dis
+                           (lambda (_e)
+                             (egfx-browser--shell-call-in-browser
+                              #'egfx-browser-page-info)))
+               pc-ico
+               (when (and pc-dot-col (not pc-err-p))
+                 (egaf-box :key 'shell-badge-lock-dot :id 'shell-badge-lock-dot
+                           :position 'absolute :right 3.0 :top 3.0
+                           :width 6.0 :height 6.0 :radius 99.0
+                           :bg pc-dot-col
+                           :border (list 1.0 chrome-bg)
+                           :pointer-events 'none)))))
           ;; Fixed-slot Bookmark Star button (0.0px shift across start/web/pinned tabs!)
           (when (and (>= vw 560.0) (not addr-only-p))
             (egfx-browser--shell-icon-btn
@@ -2901,6 +3149,44 @@ clicks on visible tabs (0.0px layout jitter)."
         (egaf-box :position 'absolute :left 0.0 :bottom 0.0
                   :width (* vw (min 1.0 (max 0.06 progress)))
                   :height 2.0 :bg accent))
+      ;; Zero-jitter non-reflowing transient HUD for live modes (`INPUT'/`PASS'/`CARET'/`/find')
+      (when (and (not addr-only-p) transient-nodes)
+        (let* ((actual-omni-extra (if (or (eq legacy-style 'popover) overflow-p) 26.0 0.0))
+               (actual-right-w (+ (- right-w omni-extra) actual-omni-extra))
+               (hud-right (+ 8.0 actual-right-w 8.0))
+               (natural-strip-w (if (> strip-item-cnt 0)
+                                    (+ strip-natural-w
+                                       (* strip-gap (float (max 0 (1- strip-item-cnt))))
+                                       1.0)
+                                  0.0))
+               (strip-end-x (+ 8.0 left-w 4.0
+                               (if pinned (+ pin-w 4.0) 0.0)
+                               (if (> strip-item-cnt 0)
+                                   (+ (min strip-viewport-w natural-strip-w) 4.0)
+                                 0.0)
+                               28.0))
+               (hud-est-w (+ (cl-reduce #'+ (mapcar (lambda (n)
+                                                      (egfx-browser--topbar-measure-node-w
+                                                       n st base-px))
+                                                    transient-nodes)
+                                        :initial-value 0.0)
+                             (* 4.0 (float (max 0 (1- (length transient-nodes)))))
+                             8.0))
+               (hud-elevated-p (> (+ strip-end-x 6.0) (- vw hud-right hud-est-w)))
+               (hud-h tab-h)
+               (hud-top (* 0.5 (max 0.0 (- top-h hud-h)))))
+          (egaf-hstack
+           :key 'shell-transient-hud :id 'shell-transient-hud
+           :position 'absolute :right hud-right :top hud-top
+           :height hud-h :padding (if hud-elevated-p '(0 5) '(0 0))
+           :gap 4.0 :radius 4.0 :align 'center :flex-shrink 0.0
+           :bg (if hud-elevated-p chrome-bg 'transparent)
+           :border (when hud-elevated-p
+                     (list 1.0 (egaf-color-alpha fg (if dark-p 0.18 0.16))))
+           :shadow (when hud-elevated-p
+                     (list :blur 12.0 :dy 2.0
+                           :color (if dark-p "#00000078" "#00000028")))
+           transient-nodes)))
       ;; 120 FPS lifted floating tab pill with native GPU drop shadow & clean border
       (when drag-st
         (let* ((dst (egfx-browser--tabs-buffer-snapshot drag-buf))
@@ -4945,7 +5231,11 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
                                (val (if (consp (cdr item)) (nth 1 item) (cdr item)))
                                (tone (and (consp (cdr item)) (nth 2 item)))
                                (vcol (pcase tone
-                                       ('ok ok) ('warn warn) ('err err) ('accent acc)
+                                       ((or 'ok :ok) ok)
+                                       ((or 'warn :warn) warn)
+                                       ((or 'err :err) err)
+                                       ((or 'accent :accent) acc)
+                                       ((or 'dim :dim) fg-mut)
                                        (_ fg))))
                           (egaf-hstack :width 'fill :gap 10.0 :align 'center
                             (egaf-text lbl :size (- base-px 1.5) :color fg-mut
@@ -4982,8 +5272,10 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
   (egfx-browser--toast-egaf-close)
   (let* ((win (or (egfx-browser--primary-browser-window) (selected-window)))
          (parent (window-frame win))
-         (row-est (+ 8 (cl-loop for s in sections sum (+ 2 (length (cdr s))))))
-         (dp-h (max 300 (min 500 (+ 110 (* row-est 22)))))
+         (row-est (+ 6 (cl-loop for s in sections sum (+ 2 (length (cdr s))))))
+         (act-cnt (+ (length actions) (if (functionp buffer-fn) 1 0)))
+         (act-rows (if (> act-cnt 0) (max 1 (ceiling act-cnt 4.0)) 0))
+         (dp-h (max 320 (min 580 (+ 86 (* act-rows 34) (* row-est 22)))))
          (msz (egfx-browser--shell-modal-size 540 dp-h parent))
          (card-w (car msz))
          (card-h (cdr msz))

@@ -5819,7 +5819,7 @@ Python fallback upgrade detection, and `egfx-browser-doctor' kernel reporting."
                                       (list :type 'pointer-up :button b :x cx :y cy))
                              (funcall (plist-get cbs :click)
                                       (list :type 'click :button b :x cx :y cy))))))
-                    ;; 3a. Wide `1280x40' Top Bar real clicks + full-parity toolbar badges
+                    ;; 3a. Wide `1280x40' Top Bar real clicks + zero-jitter consolidated Page Controls & HUD
                     (resize-app app 1280 40)
                     (with-current-buffer gh3
                       (setq egfx-browser--passthrough t
@@ -5828,16 +5828,24 @@ Python fallback upgrade detection, and `egfx-browser-doctor' kernel reporting."
                             egfx-browser--find-count 4
                             egfx-browser--find-index 1))
                     (egfx-browser--shell-sync t)
+                    (should (egaf-layout-rect app 'shell-transient-hud))
                     (should (egaf-layout-rect app 'shell-badge-pass))
-                    (should (egaf-layout-rect app 'shell-btn-zoom))
                     (should (egaf-layout-rect app 'shell-btn-find))
-                    ;; Clicking `125%' zoom pill resets active tab zoom to 100%!
-                    (click-id app 'shell-btn-zoom)
-                    (should (< (abs (- (buffer-local-value 'egfx-browser--zoom gh3) 1.0)) 0.01))
+                    ;; Topbar consolidates Zoom into fixed 28dp Page Controls dot (0.0px tab jitter!)
+                    (should-not (egaf-layout-rect app 'shell-btn-zoom))
+                    (should (egaf-layout-rect app 'shell-badge-lock-dot))
+                    ;; In `minimal' (single address-bar) mode, Zoom pill renders and click resets to 100%!
+                    (let ((egfx-browser-chrome-layout 'minimal))
+                      (egfx-browser--shell-sync t)
+                      (should (egaf-layout-rect app 'shell-btn-zoom))
+                      (click-id app 'shell-btn-zoom)
+                      (should (< (abs (- (buffer-local-value 'egfx-browser--zoom gh3) 1.0)) 0.01)))
                     (with-current-buffer gh3
                       (setq egfx-browser--passthrough nil
                             egfx-browser--find-query nil))
                     (egfx-browser--shell-sync t)
+                    (should-not (egaf-layout-rect app 'shell-badge-lock-dot))
+                    (should-not (egaf-layout-rect app 'shell-transient-hud))
 
                     (let* ((pin-tid (egfx-browser--ensure-tab-id pin-b))
                            (gh1-tid (egfx-browser--ensure-tab-id gh1))
@@ -7779,6 +7787,164 @@ without blocking explicit user navigation to a `data:text/html,' URL."
                  html-buf (list :type 'nav-changed :url synth-data :loading t :progress 0.5))
                 (should (equal (buffer-local-value 'egfx-browser--url html-buf) "about:blank")))
             (when (buffer-live-p html-buf) (kill-buffer html-buf))))))))
+
+(ert-deftest egfx-browser-test-zero-jitter-topbar-all-tab-states ()
+  "Verify 0.0px topbar tab-strip jitter when clicking across tabs with audio,
+custom font (`Aa'), zoom, reader, adblock-off, private, HTTP, keep-alive,
+loading percent, INPUT, PASS, CARET, and in-page Find across wide/narrow/fill."
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness _calls _emit
+      (let* ((egfx-browser--force-egaf-shell t)
+             (egfx-browser-chrome-engine 'egaf)
+             (egfx-browser-chrome-layout 'topbar)
+             (egfx-browser-topbar-height 40)
+             (egfx-browser-show-load-progress 'percent)
+             (egfx-browser-font-override 'manual)
+             (egfx-browser-adblock-enabled t)
+             (egfx-browser--shell-sidebar-expanded nil)
+             (egfx-browser-auto-stack nil)
+             (canvas-cbs (make-hash-table :test #'eq)))
+        (cl-letf*
+            (((symbol-function 'egfx-canvas)
+              (let ((orig (symbol-function 'egfx-canvas)))
+                (lambda (&rest args)
+                  (let* ((plist (if (and (consp args) (not (keywordp (car args))))
+                                    (cdr args) args))
+                         (cv (apply orig args)))
+                    (when (and cv (plist-get plist :on-click))
+                      (puthash cv (list :click (plist-get plist :on-click)
+                                        :down (plist-get plist :on-pointer-down)
+                                        :up (plist-get plist :on-pointer-up)
+                                        :resize (plist-get plist :on-resize))
+                               canvas-cbs))
+                    cv)))))
+          (unwind-protect
+              (let* ((b-start (egfx-browser-open "about:start"))
+                     (b-plain (egfx-browser-open "https://plain.example/"))
+                     (b-media (egfx-browser-open "https://media.example/video"))
+                     (b-read  (egfx-browser-open "https://article.example/post"))
+                     (b-priv  (egfx-browser-open-private "https://priv.example/vault"))
+                     (b-http  (egfx-browser-open "http://legacy.example/"))
+                     (b-find  (egfx-browser-open "https://app.example/search"))
+                     (b-mode  (egfx-browser-open "https://docs.example/guide"))
+                     (all-tabs (list b-start b-plain b-media b-read b-priv b-http b-find b-mode))
+                     (tab-ids (mapcar (lambda (b)
+                                        (intern (format "shell-tab-%s"
+                                                        (egfx-browser--ensure-tab-id b))))
+                                      all-tabs))
+                     (app (egfx-browser--shell-ensure-app)))
+                ;; Configure wildly different per-tab states!
+                (with-current-buffer b-media
+                  (setq egfx-browser--playing-audio t
+                        egfx-browser--zoom 1.25
+                        egfx-browser--font-override-local 'on))
+                (with-current-buffer b-read
+                  (setq egfx-browser--muted t
+                        egfx-browser--reader-active t)
+                  (egfx-browser-adblock-toggle-site))
+                (with-current-buffer b-priv
+                  (setq egfx-browser--font-override-local 'on))
+                (with-current-buffer b-http
+                  (setq egfx-browser--zoom 1.5))
+                (with-current-buffer b-find
+                  (setq egfx-browser--passthrough t
+                        egfx-browser--find-query "jitter"
+                        egfx-browser--find-count 7
+                        egfx-browser--find-index 2))
+                (with-current-buffer b-mode
+                  (setq egfx-browser--loading t
+                        egfx-browser--progress 0.42
+                        egfx-browser--web-focused t
+                        egfx-browser--input-active t))
+                (cl-flet*
+                    ((click-id (a id)
+                       (let* ((r (egaf-layout-rect a id))
+                              (cv (egaf-canvas-of a))
+                              (cbs (gethash cv canvas-cbs)))
+                         (should r)
+                         (let ((cx (+ (nth 0 r) (* 0.5 (nth 2 r))))
+                               (cy (+ (nth 1 r) (* 0.5 (nth 3 r)))))
+                           (funcall (plist-get cbs :down) (list :type 'pointer-down :button 'left :x cx :y cy))
+                           (funcall (plist-get cbs :up) (list :type 'pointer-up :button 'left :x cx :y cy))
+                           (funcall (plist-get cbs :click) (list :type 'click :button 'left :x cx :y cy)))))
+                     (measure (vw)
+                       (egfx-configure (egaf-canvas-of app) :width vw :height 40)
+                       (setf (egaf-app-width app) (float vw)
+                             (egaf-app-height app) 40.0)
+                       (egaf-update app :rev #'1+)
+                       (egaf-refresh app)
+                       (mapcar (lambda (id) (cons id (egaf-layout-rect app id)))
+                               (append '(shell-btn-sidebar shell-btn-back
+                                         shell-btn-fwd shell-btn-reload)
+                                       tab-ids
+                                       '(shell-btn-new
+                                         shell-badge-lock shell-btn-bookmark
+                                         shell-btn-split shell-btn-omni shell-btn-menu)))))
+                  ;; Test across wide (1280 auto), narrow split (760 auto), and full-fill (1280 nil)!
+                  (dolist (cfg '((1280 . auto) (760 . auto) (1280 . nil)))
+                    (let ((vw (car cfg))
+                          (egfx-browser-tab-max-width (cdr cfg)))
+                      (switch-to-buffer b-start)
+                      (let ((baseline (measure vw)))
+                        (dolist (pair baseline) (should (cdr pair)))
+                        (dolist (tab (cdr all-tabs))
+                          (switch-to-buffer tab)
+                          (let ((cur (measure vw)))
+                            ;; Assert 0.0px shift on EVERY nav button, tab, `+`, and fixed right button!
+                            (cl-loop for (id . r0) in baseline
+                                     for (_ . r1) in cur
+                                     do (should r1)
+                                     do (cl-loop for v0 in r0 for v1 in r1
+                                                 do (should (< (abs (- (float v0) (float v1))) 0.1)))))))))
+                  ;; Verify semantic indicators & zero redundant right-side jitter pills!
+                  (let ((egfx-browser-tab-max-width 'auto))
+                    (switch-to-buffer b-plain)
+                    (measure 1280)
+                    (should-not (egaf-layout-rect app 'shell-badge-lock-dot))
+                    (should-not (egaf-layout-rect app 'shell-transient-hud))
+                    (switch-to-buffer b-media)
+                    (measure 1280)
+                    ;; No duplicate right-side audio/font/zoom pills!
+                    (should-not (egaf-layout-rect app 'shell-btn-audio))
+                    (should-not (egaf-layout-rect app 'shell-badge-font))
+                    (should-not (egaf-layout-rect app 'shell-btn-zoom))
+                    ;; Fixed Page Controls button carries override indicator dot!
+                    (should (egaf-layout-rect app 'shell-badge-lock))
+                    (should (egaf-layout-rect app 'shell-badge-lock-dot))
+                    ;; Inline tab speaker button mutes `b-media` on real click with 0px shift!
+                    (let ((mut-id (intern (format "shell-mute-%s"
+                                                  (egfx-browser--ensure-tab-id b-media)))))
+                      (should (egaf-layout-rect app mut-id))
+                      (click-id app mut-id)
+                      (should (buffer-local-value 'egfx-browser--muted b-media)))
+                    ;; Transient HUD renders PASS & Find without moving tabs, and click clears PASS!
+                    (switch-to-buffer b-find)
+                    (let ((before-tabs (measure 1280)))
+                      (should (egaf-layout-rect app 'shell-transient-hud))
+                      (should (egaf-layout-rect app 'shell-badge-pass))
+                      (should (egaf-layout-rect app 'shell-btn-find))
+                      (click-id app 'shell-badge-pass)
+                      (should-not (buffer-local-value 'egfx-browser--passthrough b-find))
+                      (let ((after-tabs (measure 1280)))
+                        (cl-loop for (_ . r0) in before-tabs
+                                 for (_ . r1) in after-tabs
+                                 do (cl-loop for v0 in r0 for v1 in r1
+                                             do (should (< (abs (- (float v0) (float v1))) 0.1))))))
+                    ;; Page Info popup actions include 0 (Zoom reset), R (Reader), and m (Mute)!
+                    (let ((captured-actions nil))
+                      (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                                ((symbol-function 'egfx-browser--popup-show-info-card)
+                                 (lambda (&rest plist)
+                                   (setq captured-actions (plist-get plist :actions)))))
+                        (with-current-buffer b-media
+                          (call-interactively #'egfx-browser-page-info))
+                        (let ((keys (mapcar #'car captured-actions)))
+                          (should (member "f" keys))
+                          (should (member "0" keys))
+                          (should (member "R" keys))
+                          (should (member "m" keys))))))))
+            (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers t)))
+            (egfx-browser--shell-teardown-if-idle)))))))
 
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

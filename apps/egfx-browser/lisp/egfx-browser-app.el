@@ -5279,9 +5279,10 @@ cross-platform floating Emacs PiP mini-frame (or docks it if already open)."
   "Display security, overrides, permissions, and capabilities for this page.
 When called interactively on a GUI frame with `egfx-browser-panel-style' set
 to `popup' and without prefix argument FULL-BUFFER, opens a centered floating
-inspector card with quick actions (`w' copy URL, `d' dark, `f' font, `a'
-adblock, `b' bookmark, `c' cookies & data, `r' reset overrides, `X' forget
-site, `E' full buffer).  Always returns the page state plist."
+inspector card with quick actions (`w' copy URL, `d' dark, `f' font, `0' reset
+zoom, `R' reader, `m' mute, `a' adblock, `b' bookmark, `c' cookies & data,
+`r' reset overrides, `X' forget site, `E' full buffer).  Always returns the
+page state plist."
   (interactive "P")
   (egfx-browser--ensure-buffer)
   (let* ((buf (current-buffer))
@@ -5305,6 +5306,11 @@ site, `E' full buffer).  Always returns the page state plist."
               (mapconcat (lambda (p) (format "%s=%s" (car p) (cdr p))) site-perms ", ")
             (format "default (%s)" egfx-browser-permission-policy)))
          (err (plist-get st :last-error))
+         (zoom-val (or (plist-get st :zoom) 1.0))
+         (zoomed-p (> (abs (- zoom-val 1.0)) 0.01))
+         (audio-p (or (plist-get st :playing-audio) (plist-get st :muted)))
+         (ka-p (and (fboundp 'egfx-browser--keep-alive-p)
+                    (egfx-browser--keep-alive-p buf)))
          (use-popup (and (not full-buffer)
                          (called-interactively-p 'any)
                          (display-graphic-p)
@@ -5324,96 +5330,129 @@ site, `E' full buffer).  Always returns the page state plist."
                                   (if (plist-get st :private) "private / ephemeral" "standard")
                                   (if (plist-get st :private) :accent :dim))))
                 (cons "Site Overrides & Controls"
-                      (list (cons "Content block" ad-val)
-                            (list "Permissions"
-                                  perms-str
-                                  (if site-perms :warn :dim))
-                            (list "Color scheme"
-                                  (egfx-browser--format-dark-info st)
-                                  (if (eq (plist-get st :color-scheme-source) 'site) :warn
-                                    (if (eq (plist-get st :color-scheme) 'dark) :accent :dim)))
-                            (list "Custom font"
-                                  (egfx-browser--format-font-info st)
-                                  (if (eq (plist-get st :font-override-source) 'site) :warn
-                                    (if (plist-get st :font-override) :accent :dim)))
-                            (list "Zoom"
-                                  (format "%d%% [%s]"
-                                          (round (* 100.0 (plist-get st :zoom)))
-                                          (if (plist-get st :zoom-override) "site" "default"))
-                                  (if (plist-get st :zoom-override) :warn :dim))
-                            (cons "Audio" (format "%s (muted: %s)"
-                                                  (if (plist-get st :playing-audio) "playing" "idle")
-                                                  (if (plist-get st :muted) "yes" "no")))
-                            (cons "Status" (format "bookmarked: %s · pinned: %s · reader: %s"
-                                                   (if (plist-get st :bookmarked) "yes" "no")
-                                                   (if (plist-get st :pinned) "yes" "no")
-                                                   (if (plist-get st :reader-mode) "on" "off")))
-                            (cons "Engine" (format "%s (%s) · %d console logs"
-                                                   (plist-get st :engine)
-                                                   (or (plist-get st :backend) "unmounted")
-                                                   (or (plist-get st :console-count) 0)))
-                            (cons "Network" (format "UA: %s · Proxy: %s"
-                                                    (or (plist-get st :user-agent) "default")
-                                                    (or (plist-get st :proxy) "system")))))
+                      (delq nil
+                            (list (cons "Content block" ad-val)
+                                  (list "Permissions"
+                                        perms-str
+                                        (if site-perms :warn :dim))
+                                  (list "Color scheme"
+                                        (egfx-browser--format-dark-info st)
+                                        (if (eq (plist-get st :color-scheme-source) 'site) :warn
+                                          (if (eq (plist-get st :color-scheme) 'dark) :accent :dim)))
+                                  (list "Custom font"
+                                        (egfx-browser--format-font-info st)
+                                        (if (eq (plist-get st :font-override-source) 'site) :warn
+                                          (if (plist-get st :font-override) :accent :dim)))
+                                  (list "Zoom"
+                                        (format "%d%% [%s]"
+                                                (round (* 100.0 zoom-val))
+                                                (if (plist-get st :zoom-override) "site" "default"))
+                                        (if (or (plist-get st :zoom-override) zoomed-p) :warn :dim))
+                                  (list "Audio"
+                                        (format "%s (muted: %s)"
+                                                (if (plist-get st :playing-audio) "playing" "idle")
+                                                (if (plist-get st :muted) "yes" "no"))
+                                        (cond ((plist-get st :muted) :warn)
+                                              ((plist-get st :playing-audio) :ok)
+                                              (t :dim)))
+                                  (list "Status"
+                                        (format "bookmarked: %s · pinned: %s · reader: %s"
+                                                (if (plist-get st :bookmarked) "yes" "no")
+                                                (if (plist-get st :pinned) "yes" "no")
+                                                (if (plist-get st :reader-mode) "on" "off"))
+                                        (when (plist-get st :reader-mode) :accent))
+                                  (when ka-p
+                                    (list "Keep-Alive" "active (24/7 background)" :accent))
+                                  (cons "Engine" (format "%s (%s) · %d console logs"
+                                                         (plist-get st :engine)
+                                                         (or (plist-get st :backend) "unmounted")
+                                                         (or (plist-get st :console-count) 0)))
+                                  (cons "Network" (format "UA: %s · Proxy: %s"
+                                                          (or (plist-get st :user-agent) "default")
+                                                          (or (plist-get st :proxy) "system"))))))
                 (when err
                   (cons "Last Error"
                         (list (list "Code" (format "%s" (plist-get err :code)) :err)
                               (list "Message" (or (plist-get err :message) "") :err))))))
          :actions
-         (list (list "w" "Copy URL"
-                     (lambda ()
-                       (when (buffer-live-p buf)
-                         (with-current-buffer buf (egfx-browser-copy-url)))
-                       (egfx-browser--info-card-close)))
-               (list "d" "Color scheme"
-                     (lambda ()
-                       (egfx-browser--info-card-close)
-                       (when (buffer-live-p buf)
-                         (with-current-buffer buf
-                           (egfx-browser-color-scheme-toggle)
-                           (call-interactively #'egfx-browser-page-info)))))
-               (list "f" "Font"
-                     (lambda ()
-                       (egfx-browser--info-card-close)
-                       (when (buffer-live-p buf)
-                         (with-current-buffer buf
-                           (egfx-browser-font-toggle)
-                           (call-interactively #'egfx-browser-page-info)))))
-               (list "a" "Ads"
-                     (lambda ()
-                       (egfx-browser--info-card-close)
-                       (when (buffer-live-p buf)
-                         (with-current-buffer buf
-                           (egfx-browser-adblock-toggle-site)
-                           (call-interactively #'egfx-browser-page-info)))))
-               (list "b" "Star"
-                     (lambda ()
-                       (egfx-browser--info-card-close)
-                       (when (buffer-live-p buf)
-                         (with-current-buffer buf
-                           (egfx-browser-bookmark-toggle)
-                           (call-interactively #'egfx-browser-page-info)))))
-               (list "c" "Cookies & Data"
-                     (lambda ()
-                       (egfx-browser--info-card-close)
-                       (when (buffer-live-p buf)
-                         (with-current-buffer buf
-                           (call-interactively #'egfx-browser-site-cookies)))))
-               (list "r" "Reset Overrides"
-                     (lambda ()
-                       (egfx-browser--info-card-close)
-                       (when (buffer-live-p buf)
-                         (with-current-buffer buf
-                           (egfx-browser-reset-site)
-                           (call-interactively #'egfx-browser-page-info)))))
-               (list "X" (if (plist-get st :private) "Clear Site Data" "Forget Site")
-                     (lambda ()
-                       (egfx-browser--info-card-close)
-                       (when (buffer-live-p buf)
-                         (with-current-buffer buf
-                           (if (plist-get st :private)
-                               (call-interactively #'egfx-browser-clear-site-data)
-                             (call-interactively #'egfx-browser-forget-site)))))))
+         (delq nil
+               (list (list "w" "Copy URL"
+                           (lambda ()
+                             (when (buffer-live-p buf)
+                               (with-current-buffer buf (egfx-browser-copy-url)))
+                             (egfx-browser--info-card-close)))
+                     (list "d" "Color scheme"
+                           (lambda ()
+                             (egfx-browser--info-card-close)
+                             (when (buffer-live-p buf)
+                               (with-current-buffer buf
+                                 (egfx-browser-color-scheme-toggle)
+                                 (call-interactively #'egfx-browser-page-info)))))
+                     (list "f" "Font"
+                           (lambda ()
+                             (egfx-browser--info-card-close)
+                             (when (buffer-live-p buf)
+                               (with-current-buffer buf
+                                 (egfx-browser-font-toggle)
+                                 (call-interactively #'egfx-browser-page-info)))))
+                     (when zoomed-p
+                       (list "0" (format "Zoom %d%%→100%%" (round (* 100.0 zoom-val)))
+                             (lambda ()
+                               (egfx-browser--info-card-close)
+                               (when (buffer-live-p buf)
+                                 (with-current-buffer buf
+                                   (egfx-browser-zoom-reset)
+                                   (call-interactively #'egfx-browser-page-info))))))
+                     (list "R" (if (plist-get st :reader-mode) "Exit Reader" "Reader")
+                           (lambda ()
+                             (egfx-browser--info-card-close)
+                             (when (buffer-live-p buf)
+                               (with-current-buffer buf
+                                 (egfx-browser-reader-mode)
+                                 (call-interactively #'egfx-browser-page-info)))))
+                     (when audio-p
+                       (list "m" (if (plist-get st :muted) "Unmute" "Mute")
+                             (lambda ()
+                               (egfx-browser--info-card-close)
+                               (when (buffer-live-p buf)
+                                 (with-current-buffer buf
+                                   (egfx-browser-toggle-mute)
+                                   (call-interactively #'egfx-browser-page-info))))))
+                     (list "a" "Ads"
+                           (lambda ()
+                             (egfx-browser--info-card-close)
+                             (when (buffer-live-p buf)
+                               (with-current-buffer buf
+                                 (egfx-browser-adblock-toggle-site)
+                                 (call-interactively #'egfx-browser-page-info)))))
+                     (list "b" "Star"
+                           (lambda ()
+                             (egfx-browser--info-card-close)
+                             (when (buffer-live-p buf)
+                               (with-current-buffer buf
+                                 (egfx-browser-bookmark-toggle)
+                                 (call-interactively #'egfx-browser-page-info)))))
+                     (list "c" "Cookies & Data"
+                           (lambda ()
+                             (egfx-browser--info-card-close)
+                             (when (buffer-live-p buf)
+                               (with-current-buffer buf
+                                 (call-interactively #'egfx-browser-site-cookies)))))
+                     (list "r" "Reset Overrides"
+                           (lambda ()
+                             (egfx-browser--info-card-close)
+                             (when (buffer-live-p buf)
+                               (with-current-buffer buf
+                                 (egfx-browser-reset-site)
+                                 (call-interactively #'egfx-browser-page-info)))))
+                     (list "X" (if (plist-get st :private) "Clear Site Data" "Forget Site")
+                           (lambda ()
+                             (egfx-browser--info-card-close)
+                             (when (buffer-live-p buf)
+                               (with-current-buffer buf
+                                 (if (plist-get st :private)
+                                     (call-interactively #'egfx-browser-clear-site-data)
+                                   (call-interactively #'egfx-browser-forget-site))))))))
          :buffer-fn (lambda () (egfx-browser--page-info-open-buffer st perms-str)))
       (egfx-browser--page-info-open-buffer st perms-str))
     st))
