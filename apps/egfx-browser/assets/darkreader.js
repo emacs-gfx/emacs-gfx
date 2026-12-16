@@ -2125,9 +2125,10 @@
         "outline",
         "outline-color"
     ];
+    /* egfx-browser fix: require delimiter before shorthand prop and var() in value so custom props like --foo-background do not match. */
     const shorthandVarDepPropRegexps = isSafari
         ? shorthandVarDependantProperties.map((prop) => {
-              const regexp = new RegExp(`${prop}:\\s*(.*?)\\s*;`);
+              const regexp = new RegExp(`(?:^|[;\\s])${prop}:\\s*(.*?)\\s*;`);
               return [prop, regexp];
           })
         : null;
@@ -2139,7 +2140,9 @@
                     const match = cssText.match(regexp);
                     if (match && match[1]) {
                         const val = match[1].trim();
-                        iterate(prop, val);
+                        if (val.includes("var(")) {
+                            iterate(prop, val);
+                        }
                     }
                 });
             } else {
@@ -4202,9 +4205,6 @@
     const VAR_TYPE_TEXT_COLOR = 1 << 1;
     const VAR_TYPE_BORDER_COLOR = 1 << 2;
     const VAR_TYPE_BG_IMG = 1 << 3;
-    const shouldSetDefaultColor =
-        !location.hostname.startsWith("www.ebay.") &&
-        !location.hostname.includes(".ebay.");
     class VariablesStore {
         constructor() {
             this.varTypes = new Map();
@@ -4355,11 +4355,9 @@
                                     sourceValue,
                                     this.unstableVarValues
                                 );
+                                /* egfx-browser fix: do not fabricate opaque #ffffff/#000000 for unresolved constructed vars; leave unset so CSS IACVT preserves transparency/inheritance. */
                                 if (!value) {
-                                    value =
-                                        typeNum === VAR_TYPE_BG_COLOR
-                                            ? "#ffffff"
-                                            : "#000000";
+                                    return;
                                 }
                                 modifiedValue = colorModifier(value, theme);
                             } else {
@@ -4425,10 +4423,15 @@
                 };
                 const callbacks = new Set();
                 const addListener = (onTypeChange) => {
-                    if (!rule.selectorText) {
+                    /* egfx-browser fix: also subscribe inline style var declarations so late stylesheets/Shadow DOMs update element.style vars. */
+                    if (!rule.selectorText && !rule.element) {
                         return;
                     }
                     const callback = () => {
+                        if (rule.element && !rule.element.isConnected) {
+                            removeListeners();
+                            return;
+                        }
                         const decs = getDeclarations();
                         onTypeChange(decs);
                     };
@@ -4465,8 +4468,13 @@
                         sourceValue,
                         this.unstableVarValues
                     );
+                    /* egfx-browser fix: preserve CSS IACVT semantics (transparent/inherit/initial) instead of fabricating solid opaque #181a1b or #e8e6e3. */
                     if (!value) {
-                        value = isBg ? "#ffffff" : "#000000";
+                        return isBg
+                            ? "transparent"
+                            : isText
+                              ? "inherit"
+                              : "initial";
                     }
                     const modifier = isBg
                         ? tryModifyBgColor
@@ -4480,32 +4488,22 @@
                 property === "background-color" ||
                 (isSimpleConstructedColor && property === "background")
             ) {
+                /* egfx-browser fix: never inject a synthetic opaque #181a1b fallback when author CSS has no fallback; unset CSS vars must stay transparent (IACVT) so pseudo-elements/overlays (e.g. ::before state layers, bili-text-button) do not occlude content. */
                 return (theme) => {
-                    const defaultFallback = shouldSetDefaultColor
-                        ? tryModifyBgColor(
-                              isConstructedColor ? "255, 255, 255" : "#ffffff",
-                              theme
-                          )
-                        : "transparent";
                     return replaceCSSVariablesNames(
                         sourceValue,
                         (v) => wrapBgColorVariableName(v),
-                        (fallback) => tryModifyBgColor(fallback, theme),
-                        defaultFallback
+                        (fallback) => tryModifyBgColor(fallback, theme)
                     );
                 };
             }
             if (isTextColorProperty(property)) {
+                /* egfx-browser fix: never inject a synthetic #e8e6e3 fallback when author CSS has no fallback; all textColorProps (color/fill/stroke/caret-color/-webkit-text-fill-color) are inherited so unset CSS vars must inherit cleanly instead of breaking text hierarchy or filling hollow SVGs. */
                 return (theme) => {
-                    const defaultFallback = tryModifyTextColor(
-                        isConstructedColor ? "0, 0, 0" : "#000000",
-                        theme
-                    );
                     return replaceCSSVariablesNames(
                         sourceValue,
                         (v) => wrapTextColorVariableName(v),
-                        (fallback) => tryModifyTextColor(fallback, theme),
-                        defaultFallback
+                        (fallback) => tryModifyTextColor(fallback, theme)
                     );
                 };
             }
@@ -4516,7 +4514,8 @@
             ) {
                 return (theme) => {
                     const unknownVars = new Set();
-                    const modify = () => {
+                    /* egfx-browser fix (upstream b2819364): wrap unknown vars when fallback is resolved so late-defined background vars stay dark. */
+                    const modify = (wrapUnknownVars = false) => {
                         const variableReplaced = replaceCSSVariablesNames(
                             sourceValue,
                             (v) => {
@@ -4527,7 +4526,9 @@
                                     return wrapBgImgVariableName(v);
                                 }
                                 unknownVars.add(v);
-                                return v;
+                                return wrapUnknownVars
+                                    ? wrapBgColorVariableName(v)
+                                    : v;
                             },
                             (fallback) => tryModifyBgColor(fallback, theme)
                         );
@@ -4547,7 +4548,7 @@
                     const modified = modify();
                     if (unknownVars.size > 0) {
                         if (isFallbackResolved(modified)) {
-                            return modified;
+                            return modify(true);
                         }
                         return new Promise((resolve) => {
                             for (const unknownVar of unknownVars.values()) {
@@ -4845,24 +4846,64 @@
             iterateCSSDeclarations(
                 document.documentElement.style,
                 (property, value) => {
-                    if (isVariable(property)) {
+                    if (
+                        isVariable(property) &&
+                        !property.startsWith("--darkreader-")
+                    ) {
+                        const formatVal = (varNameWrapper, colorModifier) => {
+                            if (isVarDependant(value)) {
+                                if (isConstructedColorVar(value)) {
+                                    const resolved = insertVarValues(
+                                        value,
+                                        this.unstableVarValues
+                                    );
+                                    return resolved
+                                        ? colorModifier(resolved, theme)
+                                        : null;
+                                }
+                                return replaceCSSVariablesNames(
+                                    value,
+                                    (v) => varNameWrapper(v),
+                                    (fallback) => colorModifier(fallback, theme)
+                                );
+                            }
+                            return colorModifier(value, theme);
+                        };
                         if (this.isVarType(property, VAR_TYPE_BG_COLOR)) {
-                            declarations.set(
-                                wrapBgColorVariableName(property),
-                                tryModifyBgColor(value, theme)
+                            const v = formatVal(
+                                wrapBgColorVariableName,
+                                tryModifyBgColor
                             );
+                            if (v) {
+                                declarations.set(
+                                    wrapBgColorVariableName(property),
+                                    v
+                                );
+                            }
                         }
                         if (this.isVarType(property, VAR_TYPE_TEXT_COLOR)) {
-                            declarations.set(
-                                wrapTextColorVariableName(property),
-                                tryModifyTextColor(value, theme)
+                            const v = formatVal(
+                                wrapTextColorVariableName,
+                                tryModifyTextColor
                             );
+                            if (v) {
+                                declarations.set(
+                                    wrapTextColorVariableName(property),
+                                    v
+                                );
+                            }
                         }
                         if (this.isVarType(property, VAR_TYPE_BORDER_COLOR)) {
-                            declarations.set(
-                                wrapBorderColorVariableName(property),
-                                tryModifyBorderColor(value, theme)
+                            const v = formatVal(
+                                wrapBorderColorVariableName,
+                                tryModifyBorderColor
                             );
+                            if (v) {
+                                declarations.set(
+                                    wrapBorderColorVariableName(property),
+                                    v
+                                );
+                            }
                         }
                         this.subscribeForVarTypeChange(
                             property,
@@ -4946,7 +4987,7 @@
             name = match.substring(4, match.length - 1).trim();
             fallback = "";
         }
-        return {name, fallback};
+        return {name, fallback, hasFallback: commaIndex >= 0};
     }
     function replaceCSSVariablesNames(
         value,
@@ -4955,13 +4996,17 @@
         finalFallback
     ) {
         const matchReplacer = (match) => {
-            const {name, fallback} = getVariableNameAndFallback(match);
+            const {name, fallback, hasFallback} =
+                getVariableNameAndFallback(match);
             const newName = nameReplacer(name);
-            if (!fallback) {
+            if (!hasFallback) {
                 if (finalFallback) {
                     return `var(${newName}, ${finalFallback})`;
                 }
                 return `var(${newName})`;
+            }
+            if (!fallback) {
+                return `var(${newName}, )`;
             }
             let newFallback;
             if (isVarDependant(fallback)) {
@@ -6150,11 +6195,13 @@
         attrObservers.clear();
         inlineStringValueCache.clear();
         inlineStyleCache = new WeakMap();
+        inlineVarCleaners = new WeakMap();
         svgInversionCache = new WeakSet();
         svgAnalysisConditionCache = new WeakMap();
         resetInlineStyleLoopDetection();
     }
     let inlineStyleCache = new WeakMap();
+    let inlineVarCleaners = new WeakMap();
     let svgInversionCache = new WeakSet();
     let svgAnalysisConditionCache = new WeakMap();
     const themeProps = ["brightness", "contrast", "grayscale", "sepia", "mode"];
@@ -6274,6 +6321,14 @@
         if (cacheKey === inlineStyleCache.get(element)) {
             return;
         }
+        const prevInlineCleaners = inlineVarCleaners.get(element);
+        if (prevInlineCleaners) {
+            prevInlineCleaners.forEach((c) => c());
+            inlineVarCleaners.delete(element);
+        }
+        if (element.getAttribute("style")?.includes("--")) {
+            variablesStore.addInlineStyleForMatching(element.style);
+        }
         const unsetProps = new Set(Object.keys(overrides));
         function overrideValue(
             sourceAttr,
@@ -6294,7 +6349,7 @@
             const mod = getModifiableCSSDeclaration(
                 modifierCSSProp,
                 cssVal,
-                {style: element.style},
+                {style: element.style, element},
                 variablesStore,
                 ignoreImageSelectors,
                 isAsyncCancelled
@@ -6325,9 +6380,19 @@
                         }
                     });
                     prevDeclarations = declarations;
+                    inlineStyleCache.set(
+                        element,
+                        getInlineStyleCacheKey(element, theme)
+                    );
                 }
                 setProps(mod.declarations);
                 mod.onTypeChange.addListener(setProps);
+                let cleaners = inlineVarCleaners.get(element);
+                if (!cleaners) {
+                    cleaners = [];
+                    inlineVarCleaners.set(element, cleaners);
+                }
+                cleaners.push(mod.onTypeChange.removeListeners);
             }
             function setAsyncValue(promise, sourceValue) {
                 promise.then((value) => {
@@ -6568,7 +6633,9 @@
                 }
                 if (
                     overrides.hasOwnProperty(property) ||
-                    (property.startsWith("--") && !normalizedPropList[property])
+                    (property.startsWith("--") &&
+                        !property.startsWith("--darkreader-") &&
+                        !normalizedPropList[property])
                 ) {
                     overrideValue(
                         "style",
@@ -6614,9 +6681,6 @@
         ) {
             const value = element.style.getPropertyValue("fill");
             overrideValue("style", "fill", "fill", "color", value, value);
-        }
-        if (element.getAttribute("style")?.includes("--")) {
-            variablesStore.addInlineStyleForMatching(element.style);
         }
         forEach(unsetProps, (cssProp) => {
             element.removeAttribute(overrides[cssProp].dataAttr);
@@ -8798,7 +8862,12 @@
     }
     function createThemeAndWatchForUpdates() {
         createStaticStyleOverrides();
-        if (!documentIsVisible() && !theme.immediateModify) {
+        /* egfx-browser fix: when an already-complete page toggles to dark mode while hidden/occluded, run dynamic styling immediately so Shadow DOMs do not stay dark-on-dark under darkreader--fallback. */
+        if (
+            !documentIsVisible() &&
+            !theme.immediateModify &&
+            document.readyState !== "complete"
+        ) {
             setDocumentVisibilityListener(runDynamicStyle);
         } else {
             runDynamicStyle();
@@ -8815,9 +8884,13 @@
                     ? unwrap(node.adoptedStyleSheets)
                     : node.adoptedStyleSheets,
                 (s) => {
-                    variablesStore.addRulesForMatching(s.cssRules);
+                    if (!overrides$1.has(s) && !isDarkReaderSheet(s)) {
+                        variablesStore.addRulesForMatching(s.cssRules);
+                    }
                 }
             );
+            /* egfx-browser fix: match variables declared inside Shadow DOM adoptedStyleSheets before initial render so --darkreader-* vars emit on first pass. */
+            variablesStore.matchVariablesAndDependents();
             const newManger = createAdoptedStyleSheetOverride(node);
             adoptedStyleManagers.push(newManger);
             newManger.render(theme, ignoredImageAnalysisSelectors);
@@ -8875,10 +8948,10 @@
                     ignoredInlineSelectors,
                     ignoredImageAnalysisSelectors
                 );
-                if (element === document.documentElement) {
-                    const styleAttr = element.getAttribute("style") || "";
-                    if (styleAttr.includes("--")) {
-                        variablesStore.matchVariablesAndDependents();
+                const styleAttr = element.getAttribute("style") || "";
+                if (styleAttr.includes("--")) {
+                    variablesStore.matchVariablesAndDependents();
+                    if (element === document.documentElement) {
                         updateRootVars();
                     }
                 }
@@ -8897,6 +8970,7 @@
                             ignoredImageAnalysisSelectors
                         )
                     );
+                    variablesStore.matchVariablesAndDependents();
                 }
             }
         );

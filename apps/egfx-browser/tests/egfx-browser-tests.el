@@ -7946,5 +7946,36 @@ loading percent, INPUT, PASS, CARET, and in-page Find across wide/narrow/fill."
             (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers t)))
             (egfx-browser--shell-teardown-if-idle)))))))
 
+(ert-deftest egfx-browser-test-darkreader-css-var-fallback-and-shadow-fixes ()
+  "Verify Dark Reader preserves CSS IACVT semantics for unset vars and Shadow DOMs."
+  (let* ((root (egfx-browser--package-root))
+         (dr-file (expand-file-name "assets/darkreader.js" root))
+         (src (with-temp-buffer
+                (insert-file-contents dr-file)
+                (buffer-string))))
+    ;; Never reintroduce the eBay-only hack or opaque #ffffff/#000000 defaultFallback
+    ;; on unset CSS custom properties (causes ::before state layers & buttons like
+    ;; Bilibili `bili-text-button' to occlude text and breaks text/SVG inheritance).
+    (should-not (string-match-p "shouldSetDefaultColor" src))
+    (should-not (string-match-p "const defaultFallback =" src))
+    ;; Explicit empty fallbacks (`var(--x, )`) remain distinct from omitted fallbacks.
+    (should (string-match-p "hasFallback: commaIndex >= 0" src))
+    ;; Unresolved constructed color vars (`hsl(var(--x) / 0.1)`, `rgba(var(--r),...)`)
+    ;; preserve transparent/inherit/initial instead of fabricating opaque #181a1b.
+    (should (string-match-p "return isBg\n[ \t]*\\? \"transparent\"" src))
+    ;; Shadow DOM `adoptedStyleSheets' match local variables before initial render.
+    (should (string-match-p "variablesStore\\.matchVariablesAndDependents();\n[ \t]*const newManger = createAdoptedStyleSheetOverride" src))
+    ;; Safari shorthand regex requires a property boundary so `--foo-background:` does not match.
+    (should (string-match-p "new RegExp(`(\\?:\\^|\\[;\\\\\\\\s\\])\\${prop}:" src))
+    ;; Already-complete pages do not stall in `darkreader--fallback' when hidden.
+    (should (string-match-p "document\\.readyState !== \"complete\"" src))
+    ;; Inline `--var` declarations subscribe `element` for late Shadow DOM/style type updates
+    ;; and skip Dark Reader's own `--darkreader-*` inline properties.
+    (should (string-match-p "!property\\.startsWith(\"--darkreader-\")" src))
+    (should (string-match-p "rule\\.element && !rule\\.element\\.isConnected" src))
+    ;; Verify valid JS syntax when Node is available.
+    (when (executable-find "node")
+      (should (= 0 (call-process "node" nil nil nil "--check" dr-file))))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here
