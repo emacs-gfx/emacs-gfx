@@ -4,6 +4,12 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.7] - 2026-12-16
+
+### Fixed
+
+- **Prevent unexpected background tab reloads**: Change `egfx-browser-auto-suspend-minutes` and `egfx-browser-auto-archive-hours` defaults to `nil` (opt-in; manual `z` suspension remains available), add live `:set` timer synchronization, refresh `egfx-browser--last-active` while tabs stay visible or receive commands so opt-in idle timers count only time spent away from a tab, and stop `auto-archive-hours` from forcibly suspending live WebViews when `auto-suspend-minutes` is `nil`.
+
 ## [0.8.4] - 2026-12-16
 
 ### Fixed
