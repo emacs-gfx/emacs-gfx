@@ -25,6 +25,14 @@
       "url": "https://github.com/emacs-gfx/egaf.git",
       "project": true
     },
+    "evoke": {
+      "path": "packages/evoke",
+      "role": "library",
+      "branch": "main",
+      "repo": "emacs-gfx/evoke",
+      "url": "https://github.com/emacs-gfx/evoke.git",
+      "project": true
+    },
     "egfx-audio": {
       "path": "packages/egfx-audio",
       "role": "library",
