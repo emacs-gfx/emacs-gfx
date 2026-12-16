@@ -34,23 +34,39 @@
 (defvar egaf-ncm-api--cookie-cache nil
   "Cached local `config.json' cookie as `(PATH MTIME . COOKIE)' to avoid re-reads.")
 
+(defvar egaf-ncm-api--dl-dir-cache nil
+  "Cached local `config.json' download dir as `(PATH MTIME DEFAULT . DIR)'.")
+
+(defvar egaf-ncm-api--mpv-bin-cache nil
+  "Cached resolved `mpv' binary as `(PROG . PATH)' to avoid per-RPC PATH scans.")
+
 (cl-defstruct (egaf-ncm-client (:constructor egaf-ncm-client-create))
   jobs            ; list of active `egaf-process' handles
   worker-proc     ; persistent Keep-Alive `netease-worker.mjs' subprocess
+  worker-stderr   ; dedicated stderr pipe process preventing NDJSON corruption
   worker-buf      ; private buffer accumulating NDJSON stdout lines
   (worker-seq 0)  ; monotonic integer RPC id for `worker-proc'
   (worker-pending (make-hash-table :test #'eql)) ; id -> (CB . TIMER)
   (response-cache (make-hash-table :test #'equal)) ; key -> (EXPIRES . DATA)
+  (cache-epoch 0) ; monotonic epoch preventing stale reads poisoning cache
   (inflight-map (make-hash-table :test #'equal)) ; key -> list of callbacks
   status-job      ; in-flight periodic status job (legacy fallback)
   mpv-poll-proc   ; active async `mpv.sock' status query socket
   mpv-poll-timer  ; safety timeout timer for `mpv-poll-proc'
+  win-polling     ; in-flight Windows `player-status' RPC guard
   (ctrl-gen 0)    ; monotonic generation counter invalidating stale status polls
+  (detail-gen 0)  ; monotonic generation counter for `:detail' / artist loads
+  (search-gen 0)  ; monotonic generation counter for search & pagination
+  (comments-gen 0) ; monotonic generation counter for comments drawer loads
+  (lyric-gen 0)   ; monotonic generation counter for lyric fetches
+  (qr-gen 0)      ; monotonic generation counter for QR login sessions
+  qr-last-png     ; most recent temporary QR PNG path for cleanup
   (poll-hold-until 0.0) ; float-time until which optimistic state suppresses poll
   clock-timer     ; lightweight local progress ticker while playing
   (clock-interval 0.5)
   (clock-anchor-time 0.0)
   (clock-anchor-pos 0.0)
+  (last-poll-pos 0.0) ; last observed mpv pos for single-repeat wrap detection
   last-hook-sig   ; `(STATE SONG-ID LYRIC-IDX)' dedupe key for Emacs hooks
   last-track-id   ; last song ID delivered to `egaf-ncm-track-change-hook'
   (ambient-cache (make-hash-table :test #'equal)) ; local cover path -> gradient
@@ -62,6 +78,8 @@
   sleep-timer     ; one-shot sleep countdown timer
   sleep-track-id  ; track ID armed for `'after-track' sleep stop
   fm-fetching     ; guard preventing duplicate FM auto-refill requests
+  fm-active       ; non-nil when active queue originated from Private FM
+  download-busy   ; guard preventing overlapping batch downloads
   last-lyric-id)
 
 (defun egaf-ncm-api-notify (app msg &optional variant duration)
@@ -72,19 +90,29 @@
                :placement 'top-center))
 
 (defun egaf-ncm-api-download-dir ()
-  "Return configured local lossless download directory."
-  (let* ((cfg (egaf-ncm-api--read-json-file
-               (expand-file-name "config.json" (egaf-ncm-api--local-dir))))
-         (dir (plist-get cfg :download_dir))
+  "Return configured local lossless download directory (mtime-cached)."
+  (let* ((path (expand-file-name "config.json" (egaf-ncm-api--local-dir)))
+         (attrs (and (file-readable-p path) (file-attributes path)))
+         (mtime (and attrs (file-attribute-modification-time attrs)))
          (fallback (or (and (boundp 'egaf-ncm-download-dir)
                             (stringp egaf-ncm-download-dir)
                             (not (string-empty-p egaf-ncm-download-dir))
                             egaf-ncm-download-dir)
                        "~/Music/网易云音乐")))
-    (expand-file-name
-     (if (and (stringp dir) (not (string-empty-p dir)))
-         dir
-       fallback))))
+    (if (and egaf-ncm-api--dl-dir-cache
+             (equal (nth 0 egaf-ncm-api--dl-dir-cache) path)
+             (equal (nth 1 egaf-ncm-api--dl-dir-cache) mtime)
+             (equal (nth 2 egaf-ncm-api--dl-dir-cache) fallback))
+        (nth 3 egaf-ncm-api--dl-dir-cache)
+      (let* ((cfg (and attrs (egaf-ncm-api--read-json-file path)))
+             (dir (and cfg (plist-get cfg :download_dir)))
+             (resolved (expand-file-name
+                        (if (and (stringp dir) (not (string-empty-p dir)))
+                            dir
+                          fallback))))
+        (when (or (null attrs) cfg)
+          (setq egaf-ncm-api--dl-dir-cache (list path mtime fallback resolved)))
+        resolved))))
 
 (defun egaf-ncm-api-read-quality ()
   "Read configured playback quality from local `egaf-ncm' config."
@@ -155,29 +183,50 @@ version managers are missing from `exec-path'."
 
 (defun egaf-ncm-api--mpv-executable ()
   "Locate `mpv' executable across `exec-path', Homebrew, MacPorts, and Windows."
-  (egaf-ncm-api--find-executable
-   (or (and (boundp 'egaf-ncm-mpv-program) egaf-ncm-mpv-program) "mpv")
-   (append
-    '("/opt/local/bin"
-      "/Applications/mpv.app/Contents/MacOS")
-    (when (eq system-type 'windows-nt)
-      (list "C:/Program Files/mpv"
-            (expand-file-name "scoop/shims" "~")
-            (expand-file-name "AppData/Local/Microsoft/WinGet/Links" "~"))))))
+  (let ((prog (or (and (boundp 'egaf-ncm-mpv-program) egaf-ncm-mpv-program) "mpv")))
+    (if (and egaf-ncm-api--mpv-bin-cache
+             (equal (car egaf-ncm-api--mpv-bin-cache) prog)
+             (or (null (cdr egaf-ncm-api--mpv-bin-cache))
+                 (file-executable-p (cdr egaf-ncm-api--mpv-bin-cache))))
+        (cdr egaf-ncm-api--mpv-bin-cache)
+      (let ((found
+             (egaf-ncm-api--find-executable
+              prog
+              (append
+               '("/opt/local/bin"
+                 "/Applications/mpv.app/Contents/MacOS")
+               (when (eq system-type 'windows-nt)
+                 (list "C:/Program Files/mpv"
+                       (expand-file-name "scoop/shims" "~")
+                       (expand-file-name "AppData/Local/Microsoft/WinGet/Links" "~")))))))
+        (when found
+          (setq egaf-ncm-api--mpv-bin-cache (cons prog found)))
+        found))))
 
-(defun egaf-ncm-api--write-json-file (path obj)
-  "Write OBJ as valid UTF-8 JSON to PATH without coding-system prompts."
+(defun egaf-ncm-api--write-json-file (path obj &optional modes)
+  "Atomically write OBJ as valid UTF-8 JSON to PATH without coding prompts.
+Optional MODES sets Unix file permissions (`#o600' default for `config.json')."
   (let ((dir (file-name-directory path)))
     (when dir (make-directory dir t)))
   (let* ((raw (json-serialize obj))
          (bytes (if (multibyte-string-p raw)
                     (encode-coding-string raw 'utf-8)
                   raw))
-         (coding-system-for-write 'binary))
-    (with-temp-buffer
-      (set-buffer-multibyte nil)
-      (insert bytes)
-      (write-region (point-min) (point-max) path nil 'silent))))
+         (coding-system-for-write 'binary)
+         (tmp (format "%s.tmp.%d.%d" path (emacs-pid) (random 1000000)))
+         (eff-modes (or modes (when (string-suffix-p "config.json" path) #o600))))
+    (condition-case err
+        (progn
+          (with-temp-buffer
+            (set-buffer-multibyte nil)
+            (insert bytes)
+            (write-region (point-min) (point-max) tmp nil 'silent))
+          (when (and eff-modes (not (eq system-type 'windows-nt)))
+            (ignore-errors (set-file-modes tmp eff-modes)))
+          (rename-file tmp path t))
+      (error
+       (ignore-errors (when (file-exists-p tmp) (delete-file tmp)))
+       (signal (car err) (cdr err))))))
 
 (defun egaf-ncm-api--read-json-file (path)
   "Safely parse JSON file at PATH as a plist/list structure, or nil."
@@ -214,9 +263,10 @@ version managers are missing from `exec-path'."
       (cddr egaf-ncm-api--cookie-cache))
      (t
       (let* ((cfg (egaf-ncm-api--read-json-file path))
-             (c (plist-get cfg :cookie))
+             (c (and cfg (plist-get cfg :cookie)))
              (clean (and (stringp c) (not (string-empty-p (string-trim c))) c)))
-        (setq egaf-ncm-api--cookie-cache (cons path (cons mtime clean)))
+        (when cfg
+          (setq egaf-ncm-api--cookie-cache (cons path (cons mtime clean))))
         clean)))))
 
 (defun egaf-ncm-api-thumb (url w h)
@@ -284,13 +334,16 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
                  (body (match-string 3 raw))
                  (pos 0)
                  (words nil))
-            (while (string-match "(\\([0-9]+\\),\\([0-9]+\\),[0-9]+)\\([^(]*\\)" body pos)
-              (let ((ws (/ (float (string-to-number (match-string 1 body))) 1000.0))
-                    (wd (/ (float (string-to-number (match-string 2 body))) 1000.0))
-                    (wt (match-string 3 body)))
+            (while (string-match "(\\([0-9]+\\),\\([0-9]+\\),[0-9]+)" body pos)
+              (let* ((ws (/ (float (string-to-number (match-string 1 body))) 1000.0))
+                     (wd (/ (float (string-to-number (match-string 2 body))) 1000.0))
+                     (txt-start (match-end 0))
+                     (next-tag (string-match "([0-9]+,[0-9]+,[0-9]+)" body txt-start))
+                     (txt-end (or next-tag (length body)))
+                     (wt (substring body txt-start txt-end)))
                 (unless (string-empty-p wt)
                   (push (list ws wd wt) words))
-                (setq pos (match-end 0))))
+                (setq pos txt-end)))
             (when words
               (push (list l-sec l-dur (nreverse words)) out)))))
       (sort out (lambda (a b) (< (car a) (car b)))))))
@@ -315,6 +368,7 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
 (defun egaf-ncm-api-qr-cancel (client)
   "Cancel any active QR login polling job and timer on CLIENT."
   (when (egaf-ncm-client-p client)
+    (cl-incf (egaf-ncm-client-qr-gen client))
     (when (timerp (egaf-ncm-client-qr-timer client))
       (ignore-errors (cancel-timer (egaf-ncm-client-qr-timer client))))
     (setf (egaf-ncm-client-qr-timer client) nil)
@@ -323,30 +377,42 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
     (setf (egaf-ncm-client-qr-job client) nil)))
 
 (defun egaf-ncm-api-clear-cache (client)
-  "Clear CLIENT's in-memory TTL API response cache."
-  (when (and (egaf-ncm-client-p client)
-             (hash-table-p (egaf-ncm-client-response-cache client)))
-    (clrhash (egaf-ncm-client-response-cache client))))
+  "Clear CLIENT's in-memory TTL API response cache and advance cache epoch."
+  (when (egaf-ncm-client-p client)
+    (cl-incf (egaf-ncm-client-cache-epoch client))
+    (setf (egaf-ncm-client-last-lyric-id client) nil)
+    (when (hash-table-p (egaf-ncm-client-response-cache client))
+      (clrhash (egaf-ncm-client-response-cache client)))))
 
 (defun egaf-ncm-api--stop-worker (client)
-  "Terminate CLIENT's persistent Keep-Alive Node worker and clean pending RPCs."
+  "Terminate CLIENT's persistent Keep-Alive Node worker and fail pending RPCs."
   (when (egaf-ncm-client-p client)
-    (let ((pend (egaf-ncm-client-worker-pending client)))
+    (let ((pend (egaf-ncm-client-worker-pending client))
+          (cbs nil))
       (when (hash-table-p pend)
         (maphash (lambda (_id pair)
                    (when (timerp (cdr pair))
-                     (ignore-errors (cancel-timer (cdr pair)))))
+                     (ignore-errors (cancel-timer (cdr pair))))
+                   (push (car pair) cbs))
                  pend)
-        (clrhash pend)))
-    (when (hash-table-p (egaf-ncm-client-inflight-map client))
-      (clrhash (egaf-ncm-client-inflight-map client)))
-    (when (process-live-p (egaf-ncm-client-worker-proc client))
-      (ignore-errors (delete-process (egaf-ncm-client-worker-proc client))))
-    (setf (egaf-ncm-client-worker-proc client) nil)
-    (when (buffer-live-p (egaf-ncm-client-worker-buf client))
-      (let ((kill-buffer-query-functions nil))
-        (ignore-errors (kill-buffer (egaf-ncm-client-worker-buf client)))))
-    (setf (egaf-ncm-client-worker-buf client) nil)))
+        (clrhash pend))
+      (when (hash-table-p (egaf-ncm-client-inflight-map client))
+        (clrhash (egaf-ncm-client-inflight-map client)))
+      (when (process-live-p (egaf-ncm-client-worker-proc client))
+        (ignore-errors (delete-process (egaf-ncm-client-worker-proc client))))
+      (setf (egaf-ncm-client-worker-proc client) nil)
+      (when (process-live-p (egaf-ncm-client-worker-stderr client))
+        (ignore-errors (delete-process (egaf-ncm-client-worker-stderr client))))
+      (setf (egaf-ncm-client-worker-stderr client) nil)
+      (when (buffer-live-p (egaf-ncm-client-worker-buf client))
+        (let ((kill-buffer-query-functions nil))
+          (ignore-errors (kill-buffer (egaf-ncm-client-worker-buf client)))))
+      (setf (egaf-ncm-client-worker-buf client) nil
+            (egaf-ncm-client-fm-fetching client) nil
+            (egaf-ncm-client-win-polling client) nil
+            (egaf-ncm-client-download-busy client) nil)
+      (dolist (cb cbs)
+        (egaf-ncm-api--deliver-safe cb nil "Worker stopped")))))
 
 (defun egaf-ncm-api-cancel-all (client)
   "Cancel all active subprocesses, worker, and timers tracked by CLIENT."
@@ -381,8 +447,13 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
     (when (timerp (egaf-ncm-client-sleep-timer client))
       (ignore-errors (cancel-timer (egaf-ncm-client-sleep-timer client)))
       (setf (egaf-ncm-client-sleep-timer client) nil))
+    (when-let* ((qr-png (egaf-ncm-client-qr-last-png client)))
+      (when (file-exists-p qr-png) (ignore-errors (delete-file qr-png)))
+      (setf (egaf-ncm-client-qr-last-png client) nil))
     (setf (egaf-ncm-client-sleep-track-id client) nil
-          (egaf-ncm-client-fm-fetching client) nil)))
+          (egaf-ncm-client-fm-fetching client) nil
+          (egaf-ncm-client-win-polling client) nil
+          (egaf-ncm-client-download-busy client) nil)))
 
 (defun egaf-ncm-api--track (client job)
   "Register JOB in CLIENT's active job list and prune completed jobs."
@@ -398,11 +469,12 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
          (ep (and (equal cmd "raw") (cadr args))))
     (cond
      ((member cmd '("like" "dislike" "sms-send" "sms-login" "cookie-login"
-                    "setup" "qr-start" "qr-check" "qr-poll" "download-song"))
+                    "setup" "download-song"))
       'invalidate)
      ((and ep (or (string-prefix-p "playlist/" ep)
-                  (string-prefix-p "artist/sub" ep)
-                  (string-prefix-p "artist/unsub" ep)
+                  (equal ep "artist/sub")
+                  (equal ep "artist/unsub")
+                  (equal ep "song/order/update")
                   (string-prefix-p "v1/comment/" ep)
                   (string-prefix-p "resource/comments/" ep)))
       'invalidate)
@@ -485,39 +557,69 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
                (sock (egaf-ncm-api--mpv-sock-path))
                (mpv-bin (or (egaf-ncm-api--mpv-executable) "mpv"))
                (buf (generate-new-buffer " *egaf-ncm-worker*" t))
-               (p (make-process
-                   :name "egaf-ncm-worker"
-                   :buffer nil
-                   :command (list node-bin wpath
-                                  "--state-dir" st-dir
-                                  "--mpv-sock" sock
-                                  "--mpv-bin" mpv-bin)
-                   :connection-type 'pipe
-                   :noquery t
-                   :coding 'utf-8-unix
-                   :filter (lambda (pr chunk)
-                             (egaf-ncm-api--worker-filter client pr chunk))
-                   :sentinel (lambda (pr _ev)
-                               (when (memq (process-status pr) '(exit signal failed))
-                                 (when (eq pr (egaf-ncm-client-worker-proc client))
-                                   (let ((pend (egaf-ncm-client-worker-pending client))
-                                         (cbs nil))
-                                     (maphash (lambda (_id pair)
-                                                (when (timerp (cdr pair))
-                                                  (ignore-errors (cancel-timer (cdr pair))))
-                                                (push (car pair) cbs))
-                                              pend)
-                                     (clrhash pend)
-                                     (setf (egaf-ncm-client-worker-proc client) nil)
-                                     (when (buffer-live-p buf)
-                                       (let ((kill-buffer-query-functions nil))
-                                         (ignore-errors (kill-buffer buf))))
-                                     (setf (egaf-ncm-client-worker-buf client) nil)
-                                     (dolist (cb cbs)
-                                       (egaf-ncm-api--deliver-safe cb nil "Worker exited")))))))))
-          (setf (egaf-ncm-client-worker-buf client) buf
-                (egaf-ncm-client-worker-proc client) p)
-          p)))))
+               (err-proc nil)
+               (p nil))
+          (condition-case err
+              (progn
+                (setq err-proc (make-pipe-process
+                                :name "egaf-ncm-worker-stderr"
+                                :buffer nil
+                                :noquery t
+                                :filter #'ignore
+                                :sentinel #'ignore))
+                (setq p (make-process
+                         :name "egaf-ncm-worker"
+                         :buffer nil
+                         :stderr err-proc
+                         :command (list node-bin wpath
+                                        "--state-dir" st-dir
+                                        "--mpv-sock" sock
+                                        "--mpv-bin" mpv-bin)
+                         :connection-type 'pipe
+                         :noquery t
+                         :coding 'utf-8-unix
+                         :filter (lambda (pr chunk)
+                                   (egaf-ncm-api--worker-filter client pr chunk))
+                         :sentinel (lambda (pr _ev)
+                                     (when (memq (process-status pr) '(exit signal failed))
+                                       (when (eq pr (egaf-ncm-client-worker-proc client))
+                                         (let ((pend (egaf-ncm-client-worker-pending client))
+                                               (cbs nil))
+                                           (maphash (lambda (_id pair)
+                                                      (when (timerp (cdr pair))
+                                                        (ignore-errors (cancel-timer (cdr pair))))
+                                                      (push (car pair) cbs))
+                                                    pend)
+                                           (clrhash pend)
+                                           (setf (egaf-ncm-client-worker-proc client) nil)
+                                           (when (process-live-p err-proc)
+                                             (ignore-errors (delete-process err-proc)))
+                                           (setf (egaf-ncm-client-worker-stderr client) nil)
+                                           (when (buffer-live-p buf)
+                                             (let ((kill-buffer-query-functions nil))
+                                               (ignore-errors (kill-buffer buf))))
+                                           (setf (egaf-ncm-client-worker-buf client) nil)
+                                           (dolist (cb cbs)
+                                             (egaf-ncm-api--deliver-safe cb nil "Worker exited"))))))))
+                (setf (egaf-ncm-client-worker-buf client) buf
+                      (egaf-ncm-client-worker-stderr client) err-proc
+                      (egaf-ncm-client-worker-proc client) p)
+                p)
+            (error
+             (when (process-live-p err-proc) (ignore-errors (delete-process err-proc)))
+             (when (buffer-live-p buf)
+               (let ((kill-buffer-query-functions nil))
+                 (ignore-errors (kill-buffer buf))))
+             (ignore err)
+             nil)))))))
+
+(defun egaf-ncm-api--cacheable-response-p (args data)
+  "Return non-nil when DATA for ARGS is a valid cacheable response."
+  (and data
+       (or (not (equal (car args) "raw"))
+           (not (listp data))
+           (let ((code (plist-get data :code)))
+             (or (null code) (equal code 200))))))
 
 (defun egaf-ncm-api--run-node (client args callback &optional timeout)
   "Run NetEase API ARGS over persistent Keep-Alive worker with TTL cache & dedupe."
@@ -531,30 +633,36 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
          (now (float-time)))
     (when (eq policy 'invalidate)
       (egaf-ncm-api-clear-cache client))
-    (cond
-     ;; 1. 0ms in-memory TTL cache hit
-     ((and ckey cache
-           (let ((hit (gethash ckey cache)))
-             (and hit (> (car hit) now))))
-      (let ((data (cdr (gethash ckey cache))))
-        (egaf-ncm-api--deliver-safe callback data nil)))
-     ;; 2. Coalesce duplicate in-flight reads to the same endpoint
-     ((and ckey inflight (gethash ckey inflight))
-      (puthash ckey (cons callback (gethash ckey inflight)) inflight))
-     ;; 3. Dispatch over persistent Keep-Alive worker
-     (t
-      (when (and ckey inflight)
-        (puthash ckey (list callback) inflight))
-      (let* ((finish
-              (lambda (data err)
-                (when (and ckey cache (null err) data)
-                  (puthash ckey (cons (+ (float-time) ttl) data) cache))
-                (let ((waiters (if (and ckey inflight)
-                                   (prog1 (nreverse (gethash ckey inflight))
-                                     (remhash ckey inflight))
-                                 (list callback))))
-                  (dolist (cb waiters)
-                    (egaf-ncm-api--deliver-safe cb data err)))))
+    (let ((start-epoch (and (egaf-ncm-client-p client)
+                            (egaf-ncm-client-cache-epoch client))))
+      (cond
+       ;; 1. 0ms in-memory TTL cache hit
+       ((and ckey cache
+             (let ((hit (gethash ckey cache)))
+               (and hit (> (car hit) now))))
+        (let ((data (cdr (gethash ckey cache))))
+          (egaf-ncm-api--deliver-safe callback data nil)))
+       ;; 2. Coalesce duplicate in-flight reads to the same endpoint
+       ((and ckey inflight (gethash ckey inflight))
+        (puthash ckey (cons callback (gethash ckey inflight)) inflight))
+       ;; 3. Dispatch over persistent Keep-Alive worker
+       (t
+        (when (and ckey inflight)
+          (puthash ckey (list callback) inflight))
+        (let* ((finish
+                (lambda (data err)
+                  (when (and (eq policy 'invalidate) (null err) (egaf-ncm-client-p client))
+                    (egaf-ncm-api-clear-cache client))
+                  (when (and ckey cache (null err)
+                             (egaf-ncm-api--cacheable-response-p args data)
+                             (eql start-epoch (egaf-ncm-client-cache-epoch client)))
+                    (puthash ckey (cons (+ (float-time) ttl) data) cache))
+                  (let ((waiters (if (and ckey inflight)
+                                     (prog1 (nreverse (gethash ckey inflight))
+                                       (remhash ckey inflight))
+                                   (list callback))))
+                    (dolist (cb waiters)
+                      (egaf-ncm-api--deliver-safe cb data err)))))
              (worker (and (egaf-ncm-client-p client)
                           (egaf-ncm-api--ensure-worker client))))
         (if (process-live-p worker)
@@ -593,7 +701,7 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
                      "未检测到 Node.js（需 >= 18），请安装 Node.js 后重试")
                     ((null (egaf-ncm-api--worker-path))
                      "未找到内置 scripts/netease-worker.mjs，请重新安装 egaf-ncm")
-                    (t "NetEase worker 启动失败")))))))))
+                    (t "NetEase worker 启动失败"))))))))))
 
 (defun egaf-ncm-api--humanize-skill-error (err)
   "Extract clean user-facing message from worker error string ERR."
@@ -630,6 +738,8 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
                   ""))
          (artist-list (or (plist-get raw :artists) (plist-get raw :ar)))
          (artist-id (or (plist-get raw :artist-id)
+                        (let ((aid (plist-get raw :artistId)))
+                          (and (numberp aid) (> aid 0) aid))
                         (and (consp artist-list) (listp (car artist-list))
                              (plist-get (car artist-list) :id))))
          (artist (or (plist-get raw :artist)
@@ -637,6 +747,8 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
                        (mapconcat (lambda (a) (or (plist-get a :name) "")) artist-list " / "))
                      "未知歌手"))
          (album-id (or (plist-get raw :album-id)
+                       (let ((alid (plist-get raw :albumId)))
+                         (and (numberp alid) (> alid 0) alid))
                        (and (listp (plist-get raw :al))
                             (plist-get (plist-get raw :al) :id))
                        (and (listp (plist-get raw :album))
@@ -775,11 +887,12 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
       (cddr egaf-ncm-api--queue-cache))
      (t
       (let* ((q (egaf-ncm-api--read-json-file path))
-             (songs (plist-get q :songs))
+             (songs (and q (plist-get q :songs)))
              (parsed (cl-loop for s in songs
                               for i from 0
                               collect (egaf-ncm-api--norm-song s i))))
-        (setq egaf-ncm-api--queue-cache (cons path (cons mtime parsed)))
+        (when q
+          (setq egaf-ncm-api--queue-cache (cons path (cons mtime parsed))))
         parsed)))))
 
 ;;;; Deterministic Headless Mock Fixtures
@@ -878,6 +991,32 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
 
 ;;;; Progressive Async Data Loaders
 
+(defun egaf-ncm-api-hydrate-local (client app)
+  "Hydrate local quality, `queue.json', and live `mpv' status into APP.
+Used by lightweight sidebars without crawling the full Home endpoints."
+  (if (egaf-ncm-api--mock-p)
+      (let ((m (egaf-ncm-api--mock-home-data)))
+        (egaf-batch
+          (egaf-set app :queue (plist-get m :queue))
+          (egaf-set app :current-song (car (plist-get m :queue)))
+          (egaf-set app :loading nil)))
+    (egaf-set app :audio-quality (egaf-ncm-api-read-quality))
+    (let* ((q-path (expand-file-name "queue.json" (egaf-ncm-api--local-dir)))
+           (raw-q (egaf-ncm-api--read-json-file q-path))
+           (local-q (egaf-ncm-api-read-local-queue)))
+      (when local-q
+        (let* ((start-1 (or (plist-get raw-q :start) 1))
+               (init-idx (max 0 (min (1- (length local-q)) (1- start-1))))
+               (init-s (or (nth init-idx local-q) (car local-q))))
+          (egaf-batch
+            (egaf-set app :queue local-q)
+            (unless (egaf-untracked (egaf-get app :current-song))
+              (egaf-set app :current-song init-s)
+              (when (and init-s (> (or (plist-get init-s :ms) 0) 0))
+                (egaf-set app :dur-sec (/ (float (plist-get init-s :ms)) 1000.0))))))))
+    (egaf-set app :loading nil)
+    (egaf-ncm-api-poll-status client app nil t)))
+
 (defun egaf-ncm-api-load-home (client app)
   "Load all Home, Discovery, Podcast, Artist, Local, and Account data into APP."
   (if (egaf-ncm-api--mock-p)
@@ -895,12 +1034,12 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
           (egaf-set app :lyric-lines (plist-get m :lyric))
           (egaf-set app :liked-ids '(316109 441491828))
           (egaf-set app :my-playlists
-                    (list (list :id 50101 :name "深夜写代码精选" :track-count 18
+                    (list (list :id 50101 :name "深夜写代码精选" :description "" :track-count 18
                                 :sub nil :special-type 0 :cover nil :cover-sm nil)
-                          (list :id 50102 :name "华语独立摇滚" :track-count 32
+                          (list :id 50102 :name "华语独立摇滚" :description "" :track-count 32
                                 :sub nil :special-type 0 :cover nil :cover-sm nil)
                           (list :id 19723756 :name "《声生不息·全集》歌曲全收录 (Live)"
-                                :track-count 88 :sub t :special-type 0 :cover nil :cover-sm nil)))
+                                :description "" :track-count 88 :sub t :special-type 0 :cover nil :cover-sm nil)))
           (egaf-set app :hot-searches '("周杰伦" "水星记" "陈奕迅" "林俊杰" "毛不易" "单依纯"))
           (egaf-set app :loading nil)))
     ;; Immediately hydrate local queue & quality preference from disk!
@@ -941,20 +1080,27 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
     ;; 2. Personalized playlists
     (egaf-ncm-api--run-node
      client '("raw" "personalized/playlist" "{\"limit\":24}")
-     (lambda (data _err)
-       (when (and data (egaf-live-p app))
-         (let ((pls (cl-loop for p in (plist-get data :result)
-                             collect (list :id (plist-get p :id)
-                                           :name (or (plist-get p :name) "")
-                                           :play-count (or (plist-get p :playCount) 0)
-                                           :track-count (or (plist-get p :trackCount) 0)
-                                           :cover (egaf-ncm-api-thumb
-                                                   (plist-get p :picUrl) 320 320)
-                                           :cover-sm (egaf-ncm-api-thumb
-                                                      (plist-get p :picUrl) 80 80)))))
-           (egaf-batch
-             (when pls (egaf-set app :playlists pls))
-             (egaf-set app :loading nil))))))
+     (lambda (data err)
+       (when (egaf-live-p app)
+         (if (or err (null data))
+             (progn
+               (egaf-set app :loading nil)
+               (when err
+                 (egaf-ncm-api-notify
+                  app (format "首页加载失败：%s" (egaf-ncm-api--humanize-skill-error err))
+                  'warning 2.8)))
+           (let ((pls (cl-loop for p in (plist-get data :result)
+                               collect (list :id (plist-get p :id)
+                                             :name (or (plist-get p :name) "")
+                                             :play-count (or (plist-get p :playCount) 0)
+                                             :track-count (or (plist-get p :trackCount) 0)
+                                             :cover (egaf-ncm-api-thumb
+                                                     (plist-get p :picUrl) 320 320)
+                                             :cover-sm (egaf-ncm-api-thumb
+                                                        (plist-get p :picUrl) 80 80)))))
+             (egaf-batch
+               (when pls (egaf-set app :playlists pls))
+               (egaf-set app :loading nil)))))))
     ;; 3. Top charts with top-3 track preview
     (egaf-ncm-api--run-node
      client '("raw" "toplist/detail" "{}")
@@ -1069,26 +1215,27 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
                     (let ((by-id (make-hash-table :test #'equal)))
                       (dolist (ms (plist-get meta :songs))
                         (puthash (format "%s" (plist-get ms :id)) ms by-id))
-                      (egaf-set
-                       app :downloads
-                       (mapcar
-                        (lambda (d)
-                          (let ((m (gethash (format "%s" (plist-get d :id)) by-id)))
-                            (if (null m) d
-                              (let* ((ms (or (plist-get m :ms) 0))
-                                     (cov (plist-get m :cover))
-                                     (alb (plist-get m :album)))
-                                (append
-                                 (list :cover (egaf-ncm-api-thumb cov 120 120)
-                                       :cover-lg (egaf-ncm-api-thumb cov 420 420)
-                                       :album (if (and (stringp alb) (not (string-empty-p alb)))
-                                                  alb "本地无损 FLAC")
-                                       :ms ms
-                                       :duration-str (if (> ms 0)
-                                                         (egaf-ncm-api-format-ms ms)
-                                                       "FLAC"))
-                                 d)))))
-                        dls))))))))))))
+                      (let ((cur-dls (egaf-untracked (egaf-get app :downloads))))
+                        (egaf-set
+                         app :downloads
+                         (mapcar
+                          (lambda (d)
+                            (let ((m (gethash (format "%s" (plist-get d :id)) by-id)))
+                              (if (null m) d
+                                (let* ((ms (or (plist-get m :ms) 0))
+                                       (cov (plist-get m :cover))
+                                       (alb (plist-get m :album)))
+                                  (append
+                                   (list :cover (egaf-ncm-api-thumb cov 120 120)
+                                         :cover-lg (egaf-ncm-api-thumb cov 420 420)
+                                         :album (if (and (stringp alb) (not (string-empty-p alb)))
+                                                    alb "本地无损 FLAC")
+                                         :ms ms
+                                         :duration-str (if (> ms 0)
+                                                           (egaf-ncm-api-format-ms ms)
+                                                         "FLAC"))
+                                   d)))))
+                          cur-dls)))))))))))))
     ;; 8. Account profile & personal playlists (real `session' + `w/nuser/account/get')
     (egaf-ncm-api--run-node
      client '("raw" "w/nuser/account/get" "{}")
@@ -1127,6 +1274,7 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
                              when (and (listp p) (plist-get p :id))
                              collect (list :id (plist-get p :id)
                                            :name (or (plist-get p :name) "")
+                                           :description (or (plist-get p :description) "")
                                            :track-count (or (plist-get p :count)
                                                             (plist-get p :trackCount) 0)
                                            :sub (or (eq (plist-get p :subscribed) t)
@@ -1134,7 +1282,8 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
                                                     (and uid (plist-get p :userId)
                                                          (not (egaf-ncm-api--id-equal
                                                                uid (plist-get p :userId)))))
-                                           :special-type (or (plist-get p :specialType) 0)
+                                           :special-type (or (plist-get p :specialType)
+                                                             (plist-get p :special) 0)
                                            :cover (egaf-ncm-api-thumb
                                                    (or (plist-get p :cover)
                                                        (plist-get p :coverImgUrl))
@@ -1146,119 +1295,137 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
            (when pls (egaf-set app :my-playlists pls)))))))
   (egaf-ncm-api--run-node
    client '("liked-ids")
-   (lambda (data _err)
-     (when (and data (egaf-live-p app))
-       (let ((ids (or (plist-get data :ids) (and (listp data) data))))
-         (when (listp ids) (egaf-set app :liked-ids ids)))))))
+   (lambda (data err)
+     (when (and (null err) data (egaf-live-p app))
+       (let ((ids (cond
+                   ((and (listp data) (plist-member data :ids))
+                    (plist-get data :ids))
+                   ((and (listp data) (or (null data) (numberp (car data))))
+                    data)
+                   (t nil))))
+         (egaf-set app :liked-ids (if (listp ids) ids nil)))))))
 
 ;;;; Detail, Search & Lyrics Loaders
 
-(defun egaf-ncm-api--load-artist-albums (client app artist-id)
+(defun egaf-ncm-api--load-artist-albums (client app artist-id &optional gen)
   "Fetch albums for numeric ARTIST-ID into `:artist-albums'."
   (when (and artist-id (string-match-p "\\`[0-9]+\\'" (format "%s" artist-id)))
-    (egaf-ncm-api--run-node
-     client (list "raw" (format "artist/albums/%s" artist-id)
-                  "{\"limit\":30,\"offset\":0,\"total\":true}")
-     (lambda (data _err)
-       (when (and data (egaf-live-p app))
-         (let ((albs (mapcar #'egaf-ncm-api--norm-album
-                             (plist-get data :hotAlbums))))
-           (egaf-set app :artist-albums albs)))))))
+    (let ((req-gen (or gen (egaf-ncm-client-detail-gen client))))
+      (egaf-ncm-api--run-node
+       client (list "raw" (format "artist/albums/%s" artist-id)
+                    "{\"limit\":30,\"offset\":0,\"total\":true}")
+       (lambda (data _err)
+         (when (and data (egaf-live-p app)
+                    (= req-gen (egaf-ncm-client-detail-gen client)))
+           (let ((albs (mapcar #'egaf-ncm-api--norm-album
+                               (plist-get data :hotAlbums))))
+             (egaf-set app :artist-albums albs))))))))
 
 (defun egaf-ncm-api-load-collection (client app kind id title &optional cover subtitle)
   "Load a track collection into APP's `:detail' view.
 KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'."
-  (egaf-batch
-    (egaf-set app :detail-tab 'songs)
-    (egaf-set app :artist-albums nil)
-    (egaf-set app :detail (list :kind kind :id id :title title
-                                :cover cover :subtitle (or subtitle "")
-                                :songs nil :loading t)))
-  (if (egaf-ncm-api--mock-p)
-      (egaf-batch
-        (when (eq kind 'artist)
-          (egaf-set app :artist-albums (egaf-ncm-api--mock-albums)))
-      (when (eq kind 'artist)
-        (egaf-set app :artist-desc
-                  (list :brief "华语流行乐坛极具辨识度的实力唱作歌手，代表作品横跨摇滚、抒情与电子流行。"
-                        :sections (list (cons "艺术风格" "声线冷冽通透，兼具情绪张力与现场爆发力，专辑制作精良。")
-                                        (cons "代表成就" "多次获得金曲奖最佳女歌手及年度专辑提名。"))))
-        (egaf-set app :artist-followed nil))
+  (let ((req-gen (cl-incf (egaf-ncm-client-detail-gen client))))
+    (egaf-batch
+      (egaf-set app :detail-tab 'songs)
+      (egaf-set app :artist-albums nil)
       (egaf-set app :detail (list :kind kind :id id :title title
-                                  :cover cover :subtitle (or subtitle "共 5 首歌曲")
-                                  :songs (egaf-ncm-api--mock-songs)
-                                  :loading nil)))
-    (let* ((id-str (when id (format "%s" id)))
-           (num-id-p (and id-str (string-match-p "\\`[0-9]+\\'" id-str)))
-           (args (pcase kind
-                   ('playlist (list "playlist" (or id-str title)))
-                   ('album    (if num-id-p
-                                  (list "raw" (format "v1/album/%s" id-str) "{}")
-                                (list "album" (or id-str title))))
-                   ('artist   (list "artist"   (or id-str title)))
-                   ('podcast  (list "podcast"  (or id-str title) "--limit" "30"))
-                   ('daily    '("daily" "--limit" "40"))
-                   ('liked    '("liked"))
-                   ('recent   '("recent"))
-                   ('fm       '("fm"))
-                   (_         (list "playlist" (or id-str title))))))
-      (when (and (eq kind 'artist) num-id-p)
-        (egaf-ncm-api--load-artist-albums client app id-str)
-        (egaf-ncm-api--load-artist-desc client app id-str))
-      (egaf-ncm-api--run-node
-       client args
-       (lambda (data err)
-         (when (egaf-live-p app)
-           (if (or err (null data))
-               (egaf-set app :detail
-                         (list :kind kind :id id :title title
-                               :cover cover
-                               :subtitle (or subtitle "")
-                               :error (if (memq kind '(daily liked recent fm))
-                                          "需要登录网易云账号（点击右上角「登录」）"
-                                        (or err "加载失败"))
-                               :songs nil :loading nil))
-             (let* ((alb-meta (and (eq kind 'album) (listp (plist-get data :album))
-                                   (plist-get data :album)))
-                    (raw-songs (or (plist-get data :songs)
-                                   (plist-get data :data)
-                                   (and (listp data) (listp (car data)) data)))
-                    (songs (cl-loop for s in raw-songs
-                                    for i from 0
-                                    when (and (listp s) (plist-get s :id))
-                                    collect (egaf-ncm-api--norm-song s i)))
-                    (resolved-id (or id (plist-get data :id)
-                                     (and alb-meta (plist-get alb-meta :id))))
-                    (resolved-cover (or cover
-                                        (and alb-meta
-                                             (egaf-ncm-api-thumb
-                                              (plist-get alb-meta :picUrl) 420 420))
-                                        (and (car songs) (plist-get (car songs) :cover-lg))))
-                    (resolved-title (or (and alb-meta (plist-get alb-meta :name))
-                                        (plist-get data :name)
-                                        title))
-                    (resolved-sub
-                     (or (and (stringp subtitle) (not (string-empty-p subtitle)) subtitle)
-                         (when alb-meta
-                           (let* ((norm-a (egaf-ncm-api--norm-album alb-meta))
-                                  (yr (plist-get norm-a :year))
-                                  (ar (plist-get norm-a :artist)))
-                             (string-join
-                              (delq nil (list (unless (string-empty-p ar) ar)
-                                              (when (and yr (> yr 0)) (format "%d年" yr))
-                                              (format "共 %d 首" (length songs))))
-                              " · ")))
-                         (format "共 %d 首歌曲" (length songs)))))
-               (when (and (eq kind 'artist) (not num-id-p) resolved-id)
-                 (egaf-ncm-api--load-artist-albums client app resolved-id)
-                 (egaf-ncm-api--load-artist-desc client app resolved-id))
-               (egaf-set app :detail
-                         (list :kind kind :id resolved-id
-                               :title resolved-title
-                               :cover resolved-cover
-                               :subtitle resolved-sub
-                               :songs songs
-                               :loading nil))))))))))
+                                  :cover cover :subtitle (or subtitle "")
+                                  :description ""
+                                  :songs nil :loading t)))
+    (if (egaf-ncm-api--mock-p)
+        (egaf-batch
+          (when (eq kind 'artist)
+            (egaf-set app :artist-albums (egaf-ncm-api--mock-albums)))
+          (when (eq kind 'artist)
+            (egaf-set app :artist-desc
+                      (list :brief "华语流行乐坛极具辨识度的实力唱作歌手，代表作品横跨摇滚、抒情与电子流行。"
+                            :sections (list (cons "艺术风格" "声线冷冽通透，兼具情绪张力与现场爆发力，专辑制作精良。")
+                                            (cons "代表成就" "多次获得金曲奖最佳女歌手及年度专辑提名。"))))
+            (egaf-set app :artist-followed nil))
+          (egaf-set app :detail (list :kind kind :id id :title title
+                                      :cover cover :subtitle (or subtitle "共 5 首歌曲")
+                                      :description ""
+                                      :songs (egaf-ncm-api--mock-songs)
+                                      :loading nil)))
+      (let* ((id-str (when id (format "%s" id)))
+             (num-id-p (and id-str (string-match-p "\\`[0-9]+\\'" id-str)))
+             (args (pcase kind
+                     ('playlist (list "playlist" (or id-str title)))
+                     ('album    (if num-id-p
+                                    (list "raw" (format "v1/album/%s" id-str) "{}")
+                                  (list "album" (or id-str title))))
+                     ('artist   (list "artist"   (or id-str title)))
+                     ('podcast  (list "podcast"  (or id-str title) "--limit" "30"))
+                     ('daily    '("daily" "--limit" "40"))
+                     ('liked    '("liked"))
+                     ('recent   '("recent"))
+                     ('fm       '("fm"))
+                     (_         (list "playlist" (or id-str title))))))
+        (when (and (eq kind 'artist) num-id-p)
+          (egaf-ncm-api--load-artist-albums client app id-str req-gen)
+          (egaf-ncm-api--load-artist-desc client app id-str req-gen))
+        (egaf-ncm-api--run-node
+         client args
+         (lambda (data err)
+           (when (and (egaf-live-p app)
+                      (= req-gen (egaf-ncm-client-detail-gen client)))
+             (if (or err (null data))
+                 (egaf-set app :detail
+                           (list :kind kind :id id :title title
+                                 :cover cover
+                                 :subtitle (or subtitle "")
+                                 :description ""
+                                 :error (if (memq kind '(daily liked recent fm))
+                                            "需要登录网易云账号（点击右上角「登录」）"
+                                          (or err "加载失败"))
+                                 :songs nil :loading nil))
+               (let* ((alb-meta (and (eq kind 'album) (listp (plist-get data :album))
+                                     (plist-get data :album)))
+                      (raw-songs (or (plist-get data :songs)
+                                     (plist-get data :data)
+                                     (and (listp data) (listp (car data)) data)))
+                      (songs (cl-loop for s in raw-songs
+                                      for i from 0
+                                      when (and (listp s) (plist-get s :id))
+                                      collect (egaf-ncm-api--norm-song s i)))
+                      (resolved-id (or id (plist-get data :id)
+                                       (and alb-meta (plist-get alb-meta :id))))
+                      (resolved-cover (or cover
+                                          (and alb-meta
+                                               (egaf-ncm-api-thumb
+                                                (plist-get alb-meta :picUrl) 420 420))
+                                          (and (car songs) (plist-get (car songs) :cover-lg))))
+                      (resolved-title (or (and alb-meta (plist-get alb-meta :name))
+                                          (plist-get data :name)
+                                          title))
+                      (resolved-desc (or (and (stringp (plist-get data :description))
+                                              (plist-get data :description))
+                                         (and alb-meta (stringp (plist-get alb-meta :description))
+                                              (plist-get alb-meta :description))
+                                         ""))
+                      (resolved-sub
+                       (or (and (stringp subtitle) (not (string-empty-p subtitle)) subtitle)
+                           (when alb-meta
+                             (let* ((norm-a (egaf-ncm-api--norm-album alb-meta))
+                                    (yr (plist-get norm-a :year))
+                                    (ar (plist-get norm-a :artist)))
+                               (string-join
+                                (delq nil (list (unless (string-empty-p ar) ar)
+                                                (when (and yr (> yr 0)) (format "%d年" yr))
+                                                (format "共 %d 首" (length songs))))
+                                " · ")))
+                           (format "共 %d 首歌曲" (length songs)))))
+                 (when (and (eq kind 'artist) (not num-id-p) resolved-id)
+                   (egaf-ncm-api--load-artist-albums client app resolved-id req-gen)
+                   (egaf-ncm-api--load-artist-desc client app resolved-id req-gen))
+                 (egaf-set app :detail
+                           (list :kind kind :id resolved-id
+                                 :title resolved-title
+                                 :cover resolved-cover
+                                 :subtitle resolved-sub
+                                 :description resolved-desc
+                                 :songs songs
+                                 :loading nil)))))))))))
 
 (defun egaf-ncm-api-load-fm (client app)
   "Load Personal FM tracks (falls back to personalized new songs if not logged in)."
@@ -1308,27 +1475,38 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
                      (puthash (format "%s" rid) t seen)
                      (push (egaf-ncm-api--norm-song r (+ (length cur) (length added))) added))))
                (when added
-                 (egaf-set app :fm-songs (append cur (nreverse added))))))))))))
+                 (let ((fresh (nreverse added)))
+                   (egaf-set app :fm-songs (append cur fresh))
+                   (when (egaf-ncm-client-fm-active client)
+                     (let ((q (egaf-untracked (egaf-get app :queue))))
+                       (egaf-set app :queue (append q fresh))
+                       (egaf-ncm-api--run-node
+                        client (list "player-add-ids"
+                                     (mapconcat (lambda (s) (format "%s" (plist-get s :id)))
+                                                fresh ","))
+                        #'ignore)))))))))))))
 
-(defun egaf-ncm-api--load-artist-desc (client app artist-id)
+(defun egaf-ncm-api--load-artist-desc (client app artist-id &optional gen)
   "Load biography and introduction sections for ARTIST-ID via `artist/desc'."
-  (let ((followed (cl-some (lambda (a)
+  (let ((req-gen (or gen (egaf-ncm-client-detail-gen client)))
+        (followed (cl-some (lambda (a)
                              (egaf-ncm-api--id-equal (plist-get a :id) artist-id))
                            (egaf-untracked (egaf-get app :my-artists)))))
     (egaf-batch
       (egaf-set app :artist-desc nil)
-      (egaf-set app :artist-followed (not (null followed)))))
-  (unless (egaf-ncm-api--mock-p)
-    (egaf-ncm-api--run-node
-     client (list "raw" "artist/introduction" (json-encode `((id . ,artist-id))))
-     (lambda (data _err)
-       (when (and data (egaf-live-p app))
-         (let* ((brief (or (plist-get data :briefDesc) ""))
-                (intros (cl-loop for sec in (plist-get data :introduction)
-                                 when (and (listp sec) (plist-get sec :ti))
-                                 collect (cons (plist-get sec :ti)
-                                               (or (plist-get sec :txt) "")))))
-           (egaf-set app :artist-desc (list :brief brief :sections intros))))))))
+      (egaf-set app :artist-followed (not (null followed))))
+    (unless (egaf-ncm-api--mock-p)
+      (egaf-ncm-api--run-node
+       client (list "raw" "artist/introduction" (json-encode `((id . ,artist-id))))
+       (lambda (data _err)
+         (when (and data (egaf-live-p app)
+                    (= req-gen (egaf-ncm-client-detail-gen client)))
+           (let* ((brief (or (plist-get data :briefDesc) ""))
+                  (intros (cl-loop for sec in (plist-get data :introduction)
+                                   when (and (listp sec) (plist-get sec :ti))
+                                   collect (cons (plist-get sec :ti)
+                                                 (or (plist-get sec :txt) "")))))
+             (egaf-set app :artist-desc (list :brief brief :sections intros)))))))))
 
 (defun egaf-ncm-api-toggle-follow-artist (client app artist-id name cover followed-p)
   "Follow or unfollow ARTIST-ID via `artist/sub' or `artist/unsub'."
@@ -1467,15 +1645,16 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
     (let ((cfg-path (expand-file-name "config.json" (egaf-ncm-api--local-dir))))
       (when (file-readable-p cfg-path)
         (condition-case nil
-            (let ((raw (with-temp-buffer
-                         (insert-file-contents cfg-path)
-                         (json-parse-buffer :object-type 'hash-table
-                                            :array-type 'list
-                                            :null-object :null
-                                            :false-object :false))))
+            (let ((raw (let ((coding-system-for-read 'utf-8))
+                         (with-temp-buffer
+                           (insert-file-contents cfg-path)
+                           (json-parse-buffer :object-type 'hash-table
+                                              :array-type 'array
+                                              :null-object :null
+                                              :false-object :false)))))
               (when (hash-table-p raw)
                 (remhash "cookie" raw)
-                (egaf-ncm-api--write-json-file cfg-path raw)))
+                (egaf-ncm-api--write-json-file cfg-path raw #o600)))
           (error nil)))))
   (egaf-batch
     (egaf-set app :account nil)
@@ -1486,6 +1665,11 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
     (egaf-set app :my-podcasts nil)
     (egaf-set app :rank-week nil)
     (egaf-set app :rank-all nil)
+    (egaf-set app :search-loading nil)
+    (egaf-set app :comments-loading nil)
+    (egaf-set app :collections-loading nil)
+    (egaf-set app :rank-loading nil)
+    (egaf-set app :download-progress nil)
     (egaf-set app :nav 'home))
   (egaf-ncm-api-notify app "已退出登录" 'info 2.0))
 
@@ -1559,7 +1743,11 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
                (let ((pls (mapcar
                            (lambda (p)
                              (if (egaf-ncm-api--id-equal (plist-get p :id) playlist-id)
-                                 (plist-put (copy-sequence p) :name trim-name)
+                                 (let ((cp (copy-sequence p)))
+                                   (plist-put cp :name trim-name)
+                                   (unless (string-empty-p trim-desc)
+                                     (plist-put cp :description trim-desc))
+                                   cp)
                                p))
                            (egaf-untracked (egaf-get app :my-playlists))))
                      (det (egaf-untracked (egaf-get app :detail))))
@@ -1569,6 +1757,7 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
                      (let ((cp (copy-sequence det)))
                        (plist-put cp :title trim-name)
                        (unless (string-empty-p trim-desc)
+                         (plist-put cp :description trim-desc)
                          (plist-put cp :subtitle trim-desc))
                        (egaf-set app :detail cp)))
                    (egaf-set app :edit-pl-open nil))))))
@@ -1591,7 +1780,11 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
                                  (json-encode `((id . ,playlist-id) (desc . ,trim-desc))))
                     #'ignore)))))))))))
 
-(defun egaf-ncm-api-playlist-add-songs (client app playlist-id playlist-name songs)
+(defun egaf-ncm-api--write-code (data)
+  "Extract NetEase write response code from DATA, prioritizing `:code'."
+  (and (listp data) (or (plist-get data :code) (plist-get data :status))))
+
+(defun egaf-ncm-api-playlist-add-songs (client app playlist-id playlist-name songs &optional on-error)
   "Batch-add SONGS list to user-owned playlist PLAYLIST-ID."
   (when (and playlist-id (consp songs))
     (let* ((ids (delq nil (mapcar (lambda (s) (plist-get s :id)) songs)))
@@ -1611,9 +1804,11 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
              client (list "raw" "playlist/manipulate/tracks" payload)
              (lambda (data err)
                (when (egaf-live-p app)
-                 (let ((code (or (plist-get data :status) (plist-get data :code))))
-                   (if (or err (and code (not (memq code '(200 502)))))
-                       (egaf-ncm-api-notify app "批量收藏失败，请检查登录状态" 'danger 2.4)
+                 (let ((code (egaf-ncm-api--write-code data)))
+                   (if (or err (null data) (not (memq code '(200 502))))
+                       (progn
+                         (when (functionp on-error) (funcall on-error (or err "批量收藏失败")))
+                         (egaf-ncm-api-notify app "批量收藏失败，请检查登录状态" 'danger 2.4))
                      (egaf-ncm-api-notify
                       app (format "已批量收藏 %d 首歌曲到「%s」" n (or playlist-name "")) 'success 2.2)
                      (let ((acct (egaf-untracked (egaf-get app :account))))
@@ -1636,8 +1831,8 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
            client (list "raw" "playlist/manipulate/tracks" payload)
            (lambda (data err)
              (when (egaf-live-p app)
-               (let ((code (or (plist-get data :status) (plist-get data :code))))
-                 (if (or err (and code (not (memq code '(200 502)))))
+               (let ((code (egaf-ncm-api--write-code data)))
+                 (if (or err (null data) (not (memq code '(200 502))))
                      (egaf-ncm-api-notify app "收藏到歌单失败，请检查登录状态" 'danger 2.4)
                    (egaf-ncm-api-notify
                     app (if (equal code 502)
@@ -1669,10 +1864,13 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
            client (list "raw" "playlist/manipulate/tracks" payload)
            (lambda (data err)
              (when (egaf-live-p app)
-               (let ((code (or (plist-get data :status) (plist-get data :code))))
-                 (if (or err (and code (not (equal code 200))))
+               (let ((code (egaf-ncm-api--write-code data)))
+                 (if (or err (null data) (not (equal code 200)))
                      (progn
-                       (when det (egaf-set app :detail det))
+                       (let ((cur-det (egaf-untracked (egaf-get app :detail))))
+                         (when (and cur-det det
+                                    (egaf-ncm-api--id-equal (plist-get cur-det :id) playlist-id))
+                           (egaf-set app :detail det)))
                        (egaf-ncm-api-notify app "移除歌曲失败" 'danger 2.2))
                    (egaf-ncm-api-notify app (format "已从歌单移除「%s」" (plist-get song :name))
                                             'success 1.8)))))))))))
@@ -1697,10 +1895,10 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
              client (list "raw" "playlist/manipulate/tracks" payload)
              (lambda (data err)
                (when (egaf-live-p app)
-                 (let ((code (or (plist-get data :status) (plist-get data :code))))
-                   (if (or err (and code (not (equal code 200))))
+                 (let ((code (egaf-ncm-api--write-code data)))
+                   (if (or err (null data) (not (equal code 200)))
                        (progn
-                         (when (functionp on-error) (funcall on-error err))
+                         (when (functionp on-error) (funcall on-error (or err "批量移除歌曲失败")))
                          (egaf-ncm-api-notify app "批量移除歌曲失败，已回滚" 'danger 2.4))
                      (egaf-ncm-api-notify
                       app (format "已从歌单批量移除 %d 首歌曲" n) 'success 1.8))))))))))))
@@ -1721,10 +1919,10 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
              client (list "raw" "song/order/update" payload)
              (lambda (data err)
                (when (egaf-live-p app)
-                 (let ((code (or (plist-get data :status) (plist-get data :code))))
-                   (if (or err (and code (not (equal code 200))))
+                 (let ((code (egaf-ncm-api--write-code data)))
+                   (if (or err (null data) (not (equal code 200)))
                        (progn
-                         (when (functionp on-error) (funcall on-error err))
+                         (when (functionp on-error) (funcall on-error (or err "同步歌单顺序失败")))
                          (egaf-ncm-api-notify app "同步歌单顺序失败，已回滚" 'warning 2.4))
                      (egaf-ncm-api-notify app "已同步歌单曲目顺序" 'success 1.8))))))))))))
 
@@ -1774,12 +1972,18 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
            (cur-more (egaf-untracked (egaf-get app :comments-more)))
            (cur-loading (egaf-untracked (egaf-get app :comments-loading))))
       (unless (and append-p (or (not cur-more) cur-loading))
-        (let ((next-off (if append-p (+ cur-off 20) 0)))
+        (let ((next-off (if append-p (+ cur-off 20) 0))
+              (req-gen (if append-p
+                           (egaf-ncm-client-comments-gen client)
+                         (cl-incf (egaf-ncm-client-comments-gen client)))))
           (if append-p
               (egaf-set app :comments-loading t)
+            (egaf-scroll-to app 'ncm-cmt-scroll 0.0 nil)
             (egaf-batch
               (egaf-set app :comments-open t)
+              (egaf-set app :queue-open nil)
               (egaf-set app :comments-song song)
+              (egaf-set app :comment-reply-target nil)
               (egaf-set app :comments-hot nil)
               (egaf-set app :comments-list nil)
               (egaf-set app :comments-total 0)
@@ -1807,7 +2011,10 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
               (egaf-ncm-api--run-node
                client (list "raw" ep payload)
                (lambda (data err)
-                 (when (egaf-live-p app)
+                 (when (and (egaf-live-p app)
+                            (= req-gen (egaf-ncm-client-comments-gen client))
+                            (egaf-ncm-api--id-equal
+                             sid (plist-get (egaf-untracked (egaf-get app :comments-song)) :id)))
                    (if (or err (null data))
                        (egaf-batch
                          (egaf-set app :comments-error (or err "评论加载失败"))
@@ -1843,15 +2050,15 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
 (defun egaf-ncm-api-like-comment (client app song-id comment-id currently-liked)
   "Toggle like on COMMENT-ID for SONG-ID."
   (when (and song-id comment-id)
-    (let ((orig-hot (egaf-untracked (egaf-get app :comments-hot)))
-          (orig-list (egaf-untracked (egaf-get app :comments-list)))
-          (new-liked (not currently-liked))
+    (let ((new-liked (not currently-liked))
           (delta (if currently-liked -1 1)))
       (egaf-batch
         (egaf-set app :comments-hot
-                  (egaf-ncm-api--toggle-comment-in orig-hot comment-id new-liked delta))
+                  (egaf-ncm-api--toggle-comment-in
+                   (egaf-untracked (egaf-get app :comments-hot)) comment-id new-liked delta))
         (egaf-set app :comments-list
-                  (egaf-ncm-api--toggle-comment-in orig-list comment-id new-liked delta)))
+                  (egaf-ncm-api--toggle-comment-in
+                   (egaf-untracked (egaf-get app :comments-list)) comment-id new-liked delta)))
       (unless (egaf-ncm-api--mock-p)
         (let ((ep (if currently-liked "v1/comment/unlike" "v1/comment/like"))
               (payload (json-encode `((threadId . ,(format "R_SO_4_%s" song-id))
@@ -1861,9 +2068,17 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
            (lambda (data err)
              (when (and (egaf-live-p app)
                         (or err (not (equal (plist-get data :code) 200))))
-               (egaf-batch
-                 (egaf-set app :comments-hot orig-hot)
-                 (egaf-set app :comments-list orig-list))
+               (when (egaf-ncm-api--id-equal
+                      song-id (plist-get (egaf-untracked (egaf-get app :comments-song)) :id))
+                 (egaf-batch
+                   (egaf-set app :comments-hot
+                             (egaf-ncm-api--toggle-comment-in
+                              (egaf-untracked (egaf-get app :comments-hot))
+                              comment-id currently-liked (- delta)))
+                   (egaf-set app :comments-list
+                             (egaf-ncm-api--toggle-comment-in
+                              (egaf-untracked (egaf-get app :comments-list))
+                              comment-id currently-liked (- delta)))))
                (egaf-ncm-api-notify app "点赞评论需要登录网易云账号" 'warning 2.2)))))))))
 
 (defun egaf-ncm-api-post-comment (client app song-id content &optional reply-target)
@@ -1903,16 +2118,19 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
                      (egaf-ncm-api-notify
                       app (format "发表失败：%s" (or (plist-get data :msg) (plist-get data :message) "需要登录"))
                       'danger 2.6)
-                   (let* ((raw-c (plist-get data :comment))
+                   (let* ((same-song (egaf-ncm-api--id-equal
+                                      song-id (plist-get (egaf-untracked (egaf-get app :comments-song)) :id)))
+                          (raw-c (plist-get data :comment))
                           (new-c (if (listp raw-c)
                                      (egaf-ncm-api--norm-comment raw-c)
                                    (list :id (round (float-time)) :content display-txt :time-str "刚刚"
                                          :liked-count 0 :liked nil :user-name "我"))))
-                     (egaf-batch
-                       (egaf-set app :comments-list (cons new-c (egaf-untracked (egaf-get app :comments-list))))
-                       (egaf-set app :comments-total (1+ (or (egaf-untracked (egaf-get app :comments-total)) 0)))
-                       (egaf-set app :comment-draft "")
-                       (egaf-set app :comment-reply-target nil))
+                     (when same-song
+                       (egaf-batch
+                         (egaf-set app :comments-list (cons new-c (egaf-untracked (egaf-get app :comments-list))))
+                         (egaf-set app :comments-total (1+ (or (egaf-untracked (egaf-get app :comments-total)) 0)))
+                         (egaf-set app :comment-draft "")
+                         (egaf-set app :comment-reply-target nil)))
                      (egaf-ncm-api-notify app (if rcid "回复已发布" "评论已发布") 'success 1.8))))))))))))
 
 ;;;; Search History, Hot Searches, Autocomplete & Search
@@ -2055,112 +2273,120 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
   "Search songs, playlists, artists, albums, podcasts, and lyrics for KW."
   (let ((q (string-trim (or kw ""))))
     (unless (string-empty-p q)
-      (egaf-batch
-        (egaf-set app :search-query q)
-        (egaf-set app :search-loading t)
-        (egaf-set app :search-songs nil)
-        (egaf-set app :search-playlists nil)
-        (egaf-set app :search-artists nil)
-        (egaf-set app :search-albums nil)
-        (egaf-set app :search-podcasts nil)
-        (egaf-set app :search-lyrics nil)
-        (egaf-set app :search-offsets (list :songs 30 :playlists 24 :artists 18
-                                            :albums 20 :podcasts 18 :lyrics 20)))
-      (egaf-ncm-api-search-history-add app q)
-      (if (egaf-ncm-api--mock-p)
-          (let ((m (egaf-ncm-api--mock-home-data)))
-            (egaf-batch
-              (egaf-set app :search-songs (egaf-ncm-api--mock-songs))
-              (egaf-set app :search-playlists (plist-get m :playlists))
-              (egaf-set app :search-artists (plist-get m :artists))
-              (egaf-set app :search-albums (egaf-ncm-api--mock-albums))
-              (egaf-set app :search-podcasts (plist-get m :podcasts))
-              (egaf-set app :search-lyrics
-                        (mapcar (lambda (s)
-                                  (append s (list :lyric-snippet
-                                                  (format "…%s 我是一朵半开的花 娇嫩的花瓣…" q))))
-                                (egaf-ncm-api--mock-songs)))
-              (egaf-set app :search-loading nil)))
-        (let ((payload-s (json-encode `((s . ,q) (type . 1) (limit . 30) (offset . 0))))
-              (payload-p (json-encode `((s . ,q) (type . 1000) (limit . 24) (offset . 0))))
-              (payload-a (json-encode `((s . ,q) (type . 100) (limit . 18) (offset . 0))))
-              (payload-b (json-encode `((s . ,q) (type . 10) (limit . 20) (offset . 0))))
-              (payload-d (json-encode `((s . ,q) (type . 1009) (limit . 18) (offset . 0))))
-              (payload-l (json-encode `((s . ,q) (type . 1006) (limit . 20) (offset . 0)))))
-          (egaf-ncm-api--run-node
-           client (list "raw" "cloudsearch/pc" payload-s)
-           (lambda (data _err)
-             (when (egaf-live-p app)
-               (let* ((res (plist-get data :result))
-                      (raw-songs (and (listp res) (plist-get res :songs)))
-                      (songs (cl-loop for s in raw-songs
-                                      for i from 0
-                                      collect (egaf-ncm-api--norm-song s i))))
-                 (egaf-batch
-                   (egaf-set app :search-songs songs)
-                   (egaf-set app :search-loading nil))))))
-          (egaf-ncm-api--run-node
-           client (list "raw" "cloudsearch/pc" payload-p)
-           (lambda (data _err)
-             (when (egaf-live-p app)
-               (let* ((res (plist-get data :result))
-                      (raw-pls (and (listp res) (plist-get res :playlists)))
-                      (pls (cl-loop for p in raw-pls
-                                    collect (list :id (plist-get p :id)
-                                                  :name (or (plist-get p :name) "")
-                                                  :play-count (or (plist-get p :playCount) 0)
-                                                  :track-count (or (plist-get p :trackCount)
-                                                                   (plist-get p :count) 0)
-                                                  :cover (egaf-ncm-api-thumb
-                                                          (or (plist-get p :coverImgUrl)
-                                                              (plist-get p :cover))
-                                                          320 320)))))
-                 (egaf-set app :search-playlists pls)))))
-          (egaf-ncm-api--run-node
-           client (list "raw" "cloudsearch/pc" payload-a)
-           (lambda (data _err)
-             (when (egaf-live-p app)
-               (let* ((res (plist-get data :result))
-                      (raw-arts (and (listp res) (plist-get res :artists)))
-                      (arts (cl-loop for a in raw-arts
-                                     collect (list :id (plist-get a :id)
-                                                   :name (or (plist-get a :name) "")
-                                                   :music-size (or (plist-get a :musicSize) 0)
-                                                   :album-size (or (plist-get a :albumSize) 0)
-                                                   :cover (egaf-ncm-api-thumb
-                                                           (or (plist-get a :img1v1Url)
-                                                               (plist-get a :picUrl))
-                                                           240 240)))))
-                 (egaf-set app :search-artists arts)))))
-          (egaf-ncm-api--run-node
-           client (list "raw" "cloudsearch/pc" payload-b)
-           (lambda (data _err)
-             (when (egaf-live-p app)
-               (let* ((res (plist-get data :result))
-                      (raw-albs (and (listp res) (plist-get res :albums)))
-                      (albs (mapcar #'egaf-ncm-api--norm-album raw-albs)))
-                 (egaf-set app :search-albums albs)))))
-          (egaf-ncm-api--run-node
-           client (list "raw" "cloudsearch/pc" payload-d)
-           (lambda (data _err)
-             (when (egaf-live-p app)
-               (let* ((res (plist-get data :result))
-                      (raw-pods (and (listp res) (plist-get res :djRadios)))
-                      (pods (mapcar #'egaf-ncm-api--norm-search-podcast raw-pods)))
-                 (egaf-set app :search-podcasts pods)))))
-          (egaf-ncm-api--run-node
-           client (list "raw" "cloudsearch/pc" payload-l)
-           (lambda (data _err)
-             (when (egaf-live-p app)
-               (let* ((res (plist-get data :result))
-                      (raw-ls (and (listp res) (plist-get res :songs)))
-                      (ls (cl-loop for s in raw-ls for i from 0
-                                   collect (egaf-ncm-api--norm-search-lyric-song s i))))
-                 (egaf-set app :search-lyrics ls))))))))))
+      (let ((req-gen (cl-incf (egaf-ncm-client-search-gen client))))
+        (egaf-batch
+          (egaf-set app :search-query q)
+          (egaf-set app :search-loading t)
+          (egaf-set app :search-songs nil)
+          (egaf-set app :search-playlists nil)
+          (egaf-set app :search-artists nil)
+          (egaf-set app :search-albums nil)
+          (egaf-set app :search-podcasts nil)
+          (egaf-set app :search-lyrics nil)
+          (egaf-set app :search-offsets (list :songs 30 :playlists 24 :artists 18
+                                              :albums 20 :podcasts 18 :lyrics 20)))
+        (egaf-ncm-api-search-history-add app q)
+        (if (egaf-ncm-api--mock-p)
+            (let ((m (egaf-ncm-api--mock-home-data)))
+              (egaf-batch
+                (egaf-set app :search-songs (egaf-ncm-api--mock-songs))
+                (egaf-set app :search-playlists (plist-get m :playlists))
+                (egaf-set app :search-artists (plist-get m :artists))
+                (egaf-set app :search-albums (egaf-ncm-api--mock-albums))
+                (egaf-set app :search-podcasts (plist-get m :podcasts))
+                (egaf-set app :search-lyrics
+                          (mapcar (lambda (s)
+                                    (append s (list :lyric-snippet
+                                                    (format "…%s 我是一朵半开的花 娇嫩的花瓣…" q))))
+                                  (egaf-ncm-api--mock-songs)))
+                (egaf-set app :search-loading nil)))
+          (let ((payload-s (json-encode `((s . ,q) (type . 1) (limit . 30) (offset . 0))))
+                (payload-p (json-encode `((s . ,q) (type . 1000) (limit . 24) (offset . 0))))
+                (payload-a (json-encode `((s . ,q) (type . 100) (limit . 18) (offset . 0))))
+                (payload-b (json-encode `((s . ,q) (type . 10) (limit . 20) (offset . 0))))
+                (payload-d (json-encode `((s . ,q) (type . 1009) (limit . 18) (offset . 0))))
+                (payload-l (json-encode `((s . ,q) (type . 1006) (limit . 20) (offset . 0)))))
+            (egaf-ncm-api--run-node
+             client (list "raw" "cloudsearch/pc" payload-s)
+             (lambda (data _err)
+               (when (and (egaf-live-p app)
+                          (= req-gen (egaf-ncm-client-search-gen client)))
+                 (let* ((res (plist-get data :result))
+                        (raw-songs (and (listp res) (plist-get res :songs)))
+                        (songs (cl-loop for s in raw-songs
+                                        for i from 0
+                                        collect (egaf-ncm-api--norm-song s i))))
+                   (egaf-batch
+                     (egaf-set app :search-songs songs)
+                     (egaf-set app :search-loading nil))))))
+            (egaf-ncm-api--run-node
+             client (list "raw" "cloudsearch/pc" payload-p)
+             (lambda (data _err)
+               (when (and (egaf-live-p app)
+                          (= req-gen (egaf-ncm-client-search-gen client)))
+                 (let* ((res (plist-get data :result))
+                        (raw-pls (and (listp res) (plist-get res :playlists)))
+                        (pls (cl-loop for p in raw-pls
+                                      collect (list :id (plist-get p :id)
+                                                    :name (or (plist-get p :name) "")
+                                                    :play-count (or (plist-get p :playCount) 0)
+                                                    :track-count (or (plist-get p :trackCount)
+                                                                     (plist-get p :count) 0)
+                                                    :cover (egaf-ncm-api-thumb
+                                                            (or (plist-get p :coverImgUrl)
+                                                                (plist-get p :cover))
+                                                            320 320)))))
+                   (egaf-set app :search-playlists pls)))))
+            (egaf-ncm-api--run-node
+             client (list "raw" "cloudsearch/pc" payload-a)
+             (lambda (data _err)
+               (when (and (egaf-live-p app)
+                          (= req-gen (egaf-ncm-client-search-gen client)))
+                 (let* ((res (plist-get data :result))
+                        (raw-arts (and (listp res) (plist-get res :artists)))
+                        (arts (cl-loop for a in raw-arts
+                                       collect (list :id (plist-get a :id)
+                                                     :name (or (plist-get a :name) "")
+                                                     :music-size (or (plist-get a :musicSize) 0)
+                                                     :album-size (or (plist-get a :albumSize) 0)
+                                                     :cover (egaf-ncm-api-thumb
+                                                             (or (plist-get a :img1v1Url)
+                                                                 (plist-get a :picUrl))
+                                                             240 240)))))
+                   (egaf-set app :search-artists arts)))))
+            (egaf-ncm-api--run-node
+             client (list "raw" "cloudsearch/pc" payload-b)
+             (lambda (data _err)
+               (when (and (egaf-live-p app)
+                          (= req-gen (egaf-ncm-client-search-gen client)))
+                 (let* ((res (plist-get data :result))
+                        (raw-albs (and (listp res) (plist-get res :albums)))
+                        (albs (mapcar #'egaf-ncm-api--norm-album raw-albs)))
+                   (egaf-set app :search-albums albs)))))
+            (egaf-ncm-api--run-node
+             client (list "raw" "cloudsearch/pc" payload-d)
+             (lambda (data _err)
+               (when (and (egaf-live-p app)
+                          (= req-gen (egaf-ncm-client-search-gen client)))
+                 (let* ((res (plist-get data :result))
+                        (raw-pods (and (listp res) (plist-get res :djRadios)))
+                        (pods (mapcar #'egaf-ncm-api--norm-search-podcast raw-pods)))
+                   (egaf-set app :search-podcasts pods)))))
+            (egaf-ncm-api--run-node
+             client (list "raw" "cloudsearch/pc" payload-l)
+             (lambda (data _err)
+               (when (and (egaf-live-p app)
+                          (= req-gen (egaf-ncm-client-search-gen client)))
+                 (let* ((res (plist-get data :result))
+                        (raw-ls (and (listp res) (plist-get res :songs)))
+                        (ls (cl-loop for s in raw-ls for i from 0
+                                     collect (egaf-ncm-api--norm-search-lyric-song s i))))
+                   (egaf-set app :search-lyrics ls)))))))))))
 
 (defun egaf-ncm-api-search-more (client app tab)
   "Load the next search results page for TAB in APP."
   (let* ((q (string-trim (or (egaf-untracked (egaf-get app :search-query)) "")))
+         (req-gen (egaf-ncm-client-search-gen client))
          (offs (or (egaf-untracked (egaf-get app :search-offsets)) nil))
          (kw-key (pcase tab
                    ('songs :songs) ('playlists :playlists) ('artists :artists)
@@ -2190,10 +2416,12 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
            client (list "raw" "cloudsearch/pc"
                         (json-encode `((s . ,q) (type . ,stype) (limit . ,lim) (offset . ,cur-off))))
            (lambda (data _err)
-             (when (egaf-live-p app)
+             (when (and (egaf-live-p app)
+                        (= req-gen (egaf-ncm-client-search-gen client)))
                (let* ((res (and (listp data) (plist-get data :result)))
                       (raw (and (listp res) (plist-get res res-k)))
                       (prev (egaf-untracked (egaf-get app state-k)))
+                      (live-offs (or (egaf-untracked (egaf-get app :search-offsets)) offs))
                       (base-i (length prev))
                       (added
                        (pcase tab
@@ -2222,7 +2450,7 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
                  (egaf-batch
                    (when added (egaf-set app state-k (append prev added)))
                    (egaf-set app :search-offsets
-                             (plist-put (copy-sequence offs) kw-key (+ cur-off lim)))
+                             (plist-put (copy-sequence live-offs) kw-key (+ cur-off lim)))
                    (egaf-set app :search-loading nil)))))))))))
 
 (defun egaf-ncm-api--build-trans-map (trans-lrc)
@@ -2260,57 +2488,65 @@ KIND is `playlist', `album', `artist', `podcast', `daily', `liked', or `recent'.
 
 (defun egaf-ncm-api-load-lyric (client app song-id)
   "Fetch LRC, translation, romaji (`romalrc'), and YRC karaoke lyrics for SONG-ID."
-  (when (and song-id
-             (not (equal song-id (egaf-ncm-client-last-lyric-id client))))
-    (setf (egaf-ncm-client-last-lyric-id client) song-id)
-    (if (egaf-ncm-api--mock-p)
-        (egaf-batch
-          (egaf-set app :lyric-lines
-                    (plist-get (egaf-ncm-api--mock-home-data) :lyric))
-          (egaf-set app :lyric-trans
-                    (egaf-ncm-api-parse-lrc
-                     "[00:05.00] I am a half-blooming flower\n[00:12.00] Delicate petals yet to open"))
-          (egaf-set app :lyric-roma
-                    (egaf-ncm-api-parse-lrc
-                     "[00:05.00] wo shi yi duo ban kai de hua\n[00:12.00] jiao nen de hua ban"))
-          (egaf-set app :lyric-yrc
-                    (egaf-ncm-api-parse-yrc
-                     "[5000,6000](5000,1500,0)我是(6500,1500,0)一朵(8000,3000,0)半开的花"))
-          (egaf-set app :lyric-offset 0.0)
-          (egaf-set app :last-lyric-scroll-idx -1))
-      (egaf-batch
-        (egaf-set app :lyric-lines nil)
-        (egaf-set app :lyric-trans nil)
-        (egaf-set app :lyric-roma nil)
-        (egaf-set app :lyric-yrc nil)
-        (egaf-set app :lyric-offset 0.0)
-        (egaf-set app :last-lyric-scroll-idx -1))
-      (egaf-ncm-api--run-node
-       client (list "raw" "song/lyric/v1"
-                    (json-encode `((id . ,song-id) (cp . :false)
-                                   (tv . 0) (lv . 0) (rv . 0) (kv . 0)
-                                   (yv . 0) (ytv . 0) (yrv . 0))))
-       (lambda (data _err)
-         (when (and data (egaf-live-p app))
-           (let* ((lrc-str (and (listp (plist-get data :lrc))
-                                (plist-get (plist-get data :lrc) :lyric)))
-                  (tlrc-str (and (listp (plist-get data :tlyric))
-                                 (plist-get (plist-get data :tlyric) :lyric)))
-                  (roma-str (and (listp (plist-get data :romalrc))
-                                 (plist-get (plist-get data :romalrc) :lyric)))
-                  (yrc-str (and (listp (plist-get data :yrc))
-                                (plist-get (plist-get data :yrc) :lyric)))
-                  (parsed (egaf-ncm-api-parse-lrc lrc-str))
-                  (trans (egaf-ncm-api--build-trans-map tlrc-str))
-                  (roma (egaf-ncm-api-parse-lrc roma-str))
-                  (yrc (egaf-ncm-api-parse-yrc yrc-str)))
-             (egaf-batch
-               (egaf-set app :lyric-lines parsed)
-               (egaf-set app :lyric-trans trans)
-               (egaf-set app :lyric-roma roma)
-               (egaf-set app :lyric-yrc yrc))
-             (egaf-ncm-api-sync-lyric-scroll app)
-             (egaf-ncm-api--notify-emacs client app))))))))
+  (when song-id
+    (if (egaf-ncm-api--id-equal song-id (egaf-ncm-client-last-lyric-id client))
+        (progn
+          (egaf-set app :last-lyric-scroll-idx -1)
+          (egaf-ncm-api-sync-lyric-scroll app))
+      (let ((req-gen (cl-incf (egaf-ncm-client-lyric-gen client))))
+        (setf (egaf-ncm-client-last-lyric-id client) song-id)
+        (if (egaf-ncm-api--mock-p)
+            (egaf-batch
+              (egaf-set app :lyric-lines
+                        (plist-get (egaf-ncm-api--mock-home-data) :lyric))
+              (egaf-set app :lyric-trans
+                        (egaf-ncm-api-parse-lrc
+                         "[00:05.00] I am a half-blooming flower\n[00:12.00] Delicate petals yet to open"))
+              (egaf-set app :lyric-roma
+                        (egaf-ncm-api-parse-lrc
+                         "[00:05.00] wo shi yi duo ban kai de hua\n[00:12.00] jiao nen de hua ban"))
+              (egaf-set app :lyric-yrc
+                        (egaf-ncm-api-parse-yrc
+                         "[5000,6000](5000,1500,0)我是(6500,1500,0)一朵(8000,3000,0)半开的花"))
+              (egaf-set app :lyric-offset 0.0)
+              (egaf-set app :last-lyric-scroll-idx -1))
+          (egaf-batch
+            (egaf-set app :lyric-lines nil)
+            (egaf-set app :lyric-trans nil)
+            (egaf-set app :lyric-roma nil)
+            (egaf-set app :lyric-yrc nil)
+            (egaf-set app :lyric-offset 0.0)
+            (egaf-set app :last-lyric-scroll-idx -1))
+          (egaf-ncm-api--run-node
+           client (list "raw" "song/lyric/v1"
+                        (json-encode `((id . ,song-id) (cp . :false)
+                                       (tv . 0) (lv . 0) (rv . 0) (kv . 0)
+                                       (yv . 0) (ytv . 0) (yrv . 0))))
+           (lambda (data err)
+             (when (and (egaf-live-p app)
+                        (= req-gen (egaf-ncm-client-lyric-gen client))
+                        (egaf-ncm-api--id-equal song-id (egaf-ncm-client-last-lyric-id client)))
+               (if (or err (null data))
+                   (setf (egaf-ncm-client-last-lyric-id client) nil)
+                 (let* ((lrc-str (and (listp (plist-get data :lrc))
+                                      (plist-get (plist-get data :lrc) :lyric)))
+                        (tlrc-str (and (listp (plist-get data :tlyric))
+                                       (plist-get (plist-get data :tlyric) :lyric)))
+                        (roma-str (and (listp (plist-get data :romalrc))
+                                       (plist-get (plist-get data :romalrc) :lyric)))
+                        (yrc-str (and (listp (plist-get data :yrc))
+                                      (plist-get (plist-get data :yrc) :lyric)))
+                        (parsed (egaf-ncm-api-parse-lrc lrc-str))
+                        (trans (egaf-ncm-api--build-trans-map tlrc-str))
+                        (roma (egaf-ncm-api-parse-lrc roma-str))
+                        (yrc (egaf-ncm-api-parse-yrc yrc-str)))
+                   (egaf-batch
+                     (egaf-set app :lyric-lines parsed)
+                     (egaf-set app :lyric-trans trans)
+                     (egaf-set app :lyric-roma roma)
+                     (egaf-set app :lyric-yrc yrc))
+                   (egaf-ncm-api-sync-lyric-scroll app)
+                   (egaf-ncm-api--notify-emacs client app)))))))))))
 
 ;;;; Live Playback Status Poll & Control Commands
 
@@ -2479,78 +2715,124 @@ Returns non-nil when delivered to a live `mpv' daemon, or nil to fall back."
               t)
           (error nil))))))
 
-(defun egaf-ncm-api--apply-mpv-props (client app props)
-  "Commit parsed `mpv.sock' property vector PROPS onto APP cleanly."
-  (let* ((idle (eq (aref props 1) t))
-         (paused (eq (aref props 2) t))
-         (playing (and (not idle) (not paused)))
-         (active-p (not idle))
-         (pos (egaf-ncm-api--num (aref props 3) 0.0))
-         (dur (egaf-ncm-api--num (aref props 4) 0.0))
-         (vol (egaf-ncm-api--num (aref props 5) 70.0))
-         (ppos (and (numberp (aref props 6)) (round (aref props 6))))
-         (spd (let ((s (aref props 7)))
-                (if (and (numberp s) (> s 0.0)) (float s) nil)))
-         (lfile (aref props 8))
-         (lpl (aref props 9))
-         (shuf (eq (aref props 10) t))
-         (rep (cond
-               ((or (eq lfile t) (equal lfile "inf") (equal lfile "yes")) 'single)
-               ((or (eq lpl t) (equal lpl "inf") (equal lpl "yes")) 'list)
-               (t 'off)))
-         (q (egaf-ncm-api-read-local-queue))
-         (matched (and active-p (integerp ppos) (>= ppos 0) (< ppos (length q))
-                       (nth ppos q)))
-         (cur-id (and matched (plist-get matched :id)))
-         (prev-st (egaf-untracked (egaf-get app :play-state)))
-         (prev-song (egaf-untracked (egaf-get app :current-song)))
-         (prev-vol (float (or (egaf-untracked (egaf-get app :volume)) 70.0)))
-         (prev-pos (float (or (egaf-untracked (egaf-get app :pos-sec)) 0.0)))
-         (prev-dur (float (or (egaf-untracked (egaf-get app :dur-sec)) 0.0)))
-         (next-st (cond (playing 'playing) (active-p 'paused) (t 'idle)))
-         (next-dur (cond
-                    ((> dur 0.0) dur)
-                    ((and matched (> (or (plist-get matched :ms) 0) 0))
-                     (/ (float (plist-get matched :ms)) 1000.0))
-                    (t prev-dur))))
-    (egaf-batch
-      (unless (eq prev-st next-st)
-        (egaf-set app :play-state next-st))
-      (when (and active-p (>= (abs (- pos prev-pos)) 0.35))
-        (egaf-set app :pos-sec pos))
-      (when active-p
-        (egaf-set app :mpv-pos-sec pos))
-      (when (and (> next-dur 0.0) (>= (abs (- next-dur prev-dur)) 0.5))
-        (egaf-set app :dur-sec next-dur))
-      (when (>= (abs (- vol prev-vol)) 0.5)
-        (egaf-set app :volume vol))
-      (when (and spd (>= (abs (- spd (float (or (egaf-untracked (egaf-get app :playback-speed)) 1.0)))) 0.01))
-        (egaf-set app :playback-speed spd))
-      (unless (eq (egaf-untracked (egaf-get app :repeat-mode)) rep)
-        (egaf-set app :repeat-mode rep))
-      (unless (eq (not (not (egaf-untracked (egaf-get app :shuffle)))) shuf)
-        (egaf-set app :shuffle shuf))
-      (when (and q (not (eq q (egaf-untracked (egaf-get app :queue)))))
-        (egaf-set app :queue q))
-      (when (and matched
-                 (not (egaf-ncm-api--id-equal
-                       cur-id (and prev-song (plist-get prev-song :id)))))
-        (egaf-set app :current-song matched)))
-    (when cur-id
-      (egaf-ncm-api-load-lyric client app cur-id))
-    (when (and playing
-               (eq (egaf-untracked (egaf-get app :sleep-mode)) 'after-track)
-               (egaf-ncm-client-sleep-track-id client)
-               cur-id
-               (not (egaf-ncm-api--id-equal
-                     cur-id (egaf-ncm-client-sleep-track-id client))))
-      (setf (egaf-ncm-client-sleep-track-id client) nil)
-      (egaf-set app :sleep-mode nil)
-      (egaf-set app :play-state 'paused)
-      (egaf-ncm-api--mpv-send ["set_property" "pause" t])
-      (egaf-ncm-api-notify app "当前曲目已播完，已自动暂停" 'info 2.6))
-    (egaf-ncm-api--anchor-clock client app pos)
-    (egaf-ncm-api-sync-lyric-scroll app)))
+(defun egaf-ncm-api--match-song-by-title (media-title queue)
+  "Match song in QUEUE by `[#<ID>]' tag inside MPV MEDIA-TITLE, or nil."
+  (when (and (stringp media-title) (consp queue)
+             (string-match "\\[#\\([0-9]+\\)\\]" media-title))
+    (let ((tid (match-string 1 media-title)))
+      (cl-find tid queue
+               :key (lambda (s) (plist-get s :id))
+               :test #'egaf-ncm-api--id-equal))))
+
+(defun egaf-ncm-api--apply-mpv-props (client app props &optional seen)
+  "Commit parsed `mpv.sock' property vector PROPS onto APP cleanly.
+When SEEN is supplied, omitted properties retain their prior values."
+  (cl-flet ((have (i) (or (null seen) (and (< i (length seen)) (aref seen i)))))
+    (let* ((idle (and (have 1) (eq (aref props 1) t)))
+           (paused (and (have 2) (eq (aref props 2) t)))
+           (have-state (and (have 1) (have 2)))
+           (playing (and have-state (not idle) (not paused)))
+           (active-p (and have-state (not idle)))
+           (pos-raw (and (have 3) (numberp (aref props 3)) (float (aref props 3))))
+           (pos (or pos-raw (float (or (egaf-untracked (egaf-get app :pos-sec)) 0.0))))
+           (dur (if (and (have 4) (numberp (aref props 4))) (float (aref props 4)) 0.0))
+           (vol-raw (and (have 5) (numberp (aref props 5)) (float (aref props 5))))
+           (ppos (and (have 6) (numberp (aref props 6)) (round (aref props 6))))
+           (spd (let ((s (and (have 7) (aref props 7))))
+                  (if (and (numberp s) (> s 0.0)) (float s) nil)))
+           (have-rep (and (have 8) (have 9)))
+           (lfile (and have-rep (aref props 8)))
+           (lpl (and have-rep (aref props 9)))
+           (have-shuf (have 10))
+           (shuf (and have-shuf (eq (aref props 10) t)))
+           (mtitle (and (> (length props) 11) (have 11) (aref props 11)))
+           (rep (when have-rep
+                  (cond
+                   ((or (eq lfile t) (equal lfile "inf") (equal lfile "yes")) 'single)
+                   ((or (eq lpl t) (equal lpl "inf") (equal lpl "yes")) 'list)
+                   (t 'off))))
+           (q (egaf-ncm-api-read-local-queue))
+           (matched (and active-p
+                         (or (egaf-ncm-api--match-song-by-title mtitle q)
+                             (and (integerp ppos) (>= ppos 0) (< ppos (length q))
+                                  (nth ppos q)))))
+           (cur-id (and matched (plist-get matched :id)))
+           (prev-st (egaf-untracked (egaf-get app :play-state)))
+           (prev-song (egaf-untracked (egaf-get app :current-song)))
+           (prev-vol (float (or (egaf-untracked (egaf-get app :volume)) 70.0)))
+           (prev-pos (float (or (egaf-untracked (egaf-get app :pos-sec)) 0.0)))
+           (prev-dur (float (or (egaf-untracked (egaf-get app :dur-sec)) 0.0)))
+           (prev-poll-pos (float (or (egaf-ncm-client-last-poll-pos client) 0.0)))
+           (next-st (if have-state
+                        (cond (playing 'playing) (active-p 'paused) (t 'idle))
+                      prev-st))
+           (next-dur (cond
+                      ((> dur 0.0) dur)
+                      ((and matched (> (or (plist-get matched :ms) 0) 0))
+                       (/ (float (plist-get matched :ms)) 1000.0))
+                      (t prev-dur)))
+           (track-changed (and matched
+                               (not (egaf-ncm-api--id-equal
+                                     cur-id (and prev-song (plist-get prev-song :id)))))))
+      (egaf-batch
+        (unless (eq prev-st next-st)
+          (egaf-set app :play-state next-st))
+        (when (and active-p pos-raw (>= (abs (- pos prev-pos)) 0.35))
+          (egaf-set app :pos-sec pos))
+        (when (and active-p pos-raw)
+          (egaf-set app :mpv-pos-sec pos))
+        (when (and (> next-dur 0.0) (>= (abs (- next-dur prev-dur)) 0.5))
+          (egaf-set app :dur-sec next-dur))
+        (when (and vol-raw (>= (abs (- vol-raw prev-vol)) 0.5))
+          (egaf-set app :volume vol-raw))
+        (when (and spd (>= (abs (- spd (float (or (egaf-untracked (egaf-get app :playback-speed)) 1.0)))) 0.01))
+          (egaf-set app :playback-speed spd))
+        (when (and have-rep (not (eq (egaf-untracked (egaf-get app :repeat-mode)) rep)))
+          (egaf-set app :repeat-mode rep))
+        (when (and have-shuf (not (eq (not (not (egaf-untracked (egaf-get app :shuffle)))) shuf)))
+          (egaf-set app :shuffle shuf))
+        (when (and q (not (eq q (egaf-untracked (egaf-get app :queue)))))
+          (egaf-set app :queue q))
+        (when track-changed
+          (egaf-set app :current-song matched)))
+      (when pos-raw
+        (setf (egaf-ncm-client-last-poll-pos client) pos))
+      (when cur-id
+        (egaf-ncm-api-load-lyric client app cur-id))
+      ;; Sync Private FM index & auto-refill when mpv naturally advances through FM
+      (when (and track-changed (egaf-ncm-client-fm-active client))
+        (let* ((fm-pool (egaf-untracked (egaf-get app :fm-songs)))
+               (fm-pos (and cur-id fm-pool
+                            (cl-position cur-id fm-pool
+                                         :key (lambda (s) (plist-get s :id))
+                                         :test #'egaf-ncm-api--id-equal))))
+          (when fm-pos
+            (egaf-set app :fm-idx fm-pos)
+            (egaf-ncm-api-fm-ensure-more client app fm-pos))))
+      ;; `'after-track' sleep timer: disarm on idle, trigger on track change OR single-loop wrap
+      (when (eq (egaf-untracked (egaf-get app :sleep-mode)) 'after-track)
+        (cond
+         ((and have-state (eq next-st 'idle))
+          (setf (egaf-ncm-client-sleep-track-id client) nil)
+          (egaf-set app :sleep-mode nil))
+         ((and playing (egaf-ncm-client-sleep-track-id client)
+               (or (and cur-id
+                        (not (egaf-ncm-api--id-equal
+                              cur-id (egaf-ncm-client-sleep-track-id client))))
+                   (and (eq (egaf-untracked (egaf-get app :repeat-mode)) 'single)
+                        pos-raw (> next-dur 10.0)
+                        (> prev-poll-pos (- next-dur 6.0))
+                        (< pos 5.0))))
+          (egaf-ncm-api--begin-control client 1.4)
+          (setf (egaf-ncm-client-sleep-track-id client) nil)
+          (egaf-batch
+            (egaf-set app :sleep-mode nil)
+            (egaf-set app :play-state 'paused))
+          (unless (egaf-ncm-api--mpv-send ["set_property" "pause" t])
+            (egaf-ncm-api--run-node client '("player-ctl" "pause") #'ignore))
+          (egaf-ncm-api-notify app "当前曲目已播完，已自动暂停" 'info 2.6))))
+      (egaf-ncm-api--anchor-clock client app pos)
+      (egaf-ncm-api-sync-lyric-scroll app))))
 
 (defun egaf-ncm-api-poll-status (client app done &optional force)
   "Poll live `mpv' playback status over direct `mpv.sock' IPC (0 subprocesses).
@@ -2562,22 +2844,28 @@ Respects CLIENT's control generation and hold window unless FORCE is non-nil."
          (< (float-time) (or (egaf-ncm-client-poll-hold-until client) 0.0)))
     (when (functionp done) (funcall done nil)))
    ((or (process-live-p (egaf-ncm-client-mpv-poll-proc client))
-        (egaf-process-live-p (egaf-ncm-client-status-job client)))
+        (egaf-process-live-p (egaf-ncm-client-status-job client))
+        (egaf-ncm-client-win-polling client))
     (when (functionp done) (funcall done nil)))
    ((eq system-type 'windows-nt)
     (let ((gen (egaf-ncm-client-ctrl-gen client)))
+      (setf (egaf-ncm-client-win-polling client) t)
       (egaf-ncm-api--run-node
        client '("player-status")
        (lambda (data err)
+         (setf (egaf-ncm-client-win-polling client) nil)
          (when (and (egaf-live-p app)
                     (= gen (egaf-ncm-client-ctrl-gen client)))
            (let ((raw-props (and (null err) (listp data) (plist-get data :props))))
-             (if (and (plist-get data :active) (listp raw-props) (= (length raw-props) 10))
-                 (let ((vec (make-vector 11 nil)))
-                   (cl-loop for v in raw-props for i from 1 do
-                            (aset vec i (if (eq v :false) nil v)))
-                   (egaf-ncm-api--apply-mpv-props client app vec))
-               (unless (eq (egaf-untracked (egaf-get app :play-state)) 'idle)
+             (if (and (plist-get data :active) (listp raw-props) (>= (length raw-props) 10))
+                 (let ((vec (make-vector 12 nil))
+                       (seen (make-vector 12 nil)))
+                   (cl-loop for v in raw-props for i from 1 while (< i 12) do
+                            (unless (and (listp v) (plist-member v :__error))
+                              (aset seen i t)
+                              (aset vec i (if (eq v :false) nil v))))
+                   (egaf-ncm-api--apply-mpv-props client app vec seen))
+               (unless (or err (eq (egaf-untracked (egaf-get app :play-state)) 'idle))
                  (egaf-set app :play-state 'idle)
                  (egaf-ncm-api--stop-clock client)
                  (egaf-ncm-api--notify-emacs client app)))))
@@ -2586,8 +2874,8 @@ Respects CLIENT's control generation and hold window unless FORCE is non-nil."
    (t
     (let* ((gen (egaf-ncm-client-ctrl-gen client))
            (sock (egaf-ncm-api--mpv-sock-path))
-           (props (make-vector 11 nil))
-           (seen (make-vector 11 nil))
+           (props (make-vector 12 nil))
+           (seen (make-vector 12 nil))
            (count 0)
            (buf-str "")
            (finished nil)
@@ -2603,9 +2891,10 @@ Respects CLIENT's control generation and hold window unless FORCE is non-nil."
                 (setf (egaf-ncm-client-mpv-poll-proc client) nil)
                 (when (and (egaf-live-p app)
                            (= gen (egaf-ncm-client-ctrl-gen client)))
-                  (if ok
-                      (egaf-ncm-api--apply-mpv-props client app props)
-                    (unless (eq (egaf-untracked (egaf-get app :play-state)) 'idle)
+                  (if (and ok (aref seen 1) (aref seen 2))
+                      (egaf-ncm-api--apply-mpv-props client app props seen)
+                    (unless (or (> count 0)
+                                (eq (egaf-untracked (egaf-get app :play-state)) 'idle))
                       (egaf-set app :play-state 'idle)
                       (egaf-ncm-api--stop-clock client)
                       (egaf-ncm-api--notify-emacs client app))))
@@ -2634,13 +2923,15 @@ Respects CLIENT's control generation and hold window unless FORCE is non-nil."
                                                       line :object-type 'plist
                                                       :null-object nil
                                                       :false-object nil))
-                                                (rid (plist-get obj :request_id)))
-                                           (when (and (integerp rid) (>= rid 1) (<= rid 10)
+                                                (rid (plist-get obj :request_id))
+                                                (err-str (plist-get obj :error)))
+                                           (when (and (integerp rid) (>= rid 1) (<= rid 11)
                                                       (not (aref seen rid)))
-                                             (aset seen rid t)
-                                             (aset props rid (plist-get obj :data))
+                                             (when (or (null err-str) (equal err-str "success"))
+                                               (aset seen rid t)
+                                               (aset props rid (plist-get obj :data)))
                                              (setq count (1+ count))
-                                             (when (>= count 10)
+                                             (when (>= count 11)
                                                (funcall finish t))))
                                        (error nil))))))))
                          :sentinel
@@ -2649,7 +2940,7 @@ Respects CLIENT's control generation and hold window unless FORCE is non-nil."
                              (funcall finish (> count 0)))))))
               (setf (egaf-ncm-client-mpv-poll-proc client) proc
                     (egaf-ncm-client-mpv-poll-timer client)
-                    (run-at-time 0.35 nil (lambda () (funcall finish (> count 0)))))
+                    (run-at-time 0.45 nil (lambda () (funcall finish (> count 0)))))
               (process-send-string
                proc
                (concat
@@ -2662,7 +2953,8 @@ Respects CLIENT's control generation and hold window unless FORCE is non-nil."
                 "{\"command\":[\"get_property\",\"speed\"],\"request_id\":7}\n"
                 "{\"command\":[\"get_property\",\"loop-file\"],\"request_id\":8}\n"
                 "{\"command\":[\"get_property\",\"loop-playlist\"],\"request_id\":9}\n"
-                "{\"command\":[\"get_property\",\"shuffle\"],\"request_id\":10}\n")))
+                "{\"command\":[\"get_property\",\"shuffle\"],\"request_id\":10}\n"
+                "{\"command\":[\"get_property\",\"media-title\"],\"request_id\":11}\n")))
           (error (funcall finish nil))))))))
 
 (defun egaf-ncm-api--playable-id-p (id)
@@ -2670,13 +2962,22 @@ Respects CLIENT's control generation and hold window unless FORCE is non-nil."
   (or (and (integerp id) (> id 0))
       (and (stringp id) (string-match-p "\\`[1-9][0-9]*\\'" id))))
 
-(defun egaf-ncm-api-play-songs (client app songs &optional start-index)
+(defun egaf-ncm-api--sync-sleep-track (client app song)
+  "Keep `'after-track' sleep target aligned with manually selected SONG."
+  (when (and (egaf-ncm-client-p client)
+             (eq (egaf-untracked (egaf-get app :sleep-mode)) 'after-track))
+    (setf (egaf-ncm-client-sleep-track-id client)
+          (and song (plist-get song :id)))))
+
+(defun egaf-ncm-api-play-songs (client app songs &optional start-index fm-p)
   "Play SONGS list starting at 0-based START-INDEX via `mpv'.
 Supports arbitrary playlist sizes (`192', `500', etc.) by keeping a contiguous
 up-to-200-track window centered around START-INDEX with `--start' strictly
 within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
   (when (consp songs)
-    (egaf-ncm-api--begin-control client 2.2)
+    (egaf-ncm-api--begin-control client 45.0)
+    (setf (egaf-ncm-client-fm-active client) (and fm-p t)
+          (egaf-ncm-client-last-poll-pos client) 0.0)
     (let* ((start-gen (egaf-ncm-client-ctrl-gen client))
            (idx (max 0 (min (1- (length songs)) (or start-index 0))))
            (song (nth idx songs))
@@ -2710,7 +3011,10 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
                   (mapconcat (lambda (s) (format "%s" (plist-get s :id)))
                              win-songs ","))))
       (if (and (not prog-id) (= vlen 0))
-          (egaf-ncm-api-notify app "当前列表没有可播放的在线曲目" 'warning 2.2)
+          (progn
+            (setf (egaf-ncm-client-poll-hold-until client) 0.0)
+            (egaf-ncm-api-notify app "当前列表没有可播放的在线曲目" 'warning 2.2))
+        (egaf-ncm-api--sync-sleep-track client app song)
         (egaf-batch
           (egaf-set app :queue win-songs)
           (egaf-set app :current-song song)
@@ -2727,8 +3031,10 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
             t
           (if (not (egaf-ncm-api--mpv-executable))
               (progn
+                (setf (egaf-ncm-client-poll-hold-until client) 0.0)
                 (egaf-set app :play-state 'idle)
                 (egaf-ncm-api--stop-clock client)
+                (egaf-ncm-api--notify-emacs client app)
                 (egaf-ncm-api-notify
                  app "未检测到 mpv 播放器，请先安装 mpv（如 brew install mpv）"
                  'warning 3.5))
@@ -2741,55 +3047,82 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
              (if prog-id
                  (list "player-episode" (format "%s" prog-id))
                (list "player-play-ids" ids "--start" (format "%d" rel-start)))
-             (lambda (_out err)
+             (lambda (out err)
                (when (and (egaf-live-p app)
                           (= start-gen (egaf-ncm-client-ctrl-gen client)))
-                 (if err
-                     (progn
-                       (egaf-set app :play-state 'idle)
-                       (egaf-ncm-api--stop-clock client)
-                       (egaf-ncm-api-notify
-                        app (format "播放失败：%s"
-                                    (egaf-ncm-api--humanize-skill-error err))
-                        'danger 3.2))
+                 (setf (egaf-ncm-client-poll-hold-until client) 0.0)
+                 (cond
+                  (err
+                   (egaf-set app :play-state 'idle)
+                   (egaf-ncm-api--stop-clock client)
+                   (egaf-ncm-api--notify-emacs client app)
+                   (egaf-ncm-api-notify
+                    app (format "播放失败：%s"
+                                (egaf-ncm-api--humanize-skill-error err))
+                    'danger 3.2))
+                  ((and (listp out) (eq (plist-get out :superseded) t))
+                   nil)
+                  (t
                    (setq egaf-ncm-api--queue-cache nil)
-                   (setf (egaf-ncm-client-poll-hold-until client) 0.0)
-                   (egaf-ncm-api-poll-status client app nil t))))
+                   (egaf-ncm-api-poll-status client app nil t)))))
              45.0)))))))
 
 (defun egaf-ncm-api-play-podcast-id (client app radio-id title)
   "Fetch latest episodes of podcast RADIO-ID and start playback immediately."
   (if (egaf-ncm-api--mock-p)
       (egaf-ncm-api-play-songs client app (egaf-ncm-api--mock-songs) 0)
-    (egaf-ncm-api-notify app (format "正在加载播客「%s」…" (or title "播客")) 'info 1.8)
-    (egaf-ncm-api--run-node
-     client (list "podcast" (format "%s" radio-id) "--limit" "15")
-     (lambda (data err)
-       (when (egaf-live-p app)
-         (let ((eps (and (null err)
-                         (cl-loop for s in (plist-get data :songs)
-                                  for i from 0
-                                  collect (egaf-ncm-api--norm-song s i)))))
-           (if eps
-               (egaf-ncm-api-play-songs client app eps 0)
-             (egaf-ncm-api-notify app "该播客暂无可播放节目" 'warning 2.4))))))))
+    (let ((req-gen (cl-incf (egaf-ncm-client-ctrl-gen client))))
+      (egaf-ncm-api-notify app (format "正在加载播客「%s」…" (or title "播客")) 'info 1.8)
+      (egaf-ncm-api--run-node
+       client (list "podcast" (format "%s" radio-id) "--limit" "15")
+       (lambda (data err)
+         (when (and (egaf-live-p app)
+                    (= req-gen (egaf-ncm-client-ctrl-gen client)))
+           (let ((eps (and (null err)
+                           (cl-loop for s in (plist-get data :songs)
+                                    for i from 0
+                                    collect (egaf-ncm-api--norm-song s i)))))
+             (if eps
+                 (egaf-ncm-api-play-songs client app eps 0)
+               (egaf-ncm-api-notify app "该播客暂无可播放节目" 'warning 2.4)))))))))
 
 (defun egaf-ncm-api-play-playlist-id (client app playlist-id title)
   "Fetch PLAYLIST-ID tracks and immediately start playing from track 0."
   (if (egaf-ncm-api--mock-p)
       (egaf-ncm-api-play-songs client app (egaf-ncm-api--mock-songs) 0)
-    (egaf-ncm-api-notify app (format "正在加载歌单「%s」…" title) 'info 1.8)
-    (egaf-ncm-api--run-node
-     client (list "playlist" (format "%s" playlist-id))
-     (lambda (data err)
-       (when (egaf-live-p app)
-         (let ((songs (and (null err)
-                           (cl-loop for s in (plist-get data :songs)
-                                    for i from 0
-                                    collect (egaf-ncm-api--norm-song s i)))))
-           (if songs
-               (egaf-ncm-api-play-songs client app songs 0)
-             (egaf-ncm-api-notify app "该歌单暂无可播放曲目" 'warning 2.5))))))))
+    (let ((req-gen (cl-incf (egaf-ncm-client-ctrl-gen client))))
+      (egaf-ncm-api-notify app (format "正在加载歌单「%s」…" title) 'info 1.8)
+      (egaf-ncm-api--run-node
+       client (list "playlist" (format "%s" playlist-id))
+       (lambda (data err)
+         (when (and (egaf-live-p app)
+                    (= req-gen (egaf-ncm-client-ctrl-gen client)))
+           (let ((songs (and (null err)
+                             (cl-loop for s in (plist-get data :songs)
+                                      for i from 0
+                                      collect (egaf-ncm-api--norm-song s i)))))
+             (if songs
+                 (egaf-ncm-api-play-songs client app songs 0)
+               (egaf-ncm-api-notify app "该歌单暂无可播放曲目" 'warning 2.5)))))))))
+
+(defun egaf-ncm-api-play-album-id (client app album-id title)
+  "Fetch ALBUM-ID tracks and immediately start playing from track 0."
+  (if (egaf-ncm-api--mock-p)
+      (egaf-ncm-api-play-songs client app (egaf-ncm-api--mock-songs) 0)
+    (let ((req-gen (cl-incf (egaf-ncm-client-ctrl-gen client))))
+      (egaf-ncm-api-notify app (format "正在加载专辑「%s」…" (or title "专辑")) 'info 1.8)
+      (egaf-ncm-api--run-node
+       client (list "album" (format "%s" album-id))
+       (lambda (data err)
+         (when (and (egaf-live-p app)
+                    (= req-gen (egaf-ncm-client-ctrl-gen client)))
+           (let ((songs (and (null err)
+                             (cl-loop for s in (plist-get data :songs)
+                                      for i from 0
+                                      collect (egaf-ncm-api--norm-song s i)))))
+             (if songs
+                 (egaf-ncm-api-play-songs client app songs 0)
+               (egaf-ncm-api-notify app "该专辑暂无可播放曲目" 'warning 2.5)))))))))
 
 (defun egaf-ncm-api-toggle-play (client app)
   "Toggle playback immediately via direct `mpv.sock' IPC with zero bounce."
@@ -2813,7 +3146,12 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
         (unless (egaf-ncm-api--mpv-send ["set_property" "pause" :false])
           (egaf-ncm-api--run-node client '("player-ctl" "resume") #'ignore))))
      ((consp q)
-      (egaf-ncm-api-play-songs client app q 0))
+      (let* ((cur (egaf-untracked (egaf-get app :current-song)))
+             (start-i (or (and cur (cl-position (plist-get cur :id) q
+                                                :key (lambda (s) (plist-get s :id))
+                                                :test #'egaf-ncm-api--id-equal))
+                          0)))
+        (egaf-ncm-api-play-songs client app q start-i)))
      (t
       (egaf-ncm-api--begin-control client 1.2)
       (unless (egaf-ncm-api--mock-p)
@@ -2821,8 +3159,7 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
 
 (defun egaf-ncm-api-step (client app delta)
   "Advance playback by DELTA (+1 next, -1 previous) via instant `mpv.sock' IPC."
-  (egaf-ncm-api--begin-control client 0.9)
-  (let* ((start-gen (egaf-ncm-client-ctrl-gen client))
+  (let* ((st (egaf-untracked (egaf-get app :play-state)))
          (q (egaf-untracked (egaf-get app :queue)))
          (shuf (egaf-untracked (egaf-get app :shuffle)))
          (cur (egaf-untracked (egaf-get app :current-song)))
@@ -2834,60 +3171,68 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
                       0))
          (next-idx (when (and (> n 0) (or (not shuf) (egaf-ncm-api--mock-p)))
                      (mod (+ cur-idx delta) n))))
-    (when next-idx
-      (let ((song (nth next-idx q)))
-        (egaf-batch
-          (egaf-set app :current-song song)
-          (egaf-set app :play-state 'playing)
-          (egaf-set app :pos-sec 0.0)
-          (egaf-set app :mpv-pos-sec 0.0)
-          (let ((ms (plist-get song :ms)))
-            (egaf-set app :dur-sec (if (and (numberp ms) (> ms 0))
-                                       (/ (float ms) 1000.0)
-                                     240.0))))
-        (egaf-ncm-api--anchor-clock client app 0.0)
-        (egaf-ncm-api-load-lyric client app (plist-get song :id))))
-    (unless (egaf-ncm-api--mock-p)
-      (if (egaf-ncm-api--mpv-send
-           (vector (if (> delta 0) "playlist-next" "playlist-prev")))
-          (progn
-            (egaf-ncm-api--mpv-send ["set_property" "pause" :false])
-            (run-at-time
-             0.08 nil
-             (lambda ()
-               (when (and (egaf-live-p app)
-                          (= start-gen (egaf-ncm-client-ctrl-gen client)))
-                 (setf (egaf-ncm-client-poll-hold-until client) 0.0)
-                 (egaf-ncm-api-poll-status client app nil t)))))
-        (egaf-ncm-api--run-node
-         client (list "player-ctl" (if (> delta 0) "next" "prev"))
-         (lambda (_out _err)
-           (when (and (egaf-live-p app)
-                      (= start-gen (egaf-ncm-client-ctrl-gen client)))
-             (setf (egaf-ncm-client-poll-hold-until client) 0.0)
-             (egaf-ncm-api-poll-status client app nil t))))))))
+    (if (and (eq st 'idle) (consp q) (not (egaf-ncm-api--mock-p)))
+        (egaf-ncm-api-play-songs client app q (or next-idx 0)
+                                 (egaf-ncm-client-fm-active client))
+      (egaf-ncm-api--begin-control client 0.9)
+      (let ((start-gen (egaf-ncm-client-ctrl-gen client)))
+        (when next-idx
+          (let ((song (nth next-idx q)))
+            (egaf-ncm-api--sync-sleep-track client app song)
+            (egaf-batch
+              (egaf-set app :current-song song)
+              (egaf-set app :play-state 'playing)
+              (egaf-set app :pos-sec 0.0)
+              (egaf-set app :mpv-pos-sec 0.0)
+              (let ((ms (plist-get song :ms)))
+                (egaf-set app :dur-sec (if (and (numberp ms) (> ms 0))
+                                           (/ (float ms) 1000.0)
+                                         240.0))))
+            (egaf-ncm-api--anchor-clock client app 0.0)
+            (egaf-ncm-api-load-lyric client app (plist-get song :id))))
+        (unless (egaf-ncm-api--mock-p)
+          (let ((sent (if (and (not shuf) next-idx)
+                          (egaf-ncm-api--mpv-send (vector "set_property" "playlist-pos" next-idx))
+                        (egaf-ncm-api--mpv-send
+                         (vector (if (> delta 0) "playlist-next" "playlist-prev") "weak")))))
+            (if sent
+                (progn
+                  (egaf-ncm-api--mpv-send ["set_property" "pause" :false])
+                  (run-at-time
+                   0.08 nil
+                   (lambda ()
+                     (when (and (egaf-live-p app)
+                                (= start-gen (egaf-ncm-client-ctrl-gen client)))
+                       (setf (egaf-ncm-client-poll-hold-until client) 0.0)
+                       (egaf-ncm-api-poll-status client app nil t)))))
+              (egaf-ncm-api--run-node
+               client (if (and (not shuf) next-idx)
+                          (list "player-jump" (format "%d" (1+ next-idx)))
+                        (list "player-ctl" (if (> delta 0) "next" "prev")))
+               (lambda (_out _err)
+                 (when (and (egaf-live-p app)
+                            (= start-gen (egaf-ncm-client-ctrl-gen client)))
+                   (setf (egaf-ncm-client-poll-hold-until client) 0.0)
+                   (egaf-ncm-api-poll-status client app nil t)))))))))))
 
 (defun egaf-ncm-api-seek (client app sec)
   "Seek current track to absolute target SEC seconds via instant mpv IPC."
   (let* ((target (max 0.0 (float sec)))
-         (cur (float (or (egaf-untracked (egaf-get app :mpv-pos-sec))
-                         (egaf-untracked (egaf-get app :pos-sec))
-                         0.0)))
-         (delta (- target cur))
          (st (egaf-untracked (egaf-get app :play-state))))
-    (egaf-ncm-api--begin-control client 1.0)
-    (let ((start-gen (egaf-ncm-client-ctrl-gen client)))
-      (egaf-batch
-        (egaf-set app :pos-sec target)
-        (egaf-set app :mpv-pos-sec target))
-      (egaf-ncm-api--anchor-clock client app target)
-      (egaf-ncm-api-sync-lyric-scroll app)
-      (unless (egaf-ncm-api--mock-p)
-        (if (eq st 'idle)
-            (egaf-ncm-api-notify app "请先点击播放再拖动进度条" 'info 1.8)
+    (if (and (not (egaf-ncm-api--mock-p)) (eq st 'idle))
+        (egaf-ncm-api-notify app "请先点击播放再拖动进度条" 'info 1.8)
+      (egaf-ncm-api--begin-control client 1.0)
+      (let ((start-gen (egaf-ncm-client-ctrl-gen client)))
+        (setf (egaf-ncm-client-last-poll-pos client) target)
+        (egaf-batch
+          (egaf-set app :pos-sec target)
+          (egaf-set app :mpv-pos-sec target))
+        (egaf-ncm-api--anchor-clock client app target)
+        (egaf-ncm-api-sync-lyric-scroll app)
+        (unless (egaf-ncm-api--mock-p)
           (unless (egaf-ncm-api--mpv-send (vector "seek" target "absolute"))
             (egaf-ncm-api--run-node
-             client (list "player-ctl" "seek" (format "%+.1f" delta))
+             client (list "player-ctl" "seek" (format "%.2f" target) "absolute")
              (lambda (_out _err)
                (when (and (egaf-live-p app)
                           (= start-gen (egaf-ncm-client-ctrl-gen client)))
@@ -2931,8 +3276,9 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
 (defun egaf-ncm-api-play-collection-kind (client app kind title)
   "Fetch collection KIND (`daily', `liked', `fm', `recent') and play track 0."
   (if (egaf-ncm-api--mock-p)
-      (egaf-ncm-api-play-songs client app (egaf-ncm-api--mock-songs) 0)
-    (let ((args (pcase kind
+      (egaf-ncm-api-play-songs client app (egaf-ncm-api--mock-songs) 0 (eq kind 'fm))
+    (let ((req-gen (cl-incf (egaf-ncm-client-ctrl-gen client)))
+          (args (pcase kind
                   ('daily  '("daily" "--limit" "40"))
                   ('liked  '("liked"))
                   ('fm     '("fm" "--limit" "15"))
@@ -2942,7 +3288,8 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
       (egaf-ncm-api--run-node
        client args
        (lambda (data err)
-         (when (egaf-live-p app)
+         (when (and (egaf-live-p app)
+                    (= req-gen (egaf-ncm-client-ctrl-gen client)))
            (let* ((raw (and (null err)
                             (or (plist-get data :songs)
                                 (plist-get data :data)
@@ -2957,7 +3304,7 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
                      (egaf-batch
                        (egaf-set app :fm-songs songs)
                        (egaf-set app :fm-idx 0)))
-                   (egaf-ncm-api-play-songs client app songs 0))
+                   (egaf-ncm-api-play-songs client app songs 0 (eq kind 'fm)))
                (egaf-ncm-api-notify
                 app (format "加载「%s」失败，请确认已登录网易云账号" title)
                 'warning 2.6)))))))))
@@ -2986,43 +3333,39 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
                         (car mock)))))
         (egaf-ncm-api-play-songs client app (cons hit (remove hit mock)) 0)))
      (num-p
-      (egaf-ncm-api--run-node
-       client (list "play-ids" raw-str)
-       (lambda (data _err)
-         (when (egaf-live-p app)
-           (let* ((s0 (car (plist-get data :songs)))
-                  (song (if (and (listp s0) (plist-get s0 :id))
-                            (list :id (plist-get s0 :id)
-                                  :name (or (plist-get s0 :name) (format "曲目 #%s" raw-str))
-                                  :artist (or (plist-get s0 :artist) "")
-                                  :album (or (plist-get s0 :album) "")
-                                  :ms (or (plist-get s0 :ms) 240000)
-                                  :duration-str (egaf-ncm-api-format-ms
-                                                 (or (plist-get s0 :ms) 240000))
-                                  :cover (egaf-ncm-api-thumb (plist-get s0 :cover) 120 120)
-                                  :cover-lg (egaf-ncm-api-thumb (plist-get s0 :cover) 420 420))
-                          (list :id (string-to-number raw-str)
-                                :name (format "曲目 #%s" raw-str)
-                                :artist "" :album "" :ms 240000
-                                :duration-str "04:00"))))
-             (egaf-ncm-api-play-songs client app (list song) 0))))))
+      (let ((req-gen (cl-incf (egaf-ncm-client-ctrl-gen client))))
+        (egaf-ncm-api--run-node
+         client (list "play-ids" raw-str)
+         (lambda (data _err)
+           (when (and (egaf-live-p app)
+                      (= req-gen (egaf-ncm-client-ctrl-gen client)))
+             (let* ((s0 (car (plist-get data :songs)))
+                    (song (if (and (listp s0) (plist-get s0 :id))
+                              (egaf-ncm-api--norm-song s0 0)
+                            (list :id (string-to-number raw-str)
+                                  :name (format "曲目 #%s" raw-str)
+                                  :artist "" :album "" :ms 240000
+                                  :duration-str "04:00"))))
+               (egaf-ncm-api-play-songs client app (list song) 0)))))))
      (t
-      (egaf-ncm-api-notify app (format "正在检索并点播：%s…" raw-str) 'info 1.8)
-      (egaf-ncm-api--run-node
-       client (list "raw" "cloudsearch/pc"
-                    (json-encode `((s . ,raw-str) (type . 1) (limit . 15) (offset . 0))))
-       (lambda (data err)
-         (when (egaf-live-p app)
-           (let* ((res (and (null err) (plist-get data :result)))
-                  (songs (cl-loop for s in (and (listp res) (plist-get res :songs))
-                                  for i from 0
-                                  when (and (listp s) (plist-get s :id))
-                                  collect (egaf-ncm-api--norm-song s i))))
-             (if songs
-                 (egaf-ncm-api-play-songs client app songs 0)
-               (egaf-ncm-api-notify
-                app (format "未找到匹配「%s」的可播放歌曲" raw-str)
-                'warning 2.4))))))))))
+      (let ((req-gen (cl-incf (egaf-ncm-client-ctrl-gen client))))
+        (egaf-ncm-api-notify app (format "正在检索并点播：%s…" raw-str) 'info 1.8)
+        (egaf-ncm-api--run-node
+         client (list "raw" "cloudsearch/pc"
+                      (json-encode `((s . ,raw-str) (type . 1) (limit . 15) (offset . 0))))
+         (lambda (data err)
+           (when (and (egaf-live-p app)
+                      (= req-gen (egaf-ncm-client-ctrl-gen client)))
+             (let* ((res (and (null err) (plist-get data :result)))
+                    (songs (cl-loop for s in (and (listp res) (plist-get res :songs))
+                                    for i from 0
+                                    when (and (listp s) (plist-get s :id))
+                                    collect (egaf-ncm-api--norm-song s i))))
+               (if songs
+                   (egaf-ncm-api-play-songs client app songs 0)
+                 (egaf-ncm-api-notify
+                  app (format "未找到匹配「%s」的可播放歌曲" raw-str)
+                  'warning 2.4)))))))))))
 
 (defun egaf-ncm-api-resolve-song-query (client app query callback)
   "Resolve song ID or search text QUERY into a song plist and call CALLBACK."
@@ -3083,6 +3426,7 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
           (egaf-batch (egaf-set app :shuffle t) (egaf-set app :repeat-mode 'list))
           (egaf-ncm-api-notify app "播放模式：随机播放" 'info 1.5)
           (unless (egaf-ncm-api--mock-p)
+            (egaf-ncm-api--run-node client '("player-ctl" "repeat" "list") #'ignore)
             (egaf-ncm-api--run-node client '("player-ctl" "shuffle" "on") #'ignore)))
       (egaf-batch (egaf-set app :shuffle nil) (egaf-set app :repeat-mode m))
       (egaf-ncm-api-notify
@@ -3105,9 +3449,28 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
     (egaf-ncm-api-set-repeat client app next)))
 
 (defun egaf-ncm-api-dislike (client app song-id)
-  "Submit Private FM dislike for SONG-ID and advance to next FM track."
-  (let ((idx (or (egaf-untracked (egaf-get app :fm-idx)) 0)))
-    (egaf-set app :fm-idx (1+ idx))
+  "Submit Private FM dislike for SONG-ID, remove from FM pool, and skip playback."
+  (let* ((pool (or (egaf-untracked (egaf-get app :fm-songs)) nil))
+         (idx (or (egaf-untracked (egaf-get app :fm-idx)) 0))
+         (cur (egaf-untracked (egaf-get app :current-song)))
+         (playing (eq (egaf-untracked (egaf-get app :play-state)) 'playing))
+         (filtered (if (and song-id (> (length pool) 1))
+                       (cl-remove song-id pool
+                                  :key (lambda (s) (plist-get s :id))
+                                  :test #'egaf-ncm-api--id-equal)
+                     pool))
+         (next-len (length filtered))
+         (next-idx (if (> next-len 0)
+                       (mod (if (< next-len (length pool)) idx (1+ idx)) next-len)
+                     0)))
+    (egaf-batch
+      (when filtered (egaf-set app :fm-songs filtered))
+      (egaf-set app :fm-idx next-idx))
+    (egaf-ncm-api-fm-ensure-more client app next-idx)
+    (when (and filtered
+               (or playing
+                   (and cur song-id (egaf-ncm-api--id-equal (plist-get cur :id) song-id))))
+      (egaf-ncm-api-play-songs client app filtered next-idx t))
     (if (or (null song-id) (egaf-ncm-api--mock-p))
         (egaf-ncm-api-notify app "已跳过该曲目" 'info 1.6)
       (egaf-ncm-api--run-node
@@ -3134,9 +3497,14 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
          (lambda (_out err)
            (when (egaf-live-p app)
              (if err
-                 (progn
-                   ;; Revert optimistic toggle when unauthenticated
-                   (egaf-set app :liked-ids liked)
+                 (let ((cur-liked (egaf-untracked (egaf-get app :liked-ids))))
+                   ;; Targeted rollback for SONG-ID only (preserves concurrent toggles)
+                   (egaf-set app :liked-ids
+                             (if is-liked
+                                 (if (cl-member song-id cur-liked :test #'egaf-ncm-api--id-equal)
+                                     cur-liked
+                                   (cons song-id cur-liked))
+                               (cl-remove song-id cur-liked :test #'egaf-ncm-api--id-equal)))
                    (egaf-ncm-api-notify app "喜欢操作需要登录网易云账号（点击右上角「登录」）"
                                             'warning 2.4))
                (egaf-ncm-api-notify app (if is-liked "已取消喜欢" "已加入「我喜欢的音乐」")
@@ -3145,21 +3513,38 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
 (defun egaf-ncm-api-set-liked-batch (client app songs like-p &optional on-error)
   "Batch-set red-heart status LIKE-P across SONGS."
   (when (consp songs)
-    (dolist (s songs)
-      (when-let* ((sid (plist-get s :id)))
-        (unless (egaf-ncm-api--mock-p)
+    (if (egaf-ncm-api--mock-p)
+        (egaf-ncm-api-notify
+         app (format (if like-p "已批量加入红心 %d 首" "已批量取消红心 %d 首")
+                     (length songs))
+         'success 1.8)
+      (let* ((ids (delq nil (mapcar (lambda (s) (plist-get s :id)) songs)))
+             (rem (length ids))
+             (ok-cnt 0)
+             (first-err nil))
+        (dolist (sid ids)
           (egaf-ncm-api--run-node
            client
            (if like-p
                (list "like" (format "%s" sid))
              (list "like" (format "%s" sid) "--unlike"))
            (lambda (_out err)
-             (when (and err (egaf-live-p app) (functionp on-error))
-               (funcall on-error err)))))))
-    (egaf-ncm-api-notify
-     app (format (if like-p "已批量加入红心 %d 首" "已批量取消红心 %d 首")
-                 (length songs))
-     'success 1.8)))
+             (setq rem (1- rem))
+             (if err
+                 (unless first-err (setq first-err err))
+               (setq ok-cnt (1+ ok-cnt)))
+             (when (and (= rem 0) (egaf-live-p app))
+               (if first-err
+                   (progn
+                     (when (functionp on-error) (funcall on-error first-err))
+                     (egaf-ncm-api-notify
+                      app (format "红心同步失败（成功 %d / %d），请检查登录状态"
+                                  ok-cnt (length ids))
+                      'warning 2.6))
+                 (egaf-ncm-api-notify
+                  app (format (if like-p "已批量加入红心 %d 首" "已批量取消红心 %d 首")
+                              ok-cnt)
+                  'success 1.8))))))))))
 
 (defun egaf-ncm-api-queue-jump (client app idx)
   "Jump directly to 0-based queue index IDX."
@@ -3167,6 +3552,7 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
          (song (and (>= idx 0) (< idx (length q)) (nth idx q))))
     (when song
       (egaf-ncm-api--begin-control client 1.8)
+      (egaf-ncm-api--sync-sleep-track client app song)
       (let ((start-gen (egaf-ncm-client-ctrl-gen client))
             (ms (plist-get song :ms)))
         (egaf-batch
@@ -3211,24 +3597,45 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
 (defun egaf-ncm-api-queue-clear (client app)
   "Clear entire playback queue."
   (egaf-ncm-api--begin-control client 1.2)
+  (setf (egaf-ncm-client-fm-active client) nil
+        (egaf-ncm-client-sleep-track-id client) nil)
   (egaf-batch
     (egaf-set app :queue nil)
     (egaf-set app :play-state 'idle))
   (egaf-ncm-api--stop-clock client)
+  (egaf-ncm-api--notify-emacs client app)
   (unless (egaf-ncm-api--mock-p)
     (egaf-ncm-api--run-node client '("player-clear") #'ignore)))
 
 (defun egaf-ncm-api-queue-add-batch (client app songs)
-  "Append multiple SONGS to the playback queue cleanly."
+  "Append multiple SONGS to the playback queue in exact order."
   (when (consp songs)
-    (let ((q (egaf-untracked (egaf-get app :queue)))
-          (n (length songs)))
-      (egaf-set app :queue (append q songs))
-      (egaf-ncm-api-notify app (format "已批量加入 %d 首歌曲到播放列表" n) 'success 2.0)
-      (unless (egaf-ncm-api--mock-p)
-        (dolist (s (cl-subseq songs 0 (min 30 n)))
-          (egaf-ncm-api--run-node
-           client (list "player-add" (format "%s" (plist-get s :id))) #'ignore))))))
+    (egaf-ncm-api--begin-control client 4.0)
+    (let* ((q (egaf-untracked (egaf-get app :queue)))
+           (valid (cl-remove-if-not
+                   (lambda (s) (egaf-ncm-api--playable-id-p (plist-get s :id)))
+                   songs))
+           (n (length valid)))
+      (when (> n 0)
+        (egaf-set app :queue (append q valid))
+        (egaf-ncm-api-notify app (format "已批量加入 %d 首歌曲到播放列表" n) 'success 2.0)
+        (unless (egaf-ncm-api--mock-p)
+          (let ((ids (mapconcat (lambda (s) (format "%s" (plist-get s :id))) valid ",")))
+            (egaf-ncm-api--run-node
+             client (list "player-add-ids" ids)
+             (lambda (out err)
+               (when (egaf-live-p app)
+                 (setq egaf-ncm-api--queue-cache nil)
+                 (setf (egaf-ncm-client-poll-hold-until client) 0.0)
+                 (if err
+                     (egaf-ncm-api-notify
+                      app (format "批量加入失败：%s" (egaf-ncm-api--humanize-skill-error err))
+                      'warning 2.4)
+                   (let ((skipped (or (and (listp out) (plist-get out :skipped)) 0)))
+                     (when (> skipped 0)
+                       (egaf-ncm-api-notify
+                        app (format "已跳过 %d 首无版权/需 VIP 曲目" skipped) 'info 2.2))))))
+             45.0)))))))
 
 (defun egaf-ncm-api-queue-add (client app song)
   "Append SONG to the playback queue."
@@ -3266,19 +3673,21 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
     (condition-case nil
         (let* ((path (expand-file-name "queue.json" (egaf-ncm-api--local-dir)))
                (raw (when (file-readable-p path)
-                      (with-temp-buffer
-                        (insert-file-contents path)
-                        (json-parse-buffer :object-type 'hash-table
-                                           :array-type 'list
-                                           :null-object :null
-                                           :false-object :false)))))
+                      (let ((coding-system-for-read 'utf-8))
+                        (with-temp-buffer
+                          (insert-file-contents path)
+                          (json-parse-buffer :object-type 'hash-table
+                                             :array-type 'array
+                                             :null-object :null
+                                             :false-object :false))))))
           (when (hash-table-p raw)
-            (let ((songs (gethash "songs" raw)))
-              (when (and (listp songs) (> (length songs) (max from-idx to-idx)))
+            (let* ((songs-vec (gethash "songs" raw))
+                   (songs (and (vectorp songs-vec) (append songs-vec nil))))
+              (when (and songs (> (length songs) (max from-idx to-idx)))
                 (puthash "songs"
                          (vconcat (egaf-ncm-api--reorder-list songs from-idx to-idx))
                          raw)
-                (egaf-ncm-api--write-json-file path raw)
+                (egaf-ncm-api--write-json-file path raw #o644)
                 (setq egaf-ncm-api--queue-cache nil)))))
       (error nil))))
 
@@ -3288,7 +3697,11 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
     (puthash "id" (plist-get song :id) ht)
     (puthash "name" (or (plist-get song :name) "") ht)
     (puthash "artist" (or (plist-get song :artist) "") ht)
+    (when (plist-get song :artist-id)
+      (puthash "artistId" (plist-get song :artist-id) ht))
     (puthash "album" (or (plist-get song :album) "") ht)
+    (when (plist-get song :album-id)
+      (puthash "albumId" (plist-get song :album-id) ht))
     (puthash "ms" (or (plist-get song :ms) 240000) ht)
     (puthash "vip" (if (plist-get song :vip) t :false) ht)
     (puthash "cover" (or (plist-get song :cover-lg) (plist-get song :cover) "") ht)
@@ -3301,28 +3714,29 @@ within `[1, (length window)]' and `:queue' 1:1 aligned with `mpv'."
     (condition-case nil
         (let* ((path (expand-file-name "queue.json" (egaf-ncm-api--local-dir)))
                (raw (or (when (file-readable-p path)
-                          (with-temp-buffer
-                            (insert-file-contents path)
-                            (json-parse-buffer :object-type 'hash-table
-                                               :array-type 'list
-                                               :null-object :null
-                                               :false-object :false)))
+                          (let ((coding-system-for-read 'utf-8))
+                            (with-temp-buffer
+                              (insert-file-contents path)
+                              (json-parse-buffer :object-type 'hash-table
+                                                 :array-type 'array
+                                                 :null-object :null
+                                                 :false-object :false))))
                         (make-hash-table :test #'equal))))
           (when (hash-table-p raw)
             (puthash "songs"
                      (vconcat (mapcar #'egaf-ncm-api--song-to-queue-hash songs))
                      raw)
-            (egaf-ncm-api--write-json-file path raw)
+            (egaf-ncm-api--write-json-file path raw #o644)
             (setq egaf-ncm-api--queue-cache nil)))
       (error nil))))
 
 (defun egaf-ncm-api-queue-reconcile (client app old-songs diff-items)
-  "Atomically reconcile DIFF-ITEMS onto `:queue', `queue.json', and `mpv.sock'.
-Deletes and reorders existing tracks via direct `mpv.sock' `playlist-remove' /
-`playlist-move' IPC so the currently playing track continues without audio gap."
+  "Atomically reconcile DIFF-ITEMS onto `:queue', `queue.json', and `mpv'.
+Executes surviving removals and permutations in order over a single serialized
+worker IPC connection so audio continues gaplessly on all platforms."
   (if (null diff-items)
       (egaf-ncm-api-queue-clear client app)
-    (egaf-ncm-api--begin-control client 2.0)
+    (egaf-ncm-api--begin-control client 3.0)
     (let* ((old-n (length old-songs))
            (used-old (make-vector old-n nil))
            (surviving-old-indices nil)
@@ -3373,98 +3787,114 @@ Deletes and reorders existing tracks via direct `mpv.sock' `playlist-remove' /
           (egaf-set app :queue next-queue)
           (when (and cur (not cur-still-there))
             (egaf-set app :current-song (car next-queue)))))
-      ;; 1. Live `mpv.sock' gapless delete + permutation for surviving items
+      ;; 1. Single serialized batch of `playlist-remove' / `playlist-move' ops on `mpv'
+      ;;    (surviving items only; worker's `player-add --insert' owns inserted songs)
       (unless (egaf-ncm-api--mock-p)
-        (cl-loop for i from (1- old-n) downto 0
-                 unless (aref used-old i)
-                 do (egaf-ncm-api--mpv-send (vector "playlist-remove" i)))
-        (let ((cur-order (sort (copy-sequence surviving-old-indices) #'<))
-              (m (length surviving-old-indices)))
-          (dotimes (pos m)
-            (let* ((want (nth pos surviving-old-indices))
-                   (src (cl-position want cur-order :test #'=)))
-              (when (and src (> src pos))
-                (egaf-ncm-api--mpv-send (vector "playlist-move" src pos))
-                (setq cur-order
-                      (let ((picked (nth src cur-order))
-                            (without (cl-loop for x in cur-order for j from 0
-                                              unless (= j src) collect x)))
-                        (append (cl-subseq without 0 pos)
-                                (list picked)
-                                (cl-subseq without pos)))))))))
-      (egaf-ncm-api--write-local-queue-songs
-       (cl-remove-if (lambda (s) (< (or (plist-get s :id) 0) 0)) next-queue))
-      ;; 2. Append & position newly inserted objects / search queries
-      (let ((cur-mpv-count (length surviving-old-indices)))
-        (dolist (ins pending-inserts)
-          (pcase (plist-get ins :kind)
-            (:object
-             (let* ((song (plist-get ins :song))
-                    (tidx (plist-get ins :target-idx))
-                    (append-pos cur-mpv-count))
-               (setq cur-mpv-count (1+ cur-mpv-count))
-               (unless (egaf-ncm-api--mock-p)
-                 (egaf-ncm-api--run-node
-                  client (list "player-add" (format "%s" (plist-get song :id)))
-                  (lambda (_out err)
-                    (when (and (null err) (egaf-live-p app))
-                      (when (< tidx append-pos)
-                        (egaf-ncm-api--mpv-send
-                         (vector "playlist-move" append-pos tidx)))
-                      (egaf-ncm-api--write-local-queue-songs
-                       (cl-remove-if (lambda (s) (< (or (plist-get s :id) 0) 0))
-                                     (egaf-untracked (egaf-get app :queue))))))))))
-            (:text
-             (let ((ph-id (plist-get ins :placeholder-id))
-                   (tidx (plist-get ins :target-idx))
-                   (qtxt (plist-get ins :query)))
-               (egaf-ncm-api-resolve-song-query
-                client app qtxt
-                (lambda (hit err)
+        (let ((mpv-ops nil))
+          (cl-loop for i from (1- old-n) downto 0
+                   unless (aref used-old i)
+                   do (push (vector "playlist-remove" i) mpv-ops))
+          (let ((cur-order (sort (copy-sequence surviving-old-indices) #'<))
+                (m (length surviving-old-indices)))
+            (dotimes (pos m)
+              (let* ((want (nth pos surviving-old-indices))
+                     (src (cl-position want cur-order :test #'=)))
+                (when (and src (> src pos))
+                  (push (vector "playlist-move" src pos) mpv-ops)
+                  (setq cur-order
+                        (let ((picked (nth src cur-order))
+                              (without (cl-loop for x in cur-order for j from 0
+                                                unless (= j src) collect x)))
+                          (append (cl-subseq without 0 pos)
+                                  (list picked)
+                                  (cl-subseq without pos))))))))
+          (let ((surviving-songs
+                 (mapcar (lambda (oi) (nth oi old-songs)) surviving-old-indices)))
+            (egaf-ncm-api--write-local-queue-songs surviving-songs))
+          (when mpv-ops
+            (egaf-ncm-api--run-node
+             client (list "player-ops" (json-encode (vconcat (nreverse mpv-ops))))
+             #'ignore))))
+      ;; 2. Append & position newly inserted objects / search queries (worker owns queue.json!)
+      (dolist (ins pending-inserts)
+        (pcase (plist-get ins :kind)
+          (:object
+           (let* ((song (plist-get ins :song))
+                  (tidx (plist-get ins :target-idx)))
+             (unless (egaf-ncm-api--mock-p)
+               (egaf-ncm-api--run-node
+                client (list "player-add" (format "%s" (plist-get song :id))
+                             "--insert" (format "%d" tidx))
+                (lambda (_out err)
                   (when (egaf-live-p app)
-                    (let ((cur-q (egaf-untracked (egaf-get app :queue))))
-                      (if (or err (null hit))
-                          (progn
-                            (egaf-set app :queue
-                                      (cl-remove ph-id cur-q
-                                                 :key (lambda (s) (plist-get s :id))
-                                                 :test #'equal))
-                            (egaf-ncm-api-notify
-                             app (format "未找到「%s」，已跳过" qtxt) 'warning 2.2))
-                        (let ((replaced
-                               (mapcar (lambda (s)
-                                         (if (equal (plist-get s :id) ph-id)
-                                             (plist-put (copy-sequence hit) :idx tidx)
-                                           s))
-                                       cur-q)))
-                          (egaf-set app :queue replaced)
-                          (egaf-ncm-api--write-local-queue-songs
-                           (cl-remove-if (lambda (s) (< (or (plist-get s :id) 0) 0))
-                                         replaced))
-                          (unless (egaf-ncm-api--mock-p)
-                            (let ((end-idx (1- (length replaced))))
-                              (egaf-ncm-api--run-node
-                               client (list "player-add" (format "%s" (plist-get hit :id)))
-                               (lambda (_o e2)
-                                 (when (and (null e2) (egaf-live-p app) (< tidx end-idx))
-                                   (egaf-ncm-api--mpv-send
-                                    (vector "playlist-move" end-idx tidx)))))))))))))))))
+                    (setq egaf-ncm-api--queue-cache nil)
+                    (when err
+                      (let ((cur-q (egaf-untracked (egaf-get app :queue))))
+                        (egaf-set app :queue
+                                  (cl-remove (plist-get song :id) cur-q
+                                             :key (lambda (s) (plist-get s :id))
+                                             :test #'egaf-ncm-api--id-equal :count 1)))
+                      (egaf-ncm-api-notify
+                       app (format "加入队列失败：%s" (plist-get song :name)) 'warning 2.2))))))))
+          (:text
+           (let ((ph-id (plist-get ins :placeholder-id))
+                 (tidx (plist-get ins :target-idx))
+                 (qtxt (plist-get ins :query)))
+             (egaf-ncm-api-resolve-song-query
+              client app qtxt
+              (lambda (hit err)
+                (when (egaf-live-p app)
+                  (let ((cur-q (egaf-untracked (egaf-get app :queue))))
+                    (if (or err (null hit))
+                        (progn
+                          (egaf-set app :queue
+                                    (cl-remove ph-id cur-q
+                                               :key (lambda (s) (plist-get s :id))
+                                               :test #'equal))
+                          (egaf-ncm-api-notify
+                           app (format "未找到「%s」，已跳过" qtxt) 'warning 2.2))
+                      (let ((replaced
+                             (mapcar (lambda (s)
+                                       (if (equal (plist-get s :id) ph-id)
+                                           (plist-put (copy-sequence hit) :idx tidx)
+                                         s))
+                                     cur-q)))
+                        (egaf-set app :queue replaced)
+                        (unless (egaf-ncm-api--mock-p)
+                          (egaf-ncm-api--run-node
+                           client (list "player-add" (format "%s" (plist-get hit :id))
+                                        "--insert" (format "%d" tidx))
+                           (lambda (_o e2)
+                             (when (egaf-live-p app)
+                               (setq egaf-ncm-api--queue-cache nil)
+                               (when e2
+                                 (let ((q2 (egaf-untracked (egaf-get app :queue))))
+                                   (egaf-set app :queue
+                                             (cl-remove (plist-get hit :id) q2
+                                                        :key (lambda (s) (plist-get s :id))
+                                                        :test #'egaf-ncm-api--id-equal :count 1)))
+                                 (egaf-ncm-api-notify
+                                  app (format "无法播放「%s」，已跳过" (plist-get hit :name))
+                                  'warning 2.2))))))))))))))))
       (egaf-ncm-api-notify
-       app (format "已同步播放队列（共 %d 首）" (length next-queue)) 'success 1.8)))))
+       app (format "已同步播放队列（共 %d 首）" (length next-queue)) 'success 1.8))))
 
 (defun egaf-ncm-api-queue-move (client app from-idx to-idx)
-  "Move queue item from 0-based FROM-IDX to TO-IDX and sync `mpv.sock'."
+  "Move queue item from 0-based FROM-IDX to TO-IDX and sync `mpv' & `queue.json'."
   (let* ((q (egaf-untracked (egaf-get app :queue)))
          (n (length q)))
     (when (and (>= from-idx 0) (< from-idx n)
                (>= to-idx 0) (< to-idx n)
                (/= from-idx to-idx))
-      (egaf-ncm-api--begin-control client 1.2)
+      (egaf-ncm-api--begin-control client 1.5)
       (egaf-set app :queue (egaf-ncm-api--reorder-list q from-idx to-idx))
       (unless (egaf-ncm-api--mock-p)
         (let ((mpv-tgt (if (> to-idx from-idx) (1+ to-idx) to-idx)))
-          (egaf-ncm-api--mpv-send (vector "playlist-move" from-idx mpv-tgt))
-          (egaf-ncm-api--sync-local-queue-file from-idx to-idx))))))
+          (if (egaf-ncm-api--mpv-send (vector "playlist-move" from-idx mpv-tgt))
+              (egaf-ncm-api--sync-local-queue-file from-idx to-idx)
+            (egaf-ncm-api--run-node
+             client (list "player-move" (format "%d" from-idx) (format "%d" to-idx))
+             (lambda (_o _e) (setq egaf-ncm-api--queue-cache nil)))))))))
 
 (defun egaf-ncm-api-queue-play-next (client app song)
   "Insert SONG right after the currently playing track (\"插播下一首\")."
@@ -3489,19 +3919,29 @@ Deletes and reorders existing tracks via direct `mpv.sock' `playlist-remove' /
           (egaf-ncm-api-notify app (format "已移至下一首播放：%s" (plist-get song :name))
                                    'success 1.8)))
        (t
+        (egaf-ncm-api--begin-control client 2.5)
         (let* ((ins (min (length q) (1+ cur-idx)))
                (next-q (append (cl-subseq q 0 ins) (list song) (cl-subseq q ins))))
           (egaf-set app :queue next-q)
           (egaf-ncm-api-notify app (format "下一首将播放：%s" (plist-get song :name))
                                    'success 1.8)
           (unless (egaf-ncm-api--mock-p)
-            (let ((old-len (length q)))
-              (egaf-ncm-api--run-node
-               client (list "player-add" (format "%s" (plist-get song :id)))
-               (lambda (_out err)
-                 (when (and (null err) (egaf-live-p app) (< ins old-len))
-                   (egaf-ncm-api--mpv-send (vector "playlist-move" old-len ins))
-                   (egaf-ncm-api--sync-local-queue-file old-len ins))))))))))))
+            (egaf-ncm-api--run-node
+             client (list "player-add" (format "%s" (plist-get song :id))
+                          "--insert" (format "%d" ins))
+             (lambda (_out err)
+               (when (egaf-live-p app)
+                 (setq egaf-ncm-api--queue-cache nil)
+                 (setf (egaf-ncm-client-poll-hold-until client) 0.0)
+                 (when err
+                   (let ((cur-q (egaf-untracked (egaf-get app :queue))))
+                     (egaf-set app :queue
+                               (cl-remove (plist-get song :id) cur-q
+                                          :key (lambda (s) (plist-get s :id))
+                                          :test #'egaf-ncm-api--id-equal :count 1)))
+                   (egaf-ncm-api-notify
+                    app (format "插播失败：%s" (egaf-ncm-api--humanize-skill-error err))
+                    'warning 2.4))))))))))))
 
 (defconst egaf-ncm-api--eq-presets
   '((flat    . ("平直"   . ""))
@@ -3531,10 +3971,11 @@ Deletes and reorders existing tracks via direct `mpv.sock' `playlist-remove' /
 (defun egaf-ncm-api-set-speed (client app speed)
   "Set playback speed multiplier SPEED (0.5..2.0) via instant `mpv.sock' IPC."
   (let ((sp (max 0.5 (min 2.0 (float (or speed 1.0))))))
+    (egaf-ncm-api--begin-control client 1.2)
     (egaf-set app :playback-speed sp)
     (egaf-ncm-api--anchor-clock
      client app (float (or (egaf-untracked (egaf-get app :pos-sec)) 0.0)))
-    (egaf-ncm-api-notify app (format "播放倍速：%.2gx" sp) 'info 1.6)
+    (egaf-ncm-api-notify app (format "播放倍速：%.3gx" sp) 'info 1.6)
     (unless (egaf-ncm-api--mock-p)
       (unless (egaf-ncm-api--mpv-send (vector "set_property" "speed" sp))
         (egaf-ncm-api--run-node
@@ -3552,9 +3993,13 @@ Deletes and reorders existing tracks via direct `mpv.sock' `playlist-remove' /
     (egaf-ncm-api-notify app "已取消定时关闭" 'info 1.6))
    ((eq mode 'after-track)
     (let ((cur (egaf-untracked (egaf-get app :current-song))))
-      (setf (egaf-ncm-client-sleep-track-id client) (and cur (plist-get cur :id)))
-      (egaf-set app :sleep-mode 'after-track)
-      (egaf-ncm-api-notify app "将在当前曲目播完后自动暂停" 'info 2.2)))
+      (if (and (not (egaf-ncm-api--mock-p)) (null (and cur (plist-get cur :id))))
+          (progn
+            (egaf-set app :sleep-mode nil)
+            (egaf-ncm-api-notify app "当前没有正在播放的曲目" 'warning 1.8))
+        (setf (egaf-ncm-client-sleep-track-id client) (and cur (plist-get cur :id)))
+        (egaf-set app :sleep-mode 'after-track)
+        (egaf-ncm-api-notify app "将在当前曲目播完后自动暂停" 'info 2.2))))
    ((and (numberp mode) (> mode 0))
     (let ((mins (round mode))
           (secs (* 60.0 (float mode))))
@@ -3575,32 +4020,37 @@ Deletes and reorders existing tracks via direct `mpv.sock' `playlist-remove' /
 (defun egaf-ncm-api-download-batch (client app songs)
   "Download SONGS sequentially in lossless FLAC with live progress pill."
   (when (consp songs)
-    (let* ((items (cl-subseq songs 0 (min 50 (length songs))))
-           (total (length items)))
-      (if (egaf-ncm-api--mock-p)
-          (progn
-            (egaf-set app :download-progress (list :done total :total total :name (plist-get (car items) :name)))
-            (egaf-ncm-api-notify app (format "已批量下载 %d 首无损曲目" total) 'success 2.4)
-            (egaf-set app :download-progress nil))
-        (cl-labels
-            ((step (idx rest ok-count)
-               (if (or (null rest) (not (egaf-live-p app)))
-                   (when (egaf-live-p app)
-                     (egaf-set app :download-progress nil)
-                     (egaf-ncm-api-notify
-                      app (format "批量下载完成：%d / %d 首成功" ok-count total)
-                      'success 2.8)
-                     (egaf-ncm-api-load-home client app))
-                 (let ((s (car rest)))
-                   (egaf-set app :download-progress
-                             (list :done idx :total total :name (or (plist-get s :name) "")))
-                   (egaf-ncm-api--run-node
-                    client (list "download-song" (format "%s" (plist-get s :id)))
-                    (lambda (_out err)
-                      (step (1+ idx) (cdr rest) (if err ok-count (1+ ok-count))))
-                    180.0)))))
-          (egaf-ncm-api-notify app (format "开始批量下载 %d 首无损歌曲…" total) 'info 2.0)
-          (step 0 items 0))))))
+    (if (and (not (egaf-ncm-api--mock-p)) (egaf-ncm-client-download-busy client))
+        (egaf-ncm-api-notify app "已有批量下载任务正在进行中" 'info 1.8)
+      (let* ((items (cl-subseq songs 0 (min 50 (length songs))))
+             (total (length items)))
+        (if (egaf-ncm-api--mock-p)
+            (progn
+              (egaf-set app :download-progress (list :done total :total total :name (plist-get (car items) :name)))
+              (egaf-ncm-api-notify app (format "已批量下载 %d 首无损曲目" total) 'success 2.4)
+              (egaf-set app :download-progress nil))
+          (setf (egaf-ncm-client-download-busy client) t)
+          (cl-labels
+              ((step (idx rest ok-count)
+                 (if (or (null rest) (not (egaf-live-p app)))
+                     (progn
+                       (setf (egaf-ncm-client-download-busy client) nil)
+                       (when (egaf-live-p app)
+                         (egaf-set app :download-progress nil)
+                         (egaf-ncm-api-notify
+                          app (format "批量下载完成：%d / %d 首成功" ok-count total)
+                          'success 2.8)
+                         (egaf-ncm-api-load-home client app)))
+                   (let ((s (car rest)))
+                     (egaf-set app :download-progress
+                               (list :done idx :total total :name (or (plist-get s :name) "")))
+                     (egaf-ncm-api--run-node
+                      client (list "download-song" (format "%s" (plist-get s :id)))
+                      (lambda (_out err)
+                        (step (1+ idx) (cdr rest) (if err ok-count (1+ ok-count))))
+                      180.0)))))
+            (egaf-ncm-api-notify app (format "开始批量下载 %d 首无损歌曲…" total) 'info 2.0)
+            (step 0 items 0)))))))
 
 (defun egaf-ncm-api-delete-download (client app song)
   "Delete local downloaded audio file for SONG and update `:downloads'."
@@ -3749,11 +4199,16 @@ Deletes and reorders existing tracks via direct `mpv.sock' `playlist-remove' /
                  (egaf-ncm-api-load-home client app)))))
          15.0)))))
 
-(defun egaf-ncm-api--qr-schedule-next (client app key deadline delay)
+(defun egaf-ncm-api--qr-schedule-next (client app key deadline delay qr-gen)
   "Schedule next single-shot `qr-check' poll for KEY after DELAY seconds."
   (when (and (egaf-live-p app)
+             (= qr-gen (egaf-ncm-client-qr-gen client))
              (egaf-untracked (egaf-get app :login-open))
+             (eq (egaf-untracked (egaf-get app :login-tab)) 'qr)
              (equal key (egaf-untracked (egaf-get app :login-qr-key))))
+    (when (timerp (egaf-ncm-client-qr-timer client))
+      (ignore-errors (cancel-timer (egaf-ncm-client-qr-timer client)))
+      (setf (egaf-ncm-client-qr-timer client) nil))
     (if (>= (float-time) deadline)
         (progn
           (egaf-ncm-api-qr-cancel client)
@@ -3763,18 +4218,22 @@ Deletes and reorders existing tracks via direct `mpv.sock' `playlist-remove' /
              delay nil
              (lambda ()
                (setf (egaf-ncm-client-qr-timer client) nil)
-               (egaf-ncm-api--qr-poll-once client app key deadline)))))))
+               (egaf-ncm-api--qr-poll-once client app key deadline qr-gen)))))))
 
-(defun egaf-ncm-api--qr-poll-once (client app key deadline)
+(defun egaf-ncm-api--qr-poll-once (client app key deadline qr-gen)
   "Run one non-blocking `qr-check' poll for KEY over the Keep-Alive worker."
   (when (and (egaf-live-p app)
+             (= qr-gen (egaf-ncm-client-qr-gen client))
              (egaf-untracked (egaf-get app :login-open))
+             (eq (egaf-untracked (egaf-get app :login-tab)) 'qr)
              (equal key (egaf-untracked (egaf-get app :login-qr-key))))
     (egaf-ncm-api--run-node
      client (list "qr-check" key)
      (lambda (out err)
        (when (and (egaf-live-p app)
+                  (= qr-gen (egaf-ncm-client-qr-gen client))
                   (egaf-untracked (egaf-get app :login-open))
+                  (eq (egaf-untracked (egaf-get app :login-tab)) 'qr)
                   (equal key (egaf-untracked (egaf-get app :login-qr-key))))
          (let ((st (and (null err) (listp out) (plist-get out :state)))
                (code (and (listp out) (plist-get out :code)))
@@ -3782,18 +4241,20 @@ Deletes and reorders existing tracks via direct `mpv.sock' `playlist-remove' /
                (nick (and (listp out) (plist-get out :nickname))))
            (pcase st
              ("waiting"
-              (egaf-ncm-api--qr-schedule-next client app key deadline 1.5))
+              (egaf-ncm-api--qr-schedule-next client app key deadline 1.5 qr-gen))
              ("scanned"
               (egaf-set app :login-status
                         (if (and (stringp nick) (not (string-empty-p nick)))
                             (format "已扫码（%s），请在手机上点击「确认登录」…" nick)
                           "已扫到二维码，请在手机上点击「确认登录」…"))
-              (egaf-ncm-api--qr-schedule-next client app key deadline 1.2))
+              (egaf-ncm-api--qr-schedule-next client app key deadline 1.2 qr-gen))
              ("ok"
               (egaf-ncm-api-qr-cancel client)
+              (egaf-ncm-api-clear-cache client)
               (setq egaf-ncm-api--cookie-cache nil)
               (egaf-batch
                 (egaf-set app :login-open nil)
+                (egaf-set app :login-qr-key nil)
                 (egaf-set app :login-status nil))
               (egaf-ncm-api-notify app "扫码登录成功，正在同步个人歌单" 'success 2.4)
               (egaf-ncm-api-load-home client app))
@@ -3813,37 +4274,45 @@ Deletes and reorders existing tracks via direct `mpv.sock' `playlist-remove' /
                         (format "扫码失败（code=%s）：%s"
                                 (or code "?") (or msg err "接口异常"))))
              (_
-              (egaf-ncm-api--qr-schedule-next client app key deadline 2.0))))))
+              (egaf-ncm-api--qr-schedule-next client app key deadline 2.0 qr-gen))))))
      10.0)))
 
 (defun egaf-ncm-api-qr-start (client app)
   "Generate a NetEase QR login PNG via built-in encoder and poll status."
   (egaf-ncm-api-qr-cancel client)
-  (egaf-batch
-    (egaf-set app :login-qr-path nil)
-    (egaf-set app :login-qr-key nil)
-    (egaf-set app :login-status "正在生成登录二维码…"))
-  (unless (egaf-ncm-api--mock-p)
-    (let* ((dir (expand-file-name "qr" (or egaf-image-cache-dir temporary-file-directory)))
-           (png (expand-file-name
-                 (format "ncm-qr-%d.png" (floor (* 1000.0 (float-time))))
-                 dir)))
-      (make-directory dir t)
-      (egaf-ncm-api--run-node
-       client (list "qr-start" png)
-       (lambda (data err)
-         (when (and (egaf-live-p app) (egaf-untracked (egaf-get app :login-open)))
-           (let ((key (and (listp data) (plist-get data :key))))
-             (if (or err (null key) (not (file-readable-p png)))
-                 (egaf-set app :login-status
-                           (format "二维码生成失败：%s" (or err "无法写入二维码图片")))
-               (egaf-batch
-                 (egaf-set app :login-qr-key key)
-                 (egaf-set app :login-qr-path png)
-                 (egaf-set app :login-status "请打开手机网易云音乐 App 扫码登录"))
-               (egaf-ncm-api--qr-schedule-next
-                client app key (+ (float-time) 120.0) 1.5)))))
-       15.0))))
+  (when-let* ((old-png (egaf-ncm-client-qr-last-png client)))
+    (when (file-exists-p old-png) (ignore-errors (delete-file old-png)))
+    (setf (egaf-ncm-client-qr-last-png client) nil))
+  (let ((qr-gen (egaf-ncm-client-qr-gen client)))
+    (egaf-batch
+      (egaf-set app :login-qr-path nil)
+      (egaf-set app :login-qr-key nil)
+      (egaf-set app :login-status "正在生成登录二维码…"))
+    (unless (egaf-ncm-api--mock-p)
+      (let* ((dir (expand-file-name "qr" (or egaf-image-cache-dir temporary-file-directory)))
+             (png (expand-file-name
+                   (format "ncm-qr-%d.png" (floor (* 1000.0 (float-time))))
+                   dir)))
+        (make-directory dir t)
+        (setf (egaf-ncm-client-qr-last-png client) png)
+        (egaf-ncm-api--run-node
+         client (list "qr-start" png)
+         (lambda (data err)
+           (when (and (egaf-live-p app)
+                      (= qr-gen (egaf-ncm-client-qr-gen client))
+                      (egaf-untracked (egaf-get app :login-open))
+                      (eq (egaf-untracked (egaf-get app :login-tab)) 'qr))
+             (let ((key (and (listp data) (plist-get data :key))))
+               (if (or err (null key) (not (file-readable-p png)))
+                   (egaf-set app :login-status
+                             (format "二维码生成失败：%s" (or err "无法写入二维码图片")))
+                 (egaf-batch
+                   (egaf-set app :login-qr-key key)
+                   (egaf-set app :login-qr-path png)
+                   (egaf-set app :login-status "请打开手机网易云音乐 App 扫码登录"))
+                 (egaf-ncm-api--qr-schedule-next
+                  client app key (+ (float-time) 120.0) 1.5 qr-gen)))))
+         15.0)))))
 
 (provide 'egaf-ncm-api)
 ;;; egaf-ncm-api.el ends here

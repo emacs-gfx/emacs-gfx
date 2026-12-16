@@ -592,16 +592,13 @@ Press `RET' on any line to seek playback to that timestamp, `SPC' to pause,
                  do
                  (when active
                    (setq target-line (line-number-at-pos)))
-                 (let ((start (point)))
+                 (let ((start (point))
+                       (active-face (list :inherit 'font-lock-keyword-face :weight 'bold)))
                    (insert " "
                            (propertize (format "[%s] " (egaf-ncm-api-format-sec sec))
-                                       'face (if active
-                                                 '(:foreground "#FC3D49" :weight bold)
-                                               'shadow))
+                                       'face (if active active-face 'shadow))
                            (propertize (if active (concat "▶ " txt) (concat "  " txt))
-                                       'face (if active
-                                                 '(:foreground "#FC3D49" :weight bold)
-                                               'default))
+                                       'face (if active active-face 'default))
                            "\n")
                    (when (and (stringp tr) (not (string-empty-p tr)))
                      (insert (propertize (format "          %s\n" tr)
@@ -888,12 +885,21 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
    (list :toggle-comments
          (lambda (a)
            (if (egaf-untracked (egaf-get a :comments-open))
-               (egaf-set a :comments-open nil)
+               (egaf-batch
+                 (egaf-set a :comments-open nil)
+                 (egaf-set a :comment-reply-target nil))
              (when-let* ((s (egaf-untracked (egaf-get a :current-song))))
+               (egaf-set a :queue-open nil)
                (egaf-ncm-api-load-comments (egaf-ncm--client a) a s))))
          :doc "开关当前歌曲评论抽屉" :keys "c")
    (list :toggle-queue
-         (lambda (a) (egaf-update a :queue-open #'not))
+         (lambda (a)
+           (let ((open (not (egaf-untracked (egaf-get a :queue-open)))))
+             (egaf-batch
+               (when open
+                 (egaf-set a :comments-open nil)
+                 (egaf-set a :comment-reply-target nil))
+               (egaf-set a :queue-open open))))
          :doc "开关右侧播放列表抽屉" :keys "u")
    (list :copy-lyric
          (lambda (_a &optional full) (egaf-ncm-copy-lyric full))
@@ -929,7 +935,7 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
              (eq-lbl (egaf-ncm-api-eq-label (plist-get s :eq)))
              (ltxt (plist-get l :lyric)))
         (concat
-         (format "%s %s - %s%s   [%s / %s · 音量 %.0f%% · %s · %.2gx]"
+         (format "%s %s - %s%s   [%s / %s · 音量 %.0f%% · %s · %.3gx]"
                  icon
                  (plist-get s :name)
                  (plist-get s :artist)
@@ -978,7 +984,7 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
     ("3" "播客电台"         :action :goto :args (podcast)))
    ("Emacs 生态"
     ("E" "原位可视化编辑 (C-x C-q)" #'egaf-dom-toggle-edit)
-    ("J" "跳转列表区块 (C-c C-j)"   #'egaf-dom-goto-collection)
+    ("G" "跳转列表区块 (C-c C-j)"   #'egaf-dom-goto-collection)
     ("L" "歌词 Buffer (RET 跳播)" #'egaf-ncm-lyrics-buffer)
     ("w" "复制当前句歌词"         #'egaf-ncm-copy-lyric)
     ("O" "插入 Org 时间戳链接"    #'egaf-ncm-org-insert-link)

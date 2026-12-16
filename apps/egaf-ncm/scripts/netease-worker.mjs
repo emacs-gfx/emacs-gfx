@@ -54,9 +54,35 @@ function resolveMpvSock(stateDir) {
 let sessionJar = '';
 let lastAuthCookie = '';
 let cachedUid = null;
+let cachedUidCookie = '';
 let cachedLikedPid = null;
+let cachedLikedPidCookie = '';
 let urlsFetchedAt = 0;
 let keepaliveTimer = null;
+let keepaliveInFlight = false;
+let queueGen = 0;
+let latestPlayGen = 0;
+let tmpFileSeq = 0;
+let playbackChain = Promise.resolve();
+
+function serializePlayback(fn) {
+  const next = playbackChain.then(fn, fn);
+  playbackChain = next.catch(() => {});
+  return next;
+}
+
+function clearAuthFromSessionJar() {
+  if (!sessionJar) return;
+  const kept = [];
+  for (const seg of String(sessionJar).split(/;\s*/)) {
+    const idx = seg.indexOf('=');
+    if (idx > 0) {
+      const k = seg.slice(0, idx).trim();
+      if (k && k !== 'MUSIC_U' && k !== '__csrf') kept.push(seg);
+    }
+  }
+  sessionJar = kept.join('; ');
+}
 
 function mergeCookieStrings(...parts) {
   const map = new Map();
@@ -89,14 +115,18 @@ function absorbSetCookies(setCookies) {
   return gotMusicU;
 }
 
-function effectiveCookie(reqCookie) {
+function effectiveCookie(reqCookie, skipSessionJar = false) {
   const clean = (reqCookie || '').trim();
   if (clean !== lastAuthCookie) {
     lastAuthCookie = clean;
     cachedUid = null;
+    cachedUidCookie = '';
     cachedLikedPid = null;
+    cachedLikedPidCookie = '';
   }
-  return mergeCookieStrings(GUEST_BASE_COOKIE, sessionJar, clean);
+  return skipSessionJar
+    ? mergeCookieStrings(GUEST_BASE_COOKIE, clean)
+    : mergeCookieStrings(GUEST_BASE_COOKIE, sessionJar, clean);
 }
 
 // ---------------------------------------------------------------------------
@@ -119,9 +149,25 @@ function readJsonSafe(file, fallback = null) {
 function writeJsonAtomic(file, obj, mode = 0o600) {
   const dir = path.dirname(file);
   ensureStateDir(dir);
-  const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', { encoding: 'utf8', mode });
-  fs.renameSync(tmp, file);
+  const tmp = `${file}.tmp.${process.pid}.${Date.now()}.${++tmpFileSeq}`;
+  const payload = JSON.stringify(obj, null, 2) + '\n';
+  try {
+    fs.writeFileSync(tmp, payload, { encoding: 'utf8', mode });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        fs.renameSync(tmp, file);
+        return;
+      } catch (err) {
+        if ((err.code === 'EPERM' || err.code === 'EBUSY') && attempt < 2) {
+          continue;
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 function readConfig(stateDir) {
@@ -217,8 +263,18 @@ function weapi(data, cookie) {
   };
 }
 
-async function httpPost(url, bodyObj, cookie) {
-  const effCookie = effectiveCookie(cookie);
+function extractSetCookies(headers) {
+  if (typeof headers.getSetCookie === 'function') {
+    return headers.getSetCookie();
+  }
+  const raw = headers.get('set-cookie');
+  if (!raw) return [];
+  return raw.split(/,(?=\s*[^;=,\s]+=)/);
+}
+
+async function httpPost(url, bodyObj, cookie, opts = {}) {
+  const skipJar = Boolean(opts.skipSessionJar);
+  const effCookie = effectiveCookie(cookie, skipJar);
   const res = await fetch(url, {
     method: 'POST',
     headers: {
@@ -228,9 +284,15 @@ async function httpPost(url, bodyObj, cookie) {
       ...(effCookie ? { Cookie: effCookie } : {}),
     },
     body: new URLSearchParams(bodyObj).toString(),
+    signal: AbortSignal.timeout(opts.timeoutMs || 25_000),
   });
-  const setCookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
-  const gotMusicU = absorbSetCookies(setCookies);
+  const setCookies = extractSetCookies(res.headers);
+  const gotMusicU = skipJar
+    ? setCookies.some((raw) => {
+        const kv = String(raw).split(';')[0].trim();
+        return kv.startsWith('MUSIC_U=') && kv.length > 10;
+      })
+    : absorbSetCookies(setCookies);
   const text = await res.text();
   let parsed;
   try {
@@ -244,15 +306,15 @@ async function httpPost(url, bodyObj, cookie) {
   return parsed;
 }
 
-const weapiPost = (ep, data, cookie) => {
-  const eff = effectiveCookie(cookie);
+const weapiPost = (ep, data, cookie, opts) => {
+  const eff = effectiveCookie(cookie, Boolean(opts && opts.skipSessionJar));
   const csrf = encodeURIComponent(cookieValue(eff, '__csrf'));
   const url = `https://music.163.com/weapi/${ep}${csrf ? `?csrf_token=${csrf}` : ''}`;
-  return httpPost(url, weapi(data || {}, eff), cookie);
+  return httpPost(url, weapi(data || {}, eff), cookie, opts);
 };
 
-const plainPost = (ep, data, cookie) =>
-  httpPost('https://music.163.com/' + ep, data || {}, cookie);
+const plainPost = (ep, data, cookie, opts) =>
+  httpPost('https://music.163.com/' + ep, data || {}, cookie, opts);
 
 // ---------------------------------------------------------------------------
 // Zero-Dependency QR Code (Versions 1..10, EC Level L, Byte Mode) -> PNG Writer
@@ -268,7 +330,7 @@ const QR_V_SPECS = [
   [4, 80, 20, 1, 80, 0, 0, [6, 26]],
   [5, 108, 26, 1, 108, 0, 0, [6, 30]],
   [6, 136, 18, 2, 68, 0, 0, [6, 34]],
-  [7, 156, 20, 4, 39, 0, 0, [6, 22, 38]],
+  [7, 156, 20, 2, 78, 0, 0, [6, 22, 38]],
   [8, 194, 24, 2, 97, 0, 0, [6, 24, 42]],
   [9, 232, 30, 2, 116, 0, 0, [6, 26, 46]],
   [10, 274, 18, 2, 68, 2, 69, [6, 28, 50]],
@@ -644,22 +706,35 @@ async function probeAudioUrl(url, timeoutMs = 1800) {
 
 async function healCdnUrls(entries) {
   for (const fam of ['jd', 'ym']) {
-    const group = entries.filter((e) => e.url && !e.isLocal && cdnFamily(e.url) === fam);
-    if (!group.length) continue;
-    const sample = group[0].url;
-    if (await probeAudioUrl(sample)) continue;
-    const winner = await new Promise((resolve) => {
-      const hosts = CDN_FAMILIES[fam];
-      let left = hosts.length;
-      for (const h of hosts) {
-        probeAudioUrl(replaceHost(sample, h)).then((ok) => {
-          if (ok) resolve(h);
-          else if (--left === 0) resolve(null);
+    const byHost = new Map();
+    for (const e of entries) {
+      if (!e.url || e.isLocal || cdnFamily(e.url) !== fam) continue;
+      let host = '';
+      try { host = new URL(e.url).host; } catch { continue; }
+      if (!byHost.has(host)) byHost.set(host, []);
+      byHost.get(host).push(e);
+    }
+    let cachedWinner = null;
+    for (const [, group] of byHost) {
+      const sample = group[0].url;
+      if (await probeAudioUrl(sample)) continue;
+      if (!cachedWinner) {
+        cachedWinner = await new Promise((resolve) => {
+          const hosts = CDN_FAMILIES[fam];
+          let left = hosts.length;
+          let settled = false;
+          for (const h of hosts) {
+            probeAudioUrl(replaceHost(sample, h)).then((ok) => {
+              if (settled) return;
+              if (ok) { settled = true; resolve(h); }
+              else if (--left === 0) { settled = true; resolve(null); }
+            });
+          }
         });
       }
-    });
-    if (winner) {
-      for (const e of group) e.url = replaceHost(e.url, winner);
+      if (cachedWinner) {
+        for (const e of group) e.url = replaceHost(e.url, cachedWinner);
+      }
     }
   }
   return entries;
@@ -672,28 +747,51 @@ async function healCdnUrls(entries) {
 function connectMpv(sockPath, timeoutMs = 600) {
   return new Promise((resolve) => {
     const s = net.connect(sockPath);
+    let done = false;
+    const onConnect = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      s.removeListener('error', onError);
+      resolve(s);
+    };
+    const onError = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      s.removeListener('connect', onConnect);
+      s.destroy();
+      resolve(null);
+    };
     const t = setTimeout(() => {
+      if (done) return;
+      done = true;
+      s.removeListener('connect', onConnect);
+      s.removeListener('error', onError);
       s.destroy();
       resolve(null);
     }, timeoutMs);
-    s.once('connect', () => {
-      clearTimeout(t);
-      resolve(s);
-    });
-    s.once('error', () => {
-      clearTimeout(t);
-      s.destroy();
-      resolve(null);
-    });
+    s.once('connect', onConnect);
+    s.once('error', onError);
   });
 }
 
 function makeMpvClient(sock) {
   let buf = '';
   let seq = 0;
+  let closed = false;
   const pending = new Map();
+  sock.setEncoding('utf8');
+  const failAll = (reason) => {
+    if (closed) return;
+    closed = true;
+    for (const [, finish] of pending) finish({ __error: reason });
+    pending.clear();
+  };
+  sock.on('error', (err) => failAll(err?.message || 'socket error'));
+  sock.on('close', () => failAll('closed'));
   sock.on('data', (d) => {
-    buf += d.toString('utf8');
+    buf += d;
     let nl;
     while ((nl = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, nl);
@@ -717,6 +815,10 @@ function makeMpvClient(sock) {
   });
   const send = (command, timeoutMs = 4000) =>
     new Promise((resolve) => {
+      if (closed || sock.destroyed) {
+        resolve({ __error: 'closed' });
+        return;
+      }
       const rid = ++seq;
       const tm = setTimeout(() => {
         pending.delete(rid);
@@ -734,7 +836,13 @@ function makeMpvClient(sock) {
         resolve({ __error: err.message });
       }
     });
-  return { send, close: () => sock.end() };
+  return {
+    send,
+    close: () => {
+      failAll('closed');
+      try { sock.destroy(); } catch { /* ignore */ }
+    },
+  };
 }
 
 function acquireLockDir(lockDir) {
@@ -797,26 +905,37 @@ async function ensureMpv(stateDir, sockPath) {
     }
     const outFd = fs.openSync(logFile, 'a');
     let spawnErr = null;
-    const child = spawn(
-      mpvBinary,
-      [
-        '--idle=yes',
-        '--no-video',
-        '--force-window=no',
-        '--audio-display=no',
-        '--no-terminal',
-        '--prefetch-playlist=yes',
-        `--input-ipc-server=${sockPath}`,
-        '--volume=70',
-      ],
-      { detached: true, stdio: ['ignore', outFd, outFd], env: cleanEnvForMpv() }
-    );
-    child.on('error', (e) => { spawnErr = e; });
-    child.unref();
-    try { fs.closeSync(outFd); } catch { /* ignore */ }
+    let exitedCode = null;
+    try {
+      const child = spawn(
+        mpvBinary,
+        [
+          '--idle=yes',
+          '--no-video',
+          '--force-window=no',
+          '--audio-display=no',
+          '--no-terminal',
+          '--prefetch-playlist=yes',
+          '--loop-playlist=inf',
+          `--input-ipc-server=${sockPath}`,
+          '--volume=70',
+        ],
+        {
+          detached: true,
+          windowsHide: true,
+          stdio: ['ignore', outFd, outFd],
+          env: cleanEnvForMpv(),
+        }
+      );
+      child.on('error', (e) => { spawnErr = e; });
+      child.on('exit', (code) => { exitedCode = code ?? 1; });
+      child.unref();
+    } finally {
+      try { fs.closeSync(outFd); } catch { /* ignore */ }
+    }
 
     while (Date.now() < deadline) {
-      if (spawnErr) break;
+      if (spawnErr || exitedCode !== null) break;
       await sleep(220);
       sock = await connectMpv(sockPath, 300);
       if (sock) return makeMpvClient(sock);
@@ -850,16 +969,34 @@ async function withMpv(stateDir, sockPath, onlyIfRunning, fn) {
 // Domain Helpers & Song / Playlist / Login / Playback Actions
 // ---------------------------------------------------------------------------
 
-const song = (s) => ({
-  id: s.id,
-  name: s.name,
-  artist: (s.ar || s.artists || []).map((a) => a.name).join(' / '),
-  album: (s.al || s.album || {}).name || '',
-  ms: s.dt || s.duration || 0,
-  vip: s.fee === 1 || s.fee === 4,
-  cover: String(s.al?.picUrl || s.album?.picUrl || s.picUrl || ''),
-  ...(typeof s.liked === 'boolean' ? { liked: s.liked } : {}),
-});
+const song = (s, priv = null) => {
+  const ars = (s.ar || s.artists || []).filter(Boolean);
+  const al = s.al || s.album || {};
+  const alia = Array.isArray(s.alia) && s.alia.length ? s.alia : (Array.isArray(s.alias) ? s.alias : []);
+  const maxBr = priv?.maxBrLevel || '';
+  const level =
+    s.hr || maxBr === 'hires' || maxBr === 'jymaster' || maxBr === 'sky'
+      ? 'hires'
+      : s.sq || maxBr === 'lossless'
+        ? 'lossless'
+        : s.h || maxBr === 'exhigh'
+          ? 'exhigh'
+          : 'standard';
+  return {
+    id: s.id,
+    name: s.name || '',
+    artist: ars.map((a) => a.name).filter(Boolean).join(' / '),
+    artistId: ars[0]?.id || 0,
+    album: al.name || '',
+    albumId: al.id || 0,
+    subtitle: alia.filter(Boolean).join(' / '),
+    ms: s.dt || s.duration || 0,
+    vip: s.fee === 1 || s.fee === 4,
+    level,
+    cover: String(al.picUrl || s.picUrl || ''),
+    ...(typeof s.liked === 'boolean' ? { liked: s.liked } : {}),
+  };
+};
 
 async function songsByIds(ids, cookie) {
   if (!ids.length) return [];
@@ -870,27 +1007,34 @@ async function songsByIds(ids, cookie) {
   );
   const byId = new Map();
   for (const det of resList) {
-    for (const s of det.songs || []) byId.set(Number(s.id), song(s));
+    const privById = new Map((det.privileges || []).filter(Boolean).map((p) => [Number(p.id), p]));
+    for (const s of det.songs || []) {
+      if (s && s.id) byId.set(Number(s.id), song(s, privById.get(Number(s.id))));
+    }
   }
   return ids.map((id) => byId.get(Number(id))).filter(Boolean);
 }
 
 async function getUid(cookie) {
-  if (cachedUid && cookie === lastAuthCookie) return cachedUid;
+  const key = (cookie || '').trim();
+  if (cachedUid && key === cachedUidCookie) return cachedUid;
   const j = await weapiPost('w/nuser/account/get', {}, cookie);
-  const uid = j?.profile?.userId || j?.account?.id;
+  const uid = j?.profile?.userId;
   if (!uid) throw new Error('需要登录网易云账号（点击右上角「登录」）');
   cachedUid = Number(uid);
+  cachedUidCookie = key;
   return cachedUid;
 }
 
 async function getLikedPid(cookie) {
+  const key = (cookie || '').trim();
   const uid = await getUid(cookie);
-  if (cachedLikedPid) return cachedLikedPid;
+  if (cachedLikedPid && key === cachedLikedPidCookie) return cachedLikedPid;
   const j = await weapiPost('user/playlist', { uid, limit: 1000, offset: 0, includeVideo: true }, cookie);
   const p = (j.playlist || []).find((x) => x.specialType === 5) || (j.playlist || [])[0];
   if (!p) throw new Error('找不到「我喜欢的音乐」歌单');
   cachedLikedPid = p.id;
+  cachedLikedPidCookie = key;
   return cachedLikedPid;
 }
 
@@ -899,16 +1043,28 @@ function parseOpts(rest, defLimit) {
   const pos = [];
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
-    if (a === '--limit') o.limit = +rest[++i] || defLimit;
-    else if (a === '--offset') o.offset = +rest[++i] || 0;
-    else if (a === '--start') o.start = +rest[++i] || 1;
-    else if (a === '--unlike') o.unlike = true;
+    if (a === '--limit') {
+      const n = Number(rest[++i]);
+      o.limit = Number.isFinite(n) && n > 0 ? Math.floor(n) : defLimit;
+    } else if (a === '--offset') {
+      const n = Number(rest[++i]);
+      o.offset = Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+    } else if (a === '--start') {
+      const n = Number(rest[++i]);
+      o.start = Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1;
+    } else if (a === '--unlike') o.unlike = true;
     else if (a === '--quality') o.quality = String(rest[++i] || '');
     else if (a === '--cookie') o.cookie = String(rest[++i] || '');
     else if (a === '--dir') o.dir = String(rest[++i] || '');
     else pos.push(a);
   }
   return { o, pos };
+}
+
+function extractTargetId(raw) {
+  const s = String(raw || '').trim();
+  const m = s.match(/[?&#/]id=(\d+)/);
+  return m ? m[1] : s;
 }
 
 async function searchFirstId(kw, type, listKey, cookie) {
@@ -925,20 +1081,21 @@ async function searchFirstId(kw, type, listKey, cookie) {
   return list[0].id;
 }
 
-async function fetchStreamUrls(ids, level, stateDir, cookie) {
-  const dlMap = loadDownloadsMap(stateDir);
+async function fetchStreamUrls(ids, level, stateDir, cookie, ignoreLocal = false) {
+  const dlMap = ignoreLocal ? {} : loadDownloadsMap(stateDir);
   const byId = new Map();
   const remoteIds = [];
   for (const rawId of ids) {
     const key = String(rawId);
     const local = dlMap[key];
-    if (local && typeof local.file === 'string' && fs.existsSync(local.file)) {
+    if (!ignoreLocal && local && typeof local.file === 'string' && fs.existsSync(local.file)) {
       byId.set(Number(rawId), {
         id: Number(rawId),
         url: local.file,
         level: local.level || 'lossless',
         br: local.br || 0,
         isLocal: true,
+        trial: false,
       });
     } else {
       remoteIds.push(Number(rawId));
@@ -954,12 +1111,14 @@ async function fetchStreamUrls(ids, level, stateDir, cookie) {
     );
     for (const item of j.data || []) {
       if (item && item.url) {
+        const trial = Boolean(item.freeTrialInfo && typeof item.freeTrialInfo === 'object');
         byId.set(Number(item.id), {
           id: Number(item.id),
           url: item.url,
           level: item.level || level,
           br: item.br || 0,
           isLocal: false,
+          trial,
         });
       }
     }
@@ -991,8 +1150,11 @@ function armUrlKeepalive(stateDir, sockPath) {
   stopUrlKeepalive();
   urlsFetchedAt = Date.now();
   keepaliveTimer = setInterval(async () => {
+    if (keepaliveInFlight) return;
+    if (Date.now() - urlsFetchedAt < 240_000) return; // Refresh every 4 minutes
+    keepaliveInFlight = true;
     try {
-      if (Date.now() - urlsFetchedAt < 240_000) return; // Refresh every 4 minutes
+      const startGen = queueGen;
       const qFile = path.join(stateDir, 'queue.json');
       const m3uFile = path.join(stateDir, 'queue.m3u8');
       const qData = readJsonSafe(qFile, null);
@@ -1002,20 +1164,19 @@ function armUrlKeepalive(stateDir, sockPath) {
       }
       const cfgCookie = readConfig(stateDir).cookie || '';
       const quality = resolveQuality(stateDir);
-      const status = await withMpv(stateDir, sockPath, true, async (c) => {
-        const [idle, pos, playlist] = await Promise.all([
+      const preStatus = await withMpv(stateDir, sockPath, true, async (c) => {
+        const [idle, pos] = await Promise.all([
           c.send(['get_property', 'idle-active']),
           c.send(['get_property', 'playlist-pos']),
-          c.send(['get_property', 'playlist']),
         ]);
-        return { idle, pos, playlist };
+        return { idle, pos };
       });
-      if (!status || status.idle === true || !Array.isArray(status.playlist) || typeof status.pos !== 'number' || status.pos < 0) {
+      if (!preStatus || preStatus.idle === true || typeof preStatus.pos !== 'number' || preStatus.pos < 0) {
         return;
       }
       const ids = qData.songs.map((s) => Number(s.id));
       const urlMap = await fetchStreamUrls(ids, quality, stateDir, cfgCookie);
-      if (!urlMap.size) return;
+      if (!urlMap.size || queueGen !== startGen) return;
 
       const entries = qData.songs
         .map((s) => {
@@ -1024,36 +1185,59 @@ function armUrlKeepalive(stateDir, sockPath) {
         })
         .filter(Boolean);
       if (!entries.length) return;
-      fs.writeFileSync(m3uFile, buildM3uLines(entries), 'utf8');
-
       const byId = new Map(entries.map((e) => [String(e.song.id), e]));
-      const refreshEntry = (plItem) => {
-        const m = String(plItem.title || '').match(/\[#(\d+)\]/);
-        const hit = m && byId.get(m[1]);
-        const title = plItem.title || (hit ? `${hit.song.artist} - ${hit.song.name} [#${hit.song.id}]` : '');
-        return { title, url: hit ? hit.url : plItem.filename };
-      };
-      const before = status.playlist.slice(0, status.pos).map(refreshEntry);
-      const after = status.playlist.slice(status.pos + 1).map(refreshEntry);
-      if (before.length + after.length > 0) {
-        const tmpM3u = `${m3uFile}.reload.${process.pid}`;
-        fs.writeFileSync(
-          tmpM3u,
-          '#EXTM3U\n' + [...before, ...after].map((e) => `#EXTINF:-1,${e.title}\n${e.url}\n`).join(''),
-          'utf8'
-        );
-        await withMpv(stateDir, sockPath, true, async (c) => {
-          await c.send(['playlist-clear']);
-          await c.send(['loadlist', tmpM3u, 'append']);
-          for (let i = 0; i < before.length; i++) {
-            await c.send(['playlist-move', 1 + i, i]);
-          }
-        });
-        try { fs.rmSync(tmpM3u, { force: true }); } catch { /* ignore */ }
-      }
-      urlsFetchedAt = Date.now();
+
+      await serializePlayback(async () => {
+        if (queueGen !== startGen) return;
+        const refreshEntry = (plItem) => {
+          const m = String(plItem.title || '').match(/\[#(\d+)\]/);
+          const hit = m && byId.get(m[1]);
+          const title = plItem.title || (hit ? `${hit.song.artist} - ${hit.song.name} [#${hit.song.id}]` : '');
+          return { title, url: hit ? hit.url : plItem.filename };
+        };
+        const tmpM3u = `${m3uFile}.reload.${process.pid}.${++tmpFileSeq}`;
+        try {
+          await withMpv(stateDir, sockPath, true, async (c) => {
+            const [idle, pos, playlist, shuf] = await Promise.all([
+              c.send(['get_property', 'idle-active']),
+              c.send(['get_property', 'playlist-pos']),
+              c.send(['get_property', 'playlist']),
+              c.send(['get_property', 'shuffle']),
+            ]);
+            if (idle === true || !Array.isArray(playlist) || typeof pos !== 'number' || pos < 0 || pos >= playlist.length) {
+              return;
+            }
+            fs.writeFileSync(m3uFile, buildM3uLines(entries), 'utf8');
+            const before = playlist.slice(0, pos).map(refreshEntry);
+            const after = playlist.slice(pos + 1).map(refreshEntry);
+            if (before.length + after.length > 0) {
+              fs.writeFileSync(
+                tmpM3u,
+                '#EXTM3U\n' + [...before, ...after].map((e) => `#EXTINF:-1,${e.title}\n${e.url}\n`).join(''),
+                'utf8'
+              );
+              const wasShuf = shuf === true;
+              if (wasShuf) await c.send(['set_property', 'shuffle', false]);
+              try {
+                await c.send(['playlist-clear']);
+                await c.send(['loadlist', tmpM3u, 'append']);
+                for (let i = 0; i < before.length; i++) {
+                  await c.send(['playlist-move', 1 + i, i]);
+                }
+              } finally {
+                if (wasShuf) await c.send(['set_property', 'shuffle', true]);
+              }
+            }
+            urlsFetchedAt = Date.now();
+          });
+        } finally {
+          try { fs.rmSync(tmpM3u, { force: true }); } catch { /* ignore */ }
+        }
+      });
     } catch {
       // Retry silently on next 90s tick
+    } finally {
+      keepaliveInFlight = false;
     }
   }, 90_000);
   if (typeof keepaliveTimer.unref === 'function') keepaliveTimer.unref();
@@ -1062,6 +1246,7 @@ function armUrlKeepalive(stateDir, sockPath) {
 async function playSongIds(idList, start1Based, stateDir, sockPath, cookie) {
   const ids = idList.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0);
   if (!ids.length) throw new Error('没有可播放的歌曲 ID');
+  const myPlayGen = ++latestPlayGen;
   const reqIdx = Math.max(0, Math.min(ids.length - 1, (start1Based || 1) - 1));
   const targetId = ids[reqIdx];
   const quality = resolveQuality(stateDir);
@@ -1069,6 +1254,9 @@ async function playSongIds(idList, start1Based, stateDir, sockPath, cookie) {
     songsByIds(ids, cookie),
     fetchStreamUrls(ids, quality, stateDir, cookie),
   ]);
+  if (myPlayGen !== latestPlayGen) {
+    return { ok: true, superseded: true };
+  }
   const metaById = new Map(metaSongs.map((s) => [Number(s.id), s]));
   const playable = [];
   for (const id of ids) {
@@ -1088,66 +1276,99 @@ async function playSongIds(idList, start1Based, stateDir, sockPath, cookie) {
   let playIdx = playable.findIndex((e) => Number(e.song.id) === targetId);
   if (playIdx < 0) playIdx = Math.min(reqIdx, playable.length - 1);
 
-  ensureStateDir(stateDir);
-  const qFile = path.join(stateDir, 'queue.json');
-  const m3uFile = path.join(stateDir, 'queue.m3u8');
-  writeJsonAtomic(
-    qFile,
-    {
-      start: playIdx + 1,
-      skipped: ids.length - playable.length,
-      songs: playable.map((e) => e.song),
-    },
-    0o644
-  );
-  fs.writeFileSync(m3uFile, buildM3uLines(playable), 'utf8');
+  return serializePlayback(async () => {
+    if (myPlayGen !== latestPlayGen) {
+      return { ok: true, superseded: true };
+    }
+    queueGen++;
+    ensureStateDir(stateDir);
+    const qFile = path.join(stateDir, 'queue.json');
+    const m3uFile = path.join(stateDir, 'queue.m3u8');
+    writeJsonAtomic(
+      qFile,
+      {
+        start: playIdx + 1,
+        skipped: ids.length - playable.length,
+        songs: playable.map((e) => e.song),
+      },
+      0o644
+    );
+    fs.writeFileSync(m3uFile, buildM3uLines(playable), 'utf8');
 
-  await withMpv(stateDir, sockPath, false, async (c) => {
-    await c.send(['set_property', 'pause', true]);
-    const r = await c.send(['loadlist', m3uFile, 'replace']);
-    if (r && r.__error) throw new Error(`mpv 拒绝加载播放列表：${r.__error}`);
-    if (playIdx > 0) await c.send(['set_property', 'playlist-pos', playIdx]);
-    await c.send(['set_property', 'pause', false]);
-    await c.send(['set_property', 'prefetch-playlist', true]);
+    await withMpv(stateDir, sockPath, false, async (c) => {
+      const wasShuf = (await c.send(['get_property', 'shuffle'])) === true;
+      await c.send(['set_property', 'pause', true]);
+      if (wasShuf) await c.send(['set_property', 'shuffle', false]);
+      const r = await c.send(['loadlist', m3uFile, 'replace']);
+      if (r && r.__error) {
+        if (wasShuf) await c.send(['set_property', 'shuffle', true]);
+        throw new Error(`mpv 拒绝加载播放列表：${r.__error}`);
+      }
+      if (playIdx > 0) await c.send(['set_property', 'playlist-pos', playIdx]);
+      if (wasShuf) {
+        await c.send(['playlist-shuffle']);
+        const pl = await c.send(['get_property', 'playlist']);
+        const targetTag = `[#${playable[playIdx].song.id}]`;
+        if (Array.isArray(pl)) {
+          const idxAfter = pl.findIndex((it) => String(it?.title || '').includes(targetTag));
+          if (idxAfter >= 0) await c.send(['set_property', 'playlist-pos', idxAfter]);
+        }
+        await c.send(['set_property', 'shuffle', true]);
+      }
+      await c.send(['set_property', 'pause', false]);
+      await c.send(['set_property', 'prefetch-playlist', true]);
+    });
+    armUrlKeepalive(stateDir, sockPath);
+    return {
+      ok: true,
+      count: playable.length,
+      skipped: ids.length - playable.length,
+      start: playIdx + 1,
+      song: playable[playIdx].song,
+    };
   });
-  armUrlKeepalive(stateDir, sockPath);
-  return {
-    ok: true,
-    count: playable.length,
-    skipped: ids.length - playable.length,
-    start: playIdx + 1,
-    song: playable[playIdx].song,
-  };
 }
 
 async function playPodcastEpisode(progId, stateDir, sockPath, cookie) {
+  const myPlayGen = ++latestPlayGen;
   const j = await weapiPost('dj/program/detail', { id: Number(progId) }, cookie);
   const p = j?.program || {};
   const ms = p.mainSong || {};
   if (!ms.id) throw new Error(`找不到播客节目：${progId}`);
-  const s = { ...song(ms), programId: Number(progId), name: p.name || ms.name || '播客节目' };
+  const s = {
+    ...song(ms),
+    programId: Number(progId),
+    name: p.name || ms.name || '播客节目',
+    cover: String(p.coverUrl || ms.album?.picUrl || ''),
+  };
   const quality = resolveQuality(stateDir);
   const urlMap = await fetchStreamUrls([Number(ms.id)], quality, stateDir, cookie);
+  if (myPlayGen !== latestPlayGen) return { ok: true, superseded: true };
   const u = urlMap.get(Number(ms.id));
   if (!u || !u.url) throw new Error('该播客节目暂无可播放音频地址');
 
-  ensureStateDir(stateDir);
-  const qFile = path.join(stateDir, 'queue.json');
-  const m3uFile = path.join(stateDir, 'queue.m3u8');
-  const entries = [{ song: s, url: u.url }];
-  writeJsonAtomic(qFile, { start: 1, skipped: 0, songs: [s] }, 0o644);
-  fs.writeFileSync(m3uFile, buildM3uLines(entries), 'utf8');
+  return serializePlayback(async () => {
+    if (myPlayGen !== latestPlayGen) return { ok: true, superseded: true };
+    queueGen++;
+    ensureStateDir(stateDir);
+    const qFile = path.join(stateDir, 'queue.json');
+    const m3uFile = path.join(stateDir, 'queue.m3u8');
+    const entries = [{ song: s, url: u.url }];
+    writeJsonAtomic(qFile, { start: 1, skipped: 0, songs: [s] }, 0o644);
+    fs.writeFileSync(m3uFile, buildM3uLines(entries), 'utf8');
 
-  await withMpv(stateDir, sockPath, false, async (c) => {
-    await c.send(['set_property', 'pause', true]);
-    await c.send(['loadlist', m3uFile, 'replace']);
-    await c.send(['set_property', 'pause', false]);
+    await withMpv(stateDir, sockPath, false, async (c) => {
+      await c.send(['set_property', 'pause', true]);
+      const r = await c.send(['loadlist', m3uFile, 'replace']);
+      if (r && r.__error) throw new Error(`mpv 拒绝加载播客：${r.__error}`);
+      await c.send(['set_property', 'pause', false]);
+    });
+    armUrlKeepalive(stateDir, sockPath);
+    return { ok: true, count: 1, song: s };
   });
-  armUrlKeepalive(stateDir, sockPath);
-  return { ok: true, count: 1, song: s };
 }
 
-async function appendSongToQueue(idOrKw, stateDir, sockPath, cookie) {
+async function appendSongToQueue(idOrKw, stateDir, sockPath, cookie, insertIdx = -1) {
   let sid = /^\d+$/.test(String(idOrKw)) ? Number(idOrKw) : await searchFirstId(String(idOrKw), 1, 'songs', cookie);
   const quality = resolveQuality(stateDir);
   const [metaList, urlMap] = await Promise.all([
@@ -1158,25 +1379,119 @@ async function appendSongToQueue(idOrKw, stateDir, sockPath, cookie) {
   if (!u || !u.url) throw new Error('该歌曲暂无可播放地址（可能需要登录 VIP）');
   const s = { ...(metaList[0] || { id: sid, name: `曲目 #${sid}`, artist: '', album: '', ms: 240000 }), level: u.level || quality };
 
-  ensureStateDir(stateDir);
-  const qFile = path.join(stateDir, 'queue.json');
-  const m3uFile = path.join(stateDir, 'queue.m3u8');
-  const curQ = readJsonSafe(qFile, { start: 1, skipped: 0, songs: [] });
-  const songs = Array.isArray(curQ.songs) ? [...curQ.songs, s] : [s];
-  writeJsonAtomic(qFile, { ...curQ, songs }, 0o644);
-  const line = buildM3uLines([{ song: s, url: u.url }]).replace(/^#EXTM3U\n/, '');
-  fs.appendFileSync(m3uFile, (fs.existsSync(m3uFile) ? '' : '#EXTM3U\n') + line, 'utf8');
+  return serializePlayback(async () => {
+    queueGen++;
+    ensureStateDir(stateDir);
+    const qFile = path.join(stateDir, 'queue.json');
+    const m3uFile = path.join(stateDir, 'queue.m3u8');
+    const curQ = readJsonSafe(qFile, { start: 1, skipped: 0, songs: [] });
+    const prevSongs = Array.isArray(curQ.songs) ? [...curQ.songs] : [];
+    const line = buildM3uLines([{ song: s, url: u.url }]).replace(/^#EXTM3U\n/, '');
 
-  await withMpv(stateDir, sockPath, false, async (c) => {
-    const tmpSingle = `${m3uFile}.add.${process.pid}.${Date.now()}.m3u8`;
-    fs.writeFileSync(tmpSingle, '#EXTM3U\n' + line, 'utf8');
-    try {
-      await c.send(['loadlist', tmpSingle, 'append']);
-    } finally {
-      try { fs.rmSync(tmpSingle, { force: true }); } catch { /* ignore */ }
-    }
+    let finalIdx = prevSongs.length;
+    await withMpv(stateDir, sockPath, false, async (c) => {
+      const cntBefore = await c.send(['get_property', 'playlist-count']);
+      const tmpSingle = `${m3uFile}.add.${process.pid}.${Date.now()}.${++tmpFileSeq}.m3u8`;
+      fs.writeFileSync(tmpSingle, '#EXTM3U\n' + line, 'utf8');
+      try {
+        const r = await c.send(['loadlist', tmpSingle, 'append']);
+        if (r && r.__error) throw new Error(`mpv 加入队列失败：${r.__error}`);
+      } finally {
+        try { fs.rmSync(tmpSingle, { force: true }); } catch { /* ignore */ }
+      }
+      const cntAfter = await c.send(['get_property', 'playlist-count']);
+      const appendedAt = Number.isInteger(cntAfter) && cntAfter > 0 ? cntAfter - 1 : -1;
+      if (insertIdx >= 0 && appendedAt > 0) {
+        const clamped = Math.min(insertIdx, appendedAt);
+        if (clamped < appendedAt) {
+          await c.send(['playlist-move', appendedAt, clamped]);
+        }
+        finalIdx = clamped;
+      } else if (Number.isInteger(cntBefore) && cntBefore === 0 && prevSongs.length > 0) {
+        // Cold-started mpv only has this single appended track; keep queue.json aligned.
+        prevSongs.length = 0;
+        finalIdx = 0;
+      }
+    });
+
+    const insPos = insertIdx >= 0 ? Math.min(insertIdx, prevSongs.length) : prevSongs.length;
+    prevSongs.splice(insPos, 0, s);
+    writeJsonAtomic(qFile, { ...curQ, songs: prevSongs }, 0o644);
+    fs.appendFileSync(m3uFile, (fs.existsSync(m3uFile) ? '' : '#EXTM3U\n') + line, 'utf8');
+    if (prevSongs.length >= 2) armUrlKeepalive(stateDir, sockPath);
+    return { ok: true, song: s, count: prevSongs.length, index: finalIdx };
   });
-  return { ok: true, song: s, count: songs.length };
+}
+
+async function appendSongsToQueueBatch(idList, stateDir, sockPath, cookie) {
+  const ids = idList.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0);
+  if (!ids.length) return { ok: true, added: 0, skipped: 0, count: 0 };
+  const quality = resolveQuality(stateDir);
+  const [metaSongs, urlMap] = await Promise.all([
+    songsByIds(ids, cookie),
+    fetchStreamUrls(ids, quality, stateDir, cookie),
+  ]);
+  const metaById = new Map(metaSongs.map((s) => [Number(s.id), s]));
+  const playable = [];
+  for (const id of ids) {
+    const u = urlMap.get(id);
+    if (!u || !u.url) continue;
+    const s = metaById.get(id) || { id, name: `曲目 #${id}`, artist: '', album: '', ms: 240000, vip: false, cover: '' };
+    playable.push({ song: { ...s, level: u.level || quality }, url: u.url });
+  }
+  if (!playable.length) throw new Error('所选曲目暂无可播放地址（可能需要登录 VIP）');
+
+  return serializePlayback(async () => {
+    queueGen++;
+    ensureStateDir(stateDir);
+    const qFile = path.join(stateDir, 'queue.json');
+    const m3uFile = path.join(stateDir, 'queue.m3u8');
+    const curQ = readJsonSafe(qFile, { start: 1, skipped: 0, songs: [] });
+    const prevSongs = Array.isArray(curQ.songs) ? [...curQ.songs] : [];
+    const lines = buildM3uLines(playable).replace(/^#EXTM3U\n/, '');
+
+    await withMpv(stateDir, sockPath, false, async (c) => {
+      const cntBefore = await c.send(['get_property', 'playlist-count']);
+      const tmpBatch = `${m3uFile}.batch.${process.pid}.${Date.now()}.${++tmpFileSeq}.m3u8`;
+      fs.writeFileSync(tmpBatch, '#EXTM3U\n' + lines, 'utf8');
+      try {
+        const r = await c.send(['loadlist', tmpBatch, 'append']);
+        if (r && r.__error) throw new Error(`mpv 批量加入队列失败：${r.__error}`);
+      } finally {
+        try { fs.rmSync(tmpBatch, { force: true }); } catch { /* ignore */ }
+      }
+      if (Number.isInteger(cntBefore) && cntBefore === 0 && prevSongs.length > 0) {
+        prevSongs.length = 0;
+      }
+    });
+
+    const nextSongs = [...prevSongs, ...playable.map((e) => e.song)];
+    writeJsonAtomic(qFile, { ...curQ, songs: nextSongs }, 0o644);
+    fs.appendFileSync(m3uFile, (fs.existsSync(m3uFile) ? '' : '#EXTM3U\n') + lines, 'utf8');
+    if (nextSongs.length >= 2) armUrlKeepalive(stateDir, sockPath);
+    return { ok: true, added: playable.length, skipped: ids.length - playable.length, count: nextSongs.length };
+  });
+}
+
+function sanitizeFilenameBase(raw, fallback) {
+  let s = String(raw || '')
+    .replace(/[\x00-\x1f\x7f/\\:*?"<>|\r\n\t]+/g, ',')
+    .replace(/^\.+/, '')
+    .replace(/[. ]+$/, '')
+    .trim();
+  if (!s || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(s)) {
+    s = fallback;
+  }
+  // Cap UTF-8 byte length <= 180 so `<base>-<id>.flac.part.<pid>.<seq>` never hits ENAMETOOLONG (255).
+  let out = '';
+  let bytes = 0;
+  for (const ch of s) {
+    const b = Buffer.byteLength(ch, 'utf8');
+    if (bytes + b > 180) break;
+    out += ch;
+    bytes += b;
+  }
+  return out.replace(/[. ]+$/, '').trim() || fallback;
 }
 
 async function downloadLosslessSong(idOrKw, stateDir, explicitDownloadDir, cookie) {
@@ -1186,44 +1501,68 @@ async function downloadLosslessSong(idOrKw, stateDir, explicitDownloadDir, cooki
   const s = metaList[0];
 
   let picked = null;
+  let sawTrial = false;
   for (const lv of ['hires', 'lossless', 'exhigh', 'higher', 'standard']) {
-    const map = await fetchStreamUrls([sid], lv, stateDir, cookie);
+    const map = await fetchStreamUrls([sid], lv, stateDir, cookie, true);
     const hit = map.get(sid);
     if (hit && hit.url && !hit.isLocal) {
+      if (hit.trial) {
+        sawTrial = true;
+        continue;
+      }
       picked = hit;
       break;
     }
   }
   if (!picked || !picked.url) {
-    throw new Error(`《${s.name}》暂无可下载音源（可能需登录 VIP 账号）`);
+    throw new Error(
+      sawTrial
+        ? `《${s.name}》当前仅返回 30 秒 VIP 试听片段，已跳过下载（需登录 VIP 账号下载完整版）`
+        : `《${s.name}》暂无可下载音源（可能需登录 VIP 账号）`
+    );
   }
 
   const outDir = resolveDownloadDir(stateDir, explicitDownloadDir);
   fs.mkdirSync(outDir, { recursive: true });
-  const safeBase = `${s.artist || '未知歌手'} - ${s.name || sid}`
-    .replace(/[/\\:*?"<>|\r\n\t]+/g, ',')
-    .trim() || `song-${sid}`;
+  const safeBase = sanitizeFilenameBase(`${s.artist || '未知歌手'} - ${s.name || sid}`, `song-${sid}`);
 
   const res = await fetch(picked.url, {
     headers: { 'User-Agent': UA, Referer: 'https://music.163.com/' },
-    signal: AbortSignal.timeout(300_000),
+    signal: AbortSignal.timeout(170_000),
   });
   if (!res.ok) throw new Error(`下载失败（HTTP ${res.status}）`);
+  const ctype = (res.headers.get('content-type') || '').toLowerCase();
+  if (ctype.includes('text/html') || ctype.includes('application/json') || ctype.includes('text/plain')) {
+    throw new Error(`下载返回非音频内容（${ctype.split(';')[0]}）`);
+  }
   const buf = Buffer.from(await res.arrayBuffer());
   if (buf.length < 128) throw new Error('下载的音频文件为空');
 
-  let ext = 'mp3';
+  let ext = '';
   if (buf.subarray(0, 4).toString('ascii') === 'fLaC') ext = 'flac';
   else if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') ext = 'm4a';
   else if (buf.subarray(0, 4).toString('ascii') === 'OggS') ext = 'ogg';
   else if (buf.subarray(0, 3).toString('ascii') === 'ID3' || (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)) ext = 'mp3';
-
-  const finalPath = path.join(outDir, `${safeBase}.${ext}`);
-  const tmpPath = `${finalPath}.part.${process.pid}`;
-  fs.writeFileSync(tmpPath, buf);
-  fs.renameSync(tmpPath, finalPath);
+  else throw new Error('下载内容不是有效的音频格式');
 
   const dlMap = loadDownloadsMap(stateDir);
+  let finalPath = path.join(outDir, `${safeBase}.${ext}`);
+  // Prevent overwriting a different song ID that happens to share Artist - Name
+  const conflictingEntry = Object.entries(dlMap).find(
+    ([otherId, rec]) => otherId !== String(sid) && rec && rec.file === finalPath
+  );
+  if (conflictingEntry) {
+    finalPath = path.join(outDir, `${safeBase}-${sid}.${ext}`);
+  }
+  const tmpPath = `${finalPath}.part.${process.pid}.${++tmpFileSeq}`;
+  try {
+    fs.writeFileSync(tmpPath, buf);
+    fs.renameSync(tmpPath, finalPath);
+  } catch (err) {
+    try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
+
   const record = {
     id: sid,
     name: s.name,
@@ -1294,6 +1633,9 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
     const { o } = parseOpts(rest, 30);
     const uid = await getUid(cfgCookie);
     const j = await weapiPost('v1/play/record', { uid, type: 1 }, cfgCookie);
+    if (j.code && j.code !== 200) {
+      throw new Error(j.msg || j.message || `获取最近播放失败 (code=${j.code})`);
+    }
     const list = j.weekData || j.allData || [];
     const items = list.slice(o.offset, o.offset + o.limit).filter((x) => x.song).map((x) => ({ ...song(x.song), plays: x.playCount }));
     return { count: items.length, total: list.length, songs: items };
@@ -1303,8 +1645,13 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
     const want = Math.min(o.limit, 30);
     const seen = new Set();
     const out = [];
+    let lastCode = 200;
     for (let i = 0; i < 6 && out.length < want; i++) {
       const j = await weapiPost('radio/get', {}, cfgCookie);
+      lastCode = Number(j.code || 200);
+      if (lastCode !== 200 && !out.length) {
+        throw new Error(j.msg || j.message || (lastCode === 301 ? '需要登录网易云账号' : `私人漫游请求失败 (code=${lastCode})`));
+      }
       const batch = j.data || [];
       if (!batch.length) break;
       for (const s of batch) {
@@ -1327,32 +1674,41 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
   }
   if (cmd === 'playlist') {
     const { o, pos } = parseOpts(rest, 500);
-    const rawTarget = String(pos[0] || '').replace(/.*[?&#/]id=/, '');
+    const rawTarget = extractTargetId(pos[0]);
     const id = /^\d+$/.test(rawTarget) ? +rawTarget : await searchFirstId(rawTarget, 1000, 'playlists', cfgCookie);
     const j = await weapiPost('v6/playlist/detail', { id, n: o.limit, s: 8 }, cfgCookie);
     if (!j.playlist) throw new Error(`没有这个歌单：id=${id}`);
     const tracks = j.playlist.tracks || [];
-    let songs = tracks.slice(o.offset, o.offset + o.limit).map(song);
+    const privById = new Map((j.privileges || []).filter(Boolean).map((p) => [Number(p.id), p]));
+    let songs = tracks.slice(o.offset, o.offset + o.limit).map((s) => song(s, privById.get(Number(s.id))));
     if (Array.isArray(j.playlist.trackIds)) {
       const ids = j.playlist.trackIds.slice(o.offset, o.offset + o.limit).map((t) => t.id);
-      const byId = new Map(tracks.map((s) => [s.id, song(s)]));
+      const byId = new Map(tracks.map((s) => [s.id, song(s, privById.get(Number(s.id)))]));
       const missing = ids.filter((tid) => !byId.has(tid));
       for (const s of await songsByIds(missing, cfgCookie)) byId.set(s.id, s);
       songs = ids.map((tid) => byId.get(tid)).filter(Boolean);
     }
-    return { id: j.playlist.id, name: j.playlist.name, count: songs.length, total: j.playlist.trackCount ?? tracks.length, songs };
+    return {
+      id: j.playlist.id,
+      name: j.playlist.name,
+      description: j.playlist.description || '',
+      count: songs.length,
+      total: j.playlist.trackCount ?? tracks.length,
+      songs,
+    };
   }
   if (cmd === 'album') {
     const { o, pos } = parseOpts(rest, 200);
-    const rawTarget = String(pos[0] || '').replace(/.*[?&#/]id=/, '');
+    const rawTarget = extractTargetId(pos[0]);
     const id = /^\d+$/.test(rawTarget) ? +rawTarget : await searchFirstId(rawTarget, 10, 'albums', cfgCookie);
     const j = await weapiPost(`v1/album/${id}`, {}, cfgCookie);
-    const songs = (j.songs || []).slice(o.offset, o.offset + o.limit).map(song);
+    if (j.code && j.code !== 200) throw new Error(j.message || `获取专辑失败 (code=${j.code})`);
+    const songs = (j.songs || []).slice(o.offset, o.offset + o.limit).map((s) => song(s, s.privilege));
     return { id, album: j.album, name: j.album?.name || rawTarget, count: songs.length, total: j.album?.size ?? songs.length, songs };
   }
   if (cmd === 'artist') {
     const { o, pos } = parseOpts(rest, 50);
-    const rawTarget = String(pos[0] || '').replace(/.*[?&#/]id=/, '');
+    const rawTarget = extractTargetId(pos[0]);
     const id = /^\d+$/.test(rawTarget) ? +rawTarget : await searchFirstId(rawTarget, 100, 'artists', cfgCookie);
     let j = await weapiPost(`v1/artist/${id}`, {}, cfgCookie);
     let list = j.hotSongs || [];
@@ -1361,18 +1717,24 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
       j = await weapiPost('artist/top/song', { id }, cfgCookie);
       list = j.songs || [];
     }
-    const songs = list.slice(o.offset, o.offset + o.limit).map(song);
+    const songs = list.slice(o.offset, o.offset + o.limit).map((s) => song(s, s.privilege));
     return { id, name, count: songs.length, total: list.length, songs };
   }
   if (cmd === 'podcast') {
     const { o, pos } = parseOpts(rest, 30);
-    const rawTarget = String(pos[0] || '');
+    const rawTarget = extractTargetId(pos[0]);
     const id = /^\d+$/.test(rawTarget) ? +rawTarget : await searchFirstId(rawTarget, 1009, 'djRadios', cfgCookie);
     const j = await weapiPost('dj/program/byradio', { radioId: id, limit: o.limit, offset: o.offset, asc: false }, cfgCookie);
     const progs = j.programs || [];
     const songs = progs
       .filter((p) => p.mainSong && p.mainSong.id)
-      .map((p) => ({ ...song(p.mainSong), programId: p.id, program: p.name || '' }));
+      .map((p) => ({
+        ...song(p.mainSong),
+        name: p.name || p.mainSong.name || '播客节目',
+        cover: String(p.coverUrl || p.mainSong?.album?.picUrl || ''),
+        programId: p.id,
+        program: p.name || '',
+      }));
     return { id, name: progs[0]?.radio?.name || String(id), count: songs.length, total: j.count ?? progs.length, songs };
   }
   if (cmd === 'play-ids' && rest[0]) {
@@ -1392,16 +1754,20 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
       playlists: page.map((p) => ({
         id: p.id,
         name: p.name,
+        description: p.description || '',
         count: p.trackCount,
         cover: p.coverImgUrl || '',
+        specialType: p.specialType || 0,
         special: p.specialType || 0,
-        sub: p.subscribed === true,
+        userId: p.userId || 0,
+        sub: p.subscribed === true || (Boolean(uid) && Boolean(p.userId) && Number(p.userId) !== Number(uid)),
       })),
     };
   }
 
   // ---- Authentication: SMS, Built-in QR PNG, Cookie Paste & Setup ----
   if (cmd === 'sms-send') {
+    clearAuthFromSessionJar();
     const phone = String(rest[0] || '').trim();
     const j = await weapiPost(
       'sms/captcha/sent',
@@ -1414,15 +1780,16 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
     return { sent: true };
   }
   if (cmd === 'sms-login') {
+    clearAuthFromSessionJar();
     const phone = String(rest[0] || '').trim();
     const captcha = String(rest[1] || '').trim();
     const payload = { phone, countrycode: '86', captcha, rememberLogin: true };
     let j = await weapiPost('login/cellphone', payload, '');
-    let gotMusicU = Boolean(j.__gotMusicU || cookieValue(sessionJar, 'MUSIC_U'));
+    let gotMusicU = Boolean(j.code === 200 && j.__gotMusicU);
     if (!gotMusicU && RISK_CODES.has(Number(j.code))) {
       await weapiPost('login/cellphone/twice/used/confirm', {}, '');
       j = await weapiPost('login/cellphone', payload, '');
-      gotMusicU = Boolean(j.__gotMusicU || cookieValue(sessionJar, 'MUSIC_U'));
+      gotMusicU = Boolean(j.code === 200 && j.__gotMusicU);
     }
     if (!gotMusicU) {
       const msg = j.message || j.msg || `code=${j.code}`;
@@ -1433,10 +1800,13 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
     }
     updateConfig(stateDir, { cookie: sessionJar, phone });
     cachedUid = null;
+    cachedUidCookie = '';
     cachedLikedPid = null;
+    cachedLikedPidCookie = '';
     return { state: 'ok', cookie: sessionJar };
   }
   if (cmd === 'qr-start') {
+    clearAuthFromSessionJar();
     const pngOut = String(rest[0] || '').trim();
     const j = await weapiPost('login/qrcode/unikey', { type: 1, header: {} }, '');
     if (!j.unikey) throw new Error('未能获取登录二维码 key');
@@ -1462,11 +1832,13 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
       };
     }
     if (code === 803) {
-      const musicU = cookieValue(sessionJar, 'MUSIC_U');
+      const musicU = j.__gotMusicU ? cookieValue(sessionJar, 'MUSIC_U') : '';
       if (!musicU) return { state: 'error', code, message: '扫码完成但未收到登录凭证' };
       updateConfig(stateDir, { cookie: sessionJar });
       cachedUid = null;
+      cachedUidCookie = '';
       cachedLikedPid = null;
+      cachedLikedPidCookie = '';
       return { state: 'ok', code, cookie: sessionJar };
     }
     if (RISK_CODES.has(code)) {
@@ -1479,7 +1851,7 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
     return { state: 'error', code, message: j.message || `扫码异常 (code=${code})` };
   }
   if (cmd === 'cookie-login') {
-    const rawInput = String(rest[0] || '').trim();
+    const rawInput = String(rest[0] || '').replace(/[\r\n]+/g, ' ').trim();
     if (!rawInput) throw new Error('请粘贴包含 MUSIC_U 的 Cookie 内容');
     let normalized = rawInput.replace(/^Cookie:\s*/i, '').trim();
     if (!normalized.includes('=')) {
@@ -1488,16 +1860,19 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
     if (!cookieValue(normalized, 'MUSIC_U')) {
       throw new Error('未在输入中识别到 MUSIC_U 字段（格式如 MUSIC_U=xxx）');
     }
-    const check = await weapiPost('w/nuser/account/get', {}, normalized);
+    const merged = mergeCookieStrings(normalized);
+    const check = await weapiPost('w/nuser/account/get', {}, merged, { skipSessionJar: true });
     const prof = check?.profile;
     if (!prof || !prof.userId) {
       throw new Error('该 Cookie 无效或已过期，请从已登录的浏览器 music.163.com 重新复制');
     }
-    const merged = mergeCookieStrings(normalized);
+    clearAuthFromSessionJar();
     sessionJar = mergeCookieStrings(sessionJar, merged);
     updateConfig(stateDir, { cookie: merged });
     cachedUid = Number(prof.userId);
+    cachedUidCookie = merged;
     cachedLikedPid = null;
+    cachedLikedPidCookie = '';
     return {
       state: 'ok',
       uid: prof.userId,
@@ -1510,9 +1885,12 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
     const patch = {};
     if (o.cookie) {
       patch.cookie = o.cookie;
+      clearAuthFromSessionJar();
       sessionJar = mergeCookieStrings(sessionJar, o.cookie);
       cachedUid = null;
+      cachedUidCookie = '';
       cachedLikedPid = null;
+      cachedLikedPidCookie = '';
     }
     if (o.quality) patch.quality = o.quality;
     if (o.dir) patch.download_dir = o.dir;
@@ -1530,78 +1908,153 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
     return playPodcastEpisode(rest[0], stateDir, sockPath, cfgCookie);
   }
   if (cmd === 'player-add') {
-    return appendSongToQueue(rest[0], stateDir, sockPath, cfgCookie);
+    let insertIdx = -1;
+    const argsPos = [];
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--insert' && rest[i + 1] !== undefined) {
+        const n = Number(rest[++i]);
+        if (Number.isInteger(n) && n >= 0) insertIdx = n;
+      } else {
+        argsPos.push(rest[i]);
+      }
+    }
+    return appendSongToQueue(argsPos[0], stateDir, sockPath, cfgCookie, insertIdx);
+  }
+  if (cmd === 'player-add-ids') {
+    const ids = String(rest[0] || '').split(',');
+    return appendSongsToQueueBatch(ids, stateDir, sockPath, cfgCookie);
+  }
+  if (cmd === 'player-move') {
+    const fromIdx = Number(rest[0]);
+    const toIdx = Number(rest[1]);
+    if (!Number.isInteger(fromIdx) || !Number.isInteger(toIdx) || fromIdx < 0 || toIdx < 0) {
+      throw new Error('无效的队列移动索引');
+    }
+    return serializePlayback(async () => {
+      queueGen++;
+      const qFile = path.join(stateDir, 'queue.json');
+      const curQ = readJsonSafe(qFile, null);
+      if (curQ && Array.isArray(curQ.songs) && Math.max(fromIdx, toIdx) < curQ.songs.length && fromIdx !== toIdx) {
+        const songs = [...curQ.songs];
+        const [picked] = songs.splice(fromIdx, 1);
+        songs.splice(toIdx, 0, picked);
+        writeJsonAtomic(qFile, { ...curQ, songs }, 0o644);
+      }
+      await withMpv(stateDir, sockPath, true, async (c) => {
+        const mpvTgt = toIdx > fromIdx ? toIdx + 1 : toIdx;
+        await c.send(['playlist-move', fromIdx, mpvTgt]);
+      });
+      return { ok: true };
+    });
+  }
+  if (cmd === 'player-ops') {
+    const ops = JSON.parse(rest[0] || '[]');
+    if (!Array.isArray(ops)) return { ok: true };
+    return serializePlayback(async () => {
+      queueGen++;
+      await withMpv(stateDir, sockPath, true, async (c) => {
+        for (const op of ops) {
+          if (Array.isArray(op) && op.length) await c.send(op);
+        }
+      });
+      return { ok: true };
+    });
   }
   if (cmd === 'player-jump') {
     const idx0 = Math.max(0, (Number(rest[0]) || 1) - 1);
-    await withMpv(stateDir, sockPath, false, async (c) => {
-      const cnt = await c.send(['get_property', 'playlist-count']);
-      if (!Number.isInteger(cnt) || idx0 >= cnt) throw new Error('队列位置超出当前播放列表');
-      await c.send(['set_property', 'playlist-pos', idx0]);
-      await c.send(['set_property', 'pause', false]);
+    return serializePlayback(async () => {
+      await withMpv(stateDir, sockPath, true, async (c) => {
+        const cnt = await c.send(['get_property', 'playlist-count']);
+        if (!Number.isInteger(cnt) || idx0 >= cnt) throw new Error('队列位置超出当前播放列表');
+        await c.send(['set_property', 'playlist-pos', idx0]);
+        await c.send(['set_property', 'pause', false]);
+      });
+      return { ok: true };
     });
-    return { ok: true };
   }
   if (cmd === 'player-remove') {
     const idx0 = Math.max(0, (Number(rest[0]) || 1) - 1);
-    const qFile = path.join(stateDir, 'queue.json');
-    const curQ = readJsonSafe(qFile, null);
-    if (curQ && Array.isArray(curQ.songs)) {
-      const songs = curQ.songs.filter((_, i) => i !== idx0);
-      writeJsonAtomic(qFile, { ...curQ, songs }, 0o644);
-    }
-    await withMpv(stateDir, sockPath, true, async (c) => {
-      const [cnt, cur, paused] = await Promise.all([
-        c.send(['get_property', 'playlist-count']),
-        c.send(['get_property', 'playlist-pos']),
-        c.send(['get_property', 'pause']),
-      ]);
-      if (!Number.isInteger(cnt) || idx0 >= cnt) return;
-      if (idx0 === cur) {
-        if (cnt <= 1) {
-          await c.send(['stop']);
-          await c.send(['playlist-clear']);
-        } else {
-          await c.send(['set_property', 'playlist-pos', idx0 + 1 < cnt ? idx0 + 1 : idx0 - 1]);
-          await c.send(['playlist-remove', idx0]);
-          await c.send(['set_property', 'pause', paused === true]);
-        }
-      } else {
-        await c.send(['playlist-remove', idx0]);
+    return serializePlayback(async () => {
+      queueGen++;
+      const qFile = path.join(stateDir, 'queue.json');
+      const curQ = readJsonSafe(qFile, null);
+      if (curQ && Array.isArray(curQ.songs)) {
+        const songs = curQ.songs.filter((_, i) => i !== idx0);
+        writeJsonAtomic(qFile, { ...curQ, songs }, 0o644);
       }
+      await withMpv(stateDir, sockPath, true, async (c) => {
+        const [cnt, cur, paused] = await Promise.all([
+          c.send(['get_property', 'playlist-count']),
+          c.send(['get_property', 'playlist-pos']),
+          c.send(['get_property', 'pause']),
+        ]);
+        if (!Number.isInteger(cnt) || idx0 >= cnt) return;
+        if (idx0 === cur) {
+          if (cnt <= 1) {
+            await c.send(['stop']);
+            await c.send(['playlist-clear']);
+          } else {
+            await c.send(['set_property', 'playlist-pos', idx0 + 1 < cnt ? idx0 + 1 : idx0 - 1]);
+            await c.send(['playlist-remove', idx0]);
+            await c.send(['set_property', 'pause', paused === true]);
+          }
+        } else {
+          await c.send(['playlist-remove', idx0]);
+        }
+      });
+      return { ok: true };
     });
-    return { ok: true };
   }
   if (cmd === 'player-clear') {
-    stopUrlKeepalive();
-    const qFile = path.join(stateDir, 'queue.json');
-    if (fs.existsSync(qFile)) writeJsonAtomic(qFile, { start: 1, skipped: 0, songs: [] }, 0o644);
-    await withMpv(stateDir, sockPath, true, async (c) => {
-      await c.send(['stop']);
-      await c.send(['playlist-clear']);
+    return serializePlayback(async () => {
+      queueGen++;
+      latestPlayGen++;
+      stopUrlKeepalive();
+      const qFile = path.join(stateDir, 'queue.json');
+      if (fs.existsSync(qFile)) writeJsonAtomic(qFile, { start: 1, skipped: 0, songs: [] }, 0o644);
+      await withMpv(stateDir, sockPath, true, async (c) => {
+        await c.send(['stop']);
+        await c.send(['playlist-clear']);
+      });
+      return { ok: true };
     });
-    return { ok: true };
   }
   if (cmd === 'player-ctl') {
     const sub = rest[0];
     const arg = rest[1];
-    const onlyLive = ['pause', 'stop'].includes(sub);
+    const onlyLive = ['pause', 'stop', 'volume', 'speed', 'af', 'shuffle', 'repeat', 'seek'].includes(sub);
     await withMpv(stateDir, sockPath, onlyLive, async (c) => {
       if (sub === 'pause') await c.send(['set_property', 'pause', true]);
+      else if (sub === 'stop') await c.send(['stop']);
       else if (sub === 'resume') await c.send(['set_property', 'pause', false]);
       else if (sub === 'toggle') {
         const cur = await c.send(['get_property', 'pause']);
-        await c.send(['set_property', 'pause', !cur]);
-      } else if (sub === 'next') await c.send(['playlist-next', 'force']);
-      else if (sub === 'prev') await c.send(['playlist-prev', 'force']);
-      else if (sub === 'seek') await c.send(['seek', Number(arg) || 0, rest[2] || 'relative']);
-      else if (sub === 'volume') await c.send(['set_property', 'volume', Number(arg) || 70]);
-      else if (sub === 'speed') await c.send(['set_property', 'speed', Number(arg) || 1.0]);
-      else if (sub === 'af') await c.send(['set_property', 'af', String(arg || '')]);
+        if (!cur || !cur.__error) await c.send(['set_property', 'pause', !(cur === true)]);
+      } else if (sub === 'next') {
+        await c.send(['playlist-next', 'weak']);
+        await c.send(['set_property', 'pause', false]);
+      } else if (sub === 'prev') {
+        await c.send(['playlist-prev', 'weak']);
+        await c.send(['set_property', 'pause', false]);
+      } else if (sub === 'seek') {
+        const v = Number(arg);
+        await c.send(['seek', Number.isFinite(v) ? v : 0, rest[2] || 'relative']);
+      } else if (sub === 'volume') {
+        const v = Number(arg);
+        await c.send(['set_property', 'volume', Number.isFinite(v) ? v : 70]);
+      } else if (sub === 'speed') {
+        const v = Number(arg);
+        await c.send(['set_property', 'speed', Number.isFinite(v) && v > 0 ? v : 1.0]);
+      } else if (sub === 'af') await c.send(['set_property', 'af', String(arg || '')]);
       else if (sub === 'shuffle') {
         const want = arg === 'on';
+        if (want) {
+          await c.send(['set_property', 'loop-file', 'no']);
+          await c.send(['set_property', 'loop-playlist', 'inf']);
+        }
         const cur = await c.send(['get_property', 'shuffle']);
-        if (Boolean(cur) !== want) {
+        const curBool = (cur && cur.__error) ? !want : Boolean(cur);
+        if (curBool !== want) {
           await c.send([want ? 'playlist-shuffle' : 'playlist-unshuffle']);
           await c.send(['set_property', 'shuffle', want]);
         }
@@ -1614,14 +2067,21 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
     return { ok: true };
   }
   if (cmd === 'player-status') {
-    const props = await withMpv(stateDir, sockPath, true, async (c) => {
+    const rawProps = await withMpv(stateDir, sockPath, true, async (c) => {
       const names = [
         'idle-active', 'pause', 'time-pos', 'duration', 'volume',
         'playlist-pos', 'speed', 'loop-file', 'loop-playlist', 'shuffle',
+        'media-title',
       ];
       return Promise.all(names.map((n) => c.send(['get_property', n], 450)));
     });
-    return { active: Array.isArray(props), props: props || null };
+    if (!Array.isArray(rawProps)) return { active: false, props: null };
+    const isErr = (v) => Boolean(v && typeof v === 'object' && '__error' in v);
+    if (isErr(rawProps[0]) || isErr(rawProps[1])) {
+      return { active: false, props: null };
+    }
+    const props = rawProps.map((v) => (isErr(v) ? null : v));
+    return { active: true, props };
   }
   if (cmd === 'downloads-list') {
     return listLiveDownloads(stateDir);
@@ -1631,6 +2091,15 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
   }
 
   throw new Error(`Unsupported worker command: ${cmd}`);
+}
+
+let inFlight = 0;
+let stdinClosed = false;
+function maybeExitOnDrain() {
+  if (stdinClosed && inFlight === 0) {
+    stopUrlKeepalive();
+    process.exit(0);
+  }
 }
 
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -1647,15 +2116,20 @@ rl.on('line', (line) => {
   const dlDir = req.downloadDir || '';
   const sock = req.mpvSock || resolveMpvSock(stDir);
   if (req.mpvBin && typeof req.mpvBin === 'string') mpvBinary = req.mpvBin;
+  inFlight++;
   dispatch(Array.isArray(req.args) ? req.args : [], String(req.cookie || ''), stDir, dlDir, sock)
     .then((data) => {
       process.stdout.write(JSON.stringify({ id, ok: true, data }) + '\n');
     })
     .catch((err) => {
       process.stdout.write(JSON.stringify({ id, ok: false, error: err?.message || String(err) }) + '\n');
+    })
+    .finally(() => {
+      inFlight--;
+      maybeExitOnDrain();
     });
 });
 rl.on('close', () => {
-  stopUrlKeepalive();
-  process.exit(0);
+  stdinClosed = true;
+  maybeExitOnDrain();
 });

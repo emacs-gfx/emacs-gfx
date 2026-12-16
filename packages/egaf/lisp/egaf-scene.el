@@ -46,6 +46,7 @@ visible whenever content overflows; `never' disables scrollbars."
   (key-to-gid (make-hash-table :test #'equal))
   (id-to-item (make-hash-table :test #'equal))
   (live-items (make-hash-table :test #'eql))
+  (patched-items (make-hash-table :test #'eql))
   (live-groups (make-hash-table :test #'eql))
   (visited-items-scratch (make-hash-table :test #'eql))
   (visited-groups-scratch (make-hash-table :test #'eql))
@@ -99,15 +100,49 @@ visible whenever content overflows; `never' disables scrollbars."
         (puthash key gid (egaf--scene-key-to-gid scene))
         gid)))
 
+(defun egaf--scene-reapply-patch (scene id op)
+  "Re-apply active compositor overrides onto declarative OP for item ID.
+Preserves O(1) `egaf-scene-patch-item' state (such as 60 FPS rotation or EQ bar
+heights) across unrelated `egaf--scene-flush' commits.  Any overridden property
+whose declarative baseline changed since the patch was recorded yields to OP."
+  (let ((patched (egaf--scene-patched-items scene)))
+    (if (zerop (hash-table-count patched))
+        op
+      (let ((rec (gethash id patched)))
+        (if (or (null rec) (not (eq (car op) (caar rec))))
+            op
+          (let* ((base-pl (nthcdr 2 (car rec)))
+                 (cur-pl (nthcdr 2 op))
+                 (overrides (cdr rec))
+                 (anchor-b (plist-get overrides :anchor-bottom))
+                 (kept nil)
+                 (p overrides))
+            (while p
+              (let ((k (car p))
+                    (v (cadr p)))
+                (unless (eq k :anchor-bottom)
+                  (when (equal (plist-get cur-pl k) (plist-get base-pl k))
+                    (setq kept (plist-put kept k v))))
+                (setq p (cddr p))))
+            (when (and anchor-b (plist-member kept :h))
+              (setq kept (plist-put kept :anchor-bottom t)))
+            (if kept
+                (progn
+                  (puthash id (cons op kept) patched)
+                  (egaf--scene-patch-op op kept))
+              (remhash id patched)
+              op)))))))
+
 (defun egaf--scene-emit-item (scene ops-cell visited-items op)
   "Diff item OP against SCENE's live table; push onto OPS-CELL if changed."
   (let* ((id (cadr op))
+         (eff-op (egaf--scene-reapply-patch scene id op))
          (live (egaf--scene-live-items scene))
          (prev (gethash id live)))
     (puthash id t visited-items)
-    (unless (equal prev op)
-      (puthash id op live)
-      (push op (car ops-cell)))))
+    (unless (equal prev eff-op)
+      (puthash id eff-op live)
+      (push eff-op (car ops-cell)))))
 
 (defun egaf--scene-emit-group (scene ops-cell visited-groups op)
   "Diff group OP against SCENE's live table; push onto OPS-CELL if changed."
@@ -2139,6 +2174,7 @@ commits the full scene cleanly to the new `egfx-canvas'."
       (clrhash sb-tms))
     (clrhash (egaf--scene-id-to-item scene))
     (clrhash (egaf--scene-live-items scene))
+    (clrhash (egaf--scene-patched-items scene))
     (clrhash (egaf--scene-live-groups scene))
     (clrhash (egaf--scene-visited-items-scratch scene))
     (clrhash (egaf--scene-visited-groups-scratch scene))
@@ -2200,6 +2236,7 @@ commits the full scene cleanly to the new `egfx-canvas'."
                  (egaf--scene-live-items scene))
         (dolist (id stale-items)
           (remhash id (egaf--scene-live-items scene))
+          (remhash id (egaf--scene-patched-items scene))
           (push (list :remove id) (car ops-cell)))
         (maphash (lambda (gid _op)
                    (unless (gethash gid visited-groups)
@@ -2254,13 +2291,28 @@ Supports `:anchor-bottom t' alongside `:h' to keep the item's bottom edge fixed.
           (setq plist (plist-put plist :y (+ old-y (- old-h new-h)))))))
     (nconc head plist)))
 
+(defun egaf--scene-merge-patch-overrides (existing overrides)
+  "Merge compositor OVERRIDES plist into EXISTING override plist."
+  (let ((out (copy-sequence existing))
+        (p overrides))
+    (when (and (plist-member overrides :h)
+               (not (plist-member overrides :anchor-bottom)))
+      (setq out (plist-put out :anchor-bottom nil)))
+    (while p
+      (setq out (plist-put out (car p) (cadr p))
+            p (cddr p)))
+    out))
+
 (defun egaf--scene-patch-batch (scene canvas patches)
   "Apply O(1) compositor PATCHES directly to retained GPU items in SCENE.
-Each element of PATCHES is `(NODE-ID :PROP VAL ...)'.  Updates `live-items'
-and dispatches a single `egfx-scene-apply' with zero reconcile or layout."
+Each element of PATCHES is `(NODE-ID :PROP VAL ...)'.  Updates `live-items',
+records active overrides so unrelated `egaf--scene-flush' commits do not snap
+patched properties back to stale cached-tree values, and dispatches a single
+`egfx-scene-apply' with zero reconcile or layout."
   (when (and scene canvas (egfx-live-p canvas) patches)
     (let ((id-map (egaf--scene-id-to-item scene))
           (live (egaf--scene-live-items scene))
+          (patched (egaf--scene-patched-items scene))
           (ops nil))
       (dolist (entry patches)
         (let* ((node-id (car entry))
@@ -2268,7 +2320,11 @@ and dispatches a single `egfx-scene-apply' with zero reconcile or layout."
                (item-id (and node-id (gethash node-id id-map)))
                (prev (and item-id (gethash item-id live))))
           (when (and prev overrides)
-            (let ((next (egaf--scene-patch-op prev overrides)))
+            (let* ((rec (gethash item-id patched))
+                   (base-op (if rec (car rec) prev))
+                   (merged (egaf--scene-merge-patch-overrides (cdr rec) overrides))
+                   (next (egaf--scene-patch-op base-op merged)))
+              (puthash item-id (cons base-op merged) patched)
               (unless (equal prev next)
                 (puthash item-id next live)
                 (push next ops))))))

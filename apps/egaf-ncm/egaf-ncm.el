@@ -2,8 +2,8 @@
 
 ;; Copyright (C) 2026 Kinney Zhang
 ;; Author: Kinney Zhang <kinneyzhang666@gmail.com>
-;; Version: 0.1.6
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.11") (egaf "0.1.11"))
+;; Version: 0.1.7
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.11") (egaf "0.1.12"))
 ;; Keywords: multimedia, applications, ui, egaf
 
 ;;; Commentary:
@@ -380,6 +380,11 @@ Defaults to `emacs' (follow active Emacs theme); also supports
   (egaf-set-style app :palette (egaf-ncm-ui-palette egaf-ncm-theme))
   (egaf-ncm-api-load-home (egaf-untracked (egaf-get app :client)) app))
 
+(defun egaf-ncm--on-mount-sidebar (app)
+  "Hydrate lightweight local queue and live playback status for sidebar APP."
+  (egaf-set-style app :palette (egaf-ncm-ui-palette egaf-ncm-theme))
+  (egaf-ncm-api-hydrate-local (egaf-untracked (egaf-get app :client)) app))
+
 (defun egaf-ncm--on-unmount (app)
   "Cancel all in-flight subprocesses when APP unmounts."
   (egaf-ncm-api-cancel-all (egaf-untracked (egaf-get app :client))))
@@ -401,7 +406,9 @@ Defaults to `emacs' (follow active Emacs theme); also supports
   "Dismiss topmost NetEase popover, drawer, lyrics overlay, or multi-select."
   (cond
    ((egaf-untracked (egaf-get app :search-popover-open))
-    (egaf-set app :search-popover-open nil) t)
+    (egaf-set app :search-popover-open nil)
+    (egaf-focus app nil)
+    t)
    ((egaf-untracked (egaf-get app :comments-open))
     (egaf-batch
       (egaf-set app :comments-open nil)
@@ -438,13 +445,25 @@ Defaults to `emacs' (follow active Emacs theme); also supports
                                                 a (plist-get s :id)))))
    (cons "c"   (lambda (a)
                  (if (egaf-untracked (egaf-get a :comments-open))
-                     (egaf-set a :comments-open nil)
+                     (egaf-batch
+                       (egaf-set a :comments-open nil)
+                       (egaf-set a :comment-reply-target nil))
                    (when-let* ((s (egaf-untracked (egaf-get a :current-song))))
+                     (egaf-set a :queue-open nil)
                      (egaf-ncm-api-load-comments
                       (egaf-untracked (egaf-get a :client)) a s)))))
-   (cons "u"   (lambda (a) (egaf-update a :queue-open #'not)))
+   (cons "u"   (lambda (a)
+                 (let ((open (not (egaf-untracked (egaf-get a :queue-open)))))
+                   (egaf-batch
+                     (when open
+                       (egaf-set a :comments-open nil)
+                       (egaf-set a :comment-reply-target nil))
+                     (egaf-set a :queue-open open)))))
    (cons "/"   (lambda (a)
-                 (egaf-set a :search-popover-open t)
+                 (egaf-batch
+                   (when (egaf-untracked (egaf-get a :lyrics-open))
+                     (egaf-set a :lyrics-open nil))
+                   (egaf-set a :search-popover-open t))
                  (egaf-focus a 'ncm-search-input)))
    (cons "t"   #'egaf-ncm--cycle-theme)
    (cons "g"   (lambda (a)
@@ -480,17 +499,32 @@ Defaults to `emacs' (follow active Emacs theme); also supports
               :fn #'egaf-ncm--poll)
   :shortcuts (egaf-ncm--shortcuts))
 
+(defun egaf-ncm--sidebar-shortcuts ()
+  "Return compact keyboard shortcuts alist for `egaf-ncm-sidebar'."
+  (list
+   (cons "SPC" (lambda (a) (egaf-ncm-api-toggle-play (egaf-untracked (egaf-get a :client)) a)))
+   (cons "["   (lambda (a) (egaf-ncm-api-seek-relative (egaf-untracked (egaf-get a :client)) a -5.0)))
+   (cons "]"   (lambda (a) (egaf-ncm-api-seek-relative (egaf-untracked (egaf-get a :client)) a 5.0)))
+   (cons "-"   (lambda (a) (egaf-ncm-api-adjust-volume (egaf-untracked (egaf-get a :client)) a -5)))
+   (cons "="   (lambda (a) (egaf-ncm-api-adjust-volume (egaf-untracked (egaf-get a :client)) a 5)))
+   (cons "+"   (lambda (a) (egaf-ncm-api-adjust-volume (egaf-untracked (egaf-get a :client)) a 5)))
+   (cons "n"   (lambda (a) (egaf-ncm-api-step (egaf-untracked (egaf-get a :client)) a 1)))
+   (cons "p"   (lambda (a) (egaf-ncm-api-step (egaf-untracked (egaf-get a :client)) a -1)))
+   (cons "t"   #'egaf-ncm--cycle-theme)))
+
 (egaf-defapp egaf-ncm-sidebar
   :doc "Toggle the compact docked NetEase Cloud Music mini-player sidebar."
   :buffer "*egaf-ncm-sidebar*"
   :side 'right :side-width 36 :toggle t
   :palette (egaf-ncm-ui-palette egaf-ncm-theme)
+  :keymap egaf-ncm-map
   :state #'egaf-ncm--initial-state
   :render #'egaf-ncm-ui-render-sidebar
-  :on-mount #'egaf-ncm--on-mount
+  :on-mount #'egaf-ncm--on-mount-sidebar
   :on-unmount #'egaf-ncm--on-unmount
   :on-escape #'egaf-ncm--on-escape
-  :poll (list :interval egaf-ncm-poll-interval :immediate nil :fn #'egaf-ncm--poll))
+  :poll (list :interval egaf-ncm-poll-interval :immediate nil :fn #'egaf-ncm--poll)
+  :shortcuts (egaf-ncm--sidebar-shortcuts))
 
 (provide 'egaf-ncm)
 ;;; egaf-ncm.el ends here

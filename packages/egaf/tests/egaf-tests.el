@@ -3132,5 +3132,76 @@ and cleans up buffer hooks and pending timers on unmount."
     (should (equal (egaf--popup-opaque-color "white") "white"))
     (should-not (egaf--popup-opaque-color nil "#ffffff"))))
 
+(ert-deftest egaf-test-scene-patch-persists-across-flush ()
+  "Compositor patches survive unrelated scene flushes and yield to declarative changes."
+  (let ((buf (generate-new-buffer "*egaf-test-patch-persist*"))
+        (tmp-img (make-temp-file "egaf-patch-img-" nil ".png")))
+    (unwind-protect
+        (progn
+          (with-temp-file tmp-img (insert "png"))
+          (let* ((app (egaf-mount
+                       :buffer buf :backend 'mock :width 400 :height 260
+                       :state (list :tick 0 :rot 0.0 :bar-h 12.0 :show t)
+                       :render (lambda (a _s vw vh)
+                                 (let ((tick (egaf-get a :tick 0))
+                                       (rot (egaf-get a :rot 0.0))
+                                       (bh (egaf-get a :bar-h 12.0))
+                                       (show (egaf-get a :show t)))
+                                   (egaf-vstack :width vw :height vh :padding 12.0 :gap 8.0
+                                     (egaf-text (format "Tick %d" tick) :id 'pt-tick :size 12.0)
+                                     (when show
+                                       (egaf-hstack :gap 12.0 :align 'end :height 100.0
+                                         (egaf-image tmp-img :id 'pt-disc :width 80.0 :height 80.0
+                                                     :radius 40.0 :rotation rot)
+                                         (egaf-box :id 'pt-bar :width 4.0 :height bh :bg "#ff0000"))))))))
+                 (sc (egaf-app-scene app))
+                 (cv (egaf-app-canvas app)))
+            (unwind-protect
+                (let* ((disc-id (gethash 'pt-disc (egaf--scene-id-to-item sc)))
+                       (bar-id (gethash 'pt-bar (egaf--scene-id-to-item sc)))
+                       (orig-bar (gethash bar-id (egaf--scene-live-items sc)))
+                       (orig-bottom (+ (plist-get (cddr orig-bar) :y)
+                                       (plist-get (cddr orig-bar) :h)))
+                       (emitted-disc-ops nil))
+                  (should disc-id)
+                  (should bar-id)
+                  ;; 1. Patch rotation and anchor-bottom height via O(1) compositor fast path.
+                  (should (= (egaf-scene-patch-item app 'pt-disc :rotation 142.5) 1))
+                  (should (= (egaf-scene-patch-item app 'pt-bar :h 24.0 :anchor-bottom t) 1))
+                  ;; 2. Unrelated state flush (`:tick') must NOT snap `:rotation' or `:h' back!
+                  (cl-letf (((symbol-function 'egfx-scene-apply)
+                             (lambda (_cv ops)
+                               (dolist (op ops)
+                                 (when (and (eq (car op) :image) (eql (cadr op) disc-id))
+                                   (push op emitted-disc-ops)))
+                               t)))
+                    (egaf-set app :tick 1)
+                    (egaf-set app :tick 2)
+                    (egaf-refresh app))
+                  ;; Zero redundant image ops sent for unchanged patched disc!
+                  (should (null emitted-disc-ops))
+                  (should (= (plist-get (cddr (gethash disc-id (egaf--scene-live-items sc))) :rotation) 142.5))
+                  (let ((bar-op (gethash bar-id (egaf--scene-live-items sc))))
+                    (should (= (plist-get (cddr bar-op) :h) 24.0))
+                    (should (< (abs (- (+ (plist-get (cddr bar-op) :y) 24.0) orig-bottom)) 0.01)))
+                  ;; 3. Viewport resize preserves active rotation & re-anchors bar to new layout!
+                  (egfx-configure cv :width 520 :height 300)
+                  (should (= (plist-get (cddr (gethash disc-id (egaf--scene-live-items sc))) :rotation) 142.5))
+                  (should (= (plist-get (cddr (gethash bar-id (egaf--scene-live-items sc))) :h) 24.0))
+                  ;; 4. Declarative prop change (`:rot' / `:bar-h') cleanly overrides & retires patch.
+                  (egaf-set app :rot 142.5)
+                  (egaf-set app :bar-h 6.0)
+                  (should-not (gethash disc-id (egaf--scene-patched-items sc)))
+                  (should-not (gethash bar-id (egaf--scene-patched-items sc)))
+                  (should (= (plist-get (cddr (gethash bar-id (egaf--scene-live-items sc))) :h) 6.0))
+                  ;; 5. Re-patching then unmounting removes stale patch records cleanly.
+                  (egaf-scene-patch-item app 'pt-disc :rotation 200.0)
+                  (should (gethash disc-id (egaf--scene-patched-items sc)))
+                  (egaf-set app :show nil)
+                  (should-not (gethash disc-id (egaf--scene-patched-items sc))))
+              (egaf-unmount app))))
+      (ignore-errors (delete-file tmp-img))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

@@ -942,5 +942,189 @@ RPC path with zero `Invalid time specification' errors."
       (when (process-live-p dummy-proc)
         (ignore-errors (delete-process dummy-proc))))))
 
+(ert-deftest egaf-ncm-test-audit-regressions ()
+  "Verify vinyl rotation persistence, compact sidebar rows, 900px/860px layout,
+empty-name safety, playlist description preservation, YRC parens, cache policy,
+comments DOM user-name, ambient frame-0, and shuffle media-title sync."
+  (let ((egfx-default-backend 'mock)
+        (egaf-motion-enabled nil))
+    ;; 1. Pure API regressions: YRC parens, cache policy, shuffle media-title match
+    (let ((yrc (egaf-ncm-api-parse-yrc
+                "[5000,4000](5000,1500,0)你好(Yeah)(6500,1500,0)世界")))
+      (should (= (length yrc) 1))
+      (should (= (length (nth 2 (car yrc))) 2))
+      (should (equal (nth 2 (nth 0 (nth 2 (car yrc)))) "你好(Yeah)"))
+      (should (equal (nth 2 (nth 1 (nth 2 (car yrc)))) "世界")))
+    (should (equal (egaf-ncm-api--cache-policy '("raw" "artist/sublist" "{}")) 30.0))
+    (should (eq (egaf-ncm-api--cache-policy '("raw" "artist/sub" "{}")) 'invalidate))
+    (should (eq (egaf-ncm-api--cache-policy '("raw" "song/order/update" "{}")) 'invalidate))
+    (should-not (egaf-ncm-api--cache-policy '("qr-check" "abc")))
+    (should (equal (egaf-ncm-ui--quality-tag "standard") "标准"))
+    (should (equal (egaf-ncm-ui--speed-label 1.25 nil 'flat) "1.25x"))
+    (save-window-excursion
+      (let* ((buf (egaf-ncm))
+             (app (and buf (egaf-buffer-app buf)))
+             (cv (and app (egaf-canvas-of app)))
+             (cl (and app (egaf-untracked (egaf-get app :client))))
+             (sb-buf nil)
+             (sb-app nil))
+        (unwind-protect
+            (progn
+              (should (egaf-live-p app))
+              ;; 2. Vinyl cover `:rotation' patch survives `:pos-sec' flushes with 0 snap-backs!
+              (let ((tmp-cov (make-temp-file "egaf-ncm-cov-" nil ".png")))
+                (unwind-protect
+                    (progn
+                      (egfx-configure cv :width 1280 :height 820)
+                      (egaf-batch
+                        (egaf-set app :current-song
+                                  (plist-put (copy-sequence (egaf-get app :current-song))
+                                             :cover-lg tmp-cov))
+                        (egaf-set app :play-state 'playing)
+                        (egaf-set app :lyrics-open t))
+                      (egaf-refresh app)
+                      (should (egaf-scene-patch-item app 'ncm-vinyl-cover-img :rotation 42.5))
+                      (let* ((snaps nil)
+                             (adv (lambda (_c ops)
+                                    (dolist (op ops)
+                                      (when (and (eq (car op) :image)
+                                                 (equal (plist-get (cddr op) :file) tmp-cov))
+                                        (push (plist-get (cddr op) :rotation) snaps))))))
+                        (advice-add 'egfx-scene-apply :before adv)
+                        (unwind-protect
+                            (dotimes (i 5)
+                              (egaf-set app :pos-sec (+ 12.0 (* i 0.5))))
+                          (advice-remove 'egfx-scene-apply adv))
+                        ;; Zero snap-back ops resetting vinyl rotation to nil or 0.0!
+                        (should-not (cl-some (lambda (r) (or (null r) (< (abs (float r)) 0.1))) snaps))))
+                  (ignore-errors (delete-file tmp-cov))))
+              ;; 3. `/` shortcut closes lyrics overlay before opening search popover; ESC blurs & closes
+              (should (egaf-dispatch-key app "/"))
+              (should-not (egaf-get app :lyrics-open))
+              (should (egaf-get app :search-popover-open))
+              (should (egaf-dismiss-or-escape app))
+              (when (egaf-get app :search-popover-open)
+                (should (egaf-dismiss-or-escape app)))
+              (should-not (egaf-get app :search-popover-open))
+              ;; 4. Desktop player bar 900/960/1050px zero right-edge overflow + Podcast 860px hero fit
+              (dolist (vw '(900 960 1050 1280))
+                (egfx-configure cv :width vw :height 760)
+                (egaf-ncm-test--assert-no-overlap
+                 app
+                 '(ncm-vinyl-btn ncm-like-btn ncm-prev-btn ncm-play-btn ncm-next-btn
+                                 ncm-repeat-btn ncm-speed-btn ncm-quality-btn
+                                 ncm-comment-btn ncm-lyric-btn ncm-queue-btn ncm-mute-btn)
+                 vw))
+              (egaf-ncm-test--click app 'ncm-sidebar-podcast)
+              (egfx-configure cv :width 860 :height 760)
+              (let ((hr (egaf-layout-rect app 'ncm-pod-hot-hero)))
+                (should hr)
+                (should (> (nth 3 hr) 186.0))
+                (let* ((hlb (egaf-lbox-find (egaf-app-lbox app) 'ncm-pod-hot-hero))
+                       (hbot (+ (nth 1 hr) (nth 3 hr))))
+                  (should hlb)
+                  (dolist (ch (egaf-lbox-children hlb))
+                    (should (<= (+ (egaf-lbox-abs-y ch) (egaf-lbox-h ch)) (+ hbot 1.5))))))
+              ;; 5. Empty nickname & empty artist name render cleanly without args-out-of-range
+              (egfx-configure cv :width 1280 :height 820)
+              (egaf-batch
+                (egaf-set app :account '(:uid 1 :nickname ""))
+                (egaf-set app :artists (list (list :id 999 :name "" :music-size 0 :cover nil))))
+              (egaf-ncm-ui--select-nav app 'featured)
+              (egaf-set app :featured-tab 'artists)
+              (egaf-refresh app)
+              (should (egaf-layout-rect app 'ncm-account-btn))
+              ;; 6. `:detail-filter' clears on navigation & playlist `:description' preserved on edit
+              (egaf-batch
+                (egaf-set app :my-playlists
+                          (list (list :id 50101 :name "深夜写代码精选"
+                                      :description "真正歌单简介"
+                                      :track-count 18 :sub nil :special-type 0)))
+                (egaf-set app :nav 'detail)
+                (egaf-set app :detail-filter "水星")
+                (egaf-set app :detail
+                          (list :kind 'playlist :id 50101
+                                :title "深夜写代码精选"
+                                :description "真正歌单简介"
+                                :subtitle "18 首歌曲 · 播放 1.2万"
+                                :songs (egaf-ncm-api--mock-songs))))
+              (egaf-ncm-test--click app 'ncm-edit-pl-btn)
+              (should (equal (egaf-get app :edit-pl-desc) "真正歌单简介"))
+              (egaf-ncm-test--click app 'ncm-edit-pl-cancel)
+              (egaf-focus app nil)
+              (egaf-ncm-ui--select-nav app 'home)
+              (should (equal (egaf-get app :detail-filter) ""))
+              ;; 7. Comments Text-DOM uses `:user-name', and Queue/Comments drawers stay mutually exclusive
+              (let ((egaf-dom-sync-delay 0.0))
+                (egaf-ncm-ui--open-comments app (car (egaf-ncm-api--mock-songs)))
+                (egaf-dom-ensure-synced app)
+                (let* ((c-items (egaf-dom-items 'comments app))
+                       (c-dom (plist-get (egaf-node-props (nth 1 (egaf-ncm-dom-comments-nodes app))) :dom))
+                       (fmt-fn (plist-get c-dom :format-item))
+                       (act-fn (plist-get c-dom :on-activate)))
+                  (should (consp c-items))
+                  (should (string-search "@林间听风" (funcall fmt-fn (car c-items) 0)))
+                  (funcall act-fn (car c-items) (plist-get (car c-items) :id) 0)
+                  (should (equal (plist-get (egaf-get app :comment-reply-target) :user) "林间听风")))
+                (egaf-focus app nil)
+                (should (egaf-dispatch-key app "u"))
+                (should (egaf-get app :queue-open))
+                (should-not (egaf-get app :comments-open))
+                (should-not (egaf-get app :comment-reply-target))
+                (egaf-set app :queue-open nil))
+              ;; 8. FM Play button resumes paused current FM song without restarting at 0s
+              (egaf-ncm-ui--select-nav app 'fm)
+              (let ((fm0 (car (or (egaf-get app :fm-songs) (egaf-get app :new-songs)))))
+                (should fm0)
+                (egaf-batch
+                  (egaf-set app :current-song fm0)
+                  (egaf-set app :play-state 'paused)
+                  (egaf-set app :pos-sec 45.0))
+                (egaf-ncm-test--click app 'ncm-fm-play-btn)
+                (should (eq (egaf-get app :play-state) 'playing))
+                (should (>= (egaf-get app :pos-sec) 44.0)))
+              ;; 9. Shuffle `media-title' `[#<id>]' matches exact track even when playlist-pos is 0
+              (let* ((songs (egaf-ncm-api--mock-songs))
+                     (s2 (nth 2 songs))
+                     (props (vector nil nil nil 15.0 200.0 70.0 0 1.0 "no" "inf" t
+                                    (format "%s [#%s]" (plist-get s2 :name) (plist-get s2 :id))))
+                     (seen (make-vector 12 t)))
+                (cl-letf (((symbol-function 'egaf-ncm-api-read-local-queue) (lambda () songs)))
+                  (egaf-ncm-api--apply-mpv-props cl app props seen)
+                  (should (equal (plist-get (egaf-get app :current-song) :id)
+                                 (plist-get s2 :id)))
+                  (should (egaf-get app :shuffle))))
+              ;; 10. Compact sidebar (`*egaf-ncm-sidebar*`): 28px rows, 0px gap, artist capped <= 88px
+              (setq sb-buf (egaf-ncm-sidebar)
+                    sb-app (and sb-buf (egaf-buffer-app sb-buf)))
+              (should (egaf-live-p sb-app))
+              (egfx-configure (egaf-canvas-of sb-app) :width 300 :height 760)
+              (egaf-set sb-app :queue
+                        (list (list :id 1 :name "缘生恨 (沈鱼落雁)"
+                                    :artist "尚辰 / 张飞女士曲线救店超长歌手名测试"
+                                    :ms 210000 :duration-str "03:30")
+                              (list :id 2 :name "只若初见" :artist "张德伊玲"
+                                    :ms 240000 :duration-str "04:00")))
+              (egaf-refresh sb-app)
+              (let ((r0 (egaf-layout-rect sb-app 'ncm-sb-row-0))
+                    (r1 (egaf-layout-rect sb-app 'ncm-sb-row-1))
+                    (lb0 (egaf-lbox-find (egaf-app-lbox sb-app) 'ncm-sb-row-0)))
+                (should r0)
+                (should r1)
+                (should (= (nth 3 r0) 28.0))
+                (should (< (abs (- (nth 1 r1) (+ (nth 1 r0) (nth 3 r0)))) 0.5))
+                (should (= (length (egaf-lbox-children lb0)) 2))
+                (let ((title-w (egaf-lbox-w (nth 0 (egaf-lbox-children lb0))))
+                      (artist-w (egaf-lbox-w (nth 1 (egaf-lbox-children lb0)))))
+                  (should (<= artist-w 88.5))
+                  (should (>= title-w 120.0))))
+              ;; Sidebar supports playback shortcuts directly
+              (should (egaf-dispatch-key sb-app "SPC"))
+              (should (eq (egaf-get sb-app :play-state) 'playing)))
+          (when (and sb-app (egaf-live-p sb-app)) (egaf-unmount sb-app))
+          (when (buffer-live-p sb-buf) (kill-buffer sb-buf))
+          (when (and app (egaf-live-p app)) (egaf-unmount app))
+          (when (buffer-live-p buf) (kill-buffer buf)))))))
+
 (provide 'egaf-ncm-tests)
 ;;; egaf-ncm-tests.el ends here

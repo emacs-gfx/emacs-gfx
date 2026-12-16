@@ -211,7 +211,7 @@ and zero ASCII `|' pipes or title truncation."
        client app playlist-id deleted-songs do-rollback))
     (when added-objs
       (egaf-ncm-api-playlist-add-songs
-       client app playlist-id playlist-name added-objs))
+       client app playlist-id playlist-name added-objs do-rollback))
     (when (plist-get diff :reordered)
       (egaf-ncm-api-playlist-reorder-songs
        client app playlist-id
@@ -322,7 +322,9 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
         (if special
             (egaf-ncm-api-notify app "系统「我喜欢的音乐」歌单名称不可修改" 'warning 2.0)
           (when (not (string-empty-p clean-nm))
-            (egaf-ncm-api-update-playlist client app pid clean-nm "")))))
+            (egaf-ncm-api-update-playlist
+             client app pid clean-nm
+             (or (plist-get pl :description) (plist-get pl :desc) ""))))))
     ;; 3. Delete removed playlists (with confirmation)
     (let ((deletable (cl-remove-if
                       (lambda (d)
@@ -392,7 +394,7 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
               :dom-editable nil
               :dom-format-row fmt))))))
 
-(defun egaf-ncm-dom-collection-header-nodes (app kind det-id title subtitle
+(defun egaf-ncm-dom-collection-header-nodes (app kind det-id title desc
                                                      owned-pl-p deletable-pl-p
                                                      sub-pl-p hero-cover songs)
   "Return zero-layout `egaf-dom-node' fields for collection metadata editing."
@@ -407,11 +409,13 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
         :on-commit
         (lambda (new-title _rb)
           (let* ((det (egaf-untracked (egaf-get app :detail)))
-                 (cur-desc (or (plist-get det :subtitle) subtitle "")))
+                 (cur-desc (if (plist-member det :description)
+                               (or (plist-get det :description) "")
+                             (or desc ""))))
             (egaf-ncm-api-update-playlist cl app det-id new-title cur-desc))))
        (egaf-dom-node
         :role 'field :field :playlist-desc :label "Description"
-        :value (or subtitle "") :editable t
+        :value (or desc "") :editable t
         :on-commit
         (lambda (new-desc _rb)
           (let* ((det (egaf-untracked (egaf-get app :detail)))
@@ -433,16 +437,19 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
                (list :title title :cover hero-cover :songs songs))))))))
      (t nil))))
 
-(defun egaf-ncm-dom-lyrics-nodes (app)
-  "Return zero-layout `egaf-dom-node' descriptors for the Full-Screen Lyrics view."
+(defun egaf-ncm-dom-lyrics-nodes (app &optional act-idx)
+  "Return zero-layout `egaf-dom-node' descriptors for the Full-Screen Lyrics view.
+When ACT-IDX is provided, avoids subscribing the caller directly to `:pos-sec'."
   (let* ((cl (egaf-untracked (egaf-get app :client)))
          (song (egaf-get app :current-song))
          (lines (egaf-get app :lyric-lines))
          (trans (egaf-get app :lyric-trans))
          (show-trans (egaf-get app :show-lyric-trans))
          (off (float (or (egaf-get app :lyric-offset) 0.0)))
-         (pos (+ (float (or (egaf-get app :pos-sec) 0.0)) off))
-         (act-i (max 0 (egaf-ncm-api-active-lyric-index lines pos)))
+         (act-i (if (integerp act-idx)
+                    act-idx
+                  (let ((pos (+ (float (or (egaf-get app :pos-sec) 0.0)) off)))
+                    (egaf-ncm-api-active-lyric-index lines pos))))
          (items (cl-loop for ln in lines for li from 0
                          for sec = (car ln)
                          for txt = (cdr ln)
@@ -466,6 +473,8 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
       (lambda (new-val _rb)
         (let ((parsed (string-to-number (string-trim new-val))))
           (egaf-set app :lyric-offset (max -15.0 (min 15.0 (float parsed))))
+          (egaf-set app :last-lyric-scroll-idx -1)
+          (egaf-ncm-api-sync-lyric-scroll app)
           (egaf-ncm-api-notify
            app (format "歌词时间轴偏移：%+.1fs" (egaf-untracked (egaf-get app :lyric-offset)))
            'info 1.6))))
@@ -475,7 +484,7 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
       :title (format "滚动歌词 · %s" (or (plist-get song :name) ""))
       :items items
       :get-id (lambda (it _i) (plist-get it :id))
-      :selected-id act-i
+      :selected-id (when (and (integerp act-i) (>= act-i 0)) act-i)
       :scroll-id 'ncm-lrc-scroll
       :item-height 46.0
       :editable nil
@@ -531,18 +540,18 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
       (lambda (c _i)
         (format "%s@%s [♥ %d · %s]: %s"
                 (if (plist-get c :hot-p) "[热评] " "")
-                (or (plist-get c :user) "乐迷")
+                (or (plist-get c :user-name) (plist-get c :user) "乐迷")
                 (or (plist-get c :liked-count) 0)
                 (or (plist-get c :time-str) "")
                 (or (plist-get c :content) "")))
       :on-activate
       (lambda (c _id _idx)
-        (egaf-set app :comment-reply-target
-                  (list :id (plist-get c :id) :user (plist-get c :user)))
-        (egaf-ncm-api-notify
-         app (format "已选择回复 @%s（C-x C-q 填写 New Reply 提交）"
-                     (or (plist-get c :user) "乐迷"))
-         'info 2.0))))))
+        (let ((uname (or (plist-get c :user-name) (plist-get c :user) "乐迷")))
+          (egaf-set app :comment-reply-target
+                    (list :id (plist-get c :id) :user uname))
+          (egaf-ncm-api-notify
+           app (format "已选择回复 @%s（C-x C-q 填写 New Reply 提交）" uname)
+           'info 2.0)))))))
 
 (defun egaf-ncm-dom-background-nodes (app)
   "Return always-available Text-DOM nodes (`queue' and `my-playlists') for APP.

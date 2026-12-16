@@ -139,7 +139,53 @@
     ("hires"    "Hi-Res")
     ("lossless" "无损")
     ("sq"       "SQ")
+    ("standard" "标准")
     (_          "HQ")))
+
+(defun egaf-ncm-ui--initial-char (str fallback)
+  "Return the first character of STR, or FALLBACK when STR is nil/empty."
+  (if (and (stringp str) (> (length str) 0))
+      (substring str 0 1)
+    fallback))
+
+(defun egaf-ncm-ui--truncate (str max-len)
+  "Truncate STR to MAX-LEN characters with ellipsis when needed."
+  (let ((s (or str "")))
+    (if (> (length s) max-len)
+        (concat (substring s 0 (max 1 (1- max-len))) "…")
+      s)))
+
+(defun egaf-ncm-ui--toggle-mute (app)
+  "Toggle mute on APP while remembering the previous non-zero volume."
+  (let* ((cl (egaf-ncm-ui--client app))
+         (cur (float (or (egaf-untracked (egaf-get app :volume)) 70.0))))
+    (if (<= cur 0.5)
+        (let ((prev (egaf-untracked (egaf-get app :pre-mute-volume))))
+          (egaf-ncm-api-set-volume
+           cl app (if (and (numberp prev) (> prev 0.5)) (float prev) 70.0)))
+      (egaf-set app :pre-mute-volume cur)
+      (egaf-ncm-api-set-volume cl app 0.0))))
+
+(defun egaf-ncm-ui--toggle-queue (app)
+  "Toggle right-hand Play Queue drawer on APP, dismissing Comments if open."
+  (let ((open (not (egaf-untracked (egaf-get app :queue-open)))))
+    (egaf-batch
+      (when open
+        (egaf-set app :comments-open nil)
+        (egaf-set app :comment-reply-target nil))
+      (egaf-set app :queue-open open))))
+
+(defun egaf-ncm-ui--playlist-description (det pl-entry subtitle)
+  "Return real playlist description without falling back to synthetic track counts."
+  (cond
+   ((and det (plist-member det :description))
+    (or (plist-get det :description) ""))
+   ((and pl-entry (plist-member pl-entry :description))
+    (or (plist-get pl-entry :description) ""))
+   ((and (stringp subtitle)
+         (not (string-match-p "\\`[0-9]+ 首歌曲" subtitle)))
+    subtitle)
+   (t "")))
 
 ;;;; Navigation & Action Helpers
 
@@ -190,14 +236,16 @@
     (egaf-set app :nav nav)
     (egaf-set app :multi-select-on nil)
     (egaf-set app :selected-song-ids nil)
-    (egaf-set app :detail-scrolled (> sy 72.0))
+    (egaf-set app :detail-filter "")
+    (egaf-set app :detail-scrolled (and (> sy 120.0)
+                                        (> (length (plist-get det :songs)) 12)))
     (when det (egaf-set app :detail det))
     (when (eq nav 'detail)
       (egaf-set app :artist-albums albs)
       (egaf-set app :artist-desc adesc)
       (egaf-set app :artist-followed afol)
       (egaf-set app :detail-tab (or dtab 'songs)))
-    (when (and sid (> sy 0.0))
+    (when sid
       (if (egaf-ncm-api--mock-p)
           (egaf-scroll-to app sid sy nil)
         (run-at-time 0.03 nil
@@ -209,7 +257,8 @@
   "Navigate APP to VIEW, push snapshot onto back stack, and clear forward stack."
   (let ((cur (egaf-untracked (egaf-get app :nav)))
         (hist (egaf-untracked (egaf-get app :history)))
-        (snap (egaf-ncm-ui--nav-snapshot app)))
+        (snap (egaf-ncm-ui--nav-snapshot app))
+        (dest-sid (egaf-ncm-ui--active-scroll-id view)))
     (unless (and (equal cur view) (not keep-detail))
       (egaf-batch
         (when (and cur (or (not (equal cur view)) keep-detail))
@@ -218,8 +267,11 @@
         (egaf-set app :search-popover-open nil)
         (egaf-set app :multi-select-on nil)
         (egaf-set app :selected-song-ids nil)
+        (egaf-set app :detail-filter "")
         (egaf-set app :detail-scrolled nil)
-        (egaf-set app :nav view)))))
+        (egaf-set app :nav view))
+      (when dest-sid
+        (egaf-scroll-to app dest-sid 0.0 nil)))))
 
 (defun egaf-ncm-ui--go-back (app)
   "Pop previous snapshot from back stack and push current onto forward stack."
@@ -304,7 +356,11 @@
 (defun egaf-ncm-ui--open-comments (app song)
   "Open slide-over Comments drawer for SONG."
   (when (and song (plist-get song :id))
-    (egaf-ncm-api-load-comments (egaf-ncm-ui--client app) app song nil)))
+    (let ((prev (egaf-untracked (egaf-get app :comments-song))))
+      (egaf-set app :queue-open nil)
+      (unless (and prev (egaf-ncm-ui--id-equal (plist-get prev :id) (plist-get song :id)))
+        (egaf-scroll-to app 'ncm-cmt-scroll 0.0 nil))
+      (egaf-ncm-api-load-comments (egaf-ncm-ui--client app) app song nil))))
 
 (defun egaf-ncm-ui--run-search (app query)
   "Submit QUERY to NetEase search, record history, and dismiss search popover."
@@ -520,7 +576,7 @@
       (let* ((until (plist-get sleep :until))
              (rem (max 1 (ceiling (/ (max 0.0 (- (or until (float-time)) (float-time))) 60.0)))))
         (format "%dm" rem)))
-     (sp-mod (format "%.2gx" sp))
+     (sp-mod (format "%.3gx" sp))
      (eq-mod (egaf-ncm-api-eq-label eq-preset))
      (t "音效"))))
 
@@ -571,7 +627,7 @@
                        '(recent "最近播放" :icon clock)
                        (list 'downloads "本地与下载" :icon 'download
                              :badge (when (consp dls) (length dls)))))
-           (when (consp created-pls)
+           (when (or (consp created-pls) (egaf-get app :account))
              (list :title (format "创建的歌单 %d" (length created-pls))
                    :right create-btn
                    :items
@@ -583,6 +639,8 @@
                            (cl-subseq created-pls 0 (min 10 (length created-pls))))))
            (when (consp sub-pls)
              (list :title (format "收藏的歌单 %d" (length sub-pls))
+                   :right (unless (or (consp created-pls) (egaf-get app :account))
+                            create-btn)
                    :items
                    (mapcar (lambda (p)
                              (list (cons 'pl (plist-get p :id))
@@ -755,11 +813,11 @@
         (egaf-avatar (and acct (plist-get acct :avatar))
                      :size 28.0 :style st
                      :fallback-text (if acct
-                                        (substring (plist-get acct :nickname) 0 1)
+                                        (egaf-ncm-ui--initial-char
+                                         (plist-get acct :nickname) "云")
                                       "云")
-                     :bg (if acct (or (egaf-style-get st :warning) "#D97706")
-                           (egaf-ncm-ui--accent st))
-                     :fg (if acct "#ffffff" (egaf-ncm-ui--accent-fg st)))
+                     :bg (egaf-ncm-ui--pill-bg st)
+                     :fg (egaf-ncm-ui--accent-fg st))
         (unless compact
           (egaf-text (if acct (plist-get acct :nickname) "登录")
                      :size 12.5 :weight 'medium
@@ -817,10 +875,11 @@
             :stroke "#0A0C12" :line-width 1.5 :fill-under "#0A0C12")))))
 
 (egaf-defcomponent egaf-ncm-ui--banner-carousel (&key app banners b-idx cur-b
-                                                          playlists cl bento-h bento-ar)
+                                                          playlists cl bento-h bento-ar arrow-top)
   "Hero banner carousel with hover-revealed prev/next arrows that stay visible."
   (let* ((hov-sig (egaf-use-signal :hov nil))
          (is-hov (egaf-sig-get hov-sig))
+         (atop (float (or arrow-top (if bento-h 66.0 48.0))))
          (on-hov (lambda (ev)
                    (let ((enter (eq (plist-get ev :type) 'hover-enter)))
                      (unless (eq enter (egaf-sig-peek hov-sig))
@@ -837,11 +896,13 @@
                    (let ((tid (plist-get cur-b :target-id))
                          (tt (plist-get cur-b :target-type)))
                      (cond
-                      ((and (equal tt 1) tid (> tid 0))
-                       (egaf-ncm-api-play-songs
-                        cl app (list (list :id tid :name (or (plist-get cur-b :title) "推荐单曲")
-                                           :artist "精选" :ms 240000)) 0))
-                      ((and (equal tt 1000) tid (> tid 0))
+                      ((and (equal tt 1) (numberp tid) (> tid 0))
+                       (egaf-ncm-api-play-query cl app tid))
+                      ((and (equal tt 10) (numberp tid) (> tid 0))
+                       (egaf-ncm-ui--open-album
+                        app (list :id tid :name (or (plist-get cur-b :title) "精选专辑")
+                                  :cover (plist-get cur-b :image))))
+                      ((and (equal tt 1000) (numberp tid) (> tid 0))
                        (egaf-ncm-ui--open-playlist
                         app (list :id tid :name (or (plist-get cur-b :title) "精选歌单")
                                   :cover (plist-get cur-b :image))))
@@ -862,7 +923,7 @@
      (egaf-box :position 'absolute :left 0.0 :bottom 0.0 :width 'fill :height 44.0
                :bg '(:linear 180 "#00000000" "#00000077"))
      (egaf-hstack :position 'absolute :left 12.0 :bottom 11.0 :gap 6.0 :align 'center
-       (cl-loop for i from 0 below (min 8 (max 1 (length banners)))
+       (cl-loop for i from 0 below (max 1 (length banners))
                 collect
                 (let ((idx i)
                       (act (= i b-idx)))
@@ -881,7 +942,7 @@
      ;; Hover-revealed carousel arrows (stay visible via ancestor `hovered-keys')
      (when (> (length banners) 1)
        (egaf-box :id 'ncm-banner-prev :position 'absolute :left 8.0
-                 :top (if bento-h 66.0 48.0)
+                 :top atop
                  :width 28.0 :height 28.0 :radius 999.0
                  :bg "#00000066" :opacity (if is-hov 0.88 0.0)
                  :hover-style '(:bg "#00000099" :opacity 1.0)
@@ -894,7 +955,7 @@
          (egaf-icon 'chevron-left :size 12.0 :color "#ffffff")))
      (when (> (length banners) 1)
        (egaf-box :id 'ncm-banner-next :position 'absolute :right 8.0
-                 :top (if bento-h 66.0 48.0)
+                 :top atop
                  :width 28.0 :height 28.0 :radius 999.0
                  :bg "#00000066" :opacity (if is-hov 0.88 0.0)
                  :hover-style '(:bg "#00000099" :opacity 1.0)
@@ -908,7 +969,8 @@
 
 (defun egaf-ncm-ui--render-home-bento (app st cw)
   "Render the 3-column top hero bento row on Home (`推荐')."
-  (let* ((banners (egaf-get app :banners))
+  (let* ((raw-banners (egaf-get app :banners))
+         (banners (cl-subseq raw-banners 0 (min 8 (length raw-banners))))
          (b-idx (mod (or (egaf-get app :banner-idx) 0) (max 1 (length banners))))
          (cur-b (nth b-idx banners))
          (playlists (egaf-get app :playlists))
@@ -926,14 +988,18 @@
                      (t             '((:fr 1)))))
          (bento-h (if (< cw 640.0) nil 164.0))
          (bento-ar (when (< cw 640.0) 2.571))
+         (arrow-top (max 20.0 (- (* 0.5 (or bento-h
+                                            (/ (max 200.0 (- cw 24.0))
+                                               (or bento-ar 2.571))))
+                                 14.0)))
          (banner-card
           (egaf-ncm-ui--banner-carousel
            :key 'home-banner-comp :app app :banners banners :b-idx b-idx
            :cur-b cur-b :playlists playlists :cl cl
-           :bento-h bento-h :bento-ar bento-ar))
+           :bento-h bento-h :bento-ar bento-ar :arrow-top arrow-top))
          (quick-card
           (egaf-vstack
-           :key 'home-quick :width 'fill :height 164.0 :radius 12.0
+           :key 'home-quick :width 'fill :height 164.0 :radius 12.0 :overflow 'hidden
            :padding '(12 14) :gap 10.0 :justify 'between
            :bg (egaf-style-get st :surface-elevated)
            :border (egaf-style-get st :border-subtle) :border-width 1.0
@@ -954,7 +1020,7 @@
                       (let ((it item)
                             (is-pl (plist-get item :play-count)))
                         (egaf-zstack
-                         :key (format "qt-%d" qi) :width 'fill :aspect-ratio 1.0
+                         :key (format "qt-%d" qi) :width 'fill :height 100.0
                          :dom-item (list :collection (if is-pl 'home-playlists 'home-new-songs)
                                          :item-id (plist-get it :id)
                                          :index qi
@@ -1030,12 +1096,16 @@
                   :cover (or (and (car new-songs) (plist-get (car new-songs) :cover-lg))
                              (and (car playlists) (plist-get (car playlists) :cover)))
                   :tint (aref egaf-ncm-ui--editorial-tints 0)
-                  :action (lambda () (egaf-ncm-ui--select-nav app 'daily)))
+                  :action (lambda () (egaf-ncm-ui--select-nav app 'daily))
+                  :play (lambda ()
+                          (egaf-ncm-api-play-collection-kind cl app 'daily "每日推荐")))
             (list :id 'fm :badge "私人漫游" :title "开启无限音乐漫游"
                   :cover (or (and (nth 1 new-songs) (plist-get (nth 1 new-songs) :cover-lg))
                              (and (nth 1 playlists) (plist-get (nth 1 playlists) :cover)))
                   :tint (aref egaf-ncm-ui--editorial-tints 1)
-                  :action (lambda () (egaf-ncm-ui--select-nav app 'fm))))
+                  :action (lambda () (egaf-ncm-ui--select-nav app 'fm))
+                  :play (lambda ()
+                          (egaf-ncm-api-play-collection-kind cl app 'fm "私人漫游 FM"))))
            (cl-loop for ch in (cl-subseq charts 0 (min 4 (length charts)))
                     for ci from 2
                     collect
@@ -1076,7 +1146,10 @@
              "精选推荐" :style st
              :right (egaf-icon-button
                      'refresh :size 26.0 :variant 'ghost :style st
-                     :on-click (lambda (_e) (egaf-ncm-api-load-home cl app))))
+                     :on-click (lambda (_e)
+                                 (egaf-ncm-api-clear-cache cl)
+                                 (egaf-ncm-api-notify app "正在刷新推荐…" 'info 1.5)
+                                 (egaf-ncm-api-load-home cl app))))
             (egaf-grid
              :key 'home-ed-grid :cols cols :gap 14.0 :width 'fill
              (cl-loop for item in (cl-subseq editorial-items
@@ -1122,7 +1195,10 @@
                          (egaf-ncm-ui--push-view app 'featured))
              :right (egaf-icon-button
                      'refresh :size 26.0 :variant 'ghost :style st
-                     :on-click (lambda (_e) (egaf-ncm-api-load-home cl app))))
+                     :on-click (lambda (_e)
+                                 (egaf-ncm-api-clear-cache cl)
+                                 (egaf-ncm-api-notify app "正在刷新推荐…" 'info 1.5)
+                                 (egaf-ncm-api-load-home cl app))))
             (egaf-grid
              :key 'home-pl-grid :cols cols :gap 14.0 :width 'fill
              (cl-loop for pl in (cl-subseq playlists 0 (min (* 2 ncols) (length playlists)))
@@ -1146,26 +1222,27 @@
                          :on-play (lambda (_e)
                                     (egaf-ncm-api-play-playlist-id
                                      cl app (plist-get p :id) (plist-get p :name)))))))
-           (when (consp playlists)
-             (egaf-dom-node
-              :role 'collection :collection 'home-playlists
-              :title "推荐歌单 (Recommended Playlists)"
-              :items playlists
-              :get-id (lambda (p i) (or (plist-get p :id) i))
-              :editable nil
-              :format-item #'egaf-ncm-dom-format-playlist-item
-              :on-activate (lambda (pl _id _idx)
-                             (egaf-ncm-ui--open-playlist app pl))))
-           (when (consp new-songs)
-             (egaf-dom-node
-              :role 'collection :collection 'home-new-songs
-              :title "推荐新歌 (Recommended Songs)"
-              :items new-songs
-              :get-id (lambda (s i) (or (plist-get s :id) i))
-              :editable nil
-              :format-item #'egaf-ncm-dom-format-song
-              :on-activate (lambda (_s _id idx)
-                             (egaf-ncm-api-play-songs cl app new-songs idx)))))))))))
+           (egaf-box :position 'absolute :width 0.0 :height 0.0 :pointer-events 'none
+             (when (consp playlists)
+               (egaf-dom-node
+                :role 'collection :collection 'home-playlists
+                :title "推荐歌单 (Recommended Playlists)"
+                :items playlists
+                :get-id (lambda (p i) (or (plist-get p :id) i))
+                :editable nil
+                :format-item #'egaf-ncm-dom-format-playlist-item
+                :on-activate (lambda (pl _id _idx)
+                               (egaf-ncm-ui--open-playlist app pl))))
+             (when (consp new-songs)
+               (egaf-dom-node
+                :role 'collection :collection 'home-new-songs
+                :title "推荐新歌 (Recommended Songs)"
+                :items new-songs
+                :get-id (lambda (s i) (or (plist-get s :id) i))
+                :editable nil
+                :format-item #'egaf-ncm-dom-format-song
+                :on-activate (lambda (_s _id idx)
+                               (egaf-ncm-api-play-songs cl app new-songs idx))))))))))))
 
 ;;;; Featured View (`精选' — 1:1 with `ncm-ref-02-featured.png')
 
@@ -1184,6 +1261,7 @@
       (egaf-box :width 'fill :padding (list 0.0 pad-h 8.0 pad-h)
         (egaf-tabs '((pick "精选") (playlists "歌单广场") (charts "排行榜") (artists "歌手"))
                    :bind :featured-tab :id 'ncm-featured-tabs
+                   :on-change (lambda (_v) (egaf-scroll-to app 'ncm-feat-scroll 0.0 nil))
                    :accent (egaf-ncm-ui--accent st) :style st))
       (egaf-scroll
        :key (format "feat-sc-%s" ftab) :scroll-id 'ncm-feat-scroll
@@ -1266,7 +1344,8 @@
                          :hover-style (list :bg (egaf-style-get st :surface-hover))
                          :on-click (lambda (_e) (egaf-ncm-ui--open-artist app art))
                          (egaf-avatar (plist-get a :cover) :size 96.0 :style st
-                                      :fallback-text (substring (or (plist-get a :name) "歌") 0 1))
+                                      :fallback-text (egaf-ncm-ui--initial-char
+                                                      (plist-get a :name) "歌"))
                          (egaf-text (plist-get a :name) :size 13.0 :weight 'medium
                                     :color (egaf-style-get st :text) :align 'center :ellipsis t)
                          (egaf-text (format "%d 首单曲" (or (plist-get a :music-size) 0))
@@ -1428,21 +1507,29 @@
                                        :stroke "#ffffff55" :line-width 1.0))
                 (list (list :line :x1 needle-x :y1 0.0 :x2 needle-x :y2 14.0
                             :stroke "#ffffff" :line-width 2.5)))))))
-         (egaf-vstack
-          :key 'pod-hot-hero :width 'fill :height 186.0 :radius 12.0 :padding '(14 16) :gap 10.0
-          :bg (if (egaf-style-get st :dark) "#23232F" "#DADCE4")
-          (egaf-hstack :width 'fill :align 'center :justify 'between
-            (egaf-hstack :gap 8.0 :align 'center
-              (egaf-text "高分必听" :size 14.0 :weight 'bold
-                         :color (if (egaf-style-get st :dark) "#ffffff" "#4B5060") :ellipsis nil)
-              (egaf-text "今日最热" :size 12.5
-                         :color (if (egaf-style-get st :dark) "#ffffff99" "#6C7284") :ellipsis nil))
-            (egaf-text (format "%d 档节目" (length podcasts)) :size 11.0
-                       :color (if (egaf-style-get st :dark) "#ffffff88" "#6C7284") :ellipsis nil))
-          (let ((n-hot (cond ((>= cw 960.0) 6) ((>= cw 480.0) 4) (t 3))))
+         (let* ((side-by-side (>= cw 820.0))
+                (n-hot (cond ((>= cw 1040.0) 6)
+                             (side-by-side 5)
+                             ((>= cw 480.0) 4)
+                             (t 3))))
+           (egaf-vstack
+            :key 'pod-hot-hero :id 'ncm-pod-hot-hero :width 'fill
+            :height (when side-by-side 186.0)
+            :overflow (when side-by-side 'hidden)
+            :radius 12.0 :padding '(14 16) :gap 10.0
+            :bg (egaf-style-get st :surface-elevated)
+            :border (egaf-style-get st :border-subtle) :border-width 1.0
+            (egaf-hstack :width 'fill :align 'center :justify 'between
+              (egaf-hstack :gap 8.0 :align 'center
+                (egaf-text "高分必听" :size 14.0 :weight 'bold
+                           :color (egaf-style-get st :text) :ellipsis nil)
+                (egaf-text "今日最热" :size 12.5
+                           :color (egaf-style-get st :text-secondary) :ellipsis nil))
+              (egaf-text (format "%d 档节目" (length podcasts)) :size 11.0
+                         :color (egaf-style-get st :text-muted) :ellipsis nil))
             (egaf-grid
              :cols (make-list n-hot '(:fr 1))
-             :gap 9.0 :width 'fill :flex 1.0
+             :gap 9.0 :width 'fill :flex (when side-by-side 1.0)
              (cl-loop for pod in (cl-subseq podcasts 0 (min n-hot (length podcasts)))
                     for idx from 1
                     collect
@@ -1458,12 +1545,12 @@
                                      :fallback-icon 'radio)
                          (egaf-box :position 'absolute :left 4.0 :top 4.0
                                    :width 18.0 :height 18.0 :radius 4.0
-                                   :bg (if (<= idx 3) "#D97706" "#00000077")
+                                   :bg (if (<= idx 3) (or (egaf-style-get st :warning) "#D97706") "#00000077")
                                    :align 'center :justify 'center
                            (egaf-text (format "%d" idx) :size 10.0 :weight 'bold
                                       :color "#ffffff" :ellipsis nil)))
                        (egaf-text (plist-get p :name) :width 'fill :size 10.5
-                                  :color (if (egaf-style-get st :dark) "#e5e7eb" "#3B4050")
+                                  :color (egaf-style-get st :text-secondary)
                                   :wrap t :max-lines 2 :line-height 1.25)))))))))
        ;; Dynamic category pills row (strictly backed by loaded categories)
        (egaf-hstack :width 'fill :gap 8.0 :wrap t
@@ -1521,10 +1608,12 @@
          (idx (mod (or (egaf-get app :fm-idx) 0) (max 1 (length fm-songs))))
          (song (nth idx fm-songs))
          (cur-song (egaf-get app :current-song))
-         (is-this-playing (and song cur-song
-                               (eq (egaf-get app :play-state) 'playing)
-                               (egaf-ncm-ui--id-equal (plist-get song :id)
-                                                          (plist-get cur-song :id))))
+         (pstate (egaf-get app :play-state))
+         (is-this-song (and song cur-song
+                            (egaf-ncm-ui--id-equal (plist-get song :id)
+                                                   (plist-get cur-song :id))))
+         (is-this-playing (and is-this-song (eq pstate 'playing)))
+         (is-this-active (and is-this-song (memq pstate '(playing paused))))
          (liked (and song (egaf-ncm-ui--liked-p (plist-get song :id) (egaf-get app :liked-ids))))
          (cl (egaf-ncm-ui--client app))
          (tight (< cw 480.0))
@@ -1553,7 +1642,7 @@
                   (egaf-icon-button
                    (if liked 'heart-filled 'heart)
                    :id 'ncm-fm-like-btn :size 40.0 :variant 'secondary :style st
-                   :active liked :active-color (egaf-ncm-ui--like-color st)
+                   :active liked :active-color "#FF5A65"
                    :tooltip "喜欢"
                    :on-click (lambda (_e)
                                (egaf-ncm-api-toggle-like cl app (plist-get song :id))))
@@ -1571,9 +1660,9 @@
                             :active-style (list :bg (egaf-style-get st :cta-active))
                             :align 'center :justify 'center
                             :on-click (lambda (_e)
-                                        (if is-this-playing
+                                        (if is-this-active
                                             (egaf-ncm-api-toggle-play cl app)
-                                          (egaf-ncm-api-play-songs cl app fm-songs idx)))
+                                          (egaf-ncm-api-play-songs cl app fm-songs idx t)))
                     (egaf-icon (if is-this-playing 'pause 'play)
                                :size 18.0 :color (egaf-ncm-ui--accent-fg st)))
                   (egaf-icon-button
@@ -1582,7 +1671,7 @@
                    :on-click (lambda (_e)
                                (let ((next-i (mod (1+ idx) (length fm-songs))))
                                  (egaf-set app :fm-idx next-i)
-                                 (egaf-ncm-api-play-songs cl app fm-songs next-i)
+                                 (egaf-ncm-api-play-songs cl app fm-songs next-i t)
                                  (egaf-ncm-api-fm-ensure-more cl app next-i))))))
               (egaf-vstack :flex 1.0 :gap 10.0 :justify 'center :align 'start :overflow 'hidden
                 (egaf-box :no-stretch t :padding '(3 10) :radius 999.0
@@ -1750,12 +1839,15 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
                           :on-click (lambda (_e)
                                       (egaf-set app :collect-batch-songs sel-rows)
                                       (egaf-set app :collect-song (car sel-rows))))
-             (egaf-button "批量下载" :id 'ncm-batch-dl-btn :icon 'download
-                          :variant 'secondary :size 'xs :style st
-                          :on-click (lambda (_e)
-                                      (egaf-ncm-api-download-batch cl app sel-rows)
-                                      (funcall clear-fn)
-                                      (egaf-set app :multi-select-on nil)))
+             (unless dl-mode
+               (let ((dp (egaf-get app :download-progress)))
+                 (egaf-button "批量下载" :id 'ncm-batch-dl-btn :icon 'download
+                              :variant 'secondary :size 'xs :style st
+                              :disabled (not (null dp))
+                              :on-click (lambda (_e)
+                                          (egaf-ncm-api-download-batch cl app sel-rows)
+                                          (funcall clear-fn)
+                                          (egaf-set app :multi-select-on nil)))))
              (egaf-button "退出多选" :id 'ncm-batch-clear-btn :variant 'ghost :size 'xs :style st
                           :on-click (lambda (_e)
                                       (funcall clear-fn)
@@ -1860,10 +1952,17 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
                                         cl app songs
                                         (egaf-ncm-ui--song-index-in songs row (or v 0))))
                    (if playing-row
-                       (egaf-ncm-ui--eq-bars :key (format "eq-%s" (plist-get row :id))
-                                                 :playing is-playing-now
-                                                 :color acc
-                                                 :height 13.0)
+                       (let* ((sid (plist-get row :id))
+                              (first-i (cl-position sid songs
+                                                    :key (lambda (x) (plist-get x :id))
+                                                    :test #'egaf-ncm-ui--id-equal))
+                              (eq-k (if (equal first-i v)
+                                        (format "eq-%s" sid)
+                                      (format "eq-%s-%d" sid (or v 0)))))
+                         (egaf-ncm-ui--eq-bars :key eq-k
+                                               :playing is-playing-now
+                                               :color acc
+                                               :height 13.0))
                      (egaf-text (format "%02d" (1+ (or v 0)))
                                 :size 12.0 :font "tabular"
                                 :color (egaf-style-get s :text-muted) :ellipsis nil))))))
@@ -1956,35 +2055,42 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
 
 ;;;; Collection Detail / Daily / Collections / Liked / Recent / Downloads / Search Views
 
-(defun egaf-ncm-ui--render-album-grid (app st cw albums key-prefix)
+(defun egaf-ncm-ui--render-album-grid (app st cw albums key-prefix &optional on-reach-end-fn)
   "Render responsive clickable album cards for ALBUMS."
   (if (null albums)
       (egaf-empty-state "暂无专辑" :icon 'disc :style st)
-    (egaf-scroll :key (intern (format "%s-sc" key-prefix))
-                 :scroll-id (intern (format "ncm-%s-sc" key-prefix))
-                 :width 'fill :flex 1.0 :show-scrollbar t :padding '(4 12 18 0)
-      (egaf-grid
-       :cols (egaf-ncm-ui--cols-for cw 5 160.0) :gap 14.0 :width 'fill
-       (cl-loop for alb in albums for ai from 0 collect
-                (let* ((a alb)
-                       (yr (plist-get a :year))
-                       (sz (plist-get a :size))
-                       (art (plist-get a :artist))
-                       (sub (string-join
-                             (delq nil (list (when (and (stringp art) (not (string-empty-p art))) art)
-                                             (when (and (numberp yr) (> yr 0)) (format "%d" yr))
-                                             (when (and (numberp sz) (> sz 0)) (format "%d首" sz))))
-                             " · ")))
-                  (egaf-media-card
-                   :key (format "%s-%s-%d" key-prefix (or (plist-get a :id) ai) ai)
-                   :id (intern (format "ncm-%s-card-%d" key-prefix ai))
-                   :style st
-                   :image (plist-get a :cover) :aspect-ratio 1.0
-                   :title (plist-get a :name)
-                   :subtitle sub
-                   :fallback-icon 'disc
-                   :show-play-badge t :play-color (egaf-ncm-ui--accent st)
-                   :on-click (lambda (_e) (egaf-ncm-ui--open-album app a)))))))))
+    (let ((cl (egaf-ncm-ui--client app)))
+      (egaf-scroll :key (intern (format "%s-sc" key-prefix))
+                   :scroll-id (intern (format "ncm-%s-sc" key-prefix))
+                   :width 'fill :flex 1.0 :show-scrollbar t :padding '(4 12 18 0)
+                   :on-reach-end on-reach-end-fn
+        (egaf-grid
+         :cols (egaf-ncm-ui--cols-for cw 5 160.0) :gap 14.0 :width 'fill
+         (cl-loop for alb in albums for ai from 0 collect
+                  (let* ((a alb)
+                         (yr (plist-get a :year))
+                         (sz (plist-get a :size))
+                         (art (plist-get a :artist))
+                         (sub (string-join
+                               (delq nil (list (when (and (stringp art) (not (string-empty-p art))) art)
+                                               (when (and (numberp yr) (> yr 0)) (format "%d" yr))
+                                               (when (and (numberp sz) (> sz 0)) (format "%d首" sz))))
+                               " · ")))
+                    (egaf-media-card
+                     :key (format "%s-%s-%d" key-prefix (or (plist-get a :id) ai) ai)
+                     :id (intern (format "ncm-%s-card-%d" key-prefix ai))
+                     :style st
+                     :image (plist-get a :cover) :aspect-ratio 1.0
+                     :title (plist-get a :name)
+                     :subtitle sub
+                     :fallback-icon 'disc
+                     :show-play-badge t :play-color (egaf-ncm-ui--accent st)
+                     :on-click (lambda (_e) (egaf-ncm-ui--open-album app a))
+                     :on-play (lambda (_e)
+                                (if (plist-get a :id)
+                                    (egaf-ncm-api-play-album-id
+                                     cl app (plist-get a :id) (plist-get a :name))
+                                  (egaf-ncm-ui--open-album app a)))))))))))
 
 (defun egaf-ncm-ui--render-collections (app st cw)
   "Render `我的收藏' view with `收藏的专辑', `关注的歌手', and `收藏的播客' tabs."
@@ -2054,7 +2160,8 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
                          :hover-style (list :bg (egaf-style-get st :surface-hover))
                          :on-click (lambda (_e) (egaf-ncm-ui--open-artist app art))
                          (egaf-avatar (plist-get a :cover) :size 96.0 :style st
-                                      :fallback-text (substring (or (plist-get a :name) "歌") 0 1))
+                                      :fallback-text (egaf-ncm-ui--initial-char
+                                                      (plist-get a :name) "歌"))
                          (egaf-text (plist-get a :name) :size 13.0 :weight 'medium
                                     :color (egaf-style-get st :text) :align 'center :ellipsis t)
                          (egaf-text (format "%d 首单曲" (or (plist-get a :music-size) 0))
@@ -2087,6 +2194,7 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
       (egaf-tabs (list (list 'week "最近一周" (length week))
                        (list 'all "所有时间" (length all)))
                  :bind :rank-tab :id 'ncm-rank-tabs
+                 :on-change (lambda (_v) (egaf-scroll-to app 'ncm-rank-scroll 0.0 nil))
                  :accent (egaf-ncm-ui--accent st) :style st)
       (cond
        (loading
@@ -2104,11 +2212,13 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
   "Render a hero header + song/album/bio view with sticky compact collapse."
   (let* ((tight (< cw 460.0))
          (narrow (< cw 640.0))
-         (scrolled (egaf-get app :detail-scrolled))
+         (can-collapse (> (length songs) 12))
+         (scrolled (and can-collapse (egaf-get app :detail-scrolled)))
          (pad-h (cond (tight 10.0) (narrow 12.0) (t 28.0)))
          (cov-sz (cond (scrolled 44.0) (tight 76.0) (narrow 104.0) (t 152.0)))
          (cl (egaf-ncm-ui--client app))
          (dl-p (eq kind 'downloads))
+         (det (unless dl-p (egaf-untracked (egaf-get app :detail))))
          (artist-p (eq kind 'artist))
          (pl-p (and (eq kind 'playlist) det-id))
          (my-pls (egaf-get app :my-playlists))
@@ -2118,6 +2228,8 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
          (owned-pl-p (and pl-entry (not (plist-get pl-entry :sub))))
          (deletable-pl-p (and owned-pl-p (not (equal (plist-get pl-entry :special-type) 5))))
          (sub-pl-p (and pl-entry (plist-get pl-entry :sub)))
+         (pl-desc (and deletable-pl-p
+                       (egaf-ncm-ui--playlist-description det pl-entry subtitle)))
          (dtab (if artist-p (or (egaf-get app :detail-tab) 'songs) 'songs))
          (artist-albs (and artist-p (egaf-get app :artist-albums)))
          (artist-desc (and artist-p (egaf-get app :artist-desc)))
@@ -2132,15 +2244,20 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
          (disp-title (if deletable-pl-p
                          (egaf-dom-draft-field app :playlist-title (or title "歌单"))
                        (or title "歌单")))
-         (disp-sub (if deletable-pl-p
-                       (egaf-dom-draft-field app :playlist-desc subtitle)
+         (draft-desc (when deletable-pl-p
+                       (egaf-dom-draft-field app :playlist-desc (or pl-desc ""))))
+         (disp-sub (if (and deletable-pl-p
+                            (stringp draft-desc)
+                            (not (string-empty-p draft-desc)))
+                       draft-desc
                      subtitle)))
     (egaf-vstack :width 'fill :flex 1.0 :padding (list 6.0 pad-h 8.0 pad-h)
                  :gap (if (or tight scrolled) 8.0 14.0) :overflow 'hidden
-      (egaf-ncm-dom-collection-header-nodes
-       app kind det-id title subtitle owned-pl-p deletable-pl-p
-       sub-pl-p hero-cover songs)
-      ;; Hero banner (collapses cleanly to 56px sticky bar on scroll > 72px)
+      (egaf-box :position 'absolute :width 0.0 :height 0.0 :pointer-events 'none
+        (egaf-ncm-dom-collection-header-nodes
+         app kind det-id title (or pl-desc "") owned-pl-p deletable-pl-p
+         sub-pl-p hero-cover songs))
+      ;; Hero banner (collapses cleanly to 54px sticky bar when list is long)
       (if scrolled
           (egaf-hstack :id 'ncm-sticky-hero :width 'fill :height 54.0
                        :padding '(0 10) :gap 10.0 :radius 10.0 :align 'center :justify 'between
@@ -2180,8 +2297,9 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
                                       :editable t
                                       :on-commit
                                       (lambda (new-title _rb)
-                                        (let* ((det (egaf-untracked (egaf-get app :detail)))
-                                               (cur-desc (or (plist-get det :subtitle) subtitle "")))
+                                        (let* ((d (egaf-untracked (egaf-get app :detail)))
+                                               (cur-desc (egaf-ncm-ui--playlist-description
+                                                          d pl-entry subtitle)))
                                           (egaf-ncm-api-update-playlist
                                            cl app det-id new-title cur-desc)))))
                          :size (cond (tight 16.5) (narrow 18.0) (t 22.0)) :weight 'bold
@@ -2191,12 +2309,12 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
                          :id 'ncm-hero-subtitle
                          :dom (when deletable-pl-p
                                 (list :role 'field :field :playlist-desc
-                                      :label "Description" :value (or subtitle "")
+                                      :label "Description" :value (or pl-desc "")
                                       :editable t
                                       :on-commit
                                       (lambda (new-desc _rb)
-                                        (let* ((det (egaf-untracked (egaf-get app :detail)))
-                                               (cur-title (or (plist-get det :title) title "")))
+                                        (let* ((d (egaf-untracked (egaf-get app :detail)))
+                                               (cur-title (or (plist-get d :title) title "")))
                                           (egaf-ncm-api-update-playlist
                                            cl app det-id cur-title new-desc)))))
                          :size (if tight 11.5 12.5)
@@ -2255,7 +2373,7 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
                                  (egaf-batch
                                    (egaf-set app :edit-pl-id det-id)
                                    (egaf-set app :edit-pl-name (or title ""))
-                                   (egaf-set app :edit-pl-desc (or subtitle ""))
+                                   (egaf-set app :edit-pl-desc (or pl-desc ""))
                                    (egaf-set app :edit-pl-open t))
                                  (egaf-focus app 'ncm-edit-pl-name-in))))
                   (when deletable-pl-p
@@ -2318,10 +2436,19 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
        (loading-p
         (egaf-ncm-ui--render-song-skeletons st 7))
        (err-msg
-        (egaf-empty-state
-         err-msg :icon 'user :style st
-         :action (egaf-button "立即登录网易云" :variant 'cta :size 'sm :style st
-                              :on-click (lambda (_e) (egaf-ncm-ui--open-login app 'sms)))))
+        (let ((auth-p (and (stringp err-msg)
+                           (string-match-p "登录\\|Cookie\\|未登录\\|301" err-msg))))
+          (egaf-empty-state
+           err-msg :icon (if auth-p 'user 'refresh) :style st
+           :action (if auth-p
+                       (egaf-button "立即登录网易云" :variant 'cta :size 'sm :style st
+                                    :on-click (lambda (_e) (egaf-ncm-ui--open-login app 'sms)))
+                     (egaf-button "重新加载" :id 'ncm-det-retry-btn :icon 'refresh
+                                  :variant 'secondary :size 'sm :style st
+                                  :on-click (lambda (_e)
+                                              (egaf-ncm-api-clear-cache cl)
+                                              (egaf-ncm-api-load-collection
+                                               cl app kind det-id title cover subtitle)))))))
        ((and artist-p (eq dtab 'albums))
         (egaf-ncm-ui--render-album-grid app st cw artist-albs "artalb"))
        ((and artist-p (eq dtab 'bio))
@@ -2359,8 +2486,8 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
          (lambda (_tx ty)
            (let ((cur-sc (egaf-untracked (egaf-get app :detail-scrolled))))
              (cond
-              ((and (not cur-sc) (> ty 72.0)) (egaf-set app :detail-scrolled t))
-              ((and cur-sc (< ty 24.0))       (egaf-set app :detail-scrolled nil)))))
+              ((and can-collapse (not cur-sc) (> ty 120.0)) (egaf-set app :detail-scrolled t))
+              ((and cur-sc (< ty 24.0))                    (egaf-set app :detail-scrolled nil)))))
          nil nil kind title))))))
 
 (defun egaf-ncm-ui--render-search (app st cw)
@@ -2400,10 +2527,19 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
                  :bind :search-tab :id 'ncm-search-tabs
                  :accent (egaf-ncm-ui--accent st) :style st)
       (cond
-       ((and loading (null songs) (null albs) (null pls))
+       ((and loading
+             (null (pcase stab
+                     ('albums albs)
+                     ('playlists pls)
+                     ('artists arts)
+                     ('podcasts pods)
+                     ('lyrics lyrs)
+                     (_ songs))))
         (egaf-ncm-ui--render-song-skeletons st 7))
        ((eq stab 'albums)
-        (egaf-ncm-ui--render-album-grid app st cw albs "srchalb"))
+        (egaf-ncm-ui--render-album-grid
+         app st cw albs "srchalb"
+         (lambda (_e) (egaf-ncm-api-search-more cl app 'albums))))
        ((eq stab 'playlists)
         (if (null pls)
             (egaf-empty-state "未找到匹配歌单" :icon 'music :style st)
@@ -2444,7 +2580,8 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
                          :hover-style (list :bg (egaf-style-get st :surface-hover))
                          :on-click (lambda (_e) (egaf-ncm-ui--open-artist app art))
                          (egaf-avatar (plist-get a :cover) :size 96.0 :style st
-                                      :fallback-text (substring (or (plist-get a :name) "歌") 0 1))
+                                      :fallback-text (egaf-ncm-ui--initial-char
+                                                      (plist-get a :name) "歌"))
                          (egaf-text (plist-get a :name) :size 13.0 :weight 'medium
                                     :color (egaf-style-get st :text) :align 'center :ellipsis t)
                          (egaf-text (format "%d 首单曲" (or (plist-get a :music-size) 0))
@@ -2536,7 +2673,9 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
   (let* ((app (egaf-use-app))
          (cl (egaf-ncm-ui--client app))
          (acc (egaf-ncm-ui--accent st))
-         (pos (float (or (egaf-get app :pos-sec) 0.0)))
+         (drag-sig (egaf-use-signal :drag nil))
+         (drag-v (egaf-sig-get drag-sig))
+         (pos (float (or drag-v (egaf-get app :pos-sec) 0.0)))
          (dur (max 1.0 (float (or (egaf-get app :dur-sec) 240.0)))))
     (egaf-hstack :width 'fill :gap 8.0 :align 'center :dom-ignore t
       (egaf-text (egaf-ncm-api-format-sec pos)
@@ -2552,8 +2691,10 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
        :hover-format-fn #'egaf-ncm-api-format-sec
        :hover-bg (egaf-style-get st :surface-elevated)
        :hover-color (egaf-style-get st :text)
-       :on-change (lambda (v) (egaf-set app :pos-sec v))
-       :on-commit (lambda (v) (egaf-ncm-api-seek cl app v)))
+       :on-change (lambda (v) (egaf-sig-set drag-sig (float v)))
+       :on-commit (lambda (v)
+                    (egaf-sig-set drag-sig nil)
+                    (egaf-ncm-api-seek cl app v)))
       (egaf-text (egaf-ncm-api-format-sec dur)
                  :size 10.5 :font "tabular"
                  :color (egaf-style-get st :text-muted) :ellipsis nil))))
@@ -2563,7 +2704,9 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
   (let* ((app (egaf-use-app))
          (cl (egaf-ncm-ui--client app))
          (acc (egaf-ncm-ui--accent st))
-         (pos (float (or (egaf-get app :pos-sec) 0.0)))
+         (drag-sig (egaf-use-signal :drag nil))
+         (drag-v (egaf-sig-get drag-sig))
+         (pos (float (or drag-v (egaf-get app :pos-sec) 0.0)))
          (dur (max 1.0 (float (or (egaf-get app :dur-sec) 240.0)))))
     (egaf-slider :key 'sb-seek :style st :value (min dur pos) :min 0.0 :max dur
                  :dom-ignore t
@@ -2572,14 +2715,18 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
                  :track-color (or (egaf-style-get st :track) (egaf-style-get st :border))
                  :thumb-color acc
                  :hover-format-fn #'egaf-ncm-api-format-sec
-                 :on-change (lambda (v) (egaf-set app :pos-sec v))
-                 :on-commit (lambda (v) (egaf-ncm-api-seek cl app v)))))
+                 :on-change (lambda (v) (egaf-sig-set drag-sig (float v)))
+                 :on-commit (lambda (v)
+                              (egaf-sig-set drag-sig nil)
+                              (egaf-ncm-api-seek cl app v)))))
 
 (egaf-defcomponent egaf-ncm-ui--lyrics-seek (&key st mode)
   "Isolated lyrics dock seek slider and timestamps for MODE."
   (let* ((app (egaf-use-app))
          (cl (egaf-ncm-ui--client app))
-         (pos (float (or (egaf-get app :pos-sec) 0.0)))
+         (drag-sig (egaf-use-signal :drag nil))
+         (drag-v (egaf-sig-get drag-sig))
+         (pos (float (or drag-v (egaf-get app :pos-sec) 0.0)))
          (dur (max 1.0 (float (or (egaf-get app :dur-sec) 240.0)))))
     (pcase mode
       ('desktop-time
@@ -2596,8 +2743,10 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
         :fill-color "#7DD3FC" :track-color "#ffffff22" :thumb-color "#ffffff"
         :hover-format-fn #'egaf-ncm-api-format-sec
         :hover-bg "#0b1220e8" :hover-color "#ffffff"
-        :on-change (lambda (v) (egaf-set app :pos-sec v))
-        :on-commit (lambda (v) (egaf-ncm-api-seek cl app v))))
+        :on-change (lambda (v) (egaf-sig-set drag-sig (float v)))
+        :on-commit (lambda (v)
+                     (egaf-sig-set drag-sig nil)
+                     (egaf-ncm-api-seek cl app v))))
       (_
        (egaf-vstack :width 'fill :gap 4.0 :dom-ignore t
          (egaf-slider
@@ -2609,8 +2758,10 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
           :thumb-color "#ffffff"
           :hover-format-fn #'egaf-ncm-api-format-sec
           :hover-bg "#0b1220e8" :hover-color "#ffffff"
-          :on-change (lambda (v) (egaf-set app :pos-sec v))
-          :on-commit (lambda (v) (egaf-ncm-api-seek cl app v)))
+          :on-change (lambda (v) (egaf-sig-set drag-sig (float v)))
+          :on-commit (lambda (v)
+                       (egaf-sig-set drag-sig nil)
+                       (egaf-ncm-api-seek cl app v)))
          (egaf-hstack :width 'fill :justify 'between :align 'center
            (egaf-text (egaf-ncm-api-format-sec pos)
                       :size 10.5 :font "tabular" :color "#ffffff88" :ellipsis nil)
@@ -2697,7 +2848,7 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
             'menu :id 'ncm-queue-btn :size 28.0 :variant 'ghost :style st
             :active (egaf-get app :queue-open) :active-color acc
             :tooltip "播放列表 (u)"
-            :on-click (lambda (_e) (egaf-update app :queue-open #'not)))))))
+            :on-click (lambda (_e) (egaf-ncm-ui--toggle-queue app)))))))
      ;; Tablet (540..899px): Clean 68px 2-zone bar with top progress line
      (tablet-p
       (egaf-vstack
@@ -2763,152 +2914,166 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
             'menu :id 'ncm-queue-btn :size 28.0 :variant 'ghost :style st
             :active (egaf-get app :queue-open) :active-color acc
             :tooltip "播放列表 (u)"
-            :on-click (lambda (_e) (egaf-update app :queue-open #'not)))))))
+            :on-click (lambda (_e) (egaf-ncm-ui--toggle-queue app)))))))
      ;; Desktop (>= 900px): Full 76px 3-column NetEase 3.1 desktop player bar
      (t
-      (egaf-grid
-       :key 'ncm-player-bar :id 'ncm-player-bar
-       :cols '((:fr 1) (:minmax 260.0 (:fr 1.25)) (:fr 1))
-       :width 'fill :height 76.0 :padding '(0 20) :gap 12.0 :flex-shrink 0.0
-       :bg bar-bg
-       :border-top (list 1.0 bar-bd)
-       (list
-        ;; Left: 50x50 dark vinyl disc + Title/Artist
-        (egaf-hstack :width 'fill :height 76.0 :gap 12.0 :align 'center :overflow 'hidden
-          (egaf-zstack
-           :id 'ncm-vinyl-btn :width 50.0 :height 50.0 :radius 999.0 :flex-shrink 0.0
-           :align 'center :justify 'center
-           :bg disc-bg :border disc-bd :border-width 1.5
-           :cursor 'hand :tooltip "展开黑胶歌词页 (l)"
-           :on-click open-lyrics
-           (egaf-avatar (and song (plist-get song :cover))
-                        :size 34.0 :style st :bg disc-in :fallback-icon 'disc))
-          (egaf-vstack :flex 1.0 :gap 3.0 :justify 'center :overflow 'hidden
-                       :dom-item song-dom-item
-            (egaf-hstack :width 'fill :gap 5.0 :align 'center :overflow 'hidden
-              (when (and song (plist-get song :vip))
-                (egaf-ncm-ui--micro-tag "VIP" acc))
-              (egaf-text (or (and song (plist-get song :name)) "未在播放")
-                         :size 13.5 :weight 'medium
-                         :color (egaf-style-get st :text) :ellipsis t))
-            (when (and song (not (string-empty-p (or (plist-get song :artist) ""))))
-              (egaf-text (plist-get song :artist)
-                         :size 11.5 :color (egaf-style-get st :text-muted) :ellipsis t))))
-        ;; Center: Transport controls + Seek slider
-        (egaf-vstack :width 'fill :height 76.0 :align 'center :justify 'center :gap 8.0
-          (egaf-hstack :gap 18.0 :align 'center :justify 'center
-            (egaf-icon-button
-             (if liked 'heart-filled 'heart)
-             :id 'ncm-like-btn :size 26.0 :variant 'ghost :style st
-             :active liked :active-color like-col
-             :tooltip "喜欢"
-             :on-click (lambda (_e)
-                         (when song (egaf-ncm-api-toggle-like cl app (plist-get song :id)))))
-            (egaf-icon-button
-             'skip-prev :id 'ncm-prev-btn :size 28.0 :variant 'ghost :style st
-             :tooltip "上一首 (p)"
-             :on-click (lambda (_e) (egaf-ncm-api-step cl app -1)))
-            (egaf-box :id 'ncm-play-btn
-                      :width 38.0 :height 38.0 :radius 999.0 :flex-shrink 0.0
-                      :bg pill-bg
-                      :hover-style (list :bg (egaf-style-get st :cta-hover))
-                      :active-style (list :bg (egaf-style-get st :cta-active))
-                      :shadow (list :blur 10.0 :dy 2.0 :color (egaf-color-alpha acc 0.26))
-                      :align 'center :justify 'center :cursor 'hand
-                      :tooltip "播放/暂停 (SPC)"
-                      :on-click (lambda (_e) (egaf-ncm-api-toggle-play cl app))
-              (egaf-icon (if playing 'pause 'play) :size 16.0 :color acc-fg))
-            (egaf-icon-button
-             'skip-next :id 'ncm-next-btn :size 28.0 :variant 'ghost :style st
-             :tooltip "下一首 (n)"
-             :on-click (lambda (_e) (egaf-ncm-api-step cl app 1)))
-            (egaf-icon-button
-             (egaf-ncm-ui--repeat-icon rep shuf)
-             :id 'ncm-repeat-btn :size 26.0 :variant 'ghost :style st
-             :active (or shuf (not (eq rep 'off)))
-             :active-color acc
-             :tooltip (cond (shuf "随机播放")
-                            ((eq rep 'single) "单曲循环")
-                            ((eq rep 'list) "列表循环")
-                            (t "顺序播放"))
-             :on-click (lambda (_e) (egaf-ncm-api-cycle-repeat cl app))))
-          (egaf-ncm-ui--desktop-seek :key 'ncm-dseek :st st))
-        ;; Right: [倍速/定时] + [无损] + 评 + 词 + Queue Drawer + Volume slider
-        (egaf-hstack :width 'fill :height 76.0 :gap 9.0 :align 'center :justify 'end
-          (let* ((spd (or (egaf-get app :playback-speed) 1.0))
-                 (slp (egaf-get app :sleep-mode))
-                 (eqp (or (egaf-get app :eq-preset) 'flat))
-                 (spd-act (or slp
-                              (not (eq eqp 'flat))
-                              (> (abs (- (float spd) 1.0)) 0.02))))
-            (egaf-box :id 'ncm-speed-btn :padding '(2 6) :radius 4.0 :flex-shrink 0.0
-                      :border (if spd-act acc (egaf-style-get st :border-strong))
-                      :border-width 1.0
-                      :cursor 'hand :tooltip "倍速、均衡器 (EQ) 与定时关闭"
+      (let ((compact-desk (< vw 1140.0)))
+        (egaf-grid
+         :key 'ncm-player-bar :id 'ncm-player-bar
+         :cols (if compact-desk
+                   '((:fr 0.9) (:minmax 240.0 (:fr 1.1)) (:fr 1.0))
+                 '((:fr 1) (:minmax 260.0 (:fr 1.25)) (:fr 1)))
+         :width 'fill :height 76.0
+         :padding (if compact-desk '(0 14) '(0 20))
+         :gap (if compact-desk 10.0 12.0) :flex-shrink 0.0
+         :bg bar-bg
+         :border-top (list 1.0 bar-bd)
+         (list
+          ;; Left: 50x50 dark vinyl disc + Title/Artist
+          (egaf-hstack :width 'fill :height 76.0 :gap 12.0 :align 'center :overflow 'hidden
+            (egaf-zstack
+             :id 'ncm-vinyl-btn :width 50.0 :height 50.0 :radius 999.0 :flex-shrink 0.0
+             :align 'center :justify 'center
+             :bg disc-bg :border disc-bd :border-width 1.5
+             :cursor 'hand :tooltip "展开黑胶歌词页 (l)"
+             :on-click open-lyrics
+             (egaf-avatar (and song (plist-get song :cover))
+                          :size 34.0 :style st :bg disc-in :fallback-icon 'disc))
+            (egaf-vstack :flex 1.0 :gap 3.0 :justify 'center :overflow 'hidden
+                         :dom-item song-dom-item
+              (egaf-hstack :width 'fill :gap 5.0 :align 'center :overflow 'hidden
+                (when (and song (plist-get song :vip))
+                  (egaf-ncm-ui--micro-tag "VIP" acc))
+                (egaf-text (or (and song (plist-get song :name)) "未在播放")
+                           :size 13.5 :weight 'medium
+                           :color (egaf-style-get st :text) :ellipsis t))
+              (when (and song (not (string-empty-p (or (plist-get song :artist) ""))))
+                (egaf-text (plist-get song :artist)
+                           :size 11.5 :color (egaf-style-get st :text-muted) :ellipsis t))))
+          ;; Center: Transport controls + Seek slider
+          (egaf-vstack :width 'fill :height 76.0 :align 'center :justify 'center :gap 8.0
+            (egaf-hstack :gap (if compact-desk 14.0 18.0) :align 'center :justify 'center
+              (egaf-icon-button
+               (if liked 'heart-filled 'heart)
+               :id 'ncm-like-btn :size 26.0 :variant 'ghost :style st
+               :active liked :active-color like-col
+               :tooltip "喜欢"
+               :on-click (lambda (_e)
+                           (when song (egaf-ncm-api-toggle-like cl app (plist-get song :id)))))
+              (egaf-icon-button
+               'skip-prev :id 'ncm-prev-btn :size 28.0 :variant 'ghost :style st
+               :tooltip "上一首 (p)"
+               :on-click (lambda (_e) (egaf-ncm-api-step cl app -1)))
+              (egaf-box :id 'ncm-play-btn
+                        :width 38.0 :height 38.0 :radius 999.0 :flex-shrink 0.0
+                        :bg pill-bg
+                        :hover-style (list :bg (egaf-style-get st :cta-hover))
+                        :active-style (list :bg (egaf-style-get st :cta-active))
+                        :shadow (list :blur 10.0 :dy 2.0 :color (egaf-color-alpha acc 0.26))
+                        :align 'center :justify 'center :cursor 'hand
+                        :tooltip "播放/暂停 (SPC)"
+                        :on-click (lambda (_e) (egaf-ncm-api-toggle-play cl app))
+                (egaf-icon (if playing 'pause 'play) :size 16.0 :color acc-fg))
+              (egaf-icon-button
+               'skip-next :id 'ncm-next-btn :size 28.0 :variant 'ghost :style st
+               :tooltip "下一首 (n)"
+               :on-click (lambda (_e) (egaf-ncm-api-step cl app 1)))
+              (egaf-icon-button
+               (egaf-ncm-ui--repeat-icon rep shuf)
+               :id 'ncm-repeat-btn :size 26.0 :variant 'ghost :style st
+               :active (or shuf (not (eq rep 'off)))
+               :active-color acc
+               :tooltip (cond (shuf "随机播放")
+                              ((eq rep 'single) "单曲循环")
+                              ((eq rep 'list) "列表循环")
+                              (t "顺序播放"))
+               :on-click (lambda (_e) (egaf-ncm-api-cycle-repeat cl app))))
+            (egaf-ncm-ui--desktop-seek :key 'ncm-dseek :st st))
+          ;; Right: [倍速/定时] + [无损] + 评 + 词 + Queue Drawer + Volume
+          (egaf-hstack :width 'fill :height 76.0
+                       :gap (if compact-desk 6.0 9.0) :align 'center :justify 'end
+            (let* ((spd (or (egaf-get app :playback-speed) 1.0))
+                   (slp (egaf-get app :sleep-mode))
+                   (eqp (or (egaf-get app :eq-preset) 'flat))
+                   (spd-act (or slp
+                                (not (eq eqp 'flat))
+                                (> (abs (- (float spd) 1.0)) 0.02))))
+              (egaf-box :id 'ncm-speed-btn :padding '(2 6) :radius 4.0 :flex-shrink 0.0
+                        :border (if spd-act acc (egaf-style-get st :border-strong))
+                        :border-width 1.0
+                        :cursor 'hand :tooltip "倍速、均衡器 (EQ) 与定时关闭"
+                        :hover-style (list :bg (egaf-style-get st :surface-hover)
+                                           :border acc)
+                        :active-style (list :bg (egaf-style-get st :surface-active))
+                        :on-click (lambda (ev) (egaf-ncm-ui--open-speed-sleep-menu app ev))
+                (egaf-text (egaf-ncm-ui--speed-label spd slp eqp)
+                           :size 10.5 :font "tabular"
+                           :color (if spd-act acc (egaf-style-get st :text-secondary))
+                           :ellipsis nil)))
+            (egaf-box :id 'ncm-quality-btn :padding '(2 6) :radius 4.0 :flex-shrink 0.0
+                      :border (egaf-style-get st :border-strong) :border-width 1.0
+                      :cursor 'hand :tooltip "切换播放音质"
                       :hover-style (list :bg (egaf-style-get st :surface-hover)
                                          :border acc)
                       :active-style (list :bg (egaf-style-get st :surface-active))
-                      :on-click (lambda (ev) (egaf-ncm-ui--open-speed-sleep-menu app ev))
-              (egaf-text (egaf-ncm-ui--speed-label spd slp eqp)
-                         :size 10.5 :font "tabular"
-                         :color (if spd-act acc (egaf-style-get st :text-secondary))
-                         :ellipsis nil)))
-          (egaf-box :id 'ncm-quality-btn :padding '(2 6) :radius 4.0 :flex-shrink 0.0
-                    :border (egaf-style-get st :border-strong) :border-width 1.0
-                    :cursor 'hand :tooltip "切换播放音质"
-                    :hover-style (list :bg (egaf-style-get st :surface-hover)
-                                       :border acc)
-                    :active-style (list :bg (egaf-style-get st :surface-active))
-                    :on-click (lambda (ev) (egaf-ncm-ui--open-quality-menu app ev))
-            (egaf-text (egaf-ncm-ui--quality-tag pref-q)
-                       :size 10.5 :color (egaf-style-get st :text-secondary) :ellipsis nil))
-          (egaf-icon-button
-           'comment :id 'ncm-comment-btn :size 26.0 :variant 'ghost :style st
-           :active (egaf-get app :comments-open) :active-color acc
-           :tooltip "歌曲评论 (c)"
-           :on-click (lambda (_e)
-                       (if (egaf-get app :comments-open)
-                           (egaf-set app :comments-open nil)
-                         (when song (egaf-ncm-ui--open-comments app song)))))
-          (egaf-box :id 'ncm-lyric-btn
-                    :width 26.0 :height 26.0 :radius 6.0 :flex-shrink 0.0
-                    :align 'center :justify 'center
-                    :cursor 'hand :tooltip "全屏黑胶歌词 (l)"
-                    :hover-style (list :bg (egaf-style-get st :surface-hover))
-                    :on-click (lambda (_e)
-                                (egaf-update app :lyrics-open #'not)
-                                (when (and song (plist-get song :id))
-                                  (egaf-ncm-api-load-lyric cl app (plist-get song :id))))
-            (egaf-text "词" :size 13.5 :weight 'medium
-                       :color (if (egaf-get app :lyrics-open)
-                                  acc
-                                (egaf-style-get st :text-secondary))
-                       :ellipsis nil))
-          (egaf-hstack :id 'ncm-queue-btn :gap 3.0 :align 'center :padding '(3 6)
-                       :radius 6.0 :flex-shrink 0.0 :cursor 'hand :tooltip "播放列表 (u)"
-                       :hover-style (list :bg (egaf-style-get st :surface-hover))
-                       :on-click (lambda (_e) (egaf-update app :queue-open #'not))
-            (egaf-icon 'menu :size 15.0
-                       :color (if (egaf-get app :queue-open)
-                                  acc
-                                (egaf-style-get st :text-secondary)))
-            (when (consp q)
-              (egaf-text (format "%d" (length q)) :size 10.5 :font "tabular"
-                         :color (egaf-style-get st :text-muted) :ellipsis nil)))
-          (egaf-icon-button
-           (if (<= vol 0.5) 'volume-mute 'volume)
-           :size 24.0 :variant 'ghost :style st :tooltip "静音/恢复"
-           :on-click (lambda (_e)
-                       (egaf-ncm-api-set-volume cl app (if (<= vol 0.5) 70.0 0.0))))
-          (egaf-box :width 72.0 :flex-shrink 0.0
-            (egaf-slider
-             :key 'ncm-vol :id 'ncm-vol-slider :style st
-             :value vol :min 0.0 :max 100.0
-             :height 16.0 :track-height 3.5 :thumb-size 9.0
-             :fill-color acc
-             :track-color (or (egaf-style-get st :track) (egaf-style-get st :border))
-             :thumb-color (if em-p acc "#ffffff")
-             :on-commit (lambda (v) (egaf-ncm-api-set-volume cl app v)))))))))))
+                      :on-click (lambda (ev) (egaf-ncm-ui--open-quality-menu app ev))
+              (egaf-text (egaf-ncm-ui--quality-tag pref-q)
+                         :size 10.5 :color (egaf-style-get st :text-secondary) :ellipsis nil))
+            (egaf-icon-button
+             'comment :id 'ncm-comment-btn :size 26.0 :variant 'ghost :style st
+             :active (egaf-get app :comments-open) :active-color acc
+             :tooltip "歌曲评论 (c)"
+             :on-click (lambda (_e)
+                         (if (egaf-untracked (egaf-get app :comments-open))
+                             (egaf-batch
+                               (egaf-set app :comments-open nil)
+                               (egaf-set app :comment-reply-target nil))
+                           (when song (egaf-ncm-ui--open-comments app song)))))
+            (egaf-box :id 'ncm-lyric-btn
+                      :width 26.0 :height 26.0 :radius 6.0 :flex-shrink 0.0
+                      :align 'center :justify 'center
+                      :cursor 'hand :tooltip "全屏黑胶歌词 (l)"
+                      :hover-style (list :bg (egaf-style-get st :surface-hover))
+                      :on-click (lambda (_e)
+                                  (egaf-update app :lyrics-open #'not)
+                                  (when (and song (plist-get song :id))
+                                    (egaf-ncm-api-load-lyric cl app (plist-get song :id))))
+              (egaf-text "词" :size 13.5 :weight 'medium
+                         :color (if (egaf-get app :lyrics-open)
+                                    acc
+                                  (egaf-style-get st :text-secondary))
+                         :ellipsis nil))
+            (egaf-hstack :id 'ncm-queue-btn :gap 3.0 :align 'center :padding '(3 6)
+                         :radius 6.0 :flex-shrink 0.0 :cursor 'hand :tooltip "播放列表 (u)"
+                         :hover-style (list :bg (egaf-style-get st :surface-hover))
+                         :on-click (lambda (_e) (egaf-ncm-ui--toggle-queue app))
+              (egaf-icon 'menu :size 15.0
+                         :color (if (egaf-get app :queue-open)
+                                    acc
+                                  (egaf-style-get st :text-secondary)))
+              (when (consp q)
+                (egaf-text (format "%d" (length q)) :size 10.5 :font "tabular"
+                           :color (egaf-style-get st :text-muted) :ellipsis nil)))
+            (if compact-desk
+                (egaf-icon-button
+                 (if (<= vol 0.5) 'volume-mute 'volume)
+                 :id 'ncm-mute-btn :size 24.0 :variant 'ghost :style st :tooltip "调节音量"
+                 :on-click (lambda (ev) (egaf-ncm-ui--open-volume-menu app ev)))
+              (list
+               (egaf-icon-button
+                (if (<= vol 0.5) 'volume-mute 'volume)
+                :id 'ncm-mute-btn :size 24.0 :variant 'ghost :style st :tooltip "静音/恢复"
+                :on-click (lambda (_e) (egaf-ncm-ui--toggle-mute app)))
+               (egaf-box :width 72.0 :flex-shrink 0.0
+                 (egaf-slider
+                  :key 'ncm-vol :id 'ncm-vol-slider :style st
+                  :value vol :min 0.0 :max 100.0
+                  :height 16.0 :track-height 3.5 :thumb-size 9.0
+                  :fill-color acc
+                  :track-color (or (egaf-style-get st :track) (egaf-style-get st :border))
+                  :thumb-color (if em-p acc "#ffffff")
+                  :on-change (lambda (v) (egaf-set app :volume (float v)))
+                  :on-commit (lambda (v) (egaf-ncm-api-set-volume cl app v))))))))))))))
 
 ;;;; Right Slide-Over Queue Drawer (`egaf-drawer' + `egaf-reorder-list')
 
@@ -2968,7 +3133,7 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
                                (list :bg (egaf-style-get st :surface-hover)))
                 :on-click (lambda (_e) (egaf-ncm-api-queue-jump cl app idx))
                 (if is-cur
-                    (egaf-ncm-ui--eq-bars :key (format "qeq-%s" (plist-get s :id))
+                    (egaf-ncm-ui--eq-bars :key (format "qeq-%d-%s" qi (plist-get s :id))
                                               :playing playing-now
                                               :color (egaf-ncm-ui--accent st)
                                               :height 12.0)
@@ -3010,9 +3175,10 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
          (arm-end-y (+ 74.0 (* (- 112.0 74.0) arm))))
     (egaf-use-effect
      :vinyl-spin
-     (list playing)
+     (list playing egaf-motion-enabled)
      (lambda ()
-       (if (or (egaf-ncm-api--mock-p)
+       (if (or (not egaf-motion-enabled)
+               (egaf-ncm-api--mock-p)
                (not (and app (egaf-live-p app))))
            nil
          (let* ((target-arm (if playing 1.0 0.0))
@@ -3113,6 +3279,32 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
          (list :rect :x (- arm-end-x 6.0) :y (- arm-end-y 4.5)
                :w 15.0 :h 9.0 :r 3.5 :fill "#cbd5e1" :stroke "#ffffff" :line-width 1.0)))))))
 
+(egaf-defcomponent egaf-ncm-ui--yrc-line (&key words off mobile-p)
+  "Isolated per-word karaoke YRC active line subscribing to `:pos-sec'."
+  (let* ((app (egaf-use-app))
+         (pos (+ (float (or (egaf-get app :pos-sec) 0.0)) (float (or off 0.0))))
+         (runs nil))
+    (dolist (w words)
+      (let* ((ws (nth 0 w))
+             (wd (nth 1 w))
+             (wt (or (nth 2 w) ""))
+             (sung (and (numberp ws) (numberp wd)
+                        (>= pos (+ ws (* 0.35 wd))))))
+        (if (and runs (eq (caar runs) sung))
+            (setcdr (car runs) (concat (cdar runs) wt))
+          (push (cons sung wt) runs))))
+    (let ((spans
+           (mapcar (lambda (r)
+                     (list :text (cdr r)
+                           :color (if (car r) "#7DD3FC" "#ffffffaa")
+                           :weight 'bold))
+                   (nreverse runs))))
+      (apply #'egaf-rich-text
+             :width 'fill
+             :size (if mobile-p 17.5 19.0)
+             :line-height 1.45
+             spans))))
+
 (egaf-defcomponent egaf-ncm-ui--lyrics-scroller (&key mobile-p)
   "Isolated synced lyrics scroll list (LRC + bilingual + romaji + YRC karaoke)."
   (let* ((app (egaf-use-app))
@@ -3124,85 +3316,75 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
          (show-trans (egaf-get app :show-lyric-trans))
          (show-roma (egaf-get app :show-lyric-roma))
          (off (float (or (egaf-get app :lyric-offset) 0.0)))
-         (pos (+ (float (or (egaf-get app :pos-sec) 0.0)) off))
-         (act-i (max 0 (egaf-ncm-api-active-lyric-index lines pos))))
+         (act-comp (egaf-use-computed
+                    :act-idx
+                    (lambda ()
+                      (let* ((ls (egaf-get app :lyric-lines))
+                             (lo (float (or (egaf-get app :lyric-offset) 0.0)))
+                             (ps (+ (float (or (egaf-get app :pos-sec) 0.0)) lo)))
+                        (egaf-ncm-api-active-lyric-index ls ps)))))
+         (act-i (egaf-sig-get act-comp)))
     (egaf-vstack :width 'fill :flex 1.0 :overflow 'hidden
-      (egaf-ncm-dom-lyrics-nodes app)
+      (egaf-box :position 'absolute :width 0.0 :height 0.0 :pointer-events 'none
+        (egaf-ncm-dom-lyrics-nodes app act-i))
       (egaf-scroll
        :key 'ncm-lrc-scroll :scroll-id 'ncm-lrc-scroll
        :width 'fill :flex 1.0 :show-scrollbar t
-     :padding (if mobile-p '(8 4 28 0) '(12 14 40 0))
-     (if (null lines)
-         (egaf-text "纯音乐或暂无滚动歌词" :size 15.0 :color "#ffffff77")
-       (egaf-vstack :width 'fill :gap (if mobile-p 14.0 16.0)
-         (cl-loop for ln in lines for li from 0 collect
-                  (let* ((sec (car ln))
-                         (txt (cdr ln))
-                         (t-txt (and show-trans
-                                     (egaf-ncm-api-lyric-trans-at trans sec)))
-                         (r-txt (and show-roma
-                                     (egaf-ncm-api-lyric-trans-at roma sec)))
-                         (is-act (= li act-i))
-                         (dist (abs (- li (max 0 act-i))))
-                         (yrc-words (and is-act (consp yrc)
-                                         (cl-find-if
-                                          (lambda (yl)
-                                            (<= (abs (- (car yl) sec)) 0.6))
-                                          yrc))))
-                    (egaf-vstack
-                     :key (format "lrc-%d" li)
-                     :id (intern (format "ncm-lrc-ln-%d" li))
-                     :dom-item (list :collection 'lyrics
-                                     :item-id li
-                                     :index li
-                                     :object (list :id li :index li :time sec
-                                                   :text txt :trans t-txt))
-                     :width 'fill :gap 4.0 :cursor 'hand
-                     :on-click (lambda (_e)
-                                 (egaf-ncm-api-seek cl app (max 0.0 (- sec off))))
-                     (if (and is-act yrc-words (consp (nth 2 yrc-words)))
-                         (let* ((words (nth 2 yrc-words))
-                                (runs nil))
-                           (dolist (w words)
-                             (let* ((ws (nth 0 w))
-                                    (wd (nth 1 w))
-                                    (wt (or (nth 2 w) ""))
-                                    (sung (and (numberp ws) (numberp wd)
-                                               (>= pos (+ ws (* 0.35 wd))))))
-                               (if (and runs (eq (caar runs) sung))
-                                   (setcdr (car runs) (concat (cdar runs) wt))
-                                 (push (cons sung wt) runs))))
-                           (let ((spans
-                                  (mapcar (lambda (r)
-                                            (list :text (cdr r)
-                                                  :color (if (car r) "#7DD3FC" "#ffffffaa")
-                                                  :weight 'bold))
-                                          (nreverse runs))))
-                             (apply #'egaf-rich-text
-                                    :width 'fill
-                                    :size (if mobile-p 17.5 19.0)
-                                    :line-height 1.45
-                                    spans)))
-                       (egaf-text
-                        txt
-                        :size (if is-act (if mobile-p 17.5 19.0) (if mobile-p 14.0 15.5))
-                        :weight (if is-act 'bold 'normal)
-                        :color (cond (is-act "#ffffff")
-                                     ((<= dist 2) "#ffffff8c")
-                                     (t "#ffffff44"))
-                        :wrap t :line-height 1.45))
-                     (when (and (stringp r-txt) (not (string-empty-p r-txt)))
-                       (egaf-text
-                        r-txt
-                        :size (if is-act 12.5 11.0)
-                        :color (if is-act "#7DD3FCcc" "#ffffff4c")
-                        :wrap t :line-height 1.32))
-                     (when (and (stringp t-txt) (not (string-empty-p t-txt)))
-                       (egaf-text
-                        t-txt
-                        :size (if is-act 13.5 12.0)
-                        :color (if is-act "#ffffffbb" "#ffffff55")
-                        :wrap t :line-height 1.38)))))))))))
+       :padding (if mobile-p '(8 4 28 0) '(12 14 40 0))
+       (if (null lines)
+           (egaf-text "纯音乐或暂无滚动歌词" :size 15.0 :color "#ffffff77")
+         (egaf-vstack :width 'fill :gap (if mobile-p 14.0 16.0)
+           (cl-loop for ln in lines for li from 0 collect
+                    (let* ((sec (car ln))
+                           (txt (cdr ln))
+                           (t-txt (and show-trans
+                                       (egaf-ncm-api-lyric-trans-at trans sec)))
+                           (r-txt (and show-roma
+                                       (egaf-ncm-api-lyric-trans-at roma sec)))
+                           (is-act (and (>= act-i 0) (= li act-i)))
+                           (dist (if (>= act-i 0) (abs (- li act-i)) (1+ li)))
+                           (yrc-words (and is-act (consp yrc)
+                                           (cl-find-if
+                                            (lambda (yl)
+                                              (<= (abs (- (car yl) sec)) 0.6))
+                                            yrc))))
+                      (egaf-vstack
+                       :key (format "lrc-%d" li)
+                       :id (intern (format "ncm-lrc-ln-%d" li))
+                       :dom-item (list :collection 'lyrics
+                                       :item-id li
+                                       :index li
+                                       :object (list :id li :index li :time sec
+                                                     :text txt :trans t-txt))
+                       :width 'fill :gap 4.0 :cursor 'hand
+                       :on-click (lambda (_e)
+                                   (egaf-ncm-api-seek cl app (max 0.0 (- sec off))))
+                       (if (and is-act yrc-words (consp (nth 2 yrc-words)))
+                           (egaf-ncm-ui--yrc-line
+                            :key (format "yrc-%d" li)
+                            :words (nth 2 yrc-words)
+                            :off off
+                            :mobile-p mobile-p)
+                         (egaf-text
+                          txt
+                          :size (if is-act (if mobile-p 17.5 19.0) (if mobile-p 14.0 15.5))
+                          :weight (if is-act 'bold 'normal)
+                          :color (cond (is-act "#ffffff")
+                                       ((<= dist 2) "#ffffff8c")
+                                       (t "#ffffff44"))
+                          :wrap t :line-height 1.45))
+                       (when (and (stringp r-txt) (not (string-empty-p r-txt)))
+                         (egaf-text
+                          r-txt
+                          :size (if is-act 12.5 11.0)
+                          :color (if is-act "#7DD3FCcc" "#ffffff4c")
+                          :wrap t :line-height 1.32))
+                       (when (and (stringp t-txt) (not (string-empty-p t-txt)))
+                         (egaf-text
+                          t-txt
+                          :size (if is-act 13.5 12.0)
+                          :color (if is-act "#ffffffbb" "#ffffff55")
+                          :wrap t :line-height 1.38)))))))))))
 
 (egaf-defcomponent egaf-ncm-ui--ambient-backdrop (&key target-bg vw vh)
   "Smooth 0.45s ambient gradient crossfade backdrop on track change."
@@ -3210,8 +3392,8 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
          (c1 (or (nth 2 target-bg) "#1E4968"))
          (c2 (or (nth 3 target-bg) "#0F2638"))
          (prev-cell (egaf-use-memo :prev-cols nil (lambda () (list c1 c2 c1 c2))))
-         (prog-sig (egaf-use-signal :fade 1.0))
-         (p (float (or (egaf-sig-get prog-sig) 1.0))))
+         (prog-sig (egaf-use-signal :fade 1.0)))
+    (egaf-sig-get prog-sig)
     (egaf-use-effect
      :ambient-fade (list c1 c2)
      (lambda ()
@@ -3229,7 +3411,8 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                                       :duration 0.45 :ease 'ease-out))
              (egaf-sig-set prog-sig 1.0))))
        nil))
-    (let* ((from1 (nth 0 prev-cell))
+    (let* ((p (float (or (egaf-sig-peek prog-sig) 1.0)))
+           (from1 (nth 0 prev-cell))
            (from2 (nth 1 prev-cell))
            (cur1 (if (>= p 0.999) c1 (egaf-color-lerp from1 c1 p)))
            (cur2 (if (>= p 0.999) c2 (egaf-color-lerp from2 c2 p))))
@@ -3329,29 +3512,32 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                            (if pure-p "纯净歌词模式" "黑胶唱片模式"))
                          :size 11.5 :weight 'medium :color "#ffffffdd" :ellipsis nil))))
         ;; Center: Responsive Turntable + Synced Lyrics
-        (egaf-grid
-         :cols (if (or narrow pure-p) '((:fr 1)) '((:fr 1.0) (:fr 1.12)))
-         :gap (if mobile-p 10.0 24.0) :width 'fill :height body-h
-         :padding (cond (mobile-p '(4 16 10 16))
-                        (tablet-p '(8 28 14 28))
-                        (pure-p (list 8.0 (max 56.0 (* 0.5 (- vw (min 680.0 (- vw 112.0))))) 18.0
-                                      (max 56.0 (* 0.5 (- vw (min 680.0 (- vw 112.0)))))))
-                        (t '(8 56 18 56)))
-         (delq
-          nil
-          (list
-           (unless (or narrow pure-p)
-             (egaf-vstack :width 'fill :height (- body-h 16.0) :align 'center :justify 'center
-               (egaf-ncm-ui--vinyl-turntable
-                :key 'ncm-vinyl-comp
-                :cover cover-url
-                :playing playing)))
-           (egaf-vstack :width 'fill
-                        :height (- body-h (if mobile-p 6.0 16.0))
-                        :gap (if mobile-p 10.0 12.0) :overflow 'hidden
-                        :padding (cond (mobile-p '(2 0 0 0))
-                                       ((or narrow pure-p) '(8 12 0 12))
-                                       (t '(18 0 0 12)))
+        (let ((show-vinyl (and (not narrow) (not pure-p) (>= body-h 340.0))))
+          (egaf-grid
+           :cols (if show-vinyl '((:fr 1.0) (:fr 1.12)) '((:fr 1)))
+           :gap (if mobile-p 10.0 24.0) :width 'fill :height body-h
+           :padding (cond (mobile-p '(4 16 10 16))
+                          (tablet-p '(8 28 14 28))
+                          ((not show-vinyl)
+                           (list 8.0 (max 56.0 (* 0.5 (- vw (min 680.0 (- vw 112.0))))) 18.0
+                                 (max 56.0 (* 0.5 (- vw (min 680.0 (- vw 112.0)))))))
+                          (t '(8 56 18 56)))
+           (delq
+            nil
+            (list
+             (when show-vinyl
+               (egaf-vstack :width 'fill :height (- body-h 16.0)
+                            :align 'center :justify 'center :overflow 'hidden
+                 (egaf-ncm-ui--vinyl-turntable
+                  :key 'ncm-vinyl-comp
+                  :cover cover-url
+                  :playing playing)))
+             (egaf-vstack :width 'fill
+                          :height (- body-h (if mobile-p 6.0 16.0))
+                          :gap (if mobile-p 10.0 12.0) :overflow 'hidden
+                          :padding (cond (mobile-p '(2 0 0 0))
+                                         ((not show-vinyl) '(8 12 0 12))
+                                         (t '(18 0 0 12)))
              ;; Track heading (compact vinyl cover + metadata on mobile vinyl mode)
              (if (and mobile-p (not pure-p))
                  (egaf-hstack :width 'fill :gap 12.0 :align 'center :flex-shrink 0.0
@@ -3430,11 +3616,18 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                  (egaf-box :id 'ncm-lrc-off-minus :padding '(1 5) :radius 999.0 :cursor 'hand
                            :hover-style '(:bg "#ffffff28") :tooltip "歌词延后 0.5 秒"
                            :on-click (lambda (_e)
-                                       (egaf-set app :lyric-offset (- l-off 0.5)))
+                                       (egaf-batch
+                                         (egaf-set app :lyric-offset (- l-off 0.5))
+                                         (egaf-set app :last-lyric-scroll-idx -1))
+                                       (egaf-ncm-api-sync-lyric-scroll app))
                    (egaf-text "-0.5s" :size 10.0 :font "tabular" :color "#ffffffbb" :ellipsis nil))
                  (egaf-box :id 'ncm-lrc-off-reset :padding '(1 4) :radius 999.0 :cursor 'hand
                            :hover-style '(:bg "#ffffff28") :tooltip "重置歌词时间偏移"
-                           :on-click (lambda (_e) (egaf-set app :lyric-offset 0.0))
+                           :on-click (lambda (_e)
+                                       (egaf-batch
+                                         (egaf-set app :lyric-offset 0.0)
+                                         (egaf-set app :last-lyric-scroll-idx -1))
+                                       (egaf-ncm-api-sync-lyric-scroll app))
                    (egaf-text (if (< (abs l-off) 0.05) "0s" (format "%+.1fs" l-off))
                               :size 10.0 :font "tabular" :weight 'medium
                               :color (if (< (abs l-off) 0.05) "#ffffff88" "#7DD3FC")
@@ -3442,7 +3635,10 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                  (egaf-box :id 'ncm-lrc-off-plus :padding '(1 5) :radius 999.0 :cursor 'hand
                            :hover-style '(:bg "#ffffff28") :tooltip "歌词提前 0.5 秒"
                            :on-click (lambda (_e)
-                                       (egaf-set app :lyric-offset (+ l-off 0.5)))
+                                       (egaf-batch
+                                         (egaf-set app :lyric-offset (+ l-off 0.5))
+                                         (egaf-set app :last-lyric-scroll-idx -1))
+                                       (egaf-ncm-api-sync-lyric-scroll app))
                    (egaf-text "+0.5s" :size 10.0 :font "tabular" :color "#ffffffbb" :ellipsis nil)))
                (egaf-box :id 'ncm-lrc-copy-btn
                          :padding '(4 9) :radius 999.0 :flex-shrink 0.0 :cursor 'hand
@@ -3458,7 +3654,7 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                                          (egaf-ncm-api-notify app "当前曲目暂无可复制歌词" 'info 1.6))))
                  (egaf-text "复制" :size 11.0 :weight 'medium :color "#ffffffcc" :ellipsis nil)))
              ;; Scrollable LRC/YRC lyrics (isolated component: 0 root renders on tick)
-             (egaf-ncm-ui--lyrics-scroller :key 'ncm-lrc-sc-comp :mobile-p mobile-p)))))
+             (egaf-ncm-ui--lyrics-scroller :key 'ncm-lrc-sc-comp :mobile-p mobile-p))))))
         ;; Responsive Bottom Transport Dock (Mobile 3-row / Tablet 2-row / Desktop 1-row)
         (cond
          ;; Mobile (< 560px): Native iOS / NetEase 3-row touch-friendly dock
@@ -3499,14 +3695,14 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                :color "#ffffffcc" :hover-bg "#ffffff1c" :active-bg "#ffffff30"
                :active (egaf-get app :queue-open) :active-color "#7DD3FC"
                :tooltip "播放列表 (u)"
-               :on-click (lambda (_e) (egaf-update app :queue-open #'not))))
+               :on-click (lambda (_e) (egaf-ncm-ui--toggle-queue app))))
             ;; Row 3: Utility strip (Heart · Quality pill · Volume menu)
             (egaf-hstack :width 'fill :height 28.0 :padding '(0 8) :align 'center :justify 'between
               (egaf-icon-button
                (if liked 'heart-filled 'heart)
                :id 'ncm-lrc-like-btn :size 28.0 :variant 'ghost :radius 999.0 :style st
                :color "#ffffffcc" :hover-bg "#ffffff1c" :active-bg "#ffffff30"
-               :active liked :active-color (egaf-ncm-ui--like-color st)
+               :active liked :active-color "#FF5A65"
                :tooltip "喜欢"
                :on-click (lambda (_e)
                            (when song (egaf-ncm-api-toggle-like cl app (plist-get song :id)))))
@@ -3536,7 +3732,7 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                  (if liked 'heart-filled 'heart)
                  :id 'ncm-lrc-like-btn :size 30.0 :variant 'ghost :radius 999.0 :style st
                  :color "#ffffffcc" :hover-bg "#ffffff1c" :active-bg "#ffffff30"
-                 :active liked :active-color (egaf-ncm-ui--like-color st)
+                 :active liked :active-color "#FF5A65"
                  :tooltip "喜欢"
                  :on-click (lambda (_e)
                              (when song (egaf-ncm-api-toggle-like cl app (plist-get song :id)))))
@@ -3579,7 +3775,7 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                  :color "#ffffffcc" :hover-bg "#ffffff1c" :active-bg "#ffffff30"
                  :active (egaf-get app :queue-open) :active-color "#7DD3FC"
                  :tooltip "播放列表 (u)"
-                 :on-click (lambda (_e) (egaf-update app :queue-open #'not)))
+                 :on-click (lambda (_e) (egaf-ncm-ui--toggle-queue app)))
                 (egaf-icon-button
                  (if (<= vol 0.5) 'volume-mute 'volume)
                  :id 'ncm-lrc-mute-btn :size 28.0 :variant 'ghost :radius 999.0 :style st
@@ -3601,7 +3797,7 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                  (if liked 'heart-filled 'heart)
                  :id 'ncm-lrc-like-btn :size 30.0 :variant 'ghost :radius 999.0 :style st
                  :color "#ffffffcc" :hover-bg "#ffffff1c" :active-bg "#ffffff30"
-                 :active liked :active-color (egaf-ncm-ui--like-color st)
+                 :active liked :active-color "#FF5A65"
                  :tooltip "喜欢"
                  :on-click (lambda (_e)
                              (when song (egaf-ncm-api-toggle-like cl app (plist-get song :id)))))
@@ -3658,21 +3854,29 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                  :color "#ffffffcc" :hover-bg "#ffffff1c" :active-bg "#ffffff30"
                  :active (egaf-get app :queue-open) :active-color "#7DD3FC"
                  :tooltip "播放列表 (u)"
-                 :on-click (lambda (_e) (egaf-update app :queue-open #'not)))
-                (egaf-icon-button
-                 (if (<= vol 0.5) 'volume-mute 'volume)
-                 :id 'ncm-lrc-mute-btn :size 26.0 :variant 'ghost :radius 999.0 :style st
-                 :color "#ffffffcc" :hover-bg "#ffffff1c" :active-bg "#ffffff30"
-                 :tooltip "静音/恢复"
-                 :on-click (lambda (_e)
-                             (egaf-ncm-api-set-volume cl app (if (<= vol 0.5) 70.0 0.0))))
-                (egaf-box :width 72.0 :flex-shrink 0.0
-                  (egaf-slider
-                   :key 'ncm-lrc-vol :id 'ncm-lrc-vol-slider :style st
-                   :value vol :min 0.0 :max 100.0
-                   :height 14.0 :track-height 3.0 :thumb-size 9.0
-                   :fill-color "#ffffffcc" :track-color "#ffffff28" :thumb-color "#ffffff"
-                   :on-commit (lambda (v) (egaf-ncm-api-set-volume cl app v))))))))))))))))
+                 :on-click (lambda (_e) (egaf-ncm-ui--toggle-queue app)))
+                (if (< vw 960.0)
+                    (egaf-icon-button
+                     (if (<= vol 0.5) 'volume-mute 'volume)
+                     :id 'ncm-lrc-mute-btn :size 26.0 :variant 'ghost :radius 999.0 :style st
+                     :color "#ffffffcc" :hover-bg "#ffffff1c" :active-bg "#ffffff30"
+                     :tooltip "调节音量"
+                     :on-click (lambda (ev) (egaf-ncm-ui--open-volume-menu app ev)))
+                  (list
+                   (egaf-icon-button
+                    (if (<= vol 0.5) 'volume-mute 'volume)
+                    :id 'ncm-lrc-mute-btn :size 26.0 :variant 'ghost :radius 999.0 :style st
+                    :color "#ffffffcc" :hover-bg "#ffffff1c" :active-bg "#ffffff30"
+                    :tooltip "静音/恢复"
+                    :on-click (lambda (_e) (egaf-ncm-ui--toggle-mute app)))
+                   (egaf-box :width 72.0 :flex-shrink 0.0
+                     (egaf-slider
+                      :key 'ncm-lrc-vol :id 'ncm-lrc-vol-slider :style st
+                      :value vol :min 0.0 :max 100.0
+                      :height 14.0 :track-height 3.0 :thumb-size 9.0
+                      :fill-color "#ffffffcc" :track-color "#ffffff28" :thumb-color "#ffffff"
+                      :on-change (lambda (v) (egaf-set app :volume (float v)))
+                      :on-commit (lambda (v) (egaf-ncm-api-set-volume cl app v))))))))))))))))))
 
 ;;;; Mobile Slide-Over Library & Navigation Drawer (`egaf-drawer')
 
@@ -3685,7 +3889,11 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
          (rec-pls (and open (egaf-get app :playlists)))
          (dls (and open (egaf-get app :downloads)))
          (liked-ids (and open (egaf-get app :liked-ids)))
-         (pls (if (consp my-pls) my-pls (cl-subseq rec-pls 0 (min 10 (length rec-pls)))))
+         (det (and open (eq nav 'detail) (egaf-get app :detail)))
+         (active-pl-id (and det (eq (plist-get det :kind) 'playlist) (plist-get det :id)))
+         (created-pls (and open (cl-remove-if (lambda (p) (plist-get p :sub)) my-pls)))
+         (sub-pls (and open (cl-remove-if-not (lambda (p) (plist-get p :sub)) my-pls)))
+         (fallback-pls (and open (null my-pls) (cl-subseq rec-pls 0 (min 10 (length rec-pls)))))
          (hov-bg (egaf-color-alpha (egaf-style-get st :text) 0.055))
          (go (lambda (target)
                (egaf-set app :mobile-nav-open nil)
@@ -3767,32 +3975,44 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                                      :color (if act (egaf-color-alpha (egaf-ncm-ui--accent-fg st) 0.85)
                                               (egaf-style-get st :text-muted))
                                      :ellipsis nil))))))
-          (when (consp pls)
-            (egaf-divider :color (egaf-style-get st :border-subtle)))
-          (when (consp pls)
-            (egaf-vstack :width 'fill :gap 2.0
-              (egaf-box :padding '(0 10 4 10)
-                (egaf-text (if (consp my-pls)
-                               (format "创建的歌单 %d" (length my-pls))
-                             "推荐歌单")
-                           :size 11.0 :weight 'medium
-                           :color (egaf-style-get st :text-muted) :ellipsis nil))
-              (cl-loop for pl in (cl-subseq pls 0 (min 20 (length pls))) collect
-                       (let ((p pl))
-                         (egaf-hstack
-                          :key (format "md-pl-%s" (plist-get p :id))
-                          :width 'fill :height 42.0 :padding '(0 8) :gap 9.0
-                          :align 'center :radius 8.0 :cursor 'hand
-                          :hover-style (list :bg hov-bg)
-                          :on-click (lambda (_e)
-                                      (funcall go (cons 'pl (plist-get p :id))))
-                          (egaf-image (or (plist-get p :cover-sm) (plist-get p :cover) "")
-                                      :width 28.0 :height 28.0 :radius 5.0
-                                      :fallback-bg (egaf-style-get st :surface-2)
-                                      :fallback-icon 'music)
-                          (egaf-text (or (plist-get p :name) "歌单")
-                                     :flex 1.0 :size 12.5
-                                     :color (egaf-style-get st :text) :ellipsis t))))))))))))
+          (cl-loop for grp in (delq nil
+                                    (list (when (consp created-pls)
+                                            (cons (format "创建的歌单 %d" (length created-pls))
+                                                  (cl-subseq created-pls 0 (min 12 (length created-pls)))))
+                                          (when (consp sub-pls)
+                                            (cons (format "收藏的歌单 %d" (length sub-pls))
+                                                  (cl-subseq sub-pls 0 (min 12 (length sub-pls)))))
+                                          (when (consp fallback-pls)
+                                            (cons "推荐歌单" fallback-pls))))
+                   collect
+                   (egaf-vstack :key (format "md-grp-%s" (car grp)) :width 'fill :gap 2.0
+                     (egaf-divider :color (egaf-style-get st :border-subtle))
+                     (egaf-box :padding '(6 10 4 10)
+                       (egaf-text (car grp)
+                                  :size 11.0 :weight 'medium
+                                  :color (egaf-style-get st :text-muted) :ellipsis nil))
+                     (cl-loop for pl in (cdr grp) collect
+                              (let* ((p pl)
+                                     (act (and active-pl-id
+                                               (egaf-ncm-ui--id-equal active-pl-id (plist-get p :id)))))
+                                (egaf-hstack
+                                 :key (format "md-pl-%s" (plist-get p :id))
+                                 :width 'fill :height 40.0 :padding '(0 8) :gap 9.0
+                                 :align 'center :radius 8.0 :cursor 'hand
+                                 :bg (when act (egaf-ncm-ui--pill-bg st))
+                                 :hover-style (unless act (list :bg hov-bg))
+                                 :on-click (lambda (_e)
+                                             (funcall go (cons 'pl (plist-get p :id))))
+                                 (egaf-image (or (plist-get p :cover-sm) (plist-get p :cover) "")
+                                             :width 26.0 :height 26.0 :radius 5.0
+                                             :fallback-bg (egaf-style-get st :surface-2)
+                                             :fallback-icon 'music)
+                                 (egaf-text (or (plist-get p :name) "歌单")
+                                            :flex 1.0 :size 12.5
+                                            :weight (if act 'medium 'normal)
+                                            :color (if act (egaf-ncm-ui--accent-fg st)
+                                                     (egaf-style-get st :text))
+                                            :ellipsis t))))))))))))
 
 ;;;; Multi-Tab Login Modal (SMS + Built-in QR Scan + Direct Cookie Paste)
 
@@ -3928,7 +4148,12 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                    (egaf-text "清空" :id 'ncm-hist-clear-btn :size 11.0 :cursor 'hand
                               :color (egaf-style-get st :text-muted)
                               :hover-style (list :color (egaf-ncm-ui--accent st))
-                              :on-click (lambda (_e) (egaf-ncm-api-search-history-clear app))))
+                              :on-click (lambda (_e)
+                                          (when (timerp (egaf-ncm-client-blur-timer cl))
+                                            (ignore-errors (cancel-timer (egaf-ncm-client-blur-timer cl)))
+                                            (setf (egaf-ncm-client-blur-timer cl) nil))
+                                          (egaf-ncm-api-search-history-clear app)
+                                          (egaf-focus app 'ncm-search-input))))
                  (egaf-hstack :width 'fill :gap 6.0 :wrap t
                    (cl-loop for kw in hist for hi from 0 collect
                             (let ((term kw))
@@ -3944,7 +4169,11 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                                          :align 'center :justify 'center :cursor 'hand
                                          :on-click (lambda (ev)
                                                      (egaf-stop-propagation ev)
-                                                     (egaf-ncm-api-search-history-remove app term))
+                                                     (when (timerp (egaf-ncm-client-blur-timer cl))
+                                                       (ignore-errors (cancel-timer (egaf-ncm-client-blur-timer cl)))
+                                                       (setf (egaf-ncm-client-blur-timer cl) nil))
+                                                     (egaf-ncm-api-search-history-remove app term)
+                                                     (egaf-focus app 'ncm-search-input))
                                  (egaf-icon 'close :size 8.5 :color (egaf-style-get st :text-muted)))))))))
              (egaf-vstack :width 'fill :gap 7.0
                (egaf-hstack :width 'fill :align 'center :gap 5.0
@@ -4063,7 +4292,7 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
      :width 'fill :padding '(10 4) :gap 10.0 :align 'start
      :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
      (egaf-avatar (plist-get c :user-avatar) :size 34.0 :style st
-                  :fallback-text (substring uname 0 (min 1 (length uname))))
+                  :fallback-text (egaf-ncm-ui--initial-char uname "乐"))
      (egaf-vstack :flex 1.0 :gap 5.0 :overflow 'hidden
        (egaf-hstack :width 'fill :align 'center :justify 'between :gap 8.0
          (egaf-text uname :size 12.0 :weight 'medium
@@ -4078,28 +4307,29 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
            (egaf-text (format "@%s：%s" (or (plist-get br :user) "用户") (plist-get br :content))
                       :width 'fill :size 11.5 :color (egaf-style-get st :text-muted)
                       :wrap t :line-height 1.38)))
-       (egaf-hstack :width 'fill :justify 'end :align 'center :gap 6.0
-         (egaf-hstack :id (intern (format "ncm-cmt-reply-%s" cid))
-                      :padding '(2 7) :gap 4.0 :radius 999.0 :align 'center :cursor 'hand
-                      :hover-style (list :bg (egaf-style-get st :surface-hover))
-                      :on-click (lambda (_e)
-                                  (egaf-set app :comment-reply-target (list :id cid :user uname))
-                                  (egaf-focus app 'ncm-comment-input))
-           (egaf-icon 'comment :size 11.0 :color (egaf-style-get st :text-muted))
-           (egaf-text "回复" :size 11.0 :color (egaf-style-get st :text-muted) :ellipsis nil))
-         (egaf-hstack :id (intern (format "ncm-cmt-like-%s" cid))
-                      :padding '(2 7) :gap 4.0 :radius 999.0 :align 'center :cursor 'hand
-                      :hover-style (list :bg (egaf-style-get st :surface-hover))
-                      :on-click (lambda (_e)
-                                  (egaf-ncm-api-like-comment cl app song-id cid liked))
-           (egaf-icon (if liked 'heart-filled 'heart) :size 12.0
-                      :color (if liked (egaf-ncm-ui--like-color st)
-                               (egaf-style-get st :text-muted)))
-           (when (> cnt 0)
-             (egaf-text (egaf-ncm-api-format-count cnt) :size 11.0 :font "tabular"
+       (let ((id-pfx (if (string= key-prefix "hc") "ncm-cmt" (format "ncm-cmt-%s" key-prefix))))
+         (egaf-hstack :width 'fill :justify 'end :align 'center :gap 6.0
+           (egaf-hstack :id (intern (format "%s-reply-%s" id-pfx cid))
+                        :padding '(2 7) :gap 4.0 :radius 999.0 :align 'center :cursor 'hand
+                        :hover-style (list :bg (egaf-style-get st :surface-hover))
+                        :on-click (lambda (_e)
+                                    (egaf-set app :comment-reply-target (list :id cid :user uname))
+                                    (egaf-focus app 'ncm-comment-input))
+             (egaf-icon 'comment :size 11.0 :color (egaf-style-get st :text-muted))
+             (egaf-text "回复" :size 11.0 :color (egaf-style-get st :text-muted) :ellipsis nil))
+           (egaf-hstack :id (intern (format "%s-like-%s" id-pfx cid))
+                        :padding '(2 7) :gap 4.0 :radius 999.0 :align 'center :cursor 'hand
+                        :hover-style (list :bg (egaf-style-get st :surface-hover))
+                        :on-click (lambda (_e)
+                                    (egaf-ncm-api-like-comment cl app song-id cid liked))
+             (egaf-icon (if liked 'heart-filled 'heart) :size 12.0
                         :color (if liked (egaf-ncm-ui--like-color st)
-                                 (egaf-style-get st :text-muted))
-                        :ellipsis nil))))))))
+                                 (egaf-style-get st :text-muted)))
+             (when (> cnt 0)
+               (egaf-text (egaf-ncm-api-format-count cnt) :size 11.0 :font "tabular"
+                          :color (if liked (egaf-ncm-ui--like-color st)
+                                   (egaf-style-get st :text-muted))
+                          :ellipsis nil)))))))))
 
 (defun egaf-ncm-ui--render-comments-drawer (app st)
   "Render slide-over Song Comments drawer with infinite pagination and reply."
@@ -4120,7 +4350,7 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
      :side 'right :width 420.0 :z 225 :style st
      :title "歌曲评论"
      :subtitle (if song (format "%s · %s 条"
-                                (or (plist-get song :name) "")
+                                (egaf-ncm-ui--truncate (or (plist-get song :name) "") 16)
                                 (if (> total 0) (egaf-ncm-api-format-count total) "0"))
                  "")
      :on-close (lambda ()
@@ -4130,7 +4360,8 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
      :body
      (when open
        (egaf-vstack :width 'fill :flex 1.0 :overflow 'hidden
-         (egaf-ncm-dom-comments-nodes app)
+         (egaf-box :position 'absolute :width 0.0 :height 0.0 :pointer-events 'none
+           (egaf-ncm-dom-comments-nodes app))
          (egaf-scroll
           :key 'ncm-cmt-scroll :scroll-id 'ncm-cmt-scroll
         :width 'fill :flex 1.0 :show-scrollbar t :padding '(8 16 18 16)
@@ -4470,23 +4701,27 @@ out the occluded main workspace underneath to cut DOM & GPU scene work by >50%."
           (egaf-icon-button 'skip-next :size 28.0 :variant 'ghost :style st
                             :on-click (lambda (_e) (egaf-ncm-api-step cl app 1)))))
       (egaf-scroll :key 'sb-q-sc :scroll-id 'ncm-sb-q-sc
-                   :width 'fill :flex 1.0 :show-scrollbar t :padding '(0 14 0 0)
-        (egaf-vstack :width 'fill :gap 2.0
+                   :width 'fill :flex 1.0 :show-scrollbar t :padding '(0 10 0 0)
+        (egaf-vstack :width 'fill :gap 0.0
           (cl-loop for s in q for qi from 0 collect
                    (let ((idx qi)
                          (is-cur (egaf-ncm-ui--id-equal cur-id (plist-get s :id))))
                      (egaf-hstack
-                      :key (format "sbq-%d" qi) :width 'fill :height 40.0
-                      :padding '(0 8) :gap 8.0 :radius 6.0 :align 'center :cursor 'hand
+                      :key (format "sbq-%d" qi)
+                      :id (intern (format "ncm-sb-row-%d" qi))
+                      :width 'fill :height 28.0
+                      :padding '(0 8) :gap 8.0 :radius 5.0 :align 'center
+                      :overflow 'hidden :cursor 'hand
                       :bg (when is-cur (egaf-style-get st :accent-soft))
                       :hover-style (unless is-cur (list :bg (egaf-style-get st :surface-hover)))
                       :on-click (lambda (_e) (egaf-ncm-api-queue-jump cl app idx))
-                      (egaf-text (plist-get s :name) :flex 1.0 :size 12.0
+                      (egaf-text (or (plist-get s :name) "") :flex 1.0 :size 12.0
                                  :weight (if is-cur 'bold 'normal)
                                  :color (if is-cur (egaf-ncm-ui--accent st)
                                           (egaf-style-get st :text))
                                  :ellipsis t)
                       (egaf-text (or (plist-get s :artist) "") :size 11.0
+                                 :max-width 88.0 :flex-shrink 0.0 :align 'right
                                  :color (egaf-style-get st :text-muted) :ellipsis t)))))))))
 
 (provide 'egaf-ncm-ui)
