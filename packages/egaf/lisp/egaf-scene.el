@@ -2061,7 +2061,12 @@ SPEC keys:
       (maphash (lambda (id op) (puthash id op vt)) next-vt)
       (when ops
         (setq ops (nreverse ops))
-        (egfx-scene-apply canvas ops)
+        (condition-case err
+            (egfx-scene-apply canvas ops)
+          (error
+           (egaf--scene-reset scene)
+           (ignore-errors (egfx-scene-apply canvas '((:clear))))
+           (signal (car err) (cdr err))))
         (length ops)))))
 
 ;;;; Inspector Debug Overlay
@@ -2218,7 +2223,14 @@ commits the full scene cleanly to the new `egfx-canvas'."
               (egaf--scene-last-scroll-only scene) nil
               (egaf--scene-last-texts scene) (nreverse (car texts-cell)))
         (when ops
-          (egfx-scene-apply canvas ops))
+          (condition-case err
+              (egfx-scene-apply canvas ops)
+            (error
+             ;; Roll back cached live items/groups so the next flush re-emits
+             ;; a complete scene instead of sending orphaned diffs forever.
+             (egaf--scene-reset scene)
+             (ignore-errors (egfx-scene-apply canvas '((:clear))))
+             (signal (car err) (cdr err)))))
         (length ops)))))
 
 (defun egaf--scene-patch-op (op prop-overrides)
@@ -2262,7 +2274,12 @@ and dispatches a single `egfx-scene-apply' with zero reconcile or layout."
                 (push next ops))))))
       (when ops
         (setq ops (nreverse ops))
-        (egfx-scene-apply canvas ops)
+        (condition-case err
+            (egfx-scene-apply canvas ops)
+          (error
+           (egaf--scene-reset scene)
+           (ignore-errors (egfx-scene-apply canvas '((:clear))))
+           (signal (car err) (cdr err))))
         (length ops)))))
 
 (defun egaf--scene-scroll-fast (scene canvas scroll-id sx sy style &optional skip-coords)
@@ -2302,7 +2319,12 @@ is non-nil, defers child screen-coord recalculation for lazy pointer sync."
           (cl-incf (egaf--scene-flush-count scene))
           (setf (egaf--scene-last-op-count scene) (length ops)
                 (egaf--scene-last-scroll-only scene) t)
-          (egfx-scene-apply canvas ops))
+          (condition-case err
+              (egfx-scene-apply canvas ops)
+            (error
+             (egaf--scene-reset scene)
+             (ignore-errors (egfx-scene-apply canvas '((:clear))))
+             (signal (car err) (cdr err)))))
         t))))
 
 (provide 'egaf-scene)

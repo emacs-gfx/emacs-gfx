@@ -4,6 +4,12 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.4] - 2026-12-16
+
+### Fixed
+- **Windows header corruption & `scene-apply string offset out of bounds`**: Decode raw Windows ANSI/codepage (`w32-ansi-code-page`, e.g. CP936/GBK) and `eight-bit` font family names returned by `font-get :family` / `face-attribute :family` cleanly into UTF-8 in `egfx-browser--font-family-name` and `egfx-browser--shell-font-spec` (requiring `egfx >= 0.2.9` for strict UTF-8 FFI string-table packing and `egaf >= 0.1.9` for atomic scene cache rollback on `egfx-scene-apply` errors).
+- **Windows high-DPI (`egaf-ui-scale != 1.0`) topbar sync**: Divide raw chrome pixel rect dimensions by `egaf-app-effective-ui-scale` in `egfx-browser--shell-sync-now` so `egaf-app-width`/`height` remain in logical `dp` instead of being clobbered with scaled physical pixels, and pass the active browser frame into `egfx-browser--shell-topbar-height-dp`.
+
 ## [0.8.3] - 2026-12-15
 
 ### Added

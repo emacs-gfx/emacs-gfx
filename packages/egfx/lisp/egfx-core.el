@@ -387,17 +387,94 @@ or a list of `(X Y W H)' frame-relative logical pixel rectangles.")
     (aset buf (+ pos 2) (logand (ash n -16) #xff))
     (aset buf (+ pos 3) (logand (ash n -24) #xff))))
 
+(defvar w32-ansi-code-page)
+
+(defconst egfx--unibyte-hi-re (unibyte-string ?\[ #x80 ?- #xff ?\])
+  "Regexp matching any non-ASCII byte (`0x80..0xFF') in a unibyte string.")
+
+(defconst egfx--non-utf8-char-re "[^\x00-\xd7ff\xe000-\x10ffff]"
+  "Regexp matching Emacs chars rejected or shrunk by UTF-8 FFI encoding.
+Covers UTF-16 surrogates (`#xD800..#xDFFF'), extended non-Unicode chars
+\(`#x110000..#x3FFF7F'), and raw eight-bit bytes (`#x3FFF80..#x3FFFFF').")
+
+(defconst egfx--eight-bit-run-re (format "[%c-%c]+" #x3fff80 #x3fffff)
+  "Regexp matching contiguous raw eight-bit byte runs in a multibyte string.")
+
+(defun egfx--decode-unibyte-utf8 (bytes)
+  "Decode unibyte BYTES into a strict valid-Unicode multibyte string.
+Tries UTF-8 first, then the platform ANSI / locale coding systems (e.g.
+Windows `w32-ansi-code-page' `cp936' for `w32font' CJK family names), and
+replaces any undecodable bytes with U+FFFD so `(string-bytes RESULT)' always
+equals the exact byte length copied across FFI by `copy_string_contents'."
+  (save-match-data
+    (let ((utf8 (decode-coding-string bytes 'utf-8-unix)))
+      (if (not (string-match-p egfx--non-utf8-char-re utf8))
+          (substring-no-properties utf8)
+        (let* ((w32-cp (let ((cp (bound-and-true-p w32-ansi-code-page)))
+                         (and (integerp cp) (> cp 0)
+                              (intern (format "cp%d" cp)))))
+               (cands (list w32-cp
+                            (bound-and-true-p locale-coding-system)
+                            (bound-and-true-p default-file-name-coding-system)))
+               (decoded nil))
+          (while (and cands (null decoded))
+            (let ((cs (pop cands)))
+              (when (and cs (coding-system-p cs))
+                (let ((base (coding-system-base cs)))
+                  (unless (memq base '(utf-8 utf-8-emacs utf-8-auto
+                                             raw-text no-conversion
+                                             binary undecided))
+                    (let* ((cs-unix (or (ignore-errors
+                                          (coding-system-change-eol-conversion
+                                           base 'unix))
+                                        cs))
+                           (cand (ignore-errors
+                                   (decode-coding-string bytes cs-unix))))
+                      (when (and (stringp cand)
+                                 (not (string-match-p egfx--non-utf8-char-re cand)))
+                        (setq decoded (substring-no-properties cand)))))))))
+          (or decoded
+              (substring-no-properties
+               (replace-regexp-in-string
+                egfx--non-utf8-char-re "\ufffd" utf8 t t))))))))
+
+(defun egfx--sanitize-utf8-str (str)
+  "Sanitize multibyte STR so every character is a valid Unicode scalar value.
+Recovers contiguous raw eight-bit byte runs (such as Windows `w32' ANSI font
+names concatenated into a multibyte string) via `egfx--decode-unibyte-utf8',
+then replaces any remaining surrogates or non-Unicode chars with U+FFFD."
+  (save-match-data
+    (let ((s (if (string-match-p egfx--eight-bit-run-re str)
+                 (replace-regexp-in-string
+                  egfx--eight-bit-run-re
+                  (lambda (run)
+                    (egfx--decode-unibyte-utf8
+                     (apply #'unibyte-string
+                            (mapcar (lambda (c) (logand c #xff)) run))))
+                  str t t)
+               str)))
+      (if (string-match-p egfx--non-utf8-char-re s)
+          (substring-no-properties
+           (replace-regexp-in-string egfx--non-utf8-char-re "\ufffd" s t t))
+        (substring-no-properties s)))))
+
 (defsubst egfx--to-utf8-str (raw)
-  "Return RAW as a UTF-8 multibyte string without copying when already multibyte."
-  (cond
-   ((null raw) "")
-   ((stringp raw)
-    (if (multibyte-string-p raw)
-        raw
-      (decode-coding-string raw 'utf-8)))
-   (t
-    (let ((s (format "%s" raw)))
-      (if (multibyte-string-p s) s (decode-coding-string s 'utf-8))))))
+  "Return RAW as a valid-Unicode string whose `string-bytes' equals UTF-8 bytes.
+Zero-copy on the fast path for pure ASCII unibyte and valid Unicode multibyte
+strings; decodes locale-encoded unibyte or raw eight-bit bytes safely so
+`scene-apply' / `submit-frame' offsets never mismatch C `copy_string_contents'."
+  (let ((s (cond ((null raw) "")
+                 ((stringp raw) raw)
+                 (t (format "%s" raw)))))
+    (cond
+     ((= (length s) 0) "")
+     ((multibyte-string-p s)
+      (if (string-match-p egfx--non-utf8-char-re s)
+          (egfx--sanitize-utf8-str s)
+        s))
+     ((string-match-p egfx--unibyte-hi-re s)
+      (egfx--decode-unibyte-utf8 s))
+     (t s))))
 
 (defun egfx--parse-color-rgba (color &optional alpha-default)
   "Parse COLOR (hex string or Emacs color name) to `(R G B A)' floats in 0..1."

@@ -75,10 +75,11 @@
 Uses CoreText on macOS, Pango/Cairo on Linux, and DirectWrite on Windows.
 Returns plist `(:width W :height H :ascent A :descent D)' in logical pixels.
 Results are cached; degrades cleanly when the native module is absent."
-  (let* ((str (if (stringp text) text (format "%s" (or text ""))))
+  (let* ((str (egfx--to-utf8-str (or text "")))
          (sz (max 4.0 (float (or size 13.0))))
          (sz-q (round (* sz 2.0)))
-         (fam (and (stringp font) (not (string-empty-p font)) font))
+         (fam (and (stringp font) (not (string-empty-p font))
+                   (egfx--to-utf8-str font)))
          (flags (egfx--encode-text-flags weight italic nil nil))
          (key (list str sz-q fam flags)))
     (or (gethash key egfx--measure-cache)
@@ -762,7 +763,7 @@ decodes cleanly, or nil on mock/headless backends or unreadable files."
              (stringp file)
              (not (string-empty-p file)))
     (let ((surf (egfx-canvas-surface canvas))
-          (path (expand-file-name file)))
+          (path (egfx--to-utf8-str (expand-file-name file))))
       (when (and (eq (egfx-surface-backend surf) 'native-gpu)
                  (file-readable-p path))
         (let ((res (ignore-errors

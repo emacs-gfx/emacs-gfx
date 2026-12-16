@@ -1533,5 +1533,113 @@
       (ignore-errors (delete-directory tmp-pkg t))
       (ignore-errors (delete-directory tmp-xdg t)))))
 
+(ert-deftest egfx-test-to-utf8-str-and-scene-apply-string-table ()
+  "UTF-8 string normalization prevents `scene-apply string offset out of bounds'.
+Covers Windows `w32' CP936/GBK font family names, raw eight-bit runs promoted
+into multibyte strings, extended non-Unicode Emacs chars, lone surrogates,
+`egfx-scene-apply', `egfx--2d-pack-submit-meta', and `egfx-measure-text'."
+  (let* ((ascii-u (string-as-unibyte "Consolas"))
+         (valid-m "Consolas, 微软雅黑, 🚀 标签页")
+         (utf8-u (encode-coding-string "标签页" 'utf-8-unix))
+         (gbk-u (encode-coding-string "微软雅黑" 'gbk))
+         (mixed-m (concat "Consolas, " gbk-u ", 霞鹜文楷"))
+         (raw-bad (decode-coding-string (unibyte-string #xff #xfe) 'utf-8-unix))
+         (ext-m (concat "ab" (string #x110000) "cd"))
+         (surr-m (concat "ab" (string #xd800) "cd")))
+    ;; Fast path is zero-copy for pure ASCII unibyte and valid Unicode multibyte.
+    (should (eq (egfx--to-utf8-str ascii-u) ascii-u))
+    (should (eq (egfx--to-utf8-str valid-m) valid-m))
+    (should (equal (egfx--to-utf8-str utf8-u) "标签页"))
+    ;; Simulate Chinese Windows (`w32-ansi-code-page = 936') even under UTF-8 locale.
+    (dlet ((w32-ansi-code-page 936)
+           (locale-coding-system 'utf-8)
+           (default-file-name-coding-system 'utf-8))
+      (should (equal (egfx--to-utf8-str gbk-u) "微软雅黑"))
+      (should (equal (egfx--to-utf8-str mixed-m) "Consolas, 微软雅黑, 霞鹜文楷"))
+      ;; Preserve caller match-data across slow-path decoding/sanitization.
+      (should (string-match "foo\\(bar\\)" "foobar"))
+      (should-not (string-match-p egfx--non-utf8-char-re (egfx--to-utf8-str raw-bad)))
+      (should-not (string-match-p egfx--non-utf8-char-re (egfx--to-utf8-str ext-m)))
+      (should-not (string-match-p egfx--non-utf8-char-re (egfx--to-utf8-str surr-m)))
+      (should (equal (match-string 1 "foobar") "bar")))
+    ;; Without a matching locale codepage, GBK/raw bytes still sanitize cleanly
+    ;; so `(string-bytes out)' equals exact UTF-8 byte length (zero FFI mismatch).
+    (dlet ((w32-ansi-code-page nil)
+           (locale-coding-system 'utf-8)
+           (default-file-name-coding-system 'utf-8))
+      (dolist (s (list gbk-u mixed-m raw-bad ext-m surr-m))
+        (let ((norm (egfx--to-utf8-str s)))
+          (should-not (string-match-p egfx--non-utf8-char-re norm))
+          (should (= (string-bytes norm)
+                     (length (encode-coding-string norm 'utf-8-unix)))))))
+    ;; End-to-end `egfx-scene-apply' native-gpu binary packer string-table bounds check.
+    (let* ((cv (egfx-canvas :in 'detached :backend 'mock :width 400 :height 40))
+           (surf (egfx-canvas-surface cv))
+           (captured nil))
+      (unwind-protect
+          (progn
+            (setf (egfx-surface-backend surf) 'native-gpu)
+            (cl-letf (((symbol-function 'egfx--surface-call)
+                       (lambda (_s method obuf _fbuf sbin)
+                         (setq captured (list method obuf sbin))
+                         t)))
+              (dlet ((w32-ansi-code-page 936)
+                     (locale-coding-system 'utf-8))
+                (should
+                 (egfx-scene-apply
+                  cv
+                  (list (list :text 1 :x 8 :y 10 :size 13 :color "#ffffff"
+                              :font mixed-m :text (concat "Tab " ext-m " " surr-m))
+                        (list :text 2 :x 80 :y 10 :size 13 :color "#ffffff"
+                              :font gbk-u :text raw-bad)
+                        (list :image 3 :x 0 :y 0 :w 16 :h 16
+                              :file (concat "/tmp/" gbk-u "/icon.png")))))))
+            (should (eq (nth 0 captured) 'scene-apply))
+            (let* ((obuf (nth 1 captured))
+                   (sbin (nth 2 captured))
+                   (sbin-utf8-len (length (encode-coding-string sbin 'utf-8-unix)))
+                   (read-u32 (lambda (buf pos)
+                               (logior (aref buf pos)
+                                       (ash (aref buf (+ pos 1)) 8)
+                                       (ash (aref buf (+ pos 2)) 16)
+                                       (ash (aref buf (+ pos 3)) 24)))))
+              (should-not (string-match-p egfx--non-utf8-char-re sbin))
+              (should (= (string-bytes sbin) sbin-utf8-len))
+              ;; Verify every op's string offsets stay strictly within `sbin-utf8-len'.
+              ;; Op 1 (text, 49 bytes), Op 2 (text, 49 bytes), Op 3 (image, 29 bytes).
+              (dolist (base '(0 49))
+                (let ((to (funcall read-u32 obuf (+ base 33)))
+                      (tl (funcall read-u32 obuf (+ base 37)))
+                      (fo (funcall read-u32 obuf (+ base 41)))
+                      (fl (funcall read-u32 obuf (+ base 45))))
+                  (should (<= (+ to tl) sbin-utf8-len))
+                  (should (<= (+ fo fl) sbin-utf8-len))))
+              (let ((po (funcall read-u32 obuf (+ 98 21)))
+                    (pl (funcall read-u32 obuf (+ 98 25))))
+                (should (<= (+ po pl) sbin-utf8-len))
+                (should (= (+ po pl) sbin-utf8-len)))))
+        (setf (egfx-surface-backend surf) 'mock)
+        (egfx-close cv)))
+    ;; `egfx--2d-pack-submit-meta' and `egfx-measure-text' sanitize strings too.
+    (dlet ((w32-ansi-code-page 936))
+      (let* ((meta (egfx--2d-pack-submit-meta
+                    (list (list 0 0 16 16 0 1 0 0 0 0 (concat "/tmp/" gbk-u ".png")))
+                    (list (list 0 0 13 0 1 1 1 1 0 0 0 0 ext-m mixed-m 0))))
+             (sbin (nth 2 meta))
+             (seen-measure nil))
+        (should-not (string-match-p egfx--non-utf8-char-re sbin))
+        (should (= (string-bytes sbin) (length (encode-coding-string sbin 'utf-8-unix))))
+        (cl-letf (((symbol-function 'egfx--load-module) (lambda () t))
+                  ((symbol-function 'egfx--native-measure-text)
+                   (lambda (str _sz fam _flags)
+                     (setq seen-measure (cons str fam))
+                     [42.0 16.0 12.0 4.0])))
+          (let ((egfx--measure-cache (make-hash-table :test 'equal))
+                (egfx--measure-cache-prev (make-hash-table :test 'equal)))
+            (egfx-measure-text (concat "Hi " raw-bad) :size 13 :font mixed-m)
+            (should (consp seen-measure))
+            (should-not (string-match-p egfx--non-utf8-char-re (car seen-measure)))
+            (should (equal (cdr seen-measure) "Consolas, 微软雅黑, 霞鹜文楷"))))))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

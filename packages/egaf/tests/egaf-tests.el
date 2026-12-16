@@ -3331,5 +3331,48 @@ supports real pointer clicks across tabs, toolbar buttons, scrub slider, inline
           (egaf-popup-close pop))
       (egaf-popup-destroy 'test-pop-scale))))
 
+(ert-deftest egaf-test-scene-flush-resets-on-apply-error ()
+  "Failed `egfx-scene-apply' rolls back scene cache so next flush recovers cleanly."
+  (let ((buf (generate-new-buffer "*egaf-test-scene-rollback*")))
+    (unwind-protect
+        (let* ((app (egaf-mount
+                     :buffer buf :backend 'mock :width 400 :height 40
+                     :state '(:rev 0)
+                     :render (lambda (a _s vw vh)
+                               (let ((r (egaf-get a :rev 0)))
+                                 (egaf-hstack :id 'rb-root :width vw :height vh
+                                   (egaf-text (format "Tab %d" r) :id 'rb-txt :size 13.0))))))
+               (scene (egaf-app-scene app))
+               (fail-once t)
+               (re-emitted-ops nil))
+          (unwind-protect
+              (progn
+                (should (> (hash-table-count (egaf--scene-live-items scene)) 0))
+                ;; Simulate a native `egfx-scene-apply' failure on the next flush.
+                (cl-letf (((symbol-function 'egfx-scene-apply)
+                           (lambda (_cv ops)
+                             (if (and fail-once (not (equal ops '((:clear)))))
+                                 (progn
+                                   (setq fail-once nil)
+                                   (signal 'egfx-error
+                                           '("scene-apply string offset out of bounds")))
+                               (unless (equal ops '((:clear)))
+                                 (setq re-emitted-ops ops))
+                               t))))
+                  (should-error
+                   (progn
+                     (egaf-set app :rev 1)
+                     (when (egaf-app-dirty app) (egaf-refresh app)))
+                   :type 'egfx-error)
+                  ;; Cache MUST have been rolled back instead of staying out of sync.
+                  (should (= (hash-table-count (egaf--scene-live-items scene)) 0))
+                  (should (= (hash-table-count (egaf--scene-live-groups scene)) 0))
+                  ;; Next flush re-emits the full scene cleanly (boxes + text, not broken delta).
+                  (egaf-refresh app)
+                  (should (> (hash-table-count (egaf--scene-live-items scene)) 0))
+                  (should (cl-some (lambda (op) (eq (car op) :text)) re-emitted-ops))))
+            (egaf-unmount app)))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

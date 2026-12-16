@@ -2,6 +2,12 @@
 
 All notable changes to `egfx` are documented in this file.
 
+## [0.2.9] - 2026-12-16
+
+### Fixed
+
+- **Windows / UTF-8 FFI string packing**: Normalize unibyte and mixed multibyte strings in `egfx--to-utf8-str` before computing `string-bytes` offsets for `egfx-scene-apply`, `egfx-2d` `submit-frame`, `egfx-measure-text`, and `egfx-image-dominant-color`. Decodes non-UTF-8 unibyte and raw `eight-bit` runs via `w32-ansi-code-page` (e.g. `cp936` for Chinese Windows `w32font` family names such as `微软雅黑`), `locale-coding-system`, and `default-file-name-coding-system`, and replaces undecodable / non-Unicode characters with `U+FFFD`, eliminating `(egfx-error "scene-apply string offset out of bounds")` across all platforms without requiring a native DLL rebuild.
+
 ## [Unreleased]
 
 ### Fixed

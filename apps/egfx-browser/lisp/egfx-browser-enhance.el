@@ -669,21 +669,96 @@ self-heals on navigation."
            (egfx-browser--font-expand-aliases egfx-browser-font-mono-cjk)
            '("ui-monospace" "monospace"))))
 
+(defvar w32-ansi-code-page)
+
+(defconst egfx-browser--unibyte-hi-re (unibyte-string ?\[ #x80 ?- #xff ?\])
+  "Regexp matching non-ASCII bytes in unibyte strings (e.g. Win32 `LOGFONTA').")
+
+(defconst egfx-browser--non-utf8-char-re "[^\x00-\xd7ff\xe000-\x10ffff]"
+  "Regexp matching raw eight-bit bytes or invalid Unicode chars in strings.")
+
+(defconst egfx-browser--eight-bit-run-re (format "[%c-%c]+" #x3fff80 #x3fffff)
+  "Regexp matching contiguous raw eight-bit runs promoted into multibyte.")
+
+(defun egfx-browser--decode-w32-string (raw)
+  "Decode RAW string from Emacs font APIs into clean Unicode UTF-8.
+On Windows (`w32'), `font-get :family' and `face-attribute :family' may return
+unibyte ANSI codepage bytes (e.g. CP936/GBK for `微软雅黑') or multibyte
+strings with raw eight-bit runs; decode via UTF-8, `w32-ansi-code-page', or
+`locale-coding-system' so GPU chrome and WebView CSS never receive raw bytes."
+  (when (stringp raw)
+    (save-match-data
+      (cl-labels
+          ((decode-bytes (bytes)
+             (let ((utf8 (decode-coding-string bytes 'utf-8-unix)))
+               (if (not (string-match-p egfx-browser--non-utf8-char-re utf8))
+                   (substring-no-properties utf8)
+                 (let* ((w32-cp (let ((cp (bound-and-true-p w32-ansi-code-page)))
+                                  (and (integerp cp) (> cp 0)
+                                       (intern (format "cp%d" cp)))))
+                        (cands (list w32-cp
+                                     (bound-and-true-p locale-coding-system)
+                                     (bound-and-true-p default-file-name-coding-system)))
+                        (out nil))
+                   (while (and cands (null out))
+                     (let ((cs (pop cands)))
+                       (when (and cs (coding-system-p cs))
+                         (let ((base (coding-system-base cs)))
+                           (unless (memq base '(utf-8 utf-8-emacs utf-8-auto
+                                                      raw-text no-conversion
+                                                      binary undecided))
+                             (let* ((cs-u (or (ignore-errors
+                                                (coding-system-change-eol-conversion
+                                                 base 'unix))
+                                              cs))
+                                    (cand (ignore-errors
+                                            (decode-coding-string bytes cs-u))))
+                               (when (and (stringp cand)
+                                          (not (string-match-p
+                                                egfx-browser--non-utf8-char-re cand)))
+                                 (setq out (substring-no-properties cand)))))))))
+                   (or out
+                       (substring-no-properties
+                        (replace-regexp-in-string
+                         egfx-browser--non-utf8-char-re "" utf8 t t))))))))
+        (cond
+         ((= (length raw) 0) "")
+         ((multibyte-string-p raw)
+          (if (not (string-match-p egfx-browser--non-utf8-char-re raw))
+              (substring-no-properties raw)
+            (let ((s (if (string-match-p egfx-browser--eight-bit-run-re raw)
+                         (replace-regexp-in-string
+                          egfx-browser--eight-bit-run-re
+                          (lambda (run)
+                            (decode-bytes
+                             (apply #'unibyte-string
+                                    (mapcar (lambda (c) (logand c #xff)) run))))
+                          raw t t)
+                       raw)))
+              (substring-no-properties
+               (replace-regexp-in-string
+                egfx-browser--non-utf8-char-re "" s t t)))))
+         ((string-match-p egfx-browser--unibyte-hi-re raw)
+          (decode-bytes raw))
+         (t (substring-no-properties raw)))))))
+
 (defun egfx-browser--font-family-name (obj)
-  "Extract clean string family name from font-object/spec/symbol/string OBJ."
-  (let ((raw (cond
-              ((null obj) nil)
-              ((eq obj 'unspecified) nil)
-              ((stringp obj) obj)
-              ((symbolp obj) (symbol-name obj))
-              ((and (fboundp 'fontp) (fontp obj))
-               (let ((f (and (fboundp 'font-get) (font-get obj :family))))
-                 (if (symbolp f) (symbol-name f) (and (stringp f) f))))
-              (t nil))))
-    (when (and (stringp raw)
-               (not (string-empty-p (string-trim raw)))
-               (not (string= (downcase (string-trim raw)) "unspecified")))
-      (string-trim raw))))
+  "Extract clean UTF-8 family name from font-object/spec/symbol/string OBJ."
+  (let* ((raw (cond
+               ((null obj) nil)
+               ((eq obj 'unspecified) nil)
+               ((stringp obj) obj)
+               ((symbolp obj) (symbol-name obj))
+               ((and (fboundp 'fontp) (fontp obj))
+                (let ((f (and (fboundp 'font-get) (font-get obj :family))))
+                  (if (symbolp f) (symbol-name f) (and (stringp f) f))))
+               (t nil)))
+         (clean (and (stringp raw)
+                     (string-trim (egfx-browser--decode-w32-string raw)))))
+    (when (and (stringp clean)
+               (not (string-empty-p clean))
+               (not (string= (downcase clean) "unspecified")))
+      clean)))
 
 (defun egfx-browser--font-resolve-emacs-frame ()
   "Resolve Latin, CJK (`han'), and fixed-pitch families from the live frame."

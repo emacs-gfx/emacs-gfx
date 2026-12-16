@@ -393,10 +393,13 @@ Prevents side-by-side Emacs code + browser splits from squeezing web pages.
 
 (defun egfx-browser--shell-topbar-height-dp (&optional app)
   "Return effective top-bar height in logical EGAF `dp' units for APP."
-  (let ((sc (max 0.5 (if (egaf-app-p app)
-                         (egaf-app-effective-ui-scale app)
-                       (egfx-browser--ui-scale)))))
-    (/ (float (egfx-browser--shell-effective-topbar-height)) sc)))
+  (let* ((win (and (fboundp 'egfx-browser--primary-browser-window)
+                   (egfx-browser--primary-browser-window)))
+         (frame (and (window-live-p win) (window-frame win)))
+         (sc (max 0.5 (if (egaf-app-p app)
+                          (egaf-app-effective-ui-scale app)
+                        (egfx-browser--ui-scale frame)))))
+    (/ (float (egfx-browser--shell-effective-topbar-height frame)) sc)))
 
 (defun egfx-browser--shell-effective-sidebar-width (&optional frame win-w)
   "Return effective sidebar pixel width honoring `egfx-browser-sidebar-width'."
@@ -436,26 +439,18 @@ is nil or `fill' (no cap, evenly fill visible strip)."
 BASE-DP stays in logical 1x `dp' because EGAF scales the entire GPU scene
 and rasterizes glyphs natively at `dp * ui-scale * OS-DPI'."
   (let* ((f (if (and (framep frame) (frame-live-p frame)) frame (selected-frame)))
-         (def-fam (let ((v (and (facep 'default)
-                                (ignore-errors (face-attribute 'default :family f t)))))
-                    (and (stringp v)
-                         (not (string-empty-p v))
-                         (not (string= v "unspecified"))
-                         v)))
+         (def-fam (and (facep 'default)
+                       (ignore-errors
+                         (egfx-browser--font-family-name
+                          (face-attribute 'default :family f t)))))
          (latin (or def-fam
                     (and (boundp 'egfx-browser-font-latin)
-                         (stringp egfx-browser-font-latin)
-                         (not (string-empty-p egfx-browser-font-latin))
-                         egfx-browser-font-latin)))
+                         (egfx-browser--font-family-name egfx-browser-font-latin))))
          (cjk-live (when (and (display-graphic-p f) (fboundp 'font-at))
                      (ignore-errors
-                       (let ((cf (font-get (font-at 0 nil "中") :family)))
-                         (cond ((symbolp cf) (symbol-name cf))
-                               ((stringp cf) cf))))))
+                       (egfx-browser--font-family-name (font-at 0 nil "中")))))
          (cjk-cfg (and (boundp 'egfx-browser-font-cjk)
-                       (stringp egfx-browser-font-cjk)
-                       (not (string-empty-p egfx-browser-font-cjk))
-                       egfx-browser-font-cjk))
+                       (egfx-browser--font-family-name egfx-browser-font-cjk)))
          (parts nil)
          (base-px 13.5))
     (dolist (cand (list latin cjk-live cjk-cfg "LXGW WenKai" "PingFang SC"))
@@ -3645,16 +3640,19 @@ clicks on visible tabs (0.0px layout jitter)."
           (egfx-refresh))
         (when (egaf-live-p app)
           (let* ((crect (egfx-browser--shell-chrome-rect))
+                 (sc (max 0.5 (egaf-app-effective-ui-scale app)))
                  (cw (and crect (plist-get crect :w)))
                  (ch (and crect (plist-get crect :h)))
+                 (lw (and (numberp cw) (> cw 0) (/ (float cw) sc)))
+                 (lh (and (numberp ch) (> ch 0) (/ (float ch) sc)))
                  (did-resize (and pre-w pre-h
-                                  (or (/= pre-w (float (egaf-app-width app)))
-                                      (/= pre-h (float (egaf-app-height app)))))))
-            (when (and (numberp cw) (> cw 0) (numberp ch) (> ch 0)
-                       (or (/= (float cw) (float (egaf-app-width app)))
-                           (/= (float ch) (float (egaf-app-height app)))))
-              (setf (egaf-app-width app) (float cw)
-                    (egaf-app-height app) (float ch))
+                                  (or (> (abs (- pre-w (float (egaf-app-width app)))) 0.05)
+                                      (> (abs (- pre-h (float (egaf-app-height app)))) 0.05)))))
+            (when (and lw lh
+                       (or (> (abs (- lw (float (egaf-app-width app)))) 0.05)
+                           (> (abs (- lh (float (egaf-app-height app)))) 0.05)))
+              (setf (egaf-app-width app) lw
+                    (egaf-app-height app) lh)
               (setq did-resize nil))
             (if did-resize
                 ;; Chrome already refreshed synchronously inside `egfx-refresh';
