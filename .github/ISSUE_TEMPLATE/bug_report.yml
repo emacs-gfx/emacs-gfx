@@ -14,16 +14,19 @@ body:
       label: Affected component
       options:
         - "egfx (core canvas / scene / host / egfx-install-native)"
+        - "egaf (declarative GUI framework / layouts / widgets / popups)"
+        - "egfx-mesh (multi-machine P2P terminal / VFS / peer_agent)"
         - "egfx-audio (CoreAudio / WinMM / PulseAudio mixer)"
         - "egfx-wgpu (Rust wgpu GPU provider / WGSL / sprites)"
         - "egfx-browser (WKWebView / WebView2 / WebKitGTK)"
+        - "egaf apps (egaf-monitor / egaf-ncm / egaf-mesh)"
         - "egfx-game / Starlight Meadow"
         - "egfx-retro (Libretro console host)"
         - "egfx-doom (DOOM / Freedoom FPS host)"
         - "egfx-bevy (Bevy ECS 3D host)"
         - "egfx-arcade (EGFX ARCADE launcher / WebGL runner)"
         - "egfx_abi.h (C / Rust native provider ABI)"
-        - "ELPA package archive (emacs-gfx.github.io/packages)"
+        - "egfx package archive (emacs-gfx.github.io/packages)"
         - "site / reference manual (emacs-gfx.github.io)"
         - "monorepo / build / CI"
     validations:

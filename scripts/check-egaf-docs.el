@@ -115,7 +115,6 @@
       (string-prefix-p "egaf-mesh" name)
       (string-prefix-p "egaf-notes" name)
       (string-prefix-p "egaf-sample" name)
-      (string-prefix-p "egaf-demo" name)
       (string-prefix-p "egaf-verify" name)
       (string-prefix-p "egaf-rt-" name)
       (string-prefix-p "egaf-proc-" name)

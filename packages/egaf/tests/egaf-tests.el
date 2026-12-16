@@ -2796,327 +2796,74 @@ set `buffer-read-only', or hijack `face-remapping-alist' on the host document."
         (kill-buffer buf))
       (should-not (and app (egaf-live-p app))))))
 
-(ert-deftest egaf-test-demo-org-lens-bidirectional-tblfm-dom-undo-and-inline ()
-  "Verify `egaf-demo-org-lens' live Org <-> GPU sync, `#+TBLFM:' recalc on real
-slider pointer events, single-step Emacs `undo', `C-x C-q' `flush-lines' +
-row insertion write-back, 500px responsive toolbar wrap, and inline Org card."
-  (require 'egaf-demo-org-lens)
-  (let ((egfx-default-backend 'mock)
-        (egaf-motion-enabled nil)
-        (orig-canvas (symbol-function 'egfx-canvas))
-        (cap-down nil)
-        (cap-up nil)
-        (cap-click nil)
-        (cap-resize nil)
-        (org-buf (generate-new-buffer " *egaf-test-org-lens*"))
-        (lens-buf nil)
-        (inline-app nil))
+(defvar egaf-test--buf-watcher-log nil)
+
+(egaf-defcomponent egaf-test--buf-watcher (&key src-buf debounce)
+  "Test component exercising `egaf-use-buffer' debouncing and cleanup."
+  (let* ((sig (egaf-use-buffer :watched src-buf :debounce debounce))
+         (txt (egaf-sig-get sig)))
+    (push txt egaf-test--buf-watcher-log)
+    (egaf-text txt :id 'watched-txt)))
+
+(ert-deftest egaf-test-use-buffer-debounce-and-cleanup ()
+  "Verify `egaf-use-buffer' coalesces edit bursts, supports `:debounce 0',
+and cleans up buffer hooks and pending timers on unmount."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (src-buf (generate-new-buffer " *egaf-use-buf-src*"))
+         (app-buf (generate-new-buffer " *egaf-use-buf-app*"))
+         (egaf-test--buf-watcher-log nil)
+         (app nil))
     (unwind-protect
-        (cl-letf (((symbol-function 'egfx-canvas)
-                   (lambda (&rest args)
-                     (setq cap-down (plist-get args :on-pointer-down)
-                           cap-up (plist-get args :on-pointer-up)
-                           cap-click (plist-get args :on-click)
-                           cap-resize (plist-get args :on-resize))
-                     (apply orig-canvas args))))
-          (with-current-buffer org-buf
-            (org-mode)
-            (buffer-enable-undo)
-            (insert "#+TITLE: Test Plan\n\n"
-                    "| Stream         | Owner | Hours | Rate | Cost | Progress | Status   |\n"
-                    "|----------------+-------+-------+------+------+----------+----------|\n"
-                    "| Metal Renderer | Alice |    42 |  120 | 5040 |       92 | Active   |\n"
-                    "| Layout Engine  | Bob   |    36 |  110 | 3960 |       85 | Active   |\n"
-                    "| Legacy Adapter | Eve   |    14 |   95 | 1330 |       30 | Archived |\n"
-                    "#+TBLFM: $5=$3*$4\n\n"
-                    "* Notes Below\nProse stays intact.\n")
-            (undo-boundary)
-            (goto-char (point-min))
-            (search-forward "| Metal Renderer")
-            (setq lens-buf (egaf-demo-org-lens 'mock)))
-          (let ((app (egaf-buffer-app lens-buf)))
-            (should (egaf-live-p app))
-            (cl-flet ((click-at (id &optional frac)
-                        (let ((r (egaf-layout-rect app id)))
-                          (should r)
-                          (let ((cx (+ (nth 0 r) (* (or frac 0.5) (nth 2 r))))
-                                (cy (+ (nth 1 r) (* 0.5 (nth 3 r)))))
-                            (funcall cap-down (list :type 'pointer-down :button 'left :x cx :y cy))
-                            (funcall cap-up (list :type 'pointer-up :button 'left :x cx :y cy))
-                            (funcall cap-click (list :type 'click :button 'left :x cx :y cy))))))
-              ;; 1. Real GPU pointer click on `lens-slider' at 80% of [0..75] (= 60 Hours)
-              ;;    must write back to Org AND recalculate `#+TBLFM: $5=$3*$4' -> Cost 7200!
-              (click-at 'lens-slider 0.8)
-              (with-current-buffer org-buf
-                (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
-                  (should (string-match-p "| Metal Renderer | Alice |[ \t]+60 |[ \t]+120 |[ \t]+7200 |" txt)))
-                ;; Single Emacs `undo' in the Org buffer reverts BOTH Org & live GPU state!
-                (undo-only)
-                (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
-                  (should (string-match-p "| Metal Renderer | Alice |[ \t]+42 |[ \t]+120 |[ \t]+5040 |" txt))))
-              (let* ((m1 (egaf-app-query 'egaf-demo-org-lens :table))
-                     (r1 (car (plist-get m1 :rows))))
-                (should (equal (nth 2 (plist-get r1 :cells)) "42"))
-                (should (equal (nth 4 (plist-get r1 :cells)) "5040")))
-
-              ;; 2. Direct typing in `.org' buffer reactively updates GPU lens via `egaf-use-buffer'!
-              (with-current-buffer org-buf
-                (save-excursion
-                  (goto-char (point-min))
-                  (search-forward "|    36 |")
-                  (replace-match "|    50 |" t t)
-                  (org-table-recalculate 'all t)
-                  (org-table-align)))
-              (let* ((m2 (egaf-app-query 'egaf-demo-org-lens :table))
-                     (r2 (nth 1 (plist-get m2 :rows))))
-                (should (equal (nth 2 (plist-get r2 :cells)) "50"))
-                (should (equal (nth 4 (plist-get r2 :cells)) "5500")))
-
-              ;; 3. Real pointer clicks on `+ Row' & `Delete', plus 500px split-window wrap!
-              (click-at 'lens-btn-add)
-              (should (= (length (plist-get (egaf-app-query 'egaf-demo-org-lens :table) :rows)) 4))
-              (click-at 'lens-btn-del)
-              (should (= (length (plist-get (egaf-app-query 'egaf-demo-org-lens :table) :rows)) 3))
-              (egfx-configure (egaf-canvas-of app) :width 500 :height 720)
-              (when (functionp cap-resize)
-                (funcall cap-resize (egaf-canvas-of app) 500 720))
-              (let ((r-seg (egaf-layout-rect app 'lens-metrics))
-                    (r-add (egaf-layout-rect app 'lens-btn-add)))
-                (should (and r-seg r-add))
-                (should (>= (nth 1 r-add) (+ (nth 1 r-seg) (nth 3 r-seg)))))
-
-              ;; 4. In-GUI `C-x C-q' (`egaf-dom-edit'): `flush-lines "Archived"' + typed
-              ;;    new pipe row -> `C-c C-c' (`egaf-dom-commit') writes straight to `.org'
-              ;;    and evaluates `#+TBLFM:' (`30 * 130 = 3900')!
-              (with-current-buffer lens-buf
-                (egaf-dom-goto-collection 'org-rows)
-                (egaf-dom-edit)
-                (goto-char (point-min))
-                (flush-lines "Archived")
-                (egaf-dom-goto-collection 'org-rows)
-                (end-of-line)
-                (insert "\n+ Vulkan Backend | Frank | 30 | 130 | 0 | 65 | Active")
-                (egaf-dom-commit))
-              (with-current-buffer org-buf
-                (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
-                  (should-not (string-match-p "Legacy Adapter" txt))
-                  (should (string-match-p "| Vulkan Backend | Frank |[ \t]+30 |[ \t]+130 |[ \t]+3900 |" txt))))
-
-              ;; 5. Inline Org Document Card (`egaf-demo-org-lens-inline'): mounts below
-              ;;    `#+TBLFM:', preserves host prose, and real pointer click on inline slider
-              ;;    updates the Org table right above it!
-              (egaf-unmount app)
-              (with-current-buffer org-buf
-                (goto-char (point-min))
-                (search-forward "| Metal Renderer")
-                (setq inline-app (egaf-demo-org-lens-inline))
-                (should (egaf-live-p inline-app))
-                (should (not buffer-read-only))
-                (let ((r-row3 (egaf-layout-rect inline-app 'inline-row-3)))
-                  (should r-row3)
-                  (let ((cx (+ (nth 0 r-row3) (* 0.5 (nth 2 r-row3))))
-                        (cy (+ (nth 1 r-row3) (* 0.5 (nth 3 r-row3)))))
-                    (funcall cap-down (list :type 'pointer-down :button 'left :x cx :y cy))
-                    (funcall cap-up (list :type 'pointer-up :button 'left :x cx :y cy))
-                    (funcall cap-click (list :type 'click :button 'left :x cx :y cy))))
-                (should (eql (egaf-get inline-app :selected) 3))
-                (let ((r-sl (egaf-layout-rect inline-app 'inline-lens-slider)))
-                  (should r-sl)
-                  (let ((cx (+ (nth 0 r-sl) (* 0.4 (nth 2 r-sl))))
-                        (cy (+ (nth 1 r-sl) (* 0.5 (nth 3 r-sl)))))
-                    (funcall cap-down (list :type 'pointer-down :button 'left :x cx :y cy))
-                    (funcall cap-up (list :type 'pointer-up :button 'left :x cx :y cy))
-                    (funcall cap-click (list :type 'click :button 'left :x cx :y cy))))
-                (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
-                  (should (string-match-p "| Layout Engine  | Bob   |[ \t]+30 |[ \t]+110 |[ \t]+3300 |" txt))
-                  (should (string-match-p "Notes Below" txt))
-                  (should (string-match-p "Prose stays intact" txt)))))))
-      (when (and inline-app (egaf-live-p inline-app)) (egaf-unmount inline-app))
-      (when (buffer-live-p lens-buf) (kill-buffer lens-buf))
-      (when (buffer-live-p org-buf) (kill-buffer org-buf)))))
-
-(ert-deftest egaf-test-demo-playbook-seven-stages-and-responsive ()
-  "Verify `egaf-demo-playbook' executes all 7 Elisp x 120 FPS GPU stages cleanly,
-supports real pointer clicks across tabs, toolbar buttons, scrub slider, inline
-1-char atomic card, and custom user HUD, wraps cleanly at 500px, and resets."
-  (require 'egaf-demo-playbook)
-  (let ((egfx-default-backend 'mock)
-        (egaf-motion-enabled nil)
-        (orig-canvas (symbol-function 'egfx-canvas))
-        (cv-cbs (make-hash-table :test #'eq))
-        (pbuf nil))
-    (unwind-protect
-        (cl-letf (((symbol-function 'egfx-canvas)
-                   (lambda (&rest args)
-                     (let ((cv (apply orig-canvas args)))
-                       (puthash cv
-                                (list :down (plist-get args :on-pointer-down)
-                                      :up (plist-get args :on-pointer-up)
-                                      :click (plist-get args :on-click)
-                                      :resize (plist-get args :on-resize))
-                                cv-cbs)
-                       cv))))
-          (setq pbuf (egaf-demo-playbook 'mock))
-          (should (buffer-live-p pbuf))
-          (with-current-buffer pbuf
-            (should (null org-confirm-babel-evaluate)))
-
-          (cl-flet ((click-app (target-app id &optional frac)
-                      (let* ((r (egaf-layout-rect target-app id))
-                             (cv (egaf-canvas-of target-app))
-                             (cbs (and cv (gethash cv cv-cbs))))
-                        (should (and r cbs))
-                        (let ((cx (+ (nth 0 r) (* (or frac 0.5) (nth 2 r))))
-                              (cy (+ (nth 1 r) (* 0.5 (nth 3 r)))))
-                          (funcall (plist-get cbs :down)
-                                   (list :type 'pointer-down :button 'left :x cx :y cy))
-                          (funcall (plist-get cbs :up)
-                                   (list :type 'pointer-up :button 'left :x cx :y cy))
-                          (funcall (plist-get cbs :click)
-                                   (list :type 'click :button 'left :x cx :y cy))))))
-
-            ;; Stage 1: Headless boot + RPC mutation -> zero-loss 120 FPS GUI promotion
-            (with-current-buffer pbuf
-              (goto-char (point-min))
-              (search-forward "#+NAME: stage1-headless")
-              (forward-line 1)
-              (org-babel-execute-src-block))
-            (let ((s1a (egaf-app-query 'egaf-demo-studio :summary)))
-              (should (eq (plist-get s1a :headless) t))
-              (should (= (plist-get s1a :count) 7)))
-            (with-current-buffer pbuf
-              (goto-char (point-min))
-              (search-forward "#+NAME: stage1-promote")
-              (forward-line 1)
-              (org-babel-execute-src-block))
-            (let ((s1b (egaf-app-query 'egaf-demo-studio :summary)))
-              (should (null (plist-get s1b :headless)))
-              (should (= (plist-get s1b :count) 7))
-              (should (cl-find "WGSL Raymarcher"
-                               (egaf-app-query 'egaf-demo-studio :tasks)
-                               :key (lambda (r) (plist-get r :name))
-                               :test #'equal)))
-
-            ;; Stage 2: Org table <-> GPU bidirectional pipe + 1-char atomic inline card
-            (let ((s2b (with-current-buffer pbuf
-                         (goto-char (point-min))
-                         (search-forward "#+NAME: stage2-send-org")
-                         (forward-line 1)
-                         (org-babel-execute-src-block)
-                         (search-forward "#+NAME: stage2-pull-org")
-                         (forward-line 1)
-                         (org-babel-execute-src-block))))
-              ;; Exported Org table cells must be clean property-free strings!
-              (should-not (string-match-p "#(" (format "%S" s2b))))
-            (with-current-buffer pbuf
-              (goto-char (point-min))
-              (search-forward "#+NAME: stage2-inline")
-              (forward-line 1)
-              (org-babel-execute-src-block))
-            (with-current-buffer pbuf
-              (let ((txt (buffer-substring-no-properties (point-min) (point-max))))
-                (should (string-match-p "| Metal Command Queue | gpu   |[ \t]+95 | Active" txt)))
-              ;; Verify 1-char atomic pixel-box overlay at `stage2-inline-slot'
-              (save-excursion
-                (goto-char (point-min))
-                (search-forward "#+NAME: stage2-inline-slot")
-                (forward-line 1)
-                (let ((ov (cl-find-if (lambda (o)
-                                        (eq (car-safe (overlay-get o 'display)) 'space))
-                                      (overlays-in (point) (min (point-max) (+ (point) 4))))))
-                  (should (overlayp ov))
-                  (should (= (- (overlay-end ov) (overlay-start ov)) 1))
-                  ;; Deleting the single placeholder char evaporates the inline card cleanly!
-                  (delete-region (overlay-start ov) (overlay-end ov))
-                  (should-not (cl-find-if (lambda (o)
-                                            (eq (car-safe (overlay-get o 'display)) 'space))
-                                          (overlays-in (point) (min (point-max) (+ (point) 4))))))))
-
-            ;; Stage 3: Spatial Buffer pure-Elisp text surgery (`flush-lines' + `reverse-region')
-            (egaf-demo-playbook-run-stage 3)
-            (let ((names (mapcar (lambda (r) (plist-get r :name))
-                                 (egaf-dom-items 'tasks 'egaf-demo-studio))))
-              (should (equal names '("OKLCH Face Synth"
-                                     "Spatial Span Tree"
-                                     "Metal Command Queue"))))
-            (with-current-buffer "*egaf-demo-studio*"
-              (egaf-dom-goto-collection 'tasks)
-              (should (equal (plist-get (egaf-dom-object-at) :name) "OKLCH Face Synth")))
-
-            ;; Stage 4: UI geometry introspection & zero-focus-steal automation
-            (with-current-buffer pbuf
-              (egaf-demo-playbook-run-stage 4)
-              (should (eq (current-buffer) pbuf)))
-            (should (consp egaf-demo-playbook--last-watch))
-            (should (>= (length (egaf-app-nodes 'egaf-demo-studio)) 10))
-
-            ;; Stage 5: Non-invasive user action/query, AOP hook, and clickable GPU HUD
-            (egaf-demo-playbook-run-stage 5)
-            (let ((app (egaf-app-find 'egaf-demo-studio))
-                  (hot (egaf-app-query 'egaf-demo-studio :hot-stages 80)))
-              (should (= (length hot) 3))
-              (should (equal (plist-get (car egaf-demo-playbook--audit-log) :action)
-                             :rebalance-loads))
-              (should (egaf-layout-rect app 'studio-user-hud))
-              ;; Real pointer click on floating user HUD dismisses `:user-hud' overlay!
-              (click-app app 'studio-user-hud)
-              (should-not (egaf-layout-rect app 'studio-user-hud)))
-
-            ;; Stage 6: Live component hot-swap, aesthetic morph & 4-bar O(1) GPU patch
-            (let ((s6 (read (egaf-demo-playbook-run-stage 6))))
-              (should (eq (plist-get s6 :aesthetic) 'brutalist))
-              (should (= (plist-get s6 :o1-patched-bars) 4)))
-
-            ;; Stage 7: Cross-surface Lisp pipeline + zero-disk `egfx-snapshot' report
-            (egaf-demo-playbook-run-stage 7)
-            (let ((rep (get-buffer "*EGAF Pipeline Report*")))
-              (should (buffer-live-p rep))
-              (with-current-buffer rep
-                (should (string-match-p "Automated GPU Pipeline Snapshot" (buffer-string)))
-                (let ((pos (text-property-not-all (point-min) (point-max) 'display nil)))
-                  (should pos)
-                  (should (eq (car-safe (get-text-property pos 'display)) 'image)))))
-
-            ;; Real GPU pointer interactions & 500px narrow split-window toolbar wrap
-            (let ((app (egaf-app-find 'egaf-demo-studio)))
-              (click-app app 'studio-tabs-gpu)
-              (should (eq (egaf-get app :tab) 'gpu))
-              (click-app app 'studio-tabs-all)
-              (should (eq (egaf-get app :tab) 'all))
-              (click-app app 'studio-btn-add)
-              (should (= (length (egaf-get app :items)) 4))
-              (click-app app 'studio-load-slider 0.5)
-              (let* ((sel (egaf-get app :selected))
-                     (row (cl-find sel (egaf-get app :items)
-                                   :key (lambda (r) (plist-get r :id)))))
-                (should (= (plist-get row :load) 50)))
-              (let* ((cv (egaf-canvas-of app))
-                     (cbs (gethash cv cv-cbs)))
-                (egfx-configure cv :width 500 :height 720)
-                (when (functionp (plist-get cbs :resize))
-                  (funcall (plist-get cbs :resize) cv 500 720)))
-              (let ((r-add (egaf-layout-rect app 'studio-btn-add))
-                    (r-tabs (egaf-layout-rect app 'studio-tabs)))
-                (should (and r-add r-tabs))
-                (should (>= (nth 1 r-add) (+ (nth 1 r-tabs) (nth 3 r-tabs))))))
-
-            ;; Clean reset back to baseline
-            (egaf-demo-playbook-reset)
-            (let ((app (egaf-app-find 'egaf-demo-studio)))
-              (should (= (length (egaf-get app :items)) 6))
-              (should (null egaf-demo-playbook--audit-log))
-              (should-not (memq #'egaf-demo-playbook--audit-hook
-                                egaf-after-action-hook)))))
-      (remove-hook 'egaf-after-action-hook #'egaf-demo-playbook--audit-hook)
-      (when (functionp egaf-demo-playbook--watch-stop)
-        (ignore-errors (funcall egaf-demo-playbook--watch-stop))
-        (setq egaf-demo-playbook--watch-stop nil))
-      (egaf-demo-studio--install-default-hero)
-      (when-let* ((app (egaf-app-find 'egaf-demo-studio)))
-        (egaf-unmount app))
-      (dolist (bn '("*EGAF Elisp Playbook*" "*egaf-demo-studio*" "*EGAF Pipeline Report*"))
-        (when-let* ((b (get-buffer bn)))
-          (kill-buffer b))))))
+        (progn
+          (with-current-buffer src-buf
+            (insert "init"))
+          ;; 1. Debounced mode: 3 rapid edits coalesce into 1 reactive update.
+          (setq app (egaf-mount
+                     :buffer app-buf
+                     :backend 'mock
+                     :render (lambda (_a _st _vw _vh)
+                               (egaf-test--buf-watcher
+                                :key 'w :src-buf src-buf :debounce 0.04))))
+          (should (equal (car egaf-test--buf-watcher-log) "init"))
+          (let ((before (length egaf-test--buf-watcher-log)))
+            (with-current-buffer src-buf
+              (goto-char (point-max))
+              (insert "-a")
+              (insert "-b")
+              (insert "-c"))
+            ;; Synchronous edits must NOT have fired yet under debounce.
+            (should (= (length egaf-test--buf-watcher-log) before))
+            (accept-process-output nil 0.08)
+            (should (= (length egaf-test--buf-watcher-log) (1+ before)))
+            (should (equal (car egaf-test--buf-watcher-log) "init-a-b-c")))
+          ;; Unmount while a debounce timer is pending cancels timer & removes hook.
+          (let ((before-unmount (length egaf-test--buf-watcher-log)))
+            (with-current-buffer src-buf
+              (goto-char (point-max))
+              (insert "-pending"))
+            (egaf-unmount app)
+            (setq app nil)
+            (accept-process-output nil 0.08)
+            (should (= (length egaf-test--buf-watcher-log) before-unmount))
+            (with-current-buffer src-buf
+              (should-not (cl-some #'functionp after-change-functions))))
+          ;; 2. Immediate mode (`:debounce 0'): updates synchronously.
+          (setq egaf-test--buf-watcher-log nil)
+          (setq app (egaf-mount
+                     :buffer app-buf
+                     :backend 'mock
+                     :render (lambda (_a _st _vw _vh)
+                               (egaf-test--buf-watcher
+                                :key 'w0 :src-buf src-buf :debounce 0))))
+          (should (equal (car egaf-test--buf-watcher-log) "init-a-b-c-pending"))
+          (with-current-buffer src-buf
+            (goto-char (point-max))
+            (insert "!"))
+          (should (equal (car egaf-test--buf-watcher-log) "init-a-b-c-pending!")))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p app-buf) (kill-buffer app-buf))
+      (when (buffer-live-p src-buf) (kill-buffer src-buf)))))
 
 (ert-deftest egaf-popup-pool-stack-and-read-contract ()
   "Verify `egaf-popup' pooling, nested emulation stack, IME routing & blocking read."

@@ -113,9 +113,13 @@ make -C egfx/native
                     (:key :ms   :title "Time"  :width 96.0 :align right :format "%.1f ms")))))))
 ```
 
-## Documentation & Runnable Examples
+## Documentation & Reference Apps
 
-- 7-stage Elisp ↔ 120 FPS GPU interactive playbook & target workbench: [`examples/egaf-demo-playbook.el`](examples/egaf-demo-playbook.el) (`M-x egaf-demo-playbook`, `M-x egaf-demo-playbook-run-all`, `M-x egaf-demo-studio`)
-- Self-contained Live Org Table ↔ GPU Lens demo: [`examples/egaf-demo-org-lens.el`](examples/egaf-demo-org-lens.el) (`M-x egaf-demo-org-lens-sample`, `M-x egaf-demo-org-lens`, `M-x egaf-demo-org-lens-inline`)
+- Canonical reference application: [`apps/egaf-monitor`](https://github.com/emacs-gfx/emacs-gfx/tree/main/apps/egaf-monitor)
+- Production EGAF applications in the monorepo: [`apps/egaf-ncm`](https://github.com/emacs-gfx/emacs-gfx/tree/main/apps/egaf-ncm), [`apps/egaf-mesh`](https://github.com/emacs-gfx/emacs-gfx/tree/main/apps/egaf-mesh), and [`apps/egfx-browser`](https://github.com/emacs-gfx/emacs-gfx/tree/main/apps/egfx-browser)
 - Online manual: [https://emacs-gfx.github.io/egaf/](https://emacs-gfx.github.io/egaf/)
 - Developer guide: [`docs/building-egaf-apps.md`](https://github.com/emacs-gfx/emacs-gfx/blob/main/docs/building-egaf-apps.md)
+
+## Issues & Pull Requests
+
+`emacs-gfx/egaf` is a read-only projection of `packages/egaf` in the `emacs-gfx` monorepo. Please file bug reports, feature requests, and pull requests at [emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx/issues) and select **`egaf`** as the affected component.

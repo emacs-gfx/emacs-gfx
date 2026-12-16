@@ -74,9 +74,13 @@ make -C egfx/native
 (require 'egaf)
 ```
 
-## 参考文档与可运行示例
+## 参考文档与实战应用
 
-- 7 阶递进 Elisp ↔ 120 FPS GPU 交互剧本与靶场应用：[`examples/egaf-demo-playbook.el`](examples/egaf-demo-playbook.el)（`M-x egaf-demo-playbook`、`M-x egaf-demo-playbook-run-all`、`M-x egaf-demo-studio`）
-- 单文件活体双向 Org 表格 ↔ GPU 透镜示例：[`examples/egaf-demo-org-lens.el`](examples/egaf-demo-org-lens.el)（`M-x egaf-demo-org-lens-sample`、`M-x egaf-demo-org-lens`、`M-x egaf-demo-org-lens-inline`）
+- 规范参考应用：[`apps/egaf-monitor`](https://github.com/emacs-gfx/emacs-gfx/tree/main/apps/egaf-monitor)
+- 仓库内实战 EGAF 应用：[`apps/egaf-ncm`](https://github.com/emacs-gfx/emacs-gfx/tree/main/apps/egaf-ncm)、[`apps/egaf-mesh`](https://github.com/emacs-gfx/emacs-gfx/tree/main/apps/egaf-mesh)、[`apps/egfx-browser`](https://github.com/emacs-gfx/emacs-gfx/tree/main/apps/egfx-browser)
 - 中文手册：[https://emacs-gfx.github.io/zh-cn/egaf/](https://emacs-gfx.github.io/zh-cn/egaf/)
 - 开发指南（英文）：[`docs/building-egaf-apps.md`](https://github.com/emacs-gfx/emacs-gfx/blob/main/docs/building-egaf-apps.md)
+
+## 问题反馈与 PR
+
+`emacs-gfx/egaf` 为主仓 `packages/egaf` 的只读投影仓库。所有 bug 反馈、功能需求与 PR 统一提交到 [emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx/issues)，并在表单组件下拉框中选择 **`egaf`**。

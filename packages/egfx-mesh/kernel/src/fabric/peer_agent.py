@@ -6,6 +6,8 @@ remote host (such as `dgx` or a fresh cloud VM) does not have a pre-compiled
 native `egfx-meshd` binary installed. Uses only the Python 3 standard library.
 """
 
+from __future__ import annotations
+
 import argparse
 import base64
 import collections

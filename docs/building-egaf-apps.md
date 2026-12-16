@@ -421,7 +421,7 @@ Wrap any widget with high-frequency local pointer interaction (hover scrubbing, 
 Available hooks inside `egaf-defcomponent`:
 - State & memoization: `(egaf-use-signal :slot init)`, `(egaf-use-state :slot init)`, `(egaf-use-computed :slot fn)`, `(egaf-use-memo :slot deps fn)`.
 - Context: `(egaf-use-app)`, `(egaf-use-style)`, `(egaf-use-viewport)` -> `(VW . VH)`, `(egaf-use-vars)`, `(egaf-use-context :key default)`, `(egaf-slot :name scope fallback)`.
-- Lifecycle (all auto-cleaned on component unmount): `(egaf-use-effect :slot deps (lambda () ... cleanup-fn))`, `(egaf-use-unmount :slot fn)`, `(egaf-use-poll :slot sec loader-fn)`, `(egaf-use-timer :slot sec repeat-p fn)`, `(egaf-use-subscribe :slot 'some-hook fn)`, `(egaf-use-process :slot cmd-list :on-line fn)`, `(egaf-use-buffer :slot buf)`.
+- Lifecycle (all auto-cleaned on component unmount): `(egaf-use-effect :slot deps (lambda () ... cleanup-fn))`, `(egaf-use-unmount :slot fn)`, `(egaf-use-poll :slot sec loader-fn)`, `(egaf-use-timer :slot sec repeat-p fn)`, `(egaf-use-subscribe :slot 'some-hook fn)`, `(egaf-use-process :slot cmd-list :on-line fn)`, `(egaf-use-buffer :slot buf :debounce 0.15)` (defaults to `egaf-buffer-sync-debounce`; pass `:debounce 0` for immediate sync).
 
 ### Shell Controls, Inputs & Imperative Overlays
 

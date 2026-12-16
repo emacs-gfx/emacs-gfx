@@ -1942,3 +1942,84 @@ print(json.dumps(out))
     let _: Option<SocketAddr> = None;
     serde_json::from_str::<Value>(last_line).map_err(|e| format!("解析远端引导 JSON 失败: {e}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::EMBEDDED_PEER_AGENT_PY;
+
+    #[test]
+    fn peer_agent_py_declares_future_annotations_for_python38() {
+        let mut lines = EMBEDDED_PEER_AGENT_PY
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'));
+        // Skip module triple-quoted docstring if present.
+        let first = lines.next().expect("peer_agent.py must not be empty");
+        let stmt = if first.starts_with("\"\"\"") {
+            if first.len() >= 6 && first[3..].contains("\"\"\"") {
+                lines.next()
+            } else {
+                for l in lines.by_ref() {
+                    if l.contains("\"\"\"") {
+                        break;
+                    }
+                }
+                lines.next()
+            }
+        } else {
+            Some(first)
+        };
+        assert_eq!(
+            stmt,
+            Some("from __future__ import annotations"),
+            "peer_agent.py must start with `from __future__ import annotations` for Python 3.8 compatibility"
+        );
+    }
+
+    #[test]
+    fn peer_agent_py_parses_as_python38_and_has_no_runtime_pep585() {
+        let script = r#"
+import ast, sys
+src = sys.stdin.read()
+tree = ast.parse(src, filename="peer_agent.py", feature_version=(3, 8))
+compile(tree, "peer_agent.py", "exec")
+hazards = []
+class NonAnnChecker(ast.NodeVisitor):
+    def visit_FunctionDef(self, n):
+        for s in n.body: self.visit(s)
+        for d in n.args.defaults + [x for x in n.args.kw_defaults if x]: self.visit(d)
+    visit_AsyncFunctionDef = visit_FunctionDef
+    def visit_AnnAssign(self, n):
+        if n.value: self.visit(n.value)
+    def visit_Subscript(self, n):
+        if isinstance(n.value, ast.Name) and n.value.id in ("list", "dict", "tuple", "set", "frozenset", "type"):
+            hazards.append((n.lineno, f"runtime {n.value.id}[...]"))
+        self.generic_visit(n)
+NonAnnChecker().visit(tree)
+if hazards:
+    raise SystemExit(f"Python 3.8 runtime hazards: {hazards}")
+"#;
+        let mut child = match std::process::Command::new("python3")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        use std::io::Write;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(EMBEDDED_PEER_AGENT_PY.as_bytes())
+                .expect("write peer_agent.py to python3 stdin");
+        }
+        let out = child.wait_with_output().expect("wait python3");
+        assert!(
+            out.status.success(),
+            "peer_agent.py failed Python 3.8 AST check:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

@@ -287,12 +287,25 @@ Automatically kills the subprocess when the component unmounts."
         (puthash slot proc ptbl)))
     out-sig))
 
-(defun egaf-use-buffer (slot buffer-or-name)
+(defcustom egaf-buffer-sync-debounce 0.15
+  "Default debounce delay in seconds for `egaf-use-buffer'.
+Coalesces rapid bursts of `after-change-functions' edits before copying
+buffer text into the reactive signal.  Set to 0 or nil to disable
+debouncing by default; call sites can override per slot via `:debounce'."
+  :type '(choice (const :tag "Immediate (no debounce)" nil)
+                 (number :tag "Seconds"))
+  :group 'egaf)
+
+(cl-defun egaf-use-buffer (slot buffer-or-name &key (debounce egaf-buffer-sync-debounce))
   "Return a reactive signal mirroring BUFFER-OR-NAME's text under SLOT.
-Automatically removes buffer-local `after-change-functions' on unmount."
+Coalesces rapid `after-change-functions' bursts by DEBOUNCE seconds (defaults
+to `egaf-buffer-sync-debounce'; pass `:debounce 0' or `:debounce nil' for
+immediate synchronization).  Automatically removes buffer-local hooks and
+cancels any pending timer on unmount."
   (unless egaf--current-instance
     (user-error "egaf-use-buffer must be called inside an `egaf-defcomponent' render"))
   (let* ((buf (get-buffer buffer-or-name))
+         (delay (and (numberp debounce) (> debounce 0) (float debounce)))
          (sig (egaf-use-signal
                (cons 'buf-txt slot)
                (lambda ()
@@ -302,17 +315,30 @@ Automatically removes buffer-local `after-change-functions' on unmount."
                    "")))))
     (when (and buf (buffer-live-p buf))
       (egaf-use-effect
-       (cons 'buf-eff slot) (list buf)
+       (cons 'buf-eff slot) (list buf delay)
        (lambda ()
-         (let ((cb (lambda (&rest _)
-                     (when (buffer-live-p buf)
-                       (with-current-buffer buf
-                         (egaf-sig-set
-                          sig
-                          (buffer-substring-no-properties (point-min) (point-max))))))))
+         (let* ((timer nil)
+                (sync (lambda ()
+                        (setq timer nil)
+                        (when (buffer-live-p buf)
+                          (with-current-buffer buf
+                            (egaf-sig-set
+                             sig
+                             (buffer-substring-no-properties
+                              (point-min) (point-max)))))))
+                (cb (lambda (&rest _)
+                      (when (buffer-live-p buf)
+                        (if delay
+                            (progn
+                              (when (timerp timer) (cancel-timer timer))
+                              (setq timer (run-at-time delay nil sync)))
+                          (funcall sync))))))
            (with-current-buffer buf
              (add-hook 'after-change-functions cb nil t))
            (lambda ()
+             (when (timerp timer)
+               (cancel-timer timer)
+               (setq timer nil))
              (when (buffer-live-p buf)
                (with-current-buffer buf
                  (remove-hook 'after-change-functions cb t))))))))

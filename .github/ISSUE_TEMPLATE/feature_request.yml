@@ -9,12 +9,15 @@ body:
       label: Target component
       options:
         - "egfx (core 2D canvas / retained scene / OS container host)"
+        - "egaf (declarative GUI framework / layouts / widgets / popups)"
+        - "egfx-mesh (multi-machine P2P terminal / VFS / peer_agent)"
         - "egfx-audio (streaming PCM / mixer)"
         - "egfx-wgpu (Rust wgpu GPU provider / WGSL)"
         - "egfx-browser (native OS WebView browser)"
+        - "egaf apps (egaf-monitor / egaf-ncm / egaf-mesh)"
         - "egfx-games (egfx-game / egfx-retro / egfx-doom / egfx-bevy / egfx-arcade)"
         - "egfx_abi.h (C / Rust native provider ABI)"
-        - "ELPA package archive / prebuilt native binaries"
+        - "egfx package archive / prebuilt native binaries"
         - "Reference manual / website"
     validations:
       required: true

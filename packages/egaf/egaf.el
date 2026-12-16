@@ -596,8 +596,11 @@
 ;; Spawn async subprocess COMMAND tied to component lifetime; return lines signal.
 ;;;###autoload (autoload 'egaf-use-process "egaf" nil nil)
 ;;
-;; Function: egaf-use-buffer (slot buffer-or-name)
-;; Reactively observe Emacs BUFFER-OR-NAME modifications; return revision signal.
+;; Variable: egaf-buffer-sync-debounce
+;; Default debounce interval in seconds for `egaf-use-buffer' (default 0.15; nil/0 = immediate).
+;;
+;; Function: egaf-use-buffer (slot buffer-or-name &key (debounce egaf-buffer-sync-debounce))
+;; Reactively observe Emacs BUFFER-OR-NAME edits (debounced by DEBOUNCE seconds).
 ;;;###autoload (autoload 'egaf-use-buffer "egaf" nil nil)
 ;;
 ;; Function: egaf-use-effect (slot deps fn)
