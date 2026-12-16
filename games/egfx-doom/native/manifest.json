@@ -12,40 +12,40 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-doom-native-v1-darwin-arm64.dylib"
           ],
-          "sha256": "eb52129a6fc8c1713731db452a73e84773b82c43883414f80c924118b3b57c8c",
-          "size": 661864
+          "sha256": "41b32add459dcec0b6ec813daea3be5baa52c82646ff6761cbcefc424202669c",
+          "size": 678408
         },
         "darwin-x86_64": {
           "file": "egfx-doom-native-v1-darwin-x86_64.dylib",
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-doom-native-v1-darwin-x86_64.dylib"
           ],
-          "sha256": "90b2d502ba3e3595d9cf8564bbe0d4b8b688728cd3c76a70fa7ab97341a7b6dc",
-          "size": 648816
+          "sha256": "6fb123d15b8d422dd3b4be45b77328e573f57327635ddf487e0e9d27afcbb508",
+          "size": 652952
         },
         "linux-arm64": {
           "file": "egfx-doom-native-v1-linux-arm64.so",
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-doom-native-v1-linux-arm64.so"
           ],
-          "sha256": "5a889cc9357db0c25f01fa03abc6314f8be781359fd5e00da71e76407ac53480",
-          "size": 836768
+          "sha256": "58a05e8434ac9a3a41dbe3bf4e8ca8ac376ce31037da64fe365932e7471aadf3",
+          "size": 836808
         },
         "linux-x86_64": {
           "file": "egfx-doom-native-v1-linux-x86_64.so",
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-doom-native-v1-linux-x86_64.so"
           ],
-          "sha256": "c5dfb428abf4f2eca01827c3656a3dd49ded8f27b44787a3fc262416a7c833a3",
-          "size": 794704
+          "sha256": "fe168ee8f50107507fc7467562c6dee4b0f5f1374a75adc538e9e46f3d40f3af",
+          "size": 794752
         },
         "windows-x86_64": {
           "file": "egfx-doom-native-v1-windows-x86_64.dll",
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-doom-native-v1-windows-x86_64.dll"
           ],
-          "sha256": "e10d91870304fa85ce6063135c9a2029286f1c3cb8f2a8ec9b9290052bbab4a9",
-          "size": 764965
+          "sha256": "4bc58906da94a5fc4cfe965b5c939cf0a906c1ce14602dd41a886c9a5127d5ab",
+          "size": 768826
         }
       }
     }

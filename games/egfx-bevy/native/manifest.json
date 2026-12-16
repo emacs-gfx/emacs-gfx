@@ -12,15 +12,15 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-darwin-arm64.dylib"
           ],
-          "sha256": "8793798da12ed83e0daee7690b340407ac822b6cf1224d9dfa0ee3f954be002c",
-          "size": 6014776
+          "sha256": "4f7c7632aafa625b4ab7c7d2eb1e3f5c8715e56c0395bb2b2b4479ecd01eef3d",
+          "size": 6014792
         },
         "darwin-x86_64": {
           "file": "egfx-bevy-native-v1-darwin-x86_64.dylib",
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-darwin-x86_64.dylib"
           ],
-          "sha256": "a1e1f1aae8bbd2f2eb1ddd5218c5d43a684d9938a204bcd36247c6e7149f9820",
+          "sha256": "027e2fb6fafdb79aef581fa16664913694807f114d7ee71f4f1671ec7847f451",
           "size": 5963392
         },
         "linux-arm64": {
@@ -28,24 +28,24 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-linux-arm64.so"
           ],
-          "sha256": "f4f93253366490fdcbb527d13a5234843412fb44f0eabeeefb91f97e968240b0",
-          "size": 11072040
+          "sha256": "ced20d1fc4445482a492212d840375ec33288d366a34fd71637941ffacd7715b",
+          "size": 11071992
         },
         "linux-x86_64": {
           "file": "egfx-bevy-native-v1-linux-x86_64.so",
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-linux-x86_64.so"
           ],
-          "sha256": "9a9333152a3774b997cd8ccfff48e414e326fa6b8f5fda92d10bd6c00a4dfa2d",
-          "size": 10861440
+          "sha256": "a04c013f9f3e28bcf5b84bc63553e08ca11227a2276da9932fe18f4c903d39b4",
+          "size": 10865560
         },
         "windows-x86_64": {
           "file": "egfx-bevy-native-v1-windows-x86_64.dll",
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-windows-x86_64.dll"
           ],
-          "sha256": "30cab3b369f3a5ff0f54f9accd0fcb243ff5bdc43203188c59260456a1ab1ace",
-          "size": 11452855
+          "sha256": "2bed689b3322dec64ae3220ff5976b1b6e741a9af237ad87cda31ae05c1fe8ab",
+          "size": 11454354
         }
       }
     }
