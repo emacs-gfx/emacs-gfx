@@ -4,6 +4,12 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.10] - 2026-12-16
+
+### Fixed
+
+- **Shadow DOM text selection, visual highlight, and copy/clip across focus release**: Discover single-root and cross-shadow selection endpoints (such as Bilibili video comments and nested sub-replies inside open Shadow DOM) via iterative `Selection.getComposedRanges` (supporting both W3C `{ shadowRoots }` and variadic Safari signatures, plus Chromium `shadowRoot.getSelection`), snapshot before `egfx:click:` focus release, restore via `setBaseAndExtent` across both `selectionchange`-before-`blur` and `blur`-before-`selectionchange` orderings with a 120 ms fallback window, keep click-to-deselect clean and right-click context menus intact, inject `::selection:window-inactive` into affected open ShadowRoots as well as `document`, and route Markdown/Org selection clip (`egfx-clip-engine.js`) and `egfx-browser-org-store-link` through `__egfxBridge.selectedRange()` / `selectedText()`.
+
 ## [0.8.8] - 2026-12-16
 
 ### Fixed
