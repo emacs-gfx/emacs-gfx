@@ -2,8 +2,8 @@
 
 ;; Copyright (C) 2026 Kinney Zhang
 ;; Author: Kinney Zhang <kinneyzhang666@gmail.com>
-;; Version: 0.1.5
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.2") (egaf "0.1.5"))
+;; Version: 0.1.6
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.11") (egaf "0.1.11"))
 ;; Keywords: multimedia, applications, ui, egaf
 
 ;;; Commentary:

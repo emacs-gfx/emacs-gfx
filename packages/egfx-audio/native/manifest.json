@@ -28,7 +28,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-audio/releases/download/native-v1/egfx-audio-native-v1-linux-arm64.so"
           ],
-          "sha256": "536fbc54a0528c43837d0e53bb7794e812ddb43ac5d7c05e47a61bdc04e7518c",
+          "sha256": "ef0d36f8d55e3939e52207d39fc3c5d179920b09d872e97edeb1194197056b04",
           "size": 144744
         },
         "linux-x86_64": {
@@ -36,7 +36,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-audio/releases/download/native-v1/egfx-audio-native-v1-linux-x86_64.so"
           ],
-          "sha256": "540d9342cf7593d64e295926d3b2ffb94b887603a2a3ebb87859bdefcb61921a",
+          "sha256": "8d21343eae46a444d464364db854aa8bbd20bf022d38000af10908e8b8bfc870",
           "size": 94680
         },
         "windows-x86_64": {

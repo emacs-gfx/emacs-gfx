@@ -28,7 +28,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-doom-native-v1-linux-arm64.so"
           ],
-          "sha256": "5a889cc9357db0c25f01fa03abc6314f8be781359fd5e00da71e76407ac53480",
+          "sha256": "87fbcd3859519b58d781fd9daf13a3c82f4854105fe6a3675c098b52435f8412",
           "size": 836768
         },
         "linux-x86_64": {
@@ -36,7 +36,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-doom-native-v1-linux-x86_64.so"
           ],
-          "sha256": "c5dfb428abf4f2eca01827c3656a3dd49ded8f27b44787a3fc262416a7c833a3",
+          "sha256": "2e1a7eee4e4eab97896d043a831cca7d1f758da804b1d8f11361c74af99be162",
           "size": 794704
         },
         "windows-x86_64": {

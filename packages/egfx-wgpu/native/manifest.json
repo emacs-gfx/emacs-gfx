@@ -12,7 +12,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-darwin-arm64.dylib"
           ],
-          "sha256": "37ed959a83389590a87a6b96282e01f42f9700b9b8fe7b4ecc37ffd4f157e917",
+          "sha256": "bbf01ce66f6b6d250cd51b63fa8ec721f6d2f41245d14735fba30c33a7b8f261",
           "size": 7437736
         },
         "darwin-x86_64": {
@@ -20,7 +20,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-darwin-x86_64.dylib"
           ],
-          "sha256": "8ea12ae61b7df749aaef3f9004397a278db407a1e44b84191fc3080605a48792",
+          "sha256": "35e964f6d86009ea897982a1122d19333dfecc3f04b3851972806f43eac1bf52",
           "size": 7285536
         },
         "linux-arm64": {
@@ -28,7 +28,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-linux-arm64.so"
           ],
-          "sha256": "b166b973efbf2bee4bf6d61502a5b842b7d319e63394b79a719886acf1342295",
+          "sha256": "0dee330d03e78b7bfefdde0cde231a8bc343b79f5ad98cb4a8d087f6dac6eecf",
           "size": 15300984
         },
         "linux-x86_64": {
@@ -36,7 +36,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-linux-x86_64.so"
           ],
-          "sha256": "287f65eeffe452639f79bbe9f48371e82492bb5d305ab2892df3fbf7ba1f0b26",
+          "sha256": "bff9a081ba05f67f80ebc5812ae2c812823d37305f9174197711dc1d0a54e2c2",
           "size": 14734136
         },
         "windows-x86_64": {
@@ -44,7 +44,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-windows-x86_64.dll"
           ],
-          "sha256": "9577ad0cf4af1364218ea8e09776ddf61cb9384b502e610d857ee5b295e43ad4",
+          "sha256": "10c61a1ffa26f3ee3ddda6f8310c5132b76488231e7e349a192f362f3f429743",
           "size": 15330475
         }
       }
