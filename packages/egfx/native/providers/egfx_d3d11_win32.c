@@ -31,6 +31,9 @@
 #ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
 #  define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
 #endif
+#ifndef DXGI_STATUS_OCCLUDED
+#  define DXGI_STATUS_OCCLUDED ((HRESULT) 0x087A0001L)
+#endif
 
 static const GUID EGFX_D3D_IID_ID3D11Texture2D = {
 	0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c }
@@ -1037,13 +1040,14 @@ egfx_gpu_px_render (egfx_gpu_px_t *g, int phys_w, int phys_h, const float clear_
 	}
 	d3d_px_draw(g, g->sc_rtv, phys_w, phys_h, clear_rgba);
 	HRESULT phr = IDXGISwapChain1_Present(g->sc, 0, 0);
+	bool ok = SUCCEEDED(phr) && phr != DXGI_STATUS_OCCLUDED;
 	if (FAILED(phr) && g->sc_rtv) {
 		ID3D11RenderTargetView_Release(g->sc_rtv);
 		g->sc_rtv = NULL;
 		g->sc_w = g->sc_h = 0;
 	}
 	LeaveCriticalSection(&g->sh->ctx_mu);
-	return SUCCEEDED(phr);
+	return ok;
 }
 
 bool
@@ -1556,8 +1560,8 @@ egfx_gpu_2d_end_frame (egfx_gpu_2d_t *g, uint8_t *grab_dst_rgba,
 			ok = d3d_grab_readback(g->sh->ctx, &g->grab, grab_w, grab_h, grab_dst_rgba);
 	} else if (g->sc) {
 		HRESULT phr = IDXGISwapChain1_Present(g->sc, 0, 0);
-		ok = SUCCEEDED(phr);
-		if (!ok && g->sc_rtv) {
+		ok = SUCCEEDED(phr) && phr != DXGI_STATUS_OCCLUDED;
+		if (FAILED(phr) && g->sc_rtv) {
 			ID3D11RenderTargetView_Release(g->sc_rtv);
 			g->sc_rtv = NULL;
 			g->sc_w = g->sc_h = 0;

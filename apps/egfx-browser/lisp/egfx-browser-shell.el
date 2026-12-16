@@ -777,8 +777,10 @@ windows when the user moves focus into the newly split window."
          (host-same-buf-p
           (and (window-live-p host)
                (not (eq host sel))
-               (eq (window-frame host) f)
-               (not (eq f pip-f))
+               (or (eq (window-frame host) f)
+                   (and (null frame)
+                        (eq (frame-visible-p (window-frame host)) t)))
+               (not (eq (window-frame host) pip-f))
                (eq (window-buffer host) (window-buffer sel)))))
     (cond
      ;; Duplicate split clone of the exact same buffer: stay anchored on LAST or HOST!
@@ -790,13 +792,34 @@ windows when the user moves focus into the newly split window."
      (sel-browser-p sel)
      (last-browser-p last)
      (t
-      (cl-find-if
-       (lambda (w)
-         (and (window-live-p w)
-              (not (eq (window-frame w) pip-f))
-              (with-current-buffer (window-buffer w)
-                (derived-mode-p 'egfx-browser-mode))))
-       (window-list f 'no-minibuf))))))
+      (or (cl-find-if
+           (lambda (w)
+             (and (window-live-p w)
+                  (not (eq (window-frame w) pip-f))
+                  (with-current-buffer (window-buffer w)
+                    (derived-mode-p 'egfx-browser-mode))))
+           (window-list f 'no-minibuf))
+          ;; When FRAME was omitted and another Emacs frame currently holds focus
+          ;; (multi-frame workflow), keep the browser shell anchored to its live
+          ;; visible window instead of hiding chrome on the browser frame.
+          (when (null frame)
+            (or (and (window-live-p last)
+                     (not (eq (window-frame last) pip-f))
+                     (eq (frame-visible-p (window-frame last)) t)
+                     (with-current-buffer (window-buffer last)
+                       (derived-mode-p 'egfx-browser-mode))
+                     last)
+                (cl-loop for fr in (frame-list)
+                         when (and (frame-live-p fr)
+                                   (not (eq fr f))
+                                   (not (eq fr pip-f))
+                                   (eq (frame-visible-p fr) t))
+                         thereis (cl-find-if
+                                  (lambda (w)
+                                    (and (window-live-p w)
+                                         (with-current-buffer (window-buffer w)
+                                           (derived-mode-p 'egfx-browser-mode))))
+                                  (window-list fr 'no-minibuf))))))))))
 
 (defun egfx-browser--buffer-host-window (buffer)
   "Return the sticky non-PiP Emacs window hosting BUFFER's native WebView.
@@ -3797,27 +3820,67 @@ before `egfx--detect-child-frame-occlusion' can punch its hole."
            (scrim-col (if dark-p
                           (egaf-color-alpha "#05070c" egfx-browser--modal-scrim-dark-alpha)
                         (egaf-color-alpha "#0f172a" egfx-browser--modal-scrim-light-alpha)))
-           (ops (list '(:clear) (list :bg scrim-col))))
+           (sh1-col (if dark-p "#00000084" "#0f172a36"))
+           (sh2-col (if dark-p "#00000058" "#0f172a1e"))
+           (mx nil) (my nil) (mw 0.0) (mh 0.0)
+           (ops nil))
       (when (and (framep cf) (frame-live-p cf) (not egfx-browser--force-egaf-shell))
-        (let* ((pos (ignore-errors (frame-position cf)))
-               (mx (and (consp pos) (float (car pos))))
-               (my (and (consp pos) (float (cdr pos))))
-               (mw (float (max 0 (frame-pixel-width cf))))
-               (mh (float (max 0 (frame-pixel-height cf)))))
-          (when (and mx my (> mw 16.0) (> mh 16.0))
-            (setq ops
-                  (append ops
-                          (list
-                           ;; Deep soft ambient elevation shadow radiating behind modal card
-                           (list :shadow 2 :z 1 :order 1
-                                 :x mx :y (+ my 10.0) :w mw :h mh
-                                 :radius rad :blur 28.0 :spread 2.0
-                                 :color (if dark-p "#00000084" "#0f172a36"))
-                           ;; Tight contact rim shadow grounding card against scrim
-                           (list :shadow 3 :z 1 :order 2
-                                 :x mx :y (+ my 2.0) :w mw :h mh
-                                 :radius rad :blur 8.0 :spread 0.0
-                                 :color (if dark-p "#00000058" "#0f172a1e"))))))))
+        (let ((pos (ignore-errors (frame-position cf))))
+          (setq mx (and (consp pos) (float (car pos)))
+                my (and (consp pos) (float (cdr pos)))
+                mw (float (max 0 (frame-pixel-width cf)))
+                mh (float (max 0 (frame-pixel-height cf))))))
+      (if (and (eq system-type 'windows-nt)
+               (framep parent) (frame-live-p parent)
+               mx my (> mw 16.0) (> mh 16.0))
+          ;; On Windows owned WS_POPUP + DirectComposition scrims, keep the modal
+          ;; hole pixels strictly transparent (alpha 0) by partitioning the veil
+          ;; and clipped shadows into 4 non-overlapping strips around the card.
+          (let* ((pw (float (max 1 (frame-pixel-width parent))))
+                 (ph (float (max 1 (frame-pixel-height parent))))
+                 (strips (cl-remove-if-not
+                          (lambda (r) (and (> (nth 2 r) 0.5) (> (nth 3 r) 0.5)))
+                          (list (list 0.0 0.0 pw my)
+                                (list 0.0 (+ my mh) pw (- ph (+ my mh)))
+                                (list 0.0 my mx mh)
+                                (list (+ mx mw) my (- pw (+ mx mw)) mh))))
+                 (bid 10)
+                 (sid 20))
+            (setq ops (list '(:clear) '(:bg "#00000000")))
+            (dolist (s strips)
+              (let ((sx (nth 0 s)) (sy (nth 1 s))
+                    (sw (nth 2 s)) (sh (nth 3 s)))
+                (setq ops
+                      (append
+                       ops
+                       (list
+                        (list :box bid :z 0 :order bid
+                              :x sx :y sy :w sw :h sh :fill scrim-col)
+                        (list :shadow sid :z 1 :order sid
+                              :x mx :y (+ my 10.0) :w mw :h mh
+                              :radius rad :blur 28.0 :spread 2.0
+                              :color sh1-col :clip s)
+                        (list :shadow (1+ sid) :z 1 :order (1+ sid)
+                              :x mx :y (+ my 2.0) :w mw :h mh
+                              :radius rad :blur 8.0 :spread 0.0
+                              :color sh2-col :clip s))))
+                (setq bid (1+ bid)
+                      sid (+ sid 2)))))
+        (setq ops (list '(:clear) (list :bg scrim-col)))
+        (when (and mx my (> mw 16.0) (> mh 16.0))
+          (setq ops
+                (append ops
+                        (list
+                         ;; Deep soft ambient elevation shadow radiating behind modal card
+                         (list :shadow 2 :z 1 :order 1
+                               :x mx :y (+ my 10.0) :w mw :h mh
+                               :radius rad :blur 28.0 :spread 2.0
+                               :color sh1-col)
+                         ;; Tight contact rim shadow grounding card against scrim
+                         (list :shadow 3 :z 1 :order 2
+                               :x mx :y (+ my 2.0) :w mw :h mh
+                               :radius rad :blur 8.0 :spread 0.0
+                               :color sh2-col))))))
       (ignore-errors (egfx-scene-apply cv ops)))))
 
 (defun egfx-browser--modal-scrim-ensure ()

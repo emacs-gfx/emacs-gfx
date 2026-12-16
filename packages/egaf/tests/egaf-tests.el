@@ -3374,5 +3374,16 @@ supports real pointer clicks across tabs, toolbar buttons, scrub slider, inline
             (egaf-unmount app)))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+(ert-deftest egaf-test-popup-opaque-color-normalization ()
+  "8-digit `#RRGGBBAA' colors alpha-composite to opaque `#RRGGBB' for Win32 frames."
+  (let ((c-light (egaf--popup-opaque-color "#00000029" "#ebedf0"))
+        (c-dark (egaf--popup-opaque-color "#ffffff22" "#1e222a")))
+    (should (string-match-p "\\`#[0-9a-f]\\{6\\}\\'" c-light))
+    (should (string-match-p "\\`#[0-9a-f]\\{6\\}\\'" c-dark))
+    (should (equal c-light "#c5c7c9"))
+    (should (equal (egaf--popup-opaque-color "#1e222a" "#ffffff") "#1e222a"))
+    (should (equal (egaf--popup-opaque-color "white") "white"))
+    (should-not (egaf--popup-opaque-color nil "#ffffff"))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

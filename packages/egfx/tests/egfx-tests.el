@@ -1641,5 +1641,55 @@ into multibyte strings, extended non-Unicode Emacs chars, lone surrogates,
             (should-not (string-match-p egfx--non-utf8-char-re (car seen-measure)))
             (should (equal (cdr seen-measure) "Consolas, 微软雅黑, 霞鹜文楷"))))))))
 
+(ert-deftest egfx-test-custom-anchor-sync-focus-and-delete-frame ()
+  "Verify custom-rect pre-redisplay sync, delete-frame recovery, and focus hook."
+  (let* ((hbuf (generate-new-buffer " *egfx-hidden-custom-test*"))
+         (want-vis t)
+         (rect-calls 0)
+         (win (selected-window))
+         (fr (window-frame win))
+         (cv nil))
+    (unwind-protect
+        (progn
+          (setq cv (egfx-canvas
+                    :in (list :buffer hbuf
+                              :rect-fn
+                              (lambda ()
+                                (setq rect-calls (1+ rect-calls))
+                                (when want-vis
+                                  (list :visible t :frame fr :window win
+                                        :x 0.0 :y 0.0 :w 600.0 :h 40.0
+                                        :clip '(0.0 0.0 600.0 40.0)))))
+                    :backend 'mock))
+          (let ((surf (egfx-canvas-surface cv)))
+            ;; 1. Focus hook registered while attached surface exists.
+            (when (boundp 'after-focus-change-function)
+              (should (advice-function-member-p #'egfx--hook-focus-change
+                                                after-focus-change-function)))
+            ;; 2. Simulate minimize -> hide -> pre-redisplay on selected-window restores custom anchor.
+            (setq want-vis nil)
+            (egfx--sync-pass nil)
+            (should-not (egfx-surface-last-geometry surf))
+            (setq want-vis t
+                  rect-calls 0)
+            (egfx--sync-pass win)
+            (should (> rect-calls 0))
+            (should (eq (plist-get (egfx-surface-last-geometry surf) :frame) fr))
+            ;; 3. Deleting a frame invalidates configure-key/geometry on surviving custom anchors
+            ;;    so Windows re-creates/re-parents destroyed child HWNDs cleanly.
+            (setf (egfx-surface-last-configure-key surf) '(fake-cfg-key))
+            (egfx--hook-delete-frame fr)
+            (should (egfx-surface-live-p surf))
+            (should-not (egfx-surface-last-configure-key surf))
+            (should-not (egfx-surface-last-geometry surf))))
+      (when (and cv (egfx-live-p cv))
+        (egfx-close cv))
+      (when (buffer-live-p hbuf)
+        (kill-buffer hbuf)))
+    ;; Focus hook cleanly removed once no attached surfaces remain.
+    (when (and (null egfx--surfaces) (boundp 'after-focus-change-function))
+      (should-not (advice-function-member-p #'egfx--hook-focus-change
+                                            after-focus-change-function)))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

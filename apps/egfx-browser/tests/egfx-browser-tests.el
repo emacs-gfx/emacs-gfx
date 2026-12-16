@@ -7564,5 +7564,50 @@ resolves all 5 `'auto' Emacs-idiomatic dimension variables cleanly."
                                         :value egfx-browser--hints-need-engine)))
               (should (equal (collect-script)
                              (egfx-browser--hints-collect-script 'code "asdf"))))))))))
+
+(ert-deftest egfx-browser-test-windows-scrim-strips-and-opaque-colors ()
+  "Verify Windows `#RRGGBBAA' color compositing and 4-strip scrim hole partitioning."
+  ;; 1. Opaque color normalization avoids Win32 `Unable to load color' spam.
+  (should (equal (egfx-browser--popup-opaque-color "#00000029" "#ebedf0") "#c5c7c9"))
+  (should (equal (egfx-browser--popup-opaque-color "#334155" "#ffffff") "#334155"))
+  ;; 2. On `windows-nt', modal scrim partitions veil + shadows into 4 non-overlapping
+  ;;    strips around the modal hole with transparent background (`#00000000').
+  (let* ((cv (egfx-canvas :in 'detached :backend 'mock :width 1200 :height 800))
+         (parent (selected-frame))
+         (captured-ops nil))
+    (unwind-protect
+        (let ((system-type 'windows-nt)
+              (egfx-browser--force-egaf-shell nil))
+          (cl-letf (((symbol-function 'frame-position)
+                     (lambda (_f) '(200 . 100)))
+                    ((symbol-function 'frame-pixel-width)
+                     (lambda (f) (if (eq f parent) 1200 800)))
+                    ((symbol-function 'frame-pixel-height)
+                     (lambda (f) (if (eq f parent) 800 500)))
+                    ((symbol-function 'framep) (lambda (_f) t))
+                    ((symbol-function 'frame-live-p) (lambda (_f) t))
+                    ((symbol-function 'egfx-scene-apply)
+                     (lambda (_c ops) (setq captured-ops ops) t)))
+            (egfx-browser--modal-scrim-paint
+             cv (list :parent parent :modal-frame 'fake-modal :radius 8.0)))
+          (should (member '(:bg "#00000000") captured-ops))
+          (let ((boxes (cl-remove-if-not (lambda (op) (eq (car op) :box)) captured-ops))
+                (shadows (cl-remove-if-not (lambda (op) (eq (car op) :shadow)) captured-ops)))
+            (should (= (length boxes) 4))
+            (should (= (length shadows) 8))
+            ;; None of the 4 veil boxes overlap the modal card hole (200..1000, 100..600).
+            (dolist (b boxes)
+              (let ((bx (plist-get b :x)) (by (plist-get b :y))
+                    (bw (plist-get b :w)) (bh (plist-get b :h)))
+                (should (or (<= (+ bx bw) 200.0)
+                            (>= bx 1000.0)
+                            (<= (+ by bh) 100.0)
+                            (>= by 600.0)))))
+            ;; Every shadow op carries an explicit `:clip' strip outside the hole.
+            (dolist (sh shadows)
+              (should (listp (plist-get sh :clip))))))
+      (when (egfx-live-p cv)
+        (egfx-close cv)))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

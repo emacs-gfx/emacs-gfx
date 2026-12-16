@@ -147,23 +147,54 @@ queued `HELP_EVENT' left in `kbd_buffer' right before hiding a child frame."
             emulation-mode-map-alists
             (delq 'egaf--popup-emulation-alist emulation-mode-map-alists)))))
 
+(defun egaf--popup-opaque-color (color &optional bg)
+  "Normalize COLOR to an opaque `#RRGGBB' string for Emacs frame/face APIs.
+Emacs on Windows (`w32') cannot parse 8-digit `#RRGGBBAA' colors and logs
+`Unable to load color' warnings; alpha-composite onto BG when present."
+  (if (and (stringp color)
+           (string-match
+            "\\`#\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\'"
+            color))
+      (let* ((r (string-to-number (match-string 1 color) 16))
+             (g (string-to-number (match-string 2 color) 16))
+             (b (string-to-number (match-string 3 color) 16))
+             (a (/ (float (string-to-number (match-string 4 color) 16)) 255.0))
+             (bg-hex (and (stringp bg)
+                          (string-match
+                           "\\`#\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)"
+                           bg)))
+             (br (if bg-hex (string-to-number (match-string 1 bg) 16) 128))
+             (bgc (if bg-hex (string-to-number (match-string 2 bg) 16) 128))
+             (bb (if bg-hex (string-to-number (match-string 3 bg) 16) 128))
+             (inv (- 1.0 a)))
+        (format "#%02x%02x%02x"
+                (min 255 (max 0 (round (+ (* r a) (* br inv)))))
+                (min 255 (max 0 (round (+ (* g a) (* bgc inv)))))
+                (min 255 (max 0 (round (+ (* b a) (* bb inv)))))))
+    color))
+
 (defun egaf--popup-apply-frame-theme (frame bg fg border-color)
   "Synchronize surface BG, FG, and BORDER-COLOR on child FRAME."
   (when (and (framep frame) (frame-live-p frame))
-    (when bg
-      (set-frame-parameter frame 'background-color bg))
-    (when fg
-      (set-frame-parameter frame 'foreground-color fg))
-    (when (and border-color (facep 'child-frame-border))
-      (set-face-background 'child-frame-border border-color frame))
-    (when (and border-color (facep 'internal-border))
-      (set-face-background 'internal-border border-color frame))
-    (when (and bg (facep 'fringe))
-      (set-face-background 'fringe bg frame))))
+    (let* ((obg (egaf--popup-opaque-color bg))
+           (ofg (egaf--popup-opaque-color fg obg))
+           (obdr (egaf--popup-opaque-color border-color obg)))
+      (when obg
+        (set-frame-parameter frame 'background-color obg))
+      (when ofg
+        (set-frame-parameter frame 'foreground-color ofg))
+      (when (and obdr (facep 'child-frame-border))
+        (set-face-background 'child-frame-border obdr frame))
+      (when (and obdr (facep 'internal-border))
+        (set-face-background 'internal-border obdr frame))
+      (when (and obg (facep 'fringe))
+        (set-face-background 'fringe obg frame)))))
 
 (defun egaf--popup-make-child-frame (parent width height bg fg border-color)
   "Create a hidden, non-focus-stealing borderless child frame over PARENT."
   (let* ((frame-resize-pixelwise t)
+         (obg (egaf--popup-opaque-color bg))
+         (ofg (egaf--popup-opaque-color fg obg))
          (params
           `((parent-frame . ,parent)
             (undecorated . t)
@@ -189,8 +220,8 @@ queued `HELP_EVENT' left in `kbd_buffer' right before hiding a child frame."
             (menu-bar-lines . 0)
             (tool-bar-lines . 0)
             (tab-bar-lines . 0)
-            (background-color . ,bg)
-            (foreground-color . ,fg)
+            (background-color . ,obg)
+            (foreground-color . ,ofg)
             (background-mode . ,(frame-parameter parent 'background-mode))
             (width . (text-pixels . ,(round width)))
             (height . (text-pixels . ,(round height)))

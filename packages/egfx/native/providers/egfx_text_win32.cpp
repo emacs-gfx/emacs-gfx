@@ -96,6 +96,8 @@ struct w32_media_t {
 	HMODULE mod_d2d1;
 	IDWriteFactory *dwrite;
 	IDWriteFontCollection *sys_coll;
+	IDWriteRenderingParams *render_params_1x;
+	IDWriteRenderingParams *render_params_hi;
 	ID2D1Factory *d2d;
 
 	/* Cached IDWriteTextFormat entries (guarded by text_mu). */
@@ -153,6 +155,18 @@ w32_dwrite_once_init (PINIT_ONCE once, PVOID param, PVOID *ctx)
 			if (SUCCEEDED(fn(DWRITE_FACTORY_TYPE_SHARED, k_iid_dwrite_factory, &unk)) && unk) {
 				g_w32.dwrite = (IDWriteFactory *) unk;
 				g_w32.dwrite->GetSystemFontCollection(&g_w32.sys_coll, FALSE);
+				/* Linear gamma (1.0) + zero contrast boost matches CoreText/Cairo
+				   monochrome alpha masks so dark text on light themes never bloats. */
+				g_w32.dwrite->CreateCustomRenderingParams(
+					1.0f, 0.0f, 0.0f,
+					DWRITE_PIXEL_GEOMETRY_FLAT,
+					DWRITE_RENDERING_MODE_NATURAL,
+					&g_w32.render_params_1x);
+				g_w32.dwrite->CreateCustomRenderingParams(
+					1.0f, 0.0f, 0.0f,
+					DWRITE_PIXEL_GEOMETRY_FLAT,
+					DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+					&g_w32.render_params_hi);
 			}
 		}
 	}
@@ -607,7 +621,8 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
 	float dsc = typo_h > asc ? (typo_h - asc) : 0.0f;
 
 	const float pad = 2.0f;
-	int w = (int) ceilf(left_extra + typo_w + pad * 2.0f);
+	float ox = floorf(pad + left_extra + 0.5f);
+	int w = (int) ceilf(ox + typo_w + pad);
 	int h = (int) ceilf(typo_h + pad * 2.0f);
 	if (w < 1) w = 1;
 	if (h < 1) h = 1;
@@ -636,19 +651,23 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
 	D2D1_COLOR_F transparent = { 0.0f, 0.0f, 0.0f, 0.0f };
 	rt->Clear(&transparent);
 	rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-	D2D1_POINT_2F origin = { pad + left_extra, pad };
+	IDWriteRenderingParams *rp = (phys_sz < 20.0f)
+		? g_w32.render_params_1x : g_w32.render_params_hi;
+	if (rp)
+		rt->SetTextRenderingParams(rp);
+	D2D1_POINT_2F origin = { ox, pad };
 	rt->DrawTextLayout(origin, layout, brush, EGFX_D2D1_DRAW_TEXT_ENABLE_COLOR_FONT);
 
 	float thick = phys_sz >= 24.0f ? 2.0f : 1.0f;
 	if (flags & EGFX_TEXT_UNDERLINE) {
-		float uy = pad + asc + fmaxf(1.5f, dsc * 0.45f);
+		float uy = floorf(pad + asc + fmaxf(1.5f, dsc * 0.45f) + 0.5f);
 		if (uy + thick > (float) h) uy = fmaxf(0.0f, (float) h - thick);
-		D2D1_RECT_F ur = { pad + left_extra, uy, pad + left_extra + typo_w, uy + thick };
+		D2D1_RECT_F ur = { ox, uy, ox + typo_w, uy + thick };
 		rt->FillRectangle(&ur, brush);
 	}
 	if (flags & EGFX_TEXT_STRIKE) {
-		float sy = pad + asc - asc * 0.34f;
-		D2D1_RECT_F sr = { pad + left_extra, sy, pad + left_extra + typo_w, sy + thick };
+		float sy = floorf(pad + asc - asc * 0.34f + 0.5f);
+		D2D1_RECT_F sr = { ox, sy, ox + typo_w, sy + thick };
 		rt->FillRectangle(&sr, brush);
 	}
 	rt->PopAxisAlignedClip();

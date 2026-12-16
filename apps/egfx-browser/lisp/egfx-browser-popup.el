@@ -139,17 +139,45 @@ non-nil, select the displayed window."
           (egfx-refresh))))
     buf))
 
+(defun egfx-browser--popup-opaque-color (color &optional bg)
+  "Normalize COLOR to opaque `#RRGGBB' for Emacs frame/face APIs.
+Emacs on Windows (`w32') rejects 8-digit `#RRGGBBAA' colors; alpha-composite
+onto BG when an alpha channel is present."
+  (if (and (stringp color)
+           (string-match
+            "\\`#\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\'"
+            color))
+      (let* ((r (string-to-number (match-string 1 color) 16))
+             (g (string-to-number (match-string 2 color) 16))
+             (b (string-to-number (match-string 3 color) 16))
+             (a (/ (float (string-to-number (match-string 4 color) 16)) 255.0))
+             (bg-hex (and (stringp bg)
+                          (string-match
+                           "\\`#\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)"
+                           bg)))
+             (br (if bg-hex (string-to-number (match-string 1 bg) 16) 128))
+             (bgc (if bg-hex (string-to-number (match-string 2 bg) 16) 128))
+             (bb (if bg-hex (string-to-number (match-string 3 bg) 16) 128))
+             (inv (- 1.0 a)))
+        (format "#%02x%02x%02x"
+                (min 255 (max 0 (round (+ (* r a) (* br inv)))))
+                (min 255 (max 0 (round (+ (* g a) (* bgc inv)))))
+                (min 255 (max 0 (round (+ (* b a) (* bb inv)))))))
+    color))
+
 (defun egfx-browser--popup-apply-theme (frame bg border-color)
   "Apply background BG and BORDER-COLOR faces to live child FRAME."
   (when (and (framep frame) (frame-live-p frame))
-    (when bg
-      (set-frame-parameter frame 'background-color bg))
-    (when (and border-color (facep 'child-frame-border))
-      (set-face-background 'child-frame-border border-color frame))
-    (when (and border-color (facep 'internal-border))
-      (set-face-background 'internal-border border-color frame))
-    (when (and bg (facep 'fringe))
-      (set-face-background 'fringe bg frame))))
+    (let* ((obg (egfx-browser--popup-opaque-color bg))
+           (obdr (egfx-browser--popup-opaque-color border-color obg)))
+      (when obg
+        (set-frame-parameter frame 'background-color obg))
+      (when (and obdr (facep 'child-frame-border))
+        (set-face-background 'child-frame-border obdr frame))
+      (when (and obdr (facep 'internal-border))
+        (set-face-background 'internal-border obdr frame))
+      (when (and obg (facep 'fringe))
+        (set-face-background 'fringe obg frame)))))
 
 (cl-defun egfx-browser--popup-make-frame
     (parent &key width height bg fg border-color (fringe 10)
@@ -160,7 +188,9 @@ BORDER-COLOR style the surface and 1px frame border; FRINGE sets both
 left and right fringe widths in pixels; MINIBUFFER selects the child
 frame's minibuffer parameter; EXTRA-PARAMS is an alist prepended to the
 frame parameters."
-  (let* ((params
+  (let* ((obg (egfx-browser--popup-opaque-color bg))
+         (ofg (egfx-browser--popup-opaque-color fg obg))
+         (params
           (append
            extra-params
            `((parent-frame . ,parent)
@@ -187,8 +217,8 @@ frame parameters."
              (menu-bar-lines . 0)
              (tool-bar-lines . 0)
              (tab-bar-lines . 0)
-             (background-color . ,bg)
-             (foreground-color . ,fg)
+             (background-color . ,obg)
+             (foreground-color . ,ofg)
              (background-mode . ,(frame-parameter parent 'background-mode))
              (width . ,width)
              (height . ,height)
@@ -221,10 +251,16 @@ returns focus to the parent frame if needed, and refreshes `egfx' occlusion."
                (wb (nth 3 edges))
                (fw (frame-pixel-width frame))
                (fh (frame-pixel-height frame))
+               (aw (- wr wl))
+               (ah (- wb wt))
+               (cx-l (if (>= aw (+ fw (* 2 pad))) wl 0))
+               (cx-w (if (>= aw (+ fw (* 2 pad))) aw pw))
+               (cy-t (if (>= ah (+ fh (* 2 pad))) wt 0))
+               (cy-h (if (>= ah (+ fh (* 2 pad))) ah ph))
                (x (max pad (min (max pad (- pw fw pad))
-                                (+ wl (/ (- (- wr wl) fw) 2)))))
+                                (+ cx-l (/ (- cx-w fw) 2)))))
                (y (max pad (min (max pad (- ph fh pad))
-                                (+ wt (/ (- (- wb wt) fh) 2)))))
+                                (+ cy-t (/ (- cy-h fh) 2)))))
                (cur-pos (frame-position frame)))
           (unless (and (consp cur-pos) (= (car cur-pos) x) (= (cdr cur-pos) y))
             (set-frame-position frame x y))

@@ -2062,9 +2062,10 @@ d2_prepare_frame (d2_state_t *st, int phys_w, int phys_h, float scale,
 					else if (halign == 2) lx -= lw;
 					if (valign == 1)      ly -= lh * 0.5f;
 					else if (valign == 2) ly -= lh;
-					/* Snap unscaled UI labels onto exact physical pixel boundaries so
-					   bilinear atlas sampling maps 1:1 to screen pixels with zero blur. */
-					if (fabsf(sc - 1.0f) < 1e-4f && scale > 0.0f) {
+					/* Snap UI labels onto exact physical pixel boundaries so bilinear
+					   atlas sampling maps 1:1 to screen pixels with zero blur even
+					   under a UI-scale root group (`sc != 1.0') on 1x DPI displays. */
+					if (scale > 0.0f) {
 						lx = floorf(lx * scale + 0.5f) / scale;
 						ly = floorf(ly * scale + 0.5f) / scale;
 					}

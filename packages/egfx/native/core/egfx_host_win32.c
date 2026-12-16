@@ -39,6 +39,9 @@
 #ifndef DXGI_MWA_NO_WINDOW_CHANGES
 #  define DXGI_MWA_NO_WINDOW_CHANGES (1u << 0)
 #endif
+#ifndef WS_EX_NOREDIRECTIONBITMAP
+#  define WS_EX_NOREDIRECTIONBITMAP 0x00200000L
+#endif
 
 /* Explicit COM IIDs (avoids link-time -ldxguid / -luuid dependencies). */
 static const GUID EGFX_IID_IDXGIDevice = {
@@ -234,6 +237,7 @@ typedef struct {
 struct egfx_host {
 	egfx_surface_t *surf;
 	bool native_container;
+	bool is_popup;
 	HWND hwnd;
 	HWND parent_hwnd;
 	IDXGISwapChain1 *swapchain;
@@ -273,6 +277,8 @@ struct egfx_host {
 	bool last_transparent;
 	HWND last_parent;
 	int last_px, last_py, last_pw, last_ph;
+	int last_sx, last_sy;
+	int last_z_index;
 	int last_rx1, last_ry1, last_rx2, last_ry2, last_rad;
 	double last_scale;
 	egfx_pointer_mode_t last_pointer_mode;
@@ -418,6 +424,11 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			egfx_host_request_redraw(h);
 		return 0;
 	}
+	case WM_SHOWWINDOW:
+		if (wp && h && !h->native_container
+		    && !atomic_load_explicit(&h->destroyed, memory_order_acquire))
+			egfx_host_request_redraw(h);
+		break;
 	case WM_MOUSELEAVE:
 		if (h) {
 			h->mouse_tracking = false;
@@ -587,7 +598,7 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			if (is_down && ev.code == EGFX_KEY_ESCAPE && ev.modifiers == 0) {
 				if (h->pointer_locked)
 					w32_set_pointer_lock(h, hwnd, false);
-				if (h->parent_hwnd)
+				if (h->parent_hwnd && IsWindow(h->parent_hwnd))
 					SetFocus(h->parent_hwnd);
 			}
 			return 0;
@@ -869,6 +880,10 @@ w32_render_thread (LPVOID arg)
 							wait_ms = (DWORD) ceil(period_ms - elapsed_ms);
 					}
 				}
+			} else if (vis && last_render_failed && dw_check > 0 && dh_check > 0) {
+				/* Bounded retry for ON_DEMAND frames that hit DXGI_STATUS_OCCLUDED
+				   while the host Emacs window was covered or switched away. */
+				wait_ms = 100;
 			}
 			if (wait_ms > 0)
 				WaitForSingleObject(h->wake_ev, wait_ms);
@@ -947,7 +962,7 @@ w32_render_thread (LPVOID arg)
 		vis = atomic_load_explicit(&h->visible, memory_order_acquire) != 0;
 		vsync = vis && atomic_load_explicit(&h->pacing, memory_order_acquire) == EGFX_PACING_VSYNC;
 		if (vis && dw > 0 && dh > 0
-		    && (was_dirty || (vsync && egfx_core_needs_redraw(h->surf)))) {
+		    && (was_dirty || last_render_failed || (vsync && egfx_core_needs_redraw(h->surf)))) {
 			egfx_mutex_lock(&h->surf->mu);
 			h->surf->phys_w = dw; h->surf->phys_h = dh; h->surf->scale = sc;
 			egfx_mutex_unlock(&h->surf->mu);
@@ -959,8 +974,10 @@ w32_render_thread (LPVOID arg)
 			} else {
 				last_render_failed = (st == EGFX_RENDER_BUSY);
 			}
-		} else if (!vis && was_dirty && h->surf) {
-			egfx_core_drain_hidden(h->surf);
+		} else if (!vis) {
+			last_render_failed = false;
+			if (was_dirty && h->surf)
+				egfx_core_drain_hidden(h->surf);
 		}
 	}
 
@@ -1021,7 +1038,8 @@ egfx_host_native_container_available (void)
 static void
 w32_restore_emacs_focus (egfx_host_t *h)
 {
-	if (!h || !h->hwnd || !h->parent_hwnd)
+	if (!h || !h->hwnd || !IsWindow(h->hwnd)
+	    || !h->parent_hwnd || !IsWindow(h->parent_hwnd))
 		return;
 	HWND foc = GetFocus();
 	DWORD foc_tid = 0;
@@ -1072,10 +1090,18 @@ egfx_host_create (egfx_surface_t *surf)
 	atomic_init(&h->keyboard_mode, EGFX_KEYBOARD_EMACS);
 	atomic_init(&h->pacing, EGFX_PACING_ON_DEMAND);
 
-	DWORD ex_style = h->native_container ? 0u : (WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY);
+	/* Transparent DirectComposition overlays use an owned WS_POPUP with
+	   WS_EX_NOREDIRECTIONBITMAP so DWM alpha-blends cleanly over BOTH Emacs
+	   GDI and sibling WS_CHILD native containers (such as Edge WebView2),
+	   avoiding Win32 WS_CLIPSIBLINGS black-void clipping. */
+	h->is_popup = (!h->native_container && surf->cfg.transparent && g_dcomp_dev != NULL);
+	DWORD ex_style = h->native_container ? 0u
+		: (h->is_popup
+		   ? (WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+		   : (WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY));
 	DWORD style = h->native_container
 		? (WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN)
-		: (WS_CHILD | WS_CLIPSIBLINGS);
+		: (h->is_popup ? WS_POPUP : (WS_CHILD | WS_CLIPSIBLINGS));
 	h->hwnd = CreateWindowExW(
 		ex_style, EGFX_WIN32_CLASS, L"", style,
 		0, 0, 2, 2, owner, NULL, GetModuleHandleW(NULL), NULL);
@@ -1117,7 +1143,7 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
                      const egfx_surface_config_t *cfg)
 {
 	(void) outer_left; (void) outer_top; (void) is_child;
-	if (!h || !h->hwnd || !cfg || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+	if (!h || !cfg || atomic_load_explicit(&h->destroyed, memory_order_acquire))
 		return false;
 
 	atomic_store_explicit(&h->pointer_mode, (int) cfg->pointer_mode, memory_order_release);
@@ -1136,8 +1162,14 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 	bool vis = cfg->visible && (vx2 - vx1) >= 1.0 && (vy2 - vy1) >= 1.0;
 
 	if (!vis) {
-		bool hwnd_vis = (GetWindowLongPtrW(h->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
-		bool same_hidden = h->has_last_cfg && !h->last_vis && !hwnd_vis
+		bool alive = h->hwnd && IsWindow(h->hwnd);
+		bool hwnd_vis = alive && ((GetWindowLongPtrW(h->hwnd, GWL_STYLE) & WS_VISIBLE) != 0);
+		if (!alive) {
+			h->hwnd = NULL;
+			h->parent_hwnd = NULL;
+			h->has_last_cfg = false;
+		}
+		bool same_hidden = alive && h->has_last_cfg && !h->last_vis && !hwnd_vis
 			&& h->last_pointer_mode == cfg->pointer_mode
 			&& h->last_keyboard_mode == cfg->keyboard_mode
 			&& h->last_pacing == cfg->pacing
@@ -1147,7 +1179,7 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		EnterCriticalSection(&h->mu);
 		h->max_fps = cfg->max_fps;
 		LeaveCriticalSection(&h->mu);
-		h->has_last_cfg = true;
+		h->has_last_cfg = alive;
 		h->last_vis = false;
 		h->last_pointer_mode = cfg->pointer_mode;
 		h->last_keyboard_mode = cfg->keyboard_mode;
@@ -1156,7 +1188,7 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		atomic_store_explicit(&h->visible, 0, memory_order_release);
 		if (h->pointer_locked)
 			w32_set_pointer_lock(h, h->hwnd, false);
-		if (h->native_container || cfg->keyboard_mode == EGFX_KEYBOARD_RAW || cfg->keyboard_mode == EGFX_KEYBOARD_IME)
+		if (alive && (h->native_container || cfg->keyboard_mode == EGFX_KEYBOARD_RAW || cfg->keyboard_mode == EGFX_KEYBOARD_IME))
 			w32_restore_emacs_focus(h);
 		if (hwnd_vis) ShowWindow(h->hwnd, SW_HIDE);
 		if (h->wake_ev) SetEvent(h->wake_ev);
@@ -1165,6 +1197,45 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 
 	HWND parent = w32_find_win(window_id, title_hint, content_w, content_h);
 	if (!parent) return false;
+
+	/* Recover cleanly if a previous parent Emacs frame was deleted and Windows
+	   destroyed our child HWND underneath us (`DestroyWindow' is recursive). */
+	if (!h->hwnd || !IsWindow(h->hwnd)) {
+		if (h->native_container) {
+			h->hwnd = NULL;
+			h->parent_hwnd = NULL;
+			h->has_last_cfg = false;
+			return false;
+		}
+		DWORD ex_style = h->is_popup
+			? (WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+			: (WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY);
+		DWORD style = h->is_popup ? WS_POPUP : (WS_CHILD | WS_CLIPSIBLINGS);
+		HWND nh = CreateWindowExW(
+			ex_style, EGFX_WIN32_CLASS, L"", style,
+			0, 0, 2, 2, parent, NULL, GetModuleHandleW(NULL), NULL);
+		if (!nh)
+			return false;
+		SetWindowLongPtrW(nh, GWLP_USERDATA, (LONG_PTR) h);
+		h->hwnd = nh;
+		h->parent_hwnd = parent;
+		h->has_last_cfg = false;
+		if (h->using_dcomp && g_dcomp_dev && h->dcomp_visual && g_dcomp_mu_init) {
+			EnterCriticalSection(&g_dcomp_mu);
+			if (h->dcomp_target) {
+				h->dcomp_target->lpVtbl->SetRoot(h->dcomp_target, NULL);
+				h->dcomp_target->lpVtbl->Release(h->dcomp_target);
+				h->dcomp_target = NULL;
+			}
+			if (SUCCEEDED(g_dcomp_dev->lpVtbl->CreateTargetForHwnd(
+			                  g_dcomp_dev, nh, TRUE, &h->dcomp_target))
+			    && h->dcomp_target) {
+				h->dcomp_target->lpVtbl->SetRoot(h->dcomp_target, h->dcomp_visual);
+				g_dcomp_dev->lpVtbl->Commit(g_dcomp_dev);
+			}
+			LeaveCriticalSection(&g_dcomp_mu);
+		}
+	}
 
 	RECT cr; double sx = 1.0, sy = 1.0;
 	double dpi_scale = 0.0;
@@ -1185,21 +1256,31 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 	}
 	int px = (int) llround(x * sx), py = (int) llround(y * sy);
 	int pw = (int) llround(w * sx), ph = (int) llround(hh * sy);
+	int sx_pos = px, sy_pos = py;
+	if (h->is_popup) {
+		POINT pt = { px, py };
+		ClientToScreen(parent, &pt);
+		sx_pos = pt.x;
+		sy_pos = pt.y;
+	}
 	int rx1 = (int) llround((vx1 - x) * sx), ry1 = (int) llround((vy1 - y) * sy);
 	int rx2 = (int) llround((vx2 - x) * sx), ry2 = (int) llround((vy2 - y) * sy);
 	int rad = (int) llround(cfg->corner_radius * sx * 2.0);
+	bool hwnd_vis = (GetWindowLongPtrW(h->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
 
 	bool holes_same = (cfg->hole_count == h->last_hole_count)
 		&& (cfg->hole_count == 0
 		    || memcmp(h->last_holes, cfg->holes,
 		              (size_t) cfg->hole_count * sizeof(egfx_rect_t)) == 0);
-	bool geom_same = h->has_last_cfg && h->last_vis
+	bool geom_same = h->has_last_cfg && h->last_vis && hwnd_vis
 		&& h->last_parent == parent
 		&& h->last_px == px && h->last_py == py
+		&& (!h->is_popup || (h->last_sx == sx_pos && h->last_sy == sy_pos))
 		&& h->last_pw == pw && h->last_ph == ph
 		&& h->last_scale == sx
+		&& h->last_z_index == cfg->z_index
 		&& h->last_transparent == cfg->transparent;
-	bool rgn_same = h->has_last_cfg && h->last_vis
+	bool rgn_same = h->has_last_cfg && h->last_vis && hwnd_vis
 		&& h->last_rx1 == rx1 && h->last_ry1 == ry1
 		&& h->last_rx2 == rx2 && h->last_ry2 == ry2
 		&& h->last_rad == rad && holes_same;
@@ -1213,13 +1294,16 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 
 	/* Avoid forcing WS_CLIPCHILDREN on Emacs parent when compositing a
 	   transparent DirectComposition overlay so Emacs paints behind alpha. */
-	if (h->native_container || !cfg->transparent || !h->using_dcomp) {
+	if (!h->is_popup && (h->native_container || !cfg->transparent || !h->using_dcomp)) {
 		LONG_PTR ps = GetWindowLongPtrW(parent, GWL_STYLE);
 		if (!(ps & WS_CLIPCHILDREN))
 			SetWindowLongPtrW(parent, GWL_STYLE, ps | WS_CLIPCHILDREN);
 	}
 	if (parent != h->parent_hwnd) {
-		SetParent(h->hwnd, parent);
+		if (h->is_popup)
+			SetWindowLongPtrW(h->hwnd, GWLP_HWNDPARENT, (LONG_PTR) parent);
+		else
+			SetParent(h->hwnd, parent);
 		h->parent_hwnd = parent;
 	}
 
@@ -1227,12 +1311,15 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 	h->draw_w = pw; h->draw_h = ph; h->scale = sx; h->max_fps = cfg->max_fps;
 	LeaveCriticalSection(&h->mu);
 
-	bool was_vis = h->has_last_cfg && h->last_vis;
+	bool was_vis = h->has_last_cfg && h->last_vis && hwnd_vis;
+	bool z_changed = !h->has_last_cfg || h->last_z_index != cfg->z_index;
 	h->has_last_cfg = true;
 	h->last_vis = true;
 	h->last_transparent = cfg->transparent;
 	h->last_parent = parent;
 	h->last_px = px; h->last_py = py; h->last_pw = pw; h->last_ph = ph;
+	h->last_sx = sx_pos; h->last_sy = sy_pos;
+	h->last_z_index = cfg->z_index;
 	h->last_rx1 = rx1; h->last_ry1 = ry1; h->last_rx2 = rx2; h->last_ry2 = ry2;
 	h->last_rad = rad;
 	h->last_scale = sx;
@@ -1246,8 +1333,18 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 
 	atomic_store_explicit(&h->visible, 1, memory_order_release);
 	if (!geom_same || !was_vis) {
-		SetWindowPos(h->hwnd, HWND_TOP, px, py, pw, ph,
-		             SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS);
+		UINT swp = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS;
+		if (!h->is_popup && was_vis && !z_changed)
+			swp |= SWP_NOZORDER;
+		SetWindowPos(h->hwnd, HWND_TOP,
+		             h->is_popup ? sx_pos : px,
+		             h->is_popup ? sy_pos : py,
+		             pw, ph, swp);
+		if (!was_vis && h->using_dcomp && g_dcomp_dev && g_dcomp_mu_init) {
+			EnterCriticalSection(&g_dcomp_mu);
+			g_dcomp_dev->lpVtbl->Commit(g_dcomp_dev);
+			LeaveCriticalSection(&g_dcomp_mu);
+		}
 	}
 
 	/* Clipping + rounded corners + occlusion hole-punching via Win32 HRGN. */
@@ -1484,8 +1581,10 @@ egfx_host_destroy (egfx_host_t *h)
 		h->thread = NULL;
 	}
 	if (h->hwnd) {
-		SetWindowLongPtrW(h->hwnd, GWLP_USERDATA, 0);
-		DestroyWindow(h->hwnd);
+		if (IsWindow(h->hwnd)) {
+			SetWindowLongPtrW(h->hwnd, GWLP_USERDATA, 0);
+			DestroyWindow(h->hwnd);
+		}
 		h->hwnd = NULL;
 	}
 	if (!thread_exited)
@@ -1503,7 +1602,7 @@ egfx_host_set_cursor (egfx_host_t *h, int cursor_kind)
 	if (!h || atomic_load_explicit(&h->destroyed, memory_order_acquire))
 		return;
 	int prev = atomic_exchange_explicit(&h->cursor_kind, cursor_kind, memory_order_acq_rel);
-	if (prev != cursor_kind && h->hwnd && IsWindowVisible(h->hwnd)) {
+	if (prev != cursor_kind && h->hwnd && IsWindow(h->hwnd) && IsWindowVisible(h->hwnd)) {
 		POINT pt;
 		if (GetCursorPos(&pt) && WindowFromPoint(pt) == h->hwnd)
 			PostMessageW(h->hwnd, WM_SETCURSOR, (WPARAM) h->hwnd,
@@ -1514,10 +1613,11 @@ egfx_host_set_cursor (egfx_host_t *h, int cursor_kind)
 bool
 egfx_host_set_focus (egfx_host_t *h, bool focused)
 {
-	if (!h || !h->hwnd || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+	if (!h || !h->hwnd || !IsWindow(h->hwnd)
+	    || atomic_load_explicit(&h->destroyed, memory_order_acquire))
 		return false;
 	if (focused) {
-		if (!IsWindowVisible(h->hwnd) || !h->parent_hwnd)
+		if (!IsWindowVisible(h->hwnd) || !h->parent_hwnd || !IsWindow(h->parent_hwnd))
 			return false;
 		HWND root = GetAncestor(h->parent_hwnd, GA_ROOT);
 		if (GetForegroundWindow() != (root ? root : h->parent_hwnd))

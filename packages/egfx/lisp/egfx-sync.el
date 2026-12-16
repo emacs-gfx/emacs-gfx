@@ -26,6 +26,7 @@
                           right-hit-inset))
 (declare-function egfx--native-surface-snapshot-tiff "egfx-core" (handle width height))
 (declare-function egfx--native-surface-set-focus "egfx-core" (handle &optional focused))
+(declare-function egfx--native-surface-invalidate "egfx-core" (handle))
 (declare-function egfx--surface-destroy "egfx-surface" (surface))
 
 (defvar egfx--hooks-installed nil
@@ -254,11 +255,21 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
             (when (eq (egfx--anchor-live-buffer (egfx-surface-anchor s)) target)
               (ignore-errors (egfx--sync-one s)))))
          ((windowp target)
-          (let ((buf (and (window-live-p target) (window-buffer target))))
+          (let ((buf (and (window-live-p target) (window-buffer target)))
+                (tframe (and (window-live-p target) (window-frame target))))
             (dolist (s (copy-sequence egfx--surfaces))
-              (let ((a (egfx-surface-anchor s)))
+              (let* ((a (egfx-surface-anchor s))
+                     (last-g (egfx-surface-last-geometry s)))
                 (when (or (eq (and a (egfx--anchor-window a)) target)
-                          (and buf (eq (egfx--anchor-live-buffer a) buf)))
+                          (and buf (eq (egfx--anchor-live-buffer a) buf))
+                          ;; Custom-rect anchors backed by hidden non-window buffers
+                          ;; (e.g. persistent browser chrome or modal scrims) must
+                          ;; also sync during pre-redisplay on their frame or after
+                          ;; being hidden (e.g. Windows minimize/restore).
+                          (and a (eq (egfx--anchor-kind a) 'custom)
+                               (or (null last-g)
+                                   (eq (plist-get last-g :window) target)
+                                   (and tframe (eq (plist-get last-g :frame) tframe)))))
                   (ignore-errors (egfx--sync-one s)))))))
          (t
           (dolist (s (copy-sequence egfx--surfaces))
@@ -290,6 +301,29 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
   (egfx--sync)
   (when (and (not noninteractive) egfx--surfaces)
     (egfx--schedule-deferred-sync)))
+
+(defun egfx--hook-focus-change (&rest _args)
+  "Synchronize mounted surfaces when OS frame focus changes.
+On Windows, also invalidates live visible GPU surfaces upon regaining focus so
+DirectComposition / DXGI swapchains never remain blank after occlusion or
+minimize/restore."
+  (when egfx--surfaces
+    (egfx--sync)
+    (when (not noninteractive)
+      (egfx--schedule-deferred-sync)
+      (when (and (eq system-type 'windows-nt)
+                 (fboundp 'egfx--native-surface-invalidate)
+                 (cl-some (lambda (f)
+                            (and (frame-live-p f)
+                                 (ignore-errors (frame-focus-state f))))
+                          (frame-list)))
+        (dolist (s (copy-sequence egfx--surfaces))
+          (when (and (egfx-surface-live-p s)
+                     (eq (egfx-surface-backend s) 'native-gpu)
+                     (egfx-surface-visible s)
+                     (not (eq (egfx-surface-last-configure-key s) 'hidden)))
+            (when-let* ((h (egfx-surface-native-handle s)))
+              (ignore-errors (egfx--native-surface-invalidate h)))))))))
 
 (defun egfx--hook-sync-scroll (win _start)
   "Hook adapter syncing surfaces shown in scrolled WIN."
@@ -385,12 +419,18 @@ descendant views currently holds OS focus, so this never steals Emacs focus."
         (egfx--close-surface-owner s)))))
 
 (defun egfx--hook-delete-frame (frame)
-  "Auto-close canvases anchored to deleted FRAME and clear child-frame holes."
+  "Auto-close canvases anchored to deleted FRAME and invalidate survivors."
   (dolist (s (copy-sequence egfx--surfaces))
     (let ((a (egfx-surface-anchor s)))
-      (when (and a (eq (egfx--anchor-kind a) 'frame)
-                 (eq (egfx--anchor-frame a) frame))
-        (egfx--close-surface-owner s))))
+      (cond
+       ((and a (eq (egfx--anchor-kind a) 'frame)
+             (eq (egfx--anchor-frame a) frame))
+        (egfx--close-surface-owner s))
+       ((eq (plist-get (egfx-surface-last-geometry s) :frame) frame)
+        ;; Force native reconfiguration on remaining live frames so child HWNDs
+        ;; destroyed with FRAME are cleanly reattached or recreated.
+        (setf (egfx-surface-last-configure-key s) nil
+              (egfx-surface-last-geometry s) nil)))))
   (when egfx--surfaces
     (egfx--schedule-deferred-sync)))
 
@@ -414,7 +454,9 @@ descendant views currently holds OS focus, so this never steals Emacs focus."
       (add-hook 'minibuffer-setup-hook #'egfx--hook-minibuffer-setup)
       (add-hook 'minibuffer-exit-hook #'egfx--hook-minibuffer-exit)
       (add-hook 'kill-buffer-hook #'egfx--hook-kill-buffer)
-      (add-hook 'delete-frame-functions #'egfx--hook-delete-frame))
+      (add-hook 'delete-frame-functions #'egfx--hook-delete-frame)
+      (when (boundp 'after-focus-change-function)
+        (add-function :after after-focus-change-function #'egfx--hook-focus-change)))
      ((not any-attached)
       (egfx--cancel-post-attach-sync-timer)
       (when (timerp egfx--deferred-sync-timer)
@@ -433,7 +475,9 @@ descendant views currently holds OS focus, so this never steals Emacs focus."
         (remove-hook 'minibuffer-setup-hook #'egfx--hook-minibuffer-setup)
         (remove-hook 'minibuffer-exit-hook #'egfx--hook-minibuffer-exit)
         (remove-hook 'kill-buffer-hook #'egfx--hook-kill-buffer)
-        (remove-hook 'delete-frame-functions #'egfx--hook-delete-frame))))))
+        (remove-hook 'delete-frame-functions #'egfx--hook-delete-frame)
+        (when (boundp 'after-focus-change-function)
+          (remove-function after-focus-change-function #'egfx--hook-focus-change)))))))
 
 (defun egfx--attach (surface anchor)
   "Attach internal live SURFACE to ANCHOR and synchronize its presentation."
