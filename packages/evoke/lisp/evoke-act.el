@@ -49,7 +49,7 @@
    ((when-let* ((raw (thing-at-point 'filename t))
                 (exp (and (stringp raw) (not (string-empty-p raw))
                           (ignore-errors (expand-file-name raw))))
-                (_ (and exp (file-exists-p exp))))
+                ((file-exists-p exp)))
       (evoke-item-create
        :id (format "point:file:%s" exp)
        :title (file-name-nondirectory (directory-file-name exp))
