@@ -2834,7 +2834,12 @@ and cleans up buffer hooks and pending timers on unmount."
               (insert "-c"))
             ;; Synchronous edits must NOT have fired yet under debounce.
             (should (= (length egaf-test--buf-watcher-log) before))
-            (accept-process-output nil 0.08)
+            ;; Poll with a bounded deadline so jittery CI runners do not flake
+            ;; when the 40ms debounce timer fires slightly past 80ms.
+            (let ((deadline (+ (float-time) 1.0)))
+              (while (and (= (length egaf-test--buf-watcher-log) before)
+                          (< (float-time) deadline))
+                (accept-process-output nil 0.02)))
             (should (= (length egaf-test--buf-watcher-log) (1+ before)))
             (should (equal (car egaf-test--buf-watcher-log) "init-a-b-c")))
           ;; Unmount while a debounce timer is pending cancels timer & removes hook.

@@ -5949,70 +5949,72 @@ Python fallback upgrade detection, and `egfx-browser-doctor' kernel reporting."
   "Verify adaptive monochrome PNG inversion, all legacy tab defcustoms, and modal paging."
   (skip-unless (and (fboundp 'sqlite-available-p) (sqlite-available-p)))
   (egfx-browser-test--with-profile
-    ;; 1. Pure-Elisp adaptive PNG contrast inverter (zero external tools)
-    (let* ((tmp-dir (make-temp-file "egfx-fav-adapt-" t))
-           (make-rgba
-            (lambda (w h fill-fn)
-              (let ((buf (make-vector (* w h 4) 0)))
-                (dotimes (y h)
-                  (dotimes (x w)
-                    (pcase-let ((`(,r ,g ,b ,a) (funcall fill-fn x y))
-                                (off (* (+ (* y w) x) 4)))
-                      (aset buf off r)
-                      (aset buf (+ off 1) g)
-                      (aset buf (+ off 2) b)
-                      (aset buf (+ off 3) a))))
-                buf)))
-           (dark-mono (expand-file-name "github-mono.png" tmp-dir))
-           (dark-tile (expand-file-name "dark-tile.png" tmp-dir))
-           (color-ico (expand-file-name "color-ico.png" tmp-dir)))
-      (unwind-protect
-          (progn
-            ;; Dark monochrome silhouette on transparent background (like GitHub Octocat)
-            (should (egfx-browser--favicon-write-rgba-png
-                     dark-mono 16 16
-                     (funcall make-rgba 16 16
-                              (lambda (x y)
-                                (if (and (>= x 3) (<= x 12) (>= y 3) (<= y 12))
-                                    '(36 41 46 255)
-                                  '(0 0 0 0))))))
-            ;; Opaque dark square tile (like etaf.top)
-            (should (egfx-browser--favicon-write-rgba-png
-                     dark-tile 16 16
-                     (funcall make-rgba 16 16 (lambda (_x _y) '(22 27 34 255)))))
-            ;; Colorful vibrant icon on transparent background
-            (should (egfx-browser--favicon-write-rgba-png
-                     color-ico 16 16
-                     (funcall make-rgba 16 16
-                              (lambda (x y)
-                                (if (and (>= x 2) (<= x 13) (>= y 2) (<= y 13))
-                                    '(48 168 245 255)
-                                  '(0 0 0 0))))))
-            (let* ((res-mono (egfx-browser--favicon-adapt-png dark-mono t))
-                   (inv-file (plist-get res-mono :path))
-                   (res-tile (egfx-browser--favicon-adapt-png dark-tile t))
-                   (res-col (egfx-browser--favicon-adapt-png color-ico t)))
-              (should (eq (plist-get res-mono :style) 'normal))
-              (should (string-suffix-p "-dark.png" inv-file))
-              (should (file-exists-p inv-file))
-              ;; Verify decoded inverted PNG kept transparency and became crisp off-white
-              (let* ((dec (egfx-browser--favicon-decode-png-rgba inv-file))
-                     (rgba (plist-get dec :rgba))
-                     (corner-a (aref rgba 3))
-                     (center-off (* (+ (* 8 16) 8) 4))
-                     (center-r (aref rgba center-off))
-                     (center-a (aref rgba (+ center-off 3))))
-                (should (= corner-a 0))
-                (should (= center-a 255))
-                (should (>= center-r 220)))
-              ;; Opaque dark tile stays intact with `dark-opaque' subtle-rim style
-              (should (eq (plist-get res-tile :style) 'dark-opaque))
-              (should (equal (plist-get res-tile :path) dark-tile))
-              ;; Colorful icon stays untouched with `normal' style
-              (should (eq (plist-get res-col :style) 'normal))
-              (should (equal (plist-get res-col :path) color-ico))))
-        (when (file-directory-p tmp-dir)
-          (ignore-errors (delete-directory tmp-dir t)))))
+    ;; 1. Pure-Elisp adaptive PNG contrast inverter (zero external tools; requires Emacs zlib)
+    (when (and (fboundp 'zlib-available-p) (zlib-available-p)
+               (fboundp 'zlib-decompress-region))
+      (let* ((tmp-dir (make-temp-file "egfx-fav-adapt-" t))
+             (make-rgba
+              (lambda (w h fill-fn)
+                (let ((buf (make-vector (* w h 4) 0)))
+                  (dotimes (y h)
+                    (dotimes (x w)
+                      (pcase-let ((`(,r ,g ,b ,a) (funcall fill-fn x y))
+                                  (off (* (+ (* y w) x) 4)))
+                        (aset buf off r)
+                        (aset buf (+ off 1) g)
+                        (aset buf (+ off 2) b)
+                        (aset buf (+ off 3) a))))
+                  buf)))
+             (dark-mono (expand-file-name "github-mono.png" tmp-dir))
+             (dark-tile (expand-file-name "dark-tile.png" tmp-dir))
+             (color-ico (expand-file-name "color-ico.png" tmp-dir)))
+        (unwind-protect
+            (progn
+              ;; Dark monochrome silhouette on transparent background (like GitHub Octocat)
+              (should (egfx-browser--favicon-write-rgba-png
+                       dark-mono 16 16
+                       (funcall make-rgba 16 16
+                                (lambda (x y)
+                                  (if (and (>= x 3) (<= x 12) (>= y 3) (<= y 12))
+                                      '(36 41 46 255)
+                                    '(0 0 0 0))))))
+              ;; Opaque dark square tile (like etaf.top)
+              (should (egfx-browser--favicon-write-rgba-png
+                       dark-tile 16 16
+                       (funcall make-rgba 16 16 (lambda (_x _y) '(22 27 34 255)))))
+              ;; Colorful vibrant icon on transparent background
+              (should (egfx-browser--favicon-write-rgba-png
+                       color-ico 16 16
+                       (funcall make-rgba 16 16
+                                (lambda (x y)
+                                  (if (and (>= x 2) (<= x 13) (>= y 2) (<= y 13))
+                                      '(48 168 245 255)
+                                    '(0 0 0 0))))))
+              (let* ((res-mono (egfx-browser--favicon-adapt-png dark-mono t))
+                     (inv-file (plist-get res-mono :path))
+                     (res-tile (egfx-browser--favicon-adapt-png dark-tile t))
+                     (res-col (egfx-browser--favicon-adapt-png color-ico t)))
+                (should (eq (plist-get res-mono :style) 'normal))
+                (should (string-suffix-p "-dark.png" inv-file))
+                (should (file-exists-p inv-file))
+                ;; Verify decoded inverted PNG kept transparency and became crisp off-white
+                (let* ((dec (egfx-browser--favicon-decode-png-rgba inv-file))
+                       (rgba (plist-get dec :rgba))
+                       (corner-a (aref rgba 3))
+                       (center-off (* (+ (* 8 16) 8) 4))
+                       (center-r (aref rgba center-off))
+                       (center-a (aref rgba (+ center-off 3))))
+                  (should (= corner-a 0))
+                  (should (= center-a 255))
+                  (should (>= center-r 220)))
+                ;; Opaque dark tile stays intact with `dark-opaque' subtle-rim style
+                (should (eq (plist-get res-tile :style) 'dark-opaque))
+                (should (equal (plist-get res-tile :path) dark-tile))
+                ;; Colorful icon stays untouched with `normal' style
+                (should (eq (plist-get res-col :style) 'normal))
+                (should (equal (plist-get res-col :path) color-ico))))
+          (when (file-directory-p tmp-dir)
+            (ignore-errors (delete-directory tmp-dir t))))))
 
     ;; 2. Legacy `defcustom' settings honored directly by EGAF shell geometry & render
     (let ((egfx-default-backend 'mock)

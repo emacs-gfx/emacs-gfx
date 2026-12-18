@@ -25,6 +25,7 @@
 (declare-function egfx-browser--tabs-schedule-refresh "egfx-browser-tabs" ())
 (declare-function egfx-browser--svg-available-p "egfx-browser-tabs" ())
 (declare-function egfx-browser-eval-js "egfx-browser-app" (script &optional callback))
+(declare-function zlib-decompress-region "decompress.c" (start end &optional allow-partial))
 
 (defcustom egfx-browser-show-favicons t
   "When non-nil, display 16x16 website favicons in `egfx-browser' tabs.
@@ -551,6 +552,7 @@ to SOURCE-BUFFER's live WebView when `curl' fails."
 Supports grayscale (0), RGB (2), indexed (3 + PLTE/tRNS), gray-alpha (4), and
 RGBA (6) using Emacs's built-in C `zlib-decompress-region'."
   (when (and (fboundp 'zlib-available-p) (zlib-available-p)
+             (fboundp 'zlib-decompress-region)
              (file-readable-p path)
              (<= (or (file-attribute-size (file-attributes path)) 0) 262144))
     (condition-case nil

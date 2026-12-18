@@ -1564,7 +1564,8 @@ into multibyte strings, extended non-Unicode Emacs chars, lone surrogates,
       (should (equal (match-string 1 "foobar") "bar")))
     ;; Without a matching locale codepage, GBK/raw bytes still sanitize cleanly
     ;; so `(string-bytes out)' equals exact UTF-8 byte length (zero FFI mismatch).
-    (dlet ((w32-ansi-code-page nil)
+    ;; Use 0 (not nil) because `w32-ansi-code-page' is a C `DEFVAR_INT' on Windows.
+    (dlet ((w32-ansi-code-page 0)
            (locale-coding-system 'utf-8)
            (default-file-name-coding-system 'utf-8))
       (dolist (s (list gbk-u mixed-m raw-bad ext-m surr-m))

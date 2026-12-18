@@ -21,6 +21,11 @@
 (require 'cl-lib)
 (require 'subr-x)
 
+(declare-function sqlite-available-p "sqlite.c" ())
+(declare-function sqlite-open "sqlite.c" (&optional file))
+(declare-function sqlite-execute "sqlite.c" (db query &optional values))
+(declare-function sqlite-select "sqlite.c" (db query &optional values return-type))
+
 (defgroup evoke nil
   "GPU-accelerated floating search, preview, completion, and action hub for Emacs."
   :group 'convenience
