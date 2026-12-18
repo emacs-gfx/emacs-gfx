@@ -134,9 +134,18 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
     (when-let* ((h (egfx-surface-native-handle surface)))
       (when (fboundp 'egfx--native-surface-configure)
         (egfx--ensure-native-sync-batch)
-        (egfx--native-surface-configure
-         h nil "" 0.0 0.0 0.0 0.0 nil
-         0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 nil)
+        (let* ((anc (egfx-surface-anchor surface))
+               (fr (and anc (eq (egfx--anchor-kind anc) 'frame)
+                        (egfx--anchor-frame anc)))
+               (hide-cf (and (framep fr) (frame-live-p fr)
+                             (frame-parent fr)
+                             (not (eq (frame-visible-p fr) t))
+                             t))
+               (wid (and hide-cf (or (frame-parameter fr 'window-id)
+                                     (frame-parameter fr 'outer-window-id)))))
+          (egfx--native-surface-configure
+           h wid "" 0.0 0.0 0.0 0.0 hide-cf
+           0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 nil))
         (setf (egfx-surface-last-configure-key surface) 'hidden)))))
 
 (defun egfx--sync-one (surface)

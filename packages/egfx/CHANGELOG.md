@@ -2,6 +2,14 @@
 
 All notable changes to `egfx` are documented in this file.
 
+## [0.2.14] - 2026-12-18
+
+### Fixed
+
+- **Windows DirectComposition + `SetWindowPos` atomic modal batching & child-frame Z-order**: Implement `egfx_host_sync_batch_begin` / `egfx_host_sync_batch_end` in `native/core/egfx_host_win32.c` (Windows equivalent of macOS `CATransaction` during `egfx--sync-pass`), pre-presenting newly shown or resized D3D11 DirectComposition swapchains in parallel before exposing/resizing child HWNDs, ordering `native_container` siblings (such as Edge WebView2) strictly below visible Emacs `WS_CHILD` child-frames and higher-Z direct GPU overlays while raising active Emacs child-frames to `HWND_TOP`, synchronously clearing Win32 `WS_VISIBLE` on hidden child-frame anchors in `egfx--apply-native-hidden` (`lisp/egfx-sync.el`) so asynchronous `WM_WINDOWPOSCHANGED` messages cannot resurrect closed popups, and issuing a single `IDCompositionDevice::Commit()` across all surfaces so floating cards and translucent backdrop scrims appear, resize, and dismiss in lockstep.
+- **Windows minimized (`IsIconic`) GPU & native-container availability**: Measure `GetWindowPlacement` (`rcNormalPosition`) instead of `GetClientRect` (`0x0`) for minimized Win32 frames in `w32_enum_cb` (`native/core/egfx_host_win32.c`), guard `egfx_host_configure` against iconic `0x0` client rects, and preserve verified `w32` GPU/container readiness across minimized `'icon` frames in `egfx--native-gpu-ready-p` / `egfx--native-container-ready-p` (`lisp/egfx-core.el`) so `(egfx-available-p 'native-gpu)` and `(egfx-available-p 'native-container)` never drop to `nil` when Emacs is minimized on Windows.
+- **`package-quickstart` synchronization**: Automatically refresh `package-quickstart` (`egfx-install--maybe-refresh-quickstart` in `lisp/egfx-install.el`) after `egfx-install`, `egfx-install-ensure`, `egfx-install-update`, and `egfx-install-remove` when `package-quickstart` is enabled or `package-quickstart-file` exists on disk.
+
 ## [0.2.9] - 2026-12-16
 
 ### Fixed

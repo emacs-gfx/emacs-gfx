@@ -56,6 +56,12 @@ Defaults to `elisp'; may also be a custom function `(NODE W H OPTS) -> LBOX'.")
 (defvar egaf--virtual-row-prepare-fn nil
   "Optional `(lambda (node) -> concrete-node)' hook for virtual scroll items.")
 
+(defvar egaf--text-width-cache (make-hash-table :test #'equal :size 2048)
+  "Bounded in-memory glyph width cache `(TEXT SIZE FONT WEIGHT ITALIC) -> PX'.")
+
+(defvar egaf--text-width-cache-sig nil
+  "Signature `(MEASURE-FN . BACKEND)' validating `egaf--text-width-cache'.")
+
 (defun egaf-layout-clear-memo ()
   "Clear the subtree layout memoization cache."
   (clrhash egaf--layout-memo-table))
@@ -203,9 +209,21 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
   "Return native logical pixel width of TEXT (plus optional LETTER-SPACING)."
   (if (or (null text) (string-empty-p text))
       0.0
-    (let* ((m (egfx-measure-text text :size size :font font
-                                 :weight weight :italic italic))
-           (w (float (or (plist-get m :width) 0.0)))
+    (let* ((sig (cons (symbol-function 'egfx-measure-text) egfx-default-backend))
+           (_ (unless (equal sig egaf--text-width-cache-sig)
+                (clrhash egaf--text-width-cache)
+                (setq egaf--text-width-cache-sig sig)))
+           (ckey (list text size font weight italic))
+           (cached (gethash ckey egaf--text-width-cache))
+           (w (if (numberp cached)
+                  cached
+                (let* ((m (egfx-measure-text text :size size :font font
+                                             :weight weight :italic italic))
+                       (mw (float (or (plist-get m :width) 0.0))))
+                  (when (> (hash-table-count egaf--text-width-cache) 8192)
+                    (clrhash egaf--text-width-cache))
+                  (puthash ckey mw egaf--text-width-cache)
+                  mw)))
            (extra (if (and (numberp letter-spacing) (> (length text) 1))
                       (* (float letter-spacing) (1- (length text)))
                     0.0)))

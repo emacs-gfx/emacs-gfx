@@ -77,6 +77,7 @@
 (declare-function egfx-browser--shell-active-p "egfx-browser-shell" (&optional window))
 (declare-function egfx-browser--shell-sidebar-toggle "egfx-browser-shell" (&optional focus))
 (declare-function egfx-browser--shell-sidebar-open-p "egfx-browser-shell" ())
+(declare-function egfx-browser--hub-egaf-open "egfx-browser-shell" (&optional section &rest args))
 (declare-function egfx-browser-omni-switcher "egfx-browser-shell" ())
 (declare-function egfx-browser--split-on-buffer-closed "egfx-browser-shell" (buf))
 (declare-function egfx-browser--popover-live-p "egfx-browser-hub" ())
@@ -3320,12 +3321,18 @@ automatically when next displayed or reloaded."
       nil)))
 
 (defun egfx-browser-switch-tab ()
-  "Switch to an open `egfx-browser' buffer via `completing-read'."
+  "Switch to an open `egfx-browser' buffer via Browser Hub or `completing-read'."
   (interactive)
   (let ((bufs (egfx-browser--ordered-tabs)))
     (unless bufs
       (user-error "No open egfx-browser buffers"))
-    (let ((cur (egfx-browser--active-browser-buffer))
+    (if (and (not noninteractive)
+             (not current-prefix-arg)
+             (fboundp 'egfx-browser--shell-active-p)
+             (egfx-browser--shell-active-p)
+             (fboundp 'egfx-browser--hub-egaf-open))
+        (egfx-browser--hub-egaf-open 'tabs)
+      (let ((cur (egfx-browser--active-browser-buffer))
           (table (make-hash-table :test #'equal))
           (annos (make-hash-table :test #'equal))
           (counts (make-hash-table :test #'equal))
@@ -3360,7 +3367,7 @@ automatically when next displayed or reloaded."
              (pick (completing-read "Switch browser tab: " coll nil t))
              (target (gethash pick table)))
         (when (buffer-live-p target)
-          (egfx-browser--switch-browser-window-to target))))))
+          (egfx-browser--switch-browser-window-to target)))))))
 
 (defun egfx-browser-tab-switch-at-point ()
   "Switch to the browser buffer on the current line in `*Browser Tabs*'."

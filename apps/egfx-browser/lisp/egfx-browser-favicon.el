@@ -55,6 +55,33 @@ offline, or in private tabs (which never touch disk or issue icon fetches)."
 (defvar egfx-browser--favicon-badge-cache (make-hash-table :test #'equal)
   "Cache of `(LETTER DARK-P COLOR)' -> 16x16 SVG fallback badge image.")
 
+(defvar egfx-browser--favicon-disk-index nil
+  "In-memory O(1) map of `STEM -> (PATH . TYPE)' for `favicons/' cache dir.")
+
+(defvar egfx-browser--favicon-disk-index-dir nil
+  "Expanded directory path currently indexed in `egfx-browser--favicon-disk-index'.")
+
+(defvar egfx-browser--favicon-miss-cache (make-hash-table :test #'equal)
+  "Negative TTL cache `HOST -> TIMESTAMP' preventing repeated failed fetches.")
+
+(defconst egfx-browser--favicon-miss-ttl 600.0
+  "Seconds to suppress speculative re-fetches after a favicon download fails.")
+
+(defconst egfx-browser--favicon-max-concurrent 3
+  "Maximum concurrent background `curl' favicon processes.")
+
+(defvar egfx-browser--favicon-queue nil
+  "FIFO queue of `(HOST ICON-URL SOURCE-BUFFER)' awaiting background fetch.")
+
+(defvar egfx-browser--favicon-queue-set (make-hash-table :test #'equal)
+  "Set of `HOST' strings currently queued in `egfx-browser--favicon-queue'.")
+
+(defvar egfx-browser--favicon-queue-timer nil
+  "Debounced timer draining `egfx-browser--favicon-queue' off the render path.")
+
+(defvar egfx-browser--favicon-refresh-timer nil
+  "Coalesced timer refreshing browser chrome after async favicons arrive.")
+
 (defconst egfx-browser--favicon-badge-colors
   '("#3b82f6" "#10b981" "#f59e0b" "#ef4444"
     "#8b5cf6" "#06b6d4" "#ec4899" "#6366f1")
@@ -70,21 +97,98 @@ offline, or in private tabs (which never touch disk or issue icon fetches)."
   "Return deterministic filesystem-safe cache stem for HOST."
   (substring (secure-hash 'sha256 (downcase host)) 0 24))
 
+(defun egfx-browser--favicon-ext-type (ext)
+  "Map lowercase filename extension EXT to canonical favicon image symbol."
+  (pcase ext
+    ("png" 'png)
+    ("svg" 'svg)
+    ("ico" 'ico)
+    ("jpg" 'jpeg)
+    ("gif" 'gif)
+    ("webp" 'webp)
+    (_ nil)))
+
+(defun egfx-browser--favicon-type-rank (type)
+  "Return priority rank for favicon TYPE (`png' preferred over raw `svg')."
+  (pcase type
+    ('png 6)
+    ('svg 5)
+    ('ico 4)
+    ('jpeg 3)
+    ('gif 2)
+    ('webp 1)
+    (_ 0)))
+
+(defun egfx-browser--favicon-ensure-disk-index ()
+  "Return O(1) in-memory `STEM -> (PATH . TYPE)' table for `favicons/'."
+  (let ((dir (file-name-as-directory
+              (expand-file-name (egfx-browser--favicon-cache-dir)))))
+    (if (and (hash-table-p egfx-browser--favicon-disk-index)
+             (equal dir egfx-browser--favicon-disk-index-dir))
+        egfx-browser--favicon-disk-index
+      (let ((ht (make-hash-table :test #'equal)))
+        (when (file-directory-p dir)
+          (dolist (fname (ignore-errors
+                           (directory-files
+                            dir nil
+                            "\\`[0-9a-f]\\{24\\}\\.\\(png\\|svg\\|ico\\|jpg\\|gif\\|webp\\)\\'"
+                            t)))
+            (let* ((ext (downcase (or (file-name-extension fname) "")))
+                   (type (egfx-browser--favicon-ext-type ext))
+                   (stem (file-name-sans-extension fname))
+                   (full (expand-file-name fname dir))
+                   (prev (gethash stem ht)))
+              (when (and type
+                         (or (null prev)
+                             (> (egfx-browser--favicon-type-rank type)
+                                (egfx-browser--favicon-type-rank (cdr prev)))))
+                (puthash stem (cons full type) ht)))))
+        (setq egfx-browser--favicon-disk-index ht
+              egfx-browser--favicon-disk-index-dir dir)
+        ht))))
+
+(defun egfx-browser--favicon-index-put (stem path type)
+  "Record newly written favicon PATH of TYPE for STEM in the O(1) disk index."
+  (when (and (stringp stem) (stringp path) type)
+    (let* ((idx (egfx-browser--favicon-ensure-disk-index))
+           (exp (expand-file-name path))
+           (prev (gethash stem idx)))
+      (when (boundp 'egfx-browser--favicon-adapt-cache)
+        (remhash (cons exp t) egfx-browser--favicon-adapt-cache)
+        (remhash (cons exp nil) egfx-browser--favicon-adapt-cache))
+      (when (or (null prev)
+                (>= (egfx-browser--favicon-type-rank type)
+                    (egfx-browser--favicon-type-rank (cdr prev))))
+        (puthash stem (cons exp type) idx)))))
+
+(defun egfx-browser--favicon-miss-recent-p (clean-host)
+  "Return non-nil when CLEAN-HOST failed a favicon fetch within TTL."
+  (when-let* ((ts (gethash clean-host egfx-browser--favicon-miss-cache)))
+    (if (< (- (float-time) ts) egfx-browser--favicon-miss-ttl)
+        t
+      (remhash clean-host egfx-browser--favicon-miss-cache)
+      nil)))
+
+(defun egfx-browser--favicon-schedule-chrome-refresh ()
+  "Coalesce chrome & tab refreshes after background favicon writes complete."
+  (if noninteractive
+      (progn
+        (egfx-browser--refresh-all-chrome)
+        (egfx-browser--tabs-schedule-refresh))
+    (unless (timerp egfx-browser--favicon-refresh-timer)
+      (setq egfx-browser--favicon-refresh-timer
+            (run-at-time
+             0.10 nil
+             (lambda ()
+               (setq egfx-browser--favicon-refresh-timer nil)
+               (egfx-browser--refresh-all-chrome)
+               (egfx-browser--tabs-schedule-refresh)))))))
+
 (defun egfx-browser--favicon-disk-path (host)
-  "Return existing cached favicon path for HOST on disk, or nil."
-  (let* ((dir (egfx-browser--favicon-cache-dir))
+  "Return existing cached `(PATH . TYPE)' for HOST in O(1), or nil."
+  (let* ((idx (egfx-browser--favicon-ensure-disk-index))
          (stem (egfx-browser--favicon-host-key host)))
-    (cl-loop for ext in '("png" "svg" "ico" "jpg" "gif" "webp")
-             for p = (expand-file-name (format "%s.%s" stem ext) dir)
-             when (and (file-exists-p p)
-                       (> (or (file-attribute-size (file-attributes p)) 0) 0))
-             return (cons p (pcase ext
-                              ("png" 'png)
-                              ("svg" 'svg)
-                              ("ico" 'ico)
-                              ("jpg" 'jpeg)
-                              ("gif" 'gif)
-                              ("webp" 'webp))))))
+    (gethash stem idx)))
 
 (defun egfx-browser--favicon-extract-ico-png (file)
   "Extract an embedded PNG image from ICO FILE, returning binary string or nil."
@@ -244,6 +348,7 @@ Returns nil when favicons are disabled or on non-graphical frames."
                           (set-buffer-multibyte nil)
                           (insert png-bytes)
                           (write-region (point-min) (point-max) dest nil 'silent))
+                        (egfx-browser--favicon-index-put stem dest 'png)
                         (setq img (egfx-browser--favicon-make-image dest 'png)))))
                 (when (file-exists-p tmp)
                   (ignore-errors (delete-file tmp))))))
@@ -254,11 +359,12 @@ Returns nil when favicons are disabled or on non-graphical frames."
                 (set-buffer-multibyte nil)
                 (insert raw-bytes)
                 (write-region (point-min) (point-max) dest nil 'silent))
+              (egfx-browser--favicon-index-put stem dest type)
               (setq img (egfx-browser--favicon-make-image dest type)))))
           (when img
+            (remhash clean egfx-browser--favicon-miss-cache)
             (puthash clean img egfx-browser--favicon-cache)
-            (egfx-browser--refresh-all-chrome)
-            (egfx-browser--tabs-schedule-refresh)
+            (egfx-browser--favicon-schedule-chrome-refresh)
             img))))))
 
 (defun egfx-browser--favicon-store-data-uri (host data-uri)
@@ -302,6 +408,47 @@ Uses the WebView's own cookies, TLS stack, and proxy when out-of-process
               (not (string-match-p "\\`\\(localhost\\|127\\.0\\.0\\.1\\)\\'" h))
               (not (string-suffix-p ".local" h))))))
 
+(defun egfx-browser--favicon-pump-queue ()
+  "Start queued favicon downloads up to `egfx-browser--favicon-max-concurrent'."
+  (while (and egfx-browser--favicon-queue
+              (< (hash-table-count egfx-browser--favicon-inflight)
+                 egfx-browser--favicon-max-concurrent))
+    (let* ((item (pop egfx-browser--favicon-queue))
+           (host (nth 0 item))
+           (icon-url (nth 1 item))
+           (src-buf (nth 2 item)))
+      (remhash host egfx-browser--favicon-queue-set)
+      (egfx-browser--favicon-request host icon-url nil src-buf))))
+
+(defun egfx-browser--favicon-enqueue (host &optional icon-url private-p source-buffer)
+  "Enqueue HOST for background favicon download without blocking UI `:render'."
+  (when (and egfx-browser-show-favicons
+             (not noninteractive)
+             (not private-p)
+             (display-graphic-p)
+             (egfx-browser--favicon-valid-host-p host))
+    (let* ((clean (downcase (string-trim host)))
+           (cached (gethash clean egfx-browser--favicon-cache))
+           (explicit-p (and (stringp icon-url) (not (string-empty-p icon-url)))))
+      (unless (or (and cached (not (eq cached 'none)))
+                  (and (not explicit-p)
+                       (or (eq cached 'none)
+                           (egfx-browser--favicon-miss-recent-p clean)
+                           (gethash clean egfx-browser--favicon-inflight)
+                           (gethash clean egfx-browser--favicon-queue-set))))
+        (unless (gethash clean egfx-browser--favicon-queue-set)
+          (puthash clean t egfx-browser--favicon-queue-set)
+          (setq egfx-browser--favicon-queue
+                (nconc egfx-browser--favicon-queue
+                       (list (list clean icon-url source-buffer)))))
+        (unless (timerp egfx-browser--favicon-queue-timer)
+          (setq egfx-browser--favicon-queue-timer
+                (run-at-time
+                 0.04 nil
+                 (lambda ()
+                   (setq egfx-browser--favicon-queue-timer nil)
+                   (egfx-browser--favicon-pump-queue)))))))))
+
 (defun egfx-browser--favicon-request (host &optional icon-url private-p source-buffer)
   "Asynchronously download and cache favicon for HOST from ICON-URL.
 Safe no-op when disabled, noninteractive, in private mode, or already cached.
@@ -329,7 +476,10 @@ to SOURCE-BUFFER's live WebView when `curl' fails."
         (unless (and cached (not (eq cached 'none)))
           (egfx-browser--favicon-store-data-uri clean icon-url)))
        ((and cached (not (eq cached 'none))) nil)
-       ((and (not explicit-http) (eq cached 'none)) nil)
+       ((and (not explicit-http)
+             (or (eq cached 'none)
+                 (egfx-browser--favicon-miss-recent-p clean)))
+        nil)
        (t
         (let ((disk (egfx-browser--favicon-disk-path clean)))
           (if (and disk (not explicit-http))
@@ -380,6 +530,7 @@ to SOURCE-BUFFER's live WebView when `curl' fails."
                                       (remhash clean egfx-browser--favicon-inflight))
                                     (let* ((ok (= (process-exit-status proc) 0))
                                            (det (and ok (egfx-browser--favicon-detect-type tmp)))
+                                           (written nil)
                                            (img nil))
                                       (when det
                                         (let ((type (car det))
@@ -394,31 +545,40 @@ to SOURCE-BUFFER's live WebView when `curl' fails."
                                                   (set-buffer-multibyte nil)
                                                   (insert png-bytes)
                                                   (write-region (point-min) (point-max) dest nil 'silent))
-                                                (setq img (egfx-browser--favicon-make-image dest 'png)))))
-                                           ((image-type-available-p type)
+                                                (egfx-browser--favicon-index-put stem dest 'png)
+                                                (setq written t
+                                                      img (egfx-browser--favicon-make-image dest 'png)))))
+                                           ((or (eq type 'svg) (image-type-available-p type))
                                             (let ((dest (expand-file-name (format "%s.%s" stem ext) dir)))
-                                              (ignore-errors (rename-file tmp dest t))
-                                              (setq img (egfx-browser--favicon-make-image dest type)))))))
+                                              (when (ignore-errors (rename-file tmp dest t) t)
+                                                (egfx-browser--favicon-index-put stem dest type)
+                                                (setq written t
+                                                      img (egfx-browser--favicon-make-image dest type))))))))
                                       (when (file-exists-p tmp)
                                         (ignore-errors (delete-file tmp)))
-                                      (if img
+                                      (if (or img written)
                                           (progn
-                                            (puthash clean img egfx-browser--favicon-cache)
-                                            (egfx-browser--refresh-all-chrome)
-                                            (egfx-browser--tabs-schedule-refresh))
+                                            (remhash clean egfx-browser--favicon-miss-cache)
+                                            (when img
+                                              (puthash clean img egfx-browser--favicon-cache))
+                                            (egfx-browser--favicon-schedule-chrome-refresh))
                                         ;; Only run WebView fallback if no newer fetch superseded us.
                                         (unless (or (gethash clean egfx-browser--favicon-inflight)
                                                     (and (gethash clean egfx-browser--favicon-cache)
                                                          (not (eq (gethash clean egfx-browser--favicon-cache) 'none))))
+                                          (puthash clean (float-time) egfx-browser--favicon-miss-cache)
                                           (egfx-browser--favicon-webview-fallback clean url source-buffer)
                                           (unless (gethash clean egfx-browser--favicon-cache)
-                                            (puthash clean 'none egfx-browser--favicon-cache))))))))))
+                                            (puthash clean 'none egfx-browser--favicon-cache))))
+                                      (egfx-browser--favicon-pump-queue)))))))
                           (puthash clean (cons url proc) egfx-browser--favicon-inflight))
                       (error
                        (remhash clean egfx-browser--favicon-inflight)
+                       (puthash clean (float-time) egfx-browser--favicon-miss-cache)
                        (when (file-exists-p tmp)
                          (ignore-errors (delete-file tmp)))
-                       (egfx-browser--favicon-webview-fallback clean url source-buffer)))))))))))))))
+                       (egfx-browser--favicon-webview-fallback clean url source-buffer)
+                       (egfx-browser--favicon-pump-queue)))))))))))))))
 
 (defvar egfx-browser--favicon-svg-inflight (make-hash-table :test #'equal)
   "Set of `.svg' favicon paths currently rasterizing to `.png' in background.")
@@ -449,7 +609,9 @@ to SOURCE-BUFFER's live WebView when `curl' fails."
                           (> (or (file-attribute-size (file-attributes tmp)) 0) 8))
                      (progn
                        (ignore-errors (rename-file tmp png-path t))
-                       (egfx-browser--refresh-all-chrome))
+                       (egfx-browser--favicon-index-put
+                        (file-name-base png-path) png-path 'png)
+                       (egfx-browser--favicon-schedule-chrome-refresh))
                    (when (file-exists-p tmp)
                      (ignore-errors (delete-file tmp)))))))
           (error
@@ -690,104 +852,108 @@ Generates and caches an inverted monochrome silhouette PNG (`-dark.png' or
 against the host theme background (e.g. black GitHub Octocat on dark themes).
 Returns `:style' as `normal', `dark-opaque' (needs subtle light rim on dark
 chrome), or `light-opaque' (needs subtle dark rim on light chrome)."
-  (let* ((mtime (and (file-exists-p path)
-                     (file-attribute-modification-time (file-attributes path))))
-         (key (cons path (and dark-p t)))
-         (cached (gethash key egfx-browser--favicon-adapt-cache)))
-    (if (and cached
-             (equal (plist-get cached :mtime) mtime)
-             (file-readable-p (plist-get cached :path)))
+  (let* ((key (cons path (and dark-p t)))
+         (cached (gethash key egfx-browser--favicon-adapt-cache))
+         (indexed-p (and (stringp egfx-browser--favicon-disk-index-dir)
+                         (string-prefix-p egfx-browser--favicon-disk-index-dir path))))
+    (if (and cached indexed-p)
         cached
-      (let ((res (list :path path :style 'normal :mtime mtime)))
-        (when (string-suffix-p ".png" (downcase path))
-          (when-let* ((dec (egfx-browser--favicon-decode-png-rgba path)))
-            (let* ((w (plist-get dec :w))
-                   (h (plist-get dec :h))
-                   (rgba (plist-get dec :rgba))
-                   (total (* w h))
-                   (opaque 0)
-                   (bright 0)
-                   (dark-px 0)
-                   (sum-luma 0.0)
-                   (sum-chroma 0.0)
-                   (i 0)
-                   (n (* total 4)))
-              (while (< i n)
-                (let ((a (aref rgba (+ i 3))))
-                  (when (> a 40)
-                    (let* ((r (/ (float (aref rgba i)) 255.0))
-                           (g (/ (float (aref rgba (+ i 1))) 255.0))
-                           (b (/ (float (aref rgba (+ i 2))) 255.0))
-                           (luma (+ (* 0.2126 r) (* 0.7152 g) (* 0.0722 b)))
-                           (chroma (- (max r g b) (min r g b))))
-                      (setq opaque (1+ opaque)
-                            sum-luma (+ sum-luma luma)
-                            sum-chroma (+ sum-chroma chroma))
-                      (when (> luma 0.65) (setq bright (1+ bright)))
-                      (when (< luma 0.30) (setq dark-px (1+ dark-px))))))
-                (setq i (+ i 4)))
-              (when (> opaque 0)
-                (let* ((opaque-ratio (/ (float opaque) (float total)))
-                       (avg-luma (/ sum-luma (float opaque)))
-                       (avg-chroma (/ sum-chroma (float opaque)))
-                       (bright-ratio (/ (float bright) (float opaque)))
-                       (dark-ratio (/ (float dark-px) (float opaque)))
-                       (stem (file-name-sans-extension path)))
-                  (cond
-                   ;; Dark monochrome transparent silhouette on dark theme -> invert to crisp off-white!
-                   ((and dark-p
-                         (< avg-luma 0.30)
-                         (< avg-chroma 0.22)
-                         (< bright-ratio 0.12)
-                         (< opaque-ratio 0.92))
-                    (let ((dest (concat stem "-dark.png")))
-                      (unless (and (file-readable-p dest)
-                                   (> (or (file-attribute-size (file-attributes dest)) 0) 32)
-                                   (not (time-less-p
-                                         (file-attribute-modification-time (file-attributes dest))
-                                         mtime)))
-                        (let ((inv (copy-sequence rgba))
-                              (j 0))
-                          (while (< j n)
-                            (when (> (aref inv (+ j 3)) 0)
-                              (aset inv j (min 246 (+ 16 (- 255 (aref inv j)))))
-                              (aset inv (+ j 1) (min 246 (+ 16 (- 255 (aref inv (+ j 1))))))
-                              (aset inv (+ j 2) (min 246 (+ 16 (- 255 (aref inv (+ j 2)))))))
-                            (setq j (+ j 4)))
-                          (egfx-browser--favicon-write-rgba-png dest w h inv)))
-                      (when (file-readable-p dest)
-                        (setq res (list :path dest :style 'normal :mtime mtime)))))
-                   ;; Opaque dark icon box (e.g. dark square with white logo) on dark theme -> add subtle rim!
-                   ((and dark-p (< avg-luma 0.26) (>= opaque-ratio 0.92))
-                    (setq res (list :path path :style 'dark-opaque :mtime mtime)))
-                   ;; White monochrome transparent silhouette on light theme -> invert to crisp charcoal!
-                   ((and (not dark-p)
-                         (> avg-luma 0.78)
-                         (< avg-chroma 0.20)
-                         (< dark-ratio 0.12)
-                         (< opaque-ratio 0.92))
-                    (let ((dest (concat stem "-light.png")))
-                      (unless (and (file-readable-p dest)
-                                   (> (or (file-attribute-size (file-attributes dest)) 0) 32)
-                                   (not (time-less-p
-                                         (file-attribute-modification-time (file-attributes dest))
-                                         mtime)))
-                        (let ((inv (copy-sequence rgba))
-                              (j 0))
-                          (while (< j n)
-                            (when (> (aref inv (+ j 3)) 0)
-                              (aset inv j (max 24 (- 255 (aref inv j))))
-                              (aset inv (+ j 1) (max 24 (- 255 (aref inv (+ j 1)))))
-                              (aset inv (+ j 2) (max 24 (- 255 (aref inv (+ j 2))))))
-                            (setq j (+ j 4)))
-                          (egfx-browser--favicon-write-rgba-png dest w h inv)))
-                      (when (file-readable-p dest)
-                        (setq res (list :path dest :style 'normal :mtime mtime)))))
-                   ;; Opaque bright white icon box on light theme -> add subtle dark hairline rim!
-                   ((and (not dark-p) (> avg-luma 0.86) (>= opaque-ratio 0.92))
-                    (setq res (list :path path :style 'light-opaque :mtime mtime)))))))))
-        (puthash key res egfx-browser--favicon-adapt-cache)
-        res))))
+      (let ((mtime (and (file-exists-p path)
+                        (file-attribute-modification-time (file-attributes path)))))
+        (if (and cached
+                 (equal (plist-get cached :mtime) mtime)
+                 (file-readable-p (plist-get cached :path)))
+            cached
+          (let ((res (list :path path :style 'normal :mtime mtime)))
+            (when (string-suffix-p ".png" (downcase path))
+              (when-let* ((dec (egfx-browser--favicon-decode-png-rgba path)))
+                (let* ((w (plist-get dec :w))
+                       (h (plist-get dec :h))
+                       (rgba (plist-get dec :rgba))
+                       (total (* w h))
+                       (opaque 0)
+                       (bright 0)
+                       (dark-px 0)
+                       (sum-luma 0.0)
+                       (sum-chroma 0.0)
+                       (i 0)
+                       (n (* total 4)))
+                  (while (< i n)
+                    (let ((a (aref rgba (+ i 3))))
+                      (when (> a 40)
+                        (let* ((r (/ (float (aref rgba i)) 255.0))
+                               (g (/ (float (aref rgba (+ i 1))) 255.0))
+                               (b (/ (float (aref rgba (+ i 2))) 255.0))
+                               (luma (+ (* 0.2126 r) (* 0.7152 g) (* 0.0722 b)))
+                               (chroma (- (max r g b) (min r g b))))
+                          (setq opaque (1+ opaque)
+                                sum-luma (+ sum-luma luma)
+                                sum-chroma (+ sum-chroma chroma))
+                          (when (> luma 0.65) (setq bright (1+ bright)))
+                          (when (< luma 0.30) (setq dark-px (1+ dark-px))))))
+                    (setq i (+ i 4)))
+                  (when (> opaque 0)
+                    (let* ((opaque-ratio (/ (float opaque) (float total)))
+                           (avg-luma (/ sum-luma (float opaque)))
+                           (avg-chroma (/ sum-chroma (float opaque)))
+                           (bright-ratio (/ (float bright) (float opaque)))
+                           (dark-ratio (/ (float dark-px) (float opaque)))
+                           (stem (file-name-sans-extension path)))
+                      (cond
+                       ;; Dark monochrome transparent silhouette on dark theme -> invert to crisp off-white!
+                       ((and dark-p
+                             (< avg-luma 0.30)
+                             (< avg-chroma 0.22)
+                             (< bright-ratio 0.12)
+                             (< opaque-ratio 0.92))
+                        (let ((dest (concat stem "-dark.png")))
+                          (unless (and (file-readable-p dest)
+                                       (> (or (file-attribute-size (file-attributes dest)) 0) 32)
+                                       (not (time-less-p
+                                             (file-attribute-modification-time (file-attributes dest))
+                                             mtime)))
+                            (let ((inv (copy-sequence rgba))
+                                  (j 0))
+                              (while (< j n)
+                                (when (> (aref inv (+ j 3)) 0)
+                                  (aset inv j (min 246 (+ 16 (- 255 (aref inv j)))))
+                                  (aset inv (+ j 1) (min 246 (+ 16 (- 255 (aref inv (+ j 1))))))
+                                  (aset inv (+ j 2) (min 246 (+ 16 (- 255 (aref inv (+ j 2)))))))
+                                (setq j (+ j 4)))
+                              (egfx-browser--favicon-write-rgba-png dest w h inv)))
+                          (when (file-readable-p dest)
+                            (setq res (list :path dest :style 'normal :mtime mtime)))))
+                       ;; Opaque dark icon box (e.g. dark square with white logo) on dark theme -> add subtle rim!
+                       ((and dark-p (< avg-luma 0.26) (>= opaque-ratio 0.92))
+                        (setq res (list :path path :style 'dark-opaque :mtime mtime)))
+                       ;; White monochrome transparent silhouette on light theme -> invert to crisp charcoal!
+                       ((and (not dark-p)
+                             (> avg-luma 0.78)
+                             (< avg-chroma 0.20)
+                             (< dark-ratio 0.12)
+                             (< opaque-ratio 0.92))
+                        (let ((dest (concat stem "-light.png")))
+                          (unless (and (file-readable-p dest)
+                                       (> (or (file-attribute-size (file-attributes dest)) 0) 32)
+                                       (not (time-less-p
+                                             (file-attribute-modification-time (file-attributes dest))
+                                             mtime)))
+                            (let ((inv (copy-sequence rgba))
+                                  (j 0))
+                              (while (< j n)
+                                (when (> (aref inv (+ j 3)) 0)
+                                  (aset inv j (max 24 (- 255 (aref inv j))))
+                                  (aset inv (+ j 1) (max 24 (- 255 (aref inv (+ j 1)))))
+                                  (aset inv (+ j 2) (max 24 (- 255 (aref inv (+ j 2))))))
+                                (setq j (+ j 4)))
+                              (egfx-browser--favicon-write-rgba-png dest w h inv)))
+                          (when (file-readable-p dest)
+                            (setq res (list :path dest :style 'normal :mtime mtime)))))
+                       ;; Opaque bright white icon box on light theme -> add subtle dark hairline rim!
+                       ((and (not dark-p) (> avg-luma 0.86) (>= opaque-ratio 0.92))
+                        (setq res (list :path path :style 'light-opaque :mtime mtime)))))))))
+            (puthash key res egfx-browser--favicon-adapt-cache)
+            res))))))
 
 (defun egfx-browser--favicon-adapted-info (host dark-p &optional private-p source-buffer)
   "Return theme-adapted favicon plist `(:path PATH :style SYM)' for HOST, or nil."
@@ -795,9 +961,10 @@ chrome), or `light-opaque' (needs subtle dark rim on light chrome)."
     (egfx-browser--favicon-adapt-png raw dark-p)))
 
 (defun egfx-browser--favicon-raster-path (host &optional private-p source-buffer)
-  "Return readable raster favicon path for HOST on disk, or nil while fetching.
-Triggers non-blocking background fetch (or `.svg' -> `.png' rasterization) when
-needed so GPU surfaces (`egaf-image') display authentic 16x16 website favicons."
+  "Return cached raster favicon path for HOST in O(1), or nil while queued.
+Performs zero disk `stat's or synchronous `CreateProcess' calls on the render
+path; enqueues missing icons (or `.svg' -> `.png' rasterization) on a debounced
+background timer so large Hub lists switch in `< 1 ms'."
   (when (and egfx-browser-show-favicons
              (not private-p)
              (stringp host)
@@ -808,14 +975,14 @@ needed so GPU surfaces (`egaf-image') display authentic 16x16 website favicons."
        ((and disk (memq (cdr disk) '(png ico jpeg gif webp)))
         (car disk))
        ((and disk (eq (cdr disk) 'svg))
-        (let ((png (concat (file-name-sans-extension (car disk)) ".png")))
-          (if (and (file-exists-p png)
-                   (> (or (file-attribute-size (file-attributes png)) 0) 8))
-              png
-            (egfx-browser--favicon-rasterize-svg-async (car disk) png)
-            nil)))
+        (let ((svg (car disk))
+              (png (concat (file-name-sans-extension (car disk)) ".png")))
+          (unless (or noninteractive
+                      (gethash svg egfx-browser--favicon-svg-inflight))
+            (run-at-time 0.02 nil #'egfx-browser--favicon-rasterize-svg-async svg png))
+          nil))
        (t
-        (egfx-browser--favicon-request clean nil private-p source-buffer)
+        (egfx-browser--favicon-enqueue clean nil private-p source-buffer)
         nil)))))
 
 (provide 'egfx-browser-favicon)

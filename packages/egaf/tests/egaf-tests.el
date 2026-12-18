@@ -3208,5 +3208,48 @@ and cleans up buffer hooks and pending timers on unmount."
       (ignore-errors (delete-file tmp-img))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+(ert-deftest egaf-test-text-width-cache-and-virtual-scroll-into-view ()
+  "Verify bounded `egaf--measure-text-width' cache and padded virtual `egaf-scroll-into-view'."
+  (let ((calls 0)
+        (egfx-default-backend 'mock))
+    (cl-letf (((symbol-function 'egfx-measure-text)
+               (lambda (s &rest _plist)
+                 (cl-incf calls)
+                 (list :width (* 8.0 (length s)) :height 14.0))))
+      (let ((w1 (egaf--measure-text-width "Browser Hub Tabs" 13.0 "Sans" 'semibold nil))
+            (w2 (egaf--measure-text-width "Browser Hub Tabs" 13.0 "Sans" 'semibold nil)))
+        (should (= w1 w2))
+        (should (= calls 1))))
+    ;; Virtualized `egaf-scroll' with `:padding '(6 8)' scrolls row 0 cleanly to 0.0
+    ;; and scrolls row 249 into view with bottom padding preserved.
+    (let* ((buf (generate-new-buffer " *egaf-virt-scroll-test*"))
+           (items (number-sequence 0 249))
+           (app nil))
+      (unwind-protect
+          (progn
+            (setq app
+                  (egaf-mount
+                   :buffer buf :backend 'mock :width 500 :height 220
+                   :render
+                   (lambda (_a _st _vw _vh)
+                     (egaf-scroll :key 'vsc :id 'vsc :scroll-id 'vsc
+                                  :width 'fill :height 'fill :padding '(6 8)
+                                  :virtual-items items :item-height 44.0 :overscan 3
+                                  :render-item
+                                  (lambda (it i)
+                                    (egaf-box :key i :id (intern (format "vrow-%d" it))
+                                              :width 'fill :height 44.0
+                                      (egaf-text (format "Row %d" it))))))))
+            (egaf-refresh app)
+            (should (egaf-layout-rect app 'vrow-0))
+            (should-not (egaf-layout-rect app 'vrow-150))
+            (egaf-scroll-into-view app 'vsc 150 44.0)
+            (egaf-refresh app)
+            (should (egaf-layout-rect app 'vrow-150))
+            (egaf-scroll-into-view app 'vsc 0 44.0)
+            (should (= (cdr (gethash 'vsc (egaf-app-scroll-offsets app))) 0.0)))
+        (when (and app (egaf-live-p app)) (egaf-unmount app))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

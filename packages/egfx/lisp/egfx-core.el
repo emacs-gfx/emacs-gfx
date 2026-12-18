@@ -266,6 +266,24 @@ or a list of `(X Y W H)' frame-relative logical pixel rectangles.")
                         (format "Failed to load %s: %s" file (or load-err "unknown error")))
                   nil))))))))))
 
+(defvar egfx--w32-gpu-verified nil
+  "Non-nil once Win32 D3D11 GPU availability has been verified in this process.
+Preserves `native-gpu' readiness while all `w32' frames are minimized (`icon'),
+even on pre-0.2.14 `egfx-core.dll' binaries whose `GetClientRect' returned 0x0.")
+
+(defvar egfx--w32-container-verified nil
+  "Non-nil once Win32 native child-HWND hosting has been verified.")
+
+(defun egfx--w32-all-frames-iconic-p (frame)
+  "Return non-nil on Windows when FRAME is `w32' and no `w32' frame is `t'-visible."
+  (and (eq system-type 'windows-nt)
+       (eq (window-system frame) 'w32)
+       (not (cl-some (lambda (fr)
+                       (and (frame-live-p fr)
+                            (eq (window-system fr) 'w32)
+                            (eq (frame-visible-p fr) t)))
+                     (frame-list)))))
+
 (defun egfx--native-gpu-ready-p (&optional frame)
   "Return non-nil when hardware GPU rendering is usable on FRAME."
   (let ((f (or frame (selected-frame))))
@@ -273,7 +291,12 @@ or a list of `(X Y W H)' frame-relative logical pixel rectangles.")
          (display-graphic-p f)
          (egfx--load-module)
          (fboundp 'egfx--native-gpu-available-p)
-         (egfx--native-gpu-available-p)
+         (or (when (egfx--native-gpu-available-p)
+               (when (eq system-type 'windows-nt)
+                 (setq egfx--w32-gpu-verified t))
+               t)
+             (and egfx--w32-gpu-verified
+                  (egfx--w32-all-frames-iconic-p f)))
          (let ((pinfo (and (fboundp 'egfx--native-platform-info)
                            (egfx--native-platform-info))))
            (or (not (eq (plist-get pinfo :display) 'wayland))
@@ -287,7 +310,12 @@ or a list of `(X Y W H)' frame-relative logical pixel rectangles.")
          (display-graphic-p f)
          (egfx--load-module)
          (fboundp 'egfx--native-container-available-p)
-         (egfx--native-container-available-p)
+         (or (when (egfx--native-container-available-p)
+               (when (eq system-type 'windows-nt)
+                 (setq egfx--w32-container-verified t))
+               t)
+             (and egfx--w32-container-verified
+                  (egfx--w32-all-frames-iconic-p f)))
          t)))
 
 (defun egfx--native-backend-p (backend)

@@ -255,6 +255,7 @@ struct egfx_host {
 	DWORD thread_id;
 	HANDLE init_done;
 	HANDLE wake_ev;
+	HANDLE frame_done_ev;
 	CRITICAL_SECTION mu;
 	CRITICAL_SECTION op_mu;
 
@@ -270,6 +271,8 @@ struct egfx_host {
 	int draw_w, draw_h;
 	double scale;
 	double max_fps;
+	uint64_t want_frame_gen;
+	uint64_t done_frame_gen;
 
 	/* Main-thread configure cache to skip redundant SetWindowPos/SetWindowRgn */
 	bool has_last_cfg;
@@ -667,9 +670,20 @@ w32_enum_cb (HWND hwnd, LPARAM lp)
 	WCHAR cls[64];
 	if (GetClassNameW(hwnd, cls, 64) > 0 && wcscmp(cls, EGFX_WIN32_CLASS) == 0)
 		return TRUE;
-	RECT cr;
-	if (!GetClientRect(hwnd, &cr)) return TRUE;
-	int w = cr.right - cr.left, h = cr.bottom - cr.top;
+	int w = 0, h = 0;
+	if (IsIconic(hwnd)) {
+		WINDOWPLACEMENT wp;
+		memset(&wp, 0, sizeof wp);
+		wp.length = sizeof wp;
+		if (!GetWindowPlacement(hwnd, &wp)) return TRUE;
+		w = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+		h = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+	} else {
+		RECT cr;
+		if (!GetClientRect(hwnd, &cr)) return TRUE;
+		w = cr.right - cr.left;
+		h = cr.bottom - cr.top;
+	}
 	if (w < 16 || h < 16) return TRUE;
 	ec->any = true;
 	double score = (ec->cw > 0 && ec->ch > 0)
@@ -935,6 +949,7 @@ w32_render_thread (LPVOID arg)
 			h->pending_grab_op = NULL;
 		int dw = h->draw_w, dh = h->draw_h;
 		double sc = h->scale > 0.0 ? h->scale : 1.0;
+		uint64_t frame_gen = h->want_frame_gen;
 		LeaveCriticalSection(&h->mu);
 
 		if (gpu_op) {
@@ -989,10 +1004,25 @@ w32_render_thread (LPVOID arg)
 			} else {
 				last_render_failed = (st == EGFX_RENDER_BUSY);
 			}
-		} else if (!vis) {
-			last_render_failed = false;
-			if (was_dirty && h->surf)
-				egfx_core_drain_hidden(h->surf);
+			EnterCriticalSection(&h->mu);
+			if (frame_gen > h->done_frame_gen)
+				h->done_frame_gen = frame_gen;
+			if (h->frame_done_ev)
+				SetEvent(h->frame_done_ev);
+			LeaveCriticalSection(&h->mu);
+		} else {
+			if (!vis) {
+				last_render_failed = false;
+				if (was_dirty && h->surf)
+					egfx_core_drain_hidden(h->surf);
+			}
+			EnterCriticalSection(&h->mu);
+			if (frame_gen > h->done_frame_gen) {
+				h->done_frame_gen = frame_gen;
+				if (h->frame_done_ev)
+					SetEvent(h->frame_done_ev);
+			}
+			LeaveCriticalSection(&h->mu);
 		}
 	}
 
@@ -1139,6 +1169,7 @@ egfx_host_create (egfx_surface_t *surf)
 
 	h->init_done = CreateEventW(NULL, TRUE, FALSE, NULL);
 	h->wake_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+	h->frame_done_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
 	h->thread = CreateThread(NULL, 0, w32_render_thread, h, 0, &h->thread_id);
 	if (!h->thread) goto fail;
 	w32_wait_with_sendmsg(h->init_done, 5000);
@@ -1151,13 +1182,175 @@ fail:
 	return NULL;
 }
 
+/* Main-thread DirectComposition + SetWindowPos transaction batching
+   (Windows equivalent of macOS CATransaction in `egfx--sync-pass'). */
+#define W32_MAX_SYNC_BATCH 32
+
+typedef struct {
+	egfx_host_t *host;
+	HWND parent;
+	uint64_t target_gen;
+	bool wait_render;
+	bool do_swp;
+	int x, y, w, h;
+	UINT swp_flags;
+	bool do_rgn;
+	int rx1, ry1, rx2, ry2, rad;
+	double sx, sy;
+	int hole_count;
+	egfx_rect_t holes[EGFX_MAX_HOLES];
+	bool resize_container;
+} w32_batch_item_t;
+
+static int g_w32_sync_batch_depth = 0;
+static int g_w32_batch_count = 0;
+static bool g_w32_batch_dcomp_dirty = false;
+static w32_batch_item_t g_w32_batch[W32_MAX_SYNC_BATCH];
+
+static bool
+w32_is_emacs_child_frame (HWND hwnd)
+{
+	if (!hwnd || !IsWindow(hwnd))
+		return false;
+	if ((GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD) == 0)
+		return false;
+	WCHAR cls[32] = { 0 };
+	int n = GetClassNameW(hwnd, cls, 31);
+	return n == 5 && wcscmp(cls, L"Emacs") == 0;
+}
+
+/* Compute sibling Z-order insertion target inside PARENT so `native_container`
+   surfaces (e.g. Edge WebView2) stay strictly below visible Emacs `WS_CHILD`
+   child-frames (Browser Hub, Command Palette, Page Info, Corfu, Posframe) and
+   higher-Z direct GPU overlays (topbar chrome, sidebar). */
+static HWND
+w32_insert_after_for_host (egfx_host_t *h, HWND parent)
+{
+	if (!h || h->is_popup || !parent || !IsWindow(parent)
+	    || w32_is_emacs_child_frame(parent))
+		return HWND_TOP;
+	HWND above_me = NULL;
+	for (HWND c = GetWindow(parent, GW_CHILD); c != NULL; c = GetWindow(c, GW_HWNDNEXT)) {
+		if (c == h->hwnd)
+			continue;
+		if ((GetWindowLongPtrW(c, GWL_STYLE) & WS_VISIBLE) == 0)
+			continue;
+		if (w32_is_emacs_child_frame(c)) {
+			above_me = c;
+			continue;
+		}
+		WCHAR cls[32] = { 0 };
+		if (GetClassNameW(c, cls, 31) > 0 && wcscmp(cls, EGFX_WIN32_CLASS) == 0) {
+			egfx_host_t *other = (egfx_host_t *) GetWindowLongPtrW(c, GWLP_USERDATA);
+			if (other && other != h) {
+				if ((h->native_container && !other->native_container)
+				    || (!h->native_container && !other->native_container
+				        && other->last_z_index > h->last_z_index)) {
+					above_me = c;
+				}
+			}
+		}
+	}
+	return above_me ? above_me : HWND_TOP;
+}
+
+static bool
+w32_child_frame_needs_raise (HWND parent)
+{
+	if (!w32_is_emacs_child_frame(parent))
+		return false;
+	for (HWND prev = GetWindow(parent, GW_HWNDPREV);
+	     prev != NULL;
+	     prev = GetWindow(prev, GW_HWNDPREV)) {
+		if ((GetWindowLongPtrW(prev, GWL_STYLE) & WS_VISIBLE) == 0)
+			continue;
+		if (!w32_is_emacs_child_frame(prev))
+			return true;
+	}
+	return false;
+}
+
+static void
+w32_raise_parent_child_frame (HWND parent)
+{
+	if (!w32_is_emacs_child_frame(parent))
+		return;
+	HWND root = GetAncestor(parent, GA_ROOT);
+	if (root && IsIconic(root))
+		return;
+	UINT pf = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+	if ((GetWindowLongPtrW(parent, GWL_STYLE) & WS_VISIBLE) == 0)
+		pf |= SWP_SHOWWINDOW;
+	SetWindowPos(parent, HWND_TOP, 0, 0, 0, 0, pf);
+}
+
+static void
+w32_batch_remove_host (egfx_host_t *h)
+{
+	for (int i = 0; i < g_w32_batch_count; i++) {
+		if (g_w32_batch[i].host == h)
+			g_w32_batch[i].host = NULL;
+	}
+}
+
+static void
+w32_apply_window_rgn (HWND hwnd, int rx1, int ry1, int rx2, int ry2, int rad,
+                      double sx, double sy, int hole_count, const egfx_rect_t *holes)
+{
+	HRGN rgn = (rad > 1)
+		? CreateRoundRectRgn(rx1, ry1, rx2 + 1, ry2 + 1, rad, rad)
+		: CreateRectRgn(rx1, ry1, rx2, ry2);
+	if (rgn) {
+		for (int i = 0; i < hole_count; i++) {
+			HRGN hr = CreateRectRgn(
+				rx1 + (int) llround(holes[i].x * sx),
+				ry1 + (int) llround(holes[i].y * sy),
+				rx1 + (int) llround((holes[i].x + holes[i].w) * sx),
+				ry1 + (int) llround((holes[i].y + holes[i].h) * sy));
+			if (hr) { CombineRgn(rgn, rgn, hr, RGN_DIFF); DeleteObject(hr); }
+		}
+		if (SetWindowRgn(hwnd, rgn, TRUE) == 0)
+			DeleteObject(rgn);
+	}
+}
+
+static void
+w32_wait_for_frame_gen (egfx_host_t *h, uint64_t target_gen, ULONGLONG deadline)
+{
+	if (!h || !h->frame_done_ev || target_gen == 0)
+		return;
+	for (;;) {
+		if (atomic_load_explicit(&h->destroyed, memory_order_acquire))
+			break;
+		EnterCriticalSection(&h->mu);
+		bool ready = (h->done_frame_gen >= target_gen);
+		LeaveCriticalSection(&h->mu);
+		if (ready)
+			break;
+		ULONGLONG now = GetTickCount64();
+		if (now >= deadline)
+			break;
+		w32_wait_with_sendmsg(h->frame_done_ev, (DWORD) (deadline - now));
+	}
+}
+
+static void
+w32_commit_dcomp_now (void)
+{
+	if (g_dcomp_dev && g_dcomp_mu_init) {
+		EnterCriticalSection(&g_dcomp_mu);
+		g_dcomp_dev->lpVtbl->Commit(g_dcomp_dev);
+		LeaveCriticalSection(&g_dcomp_mu);
+	}
+}
+
 bool
 egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
                      double outer_left, double outer_top,
                      double content_w, double content_h, bool is_child,
                      const egfx_surface_config_t *cfg)
 {
-	(void) outer_left; (void) outer_top; (void) is_child;
+	(void) outer_left; (void) outer_top;
 	if (!h || !cfg || atomic_load_explicit(&h->destroyed, memory_order_acquire))
 		return false;
 
@@ -1177,6 +1370,14 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 	bool vis = cfg->visible && (vx2 - vx1) >= 1.0 && (vy2 - vy1) >= 1.0;
 
 	if (!vis) {
+		w32_batch_remove_host(h);
+		if (is_child && window_id != 0) {
+			HWND cf = (HWND) (uintptr_t) window_id;
+			if (w32_is_emacs_child_frame(cf)
+			    && ((GetWindowLongPtrW(cf, GWL_STYLE) & WS_VISIBLE) != 0)) {
+				ShowWindow(cf, SW_HIDE);
+			}
+		}
 		bool alive = h->hwnd && IsWindow(h->hwnd);
 		bool hwnd_vis = alive && ((GetWindowLongPtrW(h->hwnd, GWL_STYLE) & WS_VISIBLE) != 0);
 		if (!alive) {
@@ -1205,7 +1406,15 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 			w32_set_pointer_lock(h, h->hwnd, false);
 		if (alive && (h->native_container || cfg->keyboard_mode == EGFX_KEYBOARD_RAW || cfg->keyboard_mode == EGFX_KEYBOARD_IME))
 			w32_restore_emacs_focus(h);
-		if (hwnd_vis) ShowWindow(h->hwnd, SW_HIDE);
+		if (hwnd_vis) {
+			ShowWindow(h->hwnd, SW_HIDE);
+			if (h->using_dcomp) {
+				if (g_w32_sync_batch_depth > 0)
+					g_w32_batch_dcomp_dirty = true;
+				else
+					w32_commit_dcomp_now();
+			}
+		}
 		if (h->wake_ev) SetEvent(h->wake_ev);
 		return true;
 	}
@@ -1259,7 +1468,8 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		if (dpi >= 96u)
 			dpi_scale = (double) dpi / 96.0;
 	}
-	if (GetClientRect(parent, &cr) && content_w > 16.0 && content_h > 16.0) {
+	if (!IsIconic(parent) && GetClientRect(parent, &cr)
+	    && content_w > 16.0 && content_h > 16.0) {
 		double rx = (double) (cr.right - cr.left) / content_w;
 		double ry = (double) (cr.bottom - cr.top) / content_h;
 		if (fabs(rx - 1.0) >= 0.08 && rx >= 0.5 && rx <= 4.0) sx = rx;
@@ -1283,11 +1493,15 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 	int rad = (int) llround(cfg->corner_radius * sx * 2.0);
 	bool hwnd_vis = (GetWindowLongPtrW(h->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
 
+	bool parent_child_frame = w32_is_emacs_child_frame(parent);
+	bool parent_vis_ok = !parent_child_frame
+		|| (((GetWindowLongPtrW(parent, GWL_STYLE) & WS_VISIBLE) != 0)
+		    && !w32_child_frame_needs_raise(parent));
 	bool holes_same = (cfg->hole_count == h->last_hole_count)
 		&& (cfg->hole_count == 0
 		    || memcmp(h->last_holes, cfg->holes,
 		              (size_t) cfg->hole_count * sizeof(egfx_rect_t)) == 0);
-	bool geom_same = h->has_last_cfg && h->last_vis && hwnd_vis
+	bool geom_same = h->has_last_cfg && h->last_vis && hwnd_vis && parent_vis_ok
 		&& h->last_parent == parent
 		&& h->last_px == px && h->last_py == py
 		&& (!h->is_popup || (h->last_sx == sx_pos && h->last_sy == sy_pos))
@@ -1322,12 +1536,21 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		h->parent_hwnd = parent;
 	}
 
-	EnterCriticalSection(&h->mu);
-	h->draw_w = pw; h->draw_h = ph; h->scale = sx; h->max_fps = cfg->max_fps;
-	LeaveCriticalSection(&h->mu);
-
 	bool was_vis = h->has_last_cfg && h->last_vis && hwnd_vis;
 	bool z_changed = !h->has_last_cfg || h->last_z_index != cfg->z_index;
+	bool size_changed = !h->has_last_cfg
+		|| h->last_pw != pw || h->last_ph != ph || h->last_scale != sx;
+	bool need_swp = (!geom_same || !was_vis || !parent_vis_ok);
+	bool need_rgn = (!rgn_same || !was_vis);
+	bool need_pre_present = (!h->native_container && (!was_vis || size_changed) && pw > 0 && ph > 0);
+	uint64_t target_gen = 0;
+
+	EnterCriticalSection(&h->mu);
+	h->draw_w = pw; h->draw_h = ph; h->scale = sx; h->max_fps = cfg->max_fps;
+	if (need_pre_present)
+		target_gen = ++h->want_frame_gen;
+	LeaveCriticalSection(&h->mu);
+
 	h->has_last_cfg = true;
 	h->last_vis = true;
 	h->last_transparent = cfg->transparent;
@@ -1347,39 +1570,67 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		memcpy(h->last_holes, cfg->holes, (size_t) cfg->hole_count * sizeof(egfx_rect_t));
 
 	atomic_store_explicit(&h->visible, 1, memory_order_release);
-	if (!geom_same || !was_vis) {
-		UINT swp = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS;
-		if (!h->is_popup && was_vis && !z_changed)
-			swp |= SWP_NOZORDER;
-		SetWindowPos(h->hwnd, HWND_TOP,
-		             h->is_popup ? sx_pos : px,
-		             h->is_popup ? sy_pos : py,
-		             pw, ph, swp);
-		if (!was_vis && h->using_dcomp && g_dcomp_dev && g_dcomp_mu_init) {
-			EnterCriticalSection(&g_dcomp_mu);
-			g_dcomp_dev->lpVtbl->Commit(g_dcomp_dev);
-			LeaveCriticalSection(&g_dcomp_mu);
-		}
+	if (!h->native_container) {
+		atomic_store_explicit(&h->dirty, 1, memory_order_release);
+		if (h->wake_ev) SetEvent(h->wake_ev);
 	}
 
-	/* Clipping + rounded corners + occlusion hole-punching via Win32 HRGN. */
-	if (!rgn_same || !was_vis) {
-		HRGN rgn = (rad > 1)
-			? CreateRoundRectRgn(rx1, ry1, rx2 + 1, ry2 + 1, rad, rad)
-			: CreateRectRgn(rx1, ry1, rx2, ry2);
-		if (rgn) {
-			for (int i = 0; i < cfg->hole_count; i++) {
-				HRGN hr = CreateRectRgn(
-					rx1 + (int) llround(cfg->holes[i].x * sx),
-					ry1 + (int) llround(cfg->holes[i].y * sy),
-					rx1 + (int) llround((cfg->holes[i].x + cfg->holes[i].w) * sx),
-					ry1 + (int) llround((cfg->holes[i].y + cfg->holes[i].h) * sy));
-				if (hr) { CombineRgn(rgn, rgn, hr, RGN_DIFF); DeleteObject(hr); }
+	UINT swp = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS;
+	if (!h->is_popup && was_vis && !z_changed)
+		swp |= SWP_NOZORDER;
+	int target_x = h->is_popup ? sx_pos : px;
+	int target_y = h->is_popup ? sy_pos : py;
+
+	if (g_w32_sync_batch_depth > 0 && g_w32_batch_count < W32_MAX_SYNC_BATCH
+	    && (need_swp || need_rgn || need_pre_present)) {
+		w32_batch_item_t *it = NULL;
+		for (int i = 0; i < g_w32_batch_count; i++) {
+			if (g_w32_batch[i].host == h) {
+				it = &g_w32_batch[i];
+				break;
 			}
-			if (SetWindowRgn(h->hwnd, rgn, TRUE) == 0)
-				DeleteObject(rgn);
 		}
+		if (!it)
+			it = &g_w32_batch[g_w32_batch_count++];
+		memset(it, 0, sizeof *it);
+		it->host = h;
+		it->parent = parent;
+		it->wait_render = need_pre_present;
+		it->target_gen = target_gen;
+		it->do_swp = need_swp;
+		it->x = target_x;
+		it->y = target_y;
+		it->w = pw;
+		it->h = ph;
+		it->swp_flags = swp;
+		it->do_rgn = need_rgn;
+		it->rx1 = rx1; it->ry1 = ry1; it->rx2 = rx2; it->ry2 = ry2; it->rad = rad;
+		it->sx = sx; it->sy = sy;
+		it->hole_count = cfg->hole_count;
+		if (cfg->hole_count > 0)
+			memcpy(it->holes, cfg->holes,
+			       (size_t) cfg->hole_count * sizeof(egfx_rect_t));
+		it->resize_container = (h->native_container && !geom_same && pw > 0 && ph > 0);
+		if (h->using_dcomp && (need_swp || !was_vis))
+			g_w32_batch_dcomp_dirty = true;
+		return true;
 	}
+
+	if (need_pre_present)
+		w32_wait_for_frame_gen(h, target_gen, GetTickCount64() + 40ULL);
+	if (need_rgn && !was_vis)
+		w32_apply_window_rgn(h->hwnd, rx1, ry1, rx2, ry2, rad,
+		                     sx, sy, cfg->hole_count, cfg->holes);
+	if (need_swp) {
+		w32_raise_parent_child_frame(parent);
+		HWND after = (swp & SWP_NOZORDER) ? HWND_TOP : w32_insert_after_for_host(h, parent);
+		SetWindowPos(h->hwnd, after, target_x, target_y, pw, ph, swp);
+		if (h->using_dcomp)
+			w32_commit_dcomp_now();
+	}
+	if (need_rgn && was_vis)
+		w32_apply_window_rgn(h->hwnd, rx1, ry1, rx2, ry2, rad,
+		                     sx, sy, cfg->hole_count, cfg->holes);
 
 	if (h->native_container) {
 		if (!geom_same && h->surf && pw > 0 && ph > 0) {
@@ -1390,11 +1641,7 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 			egfx_mutex_unlock(&h->surf->mu);
 			egfx_core_resize_surface(h->surf, pw, ph, sx);
 		}
-		return true;
 	}
-
-	atomic_store_explicit(&h->dirty, 1, memory_order_release);
-	if (h->wake_ev) SetEvent(h->wake_ev);
 	return true;
 }
 
@@ -1573,6 +1820,7 @@ egfx_host_destroy (egfx_host_t *h)
 	if (!h) return;
 	if (atomic_exchange_explicit(&h->destroyed, 1, memory_order_acq_rel) != 0)
 		return;
+	w32_batch_remove_host(h);
 	atomic_store_explicit(&h->visible, 0, memory_order_release);
 	if (h->pointer_locked)
 		w32_set_pointer_lock(h, h->hwnd, false);
@@ -1588,6 +1836,7 @@ egfx_host_destroy (egfx_host_t *h)
 		}
 	}
 	if (h->wake_ev) SetEvent(h->wake_ev);
+	if (h->frame_done_ev) SetEvent(h->frame_done_ev);
 	bool thread_exited = true;
 	if (h->thread) {
 		if (w32_wait_with_sendmsg(h->thread, 5000) != WAIT_OBJECT_0)
@@ -1604,8 +1853,9 @@ egfx_host_destroy (egfx_host_t *h)
 	}
 	if (!thread_exited)
 		return; /* Avoid UAF if render thread wedged in driver. */
-	if (h->init_done) CloseHandle(h->init_done);
-	if (h->wake_ev)   CloseHandle(h->wake_ev);
+	if (h->init_done)     CloseHandle(h->init_done);
+	if (h->wake_ev)       CloseHandle(h->wake_ev);
+	if (h->frame_done_ev) CloseHandle(h->frame_done_ev);
 	DeleteCriticalSection(&h->op_mu);
 	DeleteCriticalSection(&h->mu);
 	free(h);
@@ -1650,9 +1900,70 @@ egfx_host_set_focus (egfx_host_t *h, bool focused)
 void
 egfx_host_sync_batch_begin (void)
 {
+	if (g_w32_sync_batch_depth == 0) {
+		g_w32_batch_count = 0;
+		g_w32_batch_dcomp_dirty = false;
+	}
+	g_w32_sync_batch_depth++;
 }
 
 void
 egfx_host_sync_batch_end (void)
 {
+	if (g_w32_sync_batch_depth <= 0)
+		return;
+	if (--g_w32_sync_batch_depth > 0)
+		return;
+
+	int cnt = g_w32_batch_count;
+	bool dcomp_dirty = g_w32_batch_dcomp_dirty;
+	g_w32_batch_count = 0;
+	g_w32_batch_dcomp_dirty = false;
+
+	if (cnt > 0) {
+		/* 1. Wait in parallel (shared 40 ms budget) for every resized/shown
+		      D3D11 swapchain to finish presenting its crisp new frame. */
+		ULONGLONG deadline = GetTickCount64() + 40ULL;
+		for (int i = 0; i < cnt; i++) {
+			w32_batch_item_t *it = &g_w32_batch[i];
+			if (it->host && it->wait_render)
+				w32_wait_for_frame_gen(it->host, it->target_gen, deadline);
+		}
+		/* 2. Apply HRGN masks and SetWindowPos calls in one tight burst. */
+		for (int i = 0; i < cnt; i++) {
+			w32_batch_item_t *it = &g_w32_batch[i];
+			egfx_host_t *h = it->host;
+			if (!h || !h->hwnd || !IsWindow(h->hwnd)
+			    || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+				continue;
+			bool already_vis = (GetWindowLongPtrW(h->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
+			if (it->do_rgn && !already_vis)
+				w32_apply_window_rgn(h->hwnd, it->rx1, it->ry1, it->rx2, it->ry2,
+				                     it->rad, it->sx, it->sy, it->hole_count, it->holes);
+			if (it->do_swp) {
+				w32_raise_parent_child_frame(it->parent);
+				HWND after = (it->swp_flags & SWP_NOZORDER)
+					? HWND_TOP
+					: w32_insert_after_for_host(h, it->parent);
+				SetWindowPos(h->hwnd, after, it->x, it->y, it->w, it->h, it->swp_flags);
+				if (h->using_dcomp)
+					dcomp_dirty = true;
+			}
+			if (it->do_rgn && already_vis)
+				w32_apply_window_rgn(h->hwnd, it->rx1, it->ry1, it->rx2, it->ry2,
+				                     it->rad, it->sx, it->sy, it->hole_count, it->holes);
+			if (it->resize_container && h->surf && it->w > 0 && it->h > 0) {
+				egfx_mutex_lock(&h->surf->mu);
+				h->surf->phys_w = it->w;
+				h->surf->phys_h = it->h;
+				h->surf->scale = it->sx;
+				egfx_mutex_unlock(&h->surf->mu);
+				egfx_core_resize_surface(h->surf, it->w, it->h, it->sx);
+			}
+		}
+	}
+
+	/* 3. Single atomic DirectComposition Commit across all visual targets. */
+	if (dcomp_dirty)
+		w32_commit_dcomp_now();
 }

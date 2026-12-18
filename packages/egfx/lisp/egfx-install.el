@@ -1264,7 +1264,8 @@ Returns the installed package symbol."
               (message "EGFX: installing %s and its dependencies…" sym)
               (package-install desc)
               (unless (package-installed-p sym)
-                (error "Package installation did not activate %s" sym)))
+                (error "Package installation did not activate %s" sym))
+              (egfx-install--maybe-refresh-quickstart))
           ((error quit)
            (when (boundp 'package-selected-packages)
              (setq package-selected-packages selected))
@@ -1318,6 +1319,8 @@ network requests and returns immediately.  Returns a plist with `:installed',
                           sym (egfx-install--archive-location)))
             (package-install desc)
             (push sym installed)))
+        (when installed
+          (egfx-install--maybe-refresh-quickstart))
         (let ((nat (if egfx-install-auto-native
                        (egfx-install--sync-native-for targets nil)
                      (cons nil nil))))
@@ -1330,6 +1333,17 @@ network requests and returns immediately.  Returns a plist with `:installed',
   "Rebuild `package-alist' cleanly from installed descriptors on disk."
   (setq package-alist nil)
   (package-load-all-descriptors))
+
+(defun egfx-install--maybe-refresh-quickstart ()
+  "Refresh `package-quickstart' cache when enabled or already present on disk."
+  (when (and (fboundp 'package-quickstart-refresh)
+             (or (bound-and-true-p package-quickstart)
+                 (and (boundp 'package-quickstart-file)
+                      (stringp package-quickstart-file)
+                      (file-exists-p package-quickstart-file))))
+    (ignore-errors
+      (let ((inhibit-message t))
+        (package-quickstart-refresh)))))
 
 (defun egfx-install--format-update-summary (report)
   "Format a concise one-line status headline for `egfx-install-update' REPORT."
@@ -1405,6 +1419,8 @@ directories, and refreshes prebuilt native modules when
                (push (cons pkg (error-message-string err)) failed))))))
       (setq updated (nreverse updated)
             failed (nreverse failed))
+      (when updated
+        (egfx-install--maybe-refresh-quickstart))
       (let* ((nat (if egfx-install-auto-native
                       (egfx-install--sync-native-for targets nil t)
                     (cons nil nil)))
@@ -1456,6 +1472,7 @@ When NO-CONFIRM is non-nil, skips interactive confirmation."
       (when (and (package-desc-dir d) (file-exists-p (package-desc-dir d)))
         (package-delete d t t)))
     (egfx-install--reload-descriptors)
+    (egfx-install--maybe-refresh-quickstart)
     (when (boundp 'package-selected-packages)
       (setq package-selected-packages (delq sym package-selected-packages)))
     (message "EGFX: %s removed. User data and caches were kept." sym)

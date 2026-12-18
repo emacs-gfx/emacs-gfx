@@ -1739,5 +1739,57 @@ into multibyte strings, extended non-Unicode Emacs chars, lone surrogates,
               (should (eq (nth 33 configured-args) nil)))
           (egfx-close cv))))))
 
+(ert-deftest egfx-test-w32-minimized-iconic-frame-preserves-gpu-availability ()
+  "On Windows (`w32'), minimizing all frames (`icon') must never drop GPU readiness."
+  (let ((noninteractive nil)
+        (system-type 'windows-nt)
+        (egfx--w32-gpu-verified nil)
+        (egfx--w32-container-verified nil)
+        (vis-state t)
+        (probe-val t)
+        (f (selected-frame)))
+    (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _) t))
+              ((symbol-function 'window-system) (lambda (&optional _) 'w32))
+              ((symbol-function 'frame-visible-p) (lambda (&optional _) vis-state))
+              ((symbol-function 'egfx--load-module) (lambda () t))
+              ((symbol-function 'egfx--native-gpu-available-p) (lambda () probe-val))
+              ((symbol-function 'egfx--native-container-available-p) (lambda () probe-val))
+              ((symbol-function 'egfx--native-platform-info)
+               (lambda () '(:platform windows-nt :display w32 :gpu-api d3d11))))
+      ;; Initial visible probe succeeds and records process-wide Win32 verification.
+      (should (egfx-available-p 'native-gpu f))
+      (should (egfx-available-p 'native-container f))
+      ;; Simulate pre-0.2.14 `egfx-core.dll' returning nil when all HWNDs are iconic (`0x0').
+      (setq vis-state 'icon
+            probe-val nil)
+      (should (egfx-available-p 'native-gpu f))
+      (should (egfx-available-p 'native-container f))
+      ;; When a frame is visible (`t'), explicit nil from native probe is still respected.
+      (setq vis-state t
+            probe-val nil)
+      (should-not (egfx-available-p 'native-gpu f))
+      (should-not (egfx-available-p 'native-container f)))))
+
+(ert-deftest egfx-test-install-refreshes-package-quickstart ()
+  "Package mutations refresh `package-quickstart' when enabled or present on disk."
+  (let* ((tmp-qs (make-temp-file "egfx-qs-test-"))
+         (refreshes 0))
+    (unwind-protect
+        (cl-letf (((symbol-function 'package-quickstart-refresh)
+                   (lambda () (cl-incf refreshes))))
+          (let ((package-quickstart nil)
+                (package-quickstart-file (concat tmp-qs "-nonexistent")))
+            (egfx-install--maybe-refresh-quickstart)
+            (should (= refreshes 0)))
+          (let ((package-quickstart nil)
+                (package-quickstart-file tmp-qs))
+            (egfx-install--maybe-refresh-quickstart)
+            (should (= refreshes 1)))
+          (let ((package-quickstart t)
+                (package-quickstart-file (concat tmp-qs "-nonexistent")))
+            (egfx-install--maybe-refresh-quickstart)
+            (should (= refreshes 2))))
+      (ignore-errors (delete-file tmp-qs)))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

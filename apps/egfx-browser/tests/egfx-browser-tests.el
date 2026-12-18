@@ -7979,5 +7979,246 @@ loading percent, INPUT, PASS, CARET, and in-page Find across wide/narrow/fill."
     (when (executable-find "node")
       (should (= 0 (call-process "node" nil nil nil "--check" dr-file))))))
 
+(ert-deftest egfx-browser-test-win32-minimize-restore-no-dual-header-flash ()
+  "Minimizing (`icon') and restoring on Windows never flashes a second `header-line'."
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness _calls _emit
+      (let ((egfx-browser-chrome-engine 'egaf)
+            (egfx-browser-chrome-theme 'dark)
+            (egfx--w32-gpu-verified nil)
+            (egfx--w32-container-verified nil)
+            (vis-state t)
+            (probe-val t)
+            (gui-frame (selected-frame))
+            (daemon-tty-frame (list 'fake-tty-frame)))
+        (unwind-protect
+            (let ((b1 (egfx-browser-open "https://reddit.com/r/emacs"))
+                  (b2 (egfx-browser-open "https://emacs-china.org/")))
+              (set-window-buffer (selected-window) b1)
+              (let ((noninteractive nil)
+                    (system-type 'windows-nt))
+                (cl-letf (((symbol-function 'display-graphic-p)
+                           (lambda (&optional fr) (not (eq fr daemon-tty-frame))))
+                          ((symbol-function 'window-system)
+                           (lambda (&optional fr) (if (eq fr daemon-tty-frame) nil 'w32)))
+                          ((symbol-function 'frame-visible-p)
+                           (lambda (&optional fr) (if (eq fr daemon-tty-frame) nil vis-state)))
+                          ((symbol-function 'frame-live-p)
+                           (lambda (fr) (or (eq fr gui-frame) (eq fr daemon-tty-frame))))
+                          ((symbol-function 'egfx--load-module) (lambda () t))
+                          ((symbol-function 'egfx--native-gpu-available-p) (lambda () probe-val))
+                          ((symbol-function 'egfx--native-container-available-p) (lambda () probe-val))
+                          ((symbol-function 'egfx--native-platform-info)
+                           (lambda () '(:platform windows-nt :display w32 :gpu-api d3d11)))
+                          ((symbol-function 'egfx-browser--shell-ensure-app)
+                           (lambda () egfx-browser--shell-app))
+                          ((symbol-function 'egfx-browser--shell-sync-app-styles) #'ignore)
+                          ((symbol-function 'egfx-browser--window-shell-geometry)
+                           (lambda (_win)
+                             (egfx-browser--compute-shell-geometry 0 0 1280 800 :show-chrome t))))
+                  (egfx-browser--shell-sync t)
+                  (should (null (buffer-local-value 'header-line-format b1)))
+                  (should (null (buffer-local-value 'header-line-format b2)))
+
+                  ;; 1. Minimize (`icon'): even if native probe returns nil or a daemon
+                  ;;    TTY frame is temporarily selected, `header-line-format' stays nil!
+                  (setq vis-state 'icon
+                        probe-val nil)
+                  (egfx-browser--shell-sync t)
+                  (should (eq (egfx-browser--primary-browser-window) (selected-window)))
+                  (should (egfx-browser--shell-active-p (egfx-browser--primary-browser-window)))
+                  (should (null (buffer-local-value 'header-line-format b1)))
+                  (should (null (buffer-local-value 'header-line-format b2)))
+                  ;; Chrome & WebView surfaces stay hidden while minimized (`:visible nil').
+                  (should-not (plist-get (egfx-browser--shell-chrome-rect) :visible))
+                  (should-not (plist-get (egfx-browser--shell-webview-rect b1) :visible))
+
+                  ;; 2. Restore (`t'): first pre-redisplay frame has single EGAF topbar at y=0.
+                  (setq vis-state t
+                        probe-val t)
+                  (let ((crect (egfx-browser--shell-chrome-rect)))
+                    (should (plist-get crect :visible))
+                    (should (null (buffer-local-value 'header-line-format b1))))
+
+                  ;; 3. Stale `header-line-format' (e.g. tab previously opened on TTY client)
+                  ;;    is stripped immediately inside `egfx-browser--shell-chrome-rect' AND
+                  ;;    `egfx-browser-toggle-header-line' never turns on text header-line
+                  ;;    while EGAF chrome is active.
+                  (with-current-buffer b1
+                    (setq-local header-line-format '(:eval (egfx-browser--header-line))))
+                  (egfx-browser--shell-chrome-rect)
+                  (should (null (buffer-local-value 'header-line-format b1)))
+                  (with-current-buffer b1
+                    (should-not (egfx-browser-toggle-header-line -1))
+                    (should (null (buffer-local-value 'header-line-format b1)))
+                    (should (eq (egfx-browser-toggle-header-line 1) t))
+                    (should (null (buffer-local-value 'header-line-format b1)))))))
+          (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers t)))
+          (egfx-browser--shell-teardown-if-idle))))))
+
+(ert-deftest egfx-browser-test-win32-hub-virtualization-favicon-index-and-modal-routing ()
+  "Verify instant virtualized Hub switching on large lists, non-blocking favicon index,
+`auto-modal-mode' suppression, and EGAF shell routing without unwanted minibuffer popups."
+  (skip-unless (and (fboundp 'sqlite-available-p) (sqlite-available-p)))
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness _calls _emit
+      (let ((egfx-default-backend 'mock)
+            (egaf-motion-enabled nil)
+            (egfx-browser-chrome-engine 'egaf)
+            (egfx-browser--force-egaf-shell t)
+            (egfx-browser-show-favicons t)
+            (egfx-browser--favicon-disk-index nil)
+            (egfx-browser--favicon-disk-index-dir nil)
+            (egfx-browser--favicon-adapt-cache (make-hash-table :test #'equal))
+            (egfx-browser--favicon-miss-cache (make-hash-table :test #'equal))
+            (egfx-browser--favicon-queue nil)
+            (egfx-browser--favicon-queue-set (make-hash-table :test #'equal))
+            (egfx-browser--favicon-inflight (make-hash-table :test #'equal))
+            (sync-spawns 0)
+            (completing-calls 0))
+        (unwind-protect
+            (progn
+              ;; 1. `egfx-browser-mode' disables `auto-modal-mode' even when global hooks enable it.
+              (let ((fake-auto-modal nil))
+                (cl-letf (((symbol-function 'auto-modal-mode)
+                           (lambda (&optional arg)
+                             (setq fake-auto-modal (if (and (numberp arg) (< arg 0)) nil t))
+                             (setq-local auto-modal-mode fake-auto-modal))))
+                  (let ((auto-modal-hook
+                         (lambda ()
+                           (setq-local auto-modal-mode t)
+                           (setq fake-auto-modal t))))
+                    (add-hook 'after-change-major-mode-hook auto-modal-hook)
+                    (unwind-protect
+                        (let ((mbuf (egfx-browser-open "https://emacs-china.org/")))
+                          (with-current-buffer mbuf
+                            (should-not (bound-and-true-p auto-modal-mode))
+                            (should-not fake-auto-modal)
+                            (should (null cursor-type))
+                            ;; Even if an external idle timer flips `auto-modal-mode' back on,
+                            ;; `egfx-browser--enforce-no-cursor' immediately turns it off!
+                            (setq-local auto-modal-mode t
+                                        cursor-type 'box)
+                            (egfx-browser--enforce-no-cursor)
+                            (should-not auto-modal-mode)
+                            (should (null cursor-type))))
+                      (remove-hook 'after-change-major-mode-hook auto-modal-hook)))))
+
+              ;; 2. Seed 180 bookmarks (across hierarchical folders) + 220 history items;
+              ;;    verify ZERO synchronous `make-process' (`curl') calls during Hub rendering
+              ;;    and bounded virtualized layout tree (`< 240' laid-out nodes vs `> 2,500').
+              (dotimes (i 180)
+                (egfx-browser-bookmark-add
+                 (format "https://bm-%03d.example.com/doc" i)
+                 (format "Bookmark %03d" i)
+                 (cond ((< i 3) "Docs/Emacs")
+                       ((< i 5) "Docs")
+                       (t "Reading"))
+                 "ref"))
+              (dotimes (i 220)
+                (egfx-browser--store-record-visit
+                 (format "https://hist-%03d.github.com/repo" i)
+                 (format "History Repo %03d" i)
+                 t))
+              (cl-letf (((symbol-function 'make-process)
+                         (lambda (&rest _args)
+                           (cl-incf sync-spawns)
+                           (error "Must not spawn curl synchronously on UI render path"))))
+                (let ((app (egfx-browser--hub-egaf-open 'bookmarks)))
+                  (should (egaf-live-p app))
+                  (should (= sync-spawns 0))
+                  ;; Cancel deferred background pump timer so temp dir cleanup stays deterministic.
+                  (when (timerp egfx-browser--favicon-queue-timer)
+                    (cancel-timer egfx-browser--favicon-queue-timer)
+                    (setq egfx-browser--favicon-queue-timer nil))
+                  ;; Verify hierarchical folder counts (`Docs' includes `Docs/Emacs' = 5 items; `Docs/Emacs' = 3).
+                  (let* ((bdata (egfx-browser--omni-bookmarks-data))
+                         (counts (car bdata)))
+                    (should (equal (cdr (assoc "Docs" counts)) 5))
+                    (should (equal (cdr (assoc "Docs/Emacs" counts)) 3))
+                    (should (equal (cdr (assoc "Reading" counts)) 175)))
+                  ;; Virtualized scroll lays out `omni-row-0' while keeping off-screen `omni-row-150' unmounted!
+                  (should (egaf-layout-rect app 'omni-row-0))
+                  (should-not (egaf-layout-rect app 'omni-row-150))
+                  (should (< (plist-get (egaf-app-stats app) :node-count) 240))
+                  ;; Jump to bottom (`M->' / absolute selection) -> `omni-row-150+' mounts smoothly!
+                  (egfx-browser--omni-move-selection 175 t)
+                  (egaf-refresh app)
+                  (should (egaf-layout-rect app 'omni-row-175))
+                  ;; Switch across `history' -> `all' -> `tabs' -> resets scroll to top & stays < 240 nodes!
+                  (egfx-browser--hub-egaf-open 'history)
+                  (when (timerp egfx-browser--favicon-queue-timer)
+                    (cancel-timer egfx-browser--favicon-queue-timer)
+                    (setq egfx-browser--favicon-queue-timer nil))
+                  (should (= sync-spawns 0))
+                  (should (egaf-layout-rect app 'omni-row-0))
+                  (should (< (plist-get (egaf-app-stats app) :node-count) 240))
+                  (egfx-browser--hub-egaf-open 'all)
+                  (when (timerp egfx-browser--favicon-queue-timer)
+                    (cancel-timer egfx-browser--favicon-queue-timer)
+                    (setq egfx-browser--favicon-queue-timer nil))
+                  (should (= sync-spawns 0))
+                  (should (< (plist-get (egaf-app-stats app) :node-count) 240))
+                  (egfx-browser--omni-close)))
+
+              ;; 3. Interactive GUI shell routing: `t' / `egfx-browser-open', `V' / `egfx-browser-switch-tab',
+              ;;    `o' / `egfx-browser-goto', and `O' / `egfx-browser-edit-url' NEVER pop up bottom
+              ;;    `completing-read' / `read-string' lists when EGAF shell is active!
+              (let ((b1 (car (egfx-browser--ordered-tabs))))
+                (delete-other-windows)
+                (set-window-buffer (selected-window) b1)
+                (egfx-browser--shell-sync t)
+                (let ((noninteractive nil))
+                  (cl-letf (((symbol-function 'completing-read)
+                             (lambda (&rest _a)
+                               (cl-incf completing-calls)
+                               (error "Unexpected completing-read popup")))
+                            ((symbol-function 'read-string)
+                             (lambda (&rest _a)
+                               (cl-incf completing-calls)
+                               (error "Unexpected read-string popup"))))
+                    ;; `t' (`call-interactively #'egfx-browser-open') opens Start Page directly!
+                    (let* ((before-n (length (egfx-browser--ordered-tabs)))
+                           (last-command-event ?t)
+                           (new-b (with-current-buffer b1
+                                    (call-interactively #'egfx-browser-open))))
+                      (should (buffer-live-p new-b))
+                      (should (= (length (egfx-browser--ordered-tabs)) (1+ before-n)))
+                      (should (equal (plist-get (egfx-browser-state new-b) :url)
+                                     egfx-browser-home-url))
+                      (should (= completing-calls 0)))
+                    ;; `V' (`call-interactively #'egfx-browser-switch-tab') opens in-card `'tabs' Hub!
+                    (with-current-buffer b1
+                      (call-interactively #'egfx-browser-switch-tab))
+                    (should egfx-browser--omni-open-p)
+                    (should (eq (egaf-get egfx-browser--omni-app :scope) 'tabs))
+                    (egfx-browser--omni-close)
+                    ;; `o' (`call-interactively #'egfx-browser-goto') opens Hub with `:in-current-tab t',
+                    ;; while programmatic `(egfx-browser-goto ...)' still navigates directly!
+                    (with-current-buffer b1
+                      (egfx-browser-goto "https://gnu.org/software/emacs/")
+                      (should (equal egfx-browser--url "https://gnu.org/software/emacs/"))
+                      (call-interactively #'egfx-browser-goto))
+                    (should egfx-browser--omni-open-p)
+                    (should (egaf-get egfx-browser--omni-app :in-current-tab))
+                    (egfx-browser--omni-close)
+                    ;; `O' / `s-l' (`call-interactively #'egfx-browser-edit-url') pre-fills current URL!
+                    (with-current-buffer b1
+                      (call-interactively #'egfx-browser-edit-url))
+                    (should egfx-browser--omni-open-p)
+                    (should (equal (egaf-get egfx-browser--omni-app :query)
+                                   "https://gnu.org/software/emacs/"))
+                    (should (egaf-get egfx-browser--omni-app :edit-url))
+                    (should (= (egaf-get egfx-browser--omni-app :selected-idx) -1))
+                    (should (= completing-calls 0))
+                    (egfx-browser--omni-close)))))
+          (when (timerp egfx-browser--favicon-queue-timer)
+            (cancel-timer egfx-browser--favicon-queue-timer)
+            (setq egfx-browser--favicon-queue-timer nil))
+          (clrhash egfx-browser--favicon-queue-set)
+          (setq egfx-browser--favicon-queue nil)
+          (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers t)))
+          (egfx-browser--shell-teardown-if-idle))))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

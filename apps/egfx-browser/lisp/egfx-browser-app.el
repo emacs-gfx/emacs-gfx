@@ -3458,9 +3458,26 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
                          (egfx-browser--refresh-all-chrome)
                          (egfx-browser--tabs-refresh-buffer))))))
 
+(defun egfx-browser--disable-modal ()
+  "Keep modal prose and line-wrap minor modes off in `egfx-browser-mode' buffers."
+  (when (derived-mode-p 'egfx-browser-mode)
+    (when (and (bound-and-true-p auto-modal-mode)
+               (fboundp 'auto-modal-mode))
+      (auto-modal-mode -1))
+    (when (and (bound-and-true-p visual-line-mode)
+               (fboundp 'visual-line-mode))
+      (visual-line-mode -1))
+    (setq-local cursor-type nil
+                cursor-in-non-selected-windows nil
+                truncate-lines t
+                word-wrap nil)))
+
 (defun egfx-browser--enforce-no-cursor (&optional _win)
   "Keep Emacs buffer cursor hidden behind WebView even if modal modes override it."
   (when (derived-mode-p 'egfx-browser-mode)
+    (when (and (bound-and-true-p auto-modal-mode)
+               (fboundp 'auto-modal-mode))
+      (auto-modal-mode -1))
     (when cursor-type
       (setq-local cursor-type nil))
     (when cursor-in-non-selected-windows
@@ -3481,10 +3498,12 @@ keyboard browsing: shortcuts work by default while clicking editable page
 inputs automatically hands focus and native OS IME to the WebView.  Press `ESC'
 or click outside an input to return seamlessly, or press `C-z' for explicit
 raw-key passthrough."
+  (egfx-browser--disable-modal)
   (setq-local buffer-read-only t)
   (use-local-map (egfx-browser--active-mode-map))
   (setq-local cursor-type nil
               cursor-in-non-selected-windows nil)
+  (add-hook 'after-change-major-mode-hook #'egfx-browser--disable-modal 95 t)
   (add-hook 'after-change-major-mode-hook #'egfx-browser--enforce-no-cursor 95 t)
   (add-hook 'pre-redisplay-functions #'egfx-browser--enforce-no-cursor nil t)
   (setq-local truncate-lines t)
@@ -4191,10 +4210,25 @@ directly.  When URL-OR-QUERY is nil or empty, opens `egfx-browser-home-url'."
   (interactive
    (if-let* ((restored (egfx-browser--maybe-restore-startup-session t)))
        (list (cons 'restored restored) current-prefix-arg)
-     (list (egfx-browser--omnibar-read "Open URL, bookmark, history, or search: "
-                                       nil t egfx-browser-home-url)
-           current-prefix-arg)))
+     (cond
+      ((and (not noninteractive)
+            (not current-prefix-arg)
+            (fboundp 'egfx-browser--shell-active-p)
+            (egfx-browser--shell-active-p))
+       (if (and (eq egfx-browser-keymap-style 'vimium)
+                (eq last-command-event ?O)
+                (fboundp 'egfx-browser--hub-egaf-open))
+           (progn
+             (egfx-browser--hub-egaf-open 'all)
+             (list 'hub-opened nil))
+         (list egfx-browser-home-url nil)))
+      (t
+       (list (egfx-browser--omnibar-read "Open URL, bookmark, history, or search: "
+                                         nil t egfx-browser-home-url)
+             current-prefix-arg)))))
   (cond
+   ((eq url-or-query 'hub-opened)
+    (egfx-browser--active-browser-buffer))
    ((and (consp url-or-query) (eq (car url-or-query) 'restored))
     (or (egfx-browser--active-browser-buffer)
         (car (cdr url-or-query))))
@@ -4277,10 +4311,19 @@ assets, and OTHER-WINDOW displays in another window."
   (interactive
    (progn
      (egfx-browser--ensure-buffer)
-     (let ((history-add-new-input (not egfx-browser--private)))
-       (list (egfx-browser--omnibar-read "Go to URL, bookmark, history, or search: "
-                                         nil t)))))
+     (if (and (not noninteractive)
+              (not current-prefix-arg)
+              (fboundp 'egfx-browser--shell-active-p)
+              (egfx-browser--shell-active-p)
+              (fboundp 'egfx-browser--hub-egaf-open))
+         (list 'hub-goto)
+       (let ((history-add-new-input (not egfx-browser--private)))
+         (list (egfx-browser--omnibar-read "Go to URL, bookmark, history, or search: "
+                                           nil t))))))
   (cond
+   ((eq url-or-query 'hub-goto)
+    (egfx-browser--hub-egaf-open 'all :in-current-tab t)
+    egfx-browser--url)
    ((and (consp url-or-query) (eq (car url-or-query) 'buffer)
          (buffer-live-p (cdr url-or-query)))
     (switch-to-buffer (cdr url-or-query))
@@ -4334,18 +4377,24 @@ assets, and OTHER-WINDOW displays in another window."
       url))))
 
 (defun egfx-browser-edit-url ()
-  "Edit the current page's URL in the minibuffer and navigate to it."
+  "Edit the current page's URL in the Browser Hub or minibuffer and navigate."
   (interactive)
   (egfx-browser--ensure-buffer)
-  (let* ((egfx-browser--editing-url (current-buffer))
-         (history-add-new-input (not egfx-browser--private))
-         (init (if (egfx-browser--start-page-url-p egfx-browser--url)
-                   ""
-                 egfx-browser--url))
-         (next (read-string "URL: " init
-                            (unless egfx-browser--private 'egfx-browser--url-history))))
-    (unless (string-empty-p (string-trim next))
-      (egfx-browser-goto next))))
+  (let ((init (if (egfx-browser--start-page-url-p egfx-browser--url)
+                  ""
+                egfx-browser--url)))
+    (if (and (not noninteractive)
+             (not current-prefix-arg)
+             (fboundp 'egfx-browser--shell-active-p)
+             (egfx-browser--shell-active-p)
+             (fboundp 'egfx-browser--hub-egaf-open))
+        (egfx-browser--hub-egaf-open 'all :initial-query init :in-current-tab t :edit-url t)
+      (let* ((egfx-browser--editing-url (current-buffer))
+             (history-add-new-input (not egfx-browser--private))
+             (next (read-string "URL: " init
+                                (unless egfx-browser--private 'egfx-browser--url-history))))
+        (unless (string-empty-p (string-trim next))
+          (egfx-browser-goto next))))))
 
 (defun egfx-browser--url-origin-prefix (parsed)
   "Return `scheme://host[:port]' prefix for PARSED URL, or nil if unsupported."
@@ -4938,7 +4987,13 @@ reclaimed height is immediately used by the page."
                ((> (prefix-numeric-value arg) 0) t)
                (t nil))))
     (setq egfx-browser--show-header-line show
-          header-line-format (when show '(:eval (egfx-browser--header-line))))
+          header-line-format
+          (when (and show
+                     (not (and (fboundp 'egfx-browser--shell-active-p)
+                               (egfx-browser--shell-active-p))))
+            '(:eval (egfx-browser--header-line))))
+    (when (fboundp 'egfx-browser--shell-sync)
+      (egfx-browser--shell-sync t))
     (force-window-update (current-buffer))
     (when (fboundp 'egfx-refresh)
       (egfx-refresh (current-buffer)))
@@ -5019,7 +5074,9 @@ reclaimed height is immediately used by the page."
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (setq header-line-format
-              (when egfx-browser--show-header-line
+              (when (and egfx-browser--show-header-line
+                         (not (and (fboundp 'egfx-browser--shell-active-p)
+                                   (egfx-browser--shell-active-p))))
                 '(:eval (egfx-browser--header-line))))
         (when (consp egfx-browser--pip-saved-mode-line)
           (if (car egfx-browser--pip-saved-mode-line)
@@ -5029,6 +5086,8 @@ reclaimed height is immediately used by the page."
       (when (and (window-live-p ret-win)
                  (frame-live-p (window-frame ret-win)))
         (set-window-buffer ret-win buf))
+      (when (fboundp 'egfx-browser--shell-sync)
+        (egfx-browser--shell-sync t))
       (when (fboundp 'egfx-refresh)
         (egfx-refresh buf)
         (run-at-time 0.05 nil

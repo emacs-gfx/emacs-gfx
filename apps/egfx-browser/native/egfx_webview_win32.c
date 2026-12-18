@@ -1264,6 +1264,8 @@ struct egfx_wv {
 	char                      *pending_html;
 	int                        last_w;
 	int                        last_h;
+	WNDPROC                    prev_wndproc;
+	ULONGLONG                  last_click_tick;
 
 	wv2_handler_env_t         *h_env;
 	wv2_handler_ctrl_t        *h_ctrl;
@@ -1619,6 +1621,12 @@ wv2_is_modifier_vk (UINT vk)
 	}
 }
 
+static BYTE
+wv2_phys_key_byte (int vkey)
+{
+	return (GetAsyncKeyState(vkey) & 0x8000) ? 0x80 : 0x00;
+}
+
 static void
 wv2_forward_key_to_parent (egfx_wv_t *wv, int kind, UINT vk, INT lp,
                            bool ctrl, bool alt, bool shift)
@@ -1628,31 +1636,52 @@ wv2_forward_key_to_parent (egfx_wv_t *wv, int kind, UINT vk, INT lp,
 	HWND par = GetParent(wv->hwnd);
 	if (!par)
 		return;
+	if (wv->focused) {
+		wv->focused = false;
+		if (wv->cbs.on_focus_changed)
+			wv->cbs.on_focus_changed(wv->cb_ctx, false);
+	}
 	DWORD cur_tid = GetCurrentThreadId();
 	DWORD par_tid = GetWindowThreadProcessId(par, NULL);
 	bool attached = false;
 	if (par_tid && par_tid != cur_tid)
 		attached = AttachThreadInput(cur_tid, par_tid, TRUE) != FALSE;
 	BYTE ks[256];
-	if (GetKeyboardState(ks)) {
+	bool have_ks = GetKeyboardState(ks) != FALSE;
+	if (have_ks) {
 		ks[VK_CONTROL]  = ctrl  ? 0x80 : 0x00;
 		ks[VK_LCONTROL] = ctrl  ? 0x80 : 0x00;
+		ks[VK_RCONTROL] = 0x00;
 		ks[VK_MENU]     = alt   ? 0x80 : 0x00;
 		ks[VK_LMENU]    = alt   ? 0x80 : 0x00;
+		ks[VK_RMENU]    = 0x00;
 		ks[VK_SHIFT]    = shift ? 0x80 : 0x00;
 		ks[VK_LSHIFT]   = shift ? 0x80 : 0x00;
+		ks[VK_RSHIFT]   = 0x00;
 		SetKeyboardState(ks);
 	}
 	SetFocus(par);
 	UINT msg = (kind == 2) ? WM_SYSKEYDOWN : WM_KEYDOWN;
-	PostMessageW(par, msg, (WPARAM) vk, (LPARAM) (intptr_t) lp);
+	DWORD_PTR sm_res = 0;
+	SendMessageTimeoutW(par, msg, (WPARAM) vk, (LPARAM) (intptr_t) lp,
+	                    SMTO_NORMAL, 50, &sm_res);
+	if (have_ks && GetKeyboardState(ks)) {
+		ks[VK_LCONTROL] = wv2_phys_key_byte(VK_LCONTROL);
+		ks[VK_RCONTROL] = wv2_phys_key_byte(VK_RCONTROL);
+		ks[VK_CONTROL]  = (ks[VK_LCONTROL] | ks[VK_RCONTROL])
+		                  ? 0x80 : wv2_phys_key_byte(VK_CONTROL);
+		ks[VK_LMENU]    = wv2_phys_key_byte(VK_LMENU);
+		ks[VK_RMENU]    = wv2_phys_key_byte(VK_RMENU);
+		ks[VK_MENU]     = (ks[VK_LMENU] | ks[VK_RMENU])
+		                  ? 0x80 : wv2_phys_key_byte(VK_MENU);
+		ks[VK_LSHIFT]   = wv2_phys_key_byte(VK_LSHIFT);
+		ks[VK_RSHIFT]   = wv2_phys_key_byte(VK_RSHIFT);
+		ks[VK_SHIFT]    = (ks[VK_LSHIFT] | ks[VK_RSHIFT])
+		                  ? 0x80 : wv2_phys_key_byte(VK_SHIFT);
+		SetKeyboardState(ks);
+	}
 	if (attached)
 		AttachThreadInput(cur_tid, par_tid, FALSE);
-	if (wv->focused) {
-		wv->focused = false;
-		if (wv->cbs.on_focus_changed)
-			wv->cbs.on_focus_changed(wv->cb_ctx, false);
-	}
 }
 
 static const GUID WV2_IID_IMarshal = {
@@ -1960,12 +1989,16 @@ ev_invoke (void *self, void *sender, void *args)
 		break;
 	case EV_GOT_FOCUS:
 		if (!wv->allow_web_focus) {
-			bool user_click = ((GetKeyState(VK_LBUTTON)
-			                    | GetAsyncKeyState(VK_LBUTTON)
-			                    | GetKeyState(VK_RBUTTON)
-			                    | GetAsyncKeyState(VK_RBUTTON)
-			                    | GetKeyState(VK_MBUTTON)
-			                    | GetAsyncKeyState(VK_MBUTTON)) & 0x8000) != 0;
+			ULONGLONG now_tick = GetTickCount64();
+			bool recent_click = (wv->last_click_tick != 0
+			                     && (now_tick - wv->last_click_tick) <= 650ULL);
+			bool user_click = recent_click
+				|| (((GetKeyState(VK_LBUTTON)
+				      | GetAsyncKeyState(VK_LBUTTON)
+				      | GetKeyState(VK_RBUTTON)
+				      | GetAsyncKeyState(VK_RBUTTON)
+				      | GetKeyState(VK_MBUTTON)
+				      | GetAsyncKeyState(VK_MBUTTON)) & 0x8000) != 0);
 			if (user_click) {
 				wv->allow_web_focus = true;
 			} else {
@@ -3624,6 +3657,72 @@ wv2_ensure_sta_thread (void)
 	return hr;
 }
 
+static LRESULT CALLBACK
+wv2_container_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+	egfx_wv_t *wv = (egfx_wv_t *) GetPropW(hwnd, L"egfx_wv_ptr");
+	WNDPROC prev = wv ? wv->prev_wndproc : NULL;
+	if (wv && !wv->destroyed) {
+		switch (msg) {
+		case WM_PARENTNOTIFY: {
+			UINT ev = LOWORD(wp);
+			if (ev == WM_LBUTTONDOWN || ev == WM_RBUTTONDOWN
+			    || ev == WM_MBUTTONDOWN || ev == WM_XBUTTONDOWN
+			    || ev == 0x0246 /* WM_POINTERDOWN */)
+				wv->last_click_tick = GetTickCount64();
+			break;
+		}
+		case WM_LBUTTONDOWN:
+		case WM_RBUTTONDOWN:
+		case WM_MBUTTONDOWN:
+		case WM_XBUTTONDOWN:
+		case WM_MOUSEACTIVATE:
+		case 0x0246: /* WM_POINTERDOWN */
+			wv->last_click_tick = GetTickCount64();
+			break;
+		default:
+			break;
+		}
+	}
+	if (msg == WM_NCDESTROY) {
+		RemovePropW(hwnd, L"egfx_wv_ptr");
+		if (wv)
+			wv->prev_wndproc = NULL;
+		if (prev) {
+			SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR) prev);
+			return CallWindowProcW(prev, hwnd, msg, wp, lp);
+		}
+	}
+	return prev ? CallWindowProcW(prev, hwnd, msg, wp, lp)
+	            : DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void
+wv2_subclass_hwnd (egfx_wv_t *wv)
+{
+	if (!wv || !wv->hwnd || !IsWindow(wv->hwnd) || wv->prev_wndproc)
+		return;
+	SetPropW(wv->hwnd, L"egfx_wv_ptr", (HANDLE) wv);
+	WNDPROC prev = (WNDPROC) SetWindowLongPtrW(
+		wv->hwnd, GWLP_WNDPROC, (LONG_PTR) wv2_container_wndproc);
+	if (prev && prev != wv2_container_wndproc)
+		wv->prev_wndproc = prev;
+}
+
+static void
+wv2_unsubclass_hwnd (egfx_wv_t *wv)
+{
+	if (!wv || !wv->hwnd)
+		return;
+	if (IsWindow(wv->hwnd)) {
+		RemovePropW(wv->hwnd, L"egfx_wv_ptr");
+		if (wv->prev_wndproc
+		    && (WNDPROC) GetWindowLongPtrW(wv->hwnd, GWLP_WNDPROC) == wv2_container_wndproc)
+			SetWindowLongPtrW(wv->hwnd, GWLP_WNDPROC, (LONG_PTR) wv->prev_wndproc);
+	}
+	wv->prev_wndproc = NULL;
+}
+
 egfx_wv_t *
 egfx_wv_create (const egfx_raw_window_handle_t *raw,
                 const egfx_wv_config_t *cfg_in,
@@ -3654,6 +3753,7 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 		wv->cbs = *cbs;
 	wv->cb_ctx = cb_ctx;
 	wv->hwnd = (HWND) raw->handle.win32.hwnd;
+	wv2_subclass_hwnd(wv);
 	const char *profile_dir = (cfg_in && cfg_in->profile_dir) ? cfg_in->profile_dir : "";
 	const char *proxy = (cfg_in && cfg_in->proxy) ? cfg_in->proxy : "";
 	wv->profile_dir = wv2_strdup(profile_dir);
@@ -3682,6 +3782,7 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 	ICoreWebView2Environment *cached = wv2_env_cache_find(wv->env_key ? wv->env_key : profile_dir);
 	if (cached) {
 		if (!wv2_start_controller(wv, cached)) {
+			wv2_unsubclass_hwnd(wv);
 			egfx_wv_scheme_policy_free(&wv->scheme_policy);
 			free(wv->profile_dir);
 			free(wv->env_key);
@@ -3725,6 +3826,7 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 		         (unsigned long) hr);
 		egfx_wv_set_last_error(err);
 		wv->destroyed = true;
+		wv2_unsubclass_hwnd(wv);
 		egfx_wv_scheme_policy_free(&wv->scheme_policy);
 		free(wv->profile_dir);
 		free(wv->env_key);
@@ -3761,6 +3863,7 @@ egfx_wv_destroy (egfx_wv_t *wv)
 	if (!wv)
 		return;
 	wv->destroyed = true;
+	wv2_unsubclass_hwnd(wv);
 	wv2_doc_pip_close(wv);
 	wv2_popups_close_all(wv);
 	egfx_wv_t **lp = &g_wv2_live;

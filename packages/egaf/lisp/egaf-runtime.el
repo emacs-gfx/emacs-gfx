@@ -170,6 +170,47 @@
 (defvar egaf--pending-apps nil
   "List of live `egaf-app' instances awaiting a reactive commit flush.")
 
+(defvar egaf-frame-gc-threshold (* 64 1024 1024)
+  "Minimum `gc-cons-threshold' (bytes) maintained during EGAF UI interaction.
+Prevents aggressive idle GC packages (such as `gcmh-mode', which lowers
+`gc-cons-threshold' to 800 KB outside `pre-command-hook') from triggering
+60-80 ms mark-and-sweep pauses mid-click or mid-scroll on async GPU events.")
+
+(defvar egaf--saved-gc-threshold nil
+  "Saved `gc-cons-threshold' restored on idle after EGAF UI interaction.")
+
+(defvar egaf--gc-restore-timer nil
+  "Idle timer restoring `egaf--saved-gc-threshold' after EGAF UI interaction.")
+
+(defun egaf--restore-gc-threshold ()
+  "Restore `gc-cons-threshold' once EGAF UI interaction has been idle."
+  (setq egaf--gc-restore-timer nil)
+  (when (integerp egaf--saved-gc-threshold)
+    (let ((restore egaf--saved-gc-threshold))
+      (setq egaf--saved-gc-threshold nil)
+      (when (= gc-cons-threshold egaf-frame-gc-threshold)
+        (setq gc-cons-threshold restore)))))
+
+(defun egaf--boost-gc-for-interaction ()
+  "Raise `gc-cons-threshold' during active GUI EGAF commits and restore on idle."
+  (unless noninteractive
+    (when (< gc-cons-threshold egaf-frame-gc-threshold)
+      (unless (integerp egaf--saved-gc-threshold)
+        (setq egaf--saved-gc-threshold gc-cons-threshold))
+      (setq gc-cons-threshold egaf-frame-gc-threshold))
+    (when (and (integerp egaf--saved-gc-threshold)
+               (not (timerp egaf--gc-restore-timer)))
+      (setq egaf--gc-restore-timer
+            (run-with-idle-timer 1.2 nil #'egaf--restore-gc-threshold)))))
+
+(defmacro egaf--with-frame-gc (&rest body)
+  "Execute BODY with `gc-cons-threshold' boosted across the active UI burst."
+  (declare (indent 0) (debug t))
+  `(progn
+     (egaf--boost-gc-for-interaction)
+     (let ((gc-cons-threshold (max gc-cons-threshold egaf-frame-gc-threshold)))
+       ,@body)))
+
 (defun egaf--cancel-flush-timer (app)
   "Cancel any pending 60 Hz frame-coalesced flush timer on APP."
   (when (and (egaf-app-p app) (timerp (egaf-app-flush-timer app)))
@@ -204,7 +245,7 @@
           (did-work nil))
       (setq egaf--pending-apps nil)
       (dolist (app batch)
-        (when (egaf-live-p app)
+        (when (and (egaf-live-p app) (egaf-app-dirty app))
           (setq did-work t)
           (egaf--schedule-app-flush app)))
       did-work)))
@@ -1112,12 +1153,15 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
 (defun egaf-focus (app id)
   "Set keyboard focus in APP to node ID (or nil to blur)."
   (let ((old-id (egaf-app-focused-id app))
+        (old-vis (egaf-app-focus-visible app))
         (vis (and id t)))
-    (setf (egaf-app-focused-id app) id
-          (egaf-app-focus-visible app) vis)
-    (egaf--sync-emulation-keymaps app)
-    (egaf--notify-focus-change app old-id id)
-    (egaf--recommit-scene app))
+    (if (and (equal old-id id) (eq old-vis vis))
+        (egaf--sync-emulation-keymaps app)
+      (setf (egaf-app-focused-id app) id
+            (egaf-app-focus-visible app) vis)
+      (egaf--sync-emulation-keymaps app)
+      (egaf--notify-focus-change app old-id id)
+      (egaf--recommit-scene app)))
   id)
 
 (defun egaf-focus-next (app &optional backward)
@@ -1346,7 +1390,8 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
 
 (defun egaf-scroll-to-2d (app scroll-id x y &optional animate slb-hint)
   "Scroll container SCROLL-ID in APP to 2D offset `(X, Y)'."
-  (when (egaf-live-p app)
+  (egaf--with-frame-gc
+    (when (egaf-live-p app)
     (let* ((sc (egaf-app-scene app))
            (sg-info (and sc (gethash scroll-id (egaf--scene-scroll-groups sc))))
            (slb (or slb-hint
@@ -1359,18 +1404,25 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
            (cur-sy (if slb (or (egaf-lbox-scroll-y slb) 0.0) (cdr cur)))
            (tx (max 0.0 (min max-sx (float (or x cur-sx)))))
            (ty (max 0.0 (min max-sy (float (or y cur-sy))))))
-      (if (and animate egaf-motion-enabled (> (abs (- ty cur-sy)) 1.0))
-          (egaf--motion-spring
-           (egaf-app-motion app)
-           (cons 'scroll-y scroll-id)
-           cur-sy ty
-           :stiffness 320.0 :damping 32.0
-           :on-update (lambda (val)
-                        (egaf--apply-scroll-step
-                         app (egaf--find-scroll-lbox (egaf-app-lbox app) scroll-id)
-                         scroll-id tx val)))
-        (egaf--apply-scroll-step app slb scroll-id tx ty))
-      (cons tx ty))))
+      (cond
+       ((and slb (< (abs (- tx cur-sx)) 0.5) (< (abs (- ty cur-sy)) 0.5))
+        (puthash scroll-id (cons tx ty) (egaf-app-scroll-offsets app)))
+       ((and (not animate) (> egaf--batch-depth 0))
+        (puthash scroll-id (cons tx ty) (egaf-app-scroll-offsets app))
+        (egaf--enqueue-app-commit app nil))
+       ((and animate egaf-motion-enabled (> (abs (- ty cur-sy)) 1.0))
+        (egaf--motion-spring
+         (egaf-app-motion app)
+         (cons 'scroll-y scroll-id)
+         cur-sy ty
+         :stiffness 320.0 :damping 32.0
+         :on-update (lambda (val)
+                      (egaf--apply-scroll-step
+                       app (egaf--find-scroll-lbox (egaf-app-lbox app) scroll-id)
+                       scroll-id tx val))))
+       (t
+        (egaf--apply-scroll-step app slb scroll-id tx ty)))
+      (cons tx ty)))))
 
 (defun egaf-scroll-to (app scroll-id y &optional animate)
   "Scroll container SCROLL-ID in APP vertically to Y."
@@ -1384,7 +1436,9 @@ into view seamlessly."
   (when-let* ((slb (egaf--find-scroll-lbox (egaf-app-lbox app) scroll-id)))
     (if (numberp target-id)
         (let* ((sprops (egaf-node-props (egaf-lbox-node slb)))
-               (pad-top (car (egaf--norm-padding (plist-get sprops :padding))))
+               (pad (egaf--norm-padding (plist-get sprops :padding)))
+               (pad-top (nth 0 pad))
+               (pad-bot (nth 2 pad))
                (rh (float (or (and (numberp margin) margin)
                               (plist-get sprops :item-height)
                               28.0)))
@@ -1393,10 +1447,10 @@ into view seamlessly."
                (rel-top (+ pad-top (* (float target-id) rh)))
                (rel-bot (+ rel-top rh)))
           (cond
-           ((< rel-top cur-sy)
-            (egaf-scroll-to app scroll-id rel-top animate))
-           ((> rel-bot (+ cur-sy vh))
-            (egaf-scroll-to app scroll-id (- rel-bot vh) animate))))
+           ((< (- rel-top pad-top) cur-sy)
+            (egaf-scroll-to app scroll-id (max 0.0 (- rel-top pad-top)) animate))
+           ((> (+ rel-bot pad-bot) (+ cur-sy vh))
+            (egaf-scroll-to app scroll-id (- (+ rel-bot pad-bot) vh) animate))))
       (when-let* ((tlb (egaf-lbox-find slb target-id)))
         (let* ((pad (float (or margin 16.0)))
                (vy (egaf-lbox-abs-y slb))
@@ -2334,9 +2388,10 @@ silently dropping the user's click."
 SCALE may be `inherit' (follow global `egaf-ui-scale'), `auto', a positive
 relative multiplier (e.g. 1.2), or `(:fixed . N)'."
   (when (egaf-app-p app)
-    (setf (egaf-app-ui-scale app) scale)
-    (when (egaf-live-p app)
-      (egaf-refresh app))
+    (unless (equal (egaf-app-ui-scale app) scale)
+      (setf (egaf-app-ui-scale app) scale)
+      (when (egaf-live-p app)
+        (egaf-refresh app)))
     (egaf-app-effective-ui-scale app)))
 
 (defun egaf--refresh-all-ui-scales ()
@@ -2402,30 +2457,31 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
 
 (defun egaf--recommit-scene (app)
   "Re-flush APP's existing laid-out `lbox' (hover/active/focus/transition)."
-  (when (and (egaf-live-p app)
-             (not (egaf-app-headless app))
-             (egaf-app-canvas app)
-             (egaf-app-lbox app))
-    (egaf--cancel-recommit-timer app)
-    (egaf--sync-scroll-coords app)
-    (let ((st (egaf-app-style app)))
-      (egaf--scene-flush
-       (egaf-app-scene app)
-       (egaf-app-canvas app)
-       (egaf-app-lbox app)
-       (plist-get st :bg)
-       (list :hovered-key (egaf-app-hovered-key app)
-             :hovered-keys (egaf-app-hovered-keys app)
-             :active-key (egaf-app-active-key app)
-             :focused-id (egaf-app-focused-id app)
-             :focus-visible (egaf-app-focus-visible app)
-             :motion (egaf-app-motion app)
-             :editable-map (egaf-app-editable-map app)
-             :style st
-             :ui-scale (egaf-app-effective-scale app)
-             :inspector (egaf--inspector-state app)
-             :file-cache (egaf-app-file-cache app)
-             :on-image-ready (egaf--on-image-ready-for app))))))
+  (egaf--with-frame-gc
+    (when (and (egaf-live-p app)
+               (not (egaf-app-headless app))
+               (egaf-app-canvas app)
+               (egaf-app-lbox app))
+      (egaf--cancel-recommit-timer app)
+      (egaf--sync-scroll-coords app)
+      (let ((st (egaf-app-style app)))
+        (egaf--scene-flush
+         (egaf-app-scene app)
+         (egaf-app-canvas app)
+         (egaf-app-lbox app)
+         (plist-get st :bg)
+         (list :hovered-key (egaf-app-hovered-key app)
+               :hovered-keys (egaf-app-hovered-keys app)
+               :active-key (egaf-app-active-key app)
+               :focused-id (egaf-app-focused-id app)
+               :focus-visible (egaf-app-focus-visible app)
+               :motion (egaf-app-motion app)
+               :editable-map (egaf-app-editable-map app)
+               :style st
+               :ui-scale (egaf-app-effective-scale app)
+               :inspector (egaf--inspector-state app)
+               :file-cache (egaf-app-file-cache app)
+               :on-image-ready (egaf--on-image-ready-for app)))))))
 
 (defun egaf--prepare-virtual-node (node style vw)
   "Expand `component', `:class', `($ :var)', and font/color on virtual NODE."
@@ -2494,24 +2550,25 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
 
 (defun egaf--relayout-only (app)
   "Re-run pure layout + GPU scene delta on APP's `concrete-tree' (virtual scroll)."
-  (when (and (egaf-live-p app) (egaf-app-concrete-tree app))
-    (let* ((vw (egaf-app-width app))
-           (vh (egaf-app-height app))
-           (style (egaf-app-style app))
-           (egaf--current-app app)
-           (egaf--current-context
-            (list :app app :vw vw :vh vh :style style
-                  :styles (egaf-app-styles app)
-                  :palette (plist-get style :palette)
-                  :aesthetic (plist-get style :aesthetic)))
-           (egaf--virtual-row-prepare-fn
-            (lambda (n) (egaf--prepare-virtual-node n style vw)))
-           (lbox (egaf-layout (egaf-app-concrete-tree app) vw vh
-                              :scroll-offsets (egaf-app-scroll-offsets app))))
-      (when lbox
-        (setf (egaf-app-lbox app) lbox)
-        (egaf--sync-editables app lbox)
-        (egaf--recommit-scene app)))))
+  (egaf--with-frame-gc
+    (when (and (egaf-live-p app) (egaf-app-concrete-tree app))
+      (let* ((vw (egaf-app-width app))
+             (vh (egaf-app-height app))
+             (style (egaf-app-style app))
+             (egaf--current-app app)
+             (egaf--current-context
+              (list :app app :vw vw :vh vh :style style
+                    :styles (egaf-app-styles app)
+                    :palette (plist-get style :palette)
+                    :aesthetic (plist-get style :aesthetic)))
+             (egaf--virtual-row-prepare-fn
+              (lambda (n) (egaf--prepare-virtual-node n style vw)))
+             (lbox (egaf-layout (egaf-app-concrete-tree app) vw vh
+                                :scroll-offsets (egaf-app-scroll-offsets app))))
+        (when lbox
+          (setf (egaf-app-lbox app) lbox)
+          (egaf--sync-editables app lbox)
+          (egaf--recommit-scene app))))))
 
 (defun egaf--min-viewport-dim (app)
   "Return minimum positive layout dimension in pixels for APP."
@@ -2586,11 +2643,13 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
 
 (defun egaf--flush-app (app)
   "Run minimal reconcile (root or dirty components) -> layout -> GPU commit."
-  (when (and (egaf-live-p app)
-             (not (egaf-app-headless app))
-             (egaf-app-canvas app))
+  (egaf--with-frame-gc
+    (when (and (egaf-live-p app)
+               (not (egaf-app-headless app))
+               (egaf-app-canvas app))
     (egaf--cancel-recommit-timer app)
     (egaf--cancel-flush-timer app)
+    (setq egaf--pending-apps (delq app egaf--pending-apps))
     (setf (egaf-app-dirty app) nil
           (egaf-app-dirty-scroll-coords app) nil
           (egaf-app-last-flush-time app) (float-time))
@@ -2728,7 +2787,7 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                  :file-cache (egaf-app-file-cache app)
                  :on-image-ready (egaf--on-image-ready-for app)))
           (when (fboundp 'egaf--dom-notify-flush)
-            (egaf--dom-notify-flush app)))))))
+            (egaf--dom-notify-flush app))))))))
 
 (defun egaf-refresh (app)
   "Force full root render -> keyed component reconcile -> layout -> GPU commit."
@@ -3055,13 +3114,13 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                  :key-mode key-mode
                  :occlusion occlusion
                  :multi-window multi-window
-                 :on-click (lambda (ev) (egaf--handle-click app (egaf--scale-pointer-event app ev)))
-                 :on-double-click (lambda (ev) (egaf--handle-double-click app (egaf--scale-pointer-event app ev)))
-                 :on-pointer-down (lambda (ev) (egaf--handle-pointer-down app (egaf--scale-pointer-event app ev)))
-                 :on-pointer-up (lambda (ev) (egaf--handle-pointer-up app (egaf--scale-pointer-event app ev)))
-                 :on-hover (lambda (ev) (egaf--handle-hover app (egaf--scale-pointer-event app ev)))
-                 :on-drag (lambda (ev) (egaf--handle-drag app (egaf--scale-pointer-event app ev)))
-                 :on-wheel (lambda (ev) (egaf--handle-wheel app (egaf--scale-pointer-event app ev t)))
+                 :on-click (lambda (ev) (egaf--with-frame-gc (egaf--handle-click app (egaf--scale-pointer-event app ev))))
+                 :on-double-click (lambda (ev) (egaf--with-frame-gc (egaf--handle-double-click app (egaf--scale-pointer-event app ev))))
+                 :on-pointer-down (lambda (ev) (egaf--with-frame-gc (egaf--handle-pointer-down app (egaf--scale-pointer-event app ev))))
+                 :on-pointer-up (lambda (ev) (egaf--with-frame-gc (egaf--handle-pointer-up app (egaf--scale-pointer-event app ev))))
+                 :on-hover (lambda (ev) (egaf--with-frame-gc (egaf--handle-hover app (egaf--scale-pointer-event app ev))))
+                 :on-drag (lambda (ev) (egaf--with-frame-gc (egaf--handle-drag app (egaf--scale-pointer-event app ev))))
+                 :on-wheel (lambda (ev) (egaf--with-frame-gc (egaf--handle-wheel app (egaf--scale-pointer-event app ev t))))
                  :on-resize (lambda (_cv w h)
                               (when (and (egaf-app-p app) (> w 0) (> h 0))
                                 (let ((sc (egaf-app-effective-ui-scale app)))
@@ -3652,7 +3711,8 @@ Built-in queries on every app: `:state', `:store', `:stats', `:nodes',
 
 (defun egaf-app-click (app-or-name node-id)
   "Programmatically click semantic NODE-ID on APP-OR-NAME without stealing focus."
-  (let ((app (egaf--resolve-target-app app-or-name)))
+  (egaf--with-frame-gc
+    (let ((app (egaf--resolve-target-app app-or-name)))
     (when (or (null (egaf-app-lbox app))
               (and (egaf-app-headless app) (egaf-app-dirty app)))
       (egaf--ensure-layout-tree app))
@@ -3680,7 +3740,7 @@ Built-in queries on every app: `:state', `:store', `:stats', `:nodes',
              app chain 'click :on-click-capture :on-click
              (list :type 'click :button 'left :x (or cx 0.0) :y (or cy 0.0))
              nil))
-          t))))))
+          t)))))))
 
 (defun egaf-app-set-input (app-or-name input-id text &optional submit)
   "Programmatically set `egaf-editable' INPUT-ID on APP-OR-NAME to TEXT.

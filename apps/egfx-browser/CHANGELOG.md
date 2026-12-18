@@ -4,6 +4,17 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.11] - 2026-12-18
+
+### Fixed
+
+- **Sub-16 ms virtualized Browser Hub & Command Palette switching**: Replace 6-per-row synchronous `stat` calls and UI-thread `curl` process spawning in `egfx-browser-favicon.el` with an O(1) in-memory favicon disk index, zero-`stat` adapted icon cache, negative miss TTL cache, and debounced background fetch queue capped at 3 concurrent `curl` processes; virtualize `omni-list-scroll` and `cmd-search-scroll` with `egaf-scroll` `:virtual-items`; memoize Browser Hub candidates and compute hierarchical bookmark folder counts in a single O(B) pass so switching between `All`, `Tabs`, `Bookmarks`, `History`, `Downloads`, and `Memory` stays instant regardless of list size.
+- **Synchronized popup cards & translucent dark backdrop scrim**: Pre-warm the hidden backdrop scrim surface with the browser shell, batch child-frame geometry, GPU card pre-render, `make-frame-visible`, and scrim painting inside a single `egfx-with-sync-inhibited` transaction, and hide the scrim + child frame cleanly without an intermediate `'((:clear))` flash when closing or switching modals (paired with `egfx >= 0.2.14` Win32 DirectComposition batch commit).
+- **Windows input, Precision Touchpad focus, `auto-modal-mode` & EGAF shell routing**: Deliver forwarded accelerator keys synchronously via `SendMessageTimeoutW` in `wv2_forward_key_to_parent` (`native/egfx_webview_win32.c`) and immediately restore `SetKeyboardState` from physical `GetAsyncKeyState` so `Alt` (`Meta`) never sticks on Emacs's `w32_msg_pump` thread; record `WM_PARENTNOTIFY` click timestamps on the container HWND so fast Windows Precision Touchpad taps reliably grant WebView2 `<input>` focus; disable `auto-modal-mode` in `egfx-browser-mode` buffers; and route interactive `egfx-browser-open` (`t`/`s-t`), `egfx-browser-switch-tab` (`V`), `egfx-browser-goto` (`o`), and `egfx-browser-edit-url` (`O`/`s-l`) through the GPU shell / Browser Hub instead of dropping into bottom minibuffer completion lists.
+- **Windows two-row header flash on restore / focus return**: Keep `egfx-browser--primary-browser-window` anchored to iconified (`'icon`) GUI browser frames when no `t`-visible browser frame is active (including `emacs --daemon` and multi-frame setups), strip any stale buffer-local `header-line-format` immediately inside `egfx-browser--shell-chrome-rect` / `egfx-browser--shell-webview-rect` before `pre-redisplay` geometry resolution, and enforce EGAF shell / `header-line-format` mutual exclusion in `egfx-browser-toggle-header-line` and `egfx-browser-pip-close` (paired with `egfx >= 0.2.14` Win32 `IsIconic` GPU readiness).
+- **Dark mode CSS custom-property IACVT & Shadow DOM inheritance**: Preserve unset author `var(--x)` and unresolved constructed color tokens (`transparent`/`inherit`/`initial`) without synthetic opaque fallbacks, match Shadow DOM `adoptedStyleSheets` variables before initial render, and subscribe inline `--var` declarations.
+- **Zero-jitter topbar controls**: Reserve a fixed `28x28` Page Controls slot and non-reflowing transient HUD so tab-strip widths never shift across navigation or mode changes.
+
 ## [0.8.10] - 2026-12-16
 
 ### Fixed
