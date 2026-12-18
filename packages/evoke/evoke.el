@@ -6,7 +6,7 @@
 ;; Version: 0.1.0
 ;; URL: https://github.com/emacs-gfx/evoke
 ;; Keywords: convenience, matching, tools, gui
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.5") (egaf "0.1.6"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.14") (egaf "0.1.13"))
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;;; Commentary:
