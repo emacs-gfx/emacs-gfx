@@ -4,6 +4,12 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.12] - 2026-12-19
+
+### Fixed
+
+- **Real-time `egfx-browser-auto-stack` toggle & manual group isolation**: Watch `egfx-browser-auto-stack` via `add-variable-watcher` and `defcustom :set` so setting it to `nil` (via `setq`, `setopt`, or Customize) immediately dissolves all `:auto-created` stacks across live buffers and cached Spaces while keeping manually created or customized tab groups intact; prevent child-tab spawning, `egfx-browser-undo-close`, `egfx-browser-duplicate`, and SQLite session initialization/hydration from inheriting or reviving `:auto-created` groups when `egfx-browser-auto-stack` is `nil`; and exclude manually grouped tabs from domain auto-stacking counts so auto-stacking never absorbs unrelated same-domain tabs into a manual group.
+
 ## [0.8.11] - 2026-12-18
 
 ### Fixed
