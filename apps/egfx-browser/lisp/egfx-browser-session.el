@@ -27,6 +27,8 @@
 (require 'egfx-browser-store)
 (require 'egfx-browser-privacy)
 
+(defvar egfx-browser-auto-stack)
+
 (declare-function egfx-browser--all-buffers "egfx-browser-app" (&optional all-spaces))
 (declare-function egfx-browser--active-browser-buffer "egfx-browser-app" ())
 (declare-function egfx-browser--buffer-session-entry "egfx-browser-app" (buffer active-p))
@@ -349,9 +351,12 @@ isolated remote workspaces."
     (let ((sid (egfx-browser--resolve-initial-session)))
       (setq egfx-browser--active-session-id sid)
       (dolist (g (ignore-errors (egfx-browser--store-groups-list sid)))
-        (unless (cl-find (plist-get g :group-id) egfx-browser--tab-groups
-                         :key (lambda (x) (plist-get x :group-id))
-                         :test #'equal)
+        (unless (or (and (boundp 'egfx-browser-auto-stack)
+                         (null egfx-browser-auto-stack)
+                         (plist-get g :auto-created))
+                    (cl-find (plist-get g :group-id) egfx-browser--tab-groups
+                             :key (lambda (x) (plist-get x :group-id))
+                             :test #'equal))
           (setq egfx-browser--tab-groups
                 (append egfx-browser--tab-groups (list g)))))
       (ignore-errors (egfx-browser--apply-space-bindings sid)))

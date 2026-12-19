@@ -162,7 +162,7 @@
 ;; Optional idle hours before untouched unpinned tabs fold into `Earlier' (default nil).
 ;;
 ;; Variable: egfx-browser-auto-stack
-;; When non-nil, automatically bundle related child or same-domain tabs into colored stacks.
+;; When non-nil, automatically bundle related child or same-domain tabs into colored stacks; setting to nil immediately dissolves automatic stacks while keeping manual groups.
 ;;
 ;; Variable: egfx-browser-auto-stack-children-threshold
 ;; Child-tab count spawned from one parent page that triggers Auto-Stacking (default 2).

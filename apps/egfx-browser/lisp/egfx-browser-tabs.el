@@ -456,12 +456,22 @@ fold stale temporary tabs out of the main tab list into the collapsible
            (egfx-browser--tabs-update-auto-suspend-timer)))
   :group 'egfx-browser)
 
+(defvar egfx-browser--auto-stack-syncing nil
+  "Non-nil while applying a live `egfx-browser-auto-stack' toggle.")
+
 (defcustom egfx-browser-auto-stack t
   "When non-nil, automatically bundle related tabs into colored stacks.
 Triggers with zero manual typing when a parent page spawns at least
 `egfx-browser-auto-stack-children-threshold' child tabs or when at least
-`egfx-browser-auto-stack-domain-threshold' open unpinned tabs share a domain."
+`egfx-browser-auto-stack-domain-threshold' open unpinned tabs share a domain.
+Setting this to nil (via `setq', `setopt', or Customize) immediately dissolves
+all automatic stacks while keeping manually created or customized tab groups."
   :type 'boolean
+  :set (lambda (sym val)
+         (let ((egfx-browser--auto-stack-syncing t))
+           (set-default sym val))
+         (when (fboundp 'egfx-browser--apply-auto-stack-setting)
+           (egfx-browser--apply-auto-stack-setting val)))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-auto-stack-children-threshold 2
@@ -914,12 +924,16 @@ without underlining, including on high-luminance pastel accents."
              (memq parent-buf egfx-browser--tab-order))
         (let* ((ptid (egfx-browser--ensure-tab-id parent-buf))
                (pgrp (or (buffer-local-value 'egfx-browser--group-id parent-buf) ""))
+               (pgrp-obj (and (not (string-empty-p pgrp))
+                              (egfx-browser--group-get pgrp)))
                (ppin (buffer-local-value 'egfx-browser--pinned parent-buf)))
           (with-current-buffer buffer
             (setq egfx-browser--parent-tab-id ptid)
             (when (and (not ppin)
                        (not egfx-browser--pinned)
-                       (not (string-empty-p pgrp)))
+                       pgrp-obj
+                       (or egfx-browser-auto-stack
+                           (not (plist-get pgrp-obj :auto-created))))
               (setq egfx-browser--group-id pgrp)))
           (if ppin
               ;; Child of a Pinned Dock tile opens right after the pinned partition.
@@ -2584,7 +2598,8 @@ the `Earlier' drawer.  Returns `(SUSPENDED . ARCHIVED)'."
 (defun egfx-browser--butler-ensure-group (title &optional auto-p color)
   "Find an open group titled TITLE or create a new one."
   (or (cl-find-if (lambda (g)
-                    (string-equal-ignore-case (or (plist-get g :title) "") title))
+                    (and (or (not auto-p) (plist-get g :auto-created))
+                         (string-equal-ignore-case (or (plist-get g :title) "") title)))
                   egfx-browser--tab-groups)
       (let ((grp (list :group-id (egfx-browser--store-gen-id "grp")
                        :title title
@@ -2595,24 +2610,101 @@ the `Earlier' drawer.  Returns `(SUSPENDED . ARCHIVED)'."
               (append egfx-browser--tab-groups (list grp)))
         grp)))
 
+(defun egfx-browser--butler-dissolve-auto-groups (&optional refresh-p)
+  "Dissolve all `:auto-created' tab groups while preserving manual groups.
+When REFRESH-P is non-nil, marks the session dirty and refreshes chrome."
+  (let ((auto-gids (make-hash-table :test #'equal))
+        (cur-sid (and (fboundp 'egfx-browser--active-session)
+                      (egfx-browser--active-session)))
+        (changed nil))
+    (when egfx-browser--tab-groups
+      (let ((kept nil))
+        (dolist (g egfx-browser--tab-groups)
+          (if (plist-get g :auto-created)
+              (progn
+                (when-let* ((gid (plist-get g :group-id)))
+                  (puthash gid t auto-gids))
+                (setq changed t))
+            (push g kept)))
+        (setq egfx-browser--tab-groups (nreverse kept))))
+    (when (hash-table-p egfx-browser--space-groups-cache)
+      (let ((updates nil))
+        (maphash
+         (lambda (sid gs)
+           (let ((kept nil)
+                 (sid-changed nil))
+             (dolist (g gs)
+               (if (plist-get g :auto-created)
+                   (progn
+                     (when-let* ((gid (plist-get g :group-id)))
+                       (puthash gid t auto-gids))
+                     (setq sid-changed t
+                           changed t))
+                 (push g kept)))
+             (when sid-changed
+               (push (cons sid (nreverse kept)) updates))))
+         egfx-browser--space-groups-cache)
+        (dolist (u updates)
+          (puthash (car u) (cdr u) egfx-browser--space-groups-cache))))
+    (when (fboundp 'egfx-browser--all-buffers)
+      (dolist (b (egfx-browser--all-buffers t))
+        (when (buffer-live-p b)
+          (let* ((gid (or (buffer-local-value 'egfx-browser--group-id b) ""))
+                 (bsid (and (boundp 'egfx-browser--space-id)
+                            (buffer-local-value 'egfx-browser--space-id b))))
+            (when (and (not (string-empty-p gid))
+                       (or (gethash gid auto-gids)
+                           (and (equal (or bsid cur-sid) cur-sid)
+                                (not (egfx-browser--group-get gid)))))
+              (with-current-buffer b
+                (setq egfx-browser--group-id ""))
+              (setq changed t))))))
+    (egfx-browser--butler-prune-empty-groups)
+    (when (and changed refresh-p)
+      (unless (bound-and-true-p egfx-browser--switching-session)
+        (egfx-browser--session-mark-dirty t))
+      (egfx-browser--refresh-all-chrome))
+    changed))
+
+(defun egfx-browser--apply-auto-stack-setting (enabled)
+  "Apply live `egfx-browser-auto-stack' state ENABLED across open tabs."
+  (let ((egfx-browser--auto-stack-syncing t)
+        (egfx-browser-auto-stack (and enabled t)))
+    (if egfx-browser-auto-stack
+        (egfx-browser--butler-reconcile-auto-stacks)
+      (egfx-browser--butler-dissolve-auto-groups t))))
+
+(defun egfx-browser--on-auto-stack-watch (_sym newval operation where)
+  "React immediately when `egfx-browser-auto-stack' is mutated via `setq'."
+  (when (and (eq operation 'set)
+             (null where)
+             (not egfx-browser--auto-stack-syncing))
+    (egfx-browser--apply-auto-stack-setting newval)))
+
+(add-variable-watcher 'egfx-browser-auto-stack #'egfx-browser--on-auto-stack-watch)
+
 (defun egfx-browser--butler-hydrate-groups (session-id)
   "Reconcile `egfx-browser--tab-groups' after restoring tabs in SESSION-ID."
   (unless egfx-browser--tab-groups
     (setq egfx-browser--tab-groups
           (ignore-errors (egfx-browser--store-groups-list session-id))))
-  (dolist (b (egfx-browser--ordered-tabs))
-    (let ((gid (or (buffer-local-value 'egfx-browser--group-id b) "")))
-      (when (and (not (string-empty-p gid))
-                 (not (egfx-browser--group-get gid)))
-        (let* ((u (or (buffer-local-value 'egfx-browser--url b) ""))
-               (brand (cdr (egfx-browser--butler-brand-for-url u)))
-               (grp (list :group-id gid
-                          :title (or brand "Group")
-                          :color (egfx-browser--next-group-color gid)
-                          :collapsed nil
-                          :auto-created t)))
-          (setq egfx-browser--tab-groups
-                (append egfx-browser--tab-groups (list grp)))))))
+  (if (not egfx-browser-auto-stack)
+      (when (egfx-browser--butler-dissolve-auto-groups nil)
+        (unless (bound-and-true-p egfx-browser--switching-session)
+          (egfx-browser--session-mark-dirty)))
+    (dolist (b (egfx-browser--ordered-tabs))
+      (let ((gid (or (buffer-local-value 'egfx-browser--group-id b) "")))
+        (when (and (not (string-empty-p gid))
+                   (not (egfx-browser--group-get gid)))
+          (let* ((u (or (buffer-local-value 'egfx-browser--url b) ""))
+                 (brand (cdr (egfx-browser--butler-brand-for-url u)))
+                 (grp (list :group-id gid
+                            :title (or brand "Group")
+                            :color (egfx-browser--next-group-color gid)
+                            :collapsed nil
+                            :auto-created t)))
+            (setq egfx-browser--tab-groups
+                  (append egfx-browser--tab-groups (list grp))))))))
   (egfx-browser--butler-prune-empty-groups))
 
 (defun egfx-browser--butler-reconcile-auto-stacks (&optional _trigger-buf parent-buf)
@@ -2651,16 +2743,21 @@ the `Earlier' drawer.  Returns `(SUSPENDED . ARCHIVED)'."
                   (when (string-empty-p (or egfx-browser--group-id ""))
                     (setq egfx-browser--group-id gid
                           changed t))))))))
-      ;; 2. Same-domain auto-stack: >= threshold ungrouped tabs sharing a domain.
+      ;; 2. Same-domain auto-stack: >= threshold non-manual tabs sharing a domain.
       (let ((by-domain (make-hash-table :test #'equal))
             (labels (make-hash-table :test #'equal)))
         (dolist (b tabs)
-          (let* ((u (buffer-local-value 'egfx-browser--url b))
-                 (pair (egfx-browser--butler-brand-for-url u)))
-            (when pair
-              (puthash (car pair) (cdr pair) labels)
-              (puthash (car pair) (append (gethash (car pair) by-domain) (list b))
-                       by-domain))))
+          (let* ((bgid (or (buffer-local-value 'egfx-browser--group-id b) ""))
+                 (bgrp (and (not (string-empty-p bgid))
+                            (egfx-browser--group-get bgid)))
+                 (manual-p (and bgrp (not (plist-get bgrp :auto-created)))))
+            (unless manual-p
+              (let* ((u (buffer-local-value 'egfx-browser--url b))
+                     (pair (egfx-browser--butler-brand-for-url u)))
+                (when pair
+                  (puthash (car pair) (cdr pair) labels)
+                  (puthash (car pair) (append (gethash (car pair) by-domain) (list b))
+                           by-domain))))))
         (maphash
          (lambda (dkey members)
            (when (>= (length members)
@@ -3194,6 +3291,19 @@ Switch `egfx-browser-tab-style' live to STYLE across all open tabs."
     style))
 (make-obsolete 'egfx-browser-tab-style-set 'egfx-browser-chrome-layout-set "0.8.0")
 
+(defun egfx-browser--sanitize-buffer-group-id (buf)
+  "Clear `egfx-browser--group-id' in BUF if its group is missing or disabled."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (let* ((gid (or egfx-browser--group-id ""))
+             (grp (and (not (string-empty-p gid))
+                       (egfx-browser--group-get gid))))
+        (when (and (not (string-empty-p gid))
+                   (or (null grp)
+                       (and (not egfx-browser-auto-stack)
+                            (plist-get grp :auto-created))))
+          (setq egfx-browser--group-id ""))))))
+
 (defun egfx-browser-undo-close ()
   "Reopen the most recently closed `egfx-browser' tab and return its buffer."
   (interactive)
@@ -3201,6 +3311,7 @@ Switch `egfx-browser-tab-style' live to STYLE across all open tabs."
     (user-error "No recently closed browser tabs"))
   (let* ((entry (pop egfx-browser--closed-tabs))
          (buf (egfx-browser--open-restored-tab entry nil)))
+    (egfx-browser--sanitize-buffer-group-id buf)
     (egfx-browser--tabs-refresh-buffer)
     (when (called-interactively-p 'any)
       (message "Reopened tab: %s" (or (plist-get entry :title) (plist-get entry :url))))
@@ -3215,6 +3326,7 @@ Switch `egfx-browser-tab-style' live to STYLE across all open tabs."
     (plist-put copy :tab-id nil)
     (plist-put copy :pinned nil)
     (let ((buf (egfx-browser--open-restored-tab copy nil)))
+      (egfx-browser--sanitize-buffer-group-id buf)
       (egfx-browser--tabs-refresh-buffer)
       buf)))
 

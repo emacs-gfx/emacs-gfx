@@ -8220,5 +8220,77 @@ loading percent, INPUT, PASS, CARET, and in-page Find across wide/narrow/fill."
           (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers t)))
           (egfx-browser--shell-teardown-if-idle))))))
 
+(ert-deftest egfx-browser-test-auto-stack-live-toggle-dissolves-auto-keeps-manual ()
+  "Setting `egfx-browser-auto-stack' to nil dissolves auto stacks in real time and across session restores while keeping manual groups."
+  (skip-unless (and (fboundp 'sqlite-available-p) (sqlite-available-p)))
+  (egfx-browser-test--with-profile
+    (let ((orig-auto-stack (default-value 'egfx-browser-auto-stack))
+          (egfx-browser-auto-stack-children-threshold 2)
+          (egfx-browser-auto-stack-domain-threshold 3)
+          (egfx-browser--tab-groups nil)
+          (egfx-browser--space-groups-cache (make-hash-table :test #'equal)))
+      (unwind-protect
+          (progn
+            (setq egfx-browser-auto-stack t)
+            (let* ((b1 (egfx-browser-open "https://bilibili.com/v/1"))
+                   (b2 (egfx-browser-open "https://bilibili.com/v/2"))
+                   (b3 (egfx-browser-open "https://bilibili.com/v/3"))
+                   (m1 (egfx-browser-open "https://bilibili.com/v/manual-pinned-topic"))
+                   (manual-grp (egfx-browser-group-create "Reading" (list m1)))
+                   (manual-gid (plist-get manual-grp :group-id))
+                   (auto-gid (buffer-local-value 'egfx-browser--group-id b1)))
+              (should (not (string-empty-p auto-gid)))
+              (should (plist-get (egfx-browser--group-get auto-gid) :auto-created))
+              (should (equal (buffer-local-value 'egfx-browser--group-id m1) manual-gid))
+              (should-not (plist-get (egfx-browser--group-get manual-gid) :auto-created))
+              ;; Persist while auto group exists on disk so we also test SQLite hydration later.
+              (egfx-browser--session-flush-now nil t)
+              (let ((saved-entries (egfx-browser--store-session-load "default")))
+                ;; 1. Live `(setq egfx-browser-auto-stack nil)' dissolves auto stacks immediately!
+                (setq egfx-browser-auto-stack nil)
+                (should-not (egfx-browser--group-get auto-gid))
+                (should (string-empty-p (buffer-local-value 'egfx-browser--group-id b1)))
+                (should (string-empty-p (buffer-local-value 'egfx-browser--group-id b2)))
+                (should (string-empty-p (buffer-local-value 'egfx-browser--group-id b3)))
+                ;; Manual group stays intact, and child links from manual group still inherit it.
+                (should (egfx-browser--group-get manual-gid))
+                (should (equal (buffer-local-value 'egfx-browser--group-id m1) manual-gid))
+                (let ((m-child (egfx-browser--open-with-options
+                                "https://emacs-china.org/t/2" :parent-buffer m1 :background t))
+                      (b-child (egfx-browser--open-with-options
+                                "https://bilibili.com/v/4" :parent-buffer b1 :background t)))
+                  (should (equal (buffer-local-value 'egfx-browser--group-id m-child) manual-gid))
+                  (should (string-empty-p (buffer-local-value 'egfx-browser--group-id b-child)))
+                  (kill-buffer b-child)
+                  (kill-buffer m-child))
+                ;; 2. Live `(setq egfx-browser-auto-stack t)' re-bundles open tabs immediately,
+                ;;    and `(customize-set-variable ...)' dissolves them again.
+                (setq egfx-browser-auto-stack t)
+                (let ((re-gid (buffer-local-value 'egfx-browser--group-id b1)))
+                  (should (not (string-empty-p re-gid)))
+                  (should (plist-get (egfx-browser--group-get re-gid) :auto-created)))
+                (customize-set-variable 'egfx-browser-auto-stack nil)
+                (should (string-empty-p (buffer-local-value 'egfx-browser--group-id b1)))
+                (should (egfx-browser--group-get manual-gid))
+                ;; 3. Simulate restoring old saved SQLite entries that carried `auto-gid'
+                ;;    while `egfx-browser-auto-stack' is nil: auto group stays dissolved!
+                (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers t)))
+                (setq egfx-browser--tab-groups
+                      (list (list :group-id auto-gid :title "Bilibili"
+                                  :color "#e5c07b" :collapsed nil :auto-created t)
+                            (list :group-id manual-gid :title "Reading"
+                                  :color "#61afef" :collapsed nil :auto-created nil)))
+                (let ((restored (egfx-browser--restore-session-entries saved-entries t)))
+                  (should (= (length restored) 4))
+                  (should-not (egfx-browser--group-get auto-gid))
+                  (should (egfx-browser--group-get manual-gid))
+                  (dolist (rb restored)
+                    (if (string-search "manual-pinned-topic" (buffer-local-value 'egfx-browser--url rb))
+                        (should (equal (buffer-local-value 'egfx-browser--group-id rb) manual-gid))
+                      (should (string-empty-p (buffer-local-value 'egfx-browser--group-id rb)))))))))
+        (let ((egfx-browser--auto-stack-syncing t))
+          (set-default 'egfx-browser-auto-stack orig-auto-stack))
+        (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers t)))))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here
