@@ -788,37 +788,19 @@ impl ManagedRemoteGateway {
             0
         };
         let mut cmd = Command::new("ssh");
-        cmd.args([
-            "-N",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "ServerAliveInterval=10",
-            "-o",
-            "ServerAliveCountMax=3",
-            "-D",
-            &format!("127.0.0.1:{ssh_socks}"),
-        ]);
-        if let Some(p) = self.ssh_port {
-            cmd.args(["-p", &p.to_string()]);
-        }
-        if ssh_rpc > 0 && !remote_broker_addr.is_empty() {
-            cmd.args([
-                "-L",
-                &format!("127.0.0.1:{ssh_rpc}:{remote_broker_addr}"),
-            ]);
-        }
-        cmd.arg(&self.ssh_target)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+        cmd.args(build_ssh_tunnel_args(
+            &self.ssh_target,
+            self.ssh_port,
+            ssh_socks,
+            ssh_rpc,
+            remote_broker_addr,
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动 SSH 隧道失败: {e}"))?;
 
@@ -826,6 +808,9 @@ impl ManagedRemoteGateway {
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
         let mut ready = false;
         while std::time::Instant::now() < deadline {
+            if let Ok(Some(exit_st)) = child.try_wait() {
+                return Err(format!("SSH 隧道启动即退出 ({exit_st})"));
+            }
             if TcpStream::connect(("127.0.0.1", ssh_socks)).await.is_ok() {
                 ready = true;
                 break;
@@ -1943,9 +1928,140 @@ print(json.dumps(out))
     serde_json::from_str::<Value>(last_line).map_err(|e| format!("解析远端引导 JSON 失败: {e}"))
 }
 
+fn build_ssh_tunnel_args(
+    ssh_target: &str,
+    ssh_port: Option<u16>,
+    ssh_socks: u16,
+    ssh_rpc: u16,
+    remote_broker_addr: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "-N".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+        "-o".to_string(),
+        "ExitOnForwardFailure=yes".to_string(),
+        // Keep the managed tunnel on its own dedicated connection so OpenSSH
+        // `ControlMaster auto` cannot mux onto an existing master socket and
+        // exit 0 immediately (which `try_wait()` would read as tunnel death).
+        "-o".to_string(),
+        "ControlMaster=no".to_string(),
+        "-o".to_string(),
+        "ControlPath=none".to_string(),
+        "-o".to_string(),
+        "ControlPersist=no".to_string(),
+        "-o".to_string(),
+        "ServerAliveInterval=10".to_string(),
+        "-o".to_string(),
+        "ServerAliveCountMax=3".to_string(),
+        "-D".to_string(),
+        format!("127.0.0.1:{ssh_socks}"),
+    ];
+    if let Some(p) = ssh_port {
+        args.push("-p".to_string());
+        args.push(p.to_string());
+    }
+    if ssh_rpc > 0 && !remote_broker_addr.is_empty() {
+        args.push("-L".to_string());
+        args.push(format!("127.0.0.1:{ssh_rpc}:{remote_broker_addr}"));
+    }
+    args.push(ssh_target.to_string());
+    args
+}
+
 #[cfg(test)]
 mod tests {
-    use super::EMBEDDED_PEER_AGENT_PY;
+    use super::{build_ssh_tunnel_args, EMBEDDED_PEER_AGENT_PY};
+
+    #[test]
+    fn ssh_tunnel_args_disable_control_master_and_include_forwards() {
+        let args = build_ssh_tunnel_args(
+            "user@example.com",
+            Some(2222),
+            63901,
+            63902,
+            "127.0.0.1:58170",
+        );
+        assert_eq!(args.first().map(String::as_str), Some("-N"));
+        assert_eq!(args.last().map(String::as_str), Some("user@example.com"));
+        for pair in [
+            ["-o", "BatchMode=yes"],
+            ["-o", "ExitOnForwardFailure=yes"],
+            ["-o", "ControlMaster=no"],
+            ["-o", "ControlPath=none"],
+            ["-o", "ControlPersist=no"],
+            ["-D", "127.0.0.1:63901"],
+            ["-p", "2222"],
+            ["-L", "127.0.0.1:63902:127.0.0.1:58170"],
+        ] {
+            assert!(
+                args.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1]),
+                "missing {:?} in {:?}",
+                pair,
+                args
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_tunnel_args_override_user_control_master_config_in_openssh() {
+        let tmp_cfg = std::env::temp_dir().join(format!(
+            "egfx-mesh-ssh-mux-test-{}.cfg",
+            std::process::id()
+        ));
+        let cfg_body = concat!(
+            "Host *\n",
+            "  ControlMaster auto\n",
+            "  ControlPath /tmp/egfx-mesh-test-mux-%r@%h-%p\n",
+            "  ControlPersist 600\n",
+        );
+        std::fs::write(&tmp_cfg, cfg_body).expect("write temp ssh config");
+        let tunnel_args = build_ssh_tunnel_args(
+            "example.com",
+            Some(2222),
+            63901,
+            63902,
+            "127.0.0.1:58170",
+        );
+        let output = std::process::Command::new("ssh")
+            .arg("-F")
+            .arg(&tmp_cfg)
+            .arg("-G")
+            .args(&tunnel_args)
+            .output();
+        let _ = std::fs::remove_file(&tmp_cfg);
+        let out = match output {
+            Ok(o) => o,
+            Err(_) => return,
+        };
+        assert!(
+            out.status.success(),
+            "ssh -G failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout
+                .lines()
+                .any(|l| matches!(l.trim(), "controlmaster false" | "controlmaster no")),
+            "expected disabled controlmaster in ssh -G output, got:\n{stdout}"
+        );
+        assert!(
+            !stdout.lines().any(|l| {
+                let t = l.trim();
+                t.starts_with("controlpath ") && t != "controlpath none"
+            }),
+            "expected controlpath to be disabled (none/omitted) in ssh -G output, got:\n{stdout}"
+        );
+        assert!(
+            stdout
+                .lines()
+                .any(|l| matches!(l.trim(), "controlpersist no" | "controlpersist false")),
+            "expected disabled controlpersist in ssh -G output, got:\n{stdout}"
+        );
+    }
 
     #[test]
     fn peer_agent_py_declares_future_annotations_for_python38() {

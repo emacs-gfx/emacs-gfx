@@ -119,6 +119,61 @@
       ('hbar "hbar")
       (_     "box"))))
 
+(defun egfx-mesh-term--font-rescale (family)
+  "Return scale multiplier for FAMILY from `face-font-rescale-alist', or nil."
+  (when (and (stringp family) (not (string-empty-p family))
+             (boundp 'face-font-rescale-alist)
+             (listp face-font-rescale-alist))
+    (cl-loop for (pat . val) in face-font-rescale-alist
+             when (and (numberp val) (> val 0.25) (<= val 4.0)
+                       (cond
+                        ((stringp pat) (string-match-p pat family))
+                        ((fontp pat)
+                         (let ((pf (font-get pat :family)))
+                           (and pf (string-equal-ignore-case (format "%s" pf) family))))
+                        (t nil)))
+             return (float val))))
+
+(defun egfx-mesh-term--format-font-entry (family)
+  "Format FAMILY with optional `@scale' suffix from `face-font-rescale-alist'."
+  (let ((sc (egfx-mesh-term--font-rescale family)))
+    (if (and sc (> (abs (- sc 1.0)) 0.005))
+        (format "%s@%.3f" family sc)
+      family)))
+
+(defun egfx-mesh-term--probe-font-family (sample)
+  "Return Emacs fontset family for SAMPLE string on current frame, or nil."
+  (when (fboundp 'font-at)
+    (let* ((fn (ignore-errors (font-at 0 nil sample)))
+           (cf (and fn (font-get fn :family)))
+           (s (and cf (format "%s" cf))))
+      (when (and (stringp s) (not (string-empty-p s))
+                 (not (member s '("unspecified" ""))))
+        (substring-no-properties s)))))
+
+(defun egfx-mesh-term--font-stack (&optional frame)
+  "Build `Primary, CJK@s1, Symbol@s2, Emoji@s3' font stack string for FRAME.
+Forwards Emacs fontset fallbacks and `face-font-rescale-alist' to `egfx-term'."
+  (let* ((f (or frame (selected-frame)))
+         (fam-base (let ((fm (face-attribute 'default :family f t)))
+                     (if (and (stringp fm) (not (member fm '("unspecified" ""))))
+                         fm
+                       "Menlo")))
+         (seen (list fam-base))
+         (entries (list (egfx-mesh-term--format-font-entry fam-base))))
+    (when (display-graphic-p f)
+      (dolist (samples '(("中") ("✦" "●" "❯" "★") ("🚀")))
+        (let ((picked nil))
+          (dolist (sample samples)
+            (unless picked
+              (let ((cand (egfx-mesh-term--probe-font-family sample)))
+                (when (and cand (not (member cand seen)))
+                  (setq picked cand)))))
+          (when picked
+            (push picked seen)
+            (push (egfx-mesh-term--format-font-entry picked) entries)))))
+    (mapconcat #'identity (nreverse entries) ",")))
+
 (defun egfx-mesh-term--sync-theme (&optional buf)
   "Synchronize terminal GPU palette and buffer background to active Emacs theme.
 Returns resolved background `#RRGGBB' hex string."
@@ -140,19 +195,7 @@ Returns resolved background `#RRGGBB' hex string."
                     (or (and (facep 'cursor) (face-attribute 'cursor :background f t))
                         (and (facep 'link) (face-attribute 'link :foreground f t)))
                     (if dark-p "#5B8AF5" "#0969DA")))
-               (fam-base (let ((fm (face-attribute 'default :family f t)))
-                           (if (and (stringp fm) (not (member fm '("unspecified" ""))))
-                               fm
-                             "Menlo")))
-               (cjk-fam (when (and (display-graphic-p f) (fboundp 'font-at))
-                          (let* ((fn (ignore-errors (font-at 0 nil "中")))
-                                 (cf (and fn (font-get fn :family))))
-                            (and cf (format "%s" cf)))))
-               (fam (if (and (stringp cjk-fam)
-                             (not (string-empty-p cjk-fam))
-                             (not (equal cjk-fam fam-base)))
-                        (format "%s,%s" fam-base cjk-fam)
-                      fam-base))
+               (fam (egfx-mesh-term--font-stack f))
                (cstyle (egfx-mesh-term--emacs-cursor-style))
                (ht (face-attribute 'default :height f t))
                (px (cond

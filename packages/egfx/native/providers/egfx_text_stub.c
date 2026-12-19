@@ -15,14 +15,25 @@ egfx_text_measure (const char *utf8, float size_px, const char *family,
 }
 
 bool
+egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
+                           const char *family, uint32_t flags, const float *fg_rgb,
+                           uint8_t **out_rgba, int *out_w, int *out_h,
+                           bool *out_is_color,
+                           egfx_text_glyph_metrics_t *out_metrics)
+{
+	(void) utf8; (void) size_px; (void) scale; (void) family; (void) flags; (void) fg_rgb;
+	(void) out_rgba; (void) out_w; (void) out_h; (void) out_is_color; (void) out_metrics;
+	return false;
+}
+
+bool
 egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
                         const char *family, uint32_t flags, const float *fg_rgb,
                         uint8_t **out_rgba, int *out_w, int *out_h,
                         bool *out_is_color)
 {
-	(void) utf8; (void) size_px; (void) scale; (void) family; (void) flags; (void) fg_rgb;
-	(void) out_rgba; (void) out_w; (void) out_h; (void) out_is_color;
-	return false;
+	return egfx_text_rasterize_glyph(utf8, size_px, scale, family, flags, fg_rgb,
+	                                 out_rgba, out_w, out_h, out_is_color, NULL);
 }
 
 bool

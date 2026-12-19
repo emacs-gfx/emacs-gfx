@@ -67,12 +67,14 @@ typedef HRESULT (WINAPI *pfn_d2d1_create_factory)(
 	D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS *, void **);
 
 struct w32_fmt_entry_t {
-	char family_key[192];
+	char family_key[EGFX_FONT_SPEC_CAP];
 	float size_px;
 	uint32_t flags;
 	WCHAR secondary[128];
+	WCHAR symbol[128];
 	float primary_scale;
 	float secondary_scale;
+	float symbol_scale;
 	IDWriteTextFormat *fmt;
 	uint64_t lru;
 };
@@ -306,6 +308,13 @@ w32_is_cjk_bmp (WCHAR ch)
 		|| (ch >= 0xFF00u && ch <= 0xFFEFu);
 }
 
+static bool
+w32_is_symbol_bmp (WCHAR ch)
+{
+	return (ch >= 0x2000u && ch <= 0x27BFu)
+		|| (ch >= 0x2900u && ch <= 0x2BFFu);
+}
+
 static w32_fmt_entry_t *
 w32_get_cached_format_locked (const char *family, float sz, uint32_t flags)
 {
@@ -380,6 +389,7 @@ w32_get_cached_format_locked (const char *family, float sz, uint32_t flags)
 
 	WCHAR secondary[128] = { 0 };
 	float secondary_scale = 1.0f;
+	int secondary_idx = -1;
 	for (int i = (primary_idx >= 0 ? primary_idx + 1 : 1); i < nstack; i++) {
 		WCHAR cand[128] = { 0 };
 		w32_resolve_font_entry(stack[i].name, cand, 128);
@@ -387,7 +397,23 @@ w32_get_cached_format_locked (const char *family, float sz, uint32_t flags)
 			wcsncpy(secondary, cand, 127);
 			secondary[127] = L'\0';
 			secondary_scale = stack[i].scale;
+			secondary_idx = i;
 			break;
+		}
+	}
+
+	WCHAR symbol[128] = { 0 };
+	float symbol_scale = 1.0f;
+	if (secondary_idx >= 0) {
+		for (int i = secondary_idx + 1; i < nstack; i++) {
+			WCHAR cand[128] = { 0 };
+			w32_resolve_font_entry(stack[i].name, cand, 128);
+			if (cand[0] && (!sys_coll || w32_family_exists(sys_coll, cand))) {
+				wcsncpy(symbol, cand, 127);
+				symbol[127] = L'\0';
+				symbol_scale = stack[i].scale;
+				break;
+			}
 		}
 	}
 
@@ -419,8 +445,11 @@ w32_get_cached_format_locked (const char *family, float sz, uint32_t flags)
 	dst->flags = style_flags;
 	wcsncpy(dst->secondary, secondary, 127);
 	dst->secondary[127] = L'\0';
+	wcsncpy(dst->symbol, symbol, 127);
+	dst->symbol[127] = L'\0';
 	dst->primary_scale = primary_scale;
 	dst->secondary_scale = secondary_scale;
+	dst->symbol_scale = symbol_scale;
 	dst->fmt = fmt;
 	dst->lru = tick;
 	return dst;
@@ -446,10 +475,10 @@ w32_create_layout_locked (const char *utf8, float size_px,
 	IDWriteTextLayout *layout = NULL;
 	HRESULT hr = g_w32.dwrite->CreateTextLayout(wstr, wlen, fe->fmt, 100000.0f, 10000.0f, &layout);
 
-	if (SUCCEEDED(hr) && layout && fe->secondary[0]) {
+	if (SUCCEEDED(hr) && layout && (fe->secondary[0] || fe->symbol[0])) {
 		UINT32 i = 0;
 		while (i < wlen) {
-			if (w32_is_cjk_bmp(wstr[i])) {
+			if (fe->secondary[0] && w32_is_cjk_bmp(wstr[i])) {
 				UINT32 start = i;
 				while (i < wlen && w32_is_cjk_bmp(wstr[i]))
 					i++;
@@ -457,6 +486,16 @@ w32_create_layout_locked (const char *utf8, float size_px,
 				layout->SetFontFamilyName(fe->secondary, range);
 				if (fabsf(fe->secondary_scale - fe->primary_scale) > 0.01f)
 					layout->SetFontSize(sz * fe->secondary_scale, range);
+			} else if (fe->symbol[0] && w32_is_symbol_bmp(wstr[i])
+			           && (i + 1 >= wlen || wstr[i + 1] != 0xFE0Fu)) {
+				UINT32 start = i;
+				while (i < wlen && w32_is_symbol_bmp(wstr[i])
+				       && (i + 1 >= wlen || wstr[i + 1] != 0xFE0Fu))
+					i++;
+				DWRITE_TEXT_RANGE range = { start, i - start };
+				layout->SetFontFamilyName(fe->symbol, range);
+				if (fabsf(fe->symbol_scale - fe->primary_scale) > 0.01f)
+					layout->SetFontSize(sz * fe->symbol_scale, range);
 			} else {
 				i++;
 			}
@@ -576,14 +615,16 @@ egfx_text_measure (const char *utf8, float size_px, const char *family,
 }
 
 extern "C" bool
-egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
-                        const char *family, uint32_t flags, const float *fg_rgb,
-                        uint8_t **out_rgba, int *out_w, int *out_h,
-                        bool *out_is_color)
+egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
+                           const char *family, uint32_t flags, const float *fg_rgb,
+                           uint8_t **out_rgba, int *out_w, int *out_h,
+                           bool *out_is_color,
+                           egfx_text_glyph_metrics_t *out_metrics)
 {
 	if (!utf8 || !utf8[0] || !out_rgba || !out_w || !out_h)
 		return false;
 	if (out_is_color) *out_is_color = false;
+	if (out_metrics) memset(out_metrics, 0, sizeof *out_metrics);
 	float phys_sz = size_px * (scale > 0.25f ? scale : 1.0f);
 
 	InitOnceExecuteOnce(&g_w32_once, w32_dwrite_once_init, NULL, NULL);
@@ -613,17 +654,25 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
 		return false;
 	}
 
+	DWRITE_OVERHANG_METRICS ohm;
+	memset(&ohm, 0, sizeof ohm);
+	layout->GetOverhangMetrics(&ohm);
+
 	float typo_w = tm.widthIncludingTrailingWhitespace > tm.width
 		? tm.widthIncludingTrailingWhitespace : tm.width;
 	float typo_h = tm.height > 0.0f ? tm.height : phys_sz;
 	float left_extra = tm.left < 0.0f ? -tm.left : 0.0f;
+	if (ohm.left > left_extra) left_extra = ohm.left;
+	float top_extra = ohm.top > 0.0f ? ohm.top : 0.0f;
+	float bot_extra = ohm.bottom > 0.0f ? ohm.bottom : 0.0f;
 	float asc = (lc > 0 && lm.baseline > 0.0f) ? lm.baseline : (typo_h * 0.80f);
 	float dsc = typo_h > asc ? (typo_h - asc) : 0.0f;
 
 	const float pad = 2.0f;
 	float ox = floorf(pad + left_extra + 0.5f);
+	float oy = floorf(pad + top_extra + 0.5f);
 	int w = (int) ceilf(ox + typo_w + pad);
-	int h = (int) ceilf(typo_h + pad * 2.0f);
+	int h = (int) ceilf(oy + typo_h + bot_extra + pad);
 	if (w < 1) w = 1;
 	if (h < 1) h = 1;
 	if (w > 2044) w = 2044;
@@ -655,18 +704,18 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
 		? g_w32.render_params_1x : g_w32.render_params_hi;
 	if (rp)
 		rt->SetTextRenderingParams(rp);
-	D2D1_POINT_2F origin = { ox, pad };
+	D2D1_POINT_2F origin = { ox, oy };
 	rt->DrawTextLayout(origin, layout, brush, EGFX_D2D1_DRAW_TEXT_ENABLE_COLOR_FONT);
 
 	float thick = phys_sz >= 24.0f ? 2.0f : 1.0f;
 	if (flags & EGFX_TEXT_UNDERLINE) {
-		float uy = floorf(pad + asc + fmaxf(1.5f, dsc * 0.45f) + 0.5f);
+		float uy = floorf(oy + asc + fmaxf(1.5f, dsc * 0.45f) + 0.5f);
 		if (uy + thick > (float) h) uy = fmaxf(0.0f, (float) h - thick);
 		D2D1_RECT_F ur = { ox, uy, ox + typo_w, uy + thick };
 		rt->FillRectangle(&ur, brush);
 	}
 	if (flags & EGFX_TEXT_STRIKE) {
-		float sy = floorf(pad + asc - asc * 0.34f + 0.5f);
+		float sy = floorf(oy + asc - asc * 0.34f + 0.5f);
 		D2D1_RECT_F sr = { ox, sy, ox + typo_w, sy + thick };
 		rt->FillRectangle(&sr, brush);
 	}
@@ -703,7 +752,22 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
 	*out_rgba = buf;
 	*out_w = w;
 	*out_h = h;
+	if (out_metrics) {
+		out_metrics->baseline_from_top_px = oy + asc;
+		out_metrics->left_origin_px = ox;
+		out_metrics->advance_px = typo_w;
+	}
 	return true;
+}
+
+extern "C" bool
+egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
+                        const char *family, uint32_t flags, const float *fg_rgb,
+                        uint8_t **out_rgba, int *out_w, int *out_h,
+                        bool *out_is_color)
+{
+	return egfx_text_rasterize_glyph(utf8, size_px, scale, family, flags, fg_rgb,
+	                                 out_rgba, out_w, out_h, out_is_color, NULL);
 }
 
 extern "C" bool

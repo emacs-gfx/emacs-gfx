@@ -330,6 +330,9 @@ Prevents side-by-side Emacs code + browser splits from squeezing web pages.
 (defvar egfx-browser--modal-scrim-canvas nil
   "Reusable transparent GPU backdrop scrim dimmed beneath centered modals.")
 
+(defconst egfx-browser--modal-scrim-buffer-name " *egfx-browser-scrim*"
+  "Canonical internal buffer name hosting the singleton modal backdrop scrim.")
+
 (defvar egfx-browser--modal-scrim-buffer nil
   "Internal hidden buffer hosting `egfx-browser--modal-scrim-canvas'.")
 
@@ -4088,13 +4091,15 @@ clicks on visible tabs (0.0px layout jitter)."
       (ignore-errors (kill-buffer egfx-browser--shell-buffer)))
     (setq egfx-browser--shell-buffer nil)))
 
-(add-hook 'window-size-change-functions
-          (lambda (_frame)
-            (when (and (fboundp 'egfx-browser--all-buffers)
-                       (egfx-browser--all-buffers))
-              (egfx-browser--shell-sync)
-              (when (fboundp 'egfx-browser--modal-scrim-sync)
-                (egfx-browser--modal-scrim-sync)))))
+(defun egfx-browser--on-window-size-change (_frame)
+  "Keep browser shell chrome and modal backdrop scrim synced across resizes."
+  (when (and (fboundp 'egfx-browser--all-buffers)
+             (egfx-browser--all-buffers))
+    (egfx-browser--shell-sync)
+    (when (fboundp 'egfx-browser--modal-scrim-sync)
+      (egfx-browser--modal-scrim-sync))))
+
+(add-hook 'window-size-change-functions #'egfx-browser--on-window-size-change)
 
 ;; ---------------------------------------------------------------------------
 ;; Unified GPU Modal Backdrop Scrim & Soft Elevation Shadow
@@ -4223,10 +4228,14 @@ before `egfx--detect-child-frame-occlusion' can punch its hole."
       (ignore-errors (egfx-scene-apply cv ops)))))
 
 (defun egfx-browser--modal-scrim-ensure ()
-  "Ensure the reusable GPU modal backdrop scrim canvas exists and return it."
+  "Ensure the reusable GPU modal backdrop scrim canvas exists and return it.
+Enforces a strict singleton by killing any lingering scrim helper buffer
+(and therefore any orphan GPU surfaces attached to it via
+`egfx--hook-kill-buffer') before allocating a replacement canvas."
   (if (egfx-live-p egfx-browser--modal-scrim-canvas)
       egfx-browser--modal-scrim-canvas
-    (let ((sbuf (get-buffer-create " *egfx-browser-scrim*")))
+    (egfx-browser--modal-scrim-teardown)
+    (let ((sbuf (get-buffer-create egfx-browser--modal-scrim-buffer-name)))
       (with-current-buffer sbuf
         (setq-local mode-line-format nil
                     header-line-format nil
@@ -4297,6 +4306,9 @@ modal child frame calls `make-frame-visible' in the same synchronous turn."
   (setq egfx-browser--modal-scrim-canvas nil)
   (when (buffer-live-p egfx-browser--modal-scrim-buffer)
     (ignore-errors (kill-buffer egfx-browser--modal-scrim-buffer)))
+  (when-let* ((orphan (get-buffer egfx-browser--modal-scrim-buffer-name)))
+    (when (buffer-live-p orphan)
+      (ignore-errors (kill-buffer orphan))))
   (setq egfx-browser--modal-scrim-buffer nil))
 
 ;; ---------------------------------------------------------------------------
@@ -5308,11 +5320,11 @@ SECTION is one of `all', `tabs', `bookmarks', `history', `downloads', `memory'."
             (egaf-focus app 'omni-search-input)
             (when (and edit-url (not (string-empty-p init-q)))
               (egaf-dispatch-key app "s-a"))
+            (make-frame-visible egfx-browser--omni-frame)
             (when (egfx-available-p 'native-gpu parent)
               (egfx-browser--modal-scrim-paint
                (egfx-browser--modal-scrim-ensure)
                (egfx-browser--modal-scrim-active-target)))
-            (make-frame-visible egfx-browser--omni-frame)
             (egfx-browser--modal-enforce-closed-frames)
             (select-frame parent)
             (when (window-live-p win)
@@ -5620,11 +5632,11 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
             (egaf-set app :buffer-fn buffer-fn)
             (egaf-update app :rev #'1+)
             (egaf-refresh app))
+          (make-frame-visible egfx-browser--info-egaf-frame)
           (when (egfx-available-p 'native-gpu parent)
             (egfx-browser--modal-scrim-paint
              (egfx-browser--modal-scrim-ensure)
              (egfx-browser--modal-scrim-active-target)))
-          (make-frame-visible egfx-browser--info-egaf-frame)
           (egfx-browser--modal-enforce-closed-frames)
           (select-frame parent)
           (when (window-live-p win) (select-window win)))
@@ -6595,6 +6607,10 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
               (egaf-update egfx-browser--cmd-egaf-app :rev #'1+)
               (egfx-browser--cmd-egaf-sync-geometry target nil))
             (make-frame-visible egfx-browser--cmd-egaf-frame)
+            (when (egfx-available-p 'native-gpu parent)
+              (egfx-browser--modal-scrim-paint
+               (egfx-browser--modal-scrim-ensure)
+               (egfx-browser--modal-scrim-active-target)))
             (egfx-browser--modal-enforce-closed-frames)
             (select-frame parent)
             (when (window-live-p win) (select-window win)))

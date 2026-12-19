@@ -8292,5 +8292,31 @@ loading percent, INPUT, PASS, CARET, and in-page Find across wide/narrow/fill."
           (set-default 'egfx-browser-auto-stack orig-auto-stack))
         (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers t)))))))
 
+(ert-deftest egfx-browser-test-modal-scrim-enforces-singleton-and-cleans-orphans ()
+  "Ensure `egfx-browser--modal-scrim-ensure' kills any orphan scrim surface
+attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
+  (let ((egfx-browser--force-egaf-shell nil))
+    (unwind-protect
+        (progn
+          (egfx-browser--modal-scrim-teardown)
+          ;; Simulate an orphan scrim canvas lingering on the helper buffer while
+          ;; `egfx-browser--modal-scrim-canvas' was cleared or never assigned.
+          (let* ((obuf (get-buffer-create egfx-browser--modal-scrim-buffer-name))
+                 (orphan (egfx-canvas
+                          :in (list :buffer obuf :rect-fn #'egfx-browser--modal-scrim-rect)
+                          :backend 'mock
+                          :transparent t
+                          :width 600 :height 400)))
+            (should (egfx-live-p orphan))
+            (setq egfx-browser--modal-scrim-canvas nil
+                  egfx-browser--modal-scrim-buffer nil)
+            (let ((egfx-browser--force-egaf-shell t))
+              (let ((fresh (egfx-browser--modal-scrim-ensure)))
+                (should (egfx-live-p fresh))
+                (should-not (eq fresh orphan))
+                ;; The orphan attached to the old helper buffer must be closed!
+                (should-not (egfx-live-p orphan))))))
+      (egfx-browser--modal-scrim-teardown))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

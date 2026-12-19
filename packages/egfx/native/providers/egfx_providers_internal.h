@@ -34,6 +34,7 @@ static inline void egfx_pmutex_unlock (egfx_pmutex_t *m)  { pthread_mutex_unlock
 
 #define EGFX_FONT_STACK_MAX   8
 #define EGFX_FONT_NAME_CAP    128
+#define EGFX_FONT_SPEC_CAP    512
 #define EGFX_IMAGE_MAX_DIM    2048
 #define EGFX_IMAGE_HARD_LIMIT 4096
 
@@ -112,6 +113,19 @@ bool egfx_text_measure (const char *utf8, float size_px, const char *family,
    non-NULL, renders monochrome glyphs in `fg_rgb' alongside native color
    glyphs and emits premultiplied RGBA8 with `*out_is_color = true'.
    Caller frees `*out_rgba'. */
+typedef struct {
+	float baseline_from_top_px; /* physical px from bitmap top to text baseline */
+	float left_origin_px;       /* physical px from bitmap left to pen origin x=0 */
+	float advance_px;           /* physical px typographic advance width */
+} egfx_text_glyph_metrics_t;
+
+bool egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
+                                const char *family, uint32_t flags,
+                                const float *fg_rgb,
+                                uint8_t **out_rgba, int *out_w, int *out_h,
+                                bool *out_is_color,
+                                egfx_text_glyph_metrics_t *out_metrics);
+
 bool egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
                              const char *family, uint32_t flags,
                              const float *fg_rgb,

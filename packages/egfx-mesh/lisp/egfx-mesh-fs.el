@@ -17,6 +17,7 @@
 (require 'cl-lib)
 (require 'dired)
 (require 'ediff)
+(require 'files-x)
 (require 'subr-x)
 (require 'egfx-mesh-client)
 

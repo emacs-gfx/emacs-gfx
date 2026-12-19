@@ -1336,13 +1336,19 @@ by NATIVE-RENDERER."
                                   (funcall (egfx-canvas-on-native-event cv)
                                            '(:type closed))))
                               (egfx-close cv)))))
-    (setf (egfx-canvas-surface cv) surf)
-    (when owned-ov
-      (setf (egfx-surface-owned-overlay surf) owned-ov))
-    (push cv egfx--canvases)
-    (when anchor
-      (egfx--attach surf anchor))
-    cv))
+    (let ((ok nil))
+      (unwind-protect
+          (progn
+            (setf (egfx-canvas-surface cv) surf)
+            (when owned-ov
+              (setf (egfx-surface-owned-overlay surf) owned-ov))
+            (push cv egfx--canvases)
+            (when anchor
+              (egfx--attach surf anchor))
+            (setq ok t)
+            cv)
+        (unless ok
+          (ignore-errors (egfx-close cv)))))))
 
 (defun egfx-live-p (canvas)
   "Return non-nil when CANVAS is a live `egfx-canvas'."

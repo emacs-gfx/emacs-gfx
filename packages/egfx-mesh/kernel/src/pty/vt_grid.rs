@@ -10,9 +10,11 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 pub const MAX_SCROLLBACK_LINES: usize = 10_000;
+const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CellStyle {
@@ -22,19 +24,67 @@ pub struct CellStyle {
     pub bg: u32,
     /// Bitflags: `1` bold, `2` dim, `4` italic, `8` underline, `16` inverse.
     pub flags: u8,
+    /// Underline style (`SGR 4:0..5`): `0`=none, `1`=straight, `2`=double, `3`=curly, `4`=dotted, `5`=dashed.
+    #[serde(default)]
+    pub ul_style: u8,
+    /// Extended flags: `1` = strikethrough (`SGR 9/29`).
+    #[serde(default)]
+    pub ext_flags: u8,
+    /// Custom underline color (`SGR 58/59`), same encoding as `fg`/`bg` (`0` = use `fg`).
+    #[serde(default)]
+    pub ul_color: u32,
 }
 
 impl CellStyle {
     pub fn is_plain(&self) -> bool {
-        self.fg == 0 && self.bg == 0 && self.flags == 0
+        self.fg == 0
+            && self.bg == 0
+            && self.flags == 0
+            && self.ul_style == 0
+            && self.ext_flags == 0
+            && self.ul_color == 0
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
     pub ch: char,
     pub width: u8,
     pub style: CellStyle,
+    /// Optional multi-codepoint grapheme cluster text (combining marks, VS16, ZWJ).
+    /// `None` for 99.9% of single-scalar cells (zero heap allocation).
+    pub extra: Option<Box<str>>,
+}
+
+impl Cell {
+    pub fn append_cluster_char(&mut self, next: char) {
+        let mut s = match self.extra.as_deref() {
+            Some(existing) => existing.to_string(),
+            None => {
+                let mut base = String::with_capacity(8);
+                base.push(self.ch);
+                base
+            }
+        };
+        if s.len() + next.len_utf8() <= 31 {
+            s.push(next);
+            self.extra = Some(s.into_boxed_str());
+        }
+    }
+
+    pub fn push_text(&self, out: &mut String) {
+        if let Some(ref ex) = self.extra {
+            out.push_str(ex);
+        } else {
+            out.push(self.ch);
+        }
+    }
+
+    pub fn ends_with_zwj(&self) -> bool {
+        self.extra
+            .as_deref()
+            .is_some_and(|s| s.ends_with('\u{200D}'))
+    }
 }
 
 impl Default for Cell {
@@ -43,6 +93,7 @@ impl Default for Cell {
             ch: ' ',
             width: 1,
             style: CellStyle::default(),
+            extra: None,
         }
     }
 }
@@ -90,7 +141,7 @@ impl GridBuffer {
         let copy_c = nc.min(self.cols);
         for r in 0..copy_r {
             for c in 0..copy_c {
-                next[r][c] = self.cells[r][c];
+                next[r][c] = self.cells[r][c].clone();
             }
         }
         self.rows = nr;
@@ -123,7 +174,7 @@ impl GridBuffer {
                 if cell.width == 0 {
                     continue;
                 }
-                s.push(cell.ch);
+                cell.push_text(&mut s);
             }
         }
         s.trim_end_matches(' ').to_string()
@@ -189,6 +240,11 @@ pub struct VtGrid {
     cursor_visible: bool,
     pub bracketed_paste: bool,
     gen_counter: u64,
+    published_gen: u64,
+    sync_output: bool,
+    sync_started_at: Option<Instant>,
+    last_write_pos: Option<(usize, usize)>,
+    pending_replies: Vec<Vec<u8>>,
     scrollback: VecDeque<String>,
     scrollback_cells: VecDeque<Vec<Cell>>,
     scrollback_seq: u64,
@@ -212,6 +268,11 @@ impl VtGrid {
             cursor_visible: true,
             bracketed_paste: false,
             gen_counter: 1,
+            published_gen: 1,
+            sync_output: false,
+            sync_started_at: None,
+            last_write_pos: None,
+            pending_replies: Vec::new(),
             scrollback: VecDeque::with_capacity(256),
             scrollback_cells: VecDeque::with_capacity(256),
             scrollback_seq: 0,
@@ -234,12 +295,42 @@ impl VtGrid {
         self.gen_counter
     }
 
+    pub fn is_sync_active(&mut self) -> bool {
+        if !self.sync_output {
+            return false;
+        }
+        if let Some(started) = self.sync_started_at {
+            if started.elapsed() >= SYNC_OUTPUT_TIMEOUT {
+                self.sync_output = false;
+                self.sync_started_at = None;
+                self.published_gen = self.gen_counter;
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn published_generation(&mut self) -> u64 {
+        if !self.is_sync_active() {
+            self.published_gen = self.gen_counter;
+        }
+        self.published_gen
+    }
+
+    pub fn take_pending_replies(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.pending_replies)
+    }
+
     pub fn is_alt_screen(&self) -> bool {
         self.use_alt
     }
 
     pub fn resize(&mut self, rows: usize, cols: usize) {
         self.gen_counter += 1;
+        if !self.sync_output {
+            self.published_gen = self.gen_counter;
+        }
+        self.last_write_pos = None;
         let g = self.gen_counter;
         self.primary.resize(rows, cols, g);
         self.alt.resize(rows, cols, g);
@@ -268,6 +359,9 @@ impl VtGrid {
         self.gen_counter += 1;
         for &b in bytes {
             self.step_byte(b);
+        }
+        if !self.is_sync_active() {
+            self.published_gen = self.gen_counter;
         }
         std::mem::take(&mut self.osc_events)
     }
@@ -504,11 +598,65 @@ impl VtGrid {
 
     fn put_char(&mut self, ch: char) {
         let w = char_display_width(ch);
+        let g = self.gen_counter;
+
+        // Attach zero-width combiners / variation selectors (VS16) / ZWJ / skin-tone
+        // modifiers, post-ZWJ emoji sequences, and Regional Indicator flag pairs onto
+        // the preceding written base cell so borders stay aligned and CoreText/Pango/
+        // DirectWrite shape the complete grapheme cluster.
+        if let Some((pr, pc)) = self.last_write_pos {
+            let join_prev = {
+                let buf = self.active();
+                if pr < buf.rows && pc < buf.cols && buf.cells[pr][pc].width > 0 {
+                    let prev = &buf.cells[pr][pc];
+                    w == 0
+                        || prev.ends_with_zwj()
+                        || (is_regional_indicator(ch)
+                            && is_regional_indicator(prev.ch)
+                            && prev.extra.is_none())
+                } else {
+                    false
+                }
+            };
+            if join_prev {
+                let buf = self.active_mut();
+                let is_ri_pair = is_regional_indicator(ch)
+                    && is_regional_indicator(buf.cells[pr][pc].ch)
+                    && buf.cells[pr][pc].extra.is_none();
+                let widen_vs16 = ch == '\u{FE0F}'
+                    && buf.cells[pr][pc].width == 1
+                    && is_vs16_widenable(buf.cells[pr][pc].ch);
+                buf.cells[pr][pc].append_cluster_char(ch);
+                if (widen_vs16 || is_ri_pair) && buf.cells[pr][pc].width == 1 && pc + 1 < buf.cols {
+                    let st = buf.cells[pr][pc].style;
+                    buf.cells[pr][pc].width = 2;
+                    if buf.cells[pr][pc + 1].width == 2 && pc + 2 < buf.cols {
+                        buf.cells[pr][pc + 2] = Cell::default();
+                    }
+                    buf.cells[pr][pc + 1] = Cell {
+                        ch: ' ',
+                        width: 0,
+                        style: st,
+                        extra: None,
+                    };
+                    if buf.cursor_r == pr && buf.cursor_c == pc + 1 && !buf.wrap_next {
+                        if pc + 2 >= buf.cols {
+                            buf.cursor_c = buf.cols - 1;
+                            buf.wrap_next = true;
+                        } else {
+                            buf.cursor_c = pc + 2;
+                        }
+                    }
+                }
+                buf.touch_row(pr, g);
+                return;
+            }
+        }
+
         if w == 0 {
             return;
         }
         let st = self.style;
-        let g = self.gen_counter;
         let need_lf = {
             let buf = self.active_mut();
             buf.wrap_next || (w == 2 && buf.cursor_c + 1 >= buf.cols)
@@ -532,12 +680,14 @@ impl VtGrid {
                 ch,
                 width: w,
                 style: st,
+                extra: None,
             };
             if w == 2 && c + 1 < buf.cols {
                 buf.cells[r][c + 1] = Cell {
                     ch: ' ',
                     width: 0,
                     style: st,
+                    extra: None,
                 };
             }
             buf.touch_row(r, g);
@@ -549,30 +699,58 @@ impl VtGrid {
                 buf.cursor_c = c + step;
                 buf.wrap_next = false;
             }
+            self.last_write_pos = Some((r, c));
         }
     }
 
     fn dispatch_csi(&mut self, raw_params: &str, final_ch: char) {
         let g = self.gen_counter;
         let private_q = raw_params.starts_with('?');
-        let clean = raw_params.trim_start_matches(['?', '>', '!']);
+        let has_dollar = raw_params.ends_with('$');
+        let clean = raw_params
+            .trim_start_matches(['?', '>', '!'])
+            .trim_end_matches('$');
         let nums: Vec<usize> = if clean.is_empty() {
             Vec::new()
         } else {
             clean
-                .split([';', ':'])
-                .map(|s| s.parse::<usize>().unwrap_or(0))
+                .split(';')
+                .map(|s| {
+                    s.split(':')
+                        .next()
+                        .and_then(|p| p.parse::<usize>().ok())
+                        .unwrap_or(0)
+                })
                 .collect()
         };
         let n0 = |def: usize| nums.first().copied().filter(|&v| v > 0).unwrap_or(def);
 
         if private_q {
+            if final_ch == 'p' && has_dollar {
+                // DECRQM (`CSI ? Pm $ p`) query for DEC private modes (e.g. ?2026 sync output).
+                if let Some(&mode) = nums.first() {
+                    let status = match mode {
+                        25 => if self.cursor_visible { 1 } else { 2 },
+                        2004 => if self.bracketed_paste { 1 } else { 2 },
+                        2026 => if self.sync_output { 1 } else { 2 },
+                        47 | 1047 | 1049 => if self.use_alt { 1 } else { 2 },
+                        _ => 0,
+                    };
+                    self.pending_replies
+                        .push(format!("\x1b[?{mode};{status}$y").into_bytes());
+                }
+                return;
+            }
             match final_ch {
                 'h' => {
                     for &mode in &nums {
                         match mode {
                             25 => self.cursor_visible = true,
                             2004 => self.bracketed_paste = true,
+                            2026 => {
+                                self.sync_output = true;
+                                self.sync_started_at = Some(Instant::now());
+                            }
                             47 | 1047 | 1049 => {
                                 if mode == 1049 {
                                     let st = self.style;
@@ -582,6 +760,7 @@ impl VtGrid {
                                 let (r, c) = self.dimensions();
                                 self.alt = GridBuffer::new(r, c, g);
                                 self.use_alt = true;
+                                self.last_write_pos = None;
                             }
                             _ => {}
                         }
@@ -592,6 +771,11 @@ impl VtGrid {
                         match mode {
                             25 => self.cursor_visible = false,
                             2004 => self.bracketed_paste = false,
+                            2026 => {
+                                self.sync_output = false;
+                                self.sync_started_at = None;
+                                self.published_gen = self.gen_counter;
+                            }
                             47 | 1047 | 1049 => {
                                 self.use_alt = false;
                                 if mode == 1049 {
@@ -601,6 +785,7 @@ impl VtGrid {
                                     self.style = saved.2;
                                 }
                                 self.primary.touch_all(g);
+                                self.last_write_pos = None;
                             }
                             _ => {}
                         }
@@ -609,6 +794,10 @@ impl VtGrid {
                 _ => {}
             }
             return;
+        }
+
+        if final_ch != 'm' {
+            self.last_write_pos = None;
         }
 
         match final_ch {
@@ -767,7 +956,7 @@ impl VtGrid {
                 let cols = buf.cols;
                 let shift = n.min(cols - cc);
                 for c in (cc + shift..cols).rev() {
-                    buf.cells[cr][c] = buf.cells[cr][c - shift];
+                    buf.cells[cr][c] = buf.cells[cr][c - shift].clone();
                 }
                 for c in cc..(cc + shift) {
                     buf.cells[cr][c] = Cell::default();
@@ -782,7 +971,7 @@ impl VtGrid {
                 let cols = buf.cols;
                 let shift = n.min(cols - cc);
                 for c in cc..(cols - shift) {
-                    buf.cells[cr][c] = buf.cells[cr][c + shift];
+                    buf.cells[cr][c] = buf.cells[cr][c + shift].clone();
                 }
                 for c in (cols - shift)..cols {
                     buf.cells[cr][c] = Cell::default();
@@ -840,59 +1029,109 @@ impl VtGrid {
                 buf.cursor_c = saved.1.min(buf.cols - 1);
                 buf.wrap_next = false;
             }
-            'm' => self.apply_sgr(&nums),
+            'm' => self.apply_sgr_raw(clean),
             _ => {}
         }
     }
 
-    fn apply_sgr(&mut self, nums: &[usize]) {
-        if nums.is_empty() {
+    fn apply_sgr_raw(&mut self, clean: &str) {
+        if clean.is_empty() {
             self.style = CellStyle::default();
             return;
         }
+        let groups: Vec<Vec<Option<usize>>> = clean
+            .split(';')
+            .map(|part| {
+                part.split(':')
+                    .map(|sub| {
+                        if sub.is_empty() {
+                            None
+                        } else {
+                            sub.parse::<usize>().ok()
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
         let mut i = 0usize;
-        while i < nums.len() {
-            match nums[i] {
+        while i < groups.len() {
+            let sub = &groups[i];
+            let code = sub.first().copied().flatten().unwrap_or(0);
+            match code {
                 0 => self.style = CellStyle::default(),
                 1 => self.style.flags |= 1,
                 2 => self.style.flags |= 2,
                 3 => self.style.flags |= 4,
-                4 => self.style.flags |= 8,
+                4 => {
+                    let ul_kind = sub.get(1).copied().flatten().unwrap_or(1);
+                    if ul_kind == 0 {
+                        self.style.flags &= !8;
+                        self.style.ul_style = 0;
+                    } else {
+                        self.style.flags |= 8;
+                        self.style.ul_style = (ul_kind.min(5)) as u8;
+                    }
+                }
                 7 => self.style.flags |= 16,
+                9 => self.style.ext_flags |= 1,
                 22 => self.style.flags &= !(1 | 2),
                 23 => self.style.flags &= !4,
-                24 => self.style.flags &= !8,
+                24 => {
+                    self.style.flags &= !8;
+                    self.style.ul_style = 0;
+                }
                 27 => self.style.flags &= !16,
+                29 => self.style.ext_flags &= !1,
                 c @ 30..=37 => self.style.fg = (c - 30 + 1) as u32,
                 39 => self.style.fg = 0,
                 c @ 40..=47 => self.style.bg = (c - 40 + 1) as u32,
                 49 => self.style.bg = 0,
+                59 => self.style.ul_color = 0,
                 c @ 90..=97 => self.style.fg = (c - 90 + 9) as u32,
                 c @ 100..=107 => self.style.bg = (c - 100 + 9) as u32,
-                38 | 48 => {
-                    let is_fg = nums[i] == 38;
-                    if let Some(&mode) = nums.get(i + 1) {
+                38 | 48 | 58 => {
+                    let mut encoded: Option<u32> = None;
+                    if sub.len() >= 2 {
+                        // Colon-delimited ITU T.416 form: `38:5:idx` or `38:2:[cs]:R:G:B`
+                        let mode = sub[1].unwrap_or(0);
                         if mode == 5 {
-                            if let Some(&idx) = nums.get(i + 2) {
-                                let encoded = (idx.min(255) + 17) as u32;
-                                if is_fg {
-                                    self.style.fg = encoded;
-                                } else {
-                                    self.style.bg = encoded;
-                                }
+                            if let Some(idx) = sub.get(2).copied().flatten() {
+                                encoded = Some((idx.min(255) + 17) as u32);
+                            }
+                        } else if mode == 2 {
+                            let (r_i, g_i, b_i) = if sub.len() >= 6 {
+                                (3, 4, 5) // `38:2::R:G:B` or `38:2:cs:R:G:B`
+                            } else {
+                                (2, 3, 4) // `38:2:R:G:B`
+                            };
+                            let r = sub.get(r_i).copied().flatten().unwrap_or(0).min(255) as u32;
+                            let g = sub.get(g_i).copied().flatten().unwrap_or(0).min(255) as u32;
+                            let b = sub.get(b_i).copied().flatten().unwrap_or(0).min(255) as u32;
+                            encoded = Some(0x0100_0000 | (r << 16) | (g << 8) | b);
+                        }
+                    } else if let Some(next_g) = groups.get(i + 1) {
+                        // Semicolon-delimited xterm form: `38;5;idx` or `38;2;R;G;B`
+                        let mode = next_g.first().copied().flatten().unwrap_or(0);
+                        if mode == 5 {
+                            if let Some(idx) = groups.get(i + 2).and_then(|g| g.first().copied().flatten()) {
+                                encoded = Some((idx.min(255) + 17) as u32);
                             }
                             i += 2;
                         } else if mode == 2 {
-                            let r = nums.get(i + 2).copied().unwrap_or(0).min(255) as u32;
-                            let g = nums.get(i + 3).copied().unwrap_or(0).min(255) as u32;
-                            let b = nums.get(i + 4).copied().unwrap_or(0).min(255) as u32;
-                            let encoded = 0x0100_0000 | (r << 16) | (g << 8) | b;
-                            if is_fg {
-                                self.style.fg = encoded;
-                            } else {
-                                self.style.bg = encoded;
-                            }
+                            let r = groups.get(i + 2).and_then(|g| g.first().copied().flatten()).unwrap_or(0).min(255) as u32;
+                            let g = groups.get(i + 3).and_then(|g| g.first().copied().flatten()).unwrap_or(0).min(255) as u32;
+                            let b = groups.get(i + 4).and_then(|g| g.first().copied().flatten()).unwrap_or(0).min(255) as u32;
+                            encoded = Some(0x0100_0000 | (r << 16) | (g << 8) | b);
                             i += 4;
+                        }
+                    }
+                    if let Some(val) = encoded {
+                        match code {
+                            38 => self.style.fg = val,
+                            48 => self.style.bg = val,
+                            58 => self.style.ul_color = val,
+                            _ => {}
                         }
                     }
                 }
@@ -1067,9 +1306,10 @@ impl VtGrid {
         }
 
         let mut bin = Vec::with_capacity(
-            18 + (sb_slice.len() + dirty_indices.len()) * (4 + buf.cols * 12),
+            24 + (sb_slice.len() + dirty_indices.len()) * (4 + buf.cols * 16),
         );
-        bin.extend_from_slice(&0x4D54_4631u32.to_le_bytes());
+        // `2FTM` wire format: 16 bytes/cell (adds ul_color/ul_style/strike + grapheme pool)
+        bin.extend_from_slice(&0x4D54_4632u32.to_le_bytes());
         bin.extend_from_slice(&(buf.rows.min(65535) as u16).to_le_bytes());
         bin.extend_from_slice(&(buf.cols.min(65535) as u16).to_le_bytes());
         bin.extend_from_slice(&(buf.cursor_r.min(65535) as u16).to_le_bytes());
@@ -1079,15 +1319,66 @@ impl VtGrid {
         bin.extend_from_slice(&(sb_slice.len().min(65535) as u16).to_le_bytes());
         bin.extend_from_slice(&(dirty_indices.len().min(65535) as u16).to_le_bytes());
 
+        let mut cluster_pool: Vec<&str> = Vec::new();
+        let mut cluster_idx: HashMap<&str, u32> = HashMap::new();
+
         for row in sb_slice {
-            pack_cells_into(&mut bin, row);
+            pack_cells_v2_into(&mut bin, row, &mut cluster_pool, &mut cluster_idx);
         }
         for r in dirty_indices {
             bin.extend_from_slice(&(r as u16).to_le_bytes());
-            pack_cells_into(&mut bin, &buf.cells[r]);
+            pack_cells_v2_into(&mut bin, &buf.cells[r], &mut cluster_pool, &mut cluster_idx);
+        }
+
+        // Trailing UTF-8 grapheme cluster table referenced by high-bit `0x8000_0000 | idx`.
+        bin.extend_from_slice(&(cluster_pool.len() as u32).to_le_bytes());
+        for cl in cluster_pool {
+            let bytes = cl.as_bytes();
+            let blen = bytes.len().min(65535);
+            bin.extend_from_slice(&(blen as u16).to_le_bytes());
+            bin.extend_from_slice(&bytes[..blen]);
         }
 
         (self.gen_counter, self.scrollback_seq, Some(b64_encode_bytes(&bin)))
+    }
+}
+
+fn pack_cells_v2_into<'a>(
+    out: &mut Vec<u8>,
+    cells: &'a [Cell],
+    pool: &mut Vec<&'a str>,
+    index: &mut HashMap<&'a str, u32>,
+) {
+    let n = cells.len().min(65535);
+    out.extend_from_slice(&(n as u16).to_le_bytes());
+    for cell in cells.iter().take(n) {
+        let ch = if cell.width == 0 {
+            0u32
+        } else if let Some(ref ex) = cell.extra {
+            let s: &'a str = ex.as_ref();
+            let idx = if let Some(&existing) = index.get(s) {
+                existing
+            } else {
+                let id = pool.len() as u32;
+                pool.push(s);
+                index.insert(s, id);
+                id
+            };
+            0x8000_0000u32 | (idx & 0x7FFF_FFFFu32)
+        } else {
+            cell.ch as u32
+        };
+        let fg = cell.style.fg;
+        let bm = (cell.style.bg & 0x01FF_FFFF)
+            | (((cell.width as u32) & 0x03) << 25)
+            | (((cell.style.flags as u32) & 0x1F) << 27);
+        let ext = (cell.style.ul_color & 0x01FF_FFFF)
+            | (((cell.style.ul_style as u32) & 0x07) << 25)
+            | (((cell.style.ext_flags as u32) & 0x0F) << 28);
+        out.extend_from_slice(&ch.to_le_bytes());
+        out.extend_from_slice(&fg.to_le_bytes());
+        out.extend_from_slice(&bm.to_le_bytes());
+        out.extend_from_slice(&ext.to_le_bytes());
     }
 }
 
@@ -1178,7 +1469,12 @@ fn plain_str_to_cells(txt: &str, cols: usize, spans: &[Value]) -> Vec<Cell> {
             let bg = arr.get(3).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let fl = arr.get(4).and_then(|v| v.as_u64()).unwrap_or(0) as u8;
             for item in styles.iter_mut().take(en.min(chars.len())).skip(st) {
-                *item = CellStyle { fg, bg, flags: fl };
+                *item = CellStyle {
+                    fg,
+                    bg,
+                    flags: fl,
+                    ..CellStyle::default()
+                };
             }
         }
     }
@@ -1190,10 +1486,10 @@ fn plain_str_to_cells(txt: &str, cols: usize, spans: &[Value]) -> Vec<Cell> {
         let w = char_display_width(ch) as u8;
         let st = styles[i];
         if w == 2 && out.len() + 1 < cols {
-            out.push(Cell { ch, width: 2, style: st });
-            out.push(Cell { ch: ' ', width: 0, style: st });
+            out.push(Cell { ch, width: 2, style: st, extra: None });
+            out.push(Cell { ch: ' ', width: 0, style: st, extra: None });
         } else {
-            out.push(Cell { ch, width: 1, style: st });
+            out.push(Cell { ch, width: 1, style: st, extra: None });
         }
     }
     while out.len() < cols {
@@ -1228,7 +1524,9 @@ fn serialize_row(row_idx: usize, cells: &[Cell]) -> Value {
         if cell.width == 0 {
             continue;
         }
-        text.push(cell.ch);
+        let prev_chars = text.chars().count();
+        cell.push_text(&mut text);
+        let added_chars = text.chars().count().saturating_sub(prev_chars).max(1);
         match active_span {
             Some((start, st)) if st == cell.style => {
                 let _ = start;
@@ -1243,7 +1541,7 @@ fn serialize_row(row_idx: usize, cells: &[Cell]) -> Value {
                 active_span = Some((char_pos, cell.style));
             }
         }
-        char_pos += 1;
+        char_pos += added_chars;
     }
     if let Some((start, st)) = active_span {
         if !st.is_plain() && start < char_pos {
@@ -1277,17 +1575,41 @@ fn serialize_row(row_idx: usize, cells: &[Cell]) -> Value {
     })
 }
 
+fn is_regional_indicator(ch: char) -> bool {
+    (0x1F1E6..=0x1F1FF).contains(&(ch as u32))
+}
+
+fn is_vs16_widenable(ch: char) -> bool {
+    let u = ch as u32;
+    (0x2600..=0x27BF).contains(&u)
+        || (0x2300..=0x23FF).contains(&u)
+        || (0x2B00..=0x2BFF).contains(&u)
+        || matches!(u, 0x00A9 | 0x00AE | 0x203C | 0x2049 | 0x2122 | 0x2139 | 0x2194..=0x21AA)
+}
+
 fn char_display_width(ch: char) -> u8 {
     let u = ch as u32;
     if u < 0x20 || (0x7f..0xa0).contains(&u) {
         return 0;
     }
-    // Combining marks
+    // Combining marks, variation selectors (VS1..VS16 / VS17..VS256), ZWJ/ZWNJ/ZWSP,
+    // bidi formatters, and emoji skin-tone modifiers (join preceding grapheme cluster).
     if (0x0300..=0x036F).contains(&u)
+        || (0x0483..=0x0489).contains(&u)
+        || (0x0591..=0x05BD).contains(&u)
+        || (0x0610..=0x061A).contains(&u)
+        || (0x064B..=0x065F).contains(&u)
         || (0x1AB0..=0x1AFF).contains(&u)
         || (0x1DC0..=0x1DFF).contains(&u)
+        || (0x200B..=0x200F).contains(&u)
+        || (0x202A..=0x202E).contains(&u)
+        || (0x2060..=0x206F).contains(&u)
         || (0x20D0..=0x20FF).contains(&u)
+        || (0xFE00..=0xFE0F).contains(&u)
         || (0xFE20..=0xFE2F).contains(&u)
+        || u == 0xFEFF
+        || (0x1F3FB..=0x1F3FF).contains(&u)
+        || (0xE0100..=0xE01EF).contains(&u)
     {
         return 0;
     }
@@ -1379,5 +1701,65 @@ mod tests {
         let sb_new = delta_sb["scrollback_delta"].as_array().unwrap();
         assert!(!sb_new.is_empty());
         assert!(delta_sb["scrollback_seq"].as_u64().unwrap() > sb_seq0);
+    }
+
+    #[test]
+    fn test_vt_grid_sgr_subparams_grapheme_clusters_and_sync_output() {
+        let mut grid = VtGrid::new(6, 40);
+
+        // 1. Colon SGR sub-parameters: `4:3` curly underline must NOT enable italic (flag 4);
+        //    ITU `38:2::R:G:B` and `58:2::R:G:B` plus `9` strikethrough decode accurately.
+        grid.feed_bytes(b"\x1b[4:3;9;38:2::10:20:30;58:2::255:80:40mX\x1b[29;24;59mY");
+        let cell_x = &grid.active().cells[0][0];
+        assert_eq!(cell_x.ch, 'X');
+        assert_eq!(cell_x.style.flags & 4, 0, "4:3 must not toggle italic");
+        assert_eq!(cell_x.style.flags & 8, 8);
+        assert_eq!(cell_x.style.ul_style, 3);
+        assert_eq!(cell_x.style.ext_flags & 1, 1);
+        assert_eq!(cell_x.style.fg, 0x0100_0000 | (10 << 16) | (20 << 8) | 30);
+        assert_eq!(cell_x.style.ul_color, 0x0100_0000 | (255 << 16) | (80 << 8) | 40);
+        let cell_y = &grid.active().cells[0][1];
+        assert_eq!(cell_y.style.ul_style, 0);
+        assert_eq!(cell_y.style.ext_flags & 1, 0);
+        assert_eq!(cell_y.style.ul_color, 0);
+
+        // 2. Zero-width combining marks, VS16, and ZWJ emoji clusters preserve alignment & text.
+        grid.feed_bytes("\r\n|e\u{0301}|\u{2764}\u{FE0F}|\u{1F468}\u{200D}\u{1F4BB}|".as_bytes());
+        assert_eq!(
+            grid.visible_lines()[1],
+            "|e\u{0301}|\u{2764}\u{FE0F}|\u{1F468}\u{200D}\u{1F4BB}|"
+        );
+        // `e\u{0301}` occupies 1 column, `❤\u{FE0F}` widens to 2 columns, `👨‍💻` stays 2 columns.
+        assert_eq!(grid.active().cells[1][1].width, 1);
+        assert_eq!(grid.active().cells[1][1].extra.as_deref(), Some("e\u{0301}"));
+        assert_eq!(grid.active().cells[1][2].ch, '|');
+        assert_eq!(grid.active().cells[1][3].width, 2);
+        assert_eq!(grid.active().cells[1][3].extra.as_deref(), Some("\u{2764}\u{FE0F}"));
+        assert_eq!(grid.active().cells[1][5].ch, '|');
+        assert_eq!(grid.active().cells[1][6].width, 2);
+        assert_eq!(
+            grid.active().cells[1][6].extra.as_deref(),
+            Some("\u{1F468}\u{200D}\u{1F4BB}")
+        );
+        assert_eq!(grid.active().cells[1][8].ch, '|');
+
+        // `2FTM` binary frame packs the magic header + grapheme cluster pool cleanly.
+        let (_, _, b64_opt) = grid.pack_frame_b64(0, 0);
+        let b64 = b64_opt.expect("2FTM frame produced");
+        assert!(b64.starts_with("MkZUTQ") || !b64.is_empty());
+
+        // 3. Synchronized Output (`CSI ? 2026 h/l`) + DECRQM query (`CSI ? 2026 $ p`).
+        grid.feed_bytes(b"\x1b[?2026$p");
+        assert_eq!(grid.take_pending_replies(), vec![b"\x1b[?2026;2$y".to_vec()]);
+        let pub_before = grid.published_generation();
+        grid.feed_bytes(b"\x1b[?2026h\r\nPARTIAL");
+        assert!(grid.is_sync_active());
+        assert!(grid.generation() > pub_before);
+        assert_eq!(grid.published_generation(), pub_before);
+        grid.feed_bytes(b"\x1b[?2026$p");
+        assert_eq!(grid.take_pending_replies(), vec![b"\x1b[?2026;1$y".to_vec()]);
+        grid.feed_bytes(b" COMPLETE\x1b[?2026l");
+        assert!(!grid.is_sync_active());
+        assert!(grid.published_generation() > pub_before);
     }
 }

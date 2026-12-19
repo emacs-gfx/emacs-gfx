@@ -1791,5 +1791,60 @@ into multibyte strings, extended non-Unicode Emacs chars, lone surrogates,
             (should (= refreshes 2))))
       (ignore-errors (delete-file tmp-qs)))))
 
+(ert-deftest egfx-test-canvas-attach-failure-rolls-back-surface ()
+  "An error or quit inside `egfx--attach' must not leak an orphan surface."
+  (let* ((buf (generate-new-buffer " *egfx-attach-rollback-test*"))
+         (before-surfs (length egfx--surfaces))
+         (before-cvs (length egfx--canvases)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'egfx--attach)
+                   (lambda (_surf _anchor)
+                     (error "Simulated attach failure"))))
+          (should-error
+           (egfx-canvas :in (list :buffer buf :rect-fn (lambda () nil))
+                        :backend 'mock
+                        :width 200 :height 100)
+           :type 'error)
+          (should (= (length egfx--surfaces) before-surfs))
+          (should (= (length egfx--canvases) before-cvs)))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
+(ert-deftest egfx-test-pgtk-child-frame-geometry-uses-parent-origin ()
+  "On PGTK, child-frame geometry reports parent-relative inner offset and parent size."
+  (let ((parent 'fake-pgtk-parent)
+        (child 'fake-pgtk-child))
+    (cl-letf (((symbol-function 'window-system) (lambda (_f) 'pgtk))
+              ((symbol-function 'frame-parent)
+               (lambda (f) (if (eq f child) parent nil)))
+              ((symbol-function 'frame-position)
+               (lambda (f) (if (eq f child) '(240 . 110) '(0 . 0))))
+              ((symbol-function 'frame-edges)
+               (lambda (f type)
+                 (cond
+                  ((and (eq f child) (eq type 'outer-edges)) '(240 110 1020 606))
+                  ((and (eq f child) (eq type 'inner-edges)) '(242 112 1018 604))
+                  (t '(0 0 1440 900)))))
+              ((symbol-function 'frame-parameter)
+               (lambda (f param)
+                 (cond
+                  ((and (eq f parent) (eq param 'title)) "Emacs Main")
+                  ((and (eq f parent) (eq param 'window-id)) "42")
+                  (t nil))))
+              ((symbol-function 'frame-pixel-width)
+               (lambda (f) (if (eq f parent) 1440 780)))
+              ((symbol-function 'frame-pixel-height)
+               (lambda (f) (if (eq f parent) 900 496))))
+      (let ((fg (egfx--frame-geometry child)))
+        (should (equal (nth 0 fg) "42"))
+        (should (equal (nth 1 fg) "Emacs Main"))
+        ;; 240 + (242 - 240) = 242, 110 + (112 - 110) = 112
+        (should (= (nth 2 fg) 242.0))
+        (should (= (nth 3 fg) 112.0))
+        ;; Top-level parent size is forwarded for GtkWindow lookup.
+        (should (= (nth 4 fg) 1440.0))
+        (should (= (nth 5 fg) 900.0))
+        (should (eq (nth 6 fg) t))))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

@@ -38,18 +38,25 @@ typedef int term_sock_t;
 #endif
 
 #define TERM_MAGIC_B64        0x4D544631u /* "1FTM" LE */
+#define TERM_MAGIC_B64_V2     0x4D544632u /* "2FTM" LE */
 #define TERM_MAX_SCROLLBACK   10000
 #define TERM_ATLAS_SIZE       2048
 #define TERM_ATLAS_CAP        4096
+#define TERM_CLUSTER_CAP      2048
+#define TERM_CLUSTER_MAX_LEN  32
 #define TERM_PAD_X            10.0f
 #define TERM_PAD_Y            8.0f
 
 typedef struct {
-	uint32_t ch;    /* Unicode scalar; 0 = trailing half of wide CJK cell */
-	uint32_t fg;    /* 0=default, 1..16=ANSI, 17..272=256, 0x01RRGGBB=TrueColor */
-	uint32_t bg;    /* same encoding as fg */
-	uint8_t  width; /* 0, 1, or 2 */
-	uint8_t  flags; /* 1=bold, 2=dim, 4=italic, 8=underline, 16=inverse */
+	uint32_t ch;         /* Unicode scalar; 0 = trailing half of wide cell */
+	uint32_t fg;         /* 0=default, 1..16=ANSI, 17..272=256, 0x01RRGGBB=TrueColor */
+	uint32_t bg;         /* same encoding as fg */
+	uint32_t ul_color;   /* 0=use fg, otherwise same encoding as fg (SGR 58/59) */
+	uint16_t cluster_id; /* 0=single scalar ch; 1..TERM_CLUSTER_CAP = st->clusters[id-1] */
+	uint8_t  width;      /* 0, 1, or 2 */
+	uint8_t  flags;      /* 1=bold, 2=dim, 4=italic, 8=underline, 16=inverse */
+	uint8_t  ul_style;   /* 0=none/default, 1=straight, 2=double, 3=curly, 4=dotted, 5=dashed */
+	uint8_t  ext_flags;  /* 1=strikethrough (SGR 9/29) */
 } term_cell_t;
 
 typedef struct {
@@ -63,6 +70,9 @@ typedef struct {
 	uint64_t key;
 	int phys_w;
 	int phys_h;
+	float baseline_from_top_px;
+	float left_origin_px;
+	float advance_px;
 	float u0, v0, du, dv;
 	bool is_color;
 } term_glyph_t;
@@ -76,12 +86,15 @@ typedef struct {
 	egfx_pmutex_t io_mu;
 
 	/* Typography & cell metrics */
-	char font_family[128];
+	char font_family[EGFX_FONT_SPEC_CAP];
 	float font_size;
 	float cell_w;
 	float cell_h;
+	float cell_ascent;
+	float cell_descent;
+	float cell_baseline_y;
 	float last_measured_size;
-	char last_measured_family[128];
+	char last_measured_family[EGFX_FONT_SPEC_CAP];
 	int vp_phys_w;
 	int vp_phys_h;
 	float vp_scale;
@@ -140,6 +153,10 @@ typedef struct {
 	int atlas_shelf_h;
 	bool groups_uploaded;
 	term_glyph_t atlas[TERM_ATLAS_CAP];
+
+	/* Interned multi-codepoint UTF-8 grapheme cluster table (zero per-cell malloc) */
+	char clusters[TERM_CLUSTER_CAP][TERM_CLUSTER_MAX_LEN];
+	int cluster_next;
 
 	/* Reusable per-frame GPU packing buffers */
 	float *shape_buf;
@@ -287,8 +304,12 @@ term_row_ensure (term_row_t *row, int cols)
 		row->cells[i].ch = ' ';
 		row->cells[i].fg = 0;
 		row->cells[i].bg = 0;
+		row->cells[i].ul_color = 0;
+		row->cells[i].cluster_id = 0;
 		row->cells[i].width = 1;
 		row->cells[i].flags = 0;
+		row->cells[i].ul_style = 0;
+		row->cells[i].ext_flags = 0;
 	}
 	row->len = cols;
 }
@@ -437,6 +458,21 @@ term_extract_range_locked (const term_state_t *st, int r0, int c0, int r1, int c
 			for (int c = cs; c <= ce; c++) {
 				if (row->cells[c].width == 0)
 					continue;
+				uint16_t cid = row->cells[c].cluster_id;
+				if (cid > 0 && cid <= TERM_CLUSTER_CAP && st->clusters[cid - 1][0]) {
+					const char *cs_utf8 = st->clusters[cid - 1];
+					size_t clen = strlen(cs_utf8);
+					while (pos + clen + 4 >= cap) {
+						cap *= 2;
+						char *nb = realloc(out, cap);
+						if (!nb) { free(out); return NULL; }
+						out = nb;
+					}
+					memcpy(out + pos, cs_utf8, clen);
+					pos += clen;
+					last_non_space = pos;
+					continue;
+				}
 				uint32_t cp = row->cells[c].ch ? row->cells[c].ch : ' ';
 				if (pos + 8 >= cap) {
 					cap *= 2;
@@ -610,13 +646,39 @@ term_b64_decode (const char *src, size_t src_len, size_t *out_len)
 	return out;
 }
 
+static uint16_t
+term_intern_cluster_locked (term_state_t *st, const char *utf8, size_t nbytes)
+{
+	if (!st || !utf8 || nbytes == 0)
+		return 0;
+	if (nbytes >= TERM_CLUSTER_MAX_LEN)
+		nbytes = TERM_CLUSTER_MAX_LEN - 1u;
+	char norm[TERM_CLUSTER_MAX_LEN];
+	memcpy(norm, utf8, nbytes);
+	norm[nbytes] = '\0';
+	/* Linear scan over active entries (typically < 32 unique clusters per terminal). */
+	for (int i = 0; i < TERM_CLUSTER_CAP; i++) {
+		if (!st->clusters[i][0])
+			break;
+		if (strcmp(st->clusters[i], norm) == 0)
+			return (uint16_t) (i + 1);
+	}
+	int slot = st->cluster_next % TERM_CLUSTER_CAP;
+	st->cluster_next = (st->cluster_next + 1) % TERM_CLUSTER_CAP;
+	memcpy(st->clusters[slot], norm, nbytes + 1u);
+	return (uint16_t) (slot + 1);
+}
+
 static bool
 term_apply_binary_frame (term_state_t *st, const uint8_t *buf, size_t len)
 {
 	if (!buf || len < 18)
 		return false;
-	if (term_read_u32_le(buf) != TERM_MAGIC_B64)
+	uint32_t magic = term_read_u32_le(buf);
+	bool is_v2 = (magic == TERM_MAGIC_B64_V2);
+	if (!is_v2 && magic != TERM_MAGIC_B64)
 		return false;
+	size_t cell_stride = is_v2 ? 16u : 12u;
 	int rows        = (int) term_read_u16_le(buf + 4);
 	int cols        = (int) term_read_u16_le(buf + 6);
 	int cur_r       = (int) term_read_u16_le(buf + 8);
@@ -646,11 +708,18 @@ term_apply_binary_frame (term_state_t *st, const uint8_t *buf, size_t len)
 	if (flags & 0x08u)
 		term_sb_clear_locked(st);
 
+	term_row_t **patched_rows = NULL;
+	int patched_n = 0;
+	int patched_cap = is_v2 ? (sb_count + dirty_count) : 0;
+	if (patched_cap > 0)
+		patched_rows = malloc((size_t) patched_cap * sizeof *patched_rows);
+	bool has_frame_clusters = false;
+
 	for (int s = 0; s < sb_count; s++) {
 		if (pos + 2 > len) break;
 		int cn = (int) term_read_u16_le(buf + pos);
 		pos += 2;
-		if (pos + (size_t) cn * 12u > len) break;
+		if (pos + (size_t) cn * cell_stride > len) break;
 		term_row_t *dst = term_sb_push_slot_locked(st);
 		term_row_ensure(dst, cn > 0 ? cn : 1);
 		dst->len = cn;
@@ -658,13 +727,26 @@ term_apply_binary_frame (term_state_t *st, const uint8_t *buf, size_t len)
 			uint32_t ch = term_read_u32_le(buf + pos);
 			uint32_t fg = term_read_u32_le(buf + pos + 4);
 			uint32_t bm = term_read_u32_le(buf + pos + 8);
-			pos += 12;
-			dst->cells[c].ch    = ch;
-			dst->cells[c].fg    = fg;
-			dst->cells[c].bg    = bm & 0x01FFFFFFu;
-			dst->cells[c].width = (uint8_t) ((bm >> 25) & 0x03u);
-			dst->cells[c].flags = (uint8_t) ((bm >> 27) & 0x1Fu);
+			uint32_t ext = is_v2 ? term_read_u32_le(buf + pos + 12) : 0u;
+			pos += cell_stride;
+			if (is_v2 && (ch & 0x80000000u)) {
+				dst->cells[c].ch = ' ';
+				dst->cells[c].cluster_id = (uint16_t) ((ch & 0x7FFFFFFFu) + 1u);
+				has_frame_clusters = true;
+			} else {
+				dst->cells[c].ch = ch;
+				dst->cells[c].cluster_id = 0;
+			}
+			dst->cells[c].fg        = fg;
+			dst->cells[c].bg        = bm & 0x01FFFFFFu;
+			dst->cells[c].width     = (uint8_t) ((bm >> 25) & 0x03u);
+			dst->cells[c].flags     = (uint8_t) ((bm >> 27) & 0x1Fu);
+			dst->cells[c].ul_color  = ext & 0x01FFFFFFu;
+			dst->cells[c].ul_style  = (uint8_t) ((ext >> 25) & 0x07u);
+			dst->cells[c].ext_flags = (uint8_t) ((ext >> 28) & 0x0Fu);
 		}
+		if (patched_rows && patched_n < patched_cap)
+			patched_rows[patched_n++] = dst;
 		if (st->scroll_px > 0.5f && !st->alt_screen)
 			st->scroll_px += st->cell_h;
 	}
@@ -674,7 +756,7 @@ term_apply_binary_frame (term_state_t *st, const uint8_t *buf, size_t len)
 		int r_idx = (int) term_read_u16_le(buf + pos);
 		int cn    = (int) term_read_u16_le(buf + pos + 2);
 		pos += 4;
-		if (pos + (size_t) cn * 12u > len) break;
+		if (pos + (size_t) cn * cell_stride > len) break;
 		if (r_idx >= 0 && r_idx < st->rows) {
 			term_row_t *dst = &st->grid[r_idx];
 			term_row_clear(dst, st->cols > cn ? st->cols : cn);
@@ -682,17 +764,60 @@ term_apply_binary_frame (term_state_t *st, const uint8_t *buf, size_t len)
 				uint32_t ch = term_read_u32_le(buf + pos);
 				uint32_t fg = term_read_u32_le(buf + pos + 4);
 				uint32_t bm = term_read_u32_le(buf + pos + 8);
-				pos += 12;
-				dst->cells[c].ch    = ch;
-				dst->cells[c].fg    = fg;
-				dst->cells[c].bg    = bm & 0x01FFFFFFu;
-				dst->cells[c].width = (uint8_t) ((bm >> 25) & 0x03u);
-				dst->cells[c].flags = (uint8_t) ((bm >> 27) & 0x1Fu);
+				uint32_t ext = is_v2 ? term_read_u32_le(buf + pos + 12) : 0u;
+				pos += cell_stride;
+				if (is_v2 && (ch & 0x80000000u)) {
+					dst->cells[c].ch = ' ';
+					dst->cells[c].cluster_id = (uint16_t) ((ch & 0x7FFFFFFFu) + 1u);
+					has_frame_clusters = true;
+				} else {
+					dst->cells[c].ch = ch;
+					dst->cells[c].cluster_id = 0;
+				}
+				dst->cells[c].fg        = fg;
+				dst->cells[c].bg        = bm & 0x01FFFFFFu;
+				dst->cells[c].width     = (uint8_t) ((bm >> 25) & 0x03u);
+				dst->cells[c].flags     = (uint8_t) ((bm >> 27) & 0x1Fu);
+				dst->cells[c].ul_color  = ext & 0x01FFFFFFu;
+				dst->cells[c].ul_style  = (uint8_t) ((ext >> 25) & 0x07u);
+				dst->cells[c].ext_flags = (uint8_t) ((ext >> 28) & 0x0Fu);
 			}
+			if (patched_rows && patched_n < patched_cap)
+				patched_rows[patched_n++] = dst;
 		} else {
-			pos += (size_t) cn * 12u;
+			pos += (size_t) cn * cell_stride;
 		}
 	}
+
+	/* Resolve 2FTM trailing UTF-8 grapheme cluster table into interned IDs. */
+	if (is_v2 && has_frame_clusters) {
+		uint32_t ccount = (pos + 4 <= len) ? term_read_u32_le(buf + pos) : 0u;
+		if (pos + 4 <= len)
+			pos += 4;
+		uint16_t *cmap = (ccount > 0 && ccount <= 65536u)
+			? calloc(ccount, sizeof *cmap) : NULL;
+		for (uint32_t ci = 0; ci < ccount; ci++) {
+			if (pos + 2 > len) break;
+			size_t blen = (size_t) term_read_u16_le(buf + pos);
+			pos += 2;
+			if (pos + blen > len) break;
+			if (cmap)
+				cmap[ci] = term_intern_cluster_locked(st, (const char *) (buf + pos), blen);
+			pos += blen;
+		}
+		for (int ri = 0; ri < patched_n; ri++) {
+			term_row_t *row = patched_rows[ri];
+			for (int c = 0; c < row->len; c++) {
+				if (row->cells[c].cluster_id > 0) {
+					uint32_t raw_idx = (uint32_t) row->cells[c].cluster_id - 1u;
+					row->cells[c].cluster_id = (cmap && raw_idx < ccount)
+						? cmap[raw_idx] : 0u;
+				}
+			}
+		}
+		free(cmap);
+	}
+	free(patched_rows);
 
 	st->cursor_r = (cur_r >= 0 && cur_r < st->rows) ? cur_r : 0;
 	st->cursor_c = (cur_c >= 0 && cur_c < st->cols) ? cur_c : 0;
@@ -1183,29 +1308,42 @@ term_hash_u64 (uint64_t x)
 	return x ? x : 1ULL;
 }
 
-static const term_glyph_t *
-term_atlas_lookup (term_state_t *st, uint32_t cp, uint32_t tflags, float scale, bool allow_reset)
+static uint64_t
+term_hash_utf8_key (const char *utf8, uint32_t tflags, int sz_q, int sc_q)
 {
+	uint64_t h = 14695981039346656037ULL;
+	for (const unsigned char *p = (const unsigned char *) utf8; *p; p++) {
+		h ^= (uint64_t) (*p);
+		h *= 1099511628211ULL;
+	}
+	h ^= ((uint64_t) (tflags & 0x0Fu) << 1)
+	   ^ ((uint64_t) (sz_q & 0xFFFF) << 8)
+	   ^ ((uint64_t) (sc_q & 0xFFF) << 24);
+	return term_hash_u64(h);
+}
+
+static const term_glyph_t *
+term_atlas_lookup_utf8 (term_state_t *st, const char *utf8, uint32_t tflags,
+                        float scale, bool allow_reset)
+{
+	if (!utf8 || !utf8[0])
+		return NULL;
 	int sz_q = (int) lroundf(st->font_size * 2.0f);
 	int sc_q = (int) lroundf(scale * 100.0f);
-	uint64_t raw_k = ((uint64_t) cp)
-		| (((uint64_t) (tflags & 0x0Fu)) << 32)
-		| (((uint64_t) (sz_q & 0xFFFF)) << 36)
-		| (((uint64_t) (sc_q & 0xFFF)) << 52);
-	uint64_t h = term_hash_u64(raw_k);
+	uint64_t raw_k = term_hash_utf8_key(utf8, tflags, sz_q, sc_q);
 	uint32_t mask = TERM_ATLAS_CAP - 1u;
-	uint32_t slot = (uint32_t) h & mask;
+	uint32_t slot = (uint32_t) raw_k & mask;
 
 	for (uint32_t p = 0; p < TERM_ATLAS_CAP; p++) {
 		term_glyph_t *g = &st->atlas[(slot + p) & mask];
 		if (!g->used) {
-			char u8[5];
-			term_utf8_encode(cp, u8);
 			uint8_t *rgba = NULL;
 			int gw = 0, gh = 0;
 			bool is_col = false;
-			if (!egfx_text_rasterize_ex(u8, st->font_size, scale, st->font_family,
-			                            tflags, NULL, &rgba, &gw, &gh, &is_col)
+			egfx_text_glyph_metrics_t gm;
+			memset(&gm, 0, sizeof gm);
+			if (!egfx_text_rasterize_glyph(utf8, st->font_size, scale, st->font_family,
+			                               tflags, NULL, &rgba, &gw, &gh, &is_col, &gm)
 			    || !rgba || gw <= 0 || gh <= 0) {
 				free(rgba);
 				return NULL;
@@ -1228,6 +1366,9 @@ term_atlas_lookup (term_state_t *st, uint32_t cp, uint32_t tflags, float scale, 
 			g->key = raw_k;
 			g->phys_w = gw;
 			g->phys_h = gh;
+			g->baseline_from_top_px = gm.baseline_from_top_px;
+			g->left_origin_px = gm.left_origin_px;
+			g->advance_px = gm.advance_px;
 			g->u0 = (float) st->atlas_cx / (float) TERM_ATLAS_SIZE;
 			g->v0 = (float) st->atlas_cy / (float) TERM_ATLAS_SIZE;
 			g->du = (float) gw / (float) TERM_ATLAS_SIZE;
@@ -1245,6 +1386,14 @@ term_atlas_lookup (term_state_t *st, uint32_t cp, uint32_t tflags, float scale, 
 	if (allow_reset)
 		term_atlas_clear(st);
 	return NULL;
+}
+
+static const term_glyph_t *
+term_atlas_lookup (term_state_t *st, uint32_t cp, uint32_t tflags, float scale, bool allow_reset)
+{
+	char u8[5];
+	term_utf8_encode(cp, u8);
+	return term_atlas_lookup_utf8(st, u8, tflags, scale, allow_reset);
 }
 
 static void
@@ -1284,6 +1433,105 @@ term_push_rect (float **buf, int *count, int *cap,
 }
 
 static void
+term_push_stroked_rrect (float **buf, int *count, int *cap,
+                         float x, float y, float w, float h,
+                         float radius, float lw,
+                         const float rgba[4], const float clip[4])
+{
+	if (w <= 0.0f || h <= 0.0f || lw <= 0.0f || rgba[3] <= 0.001f)
+		return;
+	if (*count >= *cap) {
+		int nc = *cap ? (*cap * 2) : 512;
+		float *nb = realloc(*buf, (size_t) nc * 36u * sizeof(float));
+		if (!nb)
+			return;
+		*buf = nb;
+		*cap = nc;
+	}
+	float *dst = *buf + (size_t) (*count) * 36u;
+	memset(dst, 0, 36u * sizeof(float));
+	dst[0]  = 2.0f;
+	dst[1]  = x;
+	dst[2]  = y;
+	dst[3]  = w;
+	dst[4]  = h;
+	dst[9]  = radius;
+	dst[10] = lw;
+	dst[16] = rgba[0];
+	dst[17] = rgba[1];
+	dst[18] = rgba[2];
+	dst[19] = rgba[3];
+	if (clip) {
+		dst[20] = clip[0];
+		dst[21] = clip[1];
+		dst[22] = clip[2];
+		dst[23] = clip[3];
+	}
+	(*count)++;
+}
+
+static void
+term_intersect_clip (const float a[4], const float b[4], float out[4])
+{
+	if (!b) {
+		memcpy(out, a, 4u * sizeof(float));
+		return;
+	}
+	float x1 = fmaxf(a[0], b[0]);
+	float y1 = fmaxf(a[1], b[1]);
+	float x2 = fminf(a[0] + a[2], b[0] + b[2]);
+	float y2 = fminf(a[1] + a[3], b[1] + b[3]);
+	out[0] = x1;
+	out[1] = y1;
+	out[2] = fmaxf(0.0f, x2 - x1);
+	out[3] = fmaxf(0.0f, y2 - y1);
+}
+
+static void
+term_emit_underline (float **buf, int *count, int *cap,
+                     uint8_t ul_style, float x, float y, float w, float ch,
+                     float baseline_y, float descent,
+                     const float rgba[4], const float clip[4])
+{
+	float uy = fminf(y + ch - 1.5f, y + baseline_y + fmaxf(1.5f, descent * 0.45f));
+	switch (ul_style) {
+	case 2: /* double */
+		term_push_rect(buf, count, cap, x, fmaxf(y, uy - 1.5f), w, 1.0f, 0.0f, rgba, clip);
+		term_push_rect(buf, count, cap, x, fminf(y + ch - 1.0f, uy + 0.5f), w, 1.0f, 0.0f, rgba, clip);
+		break;
+	case 3: { /* curly / undercurl */
+		float step = 2.0f;
+		float amp = 1.15f;
+		float cy = fminf(y + ch - 2.0f, uy);
+		for (float px = 0.0f; px < w; px += step) {
+			float phase = (x + px) * 0.85f;
+			float dy = sinf(phase) * amp;
+			float seg = fminf(step + 0.35f, w - px);
+			term_push_rect(buf, count, cap, x + px, cy + dy, seg, 1.15f, 0.5f, rgba, clip);
+		}
+		break;
+	}
+	case 4: { /* dotted */
+		for (float px = 0.0f; px < w; px += 3.0f) {
+			float seg = fminf(1.5f, w - px);
+			term_push_rect(buf, count, cap, x + px, uy, seg, 1.2f, 0.5f, rgba, clip);
+		}
+		break;
+	}
+	case 5: { /* dashed */
+		for (float px = 0.0f; px < w; px += 5.5f) {
+			float seg = fminf(3.5f, w - px);
+			term_push_rect(buf, count, cap, x + px, uy, seg, 1.0f, 0.0f, rgba, clip);
+		}
+		break;
+	}
+	default: /* straight (1) */
+		term_push_rect(buf, count, cap, x, uy, w, 1.0f, 0.0f, rgba, clip);
+		break;
+	}
+}
+
+static void
 term_push_glyph_quad (term_state_t *st, int *count,
                       float x, float y, float w, float h,
                       const term_glyph_t *g, const float rgba[4],
@@ -1317,18 +1565,65 @@ term_push_glyph_quad (term_state_t *st, int *count,
 	(*count)++;
 }
 
-/* Crisp seamless geometric box-drawing & block elements (`U+2500..U+259F'). */
+/* Crisp seamless geometric box-drawing (`U+2500..U+259F', with true SDF
+   quarter-circle rounded corners `U+256D..U+2570') and Braille dot matrix
+   (`U+2800..U+28FF') for rock-steady modern TUI spinners and frames. */
 static bool
 term_emit_box_drawing (float **buf, int *count, int *cap,
                        uint32_t cp, float x, float y, float cw, float ch,
                        const float fg[4], const float clip[4])
 {
+	if (cp >= 0x2800u && cp <= 0x28FFu) {
+		uint32_t bits = cp - 0x2800u;
+		if (bits == 0u)
+			return true;
+		static const uint8_t k_bit_col[8] = { 0, 0, 0, 1, 1, 1, 0, 1 };
+		static const uint8_t k_bit_row[8] = { 0, 1, 2, 0, 1, 2, 3, 3 };
+		float dot_d = fmaxf(1.6f, fminf(cw * 0.28f, ch * 0.15f));
+		float rad = dot_d * 0.5f;
+		float col_x[2] = { x + cw * 0.28f - rad, x + cw * 0.72f - rad };
+		float row_y[4] = {
+			y + ch * 0.16f - rad,
+			y + ch * 0.38f - rad,
+			y + ch * 0.60f - rad,
+			y + ch * 0.82f - rad
+		};
+		for (int b = 0; b < 8; b++) {
+			if (bits & (1u << b))
+				term_push_rect(buf, count, cap,
+				               col_x[k_bit_col[b]], row_y[k_bit_row[b]],
+				               dot_d, dot_d, rad, fg, clip);
+		}
+		return true;
+	}
 	if (cp < 0x2500u || cp > 0x259Fu)
 		return false;
 	float lw = fmaxf(1.0f, roundf(cw * 0.14f));
 	float hw = lw * 1.8f;
 	float mx = x + floorf((cw - lw) * 0.5f);
 	float my = y + floorf((ch - lw) * 0.5f);
+
+	/* True anti-aliased SDF quarter-circle rounded box corners (`╭ ╮ ╯ ╰'). */
+	if (cp >= 0x256Du && cp <= 0x2570u) {
+		float cx = mx;
+		float cy = my;
+		float xm = cx + lw * 0.5f;
+		float ym = cy + lw * 0.5f;
+		float rad = fminf(cw, ch) * 0.5f;
+		float cell_rect[4] = { x, y, cw, ch };
+		float cclip[4];
+		term_intersect_clip(cell_rect, clip, cclip);
+		if (cclip[2] > 0.0f && cclip[3] > 0.0f) {
+			float rx = xm, ry = ym;
+			if (cp == 0x256Eu) { rx = xm - cw * 2.0f; ry = ym; }
+			else if (cp == 0x256Fu) { rx = xm - cw * 2.0f; ry = ym - ch * 2.0f; }
+			else if (cp == 0x2570u) { rx = xm; ry = ym - ch * 2.0f; }
+			term_push_stroked_rrect(buf, count, cap,
+			                        rx, ry, cw * 2.0f, ch * 2.0f,
+			                        rad, lw, fg, cclip);
+		}
+		return true;
+	}
 
 	if (cp >= 0x2580u && cp <= 0x259Fu) {
 		switch (cp) {
@@ -1411,11 +1706,21 @@ term_refresh_metrics_locked (term_state_t *st, int phys_w, int phys_h, float sca
 		                      &mw, &mh, &asc, &desc)
 		    && mw > 2.0f && mh > 4.0f) {
 			st->cell_w = fmaxf(6.0f, roundf(mw));
-			st->cell_h = fmaxf(12.0f, ceilf(mh * 1.18f));
+			float line_h = fmaxf(mh, asc + desc);
+			st->cell_h = fmaxf(12.0f, ceilf(line_h * 1.18f));
+			st->cell_ascent = asc;
+			st->cell_descent = desc;
+			float lead = fmaxf(0.0f, st->cell_h - (asc + desc));
+			st->cell_baseline_y = floorf(lead * 0.5f + asc + 0.5f);
 		} else {
 			st->cell_w = fmaxf(6.0f, roundf(st->font_size * 0.60f));
 			st->cell_h = fmaxf(12.0f, ceilf(st->font_size * 1.35f));
+			st->cell_ascent = st->font_size * 0.85f;
+			st->cell_descent = st->font_size * 0.25f;
+			st->cell_baseline_y = floorf(st->cell_h * 0.78f + 0.5f);
 		}
+		if (st->last_measured_size > 0.0f)
+			term_atlas_clear(st);
 		st->last_measured_size = st->font_size;
 		snprintf(st->last_measured_family, sizeof st->last_measured_family,
 		         "%s", st->font_family);
@@ -1561,23 +1866,48 @@ term_render_internal (term_state_t *st, int phys_w, int phys_h,
 					term_push_rect(&st->shape_buf, &bg_n, &st->shape_cap,
 					               cx, ry, cell_px_w, ch, 0.0f, st->sel_rgba, clip);
 
-				if (cell->flags & 8u)
-					term_push_rect(&st->ov_shape_buf, &ov_n, &st->ov_shape_cap,
-					               cx, ry + ch - 2.0f, cell_px_w, 1.0f, 0.0f, fg, clip);
+				uint8_t eff_ul = cell->ul_style ? cell->ul_style
+					: ((cell->flags & 8u) ? 1u : 0u);
+				if (eff_ul > 0u) {
+					float ul_rgba[4];
+					if (cell->ul_color != 0) {
+						term_resolve_color(st, cell->ul_color, fg, ul_rgba);
+						if (cell->flags & 2u)
+							ul_rgba[3] *= 0.65f;
+					} else {
+						memcpy(ul_rgba, fg, sizeof ul_rgba);
+					}
+					term_emit_underline(&st->ov_shape_buf, &ov_n, &st->ov_shape_cap,
+					                    eff_ul, cx, ry, cell_px_w, ch,
+					                    st->cell_baseline_y, st->cell_descent,
+					                    ul_rgba, clip);
+				}
 
+				if (cell->ext_flags & 1u) {
+					float sy = ry + st->cell_baseline_y - st->cell_ascent * 0.34f;
+					term_push_rect(&st->ov_shape_buf, &ov_n, &st->ov_shape_cap,
+					               cx, floorf(sy + 0.5f), cell_px_w, 1.0f, 0.0f, fg, clip);
+				}
+
+				uint16_t cid = cell->cluster_id;
+				const char *cluster_utf8 = (cid > 0 && cid <= TERM_CLUSTER_CAP && st->clusters[cid - 1][0])
+					? st->clusters[cid - 1] : NULL;
 				uint32_t cp = cell->ch;
-				if (cp <= 32u)
+				if (!cluster_utf8 && cp <= 32u)
 					continue;
 
-				if (term_emit_box_drawing(&st->shape_buf, &bg_n, &st->shape_cap,
-				                          cp, cx, ry, cell_px_w, ch, fg, clip))
+				if (!cluster_utf8
+				    && term_emit_box_drawing(&st->shape_buf, &bg_n, &st->shape_cap,
+				                             cp, cx, ry, cell_px_w, ch, fg, clip))
 					continue;
 
 				uint32_t tflags = 0;
 				if (cell->flags & 1u) tflags |= EGFX_TEXT_BOLD;
 				if (cell->flags & 4u) tflags |= EGFX_TEXT_ITALIC;
 
-				const term_glyph_t *gl = term_atlas_lookup(st, cp, tflags, scale, attempt == 0);
+				const term_glyph_t *gl = cluster_utf8
+					? term_atlas_lookup_utf8(st, cluster_utf8, tflags, scale, attempt == 0)
+					: term_atlas_lookup(st, cp, tflags, scale, attempt == 0);
 				if (!gl) {
 					if (attempt == 0 && st->atlas_cx == 1 && st->atlas_cy == 1) {
 						atlas_overflow = true;
@@ -1587,9 +1917,34 @@ term_render_internal (term_state_t *st, int phys_w, int phys_h,
 				}
 				float gw = (float) gl->phys_w / scale;
 				float gh = (float) gl->phys_h / scale;
-				float gx = floorf((cx + (cell_px_w - gw) * 0.5f) * scale + 0.5f) / scale;
-				float gy = floorf((ry + (ch - gh) * 0.5f) * scale + 0.5f) / scale;
-				term_push_glyph_quad(st, &lbl_n, gx, gy, gw, gh, gl, fg, clip);
+				float g_base = gl->baseline_from_top_px / scale;
+				float g_left = gl->left_origin_px / scale;
+				float g_adv  = gl->advance_px / scale;
+				float draw_scale = 1.0f;
+				float ink_adv = fmaxf(g_adv, gw - (4.0f / scale));
+				if (ink_adv > cell_px_w * 1.06f && ink_adv > 1.0f)
+					draw_scale = fminf(draw_scale, (cell_px_w * 1.02f) / ink_adv);
+				float ink_h = fmaxf(1.0f, gh - (4.0f / scale));
+				if (ink_h > ch * 1.04f)
+					draw_scale = fminf(draw_scale, ch / ink_h);
+				float dw = gw * draw_scale;
+				float dh = gh * draw_scale;
+				float gx, gy;
+				if (g_base > 0.5f && g_adv > 0.1f) {
+					float d_base = g_base * draw_scale;
+					float d_left = g_left * draw_scale;
+					float d_adv  = g_adv  * draw_scale;
+					gx = cx + (cell_px_w - d_adv) * 0.5f - d_left;
+					gy = ry + st->cell_baseline_y - d_base;
+					if (gl->is_color && (gy < ry - 1.0f || gy + dh > ry + ch + 1.0f))
+						gy = ry + (ch - dh) * 0.5f;
+				} else {
+					gx = cx + (cell_px_w - dw) * 0.5f;
+					gy = ry + (ch - dh) * 0.5f;
+				}
+				gx = floorf(gx * scale + 0.5f) / scale;
+				gy = floorf(gy * scale + 0.5f) / scale;
+				term_push_glyph_quad(st, &lbl_n, gx, gy, dw, dh, gl, fg, clip);
 			}
 			if (atlas_overflow)
 				break;
@@ -1649,9 +2004,18 @@ term_render_internal (term_state_t *st, int phys_w, int phys_h,
 					if (gl) {
 						float gw = (float) gl->phys_w / scale;
 						float gh = (float) gl->phys_h / scale;
+						float g_base = gl->baseline_from_top_px / scale;
+						float g_left = gl->left_origin_px / scale;
+						float g_adv  = gl->advance_px / scale;
+						float gx = (g_base > 0.5f && g_adv > 0.1f)
+							? (px + (adv - g_adv) * 0.5f - g_left)
+							: (px + (adv - gw) * 0.5f);
+						float gy = (g_base > 0.5f && g_adv > 0.1f)
+							? (cur_y + st->cell_baseline_y - g_base)
+							: (cur_y + (ch - gh) * 0.5f);
 						term_push_glyph_quad(st, &lbl_n,
-						                     px + (adv - gw) * 0.5f,
-						                     cur_y + (ch - gh) * 0.5f,
+						                     floorf(gx * scale + 0.5f) / scale,
+						                     floorf(gy * scale + 0.5f) / scale,
 						                     gw, gh, gl, st->fg_rgba, clip);
 					}
 				}
@@ -2413,7 +2777,7 @@ term_call (void *user, const char *method,
 
 	if (strcmp(method, "configure") == 0) {
 		/* (font-family font-size bg-hex fg-hex accent-hex dark-p [cursor-style]) */
-		char fam[128] = {0}, bg_s[16] = {0}, fg_s[16] = {0}, ac_s[16] = {0}, cs_s[16] = {0};
+		char fam[EGFX_FONT_SPEC_CAP] = {0}, bg_s[16] = {0}, fg_s[16] = {0}, ac_s[16] = {0}, cs_s[16] = {0};
 		if (nargs >= 1) term_copy_arg_str(&args[0], fam, sizeof fam);
 		double fsz = (nargs >= 2 && args[1].kind == EGFX_VAL_DOUBLE) ? args[1].as.d
 			: ((nargs >= 2 && args[1].kind == EGFX_VAL_INT) ? (double) args[1].as.i : 0.0);

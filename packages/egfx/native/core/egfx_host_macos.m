@@ -1559,6 +1559,14 @@ egfx_macos_apply_hole_mask (EgfxClipView *clip_view, double vw, double vh,
 		hole_count = EGFX_MAX_HOLES;
 	CAShapeLayer *mask = [clip_view.layer.mask isKindOfClass:[CAShapeLayer class]]
 		? (CAShapeLayer *) clip_view.layer.mask : [CAShapeLayer layer];
+	mask.actions = @{
+		@"path": [NSNull null],
+		@"bounds": [NSNull null],
+		@"position": [NSNull null],
+		@"frame": [NSNull null],
+		@"fillRule": [NSNull null],
+	};
+	mask.frame = CGRectMake(0, 0, (CGFloat) vw, (CGFloat) vh);
 	if (@available(macOS 13.0, *)) {
 		CGPathRef acc = CGPathCreateWithRect(CGRectMake(0, 0, (CGFloat) vw, (CGFloat) vh), NULL);
 		for (int i = 0; i < hole_count && acc; i++) {

@@ -289,19 +289,78 @@ lx_media_init_once (void)
 	                       g_lxm.cairo_surface_destroy);
 }
 
+static bool
+lx_family_is_emoji (const char *name)
+{
+	if (!name || !name[0])
+		return false;
+	for (const char *p = name; *p; p++) {
+		if ((p[0] == 'e' || p[0] == 'E')
+		    && (p[1] == 'm' || p[1] == 'M')
+		    && (p[2] == 'o' || p[2] == 'O')
+		    && (p[3] == 'j' || p[3] == 'J')
+		    && (p[4] == 'i' || p[4] == 'I'))
+			return true;
+	}
+	return false;
+}
+
+static bool
+lx_utf8_wants_emoji (const char *utf8)
+{
+	if (!utf8)
+		return false;
+	const unsigned char *p = (const unsigned char *) utf8;
+	while (*p) {
+		uint32_t cp = 0;
+		if (*p < 0x80u) {
+			cp = *p++;
+		} else if ((*p & 0xE0u) == 0xC0u && p[1]) {
+			cp = ((uint32_t) (p[0] & 0x1Fu) << 6) | (uint32_t) (p[1] & 0x3Fu);
+			p += 2;
+		} else if ((*p & 0xF0u) == 0xE0u && p[1] && p[2]) {
+			cp = ((uint32_t) (p[0] & 0x0Fu) << 12)
+			   | ((uint32_t) (p[1] & 0x3Fu) << 6)
+			   | (uint32_t) (p[2] & 0x3Fu);
+			p += 3;
+		} else if ((*p & 0xF8u) == 0xF0u && p[1] && p[2] && p[3]) {
+			cp = ((uint32_t) (p[0] & 0x07u) << 18)
+			   | ((uint32_t) (p[1] & 0x3Fu) << 12)
+			   | ((uint32_t) (p[2] & 0x3Fu) << 6)
+			   | (uint32_t) (p[3] & 0x3Fu);
+			p += 4;
+		} else {
+			p++;
+			continue;
+		}
+		if (cp >= 0x1F000u || cp == 0xFE0Fu || cp == 0x20E3u || cp == 0x200Du)
+			return true;
+	}
+	return false;
+}
+
 static void *
-lx_make_font_desc (const char *family, float size_px, uint32_t flags)
+lx_make_font_desc (const char *family, float size_px, uint32_t flags,
+                   bool allow_emoji)
 {
 	float sz = size_px > 4.0f ? size_px : 4.0f;
 	egfx_font_entry_t stack[EGFX_FONT_STACK_MAX];
 	int nstack = egfx_font_stack_parse(family, stack, EGFX_FONT_STACK_MAX);
 	float primary_scale = (nstack > 0) ? stack[0].scale : 1.0f;
 
+	/* Pango 1.50+ runs Unicode Emoji itemization before font matching: if an
+	   explicit color-emoji family (e.g. "Noto Color Emoji") appears in the
+	   PangoFontDescription family list, ASCII '#', '*', and '0'-'9' (which
+	   carry Emoji=Yes as keycap bases) get hijacked into the color-emoji font.
+	   Omit explicit emoji families for non-emoji text; fontconfig still
+	   resolves real emoji presentation sequences automatically. */
 	char fam_buf[512];
 	fam_buf[0] = '\0';
 	size_t used = 0;
 	for (int i = 0; i < nstack; i++) {
 		const char *mapped = stack[i].name;
+		if (!allow_emoji && lx_family_is_emoji(mapped))
+			continue;
 		if (egfx_font_is_mono_alias(mapped))
 			mapped = "monospace";
 		else if (egfx_font_is_sans_alias(mapped))
@@ -316,6 +375,21 @@ lx_make_font_desc (const char *family, float size_px, uint32_t flags)
 		memcpy(fam_buf + used, mapped, mlen);
 		used += mlen;
 		fam_buf[used] = '\0';
+	}
+	if (!fam_buf[0]) {
+		for (int i = 0; i < nstack; i++) {
+			const char *mapped = stack[i].name;
+			size_t mlen = strlen(mapped);
+			if (used + mlen + 3 >= sizeof(fam_buf))
+				break;
+			if (used > 0) {
+				fam_buf[used++] = ',';
+				fam_buf[used++] = ' ';
+			}
+			memcpy(fam_buf + used, mapped, mlen);
+			used += mlen;
+			fam_buf[used] = '\0';
+		}
 	}
 	if (!fam_buf[0])
 		strcpy(fam_buf, "sans-serif");
@@ -357,7 +431,7 @@ egfx_text_measure (const char *utf8, float size_px, const char *family,
 	pthread_mutex_lock(&g_lx_text_mu);
 
 	void *layout = g_lxm.pango_layout_new(g_lxm.measure_ctx);
-	void *desc = lx_make_font_desc(family, size_px, flags);
+	void *desc = lx_make_font_desc(family, size_px, flags, lx_utf8_wants_emoji(utf8));
 	if (!layout || !desc) {
 		if (desc) g_lxm.pango_font_description_free(desc);
 		if (layout) g_lxm.g_object_unref(layout);
@@ -390,14 +464,16 @@ egfx_text_measure (const char *utf8, float size_px, const char *family,
 }
 
 bool
-egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
-                        const char *family, uint32_t flags, const float *fg_rgb,
-                        uint8_t **out_rgba, int *out_w, int *out_h,
-                        bool *out_is_color)
+egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
+                           const char *family, uint32_t flags, const float *fg_rgb,
+                           uint8_t **out_rgba, int *out_w, int *out_h,
+                           bool *out_is_color,
+                           egfx_text_glyph_metrics_t *out_metrics)
 {
 	if (!utf8 || !utf8[0] || !out_rgba || !out_w || !out_h)
 		return false;
 	if (out_is_color) *out_is_color = false;
+	if (out_metrics) memset(out_metrics, 0, sizeof *out_metrics);
 	float phys_sz = size_px * (scale > 0.25f ? scale : 1.0f);
 
 	pthread_once(&g_lx_init_once, lx_media_init_once);
@@ -406,7 +482,7 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
 
 	pthread_mutex_lock(&g_lx_text_mu);
 
-	void *desc = lx_make_font_desc(family, phys_sz, flags);
+	void *desc = lx_make_font_desc(family, phys_sz, flags, lx_utf8_wants_emoji(utf8));
 	void *layout = desc ? g_lxm.pango_layout_new(g_lxm.measure_ctx) : NULL;
 	if (!desc || !layout) {
 		if (desc) g_lxm.pango_font_description_free(desc);
@@ -502,7 +578,22 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
 	*out_rgba = buf;
 	*out_w = w;
 	*out_h = h;
+	if (out_metrics) {
+		out_metrics->baseline_from_top_px = (float) (pad + asc);
+		out_metrics->left_origin_px = (float) (pad + left_extra);
+		out_metrics->advance_px = (float) typo_w;
+	}
 	return true;
+}
+
+bool
+egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
+                        const char *family, uint32_t flags, const float *fg_rgb,
+                        uint8_t **out_rgba, int *out_w, int *out_h,
+                        bool *out_is_color)
+{
+	return egfx_text_rasterize_glyph(utf8, size_px, scale, family, flags, fg_rgb,
+	                                 out_rgba, out_w, out_h, out_is_color, NULL);
 }
 
 static bool

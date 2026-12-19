@@ -309,5 +309,67 @@
       (when (egfx-live-p fake-cv) (egfx-close fake-cv))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+(ert-deftest egfx-mesh-test-dired-remote-loads-files-x ()
+  "Opening remote `/mesh:<host>:<dir>' in Dired must not fail without `tramp'."
+  (should (featurep 'files-x))
+  (should (boundp 'connection-local-default-application))
+  (should (equal (file-remote-p "/mesh:synology:/tmp/") "/mesh:synology:"))
+  (let ((dbuf nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'egfx-mesh-ensure-connected)
+                   (lambda (&optional _spawn) t))
+                  ((symbol-function 'egfx-mesh-rpc-sync)
+                   (lambda (method params &optional _timeout)
+                     (pcase method
+                       ("vfs.stat_batch"
+                        (let ((paths (append (alist-get "paths" params nil nil #'equal) nil)))
+                          `((items . ,(vconcat
+                                       (mapcar (lambda (p)
+                                                 `((exists . t)
+                                                   (path . ,p)
+                                                   (is_dir . ,(equal p "/tmp"))
+                                                   (is_symlink . :json-false)
+                                                   (mode . ,(if (equal p "/tmp") #o755 #o644))
+                                                   (size . 128)
+                                                   (mtime . 1700000000.0)))
+                                               paths))))))
+                       ("vfs.list_dir"
+                        (if (equal (alist-get "path" params nil nil #'equal) "~")
+                            '((path . "/home/tester") (entries . []))
+                          '((path . "/tmp")
+                            (entries . [((name . "hello.txt")
+                                         (kind . "file")
+                                         (mode . #o644)
+                                         (size . 12)
+                                         (mtime . 1700000000.0))]))))
+                       (_ (error "Unexpected RPC in remote Dired test: %s" method))))))
+          (setq dbuf (save-window-excursion
+                       (egfx-mesh-dired "synology" "/tmp")
+                       (current-buffer)))
+          (should (buffer-live-p dbuf))
+          (with-current-buffer dbuf
+            (should (derived-mode-p 'dired-mode))
+            (should (equal default-directory "/mesh:synology:/tmp/"))
+            (should (string-search "hello.txt" (buffer-string)))))
+      (when (buffer-live-p dbuf)
+        (kill-buffer dbuf)))))
+
+(ert-deftest egfx-mesh-test-term-font-stack-forwards-fontset-and-rescale ()
+  "Verify `egfx-mesh-term--font-stack' forwards CJK/Symbol/Emoji fallbacks and rescale."
+  (let ((face-font-rescale-alist '(("LXGW WenKai" . 1.15) ("Symbols Nerd" . 0.9))))
+    (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _f) t))
+              ((symbol-function 'face-attribute)
+               (lambda (_face attr &rest _)
+                 (if (eq attr :family) "PragmataPro" nil)))
+              ((symbol-function 'egfx-mesh-term--probe-font-family)
+               (lambda (sample)
+                 (pcase sample
+                   ("中" "LXGW WenKai Mono")
+                   ("✦" "Symbols Nerd Font")
+                   ("🚀" "Apple Color Emoji")
+                   (_ nil)))))
+      (should (equal (egfx-mesh-term--font-stack (selected-frame))
+                     "PragmataPro,LXGW WenKai Mono@1.150,Symbols Nerd Font@0.900,Apple Color Emoji")))))
+
 (provide 'egfx-mesh-tests)
 ;;; egfx-mesh-tests.el ends here

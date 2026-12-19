@@ -25,7 +25,7 @@
 
 typedef struct {
 	bool used;
-	char family[128];
+	char family[EGFX_FONT_SPEC_CAP];
 	float size_px;
 	uint32_t flags;
 	uint64_t tick;
@@ -466,14 +466,16 @@ egfx_text_measure (const char *utf8, float size_px, const char *family,
 }
 
 bool
-egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
-                        const char *family, uint32_t flags, const float *fg_rgb,
-                        uint8_t **out_rgba, int *out_w, int *out_h,
-                        bool *out_is_color)
+egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
+                           const char *family, uint32_t flags, const float *fg_rgb,
+                           uint8_t **out_rgba, int *out_w, int *out_h,
+                           bool *out_is_color,
+                           egfx_text_glyph_metrics_t *out_metrics)
 {
 	if (!utf8 || !utf8[0] || !out_rgba || !out_w || !out_h)
 		return false;
 	if (out_is_color) *out_is_color = false;
+	if (out_metrics) memset(out_metrics, 0, sizeof *out_metrics);
 
 	double sc = (scale > 0.25f) ? (double) scale : 1.0;
 
@@ -554,7 +556,22 @@ egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
 	*out_rgba = buf;
 	*out_w = w;
 	*out_h = h;
+	if (out_metrics) {
+		out_metrics->baseline_from_top_px = (float) ((double) h - (double) base_y);
+		out_metrics->left_origin_px = (float) (pad + left_extra * sc);
+		out_metrics->advance_px = (float) (typo_w * sc);
+	}
 	return true;
+}
+
+bool
+egfx_text_rasterize_ex (const char *utf8, float size_px, float scale,
+                        const char *family, uint32_t flags, const float *fg_rgb,
+                        uint8_t **out_rgba, int *out_w, int *out_h,
+                        bool *out_is_color)
+{
+	return egfx_text_rasterize_glyph(utf8, size_px, scale, family, flags, fg_rgb,
+	                                 out_rgba, out_w, out_h, out_is_color, NULL);
 }
 
 bool

@@ -360,7 +360,26 @@ impl PtySupervisor {
                             if let Ok(mut sess) = sess_arc.lock() {
                                 sess.last_active_at = now_sec();
                                 let osc_evs = sess.grid.feed_bytes(&buf[..n]);
-                                sess.notify.notify_waiters();
+                                let replies = sess.grid.take_pending_replies();
+                                if !replies.is_empty() {
+                                    if let Some(ref mut w) = sess.writer {
+                                        for rep in replies {
+                                            #[cfg(unix)]
+                                            {
+                                                let _ = w.master_file.write_all(&rep);
+                                                let _ = w.master_file.flush();
+                                            }
+                                            #[cfg(not(unix))]
+                                            if let Some(ref mut sin) = w.stdin_pipe {
+                                                let _ = sin.write_all(&rep);
+                                                let _ = sin.flush();
+                                            }
+                                        }
+                                    }
+                                }
+                                if !sess.grid.is_sync_active() {
+                                    sess.notify.notify_waiters();
+                                }
                                 let lines = sess.grid.visible_lines();
                                 if let Some(findings) =
                                     TapFindings::analyze(&lines, &osc_evs, sess.is_agent)
@@ -528,17 +547,24 @@ impl PtySupervisor {
 
         if since_gen > 0 && wait_ms > 0 {
             let fut = notify.notified();
-            let should_wait = {
+            let (should_wait, in_sync) = {
                 let mut s = sess_arc.lock().map_err(|_| "PTY lock poisoned")?;
                 Self::refresh_child_status(&mut s);
-                s.alive
-                    && s.grid.generation() <= since_gen
-                    && s.grid.scrollback_sequence() <= since_sb_seq
+                let sync_on = s.grid.is_sync_active();
+                let pub_gen = s.grid.published_generation();
+                let wait = s.alive
+                    && (sync_on
+                        || (pub_gen <= since_gen
+                            && s.grid.scrollback_sequence() <= since_sb_seq));
+                (wait, sync_on)
             };
             if should_wait {
-                let _ = tokio::time::timeout(Duration::from_millis(wait_ms.min(1000)), fut).await;
+                let cap_ms = if in_sync { wait_ms.min(200) } else { wait_ms.min(1000) };
+                let _ = tokio::time::timeout(Duration::from_millis(cap_ms), fut).await;
                 // Coalesce sub-millisecond output bursts into crisp ~120-240 Hz frames
-                tokio::time::sleep(Duration::from_millis(3)).await;
+                if !in_sync {
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                }
             }
         }
 
