@@ -371,5 +371,65 @@
       (should (equal (egfx-mesh-term--font-stack (selected-frame))
                      "PragmataPro,LXGW WenKai Mono@1.150,Symbols Nerd Font@0.900,Apple Color Emoji")))))
 
+(ert-deftest egfx-mesh-test-vt500-dcs-apc-bce-acsc-rep-and-utf8-osc ()
+  "Verify live `egfx-meshd' Paul Williams VT500 state machine, BCE, ACSC, REP, and UTF-8 OSC."
+  (skip-unless (egfx-mesh-cli-path))
+  (egfx-mesh-test--with-daemon
+    (should (egfx-mesh-ensure-connected t))
+    (let ((tbuf (egfx-mesh-open-pty
+                 "local" "ert_vt500" "vt500-gate"
+                 (concat
+                  "printf '\\033]0;终端期瑞验收\\033\\\\';"
+                  "printf '\\033]7;file://local/tmp/中文目录\\007';"
+                  "printf '\\033_Gi=31,a=q;AAAA\\033\\\\\\033Pq#0~\\033\\\\\\033[>4;2m';"
+                  "printf '\\033(0lq\\033[3bk\\033(B\\033[48;2;70;71;89m\\033[K\\033[0m\\r\\n';"
+                  "printf '\\033[?1;1002;1006h\\033[6 qREADY_VT500\\r\\n'; sleep 1")
+                 temporary-file-directory nil)))
+      (unwind-protect
+          (let ((dl (+ (float-time) 4.0))
+                (sc nil))
+            (while (and (not sc) (< (float-time) dl))
+              (sleep-for 0.05)
+              (let* ((resp (egfx-mesh-rpc-sync
+                            "pty.screen"
+                            '(("node" . "local") ("pty_id" . "ert_vt500") ("since_gen" . 0))
+                            3.0))
+                     (scr (alist-get 'screen resp))
+                     (rows (append (alist-get 'dirty_rows scr) nil)))
+                (when (cl-some (lambda (r) (string-search "READY_VT500" (or (alist-get 't r) "")))
+                               rows)
+                  (setq sc scr))))
+            (should sc)
+            ;; 1. UTF-8 OSC 0 title (with 0x9C byte in `期') and UTF-8 OSC 7 cwd decoded without truncation.
+            (should (equal (alist-get 'title sc) "终端期瑞验收"))
+            (should (equal (alist-get 'cwd sc) "/tmp/中文目录"))
+            ;; 2. APC/DCS absorbed with zero screen leak; `ESC ( 0` + `REP` drew `┌────┐' + BCE trailing bg!
+            (let* ((rows (append (alist-get 'dirty_rows sc) nil))
+                   (r0 (cl-find-if (lambda (r) (= (alist-get 'r r) 0)) rows)))
+              (should r0)
+              (should (string-prefix-p "┌────┐" (alist-get 't r0)))
+              (should-not (string-search "Gi=31" (alist-get 't r0)))
+              ;; BCE trailing columns carry non-empty styled background span `[6, cols, 0, #x01464759, 0]'.
+              (should (> (length (alist-get 't r0)) 6))
+              (should (cl-some (lambda (sp)
+                                 (= (aref sp 3) #x01464759))
+                               (append (alist-get 's r0) nil))))
+            ;; 3. `pty.frame_b64' encodes `2FTM' mode flags (`DECCKM` + `DECSCUSR 6` + SGR mouse).
+            (let* ((fresp (egfx-mesh-rpc-sync
+                           "pty.frame_b64"
+                           '(("node" . "local") ("pty_id" . "ert_vt500") ("since_gen" . 0) ("wait_ms" . 0))
+                           3.0))
+                   (raw (base64-decode-string (alist-get 'frame_b64 fresp))))
+              (should (>= (length raw) 18))
+              (should (equal (substring raw 0 4) "2FTM"))
+              (should (/= (logand (aref raw 12) #x20) 0))
+              (should (= (logand (aref raw 13) #x07) 2))
+              (should (= (logand (ash (aref raw 13) -3) #x07) 2))
+              (should (/= (logand (aref raw 13) #x40) 0))))
+        (ignore-errors
+          (egfx-mesh-rpc-sync
+           "pty.kill" '(("node" . "local") ("pty_id" . "ert_vt500") ("remove" . t)) 3.0))
+        (when (buffer-live-p tbuf) (kill-buffer tbuf))))))
+
 (provide 'egfx-mesh-tests)
 ;;; egfx-mesh-tests.el ends here

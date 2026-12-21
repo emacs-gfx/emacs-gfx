@@ -9,6 +9,7 @@
 
 pub mod semantic_tap;
 pub mod vt_grid;
+pub mod vt_parser;
 
 use crate::fabric::remote_gateway::expand_tilde;
 use crate::pty::semantic_tap::{AgentAttention, TapFindings};
@@ -121,10 +122,10 @@ fn detect_fg_process(_master_fd: i32, fallback_cmd: &str) -> String {
 impl PtySessionInner {
     fn summary_json(&self, host: &str) -> Value {
         let (rows, cols) = self.grid.dimensions();
-        let eff_cwd = if self.grid.cwd.is_empty() {
+        let eff_cwd = if self.grid.cwd().is_empty() {
             &self.initial_cwd
         } else {
-            &self.grid.cwd
+            self.grid.cwd()
         };
         let fg_proc = {
             #[cfg(unix)]
@@ -147,11 +148,11 @@ impl PtySessionInner {
             "command": self.command,
             "fg_process": fg_proc,
             "cwd": eff_cwd,
-            "title": self.grid.title,
+            "title": self.grid.title(),
             "is_agent": self.is_agent,
             "pid": self.pid,
             "alive": self.alive,
-            "exit_code": self.exit_code.or(self.grid.last_exit_code),
+            "exit_code": self.exit_code.or(self.grid.last_exit_code()),
             "rows": rows,
             "cols": cols,
             "alt_screen": self.grid.is_alt_screen(),
@@ -571,10 +572,10 @@ impl PtySupervisor {
         let mut sess = sess_arc.lock().map_err(|_| "PTY lock poisoned")?;
         Self::refresh_child_status(&mut sess);
         let (gen_v, sb_seq, frame_opt) = sess.grid.pack_frame_b64(since_gen, since_sb_seq);
-        let eff_cwd = if sess.grid.cwd.is_empty() {
+        let eff_cwd = if sess.grid.cwd().is_empty() {
             sess.initial_cwd.clone()
         } else {
-            sess.grid.cwd.clone()
+            sess.grid.cwd().to_string()
         };
         Ok(json!({
             "ok": true,
@@ -584,7 +585,7 @@ impl PtySupervisor {
             "gen": gen_v,
             "sb_seq": sb_seq,
             "cwd": eff_cwd,
-            "title": sess.grid.title,
+            "title": sess.grid.title(),
             "frame_b64": frame_opt.unwrap_or_default(),
         }))
     }
@@ -612,7 +613,7 @@ impl PtySupervisor {
             "pty_id": sess.pty_id,
             "node": self.host_name,
             "alive": sess.alive,
-            "exit_code": sess.exit_code.or(sess.grid.last_exit_code),
+            "exit_code": sess.exit_code.or(sess.grid.last_exit_code()),
             "attention": sess.attention,
             "oauth_url": sess.oauth_url,
             "detected_ports": sess.detected_ports,

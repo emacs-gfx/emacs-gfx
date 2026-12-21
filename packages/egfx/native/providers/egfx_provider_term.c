@@ -139,9 +139,18 @@ typedef struct {
 	int cursor_r;
 	int cursor_c;
 	int cursor_style; /* 0=bar, 1=box, 2=hbar */
+	int configured_cursor_style;
+	uint8_t decsusr_override; /* 0=default, 1=box, 2=bar, 3=hbar */
 	bool cursor_visible;
 	bool alt_screen;
 	bool bracketed_paste;
+	bool app_cursor;
+	bool focus_events;
+	uint8_t mouse_mode; /* 0=off, 1=?1000, 2=?1002, 3=?1003 */
+	bool mouse_sgr;
+	uint8_t mouse_btn_down;
+	int last_mouse_col;
+	int last_mouse_row;
 	bool focused;
 	bool alive;
 
@@ -703,17 +712,27 @@ term_apply_binary_frame (term_state_t *st, const uint8_t *buf, size_t len)
 	int cols        = (int) term_read_u16_le(buf + 6);
 	int cur_r       = (int) term_read_u16_le(buf + 8);
 	int cur_c       = (int) term_read_u16_le(buf + 10);
-	uint8_t flags   = buf[12];
-	int sb_count    = (int) term_read_u16_le(buf + 14);
-	int dirty_count = (int) term_read_u16_le(buf + 16);
+	uint8_t flags    = buf[12];
+	uint8_t mode_ext = is_v2 ? buf[13] : 0u;
+	int sb_count     = (int) term_read_u16_le(buf + 14);
+	int dirty_count  = (int) term_read_u16_le(buf + 16);
 	size_t pos = 18;
 
 	egfx_pmutex_lock(&st->mu);
 	bool prev_alt = st->alt_screen;
 	bool new_alt = (flags & 0x02u) != 0;
-	st->cursor_visible  = (flags & 0x01u) != 0;
-	st->alt_screen      = new_alt;
-	st->bracketed_paste = (flags & 0x10u) != 0;
+	st->cursor_visible   = (flags & 0x01u) != 0;
+	st->alt_screen       = new_alt;
+	st->bracketed_paste  = (flags & 0x10u) != 0;
+	st->app_cursor       = (flags & 0x20u) != 0;
+	st->focus_events     = (flags & 0x40u) != 0;
+	st->decsusr_override = mode_ext & 0x07u;
+	st->mouse_mode       = (mode_ext >> 3) & 0x07u;
+	st->mouse_sgr        = (mode_ext & 0x40u) != 0;
+	if (st->decsusr_override == 1u)      st->cursor_style = 1;
+	else if (st->decsusr_override == 2u) st->cursor_style = 0;
+	else if (st->decsusr_override == 3u) st->cursor_style = 2;
+	else                                 st->cursor_style = st->configured_cursor_style;
 	if (prev_alt != new_alt)
 		st->scroll_px = 0.0f;
 
@@ -2874,7 +2893,34 @@ term_render_internal (term_state_t *st, int phys_w, int phys_h,
    ------------------------------------------------------------------------- */
 
 static int
-term_encode_vt_key (const egfx_input_event_t *ev, char out[32])
+term_format_mouse_packet (int cb, int col_1, int row_1, bool release, bool sgr, char out[32])
+{
+	if (col_1 < 1) col_1 = 1;
+	if (row_1 < 1) row_1 = 1;
+	if (sgr)
+		return snprintf(out, 32, "\x1b[<%d;%d;%d%c", cb, col_1, row_1, release ? 'm' : 'M');
+	if (col_1 > 223 || row_1 > 223)
+		return 0;
+	int x10_cb = release ? ((cb & ~3) | 3) : cb;
+	out[0] = '\x1b';
+	out[1] = '[';
+	out[2] = 'M';
+	out[3] = (char) (32 + (x10_cb & 0xFF));
+	out[4] = (char) (32 + col_1);
+	out[5] = (char) (32 + row_1);
+	return 6;
+}
+
+static int
+term_mouse_mod_bits (uint32_t m)
+{
+	return ((m & EGFX_MOD_SHIFT) ? 4 : 0)
+	     | ((m & EGFX_MOD_ALT)   ? 8 : 0)
+	     | ((m & EGFX_MOD_CTRL)  ? 16 : 0);
+}
+
+static int
+term_encode_vt_key (const egfx_input_event_t *ev, bool app_cursor, char out[32])
 {
 	uint32_t k = ev->code;
 	uint32_t m = ev->modifiers;
@@ -2894,6 +2940,8 @@ term_encode_vt_key (const egfx_input_event_t *ev, char out[32])
 	if (arrow_ch) {
 		if (mod_param > 1)
 			return snprintf(out, 32, "\x1b[1;%d%c", mod_param, arrow_ch);
+		if (app_cursor)
+			return snprintf(out, 32, "\x1bO%c", arrow_ch);
 		return snprintf(out, 32, "\x1b[%c", arrow_ch);
 	}
 
@@ -3109,8 +3157,13 @@ term_on_input (void *user, const egfx_input_event_t *ev)
 			break;
 		}
 
+		bool app_cur = false;
+		egfx_pmutex_lock(&st->mu);
+		app_cur = st->app_cursor;
+		egfx_pmutex_unlock(&st->mu);
+
 		char seq[32];
-		int n = term_encode_vt_key(ev, seq);
+		int n = term_encode_vt_key(ev, app_cur, seq);
 		if (n > 0) {
 			egfx_pmutex_lock(&st->mu);
 			if (st->scroll_px > 0.0f) {
@@ -3130,11 +3183,29 @@ term_on_input (void *user, const egfx_input_event_t *ev)
 	}
 
 	case EGFX_EV_WHEEL: {
-		bool is_alt = false;
-		int wheel_steps = 0;
+		bool is_alt = false, app_cur = false, use_mouse = false, sgr = false;
+		int wheel_steps = 0, col_1 = 1, row_1 = 1;
 		egfx_pmutex_lock(&st->mu);
 		is_alt = st->alt_screen;
-		if (!is_alt) {
+		app_cur = st->app_cursor;
+		use_mouse = (st->mouse_mode > 0u && !(ev->modifiers & EGFX_MOD_SHIFT));
+		sgr = st->mouse_sgr;
+		if (use_mouse) {
+			int ar, c;
+			term_xy_to_cell_locked(st, ev->x, ev->y, &ar, &c);
+			int sb_n = st->alt_screen ? 0 : st->sb_count;
+			int vr = ar - sb_n;
+			if (vr < 0) vr = 0;
+			if (vr >= st->rows) vr = st->rows - 1;
+			if (c < 0) c = 0;
+			if (c >= st->cols) c = st->cols - 1;
+			col_1 = c + 1;
+			row_1 = vr + 1;
+			float lines = (ev->code == 1u) ? ((float) ev->dy / st->cell_h) : ((float) ev->dy * 3.0f);
+			wheel_steps = (int) roundf(lines);
+			if (wheel_steps == 0 && fabsf((float) ev->dy) > 0.05f)
+				wheel_steps = (ev->dy > 0.0) ? 1 : -1;
+		} else if (!is_alt) {
 			float delta = (ev->code == 1u)
 				? (float) ev->dy
 				: (float) ev->dy * st->cell_h * 3.0f;
@@ -3152,8 +3223,18 @@ term_on_input (void *user, const egfx_input_event_t *ev)
 		}
 		egfx_pmutex_unlock(&st->mu);
 
-		if (is_alt && wheel_steps != 0) {
-			const char *kseq = (wheel_steps > 0) ? "\x1b[A" : "\x1b[B";
+		if (use_mouse && wheel_steps != 0) {
+			int cb = ((wheel_steps > 0) ? 64 : 65) | term_mouse_mod_bits(ev->modifiers);
+			char pkt[32];
+			int pn = term_format_mouse_packet(cb, col_1, row_1, false, sgr, pkt);
+			int cnt = abs(wheel_steps);
+			if (cnt > 5) cnt = 5;
+			for (int i = 0; i < cnt && pn > 0; i++)
+				term_send_pty_bytes(st, (const uint8_t *) pkt, (size_t) pn);
+		} else if (is_alt && wheel_steps != 0) {
+			const char *kseq = (wheel_steps > 0)
+				? (app_cur ? "\x1bOA" : "\x1b[A")
+				: (app_cur ? "\x1bOB" : "\x1b[B");
 			int cnt = abs(wheel_steps);
 			if (cnt > 5) cnt = 5;
 			for (int i = 0; i < cnt; i++)
@@ -3162,11 +3243,27 @@ term_on_input (void *user, const egfx_input_event_t *ev)
 		break;
 	}
 
-	case EGFX_EV_POINTER_DOWN:
-		if (ev->code == 1u) {
-			egfx_pmutex_lock(&st->mu);
-			int ar, c;
-			term_xy_to_cell_locked(st, ev->x, ev->y, &ar, &c);
+	case EGFX_EV_POINTER_DOWN: {
+		char mpkt[32];
+		int mpkt_n = 0;
+		egfx_pmutex_lock(&st->mu);
+		int ar, c;
+		term_xy_to_cell_locked(st, ev->x, ev->y, &ar, &c);
+		if (st->mouse_mode > 0u
+		    && ev->code >= 1u && ev->code <= 3u
+		    && !(ev->modifiers & (EGFX_MOD_SHIFT | EGFX_MOD_SUPER))) {
+			int sb_n = st->alt_screen ? 0 : st->sb_count;
+			int vr = ar - sb_n;
+			if (vr < 0) vr = 0;
+			if (vr >= st->rows) vr = st->rows - 1;
+			if (c < 0) c = 0;
+			if (c >= st->cols) c = st->cols - 1;
+			st->mouse_btn_down = (uint8_t) ev->code;
+			st->last_mouse_col = c + 1;
+			st->last_mouse_row = vr + 1;
+			int cb = ((int) ev->code - 1) | term_mouse_mod_bits(ev->modifiers);
+			mpkt_n = term_format_mouse_packet(cb, c + 1, vr + 1, false, st->mouse_sgr, mpkt);
+		} else if (ev->code == 1u) {
 			if ((ev->modifiers & (EGFX_MOD_SUPER | EGFX_MOD_CTRL)) != 0) {
 				int c0, c1;
 				term_word_bounds_locked(st, ar, c, &c0, &c1);
@@ -3206,41 +3303,81 @@ term_on_input (void *user, const egfx_input_event_t *ev)
 				st->content_gen++;
 				need_redraw = true;
 			}
-			egfx_pmutex_unlock(&st->mu);
 		}
+		egfx_pmutex_unlock(&st->mu);
+		if (mpkt_n > 0)
+			term_send_pty_bytes(st, (const uint8_t *) mpkt, (size_t) mpkt_n);
 		break;
+	}
 
-	case EGFX_EV_POINTER_MOVE:
-		if (ev->code == 1u) {
-			egfx_pmutex_lock(&st->mu);
-			if (st->dragging_selection) {
-				int ar, c;
-				term_xy_to_cell_locked(st, ev->x, ev->y, &ar, &c);
-				if (ar != st->sel_end_row || c != st->sel_end_col || !st->has_selection) {
-					st->sel_end_row = ar;
-					st->sel_end_col = c;
-					st->has_selection = (ar != st->sel_anchor_row || c != st->sel_anchor_col);
-					st->content_gen++;
-					need_redraw = true;
-				}
+	case EGFX_EV_POINTER_MOVE: {
+		char mpkt[32];
+		int mpkt_n = 0;
+		egfx_pmutex_lock(&st->mu);
+		if (st->mouse_mode >= 2u && !(ev->modifiers & EGFX_MOD_SHIFT)
+		    && (st->mouse_btn_down > 0u || st->mouse_mode == 3u)) {
+			int ar, c;
+			term_xy_to_cell_locked(st, ev->x, ev->y, &ar, &c);
+			int sb_n = st->alt_screen ? 0 : st->sb_count;
+			int vr = ar - sb_n;
+			if (vr < 0) vr = 0;
+			if (vr >= st->rows) vr = st->rows - 1;
+			if (c < 0) c = 0;
+			if (c >= st->cols) c = st->cols - 1;
+			int col_1 = c + 1, row_1 = vr + 1;
+			if (col_1 != st->last_mouse_col || row_1 != st->last_mouse_row) {
+				st->last_mouse_col = col_1;
+				st->last_mouse_row = row_1;
+				int base_btn = (st->mouse_btn_down >= 1u && st->mouse_btn_down <= 3u)
+					? ((int) st->mouse_btn_down - 1) : 3;
+				int cb = base_btn | 32 | term_mouse_mod_bits(ev->modifiers);
+				mpkt_n = term_format_mouse_packet(cb, col_1, row_1, false, st->mouse_sgr, mpkt);
 			}
-			egfx_pmutex_unlock(&st->mu);
+		} else if (ev->code == 1u && st->dragging_selection) {
+			int ar, c;
+			term_xy_to_cell_locked(st, ev->x, ev->y, &ar, &c);
+			if (ar != st->sel_end_row || c != st->sel_end_col || !st->has_selection) {
+				st->sel_end_row = ar;
+				st->sel_end_col = c;
+				st->has_selection = (ar != st->sel_anchor_row || c != st->sel_anchor_col);
+				st->content_gen++;
+				need_redraw = true;
+			}
 		}
+		egfx_pmutex_unlock(&st->mu);
+		if (mpkt_n > 0)
+			term_send_pty_bytes(st, (const uint8_t *) mpkt, (size_t) mpkt_n);
 		break;
+	}
 
-	case EGFX_EV_POINTER_UP:
-		if (ev->code == 1u) {
-			egfx_pmutex_lock(&st->mu);
-			if (st->dragging_selection) {
-				st->dragging_selection = false;
-				if (st->has_selection) {
-					emit_sel = term_extract_selection_locked(st);
-					emit_kind = "term-selection";
-				}
+	case EGFX_EV_POINTER_UP: {
+		char mpkt[32];
+		int mpkt_n = 0;
+		egfx_pmutex_lock(&st->mu);
+		if (st->mouse_btn_down > 0u) {
+			int ar, c;
+			term_xy_to_cell_locked(st, ev->x, ev->y, &ar, &c);
+			int sb_n = st->alt_screen ? 0 : st->sb_count;
+			int vr = ar - sb_n;
+			if (vr < 0) vr = 0;
+			if (vr >= st->rows) vr = st->rows - 1;
+			if (c < 0) c = 0;
+			if (c >= st->cols) c = st->cols - 1;
+			int cb = ((int) st->mouse_btn_down - 1) | term_mouse_mod_bits(ev->modifiers);
+			st->mouse_btn_down = 0u;
+			mpkt_n = term_format_mouse_packet(cb, c + 1, vr + 1, true, st->mouse_sgr, mpkt);
+		} else if (ev->code == 1u && st->dragging_selection) {
+			st->dragging_selection = false;
+			if (st->has_selection) {
+				emit_sel = term_extract_selection_locked(st);
+				emit_kind = "term-selection";
 			}
-			egfx_pmutex_unlock(&st->mu);
 		}
+		egfx_pmutex_unlock(&st->mu);
+		if (mpkt_n > 0)
+			term_send_pty_bytes(st, (const uint8_t *) mpkt, (size_t) mpkt_n);
 		break;
+	}
 
 	default:
 		break;
@@ -3446,15 +3583,19 @@ term_call (void *user, const char *method,
 	if (strcmp(method, "set-focused") == 0) {
 		bool foc = (nargs >= 1 && args[0].kind == EGFX_VAL_BOOL && args[0].as.b);
 		bool changed = false;
+		bool send_foc_ev = false;
 		egfx_pmutex_lock(&st->mu);
 		if (st->focused != foc) {
 			st->focused = foc;
 			if (!foc)
 				st->preedit[0] = '\0';
+			send_foc_ev = st->focus_events;
 			st->content_gen++;
 			changed = true;
 		}
 		egfx_pmutex_unlock(&st->mu);
+		if (changed && send_foc_ev)
+			term_send_pty_bytes(st, (const uint8_t *) (foc ? "\x1b[I" : "\x1b[O"), 3);
 		if (changed && st->host && st->host->request_redraw)
 			st->host->request_redraw(st->surf);
 		out_result->kind = EGFX_VAL_BOOL;
@@ -3568,9 +3709,11 @@ term_call (void *user, const char *method,
 			st->sel_rgba[3] = dark_p ? 0.30f : 0.22f;
 		}
 		if (cs_s[0]) {
-			if (strcmp(cs_s, "bar") == 0)       st->cursor_style = 0;
-			else if (strcmp(cs_s, "hbar") == 0) st->cursor_style = 2;
-			else                                st->cursor_style = 1;
+			if (strcmp(cs_s, "bar") == 0)       st->configured_cursor_style = 0;
+			else if (strcmp(cs_s, "hbar") == 0) st->configured_cursor_style = 2;
+			else                                st->configured_cursor_style = 1;
+			if (st->decsusr_override == 0u)
+				st->cursor_style = st->configured_cursor_style;
 		}
 		term_init_palette(st, dark_p);
 		st->content_gen++;
