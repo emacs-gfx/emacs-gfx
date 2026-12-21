@@ -59,10 +59,12 @@ void main() {
         return;
     }
 
+    float sc = max(u.scale, 0.001);
     float gsc = max(gxf.z, 0.001);
     int kind = int(c0.x + 0.5);
-    float pad = max(c2.z * 0.5, 0.0) + 3.0 / gsc;
-    vec2 log_res = u.res / max(u.scale, 0.001);
+    bool crisp_rect = (kind == 1) && !(stroke.a > 0.0 && c2.z > 0.0);
+    float pad = crisp_rect ? 0.0 : (max(c2.z * 0.5, 0.0) + 3.0 / gsc);
+    vec2 log_res = u.res / sc;
     vec2 bmin = vec2(0.0);
     vec2 bmax = log_res;
 
@@ -117,6 +119,20 @@ void main() {
         return;
     }
 
+    if (crisp_rect) {
+        vec2 pmin = floor(wmin * sc + 0.5);
+        vec2 pmax = floor(wmax * sc + 0.5);
+        if (pmax.x <= pmin.x && c0.w * gsc * sc < 1.0) pmax.x = pmin.x + 1.0;
+        if (pmax.y <= pmin.y && c1.x * gsc * sc < 1.0) pmax.y = pmin.y + 1.0;
+        if (pmax.x <= pmin.x || pmax.y <= pmin.y) {
+            gl_Position = vec4(2.0, 2.0, 0.0, 1.0);
+            v_pos = vec4(0.0);
+            return;
+        }
+        wmin = pmin / sc;
+        wmax = pmax / sc;
+    }
+
     int grad_mode = int(c2.w + 0.5);
     if (grad_mode != 0) {
         vec4 gp = cmds[base + 6u];
@@ -141,6 +157,6 @@ void main() {
     vec2 wp = mix(wmin, wmax, corner);
     vec2 lp = (wp - gxf.xy) / gsc;
     v_pos = vec4(lp, wp);
-    vec2 ndc = (wp * u.scale / max(u.res, vec2(1.0))) * 2.0 - 1.0;
+    vec2 ndc = (wp * sc / max(u.res, vec2(1.0))) * 2.0 - 1.0;
     gl_Position = vec4(ndc, 0.0, 1.0);
 }

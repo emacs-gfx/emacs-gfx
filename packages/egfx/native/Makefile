@@ -208,7 +208,7 @@ $(OBJ_DIR)/prov_%.o: providers/%.c providers/egfx_providers_internal.h include/e
 $(OBJ_DIR)/prov_vulkan_linux.o: providers/egfx_vulkan_linux.c providers/egfx_providers_internal.h providers/egfx_vk_spv.h include/egfx_abi.h include/egfx_vk_mini.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(PROV_INC) -c $< -o $@
 
-$(OBJ_DIR)/prov_d3d11_win32.o: providers/egfx_d3d11_win32.c providers/egfx_providers_internal.h include/egfx_abi.h | $(OBJ_DIR)
+$(OBJ_DIR)/prov_d3d11_win32.o: providers/egfx_d3d11_win32.c providers/egfx_providers_internal.h providers/egfx_shaders_hlsl.h include/egfx_abi.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(PROV_INC) -c $< -o $@
 
 $(OBJ_DIR)/prov_gpu_stub.o: providers/egfx_gpu_stub.c providers/egfx_providers_internal.h include/egfx_abi.h | $(OBJ_DIR)
@@ -217,7 +217,7 @@ $(OBJ_DIR)/prov_gpu_stub.o: providers/egfx_gpu_stub.c providers/egfx_providers_i
 $(TEXT_OBJ): $(TEXT_SRC) providers/egfx_providers_internal.h include/egfx_abi.h | $(OBJ_DIR)
 	$(TEXT_CC) $(TEXT_CFLAGS) $(PROV_INC) -c $< -o $@
 
-$(OBJ_DIR)/prov_metal_macos.o: providers/egfx_metal_macos.m providers/egfx_providers_internal.h include/egfx_abi.h | $(OBJ_DIR)
+$(OBJ_DIR)/prov_metal_macos.o: providers/egfx_metal_macos.m providers/egfx_providers_internal.h providers/egfx_shaders_msl.h include/egfx_abi.h | $(OBJ_DIR)
 	$(CC) $(TEXT_CFLAGS) $(PROV_INC) -c $< -o $@
 
 $(MODULE): $(ALL_OBJS)

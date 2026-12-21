@@ -75,7 +75,19 @@ typedef struct {
 	float advance_px;
 	float u0, v0, du, dv;
 	bool is_color;
+	bool is_tile;
 } term_glyph_t;
+
+typedef struct {
+	float fg[4];
+	float bg[4];
+	float ul_rgba[4];
+	uint8_t span_w;
+	uint8_t eff_ul;
+	uint8_t strike;
+	uint8_t selected;
+	uint8_t is_box_cur;
+} term_col_style_t;
 
 typedef struct {
 	egfx_surface_t *surf;
@@ -85,19 +97,25 @@ typedef struct {
 	egfx_pmutex_t mu;
 	egfx_pmutex_t io_mu;
 
-	/* Typography & cell metrics */
+	/* Typography & integer physical-pixel cell grid metrics */
 	char font_family[EGFX_FONT_SPEC_CAP];
 	float font_size;
+	int cell_phys_w;
+	int cell_phys_h;
+	int pad_phys_x;
+	int pad_phys_y;
 	float cell_w;
 	float cell_h;
 	float cell_ascent;
 	float cell_descent;
 	float cell_baseline_y;
 	float last_measured_size;
+	float last_measured_scale;
 	char last_measured_family[EGFX_FONT_SPEC_CAP];
 	int vp_phys_w;
 	int vp_phys_h;
 	float vp_scale;
+	float override_scale;
 
 	/* Theme colors (RGBA 0..1) */
 	bool dark_p;
@@ -165,6 +183,8 @@ typedef struct {
 	int ov_shape_cap;
 	float *label_buf;
 	int label_cap;
+	term_col_style_t *row_styles;
+	int row_styles_cap;
 
 	/* Direct background socket worker to `egfx-meshd' */
 	char sock_addr[512];
@@ -1283,8 +1303,12 @@ term_io_worker (void *arg)
 }
 
 /* -------------------------------------------------------------------------
-   120 FPS GPU Atlas, Box-Drawing & Cell Matrix Renderer
+   120 FPS Physical-Grid GPU Atlas, 3-Channel Glyph Pipeline & Run Renderer
    ------------------------------------------------------------------------- */
+
+#define TERM_KEY_TAG_TEXT      0ULL
+#define TERM_KEY_TAG_PROC_TILE 0x54494C4500000000ULL
+#define TERM_KEY_TAG_FONT_TILE 0x4654494C00000000ULL
 
 static void
 term_atlas_clear (term_state_t *st)
@@ -1309,9 +1333,9 @@ term_hash_u64 (uint64_t x)
 }
 
 static uint64_t
-term_hash_utf8_key (const char *utf8, uint32_t tflags, int sz_q, int sc_q)
+term_hash_utf8_key (const char *utf8, uint32_t tflags, int sz_q, int sc_q, uint64_t tag)
 {
-	uint64_t h = 14695981039346656037ULL;
+	uint64_t h = 14695981039346656037ULL ^ tag;
 	for (const unsigned char *p = (const unsigned char *) utf8; *p; p++) {
 		h ^= (uint64_t) (*p);
 		h *= 1099511628211ULL;
@@ -1322,6 +1346,72 @@ term_hash_utf8_key (const char *utf8, uint32_t tflags, int sz_q, int sc_q)
 	return term_hash_u64(h);
 }
 
+/* Upload an RGBA8 bitmap into the 2048x2048 shelf-packed atlas.
+   When `extrude_edges' is true, allocates a 1px clamped border around the
+   sub-image so GPU bilinear sampling at cell boundaries never bleeds alpha 0. */
+static term_glyph_t *
+term_atlas_store_rgba (term_state_t *st, term_glyph_t *g, uint64_t raw_k,
+                       const uint8_t *rgba, int gw, int gh,
+                       bool is_col, bool is_tile, bool extrude_edges,
+                       const egfx_text_glyph_metrics_t *gm, bool allow_reset)
+{
+	int pad = extrude_edges ? 1 : 0;
+	int up_w = gw + pad * 2;
+	int up_h = gh + pad * 2;
+	if (up_w <= 0 || up_h <= 0 || up_w + 2 > TERM_ATLAS_SIZE || up_h + 2 > TERM_ATLAS_SIZE)
+		return NULL;
+
+	if (st->atlas_cx + up_w + 1 > TERM_ATLAS_SIZE) {
+		st->atlas_cx = 1;
+		st->atlas_cy += st->atlas_shelf_h + 1;
+		st->atlas_shelf_h = 0;
+	}
+	if (st->atlas_cy + up_h + 1 > TERM_ATLAS_SIZE) {
+		if (allow_reset)
+			term_atlas_clear(st);
+		return NULL;
+	}
+
+	if (!extrude_edges) {
+		egfx_gpu_2d_atlas_upload(st->gpu, st->atlas_cx, st->atlas_cy, gw, gh, rgba);
+	} else {
+		uint8_t *ext = malloc((size_t) up_w * (size_t) up_h * 4u);
+		if (!ext)
+			return NULL;
+		for (int y = 0; y < up_h; y++) {
+			int sy = (y == 0) ? 0 : ((y > gh) ? (gh - 1) : (y - 1));
+			const uint8_t *srow = rgba + (size_t) sy * (size_t) gw * 4u;
+			uint8_t *drow = ext + (size_t) y * (size_t) up_w * 4u;
+			memcpy(drow, srow, 4u);
+			memcpy(drow + 4u, srow, (size_t) gw * 4u);
+			memcpy(drow + (size_t) (gw + 1) * 4u, srow + (size_t) (gw - 1) * 4u, 4u);
+		}
+		egfx_gpu_2d_atlas_upload(st->gpu, st->atlas_cx, st->atlas_cy, up_w, up_h, ext);
+		free(ext);
+	}
+
+	int inner_x = st->atlas_cx + pad;
+	int inner_y = st->atlas_cy + pad;
+	g->used = true;
+	g->key = raw_k;
+	g->phys_w = gw;
+	g->phys_h = gh;
+	g->baseline_from_top_px = gm ? gm->baseline_from_top_px : 0.0f;
+	g->left_origin_px = gm ? gm->left_origin_px : 0.0f;
+	g->advance_px = gm ? gm->advance_px : (float) gw;
+	g->u0 = (float) inner_x / (float) TERM_ATLAS_SIZE;
+	g->v0 = (float) inner_y / (float) TERM_ATLAS_SIZE;
+	g->du = (float) gw / (float) TERM_ATLAS_SIZE;
+	g->dv = (float) gh / (float) TERM_ATLAS_SIZE;
+	g->is_color = is_col;
+	g->is_tile = is_tile;
+
+	st->atlas_cx += up_w + 1;
+	if (up_h > st->atlas_shelf_h)
+		st->atlas_shelf_h = up_h;
+	return g;
+}
+
 static const term_glyph_t *
 term_atlas_lookup_utf8 (term_state_t *st, const char *utf8, uint32_t tflags,
                         float scale, bool allow_reset)
@@ -1330,7 +1420,7 @@ term_atlas_lookup_utf8 (term_state_t *st, const char *utf8, uint32_t tflags,
 		return NULL;
 	int sz_q = (int) lroundf(st->font_size * 2.0f);
 	int sc_q = (int) lroundf(scale * 100.0f);
-	uint64_t raw_k = term_hash_utf8_key(utf8, tflags, sz_q, sc_q);
+	uint64_t raw_k = term_hash_utf8_key(utf8, tflags, sz_q, sc_q, TERM_KEY_TAG_TEXT);
 	uint32_t mask = TERM_ATLAS_CAP - 1u;
 	uint32_t slot = (uint32_t) raw_k & mask;
 
@@ -1348,37 +1438,10 @@ term_atlas_lookup_utf8 (term_state_t *st, const char *utf8, uint32_t tflags,
 				free(rgba);
 				return NULL;
 			}
-			if (st->atlas_cx + gw + 1 > TERM_ATLAS_SIZE) {
-				st->atlas_cx = 1;
-				st->atlas_cy += st->atlas_shelf_h + 1;
-				st->atlas_shelf_h = 0;
-			}
-			if (st->atlas_cy + gh + 1 > TERM_ATLAS_SIZE) {
-				free(rgba);
-				if (allow_reset)
-					term_atlas_clear(st);
-				return NULL;
-			}
-			egfx_gpu_2d_atlas_upload(st->gpu, st->atlas_cx, st->atlas_cy, gw, gh, rgba);
+			term_glyph_t *res = term_atlas_store_rgba(
+				st, g, raw_k, rgba, gw, gh, is_col, false, false, &gm, allow_reset);
 			free(rgba);
-
-			g->used = true;
-			g->key = raw_k;
-			g->phys_w = gw;
-			g->phys_h = gh;
-			g->baseline_from_top_px = gm.baseline_from_top_px;
-			g->left_origin_px = gm.left_origin_px;
-			g->advance_px = gm.advance_px;
-			g->u0 = (float) st->atlas_cx / (float) TERM_ATLAS_SIZE;
-			g->v0 = (float) st->atlas_cy / (float) TERM_ATLAS_SIZE;
-			g->du = (float) gw / (float) TERM_ATLAS_SIZE;
-			g->dv = (float) gh / (float) TERM_ATLAS_SIZE;
-			g->is_color = is_col;
-
-			st->atlas_cx += gw + 1;
-			if (gh > st->atlas_shelf_h)
-				st->atlas_shelf_h = gh;
-			return g;
+			return res;
 		}
 		if (g->key == raw_k)
 			return g;
@@ -1396,6 +1459,184 @@ term_atlas_lookup (term_state_t *st, uint32_t cp, uint32_t tflags, float scale, 
 	return term_atlas_lookup_utf8(st, u8, tflags, scale, allow_reset);
 }
 
+/* Channel A2: 4x4 MSAA supersampled curved Powerline pill-caps (`U+E0B4..U+E0B7':
+   `   ').  Rasterized once per physical cell dimension `(cw_px x ch_px)'
+   with 1px clamped edge extrusion so pill transitions meet adjacent cell
+   backgrounds with mathematical precision and zero font dependency. */
+static const term_glyph_t *
+term_atlas_lookup_curved_pill (term_state_t *st, uint32_t cp, bool allow_reset)
+{
+	int w = st->cell_phys_w;
+	int h = st->cell_phys_h;
+	if (w < 2 || h < 2)
+		return NULL;
+	uint64_t raw_k = term_hash_u64(
+		TERM_KEY_TAG_PROC_TILE
+		^ ((uint64_t) cp)
+		^ ((uint64_t) (w & 0xFFFF) << 24)
+		^ ((uint64_t) (h & 0xFFFF) << 40));
+	uint32_t mask = TERM_ATLAS_CAP - 1u;
+	uint32_t slot = (uint32_t) raw_k & mask;
+
+	for (uint32_t p = 0; p < TERM_ATLAS_CAP; p++) {
+		term_glyph_t *g = &st->atlas[(slot + p) & mask];
+		if (!g->used) {
+			uint8_t *rgba = calloc((size_t) w * (size_t) h * 4u, 1);
+			if (!rgba)
+				return NULL;
+			bool is_left = (cp == 0xE0B6u || cp == 0xE0B7u);
+			bool is_outline = (cp == 0xE0B5u || cp == 0xE0B7u);
+			float rx = (float) w;
+			float ry = (float) h * 0.5f;
+			float cy = ry;
+			float half_lw = fmaxf(0.65f, roundf((float) w * 0.13f) * 0.5f);
+
+			for (int py = 0; py < h; py++) {
+				for (int px = 0; px < w; px++) {
+					int cov = 0;
+					for (int sy = 0; sy < 4; sy++) {
+						float y = (float) py + ((float) sy + 0.5f) * 0.25f;
+						float dy = y - cy;
+						float ny = dy / ry;
+						for (int sx = 0; sx < 4; sx++) {
+							float sample_x = (float) px + ((float) sx + 0.5f) * 0.25f;
+							float x = is_left ? ((float) w - sample_x) : sample_x;
+							float nx = x / rx;
+							float f = nx * nx + ny * ny - 1.0f;
+							if (!is_outline) {
+								if (f <= 0.0f)
+									cov++;
+							} else {
+								float gx = 2.0f * x / (rx * rx);
+								float gy = 2.0f * dy / (ry * ry);
+								float grad = sqrtf(gx * gx + gy * gy);
+								float dist = fabsf(f) / fmaxf(grad, 1e-5f);
+								if (dist <= half_lw)
+									cov++;
+							}
+						}
+					}
+					if (cov > 0) {
+						uint8_t a = (uint8_t) ((cov * 255 + 8) / 16);
+						uint8_t *dst = rgba + ((size_t) py * (size_t) w + (size_t) px) * 4u;
+						dst[0] = a;
+						dst[1] = a;
+						dst[2] = a;
+						dst[3] = a;
+					}
+				}
+			}
+			term_glyph_t *res = term_atlas_store_rgba(
+				st, g, raw_k, rgba, w, h, false, true, true, NULL, allow_reset);
+			free(rgba);
+			return res;
+		}
+		if (g->key == raw_k)
+			return g;
+	}
+	if (allow_reset)
+		term_atlas_clear(st);
+	return NULL;
+}
+
+/* Channel B: Cell-spanning decorative tile glyphs (`U+E0A3', `U+E0C0..U+E0D7'
+   Powerline Extra flames/waves/pixelated fades, `U+EE00..U+EE0B' Nerd Font
+   progress segments, `U+1FB3C..U+1FBFF' Legacy Computing diagonals).
+   Crops transparent rasterizer padding down to the tight ink bounding box and
+   uploads with 1px edge extrusion so tiles span the full cell edge-to-edge. */
+static bool
+term_is_font_tile_cp (uint32_t cp)
+{
+	return cp == 0xE0A3u
+	    || (cp >= 0xE0C0u && cp <= 0xE0D7u)
+	    || (cp >= 0xEE00u && cp <= 0xEE0Bu)
+	    || (cp >= 0x1FB3Cu && cp <= 0x1FBFFu);
+}
+
+static const term_glyph_t *
+term_atlas_lookup_font_tile (term_state_t *st, uint32_t cp, float scale, bool allow_reset)
+{
+	char u8[5];
+	term_utf8_encode(cp, u8);
+	int sz_q = (int) lroundf(st->font_size * 2.0f);
+	int sc_q = (int) lroundf(scale * 100.0f);
+	uint64_t raw_k = term_hash_utf8_key(u8, 0, sz_q, sc_q, TERM_KEY_TAG_FONT_TILE);
+	uint32_t mask = TERM_ATLAS_CAP - 1u;
+	uint32_t slot = (uint32_t) raw_k & mask;
+
+	for (uint32_t p = 0; p < TERM_ATLAS_CAP; p++) {
+		term_glyph_t *g = &st->atlas[(slot + p) & mask];
+		if (!g->used) {
+			uint8_t *rgba = NULL;
+			int gw = 0, gh = 0;
+			bool is_col = false;
+			egfx_text_glyph_metrics_t gm;
+			memset(&gm, 0, sizeof gm);
+			if (!egfx_text_rasterize_glyph(u8, st->font_size, scale, st->font_family,
+			                               0, NULL, &rgba, &gw, &gh, &is_col, &gm)
+			    || !rgba || gw <= 0 || gh <= 0) {
+				free(rgba);
+				return NULL;
+			}
+			int ix0 = gw, iy0 = gh, ix1 = -1, iy1 = -1;
+			for (int y = 0; y < gh; y++) {
+				const uint8_t *row = rgba + (size_t) y * (size_t) gw * 4u;
+				for (int x = 0; x < gw; x++) {
+					if (row[x * 4 + 3] > 8u) {
+						if (x < ix0) ix0 = x;
+						if (x > ix1) ix1 = x;
+						if (y < iy0) iy0 = y;
+						if (y > iy1) iy1 = y;
+					}
+				}
+			}
+			if (ix1 < ix0 || iy1 < iy0) {
+				free(rgba);
+				return NULL;
+			}
+			int cw_crop = ix1 - ix0 + 1;
+			int ch_crop = iy1 - iy0 + 1;
+			uint8_t *crop = malloc((size_t) cw_crop * (size_t) ch_crop * 4u);
+			if (!crop) {
+				free(rgba);
+				return NULL;
+			}
+			for (int y = 0; y < ch_crop; y++) {
+				memcpy(crop + (size_t) y * (size_t) cw_crop * 4u,
+				       rgba + ((size_t) (iy0 + y) * (size_t) gw + (size_t) ix0) * 4u,
+				       (size_t) cw_crop * 4u);
+			}
+			free(rgba);
+			term_glyph_t *res = term_atlas_store_rgba(
+				st, g, raw_k, crop, cw_crop, ch_crop, is_col, true, true, NULL, allow_reset);
+			free(crop);
+			return res;
+		}
+		if (g->key == raw_k)
+			return g;
+	}
+	if (allow_reset)
+		term_atlas_clear(st);
+	return NULL;
+}
+
+static float *
+term_alloc_shape_row (float **buf, int *count, int *cap)
+{
+	if (*count >= *cap) {
+		int nc = *cap ? (*cap * 2) : 512;
+		float *nb = realloc(*buf, (size_t) nc * 36u * sizeof(float));
+		if (!nb)
+			return NULL;
+		*buf = nb;
+		*cap = nc;
+	}
+	float *dst = *buf + (size_t) (*count) * 36u;
+	memset(dst, 0, 36u * sizeof(float));
+	(*count)++;
+	return dst;
+}
+
 static void
 term_push_rect (float **buf, int *count, int *cap,
                 float x, float y, float w, float h, float radius,
@@ -1403,16 +1644,9 @@ term_push_rect (float **buf, int *count, int *cap,
 {
 	if (w <= 0.0f || h <= 0.0f || rgba[3] <= 0.001f)
 		return;
-	if (*count >= *cap) {
-		int nc = *cap ? (*cap * 2) : 512;
-		float *nb = realloc(*buf, (size_t) nc * 36u * sizeof(float));
-		if (!nb)
-			return;
-		*buf = nb;
-		*cap = nc;
-	}
-	float *dst = *buf + (size_t) (*count) * 36u;
-	memset(dst, 0, 36u * sizeof(float));
+	float *dst = term_alloc_shape_row(buf, count, cap);
+	if (!dst)
+		return;
 	dst[0]  = (radius > 0.0f) ? 2.0f : 1.0f;
 	dst[1]  = x;
 	dst[2]  = y;
@@ -1429,7 +1663,6 @@ term_push_rect (float **buf, int *count, int *cap,
 		dst[22] = clip[2];
 		dst[23] = clip[3];
 	}
-	(*count)++;
 }
 
 static void
@@ -1440,16 +1673,9 @@ term_push_stroked_rrect (float **buf, int *count, int *cap,
 {
 	if (w <= 0.0f || h <= 0.0f || lw <= 0.0f || rgba[3] <= 0.001f)
 		return;
-	if (*count >= *cap) {
-		int nc = *cap ? (*cap * 2) : 512;
-		float *nb = realloc(*buf, (size_t) nc * 36u * sizeof(float));
-		if (!nb)
-			return;
-		*buf = nb;
-		*cap = nc;
-	}
-	float *dst = *buf + (size_t) (*count) * 36u;
-	memset(dst, 0, 36u * sizeof(float));
+	float *dst = term_alloc_shape_row(buf, count, cap);
+	if (!dst)
+		return;
 	dst[0]  = 2.0f;
 	dst[1]  = x;
 	dst[2]  = y;
@@ -1467,7 +1693,63 @@ term_push_stroked_rrect (float **buf, int *count, int *cap,
 		dst[22] = clip[2];
 		dst[23] = clip[3];
 	}
-	(*count)++;
+}
+
+static void
+term_push_line (float **buf, int *count, int *cap,
+                float x0, float y0, float x1, float y1, float lw,
+                const float rgba[4], const float clip[4])
+{
+	if (lw <= 0.0f || rgba[3] <= 0.001f)
+		return;
+	float *dst = term_alloc_shape_row(buf, count, cap);
+	if (!dst)
+		return;
+	dst[0]  = 4.0f;
+	dst[1]  = x0;
+	dst[2]  = y0;
+	dst[3]  = x1;
+	dst[4]  = y1;
+	dst[10] = lw;
+	dst[16] = rgba[0];
+	dst[17] = rgba[1];
+	dst[18] = rgba[2];
+	dst[19] = rgba[3];
+	if (clip) {
+		dst[20] = clip[0];
+		dst[21] = clip[1];
+		dst[22] = clip[2];
+		dst[23] = clip[3];
+	}
+}
+
+static void
+term_push_triangle (float **buf, int *count, int *cap,
+                    float x0, float y0, float x1, float y1, float x2, float y2,
+                    const float rgba[4], const float clip[4])
+{
+	if (rgba[3] <= 0.001f)
+		return;
+	float *dst = term_alloc_shape_row(buf, count, cap);
+	if (!dst)
+		return;
+	dst[0]  = 6.0f;
+	dst[1]  = x0;
+	dst[2]  = y0;
+	dst[3]  = x1;
+	dst[4]  = y1;
+	dst[5]  = x2;
+	dst[6]  = y2;
+	dst[12] = rgba[0];
+	dst[13] = rgba[1];
+	dst[14] = rgba[2];
+	dst[15] = rgba[3];
+	if (clip) {
+		dst[20] = clip[0];
+		dst[21] = clip[1];
+		dst[22] = clip[2];
+		dst[23] = clip[3];
+	}
 }
 
 static void
@@ -1490,43 +1772,47 @@ term_intersect_clip (const float a[4], const float b[4], float out[4])
 static void
 term_emit_underline (float **buf, int *count, int *cap,
                      uint8_t ul_style, float x, float y, float w, float ch,
-                     float baseline_y, float descent,
+                     float baseline_y, float descent, float scale,
                      const float rgba[4], const float clip[4])
 {
-	float uy = fminf(y + ch - 1.5f, y + baseline_y + fmaxf(1.5f, descent * 0.45f));
+	float px = 1.0f / fmaxf(scale, 1.0f);
+	float thick = fmaxf(px, roundf(scale) * px);
+	float uy_raw = fminf(y + ch - thick * 1.5f,
+	                     y + baseline_y + fmaxf(1.5f, descent * 0.45f));
+	float uy = floorf(uy_raw * scale + 0.5f) / scale;
 	switch (ul_style) {
 	case 2: /* double */
-		term_push_rect(buf, count, cap, x, fmaxf(y, uy - 1.5f), w, 1.0f, 0.0f, rgba, clip);
-		term_push_rect(buf, count, cap, x, fminf(y + ch - 1.0f, uy + 0.5f), w, 1.0f, 0.0f, rgba, clip);
+		term_push_rect(buf, count, cap, x, fmaxf(y, uy - thick * 1.5f), w, thick, 0.0f, rgba, clip);
+		term_push_rect(buf, count, cap, x, fminf(y + ch - thick, uy + thick * 0.5f), w, thick, 0.0f, rgba, clip);
 		break;
 	case 3: { /* curly / undercurl */
 		float step = 2.0f;
 		float amp = 1.15f;
 		float cy = fminf(y + ch - 2.0f, uy);
-		for (float px = 0.0f; px < w; px += step) {
-			float phase = (x + px) * 0.85f;
+		for (float dx = 0.0f; dx < w; dx += step) {
+			float phase = (x + dx) * 0.85f;
 			float dy = sinf(phase) * amp;
-			float seg = fminf(step + 0.35f, w - px);
-			term_push_rect(buf, count, cap, x + px, cy + dy, seg, 1.15f, 0.5f, rgba, clip);
+			float seg = fminf(step + 0.35f, w - dx);
+			term_push_rect(buf, count, cap, x + dx, cy + dy, seg, 1.15f, 0.5f, rgba, clip);
 		}
 		break;
 	}
 	case 4: { /* dotted */
-		for (float px = 0.0f; px < w; px += 3.0f) {
-			float seg = fminf(1.5f, w - px);
-			term_push_rect(buf, count, cap, x + px, uy, seg, 1.2f, 0.5f, rgba, clip);
+		for (float dx = 0.0f; dx < w; dx += 3.0f) {
+			float seg = fminf(1.5f, w - dx);
+			term_push_rect(buf, count, cap, x + dx, uy, seg, 1.2f, 0.5f, rgba, clip);
 		}
 		break;
 	}
 	case 5: { /* dashed */
-		for (float px = 0.0f; px < w; px += 5.5f) {
-			float seg = fminf(3.5f, w - px);
-			term_push_rect(buf, count, cap, x + px, uy, seg, 1.0f, 0.0f, rgba, clip);
+		for (float dx = 0.0f; dx < w; dx += 5.5f) {
+			float seg = fminf(3.5f, w - dx);
+			term_push_rect(buf, count, cap, x + dx, uy, seg, thick, 0.0f, rgba, clip);
 		}
 		break;
 	}
 	default: /* straight (1) */
-		term_push_rect(buf, count, cap, x, uy, w, 1.0f, 0.0f, rgba, clip);
+		term_push_rect(buf, count, cap, x, uy, w, thick, 0.0f, rgba, clip);
 		break;
 	}
 }
@@ -1565,14 +1851,61 @@ term_push_glyph_quad (term_state_t *st, int *count,
 	(*count)++;
 }
 
-/* Crisp seamless geometric box-drawing (`U+2500..U+259F', with true SDF
-   quarter-circle rounded corners `U+256D..U+2570') and Braille dot matrix
-   (`U+2800..U+28FF') for rock-steady modern TUI spinners and frames. */
+/* Packed 4-direction arm table for `U+250C..U+256C' (0=none, 1=light, 2=heavy, 3=double).
+   Encoded per codepoint as `(L << 6) | (R << 4) | (U << 2) | D'. */
+#define BX(l, r, u, d) ((uint8_t) (((l) << 6) | ((r) << 4) | ((u) << 2) | (d)))
+static const uint8_t k_box_arms_250c_256c[97] = {
+	/* 250C..250F: ┌ ┍ ┎ ┏ */ BX(0,1,0,1), BX(0,2,0,1), BX(0,1,0,2), BX(0,2,0,2),
+	/* 2510..2513: ┐ ┑ ┒ ┓ */ BX(1,0,0,1), BX(2,0,0,1), BX(1,0,0,2), BX(2,0,0,2),
+	/* 2514..2517: └ ┕ ┖ ┗ */ BX(0,1,1,0), BX(0,2,1,0), BX(0,1,2,0), BX(0,2,2,0),
+	/* 2518..251B: ┘ ┙ ┚ ┛ */ BX(1,0,1,0), BX(2,0,1,0), BX(1,0,2,0), BX(2,0,2,0),
+	/* 251C..2523: ├ ┝ ┞ ┟ ┠ ┡ ┢ ┣ */
+	BX(0,1,1,1), BX(0,2,1,1), BX(0,1,2,1), BX(0,1,1,2),
+	BX(0,1,2,2), BX(0,2,2,1), BX(0,2,1,2), BX(0,2,2,2),
+	/* 2524..252B: ┤ ┥ ┦ ┧ ┨ ┩ ┪ ┫ */
+	BX(1,0,1,1), BX(2,0,1,1), BX(1,0,2,1), BX(1,0,1,2),
+	BX(1,0,2,2), BX(2,0,2,1), BX(2,0,1,2), BX(2,0,2,2),
+	/* 252C..2533: ┬ ┭ ┮ ┯ ┰ ┱ ┲ ┳ */
+	BX(1,1,0,1), BX(2,1,0,1), BX(1,2,0,1), BX(2,2,0,1),
+	BX(1,1,0,2), BX(2,1,0,2), BX(1,2,0,2), BX(2,2,0,2),
+	/* 2534..253B: ┴ ┵ ┶ ┷ ┸ ┹ ┺ ┻ */
+	BX(1,1,1,0), BX(2,1,1,0), BX(1,2,1,0), BX(2,2,1,0),
+	BX(1,1,2,0), BX(2,1,2,0), BX(1,2,2,0), BX(2,2,2,0),
+	/* 253C..254B: ┼ ┽ ┾ ┿ ╀ ╁ ╂ ╃ ╄ ╅ ╆ ╇ ╈ ╉ ╊ ╋ */
+	BX(1,1,1,1), BX(2,1,1,1), BX(1,2,1,1), BX(2,2,1,1),
+	BX(1,1,2,1), BX(1,1,1,2), BX(1,1,2,2), BX(2,1,2,1),
+	BX(1,2,2,1), BX(2,1,1,2), BX(1,2,1,2), BX(2,2,2,1),
+	BX(2,2,1,2), BX(2,1,2,2), BX(1,2,2,2), BX(2,2,2,2),
+	/* 254C..254F: ╌ ╍ ╎ ╏ (handled as dashed before table) */ 0, 0, 0, 0,
+	/* 2550..2553: ═ ║ ╒ ╓ */ BX(3,3,0,0), BX(0,0,3,3), BX(0,3,0,1), BX(0,1,0,3),
+	/* 2554..2557: ╔ ╕ ╖ ╗ */ BX(0,3,0,3), BX(3,0,0,1), BX(1,0,0,3), BX(3,0,0,3),
+	/* 2558..255B: ╘ ╙ ╚ ╛ */ BX(0,3,1,0), BX(0,1,3,0), BX(0,3,3,0), BX(3,0,1,0),
+	/* 255C..255F: ╜ ╝ ╞ ╟ */ BX(1,0,3,0), BX(3,0,3,0), BX(0,3,1,1), BX(0,1,3,3),
+	/* 2560..2563: ╠ ╡ ╢ ╣ */ BX(0,3,3,3), BX(3,0,1,1), BX(1,0,3,3), BX(3,0,3,3),
+	/* 2564..2567: ╤ ╥ ╦ ╧ */ BX(3,3,0,1), BX(1,1,0,3), BX(3,3,0,3), BX(3,3,1,0),
+	/* 2568..256C: ╨ ╩ ╪ ╫ ╬ */ BX(1,1,3,0), BX(3,3,3,0), BX(3,3,1,1), BX(1,1,3,3), BX(3,3,3,3)
+};
+#undef BX
+
+/* Channel A1: Procedural vector tile engine covering:
+   - Box Drawing (`U+2500..U+257F': light, heavy, dashed, double-line, rounded, diagonal)
+   - Block Elements (`U+2580..U+259F': eighths, edges, shades, 2x2 quadrants)
+   - Geometric Corner Triangles (`U+25E2..U+25E5': `◢ ◣ ◤ ◥')
+   - Braille Patterns (`U+2800..U+28FF': 2x4 dot matrix)
+   - Powerline Triangles & Slashes (`U+E0B0..U+E0B3', `U+E0B8..U+E0BF')
+   - Legacy Computing Sextants (`U+1FB00..U+1FB3B': all 60 2x3 sub-cell matrices) */
 static bool
-term_emit_box_drawing (float **buf, int *count, int *cap,
-                       uint32_t cp, float x, float y, float cw, float ch,
-                       const float fg[4], const float clip[4])
+term_emit_procedural_tile (float **buf, int *count, int *cap,
+                           uint32_t cp, float x, float y, float cw, float ch,
+                           float scale, const float fg[4], const float clip[4])
 {
+	float px = 1.0f / fmaxf(scale, 1.0f);
+	float lw_px = fmaxf(1.0f, roundf(cw * scale * 0.13f));
+	float hw_px = fmaxf(lw_px + 1.0f, roundf(lw_px * 1.85f));
+	float lw = lw_px * px;
+	float hw = hw_px * px;
+
+	/* Braille 2x4 dot matrix (`U+2800..U+28FF') */
 	if (cp >= 0x2800u && cp <= 0x28FFu) {
 		uint32_t bits = cp - 0x2800u;
 		if (bits == 0u)
@@ -1596,28 +1929,201 @@ term_emit_box_drawing (float **buf, int *count, int *cap,
 		}
 		return true;
 	}
+
+	/* Powerline triangles, chevrons & diagonal wedges (`U+E0B0..U+E0B3', `U+E0B8..U+E0BF') */
+	if ((cp >= 0xE0B0u && cp <= 0xE0B3u) || (cp >= 0xE0B8u && cp <= 0xE0BFu)) {
+		float cell_rect[4] = { x, y, cw, ch };
+		float cclip[4];
+		term_intersect_clip(cell_rect, clip, cclip);
+		if (cclip[2] <= 0.0f || cclip[3] <= 0.0f)
+			return true;
+		float my = y + ch * 0.5f;
+		float pl_lw = fmaxf(lw, 1.35f * px);
+		switch (cp) {
+		case 0xE0B0u: /*  right solid triangle */
+			term_push_triangle(buf, count, cap, x, y, x + cw, my, x, y + ch, fg, cclip);
+			return true;
+		case 0xE0B1u: /*  right thin chevron */
+			term_push_line(buf, count, cap, x, y, x + cw - pl_lw * 0.5f, my, pl_lw, fg, cclip);
+			term_push_line(buf, count, cap, x + cw - pl_lw * 0.5f, my, x, y + ch, pl_lw, fg, cclip);
+			return true;
+		case 0xE0B2u: /*  left solid triangle */
+			term_push_triangle(buf, count, cap, x + cw, y, x + cw, y + ch, x, my, fg, cclip);
+			return true;
+		case 0xE0B3u: /*  left thin chevron */
+			term_push_line(buf, count, cap, x + cw, y, x + pl_lw * 0.5f, my, pl_lw, fg, cclip);
+			term_push_line(buf, count, cap, x + pl_lw * 0.5f, my, x + cw, y + ch, pl_lw, fg, cclip);
+			return true;
+		case 0xE0B8u: /*  lower-left triangle */
+			term_push_triangle(buf, count, cap, x, y, x + cw, y + ch, x, y + ch, fg, cclip);
+			return true;
+		case 0xE0BAu: /*  lower-right triangle */
+			term_push_triangle(buf, count, cap, x + cw, y, x + cw, y + ch, x, y + ch, fg, cclip);
+			return true;
+		case 0xE0BCu: /*  upper-left triangle */
+			term_push_triangle(buf, count, cap, x, y, x + cw, y, x, y + ch, fg, cclip);
+			return true;
+		case 0xE0BEu: /*  upper-right triangle */
+			term_push_triangle(buf, count, cap, x, y, x + cw, y, x + cw, y + ch, fg, cclip);
+			return true;
+		case 0xE0B9u: case 0xE0BFu: /*   backslash diagonal */
+			term_push_line(buf, count, cap, x, y, x + cw, y + ch, pl_lw, fg, cclip);
+			return true;
+		case 0xE0BBu: case 0xE0BDu: /*   forward-slash diagonal */
+			term_push_line(buf, count, cap, x + cw, y, x, y + ch, pl_lw, fg, cclip);
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	/* Geometric corner triangles (`U+25E2..U+25E5': `◢ ◣ ◤ ◥') */
+	if (cp >= 0x25E2u && cp <= 0x25E5u) {
+		float cell_rect[4] = { x, y, cw, ch };
+		float cclip[4];
+		term_intersect_clip(cell_rect, clip, cclip);
+		if (cclip[2] <= 0.0f || cclip[3] <= 0.0f)
+			return true;
+		switch (cp) {
+		case 0x25E2u: /* ◢ */
+			term_push_triangle(buf, count, cap, x + cw, y, x + cw, y + ch, x, y + ch, fg, cclip);
+			return true;
+		case 0x25E3u: /* ◣ */
+			term_push_triangle(buf, count, cap, x, y, x + cw, y + ch, x, y + ch, fg, cclip);
+			return true;
+		case 0x25E4u: /* ◤ */
+			term_push_triangle(buf, count, cap, x, y, x + cw, y, x, y + ch, fg, cclip);
+			return true;
+		case 0x25E5u: /* ◥ */
+			term_push_triangle(buf, count, cap, x, y, x + cw, y, x + cw, y + ch, fg, cclip);
+			return true;
+		}
+	}
+
+	/* Legacy Computing 2x3 Sextants (`U+1FB00..U+1FB3B') */
+	if (cp >= 0x1FB00u && cp <= 0x1FB3Bu) {
+		uint32_t mask = (cp - 0x1FB00u) + 1u;
+		if (mask >= 0x15u) mask++;
+		if (mask >= 0x2Au) mask++;
+		float xs[3] = { x, x + cw * 0.5f, x + cw };
+		float ys[4] = { y, y + ch / 3.0f, y + (ch * 2.0f) / 3.0f, y + ch };
+		for (int b = 0; b < 6; b++) {
+			if (mask & (1u << b)) {
+				int col = b & 1;
+				int row = b >> 1;
+				term_push_rect(buf, count, cap,
+				               xs[col], ys[row],
+				               xs[col + 1] - xs[col], ys[row + 1] - ys[row],
+				               0.0f, fg, clip);
+			}
+		}
+		return true;
+	}
+
 	if (cp < 0x2500u || cp > 0x259Fu)
 		return false;
-	float lw = fmaxf(1.0f, roundf(cw * 0.14f));
-	float hw = lw * 1.8f;
-	float mx = x + floorf((cw - lw) * 0.5f);
-	float my = y + floorf((ch - lw) * 0.5f);
 
-	/* True anti-aliased SDF quarter-circle rounded box corners (`╭ ╮ ╯ ╰'). */
+	/* Block Elements (`U+2580..U+259F': eighths, edges, shades, quadrants) */
+	if (cp >= 0x2580u && cp <= 0x259Fu) {
+		if (cp == 0x2580u) {
+			term_push_rect(buf, count, cap, x, y, cw, ch * 0.5f, 0.0f, fg, clip);
+			return true;
+		}
+		if (cp >= 0x2581u && cp <= 0x2588u) {
+			float frac = (float) (cp - 0x2580u) / 8.0f;
+			term_push_rect(buf, count, cap, x, y + ch * (1.0f - frac), cw, ch * frac, 0.0f, fg, clip);
+			return true;
+		}
+		if (cp >= 0x2589u && cp <= 0x258Fu) {
+			float frac = (float) (8u - (cp - 0x2588u)) / 8.0f;
+			term_push_rect(buf, count, cap, x, y, cw * frac, ch, 0.0f, fg, clip);
+			return true;
+		}
+		if (cp == 0x2590u) {
+			term_push_rect(buf, count, cap, x + cw * 0.5f, y, cw * 0.5f, ch, 0.0f, fg, clip);
+			return true;
+		}
+		if (cp >= 0x2591u && cp <= 0x2593u) {
+			float sh[4] = { fg[0], fg[1], fg[2], fg[3] * (cp == 0x2591u ? 0.25f : (cp == 0x2592u ? 0.50f : 0.75f)) };
+			term_push_rect(buf, count, cap, x, y, cw, ch, 0.0f, sh, clip);
+			return true;
+		}
+		if (cp == 0x2594u) { /* ▔ upper one eighth */
+			term_push_rect(buf, count, cap, x, y, cw, ch * 0.125f, 0.0f, fg, clip);
+			return true;
+		}
+		if (cp == 0x2595u) { /* ▕ right one eighth */
+			term_push_rect(buf, count, cap, x + cw * 0.875f, y, cw * 0.125f, ch, 0.0f, fg, clip);
+			return true;
+		}
+		/* 2x2 Quadrants (`U+2596..U+259F': bit0=TL, bit1=TR, bit2=BL, bit3=BR) */
+		static const uint8_t k_quad_masks[10] = {
+			0x04, /* 2596 ▖ BL */
+			0x08, /* 2597 ▗ BR */
+			0x01, /* 2598 ▘ TL */
+			0x0D, /* 2599 ▙ TL+BL+BR */
+			0x09, /* 259A ▚ TL+BR */
+			0x07, /* 259B ▛ TL+TR+BL */
+			0x0B, /* 259C ▜ TL+TR+BR */
+			0x02, /* 259D ▝ TR */
+			0x06, /* 259E ▞ TR+BL */
+			0x0E  /* 259F ▟ TR+BL+BR */
+		};
+		uint8_t qm = k_quad_masks[cp - 0x2596u];
+		float hx = x + cw * 0.5f, hy = y + ch * 0.5f;
+		if (qm & 0x01u) term_push_rect(buf, count, cap, x, y, hx - x, hy - y, 0.0f, fg, clip);
+		if (qm & 0x02u) term_push_rect(buf, count, cap, hx, y, (x + cw) - hx, hy - y, 0.0f, fg, clip);
+		if (qm & 0x04u) term_push_rect(buf, count, cap, x, hy, hx - x, (y + ch) - hy, 0.0f, fg, clip);
+		if (qm & 0x08u) term_push_rect(buf, count, cap, hx, hy, (x + cw) - hx, (y + ch) - hy, 0.0f, fg, clip);
+		return true;
+	}
+
+	float mx = x + floorf((cw - lw) * 0.5f * scale + 0.5f) / scale;
+	float my = y + floorf((ch - lw) * 0.5f * scale + 0.5f) / scale;
+	float hmx = x + floorf((cw - hw) * 0.5f * scale + 0.5f) / scale;
+	float hmy = y + floorf((ch - hw) * 0.5f * scale + 0.5f) / scale;
+
+	/* Straight & dashed horizontal/vertical lines (`U+2500..U+250B', `U+254C..U+254F') */
+	if (cp <= 0x250Bu || (cp >= 0x254Cu && cp <= 0x254Fu)) {
+		bool vert = (cp == 0x2502u || cp == 0x2503u || (cp >= 0x2506u && cp <= 0x2507u)
+		             || (cp >= 0x250Au && cp <= 0x250Bu) || cp == 0x254Eu || cp == 0x254Fu);
+		bool heavy = (cp & 1u) != 0u;
+		float w = heavy ? hw : lw;
+		float cx_l = heavy ? hmx : mx;
+		float cy_l = heavy ? hmy : my;
+		int segs = 1;
+		if (cp == 0x254Cu || cp == 0x254Du || cp == 0x254Eu || cp == 0x254Fu) segs = 2;
+		else if (cp >= 0x2504u && cp <= 0x2507u) segs = 3;
+		else if (cp >= 0x2508u && cp <= 0x250Bu) segs = 4;
+		if (segs == 1) {
+			if (!vert) term_push_rect(buf, count, cap, x, cy_l, cw, w, 0.0f, fg, clip);
+			else       term_push_rect(buf, count, cap, cx_l, y, w, ch, 0.0f, fg, clip);
+		} else {
+			float span = vert ? ch : cw;
+			float step = span / (float) segs;
+			float fill_len = step * 0.62f;
+			for (int s = 0; s < segs; s++) {
+				float off = (float) s * step + (step - fill_len) * 0.5f;
+				if (!vert) term_push_rect(buf, count, cap, x + off, cy_l, fill_len, w, 0.0f, fg, clip);
+				else       term_push_rect(buf, count, cap, cx_l, y + off, w, fill_len, 0.0f, fg, clip);
+			}
+		}
+		return true;
+	}
+
+	/* True anti-aliased SDF quarter-circle rounded corners (`╭ ╮ ╯ ╰' `U+256D..U+2570') */
 	if (cp >= 0x256Du && cp <= 0x2570u) {
-		float cx = mx;
-		float cy = my;
-		float xm = cx + lw * 0.5f;
-		float ym = cy + lw * 0.5f;
+		float xm = mx + lw * 0.5f;
+		float ym = my + lw * 0.5f;
 		float rad = fminf(cw, ch) * 0.5f;
 		float cell_rect[4] = { x, y, cw, ch };
 		float cclip[4];
 		term_intersect_clip(cell_rect, clip, cclip);
 		if (cclip[2] > 0.0f && cclip[3] > 0.0f) {
 			float rx = xm, ry = ym;
-			if (cp == 0x256Eu) { rx = xm - cw * 2.0f; ry = ym; }
+			if (cp == 0x256Eu)      { rx = xm - cw * 2.0f; ry = ym; }
 			else if (cp == 0x256Fu) { rx = xm - cw * 2.0f; ry = ym - ch * 2.0f; }
-			else if (cp == 0x2570u) { rx = xm; ry = ym - ch * 2.0f; }
+			else if (cp == 0x2570u) { rx = xm;             ry = ym - ch * 2.0f; }
 			term_push_stroked_rrect(buf, count, cap,
 			                        rx, ry, cw * 2.0f, ch * 2.0f,
 			                        rad, lw, fg, cclip);
@@ -1625,109 +2131,210 @@ term_emit_box_drawing (float **buf, int *count, int *cap,
 		return true;
 	}
 
-	if (cp >= 0x2580u && cp <= 0x259Fu) {
-		switch (cp) {
-		case 0x2580: term_push_rect(buf, count, cap, x, y, cw, ch * 0.5f, 0.0f, fg, clip); return true;
-		case 0x2584: term_push_rect(buf, count, cap, x, y + ch * 0.5f, cw, ch * 0.5f, 0.0f, fg, clip); return true;
-		case 0x2588: term_push_rect(buf, count, cap, x, y, cw, ch, 0.0f, fg, clip); return true;
-		case 0x258C: term_push_rect(buf, count, cap, x, y, cw * 0.5f, ch, 0.0f, fg, clip); return true;
-		case 0x2590: term_push_rect(buf, count, cap, x + cw * 0.5f, y, cw * 0.5f, ch, 0.0f, fg, clip); return true;
-		case 0x2591: case 0x2592: case 0x2593: {
-			float sh[4] = { fg[0], fg[1], fg[2], fg[3] * (cp == 0x2591 ? 0.25f : (cp == 0x2592 ? 0.50f : 0.75f)) };
-			term_push_rect(buf, count, cap, x, y, cw, ch, 0.0f, sh, clip);
-			return true;
-		}
-		default:
-			if (cp >= 0x2581u && cp <= 0x2587u) {
-				float frac = (float) (cp - 0x2580u) / 8.0f;
-				term_push_rect(buf, count, cap, x, y + ch * (1.0f - frac), cw, ch * frac, 0.0f, fg, clip);
-				return true;
-			}
-			if (cp >= 0x2589u && cp <= 0x258Fu) {
-				float frac = (float) (8u - (cp - 0x2588u)) / 8.0f;
-				term_push_rect(buf, count, cap, x, y, cw * frac, ch, 0.0f, fg, clip);
-				return true;
-			}
-			return false;
-		}
+	/* Diagonal cross & slashes (`╱ ╲ ╳' `U+2571..U+2573') */
+	if (cp >= 0x2571u && cp <= 0x2573u) {
+		float cell_rect[4] = { x, y, cw, ch };
+		float cclip[4];
+		term_intersect_clip(cell_rect, clip, cclip);
+		if (cp == 0x2571u || cp == 0x2573u)
+			term_push_line(buf, count, cap, x + cw, y, x, y + ch, lw, fg, cclip);
+		if (cp == 0x2572u || cp == 0x2573u)
+			term_push_line(buf, count, cap, x, y, x + cw, y + ch, lw, fg, cclip);
+		return true;
 	}
 
-	/* Standard light/heavy/rounded box-drawing lines */
-	bool l = false, r = false, u = false, d = false, heavy = false;
-	switch (cp) {
-	case 0x2500: case 0x2504: case 0x2508: case 0x254C: l = r = true; break;
-	case 0x2501: case 0x2505: case 0x2509: case 0x254D: l = r = heavy = true; break;
-	case 0x2502: case 0x2506: case 0x250A: case 0x254E: u = d = true; break;
-	case 0x2503: case 0x2507: case 0x250B: case 0x254F: u = d = heavy = true; break;
-	case 0x250C: case 0x256D: r = d = true; break;
-	case 0x250F: r = d = heavy = true; break;
-	case 0x2510: case 0x256E: l = d = true; break;
-	case 0x2513: l = d = heavy = true; break;
-	case 0x2514: case 0x2570: r = u = true; break;
-	case 0x2517: r = u = heavy = true; break;
-	case 0x2518: case 0x256F: l = u = true; break;
-	case 0x251B: l = u = heavy = true; break;
-	case 0x251C: u = d = r = true; break;
-	case 0x2523: u = d = r = heavy = true; break;
-	case 0x2524: u = d = l = true; break;
-	case 0x252B: u = d = l = heavy = true; break;
-	case 0x252C: l = r = d = true; break;
-	case 0x2533: l = r = d = heavy = true; break;
-	case 0x2534: l = r = u = true; break;
-	case 0x253B: l = r = u = heavy = true; break;
-	case 0x253C: l = r = u = d = true; break;
-	case 0x254B: l = r = u = d = heavy = true; break;
-	case 0x2550: l = r = heavy = true; break;
-	case 0x2551: u = d = heavy = true; break;
-	case 0x2574: l = true; break;
-	case 0x2575: u = true; break;
-	case 0x2576: r = true; break;
-	case 0x2577: d = true; break;
-	default: return false;
+	/* Half-arms & light/heavy transitions (`U+2574..U+257F') or arm table (`U+250C..U+256C') */
+	uint8_t l = 0, r = 0, u = 0, d = 0;
+	if (cp >= 0x250Cu && cp <= 0x256Cu) {
+		uint8_t packed = k_box_arms_250c_256c[cp - 0x250Cu];
+		l = (packed >> 6) & 3u;
+		r = (packed >> 4) & 3u;
+		u = (packed >> 2) & 3u;
+		d = packed & 3u;
+	} else if (cp >= 0x2574u && cp <= 0x257Fu) {
+		switch (cp) {
+		case 0x2574u: l = 1; break;
+		case 0x2575u: u = 1; break;
+		case 0x2576u: r = 1; break;
+		case 0x2577u: d = 1; break;
+		case 0x2578u: l = 2; break;
+		case 0x2579u: u = 2; break;
+		case 0x257Au: r = 2; break;
+		case 0x257Bu: d = 2; break;
+		case 0x257Cu: l = 1; r = 2; break;
+		case 0x257Du: u = 1; d = 2; break;
+		case 0x257Eu: l = 2; r = 1; break;
+		case 0x257Fu: u = 2; d = 1; break;
+		}
 	}
-	float w = heavy ? hw : lw;
-	float cx = x + floorf((cw - w) * 0.5f);
-	float cy = y + floorf((ch - w) * 0.5f);
-	if (l) term_push_rect(buf, count, cap, x, cy, (cx + w) - x, w, 0.0f, fg, clip);
-	if (r) term_push_rect(buf, count, cap, cx, cy, (x + cw) - cx, w, 0.0f, fg, clip);
-	if (u) term_push_rect(buf, count, cap, cx, y, w, (cy + w) - y, 0.0f, fg, clip);
-	if (d) term_push_rect(buf, count, cap, cx, cy, w, (y + ch) - cy, 0.0f, fg, clip);
-	(void) mx; (void) my;
+	if ((l | r | u | d) == 0u)
+		return false;
+
+	/* Double-line rail geometry (`3'): parallel rails separated by an open channel. */
+	float off = fmaxf(lw, roundf(lw_px * 1.15f) * px);
+	float x_lo = mx - off, x_hi = mx + off;
+	float y_hi = my - off, y_lo = my + off;
+
+	/* Single/heavy arms (`1' or `2') */
+	if (l == 1 || l == 2) {
+		float w = (l == 2) ? hw : lw;
+		float cy_a = (l == 2) ? hmy : my;
+		float x_end = (u == 3 || d == 3) ? (x_lo + lw) : ((r == 2 || u == 2 || d == 2) ? (hmx + hw) : (mx + lw));
+		term_push_rect(buf, count, cap, x, cy_a, x_end - x, w, 0.0f, fg, clip);
+	}
+	if (r == 1 || r == 2) {
+		float w = (r == 2) ? hw : lw;
+		float cy_a = (r == 2) ? hmy : my;
+		float x_beg = (u == 3 || d == 3) ? x_hi : ((l == 2 || u == 2 || d == 2) ? hmx : mx);
+		term_push_rect(buf, count, cap, x_beg, cy_a, (x + cw) - x_beg, w, 0.0f, fg, clip);
+	}
+	if (u == 1 || u == 2) {
+		float w = (u == 2) ? hw : lw;
+		float cx_a = (u == 2) ? hmx : mx;
+		float y_end = (l == 3 || r == 3) ? (y_hi + lw) : ((d == 2 || l == 2 || r == 2) ? (hmy + hw) : (my + lw));
+		term_push_rect(buf, count, cap, cx_a, y, w, y_end - y, 0.0f, fg, clip);
+	}
+	if (d == 1 || d == 2) {
+		float w = (d == 2) ? hw : lw;
+		float cx_a = (d == 2) ? hmx : mx;
+		float y_beg = (l == 3 || r == 3) ? y_lo : ((u == 2 || l == 2 || r == 2) ? hmy : my);
+		term_push_rect(buf, count, cap, cx_a, y_beg, w, (y + ch) - y_beg, 0.0f, fg, clip);
+	}
+
+	/* Double arms (`3') with clean inner/outer corner miters */
+	if (l == 3 && r == 3 && u != 3 && d != 3) {
+		term_push_rect(buf, count, cap, x, y_hi, cw, lw, 0.0f, fg, clip);
+		term_push_rect(buf, count, cap, x, y_lo, cw, lw, 0.0f, fg, clip);
+	} else {
+		if (l == 3) {
+			float xe_hi = (u == 3) ? (x_lo + lw) : ((r == 3) ? (x + cw) : ((d == 3) ? (x_hi + lw) : (mx + lw)));
+			float xe_lo = (d == 3) ? (x_lo + lw) : ((r == 3) ? (x + cw) : ((u == 3) ? (x_hi + lw) : (mx + lw)));
+			if (!(r == 3 && u != 3))
+				term_push_rect(buf, count, cap, x, y_hi, xe_hi - x, lw, 0.0f, fg, clip);
+			if (!(r == 3 && d != 3))
+				term_push_rect(buf, count, cap, x, y_lo, xe_lo - x, lw, 0.0f, fg, clip);
+			if (r == 3 && u != 3)
+				term_push_rect(buf, count, cap, x, y_hi, cw, lw, 0.0f, fg, clip);
+			if (r == 3 && d != 3)
+				term_push_rect(buf, count, cap, x, y_lo, cw, lw, 0.0f, fg, clip);
+		}
+		if (r == 3) {
+			if (l != 3 || u == 3) {
+				float xb_hi = (u == 3) ? x_hi : ((d == 3) ? x_lo : mx);
+				term_push_rect(buf, count, cap, xb_hi, y_hi, (x + cw) - xb_hi, lw, 0.0f, fg, clip);
+			}
+			if (l != 3 || d == 3) {
+				float xb_lo = (d == 3) ? x_hi : ((u == 3) ? x_lo : mx);
+				term_push_rect(buf, count, cap, xb_lo, y_lo, (x + cw) - xb_lo, lw, 0.0f, fg, clip);
+			}
+		}
+	}
+	if (u == 3 && d == 3 && l != 3 && r != 3) {
+		term_push_rect(buf, count, cap, x_lo, y, lw, ch, 0.0f, fg, clip);
+		term_push_rect(buf, count, cap, x_hi, y, lw, ch, 0.0f, fg, clip);
+	} else {
+		if (u == 3) {
+			if (d == 3 && l != 3)
+				term_push_rect(buf, count, cap, x_lo, y, lw, ch, 0.0f, fg, clip);
+			else {
+				float ye_lo = (l == 3) ? (y_hi + lw) : ((r == 3) ? (y_lo + lw) : (my + lw));
+				term_push_rect(buf, count, cap, x_lo, y, lw, ye_lo - y, 0.0f, fg, clip);
+			}
+			if (d == 3 && r != 3)
+				term_push_rect(buf, count, cap, x_hi, y, lw, ch, 0.0f, fg, clip);
+			else {
+				float ye_hi = (r == 3) ? (y_hi + lw) : ((l == 3) ? (y_lo + lw) : (my + lw));
+				term_push_rect(buf, count, cap, x_hi, y, lw, ye_hi - y, 0.0f, fg, clip);
+			}
+		}
+		if (d == 3) {
+			if (u != 3 || l == 3) {
+				float yb_lo = (l == 3) ? y_lo : ((r == 3) ? y_hi : my);
+				term_push_rect(buf, count, cap, x_lo, yb_lo, lw, (y + ch) - yb_lo, 0.0f, fg, clip);
+			}
+			if (u != 3 || r == 3) {
+				float yb_hi = (r == 3) ? y_lo : ((l == 3) ? y_hi : my);
+				term_push_rect(buf, count, cap, x_hi, yb_hi, lw, (y + ch) - yb_hi, 0.0f, fg, clip);
+			}
+		}
+	}
 	return true;
+}
+
+static bool
+term_is_ligature_op (uint32_t cp)
+{
+	switch (cp) {
+	case '!': case '#': case '$': case '%': case '&': case '*':
+	case '+': case '-': case '.': case '/': case ':': case ';':
+	case '<': case '=': case '>': case '?': case '@': case '\\':
+	case '^': case '|': case '~':
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool
+term_rgba_eq (const float a[4], const float b[4])
+{
+	return fabsf(a[0] - b[0]) < 1e-4f
+	    && fabsf(a[1] - b[1]) < 1e-4f
+	    && fabsf(a[2] - b[2]) < 1e-4f
+	    && fabsf(a[3] - b[3]) < 1e-4f;
 }
 
 static void
 term_refresh_metrics_locked (term_state_t *st, int phys_w, int phys_h, float scale)
 {
+	float sc = scale > 0.25f ? scale : 1.0f;
 	if (fabsf(st->font_size - st->last_measured_size) > 0.05f
+	    || fabsf(sc - st->last_measured_scale) > 0.005f
 	    || strcmp(st->font_family, st->last_measured_family) != 0) {
 		float mw = 8.0f, mh = 16.0f, asc = 12.0f, desc = 4.0f;
+		int cw_px, ch_px, base_px;
 		if (egfx_text_measure("M", st->font_size, st->font_family, 0,
 		                      &mw, &mh, &asc, &desc)
 		    && mw > 2.0f && mh > 4.0f) {
-			st->cell_w = fmaxf(6.0f, roundf(mw));
+			cw_px = (int) lroundf(fmaxf(6.0f, mw) * sc);
 			float line_h = fmaxf(mh, asc + desc);
-			st->cell_h = fmaxf(12.0f, ceilf(line_h * 1.18f));
-			st->cell_ascent = asc;
-			st->cell_descent = desc;
-			float lead = fmaxf(0.0f, st->cell_h - (asc + desc));
-			st->cell_baseline_y = floorf(lead * 0.5f + asc + 0.5f);
+			ch_px = (int) ceilf(fmaxf(12.0f, line_h * 1.16f) * sc);
+			float asc_px = asc * sc;
+			float desc_px = desc * sc;
+			float lead_px = fmaxf(0.0f, (float) ch_px - (asc_px + desc_px));
+			base_px = (int) lroundf(lead_px * 0.5f + asc_px);
+			st->cell_ascent = asc_px / sc;
+			st->cell_descent = desc_px / sc;
 		} else {
-			st->cell_w = fmaxf(6.0f, roundf(st->font_size * 0.60f));
-			st->cell_h = fmaxf(12.0f, ceilf(st->font_size * 1.35f));
+			cw_px = (int) lroundf(fmaxf(6.0f, st->font_size * 0.60f) * sc);
+			ch_px = (int) ceilf(fmaxf(12.0f, st->font_size * 1.35f) * sc);
+			base_px = (int) lroundf((float) ch_px * 0.78f);
 			st->cell_ascent = st->font_size * 0.85f;
 			st->cell_descent = st->font_size * 0.25f;
-			st->cell_baseline_y = floorf(st->cell_h * 0.78f + 0.5f);
 		}
+		if (cw_px < 4) cw_px = 4;
+		if (ch_px < 8) ch_px = 8;
+		if (base_px < 1) base_px = 1;
+		if (base_px >= ch_px) base_px = ch_px - 1;
+
+		st->cell_phys_w = cw_px;
+		st->cell_phys_h = ch_px;
+		st->pad_phys_x = (int) lroundf(TERM_PAD_X * sc);
+		st->pad_phys_y = (int) lroundf(TERM_PAD_Y * sc);
+		st->cell_w = (float) cw_px / sc;
+		st->cell_h = (float) ch_px / sc;
+		st->cell_baseline_y = (float) base_px / sc;
+
 		if (st->last_measured_size > 0.0f)
 			term_atlas_clear(st);
 		st->last_measured_size = st->font_size;
+		st->last_measured_scale = sc;
 		snprintf(st->last_measured_family, sizeof st->last_measured_family,
 		         "%s", st->font_family);
 	}
 	st->vp_phys_w = phys_w;
 	st->vp_phys_h = phys_h;
-	st->vp_scale = scale > 0.0f ? scale : 1.0f;
+	st->vp_scale = sc;
 }
 
 static bool
@@ -1747,6 +2354,21 @@ term_cell_selected (bool has_sel, int sr0, int sc0, int sr1, int sc1, int abs_r,
 }
 
 static bool
+term_ensure_row_styles_locked (term_state_t *st, int cols)
+{
+	if (cols <= st->row_styles_cap)
+		return true;
+	int nc = st->row_styles_cap ? (st->row_styles_cap * 2) : 256;
+	while (nc < cols) nc *= 2;
+	term_col_style_t *nb = realloc(st->row_styles, (size_t) nc * sizeof *nb);
+	if (!nb)
+		return false;
+	st->row_styles = nb;
+	st->row_styles_cap = nc;
+	return true;
+}
+
+static bool
 term_render_internal (term_state_t *st, int phys_w, int phys_h,
                       uint8_t *grab_dst, int grab_w, int grab_h)
 {
@@ -1757,28 +2379,34 @@ term_render_internal (term_state_t *st, int phys_w, int phys_h,
 	memset(&sst, 0, sizeof sst);
 	if (st->host && st->host->get_surface_state)
 		st->host->get_surface_state(st->surf, &sst);
-	float scale = (sst.scale > 0.1) ? (float) sst.scale : 2.0f;
+
+	egfx_pmutex_lock(&st->mu);
+	float scale = (st->override_scale > 0.25f)
+		? st->override_scale
+		: ((sst.scale > 0.1) ? (float) sst.scale
+		   : (st->vp_scale > 0.1f ? st->vp_scale : 2.0f));
 	float vp_w = (float) phys_w / scale;
 	float vp_h = (float) phys_h / scale;
 
 	int resize_r = 0, resize_c = 0;
-
-	egfx_pmutex_lock(&st->mu);
 	term_refresh_metrics_locked(st, phys_w, phys_h, scale);
 
 	float cw = st->cell_w;
 	float ch = st->cell_h;
-	float avail_w = fmaxf(cw * 16.0f, vp_w - TERM_PAD_X * 2.0f);
-	float avail_h = fmaxf(ch * 4.0f, vp_h - TERM_PAD_Y * 2.0f);
-	int want_cols = (int) floorf(avail_w / cw);
-	int want_rows = (int) floorf(avail_h / ch);
-	if (want_cols < 16) want_cols = 16;
-	if (want_rows < 4)  want_rows = 4;
+	float pad_x = (float) st->pad_phys_x / scale;
+	float pad_y = (float) st->pad_phys_y / scale;
+	float avail_w = fmaxf(cw * 8.0f, vp_w - pad_x * 2.0f);
+	float avail_h = fmaxf(ch * 2.0f, vp_h - pad_y * 2.0f);
+	int want_cols = (int) floorf(avail_w / cw + 1e-4f);
+	int want_rows = (int) floorf(avail_h / ch + 1e-4f);
+	if (want_cols < 8) want_cols = 8;
+	if (want_rows < 2) want_rows = 2;
 	if (want_rows != st->rows || want_cols != st->cols) {
 		term_grid_resize_locked(st, want_rows, want_cols);
 		resize_r = want_rows;
 		resize_c = want_cols;
 	}
+	term_ensure_row_styles_locked(st, st->cols);
 
 	if (!st->groups_uploaded) {
 		float ident[8] = { 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
@@ -1786,13 +2414,14 @@ term_render_internal (term_state_t *st, int phys_w, int phys_h,
 		st->groups_uploaded = true;
 	}
 
-	float clip[4] = { TERM_PAD_X, TERM_PAD_Y, (float) st->cols * cw, (float) st->rows * ch };
+	float clip[4] = { pad_x, pad_y, (float) st->cols * cw, (float) st->rows * ch };
 	int sb_n = st->alt_screen ? 0 : st->sb_count;
 	float max_scroll = (float) sb_n * ch;
 	if (st->scroll_px < 0.0f) st->scroll_px = 0.0f;
 	if (st->scroll_px > max_scroll) st->scroll_px = max_scroll;
+	float scroll_q = floorf(st->scroll_px * scale + 0.5f) / scale;
 
-	float bottom_abs_y = (float) (sb_n + st->rows) * ch - st->scroll_px;
+	float bottom_abs_y = (float) (sb_n + st->rows) * ch - scroll_q;
 	float top_abs_y = bottom_abs_y - (float) st->rows * ch;
 	int first_abs_r = (int) floorf(top_abs_y / ch);
 	int last_abs_r  = (int) ceilf(bottom_abs_y / ch);
@@ -1820,101 +2449,232 @@ term_render_internal (term_state_t *st, int phys_w, int phys_h,
 			const term_row_t *row = term_abs_row_locked(st, abs_r);
 			if (!row)
 				continue;
-			float ry = TERM_PAD_Y + ((float) abs_r * ch - top_abs_y);
-			if (ry + ch < TERM_PAD_Y || ry > clip[1] + clip[3])
+			float ry = pad_y + ((float) abs_r * ch - top_abs_y);
+			if (ry + ch < pad_y || ry > clip[1] + clip[3])
 				continue;
 
 			int max_c = row->len < st->cols ? row->len : st->cols;
+			if (!st->row_styles || max_c <= 0)
+				continue;
+
+			/* Pass 1: Resolve per-column foreground/background/decoration styles */
 			for (int c = 0; c < max_c; c++) {
 				const term_cell_t *cell = &row->cells[c];
-				if (cell->width == 0)
+				term_col_style_t *cs = &st->row_styles[c];
+				if (cell->width == 0) {
+					if (c > 0 && st->row_styles[c - 1].span_w == 2) {
+						*cs = st->row_styles[c - 1];
+						cs->span_w = 0;
+					} else {
+						memset(cs, 0, sizeof *cs);
+					}
 					continue;
+				}
 				int span_w = (cell->width == 2 && c + 1 < st->cols) ? 2 : 1;
-				float cx = TERM_PAD_X + (float) c * cw;
-				float cell_px_w = (float) span_w * cw;
 				bool is_box_cur = (draw_box_cursor_bg
 				                   && abs_r == cur_abs_r
 				                   && c == st->cursor_c);
-
-				float fg[4], bg[4];
 				bool inv = (cell->flags & 16u) != 0;
-				term_resolve_color(st, cell->fg, st->fg_rgba, fg);
+
+				term_resolve_color(st, cell->fg, st->fg_rgba, cs->fg);
 				if (cell->bg != 0)
-					term_resolve_color(st, cell->bg, st->bg_rgba, bg);
+					term_resolve_color(st, cell->bg, st->bg_rgba, cs->bg);
 				else
-					memset(bg, 0, sizeof bg);
+					memset(cs->bg, 0, sizeof cs->bg);
 
 				if (inv) {
 					float tmp[4];
-					memcpy(tmp, fg, sizeof tmp);
-					if (cell->bg != 0) memcpy(fg, bg, sizeof fg);
-					else               memcpy(fg, st->bg_rgba, sizeof fg);
-					memcpy(bg, tmp, sizeof bg);
+					memcpy(tmp, cs->fg, sizeof tmp);
+					if (cell->bg != 0) memcpy(cs->fg, cs->bg, sizeof cs->fg);
+					else               memcpy(cs->fg, st->bg_rgba, sizeof cs->fg);
+					memcpy(cs->bg, tmp, sizeof cs->bg);
 				}
 				if (is_box_cur) {
-					memcpy(bg, st->cursor_rgba, sizeof bg);
-					memcpy(fg, st->bg_rgba, sizeof fg);
+					memcpy(cs->bg, st->cursor_rgba, sizeof cs->bg);
+					memcpy(cs->fg, st->bg_rgba, sizeof cs->fg);
 				}
 				if (cell->flags & 2u)
-					fg[3] *= 0.65f;
+					cs->fg[3] *= 0.65f;
 
-				if (bg[3] > 0.001f)
-					term_push_rect(&st->shape_buf, &bg_n, &st->shape_cap,
-					               cx, ry, cell_px_w, ch, 0.0f, bg, clip);
-
-				if (term_cell_selected(has_sel, sr0, sc0, sr1, sc1, abs_r, c))
-					term_push_rect(&st->shape_buf, &bg_n, &st->shape_cap,
-					               cx, ry, cell_px_w, ch, 0.0f, st->sel_rgba, clip);
-
-				uint8_t eff_ul = cell->ul_style ? cell->ul_style
-					: ((cell->flags & 8u) ? 1u : 0u);
-				if (eff_ul > 0u) {
-					float ul_rgba[4];
+				cs->span_w = (uint8_t) span_w;
+				cs->is_box_cur = is_box_cur ? 1u : 0u;
+				cs->selected = term_cell_selected(has_sel, sr0, sc0, sr1, sc1, abs_r, c) ? 1u : 0u;
+				cs->eff_ul = cell->ul_style ? cell->ul_style : ((cell->flags & 8u) ? 1u : 0u);
+				if (cs->eff_ul > 0u) {
 					if (cell->ul_color != 0) {
-						term_resolve_color(st, cell->ul_color, fg, ul_rgba);
+						term_resolve_color(st, cell->ul_color, cs->fg, cs->ul_rgba);
 						if (cell->flags & 2u)
-							ul_rgba[3] *= 0.65f;
+							cs->ul_rgba[3] *= 0.65f;
 					} else {
-						memcpy(ul_rgba, fg, sizeof ul_rgba);
+						memcpy(cs->ul_rgba, cs->fg, sizeof cs->ul_rgba);
 					}
-					term_emit_underline(&st->ov_shape_buf, &ov_n, &st->ov_shape_cap,
-					                    eff_ul, cx, ry, cell_px_w, ch,
-					                    st->cell_baseline_y, st->cell_descent,
-					                    ul_rgba, clip);
 				}
+				cs->strike = (cell->ext_flags & 1u) ? 1u : 0u;
+			}
 
-				if (cell->ext_flags & 1u) {
-					float sy = ry + st->cell_baseline_y - st->cell_ascent * 0.34f;
-					term_push_rect(&st->ov_shape_buf, &ov_n, &st->ov_shape_cap,
-					               cx, floorf(sy + 0.5f), cell_px_w, 1.0f, 0.0f, fg, clip);
+			/* Pass 2: Coalesce contiguous row background, selection, underline & strike runs */
+			for (int c = 0; c < max_c; ) {
+				const float *bg = st->row_styles[c].bg;
+				if (bg[3] <= 0.001f) { c++; continue; }
+				int e = c + 1;
+				while (e < max_c && term_rgba_eq(st->row_styles[e].bg, bg))
+					e++;
+				term_push_rect(&st->shape_buf, &bg_n, &st->shape_cap,
+				               pad_x + (float) c * cw, ry, (float) (e - c) * cw, ch,
+				               0.0f, bg, clip);
+				c = e;
+			}
+
+			if (has_sel) {
+				for (int c = 0; c < max_c; ) {
+					if (!st->row_styles[c].selected) { c++; continue; }
+					int e = c + 1;
+					while (e < max_c && st->row_styles[e].selected)
+						e++;
+					term_push_rect(&st->shape_buf, &bg_n, &st->shape_cap,
+					               pad_x + (float) c * cw, ry, (float) (e - c) * cw, ch,
+					               0.0f, st->sel_rgba, clip);
+					c = e;
 				}
+			}
+
+			for (int c = 0; c < max_c; ) {
+				uint8_t ul = st->row_styles[c].eff_ul;
+				if (ul == 0u) { c++; continue; }
+				const float *uc = st->row_styles[c].ul_rgba;
+				int e = c + 1;
+				while (e < max_c && st->row_styles[e].eff_ul == ul
+				       && term_rgba_eq(st->row_styles[e].ul_rgba, uc))
+					e++;
+				term_emit_underline(&st->ov_shape_buf, &ov_n, &st->ov_shape_cap,
+				                    ul, pad_x + (float) c * cw, ry, (float) (e - c) * cw, ch,
+				                    st->cell_baseline_y, st->cell_descent, scale, uc, clip);
+				c = e;
+			}
+
+			for (int c = 0; c < max_c; ) {
+				if (!st->row_styles[c].strike) { c++; continue; }
+				const float *fc = st->row_styles[c].fg;
+				int e = c + 1;
+				while (e < max_c && st->row_styles[e].strike
+				       && term_rgba_eq(st->row_styles[e].fg, fc))
+					e++;
+				float px = 1.0f / fmaxf(scale, 1.0f);
+				float thick = fmaxf(px, roundf(scale) * px);
+				float sy = floorf((ry + st->cell_baseline_y - st->cell_ascent * 0.34f) * scale + 0.5f) / scale;
+				term_push_rect(&st->ov_shape_buf, &ov_n, &st->ov_shape_cap,
+				               pad_x + (float) c * cw, sy, (float) (e - c) * cw, thick,
+				               0.0f, fc, clip);
+				c = e;
+			}
+
+			/* Pass 3: 3-Channel Foreground Glyph Pipeline */
+			for (int c = 0; c < max_c; ) {
+				const term_cell_t *cell = &row->cells[c];
+				const term_col_style_t *cs = &st->row_styles[c];
+				if (cell->width == 0 || cs->span_w == 0) {
+					c++;
+					continue;
+				}
+				int span_w = (int) cs->span_w;
+				float cx = pad_x + (float) c * cw;
+				float cell_px_w = (float) span_w * cw;
 
 				uint16_t cid = cell->cluster_id;
 				const char *cluster_utf8 = (cid > 0 && cid <= TERM_CLUSTER_CAP && st->clusters[cid - 1][0])
 					? st->clusters[cid - 1] : NULL;
 				uint32_t cp = cell->ch;
-				if (!cluster_utf8 && cp <= 32u)
+				if (!cluster_utf8 && cp <= 32u) {
+					c += span_w;
 					continue;
+				}
 
+				/* Channel A1: Procedural vector geometry tiles */
 				if (!cluster_utf8
-				    && term_emit_box_drawing(&st->shape_buf, &bg_n, &st->shape_cap,
-				                             cp, cx, ry, cell_px_w, ch, fg, clip))
+				    && term_emit_procedural_tile(&st->shape_buf, &bg_n, &st->shape_cap,
+				                                 cp, cx, ry, cell_px_w, ch, scale, cs->fg, clip)) {
+					c += span_w;
 					continue;
+				}
 
+				/* Channel A2: 4x4 MSAA supersampled curved Powerline pill-caps (`   ') */
+				if (!cluster_utf8 && cp >= 0xE0B4u && cp <= 0xE0B7u) {
+					const term_glyph_t *pgl = term_atlas_lookup_curved_pill(st, cp, attempt == 0);
+					if (!pgl && attempt == 0 && st->atlas_cx == 1 && st->atlas_cy == 1) {
+						atlas_overflow = true;
+						break;
+					}
+					if (pgl)
+						term_push_glyph_quad(st, &lbl_n, cx, ry, cell_px_w, ch, pgl, cs->fg, clip);
+					c += span_w;
+					continue;
+				}
+
+				/* Channel B: Ink-cropped cell-spanning decorative font tiles */
+				if (!cluster_utf8 && term_is_font_tile_cp(cp)) {
+					const term_glyph_t *tgl = term_atlas_lookup_font_tile(st, cp, scale, attempt == 0);
+					if (!tgl && attempt == 0 && st->atlas_cx == 1 && st->atlas_cy == 1) {
+						atlas_overflow = true;
+						break;
+					}
+					if (tgl)
+						term_push_glyph_quad(st, &lbl_n, cx, ry, cell_px_w, ch, tgl, cs->fg, clip);
+					c += span_w;
+					continue;
+				}
+
+				/* Channel C: Typographic baseline text & multi-cell coding ligature runs */
 				uint32_t tflags = 0;
 				if (cell->flags & 1u) tflags |= EGFX_TEXT_BOLD;
 				if (cell->flags & 4u) tflags |= EGFX_TEXT_ITALIC;
 
-				const term_glyph_t *gl = cluster_utf8
-					? term_atlas_lookup_utf8(st, cluster_utf8, tflags, scale, attempt == 0)
+				char lig_utf8[8];
+				int run_cols = span_w;
+				const char *run_str = cluster_utf8;
+
+				if (!cluster_utf8 && span_w == 1 && !cs->is_box_cur && term_is_ligature_op(cp)) {
+					int k = 1;
+					bool all_same = true;
+					lig_utf8[0] = (char) cp;
+					while (k < 4 && (c + k) < max_c) {
+						const term_cell_t *nc = &row->cells[c + k];
+						const term_col_style_t *ncs = &st->row_styles[c + k];
+						if (nc->cluster_id != 0 || ncs->span_w != 1 || ncs->is_box_cur
+						    || !term_is_ligature_op(nc->ch)
+						    || ((nc->flags & 5u) != (cell->flags & 5u))
+						    || !term_rgba_eq(ncs->fg, cs->fg))
+							break;
+						if (nc->ch != cp)
+							all_same = false;
+						lig_utf8[k] = (char) nc->ch;
+						k++;
+					}
+					/* Skip long repeated rule lines (`----', `===='); shape 2..4 char operators. */
+					if (k >= 2 && !(all_same && k > 3 && (cp == '-' || cp == '~' || cp == '.'))) {
+						/* Check if a longer repeated rule continues past column c+k */
+						bool part_of_long_rule = all_same
+							&& (c + k < max_c && row->cells[c + k].ch == cp);
+						if (!part_of_long_rule) {
+							lig_utf8[k] = '\0';
+							run_str = lig_utf8;
+							run_cols = k;
+						}
+					}
+				}
+
+				float slot_px_w = (float) run_cols * cw;
+				const term_glyph_t *gl = run_str
+					? term_atlas_lookup_utf8(st, run_str, tflags, scale, attempt == 0)
 					: term_atlas_lookup(st, cp, tflags, scale, attempt == 0);
 				if (!gl) {
 					if (attempt == 0 && st->atlas_cx == 1 && st->atlas_cy == 1) {
 						atlas_overflow = true;
 						break;
 					}
+					c += run_cols;
 					continue;
 				}
+
 				float gw = (float) gl->phys_w / scale;
 				float gh = (float) gl->phys_h / scale;
 				float g_base = gl->baseline_from_top_px / scale;
@@ -1922,10 +2682,10 @@ term_render_internal (term_state_t *st, int phys_w, int phys_h,
 				float g_adv  = gl->advance_px / scale;
 				float draw_scale = 1.0f;
 				float ink_adv = fmaxf(g_adv, gw - (4.0f / scale));
-				if (ink_adv > cell_px_w * 1.06f && ink_adv > 1.0f)
-					draw_scale = fminf(draw_scale, (cell_px_w * 1.02f) / ink_adv);
+				if (ink_adv > slot_px_w * 1.08f && ink_adv > 1.0f)
+					draw_scale = fminf(draw_scale, (slot_px_w * 1.02f) / ink_adv);
 				float ink_h = fmaxf(1.0f, gh - (4.0f / scale));
-				if (ink_h > ch * 1.04f)
+				if (ink_h > ch * 1.08f)
 					draw_scale = fminf(draw_scale, ch / ink_h);
 				float dw = gw * draw_scale;
 				float dh = gh * draw_scale;
@@ -1934,17 +2694,18 @@ term_render_internal (term_state_t *st, int phys_w, int phys_h,
 					float d_base = g_base * draw_scale;
 					float d_left = g_left * draw_scale;
 					float d_adv  = g_adv  * draw_scale;
-					gx = cx + (cell_px_w - d_adv) * 0.5f - d_left;
+					gx = cx + (slot_px_w - d_adv) * 0.5f - d_left;
 					gy = ry + st->cell_baseline_y - d_base;
 					if (gl->is_color && (gy < ry - 1.0f || gy + dh > ry + ch + 1.0f))
 						gy = ry + (ch - dh) * 0.5f;
 				} else {
-					gx = cx + (cell_px_w - dw) * 0.5f;
+					gx = cx + (slot_px_w - dw) * 0.5f;
 					gy = ry + (ch - dh) * 0.5f;
 				}
 				gx = floorf(gx * scale + 0.5f) / scale;
 				gy = floorf(gy * scale + 0.5f) / scale;
-				term_push_glyph_quad(st, &lbl_n, gx, gy, dw, dh, gl, fg, clip);
+				term_push_glyph_quad(st, &lbl_n, gx, gy, dw, dh, gl, cs->fg, clip);
+				c += run_cols;
 			}
 			if (atlas_overflow)
 				break;
@@ -1953,8 +2714,8 @@ term_render_internal (term_state_t *st, int phys_w, int phys_h,
 			continue;
 
 		/* Active Terminal Cursor + Live OS IME Preedit Overlay */
-		float cur_x = TERM_PAD_X + (float) st->cursor_c * cw;
-		float cur_y = TERM_PAD_Y + ((float) cur_abs_r * ch - top_abs_y);
+		float cur_x = pad_x + (float) st->cursor_c * cw;
+		float cur_y = pad_y + ((float) cur_abs_r * ch - top_abs_y);
 		float cur_cell_w = cw;
 		{
 			const term_row_t *crow = term_abs_row_locked(st, cur_abs_r);
@@ -1963,11 +2724,11 @@ term_render_internal (term_state_t *st, int phys_w, int phys_h,
 				cur_cell_w = cw * 2.0f;
 		}
 		st->ime_rect[0] = cur_x;
-		st->ime_rect[1] = fmaxf(TERM_PAD_Y, fminf(vp_h - ch, cur_y));
+		st->ime_rect[1] = fmaxf(pad_y, fminf(vp_h - ch, cur_y));
 		st->ime_rect[2] = cur_cell_w;
 		st->ime_rect[3] = ch;
 
-		if (st->preedit[0] && cur_y + ch >= TERM_PAD_Y && cur_y <= clip[1] + clip[3]) {
+		if (st->preedit[0] && cur_y + ch >= pad_y && cur_y <= clip[1] + clip[3]) {
 			/* Render underlined Pinyin / CJK preedit inline at cursor */
 			float px = cur_x;
 			const char *p = st->preedit;
@@ -2022,26 +2783,23 @@ term_render_internal (term_state_t *st, int phys_w, int phys_h,
 				px += adv;
 			}
 			st->ime_rect[0] = cur_x;
-		} else if (st->cursor_visible && cur_y + ch >= TERM_PAD_Y && cur_y <= clip[1] + clip[3]) {
+		} else if (st->cursor_visible && cur_y + ch >= pad_y && cur_y <= clip[1] + clip[3]) {
 			if (st->focused) {
 				if (st->cursor_style == 0) {
-					/* Clean crisp 2px vertical bar cursor — zero trailing box smear */
 					term_push_rect(&st->ov_shape_buf, &ov_n, &st->ov_shape_cap,
 					               cur_x, cur_y + 1.0f, 2.0f, ch - 2.0f, 0.5f, st->cursor_rgba, clip);
 				} else if (st->cursor_style == 2) {
-					/* Clean crisp 2px underline hbar cursor */
 					term_push_rect(&st->ov_shape_buf, &ov_n, &st->ov_shape_cap,
 					               cur_x, cur_y + ch - 2.5f, cur_cell_w, 2.0f, 0.5f, st->cursor_rgba, clip);
 				} else {
-					/* Solid block cursor already drawn beneath the glyph if row covers cursor;
-					   ensure it renders even on an empty/short row past row->len. */
 					const term_row_t *crow = term_abs_row_locked(st, cur_abs_r);
 					if (!crow || st->cursor_c >= crow->len)
 						term_push_rect(&st->ov_shape_buf, &ov_n, &st->ov_shape_cap,
-						               cur_x, cur_y, cur_cell_w, ch, 1.0f, st->cursor_rgba, clip);
+						               cur_x, cur_y, cur_cell_w, ch, 0.0f, st->cursor_rgba, clip);
 				}
 			} else {
 				float dim_c[4] = { st->cursor_rgba[0], st->cursor_rgba[1], st->cursor_rgba[2], 0.45f };
+				float px1 = 1.0f / fmaxf(scale, 1.0f);
 				if (st->cursor_style == 0) {
 					term_push_rect(&st->ov_shape_buf, &ov_n, &st->ov_shape_cap,
 					               cur_x, cur_y + 1.0f, 1.5f, ch - 2.0f, 0.5f, dim_c, clip);
@@ -2050,13 +2808,13 @@ term_render_internal (term_state_t *st, int phys_w, int phys_h,
 					               cur_x, cur_y + ch - 2.0f, cur_cell_w, 1.5f, 0.0f, dim_c, clip);
 				} else {
 					term_push_rect(&st->ov_shape_buf, &ov_n, &st->ov_shape_cap,
-					               cur_x, cur_y, cur_cell_w, 1.0f, 0.0f, dim_c, clip);
+					               cur_x, cur_y, cur_cell_w, px1, 0.0f, dim_c, clip);
 					term_push_rect(&st->ov_shape_buf, &ov_n, &st->ov_shape_cap,
-					               cur_x, cur_y + ch - 1.0f, cur_cell_w, 1.0f, 0.0f, dim_c, clip);
+					               cur_x, cur_y + ch - px1, cur_cell_w, px1, 0.0f, dim_c, clip);
 					term_push_rect(&st->ov_shape_buf, &ov_n, &st->ov_shape_cap,
-					               cur_x, cur_y, 1.0f, ch, 0.0f, dim_c, clip);
+					               cur_x, cur_y, px1, ch, 0.0f, dim_c, clip);
 					term_push_rect(&st->ov_shape_buf, &ov_n, &st->ov_shape_cap,
-					               cur_x + cur_cell_w - 1.0f, cur_y, 1.0f, ch, 0.0f, dim_c, clip);
+					               cur_x + cur_cell_w - px1, cur_y, px1, ch, 0.0f, dim_c, clip);
 				}
 			}
 		}
@@ -2068,7 +2826,7 @@ term_render_internal (term_state_t *st, int phys_w, int phys_h,
 			float view_h = (float) st->rows * ch;
 			float thumb_h = fmaxf(24.0f, (view_h / total_h) * view_h);
 			float frac = 1.0f - (st->scroll_px / max_scroll);
-			float thumb_y = TERM_PAD_Y + frac * (view_h - thumb_h);
+			float thumb_y = pad_y + frac * (view_h - thumb_h);
 			float sb_col[4] = { st->fg_rgba[0], st->fg_rgba[1], st->fg_rgba[2], 0.26f };
 			term_push_rect(&st->ov_shape_buf, &ov_n, &st->ov_shape_cap,
 			               vp_w - 6.0f, thumb_y, 4.0f, thumb_h, 2.0f, sb_col, NULL);
@@ -2199,11 +2957,15 @@ term_encode_vt_key (const egfx_input_event_t *ev, char out[32])
 static void
 term_xy_to_cell_locked (const term_state_t *st, double x, double y, int *out_abs_r, int *out_c)
 {
+	float sc = st->vp_scale > 0.25f ? st->vp_scale : 1.0f;
+	float pad_x = st->pad_phys_x > 0 ? ((float) st->pad_phys_x / sc) : TERM_PAD_X;
+	float pad_y = st->pad_phys_y > 0 ? ((float) st->pad_phys_y / sc) : TERM_PAD_Y;
 	int sb_n = st->alt_screen ? 0 : st->sb_count;
-	float bottom_abs_y = (float) (sb_n + st->rows) * st->cell_h - st->scroll_px;
+	float scroll_q = floorf(st->scroll_px * sc + 0.5f) / sc;
+	float bottom_abs_y = (float) (sb_n + st->rows) * st->cell_h - scroll_q;
 	float top_abs_y = bottom_abs_y - (float) st->rows * st->cell_h;
-	float rel_x = (float) x - TERM_PAD_X;
-	float abs_y = top_abs_y + ((float) y - TERM_PAD_Y);
+	float rel_x = (float) x - pad_x;
+	float abs_y = top_abs_y + ((float) y - pad_y);
 	int c = (int) floorf(rel_x / st->cell_w);
 	int r = (int) floorf(abs_y / st->cell_h);
 	if (c < 0) c = 0;
@@ -2534,8 +3296,13 @@ term_create (egfx_surface_t *surf, const egfx_host_api_t *host,
 
 	snprintf(st->font_family, sizeof st->font_family, "monospace");
 	st->font_size = 13.5f;
+	st->cell_phys_w = 16;
+	st->cell_phys_h = 36;
+	st->pad_phys_x = 20;
+	st->pad_phys_y = 16;
 	st->cell_w = 8.0f;
 	st->cell_h = 18.0f;
+	st->vp_scale = 2.0f;
 	st->atlas_cx = 1;
 	st->atlas_cy = 1;
 	st->cursor_visible = true;
@@ -2635,6 +3402,7 @@ term_destroy (void *user)
 	free(st->shape_buf);
 	free(st->ov_shape_buf);
 	free(st->label_buf);
+	free(st->row_styles);
 	egfx_pmutex_destroy(&st->io_mu);
 	egfx_pmutex_destroy(&st->mu);
 	free(st);
@@ -2899,6 +3667,76 @@ term_call (void *user, const char *method,
 		out_result->owned = true;
 		out_result->as.str.ptr = txt;
 		out_result->as.str.len = strlen(txt);
+		return true;
+	}
+
+	if (strcmp(method, "apply-frame") == 0) {
+		const char *raw = NULL;
+		size_t rlen = 0;
+		if (nargs >= 1 && args[0].kind == EGFX_VAL_STRING && args[0].as.str.ptr) {
+			raw = args[0].as.str.ptr;
+			rlen = args[0].as.str.len;
+		} else if (nargs >= 1 && args[0].kind == EGFX_VAL_BYTES && args[0].as.bytes.ptr) {
+			raw = (const char *) args[0].as.bytes.ptr;
+			rlen = args[0].as.bytes.len;
+		} else {
+			snprintf(err_buf, err_cap, "apply-frame requires a binary or base64 frame string");
+			return false;
+		}
+		bool ok = false;
+		if (rlen >= 18 && (term_read_u32_le((const uint8_t *) raw) == TERM_MAGIC_B64
+		                   || term_read_u32_le((const uint8_t *) raw) == TERM_MAGIC_B64_V2)) {
+			ok = term_apply_binary_frame(st, (const uint8_t *) raw, rlen);
+		} else {
+			size_t blen = 0;
+			uint8_t *bin = term_b64_decode(raw, rlen, &blen);
+			if (bin) {
+				ok = term_apply_binary_frame(st, bin, blen);
+				free(bin);
+			}
+		}
+		if (ok && st->host && st->host->request_redraw)
+			st->host->request_redraw(st->surf);
+		out_result->kind = EGFX_VAL_BOOL;
+		out_result->as.b = ok;
+		return true;
+	}
+
+	if (strcmp(method, "set-scale") == 0) {
+		double sc = (nargs >= 1 && args[0].kind == EGFX_VAL_DOUBLE) ? args[0].as.d
+			: ((nargs >= 1 && args[0].kind == EGFX_VAL_INT) ? (double) args[0].as.i : 0.0);
+		egfx_pmutex_lock(&st->mu);
+		st->override_scale = sc > 0.25 ? (float) sc : 0.0f;
+		st->content_gen++;
+		egfx_pmutex_unlock(&st->mu);
+		if (st->host && st->host->request_redraw)
+			st->host->request_redraw(st->surf);
+		out_result->kind = EGFX_VAL_BOOL;
+		out_result->as.b = true;
+		return true;
+	}
+
+	if (strcmp(method, "metrics") == 0) {
+		float *arr = malloc(8u * sizeof(float));
+		if (!arr) return false;
+		egfx_pmutex_lock(&st->mu);
+		float sc = (st->override_scale > 0.25f)
+			? st->override_scale
+			: (st->vp_scale > 0.25f ? st->vp_scale : 2.0f);
+		term_refresh_metrics_locked(st, st->vp_phys_w, st->vp_phys_h, sc);
+		arr[0] = (float) st->rows;
+		arr[1] = (float) st->cols;
+		arr[2] = st->cell_w;
+		arr[3] = st->cell_h;
+		arr[4] = st->cell_baseline_y;
+		arr[5] = (float) st->pad_phys_x / sc;
+		arr[6] = (float) st->pad_phys_y / sc;
+		arr[7] = sc;
+		egfx_pmutex_unlock(&st->mu);
+		out_result->kind = EGFX_VAL_FLOAT_ARRAY;
+		out_result->owned = true;
+		out_result->as.f32.ptr = arr;
+		out_result->as.f32.len = 8;
 		return true;
 	}
 

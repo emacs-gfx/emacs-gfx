@@ -1387,6 +1387,48 @@ f_surface_create (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data
 	return env->make_user_ptr(env, egfx_surface_finalizer, s);
 }
 
+/* Create a headless GPU surface for offscreen rendering & `grab_rgba'
+   verification without requiring a visible Emacs OS window. */
+static emacs_value
+f_offscreen_create (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) data;
+	if (nargs < 1)
+		return g_syms.Qnil;
+	char *prov = e_copy_str(env, args[0], NULL);
+	if (!prov)
+		return g_syms.Qnil;
+	const egfx_provider_vtable_t *vt = egfx_find_provider(prov);
+	free(prov);
+	if (!vt || vt->render == NULL || !vt->grab_rgba)
+		return g_syms.Qnil;
+
+	egfx_surface_t *s = calloc(1, sizeof *s);
+	if (!s)
+		return g_syms.Qnil;
+	egfx_mutex_init(&s->mu);
+	atomic_init(&s->refcount, 1);
+	atomic_init(&s->destroyed, 0);
+	atomic_init(&s->visible, 0);
+	atomic_init(&s->frames, 0);
+	atomic_init(&s->staged_gen, 0);
+	atomic_init(&s->blit_uploaded_gen, 0);
+	s->scale = 2.0;
+	s->vtable = vt;
+	s->native_container = false;
+	s->cfg.opacity = 1.0;
+	s->cfg.bg_rgba[3] = 1.0f;
+	if (nargs >= 2 && env->is_not_nil(env, args[1]))
+		s->init_args = e_copy_str(env, args[1], NULL);
+
+	s->host = egfx_host_create(s);
+	if (!s->host) {
+		egfx_surface_release(s);
+		return g_syms.Qnil;
+	}
+	return env->make_user_ptr(env, egfx_surface_finalizer, s);
+}
+
 /* Hot-swap the active C Provider on a live surface on its GPU context. */
 typedef struct {
 	egfx_surface_t *surf;
@@ -2020,6 +2062,7 @@ emacs_module_init (struct emacs_runtime *runtime)
 		{ "egfx--native-set-event-channel",       1, 1,  f_set_event_channel },
 		{ "egfx--native-consume-tooltip-dismiss", 0, 0,  f_consume_tooltip_dismiss },
 		{ "egfx--native-surface-create",          1, 16, f_surface_create },
+		{ "egfx--native-offscreen-create",        1, 2,  f_offscreen_create },
 		{ "egfx--native-sync-batch-begin",       0, 0,  f_sync_batch_begin },
 		{ "egfx--native-sync-batch-end",         0, 0,  f_sync_batch_end },
 		{ "egfx--native-surface-configure",     17, 34, f_surface_configure },

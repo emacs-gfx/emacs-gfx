@@ -27,6 +27,8 @@
                             pointer-mode keyboard-mode pacing fps
                             bg-r bg-g bg-b bg-a init-args
                             fit-mode filter-mode))
+(declare-function egfx--native-offscreen-create "egfx-core"
+                  (provider &optional init-args))
 (declare-function egfx--native-surface-configure "egfx-core"
                   (handle window-id title outer-x outer-y content-w content-h is-child
                           x y w h clip-x clip-y clip-w clip-h visible

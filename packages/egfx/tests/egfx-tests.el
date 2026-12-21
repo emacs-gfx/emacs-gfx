@@ -1873,5 +1873,250 @@ into multibyte strings, extended non-Unicode Emacs chars, lone surrogates,
       (when (buffer-live-p buf)
         (kill-buffer buf)))))
 
+;; ---------------------------------------------------------------------------
+;; System-Level Mechanical Gates: Single-Source Shader Drift & GPU Pixel Invariants
+;; ---------------------------------------------------------------------------
+
+(ert-deftest egfx-test-shader-sources-zero-drift ()
+  "Verify GLSL 450, Metal MSL, and D3D11 HLSL shaders stay 100% synchronized."
+  (let* ((lib (or (locate-library "egfx") load-file-name default-directory))
+         (pkg-root (file-name-directory (directory-file-name
+                                         (if (string-suffix-p "/tests/" (file-name-directory lib))
+                                             (file-name-directory lib)
+                                           lib))))
+         (script (expand-file-name "native/shaders/compile-spv.py"
+                                   (if (file-exists-p (expand-file-name "native/shaders/compile-spv.py" pkg-root))
+                                       pkg-root
+                                     (expand-file-name ".." pkg-root))))
+         (py (or (executable-find "python3") (executable-find "python"))))
+    (skip-unless (and py (file-exists-p script)))
+    (with-temp-buffer
+      (let ((code (call-process py nil t nil script "--check")))
+        (unless (eql code 0)
+          (ert-fail (format "Shader drift check failed (exit %S): %s"
+                            code (buffer-string))))))))
+
+(defun egfx-test--px-rgb (rgba stride-w x y)
+  "Return `(R G B A)' at integer physical pixel (X, Y) in RGBA buffer."
+  (let ((off (* (+ (* y stride-w) x) 4)))
+    (list (aref rgba off)
+          (aref rgba (+ off 1))
+          (aref rgba (+ off 2))
+          (aref rgba (+ off 3)))))
+
+(defun egfx-test--rgb-near-p (px r g b &optional tol)
+  "Return non-nil when pixel PX `(R G B ...)' matches (R G B) within TOL."
+  (let ((d (or tol 2)))
+    (and (<= (abs (- (nth 0 px) r)) d)
+         (<= (abs (- (nth 1 px) g)) d)
+         (<= (abs (- (nth 2 px) b)) d))))
+
+(defun egfx-test--pack-2ftm-frame (rows cols dirty-rows)
+  "Pack a minimal `2FTM' binary frame of ROWS x COLS with DIRTY-ROWS.
+Each entry in DIRTY-ROWS is `(ROW-IDX . CELLS)', where each cell is
+`(CH FG BG WIDTH FLAGS)'."
+  (let ((chunks nil))
+    (cl-labels ((u16 (v) (unibyte-string (logand v #xFF) (logand (ash v -8) #xFF)))
+                (u32 (v) (unibyte-string (logand v #xFF)
+                                         (logand (ash v -8) #xFF)
+                                         (logand (ash v -16) #xFF)
+                                         (logand (ash v -24) #xFF))))
+      ;; Header: magic "2FTM" (0x4D544632), rows, cols, cur_r=0, cur_c=0, flags=0 (hide cursor), pad=0, sb=0, dirty_n
+      (push (u32 #x4D544632) chunks)
+      (push (u16 rows) chunks)
+      (push (u16 cols) chunks)
+      (push (u16 (max 0 (1- rows))) chunks)
+      (push (u16 (max 0 (1- cols))) chunks)
+      (push (unibyte-string 0 0) chunks)
+      (push (u16 0) chunks)
+      (push (u16 (length dirty-rows)) chunks)
+      (dolist (dr dirty-rows)
+        (let ((r-idx (car dr))
+              (cells (cdr dr)))
+          (push (u16 r-idx) chunks)
+          (push (u16 (length cells)) chunks)
+          (dolist (c cells)
+            (let* ((ch (nth 0 c))
+                   (fg (or (nth 1 c) 0))
+                   (bg (or (nth 2 c) 0))
+                   (w  (or (nth 3 c) 1))
+                   (fl (or (nth 4 c) 0))
+                   (bm (logior (logand bg #x01FFFFFF)
+                               (ash (logand w 3) 25)
+                               (ash (logand fl #x1F) 27))))
+              (push (u32 ch) chunks)
+              (push (u32 fg) chunks)
+              (push (u32 bm) chunks)
+              (push (u32 0) chunks)))))
+      (base64-encode-string (apply #'concat (nreverse chunks)) t))))
+
+(ert-deftest egfx-test-gpu-2d-crisp-rect-watertight-and-rrect-aa ()
+  "Verify adjacent sharp `kind=1' rects have zero seams under fractional scale while `kind=2' rrects keep SDF AA."
+  (egfx--load-module)
+  (skip-unless (fboundp 'egfx--native-offscreen-create))
+  (let ((handle (funcall 'egfx--native-offscreen-create "egfx-2d")))
+    (skip-unless handle)
+    (let* ((cv (egfx-canvas :in 'detached :backend 'mock :width 300 :height 120))
+           (surf (egfx-canvas-surface cv)))
+      (unwind-protect
+          (progn
+            (setf (egfx-surface-backend surf) 'native-gpu
+                  (egfx-surface-native-handle surf) handle)
+            ;; White background so any sub-pixel seam leaks bright RGB > 71.
+            ;; Group 1 applies a fractional UI scale `1.37' to adjacent fractional-width boxes.
+            (egfx-scene-apply
+             cv
+             '((:clear)
+               (:bg "#FFFFFF")
+               (:group 1 :tx 10.3 :ty 8.7 :scale 1.37 :opacity 1.0)
+               (:box 10 :group 1 :x 0.0  :y 0.0 :w 13.3 :h 24.0 :fill "#464759")
+               (:box 11 :group 1 :x 13.3 :y 0.0 :w 17.4 :h 24.0 :fill "#464759")
+               (:box 12 :group 1 :x 30.7 :y 0.0 :w 15.6 :h 24.0 :fill "#464759")
+               (:box 13 :group 1 :x 46.3 :y 0.0 :w 19.7 :h 24.0 :fill "#464759")
+               ;; Rounded card next to it must retain smooth SDF anti-aliasing.
+               (:box 20 :x 190.0 :y 10.0 :w 80.0 :h 60.0 :radius 16.0 :fill "#464759")))
+            (let* ((pw 600)
+                   (ph 240)
+                   (rgba (egfx--native-surface-grab-rgba handle pw ph)))
+              (should (and (stringp rgba) (= (length rgba) (* pw ph 4))))
+              ;; 1. Compute exact snapped physical bounds of the 4-tile bar
+              ;;    (`d2_grab_rgba' uses `scale = 1.0' when unmounted):
+              ;;    world_x0 = 10.3 -> 10, world_x1 = 10.3 + 66.0 * 1.37 = 100.72 -> 101
+              ;;    world_y0 = 8.7  -> 9,  world_y1 = 8.7  + 24.0 * 1.37 = 41.58  -> 42
+              (let ((x0 (round 10.3))
+                    (x1 (round (+ 10.3 (* 66.0 1.37))))
+                    (y0 (round 8.7))
+                    (mid-y 25))
+                ;; Topmost physical row `y0' must be 100% solid slate (zero 1px top feathering),
+                ;; and the row just above `y0 - 1' must be pure white.
+                (should (egfx-test--rgb-near-p (egfx-test--px-rgb rgba pw (+ x0 10) (1- y0)) 255 255 255 1))
+                (should (egfx-test--rgb-near-p (egfx-test--px-rgb rgba pw (+ x0 10) y0) 70 71 89 1))
+                ;; Every single physical pixel across all 3 internal tile seams must be solid RGB(70,71,89).
+                (cl-loop for px from x0 below x1 do
+                         (let ((c (egfx-test--px-rgb rgba pw px mid-y)))
+                           (unless (egfx-test--rgb-near-p c 70 71 89 1)
+                             (ert-fail (format "Seam detected in crisp rect bar at phys x=%d: got RGB=%S, expected (70 71 89)"
+                                               px c))))))
+              ;; 2. Verify rounded rect (`kind=2') corner arc still produces intermediate AA pixels.
+              (let ((aa-found nil))
+                (cl-loop for py from 10 to 26 do
+                         (cl-loop for px from 190 to 206 do
+                                  (let ((r (car (egfx-test--px-rgb rgba pw px py))))
+                                    (when (and (> r 80) (< r 245))
+                                      (setq aa-found t)))))
+                (should aa-found))))
+        (setf (egfx-surface-backend surf) 'mock
+              (egfx-surface-native-handle surf) nil)
+        (egfx--native-surface-destroy handle)
+        (egfx-close cv)))))
+
+(ert-deftest egfx-test-gpu-term-powerline-and-cell-bg-watertight-across-dpi ()
+  "Verify zero cell-bg seams, edge-to-edge Powerline pills/arrows, box joins & ligatures across 1.0x..2.0x DPI."
+  (egfx--load-module)
+  (skip-unless (fboundp 'egfx--native-offscreen-create))
+  (let ((handle (funcall 'egfx--native-offscreen-create "egfx-term")))
+    (skip-unless handle)
+    (unwind-protect
+        (let* ((slate #x01464759) ; RGB(70, 71, 89)
+               (blue  #x012563EB) ; RGB(37, 99, 235)
+               (white #x01FFFFFF)
+               ;; Row 0: [](fg=slate,bg=0) + "CLAUDE"(6 cells, bg=slate) + [](fg=slate,bg=blue)
+               ;;        + "    "(4 cells, bg=blue) + [](fg=blue,bg=0)
+               (row0 (append
+                      (list (list #xE0B6 slate 0 1 0))
+                      (mapcar (lambda (ch) (list ch white slate 1 0)) (string-to-list "      "))
+                      (list (list #xE0B0 slate blue 1 0))
+                      (mapcar (lambda (ch) (list ch white blue 1 0)) (string-to-list "    "))
+                      (list (list #xE0B4 blue 0 1 0))))
+               ;; Row 1: Box-drawing `╭───╮', double-box `╔═══╗', quadrants `▙▛', sextant `🬀', ligatures `-> !=='
+               (row1 (mapcar (lambda (ch) (list ch slate 0 1 0))
+                             (list #x256D #x2500 #x2500 #x2500 #x256E #x20
+                                   #x2554 #x2550 #x2550 #x2550 #x2557 #x20
+                                   #x2599 #x259B #x1FB00 #x20
+                                   ?- ?> #x20 ?! ?= ?=)))
+               (large-b64 (egfx-test--pack-2ftm-frame
+                           8 80
+                           (cl-loop for r from 0 below 6
+                                    collect (cons r (make-list 80 (list #x20 slate 0 1 0))))))
+               (b64 (egfx-test--pack-2ftm-frame 4 28 (list (cons 0 row0) (cons 1 row1)))))
+          ;; Verify >4096-byte unibyte payloads (`EGFX_VAL_BYTES' path, both base64 and raw binary) succeed.
+          (should (> (length large-b64) 4096))
+          (should (car (egfx--native-surface-call handle "apply-frame" large-b64)))
+          (should (car (egfx--native-surface-call handle "apply-frame" (base64-decode-string large-b64))))
+          ;; White terminal background acts as high-contrast seam detector.
+          (should (car (egfx--native-surface-call
+                        handle "configure" "monospace" 13.5 "#FFFFFF" "#1F2328" "#2563EB" nil "box")))
+          (dolist (sc '(1.0 1.25 1.5 2.0))
+            (should (car (egfx--native-surface-call handle "set-scale" sc)))
+            (let* ((m-res (egfx--native-surface-call handle "metrics"))
+                   (m (cdr m-res))
+                   (cw-px (round (* (aref m 2) sc)))
+                   (ch-px (round (* (aref m 3) sc)))
+                   (px0 (round (* (aref m 5) sc)))
+                   (py0 (round (* (aref m 6) sc)))
+                   (pw (+ (* px0 2) (* cw-px 28)))
+                   (ph (+ (* py0 2) (* ch-px 4))))
+              (should (car m-res))
+              (should (car (egfx--native-surface-call handle "apply-frame" b64)))
+              (let ((rgba (egfx--native-surface-grab-rgba handle pw ph)))
+                (should (and (stringp rgba) (= (length rgba) (* pw ph 4))))
+                ;; Invariant 1: Top row `py0' and middle row of cells 1..6 (contiguous slate bg)
+                ;; must have ZERO vertical seams and ZERO 1px top feathering.
+                (let ((x-bar-start (+ px0 cw-px))
+                      (x-bar-end   (+ px0 (* cw-px 7)))
+                      (y-mid       (+ py0 (/ ch-px 2))))
+                  (should (egfx-test--rgb-near-p
+                           (egfx-test--px-rgb rgba pw (+ x-bar-start 2) (1- py0)) 255 255 255 1))
+                  (cl-loop for x from x-bar-start below x-bar-end do
+                           (let ((c-top (egfx-test--px-rgb rgba pw x py0))
+                                 (c-mid (egfx-test--px-rgb rgba pw x y-mid)))
+                             (unless (and (egfx-test--rgb-near-p c-top 70 71 89 1)
+                                          (egfx-test--rgb-near-p c-mid 70 71 89 1))
+                               (ert-fail (format "Scale %.2f cell-bg seam at phys x=%d: top=%S mid=%S"
+                                                 sc x c-top c-mid)))))
+                  ;; Invariant 2: Left curved pill `' (col 0) right edge `x-bar-start - 1'
+                  ;; must meet col 1 cleanly at `y-mid' with solid slate RGB(70,71,89).
+                  (should (egfx-test--rgb-near-p
+                           (egfx-test--px-rgb rgba pw (1- x-bar-start) y-mid) 70 71 89 2))
+                  ;; Invariant 3: Solid right triangle `' (col 7, fg=slate, bg=blue):
+                  ;; - Leftmost column `x-bar-end' must join col 6 seamlessly in solid slate;
+                  ;; - No pixel anywhere inside col 7 may bleed the white terminal background!
+                  (let ((x-tri0 x-bar-end)
+                        (x-tri1 (+ x-bar-end cw-px)))
+                    (should (egfx-test--rgb-near-p
+                             (egfx-test--px-rgb rgba pw x-tri0 y-mid) 70 71 89 2))
+                    (cl-loop for y from py0 below (+ py0 ch-px) do
+                             (cl-loop for x from x-tri0 below x-tri1 do
+                                      (let ((c (egfx-test--px-rgb rgba pw x y)))
+                                        ;; Every pixel in `' is convex combination of slate(70,71,89) and blue(37,99,235):
+                                        ;; red channel can NEVER exceed 72 (white bleed would push R > 90).
+                                        (when (> (nth 0 c) 74)
+                                          (ert-fail (format "Scale %.2f white bleed inside Powerline  at (%d,%d): %S"
+                                                            sc x y c)))))))
+                  ;; Invariant 4: Right curved pill `' (col 12) leftmost column joins col 11 in solid blue.
+                  (let ((x-pill-r (+ px0 (* cw-px 12))))
+                    (should (egfx-test--rgb-near-p
+                             (egfx-test--px-rgb rgba pw x-pill-r y-mid) 37 99 235 2))))
+                ;; Invariant 5: Row 1 `───' (cols 1..3) has continuous ink across cell boundaries,
+                ;; and ligature run `->' (cols 16..17) renders visible ink.
+                (let ((r1-y0 (+ py0 ch-px))
+                      (r1-y1 (+ py0 (* ch-px 2)))
+                      (seam-x (+ px0 (* cw-px 2)))
+                      (lig-x0 (+ px0 (* cw-px 16)))
+                      (lig-x1 (+ px0 (* cw-px 18)))
+                      (box-hit nil)
+                      (lig-hit nil))
+                  (cl-loop for y from r1-y0 below r1-y1 do
+                           (when (egfx-test--rgb-near-p (egfx-test--px-rgb rgba pw (1- seam-x) y) 70 71 89 2)
+                             (when (egfx-test--rgb-near-p (egfx-test--px-rgb rgba pw seam-x y) 70 71 89 2)
+                               (setq box-hit t))))
+                  (should box-hit)
+                  (cl-loop for y from r1-y0 below r1-y1 do
+                           (cl-loop for x from lig-x0 below lig-x1 do
+                                    (when (< (nth 0 (egfx-test--px-rgb rgba pw x y)) 200)
+                                      (setq lig-hit t))))
+                  (should lig-hit))))))
+      (egfx--native-surface-destroy handle))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

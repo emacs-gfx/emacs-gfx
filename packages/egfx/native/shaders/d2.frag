@@ -22,88 +22,76 @@ layout(location = 11)      in vec4 v_pos;
 layout(location = 0) out vec4 o_col;
 
 float sdRoundBox(vec2 p, vec2 b, float r) {
-    vec2 q = abs(p) - b + r;
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+  vec2 q = abs(p) - b + r;
+  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
 }
 
 float sdRoundBox4(vec2 p, vec2 b, vec4 r4) {
-    float r = (p.x > 0.0) ? ((p.y > 0.0) ? r4.z : r4.y)
-                          : ((p.y > 0.0) ? r4.w : r4.x);
-    r = min(max(r, 0.0), min(b.x, b.y));
-    vec2 q = abs(p) - b + r;
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+  float r = (p.x > 0.0) ? ((p.y > 0.0) ? r4.z : r4.y)
+                         : ((p.y > 0.0) ? r4.w : r4.x);
+  r = min(max(r, 0.0), min(b.x, b.y));
+  vec2 q = abs(p) - b + r;
+  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
 }
 
 float sdSegment(vec2 p, vec2 a, vec2 b) {
-    vec2 pa = p - a, ba = b - a;
-    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
-    return length(pa - ba * h);
+  vec2 pa = p - a, ba = b - a;
+  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+  return length(pa - ba * h);
 }
 
 float sdCubicApprox(vec2 p, vec2 p0, vec2 p1, vec2 p2, vec2 p3) {
-    const float h  = 0.0625;
-    const float h2 = 0.00390625;
-    const float h3 = 0.000244140625;
-    vec2 a = -p0 + 3.0 * (p1 - p2) + p3;
-    vec2 b = 3.0 * (p0 - 2.0 * p1 + p2);
-    vec2 c = 3.0 * (p1 - p0);
-    vec2 d1 = a * h3 + b * h2 + c * h;
-    vec2 d2 = 6.0 * a * h3 + 2.0 * b * h2;
-    vec2 d3 = 6.0 * a * h3;
-    float d = 1e9;
-    vec2 prev = p0;
-    vec2 cur = p0;
-    for (int i = 0; i < 16; i++) {
-        cur += d1;
-        d1 += d2;
-        d2 += d3;
-        d = min(d, sdSegment(p, prev, cur));
-        prev = cur;
-    }
-    return d;
+  const float h  = 0.0625;
+  const float h2 = 0.00390625;
+  const float h3 = 0.000244140625;
+  vec2 a = -p0 + 3.0 * (p1 - p2) + p3;
+  vec2 b = 3.0 * (p0 - 2.0 * p1 + p2);
+  vec2 c = 3.0 * (p1 - p0);
+  vec2 d1 = a * h3 + b * h2 + c * h;
+  vec2 d2 = 6.0 * a * h3 + 2.0 * b * h2;
+  vec2 d3 = 6.0 * a * h3;
+  float d = 1e9;
+  vec2 prev = p0;
+  vec2 cur = p0;
+  for (int k = 0; k < 16; k++) {
+    cur += d1;
+    d1 += d2;
+    d2 += d3;
+    d = min(d, sdSegment(p, prev, cur));
+    prev = cur;
+  }
+  return d;
 }
 
 float sdTriangle(vec2 p, vec2 p0, vec2 p1, vec2 p2) {
-    vec2 e0 = p1 - p0, e1 = p2 - p1, e2 = p0 - p2;
-    vec2 v0 = p - p0, v1 = p - p1, v2 = p - p2;
-    vec2 pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 1e-6), 0.0, 1.0);
-    vec2 pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 1e-6), 0.0, 1.0);
-    vec2 pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 1e-6), 0.0, 1.0);
-    float s = sign(e0.x * e2.y - e0.y * e2.x);
-    vec2 d = min(min(vec2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
-                     vec2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),
-                     vec2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x)));
-    return -sqrt(d.x) * sign(d.y);
+  vec2 e0 = p1 - p0, e1 = p2 - p1, e2 = p0 - p2;
+  vec2 v0 = p - p0, v1 = p - p1, v2 = p - p2;
+  vec2 pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 1e-6), 0.0, 1.0);
+  vec2 pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 1e-6), 0.0, 1.0);
+  vec2 pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 1e-6), 0.0, 1.0);
+  float s = sign(e0.x * e2.y - e0.y * e2.x);
+  vec2 d = min(min(vec2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
+                   vec2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),
+                   vec2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x)));
+  return -sqrt(d.x) * sign(d.y);
 }
 
 float sdArcWedge(vec2 p, float r_out, float r_in, float sweep, vec4 arc_trig) {
-    float sw = clamp(sweep, 0.0, 6.2831853);
-    float len_p = length(p);
-    float d_rad = (r_in > 0.0) ? max(len_p - r_out, r_in - len_p) : (len_p - r_out);
-    if (sw >= 6.282) return d_rad;
-    vec2 q = vec2(arc_trig.x * p.x - arc_trig.y * p.y,
-                  abs(arc_trig.y * p.x + arc_trig.x * p.y));
-    vec2 dir = arc_trig.zw;
-    float m = length(q - dir * clamp(dot(q, dir), max(r_in, 0.0), r_out));
-    float side = sign(dir.x * q.y - dir.y * q.x);
-    return max(d_rad, m * side);
+  float sw = clamp(sweep, 0.0, 6.2831853);
+  float len_p = length(p);
+  float d_rad = (r_in > 0.0) ? max(len_p - r_out, r_in - len_p) : (len_p - r_out);
+  if (sw >= 6.282) return d_rad;
+  vec2 q = vec2(arc_trig.x * p.x - arc_trig.y * p.y,
+                abs(arc_trig.y * p.x + arc_trig.x * p.y));
+  vec2 dir = arc_trig.zw;
+  float m = length(q - dir * clamp(dot(q, dir), max(r_in, 0.0), r_out));
+  float side = sign(dir.x * q.y - dir.y * q.x);
+  return max(d_rad, m * side);
 }
 
 void main() {
     vec2 v_px = v_pos.xy;
     vec2 v_wpx = v_pos.zw;
-    if (v_gclip.z > 0.0 && v_gclip.w > 0.0) {
-        if (v_wpx.x < v_gclip.x || v_wpx.y < v_gclip.y
-            || v_wpx.x > v_gclip.x + v_gclip.z || v_wpx.y > v_gclip.y + v_gclip.w)
-            discard;
-    }
-    vec4 clip = v_clip;
-    if (clip.z > 0.0 && clip.w > 0.0) {
-        if (v_px.x < clip.x || v_px.y < clip.y
-            || v_px.x > clip.x + clip.z || v_px.y > clip.y + clip.w)
-            discard;
-    }
-
     vec4 c0 = v_c0;
     vec4 c1 = v_c1;
     vec4 c2 = v_c2;
@@ -112,6 +100,21 @@ void main() {
     float gsc = max(v_gxf.z, 0.001);
     float gop = v_gxf.w;
     int kind = int(c0.x + 0.5);
+    bool crisp_rect = (kind == 1) && !(stroke.a > 0.0 && c2.z > 0.0);
+
+    if (!crisp_rect) {
+        if (v_gclip.z > 0.0 && v_gclip.w > 0.0) {
+            if (v_wpx.x < v_gclip.x || v_wpx.y < v_gclip.y
+                || v_wpx.x > v_gclip.x + v_gclip.z || v_wpx.y > v_gclip.y + v_gclip.w)
+                discard;
+        }
+        vec4 clip = v_clip;
+        if (clip.z > 0.0 && clip.w > 0.0) {
+            if (v_px.x < clip.x || v_px.y < clip.y
+                || v_px.x > clip.x + clip.z || v_px.y > clip.y + clip.w)
+                discard;
+        }
+    }
 
     if (kind == 9) {
         float blur = max(c1.y, 0.5 / gsc);
@@ -139,6 +142,12 @@ void main() {
 
     fill.a *= gop;
     stroke.a *= gop;
+
+    if (crisp_rect) {
+        if (fill.a <= 0.001) discard;
+        o_col = vec4(fill.rgb * fill.a, fill.a);
+        return;
+    }
 
     float aa = (0.75 / max(u.scale, 1.0)) / gsc;
     float lw = c2.z;
