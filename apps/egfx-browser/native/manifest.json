@@ -12,40 +12,40 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-darwin-arm64.dylib"
           ],
-          "sha256": "f0f48f63e6bd4897193e9de23542a71749c282b124689383e0bb283475c102b4",
-          "size": 368392
+          "sha256": "c19710bfa005d417d4ef0bfc5bb3852abc70658e3dd5993a59f1e633098981c1",
+          "size": 368488
         },
         "darwin-x86_64": {
           "file": "egfx-browser-webview-v2-darwin-x86_64.dylib",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-darwin-x86_64.dylib"
           ],
-          "sha256": "2a48ac166f3dbc447cdc9b35e9eb4b4c3a266c962336dbaf4191d55cd6c86af2",
-          "size": 345424
+          "sha256": "129065638d877327942df565d3781092a0a95cdf64c7cb2f7a63bf8286dc518d",
+          "size": 345480
         },
         "linux-arm64": {
           "file": "egfx-browser-webview-v2-linux-arm64.so",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-linux-arm64.so"
           ],
-          "sha256": "62a1b9badd7dc25454054e712e9c748dc3f3b5cf8b69399029118c84312540b2",
-          "size": 279696
+          "sha256": "14d05d0b345794fcff00825eea5733b5770cf742f1769ee9d16c253a625926da",
+          "size": 279800
         },
         "linux-x86_64": {
           "file": "egfx-browser-webview-v2-linux-x86_64.so",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-linux-x86_64.so"
           ],
-          "sha256": "b8a1585a6818d2c0f6b6da1753c6cfc71f3c95aeb1ba6fe0d00f24929fb68609",
-          "size": 237320
+          "sha256": "745d6831dea4740b5d3e3f9ed3aeb120d43d6fd15cb8b78bc3f2848ae00fc2b1",
+          "size": 241544
         },
         "windows-x86_64": {
           "file": "egfx-browser-webview-v2-windows-x86_64.dll",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-windows-x86_64.dll"
           ],
-          "sha256": "770f8c6c62e3e0e93793e28115f0e7077c7872ff2059b638166b534a2d839908",
-          "size": 335979
+          "sha256": "8982331fb0d6dbc492db71a5a1c1138c831d47a72bf5613c191e29ae12e249e1",
+          "size": 344504
         }
       }
     },
@@ -59,23 +59,23 @@
           "urls": [
             "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-darwin-arm64"
           ],
-          "sha256": "1a0ab095a5779a41b30dbb06566d62a76e8d02af4fdbbe152f53f4c07f765587",
-          "size": 8523248
+          "sha256": "c1ad2fc6368849933306499c5cf7028a93e387fb69f30c1e3f3c3878d8fad098",
+          "size": 8425120
         },
         "darwin-x86_64": {
           "file": "egfx-meshd-v1-darwin-x86_64",
           "urls": [
             "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-darwin-x86_64"
           ],
-          "sha256": "4eff36268203587d5e15b51e1ea3cddcf0023c75d1548d08ac3e961ba72f3572",
-          "size": 9121808
+          "sha256": "77f3f5d1660840c78f59c675e4ac4cdfc978548a7daae3fadac99f562243cc3a",
+          "size": 9138688
         },
         "linux-arm64": {
           "file": "egfx-meshd-v1-linux-arm64",
           "urls": [
             "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-linux-arm64"
           ],
-          "sha256": "d5eeb93a2afe843c1d7c7c3ea493741250ff8a87a46108e94784f055abd24f29",
+          "sha256": "dbea0dbf794d64af251b912299e57fccb5eec0532af13ff5459845ae3a010550",
           "size": 8540344
         },
         "linux-x86_64": {
@@ -83,16 +83,16 @@
           "urls": [
             "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-linux-x86_64"
           ],
-          "sha256": "b793a325d2100dae8b333be6c31046e9e7eeb1116aa172d5e7d9e85556f38d0a",
-          "size": 9608504
+          "sha256": "4fa8571b6823a04eb07aa60555df131f68cb05e42857798e47b5d243638900ba",
+          "size": 9704216
         },
         "windows-x86_64": {
           "file": "egfx-meshd-v1-windows-x86_64.exe",
           "urls": [
             "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-windows-x86_64.exe"
           ],
-          "sha256": "95d7af59587ff7b38720bfc22153b7123a1881dfc72c956d2ee453919223ae53",
-          "size": 9504768
+          "sha256": "edeeffcedf21b6c391e4cf5011eb6abd60a81491e848fa19c5dfb06d36c0eee4",
+          "size": 9534464
         }
       }
     },
@@ -106,40 +106,40 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-host-v2-darwin-arm64"
           ],
-          "sha256": "8c26bc61fb7dfa958c15fedcec3088431eccf8f3f3ae1e15d97f32ad37d5099c",
-          "size": 395488
+          "sha256": "45050c27a2d1efd7d20497280350a606cee426f4ce6e4b41eead69c8f1630d9c",
+          "size": 412096
         },
         "darwin-x86_64": {
           "file": "egfx-browser-host-v2-darwin-x86_64",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-host-v2-darwin-x86_64"
           ],
-          "sha256": "cc8727c970b3be58284d9319d621c7f872cc70f9fd1827df551c1b27f0c8419a",
-          "size": 387424
+          "sha256": "1139027e082fcf6e831db8bf929966028d34fd6fa208f586c921c713e9373611",
+          "size": 387472
         },
         "linux-arm64": {
           "file": "egfx-browser-host-v2-linux-arm64",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-host-v2-linux-arm64"
           ],
-          "sha256": "c1f3800c5d141a6ae5f150e45e2b503d93f94e40a7a3bcaab1309c24c48d1151",
-          "size": 281352
+          "sha256": "bfeff87746a14cd47d4b9a2272de60bdfc5e3cb67aadfe1db680971e6c5390b1",
+          "size": 281512
         },
         "linux-x86_64": {
           "file": "egfx-browser-host-v2-linux-x86_64",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-host-v2-linux-x86_64"
           ],
-          "sha256": "5ddc24d423df5e8332f9de7049851de38c22a109d1cb0bfb25fd2c622b84ca60",
-          "size": 238552
+          "sha256": "af17f7747eacc173e2317a2e5d190d5e8cdd42c9d6fee6bf0375e877715c888e",
+          "size": 238680
         },
         "windows-x86_64": {
           "file": "egfx-browser-host-v2-windows-x86_64.exe",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-host-v2-windows-x86_64.exe"
           ],
-          "sha256": "b1048f36534fdb3ee8dd9630c0ea83d6ff2c31f868e756ebef4cc84640cca505",
-          "size": 339077
+          "sha256": "b6bfb127e0b5215ec3a476384c3a07b6533dad1c5c1e6dc6c67edb366906e79a",
+          "size": 346915
         }
       }
     }

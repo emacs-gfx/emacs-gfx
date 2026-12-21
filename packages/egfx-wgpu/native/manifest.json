@@ -12,7 +12,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-darwin-arm64.dylib"
           ],
-          "sha256": "2d403652c78e8543beb4495d2f354520ca33246c785835f55c72ff55ff2c286d",
+          "sha256": "51c6646962bc4308a30301da25168fdb31c6dd005d2af371280329d0abea43e3",
           "size": 7437736
         },
         "darwin-x86_64": {
@@ -20,7 +20,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-darwin-x86_64.dylib"
           ],
-          "sha256": "eb1a10c8dfba5437bc046b130c0c64920afe3caf94624b57d671db6a4bfd4ded",
+          "sha256": "664bb7d0b44a0b464881c82c38ef7b7856052be93b7770f4f3be1adf02a1b437",
           "size": 7285536
         },
         "linux-arm64": {
@@ -44,7 +44,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-windows-x86_64.dll"
           ],
-          "sha256": "5d27ddb0a02b9b9298f561c313a493e0162ddeb09b1196ed1e280f4311083084",
+          "sha256": "667c60f587942365b6103092c4f24f25701e8fb08ca4b154f78f3dee3d3f423a",
           "size": 15330475
         }
       }

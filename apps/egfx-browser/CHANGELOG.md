@@ -4,6 +4,14 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.15] - 2026-12-22
+
+### Added
+
+- **Live floating top-right EGAF Find Bar, in-place inline URL editing (`<f6>`), and `'classic` two-row Chrome layout**: Open a non-resizing `42 dp` top-right floating EGAF Find Bar on interactive `egfx-browser-find` / `egfx-browser-find-backward` (`/` / `C-s` / `C-r` / `s-f`) with as-you-type highlighting, `N/M` match counter, `Aa` case toggle, and `↑` / `↓` step controls (`0 px` WebView resize); activate in-place inline URL editing (`egfx-browser-inline-edit-url`) via `<f6>`, double-clicking the active tab in `'topbar`, clicking the persistent address bar in `'classic` / `'minimal`, or clicking `URL` in `'sidebar` (making active-tab single-click a clean no-op); and add the `'classic` two-row Chrome/Edge layout option (`74 dp`) to `egfx-browser-chrome-layout`.
+- **EGAF GPU right-click context menus, non-blocking permission & download popovers, and automatic window `mode-line` hiding**: Replace legacy Win32/GTK `x-popup-menu` on tab, tab-group, and space right-clicks with theme-matched EGAF GPU floating context menus; surface web `permission-requested` (`Allow` / `Always` / `Deny` / `Block`) and completed `download-updated` (`Open File` / `Show in Folder` / `All`) events in non-blocking top-right EGAF popover cards; and add `egfx-browser-show-mode-line` (default `nil`) to hide redundant window-level Emacs `mode-line` on active EGAF browser windows while preserving buffer-local `mode-line-format` and restoring immediately on buffer switch.
+- **System browser shortcuts, mouse side buttons, zoom sync, HTML5/`<f11>` fullscreen, and Windows CDP full-page screenshots**: Pass web-editable `Ctrl` editing/selection chords through to Windows `WebView2` and Linux `WebKitGTK` while preserving Emacs `C-g`, `C-Tab`, and unselected `C-x`/`C-c` prefixes; retain WebView keyboard focus across `<video>`, `<audio>`, focusable `<canvas>`, bounded player overlay containers, and fullscreen elements; wire Windows `ContainsFullScreenElementChanged`, Linux `enter/leave-fullscreen`, and `<f11>` (`egfx-browser-toggle-fullscreen`) with automatic chrome hiding; bind `<f5>` / `C-<f5>` / `S-<f5>` and mouse side buttons (Back/Forward across native and persisted virtual tab history); sync native `Ctrl+Wheel` zoom back to `egfx-browser--zoom` and SQLite; and implement full-page PNG screenshots on Windows via CDP `Page.getLayoutMetrics` + `Page.captureScreenshot` (`captureBeyondViewport`).
+
 ## [0.8.12] - 2026-12-19
 
 ### Fixed
