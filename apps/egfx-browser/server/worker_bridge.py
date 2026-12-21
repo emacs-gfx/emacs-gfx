@@ -16,6 +16,7 @@ from .protocol import (
     ERR_TIMEOUT,
     RpcFail,
     encode_frame,
+    load_asset_manifest,
     native_cache_dirs,
 )
 
@@ -232,21 +233,36 @@ class WorkerBridge:
         self._arm_idle_timer_if_empty()
         return resp
 
+    def _clip_spec(self) -> dict[str, Any]:
+        manifest = load_asset_manifest(self.app_root)
+        scripts = manifest.get("scripts") if isinstance(manifest.get("scripts"), dict) else {}
+        spec = scripts.get("clip-engine")
+        if not isinstance(spec, dict):
+            raise RpcFail(ERR_INTERNAL, "assets/manifest.json 缺少 clip-engine 定义", "internal")
+        return spec
+
     def _clip_bundle_js(self) -> str:
         if self._defuddle_cache is None:
-            df = self.app_root / "assets" / "defuddle.js"
-            ce = self.app_root / "assets" / "egfx-clip-engine.js"
+            manifest = load_asset_manifest(self.app_root)
+            scripts = manifest.get("scripts") if isinstance(manifest.get("scripts"), dict) else {}
+            df_spec = scripts.get("defuddle") if isinstance(scripts.get("defuddle"), dict) else {}
+            ce_spec = self._clip_spec()
+            df = self.app_root / str(df_spec.get("path") or "assets/defuddle.js")
+            ce = self.app_root / str(ce_spec.get("path") or "assets/egfx-clip-engine.js")
+            df_glob = str(df_spec.get("global") or "Defuddle")
+            ce_glob = str(ce_spec.get("global") or "__egfxClipEngine")
+            ce_ver = int(ce_spec["version"])
             raw_df = df.read_text(encoding="utf-8") if df.is_file() else ""
             raw_ce = ce.read_text(encoding="utf-8") if ce.is_file() else ""
             self._defuddle_cache = (
-                "if(!window.Defuddle){(function(define,module,exports){\n"
+                f"if(!window.{df_glob}){{(function(define,module,exports){{\n"
                 + raw_df
                 + "\n}).call(window,void 0,void 0,void 0);}\n"
                 if raw_df
                 else ""
             )
             self._clip_cache = (
-                "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==3){\n"
+                f"if(!window.{ce_glob}||window.{ce_glob}.version!=={ce_ver}){{\n"
                 + raw_ce
                 + "\n}\n"
                 if raw_ce
@@ -266,17 +282,21 @@ class WorkerBridge:
             if fmt == "reader"
             else ("clip-org" if fmt == "org" else "clip-md")
         )
+        ce_spec = self._clip_spec()
+        ce_glob = str(ce_spec.get("global") or "__egfxClipEngine")
+        ce_ver = int(ce_spec["version"])
+        sentinel = str(ce_spec["sentinel"])
         opts = json.dumps({"mode": mode, "fullPage": bool(full_page)})
         probe = (
             "(function(o){"
-            "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==3)"
-            "return '__EGFX_NEED_CLIP_ENGINE__';"
-            "return window.__egfxClipEngine.run(o);"
+            f"if(!window.{ce_glob}||window.{ce_glob}.version!=={ce_ver})"
+            f"return {json.dumps(sentinel)};"
+            f"return window.{ce_glob}.run(o);"
             f"}})({opts})"
         )
         res = await self.call("eval_js", {"tab_id": tab_id, "script": probe}, timeout=timeout)
         raw = str(res.get("value") or "")
-        if raw == "__EGFX_NEED_CLIP_ENGINE__":
+        if raw == sentinel:
             full_script = self._clip_bundle_js() + "\n" + probe
             res = await self.call(
                 "eval_js", {"tab_id": tab_id, "script": full_script}, timeout=timeout

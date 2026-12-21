@@ -8967,5 +8967,119 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
           (set-window-parameter (selected-window) 'mode-line-format nil)
           (egfx-browser--shell-teardown-if-idle))))))
 
+(ert-deftest egfx-browser-test-js-manifest-parity-and-capability-menu-gating ()
+  "Verify single-source `assets/manifest.json' parity and dynamic capability UI gating."
+  ;; 1. Single-source JS manifest drives Elisp assets + matches Python `server_code_fingerprint'.
+  (dolist (sid '("darkreader" "defuddle" "clip-engine" "io-bus" "caret-engine"))
+    (let ((p (egfx-browser--asset-path sid)))
+      (should (stringp p))
+      (should (file-exists-p p)))
+    (let ((guarded (egfx-browser--asset-guarded-source sid)))
+      (should (stringp guarded))
+      (should (> (length guarded) 32))))
+  (should (string-match-p "__egfxClipEngine\\.version!==3"
+                          (egfx-browser--asset-missing-check-js "clip-engine")))
+  (should (string-match-p "__egfxIoBus\\.version!==1"
+                          (egfx-browser--asset-missing-check-js "io-bus")))
+  (should (string-match-p "__egfxCaret\\.version!==2"
+                          (egfx-browser--asset-missing-check-js "caret-engine")))
+  (when-let* ((py (or (executable-find "python3") (executable-find "python"))))
+    (let* ((app-root (egfx-browser--package-root))
+           (py-fp
+            (with-temp-buffer
+              (let ((default-directory app-root))
+                (when (zerop (call-process
+                              py nil t nil "-c"
+                              "from pathlib import Path; from server.protocol import server_code_fingerprint; print(server_code_fingerprint(Path('.')), end='')"))
+                  (buffer-string))))))
+      (when (and (stringp py-fp) (not (string-empty-p py-fp)))
+        (should (equal (egfx-browser--client-code-fingerprint) py-fp)))))
+
+  ;; 2. Dynamic daemon capability negotiation hides unsupported items from both
+  ;;    `'session' sub-panel and global Command Palette search (`egfx-browser#33').
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness _calls _emit
+      (let* ((buf (egfx-browser-open "https://cap-gate.example/"))
+             (rust-only-cmds '(egfx-browser-keep-alive-toggle
+                               egfx-browser-process-list
+                               egfx-browser-memory-search
+                               egfx-browser-memory-diff
+                               egfx-browser-watch-add
+                               egfx-browser-watch-list
+                               egfx-browser-syscall-record
+                               egfx-browser-syscall-run))
+             (collect-cmds
+              (lambda (items)
+                (mapcar (lambda (it) (plist-get it :cmd)) items))))
+        (unwind-protect
+            (with-current-buffer buf
+              (let ((egfx-browser-server-policy 'on-demand))
+                ;; Case A: Python fallback online without Rust kernel binary -> hide all 8 Rust-only items.
+                (let ((egfx-browser--client-authed t)
+                      (egfx-browser--client-engine "python-fallback")
+                      (egfx-browser--client-capabilities '("sessions" "tabs" "remote")))
+                  (cl-letf (((symbol-function 'egfx-browser--client-rust-daemon-bin)
+                             (lambda (&optional _r _a) nil)))
+                    (let ((sess-cmds (funcall collect-cmds
+                                              (plist-get (egfx-browser--menu-view-data 'session buf)
+                                                         :all-items)))
+                          (all-cmds (funcall collect-cmds
+                                             (egfx-browser--menu-all-search-items buf))))
+                      (should (memq 'egfx-browser-space-switch sess-cmds))
+                      (should (memq 'egfx-browser-remote-connect sess-cmds))
+                      (dolist (rc rust-only-cmds)
+                        (should-not (memq rc sess-cmds))
+                        (should-not (memq rc all-cmds))))))
+
+                ;; Case B: Partial capability negotiation (only `"memory"' advertised) ->
+                ;;         expose memory search/diff while hiding proc/watch/syscall.
+                (let ((egfx-browser--client-authed t)
+                      (egfx-browser--client-engine "custom-daemon")
+                      (egfx-browser--client-capabilities '("sessions" "tabs" "remote" "memory")))
+                  (cl-letf (((symbol-function 'egfx-browser--client-rust-daemon-bin)
+                             (lambda (&optional _r _a) nil)))
+                    (let ((sess-cmds (funcall collect-cmds
+                                              (plist-get (egfx-browser--menu-view-data 'session buf)
+                                                         :all-items)))
+                          (all-cmds (funcall collect-cmds
+                                             (egfx-browser--menu-all-search-items buf))))
+                      (should (memq 'egfx-browser-memory-search sess-cmds))
+                      (should (memq 'egfx-browser-memory-diff sess-cmds))
+                      (should (memq 'egfx-browser-memory-search all-cmds))
+                      (dolist (rc '(egfx-browser-keep-alive-toggle
+                                    egfx-browser-process-list
+                                    egfx-browser-watch-add
+                                    egfx-browser-watch-list
+                                    egfx-browser-syscall-record
+                                    egfx-browser-syscall-run))
+                        (should-not (memq rc sess-cmds))
+                        (should-not (memq rc all-cmds))))))
+
+                ;; Case C: Full Rust kernel capabilities -> all 8 items visible in session & search.
+                (let ((egfx-browser--client-authed t)
+                      (egfx-browser--client-engine "rust-kernel")
+                      (egfx-browser--client-capabilities
+                       '("sessions" "tabs" "remote" "proc" "memory" "watch" "syscall")))
+                  (let ((sess-cmds (funcall collect-cmds
+                                            (plist-get (egfx-browser--menu-view-data 'session buf)
+                                                       :all-items)))
+                        (all-cmds (funcall collect-cmds
+                                           (egfx-browser--menu-all-search-items buf))))
+                    (dolist (rc rust-only-cmds)
+                      (should (memq rc sess-cmds))
+                      (should (memq rc all-cmds))))))
+
+              ;; Case D: Disconnected with `egfx-browser-server-policy' = `disabled' -> hide daemon items.
+              (let ((egfx-browser-server-policy 'disabled)
+                    (egfx-browser--client-authed nil)
+                    (egfx-browser--client-engine nil)
+                    (egfx-browser--client-capabilities nil))
+                (let ((sess-cmds (funcall collect-cmds
+                                          (plist-get (egfx-browser--menu-view-data 'session buf)
+                                                     :all-items))))
+                  (dolist (rc rust-only-cmds)
+                    (should-not (memq rc sess-cmds))))))
+          (when (buffer-live-p buf) (kill-buffer buf)))))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

@@ -241,6 +241,138 @@ bool        egfx_wv_is_data_html_uri (const char *uri);
 const char *egfx_wv_normalize_inline_nav_url (bool *inline_html_nav,
                                               const char *url);
 
+/* -------------------------------------------------------------------------
+   Cross-platform pure-C helpers shared across macOS, Linux, and Windows
+   ------------------------------------------------------------------------- */
+
+#ifndef EGFX_WV_CONFIG_T_DEFINED
+#define EGFX_WV_CONFIG_T_DEFINED
+typedef struct {
+	const char *profile_dir;
+	const char *download_dir;
+	const char *user_agent;
+	const char *proxy;
+	const char *color_scheme;
+	const char *color_scheme_default;
+	const char *color_scheme_overrides;
+	const char *bg_color;
+	bool        emacs_file_chooser;
+	bool        ephemeral;
+} egfx_wv_config_t;
+#endif
+
+/* Parse structured newline-separated `key=value' init_args (or legacy bare
+   `profile_dir' string) into *OUT using caller-supplied scratch buffers.
+   When `color_scheme_overrides=' is present and OUT_OVERRIDES is non-NULL,
+   allocates `*OUT_OVERRIDES' on the heap (caller frees). */
+bool        egfx_wv_parse_init_args (const char *init_args,
+                                     egfx_wv_config_t *out,
+                                     char *prof_buf, size_t prof_cap,
+                                     char *dl_buf, size_t dl_cap,
+                                     char *ua_buf, size_t ua_cap,
+                                     char *proxy_buf, size_t proxy_cap,
+                                     char *scheme_buf, size_t scheme_cap,
+                                     char *def_scheme_buf, size_t def_scheme_cap,
+                                     char *bg_buf, size_t bg_cap,
+                                     char **out_overrides);
+
+/* Clamp WebView zoom factor into `[0.25, 5.0]' (returning `1.0' on NaN). */
+double      egfx_wv_clamp_zoom (double zoom);
+
+/* Parse `#RRGGBB' or `RRGGBB' (with optional surrounding ASCII whitespace).
+   OUT_U8 (`0..255'), OUT_F64 (`0.0..1.0'), and OUT_NORM_HEX (`"#rrggbb"')
+   are each optional and may be NULL. */
+bool        egfx_wv_parse_hex_rgb (const char *hex,
+                                   uint8_t out_u8[3],
+                                   double out_f64[3],
+                                   char out_norm_hex[8]);
+
+/* Resolve effective WebView backdrop RGB from optional custom background
+   color (`HAS_CUSTOM' + `CUSTOM_U8') or `SCHEME' (`"dark"' -> `#181a1b',
+   `"light"' -> `#ffffff').  When neither custom color nor explicit dark/light
+   scheme applies, uses `#ffffff' if FALLBACK_LIGHT is true, or returns false
+   when the OS should use its native automatic system backdrop. */
+bool        egfx_wv_resolve_bg_rgb (bool has_custom,
+                                    const uint8_t custom_u8[3],
+                                    const char *scheme,
+                                    bool fallback_light,
+                                    uint8_t out_u8[3],
+                                    double out_f64[3],
+                                    char out_norm_hex[8]);
+
+/* Browsing-data category bitmask parsed from `types_csv'. */
+enum {
+	EGFX_WV_CLEAR_COOKIES = 1u << 0,
+	EGFX_WV_CLEAR_CACHE   = 1u << 1,
+	EGFX_WV_CLEAR_STORAGE = 1u << 2,
+	EGFX_WV_CLEAR_ALL     = 1u << 3
+};
+
+/* Parse comma-separated clear-data categories (`"all"', `"cookies"',
+   `"cache"', `"storage"'; NULL or empty defaults to all categories). */
+uint32_t    egfx_wv_parse_clear_types (const char *types_csv);
+
+typedef enum {
+	EGFX_WV_PROXY_NONE = 0,
+	EGFX_WV_PROXY_DIRECT,
+	EGFX_WV_PROXY_HTTP,
+	EGFX_WV_PROXY_HTTPS,
+	EGFX_WV_PROXY_SOCKS5
+} egfx_wv_proxy_mode_t;
+
+typedef struct {
+	egfx_wv_proxy_mode_t mode;
+	bool                 remote_dns; /* true for socks5h:// */
+	char                 host[256];  /* unbracketed host / IPv6 literal */
+	uint16_t             port;
+	char                 port_str[8];
+	char                 username[128];
+	char                 password[128];
+	char                 normalized_uri[512]; /* socks5h:// -> socks5:// */
+	char                 chromium_args[600];  /* --no-proxy-server / --proxy-server=... */
+} egfx_wv_proxy_spec_t;
+
+/* Parse and normalize a proxy specification (`"direct"', `http://...',
+   `https://...', `socks5://...', `socks5h://...', or bare `host:port'). */
+bool        egfx_wv_parse_proxy (const char *raw_proxy,
+                                 egfx_wv_proxy_spec_t *out);
+
+/* Full-page screenshot probe & metrics helpers shared across OS backends. */
+const char *egfx_wv_fullpage_probe_js (void);
+bool        egfx_wv_parse_fullpage_metrics (const char *json,
+                                            double zoom,
+                                            double fallback_w,
+                                            double fallback_h,
+                                            double max_w,
+                                            double max_h,
+                                            double *out_w,
+                                            double *out_h,
+                                            double *out_sx,
+                                            double *out_sy,
+                                            bool *out_scrolled);
+bool        egfx_wv_parse_cdp_box (const char *json,
+                                   const char *key,
+                                   double max_dim,
+                                   double *out_w,
+                                   double *out_h);
+void        egfx_wv_format_scroll_restore_js (double sx,
+                                              double sy,
+                                              char *out,
+                                              size_t cap);
+
+/* Unquote a JSON-encoded `eval-js' result (e.g. WebView2 `ExecuteScript'
+   returning `"\"hello\\n\""', surrogate pairs `"\"\\uD83D\\uDE00\""', or
+   `"null"'/`"undefined"' -> `""').  Returns a malloc'd UTF-8 string on
+   match, or NULL when RAW is a non-string JSON value (number/object/array)
+   that should be forwarded as-is. */
+char       *egfx_wv_decode_json_js_result (const char *raw);
+
+/* Decode standard or URL-safe Base64 payload into a newly allocated byte
+   buffer (caller frees) and store decoded byte length in *OUT_LEN. */
+uint8_t    *egfx_wv_decode_base64 (const char *b64,
+                                   size_t b64_len,
+                                   size_t *out_len);
+
 void        egfx_wv_set_last_error (const char *msg);
 const char *egfx_wv_get_last_error (void);
 

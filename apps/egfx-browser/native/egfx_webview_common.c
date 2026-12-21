@@ -1358,6 +1358,808 @@ egfx_wv_normalize_inline_nav_url (bool *inline_html_nav, const char *url)
 	return url;
 }
 
+/* =========================================================================
+   Cross-platform pure-C helpers shared across macOS, Linux, and Windows
+   ========================================================================= */
+
+bool
+egfx_wv_parse_init_args (const char *init_args, egfx_wv_config_t *out,
+                         char *prof_buf, size_t prof_cap,
+                         char *dl_buf, size_t dl_cap,
+                         char *ua_buf, size_t ua_cap,
+                         char *proxy_buf, size_t proxy_cap,
+                         char *scheme_buf, size_t scheme_cap,
+                         char *def_scheme_buf, size_t def_scheme_cap,
+                         char *bg_buf, size_t bg_cap,
+                         char **out_overrides)
+{
+	if (!out)
+		return false;
+	memset(out, 0, sizeof *out);
+	if (prof_buf && prof_cap > 0) prof_buf[0] = '\0';
+	if (dl_buf && dl_cap > 0) dl_buf[0] = '\0';
+	if (ua_buf && ua_cap > 0) ua_buf[0] = '\0';
+	if (proxy_buf && proxy_cap > 0) proxy_buf[0] = '\0';
+	if (scheme_buf && scheme_cap > 0) scheme_buf[0] = '\0';
+	if (def_scheme_buf && def_scheme_cap > 0) def_scheme_buf[0] = '\0';
+	if (bg_buf && bg_cap > 0) bg_buf[0] = '\0';
+	if (out_overrides)
+		*out_overrides = NULL;
+
+	if (!init_args || !init_args[0])
+		return true;
+
+	bool structured = (strncmp(init_args, "profile=", 8) == 0
+	                   || strncmp(init_args, "download_dir=", 13) == 0
+	                   || strncmp(init_args, "file_chooser=", 13) == 0
+	                   || strncmp(init_args, "ephemeral=", 10) == 0
+	                   || strncmp(init_args, "user_agent=", 11) == 0
+	                   || strncmp(init_args, "proxy=", 6) == 0
+	                   || strncmp(init_args, "color_scheme=", 13) == 0
+	                   || strncmp(init_args, "color_scheme_default=", 21) == 0
+	                   || strncmp(init_args, "color_scheme_overrides=", 23) == 0
+	                   || strncmp(init_args, "bg_color=", 9) == 0
+	                   || strstr(init_args, "\nprofile=") != NULL
+	                   || strstr(init_args, "\ndownload_dir=") != NULL
+	                   || strstr(init_args, "\nfile_chooser=") != NULL
+	                   || strstr(init_args, "\nephemeral=") != NULL
+	                   || strstr(init_args, "\nuser_agent=") != NULL
+	                   || strstr(init_args, "\nproxy=") != NULL
+	                   || strstr(init_args, "\ncolor_scheme=") != NULL
+	                   || strstr(init_args, "\ncolor_scheme_default=") != NULL
+	                   || strstr(init_args, "\ncolor_scheme_overrides=") != NULL
+	                   || strstr(init_args, "\nbg_color=") != NULL);
+	if (!structured) {
+		if (prof_buf && prof_cap > 0) {
+			snprintf(prof_buf, prof_cap, "%s", init_args);
+			out->profile_dir = prof_buf;
+		}
+		return true;
+	}
+
+	const char *p = init_args;
+	while (*p) {
+		const char *nl = strchr(p, '\n');
+		size_t len = nl ? (size_t) (nl - p) : strlen(p);
+		if (len > 8 && strncmp(p, "profile=", 8) == 0 && prof_buf && prof_cap > 0) {
+			size_t vlen = len - 8;
+			if (vlen >= prof_cap) vlen = prof_cap - 1;
+			memcpy(prof_buf, p + 8, vlen);
+			prof_buf[vlen] = '\0';
+		} else if (len > 13 && strncmp(p, "download_dir=", 13) == 0 && dl_buf && dl_cap > 0) {
+			size_t vlen = len - 13;
+			if (vlen >= dl_cap) vlen = dl_cap - 1;
+			memcpy(dl_buf, p + 13, vlen);
+			dl_buf[vlen] = '\0';
+		} else if (len > 13 && strncmp(p, "file_chooser=", 13) == 0) {
+			if (len - 13 == 5 && strncmp(p + 13, "emacs", 5) == 0)
+				out->emacs_file_chooser = true;
+		} else if (len > 10 && strncmp(p, "ephemeral=", 10) == 0) {
+			if ((len - 10 == 1 && p[10] == '1')
+			    || (len - 10 == 4 && strncmp(p + 10, "true", 4) == 0))
+				out->ephemeral = true;
+		} else if (len > 11 && strncmp(p, "user_agent=", 11) == 0 && ua_buf && ua_cap > 0) {
+			size_t vlen = len - 11;
+			if (vlen >= ua_cap) vlen = ua_cap - 1;
+			memcpy(ua_buf, p + 11, vlen);
+			ua_buf[vlen] = '\0';
+		} else if (len > 6 && strncmp(p, "proxy=", 6) == 0 && proxy_buf && proxy_cap > 0) {
+			size_t vlen = len - 6;
+			if (vlen >= proxy_cap) vlen = proxy_cap - 1;
+			memcpy(proxy_buf, p + 6, vlen);
+			proxy_buf[vlen] = '\0';
+		} else if (len > 13 && strncmp(p, "color_scheme=", 13) == 0 && scheme_buf && scheme_cap > 0) {
+			size_t vlen = len - 13;
+			if (vlen >= scheme_cap) vlen = scheme_cap - 1;
+			memcpy(scheme_buf, p + 13, vlen);
+			scheme_buf[vlen] = '\0';
+		} else if (len > 21 && strncmp(p, "color_scheme_default=", 21) == 0
+		           && def_scheme_buf && def_scheme_cap > 0) {
+			size_t vlen = len - 21;
+			if (vlen >= def_scheme_cap) vlen = def_scheme_cap - 1;
+			memcpy(def_scheme_buf, p + 21, vlen);
+			def_scheme_buf[vlen] = '\0';
+		} else if (len > 9 && strncmp(p, "bg_color=", 9) == 0 && bg_buf && bg_cap > 0) {
+			size_t vlen = len - 9;
+			if (vlen >= bg_cap) vlen = bg_cap - 1;
+			memcpy(bg_buf, p + 9, vlen);
+			bg_buf[vlen] = '\0';
+		} else if (len > 23 && strncmp(p, "color_scheme_overrides=", 23) == 0
+		           && out_overrides) {
+			size_t vlen = len - 23;
+			char *copy = malloc(vlen + 1);
+			if (copy) {
+				memcpy(copy, p + 23, vlen);
+				copy[vlen] = '\0';
+				free(*out_overrides);
+				*out_overrides = copy;
+			}
+		}
+		if (!nl)
+			break;
+		p = nl + 1;
+	}
+	if (prof_buf && prof_buf[0])
+		out->profile_dir = prof_buf;
+	if (dl_buf && dl_buf[0])
+		out->download_dir = dl_buf;
+	if (ua_buf && ua_buf[0])
+		out->user_agent = ua_buf;
+	if (proxy_buf && proxy_buf[0])
+		out->proxy = proxy_buf;
+	if (scheme_buf && scheme_buf[0])
+		out->color_scheme = scheme_buf;
+	if (def_scheme_buf && def_scheme_buf[0])
+		out->color_scheme_default = def_scheme_buf;
+	if (bg_buf && bg_buf[0])
+		out->bg_color = bg_buf;
+	if (out_overrides && *out_overrides && (*out_overrides)[0])
+		out->color_scheme_overrides = *out_overrides;
+	return true;
+}
+
+double
+egfx_wv_clamp_zoom (double zoom)
+{
+	if (!(zoom == zoom)) /* NaN */
+		return 1.0;
+	if (zoom < 0.25)
+		return 0.25;
+	if (zoom > 5.0)
+		return 5.0;
+	return zoom;
+}
+
+static bool
+cmn_is_ascii_space (char c)
+{
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int
+cmn_hex_nibble (char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+static void
+cmn_write_rgb_outputs (uint8_t r, uint8_t g, uint8_t b,
+                       uint8_t out_u8[3],
+                       double out_f64[3],
+                       char out_norm_hex[8])
+{
+	if (out_u8) {
+		out_u8[0] = r;
+		out_u8[1] = g;
+		out_u8[2] = b;
+	}
+	if (out_f64) {
+		out_f64[0] = (double) r / 255.0;
+		out_f64[1] = (double) g / 255.0;
+		out_f64[2] = (double) b / 255.0;
+	}
+	if (out_norm_hex)
+		snprintf(out_norm_hex, 8, "#%02x%02x%02x",
+		         (unsigned int) r, (unsigned int) g, (unsigned int) b);
+}
+
+bool
+egfx_wv_parse_hex_rgb (const char *hex,
+                       uint8_t out_u8[3],
+                       double out_f64[3],
+                       char out_norm_hex[8])
+{
+	if (!hex)
+		return false;
+	while (*hex && cmn_is_ascii_space(*hex))
+		hex++;
+	if (*hex == '#')
+		hex++;
+	int nibs[6];
+	for (int i = 0; i < 6; i++) {
+		nibs[i] = cmn_hex_nibble(hex[i]);
+		if (nibs[i] < 0)
+			return false;
+	}
+	const char *tail = hex + 6;
+	while (*tail && cmn_is_ascii_space(*tail))
+		tail++;
+	if (*tail != '\0')
+		return false;
+	uint8_t r = (uint8_t) ((nibs[0] << 4) | nibs[1]);
+	uint8_t g = (uint8_t) ((nibs[2] << 4) | nibs[3]);
+	uint8_t b = (uint8_t) ((nibs[4] << 4) | nibs[5]);
+	cmn_write_rgb_outputs(r, g, b, out_u8, out_f64, out_norm_hex);
+	return true;
+}
+
+bool
+egfx_wv_resolve_bg_rgb (bool has_custom,
+                        const uint8_t custom_u8[3],
+                        const char *scheme,
+                        bool fallback_light,
+                        uint8_t out_u8[3],
+                        double out_f64[3],
+                        char out_norm_hex[8])
+{
+	if (has_custom && custom_u8) {
+		cmn_write_rgb_outputs(custom_u8[0], custom_u8[1], custom_u8[2],
+		                      out_u8, out_f64, out_norm_hex);
+		return true;
+	}
+	if (scheme && wv_streq_ci(scheme, "dark")) {
+		cmn_write_rgb_outputs(24u, 26u, 27u, out_u8, out_f64, out_norm_hex);
+		return true;
+	}
+	if ((scheme && wv_streq_ci(scheme, "light")) || fallback_light) {
+		cmn_write_rgb_outputs(255u, 255u, 255u, out_u8, out_f64, out_norm_hex);
+		return true;
+	}
+	return false;
+}
+
+static bool
+cmn_token_eq_ci (const char *s, size_t n, const char *lit)
+{
+	size_t ln = strlen(lit);
+	if (n != ln)
+		return false;
+	for (size_t i = 0; i < n; i++) {
+		unsigned char a = (unsigned char) s[i];
+		unsigned char b = (unsigned char) lit[i];
+		if (a >= 'A' && a <= 'Z') a = (unsigned char) (a + ('a' - 'A'));
+		if (b >= 'A' && b <= 'Z') b = (unsigned char) (b + ('a' - 'A'));
+		if (a != b)
+			return false;
+	}
+	return true;
+}
+
+uint32_t
+egfx_wv_parse_clear_types (const char *types_csv)
+{
+	const uint32_t all_mask = (EGFX_WV_CLEAR_ALL
+	                           | EGFX_WV_CLEAR_COOKIES
+	                           | EGFX_WV_CLEAR_CACHE
+	                           | EGFX_WV_CLEAR_STORAGE);
+	if (!types_csv)
+		return all_mask;
+	const char *p = types_csv;
+	while (*p && cmn_is_ascii_space(*p))
+		p++;
+	if (*p == '\0')
+		return all_mask;
+
+	uint32_t mask = 0;
+	while (*p) {
+		while (*p == ',' || *p == ';' || cmn_is_ascii_space(*p))
+			p++;
+		if (!*p)
+			break;
+		const char *start = p;
+		while (*p && *p != ',' && *p != ';' && !cmn_is_ascii_space(*p))
+			p++;
+		size_t n = (size_t) (p - start);
+		if (cmn_token_eq_ci(start, n, "all"))
+			return all_mask;
+		if (cmn_token_eq_ci(start, n, "cookies"))
+			mask |= EGFX_WV_CLEAR_COOKIES;
+		else if (cmn_token_eq_ci(start, n, "cache"))
+			mask |= EGFX_WV_CLEAR_CACHE;
+		else if (cmn_token_eq_ci(start, n, "storage"))
+			mask |= EGFX_WV_CLEAR_STORAGE;
+	}
+	return mask;
+}
+
+static void
+cmn_percent_decode_copy (const char *src, size_t len, char *dst, size_t cap)
+{
+	if (!dst || cap == 0)
+		return;
+	size_t o = 0;
+	for (size_t i = 0; i < len && o + 1 < cap; i++) {
+		if (src[i] == '%' && i + 2 < len) {
+			int hi = cmn_hex_nibble(src[i + 1]);
+			int lo = cmn_hex_nibble(src[i + 2]);
+			if (hi >= 0 && lo >= 0) {
+				dst[o++] = (char) ((hi << 4) | lo);
+				i += 2;
+				continue;
+			}
+		}
+		dst[o++] = src[i];
+	}
+	dst[o] = '\0';
+}
+
+static bool
+cmn_prefix_ci (const char *s, size_t len, const char *pfx)
+{
+	size_t pn = strlen(pfx);
+	if (len < pn)
+		return false;
+	return cmn_token_eq_ci(s, pn, pfx);
+}
+
+bool
+egfx_wv_parse_proxy (const char *raw_proxy, egfx_wv_proxy_spec_t *out)
+{
+	if (!out)
+		return false;
+	memset(out, 0, sizeof *out);
+	if (!raw_proxy)
+		return false;
+
+	const char *s = raw_proxy;
+	while (*s && cmn_is_ascii_space(*s))
+		s++;
+	size_t len = strlen(s);
+	while (len > 0 && cmn_is_ascii_space(s[len - 1]))
+		len--;
+	while (len > 0 && s[len - 1] == '/')
+		len--;
+	if (len == 0)
+		return false;
+
+	if (cmn_token_eq_ci(s, len, "direct")) {
+		out->mode = EGFX_WV_PROXY_DIRECT;
+		snprintf(out->normalized_uri, sizeof out->normalized_uri, "direct");
+		snprintf(out->chromium_args, sizeof out->chromium_args, "--no-proxy-server");
+		return true;
+	}
+
+	/* Reject embedded whitespace, control chars, or quotes to prevent CLI injection. */
+	if (len >= sizeof out->normalized_uri - 16)
+		return false;
+	for (size_t i = 0; i < len; i++) {
+		unsigned char c = (unsigned char) s[i];
+		if (c <= 0x20 || c == '"' || c == '\'')
+			return false;
+	}
+
+	const char *auth_host = s;
+	size_t ah_len = len;
+	bool had_scheme = true;
+	const char *norm_scheme = "http";
+	uint16_t def_port = 8080;
+
+	if (cmn_prefix_ci(s, len, "socks5h://")) {
+		out->mode = EGFX_WV_PROXY_SOCKS5;
+		out->remote_dns = true;
+		norm_scheme = "socks5";
+		def_port = 1080;
+		auth_host = s + 10;
+		ah_len = len - 10;
+	} else if (cmn_prefix_ci(s, len, "socks5://")) {
+		out->mode = EGFX_WV_PROXY_SOCKS5;
+		out->remote_dns = false;
+		norm_scheme = "socks5";
+		def_port = 1080;
+		auth_host = s + 9;
+		ah_len = len - 9;
+	} else if (cmn_prefix_ci(s, len, "https://")) {
+		out->mode = EGFX_WV_PROXY_HTTPS;
+		norm_scheme = "https";
+		def_port = 443;
+		auth_host = s + 8;
+		ah_len = len - 8;
+	} else if (cmn_prefix_ci(s, len, "http://")) {
+		out->mode = EGFX_WV_PROXY_HTTP;
+		norm_scheme = "http";
+		def_port = 8080;
+		auth_host = s + 7;
+		ah_len = len - 7;
+	} else {
+		if (strstr(s, "://") != NULL) {
+			const char *sep = strstr(s, "://");
+			if ((size_t) (sep - s) < len)
+				return false; /* Unsupported proxy scheme */
+		}
+		had_scheme = false;
+		out->mode = EGFX_WV_PROXY_HTTP;
+		norm_scheme = "http";
+		def_port = 8080;
+	}
+
+	/* Strip any trailing path after authority */
+	for (size_t i = 0; i < ah_len; i++) {
+		if (auth_host[i] == '/') {
+			ah_len = i;
+			break;
+		}
+	}
+	if (ah_len == 0)
+		return false;
+
+	const char *host_part = auth_host;
+	size_t host_part_len = ah_len;
+	const char *at = NULL;
+	for (size_t i = 0; i < ah_len; i++) {
+		if (auth_host[i] == '@')
+			at = auth_host + i;
+	}
+	if (at) {
+		size_t uinfo_len = (size_t) (at - auth_host);
+		const char *colon = memchr(auth_host, ':', uinfo_len);
+		if (colon) {
+			cmn_percent_decode_copy(auth_host, (size_t) (colon - auth_host),
+			                        out->username, sizeof out->username);
+			cmn_percent_decode_copy(colon + 1,
+			                        uinfo_len - (size_t) (colon - auth_host) - 1,
+			                        out->password, sizeof out->password);
+		} else {
+			cmn_percent_decode_copy(auth_host, uinfo_len,
+			                        out->username, sizeof out->username);
+		}
+		host_part = at + 1;
+		host_part_len = ah_len - uinfo_len - 1;
+	}
+	if (host_part_len == 0)
+		return false;
+
+	const char *port_part = NULL;
+	size_t port_len = 0;
+	if (host_part[0] == '[') {
+		const char *rb = memchr(host_part, ']', host_part_len);
+		if (!rb || rb == host_part + 1)
+			return false;
+		size_t hlen = (size_t) (rb - (host_part + 1));
+		if (hlen >= sizeof out->host)
+			return false;
+		memcpy(out->host, host_part + 1, hlen);
+		out->host[hlen] = '\0';
+		size_t rem = host_part_len - (size_t) ((rb + 1) - host_part);
+		if (rem > 0) {
+			if (rb[1] != ':' || rem == 1)
+				return false;
+			port_part = rb + 2;
+			port_len = rem - 1;
+		}
+	} else {
+		const char *colon = memchr(host_part, ':', host_part_len);
+		size_t hlen = colon ? (size_t) (colon - host_part) : host_part_len;
+		if (hlen == 0 || hlen >= sizeof out->host)
+			return false;
+		memcpy(out->host, host_part, hlen);
+		out->host[hlen] = '\0';
+		if (colon) {
+			port_part = colon + 1;
+			port_len = host_part_len - hlen - 1;
+			if (port_len == 0)
+				return false;
+		}
+	}
+
+	uint32_t port_num = def_port;
+	if (port_part) {
+		port_num = 0;
+		for (size_t i = 0; i < port_len; i++) {
+			if (port_part[i] < '0' || port_part[i] > '9')
+				return false;
+			port_num = port_num * 10u + (uint32_t) (port_part[i] - '0');
+			if (port_num > 65535u)
+				return false;
+		}
+		if (port_num == 0)
+			return false;
+	}
+	out->port = (uint16_t) port_num;
+	snprintf(out->port_str, sizeof out->port_str, "%u", (unsigned int) out->port);
+
+	snprintf(out->normalized_uri, sizeof out->normalized_uri,
+	         "%s://%.*s", norm_scheme, (int) ah_len, auth_host);
+	if (out->remote_dns) {
+		snprintf(out->chromium_args, sizeof out->chromium_args,
+		         "--proxy-server=socks5://%.*s --proxy-bypass-list=<-loopback>",
+		         (int) ah_len, auth_host);
+	} else if (had_scheme) {
+		snprintf(out->chromium_args, sizeof out->chromium_args,
+		         "--proxy-server=%s", out->normalized_uri);
+	} else {
+		snprintf(out->chromium_args, sizeof out->chromium_args,
+		         "--proxy-server=%.*s", (int) ah_len, auth_host);
+	}
+	return true;
+}
+
+const char *
+egfx_wv_fullpage_probe_js (void)
+{
+	return "(function(){"
+		"var de=document.documentElement,b=document.body;"
+		"var w=Math.max(de?de.scrollWidth:0,b?b.scrollWidth:0,window.innerWidth||800);"
+		"var h=Math.max(de?de.scrollHeight:0,b?b.scrollHeight:0,window.innerHeight||600);"
+		"var sx=window.scrollX||(de?de.scrollLeft:0)||0;"
+		"var sy=window.scrollY||(de?de.scrollTop:0)||0;"
+		"if(sx!==0||sy!==0){try{window.scrollTo({left:0,top:0,behavior:'instant'});}catch(e){window.scrollTo(0,0);}}"
+		"return JSON.stringify({w:w,h:h,sx:sx,sy:sy});"
+		"})()";
+}
+
+static bool
+cmn_json_extract_number (const char *json, const char *end,
+                         const char *key_colon, double *out_val)
+{
+	const char *p = strstr(json, key_colon);
+	if (!p || (end && p >= end))
+		return false;
+	p += strlen(key_colon);
+	while (*p && (!end || p < end) && cmn_is_ascii_space(*p))
+		p++;
+	char *ep = NULL;
+	double v = strtod(p, &ep);
+	if (ep == p || !(v == v))
+		return false;
+	*out_val = v;
+	return true;
+}
+
+static double
+cmn_ceil_pos (double x)
+{
+	if (x <= 0.0)
+		return 0.0;
+	if (x >= 1073741824.0)
+		return x;
+	int64_t iv = (int64_t) x;
+	return ((double) iv < x) ? (double) (iv + 1) : (double) iv;
+}
+
+bool
+egfx_wv_parse_fullpage_metrics (const char *json,
+                                double zoom,
+                                double fallback_w,
+                                double fallback_h,
+                                double max_w,
+                                double max_h,
+                                double *out_w,
+                                double *out_h,
+                                double *out_sx,
+                                double *out_sy,
+                                bool *out_scrolled)
+{
+	double eff_zoom = (!(zoom == zoom) || zoom <= 0.01) ? 1.0 : zoom;
+	double w = (fallback_w >= 1.0) ? fallback_w : 800.0;
+	double h = (fallback_h >= 1.0) ? fallback_h : 600.0;
+	double sx = 0.0;
+	double sy = 0.0;
+	bool parsed = false;
+
+	if (json && json[0]) {
+		double jw = 0.0, jh = 0.0, jsx = 0.0, jsy = 0.0;
+		bool got_w = cmn_json_extract_number(json, NULL, "\"w\":", &jw);
+		bool got_h = cmn_json_extract_number(json, NULL, "\"h\":", &jh);
+		if (got_w && jw >= 1.0) {
+			w = cmn_ceil_pos(jw * eff_zoom);
+			parsed = true;
+		}
+		if (got_h && jh >= 1.0) {
+			h = cmn_ceil_pos(jh * eff_zoom);
+			parsed = true;
+		}
+		if (cmn_json_extract_number(json, NULL, "\"sx\":", &jsx))
+			sx = jsx;
+		if (cmn_json_extract_number(json, NULL, "\"sy\":", &jsy))
+			sy = jsy;
+	}
+	if (max_w >= 1.0 && w > max_w)
+		w = max_w;
+	if (max_h >= 1.0 && h > max_h)
+		h = max_h;
+
+	double abs_sx = sx < 0.0 ? -sx : sx;
+	double abs_sy = sy < 0.0 ? -sy : sy;
+	if (out_w) *out_w = w;
+	if (out_h) *out_h = h;
+	if (out_sx) *out_sx = sx;
+	if (out_sy) *out_sy = sy;
+	if (out_scrolled) *out_scrolled = (abs_sx >= 0.5 || abs_sy >= 0.5);
+	return parsed;
+}
+
+bool
+egfx_wv_parse_cdp_box (const char *json,
+                       const char *key,
+                       double max_dim,
+                       double *out_w,
+                       double *out_h)
+{
+	if (!json || !key)
+		return false;
+	const char *sec = strstr(json, key);
+	if (!sec)
+		return false;
+	const char *brace = strchr(sec, '{');
+	const char *endb = brace ? strchr(brace, '}') : NULL;
+	if (!brace || !endb)
+		return false;
+	double w = 0.0, h = 0.0;
+	if (!cmn_json_extract_number(brace, endb, "\"width\":", &w)
+	    || !cmn_json_extract_number(brace, endb, "\"height\":", &h))
+		return false;
+	if (!(w > 0.0 && h > 0.0))
+		return false;
+	if (max_dim > 0.0) {
+		if (w > max_dim) w = max_dim;
+		if (h > max_dim) h = max_dim;
+	}
+	if (out_w) *out_w = w;
+	if (out_h) *out_h = h;
+	return true;
+}
+
+void
+egfx_wv_format_scroll_restore_js (double sx, double sy, char *out, size_t cap)
+{
+	if (!out || cap == 0)
+		return;
+	snprintf(out, cap,
+	         "try{window.scrollTo({left:%.2f,top:%.2f,behavior:'instant'});}"
+	         "catch(e){window.scrollTo(%.2f,%.2f);}",
+	         sx, sy, sx, sy);
+}
+
+static bool
+cmn_parse_hex4 (const char *p, uint32_t *out)
+{
+	uint32_t v = 0;
+	for (int i = 0; i < 4; i++) {
+		int d = cmn_hex_nibble(p[i]);
+		if (d < 0)
+			return false;
+		v = (v << 4) | (uint32_t) d;
+	}
+	*out = v;
+	return true;
+}
+
+static size_t
+cmn_encode_utf8 (uint32_t cp, char *dst)
+{
+	if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu))
+		cp = 0xFFFDu;
+	if (cp <= 0x7Fu) {
+		dst[0] = (char) cp;
+		return 1;
+	}
+	if (cp <= 0x7FFu) {
+		dst[0] = (char) (0xC0u | (cp >> 6));
+		dst[1] = (char) (0x80u | (cp & 0x3Fu));
+		return 2;
+	}
+	if (cp <= 0xFFFFu) {
+		dst[0] = (char) (0xE0u | (cp >> 12));
+		dst[1] = (char) (0x80u | ((cp >> 6) & 0x3Fu));
+		dst[2] = (char) (0x80u | (cp & 0x3Fu));
+		return 3;
+	}
+	dst[0] = (char) (0xF0u | (cp >> 18));
+	dst[1] = (char) (0x80u | ((cp >> 12) & 0x3Fu));
+	dst[2] = (char) (0x80u | ((cp >> 6) & 0x3Fu));
+	dst[3] = (char) (0x80u | (cp & 0x3Fu));
+	return 4;
+}
+
+char *
+egfx_wv_decode_json_js_result (const char *raw)
+{
+	if (!raw)
+		return NULL;
+	if (strcmp(raw, "null") == 0 || strcmp(raw, "undefined") == 0) {
+		char *empty = malloc(1);
+		if (empty)
+			empty[0] = '\0';
+		return empty;
+	}
+	size_t len = strlen(raw);
+	if (len < 2 || raw[0] != '"' || raw[len - 1] != '"')
+		return NULL;
+	char *out = malloc(len + 1);
+	if (!out)
+		return NULL;
+	size_t o = 0;
+	const char *p = raw + 1;
+	const char *end = raw + len - 1;
+	while (p < end) {
+		char ch = *p++;
+		if (ch == '"') {
+			free(out);
+			return NULL;
+		}
+		if (ch != '\\') {
+			out[o++] = ch;
+			continue;
+		}
+		if (p >= end) {
+			free(out);
+			return NULL;
+		}
+		char esc = *p++;
+		switch (esc) {
+		case '"':  out[o++] = '"';  break;
+		case '\\': out[o++] = '\\'; break;
+		case '/':  out[o++] = '/';  break;
+		case 'b':  out[o++] = '\b'; break;
+		case 'f':  out[o++] = '\f'; break;
+		case 'n':  out[o++] = '\n'; break;
+		case 'r':  out[o++] = '\r'; break;
+		case 't':  out[o++] = '\t'; break;
+		case 'u': {
+			uint32_t cp = 0;
+			if (end - p < 4 || !cmn_parse_hex4(p, &cp)) {
+				free(out);
+				return NULL;
+			}
+			p += 4;
+			if (cp >= 0xD800u && cp <= 0xDBFFu && end - p >= 6
+			    && p[0] == '\\' && p[1] == 'u') {
+				uint32_t low = 0;
+				if (cmn_parse_hex4(p + 2, &low)
+				    && low >= 0xDC00u && low <= 0xDFFFu) {
+					p += 6;
+					cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+				}
+			}
+			o += cmn_encode_utf8(cp, out + o);
+			break;
+		}
+		default:
+			free(out);
+			return NULL;
+		}
+	}
+	out[o] = '\0';
+	return out;
+}
+
+static int
+cmn_b64_val (unsigned char c)
+{
+	if (c >= 'A' && c <= 'Z') return c - 'A';
+	if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+	if (c >= '0' && c <= '9') return c - '0' + 52;
+	if (c == '+' || c == '-') return 62;
+	if (c == '/' || c == '_') return 63;
+	return -1;
+}
+
+uint8_t *
+egfx_wv_decode_base64 (const char *b64, size_t b64_len, size_t *out_len)
+{
+	if (out_len)
+		*out_len = 0;
+	if (!b64)
+		return NULL;
+	size_t cap = (b64_len / 4u + 2u) * 3u + 1u;
+	uint8_t *out = malloc(cap);
+	if (!out)
+		return NULL;
+	size_t o = 0;
+	uint32_t acc = 0;
+	int bits = 0;
+	for (size_t i = 0; i < b64_len; i++) {
+		unsigned char c = (unsigned char) b64[i];
+		if (c == '=')
+			break;
+		int v = cmn_b64_val(c);
+		if (v < 0)
+			continue;
+		acc = (acc << 6) | (uint32_t) v;
+		bits += 6;
+		if (bits >= 8) {
+			bits -= 8;
+			out[o++] = (uint8_t) ((acc >> bits) & 0xFFu);
+		}
+	}
+	if (out_len)
+		*out_len = o;
+	return out;
+}
+
 static char g_wv_last_error[384];
 
 void

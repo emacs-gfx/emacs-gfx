@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "fingerprint_files": [
+    "assets/manifest.json",
+    "assets/egfx-clip-engine.js",
+    "assets/egfx-io-bus.js",
+    "assets/egfx-caret-engine.js"
+  ],
+  "scripts": {
+    "darkreader": {
+      "path": "assets/darkreader.js",
+      "global": "DarkReader",
+      "wrap": "umd"
+    },
+    "defuddle": {
+      "path": "assets/defuddle.js",
+      "global": "Defuddle",
+      "wrap": "umd"
+    },
+    "clip-engine": {
+      "path": "assets/egfx-clip-engine.js",
+      "global": "__egfxClipEngine",
+      "version": 3,
+      "sentinel": "__EGFX_NEED_CLIP_ENGINE__",
+      "requires": [
+        "defuddle"
+      ]
+    },
+    "io-bus": {
+      "path": "assets/egfx-io-bus.js",
+      "global": "__egfxIoBus",
+      "version": 1,
+      "sentinel": "__EGFX_NEED_IO_BUS__"
+    },
+    "caret-engine": {
+      "path": "assets/egfx-caret-engine.js",
+      "global": "__egfxCaret",
+      "version": 2,
+      "sentinel": "__EGFX_NEED_CARET__"
+    }
+  }
+}

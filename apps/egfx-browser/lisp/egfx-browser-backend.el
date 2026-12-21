@@ -12,6 +12,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'json)
 (require 'subr-x)
 (require 'egfx)
 
@@ -514,6 +515,123 @@ Logs to `*Messages*' as normal and clears the echo area automatically after
   (let ((text (apply #'message fmt args)))
     (egfx-browser--schedule-echo-clear text)
     text))
+
+;; ---------------------------------------------------------------------------
+;; Single-Source Injected JS Asset Manifest (`assets/manifest.json')
+;; ---------------------------------------------------------------------------
+
+(defconst egfx-browser--compile-time-asset-manifest
+  (eval-when-compile
+    (let* ((here (or (bound-and-true-p byte-compile-current-file)
+                     load-file-name
+                     buffer-file-name))
+           (mpath (and here
+                       (expand-file-name "../assets/manifest.json"
+                                         (file-name-directory here)))))
+      (when (and mpath (file-readable-p mpath))
+        (with-temp-buffer
+          (insert-file-contents mpath)
+          (json-parse-buffer :object-type 'alist :array-type 'list)))))
+  "Compile-time snapshot of `assets/manifest.json' for isolated/mocked roots.")
+
+(defvar egfx-browser--asset-manifest-cache nil
+  "Cached `(PATH MTIME . PARSED-ALIST)' for `assets/manifest.json'.")
+
+(defvar egfx-browser--asset-source-caches (make-hash-table :test #'equal)
+  "Map script ID to `(PATH MTIME . GUARDED-SOURCE)' from `assets/manifest.json'.")
+
+(defun egfx-browser--asset-manifest (&optional root)
+  "Load and cache `assets/manifest.json' from ROOT (or package root)."
+  (let* ((pkg-root (or (and (stringp root)
+                            (file-readable-p (expand-file-name "assets/manifest.json" root))
+                            root)
+                       (egfx-browser--package-root)))
+         (path (and pkg-root (expand-file-name "assets/manifest.json" pkg-root)))
+         (attrs (and path (file-readable-p path) (file-attributes path)))
+         (mtime (and attrs (file-attribute-modification-time attrs))))
+    (if attrs
+        (if (and (consp egfx-browser--asset-manifest-cache)
+                 (equal (nth 0 egfx-browser--asset-manifest-cache) path)
+                 (equal (nth 1 egfx-browser--asset-manifest-cache) mtime))
+            (cddr egfx-browser--asset-manifest-cache)
+          (let ((parsed (with-temp-buffer
+                          (insert-file-contents path)
+                          (json-parse-buffer :object-type 'alist :array-type 'list))))
+            (setq egfx-browser--asset-manifest-cache (cons path (cons mtime parsed)))
+            parsed))
+      egfx-browser--compile-time-asset-manifest)))
+
+(defun egfx-browser--asset-fingerprint-files (&optional root)
+  "Return ordered relative paths hashed into `code_fingerprint'."
+  (or (alist-get 'fingerprint_files (egfx-browser--asset-manifest root))
+      '("assets/manifest.json"
+        "assets/egfx-clip-engine.js"
+        "assets/egfx-io-bus.js"
+        "assets/egfx-caret-engine.js")))
+
+(defun egfx-browser--asset-spec (id &optional root)
+  "Return manifest entry alist for script ID (string or symbol)."
+  (let* ((key (if (symbolp id) id (intern id)))
+         (scripts (alist-get 'scripts (egfx-browser--asset-manifest root))))
+    (alist-get key scripts)))
+
+(defun egfx-browser--asset-path (id &optional root)
+  "Return readable absolute file path for script ID, or nil."
+  (when-let* ((pkg-root (or root (egfx-browser--package-root)))
+              (spec (egfx-browser--asset-spec id pkg-root))
+              (rel (alist-get 'path spec))
+              (full (expand-file-name rel pkg-root)))
+    (and (file-readable-p full) full)))
+
+(defun egfx-browser--asset-version (id &optional root)
+  "Return integer version declared for script ID in `assets/manifest.json'."
+  (alist-get 'version (egfx-browser--asset-spec id root)))
+
+(defun egfx-browser--asset-sentinel (id &optional root)
+  "Return missing-script sentinel string declared for script ID."
+  (alist-get 'sentinel (egfx-browser--asset-spec id root)))
+
+(defun egfx-browser--asset-missing-check-js (id &optional local-var)
+  "Return JS boolean expression testing whether script ID must be (re)injected."
+  (let* ((spec (egfx-browser--asset-spec id))
+         (glob (alist-get 'global spec))
+         (ver (alist-get 'version spec))
+         (target (or local-var (concat "window." glob))))
+    (if (integerp ver)
+        (format "!%s||%s.version!==%d" target target ver)
+      (format "!%s" target))))
+
+(defun egfx-browser--asset-guarded-source (id &optional bare)
+  "Return mtime-cached JS bundle for script ID wrapped per `assets/manifest.json'.
+When BARE is non-nil, return the raw file text without outer idempotency guard."
+  (when-let* ((path (egfx-browser--asset-path id))
+              (spec (egfx-browser--asset-spec id))
+              (attrs (file-attributes path))
+              (mtime (file-attribute-modification-time attrs))
+              (ckey (format "%s:%s" id (if bare "bare" "guarded"))))
+    (let ((hit (gethash ckey egfx-browser--asset-source-caches)))
+      (if (and (consp hit)
+               (equal (nth 0 hit) path)
+               (equal (nth 1 hit) mtime))
+          (cddr hit)
+        (let* ((raw (with-temp-buffer
+                      (insert-file-contents path)
+                      (buffer-string)))
+               (glob (alist-get 'global spec))
+               (wrap (alist-get 'wrap spec))
+               (out (cond
+                     ((or bare (string-empty-p raw)) raw)
+                     ((equal wrap "umd")
+                      (concat (format "if(!window.%s){(function(define,module,exports){\n" glob)
+                              raw
+                              "\n}).call(window,void 0,void 0,void 0);}\n"))
+                     ((integerp (alist-get 'version spec))
+                      (concat (format "if(%s){\n" (egfx-browser--asset-missing-check-js id))
+                              raw
+                              "\n}\n"))
+                     (t raw))))
+          (puthash ckey (cons path (cons mtime out)) egfx-browser--asset-source-caches)
+          out)))))
 
 (provide 'egfx-browser-backend)
 ;;; egfx-browser-backend.el ends here

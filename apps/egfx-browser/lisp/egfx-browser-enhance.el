@@ -439,75 +439,50 @@ return true;}\n"
 
 (defun egfx-browser--darkreader-asset-path ()
   "Return absolute path to bundled `assets/darkreader.js', or nil."
-  (when-let* ((root (egfx-browser--package-root))
-              (f (expand-file-name "assets/darkreader.js" root)))
-    (and (file-readable-p f) f)))
+  (egfx-browser--asset-path "darkreader"))
 
 (defun egfx-browser--darkreader-source ()
   "Return lazily cached Dark Reader JS bundle guarded against double load."
   (or egfx-browser--darkreader-source-cache
-      (when-let* ((path (egfx-browser--darkreader-asset-path)))
-        (let ((raw (with-temp-buffer
-                     (insert-file-contents path)
-                     (buffer-string))))
-          ;; Shadow AMD/CommonJS globals (`define', `module', `exports') so UMD
-          ;; always attaches `window.DarkReader' even when injected live after
-          ;; page load on RequireJS/AMD sites (e.g. Baidu).
-          (setq egfx-browser--darkreader-source-cache
-                (concat "if(!window.DarkReader){(function(define,module,exports){\n"
-                        raw
-                        "\n}).call(window,void 0,void 0,void 0);}\n"))))))
+      (setq egfx-browser--darkreader-source-cache
+            (egfx-browser--asset-guarded-source "darkreader"))))
 
 (defun egfx-browser--defuddle-asset-path ()
   "Return absolute path to bundled `assets/defuddle.js', or nil."
-  (when-let* ((root (egfx-browser--package-root))
-              (f (expand-file-name "assets/defuddle.js" root)))
-    (and (file-readable-p f) f)))
+  (egfx-browser--asset-path "defuddle"))
 
 (defun egfx-browser--defuddle-source ()
   "Return lazily cached Defuddle JS bundle guarded against double load."
   (or egfx-browser--defuddle-source-cache
-      (when-let* ((path (egfx-browser--defuddle-asset-path)))
-        (let ((raw (with-temp-buffer
-                     (insert-file-contents path)
-                     (buffer-string))))
-          ;; Shadow AMD/CommonJS globals so UMD always attaches `window.Defuddle'
-          ;; even on RequireJS/AMD sites.
-          (setq egfx-browser--defuddle-source-cache
-                (concat "if(!window.Defuddle){(function(define,module,exports){\n"
-                        raw
-                        "\n}).call(window,void 0,void 0,void 0);}\n"))))))
+      (setq egfx-browser--defuddle-source-cache
+            (egfx-browser--asset-guarded-source "defuddle"))))
 
 (defun egfx-browser--clip-engine-asset-path ()
   "Return absolute path to bundled `assets/egfx-clip-engine.js', or nil."
-  (when-let* ((root (egfx-browser--package-root))
-              (f (expand-file-name "assets/egfx-clip-engine.js" root)))
-    (and (file-readable-p f) f)))
+  (egfx-browser--asset-path "clip-engine"))
 
-(defconst egfx-browser--clip-engine-version 3
-  "Expected `window.__egfxClipEngine.version' from `assets/egfx-clip-engine.js'.")
+(defvar egfx-browser--clip-engine-version
+  (or (egfx-browser--asset-version "clip-engine") 3)
+  "Expected `window.__egfxClipEngine.version' loaded from `assets/manifest.json'.")
 
 (defun egfx-browser--clip-engine-source ()
   "Return lazily cached `egfx-clip-engine' JS bundle guarded against double load."
+  (setq egfx-browser--clip-engine-version
+        (or (egfx-browser--asset-version "clip-engine")
+            egfx-browser--clip-engine-version))
   (or egfx-browser--clip-engine-source-cache
-      (when-let* ((path (egfx-browser--clip-engine-asset-path)))
-        (let ((raw (with-temp-buffer
-                     (insert-file-contents path)
-                     (buffer-string))))
-          (setq egfx-browser--clip-engine-source-cache
-                (concat (format "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==%d){\n"
-                                egfx-browser--clip-engine-version)
-                        raw
-                        "\n}\n"))))))
+      (setq egfx-browser--clip-engine-source-cache
+            (egfx-browser--asset-guarded-source "clip-engine"))))
 
 (defun egfx-browser--clip-engine-build-script (opts &optional include-bundle)
   "Build JS expression executing `window.__egfxClipEngine.run' with OPTS.
 When INCLUDE-BUNDLE is non-nil, prepend lazy-guarded `assets/defuddle.js' and
 `assets/egfx-clip-engine.js' so the engine loads on demand on first use."
-  (let ((call (format
-               "(function(o){if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==%d)return '__EGFX_NEED_CLIP_ENGINE__';return window.__egfxClipEngine.run(o);})(%s);"
-               egfx-browser--clip-engine-version
-               (json-encode opts))))
+  (let* ((miss (egfx-browser--asset-missing-check-js "clip-engine"))
+         (sent (egfx-browser--asset-sentinel "clip-engine"))
+         (call (format
+                "(function(o){if(%s)return '%s';return window.__egfxClipEngine.run(o);})(%s);"
+                miss sent (json-encode opts))))
     (if include-bundle
         (concat (or (egfx-browser--defuddle-source) "")
                 "\n"
@@ -522,12 +497,13 @@ Injects `assets/defuddle.js' and `assets/egfx-clip-engine.js' once per page on
 first use, reuses the live `window.__egfxClipEngine' on subsequent calls, and
 automatically self-heals if the page navigated or reloaded silently."
   (let* ((buf (current-buffer))
+         (sent (egfx-browser--asset-sentinel "clip-engine"))
          (need-bundle (not egfx-browser--clip-engine-ready))
          (script (egfx-browser--clip-engine-build-script opts need-bundle)))
     (egfx-browser-eval-js
      script
      (lambda (ok val)
-       (if (and ok (equal val "__EGFX_NEED_CLIP_ENGINE__") (not need-bundle)
+       (if (and ok (equal val sent) (not need-bundle)
                 (buffer-live-p buf))
            (with-current-buffer buf
              (setq egfx-browser--clip-engine-ready nil)
@@ -545,33 +521,30 @@ automatically self-heals if the page navigated or reloaded silently."
 
 (defun egfx-browser--io-bus-asset-path ()
   "Return absolute path to bundled `assets/egfx-io-bus.js', or nil."
-  (when-let* ((root (egfx-browser--package-root))
-              (f (expand-file-name "assets/egfx-io-bus.js" root)))
-    (and (file-readable-p f) f)))
+  (egfx-browser--asset-path "io-bus"))
 
 (defun egfx-browser--io-bus-source ()
   "Return lazily cached `egfx-io-bus' JS bundle guarded against double load."
   (or egfx-browser--io-bus-source-cache
-      (when-let* ((path (egfx-browser--io-bus-asset-path)))
-        (let ((raw (with-temp-buffer
-                     (insert-file-contents path)
-                     (buffer-string))))
-          (setq egfx-browser--io-bus-source-cache
-                (concat "if(!window.__egfxIoBus||window.__egfxIoBus.version!==1){\n"
-                        raw
-                        "\n}\n"))))))
+      (setq egfx-browser--io-bus-source-cache
+            (egfx-browser--asset-guarded-source "io-bus"))))
 
 (defun egfx-browser--io-bus-build-script (expr require-clip &optional include-bundle)
   "Build JS expression evaluating EXPR against `window.__egfxIoBus'.
 When REQUIRE-CLIP is non-nil, also require `window.__egfxClipEngine'.
 When INCLUDE-BUNDLE is non-nil, prepend lazy-guarded bundles."
-  (let ((call (format
-               "(function(){if(!window.__egfxIoBus||window.__egfxIoBus.version!==1)return '__EGFX_NEED_IO_BUS__';%sreturn (%s);})();"
-               (if require-clip
-                   (format "if(!window.__egfxClipEngine||window.__egfxClipEngine.version!==%d)return '__EGFX_NEED_CLIP_ENGINE__';"
-                           egfx-browser--clip-engine-version)
-                 "")
-               expr)))
+  (let* ((bus-miss (egfx-browser--asset-missing-check-js "io-bus"))
+         (bus-sent (egfx-browser--asset-sentinel "io-bus"))
+         (clip-miss (egfx-browser--asset-missing-check-js "clip-engine"))
+         (clip-sent (egfx-browser--asset-sentinel "clip-engine"))
+         (call (format
+                "(function(){if(%s)return '%s';%sreturn (%s);})();"
+                bus-miss
+                bus-sent
+                (if require-clip
+                    (format "if(%s)return '%s';" clip-miss clip-sent)
+                  "")
+                expr)))
     (if include-bundle
         (concat (if require-clip
                     (concat (or (egfx-browser--defuddle-source) "")
@@ -590,6 +563,8 @@ Lazily injects `assets/egfx-io-bus.js' (plus `defuddle.js' and
 `egfx-clip-engine.js' when REQUIRE-CLIP is non-nil) once per page and
 self-heals on navigation."
   (let* ((buf (current-buffer))
+         (sentinels (list (egfx-browser--asset-sentinel "io-bus")
+                          (egfx-browser--asset-sentinel "clip-engine")))
          (need-bundle (or (not egfx-browser--io-bus-ready)
                           (and require-clip (not egfx-browser--clip-engine-ready))))
          (script (egfx-browser--io-bus-build-script expr require-clip need-bundle)))
@@ -597,7 +572,7 @@ self-heals on navigation."
      script
      (lambda (ok val)
        (if (and ok
-                (member val '("__EGFX_NEED_IO_BUS__" "__EGFX_NEED_CLIP_ENGINE__"))
+                (member val sentinels)
                 (not need-bundle)
                 (buffer-live-p buf))
            (with-current-buffer buf

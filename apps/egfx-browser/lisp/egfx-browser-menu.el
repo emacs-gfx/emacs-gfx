@@ -547,12 +547,34 @@ centering, and revealing it in a single atomic paint."
           "Keep alive 24/7 [ON]")
       "Keep alive 24/7 [OFF]")))
 
+(defun egfx-browser--menu-cap-proc-p ()
+  "Return non-nil when `proc' Keep-Alive capability is available."
+  (and (fboundp 'egfx-browser--client-ui-capability-p)
+       (egfx-browser--client-ui-capability-p "proc")))
+
+(defun egfx-browser--menu-cap-memory-p ()
+  "Return non-nil when `memory' Page Memory capability is available."
+  (and (fboundp 'egfx-browser--client-ui-capability-p)
+       (egfx-browser--client-ui-capability-p "memory")))
+
+(defun egfx-browser--menu-cap-watch-p ()
+  "Return non-nil when `watch' Page Watchers capability is available."
+  (and (fboundp 'egfx-browser--client-ui-capability-p)
+       (egfx-browser--client-ui-capability-p "watch")))
+
+(defun egfx-browser--menu-cap-syscall-p ()
+  "Return non-nil when `syscall' Quick Actions capability is available."
+  (and (fboundp 'egfx-browser--client-ui-capability-p)
+       (egfx-browser--client-ui-capability-p "syscall")))
+
 (defun egfx-browser--menu-kernel-section-label ()
-  "Return dynamic heading for kernel-backed automation commands."
-  (if (and (fboundp 'egfx-browser--client-kernel-ready-p)
-           (egfx-browser--client-kernel-ready-p))
+  "Return dynamic heading for broker-backed automation commands."
+  (if (or (egfx-browser--menu-cap-proc-p)
+          (egfx-browser--menu-cap-memory-p)
+          (egfx-browser--menu-cap-watch-p)
+          (egfx-browser--menu-cap-syscall-p))
       "Keep Alive, Memory & Actions"
-    "Keep Alive, Memory & Actions [needs Rust kernel]"))
+    "Remote Control (Rust kernel offline)"))
 
 (defun egfx-browser--menu-quick-action-label ()
   "Return dynamic label showing quick-action recording state."
@@ -609,15 +631,23 @@ centering, and revealing it in a single atomic paint."
      :if egfx-browser--menu-remote-connected-p)]
    [:description egfx-browser--menu-kernel-section-label
     ("g" egfx-browser-keep-alive-toggle
-     :description egfx-browser--menu-keep-alive-label)
-    ("P" "Background pages" egfx-browser-process-list)
-    ("/" "Search page memory" egfx-browser-memory-search)
-    ("=" "Changes since last visit" egfx-browser-memory-diff)
-    ("w" "Watch page changes" egfx-browser-watch-add)
-    ("W" "Watched pages" egfx-browser-watch-list)
+     :description egfx-browser--menu-keep-alive-label
+     :if egfx-browser--menu-cap-proc-p)
+    ("P" "Background pages" egfx-browser-process-list
+     :if egfx-browser--menu-cap-proc-p)
+    ("/" "Search page memory" egfx-browser-memory-search
+     :if egfx-browser--menu-cap-memory-p)
+    ("=" "Changes since last visit" egfx-browser-memory-diff
+     :if egfx-browser--menu-cap-memory-p)
+    ("w" "Watch page changes" egfx-browser-watch-add
+     :if egfx-browser--menu-cap-watch-p)
+    ("W" "Watched pages" egfx-browser-watch-list
+     :if egfx-browser--menu-cap-watch-p)
     ("a" egfx-browser-syscall-record
-     :description egfx-browser--menu-quick-action-label)
-    ("A" "Run quick action" egfx-browser-syscall-run)
+     :description egfx-browser--menu-quick-action-label
+     :if egfx-browser--menu-cap-syscall-p)
+    ("A" "Run quick action" egfx-browser-syscall-run
+     :if egfx-browser--menu-cap-syscall-p)
     ("R" egfx-browser-remote-control-toggle
      :description egfx-browser--menu-remote-control-label)]
    ["Terminal, Files & Cockpit"
@@ -1156,14 +1186,22 @@ overrides via `egfx-browser-keybindings' or `keymap-set').  Automatically opens
       :if egfx-browser--menu-remote-connected-p)
      ("x" "Disconnect remote" egfx-browser-remote-disconnect
       :if egfx-browser--menu-remote-connected-p)
-     ("g" egfx-browser-keep-alive-toggle :description egfx-browser--menu-keep-alive-label)
-     ("P" "Background pages" egfx-browser-process-list)
-     ("/" "Search page memory" egfx-browser-memory-search)
-     ("=" "Changes since last visit" egfx-browser-memory-diff)
-     ("w" "Watch page changes" egfx-browser-watch-add)
-     ("W" "Watched pages" egfx-browser-watch-list)
-     ("a" egfx-browser-syscall-record :description egfx-browser--menu-quick-action-label)
-     ("A" "Run quick action" egfx-browser-syscall-run)
+     ("g" egfx-browser-keep-alive-toggle :description egfx-browser--menu-keep-alive-label
+      :if egfx-browser--menu-cap-proc-p)
+     ("P" "Background pages" egfx-browser-process-list
+      :if egfx-browser--menu-cap-proc-p)
+     ("/" "Search page memory" egfx-browser-memory-search
+      :if egfx-browser--menu-cap-memory-p)
+     ("=" "Changes since last visit" egfx-browser-memory-diff
+      :if egfx-browser--menu-cap-memory-p)
+     ("w" "Watch page changes" egfx-browser-watch-add
+      :if egfx-browser--menu-cap-watch-p)
+     ("W" "Watched pages" egfx-browser-watch-list
+      :if egfx-browser--menu-cap-watch-p)
+     ("a" egfx-browser-syscall-record :description egfx-browser--menu-quick-action-label
+      :if egfx-browser--menu-cap-syscall-p)
+     ("A" "Run quick action" egfx-browser-syscall-run
+      :if egfx-browser--menu-cap-syscall-p)
      ("R" egfx-browser-remote-control-toggle :description egfx-browser--menu-remote-control-label)))
   "Declarative columns for Spaces, Remote & Memory sub-panel (`M').")
 

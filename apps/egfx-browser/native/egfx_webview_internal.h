@@ -29,6 +29,8 @@ extern "C" {
 
 typedef struct egfx_wv egfx_wv_t;
 
+#ifndef EGFX_WV_CONFIG_T_DEFINED
+#define EGFX_WV_CONFIG_T_DEFINED
 typedef struct {
 	const char *profile_dir;
 	const char *download_dir;
@@ -41,6 +43,7 @@ typedef struct {
 	bool        emacs_file_chooser;
 	bool        ephemeral;
 } egfx_wv_config_t;
+#endif
 
 typedef struct {
 	void (*on_nav_changed)(void *ctx, const char *url, bool loading,

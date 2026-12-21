@@ -140,6 +140,59 @@
            (not (null (egfx-browser--client-rust-daemon-bin nil nil))))
        t))
 
+(defun egfx-browser--client-ui-capability-p (capability)
+  "Return non-nil when interactive UI menus should expose CAPABILITY.
+Negotiates against the live broker's advertised `capabilities' list (hiding
+unsupported features when running on `python-fallback' without an upgradable
+local `egfx-meshd', when `EGFX_BROWSER_FORCE_PYTHON_CTL=1', when disconnected
+with `egfx-browser-server-policy' set to `disabled', or when connected to an
+older daemon that does not advertise CAPABILITY), while keeping kernel
+features discoverable in `on-demand' mode when `egfx-meshd' is installed or
+auto-installable."
+  (and (stringp capability)
+       (not (string-empty-p capability))
+       (cond
+        ;; 1. Live authenticated socket: honor negotiated `capabilities', or
+        ;;    allow transparent live-upgrade from `python-fallback' when a
+        ;;    local `egfx-meshd' binary is ready on disk.
+        ((egfx-browser--client-connected-p)
+         (or (egfx-browser--client-has-capability-p capability)
+             (and (equal egfx-browser--client-engine "python-fallback")
+                  (not (eq egfx-browser-server-policy 'disabled))
+                  (not (equal (getenv "EGFX_BROWSER_FORCE_PYTHON_CTL") "1"))
+                  (not (null (egfx-browser--client-rust-daemon-bin nil nil)))
+                  (not (null (member capability egfx-browser--client-rust-base-capabilities))))))
+        ;; 2. Cached capability snapshot from an earlier `server.status' probe
+        ;;    or live `broker.json' on disk before Emacs opens a persistent socket.
+        ((or egfx-browser--client-capabilities
+             (and (not (eq egfx-browser-server-policy 'disabled))
+                  (egfx-browser--client-read-broker-info)))
+         (let* ((info (unless egfx-browser--client-capabilities
+                        (egfx-browser--client-read-broker-info)))
+                (_ (when info (egfx-browser--client-update-capabilities info))))
+           (or (and (member capability egfx-browser--client-capabilities) t)
+               (and (equal egfx-browser--client-engine "python-fallback")
+                    (not (eq egfx-browser-server-policy 'disabled))
+                    (not (equal (getenv "EGFX_BROWSER_FORCE_PYTHON_CTL") "1"))
+                    (not (null (egfx-browser--client-rust-daemon-bin nil nil)))
+                    (not (null (member capability egfx-browser--client-rust-base-capabilities)))))))
+        ;; 3. Disconnected with `egfx-browser-server-policy' = `disabled':
+        ;;    do not advertise daemon-backed capabilities until explicitly connected.
+        ((eq egfx-browser-server-policy 'disabled)
+         nil)
+        ;; 4. Cold `on-demand' / `always' startup with no broker running yet:
+        ;;    expose core capabilities always, and kernel capabilities when
+        ;;    `egfx-meshd' is present on disk or eligible for first-use auto-install.
+        ((member capability egfx-browser--client-fallback-base-capabilities)
+         t)
+        ((equal (getenv "EGFX_BROWSER_FORCE_PYTHON_CTL") "1")
+         nil)
+        ((or (not (null (egfx-browser--client-rust-daemon-bin nil nil)))
+             (and (bound-and-true-p egfx-install-auto-native)
+                  (not egfx-browser--client-kernel-auto-install-attempted)))
+         (not (null (member capability egfx-browser--client-rust-base-capabilities))))
+        (t nil))))
+
 (defun egfx-browser--client-missing-capability-message (capability feature)
   "Build an actionable error message for missing CAPABILITY on FEATURE."
   (let* ((eng (or egfx-browser--client-engine "python-fallback"))
@@ -240,11 +293,6 @@ Each function receives a single plist argument:
 
 (defvar egfx-browser--client-broker-epoch nil
   "Cons `(PID . STARTED-AT)' identifying the broker instance of `last-seq'.")
-
-(defconst egfx-browser--client-fingerprint-files
-  '("assets/egfx-clip-engine.js"
-    "assets/egfx-io-bus.js")
-  "Ordered relative paths hashed into `code_fingerprint' (1:1 with `protocol.rs').")
 
 (defvar egfx-browser--client-remote-health (make-hash-table :test #'equal)
   "Live remote gateway metadata keyed by `profile' and `session_id'.")
@@ -974,24 +1022,27 @@ Passes `EGFX_BROWSER_APP_ROOT' and `default-directory' so a cached
   "Minimum `protocol_rev' required from a running `egfx-browserd' broker.")
 
 (defun egfx-browser--client-code-fingerprint (&optional root)
-  "Compute the 16-hex SHA-256 `code_fingerprint' matching `server/protocol.py'."
+  "Compute the 16-hex SHA-256 `code_fingerprint' from `assets/manifest.json'."
   (let ((pkg-root (or root (egfx-browser--package-root))))
     (when (and (stringp pkg-root) (file-directory-p pkg-root))
-      (let ((stamps
-             (mapcar
-              (lambda (rel)
-                (let* ((f (expand-file-name rel pkg-root))
-                       (a (and (file-exists-p f) (file-attributes f))))
-                  (and a (list (file-attribute-size a)
-                               (file-attribute-modification-time a)))))
-              egfx-browser--client-fingerprint-files)))
+      (let* ((rel-files (egfx-browser--asset-fingerprint-files pkg-root))
+             (stamps
+              (cons pkg-root
+                    (mapcar
+                     (lambda (rel)
+                       (let* ((f (expand-file-name rel pkg-root))
+                              (a (and (file-exists-p f) (file-attributes f))))
+                         (list rel
+                               (and a (file-attribute-size a))
+                               (and a (file-attribute-modification-time a)))))
+                     rel-files))))
         (if (and egfx-browser--client-fingerprint-cache
                  (equal (car egfx-browser--client-fingerprint-cache) stamps))
             (cdr egfx-browser--client-fingerprint-cache)
           (let ((fp
                  (with-temp-buffer
                    (set-buffer-multibyte nil)
-                   (dolist (rel egfx-browser--client-fingerprint-files)
+                   (dolist (rel rel-files)
                      (let ((f (expand-file-name rel pkg-root)))
                        (insert (encode-coding-string rel 'utf-8) 0)
                        (if (file-readable-p f)
@@ -1053,7 +1104,7 @@ Passes `EGFX_BROWSER_APP_ROOT' and `default-directory' so a cached
                       (and attrs
                            (> (float-time (file-attribute-modification-time attrs))
                               (+ started 0.5)))))
-                  egfx-browser--client-fingerprint-files)))))))
+                  (egfx-browser--asset-fingerprint-files root))))))))
 
 (defun egfx-browser--client-ensure-connected (&optional spawn-if-missing)
   "Connect and authenticate to `egfx-browserd'.

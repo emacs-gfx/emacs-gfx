@@ -2428,130 +2428,6 @@ wv2_make_ev_handler (egfx_wv_t *wv, int kind)
 	return h;
 }
 
-static int
-wv2_hex_val (char c)
-{
-	if (c >= '0' && c <= '9') return c - '0';
-	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-	return -1;
-}
-
-static bool
-wv2_parse_hex4 (const char *p, uint32_t *out)
-{
-	uint32_t v = 0;
-	for (int i = 0; i < 4; i++) {
-		int d = wv2_hex_val(p[i]);
-		if (d < 0)
-			return false;
-		v = (v << 4) | (uint32_t) d;
-	}
-	*out = v;
-	return true;
-}
-
-static size_t
-wv2_encode_utf8 (uint32_t cp, char *dst)
-{
-	if (cp <= 0x7F) {
-		dst[0] = (char) cp;
-		return 1;
-	}
-	if (cp <= 0x7FF) {
-		dst[0] = (char) (0xC0 | (cp >> 6));
-		dst[1] = (char) (0x80 | (cp & 0x3F));
-		return 2;
-	}
-	if (cp <= 0xFFFF) {
-		dst[0] = (char) (0xE0 | (cp >> 12));
-		dst[1] = (char) (0x80 | ((cp >> 6) & 0x3F));
-		dst[2] = (char) (0x80 | (cp & 0x3F));
-		return 3;
-	}
-	dst[0] = (char) (0xF0 | (cp >> 18));
-	dst[1] = (char) (0x80 | ((cp >> 12) & 0x3F));
-	dst[2] = (char) (0x80 | ((cp >> 6) & 0x3F));
-	dst[3] = (char) (0x80 | (cp & 0x3F));
-	return 4;
-}
-
-/* WebView2 ExecuteScript always returns a JSON-encoded literal (e.g., JS
-   string `"abc"` arrives as `"\"abc\""`, undefined/null arrives as `"null"`).
-   Unquote JSON string literals and normalize `"null"` -> `""` to match macOS
-   WKWebView and Linux WebKitGTK `eval-js` semantics. */
-static char *
-wv2_decode_js_result (const char *raw)
-{
-	if (!raw)
-		return NULL;
-	if (strcmp(raw, "null") == 0 || strcmp(raw, "undefined") == 0) {
-		char *empty = malloc(1);
-		if (empty) empty[0] = '\0';
-		return empty;
-	}
-	size_t len = strlen(raw);
-	if (len < 2 || raw[0] != '"' || raw[len - 1] != '"')
-		return NULL;
-	char *out = malloc(len + 1);
-	if (!out)
-		return NULL;
-	size_t o = 0;
-	const char *p = raw + 1;
-	const char *end = raw + len - 1;
-	while (p < end) {
-		char ch = *p++;
-		if (ch == '"') {
-			/* Premature unescaped quote -> not a single JSON string */
-			free(out);
-			return NULL;
-		}
-		if (ch != '\\') {
-			out[o++] = ch;
-			continue;
-		}
-		if (p >= end) {
-			free(out);
-			return NULL;
-		}
-		char esc = *p++;
-		switch (esc) {
-		case '"':  out[o++] = '"';  break;
-		case '\\': out[o++] = '\\'; break;
-		case '/':  out[o++] = '/';  break;
-		case 'b':  out[o++] = '\b'; break;
-		case 'f':  out[o++] = '\f'; break;
-		case 'n':  out[o++] = '\n'; break;
-		case 'r':  out[o++] = '\r'; break;
-		case 't':  out[o++] = '\t'; break;
-		case 'u': {
-			uint32_t cp = 0;
-			if (end - p < 4 || !wv2_parse_hex4(p, &cp)) {
-				free(out);
-				return NULL;
-			}
-			p += 4;
-			if (cp >= 0xD800 && cp <= 0xDBFF && end - p >= 6
-			    && p[0] == '\\' && p[1] == 'u') {
-				uint32_t low = 0;
-				if (wv2_parse_hex4(p + 2, &low)
-				    && low >= 0xDC00 && low <= 0xDFFF) {
-					p += 6;
-					cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
-				}
-			}
-			o += wv2_encode_utf8(cp, out + o);
-			break;
-		}
-		default:
-			free(out);
-			return NULL;
-		}
-	}
-	out[o] = '\0';
-	return out;
-}
-
 static HRESULT STDMETHODCALLTYPE
 js_invoke (void *self, void *hr_as_ptr, void *json_as_ptr)
 {
@@ -2566,7 +2442,7 @@ js_invoke (void *self, void *hr_as_ptr, void *json_as_ptr)
 			if (wv->cbs.on_find_result)
 				wv->cbs.on_find_result(wv->cb_ctx, found, found ? 1 : 0, found ? 1 : 0);
 		} else if (h->req_id > 0 && wv->cbs.on_js_result) {
-			char *decoded = SUCCEEDED(hr) ? wv2_decode_js_result(u) : NULL;
+			char *decoded = SUCCEEDED(hr) ? egfx_wv_decode_json_js_result(u) : NULL;
 			wv->cbs.on_js_result(wv->cb_ctx, h->req_id, SUCCEEDED(hr),
 			                     decoded ? decoded : (u ? u : ""));
 			free(decoded);
@@ -3254,47 +3130,31 @@ wv2_popup_open (egfx_wv_t *wv, ICoreWebView2NewWindowRequestedEventArgs *ea,
 
 static void wv2_flush_pending_nav (egfx_wv_t *wv);
 static bool wv2_add_bootstrap_script (egfx_wv_t *wv, const char *utf8_js);
-static int
-wv2_hex_nibble (char c)
-{
-	if (c >= '0' && c <= '9') return c - '0';
-	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-	return -1;
-}
-
 static bool
 wv2_parse_hex_color (const char *hex, COREWEBVIEW2_COLOR *out)
 {
-	if (!hex || !out)
-		return false;
-	while (*hex && isspace((unsigned char) *hex))
-		hex++;
-	if (*hex == '#')
-		hex++;
-	int h0 = wv2_hex_nibble(hex[0]);
-	int h1 = (h0 >= 0) ? wv2_hex_nibble(hex[1]) : -1;
-	int h2 = (h1 >= 0) ? wv2_hex_nibble(hex[2]) : -1;
-	int h3 = (h2 >= 0) ? wv2_hex_nibble(hex[3]) : -1;
-	int h4 = (h3 >= 0) ? wv2_hex_nibble(hex[4]) : -1;
-	int h5 = (h4 >= 0) ? wv2_hex_nibble(hex[5]) : -1;
-	if (h5 < 0 || (hex[6] != '\0' && !isspace((unsigned char) hex[6])))
+	uint8_t u8[3];
+	if (!out || !egfx_wv_parse_hex_rgb(hex, u8, NULL, NULL))
 		return false;
 	out->A = 255;
-	out->R = (BYTE) ((h0 << 4) | h1);
-	out->G = (BYTE) ((h2 << 4) | h3);
-	out->B = (BYTE) ((h4 << 4) | h5);
+	out->R = (BYTE) u8[0];
+	out->G = (BYTE) u8[1];
+	out->B = (BYTE) u8[2];
 	return true;
 }
 
 static COREWEBVIEW2_COLOR
 wv2_effective_bg_color (const egfx_wv_t *wv, const char *scheme)
 {
-	if (wv && wv->has_custom_bg)
-		return wv->custom_bg;
-	if (scheme && strcmp(scheme, "dark") == 0)
-		return (COREWEBVIEW2_COLOR){ 255, 24, 26, 27 };
-	return (COREWEBVIEW2_COLOR){ 255, 255, 255, 255 };
+	uint8_t custom[3] = {
+		wv ? (uint8_t) wv->custom_bg.R : 0,
+		wv ? (uint8_t) wv->custom_bg.G : 0,
+		wv ? (uint8_t) wv->custom_bg.B : 0
+	};
+	uint8_t out[3] = { 255, 255, 255 };
+	egfx_wv_resolve_bg_rgb(wv && wv->has_custom_bg, custom, scheme, true,
+	                       out, NULL, NULL);
+	return (COREWEBVIEW2_COLOR){ 255, (BYTE) out[0], (BYTE) out[1], (BYTE) out[2] };
 }
 
 static bool wv2_set_user_scripts_ex (egfx_wv_t *wv, const char *start_js,
@@ -3534,42 +3394,11 @@ wv2_start_controller (egfx_wv_t *wv, ICoreWebView2Environment *env)
 static bool
 wv2_format_proxy_arg (const char *raw_proxy, char *out, size_t cap)
 {
-	if (!raw_proxy || !out || cap < 32)
+	egfx_wv_proxy_spec_t spec;
+	if (!out || cap < 32 || !egfx_wv_parse_proxy(raw_proxy, &spec))
 		return false;
-	while (*raw_proxy && isspace((unsigned char) *raw_proxy))
-		raw_proxy++;
-	size_t len = strlen(raw_proxy);
-	while (len > 0 && isspace((unsigned char) raw_proxy[len - 1]))
-		len--;
-	while (len > 0 && raw_proxy[len - 1] == '/')
-		len--;
-	if (len == 0)
-		return false;
-	if (len == 6 && strncmp(raw_proxy, "direct", 6) == 0) {
-		snprintf(out, cap, "--no-proxy-server");
-		return true;
-	}
-	char clean[512];
-	if (len >= sizeof clean)
-		len = sizeof(clean) - 1;
-	size_t o = 0;
-	for (size_t i = 0; i < len; i++) {
-		unsigned char c = (unsigned char) raw_proxy[i];
-		if (c < 0x21 || c == '"')
-			continue;
-		clean[o++] = (char) c;
-	}
-	clean[o] = '\0';
-	if (o == 0)
-		return false;
-	if (strncmp(clean, "socks5h://", 10) == 0) {
-		snprintf(out, cap,
-		         "--proxy-server=socks5://%s --proxy-bypass-list=<-loopback>",
-		         clean + 10);
-	} else {
-		snprintf(out, cap, "--proxy-server=%s", clean);
-	}
-	return true;
+	snprintf(out, cap, "%s", spec.chromium_args);
+	return out[0] != '\0';
 }
 
 static char *
@@ -4243,8 +4072,7 @@ bool egfx_wv_scroll_wheel (egfx_wv_t *wv, double dx, double dy, bool page,
 bool egfx_wv_set_zoom (egfx_wv_t *wv, double zoom)
 {
 	if (!wv || wv->destroyed) return false;
-	if (zoom < 0.25) zoom = 0.25;
-	if (zoom > 5.0)  zoom = 5.0;
+	zoom = egfx_wv_clamp_zoom(zoom);
 	wv->pending_zoom = zoom;
 	wv->last_reported_zoom = zoom;
 	if (!wv->ctrl) return true;
@@ -4510,18 +4338,19 @@ bool egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoc
 	if (FAILED(hr) || !p2_out)
 		return false;
 	ICoreWebView2Profile2 *prof2 = (ICoreWebView2Profile2 *) p2_out;
-	bool want_all = (!types_csv || !types_csv[0] || strstr(types_csv, "all") != NULL);
+	uint32_t cmask = egfx_wv_parse_clear_types(types_csv);
+	bool want_all = (cmask & EGFX_WV_CLEAR_ALL) != 0;
 	uint32_t kinds = 0;
 	if (!(want_all && since_epoch <= 0.0)) {
 		if (want_all) {
 			kinds = WV2_BDATA_ALL_DOM | WV2_BDATA_COOKIES | WV2_BDATA_ALL_SITE
 				| WV2_BDATA_DISK_CACHE | WV2_BDATA_CACHE_STORAGE;
 		} else {
-			if (strstr(types_csv, "cookies") != NULL)
+			if (cmask & EGFX_WV_CLEAR_COOKIES)
 				kinds |= WV2_BDATA_COOKIES;
-			if (strstr(types_csv, "cache") != NULL)
+			if (cmask & EGFX_WV_CLEAR_CACHE)
 				kinds |= WV2_BDATA_DISK_CACHE | WV2_BDATA_CACHE_STORAGE;
-			if (strstr(types_csv, "storage") != NULL)
+			if (cmask & EGFX_WV_CLEAR_STORAGE)
 				kinds |= WV2_BDATA_ALL_DOM | WV2_BDATA_LOCAL_STORAGE
 					| WV2_BDATA_INDEXED_DB | WV2_BDATA_WEB_SQL | WV2_BDATA_FILE_SYSTEMS;
 		}
@@ -4856,10 +4685,11 @@ bool egfx_wv_clear_site_data (egfx_wv_t *wv, int64_t req_id,
 	      || (origin && origin[0] && egfx_wv_extract_host(origin, match_host, sizeof match_host))))
 		return false;
 
-	bool want_all = (!types_csv || !types_csv[0] || strstr(types_csv, "all") != NULL);
-	bool want_cookies = want_all || (types_csv && strstr(types_csv, "cookies") != NULL);
-	bool want_cache = want_all || (types_csv && strstr(types_csv, "cache") != NULL);
-	bool want_storage = want_all || (types_csv && strstr(types_csv, "storage") != NULL);
+	uint32_t cmask = egfx_wv_parse_clear_types(types_csv);
+	bool want_all = (cmask & EGFX_WV_CLEAR_ALL) != 0;
+	bool want_cookies = (cmask & EGFX_WV_CLEAR_COOKIES) != 0;
+	bool want_cache = (cmask & EGFX_WV_CLEAR_CACHE) != 0;
+	bool want_storage = (cmask & EGFX_WV_CLEAR_STORAGE) != 0;
 
 	wv2_site_clear_ctx_t *ctx = calloc(1, sizeof *ctx);
 	if (!ctx)
@@ -5481,43 +5311,15 @@ wv2_capture_preview_png (egfx_wv_t *wv, int64_t req_id, const char *path)
 	return SUCCEEDED(hr);
 }
 
-static int
-wv2_b64_val (unsigned char c)
-{
-	if (c >= 'A' && c <= 'Z') return c - 'A';
-	if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-	if (c >= '0' && c <= '9') return c - '0' + 52;
-	if (c == '+' || c == '-') return 62;
-	if (c == '/' || c == '_') return 63;
-	return -1;
-}
-
 static bool
 wv2_write_b64_png_file (const char *path, const char *b64_start, size_t b64_len)
 {
 	if (!path || !path[0] || !b64_start || b64_len < 16)
 		return false;
-	size_t cap = (b64_len / 4 + 2) * 3;
-	uint8_t *out = malloc(cap);
+	size_t o = 0;
+	uint8_t *out = egfx_wv_decode_base64(b64_start, b64_len, &o);
 	if (!out)
 		return false;
-	size_t o = 0;
-	uint32_t acc = 0;
-	int bits = 0;
-	for (size_t i = 0; i < b64_len; i++) {
-		unsigned char c = (unsigned char) b64_start[i];
-		if (c == '=')
-			break;
-		int v = wv2_b64_val(c);
-		if (v < 0)
-			continue;
-		acc = (acc << 6) | (uint32_t) v;
-		bits += 6;
-		if (bits >= 8) {
-			bits -= 8;
-			out[o++] = (uint8_t) ((acc >> bits) & 0xFFu);
-		}
-	}
 	bool ok = false;
 	if (o >= 8 && out[0] == 0x89 && out[1] == 'P' && out[2] == 'N' && out[3] == 'G') {
 		wchar_t *wpath = utf8_to_wide(path);
@@ -5533,34 +5335,6 @@ wv2_write_b64_png_file (const char *path, const char *b64_start, size_t b64_len)
 	}
 	free(out);
 	return ok;
-}
-
-static bool
-wv2_json_extract_box (const char *json, const char *key, double *out_w, double *out_h)
-{
-	if (!json || !key)
-		return false;
-	const char *sec = strstr(json, key);
-	if (!sec)
-		return false;
-	const char *brace = strchr(sec, '{');
-	const char *endb = brace ? strchr(brace, '}') : NULL;
-	if (!brace || !endb)
-		return false;
-	double w = 0.0, h = 0.0;
-	const char *pw = strstr(brace, "\"width\":");
-	const char *ph = strstr(brace, "\"height\":");
-	if (!pw || pw >= endb || !ph || ph >= endb)
-		return false;
-	w = strtod(pw + 8, NULL);
-	h = strtod(ph + 9, NULL);
-	if (!(w > 0.0 && h > 0.0))
-		return false;
-	if (w > 16384.0) w = 16384.0;
-	if (h > 16384.0) h = 16384.0;
-	*out_w = w;
-	*out_h = h;
-	return true;
 }
 
 typedef struct {
@@ -5600,8 +5374,8 @@ wv2_cdp_snap_invoke (void *self, HRESULT hr, LPCWSTR json_w)
 	char *json = (SUCCEEDED(hr) && json_w) ? wide_to_utf8(json_w) : NULL;
 	if (!h->stage_capture) {
 		double cw = 0.0, ch = 0.0;
-		bool got_box = json && (wv2_json_extract_box(json, "\"cssContentSize\"", &cw, &ch)
-		                        || wv2_json_extract_box(json, "\"contentSize\"", &cw, &ch));
+		bool got_box = json && (egfx_wv_parse_cdp_box(json, "\"cssContentSize\"", 16384.0, &cw, &ch)
+		                        || egfx_wv_parse_cdp_box(json, "\"contentSize\"", 16384.0, &cw, &ch));
 		free(json);
 		char pbuf[256];
 		if (got_box) {

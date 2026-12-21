@@ -59,10 +59,12 @@
 (defvar-local egfx-browser--caret-drain-actions nil
   "Selection commands waiting for in-flight caret steps to finish, newest first.")
 
-(defconst egfx-browser--caret-call-js
-  "(function(){var c=window.__egfxCaret;if(!c||c.version!==2)return '__EGFX_NEED_CARET__';return JSON.stringify(%s);})()"
-  "Script calling the caret engine; %s is an expression over `c'.
-A page without the engine answers __EGFX_NEED_CARET__.")
+(defun egfx-browser--caret-build-call-js (expr)
+  "Build JS expression invoking EXPR on `window.__egfxCaret' per manifest."
+  (format "(function(){var c=window.__egfxCaret;if(%s)return '%s';return JSON.stringify(%s);})()"
+          (egfx-browser--asset-missing-check-js "caret-engine" "c")
+          (egfx-browser--asset-sentinel "caret-engine")
+          expr))
 
 (defconst egfx-browser--caret-reasons
   '(("editable" . "Focus is in a page field; caret mode needs page text")
@@ -72,14 +74,9 @@ A page without the engine answers __EGFX_NEED_CARET__.")
   "Message shown for each reason the engine gives for refusing a step.")
 
 (defun egfx-browser--caret-source ()
-  "Return the caret engine's source, read once from the package's assets."
+  "Return the caret engine's source, read once from `assets/manifest.json'."
   (or egfx-browser--caret-source-cache
-      (when-let* ((root (egfx-browser--package-root))
-                  (path (expand-file-name "assets/egfx-caret-engine.js" root))
-                  ((file-readable-p path))
-                  (source (with-temp-buffer
-                            (insert-file-contents path)
-                            (buffer-string)))
+      (when-let* ((source (egfx-browser--asset-guarded-source "caret-engine" t))
                   ((> (length source) 0)))
         (setq egfx-browser--caret-source-cache source))))
 
@@ -99,17 +96,18 @@ buffer with the engine's answer as a plist, once it says ok; any other
 answer turns the mode off with its reason.  An answer for a session
 that has since ended is dropped."
   (let ((buf (current-buffer))
-        (session egfx-browser--caret-session))
+        (session egfx-browser--caret-session)
+        (sentinel (egfx-browser--asset-sentinel "caret-engine")))
     (egfx-browser-eval-js
      (concat (if bundle (concat (egfx-browser--caret-source) "\n") "")
-             (format egfx-browser--caret-call-js expr))
+             (egfx-browser--caret-build-call-js expr))
      (and callback
           (lambda (ok val)
             (when (and (buffer-live-p buf)
                        (buffer-local-value 'egfx-browser-caret-mode buf)
                        (eql session (buffer-local-value 'egfx-browser--caret-session buf)))
               (let ((reply (and ok (stringp val)
-                                (not (equal val "__EGFX_NEED_CARET__"))
+                                (not (equal val sentinel))
                                 (ignore-errors
                                   (json-parse-string val :object-type 'plist
                                                      :false-object nil
@@ -117,7 +115,7 @@ that has since ended is dropped."
                 (cond
                  ((not ok)
                   (egfx-browser--caret-abort buf (format "Caret mode off: %s" val)))
-                 ((equal val "__EGFX_NEED_CARET__")
+                 ((equal val sentinel)
                   (egfx-browser--caret-abort buf "Page changed; caret mode off"))
                  ((not (consp reply))
                   (egfx-browser--caret-abort buf "Caret mode off: unexpected reply"))

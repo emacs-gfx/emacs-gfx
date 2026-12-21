@@ -217,7 +217,7 @@ struct egfx_wv {
 	int                      last_progress_pct;
 	int                      last_color_scheme;
 	bool                     has_custom_bg;
-	double                   custom_bg_rgb[3];
+	uint8_t                  custom_bg_u8[3];
 	int                      cache_flush_pending;
 	int                      doc_pip_w;
 	int                      doc_pip_h;
@@ -458,41 +458,29 @@ egfx_macos_apply_proxy (WKWebsiteDataStore *store, const char *proxy_str)
 				store.proxyConfigurations = nil;
 			return;
 		}
-		if (strcmp(proxy_str, "direct") == 0) {
+		egfx_wv_proxy_spec_t spec;
+		if (!egfx_wv_parse_proxy(proxy_str, &spec))
+			return;
+		if (spec.mode == EGFX_WV_PROXY_DIRECT) {
 			store.proxyConfigurations = @[];
 			return;
 		}
-		NSString *ns = [NSString stringWithUTF8String:proxy_str];
-		NSURL *u = ns ? [NSURL URLWithString:ns] : nil;
-		if (!u || !u.host || u.host.length == 0)
-			return;
-		NSString *scheme = [u.scheme lowercaseString] ?: @"http";
-		BOOL is_socks = [scheme isEqualToString:@"socks5"] || [scheme isEqualToString:@"socks5h"];
-		NSInteger port_val = u.port ? [u.port integerValue]
-			: (is_socks ? 1080
-			   : ([scheme isEqualToString:@"https"] ? 443 : 8080));
-		char port_buf[16];
-		snprintf(port_buf, sizeof port_buf, "%ld", (long) port_val);
-		const char *host_c = [u.host UTF8String];
-		if (!host_c || !host_c[0])
-			return;
-		nw_endpoint_t ep = nw_endpoint_create_host(host_c, port_buf);
+		nw_endpoint_t ep = nw_endpoint_create_host(spec.host, spec.port_str);
 		if (!ep)
 			return;
 		nw_proxy_config_t pc = nil;
-		if (is_socks) {
+		if (spec.mode == EGFX_WV_PROXY_SOCKS5) {
 			pc = nw_proxy_config_create_socksv5(ep);
-		} else if ([scheme isEqualToString:@"https"]) {
+		} else if (spec.mode == EGFX_WV_PROXY_HTTPS) {
 			nw_protocol_options_t tls = nw_tls_create_options();
 			pc = nw_proxy_config_create_http_connect(ep, tls);
 		} else {
 			pc = nw_proxy_config_create_http_connect(ep, nil);
 		}
 		if (pc) {
-			if (u.user && u.user.length > 0) {
+			if (spec.username[0]) {
 				nw_proxy_config_set_username_and_password(
-					pc, [u.user UTF8String],
-					u.password ? [u.password UTF8String] : "");
+					pc, spec.username, spec.password);
 			}
 			store.proxyConfigurations = @[ pc ];
 		}
@@ -3157,8 +3145,7 @@ egfx_wv_set_zoom (egfx_wv_t *wv, double zoom)
 {
 	if (!wv || wv->destroyed || !wv->webview)
 		return false;
-	if (zoom < 0.25) zoom = 0.25;
-	if (zoom > 5.0)  zoom = 5.0;
+	zoom = egfx_wv_clamp_zoom(zoom);
 	@autoreleasepool {
 		wv->webview.pageZoom = (CGFloat) zoom;
 		return true;
@@ -3605,20 +3592,21 @@ egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoch)
 		if (!store)
 			return false;
 		NSMutableSet<NSString *> *types = [NSMutableSet set];
-		bool want_all = (!types_csv || !types_csv[0] || strstr(types_csv, "all") != NULL);
+		uint32_t cmask = egfx_wv_parse_clear_types(types_csv);
+		bool want_all = (cmask & EGFX_WV_CLEAR_ALL) != 0;
 		if (want_all) {
 			[types unionSet:[WKWebsiteDataStore allWebsiteDataTypes]];
 		} else {
-			if (strstr(types_csv, "cookies") != NULL)
+			if (cmask & EGFX_WV_CLEAR_COOKIES)
 				[types addObject:WKWebsiteDataTypeCookies];
-			if (strstr(types_csv, "cache") != NULL) {
+			if (cmask & EGFX_WV_CLEAR_CACHE) {
 				[types addObject:WKWebsiteDataTypeDiskCache];
 				[types addObject:WKWebsiteDataTypeMemoryCache];
 				[types addObject:WKWebsiteDataTypeOfflineWebApplicationCache];
 				if (@available(macOS 11.3, *))
 					[types addObject:WKWebsiteDataTypeFetchCache];
 			}
-			if (strstr(types_csv, "storage") != NULL) {
+			if (cmask & EGFX_WV_CLEAR_STORAGE) {
 				[types addObject:WKWebsiteDataTypeLocalStorage];
 				[types addObject:WKWebsiteDataTypeSessionStorage];
 				[types addObject:WKWebsiteDataTypeIndexedDBDatabases];
@@ -3630,7 +3618,7 @@ egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoch)
 		NSDate *since = (since_epoch > 0.0)
 			? [NSDate dateWithTimeIntervalSince1970:since_epoch]
 			: [NSDate dateWithTimeIntervalSince1970:0.0];
-		bool touches_cache = want_all || (types_csv && strstr(types_csv, "cache") != NULL);
+		bool touches_cache = (cmask & EGFX_WV_CLEAR_CACHE) != 0;
 		if (touches_cache) {
 			wv->cache_flush_pending++;
 			EgfxWKWebView *captured_view = wv->webview;
@@ -3660,10 +3648,11 @@ egfx_wv_clear_site_data (egfx_wv_t *wv, int64_t req_id,
 		if (!store)
 			return false;
 		NSMutableSet<NSString *> *types = [NSMutableSet set];
-		bool want_all = (!types_csv || !types_csv[0] || strstr(types_csv, "all") != NULL);
-		bool want_cookies = want_all || (types_csv && strstr(types_csv, "cookies") != NULL);
-		bool want_cache = want_all || (types_csv && strstr(types_csv, "cache") != NULL);
-		bool want_storage = want_all || (types_csv && strstr(types_csv, "storage") != NULL);
+		uint32_t cmask = egfx_wv_parse_clear_types(types_csv);
+		bool want_all = (cmask & EGFX_WV_CLEAR_ALL) != 0;
+		bool want_cookies = (cmask & EGFX_WV_CLEAR_COOKIES) != 0;
+		bool want_cache = (cmask & EGFX_WV_CLEAR_CACHE) != 0;
+		bool want_storage = (cmask & EGFX_WV_CLEAR_STORAGE) != 0;
 		if (want_all) {
 			[types unionSet:[WKWebsiteDataStore allWebsiteDataTypes]];
 		} else {
@@ -4101,46 +4090,16 @@ egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js, const char *end_j
 	}
 }
 
-static bool
-egfx_macos_parse_hex_rgb (const char *hex, double out_rgb[3])
-{
-	if (!hex || !out_rgb)
-		return false;
-	while (*hex == ' ' || *hex == '\t')
-		hex++;
-	if (*hex == '#')
-		hex++;
-	unsigned int r = 0, g = 0, b = 0;
-	for (int i = 0; i < 6; i++) {
-		char c = hex[i];
-		unsigned int nib = 0;
-		if (c >= '0' && c <= '9') nib = (unsigned int) (c - '0');
-		else if (c >= 'a' && c <= 'f') nib = (unsigned int) (c - 'a' + 10);
-		else if (c >= 'A' && c <= 'F') nib = (unsigned int) (c - 'A' + 10);
-		else return false;
-		if (i < 2) r = (r << 4) | nib;
-		else if (i < 4) g = (g << 4) | nib;
-		else b = (b << 4) | nib;
-	}
-	if (hex[6] != '\0' && hex[6] != ' ' && hex[6] != '\t')
-		return false;
-	out_rgb[0] = (double) r / 255.0;
-	out_rgb[1] = (double) g / 255.0;
-	out_rgb[2] = (double) b / 255.0;
-	return true;
-}
-
 bool
 egfx_wv_set_bg_color (egfx_wv_t *wv, const char *bg_hex)
 {
 	if (!wv || wv->destroyed)
 		return false;
+	uint8_t u8[3];
 	double rgb[3];
-	if (bg_hex && bg_hex[0] && egfx_macos_parse_hex_rgb(bg_hex, rgb)) {
+	if (bg_hex && bg_hex[0] && egfx_wv_parse_hex_rgb(bg_hex, u8, rgb, NULL)) {
 		wv->has_custom_bg = true;
-		wv->custom_bg_rgb[0] = rgb[0];
-		wv->custom_bg_rgb[1] = rgb[1];
-		wv->custom_bg_rgb[2] = rgb[2];
+		memcpy(wv->custom_bg_u8, u8, sizeof u8);
 		@autoreleasepool {
 			NSColor *col = [NSColor colorWithSRGBRed:rgb[0] green:rgb[1] blue:rgb[2] alpha:1.0];
 			[CATransaction begin];
@@ -4176,12 +4135,13 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 		[CATransaction setDisableActions:YES];
 		BOOL draws_bg = YES;
 		if (code == 3) {
-			NSColor *darkBg = wv->has_custom_bg
-				? [NSColor colorWithSRGBRed:wv->custom_bg_rgb[0]
-				                      green:wv->custom_bg_rgb[1]
-				                       blue:wv->custom_bg_rgb[2]
-				                      alpha:1.0]
-				: [NSColor colorWithSRGBRed:0.094 green:0.102 blue:0.106 alpha:1.0];
+			double rgb[3] = { 0.094, 0.102, 0.106 };
+			egfx_wv_resolve_bg_rgb(wv->has_custom_bg, wv->custom_bg_u8,
+			                       "dark", false, NULL, rgb, NULL);
+			NSColor *darkBg = [NSColor colorWithSRGBRed:rgb[0]
+			                                      green:rgb[1]
+			                                       blue:rgb[2]
+			                                      alpha:1.0];
 			if (![wv->webview.appearance.name isEqualToString:NSAppearanceNameDarkAqua])
 				wv->webview.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
 			BOOL use_under_page = NO;
@@ -4204,12 +4164,13 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 				(void) ex;
 			}
 		} else if (code == 2) {
-			NSColor *lightBg = wv->has_custom_bg
-				? [NSColor colorWithSRGBRed:wv->custom_bg_rgb[0]
-				                      green:wv->custom_bg_rgb[1]
-				                       blue:wv->custom_bg_rgb[2]
-				                      alpha:1.0]
-				: [NSColor whiteColor];
+			double rgb[3] = { 1.0, 1.0, 1.0 };
+			egfx_wv_resolve_bg_rgb(wv->has_custom_bg, wv->custom_bg_u8,
+			                       "light", true, NULL, rgb, NULL);
+			NSColor *lightBg = [NSColor colorWithSRGBRed:rgb[0]
+			                                       green:rgb[1]
+			                                        blue:rgb[2]
+			                                       alpha:1.0];
 			if (![wv->webview.appearance.name isEqualToString:NSAppearanceNameAqua])
 				wv->webview.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
 			if (@available(macOS 12.0, *))
@@ -4408,10 +4369,12 @@ egfx_macos_take_snapshot_rect (egfx_wv_t *wv, int64_t req_id, NSString *nsPath,
 					}
 				}
 				if (restoreScroll) {
-					NSString *rjs = [NSString stringWithFormat:
-						@"try{window.scrollTo({left:%.2f,top:%.2f,behavior:'instant'});}catch(e){window.scrollTo(%.2f,%.2f);}",
-						savedScrollX, savedScrollY, savedScrollX, savedScrollY];
-					[live->webview evaluateJavaScript:rjs completionHandler:nil];
+					char rbuf[192];
+					egfx_wv_format_scroll_restore_js(savedScrollX, savedScrollY,
+					                                 rbuf, sizeof rbuf);
+					NSString *rjs = [NSString stringWithUTF8String:rbuf];
+					if (rjs)
+						[live->webview evaluateJavaScript:rjs completionHandler:nil];
 				}
 			}
 			if (!live || live->destroyed || !live->cbs.on_export_result)
@@ -4494,48 +4457,25 @@ egfx_wv_screenshot_scaled (egfx_wv_t *wv, int64_t req_id, const char *path,
 			return true;
 		}
 		EgfxWKDelegate *del = wv->delegate;
-		NSString *js = @"(function(){"
-			"var de=document.documentElement,b=document.body;"
-			"var w=Math.max(de?de.scrollWidth:0,b?b.scrollWidth:0,window.innerWidth||800);"
-			"var h=Math.max(de?de.scrollHeight:0,b?b.scrollHeight:0,window.innerHeight||600);"
-			"var sx=window.scrollX||(de?de.scrollLeft:0)||0;"
-			"var sy=window.scrollY||(de?de.scrollTop:0)||0;"
-			"if(sx!==0||sy!==0){try{window.scrollTo({left:0,top:0,behavior:'instant'});}catch(e){window.scrollTo(0,0);}}"
-			"return JSON.stringify({w:w,h:h,sx:sx,sy:sy});"
-			"})()";
+		NSString *js = [NSString stringWithUTF8String:egfx_wv_fullpage_probe_js()];
 		[wv->webview evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
 			(void) error;
 			egfx_wv_t *live = del.owner;
 			if (!live || live->destroyed || !live->webview)
 				return;
-			CGFloat zoom = live->webview.pageZoom;
-			if (zoom <= 0.01) zoom = 1.0;
-			CGFloat w = live->webview.bounds.size.width;
-			CGFloat h = live->webview.bounds.size.height;
-			double sx = 0.0, sy = 0.0;
-			if ([result isKindOfClass:[NSString class]]) {
-				NSData *d = [(NSString *) result dataUsingEncoding:NSUTF8StringEncoding];
-				NSDictionary *obj = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-				if ([obj isKindOfClass:[NSDictionary class]]) {
-					NSNumber *nw = obj[@"w"];
-					NSNumber *nh = obj[@"h"];
-					NSNumber *nsx = obj[@"sx"];
-					NSNumber *nsy = obj[@"sy"];
-					if ([nw isKindOfClass:[NSNumber class]] && [nw doubleValue] >= 1.0)
-						w = ceil((CGFloat) [nw doubleValue] * zoom);
-					if ([nh isKindOfClass:[NSNumber class]] && [nh doubleValue] >= 1.0)
-						h = ceil((CGFloat) [nh doubleValue] * zoom);
-					if ([nsx isKindOfClass:[NSNumber class]])
-						sx = [nsx doubleValue];
-					if ([nsy isKindOfClass:[NSNumber class]])
-						sy = [nsy doubleValue];
-				}
-			}
-			if (w > 8192.0) w = 8192.0;
-			if (h > 16384.0) h = 16384.0;
-			BOOL scrolled = (fabs(sx) >= 0.5 || fabs(sy) >= 0.5);
-			egfx_macos_take_snapshot_rect(live, req_id, nsPath, YES, CGRectMake(0, 0, w, h),
-			                              0, scrolled, sx, sy);
+			const char *jstr = [result isKindOfClass:[NSString class]]
+				? [(NSString *) result UTF8String] : NULL;
+			double w = 0.0, h = 0.0, sx = 0.0, sy = 0.0;
+			bool scrolled = false;
+			egfx_wv_parse_fullpage_metrics(jstr,
+			                               (double) live->webview.pageZoom,
+			                               (double) live->webview.bounds.size.width,
+			                               (double) live->webview.bounds.size.height,
+			                               8192.0, 16384.0,
+			                               &w, &h, &sx, &sy, &scrolled);
+			egfx_macos_take_snapshot_rect(live, req_id, nsPath, YES,
+			                              CGRectMake(0, 0, (CGFloat) w, (CGFloat) h),
+			                              0, scrolled ? YES : NO, sx, sy);
 		}];
 		return true;
 	}

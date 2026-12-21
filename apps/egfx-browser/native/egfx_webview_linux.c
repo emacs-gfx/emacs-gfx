@@ -901,8 +901,7 @@ struct egfx_wv {
 	int                 dom_caret_vw;
 	char                color_scheme[16];
 	bool                has_custom_bg;
-	char                custom_bg_hex[8];
-	double              custom_bg_rgb[3];
+	uint8_t             custom_bg_u8[3];
 	egfx_wv_scheme_policy_t scheme_policy;
 	void               *doc_pip_win;
 	void               *doc_pip_view;
@@ -2894,16 +2893,13 @@ lx_apply_proxy_to_mgr (void *mgr, const char *proxy)
 {
 	if (!mgr || !proxy || !proxy[0] || !g_wk.wk_data_mgr_set_proxy)
 		return;
-	if (strcmp(proxy, "direct") == 0) {
+	egfx_wv_proxy_spec_t spec;
+	if (!egfx_wv_parse_proxy(proxy, &spec))
+		return;
+	if (spec.mode == EGFX_WV_PROXY_DIRECT) {
 		g_wk.wk_data_mgr_set_proxy(mgr, EGFX_WK_PROXY_NO_PROXY, NULL);
 	} else if (g_wk.wk_proxy_settings_new && g_wk.wk_proxy_settings_free) {
-		char norm_buf[512];
-		const char *eff = proxy;
-		if (strncmp(proxy, "socks5h://", 10) == 0) {
-			snprintf(norm_buf, sizeof norm_buf, "socks5://%s", proxy + 10);
-			eff = norm_buf;
-		}
-		void *ps = g_wk.wk_proxy_settings_new(eff, NULL);
+		void *ps = g_wk.wk_proxy_settings_new(spec.normalized_uri, NULL);
 		if (ps) {
 			g_wk.wk_data_mgr_set_proxy(mgr, EGFX_WK_PROXY_CUSTOM, ps);
 			g_wk.wk_proxy_settings_free(ps);
@@ -3384,8 +3380,7 @@ bool egfx_wv_set_zoom (egfx_wv_t *wv, double zoom)
 {
 	if (!wv || wv->destroyed || !wv->webview)
 		return false;
-	if (zoom < 0.25) zoom = 0.25;
-	if (zoom > 5.0)  zoom = 5.0;
+	zoom = egfx_wv_clamp_zoom(zoom);
 	wv->pending_zoom = zoom;
 	wv->last_reported_zoom = zoom;
 	g_wk.wk_set_zoom(wv->webview, zoom);
@@ -3816,16 +3811,16 @@ egfx_wv_clear_data (egfx_wv_t *wv, const char *types_csv, double since_epoch)
 		mgr = g_wk.wk_ctx_get_mgr(wv->ctx);
 	if (!mgr)
 		return false;
+	uint32_t cmask = egfx_wv_parse_clear_types(types_csv);
 	uint32_t mask = 0;
-	bool want_all = (!types_csv || !types_csv[0] || strstr(types_csv, "all") != NULL);
-	if (want_all) {
+	if (cmask & EGFX_WV_CLEAR_ALL) {
 		mask = EGFX_WK_DATA_ALL;
 	} else {
-		if (strstr(types_csv, "cookies") != NULL)
+		if (cmask & EGFX_WV_CLEAR_COOKIES)
 			mask |= EGFX_WK_DATA_COOKIES;
-		if (strstr(types_csv, "cache") != NULL)
+		if (cmask & EGFX_WV_CLEAR_CACHE)
 			mask |= EGFX_WK_DATA_MEM_CACHE | EGFX_WK_DATA_DISK_CACHE | EGFX_WK_DATA_OFFLINE_APP;
-		if (strstr(types_csv, "storage") != NULL)
+		if (cmask & EGFX_WV_CLEAR_STORAGE)
 			mask |= EGFX_WK_DATA_SESS_STOR | EGFX_WK_DATA_LOCAL_STOR
 				| EGFX_WK_DATA_WEBSQL | EGFX_WK_DATA_INDEXEDDB;
 	}
@@ -3942,16 +3937,16 @@ egfx_wv_clear_site_data (egfx_wv_t *wv, int64_t req_id,
 		mgr = g_wk.wk_ctx_get_mgr(wv->ctx);
 	if (!mgr)
 		return false;
+	uint32_t cmask = egfx_wv_parse_clear_types(types_csv);
 	uint32_t mask = 0;
-	bool want_all = (!types_csv || !types_csv[0] || strstr(types_csv, "all") != NULL);
-	if (want_all) {
+	if (cmask & EGFX_WV_CLEAR_ALL) {
 		mask = EGFX_WK_DATA_ALL;
 	} else {
-		if (strstr(types_csv, "cookies") != NULL)
+		if (cmask & EGFX_WV_CLEAR_COOKIES)
 			mask |= EGFX_WK_DATA_COOKIES;
-		if (strstr(types_csv, "cache") != NULL)
+		if (cmask & EGFX_WV_CLEAR_CACHE)
 			mask |= EGFX_WK_DATA_MEM_CACHE | EGFX_WK_DATA_DISK_CACHE | EGFX_WK_DATA_OFFLINE_APP;
-		if (strstr(types_csv, "storage") != NULL)
+		if (cmask & EGFX_WV_CLEAR_STORAGE)
 			mask |= EGFX_WK_DATA_SESS_STOR | EGFX_WK_DATA_LOCAL_STOR
 				| EGFX_WK_DATA_WEBSQL | EGFX_WK_DATA_INDEXEDDB;
 	}
@@ -4333,36 +4328,6 @@ lx_set_gtk_prefer_dark (const char *scheme)
 	}
 }
 
-static bool
-lx_parse_hex_rgb (const char *hex, char out_hex[8], double out_rgb[3])
-{
-	if (!hex || !out_hex || !out_rgb)
-		return false;
-	while (*hex == ' ' || *hex == '\t')
-		hex++;
-	if (*hex == '#')
-		hex++;
-	unsigned int r = 0, g = 0, b = 0;
-	for (int i = 0; i < 6; i++) {
-		char c = hex[i];
-		unsigned int nib = 0;
-		if (c >= '0' && c <= '9') nib = (unsigned int) (c - '0');
-		else if (c >= 'a' && c <= 'f') nib = (unsigned int) (c - 'a' + 10);
-		else if (c >= 'A' && c <= 'F') nib = (unsigned int) (c - 'A' + 10);
-		else return false;
-		if (i < 2) r = (r << 4) | nib;
-		else if (i < 4) g = (g << 4) | nib;
-		else b = (b << 4) | nib;
-	}
-	if (hex[6] != '\0' && hex[6] != ' ' && hex[6] != '\t')
-		return false;
-	snprintf(out_hex, 8, "#%02x%02x%02x", r, g, b);
-	out_rgb[0] = (double) r / 255.0;
-	out_rgb[1] = (double) g / 255.0;
-	out_rgb[2] = (double) b / 255.0;
-	return true;
-}
-
 static void
 lx_set_box_bg (egfx_wv_t *wv, const char *scheme)
 {
@@ -4372,16 +4337,13 @@ lx_set_box_bg (egfx_wv_t *wv, const char *scheme)
 	    || !g_wk.gtk_style_context_add_provider)
 		return;
 	char css_buf[64];
-	const char *css = NULL;
-	if (wv->has_custom_bg && wv->custom_bg_hex[0]) {
-		snprintf(css_buf, sizeof css_buf, "box { background-color: %s; }", wv->custom_bg_hex);
+	char hex[8];
+	const char *css = "";
+	if (egfx_wv_resolve_bg_rgb(wv->has_custom_bg, wv->custom_bg_u8,
+	                           scheme, false, NULL, NULL, hex)) {
+		snprintf(css_buf, sizeof css_buf, "box { background-color: %s; }", hex);
 		css = css_buf;
-	} else if (scheme && strcmp(scheme, "dark") == 0)
-		css = "box { background-color: #181a1b; }";
-	else if (scheme && strcmp(scheme, "light") == 0)
-		css = "box { background-color: #ffffff; }";
-	else
-		css = "";
+	}
 	if (!wv->box_css_provider) {
 		wv->box_css_provider = g_wk.gtk_css_provider_new();
 		if (!wv->box_css_provider)
@@ -4431,17 +4393,11 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 	lx_set_box_bg(wv, scheme);
 	if (g_wk.wk_view_set_bg_color) {
 		typedef struct { double red, green, blue, alpha; } egfx_gdk_rgba_t;
-		if (wv->has_custom_bg) {
-			egfx_gdk_rgba_t col = {
-				wv->custom_bg_rgb[0], wv->custom_bg_rgb[1], wv->custom_bg_rgb[2], 1.0
-			};
+		double rgb[3];
+		if (egfx_wv_resolve_bg_rgb(wv->has_custom_bg, wv->custom_bg_u8,
+		                           scheme, false, NULL, rgb, NULL)) {
+			egfx_gdk_rgba_t col = { rgb[0], rgb[1], rgb[2], 1.0 };
 			g_wk.wk_view_set_bg_color(wv->webview, &col);
-		} else if (scheme && strcmp(scheme, "dark") == 0) {
-			egfx_gdk_rgba_t dark = { 0.094, 0.102, 0.106, 1.0 };
-			g_wk.wk_view_set_bg_color(wv->webview, &dark);
-		} else if (scheme && strcmp(scheme, "light") == 0) {
-			egfx_gdk_rgba_t light = { 1.0, 1.0, 1.0, 1.0 };
-			g_wk.wk_view_set_bg_color(wv->webview, &light);
 		}
 	}
 	/* Only update process-global GTK dark preference for visible/mapped tabs
@@ -4456,14 +4412,11 @@ egfx_wv_set_bg_color (egfx_wv_t *wv, const char *bg_hex)
 {
 	if (!wv || wv->destroyed)
 		return false;
-	char hex[8];
+	uint8_t u8[3];
 	double rgb[3];
-	if (bg_hex && bg_hex[0] && lx_parse_hex_rgb(bg_hex, hex, rgb)) {
+	if (bg_hex && bg_hex[0] && egfx_wv_parse_hex_rgb(bg_hex, u8, rgb, NULL)) {
 		wv->has_custom_bg = true;
-		memcpy(wv->custom_bg_hex, hex, sizeof hex);
-		wv->custom_bg_rgb[0] = rgb[0];
-		wv->custom_bg_rgb[1] = rgb[1];
-		wv->custom_bg_rgb[2] = rgb[2];
+		memcpy(wv->custom_bg_u8, u8, sizeof u8);
 		lx_set_box_bg(wv, wv->color_scheme);
 		if (wv->webview && g_wk.wk_view_set_bg_color) {
 			typedef struct { double red, green, blue, alpha; } egfx_gdk_rgba_t;
@@ -4473,7 +4426,6 @@ egfx_wv_set_bg_color (egfx_wv_t *wv, const char *bg_hex)
 		return true;
 	}
 	wv->has_custom_bg = false;
-	wv->custom_bg_hex[0] = '\0';
 	return true;
 }
 

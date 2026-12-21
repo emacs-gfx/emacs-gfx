@@ -8,7 +8,7 @@ pub mod eye;
 pub mod scripts;
 
 use crate::webhost::{HostSupervisor, WebProcessKernel};
-pub use scripts::{IoScriptBundle, NEED_CLIP_SENTINEL, NEED_IO_BUS_SENTINEL};
+pub use scripts::{AssetManifest, IoScriptBundle};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -305,7 +305,7 @@ impl WebIoBus {
         require_clip_engine: bool,
         timeout_sec: f64,
     ) -> Result<Value, String> {
-        let fast_probe = IoScriptBundle::build_fast_call(bus_expr, require_clip_engine);
+        let fast_probe = self.scripts.fast_call(bus_expr, require_clip_engine);
         let first = host
             .call(
                 "eval_js",
@@ -319,8 +319,10 @@ impl WebIoBus {
             .unwrap_or("")
             .to_string();
 
-        if raw_val == NEED_IO_BUS_SENTINEL || raw_val == NEED_CLIP_SENTINEL {
-            let prefix = if require_clip_engine || raw_val == NEED_CLIP_SENTINEL {
+        let bus_sent = self.scripts.io_bus_sentinel();
+        let clip_sent = self.scripts.clip_sentinel();
+        if raw_val == bus_sent || raw_val == clip_sent {
+            let prefix = if require_clip_engine || raw_val == clip_sent {
                 self.scripts.full_bundle()
             } else {
                 self.scripts.io_bus_only()

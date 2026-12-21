@@ -396,16 +396,17 @@ pub fn resolve_app_root() -> PathBuf {
     pick_browser_or_self(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
-pub const FINGERPRINT_REL_FILES: &[&str] = &[
-    "assets/egfx-clip-engine.js",
-    "assets/egfx-io-bus.js",
-];
-
 /// Compute deterministic 16-hex SHA-256 `code_fingerprint` across JS probe assets
-/// (1:1 reproducible by Emacs Lisp `egfx-browser--client-code-fingerprint`!).
+/// declared in `assets/manifest.json` (1:1 reproducible by Emacs Lisp and Python!).
 pub fn compute_code_fingerprint(app_root: &Path) -> String {
+    let manifest = crate::bridge::AssetManifest::load(app_root);
+    let rel_files: &[String] = if manifest.fingerprint_files.is_empty() {
+        &crate::bridge::AssetManifest::embedded().fingerprint_files
+    } else {
+        &manifest.fingerprint_files
+    };
     let mut h = Sha256::new();
-    for rel in FINGERPRINT_REL_FILES {
+    for rel in rel_files {
         h.update(rel.as_bytes());
         h.update([0u8]);
         match fs::read(app_root.join(rel)) {

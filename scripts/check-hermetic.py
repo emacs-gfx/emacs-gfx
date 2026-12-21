@@ -643,6 +643,82 @@ def check_cold_autoloads_and_packages(root: Path, emacs: str) -> Tuple[int, int,
     return len(pkg_map), autoload_count, errors
 
 
+def check_js_manifest_parity(root: Path) -> List[str]:
+    """Verify `apps/egfx-browser/assets/manifest.json` matches JS files and ban hardcoded version drift."""
+    errors: List[str] = []
+    browser_root = root / "apps/egfx-browser"
+    manifest_path = browser_root / "assets/manifest.json"
+    if not manifest_path.is_file():
+        return ["apps/egfx-browser/assets/manifest.json: missing single-source JS manifest"]
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"apps/egfx-browser/assets/manifest.json: invalid JSON: {exc}"]
+
+    for rel in manifest.get("fingerprint_files") or []:
+        if not (browser_root / rel).is_file():
+            errors.append(f"assets/manifest.json: fingerprint file `{rel}` does not exist")
+
+    scripts = manifest.get("scripts") if isinstance(manifest.get("scripts"), dict) else {}
+    for sid, spec in scripts.items():
+        if not isinstance(spec, dict):
+            continue
+        rel_p = str(spec.get("path") or "")
+        js_path = browser_root / rel_p
+        if not js_path.is_file():
+            errors.append(f"assets/manifest.json ({sid}): missing script `{rel_p}`")
+            continue
+        ver = spec.get("version")
+        glob = str(spec.get("global") or "")
+        if isinstance(ver, int):
+            js_txt = js_path.read_text(encoding="utf-8")
+            guard_pat = re.compile(
+                rf"(?:window|root)\.{re.escape(glob)}\.version\s*===\s*(\d+)"
+            )
+            export_pat = re.compile(r"\bversion\s*:\s*(\d+)\b")
+            mg = guard_pat.search(js_txt)
+            me = export_pat.search(js_txt)
+            if not mg or int(mg.group(1)) != ver:
+                errors.append(
+                    f"{rel_p}: top idempotency guard `{glob}.version === ...` does not match manifest version {ver}"
+                )
+            if not me or int(me.group(1)) != ver:
+                errors.append(
+                    f"{rel_p}: exported `version: ...` does not match manifest version {ver}"
+                )
+
+    # Forbid hardcoded `.version!==<digits>` or `__EGFX_NEED_*` literals in runtime Elisp/Python/Rust!
+    scan_dirs = [
+        browser_root / "lisp",
+        browser_root / "server",
+        root / "packages/egfx-mesh/kernel/src",
+    ]
+    hardcoded_ver_re = re.compile(r"__egfx(?:ClipEngine|IoBus|Caret)\.version\s*!==\s*\d+")
+    hardcoded_sent_re = re.compile(r"__EGFX_NEED_(?:CLIP_ENGINE|IO_BUS|CARET)__")
+    for sdir in scan_dirs:
+        if not sdir.is_dir():
+            continue
+        for p in sorted(sdir.rglob("*")):
+            if any(part in SKIP_DIRS or part == "tests" for part in p.parts):
+                continue
+            if p.suffix not in (".el", ".py", ".rs") or not p.is_file():
+                continue
+            txt = p.read_text(encoding="utf-8")
+            rel = p.relative_to(root).as_posix()
+            # Allow test modules inside Rust files (`#[cfg(test)]`)
+            non_test_txt = txt.split("#[cfg(test)]", 1)[0] if p.suffix == ".rs" else txt
+            if hardcoded_ver_re.search(non_test_txt):
+                errors.append(
+                    f"{rel}: hardcoded JS `.version!==N` check found; derive from `assets/manifest.json`"
+                )
+            if hardcoded_sent_re.search(non_test_txt):
+                errors.append(
+                    f"{rel}: hardcoded `__EGFX_NEED_*__` sentinel found; derive from `assets/manifest.json`"
+                )
+
+    return errors
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -661,9 +737,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     py_count, py_errors = check_python38_baseline(root)
     sub_errors = check_hermetic_subprocesses(root)
+    js_errors = check_js_manifest_parity(root)
     pkg_count, auto_count, el_errors = check_cold_autoloads_and_packages(root, args.emacs)
 
-    all_errors = [*py_errors, *sub_errors, *el_errors]
+    all_errors = [*py_errors, *sub_errors, *js_errors, *el_errors]
     if all_errors:
         for err in all_errors:
             sys.stderr.write(f"check-hermetic: ERROR: {err}\n")
@@ -671,7 +748,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(
         f"check-hermetic: OK ({py_count} Python sources py3.8-clean, "
-        f"SSH/Git/rg subprocesses hermetic, {pkg_count} packages isolated & cold-loaded, "
+        f"SSH/Git/rg subprocesses hermetic, JS manifest zero-drift, "
+        f"{pkg_count} packages isolated & cold-loaded, "
         f"{auto_count}+ cold autoloads & `/mesh:` handler verified)"
     )
     return 0

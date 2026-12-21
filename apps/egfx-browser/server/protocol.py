@@ -37,10 +37,30 @@ RUST_KERNEL_INSTALL_HINT = (
     "(or `M-x egfx-install-update`), or build `packages/egfx-mesh/kernel`."
 )
 
-_FINGERPRINT_FILES = (
+_DEFAULT_MANIFEST_PATH = Path(__file__).resolve().parent.parent / "assets" / "manifest.json"
+_DEFAULT_FINGERPRINT_FILES = (
+    "assets/manifest.json",
     "assets/egfx-clip-engine.js",
     "assets/egfx-io-bus.js",
+    "assets/egfx-caret-engine.js",
 )
+
+
+def load_asset_manifest(app_root: Path | None = None) -> dict[str, Any]:
+    """Load single-source JS asset metadata from `assets/manifest.json`."""
+    candidates = []
+    if app_root is not None:
+        candidates.append(app_root / "assets" / "manifest.json")
+    candidates.append(_DEFAULT_MANIFEST_PATH)
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                continue
+    return {"schema": 1, "fingerprint_files": list(_DEFAULT_FINGERPRINT_FILES), "scripts": {}}
 
 ERR_AUTH = -32000
 ERR_BLOCKED = -32001
@@ -206,11 +226,16 @@ def read_broker_info(runtime_dir: Path) -> dict[str, Any] | None:
 
 
 def server_code_fingerprint(app_root: Path) -> str:
-    """Return a deterministic short SHA-256 digest of broker & clip-engine sources."""
+    """Return a deterministic short SHA-256 digest across `assets/manifest.json`."""
+    manifest = load_asset_manifest(app_root)
+    rel_files = manifest.get("fingerprint_files")
+    if not isinstance(rel_files, list) or not rel_files:
+        rel_files = list(_DEFAULT_FINGERPRINT_FILES)
     h = hashlib.sha256()
-    for rel in _FINGERPRINT_FILES:
-        p = app_root / rel
-        h.update(rel.encode("utf-8"))
+    for rel in rel_files:
+        rel_s = str(rel)
+        p = app_root / rel_s
+        h.update(rel_s.encode("utf-8"))
         h.update(b"\0")
         try:
             h.update(p.read_bytes())

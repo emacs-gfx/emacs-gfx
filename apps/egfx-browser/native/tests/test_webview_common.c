@@ -645,6 +645,221 @@ test_inline_nav_url_normalization (void)
 	CHECK(inline_nav == false);
 }
 
+static void
+test_init_args_parser (void)
+{
+	char prof[128], dl[128], ua[128], proxy[128], scheme[32], def_scheme[32], bg[32];
+	char *overrides = NULL;
+	egfx_wv_config_t cfg;
+
+	/* Empty / NULL init_args */
+	CHECK(egfx_wv_parse_init_args(NULL, &cfg, prof, sizeof prof, dl, sizeof dl,
+	                              ua, sizeof ua, proxy, sizeof proxy,
+	                              scheme, sizeof scheme, def_scheme, sizeof def_scheme,
+	                              bg, sizeof bg, &overrides));
+	CHECK(cfg.profile_dir == NULL && cfg.ephemeral == false && overrides == NULL);
+
+	/* Legacy bare profile_dir */
+	CHECK(egfx_wv_parse_init_args("/tmp/my-profile", &cfg, prof, sizeof prof, dl, sizeof dl,
+	                              ua, sizeof ua, proxy, sizeof proxy,
+	                              scheme, sizeof scheme, def_scheme, sizeof def_scheme,
+	                              bg, sizeof bg, &overrides));
+	CHECK(cfg.profile_dir != NULL && strcmp(cfg.profile_dir, "/tmp/my-profile") == 0);
+	CHECK(cfg.ephemeral == false && cfg.emacs_file_chooser == false);
+
+	/* Structured newline-delimited key=value format */
+	const char *full =
+		"profile=/var/browser/work\n"
+		"download_dir=/var/downloads\n"
+		"file_chooser=emacs\n"
+		"ephemeral=true\n"
+		"user_agent=Mozilla/5.0 Custom\n"
+		"proxy=socks5h://127.0.0.1:1080\n"
+		"color_scheme=dark\n"
+		"color_scheme_default=auto\n"
+		"color_scheme_overrides=github.com=dark,news.ycombinator.com=light\n"
+		"bg_color=#1e2030";
+	CHECK(egfx_wv_parse_init_args(full, &cfg, prof, sizeof prof, dl, sizeof dl,
+	                              ua, sizeof ua, proxy, sizeof proxy,
+	                              scheme, sizeof scheme, def_scheme, sizeof def_scheme,
+	                              bg, sizeof bg, &overrides));
+	CHECK(cfg.profile_dir && strcmp(cfg.profile_dir, "/var/browser/work") == 0);
+	CHECK(cfg.download_dir && strcmp(cfg.download_dir, "/var/downloads") == 0);
+	CHECK(cfg.emacs_file_chooser == true);
+	CHECK(cfg.ephemeral == true);
+	CHECK(cfg.user_agent && strcmp(cfg.user_agent, "Mozilla/5.0 Custom") == 0);
+	CHECK(cfg.proxy && strcmp(cfg.proxy, "socks5h://127.0.0.1:1080") == 0);
+	CHECK(cfg.color_scheme && strcmp(cfg.color_scheme, "dark") == 0);
+	CHECK(cfg.color_scheme_default && strcmp(cfg.color_scheme_default, "auto") == 0);
+	CHECK(cfg.bg_color && strcmp(cfg.bg_color, "#1e2030") == 0);
+	CHECK(cfg.color_scheme_overrides != NULL
+	      && strcmp(cfg.color_scheme_overrides,
+	                "github.com=dark,news.ycombinator.com=light") == 0);
+	free(overrides);
+}
+
+static void
+test_zoom_and_bg_colors (void)
+{
+	volatile double zero = 0.0;
+	double nan_val = zero / zero;
+	CHECK(egfx_wv_clamp_zoom(nan_val) == 1.0);
+	CHECK(egfx_wv_clamp_zoom(0.05) == 0.25);
+	CHECK(egfx_wv_clamp_zoom(-2.0) == 0.25);
+	CHECK(egfx_wv_clamp_zoom(1.35) > 1.349 && egfx_wv_clamp_zoom(1.35) < 1.351);
+	CHECK(egfx_wv_clamp_zoom(9.0) == 5.0);
+
+	uint8_t u8[3] = { 0, 0, 0 };
+	double f64[3] = { 0.0, 0.0, 0.0 };
+	char norm[8] = "";
+	CHECK(egfx_wv_parse_hex_rgb("  #1E2030 \t", u8, f64, norm));
+	CHECK(u8[0] == 0x1E && u8[1] == 0x20 && u8[2] == 0x30);
+	CHECK(strcmp(norm, "#1e2030") == 0);
+	CHECK(f64[0] > 0.117 && f64[0] < 0.118);
+
+	CHECK(egfx_wv_parse_hex_rgb("abcdef", u8, NULL, norm));
+	CHECK(u8[0] == 0xAB && u8[1] == 0xCD && u8[2] == 0xEF);
+	CHECK(strcmp(norm, "#abcdef") == 0);
+
+	CHECK(!egfx_wv_parse_hex_rgb(NULL, u8, f64, norm));
+	CHECK(!egfx_wv_parse_hex_rgb("", u8, f64, norm));
+	CHECK(!egfx_wv_parse_hex_rgb("#12345", u8, f64, norm));
+	CHECK(!egfx_wv_parse_hex_rgb("#1234567", u8, f64, norm));
+	CHECK(!egfx_wv_parse_hex_rgb("#12345g", u8, f64, norm));
+
+	const uint8_t custom[3] = { 16, 32, 48 };
+	CHECK(egfx_wv_resolve_bg_rgb(true, custom, "light", false, u8, f64, norm));
+	CHECK(u8[0] == 16 && u8[1] == 32 && u8[2] == 48 && strcmp(norm, "#102030") == 0);
+
+	CHECK(egfx_wv_resolve_bg_rgb(false, custom, "dark", false, u8, f64, norm));
+	CHECK(u8[0] == 24 && u8[1] == 26 && u8[2] == 27 && strcmp(norm, "#181a1b") == 0);
+
+	CHECK(egfx_wv_resolve_bg_rgb(false, custom, "light", false, u8, f64, norm));
+	CHECK(u8[0] == 255 && u8[1] == 255 && u8[2] == 255 && strcmp(norm, "#ffffff") == 0);
+
+	/* Auto scheme: native backdrop when fallback_light=false, white on Win32 fallback_light=true */
+	CHECK(!egfx_wv_resolve_bg_rgb(false, custom, "auto", false, u8, f64, norm));
+	CHECK(egfx_wv_resolve_bg_rgb(false, custom, "auto", true, u8, f64, norm));
+	CHECK(u8[0] == 255 && strcmp(norm, "#ffffff") == 0);
+}
+
+static void
+test_clear_types_and_proxy_parser (void)
+{
+	const uint32_t all_m = (EGFX_WV_CLEAR_ALL | EGFX_WV_CLEAR_COOKIES
+	                        | EGFX_WV_CLEAR_CACHE | EGFX_WV_CLEAR_STORAGE);
+	CHECK(egfx_wv_parse_clear_types(NULL) == all_m);
+	CHECK(egfx_wv_parse_clear_types("") == all_m);
+	CHECK(egfx_wv_parse_clear_types("   ") == all_m);
+	CHECK(egfx_wv_parse_clear_types("cookies, all") == all_m);
+	CHECK(egfx_wv_parse_clear_types("cookies,cache")
+	      == (EGFX_WV_CLEAR_COOKIES | EGFX_WV_CLEAR_CACHE));
+	CHECK(egfx_wv_parse_clear_types("STORAGE") == EGFX_WV_CLEAR_STORAGE);
+	CHECK(egfx_wv_parse_clear_types("bogus") == 0u);
+
+	egfx_wv_proxy_spec_t ps;
+	CHECK(!egfx_wv_parse_proxy(NULL, &ps));
+	CHECK(!egfx_wv_parse_proxy("   ", &ps));
+	CHECK(!egfx_wv_parse_proxy("ftp://127.0.0.1:21", &ps));
+	CHECK(!egfx_wv_parse_proxy("http://127.0.0.1:7890 --evil-flag", &ps));
+	CHECK(!egfx_wv_parse_proxy("http://127.0.0.1:99999", &ps));
+
+	CHECK(egfx_wv_parse_proxy(" direct ", &ps));
+	CHECK(ps.mode == EGFX_WV_PROXY_DIRECT);
+	CHECK(strcmp(ps.chromium_args, "--no-proxy-server") == 0);
+
+	CHECK(egfx_wv_parse_proxy("http://127.0.0.1:7890/", &ps));
+	CHECK(ps.mode == EGFX_WV_PROXY_HTTP && ps.port == 7890);
+	CHECK(strcmp(ps.host, "127.0.0.1") == 0 && strcmp(ps.port_str, "7890") == 0);
+	CHECK(strcmp(ps.normalized_uri, "http://127.0.0.1:7890") == 0);
+	CHECK(strcmp(ps.chromium_args, "--proxy-server=http://127.0.0.1:7890") == 0);
+
+	CHECK(egfx_wv_parse_proxy("https://proxy.example.com", &ps));
+	CHECK(ps.mode == EGFX_WV_PROXY_HTTPS && ps.port == 443);
+
+	CHECK(egfx_wv_parse_proxy("127.0.0.1:7891", &ps));
+	CHECK(ps.mode == EGFX_WV_PROXY_HTTP && ps.port == 7891);
+	CHECK(strcmp(ps.normalized_uri, "http://127.0.0.1:7891") == 0);
+	CHECK(strcmp(ps.chromium_args, "--proxy-server=127.0.0.1:7891") == 0);
+
+	CHECK(egfx_wv_parse_proxy("socks5h://user%40corp:p%3Aass@[::1]:1081/", &ps));
+	CHECK(ps.mode == EGFX_WV_PROXY_SOCKS5 && ps.remote_dns == true);
+	CHECK(strcmp(ps.host, "::1") == 0 && ps.port == 1081);
+	CHECK(strcmp(ps.username, "user@corp") == 0);
+	CHECK(strcmp(ps.password, "p:ass") == 0);
+	CHECK(strcmp(ps.normalized_uri, "socks5://user%40corp:p%3Aass@[::1]:1081") == 0);
+	CHECK(strcmp(ps.chromium_args,
+	             "--proxy-server=socks5://user%40corp:p%3Aass@[::1]:1081 "
+	             "--proxy-bypass-list=<-loopback>") == 0);
+}
+
+static void
+test_fullpage_metrics_and_js_b64_decoders (void)
+{
+	CHECK(strstr(egfx_wv_fullpage_probe_js(), "scrollWidth") != NULL);
+
+	double w = 0.0, h = 0.0, sx = 0.0, sy = 0.0;
+	bool scrolled = false;
+	CHECK(egfx_wv_parse_fullpage_metrics("{\"w\":1200,\"h\":3450.2,\"sx\":0,\"sy\":420.5}",
+	                                     1.5, 800.0, 600.0, 8192.0, 16384.0,
+	                                     &w, &h, &sx, &sy, &scrolled));
+	CHECK(w == 1800.0 && h == 5176.0);
+	CHECK(sx == 0.0 && sy > 420.4 && sy < 420.6 && scrolled == true);
+
+	/* Clamping to max bounds + un-scrolled threshold */
+	CHECK(egfx_wv_parse_fullpage_metrics("{\"w\":9000,\"h\":20000,\"sx\":0.1,\"sy\":0.2}",
+	                                     1.0, 800.0, 600.0, 8192.0, 16384.0,
+	                                     &w, &h, &sx, &sy, &scrolled));
+	CHECK(w == 8192.0 && h == 16384.0 && scrolled == false);
+
+	/* Fallback dimensions when JSON is absent */
+	CHECK(!egfx_wv_parse_fullpage_metrics(NULL, 1.0, 1024.0, 768.0, 8192.0, 16384.0,
+	                                      &w, &h, &sx, &sy, &scrolled));
+	CHECK(w == 1024.0 && h == 768.0 && scrolled == false);
+
+	double cw = 0.0, ch = 0.0;
+	const char *cdp_layout =
+		"{\"contentSize\":{\"x\":0,\"y\":0,\"width\":1440,\"height\":24000},"
+		"\"cssContentSize\":{\"x\":0,\"y\":0,\"width\":1280,\"height\":4200}}";
+	CHECK(egfx_wv_parse_cdp_box(cdp_layout, "\"cssContentSize\"", 16384.0, &cw, &ch));
+	CHECK(cw == 1280.0 && ch == 4200.0);
+	CHECK(egfx_wv_parse_cdp_box(cdp_layout, "\"contentSize\"", 16384.0, &cw, &ch));
+	CHECK(cw == 1440.0 && ch == 16384.0);
+
+	char rjs[192];
+	egfx_wv_format_scroll_restore_js(12.5, 640.0, rjs, sizeof rjs);
+	CHECK(strstr(rjs, "window.scrollTo") != NULL && strstr(rjs, "640.00") != NULL);
+
+	/* JSON-encoded eval-js decoding (ASCII, escapes, surrogate pair, lone surrogate) */
+	char *d_null = egfx_wv_decode_json_js_result("null");
+	char *d_undef = egfx_wv_decode_json_js_result("undefined");
+	CHECK(d_null && d_null[0] == '\0');
+	CHECK(d_undef && d_undef[0] == '\0');
+	free(d_null);
+	free(d_undef);
+
+	CHECK(egfx_wv_decode_json_js_result("42") == NULL);
+	CHECK(egfx_wv_decode_json_js_result("{\"ok\":true}") == NULL);
+
+	char *d_str = egfx_wv_decode_json_js_result("\"line1\\n\\u4E2D\\uD83D\\uDE00\"");
+	CHECK(d_str != NULL && strcmp(d_str, "line1\n\xE4\xB8\xAD\xF0\x9F\x98\x80") == 0);
+	free(d_str);
+
+	char *d_lone = egfx_wv_decode_json_js_result("\"bad\\uD800tail\"");
+	CHECK(d_lone != NULL && strcmp(d_lone, "bad\xEF\xBF\xBDtail") == 0);
+	free(d_lone);
+
+	/* Base64 PNG magic header decode (`\x89PNG\r\n\x1a\n' -> `iVBORw0KGgo=') */
+	size_t blen = 0;
+	uint8_t *bbytes = egfx_wv_decode_base64(" iVBORw0K\nGgo= ", 14, &blen);
+	CHECK(bbytes != NULL && blen == 8);
+	if (bbytes && blen == 8) {
+		CHECK(bbytes[0] == 0x89 && bbytes[1] == 'P' && bbytes[2] == 'N' && bbytes[3] == 'G');
+		CHECK(bbytes[4] == 0x0D && bbytes[5] == 0x0A && bbytes[6] == 0x1A && bbytes[7] == 0x0A);
+	}
+	free(bbytes);
+}
+
 int
 main (void)
 {
@@ -661,6 +876,10 @@ main (void)
 	test_domain_matching_and_cookie_json();
 	test_scroll_and_checkpoint_bridge();
 	test_inline_nav_url_normalization();
+	test_init_args_parser();
+	test_zoom_and_bg_colors();
+	test_clear_types_and_proxy_parser();
+	test_fullpage_metrics_and_js_b64_decoders();
 
 	printf("test_webview_common: %d passed, %d failed\n", g_passed, g_failed);
 	return g_failed == 0 ? 0 : 1;

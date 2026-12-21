@@ -4060,7 +4060,7 @@ impl KernelDaemon {
         let owner = str_field(&tab, "owner_client", "");
 
         if self.first_gui_client_id(sid).await.is_some() {
-            let fast = crate::bridge::IoScriptBundle::build_fast_call(bus_expr, require_clip);
+            let fast = self.io_bus.scripts.fast_call(bus_expr, require_clip);
             let first = self
                 .call_gui_client(
                     None,
@@ -4093,10 +4093,10 @@ impl KernelDaemon {
                 Err(f) => return Err(f),
             };
 
-            if raw_str == crate::bridge::NEED_IO_BUS_SENTINEL
-                || raw_str == crate::bridge::NEED_CLIP_SENTINEL
-            {
-                let bundle = if require_clip || raw_str == crate::bridge::NEED_CLIP_SENTINEL {
+            let bus_sent = self.io_bus.scripts.io_bus_sentinel();
+            let clip_sent = self.io_bus.scripts.clip_sentinel();
+            if raw_str == bus_sent || raw_str == clip_sent {
+                let bundle = if require_clip || raw_str == clip_sent {
                     self.io_bus.scripts.full_bundle()
                 } else {
                     self.io_bus.scripts.io_bus_only()
