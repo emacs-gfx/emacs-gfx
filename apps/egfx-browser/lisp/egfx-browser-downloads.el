@@ -26,6 +26,10 @@
                   (method &optional params timeout))
 (declare-function egfx-browser-remote-download "egfx-browser-app"
                   (&optional url dest-dir filename host))
+(declare-function egfx-browser--shell-active-p "egfx-browser-shell"
+                  (&optional window))
+(declare-function egfx-browser--toast-egaf-show-download "egfx-browser-shell"
+                  (rec &optional anchor-window))
 
 (defconst egfx-browser--downloads-buffer-name "*Browser Downloads*"
   "Name of the interactive downloads manager buffer.")
@@ -222,7 +226,11 @@
         ('started
          (egfx-browser--notify "Downloading %s..." (if (string-empty-p filename) url filename)))
         ('completed
-         (egfx-browser--notify "Download complete: %s" (if (string-empty-p path) filename path)))
+         (egfx-browser--notify "Download complete: %s" (if (string-empty-p path) filename path))
+         (when (and (fboundp 'egfx-browser--shell-active-p)
+                    (egfx-browser--shell-active-p)
+                    (fboundp 'egfx-browser--toast-egaf-show-download))
+           (egfx-browser--toast-egaf-show-download rec)))
         ('failed
          (egfx-browser--notify "Download failed (%s): %s" filename err))
         ('canceled
@@ -298,7 +306,11 @@
                                  host (if (string-empty-p filename) url filename)))
           ('completed
            (egfx-browser--notify "Remote download complete (%s): %s"
-                                 host (if (string-empty-p rpath) filename rpath)))
+                                 host (if (string-empty-p rpath) filename rpath))
+           (when (and (fboundp 'egfx-browser--shell-active-p)
+                      (egfx-browser--shell-active-p)
+                      (fboundp 'egfx-browser--toast-egaf-show-download))
+             (egfx-browser--toast-egaf-show-download rec)))
           ('failed
            (egfx-browser--notify "Remote download failed on %s (%s): %s"
                                  host filename err))
@@ -397,26 +409,20 @@ Return non-nil when the cancel request was delivered."
       (format "/ssh:%s:%s" (match-string 1 path) (match-string 2 path)))
      (t path))))
 
-(defun egfx-browser-download-open ()
-  "Open the downloaded file on the current line in Emacs (supports remote TRAMP)."
-  (interactive)
-  (let* ((id (tabulated-list-get-id))
-         (rec (and id (egfx-browser--downloads-find id)))
-         (path (and rec (egfx-browser--downloads-tramp-or-local-path rec))))
+(defun egfx-browser--download-open-record (rec)
+  "Open downloaded file for download record plist REC in Emacs."
+  (let ((path (and rec (egfx-browser--downloads-tramp-or-local-path rec))))
     (unless (and (stringp path) (not (string-empty-p path)))
-      (user-error "No downloaded file on this line"))
+      (user-error "No downloaded file path available"))
     (when (and (not (file-remote-p path)) (not (file-exists-p path)))
       (user-error "Downloaded file no longer exists: %s" path))
     (find-file path)))
 
-(defun egfx-browser-download-dired ()
-  "Open Dired on the containing directory of the downloaded file at point."
-  (interactive)
-  (let* ((id (tabulated-list-get-id))
-         (rec (and id (egfx-browser--downloads-find id)))
-         (path (and rec (egfx-browser--downloads-tramp-or-local-path rec))))
+(defun egfx-browser--download-dired-record (rec)
+  "Open Dired on the containing directory of download record plist REC."
+  (let ((path (and rec (egfx-browser--downloads-tramp-or-local-path rec))))
     (unless (and (stringp path) (not (string-empty-p path)))
-      (user-error "No downloaded file on this line"))
+      (user-error "No downloaded file path available"))
     (let ((dir (file-name-directory path)))
       (when (and (not (file-remote-p (or dir "")))
                  (not (and dir (file-directory-p dir))))
@@ -424,6 +430,24 @@ Return non-nil when the cancel request was delivered."
       (dired dir)
       (when (or (file-remote-p path) (file-exists-p path))
         (ignore-errors (dired-goto-file path))))))
+
+(defun egfx-browser-download-open ()
+  "Open the downloaded file on the current line in Emacs (supports remote TRAMP)."
+  (interactive)
+  (let* ((id (tabulated-list-get-id))
+         (rec (and id (egfx-browser--downloads-find id))))
+    (unless rec
+      (user-error "No downloaded file on this line"))
+    (egfx-browser--download-open-record rec)))
+
+(defun egfx-browser-download-dired ()
+  "Open Dired on the containing directory of the downloaded file at point."
+  (interactive)
+  (let* ((id (tabulated-list-get-id))
+         (rec (and id (egfx-browser--downloads-find id))))
+    (unless rec
+      (user-error "No downloaded file on this line"))
+    (egfx-browser--download-dired-record rec)))
 
 (defun egfx-browser-download-to-remote (&optional ask-dir)
   "Redirect or download the entry at point directly onto the remote Browser Server.

@@ -37,12 +37,16 @@ enum {
 	EGFX_GDK_SHIFT_MASK      = 1 << 0,
 	EGFX_GDK_CONTROL_MASK    = 1 << 2,
 	EGFX_GDK_MOD1_MASK       = 1 << 3,
-	EGFX_GDK_KEY_ESCAPE      = 0xff1b,
-	EGFX_GDK_KEY_TAB         = 0xff09,
-	EGFX_GDK_KEY_RETURN      = 0xff0d,
-	EGFX_GDK_KEY_F4          = 0xffc1,
-	EGFX_GDK_KEY_F12         = 0xffc9,
-	EGFX_GDK_KEY_SPACE       = 0x0020,
+	EGFX_GDK_KEY_ESCAPE       = 0xff1b,
+	EGFX_GDK_KEY_TAB          = 0xff09,
+	EGFX_GDK_KEY_ISO_LEFT_TAB = 0xfe20,
+	EGFX_GDK_KEY_RETURN       = 0xff0d,
+	EGFX_GDK_KEY_F4           = 0xffc1,
+	EGFX_GDK_KEY_F5           = 0xffc2,
+	EGFX_GDK_KEY_F11          = 0xffc8,
+	EGFX_GDK_KEY_F12          = 0xffc9,
+	EGFX_GDK_KEY_SPACE        = 0x0020,
+	EGFX_GDK_BUTTON_PRESS     = 4,
 	EGFX_WK_COOKIE_SQLITE    = 1,
 	EGFX_WK_FIND_CASE_INSENS = 1 << 0,
 	EGFX_WK_FIND_BACKWARDS   = 1 << 3,
@@ -88,6 +92,18 @@ typedef struct {
 	uint8_t  group;
 	uint32_t is_modifier : 1;
 } egfx_gdk_event_key_t;
+
+typedef struct {
+	int       type;
+	void     *window;
+	int8_t    send_event;
+	uint32_t  time;
+	double    x;
+	double    y;
+	double   *axes;
+	uint32_t  state;
+	uint32_t  button;
+} egfx_gdk_event_button_t;
 
 typedef struct {
 	uint32_t domain;
@@ -369,6 +385,7 @@ typedef struct {
 	const char *(*wk_get_title)(void *wv);
 	double      (*wk_get_progress)(void *wv);
 	void        (*wk_set_zoom)(void *wv, double zoom);
+	double      (*wk_get_zoom)(void *wv);
 	void       *(*wk_get_find_ctrl)(void *wv);
 	void        (*wk_find_search)(void *fc, const char *text, uint32_t opts, unsigned int max_cnt);
 	void        (*wk_find_next)(void *fc);
@@ -721,6 +738,7 @@ wk_ensure_loaded (void)
 	REQ(wk_get_title, g_wk.lib_wk, NULL, "webkit_web_view_get_title");
 	REQ(wk_get_progress, g_wk.lib_wk, NULL, "webkit_web_view_get_estimated_load_progress");
 	REQ(wk_set_zoom, g_wk.lib_wk, NULL, "webkit_web_view_set_zoom_level");
+	OPT(wk_get_zoom, g_wk.lib_wk, NULL, "webkit_web_view_get_zoom_level");
 	OPT(wk_get_find_ctrl, g_wk.lib_wk, NULL, "webkit_web_view_get_find_controller");
 	OPT(wk_find_search, g_wk.lib_wk, NULL, "webkit_find_controller_search");
 	OPT(wk_find_next, g_wk.lib_wk, NULL, "webkit_find_controller_search_next");
@@ -913,6 +931,11 @@ struct egfx_wv {
 	bool                allow_web_focus;
 	bool                restoring_focus;
 	bool                last_focused;
+	bool                web_editable;
+	bool                web_has_selection;
+	bool                html5_fullscreen;
+	double              pending_zoom;
+	double              last_reported_zoom;
 	bool                muted;
 	bool                playing_audio;
 	bool                inspector_open;
@@ -1720,6 +1743,60 @@ sig_notify_audio (void *obj, void *pspec, void *data)
 }
 
 static void
+sig_notify_zoom (void *obj, void *pspec, void *data)
+{
+	(void) obj; (void) pspec;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed || !wv->webview || !g_wk.wk_get_zoom)
+		return;
+	double zf = g_wk.wk_get_zoom(wv->webview);
+	if (zf <= 0.05)
+		return;
+	double dp = (wv->pending_zoom > 0.0)
+		? (zf > wv->pending_zoom ? zf - wv->pending_zoom : wv->pending_zoom - zf)
+		: 1.0;
+	double dr = (wv->last_reported_zoom > 0.0)
+		? (zf > wv->last_reported_zoom ? zf - wv->last_reported_zoom : wv->last_reported_zoom - zf)
+		: 1.0;
+	wv->last_reported_zoom = zf;
+	if (dp > 0.002 && dr > 0.002 && wv->cbs.on_web_message) {
+		char zmsg[48];
+		snprintf(zmsg, sizeof zmsg, "egfx:zoom:%.4f", zf);
+		wv->cbs.on_web_message(wv->cb_ctx, zmsg);
+	}
+}
+
+static int
+sig_enter_fullscreen (void *obj, void *data)
+{
+	(void) obj;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed)
+		return 0;
+	if (!wv->html5_fullscreen) {
+		wv->html5_fullscreen = true;
+		if (wv->cbs.on_web_message)
+			wv->cbs.on_web_message(wv->cb_ctx, "egfx:fullscreen:1");
+	}
+	return 1;
+}
+
+static int
+sig_leave_fullscreen (void *obj, void *data)
+{
+	(void) obj;
+	egfx_wv_t *wv = (egfx_wv_t *) data;
+	if (!wv || wv->destroyed)
+		return 0;
+	if (wv->html5_fullscreen) {
+		wv->html5_fullscreen = false;
+		if (wv->cbs.on_web_message)
+			wv->cbs.on_web_message(wv->cb_ctx, "egfx:fullscreen:0");
+	}
+	return 1;
+}
+
+static void
 sig_script_message (void *ucm, void *js_res, void *data)
 {
 	(void) ucm;
@@ -1764,6 +1841,11 @@ sig_script_message (void *ucm, void *js_res, void *data)
 	case EGFX_WV_MSG_MALFORMED:
 		break;
 	case EGFX_WV_MSG_STATE:
+		wv->web_editable = parsed.as.state.editable;
+		wv->web_has_selection = parsed.as.state.selection;
+		if (wv->cbs.on_web_message)
+			wv->cbs.on_web_message(wv->cb_ctx, msg);
+		break;
 	case EGFX_WV_MSG_CUSTOM:
 		if (wv->cbs.on_web_message)
 			wv->cbs.on_web_message(wv->cb_ctx, msg);
@@ -1782,6 +1864,10 @@ sig_load_changed (void *obj, int load_event, void *data)
 	/* Main-frame only: 0=STARTED, 1=REDIRECTED, 2=COMMITTED. */
 	if (load_event != 0 && load_event != 1 && load_event != 2)
 		return;
+	if (load_event == 0) {
+		wv->web_editable = false;
+		wv->web_has_selection = false;
+	}
 	if (load_event == 0 || load_event == 2)
 		wv->dom_caret_valid = false;
 	const char *uri = g_wk.wk_get_uri(wv->webview);
@@ -2443,12 +2529,24 @@ sig_create_new_window (void *obj, void *nav_action, void *data)
 }
 
 static int
-sig_button_press (void *widget, void *ev, void *data)
+sig_button_press (void *widget, void *raw_ev, void *data)
 {
-	(void) widget; (void) ev;
+	(void) widget;
 	egfx_wv_t *wv = (egfx_wv_t *) data;
-	if (wv && !wv->destroyed)
-		wv->allow_web_focus = true;
+	egfx_gdk_event_button_t *ev = (egfx_gdk_event_button_t *) raw_ev;
+	if (!wv || wv->destroyed)
+		return 0;
+	if (ev && ev->type == EGFX_GDK_BUTTON_PRESS) {
+		if (ev->button == 8 && wv->cbs.on_web_message) {
+			wv->cbs.on_web_message(wv->cb_ctx, "egfx:nav-btn:back");
+			return 1;
+		}
+		if (ev->button == 9 && wv->cbs.on_web_message) {
+			wv->cbs.on_web_message(wv->cb_ctx, "egfx:nav-btn:forward");
+			return 1;
+		}
+	}
+	wv->allow_web_focus = true;
 	return 0;
 }
 
@@ -2483,6 +2581,8 @@ sig_focus_out (void *widget, void *ev, void *data)
 	if (!wv || wv->destroyed)
 		return 0;
 	wv->allow_web_focus = false;
+	wv->web_editable = false;
+	wv->web_has_selection = false;
 	if (wv->last_focused) {
 		wv->last_focused = false;
 		if (wv->cbs.on_focus_changed)
@@ -2505,12 +2605,27 @@ sig_key_press (void *widget, void *raw_ev, void *data)
 		egfx_wv_open_devtools(wv, false);
 		return 1;
 	}
+	if (ev->keyval == EGFX_GDK_KEY_F5
+	    && (mods == 0 || mods == EGFX_GDK_CONTROL_MASK)) {
+		if (mods == EGFX_GDK_CONTROL_MASK || has_shift)
+			egfx_wv_reload_bypass_cache(wv);
+		else
+			egfx_wv_reload(wv);
+		return 1;
+	}
 	if (mods == EGFX_GDK_CONTROL_MASK && has_shift
 	    && (ev->keyval == 'i' || ev->keyval == 'I')) {
 		egfx_wv_open_devtools(wv, false);
 		return 1;
 	}
 	if (ev->keyval == EGFX_GDK_KEY_ESCAPE && mods == 0) {
+		if (wv->html5_fullscreen) {
+			egfx_wv_eval_js(
+				wv, 0,
+				"(function(){try{if(document.exitFullscreen)document.exitFullscreen();"
+				"else if(document.webkitExitFullscreen)document.webkitExitFullscreen();}catch(e){}})();");
+			return 1;
+		}
 		wv->allow_web_focus = false;
 		egfx_wv_eval_js(wv, 0, egfx_wv_escape_active_js(true));
 		lx_restore_emacs_focus(wv);
@@ -2523,7 +2638,9 @@ sig_key_press (void *widget, void *raw_ev, void *data)
 		return 1;
 	}
 	bool forward = false;
-	if (mods == EGFX_GDK_MOD1_MASK) {
+	if (ev->keyval == EGFX_GDK_KEY_F11 && mods == 0 && !has_shift) {
+		forward = true;
+	} else if (mods == EGFX_GDK_MOD1_MASK) {
 		if (ev->keyval != EGFX_GDK_KEY_F4
 		    && ev->keyval != EGFX_GDK_KEY_TAB
 		    && ev->keyval != EGFX_GDK_KEY_SPACE
@@ -2534,7 +2651,22 @@ sig_key_press (void *widget, void *raw_ev, void *data)
 		uint32_t k = ev->keyval;
 		if (k >= 'A' && k <= 'Z')
 			k = k - 'A' + 'a';
-		if (k != 'c' && k != 'v' && k != 'x' && k != 'a' && k != 'z' && k != 'y')
+		bool is_tab = (k == EGFX_GDK_KEY_TAB || k == EGFX_GDK_KEY_ISO_LEFT_TAB);
+		bool keep_in_web = false;
+		if (wv->web_editable) {
+			if (is_tab)
+				keep_in_web = false;
+			else if ((k == 'x' || k == 'c') && !has_shift)
+				keep_in_web = wv->web_has_selection;
+			else
+				keep_in_web = true;
+		} else {
+			if (k == 'c' && !has_shift)
+				keep_in_web = wv->web_has_selection;
+			else if (has_shift && (k == 'i' || k == 'j'))
+				keep_in_web = true;
+		}
+		if (!keep_in_web)
 			forward = true;
 	}
 	if (forward && g_wk.gtk_widget_event && wv->gtk_box) {
@@ -3016,6 +3148,12 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 	                           (void *) sig_notify_audio, wv, NULL, 0);
 	g_wk.g_signal_connect_data(wv->webview, "notify::is-muted",
 	                           (void *) sig_notify_audio, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "notify::zoom-level",
+	                           (void *) sig_notify_zoom, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "enter-fullscreen",
+	                           (void *) sig_enter_fullscreen, wv, NULL, 0);
+	g_wk.g_signal_connect_data(wv->webview, "leave-fullscreen",
+	                           (void *) sig_leave_fullscreen, wv, NULL, 0);
 	g_wk.g_signal_connect_data(wv->webview, "create",
 	                           (void *) sig_create_new_window, wv, NULL, 0);
 	g_wk.g_signal_connect_data(wv->webview, "load-changed",
@@ -3248,6 +3386,8 @@ bool egfx_wv_set_zoom (egfx_wv_t *wv, double zoom)
 		return false;
 	if (zoom < 0.25) zoom = 0.25;
 	if (zoom > 5.0)  zoom = 5.0;
+	wv->pending_zoom = zoom;
+	wv->last_reported_zoom = zoom;
 	g_wk.wk_set_zoom(wv->webview, zoom);
 	if (wv->dom_caret_valid)
 		egfx_wv_eval_js(wv, 0, "if(window.__egfxBridge&&window.__egfxBridge.syncCaret)window.__egfxBridge.syncCaret();");

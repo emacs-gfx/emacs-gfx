@@ -1256,22 +1256,25 @@ struct egfx_wv {
 	bool                       focused;
 	bool                       web_editable;
 	bool                       web_has_selection;
+	bool                       html5_fullscreen;
 	bool                       muted;
 	bool                       playing_audio;
 	bool                       pending_devtools;
 	bool                       destroyed;
 	int                        init_scripts_inflight;
 	double                     pending_zoom;
+	double                     last_reported_zoom;
 	char                      *pending_url;
 	char                      *pending_html;
 	int                        last_w;
 	int                        last_h;
 	WNDPROC                    prev_wndproc;
 	ULONGLONG                  last_click_tick;
+	ULONGLONG                  last_xbtn_tick;
 
 	wv2_handler_env_t         *h_env;
 	wv2_handler_ctrl_t        *h_ctrl;
-	wv2_handler_ev_t          *h_evs[28];
+	wv2_handler_ev_t          *h_evs[32];
 	int                        h_ev_count;
 	void                      *doc_pip;
 	void                      *popups;
@@ -1565,8 +1568,10 @@ enum {
 	EV_DL_START    = 14,
 	EV_MUTED_CHG   = 15,
 	EV_AUDIO_CHG   = 16,
-	EV_BASIC_AUTH  = 17,
-	EV_WEB_RES_REQ = 18
+	EV_BASIC_AUTH     = 17,
+	EV_WEB_RES_REQ    = 18,
+	EV_FULLSCREEN_CHG = 19,
+	EV_ZOOM_CHG       = 20
 };
 
 static void
@@ -1881,6 +1886,15 @@ ev_invoke (void *self, void *sender, void *args)
 		wv->loading = true;
 		wv->web_editable = false;
 		wv->web_has_selection = false;
+		if (wv->html5_fullscreen && wv->view) {
+			BOOL fs = FALSE;
+			wv->view->lpVtbl->get_ContainsFullScreenElement(wv->view, &fs);
+			if (!fs) {
+				wv->html5_fullscreen = false;
+				if (wv->cbs.on_web_message)
+					wv->cbs.on_web_message(wv->cb_ctx, "egfx:fullscreen:0");
+			}
+		}
 		char *target_uri = NULL;
 		if (args) {
 			ICoreWebView2NavigationStartingEventArgs *ea =
@@ -2254,6 +2268,38 @@ ev_invoke (void *self, void *sender, void *args)
 	case EV_AUDIO_CHG:
 		wv2_emit_audio(wv);
 		break;
+	case EV_FULLSCREEN_CHG:
+		if (wv->view) {
+			BOOL fs = FALSE;
+			wv->view->lpVtbl->get_ContainsFullScreenElement(wv->view, &fs);
+			bool now_fs = (fs != FALSE);
+			if (now_fs != wv->html5_fullscreen) {
+				wv->html5_fullscreen = now_fs;
+				if (wv->cbs.on_web_message)
+					wv->cbs.on_web_message(
+						wv->cb_ctx, now_fs ? "egfx:fullscreen:1" : "egfx:fullscreen:0");
+			}
+		}
+		break;
+	case EV_ZOOM_CHG:
+		if (wv->ctrl) {
+			double zf = 1.0;
+			if (SUCCEEDED(wv->ctrl->lpVtbl->get_ZoomFactor(wv->ctrl, &zf)) && zf > 0.05) {
+				double dp = (wv->pending_zoom > 0.0)
+					? (zf > wv->pending_zoom ? zf - wv->pending_zoom : wv->pending_zoom - zf)
+					: 1.0;
+				double dr = (wv->last_reported_zoom > 0.0)
+					? (zf > wv->last_reported_zoom ? zf - wv->last_reported_zoom : wv->last_reported_zoom - zf)
+					: 1.0;
+				wv->last_reported_zoom = zf;
+				if (dp > 0.002 && dr > 0.002 && wv->cbs.on_web_message) {
+					char zmsg[48];
+					snprintf(zmsg, sizeof zmsg, "egfx:zoom:%.4f", zf);
+					wv->cbs.on_web_message(wv->cb_ctx, zmsg);
+				}
+			}
+		}
+		break;
 	case EV_WEB_RES_REQ:
 		if (args && wv->ruleset.pattern_count > 0 && wv->env) {
 			ICoreWebView2WebResourceRequestedEventArgs *ea =
@@ -2302,11 +2348,25 @@ ev_invoke (void *self, void *sender, void *args)
 					break;
 				bool is_esc = (kind == 0 && vk == VK_ESCAPE && !ctrl && !alt && !shift);
 				bool is_cg  = (kind == 0 && vk == 'G' && ctrl && !alt && !shift);
+				if (is_esc && wv->html5_fullscreen) {
+					ea->lpVtbl->put_Handled(ea, TRUE);
+					egfx_wv_eval_js(
+						wv, 0,
+						"(function(){try{if(document.exitFullscreen)document.exitFullscreen();"
+						"else if(document.webkitExitFullscreen)document.webkitExitFullscreen();}catch(e){}})();");
+					break;
+				}
 				if (is_esc || is_cg) {
 					ea->lpVtbl->put_Handled(ea, TRUE);
 					wv->allow_web_focus = false;
 					egfx_wv_eval_js(wv, 0, egfx_wv_escape_active_js(is_esc));
 					wv2_focus_parent(wv);
+					break;
+				}
+				if (kind == 0 && vk == VK_F11 && !ctrl && !alt && !shift) {
+					ea->lpVtbl->put_Handled(ea, TRUE);
+					wv->allow_web_focus = false;
+					wv2_forward_key_to_parent(wv, kind, vk, lp, false, false, false);
 					break;
 				}
 				if (ctrl && alt)
@@ -2322,16 +2382,21 @@ ev_invoke (void *self, void *sender, void *args)
 				}
 				if (ctrl && !alt) {
 					bool keep_in_web = false;
-					if (vk == 'C' && !shift)
-						keep_in_web = wv->web_has_selection;
-					else if (vk == 'X' && !shift)
-						keep_in_web = wv->web_editable && wv->web_has_selection;
-					else if ((vk == 'V' || vk == 'A') && !shift)
-						keep_in_web = wv->web_editable;
-					else if (vk == 'Z' || vk == 'Y')
-						keep_in_web = wv->web_editable;
-					else if (shift && (vk == 'I' || vk == 'J'))
-						keep_in_web = true;
+					if (wv->web_editable) {
+						if (vk == VK_TAB)
+							keep_in_web = false;
+						else if ((vk == 'X' || vk == 'C') && !shift)
+							keep_in_web = wv->web_has_selection;
+						else
+							keep_in_web = true;
+					} else {
+						if (vk == 'C' && !shift)
+							keep_in_web = wv->web_has_selection;
+						else if (vk == VK_F5)
+							keep_in_web = true;
+						else if (shift && (vk == 'I' || vk == 'J'))
+							keep_in_web = true;
+					}
 					if (!keep_in_web) {
 						ea->lpVtbl->put_Handled(ea, TRUE);
 						wv->allow_web_focus = false;
@@ -3289,7 +3354,7 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 		wv2_handler_ev_t *_eh = wv2_make_ev_handler(wv, kind); \
 		if (_eh) {                                             \
 			HRESULT _rhr = (iface)->lpVtbl->method((iface), _eh, &tok); \
-			if (SUCCEEDED(_rhr) && wv->h_ev_count < 28)    \
+			if (SUCCEEDED(_rhr) && wv->h_ev_count < 32)    \
 				wv->h_evs[wv->h_ev_count++] = _eh;     \
 			else {                                         \
 				_eh->wv = NULL;                        \
@@ -3301,6 +3366,7 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 	WV2_REG(ctrl, add_GotFocus, EV_GOT_FOCUS);
 	WV2_REG(ctrl, add_LostFocus, EV_LOST_FOC);
 	WV2_REG(ctrl, add_AcceleratorKeyPressed, EV_ACCEL_KEY);
+	WV2_REG(ctrl, add_ZoomFactorChanged, EV_ZOOM_CHG);
 
 	if (wv->view) {
 		ICoreWebView2Settings *settings = NULL;
@@ -3341,6 +3407,7 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 		WV2_REG(wv->view, add_ProcessFailed, EV_PROC_FAIL);
 		WV2_REG(wv->view, add_ScriptDialogOpening, EV_SCRIPT_DLG);
 		WV2_REG(wv->view, add_PermissionRequested, EV_PERM_REQ);
+		WV2_REG(wv->view, add_ContainsFullScreenElementChanged, EV_FULLSCREEN_CHG);
 
 		void *qi_out = NULL;
 		if (SUCCEEDED(wv->view->lpVtbl->QueryInterface(wv->view, &WV2_IID_ICoreWebView2_4, &qi_out)) && qi_out) {
@@ -3701,6 +3768,29 @@ wv2_ensure_sta_thread (void)
 	return hr;
 }
 
+static void
+wv2_handle_xbutton (egfx_wv_t *wv, WORD xbtn)
+{
+	if (!wv || wv->destroyed || !wv->view || !wv->cbs.on_web_message)
+		return;
+	if (xbtn != 1 /* XBUTTON1 */ && xbtn != 2 /* XBUTTON2 */)
+		return;
+	ULONGLONG now = GetTickCount64();
+	if (wv->last_xbtn_tick != 0 && (now - wv->last_xbtn_tick) < 80ULL)
+		return;
+	wv->last_xbtn_tick = now;
+	BOOL can = FALSE;
+	if (xbtn == 1) {
+		wv->view->lpVtbl->get_CanGoBack(wv->view, &can);
+		if (!can)
+			wv->cbs.on_web_message(wv->cb_ctx, "egfx:nav-btn:back");
+	} else {
+		wv->view->lpVtbl->get_CanGoForward(wv->view, &can);
+		if (!can)
+			wv->cbs.on_web_message(wv->cb_ctx, "egfx:nav-btn:forward");
+	}
+}
+
 static LRESULT CALLBACK
 wv2_container_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -3714,12 +3804,17 @@ wv2_container_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			    || ev == WM_MBUTTONDOWN || ev == WM_XBUTTONDOWN
 			    || ev == 0x0246 /* WM_POINTERDOWN */)
 				wv->last_click_tick = GetTickCount64();
+			if (ev == WM_XBUTTONDOWN)
+				wv2_handle_xbutton(wv, HIWORD(wp));
 			break;
 		}
+		case WM_XBUTTONDOWN:
+			wv->last_click_tick = GetTickCount64();
+			wv2_handle_xbutton(wv, HIWORD(wp));
+			break;
 		case WM_LBUTTONDOWN:
 		case WM_RBUTTONDOWN:
 		case WM_MBUTTONDOWN:
-		case WM_XBUTTONDOWN:
 		case WM_MOUSEACTIVATE:
 		case 0x0246: /* WM_POINTERDOWN */
 			wv->last_click_tick = GetTickCount64();
@@ -4151,6 +4246,7 @@ bool egfx_wv_set_zoom (egfx_wv_t *wv, double zoom)
 	if (zoom < 0.25) zoom = 0.25;
 	if (zoom > 5.0)  zoom = 5.0;
 	wv->pending_zoom = zoom;
+	wv->last_reported_zoom = zoom;
 	if (!wv->ctrl) return true;
 	return SUCCEEDED(wv->ctrl->lpVtbl->put_ZoomFactor(wv->ctrl, zoom));
 }
@@ -5353,10 +5449,9 @@ egfx_wv_screenshot_scaled (egfx_wv_t *wv, int64_t req_id, const char *path,
 	return egfx_wv_screenshot(wv, req_id, path, full_page);
 }
 
-bool
-egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_page)
+static bool
+wv2_capture_preview_png (egfx_wv_t *wv, int64_t req_id, const char *path)
 {
-	(void) full_page;
 	if (!wv || wv->destroyed || !wv->view || !path || !path[0])
 		return false;
 	wchar_t *wpath = utf8_to_wide(path);
@@ -5384,6 +5479,211 @@ egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_p
 	hr = wv->view->lpVtbl->CapturePreview(wv->view, 0, stream, h);
 	h->lpVtbl->Release(h);
 	return SUCCEEDED(hr);
+}
+
+static int
+wv2_b64_val (unsigned char c)
+{
+	if (c >= 'A' && c <= 'Z') return c - 'A';
+	if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+	if (c >= '0' && c <= '9') return c - '0' + 52;
+	if (c == '+' || c == '-') return 62;
+	if (c == '/' || c == '_') return 63;
+	return -1;
+}
+
+static bool
+wv2_write_b64_png_file (const char *path, const char *b64_start, size_t b64_len)
+{
+	if (!path || !path[0] || !b64_start || b64_len < 16)
+		return false;
+	size_t cap = (b64_len / 4 + 2) * 3;
+	uint8_t *out = malloc(cap);
+	if (!out)
+		return false;
+	size_t o = 0;
+	uint32_t acc = 0;
+	int bits = 0;
+	for (size_t i = 0; i < b64_len; i++) {
+		unsigned char c = (unsigned char) b64_start[i];
+		if (c == '=')
+			break;
+		int v = wv2_b64_val(c);
+		if (v < 0)
+			continue;
+		acc = (acc << 6) | (uint32_t) v;
+		bits += 6;
+		if (bits >= 8) {
+			bits -= 8;
+			out[o++] = (uint8_t) ((acc >> bits) & 0xFFu);
+		}
+	}
+	bool ok = false;
+	if (o >= 8 && out[0] == 0x89 && out[1] == 'P' && out[2] == 'N' && out[3] == 'G') {
+		wchar_t *wpath = utf8_to_wide(path);
+		if (wpath) {
+			FILE *fp = _wfopen(wpath, L"wb");
+			if (fp) {
+				ok = (fwrite(out, 1, o, fp) == o);
+				if (fclose(fp) != 0)
+					ok = false;
+			}
+			free(wpath);
+		}
+	}
+	free(out);
+	return ok;
+}
+
+static bool
+wv2_json_extract_box (const char *json, const char *key, double *out_w, double *out_h)
+{
+	if (!json || !key)
+		return false;
+	const char *sec = strstr(json, key);
+	if (!sec)
+		return false;
+	const char *brace = strchr(sec, '{');
+	const char *endb = brace ? strchr(brace, '}') : NULL;
+	if (!brace || !endb)
+		return false;
+	double w = 0.0, h = 0.0;
+	const char *pw = strstr(brace, "\"width\":");
+	const char *ph = strstr(brace, "\"height\":");
+	if (!pw || pw >= endb || !ph || ph >= endb)
+		return false;
+	w = strtod(pw + 8, NULL);
+	h = strtod(ph + 9, NULL);
+	if (!(w > 0.0 && h > 0.0))
+		return false;
+	if (w > 16384.0) w = 16384.0;
+	if (h > 16384.0) h = 16384.0;
+	*out_w = w;
+	*out_h = h;
+	return true;
+}
+
+typedef struct {
+	const wv2_script_id_vtbl_t *lpVtbl;
+	LONG                        ref;
+	egfx_wv_t                  *wv;
+	int64_t                     req_id;
+	char                       *path;
+	bool                        stage_capture;
+} wv2_handler_cdp_snap_t;
+
+static ULONG STDMETHODCALLTYPE
+wv2_cdp_snap_release (void *self)
+{
+	wv2_handler_cdp_snap_t *h = (wv2_handler_cdp_snap_t *) self;
+	LONG r = InterlockedDecrement(&h->ref);
+	if (r == 0) {
+		free(h->path);
+		free(h);
+	}
+	return (ULONG) r;
+}
+
+static HRESULT STDMETHODCALLTYPE wv2_cdp_snap_invoke (void *self, HRESULT hr, LPCWSTR json_w);
+
+static const wv2_script_id_vtbl_t g_cdp_snap_vtbl = {
+	gen_qi, gen_addref, wv2_cdp_snap_release, wv2_cdp_snap_invoke
+};
+
+static HRESULT STDMETHODCALLTYPE
+wv2_cdp_snap_invoke (void *self, HRESULT hr, LPCWSTR json_w)
+{
+	wv2_handler_cdp_snap_t *h = (wv2_handler_cdp_snap_t *) self;
+	egfx_wv_t *wv = h->wv;
+	if (!wv2_is_live(wv) || !wv->view)
+		return S_OK;
+	char *json = (SUCCEEDED(hr) && json_w) ? wide_to_utf8(json_w) : NULL;
+	if (!h->stage_capture) {
+		double cw = 0.0, ch = 0.0;
+		bool got_box = json && (wv2_json_extract_box(json, "\"cssContentSize\"", &cw, &ch)
+		                        || wv2_json_extract_box(json, "\"contentSize\"", &cw, &ch));
+		free(json);
+		char pbuf[256];
+		if (got_box) {
+			snprintf(pbuf, sizeof pbuf,
+			         "{\"format\":\"png\",\"fromSurface\":true,\"captureBeyondViewport\":true,"
+			         "\"clip\":{\"x\":0,\"y\":0,\"width\":%.0f,\"height\":%.0f,\"scale\":1}}",
+			         cw, ch);
+		} else {
+			snprintf(pbuf, sizeof pbuf,
+			         "{\"format\":\"png\",\"fromSurface\":true,\"captureBeyondViewport\":true}");
+		}
+		wchar_t *wparams = utf8_to_wide(pbuf);
+		wv2_handler_cdp_snap_t *h2 = wparams ? calloc(1, sizeof *h2) : NULL;
+		if (h2) {
+			h2->lpVtbl = &g_cdp_snap_vtbl;
+			h2->ref = 1;
+			h2->wv = wv;
+			h2->req_id = h->req_id;
+			h2->path = wv2_strdup(h->path ? h->path : "");
+			h2->stage_capture = true;
+			HRESULT chr = wv->view->lpVtbl->CallDevToolsProtocolMethod(
+				wv->view, L"Page.captureScreenshot", wparams, h2);
+			h2->lpVtbl->Release(h2);
+			free(wparams);
+			if (SUCCEEDED(chr))
+				return S_OK;
+		} else {
+			free(wparams);
+		}
+		if (!wv2_capture_preview_png(wv, h->req_id, h->path) && wv->cbs.on_export_result) {
+			wv->cbs.on_export_result(wv->cb_ctx, h->req_id, false, "screenshot",
+			                         h->path ? h->path : "", "Full-page capture failed");
+		}
+		return S_OK;
+	}
+
+	bool wrote = false;
+	if (json) {
+		const char *dp = strstr(json, "\"data\":\"");
+		if (dp) {
+			dp += 8;
+			const char *ep = strchr(dp, '"');
+			if (ep && ep > dp)
+				wrote = wv2_write_b64_png_file(h->path, dp, (size_t) (ep - dp));
+		}
+		free(json);
+	}
+	if (wrote) {
+		if (wv->cbs.on_export_result)
+			wv->cbs.on_export_result(wv->cb_ctx, h->req_id, true,
+			                         "screenshot", h->path ? h->path : "", "");
+		return S_OK;
+	}
+	if (!wv2_capture_preview_png(wv, h->req_id, h->path) && wv->cbs.on_export_result) {
+		wv->cbs.on_export_result(wv->cb_ctx, h->req_id, false, "screenshot",
+		                         h->path ? h->path : "", "Full-page capture failed");
+	}
+	return S_OK;
+}
+
+bool
+egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_page)
+{
+	if (!wv || wv->destroyed || !wv->view || !path || !path[0])
+		return false;
+	if (full_page) {
+		wv2_handler_cdp_snap_t *h = calloc(1, sizeof *h);
+		if (h) {
+			h->lpVtbl = &g_cdp_snap_vtbl;
+			h->ref = 1;
+			h->wv = wv;
+			h->req_id = req_id;
+			h->path = wv2_strdup(path);
+			h->stage_capture = false;
+			HRESULT hr = wv->view->lpVtbl->CallDevToolsProtocolMethod(
+				wv->view, L"Page.getLayoutMetrics", L"{}", h);
+			h->lpVtbl->Release(h);
+			if (SUCCEEDED(hr))
+				return true;
+		}
+	}
+	return wv2_capture_preview_png(wv, req_id, path);
 }
 
 int

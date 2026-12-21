@@ -81,7 +81,7 @@ When nil, interactive global changes apply to the current Emacs session only."
     ("font-cjk"         egfx-browser-font-cjk         string  nil "CJK body font")
     ("font-mono-latin"  egfx-browser-font-mono-latin  string  nil "Latin mono font")
     ("font-mono-cjk"    egfx-browser-font-mono-cjk    string  nil "CJK mono font")
-    ("chrome-layout"    egfx-browser-chrome-layout    symbol  (topbar sidebar minimal) "Chrome layout")
+    ("chrome-layout"    egfx-browser-chrome-layout    symbol  (topbar classic sidebar minimal) "Chrome layout")
     ("tab-style"        egfx-browser-tab-style        symbol  (compact fixed sidebar popover none) "Legacy tab UI style")
     ("adblock-enabled"  egfx-browser-adblock-enabled  boolean nil "Global adblock")
     ("active-profile"   egfx-browser-active-profile   profile nil "Active profile")

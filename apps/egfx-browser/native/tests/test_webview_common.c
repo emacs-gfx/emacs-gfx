@@ -213,6 +213,11 @@ test_parse_custom_and_null (void)
 	CHECK(egfx_wv_parse_web_message("egfx:open-bg:https://a.test", &m) == EGFX_WV_MSG_CUSTOM);
 	CHECK(egfx_wv_parse_web_message("egfx:console:warn:msg", &m) == EGFX_WV_MSG_CUSTOM);
 	CHECK(egfx_wv_parse_web_message("egfx:hints:cancel", &m) == EGFX_WV_MSG_CUSTOM);
+	CHECK(egfx_wv_parse_web_message("egfx:fullscreen:1", &m) == EGFX_WV_MSG_CUSTOM);
+	CHECK(egfx_wv_parse_web_message("egfx:fullscreen:0", &m) == EGFX_WV_MSG_CUSTOM);
+	CHECK(egfx_wv_parse_web_message("egfx:zoom:1.2500", &m) == EGFX_WV_MSG_CUSTOM);
+	CHECK(egfx_wv_parse_web_message("egfx:nav-btn:back", &m) == EGFX_WV_MSG_CUSTOM);
+	CHECK(egfx_wv_parse_web_message("egfx:nav-btn:forward", &m) == EGFX_WV_MSG_CUSTOM);
 	CHECK(egfx_wv_parse_web_message("egfx:find:1:2:5", NULL) == EGFX_WV_MSG_FIND);
 }
 
@@ -282,6 +287,11 @@ test_bootstrap_js (void)
 	CHECK(strstr(js, "escapeActive:escapeActive") != NULL);
 	CHECK(strstr(js, "markUserAct:markUser") != NULL);
 	CHECK(strstr(js, "focusVisible:true") != NULL);
+	/* Media player & fullscreen widget focus retention */
+	CHECK(strstr(js, "function isFullscreenActive(") != NULL);
+	CHECK(strstr(js, "function mediaPlayerOf(") != NULL);
+	CHECK(strstr(js, "function activeMediaWidget(") != NULL);
+	CHECK(strstr(js, "fullscreenchange") != NULL);
 	/* Scroll-gated hover preview & fast scroll-target metrics */
 	CHECK(strstr(js, "function flushHoverIpc(") != NULL);
 	CHECK(strstr(js, "lastScrollAt") != NULL);

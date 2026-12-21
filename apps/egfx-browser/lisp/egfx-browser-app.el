@@ -1710,6 +1710,29 @@ When ON-ABORT is non-nil, calls it if FN exits abnormally before responding."
       (egfx-browser--call egfx-browser--canvas 'permission-respond req-id t))
      ((eq egfx-browser-permission-policy 'deny)
       (egfx-browser--call egfx-browser--canvas 'permission-respond req-id nil))
+     ((and (fboundp 'egfx-browser--shell-active-p)
+           (egfx-browser--shell-active-p)
+           (fboundp 'egfx-browser--toast-egaf-show-permission))
+      (let ((answered nil)
+            (is-priv egfx-browser--private))
+        (egfx-browser--toast-egaf-show-permission
+         origin kind is-priv
+         (lambda (action)
+           (unless answered
+             (setq answered t)
+             (when (buffer-live-p buf)
+               (with-current-buffer buf
+                 (let ((allow-p (memq action '(allow always-allow))))
+                   (unless is-priv
+                     (cond
+                      ((eq action 'always-allow)
+                       (egfx-browser--store-permission-set origin kind 'allow))
+                      ((eq action 'always-deny)
+                       (egfx-browser--store-permission-set origin kind 'deny))))
+                   (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
+                     (egfx-browser--call egfx-browser--canvas 'permission-respond
+                                         req-id (and allow-p t))))))))
+         (get-buffer-window buf t))))
      (t
       (egfx-browser--defer-interactive
        buf
@@ -2258,6 +2281,18 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
     (egfx-browser--handle-pip-message (substring msg 9)))
    ((string= msg "egfx:need-darkreader")
     (egfx-browser--inject-darkreader-live (current-buffer)))
+   ((string= msg "egfx:fullscreen:1")
+    (egfx-browser--set-fullscreen t t))
+   ((string= msg "egfx:fullscreen:0")
+    (egfx-browser--set-fullscreen nil t))
+   ((string= msg "egfx:nav-btn:back")
+    (egfx-browser-back))
+   ((string= msg "egfx:nav-btn:forward")
+    (egfx-browser-forward))
+   ((string-prefix-p "egfx:zoom:" msg)
+    (let ((z (string-to-number (substring msg 10))))
+      (when (and (numberp z) (> z 0.05))
+        (egfx-browser--sync-external-zoom z))))
    ((string-prefix-p "egfx:open-bg:" msg)
     (let ((u (substring msg 13)))
       (when (not (string-empty-p u))
@@ -2746,7 +2781,19 @@ reserved for native focus release and cannot be bound here."
     (define-key map (kbd "L") #'egfx-browser-tab-history)
     (define-key map (kbd "M-<left>") #'egfx-browser-back)
     (define-key map (kbd "M-<right>") #'egfx-browser-forward)
+    (define-key map (kbd "<mouse-8>") #'egfx-browser-back)
+    (define-key map (kbd "<mouse-9>") #'egfx-browser-forward)
+    (define-key map (kbd "<XF86Back>") #'egfx-browser-back)
+    (define-key map (kbd "<XF86Forward>") #'egfx-browser-forward)
+    (when (eq system-type 'windows-nt)
+      (define-key map (kbd "<mouse-4>") #'egfx-browser-back)
+      (define-key map (kbd "<mouse-5>") #'egfx-browser-forward))
     (define-key map (kbd "g") #'egfx-browser-reload)
+    (define-key map (kbd "<f5>") #'egfx-browser-reload)
+    (define-key map (kbd "C-<f5>") (lambda () (interactive) (egfx-browser-reload t)))
+    (define-key map (kbd "S-<f5>") (lambda () (interactive) (egfx-browser-reload t)))
+    (define-key map (kbd "<f6>") #'egfx-browser-inline-edit-url)
+    (define-key map (kbd "<f11>") #'egfx-browser-toggle-fullscreen)
     (define-key map (kbd "S") #'egfx-browser-stop)
     (define-key map (kbd "[ [") #'egfx-browser-prev-page)
     (define-key map (kbd "] ]") #'egfx-browser-next-page)
@@ -2920,7 +2967,19 @@ reserved for native focus release and cannot be bound here."
     (define-key map (kbd "L") #'egfx-browser-forward)
     (define-key map (kbd "M-<left>") #'egfx-browser-back)
     (define-key map (kbd "M-<right>") #'egfx-browser-forward)
+    (define-key map (kbd "<mouse-8>") #'egfx-browser-back)
+    (define-key map (kbd "<mouse-9>") #'egfx-browser-forward)
+    (define-key map (kbd "<XF86Back>") #'egfx-browser-back)
+    (define-key map (kbd "<XF86Forward>") #'egfx-browser-forward)
+    (when (eq system-type 'windows-nt)
+      (define-key map (kbd "<mouse-4>") #'egfx-browser-back)
+      (define-key map (kbd "<mouse-5>") #'egfx-browser-forward))
     (define-key map (kbd "r") #'egfx-browser-reload)
+    (define-key map (kbd "<f5>") #'egfx-browser-reload)
+    (define-key map (kbd "C-<f5>") (lambda () (interactive) (egfx-browser-reload t)))
+    (define-key map (kbd "S-<f5>") (lambda () (interactive) (egfx-browser-reload t)))
+    (define-key map (kbd "<f6>") #'egfx-browser-inline-edit-url)
+    (define-key map (kbd "<f11>") #'egfx-browser-toggle-fullscreen)
     (define-key map (kbd "S") #'egfx-browser-stop)
     (define-key map (kbd "g e") #'egfx-browser-edit-url)
     (define-key map (kbd "g u") #'egfx-browser-url-up)
@@ -3966,6 +4025,8 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
                            (null egfx-browser--canvas)
                            (not egfx-browser--manual-suspend-visible))
                   (egfx-browser--mount-in-window buf w)))))))
+      (when (fboundp 'egfx-browser--shell-sync-window-mode-lines)
+        (egfx-browser--shell-sync-window-mode-lines))
       (when (fboundp 'egfx-browser--shell-sync)
         (egfx-browser--shell-sync))
       (when (egfx-browser--sidebar-open-p)
@@ -4052,10 +4113,19 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
         egfx-browser--pending-load nil
         egfx-browser--suspended nil)
   (unless (egfx-browser--all-buffers t)
+    (dolist (fr (frame-list))
+      (when (and (frame-live-p fr)
+                 (plist-get (frame-parameter fr 'egfx-browser-fullscreen-state) :active))
+        (let ((prev (plist-get (frame-parameter fr 'egfx-browser-fullscreen-state) :prev-fs)))
+          (set-frame-parameter fr 'egfx-browser-fullscreen-state nil)
+          (unless noninteractive
+            (ignore-errors (set-frame-parameter fr 'fullscreen prev))))))
     (when (fboundp 'egfx-browser--session-toast-close)
       (egfx-browser--session-toast-close))
     (when (fboundp 'egfx-browser--shell-teardown-if-idle)
       (egfx-browser--shell-teardown-if-idle))
+    (when (fboundp 'egfx-browser--shell-sync-window-mode-lines)
+      (egfx-browser--shell-sync-window-mode-lines))
     (egfx-browser--stop-echo-idle-timer)
     (remove-hook 'minibuffer-setup-hook #'egfx-browser--on-minibuffer-setup)
     (remove-hook 'window-buffer-change-functions #'egfx-browser--on-window-buffer-change))
@@ -5367,10 +5437,79 @@ Never steals focus while an Emacs minibuffer is active."
         (message "Web passthrough on (press ESC or C-g to return)"))
       t)))
 
+(defun egfx-browser--set-fullscreen (enable &optional from-html5 frame)
+  "Enter or exit borderless browser fullscreen on FRAME when ENABLE is non-nil.
+When FROM-HTML5 is non-nil, records that fullscreen was initiated by a web
+page's HTML5 Fullscreen API (`requestFullscreen')."
+  (let* ((win (or (and (derived-mode-p 'egfx-browser-mode)
+                       (get-buffer-window (current-buffer) t))
+                  (and (fboundp 'egfx-browser--primary-browser-window)
+                       (egfx-browser--primary-browser-window frame))
+                  (selected-window)))
+         (fr (or (and (framep frame) (frame-live-p frame) frame)
+                 (and (window-live-p win) (window-frame win))
+                 (selected-frame)))
+         (cur (and (frame-live-p fr)
+                   (frame-parameter fr 'egfx-browser-fullscreen-state)))
+         (was-active (plist-get cur :active)))
+    (when (frame-live-p fr)
+      (cond
+       (enable
+        (let ((prev (if was-active
+                        (plist-get cur :prev-fs)
+                      (frame-parameter fr 'fullscreen))))
+          (set-frame-parameter fr 'egfx-browser-fullscreen-state
+                               (list :active t :prev-fs prev :html5 (and from-html5 t)))
+          (unless noninteractive
+            (ignore-errors (set-frame-parameter fr 'fullscreen 'fullboth)))))
+       (was-active
+        (let ((prev (plist-get cur :prev-fs))
+              (was-html5 (plist-get cur :html5)))
+          (set-frame-parameter fr 'egfx-browser-fullscreen-state nil)
+          (when (and was-html5 (not from-html5)
+                     (derived-mode-p 'egfx-browser-mode)
+                     egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
+            (ignore-errors
+              (egfx-browser-eval-js
+               "(function(){try{if(document.fullscreenElement&&document.exitFullscreen)document.exitFullscreen();else if(document.webkitFullscreenElement&&document.webkitExitFullscreen)document.webkitExitFullscreen();}catch(e){}})();")))
+          (unless noninteractive
+            (ignore-errors (set-frame-parameter fr 'fullscreen prev))))))
+      (when (fboundp 'egfx-browser--shell-sync)
+        (egfx-browser--shell-sync t))
+      (when (fboundp 'egfx-refresh)
+        (egfx-refresh))
+      (and enable t))))
+
+(defun egfx-browser-toggle-fullscreen (&optional arg)
+  "Toggle borderless browser fullscreen on the current Emacs frame (`<f11>').
+Expands the frame to `fullboth' and hides the browser chrome and `mode-line'
+so the WebView fills 100% of the screen.  With positive prefix ARG, enter
+fullscreen; with zero or negative ARG, exit fullscreen."
+  (interactive "P")
+  (egfx-browser--ensure-buffer)
+  (let* ((win (or (get-buffer-window (current-buffer) t) (selected-window)))
+         (fr (window-frame win))
+         (cur (plist-get (frame-parameter fr 'egfx-browser-fullscreen-state) :active))
+         (next (cond
+                ((null arg) (not cur))
+                ((> (prefix-numeric-value arg) 0) t)
+                (t nil))))
+    (egfx-browser--set-fullscreen next nil fr)))
+
 (defun egfx-browser-quit-or-clear-find ()
-  "Clear web focus, floating overlay, minibuffer, or find highlights."
+  "Clear web focus, floating overlay, minibuffer, fullscreen, or find highlights."
   (interactive)
   (cond
+   ((and (bound-and-true-p egfx-browser--ctx-menu-open-p)
+         (fboundp 'egfx-browser--ctx-menu-egaf-close))
+    (egfx-browser--ctx-menu-egaf-close))
+   ((and (bound-and-true-p egfx-browser--inline-url-open-p)
+         (fboundp 'egfx-browser--inline-url-close))
+    (egfx-browser--inline-url-close))
+   ((and (fboundp 'egfx-browser--find-egaf-live-p)
+         (egfx-browser--find-egaf-live-p)
+         (fboundp 'egfx-browser--find-egaf-close))
+    (egfx-browser--find-egaf-close t))
    ((and (bound-and-true-p egfx-browser--omni-open-p)
          (fboundp 'egfx-browser--omni-close))
     (egfx-browser--omni-close))
@@ -5391,6 +5530,8 @@ Never steals focus while an Emacs minibuffer is active."
          (stringp egfx-browser--find-query)
          (not (string-empty-p egfx-browser--find-query)))
     (egfx-browser-find-clear))
+   ((plist-get (frame-parameter (selected-frame) 'egfx-browser-fullscreen-state) :active)
+    (egfx-browser--set-fullscreen nil nil (selected-frame)))
    (t
     (keyboard-quit))))
 
@@ -5557,6 +5698,37 @@ Synchronizes sibling non-private tabs on the same origin and profile."
     (egfx-browser--refresh-chrome)
     z))
 
+(defun egfx-browser--sync-external-zoom (factor)
+  "Persist and propagate native WebView zoom FACTOR without redundant echo.
+Handles native `Ctrl+Wheel' and trackpad pinch zoom callbacks."
+  (let ((z (max 0.25 (min 5.0 (float factor)))))
+    (when (> (abs (- z (or egfx-browser--zoom 1.0))) 0.003)
+      (setq egfx-browser--zoom z)
+      (when (and (not egfx-browser--private)
+                 (egfx-browser--store-trackable-url-p egfx-browser--url))
+        (let ((orig (egfx-browser--origin-of egfx-browser--url))
+              (pdir (and (stringp egfx-browser--profile-dir)
+                         (expand-file-name egfx-browser--profile-dir))))
+          (setq egfx-browser--last-origin orig)
+          (ignore-errors (egfx-browser--store-site-zoom-set orig z))
+          (dolist (b (egfx-browser--all-buffers))
+            (when (and (buffer-live-p b)
+                       (not (eq b (current-buffer)))
+                       (not (buffer-local-value 'egfx-browser--private b)))
+              (let ((b-url (buffer-local-value 'egfx-browser--url b))
+                    (b-pdir (buffer-local-value 'egfx-browser--profile-dir b)))
+                (when (and (equal (and (stringp b-pdir) (expand-file-name b-pdir)) pdir)
+                           (egfx-browser--store-trackable-url-p b-url)
+                           (equal (egfx-browser--origin-of b-url) orig))
+                  (with-current-buffer b
+                    (setq egfx-browser--zoom z
+                          egfx-browser--last-origin orig)
+                    (when egfx-browser--canvas
+                      (egfx-browser--call egfx-browser--canvas 'set-zoom z))
+                    (egfx-browser--refresh-chrome))))))))
+      (egfx-browser--refresh-chrome)
+      z)))
+
 (defun egfx-browser-zoom-in ()
   "Increase the current web page zoom level."
   (interactive)
@@ -5576,32 +5748,46 @@ Synchronizes sibling non-private tabs on the same origin and profile."
   (egfx-browser--apply-zoom 1.0))
 
 (defun egfx-browser-find (query &optional backward)
-  "Find QUERY inside the current web page (reverse when BACKWARD is non-nil)."
+  "Find QUERY inside the current web page (reverse when BACKWARD is non-nil).
+When called interactively under the EGAF GPU chrome shell, opens the live
+non-resizing top-right floating Find Bar instead of a blocking minibuffer."
   (interactive
    (progn
      (egfx-browser--ensure-buffer)
-     (let ((history-add-new-input (not egfx-browser--private)))
-       (list (read-string "Find in page: " egfx-browser--find-query
-                          (unless egfx-browser--private 'egfx-browser--find-history))
-             nil))))
+     (if (and (fboundp 'egfx-browser--shell-active-p)
+              (egfx-browser--shell-active-p)
+              (fboundp 'egfx-browser--find-egaf-open))
+         (list :egaf-ui nil)
+       (let ((history-add-new-input (not egfx-browser--private)))
+         (list (read-string "Find in page: " egfx-browser--find-query
+                            (unless egfx-browser--private 'egfx-browser--find-history))
+               nil)))))
   (egfx-browser--ensure-buffer)
-  (if (or (null query) (string-empty-p query))
-      (egfx-browser-find-clear)
+  (cond
+   ((eq query :egaf-ui)
+    (egfx-browser--find-egaf-open backward))
+   ((or (null query) (string-empty-p query))
+    (egfx-browser-find-clear))
+   (t
     (setq egfx-browser--find-query query
           egfx-browser--find-found 'pending)
     (egfx-browser--call egfx-browser--canvas 'find
                         query (and backward t) (and egfx-browser--find-case-sensitive t))
     (egfx-browser--refresh-chrome)
-    t))
+    t)))
 
 (defun egfx-browser-find-backward (query)
   "Find QUERY backward inside the current web page."
   (interactive
    (progn
      (egfx-browser--ensure-buffer)
-     (let ((history-add-new-input (not egfx-browser--private)))
-       (list (read-string "Find backward in page: " egfx-browser--find-query
-                          (unless egfx-browser--private 'egfx-browser--find-history))))))
+     (if (and (fboundp 'egfx-browser--shell-active-p)
+              (egfx-browser--shell-active-p)
+              (fboundp 'egfx-browser--find-egaf-open))
+         (list :egaf-ui)
+       (let ((history-add-new-input (not egfx-browser--private)))
+         (list (read-string "Find backward in page: " egfx-browser--find-query
+                            (unless egfx-browser--private 'egfx-browser--find-history)))))))
   (egfx-browser-find query t))
 
 (defun egfx-browser-find-next ()
@@ -5640,11 +5826,16 @@ Synchronizes sibling non-private tabs on the same origin and profile."
   "Clear active in-page search highlight and return focus to Emacs."
   (interactive)
   (egfx-browser--ensure-buffer)
+  (when (and (fboundp 'egfx-browser--find-egaf-live-p)
+             (egfx-browser--find-egaf-live-p)
+             (fboundp 'egfx-browser--find-egaf-close))
+    (egfx-browser--find-egaf-close nil))
   (setq egfx-browser--find-query nil
         egfx-browser--find-found nil
         egfx-browser--find-index 0
         egfx-browser--find-count 0)
   (egfx-browser--call egfx-browser--canvas 'find-clear)
+  (egfx-browser--refresh-chrome)
   (egfx-browser-focus-emacs)
   t)
 

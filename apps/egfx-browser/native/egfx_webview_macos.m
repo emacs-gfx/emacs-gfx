@@ -1773,6 +1773,22 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 	[super cancelOperation:sender];
 }
 
+- (void)otherMouseDown:(NSEvent *)ev
+{
+	if (ev && self.owner && !self.owner->destroyed && self.owner->cbs.on_web_message) {
+		NSInteger btn = ev.buttonNumber;
+		if (btn == 3) {
+			self.owner->cbs.on_web_message(self.owner->cb_ctx, "egfx:nav-btn:back");
+			return;
+		}
+		if (btn == 4) {
+			self.owner->cbs.on_web_message(self.owner->cb_ctx, "egfx:nav-btn:forward");
+			return;
+		}
+	}
+	[super otherMouseDown:ev];
+}
+
 @end
 
 /* -------------------------------------------------------------------------

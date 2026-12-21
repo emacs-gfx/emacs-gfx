@@ -15,7 +15,7 @@ description: 基于 egfx 纯原生容器的跨平台 Emacs 内嵌浏览器（WKW
 
 ## 核心能力
 
-- **EGAF 120 FPS 三态流体外壳、标签分组、空间与双网页并排**：沿用 `C-x b`、分屏与 `q` 关闭，并在 GUI 下启用 EGAF 120 FPS 硬件加速外壳（`egfx-browser-chrome-layout` 正交切换 `'topbar` `40 px` 贴边微圆角顶栏 + 彩色分组头与悬停缩略图、`'sidebar` `260 px` 全高零顶栏侧栏与 `0 px` 零抖动导航锁位，或 `'minimal` 极简），支持 `< 900 px` 窄分屏浮动抽屉、内置双网页并排分屏（`|` / `s-\`）、4 宫格常驻磁贴（`x`）、彩色标签分组（`s`）、热切换三合一空间（`M S`）与暗化背景遮罩下的双栏 Omni-Switcher（`V` / `s-k`）。
+- **EGAF 120 FPS 三态流体外壳、标签分组、空间与双网页并排**：沿用 `C-x b`、分屏与 `q` 关闭，并在 GUI 下启用 EGAF 120 FPS 硬件加速外壳（`egfx-browser-chrome-layout` 正交切换 `'topbar` `40 px` 贴边微圆角顶栏 + 彩色分组头与悬停缩略图、`'classic` 双行标签 + 常驻页内地址栏、`'sidebar` `260 px` 全高零顶栏侧栏与 `0 px` 零抖动导航锁位，或 `'minimal` 极简），支持 `< 900 px` 窄分屏浮动抽屉、内置双网页并排分屏（`|` / `s-\`）、4 宫格常驻磁贴（`x`）、彩色标签分组（`s`）、热切换三合一空间（`M S`）与暗化背景遮罩下的双栏 Omni-Switcher（`V` / `s-k`）。
 - **统一 Omnibar 与内置 SQLite**：`o` / `t` 唤起 `completing-read` 地址栏，聚合已打开标签、书签、按 frecency 排序的历史与多引擎前缀（`g`、`ddg`、`gh`、`w`、`mdn`、`b`），直接复用 Emacs 29.1+ 内置 SQLite（`browser.sqlite`，WAL 模式）。
 - **桌面浏览器 Cookie 与书签一键导入**：无需重复登录常用网站。纯 Elisp GnuTLS 实现 Chromium 加密库解密（支持 Chrome、Arc、Edge、Brave、Vivaldi、Opera，`A i` / `A s`），同时支持 Firefox `cookies.sqlite`、Netscape `cookies.txt`、Playwright `storageState.json`（`A I`）与桌面浏览器书签导入（`A B` / `A F`）。
 - **原生优先暗色（内置 MIT Dark Reader）与按需自定义网页字体**：自适应暗色引擎（`d`、`G D`、`G R`）先以九宫格亮度采样识别网站自带暗色主题并原样保留，仅对纯亮色站点启用内置 MIT Dark Reader 动态 CSS，切换零闪白，支持亮度/对比度/护眼暖色微调（`G B` / `G C` / `G S`）。网页字体变量（`egfx-browser-font-latin`、`egfx-browser-font-cjk`、`egfx-browser-font-mono-latin`、`egfx-browser-font-mono-cjk`）默认保持中性（`nil`），原样尊重站点与系统排版；按需用 `a`、`C-u a`、`G f`、`G r` 开启自定义中英文字体或 `emacs-frame` 预设，同时精确保护图标字体、Emoji、数学公式（KaTeX/MathJax）与等宽代码高亮块。
@@ -53,7 +53,7 @@ make -C /path/to/emacs-gfx/apps/egfx-browser native
 ```elisp
 (setopt egaf-ui-scale 'auto                         ; 全局 EGAF 缩放：'auto（随 DPI/字号）| 倍率（如 1.25）| '(:fixed . N)
         egfx-browser-ui-scale 'inherit              ; 浏览器单独覆写：默认 'inherit 继承 egaf-ui-scale
-        egfx-browser-chrome-layout 'topbar          ; 'topbar | 'sidebar | 'minimal
+        egfx-browser-chrome-layout 'topbar          ; 'topbar | 'classic | 'sidebar | 'minimal
         egfx-browser-topbar-height 'auto            ; 'auto | 行数整数（2）| em（2.2）| '(dp . 40) | '(px . 40)
         egfx-browser-sidebar-width 'auto            ; 'auto | 列数整数（30）| 比例（0.2）| '(dp . 260) | '(px . 260)
         egfx-browser-tab-max-width 'auto            ; 'auto（Chrome 式四档等比压缩）| nil/'fill 均分 | 列数整数（22）| '(dp . 188)

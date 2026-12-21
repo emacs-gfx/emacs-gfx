@@ -91,7 +91,8 @@ make -C egfx-browser/native
   ;; 全局 EGAF 缩放（统一作用于 egfx-browser 壳层、Omni-Switcher、GPU 命令面板、egaf-ncm 等全部 EGAF 应用）：
   (setopt egaf-ui-scale 'auto                          ; 'auto（随系统 DPI 与字体高度）、倍率（如 1.25）或 '(:fixed . 1.2)
           egfx-browser-ui-scale 'inherit               ; 'inherit（默认继承 egaf-ui-scale）、'auto、倍率或 '(:fixed . N)
-          egfx-browser-chrome-layout 'topbar           ; 'topbar、'sidebar 或 'minimal
+          egfx-browser-chrome-layout 'topbar           ; 'topbar、'classic、'sidebar 或 'minimal
+          egfx-browser-show-mode-line nil              ; nil 在 EGAF 外壳下自动隐藏冗余窗口 mode-line
           egfx-browser-topbar-height 'auto             ; 'auto、行数整数（2）、em（2.2）、'(dp . 40) 或 '(px . 40)
           egfx-browser-sidebar-width 'auto             ; 'auto、列数整数（30）、比例（0.2）、'(dp . 260) 或 '(px . 260)
           egfx-browser-tab-max-width 'auto             ; 'auto（Chrome 式四档压缩）、nil/'fill 均分、列数整数（22）或 '(dp . 188)

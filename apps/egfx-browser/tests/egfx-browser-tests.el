@@ -8637,5 +8637,335 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
           (when (buffer-live-p b-lazy) (kill-buffer b-lazy))
           (when (buffer-live-p b1) (kill-buffer b1)))))))
 
+(ert-deftest egfx-browser-test-system-browser-ux-shell-find-inline-ctx-and-toasts ()
+  "Verify system-browser EGAF UX polish with real pointer events & 500px resize.
+1. Active-tab single-click is a clean no-op (never opens Omni modal); double-click
+   or `<f6>' activates in-place inline URL editing (`shell-inline-url-input').
+2. `'classic' 2-row Chrome layout (`74 dp') renders both `shell-top-tabs' and
+   `shell-addr-bar', activates inline URL editing on click, and adapts at `500px'.
+3. Interactive `egfx-browser-find' under EGAF shell opens non-resizing floating
+   Find Bar (`find-bar-input', live typing, `3/17' counter, `Aa', `↑/↓', close).
+4. Right-clicking a tab opens EGAF GPU context menu (`ctx-item-*') without
+   legacy `x-popup-menu' and executes clicked actions.
+5. `permission-requested' and `download-updated' (`completed') render in the
+   non-blocking top-right EGAF popover without `y-or-n-p' / `completing-read'."
+  (skip-unless (and (fboundp 'sqlite-available-p) (sqlite-available-p)))
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      (let* ((egfx-browser--force-egaf-shell t)
+             (egfx-browser-chrome-engine 'egaf)
+             (egfx-browser-chrome-layout 'topbar)
+             (orig-egfx-canvas (symbol-function 'egfx-canvas))
+             (canvas-cbs (make-hash-table :test #'eq)))
+        (dolist (sym '(egfx-browser--shell-app
+                       egfx-browser--find-egaf-app
+                       egfx-browser--ctx-menu-app
+                       egfx-browser--toast-egaf-app))
+          (when (and (boundp sym) (egaf-live-p (symbol-value sym)))
+            (ignore-errors (egaf-unmount (symbol-value sym)))
+            (set sym nil)))
+        (cl-letf (((symbol-function 'egfx-canvas)
+                   (lambda (&rest plist)
+                     (let ((cv (apply orig-egfx-canvas plist)))
+                       (when (and cv (plist-get plist :on-click))
+                         (puthash cv (list :click (plist-get plist :on-click)
+                                           :dblclick (plist-get plist :on-double-click)
+                                           :down (plist-get plist :on-pointer-down)
+                                           :up (plist-get plist :on-pointer-up)
+                                           :resize (plist-get plist :on-resize))
+                                  canvas-cbs))
+                       cv))))
+          (unwind-protect
+              (let* ((b1 (egfx-browser-open "https://gnu.org/software/emacs/"))
+                     (b2 (egfx-browser--open-with-options "https://emacs-china.org/"))
+                     (tid1 (egfx-browser--ensure-tab-id b1))
+                     (tid2 (egfx-browser--ensure-tab-id b2))
+                     (tab1-sym (intern (format "shell-tab-%s" tid1)))
+                     (tab2-sym (intern (format "shell-tab-%s" tid2)))
+                     (app (egfx-browser--shell-ensure-app)))
+                (delete-other-windows)
+                (set-window-buffer (selected-window) b2)
+                (egfx-browser--shell-sync t)
+                (cl-flet*
+                    ((resize-shell (vw vh)
+                       (egfx-configure (egaf-canvas-of app) :width vw :height vh)
+                       (setf (egaf-app-width app) (float vw)
+                             (egaf-app-height app) (float vh))
+                       (egaf-update app :rev #'1+)
+                       (egaf-refresh app))
+                     (click-id (a id &optional button double-p)
+                       (let* ((btn (or button 'left))
+                              (r (egaf-layout-rect a id))
+                              (cv (egaf-canvas-of a))
+                              (cbs (gethash cv canvas-cbs)))
+                         (should r)
+                         (should cbs)
+                         (let ((cx (+ (nth 0 r) (* 0.5 (nth 2 r))))
+                               (cy (+ (nth 1 r) (* 0.5 (nth 3 r)))))
+                           (funcall (plist-get cbs :down)
+                                    (list :type 'pointer-down :button btn :x cx :y cy))
+                           (funcall (plist-get cbs :up)
+                                    (list :type 'pointer-up :button btn :x cx :y cy
+                                          :clicks (if double-p 2 1)))
+                           (when (eq btn 'left)
+                             (funcall (plist-get cbs :click)
+                                      (list :type 'click :button 'left :x cx :y cy
+                                            :clicks (if double-p 2 1)))
+                             (when (and double-p (plist-get cbs :dblclick))
+                               (funcall (plist-get cbs :dblclick)
+                                        (list :type 'double-click :button 'left
+                                              :x cx :y cy :clicks 2))))))))
+                  ;; 1. Active-tab single-click is a clean no-op; double-click edits URL in place!
+                  (resize-shell 1200 40)
+                  (should (eq (window-buffer (selected-window)) b2))
+                  (click-id app tab2-sym 'left nil)
+                  (should-not egfx-browser--omni-open-p)
+                  (should-not egfx-browser--inline-url-open-p)
+                  (click-id app tab2-sym 'left t)
+                  (should egfx-browser--inline-url-open-p)
+                  (should-not egfx-browser--omni-open-p)
+                  (egaf-refresh app)
+                  (should (egaf-layout-rect app 'shell-inline-url-input))
+                  (should (equal (egaf-get app :inline-url) "https://emacs-china.org/"))
+                  ;; Type new URL directly into `shell-inline-url-input' and submit (`RET')
+                  (egaf-editable-type app 'shell-inline-url-input "https://kernel.org/")
+                  (egfx-browser--inline-url-submit nil)
+                  (should-not egfx-browser--inline-url-open-p)
+                  (should (equal (buffer-local-value 'egfx-browser--url b2)
+                                 "https://kernel.org/"))
+
+                  ;; 2. `'classic' 2-row Chrome layout (`74 dp') + `500px' narrow resize
+                  (let ((egfx-browser-chrome-layout 'classic))
+                    (should (= (egfx-browser--shell-topbar-height-dp app) 74))
+                    (resize-shell 1200 74)
+                    (should (egaf-layout-rect app 'shell-top-tabs))
+                    (should (egaf-layout-rect app 'shell-addr-bar))
+                    ;; Test 500px narrow resize in `'classic' mode: all core controls fit cleanly
+                    (resize-shell 500 74)
+                    (should (egaf-layout-rect app 'shell-top-tabs))
+                    (should (egaf-layout-rect app 'shell-addr-bar))
+                    (should (egaf-layout-rect app 'shell-btn-back))
+                    (should (egaf-layout-rect app 'shell-btn-menu))
+                    ;; Clicking `shell-addr-bar' opens `shell-inline-url-input', cancel button closes
+                    (click-id app 'shell-addr-bar)
+                    (should egfx-browser--inline-url-open-p)
+                    (egaf-refresh app)
+                    (should (egaf-layout-rect app 'shell-inline-url-input))
+                    (click-id app 'shell-inline-url-cancel)
+                    (should-not egfx-browser--inline-url-open-p))
+
+                  ;; 3. Live floating top-right EGAF Find Bar (`/' / `egfx-browser-find')
+                  (resize-shell 1200 40)
+                  (let ((noninteractive nil))
+                    (cl-letf (((symbol-function 'read-string)
+                               (lambda (&rest _)
+                                 (error "Unexpected blocking minibuffer read-string"))))
+                      (with-current-buffer b2
+                        (call-interactively #'egfx-browser-find))))
+                  (should (egfx-browser--find-egaf-live-p))
+                  (let ((fapp egfx-browser--find-egaf-app))
+                    (egaf-refresh fapp)
+                    (should (egaf-layout-rect fapp 'find-bar-input))
+                    (setq calls nil)
+                    (egaf-editable-type fapp 'find-bar-input "linux")
+                    (should (equal (buffer-local-value 'egfx-browser--find-query b2) "linux"))
+                    (should (cl-find-if (lambda (c) (member (nth 1 c) '(find "find"))) calls))
+                    (funcall emit b2 '(:type find-result :found t :index 3 :count 17))
+                    (egaf-refresh fapp)
+                    (should (= (buffer-local-value 'egfx-browser--find-index b2) 3))
+                    (should (= (buffer-local-value 'egfx-browser--find-count b2) 17))
+                    ;; Real pointer clicks on `Aa', `↓', `↑', and `×'
+                    (click-id fapp 'find-bar-case)
+                    (should (buffer-local-value 'egfx-browser--find-case-sensitive b2))
+                    (egaf-refresh fapp)
+                    (setq calls nil)
+                    (click-id fapp 'find-bar-next)
+                    (should (cl-find-if (lambda (c)
+                                          (and (member (nth 1 c) '(find "find"))
+                                               (equal (nth 0 (nth 2 c)) "linux")
+                                               (null (nth 1 (nth 2 c)))))
+                                        calls))
+                    (setq calls nil)
+                    (click-id fapp 'find-bar-prev)
+                    (should (cl-find-if (lambda (c)
+                                          (and (member (nth 1 c) '(find "find"))
+                                               (equal (nth 0 (nth 2 c)) "linux")
+                                               (eq (nth 1 (nth 2 c)) t)))
+                                        calls))
+                    (click-id fapp 'find-bar-close)
+                    (should-not (egfx-browser--find-egaf-live-p)))
+
+                  ;; 4. Right-click tab -> EGAF GPU context menu (zero `x-popup-menu')
+                  (cl-letf (((symbol-function 'x-popup-menu)
+                             (lambda (&rest _)
+                               (error "Unexpected Win32/GTK x-popup-menu call"))))
+                    (should-not (buffer-local-value 'egfx-browser--pinned b1))
+                    (click-id app tab1-sym 'right)
+                    (should egfx-browser--ctx-menu-open-p)
+                    (should (egaf-live-p egfx-browser--ctx-menu-app))
+                    (egaf-refresh egfx-browser--ctx-menu-app)
+                    ;; `ctx-item-0' is "Pin Tab"
+                    (click-id egfx-browser--ctx-menu-app 'ctx-item-0)
+                    (should-not egfx-browser--ctx-menu-open-p)
+                    (should (buffer-local-value 'egfx-browser--pinned b1)))
+
+                  ;; 5. Non-blocking permission & download-complete EGAF popovers
+                  (cl-letf (((symbol-function 'completing-read)
+                             (lambda (&rest _)
+                               (error "Unexpected blocking permission prompt"))))
+                    (setq calls nil)
+                    (funcall emit b2 '(:type permission-requested :id 77
+                                             :kind "clipboard-read"
+                                             :origin "https://kernel.org"))
+                    (should (egfx-browser--toast-egaf-live-p))
+                    (should (eq (egaf-get egfx-browser--toast-egaf-app :kind) 'permission))
+                    (egaf-refresh egfx-browser--toast-egaf-app)
+                    (click-id egfx-browser--toast-egaf-app 'toast-btn-allow)
+                    (should-not (egfx-browser--toast-egaf-live-p))
+                    (should (cl-find-if (lambda (c)
+                                          (and (member (nth 1 c)
+                                                       '(permission-respond "permission-respond"))
+                                               (eql (nth 0 (nth 2 c)) 77)
+                                               (eq (nth 1 (nth 2 c)) t)))
+                                        calls)))
+                  (let* ((opened-file nil)
+                         (egfx-browser-download-directory
+                          (expand-file-name "downloads" egfx-browser--profile-dir))
+                         (dl-path (expand-file-name "demo.tar.xz"
+                                                    egfx-browser-download-directory)))
+                    (make-directory (file-name-directory dl-path) t)
+                    (with-temp-file dl-path (insert "ok"))
+                    (cl-letf (((symbol-function 'find-file)
+                               (lambda (f) (setq opened-file f))))
+                      (funcall emit b2 (list :type 'download-updated :id 91
+                                             :url "https://kernel.org/demo.tar.xz"
+                                             :path dl-path :state 'in-progress
+                                             :received 512 :total 1024))
+                      (funcall emit b2 (list :type 'download-updated :id 91
+                                             :url "https://kernel.org/demo.tar.xz"
+                                             :path dl-path :state 'completed
+                                             :received 1024 :total 1024))
+                      (should (egfx-browser--toast-egaf-live-p))
+                      (should (eq (egaf-get egfx-browser--toast-egaf-app :kind) 'download))
+                      (egaf-refresh egfx-browser--toast-egaf-app)
+                      (click-id egfx-browser--toast-egaf-app 'toast-btn-dl-open)
+                      (should (equal opened-file dl-path))))))
+            (egfx-browser--inline-url-close)
+            (egfx-browser--find-egaf-close)
+            (egfx-browser--ctx-menu-egaf-close)
+            (egfx-browser--toast-egaf-close)
+            (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers t)))
+            (egfx-browser--shell-teardown-if-idle)))))))
+
+(ert-deftest egfx-browser-test-window-mode-line-fullscreen-zoom-and-side-nav ()
+  "Verify window `mode-line' auto-hide, fullscreen, zoom sync, and side buttons."
+  (skip-unless (and (fboundp 'sqlite-available-p) (sqlite-available-p)))
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      (let ((egfx-browser--force-egaf-shell t)
+            (egfx-browser-chrome-engine 'egaf)
+            (egfx-browser-show-mode-line nil)
+            (b1 nil))
+        (unwind-protect
+            (progn
+              (delete-other-windows)
+              (setq b1 (egfx-browser-open "https://example.com/p1"))
+              (set-window-buffer (selected-window) b1)
+              (egfx-browser--shell-sync t)
+              ;; 1. Window `mode-line' hidden (`'none') while buffer-local `mode-line-format' stays intact!
+              (should (buffer-local-value 'mode-line-format b1))
+              (should (eq (window-parameter (selected-window) 'mode-line-format) 'none))
+              ;; Switching the window to `*scratch*' immediately restores Emacs `mode-line'!
+              (set-window-buffer (selected-window) (get-buffer-create "*scratch*"))
+              (egfx-browser--shell-sync t)
+              (should-not (window-parameter (selected-window) 'mode-line-format))
+              (set-window-buffer (selected-window) b1)
+              (egfx-browser--shell-sync t)
+              (should (eq (window-parameter (selected-window) 'mode-line-format) 'none))
+              ;; Setting `egfx-browser-show-mode-line' to t un-hides it live
+              (let ((egfx-browser-show-mode-line t))
+                (egfx-browser--shell-sync t)
+                (should-not (window-parameter (selected-window) 'mode-line-format)))
+              (egfx-browser--shell-sync t)
+              (should (eq (window-parameter (selected-window) 'mode-line-format) 'none))
+
+              ;; 2. Native `"egfx:fullscreen:1"' / `"egfx:fullscreen:0"' & `<f11>' toggle
+              (let ((fake-fs nil)
+                    (noninteractive nil)
+                    (orig-set-fp (symbol-function 'set-frame-parameter)))
+                (cl-letf (((symbol-function 'set-frame-parameter)
+                           (lambda (fr prop val)
+                             (if (eq prop 'fullscreen)
+                                 (setq fake-fs val)
+                               (funcall orig-set-fp fr prop val)))))
+                  (funcall emit b1 '(:type web-message :message "egfx:fullscreen:1"))
+                  (should (plist-get (frame-parameter (selected-frame)
+                                                      'egfx-browser-fullscreen-state)
+                                     :active))
+                  (should (plist-get (frame-parameter (selected-frame)
+                                                      'egfx-browser-fullscreen-state)
+                                     :html5))
+                  (should (eq fake-fs 'fullboth))
+                  ;; Fullscreen hides EGAF chrome so WebView occupies 100% of window
+                  (let ((geom (egfx-browser--compute-shell-geometry
+                               0 0 1280 800 :show-chrome nil)))
+                    (should (null (plist-get geom :chrome-rect)))
+                    (should (equal (plist-get geom :primary-rect) '(0 0 1280 800))))
+                  (funcall emit b1 '(:type web-message :message "egfx:fullscreen:0"))
+                  (should-not (frame-parameter (selected-frame)
+                                               'egfx-browser-fullscreen-state))
+                  (should (null fake-fs))
+                  ;; `<f11>' (`egfx-browser-toggle-fullscreen') toggles frame fullscreen cleanly
+                  (with-current-buffer b1 (egfx-browser-toggle-fullscreen))
+                  (should (plist-get (frame-parameter (selected-frame)
+                                                      'egfx-browser-fullscreen-state)
+                                     :active))
+                  (should (eq fake-fs 'fullboth))
+                  (with-current-buffer b1 (egfx-browser-toggle-fullscreen))
+                  (should-not (frame-parameter (selected-frame)
+                                               'egfx-browser-fullscreen-state))
+                  (should (null fake-fs))))
+
+              ;; 3. Native `Ctrl+Wheel' zoom sync (`"egfx:zoom:1.3500"') persists without echo loop
+              (setq calls nil)
+              (funcall emit b1 '(:type web-message :message "egfx:zoom:1.3500"))
+              (should (< (abs (- (buffer-local-value 'egfx-browser--zoom b1) 1.35)) 0.001))
+              (should (< (abs (- (egfx-browser--store-site-zoom-get "https://example.com")
+                                 1.35))
+                         0.001))
+              ;; Must NOT echo `set-zoom' back onto `b1' itself
+              (should-not (cl-find-if (lambda (c)
+                                        (and (eq (nth 0 c)
+                                                 (buffer-local-value 'egfx-browser--canvas b1))
+                                             (member (nth 1 c) '(set-zoom "set-zoom"))))
+                                      calls))
+
+              ;; 4. Mouse side-buttons (`"egfx:nav-btn:back|forward"') step virtual tab history!
+              (with-current-buffer b1
+                (setq egfx-browser--native-nav-depth 0
+                      egfx-browser--in-virtual-history nil
+                      egfx-browser--virtual-fwd-history nil
+                      egfx-browser--tab-history
+                      '((:url "https://example.com/v2" :title "V2")
+                        (:url "https://example.com/v1" :title "V1"))
+                      egfx-browser--can-back t
+                      egfx-browser--can-forward nil
+                      egfx-browser--url "https://example.com/v2"))
+              (funcall emit b1 '(:type web-message :message "egfx:nav-btn:back"))
+              (should (equal (buffer-local-value 'egfx-browser--url b1)
+                             "https://example.com/v1"))
+              (should (buffer-local-value 'egfx-browser--can-forward b1))
+              (funcall emit b1 '(:type web-message :message "egfx:nav-btn:forward"))
+              (should (equal (buffer-local-value 'egfx-browser--url b1)
+                             "https://example.com/v2"))
+
+              ;; Closing last browser tab restores window `mode-line' automatically
+              (kill-buffer b1)
+              (should-not (window-parameter (selected-window) 'mode-line-format)))
+          (when (buffer-live-p b1) (kill-buffer b1))
+          (set-window-parameter (selected-window) 'egfx-browser-hid-mode-line nil)
+          (set-window-parameter (selected-window) 'mode-line-format nil)
+          (egfx-browser--shell-teardown-if-idle))))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

@@ -138,7 +138,10 @@
 ;; When non-nil, in-page find defaults to case-sensitive matching.
 ;;
 ;; Variable: egfx-browser-chrome-layout
-;; Default layout for the EGAF GPU chrome shell (`topbar', `sidebar', or `minimal').
+;; Default layout for the EGAF GPU chrome shell (`topbar', `classic', `sidebar', or `minimal').
+;;
+;; Variable: egfx-browser-show-mode-line
+;; When non-nil, keep Emacs's bottom `mode-line' visible on EGAF GUI browser windows (default nil).
 ;;
 ;; Variable: egfx-browser-tab-style
 ;; Obsolete legacy tab presentation variable; prefer `egfx-browser-chrome-layout'.
@@ -508,8 +511,12 @@
 ;;;###autoload (autoload 'egfx-browser-goto "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-edit-url ()
-;; Edit the current page's URL in the minibuffer and navigate to it.
+;; Edit the current page's URL in the Browser Hub or minibuffer and navigate to it.
 ;;;###autoload (autoload 'egfx-browser-edit-url "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-inline-edit-url ()
+;; Edit the current page's URL directly in place inside the EGAF top bar or sidebar (`<f6>').
+;;;###autoload (autoload 'egfx-browser-inline-edit-url "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-url-up ()
 ;; Navigate up one level in the current page's URL hierarchy.
@@ -766,8 +773,12 @@
 ;;;###autoload (autoload 'egfx-browser-tabs-popover "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-chrome-layout-set (layout)
-;; Switch `egfx-browser-chrome-layout' live (`topbar', `sidebar', or `minimal').
+;; Switch `egfx-browser-chrome-layout' live (`topbar', `classic', `sidebar', or `minimal').
 ;;;###autoload (autoload 'egfx-browser-chrome-layout-set "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-toggle-fullscreen (&optional arg)
+;; Toggle borderless browser fullscreen on the current Emacs frame (`<f11>').
+;;;###autoload (autoload 'egfx-browser-toggle-fullscreen "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-tab-style-set (style)
 ;; Obsolete alias command; prefer `egfx-browser-chrome-layout-set'.

@@ -119,13 +119,17 @@
 
 (defcustom egfx-browser-chrome-layout 'topbar
   "Default layout for `egfx-browser''s GPU chrome shell.
-- `topbar': Single-row uniform-width top tab bar; toggle the vertical sidebar
-  at any time via `v', `s-b', or the top-left sidebar button (default).
+- `topbar': Single-row uniform-width top tab bar; double-click the active tab
+  or press `<f6>' to edit URL inline, and toggle the vertical sidebar anytime
+  via `v', `s-b', or the top-left sidebar button (default).
+- `classic': Two-row Chrome/Edge header with tab strip on Row 1 and persistent
+  inline editable address bar + navigation controls on Row 2.
 - `sidebar': Open the collapsible full-height vertical sidebar by default
   (floats as a non-resizing drawer on narrow windows).
 - `minimal': Compact single-row address bar only (rely on Emacs `tab-bar-mode'
   or `V' Omni-Switcher)."
   :type '(choice (const :tag "Single-row top tab bar (default)" topbar)
+                 (const :tag "Classic 2-row tab strip + address bar" classic)
                  (const :tag "Vertical sidebar open by default" sidebar)
                  (const :tag "Minimal address bar only" minimal))
   :set (lambda (sym val)
@@ -170,7 +174,7 @@ Maps `sidebar' -> `sidebar', `popover'/`none' -> `minimal', and
     (_ 'topbar)))
 
 (defun egfx-browser--effective-chrome-layout ()
-  "Return active canonical layout (`topbar', `sidebar', or `minimal').
+  "Return active canonical layout (`topbar', `classic', `sidebar', or `minimal').
 Honors `egfx-browser-chrome-layout' and dynamic bindings of obsolete
 `egfx-browser-tab-style'."
   (let ((lay (if (boundp 'egfx-browser-chrome-layout)
@@ -178,7 +182,7 @@ Honors `egfx-browser-chrome-layout' and dynamic bindings of obsolete
                'topbar))
         (leg (and (boundp 'egfx-browser-tab-style) egfx-browser-tab-style)))
     (cond
-     ((memq lay '(sidebar minimal)) lay)
+     ((memq lay '(classic sidebar minimal)) lay)
      ((memq leg '(sidebar popover none))
       (egfx-browser--chrome-layout-from-legacy leg))
      (t 'topbar))))
@@ -3379,14 +3383,15 @@ FOLDER defaults to `\"Archived/<Group Title>\"'.  Returns saved bookmark count."
 ;; ---------------------------------------------------------------------------
 
 (defconst egfx-browser--chrome-layout-descriptions
-  '(("topbar"  . "Single-row uniform top tab bar (toggle sidebar anytime with v / s-b)")
+  '(("topbar"  . "Single-row uniform top tab bar (double-click active tab or F6 for inline URL)")
+    ("classic" . "Classic 2-row Chrome/Edge tab strip + persistent inline address bar")
     ("sidebar" . "Collapsible full-height vertical sidebar open by default")
     ("minimal" . "Minimal single-row address bar only (use Emacs tab-bar or V)"))
   "Ordered alist of canonical chrome layout names and descriptions.")
 
 (defun egfx-browser-chrome-layout-set (layout)
   "Switch `egfx-browser-chrome-layout' live to LAYOUT.
-LAYOUT is one of `topbar', `sidebar', or `minimal'."
+LAYOUT is one of `topbar', `classic', `sidebar', or `minimal'."
   (interactive
    (progn
      (egfx-browser--prefs-ensure-hydrated)
@@ -3409,8 +3414,8 @@ LAYOUT is one of `topbar', `sidebar', or `minimal'."
               (completing-read
                (format "Browser chrome layout (current: %s): " cur)
                table nil t nil nil cur))))))
-  (unless (memq layout '(topbar sidebar minimal))
-    (user-error "Unknown chrome layout: %S (expected topbar, sidebar, or minimal)" layout))
+  (unless (memq layout '(topbar classic sidebar minimal))
+    (user-error "Unknown chrome layout: %S (expected topbar, classic, sidebar, or minimal)" layout))
   (let ((saved (egfx-browser--pref-set 'egfx-browser-chrome-layout layout))
         (leg (pcase layout ('sidebar 'sidebar) ('minimal 'none) (_ 'compact))))
     (setq egfx-browser-tab-style leg)
