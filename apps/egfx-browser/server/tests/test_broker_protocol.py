@@ -582,7 +582,52 @@ class TestStandaloneNativeWorkerIntegration(unittest.TestCase):
             s.close()
 
         # Exercise `ManagedRemoteGateway(allow_offline=True)` directly against unreachable host
-        from server.remote_bridge import ManagedRemoteGateway, _socks5_handshake_ok
+        import shutil
+        from server.p2p_transport import to_thread_compat
+        from server.remote_bridge import (
+            ManagedRemoteGateway,
+            _socks5_handshake_ok,
+            hermetic_ssh_base_args,
+        )
+
+        # Verify hermetic_ssh_base_args neutralizes hostile user ~/.ssh/config in OpenSSH
+        ssh_bin = shutil.which("ssh")
+        if ssh_bin:
+            hostile_cfg = self.root / "hostile_ssh_config"
+            hostile_cfg.write_text(
+                "Host *\n"
+                "  ControlMaster auto\n"
+                "  ControlPath /tmp/egfx-browser-test-mux-%r@%h-%p\n"
+                "  ControlPersist 600\n"
+                "  RequestTTY force\n"
+                "  ForwardX11 yes\n"
+                "  ForwardAgent yes\n"
+                "  PermitLocalCommand yes\n"
+                "  LocalCommand echo POLLUTED\n"
+                "  LocalForward 127.0.0.1:59125 127.0.0.1:80\n"
+                "  DynamicForward 127.0.0.1:59126\n",
+                encoding="utf-8",
+            )
+            probe_out = subprocess.run(
+                [
+                    ssh_bin,
+                    "-F",
+                    str(hostile_cfg),
+                    "-G",
+                    *hermetic_ssh_base_args(for_tunnel=False, connect_timeout=4),
+                    "example.com",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if probe_out.returncode == 0:
+                lines = {ln.strip() for ln in probe_out.stdout.splitlines()}
+                self.assertTrue({"controlmaster false", "controlmaster no"} & lines)
+                self.assertTrue({"requesttty false", "requesttty no"} & lines)
+                self.assertTrue({"forwardx11 false", "forwardx11 no"} & lines)
+                self.assertTrue({"forwardagent false", "forwardagent no"} & lines)
+                self.assertTrue({"permitlocalcommand false", "permitlocalcommand no"} & lines)
+                self.assertTrue({"clearallforwardings true", "clearallforwardings yes"} & lines)
 
         async def _check_offline_gateway() -> None:
             with mock.patch(
@@ -599,7 +644,7 @@ class TestStandaloneNativeWorkerIntegration(unittest.TestCase):
                     self.assertEqual(tabs, [])
                     self.assertEqual(cks, {})
                     self.assertTrue(
-                        await asyncio.to_thread(
+                        await to_thread_compat(
                             _socks5_handshake_ok, entry["socks_port"], 0.5
                         )
                     )

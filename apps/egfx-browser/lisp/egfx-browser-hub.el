@@ -1124,7 +1124,9 @@ enabled, enters live minibuffer fuzzy search immediately."
              (border (plist-get pal :sep))
              (card-w (min 68 (max 44 (- (frame-width parent) 6))))
              (buf (get-buffer-create egfx-browser--popover-buffer-name))
-             (want-search (and egfx-browser-popover-auto-search
+             (want-search (and (with-suppressed-warnings
+                                   ((obsolete egfx-browser-popover-auto-search))
+                                 egfx-browser-popover-auto-search)
                                interactive-p
                                (not noninteractive))))
         (setq egfx-browser--hub-section sec

@@ -2263,5 +2263,55 @@ Each entry in DIRTY-ROWS is `(ROW-IDX . CELLS)', where each cell is
               (should (null (nth 16 last-args))))
           (egfx-close cv))))))
 
+(ert-deftest egfx-test-gpu-2d-hide-resize-remap-nonblack-pixels ()
+  "Verify offscreen GPU `egfx-2d' stays non-black across hide and resize."
+  (egfx--load-module)
+  (skip-unless (fboundp 'egfx--native-offscreen-create))
+  (let ((handle (funcall 'egfx--native-offscreen-create "egfx-2d")))
+    (skip-unless handle)
+    (let* ((cv (egfx-canvas :in 'detached :width 320 :height 160 :backend 'mock))
+           (surf (egfx-canvas-surface cv)))
+      (unwind-protect
+          (progn
+            (setf (egfx-surface-backend surf) 'native-gpu
+                  (egfx-surface-native-handle surf) handle)
+            ;; 1. Initial modal scene (320x160): dark card + accent CTA bar at (24, 36).
+            (egfx-scene-apply
+             cv
+             '((:clear)
+               (:bg "#161821")
+               (:box 1 :x 24.0 :y 36.0 :w 240.0 :h 80.0 :fill "#2563EB")))
+            (let ((rgba1 (egfx--native-surface-grab-rgba handle 320 160)))
+              (should (and (stringp rgba1) (= (length rgba1) (* 320 160 4))))
+              ;; Background at (8, 8) is non-black RGB(22, 24, 33); box at (60, 60) is RGB(37, 99, 235).
+              (should (egfx-test--rgb-near-p (egfx-test--px-rgb rgba1 320 8 8) 22 24 33 1))
+              (should (egfx-test--rgb-near-p (egfx-test--px-rgb rgba1 320 60 60) 37 99 235 1)))
+            ;; 2. Exercise L0 hide transition (`visible = nil') preserving last non-zero (320, 160).
+            (should (egfx--native-surface-configure
+                     handle nil "" 0.0 0.0 320.0 160.0 nil 0.0
+                     24.0 36.0 320.0 160.0
+                     24.0 36.0 320.0 160.0
+                     nil 2.0 1.0 1 60.0 nil
+                     22.0 24.0 33.0 1.0
+                     nil t 0 0 0.0 nil nil
+                     [nil 24.0 36.0 nil "" 320.0 160.0]))
+            ;; 3. Stage expanded modal scene while hidden, then grab resized 420x200 frame on remap:
+            ;;    must never collapse to `(0, 0)' or render an all-black surface.
+            (egfx-scene-apply
+             cv
+             '((:clear)
+               (:bg "#161821")
+               (:box 1 :x 24.0 :y 36.0 :w 376.0 :h 148.0 :fill "#10B981")))
+            (let ((rgba2 (egfx--native-surface-grab-rgba handle 420 200)))
+              (should (and (stringp rgba2) (= (length rgba2) (* 420 200 4))))
+              ;; Top-left margin (8, 8) stays card bg RGB(22, 24, 33) (not collapsed to origin (0,0)),
+              ;; and newly expanded region (380, 175) renders emerald RGB(16, 185, 129) (non-black!).
+              (should (egfx-test--rgb-near-p (egfx-test--px-rgb rgba2 420 8 8) 22 24 33 1))
+              (should (egfx-test--rgb-near-p (egfx-test--px-rgb rgba2 420 380 175) 16 185 129 1))))
+        (setf (egfx-surface-backend surf) 'mock
+              (egfx-surface-native-handle surf) nil)
+        (egfx--native-surface-destroy handle)
+        (egfx-close cv)))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

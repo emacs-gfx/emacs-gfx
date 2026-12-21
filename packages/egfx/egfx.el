@@ -326,6 +326,8 @@
     (when lisp-dir
       (add-to-list 'load-path lisp-dir))))
 
+(defvar package-archives)
+
 ;;;###autoload
 (with-eval-after-load 'package
   (unless (assoc "egfx" package-archives)

@@ -416,7 +416,8 @@ fn try_ripgrep_search(
     cap: usize,
 ) -> Option<Vec<Value>> {
     let mut cmd = Command::new("rg");
-    cmd.arg("--no-heading")
+    cmd.arg("--no-config")
+        .arg("--no-heading")
         .arg("--with-filename")
         .arg("--line-number")
         .arg("--column")
@@ -553,7 +554,10 @@ fn walk_search_fallback(
 pub fn vfs_git_status(raw_root: &str) -> Result<Value, String> {
     let root = expand_tilde(raw_root);
     let out = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("--no-pager")
+        .arg("-c")
+        .arg("color.ui=false")
         .arg("-C")
         .arg(&root)
         .arg("status")

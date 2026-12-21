@@ -455,7 +455,6 @@
    "make check\n"
    "```\n"))
 
-;;;###autoload
 (defun egaf-new-app (name &optional directory)
   "Scaffold a new responsive `egaf' GUI application NAME inside DIRECTORY.
 DIRECTORY defaults to the monorepo `apps/' folder when detectable, or

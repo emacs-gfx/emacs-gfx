@@ -1854,6 +1854,10 @@ else:
 print(json.dumps(out))
 '"#;
 
+    if ssh_target.trim().starts_with('-') {
+        return Err(format!("非法 SSH 目标主机名: {ssh_target}"));
+    }
+
     let _askpass_guard = if has_pw {
         Some(create_askpass_helper()?)
     } else {
@@ -1861,32 +1865,18 @@ print(json.dumps(out))
     };
 
     let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-o",
-        "ConnectTimeout=7",
-    ]);
+    cmd.args(build_ssh_bootstrap_args(
+        ssh_target,
+        ssh_port,
+        _askpass_guard.is_some(),
+        remote_sh,
+    ));
     if let Some(ref guard) = _askpass_guard {
-        cmd.args([
-            "-o",
-            "BatchMode=no",
-            "-o",
-            "NumberOfPasswordPrompts=1",
-            "-o",
-            "PreferredAuthentications=publickey,keyboard-interactive,password",
-        ]);
         cmd.env("SSH_ASKPASS", &guard.0)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("DISPLAY", "egfx:0")
             .env("EGFX_SSH_PASS", ssh_password.unwrap_or(""));
-    } else {
-        cmd.args(["-o", "BatchMode=yes"]);
     }
-    if let Some(p) = ssh_port {
-        cmd.args(["-p", &p.to_string()]);
-    }
-    cmd.args([ssh_target, remote_sh]);
 
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -1928,6 +1918,79 @@ print(json.dumps(out))
     serde_json::from_str::<Value>(last_line).map_err(|e| format!("解析远端引导 JSON 失败: {e}"))
 }
 
+fn append_hermetic_ssh_base_args(args: &mut Vec<String>, clear_forwardings: bool) {
+    // Isolate managed OpenSSH calls from ambient `~/.ssh/config` directives:
+    // - `ControlMaster auto` + `ControlPersist` would mux onto an existing
+    //   socket and exit 0 immediately (breaking tunnel supervision or leaving
+    //   orphan background mux masters after bootstrap);
+    // - `RequestTTY force` or `PermitLocalCommand yes` (`LocalCommand ...`)
+    //   would corrupt JSON stdout or echo stdin secrets;
+    // - `ForwardAgent yes` / `ForwardX11 yes` would expose local credentials;
+    // - `ClearAllForwardings=yes` on non-tunnel bootstrap calls prevents port
+    //   bind collisions when `~/.ssh/config` declares `LocalForward` or
+    //   `DynamicForward` for the target host.
+    args.extend(
+        [
+            "-T",
+            "-x",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "PermitLocalCommand=no",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPath=none",
+            "-o",
+            "ControlPersist=no",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    if clear_forwardings {
+        args.push("-o".to_string());
+        args.push("ClearAllForwardings=yes".to_string());
+    }
+}
+
+fn build_ssh_bootstrap_args(
+    ssh_target: &str,
+    ssh_port: Option<u16>,
+    use_askpass: bool,
+    remote_sh: &str,
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(28);
+    append_hermetic_ssh_base_args(&mut args, true);
+    args.push("-o".to_string());
+    args.push("ConnectTimeout=7".to_string());
+    if use_askpass {
+        args.extend(
+            [
+                "-o",
+                "BatchMode=no",
+                "-o",
+                "NumberOfPasswordPrompts=1",
+                "-o",
+                "PreferredAuthentications=publickey,keyboard-interactive,password",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
+    } else {
+        args.push("-o".to_string());
+        args.push("BatchMode=yes".to_string());
+    }
+    if let Some(p) = ssh_port {
+        args.push("-p".to_string());
+        args.push(p.to_string());
+    }
+    args.push(ssh_target.to_string());
+    args.push(remote_sh.to_string());
+    args
+}
+
 fn build_ssh_tunnel_args(
     ssh_target: &str,
     ssh_port: Option<u16>,
@@ -1935,30 +1998,24 @@ fn build_ssh_tunnel_args(
     ssh_rpc: u16,
     remote_broker_addr: &str,
 ) -> Vec<String> {
-    let mut args = vec![
-        "-N".to_string(),
-        "-o".to_string(),
-        "BatchMode=yes".to_string(),
-        "-o".to_string(),
-        "StrictHostKeyChecking=accept-new".to_string(),
-        "-o".to_string(),
-        "ExitOnForwardFailure=yes".to_string(),
-        // Keep the managed tunnel on its own dedicated connection so OpenSSH
-        // `ControlMaster auto` cannot mux onto an existing master socket and
-        // exit 0 immediately (which `try_wait()` would read as tunnel death).
-        "-o".to_string(),
-        "ControlMaster=no".to_string(),
-        "-o".to_string(),
-        "ControlPath=none".to_string(),
-        "-o".to_string(),
-        "ControlPersist=no".to_string(),
-        "-o".to_string(),
-        "ServerAliveInterval=10".to_string(),
-        "-o".to_string(),
-        "ServerAliveCountMax=3".to_string(),
-        "-D".to_string(),
-        format!("127.0.0.1:{ssh_socks}"),
-    ];
+    let mut args = vec!["-N".to_string()];
+    append_hermetic_ssh_base_args(&mut args, false);
+    args.extend(
+        [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "ServerAliveInterval=10",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-D",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    args.push(format!("127.0.0.1:{ssh_socks}"));
     if let Some(p) = ssh_port {
         args.push("-p".to_string());
         args.push(p.to_string());
@@ -1973,10 +2030,10 @@ fn build_ssh_tunnel_args(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_ssh_tunnel_args, EMBEDDED_PEER_AGENT_PY};
+    use super::{build_ssh_bootstrap_args, build_ssh_tunnel_args, EMBEDDED_PEER_AGENT_PY};
 
     #[test]
-    fn ssh_tunnel_args_disable_control_master_and_include_forwards() {
+    fn ssh_tunnel_and_bootstrap_args_enforce_hermetic_flags() {
         let args = build_ssh_tunnel_args(
             "user@example.com",
             Some(2222),
@@ -1986,8 +2043,14 @@ mod tests {
         );
         assert_eq!(args.first().map(String::as_str), Some("-N"));
         assert_eq!(args.last().map(String::as_str), Some("user@example.com"));
+        for flag in ["-T", "-x"] {
+            assert!(args.iter().any(|a| a == flag), "missing {flag} in {args:?}");
+        }
         for pair in [
             ["-o", "BatchMode=yes"],
+            ["-o", "StrictHostKeyChecking=accept-new"],
+            ["-o", "PermitLocalCommand=no"],
+            ["-o", "ForwardAgent=no"],
             ["-o", "ExitOnForwardFailure=yes"],
             ["-o", "ControlMaster=no"],
             ["-o", "ControlPath=none"],
@@ -2003,10 +2066,31 @@ mod tests {
                 args
             );
         }
+
+        let boot = build_ssh_bootstrap_args("user@example.com", Some(2222), false, "echo '{}'");
+        for flag in ["-T", "-x"] {
+            assert!(boot.iter().any(|a| a == flag), "missing {flag} in {boot:?}");
+        }
+        for pair in [
+            ["-o", "ClearAllForwardings=yes"],
+            ["-o", "PermitLocalCommand=no"],
+            ["-o", "ForwardAgent=no"],
+            ["-o", "ControlMaster=no"],
+            ["-o", "ControlPath=none"],
+            ["-o", "ControlPersist=no"],
+            ["-o", "BatchMode=yes"],
+        ] {
+            assert!(
+                boot.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1]),
+                "missing {:?} in {:?}",
+                pair,
+                boot
+            );
+        }
     }
 
     #[test]
-    fn ssh_tunnel_args_override_user_control_master_config_in_openssh() {
+    fn ssh_args_override_hostile_user_ssh_config_in_openssh() {
         let tmp_cfg = std::env::temp_dir().join(format!(
             "egfx-mesh-ssh-mux-test-{}.cfg",
             std::process::id()
@@ -2016,6 +2100,13 @@ mod tests {
             "  ControlMaster auto\n",
             "  ControlPath /tmp/egfx-mesh-test-mux-%r@%h-%p\n",
             "  ControlPersist 600\n",
+            "  RequestTTY force\n",
+            "  ForwardX11 yes\n",
+            "  ForwardAgent yes\n",
+            "  PermitLocalCommand yes\n",
+            "  LocalCommand echo POLLUTED\n",
+            "  LocalForward 127.0.0.1:59123 127.0.0.1:80\n",
+            "  DynamicForward 127.0.0.1:59124\n",
         );
         std::fs::write(&tmp_cfg, cfg_body).expect("write temp ssh config");
         let tunnel_args = build_ssh_tunnel_args(
@@ -2025,41 +2116,106 @@ mod tests {
             63902,
             "127.0.0.1:58170",
         );
-        let output = std::process::Command::new("ssh")
+        let boot_args = build_ssh_bootstrap_args("example.com", Some(2222), false, "true");
+        let tunnel_out = std::process::Command::new("ssh")
             .arg("-F")
             .arg(&tmp_cfg)
             .arg("-G")
             .args(&tunnel_args)
             .output();
+        let boot_out = std::process::Command::new("ssh")
+            .arg("-F")
+            .arg(&tmp_cfg)
+            .arg("-G")
+            .args(&boot_args)
+            .output();
         let _ = std::fs::remove_file(&tmp_cfg);
-        let out = match output {
-            Ok(o) => o,
-            Err(_) => return,
+        let (Ok(tout), Ok(bout)) = (tunnel_out, boot_out) else {
+            return;
         };
+        for (label, out) in [("tunnel", &tout), ("bootstrap", &bout)] {
+            assert!(
+                out.status.success(),
+                "ssh -G ({label}) failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout
+                    .lines()
+                    .any(|l| matches!(l.trim(), "controlmaster false" | "controlmaster no")),
+                "{label}: expected disabled controlmaster in ssh -G output, got:\n{stdout}"
+            );
+            assert!(
+                !stdout.lines().any(|l| {
+                    let t = l.trim();
+                    t.starts_with("controlpath ") && t != "controlpath none"
+                }),
+                "{label}: expected controlpath disabled in ssh -G output, got:\n{stdout}"
+            );
+            assert!(
+                stdout
+                    .lines()
+                    .any(|l| matches!(l.trim(), "controlpersist no" | "controlpersist false")),
+                "{label}: expected disabled controlpersist in ssh -G output, got:\n{stdout}"
+            );
+            assert!(
+                stdout
+                    .lines()
+                    .any(|l| matches!(l.trim(), "requesttty no" | "requesttty false")),
+                "{label}: expected disabled requesttty in ssh -G output, got:\n{stdout}"
+            );
+            assert!(
+                stdout
+                    .lines()
+                    .any(|l| matches!(l.trim(), "forwardx11 no" | "forwardx11 false")),
+                "{label}: expected disabled forwardx11 in ssh -G output, got:\n{stdout}"
+            );
+            assert!(
+                stdout
+                    .lines()
+                    .any(|l| matches!(l.trim(), "forwardagent no" | "forwardagent false")),
+                "{label}: expected disabled forwardagent in ssh -G output, got:\n{stdout}"
+            );
+            assert!(
+                stdout.lines().any(|l| matches!(
+                    l.trim(),
+                    "permitlocalcommand no" | "permitlocalcommand false"
+                )),
+                "{label}: expected disabled permitlocalcommand in ssh -G output, got:\n{stdout}"
+            );
+        }
+
+        let t_stdout = String::from_utf8_lossy(&tout.stdout);
         assert!(
-            out.status.success(),
-            "ssh -G failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            t_stdout.lines().any(|l| matches!(
+                l.trim(),
+                "dynamicforward 127.0.0.1:63901" | "dynamicforward [127.0.0.1]:63901"
+            )),
+            "tunnel: expected CLI -D forward preserved, got:\n{t_stdout}"
         );
-        let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
-            stdout
+            t_stdout.lines().any(|l| matches!(
+                l.trim(),
+                "localforward 127.0.0.1:63902 127.0.0.1:58170"
+                    | "localforward [127.0.0.1]:63902 [127.0.0.1]:58170"
+            )),
+            "tunnel: expected CLI -L forward preserved, got:\n{t_stdout}"
+        );
+
+        let b_stdout = String::from_utf8_lossy(&bout.stdout);
+        assert!(
+            b_stdout
                 .lines()
-                .any(|l| matches!(l.trim(), "controlmaster false" | "controlmaster no")),
-            "expected disabled controlmaster in ssh -G output, got:\n{stdout}"
+                .any(|l| matches!(l.trim(), "clearallforwardings yes" | "clearallforwardings true")),
+            "bootstrap: expected clearallforwardings enabled, got:\n{b_stdout}"
         );
         assert!(
-            !stdout.lines().any(|l| {
+            !b_stdout.lines().any(|l| {
                 let t = l.trim();
-                t.starts_with("controlpath ") && t != "controlpath none"
+                t.starts_with("localforward ") || t.starts_with("dynamicforward ")
             }),
-            "expected controlpath to be disabled (none/omitted) in ssh -G output, got:\n{stdout}"
-        );
-        assert!(
-            stdout
-                .lines()
-                .any(|l| matches!(l.trim(), "controlpersist no" | "controlpersist false")),
-            "expected disabled controlpersist in ssh -G output, got:\n{stdout}"
+            "bootstrap: expected hostile ssh_config forwards cleared, got:\n{b_stdout}"
         );
     }
 
@@ -2100,6 +2256,11 @@ src = sys.stdin.read()
 tree = ast.parse(src, filename="peer_agent.py", feature_version=(3, 8))
 compile(tree, "peer_agent.py", "exec")
 hazards = []
+banned_attrs = {
+    "to_thread", "removeprefix", "removesuffix", "is_relative_to",
+    "with_stem", "randbytes", "BooleanOptionalAction", "orig_argv",
+    "bit_count", "pairwise",
+}
 class NonAnnChecker(ast.NodeVisitor):
     def visit_FunctionDef(self, n):
         for s in n.body: self.visit(s)
@@ -2110,6 +2271,12 @@ class NonAnnChecker(ast.NodeVisitor):
     def visit_Subscript(self, n):
         if isinstance(n.value, ast.Name) and n.value.id in ("list", "dict", "tuple", "set", "frozenset", "type"):
             hazards.append((n.lineno, f"runtime {n.value.id}[...]"))
+        self.generic_visit(n)
+    def visit_Attribute(self, n):
+        if n.attr in banned_attrs:
+            hazards.append((n.lineno, f"py3.9+ attr .{n.attr}"))
+        elif n.attr == "readlink" and not (isinstance(n.value, ast.Name) and n.value.id == "os"):
+            hazards.append((n.lineno, "py3.9+ Path.readlink"))
         self.generic_visit(n)
 NonAnnChecker().visit(tree)
 if hazards:

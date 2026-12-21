@@ -370,7 +370,7 @@
     (if (or (null rg) (string-empty-p query))
         (progn (funcall done) nil)
       (egaf-process-run
-       (list rg "--vimgrep" "--smart-case" "--no-heading"
+       (list rg "--no-config" "--vimgrep" "--smart-case" "--no-heading"
              "--color=never" "--max-count=40" "--" query ".")
        :directory root
        :name "evoke-rg"
@@ -439,11 +439,14 @@
   "Collect Git working-tree changes and local branches for the current repo."
   (when-let* ((root (evoke--git-root)))
     (let ((default-directory root)
+          (process-environment (cons "GIT_OPTIONAL_LOCKS=0" process-environment))
           (out nil))
       ;; Uncommitted changes
       (let ((st-out (with-temp-buffer
                       (ignore-errors
-                        (call-process "git" nil t nil "status" "--porcelain"))
+                        (call-process "git" nil t nil
+                                      "--no-pager" "-c" "color.ui=false"
+                                      "status" "--porcelain"))
                       (buffer-string))))
         (dolist (line (split-string st-out "\n" t))
           (when (>= (length line) 4)
@@ -465,7 +468,9 @@
       ;; Local branches
       (let ((br-out (with-temp-buffer
                       (ignore-errors
-                        (call-process "git" nil t nil "branch"
+                        (call-process "git" nil t nil
+                                      "--no-pager" "-c" "color.ui=false"
+                                      "branch"
                                       "--format=%(HEAD)|%(refname:short)|%(subject)"))
                       (buffer-string))))
         (dolist (line (split-string br-out "\n" t))

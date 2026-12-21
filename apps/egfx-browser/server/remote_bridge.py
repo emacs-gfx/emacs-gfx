@@ -44,6 +44,7 @@ from .p2p_transport import (
     gather_udp_candidates,
     open_local_direct_connection,
     should_route_via_remote,
+    to_thread_compat,
 )
 from .protocol import (
     ERR_INTERNAL,
@@ -240,6 +241,42 @@ def sanitize_remote_slug(host: str, ssh_port: int | None = None) -> str:
     if not slug or not slug[0].isalnum():
         slug = f"h-{slug}" if slug else "ssh"
     return slug[:48]
+
+
+def hermetic_ssh_base_args(*, for_tunnel: bool, connect_timeout: int) -> list[str]:
+    """Return OpenSSH flags isolated from ambient `~/.ssh/config` side effects."""
+    base = [
+        "-T",
+        "-x",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "PermitLocalCommand=no",
+        "-o",
+        "ForwardAgent=no",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "ControlPersist=no",
+        "-o",
+        f"ConnectTimeout={int(connect_timeout)}",
+    ]
+    if for_tunnel:
+        return [
+            "-N",
+            *base,
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "ServerAliveInterval=12",
+            "-o",
+            "ServerAliveCountMax=2",
+        ]
+    return [*base, "-o", "ClearAllForwardings=yes"]
 
 
 def _allocate_free_port() -> int:
@@ -465,15 +502,19 @@ def probe_remote_host(
         '"$(hostname 2>/dev/null || uname -n 2>/dev/null || echo remote)"'
     )
 
+    if host.strip().startswith("-"):
+        raise RpcFail(ERR_USAGE, f"非法 SSH 目标主机名: {host!r}", "usage")
     ssh_candidates = resolve_ssh_host_candidates(host, ssh_port)
     last_err: Exception | None = None
     last_detail = ""
 
     for idx, cand_host in enumerate(ssh_candidates):
+        if cand_host.strip().startswith("-"):
+            continue
         has_more = idx + 1 < len(ssh_candidates)
         conn_to = 4 if has_more else 8
         proc_to = min(timeout, 6.5) if has_more else timeout
-        cmd = [ssh_bin, "-o", f"ConnectTimeout={conn_to}"]
+        cmd = [ssh_bin, *hermetic_ssh_base_args(for_tunnel=False, connect_timeout=conn_to)]
         if ssh_port:
             cmd += ["-p", str(ssh_port)]
         cmd += [cand_host, remote_sh]
@@ -748,7 +789,7 @@ class ManagedRemoteGateway:
             return list(self.dev_ports)
         # Fallback over SSH when running in pure SSH mode
         try:
-            probe = await asyncio.to_thread(
+            probe = await to_thread_compat(
                 probe_remote_host,
                 self.host,
                 ssh_port=self.ssh_port,
@@ -941,7 +982,7 @@ class ManagedRemoteGateway:
 
         if want_p2p:
             local_udp_sock = create_bound_udp_socket("0.0.0.0", 0)
-            local_cands = await asyncio.to_thread(
+            local_cands = await to_thread_compat(
                 gather_udp_candidates, local_udp_sock, enable_stun=True, stun_timeout=0.95
             )
         client_nat = "unknown"
@@ -951,7 +992,7 @@ class ManagedRemoteGateway:
                 break
 
         try:
-            probe = await asyncio.to_thread(
+            probe = await to_thread_compat(
                 probe_remote_host,
                 self.host,
                 ssh_port=self.ssh_port,
@@ -1066,21 +1107,11 @@ class ManagedRemoteGateway:
         err_log = log_dir / f"ssh-{self.slug}.log"
         err_fd = os.open(str(err_log), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 
+        if self.effective_ssh_host.strip().startswith("-"):
+            raise RpcFail(ERR_USAGE, f"非法 SSH 目标主机名: {self.effective_ssh_host!r}", "usage")
         ssh_cmd = [
             ssh_bin,
-            "-N",
-            "-o",
-            "ControlMaster=no",
-            "-o",
-            "ControlPath=none",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "ConnectTimeout=8",
-            "-o",
-            "ServerAliveInterval=12",
-            "-o",
-            "ServerAliveCountMax=2",
+            *hermetic_ssh_base_args(for_tunnel=True, connect_timeout=8),
         ]
         if self.ssh_port:
             ssh_cmd += ["-p", str(self.ssh_port)]
@@ -1112,7 +1143,7 @@ class ManagedRemoteGateway:
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 break
-            if await asyncio.to_thread(_socks5_handshake_ok, up_socks, 0.3):
+            if await to_thread_compat(_socks5_handshake_ok, up_socks, 0.3):
                 ready = True
                 break
             await asyncio.sleep(0.05)
@@ -1140,7 +1171,7 @@ class ManagedRemoteGateway:
         if up_rpc and self.remote_token:
             try:
                 t_ping = time.monotonic()
-                await asyncio.to_thread(
+                await to_thread_compat(
                     call_forwarded_remote_broker,
                     up_rpc,
                     self.remote_token,
@@ -1171,7 +1202,7 @@ class ManagedRemoteGateway:
                 if self.mux is not None and not self.mux.closed and self.mux.peer_addr:
                     healthy = True
                 elif self._ssh_proc is not None and self._ssh_proc.poll() is None:
-                    healthy = await asyncio.to_thread(
+                    healthy = await to_thread_compat(
                         _socks5_handshake_ok, self._ssh_up_socks_port, 0.4
                     )
 
@@ -1183,7 +1214,7 @@ class ManagedRemoteGateway:
                         and self.remote_token
                     ):
                         try:
-                            pres = await asyncio.to_thread(
+                            pres = await to_thread_compat(
                                 call_forwarded_remote_broker,
                                 self.rpc_port,
                                 self.remote_token,

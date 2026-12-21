@@ -29,7 +29,7 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
-from server.p2p_transport import scan_listening_dev_ports  # noqa: E402
+from server.p2p_transport import scan_listening_dev_ports, to_thread_compat  # noqa: E402
 from server.protocol import (  # noqa: E402
     BROKER_PROTOCOL_REV,
     ERR_AUTH,
@@ -310,7 +310,7 @@ class RemotePeerSessionLink:
                 remote_tabs = self._build_remote_tabs_payload(snap.get("tabs") or [])
                 act_tid = str(snap.get("active_tab_id") or "")
                 try:
-                    await asyncio.to_thread(
+                    await to_thread_compat(
                         call_forwarded_remote_broker,
                         rpc_p,
                         rtok,
@@ -326,7 +326,7 @@ class RemotePeerSessionLink:
                 batch = list(self._pending_cookies)
                 doms = sorted(self._pending_cookie_domains)
                 try:
-                    await asyncio.to_thread(
+                    await to_thread_compat(
                         call_forwarded_remote_broker,
                         rpc_p,
                         rtok,
@@ -349,7 +349,7 @@ class RemotePeerSessionLink:
                 origins_map = {k: v[0] for k, v in sbatch.items()}
                 allow_e = any(v[1] for v in sbatch.values())
                 try:
-                    await asyncio.to_thread(
+                    await to_thread_compat(
                         call_forwarded_remote_broker,
                         rpc_p,
                         rtok,
@@ -449,7 +449,7 @@ class RemotePeerSessionLink:
             except (ConnectionError, EOFError, ValueError):
                 pass
         if self.gateway.has_remote_broker and self.gateway.rpc_port and self.gateway.remote_token:
-            return await asyncio.to_thread(
+            return await to_thread_compat(
                 call_forwarded_remote_broker,
                 self.gateway.rpc_port,
                 self.gateway.remote_token,
@@ -1384,7 +1384,7 @@ class BrowserBroker:
             res = await link._rpc_call(method, params, timeout=timeout)
             return res if isinstance(res, dict) else {"result": res}
         if gw.has_remote_broker and gw.rpc_port > 0 and gw.remote_token:
-            res = await asyncio.to_thread(
+            res = await to_thread_compat(
                 call_forwarded_remote_broker,
                 gw.rpc_port,
                 gw.remote_token,
@@ -1901,7 +1901,7 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
             finally:
                 loop.call_soon_threadsafe(self._active_downloads.pop, download_id, None)
 
-        rec["task"] = asyncio.create_task(asyncio.to_thread(_worker))
+        rec["task"] = asyncio.create_task(to_thread_compat(_worker))
         return {
             "id": download_id,
             "url": url,
@@ -3172,7 +3172,7 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
                 rtabs, cks_by_tab = [], {}
                 if entry.get("has_remote_broker") and gw.link_state == "connected":
                     try:
-                        rtabs, cks_by_tab = await asyncio.to_thread(
+                        rtabs, cks_by_tab = await to_thread_compat(
                             fetch_remote_tabs_and_cookies_via_tunnel, entry
                         )
                         fetch_ok = True
@@ -3180,7 +3180,7 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
                         fetch_ok = False
                     if fetch_ok and gw.rpc_port:
                         try:
-                            sres = await asyncio.to_thread(
+                            sres = await to_thread_compat(
                                 call_forwarded_remote_broker,
                                 gw.rpc_port,
                                 gw.remote_token,
@@ -3221,7 +3221,7 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
                     remote_storage_raw = gw.initial_storage_vault
                 elif fetch_ok and gw.rpc_port and gw.remote_token:
                     try:
-                        sres = await asyncio.to_thread(
+                        sres = await to_thread_compat(
                             call_forwarded_remote_broker,
                             gw.rpc_port,
                             gw.remote_token,
@@ -3296,7 +3296,7 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
                 and gw.remote_token
             ):
                 try:
-                    vres = await asyncio.to_thread(
+                    vres = await to_thread_compat(
                         call_forwarded_remote_broker,
                         gw.rpc_port,
                         gw.remote_token,
@@ -3492,7 +3492,7 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
             if gw.slug in self._remote_links:
                 await self._remote_links[gw.slug].flush_pending(timeout=4.0)
             entry_sel = gw.to_entry()
-            rtabs, cks_by_tab = await asyncio.to_thread(
+            rtabs, cks_by_tab = await to_thread_compat(
                 fetch_remote_tabs_and_cookies_via_tunnel, entry_sel
             )
             norm_rtabs = []
@@ -3517,7 +3517,7 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
             merged_cks: list[Any] = []
             if gw.has_remote_broker and gw.rpc_port:
                 try:
-                    vres = await asyncio.to_thread(
+                    vres = await to_thread_compat(
                         call_forwarded_remote_broker,
                         gw.rpc_port,
                         gw.remote_token,
@@ -3531,7 +3531,7 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
                 except Exception:
                     pass
                 try:
-                    sres = await asyncio.to_thread(
+                    sres = await to_thread_compat(
                         call_forwarded_remote_broker,
                         gw.rpc_port,
                         gw.remote_token,
@@ -3731,7 +3731,7 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
             raw_p = str(p.get("path") or "").strip()
             if not raw_p:
                 raise RpcFail(ERR_USAGE, "fs.read_chunk 缺少 path", "usage")
-            return await asyncio.to_thread(
+            return await to_thread_compat(
                 self._fs_read_chunk_local,
                 raw_p,
                 int(p.get("offset") or 0),

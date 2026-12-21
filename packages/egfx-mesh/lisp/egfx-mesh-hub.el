@@ -113,7 +113,6 @@
   "Dynamic label for `s' fast code search."
   (format "Search code on %s..." (egfx-mesh-current-node)))
 
-;;;###autoload
 (defun egfx-mesh-open-cockpit ()
   "Open the 120 FPS graphical Mesh Cockpit (`egaf-mesh')."
   (interactive)
@@ -123,7 +122,6 @@
       (call-interactively #'egaf-mesh)
     (egfx-mesh-nodes)))
 
-;;;###autoload
 (defun egfx-mesh-toggle-sidebar ()
   "Toggle the docked 120 FPS Mesh Cockpit sidebar (`egaf-mesh-sidebar')."
   (interactive)
@@ -133,7 +131,6 @@
       (call-interactively #'egaf-mesh-sidebar)
     (user-error "Package `egaf-mesh' is not installed")))
 
-;;;###autoload
 (defun egfx-mesh-open-web ()
   "Open a webpage or Omnibar in 120 FPS `egfx-browser' synced to active host."
   (interactive)
@@ -144,7 +141,6 @@
     (let ((u (read-string "Open URL: ")))
       (funcall egfx-mesh-open-url-function u (egfx-mesh-current-node)))))
 
-;;;###autoload
 (defun egfx-mesh-search-memory ()
   "Search full-text memory of previously read web pages (`egfx-browser')."
   (interactive)
@@ -154,7 +150,6 @@
       (call-interactively #'egfx-browser-memory-search)
     (user-error "Package `egfx-browser' is not installed")))
 
-;;;###autoload
 (defun egfx-mesh-keep-alive-pages ()
   "Inspect 24/7 cloud Keep-Alive background web pages."
   (interactive)
@@ -164,7 +159,6 @@
       (call-interactively #'egfx-browser-process-list)
     (user-error "Package `egfx-browser' is not installed")))
 
-;;;###autoload
 (defun egfx-mesh-watched-pages ()
   "Inspect 24/7 noise-masked watched web pages and change alerts."
   (interactive)
@@ -174,7 +168,6 @@
       (call-interactively #'egfx-browser-watch-list)
     (user-error "Package `egfx-browser' is not installed")))
 
-;;;###autoload
 (defun egfx-mesh-run-action ()
   "Run a recorded millisecond web quick action (`WebSyscall')."
   (interactive)
@@ -184,7 +177,6 @@
       (call-interactively #'egfx-browser-syscall-run)
     (user-error "Package `egfx-browser' is not installed")))
 
-;;;###autoload (autoload 'egfx-mesh "egfx-mesh" nil t)
 (transient-define-prefix egfx-mesh ()
   "Unified single-page workspace hub for Host, Terminal, Files, AI, and Web."
   [:description egfx-mesh--hub-banner

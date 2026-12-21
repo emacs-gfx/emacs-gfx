@@ -273,7 +273,6 @@
 ;; Complete Emacs `file-name-handler-alist' Implementation
 ;; ---------------------------------------------------------------------------
 
-;;;###autoload
 (defun egfx-mesh-file-name-handler (operation &rest args)
   "Emacs `file-name-handler-alist' dispatcher for `/mesh:<host>:<path>'."
   (pcase operation
@@ -910,16 +909,8 @@
   "Keep `egfx-mesh-file-name-handler' ahead of Tramp in `file-name-handler-alist'."
   (setq file-name-handler-alist
         (cons '("\\`/mesh:" . egfx-mesh-file-name-handler)
-              (cl-remove-if
-               (lambda (entry)
-                 (eq (cdr entry) 'egfx-mesh-file-name-handler))
-               file-name-handler-alist))))
-
-;;;###autoload
-(setq file-name-handler-alist
-      (cons '("\\`/mesh:" . egfx-mesh-file-name-handler)
-            (assq-delete-all 'egfx-mesh-file-name-handler
-                             file-name-handler-alist)))
+              (rassq-delete-all 'egfx-mesh-file-name-handler
+                                file-name-handler-alist))))
 
 (defun egfx-mesh-fs--not-tramp-p (orig-fn name)
   "Ensure `tramp-tramp-file-p' never claims `/mesh:...' file names."
@@ -953,7 +944,6 @@
             (setq found (symbol-value 'egfx-mesh-term--cwd))))))
     (or found "~")))
 
-;;;###autoload
 (defun egfx-mesh-dired (&optional node dir)
   "Open native Emacs `Dired' on NODE (`\"local\"' or remote host) at DIR."
   (interactive
@@ -969,7 +959,6 @@
          (target (egfx-mesh-remote-path eff-node eff-dir)))
     (dired target)))
 
-;;;###autoload
 (defun egfx-mesh-find-file (node path &optional line col)
   "Open local or remote `/mesh:NODE:PATH' directly in Emacs and jump to LINE:COL."
   (interactive
@@ -1104,7 +1093,6 @@
   "Major mode for navigating remote and local Mesh `ripgrep' results."
   (setq truncate-lines t))
 
-;;;###autoload
 (defun egfx-mesh-rg (query &optional node dir glob)
   "Search QUERY inside DIR on NODE (`ripgrep' + pure-Rust fallback)."
   (interactive

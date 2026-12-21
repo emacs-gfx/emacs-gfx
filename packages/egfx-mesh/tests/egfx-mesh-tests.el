@@ -431,5 +431,38 @@
            "pty.kill" '(("node" . "local") ("pty_id" . "ert_vt500") ("remove" . t)) 3.0))
         (when (buffer-live-p tbuf) (kill-buffer tbuf))))))
 
+(ert-deftest egfx-mesh-test-handler-dedup-and-hermetic-git-status ()
+  "Verify `/mesh:' handler deduplication and lock-free `vfs.git_status'."
+  ;; 1. Repeated `egfx-mesh-fs--install-handler' calls never leave duplicate
+  ;;    entries and keep `/mesh:' ahead of Tramp.
+  (egfx-mesh-fs--install-handler)
+  (egfx-mesh-fs--install-handler)
+  (should (= 1 (cl-count-if
+                (lambda (e) (eq (cdr e) 'egfx-mesh-file-name-handler))
+                file-name-handler-alist)))
+  (should (eq (find-file-name-handler "/mesh:testhost:/tmp" 'file-exists-p)
+              'egfx-mesh-file-name-handler))
+  ;; 2. `vfs.git_status' works with `.git/index.lock' held and `color.ui=always'.
+  (skip-unless (executable-find "git"))
+  (egfx-mesh-test--with-daemon
+    (let ((repo (make-temp-file "egfx-mesh-git-hermetic-" t)))
+      (unwind-protect
+          (let ((default-directory (file-name-as-directory repo)))
+            (should (zerop (call-process "git" nil nil nil "init" "-q")))
+            (should (zerop (call-process "git" nil nil nil "config" "color.ui" "always")))
+            (with-temp-file (expand-file-name "hello.txt" repo)
+              (insert "hermetic\n"))
+            ;; Hold `.git/index.lock' to prove `GIT_OPTIONAL_LOCKS=0' prevents race failure!
+            (with-temp-file (expand-file-name ".git/index.lock" repo)
+              (insert "locked"))
+            (let* ((res (egfx-mesh-rpc-sync
+                         "vfs.git_status" `(("node" . "local") ("root" . ,repo)) 5.0))
+                   (files (append (alist-get 'files res) nil)))
+              (should (eq (alist-get 'ok res) t))
+              (should (= (alist-get 'dirty_count res) 1))
+              (should (equal (alist-get 'path (car files)) "hello.txt"))
+              (should-not (string-search "\x1b" (alist-get 'status (car files))))))
+        (ignore-errors (delete-directory repo t))))))
+
 (provide 'egfx-mesh-tests)
 ;;; egfx-mesh-tests.el ends here

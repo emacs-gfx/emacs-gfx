@@ -1265,6 +1265,7 @@ def vfs_search(raw_root: str, query: str, glob_flt: str = "", limit: int = 100) 
     try:
         cmd = [
             "rg",
+            "--no-config",
             "--no-heading",
             "--with-filename",
             "--line-number",
@@ -1533,7 +1534,14 @@ class PeerDaemon:
             return vfs_search(str(p.get("root") or "."), str(p.get("query") or ""), str(p.get("glob") or ""), int(p.get("limit") or 100))
         if method == "vfs.git_status":
             root = str(expand_path(str(p.get("root") or ".")))
-            pr = subprocess.run(["git", "-C", root, "status", "--porcelain=v1", "-b"], capture_output=True, text=True, timeout=6)
+            git_env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+            pr = subprocess.run(
+                ["git", "--no-pager", "-c", "color.ui=false", "-C", root, "status", "--porcelain=v1", "-b"],
+                env=git_env,
+                capture_output=True,
+                text=True,
+                timeout=6,
+            )
             return {"ok": pr.returncode == 0, "root": root, "raw": pr.stdout}
         if method == "session.get":
             return self.vault.get_session(str(p.get("session_id") or "default"))

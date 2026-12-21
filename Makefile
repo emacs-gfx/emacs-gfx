@@ -6,7 +6,7 @@ SITE_DIST ?= site/dist
 # Derive package build order from workspace.json (single source of truth),
 # with an explicit fallback when Python is unavailable.
 PACKAGES_FROM_WS := $(shell $(PYTHON) -c 'import json; d = json.load(open("workspace.json", encoding="utf-8")); print(" ".join(m["path"] for m in d.get("packages", {}).values() if isinstance(m, dict) and m.get("path")))' 2>/dev/null)
-PACKAGES := $(if $(strip $(PACKAGES_FROM_WS)),$(PACKAGES_FROM_WS),packages/egfx packages/egaf packages/egfx-audio packages/egfx-wgpu apps/egfx-browser apps/egaf-monitor games/egfx-game games/egfx-retro games/egfx-doom games/egfx-tyrian games/egfx-bevy games/egfx-arcade)
+PACKAGES := $(if $(strip $(PACKAGES_FROM_WS)),$(PACKAGES_FROM_WS),packages/egfx packages/egaf packages/evoke packages/egfx-audio packages/egfx-wgpu packages/egfx-mesh apps/egfx-browser apps/egaf-monitor apps/egaf-mesh apps/egaf-ncm games/egfx-game games/egfx-retro games/egfx-doom games/egfx-tyrian games/egfx-bevy games/egfx-arcade)
 NATIVE_PACKAGES := $(strip $(foreach dir,$(PACKAGES),$(if $(wildcard $(dir)/native/Makefile),$(dir))))
 
 .PHONY: all check compile test native clean autoloads archive archive-drift archive-bump site-build site-dev site-publish site-publish-preview
@@ -30,6 +30,8 @@ check:
 		echo "=== check $$dir ==="; \
 		$(MAKE) -C "$$dir" EMACS="$(EMACS)" check; \
 	done
+	@echo "=== check hermeticity, Python 3.8 baseline & cold-boot isolation ==="
+	@$(PYTHON) scripts/check-hermetic.py --root . --emacs "$(EMACS)"
 
 native:
 	@set -e; for dir in $(NATIVE_PACKAGES); do \

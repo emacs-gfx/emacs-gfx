@@ -1,6 +1,6 @@
 """Multi-path P2P UDP hole-punching, reliable stream mux, and split-tunneling.
 
-Self-contained Python 3.9+ standard-library module (zero third-party dependencies)
+Self-contained Python 3.8+ standard-library module (zero third-party dependencies)
 that runs both locally inside `egfx_browserd` and remotely as an ephemeral
 user-space P2P peer agent (`python3 - --remote-agent`):
 
@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import errno
+import functools
 import hashlib
 import hmac
 import ipaddress
@@ -58,6 +59,14 @@ PROTO_VER = 1
 MAC_LEN = 16
 MAX_CHUNK = 1140  # 16B hdr + 9B frame hdr + 1140B data + 16B tag = 1181B (< 1280 MTU)
 MAX_INFLIGHT = 192
+
+
+async def to_thread_compat(
+    func: Callable[..., Any], *args: Any, **kwargs: Any
+) -> Any:
+    """Python 3.8+ replacement for `asyncio.to_thread` (added in Python 3.9)."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, functools.partial(func, *args, **kwargs))
 
 FT_PUNCH = 0x01
 FT_PUNCH_ACK = 0x02
@@ -1089,7 +1098,7 @@ class UdpMuxSession:
                             for _tick in range(4):
                                 if waiter.done():
                                     break
-                                rlist, _, _ = await asyncio.to_thread(
+                                rlist, _, _ = await to_thread_compat(
                                     select.select, bday_socks, [], [], 0.045
                                 )
                                 for rsk in rlist:

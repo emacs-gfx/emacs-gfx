@@ -606,19 +606,30 @@
             (cond
              ((and (eq kind 'file) root rel)
               (let* ((default-directory root)
+                     (process-environment (cons "GIT_OPTIONAL_LOCKS=0" process-environment))
                      (diff (with-temp-buffer
-                             (ignore-errors (call-process "git" nil t nil "diff" "--" rel))
+                             (ignore-errors
+                               (call-process "git" nil t nil
+                                             "--no-pager" "-c" "color.ui=false"
+                                             "diff" "--no-ext-diff" "--no-color" "--" rel))
                              (when (= (buffer-size) 0)
-                               (ignore-errors (call-process "git" nil t nil "diff" "--cached" "--" rel)))
+                               (ignore-errors
+                                 (call-process "git" nil t nil
+                                               "--no-pager" "-c" "color.ui=false"
+                                               "diff" "--no-ext-diff" "--no-color"
+                                               "--cached" "--" rel)))
                              (buffer-string))))
                 (if (string-empty-p (string-trim diff))
                     (evoke--preview-file-rich (expand-file-name rel root) st)
                   (evoke--preview-diff-box diff st))))
              ((and (eq kind 'branch) root branch)
               (let* ((default-directory root)
+                     (process-environment (cons "GIT_OPTIONAL_LOCKS=0" process-environment))
                      (log (with-temp-buffer
                             (ignore-errors
-                              (call-process "git" nil t nil "log" "-n" "10"
+                              (call-process "git" nil t nil
+                                            "--no-pager" "-c" "color.ui=false"
+                                            "log" "--no-color" "-n" "10"
                                             "--oneline" branch))
                             (buffer-string))))
                 (egaf-box :width 'fill :padding 10.0 :radius 6.0 :bg surf2

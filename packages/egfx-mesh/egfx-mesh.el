@@ -434,6 +434,18 @@
 
 ;;; Code:
 
+;;;###autoload
+(progn
+  (setq file-name-handler-alist
+        (cons '("\\`/mesh:" . egfx-mesh-file-name-handler)
+              (rassq-delete-all 'egfx-mesh-file-name-handler
+                                file-name-handler-alist)))
+  (with-eval-after-load 'tramp
+    (setq file-name-handler-alist
+          (cons '("\\`/mesh:" . egfx-mesh-file-name-handler)
+                (rassq-delete-all 'egfx-mesh-file-name-handler
+                                  file-name-handler-alist)))))
+
 (eval-and-compile
   (dolist (f (list (bound-and-true-p byte-compile-current-file)
                    (and load-file-name

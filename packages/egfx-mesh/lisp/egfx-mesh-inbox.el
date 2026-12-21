@@ -200,7 +200,6 @@
   "Major mode for triaging multi-machine AI Agent and browser attention items."
   (setq truncate-lines t))
 
-;;;###autoload
 (defun egfx-mesh-inbox ()
   "Open the unified multi-machine Attention Inbox (`*Mesh Inbox*')."
   (interactive)
@@ -209,7 +208,6 @@
     (pop-to-buffer buf)
     buf))
 
-;;;###autoload
 (defun egfx-mesh-inbox-next ()
   "Jump immediately to the top waiting task across all connected Mesh nodes."
   (interactive)

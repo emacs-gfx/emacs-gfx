@@ -1055,7 +1055,6 @@ shortcuts, prefix keys (`C-c c t', `C-x'), `which-key', and `ace-window' native.
                                #'egfx-mesh-term--fallback-tick))))))
     buf))
 
-;;;###autoload
 (defun egfx-mesh-shell (&optional node name cwd)
   "Open or re-attach persistent 120 FPS GPU shell NAME on NODE."
   (interactive
@@ -1069,7 +1068,6 @@ shortcuts, prefix keys (`C-c c t', `C-x'), `which-key', and `ace-window' native.
         (sid (or name "sh-1")))
     (egfx-mesh--open-pty-buffer eff-node sid sid nil cwd nil)))
 
-;;;###autoload
 (defun egfx-mesh-shell-named (&optional node name)
   "Prompt for a named persistent terminal session NAME on active host NODE."
   (interactive
@@ -1079,7 +1077,6 @@ shortcuts, prefix keys (`C-c c t', `C-x'), `which-key', and `ace-window' native.
      (list nd (if (string-prefix-p "sh-" nm) nm (concat "sh-" nm)))))
   (egfx-mesh-shell (or node (egfx-mesh-current-node)) (or name "sh-2")))
 
-;;;###autoload
 (defun egfx-mesh-agent (command &optional node name cwd)
   "Run or re-attach persistent CLI process COMMAND in a 120 FPS Mesh terminal."
   (interactive
@@ -1094,7 +1091,6 @@ shortcuts, prefix keys (`C-c c t', `C-x'), `which-key', and `ace-window' native.
         (sid (or name (car (split-string command)))))
     (egfx-mesh--open-pty-buffer eff-node sid sid command cwd t)))
 
-;;;###autoload
 (defun egfx-mesh-term-list ()
   "Pick and attach to any running persistent PTY across all connected nodes."
   (interactive)
