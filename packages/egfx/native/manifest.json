@@ -12,7 +12,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-darwin-arm64.dylib"
           ],
-          "sha256": "803e8766e605fcb39f1ea822bf15af8f484733dc79daab1e8b176bafc2e481f1",
+          "sha256": "e2afa5f7b97d93f16f2e0029815115a9148baf53f72c9577ace2d91b4861d4e4",
           "size": 294928
         },
         "darwin-x86_64": {
@@ -20,7 +20,7 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-darwin-x86_64.dylib"
           ],
-          "sha256": "e65b1d1d0265ef1e44aa32a1d0643d348767bebdc40824e2319e5308678136cd",
+          "sha256": "13d6c9710ce267f3cd36865c5afc8d23d1ba88847b2ae154cd75ed5ed013f51a",
           "size": 282456
         },
         "linux-arm64": {
@@ -28,24 +28,24 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-linux-arm64.so"
           ],
-          "sha256": "ad3f043dcabe90e75de662c4aa77d9fc7f737f15d237b1ecd4e4c47229556a66",
-          "size": 356800
+          "sha256": "1908c8a788e8a2647e5b5719d5ba070a121d01f36a6fc6ccce688fa6979be931",
+          "size": 357104
         },
         "linux-x86_64": {
           "file": "egfx-core-v3-linux-x86_64.so",
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-linux-x86_64.so"
           ],
-          "sha256": "03ea97f572e53d2127eb44a2f09ae8345b6b4e1f81cb373cc88d3e93c19390af",
-          "size": 329032
+          "sha256": "782e630166ae8adceca7858d04db86f4533e7fc2b76da205846c61727c4addf6",
+          "size": 333456
         },
         "windows-x86_64": {
           "file": "egfx-core-v3-windows-x86_64.dll",
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-windows-x86_64.dll"
           ],
-          "sha256": "91fb9b4b25c3a576704600172fe93d06ab7e57b57ce278a269e205d3ab27a36a",
-          "size": 330951
+          "sha256": "d3e092ac26659b93ced7d432dff76e5afcf76a21eebb55d341b1cbf1fcaf2a55",
+          "size": 334352
         }
       }
     }
