@@ -1398,6 +1398,8 @@ struct egfx_host {
 	void *gtk_frame; /* GtkEventBox (HAS_WINDOW) isolating child allocation at (0,0) */
 	void *gtk_box;
 	int gtk_x, gtk_y, gtk_w, gtk_h, gtk_scale;
+	int gtk_z_index;
+	bool gtk_has_z;
 	bool gtk_shaped;
 	unsigned int gtk_remap_idle_id;
 	bool gtk_remap_nudge;
@@ -2977,6 +2979,12 @@ egfx_host_create (egfx_surface_t *surf)
 				g_lx.gtk_widget_show(h->gtk_box);
 			}
 		}
+		h->gtk_z_index = surf->cfg.z_index;
+		if (g_lx.g_object_set_data) {
+			void *hw = lx_gtk_host_widget(h);
+			if (hw)
+				g_lx.g_object_set_data(hw, "egfx-host", h);
+		}
 
 		memset(&surf->gpu_desc, 0, sizeof surf->gpu_desc);
 		surf->gpu_desc.api = EGFX_GPU_NONE;
@@ -3125,19 +3133,52 @@ lx_gtk_build_clip_region (int w, int hh, const egfx_rect_t *holes, int nholes)
 	return reg;
 }
 
+#define LX_MAX_PENDING_HIDES 64
+static int g_lx_sync_batch_depth = 0;
+static int g_lx_pending_hide_count = 0;
+static egfx_host_t *g_lx_pending_hides[LX_MAX_PENDING_HIDES];
+
+static void
+lx_batch_cancel_hide (egfx_host_t *h)
+{
+	if (!h)
+		return;
+	for (int i = 0; i < g_lx_pending_hide_count; i++) {
+		if (g_lx_pending_hides[i] == h)
+			g_lx_pending_hides[i] = NULL;
+	}
+}
+
+static void
+lx_batch_queue_hide (egfx_host_t *h)
+{
+	if (!h)
+		return;
+	for (int i = 0; i < g_lx_pending_hide_count; i++) {
+		if (g_lx_pending_hides[i] == h)
+			return;
+	}
+	for (int i = 0; i < g_lx_pending_hide_count; i++) {
+		if (g_lx_pending_hides[i] == NULL) {
+			g_lx_pending_hides[i] = h;
+			return;
+		}
+	}
+	if (g_lx_pending_hide_count < LX_MAX_PENDING_HIDES) {
+		g_lx_pending_hides[g_lx_pending_hide_count++] = h;
+		return;
+	}
+	void *host_w = lx_gtk_host_widget(h);
+	if (host_w && g_lx.gtk_widget_hide)
+		g_lx.gtk_widget_hide(host_w);
+}
+
 static void
 lx_gtk_apply_window_occlusion (void *gwin, int w, int hh,
                                const egfx_rect_t *holes, int nholes,
                                bool update_shape)
 {
-	if (!gwin)
-		return;
-	/* Keep embedded native container GdkWindows below sibling Emacs child
-	   frames (Browser Hub, transient menus, posframes) inside EmacsFixed
-	   while staying above EmacsFixed's own backing surface. */
-	if (g_lx.gdk_window_lower)
-		g_lx.gdk_window_lower(gwin);
-	if (!update_shape)
+	if (!gwin || !update_shape)
 		return;
 	if (nholes > 0 && holes && g_lx.gdk_window_shape_combine_region) {
 		void *reg = lx_gtk_build_clip_region(w, hh, holes, nholes);
@@ -3151,6 +3192,74 @@ lx_gtk_apply_window_occlusion (void *gwin, int w, int hh,
 		g_lx.gdk_window_shape_combine_region(gwin, NULL, 0, 0);
 		if (g_lx.gdk_window_input_shape_combine_region)
 			g_lx.gdk_window_input_shape_combine_region(gwin, NULL, 0, 0);
+	}
+}
+
+static void
+lx_gtk_collect_tier_hosts (void *container, egfx_host_t **out, int *cnt, int max_cnt)
+{
+	if (!container || !g_lx.gtk_container_get_children || !g_lx.g_object_get_data)
+		return;
+	GList *kids = g_lx.gtk_container_get_children(container);
+	for (GList *it = kids; it && *cnt < max_cnt; it = it->next) {
+		void *w = it->data;
+		if (!w)
+			continue;
+		egfx_host_t *sh = (egfx_host_t *) g_lx.g_object_get_data(w, "egfx-host");
+		if (!sh || !sh->native_container
+		    || atomic_load_explicit(&sh->destroyed, memory_order_acquire)
+		    || !atomic_load_explicit(&sh->visible, memory_order_acquire))
+			continue;
+		out[(*cnt)++] = sh;
+	}
+	if (kids && g_lx.g_list_free)
+		g_lx.g_list_free(kids);
+}
+
+/* Order all live visible `native_container` GdkWindows inside FIXED strictly
+   by `gtk_z_index` (e.g. cover `+1` > active `0` > spare `-10`) while keeping
+   every container below direct X11/Wayland GPU overlays (EGAF chrome, modal
+   scrim) and sibling `EmacsFixed` child frames. */
+static void
+lx_gtk_restack_containers (void *fixed)
+{
+	if (!fixed || !g_lx.gdk_window_lower || !g_lx.gtk_widget_get_window
+	    || !g_lx.gtk_container_get_children || !g_lx.g_object_get_data)
+		return;
+	void *fixed_win = g_lx.gtk_widget_get_window(fixed);
+	void *root = g_lx.g_object_get_data(fixed, "egfx-native-layer");
+	egfx_host_t *vis_hosts[128];
+	int n = 0;
+	if (root) {
+		static const char *const tier_keys[3] = {
+			"egfx-tier-top", "egfx-tier-main", "egfx-tier-bg"
+		};
+		for (int t = 0; t < 3; t++) {
+			void *tier = g_lx.g_object_get_data(root, tier_keys[t]);
+			if (tier)
+				lx_gtk_collect_tier_hosts(tier, vis_hosts, &n, 128);
+		}
+		lx_gtk_collect_tier_hosts(root, vis_hosts, &n, 128);
+	} else {
+		lx_gtk_collect_tier_hosts(fixed, vis_hosts, &n, 128);
+	}
+	/* Stable sort descending by `gtk_z_index`; lowering from highest Z down
+	   to lowest Z leaves higher-Z containers above lower-Z containers and all
+	   containers below non-container siblings. */
+	for (int i = 1; i < n; i++) {
+		egfx_host_t *cur = vis_hosts[i];
+		int j = i - 1;
+		while (j >= 0 && vis_hosts[j]->gtk_z_index < cur->gtk_z_index) {
+			vis_hosts[j + 1] = vis_hosts[j];
+			j--;
+		}
+		vis_hosts[j + 1] = cur;
+	}
+	for (int i = 0; i < n; i++) {
+		void *hw = lx_gtk_host_widget(vis_hosts[i]);
+		void *gw = hw ? g_lx.gtk_widget_get_window(hw) : NULL;
+		if (gw && gw != fixed_win)
+			g_lx.gdk_window_lower(gw);
 	}
 }
 
@@ -3192,6 +3301,7 @@ lx_gtk_apply_container_occlusion (egfx_host_t *h, void *fixed,
 		if (kids && g_lx.g_list_free)
 			g_lx.g_list_free(kids);
 	}
+	lx_gtk_restack_containers(fixed);
 	/* Raise any visible sibling Emacs child-frame GdkWindows above our WebView
 	   so pointer hit-testing inside the hole routes cleanly to the child frame. */
 	if (nholes > 0 && fixed && g_lx.gtk_container_get_children && g_lx.gdk_window_raise) {
@@ -3233,30 +3343,44 @@ lx_gtk_layer_destroyed_cb (void *layer, void *fixed)
 	}
 }
 
-/* Return one shared GtkFixed backing layer inside EmacsFixed so every native
-   container tab (Tab 1, Tab 2, ...) shares the same slot in EmacsFixed's
-   child draw list instead of appending new tabs above reused Emacs child
-   frames (Browser Hub, transient menus, posframes). */
+/* Return the Z-tier GtkFixed sub-layer (`z < 0' background spare, `z == 0'
+   active content, `z > 0' transition cover) inside one shared root GtkFixed
+   in EmacsFixed so GTK3 Cairo draw order (`tier_bg -> tier_main -> tier_top')
+   always matches `:z-index' without disturbing sibling Emacs child frames. */
 static void *
-lx_gtk_get_container_layer (void *fixed)
+lx_gtk_get_container_layer (void *fixed, int z_index)
 {
 	if (!fixed || !g_lx.gtk_fixed_new || !g_lx.gtk_fixed_put
 	    || !g_lx.g_object_get_data || !g_lx.g_object_set_data)
 		return fixed;
-	void *layer = g_lx.g_object_get_data(fixed, "egfx-native-layer");
-	if (layer)
-		return layer;
-	layer = g_lx.gtk_fixed_new();
-	if (!layer)
-		return fixed;
-	g_lx.gtk_fixed_put(fixed, layer, 0, 0);
-	g_lx.gtk_widget_show(layer);
-	g_lx.g_object_set_data(fixed, "egfx-native-layer", layer);
-	if (g_lx.g_signal_connect_data)
-		g_lx.g_signal_connect_data(layer, "destroy",
-		                           (void *) lx_gtk_layer_destroyed_cb,
-		                           fixed, NULL, 0);
-	return layer;
+	void *root = g_lx.g_object_get_data(fixed, "egfx-native-layer");
+	if (!root) {
+		root = g_lx.gtk_fixed_new();
+		if (!root)
+			return fixed;
+		g_lx.gtk_fixed_put(fixed, root, 0, 0);
+		g_lx.gtk_widget_show(root);
+		g_lx.g_object_set_data(fixed, "egfx-native-layer", root);
+		if (g_lx.g_signal_connect_data)
+			g_lx.g_signal_connect_data(root, "destroy",
+			                           (void *) lx_gtk_layer_destroyed_cb,
+			                           fixed, NULL, 0);
+		static const char *const tier_keys[3] = {
+			"egfx-tier-bg", "egfx-tier-main", "egfx-tier-top"
+		};
+		for (int i = 0; i < 3; i++) {
+			void *tier = g_lx.gtk_fixed_new();
+			if (tier) {
+				g_lx.gtk_fixed_put(root, tier, 0, 0);
+				g_lx.gtk_widget_show(tier);
+				g_lx.g_object_set_data(root, tier_keys[i], tier);
+			}
+		}
+	}
+	const char *want = (z_index < 0) ? "egfx-tier-bg"
+		: ((z_index > 0) ? "egfx-tier-top" : "egfx-tier-main");
+	void *tier = g_lx.g_object_get_data(root, want);
+	return tier ? tier : root;
 }
 
 static int
@@ -3323,14 +3447,18 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 			atomic_store_explicit(&h->visible, 0, memory_order_release);
 			h->last_hole_count = 0;
 			lx_gtk_restore_emacs_focus(h);
-			g_lx.gtk_widget_hide(host_w);
+			if (g_lx_sync_batch_depth > 0)
+				lx_batch_queue_hide(h);
+			else
+				g_lx.gtk_widget_hide(host_w);
 			return true;
 		}
+		lx_batch_cancel_hide(h);
 		void *gw = lx_find_gtk_win(title_hint, content_w, content_h);
 		void *fixed = gw ? lx_find_gtk_fixed(gw) : NULL;
 		if (!gw || !fixed)
 			return false;
-		void *layer = lx_gtk_get_container_layer(fixed);
+		void *layer = lx_gtk_get_container_layer(fixed, cfg->z_index);
 		void *gs = lx_gtk_get_surface(gw);
 		int sc = gs ? lx_gtk_surface_get_scale(gs) : 1;
 		if (sc < 1) sc = 1;
@@ -3341,7 +3469,11 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		if (gwidth < 1) gwidth = 1;
 		if (gheight < 1) gheight = 1;
 
-		bool was_vis = (atomic_load_explicit(&h->visible, memory_order_acquire) != 0);
+		bool was_vis = (atomic_load_explicit(&h->visible, memory_order_acquire) != 0)
+			&& (!g_lx.gtk_widget_get_visible || g_lx.gtk_widget_get_visible(host_w));
+		bool z_changed = !h->gtk_has_z || (h->gtk_z_index != cfg->z_index);
+		h->gtk_z_index = cfg->z_index;
+		h->gtk_has_z = true;
 		void *cur_parent = g_lx.gtk_widget_get_parent
 			? g_lx.gtk_widget_get_parent(host_w) : NULL;
 		if (cur_parent != layer) {
@@ -3398,8 +3530,9 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 
 		bool need_shape = !holes_same || size_changed || cur_parent != layer
 			|| !was_vis || (cfg->hole_count > 0 && !h->gtk_shaped);
-		lx_gtk_apply_container_occlusion(h, fixed, gwidth, gheight,
-		                                 cfg->holes, cfg->hole_count, need_shape);
+		if (need_shape || z_changed)
+			lx_gtk_apply_container_occlusion(h, fixed, gwidth, gheight,
+			                                 cfg->holes, cfg->hole_count, need_shape);
 
 		if (h->surf && (size_changed || cur_parent != layer)) {
 			int pw = gwidth * sc;
@@ -3779,12 +3912,20 @@ egfx_host_destroy (egfx_host_t *h)
 		return;
 	atomic_store_explicit(&h->visible, 0, memory_order_release);
 	if (h->native_container) {
+		lx_batch_cancel_hide(h);
 		if (h->gtk_remap_idle_id && g_lx.g_source_remove) {
 			g_lx.g_source_remove(h->gtk_remap_idle_id);
 			h->gtk_remap_idle_id = 0;
 		}
 		h->gtk_remap_nudge = false;
 		lx_gtk_restore_emacs_focus(h);
+		void *host_w = lx_gtk_host_widget(h);
+		if (host_w) {
+			if (g_lx.g_object_set_data)
+				g_lx.g_object_set_data(host_w, "egfx-host", NULL);
+			if (g_lx.gtk_widget_hide)
+				g_lx.gtk_widget_hide(host_w);
+		}
 		if (h->surf && h->surf->vtable && h->surf->vtable->destroy
 		    && h->surf->provider_user) {
 			h->surf->vtable->destroy(h->surf->provider_user);
@@ -3930,9 +4071,27 @@ egfx_host_set_focus (egfx_host_t *h, bool focused)
 void
 egfx_host_sync_batch_begin (void)
 {
+	if (g_lx_sync_batch_depth++ == 0)
+		g_lx_pending_hide_count = 0;
 }
 
 void
 egfx_host_sync_batch_end (void)
 {
+	if (g_lx_sync_batch_depth <= 0)
+		return;
+	if (--g_lx_sync_batch_depth > 0)
+		return;
+	int cnt = g_lx_pending_hide_count;
+	g_lx_pending_hide_count = 0;
+	for (int i = 0; i < cnt; i++) {
+		egfx_host_t *h = g_lx_pending_hides[i];
+		g_lx_pending_hides[i] = NULL;
+		if (!h || atomic_load_explicit(&h->destroyed, memory_order_acquire)
+		    || atomic_load_explicit(&h->visible, memory_order_acquire))
+			continue;
+		void *host_w = lx_gtk_host_widget(h);
+		if (host_w && g_lx.gtk_widget_hide)
+			g_lx.gtk_widget_hide(host_w);
+	}
 }

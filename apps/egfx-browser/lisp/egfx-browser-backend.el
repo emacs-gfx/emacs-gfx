@@ -21,6 +21,8 @@
 (declare-function egfx-browser--native-register-egfx "egfx-browser-webview" (abi-handle))
 (declare-function egfx-browser--native-delete-profile-store "egfx-browser-webview" (profile-dir))
 (declare-function egfx-browser--shell-webview-target "egfx-browser-shell" (buffer window))
+(declare-function egfx-browser--canvas-bg-color "egfx-browser-tabs"
+                  (&optional color-scheme url frame))
 
 (defvar egfx-browser--native-module-file nil
   "Explicit path to the compiled `egfx-browser-webview' dynamic module, or nil.")
@@ -79,18 +81,32 @@ are discovered under symlink-farm and copy-mode package managers alike."
           (add (file-truename parent)))))
     (nreverse cands)))
 
+(defvar egfx-browser--package-root-cache nil
+  "Cached `(LOCATE-FN LOAD-PATH LOAD-FILE-NAME DIR)' for package root lookup.")
+
 (defun egfx-browser--package-root ()
   "Return the root directory of `egfx-browser', or nil.
 Prefers a candidate directory containing `assets/darkreader.js' or
 `native/manifest.json' so package managers like `straight.el' that only
 link `.el'/`.elc' files into a build directory still resolve bundled assets."
-  (let ((cands (egfx-browser--package-root-candidates)))
-    (or (cl-find-if (lambda (d)
-                      (or (file-readable-p (expand-file-name "assets/darkreader.js" d))
-                          (file-readable-p (expand-file-name "native/manifest.json" d))))
-                    cands)
-        (cl-find-if #'file-directory-p cands)
-        (car cands))))
+  (let ((loc-fn (symbol-function 'locate-library)))
+    (if (and (consp egfx-browser--package-root-cache)
+             (eq (nth 0 egfx-browser--package-root-cache) loc-fn)
+             (equal (nth 1 egfx-browser--package-root-cache) load-path)
+             (equal (nth 2 egfx-browser--package-root-cache) load-file-name)
+             (stringp (nth 3 egfx-browser--package-root-cache)))
+        (nth 3 egfx-browser--package-root-cache)
+      (let* ((cands (egfx-browser--package-root-candidates))
+             (dir (or (cl-find-if (lambda (d)
+                                    (or (file-readable-p (expand-file-name "assets/darkreader.js" d))
+                                        (file-readable-p (expand-file-name "native/manifest.json" d))))
+                                  cands)
+                      (cl-find-if #'file-directory-p cands)
+                      (car cands))))
+        (when (stringp dir)
+          (setq egfx-browser--package-root-cache
+                (list loc-fn (copy-sequence load-path) load-file-name dir)))
+        dir))))
 
 (defun egfx-browser--discover-module-path ()
   "Locate the compiled `egfx-browser-webview' dynamic module on disk, or nil."
@@ -100,16 +116,22 @@ link `.el'/`.elc' files into a build directory still resolve bundled assets."
 (defun egfx-browser--load-module ()
   "Load `egfx-browser-webview' once and register it with `egfx'.
 Return the loaded module path (or t) on success, or nil on failure."
-  (let ((res (egfx-load-native-module
-              'egfx-browser
-              :explicit-file egfx-browser--native-module-file
-              :root-dir (egfx-browser--package-root)
-              :check-fn (lambda () (fboundp 'egfx-browser--native-available-p))
-              :register-fn #'egfx-browser--native-register-egfx)))
-    (setq egfx-browser--loaded-module-file (and (plist-get res :ok) (plist-get res :path))
-          egfx-browser--module-last-error (plist-get res :error)
-          egfx-browser--egfx-registered (and (plist-get res :registered) t))
-    (and (plist-get res :ok) (or (plist-get res :path) t))))
+  (if (and egfx-browser--loaded-module-file
+           egfx-browser--egfx-registered
+           (fboundp 'egfx-browser--native-available-p)
+           (or (null egfx-browser--native-module-file)
+               (equal egfx-browser--native-module-file egfx-browser--loaded-module-file)))
+      egfx-browser--loaded-module-file
+    (let ((res (egfx-load-native-module
+                'egfx-browser
+                :explicit-file egfx-browser--native-module-file
+                :root-dir (egfx-browser--package-root)
+                :check-fn (lambda () (fboundp 'egfx-browser--native-available-p))
+                :register-fn #'egfx-browser--native-register-egfx)))
+      (setq egfx-browser--loaded-module-file (and (plist-get res :ok) (plist-get res :path))
+            egfx-browser--module-last-error (plist-get res :error)
+            egfx-browser--egfx-registered (and (plist-get res :registered) t))
+      (and (plist-get res :ok) (or (plist-get res :path) t)))))
 
 (defun egfx-browser--engine-symbol ()
   "Return the active native WebView engine symbol, or `unavailable'."
@@ -216,7 +238,7 @@ display a one-time update hint, and return nil instead of signaling."
 (defun egfx-browser--encode-init-args (profile-dir download-dir file-chooser-style
                                                    &optional ephemeral user-agent proxy
                                                    color-scheme color-scheme-default
-                                                   color-scheme-overrides)
+                                                   color-scheme-overrides bg-color)
   "Encode structured `init_args' for the native `egfx-webview' provider."
   (let ((lines nil))
     (when (and (not ephemeral) (stringp profile-dir) (not (string-empty-p profile-dir)))
@@ -241,12 +263,16 @@ display a one-time update hint, and return nil instead of signaling."
       (push (concat "color_scheme_overrides="
                     (replace-regexp-in-string "[\r\n]+" "," color-scheme-overrides))
             lines))
+    (when (and (stringp bg-color)
+               (string-match-p "\\`#[0-9a-fA-F]\\{6\\}\\'" bg-color))
+      (push (concat "bg_color=" (downcase bg-color)) lines))
     (mapconcat #'identity (nreverse lines) "\n")))
 
 (defun egfx-browser--mount-canvas (window profile-dir on-event
                                           &optional download-dir file-chooser-style
                                           ephemeral user-agent proxy color-scheme
-                                          color-scheme-default color-scheme-overrides)
+                                          color-scheme-default color-scheme-overrides
+                                          bg-color in-target-override z-index)
   "Mount an `egfx-canvas' hosting `egfx-webview' in WINDOW.
 PROFILE-DIR selects persistent cookie/storage location, DOWNLOAD-DIR sets the
 default download destination, FILE-CHOOSER-STYLE selects `native' or `emacs'
@@ -286,10 +312,15 @@ available."
         (ignore-errors (make-directory profile-dir t)))
       (unless (or use-mock (null download-dir) (string-empty-p download-dir))
         (ignore-errors (make-directory download-dir t)))
-      (let* ((init-args (egfx-browser--encode-init-args
+      (let* ((eff-bg (or (and (stringp bg-color) (not (string-empty-p bg-color))
+                              bg-color)
+                         (and (fboundp 'egfx-browser--canvas-bg-color)
+                              (egfx-browser--canvas-bg-color color-scheme nil frame))
+                         (if (equal color-scheme "light") "#ffffff" "#181a1b")))
+             (init-args (egfx-browser--encode-init-args
                          profile-dir download-dir file-chooser-style
                          ephemeral user-agent proxy color-scheme
-                         color-scheme-default color-scheme-overrides))
+                         color-scheme-default color-scheme-overrides eff-bg))
              (safe-on-event
               (when (functionp on-event)
                 (lambda (ev)
@@ -299,14 +330,16 @@ available."
                      (egfx-browser--notify "egfx-browser: event error (%S): %s"
                                            (and (listp ev) (plist-get ev :type))
                                            (error-message-string err)))))))
-             (in-target (or (and (fboundp 'egfx-browser--shell-webview-target)
+             (in-target (or in-target-override
+                            (and (fboundp 'egfx-browser--shell-webview-target)
                                  (egfx-browser--shell-webview-target (current-buffer) window))
                             window))
              (cv (egfx-canvas
                   :in in-target
                   :backend backend
                   :fallback (if use-mock '(mock) '(ascii))
-                  :background (if (equal color-scheme "light") "#ffffff" "#181a1b")
+                  :background eff-bg
+                  :z-index (or z-index 0)
                   :native-renderer 'egfx-webview
                   :native-args init-args
                   :multi-window 'active-only

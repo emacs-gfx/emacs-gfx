@@ -48,6 +48,11 @@
 (defvar egfx-browser--space-groups-cache)
 (defvar egfx-browser--space-split-secondary)
 (defvar egfx-browser--split-secondary-buffer nil)
+(defvar egfx-browser--outgoing-window-buffer nil)
+(defvar egfx-browser--first-paint-pending)
+(defvar egfx-browser--manual-suspend-visible)
+(defvar egfx-browser--host-mode)
+(defvar egfx-browser--kill-refresh-timer)
 (defvar egfx-browser-show-load-progress)
 
 (declare-function egfx-browser--ensure-buffer "egfx-browser-app" ())
@@ -72,9 +77,34 @@
 (declare-function egfx-browser-focus-emacs "egfx-browser-app" ())
 (declare-function egfx-browser-state "egfx-browser-app" (&optional buffer))
 (declare-function egfx-browser-toggle-mute "egfx-browser-app" ())
+(declare-function egfx-browser--transition-cover-on-switch "egfx-browser-app"
+                  (win target))
+(declare-function egfx-browser--transition-cover-clear "egfx-browser-app"
+                  (&optional refresh-p))
+(declare-function egfx-browser--transition-cover-detach-to-owned "egfx-browser-app"
+                  ())
+(declare-function egfx-browser--transition-cover-steal-owned-for "egfx-browser-app"
+                  (win prev-buf))
+(declare-function egfx-browser--transition-cover-begin-owned "egfx-browser-app"
+                  (owned-cv target-buf win))
+(declare-function egfx-browser--mount-in-window "egfx-browser-app"
+                  (buf win))
+(declare-function egfx-browser--release-focus-native "egfx-browser-app"
+                  (canvas))
+(declare-function egfx-browser--retire-canvas-for-close "egfx-browser-app"
+                  (cv))
+(declare-function egfx-browser--flush-deferred-close-canvases "egfx-browser-app"
+                  ())
+(declare-function egfx-browser--spare-discard "egfx-browser-app" ())
 (declare-function egfx-browser-bookmark-add "egfx-browser-library"
                   (&optional url title folder tags notes))
+(declare-function egfx-browser--primary-browser-window "egfx-browser-shell"
+                  (&optional frame))
 (declare-function egfx-browser--shell-active-p "egfx-browser-shell" (&optional window))
+(declare-function egfx-browser--shell-sync "egfx-browser-shell" (&optional immediate))
+(declare-function egfx-browser--shell-hide-hover-preview "egfx-browser-shell" ())
+(declare-function egfx-browser--shell-detach-for-idle-teardown "egfx-browser-shell" ())
+(declare-function egfx-browser--shell-finish-idle-teardown "egfx-browser-shell" (pair))
 (declare-function egfx-browser--shell-sidebar-toggle "egfx-browser-shell" (&optional focus))
 (declare-function egfx-browser--shell-sidebar-open-p "egfx-browser-shell" ())
 (declare-function egfx-browser--hub-egaf-open "egfx-browser-shell" (&optional section &rest args))
@@ -857,6 +887,43 @@ render with crisp contrast across all themes."
         (setq egfx-browser--chrome-palette-cache (cons key pal))
         pal))))
 
+(defun egfx-browser--theme-bg-hex (&optional frame)
+  "Return normalized `#rrggbb' start/canvas background matching Emacs theme."
+  (let* ((f (or (and (framep frame) (frame-live-p frame)
+                     (not (frame-parent frame)) frame)
+                (let ((sf (selected-frame)))
+                  (or (frame-parent sf) sf))))
+         (pal (egfx-browser--chrome-palette f))
+         (dark (if pal
+                   (and (plist-get pal :dark) t)
+                 (eq (frame-parameter f 'background-mode) 'dark)))
+         (explicit (and (boundp 'egfx-browser-chrome-theme)
+                        (memq egfx-browser-chrome-theme '(dark light chrome)))))
+    (if explicit
+        (if dark "#1c2128" "#f6f8fa")
+      (egfx-browser--color-hex
+       (face-background 'default f t)
+       (if dark "#16181d" "#f6f8fa")))))
+
+(defun egfx-browser--canvas-bg-color (&optional color-scheme url frame)
+  "Return normalized `#rrggbb' native WebView backdrop for COLOR-SCHEME and URL."
+  (let* ((pal (egfx-browser--chrome-palette frame))
+         (frame-dark (if pal
+                         (and (plist-get pal :dark) t)
+                       (eq (frame-parameter frame 'background-mode) 'dark)))
+         (theme-bg (egfx-browser--theme-bg-hex frame))
+         (want-dark (member color-scheme '(dark "dark")))
+         (want-light (member color-scheme '(light "light")))
+         (start-p (and (stringp url)
+                       (fboundp 'egfx-browser--start-page-url-p)
+                       (egfx-browser--start-page-url-p url))))
+    (cond
+     (start-p theme-bg)
+     ((and want-light frame-dark) "#ffffff")
+     ((and want-dark (not frame-dark)) "#1c2128")
+     ((or want-dark want-light) theme-bg)
+     (t theme-bg))))
+
 (defun egfx-browser--contrast-fg (bg-hex)
   "Return legible foreground (`#ffffff' or `#111827') over filled pill BG-HEX."
   (let ((lum (egfx-browser--color-luminance bg-hex)))
@@ -1377,16 +1444,39 @@ transient `help-echo' or focus events while button 1 remains held."
         (setq egfx-browser--archived-earlier nil)
         (egfx-browser--session-mark-dirty))
       (setq egfx-browser--last-active (float-time)))
-    (let ((win (egfx-browser--target-browser-window)))
+    (let* ((win (egfx-browser--target-browser-window))
+           (prev-buf (and (window-live-p win) (window-buffer win))))
       (when (window-live-p win)
         (select-window win))
       (when (and (derived-mode-p 'egfx-browser-mode) egfx-browser--web-focused)
         (egfx-browser-focus-emacs))
-      (switch-to-buffer target)
-      (setq egfx-browser--last-browser-window (selected-window))
-      (with-current-buffer target
-        (setq egfx-browser--host-window (selected-window)))
-      (egfx-browser--refresh-all-chrome)
+      (egfx-with-sync-inhibited
+        (let ((need-lazy-mount
+               (with-current-buffer target
+                 (and egfx-browser--pending-load
+                      (equal (or egfx-browser--host-mode "embedded") "embedded")
+                      (null egfx-browser--canvas)))))
+          (when (and (not need-lazy-mount)
+                     (fboundp 'egfx-browser--transition-cover-on-switch))
+            (egfx-browser--transition-cover-on-switch win target))
+          (let ((egfx-browser--outgoing-window-buffer prev-buf))
+            (switch-to-buffer target))
+          (setq egfx-browser--last-browser-window (selected-window))
+          (with-current-buffer target
+            (setq egfx-browser--host-window (selected-window)
+                  egfx-browser--manual-suspend-visible nil)
+            (when (and need-lazy-mount
+                       (null egfx-browser--canvas)
+                       (fboundp 'egfx-browser--mount-in-window))
+              (let ((egfx-browser--outgoing-window-buffer prev-buf))
+                (egfx-browser--mount-in-window target (selected-window))))))
+        (egfx-browser--refresh-all-chrome)
+        (when (and (fboundp 'egfx-browser--shell-active-p)
+                   (egfx-browser--shell-active-p (selected-window))
+                   (fboundp 'egfx-browser--shell-sync))
+          (egfx-browser--shell-sync t)))
+      (when (fboundp 'egfx-browser--flush-deferred-close-canvases)
+        (egfx-browser--flush-deferred-close-canvases))
       target)))
 
 (defun egfx-browser--find-tab-by-id (tab-id)
@@ -1419,9 +1509,15 @@ transient `help-echo' or focus events while button 1 remains held."
 (defun egfx-browser--close-buffer (buf)
   "Close browser buffer BUF, returning to its parent or adjacent tab."
   (when (buffer-live-p buf)
-    (when (fboundp 'egfx-browser--split-on-buffer-closed)
-      (ignore-errors (egfx-browser--split-on-buffer-closed buf)))
-    (let* ((closing-priv (buffer-local-value 'egfx-browser--private buf))
+    (let* ((primary-win (and (fboundp 'egfx-browser--primary-browser-window)
+                             (egfx-browser--primary-browser-window)))
+           (split-sec egfx-browser--split-secondary-buffer)
+           (was-split-sec (eq buf split-sec))
+           (was-split-pri (and (buffer-live-p split-sec)
+                               (not was-split-sec)
+                               (window-live-p primary-win)
+                               (eq (window-buffer primary-win) buf)))
+           (closing-priv (buffer-local-value 'egfx-browser--private buf))
            (closing-url (or (buffer-local-value 'egfx-browser--url buf) ""))
            (closing-ptid (or (buffer-local-value 'egfx-browser--parent-tab-id buf) ""))
            (closing-ephemeral-page
@@ -1436,9 +1532,10 @@ transient `help-echo' or focus events while button 1 remains held."
                   (nth (min (or idx 0) (1- (length rest))) rest)))
            (parent-buf (and (not (string-empty-p closing-ptid))
                             (egfx-browser--find-tab-by-id closing-ptid)))
-           ;; Return to parent tab when closing a child tab unless another
-           ;; sibling child of the same parent immediately follows.
+           ;; Promote Split-View secondary when closing primary; otherwise return
+           ;; to parent tab (or sibling child) before falling back to adjacent.
            (next (cond
+                  (was-split-pri split-sec)
                   ((and adj
                         (not (string-empty-p closing-ptid))
                         (equal (buffer-local-value 'egfx-browser--parent-tab-id adj)
@@ -1448,19 +1545,108 @@ transient `help-echo' or focus events while button 1 remains held."
                         (memq parent-buf rest))
                    parent-buf)
                   (adj adj)
-                  (t (car (egfx-browser--earlier-tabs))))))
-      (when (and next (buffer-live-p next))
-        (with-current-buffer next
-          (when egfx-browser--archived-earlier
-            (setq egfx-browser--archived-earlier nil)))
-        (dolist (w (get-buffer-window-list buf nil t))
-          (when (window-live-p w)
-            (set-window-buffer w next))))
-      (kill-buffer buf)
-      (when (and next (buffer-live-p next)
-                 (eq (window-buffer (selected-window)) next))
-        (set-buffer next))
-      (egfx-browser--butler-prune-empty-groups)
+                  (t (car (egfx-browser--earlier-tabs)))))
+           (buf-wins (get-buffer-window-list buf nil t))
+           (host-win (or (and (memq primary-win buf-wins) primary-win)
+                         (car buf-wins)))
+           (last-all-p (null (delq buf (copy-sequence (egfx-browser--all-buffers t)))))
+           (leaving-primary-p (and (null next) buf-wins))
+           (dying-shell-pair nil))
+      ;; Destroy background `:z-index -10' spare while BUF (`:z-index 0') still
+      ;; occludes 100% of the viewport so closing the last tab never flashes it.
+      (when (and (or last-all-p leaving-primary-p)
+                 (fboundp 'egfx-browser--spare-discard))
+        (egfx-browser--spare-discard))
+      ;; Preserve active transition cover if closing a background tab that was
+      ;; serving as `:cover' for another tab.
+      (when (and (bound-and-true-p egfx-browser--transition-cover)
+                 (eq buf (plist-get egfx-browser--transition-cover :cover))
+                 (fboundp 'egfx-browser--transition-cover-detach-to-owned))
+        (egfx-browser--transition-cover-detach-to-owned))
+      (egfx-with-sync-inhibited
+        (when (fboundp 'egfx-browser--shell-hide-hover-preview)
+          (egfx-browser--shell-hide-hover-preview))
+        (let* ((stolen-ocv
+                (and (window-live-p host-win)
+                     (fboundp 'egfx-browser--transition-cover-steal-owned-for)
+                     (egfx-browser--transition-cover-steal-owned-for
+                      host-win buf)))
+               (dying-cv (egfx-browser--canvas-of buf))
+               (buf-rendered-p
+                (and dying-cv
+                     (not (buffer-local-value
+                           'egfx-browser--first-paint-pending buf))))
+               (next-cold-p
+                (and (window-live-p host-win)
+                     (not was-split-pri)
+                     (not was-split-sec)
+                     next (buffer-live-p next)
+                     (with-current-buffer next
+                       (or (null (egfx-browser--canvas-of next))
+                           egfx-browser--first-paint-pending))))
+               (cover-cv (and next-cold-p
+                              (or stolen-ocv (and buf-rendered-p dying-cv)))))
+          (when (fboundp 'egfx-browser--split-on-buffer-closed)
+            (ignore-errors (egfx-browser--split-on-buffer-closed buf)))
+          ;; Detach outgoing canvas BEFORE `kill-buffer' so `DestroyWindow' /
+          ;; WebKit teardown runs invisibly AFTER `next' is composited on screen.
+          (with-current-buffer buf
+            (when (and egfx-browser--web-focused dying-cv)
+              (egfx-browser--release-focus-native dying-cv)
+              (setq egfx-browser--web-focused nil))
+            (setq egfx-browser--canvas nil))
+          (when (and stolen-ocv (not (eq stolen-ocv cover-cv)))
+            (egfx-browser--retire-canvas-for-close stolen-ocv))
+          (when (and dying-cv (not (eq dying-cv cover-cv)))
+            (egfx-browser--retire-canvas-for-close dying-cv))
+          (when (and last-all-p
+                     (fboundp 'egfx-browser--shell-detach-for-idle-teardown))
+            (setq dying-shell-pair
+                  (egfx-browser--shell-detach-for-idle-teardown)))
+          (when (and next (buffer-live-p next))
+            (with-current-buffer next
+              (when egfx-browser--archived-earlier
+                (setq egfx-browser--archived-earlier nil))
+              (setq egfx-browser--last-active (float-time)))
+            (dolist (w (get-buffer-window-list buf nil t))
+              (when (window-live-p w)
+                (set-window-buffer w next)))
+            (when (window-live-p host-win)
+              (with-current-buffer next
+                (setq egfx-browser--host-window host-win
+                      egfx-browser--manual-suspend-visible nil)
+                (when (and egfx-browser--pending-load
+                           (equal (or egfx-browser--host-mode "embedded")
+                                  "embedded")
+                           (null egfx-browser--canvas)
+                           (fboundp 'egfx-browser--mount-in-window))
+                  (let ((egfx-browser--outgoing-window-buffer nil))
+                    (egfx-browser--mount-in-window next host-win))))
+              (if (and cover-cv
+                       (fboundp 'egfx-browser--transition-cover-begin-owned))
+                  (egfx-browser--transition-cover-begin-owned
+                   cover-cv next host-win)
+                (when (fboundp 'egfx-browser--transition-cover-on-switch)
+                  (egfx-browser--transition-cover-on-switch host-win next)))))
+          (kill-buffer buf)
+          (when (timerp egfx-browser--kill-refresh-timer)
+            (cancel-timer egfx-browser--kill-refresh-timer)
+            (setq egfx-browser--kill-refresh-timer nil))
+          (egfx-browser--tabs-update-auto-suspend-timer)
+          (egfx-browser--butler-prune-empty-groups)
+          (when (and next (buffer-live-p next)
+                     (eq (window-buffer (selected-window)) next))
+            (set-buffer next))
+          (egfx-browser--refresh-all-chrome)
+          (egfx-browser--tabs-refresh-buffer)
+          (when (and (not last-all-p)
+                     (fboundp 'egfx-browser--shell-sync))
+            (egfx-browser--shell-sync t))))
+      (when (fboundp 'egfx-browser--flush-deferred-close-canvases)
+        (egfx-browser--flush-deferred-close-canvases))
+      (when (and dying-shell-pair
+                 (fboundp 'egfx-browser--shell-finish-idle-teardown))
+        (egfx-browser--shell-finish-idle-teardown dying-shell-pair))
       (when (and (null (egfx-browser--ordered-tabs t))
                  (not closing-priv)
                  (not closing-ephemeral-page)

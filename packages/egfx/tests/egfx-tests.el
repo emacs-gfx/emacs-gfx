@@ -1846,5 +1846,32 @@ into multibyte strings, extended non-Unicode Emacs chars, lone surrogates,
         (should (= (nth 5 fg) 900.0))
         (should (eq (nth 6 fg) t))))))
 
+(ert-deftest egfx-test-configure-reanchor-detaches-from-killed-buffer ()
+  "Re-anchoring via `(egfx-configure cv :in ...)' detaches CV from buffer kill."
+  (let* ((buf (generate-new-buffer " *egfx-reanchor-test*"))
+         (cv nil))
+    (unwind-protect
+        (progn
+          (setq cv (egfx-canvas
+                    :in (list :buffer buf
+                              :rect-fn (lambda ()
+                                         (list :frame (selected-frame)
+                                               :x 0 :y 0 :w 320 :h 200
+                                               :visible t)))
+                    :backend 'mock
+                    :width 320 :height 200))
+          (should (egfx-live-p cv))
+          (egfx-with-sync-inhibited
+            (egfx-configure cv :in (list :rect-fn #'ignore) :visible nil)
+            (kill-buffer buf))
+          ;; CV survives `kill-buffer' because `:in' detached it from `buf'
+          ;; while queuing its batched hide cleanly.
+          (should (egfx-live-p cv))
+          (should-not (plist-get (egfx-canvas-info cv) :visible)))
+      (when (and cv (egfx-live-p cv))
+        (egfx-close cv))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

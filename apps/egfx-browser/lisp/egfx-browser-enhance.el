@@ -40,6 +40,9 @@
 (declare-function egfx-browser-open "egfx-browser-app" (&optional url-or-query other-window))
 (declare-function egfx-browser--start-page-url-p "egfx-browser-start" (url))
 (declare-function egfx-browser--start-page-refresh-all "egfx-browser-start" ())
+(declare-function egfx-browser--canvas-bg-color "egfx-browser-tabs"
+                  (&optional color-scheme url frame))
+(declare-function egfx-browser--spare-refresh-or-discard "egfx-browser-app" ())
 
 ;; ---------------------------------------------------------------------------
 ;; Customization Variables
@@ -908,6 +911,7 @@ font override at `document-start'."
                  (resolver
                   (format
                    "var __egfxDmDef=%s,__egfxDmEng=%s,__egfxDmMap=%s;
+var __egfxExempt=!!(document.documentElement&&(document.documentElement.getAttribute(\"data-egfx-start\")===\"1\"||document.documentElement.getAttribute(\"data-egfx-reader\")===\"1\"||document.documentElement.getAttribute(\"data-egfx-builtin\")===\"1\"));
 var __egfxDmMode=(function(){try{var l=location;if(l&&/^https?:$/i.test(l.protocol)){var h=(l.hostname||'').toLowerCase(),p=l.port||'';var k=(p&&!((l.protocol==='http:'&&p==='80')||(l.protocol==='https:'&&p==='443')))?(h+':'+p):h;if(k&&Object.prototype.hasOwnProperty.call(__egfxDmMap,k))return __egfxDmMap[k];}}catch(e){}return __egfxDmDef;})();"
                    (json-encode def-str)
                    (json-encode (symbol-name eng))
@@ -915,9 +919,9 @@ var __egfxDmMode=(function(){try{var l=location;if(l&&/^https?:$/i.test(l.protoc
             (push resolver start-parts)
             (when need-dr
               (when-let* ((dr-src (egfx-browser--darkreader-source)))
-                (push (concat "if(__egfxDmMode===\"dark\"){\n" dr-src "\n}")
+                (push (concat "if(__egfxDmMode===\"dark\"&&!__egfxExempt){\n" dr-src "\n}")
                       start-parts)))
-            (push (format "try{if(window.__egfxBridge)window.__egfxBridge.applyDarkMode(__egfxDmMode,__egfxDmMode===\"dark\"?__egfxDmEng:\"native\",%s);}catch(e){}"
+            (push (format "try{if(window.__egfxBridge)window.__egfxBridge.applyDarkMode(__egfxDmMode,(__egfxDmMode===\"dark\"&&!__egfxExempt)?__egfxDmEng:\"native\",%s);}catch(e){}"
                           (json-encode (or dark-opts (egfx-browser--dark-mode-opts-alist))))
                   start-parts)))
         (when (and font-cfg (eq (alist-get 'enabled font-cfg) t))
@@ -1038,9 +1042,12 @@ like GitHub never pay the 352 KB transfer/parse cost)."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (when (and (derived-mode-p 'egfx-browser-mode) egfx-browser--canvas)
-        (let ((scheme (egfx-browser--dark-mode-effective buffer))
-              (engine (egfx-browser--dark-mode-effective-engine)))
+        (let* ((start-p (and (fboundp 'egfx-browser--start-page-url-p)
+                             (egfx-browser--start-page-url-p egfx-browser--url)))
+               (scheme (egfx-browser--dark-mode-effective buffer))
+               (engine (if start-p 'native (egfx-browser--dark-mode-effective-engine))))
           (when (and (eq scheme 'dark)
+                     (not start-p)
                      (memq engine '(darkreader force-darkreader)))
             (let ((dr-src (egfx-browser--darkreader-source))
                   (opts (egfx-browser--dark-mode-opts-alist)))
@@ -1095,8 +1102,11 @@ any setting whose signature changed (or all settings when FORCE is non-nil)."
                 (cond ((string-empty-p storage-preload) (car bundles))
                       ((string-empty-p (car bundles)) storage-preload)
                       (t (concat storage-preload "\n" (car bundles)))))
+               (bg-hex (if (fboundp 'egfx-browser--canvas-bg-color)
+                           (egfx-browser--canvas-bg-color scheme egfx-browser--url)
+                         (if (eq scheme 'light) "#ffffff" "#181a1b")))
                (sig (list egfx-browser--canvas scheme engine dk-opts font-cfg
-                          start-bundle (cdr bundles) policy-sig))
+                          start-bundle (cdr bundles) policy-sig bg-hex))
                (prev egfx-browser--last-enhance-sig)
                (same-canvas (and prev (eq (nth 0 prev) egfx-browser--canvas)))
                (scheme-changed (or force (not same-canvas) (not (eq (nth 1 prev) scheme))))
@@ -1109,7 +1119,13 @@ any setting whose signature changed (or all settings when FORCE is non-nil)."
                                     (not (equal (nth 5 prev) start-bundle))
                                     (not (equal (nth 6 prev) (cdr bundles)))))
                (policy-changed (or force (not same-canvas)
-                                   (not (equal (nth 7 prev) policy-sig)))))
+                                   (not (equal (nth 7 prev) policy-sig))))
+               (bg-changed (or force (not same-canvas)
+                               (not (equal (nth 8 prev) bg-hex)))))
+          (when bg-changed
+            (when (and (fboundp 'egfx-configure) (egfx-live-p egfx-browser--canvas))
+              (ignore-errors (egfx-configure egfx-browser--canvas :background bg-hex)))
+            (egfx-browser--call egfx-browser--canvas 'set-bg-color bg-hex))
           (when policy-changed
             (egfx-browser--call egfx-browser--canvas 'set-color-scheme-policy
                                 (symbol-name base-scheme) overrides-csv))
@@ -1118,7 +1134,8 @@ any setting whose signature changed (or all settings when FORCE is non-nil)."
           (when (and scripts-changed (not apply-live))
             (egfx-browser--call egfx-browser--canvas 'set-user-scripts
                                 start-bundle (cdr bundles)))
-          (when (or scheme-changed dark-changed font-changed scripts-changed policy-changed)
+          (when (or scheme-changed dark-changed font-changed scripts-changed
+                    policy-changed bg-changed)
             (setq egfx-browser--last-enhance-sig sig))
           (when apply-live
             (when dark-changed
@@ -1201,8 +1218,9 @@ their native policy and `document-start' map.  Skips SKIP-BUFFER."
     (egfx-browser--refresh-all-chrome))
   (when (fboundp 'egfx-browser--start-page-refresh-all)
     (egfx-browser--start-page-refresh-all))
-  (when (eq egfx-browser-color-scheme 'auto)
-    (egfx-browser--enhance-sync-all t)))
+  (egfx-browser--enhance-sync-all (eq egfx-browser-color-scheme 'auto))
+  (when (fboundp 'egfx-browser--spare-refresh-or-discard)
+    (egfx-browser--spare-refresh-or-discard)))
 
 (defun egfx-browser--on-theme-change (&rest _args)
   "Coalesce browser chrome and dark-mode re-sync until theme switch finishes.

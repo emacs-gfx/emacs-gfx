@@ -216,6 +216,8 @@ struct egfx_wv {
 	double                   last_progress_emit_sec;
 	int                      last_progress_pct;
 	int                      last_color_scheme;
+	bool                     has_custom_bg;
+	double                   custom_bg_rgb[3];
 	int                      cache_flush_pending;
 	int                      doc_pip_w;
 	int                      doc_pip_h;
@@ -2851,6 +2853,8 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 				? cfg_in->color_scheme_default : cfg_in->color_scheme;
 			egfx_wv_scheme_policy_set(&wv->scheme_policy, def, cfg_in->color_scheme_overrides);
 		}
+		if (cfg_in && cfg_in->bg_color && cfg_in->bg_color[0])
+			egfx_wv_set_bg_color(wv, cfg_in->bg_color);
 		if (cfg_in && cfg_in->color_scheme && cfg_in->color_scheme[0])
 			egfx_wv_set_color_scheme(wv, cfg_in->color_scheme);
 		[parent addSubview:view];
@@ -4081,6 +4085,66 @@ egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js, const char *end_j
 	}
 }
 
+static bool
+egfx_macos_parse_hex_rgb (const char *hex, double out_rgb[3])
+{
+	if (!hex || !out_rgb)
+		return false;
+	while (*hex == ' ' || *hex == '\t')
+		hex++;
+	if (*hex == '#')
+		hex++;
+	unsigned int r = 0, g = 0, b = 0;
+	for (int i = 0; i < 6; i++) {
+		char c = hex[i];
+		unsigned int nib = 0;
+		if (c >= '0' && c <= '9') nib = (unsigned int) (c - '0');
+		else if (c >= 'a' && c <= 'f') nib = (unsigned int) (c - 'a' + 10);
+		else if (c >= 'A' && c <= 'F') nib = (unsigned int) (c - 'A' + 10);
+		else return false;
+		if (i < 2) r = (r << 4) | nib;
+		else if (i < 4) g = (g << 4) | nib;
+		else b = (b << 4) | nib;
+	}
+	if (hex[6] != '\0' && hex[6] != ' ' && hex[6] != '\t')
+		return false;
+	out_rgb[0] = (double) r / 255.0;
+	out_rgb[1] = (double) g / 255.0;
+	out_rgb[2] = (double) b / 255.0;
+	return true;
+}
+
+bool
+egfx_wv_set_bg_color (egfx_wv_t *wv, const char *bg_hex)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	double rgb[3];
+	if (bg_hex && bg_hex[0] && egfx_macos_parse_hex_rgb(bg_hex, rgb)) {
+		wv->has_custom_bg = true;
+		wv->custom_bg_rgb[0] = rgb[0];
+		wv->custom_bg_rgb[1] = rgb[1];
+		wv->custom_bg_rgb[2] = rgb[2];
+		@autoreleasepool {
+			NSColor *col = [NSColor colorWithSRGBRed:rgb[0] green:rgb[1] blue:rgb[2] alpha:1.0];
+			[CATransaction begin];
+			[CATransaction setDisableActions:YES];
+			if (wv->webview) {
+				if (@available(macOS 12.0, *))
+					wv->webview.underPageBackgroundColor = col;
+			}
+			if (wv->parent_view) {
+				wv->parent_view.wantsLayer = YES;
+				wv->parent_view.layer.backgroundColor = col.CGColor;
+			}
+			[CATransaction commit];
+		}
+		return true;
+	}
+	wv->has_custom_bg = false;
+	return true;
+}
+
 bool
 egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 {
@@ -4096,7 +4160,12 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 		[CATransaction setDisableActions:YES];
 		BOOL draws_bg = YES;
 		if (code == 3) {
-			NSColor *darkBg = [NSColor colorWithSRGBRed:0.094 green:0.102 blue:0.106 alpha:1.0];
+			NSColor *darkBg = wv->has_custom_bg
+				? [NSColor colorWithSRGBRed:wv->custom_bg_rgb[0]
+				                      green:wv->custom_bg_rgb[1]
+				                       blue:wv->custom_bg_rgb[2]
+				                      alpha:1.0]
+				: [NSColor colorWithSRGBRed:0.094 green:0.102 blue:0.106 alpha:1.0];
 			if (![wv->webview.appearance.name isEqualToString:NSAppearanceNameDarkAqua])
 				wv->webview.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
 			BOOL use_under_page = NO;
@@ -4119,13 +4188,19 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 				(void) ex;
 			}
 		} else if (code == 2) {
+			NSColor *lightBg = wv->has_custom_bg
+				? [NSColor colorWithSRGBRed:wv->custom_bg_rgb[0]
+				                      green:wv->custom_bg_rgb[1]
+				                       blue:wv->custom_bg_rgb[2]
+				                      alpha:1.0]
+				: [NSColor whiteColor];
 			if (![wv->webview.appearance.name isEqualToString:NSAppearanceNameAqua])
 				wv->webview.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
 			if (@available(macOS 12.0, *))
-				wv->webview.underPageBackgroundColor = [NSColor whiteColor];
+				wv->webview.underPageBackgroundColor = lightBg;
 			if (wv->parent_view) {
 				wv->parent_view.wantsLayer = YES;
-				wv->parent_view.layer.backgroundColor = [NSColor whiteColor].CGColor;
+				wv->parent_view.layer.backgroundColor = lightBg.CGColor;
 			}
 			@try {
 				[wv->webview setValue:@YES forKey:@"drawsBackground"];

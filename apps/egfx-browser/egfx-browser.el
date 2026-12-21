@@ -3,8 +3,8 @@
 ;; Copyright (C) 2026 ETAF contributors
 
 ;; Author: ETAF contributors
-;; Version: 0.8.13
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.15") (egaf "0.1.13"))
+;; Version: 0.8.14
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.16") (egaf "0.1.13"))
 ;; Keywords: hypermedia, web, tools
 ;; URL: https://github.com/emacs-gfx/egfx-browser
 
@@ -67,6 +67,9 @@
 ;;
 ;; Variable: egfx-browser-home-url
 ;; Default URL opened by `egfx-browser' and by `egfx-browser-open' with no target (defaults to built-in offline `"about:start"').
+;;
+;; Variable: egfx-browser-prewarm-new-tab
+;; When non-nil, pre-warm one idle `about:start' WebView behind the active tab for instant zero-flash new tabs.
 ;;
 ;; Variable: egfx-browser-search-url-format
 ;; URL template containing `%s' used when navigating to a plain search query.

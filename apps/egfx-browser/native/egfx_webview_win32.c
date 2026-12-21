@@ -1236,6 +1236,8 @@ struct egfx_wv {
 	char                      *pending_user_start_js;
 	char                      *pending_user_end_js;
 	char                      *pending_color_scheme;
+	bool                       has_custom_bg;
+	COREWEBVIEW2_COLOR         custom_bg;
 	wchar_t                   *user_script_start_id;
 	wchar_t                   *user_script_end_id;
 	uint64_t                   user_scripts_gen;
@@ -3187,6 +3189,49 @@ wv2_popup_open (egfx_wv_t *wv, ICoreWebView2NewWindowRequestedEventArgs *ea,
 
 static void wv2_flush_pending_nav (egfx_wv_t *wv);
 static bool wv2_add_bootstrap_script (egfx_wv_t *wv, const char *utf8_js);
+static int
+wv2_hex_nibble (char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+static bool
+wv2_parse_hex_color (const char *hex, COREWEBVIEW2_COLOR *out)
+{
+	if (!hex || !out)
+		return false;
+	while (*hex && isspace((unsigned char) *hex))
+		hex++;
+	if (*hex == '#')
+		hex++;
+	int h0 = wv2_hex_nibble(hex[0]);
+	int h1 = (h0 >= 0) ? wv2_hex_nibble(hex[1]) : -1;
+	int h2 = (h1 >= 0) ? wv2_hex_nibble(hex[2]) : -1;
+	int h3 = (h2 >= 0) ? wv2_hex_nibble(hex[3]) : -1;
+	int h4 = (h3 >= 0) ? wv2_hex_nibble(hex[4]) : -1;
+	int h5 = (h4 >= 0) ? wv2_hex_nibble(hex[5]) : -1;
+	if (h5 < 0 || (hex[6] != '\0' && !isspace((unsigned char) hex[6])))
+		return false;
+	out->A = 255;
+	out->R = (BYTE) ((h0 << 4) | h1);
+	out->G = (BYTE) ((h2 << 4) | h3);
+	out->B = (BYTE) ((h4 << 4) | h5);
+	return true;
+}
+
+static COREWEBVIEW2_COLOR
+wv2_effective_bg_color (const egfx_wv_t *wv, const char *scheme)
+{
+	if (wv && wv->has_custom_bg)
+		return wv->custom_bg;
+	if (scheme && strcmp(scheme, "dark") == 0)
+		return (COREWEBVIEW2_COLOR){ 255, 24, 26, 27 };
+	return (COREWEBVIEW2_COLOR){ 255, 255, 255, 255 };
+}
+
 static bool wv2_set_user_scripts_ex (egfx_wv_t *wv, const char *start_js,
                                      const char *end_js, bool track_init);
 static bool wv2_set_color_scheme_ex (egfx_wv_t *wv, const char *scheme,
@@ -3217,11 +3262,9 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 		                  ctrl, &WV2_IID_ICoreWebView2Controller2, &c2_out))
 		    && c2_out) {
 			wv->ctrl2 = (ICoreWebView2Controller2 *) c2_out;
-			if (wv->pending_color_scheme
-			    && strcmp(wv->pending_color_scheme, "dark") == 0) {
-				COREWEBVIEW2_COLOR dark_bg = { 255, 24, 26, 27 };
-				wv->ctrl2->lpVtbl->put_DefaultBackgroundColor(wv->ctrl2, dark_bg);
-			}
+			COREWEBVIEW2_COLOR init_bg = wv2_effective_bg_color(
+				wv, wv->pending_color_scheme);
+			wv->ctrl2->lpVtbl->put_DefaultBackgroundColor(wv->ctrl2, init_bg);
 		}
 	}
 	ctrl->lpVtbl->get_CoreWebView2(ctrl, &wv->view);
@@ -3237,7 +3280,6 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 	RECT r = { 0, 0, wv->last_w > 0 ? wv->last_w : 640, wv->last_h > 0 ? wv->last_h : 480 };
 	GetClientRect(wv->hwnd, &r);
 	ctrl->lpVtbl->put_Bounds(ctrl, r);
-	ctrl->lpVtbl->put_IsVisible(ctrl, TRUE);
 	if (wv->pending_zoom > 0.0)
 		ctrl->lpVtbl->put_ZoomFactor(ctrl, wv->pending_zoom);
 
@@ -3363,6 +3405,8 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 			wv->pending_devtools = false;
 			wv->view->lpVtbl->OpenDevToolsWindow(wv->view);
 		}
+	} else {
+		ctrl->lpVtbl->put_IsVisible(ctrl, TRUE);
 	}
 #undef WV2_REG
 	if (own_ref)
@@ -3771,6 +3815,8 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 	}
 	if (cfg_in && cfg_in->color_scheme && cfg_in->color_scheme[0])
 		wv->pending_color_scheme = wv2_strdup(cfg_in->color_scheme);
+	if (cfg_in && cfg_in->bg_color && cfg_in->bg_color[0])
+		wv->has_custom_bg = wv2_parse_hex_color(cfg_in->bg_color, &wv->custom_bg);
 	if (cfg_in)
 		wv->ephemeral = cfg_in->ephemeral;
 
@@ -3950,6 +3996,8 @@ egfx_wv_load_url (egfx_wv_t *wv, const char *url)
 		return false;
 	egfx_wv_set_color_scheme(wv, egfx_wv_scheme_policy_resolve(&wv->scheme_policy, url));
 	if (!wv->view || wv->init_scripts_inflight > 0) {
+		free(wv->pending_html);
+		wv->pending_html = NULL;
 		free(wv->pending_url);
 		wv->pending_url = wv2_strdup(url);
 		return true;
@@ -3969,6 +4017,8 @@ egfx_wv_load_html (egfx_wv_t *wv, const char *html, const char *base_url)
 	if (!wv || wv->destroyed || !html)
 		return false;
 	if (!wv->view || wv->init_scripts_inflight > 0) {
+		free(wv->pending_url);
+		wv->pending_url = NULL;
 		free(wv->pending_html);
 		wv->pending_html = wv2_strdup(html);
 		return true;
@@ -4929,6 +4979,8 @@ wv2_flush_pending_nav (egfx_wv_t *wv)
 {
 	if (!wv || wv->destroyed || !wv->view || wv->init_scripts_inflight > 0)
 		return;
+	if (wv->ctrl)
+		wv->ctrl->lpVtbl->put_IsVisible(wv->ctrl, TRUE);
 	if (wv->pending_url) {
 		char *u = wv->pending_url;
 		wv->pending_url = NULL;
@@ -5096,9 +5148,7 @@ wv2_set_color_scheme_ex (egfx_wv_t *wv, const char *scheme, bool track_init)
 	if (!wv || wv->destroyed)
 		return false;
 	if (wv->ctrl2) {
-		COREWEBVIEW2_COLOR bg = (scheme && strcmp(scheme, "dark") == 0)
-			? (COREWEBVIEW2_COLOR){ 255, 24, 26, 27 }
-			: (COREWEBVIEW2_COLOR){ 255, 255, 255, 255 };
+		COREWEBVIEW2_COLOR bg = wv2_effective_bg_color(wv, scheme);
 		wv->ctrl2->lpVtbl->put_DefaultBackgroundColor(wv->ctrl2, bg);
 	}
 	if (!wv->view) {
@@ -5136,6 +5186,23 @@ bool
 egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 {
 	return wv2_set_color_scheme_ex(wv, scheme, false);
+}
+
+bool
+egfx_wv_set_bg_color (egfx_wv_t *wv, const char *bg_hex)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	COREWEBVIEW2_COLOR col;
+	if (bg_hex && bg_hex[0] && wv2_parse_hex_color(bg_hex, &col)) {
+		wv->has_custom_bg = true;
+		wv->custom_bg = col;
+		if (wv->ctrl2)
+			wv->ctrl2->lpVtbl->put_DefaultBackgroundColor(wv->ctrl2, col);
+		return true;
+	}
+	wv->has_custom_bg = false;
+	return true;
 }
 
 bool

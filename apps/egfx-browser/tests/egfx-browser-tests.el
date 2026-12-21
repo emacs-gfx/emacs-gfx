@@ -129,17 +129,31 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
             (,orig-call (symbol-function 'egfx-native-call))
             (,emit-fn-sym
              (lambda (buf ev)
-               (let ((fn (gethash buf ,handlers)))
+               (let ((fn (or (gethash buf ,handlers)
+                             (and (bufferp buf)
+                                  (buffer-live-p buf)
+                                  (gethash (buffer-local-value
+                                            'egfx-browser--canvas buf)
+                                           ,handlers)))))
                  (unless (functionp fn)
                    (error "No :on-native-event handler captured for %S" buf))
                  (funcall fn ev)))))
        (cl-letf (((symbol-function 'egfx-canvas)
                   (lambda (&rest args)
-                    (let ((cb (plist-get args :on-native-event))
-                          (target (or (plist-get args :buffer) (current-buffer))))
+                    (let* ((cb (plist-get args :on-native-event))
+                           (in-spec (plist-get args :in))
+                           (target (or (plist-get args :buffer)
+                                       (and (listp in-spec)
+                                            (plist-get in-spec :buffer))
+                                       (and (not (listp in-spec))
+                                            (current-buffer))))
+                           (cv (apply ,orig-canvas args)))
                       (when (functionp cb)
-                        (puthash target cb ,handlers)))
-                    (apply ,orig-canvas args)))
+                        (when target
+                          (puthash target cb ,handlers))
+                        (when cv
+                          (puthash cv cb ,handlers)))
+                      cv)))
                  ((symbol-function 'egfx-native-call)
                   (lambda (cv method &rest args)
                     (push (list cv method args) ,calls-sym)
@@ -8317,6 +8331,311 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
                 ;; The orphan attached to the old helper buffer must be closed!
                 (should-not (egfx-live-p orphan))))))
       (egfx-browser--modal-scrim-teardown))))
+
+(ert-deftest egfx-browser-test-new-tab-keeps-shell-chrome-and-caches-root ()
+  "Opening a new tab initializes `egfx-browser-mode' before displaying it so
+`egfx-browser--shell-chrome-rect' never drops to nil mid-switch, and repeated
+`egfx-browser--package-root' lookups hit the cache without re-scanning."
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls _emit
+      (let* ((egfx-browser--force-egaf-shell t)
+             (chrome-nil-seen nil)
+             (b1 (egfx-browser-open "https://example.com/one"))
+             (b2 nil))
+        (unwind-protect
+            (progn
+              (cl-letf* ((orig-chrome-rect (symbol-function 'egfx-browser--shell-chrome-rect))
+                         ((symbol-function 'egfx-browser--shell-chrome-rect)
+                          (lambda ()
+                            (let ((res (funcall orig-chrome-rect)))
+                              (unless res
+                                (push (buffer-local-value
+                                       'major-mode (window-buffer (selected-window)))
+                                      chrome-nil-seen))
+                              res)))
+                         ;; Simulate `window-buffer-change-functions' checking chrome rect
+                         ;; on `switch-to-buffer' (exact hook sequence that hid chrome
+                         ;; while the new tab buffer was still in `fundamental-mode').
+                         (hook-fn (lambda (&rest _) (egfx-browser--shell-chrome-rect))))
+                (add-hook 'window-buffer-change-functions hook-fn)
+                (unwind-protect
+                    (setq b2 (egfx-browser--open-with-options "https://example.com/two"))
+                  (remove-hook 'window-buffer-change-functions hook-fn)))
+              (should (buffer-live-p b2))
+              (should-not chrome-nil-seen)
+              ;; Repeated `egfx-browser--package-root' calls hit cache; rebinding
+              ;; `locate-library' invalidates the cache cleanly.
+              (let* ((egfx-browser--package-root-cache nil)
+                     (locate-calls 0)
+                     (fake-el (expand-file-name "egfx-browser.el" default-directory)))
+                (cl-letf (((symbol-function 'locate-library)
+                           (lambda (name &rest _)
+                             (when (member name '("egfx-browser" "egfx-browser.el"))
+                               (cl-incf locate-calls)
+                               fake-el))))
+                  (let ((r1 (egfx-browser--package-root))
+                        (r2 (egfx-browser--package-root)))
+                    (should (equal r1 r2))
+                    (should (<= locate-calls 2))))
+                ;; New `locate-library' binding must bypass previous cache entry.
+                (let ((locate-calls-2 0))
+                  (cl-letf (((symbol-function 'locate-library)
+                             (lambda (name &rest _)
+                               (when (member name '("egfx-browser" "egfx-browser.el"))
+                                 (cl-incf locate-calls-2)
+                                 fake-el))))
+                    (egfx-browser--package-root)
+                    (should (> locate-calls-2 0))))))
+          (when (buffer-live-p b2) (kill-buffer b2))
+          (when (buffer-live-p b1) (kill-buffer b1)))))))
+
+(ert-deftest egfx-browser-test-zero-flash-theme-bg-spare-tab-and-cold-cover ()
+  "Verify zero-flash new-tab architecture:
+1. Theme background hex matches `about:start' CSS 1:1 (never hardcoded `#181a1b')
+   and is encoded as `bg_color=#rrggbb' into native `init_args'.
+2. Pre-warmed `about:start' spare WebView sits at `:z-index -10', marks ready on
+   `nav-changed', promotes to `:z-index 0' on new-tab claim without redundant
+   `load-html', and is disposed when all tabs close.
+3. Cold-tab first-paint cover holds the last rendered tab at `:z-index 1' across
+   rapid-fire cold tabs (`b1 -> b2 -> b3') and releases cleanly on first paint."
+  (egfx-browser-test--with-profile
+    ;; 1. Exact Emacs theme background propagation
+    (let ((egfx-browser--chrome-palette-cache nil)
+          (egfx-browser-chrome-theme 'auto))
+      (cl-letf (((symbol-function 'face-background)
+                 (lambda (face &rest _)
+                   (if (eq face 'default) "#304046" nil)))
+                ((symbol-function 'face-foreground)
+                 (lambda (face &rest _)
+                   (if (eq face 'default) "#d8dee9" nil))))
+        (should (equal (egfx-browser--theme-bg-hex) "#304046"))
+        (should (equal (egfx-browser--canvas-bg-color "dark" "about:start")
+                       "#304046"))
+        (should (equal (egfx-browser--canvas-bg-color "dark" "https://example.com")
+                       "#304046"))
+        (let ((start-html (egfx-browser--start-page-html))
+              (err-html (egfx-browser--build-error-html "https://example.com" -1 "err" nil nil))
+              (bundle (car (egfx-browser--compile-user-bundles 'dark 'darkreader nil nil nil))))
+          (should (string-search "#304046" start-html))
+          (should (string-search "<style id='__egfx_start_css'>" start-html))
+          (should-not (string-search "class='darkreader'" start-html))
+          (should-not (string-search "color-mix(" start-html))
+          (should (string-search "data-egfx-builtin='1'" err-html))
+          (should (string-search "<style id='__egfx_error_css'>" err-html))
+          (should-not (string-search "class='darkreader'" err-html))
+          (should (string-search "#304046" err-html))
+          (should (string-search "__egfxExempt" bundle)))
+        (let ((encoded (egfx-browser--encode-init-args
+                        "/tmp/p" "/tmp/d" 'native nil nil nil
+                        "dark" "dark" nil "#304046")))
+          (should (string-search "bg_color=#304046" encoded)))))
+
+    ;; 2. Pre-warmed `about:start' spare WebView claim & teardown
+    (egfx-browser-test--with-native-harness calls emit
+      (let ((egfx-browser--force-egaf-shell t)
+            (egfx-browser--force-spare-prewarm t)
+            (egfx-browser-prewarm-new-tab t)
+            (b1 nil)
+            (b2 nil))
+        (unwind-protect
+            (progn
+              (setq b1 (egfx-browser-open "https://example.com/one"))
+              (funcall emit b1 '(:type nav-changed :url "https://example.com/one"
+                                       :loading nil :progress 1.0))
+              (egfx-browser--spare-warm-now)
+              (should egfx-browser--spare-webview)
+              (let ((spare-cv (plist-get egfx-browser--spare-webview :canvas)))
+                (should (egfx-live-p spare-cv))
+                (should (eql (plist-get (egfx-canvas-info spare-cv) :z-index) -10))
+                (funcall emit spare-cv '(:type nav-changed :url "about:blank"
+                                               :loading nil :progress 1.0))
+                (should (car (plist-get egfx-browser--spare-webview :ready-cell)))
+                (setq calls nil)
+                (setq b2 (egfx-browser--open-with-options "about:start"))
+                (should (eq (buffer-local-value 'egfx-browser--canvas b2) spare-cv))
+                (should (eql (plist-get (egfx-canvas-info spare-cv) :z-index) 0))
+                ;; Ready spare already rendered exact `about:start' HTML: 0 extra `load-html'!
+                (should-not (cl-find-if (lambda (c)
+                                          (and (eq (nth 0 c) spare-cv)
+                                               (member (nth 1 c) '(load-html "load-html"))))
+                                        calls))
+                ;; Warm a second spare and verify closing all tabs disposes it
+                (egfx-browser--spare-warm-now)
+                (let ((spare-2 (plist-get egfx-browser--spare-webview :canvas)))
+                  (should (egfx-live-p spare-2))
+                  (kill-buffer b2)
+                  (kill-buffer b1)
+                  (should-not egfx-browser--spare-webview)
+                  (should-not (egfx-live-p spare-2)))))
+          (egfx-browser--spare-discard)
+          (when (buffer-live-p b2) (kill-buffer b2))
+          (when (buffer-live-p b1) (kill-buffer b1)))))
+
+    ;; 3. Cold-tab first-paint transition cover across rapid-fire cold tabs
+    (egfx-browser-test--with-native-harness _calls emit
+      (let ((egfx-browser--force-egaf-shell t)
+            (egfx-browser--force-transition-cover t)
+            (egfx-browser-prewarm-new-tab nil)
+            (b1 nil)
+            (b2 nil)
+            (b3 nil))
+        (unwind-protect
+            (progn
+              (setq b1 (egfx-browser-open "https://example.com/root"))
+              (funcall emit b1 '(:type nav-changed :url "https://example.com/root"
+                                       :loading nil :progress 1.0))
+              (should-not (buffer-local-value 'egfx-browser--first-paint-pending b1))
+              ;; Open cold `b2': `b1' stays visible at `:z-index 1' covering `b2'
+              (setq b2 (egfx-browser--open-with-options "https://example.com/two"))
+              (should (eq (plist-get egfx-browser--transition-cover :cover) b1))
+              (should (eq (plist-get egfx-browser--transition-cover :target) b2))
+              (should (eql (plist-get (egfx-canvas-info
+                                       (buffer-local-value 'egfx-browser--canvas b1))
+                                      :z-index)
+                           1))
+              (should (plist-get (egfx-browser--shell-webview-rect b1) :visible))
+              ;; Rapid-fire cold `b3' before `b2' finishes first paint: `b1' carries forward!
+              (setq b3 (egfx-browser--open-with-options "https://example.com/three"))
+              (should (eq (plist-get egfx-browser--transition-cover :cover) b1))
+              (should (eq (plist-get egfx-browser--transition-cover :target) b3))
+              ;; First paint on `b3' releases cover and hides `b1' atomically
+              (funcall emit b3 '(:type nav-changed :url "https://example.com/three"
+                                       :loading nil :progress 1.0))
+              (should-not egfx-browser--transition-cover)
+              (should (eql (plist-get (egfx-canvas-info
+                                       (buffer-local-value 'egfx-browser--canvas b1))
+                                      :z-index)
+                           0))
+              (should-not (egfx-browser--shell-webview-rect b1))
+              (should (plist-get (egfx-browser--shell-webview-rect b3) :visible)))
+          (egfx-browser--transition-cover-clear nil)
+          (when (buffer-live-p b3) (kill-buffer b3))
+          (when (buffer-live-p b2) (kill-buffer b2))
+          (when (buffer-live-p b1) (kill-buffer b1)))))))
+
+(ert-deftest egfx-browser-test-zero-flash-tab-close-and-lazy-switch ()
+  "Verify zero-flash tab close, lazy-tab cover handoff, and last-tab spare order:
+1. Closing active tab onto a warm tab switches window & commits batched hide
+   BEFORE `egfx-close' destroys the outgoing surface.
+2. Closing active tab onto a lazy tab detaches outgoing surface as `:owned-canvas'
+   cover (`:z-index 1'), mounts target synchronously, and destroys `:owned-canvas'
+   only after target finishes first paint.
+3. Switching to a suspended/lazy tab mounts synchronously inside the sync batch
+   with outgoing tab held at `:z-index 1'.
+4. Closing the last tab destroys `:z-index -10' spare BEFORE destroying the
+   active `:z-index 0' tab surface."
+  (egfx-browser-test--with-profile
+    ;; 1 & 4. Warm close ordering + last-tab spare-before-active close ordering
+    (egfx-browser-test--with-native-harness _calls emit
+      (let ((egfx-browser--force-egaf-shell t)
+            (egfx-browser--force-spare-prewarm t)
+            (egfx-browser-prewarm-new-tab t)
+            (close-log nil)
+            (orig-close (symbol-function 'egfx-close))
+            (b1 nil)
+            (b2 nil))
+        (unwind-protect
+            (cl-letf (((symbol-function 'egfx-close)
+                       (lambda (cv)
+                         (push (list :cv cv
+                                     :vis (and (egfx-live-p cv)
+                                               (plist-get (egfx-canvas-info cv) :visible))
+                                     :win-buf (window-buffer (selected-window)))
+                               close-log)
+                         (funcall orig-close cv))))
+              (setq b1 (egfx-browser-open "https://example.com/warm-1"))
+              (funcall emit b1 '(:type nav-changed :url "https://example.com/warm-1"
+                                       :loading nil :progress 1.0))
+              (setq b2 (egfx-browser--open-with-options "https://example.com/warm-2"))
+              (funcall emit b2 '(:type nav-changed :url "https://example.com/warm-2"
+                                       :loading nil :progress 1.0))
+              (let ((cv1 (buffer-local-value 'egfx-browser--canvas b1))
+                    (cv2 (buffer-local-value 'egfx-browser--canvas b2)))
+                (setq close-log nil)
+                (with-current-buffer b2 (egfx-browser-close))
+                (should-not (buffer-live-p b2))
+                (should (eq (window-buffer (selected-window)) b1))
+                (let ((rec (cl-find-if (lambda (r) (eq (plist-get r :cv) cv2)) close-log)))
+                  (should rec)
+                  ;; Outgoing `cv2' was ALREADY hidden and window ALREADY showed `b1'
+                  ;; before `egfx-close' tore down `cv2'!
+                  (should-not (plist-get rec :vis))
+                  (should (eq (plist-get rec :win-buf) b1)))
+                ;; Warm spare behind `b1', then close last tab `b1'
+                (egfx-browser--spare-warm-now)
+                (let ((spare-cv (plist-get egfx-browser--spare-webview :canvas)))
+                  (should (egfx-live-p spare-cv))
+                  (setq close-log nil)
+                  (with-current-buffer b1 (egfx-browser-close))
+                  (should-not (buffer-live-p b1))
+                  (should-not (egfx-live-p spare-cv))
+                  (should-not (egfx-live-p cv1))
+                  (let* ((ordered (nreverse close-log))
+                         (p-spare (cl-position-if
+                                   (lambda (r) (eq (plist-get r :cv) spare-cv))
+                                   ordered))
+                         (p-cv1 (cl-position-if
+                                 (lambda (r) (eq (plist-get r :cv) cv1))
+                                 ordered)))
+                    (should p-spare)
+                    (should p-cv1)
+                    ;; Spare `:z-index -10' closed strictly BEFORE active `cv1'!
+                    (should (< p-spare p-cv1))))))
+          (egfx-browser--spare-discard)
+          (when (buffer-live-p b2) (kill-buffer b2))
+          (when (buffer-live-p b1) (kill-buffer b1)))))
+
+    ;; 2 & 3. Lazy-tab switch cover + close-onto-lazy `:owned-canvas' cover handoff
+    (egfx-browser-test--with-native-harness _calls emit
+      (let ((egfx-browser--force-egaf-shell t)
+            (egfx-browser--force-transition-cover t)
+            (egfx-browser-prewarm-new-tab nil)
+            (b1 nil)
+            (b-lazy nil)
+            (b3 nil))
+        (unwind-protect
+            (progn
+              (setq b1 (egfx-browser-open "https://example.com/active"))
+              (funcall emit b1 '(:type nav-changed :url "https://example.com/active"
+                                       :loading nil :progress 1.0))
+              (setq b-lazy (egfx-browser--open-with-options
+                            "https://example.com/lazy" :background t))
+              (should-not (buffer-local-value 'egfx-browser--canvas b-lazy))
+              ;; Switch to `b-lazy': mounts synchronously with `b1' held at `:z-index 1'
+              (egfx-browser--switch-browser-window-to b-lazy)
+              (should (egfx-live-p (buffer-local-value 'egfx-browser--canvas b-lazy)))
+              (should (eq (plist-get egfx-browser--transition-cover :cover) b1))
+              (should (eq (plist-get egfx-browser--transition-cover :target) b-lazy))
+              (funcall emit b-lazy '(:type nav-changed :url "https://example.com/lazy"
+                                           :loading nil :progress 1.0))
+              (should-not egfx-browser--transition-cover)
+              ;; Suspend `b-lazy', open warm `b3', then close `b3' back onto suspended `b-lazy'
+              (egfx-browser--switch-browser-window-to b1)
+              (egfx-browser--suspend-buffer b-lazy)
+              (should-not (buffer-local-value 'egfx-browser--canvas b-lazy))
+              (setq b3 (egfx-browser--open-with-options "https://example.com/dying"))
+              (funcall emit b3 '(:type nav-changed :url "https://example.com/dying"
+                                       :loading nil :progress 1.0))
+              (let ((dying-cv3 (buffer-local-value 'egfx-browser--canvas b3)))
+                (should (egfx-live-p dying-cv3))
+                (egfx-browser--close-buffer b3)
+                (should-not (buffer-live-p b3))
+                (should (eq (window-buffer (selected-window)) b-lazy))
+                (should (egfx-live-p (buffer-local-value 'egfx-browser--canvas b-lazy)))
+                ;; `dying-cv3' stays alive as `:owned-canvas' (`:z-index 1') until `b-lazy' paints!
+                (should (egfx-live-p dying-cv3))
+                (should (eq (plist-get egfx-browser--transition-cover :owned-canvas)
+                            dying-cv3))
+                (should (eql (plist-get (egfx-canvas-info dying-cv3) :z-index) 1))
+                (funcall emit b-lazy '(:type nav-changed :url "https://example.com/lazy"
+                                             :loading nil :progress 1.0))
+                (should-not egfx-browser--transition-cover)
+                (should-not (egfx-live-p dying-cv3))))
+          (egfx-browser--transition-cover-clear nil)
+          (egfx-browser--flush-deferred-close-canvases)
+          (when (buffer-live-p b3) (kill-buffer b3))
+          (when (buffer-live-p b-lazy) (kill-buffer b-lazy))
+          (when (buffer-live-p b1) (kill-buffer b1)))))))
 
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

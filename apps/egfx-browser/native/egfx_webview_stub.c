@@ -57,6 +57,7 @@ bool egfx_wv_delete_profile_store (const char *profile_dir) { (void) profile_dir
 bool egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id, const egfx_wv_cookie_t *cookies, size_t ncookies) { (void) wv; (void) req_id; (void) cookies; (void) ncookies; return false; }
 bool egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js, const char *end_js) { (void) wv; (void) start_js; (void) end_js; return false; }
 bool egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme) { (void) wv; (void) scheme; return false; }
+bool egfx_wv_set_bg_color (egfx_wv_t *wv, const char *bg_hex) { (void) wv; (void) bg_hex; return false; }
 bool egfx_wv_set_color_scheme_policy (egfx_wv_t *wv, const char *default_scheme, const char *overrides) { (void) wv; (void) default_scheme; (void) overrides; return false; }
 bool egfx_wv_print (egfx_wv_t *wv) { (void) wv; return false; }
 bool egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path) { (void) wv; (void) req_id; (void) path; return false; }

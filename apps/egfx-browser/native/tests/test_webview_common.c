@@ -239,6 +239,10 @@ test_bootstrap_js (void)
 	CHECK(strstr(js, "Object.defineProperty(window,'__egfxBridge'") != NULL);
 	/* Anti-flash dark-mode state machine invariants (Issue #2) */
 	CHECK(strstr(js, "function probeWithoutShield(") != NULL);
+	CHECK(strstr(js, "function isDarkExemptDoc(") != NULL);
+	CHECK(strstr(js, "data-egfx-start") != NULL);
+	CHECK(strstr(js, "data-egfx-builtin") != NULL);
+	CHECK(strstr(js, "egfx:first-paint") != NULL);
 	CHECK(strstr(js, "function pageIsDarkNow(") != NULL);
 	CHECK(strstr(js, "function countCorsLinks(") != NULL);
 	CHECK(strstr(js, "function waitForDarkReady(") != NULL);

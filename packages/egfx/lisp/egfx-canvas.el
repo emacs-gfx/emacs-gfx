@@ -1458,6 +1458,21 @@ by NATIVE-RENDERER."
       (setf (egfx-canvas-on-focus-change canvas) (plist-get options :on-focus-change)))
     (when (plist-member options :on-native-event)
       (setf (egfx-canvas-on-native-event canvas) (plist-get options :on-native-event)))
+    (when (plist-member options :in)
+      (let* ((in-target (plist-get options :in))
+             (w (or (plist-get options :width) (egfx-surface-width surf)))
+             (h (or (plist-get options :height) (egfx-surface-height surf)))
+             (mounted (egfx--canvas-make-anchor in-target 64 20 w h '(0 0 0 0) 0 0))
+             (anchor (car mounted))
+             (owned-ov (cdr mounted)))
+        (when (overlayp (egfx-surface-owned-overlay surf))
+          (delete-overlay (egfx-surface-owned-overlay surf)))
+        (setf (egfx-surface-owned-overlay surf) owned-ov
+              (egfx-surface-anchor surf) anchor
+              (egfx-surface-last-configure-key surf) nil)
+        (egfx--update-hooks)
+        (unless anchor
+          (egfx--apply-native-hidden surf))))
     (setq surf-opts (plist-put surf-opts :pointer (egfx--canvas-desired-pointer-mode canvas)))
     (apply #'egfx--surface-configure surf surf-opts)
     (when (and (plist-member options :background)

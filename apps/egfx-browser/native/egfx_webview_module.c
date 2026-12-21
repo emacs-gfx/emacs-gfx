@@ -228,6 +228,7 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
                  char *proxy_buf, size_t proxy_cap,
                  char *scheme_buf, size_t scheme_cap,
                  char *def_scheme_buf, size_t def_scheme_cap,
+                 char *bg_buf, size_t bg_cap,
                  char **out_overrides)
 {
 	memset(out, 0, sizeof *out);
@@ -237,6 +238,7 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
 	proxy_buf[0] = '\0';
 	scheme_buf[0] = '\0';
 	def_scheme_buf[0] = '\0';
+	bg_buf[0] = '\0';
 	if (out_overrides)
 		*out_overrides = NULL;
 
@@ -251,7 +253,9 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
 	                   || strncmp(init_args, "user_agent=", 11) == 0
 	                   || strncmp(init_args, "proxy=", 6) == 0
 	                   || strncmp(init_args, "color_scheme=", 13) == 0
+	                   || strncmp(init_args, "color_scheme_default=", 21) == 0
 	                   || strncmp(init_args, "color_scheme_overrides=", 23) == 0
+	                   || strncmp(init_args, "bg_color=", 9) == 0
 	                   || strstr(init_args, "\nprofile=") != NULL
 	                   || strstr(init_args, "\ndownload_dir=") != NULL
 	                   || strstr(init_args, "\nfile_chooser=") != NULL
@@ -259,7 +263,9 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
 	                   || strstr(init_args, "\nuser_agent=") != NULL
 	                   || strstr(init_args, "\nproxy=") != NULL
 	                   || strstr(init_args, "\ncolor_scheme=") != NULL
-	                   || strstr(init_args, "\ncolor_scheme_overrides=") != NULL);
+	                   || strstr(init_args, "\ncolor_scheme_default=") != NULL
+	                   || strstr(init_args, "\ncolor_scheme_overrides=") != NULL
+	                   || strstr(init_args, "\nbg_color=") != NULL);
 	if (!structured) {
 		snprintf(prof_buf, prof_cap, "%s", init_args);
 		out->profile_dir = prof_buf;
@@ -307,6 +313,11 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
 			if (vlen >= def_scheme_cap) vlen = def_scheme_cap - 1;
 			memcpy(def_scheme_buf, p + 21, vlen);
 			def_scheme_buf[vlen] = '\0';
+		} else if (len > 9 && strncmp(p, "bg_color=", 9) == 0) {
+			size_t vlen = len - 9;
+			if (vlen >= bg_cap) vlen = bg_cap - 1;
+			memcpy(bg_buf, p + 9, vlen);
+			bg_buf[vlen] = '\0';
 		} else if (len > 23 && strncmp(p, "color_scheme_overrides=", 23) == 0
 		           && out_overrides) {
 			size_t vlen = len - 23;
@@ -334,6 +345,8 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
 		out->color_scheme = scheme_buf;
 	if (def_scheme_buf[0])
 		out->color_scheme_default = def_scheme_buf;
+	if (bg_buf[0])
+		out->bg_color = bg_buf;
 	if (out_overrides && *out_overrides && (*out_overrides)[0])
 		out->color_scheme_overrides = *out_overrides;
 	return true;
@@ -649,6 +662,7 @@ wv_prov_create (egfx_surface_t *surf, const egfx_host_api_t *host,
 	char proxy_buf[512];
 	char scheme_buf[32];
 	char def_scheme_buf[32];
+	char bg_buf[32];
 	char *overrides_buf = NULL;
 	egfx_wv_config_t cfg;
 	parse_init_args(init_args, &cfg,
@@ -658,6 +672,7 @@ wv_prov_create (egfx_surface_t *surf, const egfx_host_api_t *host,
 	                proxy_buf, sizeof proxy_buf,
 	                scheme_buf, sizeof scheme_buf,
 	                def_scheme_buf, sizeof def_scheme_buf,
+	                bg_buf, sizeof bg_buf,
 	                &overrides_buf);
 
 	egfx_wv_callbacks_t cbs = {
@@ -1170,6 +1185,17 @@ wv_prov_call (void *user, const char *method,
 		if (nargs >= 1 && args[0].kind != EGFX_VAL_NIL)
 			val_to_cstr(&args[0], &scheme, &tmp);
 		bool ok = egfx_wv_set_color_scheme(p->wv, scheme);
+		free(tmp);
+		*out_result = mk_bool(ok);
+		return true;
+	}
+
+	if (strcmp(method, "set-bg-color") == 0) {
+		const char *bg = NULL;
+		char *tmp = NULL;
+		if (nargs >= 1 && args[0].kind != EGFX_VAL_NIL)
+			val_to_cstr(&args[0], &bg, &tmp);
+		bool ok = egfx_wv_set_bg_color(p->wv, bg);
 		free(tmp);
 		*out_result = mk_bool(ok);
 		return true;

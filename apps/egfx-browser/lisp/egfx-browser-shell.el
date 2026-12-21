@@ -128,6 +128,9 @@
 (declare-function egfx-browser-find-clear "egfx-browser-app" ())
 (declare-function egfx-browser-page-info "egfx-browser-app" ())
 (declare-function egfx-browser-tab-resolve-activity "egfx-browser-app" (&optional buffer))
+(declare-function egfx-browser--transition-cover-window-for "egfx-browser-app" (buffer))
+(declare-function egfx-browser--transition-cover-clear "egfx-browser-app" (&optional refresh-p))
+(declare-function egfx-browser--spare-discard "egfx-browser-app" ())
 (declare-function egfx-browser-syscall-record "egfx-browser-app" ())
 (declare-function egfx-browser-keep-alive-toggle "egfx-browser-app" ())
 (declare-function egfx-browser-remote-ports "egfx-browser-app" ())
@@ -916,6 +919,38 @@ original host window closes or switches to a different buffer."
         (with-current-buffer buf
           (setq-local header-line-format nil))))))
 
+(defun egfx-browser--window-primary-webview-rect (win &optional buffer)
+  "Return primary WebView geometry plist for live browser window WIN."
+  (when (window-live-p win)
+    (let ((frame (window-frame win)))
+      (if (and (egfx-browser--shell-active-p win)
+               (eq win (egfx-browser--primary-browser-window frame)))
+          (progn
+            (egfx-browser--shell-strip-stale-header-line win)
+            (let* ((geom (egfx-browser--window-shell-geometry win))
+                   (r (plist-get geom :primary-rect))
+                   (hit-r (plist-get geom :primary-hit-r))
+                   (rx (nth 0 r)) (ry (nth 1 r))
+                   (rw (nth 2 r)) (rh (nth 3 r)))
+              (list :frame frame :window win :buffer buffer
+                    :x rx :y ry :w rw :h rh
+                    :clip (list rx ry rw rh)
+                    :right-hit-inset hit-r
+                    :visible (and (> rw 0) (> rh 0)
+                                  (eq (frame-visible-p frame) t) t))))
+        (let* ((edges (window-inside-pixel-edges win))
+               (insets (egfx-browser--window-divider-insets win))
+               (rx (nth 0 edges))
+               (ry (nth 1 edges))
+               (rw (max 0 (- (nth 2 edges) rx (car insets))))
+               (rh (max 0 (- (nth 3 edges) ry))))
+          (list :frame frame :window win :buffer buffer
+                :x rx :y ry :w rw :h rh
+                :clip (list rx ry rw rh)
+                :right-hit-inset (cdr insets)
+                :visible (and (> rw 0) (> rh 0)
+                              (eq (frame-visible-p frame) t) t)))))))
+
 (defun egfx-browser--shell-webview-rect (buffer)
   "Custom `egfx' `:rect-fn' positioning BUFFER's native WebView container."
   (when (buffer-live-p buffer)
@@ -935,34 +970,7 @@ original host window closes or switches to a different buffer."
               :visible (eq (frame-visible-p egfx-browser--pip-frame) t))))
      ((let ((win (egfx-browser--buffer-host-window buffer)))
         (when (window-live-p win)
-          (let ((frame (window-frame win)))
-            (if (and (egfx-browser--shell-active-p win)
-                     (eq win (egfx-browser--primary-browser-window frame)))
-                (progn
-                  (egfx-browser--shell-strip-stale-header-line win)
-                  (let* ((geom (egfx-browser--window-shell-geometry win))
-                       (r (plist-get geom :primary-rect))
-                       (hit-r (plist-get geom :primary-hit-r))
-                       (rx (nth 0 r)) (ry (nth 1 r))
-                       (rw (nth 2 r)) (rh (nth 3 r)))
-                  (list :frame frame :window win :buffer buffer
-                        :x rx :y ry :w rw :h rh
-                        :clip (list rx ry rw rh)
-                        :right-hit-inset hit-r
-                        :visible (and (> rw 0) (> rh 0)
-                                      (eq (frame-visible-p frame) t) t))))
-              (let* ((edges (window-inside-pixel-edges win))
-                     (insets (egfx-browser--window-divider-insets win))
-                     (rx (nth 0 edges))
-                     (ry (nth 1 edges))
-                     (rw (max 0 (- (nth 2 edges) rx (car insets))))
-                     (rh (max 0 (- (nth 3 edges) ry))))
-                (list :frame frame :window win :buffer buffer
-                      :x rx :y ry :w rw :h rh
-                      :clip (list rx ry rw rh)
-                      :right-hit-inset (cdr insets)
-                      :visible (and (> rw 0) (> rh 0)
-                                    (eq (frame-visible-p frame) t) t))))))))
+          (egfx-browser--window-primary-webview-rect win buffer))))
      ((eq buffer egfx-browser--split-secondary-buffer)
       (when-let* ((win (egfx-browser--primary-browser-window))
                   ((not (eq (window-buffer win) buffer)))
@@ -977,7 +985,34 @@ original host window closes or switches to a different buffer."
                 :clip (list rx ry rw rh)
                 :right-hit-inset hit-r
                 :visible (and (> rw 0) (> rh 0)
-                              (eq (frame-visible-p frame) t) t))))))))
+                              (eq (frame-visible-p frame) t) t)))))
+     ((and (fboundp 'egfx-browser--transition-cover-window-for)
+           (egfx-browser--transition-cover-window-for buffer))
+      (let ((win (egfx-browser--transition-cover-window-for buffer)))
+        (egfx-browser--window-primary-webview-rect win buffer))))))
+
+(defun egfx-browser--spare-webview-rect ()
+  "Return background geometry for the pre-warmed spare WebView, or nil.
+Positions the spare behind the active primary WebView (`:z-index -10')
+only while a live native WebView tab occupies the primary browser window."
+  (when-let* ((win (egfx-browser--primary-browser-window))
+              ((window-live-p win))
+              ((egfx-browser--shell-active-p win))
+              (frame (window-frame win))
+              ((eq (frame-visible-p frame) t))
+              (active-buf (window-buffer win))
+              ((buffer-live-p active-buf))
+              (active-cv (buffer-local-value 'egfx-browser--canvas active-buf))
+              ((and active-cv (egfx-live-p active-cv)))
+              (geom (egfx-browser--window-shell-geometry win))
+              (r (plist-get geom :primary-rect)))
+    (let ((rx (nth 0 r)) (ry (nth 1 r))
+          (rw (nth 2 r)) (rh (nth 3 r)))
+      (when (and (> rw 0) (> rh 0))
+        (list :frame frame :window win
+              :x rx :y ry :w rw :h rh
+              :clip (list rx ry rw rh)
+              :visible t)))))
 
 (defun egfx-browser--shell-webview-target (buffer window)
   "Return `egfx-canvas' `:in' target for BUFFER mounted in WINDOW."
@@ -3981,7 +4016,8 @@ clicks on visible tabs (0.0px layout jitter)."
 (defun egfx-browser--shell-sync-now ()
   "Synchronize `header-line-format', EGAF chrome surface, drawer, and Split View."
   (let* ((win (egfx-browser--primary-browser-window))
-         (active-p (egfx-browser--shell-active-p win)))
+         (active-p (and (window-live-p win)
+                        (egfx-browser--shell-active-p win))))
     (dolist (b (egfx-browser--all-buffers t))
       (when (buffer-live-p b)
         (with-current-buffer b
@@ -4070,26 +4106,52 @@ clicks on visible tabs (0.0px layout jitter)."
   (egfx-browser--shell-sync t)
   egfx-browser--shell-sidebar-expanded)
 
+(defun egfx-browser--shell-detach-for-idle-teardown ()
+  "Hide and detach persistent EGAF shell for atomic last-tab close batching.
+Returns `(SHELL-APP . SHELL-BUFFER)' for post-batch disposal."
+  (when (timerp egfx-browser--shell-sync-timer)
+    (cancel-timer egfx-browser--shell-sync-timer)
+    (setq egfx-browser--shell-sync-timer nil))
+  (setq egfx-browser--split-secondary-buffer nil
+        egfx-browser--split-focused-pane 'primary
+        egfx-browser--drag-tab-state nil
+        egfx-browser--shell-sidebar-expanded nil)
+  (when (fboundp 'egfx-browser--transition-cover-clear)
+    (egfx-browser--transition-cover-clear nil))
+  (egfx-browser--shell-hide-hover-preview)
+  (egfx-browser--shell-hide-drawer)
+  (egfx-browser--omni-close)
+  (egfx-browser--info-egaf-close)
+  (egfx-browser--cmd-egaf-close)
+  (egfx-browser--toast-egaf-close t)
+  (egfx-browser--modal-scrim-teardown)
+  (let ((app egfx-browser--shell-app)
+        (sbuf egfx-browser--shell-buffer))
+    (setq egfx-browser--shell-app nil
+          egfx-browser--shell-buffer nil)
+    (when-let* ((scv (and (egaf-live-p app) (egaf-canvas-of app))))
+      (when (egfx-live-p scv)
+        (ignore-errors
+          (egfx-configure scv :in (list :rect-fn #'ignore) :visible nil))))
+    (cons app sbuf)))
+
+(defun egfx-browser--shell-finish-idle-teardown (pair)
+  "Finish unmounting `(SHELL-APP . SHELL-BUFFER)' PAIR after batch commit."
+  (when (consp pair)
+    (let ((app (car pair))
+          (sbuf (cdr pair)))
+      (when (egaf-live-p app)
+        (ignore-errors (egaf-unmount app)))
+      (when (buffer-live-p sbuf)
+        (ignore-errors (kill-buffer sbuf))))))
+
 (defun egfx-browser--shell-teardown-if-idle ()
   "Dispose persistent EGAF shell surfaces when all browser tabs have closed."
   (unless (egfx-browser--all-buffers t)
-    (setq egfx-browser--split-secondary-buffer nil
-          egfx-browser--split-focused-pane 'primary
-          egfx-browser--drag-tab-state nil
-          egfx-browser--shell-sidebar-expanded nil)
-    (egfx-browser--shell-hide-hover-preview)
-    (egfx-browser--shell-hide-drawer)
-    (egfx-browser--omni-close)
-    (egfx-browser--info-egaf-close)
-    (egfx-browser--cmd-egaf-close)
-    (egfx-browser--toast-egaf-close t)
-    (egfx-browser--modal-scrim-teardown)
-    (when (egaf-live-p egfx-browser--shell-app)
-      (ignore-errors (egaf-unmount egfx-browser--shell-app)))
-    (setq egfx-browser--shell-app nil)
-    (when (buffer-live-p egfx-browser--shell-buffer)
-      (ignore-errors (kill-buffer egfx-browser--shell-buffer)))
-    (setq egfx-browser--shell-buffer nil)))
+    (when (fboundp 'egfx-browser--spare-discard)
+      (egfx-browser--spare-discard))
+    (let ((pair (egfx-browser--shell-detach-for-idle-teardown)))
+      (egfx-browser--shell-finish-idle-teardown pair))))
 
 (defun egfx-browser--on-window-size-change (_frame)
   "Keep browser shell chrome and modal backdrop scrim synced across resizes."
@@ -4331,8 +4393,7 @@ modal child frame calls `make-frame-visible' in the same synchronous turn."
   (cond
    ((eq buf egfx-browser--split-secondary-buffer)
     (setq egfx-browser--split-secondary-buffer nil
-          egfx-browser--split-focused-pane 'primary)
-    (egfx-browser--shell-sync))
+          egfx-browser--split-focused-pane 'primary))
    ((and (buffer-live-p egfx-browser--split-secondary-buffer)
          (let ((win (egfx-browser--primary-browser-window)))
            (and (window-live-p win) (eq (window-buffer win) buf))))
@@ -4376,13 +4437,14 @@ modal child frame calls `make-frame-visible' in the same synchronous turn."
                                                  :background t))))))
     (when (eq sec-buf pri)
       (user-error "Cannot pair a tab with itself in Split View"))
-    (with-current-buffer sec-buf
-      (when egfx-browser--archived-earlier
-        (setq egfx-browser--archived-earlier nil)))
-    (setq egfx-browser--split-secondary-buffer sec-buf
-          egfx-browser--split-focused-pane 'primary)
-    (egfx-browser--shell-ensure-split-mounted)
-    (egfx-browser--shell-sync t)
+    (egfx-with-sync-inhibited
+      (with-current-buffer sec-buf
+        (when egfx-browser--archived-earlier
+          (setq egfx-browser--archived-earlier nil)))
+      (setq egfx-browser--split-secondary-buffer sec-buf
+            egfx-browser--split-focused-pane 'primary)
+      (egfx-browser--shell-ensure-split-mounted)
+      (egfx-browser--shell-sync t))
     (when (called-interactively-p 'any)
       (egfx-browser--notify "Split View active: %s | %s" (buffer-name pri) (buffer-name sec-buf)))
     sec-buf))
@@ -4391,9 +4453,10 @@ modal child frame calls `make-frame-visible' in the same synchronous turn."
   "Exit Dual-WebView Split View, keeping both tabs open in the tab list."
   (interactive)
   (when egfx-browser--split-secondary-buffer
-    (setq egfx-browser--split-secondary-buffer nil
-          egfx-browser--split-focused-pane 'primary)
-    (egfx-browser--shell-sync t)
+    (egfx-with-sync-inhibited
+      (setq egfx-browser--split-secondary-buffer nil
+            egfx-browser--split-focused-pane 'primary)
+      (egfx-browser--shell-sync t))
     (when (called-interactively-p 'any)
       (egfx-browser--notify "Closed Split View"))
     t))
@@ -4406,9 +4469,12 @@ modal child frame calls `make-frame-visible' in the same synchronous turn."
          (sec (and pri (egfx-browser--split-live-secondary pri))))
     (unless (and (buffer-live-p pri) (buffer-live-p sec))
       (user-error "Split View is not currently active"))
-    (setq egfx-browser--split-secondary-buffer pri)
-    (set-window-buffer win sec)
-    (egfx-browser--shell-sync t)
+    (egfx-with-sync-inhibited
+      (setq egfx-browser--split-secondary-buffer pri)
+      (set-window-buffer win sec)
+      (with-current-buffer sec
+        (setq egfx-browser--host-window win))
+      (egfx-browser--shell-sync t))
     sec))
 
 (defun egfx-browser-split-toggle ()

@@ -882,6 +882,9 @@ struct egfx_wv {
 	int                 dom_caret_h;
 	int                 dom_caret_vw;
 	char                color_scheme[16];
+	bool                has_custom_bg;
+	char                custom_bg_hex[8];
+	double              custom_bg_rgb[3];
 	egfx_wv_scheme_policy_t scheme_policy;
 	void               *doc_pip_win;
 	void               *doc_pip_view;
@@ -2922,6 +2925,8 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 	/* Apply GTK dark preference and container background BEFORE spawning
 	   WebKitWebView/WebProcess so cold first-open initializes with the right
 	   `prefers-color-scheme' and never flashes a light GTK container box. */
+	if (cfg_in && cfg_in->bg_color && cfg_in->bg_color[0])
+		egfx_wv_set_bg_color(wv, cfg_in->bg_color);
 	if (cfg_in && cfg_in->color_scheme && cfg_in->color_scheme[0]) {
 		snprintf(wv->color_scheme, sizeof wv->color_scheme, "%s", cfg_in->color_scheme);
 		lx_set_gtk_prefer_dark(cfg_in->color_scheme);
@@ -4188,6 +4193,36 @@ lx_set_gtk_prefer_dark (const char *scheme)
 	}
 }
 
+static bool
+lx_parse_hex_rgb (const char *hex, char out_hex[8], double out_rgb[3])
+{
+	if (!hex || !out_hex || !out_rgb)
+		return false;
+	while (*hex == ' ' || *hex == '\t')
+		hex++;
+	if (*hex == '#')
+		hex++;
+	unsigned int r = 0, g = 0, b = 0;
+	for (int i = 0; i < 6; i++) {
+		char c = hex[i];
+		unsigned int nib = 0;
+		if (c >= '0' && c <= '9') nib = (unsigned int) (c - '0');
+		else if (c >= 'a' && c <= 'f') nib = (unsigned int) (c - 'a' + 10);
+		else if (c >= 'A' && c <= 'F') nib = (unsigned int) (c - 'A' + 10);
+		else return false;
+		if (i < 2) r = (r << 4) | nib;
+		else if (i < 4) g = (g << 4) | nib;
+		else b = (b << 4) | nib;
+	}
+	if (hex[6] != '\0' && hex[6] != ' ' && hex[6] != '\t')
+		return false;
+	snprintf(out_hex, 8, "#%02x%02x%02x", r, g, b);
+	out_rgb[0] = (double) r / 255.0;
+	out_rgb[1] = (double) g / 255.0;
+	out_rgb[2] = (double) b / 255.0;
+	return true;
+}
+
 static void
 lx_set_box_bg (egfx_wv_t *wv, const char *scheme)
 {
@@ -4196,8 +4231,12 @@ lx_set_box_bg (egfx_wv_t *wv, const char *scheme)
 	    || !g_wk.gtk_widget_get_style_context
 	    || !g_wk.gtk_style_context_add_provider)
 		return;
+	char css_buf[64];
 	const char *css = NULL;
-	if (scheme && strcmp(scheme, "dark") == 0)
+	if (wv->has_custom_bg && wv->custom_bg_hex[0]) {
+		snprintf(css_buf, sizeof css_buf, "box { background-color: %s; }", wv->custom_bg_hex);
+		css = css_buf;
+	} else if (scheme && strcmp(scheme, "dark") == 0)
 		css = "box { background-color: #181a1b; }";
 	else if (scheme && strcmp(scheme, "light") == 0)
 		css = "box { background-color: #ffffff; }";
@@ -4252,7 +4291,12 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 	lx_set_box_bg(wv, scheme);
 	if (g_wk.wk_view_set_bg_color) {
 		typedef struct { double red, green, blue, alpha; } egfx_gdk_rgba_t;
-		if (scheme && strcmp(scheme, "dark") == 0) {
+		if (wv->has_custom_bg) {
+			egfx_gdk_rgba_t col = {
+				wv->custom_bg_rgb[0], wv->custom_bg_rgb[1], wv->custom_bg_rgb[2], 1.0
+			};
+			g_wk.wk_view_set_bg_color(wv->webview, &col);
+		} else if (scheme && strcmp(scheme, "dark") == 0) {
 			egfx_gdk_rgba_t dark = { 0.094, 0.102, 0.106, 1.0 };
 			g_wk.wk_view_set_bg_color(wv->webview, &dark);
 		} else if (scheme && strcmp(scheme, "light") == 0) {
@@ -4264,6 +4308,32 @@ egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme)
 	   so syncing a hidden light tab never clobbers an active dark tab. */
 	if (!g_wk.gtk_widget_get_mapped || g_wk.gtk_widget_get_mapped(wv->webview))
 		lx_set_gtk_prefer_dark(scheme);
+	return true;
+}
+
+bool
+egfx_wv_set_bg_color (egfx_wv_t *wv, const char *bg_hex)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	char hex[8];
+	double rgb[3];
+	if (bg_hex && bg_hex[0] && lx_parse_hex_rgb(bg_hex, hex, rgb)) {
+		wv->has_custom_bg = true;
+		memcpy(wv->custom_bg_hex, hex, sizeof hex);
+		wv->custom_bg_rgb[0] = rgb[0];
+		wv->custom_bg_rgb[1] = rgb[1];
+		wv->custom_bg_rgb[2] = rgb[2];
+		lx_set_box_bg(wv, wv->color_scheme);
+		if (wv->webview && g_wk.wk_view_set_bg_color) {
+			typedef struct { double red, green, blue, alpha; } egfx_gdk_rgba_t;
+			egfx_gdk_rgba_t col = { rgb[0], rgb[1], rgb[2], 1.0 };
+			g_wk.wk_view_set_bg_color(wv->webview, &col);
+		}
+		return true;
+	}
+	wv->has_custom_bg = false;
+	wv->custom_bg_hex[0] = '\0';
 	return true;
 }
 

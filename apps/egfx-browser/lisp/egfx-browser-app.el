@@ -63,6 +63,20 @@ Set to any \"https://...\" URL to use an external homepage instead."
                  (string :tag "Custom URL"))
   :group 'egfx-browser)
 
+(defcustom egfx-browser-prewarm-new-tab t
+  "When non-nil, pre-warm one idle `about:start' WebView behind the active tab.
+Eliminates multi-process WebView spin-up latency and visual flash when
+opening new tabs."
+  :type 'boolean
+  :set (lambda (sym val)
+         (set-default sym val)
+         (if val
+             (when (fboundp 'egfx-browser--spare-schedule-warm)
+               (egfx-browser--spare-schedule-warm))
+           (when (fboundp 'egfx-browser--spare-discard)
+             (egfx-browser--spare-discard))))
+  :group 'egfx-browser)
+
 (defcustom egfx-browser-search-url-format "https://duckduckgo.com/?q=%s"
   "URL template containing `%s' used when navigating to a plain search query."
   :type 'string
@@ -263,6 +277,48 @@ is unavailable or blocked by browser user-gesture policy."
 
 (defvar-local egfx-browser--canvas nil
   "Live `egfx-canvas' hosting the native WebView for this buffer.")
+
+(defvar-local egfx-browser--first-paint-pending nil
+  "Non-nil before a newly mounted cold WebView completes its initial paint.")
+
+(defvar-local egfx-browser--spare-claimed-ready nil
+  "Non-nil when this buffer claimed a ready spare `about:start' WebView.")
+
+(defvar-local egfx-browser--spare-claimed-html nil
+  "Pre-rendered `about:start' HTML loaded inside a claimed spare WebView.")
+
+(defvar-local egfx-browser--spare-claimed-gen nil
+  "Value of `egfx-browser--start-data-gen' when claimed spare was rendered.")
+
+(defvar egfx-browser--outgoing-window-buffer nil
+  "Dynamic outgoing buffer displayed in a browser window prior to switch.")
+
+(defvar egfx-browser--transition-cover nil
+  "Active cold-tab cover plist `(:cover BUF :owned-canvas CV :target BUF ...)'.")
+
+(defvar egfx-browser--deferred-close-canvases nil
+  "Detached `egfx-canvas' surfaces hidden in batch and awaiting post-batch close.")
+
+(defvar egfx-browser--deferred-close-timer nil
+  "Fallback zero-delay timer flushing `egfx-browser--deferred-close-canvases'.")
+
+(defvar egfx-browser--force-transition-cover nil
+  "When non-nil in tests, enable cold-tab transition cover on mock backends.")
+
+(defconst egfx-browser--transition-cover-max-sec 1.5
+  "Maximum seconds to hold outgoing tab over an unrendered cold WebView.")
+
+(defvar egfx-browser--spare-webview nil
+  "Pre-warmed spare `about:start' WebView plist, or nil.")
+
+(defvar egfx-browser--spare-warm-timer nil
+  "Idle timer warming the next spare `about:start' WebView.")
+
+(defvar egfx-browser--force-spare-prewarm nil
+  "When non-nil in tests, enable spare `about:start' pre-warming in batch.")
+
+(defconst egfx-browser--spare-warm-idle-sec 0.18
+  "Idle delay in seconds before warming the next spare `about:start' WebView.")
 
 (defvar-local egfx-browser--host-window nil
   "Sticky Emacs window currently hosting this buffer's native WebView.
@@ -689,7 +745,9 @@ One of `error', `secure', `insecure', or `local'."
           (let ((is-typed (or typed (equal url egfx-browser--last-typed-url))))
             (when (equal url egfx-browser--last-typed-url)
               (setq egfx-browser--last-typed-url nil))
-            (ignore-errors (egfx-browser--store-record-visit url (or title "") is-typed))))
+            (ignore-errors (egfx-browser--store-record-visit url (or title "") is-typed))
+            (when (boundp 'egfx-browser--start-data-gen)
+              (cl-incf egfx-browser--start-data-gen))))
         (unless (and egfx-browser--tab-history
                      (equal (plist-get (car egfx-browser--tab-history) :url) url))
           (when egfx-browser--tab-history
@@ -1466,7 +1524,9 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
   (dolist (buf (egfx-browser--all-buffers))
     (when (buffer-live-p buf)
       (egfx-browser--apply-chrome-faces buf)))
-  (when (fboundp 'egfx-browser--shell-sync)
+  (when (and (fboundp 'egfx-browser--shell-sync)
+             (or (egfx-browser--all-buffers t)
+                 (bound-and-true-p egfx-browser--shell-app)))
     (egfx-browser--shell-sync))
   (egfx-browser--tabs-refresh-buffer)
   (force-mode-line-update t))
@@ -1499,8 +1559,10 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
 (defun egfx-browser--build-error-html (url code message is-tls is-crash)
   "Build theme-adapted HTML for a navigation error or renderer crash page."
   (let* ((dark (eq (frame-parameter nil 'background-mode) 'dark))
-         (bg (egfx-browser--safe-css-color
-              (face-background 'default nil t) (if dark "#16181d" "#f8fafc")))
+         (bg (if (fboundp 'egfx-browser--theme-bg-hex)
+                 (egfx-browser--theme-bg-hex)
+               (egfx-browser--safe-css-color
+                (face-background 'default nil t) (if dark "#16181d" "#f8fafc"))))
          (fg (egfx-browser--safe-css-color
               (face-foreground 'default nil t) (if dark "#e5e7eb" "#1e293b")))
          (muted (if dark "#9ca3af" "#64748b"))
@@ -1517,9 +1579,10 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                        (format "Error code: %d" code)
                      "")))
     (concat
-     "<!doctype html><html><head><meta charset='utf-8'>"
+     "<!doctype html><html data-egfx-builtin='1'><head><meta charset='utf-8'>"
+     "<meta name='color-scheme' content='" (if dark "dark" "light") "'>"
      "<title>" (egfx-browser--html-escape heading) "</title>"
-     "<style>"
+     "<style id='__egfx_error_css'>"
      "html,body{margin:0;padding:0;background:" bg ";color:" fg ";"
      "font:16px/1.6 -apple-system,BlinkMacSystemFont,'PingFang SC','Noto Sans CJK SC',sans-serif;}"
      ".wrap{max-width:640px;margin:10vh auto;padding:28px 32px;"
@@ -2142,6 +2205,12 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
                (or egfx-browser--web-focused is-click))
           (egfx-browser--release-web-focus))))
       (egfx-browser--refresh-chrome)))
+   ((string= msg "egfx:first-paint")
+    (setq egfx-browser--first-paint-pending nil)
+    (when (and egfx-browser--transition-cover
+               (eq (plist-get egfx-browser--transition-cover :target)
+                   (current-buffer)))
+      (egfx-browser--transition-cover-schedule-release (current-buffer))))
    ((string= msg "egfx:hints:cancel")
     (egfx-browser--hints-cancel-local (current-buffer)))
    ((string-prefix-p "egfx:hover:" msg)
@@ -2382,7 +2451,12 @@ Edge WebView2 reports `data:text/html;charset=utf-8;base64,...' during
              ;; Initial HTTP 301/302 redirect replaced root entry without adding native back step
              (setq egfx-browser--native-nav-depth 0))
            (when (not loading)
-             (setq egfx-browser--virtual-nav-in-progress nil))
+             (setq egfx-browser--virtual-nav-in-progress nil)
+             (if (and egfx-browser--transition-cover
+                      (eq (plist-get egfx-browser--transition-cover :target) buffer))
+                 (egfx-browser--transition-cover-on-nav-loaded buffer)
+               (setq egfx-browser--first-paint-pending nil))
+             (egfx-browser--spare-schedule-warm))
            (setq egfx-browser--loading (and loading (not egfx-browser--error-page-active))
                  egfx-browser--progress (float (or (plist-get ev :progress) 0.0))
                  egfx-browser--can-back (if egfx-browser--in-virtual-history
@@ -2530,10 +2604,14 @@ Edge WebView2 reports `data:text/html;charset=utf-8;base64,...' during
            (setq egfx-browser--url url
                  egfx-browser--error-url url
                  egfx-browser--loading nil
+                 egfx-browser--first-paint-pending nil
                  egfx-browser--last-error (list :url url :code code
                                                 :message msg :tls tls :crash crash)
                  egfx-browser--error-page-active t
                  egfx-browser--inline-html-active t)
+           (when (and egfx-browser--transition-cover
+                      (eq (plist-get egfx-browser--transition-cover :target) buffer))
+             (egfx-browser--transition-cover-clear t))
            (when egfx-browser--canvas
              (egfx-browser--call
               egfx-browser--canvas 'load-html
@@ -3123,9 +3201,497 @@ bare ESC is refused to preserve native focus release."
     (egfx-browser--refresh-all-chrome)
     egfx-browser--pinned))
 
+(defun egfx-browser--flush-deferred-close-canvases ()
+  "Destroy detached canvases that have already been hidden in a sync batch."
+  (when (timerp egfx-browser--deferred-close-timer)
+    (cancel-timer egfx-browser--deferred-close-timer)
+    (setq egfx-browser--deferred-close-timer nil))
+  (let ((cvs (nreverse egfx-browser--deferred-close-canvases)))
+    (setq egfx-browser--deferred-close-canvases nil)
+    (dolist (cv cvs)
+      (when (and cv (egfx-live-p cv))
+        (ignore-errors (egfx-close cv))))))
+
+(defun egfx-browser--retire-canvas-for-close (cv)
+  "Detach CV from buffer ownership, queue batched hide, and defer `egfx-close'."
+  (when (and cv (egfx-live-p cv))
+    (ignore-errors
+      (egfx-configure cv
+                      :in (list :rect-fn #'ignore)
+                      :visible nil
+                      :on-native-event nil))
+    (cl-pushnew cv egfx-browser--deferred-close-canvases :test #'eq)
+    (unless (timerp egfx-browser--deferred-close-timer)
+      (setq egfx-browser--deferred-close-timer
+            (run-at-time 0 nil #'egfx-browser--flush-deferred-close-canvases)))))
+
+(defun egfx-browser--transition-cover-enabled-p ()
+  "Return non-nil when cold-tab first-paint cover hold is enabled."
+  (or egfx-browser--force-transition-cover
+      (and (not noninteractive)
+           (display-graphic-p)
+           (not (eq egfx-default-backend 'mock)))))
+
+(defun egfx-browser--owned-cover-rect (win target-buf)
+  "Return primary WebView rect for detached cover holding WIN over TARGET-BUF."
+  (if (and (window-live-p win)
+           (buffer-live-p target-buf)
+           (eq (window-buffer win) target-buf)
+           (fboundp 'egfx-browser--window-primary-webview-rect))
+      (egfx-browser--window-primary-webview-rect win nil)
+    (egfx-browser--transition-cover-clear nil)
+    nil))
+
+(defun egfx-browser--transition-cover-clear (&optional refresh-p)
+  "Release any active cold-tab transition cover and restore `:z-index 0'."
+  (when-let* ((cov egfx-browser--transition-cover))
+    (setq egfx-browser--transition-cover nil)
+    (when (timerp (plist-get cov :timer))
+      (cancel-timer (plist-get cov :timer)))
+    (when (timerp (plist-get cov :post-load-timer))
+      (cancel-timer (plist-get cov :post-load-timer)))
+    (when (timerp (plist-get cov :settle-timer))
+      (cancel-timer (plist-get cov :settle-timer)))
+    (let ((cbuf (plist-get cov :cover))
+          (ocv (plist-get cov :owned-canvas))
+          (tbuf (plist-get cov :target)))
+      (when (buffer-live-p tbuf)
+        (with-current-buffer tbuf
+          (setq egfx-browser--first-paint-pending nil)))
+      (when (buffer-live-p cbuf)
+        (let ((ccv (buffer-local-value 'egfx-browser--canvas cbuf)))
+          (when (and ccv (egfx-live-p ccv))
+            (ignore-errors (egfx-configure ccv :z-index 0)))))
+      (when (and ocv (egfx-live-p ocv))
+        (egfx-browser--retire-canvas-for-close ocv)))
+    (when refresh-p
+      (when (fboundp 'egfx-refresh)
+        (egfx-refresh))
+      (egfx-browser--flush-deferred-close-canvases))
+    t))
+
+(defun egfx-browser--transition-cover-detach-to-owned ()
+  "Convert a buffer-backed `:cover' into `:owned-canvas' before killing `:cover'."
+  (when-let* ((cov egfx-browser--transition-cover)
+              (cbuf (plist-get cov :cover))
+              ((null (plist-get cov :owned-canvas)))
+              ((buffer-live-p cbuf))
+              (win (plist-get cov :window))
+              (tbuf (plist-get cov :target))
+              (ccv (egfx-browser--canvas-of cbuf)))
+    (with-current-buffer cbuf
+      (when egfx-browser--web-focused
+        (egfx-browser--release-focus-native ccv)
+        (setq egfx-browser--web-focused nil))
+      (setq egfx-browser--canvas nil))
+    (egfx-configure ccv
+                    :on-native-event nil
+                    :z-index 1
+                    :visible t
+                    :in (list :rect-fn
+                              (lambda ()
+                                (egfx-browser--owned-cover-rect win tbuf))))
+    (plist-put cov :cover nil)
+    (plist-put cov :owned-canvas ccv)
+    ccv))
+
+(defun egfx-browser--transition-cover-steal-owned-for (win prev-buf)
+  "Steal live `:owned-canvas' from active cover on WIN when PREV-BUF is unrendered."
+  (when-let* ((cov egfx-browser--transition-cover)
+              (ocv (plist-get cov :owned-canvas))
+              ((egfx-live-p ocv))
+              ((eq (plist-get cov :window) win))
+              ((or (not (buffer-live-p prev-buf))
+                   (eq prev-buf (plist-get cov :target))
+                   (buffer-local-value
+                    'egfx-browser--first-paint-pending prev-buf))))
+    (plist-put cov :owned-canvas nil)
+    (egfx-browser--transition-cover-clear nil)
+    ocv))
+
+(defun egfx-browser--transition-cover-begin-owned (owned-cv target-buf win)
+  "Hold detached rendered OWNED-CV (`:z-index 1') over cold TARGET-BUF in WIN."
+  (when (and egfx-browser--transition-cover
+             (eq (plist-get egfx-browser--transition-cover :owned-canvas)
+                 owned-cv))
+    (plist-put egfx-browser--transition-cover :owned-canvas nil))
+  (egfx-browser--transition-cover-clear nil)
+  (let ((tcv (and (buffer-live-p target-buf)
+                  (buffer-local-value 'egfx-browser--canvas target-buf))))
+    (if (not (and (egfx-browser--transition-cover-enabled-p)
+                  owned-cv (egfx-live-p owned-cv)
+                  tcv (egfx-live-p tcv)
+                  (window-live-p win)
+                  (buffer-live-p target-buf)))
+        (progn
+          (when (and owned-cv (egfx-live-p owned-cv))
+            (egfx-browser--retire-canvas-for-close owned-cv))
+          nil)
+      (with-current-buffer target-buf
+        (setq egfx-browser--first-paint-pending t))
+      (egfx-configure tcv :z-index 0)
+      (egfx-configure owned-cv
+                      :on-native-event nil
+                      :z-index 1
+                      :visible t
+                      :in (list :rect-fn
+                                (lambda ()
+                                  (egfx-browser--owned-cover-rect win target-buf))))
+      (setq egfx-browser--transition-cover
+            (list :cover nil
+                  :owned-canvas owned-cv
+                  :target target-buf
+                  :window win
+                  :timer (run-at-time
+                          egfx-browser--transition-cover-max-sec nil
+                          (lambda (tb)
+                            (when (and egfx-browser--transition-cover
+                                       (eq (plist-get egfx-browser--transition-cover
+                                                      :target)
+                                           tb))
+                              (egfx-browser--transition-cover-clear t)))
+                          target-buf)))
+      t)))
+
+(defun egfx-browser--transition-cover-schedule-release (target-buf)
+  "Schedule release of cold-tab cover when TARGET-BUF finishes first paint."
+  (when-let* ((cov egfx-browser--transition-cover)
+              ((eq (plist-get cov :target) target-buf)))
+    (when (timerp (plist-get cov :post-load-timer))
+      (cancel-timer (plist-get cov :post-load-timer))
+      (plist-put cov :post-load-timer nil))
+    (if (and (eq system-type 'windows-nt)
+             (not noninteractive)
+             (not (eq egfx-default-backend 'mock))
+             (not egfx-browser--force-transition-cover))
+        (unless (timerp (plist-get cov :settle-timer))
+          (plist-put cov :settle-timer
+                     (run-at-time
+                      0.016 nil
+                      (lambda (tb)
+                        (when (and egfx-browser--transition-cover
+                                   (eq (plist-get egfx-browser--transition-cover :target) tb))
+                          (egfx-browser--transition-cover-clear t)))
+                      target-buf)))
+      (egfx-browser--transition-cover-clear t))))
+
+(defun egfx-browser--transition-cover-on-nav-loaded (target-buf)
+  "Handle `NavigationCompleted' for covered TARGET-BUF.
+Live GUI WebViews wait for compositor-synchronized `egfx:first-paint' with a
+post-load fallback for non-HTML documents (PDFs/media)."
+  (when-let* ((cov egfx-browser--transition-cover)
+              ((eq (plist-get cov :target) target-buf)))
+    (if (or noninteractive
+            (eq egfx-default-backend 'mock)
+            egfx-browser--force-transition-cover)
+        (egfx-browser--transition-cover-schedule-release target-buf)
+      (unless (or (timerp (plist-get cov :settle-timer))
+                  (timerp (plist-get cov :post-load-timer)))
+        (plist-put cov :post-load-timer
+                   (run-at-time
+                    0.28 nil
+                    (lambda (tb)
+                      (when (and egfx-browser--transition-cover
+                                 (eq (plist-get egfx-browser--transition-cover :target) tb))
+                        (egfx-browser--transition-cover-clear t)))
+                    target-buf))))))
+
+(defun egfx-browser--transition-cover-on-switch (win target)
+  "Clear cold-tab cover if WIN is switching away from its target buffer."
+  (when-let* ((cov egfx-browser--transition-cover))
+    (when (or (not (window-live-p (plist-get cov :window)))
+              (and (eq (plist-get cov :window) win)
+                   (not (eq (plist-get cov :target) target))))
+      (egfx-browser--transition-cover-clear nil))))
+
+(defun egfx-browser--transition-cover-window-for (buffer)
+  "Return window covered by outgoing BUFFER during cold-tab spin-up, or nil."
+  (when-let* ((cov egfx-browser--transition-cover)
+              ((eq buffer (plist-get cov :cover))))
+    (let ((win (plist-get cov :window))
+          (tbuf (plist-get cov :target)))
+      (if (and (window-live-p win)
+               (buffer-live-p buffer)
+               (buffer-live-p tbuf)
+               (eq (window-buffer win) tbuf)
+               (not (get-buffer-window buffer t))
+               (not (eq buffer egfx-browser--split-secondary-buffer)))
+          win
+        (egfx-browser--transition-cover-clear nil)
+        nil))))
+
+(defun egfx-browser--transition-cover-pick-source (win prev-buf new-buf)
+  "Pick the best rendered browser buffer on WIN to cover cold NEW-BUF."
+  (let* ((cov egfx-browser--transition-cover)
+         (held (and cov
+                    (eq (plist-get cov :window) win)
+                    (plist-get cov :cover)))
+         (cand (if (and (buffer-live-p held)
+                        (or (not (buffer-live-p prev-buf))
+                            (eq prev-buf (plist-get cov :target))
+                            (buffer-local-value
+                             'egfx-browser--first-paint-pending prev-buf)))
+                   held
+                 prev-buf)))
+    (when (and (bufferp cand)
+               (buffer-live-p cand)
+               (not (eq cand new-buf))
+               (not (eq cand egfx-browser--split-secondary-buffer))
+               (with-current-buffer cand
+                 (and (derived-mode-p 'egfx-browser-mode)
+                      (not egfx-browser--first-paint-pending)
+                      egfx-browser--canvas
+                      (egfx-live-p egfx-browser--canvas))))
+      cand)))
+
+(defun egfx-browser--transition-cover-begin (cover-buf target-buf win)
+  "Hold rendered COVER-BUF (`:z-index 1') over cold TARGET-BUF in WIN."
+  (egfx-browser--transition-cover-clear nil)
+  (when (and (egfx-browser--transition-cover-enabled-p)
+             (window-live-p win)
+             (buffer-live-p cover-buf)
+             (buffer-live-p target-buf)
+             (not (eq cover-buf target-buf))
+             (not (get-buffer-window cover-buf t)))
+    (let ((ccv (buffer-local-value 'egfx-browser--canvas cover-buf))
+          (tcv (buffer-local-value 'egfx-browser--canvas target-buf)))
+      (when (and ccv (egfx-live-p ccv) tcv (egfx-live-p tcv))
+        (with-current-buffer target-buf
+          (setq egfx-browser--first-paint-pending t))
+        (egfx-configure tcv :z-index 0)
+        (egfx-configure ccv :z-index 1)
+        (setq egfx-browser--transition-cover
+              (list :cover cover-buf
+                    :target target-buf
+                    :window win
+                    :timer (run-at-time
+                            egfx-browser--transition-cover-max-sec nil
+                            (lambda (tb)
+                              (when (and egfx-browser--transition-cover
+                                         (eq (plist-get egfx-browser--transition-cover
+                                                        :target)
+                                             tb))
+                                (egfx-browser--transition-cover-clear t)))
+                            target-buf)))
+        t))))
+
+(defun egfx-browser--spare-eligible-p ()
+  "Return non-nil when a background spare `about:start' WebView may warm."
+  (and egfx-browser-prewarm-new-tab
+       (or egfx-browser--force-spare-prewarm
+           (and (not noninteractive)
+                (display-graphic-p)
+                (not (eq egfx-default-backend 'mock))))
+       (not (bound-and-true-p egfx-browser--exiting-emacs))
+       (not (bound-and-true-p egfx-browser--switching-session))
+       (egfx-browser--all-buffers t)
+       (let ((win (if egfx-browser--force-spare-prewarm
+                      (egfx-browser--target-browser-window)
+                    (and (fboundp 'egfx-browser--primary-browser-window)
+                         (egfx-browser--primary-browser-window)))))
+         (and (window-live-p win)
+              (or egfx-browser--force-spare-prewarm
+                  (and (fboundp 'egfx-browser--shell-active-p)
+                       (egfx-browser--shell-active-p win)))
+              (let ((b (window-buffer win)))
+                (and (buffer-live-p b)
+                     (with-current-buffer b
+                       (and (derived-mode-p 'egfx-browser-mode)
+                            (not egfx-browser--private)
+                            egfx-browser--canvas
+                            (egfx-live-p egfx-browser--canvas)))))))
+       t))
+
+(defun egfx-browser--spare-key (pname pdir)
+  "Return cache validation key for a non-private spare WebView in PNAME/PDIR."
+  (let* ((scheme (symbol-name (egfx-browser--dark-mode-base nil)))
+         (ov-csv (let ((egfx-browser--store-dir-override pdir))
+                   (or (ignore-errors (egfx-browser--store-dark-mode-overrides-csv)) "")))
+         (proxy (or (egfx-browser--client-remote-proxy-for pname)
+                    egfx-browser-proxy))
+         (bg (if (fboundp 'egfx-browser--canvas-bg-color)
+                 (egfx-browser--canvas-bg-color
+                  scheme egfx-browser--start-page-url)
+               (if (equal scheme "light") "#ffffff" "#181a1b"))))
+    (list (expand-file-name pdir)
+          pname
+          (egfx-browser--effective-file-chooser-style pname)
+          (or egfx-browser-user-agent "")
+          (or proxy "")
+          scheme
+          ov-csv
+          bg)))
+
+(defun egfx-browser--spare-discard ()
+  "Cancel pending spare warm timer and destroy any unclaimed spare WebView."
+  (when (timerp egfx-browser--spare-warm-timer)
+    (cancel-timer egfx-browser--spare-warm-timer)
+    (setq egfx-browser--spare-warm-timer nil))
+  (when-let* ((sp egfx-browser--spare-webview))
+    (setq egfx-browser--spare-webview nil)
+    (let ((cv (plist-get sp :canvas))
+          (ocell (plist-get sp :owner-cell)))
+      (when (and (null (car-safe ocell))
+                 cv (egfx-live-p cv))
+        (ignore-errors (egfx-close cv))))
+    t))
+
+(defun egfx-browser--spare-warm-now ()
+  "Warm one hidden `about:start' spare WebView behind the primary browser tab."
+  (setq egfx-browser--spare-warm-timer nil)
+  (when (and (null egfx-browser--spare-webview)
+             (egfx-browser--spare-eligible-p))
+    (let* ((win (if egfx-browser--force-spare-prewarm
+                    (egfx-browser--target-browser-window)
+                  (and (fboundp 'egfx-browser--primary-browser-window)
+                       (egfx-browser--primary-browser-window))))
+           (ref-buf (and (window-live-p win) (window-buffer win)))
+           (pname (egfx-browser--active-profile-name))
+           (pdir (egfx-browser--profile-dir-for pname))
+           (key (egfx-browser--spare-key pname pdir))
+           (fstyle (nth 2 key))
+           (ua (let ((s (nth 3 key))) (unless (string-empty-p s) s)))
+           (proxy (let ((s (nth 4 key))) (unless (string-empty-p s) s)))
+           (scheme (nth 5 key))
+           (ov-csv (let ((s (nth 6 key))) (unless (string-empty-p s) s)))
+           (bg (nth 7 key))
+           (owner-cell (list nil))
+           (ready-cell (list nil))
+           (in-target
+            (list :rect-fn
+                  (lambda ()
+                    (let ((ob (car owner-cell)))
+                      (if (buffer-live-p ob)
+                          (egfx-browser--shell-webview-rect ob)
+                        (when (fboundp 'egfx-browser--spare-webview-rect)
+                          (egfx-browser--spare-webview-rect)))))))
+           (cv (egfx-browser--mount-canvas
+                win
+                pdir
+                (lambda (ev)
+                  (let ((ob (car owner-cell)))
+                    (if (buffer-live-p ob)
+                        (egfx-browser--handle-native-event ob ev)
+                      (when (or (and (eq (plist-get ev :type) 'web-message)
+                                     (equal (plist-get ev :message) "egfx:first-paint"))
+                                (and (or noninteractive
+                                         (eq egfx-default-backend 'mock)
+                                         egfx-browser--force-spare-prewarm)
+                                     (eq (plist-get ev :type) 'nav-changed)
+                                     (null (plist-get ev :loading))))
+                        (setcar ready-cell t)))))
+                egfx-browser-download-directory
+                fstyle
+                nil
+                ua
+                proxy
+                scheme
+                scheme
+                ov-csv
+                bg
+                in-target
+                -10)))
+      (when (and cv (egfx-live-p cv))
+        (let ((enh-sig nil)
+              (html nil))
+          (when (buffer-live-p ref-buf)
+            (with-current-buffer ref-buf
+              (let ((egfx-browser--canvas cv)
+                    (egfx-browser--url egfx-browser--start-page-url)
+                    (egfx-browser--private nil)
+                    (egfx-browser--profile-name pname)
+                    (egfx-browser--profile-dir pdir)
+                    (egfx-browser--last-enhance-sig nil))
+                (egfx-browser--adblock-apply-to-buffer ref-buf)
+                (egfx-browser--enhance-sync-buffer ref-buf nil)
+                (setq enh-sig egfx-browser--last-enhance-sig
+                      html (egfx-browser--start-page-html ref-buf)))))
+          (unless html
+            (setq html (egfx-browser--start-page-html)))
+          (egfx-browser--call cv 'load-html html nil)
+          (setq egfx-browser--spare-webview
+                (list :canvas cv
+                      :owner-cell owner-cell
+                      :ready-cell ready-cell
+                      :key key
+                      :enhance-sig enh-sig
+                      :data-gen egfx-browser--start-data-gen
+                      :html html)))))))
+
+(defun egfx-browser--spare-schedule-warm ()
+  "Schedule idle warming of the next spare `about:start' WebView."
+  (when (and (null egfx-browser--spare-webview)
+             (not (timerp egfx-browser--spare-warm-timer))
+             (egfx-browser--spare-eligible-p))
+    (setq egfx-browser--spare-warm-timer
+          (run-with-idle-timer
+           egfx-browser--spare-warm-idle-sec nil
+           #'egfx-browser--spare-warm-now))))
+
+(defun egfx-browser--spare-refresh-html ()
+  "Refresh pre-rendered `about:start' HTML inside an unclaimed spare WebView."
+  (when-let* ((sp egfx-browser--spare-webview)
+              (cv (plist-get sp :canvas))
+              ((and (egfx-live-p cv)
+                    (null (car-safe (plist-get sp :owner-cell))))))
+    (let* ((ref (car (egfx-browser--all-buffers)))
+           (html (egfx-browser--start-page-html ref)))
+      (unless (equal html (plist-get sp :html))
+        (setcar (plist-get sp :ready-cell) nil)
+        (plist-put sp :data-gen egfx-browser--start-data-gen)
+        (plist-put sp :html html)
+        (egfx-browser--call cv 'load-html html nil)))))
+
+(defun egfx-browser--spare-refresh-or-discard ()
+  "Discard stale spare WebView after theme or profile change and re-schedule."
+  (when (or egfx-browser--spare-webview
+            (timerp egfx-browser--spare-warm-timer))
+    (egfx-browser--spare-discard)
+    (egfx-browser--spare-schedule-warm)))
+
+(defun egfx-browser--spare-claim (buf win pname pdir)
+  "Claim a matching pre-warmed spare WebView for BUF in WIN, or return nil."
+  (when (and egfx-browser--spare-webview
+             (buffer-live-p buf)
+             (window-live-p win)
+             (not (buffer-local-value 'egfx-browser--private buf))
+             (egfx-browser--start-page-url-p
+              (buffer-local-value 'egfx-browser--url buf))
+             (or egfx-browser--force-spare-prewarm
+                 (and (fboundp 'egfx-browser--shell-active-p)
+                      (egfx-browser--shell-active-p win))))
+    (let* ((sp egfx-browser--spare-webview)
+           (cv (plist-get sp :canvas))
+           (want-key (egfx-browser--spare-key pname pdir)))
+      (if (not (and cv (egfx-live-p cv)
+                    (null (car-safe (plist-get sp :owner-cell)))
+                    (equal (plist-get sp :key) want-key)))
+          (progn
+            (egfx-browser--spare-discard)
+            nil)
+        (setq egfx-browser--spare-webview nil)
+        (setcar (plist-get sp :owner-cell) buf)
+        (with-current-buffer buf
+          (setq egfx-browser--canvas cv
+                egfx-browser--last-enhance-sig (plist-get sp :enhance-sig)
+                egfx-browser--spare-claimed-ready
+                (and (car (plist-get sp :ready-cell)) t)
+                egfx-browser--spare-claimed-html (plist-get sp :html)
+                egfx-browser--spare-claimed-gen (plist-get sp :data-gen)
+                egfx-browser--inline-html-active t))
+        (egfx-configure cv :z-index 0 :background (nth 7 want-key))
+        (egfx-browser--spare-schedule-warm)
+        cv))))
+
 (defun egfx-browser--suspend-buffer (buffer)
   "Release native WebView owned by BUFFER and mark it suspended."
   (when (buffer-live-p buffer)
+    (when (and egfx-browser--transition-cover
+               (eq buffer (plist-get egfx-browser--transition-cover :cover)))
+      (egfx-browser--transition-cover-detach-to-owned))
+    (when (and egfx-browser--transition-cover
+               (eq buffer (plist-get egfx-browser--transition-cover :target)))
+      (egfx-browser--transition-cover-clear nil))
     (with-current-buffer buffer
       (when (derived-mode-p 'egfx-browser-mode)
         (egfx-browser--flush-pending-callbacks nil t)
@@ -3134,21 +3700,30 @@ bare ESC is refused to preserve native focus release."
               egfx-browser--clip-engine-ready nil
               egfx-browser--io-bus-ready nil)
         (when (eq (current-buffer) egfx-browser--pip-buffer)
-    (egfx-browser-pip-close))
-  (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
-          (ignore-errors (egfx-close egfx-browser--canvas)))
-        (setq egfx-browser--canvas nil
-              egfx-browser--web-focused nil
-              egfx-browser--loading nil
-              egfx-browser--playing-audio nil
-              egfx-browser--suspended t
-              egfx-browser--pending-load t
-              egfx-browser--manual-suspend-visible (and (get-buffer-window buffer t) t)
-              egfx-browser--pending-scroll (cons egfx-browser--scroll-x egfx-browser--scroll-y)
-              egfx-browser--pending-checkpoint (egfx-browser--build-restore-checkpoint-json buffer))
-        (egfx-browser--session-mark-dirty t)
-        (egfx-browser--render-suspended-notice)
-        (egfx-browser--refresh-chrome)
+          (egfx-browser-pip-close))
+        (let ((dying-cv egfx-browser--canvas)
+              (vis-win (get-buffer-window buffer t)))
+          (when (and egfx-browser--web-focused dying-cv (egfx-live-p dying-cv))
+            (egfx-browser--release-focus-native dying-cv))
+          (setq egfx-browser--canvas nil
+                egfx-browser--web-focused nil
+                egfx-browser--first-paint-pending nil
+                egfx-browser--loading nil
+                egfx-browser--playing-audio nil
+                egfx-browser--suspended t
+                egfx-browser--pending-load t
+                egfx-browser--manual-suspend-visible (and vis-win t)
+                egfx-browser--pending-scroll (cons egfx-browser--scroll-x egfx-browser--scroll-y)
+                egfx-browser--pending-checkpoint (egfx-browser--build-restore-checkpoint-json buffer))
+          (egfx-with-sync-inhibited
+            (when (and dying-cv (egfx-live-p dying-cv))
+              (egfx-browser--retire-canvas-for-close dying-cv))
+            (egfx-browser--session-mark-dirty t)
+            (egfx-browser--render-suspended-notice)
+            (egfx-browser--refresh-chrome)
+            (when (and vis-win (fboundp 'egfx-browser--shell-sync))
+              (egfx-browser--shell-sync t)))
+          (egfx-browser--flush-deferred-close-canvases))
         t))))
 
 (defun egfx-browser--mount-in-window (buf win)
@@ -3160,55 +3735,77 @@ bare ESC is refused to preserve native focus release."
              (null egfx-browser--canvas))
         (let ((inhibit-read-only t))
           (erase-buffer))
-        (let* ((pname (or egfx-browser--profile-name "default"))
-               (pdir (or egfx-browser--profile-dir (egfx-browser--active-profile-dir)))
-               (eff-proxy (or (egfx-browser--client-remote-proxy-for pname)
-                              egfx-browser--proxy))
-               (_ (setq egfx-browser--proxy eff-proxy))
-               (cv (egfx-browser--mount-canvas
-                    win
-                    pdir
-                    (lambda (ev) (egfx-browser--handle-native-event buf ev))
-                    egfx-browser-download-directory
-                    (egfx-browser--effective-file-chooser-style pname)
-                    egfx-browser--private
-                    egfx-browser--user-agent
-                    egfx-browser--proxy
-                    (symbol-name (egfx-browser--dark-mode-effective buf))
-                    (symbol-name (egfx-browser--dark-mode-base buf))
-                    (unless egfx-browser--private
-                      (let ((egfx-browser--store-dir-override pdir))
-                        (ignore-errors (egfx-browser--store-dark-mode-overrides-csv)))))))
-          (setq egfx-browser--canvas cv
-                egfx-browser--host-window win
-                egfx-browser--pending-load nil
-                egfx-browser--suspended nil
-                egfx-browser--manual-suspend-visible nil
-                egfx-browser--last-active (float-time))
-          (if cv
-              (progn
-                (egfx-browser--adblock-apply-to-buffer buf)
-                (egfx-browser--enhance-sync-buffer buf nil)
-                (when (and (numberp egfx-browser--zoom)
-                           (> (abs (- egfx-browser--zoom 1.0)) 0.01))
-                  (egfx-browser--call cv 'set-zoom egfx-browser--zoom))
-                (when egfx-browser--muted
-                  (egfx-browser--call cv 'set-muted t))
-                (cond
-                 (egfx-browser--pending-html
-                  (let ((html (car egfx-browser--pending-html))
-                        (base (cdr egfx-browser--pending-html)))
-                    (setq egfx-browser--pending-html nil
-                          egfx-browser--inline-html-active t)
-                    (egfx-browser--call cv 'load-html html base)))
-                 ((and (stringp egfx-browser--url)
-                       (not (string-empty-p egfx-browser--url)))
-                  (egfx-browser--record-navigation egfx-browser--url egfx-browser--title)
-                  (egfx-browser--dispatch-canvas-load buf egfx-browser--url))))
-            (egfx-browser--render-unavailable-notice egfx-browser--url))
-          (egfx-browser--refresh-chrome)
-          (egfx-browser--tabs-refresh-buffer)
-          cv))))))
+        (egfx-with-sync-inhibited
+          (let* ((prev-buf egfx-browser--outgoing-window-buffer)
+                 (stolen-ocv (egfx-browser--transition-cover-steal-owned-for
+                              win prev-buf))
+                 (pname (or egfx-browser--profile-name "default"))
+                 (pdir (or egfx-browser--profile-dir (egfx-browser--active-profile-dir)))
+                 (eff-proxy (or (egfx-browser--client-remote-proxy-for pname)
+                                egfx-browser--proxy))
+                 (_ (setq egfx-browser--proxy eff-proxy))
+                 (scheme (symbol-name (egfx-browser--dark-mode-effective buf)))
+                 (bg (and (fboundp 'egfx-browser--canvas-bg-color)
+                          (egfx-browser--canvas-bg-color scheme egfx-browser--url)))
+                 (cv (egfx-browser--mount-canvas
+                      win
+                      pdir
+                      (lambda (ev) (egfx-browser--handle-native-event buf ev))
+                      egfx-browser-download-directory
+                      (egfx-browser--effective-file-chooser-style pname)
+                      egfx-browser--private
+                      egfx-browser--user-agent
+                      egfx-browser--proxy
+                      scheme
+                      (symbol-name (egfx-browser--dark-mode-base buf))
+                      (unless egfx-browser--private
+                        (let ((egfx-browser--store-dir-override pdir))
+                          (ignore-errors (egfx-browser--store-dark-mode-overrides-csv))))
+                      bg)))
+            (setq egfx-browser--canvas cv
+                  egfx-browser--host-window win
+                  egfx-browser--pending-load nil
+                  egfx-browser--suspended nil
+                  egfx-browser--manual-suspend-visible nil
+                  egfx-browser--last-active (float-time))
+            (if cv
+                (progn
+                  (egfx-browser--adblock-apply-to-buffer buf)
+                  (egfx-browser--enhance-sync-buffer buf nil)
+                  (cond
+                   (stolen-ocv
+                    (egfx-browser--transition-cover-begin-owned
+                     stolen-ocv buf win))
+                   (t
+                    (when-let* ((src (egfx-browser--transition-cover-pick-source
+                                      win prev-buf buf)))
+                      (egfx-browser--transition-cover-begin src buf win))))
+                  (when (and (numberp egfx-browser--zoom)
+                             (> (abs (- egfx-browser--zoom 1.0)) 0.01))
+                    (egfx-browser--call cv 'set-zoom egfx-browser--zoom))
+                  (when egfx-browser--muted
+                    (egfx-browser--call cv 'set-muted t))
+                  (cond
+                   (egfx-browser--pending-html
+                    (let ((html (car egfx-browser--pending-html))
+                          (base (cdr egfx-browser--pending-html)))
+                      (setq egfx-browser--pending-html nil
+                            egfx-browser--inline-html-active t)
+                      (egfx-browser--call cv 'load-html html base)))
+                   ((and (stringp egfx-browser--url)
+                         (not (string-empty-p egfx-browser--url)))
+                    (egfx-browser--record-navigation egfx-browser--url egfx-browser--title)
+                    (egfx-browser--dispatch-canvas-load buf egfx-browser--url))))
+              (when stolen-ocv
+                (egfx-browser--retire-canvas-for-close stolen-ocv))
+              (egfx-browser--render-unavailable-notice egfx-browser--url))
+            (egfx-browser--refresh-chrome)
+            (when (and (fboundp 'egfx-browser--shell-active-p)
+                       (egfx-browser--shell-active-p win)
+                       (fboundp 'egfx-browser--shell-sync))
+              (egfx-browser--shell-sync t))
+            (egfx-browser--tabs-refresh-buffer)
+            cv)))))))
 
 (defun egfx-browser--parse-restored-history-json (raw-json current-url title profile-name)
   "Deserialize RAW-JSON into most-recent-first `(:url U :title T)' tab history."
@@ -3316,11 +3913,16 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
         (setq egfx-browser--last-origin (egfx-browser--origin-of url)))
       (egfx-browser--update-buffer-name)
       (unless background
-        (let ((win (or (egfx-browser--target-browser-window)
-                       (selected-window))))
-          (set-window-buffer win buf)
-          (select-window win)
-          (egfx-browser--mount-in-window buf win)))
+        (let* ((win (or (egfx-browser--target-browser-window)
+                        (selected-window)))
+               (prev-buf (and (window-live-p win) (window-buffer win))))
+          (egfx-with-sync-inhibited
+            (set-window-buffer win buf)
+            (select-window win)
+            (setq egfx-browser--last-browser-window win)
+            (let ((egfx-browser--outgoing-window-buffer prev-buf))
+              (egfx-browser--mount-in-window buf win)))
+          (egfx-browser--flush-deferred-close-canvases)))
       (egfx-browser--refresh-chrome))
     buf))
 
@@ -3433,6 +4035,14 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
         egfx-browser--widget-active nil
         egfx-browser--selection-active nil
         egfx-browser--passthrough nil)
+  (when (and egfx-browser--transition-cover
+             (eq (current-buffer)
+                 (plist-get egfx-browser--transition-cover :cover)))
+    (egfx-browser--transition-cover-detach-to-owned))
+  (when (and egfx-browser--transition-cover
+             (eq (current-buffer)
+                 (plist-get egfx-browser--transition-cover :target)))
+    (egfx-browser--transition-cover-clear nil))
   (when (eq (current-buffer) egfx-browser--pip-buffer)
     (egfx-browser-pip-close))
   (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
@@ -4080,53 +4690,111 @@ Optional PARENT-BUFFER places the new tab adjacent to its parent tab."
                (format "*Browser%s: %s*"
                        (if private " (Private)" "")
                        (egfx-browser--short-host initial-url))))
-         (win (unless background
-                (if other-window
-                    (display-buffer buf '(display-buffer-pop-up-window))
-                  (progn
-                    (switch-to-buffer buf)
-                    (selected-window))))))
+         (win nil))
+    ;; Initialize `egfx-browser-mode' and buffer metadata BEFORE displaying BUF
+    ;; in any window, and coalesce window switch + canvas mount inside a single
+    ;; `egfx-with-sync-inhibited' pass so the EGAF GPU chrome and outgoing tab
+    ;; never hide momentarily (exposing the underlying Emacs buffer).
     (with-current-buffer buf
       (egfx-browser-mode)
       (when (and (bufferp parent-buffer) (buffer-live-p parent-buffer))
         (egfx-browser--tab-unregister buf)
         (egfx-browser--tab-register buf parent-buffer))
       (egfx-browser--ensure-tab-id buf)
-      (setq egfx-browser--url (egfx-browser--resolve-remote-loopback-url
-                               (or initial-url "") pname)
-            egfx-browser--title ""
-            egfx-browser--zoom 1.0
-            egfx-browser--private (and private t)
-            egfx-browser--profile-name pname
-            egfx-browser--profile-dir pdir
-            egfx-browser--user-agent egfx-browser-user-agent
-            egfx-browser--proxy (or (egfx-browser--client-remote-proxy-for pname)
-                                    egfx-browser-proxy))
-      (cond
-       (background
-        (setq egfx-browser--pending-load t))
-       (t
-        (let ((cv (egfx-browser--mount-canvas
-                   win
-                   pdir
-                   (lambda (ev) (egfx-browser--handle-native-event buf ev))
-                   egfx-browser-download-directory
-                   (egfx-browser--effective-file-chooser-style pname)
-                   egfx-browser--private
-                   egfx-browser--user-agent
-                   egfx-browser--proxy
-                   (symbol-name (egfx-browser--dark-mode-effective buf))
-                   (symbol-name (egfx-browser--dark-mode-base buf))
-                   (unless egfx-browser--private
-                     (let ((egfx-browser--store-dir-override pdir))
-                       (ignore-errors (egfx-browser--store-dark-mode-overrides-csv)))))))
-          (setq egfx-browser--canvas cv)
-          (if cv
-              (progn
-                (egfx-browser--adblock-apply-to-buffer buf)
-                (egfx-browser--enhance-sync-buffer buf nil))
-            (egfx-browser--render-unavailable-notice initial-url)))))
-      (egfx-browser--refresh-chrome))
+      (let* ((resolved-u (egfx-browser--resolve-remote-loopback-url
+                          (or initial-url "") pname))
+             (is-start (egfx-browser--start-page-url-p resolved-u)))
+        (setq egfx-browser--url resolved-u
+              egfx-browser--title (if is-start egfx-browser--start-page-title "")
+              egfx-browser--inline-html-active is-start
+              egfx-browser--zoom 1.0
+              egfx-browser--private (and private t)
+              egfx-browser--profile-name pname
+              egfx-browser--profile-dir pdir
+              egfx-browser--user-agent egfx-browser-user-agent
+              egfx-browser--proxy (or (egfx-browser--client-remote-proxy-for pname)
+                                      egfx-browser-proxy))
+        (when is-start
+          (egfx-browser--update-buffer-name))))
+    (if background
+        (with-current-buffer buf
+          (setq egfx-browser--pending-load t)
+          (egfx-browser--refresh-chrome))
+      (egfx-with-sync-inhibited
+        (when (and (derived-mode-p 'egfx-browser-mode) egfx-browser--web-focused)
+          (egfx-browser-focus-emacs))
+        (when (and (not other-window)
+                   (eq (selected-window) (egfx-browser--sidebar-window)))
+          (let ((bw (egfx-browser--target-browser-window)))
+            (when (window-live-p bw)
+              (select-window bw))))
+        (let* ((target-win (unless other-window (selected-window)))
+               (prev-buf (and (window-live-p target-win)
+                              (window-buffer target-win)))
+               (stolen-ocv (and (not other-window)
+                                (window-live-p target-win)
+                                (egfx-browser--transition-cover-steal-owned-for
+                                 target-win prev-buf))))
+          (setq win (if other-window
+                        (display-buffer buf '(display-buffer-pop-up-window))
+                      (progn
+                        (switch-to-buffer buf)
+                        (selected-window))))
+          (when (and (window-live-p win) (eq win (selected-window)))
+            (setq egfx-browser--last-browser-window win))
+          (with-current-buffer buf
+            (setq egfx-browser--host-window win)
+            (let* ((claimed-cv (and (not other-window)
+                                    (egfx-browser--spare-claim buf win pname pdir)))
+                   (cv (or claimed-cv
+                           (let* ((scheme (symbol-name
+                                           (egfx-browser--dark-mode-effective buf)))
+                                  (bg (and (fboundp 'egfx-browser--canvas-bg-color)
+                                           (egfx-browser--canvas-bg-color
+                                            scheme egfx-browser--url))))
+                             (egfx-browser--mount-canvas
+                              win
+                              pdir
+                              (lambda (ev) (egfx-browser--handle-native-event buf ev))
+                              egfx-browser-download-directory
+                              (egfx-browser--effective-file-chooser-style pname)
+                              egfx-browser--private
+                              egfx-browser--user-agent
+                              egfx-browser--proxy
+                              scheme
+                              (symbol-name (egfx-browser--dark-mode-base buf))
+                              (unless egfx-browser--private
+                                (let ((egfx-browser--store-dir-override pdir))
+                                  (ignore-errors
+                                    (egfx-browser--store-dark-mode-overrides-csv))))
+                              bg)))))
+              (setq egfx-browser--canvas cv)
+              (if cv
+                  (progn
+                    (unless claimed-cv
+                      (egfx-browser--adblock-apply-to-buffer buf)
+                      (egfx-browser--enhance-sync-buffer buf nil))
+                    (if (and claimed-cv egfx-browser--spare-claimed-ready)
+                        (progn
+                          (when stolen-ocv
+                            (egfx-browser--retire-canvas-for-close stolen-ocv))
+                          (egfx-browser--transition-cover-clear nil))
+                      (if stolen-ocv
+                          (egfx-browser--transition-cover-begin-owned
+                           stolen-ocv buf win)
+                        (when-let* ((src (and (not other-window)
+                                              (egfx-browser--transition-cover-pick-source
+                                               win prev-buf buf))))
+                          (egfx-browser--transition-cover-begin src buf win)))))
+                (when stolen-ocv
+                  (egfx-browser--retire-canvas-for-close stolen-ocv))
+                (egfx-browser--transition-cover-clear nil)
+                (egfx-browser--render-unavailable-notice initial-url)))
+            (egfx-browser--refresh-chrome)
+            (when (and (fboundp 'egfx-browser--shell-active-p)
+                       (egfx-browser--shell-active-p win)
+                       (fboundp 'egfx-browser--shell-sync))
+              (egfx-browser--shell-sync t))))))
     (egfx-browser--tabs-refresh-buffer)
     (when first-tab-p
       (egfx-browser--on-first-tab-opened buf))
@@ -4148,12 +4816,15 @@ Optional PARENT-BUFFER places the new tab adjacent to its parent tab."
                        egfx-browser-home-url)
                    url-or-query))
          (url (egfx-browser--normalize-target target))
-         (buf (egfx-browser--create-buffer url other-window background private profile-name parent-buffer)))
-    (unless background
-      (with-current-buffer buf
-        (setq egfx-browser--last-typed-url url)
-        (egfx-browser--record-navigation egfx-browser--url "" t)
-        (egfx-browser--dispatch-canvas-load buf egfx-browser--url)))
+         (buf nil))
+    (egfx-with-sync-inhibited
+      (setq buf (egfx-browser--create-buffer url other-window background private profile-name parent-buffer))
+      (unless background
+        (with-current-buffer buf
+          (setq egfx-browser--last-typed-url url)
+          (egfx-browser--record-navigation egfx-browser--url "" t)
+          (egfx-browser--dispatch-canvas-load buf egfx-browser--url))))
+    (egfx-browser--flush-deferred-close-canvases)
     buf))
 
 (defun egfx-browser-open-private (&optional url-or-query other-window)
@@ -4252,11 +4923,13 @@ directly.  When URL-OR-QUERY is nil or empty, opens `egfx-browser-home-url'."
                                        :profile-name rprof)))
    (t
     (let* ((url (egfx-browser--normalize-target url-or-query))
-           (buf (egfx-browser--create-buffer url other-window nil)))
-      (with-current-buffer buf
-        (setq egfx-browser--last-typed-url url)
-        (egfx-browser--record-navigation egfx-browser--url "" t)
-        (egfx-browser--dispatch-canvas-load buf egfx-browser--url))
+           (buf nil))
+      (egfx-with-sync-inhibited
+        (setq buf (egfx-browser--create-buffer url other-window nil))
+        (with-current-buffer buf
+          (setq egfx-browser--last-typed-url url)
+          (egfx-browser--record-navigation egfx-browser--url "" t)
+          (egfx-browser--dispatch-canvas-load buf egfx-browser--url)))
       buf))))
 
 (defun egfx-browser-open-file (file &optional other-window)
@@ -6182,10 +6855,29 @@ Prompts for confirmation interactively when closing more than one tab."
              (> (length targets) 1)
              (not (y-or-n-p (format "Close %d browser tabs? " (length targets)))))
         0
-      (let ((count 0))
+      (let ((count 0)
+            (bg-targets nil)
+            (vis-targets nil))
+        (egfx-browser--spare-discard)
+        (egfx-browser--transition-cover-clear nil)
         (dolist (buf targets)
+          (if (or (get-buffer-window-list buf nil t)
+                  (eq buf egfx-browser--split-secondary-buffer))
+              (push buf vis-targets)
+            (push buf bg-targets)))
+        (when bg-targets
+          (egfx-with-sync-inhibited
+            (dolist (buf (nreverse bg-targets))
+              (when (buffer-live-p buf)
+                (when-let* ((cv (egfx-browser--canvas-of buf)))
+                  (with-current-buffer buf (setq egfx-browser--canvas nil))
+                  (egfx-browser--retire-canvas-for-close cv))
+                (kill-buffer buf)
+                (cl-incf count))))
+          (egfx-browser--flush-deferred-close-canvases))
+        (dolist (buf (nreverse vis-targets))
           (when (buffer-live-p buf)
-            (kill-buffer buf)
+            (egfx-browser--close-buffer buf)
             (cl-incf count)))
         count))))
 

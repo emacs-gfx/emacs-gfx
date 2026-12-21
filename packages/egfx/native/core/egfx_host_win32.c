@@ -274,6 +274,9 @@ struct egfx_host {
 	uint64_t want_frame_gen;
 	uint64_t done_frame_gen;
 
+	bool has_container_bg;
+	COLORREF container_bg_color;
+
 	/* Main-thread configure cache to skip redundant SetWindowPos/SetWindowRgn */
 	bool has_last_cfg;
 	bool last_vis;
@@ -417,10 +420,24 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		}
 		break;
 	case WM_ERASEBKGND:
+		if (h && h->native_container && h->has_container_bg) {
+			HDC hdc = (HDC) wp;
+			RECT rc;
+			if (hdc && GetClientRect(hwnd, &rc)) {
+				COLORREF prev = SetBkColor(hdc, h->container_bg_color);
+				ExtTextOutW(hdc, 0, 0, ETO_OPAQUE, &rc, NULL, 0, NULL);
+				SetBkColor(hdc, prev);
+			}
+		}
 		return 1;
 	case WM_PAINT: {
 		PAINTSTRUCT ps;
-		BeginPaint(hwnd, &ps);
+		HDC hdc = BeginPaint(hwnd, &ps);
+		if (h && h->native_container && h->has_container_bg && hdc) {
+			COLORREF prev = SetBkColor(hdc, h->container_bg_color);
+			ExtTextOutW(hdc, 0, 0, ETO_OPAQUE, &ps.rcPaint, NULL, 0, NULL);
+			SetBkColor(hdc, prev);
+		}
 		EndPaint(hwnd, &ps);
 		if (h && !h->native_container
 		    && !atomic_load_explicit(&h->destroyed, memory_order_acquire))
@@ -1107,6 +1124,25 @@ w32_restore_emacs_focus (egfx_host_t *h)
 		AttachThreadInput(cur_tid, foc_tid, FALSE);
 }
 
+static void
+w32_update_container_bg (egfx_host_t *h, const float bg_rgba[4])
+{
+	if (!h || !h->native_container || !bg_rgba)
+		return;
+	bool has_bg = (bg_rgba[3] > 0.01f);
+	BYTE r = (BYTE) (fmin(1.0, fmax(0.0, (double) bg_rgba[0])) * 255.0 + 0.5);
+	BYTE g = (BYTE) (fmin(1.0, fmax(0.0, (double) bg_rgba[1])) * 255.0 + 0.5);
+	BYTE b = (BYTE) (fmin(1.0, fmax(0.0, (double) bg_rgba[2])) * 255.0 + 0.5);
+	COLORREF col = RGB(r, g, b);
+	bool changed = (h->has_container_bg != has_bg)
+		|| (has_bg && h->container_bg_color != col);
+	h->has_container_bg = has_bg;
+	h->container_bg_color = col;
+	if (changed && h->hwnd && IsWindow(h->hwnd)
+	    && (GetWindowLongPtrW(h->hwnd, GWL_STYLE) & WS_VISIBLE) != 0)
+		InvalidateRect(h->hwnd, NULL, FALSE);
+}
+
 egfx_host_t *
 egfx_host_create (egfx_surface_t *surf)
 {
@@ -1125,6 +1161,7 @@ egfx_host_create (egfx_surface_t *surf)
 	h->parent_hwnd = owner;
 	h->scale = 1.0;
 	surf->host = h;
+	w32_update_container_bg(h, surf->cfg.bg_rgba);
 	InitializeCriticalSection(&h->mu);
 	InitializeCriticalSection(&h->op_mu);
 	atomic_init(&h->destroyed, 0);
@@ -1189,6 +1226,8 @@ fail:
 typedef struct {
 	egfx_host_t *host;
 	HWND parent;
+	bool do_hide;
+	HWND hide_cf;
 	uint64_t target_gen;
 	bool wait_render;
 	bool do_swp;
@@ -1244,7 +1283,7 @@ w32_insert_after_for_host (egfx_host_t *h, HWND parent)
 			egfx_host_t *other = (egfx_host_t *) GetWindowLongPtrW(c, GWLP_USERDATA);
 			if (other && other != h) {
 				if ((h->native_container && !other->native_container)
-				    || (!h->native_container && !other->native_container
+				    || (h->native_container == other->native_container
 				        && other->last_z_index > h->last_z_index)) {
 					above_me = c;
 				}
@@ -1288,9 +1327,24 @@ static void
 w32_batch_remove_host (egfx_host_t *h)
 {
 	for (int i = 0; i < g_w32_batch_count; i++) {
-		if (g_w32_batch[i].host == h)
+		if (g_w32_batch[i].host == h) {
 			g_w32_batch[i].host = NULL;
+			g_w32_batch[i].do_hide = false;
+			g_w32_batch[i].hide_cf = NULL;
+		}
 	}
+}
+
+static w32_batch_item_t *
+w32_batch_slot (egfx_host_t *h)
+{
+	for (int i = 0; i < g_w32_batch_count; i++) {
+		if (g_w32_batch[i].host == h)
+			return &g_w32_batch[i];
+	}
+	if (g_w32_batch_count < W32_MAX_SYNC_BATCH)
+		return &g_w32_batch[g_w32_batch_count++];
+	return NULL;
 }
 
 static void
@@ -1371,11 +1425,12 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 
 	if (!vis) {
 		w32_batch_remove_host(h);
+		HWND hide_cf = NULL;
 		if (is_child && window_id != 0) {
 			HWND cf = (HWND) (uintptr_t) window_id;
 			if (w32_is_emacs_child_frame(cf)
 			    && ((GetWindowLongPtrW(cf, GWL_STYLE) & WS_VISIBLE) != 0)) {
-				ShowWindow(cf, SW_HIDE);
+				hide_cf = cf;
 			}
 		}
 		bool alive = h->hwnd && IsWindow(h->hwnd);
@@ -1385,7 +1440,7 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 			h->parent_hwnd = NULL;
 			h->has_last_cfg = false;
 		}
-		bool same_hidden = alive && h->has_last_cfg && !h->last_vis && !hwnd_vis
+		bool same_hidden = alive && h->has_last_cfg && !h->last_vis && !hwnd_vis && !hide_cf
 			&& h->last_pointer_mode == cfg->pointer_mode
 			&& h->last_keyboard_mode == cfg->keyboard_mode
 			&& h->last_pacing == cfg->pacing
@@ -1406,18 +1461,30 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 			w32_set_pointer_lock(h, h->hwnd, false);
 		if (alive && (h->native_container || cfg->keyboard_mode == EGFX_KEYBOARD_RAW || cfg->keyboard_mode == EGFX_KEYBOARD_IME))
 			w32_restore_emacs_focus(h);
-		if (hwnd_vis) {
-			ShowWindow(h->hwnd, SW_HIDE);
-			if (h->using_dcomp) {
-				if (g_w32_sync_batch_depth > 0)
+		if (hwnd_vis || hide_cf) {
+			w32_batch_item_t *it = (g_w32_sync_batch_depth > 0) ? w32_batch_slot(h) : NULL;
+			if (it) {
+				memset(it, 0, sizeof *it);
+				it->host = h;
+				it->do_hide = true;
+				it->hide_cf = hide_cf;
+				if (h->using_dcomp && hwnd_vis)
 					g_w32_batch_dcomp_dirty = true;
-				else
-					w32_commit_dcomp_now();
+			} else {
+				if (hide_cf)
+					ShowWindow(hide_cf, SW_HIDE);
+				if (hwnd_vis) {
+					ShowWindow(h->hwnd, SW_HIDE);
+					if (h->using_dcomp)
+						w32_commit_dcomp_now();
+				}
 			}
 		}
 		if (h->wake_ev) SetEvent(h->wake_ev);
 		return true;
 	}
+
+	w32_update_container_bg(h, cfg->bg_rgba);
 
 	HWND parent = w32_find_win(window_id, title_hint, content_w, content_h);
 	if (!parent) return false;
@@ -1537,9 +1604,15 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 	}
 
 	bool was_vis = h->has_last_cfg && h->last_vis && hwnd_vis;
+	bool pos_same = h->has_last_cfg
+		&& h->last_parent == parent
+		&& h->last_px == px && h->last_py == py
+		&& (!h->is_popup || (h->last_sx == sx_pos && h->last_sy == sy_pos));
 	bool z_changed = !h->has_last_cfg || h->last_z_index != cfg->z_index;
 	bool size_changed = !h->has_last_cfg
 		|| h->last_pw != pw || h->last_ph != ph || h->last_scale != sx;
+	bool need_container_resize = h->native_container
+		&& (!was_vis || size_changed) && pw > 0 && ph > 0;
 	bool need_swp = (!geom_same || !was_vis || !parent_vis_ok);
 	bool need_rgn = (!rgn_same || !was_vis);
 	bool need_pre_present = (!h->native_container && (!was_vis || size_changed) && pw > 0 && ph > 0);
@@ -1575,45 +1648,47 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		if (h->wake_ev) SetEvent(h->wake_ev);
 	}
 
-	UINT swp = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOCOPYBITS;
-	if (!h->is_popup && was_vis && !z_changed)
+	UINT swp = SWP_NOACTIVATE;
+	if (!was_vis)
+		swp |= SWP_SHOWWINDOW;
+	if (size_changed)
+		swp |= SWP_NOCOPYBITS;
+	if (was_vis && pos_same)
+		swp |= SWP_NOMOVE;
+	if (was_vis && !size_changed)
+		swp |= SWP_NOSIZE;
+	if (!h->is_popup && was_vis && !z_changed && parent_vis_ok)
 		swp |= SWP_NOZORDER;
 	int target_x = h->is_popup ? sx_pos : px;
 	int target_y = h->is_popup ? sy_pos : py;
 
-	if (g_w32_sync_batch_depth > 0 && g_w32_batch_count < W32_MAX_SYNC_BATCH
+	if (g_w32_sync_batch_depth > 0
 	    && (need_swp || need_rgn || need_pre_present)) {
-		w32_batch_item_t *it = NULL;
-		for (int i = 0; i < g_w32_batch_count; i++) {
-			if (g_w32_batch[i].host == h) {
-				it = &g_w32_batch[i];
-				break;
-			}
+		w32_batch_item_t *it = w32_batch_slot(h);
+		if (it) {
+			memset(it, 0, sizeof *it);
+			it->host = h;
+			it->parent = parent;
+			it->wait_render = need_pre_present;
+			it->target_gen = target_gen;
+			it->do_swp = need_swp;
+			it->x = target_x;
+			it->y = target_y;
+			it->w = pw;
+			it->h = ph;
+			it->swp_flags = swp;
+			it->do_rgn = need_rgn;
+			it->rx1 = rx1; it->ry1 = ry1; it->rx2 = rx2; it->ry2 = ry2; it->rad = rad;
+			it->sx = sx; it->sy = sy;
+			it->hole_count = cfg->hole_count;
+			if (cfg->hole_count > 0)
+				memcpy(it->holes, cfg->holes,
+				       (size_t) cfg->hole_count * sizeof(egfx_rect_t));
+			it->resize_container = need_container_resize;
+			if (h->using_dcomp && (need_swp || !was_vis))
+				g_w32_batch_dcomp_dirty = true;
+			return true;
 		}
-		if (!it)
-			it = &g_w32_batch[g_w32_batch_count++];
-		memset(it, 0, sizeof *it);
-		it->host = h;
-		it->parent = parent;
-		it->wait_render = need_pre_present;
-		it->target_gen = target_gen;
-		it->do_swp = need_swp;
-		it->x = target_x;
-		it->y = target_y;
-		it->w = pw;
-		it->h = ph;
-		it->swp_flags = swp;
-		it->do_rgn = need_rgn;
-		it->rx1 = rx1; it->ry1 = ry1; it->rx2 = rx2; it->ry2 = ry2; it->rad = rad;
-		it->sx = sx; it->sy = sy;
-		it->hole_count = cfg->hole_count;
-		if (cfg->hole_count > 0)
-			memcpy(it->holes, cfg->holes,
-			       (size_t) cfg->hole_count * sizeof(egfx_rect_t));
-		it->resize_container = (h->native_container && !geom_same && pw > 0 && ph > 0);
-		if (h->using_dcomp && (need_swp || !was_vis))
-			g_w32_batch_dcomp_dirty = true;
-		return true;
 	}
 
 	if (need_pre_present)
@@ -1625,6 +1700,10 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		w32_raise_parent_child_frame(parent);
 		HWND after = (swp & SWP_NOZORDER) ? HWND_TOP : w32_insert_after_for_host(h, parent);
 		SetWindowPos(h->hwnd, after, target_x, target_y, pw, ph, swp);
+		if (h->native_container && !was_vis && h->has_container_bg
+		    && GetWindow(h->hwnd, GW_CHILD) == NULL)
+			RedrawWindow(h->hwnd, NULL, NULL,
+			             RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOCHILDREN);
 		if (h->using_dcomp)
 			w32_commit_dcomp_now();
 	}
@@ -1632,15 +1711,13 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		w32_apply_window_rgn(h->hwnd, rx1, ry1, rx2, ry2, rad,
 		                     sx, sy, cfg->hole_count, cfg->holes);
 
-	if (h->native_container) {
-		if (!geom_same && h->surf && pw > 0 && ph > 0) {
-			egfx_mutex_lock(&h->surf->mu);
-			h->surf->phys_w = pw;
-			h->surf->phys_h = ph;
-			h->surf->scale = sx;
-			egfx_mutex_unlock(&h->surf->mu);
-			egfx_core_resize_surface(h->surf, pw, ph, sx);
-		}
+	if (need_container_resize && h->surf) {
+		egfx_mutex_lock(&h->surf->mu);
+		h->surf->phys_w = pw;
+		h->surf->phys_h = ph;
+		h->surf->scale = sx;
+		egfx_mutex_unlock(&h->surf->mu);
+		egfx_core_resize_surface(h->surf, pw, ph, sx);
 	}
 	return true;
 }
@@ -1828,6 +1905,12 @@ egfx_host_destroy (egfx_host_t *h)
 	    || atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_RAW
 	    || atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_IME)
 		w32_restore_emacs_focus(h);
+	if (h->hwnd && IsWindow(h->hwnd)
+	    && (GetWindowLongPtrW(h->hwnd, GWL_STYLE) & WS_VISIBLE) != 0) {
+		ShowWindow(h->hwnd, SW_HIDE);
+		if (h->using_dcomp)
+			w32_commit_dcomp_now();
+	}
 	if (h->native_container) {
 		if (h->surf && h->surf->vtable && h->surf->vtable->destroy
 		    && h->surf->provider_user) {
@@ -1926,12 +2009,16 @@ egfx_host_sync_batch_end (void)
 		ULONGLONG deadline = GetTickCount64() + 40ULL;
 		for (int i = 0; i < cnt; i++) {
 			w32_batch_item_t *it = &g_w32_batch[i];
-			if (it->host && it->wait_render)
+			if (it->host && !it->do_hide && it->wait_render)
 				w32_wait_for_frame_gen(it->host, it->target_gen, deadline);
 		}
-		/* 2. Apply HRGN masks and SetWindowPos calls in one tight burst. */
+		/* 2. Apply HRGN masks and SetWindowPos calls for visible/incoming
+		      surfaces first, synchronously painting newly-shown native
+		      containers so they cover outgoing surfaces before any hide. */
 		for (int i = 0; i < cnt; i++) {
 			w32_batch_item_t *it = &g_w32_batch[i];
+			if (it->do_hide)
+				continue;
 			egfx_host_t *h = it->host;
 			if (!h || !h->hwnd || !IsWindow(h->hwnd)
 			    || atomic_load_explicit(&h->destroyed, memory_order_acquire))
@@ -1946,6 +2033,10 @@ egfx_host_sync_batch_end (void)
 					? HWND_TOP
 					: w32_insert_after_for_host(h, it->parent);
 				SetWindowPos(h->hwnd, after, it->x, it->y, it->w, it->h, it->swp_flags);
+				if (h->native_container && !already_vis && h->has_container_bg
+				    && GetWindow(h->hwnd, GW_CHILD) == NULL)
+					RedrawWindow(h->hwnd, NULL, NULL,
+					             RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOCHILDREN);
 				if (h->using_dcomp)
 					dcomp_dirty = true;
 			}
@@ -1961,9 +2052,27 @@ egfx_host_sync_batch_end (void)
 				egfx_core_resize_surface(h->surf, it->w, it->h, it->sx);
 			}
 		}
+		/* 3. Hide outgoing surfaces AFTER incoming surfaces are shown & painted
+		      so tab creation/switching never exposes stale Emacs pixels behind. */
+		for (int i = 0; i < cnt; i++) {
+			w32_batch_item_t *it = &g_w32_batch[i];
+			if (!it->do_hide)
+				continue;
+			egfx_host_t *h = it->host;
+			if (it->hide_cf && IsWindow(it->hide_cf)
+			    && (GetWindowLongPtrW(it->hide_cf, GWL_STYLE) & WS_VISIBLE) != 0)
+				ShowWindow(it->hide_cf, SW_HIDE);
+			if (h && h->hwnd && IsWindow(h->hwnd)
+			    && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
+			    && (GetWindowLongPtrW(h->hwnd, GWL_STYLE) & WS_VISIBLE) != 0) {
+				ShowWindow(h->hwnd, SW_HIDE);
+				if (h->using_dcomp)
+					dcomp_dirty = true;
+			}
+		}
 	}
 
-	/* 3. Single atomic DirectComposition Commit across all visual targets. */
+	/* 4. Single atomic DirectComposition Commit across all visual targets. */
 	if (dcomp_dirty)
 		w32_commit_dcomp_now();
 }

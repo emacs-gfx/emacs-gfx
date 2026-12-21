@@ -1530,8 +1530,14 @@ egfx_macos_z_cmp (__kindof NSView *a, __kindof NSView *b, void *ctx)
 	if (!a_egfx && !b_egfx) return NSOrderedSame;
 	if (!a_egfx && b_egfx)  return NSOrderedAscending;
 	if (a_egfx && !b_egfx)  return NSOrderedDescending;
-	NSInteger za = ((EgfxClipView *) a).zOrder;
-	NSInteger zb = ((EgfxClipView *) b).zOrder;
+	EgfxClipView *ca = (EgfxClipView *) a;
+	EgfxClipView *cb = (EgfxClipView *) b;
+	bool a_nc = ca.host ? ca.host->native_container : false;
+	bool b_nc = cb.host ? cb.host->native_container : false;
+	if (a_nc != b_nc)
+		return a_nc ? NSOrderedAscending : NSOrderedDescending;
+	NSInteger za = ca.zOrder;
+	NSInteger zb = cb.zOrder;
 	if (za < zb) return NSOrderedAscending;
 	if (za > zb) return NSOrderedDescending;
 	return NSOrderedSame;
@@ -2330,8 +2336,21 @@ egfx_host_destroy (egfx_host_t *h)
 
 	@autoreleasepool {
 		EgfxClipView *clip_view = (__bridge EgfxClipView *) h->clip_view_ref;
+		EgfxHostView *view = (__bridge EgfxHostView *) h->host_view_ref;
 		if (clip_view)
 			egfx_macos_restore_emacs_focus(clip_view);
+		NSWindow *old_win = clip_view ? clip_view.window : nil;
+		bool was_vis = (clip_view && !clip_view.isHidden)
+			|| (view && !view.isHidden);
+		if (clip_view || view) {
+			[CATransaction begin];
+			[CATransaction setDisableActions:YES];
+			if (clip_view && !clip_view.isHidden)
+				clip_view.hidden = YES;
+			if (view && !view.isHidden)
+				view.hidden = YES;
+			[CATransaction commit];
+		}
 		if (h->surf) {
 			if (h->surf->vtable && h->surf->vtable->destroy && h->surf->provider_user) {
 				h->surf->vtable->destroy(h->surf->provider_user);
@@ -2340,13 +2359,11 @@ egfx_host_destroy (egfx_host_t *h)
 			egfx_core_destroy_blitter(h->surf);
 		}
 
-		EgfxHostView *view = (__bridge EgfxHostView *) h->host_view_ref;
 		if (view)
 			view.host = NULL;
 		if (clip_view)
 			clip_view.host = NULL;
 
-		NSWindow *old_win = clip_view ? clip_view.window : nil;
 		if (clip_view || view) {
 			[CATransaction begin];
 			[CATransaction setDisableActions:YES];
@@ -2359,7 +2376,12 @@ egfx_host_destroy (egfx_host_t *h)
 				[view removeFromSuperview];
 			}
 			[CATransaction commit];
-			[CATransaction flush];
+			if (was_vis) {
+				if (g_sync_batch_depth > 0)
+					g_sync_batch_needs_flush = true;
+				else
+					[CATransaction flush];
+			}
 		}
 		if (old_win)
 			egfx_macos_invalidate_emacs_cursor_rects(old_win);
