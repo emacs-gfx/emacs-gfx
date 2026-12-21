@@ -33,6 +33,7 @@
 #include <string.h>
 
 #include "egfx_internal.h"
+#include "egfx_host_fsm.h"
 #include "egfx_gamepad.h"
 #include "egfx_keymap.h"
 
@@ -124,6 +125,7 @@ struct egfx_host {
 	int cursor_kind;
 	bool has_rect;
 	bool pointer_locked;
+	egfx_host_fsm_t fsm;
 };
 
 static egfx_host_t *g_macos_locked_host = NULL;
@@ -1872,6 +1874,7 @@ egfx_host_create (egfx_surface_t *surf)
 			return NULL;
 		h->surf = surf;
 		h->native_container = surf->native_container;
+		egfx_host_fsm_init(&h->fsm);
 		surf->host = h;
 		atomic_init(&h->destroyed, 0);
 		atomic_init(&h->visible, 0);
@@ -1896,16 +1899,19 @@ egfx_host_create (egfx_surface_t *surf)
 	}
 }
 
+void
+egfx_host_notify_frame_focus (egfx_host_t *h, bool focused)
+{
+	(void) h;
+	(void) focused;
+}
+
 bool
 egfx_host_configure (egfx_host_t *h,
-                     uint64_t window_id,
-                     const char *title_hint,
-                     double outer_left, double outer_top,
-                     double content_w, double content_h,
-                     bool is_child,
+                     const egfx_host_target_t *target,
                      const egfx_surface_config_t *cfg)
 {
-	if (!h || !cfg || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+	if (!h || !target || !cfg || atomic_load_explicit(&h->destroyed, memory_order_acquire))
 		return false;
 	@autoreleasepool {
 		EgfxClipView *clip_view = (__bridge EgfxClipView *) h->clip_view_ref;
@@ -1914,20 +1920,10 @@ egfx_host_configure (egfx_host_t *h,
 		if (!clip_view || (!h->native_container && (!view || !ml)))
 			return false;
 
-		double x = cfg->x, y = cfg->y, w = cfg->w, hh = cfg->h;
-		double cx = (cfg->clip_w > 0.0 && cfg->clip_h > 0.0) ? cfg->clip_x : x;
-		double cy = (cfg->clip_w > 0.0 && cfg->clip_h > 0.0) ? cfg->clip_y : y;
-		double cw = (cfg->clip_w > 0.0 && cfg->clip_h > 0.0) ? cfg->clip_w : w;
-		double ch_clip = (cfg->clip_w > 0.0 && cfg->clip_h > 0.0) ? cfg->clip_h : hh;
+		egfx_host_resolved_target_t rt;
+		egfx_host_resolve_target(target, false, false, &rt);
 
-		double vx1 = fmax(x, cx);
-		double vy1 = fmax(y, cy);
-		double vx2 = fmin(x + w, cx + cw);
-		double vy2 = fmin(y + hh, cy + ch_clip);
-		double vw = vx2 - vx1;
-		double vh = vy2 - vy1;
-
-		bool want_vis = cfg->visible && w >= 1.0 && hh >= 1.0 && vw >= 1.0 && vh >= 1.0;
+		bool want_vis = egfx_host_fsm_want_mapped(cfg, rt.offset_x, rt.offset_y);
 		bool prev_vis = atomic_load_explicit(&h->visible, memory_order_acquire) != 0;
 
 		bool ptr_changed = (h->last_pointer_mode != cfg->pointer_mode);
@@ -1938,7 +1934,11 @@ egfx_host_configure (egfx_host_t *h,
 		if (ptr_changed && view)
 			[view updateTrackingAreas];
 
+		egfx_host_plan_t plan;
 		if (!want_vis) {
+			egfx_host_fsm_evaluate(
+				&h->fsm, cfg, rt.offset_x, rt.offset_y,
+				h->fsm.parent_token, h->fsm.scale_x, h->fsm.scale_y, &plan);
 			if (h->pointer_locked)
 				egfx_macos_set_pointer_lock(h, false);
 			if (!h->native_container)
@@ -1959,11 +1959,15 @@ egfx_host_configure (egfx_host_t *h,
 			}
 			if (was_shown && prev_win)
 				egfx_macos_invalidate_emacs_cursor_rects(prev_win);
+			egfx_host_fsm_commit(&h->fsm, &plan);
 			return true;
 		}
 
 		NSWindow *win = egfx_macos_find_window(
-			window_id, title_hint, outer_left, outer_top, content_w, content_h, is_child);
+			rt.lookup_window_id, rt.lookup_title,
+			rt.lookup_outer_left, rt.lookup_outer_top,
+			rt.lookup_content_w, rt.lookup_content_h,
+			rt.lookup_is_child);
 		if (!win || !win.contentView) {
 			if (!h->native_container)
 				egfx_macos_update_timer(h, false, cfg->pacing, cfg->max_fps);
@@ -1978,38 +1982,36 @@ egfx_host_configure (egfx_host_t *h,
 		}
 
 		NSView *cv = win.contentView;
-		CGFloat cv_h = cv.bounds.size.height;
-		CGFloat clip_ay = [cv isFlipped] ? (CGFloat) vy1 : (cv_h - (CGFloat) vy1 - (CGFloat) vh);
-		double rel_x = x - vx1;
-		double rel_y = vh - (y - vy1) - hh;
 		CGFloat scale = win.backingScaleFactor > 0.0 ? win.backingScaleFactor : 1.0;
+		egfx_host_fsm_evaluate(
+			&h->fsm, cfg, rt.offset_x, rt.offset_y,
+			(uintptr_t) (__bridge void *) win,
+			(double) scale, (double) scale, &plan);
 
-		bool win_changed = (h->attached_win != (__bridge CFTypeRef) win)
+		double w = plan.w, hh = plan.h;
+		double vx1 = plan.vx1, vy1 = plan.vy1, vw = plan.vw, vh = plan.vh;
+		CGFloat cv_h = cv.bounds.size.height;
+		CGFloat clip_ay = [cv isFlipped]
+			? (CGFloat) vy1
+			: (cv_h - (CGFloat) vy1 - (CGFloat) vh);
+		double rel_x = plan.rel_x;
+		double rel_y = vh - (plan.y - vy1) - hh;
+
+		bool win_changed = ((plan.dirty & EGFX_HDIRTY_PARENT) != 0)
+			|| (h->attached_win != (__bridge CFTypeRef) win)
 			|| (clip_view.superview != cv);
-		bool z_changed = win_changed || (h->last_z != cfg->z_index);
-		bool pos_changed = !h->has_rect
-			|| fabs(h->last_x - rel_x) > 0.25 || fabs(h->last_y - rel_y) > 0.25
-			|| fabs(h->last_cx - vx1) > 0.25 || fabs(h->last_cy - clip_ay) > 0.25
-			|| fabs(h->last_cw - vw) > 0.25 || fabs(h->last_ch - vh) > 0.25;
-		bool size_changed = !h->has_rect
-			|| fabs(h->last_w - w) > 0.25 || fabs(h->last_h - hh) > 0.25
-			|| fabs(h->last_scale - scale) > 0.01;
-		bool bg_changed = !h->has_rect
-			|| fabsf(h->last_bg_rgba[0] - cfg->bg_rgba[0]) > 0.002f
-			|| fabsf(h->last_bg_rgba[1] - cfg->bg_rgba[1]) > 0.002f
-			|| fabsf(h->last_bg_rgba[2] - cfg->bg_rgba[2]) > 0.002f
-			|| fabsf(h->last_bg_rgba[3] - cfg->bg_rgba[3]) > 0.002f;
-		bool style_changed = bg_changed
-			|| (h->last_transparent != cfg->transparent)
-			|| fabs(h->last_opacity - cfg->opacity) > 0.005
-			|| fabs(h->last_corner - cfg->corner_radius) > 0.25;
-		bool holes_changed = (h->last_hole_count != cfg->hole_count)
-			|| (cfg->hole_count > 0 &&
-			    memcmp(h->last_holes, cfg->holes,
-			           (size_t) cfg->hole_count * sizeof(egfx_rect_t)) != 0);
+		bool z_changed = win_changed || ((plan.dirty & EGFX_HDIRTY_Z) != 0);
+		bool ay_changed = !h->has_rect || fabs(h->last_cy - (double) clip_ay) > 0.25;
+		bool pos_changed = ((plan.dirty & (EGFX_HDIRTY_POS | EGFX_HDIRTY_CLIP)) != 0)
+			|| ay_changed;
+		bool size_changed = ((plan.dirty & EGFX_HDIRTY_SIZE) != 0);
+		bool style_changed = ((plan.dirty & EGFX_HDIRTY_STYLE) != 0);
+		bool holes_changed = ((plan.dirty & EGFX_HDIRTY_HOLES) != 0);
 		bool hit_inset_changed = fabs(h->last_right_hit_inset - cfg->right_hit_inset) > 0.1;
 		h->last_right_hit_inset = cfg->right_hit_inset;
-		bool needs_redraw = win_changed || size_changed || style_changed || !prev_vis || clip_view.isHidden;
+		bool vis_changed = ((plan.dirty & EGFX_HDIRTY_VISIBILITY) != 0)
+			|| !prev_vis || clip_view.isHidden;
+		bool needs_redraw = win_changed || size_changed || style_changed || vis_changed;
 
 		atomic_store_explicit(&h->visible, 1, memory_order_release);
 
@@ -2024,7 +2026,7 @@ egfx_host_configure (egfx_host_t *h,
 				[cv addSubview:clip_view positioned:NSWindowAbove relativeTo:nil];
 				h->attached_win = (__bridge CFTypeRef) win;
 			}
-			if (z_changed || size_changed || !prev_vis) {
+			if (z_changed || size_changed || vis_changed) {
 				clip_view.zOrder = cfg->z_index;
 				egfx_macos_sort_z_order(cv);
 				h->last_z = cfg->z_index;
@@ -2052,15 +2054,15 @@ egfx_host_configure (egfx_host_t *h,
 			}
 			if (view) {
 				view.frame = NSMakeRect((CGFloat) rel_x, (CGFloat) rel_y, (CGFloat) w, (CGFloat) hh);
-				if (size_changed || win_changed || !prev_vis)
+				if (size_changed || win_changed || vis_changed)
 					[view updateTrackingAreas];
 			}
 			if (ml && (win_changed || size_changed || style_changed)) {
 				ml.contentsScale = scale;
 				ml.opaque = !cfg->transparent;
 				ml.drawableSize = CGSizeMake(
-					(CGFloat) llround(w * scale),
-					(CGFloat) llround(hh * scale));
+					(CGFloat) plan.phys_w,
+					(CGFloat) plan.phys_h);
 				CGColorSpaceRef srgb = egfx_macos_srgb_colorspace();
 				if (srgb)
 					ml.colorspace = srgb;
@@ -2087,10 +2089,10 @@ egfx_host_configure (egfx_host_t *h,
 			h->has_rect = true;
 
 			bool container_clip_resized = h->native_container
-				&& (pos_changed || size_changed || win_changed || !prev_vis);
+				&& (pos_changed || size_changed || win_changed || vis_changed);
 			if (h->surf && (size_changed || container_clip_resized)) {
-				int pw = (int) llround((h->native_container ? vw : w) * scale);
-				int ph = (int) llround((h->native_container ? vh : hh) * scale);
+				int pw = h->native_container ? plan.phys_vw : plan.phys_w;
+				int ph = h->native_container ? plan.phys_vh : plan.phys_h;
 				egfx_mutex_lock(&h->surf->mu);
 				h->surf->phys_w = pw;
 				h->surf->phys_h = ph;
@@ -2133,7 +2135,7 @@ egfx_host_configure (egfx_host_t *h,
 				}
 			}
 
-			if (win_changed || pos_changed || size_changed || holes_changed || hit_inset_changed || !prev_vis || ptr_changed) {
+			if (win_changed || pos_changed || size_changed || holes_changed || hit_inset_changed || vis_changed || ptr_changed) {
 				if (prev_attached)
 					egfx_macos_invalidate_emacs_cursor_rects(prev_attached);
 				egfx_macos_invalidate_emacs_cursor_rects(win);
@@ -2151,6 +2153,7 @@ egfx_host_configure (egfx_host_t *h,
 				egfx_macos_stop_timer(h);
 			egfx_macos_update_timer(h, true, cfg->pacing, cfg->max_fps);
 		}
+		egfx_host_fsm_commit(&h->fsm, &plan);
 		return true;
 	}
 }

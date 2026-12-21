@@ -23,9 +23,10 @@
                           &optional transparent opacity corner z-index
                           pointer-mode keyboard-mode pacing fps
                           bg-r bg-g bg-b bg-a holes fit-mode filter-mode
-                          right-hit-inset gamepad-enabled))
+                          right-hit-inset gamepad-enabled target-vec))
 (declare-function egfx--native-surface-snapshot-tiff "egfx-core" (handle width height))
 (declare-function egfx--native-surface-set-focus "egfx-core" (handle &optional focused))
+(declare-function egfx--native-notify-frame-focus "egfx-core" (handle &optional focused))
 (declare-function egfx--native-surface-invalidate "egfx-core" (handle))
 (declare-function egfx--surface-destroy "egfx-surface" (surface))
 
@@ -129,7 +130,7 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
             (setf (egfx-surface-mirror-overlays surface) (nreverse new-ovs))))))))
 
 (defun egfx--apply-native-hidden (surface)
-  "Hide SURFACE's native GPU host without destroying it."
+  "Hide SURFACE's native GPU host without destroying or zeroing its geometry."
   (unless (eq (egfx-surface-last-configure-key surface) 'hidden)
     (when-let* ((h (egfx-surface-native-handle surface)))
       (when (fboundp 'egfx--native-surface-configure)
@@ -142,11 +143,13 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
                              (not (eq (frame-visible-p fr) t))
                              t))
                (wid (and hide-cf (or (frame-parameter fr 'window-id)
-                                     (frame-parameter fr 'outer-window-id)))))
-          (egfx--native-surface-configure
-           h wid "" 0.0 0.0 0.0 0.0 hide-cf
-           0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 nil))
-        (setf (egfx-surface-last-configure-key surface) 'hidden)))))
+                                     (frame-parameter fr 'outer-window-id))))
+               (lw (float (max 0 (or (egfx-surface-width surface) 0))))
+               (lh (float (max 0 (or (egfx-surface-height surface) 0)))))
+          (when (egfx--native-surface-configure
+                 h wid "" 0.0 0.0 0.0 0.0 hide-cf
+                 0.0 0.0 lw lh 0.0 0.0 lw lh nil)
+            (setf (egfx-surface-last-configure-key surface) 'hidden)))))))
 
 (defun egfx--sync-one (surface)
   "Synchronize one live SURFACE against its anchor and occlusion state."
@@ -225,8 +228,13 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
                        (flt (egfx--filter-mode-code (or (egfx-surface-filter-mode surface) 'linear)))
                        (rhi (float (or (plist-get geom :right-hit-inset) 0.0)))
                        (gp-on (and (egfx-surface-gamepad-enabled surface) t))
+                       (tvec (nth 7 fg))
                        (cfg-arity (cdr-safe (func-arity #'egfx--native-surface-configure)))
-                       (has-34 (or (eq cfg-arity 'many)
+                       (has-35 (and tvec
+                                    (or (eq cfg-arity 'many)
+                                        (and (integerp cfg-arity) (>= cfg-arity 35)))))
+                       (has-34 (or has-35
+                                   (eq cfg-arity 'many)
                                    (and (integerp cfg-arity) (>= cfg-arity 34))))
                        (has-33 (or has-34
                                    (and (integerp cfg-arity) (>= cfg-arity 33))))
@@ -235,6 +243,15 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
                   (unless (equal cfg-key (egfx-surface-last-configure-key surface))
                     (egfx--ensure-native-sync-batch)
                     (when (cond
+                           (has-35
+                            (egfx--native-surface-configure
+                             handle
+                             (nth 0 fg) (nth 1 fg) (nth 2 fg) (nth 3 fg)
+                             (nth 4 fg) (nth 5 fg) (nth 6 fg)
+                             x y w h cx cy cw ch
+                             t trans opac cr zi pm km pac fps
+                             (nth 0 bg) (nth 1 bg) (nth 2 bg) (nth 3 bg)
+                             holes fit flt rhi gp-on tvec))
                            (has-34
                             (egfx--native-surface-configure
                              handle
@@ -327,27 +344,25 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
     (egfx--schedule-deferred-sync)))
 
 (defun egfx--hook-focus-change (&rest _args)
-  "Synchronize mounted surfaces when OS frame focus changes.
-On Windows, also invalidates live visible GPU surfaces upon regaining focus so
-DirectComposition / DXGI swapchains never remain blank after occlusion or
-minimize/restore."
+  "Synchronize mounted surfaces and notify native hosts when frame focus changes."
   (when egfx--surfaces
     (egfx--sync)
     (when (not noninteractive)
       (egfx--schedule-deferred-sync)
-      (when (and (eq system-type 'windows-nt)
-                 (fboundp 'egfx--native-surface-invalidate)
-                 (cl-some (lambda (f)
-                            (and (frame-live-p f)
-                                 (ignore-errors (frame-focus-state f))))
-                          (frame-list)))
-        (dolist (s (copy-sequence egfx--surfaces))
-          (when (and (egfx-surface-live-p s)
-                     (eq (egfx-surface-backend s) 'native-gpu)
-                     (egfx-surface-visible s)
-                     (not (eq (egfx-surface-last-configure-key s) 'hidden)))
-            (when-let* ((h (egfx-surface-native-handle s)))
-              (ignore-errors (egfx--native-surface-invalidate h)))))))))
+      (when (fboundp 'egfx--native-notify-frame-focus)
+        (let ((focused-p (and (cl-some (lambda (f)
+                                         (and (frame-live-p f)
+                                              (ignore-errors (frame-focus-state f))))
+                                       (frame-list))
+                              t)))
+          (dolist (s (copy-sequence egfx--surfaces))
+            (when (and (egfx-surface-live-p s)
+                       (egfx--native-backend-p (egfx-surface-backend s))
+                       (egfx-surface-visible s)
+                       (not (eq (egfx-surface-last-configure-key s) 'hidden)))
+              (when-let* ((h (egfx-surface-native-handle s)))
+                (ignore-errors
+                  (egfx--native-notify-frame-focus h focused-p))))))))))
 
 (defun egfx--hook-sync-scroll (win _start)
   "Hook adapter syncing surfaces shown in scrolled WIN."

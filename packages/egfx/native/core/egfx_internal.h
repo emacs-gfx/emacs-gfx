@@ -245,17 +245,32 @@ typedef struct {
 	bool supports_subsurface;
 } egfx_platform_caps_t;
 
+/* Platform-agnostic Emacs target frame descriptor passed from Elisp. */
+typedef struct {
+	uint64_t window_id;
+	const char *title_hint;
+	double outer_left;
+	double outer_top;
+	double content_w;
+	double content_h;
+	bool is_child;
+	bool embedded_in_parent;
+	double rel_x;
+	double rel_y;
+	uint64_t top_window_id;
+	const char *top_title_hint;
+	double top_content_w;
+	double top_content_h;
+} egfx_host_target_t;
+
 void egfx_host_get_caps (egfx_platform_caps_t *out);
 bool egfx_host_platform_available (void);
 bool egfx_host_native_container_available (void);
 egfx_host_t *egfx_host_create (egfx_surface_t *surf);
 bool egfx_host_configure (egfx_host_t *host,
-                          uint64_t window_id,
-                          const char *title_hint,
-                          double outer_left, double outer_top,
-                          double content_w, double content_h,
-                          bool is_child,
+                          const egfx_host_target_t *target,
                           const egfx_surface_config_t *cfg);
+void egfx_host_notify_frame_focus (egfx_host_t *host, bool focused);
 void egfx_host_request_redraw (egfx_host_t *host);
 void egfx_host_sync_batch_begin (void);
 void egfx_host_sync_batch_end (void);

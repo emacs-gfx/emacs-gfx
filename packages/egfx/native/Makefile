@@ -99,7 +99,7 @@ GLSLC ?= glslc
 CFLAGS   := -std=c11 -Wall -Wextra $(PIC_CFLAGS) $(OPT_CFLAGS) $(PORTABLE_CFLAGS) $(ARCH_FLAGS)
 CXXFLAGS := -std=c++17 -fno-exceptions -fno-rtti -Wall -Wextra $(OPT_CFLAGS) $(PORTABLE_CFLAGS) $(ARCH_FLAGS)
 
-CORE_C_SRCS := core/egfx_module.c core/egfx_dispatch.c core/egfx_gamepad_common.c
+CORE_C_SRCS := core/egfx_module.c core/egfx_dispatch.c core/egfx_gamepad_common.c core/egfx_host_fsm.c
 PROV_C_SRCS := \
     providers/egfx_providers_init.c \
     providers/egfx_platform_common.c \
@@ -193,10 +193,10 @@ shaders:
 $(OBJ_DIR):
 	mkdir -p $(OBJ_DIR)
 
-$(OBJ_DIR)/core_%.o: core/%.c core/egfx_internal.h include/egfx_abi.h | $(OBJ_DIR)
+$(OBJ_DIR)/core_%.o: core/%.c core/egfx_internal.h core/egfx_host_fsm.h include/egfx_abi.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(CORE_INC) -c $< -o $@
 
-$(HOST_OBJ): $(HOST_SRC) core/egfx_internal.h core/egfx_gamepad.h include/egfx_abi.h include/egfx_vk_mini.h | $(OBJ_DIR)
+$(HOST_OBJ): $(HOST_SRC) core/egfx_internal.h core/egfx_host_fsm.h core/egfx_gamepad.h include/egfx_abi.h include/egfx_vk_mini.h | $(OBJ_DIR)
 	$(CC) $(CFLAGS) $(CORE_INC) $(HOST_CFLAGS) -c $< -o $@
 
 $(GP_OBJ): $(GP_SRC) core/egfx_internal.h core/egfx_gamepad.h include/egfx_abi.h | $(OBJ_DIR)

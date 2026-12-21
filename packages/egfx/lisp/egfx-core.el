@@ -35,7 +35,7 @@
                           &optional transparent opacity corner z-index
                           pointer-mode keyboard-mode pacing fps
                           bg-r bg-g bg-b bg-a holes fit-mode filter-mode
-                          right-hit-inset gamepad-enabled))
+                          right-hit-inset gamepad-enabled target-vec))
 (declare-function egfx--native-surface-set-provider "egfx-core"
                   (handle provider &optional init-args))
 (declare-function egfx--native-surface-call "egfx-core"
@@ -45,6 +45,8 @@
 (declare-function egfx--native-surface-grab-rgba "egfx-core" (handle width height))
 (declare-function egfx--native-surface-snapshot-tiff "egfx-core" (handle width height))
 (declare-function egfx--native-surface-frame-count "egfx-core" (handle))
+(declare-function egfx--native-notify-frame-focus "egfx-core" (handle &optional focused))
+(declare-function egfx--native-host-fsm-selftest "egfx-core" ())
 (declare-function egfx--native-surface-destroy "egfx-core" (handle))
 (declare-function egfx--native-canvas-blit "egfx-core" (canvas rgba width height))
 (declare-function egfx--native-encode-tiff "egfx-core" (rgba width height))

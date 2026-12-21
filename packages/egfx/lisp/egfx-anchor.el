@@ -126,65 +126,95 @@ Returns non-nil only when OV's `display' property actually changed."
    :placeholder-fn (plist-get options :placeholder-fn)
    :clip t))
 
+(defun egfx--window-id-number (wid)
+  "Parse Emacs frame window identifier WID to a positive integer, or nil."
+  (let ((n (cond
+            ((integerp wid) wid)
+            ((and (stringp wid) (not (string-empty-p wid)))
+             (let ((s (string-trim wid)))
+               (if (or (string-prefix-p "0x" s) (string-prefix-p "0X" s))
+                   (string-to-number (substring s 2) 16)
+                 (string-to-number s))))
+            (t 0))))
+    (and (> n 0) n)))
+
 (defun egfx--frame-geometry (frame)
-  "Return host-window lookup geometry for FRAME.
-Format: `(WINDOW-ID TITLE OUTER-X OUTER-Y CONTENT-W CONTENT-H IS-CHILD)'."
-  (let ((is-child (and (frame-parent frame) t)))
-    (if (and is-child (eq (window-system frame) 'pgtk))
-        ;; On GTK3/PGTK (notably Wayland), child frames live inside their
-        ;; parent `EmacsFixed' rather than owning a separate top-level
-        ;; `wl_surface'.  Pass the accumulated inner-area offset relative to
-        ;; the top-level ancestor's inner origin together with that top-level
-        ;; frame's title and size so the native host targets the right
-        ;; `GtkWindow' and places the `wl_subsurface' at the exact child rect.
-        (let ((rx 0.0)
-              (ry 0.0)
-              (cur frame))
-          (while (and cur (frame-parent cur))
-            (let* ((pos (ignore-errors (frame-position cur)))
-                   (oe (ignore-errors (frame-edges cur 'outer-edges)))
-                   (ie (ignore-errors (frame-edges cur 'inner-edges)))
-                   (bx (if (and oe ie) (- (nth 0 ie) (nth 0 oe)) 0))
-                   (by (if (and oe ie) (- (nth 1 ie) (nth 1 oe)) 0))
-                   (px (cond ((consp pos) (car pos))
-                             (oe (nth 0 oe))
-                             (t 0)))
-                   (py (cond ((consp pos) (cdr pos))
-                             (oe (nth 1 oe))
-                             (t 0))))
-              (setq rx (+ rx (float (+ px bx)))
-                    ry (+ ry (float (+ py by)))
-                    cur (frame-parent cur))))
-          (let* ((top (or cur frame))
-                 (top-title (or (frame-parameter top 'title)
-                                (frame-parameter top 'name)
-                                ""))
-                 (top-wid (or (frame-parameter top 'window-id)
-                              (frame-parameter top 'outer-window-id))))
-            (list top-wid top-title rx ry
-                  (float (frame-pixel-width top))
-                  (float (frame-pixel-height top))
-                  t)))
-      (let* ((outer
-              (let ((raw (or (ignore-errors (frame-edges frame 'outer-edges))
-                             (let ((p (frame-position frame)))
-                               (list (car p) (cdr p) 0 0)))))
-                (if-let* ((par (and is-child (frame-parent frame)))
-                          (pe (ignore-errors (frame-edges par 'inner-edges))))
-                    (list (+ (nth 0 pe) (nth 0 raw))
-                          (+ (nth 1 pe) (nth 1 raw))
-                          (+ (nth 0 pe) (nth 2 raw))
-                          (+ (nth 1 pe) (nth 3 raw)))
-                  raw)))
-             (title (or (frame-parameter frame 'title)
-                        (frame-parameter frame 'name)
-                        ""))
-             (wid (or (frame-parameter frame 'window-id)
-                      (frame-parameter frame 'outer-window-id))))
-        (list wid title
-              (float (nth 0 outer)) (float (nth 1 outer))
-              (float (frame-pixel-width frame)) (float (frame-pixel-height frame))
-              is-child)))))
+  "Return platform-agnostic host-window lookup geometry for FRAME.
+Returns `(WID TITLE OUTER-X OUTER-Y CONTENT-W CONTENT-H IS-CHILD TVEC)'
+where `TVEC' is `[EMBEDDED-P REL-X REL-Y TOP-WID TOP-TITLE TOP-W TOP-H]'."
+  (let* ((is-child (and (frame-parent frame) t))
+         (title (or (frame-parameter frame 'title)
+                    (frame-parameter frame 'name)
+                    ""))
+         (owid (frame-parameter frame 'outer-window-id))
+         (wid (or (frame-parameter frame 'window-id) owid))
+         (cw (float (frame-pixel-width frame)))
+         (ch (float (frame-pixel-height frame)))
+         (outer
+          (let ((raw (or (ignore-errors (frame-edges frame 'outer-edges))
+                         (let ((p (frame-position frame)))
+                           (list (car p) (cdr p) 0 0)))))
+            (if-let* ((par (and is-child (frame-parent frame)))
+                      (pe (ignore-errors (frame-edges par 'inner-edges))))
+                (list (+ (nth 0 pe) (nth 0 raw))
+                      (+ (nth 1 pe) (nth 1 raw))
+                      (+ (nth 0 pe) (nth 2 raw))
+                      (+ (nth 1 pe) (nth 3 raw)))
+              raw)))
+         (ox (float (nth 0 outer)))
+         (oy (float (nth 1 outer)))
+         (rx 0.0)
+         (ry 0.0)
+         (top frame))
+    (when is-child
+      (let ((cur frame))
+        (while (and cur (frame-parent cur))
+          (let* ((pos (ignore-errors (frame-position cur)))
+                 (oe (ignore-errors (frame-edges cur 'outer-edges)))
+                 (ie (ignore-errors (frame-edges cur 'inner-edges)))
+                 (bx (if (and oe ie) (- (nth 0 ie) (nth 0 oe)) 0))
+                 (by (if (and oe ie) (- (nth 1 ie) (nth 1 oe)) 0))
+                 (px (cond ((consp pos) (car pos))
+                           (oe (nth 0 oe))
+                           (t 0)))
+                 (py (cond ((consp pos) (cdr pos))
+                           (oe (nth 1 oe))
+                           (t 0))))
+            (setq rx (+ rx (float (+ px bx)))
+                  ry (+ ry (float (+ py by)))
+                  cur (frame-parent cur))))
+        (setq top (or cur frame))))
+    (let* ((top-title (if (eq top frame)
+                          title
+                        (or (frame-parameter top 'title)
+                            (frame-parameter top 'name)
+                            "")))
+           (top-owid (if (eq top frame)
+                         owid
+                       (frame-parameter top 'outer-window-id)))
+           (top-wid (if (eq top frame)
+                        wid
+                      (or (frame-parameter top 'window-id) top-owid)))
+           (top-w (if (eq top frame) cw (float (frame-pixel-width top))))
+           (top-h (if (eq top frame) ch (float (frame-pixel-height top))))
+           ;; Detect child frames embedded inside their parent container rather
+           ;; than owning an independent native OS window (e.g. PGTK on both
+           ;; Wayland and X11) purely from window-id capabilities.
+           (embedded-p
+            (and is-child
+                 (let ((wn (egfx--window-id-number wid))
+                       (own (egfx--window-id-number owid))
+                       (twn (egfx--window-id-number top-wid))
+                       (town (egfx--window-id-number top-owid)))
+                   (or (null wn)
+                       (and twn (= wn twn))
+                       (> wn #xffffffff)
+                       (and town (null own))))
+                 t))
+           (tvec (vector embedded-p rx ry top-wid top-title top-w top-h)))
+      (if embedded-p
+          (list top-wid top-title rx ry top-w top-h t tvec)
+        (list wid title ox oy cw ch is-child tvec)))))
 
 (defun egfx--resolve-inline-rect (buffer beg end anchor surface)
   "Compute clipped frame pixel rect for BEG..END in BUFFER."

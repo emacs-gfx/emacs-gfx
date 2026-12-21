@@ -19,6 +19,7 @@
 
 #define COBJMACROS
 #include "egfx_internal.h"
+#include "egfx_host_fsm.h"
 #include "egfx_gamepad.h"
 #include "egfx_keymap.h"
 
@@ -296,6 +297,7 @@ struct egfx_host {
 
 	w32_gpu_op_t *pending_gpu_op;
 	w32_grab_op_t *pending_grab_op;
+	egfx_host_fsm_t fsm;
 };
 
 /* Wait for HANDLE on UI thread while still servicing inter-thread SendMessage
@@ -1160,6 +1162,7 @@ egfx_host_create (egfx_surface_t *surf)
 	h->native_container = surf->native_container;
 	h->parent_hwnd = owner;
 	h->scale = 1.0;
+	egfx_host_fsm_init(&h->fsm);
 	surf->host = h;
 	w32_update_container_bg(h, surf->cfg.bg_rgba);
 	InitializeCriticalSection(&h->mu);
@@ -1398,15 +1401,29 @@ w32_commit_dcomp_now (void)
 	}
 }
 
+void
+egfx_host_notify_frame_focus (egfx_host_t *h, bool focused)
+{
+	/* On Windows, invalidate live visible DirectComposition / DXGI swapchains
+	   upon regaining OS frame focus so surfaces never stay blank after occlusion
+	   or minimize/restore. */
+	if (!h || !focused || h->native_container
+	    || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+		return;
+	if (atomic_load_explicit(&h->visible, memory_order_acquire))
+		egfx_host_request_redraw(h);
+}
+
 bool
-egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
-                     double outer_left, double outer_top,
-                     double content_w, double content_h, bool is_child,
+egfx_host_configure (egfx_host_t *h,
+                     const egfx_host_target_t *target,
                      const egfx_surface_config_t *cfg)
 {
-	(void) outer_left; (void) outer_top;
-	if (!h || !cfg || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+	if (!h || !target || !cfg || atomic_load_explicit(&h->destroyed, memory_order_acquire))
 		return false;
+
+	egfx_host_resolved_target_t rt;
+	egfx_host_resolve_target(target, false, false, &rt);
 
 	atomic_store_explicit(&h->pointer_mode, (int) cfg->pointer_mode, memory_order_release);
 	atomic_store_explicit(&h->keyboard_mode, (int) cfg->keyboard_mode, memory_order_release);
@@ -1414,20 +1431,14 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 	if (cfg->pointer_mode != EGFX_POINTER_LOCK && h->pointer_locked)
 		w32_set_pointer_lock(h, h->hwnd, false);
 
-	double x = cfg->x, y = cfg->y, w = cfg->w, hh = cfg->h;
-	double cx = (cfg->clip_w > 0 && cfg->clip_h > 0) ? cfg->clip_x : x;
-	double cy = (cfg->clip_w > 0 && cfg->clip_h > 0) ? cfg->clip_y : y;
-	double cw = (cfg->clip_w > 0 && cfg->clip_h > 0) ? cfg->clip_w : w;
-	double ch = (cfg->clip_w > 0 && cfg->clip_h > 0) ? cfg->clip_h : hh;
-	double vx1 = fmax(x, cx), vy1 = fmax(y, cy);
-	double vx2 = fmin(x + w, cx + cw), vy2 = fmin(y + hh, cy + ch);
-	bool vis = cfg->visible && (vx2 - vx1) >= 1.0 && (vy2 - vy1) >= 1.0;
+	bool vis = egfx_host_fsm_want_mapped(cfg, rt.offset_x, rt.offset_y);
+	egfx_host_plan_t plan;
 
 	if (!vis) {
 		w32_batch_remove_host(h);
 		HWND hide_cf = NULL;
-		if (is_child && window_id != 0) {
-			HWND cf = (HWND) (uintptr_t) window_id;
+		if (rt.lookup_is_child && rt.lookup_window_id != 0) {
+			HWND cf = (HWND) (uintptr_t) rt.lookup_window_id;
 			if (w32_is_emacs_child_frame(cf)
 			    && ((GetWindowLongPtrW(cf, GWL_STYLE) & WS_VISIBLE) != 0)) {
 				hide_cf = cf;
@@ -1439,13 +1450,12 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 			h->hwnd = NULL;
 			h->parent_hwnd = NULL;
 			h->has_last_cfg = false;
+			egfx_host_fsm_invalidate_parent(&h->fsm);
 		}
-		bool same_hidden = alive && h->has_last_cfg && !h->last_vis && !hwnd_vis && !hide_cf
-			&& h->last_pointer_mode == cfg->pointer_mode
-			&& h->last_keyboard_mode == cfg->keyboard_mode
-			&& h->last_pacing == cfg->pacing
-			&& h->last_fps == cfg->max_fps;
-		if (same_hidden)
+		egfx_host_fsm_evaluate(
+			&h->fsm, cfg, rt.offset_x, rt.offset_y,
+			h->fsm.parent_token, h->fsm.scale_x, h->fsm.scale_y, &plan);
+		if (alive && plan.dirty == EGFX_HDIRTY_NONE && !hwnd_vis && !hide_cf)
 			return true;
 		EnterCriticalSection(&h->mu);
 		h->max_fps = cfg->max_fps;
@@ -1459,7 +1469,9 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		atomic_store_explicit(&h->visible, 0, memory_order_release);
 		if (h->pointer_locked)
 			w32_set_pointer_lock(h, h->hwnd, false);
-		if (alive && (h->native_container || cfg->keyboard_mode == EGFX_KEYBOARD_RAW || cfg->keyboard_mode == EGFX_KEYBOARD_IME))
+		if (alive && (h->native_container
+		              || cfg->keyboard_mode == EGFX_KEYBOARD_RAW
+		              || cfg->keyboard_mode == EGFX_KEYBOARD_IME))
 			w32_restore_emacs_focus(h);
 		if (hwnd_vis || hide_cf) {
 			w32_batch_item_t *it = (g_w32_sync_batch_depth > 0) ? w32_batch_slot(h) : NULL;
@@ -1480,18 +1492,22 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 				}
 			}
 		}
+		egfx_host_fsm_commit(&h->fsm, &plan);
 		if (h->wake_ev) SetEvent(h->wake_ev);
 		return true;
 	}
 
 	w32_update_container_bg(h, cfg->bg_rgba);
 
-	HWND parent = w32_find_win(window_id, title_hint, content_w, content_h);
+	HWND parent = w32_find_win(
+		rt.lookup_window_id, rt.lookup_title,
+		rt.lookup_content_w, rt.lookup_content_h);
 	if (!parent) return false;
 
 	/* Recover cleanly if a previous parent Emacs frame was deleted and Windows
 	   destroyed our child HWND underneath us (`DestroyWindow' is recursive). */
 	if (!h->hwnd || !IsWindow(h->hwnd)) {
+		egfx_host_fsm_invalidate_parent(&h->fsm);
 		if (h->native_container) {
 			h->hwnd = NULL;
 			h->parent_hwnd = NULL;
@@ -1536,9 +1552,9 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 			dpi_scale = (double) dpi / 96.0;
 	}
 	if (!IsIconic(parent) && GetClientRect(parent, &cr)
-	    && content_w > 16.0 && content_h > 16.0) {
-		double rx = (double) (cr.right - cr.left) / content_w;
-		double ry = (double) (cr.bottom - cr.top) / content_h;
+	    && rt.lookup_content_w > 16.0 && rt.lookup_content_h > 16.0) {
+		double rx = (double) (cr.right - cr.left) / rt.lookup_content_w;
+		double ry = (double) (cr.bottom - cr.top) / rt.lookup_content_h;
 		if (fabs(rx - 1.0) >= 0.08 && rx >= 0.5 && rx <= 4.0) sx = rx;
 		if (fabs(ry - 1.0) >= 0.08 && ry >= 0.5 && ry <= 4.0) sy = ry;
 		if (dpi_scale > 1.05) {
@@ -1546,8 +1562,13 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 			if (fabs(sy - dpi_scale) < 0.05) sy = dpi_scale;
 		}
 	}
-	int px = (int) llround(x * sx), py = (int) llround(y * sy);
-	int pw = (int) llround(w * sx), ph = (int) llround(hh * sy);
+
+	egfx_host_fsm_evaluate(
+		&h->fsm, cfg, rt.offset_x, rt.offset_y,
+		(uintptr_t) parent, sx, sy, &plan);
+
+	int px = plan.phys_x, py = plan.phys_y;
+	int pw = plan.phys_w, ph = plan.phys_h;
 	int sx_pos = px, sy_pos = py;
 	if (h->is_popup) {
 		POINT pt = { px, py };
@@ -1555,8 +1576,10 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		sx_pos = pt.x;
 		sy_pos = pt.y;
 	}
-	int rx1 = (int) llround((vx1 - x) * sx), ry1 = (int) llround((vy1 - y) * sy);
-	int rx2 = (int) llround((vx2 - x) * sx), ry2 = (int) llround((vy2 - y) * sy);
+	int rx1 = (int) llround((plan.vx1 - plan.x) * sx);
+	int ry1 = (int) llround((plan.vy1 - plan.y) * sy);
+	int rx2 = (int) llround((plan.vx2 - plan.x) * sx);
+	int ry2 = (int) llround((plan.vy2 - plan.y) * sy);
 	int rad = (int) llround(cfg->corner_radius * sx * 2.0);
 	bool hwnd_vis = (GetWindowLongPtrW(h->hwnd, GWL_STYLE) & WS_VISIBLE) != 0;
 
@@ -1564,28 +1587,15 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 	bool parent_vis_ok = !parent_child_frame
 		|| (((GetWindowLongPtrW(parent, GWL_STYLE) & WS_VISIBLE) != 0)
 		    && !w32_child_frame_needs_raise(parent));
-	bool holes_same = (cfg->hole_count == h->last_hole_count)
-		&& (cfg->hole_count == 0
-		    || memcmp(h->last_holes, cfg->holes,
-		              (size_t) cfg->hole_count * sizeof(egfx_rect_t)) == 0);
-	bool geom_same = h->has_last_cfg && h->last_vis && hwnd_vis && parent_vis_ok
-		&& h->last_parent == parent
-		&& h->last_px == px && h->last_py == py
-		&& (!h->is_popup || (h->last_sx == sx_pos && h->last_sy == sy_pos))
-		&& h->last_pw == pw && h->last_ph == ph
-		&& h->last_scale == sx
-		&& h->last_z_index == cfg->z_index
-		&& h->last_transparent == cfg->transparent;
-	bool rgn_same = h->has_last_cfg && h->last_vis && hwnd_vis
-		&& h->last_rx1 == rx1 && h->last_ry1 == ry1
-		&& h->last_rx2 == rx2 && h->last_ry2 == ry2
-		&& h->last_rad == rad && holes_same;
-	bool modes_same = h->has_last_cfg
-		&& h->last_pointer_mode == cfg->pointer_mode
-		&& h->last_keyboard_mode == cfg->keyboard_mode
-		&& h->last_pacing == cfg->pacing
-		&& h->last_fps == cfg->max_fps;
-	if (geom_same && rgn_same && modes_same)
+	bool popup_pos_changed = h->is_popup
+		&& (!h->has_last_cfg || h->last_sx != sx_pos || h->last_sy != sy_pos);
+	bool rgn_box_changed = !h->has_last_cfg
+		|| h->last_rx1 != rx1 || h->last_ry1 != ry1
+		|| h->last_rx2 != rx2 || h->last_ry2 != ry2
+		|| h->last_rad != rad;
+
+	if (plan.dirty == EGFX_HDIRTY_NONE && hwnd_vis && parent_vis_ok
+	    && !popup_pos_changed && !rgn_box_changed)
 		return true;
 
 	/* Avoid forcing WS_CLIPCHILDREN on Emacs parent when compositing a
@@ -1603,18 +1613,22 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		h->parent_hwnd = parent;
 	}
 
-	bool was_vis = h->has_last_cfg && h->last_vis && hwnd_vis;
-	bool pos_same = h->has_last_cfg
-		&& h->last_parent == parent
-		&& h->last_px == px && h->last_py == py
-		&& (!h->is_popup || (h->last_sx == sx_pos && h->last_sy == sy_pos));
-	bool z_changed = !h->has_last_cfg || h->last_z_index != cfg->z_index;
-	bool size_changed = !h->has_last_cfg
-		|| h->last_pw != pw || h->last_ph != ph || h->last_scale != sx;
+	bool was_vis = (plan.prev_state == EGFX_HOST_STATE_MAPPED) && hwnd_vis;
+	bool pos_same = ((plan.dirty & (EGFX_HDIRTY_PARENT | EGFX_HDIRTY_POS)) == 0)
+		&& !popup_pos_changed;
+	bool z_changed = ((plan.dirty & (EGFX_HDIRTY_PARENT | EGFX_HDIRTY_Z)) != 0);
+	bool size_changed = ((plan.dirty & EGFX_HDIRTY_SIZE) != 0);
+	bool geom_dirty = ((plan.dirty & (EGFX_HDIRTY_PARENT | EGFX_HDIRTY_POS
+	                                  | EGFX_HDIRTY_SIZE | EGFX_HDIRTY_Z
+	                                  | EGFX_HDIRTY_STYLE)) != 0)
+		|| popup_pos_changed;
+	bool rgn_dirty = ((plan.dirty & (EGFX_HDIRTY_CLIP | EGFX_HDIRTY_HOLES
+	                                 | EGFX_HDIRTY_STYLE)) != 0)
+		|| rgn_box_changed;
 	bool need_container_resize = h->native_container
 		&& (!was_vis || size_changed) && pw > 0 && ph > 0;
-	bool need_swp = (!geom_same || !was_vis || !parent_vis_ok);
-	bool need_rgn = (!rgn_same || !was_vis);
+	bool need_swp = (geom_dirty || !was_vis || !parent_vis_ok);
+	bool need_rgn = (rgn_dirty || !was_vis);
 	bool need_pre_present = (!h->native_container && (!was_vis || size_changed) && pw > 0 && ph > 0);
 	uint64_t target_gen = 0;
 
@@ -1642,6 +1656,7 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 	if (cfg->hole_count > 0)
 		memcpy(h->last_holes, cfg->holes, (size_t) cfg->hole_count * sizeof(egfx_rect_t));
 
+	egfx_host_fsm_commit(&h->fsm, &plan);
 	atomic_store_explicit(&h->visible, 1, memory_order_release);
 	if (!h->native_container) {
 		atomic_store_explicit(&h->dirty, 1, memory_order_release);

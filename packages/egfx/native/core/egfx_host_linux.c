@@ -23,6 +23,7 @@
 
 #define _GNU_SOURCE
 #include "egfx_internal.h"
+#include "egfx_host_fsm.h"
 #include "egfx_gamepad.h"
 #include "egfx_keymap.h"
 #include "egfx_vk_mini.h"
@@ -1476,6 +1477,7 @@ struct egfx_host {
 
 	lx_gpu_op_t *pending_gpu_op;
 	lx_grab_op_t *pending_grab_op;
+	egfx_host_fsm_t fsm;
 };
 
 static void
@@ -2658,32 +2660,34 @@ init_fail:
 					g_lx.XFlush(h->xdpy);
 				}
 			}
-			bool ext_sc = false;
-			if (h->wayland && h->surf) {
-				egfx_mutex_lock(&h->surf->mu);
-				ext_sc = h->surf->external_swapchain;
-				egfx_mutex_unlock(&h->surf->mu);
+			if (wvis) {
+				bool ext_sc = false;
+				if (h->wayland && h->surf) {
+					egfx_mutex_lock(&h->surf->mu);
+					ext_sc = h->surf->external_swapchain;
+					egfx_mutex_unlock(&h->surf->mu);
+				}
+				int next_w = ext_sc ? cw : rw;
+				int next_h = ext_sc ? ch : rh;
+				if (h->surf) {
+					if (h->wayland && !ext_sc)
+						egfx_core_set_surface_subviewport(h->surf, cw, ch, rx, ry);
+					else
+						egfx_core_set_surface_subviewport(h->surf, 0, 0, 0, 0);
+				}
+				if ((next_w != cur_w || next_h != cur_h || sc != cur_scale)
+				    && h->surf && next_w > 0 && next_h > 0) {
+					egfx_mutex_lock(&h->surf->mu);
+					h->surf->phys_w = next_w;
+					h->surf->phys_h = next_h;
+					h->surf->scale = (double) sc;
+					egfx_mutex_unlock(&h->surf->mu);
+					egfx_core_resize_surface(h->surf, next_w, next_h, (double) sc);
+				}
+				cur_w = next_w;
+				cur_h = next_h;
+				cur_scale = sc;
 			}
-			int next_w = ext_sc ? cw : rw;
-			int next_h = ext_sc ? ch : rh;
-			if (h->surf) {
-				if (h->wayland && !ext_sc)
-					egfx_core_set_surface_subviewport(h->surf, cw, ch, rx, ry);
-				else
-					egfx_core_set_surface_subviewport(h->surf, 0, 0, 0, 0);
-			}
-			if ((next_w != cur_w || next_h != cur_h || sc != cur_scale)
-			    && h->surf && next_w > 0 && next_h > 0) {
-				egfx_mutex_lock(&h->surf->mu);
-				h->surf->phys_w = next_w;
-				h->surf->phys_h = next_h;
-				h->surf->scale = (double) sc;
-				egfx_mutex_unlock(&h->surf->mu);
-				egfx_core_resize_surface(h->surf, next_w, next_h, (double) sc);
-			}
-			cur_w = next_w;
-			cur_h = next_h;
-			cur_scale = sc;
 		}
 
 		lx_drain_x11_events(h, pmode, kmode, cur_scale);
@@ -2858,6 +2862,7 @@ lx_gtk_win_destroyed_cb (void *widget, void *data)
 	h->gtk_win = NULL;
 	h->gtk_parent_fixed = NULL;
 	h->gtk_win_destroy_id = 0;
+	egfx_host_fsm_invalidate_parent(&h->fsm);
 }
 
 static void
@@ -2950,6 +2955,7 @@ egfx_host_create (egfx_surface_t *surf)
 		h->native_container = true;
 		h->gtk_scale = 1;
 		h->wake_fd = -1;
+		egfx_host_fsm_init(&h->fsm);
 		surf->host = h;
 		atomic_init(&h->destroyed, 0);
 		atomic_init(&h->visible, 0);
@@ -3009,6 +3015,7 @@ egfx_host_create (egfx_surface_t *surf)
 	h->wl_scale = 1;
 	h->want_scale = 1;
 	h->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	egfx_host_fsm_init(&h->fsm);
 	atomic_init(&h->destroyed, 0);
 	atomic_init(&h->visible, 0);
 	atomic_init(&h->dirty, 0);
@@ -3383,6 +3390,29 @@ lx_gtk_get_container_layer (void *fixed, int z_index)
 	return tier ? tier : root;
 }
 
+static void
+lx_gtk_queue_subtree_refresh (void *widget, int depth)
+{
+	if (!widget || depth > 8)
+		return;
+	if (g_lx.gtk_widget_queue_resize)
+		g_lx.gtk_widget_queue_resize(widget);
+	if (g_lx.gtk_widget_queue_draw)
+		g_lx.gtk_widget_queue_draw(widget);
+	if (!g_lx.gtk_container_get_type || !g_lx.g_type_check_instance_is_a
+	    || !g_lx.gtk_container_get_children || !g_lx.g_list_free)
+		return;
+	if (!g_lx.g_type_check_instance_is_a(widget, g_lx.gtk_container_get_type()))
+		return;
+	GList *kids = g_lx.gtk_container_get_children(widget);
+	for (GList *it = kids; it; it = it->next) {
+		if (it->data)
+			lx_gtk_queue_subtree_refresh(it->data, depth + 1);
+	}
+	if (kids)
+		g_lx.g_list_free(kids);
+}
+
 static int
 lx_gtk_post_map_refresh_cb (void *data)
 {
@@ -3396,65 +3426,86 @@ lx_gtk_post_map_refresh_cb (void *data)
 	void *host_w = lx_gtk_host_widget(h);
 	if (!host_w)
 		return 0;
-	if (h->gtk_remap_nudge) {
-		h->gtk_remap_nudge = false;
-		if (g_lx.gtk_widget_set_size_request && h->gtk_w > 0 && h->gtk_h > 0)
-			g_lx.gtk_widget_set_size_request(host_w, h->gtk_w, h->gtk_h);
+	bool was_nudged = h->gtk_remap_nudge;
+	h->gtk_remap_nudge = false;
+	if (was_nudged && g_lx.gtk_widget_set_size_request && h->gtk_w > 0 && h->gtk_h > 0) {
+		g_lx.gtk_widget_set_size_request(host_w, h->gtk_w, h->gtk_h);
+		if (h->gtk_box && h->gtk_box != host_w)
+			g_lx.gtk_widget_set_size_request(h->gtk_box, h->gtk_w, h->gtk_h);
 	}
 	void *layer = g_lx.gtk_widget_get_parent ? g_lx.gtk_widget_get_parent(host_w) : NULL;
 	if (layer && g_lx.gtk_widget_queue_resize)
 		g_lx.gtk_widget_queue_resize(layer);
-	if (g_lx.gtk_widget_queue_resize)
-		g_lx.gtk_widget_queue_resize(host_w);
-	if (g_lx.gtk_widget_queue_draw)
-		g_lx.gtk_widget_queue_draw(host_w);
+	lx_gtk_queue_subtree_refresh(host_w, 0);
 	if (h->gtk_parent_fixed)
 		lx_gtk_apply_container_occlusion(
 			h, h->gtk_parent_fixed, h->gtk_w, h->gtk_h,
 			h->last_holes, h->last_hole_count, true);
+	if (was_nudged && h->surf && h->gtk_w > 0 && h->gtk_h > 0) {
+		int sc = h->gtk_scale > 0 ? h->gtk_scale : 1;
+		int pw = h->gtk_w * sc;
+		int ph = h->gtk_h * sc;
+		egfx_mutex_lock(&h->surf->mu);
+		h->surf->phys_w = pw;
+		h->surf->phys_h = ph;
+		h->surf->scale = (double) sc;
+		egfx_mutex_unlock(&h->surf->mu);
+		egfx_core_resize_surface(h->surf, pw, ph, (double) sc);
+	}
 	return 0; /* G_SOURCE_REMOVE */
 }
 
+void
+egfx_host_notify_frame_focus (egfx_host_t *h, bool focused)
+{
+	(void) h;
+	(void) focused;
+}
+
 bool
-egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
-                     double outer_left, double outer_top,
-                     double content_w, double content_h, bool is_child,
+egfx_host_configure (egfx_host_t *h,
+                     const egfx_host_target_t *target,
                      const egfx_surface_config_t *cfg)
 {
-	if (!h || !cfg || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+	if (!h || !target || !cfg || atomic_load_explicit(&h->destroyed, memory_order_acquire))
 		return false;
 
-	double x = cfg->x, y = cfg->y, w = cfg->w, hh = cfg->h;
-	double cx = (cfg->clip_w > 0 && cfg->clip_h > 0) ? cfg->clip_x : x;
-	double cy = (cfg->clip_w > 0 && cfg->clip_h > 0) ? cfg->clip_y : y;
-	double cw = (cfg->clip_w > 0 && cfg->clip_h > 0) ? cfg->clip_w : w;
-	double ch = (cfg->clip_w > 0 && cfg->clip_h > 0) ? cfg->clip_h : hh;
-	double vx1 = fmax(x, cx), vy1 = fmax(y, cy);
-	double vx2 = fmin(x + w, cx + cw), vy2 = fmin(y + hh, cy + ch);
-	double vw = vx2 - vx1, vh = vy2 - vy1;
-	bool vis = cfg->visible && vw >= 1.0 && vh >= 1.0;
+	egfx_host_plan_t plan;
 
 	if (h->native_container) {
 		void *host_w = lx_gtk_host_widget(h);
 		if (!h->gtk_box || !host_w)
 			return false;
+		/* GTK3 native containers always mount inside the top-level GtkWindow's
+		   EmacsFixed, so child-frame containers shift by `(rel_x, rel_y)'. */
+		egfx_host_resolved_target_t rt;
+		egfx_host_resolve_target(target, true, true, &rt);
+		bool vis = egfx_host_fsm_want_mapped(cfg, rt.offset_x, rt.offset_y);
 		if (!vis) {
+			egfx_host_fsm_evaluate(
+				&h->fsm, cfg, rt.offset_x, rt.offset_y,
+				h->fsm.parent_token, h->fsm.scale_x, h->fsm.scale_y, &plan);
 			if (h->gtk_remap_idle_id && g_lx.g_source_remove) {
 				g_lx.g_source_remove(h->gtk_remap_idle_id);
 				h->gtk_remap_idle_id = 0;
 			}
 			h->gtk_remap_nudge = false;
+			bool was_shown = (atomic_load_explicit(&h->visible, memory_order_acquire) != 0)
+				|| (!g_lx.gtk_widget_get_visible || g_lx.gtk_widget_get_visible(host_w));
 			atomic_store_explicit(&h->visible, 0, memory_order_release);
 			h->last_hole_count = 0;
 			lx_gtk_restore_emacs_focus(h);
-			if (g_lx_sync_batch_depth > 0)
-				lx_batch_queue_hide(h);
-			else
-				g_lx.gtk_widget_hide(host_w);
+			if (was_shown) {
+				if (g_lx_sync_batch_depth > 0)
+					lx_batch_queue_hide(h);
+				else
+					g_lx.gtk_widget_hide(host_w);
+			}
+			egfx_host_fsm_commit(&h->fsm, &plan);
 			return true;
 		}
 		lx_batch_cancel_hide(h);
-		void *gw = lx_find_gtk_win(title_hint, content_w, content_h);
+		void *gw = lx_find_gtk_win(rt.lookup_title, rt.lookup_content_w, rt.lookup_content_h);
 		void *fixed = gw ? lx_find_gtk_fixed(gw) : NULL;
 		if (!gw || !fixed)
 			return false;
@@ -3462,16 +3513,24 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		void *gs = lx_gtk_get_surface(gw);
 		int sc = gs ? lx_gtk_surface_get_scale(gs) : 1;
 		if (sc < 1) sc = 1;
-		int gx = (int) llround(vx1);
-		int gy = (int) llround(vy1);
-		int gwidth = (int) llround(vw);
-		int gheight = (int) llround(vh);
+
+		egfx_host_fsm_evaluate(
+			&h->fsm, cfg, rt.offset_x, rt.offset_y,
+			(uintptr_t) layer, (double) sc, (double) sc, &plan);
+
+		int gx = (int) llround(plan.vx1);
+		int gy = (int) llround(plan.vy1);
+		int gwidth = (int) llround(plan.vw);
+		int gheight = (int) llround(plan.vh);
 		if (gwidth < 1) gwidth = 1;
 		if (gheight < 1) gheight = 1;
 
-		bool was_vis = (atomic_load_explicit(&h->visible, memory_order_acquire) != 0)
+		bool was_vis = (plan.prev_state == EGFX_HOST_STATE_MAPPED)
+			&& (atomic_load_explicit(&h->visible, memory_order_acquire) != 0)
 			&& (!g_lx.gtk_widget_get_visible || g_lx.gtk_widget_get_visible(host_w));
-		bool z_changed = !h->gtk_has_z || (h->gtk_z_index != cfg->z_index);
+		bool z_changed = !h->gtk_has_z
+			|| (h->gtk_z_index != cfg->z_index)
+			|| ((plan.dirty & EGFX_HDIRTY_Z) != 0);
 		h->gtk_z_index = cfg->z_index;
 		h->gtk_has_z = true;
 		void *cur_parent = g_lx.gtk_widget_get_parent
@@ -3480,18 +3539,19 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 			if (cur_parent && g_lx.gtk_container_remove)
 				g_lx.gtk_container_remove(cur_parent, host_w);
 			g_lx.gtk_fixed_put(layer, host_w, gx, gy);
-		} else if (gx != h->gtk_x || gy != h->gtk_y) {
+		} else if (gx != h->gtk_x || gy != h->gtk_y || ((plan.dirty & EGFX_HDIRTY_POS) != 0)) {
 			g_lx.gtk_fixed_move(layer, host_w, gx, gy);
 		}
-		bool size_changed = (gwidth != h->gtk_w || gheight != h->gtk_h || sc != h->gtk_scale);
+		bool size_changed = (gwidth != h->gtk_w || gheight != h->gtk_h || sc != h->gtk_scale)
+			|| ((plan.dirty & (EGFX_HDIRTY_SIZE | EGFX_HDIRTY_CLIP)) != 0);
 
-		/* Under Wayland + WebKitGTK, remapping a hidden container whose size
-		   changed while unmapped (e.g. Vertico minibuffer opened then closed)
-		   can leave the WebProcess backing store stuck at the old height.
-		   Map at `gheight - 1' and restore `gheight' on the very next GLib
-		   idle tick so WebKitGTK observes a genuine post-map size-allocate. */
+		/* Under Wayland + WebKitGTK, remapping any hidden container whose size
+		   or parent allocation changed while unmapped (e.g. Vertico minibuffer
+		   opened then closed, `emacs-gfx#14') can leave the WebProcess backing
+		   store stuck at the old height.  Map at `gheight - 1' and restore
+		   `gheight' + recursive subtree resize on the next GLib idle tick so
+		   WebKitGTK always observes a genuine post-map size-allocate. */
 		bool do_post_map_nudge = h->wayland && !was_vis
-			&& (size_changed || cur_parent != layer)
 			&& g_lx.g_idle_add != NULL && gheight > 2;
 		if (h->gtk_remap_idle_id && g_lx.g_source_remove) {
 			g_lx.g_source_remove(h->gtk_remap_idle_id);
@@ -3499,15 +3559,15 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		}
 		h->gtk_remap_nudge = do_post_map_nudge;
 
-		if (do_post_map_nudge)
-			g_lx.gtk_widget_set_size_request(host_w, gwidth, gheight - 1);
-		else if (size_changed || cur_parent != layer)
-			g_lx.gtk_widget_set_size_request(host_w, gwidth, gheight);
+		int req_h = do_post_map_nudge ? (gheight - 1) : gheight;
+		if (do_post_map_nudge || size_changed || cur_parent != layer || !was_vis) {
+			g_lx.gtk_widget_set_size_request(host_w, gwidth, req_h);
+			if (h->gtk_box && h->gtk_box != host_w)
+				g_lx.gtk_widget_set_size_request(h->gtk_box, gwidth, req_h);
+		}
 
-		bool holes_same = (cfg->hole_count == h->last_hole_count)
-			&& (cfg->hole_count == 0
-			    || memcmp(h->last_holes, cfg->holes,
-			              (size_t) cfg->hole_count * sizeof(egfx_rect_t)) == 0);
+		bool holes_same = ((plan.dirty & EGFX_HDIRTY_HOLES) == 0)
+			&& (cfg->hole_count == h->last_hole_count);
 		h->last_hole_count = cfg->hole_count;
 		if (cfg->hole_count > 0)
 			memcpy(h->last_holes, cfg->holes,
@@ -3534,6 +3594,7 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 			lx_gtk_apply_container_occlusion(h, fixed, gwidth, gheight,
 			                                 cfg->holes, cfg->hole_count, need_shape);
 
+		egfx_host_fsm_commit(&h->fsm, &plan);
 		if (h->surf && (size_changed || cur_parent != layer)) {
 			int pw = gwidth * sc;
 			int ph = gheight * sc;
@@ -3547,46 +3608,75 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		return true;
 	}
 
-	Window target_xid = (!h->wayland && window_id > 0 && window_id <= 0xFFFFFFFFULL)
-		? (Window) window_id : 0;
+	/* Linux GPU host (X11, PGTK-on-X11, and Wayland wl_subsurface):
+	   - Wayland (`force_toplevel_container = true') attaches `wl_subsurface'
+	     to the top-level `wl_surface' shifted by `(rt.offset_x, rt.offset_y)'.
+	   - PGTK-on-X11 (`embedded_in_parent = true') attaches X11 `x_clip' to the
+	     top-level `GtkWindow' XID shifted by `(rt.offset_x, rt.offset_y)' plus
+	     `EmacsFixed' origin (`emacs-gfx#15').
+	   - Classic X11 (`embedded_in_parent = false') attaches X11 `x_clip'
+	     directly to the frame's own 32-bit `EmacsFixed' XID at `(0, 0)'. */
+	egfx_host_resolved_target_t rt;
+	egfx_host_resolve_target(target, true, h->wayland, &rt);
+
+	if (!egfx_host_fsm_want_mapped(cfg, rt.offset_x, rt.offset_y)) {
+		egfx_host_fsm_evaluate(
+			&h->fsm, cfg, rt.offset_x, rt.offset_y,
+			h->fsm.parent_token, h->fsm.scale_x, h->fsm.scale_y, &plan);
+		h->last_pointer_mode = cfg->pointer_mode;
+		h->last_keyboard_mode = cfg->keyboard_mode;
+		h->last_pacing = cfg->pacing;
+		h->last_fps = cfg->max_fps;
+		if (plan.dirty == EGFX_HDIRTY_NONE && !h->last_vis)
+			return true;
+
+		bool was_vis = h->last_vis;
+		h->last_vis = false;
+		if (h->wayland) {
+			lx_wl_apply_input_region(
+				h, false, 0, 0, cfg->pointer_mode, 0.0, NULL, 0);
+			if (was_vis)
+				lx_wl_restack_parent(h->wl_parent, h->wl_dpy);
+			else if (h->wl_dpy)
+				g_lx.wl_display_flush(h->wl_dpy);
+		}
+		egfx_host_fsm_commit(&h->fsm, &plan);
+		atomic_store_explicit(&h->visible, 0, memory_order_release);
+		pthread_mutex_lock(&h->mu);
+		h->want_vis = false;
+		h->want_pointer_mode = cfg->pointer_mode;
+		h->want_keyboard_mode = cfg->keyboard_mode;
+		h->want_pacing = cfg->pacing;
+		h->want_fps = cfg->max_fps;
+		h->geom_dirty = true;
+		lx_wake_thread(h);
+		pthread_mutex_unlock(&h->mu);
+		return true;
+	}
+
+	Window explicit_xid = (!h->wayland
+	                       && rt.lookup_window_id > 0
+	                       && rt.lookup_window_id <= 0xFFFFFFFFULL)
+		? (Window) rt.lookup_window_id : 0;
+	Window target_xid = explicit_xid;
 	int sc = 1;
-	int32_t wl_x = 0, wl_y = 0, wl_x2 = 0, wl_y2 = 0;
-	int32_t wl_pos_x = 0, wl_pos_y = 0;
-	int32_t wl_lw = 0, wl_lh = 0;
+	int32_t fixed_ox = 0, fixed_oy = 0;
 	struct wl_proxy *target_wl_parent = h->wl_parent;
 	void *wl_gw = NULL;
-	int wl_eff_z = (is_child ? 1000000 : 0) + cfg->z_index;
-	int32_t card_x = (int32_t) llround(x);
-	int32_t card_y = (int32_t) llround(y);
-	int32_t card_w = (int32_t) llround(w);
-	int32_t card_h = (int32_t) llround(hh);
-	if (card_w < 1) card_w = 1;
-	if (card_h < 1) card_h = 1;
-	if (h->wayland) {
-		int32_t clip_x1 = (cfg->clip_w > 0 && cfg->clip_h > 0)
-			? (int32_t) llround(cx) : card_x;
-		int32_t clip_y1 = (cfg->clip_w > 0 && cfg->clip_h > 0)
-			? (int32_t) llround(cy) : card_y;
-		int32_t clip_x2 = (cfg->clip_w > 0 && cfg->clip_h > 0)
-			? (int32_t) llround(cx + cw) : (card_x + card_w);
-		int32_t clip_y2 = (cfg->clip_w > 0 && cfg->clip_h > 0)
-			? (int32_t) llround(cy + ch) : (card_y + card_h);
-		wl_x  = card_x > clip_x1 ? card_x : clip_x1;
-		wl_y  = card_y > clip_y1 ? card_y : clip_y1;
-		wl_x2 = (card_x + card_w) < clip_x2 ? (card_x + card_w) : clip_x2;
-		wl_y2 = (card_y + card_h) < clip_y2 ? (card_y + card_h) : clip_y2;
-		wl_lw = wl_x2 - wl_x;
-		wl_lh = wl_y2 - wl_y;
-		if (wl_lw <= 0 || wl_lh <= 0)
-			vis = false;
-	}
+	int wl_eff_z = (target->is_child ? 1000000 : 0) + cfg->z_index;
+
 	if (!h->wayland) {
-		void *gw = lx_find_gtk_win(title_hint, content_w, content_h);
+		void *gw = lx_find_gtk_win(rt.lookup_title, rt.lookup_content_w, rt.lookup_content_h);
 		void *gs = lx_gtk_get_surface(gw);
 		if (gs) {
-			if (!target_xid)
-				target_xid = lx_gtk_surface_get_xid(gs);
 			sc = lx_gtk_surface_get_scale(gs);
+			if (!target_xid) {
+				target_xid = lx_gtk_surface_get_xid(gs);
+				/* `target_xid' is the outer GtkWindow X11 surface (e.g.
+				   `emacs-pgtk' running on X11/XWayland), so shift by
+				   `EmacsFixed''s origin inside `GtkWindow' (`menubar'/`toolbar'). */
+				lx_wl_fixed_origin(gw, &fixed_ox, &fixed_oy);
+			}
 		} else {
 			const char *gsc = getenv("GDK_SCALE");
 			if (gsc && gsc[0]) {
@@ -3594,71 +3684,84 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 				if (v >= 1 && v <= 4) sc = v;
 			}
 		}
-	} else if (vis) {
-		wl_gw = lx_find_gtk_win(title_hint, content_w, content_h);
+		if (!target_xid)
+			return false;
+	} else {
+		wl_gw = lx_find_gtk_win(rt.lookup_title, rt.lookup_content_w, rt.lookup_content_h);
 		void *gs = lx_gtk_get_surface(wl_gw);
 		struct wl_proxy *wp = lx_gtk_surface_get_wl_surface(gs);
 		if (wp)
 			target_wl_parent = wp;
+		if (!target_wl_parent)
+			return false;
 		if (gs && h->wl_compositor_version >= 3)
 			sc = lx_gtk_surface_get_scale(gs);
-		int32_t org_x = 0, org_y = 0;
-		lx_wl_fixed_origin(wl_gw, &org_x, &org_y);
-		int32_t child_ox = is_child ? (int32_t) llround(outer_left) : 0;
-		int32_t child_oy = is_child ? (int32_t) llround(outer_top)  : 0;
-		wl_pos_x = org_x + child_ox + wl_x;
-		wl_pos_y = org_y + child_oy + wl_y;
+		lx_wl_fixed_origin(wl_gw, &fixed_ox, &fixed_oy);
 	}
 	if (sc < 1) sc = 1;
 
-	int n_cx = h->wayland ? (int) wl_x * sc : (int) llround(vx1 * sc);
-	int n_cy = h->wayland ? (int) wl_y * sc : (int) llround(vy1 * sc);
-	int n_cw = h->wayland ? (int) wl_lw * sc
-	                      : (int) llround(vw * sc);
-	int n_ch = h->wayland ? (int) wl_lh * sc
-	                      : (int) llround(vh * sc);
-	int n_rx = h->wayland ? (int) (card_x - wl_x) * sc
-	                      : (int) llround((x - vx1) * sc);
-	int n_ry = h->wayland ? (int) (card_y - wl_y) * sc
-	                      : (int) llround((y - vy1) * sc);
-	int n_w  = h->wayland ? (int) card_w * sc : (int) llround(w * sc);
-	int n_h  = h->wayland ? (int) card_h * sc : (int) llround(hh * sc);
+	double eff_off_x = rt.offset_x + (h->wayland ? 0.0 : (double) fixed_ox);
+	double eff_off_y = rt.offset_y + (h->wayland ? 0.0 : (double) fixed_oy);
+	uintptr_t parent_tok = h->wayland ? (uintptr_t) target_wl_parent : (uintptr_t) target_xid;
+
+	egfx_host_fsm_evaluate(
+		&h->fsm, cfg, eff_off_x, eff_off_y,
+		parent_tok, (double) sc, (double) sc, &plan);
+	if (!plan.want_mapped)
+		return true;
+
+	int32_t card_x = (int32_t) llround(plan.x);
+	int32_t card_y = (int32_t) llround(plan.y);
+	int32_t card_w = (int32_t) llround(plan.w);
+	int32_t card_h = (int32_t) llround(plan.h);
+	if (card_w < 1) card_w = 1;
+	if (card_h < 1) card_h = 1;
+
+	int32_t wl_x = 0, wl_y = 0, wl_lw = 0, wl_lh = 0;
+	int32_t wl_pos_x = 0, wl_pos_y = 0;
+	if (h->wayland) {
+		int32_t clip_x1 = (int32_t) llround(plan.cx);
+		int32_t clip_y1 = (int32_t) llround(plan.cy);
+		int32_t clip_x2 = (int32_t) llround(plan.cx + plan.cw);
+		int32_t clip_y2 = (int32_t) llround(plan.cy + plan.ch);
+		wl_x = card_x > clip_x1 ? card_x : clip_x1;
+		wl_y = card_y > clip_y1 ? card_y : clip_y1;
+		int32_t wl_x2 = (card_x + card_w) < clip_x2 ? (card_x + card_w) : clip_x2;
+		int32_t wl_y2 = (card_y + card_h) < clip_y2 ? (card_y + card_h) : clip_y2;
+		wl_lw = wl_x2 - wl_x;
+		wl_lh = wl_y2 - wl_y;
+		if (wl_lw <= 0 || wl_lh <= 0)
+			return true;
+		wl_pos_x = fixed_ox + wl_x;
+		wl_pos_y = fixed_oy + wl_y;
+	}
+
+	int n_cx = h->wayland ? (int) wl_x * sc : plan.phys_vx;
+	int n_cy = h->wayland ? (int) wl_y * sc : plan.phys_vy;
+	int n_cw = h->wayland ? (int) wl_lw * sc : plan.phys_vw;
+	int n_ch = h->wayland ? (int) wl_lh * sc : plan.phys_vh;
+	int n_rx = h->wayland ? (int) (card_x - wl_x) * sc : plan.phys_rel_x;
+	int n_ry = h->wayland ? (int) (card_y - wl_y) * sc : plan.phys_rel_y;
+	int n_w  = h->wayland ? (int) card_w * sc : plan.phys_w;
+	int n_h  = h->wayland ? (int) card_h * sc : plan.phys_h;
 	if (n_w < sc) n_w = sc;
 	if (n_h < sc) n_h = sc;
 
-	bool holes_same = (cfg->hole_count == h->last_hole_count)
-		&& (cfg->hole_count == 0
-		    || memcmp(h->last_holes, cfg->holes,
-		              (size_t) cfg->hole_count * sizeof(egfx_rect_t)) == 0);
-	bool cfg_same = h->has_last_cfg
-		&& h->last_vis == vis
-		&& h->last_x_parent == target_xid
-		&& h->last_cx == n_cx && h->last_cy == n_cy
-		&& h->last_cw == n_cw && h->last_ch == n_ch
-		&& h->last_rx == n_rx && h->last_ry == n_ry
-		&& h->last_w == n_w && h->last_h == n_h
-		&& h->last_scale == sc
-		&& (!h->wayland || (h->last_wl_x == wl_pos_x
-		                    && h->last_wl_y == wl_pos_y
-		                    && h->last_wl_lw == wl_lw
-		                    && h->last_wl_lh == wl_lh
-		                    && h->last_wl_parent == target_wl_parent
-		                    && h->last_wl_eff_z == wl_eff_z
-		                    && h->last_right_hit_inset == cfg->right_hit_inset))
-		&& h->last_pointer_mode == cfg->pointer_mode
-		&& h->last_keyboard_mode == cfg->keyboard_mode
-		&& h->last_pacing == cfg->pacing
-		&& h->last_fps == cfg->max_fps
-		&& h->last_corner_radius == cfg->corner_radius
-		&& holes_same;
-	if (cfg_same)
+	bool wl_extra_same = !h->wayland
+		|| (h->last_wl_x == wl_pos_x
+		    && h->last_wl_y == wl_pos_y
+		    && h->last_wl_lw == wl_lw
+		    && h->last_wl_lh == wl_lh
+		    && h->last_wl_parent == target_wl_parent
+		    && h->last_wl_eff_z == wl_eff_z);
+	if (plan.dirty == EGFX_HDIRTY_NONE && h->last_vis && wl_extra_same)
 		return true;
 
 	bool wl_parent_changed = false;
 	bool wl_stack_dirty = false;
 	bool wl_region_dirty = false;
 	if (h->wayland) {
-		if (vis && target_wl_parent && target_wl_parent != h->wl_parent && h->wl_subcomp) {
+		if (target_wl_parent && target_wl_parent != h->wl_parent && h->wl_subcomp) {
 			if (h->wl_subsurf) {
 				lx_wl_destroy_req(h->wl_subsurf, 0);
 				h->wl_subsurf = NULL;
@@ -3670,33 +3773,35 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 			wl_parent_changed = true;
 			wl_stack_dirty = true;
 		}
-		if (!h->has_last_cfg || h->last_vis != vis || h->last_wl_eff_z != wl_eff_z)
+		if ((plan.dirty & (EGFX_HDIRTY_VISIBILITY | EGFX_HDIRTY_Z | EGFX_HDIRTY_PARENT)) != 0
+		    || !h->last_vis || h->last_wl_eff_z != wl_eff_z)
 			wl_stack_dirty = true;
-		if (!h->has_last_cfg || h->last_vis != vis
+		if ((plan.dirty & (EGFX_HDIRTY_VISIBILITY | EGFX_HDIRTY_CLIP
+		                   | EGFX_HDIRTY_INPUT | EGFX_HDIRTY_HOLES)) != 0
+		    || !h->last_vis
 		    || h->last_wl_lw != wl_lw || h->last_wl_lh != wl_lh
-		    || h->last_pointer_mode != cfg->pointer_mode
-		    || h->last_right_hit_inset != cfg->right_hit_inset
-		    || !holes_same)
+		    || h->last_right_hit_inset != cfg->right_hit_inset)
 			wl_region_dirty = true;
 
-		if (vis && h->wl_subsurf
-		    && (wl_parent_changed || !h->has_last_cfg || !h->last_vis
+		if (h->wl_subsurf
+		    && (wl_parent_changed || !h->last_vis
+		        || ((plan.dirty & (EGFX_HDIRTY_POS | EGFX_HDIRTY_VISIBILITY)) != 0)
 		        || h->last_wl_x != wl_pos_x || h->last_wl_y != wl_pos_y)) {
 			lx_wl_set_position(h->wl_subsurf, wl_pos_x, wl_pos_y);
 		}
 		if (wl_region_dirty) {
 			lx_wl_apply_input_region(
-				h, vis, wl_lw, wl_lh, cfg->pointer_mode,
+				h, true, wl_lw, wl_lh, cfg->pointer_mode,
 				cfg->right_hit_inset, cfg->holes, cfg->hole_count);
 		}
-		if (vis && wl_gw && cfg->pointer_mode == EGFX_POINTER_HOVER)
+		if (wl_gw && cfg->pointer_mode == EGFX_POINTER_HOVER)
 			lx_wl_ensure_hover_observer(wl_gw);
 		h->wl_sub_ox = (double) (wl_x - card_x);
 		h->wl_sub_oy = (double) (wl_y - card_y);
 	}
 
 	h->has_last_cfg = true;
-	h->last_vis = vis;
+	h->last_vis = true;
 	h->last_x_parent = target_xid;
 	h->last_cx = n_cx; h->last_cy = n_cy;
 	h->last_cw = n_cw; h->last_ch = n_ch;
@@ -3720,7 +3825,7 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 	if (h->wayland) {
 		if (wl_stack_dirty)
 			lx_wl_restack_parent(h->wl_parent, h->wl_dpy);
-		else if (vis && h->wl_parent) {
+		else if (h->wl_parent) {
 			lx_wl_void0(h->wl_parent, 6);
 			g_lx.wl_display_flush(h->wl_dpy);
 		} else if (wl_region_dirty && h->wl_dpy) {
@@ -3728,9 +3833,10 @@ egfx_host_configure (egfx_host_t *h, uint64_t window_id, const char *title_hint,
 		}
 	}
 
-	atomic_store_explicit(&h->visible, vis ? 1 : 0, memory_order_release);
+	egfx_host_fsm_commit(&h->fsm, &plan);
+	atomic_store_explicit(&h->visible, 1, memory_order_release);
 	pthread_mutex_lock(&h->mu);
-	h->want_vis = vis;
+	h->want_vis = true;
 	h->want_x_parent = target_xid;
 	h->want_cx = n_cx; h->want_cy = n_cy;
 	h->want_cw = n_cw; h->want_ch = n_ch;

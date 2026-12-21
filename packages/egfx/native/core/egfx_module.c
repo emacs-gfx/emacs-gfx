@@ -25,6 +25,7 @@
 #include <emacs-module.h>
 
 #include "egfx_internal.h"
+#include "egfx_host_fsm.h"
 #include "egfx_gamepad.h"
 
 #include <math.h>
@@ -1511,11 +1512,31 @@ f_sync_batch_end (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data
 	return e_sym(env, "t");
 }
 
+static uint64_t
+e_extract_wid (emacs_env *env, emacs_value val)
+{
+	if (!env->is_not_nil(env, val))
+		return 0;
+	emacs_value wty = env->type_of(env, val);
+	if (env->eq(env, wty, g_syms.Qinteger))
+		return (uint64_t) env->extract_integer(env, val);
+	if (env->eq(env, wty, g_syms.Qstring)) {
+		char *ws = e_copy_str(env, val, NULL);
+		if (ws) {
+			uint64_t parsed = (uint64_t) strtoull(ws, NULL, 0);
+			free(ws);
+			return parsed;
+		}
+	}
+	return 0;
+}
+
 /* (egfx--native-surface-configure
      HANDLE WID TITLE OUTER-X OUTER-Y CONTENT-W CONTENT-H IS-CHILD
      X Y W H CLIP-X CLIP-Y CLIP-W CLIP-H VISIBLE
      TRANSPARENT OPACITY CORNER Z-INDEX POINTER-MODE KEYBOARD-MODE
-     PACING FPS BG-R BG-G BG-B BG-A HOLES [FIT-MODE FILTER-MODE]) */
+     PACING FPS BG-R BG-G BG-B BG-A HOLES [FIT-MODE FILTER-MODE
+     RIGHT-HIT-INSET GAMEPAD-ENABLED TARGET-VEC]) */
 static emacs_value
 f_surface_configure (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 {
@@ -1526,29 +1547,51 @@ f_surface_configure (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *d
 	if (!s || !s->host)
 		return e_sym(env, "nil");
 
-	uint64_t wid = 0;
-	if (env->is_not_nil(env, args[1])) {
-		emacs_value wty = env->type_of(env, args[1]);
-		if (env->eq(env, wty, g_syms.Qinteger)) {
-			wid = (uint64_t) env->extract_integer(env, args[1]);
-		} else if (env->eq(env, wty, g_syms.Qstring)) {
-			char *ws = e_copy_str(env, args[1], NULL);
-			if (ws) {
-				wid = (uint64_t) strtoull(ws, NULL, 0);
-				free(ws);
-			}
-		}
-	}
+	uint64_t wid = e_extract_wid(env, args[1]);
 	char *title = e_copy_str(env, args[2], NULL);
+	char *top_title = NULL;
 	double outer_x   = e_num(env, args[3]);
 	double outer_y   = e_num(env, args[4]);
 	double content_w = e_num(env, args[5]);
 	double content_h = e_num(env, args[6]);
 	bool is_child    = env->is_not_nil(env, args[7]);
 
+	egfx_host_target_t target;
+	memset(&target, 0, sizeof target);
+	target.window_id          = wid;
+	target.title_hint         = title;
+	target.outer_left         = outer_x;
+	target.outer_top          = outer_y;
+	target.content_w          = content_w;
+	target.content_h          = content_h;
+	target.is_child           = is_child;
+	target.embedded_in_parent = is_child && (wid == 0 || wid > 0xFFFFFFFFULL);
+	target.rel_x              = target.embedded_in_parent ? outer_x : 0.0;
+	target.rel_y              = target.embedded_in_parent ? outer_y : 0.0;
+	target.top_window_id      = wid;
+	target.top_title_hint     = title;
+	target.top_content_w      = content_w;
+	target.top_content_h      = content_h;
+
+	if (nargs >= 35 && env->is_not_nil(env, args[34])) {
+		emacs_value tv = args[34];
+		if (env->eq(env, env->type_of(env, tv), g_syms.Qvector)
+		    && env->vec_size(env, tv) >= 7) {
+			target.embedded_in_parent = env->is_not_nil(env, env->vec_get(env, tv, 0));
+			target.rel_x              = e_num(env, env->vec_get(env, tv, 1));
+			target.rel_y              = e_num(env, env->vec_get(env, tv, 2));
+			target.top_window_id      = e_extract_wid(env, env->vec_get(env, tv, 3));
+			top_title                 = e_copy_str(env, env->vec_get(env, tv, 4), NULL);
+			target.top_title_hint     = top_title ? top_title : title;
+			target.top_content_w      = e_num(env, env->vec_get(env, tv, 5));
+			target.top_content_h      = e_num(env, env->vec_get(env, tv, 6));
+		}
+	}
+
 	egfx_mutex_lock(&s->mu);
-	egfx_surface_config_t cfg = s->cfg;
+	egfx_surface_config_t prev_cfg = s->cfg;
 	egfx_mutex_unlock(&s->mu);
+	egfx_surface_config_t cfg = prev_cfg;
 
 	/* Parse all Lisp arguments outside s->mu so the render thread never stalls
 	   waiting on Elisp funcalls. */
@@ -1607,24 +1650,34 @@ f_surface_configure (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *d
 	if (nargs >= 34)
 		cfg.gamepad_enabled = env->is_not_nil(env, args[33]);
 	if (env->non_local_exit_check(env) != emacs_funcall_exit_return) {
+		free(top_title);
 		free(title);
 		return g_syms.Qnil;
 	}
 	egfx_mutex_lock(&s->mu);
-	bool present_changed = (s->cfg.fit_mode != cfg.fit_mode
-	                        || s->cfg.filter_mode != cfg.filter_mode);
-	s->cfg = cfg;
+	prev_cfg = s->cfg;
+	egfx_surface_config_t merged = egfx_host_fsm_merge_config(&prev_cfg, &cfg);
+	bool present_changed = (prev_cfg.fit_mode != merged.fit_mode
+	                        || prev_cfg.filter_mode != merged.filter_mode);
+	s->cfg = merged;
 	egfx_host_t *h = s->host;
 	egfx_mutex_unlock(&s->mu);
 
 	bool was_vis = atomic_load_explicit(&s->visible, memory_order_acquire) != 0;
-	bool ok = h && egfx_host_configure(h, wid, title, outer_x, outer_y,
-	                                   content_w, content_h, is_child, &cfg);
-	bool now_vis = ok && cfg.visible;
+	bool ok = h && egfx_host_configure(h, &target, &merged);
+	if (!ok) {
+		/* Atomic rollback: never leave corrupted geometry on `s->cfg' when OS
+		   window attachment or host configuration fails. */
+		egfx_mutex_lock(&s->mu);
+		s->cfg = prev_cfg;
+		egfx_mutex_unlock(&s->mu);
+	}
+	bool now_vis = ok && merged.visible;
 	atomic_store_explicit(&s->visible, now_vis ? 1 : 0, memory_order_release);
 	egfx_gamepad_update_surface(s, now_vis && !was_vis);
 	if (ok && present_changed)
 		egfx_host_request_redraw(h);
+	free(top_title);
 	free(title);
 	return ok ? g_syms.Qt : g_syms.Qnil;
 }
@@ -2010,6 +2063,30 @@ f_surface_set_focus (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *d
 }
 
 static emacs_value
+f_notify_frame_focus (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) data;
+	if (nargs < 1)
+		return g_syms.Qnil;
+	egfx_surface_t *s = e_get_surf(env, args[0]);
+	if (!s || !s->host || atomic_load_explicit(&s->destroyed, memory_order_acquire))
+		return g_syms.Qnil;
+	bool focused = (nargs < 2) ? true : env->is_not_nil(env, args[1]);
+	egfx_host_notify_frame_focus(s->host, focused);
+	return g_syms.Qt;
+}
+
+static emacs_value
+f_host_fsm_selftest (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) nargs; (void) args; (void) data;
+	const char *err = egfx_host_fsm_selftest();
+	if (!err)
+		return g_syms.Qt;
+	return e_cons(env, g_syms.Qnil, e_str(env, err));
+}
+
+static emacs_value
 f_encode_tiff (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 {
 	(void) data;
@@ -2065,7 +2142,7 @@ emacs_module_init (struct emacs_runtime *runtime)
 		{ "egfx--native-offscreen-create",        1, 2,  f_offscreen_create },
 		{ "egfx--native-sync-batch-begin",       0, 0,  f_sync_batch_begin },
 		{ "egfx--native-sync-batch-end",         0, 0,  f_sync_batch_end },
-		{ "egfx--native-surface-configure",     17, 34, f_surface_configure },
+		{ "egfx--native-surface-configure",     17, 35, f_surface_configure },
 		{ "egfx--native-surface-set-provider",  2, 3,  f_surface_set_provider },
 		{ "egfx--native-surface-call",          2, 18, f_surface_call },
 		{ "egfx--native-surface-invalidate",    1, 1,  f_surface_invalidate },
@@ -2075,6 +2152,8 @@ emacs_module_init (struct emacs_runtime *runtime)
 		{ "egfx--native-surface-frame-count",   1, 1,  f_surface_frame_count },
 		{ "egfx--native-surface-set-cursor",    2, 2,  f_surface_set_cursor },
 		{ "egfx--native-surface-set-focus",     1, 2,  f_surface_set_focus },
+		{ "egfx--native-notify-frame-focus",    1, 2,  f_notify_frame_focus },
+		{ "egfx--native-host-fsm-selftest",     0, 0,  f_host_fsm_selftest },
 		{ "egfx--native-surface-destroy",       1, 1,  f_surface_destroy },
 		{ "egfx--native-measure-text",          2, 4,  f_measure_text },
 		{ "egfx--native-canvas-blit",           4, 4,  f_canvas_blit },

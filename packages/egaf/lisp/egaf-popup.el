@@ -590,14 +590,14 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
       (when input-id
         (ignore-errors (egaf-focus app input-id)))
       (if (and (egaf-popup-frame popup) (frame-live-p (egaf-popup-frame popup)))
-          (progn
+          (egfx-with-sync-inhibited
             (egaf--popup-position-frame popup win)
+            (egaf-refresh app)
             (unless (frame-visible-p (egaf-popup-frame popup))
               (make-frame-visible (egaf-popup-frame popup)))
             (select-frame parent)
             (when (window-live-p win)
               (select-window win))
-            (egaf-refresh app)
             (when (fboundp 'egfx-refresh)
               (egfx-refresh)))
         ;; Mock / headless resize synchronization.
@@ -621,11 +621,11 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
       (setf (egaf-popup-placement popup) placement))
     (when (egaf-popup-live-p popup)
       (if (and (egaf-popup-frame popup) (frame-live-p (egaf-popup-frame popup)))
-          (progn
+          (egfx-with-sync-inhibited
             (egaf--popup-position-frame popup anchor-window)
+            (egaf-refresh (egaf-popup-app popup))
             (when (fboundp 'egfx-refresh)
-              (egfx-refresh))
-            (egaf-refresh (egaf-popup-app popup)))
+              (egfx-refresh)))
         (let* ((app (egaf-popup-app popup))
                (cv (egaf-canvas-of app))
                (sc (egaf-ui-scale (egaf-popup-parent-frame popup))))
@@ -652,18 +652,19 @@ When ABORT is non-nil, pass non-nil ABORT to POPUP's `:on-close' callback."
             (egaf-popup-emulation-map popup) nil)
       (setq egaf--popup-stack (delq popup egaf--popup-stack))
       (egaf--popup-sync-emulation)
-      (when (and (framep frame) (frame-live-p frame) (frame-visible-p frame))
-        (make-frame-invisible frame t))
-      (when was-open
-        (egaf--popup-dismiss-tooltip t)
-        (when (and (null egaf--popup-stack) (framep parent) (frame-live-p parent))
-          (select-frame parent)
-          (when (window-live-p sw)
-            (select-window sw)))
-        (when (fboundp 'egfx-refresh)
-          (egfx-refresh))
-        (when (functionp cb)
-          (funcall cb popup abort)))))
+      (egfx-with-sync-inhibited
+        (when (and (framep frame) (frame-live-p frame) (frame-visible-p frame))
+          (make-frame-invisible frame t))
+        (when was-open
+          (egaf--popup-dismiss-tooltip t)
+          (when (and (null egaf--popup-stack) (framep parent) (frame-live-p parent))
+            (select-frame parent)
+            (when (window-live-p sw)
+              (select-window sw)))
+          (when (functionp cb)
+            (funcall cb popup abort))
+          (when (fboundp 'egfx-refresh)
+            (egfx-refresh))))))
   nil)
 
 (defun egaf-popup-destroy (popup-or-name &optional parent-frame)

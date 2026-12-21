@@ -21,14 +21,15 @@ egfx_host_get_caps (egfx_platform_caps_t *out)
 bool egfx_host_platform_available (void) { return false; }
 bool egfx_host_native_container_available (void) { return false; }
 egfx_host_t *egfx_host_create (egfx_surface_t *surf) { (void) surf; return NULL; }
-bool egfx_host_configure (egfx_host_t *host, uint64_t wid, const char *title,
-                          double ox, double oy, double cw, double ch, bool is_child,
+bool egfx_host_configure (egfx_host_t *host, const egfx_host_target_t *target,
                           const egfx_surface_config_t *cfg)
 {
-	(void) host; (void) wid; (void) title; (void) ox; (void) oy;
-	(void) cw; (void) ch; (void) is_child; (void) cfg;
+	(void) host; (void) target; (void) cfg;
 	return false;
 }
+void egfx_host_notify_frame_focus (egfx_host_t *host, bool focused) { (void) host; (void) focused; }
+void egfx_host_sync_batch_begin (void) {}
+void egfx_host_sync_batch_end (void) {}
 void egfx_host_request_redraw (egfx_host_t *host) { (void) host; }
 void egfx_host_set_cursor (egfx_host_t *host, int cursor_kind) { (void) host; (void) cursor_kind; }
 bool egfx_host_set_focus (egfx_host_t *host, bool focused) { (void) host; (void) focused; return false; }
