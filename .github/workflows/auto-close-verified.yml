@@ -20,6 +20,7 @@ on:
 
 permissions:
   issues: write
+  contents: read
 
 jobs:
   clear-on-reply:
@@ -34,24 +35,79 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       REPO: ${{ github.repository }}
       ISSUE_NUM: ${{ github.event.issue.number }}
-      COMMENT_ASSOC: ${{ github.event.comment.author_association }}
+      COMMENT_USER: ${{ github.event.comment.user.login }}
       COMMENT_USER_TYPE: ${{ github.event.comment.user.type }}
+      COMMENT_ASSOC: ${{ github.event.comment.author_association }}
     steps:
       - name: Remove fixed-pending-verify when reporter replies
         run: |
-          set -euo pipefail
-          if [ "${COMMENT_USER_TYPE}" = "Bot" ]; then
-            echo "Ignoring bot comment on #${ISSUE_NUM}."
-            exit 0
-          fi
-          case "${COMMENT_ASSOC}" in
-            OWNER|MEMBER|COLLABORATOR)
-              echo "Maintainer comment (${COMMENT_ASSOC}) on #${ISSUE_NUM}; keeping fixed-pending-verify."
-              exit 0
-              ;;
-          esac
-          echo "External reply (${COMMENT_ASSOC}) on #${ISSUE_NUM}; removing fixed-pending-verify."
-          gh issue edit "${ISSUE_NUM}" -R "${REPO}" --remove-label "fixed-pending-verify"
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import urllib.parse
+
+          repo = os.environ["REPO"]
+          num = os.environ["ISSUE_NUM"]
+          login = os.environ["COMMENT_USER"]
+          user_type = os.environ["COMMENT_USER_TYPE"]
+          assoc = os.environ["COMMENT_ASSOC"]
+          label = "fixed-pending-verify"
+
+          if user_type == "Bot":
+              print(f"Ignoring bot comment ({login}) on #{num}.")
+              raise SystemExit(0)
+
+          def gh_api(path, paginate=False, allow_fail=False):
+              cmd = ["gh", "api", path]
+              if paginate:
+                  cmd += ["--paginate", "--slurp"]
+              proc = subprocess.run(cmd, capture_output=True, text=True)
+              if proc.returncode != 0:
+                  if allow_fail:
+                      return None
+                  raise RuntimeError(f"gh api {path} failed: {proc.stderr.strip()}")
+              if not proc.stdout.strip():
+                  return [] if paginate else None
+              data = json.loads(proc.stdout)
+              if paginate:
+                  return [item for page in data for item in (page or [])]
+              return data
+
+          def is_maintainer():
+              if assoc in {"OWNER", "MEMBER", "COLLABORATOR"}:
+                  return f"author_association={assoc}"
+              perm = gh_api(
+                  f"repos/{repo}/collaborators/{urllib.parse.quote(login, safe='')}/permission",
+                  allow_fail=True,
+              )
+              if isinstance(perm, dict):
+                  if perm.get("permission") in {"admin", "write"} or perm.get("role_name") in {
+                      "admin", "maintain", "write", "triage"
+                  }:
+                      return f"permission={perm.get('role_name') or perm.get('permission')}"
+              events = gh_api(f"repos/{repo}/issues/{num}/events?per_page=100", paginate=True) or []
+              for ev in events:
+                  if (
+                      ev.get("event") == "labeled"
+                      and (ev.get("label") or {}).get("name") == label
+                      and (ev.get("actor") or {}).get("type") != "Bot"
+                      and (ev.get("actor") or {}).get("login") == login
+                  ):
+                      return f"label_actor={label}"
+              return None
+
+          reason = is_maintainer()
+          if reason:
+              print(f"Maintainer comment ({login}, {reason}) on #{num}; keeping {label}.")
+              raise SystemExit(0)
+
+          print(f"External reply ({login}, assoc={assoc}) on #{num}; removing {label}.")
+          subprocess.run(
+              ["gh", "issue", "edit", str(num), "-R", repo, "--remove-label", label],
+              check=True,
+          )
+          PY
 
   auto-close-silent:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -70,15 +126,16 @@ jobs:
           import json
           import os
           import subprocess
-          import sys
+          import urllib.parse
 
           repo = os.environ["REPO"]
           wait_days = float(os.environ.get("WAIT_DAYS") or "10")
           dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
           label = "fixed-pending-verify"
-          maintainers = {"OWNER", "MEMBER", "COLLABORATOR"}
+          maintainer_assocs = {"OWNER", "MEMBER", "COLLABORATOR"}
+          perm_cache = {}
 
-          def gh_api(path, method="GET", fields=None, paginate=False):
+          def gh_api(path, method="GET", fields=None, paginate=False, allow_fail=False):
               cmd = ["gh", "api", path]
               if paginate:
                   cmd += ["--paginate", "--slurp"]
@@ -89,6 +146,8 @@ jobs:
                       cmd += ["-f", f"{k}={v}"]
               proc = subprocess.run(cmd, capture_output=True, text=True)
               if proc.returncode != 0:
+                  if allow_fail:
+                      return None
                   raise RuntimeError(f"gh api {method} {path} failed: {proc.stderr.strip()}")
               if not proc.stdout.strip():
                   return [] if paginate else None
@@ -96,6 +155,34 @@ jobs:
               if paginate:
                   return [item for page in data for item in (page or [])]
               return data
+
+          def is_maintainer(num, login, assoc):
+              if assoc in maintainer_assocs:
+                  return f"author_association={assoc}"
+              if login not in perm_cache:
+                  perm = gh_api(
+                      f"repos/{repo}/collaborators/{urllib.parse.quote(login, safe='')}/permission",
+                      allow_fail=True,
+                  )
+                  role = None
+                  if isinstance(perm, dict) and (
+                      perm.get("permission") in {"admin", "write"}
+                      or perm.get("role_name") in {"admin", "maintain", "write", "triage"}
+                  ):
+                      role = perm.get("role_name") or perm.get("permission")
+                  perm_cache[login] = role
+              if perm_cache[login]:
+                  return f"permission={perm_cache[login]}"
+              events = gh_api(f"repos/{repo}/issues/{num}/events?per_page=100", paginate=True) or []
+              for ev in events:
+                  if (
+                      ev.get("event") == "labeled"
+                      and (ev.get("label") or {}).get("name") == label
+                      and (ev.get("actor") or {}).get("type") != "Bot"
+                      and (ev.get("actor") or {}).get("login") == login
+                  ):
+                      return f"label_actor={label}"
+              return None
 
           issues = gh_api(f"repos/{repo}/issues?state=open&labels={label}&per_page=100", paginate=True)
           now = dt.datetime.now(dt.timezone.utc)
@@ -112,20 +199,29 @@ jobs:
                   print(f"SKIP #{num}: no comments yet")
                   continue
               last = comments[-1]
-              if (last.get("user") or {}).get("type") == "Bot":
-                  print(f"SKIP #{num}: last comment is from a bot")
+              user = last.get("user") or {}
+              login = user.get("login") or ""
+              if user.get("type") == "Bot":
+                  print(f"SKIP #{num}: last comment is from bot ({login})")
                   continue
               assoc = last.get("author_association") or ""
-              if assoc not in maintainers:
-                  print(f"SKIP #{num}: last comment is from {assoc or 'external user'}, not a maintainer")
+              maintainer_via = is_maintainer(num, login, assoc)
+              if not maintainer_via:
+                  print(f"SKIP #{num}: last comment is from external user ({login}, assoc={assoc or 'NONE'})")
                   continue
               last_ts = dt.datetime.fromisoformat(last["created_at"].replace("Z", "+00:00"))
               elapsed = (now - last_ts).total_seconds() / 86400.0
               if elapsed < wait_days:
-                  print(f"KEEP #{num}: {elapsed:.2f}d / {wait_days:g}d elapsed since maintainer reply")
+                  print(
+                      f"KEEP #{num}: {elapsed:.2f}d / {wait_days:g}d elapsed since "
+                      f"maintainer reply ({login} via {maintainer_via})"
+                  )
                   continue
               if dry_run:
-                  print(f"DRY-RUN WOULD CLOSE #{num}: {elapsed:.2f}d >= {wait_days:g}d")
+                  print(
+                      f"DRY-RUN WOULD CLOSE #{num}: {elapsed:.2f}d >= {wait_days:g}d "
+                      f"(last reply {login} via {maintainer_via})"
+                  )
                   continue
               body = (
                   f"Closing as completed since this fix has been live for over {wait_days:g} days "
