@@ -2293,12 +2293,12 @@ Each entry in DIRTY-ROWS is `(ROW-IDX . CELLS)', where each cell is
               (should (egfx-test--rgb-near-p (egfx-test--px-rgb rgba1 320 60 60) 37 99 235 1)))
             ;; 2. Exercise L0 hide transition (`visible = nil') preserving last non-zero (320, 160).
             (should (egfx--native-surface-configure
-                     handle nil "" 0.0 0.0 320.0 160.0 nil 0.0
+                     handle nil "" 0.0 0.0 320.0 160.0 nil
                      24.0 36.0 320.0 160.0
                      24.0 36.0 320.0 160.0
-                     nil 2.0 1.0 1 60.0 nil
-                     22.0 24.0 33.0 1.0
-                     nil t 0 0 0.0 nil nil
+                     nil nil 1.0 0.0 0 2 0 1 60.0
+                     0.086 0.094 0.129 1.0
+                     nil 0 0 0.0 nil
                      [nil 24.0 36.0 nil "" 320.0 160.0]))
             ;; 3. Stage expanded modal scene while hidden, then grab resized 420x200 frame on remap:
             ;;    must never collapse to `(0, 0)' or render an all-black surface.
@@ -2317,6 +2317,33 @@ Each entry in DIRTY-ROWS is `(ROW-IDX . CELLS)', where each cell is
               (egfx-surface-native-handle surf) nil)
         (egfx--native-surface-destroy handle)
         (egfx-close cv)))))
+
+(ert-deftest egfx-test-ime-cursor-rect-translation-and-visibility-gating ()
+  "Verify `egfx-set-ime-cursor-rect' translates custom/child-frame offsets and clears when hidden."
+  (let ((rect (list :x 40 :y 60 :w 300 :h 120 :visible t)))
+    (egfx-with-canvas (cv :in (list :rect-fn (lambda () rect))
+                          :backend 'mock)
+      (should (null (plist-get (egfx-canvas-info cv) :ime-rect)))
+      ;; Setting canvas-local `(15, 22, 2, 18)' shifts by custom mount `(40, 60)'.
+      (egfx-set-ime-cursor-rect cv 15 22 2 18)
+      (should (equal (plist-get (egfx-canvas-info cv) :ime-rect)
+                     '(55.0 82.0 2.0 18.0)))
+      ;; Moving the mount rect automatically updates the resolved parent IME spot.
+      (setq rect (list :x 100 :y 140 :w 300 :h 120 :visible t))
+      (egfx-refresh cv)
+      (should (equal (plist-get (egfx-canvas-info cv) :ime-rect)
+                     '(115.0 162.0 2.0 18.0)))
+      ;; Hiding the mount clears the active IME spot, and remapping restores it.
+      (setq rect (list :x 100 :y 140 :w 300 :h 120 :visible nil))
+      (egfx-refresh cv)
+      (should (null (plist-get (egfx-canvas-info cv) :ime-rect)))
+      (setq rect (list :x 100 :y 140 :w 300 :h 120 :visible t))
+      (egfx-refresh cv)
+      (should (equal (plist-get (egfx-canvas-info cv) :ime-rect)
+                     '(115.0 162.0 2.0 18.0)))
+      ;; Explicit nil clears the IME spot while canvas stays visible.
+      (egfx-set-ime-cursor-rect cv nil)
+      (should (null (plist-get (egfx-canvas-info cv) :ime-rect))))))
 
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

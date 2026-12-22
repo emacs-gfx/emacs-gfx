@@ -233,6 +233,36 @@ typedef struct {
 } egfx_cairo_rect_t;
 
 typedef struct {
+	size_t      type;
+	const char *type_name;
+	uint32_t    class_size;
+	uint32_t    instance_size;
+} lx_gtype_query_t;
+
+typedef struct {
+	/* Signals (6) */
+	void (*preedit_start)(void *ctx);
+	void (*preedit_end)(void *ctx);
+	void (*preedit_changed)(void *ctx);
+	void (*commit)(void *ctx, const char *str);
+	int  (*retrieve_surrounding)(void *ctx);
+	int  (*delete_surrounding)(void *ctx, int offset, int n_chars);
+	/* Virtual functions (10) */
+	void (*set_client_window)(void *ctx, void *window);
+	void (*get_preedit_string)(void *ctx, char **str, void **attrs, int *cursor_pos);
+	int  (*filter_keypress)(void *ctx, void *event);
+	void (*focus_in)(void *ctx);
+	void (*focus_out)(void *ctx);
+	void (*reset)(void *ctx);
+	void (*set_cursor_location)(void *ctx, void *area);
+	void (*set_use_preedit)(void *ctx, int use_preedit);
+	void (*set_surrounding)(void *ctx, const char *text, int len, int cursor_index);
+	int  (*get_surrounding)(void *ctx, char **text, int *cursor_index);
+	/* GTK3 ABI padding (6) */
+	void *reserved[6];
+} lx_gtk_im_vtable_t;
+
+typedef struct {
 	int loaded;
 	bool is_gtk4;
 	void *x11, *xext, *vulkan, *wl_client, *wl_cursor;
@@ -336,6 +366,14 @@ typedef struct {
 	void *(*cairo_region_create_rectangle)(const egfx_cairo_rect_t *);
 	int (*cairo_region_subtract_rectangle)(void *, const egfx_cairo_rect_t *);
 	void (*cairo_region_destroy)(void *);
+	size_t (*g_object_get_type)(void);
+	void (*g_type_query)(size_t, lx_gtype_query_t *);
+	void *(*g_type_class_ref)(size_t);
+	void (*g_object_weak_ref)(void *, void (*)(void *, void *), void *);
+	void (*g_object_weak_unref)(void *, void (*)(void *, void *), void *);
+	size_t (*gtk_im_context_get_type)(void);
+	size_t (*gtk_im_multicontext_get_type)(void);
+	void (*gtk_im_context_set_cursor_location)(void *, const egfx_cairo_rect_t *);
 
 	/* GTK4 / GDK4 / GListModel symbols */
 	void *(*gtk_window_get_toplevels)(void);
@@ -643,6 +681,14 @@ lx_ensure_libs (void)
 		PSYM(g_lx.cairo, cairo_region_create_rectangle, "cairo_region_create_rectangle");
 		PSYM(g_lx.cairo, cairo_region_subtract_rectangle, "cairo_region_subtract_rectangle");
 		PSYM(g_lx.cairo, cairo_region_destroy, "cairo_region_destroy");
+		PSYM(g_lx.gobject, g_object_get_type, "g_object_get_type");
+		PSYM(g_lx.gobject, g_type_query, "g_type_query");
+		PSYM(g_lx.gobject, g_type_class_ref, "g_type_class_ref");
+		PSYM(g_lx.gobject, g_object_weak_ref, "g_object_weak_ref");
+		PSYM(g_lx.gobject, g_object_weak_unref, "g_object_weak_unref");
+		PSYM(g_lx.gtk, gtk_im_context_get_type, "gtk_im_context_get_type");
+		PSYM(g_lx.gtk, gtk_im_multicontext_get_type, "gtk_im_multicontext_get_type");
+		PSYM(g_lx.gtk, gtk_im_context_set_cursor_location, "gtk_im_context_set_cursor_location");
 	}
 
 	SYM(g_lx.wl_client, wl_display_roundtrip, "wl_display_roundtrip");
@@ -1394,6 +1440,7 @@ struct egfx_host {
 
 	/* GTK3 native child-widget container (PGTK Wayland / X11-GTK3) */
 	void *gtk_win;
+	void *top_gtk_win; /* Top-level Emacs GtkWindow owning OS IME focus */
 	unsigned long gtk_win_destroy_id;
 	void *gtk_parent_fixed;
 	void *gtk_frame; /* GtkEventBox (HAS_WINDOW) isolating child allocation at (0,0) */
@@ -1520,6 +1567,7 @@ lx_wl_reg_remove (void *data, struct wl_proxy *reg, uint32_t name)
 
 typedef struct {
 	bool initialized;
+	bool ready;
 	struct wl_display *dpy;
 	struct wl_proxy *comp;
 	uint32_t comp_ver;
@@ -1953,11 +2001,18 @@ lx_wl_seat_caps (void *data, struct wl_proxy *seat, uint32_t caps)
 	if (has_ptr && !g_wl.pointer && g_lx.wl_pointer_iface) {
 		g_wl.pointer = lx_wl_new_proxy0(seat, 0, g_lx.wl_pointer_iface);
 		if (g_wl.pointer) {
+			if (g_wl.ready && g_lx.wl_proxy_set_queue)
+				g_lx.wl_proxy_set_queue(g_wl.pointer, NULL);
 			g_lx.wl_proxy_add_listener(
 				g_wl.pointer, (void (**)(void)) &lx_wl_ptr_lst, NULL);
-			if (g_wl.cursor_mgr && !g_wl.cursor_dev)
+			if (g_wl.cursor_mgr && !g_wl.cursor_dev) {
 				g_wl.cursor_dev = lx_wl_cursor_shape_get_pointer(
 					g_wl.cursor_mgr, g_wl.pointer);
+				if (g_wl.cursor_dev && g_wl.ready && g_lx.wl_proxy_set_queue)
+					g_lx.wl_proxy_set_queue(g_wl.cursor_dev, NULL);
+			}
+			if (g_wl.ready && g_wl.dpy)
+				g_lx.wl_display_flush(g_wl.dpy);
 		}
 	} else if (!has_ptr && g_wl.pointer) {
 		if (g_wl.cursor_dev) {
@@ -1970,6 +2025,8 @@ lx_wl_seat_caps (void *data, struct wl_proxy *seat, uint32_t caps)
 			g_lx.wl_proxy_destroy(g_wl.pointer);
 		g_wl.pointer = NULL;
 		g_wl.focus_host = NULL;
+		if (g_wl.ready && g_wl.dpy)
+			g_lx.wl_display_flush(g_wl.dpy);
 	}
 }
 
@@ -1995,6 +2052,9 @@ lx_wl_shared_reg_global (void *data, struct wl_proxy *reg, uint32_t name,
 		uint32_t v = ver >= 8u ? 8u : ver;
 		g_wl.seat_ver = v;
 		g_wl.seat = lx_wl_bind(reg, g_lx.wl_seat_iface, v, name, iface);
+		if (g_wl.seat)
+			g_lx.wl_proxy_add_listener(
+				g_wl.seat, (void (**)(void)) &lx_wl_seat_lst, NULL);
 	} else if (strcmp(iface, "wl_shm") == 0 && !g_wl.shm && g_lx.wl_shm_iface) {
 		g_wl.shm = lx_wl_bind(reg, g_lx.wl_shm_iface, 1u, name, iface);
 	} else if (strcmp(iface, "wp_cursor_shape_manager_v1") == 0 && !g_wl.cursor_mgr) {
@@ -2041,12 +2101,15 @@ lx_wl_input_init (struct wl_display *dpy)
 	else
 		g_lx.wl_display_roundtrip(dpy);
 
-	if (g_wl.seat) {
-		g_lx.wl_proxy_add_listener(g_wl.seat, (void (**)(void)) &lx_wl_seat_lst, NULL);
+	if (g_wl.seat && !g_wl.pointer) {
 		if (q)
 			g_lx.wl_display_roundtrip_queue(dpy, q);
 		else
 			g_lx.wl_display_roundtrip(dpy);
+	}
+	if (g_wl.pointer && g_wl.cursor_mgr && !g_wl.cursor_dev) {
+		g_wl.cursor_dev = lx_wl_cursor_shape_get_pointer(
+			g_wl.cursor_mgr, g_wl.pointer);
 	}
 
 	/* Move persistent proxies onto GDK's default event queue so GTK's main loop
@@ -2063,6 +2126,7 @@ lx_wl_input_init (struct wl_display *dpy)
 	} else {
 		g_lx.wl_proxy_destroy(reg);
 	}
+	g_wl.ready = true;
 	g_lx.wl_display_flush(dpy);
 }
 
@@ -2937,10 +3001,13 @@ lx_gtk_restore_emacs_focus (egfx_host_t *h)
 		g_lx.gtk_window_set_focus(h->gtk_win, NULL);
 }
 
+static void lx_im_ensure_hook (void);
+
 egfx_host_t *
 egfx_host_create (egfx_surface_t *surf)
 {
 	lx_ensure_libs();
+	lx_im_ensure_hook();
 	bool wl = lx_is_wayland();
 	if (!surf)
 		return NULL;
@@ -3632,6 +3699,7 @@ egfx_host_configure (egfx_host_t *h,
 
 		bool was_vis = h->last_vis;
 		h->last_vis = false;
+		egfx_host_set_ime_spot(h, false, 0.0, 0.0, 0.0, 0.0);
 		if (h->wayland) {
 			lx_wl_apply_input_region(
 				h, false, 0, 0, cfg->pointer_mode, 0.0, NULL, 0);
@@ -3667,6 +3735,9 @@ egfx_host_configure (egfx_host_t *h,
 
 	if (!h->wayland) {
 		void *gw = lx_find_gtk_win(rt.lookup_title, rt.lookup_content_w, rt.lookup_content_h);
+		h->top_gtk_win = target->is_child
+			? lx_find_gtk_win(target->top_title_hint, target->top_content_w, target->top_content_h)
+			: gw;
 		void *gs = lx_gtk_get_surface(gw);
 		if (gs) {
 			sc = lx_gtk_surface_get_scale(gs);
@@ -3688,6 +3759,7 @@ egfx_host_configure (egfx_host_t *h,
 			return false;
 	} else {
 		wl_gw = lx_find_gtk_win(rt.lookup_title, rt.lookup_content_w, rt.lookup_content_h);
+		h->top_gtk_win = wl_gw;
 		void *gs = lx_gtk_get_surface(wl_gw);
 		struct wl_proxy *wp = lx_gtk_surface_get_wl_surface(gs);
 		if (wp)
@@ -4017,6 +4089,7 @@ egfx_host_destroy (egfx_host_t *h)
 	if (atomic_exchange_explicit(&h->destroyed, 1, memory_order_acq_rel) != 0)
 		return;
 	atomic_store_explicit(&h->visible, 0, memory_order_release);
+	egfx_host_set_ime_spot(h, false, 0.0, 0.0, 0.0, 0.0);
 	if (h->native_container) {
 		lx_batch_cancel_hide(h);
 		if (h->gtk_remap_idle_id && g_lx.g_source_remove) {
@@ -4172,6 +4245,263 @@ egfx_host_set_focus (egfx_host_t *h, bool focused)
 	}
 	lx_focus_req_t req = { h, focused };
 	return egfx_host_run_on_gpu(h, lx_set_focus_cb, &req);
+}
+
+/* -------------------------------------------------------------------------
+   GTK3 `GtkIMMulticontext' cursor-spot coordination for EGAF `egaf-editable'
+   (including floating `no-accept-focus' child-frames such as Browser Hub
+   Bookmarks, Find Bar, and Command Palette on Wayland & X11 PGTK, #30).
+   ------------------------------------------------------------------------- */
+
+#define LX_IM_CWIN_DETACHED ((void *) (uintptr_t) 1)
+
+typedef struct {
+	bool attempted;
+	bool hooked;
+	lx_gtk_im_vtable_t orig;
+	void *emacs_ctx;
+	egfx_host_t *owner;
+	void *owner_gw;
+	bool active;
+	int x, y, w, h;
+	bool has_pushed;
+	egfx_cairo_rect_t last_pushed;
+} lx_im_spot_state_t;
+
+static lx_im_spot_state_t g_lx_im;
+
+static void
+lx_im_ctx_weak_notify (void *data, void *where_the_object_was)
+{
+	(void) data;
+	if (g_lx_im.emacs_ctx == where_the_object_was) {
+		g_lx_im.emacs_ctx = NULL;
+		g_lx_im.has_pushed = false;
+	}
+}
+
+static void
+lx_im_remember_emacs_ctx (void *ctx)
+{
+	if (!ctx || g_lx_im.emacs_ctx == ctx)
+		return;
+	if (g_lx_im.emacs_ctx && g_lx.g_object_weak_unref)
+		g_lx.g_object_weak_unref(g_lx_im.emacs_ctx, lx_im_ctx_weak_notify, NULL);
+	g_lx_im.emacs_ctx = ctx;
+	g_lx_im.has_pushed = false;
+	if (g_lx.g_object_weak_ref)
+		g_lx.g_object_weak_ref(ctx, lx_im_ctx_weak_notify, NULL);
+}
+
+static bool
+lx_im_match_emacs_ctx (void *ctx, void *ev_gdk_win, egfx_cairo_rect_t *out_rect)
+{
+	if (!ctx || g_lx.is_gtk4 || !g_lx.gtk_widget_get_window
+	    || !g_lx.g_object_get_data || !g_lx.g_object_set_data)
+		return false;
+	void *gw = g_lx_im.owner_gw ? g_lx_im.owner_gw : lx_find_gtk_win(NULL, 0, 0);
+	if (!gw)
+		return false;
+	void *fixed = lx_find_gtk_fixed(gw);
+	/* Never intercept WebKitGTK's own `EgfxWebKitIMContext' when a native
+	   container child widget currently owns GTK focus inside `gw'. */
+	if (g_lx.gtk_window_get_focus) {
+		void *foc = g_lx.gtk_window_get_focus(gw);
+		if (foc && foc != gw && foc != fixed)
+			return false;
+	}
+	void *gw_gwin = g_lx.gtk_widget_get_window(gw);
+	void *fixed_gwin = fixed ? g_lx.gtk_widget_get_window(fixed) : NULL;
+	if (!gw_gwin && !fixed_gwin)
+		return false;
+
+	void *raw_cwin = g_lx.g_object_get_data(ctx, "egfx-im-cwin");
+	if (raw_cwin == LX_IM_CWIN_DETACHED)
+		return false;
+	if (raw_cwin != NULL) {
+		if (raw_cwin != fixed_gwin && raw_cwin != gw_gwin)
+			return false;
+	} else {
+		/* `set_client_window' ran at Emacs startup before `egfx-core.so'
+		   was loaded; bind it once verified on Emacs's frame GdkWindow. */
+		if (ev_gdk_win && ev_gdk_win != gw_gwin && ev_gdk_win != fixed_gwin)
+			return false;
+		raw_cwin = fixed_gwin ? fixed_gwin : gw_gwin;
+		g_lx.g_object_set_data(ctx, "egfx-im-cwin", raw_cwin);
+	}
+
+	lx_im_remember_emacs_ctx(ctx);
+	if (out_rect) {
+		int off_x = 0, off_y = 0;
+		if (raw_cwin == gw_gwin && (!fixed_gwin || fixed_gwin == gw_gwin)) {
+			int32_t fox = 0, foy = 0;
+			lx_wl_fixed_origin(gw, &fox, &foy);
+			off_x = (int) fox;
+			off_y = (int) foy;
+		}
+		out_rect->x = g_lx_im.x + off_x;
+		out_rect->y = g_lx_im.y + off_y;
+		out_rect->width  = g_lx_im.w > 0 ? g_lx_im.w : 2;
+		out_rect->height = g_lx_im.h > 0 ? g_lx_im.h : 18;
+	}
+	return true;
+}
+
+static void
+lx_im_push_spot_now (void *ctx, bool force)
+{
+	if (!g_lx_im.active || !ctx || !g_lx_im.orig.set_cursor_location)
+		return;
+	egfx_cairo_rect_t r = { 0, 0, 2, 18 };
+	if (!lx_im_match_emacs_ctx(ctx, NULL, &r))
+		return;
+	if (!force && g_lx_im.has_pushed
+	    && g_lx_im.last_pushed.x == r.x
+	    && g_lx_im.last_pushed.y == r.y
+	    && g_lx_im.last_pushed.width == r.width
+	    && g_lx_im.last_pushed.height == r.height)
+		return;
+	g_lx_im.has_pushed = true;
+	g_lx_im.last_pushed = r;
+	g_lx_im.orig.set_cursor_location(ctx, &r);
+}
+
+static void
+lx_im_hook_set_client_window (void *ctx, void *window)
+{
+	if (ctx && g_lx.g_object_set_data)
+		g_lx.g_object_set_data(ctx, "egfx-im-cwin",
+		                       window ? window : LX_IM_CWIN_DETACHED);
+	if (g_lx_im.orig.set_client_window)
+		g_lx_im.orig.set_client_window(ctx, window);
+	if (window && g_lx_im.active)
+		lx_im_push_spot_now(ctx, true);
+}
+
+static int
+lx_im_hook_filter_keypress (void *ctx, void *event)
+{
+	if (g_lx_im.active && ctx) {
+		void *ev_win = event ? ((lx_gdk_event_motion_t *) event)->window : NULL;
+		egfx_cairo_rect_t r = { 0, 0, 2, 18 };
+		if (lx_im_match_emacs_ctx(ctx, ev_win, &r)) {
+			if (!g_lx_im.has_pushed
+			    || g_lx_im.last_pushed.x != r.x
+			    || g_lx_im.last_pushed.y != r.y
+			    || g_lx_im.last_pushed.width != r.width
+			    || g_lx_im.last_pushed.height != r.height) {
+				g_lx_im.has_pushed = true;
+				g_lx_im.last_pushed = r;
+				if (g_lx_im.orig.set_cursor_location)
+					g_lx_im.orig.set_cursor_location(ctx, &r);
+			}
+		}
+	}
+	return g_lx_im.orig.filter_keypress ? g_lx_im.orig.filter_keypress(ctx, event) : 0;
+}
+
+static void
+lx_im_hook_focus_in (void *ctx)
+{
+	if (g_lx_im.orig.focus_in)
+		g_lx_im.orig.focus_in(ctx);
+	if (g_lx_im.active)
+		lx_im_push_spot_now(ctx, true);
+}
+
+static void
+lx_im_hook_focus_out (void *ctx)
+{
+	if (ctx == g_lx_im.emacs_ctx)
+		g_lx_im.has_pushed = false;
+	if (g_lx_im.orig.focus_out)
+		g_lx_im.orig.focus_out(ctx);
+}
+
+static void
+lx_im_hook_set_cursor_location (void *ctx, void *area)
+{
+	if (!g_lx_im.orig.set_cursor_location)
+		return;
+	if (g_lx_im.active && ctx) {
+		egfx_cairo_rect_t r = { 0, 0, 2, 18 };
+		if (lx_im_match_emacs_ctx(ctx, NULL, &r)) {
+			g_lx_im.has_pushed = true;
+			g_lx_im.last_pushed = r;
+			g_lx_im.orig.set_cursor_location(ctx, &r);
+			return;
+		}
+	} else if (ctx && !g_lx_im.emacs_ctx) {
+		(void) lx_im_match_emacs_ctx(ctx, NULL, NULL);
+	}
+	g_lx_im.orig.set_cursor_location(ctx, area);
+}
+
+static void
+lx_im_ensure_hook (void)
+{
+	if (g_lx_im.attempted)
+		return;
+	g_lx_im.attempted = true;
+	if (g_lx.is_gtk4 || !g_lx.g_object_get_type || !g_lx.g_type_query
+	    || !g_lx.g_type_class_ref || !g_lx.gtk_im_context_get_type
+	    || !g_lx.gtk_im_multicontext_get_type)
+		return;
+	size_t obj_t = g_lx.g_object_get_type();
+	size_t im_t  = g_lx.gtk_im_context_get_type();
+	size_t mc_t  = g_lx.gtk_im_multicontext_get_type();
+	if (!obj_t || !im_t || !mc_t)
+		return;
+	lx_gtype_query_t obj_q = { 0, NULL, 0, 0 };
+	lx_gtype_query_t im_q  = { 0, NULL, 0, 0 };
+	lx_gtype_query_t mc_q  = { 0, NULL, 0, 0 };
+	g_lx.g_type_query(obj_t, &obj_q);
+	g_lx.g_type_query(im_t, &im_q);
+	g_lx.g_type_query(mc_t, &mc_q);
+	if (obj_q.class_size == 0
+	    || im_q.class_size != obj_q.class_size + (uint32_t) sizeof(lx_gtk_im_vtable_t)
+	    || mc_q.class_size < im_q.class_size)
+		return;
+	void *mc_klass = g_lx.g_type_class_ref(mc_t);
+	if (!mc_klass)
+		return;
+	lx_gtk_im_vtable_t *vt =
+		(lx_gtk_im_vtable_t *) ((char *) mc_klass + obj_q.class_size);
+	g_lx_im.orig = *vt;
+	if (vt->set_client_window)   vt->set_client_window   = lx_im_hook_set_client_window;
+	if (vt->filter_keypress)     vt->filter_keypress     = lx_im_hook_filter_keypress;
+	if (vt->focus_in)            vt->focus_in            = lx_im_hook_focus_in;
+	if (vt->focus_out)           vt->focus_out           = lx_im_hook_focus_out;
+	if (vt->set_cursor_location) vt->set_cursor_location = lx_im_hook_set_cursor_location;
+	g_lx_im.hooked = true;
+}
+
+void
+egfx_host_set_ime_spot (egfx_host_t *h, bool active,
+                        double x, double y, double w, double h_px)
+{
+	lx_ensure_libs();
+	lx_im_ensure_hook();
+	if (!active) {
+		if (h && g_lx_im.owner == h) {
+			g_lx_im.active = false;
+			g_lx_im.owner = NULL;
+			g_lx_im.owner_gw = NULL;
+			g_lx_im.has_pushed = false;
+		}
+		return;
+	}
+	if (!h || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+		return;
+	g_lx_im.owner = h;
+	g_lx_im.owner_gw = h->top_gtk_win ? h->top_gtk_win : lx_find_gtk_win(NULL, 0, 0);
+	g_lx_im.active = true;
+	g_lx_im.x = (int) llround(x);
+	g_lx_im.y = (int) llround(y);
+	g_lx_im.w = (w >= 1.0) ? (int) llround(w) : 2;
+	g_lx_im.h = (h_px >= 1.0) ? (int) llround(h_px) : 18;
+	if (g_lx_im.emacs_ctx)
+		lx_im_push_spot_now(g_lx_im.emacs_ctx, false);
 }
 
 void

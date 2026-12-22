@@ -276,6 +276,8 @@ void egfx_host_sync_batch_begin (void);
 void egfx_host_sync_batch_end (void);
 void egfx_host_set_cursor (egfx_host_t *host, int cursor_kind);
 bool egfx_host_set_focus (egfx_host_t *host, bool focused);
+void egfx_host_set_ime_spot (egfx_host_t *host, bool active,
+                             double x, double y, double w, double h);
 bool egfx_host_run_on_gpu (egfx_host_t *host, bool (*fn)(void *ctx), void *ctx);
 bool egfx_host_grab_rgba (egfx_host_t *host, int w, int h, uint8_t *dst_rgba);
 bool egfx_host_get_raw_handle (egfx_host_t *host, egfx_raw_window_handle_t *out);

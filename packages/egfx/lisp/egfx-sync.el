@@ -26,6 +26,8 @@
                           right-hit-inset gamepad-enabled target-vec))
 (declare-function egfx--native-surface-snapshot-tiff "egfx-core" (handle width height))
 (declare-function egfx--native-surface-set-focus "egfx-core" (handle &optional focused))
+(declare-function egfx--native-surface-set-ime-spot "egfx-core"
+                  (handle active &optional x y w h))
 (declare-function egfx--native-notify-frame-focus "egfx-core" (handle &optional focused))
 (declare-function egfx--native-surface-invalidate "egfx-core" (handle))
 (declare-function egfx--surface-destroy "egfx-surface" (surface))
@@ -129,8 +131,74 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
                   (push ov new-ovs))))
             (setf (egfx-surface-mirror-overlays surface) (nreverse new-ovs))))))))
 
+(defun egfx--top-frame (frame)
+  "Return top-level ancestor Emacs frame for FRAME."
+  (let ((cur frame))
+    (while (and (framep cur) (frame-live-p cur) (frame-parent cur))
+      (setq cur (frame-parent cur)))
+    cur))
+
+(defun egfx--surface-ime-eligible-p (surface geom)
+  "Return non-nil when SURFACE's `ime-rect' should drive host OS IME placement."
+  (when (and (egfx-surface-p surface)
+             (egfx-surface-live-p surface)
+             (egfx-surface-ime-rect surface)
+             geom
+             (plist-get geom :visible))
+    (let* ((anchor (egfx-surface-anchor surface))
+           (kind (and anchor (egfx--anchor-kind anchor)))
+           (frame (or (plist-get geom :frame) (selected-frame)))
+           (top (egfx--top-frame frame))
+           (sel-win (selected-window))
+           (sel-top (egfx--top-frame (selected-frame))))
+      (and (eq top sel-top)
+           (pcase kind
+             ('frame
+              (if (frame-parent frame)
+                  (eq (frame-visible-p frame) t)
+                (eq (egfx--anchor-live-buffer anchor)
+                    (and (window-live-p sel-win) (window-buffer sel-win)))))
+             ('custom t)
+             ((or 'window 'overlay 'region)
+              (eq (egfx--anchor-live-buffer anchor)
+                  (and (window-live-p sel-win) (window-buffer sel-win))))
+             (_ nil))))))
+
+(defun egfx--sync-surface-ime-spot (surface &optional geom fg-cached)
+  "Push or clear SURFACE's parent-frame OS IME candidate spot."
+  (when (egfx-surface-p surface)
+    (if (and geom
+             (not (egfx-surface-occluded-p surface))
+             (egfx--surface-ime-eligible-p surface geom))
+        (let* ((rect (egfx-surface-ime-rect surface))
+               (frame (or (plist-get geom :frame) (selected-frame)))
+               (fg (or fg-cached (egfx--frame-geometry frame)))
+               (tvec (nth 7 fg))
+               (rel-x (if (vectorp tvec) (float (aref tvec 1)) 0.0))
+               (rel-y (if (vectorp tvec) (float (aref tvec 2)) 0.0))
+               (sx (float (or (plist-get geom :x) 0.0)))
+               (sy (float (or (plist-get geom :y) 0.0)))
+               (spot (list (+ rel-x sx (float (nth 0 rect)))
+                           (+ rel-y sy (float (nth 1 rect)))
+                           (max 1.0 (float (nth 2 rect)))
+                           (max 1.0 (float (nth 3 rect))))))
+          (unless (equal spot (egfx-surface-ime-pushed-rect surface))
+            (setf (egfx-surface-ime-pushed-rect surface) spot)
+            (when-let* ((h (egfx-surface-native-handle surface)))
+              (when (fboundp 'egfx--native-surface-set-ime-spot)
+                (ignore-errors
+                  (egfx--native-surface-set-ime-spot
+                   h t (nth 0 spot) (nth 1 spot) (nth 2 spot) (nth 3 spot)))))))
+      (when (egfx-surface-ime-pushed-rect surface)
+        (setf (egfx-surface-ime-pushed-rect surface) nil)
+        (when-let* ((h (egfx-surface-native-handle surface)))
+          (when (fboundp 'egfx--native-surface-set-ime-spot)
+            (ignore-errors
+              (egfx--native-surface-set-ime-spot h nil))))))))
+
 (defun egfx--apply-native-hidden (surface)
   "Hide SURFACE's native GPU host without destroying or zeroing its geometry."
+  (egfx--sync-surface-ime-spot surface nil)
   (unless (eq (egfx-surface-last-configure-key surface) 'hidden)
     (when-let* ((h (egfx-surface-native-handle surface)))
       (when (fboundp 'egfx--native-surface-configure)
@@ -165,6 +233,7 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
           (progn
             (setf (egfx-surface-occlusion-holes surface) nil
                   (egfx-surface-last-geometry surface) nil)
+            (egfx--sync-surface-ime-spot surface nil)
             (egfx--clear-mirror-overlays surface)
             (when (egfx--native-backend-p backend)
               (egfx--leave-full-occlusion surface)
@@ -279,7 +348,12 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
                              t trans opac cr zi pm km pac fps
                              (nth 0 bg) (nth 1 bg) (nth 2 bg) (nth 3 bg)
                              holes fit flt)))
-                      (setf (egfx-surface-last-configure-key surface) cfg-key)))))))
+                      (setf (egfx-surface-last-configure-key surface) cfg-key)))
+                  (egfx--sync-surface-ime-spot surface geom fg)))))
+          (unless (egfx--native-backend-p backend)
+            (if full-occ
+                (egfx--sync-surface-ime-spot surface nil)
+              (egfx--sync-surface-ime-spot surface geom)))
           (egfx--sync-mirrors surface geom))))))
 
 (defun egfx--sync-pass (target)

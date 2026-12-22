@@ -33,6 +33,11 @@ void egfx_host_sync_batch_end (void) {}
 void egfx_host_request_redraw (egfx_host_t *host) { (void) host; }
 void egfx_host_set_cursor (egfx_host_t *host, int cursor_kind) { (void) host; (void) cursor_kind; }
 bool egfx_host_set_focus (egfx_host_t *host, bool focused) { (void) host; (void) focused; return false; }
+void egfx_host_set_ime_spot (egfx_host_t *host, bool active,
+                             double x, double y, double w, double h)
+{
+	(void) host; (void) active; (void) x; (void) y; (void) w; (void) h;
+}
 bool egfx_host_run_on_gpu (egfx_host_t *host, bool (*fn)(void *), void *ctx)
 {
 	(void) host; (void) fn; (void) ctx;

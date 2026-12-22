@@ -143,6 +143,34 @@ When RELEASE is non-nil, return keyboard focus back to Emacs."
                  (or release (not (egfx--has-visible-child-frame-p))))
         (egfx--native-surface-set-focus handle (not release))))))
 
+(defun egfx-set-ime-cursor-rect (canvas x &optional y width height)
+  "Set or clear the canvas-local OS IME candidate spot on live CANVAS.
+Pass X as nil to clear the active IME spot, as a 4-element list `(X Y W H)',
+or pass numeric X, Y, WIDTH, and HEIGHT in CANVAS logical pixels.
+Automatically translates floating `child-frame' and split-window offsets into
+top-level parent frame coordinates and clears when hidden or unfocused."
+  (when (and (egfx-canvas-p canvas) (egfx-live-p canvas))
+    (let ((surf (egfx-canvas-surface canvas)))
+      (when (egfx-surface-p surf)
+        (let ((rect
+               (cond
+                ((null x) nil)
+                ((and (consp x) (>= (length x) 4))
+                 (list (float (nth 0 x))
+                       (float (nth 1 x))
+                       (max 1.0 (float (nth 2 x)))
+                       (max 1.0 (float (nth 3 x)))))
+                ((and (numberp x) (numberp y))
+                 (list (float x)
+                       (float y)
+                       (max 1.0 (float (or width 2.0)))
+                       (max 1.0 (float (or height 18.0)))))
+                (t nil))))
+          (unless (equal rect (egfx-surface-ime-rect surf))
+            (setf (egfx-surface-ime-rect surf) rect)
+            (egfx--sync-surface-ime-spot surf (egfx-surface-last-geometry surf)))
+          rect)))))
+
 ;; ---------------------------------------------------------------------------
 ;; Fast Little-Endian Binary Packer for Single-Call `scene-apply'
 ;; ---------------------------------------------------------------------------

@@ -45,6 +45,8 @@
 (declare-function egfx--native-surface-grab-rgba "egfx-core" (handle width height))
 (declare-function egfx--native-surface-snapshot-tiff "egfx-core" (handle width height))
 (declare-function egfx--native-surface-frame-count "egfx-core" (handle))
+(declare-function egfx--native-surface-set-ime-spot "egfx-core"
+                  (handle active &optional x y w h))
 (declare-function egfx--native-notify-frame-focus "egfx-core" (handle &optional focused))
 (declare-function egfx--native-host-fsm-selftest "egfx-core" ())
 (declare-function egfx--native-surface-destroy "egfx-core" (handle))
@@ -166,6 +168,8 @@ or a list of `(X Y W H)' frame-relative logical pixel rectangles.")
   occlusion-image
   last-geometry
   last-configure-key
+  ime-rect
+  ime-pushed-rect
   last-pixels
   last-pixels-w
   last-pixels-h

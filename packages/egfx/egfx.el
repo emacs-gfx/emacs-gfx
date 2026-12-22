@@ -223,6 +223,10 @@
 ;; Give OS raw keyboard focus to live CANVAS, or release it back to Emacs.
 ;;;###autoload (autoload 'egfx-grab-focus "egfx" nil nil)
 ;;
+;; Function: egfx-set-ime-cursor-rect (canvas x &optional y width height)
+;; Set or clear the canvas-local OS IME candidate spot on live CANVAS.
+;;;###autoload (autoload 'egfx-set-ime-cursor-rect "egfx" nil nil)
+;;
 ;; Function: egfx-scene-apply (canvas ops)
 ;; Apply incremental delta OPS to CANVAS's native retained GPU scene in one call.
 ;;;###autoload (autoload 'egfx-scene-apply "egfx" nil nil)

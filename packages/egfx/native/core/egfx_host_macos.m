@@ -125,6 +125,8 @@ struct egfx_host {
 	int cursor_kind;
 	bool has_rect;
 	bool pointer_locked;
+	bool ime_spot_active;
+	double ime_spot_x, ime_spot_y, ime_spot_w, ime_spot_h;
 	egfx_host_fsm_t fsm;
 };
 
@@ -1196,8 +1198,13 @@ egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
 		*actualRange = range;
 	double cx = 12.0, cy = 24.0, cw = 8.0, ch = 18.0;
 	egfx_host_t *h = _host;
-	if (h && h->surf && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
-	    && h->surf->vtable && h->surf->vtable->call && h->surf->provider_user) {
+	if (h && h->ime_spot_active) {
+		cx = h->ime_spot_x - h->last_x;
+		cy = h->ime_spot_y - h->last_y;
+		cw = h->ime_spot_w;
+		ch = h->ime_spot_h;
+	} else if (h && h->surf && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
+	           && h->surf->vtable && h->surf->vtable->call && h->surf->provider_user) {
 		egfx_val_t val;
 		memset(&val, 0, sizeof val);
 		char err[64] = {0};
@@ -2395,4 +2402,19 @@ egfx_host_destroy (egfx_host_t *h)
 		h->attached_win = NULL;
 	}
 	free(h);
+}
+
+void
+egfx_host_set_ime_spot (egfx_host_t *h, bool active,
+                        double x, double y, double w, double h_px)
+{
+	if (!h || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+		return;
+	h->ime_spot_active = active;
+	if (active) {
+		h->ime_spot_x = x;
+		h->ime_spot_y = y;
+		h->ime_spot_w = w > 1.0 ? w : 2.0;
+		h->ime_spot_h = h_px > 1.0 ? h_px : 18.0;
+	}
 }

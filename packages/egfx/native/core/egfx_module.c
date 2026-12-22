@@ -2063,6 +2063,24 @@ f_surface_set_focus (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *d
 }
 
 static emacs_value
+f_surface_set_ime_spot (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) data;
+	if (nargs < 2)
+		return g_syms.Qnil;
+	egfx_surface_t *s = e_get_surf(env, args[0]);
+	if (!s || !s->host || atomic_load_explicit(&s->destroyed, memory_order_acquire))
+		return g_syms.Qnil;
+	bool active = env->is_not_nil(env, args[1]);
+	double x = (active && nargs >= 3) ? e_num(env, args[2]) : 0.0;
+	double y = (active && nargs >= 4) ? e_num(env, args[3]) : 0.0;
+	double w = (active && nargs >= 5) ? e_num(env, args[4]) : 2.0;
+	double h = (active && nargs >= 6) ? e_num(env, args[5]) : 18.0;
+	egfx_host_set_ime_spot(s->host, active, x, y, w, h);
+	return g_syms.Qt;
+}
+
+static emacs_value
 f_notify_frame_focus (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 {
 	(void) data;
@@ -2152,6 +2170,7 @@ emacs_module_init (struct emacs_runtime *runtime)
 		{ "egfx--native-surface-frame-count",   1, 1,  f_surface_frame_count },
 		{ "egfx--native-surface-set-cursor",    2, 2,  f_surface_set_cursor },
 		{ "egfx--native-surface-set-focus",     1, 2,  f_surface_set_focus },
+		{ "egfx--native-surface-set-ime-spot",  2, 6,  f_surface_set_ime_spot },
 		{ "egfx--native-notify-frame-focus",    1, 2,  f_notify_frame_focus },
 		{ "egfx--native-host-fsm-selftest",     0, 0,  f_host_fsm_selftest },
 		{ "egfx--native-surface-destroy",       1, 1,  f_surface_destroy },

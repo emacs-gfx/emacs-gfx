@@ -1995,6 +1995,84 @@ egfx_host_set_focus (egfx_host_t *h, bool focused)
 	return true;
 }
 
+typedef HANDLE EGFX_HIMC;
+typedef struct {
+	DWORD dwStyle;
+	POINT ptCurrentPos;
+	RECT  rcArea;
+} egfx_w32_compform_t;
+typedef struct {
+	DWORD dwIndex;
+	DWORD dwStyle;
+	POINT ptCurrentPos;
+	RECT  rcArea;
+} egfx_w32_candform_t;
+
+void
+egfx_host_set_ime_spot (egfx_host_t *h, bool active,
+                        double x, double y, double w, double h_px)
+{
+	if (!h || !active || !h->parent_hwnd || !IsWindow(h->parent_hwnd)
+	    || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+		return;
+	static bool s_imm_loaded = false;
+	static EGFX_HIMC (WINAPI *pImmGetContext)(HWND) = NULL;
+	static BOOL (WINAPI *pImmReleaseContext)(HWND, EGFX_HIMC) = NULL;
+	static BOOL (WINAPI *pImmSetCompositionWindow)(EGFX_HIMC, const egfx_w32_compform_t *) = NULL;
+	static BOOL (WINAPI *pImmSetCandidateWindow)(EGFX_HIMC, const egfx_w32_candform_t *) = NULL;
+	if (!s_imm_loaded) {
+		s_imm_loaded = true;
+		HMODULE imm = LoadLibraryW(L"imm32.dll");
+		if (imm) {
+			pImmGetContext = (EGFX_HIMC (WINAPI *)(HWND))
+				(void *) GetProcAddress(imm, "ImmGetContext");
+			pImmReleaseContext = (BOOL (WINAPI *)(HWND, EGFX_HIMC))
+				(void *) GetProcAddress(imm, "ImmReleaseContext");
+			pImmSetCompositionWindow = (BOOL (WINAPI *)(EGFX_HIMC, const egfx_w32_compform_t *))
+				(void *) GetProcAddress(imm, "ImmSetCompositionWindow");
+			pImmSetCandidateWindow = (BOOL (WINAPI *)(EGFX_HIMC, const egfx_w32_candform_t *))
+				(void *) GetProcAddress(imm, "ImmSetCandidateWindow");
+		}
+	}
+	if (!pImmGetContext || !pImmReleaseContext)
+		return;
+	HWND root = GetAncestor(h->parent_hwnd, GA_ROOT);
+	HWND target = (root && IsWindow(root)) ? root : h->parent_hwnd;
+	double sx = h->fsm.scale_x > 0.0 ? h->fsm.scale_x : 1.0;
+	double sy = h->fsm.scale_y > 0.0 ? h->fsm.scale_y : 1.0;
+	LONG px = (LONG) llround(x * sx);
+	LONG py = (LONG) llround(y * sy);
+	LONG pw = (LONG) llround((w > 1.0 ? w : 2.0) * sx);
+	LONG ph = (LONG) llround((h_px > 1.0 ? h_px : 18.0) * sy);
+	if (pw < 2) pw = 2;
+	if (ph < 12) ph = 12;
+	EGFX_HIMC himc = pImmGetContext(target);
+	if (!himc)
+		return;
+	if (pImmSetCompositionWindow) {
+		egfx_w32_compform_t cf;
+		memset(&cf, 0, sizeof cf);
+		cf.dwStyle = 0x0002; /* CFS_POINT */
+		cf.ptCurrentPos.x = px;
+		cf.ptCurrentPos.y = py;
+		pImmSetCompositionWindow(himc, &cf);
+	}
+	if (pImmSetCandidateWindow) {
+		egfx_w32_candform_t cdf;
+		memset(&cdf, 0, sizeof cdf);
+		cdf.dwIndex = 0;
+		cdf.dwStyle = 0x0080; /* CFS_EXCLUDE */
+		cdf.ptCurrentPos.x = px;
+		cdf.ptCurrentPos.y = py + ph;
+		cdf.rcArea.left   = px;
+		cdf.rcArea.top    = py;
+		cdf.rcArea.right  = px + pw;
+		cdf.rcArea.bottom = py + ph;
+		pImmSetCandidateWindow(himc, &cdf);
+	}
+	pImmReleaseContext(target, himc);
+}
+
 void
 egfx_host_sync_batch_begin (void)
 {

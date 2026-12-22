@@ -728,6 +728,80 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
   "Map click SCREEN-X to character index inside single-line editable ENTRY."
   (egaf--editable-xy-to-index entry screen-x nil style))
 
+(defun egaf--editable-caret-rect (entry style)
+  "Compute 1x `dp' viewport caret rect `(X Y W H)' for focused editable ENTRY."
+  (when-let* ((lb (and entry (plist-get entry :lbox)))
+              (node (plist-get entry :node))
+              (props (egaf-node-props node)))
+    (unless (or (plist-get props :read-only) (plist-get props :disabled))
+      (let* ((multiline (plist-get props :multiline))
+             (pad (egaf--norm-padding (or (plist-get props :padding)
+                                          (if multiline '(8 10) '(0 10)))))
+             (pt (nth 0 pad)) (pr (nth 1 pad)) (pb (nth 2 pad)) (pl (nth 3 pad))
+             (lx (egaf-lbox-abs-x lb))
+             (ly (egaf-lbox-abs-y lb))
+             (w (egaf-lbox-w lb))
+             (h (egaf-lbox-h lb))
+             (ix (+ lx pl))
+             (iy (+ ly pt))
+             (iw (max 4.0 (- w pl pr)))
+             (ih (max 4.0 (- h pt pb)))
+             (sz (float (or (plist-get props :size) 13.0)))
+             (font (or (plist-get props :font) (plist-get style :font-sans)))
+             (wt (plist-get props :weight))
+             (txt (or (plist-get entry :text) ""))
+             (disp (if (plist-get props :password)
+                       (make-string (length txt) ?•)
+                     txt))
+             (caret (min (length disp) (max 0 (or (plist-get entry :caret) (length disp)))))
+             (ch (max 12.0 (* sz 1.35))))
+        (if multiline
+            (let* ((lh (max (+ sz 4.0) (* sz 1.48)))
+                   (recs (egaf--editable-line-records disp))
+                   (caret-rec (or (cl-find-if (lambda (r)
+                                                (and (>= caret (nth 1 r))
+                                                     (<= caret (nth 2 r))))
+                                              recs)
+                                  (car (last recs))))
+                   (caret-li (or (cl-position caret-rec recs :test #'eq) 0))
+                   (caret-col (- caret (nth 1 caret-rec)))
+                   (caret-px (egaf--measure-text-width
+                              (substring (nth 0 caret-rec) 0 caret-col) sz font wt nil))
+                   (caret-y0 (* (float caret-li) lh))
+                   (scroll-y (if (> (+ caret-y0 lh) ih) (- (+ caret-y0 lh) ih) 0.0))
+                   (scroll-x (if (> (+ caret-px 8.0) iw) (- (+ caret-px 8.0) iw) 0.0))
+                   (cx (min (+ ix iw) (max ix (- (+ ix caret-px) scroll-x))))
+                   (cy (- (+ iy (* (+ (float caret-li) 0.5) lh)) scroll-y)))
+              (list cx (max iy (- cy (* ch 0.5))) 2.0 ch))
+          (let* ((caret-px (egaf--measure-text-width
+                            (substring disp 0 caret) sz font wt nil))
+                 (scroll-x (if (> (+ caret-px 8.0) iw) (- (+ caret-px 8.0) iw) 0.0))
+                 (cx (min (+ ix iw) (max ix (- (+ ix caret-px) scroll-x))))
+                 (cy (+ iy (* ih 0.5))))
+            (list cx (- cy (* ch 0.5)) 2.0 ch)))))))
+
+(defun egaf--sync-ime-cursor-spot (app)
+  "Synchronize OS IME candidate cursor spot on APP's canvas for focused editable."
+  (when (and (egaf-app-p app)
+             (not (egaf-app-headless app))
+             (egaf-app-canvas app)
+             (egfx-live-p (egaf-app-canvas app)))
+    (let* ((cv (egaf-app-canvas app))
+           (entry (egaf--focused-editable-entry app))
+           (rect (and entry
+                      (progn
+                        (egaf--sync-scroll-coords app)
+                        (egaf--editable-caret-rect entry (egaf-app-style app))))))
+      (if rect
+          (let ((sc (max 0.1 (float (or (egaf-app-effective-scale app) 1.0)))))
+            (egfx-set-ime-cursor-rect
+             cv
+             (* (nth 0 rect) sc)
+             (* (nth 1 rect) sc)
+             (max 2.0 (* (nth 2 rect) sc))
+             (max 12.0 (* (nth 3 rect) sc))))
+        (egfx-set-ime-cursor-rect cv nil)))))
+
 (defun egaf--editable-delete-selection (txt caret mark)
   "Delete active selection `(MARK .. CARET)' from TXT; return `(NEW-TXT . POS)'."
   (if (and (integerp mark) (/= mark caret))
@@ -1369,7 +1443,9 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
      (t
       (egaf-refresh app)))
     (when (and did-fast slb)
-      (cl-pushnew slb (egaf-app-dirty-scroll-coords app) :test #'eq))
+      (cl-pushnew slb (egaf-app-dirty-scroll-coords app) :test #'eq)
+      (when (egaf--focused-editable-entry app)
+        (egaf--sync-ime-cursor-spot app)))
     ;; Infinite-scroll pagination hook (`:on-reach-end' + `:reach-end-threshold').
     (when-let* ((on-end (and slb (plist-get sprops :on-reach-end)))
                 ((functionp on-end))
@@ -2481,7 +2557,8 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                :ui-scale (egaf-app-effective-scale app)
                :inspector (egaf--inspector-state app)
                :file-cache (egaf-app-file-cache app)
-               :on-image-ready (egaf--on-image-ready-for app)))))))
+               :on-image-ready (egaf--on-image-ready-for app)))
+        (egaf--sync-ime-cursor-spot app)))))
 
 (defun egaf--prepare-virtual-node (node style vw)
   "Expand `component', `:class', `($ :var)', and font/color on virtual NODE."
@@ -2786,6 +2863,7 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                  :inspector (egaf--inspector-state app)
                  :file-cache (egaf-app-file-cache app)
                  :on-image-ready (egaf--on-image-ready-for app)))
+          (egaf--sync-ime-cursor-spot app)
           (when (fboundp 'egaf--dom-notify-flush)
             (egaf--dom-notify-flush app))))))))
 
@@ -2871,6 +2949,7 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
           (when (eq egaf--buffer-app app)
             (setq egaf--buffer-app nil))))
       (when (and cv (egfx-live-p cv))
+        (ignore-errors (egfx-set-ime-cursor-rect cv nil))
         (ignore-errors (egfx-close cv)))))
   t)
 
@@ -3068,11 +3147,9 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
          (use-mock (or (eq backend 'mock) (eq egfx-default-backend 'mock)))
          (eff-backend (or backend (if use-mock 'mock 'native-gpu)))
          (eff-fallback (or fallback (if use-mock '(mock) '(ascii))))
-         (inline-target-p (or (eq in 'point) (overlayp in)))
          (target-in (cond
-                     (inline-target-p in)
-                     (use-mock 'detached)
                      (in in)
+                     (use-mock 'detached)
                      (t (or window (get-buffer-window buf) (selected-window)))))
          (width (round (or (egaf-app-width app) 1000.0)))
          (height (round (or (egaf-app-height app) 680.0)))

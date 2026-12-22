@@ -176,6 +176,7 @@
           :z-index (egfx-surface-z-index surface)
           :pointer (egfx-surface-pointer-mode surface)
           :keyboard (egfx-surface-keyboard-mode surface)
+          :ime-rect (copy-sequence (egfx-surface-ime-pushed-rect surface))
           :pacing (or (egfx-surface-pacing surface) 'on-demand)
           :fps (or (egfx-surface-fps surface) 60.0)
           :fit (or (egfx-surface-fit-mode surface) 'fill)
@@ -446,7 +447,9 @@ Emacs Lisp byte string, avoiding GC pressure at 60 FPS."
 (defun egfx--surface-destroy (surface)
   "Destroy internal SURFACE idempotently, releasing all native and Emacs resources."
   (when (and (egfx-surface-p surface) (egfx-surface-live-p surface))
-    (setf (egfx-surface-live-p surface) nil)
+    (setf (egfx-surface-live-p surface) nil
+          (egfx-surface-ime-rect surface) nil)
+    (egfx--sync-surface-ime-spot surface nil)
     (egfx--leave-full-occlusion surface)
     (egfx--clear-mirror-overlays surface)
     (egfx--fallback-clear-overlay surface)
