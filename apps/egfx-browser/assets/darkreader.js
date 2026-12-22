@@ -8575,6 +8575,29 @@
                 rules.push(...group);
             }
         });
+        if (theme.mode === 1) {
+            const bdBright = clamp(
+                Math.round(84 * ((theme.brightness || 100) / 100)),
+                40,
+                130
+            );
+            const bdContrast = clamp(
+                Math.round(105 * ((theme.contrast || 100) / 100)),
+                50,
+                150
+            );
+            const bdSepia =
+                theme.sepia > 0
+                    ? ` sepia(${clamp(theme.sepia, 0, 100)}%)`
+                    : "";
+            rules.push(
+                [
+                    'html[data-darkreader-scheme="dark"] canvas[data-darkreader-backdrop="1"] {',
+                    `    filter: invert(0.92) hue-rotate(180deg) brightness(${bdBright}%) contrast(${bdContrast}%)${bdSepia} !important;`,
+                    "}"
+                ].join("\n")
+            );
+        }
         return rules.join("\n");
     }
     function createStaticStyleOverrides() {
@@ -8976,6 +8999,7 @@
         );
         addDOMReadyListener(onDOMReady);
         setupDocumentPiPFontFix();
+        setupBackdropCanvasAdaptation();
     }
     function stopWatchingForUpdates() {
         styleManagers.forEach((manager) => manager.pause());
@@ -9163,6 +9187,7 @@
                 palette.border.forEach((color) =>
                     modifyBorderColor(color, theme)
                 );
+                scheduleInversionStyleUpdate();
                 return;
             }
             clearColorPalette();
@@ -9324,6 +9349,661 @@
             docPiP.removeEventListener("enter", onPiPEnter);
             removeFontCSS();
             pipListenerRegistered = false;
+        });
+    }
+    let backdropCanvasRegistered = false;
+    function setupBackdropCanvasAdaptation() {
+        if (backdropCanvasRegistered || !document.documentElement) {
+            return;
+        }
+        backdropCanvasRegistered = true;
+        let scanTimer = 0;
+        let retryTimer = 0;
+        let retryCount = 0;
+        let scratchCanvas = null;
+        let scratchCtx = null;
+        const parseCssRgba = (raw) => {
+            if (!raw || raw === "transparent") {
+                return {r: 0, g: 0, b: 0, a: 0};
+            }
+            try {
+                const c = parseColorWithCache(raw);
+                if (c) {
+                    return {
+                        r: c.r,
+                        g: c.g,
+                        b: c.b,
+                        a: typeof c.a === "number" ? c.a : 1
+                    };
+                }
+            } catch (_e) {}
+            const m = String(raw).match(
+                /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+%?))?/i
+            );
+            if (!m) {
+                return null;
+            }
+            let a = 1;
+            if (m[4] !== undefined) {
+                a = m[4].endsWith("%")
+                    ? parseFloat(m[4]) / 100
+                    : parseFloat(m[4]);
+            }
+            return {r: +m[1], g: +m[2], b: +m[3], a};
+        };
+        const colorLightness = (raw) => {
+            const c = parseCssRgba(raw);
+            if (!c || c.a < 0.15) {
+                return -1;
+            }
+            return getSRGBLightness(c.r, c.g, c.b);
+        };
+        const medianOf = (arr) => {
+            if (!arr.length) {
+                return -1;
+            }
+            const sorted = arr.slice().sort((a, b) => a - b);
+            return sorted[Math.floor(sorted.length / 2)];
+        };
+        const isPureBackdropWrapper = (el) => {
+            if ((el.textContent || "").trim().length > 0) {
+                return false;
+            }
+            if (
+                typeof el.querySelector === "function" &&
+                el.querySelector(
+                    "h1,h2,h3,h4,p,a,button,input,textarea,nav,header"
+                )
+            ) {
+                return false;
+            }
+            return true;
+        };
+        const findBackdropWrapper = (canvas, rect) => {
+            let wrap = canvas;
+            let outOfFlow = false;
+            const cPos = getComputedStyle(canvas).position;
+            if (cPos === "absolute" || cPos === "fixed" || cPos === "sticky") {
+                outOfFlow = true;
+            }
+            let cur = canvas.parentElement;
+            for (
+                let depth = 0;
+                depth < 2 &&
+                cur &&
+                cur !== document.body &&
+                cur !== document.documentElement;
+                depth++, cur = cur.parentElement
+            ) {
+                if (!isPureBackdropWrapper(cur)) {
+                    break;
+                }
+                const pr = cur.getBoundingClientRect();
+                if (
+                    Math.abs(pr.width - rect.width) <= 24 &&
+                    Math.abs(pr.height - rect.height) <= 24
+                ) {
+                    wrap = cur;
+                    const pPos = getComputedStyle(cur).position;
+                    if (
+                        pPos === "absolute" ||
+                        pPos === "fixed" ||
+                        pPos === "sticky"
+                    ) {
+                        outOfFlow = true;
+                    }
+                } else {
+                    break;
+                }
+            }
+            return {wrap, outOfFlow};
+        };
+        const findContentContainer = (wrap) => {
+            let cur = wrap.parentElement;
+            while (cur && cur !== document.documentElement) {
+                const txt = (cur.textContent || "").trim();
+                if (txt.length >= 2) {
+                    return cur;
+                }
+                if (cur === document.body) {
+                    return document.body;
+                }
+                cur = cur.parentElement;
+            }
+            return document.body || document.documentElement;
+        };
+        const hasOpaqueBackdropBetween = (el, stopEl) => {
+            let cur = el;
+            for (
+                let d = 0;
+                cur &&
+                d < 12 &&
+                cur !== stopEl &&
+                cur !== document.body &&
+                cur !== document.documentElement;
+                d++, cur = cur.parentElement
+            ) {
+                const cs = getComputedStyle(cur);
+                if (cs.backgroundImage && cs.backgroundImage !== "none") {
+                    return true;
+                }
+                const bg = parseCssRgba(cs.backgroundColor);
+                if (bg && bg.a >= 0.72) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const directChildOf = (ancestor, node) => {
+            let cur = node;
+            while (cur && cur.parentElement && cur.parentElement !== ancestor) {
+                cur = cur.parentElement;
+            }
+            return cur && cur.parentElement === ancestor ? cur : null;
+        };
+        const branchZIndex = (branch) => {
+            let cur = branch;
+            for (let d = 0; cur && d < 3; d++) {
+                const cs = getComputedStyle(cur);
+                if (cs.zIndex && cs.zIndex !== "auto") {
+                    const z = parseInt(cs.zIndex, 10);
+                    if (!Number.isNaN(z)) {
+                        return z;
+                    }
+                }
+                if (cur.children && cur.children.length === 1) {
+                    cur = cur.children[0];
+                } else {
+                    break;
+                }
+            }
+            return 0;
+        };
+        const isAboveCanvas = (el, canvas, wrap, container, cvRect, vw, vh) => {
+            const er = el.getBoundingClientRect();
+            if (er.width < 4 || er.height < 4) {
+                return false;
+            }
+            const il = Math.max(er.left, cvRect.left);
+            const it = Math.max(er.top, cvRect.top);
+            const ir = Math.min(er.right, cvRect.right);
+            const ib = Math.min(er.bottom, cvRect.bottom);
+            if (ir - il < 4 || ib - it < 4) {
+                return false;
+            }
+            const cx = (il + ir) * 0.5;
+            const cy = (it + ib) * 0.5;
+            if (
+                cx >= 0 &&
+                cx < vw &&
+                cy >= 0 &&
+                cy < vh &&
+                typeof document.elementsFromPoint === "function"
+            ) {
+                try {
+                    const stack = document.elementsFromPoint(cx, cy);
+                    let elIdx = -1;
+                    let cvIdx = -1;
+                    for (let i = 0; i < stack.length; i++) {
+                        const s = stack[i];
+                        if (cvIdx < 0 && (s === canvas || s === wrap)) {
+                            cvIdx = i;
+                        }
+                        if (
+                            elIdx < 0 &&
+                            (s === el ||
+                                el.contains(s) ||
+                                (s.contains(el) &&
+                                    s !== container &&
+                                    !s.contains(canvas)))
+                        ) {
+                            elIdx = i;
+                        }
+                    }
+                    if (cvIdx >= 0) {
+                        return elIdx >= 0 && elIdx < cvIdx;
+                    }
+                } catch (_e) {}
+            }
+            const cvBranch = directChildOf(container, wrap);
+            const elBranch = directChildOf(container, el);
+            if (cvBranch && elBranch && cvBranch !== elBranch) {
+                const cvZ = branchZIndex(cvBranch);
+                const elZ = branchZIndex(elBranch);
+                if (elZ !== cvZ) {
+                    return elZ > cvZ;
+                }
+                return Boolean(
+                    cvBranch.compareDocumentPosition(elBranch) & 4
+                );
+            }
+            return false;
+        };
+        const collectForegroundText = (
+            canvas,
+            wrap,
+            container,
+            cvRect,
+            vw,
+            vh
+        ) => {
+            const out = [];
+            const seen = new Set();
+            const tryEl = (el) => {
+                if (
+                    out.length >= 6 ||
+                    !el ||
+                    seen.has(el) ||
+                    wrap.contains(el) ||
+                    el.contains(canvas)
+                ) {
+                    return;
+                }
+                const txt = (el.textContent || "").trim();
+                if (txt.length < 2) {
+                    return;
+                }
+                const cs = getComputedStyle(el);
+                if (
+                    cs.display === "none" ||
+                    cs.visibility === "hidden" ||
+                    parseFloat(cs.opacity) < 0.15
+                ) {
+                    return;
+                }
+                if (hasOpaqueBackdropBetween(el, container)) {
+                    return;
+                }
+                if (!isAboveCanvas(el, canvas, wrap, container, cvRect, vw, vh)) {
+                    return;
+                }
+                seen.add(el);
+                out.push(el);
+            };
+            const prioList = container.querySelectorAll(
+                'h1,h2,h3,h4,[role="heading"]'
+            );
+            for (let i = 0; i < prioList.length && i < 32 && out.length < 6; i++) {
+                tryEl(prioList[i]);
+            }
+            const list = container.querySelectorAll(
+                "p,a,button,span,label,li"
+            );
+            for (let i = 0; i < list.length && i < 96 && out.length < 6; i++) {
+                tryEl(list[i]);
+            }
+            if (out.length < 3 && cvRect.top < 120) {
+                const navList = document.querySelectorAll(
+                    "header a,header button,nav a"
+                );
+                for (
+                    let j = 0;
+                    j < navList.length && j < 32 && out.length < 6;
+                    j++
+                ) {
+                    tryEl(navList[j]);
+                }
+            }
+            return out;
+        };
+        const sampleCanvasPixels = (canvas) => {
+            try {
+                if (!canvas.width || !canvas.height) {
+                    return {hasPixels: false, lum: -1};
+                }
+                if (!scratchCtx) {
+                    scratchCanvas = document.createElement("canvas");
+                    scratchCanvas.width = 16;
+                    scratchCanvas.height = 16;
+                    scratchCtx = scratchCanvas.getContext("2d", {
+                        willReadFrequently: true
+                    });
+                }
+                if (!scratchCtx) {
+                    return {hasPixels: false, lum: -1};
+                }
+                scratchCtx.clearRect(0, 0, 16, 16);
+                scratchCtx.drawImage(canvas, 0, 0, 16, 16);
+                const data = scratchCtx.getImageData(0, 0, 16, 16).data;
+                let opaque = 0;
+                let wSum = 0;
+                let lSum = 0;
+                for (let i = 0; i < data.length; i += 4) {
+                    const a = data[i + 3];
+                    if (a >= 40) {
+                        opaque++;
+                        const w = a / 255;
+                        wSum += w;
+                        lSum +=
+                            getSRGBLightness(
+                                data[i],
+                                data[i + 1],
+                                data[i + 2]
+                            ) * w;
+                    }
+                }
+                if (opaque / 256 >= 0.25 && wSum > 0) {
+                    return {hasPixels: true, lum: lSum / wSum};
+                }
+            } catch (_e) {}
+            return {hasPixels: false, lum: -1};
+        };
+        const ensureProbeNoTransStyle = () => {
+            const root = document.head || document.documentElement;
+            if (!root) {
+                return null;
+            }
+            let el = root.querySelector(".darkreader--backdrop-probe");
+            if (!el) {
+                el = document.createElement("style");
+                el.className = "darkreader darkreader--backdrop-probe";
+                el.textContent =
+                    'html[data-darkreader-probing="1"],html[data-darkreader-probing="1"] *{transition:none!important;}';
+                root.appendChild(el);
+            }
+            return el;
+        };
+        const probeOriginalColors = (els) => {
+            const results = new Map();
+            if (!els.length) {
+                return results;
+            }
+            const probeStyle = ensureProbeNoTransStyle();
+            const disabledStyles = [];
+            const disabledSheets = [];
+            try {
+                document.documentElement.setAttribute(
+                    "data-darkreader-probing",
+                    "1"
+                );
+                const ss = document.querySelectorAll("style.darkreader");
+                for (let i = 0; i < ss.length; i++) {
+                    const st = ss[i];
+                    if (st === probeStyle) {
+                        continue;
+                    }
+                    if (st.sheet) {
+                        if (!st.sheet.disabled) {
+                            disabledStyles.push([st, true]);
+                            st.sheet.disabled = true;
+                        }
+                    } else if (!st.disabled) {
+                        disabledStyles.push([st, false]);
+                        st.disabled = true;
+                    }
+                }
+                const ads = document.adoptedStyleSheets;
+                if (ads && ads.length) {
+                    for (let j = 0; j < ads.length; j++) {
+                        try {
+                            const sh = ads[j];
+                            if (
+                                sh &&
+                                !sh.disabled &&
+                                sh.cssRules &&
+                                sh.cssRules.length > 0 &&
+                                sh.cssRules[0].selectorText &&
+                                sh.cssRules[0].selectorText.startsWith(
+                                    "#__darkreader"
+                                )
+                            ) {
+                                disabledSheets.push(sh);
+                                sh.disabled = true;
+                            }
+                        } catch (_e) {}
+                    }
+                }
+                for (let k = 0; k < els.length; k++) {
+                    const el = els[k];
+                    results.set(el, colorLightness(getComputedStyle(el).color));
+                }
+            } catch (_e) {
+            } finally {
+                for (let i = 0; i < disabledStyles.length; i++) {
+                    const [st, usedSheet] = disabledStyles[i];
+                    if (usedSheet && st.sheet) {
+                        st.sheet.disabled = false;
+                    } else {
+                        st.disabled = false;
+                    }
+                }
+                for (let j = 0; j < disabledSheets.length; j++) {
+                    disabledSheets[j].disabled = false;
+                }
+                document.documentElement.removeAttribute(
+                    "data-darkreader-probing"
+                );
+            }
+            return results;
+        };
+        const scanBackdropCanvases = () => {
+            scanTimer = 0;
+            if (
+                !theme ||
+                theme.mode !== 1 ||
+                document.documentElement.getAttribute(
+                    "data-darkreader-scheme"
+                ) !== "dark"
+            ) {
+                return;
+            }
+            const canvases = document.querySelectorAll("canvas");
+            if (!canvases.length) {
+                return;
+            }
+            const vw =
+                window.innerWidth ||
+                document.documentElement.clientWidth ||
+                1024;
+            const vh =
+                window.innerHeight ||
+                document.documentElement.clientHeight ||
+                768;
+            let hasTinyUnready = false;
+            const needAuthorProbe = [];
+            const probeElSet = new Set();
+            for (let i = 0; i < canvases.length && i < 24; i++) {
+                const canvas = canvases[i];
+                if (!canvas.isConnected) {
+                    continue;
+                }
+                const tiAttr = canvas.getAttribute("tabindex");
+                if (tiAttr !== null && parseInt(tiAttr, 10) >= 0) {
+                    canvas.removeAttribute("data-darkreader-backdrop");
+                    continue;
+                }
+                const role = (canvas.getAttribute("role") || "").toLowerCase();
+                if (
+                    role === "img" ||
+                    role === "application" ||
+                    (canvas.closest &&
+                        canvas.closest(
+                            "video,.video-player,[data-darkreader-backdrop-ignore]"
+                        ))
+                ) {
+                    canvas.removeAttribute("data-darkreader-backdrop");
+                    continue;
+                }
+                const rect = canvas.getBoundingClientRect();
+                if (rect.width < 240 || rect.height < 140) {
+                    if (rect.width === 0 || rect.height === 0) {
+                        hasTinyUnready = true;
+                    }
+                    canvas.removeAttribute("data-darkreader-backdrop");
+                    continue;
+                }
+                const cs = getComputedStyle(canvas);
+                if (
+                    cs.display === "none" ||
+                    cs.visibility === "hidden" ||
+                    parseFloat(cs.opacity) <= 0.01
+                ) {
+                    canvas.removeAttribute("data-darkreader-backdrop");
+                    continue;
+                }
+                const {wrap, outOfFlow} = findBackdropWrapper(canvas, rect);
+                if (!outOfFlow) {
+                    canvas.removeAttribute("data-darkreader-backdrop");
+                    continue;
+                }
+                const container = findContentContainer(wrap);
+                const cr = container.getBoundingClientRect();
+                const viewportScale =
+                    rect.width >= vw * 0.45 && rect.height >= vh * 0.25;
+                const containerScale =
+                    cr.width >= 240 &&
+                    cr.height >= 140 &&
+                    rect.width >= cr.width * 0.75 &&
+                    rect.height >= cr.height * 0.6;
+                if (!viewportScale && !containerScale) {
+                    canvas.removeAttribute("data-darkreader-backdrop");
+                    continue;
+                }
+                const fgEls = collectForegroundText(
+                    canvas,
+                    wrap,
+                    container,
+                    rect,
+                    vw,
+                    vh
+                );
+                if (!fgEls.length) {
+                    canvas.removeAttribute("data-darkreader-backdrop");
+                    continue;
+                }
+                const px = sampleCanvasPixels(canvas);
+                if (px.hasPixels) {
+                    if (px.lum < 0.36) {
+                        canvas.removeAttribute("data-darkreader-backdrop");
+                        continue;
+                    }
+                    if (px.lum >= 0.52) {
+                        canvas.setAttribute("data-darkreader-backdrop", "1");
+                        continue;
+                    }
+                }
+                const drLums = [];
+                for (let f = 0; f < fgEls.length; f++) {
+                    const l = colorLightness(getComputedStyle(fgEls[f]).color);
+                    if (l >= 0) {
+                        drLums.push(l);
+                    }
+                }
+                const drMed = medianOf(drLums);
+                if (drMed <= 0.48) {
+                    canvas.removeAttribute("data-darkreader-backdrop");
+                    continue;
+                }
+                needAuthorProbe.push({canvas, fgEls});
+                for (let f = 0; f < fgEls.length; f++) {
+                    probeElSet.add(fgEls[f]);
+                }
+            }
+            if (needAuthorProbe.length > 0) {
+                const origMap = probeOriginalColors(Array.from(probeElSet));
+                for (let p = 0; p < needAuthorProbe.length; p++) {
+                    const {canvas, fgEls} = needAuthorProbe[p];
+                    const origLums = [];
+                    for (let f = 0; f < fgEls.length; f++) {
+                        const l = origMap.get(fgEls[f]);
+                        if (typeof l === "number" && l >= 0) {
+                            origLums.push(l);
+                        }
+                    }
+                    const origMed = medianOf(origLums);
+                    if (origMed >= 0 && origMed < 0.45) {
+                        canvas.setAttribute("data-darkreader-backdrop", "1");
+                    } else {
+                        canvas.removeAttribute("data-darkreader-backdrop");
+                    }
+                }
+            }
+            if (hasTinyUnready && retryCount < 3 && !retryTimer) {
+                retryCount++;
+                retryTimer = setTimeout(() => {
+                    retryTimer = 0;
+                    scheduleScan(0);
+                }, 450);
+            }
+        };
+        const scheduleScan = (delay = 120) => {
+            if (scanTimer) {
+                clearTimeout(scanTimer);
+            }
+            scanTimer = setTimeout(scanBackdropCanvases, delay);
+        };
+        const nodeHasCanvas = (n) => {
+            if (!n || n.nodeType !== 1) {
+                return false;
+            }
+            return (
+                n.tagName === "CANVAS" ||
+                (typeof n.querySelector === "function" &&
+                    n.querySelector("canvas") !== null)
+            );
+        };
+        const backdropObserver = new MutationObserver((mutations) => {
+            let need = false;
+            for (let i = 0; i < mutations.length; i++) {
+                const m = mutations[i];
+                if (
+                    m.type === "attributes" &&
+                    m.target === document.documentElement
+                ) {
+                    if (
+                        document.documentElement.getAttribute(
+                            "data-darkreader-scheme"
+                        ) === "dark"
+                    ) {
+                        need = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (m.type === "childList" && m.addedNodes.length > 0) {
+                    for (let j = 0; j < m.addedNodes.length; j++) {
+                        if (nodeHasCanvas(m.addedNodes[j])) {
+                            need = true;
+                            break;
+                        }
+                    }
+                    if (need) {
+                        break;
+                    }
+                }
+            }
+            if (need) {
+                retryCount = 0;
+                scheduleScan(120);
+            }
+        });
+        backdropObserver.observe(document.documentElement, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ["data-darkreader-scheme"]
+        });
+        const onLoadOrResize = () => scheduleScan(160);
+        window.addEventListener("load", onLoadOrResize, {passive: true});
+        window.addEventListener("resize", onLoadOrResize, {passive: true});
+        scheduleScan(60);
+        cleaners.push(() => {
+            if (scanTimer) {
+                clearTimeout(scanTimer);
+                scanTimer = 0;
+            }
+            if (retryTimer) {
+                clearTimeout(retryTimer);
+                retryTimer = 0;
+            }
+            backdropObserver.disconnect();
+            window.removeEventListener("load", onLoadOrResize);
+            window.removeEventListener("resize", onLoadOrResize);
+            forEach(
+                document.querySelectorAll("canvas[data-darkreader-backdrop]"),
+                (el) => el.removeAttribute("data-darkreader-backdrop")
+            );
+            backdropCanvasRegistered = false;
         });
     }
     function removeDynamicTheme() {

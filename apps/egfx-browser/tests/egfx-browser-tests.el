@@ -8006,6 +8006,13 @@ loading percent, INPUT, PASS, CARET, and in-page Find across wide/narrow/fill."
     ;; and skip Dark Reader's own `--darkreader-*` inline properties.
     (should (string-match-p "!property\\.startsWith(\"--darkreader-\")" src))
     (should (string-match-p "rule\\.element && !rule\\.element\\.isConnected" src))
+    ;; Light decorative backdrop `<canvas>` elements behind dark author text (e.g. WebGL
+    ;; hero shaders / flow-field backgrounds) receive hue-preserving inversion only while
+    ;; Dark Reader is active, without touching interactive/in-flow/already-dark canvases.
+    (should (string-match-p "function setupBackdropCanvasAdaptation" src))
+    (should (string-match-p "canvas\\[data-darkreader-backdrop=\"1\"\\]" src))
+    (should (string-match-p "invert(0\\.92) hue-rotate(180deg)" src))
+    (should (string-match-p "probeOriginalColors" src))
     ;; Verify valid JS syntax when Node is available.
     (when (executable-find "node")
       (should (= 0 (call-process "node" nil nil nil "--check" dr-file))))))
