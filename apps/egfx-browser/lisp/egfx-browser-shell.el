@@ -220,13 +220,13 @@ Prevents side-by-side Emacs code + browser splits from squeezing web pages.
   :type 'boolean
   :group 'egfx-browser)
 
-(defcustom egfx-browser-show-mode-line nil
+(defcustom egfx-browser-show-mode-line t
   "When non-nil, keep Emacs's bottom `mode-line' visible on EGAF browser windows.
-Defaults to nil so the native WebView extends flush to the bottom of the
-browser window when the EGAF GPU chrome shell is active, hiding redundant
-editor indicators (`U:---', line/column, `All').  Automatically restores the
-window's `mode-line' whenever the window switches to a non-browser buffer or
-the EGAF chrome shell tears down."
+Defaults to t so Emacs window numbers (`winum'), project status, split-window
+boundaries, and global mode-line segments stay visible.  Automatically hides
+the window's `mode-line' during `<f11>' or HTML5 fullscreen (or on active EGAF
+browser windows when customized to nil) and restores it immediately on exit or
+buffer switch."
   :type 'boolean
   :set (lambda (sym val)
          (set-default sym val)
@@ -4685,29 +4685,32 @@ Emacs `mode-line' whenever a window switches to any non-browser buffer."
     (dolist (fr (frame-list))
       (when (and (frame-live-p fr)
                  (not (egfx-browser--shell-internal-frame-p fr)))
-        (dolist (w (window-list fr 'no-minibuf))
-          (when (window-live-p w)
-            (let* ((has-browser (and (egfx-browser--all-buffers t)
-                                     (with-current-buffer (window-buffer w)
-                                       (derived-mode-p 'egfx-browser-mode))))
-                   (want-hide (and has-browser
-                                   (not egfx-browser-show-mode-line)
-                                   (egfx-browser--shell-active-p w))))
-              (cond
-               (want-hide
-                (when (or (null (window-parameter w 'mode-line-format))
-                          (window-parameter w 'egfx-browser-hid-mode-line))
-                  (unless (eq (window-parameter w 'mode-line-format) 'none)
-                    (set-window-parameter w 'egfx-browser-hid-mode-line t)
-                    (set-window-parameter w 'mode-line-format 'none)
-                    (force-window-update w)
-                    (setq any-changed t))))
-               ((window-parameter w 'egfx-browser-hid-mode-line)
-                (set-window-parameter w 'egfx-browser-hid-mode-line nil)
-                (when (eq (window-parameter w 'mode-line-format) 'none)
-                  (set-window-parameter w 'mode-line-format nil))
-                (force-window-update w)
-                (setq any-changed t))))))))
+        (let ((fs-active (plist-get (frame-parameter fr 'egfx-browser-fullscreen-state)
+                                    :active)))
+          (dolist (w (window-list fr 'no-minibuf))
+            (when (window-live-p w)
+              (let* ((has-browser (and (egfx-browser--all-buffers t)
+                                       (with-current-buffer (window-buffer w)
+                                         (derived-mode-p 'egfx-browser-mode))))
+                     (want-hide (and has-browser
+                                     (or fs-active
+                                         (and (not egfx-browser-show-mode-line)
+                                              (egfx-browser--shell-active-p w))))))
+                (cond
+                 (want-hide
+                  (when (or (null (window-parameter w 'mode-line-format))
+                            (window-parameter w 'egfx-browser-hid-mode-line))
+                    (unless (eq (window-parameter w 'mode-line-format) 'none)
+                      (set-window-parameter w 'egfx-browser-hid-mode-line t)
+                      (set-window-parameter w 'mode-line-format 'none)
+                      (force-window-update w)
+                      (setq any-changed t))))
+                 ((window-parameter w 'egfx-browser-hid-mode-line)
+                  (set-window-parameter w 'egfx-browser-hid-mode-line nil)
+                  (when (eq (window-parameter w 'mode-line-format) 'none)
+                    (set-window-parameter w 'mode-line-format nil))
+                  (force-window-update w)
+                  (setq any-changed t)))))))))
     any-changed))
 
 (defun egfx-browser--shell-bump ()

@@ -4,10 +4,10 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.3.4
+;; Version: 0.3.5
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: processes, terminals, comm, gui, graphics
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.11") (egaf "0.1.11") (egfx-mesh "0.1.13"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.18") (egaf "0.1.14") (egfx-mesh "0.1.20"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -237,8 +237,7 @@
   :render #'egaf-mesh--render
   :on-mount (lambda (a)
               (with-current-buffer (egaf-app-buffer a)
-                (setq-local egaf-visual-caret nil
-                            mode-line-format nil))
+                (setq-local egaf-visual-caret nil))
               (egfx-mesh-ensure-connected t)
               (egaf-mesh-refresh (egaf-app-buffer a)))
   :on-unmount #'egaf-mesh--cleanup
@@ -268,8 +267,7 @@
   :render #'egaf-mesh--render-sidebar
   :on-mount (lambda (a)
               (with-current-buffer (egaf-app-buffer a)
-                (setq-local egaf-visual-caret nil
-                            mode-line-format nil))
+                (setq-local egaf-visual-caret nil))
               (egfx-mesh-ensure-connected t)
               (egaf-mesh-refresh (egaf-app-buffer a)))
   :on-unmount #'egaf-mesh--cleanup

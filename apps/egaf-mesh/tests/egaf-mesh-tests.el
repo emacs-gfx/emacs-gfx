@@ -133,6 +133,7 @@
                     (progn
                       (should (buffer-live-p buf))
                       (should (egaf-live-p app))
+                      (should (buffer-local-value 'mode-line-format buf))
                       (egaf-set app :paused t)
                       (egaf-set app :snapshot (egaf-mesh-test--10-machine-snapshot))
 

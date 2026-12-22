@@ -8875,13 +8875,13 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
             (egfx-browser--shell-teardown-if-idle)))))))
 
 (ert-deftest egfx-browser-test-window-mode-line-fullscreen-zoom-and-side-nav ()
-  "Verify window `mode-line' auto-hide, fullscreen, zoom sync, and side buttons."
+  "Verify default `mode-line' preservation, opt-in/fullscreen hide, zoom sync, and side buttons."
   (skip-unless (and (fboundp 'sqlite-available-p) (sqlite-available-p)))
+  (should (eq (default-value 'egfx-browser-show-mode-line) t))
   (egfx-browser-test--with-profile
     (egfx-browser-test--with-native-harness calls emit
       (let ((egfx-browser--force-egaf-shell t)
             (egfx-browser-chrome-engine 'egaf)
-            (egfx-browser-show-mode-line nil)
             (b1 nil))
         (unwind-protect
             (progn
@@ -8889,24 +8889,27 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
               (setq b1 (egfx-browser-open "https://example.com/p1"))
               (set-window-buffer (selected-window) b1)
               (egfx-browser--shell-sync t)
-              ;; 1. Window `mode-line' hidden (`'none') while buffer-local `mode-line-format' stays intact!
+              ;; 1. Default (`egfx-browser-show-mode-line' = t) keeps Emacs `mode-line' visible!
               (should (buffer-local-value 'mode-line-format b1))
-              (should (eq (window-parameter (selected-window) 'mode-line-format) 'none))
-              ;; Switching the window to `*scratch*' immediately restores Emacs `mode-line'!
-              (set-window-buffer (selected-window) (get-buffer-create "*scratch*"))
+              (should-not (window-parameter (selected-window) 'mode-line-format))
+              ;; Opt-in `egfx-browser-show-mode-line' = nil hides window `mode-line' (`'none')
+              ;; while preserving buffer-local `mode-line-format', and restores on buffer switch!
+              (let ((egfx-browser-show-mode-line nil))
+                (egfx-browser--shell-sync t)
+                (should (buffer-local-value 'mode-line-format b1))
+                (should (eq (window-parameter (selected-window) 'mode-line-format) 'none))
+                (set-window-buffer (selected-window) (get-buffer-create "*scratch*"))
+                (egfx-browser--shell-sync t)
+                (should-not (window-parameter (selected-window) 'mode-line-format))
+                (set-window-buffer (selected-window) b1)
+                (egfx-browser--shell-sync t)
+                (should (eq (window-parameter (selected-window) 'mode-line-format) 'none)))
+              ;; Returning `egfx-browser-show-mode-line' to t un-hides it immediately
               (egfx-browser--shell-sync t)
               (should-not (window-parameter (selected-window) 'mode-line-format))
-              (set-window-buffer (selected-window) b1)
-              (egfx-browser--shell-sync t)
-              (should (eq (window-parameter (selected-window) 'mode-line-format) 'none))
-              ;; Setting `egfx-browser-show-mode-line' to t un-hides it live
-              (let ((egfx-browser-show-mode-line t))
-                (egfx-browser--shell-sync t)
-                (should-not (window-parameter (selected-window) 'mode-line-format)))
-              (egfx-browser--shell-sync t)
-              (should (eq (window-parameter (selected-window) 'mode-line-format) 'none))
 
               ;; 2. Native `"egfx:fullscreen:1"' / `"egfx:fullscreen:0"' & `<f11>' toggle
+              ;;    auto-hide window `mode-line' even when `egfx-browser-show-mode-line' is t!
               (let ((fake-fs nil)
                     (noninteractive nil)
                     (orig-set-fp (symbol-function 'set-frame-parameter)))
@@ -8923,6 +8926,7 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
                                                       'egfx-browser-fullscreen-state)
                                      :html5))
                   (should (eq fake-fs 'fullboth))
+                  (should (eq (window-parameter (selected-window) 'mode-line-format) 'none))
                   ;; Fullscreen hides EGAF chrome so WebView occupies 100% of window
                   (let ((geom (egfx-browser--compute-shell-geometry
                                0 0 1280 800 :show-chrome nil)))
@@ -8932,16 +8936,19 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
                   (should-not (frame-parameter (selected-frame)
                                                'egfx-browser-fullscreen-state))
                   (should (null fake-fs))
-                  ;; `<f11>' (`egfx-browser-toggle-fullscreen') toggles frame fullscreen cleanly
+                  (should-not (window-parameter (selected-window) 'mode-line-format))
+                  ;; `<f11>' (`egfx-browser-toggle-fullscreen') hides and restores `mode-line' cleanly
                   (with-current-buffer b1 (egfx-browser-toggle-fullscreen))
                   (should (plist-get (frame-parameter (selected-frame)
                                                       'egfx-browser-fullscreen-state)
                                      :active))
                   (should (eq fake-fs 'fullboth))
+                  (should (eq (window-parameter (selected-window) 'mode-line-format) 'none))
                   (with-current-buffer b1 (egfx-browser-toggle-fullscreen))
                   (should-not (frame-parameter (selected-frame)
                                                'egfx-browser-fullscreen-state))
-                  (should (null fake-fs))))
+                  (should (null fake-fs))
+                  (should-not (window-parameter (selected-window) 'mode-line-format))))
 
               ;; 3. Native `Ctrl+Wheel' zoom sync (`"egfx:zoom:1.3500"') persists without echo loop
               (setq calls nil)

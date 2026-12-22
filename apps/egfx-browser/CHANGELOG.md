@@ -4,6 +4,12 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.17] - 2026-12-22
+
+### Changed
+
+- **Preserve Emacs `mode-line` by default (`egfx-browser-show-mode-line` = `t`)**: Keep Emacs's bottom `mode-line` visible on browser windows by default and hide it automatically only during `<f11>` / HTML5 fullscreen (or when `egfx-browser-show-mode-line` is explicitly customized to `nil`), restoring it immediately upon exiting fullscreen or switching buffers.
+
 ## [0.8.16] - 2026-12-22
 
 ### Changed

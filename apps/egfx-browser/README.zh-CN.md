@@ -92,7 +92,7 @@ make -C egfx-browser/native
   (setopt egaf-ui-scale 'auto                          ; 'auto（随系统 DPI 与字体高度）、倍率（如 1.25）或 '(:fixed . 1.2)
           egfx-browser-ui-scale 'inherit               ; 'inherit（默认继承 egaf-ui-scale）、'auto、倍率或 '(:fixed . N)
           egfx-browser-chrome-layout 'topbar           ; 'topbar、'classic、'sidebar 或 'minimal
-          egfx-browser-show-mode-line nil              ; nil 在 EGAF 外壳下自动隐藏冗余窗口 mode-line
+          egfx-browser-show-mode-line t                ; 默认 t 保留 Emacs 底部 mode-line（<f11>/HTML5 全屏时自动隐藏；设 nil 可在 EGAF 窗口隐藏）
           egfx-browser-topbar-height 'auto             ; 'auto、行数整数（2）、em（2.2）、'(dp . 40) 或 '(px . 40)
           egfx-browser-sidebar-width 'auto             ; 'auto、列数整数（30）、比例（0.2）、'(dp . 260) 或 '(px . 260)
           egfx-browser-tab-max-width 'auto             ; 'auto（Chrome 式四档压缩）、nil/'fill 均分、列数整数（22）或 '(dp . 188)

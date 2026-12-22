@@ -98,7 +98,7 @@ Run `M-x egfx-browser-doctor` to inspect native module, engine, SQLite, and capa
   (setopt egaf-ui-scale 'auto                          ; 'auto (OS DPI & font), multiplier (e.g. 1.25), or '(:fixed . 1.2)
           egfx-browser-ui-scale 'inherit               ; 'inherit (default), 'auto, multiplier, or '(:fixed . N)
           egfx-browser-chrome-layout 'topbar           ; 'topbar, 'classic, 'sidebar, or 'minimal
-          egfx-browser-show-mode-line nil              ; nil hides redundant window mode-line under EGAF shell
+          egfx-browser-show-mode-line t                ; t keeps Emacs mode-line visible (auto-hides in <f11>/HTML5 fullscreen; nil hides on EGAF windows)
           egfx-browser-topbar-height 'auto             ; 'auto (~2.2em), lines int (2), em (2.2), '(dp . 40), '(px . 40)
           egfx-browser-sidebar-width 'auto             ; 'auto (~14.5em), cols int (30), ratio (0.2), '(dp . 260), '(px . 260)
           egfx-browser-tab-max-width 'auto             ; 'auto (~10.5em, Chrome-style shrink-to-fit), nil/'fill, cols int (22), ratio, '(dp . 188)
