@@ -2,6 +2,13 @@
 
 All notable changes to `egfx` are documented in this file.
 
+## [0.2.18] - 2026-12-22
+
+### Changed
+
+- **Single-source 2D GPU shader pipeline & watertight terminal cell geometry**: Generate Vulkan GLSL 450 (SPIR-V), macOS Metal MSL, and Windows D3D11 HLSL 2D shaders from a single specification (`native/core/egfx_2d_shader_src.py`), snap `kind == 1` crisp rects to exact physical pixel boundaries while coalescing contiguous same-color runs per terminal row, quantize `egfx-term` cell metrics (`cell_w`, `cell_h`, `ascender`, `descender`, `origin_x`, `origin_y`) to integer physical pixels, and classify Powerline (`U+E0B0..U+E0D7`), box-drawing (`U+2500..U+257F`), block elements (`U+2580..U+259F`), and Braille (`U+2800..U+28FF`) codepoints into exact cell-box synthesis (`egfx_term_classify_cp`) so adjacent terminal cells and Powerline chevrons render without subpixel seams or baseline clipping across integer and fractional DPI scales.
+- **Platform-independent L0 native surface state machine**: Unify native host surface lifecycle transitions (`UNREALIZED -> REALIZED_HIDDEN -> VISIBLE` / `DESTROYED`), atomic creation rollback, and hide-time geometry preservation in `native/core/egfx_host_fsm.{h,c}` across macOS, Windows, Linux, and stub hosts, removing platform branches from `lisp/egfx-anchor.el` and `lisp/egfx-sync.el`.
+
 ## [0.2.14] - 2026-12-18
 
 ### Fixed

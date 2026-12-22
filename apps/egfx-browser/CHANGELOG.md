@@ -4,6 +4,16 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.16] - 2026-12-22
+
+### Changed
+
+- **Single-source injected JS asset manifest & unified pure-C11 WebView core**: Drive injected JavaScript asset versions, load ordering, and origin policies across Elisp, Python, and `egfx-meshd` from `assets/manifest.json`, gate daemon-backed menu actions dynamically on negotiated session capabilities in `lisp/egfx-browser-menu.el`, and share URL normalization, `egfx:` IPC bridge parsing, dark-mode CSS/JS builders, accelerator passthrough policy, cookie header serialization, and MIME lookup across macOS `WKWebView`, Linux `WebKitGTK`, and Windows `WebView2` via `native/egfx_webview_common.{h,c}`.
+
+### Fixed
+
+- **Windows Edge WebView2 pre-controller queuing, non-inheriting daemon autostart & `$BROWSER` wrapper**: Queue cookies, cookie queries, and JavaScript evaluations issued before asynchronous `CreateCoreWebView2Controller` completion in strict causal FIFO order (`cookies -> cookie_queries -> pending_url/html -> pending_js`) in `native/egfx_webview_win32.c`, spawn detached `egfx-meshd` processes without inherited stdio pipe handles on Windows so first-run daemon autostart never stalls Emacs `call-process`, skip unconfigured Microsoft Store `WindowsApps\python3.exe` stubs in `lisp/egfx-browser-client.el`, and run `bin/egfx-browser-open` synchronously via `subprocess.call` on Windows.
+
 ## [0.8.15] - 2026-12-22
 
 ### Added

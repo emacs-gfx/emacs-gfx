@@ -12,40 +12,40 @@
           "urls": [
             "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-darwin-arm64"
           ],
-          "sha256": "c1ad2fc6368849933306499c5cf7028a93e387fb69f30c1e3f3c3878d8fad098",
-          "size": 8425120
+          "sha256": "d0717722f882ffaa922d10a33cb6876ff98ae64cb131b20a439df8bcedeb90a4",
+          "size": 8623296
         },
         "darwin-x86_64": {
           "file": "egfx-meshd-v1-darwin-x86_64",
           "urls": [
             "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-darwin-x86_64"
           ],
-          "sha256": "77f3f5d1660840c78f59c675e4ac4cdfc978548a7daae3fadac99f562243cc3a",
-          "size": 9138688
+          "sha256": "3c322e97e14672de341f33045213ebff7f82ae66fb0b7cba8e037d2f0ff9e5f4",
+          "size": 9156368
         },
         "linux-arm64": {
           "file": "egfx-meshd-v1-linux-arm64",
           "urls": [
             "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-linux-arm64"
           ],
-          "sha256": "dbea0dbf794d64af251b912299e57fccb5eec0532af13ff5459845ae3a010550",
-          "size": 8540344
+          "sha256": "29637ec72cb99f6ba7896ac257639b9800d8badf77d1450d6e8c371ac8a81ac3",
+          "size": 8605928
         },
         "linux-x86_64": {
           "file": "egfx-meshd-v1-linux-x86_64",
           "urls": [
             "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-linux-x86_64"
           ],
-          "sha256": "4fa8571b6823a04eb07aa60555df131f68cb05e42857798e47b5d243638900ba",
-          "size": 9704216
+          "sha256": "e2ba2e63dbe41351688a6537a3f66a086df76509500eeb0f6cfbec9c88609690",
+          "size": 9685176
         },
         "windows-x86_64": {
           "file": "egfx-meshd-v1-windows-x86_64.exe",
           "urls": [
             "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-windows-x86_64.exe"
           ],
-          "sha256": "edeeffcedf21b6c391e4cf5011eb6abd60a81491e848fa19c5dfb06d36c0eee4",
-          "size": 9534464
+          "sha256": "15ace7ccf3093b23c4602b131a6fc65a193ceb90d7ec5bc2640b807e32ea25ac",
+          "size": 9639936
         }
       }
     }
