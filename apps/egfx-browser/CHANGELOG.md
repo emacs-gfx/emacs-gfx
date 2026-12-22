@@ -4,6 +4,12 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.19] - 2026-12-22
+
+### Fixed
+
+- **Dark Reader light decorative backdrop `<canvas>` adaptation**: Detect large out-of-flow decorative backdrop `<canvas>` layers (such as full-bleed WebGL hero shaders or flow-field canvases stacked behind transparent foreground text) via offscreen `16x16` pixel sampling and batched transition-free author-text luminance probing in `assets/darkreader.js`, applying a hue-preserving dark inversion filter scoped to `html[data-darkreader-scheme="dark"]` while leaving already-dark hero canvases, in-flow charts, focusable `tabindex >= 0` interactive canvases, and high-`z` cursor overlays untouched.
+
 ## [0.8.18] - 2026-12-22
 
 ### Fixed
