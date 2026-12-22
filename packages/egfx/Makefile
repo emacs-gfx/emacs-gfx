@@ -1,6 +1,7 @@
 .DEFAULT_GOAL := check
 .NOTPARALLEL:
 EMACS ?= emacs
+PYTHON ?= python3
 LOAD_PATH := -L . -L lisp -L tests
 SOURCES := lisp/egfx-core.el lisp/egfx-anchor.el lisp/egfx-fallback.el \
            lisp/egfx-occlusion.el lisp/egfx-input.el lisp/egfx-sync.el \
@@ -28,7 +29,7 @@ clean:
 
 acceptance:
 	@if test -f ../../scripts/run-acceptance.py; then \
-	  python3 ../../scripts/run-acceptance.py --root . --emacs "$(EMACS)"; \
+	  $(PYTHON) ../../scripts/run-acceptance.py --root . --emacs "$(EMACS)"; \
 	else \
 	  $(EMACS) -Q --batch $(LOAD_PATH) -l egfx.el -l tests/egfx-tests.el -f ert-run-tests-batch-and-exit; \
 	fi

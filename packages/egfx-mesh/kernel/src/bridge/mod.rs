@@ -495,7 +495,6 @@ mod tests {
     use super::*;
     use crate::vault::BrowserDb;
     use crate::webhost::{ResourceGovernorConfig, WebProcessKernel, WebProcessState};
-    use std::path::PathBuf;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -538,10 +537,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_l2_live_doc_out_causal_net_trace_and_gate_escalation() {
-        let app_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .to_path_buf();
+        let app_root = crate::service::protocol::resolve_app_root();
         let tmp_dir =
             std::env::temp_dir().join(format!("egfx_bridge_test_{}", crate::vault::gen_id("t")));
         let _ = std::fs::create_dir_all(&tmp_dir);
@@ -614,7 +610,7 @@ mod tests {
             kernel.promote_bg("t_io", true, None, None).await.unwrap();
 
             // Wait for page DOM ready
-            for _ in 0..25 {
+            for _ in 0..120 {
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 if let Ok(snap) = io_bus.pull_doc_out_from_kernel(&kernel, "t_io", 32).await {
                     if !snap.blocks.is_empty() && snap.title == "Ticket Console" {
@@ -645,7 +641,7 @@ mod tests {
                 .unwrap();
 
             // Wait for async fetch response
-            for _ in 0..25 {
+            for _ in 0..80 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let reg = io_bus
                     .act_in_on_host(

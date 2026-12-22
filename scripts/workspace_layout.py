@@ -101,7 +101,7 @@ def discover_acceptance_tests(pkg_root: Path) -> tuple[list[str], list[str]]:
     files: list[str] = []
     names: list[str] = []
     for source in sorted(tests_dir.rglob("*.el")):
-        if "fixtures" in source.relative_to(tests_dir).parts:
+        if source.name.startswith("._") or "fixtures" in source.relative_to(tests_dir).parts:
             continue
         found = ERT_DEFTEST_RE.findall(source.read_text(encoding="utf-8"))
         if found:

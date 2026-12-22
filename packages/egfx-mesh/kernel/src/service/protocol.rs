@@ -252,7 +252,7 @@ pub fn resolve_default_store_dir(explicit: Option<&str>) -> PathBuf {
         home.join(".emacs.d").join("egfx-browser").join("profile")
     };
     let _ = fs::create_dir_all(&p);
-    std::fs::canonicalize(&p).unwrap_or(p)
+    crate::vault::clean_canonicalize(&p).unwrap_or(p)
 }
 
 fn find_installed_browser_root() -> Option<PathBuf> {
@@ -361,7 +361,7 @@ pub fn resolve_app_root() -> PathBuf {
     }
 
     if let Ok(exe) = std::env::current_exe() {
-        let real = std::fs::canonicalize(&exe).unwrap_or(exe);
+        let real = crate::vault::clean_canonicalize(&exe).unwrap_or(exe);
         if let Some(parent) = real.parent() {
             if parent.file_name().and_then(|s| s.to_str()) == Some("native") {
                 if let Some(root) = parent.parent() {

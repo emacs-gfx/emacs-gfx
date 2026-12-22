@@ -231,7 +231,7 @@ def resolve_emacs_include(emacs: str) -> str:
         '"/usr/local/include" "/usr/include")))) '
         '(when f (princ (directory-file-name (file-name-directory f)))))'
     )
-    res = subprocess.run([emacs, "-Q", "--batch", "--eval", expr], capture_output=True, text=True, check=True)
+    res = subprocess.run([emacs, "-Q", "--batch", "--eval", expr], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
     inc = res.stdout.strip()
     if not inc or not (Path(inc) / "emacs-module.h").is_file():
         raise RuntimeError(f"Could not locate emacs-module.h via {emacs}")
@@ -244,7 +244,7 @@ def verify_macos_arch(module_path: Path, expected_arch: str) -> None:
         return
     lipo = shutil.which("lipo")
     if lipo:
-        res = subprocess.run([lipo, "-archs", str(module_path)], capture_output=True, text=True, check=False)
+        res = subprocess.run([lipo, "-archs", str(module_path)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         if res.returncode != 0:
             raise RuntimeError(f"lipo -archs failed for {module_path}: {res.stderr.strip()}")
         actual_archs = res.stdout.strip().split()
@@ -254,7 +254,7 @@ def verify_macos_arch(module_path: Path, expected_arch: str) -> None:
                 f"expected {expected_arch}, got {' '.join(actual_archs) or 'unknown'}"
             )
         return
-    res = subprocess.run(["file", "-b", str(module_path)], capture_output=True, text=True, check=False)
+    res = subprocess.run(["file", "-b", str(module_path)], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     if res.returncode != 0 or expected_arch not in res.stdout:
         raise RuntimeError(
             f"Mach-O architecture verification failed for {module_path.name}: "
@@ -269,13 +269,15 @@ def smoke_verify(module_path: Path, package: str, emacs: str) -> None:
             [str(module_path.resolve()), spec["smoke"]],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
         if res.returncode != 0 or spec["module"] not in (res.stdout + res.stderr):
             raise RuntimeError(f"Binary smoke test failed for {package} ({module_path}):\n{res.stdout}\n{res.stderr}")
         return
     expr = f'(progn (module-load {json.dumps(str(module_path.resolve()))}) {spec["smoke"]})'
-    res = subprocess.run([emacs, "-Q", "--batch", "--eval", expr], capture_output=True, text=True, timeout=30)
+    res = subprocess.run([emacs, "-Q", "--batch", "--eval", expr], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     if res.returncode != 0:
         raise RuntimeError(f"Smoke test failed for {package} ({module_path}):\n{res.stdout}\n{res.stderr}")
 
@@ -300,7 +302,7 @@ def windows_com_interop_smoke(output: Path, emacs: str, plat: str) -> None:
         '(unless (egfx-browser--native-register-egfx (egfx--native-abi-handle)) '
         '  (error "egfx-browser--native-register-egfx failed after text measure")))'
     )
-    res = subprocess.run([emacs, "-Q", "--batch", "--eval", joint_expr], capture_output=True, text=True, timeout=30)
+    res = subprocess.run([emacs, "-Q", "--batch", "--eval", joint_expr], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     if res.returncode != 0:
         raise RuntimeError(f"Windows joint Emacs smoke test failed:\n{res.stdout}\n{res.stderr}")
 
@@ -320,6 +322,8 @@ def windows_com_interop_smoke(output: Path, emacs: str, plat: str) -> None:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
         )
         if comp.returncode != 0 or not exe.is_file():
@@ -328,6 +332,8 @@ def windows_com_interop_smoke(output: Path, emacs: str, plat: str) -> None:
             [str(exe), str(core_dll.resolve()), str(wv_dll.resolve())],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=90,
         )
         if run.returncode != 0:
@@ -377,7 +383,7 @@ def build_package(package: str, output: Path, emacs: str, arch: str | None = Non
             ]
             if arch and sys.platform == "darwin":
                 cmd.append(f"ARCH={arch}")
-            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
         elif spec.get("rust"):
             # Build in-tree so Cargo workspace/path deps resolve cleanly, with isolated target/obj dirs.
             work = native_src
@@ -397,7 +403,7 @@ def build_package(package: str, output: Path, emacs: str, arch: str | None = Non
                 cmd.append("PORTABLE=1")
             if arch and sys.platform == "darwin":
                 cmd.append(f"ARCH={arch}")
-            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
         else:
             work = Path(tmp) / "native"
             shutil.copytree(native_src, work, ignore=shutil.ignore_patterns("build", "target", "*.o", "*.so", "*.dylib", "*.dll"))
@@ -415,7 +421,7 @@ def build_package(package: str, output: Path, emacs: str, arch: str | None = Non
                 cmd.append(f"ARCH={arch}")
             if spec.get("make_target"):
                 cmd.append(str(spec["make_target"]))
-            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300)
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
             built = work / f"{module_name}{suffix}"
         if res.returncode != 0 or not built.is_file():
             raise RuntimeError(f"Native build failed for {package} ({plat}):\n{res.stdout}\n{res.stderr}")
@@ -516,6 +522,8 @@ def sync_releases(write_packages: bool, check_only: bool) -> int:
                 ["gh", "release", "view", tag, "--repo", repo, "--json", "assets"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=True,
             )
             assets = json.loads(res.stdout).get("assets", [])

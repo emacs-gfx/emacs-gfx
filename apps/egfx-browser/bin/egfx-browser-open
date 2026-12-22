@@ -42,6 +42,10 @@ def main(argv: list[str]) -> int:
     if bg:
         cmd.append("--bg")
     cmd += targets
+    if sys.platform == "win32":
+        import subprocess
+
+        return subprocess.call(cmd)
     os.execv(sys.executable, cmd)
     return 0
 

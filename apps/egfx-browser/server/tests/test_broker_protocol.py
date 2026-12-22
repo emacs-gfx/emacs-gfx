@@ -27,6 +27,23 @@ from server.protocol import (  # noqa: E402
 CTL_BIN = APP_ROOT / "bin" / "egfx-browser-ctl"
 
 
+def _connect_broker_socket(info: dict, timeout: float | None = 8.0):
+    import socket as sock_mod
+
+    addr = str(info["address"])
+    if info.get("transport") == "tcp" or not hasattr(sock_mod, "AF_UNIX"):
+        host_s, port_s = addr.rsplit(":", 1)
+        s = sock_mod.create_connection((host_s, int(port_s)), timeout=timeout)
+        if timeout is None:
+            s.settimeout(None)
+        return s
+    s = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
+    if timeout is not None:
+        s.settimeout(timeout)
+    s.connect(addr)
+    return s
+
+
 class TestEventRingBuffer(unittest.TestCase):
     def test_ring_replay_and_gap(self) -> None:
         rb = EventRingBuffer(capacity=16)
@@ -53,7 +70,12 @@ class TestBrokerAndCliIntegration(unittest.TestCase):
     def tearDown(self) -> None:
         self.run_ctl("stop")
         time.sleep(0.1)
-        self._tmp.cleanup()
+        try:
+            self._tmp.cleanup()
+        except OSError:
+            import shutil
+
+            shutil.rmtree(self.root, ignore_errors=True)
 
     def run_ctl(self, *args: str) -> tuple[int, dict]:
         cmd = [
@@ -66,7 +88,9 @@ class TestBrokerAndCliIntegration(unittest.TestCase):
             "--json",
             *args,
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15
+        )
         out = proc.stdout.strip()
         data = json.loads(out) if out else {}
         return proc.returncode, data
@@ -114,10 +138,8 @@ class TestBrokerAndCliIntegration(unittest.TestCase):
 
         def fake_emacs_gui() -> None:
             import select
-            import socket as sock_mod
 
-            s = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
-            s.connect(info["address"])
+            s = _connect_broker_socket(info, timeout=None)
             buf = b""
             s.sendall(
                 encode_frame(
@@ -356,7 +378,12 @@ class TestStandaloneNativeWorkerIntegration(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
         time.sleep(0.15)
-        self._tmp.cleanup()
+        try:
+            self._tmp.cleanup()
+        except OSError:
+            import shutil
+
+            shutil.rmtree(self.root, ignore_errors=True)
 
     def run_ctl(self, *args: str, extra_env: dict[str, str] | None = None) -> tuple[int, dict]:
         env = os.environ.copy()
@@ -373,7 +400,15 @@ class TestStandaloneNativeWorkerIntegration(unittest.TestCase):
             "--json",
             *args,
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=25)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=25,
+        )
         out = proc.stdout.strip()
         data = json.loads(out) if out else {}
         return proc.returncode, data
@@ -487,9 +522,7 @@ class TestStandaloneNativeWorkerIntegration(unittest.TestCase):
         finally:
             direct_store.close()
 
-        s = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
-        s.settimeout(8.0)
-        s.connect(info["address"])
+        s = _connect_broker_socket(info, timeout=8.0)
         rf = s.makefile("rb")
         try:
             s.sendall(
@@ -874,6 +907,8 @@ class TestStandaloneNativeWorkerIntegration(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=8.0,
             )
             self.assertEqual(cp.returncode, 0, cp.stderr)
@@ -999,8 +1034,7 @@ class TestStandaloneNativeWorkerIntegration(unittest.TestCase):
         assert info is not None
         import socket as sock_mod
 
-        gui_sock = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
-        gui_sock.connect(info["address"])
+        gui_sock = _connect_broker_socket(info, timeout=8.0)
         grf = gui_sock.makefile("rb")
         try:
             gui_sock.sendall(
@@ -1025,8 +1059,7 @@ class TestStandaloneNativeWorkerIntegration(unittest.TestCase):
 
             hijack_dir = self.root / "hijack_store"
             hijack_dir.mkdir()
-            other_sock = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
-            other_sock.connect(info["address"])
+            other_sock = _connect_broker_socket(info, timeout=8.0)
             orf = other_sock.makefile("rb")
             try:
                 other_sock.sendall(
@@ -1186,8 +1219,7 @@ class TestStandaloneNativeWorkerIntegration(unittest.TestCase):
         import socket as sock_mod
 
         # Exercise `session.mirror_tabs` & `cookies.sync` directly over broker socket
-        s = sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM)
-        s.connect(info["address"])
+        s = _connect_broker_socket(info, timeout=8.0)
         rf = s.makefile("rb")
         try:
             s.sendall(
@@ -1668,6 +1700,8 @@ class TestStandaloneNativeWorkerIntegration(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=15,
                 env=env,
             )

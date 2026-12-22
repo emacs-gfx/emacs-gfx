@@ -159,8 +159,13 @@
     (should-error (egfx-retro-cycle-fit) :type 'user-error)))
 
 (ert-deftest egfx-retro-test-multifile-zip-and-romless-install ()
-  (skip-unless (executable-find "python3"))
-  (let* ((tmp (make-temp-file "egfx-retro-multi-" t))
+  (let* ((py (cl-find-if
+              (lambda (cand)
+                (and cand
+                     (not (string-match-p "[/\\]WindowsApps[/\\]" cand))
+                     (ignore-errors (eql 0 (call-process cand nil nil nil "-c" "import sys")))))
+              (list (executable-find "python3") (executable-find "python"))))
+         (tmp (make-temp-file "egfx-retro-multi-" t))
          (cores-dir (expand-file-name "cores" tmp))
          (roms-dir (expand-file-name "roms" tmp))
          (ext (pcase system-type ('darwin "dylib") ('windows-nt "dll") (_ "so")))
@@ -193,7 +198,8 @@
                  :core "mrboom"
                  :romless t)))
          (bufs nil))
-    (unwind-protect
+      (skip-unless py)
+      (unwind-protect
         (progn
           (make-directory cores-dir t)
           (make-directory roms-dir t)
@@ -202,7 +208,7 @@
           ;; Build offline nested-tree zip and tar.gz archives via stdlib Python.
           (should
            (= 0 (call-process
-                 (executable-find "python3") nil nil nil "-c"
+                 py nil nil nil "-c"
                  "import io, sys, tarfile, zipfile
 with zipfile.ZipFile(sys.argv[1], 'w') as zf:
     zf.writestr('id1/pak0.pak', b'PACK-TEST-DATA')

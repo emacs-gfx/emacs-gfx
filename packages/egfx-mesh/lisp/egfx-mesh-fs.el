@@ -80,28 +80,44 @@
         (puthash node (directory-file-name p) egfx-mesh-fs--home-cache))))
 
 (defun egfx-mesh-fs--normalize-localname (node localname)
-  "Normalize remote LOCALNAME on NODE (expanding `~' and `.` / `..')."
-  (let* ((raw (or localname ""))
+  "Normalize remote LOCALNAME on NODE (supporting POSIX `/' and Windows `C:/')."
+  (let* ((raw (replace-regexp-in-string "\\\\" "/" (or localname "")))
+         (raw (if (string-match "\\`/\\([A-Za-z]:\\(?:/.*\\|\\'\\)\\)" raw)
+                  (match-string 1 raw)
+                raw))
+         (abs-p (or (string-prefix-p "/" raw)
+                    (string-match-p "\\`[A-Za-z]:\\(?:/\\|\\'\\)" raw)))
+         (home (replace-regexp-in-string
+                "\\\\" "/"
+                (or (and (not abs-p) (egfx-mesh-fs--remote-home node)) "")))
          (expanded
           (cond
            ((or (string-empty-p raw) (equal raw "~"))
-            (egfx-mesh-fs--remote-home node))
+            home)
            ((string-prefix-p "~/" raw)
-            (concat (egfx-mesh-fs--remote-home node) (substring raw 1)))
-           ((not (string-prefix-p "/" raw))
-            (concat (egfx-mesh-fs--remote-home node) "/" raw))
-           (t raw)))
-         (trailing-slash (and (> (length expanded) 1)
-                              (string-suffix-p "/" expanded)))
-         (parts (split-string expanded "/" t))
+            (concat home (substring raw 1)))
+           (abs-p raw)
+           (t
+            (concat home "/" raw))))
+         (drive (and (string-match "\\`\\([A-Za-z]:\\)" expanded)
+                     (match-string 1 expanded)))
+         (rest (if drive (substring expanded (length drive)) expanded))
+         (trailing-slash (and (> (length rest) 1)
+                              (string-suffix-p "/" rest)))
+         (parts (split-string rest "/" t))
          (stack nil))
     (dolist (seg parts)
       (cond
        ((equal seg ".") nil)
        ((equal seg "..") (pop stack))
        (t (push seg stack))))
-    (let ((clean (concat "/" (mapconcat #'identity (nreverse stack) "/"))))
-      (if (and trailing-slash (not (equal clean "/")))
+    (let* ((joined (mapconcat #'identity (nreverse stack) "/"))
+           (clean (if drive
+                      (concat drive "/" joined)
+                    (concat "/" joined))))
+      (if (and trailing-slash
+               (not (equal clean "/"))
+               (not (and drive (string-empty-p joined))))
           (concat clean "/")
         clean))))
 
@@ -128,7 +144,9 @@
       (egfx-mesh-ensure-connected t)
       (let* ((res (egfx-mesh-rpc-sync
                    "vfs.list_dir" `(("node" . ,node) ("path" . ,clean)) 10.0))
-             (real-dir (directory-file-name (or (alist-get 'path res) clean)))
+             (real-dir (directory-file-name
+                        (replace-regexp-in-string
+                         "\\\\" "/" (or (alist-get 'path res) clean))))
              (entries (append (alist-get 'entries res) nil)))
         (puthash key (cons now res) egfx-mesh-fs--dir-cache)
         (dolist (e entries)
@@ -151,7 +169,10 @@
 
 (defun egfx-mesh-fs--stat (node abs-path)
   "Return stat alist for ABS-PATH on NODE using short-lived cache."
-  (let* ((clean (if (equal abs-path "/") "/" (directory-file-name abs-path)))
+  (let* ((clean (if (or (equal abs-path "/")
+                        (string-match-p "\\`[A-Za-z]:/\\'" abs-path))
+                    abs-path
+                  (directory-file-name abs-path)))
          (key (format "%s:%s" node clean))
          (now (float-time))
          (hit (gethash key egfx-mesh-fs--stat-cache)))
@@ -357,7 +378,10 @@
          (let* ((nd (car parsed))
                 (ln (egfx-mesh-fs--normalize-localname nd (cdr parsed))))
            (format "/mesh:%s:%s"
-                   nd (if (equal ln "/") "/" (directory-file-name ln)))))))
+                   nd (if (or (equal ln "/")
+                              (string-match-p "\\`[A-Za-z]:/\\'" ln))
+                          ln
+                        (directory-file-name ln)))))))
 
     ('substitute-in-file-name
      (let ((fn (nth 0 args)))
@@ -382,7 +406,7 @@
            (expand-file-name
             (format "#%s!%s#"
                     (car parsed)
-                    (replace-regexp-in-string "/" "!" (cdr parsed)))
+                    (replace-regexp-in-string "[/\\\\:]" "!" (cdr parsed)))
             dir)
          (egfx-mesh-fs--call-real operation args))))
 

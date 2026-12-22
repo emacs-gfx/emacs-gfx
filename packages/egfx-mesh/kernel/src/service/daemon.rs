@@ -665,7 +665,7 @@ impl KernelDaemon {
                 };
                 if !has_active_gui {
                     let target_p = expand_tilde(&req_store);
-                    let canon = fs::canonicalize(&target_p).unwrap_or(target_p);
+                    let canon = crate::vault::clean_canonicalize(&target_p).unwrap_or(target_p);
                     if canon != self.db.store_dir() {
                         let _ = self.db.switch_dir(&canon);
                     }
@@ -1500,7 +1500,7 @@ impl KernelDaemon {
                 });
                 Ok(json!({
                     "ok": true,
-                    "path": fs::canonicalize(&dir).unwrap_or(dir).to_string_lossy(),
+                    "path": crate::vault::clean_canonicalize(&dir).unwrap_or(dir).to_string_lossy(),
                     "entries": entries,
                 }))
             }
@@ -4208,8 +4208,12 @@ impl KernelDaemon {
                     .map_err(RpcFail::internal)?;
                 return Ok(str_field(&mounted, "url", raw_url));
             }
-            if let Ok(canon) = fs::canonicalize(&expanded) {
-                return Ok(format!("file://{}", canon.to_string_lossy()));
+            if let Ok(canon) = crate::vault::clean_canonicalize(&expanded) {
+                let s = canon.to_string_lossy().replace('\\', "/");
+                if s.starts_with('/') {
+                    return Ok(format!("file://{s}"));
+                }
+                return Ok(format!("file:///{s}"));
             }
         }
         if !raw_url.contains("://") && !raw_url.starts_with("about:") && !raw_url.starts_with("data:")
@@ -5435,10 +5439,14 @@ async fn run_local_exec_once(cmd: &str, cwd: &str, timeout_sec: f64) -> Result<V
     };
     let shell = std::env::var("SHELL")
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && (!cfg!(windows) || Path::new(s).is_file()))
         .unwrap_or_else(|| {
             if cfg!(windows) {
-                "cmd.exe".to_string()
+                std::env::var("COMSPEC")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "cmd.exe".to_string())
             } else if Path::new("/bin/zsh").exists() {
                 "/bin/zsh".to_string()
             } else {
@@ -5447,9 +5455,25 @@ async fn run_local_exec_once(cmd: &str, cwd: &str, timeout_sec: f64) -> Result<V
         });
     let t0 = std::time::Instant::now();
     let mut c = tokio::process::Command::new(&shell);
-    if cfg!(windows) {
-        c.args(["/C", trimmed]);
-    } else {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+        let stem = Path::new(&shell)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cmd")
+            .to_ascii_lowercase();
+        if matches!(stem.as_str(), "powershell" | "pwsh") {
+            c.args(["-NoProfile", "-Command", trimmed]);
+        } else if matches!(stem.as_str(), "sh" | "bash" | "zsh" | "fish") {
+            c.args(["-c", trimmed]);
+        } else {
+            c.arg("/S").arg("/C").raw_arg(format!("\"{trimmed}\""));
+        }
+    }
+    #[cfg(not(windows))]
+    {
         c.args(["-lc", trimmed]);
     }
     c.current_dir(&work_dir);

@@ -239,10 +239,14 @@ impl PtySupervisor {
 
         let default_shell = std::env::var("SHELL")
             .ok()
-            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && (!cfg!(windows) || std::path::Path::new(s).is_file()))
             .unwrap_or_else(|| {
                 if cfg!(windows) {
-                    "cmd.exe".to_string()
+                    std::env::var("COMSPEC")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "cmd.exe".to_string())
                 } else if std::path::Path::new("/bin/zsh").exists() {
                     "/bin/zsh".to_string()
                 } else {
@@ -479,7 +483,15 @@ impl PtySupervisor {
             }
             #[cfg(not(unix))]
             if let Some(ref mut sin) = w.stdin_pipe {
-                sin.write_all(data)
+                let mut norm = Vec::with_capacity(data.len() + 2);
+                for (i, &b) in data.iter().enumerate() {
+                    if b == b'\r' && data.get(i + 1) != Some(&b'\n') {
+                        norm.push(b'\n');
+                    } else {
+                        norm.push(b);
+                    }
+                }
+                sin.write_all(&norm)
                     .map_err(|e| format!("PTY 写入失败: {e}"))?;
                 let _ = sin.flush();
             }
@@ -863,14 +875,39 @@ fn spawn_platform_pty(
 ) -> Result<(Child, PtyWriter, Box<dyn Read + Send>, i32), String> {
     let mut cmd = Command::new(default_shell);
     if cmd_str != default_shell {
-        cmd.arg("/C").arg(cmd_str);
+        let stem = std::path::Path::new(default_shell)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cmd")
+            .to_ascii_lowercase();
+        if matches!(stem.as_str(), "powershell" | "pwsh") {
+            cmd.arg("-NoProfile").arg("-Command").arg(cmd_str);
+        } else if matches!(stem.as_str(), "sh" | "bash" | "zsh" | "fish") {
+            cmd.arg("-c").arg(cmd_str);
+        } else {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.arg("/S").arg("/C").raw_arg(format!("\"{cmd_str}\""));
+            }
+            #[cfg(not(windows))]
+            {
+                cmd.arg("/C").arg(cmd_str);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd.current_dir(work_dir)
         .env("TERM", "xterm-256color")
         .env("EGFX_MESH_PTY_ID", pty_id)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+        .stderr(Stdio::null());
     if let Some(envs) = extra_env {
         for (k, v) in envs {
             cmd.env(k, v);

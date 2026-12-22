@@ -782,7 +782,7 @@ impl WebSyscallEngine {
             )
             .await?;
 
-        for _ in 0..40 {
+        for _ in 0..120 {
             tokio::time::sleep(Duration::from_millis(60)).await;
             if let Ok(r) = kernel
                 .host

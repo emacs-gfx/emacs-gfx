@@ -1,6 +1,7 @@
 .DEFAULT_GOAL := check
 .NOTPARALLEL:
 EMACS ?= emacs
+PYTHON ?= python3
 EGFX_DIR ?= $(if $(wildcard ../../packages/egfx),../../packages/egfx,$(if $(wildcard ../../libs/egfx),../../libs/egfx,$(if $(wildcard ../egfx/egfx.el),../egfx,../../egfx)))
 EGAF_DIR ?= $(if $(wildcard ../../packages/egaf),../../packages/egaf,$(if $(wildcard ../../libs/egaf),../../libs/egaf,$(if $(wildcard ../egaf/egaf.el),../egaf,../../egaf)))
 EGFX_MESH_KERNEL ?= ../../packages/egfx-mesh/kernel
@@ -31,7 +32,7 @@ check: compile acceptance api-check
 
 acceptance:
 	@if test -f ../../scripts/run-acceptance.py; then \
-	  python3 ../../scripts/run-acceptance.py --root . --emacs "$(EMACS)"; \
+	  $(PYTHON) ../../scripts/run-acceptance.py --root . --emacs "$(EMACS)"; \
 	else \
 	  $(EMACS) -Q --batch $(LOAD_PATH) -l egfx-browser.el -l tests/egfx-browser-tests.el -f ert-run-tests-batch-and-exit; \
 	fi
@@ -49,7 +50,7 @@ server-test:
 	@if [ -d "$(EGFX_MESH_KERNEL)" ] && (command -v cargo >/dev/null 2>&1 || [ -x "$(HOME)/.cargo/bin/cargo" ]); then \
 	  $(MAKE) -C "$(EGFX_MESH_KERNEL)" test; \
 	fi
-	python3 -m unittest discover -s server/tests
+	$(PYTHON) -m unittest discover -s server/tests
 
 clean:
 	rm -f *.elc lisp/*.elc tests/*.elc

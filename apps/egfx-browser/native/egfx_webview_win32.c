@@ -1212,6 +1212,38 @@ wv2_should_block_url (const wv2_ruleset_t *rs, const char *req_url, const char *
 	return hit;
 }
 
+typedef struct {
+	char  *name;
+	char  *value;
+	char  *domain;
+	char  *path;
+	char  *same_site;
+	double expires;
+	bool   http_only;
+	bool   secure;
+} wv2_owned_cookie_t;
+
+typedef struct wv2_pending_cookies {
+	int64_t                     req_id;
+	wv2_owned_cookie_t         *items;
+	size_t                      count;
+	struct wv2_pending_cookies *next;
+} wv2_pending_cookies_t;
+
+typedef struct wv2_pending_cookie_query {
+	int64_t                          req_id;
+	char                            *url_or_domain;
+	bool                             include_values;
+	struct wv2_pending_cookie_query *next;
+} wv2_pending_cookie_query_t;
+
+typedef struct wv2_pending_js {
+	int64_t                req_id;
+	char                  *script;
+	bool                   is_find;
+	struct wv2_pending_js *next;
+} wv2_pending_js_t;
+
 struct egfx_wv {
 	egfx_wv_callbacks_t        cbs;
 	void                      *cb_ctx;
@@ -1249,6 +1281,12 @@ struct egfx_wv {
 	int64_t                    next_req_id;
 	wv2_pending_t             *pending;
 	wv2_download_t            *downloads;
+	wv2_pending_cookies_t     *pending_cookies_head;
+	wv2_pending_cookies_t     *pending_cookies_tail;
+	wv2_pending_cookie_query_t *pending_cookie_queries_head;
+	wv2_pending_cookie_query_t *pending_cookie_queries_tail;
+	wv2_pending_js_t          *pending_js_head;
+	wv2_pending_js_t          *pending_js_tail;
 	bool                       loading;
 	bool                       inline_html_nav;
 	bool                       has_inline_html_entry;
@@ -3162,6 +3200,8 @@ static bool wv2_set_user_scripts_ex (egfx_wv_t *wv, const char *start_js,
 static bool wv2_set_color_scheme_ex (egfx_wv_t *wv, const char *scheme,
                                      bool track_init);
 
+static void wv2_clear_preinit_queues (egfx_wv_t *wv, bool emit_failure, const char *err_msg);
+
 static HRESULT STDMETHODCALLTYPE
 ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 {
@@ -3174,6 +3214,8 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 		wv->h_ctrl = NULL;
 	h->wv = NULL;
 	if (!wv || wv->destroyed || FAILED(hr) || !ctrl) {
+		if (wv && !wv->destroyed)
+			wv2_clear_preinit_queues(wv, true, "WebView2 controller initialization failed");
 		if (own_ref)
 			h->lpVtbl->Release(h);
 		return S_OK;
@@ -3334,6 +3376,7 @@ ctrl_invoke (void *self, void *hr_as_ptr, void *ctrl_ptr)
 		}
 	} else {
 		ctrl->lpVtbl->put_IsVisible(ctrl, TRUE);
+		wv2_clear_preinit_queues(wv, true, "CoreWebView2 unavailable");
 	}
 #undef WV2_REG
 	if (own_ref)
@@ -3487,6 +3530,7 @@ env_invoke (void *self, void *hr_as_ptr, void *env_ptr)
 			                      wv->pending_url ? wv->pending_url : "",
 			                      (int) hr, msg, false, false);
 		}
+		wv2_clear_preinit_queues(wv, true, "WebView2 environment initialization failed");
 		if (own_ref)
 			h->lpVtbl->Release(h);
 		return S_OK;
@@ -3893,6 +3937,7 @@ egfx_wv_destroy (egfx_wv_t *wv)
 		wv->env->lpVtbl->Release(wv->env);
 		wv->env = NULL;
 	}
+	wv2_clear_preinit_queues(wv, false, NULL);
 	wv2_clear_resource_filters(wv, false);
 	wv2_ruleset_clear(&wv->ruleset);
 	egfx_wv_scheme_policy_free(&wv->scheme_policy);
@@ -4080,7 +4125,7 @@ bool egfx_wv_set_zoom (egfx_wv_t *wv, double zoom)
 }
 
 static bool
-wv2_exec_js_internal (egfx_wv_t *wv, int64_t req_id, const char *script, bool is_find)
+wv2_exec_js_now (egfx_wv_t *wv, int64_t req_id, const char *script, bool is_find)
 {
 	if (!wv || wv->destroyed || !wv->view || !script)
 		return false;
@@ -4097,6 +4142,32 @@ wv2_exec_js_internal (egfx_wv_t *wv, int64_t req_id, const char *script, bool is
 	h->lpVtbl->Release(h);
 	free(w);
 	return SUCCEEDED(hr);
+}
+
+static bool
+wv2_exec_js_internal (egfx_wv_t *wv, int64_t req_id, const char *script, bool is_find)
+{
+	if (!wv || wv->destroyed || !script)
+		return false;
+	if (!wv->view || wv->init_scripts_inflight > 0) {
+		wv2_pending_js_t *pj = calloc(1, sizeof *pj);
+		if (!pj)
+			return false;
+		pj->req_id = req_id;
+		pj->script = wv2_strdup(script);
+		pj->is_find = is_find;
+		if (!pj->script) {
+			free(pj);
+			return false;
+		}
+		if (wv->pending_js_tail)
+			wv->pending_js_tail->next = pj;
+		else
+			wv->pending_js_head = pj;
+		wv->pending_js_tail = pj;
+		return true;
+	}
+	return wv2_exec_js_now(wv, req_id, script, is_find);
 }
 
 bool egfx_wv_eval_js (egfx_wv_t *wv, int64_t req_id, const char *script)
@@ -4539,8 +4610,8 @@ static const wv2_get_cookies_vtbl_t g_get_cookies_vtbl = {
 };
 
 static bool
-wv2_query_cookies (egfx_wv_t *wv, int64_t req_id,
-                   const char *url_or_domain, bool include_values)
+wv2_query_cookies_now (egfx_wv_t *wv, int64_t req_id,
+                       const char *url_or_domain, bool include_values)
 {
 	if (!wv || wv->destroyed || !wv->view13)
 		return false;
@@ -4564,6 +4635,35 @@ wv2_query_cookies (egfx_wv_t *wv, int64_t req_id,
 	h->lpVtbl->Release(h);
 	cm->lpVtbl->Release(cm);
 	return SUCCEEDED(hr);
+}
+
+static bool
+wv2_query_cookies (egfx_wv_t *wv, int64_t req_id,
+                   const char *url_or_domain, bool include_values)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	if (!wv->view || wv->init_scripts_inflight > 0) {
+		wv2_pending_cookie_query_t *pq = calloc(1, sizeof *pq);
+		if (!pq)
+			return false;
+		pq->req_id = req_id;
+		pq->include_values = include_values;
+		if (url_or_domain && url_or_domain[0]) {
+			pq->url_or_domain = wv2_strdup(url_or_domain);
+			if (!pq->url_or_domain) {
+				free(pq);
+				return false;
+			}
+		}
+		if (wv->pending_cookie_queries_tail)
+			wv->pending_cookie_queries_tail->next = pq;
+		else
+			wv->pending_cookie_queries_head = pq;
+		wv->pending_cookie_queries_tail = pq;
+		return true;
+	}
+	return wv2_query_cookies_now(wv, req_id, url_or_domain, include_values);
 }
 
 bool egfx_wv_get_cookies (egfx_wv_t *wv, int64_t req_id, const char *url_or_domain)
@@ -4827,8 +4927,25 @@ bool egfx_wv_delete_profile_store (const char *profile_dir)
 	return true;
 }
 
-bool egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id,
-                          const egfx_wv_cookie_t *cookies, size_t ncookies)
+static void
+wv2_free_pending_cookies_node (wv2_pending_cookies_t *pc)
+{
+	if (!pc)
+		return;
+	for (size_t i = 0; i < pc->count; i++) {
+		free(pc->items[i].name);
+		free(pc->items[i].value);
+		free(pc->items[i].domain);
+		free(pc->items[i].path);
+		free(pc->items[i].same_site);
+	}
+	free(pc->items);
+	free(pc);
+}
+
+static bool
+wv2_apply_cookies_now (egfx_wv_t *wv, int64_t req_id,
+                       const egfx_wv_cookie_t *cookies, size_t ncookies)
 {
 	if (!wv || wv->destroyed || !wv->view13)
 		return false;
@@ -4881,6 +4998,44 @@ bool egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id,
 	return true;
 }
 
+bool egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id,
+                          const egfx_wv_cookie_t *cookies, size_t ncookies)
+{
+	if (!wv || wv->destroyed)
+		return false;
+	if (!wv->view || wv->init_scripts_inflight > 0) {
+		wv2_pending_cookies_t *pc = calloc(1, sizeof *pc);
+		if (!pc)
+			return false;
+		pc->req_id = req_id;
+		pc->count = ncookies;
+		if (ncookies > 0 && cookies) {
+			pc->items = calloc(ncookies, sizeof(wv2_owned_cookie_t));
+			if (!pc->items) {
+				free(pc);
+				return false;
+			}
+			for (size_t i = 0; i < ncookies; i++) {
+				pc->items[i].name      = wv2_strdup(cookies[i].name ? cookies[i].name : "");
+				pc->items[i].value     = wv2_strdup(cookies[i].value ? cookies[i].value : "");
+				pc->items[i].domain    = wv2_strdup(cookies[i].domain ? cookies[i].domain : "");
+				pc->items[i].path      = wv2_strdup(cookies[i].path ? cookies[i].path : "/");
+				pc->items[i].same_site = cookies[i].same_site ? wv2_strdup(cookies[i].same_site) : NULL;
+				pc->items[i].expires   = cookies[i].expires;
+				pc->items[i].http_only = cookies[i].http_only;
+				pc->items[i].secure    = cookies[i].secure;
+			}
+		}
+		if (wv->pending_cookies_tail)
+			wv->pending_cookies_tail->next = pc;
+		else
+			wv->pending_cookies_head = pc;
+		wv->pending_cookies_tail = pc;
+		return true;
+	}
+	return wv2_apply_cookies_now(wv, req_id, cookies, ncookies);
+}
+
 /* --- Phase 4: UserScripts, Color Scheme, Print, PDF, Screenshot & DevTools --- */
 
 typedef struct {
@@ -4901,12 +5056,108 @@ typedef struct {
 } wv2_handler_script_t;
 
 static void
+wv2_clear_preinit_queues (egfx_wv_t *wv, bool emit_failure, const char *err_msg)
+{
+	if (!wv)
+		return;
+	const char *msg = (err_msg && err_msg[0]) ? err_msg : "WebView2 unavailable";
+	while (wv->pending_cookies_head) {
+		wv2_pending_cookies_t *pc = wv->pending_cookies_head;
+		wv->pending_cookies_head = pc->next;
+		if (!wv->pending_cookies_head)
+			wv->pending_cookies_tail = NULL;
+		if (emit_failure && !wv->destroyed && pc->req_id > 0 && wv->cbs.on_cookies_result)
+			wv->cbs.on_cookies_result(wv->cb_ctx, pc->req_id, false, 0, msg);
+		wv2_free_pending_cookies_node(pc);
+	}
+	while (wv->pending_cookie_queries_head) {
+		wv2_pending_cookie_query_t *pq = wv->pending_cookie_queries_head;
+		wv->pending_cookie_queries_head = pq->next;
+		if (!wv->pending_cookie_queries_head)
+			wv->pending_cookie_queries_tail = NULL;
+		if (emit_failure && !wv->destroyed && pq->req_id > 0 && wv->cbs.on_cookies_list)
+			wv->cbs.on_cookies_list(wv->cb_ctx, pq->req_id, false, "[]", msg);
+		free(pq->url_or_domain);
+		free(pq);
+	}
+	while (wv->pending_js_head) {
+		wv2_pending_js_t *pj = wv->pending_js_head;
+		wv->pending_js_head = pj->next;
+		if (!wv->pending_js_head)
+			wv->pending_js_tail = NULL;
+		if (emit_failure && !wv->destroyed && !pj->is_find && pj->req_id > 0 && wv->cbs.on_js_result)
+			wv->cbs.on_js_result(wv->cb_ctx, pj->req_id, false, msg);
+		free(pj->script);
+		free(pj);
+	}
+}
+
+static void
 wv2_flush_pending_nav (egfx_wv_t *wv)
 {
 	if (!wv || wv->destroyed || !wv->view || wv->init_scripts_inflight > 0)
 		return;
 	if (wv->ctrl)
 		wv->ctrl->lpVtbl->put_IsVisible(wv->ctrl, TRUE);
+
+	/* 1. Commit queued pre-navigation cookies BEFORE firing the initial
+	      `Navigate()` so `OP_SPAWN_COOKIES` (`on_cookies_result` -> `load_url`)
+	      and `wv->pending_url` send hydrated HttpOnly cookies on the very
+	      first HTTP request. */
+	while (wv->pending_cookies_head) {
+		wv2_pending_cookies_t *pc = wv->pending_cookies_head;
+		wv->pending_cookies_head = pc->next;
+		if (!wv->pending_cookies_head)
+			wv->pending_cookies_tail = NULL;
+		if (!wv->destroyed) {
+			egfx_wv_cookie_t *views = pc->count > 0
+				? calloc(pc->count, sizeof(egfx_wv_cookie_t)) : NULL;
+			if (pc->count == 0 || views) {
+				for (size_t i = 0; i < pc->count; i++) {
+					views[i].name      = pc->items[i].name;
+					views[i].value     = pc->items[i].value;
+					views[i].domain    = pc->items[i].domain;
+					views[i].path      = pc->items[i].path;
+					views[i].same_site = pc->items[i].same_site;
+					views[i].expires   = pc->items[i].expires;
+					views[i].http_only = pc->items[i].http_only;
+					views[i].secure    = pc->items[i].secure;
+				}
+				if (!wv2_apply_cookies_now(wv, pc->req_id, views, pc->count)
+				    && !wv->destroyed && pc->req_id > 0 && wv->cbs.on_cookies_result) {
+					wv->cbs.on_cookies_result(wv->cb_ctx, pc->req_id, false, 0,
+					                          "CookieManager unavailable");
+				}
+				free(views);
+			} else if (pc->req_id > 0 && wv->cbs.on_cookies_result) {
+				wv->cbs.on_cookies_result(wv->cb_ctx, pc->req_id, false, 0, "out of memory");
+			}
+		}
+		wv2_free_pending_cookies_node(pc);
+	}
+	if (wv->destroyed || !wv->view)
+		return;
+
+	/* 2. Drain any pre-controller cookie queries. */
+	while (wv->pending_cookie_queries_head) {
+		wv2_pending_cookie_query_t *pq = wv->pending_cookie_queries_head;
+		wv->pending_cookie_queries_head = pq->next;
+		if (!wv->pending_cookie_queries_head)
+			wv->pending_cookie_queries_tail = NULL;
+		if (!wv->destroyed) {
+			if (!wv2_query_cookies_now(wv, pq->req_id, pq->url_or_domain, pq->include_values)
+			    && !wv->destroyed && pq->req_id > 0 && wv->cbs.on_cookies_list) {
+				wv->cbs.on_cookies_list(wv->cb_ctx, pq->req_id, false, "[]",
+				                        "CookieManager unavailable");
+			}
+		}
+		free(pq->url_or_domain);
+		free(pq);
+	}
+	if (wv->destroyed || !wv->view)
+		return;
+
+	/* 3. Flush pre-controller navigation. */
 	if (wv->pending_url) {
 		char *u = wv->pending_url;
 		wv->pending_url = NULL;
@@ -4917,6 +5168,24 @@ wv2_flush_pending_nav (egfx_wv_t *wv)
 		wv->pending_html = NULL;
 		egfx_wv_load_html(wv, html, NULL);
 		free(html);
+	}
+	if (wv->destroyed || !wv->view)
+		return;
+
+	/* 4. Flush pre-controller JS evaluations in FIFO order. */
+	while (wv->pending_js_head) {
+		wv2_pending_js_t *pj = wv->pending_js_head;
+		wv->pending_js_head = pj->next;
+		if (!wv->pending_js_head)
+			wv->pending_js_tail = NULL;
+		if (!wv->destroyed && wv->view) {
+			if (!wv2_exec_js_now(wv, pj->req_id, pj->script, pj->is_find)
+			    && !wv->destroyed && !pj->is_find && pj->req_id > 0 && wv->cbs.on_js_result) {
+				wv->cbs.on_js_result(wv->cb_ctx, pj->req_id, false, "ExecuteScript failed");
+			}
+		}
+		free(pj->script);
+		free(pj);
 	}
 }
 

@@ -1,6 +1,7 @@
 .DEFAULT_GOAL := check
 .NOTPARALLEL:
 EMACS ?= emacs
+PYTHON ?= python3
 EGFX_DIR ?= $(if $(wildcard ../egfx/egfx.el),../egfx,$(if $(wildcard ../../packages/egfx/egfx.el),../../packages/egfx,../../egfx))
 LOAD_PATH = -L . -L lisp -L tests -L $(EGFX_DIR)
 SOURCES = lisp/egfx-wgpu-backend.el lisp/egfx-wgpu-api.el lisp/egfx-wgpu-viewer.el egfx-wgpu.el
@@ -23,7 +24,7 @@ check: compile acceptance api-check
 
 acceptance:
 	@if test -f ../../scripts/run-acceptance.py; then \
-	  python3 ../../scripts/run-acceptance.py --root . --emacs "$(EMACS)"; \
+	  $(PYTHON) ../../scripts/run-acceptance.py --root . --emacs "$(EMACS)"; \
 	else \
 	  $(EMACS) -Q --batch $(LOAD_PATH) -l egfx-wgpu.el -l tests/egfx-wgpu-tests.el -f ert-run-tests-batch-and-exit; \
 	fi

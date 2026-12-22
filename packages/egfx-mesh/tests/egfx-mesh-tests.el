@@ -81,6 +81,25 @@
     (should (commandp cmd))
     (should-not (where-is-internal cmd (list (current-global-map))))))
 
+(defun egfx-mesh-test--find-python ()
+  "Locate a usable Python 3 interpreter, skipping Windows Store stubs."
+  (cl-find-if
+   (lambda (cand)
+     (and cand
+          (not (string-match-p "[/\\]WindowsApps[/\\]" cand))
+          (ignore-errors (eql 0 (call-process cand nil nil nil "-c" "import sys")))))
+   (list (executable-find "python3") (executable-find "python"))))
+
+(defun egfx-mesh-test--py-oneliner (py-code)
+  "Build a cross-platform shell command string running PY-CODE via Python 3."
+  (let ((py (egfx-mesh-test--find-python))
+        (b64 (base64-encode-string (encode-coding-string py-code 'utf-8) t)))
+    (unless py
+      (ert-skip "Python 3 required for cross-platform PTY command"))
+    (format "\"%s\" -u -c \"import base64;exec(base64.b64decode('%s').decode('utf-8'))\" 2>&1"
+            (replace-regexp-in-string "\\\\" "/" py)
+            b64)))
+
 (ert-deftest egfx-mesh-test-live-kernel-pty-vfs-routes-eye-and-inbox ()
   "Verify end-to-end Emacs <-> Rust `egfx-meshd' PTY, CAS VFS, routes, Eye & Inbox."
   (skip-unless (egfx-mesh-cli-path))
@@ -100,7 +119,8 @@
     ;; 2. Persistent VT-grid PTY + Agent approval -> Inbox approve roundtrip
     (let ((abuf (egfx-mesh-open-pty
                  "local" "ert_agent" "codex"
-                 "printf 'Allow bash test? [y/n]\\n'; read ans; printf 'ANS=%s\\n' \"$ans\"; sleep 1"
+                 (egfx-mesh-test--py-oneliner
+                  "import sys,time\nsys.stdout.write('Allow bash test? [y/n]\\n')\nsys.stdout.flush()\nans=sys.stdin.readline().strip()\nsys.stdout.write('ANS='+ans+'\\n')\nsys.stdout.flush()\ntime.sleep(1)\n")
                  temporary-file-directory t)))
       (unwind-protect
           (progn
@@ -182,7 +202,8 @@
     ;; 3b. Chinese UTF-8 input in terminal + `C-c @' context bus + `egfx-ctl' JSON RPC
     (let ((cbuf (egfx-mesh-open-pty
                  "local" "ert_cjk" "cjk-test"
-                 "cat"
+                 (egfx-mesh-test--py-oneliner
+                  "import sys,time\nline=sys.stdin.buffer.readline()\nsys.stdout.buffer.write(line)\nsys.stdout.buffer.flush()\ntime.sleep(1)\n")
                  temporary-file-directory nil)))
       (unwind-protect
           (with-current-buffer cbuf
@@ -228,7 +249,8 @@
     ;; 5. Incremental terminal `scrollback_delta' + scroll-up lock + Broadcast + Beam + Clip
     (let ((sbuf (egfx-mesh-open-pty
                  "local" "ert_scroll" "scroll-test"
-                 "i=1; while [ $i -le 45 ]; do printf 'SBLINE_%02d\\n' $i; i=$((i+1)); done; sleep 1"
+                 (egfx-mesh-test--py-oneliner
+                  "import sys,time\nfor i in range(1,46):\n sys.stdout.write(f'SBLINE_{i:02d}\\n')\nsys.stdout.flush()\ntime.sleep(1)\n")
                  temporary-file-directory nil)))
       (unwind-protect
           (with-current-buffer sbuf
@@ -260,7 +282,7 @@
         (when (buffer-live-p sbuf) (kill-buffer sbuf))))
 
     ;; Fleet Broadcast, P2P Beam & Shared Clipboard roundtrips
-    (let ((bcast (egfx-mesh-broadcast "printf 'MESH_BCAST_OK'")))
+    (let ((bcast (egfx-mesh-broadcast "echo MESH_BCAST_OK")))
       (should (alist-get 'ok bcast))
       (should (>= (length (alist-get 'results bcast)) 1))
       (should (string-search "MESH_BCAST_OK"
@@ -378,12 +400,8 @@
     (should (egfx-mesh-ensure-connected t))
     (let ((tbuf (egfx-mesh-open-pty
                  "local" "ert_vt500" "vt500-gate"
-                 (concat
-                  "printf '\\033]0;终端期瑞验收\\033\\\\';"
-                  "printf '\\033]7;file://local/tmp/中文目录\\007';"
-                  "printf '\\033_Gi=31,a=q;AAAA\\033\\\\\\033Pq#0~\\033\\\\\\033[>4;2m';"
-                  "printf '\\033(0lq\\033[3bk\\033(B\\033[48;2;70;71;89m\\033[K\\033[0m\\r\\n';"
-                  "printf '\\033[?1;1002;1006h\\033[6 qREADY_VT500\\r\\n'; sleep 1")
+                 (egfx-mesh-test--py-oneliner
+                  "import sys,time\np=(b'\\x1b]0;'+'终端期瑞验收'.encode('utf-8')+b'\\x1b\\\\'+b'\\x1b]7;file://local/tmp/'+'中文目录'.encode('utf-8')+b'\\x07'+b'\\x1b_Gi=31,a=q;AAAA\\x1b\\\\\\x1bPq#0~\\x1b\\\\\\x1b[>4;2m'+b'\\x1b(0lq\\x1b[3bk\\x1b(B\\x1b[48;2;70;71;89m\\x1b[K\\x1b[0m\\r\\n'+b'\\x1b[?1;1002;1006h\\x1b[6 qREADY_VT500\\r\\n')\nsys.stdout.buffer.write(p)\nsys.stdout.buffer.flush()\ntime.sleep(1)\n")
                  temporary-file-directory nil)))
       (unwind-protect
           (let ((dl (+ (float-time) 4.0))

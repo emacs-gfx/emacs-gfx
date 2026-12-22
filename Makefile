@@ -16,19 +16,19 @@ all: check
 compile:
 	@set -e; for dir in $(PACKAGES); do \
 		echo "=== compile $$dir ==="; \
-		$(MAKE) -C "$$dir" EMACS="$(EMACS)" compile; \
+		$(MAKE) -C "$$dir" EMACS="$(EMACS)" PYTHON="$(PYTHON)" compile; \
 	done
 
 test:
 	@set -e; for dir in $(PACKAGES); do \
 		echo "=== test $$dir ==="; \
-		$(MAKE) -C "$$dir" EMACS="$(EMACS)" acceptance; \
+		$(MAKE) -C "$$dir" EMACS="$(EMACS)" PYTHON="$(PYTHON)" acceptance; \
 	done
 
 check:
 	@set -e; for dir in $(PACKAGES); do \
 		echo "=== check $$dir ==="; \
-		$(MAKE) -C "$$dir" EMACS="$(EMACS)" check; \
+		$(MAKE) -C "$$dir" EMACS="$(EMACS)" PYTHON="$(PYTHON)" check; \
 	done
 	@echo "=== check hermeticity, Python 3.8 baseline & cold-boot isolation ==="
 	@$(PYTHON) scripts/check-hermetic.py --root . --emacs "$(EMACS)"

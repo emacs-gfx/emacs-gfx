@@ -150,6 +150,15 @@
             (should (cl-some (lambda (g) (equal (plist-get g :id) "hexgl")) entries))))
       (ignore-errors (delete-directory tmp t)))))
 
+(defun egfx-arcade-test--find-python ()
+  "Return a usable Python 3 executable, skipping Windows Store stubs."
+  (cl-find-if
+   (lambda (cand)
+     (and cand
+          (not (string-match-p "[/\\]WindowsApps[/\\]" cand))
+          (ignore-errors (eql 0 (call-process cand nil nil nil "-c" "import sys")))))
+   (list (executable-find "python3") (executable-find "python"))))
+
 (ert-deftest egfx-arcade-test-webgame-fixed-port-range-encoding-and-security ()
   (let* ((tmp (make-temp-file "egfx-arcade-srv-" t))
          (game-dir (expand-file-name "Star Runner" tmp))
@@ -158,7 +167,7 @@
          (egfx-default-backend 'mock)
          (http-get
           (lambda (port path &optional extra-headers)
-            (let* ((py (or (executable-find "python3") (executable-find "python")))
+            (let* ((py (egfx-arcade-test--find-python))
                    (out-buf (generate-new-buffer " *egfx-arcade-test-http*"))
                    (req (concat (format "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n" path port)
                                 (or extra-headers "")
@@ -518,7 +527,7 @@ sys.stdout.buffer.flush()")
       (ignore-errors (delete-directory tmp t)))))
 
 (ert-deftest egfx-arcade-test-webgame-offline-installer-and-sanitizers ()
-  (let* ((py (or (executable-find "python3") (executable-find "python")))
+  (let* ((py (egfx-arcade-test--find-python))
          (tmp (make-temp-file "egfx-arcade-inst-" t))
          (egfx-arcade-webgame-directory (expand-file-name "bundles" tmp))
          (egfx-arcade-webgame-prefer-offline t)

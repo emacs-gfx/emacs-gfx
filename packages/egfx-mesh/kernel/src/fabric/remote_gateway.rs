@@ -87,7 +87,7 @@ impl StaticMountServer {
 
     pub async fn mount_path(self: &Arc<Self>, raw_path: &str) -> Result<Value, String> {
         let expanded = expand_tilde(raw_path);
-        let canon = std::fs::canonicalize(&expanded)
+        let canon = crate::vault::clean_canonicalize(&expanded)
             .map_err(|e| format!("路径不存在或不可读 ({raw_path}): {e}"))?;
         let (root_dir, default_rel, is_dir) = if canon.is_dir() {
             let def = if canon.join("index.html").is_file() {
@@ -216,7 +216,7 @@ async fn handle_static_http_conn(
         root_dir.join(decoded_rel.trim_start_matches('/'))
     };
 
-    let Ok(canon) = std::fs::canonicalize(&candidate) else {
+    let Ok(canon) = crate::vault::clean_canonicalize(&candidate) else {
         return write_http_simple(&mut stream, 404, "Not Found", "text/plain", b"File not found").await;
     };
     if !canon.starts_with(&root_dir) {
@@ -2282,7 +2282,19 @@ NonAnnChecker().visit(tree)
 if hazards:
     raise SystemExit(f"Python 3.8 runtime hazards: {hazards}")
 "#;
-        let mut child = match std::process::Command::new("python3")
+        let py_bin = ["python3", "python"].into_iter().find(|cand| {
+            std::process::Command::new(cand)
+                .args(["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        });
+        let Some(py_bin) = py_bin else {
+            return;
+        };
+        let mut child = match std::process::Command::new(py_bin)
             .args(["-c", script])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())

@@ -63,6 +63,7 @@
 
 (ert-deftest egfx-bevy-test-live-editor-spawns-inspector-and-reset ()
   (let ((egfx-default-backend 'mock)
+        (egfx-game-language 'en)
         (buf nil)
         (ibuf nil))
     (unwind-protect

@@ -26,7 +26,6 @@ mod tests {
     use crate::webhost::{ResourceGovernorConfig, WebProcessKernel};
     use serde_json::json;
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -165,10 +164,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_l3_causal_syscall_compiler_two_step_csrf_dag_and_dual_mode_fallback() {
-        let app_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .to_path_buf();
+        let app_root = crate::service::protocol::resolve_app_root();
         let tmp_dir =
             std::env::temp_dir().join(format!("egfx_compute_test_{}", crate::vault::gen_id("t")));
         let _ = std::fs::create_dir_all(&tmp_dir);

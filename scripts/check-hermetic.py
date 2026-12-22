@@ -219,7 +219,7 @@ def check_python38_baseline(root: Path) -> Tuple[int, List[str]]:
         if not base.is_dir():
             continue
         for p in sorted(base.rglob("*.py")):
-            if any(part in SKIP_DIRS for part in p.parts):
+            if p.name.startswith("._") or any(part in SKIP_DIRS for part in p.parts):
                 continue
             py_files.append(p)
 
@@ -342,6 +342,8 @@ def check_hermetic_subprocesses(root: Path) -> List[str]:
                                 [ssh_bin, "-F", str(cfg_p), "-G", *args, *extra],
                                 capture_output=True,
                                 text=True,
+                                encoding="utf-8",
+                                errors="replace",
                             )
                             if proc.returncode != 0:
                                 errors.append(
@@ -431,7 +433,11 @@ def _verify_one_package_isolation(
 ) -> List[str]:
     errs: List[str] = []
     entry_el = pkg_dir / f"{name}.el"
-    sub_els = sorted((pkg_dir / "lisp").glob("*.el")) if (pkg_dir / "lisp").is_dir() else []
+    sub_els = (
+        sorted(p for p in (pkg_dir / "lisp").glob("*.el") if not p.name.startswith("._"))
+        if (pkg_dir / "lisp").is_dir()
+        else []
+    )
 
     # Rule 3a: Zero `;;;###autoload` cookies inside `lisp/*.el` submodules.
     for sf in sub_els:
@@ -472,6 +478,8 @@ def _verify_one_package_isolation(
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         if cproc.returncode != 0:
             detail = (cproc.stdout + "\n" + cproc.stderr).strip()
@@ -492,6 +500,8 @@ def _verify_one_package_isolation(
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if rproc.returncode != 0:
         detail = (rproc.stdout + "\n" + rproc.stderr).strip()
@@ -511,6 +521,8 @@ def _verify_one_package_isolation(
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         if sproc.returncode != 0:
             detail = (sproc.stdout + "\n" + sproc.stderr).strip()
@@ -579,6 +591,8 @@ def check_cold_autoloads_and_packages(root: Path, emacs: str) -> Tuple[int, int,
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         if gen.returncode != 0:
             errors.append(
@@ -630,6 +644,8 @@ def check_cold_autoloads_and_packages(root: Path, emacs: str) -> Tuple[int, int,
             [emacs, "-Q", "--batch", "--eval", verify_elisp],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         if vproc.returncode != 0:
             errors.append(
@@ -699,7 +715,7 @@ def check_js_manifest_parity(root: Path) -> List[str]:
         if not sdir.is_dir():
             continue
         for p in sorted(sdir.rglob("*")):
-            if any(part in SKIP_DIRS or part == "tests" for part in p.parts):
+            if p.name.startswith("._") or any(part in SKIP_DIRS or part == "tests" for part in p.parts):
                 continue
             if p.suffix not in (".el", ".py", ".rs") or not p.is_file():
                 continue

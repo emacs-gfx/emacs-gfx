@@ -1,6 +1,7 @@
 .DEFAULT_GOAL := check
 .NOTPARALLEL:
 EMACS ?= emacs
+PYTHON ?= python3
 LOAD_PATH = -L . -L lisp -L tests
 SOURCES = lisp/egfx-audio-mixer.el egfx-audio.el
 
@@ -22,7 +23,7 @@ check: compile acceptance api-check
 
 acceptance:
 	@if test -f ../../scripts/run-acceptance.py; then \
-	  python3 ../../scripts/run-acceptance.py --root . --emacs "$(EMACS)"; \
+	  $(PYTHON) ../../scripts/run-acceptance.py --root . --emacs "$(EMACS)"; \
 	else \
 	  $(EMACS) -Q --batch $(LOAD_PATH) -l egfx-audio.el -l tests/egfx-audio-tests.el -f ert-run-tests-batch-and-exit; \
 	fi

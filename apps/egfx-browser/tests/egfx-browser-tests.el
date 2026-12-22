@@ -17,6 +17,11 @@
   (declare (indent 0))
   `(let* ((egfx-default-backend 'mock)
           (egfx-browser--active-session-id nil)
+          (egfx-browser--download-seq 0)
+          (egfx-browser--downloads nil)
+          (egfx-browser--download-key-map (make-hash-table :test #'equal))
+          (egfx-browser--remote-download-key-map (make-hash-table :test #'equal))
+          (egfx-browser--downloads-loaded-store nil)
           (egfx-browser--space-last-buffer (make-hash-table :test #'equal))
           (egfx-browser--space-groups-cache (make-hash-table :test #'equal))
           (egfx-browser--space-split-secondary (make-hash-table :test #'equal))
@@ -38,7 +43,11 @@
           (egfx-browser-font-cjk nil)
           (egfx-browser-font-mono-latin nil)
           (egfx-browser-font-mono-cjk nil)
+          (egfx-browser-chrome-engine 'text)
           (egfx-browser-tab-style 'compact)
+          (egfx-browser-tab-max-width 'auto)
+          (egfx-browser-show-tab-url nil)
+          (egfx-browser-header-height nil)
           (egfx-browser-persist-settings t)
           (egfx-browser-browse-url-rules nil)
           (egfx-browser-browse-url-default-action 'egfx-browser)
@@ -56,7 +65,14 @@
           (egfx-browser-userscripts-directory
            (make-temp-file "egfx-browser-test-uscripts-" t)))
      (unwind-protect
-         (progn ,@body)
+         (progn
+           (ignore-errors (delete-other-windows))
+           (when (< (frame-width) 80)
+             (ignore-errors (set-frame-width (selected-frame) 80)))
+           ,@body)
+       (ignore-errors (delete-other-windows))
+       (when (< (frame-width) 80)
+         (ignore-errors (set-frame-width (selected-frame) 80)))
        (ignore-errors (egfx-browser-close-all t))
        (when (fboundp 'egfx-browser--all-buffers)
          (dolist (b (copy-sequence (egfx-browser--all-buffers t)))
@@ -67,6 +83,7 @@
                     (or (member (buffer-name b)
                                 '("*Browser Bookmarks*" "*Browser History*"
                                   "*Browser Tabs*" "*Browser Downloads*"
+                                  "*Browser Hub*"
                                   "*Browser UserScripts*" "*Browser Settings*"
                                   "*Browser Background Pages*"
                                   "*Browser Memory Snapshot*"
@@ -8983,7 +9000,7 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
                           (egfx-browser--asset-missing-check-js "io-bus")))
   (should (string-match-p "__egfxCaret\\.version!==2"
                           (egfx-browser--asset-missing-check-js "caret-engine")))
-  (when-let* ((py (or (executable-find "python3") (executable-find "python"))))
+  (when-let* ((py (egfx-browser--client-find-python)))
     (let* ((app-root (egfx-browser--package-root))
            (py-fp
             (with-temp-buffer

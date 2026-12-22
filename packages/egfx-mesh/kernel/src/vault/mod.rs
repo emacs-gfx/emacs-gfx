@@ -15,9 +15,9 @@ pub use cookie_http::{
     SESSION_STORAGE_KEY_PREFIX, STORAGE_EXTRACTION_JS,
 };
 pub use schema::{
-    bool_field, f64_field, gen_id, generate_token, i64_field, local_hostname, normalize_session_id,
-    now_sec, pid_alive, str_field, BrowserDb, OriginBundle, TabUpdateFields, VaultCommitSummary,
-    KERNEL_SCHEMA_VERSION, STORE_SCHEMA_VERSION,
+    bool_field, clean_canonicalize, f64_field, gen_id, generate_token, i64_field, local_hostname,
+    normalize_session_id, now_sec, pid_alive, str_field, BrowserDb, OriginBundle, TabUpdateFields,
+    VaultCommitSummary, KERNEL_SCHEMA_VERSION, STORE_SCHEMA_VERSION,
 };
 
 #[cfg(test)]

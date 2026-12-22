@@ -51,6 +51,22 @@ pub fn generate_token() -> String {
     hex
 }
 
+pub fn clean_canonicalize(p: &Path) -> std::io::Result<PathBuf> {
+    let canon = fs::canonicalize(p)?;
+    #[cfg(windows)]
+    {
+        if let Some(s) = canon.to_str() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                return Ok(PathBuf::from(format!(r"\\{unc}")));
+            }
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                return Ok(PathBuf::from(stripped));
+            }
+        }
+    }
+    Ok(canon)
+}
+
 pub fn pid_alive(pid: i64) -> bool {
     if pid <= 0 {
         return false;
@@ -64,7 +80,28 @@ pub fn pid_alive(pid: i64) -> bool {
         let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         err == libc::EPERM
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
+            fn GetExitCodeProcess(process: isize, exit_code: *mut u32) -> i32;
+            fn CloseHandle(object: isize) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+            if h == 0 {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut code);
+            CloseHandle(h);
+            ok != 0 && code == STILL_ACTIVE
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         true

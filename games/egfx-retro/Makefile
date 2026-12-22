@@ -1,6 +1,7 @@
 .DEFAULT_GOAL := check
 .NOTPARALLEL:
 EMACS ?= emacs
+PYTHON ?= python3
 EGFX_DIR ?= $(if $(wildcard ../../packages/egfx),../../packages/egfx,$(if $(wildcard ../egfx/egfx.el),../egfx,../../egfx))
 EGFX_GAME_DIR ?= $(if $(wildcard ../egfx-game/egfx-game.el),../egfx-game,../../games/egfx-game)
 LOAD_PATH = -L . -L lisp -L tests -L $(EGFX_DIR) -L $(EGFX_GAME_DIR)
@@ -24,7 +25,7 @@ check: compile acceptance api-check
 
 acceptance:
 	@if test -f ../../scripts/run-acceptance.py; then \
-	  python3 ../../scripts/run-acceptance.py --root . --emacs "$(EMACS)"; \
+	  $(PYTHON) ../../scripts/run-acceptance.py --root . --emacs "$(EMACS)"; \
 	else \
 	  $(EMACS) -Q --batch $(LOAD_PATH) -l egfx-retro.el -l tests/egfx-retro-tests.el -f ert-run-tests-batch-and-exit; \
 	fi

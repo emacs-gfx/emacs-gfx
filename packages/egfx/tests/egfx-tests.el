@@ -1888,7 +1888,12 @@ into multibyte strings, extended non-Unicode Emacs chars, lone surrogates,
                                    (if (file-exists-p (expand-file-name "native/shaders/compile-spv.py" pkg-root))
                                        pkg-root
                                      (expand-file-name ".." pkg-root))))
-         (py (or (executable-find "python3") (executable-find "python"))))
+         (py (cl-find-if
+              (lambda (cand)
+                (and cand
+                     (not (string-match-p "[/\\]WindowsApps[/\\]" cand))
+                     (ignore-errors (eql 0 (call-process cand nil nil nil "-c" "import sys")))))
+              (list (executable-find "python3") (executable-find "python")))))
     (skip-unless (and py (file-exists-p script)))
     (with-temp-buffer
       (let ((code (call-process py nil t nil script "--check")))

@@ -572,10 +572,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_l1_webprocess_bg_fg_vault_hydration_and_lru_governor() {
-        let app_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .to_path_buf();
+        let app_root = crate::service::protocol::resolve_app_root();
         let tmp_dir =
             std::env::temp_dir().join(format!("egfx_webhost_test_{}", crate::vault::gen_id("t")));
         let _ = std::fs::create_dir_all(&tmp_dir);
@@ -680,7 +677,7 @@ mod tests {
             ));
 
             // Wait briefly for page load + JS localStorage write + Set-Cookie rotation
-            for _ in 0..25 {
+            for _ in 0..120 {
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 if let Ok(info) = kernel
                     .host

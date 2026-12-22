@@ -13,7 +13,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub const HELP_TEXT: &str = "\
@@ -120,6 +121,133 @@ impl RawTransport {
     }
 }
 
+#[cfg(windows)]
+fn spawn_detached_windows_daemon(
+    exe: &Path,
+    runtime_dir: &Path,
+    store_dir: &Path,
+    app_root: &Path,
+) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: isize,
+        h_std_output: isize,
+        h_std_error: isize,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: isize,
+        h_thread: isize,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const core::ffi::c_void,
+            lp_thread_attributes: *const core::ffi::c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const core::ffi::c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    fn quote_win_arg(s: &str) -> String {
+        let mut out = String::from("\"");
+        let mut bs = 0usize;
+        for ch in s.chars() {
+            if ch == '\\' {
+                bs += 1;
+            } else if ch == '"' {
+                for _ in 0..(bs * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                bs = 0;
+            } else {
+                for _ in 0..bs {
+                    out.push('\\');
+                }
+                bs = 0;
+                out.push(ch);
+            }
+        }
+        for _ in 0..(bs * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+        out
+    }
+
+    let cmdline = format!(
+        "{} daemon --runtime-dir {} --store-dir {} --app-root {}",
+        quote_win_arg(&exe.to_string_lossy()),
+        quote_win_arg(&runtime_dir.to_string_lossy()),
+        quote_win_arg(&store_dir.to_string_lossy()),
+        quote_win_arg(&app_root.to_string_lossy()),
+    );
+    let mut wide: Vec<u16> = std::ffi::OsStr::new(&cmdline)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut si: StartupInfoW = unsafe { core::mem::zeroed() };
+    si.cb = core::mem::size_of::<StartupInfoW>() as u32;
+    let mut pi: ProcessInformation = unsafe { core::mem::zeroed() };
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ok = unsafe {
+        CreateProcessW(
+            core::ptr::null(),
+            wide.as_mut_ptr(),
+            core::ptr::null(),
+            core::ptr::null(),
+            0, // bInheritHandles = FALSE: never inherit caller capture pipes!
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+            core::ptr::null(),
+            core::ptr::null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "启动 egfx-browserd 守护进程失败: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    unsafe {
+        CloseHandle(pi.h_process);
+        CloseHandle(pi.h_thread);
+    }
+    Ok(())
+}
+
 struct SyncCtlClient {
     app_root: PathBuf,
     runtime_dir: PathBuf,
@@ -183,33 +311,38 @@ impl SyncCtlClient {
 
     fn spawn_daemon(&self) -> Result<Value, String> {
         let exe = std::env::current_exe().map_err(|e| format!("无法解析当前二进制路径: {e}"))?;
-        let mut cmd = Command::new(exe);
-        cmd.args([
-            "daemon",
-            "--runtime-dir",
-            &self.runtime_dir.to_string_lossy(),
-            "--store-dir",
-            &self.store_dir.to_string_lossy(),
-        ])
-        .env("EGFX_BROWSER_APP_ROOT", &self.app_root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
+            use std::process::Stdio;
+            let mut cmd = Command::new(&exe);
+            cmd.args([
+                "daemon",
+                "--runtime-dir",
+                &self.runtime_dir.to_string_lossy(),
+                "--store-dir",
+                &self.store_dir.to_string_lossy(),
+                "--app-root",
+                &self.app_root.to_string_lossy(),
+            ])
+            .env("EGFX_BROWSER_APP_ROOT", &self.app_root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
             unsafe {
                 cmd.pre_exec(|| {
                     libc::setsid();
                     Ok(())
                 });
             }
+            let _ = cmd
+                .spawn()
+                .map_err(|e| format!("启动 egfx-browserd 守护进程失败: {e}"))?;
         }
-
-        let _ = cmd
-            .spawn()
-            .map_err(|e| format!("启动 egfx-browserd 守护进程失败: {e}"))?;
+        #[cfg(windows)]
+        {
+            spawn_detached_windows_daemon(&exe, &self.runtime_dir, &self.store_dir, &self.app_root)?;
+        }
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -519,7 +652,7 @@ pub fn run_ctl_cli(raw_args: &[String]) -> i32 {
                         && !raw_u.starts_with("about:")
                         && candidate_p.exists()
                     {
-                        let canon = std::fs::canonicalize(&candidate_p).unwrap_or(candidate_p);
+                        let canon = crate::vault::clean_canonicalize(&candidate_p).unwrap_or(candidate_p);
                         (canon.to_string_lossy().to_string(), true)
                     } else {
                         (raw_u, false)

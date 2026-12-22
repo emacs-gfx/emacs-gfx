@@ -875,13 +875,18 @@ Signals `egfx-browser-error' on failure or timeout."
 ;; ---------------------------------------------------------------------------
 
 (defun egfx-browser--client-find-python ()
-  "Locate a Python 3 interpreter across `exec-path' and standard locations."
-  (or (executable-find "python3")
-      (executable-find "python")
-      (cl-find-if #'file-executable-p
-                  '("/opt/homebrew/bin/python3"
-                    "/usr/local/bin/python3"
-                    "/usr/bin/python3"))))
+  "Locate a real Python 3 interpreter, skipping Windows Store `WindowsApps' stubs."
+  (cl-find-if
+   (lambda (cand)
+     (and cand
+          (file-executable-p cand)
+          (not (string-match-p "[/\\]WindowsApps[/\\]" cand))
+          (ignore-errors (eql 0 (call-process cand nil nil nil "-c" "import sys")))))
+   (list (executable-find "python3")
+         (executable-find "python")
+         "/opt/homebrew/bin/python3"
+         "/usr/local/bin/python3"
+         "/usr/bin/python3")))
 
 (defun egfx-browser--client-rust-daemon-bin (&optional root allow-install)
   "Return executable path of Rust `egfx-meshd' / `egfx-browserd', or nil.

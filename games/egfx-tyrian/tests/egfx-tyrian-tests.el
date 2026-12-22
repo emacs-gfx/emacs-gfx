@@ -12,7 +12,12 @@
 
 (defun egfx-tyrian-test--make-zip (zip-path entries)
   "Create a minimal ZIP archive at ZIP-PATH from `(RELPATH . CONTENT)' ENTRIES."
-  (let ((py (or (executable-find "python3") (executable-find "python"))))
+  (let ((py (cl-find-if
+             (lambda (cand)
+               (and cand
+                    (not (string-match-p "[/\\]WindowsApps[/\\]" cand))
+                    (ignore-errors (eql 0 (call-process cand nil nil nil "-c" "import sys")))))
+             (list (executable-find "python3") (executable-find "python")))))
     (unless py
       (ert-skip "python3 not found for synthetic ZIP fixture"))
     (let* ((script
