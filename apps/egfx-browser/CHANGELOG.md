@@ -4,6 +4,12 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.18] - 2026-12-22
+
+### Fixed
+
+- **Floating Browser Hub (`Bookmarks` / `All`) & Find Bar IME candidate tracking (`#30`)**: Upgrade `Package-Requires` to `egfx 0.2.19` and `egaf 0.1.15` so `fcitx5` and OS input method candidate windows track the live caret inside floating `(no-accept-focus . t)` EGAF `child-frame` panels (`Bookmarks` `B`, `Browser Hub` `b`, floating Find Bar `/`, and inline URL bar `<f6>`).
+
 ## [0.8.17] - 2026-12-22
 
 ### Changed

@@ -2,6 +2,16 @@
 
 All notable changes to `egfx` are documented in this file.
 
+## [0.2.19] - 2026-12-22
+
+### Added
+
+- **`egfx-set-ime-cursor-rect` & L0 cross-platform IME candidate spot override**: Add public `egfx-set-ime-cursor-rect` and L0 `egfx_host_set_ime_spot` across Linux GTK3 (`GtkIMMulticontextClass` cursor-location & pre-keypress hook overriding Emacs `(0, 0)` `redisplay` cursor resets while isolating WebKitGTK's `EgfxWebKitIMContext`), Windows (`IMM32` `ImmSetCompositionWindow` / `ImmSetCandidateWindow`), and macOS (`NSTextInputClient` `firstRectForCharacterRange:`), automatically translating canvas-local coordinates by `child-frame` / custom anchor offsets and clearing on hide or occlusion.
+
+### Fixed
+
+- **Linux Wayland `wl_seat` startup capability race & hotplug flush**: Attach `wl_seat_listener` immediately upon `wl_registry.bind` in `native/core/egfx_host_linux.c` so `wl_seat.capabilities` delivered during the initial registry roundtrip is never dropped, and flush `wl_display` after dynamic `wl_pointer` creation.
+
 ## [0.2.18] - 2026-12-22
 
 ### Changed
