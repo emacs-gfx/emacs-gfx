@@ -1,0 +1,149 @@
+name: Auto-close verified issues
+
+on:
+  schedule:
+    # Run daily at 04:15 UTC (12:15 UTC+8).
+    - cron: '15 4 * * *'
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      days:
+        description: 'Days of silence after maintainer fix reply before closing'
+        required: false
+        default: '10'
+      dry_run:
+        description: 'Preview candidates without commenting or closing'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  issues: write
+
+jobs:
+  clear-on-reply:
+    if: >-
+      github.event_name == 'issue_comment' &&
+      !github.event.issue.pull_request &&
+      github.event.issue.state == 'open' &&
+      contains(github.event.issue.labels.*.name, 'fixed-pending-verify')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      ISSUE_NUM: ${{ github.event.issue.number }}
+      COMMENT_ASSOC: ${{ github.event.comment.author_association }}
+      COMMENT_USER_TYPE: ${{ github.event.comment.user.type }}
+    steps:
+      - name: Remove fixed-pending-verify when reporter replies
+        run: |
+          set -euo pipefail
+          if [ "${COMMENT_USER_TYPE}" = "Bot" ]; then
+            echo "Ignoring bot comment on #${ISSUE_NUM}."
+            exit 0
+          fi
+          case "${COMMENT_ASSOC}" in
+            OWNER|MEMBER|COLLABORATOR)
+              echo "Maintainer comment (${COMMENT_ASSOC}) on #${ISSUE_NUM}; keeping fixed-pending-verify."
+              exit 0
+              ;;
+          esac
+          echo "External reply (${COMMENT_ASSOC}) on #${ISSUE_NUM}; removing fixed-pending-verify."
+          gh issue edit "${ISSUE_NUM}" -R "${REPO}" --remove-label "fixed-pending-verify"
+
+  auto-close-silent:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      WAIT_DAYS: ${{ inputs.days || '10' }}
+      DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+    steps:
+      - name: Close silent fixed-pending-verify issues as completed
+        run: |
+          python3 - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          import subprocess
+          import sys
+
+          repo = os.environ["REPO"]
+          wait_days = float(os.environ.get("WAIT_DAYS") or "10")
+          dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+          label = "fixed-pending-verify"
+          maintainers = {"OWNER", "MEMBER", "COLLABORATOR"}
+
+          def gh_api(path, method="GET", fields=None, paginate=False):
+              cmd = ["gh", "api", path]
+              if paginate:
+                  cmd += ["--paginate", "--slurp"]
+              if method != "GET":
+                  cmd += ["-X", method]
+              if fields:
+                  for k, v in fields.items():
+                      cmd += ["-f", f"{k}={v}"]
+              proc = subprocess.run(cmd, capture_output=True, text=True)
+              if proc.returncode != 0:
+                  raise RuntimeError(f"gh api {method} {path} failed: {proc.stderr.strip()}")
+              if not proc.stdout.strip():
+                  return [] if paginate else None
+              data = json.loads(proc.stdout)
+              if paginate:
+                  return [item for page in data for item in (page or [])]
+              return data
+
+          issues = gh_api(f"repos/{repo}/issues?state=open&labels={label}&per_page=100", paginate=True)
+          now = dt.datetime.now(dt.timezone.utc)
+          checked = 0
+          closed = 0
+
+          for issue in issues:
+              if "pull_request" in issue:
+                  continue
+              checked += 1
+              num = issue["number"]
+              comments = gh_api(f"repos/{repo}/issues/{num}/comments?per_page=100", paginate=True)
+              if not comments:
+                  print(f"SKIP #{num}: no comments yet")
+                  continue
+              last = comments[-1]
+              if (last.get("user") or {}).get("type") == "Bot":
+                  print(f"SKIP #{num}: last comment is from a bot")
+                  continue
+              assoc = last.get("author_association") or ""
+              if assoc not in maintainers:
+                  print(f"SKIP #{num}: last comment is from {assoc or 'external user'}, not a maintainer")
+                  continue
+              last_ts = dt.datetime.fromisoformat(last["created_at"].replace("Z", "+00:00"))
+              elapsed = (now - last_ts).total_seconds() / 86400.0
+              if elapsed < wait_days:
+                  print(f"KEEP #{num}: {elapsed:.2f}d / {wait_days:g}d elapsed since maintainer reply")
+                  continue
+              if dry_run:
+                  print(f"DRY-RUN WOULD CLOSE #{num}: {elapsed:.2f}d >= {wait_days:g}d")
+                  continue
+              body = (
+                  f"Closing as completed since this fix has been live for over {wait_days:g} days "
+                  "without further reports. Feel free to comment anytime if you still run into this "
+                  "and we'll reopen right away."
+              )
+              gh_api(f"repos/{repo}/issues/{num}/comments", method="POST", fields={"body": body})
+              gh_api(
+                  f"repos/{repo}/issues/{num}",
+                  method="PATCH",
+                  fields={"state": "closed", "state_reason": "completed"},
+              )
+              subprocess.run(
+                  ["gh", "issue", "edit", str(num), "-R", repo, "--remove-label", label],
+                  check=False,
+              )
+              print(f"CLOSED #{num} as completed ({elapsed:.2f}d silent)")
+              closed += 1
+
+          print(f"Done: checked {checked} issue(s), closed {closed}, dry_run={dry_run}")
+          PY
