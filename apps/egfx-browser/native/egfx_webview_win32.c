@@ -5758,3 +5758,12 @@ egfx_wv_capture_frame (egfx_wv_t *wv, int64_t req_id,
 	(void) shm_name;
 	return false;
 }
+
+bool
+egfx_wv_sync_host_selection (const char *selection, const char *utf8_text, size_t len)
+{
+	(void) selection;
+	(void) utf8_text;
+	(void) len;
+	return false;
+}

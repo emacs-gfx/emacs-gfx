@@ -4711,3 +4711,12 @@ egfx_wv_open_devtools (egfx_wv_t *wv, bool detach)
 		return EGFX_WV_DEVTOOLS_OPENED;
 	}
 }
+
+bool
+egfx_wv_sync_host_selection (const char *selection, const char *utf8_text, size_t len)
+{
+	(void) selection;
+	(void) utf8_text;
+	(void) len;
+	return false;
+}

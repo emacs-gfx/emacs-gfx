@@ -1226,6 +1226,49 @@ f_native_delete_profile_store (emacs_env *env, ptrdiff_t nargs, emacs_value *arg
 }
 
 static emacs_value
+f_native_sync_host_selection (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) data;
+	if (nargs < 2 || !env->is_not_nil(env, args[0]))
+		return e_sym(env, "nil");
+	emacs_value sel_val = args[0];
+	emacs_value one[1] = { sel_val };
+	if (env->is_not_nil(env, env->funcall(env, e_sym(env, "symbolp"), 1, one))) {
+		sel_val = env->funcall(env, e_sym(env, "symbol-name"), 1, one);
+		one[0] = sel_val;
+	}
+	if (!env->is_not_nil(env, env->funcall(env, e_sym(env, "stringp"), 1, one)))
+		return e_sym(env, "nil");
+	ptrdiff_t ssz = 0;
+	if (!env->copy_string_contents(env, sel_val, NULL, &ssz) || ssz <= 1)
+		return e_sym(env, "nil");
+	char sel_buf[64];
+	if ((size_t) ssz > sizeof(sel_buf))
+		return e_sym(env, "nil");
+	if (!env->copy_string_contents(env, sel_val, sel_buf, &ssz))
+		return e_sym(env, "nil");
+
+	if (!env->is_not_nil(env, args[1])) {
+		bool ok = egfx_wv_sync_host_selection(sel_buf, NULL, 0);
+		return e_sym(env, ok ? "t" : "nil");
+	}
+	emacs_value tchk[1] = { args[1] };
+	if (!env->is_not_nil(env, env->funcall(env, e_sym(env, "stringp"), 1, tchk)))
+		return e_sym(env, "nil");
+	ptrdiff_t tsz = 0;
+	if (!env->copy_string_contents(env, args[1], NULL, &tsz) || tsz <= 0)
+		return e_sym(env, "nil");
+	char *tbuf = malloc((size_t) tsz);
+	if (!tbuf)
+		return e_sym(env, "nil");
+	bool ok = false;
+	if (env->copy_string_contents(env, args[1], tbuf, &tsz))
+		ok = egfx_wv_sync_host_selection(sel_buf, tbuf, (size_t) (tsz - 1));
+	free(tbuf);
+	return e_sym(env, ok ? "t" : "nil");
+}
+
+static emacs_value
 f_native_last_error (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 {
 	(void) nargs; (void) args; (void) data;
@@ -1269,6 +1312,9 @@ emacs_module_init (struct emacs_runtime *ert)
 	bind_fn(env, "egfx-browser--native-delete-profile-store", 1, 1,
 	        f_native_delete_profile_store,
 	        "Delete the OS-level persistent WebView data store for PROFILE-DIR.");
+	bind_fn(env, "egfx-browser--native-sync-host-selection", 2, 2,
+	        f_native_sync_host_selection,
+	        "Sync Emacs host SELECTION (CLIPBOARD/PRIMARY) TEXT for in-process GTK3 paste.");
 	bind_fn(env, "egfx-browser--native-last-error", 0, 0,
 	        f_native_last_error,
 	        "Return the last native WebView creation error message, or nil.");

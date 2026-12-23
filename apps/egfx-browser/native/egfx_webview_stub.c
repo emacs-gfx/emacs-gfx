@@ -54,6 +54,7 @@ bool egfx_wv_clear_site_data (egfx_wv_t *wv, int64_t req_id, const char *origin,
 bool egfx_wv_get_cookies (egfx_wv_t *wv, int64_t req_id, const char *url_or_domain) { (void) wv; (void) req_id; (void) url_or_domain; return false; }
 bool egfx_wv_export_cookies (egfx_wv_t *wv, int64_t req_id, const char *url_or_domain) { (void) wv; (void) req_id; (void) url_or_domain; return false; }
 bool egfx_wv_delete_profile_store (const char *profile_dir) { (void) profile_dir; return false; }
+bool egfx_wv_sync_host_selection (const char *selection, const char *utf8_text, size_t len) { (void) selection; (void) utf8_text; (void) len; return false; }
 bool egfx_wv_set_cookies (egfx_wv_t *wv, int64_t req_id, const egfx_wv_cookie_t *cookies, size_t ncookies) { (void) wv; (void) req_id; (void) cookies; (void) ncookies; return false; }
 bool egfx_wv_set_user_scripts (egfx_wv_t *wv, const char *start_js, const char *end_js) { (void) wv; (void) start_js; (void) end_js; return false; }
 bool egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme) { (void) wv; (void) scheme; return false; }

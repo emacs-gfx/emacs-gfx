@@ -9112,5 +9112,37 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
                     (should-not (memq rc sess-cmds))))))
           (when (buffer-live-p buf) (kill-buffer buf)))))))
 
+(ert-deftest egfx-browser-linux-host-selection-bridge-normalizes-and-syncs ()
+  "Host selection bridge strips text properties, resolves markers/overlays, and clears on loss."
+  (let ((calls nil))
+    (cl-letf (((symbol-function 'egfx-browser--native-sync-host-selection)
+               (lambda (sel text)
+                 (push (cons sel text) calls)
+                 t)))
+      ;; Propertized string (e.g., copied from Org mode) strips all properties.
+      (let ((org-str (propertize "* Heading\n中文测试" 'face 'bold 'org-category "notes")))
+        (egfx-browser--sync-host-selection 'CLIPBOARD org-str)
+        (should (equal (car calls) (cons "CLIPBOARD" "* Heading\n中文测试")))
+        (should-not (text-properties-at 0 (cdar calls))))
+      ;; Marker pair and overlay (e.g., active PRIMARY region) resolve live buffer text.
+      (with-temp-buffer
+        (insert "alpha 换行\nbeta")
+        (let ((pair (cons (copy-marker 7) (copy-marker (point-max))))
+              (ov (make-overlay 1 6)))
+          (egfx-browser--sync-host-selection 'PRIMARY pair)
+          (should (equal (car calls) (cons "PRIMARY" "换行\nbeta")))
+          (egfx-browser--sync-host-selection 'PRIMARY ov)
+          (should (equal (car calls) (cons "PRIMARY" "alpha")))
+          (delete-overlay ov)))
+      ;; Clearing or losing selection pushes nil; unrelated selections are ignored.
+      (egfx-browser--sync-host-selection 'CLIPBOARD nil)
+      (should (equal (car calls) (cons "CLIPBOARD" nil)))
+      (egfx-browser--on-host-selection-lost 'PRIMARY)
+      (should (equal (car calls) (cons "PRIMARY" nil)))
+      (let ((before (length calls)))
+        (egfx-browser--sync-host-selection 'SECONDARY "ignored")
+        (egfx-browser--on-host-selection-lost 'SECONDARY)
+        (should (= (length calls) before))))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

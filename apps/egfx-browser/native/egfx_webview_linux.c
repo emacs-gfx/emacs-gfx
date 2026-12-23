@@ -127,6 +127,12 @@ typedef struct {
 } egfx_gdk_rect_t;
 
 typedef struct {
+	char        *target;
+	unsigned int flags;
+	unsigned int info;
+} egfx_gtk_target_entry_t;
+
+typedef struct {
 	double red;
 	double green;
 	double blue;
@@ -221,6 +227,8 @@ typedef struct {
 	void          (*g_object_unref)(void *obj);
 	void          (*g_object_set)(void *obj, const char *first_prop, ...);
 	void          (*g_object_get)(void *obj, const char *first_prop, ...);
+	void         *(*g_object_get_data)(void *obj, const char *key);
+	void          (*g_object_set_data)(void *obj, const char *key, void *data);
 	void          (*g_error_free)(egfx_gerror_t *err);
 	int           (*g_mkdir_with_parents)(const char *path, int mode);
 	char         *(*g_filename_to_uri)(const char *filename, const char *hostname, egfx_gerror_t **err);
@@ -259,6 +267,21 @@ typedef struct {
 	void  (*gtk_widget_get_allocation)(void *widget, egfx_gdk_rect_t *alloc);
 	int   (*gtk_widget_get_can_focus)(void *widget);
 	void  (*gdk_window_get_position)(void *window, int *x, int *y);
+	void *(*gdk_display_get_default)(void);
+	void *(*gdk_atom_intern)(const char *atom_name, int only_if_exists);
+	void *(*gdk_selection_owner_get_for_display)(void *display, void *selection);
+	void  (*gdk_window_get_user_data)(void *window, void **data);
+	void *(*gtk_window_list_toplevels)(void);
+	void *(*gtk_selection_data_get_selection)(const void *sel_data);
+	void *(*gtk_selection_data_get_target)(const void *sel_data);
+	int   (*gtk_selection_data_get_length)(const void *sel_data);
+	void  (*gtk_selection_data_set)(void *sel_data, void *type, int format,
+	                                const uint8_t *data, int length);
+	int   (*gtk_selection_data_set_text)(void *sel_data, const char *str, int len);
+	void  (*gtk_selection_add_targets)(void *widget, void *selection,
+	                                   const egfx_gtk_target_entry_t *targets,
+	                                   unsigned int ntargets);
+	uint32_t (*gtk_get_current_event_time)(void);
 	void *(*gtk_im_multicontext_new)(void);
 	void  (*gtk_im_context_set_client_window)(void *ctx, void *gdk_win);
 	void  (*gtk_im_context_set_use_preedit)(void *ctx, int use_preedit);
@@ -597,6 +620,8 @@ wk_ensure_loaded (void)
 	REQ(g_object_unref, g_wk.lib_gobj, NULL, "g_object_unref");
 	OPT(g_object_set, g_wk.lib_gobj, NULL, "g_object_set");
 	OPT(g_object_get, g_wk.lib_gobj, NULL, "g_object_get");
+	OPT(g_object_get_data, g_wk.lib_gobj, NULL, "g_object_get_data");
+	OPT(g_object_set_data, g_wk.lib_gobj, NULL, "g_object_set_data");
 	REQ(g_error_free, g_wk.lib_glib, NULL, "g_error_free");
 	OPT(g_mkdir_with_parents, g_wk.lib_glib, NULL, "g_mkdir_with_parents");
 	OPT(g_filename_to_uri, g_wk.lib_glib, NULL, "g_filename_to_uri");
@@ -623,6 +648,18 @@ wk_ensure_loaded (void)
 	OPT(gtk_widget_get_allocation, g_wk.lib_gtk, NULL, "gtk_widget_get_allocation");
 	OPT(gtk_widget_get_can_focus, g_wk.lib_gtk, NULL, "gtk_widget_get_can_focus");
 	OPT(gdk_window_get_position, g_wk.lib_gdk, g_wk.lib_gtk, "gdk_window_get_position");
+	OPT(gdk_display_get_default, g_wk.lib_gdk, g_wk.lib_gtk, "gdk_display_get_default");
+	OPT(gdk_atom_intern, g_wk.lib_gdk, g_wk.lib_gtk, "gdk_atom_intern");
+	OPT(gdk_selection_owner_get_for_display, g_wk.lib_gdk, g_wk.lib_gtk, "gdk_selection_owner_get_for_display");
+	OPT(gdk_window_get_user_data, g_wk.lib_gdk, g_wk.lib_gtk, "gdk_window_get_user_data");
+	OPT(gtk_window_list_toplevels, g_wk.lib_gtk, NULL, "gtk_window_list_toplevels");
+	OPT(gtk_selection_data_get_selection, g_wk.lib_gtk, NULL, "gtk_selection_data_get_selection");
+	OPT(gtk_selection_data_get_target, g_wk.lib_gtk, NULL, "gtk_selection_data_get_target");
+	OPT(gtk_selection_data_get_length, g_wk.lib_gtk, NULL, "gtk_selection_data_get_length");
+	OPT(gtk_selection_data_set, g_wk.lib_gtk, NULL, "gtk_selection_data_set");
+	OPT(gtk_selection_data_set_text, g_wk.lib_gtk, NULL, "gtk_selection_data_set_text");
+	OPT(gtk_selection_add_targets, g_wk.lib_gtk, NULL, "gtk_selection_add_targets");
+	OPT(gtk_get_current_event_time, g_wk.lib_gtk, NULL, "gtk_get_current_event_time");
 	OPT(gtk_im_multicontext_new, g_wk.lib_gtk, NULL, "gtk_im_multicontext_new");
 	OPT(gtk_im_context_set_client_window, g_wk.lib_gtk, NULL, "gtk_im_context_set_client_window");
 	OPT(gtk_im_context_set_use_preedit, g_wk.lib_gtk, NULL, "gtk_im_context_set_use_preedit");
@@ -959,6 +996,7 @@ static void lx_im_attach (egfx_wv_t *wv);
 static void lx_im_detach (egfx_wv_t *wv);
 static void lx_im_sync_client_window (egfx_wv_t *wv, bool realized);
 static void lx_im_push_cursor_location (egfx_wv_t *wv, bool force);
+static void lx_attach_host_selection_widget (void *widget);
 
 typedef struct {
 	egfx_wv_t *wv;
@@ -3185,6 +3223,7 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 	g_wk.g_signal_connect_data(wv->webview, "unrealize",
 	                           (void *) sig_webview_unrealize, wv, NULL, 0);
 	lx_im_attach(wv);
+	lx_attach_host_selection_widget(lx_find_emacs_ancestor(wv));
 
 	if (g_wk.wk_get_find_ctrl) {
 		wv->find_ctrl = g_wk.wk_get_find_ctrl(wv->webview);
@@ -4762,4 +4801,289 @@ egfx_wv_capture_frame (egfx_wv_t *wv, int64_t req_id,
 	(void) prev_hash;
 	(void) shm_name;
 	return false;
+}
+
+/* -------------------------------------------------------------------------
+   In-process GTK3 selection-get bridge for Emacs CLIPBOARD / PRIMARY
+   -------------------------------------------------------------------------
+   Both PGTK Emacs (pgtkselect.c) and classic X11-GTK3 Emacs (xselect.c) claim
+   CLIPBOARD / PRIMARY directly on the frame GdkWindow / X11 Window and answer
+   external clients via raw selection-request events without connecting GTK's
+   `selection-get' signal.  When an in-process WebKitWebView pastes via
+   GtkClipboard -> gtk_selection_convert(), GTK3 detects that the selection
+   owner belongs to a GtkWidget in the same process and short-circuits directly
+   to `selection-get' without emitting GDK_SELECTION_REQUEST, returning empty
+   clipboard data.  Connecting a non-destructive `selection-get' responder on
+   the Emacs owner widget serves cached UTF-8 text to in-process GTK3 readers
+   while leaving Emacs's selection ownership and external-app transfers intact. */
+
+typedef struct {
+	char         *text;
+	size_t        len;
+	unsigned long timestamp;
+	bool          valid;
+} lx_host_sel_slot_t;
+
+typedef struct {
+	bool  ready;
+	void *clipboard;
+	void *primary;
+	void *targets;
+	void *timestamp;
+	void *atom_type;
+	void *integer_type;
+	void *utf8_string;
+	void *text_plain_utf8;
+	void *text_plain;
+	void *string_type;
+	void *text_type;
+	void *compound_text;
+} lx_sel_atoms_t;
+
+static lx_host_sel_slot_t g_lx_host_sel[2];
+static lx_sel_atoms_t     g_lx_sel_atoms;
+
+static bool
+lx_sel_atoms_init (void)
+{
+	if (g_lx_sel_atoms.ready)
+		return true;
+	if (!g_wk.gdk_atom_intern)
+		return false;
+	g_lx_sel_atoms.clipboard       = g_wk.gdk_atom_intern("CLIPBOARD", 0);
+	g_lx_sel_atoms.primary         = g_wk.gdk_atom_intern("PRIMARY", 0);
+	g_lx_sel_atoms.targets         = g_wk.gdk_atom_intern("TARGETS", 0);
+	g_lx_sel_atoms.timestamp       = g_wk.gdk_atom_intern("TIMESTAMP", 0);
+	g_lx_sel_atoms.atom_type       = g_wk.gdk_atom_intern("ATOM", 0);
+	g_lx_sel_atoms.integer_type    = g_wk.gdk_atom_intern("INTEGER", 0);
+	g_lx_sel_atoms.utf8_string     = g_wk.gdk_atom_intern("UTF8_STRING", 0);
+	g_lx_sel_atoms.text_plain_utf8 = g_wk.gdk_atom_intern("text/plain;charset=utf-8", 0);
+	g_lx_sel_atoms.text_plain      = g_wk.gdk_atom_intern("text/plain", 0);
+	g_lx_sel_atoms.string_type     = g_wk.gdk_atom_intern("STRING", 0);
+	g_lx_sel_atoms.text_type       = g_wk.gdk_atom_intern("TEXT", 0);
+	g_lx_sel_atoms.compound_text   = g_wk.gdk_atom_intern("COMPOUND_TEXT", 0);
+	g_lx_sel_atoms.ready = (g_lx_sel_atoms.clipboard != NULL
+	                        && g_lx_sel_atoms.utf8_string != NULL);
+	return g_lx_sel_atoms.ready;
+}
+
+static bool
+lx_is_x11_display (void *dpy)
+{
+	if (!dpy || !g_wk.g_type_name)
+		return false;
+	egfx_gtype_instance_t *inst = (egfx_gtype_instance_t *) dpy;
+	const char *tn = (inst->g_class && inst->g_class->g_type)
+		? g_wk.g_type_name(inst->g_class->g_type) : NULL;
+	return tn != NULL && strstr(tn, "X11") != NULL;
+}
+
+static bool
+lx_is_emacs_selection_widget (void *widget)
+{
+	if (!widget)
+		return false;
+	if (g_wk.g_type_name) {
+		egfx_gtype_instance_t *inst = (egfx_gtype_instance_t *) widget;
+		const char *tn = (inst->g_class && inst->g_class->g_type)
+			? g_wk.g_type_name(inst->g_class->g_type) : NULL;
+		if (tn && (strcmp(tn, "GtkInvisible") == 0
+		           || strstr(tn, "WebKit") != NULL))
+			return false;
+	}
+	void *top = g_wk.gtk_widget_get_toplevel
+		? g_wk.gtk_widget_get_toplevel(widget) : NULL;
+	if (!top)
+		return false;
+	for (egfx_wv_t *it = g_live_wvs; it; it = it->next_live) {
+		if (it->doc_pip_win == top)
+			return false;
+		for (lx_popup_t *p = it->popups; p; p = p->next) {
+			if (p->win == top)
+				return false;
+		}
+	}
+	if (g_wk.gtk_window_list_toplevels && g_wk.g_list_free) {
+		void *tops = g_wk.gtk_window_list_toplevels();
+		bool found = false;
+		for (egfx_glist_t *it = (egfx_glist_t *) tops; it; it = it->next) {
+			if (it->data == top) {
+				found = true;
+				break;
+			}
+		}
+		g_wk.g_list_free(tops);
+		if (!found)
+			return false;
+	}
+	return true;
+}
+
+static void
+sig_emacs_selection_get (void *widget, void *sel_data,
+                         unsigned int info, unsigned int ts, void *user_data)
+{
+	(void) widget; (void) info; (void) ts; (void) user_data;
+	if (!sel_data || !g_lx_sel_atoms.ready
+	    || !g_wk.gtk_selection_data_get_selection
+	    || !g_wk.gtk_selection_data_get_target
+	    || !g_wk.gtk_selection_data_get_length
+	    || !g_wk.gtk_selection_data_set)
+		return;
+	if (g_wk.gtk_selection_data_get_length(sel_data) >= 0)
+		return;
+
+	void *sel = g_wk.gtk_selection_data_get_selection(sel_data);
+	int idx = -1;
+	if (sel == g_lx_sel_atoms.clipboard)
+		idx = 0;
+	else if (sel == g_lx_sel_atoms.primary)
+		idx = 1;
+	if (idx < 0 || !g_lx_host_sel[idx].valid || !g_lx_host_sel[idx].text)
+		return;
+	if (g_lx_host_sel[idx].len > (size_t) 0x7fffffffu)
+		return;
+
+	void *target = g_wk.gtk_selection_data_get_target(sel_data);
+	if (target == g_lx_sel_atoms.targets) {
+		void *atoms[8];
+		int n = 0;
+		if (g_lx_sel_atoms.timestamp)       atoms[n++] = g_lx_sel_atoms.timestamp;
+		if (g_lx_sel_atoms.targets)         atoms[n++] = g_lx_sel_atoms.targets;
+		if (g_lx_sel_atoms.utf8_string)     atoms[n++] = g_lx_sel_atoms.utf8_string;
+		if (g_lx_sel_atoms.text_plain_utf8) atoms[n++] = g_lx_sel_atoms.text_plain_utf8;
+		if (g_lx_sel_atoms.text_plain)      atoms[n++] = g_lx_sel_atoms.text_plain;
+		if (g_lx_sel_atoms.string_type)     atoms[n++] = g_lx_sel_atoms.string_type;
+		if (g_lx_sel_atoms.text_type)       atoms[n++] = g_lx_sel_atoms.text_type;
+		if (g_lx_sel_atoms.compound_text)   atoms[n++] = g_lx_sel_atoms.compound_text;
+		if (n > 0 && g_lx_sel_atoms.atom_type) {
+			g_wk.gtk_selection_data_set(sel_data, g_lx_sel_atoms.atom_type, 32,
+			                            (const uint8_t *) atoms,
+			                            (int) ((size_t) n * sizeof(void *)));
+		}
+		return;
+	}
+	if (target == g_lx_sel_atoms.timestamp && g_lx_sel_atoms.integer_type) {
+		unsigned long tval = g_lx_host_sel[idx].timestamp;
+		g_wk.gtk_selection_data_set(sel_data, g_lx_sel_atoms.integer_type, 32,
+		                            (const uint8_t *) &tval, (int) sizeof(tval));
+		return;
+	}
+	if (target == g_lx_sel_atoms.utf8_string
+	    || target == g_lx_sel_atoms.text_plain_utf8
+	    || target == g_lx_sel_atoms.text_plain) {
+		g_wk.gtk_selection_data_set(sel_data, target, 8,
+		                            (const uint8_t *) g_lx_host_sel[idx].text,
+		                            (int) g_lx_host_sel[idx].len);
+		return;
+	}
+	if ((target == g_lx_sel_atoms.string_type
+	     || target == g_lx_sel_atoms.text_type
+	     || target == g_lx_sel_atoms.compound_text)
+	    && g_wk.gtk_selection_data_set_text) {
+		g_wk.gtk_selection_data_set_text(sel_data,
+		                                 g_lx_host_sel[idx].text,
+		                                 (int) g_lx_host_sel[idx].len);
+		return;
+	}
+}
+
+static void
+lx_attach_host_selection_widget (void *widget)
+{
+	if (!widget || !g_wk.g_object_get_data || !g_wk.g_object_set_data
+	    || !g_wk.g_signal_connect_data || !lx_sel_atoms_init())
+		return;
+	if (!lx_is_emacs_selection_widget(widget))
+		return;
+	if (!g_wk.g_object_get_data(widget, "egfx-wv-sel-bridge")) {
+		g_wk.g_signal_connect_data(widget, "selection-get",
+		                           (void *) sig_emacs_selection_get,
+		                           NULL, NULL, 0);
+		g_wk.g_object_set_data(widget, "egfx-wv-sel-bridge", (void *) 1);
+	}
+	/* Classic X11-GTK3 Emacs (xselect.c) never registers GTK target lists on
+	   FRAME_GTK_WIDGET, so gtk_selection_invoke_handler() would skip
+	   `selection-get' unless text targets exist in GTK's in-memory list.
+	   On Wayland, pgtk_own_selection() already registers targets and
+	   gtk_selection_add_targets() talks to the compositor, so touch targets
+	   strictly on GdkX11Display. */
+	void *dpy = g_wk.gdk_display_get_default ? g_wk.gdk_display_get_default() : NULL;
+	if (lx_is_x11_display(dpy) && g_wk.gtk_selection_add_targets
+	    && !g_wk.g_object_get_data(widget, "egfx-wv-sel-x11-targets")) {
+		static egfx_gtk_target_entry_t x11_targets[] = {
+			{ "TARGETS",                  0, 0 },
+			{ "TIMESTAMP",                0, 0 },
+			{ "UTF8_STRING",              0, 0 },
+			{ "text/plain;charset=utf-8", 0, 0 },
+			{ "text/plain",               0, 0 },
+			{ "STRING",                   0, 0 },
+			{ "TEXT",                     0, 0 },
+			{ "COMPOUND_TEXT",            0, 0 },
+		};
+		unsigned int n = (unsigned int) (sizeof(x11_targets) / sizeof(x11_targets[0]));
+		if (g_lx_sel_atoms.clipboard)
+			g_wk.gtk_selection_add_targets(widget, g_lx_sel_atoms.clipboard, x11_targets, n);
+		if (g_lx_sel_atoms.primary)
+			g_wk.gtk_selection_add_targets(widget, g_lx_sel_atoms.primary, x11_targets, n);
+		g_wk.g_object_set_data(widget, "egfx-wv-sel-x11-targets", (void *) 1);
+	}
+}
+
+bool
+egfx_wv_sync_host_selection (const char *selection, const char *utf8_text, size_t len)
+{
+	if (!selection || !selection[0])
+		return false;
+	if (!wk_ensure_loaded() || !lx_sel_atoms_init())
+		return false;
+
+	int idx = -1;
+	void *sel_atom = NULL;
+	if (strcmp(selection, "CLIPBOARD") == 0) {
+		idx = 0;
+		sel_atom = g_lx_sel_atoms.clipboard;
+	} else if (strcmp(selection, "PRIMARY") == 0) {
+		idx = 1;
+		sel_atom = g_lx_sel_atoms.primary;
+	} else {
+		return false;
+	}
+
+	if (!utf8_text) {
+		free(g_lx_host_sel[idx].text);
+		g_lx_host_sel[idx].text = NULL;
+		g_lx_host_sel[idx].len = 0;
+		g_lx_host_sel[idx].valid = false;
+		return true;
+	}
+
+	char *copy = malloc(len + 1u);
+	if (!copy)
+		return false;
+	if (len > 0)
+		memcpy(copy, utf8_text, len);
+	copy[len] = '\0';
+
+	free(g_lx_host_sel[idx].text);
+	g_lx_host_sel[idx].text = copy;
+	g_lx_host_sel[idx].len = len;
+	g_lx_host_sel[idx].timestamp = g_wk.gtk_get_current_event_time
+		? (unsigned long) g_wk.gtk_get_current_event_time() : 0ul;
+	g_lx_host_sel[idx].valid = true;
+
+	/* Attach to the exact GtkWidget owning this selection in-process (covers
+	   multi-frame Emacs setups where copy happens in another frame). */
+	void *dpy = g_wk.gdk_display_get_default ? g_wk.gdk_display_get_default() : NULL;
+	if (dpy && sel_atom && g_wk.gdk_selection_owner_get_for_display
+	    && g_wk.gdk_window_get_user_data) {
+		void *owner_win = g_wk.gdk_selection_owner_get_for_display(dpy, sel_atom);
+		if (owner_win) {
+			void *owner_widget = NULL;
+			g_wk.gdk_window_get_user_data(owner_win, &owner_widget);
+			if (owner_widget)
+				lx_attach_host_selection_widget(owner_widget);
+		}
+	}
+	return true;
 }

@@ -21,6 +21,7 @@
 (declare-function egfx-browser--native-capabilities "egfx-browser-webview" ())
 (declare-function egfx-browser--native-register-egfx "egfx-browser-webview" (abi-handle))
 (declare-function egfx-browser--native-delete-profile-store "egfx-browser-webview" (profile-dir))
+(declare-function egfx-browser--native-sync-host-selection "egfx-browser-webview" (selection text))
 (declare-function egfx-browser--shell-webview-target "egfx-browser-shell" (buffer window))
 (declare-function egfx-browser--canvas-bg-color "egfx-browser-tabs"
                   (&optional color-scheme url frame))
@@ -132,7 +133,94 @@ Return the loaded module path (or t) on success, or nil on failure."
       (setq egfx-browser--loaded-module-file (and (plist-get res :ok) (plist-get res :path))
             egfx-browser--module-last-error (plist-get res :error)
             egfx-browser--egfx-registered (and (plist-get res :registered) t))
+      (when (plist-get res :ok)
+        (egfx-browser--install-host-selection-bridge))
       (and (plist-get res :ok) (or (plist-get res :path) t)))))
+
+(defvar egfx-browser--host-selection-bridge-installed nil
+  "Non-nil once the Linux GTK3 in-process selection bridge is installed.")
+
+(defun egfx-browser--selection-data-to-string (selection data)
+  "Normalize Emacs SELECTION DATA into a plain UTF-8 string, or nil.
+Strips text properties from strings, resolves live marker pairs and
+overlays, and falls back to `gui-get-selection' when Emacs currently owns
+SELECTION."
+  (cond
+   ((null data) nil)
+   ((stringp data) (substring-no-properties data))
+   ((and (consp data)
+         (markerp (car data))
+         (markerp (cdr data))
+         (marker-buffer (car data))
+         (buffer-live-p (marker-buffer (car data)))
+         (eq (marker-buffer (car data)) (marker-buffer (cdr data))))
+    (with-current-buffer (marker-buffer (car data))
+      (buffer-substring-no-properties
+       (min (marker-position (car data)) (marker-position (cdr data)))
+       (max (marker-position (car data)) (marker-position (cdr data))))))
+   ((and (overlayp data)
+         (overlay-buffer data)
+         (buffer-live-p (overlay-buffer data)))
+    (with-current-buffer (overlay-buffer data)
+      (buffer-substring-no-properties (overlay-start data) (overlay-end data))))
+   ((and (fboundp 'gui-backend-selection-owner-p)
+         (ignore-errors (gui-backend-selection-owner-p selection)))
+    (let ((val (ignore-errors (gui-get-selection selection 'UTF8_STRING))))
+      (and (stringp val) (substring-no-properties val))))
+   (t nil)))
+
+(defun egfx-browser--sync-host-selection (selection data)
+  "Mirror Emacs SELECTION DATA into the Linux GTK3 native selection bridge."
+  (when (and (memq selection '(CLIPBOARD PRIMARY))
+             (fboundp 'egfx-browser--native-sync-host-selection))
+    (let ((text (egfx-browser--selection-data-to-string selection data)))
+      (ignore-errors
+        (egfx-browser--native-sync-host-selection (symbol-name selection) text)))))
+
+(defun egfx-browser--on-host-selection-set (type data &rest _)
+  "After-advice for `gui-backend-set-selection' mirroring TYPE and DATA."
+  (when (and (not noninteractive) (display-graphic-p))
+    (let ((sel (cond ((null type) 'PRIMARY)
+                     ((stringp type) (intern type))
+                     (t type))))
+      (egfx-browser--sync-host-selection sel data))))
+
+(defun egfx-browser--on-host-selection-lost (selection &rest _)
+  "Clear cached native selection slot when Emacs loses SELECTION ownership."
+  (when (and (memq selection '(CLIPBOARD PRIMARY))
+             (fboundp 'egfx-browser--native-sync-host-selection))
+    (ignore-errors
+      (egfx-browser--native-sync-host-selection (symbol-name selection) nil))))
+
+(defun egfx-browser--sync-existing-host-selections ()
+  "Sync any `CLIPBOARD' or `PRIMARY' selection already owned by Emacs."
+  (when (and (not noninteractive)
+             (display-graphic-p)
+             (fboundp 'egfx-browser--native-sync-host-selection)
+             (fboundp 'gui-backend-selection-owner-p))
+    (dolist (sel '(CLIPBOARD PRIMARY))
+      (when (ignore-errors (gui-backend-selection-owner-p sel))
+        (let ((val (or (ignore-errors (gui-get-selection sel 'UTF8_STRING))
+                       (ignore-errors (gui-get-selection sel 'STRING)))))
+          (when (stringp val)
+            (egfx-browser--sync-host-selection sel val)))))))
+
+(defun egfx-browser--install-host-selection-bridge ()
+  "Install Linux GTK3 in-process selection synchronization hooks once."
+  (when (and (memq system-type '(gnu/linux berkeley-unix))
+             (not noninteractive)
+             (display-graphic-p)
+             (fboundp 'egfx-browser--native-sync-host-selection))
+    (unless egfx-browser--host-selection-bridge-installed
+      (setq egfx-browser--host-selection-bridge-installed t)
+      (when (fboundp 'gui-backend-set-selection)
+        (advice-add 'gui-backend-set-selection :after
+                    #'egfx-browser--on-host-selection-set))
+      (add-hook 'pgtk-lost-selection-functions
+                #'egfx-browser--on-host-selection-lost)
+      (add-hook 'x-lost-selection-functions
+                #'egfx-browser--on-host-selection-lost))
+    (egfx-browser--sync-existing-host-selections)))
 
 (defun egfx-browser--engine-symbol ()
   "Return the active native WebView engine symbol, or `unavailable'."
@@ -347,7 +435,10 @@ available."
                   :on-native-event safe-on-event)))
         (if (and cv (egfx-live-p cv)
                  (eq (plist-get (egfx-canvas-info cv) :backend) backend))
-            cv
+            (progn
+              (when (eq backend 'native-container)
+                (egfx-browser--install-host-selection-bridge))
+              cv)
           (when (and cv (egfx-live-p cv))
             (egfx-close cv))
           (let ((native-err (and (fboundp 'egfx-browser--native-last-error)
