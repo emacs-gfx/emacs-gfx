@@ -4,6 +4,12 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.20] - 2026-12-23
+
+### Fixed
+
+- **Linux GTK3 in-process Emacs-to-WebKitGTK clipboard & primary selection paste**: Bridge Emacs `CLIPBOARD` and `PRIMARY` selections (`egfx-browser--install-host-selection-bridge` -> `egfx_wv_sync_host_selection`) by attaching a non-destructive GTK3 `"selection-get"` responder to Emacs's owning frame widget (plus in-memory GTK text targets on `GdkX11Display`), fixing empty `Ctrl+V` and right-click pastes of text copied from Emacs buffers (such as Org mode) into `egfx-browser` inputs across PGTK Wayland (Sway, etc.), PGTK X11, and classic X11-GTK3 builds without stealing selection ownership from Emacs or affecting external apps and web-to-web copy/paste.
+
 ## [0.8.19] - 2026-12-22
 
 ### Fixed
