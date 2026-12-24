@@ -1,25 +1,8 @@
 <h1 align="center"><img src="https://raw.githubusercontent.com/emacs-gfx/emacs-gfx/main/design/egfx-logo.svg" alt="EGFX - Emacs Native Graphics Engine" width="420"></h1>
 
 <p align="center">
-  <a href="https://github.com/emacs-gfx/emacs-gfx"><img src="https://img.shields.io/badge/monorepo-emacs--gfx-0284c7" alt="Monorepo"></a>
-  <a href="https://github.com/emacs-gfx/egfx"><img src="https://img.shields.io/badge/engine-egfx-0ea5e9" alt="Core Engine"></a>
-  <a href="https://github.com/emacs-gfx/egaf"><img src="https://img.shields.io/badge/ui-egaf-0ea5e9" alt="EGAF Framework"></a>
-  <a href="https://github.com/emacs-gfx/egfx-mesh"><img src="https://img.shields.io/badge/mesh-egfx--mesh-0ea5e9" alt="Mesh Kernel"></a>
-  <a href="https://github.com/emacs-gfx/egfx-wgpu"><img src="https://img.shields.io/badge/gpu-egfx--wgpu-0ea5e9" alt="wgpu Provider"></a>
-  <a href="https://github.com/emacs-gfx/egfx-audio"><img src="https://img.shields.io/badge/audio-egfx--audio-0ea5e9" alt="Audio Mixer"></a>
-</p>
-
-<p align="center">
-  <a href="https://github.com/emacs-gfx/egfx-browser"><img src="https://img.shields.io/badge/app-egfx--browser-0ea5e9" alt="Native Browser"></a>
-  <a href="https://github.com/emacs-gfx/egaf-mesh"><img src="https://img.shields.io/badge/app-egaf--mesh-0ea5e9" alt="Mesh Workbench"></a>
-  <a href="https://github.com/emacs-gfx/egaf-monitor"><img src="https://img.shields.io/badge/app-egaf--monitor-0ea5e9" alt="Activity Monitor"></a>
-  <a href="https://github.com/emacs-gfx/egaf-ncm"><img src="https://img.shields.io/badge/app-egaf--ncm-0ea5e9" alt="NetEase Cloud Music"></a>
-  <a href="https://github.com/emacs-gfx/egfx-games"><img src="https://img.shields.io/badge/games-egfx--games-0ea5e9" alt="Games Ecosystem"></a>
-</p>
-
-<p align="center">
   <a href="https://emacs-gfx.github.io/zh-cn/"><img src="https://img.shields.io/badge/docs-emacs--gfx.github.io-0284c7" alt="Documentation"></a>
-  <a href="https://emacs-gfx.github.io/packages/"><img src="https://img.shields.io/badge/egfx_archive-emacs--gfx.github.io%2Fpackages-0284c7" alt="egfx Archive"></a>
+  <a href="https://emacs-gfx.github.io/packages/"><img src="https://img.shields.io/badge/archive-egfx-0284c7" alt="egfx Archive"></a>
   <img src="https://img.shields.io/badge/Emacs-29.1%2B-0284c7" alt="Emacs 29.1+">
   <a href="https://t.me/vhkdzszh"><img src="https://img.shields.io/badge/Telegram-@vhkdzszh-26A5E4?logo=telegram&logoColor=white" alt="Telegram channel"></a>
   <a href="https://t.me/+4X48uOJC0KBkOWY1"><img src="https://img.shields.io/badge/Group-Telegram-26A5E4?logo=telegram&logoColor=white" alt="Telegram group"></a>
