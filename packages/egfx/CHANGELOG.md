@@ -2,6 +2,16 @@
 
 All notable changes to `egfx` are documented in this file.
 
+## [0.2.20] - 2026-12-24
+
+### Added
+
+- **Automatic stale native module refresh on interactive GUI load**: When `egfx-install-auto-native` is non-nil (default), `egfx--load-module` and `egfx-load-native-module` compare cached binaries under `egfx-native-cache-dir` against the installed package's `native/manifest.json` SHA-256 before calling `module-load`, automatically downloading and verifying updated prebuilt modules in place (with offline fallback to the existing cached binary and zero interference with local source builds) so users upgrading via `straight.el`, `git pull`, or built-in `package-upgrade` no longer need to run `M-x egfx-install-native` manually.
+
+### Fixed
+
+- **`straight.el` copy-mode & `.eln` manifest discovery**: Add `egfx--package-root-candidates` in `lisp/egfx-install.el` to skip `.eln` native-comp paths, follow symlinks, and resolve `straight/build/<pkg>/` copies back to `straight/repos/<pkg>/` (or monorepo `straight/repos/emacs-gfx/{packages,apps,games}/<pkg>/`), fixing manifest SHA-256 verification and native module updates on Windows without symlinks.
+
 ## [0.2.19] - 2026-12-22
 
 ### Added

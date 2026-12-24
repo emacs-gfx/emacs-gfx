@@ -1460,6 +1460,215 @@
         (should-not (egfx-install--maybe-auto-native 'egfx))
         (should (equal calls '(egfx)))))))
 
+(ert-deftest egfx-test-auto-native-refreshes-outdated-cache-on-load ()
+  ;; When a user upgrades Elisp via `straight.el' or built-in `package-upgrade'
+  ;; without running `egfx-install-update', `egfx-load-native-module' detects
+  ;; the cached binary's SHA-256 mismatch against the new `native/manifest.json'
+  ;; and refreshes it before `module-load' (while preserving offline fallback,
+  ;; opt-out via `egfx-install-auto-native', and local source builds).
+  (let* ((tmp-pkg (make-temp-file "egfx-stale-pkg-" t))
+         (tmp-xdg (make-temp-file "egfx-stale-xdg-" t))
+         (tmp-src (make-temp-file "egfx-stale-src-" t))
+         (plat (egfx-native-platform))
+         (ext (egfx--module-extension))
+         (new-bytes "NEW_NATIVE_BINARY_V2_PAYLOAD")
+         (new-bin (expand-file-name (format "egfx-fake-auto-v2-%s.%s" plat ext) tmp-src))
+         (new-sha nil)
+         (cached-bin (expand-file-name
+                      (format "emacs-gfx/native/egfx-fake-auto/2/egfx-fake-auto.%s" ext)
+                      tmp-xdg))
+         (load-path (cons tmp-pkg load-path))
+         (process-environment (cons (concat "XDG_CACHE_HOME=" tmp-xdg) process-environment))
+         (egfx-native-release-catalog
+          '((egfx-fake-auto :module "egfx-fake-auto" :version "2" :repo "emacs-gfx/test")))
+         (egfx-install-native-url nil))
+    (unwind-protect
+        (progn
+          (write-region "(provide 'egfx-fake-auto)\n" nil
+                        (expand-file-name "egfx-fake-auto.el" tmp-pkg) nil 'silent)
+          (write-region new-bytes nil new-bin nil 'silent)
+          (setq new-sha (egfx--file-sha256 new-bin))
+          (make-directory (expand-file-name "native" tmp-pkg) t)
+          (write-region
+           (json-encode
+            `((schema . 1)
+              (package . "egfx-fake-auto")
+              (modules . [((name . "egfx-fake-auto")
+                           (version . "2")
+                           (platforms . ((,(intern plat) . ((sha256 . ,new-sha)
+                                                            (urls . [,(concat "file://" new-bin)]))))))])))
+           nil (expand-file-name "native/manifest.json" tmp-pkg) nil 'silent)
+          (make-directory (file-name-directory cached-bin) t)
+          (write-region "STALE_OLD_BINARY" nil cached-bin nil 'silent)
+          (should (egfx--native-module-outdated-p 'egfx-fake-auto cached-bin))
+
+          ;; 1. Opt-out (`egfx-install-auto-native' = nil) keeps cached binary with 0 downloads.
+          (let ((loaded-content nil)
+                (egfx--native-module-states (make-hash-table :test #'eq))
+                (egfx-install--auto-native-attempted (make-hash-table :test #'eq))
+                (egfx-install--auto-native-busy nil)
+                (noninteractive nil)
+                (egfx-default-backend 'auto)
+                (egfx-install-auto-native nil))
+            (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _f) t))
+                      ((symbol-function 'module-load)
+                       (lambda (f)
+                         (with-temp-buffer
+                           (insert-file-contents-literally f)
+                           (setq loaded-content (buffer-string))))))
+              (let ((res (egfx-load-native-module 'egfx-fake-auto)))
+                (should (plist-get res :ok))
+                (should (equal loaded-content "STALE_OLD_BINARY")))))
+
+          ;; 2. Offline / download error gracefully falls back to existing cached binary.
+          (let ((loaded-content nil)
+                (egfx--native-module-states (make-hash-table :test #'eq))
+                (egfx-install--auto-native-attempted (make-hash-table :test #'eq))
+                (egfx-install--auto-native-busy nil)
+                (noninteractive nil)
+                (egfx-default-backend 'auto)
+                (egfx-install-auto-native t))
+            (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _f) t))
+                      ((symbol-function 'egfx-install-native)
+                       (lambda (&rest _) (error "offline")))
+                      ((symbol-function 'module-load)
+                       (lambda (f)
+                         (with-temp-buffer
+                           (insert-file-contents-literally f)
+                           (setq loaded-content (buffer-string))))))
+              (let ((res (egfx-load-native-module 'egfx-fake-auto)))
+                (should (plist-get res :ok))
+                (should (equal (plist-get res :path) cached-bin))
+                (should (equal loaded-content "STALE_OLD_BINARY")))))
+
+          ;; 3. Interactive GUI load with `egfx-install-auto-native' = t refreshes stale cache
+          ;;    BEFORE `module-load' so the fresh binary is loaded in the same session.
+          (let ((loaded-content nil)
+                (egfx--native-module-states (make-hash-table :test #'eq))
+                (egfx-install--auto-native-attempted (make-hash-table :test #'eq))
+                (egfx-install--auto-native-busy nil)
+                (noninteractive nil)
+                (egfx-default-backend 'auto)
+                (egfx-install-auto-native t))
+            (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _f) t))
+                      ((symbol-function 'egfx--download-to-file)
+                       (lambda (_url dest)
+                         (copy-file new-bin dest t)
+                         dest))
+                      ((symbol-function 'module-load)
+                       (lambda (f)
+                         (with-temp-buffer
+                           (insert-file-contents-literally f)
+                           (setq loaded-content (buffer-string))))))
+              (let ((res (egfx-load-native-module 'egfx-fake-auto)))
+                (should (plist-get res :ok))
+                (should (equal (plist-get res :path) cached-bin))
+                (should (equal loaded-content new-bytes))
+                (should-not (egfx--native-module-outdated-p 'egfx-fake-auto cached-bin)))))
+
+          ;; 4. Up-to-date cache triggers zero downloads and does not mark attempted.
+          (let ((dl-calls 0)
+                (egfx--native-module-states (make-hash-table :test #'eq))
+                (egfx-install--auto-native-attempted (make-hash-table :test #'eq))
+                (egfx-install--auto-native-busy nil)
+                (noninteractive nil)
+                (egfx-default-backend 'auto)
+                (egfx-install-auto-native t))
+            (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _f) t))
+                      ((symbol-function 'egfx-install-native)
+                       (lambda (&rest _) (cl-incf dl-calls) cached-bin))
+                      ((symbol-function 'module-load) (lambda (_f) t)))
+              (let ((res (egfx-load-native-module 'egfx-fake-auto)))
+                (should (plist-get res :ok))
+                (should (= dl-calls 0))
+                (should-not (gethash 'egfx-fake-auto egfx-install--auto-native-attempted)))))
+
+          ;; 5. Local source-built binary outside cache dir is never flagged or overwritten.
+          (let ((local-bin (expand-file-name (format "native/egfx-fake-auto.%s" ext) tmp-pkg))
+                (dl-calls 0)
+                (loaded-path nil)
+                (egfx--native-module-states (make-hash-table :test #'eq))
+                (egfx-install--auto-native-attempted (make-hash-table :test #'eq))
+                (egfx-install--auto-native-busy nil)
+                (noninteractive nil)
+                (egfx-default-backend 'auto)
+                (egfx-install-auto-native t))
+            (write-region "LOCAL_DEV_BUILD" nil local-bin nil 'silent)
+            (should-not (egfx--native-module-outdated-p 'egfx-fake-auto local-bin))
+            (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _f) t))
+                      ((symbol-function 'egfx-install-native)
+                       (lambda (&rest _) (cl-incf dl-calls) cached-bin))
+                      ((symbol-function 'module-load) (lambda (f) (setq loaded-path f))))
+              (let ((res (egfx-load-native-module 'egfx-fake-auto)))
+                (should (plist-get res :ok))
+                (should (equal loaded-path local-bin))
+                (should (= dl-calls 0))))))
+      (ignore-errors (delete-directory tmp-pkg t))
+      (ignore-errors (delete-directory tmp-xdg t))
+      (ignore-errors (delete-directory tmp-src t)))))
+
+(ert-deftest egfx-test-straight-copy-mode-manifest-discovery ()
+  ;; Under Windows `straight.el' copy mode (no symlinks), `straight/build/<pkg>/'
+  ;; contains copied `.el' files without `native/manifest.json'.  Verify both
+  ;; standalone repo (`straight/repos/<pkg>/') and monorepo
+  ;; (`straight/repos/emacs-gfx/apps/<pkg>/') layouts resolve `manifest.json'
+  ;; and detect outdated cached binaries.
+  (let* ((tmp-root (make-temp-file "egfx-straight-copy-" t))
+         (tmp-xdg (make-temp-file "egfx-straight-xdg-" t))
+         (plat (egfx-native-platform))
+         (ext (egfx--module-extension))
+         (b1 (expand-file-name "straight/build/egfx-fake-copy" tmp-root))
+         (r1 (expand-file-name "straight/repos/egfx-fake-copy" tmp-root))
+         (b2 (expand-file-name "straight/build/egfx-fake-mono" tmp-root))
+         (r2 (expand-file-name "straight/repos/emacs-gfx/apps/egfx-fake-mono" tmp-root))
+         (sha1 "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+         (sha2 "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
+         (load-path (append (list b1 b2) load-path))
+         (process-environment (cons (concat "XDG_CACHE_HOME=" tmp-xdg) process-environment))
+         (egfx-native-release-catalog
+          '((egfx-fake-copy :module "egfx-fake-copy" :version "2" :repo "emacs-gfx/test")
+            (egfx-fake-mono :module "egfx-fake-mono" :version "2" :repo "emacs-gfx/test"))))
+    (unwind-protect
+        (progn
+          (make-directory b1 t)
+          (make-directory (expand-file-name "native" r1) t)
+          (write-region "(provide 'egfx-fake-copy)\n" nil
+                        (expand-file-name "egfx-fake-copy.el" b1) nil 'silent)
+          (write-region
+           (json-encode
+            `((schema . 1)
+              (package . "egfx-fake-copy")
+              (modules . [((name . "egfx-fake-copy")
+                           (version . "2")
+                           (platforms . ((,(intern plat) . ((sha256 . ,sha1))))))])))
+           nil (expand-file-name "native/manifest.json" r1) nil 'silent)
+
+          (make-directory b2 t)
+          (make-directory (expand-file-name "native" r2) t)
+          (write-region "(provide 'egfx-fake-mono)\n" nil
+                        (expand-file-name "egfx-fake-mono.el" b2) nil 'silent)
+          (write-region
+           (json-encode
+            `((schema . 1)
+              (package . "egfx-fake-mono")
+              (modules . [((name . "egfx-fake-mono")
+                           (version . "2")
+                           (platforms . ((,(intern plat) . ((sha256 . ,sha2))))))])))
+           nil (expand-file-name "native/manifest.json" r2) nil 'silent)
+
+          (should (equal (cdr (assoc "sha256" (egfx--manifest-entry 'egfx-fake-copy plat))) sha1))
+          (should (equal (cdr (assoc "sha256" (egfx--manifest-entry 'egfx-fake-mono plat))) sha2))
+
+          ;; Stale cached binary is now properly detected under straight.el copy mode.
+          (let ((c1 (expand-file-name
+                     (format "emacs-gfx/native/egfx-fake-copy/2/egfx-fake-copy.%s" ext)
+                     tmp-xdg)))
+            (make-directory (file-name-directory c1) t)
+            (write-region "OLD" nil c1 nil 'silent)
+            (should (egfx--native-module-outdated-p 'egfx-fake-copy c1))))
+      (ignore-errors (delete-directory tmp-root t))
+      (ignore-errors (delete-directory tmp-xdg t)))))
+
 (ert-deftest egfx-test-native-deps-and-cross-package-manifest ()
   ;; `egfx-browser' declares `:native-deps (egfx-mesh egfx-browser-host)', so
   ;; `egfx-install' syncs both `egfx-meshd' and `egfx-browser-host' alongside

@@ -52,7 +52,7 @@
 (declare-function egfx--native-surface-destroy "egfx-core" (handle))
 (declare-function egfx--native-canvas-blit "egfx-core" (canvas rgba width height))
 (declare-function egfx--native-encode-tiff "egfx-core" (rgba width height))
-(declare-function egfx-install--maybe-auto-native "egfx-install" (package))
+(declare-function egfx-install--maybe-auto-native "egfx-install" (package &optional existing-file))
 
 (define-error 'egfx-error "EGFX error")
 
@@ -237,10 +237,11 @@ or a list of `(X Y W H)' frame-relative logical pixel rectangles.")
       (setq egfx--module-last-error "Emacs built without dynamic module support")
       nil)
      (t
-      (let ((file (or (egfx--discover-module-path)
-                      (and (null egfx--native-module-file)
-                           (fboundp 'egfx-install--maybe-auto-native)
-                           (egfx-install--maybe-auto-native 'egfx)))))
+      (let* ((found (egfx--discover-module-path))
+             (file (if (and (null egfx--native-module-file)
+                            (fboundp 'egfx-install--maybe-auto-native))
+                       (or (egfx-install--maybe-auto-native 'egfx found) found)
+                     found)))
         (if (not file)
             (progn
               (setq egfx--module-last-error

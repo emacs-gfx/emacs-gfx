@@ -4,7 +4,7 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.2.19
+;; Version: 0.2.20
 ;; URL: https://github.com/emacs-gfx/egfx
 ;; Keywords: multimedia, graphics, gpu, tools
 ;; Package-Requires: ((emacs "29.1"))
@@ -276,7 +276,7 @@
 ;; HTTPS URL or local directory path of the `egfx' package archive.
 ;;
 ;; Variable: egfx-install-auto-native
-;; When non-nil, automatically download and verify prebuilt native modules during install/update.
+;; When non-nil, automatically download and refresh prebuilt native modules on install, update, and GUI launch.
 ;;
 ;; Variable: egfx-install-native-url
 ;; Optional HTTPS base URL or local directory overriding native module download URLs.

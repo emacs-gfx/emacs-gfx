@@ -30,7 +30,7 @@ Existing `package-archives' entries and TLS verification policy are preserved."
 (defcustom egfx-install-auto-native t
   "When non-nil, automatically download and verify prebuilt native modules
 during `egfx-install', `egfx-install-ensure', `egfx-install-update', and
-on first interactive GUI launch when installed via `package-install'."
+when loading a missing or outdated cached module in interactive GUI Emacs."
   :type 'boolean
   :group 'egfx)
 
@@ -119,29 +119,44 @@ Each entry maps a package symbol to a plist:
 (defvar egfx-install--auto-native-busy nil
   "Non-nil while an on-demand native module download is in progress.")
 
-(defun egfx-install--maybe-auto-native (package)
-  "Attempt one-time on-demand prebuilt download for PACKAGE in GUI Emacs.
-Triggered when a user installs via `M-x package-install' and launches an app
-directly without first running `M-x egfx-install-native'.  Returns installed
-file path on success, or nil without signaling."
-  (let ((sym (if (stringp package) (intern package) package)))
-    (when (and (not noninteractive)
-               (not egfx-install--auto-native-busy)
-               egfx-install-auto-native
-               (not (eq egfx-default-backend 'mock))
-               (display-graphic-p)
-               (assq sym egfx-native-release-catalog)
-               (not (gethash sym egfx-install--auto-native-attempted)))
+(defun egfx-install--maybe-auto-native (package &optional existing-file)
+  "Ensure a prebuilt native module for PACKAGE in interactive GUI Emacs.
+When EXISTING-FILE is nil (module missing) or points to a cached binary whose
+SHA-256 no longer matches the installed `native/manifest.json', attempts a
+one-time per-session `egfx-install-native' download before `module-load'.
+Local source-built binaries outside `egfx-native-cache-dir' and up-to-date
+cached binaries are returned immediately without network requests.
+Returns the resolved file path (falling back to EXISTING-FILE on failure),
+or nil when unavailable."
+  (let* ((sym (if (stringp package) (intern package) package))
+         (outdated (and (stringp existing-file)
+                        (egfx--native-module-outdated-p sym existing-file))))
+    (cond
+     ((and (stringp existing-file) (not outdated))
+      existing-file)
+     ((and (not noninteractive)
+           (not egfx-install--auto-native-busy)
+           egfx-install-auto-native
+           (not (eq egfx-default-backend 'mock))
+           (display-graphic-p)
+           (assq sym egfx-native-release-catalog)
+           (not (gethash sym egfx-install--auto-native-attempted)))
       (puthash sym t egfx-install--auto-native-attempted)
       (let ((egfx-install--auto-native-busy t))
         (condition-case err
             (progn
-              (message "[egfx] First-run setup: downloading prebuilt native module for `%s'..." sym)
+              (if outdated
+                  (message "[egfx] Updating outdated prebuilt native module for `%s'..." sym)
+                (message "[egfx] First-run setup: downloading prebuilt native module for `%s'..." sym))
               (egfx-install-native sym))
           (error
-           (message "[egfx] Auto-download of `%s' failed (%s); run M-x egfx-install-native RET %s"
-                    sym (error-message-string err) sym)
-           nil))))))
+           (if outdated
+               (message "[egfx] Auto-update of `%s' failed (%s); keeping cached module (run M-x egfx-install-native RET %s later)"
+                        sym (error-message-string err) sym)
+             (message "[egfx] Auto-download of `%s' failed (%s); run M-x egfx-install-native RET %s"
+                      sym (error-message-string err) sym))
+           existing-file))))
+     (t existing-file))))
 
 (defun egfx-native-platform (&optional sys-type sys-config)
   "Return canonical prebuilt platform tag (e.g. `\"darwin-arm64\"').
@@ -173,6 +188,41 @@ Optional SYS-TYPE and SYS-CONFIG override host detection."
        ((string-prefix-p "windows-" plat) ".dll")
        (t ".so")))))
 
+(defun egfx--package-root-candidates (package)
+  "Return candidate root directories for installed or source PACKAGE.
+Skips `.eln' native-comp files, resolves symlinks, and maps `straight.el'
+copy-mode `straight/build/<pkg>/' directories to their repository roots so
+bundled `native/manifest.json' files are found on Windows without symlinks."
+  (let ((name (if (symbolp package) (symbol-name package) package))
+        (cands nil))
+    (cl-flet ((add (dir)
+                (when (and (stringp dir) (not (string-empty-p dir)))
+                  (let ((d (file-name-as-directory (expand-file-name dir))))
+                    (unless (member d cands)
+                      (push d cands))
+                    ;; Handle straight.el copy mode (Windows without symlinks).
+                    (when (string-match "\\`\\(.*/straight/\\)build/\\([^/]+\\)/\\'" d)
+                      (let ((base (match-string 1 d))
+                            (pkg-dir (match-string 2 d)))
+                        (dolist (sub (list (concat "repos/" pkg-dir)
+                                           (concat "repos/emacs-gfx/packages/" pkg-dir)
+                                           (concat "repos/emacs-gfx/apps/" pkg-dir)
+                                           (concat "repos/emacs-gfx/games/" pkg-dir)))
+                          (let ((repo (file-name-as-directory (concat base sub))))
+                            (when (and (file-directory-p repo)
+                                       (not (member repo cands)))
+                              (push repo cands))))))))))
+      (dolist (probe (list name (concat name ".el")))
+        (when-let* ((lib (ignore-errors (locate-library probe)))
+                    ((not (string-suffix-p ".eln" lib))))
+          (let ((dir (file-name-directory lib)))
+            (add dir)
+            (let ((src (expand-file-name (concat name ".el") dir)))
+              (when (file-exists-p src)
+                (add (file-name-directory (file-truename src)))))
+            (add (file-name-directory (file-truename lib)))))))
+    (nreverse cands)))
+
 (defun egfx-native-find-module (package &optional explicit-file root-dir)
   "Locate compiled native module or binary for PACKAGE on disk, or return nil.
 PACKAGE may be a symbol or string listed in `egfx-native-release-catalog'.
@@ -186,19 +236,20 @@ Searches in order:
                (ver (plist-get spec :version))
                (ext (egfx--native-spec-ext spec))
                (root-sym (or (plist-get spec :root-package) sym))
-               (root (or root-dir
-                         (let ((lib (ignore-errors (locate-library (symbol-name root-sym)))))
-                           (and lib (not (string-suffix-p ".eln" lib))
-                                (file-name-directory lib)))))
+               (roots (if root-dir
+                          (list root-dir)
+                        (egfx--package-root-candidates root-sym)))
+               (local-cands
+                (mapcar (lambda (r)
+                          (expand-file-name (format "native/%s%s" mod ext) r))
+                        roots))
                (candidates
                 (delq nil
-                      (list explicit-file
-                            (and root
-                                 (expand-file-name
-                                  (format "native/%s%s" mod ext) root))
-                            (expand-file-name
-                             (format "%s/%s/%s%s" sym ver mod ext)
-                             (egfx-native-cache-dir))))))
+                      (append (list explicit-file)
+                              local-cands
+                              (list (expand-file-name
+                                     (format "%s/%s/%s%s" sym ver mod ext)
+                                     (egfx-native-cache-dir)))))))
     (cl-find-if (lambda (path) (and (stringp path) (file-exists-p path)))
                 candidates)))
 
@@ -235,9 +286,10 @@ Returns `(:ok BOOL :path PATH-OR-NIL :error ERR-OR-NIL :registered BOOL)'."
      ((not (fboundp 'module-load))
       (plist-put state :error "Emacs built without dynamic module support"))
      (t
-      (let ((file (or (egfx-native-find-module sym explicit-file root-dir)
-                      (and (null explicit-file)
-                           (egfx-install--maybe-auto-native sym)))))
+      (let* ((found (egfx-native-find-module sym explicit-file root-dir))
+             (file (if (null explicit-file)
+                       (or (egfx-install--maybe-auto-native sym found) found)
+                     found)))
         (if (not file)
             (plist-put state :error
                        (format "%s.%s not found (run M-x egfx-install-native or build from source)"
@@ -437,16 +489,11 @@ Local source-built modules outside `egfx-native-cache-dir' are never flagged."
 
 (defun egfx--manifest-path-for-package (package)
   "Return readable `native/manifest.json' path for PACKAGE, or nil."
-  (when-let* ((lib (ignore-errors (locate-library (symbol-name package))))
-              ((not (string-suffix-p ".eln" lib))))
-    (let* ((dir (file-name-directory lib))
-           (real-dir (file-name-directory (file-truename lib)))
-           (cand1 (and dir (expand-file-name "native/manifest.json" dir)))
-           (cand2 (and real-dir (expand-file-name "native/manifest.json" real-dir))))
-      (cond
-       ((and cand1 (file-exists-p cand1)) cand1)
-       ((and cand2 (file-exists-p cand2)) cand2)
-       (t nil)))))
+  (cl-some
+   (lambda (dir)
+     (let ((cand (expand-file-name "native/manifest.json" dir)))
+       (and (file-exists-p cand) cand)))
+   (egfx--package-root-candidates package)))
 
 (defun egfx--manifest-entry-from-file (mpath want-mod platform &optional allow-first-fallback)
   "Read platform entry for WANT-MOD on PLATFORM from manifest file MPATH."
