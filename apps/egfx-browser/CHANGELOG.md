@@ -4,6 +4,12 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.21] - 2026-12-24
+
+### Fixed
+
+- **Windows Edge WebView2 file download paths, Unicode directories & interrupt reason reporting**: Normalize Emacs-supplied UTF-8 paths (`/` to `\` while preserving UNC and `\\?\` prefixes) across all Win32 WebView2 filesystem boundaries (`put_ResultFilePath`, `userDataFolder`, `PrintToPdf`, viewport `SHCreateStreamOnFileEx`, and full-page `_wfopen` screenshots), replace ANSI `_mkdir` with UTF-16 `CreateDirectoryW` for Unicode/CJK directories, fix download cancel classification to use the official `COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON` values (`26` `USER_CANCELED` and `27` `USER_SHUTDOWN`), and surface human-readable labels with `(InterruptReason=<N>)` on download failure.
+
 ## [0.8.20] - 2026-12-23
 
 ### Fixed
