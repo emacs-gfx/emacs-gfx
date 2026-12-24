@@ -376,6 +376,20 @@ uint8_t    *egfx_wv_decode_base64 (const char *b64,
 void        egfx_wv_set_last_error (const char *msg);
 const char *egfx_wv_get_last_error (void);
 
+/* Normalize a UTF-8 filesystem path for Win32 / WebView2 APIs in place:
+   convert `/' to `\', and collapse redundant interior backslashes while
+   preserving a leading UNC (`\\server\share') or extended-length (`\\?\')
+   prefix. */
+void        egfx_wv_normalize_win32_path (char *path);
+
+/* Create any missing parent directories for FILE_PATH (UTF-8 aware on Win32). */
+void        egfx_wv_ensure_parent_dir (const char *file_path);
+
+/* Human-readable label and cancel classification for WebView2
+   COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON values (0..29). */
+const char *egfx_wv_win32_download_interrupt_reason_name (int reason);
+bool        egfx_wv_win32_download_reason_is_cancel (int reason);
+
 #ifdef __cplusplus
 }
 #endif

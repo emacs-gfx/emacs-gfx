@@ -860,6 +860,52 @@ test_fullpage_metrics_and_js_b64_decoders (void)
 	free(bbytes);
 }
 
+static void
+test_win32_path_and_download_interrupt_reasons (void)
+{
+	char p1[128] = "c:/Users/xxx/Downloads\\test.txt";
+	egfx_wv_normalize_win32_path(p1);
+	CHECK(strcmp(p1, "c:\\Users\\xxx\\Downloads\\test.txt") == 0);
+
+	char p2[128] = "C://Users///foo//Downloads/";
+	egfx_wv_normalize_win32_path(p2);
+	CHECK(strcmp(p2, "C:\\Users\\foo\\Downloads\\") == 0);
+
+	char p3[128] = "//fileserver/share//sub/dir/report.pdf";
+	egfx_wv_normalize_win32_path(p3);
+	CHECK(strcmp(p3, "\\\\fileserver\\share\\sub\\dir\\report.pdf") == 0);
+
+	char p4[128] = "\\\\?\\C:/Users/\xE5\xBC\xA0\xE4\xB8\x89/Downloads\\file.txt";
+	egfx_wv_normalize_win32_path(p4);
+	CHECK(strcmp(p4, "\\\\?\\C:\\Users\\\xE5\xBC\xA0\xE4\xB8\x89\\Downloads\\file.txt") == 0);
+
+	char p5[16] = "C:/";
+	egfx_wv_normalize_win32_path(p5);
+	CHECK(strcmp(p5, "C:\\") == 0);
+
+	char p6[8] = "";
+	egfx_wv_normalize_win32_path(p6);
+	CHECK(p6[0] == '\0');
+	egfx_wv_normalize_win32_path(NULL);
+
+	/* WebView2 COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON labels and cancel bits. */
+	CHECK(strcmp(egfx_wv_win32_download_interrupt_reason_name(0), "None") == 0);
+	CHECK(strcmp(egfx_wv_win32_download_interrupt_reason_name(1), "File failed") == 0);
+	CHECK(strcmp(egfx_wv_win32_download_interrupt_reason_name(2), "File access denied") == 0);
+	CHECK(strcmp(egfx_wv_win32_download_interrupt_reason_name(3), "Disk full") == 0);
+	CHECK(strcmp(egfx_wv_win32_download_interrupt_reason_name(26), "User canceled") == 0);
+	CHECK(strcmp(egfx_wv_win32_download_interrupt_reason_name(27), "User shutdown") == 0);
+	CHECK(strcmp(egfx_wv_win32_download_interrupt_reason_name(28), "User paused") == 0);
+	CHECK(strcmp(egfx_wv_win32_download_interrupt_reason_name(29), "Download process crashed") == 0);
+	CHECK(strcmp(egfx_wv_win32_download_interrupt_reason_name(999), "Download interrupted") == 0);
+	CHECK(egfx_wv_win32_download_reason_is_cancel(26));
+	CHECK(egfx_wv_win32_download_reason_is_cancel(27));
+	CHECK(!egfx_wv_win32_download_reason_is_cancel(1));
+	CHECK(!egfx_wv_win32_download_reason_is_cancel(28));
+	CHECK(!egfx_wv_win32_download_reason_is_cancel(29));
+	CHECK(!egfx_wv_win32_download_reason_is_cancel(30));
+}
+
 int
 main (void)
 {
@@ -880,6 +926,7 @@ main (void)
 	test_zoom_and_bg_colors();
 	test_clear_types_and_proxy_parser();
 	test_fullpage_metrics_and_js_b64_decoders();
+	test_win32_path_and_download_interrupt_reasons();
 
 	printf("test_webview_common: %d passed, %d failed\n", g_passed, g_failed);
 	return g_failed == 0 ? 0 : 1;

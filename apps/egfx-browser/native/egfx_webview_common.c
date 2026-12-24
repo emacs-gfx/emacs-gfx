@@ -1183,35 +1183,172 @@ egfx_wv_default_download_dir (char *buf, size_t cap)
 }
 
 static void
+egfx_cmn_mkdir_one (const char *path)
+{
+	if (!path || !path[0])
+		return;
+#ifdef _WIN32
+	int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+	if (n <= 0)
+		return;
+	wchar_t *w = malloc((size_t) n * sizeof(wchar_t));
+	if (!w)
+		return;
+	MultiByteToWideChar(CP_UTF8, 0, path, -1, w, n);
+	CreateDirectoryW(w, NULL);
+	free(w);
+#else
+	mkdir(path, 0755);
+#endif
+}
+
+void
+egfx_wv_normalize_win32_path (char *path)
+{
+	if (!path || !path[0])
+		return;
+	for (char *p = path; *p; p++) {
+		if (*p == '/')
+			*p = '\\';
+	}
+	size_t r = 0, w = 0;
+	if (path[0] == '\\' && path[1] == '\\') {
+		path[w++] = '\\';
+		path[w++] = '\\';
+		r = 2;
+		while (path[r] == '\\')
+			r++;
+	}
+	while (path[r]) {
+		char c = path[r++];
+		if (c == '\\' && w > 0 && path[w - 1] == '\\')
+			continue;
+		path[w++] = c;
+	}
+	path[w] = '\0';
+}
+
+static void
 egfx_cmn_mkdirs (const char *path)
 {
 	if (!path || !path[0])
 		return;
 	char tmp[1024];
 	snprintf(tmp, sizeof tmp, "%s", path);
+#ifdef _WIN32
+	egfx_wv_normalize_win32_path(tmp);
+#endif
 	size_t len = strlen(tmp);
 	if (len == 0)
 		return;
-	while (len > 1 && (tmp[len - 1] == '/' || tmp[len - 1] == '\\'))
+	while (len > 1 && (tmp[len - 1] == '/' || tmp[len - 1] == '\\')) {
+#ifdef _WIN32
+		if (len == 3 && tmp[1] == ':')
+			break;
+#endif
 		tmp[--len] = '\0';
-	for (char *p = tmp + 1; *p; p++) {
+	}
+	size_t start = 1;
+#ifdef _WIN32
+	/* Skip leading UNC `\\server\share' prefix before iterating subdirs. */
+	if (tmp[0] == '\\' && tmp[1] == '\\') {
+		start = 2;
+		while (tmp[start] && tmp[start] != '\\')
+			start++;
+		if (tmp[start] == '\\') {
+			start++;
+			while (tmp[start] && tmp[start] != '\\')
+				start++;
+		}
+	}
+#endif
+	for (char *p = tmp + start; *p; p++) {
 		if (*p == '/' || *p == '\\') {
 			char saved = *p;
 			*p = '\0';
 #ifdef _WIN32
 			if (!(p - tmp == 2 && tmp[1] == ':'))
-				_mkdir(tmp);
+				egfx_cmn_mkdir_one(tmp);
 #else
-			mkdir(tmp, 0755);
+			egfx_cmn_mkdir_one(tmp);
 #endif
 			*p = saved;
 		}
 	}
 #ifdef _WIN32
-	_mkdir(tmp);
+	if (!(len == 2 && tmp[1] == ':') && !(len == 3 && tmp[1] == ':' && tmp[2] == '\\'))
+		egfx_cmn_mkdir_one(tmp);
 #else
-	mkdir(tmp, 0755);
+	egfx_cmn_mkdir_one(tmp);
 #endif
+}
+
+void
+egfx_wv_ensure_parent_dir (const char *file_path)
+{
+	if (!file_path || !file_path[0])
+		return;
+	const char *last_sep = NULL;
+	for (const char *p = file_path; *p; p++) {
+		if (*p == '/' || *p == '\\')
+			last_sep = p;
+	}
+	if (!last_sep || last_sep == file_path)
+		return;
+	size_t dlen = (size_t) (last_sep - file_path);
+	char *dir = malloc(dlen + 1u);
+	if (!dir)
+		return;
+	memcpy(dir, file_path, dlen);
+	dir[dlen] = '\0';
+	egfx_cmn_mkdirs(dir);
+	free(dir);
+}
+
+const char *
+egfx_wv_win32_download_interrupt_reason_name (int reason)
+{
+	switch (reason) {
+	case 0:  return "None";
+	case 1:  return "File failed";
+	case 2:  return "File access denied";
+	case 3:  return "Disk full";
+	case 4:  return "File name too long";
+	case 5:  return "File too large";
+	case 6:  return "File blocked as malicious";
+	case 7:  return "File transient error";
+	case 8:  return "File blocked by policy";
+	case 9:  return "File security check failed";
+	case 10: return "File too short";
+	case 11: return "File hash mismatch";
+	case 12: return "Network failed";
+	case 13: return "Network timed out";
+	case 14: return "Network disconnected";
+	case 15: return "Network server down";
+	case 16: return "Invalid network request";
+	case 17: return "Server failed";
+	case 18: return "Server does not support range requests";
+	case 19: return "Server bad content";
+	case 20: return "Server unauthorized";
+	case 21: return "Server certificate problem";
+	case 22: return "Server forbidden";
+	case 23: return "Server unexpected response";
+	case 24: return "Server content length mismatch";
+	case 25: return "Server cross-origin redirect";
+	case 26: return "User canceled";
+	case 27: return "User shutdown";
+	case 28: return "User paused";
+	case 29: return "Download process crashed";
+	default: return "Download interrupted";
+	}
+}
+
+bool
+egfx_wv_win32_download_reason_is_cancel (int reason)
+{
+	/* COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED = 26,
+	   COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN = 27. */
+	return reason == 26 || reason == 27;
 }
 
 static bool
@@ -1273,8 +1410,16 @@ char *
 egfx_wv_make_unique_path (const char *dir, const char *suggested_name)
 {
 	char d_buf[1024];
-	const char *use_dir = (dir && dir[0]) ? dir : egfx_wv_default_download_dir(d_buf, sizeof d_buf);
-	egfx_cmn_mkdirs(use_dir);
+	const char *raw_dir = (dir && dir[0]) ? dir : egfx_wv_default_download_dir(d_buf, sizeof d_buf);
+	size_t raw_len = strlen(raw_dir);
+	char *norm_dir = malloc(raw_len + 1u);
+	if (!norm_dir)
+		return NULL;
+	memcpy(norm_dir, raw_dir, raw_len + 1u);
+#ifdef _WIN32
+	egfx_wv_normalize_win32_path(norm_dir);
+#endif
+	egfx_cmn_mkdirs(norm_dir);
 
 	char clean[256];
 	egfx_wv_sanitize_filename(suggested_name, clean, sizeof clean);
@@ -1302,25 +1447,38 @@ egfx_wv_make_unique_path (const char *dir, const char *suggested_name)
 #else
 	const char sep = '/';
 #endif
-	size_t dlen = strlen(use_dir);
-	bool has_sep = (dlen > 0 && (use_dir[dlen - 1] == '/' || use_dir[dlen - 1] == '\\'));
+	size_t dlen = strlen(norm_dir);
+	bool has_sep = (dlen > 0 && (norm_dir[dlen - 1] == '/' || norm_dir[dlen - 1] == '\\'));
 
 	size_t cap = dlen + sizeof(clean) + 64;
 	char *candidate = malloc(cap);
-	if (!candidate)
+	if (!candidate) {
+		free(norm_dir);
 		return NULL;
+	}
 
-	snprintf(candidate, cap, "%s%s%s", use_dir, has_sep ? "" : (sep == '\\' ? "\\" : "/"), clean);
-	if (!egfx_cmn_path_exists(candidate))
+	snprintf(candidate, cap, "%s%s%s", norm_dir, has_sep ? "" : (sep == '\\' ? "\\" : "/"), clean);
+#ifdef _WIN32
+	egfx_wv_normalize_win32_path(candidate);
+#endif
+	if (!egfx_cmn_path_exists(candidate)) {
+		free(norm_dir);
 		return candidate;
+	}
 
 	for (int i = 1; i < 10000; i++) {
 		snprintf(candidate, cap, "%s%s%s (%d)%s",
-		         use_dir, has_sep ? "" : (sep == '\\' ? "\\" : "/"),
+		         norm_dir, has_sep ? "" : (sep == '\\' ? "\\" : "/"),
 		         stem, i, ext);
-		if (!egfx_cmn_path_exists(candidate))
+#ifdef _WIN32
+		egfx_wv_normalize_win32_path(candidate);
+#endif
+		if (!egfx_cmn_path_exists(candidate)) {
+			free(norm_dir);
 			return candidate;
+		}
 	}
+	free(norm_dir);
 	return candidate;
 }
 

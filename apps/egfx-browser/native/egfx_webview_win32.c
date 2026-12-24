@@ -869,6 +869,20 @@ wv2_strdup (const char *s)
 	return out;
 }
 
+static wchar_t *
+utf8_path_to_wide (const char *path)
+{
+	if (!path)
+		return utf8_to_wide("");
+	char *norm = wv2_strdup(path);
+	if (!norm)
+		return utf8_to_wide(path);
+	egfx_wv_normalize_win32_path(norm);
+	wchar_t *w = utf8_to_wide(norm);
+	free(norm);
+	return w;
+}
+
 /* -------------------------------------------------------------------------
    Pending deferred requests & download trackers
    ------------------------------------------------------------------------- */
@@ -1861,10 +1875,16 @@ dl_invoke (void *self, void *sender, void *args)
 	} else if (st == 1) {
 		int reason = 0;
 		d->op->lpVtbl->get_InterruptReason(d->op, &reason);
-		/* 29 = USER_CANCELED, 30 = USER_SHUTDOWN */
-		bool is_cancel = d->canceled || reason == 29 || reason == 30;
-		wv2_dl_emit(d, is_cancel ? "canceled" : "failed",
-		            is_cancel ? "" : "Download interrupted");
+		bool is_cancel = d->canceled || egfx_wv_win32_download_reason_is_cancel(reason);
+		char err_buf[128];
+		if (!is_cancel) {
+			snprintf(err_buf, sizeof err_buf, "%s (InterruptReason=%d)",
+			         egfx_wv_win32_download_interrupt_reason_name(reason),
+			         reason);
+		} else {
+			err_buf[0] = '\0';
+		}
+		wv2_dl_emit(d, is_cancel ? "canceled" : "failed", err_buf);
 		wv2_dl_unlink_and_free(d);
 	}
 	return S_OK;
@@ -2242,7 +2262,8 @@ ev_invoke (void *self, void *sender, void *args)
 				char *dest = egfx_wv_make_unique_path(
 					wv->download_dir, (def_path && def_path[0]) ? def_path : "download");
 				if (dest) {
-					wchar_t *wdest = utf8_to_wide(dest);
+					egfx_wv_normalize_win32_path(dest);
+					wchar_t *wdest = utf8_path_to_wide(dest);
 					if (wdest) {
 						ea->lpVtbl->put_ResultFilePath(ea, wdest);
 						free(wdest);
@@ -3574,7 +3595,7 @@ wv2_launch_env (egfx_wv_t *wv, const char *data_dir, const char *proxy)
 		}
 	}
 
-	wchar_t *wprof = (data_dir && data_dir[0]) ? utf8_to_wide(data_dir) : NULL;
+	wchar_t *wprof = (data_dir && data_dir[0]) ? utf8_path_to_wide(data_dir) : NULL;
 	HRESULT hr = E_FAIL;
 	if (g_wv2_create_loader)
 		hr = g_wv2_create_loader(NULL, wprof, env_opts, eh);
@@ -5468,7 +5489,8 @@ egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path)
 {
 	if (!wv || wv->destroyed || !wv->view8 || !path || !path[0])
 		return false;
-	wchar_t *wpath = utf8_to_wide(path);
+	egfx_wv_ensure_parent_dir(path);
+	wchar_t *wpath = utf8_path_to_wide(path);
 	if (!wpath)
 		return false;
 	wv2_handler_pdf_t *h = calloc(1, sizeof *h);
@@ -5553,7 +5575,8 @@ wv2_capture_preview_png (egfx_wv_t *wv, int64_t req_id, const char *path)
 {
 	if (!wv || wv->destroyed || !wv->view || !path || !path[0])
 		return false;
-	wchar_t *wpath = utf8_to_wide(path);
+	egfx_wv_ensure_parent_dir(path);
+	wchar_t *wpath = utf8_path_to_wide(path);
 	if (!wpath)
 		return false;
 	IStream *stream = NULL;
@@ -5591,7 +5614,8 @@ wv2_write_b64_png_file (const char *path, const char *b64_start, size_t b64_len)
 		return false;
 	bool ok = false;
 	if (o >= 8 && out[0] == 0x89 && out[1] == 'P' && out[2] == 'N' && out[3] == 'G') {
-		wchar_t *wpath = utf8_to_wide(path);
+		egfx_wv_ensure_parent_dir(path);
+		wchar_t *wpath = utf8_path_to_wide(path);
 		if (wpath) {
 			FILE *fp = _wfopen(wpath, L"wb");
 			if (fp) {
