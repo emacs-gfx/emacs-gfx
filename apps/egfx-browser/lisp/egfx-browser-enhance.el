@@ -887,7 +887,7 @@ font override at `document-start'."
                   (format
                    "var __egfxDmDef=%s,__egfxDmEng=%s,__egfxDmMap=%s;
 var __egfxExempt=!!(document.documentElement&&(document.documentElement.getAttribute(\"data-egfx-start\")===\"1\"||document.documentElement.getAttribute(\"data-egfx-reader\")===\"1\"||document.documentElement.getAttribute(\"data-egfx-builtin\")===\"1\"));
-var __egfxDmMode=(function(){try{var l=location;if(l&&/^https?:$/i.test(l.protocol)){var h=(l.hostname||'').toLowerCase(),p=l.port||'';var k=(p&&!((l.protocol==='http:'&&p==='80')||(l.protocol==='https:'&&p==='443')))?(h+':'+p):h;if(k&&Object.prototype.hasOwnProperty.call(__egfxDmMap,k))return __egfxDmMap[k];}}catch(e){}return __egfxDmDef;})();"
+var __egfxDmMode=(function(){try{var l=location;if(l&&/^https?:$/i.test(l.protocol)){var h=(l.hostname||'').toLowerCase(),p=l.port||'';var k=(p&&!((l.protocol==='http:'&&p==='80')||(l.protocol==='https:'&&p==='443')))?(h+':'+p):h;if(k&&Object.prototype.hasOwnProperty.call(__egfxDmMap,k))return __egfxDmMap[k];}else if(l&&l.protocol==='file:'){var fh=l.href||'',fb=fh.split(/[?#]/)[0];if(fh&&Object.prototype.hasOwnProperty.call(__egfxDmMap,fh))return __egfxDmMap[fh];if(fb&&Object.prototype.hasOwnProperty.call(__egfxDmMap,fb))return __egfxDmMap[fb];}}catch(e){}return __egfxDmDef;})();"
                    (json-encode def-str)
                    (json-encode (symbol-name eng))
                    map-json)))
@@ -970,7 +970,18 @@ var __egfxDmMode=(function(){try{var l=location;if(l&&/^https?:$/i.test(l.protoc
       (let ((egfx-browser--store-dir-override
              (and buf (buffer-live-p buf)
                   (buffer-local-value 'egfx-browser--profile-dir buf))))
-        (ignore-errors (egfx-browser--store-dark-mode-override-for url))))
+        (if (egfx-browser--store-host-key url)
+            (ignore-errors (egfx-browser--store-dark-mode-override-for url))
+          (let* ((orig (and (fboundp 'egfx-browser--origin-of)
+                            (egfx-browser--origin-of url)))
+                 (raw (and orig
+                           (ignore-errors
+                             (egfx-browser--store-site-pref-get orig 'dark-mode))))
+                 (norm (egfx-browser--store-dark-overrides-norm raw)))
+            (cond
+             ((equal norm "dark") 'dark)
+             ((equal norm "light") 'light)
+             (t nil))))))
      (t nil))))
 
 (defun egfx-browser--dark-mode-base (&optional buffer)
@@ -1058,6 +1069,11 @@ any setting whose signature changed (or all settings when FORCE is non-nil)."
                 (unless egfx-browser--private
                   (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
                     (ignore-errors (egfx-browser--store-dark-mode-overrides)))))
+               (file-overrides
+                (unless egfx-browser--private
+                  (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
+                    (ignore-errors (egfx-browser--store-dark-mode-file-overrides)))))
+               (js-overrides (append site-overrides file-overrides))
                (overrides-csv
                 (if site-overrides
                     (mapconcat (lambda (kv) (format "%s=%s" (car kv) (cdr kv)))
@@ -1065,7 +1081,7 @@ any setting whose signature changed (or all settings when FORCE is non-nil)."
                   ""))
                (policy-sig (cons base-scheme overrides-csv))
                (bundles (egfx-browser--compile-user-bundles
-                         base-scheme active-eng dk-opts font-cfg site-overrides))
+                         base-scheme active-eng dk-opts font-cfg js-overrides))
                (storage-preload
                 (if (and (not egfx-browser--private)
                          egfx-browser--profile-dir
@@ -1164,7 +1180,9 @@ their native policy and `document-start' map.  Skips SKIP-BUFFER."
   (when (and (stringp origin) (not (string-empty-p origin))
              (fboundp 'egfx-browser--all-buffers))
     (let ((pdir (and (stringp profile-dir) (expand-file-name profile-dir)))
-          (target-hkey (egfx-browser--store-host-key origin)))
+          (target-hkey (egfx-browser--store-host-key origin))
+          (target-orig (and (fboundp 'egfx-browser--origin-of)
+                            (egfx-browser--origin-of origin))))
       (dolist (b (egfx-browser--all-buffers))
         (when (and (buffer-live-p b)
                    (not (eq b skip-buffer))
@@ -1172,8 +1190,10 @@ their native policy and `document-start' map.  Skips SKIP-BUFFER."
           (let ((b-url (buffer-local-value 'egfx-browser--url b))
                 (b-pdir (buffer-local-value 'egfx-browser--profile-dir b)))
             (when (equal (and (stringp b-pdir) (expand-file-name b-pdir)) pdir)
-              (if (and target-hkey
-                       (equal (egfx-browser--store-host-key b-url) target-hkey))
+              (if (if target-hkey
+                      (equal (egfx-browser--store-host-key b-url) target-hkey)
+                    (and target-orig
+                         (equal (egfx-browser--origin-of b-url) target-orig)))
                   (egfx-browser--enhance-sync-buffer b t force)
                 (egfx-browser--enhance-sync-buffer b nil nil)))))))))
 

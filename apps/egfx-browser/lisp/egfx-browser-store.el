@@ -1171,6 +1171,52 @@ Strips default ports (:80 for http, :443 for https) to match C
              (egfx-browser--store-dark-mode-overrides)
              ","))
 
+(defun egfx-browser--store-dark-mode-file-overrides ()
+  "Return sorted alist of persisted `(\"file://...\" . \"dark\"|\"light\")' overrides.
+Kept separate from `egfx-browser--store-dark-mode-overrides' so HTTP(S)
+host keys stay 1-to-1 with native `egfx_wv_url_scheme_key' and CSV policy."
+  (let ((ht (make-hash-table :test #'equal))
+        (path (egfx-browser--store-path))
+        (db (egfx-browser--store-db))
+        (out nil))
+    (if db
+        (progn
+          (dolist (row (ignore-errors
+                         (sqlite-select
+                          db "SELECT origin, prefs_json FROM site_prefs WHERE origin LIKE 'file://%' AND prefs_json LIKE '%dark-mode%' ORDER BY updated_at ASC")))
+            (let* ((orig (nth 0 row))
+                   (prefs (ignore-errors
+                            (json-parse-string (or (nth 1 row) "{}")
+                                               :object-type 'alist)))
+                   (norm (and (listp prefs)
+                              (egfx-browser--store-dark-overrides-norm
+                               (alist-get 'dark-mode prefs)))))
+              (when (and (stringp orig) norm)
+                (puthash orig norm ht))))
+          ;; Overlay in-memory `site_prefs' cache so staged toggles/resets
+          ;; are visible before SQLite flush.
+          (when-let* ((site-ht (gethash path egfx-browser--store-site-cache)))
+            (maphash (lambda (orig row)
+                       (when (and (stringp orig) (string-prefix-p "file://" orig))
+                         (let ((norm (egfx-browser--store-dark-overrides-norm
+                                      (alist-get 'dark-mode (cdr row)))))
+                           (if norm
+                               (puthash orig norm ht)
+                             (remhash orig ht)))))
+                     site-ht)))
+      (let ((site-ht (plist-get (egfx-browser--store-mem-state path) :site-prefs)))
+        (when (hash-table-p site-ht)
+          (maphash (lambda (orig row)
+                     (when (and (stringp orig) (string-prefix-p "file://" orig))
+                       (when-let* ((norm (egfx-browser--store-dark-overrides-norm
+                                          (alist-get 'dark-mode (cdr row)))))
+                         (puthash orig norm ht))))
+                   site-ht))))
+    (maphash (lambda (orig val)
+               (push (cons orig val) out))
+             ht)
+    (sort out (lambda (a b) (string< (car a) (car b))))))
+
 (defun egfx-browser--store-dark-overrides-update (origin value)
   "Keep cached per-host color-scheme override map synchronized for ORIGIN."
   (when-let* ((hkey (egfx-browser--store-host-key origin)))

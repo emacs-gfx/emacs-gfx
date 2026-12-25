@@ -1597,6 +1597,55 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
             (should (egfx-browser-color-scheme-reset-site))
             (should (eq (plist-get (egfx-browser-state) :color-scheme) 'dark))))))))
 
+(ert-deftest egfx-browser-test-file-url-color-scheme-toggle ()
+  "Per-file color-scheme overrides work on `file://' URLs without altering CSV policy."
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls _emit
+      (let* ((f (make-temp-file "egfx-file-theme-" nil ".html"))
+             (url (egfx-browser--file-to-url f))
+             (egfx-browser-color-scheme 'dark)
+             (egfx-browser-dark-reader 'auto))
+        (unwind-protect
+            (progn
+              (with-temp-file f
+                (insert "<!doctype html><html><body>Light page</body></html>"))
+              (let ((b1 (egfx-browser-open url))
+                    (b2 (egfx-browser-open url)))
+                (with-current-buffer b1
+                  (should (eq (egfx-browser--dark-mode-effective b1) 'dark))
+                  ;; Toggling switches `file://' page to light and persists it
+                  (should (eq (egfx-browser-color-scheme-toggle) 'light))
+                  (should (eq (egfx-browser--dark-mode-effective b1) 'light))
+                  (should (eq (plist-get (egfx-browser-state b1) :color-scheme) 'light))
+                  ;; Sibling tab on the same `file://' URL stays in sync
+                  (should (eq (egfx-browser--dark-mode-effective b2) 'light))
+                  ;; HTTP(S)-only CSV policy stays clean, while JS map includes `file://'
+                  (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
+                    (should (equal (egfx-browser--store-dark-mode-overrides-csv) ""))
+                    (should (equal (egfx-browser--store-dark-mode-file-overrides)
+                                   (list (cons url "light")))))
+                  ;; Reload/document-start bundle embeds the `file://' override in `__egfxDmMap'
+                  (let* ((js-call (cl-find-if
+                                   (lambda (c) (eq (nth 1 c) 'set-user-scripts))
+                                   calls))
+                         (start-js (car (nth 2 js-call))))
+                    (should (stringp start-js))
+                    (should (string-match-p (regexp-quote url) start-js))
+                    (should (string-match-p "l\\.protocol==='file:'" start-js)))
+                  ;; Toggling again returns to global dark and clears the file override
+                  (should (eq (egfx-browser-color-scheme-toggle) 'dark))
+                  (should (eq (egfx-browser--dark-mode-effective b1) 'dark))
+                  (should (eq (egfx-browser--dark-mode-effective b2) 'dark))
+                  (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
+                    (should-not (egfx-browser--store-dark-mode-file-overrides)))
+                  ;; Reset site clears a persisted `file://' override
+                  (should (eq (egfx-browser-color-scheme-toggle) 'light))
+                  (should (egfx-browser-color-scheme-reset-site))
+                  (should (eq (egfx-browser--dark-mode-effective b1) 'dark))
+                  (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
+                    (should-not (egfx-browser--store-dark-mode-file-overrides))))))
+          (delete-file f))))))
+
 (ert-deftest egfx-browser-test-audit-safety-and-private-guards ()
   (egfx-browser-test--with-profile
     (egfx-browser-test--with-native-harness calls emit
