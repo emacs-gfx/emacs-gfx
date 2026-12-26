@@ -996,9 +996,16 @@ throws, and null for ordinary form/contenteditable elements.")
   }
   return false;
 }
-var pick=isEditable(document.activeElement)?document.activeElement
-  :(isEditable(window.__egfxLastEditable)&&document.contains(window.__egfxLastEditable)
-    ?window.__egfxLastEditable:null);
+function deepActive(){
+  var a=document.activeElement;
+  while(a&&a.shadowRoot&&a.shadowRoot.activeElement)a=a.shadowRoot.activeElement;
+  return a;
+}
+var act=deepActive();
+var pick=isEditable(act)?act
+  :(isEditable(document.activeElement)?document.activeElement
+    :(isEditable(window.__egfxLastEditable)&&window.__egfxLastEditable.isConnected
+      ?window.__egfxLastEditable:null));
 if(!pick){
   var raw=document.querySelectorAll('textarea,[contenteditable=\"true\"],[contenteditable=\"\"],input:not([type=\"hidden\"]),.CodeMirror,.cm-editor');
   var bestScore=-1e9,firstCodeErr=null;
@@ -1040,7 +1047,7 @@ return JSON.stringify({found:true,editId:id,value:val,label:lbl,tag:pick.tagName
    "(function(id,val,doFocus,doClean){\n" egfx-browser--edit-js-helper "\n"
    "var map=window.__egfxEditTargets||{};
 var el=map[id];
-if(!el||!document.contains(el))return JSON.stringify({ok:false,reason:'missing'});
+if(!el||!el.isConnected)return JSON.stringify({ok:false,reason:'missing'});
 var ed=editorOf(el);
 if(ed&&ed.readonly)return JSON.stringify({ok:false,reason:'readonly'});
 if(ed&&ed.error)return JSON.stringify({ok:false,reason:ed.error});
@@ -1096,7 +1103,11 @@ return JSON.stringify({ok:true,len:val.length});
       (setq egfx-browser-edit--target-buffer target-buf
             egfx-browser-edit--field-id fid
             egfx-browser-edit--field-label label)
-      (egfx-browser-edit-mode 1))
+      (egfx-browser-edit-mode 1)
+      (setq-local minor-mode-overriding-map-alist
+                  (cons (cons 'egfx-browser-edit-mode egfx-browser-edit-mode-map)
+                        (assq-delete-all 'egfx-browser-edit-mode
+                                         minor-mode-overriding-map-alist))))
     (egfx-browser--display-workspace-buffer ebuf 'edit t)
     (message "Editing web field \"%s\" (C-c C-c commit, C-c C-s sync, C-c C-k cancel)"
              label)

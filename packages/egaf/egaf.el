@@ -889,6 +889,10 @@
 ;; Programmatically insert STR into focused or specified `egaf-editable' on APP.
 ;;;###autoload (autoload 'egaf-editable-type "egaf" nil nil)
 ;;
+;; Function: egaf-buffer-editor-p (&optional buffer)
+;; Return non-nil when BUFFER (default current) is an active `*egaf-edit*' buffer.
+;;;###autoload (autoload 'egaf-buffer-editor-p "egaf" nil nil)
+;;
 ;; Function: egaf-dispatch-key (app key-str)
 ;; Programmatically dispatch Emacs key description KEY-STR (e.g. `"C-a"', `"j"') on APP.
 ;;;###autoload (autoload 'egaf-dispatch-key "egaf" nil nil)

@@ -995,6 +995,8 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
           (org-stored-links nil))
       ;; Keybindings present in egfx-browser-mode-map (`C-c C-*' & `y *', never `C-c <letter>')
       (should (eq (lookup-key egfx-browser-mode-map (kbd "e")) #'egfx-browser-edit-field))
+      (should (eq (lookup-key egfx-browser-mode-map (kbd "C-c '")) #'egfx-browser-edit-field))
+      (should (eq (lookup-key egfx-browser-vimium-mode-map (kbd "C-c '")) #'egfx-browser-edit-field))
       (should (eq (lookup-key egfx-browser-mode-map (kbd "C-c C-e")) #'egfx-browser-edit-field))
       (should (eq (lookup-key egfx-browser-mode-map (kbd "C-c C-o")) #'egfx-browser-clip-org))
       (should (eq (lookup-key egfx-browser-mode-map (kbd "C-c C-l")) #'egfx-browser-org-store-link))

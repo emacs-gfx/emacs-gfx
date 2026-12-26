@@ -1200,10 +1200,12 @@ egfx_macos_handle_inspector_keydown (NSEvent *ev)
 		return nil;
 	}
 
-	/* Forward core Emacs chords (C-x, M-x, C-TAB) out of a docked inspector. */
+	/* Forward core Emacs chords (C-c, C-x, M-x, C-TAB) out of a docked inspector. */
 	if (attached && !has_marked) {
 		BOOL emacs_chord =
-			(!has_cmd && has_ctrl && !has_opt && ([ch isEqualToString:@"x"] || ev.keyCode == 48))
+			(!has_cmd && has_ctrl && !has_opt
+			 && ((([ch isEqualToString:@"c"] || [ch isEqualToString:@"x"]) && !has_shift)
+			     || ev.keyCode == 48))
 			|| (!has_cmd && !has_ctrl && has_opt && [ch isEqualToString:@"x"]);
 		if (emacs_chord) {
 			egfx_macos_restore_emacs_focus(matched->parent_view ?: matched->webview);
@@ -1700,6 +1702,29 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 				return NO;
 			}
 		}
+
+		/* Hand core Emacs Ctrl prefixes (`C-c', `C-x', `C-TAB' / `C-S-TAB') back to
+		   EmacsView even when WKContentView holds firstResponder inside a web input
+		   (keeping `document.activeElement' intact for `C-c '' / `C-c C-e'). */
+		if (!has_cmd && has_ctrl && !has_opt
+		    && ![self egfxInStandaloneHost]
+		    && ![self egfxInExternalFullscreen]) {
+			NSString *ch = [ev.charactersIgnoringModifiers lowercaseString];
+			if ((([ch isEqualToString:@"c"] || [ch isEqualToString:@"x"]) && !has_shift)
+			    || ev.keyCode == 48) {
+				if ([self egfxHasMarkedText]) {
+					NSResponder *fr = self.window ? self.window.firstResponder : nil;
+					if ([fr isKindOfClass:[NSView class]] && [(NSView *) fr inputContext])
+						[[(NSView *) fr inputContext] discardMarkedText];
+					else if ([self inputContext])
+						[[self inputContext] discardMarkedText];
+				}
+				if (self.owner)
+					self.owner->allow_web_focus = false;
+				egfx_macos_restore_emacs_focus(self);
+				return NO;
+			}
+		}
 	}
 	return [super performKeyEquivalent:ev];
 }
@@ -1708,7 +1733,7 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 {
 	if ([self egfxHandleEscapeKey:ev])
 		return;
-	/* Forward core Emacs chords (C-x, M-x, C-TAB / C-S-TAB) cleanly to Emacs
+	/* Forward core Emacs chords (C-c, C-x, M-x, C-TAB / C-S-TAB) cleanly to Emacs
 	   without interfering with macOS text-editing Ctrl/Option bindings or IME. */
 	if ([self egfxIsFocusedInWindow] && ![self egfxInExternalFullscreen]
 	    && ![self egfxHasMarkedText]) {
@@ -1725,7 +1750,9 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 		}
 		NSString *ch = [ev.charactersIgnoringModifiers lowercaseString];
 		BOOL emacs_chord =
-			(!has_cmd && has_ctrl && !has_opt && ([ch isEqualToString:@"x"] || ev.keyCode == 48))
+			(!has_cmd && has_ctrl && !has_opt
+			 && ((([ch isEqualToString:@"c"] || [ch isEqualToString:@"x"]) && !has_shift)
+			     || ev.keyCode == 48))
 			|| (!has_cmd && !has_ctrl && has_opt && [ch isEqualToString:@"x"]);
 		if (emacs_chord) {
 			NSWindow *win = self.window;

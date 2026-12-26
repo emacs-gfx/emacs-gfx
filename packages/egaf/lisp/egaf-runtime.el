@@ -887,32 +887,154 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
            (next (concat (substring base 0 pos) str (substring base pos))))
       (egaf--editable-commit-text app entry next (+ pos (length str)) nil))))
 
+(defvar-local egaf--buffer-edit-app nil
+  "Target `egaf-app' owning the `egaf-editable' being edited.")
+
+(defvar-local egaf--buffer-edit-ident nil
+  "Editable node `:id' targeted by the current `*egaf-edit*' buffer.")
+
+(defvar-local egaf--buffer-edit-multiline nil
+  "Non-nil when the edited `egaf-editable' allows multi-line text.")
+
+(defvar-local egaf--buffer-edit-source-window nil
+  "Window selected when `*egaf-edit*' was opened.")
+
+(defvar-local egaf--buffer-edit-hidden-frame nil
+  "Floating child-frame temporarily hidden while `*egaf-edit*' is open.")
+
+(defun egaf--buffer-edit-restore ()
+  "Restore any hidden floating child-frame and source window after `*egaf-edit*'."
+  (let ((cf egaf--buffer-edit-hidden-frame)
+        (sw egaf--buffer-edit-source-window))
+    (setq egaf--buffer-edit-hidden-frame nil)
+    (when (and (framep cf) (frame-live-p cf) (not (frame-visible-p cf)))
+      (make-frame-visible cf))
+    (when (window-live-p sw)
+      (select-window sw))))
+
+(defun egaf--buffer-edit-close (edit-buf)
+  "Close EDIT-BUF window cleanly and restore source context."
+  (when (buffer-live-p edit-buf)
+    (with-current-buffer edit-buf
+      (let ((cf egaf--buffer-edit-hidden-frame)
+            (sw egaf--buffer-edit-source-window)
+            (ew (get-buffer-window edit-buf)))
+        (setq egaf--buffer-edit-hidden-frame nil)
+        (when (and (window-live-p ew) (not (eq ew sw)) (not (one-window-p t)))
+          (ignore-errors (delete-window ew)))
+        (when (buffer-live-p edit-buf)
+          (kill-buffer edit-buf))
+        (when (and (framep cf) (frame-live-p cf) (not (frame-visible-p cf)))
+          (make-frame-visible cf))
+        (when (window-live-p sw)
+          (select-window sw))
+        (when (fboundp 'egfx-refresh)
+          (egfx-refresh))))))
+
+(defun egaf--buffer-edit-commit ()
+  "Commit `*egaf-edit*' text back to the owning `egaf-editable' (`C-c C-c')."
+  (let* ((edit-buf (current-buffer))
+         (app egaf--buffer-edit-app)
+         (ident egaf--buffer-edit-ident)
+         (multiline egaf--buffer-edit-multiline)
+         (raw (buffer-substring-no-properties (point-min) (point-max)))
+         (final (if multiline
+                    raw
+                  (replace-regexp-in-string
+                   "[\r\n]+" " "
+                   (replace-regexp-in-string "[\r\n]+\\'" "" raw)))))
+    (egaf--buffer-edit-close edit-buf)
+    (when (egaf-live-p app)
+      (ignore-errors (egaf-focus app ident))
+      (when-let* ((cur (gethash ident (egaf-app-editable-map app))))
+        (egaf--editable-commit-text app cur final (length final) nil)))))
+
+(defun egaf--buffer-edit-abort ()
+  "Abort `*egaf-edit*' without modifying the owning `egaf-editable' (`C-c C-k')."
+  (let ((edit-buf (current-buffer))
+        (app egaf--buffer-edit-app)
+        (ident egaf--buffer-edit-ident))
+    (egaf--buffer-edit-close edit-buf)
+    (when (egaf-live-p app)
+      (ignore-errors (egaf-focus app ident)))))
+
+(defvar egaf--buffer-edit-mode-map
+  (let ((km (make-sparse-keymap)))
+    (define-key km (kbd "C-c C-c")
+                (lambda () (interactive) (egaf--buffer-edit-commit)))
+    (define-key km (kbd "C-c C-k")
+                (lambda () (interactive) (egaf--buffer-edit-abort)))
+    km)
+  "Keymap active in `*egaf-edit*' buffers.")
+
+(define-minor-mode egaf--buffer-edit-mode
+  "Internal minor mode active in `*egaf-edit*' buffers."
+  :interactive nil
+  :lighter " EGAF-BufEdit"
+  :keymap egaf--buffer-edit-mode-map)
+
+(defun egaf-buffer-editor-p (&optional buffer)
+  "Return non-nil when BUFFER (default current) is an active `*egaf-edit*' buffer."
+  (let ((buf (or buffer (current-buffer))))
+    (and (buffer-live-p buf)
+         (buffer-local-value 'egaf--buffer-edit-mode buf))))
+
 (defun egaf--editable-open-buffer-editor (app entry)
   "Edit ENTRY's text in a synced Emacs buffer (`C-c C-c' commit, `C-c C-k' abort)."
   (let* ((ident (plist-get entry :id))
          (init-txt (or (plist-get entry :text) ""))
-         (edit-buf (get-buffer-create (format "*egaf-edit: %s*" ident)))
-         (km (make-sparse-keymap)))
+         (props (egaf-node-props (plist-get entry :node)))
+         (multiline (and (plist-get props :multiline) t))
+         (src-win (selected-window))
+         (app-win (and (buffer-live-p (egaf-app-buffer app))
+                       (get-buffer-window (egaf-app-buffer app) t)))
+         (app-frame (and (window-live-p app-win) (window-frame app-win)))
+         (hide-cf (and (framep app-frame)
+                       (frame-live-p app-frame)
+                       (frame-parent app-frame)
+                       (eq (frame-visible-p app-frame) t)
+                       app-frame))
+         (filtered-emulation
+          (cl-remove-if
+           (lambda (entry-sym)
+             (let ((al (if (symbolp entry-sym)
+                           (and (boundp entry-sym) (symbol-value entry-sym))
+                         (list entry-sym))))
+               (cl-some (lambda (pair)
+                          (and (consp pair)
+                               (keymapp (cdr pair))
+                               (or (lookup-key (cdr pair) [remap self-insert-command])
+                                   (lookup-key (cdr pair) [t]))))
+                        (and (listp al) al))))
+           emulation-mode-map-alists))
+         (edit-buf (get-buffer-create (format "*egaf-edit: %s*" ident))))
+    (when hide-cf
+      (make-frame-invisible hide-cf)
+      (when (fboundp 'egfx-refresh)
+        (egfx-refresh)))
     (with-current-buffer edit-buf
-      (erase-buffer)
-      (text-mode)
-      (insert init-txt)
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (text-mode)
+        (insert init-txt)
+        (goto-char (point-max)))
       (setq-local header-line-format
-                  " EGAF Buffer Editor — C-c C-c commit · C-c C-k cancel")
-      (define-key km (kbd "C-c C-c")
-                  (lambda ()
-                    (interactive)
-                    (let ((final (buffer-substring-no-properties (point-min) (point-max))))
-                      (quit-window t)
-                      (when (egaf-live-p app)
-                        (when-let* ((cur (gethash ident (egaf-app-editable-map app))))
-                          (egaf--editable-commit-text app cur final (length final) nil))))))
-      (define-key km (kbd "C-c C-k")
-                  (lambda ()
-                    (interactive)
-                    (quit-window t)))
-      (use-local-map (make-composed-keymap km (current-local-map))))
-    (pop-to-buffer edit-buf)))
+                  " EGAF Buffer Editor — C-c C-c commit · C-c C-k cancel"
+                  egaf--buffer-edit-app app
+                  egaf--buffer-edit-ident ident
+                  egaf--buffer-edit-multiline multiline
+                  egaf--buffer-edit-source-window src-win
+                  egaf--buffer-edit-hidden-frame hide-cf
+                  emulation-mode-map-alists filtered-emulation)
+      (egaf--buffer-edit-mode 1)
+      (setq-local minor-mode-overriding-map-alist
+                  (cons (cons 'egaf--buffer-edit-mode egaf--buffer-edit-mode-map)
+                        (assq-delete-all 'egaf--buffer-edit-mode
+                                         minor-mode-overriding-map-alist)))
+      (add-hook 'kill-buffer-hook #'egaf--buffer-edit-restore nil t))
+    (pop-to-buffer edit-buf
+                   '((display-buffer-reuse-window display-buffer-below-selected)
+                     (window-height . 10)))))
 
 (defun egaf--editable-handle-action (app action &optional arg)
   "Execute editing ACTION on APP's focused `egaf-editable'."
@@ -1242,7 +1364,11 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
              (ed-focused (egaf--focused-editable-entry app))
              (cmd (or emu-cmd
                       (unless (and ed-focused (= (length key-str) 1))
-                        (let ((b (key-binding vec t)))
+                        (let* ((emulation-mode-map-alists
+                                (if egaf--emulation-maps
+                                    (list 'egaf--emulation-maps)
+                                  nil))
+                               (b (key-binding vec t)))
                           (and (commandp b) (not (eq b 'undefined)) b))))))
         (cond
          ((commandp cmd)

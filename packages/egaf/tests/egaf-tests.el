@@ -3625,5 +3625,66 @@ and cleans up buffer hooks and pending timers on unmount."
       (when (and app (egaf-live-p app)) (egaf-unmount app))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+(ert-deftest egaf-test-editable-buffer-editor-and-popup-routing ()
+  "Verify `C-c '' opens `*egaf-edit*' across canvas & popup inputs and `C-c C-c' commits."
+  (let ((buf (generate-new-buffer " *egaf-test-buf-edit*"))
+        (app nil)
+        (pop nil))
+    (unwind-protect
+        (progn
+          (setq app (egaf-mount
+                     :name 'test-buf-edit
+                     :buffer buf
+                     :in 'detached
+                     :backend 'mock
+                     :width 500 :height 200
+                     :state '(:q "initial")
+                     :render (lambda (a _s _w _h)
+                               (egaf-editable
+                                :id 'ed-main
+                                :model (egaf-bind a :q)
+                                :width 240.0 :height 32.0))))
+          (egaf-focus app 'ed-main)
+          (should (egaf-dispatch-key app "C-c '"))
+          (let ((ebuf (get-buffer "*egaf-edit: ed-main*")))
+            (should (buffer-live-p ebuf))
+            (should (egaf-buffer-editor-p ebuf))
+            (with-current-buffer ebuf
+              (should (equal (buffer-string) "initial"))
+              (erase-buffer)
+              (insert "薛之谦\n")
+              (call-interactively (key-binding (kbd "C-c C-c"))))
+            (should-not (buffer-live-p ebuf))
+            (should (equal (egaf-get app :q) "薛之谦")))
+          ;; Floating `egaf-popup' `:input-id' must also forward `C-c '' and suspend
+          ;; popup self-insert interception while `*egaf-edit*' is active.
+          (setq pop (egaf-popup-open
+                     :name 'test-pop-buf-edit
+                     :backend 'mock
+                     :input-id 'pop-ed
+                     :state '(:pq "old")
+                     :render (lambda (pa _s _w _h)
+                               (egaf-editable
+                                :id 'pop-ed
+                                :model (egaf-bind pa :pq)
+                                :width 240.0 :height 30.0))))
+          (let ((cmd (key-binding (kbd "C-c '"))))
+            (should (commandp cmd))
+            (call-interactively cmd))
+          (let ((pebuf (get-buffer "*egaf-edit: pop-ed*")))
+            (should (buffer-live-p pebuf))
+            (should (egaf-buffer-editor-p pebuf))
+            (with-current-buffer pebuf
+              ;; Typing keys inside `*egaf-edit*' must NOT be hijacked by popup emulation.
+              (should-not (eq (key-binding (kbd "a")) #'undefined))
+              (erase-buffer)
+              (insert "许嵩")
+              (call-interactively (key-binding (kbd "C-c C-c"))))
+            (should-not (buffer-live-p pebuf))
+            (should (equal (egaf-get (egaf-popup-app pop) :pq) "许嵩"))))
+      (when pop (ignore-errors (egaf-popup-destroy pop)))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

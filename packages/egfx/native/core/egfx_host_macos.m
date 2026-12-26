@@ -322,6 +322,8 @@ static NSRect (*s_egfx_orig_view_first_rect)(id, SEL, NSRange, NSRangePointer) =
 static void (*s_egfx_orig_view_set_marked_text)(id, SEL, id, NSRange, NSRange) = NULL;
 static void (*s_egfx_orig_view_unmark_text)(id, SEL) = NULL;
 static void (*s_egfx_orig_view_insert_text)(id, SEL, id, NSRange) = NULL;
+static void (*s_egfx_orig_view_key_down)(id, SEL, NSEvent *) = NULL;
+static Ivar s_egfx_ivar_processing_compose = NULL;
 static BOOL s_egfx_pointer_over_clip = NO;
 
 static void egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
@@ -798,6 +800,29 @@ egfx_macos_ime_spot_screen_rect (NSWindow *win, const egfx_host_t *h)
 }
 
 static void
+egfx_macos_clear_emacs_compose_flag (id view)
+{
+	if (!view || !s_egfx_ivar_processing_compose)
+		return;
+	ptrdiff_t off = ivar_getOffset(s_egfx_ivar_processing_compose);
+	*((unsigned char *) ((char *) (__bridge void *) view + off)) = 0;
+}
+
+static void
+egfx_macos_sync_emacs_compose_flag (id view)
+{
+	if (!view || !s_egfx_ivar_processing_compose)
+		return;
+	BOOL marked = NO;
+	if ([view conformsToProtocol:@protocol(NSTextInputClient)])
+		marked = [(id<NSTextInputClient>) view hasMarkedText];
+	else if ([view respondsToSelector:@selector(hasMarkedText)])
+		marked = [(id) view hasMarkedText];
+	if (!marked)
+		egfx_macos_clear_emacs_compose_flag(view);
+}
+
+static void
 egfx_emacs_view_set_marked_text (id self, SEL _cmd, id string,
                                  NSRange selectedRange, NSRange replacementRange)
 {
@@ -822,6 +847,7 @@ egfx_emacs_view_set_marked_text (id self, SEL _cmd, id string,
 	}
 	if (s_egfx_orig_view_set_marked_text)
 		s_egfx_orig_view_set_marked_text(self, _cmd, string, selectedRange, replacementRange);
+	egfx_macos_sync_emacs_compose_flag(self);
 }
 
 static void
@@ -838,6 +864,7 @@ egfx_emacs_view_unmark_text (id self, SEL _cmd)
 	}
 	if (s_egfx_orig_view_unmark_text)
 		s_egfx_orig_view_unmark_text(self, _cmd);
+	egfx_macos_clear_emacs_compose_flag(self);
 }
 
 static void
@@ -854,6 +881,50 @@ egfx_emacs_view_insert_text (id self, SEL _cmd, id string, NSRange replacementRa
 	}
 	if (s_egfx_orig_view_insert_text)
 		s_egfx_orig_view_insert_text(self, _cmd, string, replacementRange);
+	egfx_macos_sync_emacs_compose_flag(self);
+}
+
+static void
+egfx_emacs_view_key_down (id self, SEL _cmd, NSEvent *ev)
+{
+	/* GNU Emacs nsterm.m sets `processingCompose = YES` unconditionally before
+	   `[self interpretKeyEvents:]` and skips all Ctrl/Meta/Command key handling
+	   while `processingCompose` is non-zero.  When a macOS IME (e.g. DoubaoIme
+	   SuperAssociation or Squirrel) consumes a key without `insertText:` or keeps
+	   a post-commit association marked range open, the very next `C-c` / `C-x` /
+	   `M-x` would otherwise be swallowed into `interpretKeyEvents:`. */
+	if (ev && ev.type == NSEventTypeKeyDown) {
+		NSEventModifierFlags mods =
+			ev.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+		BOOL has_cmd = (mods & NSEventModifierFlagCommand) != 0;
+		BOOL has_ctrl = (mods & NSEventModifierFlagControl) != 0;
+		BOOL has_opt = (mods & NSEventModifierFlagOption) != 0;
+		BOOL has_shift = (mods & NSEventModifierFlagShift) != 0;
+		NSString *ch = [ev.charactersIgnoringModifiers lowercaseString];
+		BOOL emacs_prefix_chord =
+			(!has_cmd && has_ctrl && !has_opt && !has_shift
+			 && ([ch isEqualToString:@"c"] || [ch isEqualToString:@"x"]))
+			|| (!has_cmd && !has_ctrl && has_opt && !has_shift
+			    && [ch isEqualToString:@"x"])
+			|| (has_cmd && !has_ctrl && !has_opt);
+		if (emacs_prefix_chord) {
+			BOOL marked = ([self conformsToProtocol:@protocol(NSTextInputClient)]
+			               && [(id<NSTextInputClient>) self hasMarkedText]);
+			if (marked) {
+				if ([self isKindOfClass:[NSView class]]
+				    && [(NSView *) self inputContext])
+					[[(NSView *) self inputContext] discardMarkedText];
+				if ([self respondsToSelector:@selector(unmarkText)])
+					[(id<NSTextInputClient>) self unmarkText];
+			}
+			egfx_macos_clear_emacs_compose_flag(self);
+		} else {
+			egfx_macos_sync_emacs_compose_flag(self);
+		}
+	}
+	if (s_egfx_orig_view_key_down)
+		s_egfx_orig_view_key_down(self, _cmd, ev);
+	egfx_macos_sync_emacs_compose_flag(self);
 }
 
 static NSRect
@@ -1061,6 +1132,32 @@ egfx_macos_install_emacs_hooks (void)
 						(void (*)(id, SEL, id, NSRange))
 						method_setImplementation(
 							m_ins, (IMP) egfx_emacs_view_insert_text);
+				}
+			}
+
+			Ivar iv_pc = class_getInstanceVariable(
+				s_egfx_emacs_view_cls, "processingCompose");
+			if (iv_pc) {
+				const char *enc = ivar_getTypeEncoding(iv_pc);
+				if (enc && (enc[0] == 'B' || enc[0] == 'c') && enc[1] == '\0')
+					s_egfx_ivar_processing_compose = iv_pc;
+			}
+
+			Method m_kd = class_getInstanceMethod(
+				s_egfx_emacs_view_cls, @selector(keyDown:));
+			if (m_kd) {
+				IMP prev = method_getImplementation(m_kd);
+				const char *types = method_getTypeEncoding(m_kd);
+				s_egfx_orig_view_key_down =
+					(void (*)(id, SEL, NSEvent *)) prev;
+				if (!class_addMethod(s_egfx_emacs_view_cls,
+				                     @selector(keyDown:),
+				                     (IMP) egfx_emacs_view_key_down,
+				                     types)) {
+					s_egfx_orig_view_key_down =
+						(void (*)(id, SEL, NSEvent *))
+						method_setImplementation(
+							m_kd, (IMP) egfx_emacs_view_key_down);
 				}
 			}
 		}
