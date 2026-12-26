@@ -3560,5 +3560,70 @@ and cleans up buffer hooks and pending timers on unmount."
       (when popup
         (ignore-errors (egaf-popup-destroy popup))))))
 
+(ert-deftest egaf-test-editable-ime-preedit-inline-and-commit-lifecycle ()
+  "Verify inline OS IME preedit display, steady candidate spot, commit, and blur."
+  (let* ((egfx-default-backend 'mock)
+         (buf (generate-new-buffer " *egaf-ime-preedit-test*"))
+         (orig-canvas (symbol-function 'egfx-canvas))
+         (cap-native nil)
+         (app nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'egfx-canvas)
+                   (lambda (&rest args)
+                     (setq cap-native (plist-get args :on-native-event))
+                     (apply orig-canvas args)))
+                  ((symbol-function 'display-graphic-p) (lambda (&optional _d) t)))
+          (let ((noninteractive nil))
+            (with-selected-window (selected-window)
+              (switch-to-buffer buf)
+              (setq app
+                    (egaf-mount
+                     :buffer buf :window (selected-window)
+                     :in (selected-window)
+                     :backend 'mock :width 640 :height 240
+                     :state '(:q "" :cmt "")
+                     :render
+                     (lambda (_a st _vw _vh)
+                       (egaf-vstack :width 'fill :height 'fill :padding 16.0 :gap 12.0
+                                    :bg (plist-get st :bg)
+                         (egaf-search-bar :bind :q :id 'sbar :input-id 's-in
+                                          :placeholder "搜索歌曲…")
+                         (egaf-textarea :bind :cmt :id 'c-in
+                                        :placeholder "写下感受…" :height 72.0)))))
+              (should (functionp cap-native))
+              ;; Focus single-line search bar: placeholder visible, IME spot anchored.
+              (egaf-focus app 's-in)
+              (let ((cv (egaf-canvas-of app)))
+                (should (member "搜索歌曲…" (plist-get (egaf-app-stats app) :texts)))
+                (let ((spot0 (plist-get (egfx-canvas-info cv) :ime-rect)))
+                  (should (consp spot0))
+                  ;; Chunked IME preedit (`code=1' start + `code=2' continuation) hides
+                  ;; placeholder, renders inline preedit, and keeps IME spot steady.
+                  (funcall cap-native '(:type ime-preedit :code 1 :clicks 7 :text "zhou"))
+                  (funcall cap-native '(:type ime-preedit :code 2 :clicks 7 :text "jie"))
+                  (let ((txts (plist-get (egaf-app-stats app) :texts))
+                        (spot-pre (plist-get (egfx-canvas-info cv) :ime-rect)))
+                    (should (member "zhoujie" txts))
+                    (should-not (member "搜索歌曲…" txts))
+                    (should (equal spot-pre spot0)))
+                  ;; Committing final Chinese text clears preedit and advances IME spot.
+                  (egaf-editable-type app 's-in "周杰")
+                  (let ((txts (plist-get (egaf-app-stats app) :texts))
+                        (spot-after (plist-get (egfx-canvas-info cv) :ime-rect)))
+                    (should (equal (egaf-get app :q) "周杰"))
+                    (should (member "周杰" txts))
+                    (should-not (member "zhoujie" txts))
+                    (should (> (nth 0 spot-after) (nth 0 spot0))))))
+              ;; Multiline textarea also renders inline preedit and clears on blur.
+              (egaf-focus app 'c-in)
+              (funcall cap-native '(:type ime-preedit :code 1 :clicks 4 :text "qing"))
+              (should (member "qing" (plist-get (egaf-app-stats app) :texts)))
+              (should-not (member "写下感受…" (plist-get (egaf-app-stats app) :texts)))
+              (egaf-focus app nil)
+              (should (member "写下感受…" (plist-get (egaf-app-stats app) :texts)))
+              (should-not (member "qing" (plist-get (egaf-app-stats app) :texts))))))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

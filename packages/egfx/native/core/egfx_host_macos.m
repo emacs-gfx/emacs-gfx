@@ -319,7 +319,34 @@ static void (*s_egfx_orig_view_mouse_moved)(id, SEL, NSEvent *) = NULL;
 static void (*s_egfx_orig_view_mouse_exited)(id, SEL, NSEvent *) = NULL;
 static void (*s_egfx_orig_view_add_cursor_rect)(id, SEL, NSRect, NSCursor *) = NULL;
 static NSRect (*s_egfx_orig_view_first_rect)(id, SEL, NSRange, NSRangePointer) = NULL;
+static void (*s_egfx_orig_view_set_marked_text)(id, SEL, id, NSRange, NSRange) = NULL;
+static void (*s_egfx_orig_view_unmark_text)(id, SEL) = NULL;
+static void (*s_egfx_orig_view_insert_text)(id, SEL, id, NSRange) = NULL;
 static BOOL s_egfx_pointer_over_clip = NO;
+
+static void egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
+                                         const char *utf8, uint32_t code_first,
+                                         uint32_t code_cont, bool bracket_paste,
+                                         uint32_t clicks_val);
+
+static uint32_t
+egfx_macos_utf16_to_codepoints (NSString *s, NSUInteger u16_idx)
+{
+	if (!s || s.length == 0 || u16_idx == 0)
+		return 0;
+	NSUInteger lim = MIN(u16_idx, s.length);
+	uint32_t count = 0;
+	for (NSUInteger i = 0; i < lim; i++) {
+		unichar c = [s characterAtIndex:i];
+		if (c >= 0xD800 && c <= 0xDBFF && i + 1 < lim) {
+			unichar lo = [s characterAtIndex:i + 1];
+			if (lo >= 0xDC00 && lo <= 0xDFFF)
+				i++;
+		}
+		count++;
+	}
+	return count;
+}
 
 static NSView *
 egfx_macos_find_emacs_view (NSWindow *win)
@@ -731,6 +758,104 @@ egfx_emacs_view_add_cursor_rect (id self, SEL _cmd, NSRect rect, NSCursor *curso
 		s_egfx_orig_view_add_cursor_rect(self, _cmd, pieces[i], cursor);
 }
 
+static egfx_host_t *
+egfx_macos_active_ime_spot_host (NSWindow *win)
+{
+	NSView *cv = win ? win.contentView : nil;
+	if (!cv)
+		return NULL;
+	for (NSView *sv in cv.subviews) {
+		if (![sv isKindOfClass:[EgfxClipView class]])
+			continue;
+		EgfxClipView *clip = (EgfxClipView *) sv;
+		egfx_host_t *h = clip.host;
+		if (!h || !h->surf || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+			continue;
+		if (!atomic_load_explicit(&h->visible, memory_order_acquire) || clip.isHidden)
+			continue;
+		if (h->ime_spot_active)
+			return h;
+	}
+	return NULL;
+}
+
+static NSRect
+egfx_macos_ime_spot_screen_rect (NSWindow *win, const egfx_host_t *h)
+{
+	NSView *cv = win ? win.contentView : nil;
+	if (!win || !cv || !h)
+		return NSZeroRect;
+	double cw = fmax(h->ime_spot_w, 2.0);
+	double ch = fmax(h->ime_spot_h, 14.0);
+	CGFloat cv_h = cv.bounds.size.height;
+	CGFloat ay = [cv isFlipped]
+		? (CGFloat) h->ime_spot_y
+		: (CGFloat) fmax(0.0, (double) cv_h - h->ime_spot_y - ch);
+	NSRect cvRect = NSMakeRect((CGFloat) h->ime_spot_x, ay,
+	                           (CGFloat) cw, (CGFloat) ch);
+	NSRect winRect = [cv convertRect:cvRect toView:nil];
+	return [win convertRectToScreen:winRect];
+}
+
+static void
+egfx_emacs_view_set_marked_text (id self, SEL _cmd, id string,
+                                 NSRange selectedRange, NSRange replacementRange)
+{
+	NSView *view = [self isKindOfClass:[NSView class]] ? (NSView *) self : nil;
+	egfx_host_t *h = view ? egfx_macos_active_ime_spot_host(view.window) : NULL;
+	if (h && h->surf) {
+		NSString *plain = [string isKindOfClass:[NSAttributedString class]]
+			? [(NSAttributedString *) string string]
+			: ([string isKindOfClass:[NSString class]] ? (NSString *) string : @"");
+		const char *utf8 = plain ? [plain UTF8String] : NULL;
+		if (!utf8 || !utf8[0]) {
+			egfx_input_event_t ie;
+			memset(&ie, 0, sizeof ie);
+			ie.type = EGFX_EV_IME_PREEDIT;
+			ie.code = 0;
+			egfx_surface_push_event(h->surf, &ie);
+		} else {
+			uint32_t cur_chars = egfx_macos_utf16_to_codepoints(plain, selectedRange.location);
+			egfx_macos_emit_utf8_chunks(h->surf, EGFX_EV_IME_PREEDIT,
+			                            utf8, 1u, 2u, false, cur_chars);
+		}
+	}
+	if (s_egfx_orig_view_set_marked_text)
+		s_egfx_orig_view_set_marked_text(self, _cmd, string, selectedRange, replacementRange);
+}
+
+static void
+egfx_emacs_view_unmark_text (id self, SEL _cmd)
+{
+	NSView *view = [self isKindOfClass:[NSView class]] ? (NSView *) self : nil;
+	egfx_host_t *h = view ? egfx_macos_active_ime_spot_host(view.window) : NULL;
+	if (h && h->surf) {
+		egfx_input_event_t ie;
+		memset(&ie, 0, sizeof ie);
+		ie.type = EGFX_EV_IME_PREEDIT;
+		ie.code = 0;
+		egfx_surface_push_event(h->surf, &ie);
+	}
+	if (s_egfx_orig_view_unmark_text)
+		s_egfx_orig_view_unmark_text(self, _cmd);
+}
+
+static void
+egfx_emacs_view_insert_text (id self, SEL _cmd, id string, NSRange replacementRange)
+{
+	NSView *view = [self isKindOfClass:[NSView class]] ? (NSView *) self : nil;
+	egfx_host_t *h = view ? egfx_macos_active_ime_spot_host(view.window) : NULL;
+	if (h && h->surf) {
+		egfx_input_event_t ie;
+		memset(&ie, 0, sizeof ie);
+		ie.type = EGFX_EV_IME_PREEDIT;
+		ie.code = 0;
+		egfx_surface_push_event(h->surf, &ie);
+	}
+	if (s_egfx_orig_view_insert_text)
+		s_egfx_orig_view_insert_text(self, _cmd, string, replacementRange);
+}
+
 static NSRect
 egfx_emacs_view_first_rect_for_char_range (id self, SEL _cmd,
                                            NSRange range, NSRangePointer actualRange)
@@ -739,6 +864,12 @@ egfx_emacs_view_first_rect_for_char_range (id self, SEL _cmd,
 	NSView *cv = view ? view.superview : nil;
 	NSWindow *win = view ? view.window : nil;
 	if (cv && win) {
+		egfx_host_t *spot_h = egfx_macos_active_ime_spot_host(win);
+		if (spot_h) {
+			if (actualRange)
+				*actualRange = range;
+			return egfx_macos_ime_spot_screen_rect(win, spot_h);
+		}
 		for (NSView *sv in cv.subviews) {
 			if (![sv isKindOfClass:[EgfxClipView class]])
 				continue;
@@ -877,6 +1008,61 @@ egfx_macos_install_emacs_hooks (void)
 							m_fr, (IMP) egfx_emacs_view_first_rect_for_char_range);
 				}
 			}
+
+			Method m_smt = class_getInstanceMethod(
+				s_egfx_emacs_view_cls,
+				@selector(setMarkedText:selectedRange:replacementRange:));
+			if (m_smt) {
+				IMP prev = method_getImplementation(m_smt);
+				const char *types = method_getTypeEncoding(m_smt);
+				s_egfx_orig_view_set_marked_text =
+					(void (*)(id, SEL, id, NSRange, NSRange)) prev;
+				if (!class_addMethod(s_egfx_emacs_view_cls,
+				                     @selector(setMarkedText:selectedRange:replacementRange:),
+				                     (IMP) egfx_emacs_view_set_marked_text,
+				                     types)) {
+					s_egfx_orig_view_set_marked_text =
+						(void (*)(id, SEL, id, NSRange, NSRange))
+						method_setImplementation(
+							m_smt, (IMP) egfx_emacs_view_set_marked_text);
+				}
+			}
+
+			Method m_umt = class_getInstanceMethod(
+				s_egfx_emacs_view_cls, @selector(unmarkText));
+			if (m_umt) {
+				IMP prev = method_getImplementation(m_umt);
+				const char *types = method_getTypeEncoding(m_umt);
+				s_egfx_orig_view_unmark_text = (void (*)(id, SEL)) prev;
+				if (!class_addMethod(s_egfx_emacs_view_cls,
+				                     @selector(unmarkText),
+				                     (IMP) egfx_emacs_view_unmark_text,
+				                     types)) {
+					s_egfx_orig_view_unmark_text =
+						(void (*)(id, SEL))
+						method_setImplementation(
+							m_umt, (IMP) egfx_emacs_view_unmark_text);
+				}
+			}
+
+			Method m_ins = class_getInstanceMethod(
+				s_egfx_emacs_view_cls,
+				@selector(insertText:replacementRange:));
+			if (m_ins) {
+				IMP prev = method_getImplementation(m_ins);
+				const char *types = method_getTypeEncoding(m_ins);
+				s_egfx_orig_view_insert_text =
+					(void (*)(id, SEL, id, NSRange)) prev;
+				if (!class_addMethod(s_egfx_emacs_view_cls,
+				                     @selector(insertText:replacementRange:),
+				                     (IMP) egfx_emacs_view_insert_text,
+				                     types)) {
+					s_egfx_orig_view_insert_text =
+						(void (*)(id, SEL, id, NSRange))
+						method_setImplementation(
+							m_ins, (IMP) egfx_emacs_view_insert_text);
+				}
+			}
 		}
 	});
 }
@@ -897,7 +1083,8 @@ egfx_macos_install_emacs_hooks (void)
 static void
 egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
                              const char *utf8, uint32_t code_first,
-                             uint32_t code_cont, bool bracket_paste)
+                             uint32_t code_cont, bool bracket_paste,
+                             uint32_t clicks_val)
 {
 	if (!surf || !utf8 || !utf8[0])
 		return;
@@ -930,6 +1117,7 @@ egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
 			ie.phase = first ? EGFX_PHASE_BEGIN : (last ? EGFX_PHASE_END : EGFX_PHASE_CHANGED);
 		} else {
 			ie.code = first ? code_first : code_cont;
+			ie.clicks = clicks_val;
 		}
 		memcpy(ie.key_utf8, utf8 + pos, chunk);
 		ie.key_utf8[chunk] = '\0';
@@ -1141,6 +1329,11 @@ egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
 	              || _host->last_keyboard_mode == EGFX_KEYBOARD_IME
 	              || _host->last_pointer_mode == EGFX_POINTER_LOCK) && self.window)
 		[self.window makeFirstResponder:self];
+	else if (_host && _host->last_keyboard_mode == EGFX_KEYBOARD_EMACS && self.window) {
+		NSView *ev_view = egfx_macos_find_emacs_view(self.window);
+		if (ev_view && self.window.firstResponder != ev_view)
+			[self.window makeFirstResponder:ev_view];
+	}
 	if (_host && _host->last_pointer_mode == EGFX_POINTER_LOCK)
 		egfx_macos_set_pointer_lock(_host, true);
 	[self egfxEmitPointer:EGFX_EV_POINTER_DOWN event:ev button:1];
@@ -1157,6 +1350,11 @@ egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
 	              || _host->last_keyboard_mode == EGFX_KEYBOARD_IME
 	              || _host->last_pointer_mode == EGFX_POINTER_LOCK) && self.window)
 		[self.window makeFirstResponder:self];
+	else if (_host && _host->last_keyboard_mode == EGFX_KEYBOARD_EMACS && self.window) {
+		NSView *ev_view = egfx_macos_find_emacs_view(self.window);
+		if (ev_view && self.window.firstResponder != ev_view)
+			[self.window makeFirstResponder:ev_view];
+	}
 	[self egfxEmitPointer:EGFX_EV_POINTER_DOWN event:ev button:3];
 }
 
@@ -1342,10 +1540,13 @@ egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
 		ie.code = 0;
 		egfx_surface_push_event(h->surf, &ie);
 	} else {
-		const char *utf8 = [[_markedAttr string] UTF8String];
-		if (utf8 && utf8[0])
+		NSString *ms = [_markedAttr string];
+		const char *utf8 = [ms UTF8String];
+		if (utf8 && utf8[0]) {
+			uint32_t cur_chars = egfx_macos_utf16_to_codepoints(ms, selectedRange.location);
 			egfx_macos_emit_utf8_chunks(h->surf, EGFX_EV_IME_PREEDIT,
-			                            utf8, 1u, 2u, false);
+			                            utf8, 1u, 2u, false, cur_chars);
+		}
 	}
 }
 
@@ -1394,7 +1595,7 @@ egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
 	const char *utf8 = plain ? [plain UTF8String] : NULL;
 	if (utf8 && utf8[0])
 		egfx_macos_emit_utf8_chunks(h->surf, EGFX_EV_TEXT_INPUT,
-		                            utf8, 0u, 0u, false);
+		                            utf8, 0u, 0u, false, 0u);
 }
 
 - (NSUInteger)characterIndexForPoint:(NSPoint)point
@@ -1410,13 +1611,10 @@ egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
 		*actualRange = range;
 	double cx = 12.0, cy = 24.0, cw = 8.0, ch = 18.0;
 	egfx_host_t *h = _host;
-	if (h && h->ime_spot_active) {
-		cx = h->ime_spot_x - h->last_x;
-		cy = h->ime_spot_y - h->last_y;
-		cw = h->ime_spot_w;
-		ch = h->ime_spot_h;
-	} else if (h && h->surf && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
-	           && h->surf->vtable && h->surf->vtable->call && h->surf->provider_user) {
+	if (h && h->ime_spot_active && self.window && self.window.contentView)
+		return egfx_macos_ime_spot_screen_rect(self.window, h);
+	if (h && h->surf && !atomic_load_explicit(&h->destroyed, memory_order_acquire)
+	    && h->surf->vtable && h->surf->vtable->call && h->surf->provider_user) {
 		egfx_val_t val;
 		memset(&val, 0, sizeof val);
 		char err[64] = {0};
@@ -1504,7 +1702,7 @@ egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
 				const char *utf8 = clip ? [clip UTF8String] : NULL;
 				if (utf8 && utf8[0])
 					egfx_macos_emit_utf8_chunks(h->surf, EGFX_EV_TEXT_INPUT,
-					                            utf8, 0u, 0u, true);
+					                            utf8, 0u, 0u, true, 0u);
 				return;
 			}
 		}
@@ -2155,6 +2353,7 @@ egfx_host_configure (egfx_host_t *h,
 
 		egfx_host_plan_t plan;
 		if (!want_vis) {
+			h->ime_spot_active = false;
 			egfx_host_fsm_evaluate(
 				&h->fsm, cfg, rt.offset_x, rt.offset_y,
 				h->fsm.parent_token, h->fsm.scale_x, h->fsm.scale_y, &plan);

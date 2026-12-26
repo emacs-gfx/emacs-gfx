@@ -168,7 +168,9 @@ top-level parent frame coordinates and clears when hidden or unfocused."
                 (t nil))))
           (unless (equal rect (egfx-surface-ime-rect surf))
             (setf (egfx-surface-ime-rect surf) rect)
-            (egfx--sync-surface-ime-spot surf (egfx-surface-last-geometry surf)))
+            (egfx--sync-surface-ime-spot surf (egfx-surface-last-geometry surf))
+            (when (fboundp 'egfx--input-update-timer)
+              (egfx--input-update-timer)))
           rect)))))
 
 ;; ---------------------------------------------------------------------------

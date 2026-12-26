@@ -132,6 +132,7 @@ KEY-SYM is a canonical key symbol such as `a', `\\1', `minus', `up', or
                             :repeat (and (> (or (plist-get raw :clicks) 0) 0) t))))
           ((or 'text-input 'ime-preedit)
            (append ev (list :code code
+                            :clicks (plist-get raw :clicks)
                             :phase phase
                             :text (or (plist-get raw :key) ""))))
           ((or 'focus-in 'focus-out) ev)
@@ -165,6 +166,7 @@ KEY-SYM is a canonical key symbol such as `a', `\\1', `minus', `up', or
        (or (not (eq (or (egfx-surface-pointer-mode surface) 'pass-through)
                     'pass-through))
            (memq (egfx-surface-keyboard-mode surface) '(raw ime))
+           (and (egfx-surface-ime-rect surface) t)
            (and (functionp (egfx-surface-on-event surface))
                 (or (eq (egfx-surface-backend surface) 'native-container)
                     (not (memq (egfx-surface-provider surface) '(egfx-2d pixels))))))))

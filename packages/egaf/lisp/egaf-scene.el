@@ -926,17 +926,33 @@ and legacy `(:dir v|h :from C1 :to C2)'."
          (caret-pos (min (length disp) (max 0 (or (plist-get edit-state :caret) (length disp)))))
          (mark-pos (and (plist-get edit-state :mark)
                         (min (length disp) (max 0 (plist-get edit-state :mark)))))
+         (preedit (or (and is-focused
+                           (not (plist-get props :read-only))
+                           (plist-get edit-state :preedit))
+                      ""))
+         (has-preedit (and (stringp preedit) (not (string-empty-p preedit))))
+         (preedit-caret (if has-preedit
+                            (min (length preedit)
+                                 (max 0 (or (plist-get edit-state :preedit-caret)
+                                            (length preedit))))
+                          0))
          (clip (list ix ly iw h)))
     (if multiline
         (let* ((lh (max (+ sz 4.0) (* sz 1.48)))
-               (recs (egaf--editable-line-records disp))
+               (eff-disp (if has-preedit
+                             (concat (substring disp 0 caret-pos)
+                                     preedit
+                                     (substring disp caret-pos))
+                           disp))
+               (eff-caret (+ caret-pos preedit-caret))
+               (recs (egaf--editable-line-records eff-disp))
                (caret-rec (or (cl-find-if (lambda (r)
-                                            (and (>= caret-pos (nth 1 r))
-                                                 (<= caret-pos (nth 2 r))))
+                                            (and (>= eff-caret (nth 1 r))
+                                                 (<= eff-caret (nth 2 r))))
                                           recs)
                               (car (last recs))))
                (caret-ln-idx (or (cl-position caret-rec recs :test #'eq) 0))
-               (caret-col (- caret-pos (nth 1 caret-rec)))
+               (caret-col (- eff-caret (nth 1 caret-rec)))
                (caret-px (egaf--measure-text-width
                           (substring (nth 0 caret-rec) 0 caret-col) sz font wt nil))
                (caret-y0 (* (float caret-ln-idx) lh))
@@ -944,7 +960,8 @@ and legacy `(:dir v|h :from C1 :to C2)'."
                                (t 0.0)))
                (scroll-x (if (> (+ caret-px 8.0) iw) (- (+ caret-px 8.0) iw) 0.0))
                (mclip (list ix iy iw ih)))
-          (when (and is-focused (integerp mark-pos) (/= mark-pos caret-pos))
+          (when (and is-focused (not has-preedit)
+                     (integerp mark-pos) (/= mark-pos caret-pos))
             (let ((s0 (min mark-pos caret-pos))
                   (s1 (max mark-pos caret-pos))
                   (sel-col (or (plist-get props :selection-bg)
@@ -969,7 +986,7 @@ and legacy `(:dir v|h :from C1 :to C2)'."
                           (list :box sid :group gid :z z :order 8
                                 :x x0 :y ry :w (max 2.0 (- x1 x0)) :h lh
                                 :radius 2.0 :fill sel-col :clip mclip :opacity opac))))))
-          (if (string-empty-p disp)
+          (if (string-empty-p eff-disp)
               (unless (string-empty-p placeholder)
                 (push placeholder (car texts-cell))
                 (when lbox
@@ -1009,6 +1026,26 @@ and legacy `(:dir v|h :from C1 :to C2)'."
                          (when font (setq op (append op (list :font font))))
                          (when wt (setq op (append op (list :weight wt))))
                          (egaf--scene-emit-item scene ops-cell visited-items op)))))
+          (when has-preedit
+            (let* ((lstr (nth 0 caret-rec))
+                   (p0 (min (length lstr) (max 0 (- caret-pos (nth 1 caret-rec)))))
+                   (p1 (min (length lstr) (+ p0 (length preedit))))
+                   (x0 (- (+ ix (egaf--measure-text-width (substring lstr 0 p0) sz font wt nil))
+                          scroll-x))
+                   (x1 (- (+ ix (egaf--measure-text-width (substring lstr 0 p1) sz font wt nil))
+                          scroll-x))
+                   (cy (- (+ iy (* (+ (float caret-ln-idx) 0.5) lh)) scroll-y))
+                   (ucol (egaf-color-alpha (or (plist-get props :caret-color)
+                                               (plist-get style :accent) "#3b82f6")
+                                           0.65))
+                   (uid (egaf--scene-intern-id scene (format "%s:ed-pre-ul" key))))
+              (when (> (- x1 x0) 0.5)
+                (egaf--scene-emit-item
+                 scene ops-cell visited-items
+                 (list :box uid :group gid :z z :order 28
+                       :x x0 :y (+ cy (* sz 0.60))
+                       :w (- x1 x0) :h 1.2 :radius 0.6
+                       :fill ucol :clip mclip :opacity opac)))))
           (when (and is-focused (not (plist-get props :read-only)))
             (let* ((cx (- (+ ix caret-px) scroll-x))
                    (cy (- (+ iy (* (+ (float caret-ln-idx) 0.5) lh)) scroll-y))
@@ -1021,14 +1058,26 @@ and legacy `(:dir v|h :from C1 :to C2)'."
                      :x cx :y (- cy (* sz 0.64))
                      :w 1.8 :h (* sz 1.28) :radius 1.0
                      :fill ccol :clip mclip :opacity opac)))))
-      (let* ((pre-caret (substring disp 0 caret-pos))
-             (caret-px (egaf--measure-text-width pre-caret sz font wt nil))
+      (let* ((before (substring disp 0 caret-pos))
+             (eff-disp (if has-preedit
+                           (concat before preedit (substring disp caret-pos))
+                         disp))
+             (pre-x0 (egaf--measure-text-width before sz font wt nil))
+             (pre-w (if has-preedit
+                        (egaf--measure-text-width preedit sz font wt nil)
+                      0.0))
+             (caret-px (if has-preedit
+                           (egaf--measure-text-width
+                            (concat before (substring preedit 0 preedit-caret))
+                            sz font wt nil)
+                         pre-x0))
              (scroll-x (if (> (+ caret-px 8.0) iw)
                            (- (+ caret-px 8.0) iw)
                          0.0))
              (cy (+ iy (* ih 0.5))))
         ;; 1. Selection highlight rectangle if mark != caret
-        (when (and is-focused (integerp mark-pos) (/= mark-pos caret-pos))
+        (when (and is-focused (not has-preedit)
+                   (integerp mark-pos) (/= mark-pos caret-pos))
           (let* ((s0 (min mark-pos caret-pos))
                  (s1 (max mark-pos caret-pos))
                  (x0 (- (+ ix (egaf--measure-text-width (substring disp 0 s0) sz font wt nil)) scroll-x))
@@ -1042,9 +1091,9 @@ and legacy `(:dir v|h :from C1 :to C2)'."
                    :x x0 :y (- cy (* sz 0.65))
                    :w (max 2.0 (- x1 x0)) :h (* sz 1.32)
                    :radius 2.0 :fill sel-col :clip clip :opacity opac))))
-        ;; 2. Visible text or placeholder
-        (let ((show-str (if (string-empty-p disp) placeholder disp))
-              (tcol (if (string-empty-p disp)
+        ;; 2. Visible text (including active IME preedit) or placeholder
+        (let ((show-str (if (string-empty-p eff-disp) placeholder eff-disp))
+              (tcol (if (string-empty-p eff-disp)
                         (or (plist-get props :placeholder-color)
                             (plist-get style :text-subtle) "#6b7280")
                       (or (plist-get props :color)
@@ -1064,6 +1113,19 @@ and legacy `(:dir v|h :from C1 :to C2)'."
               (when font (setq op (append op (list :font font))))
               (when wt (setq op (append op (list :weight wt))))
               (egaf--scene-emit-item scene ops-cell visited-items op))))
+        ;; 2b. Subtle IME preedit underline when composing
+        (when (and has-preedit (> pre-w 0.5))
+          (let ((ucol (egaf-color-alpha (or (plist-get props :caret-color)
+                                            (plist-get style :accent) "#3b82f6")
+                                        0.65))
+                (uid (egaf--scene-intern-id scene (format "%s:ed-pre-ul" key))))
+            (egaf--scene-emit-item
+             scene ops-cell visited-items
+             (list :box uid :group gid :z z :order 11
+                   :x (- (+ ix pre-x0) scroll-x)
+                   :y (+ cy (* sz 0.60))
+                   :w pre-w :h 1.2 :radius 0.6
+                   :fill ucol :clip clip :opacity opac))))
         ;; 3. Crisp GPU Caret Bar when focused
         (when (and is-focused (not (plist-get props :read-only)))
           (let* ((cx (- (+ ix caret-px) scroll-x))

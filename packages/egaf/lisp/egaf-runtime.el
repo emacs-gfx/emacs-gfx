@@ -605,6 +605,8 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                                   :last-ext ext
                                   :caret caret
                                   :mark mark
+                                  :preedit (and cur is-foc (plist-get cur :preedit))
+                                  :preedit-caret (and cur is-foc (plist-get cur :preedit-caret))
                                   :undo (and cur (plist-get cur :undo))
                                   :focused is-foc
                                   :node node
@@ -656,7 +658,8 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
              (m-sig (or (plist-get props :model) (plist-get props :bind)))
              (on-ch (plist-get props :on-change))
              (updated (append (list :text new-text :last-ext new-text
-                                    :caret c :mark m :undo next-undo)
+                                    :caret c :mark m :undo next-undo
+                                    :preedit nil :preedit-caret nil)
                               entry)))
         (egaf--editable-store-entry app updated)
         (when (and m-sig (egaf-signal-p m-sig))
@@ -754,29 +757,48 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                        (make-string (length txt) ?•)
                      txt))
              (caret (min (length disp) (max 0 (or (plist-get entry :caret) (length disp)))))
+             (pre (or (plist-get entry :preedit) ""))
+             (has-pre (and (stringp pre) (not (string-empty-p pre))))
+             (pre-c (if has-pre
+                        (min (length pre)
+                             (max 0 (or (plist-get entry :preedit-caret) (length pre))))
+                      0))
              (ch (max 12.0 (* sz 1.35))))
         (if multiline
             (let* ((lh (max (+ sz 4.0) (* sz 1.48)))
-                   (recs (egaf--editable-line-records disp))
+                   (eff-disp (if has-pre
+                                 (concat (substring disp 0 caret) pre (substring disp caret))
+                               disp))
+                   (recs (egaf--editable-line-records eff-disp))
                    (caret-rec (or (cl-find-if (lambda (r)
                                                 (and (>= caret (nth 1 r))
                                                      (<= caret (nth 2 r))))
                                               recs)
                                   (car (last recs))))
                    (caret-li (or (cl-position caret-rec recs :test #'eq) 0))
-                   (caret-col (- caret (nth 1 caret-rec)))
-                   (caret-px (egaf--measure-text-width
-                              (substring (nth 0 caret-rec) 0 caret-col) sz font wt nil))
+                   (lstr (nth 0 caret-rec))
+                   (start-col (min (length lstr) (max 0 (- caret (nth 1 caret-rec)))))
+                   (vis-col (min (length lstr) (+ start-col pre-c)))
+                   (start-px (egaf--measure-text-width
+                              (substring lstr 0 start-col) sz font wt nil))
+                   (vis-px (if has-pre
+                               (egaf--measure-text-width
+                                (substring lstr 0 vis-col) sz font wt nil)
+                             start-px))
                    (caret-y0 (* (float caret-li) lh))
                    (scroll-y (if (> (+ caret-y0 lh) ih) (- (+ caret-y0 lh) ih) 0.0))
-                   (scroll-x (if (> (+ caret-px 8.0) iw) (- (+ caret-px 8.0) iw) 0.0))
-                   (cx (min (+ ix iw) (max ix (- (+ ix caret-px) scroll-x))))
+                   (scroll-x (if (> (+ vis-px 8.0) iw) (- (+ vis-px 8.0) iw) 0.0))
+                   (cx (min (+ ix iw) (max ix (- (+ ix start-px) scroll-x))))
                    (cy (- (+ iy (* (+ (float caret-li) 0.5) lh)) scroll-y)))
               (list cx (max iy (- cy (* ch 0.5))) 2.0 ch))
-          (let* ((caret-px (egaf--measure-text-width
-                            (substring disp 0 caret) sz font wt nil))
-                 (scroll-x (if (> (+ caret-px 8.0) iw) (- (+ caret-px 8.0) iw) 0.0))
-                 (cx (min (+ ix iw) (max ix (- (+ ix caret-px) scroll-x))))
+          (let* ((before (substring disp 0 caret))
+                 (start-px (egaf--measure-text-width before sz font wt nil))
+                 (vis-px (if has-pre
+                             (egaf--measure-text-width
+                              (concat before (substring pre 0 pre-c)) sz font wt nil)
+                           start-px))
+                 (scroll-x (if (> (+ vis-px 8.0) iw) (- (+ vis-px 8.0) iw) 0.0))
+                 (cx (min (+ ix iw) (max ix (- (+ ix start-px) scroll-x))))
                  (cy (+ iy (* ih 0.5))))
             (list cx (- cy (* ch 0.5)) 2.0 ch)))))))
 
@@ -801,6 +823,34 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
              (max 2.0 (* (nth 2 rect) sc))
              (max 12.0 (* (nth 3 rect) sc))))
         (egfx-set-ime-cursor-rect cv nil)))))
+
+(defun egaf--handle-ime-preedit (app ev)
+  "Update inline OS IME preedit state on APP's focused `egaf-editable'."
+  (when (egaf-live-p app)
+    (when-let* ((entry (egaf--focused-editable-entry app)))
+      (let* ((props (egaf-node-props (plist-get entry :node)))
+             (code (or (plist-get ev :code) 0))
+             (chunk (or (plist-get ev :text) ""))
+             (raw-cur (plist-get ev :clicks))
+             (old-pre (plist-get entry :preedit))
+             (old-cur (plist-get entry :preedit-caret)))
+        (unless (or (plist-get props :read-only) (plist-get props :disabled))
+          (let* ((next-pre
+                  (cond
+                   ((= code 0) nil)
+                   ((= code 2)
+                    (let ((s (concat (or old-pre "") chunk)))
+                      (and (not (string-empty-p s)) s)))
+                   (t
+                    (and (stringp chunk) (not (string-empty-p chunk)) chunk))))
+                 (next-cur
+                  (when next-pre
+                    (min (length next-pre)
+                         (max 0 (if (integerp raw-cur) raw-cur (length next-pre)))))))
+            (unless (and (equal old-pre next-pre) (equal old-cur next-cur))
+              (egaf--editable-store-entry
+               app (append (list :preedit next-pre :preedit-caret next-cur) entry))
+              (egaf--recommit-scene app))))))))
 
 (defun egaf--editable-delete-selection (txt caret mark)
   "Delete active selection `(MARK .. CARET)' from TXT; return `(NEW-TXT . POS)'."
@@ -1123,8 +1173,11 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                        (let ((should-foc (and fid (or (equal (plist-get v :id) fid)
                                                       (equal (plist-get v :key) fid)))))
                          (unless (eq (plist-get v :focused) should-foc)
-                           (puthash k (plist-put (copy-sequence v) :focused should-foc)
-                                    (egaf-app-editable-map app))))))
+                           (let ((cp (plist-put (copy-sequence v) :focused should-foc)))
+                             (unless should-foc
+                               (setq cp (plist-put cp :preedit nil))
+                               (setq cp (plist-put cp :preedit-caret nil)))
+                             (puthash k cp (egaf-app-editable-map app)))))))
                    (egaf-app-editable-map app))
           (setq ed-entry (egaf--focused-editable-entry app))
           (let ((override-maps nil))
@@ -3209,9 +3262,13 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                  :on-key on-key
                  :on-gamepad on-gamepad
                  :on-native-event (lambda (ev)
-                                    (when (and (eq (plist-get ev :type) 'closed)
-                                               (egaf-live-p app))
-                                      (egaf-unmount app))))))
+                                    (pcase (plist-get ev :type)
+                                      ('ime-preedit
+                                       (egaf--with-frame-gc
+                                         (egaf--handle-ime-preedit app ev)))
+                                      ('closed
+                                       (when (egaf-live-p app)
+                                         (egaf-unmount app))))))))
         (when-let* ((sz (egfx-canvas-size cv)))
           (when (and (numberp (car sz)) (> (car sz) 0)
                      (numberp (cdr sz)) (> (cdr sz) 0))

@@ -300,6 +300,9 @@ struct egfx_host {
 	egfx_host_fsm_t fsm;
 };
 
+/* Forward declaration for cross-thread Emacs HWND focus & IME subclass helper. */
+static void w32_focus_emacs_parent (egfx_host_t *h, bool activate_window);
+
 /* Wait for HANDLE on UI thread while still servicing inter-thread SendMessage
    calls (prevents DXGI/Win32 deadlocks without dequeuing posted Emacs input). */
 static DWORD
@@ -393,10 +396,13 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			egfx_request_tooltip_dismiss();
 			return MA_ACTIVATE;
 		}
-		if (!h || (atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) != EGFX_KEYBOARD_RAW
-		           && atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) != EGFX_KEYBOARD_IME
-		           && atomic_load_explicit(&h->pointer_mode, memory_order_acquire) != EGFX_POINTER_LOCK))
+		if (!h || atomic_load_explicit(&h->pointer_mode, memory_order_acquire) == EGFX_POINTER_PASS_THROUGH)
 			return MA_NOACTIVATE;
+		if (h->is_popup
+		    && atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_EMACS
+		    && atomic_load_explicit(&h->pointer_mode, memory_order_acquire) != EGFX_POINTER_LOCK)
+			return MA_NOACTIVATE;
+		egfx_request_tooltip_dismiss();
 		return MA_ACTIVATE;
 	case WM_PARENTNOTIFY:
 		if (LOWORD(wp) == WM_LBUTTONDOWN
@@ -539,6 +545,8 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				    || atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_IME
 				    || pmode == EGFX_POINTER_LOCK)
 					SetFocus(hwnd);
+				else
+					w32_focus_emacs_parent(h, true);
 				egfx_mutex_lock(&h->surf->mu);
 				h->surf->mouse_x = ev.x;
 				h->surf->mouse_y = ev.y;
@@ -1183,7 +1191,7 @@ egfx_host_create (egfx_surface_t *surf)
 	DWORD ex_style = h->native_container ? 0u
 		: (h->is_popup
 		   ? (WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
-		   : (WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY));
+		   : WS_EX_NOPARENTNOTIFY);
 	DWORD style = h->native_container
 		? (WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN)
 		: (h->is_popup ? WS_POPUP : (WS_CHILD | WS_CLIPSIBLINGS));
@@ -1435,6 +1443,7 @@ egfx_host_configure (egfx_host_t *h,
 	egfx_host_plan_t plan;
 
 	if (!vis) {
+		egfx_host_set_ime_spot(h, false, 0.0, 0.0, 0.0, 0.0);
 		w32_batch_remove_host(h);
 		HWND hide_cf = NULL;
 		if (rt.lookup_is_child && rt.lookup_window_id != 0) {
@@ -1516,7 +1525,7 @@ egfx_host_configure (egfx_host_t *h,
 		}
 		DWORD ex_style = h->is_popup
 			? (WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
-			: (WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY);
+			: WS_EX_NOPARENTNOTIFY;
 		DWORD style = h->is_popup ? WS_POPUP : (WS_CHILD | WS_CLIPSIBLINGS);
 		HWND nh = CreateWindowExW(
 			ex_style, EGFX_WIN32_CLASS, L"", style,
@@ -1912,6 +1921,7 @@ egfx_host_destroy (egfx_host_t *h)
 	if (!h) return;
 	if (atomic_exchange_explicit(&h->destroyed, 1, memory_order_acq_rel) != 0)
 		return;
+	egfx_host_set_ime_spot(h, false, 0.0, 0.0, 0.0, 0.0);
 	w32_batch_remove_host(h);
 	atomic_store_explicit(&h->visible, 0, memory_order_release);
 	if (h->pointer_locked)
@@ -2007,37 +2017,523 @@ typedef struct {
 	POINT ptCurrentPos;
 	RECT  rcArea;
 } egfx_w32_candform_t;
+typedef struct {
+	DWORD dwSize;
+	DWORD dwCharPos;
+	POINT pt;
+	UINT  cLineHeight;
+	RECT  rcDocument;
+} egfx_w32_imecharpos_t;
+
+#define EGFX_W32_WM_IME_STARTCOMPOSITION 0x010Du
+#define EGFX_W32_WM_IME_ENDCOMPOSITION   0x010Eu
+#define EGFX_W32_WM_IME_COMPOSITION      0x010Fu
+#define EGFX_W32_WM_IME_SETCONTEXT       0x0281u
+#define EGFX_W32_WM_IME_NOTIFY           0x0282u
+#define EGFX_W32_WM_IME_REQUEST          0x0288u
+#define EGFX_W32_IMN_CHANGECANDIDATE     0x0003u
+#define EGFX_W32_IMN_OPENCANDIDATE       0x0005u
+#define EGFX_W32_IMR_QUERYCHARPOSITION   0x0006u
+#define EGFX_W32_GCS_COMPSTR             0x0008u
+#define EGFX_W32_GCS_CURSORPOS           0x0080u
+#define EGFX_W32_GCS_RESULTSTR           0x0800u
+#define EGFX_W32_ISC_SHOWUICOMPWIN       0x80000000ULL
+#define EGFX_W32_MAX_IME_SLOTS           16
+
+typedef struct {
+	HWND hwnd;
+	HWND root_hwnd;
+	WNDPROC orig_wndproc;
+	egfx_host_t *owner;
+	egfx_surface_t *surf;
+	bool active;
+	bool composing;
+	LONG px, py, pw, ph;
+} w32_ime_slot_t;
+
+static INIT_ONCE g_w32_ime_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_w32_ime_mu;
+static UINT g_w32_ime_sync_msg;
+static w32_ime_slot_t g_w32_ime_slots[EGFX_W32_MAX_IME_SLOTS];
+static EGFX_HIMC (WINAPI *g_pImmGetContext)(HWND);
+static BOOL (WINAPI *g_pImmReleaseContext)(HWND, EGFX_HIMC);
+static BOOL (WINAPI *g_pImmSetCompositionWindow)(EGFX_HIMC, const egfx_w32_compform_t *);
+static BOOL (WINAPI *g_pImmSetCandidateWindow)(EGFX_HIMC, const egfx_w32_candform_t *);
+static LONG (WINAPI *g_pImmGetCompositionStringW)(EGFX_HIMC, DWORD, LPVOID, DWORD);
+
+static BOOL CALLBACK
+w32_ime_init_cb (PINIT_ONCE once, PVOID p, PVOID *ctx)
+{
+	(void) once; (void) p; (void) ctx;
+	InitializeCriticalSection(&g_w32_ime_mu);
+	g_w32_ime_sync_msg = RegisterWindowMessageW(L"EgfxWin32ImeSync");
+	HMODULE imm = LoadLibraryExW(L"imm32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+	if (!imm)
+		imm = LoadLibraryW(L"imm32.dll");
+	if (imm) {
+		g_pImmGetContext = (EGFX_HIMC (WINAPI *)(HWND))
+			(void *) GetProcAddress(imm, "ImmGetContext");
+		g_pImmReleaseContext = (BOOL (WINAPI *)(HWND, EGFX_HIMC))
+			(void *) GetProcAddress(imm, "ImmReleaseContext");
+		g_pImmSetCompositionWindow = (BOOL (WINAPI *)(EGFX_HIMC, const egfx_w32_compform_t *))
+			(void *) GetProcAddress(imm, "ImmSetCompositionWindow");
+		g_pImmSetCandidateWindow = (BOOL (WINAPI *)(EGFX_HIMC, const egfx_w32_candform_t *))
+			(void *) GetProcAddress(imm, "ImmSetCandidateWindow");
+		g_pImmGetCompositionStringW = (LONG (WINAPI *)(EGFX_HIMC, DWORD, LPVOID, DWORD))
+			(void *) GetProcAddress(imm, "ImmGetCompositionStringW");
+	}
+	return TRUE;
+}
+
+static void
+w32_ime_ensure_init (void)
+{
+	InitOnceExecuteOnce(&g_w32_ime_once, w32_ime_init_cb, NULL, NULL);
+}
+
+static void
+w32_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
+                      const char *utf8, uint32_t code_first,
+                      uint32_t code_cont, uint32_t clicks_val)
+{
+	if (!surf || !utf8 || !utf8[0])
+		return;
+	size_t total = strlen(utf8);
+	size_t pos = 0;
+	bool first = true;
+	while (pos < total) {
+		size_t chunk = 0;
+		while (pos + chunk < total) {
+			uint8_t b = (uint8_t) utf8[pos + chunk];
+			size_t clen = 1;
+			if ((b & 0x80u) == 0) clen = 1;
+			else if ((b & 0xE0u) == 0xC0u) clen = 2;
+			else if ((b & 0xF0u) == 0xE0u) clen = 3;
+			else if ((b & 0xF8u) == 0xF0u) clen = 4;
+			if (pos + chunk + clen > total)
+				clen = total - (pos + chunk);
+			if (chunk > 0 && chunk + clen > 15)
+				break;
+			if (chunk == 0 && clen > 15)
+				clen = 15;
+			chunk += clen;
+		}
+		egfx_input_event_t ie;
+		memset(&ie, 0, sizeof ie);
+		ie.type = type;
+		ie.code = first ? code_first : code_cont;
+		ie.clicks = clicks_val;
+		memcpy(ie.key_utf8, utf8 + pos, chunk);
+		ie.key_utf8[chunk] = '\0';
+		egfx_surface_push_event(surf, &ie);
+		pos += chunk;
+		first = false;
+	}
+}
+
+static void
+w32_ime_emit_clear (egfx_surface_t *surf)
+{
+	if (!surf)
+		return;
+	egfx_input_event_t ie;
+	memset(&ie, 0, sizeof ie);
+	ie.type = EGFX_EV_IME_PREEDIT;
+	ie.code = 0;
+	egfx_surface_push_event(surf, &ie);
+}
+
+static void
+w32_ime_apply_spot_on_gui_thread (HWND hwnd, HWND root_hwnd,
+                                  LONG px_root, LONG py_root, LONG pw, LONG ph)
+{
+	/* Guard against synchronous WM_IME_NOTIFY(IMN_SETCOMPOSITIONWINDOW /
+	   IMN_SETCANDIDATEPOS) re-entry dispatched inside ImmSet* calls. */
+	static atomic_uint_least32_t s_applying_tid = 0;
+	uint32_t tid = (uint32_t) GetCurrentThreadId();
+	if (atomic_load_explicit(&s_applying_tid, memory_order_relaxed) == tid)
+		return;
+	atomic_store_explicit(&s_applying_tid, tid, memory_order_relaxed);
+
+	LONG px = px_root;
+	LONG py = py_root;
+	if (root_hwnd && root_hwnd != hwnd && IsWindow(root_hwnd)) {
+		POINT pt = { px, py };
+		MapWindowPoints(root_hwnd, hwnd, &pt, 1);
+		px = pt.x;
+		py = pt.y;
+	}
+	if (g_pImmGetContext && g_pImmReleaseContext) {
+		EGFX_HIMC himc = g_pImmGetContext(hwnd);
+		if (himc) {
+			if (g_pImmSetCompositionWindow) {
+				egfx_w32_compform_t cf;
+				memset(&cf, 0, sizeof cf);
+				cf.dwStyle = 0x0002; /* CFS_POINT */
+				cf.ptCurrentPos.x = px;
+				cf.ptCurrentPos.y = py;
+				g_pImmSetCompositionWindow(himc, &cf);
+			}
+			if (g_pImmSetCandidateWindow) {
+				for (DWORD idx = 0; idx < 4u; idx++) {
+					egfx_w32_candform_t cdf;
+					memset(&cdf, 0, sizeof cdf);
+					cdf.dwIndex = idx;
+					cdf.dwStyle = 0x0080; /* CFS_EXCLUDE */
+					cdf.ptCurrentPos.x = px;
+					cdf.ptCurrentPos.y = py + ph;
+					cdf.rcArea.left   = px;
+					cdf.rcArea.top    = py;
+					cdf.rcArea.right  = px + pw;
+					cdf.rcArea.bottom = py + ph;
+					if (!g_pImmSetCandidateWindow(himc, &cdf) && idx > 0u)
+						break;
+				}
+			}
+			g_pImmReleaseContext(hwnd, himc);
+		}
+	}
+	if (GetFocus() == hwnd)
+		SetCaretPos((int) px, (int) py);
+	atomic_store_explicit(&s_applying_tid, 0u, memory_order_relaxed);
+}
+
+static void
+w32_ime_push_compstr_on_gui_thread (HWND hwnd, egfx_surface_t *surf)
+{
+	if (!surf || !g_pImmGetContext || !g_pImmReleaseContext
+	    || !g_pImmGetCompositionStringW)
+		return;
+	EGFX_HIMC himc = g_pImmGetContext(hwnd);
+	if (!himc)
+		return;
+	LONG byte_len = g_pImmGetCompositionStringW(himc, EGFX_W32_GCS_COMPSTR, NULL, 0);
+	if (byte_len <= 0) {
+		g_pImmReleaseContext(hwnd, himc);
+		w32_ime_emit_clear(surf);
+		return;
+	}
+	size_t wcap = ((size_t) byte_len / sizeof(WCHAR)) + 1u;
+	WCHAR wstack[256];
+	WCHAR *wbuf = (wcap <= 256u) ? wstack : (WCHAR *) malloc(wcap * sizeof(WCHAR));
+	if (!wbuf) {
+		g_pImmReleaseContext(hwnd, himc);
+		return;
+	}
+	LONG got = g_pImmGetCompositionStringW(
+		himc, EGFX_W32_GCS_COMPSTR, wbuf, (DWORD) ((wcap - 1u) * sizeof(WCHAR)));
+	LONG cur_w = g_pImmGetCompositionStringW(himc, EGFX_W32_GCS_CURSORPOS, NULL, 0);
+	g_pImmReleaseContext(hwnd, himc);
+
+	if (got <= 0) {
+		if (wbuf != wstack)
+			free(wbuf);
+		w32_ime_emit_clear(surf);
+		return;
+	}
+	size_t nw = (size_t) got / sizeof(WCHAR);
+	wbuf[nw] = L'\0';
+	if (cur_w < 0 || (size_t) cur_w > nw)
+		cur_w = (LONG) nw;
+	uint32_t cur_chars = 0;
+	for (size_t i = 0; i < (size_t) cur_w; i++) {
+		WCHAR c = wbuf[i];
+		if (c >= 0xD800 && c <= 0xDBFF && i + 1u < (size_t) cur_w
+		    && wbuf[i + 1u] >= 0xDC00 && wbuf[i + 1u] <= 0xDFFF)
+			i++;
+		cur_chars++;
+	}
+	char u8stack[768];
+	int u8need = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int) nw, NULL, 0, NULL, NULL);
+	if (u8need <= 0) {
+		if (wbuf != wstack)
+			free(wbuf);
+		w32_ime_emit_clear(surf);
+		return;
+	}
+	char *u8 = ((size_t) u8need + 1u <= sizeof u8stack)
+		? u8stack : (char *) malloc((size_t) u8need + 1u);
+	if (u8) {
+		int written = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int) nw, u8, u8need, NULL, NULL);
+		if (written > 0) {
+			u8[written] = '\0';
+			w32_emit_utf8_chunks(surf, EGFX_EV_IME_PREEDIT, u8, 1u, 2u, cur_chars);
+		} else {
+			w32_ime_emit_clear(surf);
+		}
+		if (u8 != u8stack)
+			free(u8);
+	}
+	if (wbuf != wstack)
+		free(wbuf);
+}
+
+static LRESULT CALLBACK
+w32_emacs_ime_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+	WNDPROC orig = NULL;
+	HWND root_hwnd = hwnd;
+	egfx_surface_t *surf = NULL;
+	bool active = false;
+	bool was_composing = false;
+	LONG px = 0, py = 0, pw = 2, ph = 18;
+
+	EnterCriticalSection(&g_w32_ime_mu);
+	for (int i = 0; i < EGFX_W32_MAX_IME_SLOTS; i++) {
+		w32_ime_slot_t *s = &g_w32_ime_slots[i];
+		if (s->hwnd == hwnd) {
+			orig = s->orig_wndproc;
+			root_hwnd = s->root_hwnd ? s->root_hwnd : hwnd;
+			active = s->active;
+			was_composing = s->composing;
+			px = s->px; py = s->py; pw = s->pw; ph = s->ph;
+			if (msg == EGFX_W32_WM_IME_STARTCOMPOSITION && active)
+				s->composing = true;
+			else if (msg == EGFX_W32_WM_IME_ENDCOMPOSITION)
+				s->composing = false;
+			if ((active || was_composing) && s->surf
+			    && !atomic_load_explicit(&s->surf->destroyed, memory_order_acquire)) {
+				surf = s->surf;
+				egfx_surface_retain(surf);
+			}
+			if (msg == WM_NCDESTROY) {
+				s->hwnd = NULL;
+				s->root_hwnd = NULL;
+				s->orig_wndproc = NULL;
+				s->owner = NULL;
+				s->surf = NULL;
+				s->active = false;
+				s->composing = false;
+			}
+			break;
+		}
+	}
+	LeaveCriticalSection(&g_w32_ime_mu);
+
+	if (g_w32_ime_sync_msg != 0 && msg == g_w32_ime_sync_msg) {
+		if (wp == 1u) {
+			HWND root = GetAncestor(hwnd, GA_ROOT);
+			HWND top = (root && IsWindow(root)) ? root : hwnd;
+			if (GetForegroundWindow() != top)
+				SetForegroundWindow(top);
+			if (GetFocus() != hwnd)
+				SetFocus(hwnd);
+		}
+		if (active)
+			w32_ime_apply_spot_on_gui_thread(hwnd, root_hwnd, px, py, pw, ph);
+		if (surf)
+			egfx_surface_release(surf);
+		return 0;
+	}
+
+	if (!orig) {
+		if (surf)
+			egfx_surface_release(surf);
+		return DefWindowProcW(hwnd, msg, wp, lp);
+	}
+
+	switch (msg) {
+	case EGFX_W32_WM_IME_SETCONTEXT:
+		if (active) {
+			lp &= ~(LPARAM) EGFX_W32_ISC_SHOWUICOMPWIN;
+			LRESULT r = CallWindowProcW(orig, hwnd, msg, wp, lp);
+			w32_ime_apply_spot_on_gui_thread(hwnd, root_hwnd, px, py, pw, ph);
+			if (surf)
+				egfx_surface_release(surf);
+			return r;
+		}
+		break;
+
+	case EGFX_W32_WM_IME_REQUEST:
+		if (active && wp == EGFX_W32_IMR_QUERYCHARPOSITION && lp != 0) {
+			egfx_w32_imecharpos_t *cp = (egfx_w32_imecharpos_t *) lp;
+			if (cp->dwSize >= sizeof(*cp)) {
+				HWND base = (root_hwnd && IsWindow(root_hwnd)) ? root_hwnd : hwnd;
+				POINT spt = { px, py };
+				ClientToScreen(base, &spt);
+				RECT cr = { 0, 0, 0, 0 };
+				GetClientRect(base, &cr);
+				POINT tl = { cr.left, cr.top };
+				POINT br = { cr.right, cr.bottom };
+				ClientToScreen(base, &tl);
+				ClientToScreen(base, &br);
+				cp->pt = spt;
+				cp->cLineHeight = (UINT) ph;
+				cp->rcDocument.left   = tl.x;
+				cp->rcDocument.top    = tl.y;
+				cp->rcDocument.right  = br.x;
+				cp->rcDocument.bottom = br.y;
+				if (surf)
+					egfx_surface_release(surf);
+				return TRUE;
+			}
+		}
+		break;
+
+	case EGFX_W32_WM_IME_STARTCOMPOSITION:
+		if (active) {
+			w32_ime_apply_spot_on_gui_thread(hwnd, root_hwnd, px, py, pw, ph);
+			if (surf)
+				egfx_surface_release(surf);
+			/* Suppress Emacs's (8,0) cursor reset and DefWindowProcW's legacy
+			   white GDI preedit rectangle; preedit renders inline in GPU. */
+			return 0;
+		}
+		break;
+
+	case EGFX_W32_WM_IME_COMPOSITION:
+		if (active) {
+			w32_ime_apply_spot_on_gui_thread(hwnd, root_hwnd, px, py, pw, ph);
+			if ((lp & EGFX_W32_GCS_RESULTSTR) != 0) {
+				if ((lp & EGFX_W32_GCS_COMPSTR) == 0 && surf)
+					w32_ime_emit_clear(surf);
+				CallWindowProcW(orig, hwnd, msg, wp,
+				                (LPARAM) (lp & EGFX_W32_GCS_RESULTSTR));
+			}
+			if ((lp & EGFX_W32_GCS_COMPSTR) != 0 && surf)
+				w32_ime_push_compstr_on_gui_thread(hwnd, surf);
+			if (surf)
+				egfx_surface_release(surf);
+			return 0;
+		}
+		break;
+
+	case EGFX_W32_WM_IME_ENDCOMPOSITION:
+		if (active || was_composing) {
+			if (surf)
+				w32_ime_emit_clear(surf);
+		}
+		break;
+
+	case EGFX_W32_WM_IME_NOTIFY:
+		if (active && (wp == EGFX_W32_IMN_OPENCANDIDATE
+		               || wp == EGFX_W32_IMN_CHANGECANDIDATE))
+			w32_ime_apply_spot_on_gui_thread(hwnd, root_hwnd, px, py, pw, ph);
+		break;
+
+	default:
+		break;
+	}
+
+	if (surf)
+		egfx_surface_release(surf);
+	return CallWindowProcW(orig, hwnd, msg, wp, lp);
+}
+
+static w32_ime_slot_t *
+w32_ime_ensure_subclass_locked (HWND hwnd)
+{
+	if (!hwnd || !IsWindow(hwnd))
+		return NULL;
+	DWORD pid = 0;
+	GetWindowThreadProcessId(hwnd, &pid);
+	if (pid != GetCurrentProcessId())
+		return NULL;
+	int free_idx = -1;
+	for (int i = 0; i < EGFX_W32_MAX_IME_SLOTS; i++) {
+		if (g_w32_ime_slots[i].hwnd == hwnd)
+			return &g_w32_ime_slots[i];
+		if (free_idx < 0 && g_w32_ime_slots[i].hwnd == NULL)
+			free_idx = i;
+	}
+	if (free_idx < 0)
+		return NULL;
+	WNDPROC cur = (WNDPROC) GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+	if (!cur || cur == w32_emacs_ime_wndproc)
+		return NULL;
+	w32_ime_slot_t *s = &g_w32_ime_slots[free_idx];
+	memset(s, 0, sizeof *s);
+	s->hwnd = hwnd;
+	s->orig_wndproc = cur;
+	SetLastError(0);
+	LONG_PTR prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR) w32_emacs_ime_wndproc);
+	if (prev == 0 && GetLastError() != 0) {
+		memset(s, 0, sizeof *s);
+		return NULL;
+	}
+	if (prev != 0 && (WNDPROC) prev != cur && (WNDPROC) prev != w32_emacs_ime_wndproc)
+		s->orig_wndproc = (WNDPROC) prev;
+	return s;
+}
+
+static void
+w32_focus_emacs_parent (egfx_host_t *h, bool activate_window)
+{
+	if (!h || !h->parent_hwnd || !IsWindow(h->parent_hwnd))
+		return;
+	HWND target = h->parent_hwnd;
+	HWND root = GetAncestor(target, GA_ROOT);
+	HWND top = (root && IsWindow(root)) ? root : target;
+	DWORD target_tid = GetWindowThreadProcessId(target, NULL);
+	GUITHREADINFO gti;
+	memset(&gti, 0, sizeof gti);
+	gti.cbSize = sizeof gti;
+	HWND cur_foc = (target_tid && GetGUIThreadInfo(target_tid, &gti))
+		? gti.hwndFocus : GetFocus();
+	if ((!activate_window || GetForegroundWindow() == top) && cur_foc == target)
+		return;
+
+	w32_ime_ensure_init();
+	bool subclassed = false;
+	EnterCriticalSection(&g_w32_ime_mu);
+	if (w32_ime_ensure_subclass_locked(target))
+		subclassed = true;
+	LeaveCriticalSection(&g_w32_ime_mu);
+
+	if (subclassed && g_w32_ime_sync_msg != 0 && target_tid != GetCurrentThreadId()) {
+		if (activate_window && GetForegroundWindow() != top)
+			SetForegroundWindow(top);
+		SendNotifyMessageW(target, g_w32_ime_sync_msg, 1u, 0);
+		return;
+	}
+
+	if (activate_window && GetForegroundWindow() != top)
+		SetForegroundWindow(top);
+	DWORD cur_tid = GetCurrentThreadId();
+	bool attached = (target_tid != 0 && target_tid != cur_tid
+	                 && AttachThreadInput(cur_tid, target_tid, TRUE) != 0);
+	SetFocus(target);
+	if (attached)
+		AttachThreadInput(cur_tid, target_tid, FALSE);
+}
 
 void
 egfx_host_set_ime_spot (egfx_host_t *h, bool active,
                         double x, double y, double w, double h_px)
 {
-	if (!h || !active || !h->parent_hwnd || !IsWindow(h->parent_hwnd)
-	    || atomic_load_explicit(&h->destroyed, memory_order_acquire))
+	if (!h)
 		return;
-	static bool s_imm_loaded = false;
-	static EGFX_HIMC (WINAPI *pImmGetContext)(HWND) = NULL;
-	static BOOL (WINAPI *pImmReleaseContext)(HWND, EGFX_HIMC) = NULL;
-	static BOOL (WINAPI *pImmSetCompositionWindow)(EGFX_HIMC, const egfx_w32_compform_t *) = NULL;
-	static BOOL (WINAPI *pImmSetCandidateWindow)(EGFX_HIMC, const egfx_w32_candform_t *) = NULL;
-	if (!s_imm_loaded) {
-		s_imm_loaded = true;
-		HMODULE imm = LoadLibraryW(L"imm32.dll");
-		if (imm) {
-			pImmGetContext = (EGFX_HIMC (WINAPI *)(HWND))
-				(void *) GetProcAddress(imm, "ImmGetContext");
-			pImmReleaseContext = (BOOL (WINAPI *)(HWND, EGFX_HIMC))
-				(void *) GetProcAddress(imm, "ImmReleaseContext");
-			pImmSetCompositionWindow = (BOOL (WINAPI *)(EGFX_HIMC, const egfx_w32_compform_t *))
-				(void *) GetProcAddress(imm, "ImmSetCompositionWindow");
-			pImmSetCandidateWindow = (BOOL (WINAPI *)(EGFX_HIMC, const egfx_w32_candform_t *))
-				(void *) GetProcAddress(imm, "ImmSetCandidateWindow");
+	w32_ime_ensure_init();
+
+	if (!active || atomic_load_explicit(&h->destroyed, memory_order_acquire)
+	    || !h->parent_hwnd || !IsWindow(h->parent_hwnd)) {
+		egfx_surface_t *clear_surf = NULL;
+		EnterCriticalSection(&g_w32_ime_mu);
+		for (int i = 0; i < EGFX_W32_MAX_IME_SLOTS; i++) {
+			w32_ime_slot_t *s = &g_w32_ime_slots[i];
+			if (s->hwnd && s->owner == h) {
+				if (s->composing && !clear_surf && s->surf
+				    && !atomic_load_explicit(&s->surf->destroyed, memory_order_acquire)) {
+					clear_surf = s->surf;
+					egfx_surface_retain(clear_surf);
+				}
+				s->active = false;
+				s->composing = false;
+				s->owner = NULL;
+				s->surf = NULL;
+			}
 		}
-	}
-	if (!pImmGetContext || !pImmReleaseContext)
+		LeaveCriticalSection(&g_w32_ime_mu);
+		if (clear_surf) {
+			w32_ime_emit_clear(clear_surf);
+			egfx_surface_release(clear_surf);
+		}
 		return;
-	HWND root = GetAncestor(h->parent_hwnd, GA_ROOT);
-	HWND target = (root && IsWindow(root)) ? root : h->parent_hwnd;
+	}
+
+	HWND parent = h->parent_hwnd;
+	HWND root = GetAncestor(parent, GA_ROOT);
+	HWND top = (root && IsWindow(root)) ? root : parent;
 	double sx = h->fsm.scale_x > 0.0 ? h->fsm.scale_x : 1.0;
 	double sy = h->fsm.scale_y > 0.0 ? h->fsm.scale_y : 1.0;
 	LONG px = (LONG) llround(x * sx);
@@ -2046,31 +2542,45 @@ egfx_host_set_ime_spot (egfx_host_t *h, bool active,
 	LONG ph = (LONG) llround((h_px > 1.0 ? h_px : 18.0) * sy);
 	if (pw < 2) pw = 2;
 	if (ph < 12) ph = 12;
-	EGFX_HIMC himc = pImmGetContext(target);
-	if (!himc)
-		return;
-	if (pImmSetCompositionWindow) {
-		egfx_w32_compform_t cf;
-		memset(&cf, 0, sizeof cf);
-		cf.dwStyle = 0x0002; /* CFS_POINT */
-		cf.ptCurrentPos.x = px;
-		cf.ptCurrentPos.y = py;
-		pImmSetCompositionWindow(himc, &cf);
+
+	HWND targets[2] = { top, (parent != top) ? parent : NULL };
+	EnterCriticalSection(&g_w32_ime_mu);
+	for (int i = 0; i < EGFX_W32_MAX_IME_SLOTS; i++) {
+		w32_ime_slot_t *s = &g_w32_ime_slots[i];
+		if (s->hwnd && s->owner == h && s->hwnd != targets[0] && s->hwnd != targets[1]) {
+			s->active = false;
+			s->composing = false;
+			s->owner = NULL;
+			s->surf = NULL;
+		}
 	}
-	if (pImmSetCandidateWindow) {
-		egfx_w32_candform_t cdf;
-		memset(&cdf, 0, sizeof cdf);
-		cdf.dwIndex = 0;
-		cdf.dwStyle = 0x0080; /* CFS_EXCLUDE */
-		cdf.ptCurrentPos.x = px;
-		cdf.ptCurrentPos.y = py + ph;
-		cdf.rcArea.left   = px;
-		cdf.rcArea.top    = py;
-		cdf.rcArea.right  = px + pw;
-		cdf.rcArea.bottom = py + ph;
-		pImmSetCandidateWindow(himc, &cdf);
+	for (int t = 0; t < 2; t++) {
+		if (!targets[t])
+			continue;
+		w32_ime_slot_t *s = w32_ime_ensure_subclass_locked(targets[t]);
+		if (s) {
+			s->root_hwnd = top;
+			s->owner = h;
+			s->surf = h->surf;
+			s->active = true;
+			s->px = px;
+			s->py = py;
+			s->pw = pw;
+			s->ph = ph;
+		}
 	}
-	pImmReleaseContext(target, himc);
+	LeaveCriticalSection(&g_w32_ime_mu);
+
+	for (int t = 0; t < 2; t++) {
+		HWND th = targets[t];
+		if (!th)
+			continue;
+		DWORD tid = GetWindowThreadProcessId(th, NULL);
+		if (tid == GetCurrentThreadId())
+			w32_ime_apply_spot_on_gui_thread(th, top, px, py, pw, ph);
+		else if (g_w32_ime_sync_msg != 0)
+			SendNotifyMessageW(th, g_w32_ime_sync_msg, 0, 0);
+	}
 }
 
 void
