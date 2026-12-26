@@ -16,6 +16,8 @@ import { createInterface } from 'node:readline';
 import zlib from 'node:zlib';
 
 const BASE_URL = process.env.NETEASE_API_BASE_URL || 'https://music.163.com';
+const EAPI_BASE_URL = process.env.NETEASE_API_BASE_URL || 'https://interfacepc.music.163.com';
+const EAPI_KEY = 'e82ckenh8dichen8';
 const NONCE = '0CoJUm6Qyw8W8jud';
 const IV = '0102030405060708';
 const PUBKEY = '010001';
@@ -23,6 +25,18 @@ const MODULUS =
   '00e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7b725152b3ab17a876aea8a5aa76d2e417629ec4ee341f56135fccf695280104e0312ecbda92557c93870114af6c9d05c4f7f0c3685b7a46bee255932575cce10b424d813cfe4875d3e82047b97ddef52741d546b8e289dc6935b3ece0462db0a22b8e7';
 const UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0';
+const MAC_UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+const WORKER_DEVICE_ID = crypto.randomBytes(26).toString('hex').toUpperCase();
+const WORKER_BUILDVER = String(Math.floor(Date.now() / 1000));
+const WEB_SYNTH_COOKIE_KEYS = new Set([
+  'WEVNSM',
+  'WNMCID',
+  '_ntes_nuid',
+  '_ntes_nnid',
+  'ntes_kaola_ad',
+  '__remember_me',
+]);
 const GUEST_BASE_COOKIE = (() => {
   const alpha = 'abcdefghijklmnopqrstuvwxyz';
   const rb = crypto.randomBytes(6);
@@ -30,7 +44,6 @@ const GUEST_BASE_COOKIE = (() => {
   for (let i = 0; i < 6; i++) wnmcPrefix += alpha[rb[i] % alpha.length];
   const now = String(Date.now());
   const nuid = crypto.randomBytes(16).toString('hex');
-  const nmtid = crypto.randomBytes(16).toString('hex');
   return [
     'os=pc',
     'appver=3.1.17.204416',
@@ -42,10 +55,10 @@ const GUEST_BASE_COOKIE = (() => {
     `WNMCID=${wnmcPrefix}.${now}.01.0`,
     `_ntes_nuid=${nuid}`,
     `_ntes_nnid=${nuid},${now}`,
-    `NMTID=${nmtid}`,
   ].join('; ');
 })();
 const RISK_CODES = new Set([8860, -462, 8821]);
+const CREDENTIAL_ERROR_CODES = new Set([501, 502, 503]);
 
 // CLI args: node netease-worker.mjs [--quit-mpv] [--state-dir DIR] [--mpv-sock PATH] [--mpv-bin BIN]
 let defaultStateDir = path.join(os.homedir(), '.emacs.d', 'egaf-ncm');
@@ -136,6 +149,24 @@ function absorbSetCookies(setCookies) {
     if (kv.includes('=')) firstPairs.push(kv);
   }
   sessionJar = mergeCookieStrings(sessionJar, firstPairs.join('; '));
+  return gotMusicU;
+}
+
+function absorbBodyCookie(rawCookie, skipJar = false) {
+  if (!rawCookie || typeof rawCookie !== 'string') return false;
+  let gotMusicU = false;
+  const cleaned = rawCookie.replace(/;;+/g, ';');
+  for (const seg of cleaned.split(/;\s*/)) {
+    const idx = seg.indexOf('=');
+    if (idx > 0) {
+      const k = seg.slice(0, idx).trim();
+      const v = seg.slice(idx + 1).trim();
+      if (k === 'MUSIC_U' && v.length > 2) gotMusicU = true;
+    }
+  }
+  if (!skipJar) {
+    sessionJar = mergeCookieStrings(sessionJar, cleaned);
+  }
   return gotMusicU;
 }
 
@@ -287,6 +318,19 @@ function weapi(data, cookie) {
   };
 }
 
+function eapi(uri, data) {
+  const text = JSON.stringify(data);
+  const message = `nobody${uri}use${text}md5forencrypt`;
+  const digest = crypto.createHash('md5').update(message).digest('hex');
+  const plain = `${uri}-36cd479b6b5-${text}-36cd479b6b5-${digest}`;
+  const cipher = crypto.createCipheriv('aes-128-ecb', Buffer.from(EAPI_KEY), null);
+  return {
+    params: Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()])
+      .toString('hex')
+      .toUpperCase(),
+  };
+}
+
 function extractSetCookies(headers) {
   if (typeof headers.getSetCookie === 'function') {
     return headers.getSetCookie();
@@ -298,20 +342,22 @@ function extractSetCookies(headers) {
 
 async function httpPost(url, bodyObj, cookie, opts = {}) {
   const skipJar = Boolean(opts.skipSessionJar);
-  const effCookie = effectiveCookie(cookie, skipJar);
+  const effCookie = opts.rawCookieHeader !== undefined
+    ? opts.rawCookieHeader
+    : effectiveCookie(cookie, skipJar);
   const res = await fetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
-      Referer: 'https://music.163.com/',
-      'User-Agent': UA,
+      ...(opts.omitReferer ? {} : { Referer: 'https://music.163.com/' }),
+      'User-Agent': opts.userAgent || UA,
       ...(effCookie ? { Cookie: effCookie } : {}),
     },
     body: new URLSearchParams(bodyObj).toString(),
     signal: AbortSignal.timeout(opts.timeoutMs || 25_000),
   });
   const setCookies = extractSetCookies(res.headers);
-  const gotMusicU = skipJar
+  let gotMusicU = skipJar
     ? setCookies.some((raw) => {
         const kv = String(raw).split(';')[0].trim();
         return kv.startsWith('MUSIC_U=') && kv.length > 10;
@@ -325,6 +371,9 @@ async function httpPost(url, bodyObj, cookie, opts = {}) {
     throw new Error(`Invalid JSON (HTTP ${res.status}): ${text.slice(0, 120)}`);
   }
   if (parsed && typeof parsed === 'object') {
+    if (typeof parsed.cookie === 'string' && absorbBodyCookie(parsed.cookie, skipJar)) {
+      gotMusicU = true;
+    }
     Object.defineProperty(parsed, '__gotMusicU', { value: gotMusicU, enumerable: false });
   }
   return parsed;
@@ -335,6 +384,49 @@ const weapiPost = (ep, data, cookie, opts) => {
   const csrf = encodeURIComponent(cookieValue(eff, '__csrf'));
   const url = `${BASE_URL}/weapi/${ep}${csrf ? `?csrf_token=${csrf}` : ''}`;
   return httpPost(url, weapi(data || {}, eff), cookie, opts);
+};
+
+const eapiPost = (ep, data, cookie, opts) => {
+  const skipJar = Boolean(opts && opts.skipSessionJar);
+  const cleanPath = String(ep).replace(/^\/?(?:eapi|api)\//, '');
+  const uri = `/api/${cleanPath}`;
+  const jarSource = skipJar ? String(cookie || '') : mergeCookieStrings(sessionJar, cookie);
+  const header = {
+    osver: '15.5',
+    deviceId: cookieValue(jarSource, 'deviceId') || WORKER_DEVICE_ID,
+    os: 'osx',
+    appver: '3.1.10.5100',
+    versioncode: '140',
+    mobilename: '',
+    buildver: cookieValue(jarSource, 'buildver') || WORKER_BUILDVER,
+    resolution: '1920x1080',
+    __csrf: cookieValue(jarSource, '__csrf'),
+    channel: 'netease',
+    requestId: `${Date.now()}_${String(Math.floor(Math.random() * 1000)).padStart(4, '0')}`,
+  };
+  const musicU = cookieValue(jarSource, 'MUSIC_U');
+  if (musicU) header.MUSIC_U = musicU;
+  const nmtid = cookieValue(jarSource, 'NMTID');
+  if (nmtid) header.NMTID = nmtid;
+  const headerCookies = Object.entries(header).map(
+    ([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`
+  );
+  for (const seg of String(jarSource).split(/;\s*/)) {
+    const idx = seg.indexOf('=');
+    if (idx > 0) {
+      const k = seg.slice(0, idx).trim();
+      if (k && !(k in header) && !WEB_SYNTH_COOKIE_KEYS.has(k)) {
+        headerCookies.push(seg);
+      }
+    }
+  }
+  const url = `${EAPI_BASE_URL}/eapi/${cleanPath}`;
+  return httpPost(
+    url,
+    eapi(uri, { ...(data || {}), e_r: false, header }),
+    cookie,
+    { ...opts, rawCookieHeader: headerCookies.join('; '), userAgent: MAC_UA, omitReferer: true }
+  );
 };
 
 const plainPost = (ep, data, cookie, opts) =>
@@ -1850,12 +1942,20 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
   if (cmd === 'sms-send') {
     clearAuthFromSessionJar();
     const phone = normalizePhone(rest[0]);
-    const j = await weapiPost(
-      'sms/captcha/sent',
-      { cellphone: phone, ctcode: '86', secrete: 'music_middleuser_pclogin' },
+    let j = await eapiPost(
+      'middle/captcha/sent/v1',
+      { cellphone: phone, ctcode: '86', secrete: 'music_middleuser_pclogin', scene: '0' },
       ''
     );
-    if (j.code !== 200) {
+    if (Number(j.code) !== 200 && Number(j.code) !== 400 && Number(j.code) !== 405) {
+      const j2 = await weapiPost(
+        'sms/captcha/sent',
+        { cellphone: phone, ctcode: '86', secrete: 'music_middleuser_pclogin' },
+        ''
+      );
+      if (Number(j2.code) === 200) j = j2;
+    }
+    if (Number(j.code) !== 200) {
       throw new Error(j.message || j.msg || `发送验证码失败 (code=${j.code})`);
     }
     return { sent: true };
@@ -1871,19 +1971,24 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
       countrycode: '86',
       captcha,
       remember: 'true',
+      rememberLogin: 'true',
       secureCaptcha: '',
     };
-    let j = await weapiPost('w/login/cellphone', payload, '');
-    let gotMusicU = Boolean(j.code === 200 && j.__gotMusicU);
-    if (!gotMusicU && RISK_CODES.has(Number(j.code))) {
-      await weapiPost('login/cellphone/twice/used/confirm', {}, '');
+    let j = await eapiPost('w/login/cellphone', payload, '');
+    let gotMusicU = Boolean(Number(j.code) === 200 && j.__gotMusicU);
+    if (!gotMusicU && !CREDENTIAL_ERROR_CODES.has(Number(j.code)) && !RISK_CODES.has(Number(j.code))) {
       j = await weapiPost('w/login/cellphone', payload, '');
-      gotMusicU = Boolean(j.code === 200 && j.__gotMusicU);
+      gotMusicU = Boolean(Number(j.code) === 200 && j.__gotMusicU);
+    }
+    if (!gotMusicU && RISK_CODES.has(Number(j.code))) {
+      await eapiPost('login/cellphone/twice/used/confirm', {}, '');
+      j = await eapiPost('w/login/cellphone', payload, '');
+      gotMusicU = Boolean(Number(j.code) === 200 && j.__gotMusicU);
     }
     if (!gotMusicU) {
       const msg = j.message || j.msg || `code=${j.code}`;
       const riskHint = RISK_CODES.has(Number(j.code))
-        ? '（触发网易云异地/网页风控，可切换到「Cookie 直连」粘贴 MUSIC_U 登录）'
+        ? '（触发网易云异地/账号风控，可切换到「Cookie 直连」粘贴 MUSIC_U 登录）'
         : '';
       throw new Error(`${msg}${riskHint}`);
     }
@@ -1897,7 +2002,10 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
   if (cmd === 'qr-start') {
     clearAuthFromSessionJar();
     const pngOut = String(rest[0] || '').trim();
-    const j = await weapiPost('login/qrcode/unikey', { type: 1, header: {} }, '');
+    let j = await eapiPost('login/qrcode/unikey', { type: 3 }, '');
+    if (!j.unikey && Number(j.code) === 404) {
+      j = await weapiPost('login/qrcode/unikey', { type: 1, header: {} }, '');
+    }
     if (!j.unikey) throw new Error('未能获取登录二维码 key');
     const url = `https://music.163.com/login?codekey=${j.unikey}`;
     if (pngOut) {
@@ -1908,7 +2016,10 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
   }
   if (cmd === 'qr-check') {
     const key = String(rest[0] || '').trim();
-    const j = await weapiPost('login/qrcode/client/login', { key, type: 1 }, '');
+    let j = await eapiPost('login/qrcode/client/login', { key, type: 3 }, '');
+    if (Number(j.code) === 404) {
+      j = await weapiPost('login/qrcode/client/login', { key, type: 1 }, '');
+    }
     const code = Number(j.code);
     if (code === 800) return { state: 'expired', code, message: j.message || '二维码已过期' };
     if (code === 801) return { state: 'waiting', code, message: j.message || '等待扫码' };
