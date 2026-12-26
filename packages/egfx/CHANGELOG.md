@@ -2,6 +2,12 @@
 
 All notable changes to `egfx` are documented in this file.
 
+## [0.2.22] - 2026-12-26
+
+### Fixed
+
+- **Windows 11 & macOS `:key-mode 'emacs` IME candidate tracking, click-to-focus & live preedit**: Subclass the owning Emacs frame `HWND` on GNU Emacs's Win32 GUI message thread in `native/core/egfx_host_win32.c` to synchronize `ImmSetCompositionWindow`, `ImmSetCandidateWindow` (`CFS_EXCLUDE`), `SetCaretPos`, and TSF `WM_IME_REQUEST` (`IMR_QUERYCHARPOSITION`) at the GPU caret spot (preventing `w32_wnd_proc` resets to `(8, 0)` and suppressing the legacy white GDI composition rectangle), stream `GCS_COMPSTR` updates via `EGFX_EV_IME_PREEDIT`, return `MA_ACTIVATE` and restore Emacs parent keyboard/IME focus on canvas mouse clicks, and honor `ime_spot_active` plus `setMarkedText:` / `unmarkText` / `insertText:` preedit forwarding on `EmacsView` in `native/core/egfx_host_macos.m`.
+
 ## [0.2.21] - 2026-12-26
 
 ### Fixed
