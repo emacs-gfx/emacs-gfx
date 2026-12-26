@@ -12,40 +12,40 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-darwin-arm64.dylib"
           ],
-          "sha256": "b93b0be6376397e257da0b1954cd0c75ffda18a7b25f7cad430853570515f6f1",
-          "size": 6014792
+          "sha256": "57a37156f9ab62070c980c7948ae657298e2e70d71033712c7855ea4096d8964",
+          "size": 5980376
         },
         "darwin-x86_64": {
           "file": "egfx-bevy-native-v1-darwin-x86_64.dylib",
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-darwin-x86_64.dylib"
           ],
-          "sha256": "9f7642547f610ac736ad2a4be91e5391529957d1ce0ed738a88350934d883c29",
-          "size": 5963392
+          "sha256": "30cf08b284a8f567561e52a0f03dbbfd2bdf74ed0e66b614812f42e5807fcbc2",
+          "size": 6005392
         },
         "linux-arm64": {
           "file": "egfx-bevy-native-v1-linux-arm64.so",
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-linux-arm64.so"
           ],
-          "sha256": "99e8224c91e723823ae34271cf96504dae7e82b941c576d2c53bef8ec6fac560",
-          "size": 11071992
+          "sha256": "78488f69297877b18a32c33ec20278ef5970185186bebf3fe4a7d938b880d201",
+          "size": 10896696
         },
         "linux-x86_64": {
           "file": "egfx-bevy-native-v1-linux-x86_64.so",
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-linux-x86_64.so"
           ],
-          "sha256": "53662c21f83e549f6da53df0fded7fc85e949e5027f50c4afb25403e223efe8c",
-          "size": 10865560
+          "sha256": "55fbd21972c65519ac667b9044846966ffe621f521692afebc893d54e0945421",
+          "size": 10550624
         },
         "windows-x86_64": {
           "file": "egfx-bevy-native-v1-windows-x86_64.dll",
           "urls": [
             "https://github.com/emacs-gfx/egfx-games/releases/download/native-v1/egfx-bevy-native-v1-windows-x86_64.dll"
           ],
-          "sha256": "de6716d109528de1eabbabd99b126f9b4a5226a35ac56dbf2494ebdb7052d1f1",
-          "size": 11454354
+          "sha256": "03efc6fd60f36eafcf048281cfb84a50e5fbedac59e32e9a78741bf60c4d5e09",
+          "size": 10934747
         }
       }
     }

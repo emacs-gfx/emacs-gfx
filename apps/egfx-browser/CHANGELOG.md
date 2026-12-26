@@ -4,6 +4,15 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.22] - 2026-12-26
+
+### Added
+
+- **Page Memory SPA lifecycle, prose-ratio login-wall gate, manual indexing & Hub recovery**: Trigger settled `Page Memory` auto-indexing across non-scroll-spy same-origin SPA `history.pushState` transitions (`#39`), allow documentation pages with `>= 420` characters of non-form prose despite navigation-bar password inputs (`#47`), add interactive `egfx-browser-memory-index-page` (`M +`, `#49`), add a Browser Hub `Memory` offline `Start Daemon` CTA (`#46`), and report `memory_docs`, `memory_urls`, symlink-resolved `store_dir`, and per-tab ingest status in `egfx-browser-server-status` and `egfx-browser-doctor` (`#48`).
+- **Canonical `mesh://<host>/<path>` logical URIs & Python 3.8 stdlib remote static mounts**: Add zero-dependency `StaticMountPool` (`static.mount`) to `peer_agent.py` v2.4.0 for Rust-less remote nodes (`emacs-gfx#19`), fix Rust `remote.open_file` tab creation and tunnel forwarding, and preserve canonical `mesh://<host>/<path>` logical URIs across bookmarks (`b`), `bookmark.el`, Org links, `copy-url`, relative link clicks, and Schema v4 session snapshots (`emacs-gfx#20`).
+- **Declarative Tier-2 per-site User-Agent & auto-passthrough policies**: Add `egfx-browser-site-rules` and SQLite `site_prefs` persistence for per-origin User-Agent overrides (`egfx-browser-set-site-user-agent`, `A U`, `#38`) and per-origin automatic `PASS` mode (`egfx-browser-site-passthrough-toggle`, `C-u C-z`, `#42`).
+- **Event-driven cross-focus selection persistence, `z H`/`z L`, link copy, semantic block Hints & selection action hook**: Hold web selections across unfocused `blur` until the next pointer down or clear (`#45`), add `egfx-browser-scroll-left-max` (`z H`) and `egfx-browser-scroll-right-max` (`z L`, `#52`), add `egfx-browser-copy-markdown-link` (`y M`) and `egfx-browser-copy-org-link` (`y O`, `#51`), add `egfx-browser-hint-copy-table` (`y T`) and `egfx-browser-hint-copy-element` (`y p`, `C-u` for Org, `#41`), and expose `egfx-browser-with-selection`, `egfx-browser-selection-actions`, and `egfx-browser-selection-act` (`y a`, `#43`).
+
 ## [0.8.21] - 2026-12-24
 
 ### Fixed

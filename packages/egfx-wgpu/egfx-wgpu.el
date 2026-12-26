@@ -3,8 +3,8 @@
 ;; Copyright (C) 2026 ETAF contributors
 
 ;; Author: ETAF contributors
-;; Version: 0.1.24
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.18"))
+;; Version: 0.1.25
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.21"))
 ;; Keywords: multimedia, graphics, gpu, tools
 ;; URL: https://github.com/emacs-gfx/egfx-wgpu
 

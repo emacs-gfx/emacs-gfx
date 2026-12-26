@@ -12,40 +12,40 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-darwin-arm64.dylib"
           ],
-          "sha256": "f8ea84f950c974eeb03798a80a6fc568b899064103098cd159e68b83dbcaace7",
-          "size": 7437736
+          "sha256": "ecf6f7166b416f2e028c9f6e3678aed11686fd2f149ceecc8adf370ac763e1b7",
+          "size": 7436344
         },
         "darwin-x86_64": {
           "file": "egfx-wgpu-native-v2-darwin-x86_64.dylib",
           "urls": [
             "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-darwin-x86_64.dylib"
           ],
-          "sha256": "4c375e4469635707a20e5ab87acdeca8d41ef8a465cab63aabba2e4be0c6044e",
-          "size": 7285536
+          "sha256": "772af4f6adb7307dd0d5bac8864c16b1eb80f062e3b25b97da1ad5b3d091b5b1",
+          "size": 7343360
         },
         "linux-arm64": {
           "file": "egfx-wgpu-native-v2-linux-arm64.so",
           "urls": [
             "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-linux-arm64.so"
           ],
-          "sha256": "0dee330d03e78b7bfefdde0cde231a8bc343b79f5ad98cb4a8d087f6dac6eecf",
-          "size": 15300984
+          "sha256": "df86010254394b51a0e35c1f5b913785cb843dd8650f4d3799a8901f39733a8d",
+          "size": 15256128
         },
         "linux-x86_64": {
           "file": "egfx-wgpu-native-v2-linux-x86_64.so",
           "urls": [
             "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-linux-x86_64.so"
           ],
-          "sha256": "bff9a081ba05f67f80ebc5812ae2c812823d37305f9174197711dc1d0a54e2c2",
-          "size": 14734136
+          "sha256": "cbde6d385416ea7e27849d3f2c75c896290c969abaf71908650c09276768a08f",
+          "size": 14595664
         },
         "windows-x86_64": {
           "file": "egfx-wgpu-native-v2-windows-x86_64.dll",
           "urls": [
             "https://github.com/emacs-gfx/egfx-wgpu/releases/download/native-v2/egfx-wgpu-native-v2-windows-x86_64.dll"
           ],
-          "sha256": "7c2ffcbdeb91a19d3568c9439dfc91265d16658185cccb08853f2b40b608ae6b",
-          "size": 15330475
+          "sha256": "7ffaa6c30fa2fc61871f91b817ae5640178895d136be540dd7190e871eee4981",
+          "size": 15013298
         }
       }
     }

@@ -2,6 +2,12 @@
 
 All notable changes to `egfx` are documented in this file.
 
+## [0.2.21] - 2026-12-26
+
+### Fixed
+
+- **macOS AppKit Z-stacked `NSTrackingArea` occlusion & cursor ownership**: Enforce topmost-Z active `EgfxClipView` ownership (`egfx_macos_top_active_clip`) and non-destructive subtree `NSTrackingArea` pause/resume (`egfx_macos_reconcile_window_tracking` / `egfx_macos_reconcile_pointer_tracking`) in `native/core/egfx_host_macos.m` so background Z-stacked containers (such as `:z-index -10` pre-warmed spare `WKWebView`s or tabs beneath transition covers and floating drawers) never receive concurrent `mouseMoved:` events or contend over `NSCursor`.
+
 ## [0.2.20] - 2026-12-24
 
 ### Added
