@@ -62,7 +62,8 @@
                   (unselectable . "foo()\nbar()")
                   (button . "echo hello")
                   (cm . "let q = 0;\nq += 1;"))))
-          (should (eql (funcall get 'version) 3))
+          (should (eql (funcall get 'version)
+                       (egfx-browser--asset-version "clip-engine")))
           ;; One preserved entry per case: the rouge gutter pre is not one.
           (should (eql (funcall get 'preservedCount) (length expected)))
           (pcase-dolist (`(,case . ,text) expected)

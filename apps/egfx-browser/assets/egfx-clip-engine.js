@@ -267,6 +267,212 @@
 
   var CLUTTER_IMAGE_WRAPPER_RE = /(?:^|[\s_-])(?:ad|ads|advert|advertisement|sponsor|sponsored|promo|promotion|newsletter|subscribe|signup|sidebar|related|recommend|recommended|trending|popular|share|social|author|avatar|byline|profile|comment|comments|cta|banner|outbrain|taboola|cookie|consent|popup|modal|toast|nav|menu|footer|header)(?:$|[\s_-])/i;
   var IMAGE_URL_RE = /\.(?:png|jpe?g|gif|webp|avif|svg|bmp|ico)(?:[?#].*)?$/i;
+  var FOUC_EXCLUDED_ANCESTOR_SEL = 'nav,header,footer,aside,dialog,form,[role="dialog"],[role="menu"],[role="navigation"],[role="complementary"],[aria-modal="true"]';
+  var METADATA_CLUTTER_ANCESTOR_SEL = [
+    'aside', 'nav', 'footer', 'cite',
+    '[role="complementary"]', '[role="navigation"]', '[role="contentinfo"]',
+    '.related', '.recommend', '.recommended', '.more-stories', '.read-next',
+    '[class*="related-"]', '[class*="-related"]', '[class*="recommend"]', '[id*="related"]',
+    '.comments', '#comments', '.comment-list', '[class*="comment-"]', '[id*="comment"]',
+    '.footnotes', '#footnotes', '.endnotes', '.references', '#references', '.bibliography', '.reflist',
+    '[class*="footnote"]', '[id^="fn"]', '[id^="cite_note"]'
+  ].join(',');
+
+  function measureProseChars(rootEl) {
+    if (!rootEl || !rootEl.cloneNode) return 0;
+    var cl = rootEl.cloneNode(true);
+    if (cl.querySelectorAll) {
+      var junk = cl.querySelectorAll('script,style,noscript,template,svg,button,nav,header,footer,aside,dialog,form');
+      for (var i = 0; i < junk.length; i++) {
+        if (junk[i].parentNode) junk[i].parentNode.removeChild(junk[i]);
+      }
+    }
+    return ((cl.textContent || '').replace(/\s+/g, ' ').trim()).length;
+  }
+
+  function promoteAriaTables(container, doc, getCSFn) {
+    if (!container || !container.querySelectorAll) return;
+    var ownerDoc = doc || container.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    if (!ownerDoc) return;
+    var found = [];
+    if (container.nodeType === 1) {
+      var selfRole = (container.getAttribute('role') || '').trim().toLowerCase();
+      if (container.tagName !== 'TABLE' && (selfRole === 'table' || selfRole === 'grid')) {
+        found.push(container);
+      }
+    }
+    var sub = container.querySelectorAll('[role="table"], [role="grid"]');
+    for (var fi = 0; fi < sub.length; fi++) found.push(sub[fi]);
+    if (!found.length) return;
+
+    function closestTableOwner(node, target) {
+      var p = node.parentElement;
+      while (p) {
+        if (p === target) return target;
+        var pr = (p.getAttribute('role') || '').trim().toLowerCase();
+        if (p.tagName === 'TABLE' || pr === 'table' || pr === 'grid') return p;
+        if (p === container) break;
+        p = p.parentElement;
+      }
+      return null;
+    }
+
+    function closestRowOwner(node, targetRow, stopAt) {
+      var p = node.parentElement;
+      while (p && p !== stopAt) {
+        if (p === targetRow) return targetRow;
+        var pr = (p.getAttribute('role') || '').trim().toLowerCase();
+        if (p.tagName === 'TR' || pr === 'row') return p;
+        p = p.parentElement;
+      }
+      return null;
+    }
+
+    for (var ti = found.length - 1; ti >= 0; ti--) {
+      var cand = found[ti];
+      if (!cand || cand.tagName === 'TABLE' || !cand.parentNode) continue;
+      if (cand.closest && cand.closest('nav,[role="menu"],[role="listbox"],[role="combobox"]')) continue;
+      if (cand.querySelector('input:not([type="checkbox"]):not([type="hidden"]),textarea,select,[contenteditable="true"]')) {
+        continue;
+      }
+
+      var rawRows = cand.querySelectorAll('[role="row"]');
+      var rows = [];
+      var maxCols = 0;
+      var multiColRows = 0;
+      var buttonOnlyCells = 0;
+      var totalDataCells = 0;
+
+      for (var ri = 0; ri < rawRows.length; ri++) {
+        var rEl = rawRows[ri];
+        if (rEl.hasAttribute('hidden') || rEl.getAttribute('aria-hidden') === 'true') continue;
+        if (closestTableOwner(rEl, cand) !== cand) continue;
+        var rawCells = rEl.querySelectorAll('[role="columnheader"],[role="rowheader"],[role="cell"],[role="gridcell"]');
+        var cells = [];
+        var colSum = 0;
+        var allColHeaders = true;
+        for (var ci = 0; ci < rawCells.length; ci++) {
+          var cEl = rawCells[ci];
+          if (cEl.hasAttribute('hidden') || cEl.getAttribute('aria-hidden') === 'true') continue;
+          if (closestRowOwner(cEl, rEl, cand) !== rEl) continue;
+          var cRole = (cEl.getAttribute('role') || '').trim().toLowerCase();
+          if (cRole !== 'columnheader') allColHeaders = false;
+          var span = parseInt(cEl.getAttribute('aria-colspan') || cEl.getAttribute('colspan') || '1', 10);
+          if (!span || span < 1) span = 1;
+          if (span > 64) span = 64;
+          colSum += span;
+          if (cRole !== 'columnheader') {
+            totalDataCells++;
+            var cTxt = (cEl.textContent || '').replace(/\s+/g, ' ').trim();
+            if (cEl.querySelector('button') && /^\d{1,2}$/.test(cTxt)) {
+              buttonOnlyCells++;
+            }
+          }
+          cells.push({ el: cEl, role: cRole, colspan: span });
+        }
+        if (!cells.length) continue;
+        if (colSum > maxCols) maxCols = colSum;
+        if (colSum >= 2) multiColRows++;
+        rows.push({ el: rEl, cells: cells, allColHeaders: allColHeaders });
+      }
+
+      if (rows.length < 2 || maxCols < 2 || multiColRows < 2) continue;
+      // Reject ARIA calendar datepicker grids (cells are clickable day-number buttons)
+      if (totalDataCells >= 7 && buttonOnlyCells / totalDataCells > 0.7) continue;
+
+      var tbl = ownerDoc.createElement('table');
+      tbl.setAttribute('data-egfx-aria-table', '1');
+
+      var capNodes = cand.querySelectorAll('[role="caption"]');
+      for (var k = 0; k < capNodes.length; k++) {
+        if (closestTableOwner(capNodes[k], cand) === cand) {
+          var capTxt = (capNodes[k].textContent || '').replace(/\s+/g, ' ').trim();
+          if (capTxt) {
+            var capOut = ownerDoc.createElement('caption');
+            capOut.textContent = capTxt;
+            tbl.appendChild(capOut);
+          }
+          break;
+        }
+      }
+
+      var headerEnd = 0;
+      while (headerEnd < rows.length && rows[headerEnd].allColHeaders) {
+        headerEnd++;
+      }
+      if (headerEnd === rows.length) headerEnd = 1;
+
+      var thead = headerEnd > 0 ? ownerDoc.createElement('thead') : null;
+      var tbody = ownerDoc.createElement('tbody');
+
+      for (var rIdx = 0; rIdx < rows.length; rIdx++) {
+        var rInfo = rows[rIdx];
+        var tr = ownerDoc.createElement('tr');
+        for (var cIdx = 0; cIdx < rInfo.cells.length; cIdx++) {
+          var cInfo = rInfo.cells[cIdx];
+          var srcCell = cInfo.el;
+          var isHdr = (cInfo.role === 'columnheader' || cInfo.role === 'rowheader');
+          var outCell = ownerDoc.createElement(isHdr ? 'th' : 'td');
+          if (cInfo.role === 'columnheader') outCell.setAttribute('scope', 'col');
+          else if (cInfo.role === 'rowheader') outCell.setAttribute('scope', 'row');
+
+          if (cInfo.colspan > 1) outCell.setAttribute('colspan', String(cInfo.colspan));
+          var rSpan = parseInt(srcCell.getAttribute('aria-rowspan') || srcCell.getAttribute('rowspan') || '1', 10);
+          if (rSpan > 1 && rSpan <= 256) outCell.setAttribute('rowspan', String(rSpan));
+
+          var align = (srcCell.getAttribute('align') || '').toLowerCase().trim();
+          if (!align && srcCell.style && srcCell.style.textAlign) {
+            align = String(srcCell.style.textAlign).toLowerCase().trim();
+          }
+          if (!align && getCSFn) {
+            var ccs = getCSFn(srcCell);
+            var cta = ccs && ccs.textAlign ? String(ccs.textAlign).toLowerCase().trim() : '';
+            if (cta === 'center' || cta === 'right') align = cta;
+          }
+          if (align === 'left' || align === 'center' || align === 'right') {
+            outCell.setAttribute('align', align);
+          }
+
+          for (var chIdx = 0; chIdx < srcCell.childNodes.length; chIdx++) {
+            outCell.appendChild(srcCell.childNodes[chIdx].cloneNode(true));
+          }
+          // Unwrap sortable header <button> labels so downstream serializers don't drop header text
+          if (isHdr && outCell.querySelectorAll) {
+            var btns = outCell.querySelectorAll('button');
+            for (var bi = 0; bi < btns.length; bi++) {
+              var btn = btns[bi];
+              if (!btn.parentNode) continue;
+              var spanWrap = ownerDoc.createElement('span');
+              while (btn.firstChild) spanWrap.appendChild(btn.firstChild);
+              btn.parentNode.replaceChild(spanWrap, btn);
+            }
+          }
+          // Recover accessible label on icon-only / checkmark cells (e.g. SVG pricing matrices)
+          if (!(outCell.textContent || '').replace(/\s+/g, '').trim() && !outCell.querySelector('img')) {
+            var lbl = (srcCell.getAttribute('aria-label') || '').trim();
+            if (!lbl && srcCell.querySelector) {
+              var lblEl = srcCell.querySelector('[aria-label]');
+              if (lblEl) lbl = (lblEl.getAttribute('aria-label') || '').trim();
+              if (!lbl) {
+                var svgTitle = srcCell.querySelector('svg title');
+                if (svgTitle) lbl = (svgTitle.textContent || '').trim();
+              }
+            }
+            if (lbl && lbl.length <= 80) {
+              outCell.textContent = lbl;
+            }
+          }
+          tr.appendChild(outCell);
+        }
+        if (rIdx < headerEnd && thead) thead.appendChild(tr);
+        else tbody.appendChild(tr);
+      }
+
+      if (thead && thead.children.length) tbl.appendChild(thead);
+      if (tbody.children.length) tbl.appendChild(tbody);
+      cand.parentNode.replaceChild(tbl, cand);
+    }
+  }
 
   function sanitizeOrderedListStarts(rootNode) {
     if (!rootNode || !rootNode.querySelectorAll) return;
@@ -772,18 +978,34 @@
       }
     }
 
-    // Strip live-hidden nodes (protecting math/KaTeX, noscript, and closed <details>)
+    // Strip live-hidden nodes (protecting math/KaTeX, noscript, closed <details>,
+    // and anti-FOUC dominant prose wrappers such as WeChat `#js_content').
     // Also preserve explicit inline table-cell text alignment & tiny tracking-pixel dimensions.
     if (workDoc.body) {
       var workAll = workDoc.body.querySelectorAll('*');
       var toHide = [];
+      var foucRevealed = new WeakSet();
+      var bodyProseLen = -1;
+
+      function hasFoucRevealedAncestor(node) {
+        var p = node && node.parentElement;
+        while (p && p !== workDoc.body) {
+          if (foucRevealed.has(p)) return true;
+          p = p.parentElement;
+        }
+        return false;
+      }
+
       for (var hi = 0; hi < workAll.length; hi++) {
         var ce = workAll[hi];
         var oe = origMap.get(ce);
         if (!oe || oe.nodeType !== 1) continue;
         var tag = ce.tagName;
-        // Preserve explicit inline alignment on table cells (Defuddle strips style="")
-        if ((tag === 'TH' || tag === 'TD') && !ce.getAttribute('align') && oe.style && oe.style.textAlign) {
+        var roleAttr = (ce.getAttribute('role') || '').trim().toLowerCase();
+        // Preserve explicit inline alignment on native & ARIA table cells (Defuddle strips style="")
+        if ((tag === 'TH' || tag === 'TD' || roleAttr === 'cell' || roleAttr === 'gridcell' ||
+             roleAttr === 'columnheader' || roleAttr === 'rowheader') &&
+            !ce.getAttribute('align') && oe.style && oe.style.textAlign) {
           var ta = String(oe.style.textAlign).toLowerCase().trim();
           if (ta === 'left' || ta === 'center' || ta === 'right') {
             ce.setAttribute('align', ta);
@@ -803,22 +1025,76 @@
         var cs = getCS(ce);
         if (!cs) continue;
         var inClosedDetails = !!(ce.closest && ce.closest('details:not([open])') && tag !== 'DETAILS' && tag !== 'SUMMARY');
-        var explicitHidden = oe.hasAttribute('hidden') ||
-          oe.getAttribute('aria-hidden') === 'true' ||
-          cs.display === 'none' ||
-          cs.visibility === 'hidden' ||
-          cs.visibility === 'collapse' ||
-          parseFloat(cs.opacity) === 0;
         var srHidden = !inClosedDetails &&
           cs.overflow === 'hidden' &&
           (oe.offsetWidth <= 2 || oe.offsetHeight <= 2) &&
           (cs.position === 'absolute' || cs.position === 'fixed');
-        if (explicitHidden || srHidden) {
+        var hardHidden = oe.hasAttribute('hidden') ||
+          oe.getAttribute('aria-hidden') === 'true' ||
+          cs.display === 'none' ||
+          cs.visibility === 'collapse';
+        var ownInlineHidden = !!(oe.style && (
+          String(oe.style.visibility || '').toLowerCase() === 'hidden' ||
+          (oe.style.opacity !== '' && parseFloat(oe.style.opacity) === 0)
+        )) || !!(ce.classList && (ce.classList.contains('invisible') || ce.classList.contains('opacity-0')));
+        var softHidden = !hardHidden && !srHidden && (
+          cs.visibility === 'hidden' ||
+          parseFloat(cs.opacity) === 0
+        );
+
+        if (softHidden) {
+          // Inherited `visibility: hidden` inside an already-revealed anti-FOUC prose wrapper
+          if (hasFoucRevealedAncestor(ce) && !ownInlineHidden && parseFloat(cs.opacity) !== 0) {
+            softHidden = false;
+          } else if (!(ce.closest && ce.closest(FOUC_EXCLUDED_ANCESTOR_SEL))) {
+            if (bodyProseLen < 0) bodyProseLen = measureProseChars(workDoc.body);
+            var ceProse = measureProseChars(ce);
+            var isWeChatMain = (ce.id === 'js_content' ||
+              (ce.classList && ce.classList.contains('rich_media_content'))) && ceProse >= 60;
+            var isDominantProse = ceProse >= 200 && bodyProseLen > 0 && (ceProse / bodyProseLen) >= 0.75;
+            if (isWeChatMain || isDominantProse) {
+              foucRevealed.add(ce);
+              if (ce.style) {
+                ce.style.visibility = '';
+                ce.style.opacity = '';
+                if (!ce.getAttribute('style') || !ce.getAttribute('style').trim()) {
+                  ce.removeAttribute('style');
+                }
+              }
+              if (ce.classList) {
+                ce.classList.remove('invisible');
+                ce.classList.remove('opacity-0');
+              }
+              softHidden = false;
+            }
+          }
+        }
+
+        if (hardHidden || softHidden || srHidden) {
           toHide.push(ce);
         }
       }
       for (var ri = 0; ri < toHide.length; ri++) {
         removeNode(toHide[ri]);
+      }
+    }
+
+    // Promote visible WAI-ARIA `role="table"` / `role="grid"` structures into
+    // semantic HTML `<table>` elements after hidden mobile duplicate rows are stripped.
+    if (workDoc.body) {
+      promoteAriaTables(workDoc.body, workDoc, getCS);
+      // Unwrap citation/footnote `<time>` into `<span>` in workDoc so Defuddle
+      // neither mistakes citation dates for article publication dates nor strips
+      // them via `removeMetadataBlock` from reference entries.
+      var citeTimes = workDoc.body.querySelectorAll(
+        'cite time, #references time, .references time, #footnotes time, .footnotes time, .endnotes time, .bibliography time, .reflist time'
+      );
+      for (var cti = 0; cti < citeTimes.length; cti++) {
+        var ctEl = citeTimes[cti];
+        if (!ctEl.parentNode) continue;
+        var ctSpan = workDoc.createElement('span');
+        while (ctEl.firstChild) ctSpan.appendChild(ctEl.firstChild);
+        ctEl.parentNode.replaceChild(ctSpan, ctEl);
       }
     }
 
@@ -1094,8 +1370,9 @@
     var holder = parseHtmlFragment(ownerDoc, cleanHtml);
     var hDoc = holder.ownerDocument || ownerDoc;
 
-    // 0. Strip invalid non-integer <ol start="..."> (covers selection clips too)
+    // 0. Strip invalid non-integer <ol start="..."> & promote ARIA tables (covers selection/hint clips)
     sanitizeOrderedListStarts(holder);
+    promoteAriaTables(holder, hDoc, null);
 
     // 1. Protect block-level <details> outside tables
     var placeholders = {};
@@ -1310,6 +1587,7 @@
     var ownerDoc = doc || (typeof document !== 'undefined' ? document : null);
     if (!cleanHtml || !String(cleanHtml).trim()) return '';
     var holder = parseHtmlFragment(ownerDoc, cleanHtml);
+    promoteAriaTables(holder, holder.ownerDocument || ownerDoc, null);
 
     function inlineChildren(node, ctx) {
       var out = '';
@@ -2256,16 +2534,413 @@
   }
 
   // -------------------------------------------------------------------------
-  // 6. Core Extraction & In-Page Reader Overlay
+  // 6. Core Extraction, Metadata Denoising & In-Page Reader Overlay
   // -------------------------------------------------------------------------
 
+  var MONTH_MAP = {
+    jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3,
+    apr: 4, april: 4, may: 5, jun: 6, june: 6, jul: 7, july: 7,
+    aug: 8, august: 8, sep: 9, sept: 9, september: 9,
+    oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12
+  };
+
+  var DATE_MODIFIED_BEFORE_RE = /(?:last\s+updated|updated|modified|revised|edited|更新(?:于|时间|日期)?|最后更新|修改(?:于|时间|日期)?|修订(?:于|时间|日期)?)\s*(?:on|at)?\s*[:：·\-]?\s*$/i;
+  var DATE_EFFECTIVE_BEFORE_RE = /(?:effective(?:\s+date)?|takes?\s+effect(?:\s+on)?|生效(?:日期|时间)?|施行(?:日期|时间)?|自)\s*[:：·\-]?\s*$/i;
+  var DATE_EFFECTIVE_AFTER_RE = /^\s*(?:起?\s*(?:施行|生效|执行)|effective\b)/i;
+  var DATE_PUBLISHED_BEFORE_RE = /(?:published|posted|released|issued|promulgated|发布(?:于|时间|日期)?|发表(?:于|时间|日期)?|公布(?:于|时间|日期)?|成文(?:日期|时间)?|印发(?:日期|时间)?)\s*(?:on|at)?\s*[:：·\-]?\s*$/i;
+  var DATE_PUBLISHED_AFTER_RE = /^\s*(?:发布|发表|公布|印发|成文)/;
+  var INLINE_DATE_SCAN_RE = /(?<!\d)(19\d{2}|20\d{2})\s*[-/.年]\s*(1[0-2]|0?[1-9])\s*[-/.月]\s*(3[01]|[12]\d|0?[1-9])(?:\s*日|(?=\D|$))|\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(3[01]|[12]\d|0?[1-9]),?\s+(19\d{2}|20\d{2})\b|\b(3[01]|[12]\d|0?[1-9])\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?,?\s+(19\d{2}|20\d{2})\b/gi;
+
+  function formatIsoDay(y, m, d) {
+    var yi = parseInt(y, 10), mi = parseInt(m, 10), di = parseInt(d, 10);
+    if (isNaN(yi) || isNaN(mi) || isNaN(di) || yi < 1970 || yi > 2099 || mi < 1 || mi > 12 || di < 1 || di > 31) {
+      return '';
+    }
+    return String(yi) + '-' + (mi < 10 ? '0' + mi : String(mi)) + '-' + (di < 10 ? '0' + di : String(di));
+  }
+
+  function normalizeDateValue(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return '';
+    if (/^\d{10}$/.test(s)) {
+      var sec = parseInt(s, 10);
+      if (sec > 946684800 && sec < 4102444800) {
+        return new Date(sec * 1000 + 8 * 3600000).toISOString().slice(0, 10);
+      }
+    }
+    var iso = s.match(/(?:^|\D)(19\d{2}|20\d{2})\s*[-/.年]\s*(1[0-2]|0?[1-9])\s*[-/.月]\s*(3[01]|[12]\d|0?[1-9])(?:\s*日|\D|$)/);
+    if (iso) return formatIsoDay(iso[1], iso[2], iso[3]);
+    var mdy = s.match(/\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?\s+(3[01]|[12]\d|0?[1-9]),?\s+(19\d{2}|20\d{2})\b/i);
+    if (mdy) return formatIsoDay(mdy[3], MONTH_MAP[mdy[1].toLowerCase().replace(/\.$/, '')], mdy[2]);
+    var dmy = s.match(/\b(3[01]|[12]\d|0?[1-9])\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?,?\s+(19\d{2}|20\d{2})\b/i);
+    if (dmy) return formatIsoDay(dmy[3], MONTH_MAP[dmy[2].toLowerCase().replace(/\.$/, '')], dmy[1]);
+    return '';
+  }
+
+  function isInMetadataClutter(el, liveDoc) {
+    if (!el || el.nodeType !== 1) return true;
+    if (el.closest && el.closest(METADATA_CLUTTER_ANCESTOR_SEL)) return true;
+    if (el.closest && liveDoc && liveDoc.querySelectorAll) {
+      var art = el.closest('article');
+      if (art) {
+        var allArts = liveDoc.querySelectorAll('article');
+        if (allArts.length > 1 && !art.querySelector('h1')) {
+          var mainH1 = liveDoc.querySelector('h1');
+          if (mainH1 && !art.contains(mainH1)) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function isPollutedDateContext(before, after) {
+    var b = String(before || '');
+    var a = String(after || '');
+    if (DATE_MODIFIED_BEFORE_RE.test(b)) return true;
+    if (DATE_EFFECTIVE_AFTER_RE.test(a)) return true;
+    if (/(?:effective(?:\s+date)?|takes?\s+effect(?:\s+on)?|生效(?:日期|时间)|施行(?:日期|时间))\s*[:：·\-]?\s*$/i.test(b)) {
+      return true;
+    }
+    if (DATE_EFFECTIVE_BEFORE_RE.test(b) && /^\s*(?:起|\b)/.test(a) && /(?:施行|生效|执行)/.test(a.slice(0, 16))) {
+      return true;
+    }
+    return false;
+  }
+
+  function collectJsonLdMetadata(liveDoc) {
+    var out = { published: '', authors: [], site: '' };
+    if (!liveDoc || !liveDoc.querySelectorAll) return out;
+    var scripts = liveDoc.querySelectorAll('script[type="application/ld+json"]');
+    function visit(node) {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (var i = 0; i < node.length; i++) visit(node[i]);
+        return;
+      }
+      if (node['@graph']) visit(node['@graph']);
+      if (!out.published && typeof node.datePublished === 'string') {
+        var dp = normalizeDateValue(node.datePublished);
+        if (dp) out.published = dp;
+      }
+      if (!out.site && node.publisher && typeof node.publisher === 'object' && typeof node.publisher.name === 'string') {
+        out.site = node.publisher.name.trim();
+      }
+      var auth = node.author;
+      if (auth) {
+        var list = Array.isArray(auth) ? auth : [auth];
+        for (var j = 0; j < list.length; j++) {
+          var a = list[j];
+          var nm = typeof a === 'string' ? a : (a && typeof a.name === 'string' ? a.name : '');
+          nm = nm.trim();
+          if (nm && out.authors.indexOf(nm) === -1) out.authors.push(nm);
+        }
+      }
+    }
+    for (var s = 0; s < scripts.length; s++) {
+      var raw = (scripts[s].textContent || '').trim();
+      if (!raw) continue;
+      try {
+        visit(JSON.parse(raw));
+      } catch (_e) {}
+    }
+    return out;
+  }
+
+  function cleanAuthorName(raw) {
+    var s = String(raw || '')
+      .replace(/[\r\n]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^(?:by\s+|written\s+by\s+|author\s*[:：]\s*|作者\s*[:：]\s*|撰文\s*[:：|｜/]\s*|文\s*[|｜/]\s*)/i, '')
+      .trim();
+    if (!s || s.length > 120) return '';
+    if (/^https?:\/\//i.test(s) || /^@?[\w.-]+@[\w.-]+\.[a-z]{2,}$/i.test(s)) return '';
+    if (/^(?:admin|administrator|root|editor|editors|staff|guest|unknown|anonymous|null|undefined|分享|阅读全文|原创|来源)$/i.test(s)) {
+      return '';
+    }
+    return s;
+  }
+
+  function normalizeBrandToken(s) {
+    return String(s || '').toLowerCase().replace(/^(?:www|m|news|blog)\./, '').replace(/[\s\-_.|·:：/]+/g, '');
+  }
+
+  function isSameAsSiteOrBrand(candidate, siteName, url) {
+    var c = normalizeBrandToken(candidate);
+    if (!c) return false;
+    if (siteName && c === normalizeBrandToken(siteName)) return true;
+    if (url) {
+      try {
+        var host = new URL(url).hostname.toLowerCase().replace(/^(?:www|m|news|blog)\./, '');
+        var stem = host.split('.')[0] || '';
+        if (stem.length >= 3 && (c === normalizeBrandToken(host) || c === normalizeBrandToken(stem))) {
+          return true;
+        }
+      } catch (_e) {}
+    }
+    return false;
+  }
+
+  function resolveArticleMetadata(liveDoc, parsed, url) {
+    var site = (parsed && parsed.site && String(parsed.site).trim()) || '';
+    var jld = collectJsonLdMetadata(liveDoc);
+    if (!site && jld.site) site = jld.site;
+    if (!site && liveDoc && liveDoc.querySelector) {
+      var ogSite = liveDoc.querySelector('meta[property="og:site_name"], meta[name="application-name"]');
+      if (ogSite) site = String(ogSite.getAttribute('content') || '').trim();
+    }
+
+    // --- 1. Context-aware Publication Date Resolution ---
+    var structuredDate = '';
+    if (liveDoc && liveDoc.querySelectorAll) {
+      var pubMetas = liveDoc.querySelectorAll([
+        'meta[property="article:published_time"]',
+        'meta[property="og:article:published_time"]',
+        'meta[name="pubdate" i]',
+        'meta[name="publishdate" i]',
+        'meta[name="firstpublishedtime" i]',
+        'meta[name="sailthru.date" i]',
+        'meta[name="dc.date.issued" i]',
+        'meta[name="dcterms.issued" i]',
+        'meta[itemprop="datePublished" i]'
+      ].join(','));
+      for (var mi = 0; mi < pubMetas.length && !structuredDate; mi++) {
+        structuredDate = normalizeDateValue(pubMetas[mi].getAttribute('content') || '');
+      }
+    }
+    if (!structuredDate && jld.published) {
+      structuredDate = jld.published;
+    }
+    // WeChat `#publish_time` or script-embedded `ct` / `create_time`
+    if (!structuredDate && liveDoc && liveDoc.getElementById) {
+      var wxPub = liveDoc.getElementById('publish_time');
+      if (wxPub) structuredDate = normalizeDateValue(wxPub.textContent || '');
+      if (!structuredDate && (liveDoc.getElementById('js_content') ||
+          (liveDoc.querySelector && liveDoc.querySelector('.rich_media_content')))) {
+        var scs = liveDoc.querySelectorAll ? liveDoc.querySelectorAll('script:not([src])') : [];
+        for (var wsi = 0; wsi < scs.length && !structuredDate; wsi++) {
+          var stxt = scs[wsi].textContent || '';
+          var ctMatch = stxt.match(/(?:\bvar\s+ct|\bcreate_time|\bcreateTime)\s*[:=]\s*["']?(\d{10}|\d{4}-\d{2}-\d{2})\b/);
+          if (ctMatch) structuredDate = normalizeDateValue(ctMatch[1]);
+        }
+      }
+    }
+
+    var cleanTimeDate = '';
+    var pollutedDates = Object.create(null);
+    if (liveDoc && liveDoc.querySelectorAll) {
+      var timeEls = liveDoc.querySelectorAll('time, [itemprop="datePublished"], [itemprop="dateModified"], abbr[itemprop="datePublished"]');
+      for (var ti = 0; ti < timeEls.length; ti++) {
+        var tel = timeEls[ti];
+        var tRaw = tel.getAttribute('datetime') || tel.getAttribute('content') || tel.getAttribute('title') || tel.textContent || '';
+        var tNorm = normalizeDateValue(tRaw);
+        if (!tNorm) continue;
+        var itemprop = (tel.getAttribute('itemprop') || '').toLowerCase();
+        var idCls = ((tel.getAttribute('id') || '') + ' ' + (typeof tel.className === 'string' ? tel.className : '')).toLowerCase();
+        var lineHolder = (tel.parentElement && (tel.parentElement.textContent || '').length <= 260) ? tel.parentElement : tel;
+        var lineStr = (lineHolder.textContent || '').replace(/\s+/g, ' ');
+        var visStr = (tel.textContent || '').replace(/\s+/g, ' ').trim();
+        var pos = visStr ? lineStr.indexOf(visStr) : -1;
+        var before = pos >= 0 ? lineStr.slice(0, pos) : '';
+        var after = pos >= 0 ? lineStr.slice(pos + visStr.length) : '';
+
+        if (isInMetadataClutter(tel, liveDoc) ||
+            itemprop === 'datemodified' ||
+            /(?:^|[\s_-])(?:updated|modified)(?:$|[\s_-])/.test(idCls) ||
+            isPollutedDateContext(before, after)) {
+          pollutedDates[tNorm] = true;
+          continue;
+        }
+        if (!cleanTimeDate) cleanTimeDate = tNorm;
+      }
+    }
+
+    // Scan header / dateline / regulatory metadata blocks for explicit publication vs effective/updated dates
+    var bestHeaderDate = '';
+    var bestHeaderScore = 0;
+    if (liveDoc && liveDoc.querySelectorAll) {
+      var hdrCands = [];
+      var h1El = liveDoc.querySelector('article h1, main h1, h1');
+      if (h1El) {
+        if (h1El.parentElement && h1El.parentElement.tagName === 'HEADER') {
+          hdrCands.push(h1El.parentElement);
+        }
+        if (h1El.nextElementSibling && h1El.nextElementSibling.querySelectorAll('p').length <= 1) {
+          hdrCands.push(h1El.nextElementSibling);
+        }
+        if (h1El.previousElementSibling && h1El.previousElementSibling.querySelectorAll('p').length <= 1) {
+          hdrCands.push(h1El.previousElementSibling);
+        }
+      }
+      var metaBlocks = liveDoc.querySelectorAll('header, .meta, .post-meta, .article-meta, .article-info, .doc-info, .pubtime, .publish-time, .byline, .dateline');
+      for (var mbi = 0; mbi < metaBlocks.length && hdrCands.length < 16; mbi++) {
+        if (!isInMetadataClutter(metaBlocks[mbi], liveDoc)) hdrCands.push(metaBlocks[mbi]);
+      }
+      var seenBlocks = new Set();
+      for (var hci = 0; hci < hdrCands.length; hci++) {
+        var blk = hdrCands[hci];
+        if (!blk || seenBlocks.has(blk) || isInMetadataClutter(blk, liveDoc)) continue;
+        seenBlocks.add(blk);
+        var blkClone = blk.cloneNode(true);
+        if (blkClone.querySelectorAll) {
+          var blkClutter = blkClone.querySelectorAll(METADATA_CLUTTER_ANCESTOR_SEL);
+          for (var bci = 0; bci < blkClutter.length; bci++) {
+            if (blkClutter[bci].parentNode) blkClutter[bci].parentNode.removeChild(blkClutter[bci]);
+          }
+        }
+        var bText = (blkClone.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!bText || bText.length > 600) continue;
+        INLINE_DATE_SCAN_RE.lastIndex = 0;
+        var dm;
+        while ((dm = INLINE_DATE_SCAN_RE.exec(bText)) !== null) {
+          var dNorm = normalizeDateValue(dm[0]);
+          if (!dNorm) continue;
+          var pre = bText.slice(Math.max(0, dm.index - 32), dm.index);
+          var post = bText.slice(dm.index + dm[0].length, dm.index + dm[0].length + 20);
+          if (isPollutedDateContext(pre, post)) {
+            pollutedDates[dNorm] = true;
+            continue;
+          }
+          var sc = (DATE_PUBLISHED_BEFORE_RE.test(pre) || DATE_PUBLISHED_AFTER_RE.test(post)) ? 2 : 1;
+          if (sc > bestHeaderScore) {
+            bestHeaderScore = sc;
+            bestHeaderDate = dNorm;
+          }
+        }
+      }
+    }
+
+    var dfRawPub = (parsed && parsed.published && String(parsed.published).trim()) || '';
+    var dfNormPub = normalizeDateValue(dfRawPub);
+    var finalPublished = '';
+    if (structuredDate) {
+      finalPublished = (!dfRawPub || (dfNormPub && dfNormPub !== structuredDate)) ? structuredDate : dfRawPub;
+    } else if (bestHeaderScore >= 2 && bestHeaderDate) {
+      finalPublished = bestHeaderDate;
+    } else if (cleanTimeDate) {
+      finalPublished = (!dfRawPub || (dfNormPub && pollutedDates[dfNormPub])) ? cleanTimeDate : dfRawPub;
+    } else if (dfRawPub) {
+      if (dfNormPub && pollutedDates[dfNormPub] && bestHeaderDate) {
+        finalPublished = bestHeaderDate;
+      } else if (dfNormPub && pollutedDates[dfNormPub]) {
+        finalPublished = '';
+      } else {
+        finalPublished = dfRawPub;
+      }
+    } else if (bestHeaderDate) {
+      finalPublished = bestHeaderDate;
+    }
+
+    // --- 2. Context-aware Author / Byline Resolution ---
+    var explicitMetaAuthor = '';
+    if (liveDoc && liveDoc.querySelectorAll) {
+      var authMetas = liveDoc.querySelectorAll([
+        'meta[name="author" i]',
+        'meta[property="article:author" i]',
+        'meta[property="og:article:author" i]',
+        'meta[name="byl" i]',
+        'meta[name="dc.creator" i]',
+        'meta[name="dcterms.creator" i]'
+      ].join(','));
+      for (var ami = 0; ami < authMetas.length && !explicitMetaAuthor; ami++) {
+        explicitMetaAuthor = cleanAuthorName(authMetas[ami].getAttribute('content') || '');
+      }
+    }
+    var jsonLdAuthor = '';
+    for (var jai = 0; jai < jld.authors.length; jai++) {
+      var ca = cleanAuthorName(jld.authors[jai]);
+      if (ca && !isSameAsSiteOrBrand(ca, site, url)) {
+        jsonLdAuthor = ca;
+        break;
+      }
+      if (ca && !jsonLdAuthor) jsonLdAuthor = ca;
+    }
+    var wxAuthor = '';
+    if (liveDoc && liveDoc.getElementById) {
+      var jsName = liveDoc.getElementById('js_name');
+      if (jsName) wxAuthor = cleanAuthorName(jsName.textContent || '');
+    }
+    var domAuthor = '';
+    var cleanDomAuthors = Object.create(null);
+    var clutterDomAuthors = Object.create(null);
+    if (liveDoc && liveDoc.querySelectorAll) {
+      var domAuthEls = liveDoc.querySelectorAll('[itemprop="author"] [itemprop="name"], [itemprop="author"], [rel="author"], .byline, .author, .post-author, .article-author');
+      for (var dai = 0; dai < domAuthEls.length; dai++) {
+        var daEl = domAuthEls[dai];
+        var daName = cleanAuthorName(daEl.getAttribute('content') || daEl.innerText || daEl.textContent || '');
+        if (!daName) continue;
+        if (isInMetadataClutter(daEl, liveDoc)) {
+          clutterDomAuthors[daName.toLowerCase()] = true;
+          continue;
+        }
+        cleanDomAuthors[daName.toLowerCase()] = true;
+        if (!isSameAsSiteOrBrand(daName, site, url)) {
+          if (!domAuthor || isSameAsSiteOrBrand(domAuthor, site, url)) domAuthor = daName;
+        } else if (!domAuthor) {
+          domAuthor = daName;
+        }
+      }
+    }
+
+    var distinctHumanAuthor = '';
+    var humanPool = [wxAuthor, jsonLdAuthor, explicitMetaAuthor, domAuthor];
+    for (var hpi = 0; hpi < humanPool.length; hpi++) {
+      if (humanPool[hpi] && !isSameAsSiteOrBrand(humanPool[hpi], site, url)) {
+        distinctHumanAuthor = humanPool[hpi];
+        break;
+      }
+    }
+    var explicitCredit = wxAuthor || explicitMetaAuthor || jsonLdAuthor || domAuthor;
+    var dfAuthor = cleanAuthorName(parsed && parsed.author);
+    if (dfAuthor) {
+      // Strip segments Defuddle pulled from `.author` inside related cards, comments, or footers
+      var dfParts = dfAuthor.split(/\s*,\s*/);
+      var keptParts = [];
+      for (var dpi = 0; dpi < dfParts.length; dpi++) {
+        var seg = cleanAuthorName(dfParts[dpi]);
+        if (!seg) continue;
+        var segKey = seg.toLowerCase();
+        if (clutterDomAuthors[segKey] && !cleanDomAuthors[segKey] &&
+            segKey !== (explicitMetaAuthor || '').toLowerCase() &&
+            segKey !== (jsonLdAuthor || '').toLowerCase() &&
+            segKey !== (wxAuthor || '').toLowerCase()) {
+          continue;
+        }
+        keptParts.push(seg);
+      }
+      dfAuthor = keptParts.join(', ');
+    }
+    var finalByline = '';
+
+    if (wxAuthor) {
+      finalByline = wxAuthor;
+    } else if (dfAuthor) {
+      if (isSameAsSiteOrBrand(dfAuthor, site, url)) {
+        // Site/platform name was returned as author: prefer a distinct human author
+        // (e.g. Substack writer), or keep org credit ONLY when explicitly credited.
+        finalByline = distinctHumanAuthor || (explicitCredit ? dfAuthor : '');
+      } else {
+        finalByline = dfAuthor;
+      }
+    } else {
+      finalByline = distinctHumanAuthor || explicitCredit || '';
+    }
+
+    return {
+      byline: finalByline.slice(0, 120),
+      published: finalPublished,
+      site: site
+    };
+  }
+
   function extractArticleData(liveDoc, url) {
+    var effectiveUrl = url || (liveDoc.location && liveDoc.location.href) || '';
     var prep = prepareWorkDocument(liveDoc);
     var parsed = null;
     if (root.Defuddle) {
       try {
         var df = new root.Defuddle(prep.workDoc, {
-          url: url || (liveDoc.location && liveDoc.location.href) || '',
+          url: effectiveUrl,
           separateMarkdown: false
         });
         parsed = df.parse();
@@ -2290,18 +2965,14 @@
       liveDoc.title ||
       (liveDoc.location && liveDoc.location.hostname) ||
       'Article';
-    var byline = (parsed && parsed.author && parsed.author.trim()) || '';
-    if (!byline && liveDoc.querySelector) {
-      var byMeta = liveDoc.querySelector('meta[name="author"],[rel="author"],.byline,.author');
-      byline = (byMeta && (byMeta.content || byMeta.innerText || byMeta.textContent) || '').trim().slice(0, 120);
-    }
+    var meta = resolveArticleMetadata(liveDoc, parsed, effectiveUrl);
 
     return {
       title: title,
-      url: url || (liveDoc.location && liveDoc.location.href) || '',
-      byline: byline,
-      published: (parsed && parsed.published) || '',
-      site: (parsed && parsed.site) || '',
+      url: effectiveUrl,
+      byline: meta.byline,
+      published: meta.published,
+      site: meta.site,
       wordCount: (parsed && parsed.wordCount) || 0,
       contentHtml: contentHtml
     };
@@ -2495,8 +3166,7 @@
       var metaH1 = liveDoc.querySelector && liveDoc.querySelector('article h1, main h1, h1');
       var selTitle = (metaH1 && (metaH1.innerText || metaH1.textContent || '').trim()) ||
         liveDoc.title || (liveDoc.location && liveDoc.location.hostname) || 'Untitled';
-      var selByMeta = liveDoc.querySelector && liveDoc.querySelector('meta[name="author"],[rel="author"],.byline,.author');
-      var selByline = (selByMeta && (selByMeta.content || selByMeta.innerText || selByMeta.textContent) || '').trim().slice(0, 120);
+      var selMeta = resolveArticleMetadata(liveDoc, null, url);
       var selConverted = isOrg
         ? htmlToOrg(selObj.html, url, liveDoc)
         : htmlToMarkdown(selObj.html, url, liveDoc);
@@ -2505,9 +3175,9 @@
         ok: true,
         title: selTitle,
         url: url,
-        byline: selByline,
-        published: '',
-        site: '',
+        byline: selMeta.byline,
+        published: selMeta.published,
+        site: selMeta.site,
         isSelection: true
       };
       if (isOrg) selRes.org = selConverted;
@@ -2561,8 +3231,10 @@
     if (!out) {
       out = String(el.innerText || el.textContent || '').replace(/\r\n?/g, '\n').trim();
     }
+    var role = (el.getAttribute && (el.getAttribute('role') || '')).trim().toLowerCase();
+    var isTable = tag === 'table' || role === 'table' || role === 'grid';
     return {
-      kind: tag === 'table' ? 'table' : (tag === 'blockquote' ? 'quote' : 'paragraph'),
+      kind: isTable ? 'table' : (tag === 'blockquote' ? 'quote' : 'paragraph'),
       text: out
     };
   }
@@ -2571,6 +3243,8 @@
     version: 4,
     run: run,
     prepareWorkDocument: prepareWorkDocument,
+    promoteAriaTables: promoteAriaTables,
+    resolveArticleMetadata: resolveArticleMetadata,
     codeText: codeText,
     elementText: elementText,
     isGutterCode: isGutterCode,

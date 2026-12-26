@@ -4,6 +4,12 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.26] - 2026-12-26
+
+### Improved
+
+- **Anti-FOUC prose recovery, WAI-ARIA table promotion & context-aware metadata denoising (`assets/egfx-clip-engine.js`, `lisp/egfx-browser-hints.el`)**: Preserve dominant main-article prose wrappers hidden during initial anti-FOUC / scroll-reveal mount (`visibility: hidden` / `opacity: 0`, including WeChat `#js_content`) while continuing to strip internal `display: none` and `aria-hidden` noise; promote semantic `role="table"` and `role="grid"` structures into standard aligned tables across Markdown/Org clipping, Reader Mode, and `y T` / `y p` Link Hints (unwrapping sortable `<button>` headers, skipping `aria-hidden` mobile duplicate rows, and recovering accessible `aria-label` cell values on icon-only cells); and denoise extracted authors and publication dates by filtering related-post, comment, and citation clutter, distinguishing publication dates from `Updated` / effective (`施行` / `生效`) timestamps, and abstaining from uncredited site-name author attribution.
+
 ## [0.8.25] - 2026-12-26
 
 ### Added

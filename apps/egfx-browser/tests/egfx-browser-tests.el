@@ -4888,9 +4888,14 @@ EMIT-FN-SYM is bound to `(lambda (buf ev) ...)' which dispatches EV through the
                 (buffer-string))))
     (should (string-match-p "function sanitizeOrderedListStarts" src))
     (should (string-match-p "function promoteDiagramContainers" src))
+    (should (string-match-p "function promoteAriaTables" src))
+    (should (string-match-p "function resolveArticleMetadata" src))
+    (should (string-match-p "foucRevealed" src))
     (should (string-match-p "CLUTTER_IMAGE_WRAPPER_RE" src))
     (should (string-match-p "sanitizeOrderedListStarts(workDoc)" src))
-    (should (string-match-p "sanitizeOrderedListStarts(holder)" src))))
+    (should (string-match-p "sanitizeOrderedListStarts(holder)" src))
+    (should (string-match-p "table,\\[role=\"table\"\\],\\[role=\"grid\"\\]"
+                            (egfx-browser--hints-collect-script 'table "asdf")))))
 
 (ert-deftest egfx-browser-test-keybindings-customization-and-dynamic-menu ()
   "Verify Issue #20 keybinding customization, style-switch survival, and dynamic `?' mirror."

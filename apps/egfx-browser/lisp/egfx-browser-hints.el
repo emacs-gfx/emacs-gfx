@@ -131,9 +131,9 @@ var isCopyMode=(mode==='code'||mode==='table'||mode==='table-org'||mode==='eleme
 var sel=mode==='code'
   ?'pre,.CodeMirror-code,.cm-content'
   :(mode==='table'||mode==='table-org')
-  ?'table'
+  ?'table,[role=\"table\"],[role=\"grid\"]'
   :(mode==='element'||mode==='element-org')
-  ?'table,pre,.CodeMirror-code,.cm-content,blockquote,p,li'
+  ?'table,[role=\"table\"],[role=\"grid\"],pre,.CodeMirror-code,.cm-content,blockquote,p,li'
   :(mode==='background'||mode==='yank')
   ?'a[href],area[href],[role=\"link\"]'
   :'a[href],area[href],button,input:not([type=\"hidden\"]),textarea,select,summary,'
@@ -213,7 +213,7 @@ for(var i=0;i<raw.length;i++){
       if(g)continue;
     }
     if((mode==='element'||mode==='element-org')&&(etag==='p'||etag==='li')){
-      if(el.closest&&el.closest('nav,header,footer,[role=\"navigation\"],[role=\"banner\"],table,blockquote,pre'))continue;
+      if(el.closest&&el.closest('nav,header,footer,[role=\"navigation\"],[role=\"banner\"],table,[role=\"table\"],[role=\"grid\"],blockquote,pre'))continue;
     }else if(el.parentElement&&el.parentElement.closest(sel)){
       continue;
     }

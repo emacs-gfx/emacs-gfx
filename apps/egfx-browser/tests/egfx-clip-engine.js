@@ -44,7 +44,7 @@ function stubRects(win) {
   };
 }
 
-const THROWING_ENGINE = 'window.__egfxClipEngine={version:3,'
+const THROWING_ENGINE = 'window.__egfxClipEngine={version:4,'
   + 'codeText:function(){throw new Error("codeText");},'
   + 'isGutterCode:function(){throw new Error("isGutterCode");}};';
 
