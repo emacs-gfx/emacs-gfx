@@ -4,6 +4,16 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.25] - 2026-12-26
+
+### Added
+
+- **Paginated `@media print` PDF export on macOS (`egfx-browser-export-pdf`)**: Export multi-page `@media print` PDFs on macOS via silent offscreen `NSPrintOperation` (`NSPrintSaveJob`) with `CGPDFDocument` validation and automatic fallback to continuous single-page `createPDFWithConfiguration:`, matching Linux and Windows pagination by default (`egfx-browser-pdf-paginated`, toggleable per call via `C-u` or `'continuous`, `#27`).
+
+### Fixed
+
+- **Unified 3-layer `file://` per-file color-scheme overrides with zero hot-path SQLite reads**: Normalize `file://` URLs identically across Elisp (`egfx-browser--origin-of` and `egfx-browser--store-host-key`), native C (`egfx_wv_url_scheme_key`), and `document-start` JS (`__egfxDmMode`) while stripping `?query`/`#fragment` and percent-escaping CSV delimiters, keeping per-file overrides in `egfx-browser--store-dark-overrides-cache` so `d` (`egfx-browser-color-scheme-toggle`) and `egfx-browser-color-scheme-reset-site` survive full reloads and `#anchor` navigations before first paint (`emacs-gfx#18`).
+
 ## [0.8.24] - 2026-12-26
 
 ### Fixed
