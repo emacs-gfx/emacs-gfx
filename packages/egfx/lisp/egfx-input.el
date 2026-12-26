@@ -301,6 +301,43 @@ When UNCONDITIONAL is non-nil, dismiss without re-checking pointer coordinates."
     (egfx--dismiss-emacs-tooltip t)
     t))
 
+(defun egfx--coalesce-event-batch (raw-events)
+  "Coalesce consecutive `wheel' and `pointer-move' bursts within RAW-EVENTS.
+Preserves exact ordering around clicks, button changes, keys, and focus."
+  (if (null (cdr raw-events))
+      (mapcar #'egfx--normalize-event raw-events)
+    (let ((acc nil))
+      (dolist (raw raw-events)
+        (let* ((ev (egfx--normalize-event raw))
+               (ty (plist-get ev :type))
+               (prev (car acc))
+               (pty (and prev (plist-get prev :type))))
+          (cond
+           ((and (eq ty 'pointer-move)
+                 (eq pty 'pointer-move)
+                 (equal (plist-get ev :buttons) (plist-get prev :buttons))
+                 (equal (plist-get ev :modifiers) (plist-get prev :modifiers)))
+            (setcar acc ev))
+           ((and (eq ty 'wheel)
+                 (eq pty 'wheel)
+                 (equal (plist-get ev :code) (plist-get prev :code))
+                 (equal (plist-get ev :modifiers) (plist-get prev :modifiers))
+                 (<= (abs (- (float (or (plist-get ev :x) 0.0))
+                             (float (or (plist-get prev :x) 0.0))))
+                     16.0)
+                 (<= (abs (- (float (or (plist-get ev :y) 0.0))
+                             (float (or (plist-get prev :y) 0.0))))
+                     16.0))
+            (let ((merged (copy-sequence ev)))
+              (setq merged (plist-put merged :dx (+ (float (or (plist-get prev :dx) 0.0))
+                                                    (float (or (plist-get ev :dx) 0.0)))))
+              (setq merged (plist-put merged :dy (+ (float (or (plist-get prev :dy) 0.0))
+                                                    (float (or (plist-get ev :dy) 0.0)))))
+              (setcar acc merged)))
+           (t
+            (push ev acc)))))
+      (nreverse acc))))
+
 (defun egfx--poll-all-events ()
   "Drain queued native events across all live surfaces."
   (with-local-quit
@@ -321,11 +358,11 @@ When UNCONDITIONAL is non-nil, dismiss without re-checking pointer coordinates."
                                       (ignore-errors
                                         (egfx--native-surface-poll-events handle))))
                      (count (length raw-events))
+                     (events (and raw-events (egfx--coalesce-event-batch raw-events)))
                      (cb (egfx-surface-on-event s)))
-                (dolist (raw raw-events)
+                (dolist (ev events)
                   (when (egfx-surface-live-p s)
-                    (let* ((ev (egfx--normalize-event raw))
-                           (etype (plist-get ev :type)))
+                    (let ((etype (plist-get ev :type)))
                       (when (and (memq etype '(pointer-move pointer-down wheel focus-in))
                                  (or (not (memq etype '(pointer-move wheel)))
                                      (egfx--tooltip-active-p)))

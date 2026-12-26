@@ -185,20 +185,20 @@
 (defvar egaf--pending-apps nil
   "List of live `egaf-app' instances awaiting a reactive commit flush.")
 
-(defvar egaf-frame-gc-threshold (* 64 1024 1024)
+(defvar egaf-frame-gc-threshold (* 512 1024 1024)
   "Minimum `gc-cons-threshold' (bytes) maintained during EGAF UI interaction.
 Prevents aggressive idle GC packages (such as `gcmh-mode', which lowers
 `gc-cons-threshold' to 800 KB outside `pre-command-hook') from triggering
-60-80 ms mark-and-sweep pauses mid-click or mid-scroll on async GPU events.")
+60-200 ms mark-and-sweep pauses mid-click or mid-scroll on async GPU events.")
 
 (defvar egaf--saved-gc-threshold nil
   "Saved `gc-cons-threshold' restored on idle after EGAF UI interaction.")
 
 (defvar egaf--gc-restore-timer nil
-  "Idle timer restoring `egaf--saved-gc-threshold' after EGAF UI interaction.")
+  "Debounced timer restoring `egaf--saved-gc-threshold' after EGAF UI interaction.")
 
 (defun egaf--restore-gc-threshold ()
-  "Restore `gc-cons-threshold' once EGAF UI interaction has been idle."
+  "Restore `gc-cons-threshold' once EGAF UI interaction has settled."
   (setq egaf--gc-restore-timer nil)
   (when (integerp egaf--saved-gc-threshold)
     (let ((restore egaf--saved-gc-threshold))
@@ -207,16 +207,20 @@ Prevents aggressive idle GC packages (such as `gcmh-mode', which lowers
         (setq gc-cons-threshold restore)))))
 
 (defun egaf--boost-gc-for-interaction ()
-  "Raise `gc-cons-threshold' during active GUI EGAF commits and restore on idle."
+  "Raise `gc-cons-threshold' across active GUI EGAF bursts and debounce restore.
+Uses a wall-clock debounced timer (`timer-set-time') rather than an Emacs idle
+timer because native `egfx' pipe input events bypass `read_char' and do not
+reset Emacs's internal `current-idle-time' clock."
   (unless noninteractive
     (when (< gc-cons-threshold egaf-frame-gc-threshold)
       (unless (integerp egaf--saved-gc-threshold)
         (setq egaf--saved-gc-threshold gc-cons-threshold))
       (setq gc-cons-threshold egaf-frame-gc-threshold))
-    (when (and (integerp egaf--saved-gc-threshold)
-               (not (timerp egaf--gc-restore-timer)))
-      (setq egaf--gc-restore-timer
-            (run-with-idle-timer 1.2 nil #'egaf--restore-gc-threshold)))))
+    (when (integerp egaf--saved-gc-threshold)
+      (if (timerp egaf--gc-restore-timer)
+          (timer-set-time egaf--gc-restore-timer (time-add (current-time) 1.5))
+        (setq egaf--gc-restore-timer
+              (run-at-time 1.5 nil #'egaf--restore-gc-threshold))))))
 
 (defmacro egaf--with-frame-gc (&rest body)
   "Execute BODY with `gc-cons-threshold' boosted across the active UI burst."
@@ -233,18 +237,18 @@ Prevents aggressive idle GC packages (such as `gcmh-mode', which lowers
     (setf (egaf-app-flush-timer app) nil)))
 
 (defun egaf--schedule-app-flush (app)
-  "Flush APP immediately if frame budget allows, else coalesce to next 60 Hz frame."
+  "Flush APP immediately if budget allows, else coalesce to next 120 Hz frame."
   (when (and (egaf-live-p app) (not (egaf-app-headless app)))
     (if (or noninteractive (not (display-graphic-p)))
         (egaf--flush-app app)
       (let* ((now (float-time))
              (elapsed (- now (float (or (egaf-app-last-flush-time app) 0.0)))))
-        (if (and (not executing-kbd-macro) (>= elapsed 0.015))
+        (if (and (not executing-kbd-macro) (>= elapsed 0.0075))
             (egaf--flush-app app)
           (unless (timerp (egaf-app-flush-timer app))
             (setf (egaf-app-flush-timer app)
                   (run-at-time
-                   (if executing-kbd-macro 0.016 (max 0.004 (- 0.016 elapsed))) nil
+                   (if executing-kbd-macro 0.016 (max 0.003 (- 0.008 elapsed))) nil
                    (lambda ()
                      (when (egaf-app-p app)
                        (setf (egaf-app-flush-timer app) nil))
@@ -3379,10 +3383,13 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
                      (let* ((flow-kids
                              (cl-loop
                               for ch in (egaf-lbox-children lb)
+                              for ck = (egaf-lbox-key ch)
                               for cn = (egaf-lbox-node ch)
                               for cp = (and cn (egaf-node-props cn))
                               when (and cn
                                         (not (eq (egaf-node-type cn) 'portal))
+                                        (not (and (stringp ck)
+                                                  (string-suffix-p ":layer" ck)))
                                         (not (memq (plist-get cp :position)
                                                    '(absolute portal)))
                                         (> (egaf-lbox-w ch) 0.5)

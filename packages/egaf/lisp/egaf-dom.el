@@ -2842,16 +2842,18 @@ move `(window-point WIN)' without running buffer-local `post-command-hook'."
             (egaf--dom-state-caret-visible st)
             (with-current-buffer (egaf-app-buffer app) (region-active-p)))
         (egaf--dom-project app))
-       ;; 3. Coalesce rapid background animation flushes (`0.000 ms' during 60 FPS vinyl!)
+       ;; 3. Debounce rapid animation/pan/zoom flushes (`0.000 ms' mid-gesture!)
        (t
-        (unless (timerp (egaf--dom-state-timer st))
-          (setf (egaf--dom-state-timer st)
-                (run-at-time
-                 egaf-dom-sync-delay nil
-                 (lambda ()
-                   (when (egaf-live-p app)
-                     (setf (egaf--dom-state-timer st) nil)
-                     (egaf--dom-project app)))))))))))
+        (let ((tm (egaf--dom-state-timer st)))
+          (if (timerp tm)
+              (timer-set-time tm (time-add (current-time) egaf-dom-sync-delay))
+            (setf (egaf--dom-state-timer st)
+                  (run-at-time
+                   egaf-dom-sync-delay nil
+                   (lambda ()
+                     (when (egaf-live-p app)
+                       (setf (egaf--dom-state-timer st) nil)
+                       (egaf--dom-project app))))))))))))
 
 (defun egaf--dom-reset-visuals (app)
   "Clear cached visual-text signature on APP before attaching a new canvas."

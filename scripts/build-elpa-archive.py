@@ -1127,11 +1127,11 @@ def verify_clean_install(out_dir: Path, emacs: str) -> None:
         byte-compile-error-on-warn nil)
   (package-initialize)
   (package-refresh-contents)
-  (dolist (pkg '(egfx-browser egaf-monitor egaf-mesh egaf-ncm egaf-xyz egfx-arcade egfx-bevy))
+  (dolist (pkg '(egfx-browser egaf-monitor egaf-mesh egaf-ncm egaf-xyz egaf-market egfx-arcade egfx-bevy))
     (package-install pkg))
-  (dolist (feat '(egfx egaf egfx-mesh egfx-audio egfx-wgpu egfx-browser egaf-monitor egaf-mesh egaf-ncm egaf-xyz egfx-game egfx-retro egfx-doom egfx-tyrian egfx-bevy egfx-arcade))
+  (dolist (feat '(egfx egaf egfx-mesh egfx-audio egfx-wgpu egfx-browser egaf-monitor egaf-mesh egaf-ncm egaf-xyz egaf-market egfx-game egfx-retro egfx-doom egfx-tyrian egfx-bevy egfx-arcade))
     (require feat))
-  ;; Verify packaged runtime workers exist inside installed `egaf-ncm' & `egaf-xyz' tarballs
+  ;; Verify packaged runtime workers exist inside installed `egaf-ncm', `egaf-xyz' & `egaf-market' tarballs
   (let* ((ncm-lib (locate-library "egaf-ncm"))
          (ncm-dir (and ncm-lib (file-name-directory (file-truename ncm-lib))))
          (worker (and ncm-dir (expand-file-name "scripts/netease-worker.mjs" ncm-dir))))
@@ -1142,13 +1142,20 @@ def verify_clean_install(out_dir: Path, emacs: str) -> None:
          (xyz-worker (and xyz-dir (expand-file-name "scripts/xyz-worker.mjs" xyz-dir))))
     (unless (and xyz-worker (file-readable-p xyz-worker))
       (error "Installed egaf-xyz tarball missing scripts/xyz-worker.mjs: %S" xyz-worker)))
+  (let* ((mkt-lib (locate-library "egaf-market"))
+         (mkt-dir (and mkt-lib (file-name-directory (file-truename mkt-lib))))
+         (mkt-worker (and mkt-dir (expand-file-name "scripts/market-worker.mjs" mkt-dir))))
+    (unless (and mkt-worker (file-readable-p mkt-worker))
+      (error "Installed egaf-market tarball missing scripts/market-worker.mjs: %S" mkt-worker)))
   ;; Verify first-run mock mount of every EGAF app & arcade inside empty HOME (zero ~/.pi)
   (let ((egfx-default-backend 'mock)
         (egaf-motion-enabled nil))
-    (dolist (fn '(egaf-ncm egaf-xyz egaf-monitor egaf-mesh egfx-arcade))
+    (dolist (fn '(egaf-ncm egaf-xyz egaf-market egaf-monitor egaf-mesh egfx-arcade))
       (let ((buf (funcall fn)))
         (unless (buffer-live-p buf)
           (error "First-run mount failed for %S in clean HOME" fn))
+        (unless (buffer-local-value 'mode-line-format buf)
+          (error "Mounted app %S cleared mode-line-format" fn))
         (when-let* ((app (and (fboundp 'egaf-buffer-app) (egaf-buffer-app buf))))
           (egaf-unmount app))
         (kill-buffer buf))))
@@ -1191,6 +1198,21 @@ def verify_clean_install(out_dir: Path, emacs: str) -> None:
             if wproc.returncode != 0 or '"ok":true' not in wproc.stdout:
                 raise RuntimeError(
                     f"Installed netease-worker.mjs handshake failed: rc={wproc.returncode} out={wproc.stdout!r} err={wproc.stderr!r}"
+                )
+            mkt_workers = list(elpa_dir.glob("egaf-market-*/scripts/market-worker.mjs"))
+            if not mkt_workers:
+                raise RuntimeError("Installed elpa/egaf-market-*/scripts/market-worker.mjs not found")
+            mproc = subprocess.run(
+                [node_bin, str(mkt_workers[0]), "--state-dir", str(clean_home / ".emacs.d" / "egaf-market")],
+                input=json.dumps({"id": 1, "op": "ping"}) + "\n",
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                timeout=15,
+            )
+            if mproc.returncode != 0 or '"ok":true' not in mproc.stdout:
+                raise RuntimeError(
+                    f"Installed market-worker.mjs handshake failed: rc={mproc.returncode} out={mproc.stdout!r} err={mproc.stderr!r}"
                 )
             xyz_workers = list(elpa_dir.glob("egaf-xyz-*/scripts/xyz-worker.mjs"))
             if not xyz_workers:

@@ -215,18 +215,29 @@ Supports `:bind' / `:model' (`egaf-ref' / `egaf-signal') or `:value' +
 ;;;; Declarative Vector (`<svg viewBox>') & Media Leaf Primitives
 
 (defun egaf--flatten-vector-cmds (raw)
-  "Flatten nested vector command lists in RAW."
-  (let ((out nil))
-    (cl-labels
-        ((walk (item)
-           (cond
-            ((null item) nil)
-            ((and (consp item) (keywordp (car item)))
-             (push item out))
-            ((listp item)
-             (dolist (sub item) (walk sub))))))
-      (walk raw))
-    (nreverse out)))
+  "Flatten nested vector command lists in RAW (zero-copy when already flat)."
+  (if (null raw)
+      nil
+    (let ((flat t)
+          (cur raw))
+      (while (and flat (consp cur))
+        (let ((it (car cur)))
+          (unless (and (consp it) (keywordp (car it)))
+            (setq flat nil)))
+        (setq cur (cdr cur)))
+      (if (and flat (null cur))
+          raw
+        (let ((out nil))
+          (cl-labels
+              ((walk (item)
+                 (cond
+                  ((null item) nil)
+                  ((and (consp item) (keywordp (car item)))
+                   (push item out))
+                  ((listp item)
+                   (dolist (sub item) (walk sub))))))
+            (walk raw))
+          (nreverse out))))))
 
 (defun egaf-vector (&rest args)
   "Create a GPU vector graphic node (pixel-exact or `<svg viewBox>').

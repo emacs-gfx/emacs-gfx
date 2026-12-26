@@ -61,6 +61,9 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
     (egaf-xyz
      :group application :native nil :open egaf-xyz :doctor nil :deps (egfx egaf)
      :summary "Xiaoyuzhou FM native GPU desktop podcast client & mini-player")
+    (egaf-market
+     :group application :native nil :open egaf-market :doctor egaf-market-check-env :deps (egfx egaf)
+     :summary "Multi-market CN/HK/US & Options F5/F9 research, screener & charting workstation")
     (egfx-retro
      :group engine :native t :open egfx-retro-demo :doctor egfx-retro-doctor :deps (egfx egfx-game)
      :summary "Native libretro multi-system emulator host")

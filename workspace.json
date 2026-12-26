@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "note": "Emacs GFX Monorepo: packages/ holds core infrastructure (egfx, egaf, evoke, egfx-audio, egfx-wgpu, egfx-mesh — each projected to emacs-gfx/<pkg>); apps/ holds native GUI apps (egfx-browser, egaf-monitor, egaf-mesh, egaf-ncm, egaf-xyz — each projected to emacs-gfx/<app>); games/ holds the layered game ecosystem (egfx-game, egfx-retro, egfx-doom, egfx-tyrian, egfx-bevy, egfx-arcade — projected together to emacs-gfx/egfx-games).",
+  "note": "Emacs GFX Monorepo: packages/ holds core infrastructure (egfx, egaf, evoke, egfx-audio, egfx-wgpu, egfx-mesh — each projected to emacs-gfx/<pkg>); apps/ holds native GUI apps (egfx-browser, egaf-monitor, egaf-mesh, egaf-ncm, egaf-xyz, egaf-market — each projected to emacs-gfx/<app>); games/ holds the layered game ecosystem (egfx-game, egfx-retro, egfx-doom, egfx-tyrian, egfx-bevy, egfx-arcade — projected together to emacs-gfx/egfx-games).",
   "projections": {
     "egfx-games": {
       "prefix": "games",
@@ -95,6 +95,14 @@
       "branch": "main",
       "repo": "emacs-gfx/egaf-xyz",
       "url": "https://github.com/emacs-gfx/egaf-xyz.git",
+      "project": true
+    },
+    "egaf-market": {
+      "path": "apps/egaf-market",
+      "role": "application",
+      "branch": "main",
+      "repo": "emacs-gfx/egaf-market",
+      "url": "https://github.com/emacs-gfx/egaf-market.git",
       "project": true
     },
     "egfx-game": {

@@ -19,7 +19,7 @@ EGAF is organized into five orthogonal layers. Layers L0 through L3 provide hard
 | **L1 2D Layout & Virtualization** | Flexbox, 2D CSS Track Grid, layout-time elastic scroll virtualization, multi-span rich text, and subtree memoization | `:cols` (`:fr`, `:minmax`, `:col-span`), `:virtual-items`, `egaf-rich-text`, `egaf-portal` |
 | **L2 Style Cascade & Host Theme** | ECSS selector cascade, WCAG AA OKLCH host-theme synthesis, container queries, and demand-driven physics motion | `egaf-stylesheet`, `egaf-defstyle`, `egaf-host-theme-palette` (`'emacs`), `egaf-spring` |
 | **L3 Reactive State & Concurrency** | Fine-grained signals, path stores, non-blocking async I/O, component state, and native-IME canvas text editors | `egaf-ref`, `egaf-computed`, `egaf-store-create`, `egaf-process-run`, `egaf-defcomponent`, `egaf-defapp`, `egaf-editable` |
-| **L4 Widgets & Ecosystem Isomorphism** | Adaptive desktop widget kit, Spatial Text-Canvas Isomorphism engine, and headless Emacs ecosystem bridges | `egaf-toolbar`, `egaf-data-table`, `egaf-chart`, `egaf-dom`, `egaf-emacs`, `egaf-define-transient` |
+| **L4 Widgets & Ecosystem Isomorphism** | Adaptive desktop widget kit, Spatial Text-Canvas Isomorphism engine, and headless Emacs ecosystem bridges | `egaf-ui-toolbar`, `egaf-ui-data-table`, `egaf-ui-chart`, `egaf-dom`, `egaf-emacs`, `egaf-ui-define-transient` |
 
 ## 2. Spatial Text-Canvas Isomorphism (`egaf-dom`)
 
@@ -52,7 +52,7 @@ In EGAF, a GPU window is an optional view projection over a reactive state machi
 
 ## 4. Production Application Matrix
 
-Five production packages demonstrate EGAF across system telemetry, distributed workspaces, desktop music & podcast media, and high-concurrency visual catalogs:
+Six production packages demonstrate EGAF across system telemetry, financial charting & derivatives research, distributed workspaces, desktop music & podcast media, and high-concurrency visual catalogs:
 
 ### 1. `egaf-monitor` — Cross-Host Native GPU Activity Monitor
 Provides both a full desktop monitor (`M-x egaf-monitor`) and a compact docked strip (`M-x egaf-monitor-sidebar`) unifying telemetry across your local workstation and connected [`egfx-mesh`](/egfx-mesh/) remote Linux hosts:
@@ -73,7 +73,12 @@ Delivers a three-tab desktop podcast client (`M-x egaf-xyz`), docked mini-player
 - **Authentic Xiaoyuzhou Experience & 52px Clap Waveform**: 19-category Discover feeds, official subscription sorting (`最近更新` / `订阅时间` / `星标置顶`), cosmic listening mileage card & sticker wall, dynamic cover-tinted Episode Player with 52px high-energy clap histogram waveform, variable-speed `mpv` playback, and six cross-platform CJK × Latin font presets.
 - **Zero-CAPTCHA Auth & Emacs Note Synergy**: Official Web QR login, bi-directional cloud queue & second-level progress sync, interactive `*Xiaoyuzhou Shownotes*` (`N`) and `*Xiaoyuzhou Transcript*` (`L`) buffers (`RET` seeks), `[[xyz:episode:<eid>@<sec>]]` Org links (`egaf-xyz-org-insert-link`), and `C-x C-q` live Text-DOM queue editing.
 
-### 4. `egaf-mesh` & `egfx-arcade`
+### 4. `egaf-market` — Multi-Market Research, Options & Charting Workstation
+Delivers a 7-workspace CN/HK/US & Options research terminal (`M-x egaf-market`), compact watchlist sidebar (`M-x egaf-market-sidebar`), and headless programmable market engine:
+- **Charting, Screening, F9 PK & Full Options Desk**: 10-timeframe candlestick & intraday charts with CYQ chip distribution profiles, trendline/Fibonacci drawing tools, centered GPU research memos, multi-factor & convertible-bond double-low screener, 2–4 stock side-by-side F9 PK, 24+ underlying CN/US Options T-Matrix (Greeks, IV Smile, OI Wall & Max Pain, 8-preset multi-leg Payoff), and CN/US Treasury yield & global FX macro review.
+- **Isolated Real Holdings & Emacs Synergy**: Separate `real_holdings.json` multi-currency CNY valuation ledger alongside an isolated `1,000,000` paper/plan desk, `C-x C-q` live portfolio & watchlist buffer editing, `0 ms` `snapshot.json` cold boot, and centered GPU environment latency diagnostics (`M-x egaf-market-check-env`).
+
+### 5. `egaf-mesh` & `egfx-arcade`
 - **[`egaf-mesh`](/egfx-mesh/)**: Dockable multi-host persistent workspace sidebar and workbench orchestrating 120 FPS persistent GPU terminals, `/mesh:` native `Dired`, and remote Web services.
 - **[`EGFX ARCADE`](/game-ecosystem/)**: 26-title bilingual GPU cover-wall game launcher.
 
@@ -84,6 +89,7 @@ Install directly from the [`egfx` package archive](/introduction/#option-1-egfx-
 ```elisp
 ;; After adding ("egfx" . "https://emacs-gfx.github.io/packages/") to package-archives:
 M-x package-install RET egaf-monitor RET   ;; installs egfx + egaf + egaf-monitor
+M-x package-install RET egaf-market RET    ;; installs egfx + egaf + egaf-market
 M-x package-install RET egaf-ncm RET       ;; installs egfx + egaf + egaf-ncm
 M-x package-install RET egaf-xyz RET       ;; installs egfx + egaf + egaf-xyz
 M-x egfx-install-all-native RET            ;; downloads prebuilt egfx GPU engine
@@ -111,13 +117,13 @@ The following self-contained `egaf-defapp` defines a 120 FPS responsive GPU appl
   (lambda (app st vw _vh)
     (let ((tab (egaf-get app :tab 'all)))
       (egaf-vstack :width 'fill :height 'fill :bg (egaf-style-get st :bg)
-        (egaf-toolbar
+        (egaf-ui-toolbar
          :breakpoint 760.0
-         :center (egaf-segmented '((all "All") (core "Core") (ui "UI"))
+         :center (egaf-ui-segmented '((all "All") (core "Core") (ui "UI"))
                                  :bind :tab :item-width 68.0)
-         :right (egaf-search-bar :bind :query :input-id 'tasks-search
+         :right (egaf-ui-search-bar :bind :query :input-id 'tasks-search
                                  :width (if (< vw 560.0) 132.0 176.0)))
-        (egaf-data-table
+        (egaf-ui-data-table
          :key 'tbl :flex 1.0
          :row-id :id :bind :selected :filter :query :sort-by :ms
          :where (unless (eq tab 'all)

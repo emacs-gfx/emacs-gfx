@@ -1,0 +1,882 @@
+;;; egaf-market.el --- Multi-market F5/F9 research, screener & charting workstation -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Kinney Zhang
+
+;; Author: Kinney Zhang <vhkdzszh@gmail.com>
+;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
+;; Version: 0.2.0
+;; URL: https://github.com/emacs-gfx/egaf-market
+;; Keywords: convenience, tools, financial, gui, graphics
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.25") (egaf "0.1.19"))
+
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;;; Commentary:
+
+;; Eastmoney / Tonghuashun / TradingView-grade multi-market charting (`分时/5日/分钟/
+;; 日K/周K/月K/季K', `前复权/不复权/后复权', `MA/BOLL/EMA' + `VOL/MACD/KDJ/RSI' +
+;; right-side `CYQ 筹码分布峰' + `画线' trendline rays, Fibonacci retracements &
+;; horizontal levels + centered GPU `盘面随手记' timeline notes), live market
+;; session badge, `F5' 5-level order book, ticks & intraday anomaly radar,
+;; multi-factor & convertible-bond double-low screener, `F9' deep company
+;; fundamentals, centered GPU announcement reader & 2-4 stock side-by-side PK,
+;; sector/concept treemap, full multi-market Options & Derivatives T-matrix
+;; workstation (24+ CN/US underlyings, all expiries & strikes, full Greeks/value/
+;; leverage columns, IV Smile, OI Wall & Max Pain, 8-preset multi-leg Payoff
+;; diagram, single-contract K-line), 7-view macro/treasury-yield/FX/margin/
+;; block-trade/earnings review center, and isolated real broker holdings ledger
+;; (`real_holdings.json') + simulated paper/plan/LongPort desk for GNU Emacs 29.1+.
+;;
+;; Public API
+;;
+;; Load this package with (require 'egaf-market).  Only the interfaces listed
+;; below are supported for external consumers.
+;;
+;; Variable: egaf-market-default-theme
+;; Default visual appearance (`emacs' host OKLCH theme, `dark', or `light').
+;;
+;; Variable: egaf-market-color-scheme
+;; Directional price color convention (`cn' Red-Up/Green-Down or `intl' Green-Up/Red-Down).
+;;
+;; Variable: egaf-market-font-preset
+;; Financial typography preset (`quant', `pragmata', `wenkai', or `system').
+;;
+;; Variable: egaf-market-refresh-interval
+;; Periodic market polling interval in seconds (float, default 5.0).
+;;
+;; Variable: egaf-market-sidebar-width
+;; Width in character columns for `egaf-market-sidebar' (default 38).
+;;
+;; Variable: egaf-market-state-dir
+;; Local directory storing watchlist, paper/plan ledger, and `0600' broker config.
+;;
+;; Variable: egaf-market-node-program
+;; Node.js 18+ executable name or path used for `scripts/market-worker.mjs'.
+;;
+;; Variable: egaf-market-map
+;; User-customizable sparse keymap for `egaf-market' buffers.
+;;
+;; Hook: egaf-market-data-hook
+;; Normal hook run with `(APP)' whenever live market or portfolio state updates.
+;;
+;; Function: egaf-market ()
+;; Open the graphical CN/HK/US research, screener & charting workstation.
+;;;###autoload (autoload 'egaf-market "egaf-market" nil t)
+;;
+;; Function: egaf-market-sidebar ()
+;; Toggle the compact docked market watchlist & sparkline sidebar.
+;;;###autoload (autoload 'egaf-market-sidebar "egaf-market" nil t)
+;;
+;; Function: egaf-market-dispatch ()
+;; Open the centered EGAF GPU command & help panel for `egaf-market'.
+;;;###autoload (autoload 'egaf-market-dispatch "egaf-market" nil t)
+;;
+;; Function: egaf-market-search (&optional initial-query)
+;; Open the centered EGAF GPU All-Market Symbol Search Omnibox.
+;;;###autoload (autoload 'egaf-market-search "egaf-market" nil t)
+;;
+;; Function: egaf-market-refresh (&optional buffer)
+;; Trigger an immediate quote, chart, screener, F9, and portfolio refresh.
+;;;###autoload (autoload 'egaf-market-refresh "egaf-market" nil t)
+;;
+;; Function: egaf-market-select (symbol)
+;; Open or focus `egaf-market' on SYMBOL's live candlestick chart.
+;;;###autoload (autoload 'egaf-market-select "egaf-market" nil t)
+;;
+;; Function: egaf-market-configure-broker ()
+;; Configure optional LongPort OpenAPI credentials (`0600' `broker.json').
+;;;###autoload (autoload 'egaf-market-configure-broker "egaf-market" nil t)
+;;
+;; Function: egaf-market-export-report (&optional buffer)
+;; Project a formatted Org market & portfolio snapshot into `*Market Report*'.
+;;;###autoload (autoload 'egaf-market-export-report "egaf-market" nil t)
+;;
+;; Function: egaf-market-open-note (&optional symbol date-anchor)
+;; Open the centered EGAF GPU research memo modal synced with K-line markers.
+;;;###autoload (autoload 'egaf-market-open-note "egaf-market" nil t)
+;;
+;; Function: egaf-market-open-alerts ()
+;; Open the centered EGAF GPU Real-Time Price & %Chg Alert Manager popup.
+;;;###autoload (autoload 'egaf-market-open-alerts "egaf-market" nil t)
+;;
+;; Function: egaf-market-check-env ()
+;; Open the centered EGAF GPU runtime & multi-source latency diagnostics modal.
+;;;###autoload (autoload 'egaf-market-check-env "egaf-market" nil t)
+;;
+;; Function: egaf-market-org-insert-link ()
+;; Insert an Org `[[market:<symbol>][...]]' quote link at point.
+;;;###autoload (autoload 'egaf-market-org-insert-link "egaf-market" nil t)
+;;
+;; Function: egaf-market-org-open-link (path)
+;; Follow an Org `market:' link PATH into `egaf-market'.
+;;
+;; Function: egaf-market-mode-line-mode (&optional arg)
+;; Toggle live active ticker and unrealized PnL display in `global-mode-string'.
+;;;###autoload (autoload 'egaf-market-mode-line-mode "egaf-market" nil t)
+
+;;; Code:
+
+(eval-and-compile
+  (let ((lisp-dir
+         (catch 'found
+           (dolist (file (list (bound-and-true-p byte-compile-current-file)
+                               (and load-file-name
+                                    (not (string-suffix-p ".eln" load-file-name))
+                                    (file-truename load-file-name))
+                               (locate-library "egaf-market")
+                               buffer-file-name))
+             (when (stringp file)
+               (let ((dir (expand-file-name "lisp" (file-name-directory file))))
+                 (when (file-directory-p dir)
+                   (throw 'found dir))))))))
+    (when (and lisp-dir (not (member lisp-dir load-path)))
+      (add-to-list 'load-path lisp-dir))))
+
+(require 'egaf)
+(require 'egaf-market-api)
+(require 'egaf-market-dom)
+(require 'egaf-market-ui)
+(require 'egaf-market-emacs)
+
+(defgroup egaf-market nil
+  "Graphical CN/HK/US & Options research, screening and charting workstation."
+  :group 'applications
+  :prefix "egaf-market-")
+
+(defcustom egaf-market-default-theme 'emacs
+  "Default visual appearance for `egaf-market' (`emacs', `dark', or `light')."
+  :type '(choice (const :tag "Follow Emacs Host Theme" emacs)
+                 (const :tag "Terminal Dark" dark)
+                 (const :tag "Paper Light" light))
+  :group 'egaf-market)
+
+(defcustom egaf-market-color-scheme 'cn
+  "Directional color convention (`cn' Red-Up/Green-Down or `intl')."
+  :type '(choice (const :tag "CN Red-Up / Green-Down" cn)
+                 (const :tag "Global Green-Up / Red-Down" intl))
+  :group 'egaf-market)
+
+(defcustom egaf-market-font-preset 'quant
+  "Typography preset pairing aligned numerals with crisp CJK sans or serif."
+  :type '(choice (const :tag "Quant Gothic (JetBrains Mono + Source Han Sans SC)" quant)
+                 (const :tag "Compact Coder (PragmataPro + PingFang SC)" pragmata)
+                 (const :tag "Warm Serif (PragmataPro + LXGW WenKai)" wenkai)
+                 (const :tag "System Native (SF Pro Tabular + PingFang SC)" system))
+  :group 'egaf-market)
+
+(defcustom egaf-market-refresh-interval 5.0
+  "Periodic quote and K-line polling interval in seconds."
+  :type 'number
+  :group 'egaf-market)
+
+(defcustom egaf-market-sidebar-width 38
+  "Side-window width in character columns for `egaf-market-sidebar'."
+  :type 'integer
+  :group 'egaf-market)
+
+(defcustom egaf-market-state-dir (locate-user-emacs-file "egaf-market")
+  "Local directory storing watchlist, paper/plan ledger, and `0600' broker config."
+  :type 'directory
+  :group 'egaf-market)
+
+(defcustom egaf-market-node-program "node"
+  "Node.js 18+ executable name or path for `scripts/market-worker.mjs'."
+  :type 'string
+  :group 'egaf-market)
+
+(defvar-keymap egaf-market-map
+  :doc "User-customizable sparse keymap for `egaf-market' buffers."
+  "?" #'egaf-market-dispatch
+  "E" #'egaf-market-export-report)
+
+;;;; Lifecycle, Polling & Interactive Commands
+
+(defconst egaf-market--periods
+  '("1d" "5d" "5m" "15m" "30m" "60m" "1D" "1W" "1M" "1Q")
+  "Ordered charting periods from `分时' (`1d') up to `季K' (`1Q').")
+
+(defun egaf-market--saved-bool (saved key default)
+  "Read boolean KEY from SAVED plist (`:false' -> nil), falling back to DEFAULT."
+  (if (plist-member saved key)
+      (not (memq (plist-get saved key) '(nil :false)))
+    default))
+
+(defun egaf-market--initial-state ()
+  "Construct initial reactive state plist hydrated from `settings.json'."
+  (let* ((mock-p (eq egfx-default-backend 'mock))
+         (saved (egaf-market-api-load-settings))
+         (s-th (and (stringp (plist-get saved :theme))
+                    (intern (plist-get saved :theme))))
+         (th (cond ((memq s-th '(emacs dark light)) s-th)
+                   ((memq egaf-market-default-theme '(emacs dark light))
+                    egaf-market-default-theme)
+                   (t 'emacs)))
+         (s-fp (and (stringp (plist-get saved :font_preset))
+                    (intern (plist-get saved :font_preset))))
+         (fp (cond ((and s-fp (assq s-fp egaf-market-ui-font-presets)) s-fp)
+                   ((assq egaf-market-font-preset egaf-market-ui-font-presets)
+                    egaf-market-font-preset)
+                   (t 'quant)))
+         (s-cs (and (stringp (plist-get saved :color_scheme))
+                    (intern (plist-get saved :color_scheme))))
+         (cs (cond ((memq s-cs '(cn intl)) s-cs)
+                   ((eq egaf-market-color-scheme 'intl) 'intl)
+                   (t 'cn)))
+         (s-bms (cl-remove-if-not
+                 (lambda (s) (and (stringp s) (assoc s egaf-market-api-benchmark-catalog)))
+                 (plist-get saved :benchmark_symbols)))
+         (bm-syms (or s-bms (copy-sequence egaf-market-api-default-benchmarks)))
+         (show-br (egaf-market--saved-bool saved :show_breadth t))
+         (s-adj (let ((raw (plist-get saved :adj)))
+                  (if (equal raw "") "none" raw)))
+         (adj (if (member s-adj '("qfq" "none" "hfq")) s-adj "qfq"))
+         (s-mi (and (stringp (plist-get saved :main_ind))
+                    (intern (plist-get saved :main_ind))))
+         (main-ind (if (memq s-mi '(ma boll ema)) s-mi 'ma))
+         (s-si (and (stringp (plist-get saved :sub_ind))
+                    (intern (plist-get saved :sub_ind))))
+         (sub-ind (if (memq s-si '(vol macd kdj rsi)) s-si 'vol))
+         (s-cnt (plist-get saved :chart_count))
+         (cnt (if (and (numberp s-cnt) (>= s-cnt 18) (<= s-cnt 360))
+                  (round s-cnt)
+                90))
+         (w-open (egaf-market--saved-bool saved :watch_open t))
+         (f5-open (egaf-market--saved-bool saved :f5_dock_open t))
+         (s-iv (plist-get saved :refresh_interval))
+         (iv (if (and (numberp s-iv) (>= s-iv 2.0))
+                 (float s-iv)
+               (max 2.0 (float (or egaf-market-refresh-interval 5.0)))))
+         (paused (egaf-market--saved-bool saved :paused nil))
+         (client (egaf-market-client-create :mock-p mock-p))
+         (snap (unless mock-p (egaf-market-api-load-snapshot)))
+         (init-dash (if mock-p
+                        (egaf-market-api--mock-dashboard "sh601899" "1D" bm-syms)
+                      snap))
+         (init-sym (or (plist-get snap :selected_symbol) "sh601899"))
+         (init-per (or (plist-get snap :period) "1D"))
+         (init-opt (when mock-p (egaf-market-api--mock-options "510050" "2027-01")))
+         (init-f9 (when mock-p (egaf-market-api--mock-f9 "sh601899"))))
+    (list :client client
+          :owns-client t
+          :theme th
+          :font-preset fp
+          :color-scheme cs
+          :tab 'terminal
+          :prev-tab 'terminal
+          :benchmark-symbols bm-syms
+          :show-breadth show-br
+          :refresh-interval iv
+          :watch-open w-open
+          :f5-dock-open f5-open
+          :f5-drawer-open nil
+          :f5-sub 'orderbook
+          :radar-items nil
+          :watch-filter 'all
+          :watchlist-groups (plist-get init-dash :watchlist_groups)
+          :alerts (plist-get init-dash :alerts)
+          :boards-sub 'industry
+          :board-kind "industry"
+          :review-sub 'telegraph
+          :review-only-imp nil
+          :review-loading nil
+          :review-data nil
+          :account-sub 'positions
+          :paper-mode 'real
+          :real-holdings (plist-get init-dash :real_holdings)
+          :paused paused
+          :is-snapshot (and (not mock-p) (not (null snap)))
+          :loading (and (not mock-p) (null snap))
+          :query ""
+          :period init-per
+          :adj adj
+          :main-ind main-ind
+          :sub-ind sub-ind
+          :show-cyq nil
+          :chart-layout '1x1
+          :grid-focus 0
+          :grid-symbols (list init-sym "hk00700" "yh_NVDA" "sh000300")
+          :grid-klines (list (plist-get init-dash :kline) nil nil nil)
+          :overlay-symbol nil
+          :overlay-kline nil
+          :draw-tool nil
+          :draw-anchor nil
+          :ruler-active nil
+          :ruler-a nil
+          :ruler-b nil
+          :chart-offset 0
+          :chart-offset-float 0.0
+          :chart-count cnt
+          :chart-count-float (float cnt)
+          :default-chart-count cnt
+          :last-interact-ts 0.0
+          :selected-symbol init-sym
+          :selected-pos-id "T101"
+          :benchmarks (plist-get init-dash :benchmarks)
+          :watchlist (plist-get init-dash :watchlist)
+          :kline (plist-get init-dash :kline)
+          :kline-bars (plist-get (plist-get init-dash :kline) :bars)
+          :sectors (plist-get init-dash :sectors)
+          :breadth (plist-get init-dash :breadth)
+          :portfolio (plist-get init-dash :portfolio)
+          :updated-at (or (plist-get init-dash :updated_at) "—")
+          :scr-preset "cn_inflow"
+          :scr-board-code nil
+          :scr-board-name nil
+          :scr-mcap "all"
+          :scr-pe "all"
+          :scr-chg "all"
+          :scr-turn "all"
+          :scr-loading nil
+          :scr-data nil
+          :f9-mode 'single
+          :f9-loading nil
+          :f9-data init-f9
+          :pk-symbols '("sh601899" "sh600547" "sh600489")
+          :pk-days 250
+          :pk-loading nil
+          :pk-data nil
+          :opt-group 'all
+          :opt-underlying "510050"
+          :opt-expiry (plist-get init-opt :expiry)
+          :opt-col-mode 'standard
+          :opt-strike-range 'near16
+          :opt-dock-sub 'smile
+          :opt-selected-strike (plist-get init-opt :atm_strike)
+          :opt-selected-side 'call
+          :opt-strategy-preset 'bull-call
+          :opt-legs nil
+          :opt-contract-kline nil
+          :opt-loading nil
+          :opt-chain init-opt
+          :ticket-drawer-open nil
+          :ticket-symbol "sh601899"
+          :ticket-side 'long
+          :ticket-kind 'paper
+          :ticket-price ""
+          :ticket-qty "100"
+          :ticket-stop ""
+          :ticket-target ""
+          :ticket-reason "")))
+
+(defun egaf-market--on-mount (app)
+  "Apply configured palette, typography, and start non-blocking bootstrap."
+  (let ((th (egaf-untracked (egaf-get app :theme 'emacs))))
+    (unless (eq th 'emacs)
+      (egaf-set-palette app th)))
+  (egaf-market-ui-apply-font-preset
+   app (egaf-untracked (egaf-get app :font-preset egaf-market-font-preset)) t)
+  (let ((client (egaf-untracked (egaf-get app :client)))
+        (bms (or (egaf-untracked (egaf-get app :benchmark-symbols))
+                 egaf-market-api-default-benchmarks)))
+    (unless (egaf-market-client-mock-p client)
+      (if (not (plist-get (egaf-market-api-node-info) :ok))
+          (egaf-set app :loading nil)
+        (egaf-market-api-call
+         client "bootstrap"
+         (list :symbol (egaf-untracked (egaf-get app :selected-symbol))
+               :period (egaf-untracked (egaf-get app :period))
+               :adj (egaf-untracked (egaf-get app :adj))
+               :benchmarks (vconcat bms)
+               :days 360
+               :include_sectors t)
+         (lambda (ok data err)
+           (when (egaf-live-p app)
+             (if ok
+                 (egaf-market-api-apply-dashboard app data)
+               (egaf-set app :loading nil)
+               (egaf-ui-notify app (format "行情初始化失败: %s" err)
+                            :variant 'danger :placement 'top-center)))))))))
+
+(defun egaf-market--cleanup (app)
+  "Flush snapshot and stop `market-worker.mjs' when exclusively owned by APP."
+  (when (egaf-untracked (egaf-get app :owns-client t))
+    (egaf-market-api-save-snapshot-now app)
+    (when-let* ((client (egaf-untracked (egaf-get app :client))))
+      (egaf-market-api-stop client))))
+
+(defun egaf-market--poll-step (app done)
+  "Run one non-blocking market refresh tick for APP when unpaused and idle."
+  (if (or (egaf-untracked (egaf-get app :paused))
+          (< (- (float-time)
+                (float (or (egaf-untracked (egaf-get app :last-interact-ts)) 0.0)))
+             2.2))
+      (funcall done (egaf-untracked (egaf-get app :updated-at)))
+    (let ((client (egaf-untracked (egaf-get app :client)))
+          (tab (egaf-untracked (egaf-get app :tab)))
+          (sym (egaf-untracked (egaf-get app :selected-symbol)))
+          (per (egaf-untracked (egaf-get app :period)))
+          (adj (egaf-untracked (egaf-get app :adj)))
+          (bms (or (egaf-untracked (egaf-get app :benchmark-symbols))
+                   egaf-market-api-default-benchmarks))
+          (bkind (egaf-untracked (egaf-get app :board-kind))))
+      (egaf-market-api-call
+       client "poll"
+       (list :symbol sym :period per :adj adj :days 360
+             :benchmarks (vconcat bms)
+             :board_kind bkind
+             :include_sectors (eq tab 'boards))
+       (lambda (ok data _err)
+         (when (and ok (egaf-live-p app))
+           (egaf-market-api-apply-dashboard app data t))
+         (funcall done (egaf-untracked (egaf-get app :updated-at)))))
+      (when (and (eq tab 'screener)
+                 (null (egaf-untracked (egaf-get app :scr-data)))
+                 (not (egaf-untracked (egaf-get app :scr-loading))))
+        (egaf-market-api-load-screener app))
+      (when (and (eq tab 'terminal)
+                 (eq (egaf-untracked (egaf-get app :f5-sub)) 'radar))
+        (egaf-market-api-load-radar app))
+      (when (eq tab 'options)
+        (egaf-market-api-load-options app)))))
+
+(defun egaf-market--step-watchlist (app delta)
+  "Step active symbol on APP by DELTA rows across `:watchlist'."
+  (let* ((wl (egaf-untracked (egaf-get app :watchlist)))
+         (n (length wl)))
+    (when (> n 0)
+      (let* ((cur (egaf-untracked (egaf-get app :selected-symbol)))
+             (idx (or (cl-position cur wl :test #'equal
+                                   :key (lambda (r) (plist-get r :symbol)))
+                      0))
+             (nxt (nth (mod (+ idx delta) n) wl))
+             (sym (plist-get nxt :symbol)))
+        (when sym
+          (egaf-market-api-select-symbol app sym))))))
+
+(defun egaf-market--cycle-period (app delta)
+  "Step active chart period on APP by DELTA across `egaf-market--periods'."
+  (let* ((cur (or (egaf-untracked (egaf-get app :period)) "1D"))
+         (idx (or (cl-position cur egaf-market--periods :test #'equal) 6))
+         (nxt (nth (mod (+ idx delta) (length egaf-market--periods))
+                   egaf-market--periods)))
+    (egaf-market-api-select-symbol
+     app (egaf-untracked (egaf-get app :selected-symbol)) nxt)))
+
+(defun egaf-market--cycle-sub-indicator (app)
+  "Cycle sub-chart technical indicator across `(vol macd kdj rsi)'."
+  (let* ((inds '(vol macd kdj rsi))
+         (cur (or (egaf-untracked (egaf-get app :sub-ind)) 'vol))
+         (idx (or (cl-position cur inds) 0))
+         (nxt (nth (mod (1+ idx) (length inds)) inds)))
+    (egaf-set app :sub-ind nxt)))
+
+(defun egaf-market--cycle-main-indicator (app)
+  "Cycle main-chart overlay across `(ma boll ema)'."
+  (let* ((inds '(ma boll ema))
+         (cur (or (egaf-untracked (egaf-get app :main-ind)) 'ma))
+         (idx (or (cl-position cur inds) 0))
+         (nxt (nth (mod (1+ idx) (length inds)) inds)))
+    (egaf-set app :main-ind nxt)))
+
+(defun egaf-market-refresh (&optional buffer)
+  "Trigger an immediate quote, chart, screener, F9, and portfolio refresh."
+  (interactive)
+  (when-let* ((app (or (and buffer (egaf-app-find buffer))
+                       (egaf-app-find 'egaf-market))))
+    (let ((client (egaf-untracked (egaf-get app :client)))
+          (tab (egaf-untracked (egaf-get app :tab)))
+          (sym (egaf-untracked (egaf-get app :selected-symbol)))
+          (per (egaf-untracked (egaf-get app :period)))
+          (adj (egaf-untracked (egaf-get app :adj)))
+          (bms (or (egaf-untracked (egaf-get app :benchmark-symbols))
+                   egaf-market-api-default-benchmarks)))
+      (egaf-market-api-call
+       client "poll"
+       (list :symbol sym :period per :adj adj :days 360
+             :benchmarks (vconcat bms) :include_sectors t)
+       (lambda (ok data err)
+         (when (egaf-live-p app)
+           (if ok
+               (egaf-market-api-apply-dashboard app data)
+             (egaf-ui-notify app (format "刷新失败: %s" err)
+                          :variant 'warning :placement 'top-center)))))
+      (pcase tab
+        ('terminal (when (eq (egaf-untracked (egaf-get app :f5-sub)) 'radar)
+                     (egaf-market-api-load-radar app)))
+        ('screener (egaf-market-api-load-screener app))
+        ('f9       (if (eq (egaf-untracked (egaf-get app :f9-mode)) 'pk)
+                       (egaf-market-api-load-pk app)
+                     (egaf-market-api-load-f9 app sym)))
+        ('boards   (egaf-market-api-load-boards
+                    app (symbol-name (or (egaf-untracked (egaf-get app :boards-sub))
+                                         'industry))))
+        ('options  (egaf-market-api-load-options app))
+        ('review   (egaf-market-api-load-review app))))))
+
+(defun egaf-market-check-env ()
+  "Open centered EGAF GPU runtime & multi-source latency diagnostics modal."
+  (interactive)
+  (unless (egaf-app-find 'egaf-market)
+    (egaf-market))
+  (when-let* ((app (egaf-app-find 'egaf-market)))
+    (egaf-market-ui-open-env-check app)))
+
+(defun egaf-market-open-alerts ()
+  "Open centered EGAF GPU Real-Time Price & %Chg Alert Manager popup."
+  (interactive)
+  (unless (egaf-app-find 'egaf-market)
+    (egaf-market))
+  (when-let* ((app (egaf-app-find 'egaf-market)))
+    (egaf-market-ui-open-alerts app)))
+
+(defun egaf-market-search (&optional initial-query)
+  "Open centered EGAF GPU All-Market Symbol Search Omnibox with INITIAL-QUERY."
+  (interactive)
+  (unless (egaf-app-find 'egaf-market)
+    (egaf-market))
+  (when-let* ((app (egaf-app-find 'egaf-market)))
+    (egaf-market-ui-open-search app initial-query)))
+
+(defun egaf-market-select (symbol)
+  "Open or focus `egaf-market' directly on SYMBOL's candlestick view."
+  (interactive "sSymbol, Pinyin or Name (e.g. 药明康德 / 茅台 / gzmt / 600519 / 00700 / NVDA): ")
+  (egaf-market)
+  (when-let* ((app (egaf-app-find 'egaf-market)))
+    (egaf-set app :tab 'terminal)
+    (egaf-market-ui-submit-search app symbol nil)))
+
+(defun egaf-market-configure-broker ()
+  "Interactively configure LongPort OpenAPI credentials (`0600' `broker.json')."
+  (interactive)
+  (let* ((app (or (egaf-app-find 'egaf-market)
+                  (egaf-app-ensure 'egaf-market :headless t)))
+         (client (egaf-untracked (egaf-get app :client)))
+         (app-key (read-string "LongPort App Key (leave empty to switch back to Paper mode): "))
+         (mode (if (string-empty-p (string-trim app-key)) "paper" "longport"))
+         (secret (when (equal mode "longport")
+                   (read-passwd "LongPort App Secret: ")))
+         (token (when (equal mode "longport")
+                  (read-passwd "LongPort Access Token: "))))
+    (egaf-market-api-call
+     client "configure_broker"
+     (if (equal mode "paper")
+         '(:mode "paper")
+       (list :mode "longport" :appKey app-key :appSecret secret :accessToken token))
+     (lambda (ok data err)
+       (when (egaf-live-p app)
+         (if ok
+             (progn
+               (egaf-set app :portfolio data)
+               (egaf-ui-notify app (if (equal mode "longport")
+                                    "已启用长桥 LongPort OpenAPI 通道"
+                                  "已切换为本地模拟撮合与计划账本")
+                            :variant 'success :placement 'top-center))
+           (egaf-ui-notify app (format "配置失败: %s" err)
+                        :variant 'danger :placement 'top-center)))))))
+
+(defun egaf-market--summary-plist (app)
+  "Return pure-data summary plist for APP."
+  (let* ((kl (egaf-untracked (egaf-get app :kline)))
+         (q (plist-get kl :quote))
+         (pf (egaf-untracked (egaf-get app :portfolio))))
+    (list :tab (egaf-untracked (egaf-get app :tab))
+          :symbol (egaf-untracked (egaf-get app :selected-symbol))
+          :name (plist-get q :name)
+          :last (plist-get q :last)
+          :change-pct (plist-get q :change_pct)
+          :period (egaf-untracked (egaf-get app :period))
+          :adj (egaf-untracked (egaf-get app :adj))
+          :watchlist-count (length (egaf-untracked (egaf-get app :watchlist)))
+          :equity (plist-get pf :equity)
+          :unrealized-pnl (plist-get pf :unrealized_pnl)
+          :positions-count (length (plist-get pf :positions))
+          :plans-count (length (plist-get pf :plans)))))
+
+;;;; Declarative Application Shell & Centered EGAF GPU Command Panel
+
+(egaf-defapp egaf-market
+  :doc "Open the graphical CN/HK/US research, screener & charting workstation."
+  :buffer "*egaf-market*"
+  :width 1280 :height 800
+  :palette :theme
+  :aesthetic 'modern
+  :keymap egaf-market-map
+  :state #'egaf-market--initial-state
+  :render #'egaf-market--render
+  :on-mount #'egaf-market--on-mount
+  :on-unmount #'egaf-market--cleanup
+  :on-escape (lambda (a)
+               (cond
+                ((or (egaf-untracked (egaf-get a :draw-tool))
+                     (egaf-untracked (egaf-get a :draw-anchor)))
+                 (egaf-batch
+                   (egaf-set a :draw-tool nil)
+                   (egaf-set a :draw-anchor nil))
+                 t)
+                ((or (egaf-untracked (egaf-get a :ruler-active))
+                     (integerp (egaf-untracked (egaf-get a :ruler-a))))
+                 (egaf-batch
+                   (egaf-set a :ruler-active nil)
+                   (egaf-set a :ruler-a nil)
+                   (egaf-set a :ruler-b nil))
+                 t)
+                ((egaf-untracked (egaf-get a :f5-drawer-open))
+                 (egaf-set a :f5-drawer-open nil) t)
+                ((egaf-untracked (egaf-get a :ticket-drawer-open))
+                 (egaf-set a :ticket-drawer-open nil) t)
+                ((eq (egaf-untracked (egaf-get a :tab)) 'settings)
+                 (egaf-market-ui-switch-tab
+                  a (or (egaf-untracked (egaf-get a :prev-tab)) 'terminal))
+                 t)))
+  :poll (list :interval (lambda (a)
+                          (max 2.0 (float (or (egaf-untracked (egaf-get a :refresh-interval))
+                                              egaf-market-refresh-interval
+                                              5.0))))
+              :key :last-poll-tick :immediate nil :fn #'egaf-market--poll-step)
+  :actions
+  (list (list :tab #'egaf-market-ui-switch-tab
+              :doc "Switch workspace (`terminal', `screener', `f9', `boards', `options', `review', `paper', `settings')")
+        (list :open-options (lambda (a) (egaf-market-ui-switch-tab a 'options))
+              :doc "Open full multi-market Options & Derivatives T-Matrix Workstation" :keys "O")
+        (list :open-settings #'egaf-market-ui-toggle-settings
+              :doc "Open or close interactive Preferences & Customization page" :keys "S")
+        (list :open-alerts (lambda (a) (egaf-market-ui-open-alerts a))
+              :doc "Open centered GPU Real-Time Price & %Chg Alert Manager" :keys "a")
+        (list :toggle-cyq (lambda (a) (egaf-update a :show-cyq #'not))
+              :doc "Toggle right-side CYQ Chip Distribution Profile (`筹码分布峰')" :keys "y")
+        (list :toggle-draw-trend
+              (lambda (a)
+                (let ((cur (egaf-untracked (egaf-get a :draw-tool))))
+                  (egaf-batch
+                    (egaf-set a :ruler-active nil)
+                    (egaf-set a :draw-anchor nil)
+                    (egaf-set a :draw-tool (unless (eq cur 'trend) 'trend)))))
+              :doc "Toggle K-line two-point trendline ray drawing mode (`趋势射线')" :keys "d")
+        (list :toggle-ruler #'egaf-market-ui-toggle-ruler
+              :doc "Toggle two-bar K-line range ruler (`区间测距尺')" :keys "r")
+        (list :cycle-layout #'egaf-market-ui-cycle-chart-layout
+              :doc "Cycle multi-chart stage (`1x1', `1x2', `2x2', `mtf')" :keys "v")
+        (list :open-note (lambda (a)
+                           (egaf-market-ui-open-notes
+                            a (egaf-untracked (egaf-get a :selected-symbol))))
+              :doc "Open centered GPU research memo modal synced with K-line markers" :keys "n")
+        (list :check-env #'egaf-market-ui-open-env-check
+              :doc "Open centered GPU runtime & multi-source latency diagnostics" :keys "D")
+        (list :select-symbol (lambda (a sym &optional per adj)
+                               (egaf-market-api-select-symbol a sym per adj))
+              :doc "Switch active symbol and optional period / adjustment")
+        (list :search (lambda (a &optional q) (egaf-market-ui-open-search a q))
+              :doc "Open centered all-market symbol, pinyin & code search" :keys "/")
+        (list :toggle-watchlist (lambda (a &optional sym)
+                                  (egaf-market-ui-toggle-watchlist a sym))
+              :doc "Star or unstar current symbol in watchlist" :keys "f")
+        (list :toggle-watch-pane (lambda (a) (egaf-update a :watch-open #'not))
+              :doc "Collapse or expand left watchlist dock" :keys "z")
+        (list :toggle-f5-dock (lambda (a) (egaf-update a :f5-dock-open #'not))
+              :doc "Collapse or expand right F5 order-book & brief dock" :keys "p")
+        (list :cycle-sub-ind #'egaf-market--cycle-sub-indicator
+              :doc "Cycle sub-chart technical indicator (VOL / MACD / KDJ / RSI)" :keys "i")
+        (list :cycle-main-ind #'egaf-market--cycle-main-indicator
+              :doc "Cycle main-chart overlay (MA / BOLL / EMA)" :keys "m")
+        (list :cycle-font #'egaf-market-ui-cycle-font-preset
+              :doc "Cycle financial typography preset (JetBrains / Pragmata / WenKai / SF)"
+              :keys "F")
+        (list :refresh (lambda (a) (egaf-market-refresh (egaf-app-buffer a)))
+              :doc "Refresh market quotes, chart, screener, and F9 immediately" :keys "g")
+        (list :toggle-pause (lambda (a) (egaf-update a :paused #'not))
+              :doc "Pause or resume live quote polling" :keys "SPC")
+        (list :buy-ticket (lambda (a) (egaf-market-ui-open-ticket a :side 'long))
+              :doc "Jump to isolated Paper Desk pre-set to Buy / Long")
+        (list :sell-ticket (lambda (a) (egaf-market-ui-open-ticket a :side 'short))
+              :doc "Jump to isolated Paper Desk pre-set to Sell / Short")
+        (list :toggle-colors
+              (lambda (a)
+                (egaf-update a :color-scheme (lambda (s) (if (eq s 'intl) 'cn 'intl)))
+                (egaf-market-api-save-settings a))
+              :doc "Toggle Red-Up/Green-Down (`cn') vs Green-Up/Red-Down (`intl')" :keys "c")
+        (list :prev-timeframe (lambda (a) (egaf-market--cycle-period a -1))
+              :doc "Step to faster chart period (`[' )" :keys "[")
+        (list :next-timeframe (lambda (a) (egaf-market--cycle-period a 1))
+              :doc "Step to higher chart period (`]' )" :keys "]")
+        (list :pan-left (lambda (a) (egaf-market-ui-chart-pan a nil))
+              :doc "Slide K-line window left into earlier historical bars" :keys ",")
+        (list :pan-right (lambda (a)
+                           (let ((cnt (or (egaf-untracked (egaf-get a :chart-count)) 90)))
+                             (egaf-market-ui-chart-pan a (- (max 5 (round (* cnt 0.22)))))))
+              :doc "Slide K-line window right toward newer bars" :keys ".")
+        (list :zoom-out (lambda (a) (egaf-market-ui-chart-zoom a 1.24))
+              :doc "Zoom out K-line chart to view wider history" :keys "-")
+        (list :zoom-in (lambda (a) (egaf-market-ui-chart-zoom a 0.80))
+              :doc "Zoom in K-line chart to inspect candle details" :keys "=")
+        (list :reset-chart #'egaf-market-ui-chart-reset
+              :doc "Jump back to latest live K-line and default zoom" :keys "0")
+        (list :prev-symbol (lambda (a) (egaf-market--step-watchlist a -1))
+              :doc "Switch to previous watchlist symbol" :keys "M-p")
+        (list :next-symbol (lambda (a) (egaf-market--step-watchlist a 1))
+              :doc "Switch to next watchlist symbol" :keys "M-n")
+        (list :load-options (lambda (a u &optional exp)
+                              (egaf-set a :tab 'options)
+                              (egaf-market-api-load-options a u exp))
+              :doc "Load T-quote option chain for underlying U")
+        (list :cycle-theme #'egaf-market-ui-cycle-theme
+              :doc "Cycle Emacs Host / Dark / Light palette" :keys "t")
+        (list :export-report (lambda (a) (egaf-market-export-report (egaf-app-buffer a)))
+              :doc "Project market & portfolio report buffer (`*Market Report*')"))
+  :queries
+  (list (list :summary #'egaf-market--summary-plist
+              :doc "Return active symbol, quote, period, and portfolio summary plist")
+        (list :watchlist (lambda (a) (egaf-untracked (egaf-get a :watchlist)))
+              :doc "Return current watchlist quote plists")
+        (list :f9 (lambda (a) (egaf-untracked (egaf-get a :f9-data)))
+              :doc "Return active symbol F9 deep fundamentals plist")
+        (list :screener (lambda (a) (egaf-untracked (egaf-get a :scr-data)))
+              :doc "Return active screener result plist")
+        (list :portfolio (lambda (a) (egaf-untracked (egaf-get a :portfolio)))
+              :doc "Return isolated paper portfolio, conditional plans, and trades")
+        (list :real-holdings (lambda (a) (egaf-untracked (egaf-get a :real-holdings)))
+              :doc "Return isolated real broker holdings ledger & CNY valuation")
+        (list :options-chain (lambda (a) (egaf-untracked (egaf-get a :opt-chain)))
+              :doc "Return active T-quote option chain plist"))
+  :bookmark-make
+  (lambda (a)
+    (let ((tab (egaf-untracked (egaf-get a :tab)))
+          (sym (egaf-untracked (egaf-get a :selected-symbol)))
+          (per (egaf-untracked (egaf-get a :period))))
+      (cons (format "Market: %s (%s %s)" sym per tab)
+            (list (cons 'tab tab) (cons 'symbol sym) (cons 'period per)))))
+  :bookmark-jump
+  (lambda (a rec)
+    (egaf-batch
+      (when-let* ((sym (alist-get 'symbol rec)))
+        (egaf-market-api-select-symbol a sym (or (alist-get 'period rec) "1D")))
+      (when-let* ((tab (alist-get 'tab rec)))
+        (egaf-market-ui-switch-tab a tab))))
+  :shortcuts
+  (list (cons "1" (lambda (a) (egaf-market-ui-switch-tab a 'terminal)))
+        (cons "<f5>" (lambda (a) (egaf-market-ui-switch-tab a 'terminal)))
+        (cons "2" (lambda (a) (egaf-market-ui-switch-tab a 'screener)))
+        (cons "3" (lambda (a) (egaf-market-ui-switch-tab a 'f9)))
+        (cons "<f9>" (lambda (a) (egaf-market-ui-switch-tab a 'f9)))
+        (cons "4" (lambda (a) (egaf-market-ui-switch-tab a 'boards)))
+        (cons "5" (lambda (a) (egaf-market-ui-switch-tab a 'options)))
+        (cons "6" (lambda (a) (egaf-market-ui-switch-tab a 'review)))
+        (cons "7" (lambda (a) (egaf-market-ui-switch-tab a 'paper)))
+        (cons "+" (lambda (a) (egaf-market-ui-chart-zoom a 0.80)))
+        (cons "/" #'egaf-market-ui-open-search)))
+
+(egaf-ui-define-transient egaf-market-dispatch egaf-market
+  "Centered EGAF GPU command & help palette for `egaf-market'."
+  :banner
+  (lambda (a)
+    (if (null a)
+        "EGAF Multi-Market Research, Options, Screener & Charting Workstation"
+      (let ((s (egaf-market--summary-plist a)))
+        (format "Market · %s %s (%s) · 周期 %s · 自选 %d 只 · 触摸板无级精细缩放"
+                (or (plist-get s :name) (plist-get s :symbol) "")
+                (egaf-market-ui--fmt-price (plist-get s :last))
+                (egaf-market-ui--fmt-pct (plist-get s :change-pct))
+                (or (plist-get s :period) "1D")
+                (or (plist-get s :watchlist-count) 0)))))
+  (("七大工作区"
+    ("1"   "看盘终端 (F5 分时/筹码/画线)"    :action :tab :args (terminal))
+    ("2"   "选股中心 (多因子排行/可转债双低)" :action :tab :args (screener))
+    ("3"   "F9 深度资料与多股同屏 PK"        :action :tab :args (f9))
+    ("4"   "板块热力 (行业/概念穿透成分股)"  :action :tab :args (boards))
+    ("5"   "期权衍生品台 (全Greeks/策略损益)" :action :tab :args (options))
+    ("6"   "复盘与宏观汇率 (国债利差/两融)"  :action :tab :args (review))
+    ("7"   "实盘持仓记账与独立模拟盘"        :action :tab :args (paper))
+    ("O"   "直达期权衍生品工作台"            :action :open-options)
+    ("S"   "交互式偏好设置 (指数/配色/字体)" :action :open-settings)
+    ("/"   "全市场搜股票/拼音/代码"          :action :search)
+    ("M-p" "上一只自选标的"                  :action :prev-symbol :transient t)
+    ("M-n" "下一只自选标的"                  :action :next-symbol :transient t))
+   ("K 线画线、无级缩放、筹码峰与多图"
+    ("d" "开启/取消 K 线两点趋势射线画线" :action :toggle-draw-trend :transient t)
+    ("r" "开启/清除 K 线两根区间测距尺"   :action :toggle-ruler :transient t)
+    ("y" "切换右侧 CYQ 筹码分布峰与平均成本" :action :toggle-cyq :transient t)
+    ("v" "切换单图/双图/四图/三周期同屏"  :action :cycle-layout :transient t)
+    ("," "向左滑看更早 K 线 (自动懒加载)" :action :pan-left :transient t)
+    ("." "向右滑看后续 K 线 (或双指横滑)" :action :pan-right :transient t)
+    ("-" "缩小看更多 K 线 (或触摸板下滑)" :action :zoom-out :transient t)
+    ("=" "放大看细节 K 线 (或触摸板上滑)" :action :zoom-in :transient t)
+    ("0" "回到最新实时 K 线 (或双击图表)" :action :reset-chart :transient t)
+    ("[" "更快周期 (分时..季K)"           :action :prev-timeframe :transient t)
+    ("]" "更大周期 (分时..季K)"           :action :next-timeframe :transient t)
+    ("m" "切换主图叠加 (MA/BOLL/EMA)"     :action :cycle-main-ind :transient t)
+    ("i" "切换副图指标 (VOL/MACD/KDJ/RSI)" :action :cycle-sub-ind :transient t))
+   ("预警、随手记与环境工具"
+    ("a"   "实时到价突破与异动预警中心" :action :open-alerts)
+    ("n"   "盘面随手记与 K 线时间轴锚点" :action :open-note)
+    ("D"   "诊断运行环境与多源行情延迟" :action :check-env)
+    ("z"   "折叠 / 展开左侧自选栏"    :action :toggle-watch-pane :transient t)
+    ("p"   "折叠 / 展开右侧 F5 盘口"  :action :toggle-f5-dock :transient t)
+    ("f"   "收藏 / 移出自选"          :action :toggle-watchlist :transient t)
+    ("c"   "红绿涨跌配色切换"         :action :toggle-colors :transient t)
+    ("F"   "切换金融字体方案"         :action :cycle-font :transient t)
+    ("t"   "切换外观主题"             :action :cycle-theme :transient t)
+    ("g"   "立即刷新数据"             :action :refresh :transient t)
+    ("SPC" "暂停 / 恢复轮询"          :action :toggle-pause :transient t)
+    ("w"   "文本原位编排持仓/自选 (C-x C-q)" #'egaf-dom-toggle-edit)
+    ("s"   "显隐侧边栏看盘条"         #'egaf-market-sidebar))))
+
+(defun egaf-market-sidebar--sync-from-main (main)
+  "Mirror live state from MAIN `egaf-market' app into `egaf-market-sidebar'."
+  (when-let* ((sb (egaf-app-find 'egaf-market-sidebar)))
+    (when (and (egaf-live-p main) (egaf-live-p sb) (not (eq main sb)))
+      (egaf-batch
+        (egaf-set sb :benchmarks (egaf-untracked (egaf-get main :benchmarks)))
+        (egaf-set sb :watchlist (egaf-untracked (egaf-get main :watchlist)))
+        (egaf-set sb :selected-symbol (egaf-untracked (egaf-get main :selected-symbol)))
+        (egaf-set sb :kline (egaf-untracked (egaf-get main :kline)))
+        (egaf-set sb :color-scheme (egaf-untracked (egaf-get main :color-scheme)))
+        (egaf-set sb :updated-at (egaf-untracked (egaf-get main :updated-at)))))))
+
+(defun egaf-market-sidebar--initial-state ()
+  "Construct sidebar state sharing `egaf-market' worker when main app is open."
+  (let ((main (egaf-app-find 'egaf-market)))
+    (if (not (and main (egaf-live-p main)))
+        (egaf-market--initial-state)
+      (let ((st (copy-sequence (egaf-market--initial-state))))
+        (when-let* ((tmp-c (plist-get st :client)))
+          (egaf-market-api-stop tmp-c))
+        (setq st (plist-put st :client (egaf-untracked (egaf-get main :client)))
+              st (plist-put st :owns-client nil)
+              st (plist-put st :benchmarks (egaf-untracked (egaf-get main :benchmarks)))
+              st (plist-put st :watchlist (egaf-untracked (egaf-get main :watchlist)))
+              st (plist-put st :selected-symbol (egaf-untracked (egaf-get main :selected-symbol)))
+              st (plist-put st :kline (egaf-untracked (egaf-get main :kline)))
+              st (plist-put st :color-scheme (egaf-untracked (egaf-get main :color-scheme)))
+              st (plist-put st :updated-at (egaf-untracked (egaf-get main :updated-at))))
+        st))))
+
+(defun egaf-market-sidebar--on-mount (sb)
+  "Mount sidebar SB, syncing with main `egaf-market' when shared."
+  (add-hook 'egaf-market-data-hook #'egaf-market-sidebar--sync-from-main)
+  (if (egaf-untracked (egaf-get sb :owns-client t))
+      (egaf-market--on-mount sb)
+    (let ((th (egaf-untracked (egaf-get sb :theme 'emacs))))
+      (unless (eq th 'emacs)
+        (egaf-set-palette sb th)))
+    (egaf-market-ui-apply-font-preset
+     sb (egaf-untracked (egaf-get sb :font-preset egaf-market-font-preset)) t)))
+
+(defun egaf-market-sidebar--cleanup (sb)
+  "Clean up sidebar SB without killing a shared `egaf-market' worker."
+  (remove-hook 'egaf-market-data-hook #'egaf-market-sidebar--sync-from-main)
+  (egaf-market--cleanup sb))
+
+(defun egaf-market-sidebar--poll-step (sb done)
+  "Poll standalone sidebar SB, or defer when main `egaf-market' is active."
+  (let ((main (egaf-app-find 'egaf-market)))
+    (if (and main (egaf-live-p main) (not (eq main sb)))
+        (progn
+          (egaf-market-sidebar--sync-from-main main)
+          (funcall done (egaf-untracked (egaf-get sb :updated-at))))
+      (egaf-market--poll-step sb done))))
+
+(egaf-defapp egaf-market-sidebar
+  :doc "Toggle the compact docked market watchlist & sparkline sidebar."
+  :buffer "*egaf-market-sidebar*"
+  :side 'right
+  :side-width egaf-market-sidebar-width
+  :toggle t
+  :palette :theme
+  :state #'egaf-market-sidebar--initial-state
+  :render #'egaf-market--render-sidebar
+  :on-mount #'egaf-market-sidebar--on-mount
+  :on-unmount #'egaf-market-sidebar--cleanup
+  :poll (list :interval 6.0 :key :last-poll-tick :immediate nil
+              :fn #'egaf-market-sidebar--poll-step))
+
+(provide 'egaf-market)
+;;; egaf-market.el ends here
