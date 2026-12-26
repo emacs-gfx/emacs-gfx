@@ -185,7 +185,9 @@ current page and prompts to edit metadata."
   (interactive
    (let* ((in-browser (derived-mode-p 'egfx-browser-mode))
           (st (and in-browser (egfx-browser-state)))
-          (cur-url (or (and st (plist-get st :url)) ""))
+          (cur-url (or (and st (or (plist-get st :canonical-url)
+                                   (plist-get st :url)))
+                       ""))
           (u (read-string "Bookmark URL: " cur-url))
           (existing (egfx-browser--store-bookmark-get u))
           (def-title (or (and existing (plist-get existing :title))
@@ -200,7 +202,10 @@ current page and prompts to edit metadata."
            (read-string "Tags (comma-separated): " def-tags)
            (read-string "Notes: " def-notes))))
   (let* ((st (and (null url) (derived-mode-p 'egfx-browser-mode) (egfx-browser-state)))
-         (u (string-trim (or url (and st (plist-get st :url)) ""))))
+         (u (string-trim (or url
+                             (and st (or (plist-get st :canonical-url)
+                                         (plist-get st :url)))
+                             ""))))
     (when (string-empty-p u)
       (user-error "Cannot bookmark empty URL"))
     (let* ((ttl (or title (and st (plist-get st :title)) u))
@@ -222,7 +227,7 @@ With prefix argument EDIT, open the interactive metadata editor instead."
   (if edit
       (call-interactively #'egfx-browser-bookmark-add)
     (let* ((st (egfx-browser-state))
-           (url (or (plist-get st :url) ""))
+           (url (or (plist-get st :canonical-url) (plist-get st :url) ""))
            (ttl (or (plist-get st :title) "")))
       (when (or (string-empty-p url)
                 (and (fboundp 'egfx-browser--start-page-url-p)

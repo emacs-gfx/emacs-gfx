@@ -2682,7 +2682,10 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
                 "pid": os.getpid(),
                 "uptime_sec": round(time.time() - self.started_at, 2),
                 "address": self.address_str,
+                "runtime_dir": str(self.runtime_dir),
                 "store_dir": str(self.store.store_dir),
+                "memory_docs": 0,
+                "memory_urls": 0,
                 "latest_seq": self.events.seq,
                 "worker_running": self.worker.running(),
                 "worker_available": worker_avail,
@@ -3844,11 +3847,12 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
             }
 
         if method == "remote.open_file":
-            gw = self._resolve_remote_gateway(p.get("host"))
-            rpath = str(p.get("remote_path") or "").strip()
+            gw = self._resolve_remote_gateway(p.get("host") or p.get("node"))
+            rpath = str(p.get("remote_path") or p.get("path") or "").strip()
             if not rpath:
                 raise RpcFail(ERR_USAGE, "remote.open_file 缺少 remote_path", "usage")
             bg = _as_bool(p.get("background"), False)
+            open_tab = _as_bool(p.get("open_tab"), True)
             mres = await self._call_remote_gateway_rpc(
                 gw, "static.mount", {"path": rpath}, timeout=8.0
             )
@@ -3858,23 +3862,53 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
             mapped_u = await self._ensure_remote_loopback_url(
                 raw_u, gw.session_id, gw.profile
             )
-            tab = self.store.open_or_append_tab(
-                gw.session_id,
-                mapped_u,
-                title=str(mres.get("name") or ""),
-                profile=gw.profile,
-                active=not bg,
-                host_mode="embedded",
-                owner_client="",
+            resolved_p = str(mres.get("path") or rpath)
+            canon_u = (
+                f"mesh://{gw.host}{resolved_p}"
+                if resolved_p.startswith("/")
+                else f"mesh://{gw.host}/{resolved_p}"
             )
-            self.publish_event("tab.opened", {"tab": tab, "background": bg})
-            self._schedule_remote_mirror_for_session(gw.session_id)
+            m_pfx = ""
+            s_idx = mapped_u.find("/s/")
+            if s_idx >= 0:
+                sl = mapped_u.find("/", s_idx + 3)
+                if sl >= 0:
+                    m_pfx = mapped_u[: sl + 1]
+            root_d = str(mres.get("root_dir") or "").rstrip("/")
+            if not root_d and "/" in resolved_p and not mres.get("is_dir"):
+                root_d = resolved_p.rsplit("/", 1)[0]
+            d_pfx = (
+                (f"mesh://{gw.host}{root_d}/" if root_d.startswith("/") else f"mesh://{gw.host}/{root_d}/")
+                if root_d
+                else ""
+            )
+            title = str(mres.get("name") or "")
+            tab = None
+            if open_tab:
+                tab = self.store.open_or_append_tab(
+                    gw.session_id,
+                    mapped_u,
+                    title=title,
+                    profile=gw.profile,
+                    active=not bg,
+                    host_mode="embedded",
+                    owner_client="",
+                )
+                self.publish_event(
+                    "tab.opened",
+                    {"tab": tab, "background": bg, "canonical_url": canon_u},
+                )
+                self._schedule_remote_mirror_for_session(gw.session_id)
             return {
                 "ok": True,
                 "host": gw.host,
                 "session_id": gw.session_id,
                 "profile": gw.profile,
-                "remote_path": str(mres.get("path") or rpath),
+                "remote_path": resolved_p,
+                "canonical_url": canon_u,
+                "mount_prefix": m_pfx,
+                "mesh_dir_prefix": d_pfx,
+                "title": title,
                 "url": mapped_u,
                 "tab": tab,
             }

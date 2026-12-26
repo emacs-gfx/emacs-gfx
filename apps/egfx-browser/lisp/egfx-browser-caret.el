@@ -33,6 +33,7 @@
 (declare-function egfx-browser-copy-selection "egfx-browser-app" ())
 (declare-function egfx-browser-clip-org "egfx-browser-integrations" (&optional full-page))
 (declare-function egfx-browser-clip-markdown "egfx-browser-integrations" (&optional full-page))
+(declare-function egfx-browser-selection-act "egfx-browser-integrations" (&optional action-fn))
 (declare-function evil-make-overriding-map "evil-core" (keymap &optional state copy))
 (declare-function evil-normalize-keymaps "evil-core" (&optional state))
 
@@ -264,7 +265,8 @@ selection to the caret (serialized with any in-flight move steps)."
     (pcase-dolist (`(,keys ,command)
                    '((("y s" "y y" "M-w") egfx-browser-copy-selection)
                      (("y o") egfx-browser-clip-org)
-                     (("y m") egfx-browser-clip-markdown)))
+                     (("y m") egfx-browser-clip-markdown)
+                     (("y a") egfx-browser-selection-act)))
       (dolist (key keys)
         (define-key map (kbd key) (egfx-browser--caret-actor command))))
     (dolist (key '("<escape>" "C-g"))

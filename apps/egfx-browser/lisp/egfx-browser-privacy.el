@@ -108,6 +108,21 @@ Rules starting with `@@' add exceptions; lines starting with `!' are ignored."
                 :value-type (choice (const :tag "Engine default" nil) string))
   :group 'egfx-browser)
 
+(defcustom egfx-browser-site-rules nil
+  "Declarative per-site policy alist `(DOMAIN-OR-HOST . PLIST)'.
+Each DOMAIN-OR-HOST matches the exact hostname and its subdomains (for
+example, `\"gemini.google.com\"' or `\"figma.com\"').  Supported PLIST keys:
+  `:user-agent'   Preset name (such as `\"firefox-desktop\"' or
+                  `\"chrome-desktop\"') or a full User-Agent string
+  `:passthrough'  Non-nil to enter raw-key `PASS' mode automatically on visit
+Interactive per-origin overrides saved in SQLite `site_prefs' take precedence
+over `egfx-browser-site-rules', and manual per-tab overrides take precedence
+over both."
+  :type '(alist :key-type (string :tag "Domain or hostname")
+                :value-type (plist :options ((:user-agent (choice string symbol))
+                                             (:passthrough boolean))))
+  :group 'egfx-browser)
+
 (defcustom egfx-browser-proxy nil
   "Optional proxy URL for new `egfx-browser' views, or nil for system default.
 Accepts `nil' (OS default), `\"direct\"' (bypass proxy), or a URL such as
@@ -2068,13 +2083,159 @@ Optional CALLBACK is invoked as `(CALLBACK OK RESULT ERR)'."
      (eq fmt 'storage-state))))
 
 ;; ---------------------------------------------------------------------------
-;; User-Agent & Proxy Switching
+;; Per-Site Policy Resolution & User-Agent / Proxy Switching
 ;; ---------------------------------------------------------------------------
 
+(declare-function egfx-browser--origin-of "egfx-browser-app" (url-or-origin))
+(declare-function egfx-browser--apply-site-policy "egfx-browser-app"
+                  (buf &optional url from-nav-changed))
+(defvar egfx-browser--user-agent-tab-override)
+(defvar egfx-browser--applied-canvas-ua)
+
+(defun egfx-browser--normalize-user-agent-value (user-agent)
+  "Normalize USER-AGENT preset name, symbol, or raw string (nil = default)."
+  (let ((raw (cond
+              ((null user-agent) nil)
+              ((symbolp user-agent) (symbol-name user-agent))
+              ((stringp user-agent) (string-trim user-agent))
+              (t nil))))
+    (cond
+     ((or (null raw) (string-empty-p raw) (string= (downcase raw) "default"))
+      nil)
+     ((assoc raw egfx-browser-user-agent-presets)
+      (cdr (assoc raw egfx-browser-user-agent-presets)))
+     (t raw))))
+
+(defun egfx-browser--user-agent-short-label (user-agent)
+  "Return preset name or compact label for USER-AGENT string."
+  (if (or (null user-agent) (and (stringp user-agent) (string-empty-p user-agent)))
+      "default"
+    (or (car (cl-rassoc user-agent egfx-browser-user-agent-presets :test #'equal))
+        (truncate-string-to-width user-agent 24 nil nil "…"))))
+
+(defun egfx-browser--site-rule-for-url (url)
+  "Return the most specific matching rule in `egfx-browser-site-rules' for URL."
+  (let ((host (downcase (string-trim (or (egfx-browser--store-host-of-url (or url "")) ""))))
+        (best nil)
+        (best-len -1))
+    (when (and (not (string-empty-p host)) (listp egfx-browser-site-rules))
+      (dolist (entry egfx-browser-site-rules)
+        (when (and (consp entry) (stringp (car entry)))
+          (let* ((pat (string-trim (downcase (car entry))))
+                 (dom (string-remove-prefix "." pat)))
+            (when (and (not (string-empty-p dom))
+                       (> (length dom) best-len)
+                       (or (string= host dom)
+                           (string-suffix-p (concat "." dom) host)))
+              (setq best entry
+                    best-len (length dom)))))))
+    best))
+
+(defun egfx-browser--effective-site-user-agent (url &optional profile-dir private-p tab-override)
+  "Resolve effective User-Agent for URL across tab, site, rules, and global."
+  (cond
+   ((consp tab-override)
+    (cdr tab-override))
+   (t
+    (let* ((sp-ua (and (not private-p)
+                       (egfx-browser--store-trackable-url-p url)
+                       (fboundp 'egfx-browser--origin-of)
+                       (let ((egfx-browser--store-dir-override
+                              (or profile-dir egfx-browser--store-dir-override)))
+                         (ignore-errors
+                           (egfx-browser--store-site-pref-get
+                            (egfx-browser--origin-of url) 'user-agent)))))
+           (rule (cdr (egfx-browser--site-rule-for-url url)))
+           (rule-ua (and (listp rule) (plist-get rule :user-agent))))
+      (cond
+       ((and (stringp sp-ua) (not (string-empty-p sp-ua)))
+        (egfx-browser--normalize-user-agent-value sp-ua))
+       (rule-ua
+        (egfx-browser--normalize-user-agent-value rule-ua))
+       (t
+        (egfx-browser--normalize-user-agent-value egfx-browser-user-agent)))))))
+
+(defun egfx-browser--effective-site-passthrough-p (url &optional profile-dir private-p)
+  "Return non-nil when URL matches a per-origin or declarative auto-PASS rule."
+  (let* ((sp-ps (and (not private-p)
+                     (egfx-browser--store-trackable-url-p url)
+                     (fboundp 'egfx-browser--origin-of)
+                     (let ((egfx-browser--store-dir-override
+                            (or profile-dir egfx-browser--store-dir-override)))
+                       (ignore-errors
+                         (egfx-browser--store-site-pref-get
+                          (egfx-browser--origin-of url) 'passthrough)))))
+         (rule (cdr (egfx-browser--site-rule-for-url url)))
+         (rule-ps (and (listp rule) (plist-get rule :passthrough))))
+    (cond
+     ((or (eq sp-ps 'off) (equal sp-ps "off")) nil)
+     ((or (eq sp-ps 'on) (equal sp-ps "on") (eq sp-ps t)) t)
+     (rule-ps t)
+     (t nil))))
+
+(defun egfx-browser-set-site-user-agent (&optional user-agent origin)
+  "Persist per-origin USER-AGENT override for ORIGIN (`A U', nil resets).
+Synchronizes open non-private browser tabs on ORIGIN in the active profile."
+  (interactive
+   (progn
+     (egfx-browser--ensure-buffer)
+     (when egfx-browser--private
+       (user-error "Per-site User-Agent overrides are not saved in private tabs (use A u for tab override)"))
+     (unless (egfx-browser--store-trackable-url-p egfx-browser--url)
+       (user-error "Current page has no trackable http(s) origin"))
+     (let* ((orig (egfx-browser--origin-of egfx-browser--url))
+            (cur (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
+                   (egfx-browser--store-site-pref-get orig 'user-agent)))
+            (names (mapcar #'car egfx-browser-user-agent-presets))
+            (pick (completing-read
+                   (format "User-Agent for %s [current: %s, \"default\" clears]: "
+                           orig (egfx-browser--user-agent-short-label cur))
+                   names nil nil nil nil "default")))
+       (list pick orig))))
+  (let* ((in-br (derived-mode-p 'egfx-browser-mode))
+         (pdir (if (and in-br egfx-browser--profile-dir)
+                   egfx-browser--profile-dir
+                 (egfx-browser--active-profile-dir)))
+         (orig (cond
+                ((and (stringp origin) (not (string-empty-p (string-trim origin))))
+                 (egfx-browser--origin-of (string-trim origin)))
+                ((and in-br (egfx-browser--store-trackable-url-p egfx-browser--url))
+                 (egfx-browser--origin-of egfx-browser--url))
+                (t (user-error "No trackable site origin for per-site User-Agent"))))
+         (norm (egfx-browser--normalize-user-agent-value user-agent)))
+    (when (and in-br egfx-browser--private (null origin))
+      (user-error "Per-site User-Agent overrides are not saved in private tabs"))
+    (let ((egfx-browser--store-dir-override pdir))
+      (egfx-browser--store-site-pref-set orig 'user-agent norm))
+    (when (fboundp 'egfx-browser--all-buffers)
+      (let ((exp-pdir (expand-file-name pdir)))
+        (dolist (b (egfx-browser--all-buffers))
+          (when (and (buffer-live-p b)
+                     (not (buffer-local-value 'egfx-browser--private b)))
+            (let ((b-url (buffer-local-value 'egfx-browser--url b))
+                  (b-pdir (buffer-local-value 'egfx-browser--profile-dir b)))
+              (when (and (equal (and (stringp b-pdir) (expand-file-name b-pdir)) exp-pdir)
+                         (egfx-browser--store-trackable-url-p b-url)
+                         (equal (egfx-browser--origin-of b-url) orig))
+                (with-current-buffer b
+                  (setq egfx-browser--user-agent-tab-override nil)
+                  (when (fboundp 'egfx-browser--apply-site-policy)
+                    (egfx-browser--apply-site-policy b b-url)))))))))
+    (when (and in-br (called-interactively-p 'any))
+      (egfx-browser-reload t))
+    (when (called-interactively-p 'any)
+      (message "Site User-Agent for %s: %s"
+               orig
+               (if norm
+                   (egfx-browser--user-agent-short-label norm)
+                 "cleared (follows global/default)")))
+    norm))
+
 (defun egfx-browser-set-user-agent (user-agent &optional global)
-  "Set USER-AGENT for the current `egfx-browser' buffer (nil/\"default\" resets).
-With prefix argument GLOBAL, also update `egfx-browser-user-agent' and apply
-to all live browser buffers."
+  "Set USER-AGENT for the current `egfx-browser' buffer (nil resets).
+With single prefix argument GLOBAL (`C-u'), update `egfx-browser-user-agent'
+and re-sync live browser buffers.  With double prefix (`C-u C-u') or `site',
+persist USER-AGENT for the current site's origin in SQLite `site_prefs'."
   (interactive
    (let* ((names (mapcar #'car egfx-browser-user-agent-presets))
           (pick (completing-read "User-Agent preset or custom string: "
@@ -2083,38 +2244,47 @@ to all live browser buffers."
           (ua (if entry (cdr entry)
                 (unless (string-empty-p (string-trim pick)) (string-trim pick)))))
      (list ua current-prefix-arg)))
-  (unless global
-    (egfx-browser--ensure-buffer))
-  (let* ((norm (cond
-                ((null user-agent) nil)
-                ((assoc user-agent egfx-browser-user-agent-presets)
-                 (cdr (assoc user-agent egfx-browser-user-agent-presets)))
-                ((and (stringp user-agent) (not (string-empty-p (string-trim user-agent))))
-                 (string-trim user-agent))
-                (t nil)))
-         (saved nil))
-    (when global
-      (setq saved (egfx-browser--pref-set 'egfx-browser-user-agent norm))
-      (when (fboundp 'egfx-browser--all-buffers)
-        (dolist (b (egfx-browser--all-buffers))
-          (when (buffer-live-p b)
-            (with-current-buffer b
-              (setq egfx-browser--user-agent norm)
-              (when (and (boundp 'egfx-browser--canvas) egfx-browser--canvas)
-                (egfx-browser--call egfx-browser--canvas 'set-user-agent norm)))))))
-    (when (derived-mode-p 'egfx-browser-mode)
-      (setq egfx-browser--user-agent norm)
-      (when (and (boundp 'egfx-browser--canvas) egfx-browser--canvas)
-        (egfx-browser--call egfx-browser--canvas 'set-user-agent norm))
+  (if (or (eq global 'site) (equal global '(16)))
+      (egfx-browser-set-site-user-agent user-agent)
+    (unless global
+      (egfx-browser--ensure-buffer))
+    (let* ((norm (egfx-browser--normalize-user-agent-value user-agent))
+           (saved nil))
+      (when global
+        (setq saved (egfx-browser--pref-set 'egfx-browser-user-agent norm))
+        (when (fboundp 'egfx-browser--all-buffers)
+          (dolist (b (egfx-browser--all-buffers))
+            (when (buffer-live-p b)
+              (with-current-buffer b
+                (setq egfx-browser--user-agent-tab-override nil)
+                (let ((eff (egfx-browser--effective-site-user-agent
+                            egfx-browser--url egfx-browser--profile-dir
+                            egfx-browser--private nil)))
+                  (setq egfx-browser--user-agent eff
+                        egfx-browser--applied-canvas-ua eff)
+                  (when (and (boundp 'egfx-browser--canvas) egfx-browser--canvas)
+                    (egfx-browser--call egfx-browser--canvas 'set-user-agent eff))))))))
+      (when (derived-mode-p 'egfx-browser-mode)
+        (unless global
+          (setq egfx-browser--user-agent-tab-override (and norm (cons t norm))))
+        (let ((eff (if global
+                       (egfx-browser--effective-site-user-agent
+                        egfx-browser--url egfx-browser--profile-dir
+                        egfx-browser--private nil)
+                     norm)))
+          (setq egfx-browser--user-agent eff
+                egfx-browser--applied-canvas-ua eff)
+          (when (and (boundp 'egfx-browser--canvas) egfx-browser--canvas)
+            (egfx-browser--call egfx-browser--canvas 'set-user-agent eff))
+          (when (called-interactively-p 'any)
+            (egfx-browser-reload t))))
       (when (called-interactively-p 'any)
-        (egfx-browser-reload t)))
-    (when (called-interactively-p 'any)
-      (message "User-Agent %s: %s"
-               (if global
-                   (format "(global, %s)" (if saved "saved" "session only"))
-                 "(this tab)")
-               (or norm "engine default")))
-    norm))
+        (message "User-Agent %s: %s"
+                 (if global
+                     (format "(global, %s)" (if saved "saved" "session only"))
+                   "(this tab)")
+                 (or norm "engine default")))
+      norm)))
 
 (defun egfx-browser-set-proxy (proxy)
   "Configure `egfx-browser-proxy' to PROXY for new browser views.

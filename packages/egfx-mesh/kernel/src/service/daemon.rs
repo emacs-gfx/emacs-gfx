@@ -47,6 +47,29 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tokio::time::timeout;
 
+fn format_mesh_file_uri(host: &str, remote_path: &str) -> String {
+    let h = host.trim();
+    let p = remote_path.trim();
+    if h.is_empty() || p.is_empty() {
+        return String::new();
+    }
+    if p.starts_with('/') {
+        format!("mesh://{h}{p}")
+    } else {
+        format!("mesh://{h}/{p}")
+    }
+}
+
+fn extract_static_mount_prefix(url: &str) -> String {
+    if let Some(pos) = url.find("/s/") {
+        let after = &url[pos + 3..];
+        if let Some(slash) = after.find('/') {
+            return url[..pos + 3 + slash + 1].to_string();
+        }
+    }
+    String::new()
+}
+
 struct ClientConn {
     conn_id: u64,
     tx: mpsc::UnboundedSender<String>,
@@ -775,6 +798,7 @@ impl KernelDaemon {
                 let worker_running = self.kernel.host.is_running().await;
                 let worker_available = self.kernel.host.binary_path().is_some();
                 let server_live_count = self.kernel.live_count().await;
+                let (memory_docs, memory_urls) = self.memory.stats().unwrap_or((0, 0));
                 Ok(json!({
                     "ok": true,
                     "server_pid": std::process::id(),
@@ -786,6 +810,8 @@ impl KernelDaemon {
                     "app_root": self.app_root.to_string_lossy(),
                     "runtime_dir": self.runtime_dir.to_string_lossy(),
                     "store_dir": self.db.store_dir().to_string_lossy(),
+                    "memory_docs": memory_docs,
+                    "memory_urls": memory_urls,
                     "remote_control": rc_status,
                     "worker_running": worker_running,
                     "worker_available": worker_available,
@@ -1884,15 +1910,155 @@ impl KernelDaemon {
 
             "remote.open_file" => {
                 let sid = self.param_session(&p, &caller_sid);
-                let gw = self
-                    .gateway_for_session(&sid)
-                    .await
-                    .ok_or_else(|| RpcFail::not_found("当前未连接远程浏览器服务"))?;
-                let mounted = gw
-                    .remote_rpc("static.mount", json!({ "path": str_field(&p, "path", "") }), 8.0)
-                    .await
-                    .map_err(RpcFail::internal)?;
-                Ok(mounted)
+                let host_p = str_field(&p, "host", &str_field(&p, "node", ""));
+                let rpath = {
+                    let rp = str_field(&p, "remote_path", "");
+                    if rp.is_empty() {
+                        str_field(&p, "path", "")
+                    } else {
+                        rp
+                    }
+                };
+                if rpath.is_empty() {
+                    return Err(RpcFail::usage("remote.open_file 缺少 remote_path"));
+                }
+                let bg = bool_field(&p, "background");
+                let open_tab = p.get("open_tab").and_then(|v| v.as_bool()).unwrap_or(true);
+                let gw = if !host_p.is_empty() {
+                    self.gateway_by_node_name(&host_p).await
+                } else {
+                    match self.gateway_for_session(&sid).await {
+                        Some(g) => Some(g),
+                        None => self.live_gateways().await.into_iter().next(),
+                    }
+                }
+                .ok_or_else(|| RpcFail::not_found("当前未连接远程浏览器服务"))?;
+
+                let (mapped_u, resolved_path, title, mount_prefix, mesh_dir_prefix) =
+                    match gw
+                        .remote_rpc("static.mount", json!({ "path": rpath }), 8.0)
+                        .await
+                    {
+                        Ok(mounted) => {
+                            let raw_u = str_field(&mounted, "url", "");
+                            if raw_u.is_empty() {
+                                return Err(RpcFail::internal("远端静态文件挂载未返回 URL"));
+                            }
+                            let mapped = gw.ensure_loopback_forward(&raw_u).await;
+                            let r_full = {
+                                let mp = str_field(&mounted, "path", "");
+                                if !mp.is_empty() {
+                                    mp
+                                } else {
+                                    let root = str_field(&mounted, "root_dir", "");
+                                    let ent = str_field(&mounted, "entry", "");
+                                    if !root.is_empty() && !ent.is_empty() {
+                                        format!("{}/{}", root.trim_end_matches('/'), ent)
+                                    } else if !root.is_empty() {
+                                        root
+                                    } else {
+                                        rpath.clone()
+                                    }
+                                }
+                            };
+                            let ttl = {
+                                let nm = str_field(&mounted, "name", "");
+                                if !nm.is_empty() {
+                                    nm
+                                } else {
+                                    Path::new(&r_full)
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(&r_full)
+                                        .to_string()
+                                }
+                            };
+                            let m_pfx = extract_static_mount_prefix(&mapped);
+                            let root_d = str_field(&mounted, "root_dir", "");
+                            let d_pfx = if !root_d.is_empty() {
+                                format!(
+                                    "{}/",
+                                    format_mesh_file_uri(&gw.host, root_d.trim_end_matches('/'))
+                                )
+                            } else {
+                                String::new()
+                            };
+                            (mapped, r_full, ttl, m_pfx, d_pfx)
+                        }
+                        Err(_) => {
+                            let read_res = gw
+                                .remote_rpc("vfs.read", json!({ "path": rpath }), 10.0)
+                                .await
+                                .map_err(RpcFail::internal)?;
+                            let txt = str_field(&read_res, "text", "");
+                            let ext = Path::new(&rpath)
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("html");
+                            let (u, _) = stage_show_payload(
+                                &self.runtime_dir,
+                                &txt,
+                                Some(ext),
+                                Some(&rpath),
+                            )
+                            .map_err(RpcFail::internal)?;
+                            let ttl = Path::new(&rpath)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(&rpath)
+                                .to_string();
+                            (u, rpath.clone(), ttl, String::new(), String::new())
+                        }
+                    };
+                let canonical_url = format_mesh_file_uri(&gw.host, &resolved_path);
+                let tab = if open_tab {
+                    let gui_owner = self.first_gui_client_id(&gw.session_id).await;
+                    let owner_str = if !bg {
+                        gui_owner.as_deref().unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    let t = self
+                        .db
+                        .open_or_append_tab(
+                            &gw.session_id,
+                            &mapped_u,
+                            None,
+                            &title,
+                            &gw.profile,
+                            false,
+                            !bg,
+                            "embedded",
+                            owner_str,
+                        )
+                        .map_err(|e| RpcFail::internal(e.to_string()))?;
+                    self.publish_event(
+                        "tab.opened",
+                        json!({
+                            "tab": t,
+                            "background": bg,
+                            "canonical_url": canonical_url,
+                        }),
+                        None,
+                    )
+                    .await;
+                    t
+                } else {
+                    Value::Null
+                };
+                Ok(json!({
+                    "ok": true,
+                    "host": gw.host,
+                    "session_id": gw.session_id,
+                    "profile": gw.profile,
+                    "remote_path": resolved_path,
+                    "canonical_url": canonical_url,
+                    "mount_prefix": mount_prefix,
+                    "mesh_dir_prefix": mesh_dir_prefix,
+                    "title": title,
+                    "url": mapped_u,
+                    "tab": tab,
+                }))
             }
 
             "remote.stage_upload" => {
@@ -2195,6 +2361,19 @@ impl KernelDaemon {
             // ---------------------------------------------------------------
             // L3 Temporal Web Memory (`memory.*`)
             // ---------------------------------------------------------------
+
+            "memory.stats" => {
+                let (memory_docs, memory_urls) = self
+                    .memory
+                    .stats()
+                    .map_err(|e| RpcFail::internal(e.to_string()))?;
+                Ok(json!({
+                    "ok": true,
+                    "memory_docs": memory_docs,
+                    "memory_urls": memory_urls,
+                    "store_dir": self.db.store_dir().to_string_lossy(),
+                }))
+            }
 
             "memory.ingest" => {
                 let sid = self.param_session(&p, &caller_sid);
@@ -3102,6 +3281,7 @@ impl KernelDaemon {
                 let raw_target = str_field(&p, "target", "");
                 let content = str_field(&p, "content", "");
                 let fmt = str_field(&p, "format", "");
+                let mut canonical_url = String::new();
 
                 let url = if !content.is_empty() {
                     let (u, _) = stage_show_payload(
@@ -3112,6 +3292,9 @@ impl KernelDaemon {
                     )
                     .map_err(RpcFail::internal)?;
                     u
+                } else if raw_target.starts_with("mesh://") || raw_target.starts_with("/mesh:") {
+                    canonical_url = raw_target.clone();
+                    raw_target
                 } else if raw_target.starts_with("http://")
                     || raw_target.starts_with("https://")
                     || raw_target.starts_with("file://")
@@ -3123,19 +3306,49 @@ impl KernelDaemon {
                     }
                 } else if !raw_target.is_empty() {
                     if let Some(gw) = self.gateway_by_node_name(&node).await {
-                        let read_res = gw
-                            .remote_rpc("vfs.read", json!({ "path": raw_target }), 10.0)
+                        if let Ok(mounted) = gw
+                            .remote_rpc("static.mount", json!({ "path": raw_target }), 8.0)
                             .await
-                            .map_err(RpcFail::internal)?;
-                        let txt = str_field(&read_res, "text", "");
-                        let ext = Path::new(&raw_target)
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("md");
-                        let (u, _) =
-                            stage_show_payload(&self.runtime_dir, &txt, Some(ext), Some(&raw_target))
+                        {
+                            let raw_u = str_field(&mounted, "url", "");
+                            let r_full = {
+                                let mp = str_field(&mounted, "path", "");
+                                if !mp.is_empty() {
+                                    mp
+                                } else {
+                                    let root = str_field(&mounted, "root_dir", "");
+                                    let ent = str_field(&mounted, "entry", "");
+                                    if !root.is_empty() && !ent.is_empty() {
+                                        format!("{}/{}", root.trim_end_matches('/'), ent)
+                                    } else if !root.is_empty() {
+                                        root
+                                    } else {
+                                        raw_target.clone()
+                                    }
+                                }
+                            };
+                            canonical_url = format_mesh_file_uri(&gw.host, &r_full);
+                            gw.ensure_loopback_forward(&raw_u).await
+                        } else {
+                            let read_res = gw
+                                .remote_rpc("vfs.read", json!({ "path": raw_target }), 10.0)
+                                .await
                                 .map_err(RpcFail::internal)?;
-                        u
+                            let txt = str_field(&read_res, "text", "");
+                            let ext = Path::new(&raw_target)
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("md");
+                            let (u, _) = stage_show_payload(
+                                &self.runtime_dir,
+                                &txt,
+                                Some(ext),
+                                Some(&raw_target),
+                            )
+                            .map_err(RpcFail::internal)?;
+                            canonical_url = format_mesh_file_uri(&gw.host, &raw_target);
+                            u
+                        }
                     } else {
                         let local_p = expand_tilde(&raw_target);
                         if !local_p.exists() {
@@ -3157,11 +3370,21 @@ impl KernelDaemon {
 
                 self.publish_event(
                     "bridge.present",
-                    json!({ "url": url, "title": title, "node": node }),
+                    json!({
+                        "url": url,
+                        "canonical_url": canonical_url,
+                        "title": title,
+                        "node": node,
+                    }),
                     None,
                 )
                 .await;
-                Ok(json!({ "ok": true, "url": url, "title": title }))
+                Ok(json!({
+                    "ok": true,
+                    "url": url,
+                    "canonical_url": canonical_url,
+                    "title": title,
+                }))
             }
 
             "eye.report" => {
@@ -4187,6 +4410,17 @@ impl KernelDaemon {
     }
 
     async fn normalize_open_target_url(&self, raw_url: &str, p: &Value) -> Result<String, RpcFail> {
+        if raw_url.starts_with("mesh://") {
+            return Ok(raw_url.to_string());
+        }
+        if let Some(rest) = raw_url.strip_prefix("/mesh:") {
+            if let Some((host, rpath)) = rest.split_once(':') {
+                let uri = format_mesh_file_uri(host, rpath);
+                if !uri.is_empty() {
+                    return Ok(uri);
+                }
+            }
+        }
         if let Some(rest) = raw_url.strip_prefix("file://") {
             if bool_field(p, "serve_http") || !has_local_desktop_gui(&self.app_root) {
                 let mounted = self

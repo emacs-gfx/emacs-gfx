@@ -127,12 +127,12 @@ On GUI frames, `egfx-browser` renders its tab and navigation chrome on a persist
 | Key | Command | Description |
 | --- | --- | --- |
 | `j`/`k`, `n`/`p`, `C-n`/`C-p`, `<down>`/`<up>` | `egfx-browser-scroll-down` / `up` | Scroll page or active SPA inner container vertically |
-| `C-b`/`C-f`, `<left>`/`<right>` | `egfx-browser-scroll-left` / `right` | Scroll horizontally |
+| `C-b`/`C-f`, `<left>`/`<right>` | `egfx-browser-scroll-left` / `right` | Scroll horizontally (Vimium `z H` / `z L` jump to left / right edge) |
 | `SPC`/`C-v`/`<next>`, `DEL`/`S-SPC`/`M-v`/`<prior>` | `egfx-browser-scroll-page-down` / `up` | Scroll one viewport page |
 | `<`/`M-<`, `>`/`M->` | `egfx-browser-scroll-top` / `bottom` | Jump to top / bottom |
 | `f` / `F` | `egfx-browser-hint-follow` / `follow-background` | Prefix-free Link Hints (click/focus or open in background) |
 | `i`, `M-i` | `egfx-browser-focus-input` | Focus primary visible text input (`INPUT` mode) |
-| `C-z` | `egfx-browser-toggle-passthrough` | Toggle raw single-key passthrough (`ESC`/`C-g` exits) |
+| `C-z` | `egfx-browser-toggle-passthrough` | Toggle raw single-key passthrough (`ESC`/`C-g` exits; `C-u C-z` persists auto-PASS for site) |
 | `d` | `egfx-browser-color-scheme-toggle` | Toggle site color scheme (`C-u d` cycles global `auto`/`dark`/`light`) |
 | `R` | `egfx-browser-reader-mode` | Toggle in-place Reader Mode (`C-u R` opens in native Emacs buffer) |
 | `m` | `egfx-browser-toggle-mute` | Toggle audio mute for current tab |
@@ -145,7 +145,7 @@ On GUI frames, `egfx-browser` renders its tab and navigation chrome on a persist
 
 | Key | Command | Description |
 | --- | --- | --- |
-| `b` | `egfx-browser-bookmark-toggle` | Toggle bookmark (`C-u b` edits title, folder, tags, notes) |
+| `b` | `egfx-browser-bookmark-toggle` | Toggle bookmark (`C-u b` edits metadata; remote Mesh files bookmark canonical `mesh://<host>/<path>`) |
 | `B` | `egfx-browser-bookmarks` | Open `*Browser Bookmarks*` manager |
 | `H` | `egfx-browser-history` | Open `*Browser History*` manager |
 | `D` | `egfx-browser-downloads` | Open `*Browser Downloads*` manager |
@@ -153,8 +153,10 @@ On GUI frames, `egfx-browser` renders its tab and navigation chrome on a persist
 | `w`, `y y` | `egfx-browser-copy-url` | Copy current URL to kill ring |
 | `M-w`, `s-c`, `y s` | `egfx-browser-copy-selection` | Copy page text selection to kill ring |
 | `y f` | `egfx-browser-hint-yank` | Copy hinted link URL to kill ring |
-| `y c` | `egfx-browser-hint-copy-code` | Copy hinted code block (omitting line-number gutters & controls) |
-| `C` (Vimium `c`) | `egfx-browser-caret-mode` | Keyboard caret browsing & visual text selection (`v`/`C-SPC` mark, `y s`/`y o`/`y m` copy/clip, `ESC`/`C-g` exit) |
+| `y c` / `y T` / `y p` | `hint-copy-code` / `table` / `element` | Copy hinted code block, HTML `<table>` (Markdown/Org), or paragraph/blockquote |
+| `y M` / `y O` | `copy-markdown-link` / `copy-org-link` | Copy `[TITLE](URL)` or `[[URL][TITLE]]` directly to kill ring |
+| `y a` | `egfx-browser-selection-act` | Run extensible Emacs action (`egfx-browser-selection-actions`) on page selection |
+| `C` (Vimium `c`) | `egfx-browser-caret-mode` | Keyboard caret browsing & visual text selection (`v`/`C-SPC` mark, `y s`/`y a`/`y o`/`y m` copy/act/clip, `ESC`/`C-g` exit) |
 | `y o`, `C-c C-o` | `egfx-browser-clip-org` | Clip selection or full article (`C-u`) as Org |
 | `y m` | `egfx-browser-clip-markdown` | Clip selection or full article (`C-u`) as Markdown |
 | `y l`, `C-c C-l` | `egfx-browser-org-store-link` | Store Org link `[[URL][TITLE]]` |
@@ -164,6 +166,7 @@ On GUI frames, `egfx-browser` renders its tab and navigation chrome on a persist
 
 | Keys | Command | Description |
 | --- | --- | --- |
+| `M +` / `M /` / `M =` | `memory-index-page` / `memory-search` / `memory-diff` | Index current page immediately, search full-text Page Memory, or diff against previous visit |
 | `M S` / `M r` / `M v` / `M l` / `M X` | `session-switch` / `restore` / `save` / `list` / `delete` | Switch isolated workspaces (delegating `remote:*` to `remote-connect`), or restore/save/list/delete local tab sessions without mixing workspaces |
 | `A c` / `A x` / `A D` | `site-cookies` / `clear-site-data` / `forget-site` | Inspect site cookies (incl. `HttpOnly`) & storage / clear this site data / forget site (data + history + overrides) |
 | `A X` | `clear-data` | Clear browsing data across the active profile by scope & time |
@@ -171,7 +174,7 @@ On GUI frames, `egfx-browser` renders its tab and navigation chrome on a persist
 | `A P` / `A O` / `A N` / `A L` / `A K` | `profile-switch` / `open-in-profile` / `create` / `list` / `delete` | Switch active profile / open tab in profile / create / list / delete |
 | `A E` | `egfx-browser-export-cookies` | Export native cookies (incl. `HttpOnly`) & `localStorage` as Playwright `storageState.json`, Cookie JSON, or Netscape `cookies.txt` (`0600`) |
 | `A I` / `A B` / `A S` / `A F` / `A M` | `import-site-cookies` / `import-browser-cookies` / `sync-domain-cookies` / `import-cookies-file` / `import-browser-bookmarks` | Reuse desktop logins (current site / browser scope / domain list / file) or import Chromium bookmarks |
-| `A u` / `A p` / `A r` / `A R` | `set-user-agent` / `set-proxy` / `permissions` / `reset-permissions` | Set User-Agent / proxy / view or reset site permissions |
+| `A u` / `A U` / `A p` / `A r` / `A R` | `set-user-agent` / `set-site-user-agent` / `set-proxy` / `permissions` / `reset-permissions` | Set tab/global (`C-u`) or per-site User-Agent (`egfx-browser-site-rules`) / proxy / site permissions |
 | `G p` / `G P` / `G s` / `G h` / `G v` | `print` / `export-pdf` / `screenshot` / `save-page` / `view-source` | Print / PDF / PNG screenshot (`C-u` full) / save HTML / view source |
 | `G c` / `G d` / `G i` | `console` / `devtools` / `page-info` | Console REPL / native DevTools (`<f12>`, `C-u` detach/dock) / page security info (`I`) |
 | `G u` / `G U` / `G b` | `userscripts` / `userscripts-reload` / `browse-url-install` | List or reload UserScripts / install `browse-url` (`C-u` uninstall) |

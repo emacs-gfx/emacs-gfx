@@ -272,13 +272,17 @@ Never spawns an external OS browser."
       (setq egfx-mesh--last-event-seq seq))
     (pcase topic
       ("bridge.present"
-       (let ((url (alist-get 'url data))
-             (node (alist-get 'node data)))
-         (when (and (stringp url) (not (string-empty-p url)))
+       (let* ((url (alist-get 'url data))
+              (canon (alist-get 'canonical_url data))
+              (target-u (if (and (stringp canon) (not (string-empty-p canon)))
+                            canon
+                          url))
+              (node (alist-get 'node data)))
+         (when (and (stringp target-u) (not (string-empty-p target-u)))
            (run-at-time
             0 nil
             (lambda ()
-              (funcall egfx-mesh-open-url-function url node))))))
+              (funcall egfx-mesh-open-url-function target-u node))))))
       ("clip.updated"
        (let ((txt (alist-get 'text data))
              (src (alist-get 'source_node data)))

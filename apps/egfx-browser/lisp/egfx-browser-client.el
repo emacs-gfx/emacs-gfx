@@ -25,6 +25,9 @@
 (require 'egfx-browser-session)
 
 (declare-function egfx-browser--all-buffers "egfx-browser-app" ())
+(declare-function egfx-browser--active-browser-buffer "egfx-browser-app" ())
+(declare-function egfx-browser--active-profile-dir "egfx-browser-privacy" ())
+(declare-function egfx-browser--format-memory-last-ingest "egfx-browser-app" (&optional info))
 (declare-function egfx-browser--refresh-chrome "egfx-browser-app" ())
 (declare-function egfx-browser--refresh-all-chrome "egfx-browser-app" ())
 (declare-function egfx-browser--tabs-refresh-buffer "egfx-browser-tabs" ())
@@ -47,6 +50,7 @@
 (defvar egfx-browser--title)
 (defvar egfx-browser--url)
 (defvar egfx-browser--private)
+(defvar egfx-browser--memory-last-ingest)
 
 ;; ---------------------------------------------------------------------------
 ;; Public Customization & Hooks (zero `-mode' suffixes)
@@ -1357,12 +1361,34 @@ connects to (or starts) `egfx-browserd' when enabled."
          (host-bin (egfx-browser--client-headless-host-bin nil))
          (server-live (or (and st (alist-get 'server_live_tabs st))
                           (length (and st (append (alist-get 'worker_tabs st) nil)))))
+         (runtime-dir (or (and st (alist-get 'runtime_dir st))
+                          (and info (alist-get 'runtime_dir info))))
+         (store-dir (or (and st (alist-get 'store_dir st))
+                        (and info (alist-get 'store_dir info))))
+         (prof-dir (and (fboundp 'egfx-browser--active-profile-dir)
+                        (ignore-errors (egfx-browser--active-profile-dir))))
+         (store-match (and (stringp store-dir) (stringp prof-dir)
+                           (equal (file-name-as-directory (file-truename (expand-file-name store-dir)))
+                                  (file-name-as-directory (file-truename (expand-file-name prof-dir))))))
+         (mem-docs (or (and st (alist-get 'memory_docs st)) 0))
+         (mem-urls (or (and st (alist-get 'memory_urls st)) 0))
+         (abuf (and (fboundp 'egfx-browser--active-browser-buffer)
+                    (egfx-browser--active-browser-buffer)))
+         (last-ing (and (buffer-live-p abuf)
+                        (boundp 'egfx-browser--memory-last-ingest)
+                        (buffer-local-value 'egfx-browser--memory-last-ingest abuf)))
          (res (list :connected connected
                     :engine engine
                     :capabilities caps
                     :kernel-bin kernel-bin
                     :host-bin host-bin
                     :protocol-rev (or (and info (alist-get 'protocol_rev info)) 0)
+                    :runtime-dir runtime-dir
+                    :store-dir store-dir
+                    :store-matches-profile store-match
+                    :memory-docs mem-docs
+                    :memory-urls mem-urls
+                    :last-memory-ingest last-ing
                     :client-id (egfx-browser--client-id)
                     :client-label (egfx-browser--effective-client-label)
                     :session (egfx-browser--active-session)
@@ -1402,6 +1428,23 @@ connects to (or starts) `egfx-browserd' when enabled."
                             (info (format "running (PID %s, detached)"
                                           (alist-get 'pid info)))
                             (t "offline (local SQLite WAL active)")))
+              (format "Runtime / Store: %s | store: %s%s"
+                      (or runtime-dir "(offline)")
+                      (or store-dir "(offline)")
+                      (cond ((not store-dir) "")
+                            (store-match " (matches active profile)")
+                            (prof-dir (format " (MISMATCH vs profile %s)" prof-dir))
+                            (t "")))
+              (format "Page Memory:     %s%s"
+                      (cond ((not connected) "daemon offline")
+                            ((not (member "memory" caps)) "unavailable (requires egfx-meshd)")
+                            (t (format "%d indexed snapshot%s (%d URL%s)"
+                                       mem-docs (if (= mem-docs 1) "" "s")
+                                       mem-urls (if (= mem-urls 1) "" "s"))))
+                      (if (and last-ing (fboundp 'egfx-browser--format-memory-last-ingest))
+                          (format " | active tab: %s"
+                                  (egfx-browser--format-memory-last-ingest last-ing))
+                        ""))
               (format "Headless host:   %s (%d server-live tab%s%s)"
                       (if (plist-get res :worker-running)
                           "running"
@@ -1438,6 +1481,53 @@ connects to (or starts) `egfx-browserd' when enabled."
 
 (defvar egfx-browser--client-memory-fast-cache nil
   "Short-lived `(KEY EXPIRES-AT . HITS)' memo cache for Omnibar/History recall.")
+
+(defvar egfx-browser--client-memory-status-cache nil
+  "Short-lived `(EXPIRES-AT . STATUS-PLIST)' memo cache for Hub Memory UI.")
+
+(defun egfx-browser--client-invalidate-memory-caches ()
+  "Invalidate short-lived Page Memory search and status caches."
+  (setq egfx-browser--client-memory-fast-cache nil
+        egfx-browser--client-memory-status-cache nil))
+
+(defun egfx-browser--client-memory-status-fast ()
+  "Return non-blocking Page Memory status plist for Browser Hub empty states.
+Keys: `:state' (`disabled', `offline', `unsupported', or `ready'),
+`:doc-count', `:url-count', `:store-dir', and `:store-matches-profile'."
+  (let ((now (float-time)))
+    (if (and egfx-browser--client-memory-status-cache
+             (< now (car egfx-browser--client-memory-status-cache)))
+        (cdr egfx-browser--client-memory-status-cache)
+      (let* ((res
+              (cond
+               ((eq egfx-browser-server-policy 'disabled)
+                (list :state 'disabled :doc-count 0 :url-count 0))
+               ((not (or (egfx-browser--client-connected-p)
+                         (and (not noninteractive)
+                              (egfx-browser--client-read-broker-info)
+                              (ignore-errors (egfx-browser--client-ensure-connected nil)))))
+                (list :state 'offline :doc-count 0 :url-count 0))
+               ((not (egfx-browser--client-has-capability-p "memory"))
+                (list :state 'unsupported :doc-count 0 :url-count 0))
+               (t
+                (let* ((st (or (egfx-browser--client-rpc-fast "memory.stats" nil 0.15)
+                               (egfx-browser--client-rpc-fast "server.status" nil 0.15)))
+                       (docs (or (alist-get 'memory_docs st) 0))
+                       (urls (or (alist-get 'memory_urls st) 0))
+                       (sdir (alist-get 'store_dir st))
+                       (pdir (and (fboundp 'egfx-browser--active-profile-dir)
+                                  (ignore-errors (egfx-browser--active-profile-dir))))
+                       (match (and (stringp sdir) (stringp pdir)
+                                   (equal (file-name-as-directory (file-truename (expand-file-name sdir)))
+                                          (file-name-as-directory (file-truename (expand-file-name pdir)))))))
+                  (list :state 'ready
+                        :doc-count docs
+                        :url-count urls
+                        :store-dir sdir
+                        :store-matches-profile match))))))
+        (setq egfx-browser--client-memory-status-cache
+              (cons (+ now 1.5) res))
+        res))))
 
 (defun egfx-browser--client-rpc-fast (method params timeout-sec)
   "Send METHOD with PARAMS on an already-live socket waiting up to TIMEOUT-SEC.

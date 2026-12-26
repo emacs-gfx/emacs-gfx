@@ -132,12 +132,12 @@ GUI 窗口下，`egfx-browser` 默认通过常驻 `egaf` 120 FPS GPU 画布渲�
 | 按键 | 命令 | 说明 |
 | --- | --- | --- |
 | `j`/`k`, `n`/`p`, `C-n`/`C-p`, `<down>`/`<up>` | `egfx-browser-scroll-down` / `up` | 纵向滚动（自动识别 SPA 内部可滚容器） |
-| `C-b`/`C-f`, `<left>`/`<right>` | `egfx-browser-scroll-left` / `right` | 横向滚动 |
+| `C-b`/`C-f`, `<left>`/`<right>` | `egfx-browser-scroll-left` / `right` | 横向滚动（Vimium `z H` / `z L` 直达最左 / 最右边缘） |
 | `SPC`/`C-v`/`<next>`, `DEL`/`S-SPC`/`M-v`/`<prior>` | `egfx-browser-scroll-page-down` / `up` | 整屏翻页 |
 | `<`/`M-<`, `>`/`M->` | `egfx-browser-scroll-top` / `bottom` | 跳到页首 / 页尾 |
 | `f` / `F` | `egfx-browser-hint-follow` / `follow-background` | 键盘 Link Hints（前台点击或聚焦输入 / 后台打开链接） |
 | `i`, `M-i` | `egfx-browser-focus-input` | 直接聚焦主文本输入框并进入输入态 |
-| `C-z` | `egfx-browser-toggle-passthrough` | 开关单键透传模式（`ESC`/`C-g` 退出） |
+| `C-z` | `egfx-browser-toggle-passthrough` | 开关单键透传模式（`ESC`/`C-g` 临时退回 Emacs，`C-u C-z` 按站点持久化自动透传） |
 | `d` | `egfx-browser-color-scheme-toggle` | 切换当前站点亮/暗配色（`C-u d` 循环全局策略 `auto`/`dark`/`light`） |
 | `R` | `egfx-browser-reader-mode` | 开关页内阅读模式覆盖层（`C-u R` 抽取正文到 Emacs buffer 阅读） |
 | `m` | `egfx-browser-toggle-mute` | 静音 / 取消静音当前标签音频 |
@@ -150,7 +150,7 @@ GUI 窗口下，`egfx-browser` 默认通过常驻 `egaf` 120 FPS GPU 画布渲�
 
 | 按键 | 命令 | 说明 |
 | --- | --- | --- |
-| `b` | `egfx-browser-bookmark-toggle` | 收藏 / 取消收藏当前页（`C-u b` 编辑标题、目录、标签与备注） |
+| `b` | `egfx-browser-bookmark-toggle` | 收藏 / 取消收藏当前页（`C-u b` 编辑元数据；Mesh 远程文件自动存 `mesh://<host>/<path>` 稳定地址） |
 | `B` | `egfx-browser-bookmarks` | 打开 `*Browser Bookmarks*` 书签管理器 |
 | `H` | `egfx-browser-history` | 打开 `*Browser History*` 历史记录管理器 |
 | `D` | `egfx-browser-downloads` | 打开 `*Browser Downloads*` 下载管理器 |
@@ -158,8 +158,10 @@ GUI 窗口下，`egfx-browser` 默认通过常驻 `egaf` 120 FPS GPU 画布渲�
 | `w`, `y y` | `egfx-browser-copy-url` | 复制当前页面 URL 到 kill ring |
 | `M-w`, `s-c`, `y s` | `egfx-browser-copy-selection` | 复制网页选中文本到 kill ring |
 | `y f` | `egfx-browser-hint-yank` | 通过 Link Hints 复制任意链接地址 |
-| `y c` | `egfx-browser-hint-copy-code` | 通过 Link Hints 复制代码块（自动去除行号栏与按钮） |
-| `C`（Vimium `c`） | `egfx-browser-caret-mode` | 键盘 Caret 光标浏览与 Visual 选区（`v`/`C-SPC` 标记，`y s`/`y o`/`y m` 复制剪藏，`ESC`/`C-g` 退出） |
+| `y c` / `y T` / `y p` | `hint-copy-code` / `table` / `element` | 通过 Link Hints 复制代码块、HTML 表格（转 Markdown/Org）或段落引用块 |
+| `y M` / `y O` | `copy-markdown-link` / `copy-org-link` | 直接复制当前页 `[标题](URL)` 或 `[[URL][标题]]` 到 kill ring |
+| `y a` | `egfx-browser-selection-act` | 对当前网页选区执行可扩展 Emacs 动作（`egfx-browser-selection-actions`） |
+| `C`（Vimium `c`） | `egfx-browser-caret-mode` | 键盘 Caret 光标浏览与 Visual 选区（`v`/`C-SPC` 标记，`y s`/`y a`/`y o`/`y m` 复制动作剪藏，`ESC`/`C-g` 退出） |
 | `y o`, `C-c C-o` | `egfx-browser-clip-org` | 剪藏网页选中内容（无选区或 `C-u` 时剪藏整篇正文）为 Org |
 | `y m` | `egfx-browser-clip-markdown` | 剪藏选中内容或整篇正文为 Markdown |
 | `y l`, `C-c C-l` | `egfx-browser-org-store-link` | 存入标准 Org 链接 `[[URL][标题]]`（也支持原生 `M-x org-store-link`） |
@@ -169,6 +171,7 @@ GUI 窗口下，`egfx-browser` 默认通过常驻 `egaf` 120 FPS GPU 画布渲�
 
 | 前缀与连按 | 命令 | 说明 |
 | --- | --- | --- |
+| `M +` / `M /` / `M =` | `memory-index-page` / `memory-search` / `memory-diff` | 立即索引当前页入 Page Memory、全文检索或对比上次访问差异 |
 | `M S` / `M r` / `M v` / `M l` / `M X` | `session-switch` / `restore` / `save` / `list` / `delete` | 隔离切换工作区（选 `remote:*` 自动走远程连接），或恢复/保存/列出/删除本地标签会话（不混开、不串表） |
 | `A c` / `A x` / `A D` | `site-cookies` / `clear-site-data` / `forget-site` | 检视当前站 Cookie（含 `HttpOnly`）与存储 / 清除单站数据 / 遗忘单站（数据+历史+覆写） |
 | `A X` | `clear-data` | 按类型与时间清理当前 Profile 全部浏览数据 |
@@ -176,7 +179,7 @@ GUI 窗口下，`egfx-browser` 默认通过常驻 `egaf` 120 FPS GPU 画布渲�
 | `A P` / `A O` / `A N` / `A L` / `A K` | `profile-switch` / `open-in-profile` / `create` / `list` / `delete` | 切换默认 Profile / 在指定 Profile 开页 / 新建 / 列出 / 删除 |
 | `A E` | `egfx-browser-export-cookies` | 导出原生 Cookie（含 `HttpOnly`）与 `localStorage` 为 Playwright `storageState.json`、Cookie JSON 或 Netscape `cookies.txt`（`0600` 权限） |
 | `A I` / `A B` / `A S` / `A F` / `A M` | `import-site-cookies` / `import-browser-cookies` / `sync-domain-cookies` / `import-cookies-file` / `import-browser-bookmarks` | 复用桌面浏览器登录态（当前站 / 指定范围 / 常用域名 / 文件）与导入书签 |
-| `A u` / `A p` / `A r` / `A R` | `set-user-agent` / `set-proxy` / `permissions` / `reset-permissions` | 切换 User-Agent / 设置代理 / 查看与重置站点权限 |
+| `A u` / `A U` / `A p` / `A r` / `A R` | `set-user-agent` / `set-site-user-agent` / `set-proxy` / `permissions` / `reset-permissions` | 切换单标签/全局（`C-u`）或站点级 User-Agent（`egfx-browser-site-rules`）/ 设置代理 / 站点权限 |
 | `G p` / `G P` / `G s` / `G h` / `G v` | `print` / `export-pdf` / `screenshot` / `save-page` / `view-source` | 打印 / 导出 PDF / 截图（`C-u` 整页）/ 保存 HTML / 查看源码 |
 | `G c` / `G d` / `G i` | `console` / `devtools` / `page-info` | `*Browser Console*` REPL / 原生 DevTools（`<f12>` 开关，`C-u` 独立窗口/内嵌切换）/ 页面安全信息（`I`） |
 | `G u` / `G U` / `G b` | `userscripts` / `userscripts-reload` / `browse-url-install` | 查看与重载 UserScripts / 安装或卸载 `browse-url` 路由（`C-u` 卸载） |

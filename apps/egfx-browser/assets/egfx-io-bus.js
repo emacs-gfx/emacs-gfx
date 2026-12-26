@@ -9,7 +9,7 @@
 (function () {
   "use strict";
 
-  if (window.__egfxIoBus && window.__egfxIoBus.version === 1) {
+  if (window.__egfxIoBus && window.__egfxIoBus.version === 2) {
     return;
   }
 
@@ -261,10 +261,56 @@
       return { blocked: true, kind: "qr_login", message: "QR code scan required" };
     }
 
-    // 4. Password login wall
-    var pw = document.querySelector("input[type='password']");
-    if (pw && isVisible(pw)) {
-      return { blocked: true, kind: "login_wall", message: "Password sign-in required" };
+    // 4. Password login wall (distinguish real sign-in gates from public
+    // content pages that embed a small header/sidebar/comment login form)
+    var pws = document.querySelectorAll("input[type='password']");
+    var anyVisPw = false;
+    var mainPw = false;
+    for (var pi = 0; pi < pws.length; pi++) {
+      if (!isVisible(pws[pi])) continue;
+      anyVisPw = true;
+      if (
+        !pws[pi].closest ||
+        !pws[pi].closest(
+          "nav, header, footer, aside, [role='navigation'], [role='banner'], [role='complementary'], [role='contentinfo']"
+        )
+      ) {
+        mainPw = true;
+      }
+    }
+    if (anyVisPw) {
+      var authUrlOrTitle =
+        /(?:^|[/?&=#_-])(login|signin|sign-in|log-in|auth|sso|passport)(?:$|[/?&=#_-])/i.test(url) ||
+        /^(?:log\s*in|sign\s*in|登录|账号登录|用户登录)\b/i.test(title);
+      if (authUrlOrTitle) {
+        return { blocked: true, kind: "login_wall", message: "Password sign-in required" };
+      }
+      if (mainPw) {
+        var proseLen = 0;
+        try {
+          var contentRoot =
+            document.querySelector("main, article, [role='main']") || document.body;
+          if (contentRoot) {
+            var proseNodes = contentRoot.querySelectorAll("p, pre, blockquote, li, td");
+            for (var bi = 0; bi < proseNodes.length && proseLen < 500; bi++) {
+              var bel = proseNodes[bi];
+              if (
+                bel.closest &&
+                bel.closest(
+                  "form, nav, header, footer, aside, [role='navigation'], [role='dialog']"
+                )
+              ) {
+                continue;
+              }
+              if (!isVisible(bel)) continue;
+              proseLen += cleanText(bel.textContent).length;
+            }
+          }
+        } catch (_e2) {}
+        if (proseLen < 420) {
+          return { blocked: true, kind: "login_wall", message: "Password sign-in required" };
+        }
+      }
     }
 
     return { blocked: false, kind: "none", message: "" };
@@ -623,7 +669,7 @@
   }
 
   window.__egfxIoBus = {
-    version: 1,
+    version: 2,
     docOut: docOut,
     probeGate: function () { return JSON.stringify(probeGateObj()); },
     startTrace: startTrace,

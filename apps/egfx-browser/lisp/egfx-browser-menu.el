@@ -408,8 +408,7 @@ centering, and revealing it in a single atomic paint."
 (defun egfx-browser--menu-bookmark-label ()
   "Return dynamic ASCII-width label showing bookmark state for the current page."
   (with-current-buffer (egfx-browser--menu-target-buffer)
-    (let ((bm (and (not egfx-browser--private)
-                   (egfx-browser--store-bookmark-p egfx-browser--url))))
+    (let ((bm (egfx-browser--bookmarked-buffer-p)))
       (format "Bookmark [%s]" (if bm "saved" "off")))))
 
 (defun egfx-browser--menu-browse-url-label ()
@@ -635,6 +634,8 @@ centering, and revealing it in a single atomic paint."
      :if egfx-browser--menu-cap-proc-p)
     ("P" "Background pages" egfx-browser-process-list
      :if egfx-browser--menu-cap-proc-p)
+    ("+" "Index current page" egfx-browser-memory-index-page
+     :if egfx-browser--menu-cap-memory-p)
     ("/" "Search page memory" egfx-browser-memory-search
      :if egfx-browser--menu-cap-memory-p)
     ("=" "Changes since last visit" egfx-browser-memory-diff
@@ -690,6 +691,7 @@ centering, and revealing it in a single atomic paint."
     ("i" "Import EasyList / hosts file" egfx-browser-adblock-import-file)
     ("s" "Show adblock status" egfx-browser-adblock-status)
     ("u" "Set User-Agent (C-u global)" egfx-browser-set-user-agent)
+    ("U" "Site User-Agent override" egfx-browser-set-site-user-agent)
     ("p" "Set HTTP / SOCKS5 proxy" egfx-browser-set-proxy)]]
   (interactive)
   (egfx-browser--menu-setup 'egfx-browser-privacy-menu))
@@ -788,10 +790,15 @@ centering, and revealing it in a single atomic paint."
     ;; 4: Emacs & Copy
     (("e" "Edit text field in Emacs" egfx-browser-edit-field)
      ("y y" "Copy current URL" egfx-browser-copy-url)
+     ("y M" "Copy Markdown link" egfx-browser-copy-markdown-link)
+     ("y O" "Copy Org link" egfx-browser-copy-org-link)
      ("y f" "Hint copy link URL" egfx-browser-hint-yank)
      ("y c" "Hint copy code block" egfx-browser-hint-copy-code)
+     ("y T" "Hint copy table" egfx-browser-hint-copy-table)
+     ("y p" "Hint copy paragraph/block" egfx-browser-hint-copy-element)
      ("c" "Caret / visual select" egfx-browser-caret-mode)
      ("y s" "Copy page selection (M-w)" egfx-browser-copy-selection)
+     ("y a" "Selection actions..." egfx-browser-selection-act)
      ("y o" "Clip -> Org" egfx-browser-clip-org)
      ("y m" "Clip -> Markdown" egfx-browser-clip-markdown)
      ("y l" "Store Org link" egfx-browser-org-store-link)
@@ -854,10 +861,15 @@ centering, and revealing it in a single atomic paint."
     ;; 4: Emacs & Copy
     (("e" "Edit text field in Emacs" egfx-browser-edit-field)
      ("w" "Copy current URL" egfx-browser-copy-url)
+     ("y M" "Copy Markdown link" egfx-browser-copy-markdown-link)
+     ("y O" "Copy Org link" egfx-browser-copy-org-link)
      ("y f" "Hint copy link URL" egfx-browser-hint-yank)
      ("y c" "Hint copy code block" egfx-browser-hint-copy-code)
+     ("y T" "Hint copy table" egfx-browser-hint-copy-table)
+     ("y p" "Hint copy paragraph/block" egfx-browser-hint-copy-element)
      ("C" "Caret / visual select" egfx-browser-caret-mode)
      ("y s" "Copy page selection (M-w)" egfx-browser-copy-selection)
+     ("y a" "Selection actions..." egfx-browser-selection-act)
      ("y o" "Clip -> Org" egfx-browser-clip-org)
      ("y m" "Clip -> Markdown" egfx-browser-clip-markdown)
      ("y l" "Store Org link" egfx-browser-org-store-link)
@@ -1190,6 +1202,8 @@ overrides via `egfx-browser-keybindings' or `keymap-set').  Automatically opens
       :if egfx-browser--menu-cap-proc-p)
      ("P" "Background pages" egfx-browser-process-list
       :if egfx-browser--menu-cap-proc-p)
+     ("+" "Index current page" egfx-browser-memory-index-page
+      :if egfx-browser--menu-cap-memory-p)
      ("/" "Search page memory" egfx-browser-memory-search
       :if egfx-browser--menu-cap-memory-p)
      ("=" "Changes since last visit" egfx-browser-memory-diff
@@ -1230,6 +1244,7 @@ overrides via `egfx-browser-keybindings' or `keymap-set').  Automatically opens
      ("i" "Import EasyList / hosts" egfx-browser-adblock-import-file)
      ("s" "Show adblock status" egfx-browser-adblock-status)
      ("u" "Set User-Agent (C-u global)" egfx-browser-set-user-agent)
+     ("U" "Site User-Agent override" egfx-browser-set-site-user-agent)
      ("p" "Set HTTP / SOCKS5 proxy" egfx-browser-set-proxy)))
   "Declarative columns for Privacy, Profile & Network sub-panel (`A').")
 
@@ -1282,8 +1297,7 @@ overrides via `egfx-browser-keybindings' or `keymap-set').  Automatically opens
            (reader-on (and in-br egfx-browser--reader-active))
            (muted (and in-br egfx-browser--muted))
            (playing (and in-br egfx-browser--playing-audio))
-           (bm (and in-br (not egfx-browser--private)
-                    (egfx-browser--store-bookmark-p egfx-browser--url)))
+           (bm (and in-br (egfx-browser--bookmarked-buffer-p (current-buffer))))
            (zoom-pct (round (* 100.0 (or (and in-br egfx-browser--zoom) 1.0)))))
       (list
        (list :id 'toggle-theme

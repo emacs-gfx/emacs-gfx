@@ -2635,7 +2635,11 @@ Avoids FFI capability queries and SQLite lookups."
             :need-human (and egfx-browser--need-human t)
             :last-active egfx-browser--last-active
             :title (or egfx-browser--title "")
-            :url (or egfx-browser--url "")))))
+            :url (or (and (boundp 'egfx-browser--logical-url)
+                          (stringp egfx-browser--logical-url)
+                          (not (string-empty-p egfx-browser--logical-url))
+                          egfx-browser--logical-url)
+                     egfx-browser--url "")))))
 
 (defun egfx-browser--tab-decay-exempt-p (buf st)
   "Return non-nil when BUF (snapshot ST) is exempt from idle decay."

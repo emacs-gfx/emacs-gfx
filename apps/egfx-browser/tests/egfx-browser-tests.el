@@ -7443,9 +7443,9 @@ resolves all 5 `'auto' Emacs-idiomatic dimension variables cleanly."
     (should (string-match-p "pre,\\.CodeMirror-code,\\.cm-content" code-js))
     (should (string-match-p "isGutterCode" code-js))
     (should (string-match-p "codeText" code-js))
-    ;; One script serves every mode, picked at run time: the code-block
-    ;; checks run only in code mode.
-    (should (string-match-p "if(mode==='code'){[^}]*isGutterCode" follow-js))
+    ;; One script serves every mode, picked at run time: the copy-mode
+    ;; checks run only in copy modes (`code', `table', `element').
+    (should (string-match-p "if(isCopyMode){\\(?:.\\|\n\\)*?isGutterCode" follow-js))
     (should (string-suffix-p "})(\"follow\",\"asdf\",\"reposition\");" follow-js))
     ;; Copying needs no scroll: code mode returns before `scrollIntoView'.
     (should (< (string-match "m==='code'" code-js)
@@ -7585,7 +7585,7 @@ resolves all 5 `'auto' Emacs-idiomatic dimension variables cleanly."
                                       :value egfx-browser--hints-need-engine))
               (should (string-prefix-p (concat "try{\n" (egfx-browser--clip-engine-source))
                                        (collect-script)))
-              (should (string-prefix-p "try{\nif(!window.__egfxClipEngine||window.__egfxClipEngine.version!==3)"
+              (should (string-prefix-p "try{\nif(!window.__egfxClipEngine||window.__egfxClipEngine.version!==4)"
                                        (collect-script))))
             (should-not egfx-browser--clip-engine-ready)
             ;; The next clip still sends Defuddle with the engine.
@@ -9008,9 +9008,9 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
     (let ((guarded (egfx-browser--asset-guarded-source sid)))
       (should (stringp guarded))
       (should (> (length guarded) 32))))
-  (should (string-match-p "__egfxClipEngine\\.version!==3"
+  (should (string-match-p "__egfxClipEngine\\.version!==4"
                           (egfx-browser--asset-missing-check-js "clip-engine")))
-  (should (string-match-p "__egfxIoBus\\.version!==1"
+  (should (string-match-p "__egfxIoBus\\.version!==2"
                           (egfx-browser--asset-missing-check-js "io-bus")))
   (should (string-match-p "__egfxCaret\\.version!==2"
                           (egfx-browser--asset-missing-check-js "caret-engine")))
@@ -9143,6 +9143,169 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
         (egfx-browser--sync-host-selection 'SECONDARY "ignored")
         (egfx-browser--on-host-selection-lost 'SECONDARY)
         (should (= (length calls) before))))))
+
+(ert-deftest egfx-browser-spa-page-memory-auto-ingest-and-hub-status ()
+  "Same-origin SPA pushState schedules Page Memory ingest while scroll-spy skips it."
+  (egfx-browser-test--with-profile
+    (let ((egfx-browser-memory-auto-index t)
+          (egfx-browser-server-policy 'on-demand)
+          (noninteractive nil)
+          (buf (egfx-browser-open "https://docs.example.org/intro")))
+      (unwind-protect
+          (with-current-buffer buf
+            ;; Simulate initial load finish.
+            (egfx-browser--handle-native-event
+             buf '(:type nav-changed :url "https://docs.example.org/intro" :loading nil :progress 1.0))
+            (when (timerp egfx-browser--memory-ingest-timer)
+              (cancel-timer egfx-browser--memory-ingest-timer)
+              (setq egfx-browser--memory-ingest-timer nil))
+            (setq egfx-browser--last-ingested-url "https://docs.example.org/intro")
+
+            ;; 1. Scroll-spy `replaceState' (< 1.2s after scroll) must NOT schedule ingest.
+            (setq egfx-browser--last-scroll-activity-time (float-time))
+            (egfx-browser--handle-native-event
+             buf '(:type nav-changed :url "https://docs.example.org/intro/2" :loading nil :progress 1.0))
+            (should-not (timerp egfx-browser--memory-ingest-timer))
+
+            ;; 2. Real same-origin SPA `pushState' (>= 1.2s after scroll) MUST schedule ingest.
+            (setq egfx-browser--last-scroll-activity-time (- (float-time) 5.0))
+            (egfx-browser--handle-native-event
+             buf '(:type nav-changed :url "https://docs.example.org/guide" :loading nil :progress 1.0))
+            (should (timerp egfx-browser--memory-ingest-timer))
+            (cancel-timer egfx-browser--memory-ingest-timer)
+            (setq egfx-browser--memory-ingest-timer nil)
+
+            ;; 3. Diagnostics surface `:kernel-store-dir', `:memory-docs', and `:last-memory-ingest'.
+            (setq egfx-browser--memory-last-ingest
+                  (list :status "created" :ingested t :doc-id 7 :url "https://docs.example.org/guide"))
+            (let ((doc-pl (egfx-browser-doctor)))
+              (should (equal (plist-get (plist-get doc-pl :last-memory-ingest) :status) "created"))
+              (should (string-match-p "created (doc #7)"
+                                      (egfx-browser--format-memory-last-ingest
+                                       (plist-get doc-pl :last-memory-ingest))))))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
+(ert-deftest egfx-browser-mesh-canonical-uri-bookmarks-and-relative-links ()
+  "Canonical `mesh://' and `/mesh:<host>:<path>' URIs persist stably across bookmarks and sessions."
+  (egfx-browser-test--with-profile
+    (should (equal (egfx-browser--normalize-target "mesh://nas/volume1/docs/index.html")
+                   "mesh://nas/volume1/docs/index.html"))
+    (should (equal (egfx-browser--normalize-target "/mesh:nas:/volume1/docs/index.html")
+                   "mesh://nas/volume1/docs/index.html"))
+    (should (equal (egfx-browser--normalize-target "/mesh:nas:~/notes/report.html")
+                   "mesh://nas/~/notes/report.html"))
+    (let* ((egfx-browser--mesh-url-resolver
+            (lambda (host rpath _buf)
+              (should (equal host "nas"))
+              (should (equal rpath "/volume1/docs/index.html"))
+              (list :url "http://127.0.0.1:54321/s/tok123/index.html"
+                    :canonical-url "mesh://nas/volume1/docs/index.html"
+                    :mount-prefix "http://127.0.0.1:54321/s/tok123/"
+                    :mesh-dir-prefix "mesh://nas/volume1/docs/"
+                    :title "NAS Docs")))
+           (buf (egfx-browser-open "/mesh:nas:/volume1/docs/index.html")))
+      (unwind-protect
+          (with-current-buffer buf
+            (should (equal egfx-browser--url "http://127.0.0.1:54321/s/tok123/index.html"))
+            (should (equal egfx-browser--logical-url "mesh://nas/volume1/docs/index.html"))
+            (should (equal (egfx-browser--canonical-url buf) "mesh://nas/volume1/docs/index.html"))
+
+            ;; Bookmarking (`b') stores canonical `mesh://' instead of ephemeral port.
+            (let ((bm (egfx-browser-bookmark-toggle)))
+              (should (equal (plist-get bm :url) "mesh://nas/volume1/docs/index.html"))
+              (should (egfx-browser--bookmarked-buffer-p buf)))
+
+            ;; Emacs `bookmark.el' record & jump match open buffer by canonical `mesh://' URI.
+            (let ((rec (egfx-browser--bookmark-make-record)))
+              (should (equal (alist-get 'location (cdr rec)) "mesh://nas/volume1/docs/index.html"))
+              (should (eq (egfx-browser-bookmark-jump rec) buf)))
+
+            ;; Session snapshot persists canonical `mesh://' URI.
+            (should (equal (plist-get (egfx-browser--buffer-session-entry buf t) :url)
+                           "mesh://nas/volume1/docs/index.html"))
+
+            ;; Relative link navigation within mounted static root updates logical `mesh://' URI.
+            (egfx-browser--handle-native-event
+             buf '(:type nav-changed :url "http://127.0.0.1:54321/s/tok123/guide/page2.html"
+                         :loading nil :progress 1.0))
+            (should (equal egfx-browser--logical-url "mesh://nas/volume1/docs/guide/page2.html"))
+
+            ;; Navigating away to external HTTPS clears `mesh://' logical identity.
+            (egfx-browser--handle-native-event
+             buf '(:type nav-changed :url "https://gnu.org/" :loading nil :progress 1.0))
+            (should-not egfx-browser--logical-url)
+            (should (equal (egfx-browser--canonical-url buf) "https://gnu.org/")))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
+(ert-deftest egfx-browser-tier2-site-policy-user-agent-and-auto-passthrough ()
+  "Declarative `egfx-browser-site-rules' and SQLite `site_prefs' drive per-site UA and auto-PASS."
+  (egfx-browser-test--with-profile
+    (let ((egfx-browser-site-rules
+           '(("gemini.google.com" :user-agent firefox-desktop)
+             ("figma.com" :passthrough t)))
+          (b1 nil)
+          (b2 nil))
+      (unwind-protect
+          (progn
+            (setq b1 (egfx-browser-open "https://gemini.google.com/app"))
+            (with-current-buffer b1
+              (should (string-match-p "Firefox/" (or egfx-browser--user-agent "")))
+              ;; Interactive per-site override in SQLite takes precedence over `egfx-browser-site-rules'.
+              (egfx-browser-set-site-user-agent "chrome-desktop")
+              (should (string-match-p "Chrome/" (or egfx-browser--user-agent "")))
+              ;; `egfx-browser-reset-site' clears SQLite override back to declarative rule.
+              (egfx-browser-reset-site)
+              (should (string-match-p "Firefox/" (or egfx-browser--user-agent ""))))
+
+            (setq b2 (egfx-browser-open "https://www.figma.com/file/abc"))
+            (with-current-buffer b2
+              (should egfx-browser--passthrough)
+              ;; Temporary ESC (`egfx-browser-focus-emacs') drops buffer passthrough without erasing site rule.
+              (egfx-browser-focus-emacs)
+              (should-not egfx-browser--passthrough)
+              (should (egfx-browser--effective-site-passthrough-p
+                       "https://www.figma.com/file/def" egfx-browser--profile-dir nil))
+              ;; Cross-page navigation on the same origin re-applies auto-passthrough.
+              (egfx-browser--handle-native-event
+               b2 '(:type nav-changed :url "https://www.figma.com/file/def" :loading t :progress 0.2))
+              (egfx-browser--handle-native-event
+               b2 '(:type nav-changed :url "https://www.figma.com/file/def" :loading nil :progress 1.0))
+              (should egfx-browser--passthrough)
+              ;; `C-u C-z' (`egfx-browser-site-passthrough-toggle') persists explicit `"off"' override.
+              (should-not (egfx-browser-site-passthrough-toggle))
+              (should-not egfx-browser--passthrough)
+              (should-not (egfx-browser--effective-site-passthrough-p
+                           "https://www.figma.com/file/def" egfx-browser--profile-dir nil))))
+        (when (buffer-live-p b1) (kill-buffer b1))
+        (when (buffer-live-p b2) (kill-buffer b2))))))
+
+(ert-deftest egfx-browser-vimium-zh-zl-and-link-copy-bindings ()
+  "Vimium `z H'/`z L' scroll to edges and `y M'/`y O'/`y T'/`y p'/`y a' bind cleanly."
+  (egfx-browser-test--with-profile
+    (should (eq (lookup-key egfx-browser-vimium-mode-map (kbd "h")) #'egfx-browser-scroll-left))
+    (should (eq (lookup-key egfx-browser-vimium-mode-map (kbd "l")) #'egfx-browser-scroll-right))
+    (should (eq (lookup-key egfx-browser-vimium-mode-map (kbd "z H")) #'egfx-browser-scroll-left-max))
+    (should (eq (lookup-key egfx-browser-vimium-mode-map (kbd "z L")) #'egfx-browser-scroll-right-max))
+    (dolist (kmap (list egfx-browser-default-mode-map egfx-browser-vimium-mode-map))
+      (should (eq (lookup-key kmap (kbd "y M")) #'egfx-browser-copy-markdown-link))
+      (should (eq (lookup-key kmap (kbd "y O")) #'egfx-browser-copy-org-link))
+      (should (eq (lookup-key kmap (kbd "y T")) #'egfx-browser-hint-copy-table))
+      (should (eq (lookup-key kmap (kbd "y p")) #'egfx-browser-hint-copy-element))
+      (should (eq (lookup-key kmap (kbd "y a")) #'egfx-browser-selection-act)))
+    (should (commandp (lookup-key egfx-browser-caret-mode-map (kbd "y a"))))
+    (let ((buf (egfx-browser-open "https://example.org/docs_(v1)")))
+      (unwind-protect
+          (with-current-buffer buf
+            (setq egfx-browser--title "[FEAT] Smart Copy & Clip")
+            (should (equal (egfx-browser-copy-markdown-link)
+                           "[\\[FEAT\\] Smart Copy & Clip](https://example.org/docs_%28v1%29)"))
+            (should (equal (current-kill 0 t)
+                           "[\\[FEAT\\] Smart Copy & Clip](https://example.org/docs_%28v1%29)"))
+            (should (equal (egfx-browser-copy-org-link)
+                           "[[https://example.org/docs_(v1)][(FEAT) Smart Copy & Clip]]"))
+            (should (equal (current-kill 0 t)
+                           "[[https://example.org/docs_(v1)][(FEAT) Smart Copy & Clip]]")))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
 
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

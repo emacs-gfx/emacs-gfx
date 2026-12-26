@@ -20,7 +20,7 @@
     "clip-engine": {
       "path": "assets/egfx-clip-engine.js",
       "global": "__egfxClipEngine",
-      "version": 3,
+      "version": 4,
       "sentinel": "__EGFX_NEED_CLIP_ENGINE__",
       "requires": [
         "defuddle"
@@ -29,7 +29,7 @@
     "io-bus": {
       "path": "assets/egfx-io-bus.js",
       "global": "__egfxIoBus",
-      "version": 1,
+      "version": 2,
       "sentinel": "__EGFX_NEED_IO_BUS__"
     },
     "caret-engine": {

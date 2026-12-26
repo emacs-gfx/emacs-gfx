@@ -116,6 +116,9 @@
 ;; Variable: egfx-browser-user-agent-presets
 ;; Alist of `(NAME . USER-AGENT-STRING)' presets for `egfx-browser-set-user-agent'.
 ;;
+;; Variable: egfx-browser-site-rules
+;; Declarative per-site policy alist `(DOMAIN-OR-HOST . PLIST)' (`:user-agent', `:passthrough').
+;;
 ;; Variable: egfx-browser-proxy
 ;; Optional proxy URL ("direct", http://..., socks5://...) for new views.
 ;;
@@ -359,6 +362,12 @@
 ;; Variable: egfx-browser-clip-org-file
 ;; Optional Org file path where `egfx-browser-clip-org' appends clipped notes.
 ;;
+;; Variable: egfx-browser-hint-copy-format
+;; Default serialization format (`markdown' or `org') for `y T' and `y p' hints.
+;;
+;; Variable: egfx-browser-selection-actions
+;; Extensible alist of `(LABEL . FUNCTION)' actions for `egfx-browser-selection-act'.
+;;
 ;; Variable: egfx-browser-edit-default-mode
 ;; Major mode function or URL alist used in `egfx-browser-edit-field' buffers.
 ;;
@@ -556,9 +565,13 @@
 ;; Toggle keyboard focus between Emacs browsing and WebView passthrough.
 ;;;###autoload (autoload 'egfx-browser-toggle-focus "egfx-browser" nil t)
 ;;
-;; Function: egfx-browser-toggle-passthrough ()
-;; Toggle raw-key passthrough mode (`C-z') for web apps with own shortcuts.
+;; Function: egfx-browser-toggle-passthrough (&optional persist-site)
+;; Toggle raw-key passthrough mode (`C-z'; `C-u C-z' persists for site).
 ;;;###autoload (autoload 'egfx-browser-toggle-passthrough "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-site-passthrough-toggle (&optional origin)
+;; Toggle persisted per-origin auto-passthrough (`PASS') rule for ORIGIN.
+;;;###autoload (autoload 'egfx-browser-site-passthrough-toggle "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-eval-js (script &optional callback)
 ;; Evaluate JavaScript SCRIPT asynchronously in the current browser buffer.
@@ -603,6 +616,14 @@
 ;; Function: egfx-browser-scroll-right (&optional pixels)
 ;; Scroll the current web page right by PIXELS.
 ;;;###autoload (autoload 'egfx-browser-scroll-right "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-scroll-left-max ()
+;; Scroll the current web page or active horizontal container all the way left (`z H').
+;;;###autoload (autoload 'egfx-browser-scroll-left-max "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-scroll-right-max ()
+;; Scroll the current web page or active horizontal container all the way right (`z L').
+;;;###autoload (autoload 'egfx-browser-scroll-right-max "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-zoom-in ()
 ;; Increase the current web page zoom level.
@@ -933,6 +954,10 @@
 ;; Bring a 24/7 Keep-Alive or waiting background tab back to local Emacs.
 ;;;###autoload (autoload 'egfx-browser-process-fg "egfx-browser" nil t)
 ;;
+;; Function: egfx-browser-memory-index-page ()
+;; Index the current non-private `http(s)://' page into Page Memory immediately (`M +').
+;;;###autoload (autoload 'egfx-browser-memory-index-page "egfx-browser" nil t)
+;;
 ;; Function: egfx-browser-memory-search (query &optional view-offline)
 ;; Search full-text Page Memory across everything you have read for QUERY.
 ;;;###autoload (autoload 'egfx-browser-memory-search "egfx-browser" nil t)
@@ -1074,8 +1099,12 @@
 ;;;###autoload (autoload 'egfx-browser-import-browser-bookmarks "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-set-user-agent (user-agent &optional global)
-;; Set USER-AGENT for the current `egfx-browser' buffer or globally.
+;; Set USER-AGENT for the current `egfx-browser' buffer, site (`C-u C-u'), or globally (`C-u').
 ;;;###autoload (autoload 'egfx-browser-set-user-agent "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-set-site-user-agent (&optional user-agent origin)
+;; Persist a per-origin USER-AGENT override for ORIGIN (`A U').
+;;;###autoload (autoload 'egfx-browser-set-site-user-agent "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-set-proxy (proxy)
 ;; Configure `egfx-browser-proxy' to PROXY for new browser views.
@@ -1098,6 +1127,14 @@
 ;; Function: egfx-browser-hint-copy-code ()
 ;; Show Link Hints on visible code blocks and copy the chosen block's text.
 ;;;###autoload (autoload 'egfx-browser-hint-copy-code "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-hint-copy-table (&optional alternate-format)
+;; Show Link Hints on visible HTML `<table>' elements and copy as Markdown or Org (`y T').
+;;;###autoload (autoload 'egfx-browser-hint-copy-table "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-hint-copy-element (&optional alternate-format)
+;; Show Link Hints on visible paragraphs, blockquotes, tables, and code blocks (`y p').
+;;;###autoload (autoload 'egfx-browser-hint-copy-element "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-focus-input (&optional index)
 ;; Focus the primary visible text input (or 1-based INDEX) and enter `[WEB]' mode.
@@ -1274,6 +1311,22 @@
 ;; Function: egfx-browser-copy-selection ()
 ;; Copy the currently selected text from the web page to the Emacs kill ring.
 ;;;###autoload (autoload 'egfx-browser-copy-selection "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-copy-markdown-link ()
+;; Copy the current page's URL and title as a Markdown link `[TITLE](URL)' (`y M').
+;;;###autoload (autoload 'egfx-browser-copy-markdown-link "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-copy-org-link ()
+;; Copy the current page's URL and title as an Org link `[[URL][TITLE]]' (`y O').
+;;;###autoload (autoload 'egfx-browser-copy-org-link "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-with-selection (callback)
+;; Invoke CALLBACK asynchronously with `(TEXT META-PLIST)' for current web selection.
+;;;###autoload (autoload 'egfx-browser-with-selection "egfx-browser" nil nil)
+;;
+;; Function: egfx-browser-selection-act (&optional action-fn)
+;; Run an extensible Emacs action from `egfx-browser-selection-actions' on page selection (`y a').
+;;;###autoload (autoload 'egfx-browser-selection-act "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-open-external ()
 ;; Open the current page's URL in the external system browser.

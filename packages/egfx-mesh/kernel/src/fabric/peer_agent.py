@@ -15,7 +15,10 @@ import errno
 import fcntl
 import glob
 import hashlib
+import html
+import http.server
 import json
+import mimetypes
 import os
 import platform
 import pty
@@ -32,11 +35,12 @@ import termios
 import threading
 import time
 import unicodedata
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from html import unescape as html_unescape
 from pathlib import Path
 
-PEER_VERSION = "peer-2.3.1"
+PEER_VERSION = "peer-2.4.0"
 PROTOCOL_REV = 13
 MAX_VFS_BYTES = 16 * 1024 * 1024
 
@@ -1381,6 +1385,251 @@ class PeerVault:
 # ---------------------------------------------------------------------------
 
 
+class ThreadedHttpServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _render_md_preview_bytes(title: str, text: str) -> bytes:
+    et = html.escape(title)
+    eb = html.escape(text)
+    doc = (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        f"<title>{et}</title>"
+        "<style>:root{color-scheme:dark light;--bg:#11161d;--fg:#e6edf3;--card:#161b22;--bd:#30363d;--acc:#58a6ff}"
+        "@media(prefers-color-scheme:light){:root{--bg:#ffffff;--fg:#1f2328;--card:#f6f8fa;--bd:#d0d7de;--acc:#0969da}}"
+        "body{margin:0;padding:32px 24px;background:var(--bg);color:var(--fg);font:16px/1.7 sans-serif}"
+        ".wrap{max-width:860px;margin:0 auto}"
+        "pre{padding:16px;border-radius:10px;background:var(--card);border:1px solid var(--bd);"
+        "overflow-x:auto;line-height:1.55;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,monospace}"
+        "a{color:var(--acc);text-decoration:none}</style></head><body><div class='wrap'>"
+        f"<div style='display:flex;justify-content:space-between;margin-bottom:16px'><strong>{et}</strong>"
+        "<a href='?raw=1'>Raw Text</a></div>"
+        f"<pre>{eb}</pre></div></body></html>"
+    )
+    return doc.encode("utf-8")
+
+
+class StaticMountPool:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.mounts = {}  # token -> Path
+        self.tokens_by_root = {}  # str(root_dir) -> token
+        self._server = None
+        self._port = 0
+
+    def _ensure_server(self) -> int:
+        with self.lock:
+            if self._server is not None and self._port > 0:
+                return self._port
+            pool = self
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args) -> None:
+                    return
+
+                def do_HEAD(self) -> None:
+                    self._serve(head_only=True)
+
+                def do_GET(self) -> None:
+                    self._serve(head_only=False)
+
+                def _send_bytes(self, code: int, ctype: str, body: bytes, extra_headers=None) -> None:
+                    self.send_response(code)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-cache")
+                    if extra_headers:
+                        for hk, hv in extra_headers.items():
+                            self.send_header(hk, hv)
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def _serve(self, head_only: bool) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    raw_path = parsed.path or "/"
+                    if not raw_path.startswith("/s/"):
+                        self._send_bytes(404, "text/plain; charset=utf-8", b"" if head_only else b"Not Found")
+                        return
+                    rest = raw_path[3:]
+                    if "/" in rest:
+                        tok, rel_enc = rest.split("/", 1)
+                    else:
+                        tok, rel_enc = rest, ""
+                    with pool.lock:
+                        root_dir = pool.mounts.get(tok)
+                    if root_dir is None:
+                        self._send_bytes(404, "text/plain; charset=utf-8", b"" if head_only else b"Unknown mount token")
+                        return
+                    rel_clean = urllib.parse.unquote(rel_enc).lstrip("/")
+                    if "\x00" in rel_clean:
+                        self._send_bytes(403, "text/plain; charset=utf-8", b"" if head_only else b"Forbidden")
+                        return
+                    try:
+                        root_real = root_dir.resolve()
+                        cand = (root_real / rel_clean).resolve() if rel_clean else root_real
+                    except OSError:
+                        self._send_bytes(404, "text/plain; charset=utf-8", b"" if head_only else b"Not Found")
+                        return
+                    if cand != root_real and root_real not in cand.parents:
+                        self._send_bytes(403, "text/plain; charset=utf-8", b"" if head_only else b"Forbidden")
+                        return
+                    if not cand.exists():
+                        self._send_bytes(404, "text/plain; charset=utf-8", b"" if head_only else b"Not Found")
+                        return
+                    if cand.is_dir():
+                        if not raw_path.endswith("/"):
+                            loc = raw_path + "/" + (("?" + parsed.query) if parsed.query else "")
+                            self.send_response(302)
+                            self.send_header("Location", loc)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        idx = cand / "index.html"
+                        if idx.is_file():
+                            cand = idx
+                        else:
+                            items = []
+                            try:
+                                for ent in sorted(cand.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+                                    nm = ent.name + ("/" if ent.is_dir() else "")
+                                    href = urllib.parse.quote(ent.name) + ("/" if ent.is_dir() else "")
+                                    items.append(f"<li><a href='{href}'>{html.escape(nm)}</a></li>")
+                            except OSError:
+                                pass
+                            listing = (
+                                "<!doctype html><html><head><meta charset='utf-8'>"
+                                f"<title>Index of {html.escape(cand.name or '/')}</title></head>"
+                                f"<body><h2>Index of {html.escape(str(cand))}</h2><ul>"
+                                + "".join(items)
+                                + "</ul></body></html>"
+                            ).encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "text/html; charset=utf-8")
+                            self.send_header("Content-Length", str(len(listing)))
+                            self.end_headers()
+                            if not head_only:
+                                self.wfile.write(listing)
+                            return
+
+                    qparams = urllib.parse.parse_qs(parsed.query)
+                    raw_mode = "1" in (qparams.get("raw") or [])
+                    suf = cand.suffix.lower()
+                    if suf in (".md", ".markdown", ".org") and not raw_mode:
+                        try:
+                            body = _render_md_preview_bytes(cand.name, cand.read_text(encoding="utf-8", errors="replace"))
+                        except OSError:
+                            self._send_bytes(500, "text/plain; charset=utf-8", b"" if head_only else b"Read error")
+                            return
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Cache-Control", "no-cache")
+                        self.end_headers()
+                        if not head_only:
+                            self.wfile.write(body)
+                        return
+
+                    ctype, _ = mimetypes.guess_type(str(cand))
+                    if not ctype:
+                        if suf in (".html", ".htm"):
+                            ctype = "text/html; charset=utf-8"
+                        elif suf == ".css":
+                            ctype = "text/css; charset=utf-8"
+                        elif suf in (".js", ".mjs"):
+                            ctype = "application/javascript; charset=utf-8"
+                        elif suf == ".svg":
+                            ctype = "image/svg+xml"
+                        elif suf == ".json":
+                            ctype = "application/json; charset=utf-8"
+                        elif suf == ".wasm":
+                            ctype = "application/wasm"
+                        else:
+                            ctype = "text/plain; charset=utf-8" if raw_mode else "application/octet-stream"
+                    try:
+                        total = cand.stat().st_size
+                        rng = self.headers.get("Range") or ""
+                        start, end, status_code = 0, max(0, total - 1), 200
+                        if rng.startswith("bytes=") and total > 0:
+                            spec = rng[6:].split(",", 1)[0].strip()
+                            if "-" in spec:
+                                s_str, e_str = spec.split("-", 1)
+                                if s_str:
+                                    start = max(0, min(total - 1, int(s_str)))
+                                    end = max(start, min(total - 1, int(e_str))) if e_str else total - 1
+                                elif e_str:
+                                    tail = max(1, int(e_str))
+                                    start = max(0, total - tail)
+                                    end = total - 1
+                                status_code = 206
+                        length = (end - start + 1) if total > 0 else 0
+                        self.send_response(status_code)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Length", str(length))
+                        self.send_header("Cache-Control", "no-cache")
+                        if status_code == 206:
+                            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                        self.end_headers()
+                        if not head_only and length > 0:
+                            with cand.open("rb") as fp:
+                                fp.seek(start)
+                                rem = length
+                                while rem > 0:
+                                    chunk = fp.read(min(65536, rem))
+                                    if not chunk:
+                                        break
+                                    self.wfile.write(chunk)
+                                    rem -= len(chunk)
+                    except (OSError, ValueError):
+                        return
+
+            srv = ThreadedHttpServer(("127.0.0.1", 0), Handler)
+            self._server = srv
+            self._port = int(srv.server_address[1])
+            t = threading.Thread(target=srv.serve_forever, name="peer-static-http", daemon=True)
+            t.start()
+            return self._port
+
+    def mount(self, raw_path: str) -> dict:
+        target = expand_path(raw_path).resolve()
+        if not target.exists():
+            raise FileNotFoundError(f"Remote file or directory does not exist: {raw_path}")
+        port = self._ensure_server()
+        is_dir = target.is_dir()
+        if is_dir:
+            root_dir = target
+            if (target / "index.html").is_file():
+                entry = "index.html"
+            elif (target / "README.md").is_file():
+                entry = "README.md"
+            else:
+                entry = ""
+        else:
+            root_dir = target.parent
+            entry = target.name
+        rkey = str(root_dir)
+        with self.lock:
+            tok = self.tokens_by_root.get(rkey)
+            if not tok:
+                tok = secrets.token_hex(12)
+                self.tokens_by_root[rkey] = tok
+                self.mounts[tok] = root_dir
+        enc_entry = "/".join(urllib.parse.quote(seg) for seg in entry.split("/") if seg)
+        url = f"http://127.0.0.1:{port}/s/{tok}/" + enc_entry
+        return {
+            "ok": True,
+            "url": url,
+            "port": port,
+            "token": tok,
+            "path": str(target),
+            "name": target.name or str(target),
+            "root_dir": str(root_dir),
+            "entry": entry,
+            "is_dir": is_dir,
+        }
+
+
 class ThreadedTcpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -1392,6 +1641,7 @@ class PeerDaemon:
         self.host_name = socket.gethostname()
         self.ptys = PtyPool(self.host_name)
         self.vault = PeerVault(store_dir() / "vault.json")
+        self.static_mounts = StaticMountPool()
 
     def dispatch(self, method: str, p: dict) -> dict:
         if method == "broker.ping":
@@ -1435,6 +1685,11 @@ class PeerDaemon:
                 }
         if method == "pty.kill":
             return self.ptys.kill(str(p.get("pty_id") or ""), bool(p.get("remove", True)))
+        if method == "static.mount":
+            raw_p = str(p.get("path") or "").strip()
+            if not raw_p:
+                raise ValueError("static.mount requires non-empty path")
+            return self.static_mounts.mount(raw_p)
         if method == "vfs.read":
             return vfs_read(str(p.get("path") or ""), str(p.get("known_hash") or ""))
         if method == "vfs.write_atomic":

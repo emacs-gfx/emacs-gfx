@@ -46,10 +46,15 @@
 
 (declare-function org-link-set-parameters "ol" (type &rest parameters))
 (declare-function org-link-store-props "ol" (&rest plist))
+(declare-function org-link-make-string "ol" (link &optional description))
+(declare-function org-capture "org-capture" (&optional goto keys))
 (declare-function org-mode "org" ())
+(declare-function dictionary-search "dictionary" (word &optional dictionary))
 
 (declare-function egfx-browser--ensure-buffer "egfx-browser-app" ())
 (declare-function egfx-browser--all-buffers "egfx-browser-app" ())
+(declare-function egfx-browser--canonical-url "egfx-browser-app" (&optional buffer))
+(declare-function egfx-browser--normalize-target "egfx-browser-app" (input))
 (declare-function egfx-browser-available-p "egfx-browser-app" (&optional frame))
 (declare-function egfx-browser-eval-js "egfx-browser-app" (script &optional callback))
 (declare-function egfx-browser-focus-emacs "egfx-browser-app" ())
@@ -101,6 +106,26 @@ When nil, clipped Org content opens in a `*Browser Clip*' buffer and is copied
 to the kill ring."
   :type '(choice (const :tag "Open in buffer & kill ring" nil)
                  (file :tag "Append to Org file"))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-hint-copy-format 'markdown
+  "Default serialization format (`markdown' or `org') for `y T' and `y p' hints.
+Prefixing `egfx-browser-hint-copy-table' or `egfx-browser-hint-copy-element'
+with `C-u' switches to the alternate format for that invocation."
+  :type '(choice (const :tag "Markdown" markdown)
+                 (const :tag "Org" org))
+  :group 'egfx-browser)
+
+(defcustom egfx-browser-selection-actions
+  '(("Lookup definition (Emacs dictionary)" . egfx-browser--selection-dictionary-lookup)
+    ("Capture quote with org-capture"       . egfx-browser--selection-org-capture)
+    ("Search web in new tab"                . egfx-browser--selection-web-search)
+    ("Copy plain selection"                 . egfx-browser--selection-copy))
+  "Alist of `(LABEL . FUNCTION)' actions for `egfx-browser-selection-act'.
+Each FUNCTION is called with two arguments `(TEXT META-PLIST)', where
+META-PLIST contains `:url', `:raw-url', `:title', and `:buffer'."
+  :type '(alist :key-type (string :tag "Action label")
+                :value-type (function :tag "Handler (TEXT META-PLIST)"))
   :group 'egfx-browser)
 
 (defcustom egfx-browser-edit-default-mode #'text-mode
@@ -199,7 +224,9 @@ With prefix arg DISABLE, restore the previously configured browser function."
 (defun egfx-browser--bookmark-make-record ()
   "Build an Emacs `bookmark.el' record for the current `egfx-browser' buffer."
   (egfx-browser--ensure-buffer)
-  (let* ((url (or egfx-browser--url ""))
+  (let* ((url (if (fboundp 'egfx-browser--canonical-url)
+                  (egfx-browser--canonical-url)
+                (or egfx-browser--url "")))
          (title (string-trim (or egfx-browser--title "")))
          (name (if (string-empty-p title) url title))
          (prof (or egfx-browser--profile-name "default")))
@@ -213,8 +240,13 @@ With prefix arg DISABLE, restore the previously configured browser function."
   "Jump to an `egfx-browser' BOOKMARK created via `bookmark-set' (`C-x r m').
 Reuses an already-open buffer for the same URL and profile when present;
 otherwise creates a lazy buffer for `bookmark--jump-via' to display and mount."
-  (let* ((url (or (bookmark-prop-get bookmark 'location)
-                  (bookmark-prop-get bookmark 'url)))
+  (let* ((raw-url (or (bookmark-prop-get bookmark 'location)
+                      (bookmark-prop-get bookmark 'url)))
+         (url (if (and (stringp raw-url)
+                       (not (string-empty-p raw-url))
+                       (fboundp 'egfx-browser--normalize-target))
+                  (egfx-browser--normalize-target raw-url)
+                raw-url))
          (prof (or (bookmark-prop-get bookmark 'profile) "default")))
     (unless (and (stringp url) (not (string-empty-p url)))
       (user-error "Bookmark has no URL"))
@@ -225,7 +257,9 @@ otherwise creates a lazy buffer for `bookmark--jump-via' to display and mount."
                    (with-current-buffer b
                      (and (derived-mode-p 'egfx-browser-mode)
                           (not egfx-browser--private)
-                          (equal egfx-browser--url url)
+                          (or (equal egfx-browser--url url)
+                              (and (fboundp 'egfx-browser--canonical-url)
+                                   (equal (egfx-browser--canonical-url b) url)))
                           (equal (or egfx-browser--profile-name "default") prof)))))
             (egfx-browser--all-buffers))))
       (if existing
@@ -250,7 +284,9 @@ otherwise creates a lazy buffer for `bookmark--jump-via' to display and mount."
 (defun egfx-browser--org-store-link (&optional _interactive?)
   "Store an Org link for the current `egfx-browser-mode' buffer."
   (when (derived-mode-p 'egfx-browser-mode)
-    (let* ((url (or egfx-browser--url ""))
+    (let* ((url (if (fboundp 'egfx-browser--canonical-url)
+                    (egfx-browser--canonical-url)
+                  (or egfx-browser--url "")))
            (title (string-trim (or egfx-browser--title "")))
            (desc (if (string-empty-p title) url title))
            (scheme (if (string-match "\\`\\([a-zA-Z][a-zA-Z0-9+.-]*\\):" url)
@@ -276,6 +312,64 @@ otherwise creates a lazy buffer for `bookmark--jump-via' to display and mount."
 (when (featurep 'ol)
   (egfx-browser--register-org-links))
 
+(defun egfx-browser--format-org-link (url title)
+  "Format URL and TITLE into a bracket-safe Org link `[[URL][TITLE]]'."
+  (let* ((clean-title (replace-regexp-in-string
+                       "[\r\n]+" " "
+                       (string-trim (or title ""))))
+         (safe-title (if (string-empty-p clean-title)
+                         url
+                       (replace-regexp-in-string
+                        "\\]" ")"
+                        (replace-regexp-in-string "\\[" "(" clean-title)))))
+    (if (fboundp 'org-link-make-string)
+        (org-link-make-string url safe-title)
+      (format "[[%s][%s]]" url safe-title))))
+
+(defun egfx-browser--format-markdown-link (url title)
+  "Format URL and TITLE into a CommonMark-safe Markdown link `[TITLE](URL)'."
+  (let* ((clean-title (replace-regexp-in-string
+                       "[\r\n]+" " "
+                       (string-trim (or title ""))))
+         (safe-title (if (string-empty-p clean-title)
+                         url
+                       (replace-regexp-in-string
+                        "\\([][\\\\]\\)" "\\\\\\1" clean-title)))
+         (safe-url (replace-regexp-in-string
+                    ")" "%29"
+                    (replace-regexp-in-string "(" "%28" url))))
+    (format "[%s](%s)" safe-title safe-url)))
+
+(defun egfx-browser-copy-org-link ()
+  "Copy current page URL and title as an Org link `[[URL][TITLE]]' (`y O')."
+  (interactive)
+  (egfx-browser--ensure-buffer)
+  (let* ((url (if (fboundp 'egfx-browser--canonical-url)
+                  (egfx-browser--canonical-url)
+                (or egfx-browser--url "")))
+         (_ (when (string-empty-p url)
+              (user-error "No URL in current browser buffer")))
+         (link (egfx-browser--format-org-link url egfx-browser--title)))
+    (kill-new link)
+    (when (called-interactively-p 'any)
+      (message "Copied Org link: %s" link))
+    link))
+
+(defun egfx-browser-copy-markdown-link ()
+  "Copy current page URL and title as Markdown `[TITLE](URL)' (`y M')."
+  (interactive)
+  (egfx-browser--ensure-buffer)
+  (let* ((url (if (fboundp 'egfx-browser--canonical-url)
+                  (egfx-browser--canonical-url)
+                (or egfx-browser--url "")))
+         (_ (when (string-empty-p url)
+              (user-error "No URL in current browser buffer")))
+         (link (egfx-browser--format-markdown-link url egfx-browser--title)))
+    (kill-new link)
+    (when (called-interactively-p 'any)
+      (message "Copied Markdown link: %s" link))
+    link))
+
 (defun egfx-browser-org-store-link ()
   "Store an Org link (`[[URL][TITLE]]') for the current page.
 Pushes the link to `org-stored-links' (when Org is loaded) and copies it to
@@ -283,10 +377,12 @@ the kill ring.  If text is selected on the web page, appends a quote block."
   (interactive)
   (egfx-browser--ensure-buffer)
   (let* ((buf (current-buffer))
-         (url (or egfx-browser--url ""))
+         (url (if (fboundp 'egfx-browser--canonical-url)
+                  (egfx-browser--canonical-url)
+                (or egfx-browser--url "")))
          (title (let ((tl (string-trim (or egfx-browser--title ""))))
                   (if (string-empty-p tl) url tl)))
-         (org-link (format "[[%s][%s]]" url title)))
+         (org-link (egfx-browser--format-org-link url title)))
     (when (string-empty-p url)
       (user-error "No URL in current browser buffer"))
     (when (boundp 'org-stored-links)
@@ -675,6 +771,13 @@ With prefix arg FULL-PAGE, clips the entire extracted article."
   (interactive "P")
   (egfx-browser--clip-capture 'markdown full-page))
 
+(defun egfx-browser--effective-hint-copy-format (&optional toggle)
+  "Return `markdown' or `org' hint-copy format, inverted when TOGGLE."
+  (let ((base (if (eq egfx-browser-hint-copy-format 'org) 'org 'markdown)))
+    (if toggle
+        (if (eq base 'org) 'markdown 'org)
+      base)))
+
 (defun egfx-browser-hint-copy-code ()
   "Show Link Hints on visible code blocks and copy the chosen block's text.
 The text comes from the clip engine's extractor, so line-number gutters are
@@ -684,6 +787,93 @@ ready."
   (interactive)
   (egfx-browser--hints-start
    'code (lambda () (ignore-errors (egfx-browser--clip-engine-source)))))
+
+(defun egfx-browser-hint-copy-table (&optional alternate-format)
+  "Show Link Hints on visible HTML tables and copy as Markdown or Org (`y T').
+Uses `egfx-browser-hint-copy-format' (`markdown' by default); prefix argument
+ALTERNATE-FORMAT (`C-u y T') switches to the other format."
+  (interactive "P")
+  (let ((mode (if (eq (egfx-browser--effective-hint-copy-format alternate-format) 'org)
+                  'table-org
+                'table)))
+    (egfx-browser--hints-start
+     mode (lambda () (ignore-errors (egfx-browser--clip-engine-source))))))
+
+(defun egfx-browser-hint-copy-element (&optional alternate-format)
+  "Show Link Hints on paragraphs, quotes, tables, and code blocks (`y p').
+Serializes the chosen semantic block through the clip engine in
+`egfx-browser-hint-copy-format' (or the alternate format with `C-u y p')."
+  (interactive "P")
+  (let ((mode (if (eq (egfx-browser--effective-hint-copy-format alternate-format) 'org)
+                  'element-org
+                'element)))
+    (egfx-browser--hints-start
+     mode (lambda () (ignore-errors (egfx-browser--clip-engine-source))))))
+
+;; ---------------------------------------------------------------------------
+;; 3b. Extensible Selection Actions Hook (`egfx-browser-with-selection' / `y a')
+;; ---------------------------------------------------------------------------
+
+(defun egfx-browser-with-selection (callback)
+  "Call CALLBACK asynchronously with `(TEXT META-PLIST)' for web selection.
+META-PLIST provides `:url', `:raw-url', `:title', and `:buffer'.  Notifies when
+no text is selected on the page."
+  (egfx-browser--ensure-buffer)
+  (let* ((buf (current-buffer))
+         (canon (if (fboundp 'egfx-browser--canonical-url)
+                    (egfx-browser--canonical-url buf)
+                  (or egfx-browser--url "")))
+         (raw-u (or egfx-browser--url ""))
+         (ttl (or egfx-browser--title "")))
+    (egfx-browser-eval-js
+     "(window.__egfxBridge&&window.__egfxBridge.selectedText?window.__egfxBridge.selectedText():(window.getSelection?window.getSelection().toString():''))"
+     (lambda (ok val)
+       (let ((txt (and ok (stringp val) (string-trim val))))
+         (if (and txt (not (string-empty-p txt)))
+             (funcall callback txt (list :url canon :raw-url raw-u :title ttl :buffer buf))
+           (egfx-browser--notify "No selection in web page")))))))
+
+(defun egfx-browser--selection-dictionary-lookup (text _meta)
+  "Look up selected TEXT using Emacs's built-in `dictionary-search'."
+  (let ((term (car (split-string (string-trim text) "[\r\n]+"))))
+    (dictionary-search term)))
+
+(defun egfx-browser--selection-org-capture (text meta)
+  "Store Org link + selected TEXT quote and invoke `org-capture'."
+  (let* ((url (or (plist-get meta :url) ""))
+         (ttl (or (plist-get meta :title) url))
+         (link (egfx-browser--format-org-link url ttl))
+         (payload (format "%s\n#+begin_quote\n%s\n#+end_quote\n" link text)))
+    (when (boundp 'org-stored-links)
+      (push (list url ttl) org-stored-links))
+    (kill-new payload)
+    (require 'org-capture nil t)
+    (if (fboundp 'org-capture)
+        (org-capture)
+      (egfx-browser--notify "Copied Org capture quote to kill ring"))))
+
+(defun egfx-browser--selection-web-search (text _meta)
+  "Search the web for selected TEXT in a new browser tab."
+  (egfx-browser-open text))
+
+(defun egfx-browser--selection-copy (text _meta)
+  "Copy selected TEXT directly to the Emacs kill ring."
+  (kill-new text)
+  (egfx-browser--notify "Copied %d chars from web page" (length text)))
+
+(defun egfx-browser-selection-act (&optional action-fn)
+  "Run an action from `egfx-browser-selection-actions' on selection (`y a')."
+  (interactive)
+  (egfx-browser--ensure-buffer)
+  (let ((fn (or action-fn
+                (let* ((choices (mapcar #'car egfx-browser-selection-actions))
+                       (_ (unless choices
+                            (user-error "No actions configured in egfx-browser-selection-actions")))
+                       (picked (completing-read "Action on selection: " choices nil t)))
+                  (cdr (assoc picked egfx-browser-selection-actions))))))
+    (unless (functionp fn)
+      (user-error "Invalid selection action: %S" fn))
+    (egfx-browser-with-selection fn)))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Edit with Emacs (`egfx-browser-edit-field' & `egfx-browser-edit-mode')

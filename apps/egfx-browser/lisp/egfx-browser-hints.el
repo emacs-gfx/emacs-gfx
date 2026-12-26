@@ -120,16 +120,20 @@ hides off-screen targets.  `cancel' dismisses hints immediately on scroll."
 
 (defun egfx-browser--hints-collect-script (mode alphabet)
   "Build JS snippet collecting visible interactive elements and rendering hints.
-MODE is `follow', `background', `yank', or `code'.  ALPHABET is the hint
-char string.  In `code' mode the targets are code blocks, and activating one
-returns its text, through the clip engine's extractor when it is loaded."
+MODE is `follow', `background', `yank', `code', `table', `table-org',
+`element', or `element-org'.  ALPHABET is the hint char string."
   (format
    "(function(mode,abc,onScroll){
 if(window.__egfxHints&&window.__egfxHints.clear)window.__egfxHints.clear();
 var vw=window.innerWidth||document.documentElement.clientWidth||800;
 var vh=window.innerHeight||document.documentElement.clientHeight||600;
+var isCopyMode=(mode==='code'||mode==='table'||mode==='table-org'||mode==='element'||mode==='element-org');
 var sel=mode==='code'
   ?'pre,.CodeMirror-code,.cm-content'
+  :(mode==='table'||mode==='table-org')
+  ?'table'
+  :(mode==='element'||mode==='element-org')
+  ?'table,pre,.CodeMirror-code,.cm-content,blockquote,p,li'
   :(mode==='background'||mode==='yank')
   ?'a[href],area[href],[role=\"link\"]'
   :'a[href],area[href],button,input:not([type=\"hidden\"]),textarea,select,summary,'
@@ -201,13 +205,20 @@ for(var i=0;i<raw.length;i++){
   var r=visRect(el,vw,vh);
   if(!r)continue;
   var ctext='';
-  if(mode==='code'){
+  if(isCopyMode){
     var E=window.__egfxClipEngine,g=false;
-    try{g=!!(E&&typeof E.isGutterCode==='function'&&E.isGutterCode(el));}catch(e){}
-    if(g)continue;
-    if(el.parentElement&&el.parentElement.closest(sel))continue;
+    var etag=(el.tagName||'').toLowerCase();
+    if(etag==='pre'||el.matches('.CodeMirror-code,.cm-content')){
+      try{g=!!(E&&typeof E.isGutterCode==='function'&&E.isGutterCode(el));}catch(e){}
+      if(g)continue;
+    }
+    if((mode==='element'||mode==='element-org')&&(etag==='p'||etag==='li')){
+      if(el.closest&&el.closest('nav,header,footer,[role=\"navigation\"],[role=\"banner\"],table,blockquote,pre'))continue;
+    }else if(el.parentElement&&el.parentElement.closest(sel)){
+      continue;
+    }
     ctext=(el.innerText||el.textContent||'').trim();
-    if(!ctext)continue;
+    if(!ctext||((etag==='p'||etag==='li')&&ctext.length<8))continue;
   }
   var href=linkHref(el);
   if((mode==='background'||mode==='yank')&&!href)continue;
@@ -220,7 +231,7 @@ for(var i=0;i<raw.length;i++){
   if(dup)continue;
   seenRect.push(r);
   cand.push({el:el,r:r,href:href,edit:isEdit(el),widget:isWidget(el),tag:el.tagName.toLowerCase(),
-             text:(mode==='code'?ctext:(el.innerText||el.value||el.getAttribute('aria-label')||el.title||'').trim()).slice(0,60)});
+             text:(isCopyMode?ctext:(el.innerText||el.value||el.getAttribute('aria-label')||el.title||'').trim()).slice(0,60)});
   if(cand.length>=300)break;
 }
 cand.sort(function(a,b){
@@ -363,6 +374,15 @@ window.__egfxHints={
       if(typeof code!=='string')code=el.innerText||el.textContent||'';
       return JSON.stringify({ok:true,action:'code',code:code,text:it.text});
     }
+    if(m==='table'||m==='table-org'||m==='element'||m==='element-org'){
+      var E2=window.__egfxClipEngine;
+      var fmt=(m==='table-org'||m==='element-org')?'org':'markdown';
+      var res=null;
+      try{if(E2&&typeof E2.elementText==='function')res=E2.elementText(el,fmt);}catch(e){}
+      var outTxt=(res&&typeof res.text==='string'&&res.text)?res.text:(el.innerText||el.textContent||'').trim();
+      var knd=(res&&res.kind)||(el.tagName||'element').toLowerCase();
+      return JSON.stringify({ok:true,action:m,kind:knd,format:fmt,content:outTxt,text:it.text});
+    }
     try{el.scrollIntoView({block:'nearest',inline:'nearest'});}catch(e){}
     if(m==='follow'){
       if(window.__egfxBridge&&window.__egfxBridge.markUserAct)window.__egfxBridge.markUserAct();
@@ -495,7 +515,19 @@ return JSON.stringify(out);
                         (kill-new code)
                         (egfx-browser--notify "Copied code block [%s]: %d line%s"
                                               (upcase label) n (if (= n 1) "" "s")))
-                    (egfx-browser--notify "Hint [%s] has no code text" (upcase label)))))))))))))
+                    (egfx-browser--notify "Hint [%s] has no code text" (upcase label)))))
+               ((or 'table 'table-org 'element 'element-org)
+                (let ((content (and (listp parsed) (plist-get parsed :content)))
+                      (kind (or (and (listp parsed) (plist-get parsed :kind)) "element"))
+                      (fmt (or (and (listp parsed) (plist-get parsed :format)) "markdown")))
+                  (if (and (stringp content) (not (string-empty-p content)))
+                      (let ((n (1+ (cl-count ?\n content))))
+                        (kill-new content)
+                        (egfx-browser--notify "Copied %s (%s) [%s]: %d line%s"
+                                              kind (if (equal fmt "org") "Org" "Markdown")
+                                              (upcase label) n (if (= n 1) "" "s")))
+                    (egfx-browser--notify "Hint [%s] has no extractable content"
+                                          (upcase label)))))))))))))
 
 (defun egfx-browser--hints-step (buf char)
   "Append CHAR to the active hint prefix in BUF and filter or activate."
@@ -630,8 +662,11 @@ the script returns `egfx-browser--hints-need-engine' instead of collecting."
   (let ((collect (egfx-browser--hints-collect-script mode alphabet)))
     (cond
      ((functionp prelude)
-      (format "if(window.__egfxClipEngine&&typeof window.__egfxClipEngine.codeText==='function'){\n%s\n}else{%s}"
-              collect (json-encode egfx-browser--hints-need-engine)))
+      (let ((fn-name (if (memq mode '(table table-org element element-org))
+                         "elementText"
+                       "codeText")))
+        (format "if(window.__egfxClipEngine&&typeof window.__egfxClipEngine.%s==='function'){\n%s\n}else{%s}"
+                fn-name collect (json-encode egfx-browser--hints-need-engine))))
      ((and (stringp prelude) (not (string-empty-p prelude)))
       (concat "try{\n" prelude "\n}catch(e){}\n" collect))
      (t collect))))
@@ -800,6 +835,21 @@ Defaults to `egfx-browser-scroll-step'."
   (let ((dx (if (numberp pixels) (prefix-numeric-value pixels) egfx-browser-scroll-step)))
     (setq egfx-browser--scroll-x (max 0 (+ (or egfx-browser--scroll-x 0) dx)))
     (egfx-browser--scroll-horizontally dx)))
+
+(defun egfx-browser-scroll-left-max ()
+  "Scroll page or active horizontal container to the left edge (`z H')."
+  (interactive)
+  (egfx-browser--ensure-buffer)
+  (setq egfx-browser--scroll-x 0)
+  (egfx-browser-eval-js
+   "window.__egfxBridge?window.__egfxBridge.scroll(0,0,'left'):window.scrollTo(0,window.scrollY||window.pageYOffset||0);"))
+
+(defun egfx-browser-scroll-right-max ()
+  "Scroll page or active horizontal container to the right edge (`z L')."
+  (interactive)
+  (egfx-browser--ensure-buffer)
+  (egfx-browser-eval-js
+   "window.__egfxBridge?window.__egfxBridge.scroll(0,0,'right'):window.scrollTo(Math.max(0,Math.max(document.body?document.body.scrollWidth:0,document.documentElement?document.documentElement.scrollWidth:0)-(window.innerWidth||0)),window.scrollY||window.pageYOffset||0);"))
 
 (defun egfx-browser--paginate (direction patterns)
   "Follow a pagination link for DIRECTION (`next' or `prev') matching PATTERNS."

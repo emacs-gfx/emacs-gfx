@@ -83,6 +83,16 @@ impl TemporalMemoryStore {
         Ok(Self { db })
     }
 
+    pub fn stats(&self) -> rusqlite::Result<(i64, i64)> {
+        self.db.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*), COUNT(DISTINCT norm_url) FROM web_memory_docs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+    }
+
     pub fn is_sensitive_or_excluded_url(url: &str) -> bool {
         let low = url.trim().to_ascii_lowercase();
         if !low.starts_with("http://") && !low.starts_with("https://") {

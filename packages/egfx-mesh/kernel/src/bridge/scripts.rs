@@ -197,11 +197,11 @@ mod tests {
     #[test]
     fn embedded_manifest_drives_fast_call_and_version_guards() {
         let m = AssetManifest::embedded();
-        assert_eq!(m.spec("clip-engine").version, Some(3));
-        assert_eq!(m.spec("io-bus").version, Some(1));
+        assert_eq!(m.spec("clip-engine").version, Some(4));
+        assert_eq!(m.spec("io-bus").version, Some(2));
         assert_eq!(m.spec("caret-engine").version, Some(2));
         let fast = IoScriptBundle::build_fast_call("window.__egfxIoBus.docOut()", true);
-        assert!(fast.contains("window.__egfxIoBus.version!==1"));
-        assert!(fast.contains("window.__egfxClipEngine.version!==3"));
+        assert!(fast.contains("window.__egfxIoBus.version!==2"));
+        assert!(fast.contains("window.__egfxClipEngine.version!==4"));
     }
 }

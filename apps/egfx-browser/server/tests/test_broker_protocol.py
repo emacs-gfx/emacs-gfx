@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from pathlib import Path
 
 APP_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -1966,6 +1969,101 @@ class TestStandaloneNativeWorkerIntegration(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_python_stdlib_peer_agent_static_mount_parity(self) -> None:
+        """Verify `peer_agent.py` `static.mount` serves HTML, relative CSS, Markdown, Range 206, and blocks `..`."""
+        import shutil
+
+        peer_py = APP_ROOT.parent.parent / "packages" / "egfx-mesh" / "kernel" / "src" / "fabric" / "peer_agent.py"
+        self.assertTrue(peer_py.is_file(), f"missing peer_agent.py at {peer_py}")
+        fake_home = Path(tempfile.mkdtemp(prefix="egfx-peer-sm-"))
+        self.addCleanup(lambda: shutil.rmtree(fake_home, ignore_errors=True))
+
+        site_dir = fake_home / "site"
+        site_dir.mkdir(parents=True, exist_ok=True)
+        (site_dir / "index.html").write_text(
+            "<!doctype html><link rel='stylesheet' href='style.css'><h1>NAS Peer Static</h1>",
+            encoding="utf-8",
+        )
+        (site_dir / "style.css").write_text("body { background: #102030; }", encoding="utf-8")
+        (site_dir / "notes.md").write_text("# 群晖节点静态挂载\n\n支持相对资源。\n", encoding="utf-8")
+        sample_bytes = b"0123456789abcdefghijklmnopqrstuvwxyz"
+        (site_dir / "sample.bin").write_bytes(sample_bytes)
+
+        peer_env = dict(os.environ, HOME=str(fake_home))
+        proc = subprocess.run(
+            [sys.executable, str(peer_py), "--ensure"],
+            env=peer_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        boot = json.loads(proc.stdout.strip())
+        addr = boot["broker_address"]
+        tok = boot["broker_token"]
+        pid = json.loads((fake_home / ".cache" / "egfx-mesh" / "peer" / "peer_broker.json").read_text())["pid"]
+        self.addCleanup(lambda: os.kill(pid, 15) if pid > 1 else None)
+
+        host_s, port_s = addr.rsplit(":", 1)
+        with socket.create_connection((host_s, int(port_s)), timeout=3.0) as sk:
+            rf = sk.makefile("rb")
+            sk.sendall(
+                encode_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "client.hello",
+                        "params": {"token": tok},
+                    }
+                )
+            )
+            self.assertTrue(decode_frame(rf.readline())["result"]["ok"])
+
+            sk.sendall(
+                encode_frame(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "static.mount",
+                        "params": {"path": str(site_dir / "index.html")},
+                    }
+                )
+            )
+            mres = decode_frame(rf.readline())["result"]
+            self.assertTrue(mres["ok"])
+            murl = mres["url"]
+            self.assertIn("/s/", murl)
+            self.assertEqual(mres["entry"], "index.html")
+
+            with urllib.request.urlopen(murl, timeout=3.0) as resp:
+                self.assertIn("NAS Peer Static", resp.read().decode("utf-8"))
+            css_url = murl.rsplit("/", 1)[0] + "/style.css"
+            with urllib.request.urlopen(css_url, timeout=3.0) as resp:
+                self.assertIn("#102030", resp.read().decode("utf-8"))
+            md_url = murl.rsplit("/", 1)[0] + "/notes.md"
+            with urllib.request.urlopen(md_url, timeout=3.0) as resp:
+                self.assertIn("群晖节点静态挂载", resp.read().decode("utf-8"))
+            with urllib.request.urlopen(md_url + "?raw=1", timeout=3.0) as resp:
+                self.assertTrue(resp.read().decode("utf-8").startswith("# 群晖节点"))
+            req_rng = urllib.request.Request(
+                murl.rsplit("/", 1)[0] + "/sample.bin",
+                headers={"Range": "bytes=4-15"},
+            )
+            with urllib.request.urlopen(req_rng, timeout=3.0) as resp:
+                self.assertEqual(resp.status, 206)
+                self.assertEqual(resp.read(), sample_bytes[4:16])
+
+            from urllib.parse import urlparse
+
+            up = urlparse(murl)
+            tok_seg = [x for x in up.path.split("/") if x][1]
+            with socket.create_connection(("127.0.0.1", up.port), timeout=2.0) as rs:
+                rs.sendall(
+                    f"GET /s/{tok_seg}/..%2f..%2fetc%2fpasswd HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode("ascii")
+                )
+                first_ln = rs.recv(256).splitlines()[0].decode("latin-1")
+                self.assertIn("403", first_ln)
 
 
 if __name__ == "__main__":

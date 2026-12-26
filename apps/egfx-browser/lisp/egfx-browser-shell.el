@@ -168,9 +168,13 @@
 (declare-function egfx-browser-group-new-tab "egfx-browser-tabs" (group-id &optional url))
 (declare-function egfx-browser--client-memory-search-fast "egfx-browser-client"
                   (query &optional limit))
+(declare-function egfx-browser--client-memory-status-fast "egfx-browser-client" ())
+(declare-function egfx-browser--client-invalidate-memory-caches "egfx-browser-client" ())
+(declare-function egfx-browser-server-connect "egfx-browser-client" ())
 (declare-function egfx-browser--client-remote-entry-for "egfx-browser-client"
                   (profile-name &optional session-id))
 (declare-function egfx-browser--start-page-url-p "egfx-browser-start" (url))
+(declare-function egfx-browser--bookmarked-buffer-p "egfx-browser-app" (&optional buffer))
 
 ;; ---------------------------------------------------------------------------
 ;; Public Shell Customization (Zero `-mode' Suffixes)
@@ -2969,9 +2973,11 @@ clicks on visible tabs (0.0px layout jitter)."
          (start-p (egfx-browser--start-page-url-p act-url))
          (bookmarked (and (not start-p)
                           (not (string-empty-p act-url))
-                          (not (and (buffer-live-p active)
-                                    (buffer-local-value 'egfx-browser--private active)))
-                          (egfx-browser--store-bookmark-p act-url)))
+                          (buffer-live-p active)
+                          (if (fboundp 'egfx-browser--bookmarked-buffer-p)
+                              (egfx-browser--bookmarked-buffer-p active)
+                            (and (not (buffer-local-value 'egfx-browser--private active))
+                                 (egfx-browser--store-bookmark-p act-url)))))
          (top-h (egfx-browser--shell-topbar-height-dp app))
          (chrome-layout (egfx-browser--effective-chrome-layout))
          (classic-p (eq chrome-layout 'classic))
@@ -4130,8 +4136,11 @@ clicks on visible tabs (0.0px layout jitter)."
          (loading (plist-get act-st :loading))
          (bookmarked (and (not (string-empty-p act-url))
                           (not start-p)
-                          (not (plist-get act-st :private))
-                          (egfx-browser--store-bookmark-p act-url)))
+                          (if (and (buffer-live-p active)
+                                   (fboundp 'egfx-browser--bookmarked-buffer-p))
+                              (egfx-browser--bookmarked-buffer-p active)
+                            (and (not (plist-get act-st :private))
+                                 (egfx-browser--store-bookmark-p act-url)))))
          (act-badges (egfx-browser--shell-active-badges active st base-px t))
          (tabs (egfx-browser--ordered-tabs))
          (pinned (cl-remove-if-not
@@ -5547,16 +5556,42 @@ SCOPE is `all', `tabs', `bookmarks', `history', `downloads', or `memory'."
          ('downloads (egfx-browser-downloads t))
          (_ (egfx-browser-sidebar-toggle t)))))))
 
+(defun egfx-browser--omni-start-memory-daemon (&optional app)
+  "Connect or spawn `egfx-meshd' for Page Memory and refresh Browser Hub APP."
+  (when (and (boundp 'egfx-browser-server-policy)
+             (eq egfx-browser-server-policy 'disabled))
+    (setq egfx-browser-server-policy 'on-demand))
+  (condition-case err
+      (progn
+        (when (fboundp 'egfx-browser-server-connect)
+          (egfx-browser-server-connect))
+        (when (fboundp 'egfx-browser--client-invalidate-memory-caches)
+          (egfx-browser--client-invalidate-memory-caches))
+        (egfx-browser--omni-invalidate-caches)
+        (let ((live-app (or app egfx-browser--omni-app)))
+          (when (egaf-live-p live-app)
+            (egaf-update live-app :rev #'1+))))
+    (error
+     (egfx-browser--notify "Failed to start Page Memory daemon: %s"
+                           (error-message-string err)))))
+
 (defun egfx-browser--omni-submit-current (&optional in-split)
   "Activate currently selected Browser Hub item (or search query directly)."
   (when (egaf-live-p egfx-browser--omni-app)
     (let* ((app egfx-browser--omni-app)
            (q (string-trim (or (egaf-untracked (egaf-get app :query "")) "")))
+           (sc (or (egaf-untracked (egaf-get app :scope 'all)) 'all))
            (in-cur (egaf-untracked (egaf-get app :in-current-tab)))
-           (picked (egfx-browser--omni-selected-item)))
+           (picked (egfx-browser--omni-selected-item))
+           (mem-st (and (eq sc 'memory)
+                        (fboundp 'egfx-browser--client-memory-status-fast)
+                        (egfx-browser--client-memory-status-fast))))
       (cond
        (picked
         (egfx-browser--omni-activate-item picked in-split))
+       ((and (eq sc 'memory)
+             (memq (plist-get mem-st :state) '(offline disabled)))
+        (egfx-browser--omni-start-memory-daemon app))
        ((not (string-empty-p q))
         (egfx-browser--omni-close)
         (egfx-browser--shell-call-in-browser
@@ -5671,10 +5706,61 @@ SCOPE is `all', `tabs', `bookmarks', `history', `downloads', or `memory'."
                      :item-height 44.0
                      :overscan 4
                      :empty-node
-                     (egaf-vstack :width 'fill :height 270.0 :align 'center :justify 'center :gap 6.0
-                       (egaf-text "No matching items" :size base-px :weight 'semibold :color fg-sec)
-                       (egaf-text "Press RET to search or open your query directly"
-                                  :size (- base-px 1.5) :color fg-mut))
+                     (if (eq scope 'memory)
+                         (let* ((mst (and (fboundp 'egfx-browser--client-memory-status-fast)
+                                          (egfx-browser--client-memory-status-fast)))
+                                (state (or (plist-get mst :state) 'offline))
+                                (docs (or (plist-get mst :doc-count) 0))
+                                (qbytes (string-bytes (string-trim query))))
+                           (egaf-vstack :width 'fill :height 270.0 :align 'center :justify 'center :gap 8.0
+                             (pcase state
+                               ((or 'offline 'disabled)
+                                (list
+                                 (egaf-text "Page Memory daemon offline"
+                                            :size base-px :weight 'semibold :color fg-sec)
+                                 (egaf-text "Press RET or click Start Daemon to connect egfx-meshd"
+                                            :size (- base-px 1.5) :color fg-mut)
+                                 (egaf-box :id 'omni-btn-memory-start
+                                           :height 30.0 :padding '(0 14) :radius 7.0
+                                           :align 'center :justify 'center :cursor 'pointer
+                                           :bg cta-bg :border (list 1.0 bdr)
+                                           :hover (list :bg cta-hov)
+                                           :on-click (lambda (_e)
+                                                       (egfx-browser--omni-start-memory-daemon app))
+                                   (egaf-text "Start Daemon"
+                                              :size (- base-px 1.0) :weight 'semibold
+                                              :color cta-fg :ellipsis nil))))
+                               ('unsupported
+                                (list
+                                 (egaf-text "Page Memory requires the native egfx-meshd kernel"
+                                            :size base-px :weight 'semibold :color fg-sec)
+                                 (egaf-text "Run M-x egfx-install-native RET egfx-mesh to enable full-text indexing"
+                                            :size (- base-px 1.5) :color fg-mut)))
+                               (_
+                                (cond
+                                 ((<= docs 0)
+                                  (list
+                                   (egaf-text "0 pages indexed yet"
+                                              :size base-px :weight 'semibold :color fg-sec)
+                                   (egaf-text "Browse http(s) pages for 3.5s or run M + (egfx-browser-memory-index-page)"
+                                              :size (- base-px 1.5) :color fg-mut)))
+                                 ((< qbytes 3)
+                                  (list
+                                   (egaf-text (format "Type 3+ characters to search full-text page memory (%d indexed)"
+                                                      docs)
+                                              :size base-px :weight 'semibold :color fg-sec)
+                                   (egaf-text "Trigram FTS5 matches any 3+ ASCII letters or 1+ CJK character"
+                                              :size (- base-px 1.5) :color fg-mut)))
+                                 (t
+                                  (list
+                                   (egaf-text "No indexed pages matched your query"
+                                              :size base-px :weight 'semibold :color fg-sec)
+                                   (egaf-text "Press RET to search the web or open your query directly"
+                                              :size (- base-px 1.5) :color fg-mut))))))))
+                       (egaf-vstack :width 'fill :height 270.0 :align 'center :justify 'center :gap 6.0
+                         (egaf-text "No matching items" :size base-px :weight 'semibold :color fg-sec)
+                         (egaf-text "Press RET to search or open your query directly"
+                                    :size (- base-px 1.5) :color fg-mut)))
                      :render-item
                      (lambda (it i)
                        (let* ((is-sel (= i sel-idx))

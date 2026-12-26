@@ -236,6 +236,8 @@ egfx_macos_restore_emacs_focus (NSView *view)
 @interface EgfxClipView : NSView
 @property (nonatomic, assign) egfx_host_t *host;
 @property (nonatomic, assign) NSInteger zOrder;
+@property (nonatomic, strong) NSMapTable<NSView *, NSArray<NSTrackingArea *> *> *pausedTracking;
+@property (nonatomic, assign) BOOL trackingSuspended;
 @end
 
 static BOOL
@@ -344,14 +346,29 @@ egfx_macos_clip_is_active_overlay (EgfxClipView *clip)
 		|| h->last_pointer_mode == EGFX_POINTER_LOCK;
 }
 
-static BOOL
-egfx_macos_point_over_active_clip (NSView *emacs_view, NSPoint loc_in_win)
+static NSRect
+egfx_macos_clip_hit_rect_in_cv (EgfxClipView *clip, NSView *cv)
 {
-	NSView *cv = emacs_view ? emacs_view.superview : nil;
+	if (!clip || !cv)
+		return NSZeroRect;
+	NSRect b = clip.bounds;
+	if (clip.host && clip.host->last_right_hit_inset > 0.0)
+		b.size.width = fmax(0.0, b.size.width - (CGFloat) clip.host->last_right_hit_inset);
+	if (b.size.width < 0.5 || b.size.height < 0.5)
+		return NSZeroRect;
+	return [cv convertRect:b fromView:clip];
+}
+
+static EgfxClipView *
+egfx_macos_top_active_clip (NSWindow *win, NSPoint loc_in_win)
+{
+	NSView *cv = win ? win.contentView : nil;
 	if (!cv)
-		return NO;
+		return nil;
 	NSPoint pt_in_cv = [cv convertPoint:loc_in_win fromView:nil];
-	for (NSView *sv in cv.subviews) {
+	NSArray<NSView *> *subs = cv.subviews;
+	for (NSInteger i = (NSInteger) subs.count - 1; i >= 0; i--) {
+		NSView *sv = subs[(NSUInteger) i];
 		if (![sv isKindOfClass:[EgfxClipView class]])
 			continue;
 		EgfxClipView *clip = (EgfxClipView *) sv;
@@ -360,9 +377,194 @@ egfx_macos_point_over_active_clip (NSView *emacs_view, NSPoint loc_in_win)
 		NSPoint local = [clip convertPoint:pt_in_cv fromView:cv];
 		if (NSPointInRect(local, clip.bounds)
 		    && !egfx_macos_point_in_hole(clip.host, clip, local))
+			return clip;
+	}
+	return nil;
+}
+
+static BOOL
+egfx_macos_point_over_active_clip (NSView *emacs_view, NSPoint loc_in_win)
+{
+	NSWindow *win = emacs_view ? emacs_view.window : nil;
+	return egfx_macos_top_active_clip(win, loc_in_win) != nil;
+}
+
+static void
+egfx_macos_pause_subtree_tracking (NSView *root,
+                                   NSMapTable<NSView *, NSArray<NSTrackingArea *> *> *table,
+                                   NSWindow *win,
+                                   NSPoint exit_loc)
+{
+	if (!root || !table)
+		return;
+	if (root.trackingAreas.count > 0) {
+		NSArray<NSTrackingArea *> *cur = [root.trackingAreas copy];
+		NSArray<NSTrackingArea *> *prev = [table objectForKey:root];
+		NSMutableArray<NSTrackingArea *> *merged = prev
+			? [prev mutableCopy]
+			: [NSMutableArray arrayWithCapacity:cur.count];
+		NSTimeInterval ts = [[NSProcessInfo processInfo] systemUptime];
+		NSInteger wnum = win ? win.windowNumber : 0;
+		for (NSTrackingArea *ta in cur) {
+			[root removeTrackingArea:ta];
+			if (![merged containsObject:ta])
+				[merged addObject:ta];
+			if (win && (ta.options & NSTrackingMouseEnteredAndExited)
+			    && [ta.owner respondsToSelector:@selector(mouseExited:)]) {
+				NSEvent *ex = [NSEvent enterExitEventWithType:NSEventTypeMouseExited
+				                                     location:exit_loc
+				                                modifierFlags:0
+				                                    timestamp:ts
+				                                 windowNumber:wnum
+				                                      context:nil
+				                                  eventNumber:0
+				                               trackingNumber:(NSInteger) ta
+				                                     userData:NULL];
+				if (ex)
+					[ta.owner mouseExited:ex];
+			}
+		}
+		[table setObject:merged forKey:root];
+	}
+	for (NSView *sv in root.subviews)
+		egfx_macos_pause_subtree_tracking(sv, table, win, exit_loc);
+}
+
+static void
+egfx_macos_set_clip_tracking_suspended (EgfxClipView *clip, BOOL suspend, NSEvent *ref_ev)
+{
+	if (!clip || !clip.host || !clip.host->native_container)
+		return;
+	NSWindow *win = clip.window;
+	NSPoint loc = ref_ev ? ref_ev.locationInWindow
+		: (win ? [win mouseLocationOutsideOfEventStream] : NSZeroPoint);
+	if (suspend) {
+		if (!clip.pausedTracking)
+			clip.pausedTracking = [NSMapTable weakToStrongObjectsMapTable];
+		egfx_macos_pause_subtree_tracking(clip, clip.pausedTracking, win, loc);
+		clip.trackingSuspended = YES;
+	} else if (clip.trackingSuspended) {
+		clip.trackingSuspended = NO;
+		NSMapTable<NSView *, NSArray<NSTrackingArea *> *> *table = clip.pausedTracking;
+		if (table && table.count > 0) {
+			BOOL pointer_on_clip = (win && egfx_macos_top_active_clip(win, loc) == clip);
+			NSTimeInterval ts = [[NSProcessInfo processInfo] systemUptime];
+			NSInteger wnum = win ? win.windowNumber : 0;
+			NSArray<NSView *> *views = [[table keyEnumerator] allObjects];
+			for (NSView *v in views) {
+				if (!v || ![v isDescendantOf:clip])
+					continue;
+				NSArray<NSTrackingArea *> *tas = [table objectForKey:v];
+				for (NSTrackingArea *ta in tas) {
+					if (![v.trackingAreas containsObject:ta])
+						[v addTrackingArea:ta];
+					if (pointer_on_clip
+					    && (ta.options & NSTrackingMouseEnteredAndExited)
+					    && [ta.owner respondsToSelector:@selector(mouseEntered:)]) {
+						NSEvent *ent = [NSEvent enterExitEventWithType:NSEventTypeMouseEntered
+						                                      location:loc
+						                                 modifierFlags:0
+						                                     timestamp:ts
+						                                  windowNumber:wnum
+						                                       context:nil
+						                                   eventNumber:0
+						                                trackingNumber:(NSInteger) ta
+						                                      userData:NULL];
+						if (ent)
+							[ta.owner mouseEntered:ent];
+					}
+				}
+			}
+			[table removeAllObjects];
+		}
+	}
+}
+
+static BOOL
+egfx_macos_clip_fully_occluded_in_cv (NSView *cv, NSUInteger idx, EgfxClipView *clip)
+{
+	if (!clip || !cv || !egfx_macos_clip_is_active_overlay(clip))
+		return YES;
+	NSRect r = egfx_macos_clip_hit_rect_in_cv(clip, cv);
+	if (NSIsEmptyRect(r))
+		return YES;
+	NSArray<NSView *> *subs = cv.subviews;
+	NSUInteger count = subs.count;
+	for (NSUInteger j = idx + 1; j < count; j++) {
+		NSView *sv = subs[j];
+		if (![sv isKindOfClass:[EgfxClipView class]])
+			continue;
+		EgfxClipView *above = (EgfxClipView *) sv;
+		if (!egfx_macos_clip_is_active_overlay(above))
+			continue;
+		if (above.host && above.host->last_hole_count > 0)
+			continue;
+		NSRect ar = egfx_macos_clip_hit_rect_in_cv(above, cv);
+		if (NSIsEmptyRect(ar))
+			continue;
+		NSRect padded = NSInsetRect(ar, -0.5, -0.5);
+		if (NSContainsRect(padded, r))
 			return YES;
 	}
 	return NO;
+}
+
+static void
+egfx_macos_reconcile_window_tracking (NSWindow *win)
+{
+	NSView *cv = win ? win.contentView : nil;
+	if (!cv)
+		return;
+	NSPoint loc = [win mouseLocationOutsideOfEventStream];
+	NSPoint pt_in_cv = [cv convertPoint:loc fromView:nil];
+	EgfxClipView *top_clip = egfx_macos_top_active_clip(win, loc);
+	NSArray<NSView *> *subs = cv.subviews;
+	NSUInteger count = subs.count;
+	for (NSUInteger i = 0; i < count; i++) {
+		NSView *sv = subs[i];
+		if (![sv isKindOfClass:[EgfxClipView class]])
+			continue;
+		EgfxClipView *clip = (EgfxClipView *) sv;
+		if (!clip.host || !clip.host->native_container)
+			continue;
+		BOOL occluded = egfx_macos_clip_fully_occluded_in_cv(cv, i, clip);
+		if (!occluded && clip != top_clip) {
+			NSPoint local = [clip convertPoint:pt_in_cv fromView:cv];
+			if (NSPointInRect(local, clip.bounds))
+				occluded = YES;
+		}
+		egfx_macos_set_clip_tracking_suspended(clip, occluded, nil);
+	}
+}
+
+static void
+egfx_macos_reconcile_pointer_tracking (NSWindow *win, NSEvent *ev)
+{
+	NSView *cv = (win && ev) ? win.contentView : nil;
+	if (!cv)
+		return;
+	NSPoint loc = ev.locationInWindow;
+	NSPoint pt_in_cv = [cv convertPoint:loc fromView:nil];
+	EgfxClipView *top_clip = egfx_macos_top_active_clip(win, loc);
+	NSArray<NSView *> *subs = cv.subviews;
+	NSUInteger count = subs.count;
+	for (NSUInteger i = 0; i < count; i++) {
+		NSView *sv = subs[i];
+		if (![sv isKindOfClass:[EgfxClipView class]])
+			continue;
+		EgfxClipView *clip = (EgfxClipView *) sv;
+		if (!clip.host || !clip.host->native_container)
+			continue;
+		if (clip == top_clip) {
+			if (clip.trackingSuspended)
+				egfx_macos_set_clip_tracking_suspended(clip, NO, ev);
+		} else if (!clip.trackingSuspended) {
+			NSPoint local = [clip convertPoint:pt_in_cv fromView:cv];
+			if (NSPointInRect(local, clip.bounds)
+			    || egfx_macos_clip_fully_occluded_in_cv(cv, i, clip))
+				egfx_macos_set_clip_tracking_suspended(clip, YES, ev);
+		}
+	}
 }
 
 static int
@@ -413,6 +615,7 @@ egfx_emacs_app_send_event (id self, SEL _cmd, NSEvent *ev)
 		NSWindow *win = ev.window;
 		if (is_ptr && win) {
 			if (s_egfx_emacs_win_cls && [win isKindOfClass:s_egfx_emacs_win_cls]) {
+				egfx_macos_reconcile_pointer_tracking(win, ev);
 				NSView *eview = egfx_macos_find_emacs_view(win);
 				BOOL over_clip = eview
 					&& egfx_macos_point_over_active_clip(eview, ev.locationInWindow);
@@ -587,7 +790,10 @@ egfx_emacs_view_first_rect_for_char_range (id self, SEL _cmd,
 static void
 egfx_macos_invalidate_emacs_cursor_rects (NSWindow *win)
 {
-	if (!win || !win.contentView || !s_egfx_emacs_view_cls)
+	if (!win || !win.contentView)
+		return;
+	egfx_macos_reconcile_window_tracking(win);
+	if (!s_egfx_emacs_view_cls)
 		return;
 	for (NSView *sv in win.contentView.subviews) {
 		if ([sv isKindOfClass:s_egfx_emacs_view_cls])
@@ -685,6 +891,7 @@ egfx_macos_install_emacs_hooks (void)
 @property (nonatomic, strong) NSMutableAttributedString *markedAttr;
 @property (nonatomic, assign) NSRange selectedRangeVal;
 @property (nonatomic, assign) BOOL imeHandledEvent;
+@property (nonatomic, assign) BOOL pointerInside;
 @end
 
 static void
@@ -870,13 +1077,12 @@ egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
 	    || !atomic_load_explicit(&h->visible, memory_order_acquire)
 	    || h->last_pointer_mode == EGFX_POINTER_PASS_THROUGH)
 		return;
-	NSView *clip_view = (__bridge NSView *) h->clip_view_ref;
-	if (clip_view && ev) {
-		NSPoint cp = [clip_view convertPoint:ev.locationInWindow fromView:nil];
-		if (!NSPointInRect(cp, clip_view.bounds)
-		    || egfx_macos_point_in_hole(h, clip_view, cp))
-			return;
-	}
+	EgfxClipView *clip_view = (__bridge EgfxClipView *) h->clip_view_ref;
+	if (!clip_view || !clip_view.window)
+		return;
+	NSPoint loc = ev ? ev.locationInWindow : [clip_view.window mouseLocationOutsideOfEventStream];
+	if (egfx_macos_top_active_clip(clip_view.window, loc) != clip_view)
+		return;
 	NSCursor *cur = egfx_macos_cursor_for_kind(h->cursor_kind);
 	if (cur)
 		[cur set];
@@ -1011,18 +1217,24 @@ egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
 		if (stuck_down)
 			[self egfxEmitPointer:EGFX_EV_POINTER_UP event:ev button:1];
 	}
-	NSView *clip_view = (__bridge NSView *) h->clip_view_ref;
+	EgfxClipView *clip_view = (__bridge EgfxClipView *) h->clip_view_ref;
 	if (clip_view && !h->pointer_locked) {
-		NSPoint cp = [clip_view convertPoint:ev.locationInWindow fromView:nil];
-		if (!NSPointInRect(cp, clip_view.bounds)
-		    || egfx_macos_point_in_hole(h, clip_view, cp))
+		if (!clip_view.window
+		    || egfx_macos_top_active_clip(clip_view.window, ev.locationInWindow) != clip_view) {
+			if (_pointerInside) {
+				_pointerInside = NO;
+				[self egfxEmitPointer:EGFX_EV_POINTER_LEAVE event:ev button:0];
+			}
 			return;
+		}
 	}
+	_pointerInside = YES;
 	[self egfxEmitPointer:EGFX_EV_POINTER_MOVE event:ev button:0];
 }
 
 - (void)mouseExited:(NSEvent *)ev
 {
+	_pointerInside = NO;
 	egfx_host_t *h = _host;
 	if (h && h->surf && [NSEvent pressedMouseButtons] == 0) {
 		egfx_mutex_lock(&h->surf->mu);
@@ -2217,13 +2429,11 @@ egfx_host_set_cursor (egfx_host_t *h, int cursor_kind)
 		if (!atomic_load_explicit(&h->visible, memory_order_acquire)
 		    || h->last_pointer_mode == EGFX_POINTER_PASS_THROUGH)
 			return;
-		NSView *clip_view = (__bridge NSView *) h->clip_view_ref;
+		EgfxClipView *clip_view = (__bridge EgfxClipView *) h->clip_view_ref;
 		if (!clip_view || !clip_view.window)
 			return;
-		NSPoint loc = [clip_view convertPoint:clip_view.window.mouseLocationOutsideOfEventStream
-		                             fromView:nil];
-		if (NSPointInRect(loc, clip_view.bounds)
-		    && !egfx_macos_point_in_hole(h, clip_view, loc)) {
+		NSPoint win_loc = clip_view.window.mouseLocationOutsideOfEventStream;
+		if (egfx_macos_top_active_clip(clip_view.window, win_loc) == clip_view) {
 			NSCursor *cur = egfx_macos_cursor_for_kind(cursor_kind);
 			if (cur)
 				[cur set];

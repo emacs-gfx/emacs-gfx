@@ -90,6 +90,13 @@ When nil, interactive global changes apply to the current Emacs session only."
   "Declarative registry of interactively persisted global preferences (Tier 1).
 Each entry is `(KEY SYM TYPE CHOICES LABEL)'.")
 
+(defconst egfx-browser--site-pref-specs
+  '((dark-mode     :plist-key :color-scheme  :label "scheme")
+    (font-override :plist-key :font-override :label "font")
+    (user-agent    :plist-key :user-agent    :label "ua")
+    (passthrough   :plist-key :passthrough   :label "pass"))
+  "Declarative registry of persisted Tier-2 per-origin site preferences.")
+
 ;; ---------------------------------------------------------------------------
 ;; Backend Selection, Initialization & Lifecycle
 ;; ---------------------------------------------------------------------------
@@ -1282,8 +1289,8 @@ Return count of cleared permission entries."
 
 (defun egfx-browser--store-site-prefs-all ()
   "Return sorted list of per-origin site-preference plists for active profile.
-Each plist has keys `:origin', `:zoom', `:color-scheme', `:font-override', and
-`:permissions'."
+Each plist has keys `:origin', `:zoom', `:color-scheme', `:font-override',
+`:user-agent', `:passthrough', and `:permissions'."
   (let ((rows nil)
         (db (egfx-browser--store-db)))
     (cl-flet ((to-plist (origin zoom prefs)
@@ -1296,6 +1303,14 @@ Each plist has keys `:origin', `:zoom', `:color-scheme', `:font-override', and
                        (fo (cond ((or (eq fo-raw 'on) (equal fo-raw "on") (eq fo-raw t)) 'on)
                                  ((or (eq fo-raw 'off) (equal fo-raw "off")) 'off)
                                  (t nil)))
+                       (ua-raw (alist-get 'user-agent prefs))
+                       (ua (and (stringp ua-raw)
+                                (not (string-empty-p (string-trim ua-raw)))
+                                (string-trim ua-raw)))
+                       (ps-raw (alist-get 'passthrough prefs))
+                       (ps (cond ((or (eq ps-raw 'on) (equal ps-raw "on") (eq ps-raw t)) 'on)
+                                 ((or (eq ps-raw 'off) (equal ps-raw "off")) 'off)
+                                 (t nil)))
                        (perms (let ((out nil))
                                 (dolist (pair (alist-get 'permissions prefs))
                                   (let ((dec (cond ((or (eq (cdr pair) 'allow) (equal (cdr pair) "allow")) 'allow)
@@ -1303,11 +1318,13 @@ Each plist has keys `:origin', `:zoom', `:color-scheme', `:font-override', and
                                                    (t nil))))
                                     (when dec (push (cons (car pair) dec) out))))
                                 (nreverse out))))
-                  (when (or z dm fo perms)
+                  (when (or z dm fo ua ps perms)
                     (list :origin origin
                           :zoom z
                           :color-scheme dm
                           :font-override fo
+                          :user-agent ua
+                          :passthrough ps
                           :permissions perms)))))
       (if db
           (dolist (r (sqlite-select db "SELECT origin, zoom, prefs_json FROM site_prefs ORDER BY origin ASC"))

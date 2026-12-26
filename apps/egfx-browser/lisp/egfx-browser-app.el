@@ -422,6 +422,15 @@ newly split window before the user switches its buffer.")
 (defvar-local egfx-browser--user-agent nil
   "Buffer-local User-Agent override, or nil for engine default.")
 
+(defvar-local egfx-browser--user-agent-tab-override nil
+  "Cons `(t . UA)' when an explicit single-tab User-Agent override is active.")
+
+(defvar-local egfx-browser--applied-canvas-ua :unset
+  "Last User-Agent string sent to `egfx-browser--canvas' via `set-user-agent'.")
+
+(defvar-local egfx-browser--ua-resync-url nil
+  "URL last reloaded after a mid-navigation cross-origin User-Agent switch.")
+
 (defvar-local egfx-browser--proxy nil
   "Proxy URL active when this browser buffer was mounted, or nil.")
 
@@ -603,16 +612,91 @@ UTF-8 characters, and reserved path characters (`#', `?', `%')."
         (concat "file:" joined)
       (concat "file://" joined))))
 
+(defun egfx-browser--parse-mesh-uri (input)
+  "Parse a `mesh://<host>/<path>' or `/mesh:<host>:<path>' target in INPUT.
+Return `(HOST . REMOTE-PATH)' when INPUT is a canonical or TRAMP-style Mesh
+remote file target, or nil otherwise."
+  (let ((s (string-trim (or input ""))))
+    (cond
+     ((string-match "\\`mesh://\\([^/?# \t\n]+\\)\\(/.*\\)?\\'" s)
+      (let* ((host (match-string 1 s))
+             (rest (replace-regexp-in-string "\\`/+" "/" (or (match-string 2 s) "/")))
+             (rpath (if (string-prefix-p "/~" rest)
+                        (substring rest 1)
+                      rest)))
+        (when (and (not (string-empty-p host))
+                   (not (string-empty-p rpath)))
+          (cons host rpath))))
+     ((string-match "\\`/mesh:\\([^:/ \t\n]+\\):\\(.+\\)\\'" s)
+      (let* ((host (match-string 1 s))
+             (raw (string-trim (match-string 2 s)))
+             (rpath (if (string-prefix-p "/" raw)
+                        (replace-regexp-in-string "\\`/+" "/" raw)
+                      raw)))
+        (when (and (not (string-empty-p host))
+                   (not (string-empty-p rpath)))
+          (cons host rpath))))
+     (t nil))))
+
+(defun egfx-browser--format-mesh-uri (host remote-path)
+  "Format HOST and REMOTE-PATH into a canonical `mesh://<host>/<path>' URI."
+  (let ((h (string-trim (or host "")))
+        (p (string-trim (or remote-path ""))))
+    (cond
+     ((or (string-empty-p h) (string-empty-p p)) "")
+     ((string-prefix-p "/" p)
+      (format "mesh://%s%s" h (replace-regexp-in-string "\\`/+" "/" p)))
+     (t (format "mesh://%s/%s" h p)))))
+
+(defvar-local egfx-browser--logical-url nil
+  "Canonical logical URI (such as `mesh://<host>/<path>') for the current page.
+Preserves stable bookmark/session identity when the WebView loads an ephemeral
+loopback static-mount port or temporary staged file.")
+
+(defvar-local egfx-browser--logical-transport-url nil
+  "Underlying transport URL last resolved for `egfx-browser--logical-url'.")
+
+(defvar-local egfx-browser--logical-mount nil
+  "Cons `(TRANSPORT-PREFIX . MESH-DIR-PREFIX)' for relative remote-file links.")
+
+(defvar egfx-browser--mesh-url-resolver nil
+  "Optional function `(HOST REMOTE-PATH BUFFER)' resolving `mesh://' URIs.
+When non-nil, returns a plist `(:url TRANSPORT-URL :canonical-url CANON
+:mount-prefix MPFX :mesh-dir-prefix DPFX :title TITLE)'.")
+
+(defun egfx-browser--canonical-url (&optional buffer)
+  "Return the stable bookmark/session URL of BUFFER (preferring `mesh://')."
+  (with-current-buffer (or buffer (current-buffer))
+    (or (and (stringp egfx-browser--logical-url)
+             (not (string-empty-p egfx-browser--logical-url))
+             egfx-browser--logical-url)
+        egfx-browser--url
+        "")))
+
+(defun egfx-browser--bookmarked-buffer-p (&optional buffer)
+  "Return non-nil when BUFFER's canonical or transport URL is bookmarked."
+  (with-current-buffer (or buffer (current-buffer))
+    (and (not egfx-browser--private)
+         (or (and (stringp egfx-browser--logical-url)
+                  (not (string-empty-p egfx-browser--logical-url))
+                  (egfx-browser--store-bookmark-p egfx-browser--logical-url))
+             (and (stringp egfx-browser--url)
+                  (not (string-empty-p egfx-browser--url))
+                  (egfx-browser--store-bookmark-p egfx-browser--url))))))
+
 (defun egfx-browser--normalize-target (input)
   "Normalize user INPUT into a navigable URL string.
-Accepts explicit schemes (`http://', `https://', `file://', `about:',
-`data:', `blob:'), local file paths (POSIX, `~/', Windows `C:\\...', or
-existing files), bare hostnames (`example.com', `localhost:8080'), search
-engine prefixes (`g query', `gh query', ...), or plain search queries."
+Accepts explicit schemes (`http://', `https://', `file://', `mesh://',
+`/mesh:<host>:<path>', `about:', `data:', `blob:'), local file paths (POSIX,
+`~/', Windows `C:\\...', or existing files), bare hostnames (`example.com',
+`localhost:8080'), search engine prefixes (`g query', `gh query', ...), or
+plain search queries."
   (let ((s (string-trim (or input ""))))
     (cond
      ((string-empty-p s)
       egfx-browser-home-url)
+     ((when-let* ((mp (egfx-browser--parse-mesh-uri s)))
+        (egfx-browser--format-mesh-uri (car mp) (cdr mp))))
      ((string-match "\\`file://\\([A-Za-z]:[\\\\/].*\\)\\'" s)
       (concat "file:///"
               (replace-regexp-in-string "\\\\" "/" (match-string 1 s))))
@@ -1304,9 +1388,8 @@ Adapts seamlessly to `egfx-browser-tab-style' (`compact', `fixed', `sidebar',
                      win-avail-px))
          (left-visual-cols (if gui-p (ceiling left-px (float char-w)) left-px))
          (right-visual-cols (if gui-p (ceiling right-px (float char-w)) right-px))
-         (bookmarked (and (not egfx-browser--private)
-                          (not start-p)
-                          (egfx-browser--store-bookmark-p egfx-browser--url)))
+         (bookmarked (and (not start-p)
+                          (egfx-browser--bookmarked-buffer-p)))
          (bm-btn (if start-p
                      ""
                    (egfx-browser--hl-button
@@ -2445,6 +2528,23 @@ Edge WebView2 reports `data:text/html;charset=utf-8;base64,...' during
                        egfx-browser--inline-html-active nil
                        egfx-browser--last-error nil
                        egfx-browser--error-url nil)
+                 (cond
+                  ((and (consp egfx-browser--logical-mount)
+                        (stringp (car egfx-browser--logical-mount))
+                        (not (string-empty-p (car egfx-browser--logical-mount)))
+                        (string-prefix-p (car egfx-browser--logical-mount) u))
+                   (let* ((tpfx (car egfx-browser--logical-mount))
+                          (mpfx (cdr egfx-browser--logical-mount))
+                          (rel-raw (car (split-string (substring u (length tpfx)) "[?#]")))
+                          (rel (url-unhex-string rel-raw)))
+                     (setq egfx-browser--logical-transport-url u
+                           egfx-browser--logical-url (concat mpfx rel))))
+                  ((and egfx-browser--logical-url
+                        (not (equal u egfx-browser--logical-transport-url))
+                        (not (egfx-browser--parse-mesh-uri u)))
+                   (setq egfx-browser--logical-url nil
+                         egfx-browser--logical-transport-url nil
+                         egfx-browser--logical-mount nil)))
                  (unless same-doc-spa
                    (setq egfx-browser--hover-url nil))
                  (when base-changed
@@ -2459,11 +2559,21 @@ Edge WebView2 reports `data:text/html;charset=utf-8;base64,...' during
                    (setq egfx-browser--input-active nil
                          egfx-browser--widget-active nil
                          egfx-browser--selection-active nil
-                         egfx-browser--passthrough nil
                          egfx-browser--favicon-url nil)
                    (egfx-browser--hints-clear-overlay (current-buffer))
-                   (when (and egfx-browser-auto-focus egfx-browser--web-focused)
-                     (egfx-browser--release-web-focus)))
+                   (let* ((pol (egfx-browser--apply-site-policy (current-buffer) u t))
+                          (auto-pass (plist-get pol :passthrough)))
+                     (if auto-pass
+                         (progn
+                           (setq egfx-browser--passthrough t)
+                           (when (and (not noninteractive)
+                                      (not (active-minibuffer-window))
+                                      (eq (selected-window)
+                                          (get-buffer-window (current-buffer))))
+                             (ignore-errors (egfx-browser-focus-web))))
+                       (setq egfx-browser--passthrough nil)
+                       (when (and egfx-browser-auto-focus egfx-browser--web-focused)
+                         (egfx-browser--release-web-focus)))))
                  (if (and same-doc-spa
                           (< (- (float-time) egfx-browser--last-scroll-activity-time) 1.2))
                      ;; Scroll-spy `history.replaceState' (e.g. Discourse post
@@ -2521,8 +2631,14 @@ Edge WebView2 reports `data:text/html;charset=utf-8;base64,...' during
                   egfx-browser--private
                   (current-buffer)))
                (unless hydrating
-                 (egfx-browser--schedule-remote-cookie-push (current-buffer)))
-               (egfx-browser--schedule-memory-auto-ingest (current-buffer))))
+                 (egfx-browser--schedule-remote-cookie-push (current-buffer)))))
+           (when (and (not loading) egfx-browser--canvas
+                      (not egfx-browser--error-page-active)
+                      (if in-doc-spa-p
+                          (and url-changed
+                               (>= (- (float-time) egfx-browser--last-scroll-activity-time) 1.2))
+                        (or was-loading url-changed)))
+             (egfx-browser--schedule-memory-auto-ingest (current-buffer)))
            (when (and (not loading) egfx-browser--canvas
                       (not egfx-browser--error-page-active)
                       (stringp u)
@@ -2582,6 +2698,7 @@ Edge WebView2 reports `data:text/html;charset=utf-8;base64,...' during
            (egfx-browser--tabs-schedule-refresh)))
         ('focus-changed
          (let ((focused (and (plist-get ev :focused) t))
+               (was-focused egfx-browser--web-focused)
                (had-badge (or egfx-browser--input-active
                               egfx-browser--passthrough
                               (not egfx-browser-auto-focus))))
@@ -2590,8 +2707,9 @@ Edge WebView2 reports `data:text/html;charset=utf-8;base64,...' during
            (setq egfx-browser--web-focused focused)
            (unless focused
              (setq egfx-browser--input-active nil
-                   egfx-browser--widget-active nil
-                   egfx-browser--passthrough nil)
+                   egfx-browser--widget-active nil)
+             (when was-focused
+               (setq egfx-browser--passthrough nil))
              (egfx-browser--schedule-remote-cookie-push (current-buffer)))
            ;; Avoid redundant chrome redraws on transient non-input page clicks.
            (when (or had-badge (not focused))
@@ -2863,8 +2981,13 @@ reserved for native focus release and cannot be bound here."
     (define-key map (kbd "y y") #'egfx-browser-copy-url)
     (define-key map (kbd "y f") #'egfx-browser-hint-yank)
     (define-key map (kbd "y c") #'egfx-browser-hint-copy-code)
+    (define-key map (kbd "y T") #'egfx-browser-hint-copy-table)
+    (define-key map (kbd "y p") #'egfx-browser-hint-copy-element)
     (define-key map (kbd "y s") #'egfx-browser-copy-selection)
+    (define-key map (kbd "y a") #'egfx-browser-selection-act)
     (define-key map (kbd "y l") #'egfx-browser-org-store-link)
+    (define-key map (kbd "y O") #'egfx-browser-copy-org-link)
+    (define-key map (kbd "y M") #'egfx-browser-copy-markdown-link)
     (define-key map (kbd "y o") #'egfx-browser-clip-org)
     (define-key map (kbd "y m") #'egfx-browser-clip-markdown)
     ;; Zoom
@@ -2941,8 +3064,8 @@ reserved for native focus release and cannot be bound here."
     (define-key map (kbd "u") #'egfx-browser-scroll-half-page-up)
     (define-key map (kbd "g g") #'egfx-browser-scroll-top)
     (define-key map (kbd "G") #'egfx-browser-scroll-bottom)
-    (define-key map (kbd "z H") #'egfx-browser-scroll-left)
-    (define-key map (kbd "z L") #'egfx-browser-scroll-right)
+    (define-key map (kbd "z H") #'egfx-browser-scroll-left-max)
+    (define-key map (kbd "z L") #'egfx-browser-scroll-right-max)
     (define-key map (kbd "C-n") #'egfx-browser-scroll-down)
     (define-key map (kbd "C-p") #'egfx-browser-scroll-up)
     (define-key map (kbd "<down>") #'egfx-browser-scroll-down)
@@ -2995,8 +3118,13 @@ reserved for native focus release and cannot be bound here."
     (define-key map (kbd "y y") #'egfx-browser-copy-url)
     (define-key map (kbd "y f") #'egfx-browser-hint-yank)
     (define-key map (kbd "y c") #'egfx-browser-hint-copy-code)
+    (define-key map (kbd "y T") #'egfx-browser-hint-copy-table)
+    (define-key map (kbd "y p") #'egfx-browser-hint-copy-element)
     (define-key map (kbd "y s") #'egfx-browser-copy-selection)
+    (define-key map (kbd "y a") #'egfx-browser-selection-act)
     (define-key map (kbd "y l") #'egfx-browser-org-store-link)
+    (define-key map (kbd "y O") #'egfx-browser-copy-org-link)
+    (define-key map (kbd "y M") #'egfx-browser-copy-markdown-link)
     (define-key map (kbd "y o") #'egfx-browser-clip-org)
     (define-key map (kbd "y m") #'egfx-browser-clip-markdown)
     (define-key map (kbd "y t") #'egfx-browser-duplicate)
@@ -3214,7 +3342,7 @@ bare ESC is refused to preserve native focus release."
                   'utf-8))
              "[]")))
       (list :tab-id tid
-            :url (or egfx-browser--url "")
+            :url (or (egfx-browser--canonical-url buffer) egfx-browser--url "")
             :title (or egfx-browser--title "")
             :zoom (float (or egfx-browser--zoom 1.0))
             :pinned (and egfx-browser--pinned t)
@@ -4233,6 +4361,9 @@ loaded native module."
                 (and (stringp raw) (egfx-browser--parse-capabilities raw))))))
         (egfx-browser--native-capabilities-list))))
 
+(defvar egfx-browser-memory-auto-index)
+(defvar egfx-browser--memory-last-ingest)
+
 (defun egfx-browser-doctor ()
   "Display an interactive diagnostic report for `egfx-browser'.
 Return a structured capability plist (`:required' and `:optional' lists
@@ -4258,6 +4389,21 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
           (or egfx-browser--client-engine
               (and broker-info (alist-get 'engine broker-info))
               (if kernel-bin "rust-kernel (idle)" "python-fallback (idle)")))
+         (live-st (when (egfx-browser--client-connected-p)
+                    (ignore-errors (egfx-browser--client-rpc-sync "server.status" nil 1.0))))
+         (k-runtime-dir (or (and live-st (alist-get 'runtime_dir live-st))
+                            (and broker-info (alist-get 'runtime_dir broker-info))))
+         (k-store-dir (or (and live-st (alist-get 'store_dir live-st))
+                          (and broker-info (alist-get 'store_dir broker-info))))
+         (prof-dir (egfx-browser--active-profile-dir))
+         (k-store-match (and (stringp k-store-dir) (stringp prof-dir)
+                             (equal (file-name-as-directory (file-truename (expand-file-name k-store-dir)))
+                                    (file-name-as-directory (file-truename (expand-file-name prof-dir))))))
+         (k-mem-docs (and live-st (alist-get 'memory_docs live-st)))
+         (k-mem-urls (and live-st (alist-get 'memory_urls live-st)))
+         (abuf (egfx-browser--active-browser-buffer))
+         (last-ing (and (buffer-live-p abuf)
+                        (buffer-local-value 'egfx-browser--memory-last-ingest abuf)))
          (ready (egfx-browser-available-p))
          (required
           (list
@@ -4294,6 +4440,12 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
                      :module-path mod-path
                      :kernel-engine kernel-engine
                      :kernel-binary kernel-bin
+                     :kernel-runtime-dir k-runtime-dir
+                     :kernel-store-dir k-store-dir
+                     :kernel-store-matches-profile k-store-match
+                     :memory-docs k-mem-docs
+                     :memory-urls k-mem-urls
+                     :last-memory-ingest last-ing
                      :headless-host-binary host-bin
                      :active-profile (egfx-browser--active-profile-name)
                      :profile-directory (egfx-browser--active-profile-dir)
@@ -4337,6 +4489,23 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
            (format "Runtime kernel:         %s (%s)"
                    kernel-engine
                    (or kernel-bin "not installed; run M-x egfx-install-native RET egfx-mesh"))
+           (format "Kernel store:           %s%s"
+                   (or k-store-dir "(daemon not connected)")
+                   (cond ((not k-store-dir) "")
+                         (k-store-match " (matches active profile)")
+                         (t (format " (MISMATCH vs active profile %s)" prof-dir))))
+           (format "Page Memory:            %s (auto-index: %s%s)"
+                   (cond ((numberp k-mem-docs)
+                          (format "%d indexed snapshot%s across %d URL%s"
+                                  k-mem-docs (if (= k-mem-docs 1) "" "s")
+                                  (or k-mem-urls 0) (if (= (or k-mem-urls 0) 1) "" "s")))
+                         ((egfx-browser--client-connected-p) "unavailable (python-fallback)")
+                         (t "daemon offline (connect via M-x egfx-browser-server-connect)"))
+                   (if egfx-browser-memory-auto-index "on" "off")
+                   (if last-ing
+                       (format ", current tab: %s"
+                               (egfx-browser--format-memory-last-ingest last-ing))
+                     ""))
            (format "Headless host:          %s"
                    (or host-bin
                        "not installed; run M-x egfx-install-native RET egfx-browser-host"))
@@ -4534,14 +4703,129 @@ of `(LABEL AVAILABLE REMEDY)') together with detailed browser diagnostics
          (t
           (funcall thunk)))))))
 
+(defun egfx-browser--stamp-mesh-identity (buf canonical-url transport-url &optional mount-prefix mesh-dir-prefix title)
+  "Attach `mesh://' CANONICAL-URL and optional directory mount prefixes to BUF."
+  (when (and (buffer-live-p buf)
+             (stringp canonical-url)
+             (not (string-empty-p canonical-url)))
+    (with-current-buffer buf
+      (setq egfx-browser--logical-url canonical-url
+            egfx-browser--logical-transport-url transport-url
+            egfx-browser--logical-mount
+            (if (and (stringp mount-prefix) (not (string-empty-p mount-prefix))
+                     (stringp mesh-dir-prefix) (not (string-empty-p mesh-dir-prefix)))
+                (cons mount-prefix mesh-dir-prefix)
+              nil))
+      (when (and (stringp title) (not (string-empty-p title))
+                 (string-empty-p (or egfx-browser--title "")))
+        (setq egfx-browser--title title)
+        (egfx-browser--update-buffer-name)))))
+
+(defun egfx-browser--resolve-mesh-url-for-buffer (buf mesh-url)
+  "Resolve canonical `mesh://' MESH-URL into a loadable URL for BUF."
+  (if-let* ((parsed (egfx-browser--parse-mesh-uri mesh-url)))
+      (let* ((host (car parsed))
+             (rpath (cdr parsed))
+             (canon (egfx-browser--format-mesh-uri host rpath)))
+        (cond
+         ((functionp egfx-browser--mesh-url-resolver)
+          (let* ((pl (funcall egfx-browser--mesh-url-resolver host rpath buf))
+                 (tu (or (plist-get pl :url) canon))
+                 (cu (or (plist-get pl :canonical-url) canon)))
+            (egfx-browser--stamp-mesh-identity
+             buf cu tu (plist-get pl :mount-prefix) (plist-get pl :mesh-dir-prefix)
+             (plist-get pl :title))
+            tu))
+         ((member host '("local" "localhost" "127.0.0.1"))
+          (let ((tu (egfx-browser--file-to-url rpath)))
+            (egfx-browser--stamp-mesh-identity buf canon tu)
+            tu))
+         (t
+          (egfx-browser-server-connect)
+          (when (fboundp 'egfx-browser--resolve-remote-for-node)
+            (ignore-errors (egfx-browser--resolve-remote-for-node host)))
+          (let* ((res (condition-case nil
+                          (egfx-browser--client-rpc-sync
+                           "remote.open_file"
+                           `(("host" . ,host)
+                             ("remote_path" . ,rpath)
+                             ("open_tab" . :json-false))
+                           12.0)
+                        (error
+                         (egfx-browser--client-rpc-sync
+                          "bridge.show"
+                          `(("node" . ,host)
+                            ("target" . ,rpath)
+                            ("title" . ,rpath))
+                          12.0))))
+                 (tu (or (alist-get 'url res) ""))
+                 (cu (let ((c (alist-get 'canonical_url res)))
+                       (if (and (stringp c) (not (string-empty-p c))) c canon))))
+            (when (string-empty-p tu)
+              (signal 'egfx-browser-error
+                      (list (format "Failed to resolve remote Mesh file: %s" canon))))
+            (egfx-browser--stamp-mesh-identity
+             buf cu tu
+             (alist-get 'mount_prefix res)
+             (alist-get 'mesh_dir_prefix res)
+             (alist-get 'title res))
+            tu))))
+    mesh-url))
+
+(defun egfx-browser--apply-site-policy (buf &optional url from-nav-changed)
+  "Apply Tier-2 per-site User-Agent and auto-passthrough policy to BUF for URL.
+Returns plist `(:user-agent EFF-UA :passthrough AUTO-PASS)'."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (let* ((u (or url egfx-browser--url ""))
+             (eff-ua (egfx-browser--effective-site-user-agent
+                      u egfx-browser--profile-dir egfx-browser--private
+                      egfx-browser--user-agent-tab-override))
+             (auto-pass (egfx-browser--effective-site-passthrough-p
+                         u egfx-browser--profile-dir egfx-browser--private)))
+        (setq egfx-browser--user-agent eff-ua)
+        (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas)
+                   (or (eq egfx-browser--applied-canvas-ua :unset)
+                       (not (equal eff-ua egfx-browser--applied-canvas-ua))))
+          (let ((prev-ua egfx-browser--applied-canvas-ua))
+            (setq egfx-browser--applied-canvas-ua eff-ua)
+            (egfx-browser--call egfx-browser--canvas 'set-user-agent eff-ua)
+            (when (and from-nav-changed
+                       (not (eq prev-ua :unset))
+                       (not (equal egfx-browser--ua-resync-url u))
+                       (string-match-p "\\`https?://" u))
+              (setq egfx-browser--ua-resync-url u)
+              (run-at-time
+               0 nil
+               (lambda (b target-u)
+                 (when (buffer-live-p b)
+                   (with-current-buffer b
+                     (when (and egfx-browser--canvas
+                                (egfx-live-p egfx-browser--canvas)
+                                (equal egfx-browser--url target-u))
+                       (egfx-browser--call egfx-browser--canvas 'reload t)))))
+               buf u))))
+        (list :user-agent eff-ua :passthrough auto-pass)))))
+
 (defun egfx-browser--dispatch-canvas-load (buf &optional target-url)
   "Load TARGET-URL natively in BUF's WebView after cookie and storage preload.
-Commits remote `HttpOnly' cookies into `WKHTTPCookieStore' and refreshes
+Commits remote `HttpOnly' cookies into `WKHTTPCookieStore', resolves canonical
+`mesh://<host>/<path>' targets dynamically to live loopback static mounts,
+applies Tier-2 per-site User-Agent and auto-passthrough policies, and refreshes
 `document-start' `localStorage'/`sessionStorage' preload scripts before the
 first HTTP request leaves WebKit."
   (when (buffer-live-p buf)
     (with-current-buffer buf
-      (let ((url (or target-url egfx-browser--url)))
+      (let* ((raw-url (or target-url egfx-browser--url))
+             (url (if (egfx-browser--parse-mesh-uri raw-url)
+                      (let ((resolved (egfx-browser--resolve-mesh-url-for-buffer buf raw-url)))
+                        (setq egfx-browser--url resolved)
+                        resolved)
+                    raw-url))
+             (pol (egfx-browser--apply-site-policy buf url nil))
+             (auto-pass (plist-get pol :passthrough)))
+        (when auto-pass
+          (setq egfx-browser--passthrough t))
         (if (egfx-browser--start-page-url-p url)
             (egfx-browser--start-page-load-in-buffer buf)
           (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
@@ -4554,10 +4838,17 @@ first HTTP request leaves WebKit."
                               (egfx-live-p egfx-browser--canvas)
                               (stringp url)
                               (not (string-empty-p url)))
+                     (egfx-browser--apply-site-policy buf url nil)
                      (when (> (hash-table-count egfx-browser--pending-origin-storage) 0)
                        (egfx-browser--enhance-sync-buffer buf nil))
-                     (setq egfx-browser--inline-html-active nil)
-                     (egfx-browser--call egfx-browser--canvas 'load-url url))))))))))))
+                     (setq egfx-browser--inline-html-active nil
+                           egfx-browser--ua-resync-url url)
+                     (egfx-browser--call egfx-browser--canvas 'load-url url)
+                     (when (and auto-pass
+                                (not noninteractive)
+                                (not (active-minibuffer-window))
+                                (eq (selected-window) (get-buffer-window buf)))
+                       (ignore-errors (egfx-browser-focus-web))))))))))))))
 
 (defconst egfx-browser--capture-local-storage-js
   "(function(){try{if(!location||!/^https?:$/.test(location.protocol))return \"\";var o={},ks=Object.keys(localStorage);for(var i=0;i<ks.length&&i<128;i++){var k=ks[i],v=localStorage.getItem(k);if(typeof v===\"string\"&&v.length<=32768&&k.indexOf(\"__egfx_ss__:\")!==0&&k.indexOf(\"__egfx_\")!==0)o[k]=v;}try{var sks=Object.keys(sessionStorage);for(var j=0;j<sks.length&&j<64;j++){var sk=sks[j],sv=sessionStorage.getItem(sk);if(typeof sv===\"string\"&&sv.length<=32768&&sk.indexOf(\"__egfx_\")!==0)o[\"__egfx_ss__:\"+sk]=sv;}}catch(e2){}return JSON.stringify({origin:location.origin,items:o});}catch(e){return \"\";}})();"
@@ -4773,7 +5064,13 @@ Optional PARENT-BUFFER places the new tab adjacent to its parent tab."
       (egfx-browser--ensure-tab-id buf)
       (let* ((resolved-u (egfx-browser--resolve-remote-loopback-url
                           (or initial-url "") pname))
-             (is-start (egfx-browser--start-page-url-p resolved-u)))
+             (is-start (egfx-browser--start-page-url-p resolved-u))
+             (init-ua (egfx-browser--effective-site-user-agent
+                       resolved-u pdir private nil))
+             (init-pass (egfx-browser--effective-site-passthrough-p
+                         resolved-u pdir private)))
+        (when (egfx-browser--parse-mesh-uri resolved-u)
+          (setq egfx-browser--logical-url resolved-u))
         (setq egfx-browser--url resolved-u
               egfx-browser--title (if is-start egfx-browser--start-page-title "")
               egfx-browser--inline-html-active is-start
@@ -4781,7 +5078,9 @@ Optional PARENT-BUFFER places the new tab adjacent to its parent tab."
               egfx-browser--private (and private t)
               egfx-browser--profile-name pname
               egfx-browser--profile-dir pdir
-              egfx-browser--user-agent egfx-browser-user-agent
+              egfx-browser--user-agent init-ua
+              egfx-browser--applied-canvas-ua init-ua
+              egfx-browser--passthrough init-pass
               egfx-browser--proxy (or (egfx-browser--client-remote-proxy-for pname)
                                       egfx-browser-proxy))
         (when is-start
@@ -5089,10 +5388,15 @@ assets, and OTHER-WINDOW displays in another window."
     egfx-browser--url)
    (t
     (egfx-browser--ensure-buffer)
-    (let ((prev egfx-browser--url)
-          (url (egfx-browser--resolve-remote-loopback-url
-                (egfx-browser--normalize-target url-or-query))))
+    (let* ((prev egfx-browser--url)
+           (norm (egfx-browser--normalize-target url-or-query))
+           (mesh-p (egfx-browser--parse-mesh-uri norm))
+           (url (if mesh-p norm (egfx-browser--resolve-remote-loopback-url norm))))
       (egfx-browser--flush-pending-callbacks "Navigation interrupted")
+      (unless mesh-p
+        (setq egfx-browser--logical-url nil
+              egfx-browser--logical-transport-url nil
+              egfx-browser--logical-mount nil))
       (setq egfx-browser--url-before-error prev
             egfx-browser--url url
             egfx-browser--last-typed-url url
@@ -5423,19 +5727,80 @@ Never steals focus while an Emacs minibuffer is active."
       (egfx-browser-focus-emacs)
     (egfx-browser-focus-web)))
 
-(defun egfx-browser-toggle-passthrough ()
-  "Toggle raw-key passthrough mode (`C-z') for web apps with own shortcuts."
+(defun egfx-browser-site-passthrough-toggle (&optional origin)
+  "Toggle persisted per-origin auto-passthrough (`PASS') rule for ORIGIN.
+When enabled for an origin, visiting or navigating within that site enters
+`PASS' mode automatically while `ESC' / `C-g' still temporarily releases focus
+back to Emacs."
   (interactive)
-  (egfx-browser--ensure-buffer)
-  (if (or egfx-browser--passthrough egfx-browser--web-focused)
-      (progn
-        (egfx-browser-focus-emacs)
-        (when (called-interactively-p 'any)
-          (message "Web passthrough off")))
-    (when (egfx-browser-focus-web)
+  (let* ((in-br (derived-mode-p 'egfx-browser-mode))
+         (pdir (if (and in-br egfx-browser--profile-dir)
+                   egfx-browser--profile-dir
+                 (egfx-browser--active-profile-dir)))
+         (orig (cond
+                ((and (stringp origin) (not (string-empty-p (string-trim origin))))
+                 (egfx-browser--origin-of (string-trim origin)))
+                ((and in-br (egfx-browser--store-trackable-url-p egfx-browser--url))
+                 (egfx-browser--origin-of egfx-browser--url))
+                (t (user-error "Current page has no trackable http(s) origin")))))
+    (when (and in-br egfx-browser--private (null origin))
+      (user-error "Per-site auto-passthrough rules are not saved in private tabs"))
+    (let* ((currently-on (egfx-browser--effective-site-passthrough-p
+                          orig pdir nil))
+           (rule-on (plist-get (cdr (egfx-browser--site-rule-for-url orig)) :passthrough))
+           (next-on (not currently-on))
+           (stored-val (cond
+                        (next-on (if rule-on nil "on"))
+                        (rule-on "off")
+                        (t nil))))
+      (let ((egfx-browser--store-dir-override pdir))
+        (egfx-browser--store-site-pref-set orig 'passthrough stored-val))
+      (let ((exp-pdir (expand-file-name pdir)))
+        (dolist (b (egfx-browser--all-buffers))
+          (when (and (buffer-live-p b)
+                     (not (buffer-local-value 'egfx-browser--private b)))
+            (let ((b-url (buffer-local-value 'egfx-browser--url b))
+                  (b-pdir (buffer-local-value 'egfx-browser--profile-dir b)))
+              (when (and (equal (and (stringp b-pdir) (expand-file-name b-pdir)) exp-pdir)
+                         (egfx-browser--store-trackable-url-p b-url)
+                         (equal (egfx-browser--origin-of b-url) orig))
+                (with-current-buffer b
+                  (if next-on
+                      (progn
+                        (setq egfx-browser--passthrough t)
+                        (when (and (eq b (current-buffer))
+                                   (not noninteractive)
+                                   (not (active-minibuffer-window)))
+                          (ignore-errors (egfx-browser-focus-web)))
+                        (egfx-browser--refresh-chrome))
+                    (if egfx-browser--web-focused
+                        (egfx-browser-focus-emacs)
+                      (setq egfx-browser--passthrough nil)
+                      (egfx-browser--refresh-chrome)))))))))
       (when (called-interactively-p 'any)
-        (message "Web passthrough on (press ESC or C-g to return)"))
-      t)))
+        (message "Site auto-passthrough %s for %s%s"
+                 (if next-on "ON" "OFF")
+                 orig
+                 (if next-on " (ESC returns to Emacs temporarily; C-u C-z clears)" "")))
+      next-on)))
+
+(defun egfx-browser-toggle-passthrough (&optional persist-site)
+  "Toggle raw-key passthrough mode (`C-z') for web apps with own shortcuts.
+With prefix argument PERSIST-SITE (`C-u C-z'), persist or clear a per-origin
+auto-passthrough (`PASS') rule for the current site."
+  (interactive "P")
+  (egfx-browser--ensure-buffer)
+  (if persist-site
+      (egfx-browser-site-passthrough-toggle)
+    (if (or egfx-browser--passthrough egfx-browser--web-focused)
+        (progn
+          (egfx-browser-focus-emacs)
+          (when (called-interactively-p 'any)
+            (message "Web passthrough off")))
+      (when (egfx-browser-focus-web)
+        (when (called-interactively-p 'any)
+          (message "Web passthrough on (press ESC or C-g to return; C-u C-z saves for site)"))
+        t))))
 
 (defun egfx-browser--set-fullscreen (enable &optional from-html5 frame)
   "Enter or exit borderless browser fullscreen on FRAME when ENABLE is non-nil.
@@ -6396,6 +6761,12 @@ Returns non-nil if any override was removed."
                      (egfx-browser--store-trackable-url-p b-url)
                      (equal (egfx-browser--origin-of b-url) orig))
             (with-current-buffer b
+              (setq egfx-browser--user-agent-tab-override nil)
+              (let ((pol (egfx-browser--apply-site-policy b b-url)))
+                (unless (plist-get pol :passthrough)
+                  (if egfx-browser--web-focused
+                      (egfx-browser-focus-emacs)
+                    (setq egfx-browser--passthrough nil))))
               (when (> (abs (- (or egfx-browser--zoom 1.0) 1.0)) 0.01)
                 (setq egfx-browser--zoom 1.0)
                 (when egfx-browser--canvas
@@ -6481,6 +6852,34 @@ Restores startup `init.el' / `defcustom' baselines and re-syncs all open tabs."
          (site-entries nil))
     (dolist (r sp-rows)
       (puthash (plist-get r :origin) (copy-sequence r) by-origin))
+    (dolist (rule egfx-browser-site-rules)
+      (when (and (consp rule) (stringp (car rule)))
+        (let* ((dom (string-remove-prefix "." (string-trim (downcase (car rule)))))
+               (rpl (cdr rule))
+               (rua (and (listp rpl) (plist-get rpl :user-agent)))
+               (rps (and (listp rpl) (plist-get rpl :passthrough)))
+               (matched-orig nil))
+          (maphash (lambda (orig pl)
+                     (let ((h (egfx-browser--adblock-host-of orig)))
+                       (when (and (stringp h)
+                                  (or (string= h dom)
+                                      (string-suffix-p (concat "." dom) h)))
+                         (setq matched-orig t)
+                         (when (and rua (null (plist-get pl :user-agent)))
+                           (plist-put pl :user-agent
+                                      (egfx-browser--normalize-user-agent-value rua))
+                           (plist-put pl :rule-source t))
+                         (when (and rps (null (plist-get pl :passthrough)))
+                           (plist-put pl :passthrough 'on)
+                           (plist-put pl :rule-source t)))))
+                   by-origin)
+          (when (and (not matched-orig) (or rua rps))
+            (puthash (concat "https://" dom)
+                     (list :origin (concat "https://" dom)
+                           :user-agent (and rua (egfx-browser--normalize-user-agent-value rua))
+                           :passthrough (and rps 'on)
+                           :rule-source t)
+                     by-origin)))))
     (dolist (h ab-hosts)
       (let ((matched nil))
         (maphash (lambda (orig pl)
@@ -6519,12 +6918,18 @@ Restores startup `init.el' / `defcustom' baselines and re-syncs all open tabs."
       (push (format "scheme=%s" cs) parts))
     (when-let* ((fo (plist-get pl :font-override)))
       (push (format "font=%s" fo) parts))
+    (when-let* ((ua (plist-get pl :user-agent)))
+      (push (format "ua=%s" (egfx-browser--user-agent-short-label ua)) parts))
+    (when-let* ((ps (plist-get pl :passthrough)))
+      (push (format "pass=%s" (if (eq ps 'off) "off" "auto")) parts))
     (when-let* ((z (plist-get pl :zoom)))
       (push (format "zoom=%d%%" (round (* 100.0 z))) parts))
     (when (plist-get pl :adblock-paused)
       (push "adblock=paused" parts))
     (when-let* ((perms (plist-get pl :permissions)))
       (push (format "perms=%d" (length perms)) parts))
+    (when (plist-get pl :rule-source)
+      (push "[init.el]" parts))
     (mapconcat #'identity (nreverse parts) ", ")))
 
 (defun egfx-browser--settings-render-buffer (data &optional keep-line)
@@ -6560,7 +6965,7 @@ Restores startup `init.el' / `defcustom' baselines and re-syncs all open tabs."
           (insert (format "\nTier 2 — Per-Site Overrides (%d site%s in this profile)\n"
                           (length sites) (if (= (length sites) 1) "" "s")))
           (insert "------------------------------------------------------\n")
-          (insert "  Keys on site row: [d] clear scheme  [f] clear font  [x] reset all  [g] refresh\n")
+          (insert "  Keys on site row: [d] clear scheme  [f] clear font  [u] clear UA  [p] clear pass  [x] reset all  [g] refresh\n")
           (if (null sites)
               (insert "  (none — all sites follow global preferences)\n")
             (dolist (s sites)
@@ -6572,8 +6977,8 @@ Restores startup `init.el' / `defcustom' baselines and re-syncs all open tabs."
                 (put-text-property beg (point) 'egfx-browser-site-origin orig)))))
         (insert "\nTier 3 — Ephemeral Tab State (never persisted)\n")
         (insert "----------------------------------------------\n")
-        (insert "  Audio mute (m), Reader mode (R), Passthrough (C-z), Header bar (M h),\n")
-        (insert "  Tab User-Agent (A u), Private tabs (E).\n")
+        (insert "  Audio mute (m), Reader mode (R), Single-tab Passthrough (C-z; C-u C-z saves site),\n")
+        (insert "  Header bar (M h), Single-tab User-Agent (A u; A U saves site), Private tabs (E).\n")
         (insert "\nCommands: `egfx-browser-reset-site' (G x), `egfx-browser-settings-reset',\n")
         (insert "`egfx-browser-clear-data' (A X).\n"))
       (special-mode)
@@ -6608,6 +7013,31 @@ Restores startup `init.el' / `defcustom' baselines and re-syncs all open tabs."
                         (egfx-browser--settings-render-buffer
                          (egfx-browser--settings-collect pdir) t)
                         (egfx-browser--notify "Cleared font override for %s" orig))))
+        (define-key map (kbd "u")
+                    (lambda ()
+                      (interactive)
+                      (let ((orig (get-text-property (line-beginning-position) 'egfx-browser-site-origin)))
+                        (unless orig (user-error "Move point to a site override row"))
+                        (let ((egfx-browser--store-dir-override pdir))
+                          (egfx-browser--store-site-pref-set orig 'user-agent nil))
+                        (dolist (b (egfx-browser--all-buffers))
+                          (when (and (buffer-live-p b)
+                                     (not (buffer-local-value 'egfx-browser--private b))
+                                     (equal (egfx-browser--origin-of (buffer-local-value 'egfx-browser--url b)) orig))
+                            (egfx-browser--apply-site-policy b)))
+                        (egfx-browser--settings-render-buffer
+                         (egfx-browser--settings-collect pdir) t)
+                        (egfx-browser--notify "Cleared site User-Agent override for %s" orig))))
+        (define-key map (kbd "p")
+                    (lambda ()
+                      (interactive)
+                      (let ((orig (get-text-property (line-beginning-position) 'egfx-browser-site-origin)))
+                        (unless orig (user-error "Move point to a site override row"))
+                        (let ((egfx-browser--store-dir-override pdir))
+                          (egfx-browser--store-site-pref-set orig 'passthrough nil))
+                        (egfx-browser--settings-render-buffer
+                         (egfx-browser--settings-collect pdir) t)
+                        (egfx-browser--notify "Cleared site auto-passthrough override for %s" orig))))
         (define-key map (kbd "x")
                     (lambda ()
                       (interactive)
@@ -6883,7 +7313,7 @@ Return the number of cleared permission entries."
   "Copy the current page's URL to the Emacs kill ring."
   (interactive)
   (egfx-browser--ensure-buffer)
-  (let ((u (or egfx-browser--url "")))
+  (let ((u (egfx-browser--canonical-url)))
     (when (string-empty-p u)
       (user-error "No URL in current browser buffer"))
     (kill-new u)
@@ -6928,6 +7358,8 @@ BUFFER defaults to the current buffer."
         (list :tab-id (egfx-browser--ensure-tab-id buf)
               :session (egfx-browser--active-session)
               :url (or egfx-browser--url "")
+              :logical-url egfx-browser--logical-url
+              :canonical-url (egfx-browser--canonical-url buf)
               :title (or egfx-browser--title "")
               :loading (and egfx-browser--loading t)
               :progress (float (or egfx-browser--progress 0.0))
@@ -6964,8 +7396,7 @@ BUFFER defaults to the current buffer."
               :adblock-site-allowed (and (egfx-browser--adblock-site-allowed-p
                                           egfx-browser--url egfx-browser--profile-dir)
                                          t)
-              :bookmarked (and (not egfx-browser--private)
-                               (egfx-browser--store-bookmark-p egfx-browser--url))
+              :bookmarked (and (egfx-browser--bookmarked-buffer-p buf) t)
               :pinned (and egfx-browser--pinned t)
               :suspended (and egfx-browser--suspended t)
               :last-active (float (or egfx-browser--last-active 0.0))
@@ -8194,15 +8625,28 @@ Supports remote `.html' (with relative CSS/JS/images), `.md' / `.org', `.pdf',
                12.0))
          (rsid (alist-get 'session_id res))
          (tab (alist-get 'tab res))
-         (tid (alist-get 'tab_id tab)))
+         (tid (alist-get 'tab_id tab))
+         (rhost-eff (or (alist-get 'host res) host ""))
+         (rpath-eff (or (alist-get 'remote_path res) remote-path ""))
+         (canon (let ((c (alist-get 'canonical_url res)))
+                  (if (and (stringp c) (not (string-empty-p c)))
+                      c
+                    (egfx-browser--format-mesh-uri rhost-eff rpath-eff))))
+         (tu (or (alist-get 'url res) (alist-get 'url tab) "")))
     (when (and (not background) rsid (not (equal rsid (egfx-browser--active-session))))
       (ignore-errors (egfx-browser-session-switch rsid)))
     (let ((buf (or (egfx-browser--client-find-buffer-by-tab-id tid)
                    (car (egfx-browser--restore-session-entries
                          (list (egfx-browser--client-tab-alist-to-entry tab))
                          background nil)))))
-      (when (and (not background) (buffer-live-p buf))
-        (egfx-browser--switch-browser-window-to buf))
+      (when (buffer-live-p buf)
+        (egfx-browser--stamp-mesh-identity
+         buf canon tu
+         (alist-get 'mount_prefix res)
+         (alist-get 'mesh_dir_prefix res)
+         (alist-get 'title res))
+        (when (not background)
+          (egfx-browser--switch-browser-window-to buf)))
       buf)))
 
 (defun egfx-browser-remote-upload-file (&optional remote-path host selector)
@@ -8352,6 +8796,108 @@ sensitive-URL exclusion)."
 (defvar-local egfx-browser--last-ingested-url nil
   "Last URL automatically ingested into Page Memory for this tab.")
 
+(defvar-local egfx-browser--memory-last-ingest nil
+  "Plist recording the latest Page Memory ingest outcome for this tab.
+Keys: `:status', `:ingested', `:doc-id', `:revision-count', `:url', `:time'.")
+
+(defun egfx-browser--format-memory-last-ingest (&optional info)
+  "Format Page Memory ingest plist INFO for diagnostics and echo messages."
+  (let ((pl (or info egfx-browser--memory-last-ingest)))
+    (if (not pl)
+        "none"
+      (let ((st (or (plist-get pl :status) "unknown"))
+            (did (plist-get pl :doc-id))
+            (u (plist-get pl :url)))
+        (format "%s%s%s"
+                st
+                (if (and (integerp did) (> did 0)) (format " (doc #%d)" did) "")
+                (if (and (stringp u) (not (string-empty-p u)))
+                    (format " [%s]" (truncate-string-to-width u 48 nil nil "…"))
+                  ""))))))
+
+(defun egfx-browser--memory-ingest-buffer (buffer &optional force callback)
+  "Extract `docOut' from BUFFER and send `memory.ingest' to `egfx-browserd'.
+When FORCE is non-nil, connects to the daemon on demand and re-ingests even if
+the URL matches `egfx-browser--last-ingested-url'.  Invokes CALLBACK with the
+recorded ingest plist `(list :status ... :ingested ... :doc-id ... :url ...)'."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (let ((target-url egfx-browser--url))
+        (cond
+         (egfx-browser--private
+          (let ((rec (list :status "skipped_private" :ingested nil :doc-id 0
+                           :url target-url :time (float-time))))
+            (setq egfx-browser--memory-last-ingest rec)
+            (when callback (funcall callback rec))))
+         ((not (and (stringp target-url) (string-match-p "\\`https?://" target-url)))
+          (let ((rec (list :status "skipped_non_http" :ingested nil :doc-id 0
+                           :url target-url :time (float-time))))
+            (setq egfx-browser--memory-last-ingest rec)
+            (when callback (funcall callback rec))))
+         ((not (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas)))
+          (let ((rec (list :status "skipped_unmounted" :ingested nil :doc-id 0
+                           :url target-url :time (float-time))))
+            (setq egfx-browser--memory-last-ingest rec)
+            (when callback (funcall callback rec))))
+         ((not (and (if force
+                        (egfx-browser--client-ensure-connected t)
+                      (or (egfx-browser--client-connected-p)
+                          (and (egfx-browser--client-read-broker-info)
+                               (egfx-browser--client-ensure-connected nil))))
+                    (egfx-browser--client-has-capability-p "memory")))
+          (let ((rec (list :status "daemon_offline" :ingested nil :doc-id 0
+                           :url target-url :time (float-time))))
+            (setq egfx-browser--memory-last-ingest rec)
+            (when callback (funcall callback rec))))
+         (t
+          (egfx-browser--io-bus-eval
+           "window.__egfxIoBus.docOut({maxChars: 120000})"
+           t
+           (lambda (ok raw)
+             (when (buffer-live-p buffer)
+               (let ((doc (and ok (stringp raw)
+                               (ignore-errors
+                                 (json-parse-string
+                                  raw
+                                  :object-type 'alist
+                                  :false-object :json-false
+                                  :null-object nil)))))
+                 (if (not (and doc (alist-get 'ok doc)))
+                     (let ((rec (list :status "extract_failed" :ingested nil :doc-id 0
+                                      :url target-url :time (float-time))))
+                       (with-current-buffer buffer
+                         (setq egfx-browser--memory-last-ingest rec))
+                       (when callback (funcall callback rec)))
+                   (with-current-buffer buffer
+                     (setq egfx-browser--last-ingested-url target-url)
+                     (egfx-browser--client-rpc
+                      "memory.ingest"
+                      `(("session_id" . ,(egfx-browser--active-session))
+                        ("doc_out" . ,doc))
+                      (lambda (res)
+                        (let ((rec (list :status (or (alist-get 'status res) "ingested")
+                                         :ingested (eq (alist-get 'ingested res) t)
+                                         :doc-id (or (alist-get 'doc_id res) 0)
+                                         :revision-count (or (alist-get 'revision_count res) 0)
+                                         :url (or (alist-get 'url doc) target-url)
+                                         :time (float-time))))
+                          (when (buffer-live-p buffer)
+                            (with-current-buffer buffer
+                              (setq egfx-browser--memory-last-ingest rec)))
+                          (when (fboundp 'egfx-browser--client-invalidate-memory-caches)
+                            (egfx-browser--client-invalidate-memory-caches))
+                          (when (fboundp 'egfx-browser--omni-invalidate-caches)
+                            (egfx-browser--omni-invalidate-caches))
+                          (when callback (funcall callback rec))))
+                      (lambda (err)
+                        (let ((rec (list :status (format "rpc_error: %s" err)
+                                         :ingested nil :doc-id 0
+                                         :url target-url :time (float-time))))
+                          (when (buffer-live-p buffer)
+                            (with-current-buffer buffer
+                              (setq egfx-browser--memory-last-ingest rec)))
+                          (when callback (funcall callback rec)))))))))))))))))
+
 (defun egfx-browser--schedule-memory-auto-ingest (buffer)
   "Schedule non-blocking L3 `memory.ingest' on BUFFER after 3.5s settle time."
   (when (and egfx-browser-memory-auto-index
@@ -8379,31 +8925,32 @@ sensitive-URL exclusion)."
                                   (not egfx-browser--loading)
                                   egfx-browser--canvas
                                   (egfx-live-p egfx-browser--canvas)
-                                  (equal egfx-browser--url expected-u)
-                                  (or (egfx-browser--client-connected-p)
-                                      (egfx-browser--client-read-broker-info))
-                                  (egfx-browser--client-has-capability-p "memory"))
-                         (egfx-browser--io-bus-eval
-                          "window.__egfxIoBus.docOut({maxChars: 120000})"
-                          t
-                          (lambda (ok raw)
-                            (when (and ok (stringp raw) (buffer-live-p b))
-                              (when-let* ((doc (ignore-errors
-                                                 (json-parse-string
-                                                  raw
-                                                  :object-type 'alist
-                                                  :false-object :json-false
-                                                  :null-object nil)))
-                                          ((alist-get 'ok doc)))
-                                (with-current-buffer b
-                                  (setq egfx-browser--last-ingested-url expected-u)
-                                  (when (and (egfx-browser--client-ensure-connected nil)
-                                             (egfx-browser--client-has-capability-p "memory"))
-                                    (egfx-browser--client-rpc
-                                     "memory.ingest"
-                                     `(("session_id" . ,(egfx-browser--active-session))
-                                       ("doc_out" . ,doc)))))))))))))
+                                  (equal egfx-browser--url expected-u))
+                         (egfx-browser--memory-ingest-buffer b nil)))))
                  buffer target-url)))))))
+
+(defun egfx-browser-memory-index-page ()
+  "Index the current non-private page into Page Memory immediately (`M +').
+Connects to `egfx-meshd' on demand and reports the exact ingestion outcome
+(`created', `new_revision', `unchanged', `skipped_sensitive', or
+`skipped_empty')."
+  (interactive)
+  (egfx-browser--ensure-buffer)
+  (when egfx-browser--private
+    (user-error "Private tabs are never indexed into Page Memory"))
+  (unless (and (stringp egfx-browser--url)
+               (string-match-p "\\`https?://" egfx-browser--url))
+    (user-error "Page Memory only indexes http:// and https:// pages (current: %s)"
+                (or egfx-browser--url "none")))
+  (egfx-browser--client-require-capability "memory" "Page Memory")
+  (let ((buf (current-buffer)))
+    (egfx-browser--memory-ingest-buffer
+     buf t
+     (lambda (rec)
+       (when (buffer-live-p buf)
+         (egfx-browser--notify
+          "Page Memory: %s"
+          (egfx-browser--format-memory-last-ingest rec)))))))
 
 (defun egfx-browser--show-kernel-report (buf-name lines)
   "Display LINES in read-only special-mode workspace buffer BUF-NAME."

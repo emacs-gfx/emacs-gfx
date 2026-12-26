@@ -4,7 +4,7 @@
 (function (root) {
   'use strict';
 
-  if (root.__egfxClipEngine && root.__egfxClipEngine.version === 3) {
+  if (root.__egfxClipEngine && root.__egfxClipEngine.version === 4) {
     return;
   }
 
@@ -2533,11 +2533,46 @@
     return JSON.stringify(res);
   }
 
+  function elementText(el, fmt) {
+    if (!el || el.nodeType !== 1) return { kind: 'element', text: '' };
+    var tag = (el.tagName || '').toLowerCase();
+    var isCode = tag === 'pre' ||
+      (el.matches && el.matches('.CodeMirror-code,.cm-content'));
+    if (isCode) {
+      var ct = codeText(el);
+      return {
+        kind: 'code',
+        text: typeof ct === 'string' ? ct : trimCode(el.innerText || el.textContent || '')
+      };
+    }
+    var liveDoc = el.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    var baseUrl = (liveDoc && liveDoc.location && liveDoc.location.href) || '';
+    var wantOrg = (fmt === 'org');
+    var html = el.outerHTML || '';
+    var out = '';
+    try {
+      out = wantOrg
+        ? htmlToOrg(html, baseUrl, liveDoc)
+        : htmlToMarkdown(html, baseUrl, liveDoc);
+    } catch (_e) {
+      out = '';
+    }
+    out = String(out || '').trim();
+    if (!out) {
+      out = String(el.innerText || el.textContent || '').replace(/\r\n?/g, '\n').trim();
+    }
+    return {
+      kind: tag === 'table' ? 'table' : (tag === 'blockquote' ? 'quote' : 'paragraph'),
+      text: out
+    };
+  }
+
   root.__egfxClipEngine = {
-    version: 3,
+    version: 4,
     run: run,
     prepareWorkDocument: prepareWorkDocument,
     codeText: codeText,
+    elementText: elementText,
     isGutterCode: isGutterCode,
     extractArticleData: extractArticleData,
     htmlToMarkdown: htmlToMarkdown,
