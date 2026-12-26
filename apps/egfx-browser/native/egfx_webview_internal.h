@@ -181,7 +181,8 @@ bool        egfx_wv_set_color_scheme_policy (egfx_wv_t *wv,
                                              const char *default_scheme,
                                              const char *overrides);
 bool        egfx_wv_print (egfx_wv_t *wv);
-bool        egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path);
+bool        egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path,
+                                bool paginated);
 bool        egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path,
                                 bool full_page);
 bool        egfx_wv_screenshot_scaled (egfx_wv_t *wv, int64_t req_id, const char *path,

@@ -1495,8 +1495,9 @@ egfx_host_handle_stdin_line (const char *line)
 		}
 	} else if (strcmp(cmd, "export_pdf") == 0) {
 		const char *path = jobj_str(req, "path", "");
+		bool paginated   = jobj_bool(req, "paginated", true);
 		int64_t op_id    = register_op(tab, OP_EXPORT, rpc_id);
-		if (op_id <= 0 || !egfx_wv_export_pdf(tab->wv, op_id, path)) {
+		if (op_id <= 0 || !egfx_wv_export_pdf(tab->wv, op_id, path, paginated)) {
 			host_op_t dropped;
 			take_op(op_id, &dropped);
 			reply_err(rpc_id, "export_pdf failed");

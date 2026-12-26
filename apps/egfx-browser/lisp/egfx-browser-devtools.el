@@ -44,6 +44,14 @@
   :type 'integer
   :group 'egfx-browser)
 
+(defcustom egfx-browser-pdf-paginated t
+  "When non-nil, `egfx-browser-export-pdf' produces paginated `@media print' PDFs.
+When nil (or toggled for a single export with `\\[universal-argument]' on
+`egfx-browser-export-pdf'), exports a continuous single-page PDF matching the
+full document scroll height where supported by the native WebView backend."
+  :type 'boolean
+  :group 'egfx-browser)
+
 ;; ---------------------------------------------------------------------------
 ;; Buffer-local Export & Console State
 ;; ---------------------------------------------------------------------------
@@ -131,27 +139,48 @@
       (egfx-browser-eval-js "window.print();"))
     t))
 
-(defun egfx-browser-export-pdf (&optional file callback)
+(defun egfx-browser-export-pdf (&optional file callback mode)
   "Export the current `egfx-browser' page to PDF FILE.
-When CALLBACK is non-nil, calls `(funcall CALLBACK OK PATH ERROR)' on finish."
+When CALLBACK is non-nil, calls `(funcall CALLBACK OK PATH ERROR)' on finish.
+Optional MODE controls pagination:
+  - nil (default): follow `egfx-browser-pdf-paginated'
+  - `paginated' or t: export paginated `@media print' pages
+  - `continuous': export a continuous single-page PDF where supported (macOS)
+Interactively, `\\[universal-argument]' toggles pagination for this export."
   (interactive
    (progn
      (egfx-browser--ensure-buffer)
-     (let ((def (egfx-browser--export-default-file "pdf")))
-       (list (read-file-name "Export PDF to: "
+     (let* ((flip current-prefix-arg)
+            (use-pag (if flip (not egfx-browser-pdf-paginated) egfx-browser-pdf-paginated))
+            (def (egfx-browser--export-default-file "pdf"))
+            (prompt (format "Export %s PDF to: "
+                            (if use-pag "paginated" "continuous"))))
+       (list (read-file-name prompt
                              (file-name-directory def) def nil
-                             (file-name-nondirectory def))))))
+                             (file-name-nondirectory def))
+             nil
+             (if use-pag 'paginated 'continuous)))))
   (egfx-browser--ensure-buffer)
   (unless egfx-browser--canvas
     (user-error "No live WebView in current buffer"))
   (let* ((dest (expand-file-name (or file (egfx-browser--export-default-file "pdf"))))
-         (id (egfx-browser--register-export-cb callback)))
-    (unless (egfx-browser--call egfx-browser--canvas 'export-pdf id dest)
+         (use-paginated (cond
+                         ((eq mode 'continuous) nil)
+                         ((or (eq mode 'paginated) (eq mode t)) t)
+                         (t (and egfx-browser-pdf-paginated t))))
+         (id (egfx-browser--register-export-cb callback))
+         (ok (or (ignore-errors
+                   (egfx-browser--call egfx-browser--canvas
+                                       'export-pdf id dest use-paginated))
+                 (egfx-browser--call egfx-browser--canvas 'export-pdf id dest))))
+    (unless ok
       (when (hash-table-p egfx-browser--export-callbacks)
         (remhash id egfx-browser--export-callbacks))
       (user-error "Native PDF export is unavailable on this backend"))
     (when (called-interactively-p 'any)
-      (message "Exporting PDF to %s..." dest))
+      (message "Exporting %s PDF to %s..."
+               (if use-paginated "paginated" "continuous")
+               dest))
     id))
 
 (defun egfx-browser--screenshot-to-file (file full-page callback &optional max-width)

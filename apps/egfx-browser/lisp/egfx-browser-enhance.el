@@ -887,7 +887,7 @@ font override at `document-start'."
                   (format
                    "var __egfxDmDef=%s,__egfxDmEng=%s,__egfxDmMap=%s;
 var __egfxExempt=!!(document.documentElement&&(document.documentElement.getAttribute(\"data-egfx-start\")===\"1\"||document.documentElement.getAttribute(\"data-egfx-reader\")===\"1\"||document.documentElement.getAttribute(\"data-egfx-builtin\")===\"1\"));
-var __egfxDmMode=(function(){try{var l=location;if(l&&/^https?:$/i.test(l.protocol)){var h=(l.hostname||'').toLowerCase(),p=l.port||'';var k=(p&&!((l.protocol==='http:'&&p==='80')||(l.protocol==='https:'&&p==='443')))?(h+':'+p):h;if(k&&Object.prototype.hasOwnProperty.call(__egfxDmMap,k))return __egfxDmMap[k];}}catch(e){}return __egfxDmDef;})();"
+var __egfxDmMode=(function(){try{var l=location;if(l&&/^https?:$/i.test(l.protocol)){var h=(l.hostname||'').toLowerCase(),p=l.port||'';var k=(p&&!((l.protocol==='http:'&&p==='80')||(l.protocol==='https:'&&p==='443')))?(h+':'+p):h;if(k&&Object.prototype.hasOwnProperty.call(__egfxDmMap,k))return __egfxDmMap[k];}else if(l&&/^file:$/i.test(l.protocol)){var fh=(l.href||'').split(/[?#]/)[0].replace(/^file:\\/\\/localhost\\//i,'file:///').replace(/^file:\\/\\/\\/([a-z]):/,function(_,d){return 'file:///'+d.toUpperCase()+':';}).replace(/[\\x00-\\x20,;=]/g,function(c){var x=c.charCodeAt(0).toString(16).toUpperCase();return '%%'+(x.length<2?'0':'')+x;});if(fh&&Object.prototype.hasOwnProperty.call(__egfxDmMap,fh))return __egfxDmMap[fh];}}catch(e){}return __egfxDmDef;})();"
                    (json-encode def-str)
                    (json-encode (symbol-name eng))
                    map-json)))

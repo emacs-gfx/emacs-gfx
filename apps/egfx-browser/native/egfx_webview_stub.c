@@ -61,7 +61,7 @@ bool egfx_wv_set_color_scheme (egfx_wv_t *wv, const char *scheme) { (void) wv; (
 bool egfx_wv_set_bg_color (egfx_wv_t *wv, const char *bg_hex) { (void) wv; (void) bg_hex; return false; }
 bool egfx_wv_set_color_scheme_policy (egfx_wv_t *wv, const char *default_scheme, const char *overrides) { (void) wv; (void) default_scheme; (void) overrides; return false; }
 bool egfx_wv_print (egfx_wv_t *wv) { (void) wv; return false; }
-bool egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path) { (void) wv; (void) req_id; (void) path; return false; }
+bool egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path, bool paginated) { (void) wv; (void) req_id; (void) path; (void) paginated; return false; }
 bool egfx_wv_screenshot (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_page) { (void) wv; (void) req_id; (void) path; (void) full_page; return false; }
 bool egfx_wv_screenshot_scaled (egfx_wv_t *wv, int64_t req_id, const char *path, bool full_page, int max_width) { (void) wv; (void) req_id; (void) path; (void) full_page; (void) max_width; return false; }
 bool egfx_wv_capture_frame (egfx_wv_t *wv, int64_t req_id, const char *format, int quality, int max_width, uint64_t prev_hash, const char *shm_name) { (void) wv; (void) req_id; (void) format; (void) quality; (void) max_width; (void) prev_hash; (void) shm_name; return false; }

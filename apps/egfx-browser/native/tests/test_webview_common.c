@@ -368,7 +368,7 @@ test_fnv1a_64 (void)
 static void
 test_scheme_policy (void)
 {
-	char key[256];
+	char key[512];
 	CHECK(egfx_wv_url_scheme_key("https://Emacs-China.ORG/t/1", key, sizeof key));
 	CHECK(strcmp(key, "emacs-china.org") == 0);
 	CHECK(egfx_wv_url_scheme_key("http://emacs-china.org:80/foo", key, sizeof key));
@@ -379,23 +379,37 @@ test_scheme_policy (void)
 	CHECK(strcmp(key, "localhost:3000") == 0);
 	CHECK(egfx_wv_url_scheme_key("https://user:pw@[::1]:8443/x", key, sizeof key));
 	CHECK(strcmp(key, "[::1]:8443") == 0);
+	CHECK(egfx_wv_url_scheme_key("file:///tmp/a.html?raw=1#sec-2", key, sizeof key));
+	CHECK(strcmp(key, "file:///tmp/a.html") == 0);
+	CHECK(egfx_wv_url_scheme_key("FILE://localhost/tmp/a,b=1;2.html#top", key, sizeof key));
+	CHECK(strcmp(key, "file:///tmp/a%2Cb%3D1%3B2.html") == 0);
+	CHECK(egfx_wv_url_scheme_key("file:///c:/Docs/manual.html#intro", key, sizeof key));
+	CHECK(strcmp(key, "file:///C:/Docs/manual.html") == 0);
+	CHECK(!egfx_wv_url_scheme_key("file://", key, sizeof key));
+	CHECK(!egfx_wv_url_scheme_key("file://?only", key, sizeof key));
 	CHECK(!egfx_wv_url_scheme_key("about:blank", key, sizeof key));
-	CHECK(!egfx_wv_url_scheme_key("file:///tmp/a.html", key, sizeof key));
 	CHECK(!egfx_wv_url_scheme_key(NULL, key, sizeof key));
 
 	egfx_wv_scheme_policy_t pol;
 	egfx_wv_scheme_policy_init(&pol);
 	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "https://example.com/"), "auto") == 0);
 
-	egfx_wv_scheme_policy_set(&pol, "dark", "emacs-china.org=light,localhost:3000=light");
+	egfx_wv_scheme_policy_set(
+		&pol, "dark",
+		"emacs-china.org=light,localhost:3000=light,"
+		"file:///tmp/a.html=light,file:///tmp/a%2Cb%3D1%3B2.html=light");
 	/* Both HTTP and HTTPS match host key seamlessly (redirect-safe). */
 	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "https://emacs-china.org/"), "light") == 0);
 	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "http://emacs-china.org/"), "light") == 0);
 	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "http://localhost:3000/"), "light") == 0);
-	/* Different port or different host falls back to default_scheme. */
+	/* Per-file overrides match across #fragment, ?query, and escaped delimiters. */
+	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "file:///tmp/a.html"), "light") == 0);
+	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "file:///tmp/a.html#chapter-3"), "light") == 0);
+	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "file://localhost/tmp/a,b=1;2.html?v=1"), "light") == 0);
+	/* Different file, port, or host falls back to default_scheme. */
+	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "file:///tmp/other.html"), "dark") == 0);
 	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "http://localhost:8080/"), "dark") == 0);
 	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "https://www.baidu.com/"), "dark") == 0);
-	CHECK(strcmp(egfx_wv_scheme_policy_resolve(&pol, "file:///tmp/a.html"), "dark") == 0);
 
 	/* Clearing overrides reverts to default. */
 	egfx_wv_scheme_policy_set(&pol, "light", "");

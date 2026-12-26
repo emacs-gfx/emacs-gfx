@@ -4602,8 +4602,9 @@ lx_resolve_pdf_file_printer (void)
 }
 
 bool
-egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path)
+egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path, bool paginated)
 {
+	(void) paginated;
 	if (!wv || wv->destroyed || !wv->webview || !path || !path[0])
 		return false;
 	if (!g_wk.wk_print_op_new || !g_wk.wk_print_op_set_settings

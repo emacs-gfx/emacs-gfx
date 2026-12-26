@@ -8,6 +8,10 @@ on:
     types: [created]
   workflow_dispatch:
     inputs:
+      repo:
+        description: 'Target owner/repo (blank = all non-archived repos in owner org)'
+        required: false
+        default: ''
       days:
         description: 'Days of silence after maintainer fix reply before closing'
         required: false
@@ -112,14 +116,15 @@ jobs:
   auto-close-silent:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ secrets.PROJECTION_TOKEN || secrets.GITHUB_TOKEN }}
+      SELF_REPO: ${{ github.repository }}
+      TARGET_REPO: ${{ inputs.repo || '' }}
       WAIT_DAYS: ${{ inputs.days || '10' }}
       DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
     steps:
-      - name: Close silent fixed-pending-verify issues as completed
+      - name: Close silent fixed-pending-verify issues across organization repos
         run: |
           python3 - <<'PY'
           import datetime as dt
@@ -128,7 +133,8 @@ jobs:
           import subprocess
           import urllib.parse
 
-          repo = os.environ["REPO"]
+          self_repo = os.environ["SELF_REPO"]
+          target_repo = (os.environ.get("TARGET_REPO") or "").strip()
           wait_days = float(os.environ.get("WAIT_DAYS") or "10")
           dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
           label = "fixed-pending-verify"
@@ -156,10 +162,29 @@ jobs:
                   return [item for page in data for item in (page or [])]
               return data
 
-          def is_maintainer(num, login, assoc):
+          def discover_repos():
+              if target_repo:
+                  return [target_repo if "/" in target_repo else f"{self_repo.split('/')[0]}/{target_repo}"]
+              owner = self_repo.split("/")[0]
+              repos = gh_api(f"orgs/{owner}/repos?type=all&per_page=100", paginate=True, allow_fail=True)
+              if repos is None:
+                  repos = gh_api(f"users/{owner}/repos?type=owner&per_page=100", paginate=True, allow_fail=True)
+              names = set()
+              if isinstance(repos, list):
+                  for r in repos:
+                      if not isinstance(r, dict) or r.get("archived") or not r.get("has_issues", True):
+                          continue
+                      fn = r.get("full_name")
+                      if fn:
+                          names.add(fn)
+              names.add(self_repo)
+              return sorted(names)
+
+          def is_maintainer(repo, num, login, assoc):
               if assoc in maintainer_assocs:
                   return f"author_association={assoc}"
-              if login not in perm_cache:
+              ckey = (repo, login)
+              if ckey not in perm_cache:
                   perm = gh_api(
                       f"repos/{repo}/collaborators/{urllib.parse.quote(login, safe='')}/permission",
                       allow_fail=True,
@@ -170,9 +195,9 @@ jobs:
                       or perm.get("role_name") in {"admin", "maintain", "write", "triage"}
                   ):
                       role = perm.get("role_name") or perm.get("permission")
-                  perm_cache[login] = role
-              if perm_cache[login]:
-                  return f"permission={perm_cache[login]}"
+                  perm_cache[ckey] = role
+              if perm_cache[ckey]:
+                  return f"permission={perm_cache[ckey]}"
               events = gh_api(f"repos/{repo}/issues/{num}/events?per_page=100", paginate=True) or []
               for ev in events:
                   if (
@@ -184,62 +209,88 @@ jobs:
                       return f"label_actor={label}"
               return None
 
-          issues = gh_api(f"repos/{repo}/issues?state=open&labels={label}&per_page=100", paginate=True)
+          repos = discover_repos()
           now = dt.datetime.now(dt.timezone.utc)
           checked = 0
           closed = 0
+          cleared = 0
 
-          for issue in issues:
-              if "pull_request" in issue:
+          for repo in repos:
+              issues = gh_api(
+                  f"repos/{repo}/issues?state=open&labels={label}&per_page=100",
+                  paginate=True,
+                  allow_fail=True,
+              )
+              if not issues:
                   continue
-              checked += 1
-              num = issue["number"]
-              comments = gh_api(f"repos/{repo}/issues/{num}/comments?per_page=100", paginate=True)
-              if not comments:
-                  print(f"SKIP #{num}: no comments yet")
-                  continue
-              last = comments[-1]
-              user = last.get("user") or {}
-              login = user.get("login") or ""
-              if user.get("type") == "Bot":
-                  print(f"SKIP #{num}: last comment is from bot ({login})")
-                  continue
-              assoc = last.get("author_association") or ""
-              maintainer_via = is_maintainer(num, login, assoc)
-              if not maintainer_via:
-                  print(f"SKIP #{num}: last comment is from external user ({login}, assoc={assoc or 'NONE'})")
-                  continue
-              last_ts = dt.datetime.fromisoformat(last["created_at"].replace("Z", "+00:00"))
-              elapsed = (now - last_ts).total_seconds() / 86400.0
-              if elapsed < wait_days:
-                  print(
-                      f"KEEP #{num}: {elapsed:.2f}d / {wait_days:g}d elapsed since "
-                      f"maintainer reply ({login} via {maintainer_via})"
+              for issue in issues:
+                  if "pull_request" in issue:
+                      continue
+                  checked += 1
+                  num = issue["number"]
+                  comments = gh_api(f"repos/{repo}/issues/{num}/comments?per_page=100", paginate=True)
+                  if not comments:
+                      print(f"SKIP {repo}#{num}: no comments yet")
+                      continue
+                  last = comments[-1]
+                  user = last.get("user") or {}
+                  login = user.get("login") or ""
+                  if user.get("type") == "Bot":
+                      print(f"SKIP {repo}#{num}: last comment is from bot ({login})")
+                      continue
+                  assoc = last.get("author_association") or ""
+                  maintainer_via = is_maintainer(repo, num, login, assoc)
+                  if not maintainer_via:
+                      if dry_run:
+                          print(
+                              f"DRY-RUN WOULD CLEAR LABEL {repo}#{num}: "
+                              f"external reply ({login}, assoc={assoc or 'NONE'})"
+                          )
+                      else:
+                          print(
+                              f"CLEAR LABEL {repo}#{num}: external reply "
+                              f"({login}, assoc={assoc or 'NONE'})"
+                          )
+                          subprocess.run(
+                              ["gh", "issue", "edit", str(num), "-R", repo, "--remove-label", label],
+                              check=False,
+                          )
+                          cleared += 1
+                      continue
+                  last_ts = dt.datetime.fromisoformat(last["created_at"].replace("Z", "+00:00"))
+                  elapsed = (now - last_ts).total_seconds() / 86400.0
+                  if elapsed < wait_days:
+                      print(
+                          f"KEEP {repo}#{num}: {elapsed:.2f}d / {wait_days:g}d elapsed since "
+                          f"maintainer reply ({login} via {maintainer_via})"
+                      )
+                      continue
+                  if dry_run:
+                      print(
+                          f"DRY-RUN WOULD CLOSE {repo}#{num}: {elapsed:.2f}d >= {wait_days:g}d "
+                          f"(last reply {login} via {maintainer_via})"
+                      )
+                      continue
+                  body = (
+                      f"Closing as completed since this fix has been live for over {wait_days:g} days "
+                      "without further reports. Feel free to comment anytime if you still run into this "
+                      "and we'll reopen right away."
                   )
-                  continue
-              if dry_run:
-                  print(
-                      f"DRY-RUN WOULD CLOSE #{num}: {elapsed:.2f}d >= {wait_days:g}d "
-                      f"(last reply {login} via {maintainer_via})"
+                  gh_api(f"repos/{repo}/issues/{num}/comments", method="POST", fields={"body": body})
+                  gh_api(
+                      f"repos/{repo}/issues/{num}",
+                      method="PATCH",
+                      fields={"state": "closed", "state_reason": "completed"},
                   )
-                  continue
-              body = (
-                  f"Closing as completed since this fix has been live for over {wait_days:g} days "
-                  "without further reports. Feel free to comment anytime if you still run into this "
-                  "and we'll reopen right away."
-              )
-              gh_api(f"repos/{repo}/issues/{num}/comments", method="POST", fields={"body": body})
-              gh_api(
-                  f"repos/{repo}/issues/{num}",
-                  method="PATCH",
-                  fields={"state": "closed", "state_reason": "completed"},
-              )
-              subprocess.run(
-                  ["gh", "issue", "edit", str(num), "-R", repo, "--remove-label", label],
-                  check=False,
-              )
-              print(f"CLOSED #{num} as completed ({elapsed:.2f}d silent)")
-              closed += 1
+                  subprocess.run(
+                      ["gh", "issue", "edit", str(num), "-R", repo, "--remove-label", label],
+                      check=False,
+                  )
+                  print(f"CLOSED {repo}#{num} as completed ({elapsed:.2f}d silent)")
+                  closed += 1
 
-          print(f"Done: checked {checked} issue(s), closed {closed}, dry_run={dry_run}")
+          print(
+              f"Done across {len(repos)} repo(s): checked {checked} issue(s), "
+              f"closed {closed}, cleared_label={cleared}, dry_run={dry_run}"
+          )
           PY

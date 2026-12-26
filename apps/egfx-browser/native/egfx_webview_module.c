@@ -1088,7 +1088,7 @@ wv_prov_call (void *user, const char *method,
 
 	if (strcmp(method, "export-pdf") == 0) {
 		if (nargs < 2) {
-			snprintf(err_buf, err_cap, "export-pdf requires (req-id path)");
+			snprintf(err_buf, err_cap, "export-pdf requires (req-id path &optional paginated)");
 			return false;
 		}
 		int64_t req_id = val_to_int64(&args[0], 0);
@@ -1099,7 +1099,8 @@ wv_prov_call (void *user, const char *method,
 			snprintf(err_buf, err_cap, "export-pdf requires a file path string");
 			return false;
 		}
-		bool ok = egfx_wv_export_pdf(p->wv, req_id, path);
+		bool paginated = (nargs >= 3) ? val_to_bool(&args[2]) : true;
+		bool ok = egfx_wv_export_pdf(p->wv, req_id, path, paginated);
 		free(tmp);
 		*out_result = mk_bool(ok);
 		return true;

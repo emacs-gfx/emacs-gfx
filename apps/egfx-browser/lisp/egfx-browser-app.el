@@ -726,10 +726,27 @@ plain search queries."
       (format egfx-browser-search-url-format (url-hexify-string s))))))
 
 (defun egfx-browser--origin-of (url-or-origin)
-  "Normalize URL-OR-ORIGIN to `scheme://host[:port]'."
+  "Normalize URL-OR-ORIGIN to `scheme://host[:port]' or canonical `file:///' URL."
   (let ((s (string-trim (or url-or-origin ""))))
-    (if (string-empty-p s)
-        "unknown"
+    (cond
+     ((string-empty-p s)
+      "unknown")
+     ((let ((case-fold-search t))
+        (string-prefix-p "file://" s))
+      (let* ((rest (substring s 7))
+             (rest (if (let ((case-fold-search t))
+                         (string-prefix-p "localhost/" rest))
+                       (substring rest 9)
+                     rest))
+             (base (car (split-string rest "[?#]"))))
+        (if (string-empty-p base)
+            "file://"
+          (let ((norm (if (let ((case-fold-search nil))
+                            (string-match "\\`/[a-z]:" base))
+                          (concat "/" (upcase (substring base 1 2)) (substring base 2))
+                        base)))
+            (concat "file://" norm)))))
+     (t
       (let* ((parsed (url-generic-parse-url s))
              (scheme (url-type parsed))
              (host (url-host parsed))
@@ -741,7 +758,7 @@ plain search queries."
                             (and (string= scheme "http") (= port 80)))))
               (format "%s://%s:%d" scheme host port)
             (format "%s://%s" scheme host)))
-         (t s))))))
+         (t s)))))))
 
 (defconst egfx-browser--loopback-http-regexp
   "\\`http://\\(?:localhost\\|127\\.0\\.0\\.1\\|\\[::1\\]\\)\\(?::[0-9]*\\)?\\(?:[/?#]\\|\\'\\)"
@@ -7911,8 +7928,10 @@ When ALL-DOMAINS is non-nil, exports all cookies in BUFFER's profile store."
   (egfx-browser--client-register-action
    "page.pdf"
    (lambda (tab-id args ok-fn err-fn)
-     (let ((buf (egfx-browser--resolve-action-buffer tab-id))
-           (path (or (alist-get 'path args) "")))
+     (let* ((buf (egfx-browser--resolve-action-buffer tab-id))
+            (path (or (alist-get 'path args) ""))
+            (has-pag (assq 'paginated args))
+            (mode (and has-pag (if (cdr has-pag) 'paginated 'continuous))))
        (egfx-browser--ensure-mounted-for-action
         buf
         (lambda (b)
@@ -7922,7 +7941,8 @@ When ALL-DOMAINS is non-nil, exports all cookies in BUFFER's profile store."
              (lambda (ok out err)
                (if ok
                    (funcall ok-fn `(("ok" . t) ("path" . ,out)))
-                 (funcall err-fn (or err "PDF export failed")))))))
+                 (funcall err-fn (or err "PDF export failed"))))
+             mode)))
         err-fn))))
 
   (dolist (pair '(("page.cookies.get"    . get-cookies)

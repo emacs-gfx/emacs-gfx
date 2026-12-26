@@ -1101,21 +1101,45 @@ Return the number of imported bookmarks."
     (egfx-browser--store-site-row-put origin norm-z (cdr row))))
 
 (defun egfx-browser--store-host-key (url-or-origin)
-  "Normalize HTTP(S) URL-OR-ORIGIN to lowercase `HOST' or `HOST:PORT'.
-Strips default ports (:80 for http, :443 for https) to match C
-`egfx_wv_url_scheme_key' 1-to-1.  Returns nil for non-HTTP(S) URLs."
-  (when (and (stringp url-or-origin)
-             (string-match
-              "\\`\\(https?\\)://\\(?:[^/@]*@\\)?\\(\\[[^]]+\\]\\|[^/:?#]+\\)\\(?::\\([0-9]+\\)\\)?"
-              url-or-origin))
-    (let* ((sch (downcase (match-string 1 url-or-origin)))
-           (host (downcase (match-string 2 url-or-origin)))
-           (port (match-string 3 url-or-origin)))
-      (if (and port (not (string-empty-p port))
-               (not (or (and (string= sch "http") (string= port "80"))
-                        (and (string= sch "https") (string= port "443")))))
-          (concat host ":" port)
-        host))))
+  "Normalize HTTP(S) or `file://' URL-OR-ORIGIN to a color-scheme policy key.
+Matches C `egfx_wv_url_scheme_key' and JS `__egfxDmMode' 1-to-1:
+  - HTTP(S): lowercase `HOST' or `HOST:PORT' (stripping default :80 / :443).
+  - `file://': strips `?query' / `#fragment', normalizes `file://localhost/'
+    to `file:///' and Windows drive letters to uppercase (`file:///C:/...'),
+    and percent-encodes control/whitespace and `,', `;', `=' delimiters."
+  (when (stringp url-or-origin)
+    (cond
+     ((let ((case-fold-search t))
+        (string-prefix-p "file://" url-or-origin))
+      (let* ((rest (substring url-or-origin 7))
+             (rest (if (let ((case-fold-search t))
+                         (string-prefix-p "localhost/" rest))
+                       (substring rest 9)
+                     rest))
+             (base (car (split-string rest "[?#]"))))
+        (when (and (stringp base) (> (length base) 0))
+          (let* ((norm (if (let ((case-fold-search nil))
+                             (string-match "\\`/[a-z]:" base))
+                           (concat "/" (upcase (substring base 1 2)) (substring base 2))
+                         base))
+                 (escaped
+                  (replace-regexp-in-string
+                   "[\x00-\x20,;=]"
+                   (lambda (m) (format "%%%02X" (aref m 0)))
+                   norm t t)))
+            (concat "file://" escaped)))))
+     ((let ((case-fold-search t))
+        (string-match
+         "\\`\\(https?\\)://\\(?:[^/@]*@\\)?\\(\\[[^]]+\\]\\|[^/:?#]+\\)\\(?::\\([0-9]+\\)\\)?"
+         url-or-origin))
+      (let* ((sch (downcase (match-string 1 url-or-origin)))
+             (host (downcase (match-string 2 url-or-origin)))
+             (port (match-string 3 url-or-origin)))
+        (if (and port (not (string-empty-p port))
+                 (not (or (and (string= sch "http") (string= port "80"))
+                          (and (string= sch "https") (string= port "443")))))
+            (concat host ":" port)
+          host))))))
 
 (defun egfx-browser--store-dark-overrides-norm (val)
   "Normalize color-scheme override VAL to `\"dark\"', `\"light\"', or nil."

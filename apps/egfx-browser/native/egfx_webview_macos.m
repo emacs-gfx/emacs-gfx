@@ -4285,8 +4285,143 @@ egfx_macos_ensure_parent_dir (NSString *path)
 	}
 }
 
+static bool
+egfx_macos_valid_pdf_file_p (NSString *path)
+{
+	if (!path || path.length == 0)
+		return false;
+	NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+	if (!attrs || [attrs fileSize] < 64)
+		return false;
+	NSURL *u = [NSURL fileURLWithPath:path isDirectory:NO];
+	if (!u)
+		return false;
+	CGPDFDocumentRef doc = CGPDFDocumentCreateWithURL((__bridge CFURLRef) u);
+	if (!doc)
+		return false;
+	size_t npages = CGPDFDocumentGetNumberOfPages(doc);
+	CGPDFDocumentRelease(doc);
+	return npages >= 1;
+}
+
+static bool
+egfx_macos_export_pdf_continuous (egfx_wv_t *wv, int64_t req_id, NSString *nsPath)
+{
+	if (!wv || wv->destroyed || !wv->webview || !nsPath || nsPath.length == 0)
+		return false;
+	EgfxWKDelegate *del = wv->delegate;
+	if (@available(macOS 11.0, *)) {
+		if ([wv->webview respondsToSelector:@selector(createPDFWithConfiguration:completionHandler:)]) {
+			WKPDFConfiguration *pc = [[WKPDFConfiguration alloc] init];
+			[wv->webview createPDFWithConfiguration:pc
+			                      completionHandler:^(NSData *pdfData, NSError *error) {
+				egfx_wv_t *live = del.owner;
+				if (!live || live->destroyed || !live->cbs.on_export_result)
+					return;
+				const char *cp = [nsPath UTF8String] ?: "";
+				if (error || !pdfData) {
+					const char *em = error.localizedDescription
+						? [error.localizedDescription UTF8String] : "PDF export failed";
+					live->cbs.on_export_result(live->cb_ctx, req_id, false, "pdf", cp, em ?: "");
+					return;
+				}
+				NSError *werr = nil;
+				BOOL wrote = [pdfData writeToFile:nsPath options:NSDataWritingAtomic error:&werr];
+				if (!wrote) {
+					const char *em = werr.localizedDescription
+						? [werr.localizedDescription UTF8String] : "Failed to write PDF file";
+					live->cbs.on_export_result(live->cb_ctx, req_id, false, "pdf", cp, em ?: "");
+					return;
+				}
+				live->cbs.on_export_result(live->cb_ctx, req_id, true, "pdf", cp, "");
+			}];
+			return true;
+		}
+	}
+	return false;
+}
+
+@interface EgfxPDFPrintJob : NSObject
+@property (nonatomic, weak) EgfxWKDelegate *delegate;
+@property (nonatomic, assign) int64_t reqId;
+@property (nonatomic, copy) NSString *destPath;
+@property (nonatomic, copy) NSString *tmpPath;
+@property (nonatomic, strong) NSWindow *offscreenWindow;
+@property (nonatomic, assign) BOOL didTempResize;
+@property (nonatomic, assign) NSRect savedFrame;
+- (void)printOperationDidRun:(NSPrintOperation *)printOperation
+                     success:(BOOL)success
+                 contextInfo:(void *)contextInfo;
+@end
+
+@implementation EgfxPDFPrintJob
+- (void)printOperationDidRun:(NSPrintOperation *)printOperation
+                     success:(BOOL)success
+                 contextInfo:(void *)contextInfo
+{
+	(void) printOperation;
+	EgfxPDFPrintJob *held = contextInfo
+		? (__bridge_transfer EgfxPDFPrintJob *) contextInfo
+		: self;
+	held.offscreenWindow = nil;
+	EgfxWKDelegate *del = held.delegate;
+	egfx_wv_t *live = del ? del.owner : NULL;
+	NSFileManager *fm = [NSFileManager defaultManager];
+
+	if (live && !live->destroyed && held.didTempResize) {
+		if (live->parent_view && live->parent_view.bounds.size.width >= 16.0
+		    && live->parent_view.bounds.size.height >= 16.0)
+			egfx_macos_sync_layout(live);
+		else if (live->webview)
+			live->webview.frame = held.savedFrame;
+	}
+
+	if (!live || live->destroyed || !live->cbs.on_export_result) {
+		if (held.tmpPath.length > 0)
+			[fm removeItemAtPath:held.tmpPath error:nil];
+		return;
+	}
+
+	if (success && egfx_macos_valid_pdf_file_p(held.tmpPath)) {
+		NSURL *dstURL = [NSURL fileURLWithPath:held.destPath isDirectory:NO];
+		NSURL *tmpURL = [NSURL fileURLWithPath:held.tmpPath isDirectory:NO];
+		NSError *merr = nil;
+		BOOL moved = NO;
+		if ([fm fileExistsAtPath:held.destPath]) {
+			moved = [fm replaceItemAtURL:dstURL
+			               withItemAtURL:tmpURL
+			              backupItemName:nil
+			                     options:0
+			            resultingItemURL:nil
+			                       error:&merr];
+		} else {
+			moved = [fm moveItemAtURL:tmpURL toURL:dstURL error:&merr];
+		}
+		if (!moved) {
+			[fm removeItemAtPath:held.destPath error:nil];
+			merr = nil;
+			moved = [fm moveItemAtPath:held.tmpPath toPath:held.destPath error:&merr];
+		}
+		if (moved) {
+			const char *cp = [held.destPath UTF8String] ?: "";
+			live->cbs.on_export_result(live->cb_ctx, held.reqId, true, "pdf", cp, "");
+			return;
+		}
+	}
+
+	if (held.tmpPath.length > 0)
+		[fm removeItemAtPath:held.tmpPath error:nil];
+	/* Fall back seamlessly to continuous PDF generation if silent print failed. */
+	if (!egfx_macos_export_pdf_continuous(live, held.reqId, held.destPath)) {
+		const char *cp = [held.destPath UTF8String] ?: "";
+		live->cbs.on_export_result(live->cb_ctx, held.reqId, false, "pdf",
+		                           cp, "PDF export failed");
+	}
+}
+@end
+
 bool
-egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path)
+egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path, bool paginated)
 {
 	if (!wv || wv->destroyed || !wv->webview || !path || !path[0])
 		return false;
@@ -4295,36 +4430,70 @@ egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path)
 		if (!nsPath || nsPath.length == 0)
 			return false;
 		egfx_macos_ensure_parent_dir(nsPath);
-		EgfxWKDelegate *del = wv->delegate;
-		if (@available(macOS 11.0, *)) {
-			if ([wv->webview respondsToSelector:@selector(createPDFWithConfiguration:completionHandler:)]) {
-				WKPDFConfiguration *pc = [[WKPDFConfiguration alloc] init];
-				[wv->webview createPDFWithConfiguration:pc
-				                      completionHandler:^(NSData *pdfData, NSError *error) {
-					egfx_wv_t *live = del.owner;
-					if (!live || live->destroyed || !live->cbs.on_export_result)
-						return;
-					const char *cp = [nsPath UTF8String] ?: "";
-					if (error || !pdfData) {
-						const char *em = error.localizedDescription
-							? [error.localizedDescription UTF8String] : "PDF export failed";
-						live->cbs.on_export_result(live->cb_ctx, req_id, false, "pdf", cp, em ?: "");
-						return;
+
+		if (paginated) {
+			if (@available(macOS 11.0, *)) {
+				if ([wv->webview respondsToSelector:@selector(printOperationWithPrintInfo:)]) {
+					NSString *tmpPath = [NSString stringWithFormat:@"%@.egfx-%lld-%d.tmp.pdf",
+					                     nsPath, (long long) req_id, (int) getpid()];
+					[[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+
+					NSMutableDictionary *pdict =
+						[[[NSPrintInfo sharedPrintInfo] dictionary] mutableCopy];
+					if (!pdict)
+						pdict = [NSMutableDictionary dictionary];
+					pdict[NSPrintJobDisposition] = NSPrintSaveJob;
+					pdict[NSPrintJobSavingURL] = [NSURL fileURLWithPath:tmpPath isDirectory:NO];
+
+					NSPrintInfo *pi = [[NSPrintInfo alloc] initWithDictionary:pdict];
+					if (pi) {
+						pi.jobDisposition = NSPrintSaveJob;
+						pi.horizontalPagination = NSPrintingPaginationModeFit;
+						pi.verticalPagination = NSPrintingPaginationModeAutomatic;
+						pi.horizontallyCentered = NO;
+						pi.verticallyCentered = NO;
+
+						EgfxPDFPrintJob *job = [[EgfxPDFPrintJob alloc] init];
+						job.delegate = wv->delegate;
+						job.reqId = req_id;
+						job.destPath = nsPath;
+						job.tmpPath = tmpPath;
+						NSRect curFrame = wv->webview.frame;
+						if (curFrame.size.width < 16.0 || curFrame.size.height < 16.0) {
+							job.didTempResize = YES;
+							job.savedFrame = curFrame;
+							wv->webview.frame = NSMakeRect(0.0, 0.0, 1024.0, 768.0);
+							[wv->webview layoutSubtreeIfNeeded];
+						}
+
+						NSPrintOperation *op = [wv->webview printOperationWithPrintInfo:pi];
+						if (op) {
+							op.showsPrintPanel = NO;
+							op.showsProgressPanel = NO;
+							/* Host silent print completion on a detached offscreen borderless
+							   NSWindow so EmacsWindow never enters window-modal state, blocks
+							   typing, or steals focus, and unparented background tabs work too. */
+							NSWindow *offWin = [[NSWindow alloc]
+								initWithContentRect:NSMakeRect(-16000.0, -16000.0, 800.0, 600.0)
+								          styleMask:NSWindowStyleMaskBorderless
+								            backing:NSBackingStoreBuffered
+								              defer:YES];
+							offWin.releasedWhenClosed = NO;
+							job.offscreenWindow = offWin;
+							[op runOperationModalForWindow:offWin
+							                      delegate:job
+							                didRunSelector:@selector(printOperationDidRun:success:contextInfo:)
+							                   contextInfo:(void *) CFBridgingRetain(job)];
+							return true;
+						}
+						if (job.didTempResize)
+							wv->webview.frame = job.savedFrame;
 					}
-					NSError *werr = nil;
-					BOOL wrote = [pdfData writeToFile:nsPath options:NSDataWritingAtomic error:&werr];
-					if (!wrote) {
-						const char *em = werr.localizedDescription
-							? [werr.localizedDescription UTF8String] : "Failed to write PDF file";
-						live->cbs.on_export_result(live->cb_ctx, req_id, false, "pdf", cp, em ?: "");
-						return;
-					}
-					live->cbs.on_export_result(live->cb_ctx, req_id, true, "pdf", cp, "");
-				}];
-				return true;
+				}
 			}
 		}
-		return false;
+
+		return egfx_macos_export_pdf_continuous(wv, req_id, nsPath);
 	}
 }
 

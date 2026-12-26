@@ -537,12 +537,57 @@ egfx_wv_scheme_policy_set (egfx_wv_scheme_policy_t *p,
 	}
 }
 
+static bool
+wv_encode_file_scheme_key (const char *p, char *out, size_t out_cap)
+{
+	static const char hex[] = "0123456789ABCDEF";
+	if (!p || !out || out_cap < 9)
+		return false;
+
+	if (wv_strncaseeq(p, "localhost/", 10))
+		p += 9; /* Keep leading '/' -> file:///... */
+
+	const char *end = p;
+	while (*end && *end != '?' && *end != '#')
+		end++;
+	if (end <= p)
+		return false;
+
+	memcpy(out, "file://", 7);
+	size_t w = 7;
+
+	for (const char *q = p; q < end; q++) {
+		unsigned char c = (unsigned char) *q;
+		/* Normalize Windows drive letters: file:///c:/... -> file:///C:/... */
+		if (q == p + 1 && p[0] == '/' && (end - p) >= 3 && p[2] == ':'
+		    && c >= 'a' && c <= 'z') {
+			c = (unsigned char) (c - ('a' - 'A'));
+		}
+		if (c <= 0x20 || c == ',' || c == ';' || c == '=') {
+			if (w + 3 >= out_cap)
+				return false;
+			out[w++] = '%';
+			out[w++] = hex[(c >> 4) & 0x0F];
+			out[w++] = hex[c & 0x0F];
+		} else {
+			if (w + 1 >= out_cap)
+				return false;
+			out[w++] = (char) c;
+		}
+	}
+	out[w] = '\0';
+	return w > 7;
+}
+
 bool
 egfx_wv_url_scheme_key (const char *url, char *out, size_t out_cap)
 {
 	if (!url || !out || out_cap < 2)
 		return false;
 	out[0] = '\0';
+
+	if (wv_strncaseeq(url, "file://", 7))
+		return wv_encode_file_scheme_key(url + 7, out, out_cap);
 
 	bool is_https = false;
 	const char *p = NULL;
@@ -633,7 +678,7 @@ egfx_wv_scheme_policy_resolve (const egfx_wv_scheme_policy_t *p, const char *url
 	if (!p || !p->overrides || !p->overrides[0] || !url || !url[0])
 		return fallback;
 
-	char key[256];
+	char key[2048];
 	if (!egfx_wv_url_scheme_key(url, key, sizeof key))
 		return fallback;
 	size_t klen = strlen(key);

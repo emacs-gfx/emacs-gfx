@@ -5485,8 +5485,9 @@ static const wv2_pdf_vtbl_t g_pdf_vtbl = {
 };
 
 bool
-egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path)
+egfx_wv_export_pdf (egfx_wv_t *wv, int64_t req_id, const char *path, bool paginated)
 {
+	(void) paginated;
 	if (!wv || wv->destroyed || !wv->view8 || !path || !path[0])
 		return false;
 	egfx_wv_ensure_parent_dir(path);

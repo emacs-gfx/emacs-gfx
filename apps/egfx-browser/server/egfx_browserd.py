@@ -4310,8 +4310,11 @@ pre{{padding:16px;border-radius:10px;background:var(--card);border:1px solid var
             return {"ok": True, "path": res.get("path") or path}
         if action == "page.pdf":
             path = str(args.get("path") or "")
+            paginated = bool(args.get("paginated", True))
             res = await self.worker.call(
-                "export_pdf", {"tab_id": tid, "path": path}, timeout=timeout
+                "export_pdf",
+                {"tab_id": tid, "path": path, "paginated": paginated},
+                timeout=timeout,
             )
             return {"ok": True, "path": res.get("path") or path}
         if action in ("page.cookies.get", "page.cookies.export"):

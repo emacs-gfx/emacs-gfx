@@ -701,7 +701,7 @@ centering, and revealing it in a single atomic paint."
   [["Export & Capture (G ...)"
     ("o" "Open local file (PDF/HTML/...)" egfx-browser-open-file)
     ("p" "Print page" egfx-browser-print)
-    ("P" "Export PDF" egfx-browser-export-pdf)
+    ("P" "Export PDF (C-u 1-page)" egfx-browser-export-pdf)
     ("s" "Screenshot PNG (C-u full)" egfx-browser-screenshot)
     ("h" "Save page HTML" egfx-browser-save-page)
     ("v" "View HTML source (C-u DOM)" egfx-browser-view-source)]
@@ -1252,7 +1252,7 @@ overrides via `egfx-browser-keybindings' or `keymap-set').  Automatically opens
   '(("Export, DevTools & Emacs"
      ("o" "Open local file (PDF/HTML)" egfx-browser-open-file)
      ("p" "Print page" egfx-browser-print)
-     ("P" "Export PDF" egfx-browser-export-pdf)
+     ("P" "Export PDF (C-u 1-page)" egfx-browser-export-pdf)
      ("s" "Screenshot PNG (C-u full)" egfx-browser-screenshot)
      ("h" "Save page HTML" egfx-browser-save-page)
      ("v" "View HTML source (C-u DOM)" egfx-browser-view-source)

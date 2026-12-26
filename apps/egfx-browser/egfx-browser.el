@@ -350,6 +350,9 @@
 ;; Variable: egfx-browser-console-max-entries
 ;; Maximum number of console log entries retained per `egfx-browser' buffer.
 ;;
+;; Variable: egfx-browser-pdf-paginated
+;; When non-nil, `egfx-browser-export-pdf' produces paginated `@media print' PDFs (`C-u' toggles continuous single-page export on macOS).
+;;
 ;; Variable: egfx-browser-browse-url-rules
 ;; Ordered alist of `(REGEXP . ACTION)' URL routing rules for `browse-url'.
 ;;
@@ -1196,8 +1199,8 @@
 ;; Open the native print dialog for the current `egfx-browser' page.
 ;;;###autoload (autoload 'egfx-browser-print "egfx-browser" nil t)
 ;;
-;; Function: egfx-browser-export-pdf (&optional file callback)
-;; Export the current `egfx-browser' page to PDF FILE.
+;; Function: egfx-browser-export-pdf (&optional file callback mode)
+;; Export the current `egfx-browser' page to PDF FILE (paginated by default; `C-u' or MODE `continuous' for single-page PDF).
 ;;;###autoload (autoload 'egfx-browser-export-pdf "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-screenshot (&optional file full-page callback)
