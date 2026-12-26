@@ -15,23 +15,47 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import zlib from 'node:zlib';
 
+const BASE_URL = process.env.NETEASE_API_BASE_URL || 'https://music.163.com';
 const NONCE = '0CoJUm6Qyw8W8jud';
 const IV = '0102030405060708';
 const PUBKEY = '010001';
 const MODULUS =
   '00e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7b725152b3ab17a876aea8a5aa76d2e417629ec4ee341f56135fccf695280104e0312ecbda92557c93870114af6c9d05c4f7f0c3685b7a46bee255932575cce10b424d813cfe4875d3e82047b97ddef52741d546b8e289dc6935b3ece0462db0a22b8e7';
 const UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
-const GUEST_BASE_COOKIE = 'os=pc; appver=3.1.3';
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0';
+const GUEST_BASE_COOKIE = (() => {
+  const alpha = 'abcdefghijklmnopqrstuvwxyz';
+  const rb = crypto.randomBytes(6);
+  let wnmcPrefix = '';
+  for (let i = 0; i < 6; i++) wnmcPrefix += alpha[rb[i] % alpha.length];
+  const now = String(Date.now());
+  const nuid = crypto.randomBytes(16).toString('hex');
+  const nmtid = crypto.randomBytes(16).toString('hex');
+  return [
+    'os=pc',
+    'appver=3.1.17.204416',
+    'osver=Microsoft-Windows-10-Professional-build-19045-64bit',
+    'channel=netease',
+    'WEVNSM=1.0.0',
+    'ntes_kaola_ad=1',
+    '__remember_me=true',
+    `WNMCID=${wnmcPrefix}.${now}.01.0`,
+    `_ntes_nuid=${nuid}`,
+    `_ntes_nnid=${nuid},${now}`,
+    `NMTID=${nmtid}`,
+  ].join('; ');
+})();
 const RISK_CODES = new Set([8860, -462, 8821]);
 
-// CLI args: node netease-worker.mjs [--state-dir DIR] [--mpv-sock PATH] [--mpv-bin BIN]
+// CLI args: node netease-worker.mjs [--quit-mpv] [--state-dir DIR] [--mpv-sock PATH] [--mpv-bin BIN]
 let defaultStateDir = path.join(os.homedir(), '.emacs.d', 'egaf-ncm');
 let defaultMpvSock = '';
 let mpvBinary = 'mpv';
+let cliQuitMpv = false;
 for (let i = 2; i < process.argv.length; i++) {
   const a = process.argv[i];
-  if (a === '--state-dir' && process.argv[i + 1]) defaultStateDir = process.argv[++i];
+  if (a === '--quit-mpv') cliQuitMpv = true;
+  else if (a === '--state-dir' && process.argv[i + 1]) defaultStateDir = process.argv[++i];
   else if (a === '--mpv-sock' && process.argv[i + 1]) defaultMpvSock = process.argv[++i];
   else if (a === '--mpv-bin' && process.argv[i + 1]) mpvBinary = process.argv[++i];
 }
@@ -309,12 +333,12 @@ async function httpPost(url, bodyObj, cookie, opts = {}) {
 const weapiPost = (ep, data, cookie, opts) => {
   const eff = effectiveCookie(cookie, Boolean(opts && opts.skipSessionJar));
   const csrf = encodeURIComponent(cookieValue(eff, '__csrf'));
-  const url = `https://music.163.com/weapi/${ep}${csrf ? `?csrf_token=${csrf}` : ''}`;
+  const url = `${BASE_URL}/weapi/${ep}${csrf ? `?csrf_token=${csrf}` : ''}`;
   return httpPost(url, weapi(data || {}, eff), cookie, opts);
 };
 
 const plainPost = (ep, data, cookie, opts) =>
-  httpPost('https://music.163.com/' + ep, data || {}, cookie, opts);
+  httpPost(`${BASE_URL}/${ep}`, data || {}, cookie, opts);
 
 // ---------------------------------------------------------------------------
 // Zero-Dependency QR Code (Versions 1..10, EC Level L, Byte Mode) -> PNG Writer
@@ -836,8 +860,23 @@ function makeMpvClient(sock) {
         resolve({ __error: err.message });
       }
     });
+  const waitClosed = (timeoutMs = 1500) => {
+    if (closed || sock.destroyed) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const done = (v) => {
+        clearTimeout(tm);
+        sock.off('close', onClose);
+        resolve(v);
+      };
+      const onClose = () => done(true);
+      const tm = setTimeout(() => done(false), timeoutMs);
+      if (typeof tm.unref === 'function') tm.unref();
+      sock.once('close', onClose);
+    });
+  };
   return {
     send,
+    waitClosed,
     close: () => {
       failAll('closed');
       try { sock.destroy(); } catch { /* ignore */ }
@@ -947,6 +986,42 @@ async function ensureMpv(stateDir, sockPath) {
     try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch { /* ignore */ }
   }
   throw new Error('mpv 播放器未能启动，请确认本机已安装 mpv');
+}
+
+function hasFreshStartLock(lockDir) {
+  try {
+    return Date.now() - fs.statSync(lockDir).mtimeMs <= 15000;
+  } catch {
+    return false;
+  }
+}
+
+async function quitMpv(stateDir, sockPath, waitMs = 1500) {
+  stopUrlKeepalive();
+  const lockDir = path.join(stateDir, 'mpv.start.lock');
+  let sock = await connectMpv(sockPath, 300);
+  if (!sock && hasFreshStartLock(lockDir)) {
+    const deadline = Date.now() + 2000;
+    while (!sock && hasFreshStartLock(lockDir) && Date.now() < deadline) {
+      await sleep(100);
+      sock = await connectMpv(sockPath, 300);
+    }
+  }
+  if (!sock) {
+    return { ok: true, quit: true, running: false, wasRunning: false };
+  }
+  const client = makeMpvClient(sock);
+  const closed = client.waitClosed(waitMs);
+  try {
+    await client.send(['quit'], waitMs);
+    await closed;
+  } finally {
+    client.close();
+  }
+  if (process.platform !== 'win32' && fs.existsSync(sockPath)) {
+    try { fs.unlinkSync(sockPath); } catch { /* ignore */ }
+  }
+  return { ok: true, quit: true, running: false, wasRunning: true };
 }
 
 async function withMpv(stateDir, sockPath, onlyIfRunning, fn) {
@@ -1766,12 +1841,18 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
   }
 
   // ---- Authentication: SMS, Built-in QR PNG, Cookie Paste & Setup ----
+  const normalizePhone = (raw) =>
+    String(raw || '')
+      .trim()
+      .replace(/^(?:\+?86|0086)[\s-]*/, '')
+      .replace(/[\s-]+/g, '');
+
   if (cmd === 'sms-send') {
     clearAuthFromSessionJar();
-    const phone = String(rest[0] || '').trim();
+    const phone = normalizePhone(rest[0]);
     const j = await weapiPost(
       'sms/captcha/sent',
-      { cellphone: phone, ctcode: '86', secrete: 'music_user_login', source: 'webMainStation' },
+      { cellphone: phone, ctcode: '86', secrete: 'music_middleuser_pclogin' },
       ''
     );
     if (j.code !== 200) {
@@ -1781,14 +1862,22 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
   }
   if (cmd === 'sms-login') {
     clearAuthFromSessionJar();
-    const phone = String(rest[0] || '').trim();
+    const phone = normalizePhone(rest[0]);
     const captcha = String(rest[1] || '').trim();
-    const payload = { phone, countrycode: '86', captcha, rememberLogin: true };
-    let j = await weapiPost('login/cellphone', payload, '');
+    const payload = {
+      type: '1',
+      https: 'true',
+      phone,
+      countrycode: '86',
+      captcha,
+      remember: 'true',
+      secureCaptcha: '',
+    };
+    let j = await weapiPost('w/login/cellphone', payload, '');
     let gotMusicU = Boolean(j.code === 200 && j.__gotMusicU);
     if (!gotMusicU && RISK_CODES.has(Number(j.code))) {
       await weapiPost('login/cellphone/twice/used/confirm', {}, '');
-      j = await weapiPost('login/cellphone', payload, '');
+      j = await weapiPost('w/login/cellphone', payload, '');
       gotMusicU = Boolean(j.code === 200 && j.__gotMusicU);
     }
     if (!gotMusicU) {
@@ -2019,8 +2108,22 @@ async function dispatch(args, reqCookie, stateDir, downloadDir, sockPath) {
       return { ok: true };
     });
   }
+  if (cmd === 'player-quit') {
+    return serializePlayback(async () => {
+      queueGen++;
+      latestPlayGen++;
+      return quitMpv(stateDir, sockPath);
+    });
+  }
   if (cmd === 'player-ctl') {
     const sub = rest[0];
+    if (sub === 'quit') {
+      return serializePlayback(async () => {
+        queueGen++;
+        latestPlayGen++;
+        return quitMpv(stateDir, sockPath);
+      });
+    }
     const arg = rest[1];
     const onlyLive = ['pause', 'stop', 'volume', 'speed', 'af', 'shuffle', 'repeat', 'seek'].includes(sub);
     await withMpv(stateDir, sockPath, onlyLive, async (c) => {
@@ -2102,34 +2205,46 @@ function maybeExitOnDrain() {
   }
 }
 
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', (line) => {
-  if (!line.trim()) return;
-  let req;
-  try {
-    req = JSON.parse(line);
-  } catch {
-    return;
-  }
-  const id = req.id;
-  const stDir = req.stateDir || defaultStateDir;
-  const dlDir = req.downloadDir || '';
-  const sock = req.mpvSock || resolveMpvSock(stDir);
-  if (req.mpvBin && typeof req.mpvBin === 'string') mpvBinary = req.mpvBin;
-  inFlight++;
-  dispatch(Array.isArray(req.args) ? req.args : [], String(req.cookie || ''), stDir, dlDir, sock)
-    .then((data) => {
-      process.stdout.write(JSON.stringify({ id, ok: true, data }) + '\n');
+if (cliQuitMpv) {
+  quitMpv(defaultStateDir, resolveMpvSock(defaultStateDir))
+    .then((res) => {
+      process.stdout.write(JSON.stringify(res) + '\n');
+      process.exit(0);
     })
     .catch((err) => {
-      process.stdout.write(JSON.stringify({ id, ok: false, error: err?.message || String(err) }) + '\n');
-    })
-    .finally(() => {
-      inFlight--;
-      maybeExitOnDrain();
+      process.stderr.write(JSON.stringify({ ok: false, error: err?.message || String(err) }) + '\n');
+      process.exit(1);
     });
-});
-rl.on('close', () => {
-  stdinClosed = true;
-  maybeExitOnDrain();
-});
+} else {
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    let req;
+    try {
+      req = JSON.parse(line);
+    } catch {
+      return;
+    }
+    const id = req.id;
+    const stDir = req.stateDir || defaultStateDir;
+    const dlDir = req.downloadDir || '';
+    const sock = req.mpvSock || resolveMpvSock(stDir);
+    if (req.mpvBin && typeof req.mpvBin === 'string') mpvBinary = req.mpvBin;
+    inFlight++;
+    dispatch(Array.isArray(req.args) ? req.args : [], String(req.cookie || ''), stDir, dlDir, sock)
+      .then((data) => {
+        process.stdout.write(JSON.stringify({ id, ok: true, data }) + '\n');
+      })
+      .catch((err) => {
+        process.stdout.write(JSON.stringify({ id, ok: false, error: err?.message || String(err) }) + '\n');
+      })
+      .finally(() => {
+        inFlight--;
+        maybeExitOnDrain();
+      });
+  });
+  rl.on('close', () => {
+    stdinClosed = true;
+    maybeExitOnDrain();
+  });
+}

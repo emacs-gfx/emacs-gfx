@@ -57,6 +57,7 @@ make autoloads
 ## 三、常用入口与交互键位
 
 - `M-x egaf-ncm` / `M-x egaf-ncm-sidebar`：全窗桌面客户端 / 迷你播放侧栏
+- `M-x egaf-ncm-quit`（窗口内 `Q`）：停止后台 `mpv` 音乐播放并退出客户端（按 `q` 仅隐藏窗口、音乐后台继续播放）
 - `M-x egaf-ncm-dispatch`（窗口内 `?`）：全局 Magit 风格 `transient` 控制面板
 - `M-x egaf-ncm-mode-line-mode`：`mode-line` 实时曲目与同步歌词开关
 - `M-x egaf-ncm-lyrics-buffer`（窗口内 `L`）：原生 `*NetEase Lyrics*` 歌词 buffer（`RET` 按行跳播）

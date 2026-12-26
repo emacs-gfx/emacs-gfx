@@ -62,6 +62,7 @@ make autoloads
 ;; M-x egaf-ncm-dispatch       ;; Magit-style transient panel (from any buffer)
 ;; M-x egaf-ncm-mode-line-mode ;; Live clickable song + synced lyric in mode-line
 ;; M-x egaf-ncm-lyrics-buffer  ;; Native Emacs lyrics buffer (RET seeks line)
+;; M-x egaf-ncm-quit           ;; Stop background mpv playback and close client
 ```
 
 | Key (`*egaf-ncm*`) | Action |
@@ -73,7 +74,7 @@ make autoloads
 | `SPC` / `n` / `p` | Play / Pause, Next track, Previous track |
 | `[` / `]` / `-` / `=` | Seek `-5s`/`+5s` and Volume `-5%`/`+5%` |
 | `f` / `l` / `L` / `w` | Like current track / GPU vinyl lyrics / `*NetEase Lyrics*` buffer / Copy lyric |
-| `c` / `u` / `q` / `ESC` | Comments drawer / Play queue drawer / Dismiss overlay or `quit-window` |
+| `c` / `u` / `q` / `Q` / `ESC` | Comments / Play queue / Hide window (keep playing) / Quit client & stop `mpv` / Dismiss overlay |
 | `/` / `t` / `g` / `1`–`8` | Focus search / Cycle theme / Refresh catalog / Switch navigation views |
 | `C-s` / `C-SPC` / `M-w` / `C-y` / `C-x C-q` | Live search, visual select, object copy/yank, and in-GUI live visual edit |
 

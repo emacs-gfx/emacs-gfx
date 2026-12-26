@@ -40,6 +40,9 @@
 (defvar egaf-ncm-api--mpv-bin-cache nil
   "Cached resolved `mpv' binary as `(PROG . PATH)' to avoid per-RPC PATH scans.")
 
+(defvar egaf-ncm-api--mpv-active nil
+  "Non-nil after this Emacs session started or connected to an `egaf-ncm' `mpv'.")
+
 (cl-defstruct (egaf-ncm-client (:constructor egaf-ncm-client-create))
   jobs            ; list of active `egaf-process' handles
   worker-proc     ; persistent Keep-Alive `netease-worker.mjs' subprocess
@@ -548,6 +551,7 @@ Each entry is `(LINE-SEC LINE-DUR-SEC WORDS)' where WORDS is a list of
 
 (defun egaf-ncm-api--ensure-worker (client)
   "Return live persistent Keep-Alive Node worker for CLIENT, spawning if needed."
+  (setq egaf-ncm-api--mpv-active t)
   (let ((proc (egaf-ncm-client-worker-proc client)))
     (if (process-live-p proc)
         proc
@@ -2714,6 +2718,72 @@ Returns non-nil when delivered to a live `mpv' daemon, or nil to fall back."
                                         (ignore-errors (delete-process proc)))))
               t)
           (error nil))))))
+
+(defun egaf-ncm-api--mpv-socket-quit ()
+  "Send IPC `quit' directly over POSIX `mpv.sock' without spawning Node.
+Return `:sent' when `mpv' accepted quit, `:dead' when no live socket or lock
+exists, or `:fallback' when the Node CLI quit path should handle it."
+  (let* ((state-dir (egaf-ncm-api--local-dir))
+         (sock (egaf-ncm-api--mpv-sock-path))
+         (lock (expand-file-name "mpv.start.lock" state-dir)))
+    (if (not (file-exists-p sock))
+        (if (file-exists-p lock) :fallback :dead)
+      (let ((proc (condition-case nil
+                      (make-network-process :name "egaf-ncm-mpv-quit"
+                                            :family 'local
+                                            :service sock
+                                            :coding 'utf-8-unix
+                                            :noquery t
+                                            :filter #'ignore
+                                            :sentinel #'ignore)
+                    ((file-error process-error) nil))))
+        (if (null proc)
+            (if (file-exists-p lock) :fallback :dead)
+          (unwind-protect
+              (condition-case nil
+                  (progn
+                    (process-send-string proc "{\"command\":[\"quit\"]}\n")
+                    (let ((deadline (+ (float-time) 0.5)))
+                      (while (and (process-live-p proc) (< (float-time) deadline))
+                        (accept-process-output proc 0.02)))
+                    (when (file-exists-p sock)
+                      (ignore-errors (delete-file sock)))
+                    :sent)
+                ((file-error process-error) :fallback))
+            (when (process-live-p proc)
+              (ignore-errors (delete-process proc)))))))))
+
+(defun egaf-ncm-api-quit-mpv (&optional client)
+  "Synchronously stop CLIENT's worker and exit the background `mpv' daemon.
+On POSIX, sends IPC `quit' directly over `mpv.sock' without spawning Node.
+On Windows (where `mpv' listens on a named pipe) or when direct socket
+delivery needs fallback, runs `netease-worker.mjs --quit-mpv' synchronously
+without ever spawning a new `mpv' instance."
+  (when client
+    (egaf-ncm-api-cancel-all client))
+  (setq egaf-ncm-api--mpv-active nil)
+  (unless (egaf-ncm-api--mock-p)
+    (when (or (eq system-type 'windows-nt)
+              (eq (egaf-ncm-api--mpv-socket-quit) :fallback))
+      (when-let* ((node-bin (egaf-ncm-api--node-executable))
+                  (wpath (egaf-ncm-api--worker-path)))
+        (condition-case nil
+            (call-process node-bin nil nil nil
+                          wpath "--quit-mpv"
+                          "--state-dir" (egaf-ncm-api--local-dir)
+                          "--mpv-sock" (egaf-ncm-api--mpv-sock-path))
+          ((file-error process-error) nil))))))
+
+(defun egaf-ncm-api--stop-mpv-on-exit ()
+  "Exit any `egaf-ncm' background `mpv' process during `kill-emacs'."
+  (when (or egaf-ncm-api--mpv-active
+            (egaf-app-find 'egaf-ncm)
+            (egaf-app-find 'egaf-ncm-sidebar))
+    (let ((app (or (egaf-app-find 'egaf-ncm)
+                   (egaf-app-find 'egaf-ncm-sidebar))))
+      (egaf-ncm-api-quit-mpv (and app (egaf-untracked (egaf-get app :client)))))))
+
+(add-hook 'kill-emacs-hook #'egaf-ncm-api--stop-mpv-on-exit)
 
 (defun egaf-ncm-api--match-song-by-title (media-title queue)
   "Match song in QUEUE by `[#<ID>]' tag inside MPV MEDIA-TITLE, or nil."

@@ -2,8 +2,8 @@
 
 ;; Copyright (C) 2026 Kinney Zhang
 ;; Author: Kinney Zhang <kinneyzhang666@gmail.com>
-;; Version: 0.1.7
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.13") (egaf "0.1.12"))
+;; Version: 0.1.8
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.20") (egaf "0.1.15"))
 ;; Keywords: multimedia, applications, ui, egaf
 
 ;;; Commentary:
@@ -114,6 +114,10 @@
 ;; Function: egaf-ncm-pause ()
 ;; Pause NetEase playback idempotently if currently playing.
 ;;;###autoload (autoload 'egaf-ncm-pause "egaf-ncm" nil t)
+;;
+;; Function: egaf-ncm-quit ()
+;; Stop playback, exit the background `mpv' process, and close `egaf-ncm'.
+;;;###autoload (autoload 'egaf-ncm-quit "egaf-ncm" nil t)
 ;;
 ;; Function: egaf-ncm-next ()
 ;; Skip to the next NetEase track globally from any Emacs buffer.
@@ -386,8 +390,14 @@ Defaults to `emacs' (follow active Emacs theme); also supports
   (egaf-ncm-api-hydrate-local (egaf-untracked (egaf-get app :client)) app))
 
 (defun egaf-ncm--on-unmount (app)
-  "Cancel all in-flight subprocesses when APP unmounts."
-  (egaf-ncm-api-cancel-all (egaf-untracked (egaf-get app :client))))
+  "Cancel subprocesses on unmount, and exit `mpv' when no session remains."
+  (let ((cl (egaf-untracked (egaf-get app :client))))
+    (egaf-ncm-api-cancel-all cl)
+    (when (and (not (bound-and-true-p egaf-ncm--quitting))
+               (not (bound-and-true-p egaf-ncm-mode-line-mode))
+               (null (egaf-app-find 'egaf-ncm))
+               (null (egaf-app-find 'egaf-ncm-sidebar)))
+      (egaf-ncm-api-quit-mpv cl))))
 
 (defun egaf-ncm--poll (app done)
   "Visibility-aware async poller for `mpv' playback progress."

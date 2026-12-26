@@ -1126,5 +1126,129 @@ comments DOM user-name, ambient frame-0, and shuffle media-title sync."
           (when (and app (egaf-live-p app)) (egaf-unmount app))
           (when (buffer-live-p buf) (kill-buffer buf)))))))
 
+(ert-deftest egaf-ncm-test-quit-lifecycle-and-worker-ipc-sms ()
+  "Verify `egaf-ncm-quit', non-spawning `--quit-mpv' IPC, and SMS login protocol."
+  (let ((egfx-default-backend 'mock)
+        (egaf-motion-enabled nil))
+    (save-window-excursion
+      (let* ((buf (egaf-ncm))
+             (sb-buf (egaf-ncm-sidebar))
+             (app (and buf (egaf-buffer-app buf))))
+        (unwind-protect
+            (progn
+              (should (egaf-live-p app))
+              (should (buffer-live-p sb-buf))
+              (egaf-ncm-mode-line-mode 1)
+              (should egaf-ncm-mode-line-mode)
+              (let ((lbuf (egaf-ncm-lyrics-buffer)))
+                (should (buffer-live-p lbuf)))
+              (should (eq (egaf-ncm-quit) 'quit))
+              (should-not egaf-ncm-mode-line-mode)
+              (should-not (egaf-app-find 'egaf-ncm))
+              (should-not (egaf-app-find 'egaf-ncm-sidebar))
+              (should-not (get-buffer "*egaf-ncm*"))
+              (should-not (get-buffer "*egaf-ncm-sidebar*"))
+              (should-not (get-buffer "*NetEase Lyrics*")))
+          (egaf-ncm-mode-line-mode -1)
+          (dolist (b '("*NetEase Lyrics*" "*egaf-ncm-sidebar*" "*egaf-ncm*"))
+            (when (get-buffer b) (kill-buffer b)))))))
+  ;; Real Node worker `--quit-mpv' + `sms-send'/`sms-login' protocol verification.
+  (let* ((node (executable-find egaf-ncm-node-program))
+         (lib (locate-library "egaf-ncm"))
+         (worker (and lib (expand-file-name "scripts/netease-worker.mjs"
+                                            (file-name-directory (file-truename lib))))))
+    (skip-unless (and node worker (file-readable-p worker)))
+    (let* ((tmp (make-temp-file "egaf-ncm-quit-test" t))
+           (sock (expand-file-name "mpv.sock" tmp))
+           (probe (expand-file-name "probe.mjs" tmp)))
+      (unwind-protect
+          (progn
+            ;; 1. `--quit-mpv' when idle never spawns `mpv' and reports wasRunning=false.
+            (with-temp-buffer
+              (should (= 0 (call-process node nil t nil
+                                         worker "--quit-mpv"
+                                         "--state-dir" tmp "--mpv-sock" sock)))
+              (let ((res (json-parse-string (string-trim (buffer-string))
+                                            :object-type 'plist
+                                            :false-object nil)))
+                (should (eq (plist-get res :quit) t))
+                (should-not (plist-get res :wasRunning))))
+            ;; 2. Live IPC socket server receives `["quit"]' and exits cleanly; SMS uses `music_middleuser_pclogin'.
+            (with-temp-file probe
+              (insert
+               "import net from 'node:net';\n"
+               "import http from 'node:http';\n"
+               "import { execFile, spawn } from 'node:child_process';\n"
+               "import { promisify } from 'node:util';\n"
+               "const execFileAsync = promisify(execFile);\n"
+               (format "const worker = %s;\n" (prin1-to-string worker))
+               (format "const stateDir = %s;\n" (prin1-to-string tmp))
+               (format "const sockPath = %s;\n" (prin1-to-string sock))
+               "let gotQuit = false;\n"
+               "const ipc = net.createServer((c) => {\n"
+               "  c.on('data', (d) => {\n"
+               "    for (const ln of d.toString().split('\\n').filter(Boolean)) {\n"
+               "      const msg = JSON.parse(ln);\n"
+               "      if (Array.isArray(msg.command) && msg.command[0] === 'quit') {\n"
+               "        gotQuit = true;\n"
+               "        c.write(JSON.stringify({ request_id: msg.request_id, error: 'success', data: null }) + '\\n');\n"
+               "        c.end();\n"
+               "        ipc.close();\n"
+               "      }\n"
+               "    }\n"
+               "  });\n"
+               "});\n"
+               "await new Promise((r) => ipc.listen(sockPath, r));\n"
+               "const { stdout } = await execFileAsync(process.execPath, [worker, '--quit-mpv', '--state-dir', stateDir, '--mpv-sock', sockPath]);\n"
+               "const out = JSON.parse(stdout.trim());\n"
+               "if (!gotQuit || !out.wasRunning) process.exit(2);\n"
+               "const seen = [];\n"
+               "const api = http.createServer((req, res) => {\n"
+               "  req.resume();\n"
+               "  req.on('end', () => {\n"
+               "    seen.push({ url: req.url, cookie: req.headers.cookie || '' });\n"
+               "    if (req.url.startsWith('/weapi/sms/captcha/sent')) {\n"
+               "      res.setHeader('Set-Cookie', ['NCM_STEP1=ok; Path=/']);\n"
+               "      res.end(JSON.stringify({ code: 200, data: true }));\n"
+               "    } else if (req.url.startsWith('/weapi/w/login/cellphone')) {\n"
+               "      res.setHeader('Set-Cookie', ['MUSIC_U=valid_u_token_123456; Path=/']);\n"
+               "      res.end(JSON.stringify({ code: 200 }));\n"
+               "    } else {\n"
+               "      res.end(JSON.stringify({ code: 404 }));\n"
+               "    }\n"
+               "  });\n"
+               "});\n"
+               "await new Promise((r) => api.listen(0, '127.0.0.1', r));\n"
+               "const port = api.address().port;\n"
+               "const child = spawn(process.execPath, [worker, '--state-dir', stateDir], {\n"
+               "  env: { ...process.env, NETEASE_API_BASE_URL: `http://127.0.0.1:${port}` },\n"
+               "  stdio: ['pipe', 'pipe', 'ignore'],\n"
+               "});\n"
+               "const replies = [];\n"
+               "let buf = '';\n"
+               "child.stdout.on('data', (d) => {\n"
+               "  buf += d.toString();\n"
+               "  let nl;\n"
+               "  while ((nl = buf.indexOf('\\n')) >= 0) {\n"
+               "    replies.push(JSON.parse(buf.slice(0, nl)));\n"
+               "    buf = buf.slice(nl + 1);\n"
+               "  }\n"
+               "});\n"
+               "child.stdin.write(JSON.stringify({ id: 1, args: ['sms-send', '+86 138-0000-0000'], cookie: 'MUSIC_U=stale_old_token; __csrf=stale' }) + '\\n');\n"
+               "while (replies.length < 1) await new Promise((r) => setTimeout(r, 20));\n"
+               "child.stdin.write(JSON.stringify({ id: 2, args: ['sms-login', '13800000000', '012345'] }) + '\\n');\n"
+               "while (replies.length < 2) await new Promise((r) => setTimeout(r, 20));\n"
+               "child.stdin.end();\n"
+               "api.close();\n"
+               "if (!replies[0].ok || !replies[1].ok) process.exit(3);\n"
+               "if (seen[0].cookie.includes('stale') || !seen[0].cookie.includes('WNMCID=')) process.exit(4);\n"
+               "if (!seen[1].url.startsWith('/weapi/w/login/cellphone') || !seen[1].cookie.includes('NCM_STEP1=ok')) process.exit(5);\n"
+               "console.log('ALL_OK');\n"))
+            (unless (eq system-type 'windows-nt)
+              (with-temp-buffer
+                (should (= 0 (call-process node nil t nil probe)))
+                (should (string-search "ALL_OK" (buffer-string))))))
+        (delete-directory tmp t)))))
+
 (provide 'egaf-ncm-tests)
 ;;; egaf-ncm-tests.el ends here

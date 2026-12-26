@@ -43,11 +43,15 @@
   "Cached propertized mode-line string rendered by `egaf-ncm-mode-line-mode'.")
 (put 'egaf-ncm--mode-line-string 'risky-local-variable t)
 
+(defvar egaf-ncm--quitting nil
+  "Non-nil while `egaf-ncm-quit' is tearing down all client buffers and `mpv'.")
+
 (defvar-keymap egaf-ncm-map
   :doc "User-customizable sparse keymap for `egaf-ncm' buffers.
 Bindings added here via `keymap-set' take precedence over built-in shortcuts."
   "?" #'egaf-ncm-dispatch
   "L" #'egaf-ncm-lyrics-buffer
+  "Q" #'egaf-ncm-quit
   "w" #'egaf-ncm-copy-lyric
   "f" #'egaf-ncm-like-current)
 
@@ -268,6 +272,36 @@ Automatically starts a zero-window headless `egaf-ncm' session if needed."
         (egaf-ncm-api-toggle-play cl app)
       (egaf-ncm-api--mpv-send ["set_property" "pause" t]))
     'paused))
+
+(defun egaf-ncm-quit ()
+  "Stop playback, exit the background `mpv' process, and close `egaf-ncm'."
+  (interactive)
+  (let ((egaf-ncm--quitting t)
+        (clients nil))
+    (when (bound-and-true-p egaf-ncm-mode-line-mode)
+      (egaf-ncm-mode-line-mode -1))
+    (when-let* ((lbuf (get-buffer "*NetEase Lyrics*")))
+      (when (buffer-live-p lbuf)
+        (kill-buffer lbuf)))
+    (dolist (name '(egaf-ncm-sidebar egaf-ncm))
+      (when-let* ((app (egaf-app-find name)))
+        (when-let* ((cl (egaf-ncm--client app)))
+          (push cl clients))
+        (let ((buf (egaf-app-buffer app)))
+          (egaf-unmount app)
+          (when (and buf (buffer-live-p buf))
+            (kill-buffer buf)))))
+    (dolist (bname '("*egaf-ncm-sidebar*" "*egaf-ncm*"))
+      (when-let* ((buf (get-buffer bname)))
+        (when (buffer-live-p buf)
+          (kill-buffer buf))))
+    (if clients
+        (progn
+          (dolist (cl (cdr clients))
+            (egaf-ncm-api-cancel-all cl))
+          (egaf-ncm-api-quit-mpv (car clients)))
+      (egaf-ncm-api-quit-mpv nil))
+    'quit))
 
 (defun egaf-ncm-next ()
   "Skip to the next track globally from any Emacs buffer."
@@ -906,7 +940,10 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
          :doc "复制当前句或整首歌词到 kill-ring")
    (list :lyrics-buffer
          (lambda (_a) (egaf-ncm-lyrics-buffer))
-         :doc "在 Emacs 原生 `*NetEase Lyrics*' Buffer 中打开可点击跳播歌词")))
+         :doc "在 Emacs 原生 `*NetEase Lyrics*' Buffer 中打开可点击跳播歌词")
+   (list :quit
+         (lambda (_a) (egaf-ncm-quit))
+         :doc "退出客户端并停止后台 mpv 播放" :keys "Q")))
 
 (defun egaf-ncm--queries ()
   "Return declarative domain `:queries' table for `egaf-ncm'."
@@ -981,7 +1018,8 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
     ("u" "播放队列抽屉"     :action :toggle-queue)
     ("1" "推荐首页"         :action :goto :args (home))
     ("2" "精选广场 / 排行"  :action :goto :args (featured))
-    ("3" "播客电台"         :action :goto :args (podcast)))
+    ("3" "播客电台"         :action :goto :args (podcast))
+    ("x" "退出客户端 (停音乐)" #'egaf-ncm-quit))
    ("Emacs 生态"
     ("E" "原位可视化编辑 (C-x C-q)" #'egaf-dom-toggle-edit)
     ("G" "跳转列表区块 (C-c C-j)"   #'egaf-dom-goto-collection)
