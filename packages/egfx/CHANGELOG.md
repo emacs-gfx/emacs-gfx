@@ -2,6 +2,12 @@
 
 All notable changes to `egfx` are documented in this file.
 
+## [0.2.23] - 2026-12-26
+
+### Fixed
+
+- **macOS `EmacsView` IME post-commit `processingCompose` flag & Emacs prefix chords**: Hook `EmacsView` `-keyDown:` alongside `NSTextInputClient` callbacks in `native/core/egfx_host_macos.m` to clear stale `processingCompose` state whenever `hasMarkedText` is `NO` and discard lingering post-commit IME association marked ranges (such as DoubaoIme `SuperAssociation`) on core Emacs prefix chords (`C-c`, `C-x`, `M-x`, `Cmd+...`) so the first `C-c` after CJK input is delivered directly to Emacs instead of being swallowed by `interpretKeyEvents:`.
+
 ## [0.2.22] - 2026-12-26
 
 ### Fixed

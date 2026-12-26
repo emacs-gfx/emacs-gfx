@@ -4,6 +4,12 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.24] - 2026-12-26
+
+### Fixed
+
+- **Unified `C-c '` Edit with Emacs across focused macOS `WKWebView` DOM inputs, Shadow DOM & EGAF shell bars**: Bind `C-c '` (alongside `e` and `C-c C-e`) to `egfx-browser-edit-field` in default and Vimium keymaps, hand `C-c` back from focused `EgfxWKWebView` (`performKeyEquivalent:` / `keyDown:`) to `EmacsView` without blurring `document.activeElement`, walk Shadow DOM `activeElement` (`deepActive` + `isConnected`) in `egfx-browser-edit-field`, and forward `C-c '` across the EGAF inline URL bar (`<f6>`), Omni Hub (`s-k`), Find Bar (`/`), and Command Palette search (`?`).
+
 ## [0.8.22] - 2026-12-26
 
 ### Added
