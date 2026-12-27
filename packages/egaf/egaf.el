@@ -4,10 +4,10 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.1.20
+;; Version: 0.1.21
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: gui, graphics, gpu, framework, tools
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.27"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.28"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -1495,13 +1495,53 @@
                             (file-directory-p sub)
                             (or (file-exists-p (expand-file-name "egaf.el" dir))
                                 (file-exists-p (expand-file-name "egaf.elc" dir))))
-                   (throw 'found sub))))))))
+                   (throw 'found sub)))))))
+        (mods '(egaf-signal egaf-store egaf-async egaf-animation egaf-theme
+                egaf-css-selector egaf-css-cascade egaf-css egaf-style
+                egaf-node egaf-component egaf-layout egaf-motion egaf-scene
+                egaf-runtime egaf-popup egaf-headless
+                egaf-ui-controls egaf-ui-data egaf-ui-overlays egaf-ui
+                egaf-dom egaf-emacs egaf-bench egaf-scaffold egaf-gallery)))
     (when lisp-dir
-      (add-to-list 'load-path lisp-dir)))
-  ;; Invalidate stale Emacs 31 `load-path-filter-cache-directory-files' caches
-  ;; so newly added sibling `lisp/*.el' modules always resolve cleanly.
-  (when (bound-and-true-p load-path-filter--cache)
-    (set 'load-path-filter--cache nil)))
+      (add-to-list 'load-path lisp-dir))
+    ;; Invalidate stale Emacs 31 `load-path-filter-cache-directory-files' caches
+    ;; so newly added sibling `lisp/*.el' modules always resolve cleanly.
+    (when (bound-and-true-p load-path-filter--cache)
+      (set 'load-path-filter--cache nil))
+    ;; During live in-session upgrades (`package-upgrade', `egfx-install-update'),
+    ;; `byte-recompile-directory' compiles `egaf.el' before `lisp/*.el'.  When an
+    ;; older `egaf' is already loaded, scrub stale `cl-defstruct' slot inliners
+    ;; (including retired slots such as `egaf-app-effective-scale') and load the
+    ;; new `lisp/*.el' sources in dependency order so every `.elc' in `egaf' and
+    ;; downstream packages compiles against the new struct layouts and macros.
+    (when (and lisp-dir
+               (bound-and-true-p byte-compile-current-file)
+               (catch 'stale
+                 (dolist (m mods)
+                   (when (featurep m)
+                     (let ((loaded (catch 'lh
+                                     (dolist (e load-history)
+                                       (when (member (cons 'provide m) (cdr e))
+                                         (throw 'lh (car e)))))))
+                       (when (or (not (stringp loaded))
+                                 (not (file-equal-p (file-name-directory loaded)
+                                                    lisp-dir)))
+                         (throw 'stale t)))))))
+      (require 'egfx)
+      (mapatoms
+       (lambda (sym)
+         (let ((cm (get sym 'compiler-macro)))
+           (when (and (symbolp cm)
+                      (string-prefix-p "egaf-" (symbol-name sym))
+                      (string-suffix-p "--inliner" (symbol-name cm)))
+             (put sym 'compiler-macro nil)
+             (put sym 'byte-optimizer nil)
+             (put sym 'side-effect-free nil)
+             (put sym 'document-generalized-variable nil)))))
+      (dolist (m mods)
+        (let ((src (expand-file-name (concat (symbol-name m) ".el") lisp-dir)))
+          (when (file-exists-p src)
+            (load src nil t t)))))))
 
 (require 'egfx)
 (require 'egaf-signal)

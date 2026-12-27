@@ -3,10 +3,10 @@
 ;; Copyright (C) 2026 Kinney Zhang
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.1.2
+;; Version: 0.1.3
 ;; URL: https://github.com/emacs-gfx/evoke
 ;; Keywords: convenience, matching, tools, gui
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.24") (egaf "0.1.18"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.28") (egaf "0.1.21"))
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;;; Commentary:
@@ -296,11 +296,47 @@
                             (file-directory-p sub)
                             (or (file-exists-p (expand-file-name "evoke.el" dir))
                                 (file-exists-p (expand-file-name "evoke.elc" dir))))
-                   (throw 'found sub))))))))
+                   (throw 'found sub)))))))
+        (mods '(evoke-core evoke-match evoke-session evoke-preview
+                evoke-actions evoke-sources evoke-ui evoke-input
+                evoke-completing evoke-act)))
     (when lisp-dir
-      (add-to-list 'load-path lisp-dir)))
-  (when (bound-and-true-p load-path-filter--cache)
-    (set 'load-path-filter--cache nil)))
+      (add-to-list 'load-path lisp-dir))
+    (when (bound-and-true-p load-path-filter--cache)
+      (set 'load-path-filter--cache nil))
+    ;; During live in-session upgrades, scrub stale `evoke-*' `cl-defstruct'
+    ;; slot inliners and reload the new `lisp/*.el' sources in dependency order
+    ;; before `lisp/*.el' byte-compiles.
+    (when (and lisp-dir
+               (bound-and-true-p byte-compile-current-file)
+               (catch 'stale
+                 (dolist (m mods)
+                   (when (featurep m)
+                     (let ((loaded (catch 'lh
+                                     (dolist (e load-history)
+                                       (when (member (cons 'provide m) (cdr e))
+                                         (throw 'lh (car e)))))))
+                       (when (or (not (stringp loaded))
+                                 (not (file-equal-p (file-name-directory loaded)
+                                                    lisp-dir)))
+                         (throw 'stale t)))))))
+      (require 'cl-lib)
+      (require 'egfx)
+      (require 'egaf)
+      (mapatoms
+       (lambda (sym)
+         (let ((cm (get sym 'compiler-macro)))
+           (when (and (symbolp cm)
+                      (string-prefix-p "evoke-" (symbol-name sym))
+                      (string-suffix-p "--inliner" (symbol-name cm)))
+             (put sym 'compiler-macro nil)
+             (put sym 'byte-optimizer nil)
+             (put sym 'side-effect-free nil)
+             (put sym 'document-generalized-variable nil)))))
+      (dolist (m mods)
+        (let ((src (expand-file-name (concat (symbol-name m) ".el") lisp-dir)))
+          (when (file-exists-p src)
+            (load src nil t t)))))))
 
 (require 'cl-lib)
 (require 'egfx)

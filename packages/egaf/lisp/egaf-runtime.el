@@ -173,6 +173,17 @@
   on-key
   (inline nil))
 
+(eval-and-compile
+  ;; Clear retired `cl-defstruct' slot inliners from `egaf <= 0.1.17' so
+  ;; compiling or loading `egaf-runtime.el' in a live Emacs never expands
+  ;; `egaf-app-effective-scale' into slot 78 (`egaf-app-width') or
+  ;; `egaf-app-ui-scale' into slot 77 (`egaf-app-render-count').
+  (dolist (sym '(egaf-app-effective-scale egaf-app-ui-scale))
+    (put sym 'compiler-macro nil)
+    (put sym 'byte-optimizer nil)
+    (put sym 'side-effect-free nil)
+    (put sym 'document-generalized-variable nil)))
+
 (defvar-local egaf--buffer-app nil
   "Active `egaf-app' mounted in the current buffer.")
 

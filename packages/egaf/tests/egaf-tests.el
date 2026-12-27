@@ -4442,5 +4442,107 @@ avoidance, and `egaf-ui-fold-strip' / `egaf-ui-search-bar :submit-label' /
       (when (and app (egaf-live-p app)) (egaf-unmount app))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+(ert-deftest egaf-test-live-upgrade-clears-stale-struct-inliners ()
+  "Live in-session upgrade from legacy `egaf-app' slot layout must not poison `.elc'."
+  (let* ((egfx-dir (file-name-directory (file-truename (locate-library "egfx"))))
+         (egaf-dir (file-name-directory (file-truename (locate-library "egaf"))))
+         (emacs-bin (expand-file-name invocation-name invocation-directory))
+         (tmp (make-temp-file "egaf-live-upg-" t))
+         (old-dir (expand-file-name "old" tmp))
+         (old-lisp (expand-file-name "lisp" old-dir))
+         (new-dir (expand-file-name "new-egaf" tmp))
+         (new-lisp (expand-file-name "lisp" new-dir))
+         (consumer-el (expand-file-name "consumer.el" tmp)))
+    (unwind-protect
+        (progn
+          (make-directory old-lisp t)
+          (make-directory new-lisp t)
+          ;; Copy current `egaf.el' and `lisp/*.el' sources (without `.elc').
+          (copy-file (expand-file-name "egaf.el" egaf-dir)
+                     (expand-file-name "egaf.el" new-dir))
+          (dolist (f (directory-files (expand-file-name "lisp" egaf-dir) t "\\.el\\'"))
+            (copy-file f (expand-file-name (file-name-nondirectory f) new-lisp)))
+          ;; Create a legacy `egaf <= 0.1.17' `egaf-runtime.el' where
+          ;; `effective-scale' is a cl-defstruct slot at offset 78 (colliding
+          ;; with current `width') and `dom' is at offset 79 (colliding with `height').
+          (with-temp-file (expand-file-name "egaf-runtime.el" old-lisp)
+            (insert ";;; -*- lexical-binding: t; -*-\n"
+                    "(require 'cl-lib)\n"
+                    "(cl-defstruct (egaf-app (:constructor egaf-old-make) (:copier nil))\n")
+            (dotimes (i 74)
+              (insert (format "  s%d\n" (1+ i))))
+            (insert "  (width 1000.0)\n"
+                    "  (height 680.0)\n"
+                    "  (ui-scale 'inherit)\n"
+                    "  (effective-scale 1.0)\n"
+                    "  dom)\n"
+                    "(provide 'egaf-runtime)\n"))
+          (with-temp-file consumer-el
+            (insert ";;; -*- lexical-binding: t; -*-\n"
+                    "(require 'egaf)\n"
+                    "(defun egaf-upg-consumer-scale (app)\n"
+                    "  (egaf-app-effective-scale app))\n"
+                    "(provide 'egaf-upg-consumer)\n"))
+          ;; Step 1: Load legacy `egaf-runtime' in live Emacs, then compile new
+          ;; `egaf' and downstream consumer in the same session.
+          (let* ((compile-code
+                  (format
+                   "(progn
+                      (add-to-list 'load-path %S)
+                      (add-to-list 'load-path %S)
+                      (add-to-list 'load-path %S)
+                      (require 'egaf-runtime)
+                      (unless (get 'egaf-app-effective-scale 'compiler-macro)
+                        (error \"Legacy compiler-macro missing\"))
+                      (add-to-list 'load-path %S)
+                      (add-to-list 'load-path %S)
+                      (byte-recompile-directory %S 0 t)
+                      (byte-compile-file %S))"
+                   egfx-dir (expand-file-name "lisp" egfx-dir) old-lisp
+                   new-dir new-lisp new-dir consumer-el))
+                 (status1 (call-process emacs-bin nil nil nil "-Q" "--batch"
+                                        "--eval" compile-code)))
+            (should (= status1 0)))
+          ;; Step 2: Simulate restarting Emacs and loading ONLY compiled `.elc'.
+          (let* ((verify-code
+                  (format
+                   "(progn
+                      (add-to-list 'load-path %S)
+                      (add-to-list 'load-path %S)
+                      (add-to-list 'load-path %S)
+                      (add-to-list 'load-path %S)
+                      (load %S nil t)
+                      (load %S nil t)
+                      (let* ((buf (generate-new-buffer \" *egaf-upg-test*\"))
+                             (app (egaf-mount
+                                   :name 'egaf-upg-test :buffer buf :headless t
+                                   :width 768.0 :height 476.0
+                                   :render (lambda (_a _s _w _h)
+                                             (egaf-vstack :id 'root
+                                               (egaf-text \"ok\"))))))
+                        (unwind-protect
+                            (prin1 (list :scale (egaf-app-effective-scale app)
+                                         :consumer (egaf-upg-consumer-scale app)
+                                         :cmacro (get 'egaf-app-effective-scale 'compiler-macro)
+                                         :stats (plist-get (egaf-app-stats app) :live)
+                                         :rect (consp (egaf-layout-rect app 'root))))
+                          (egaf-unmount app)
+                          (kill-buffer buf))))"
+                   egfx-dir (expand-file-name "lisp" egfx-dir)
+                   new-dir new-lisp
+                   (expand-file-name "egaf.elc" new-dir)
+                   (concat consumer-el "c")))
+                 (out (with-output-to-string
+                        (let ((rc (call-process emacs-bin nil standard-output nil
+                                                "-Q" "--batch" "--eval" verify-code)))
+                          (should (= rc 0)))))
+                 (res (read out)))
+            (should (= (plist-get res :scale) 1.0))
+            (should (= (plist-get res :consumer) 1.0))
+            (should (null (plist-get res :cmacro)))
+            (should (eq (plist-get res :stats) t))
+            (should (eq (plist-get res :rect) t))))
+      (ignore-errors (delete-directory tmp t)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

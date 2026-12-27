@@ -4,7 +4,7 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.2.27
+;; Version: 0.2.28
 ;; URL: https://github.com/emacs-gfx/egfx
 ;; Keywords: multimedia, graphics, gpu, tools
 ;; Package-Requires: ((emacs "29.1"))
@@ -326,9 +326,44 @@
                             (file-directory-p sub)
                             (or (file-exists-p (expand-file-name "egfx.el" dir))
                                 (file-exists-p (expand-file-name "egfx.elc" dir))))
-                   (throw 'found sub))))))))
+                   (throw 'found sub)))))))
+        (mods '(egfx-core egfx-anchor egfx-fallback egfx-occlusion
+                egfx-input egfx-sync egfx-surface egfx-2d
+                egfx-canvas egfx-scene egfx-install)))
     (when lisp-dir
-      (add-to-list 'load-path lisp-dir))))
+      (add-to-list 'load-path lisp-dir))
+    (when (bound-and-true-p load-path-filter--cache)
+      (set 'load-path-filter--cache nil))
+    ;; During live in-session upgrades (`package-upgrade', `egfx-install-update'),
+    ;; scrub stale `egfx-*' `cl-defstruct' slot inliners and reload the new
+    ;; `lisp/*.el' sources in dependency order before `lisp/*.el' byte-compiles.
+    (when (and lisp-dir
+               (bound-and-true-p byte-compile-current-file)
+               (catch 'stale
+                 (dolist (m mods)
+                   (when (featurep m)
+                     (let ((loaded (catch 'lh
+                                     (dolist (e load-history)
+                                       (when (member (cons 'provide m) (cdr e))
+                                         (throw 'lh (car e)))))))
+                       (when (or (not (stringp loaded))
+                                 (not (file-equal-p (file-name-directory loaded)
+                                                    lisp-dir)))
+                         (throw 'stale t)))))))
+      (mapatoms
+       (lambda (sym)
+         (let ((cm (get sym 'compiler-macro)))
+           (when (and (symbolp cm)
+                      (string-prefix-p "egfx-" (symbol-name sym))
+                      (string-suffix-p "--inliner" (symbol-name cm)))
+             (put sym 'compiler-macro nil)
+             (put sym 'byte-optimizer nil)
+             (put sym 'side-effect-free nil)
+             (put sym 'document-generalized-variable nil)))))
+      (dolist (m mods)
+        (let ((src (expand-file-name (concat (symbol-name m) ".el") lisp-dir)))
+          (when (file-exists-p src)
+            (load src nil t t)))))))
 
 (defvar package-archives)
 
