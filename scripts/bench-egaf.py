@@ -6,7 +6,7 @@ Examples:
   python3 scripts/bench-egaf.py --server egaf-perf
 
   # Benchmark specific apps and save Markdown + JSON report:
-  python3 scripts/bench-egaf.py --server egaf-perf --apps egaf-monitor egaf-ncm egaf-xyz --out /tmp/bench.md
+  python3 scripts/bench-egaf.py --server egaf-perf --apps egaf-monitor egaf-ncm egaf-xyz egaf-market --out /tmp/bench.md
 
   # Quick headless batch regression check (mock backend, zero GUI):
   python3 scripts/bench-egaf.py --headless
@@ -23,14 +23,26 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+def _is_egaf_app_dir(p: Path) -> bool:
+    if not p.is_dir() or p.name.startswith("egfx-"):
+        return False
+    entry = p / f"{p.name}.el"
+    if not entry.is_file():
+        return False
+    if p.name.startswith("egaf-"):
+        return True
+    try:
+        head = entry.read_text(encoding="utf-8", errors="ignore")[:2048]
+    except OSError:
+        return False
+    return "(egaf " in head
+
+
 def discover_app_dirs() -> list[Path]:
     apps_dir = ROOT / "apps"
     if not apps_dir.is_dir():
         return []
-    return sorted(
-        p for p in apps_dir.iterdir()
-        if p.is_dir() and p.name.startswith("egaf-") and (p / f"{p.name}.el").is_file()
-    )
+    return sorted(p for p in apps_dir.iterdir() if _is_egaf_app_dir(p))
 
 
 _BASE_PKGS = [

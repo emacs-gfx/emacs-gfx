@@ -114,6 +114,7 @@
       (string-prefix-p "egaf-ncm" name)
       (string-prefix-p "egaf-xyz" name)
       (string-prefix-p "egaf-market" name)
+      (string-prefix-p "egaf-telegram" name)
       (string-prefix-p "egaf-mesh" name)
       (string-prefix-p "egaf-notes" name)
       (string-prefix-p "egaf-sample" name)
@@ -204,10 +205,28 @@
       (error "%s: `:shortcuts' hijacks native Emacs key `%s' (use `:on-escape' for `q' or non-motion keys like `['/`]')"
              label k))))
 
+(defun egaf-doccheck--egaf-app-dirs (root)
+  "Return sorted `apps/*' directories in ROOT whose entry declares `egaf'."
+  (let ((out nil))
+    (dolist (dir (file-expand-wildcards (expand-file-name "apps/*" root)))
+      (when (file-directory-p dir)
+        (let* ((slug (file-name-nondirectory (directory-file-name dir)))
+               (entry (expand-file-name (concat slug ".el") dir)))
+          (when (and (not (string-prefix-p "egfx-" slug))
+                     (file-readable-p entry))
+            (with-temp-buffer
+              (insert-file-contents entry nil 0 2048)
+              (goto-char (point-min))
+              (when (or (string-prefix-p "egaf-" slug)
+                        (re-search-forward "Package-Requires:.*(\\s-*egaf\\b" nil t))
+                (push dir out)))))))
+    (sort out #'string<)))
+
 (defun egaf-doccheck--check-app-shortcuts (root)
-  "Scan all `apps/egaf-*/*.el' `:shortcuts' definitions for reserved Emacs keys."
+  "Scan all EGAF `apps/*/*.el' `:shortcuts' definitions for reserved Emacs keys."
   (let ((checked 0))
-    (dolist (file (file-expand-wildcards (expand-file-name "apps/egaf-*/*.el" root)))
+    (dolist (dir (egaf-doccheck--egaf-app-dirs root))
+      (dolist (file (file-expand-wildcards (expand-file-name "*.el" dir)))
       (with-temp-buffer
         (insert-file-contents file)
         (goto-char (point-min))
@@ -235,7 +254,7 @@
                                 val)))
                     (egaf-doccheck--check-shortcuts-form
                      src (format "%s (%s)" (file-name-nondirectory file) (cadr app-form)))))
-                (setq p (cddr p))))))))
+                (setq p (cddr p)))))))))
     checked))
 
 (defun egaf-doccheck--form-clears-mode-line-p (form)
@@ -268,8 +287,10 @@
 (defun egaf-doccheck--check-app-mode-lines (root)
   "Enforce that all EGAF applications preserve Emacs `mode-line-format'."
   (let ((sources (append
-                  (file-expand-wildcards (expand-file-name "apps/egaf-*/*.el" root))
-                  (file-expand-wildcards (expand-file-name "apps/egaf-*/lisp/*.el" root))
+                  (cl-loop for dir in (egaf-doccheck--egaf-app-dirs root)
+                           append (append
+                                   (file-expand-wildcards (expand-file-name "*.el" dir))
+                                   (file-expand-wildcards (expand-file-name "lisp/*.el" dir))))
                   (file-expand-wildcards (expand-file-name "games/egfx-arcade/*.el" root))
                   (file-expand-wildcards (expand-file-name "games/egfx-arcade/lisp/*.el" root))))
         (checked-files 0))
@@ -431,21 +452,18 @@
     (length blocks)))
 
 (let* ((root (egaf-doccheck--repo-root))
+       (app-dirs (egaf-doccheck--egaf-app-dirs root))
        (_ (dolist (dir (append (file-expand-wildcards (expand-file-name "packages/*" root))
-                               (file-expand-wildcards (expand-file-name "apps/egaf-*" root))))
+                               app-dirs))
             (when (file-directory-p dir)
               (add-to-list 'load-path dir))))
        (egaf-entry (expand-file-name "packages/egaf/egaf.el" root))
        (pub-tbl (egaf-doccheck--public-symbols egaf-entry))
        (guide-md (expand-file-name "docs/building-egaf-apps.md" root))
        (egaf-md (expand-file-name "packages/egaf/README.md" root))
-       (mon-md (expand-file-name "apps/egaf-monitor/README.md" root))
-       (ncm-md (expand-file-name "apps/egaf-ncm/README.md" root))
-       (xyz-md (expand-file-name "apps/egaf-xyz/README.md" root))
-       (mkt-md (expand-file-name "apps/egaf-market/README.md" root))
-       (mesh-md (expand-file-name "apps/egaf-mesh/README.md" root))
+       (app-mds (mapcar (lambda (d) (expand-file-name "README.md" d)) app-dirs))
        (doc-files (cl-remove-if-not #'file-readable-p
-                                    (list guide-md egaf-md mon-md ncm-md xyz-md mkt-md mesh-md)))
+                                    (append (list guide-md egaf-md) app-mds)))
        (total-blocks 0))
   (let ((app-count (egaf-doccheck--check-app-shortcuts root))
         (ml-files (egaf-doccheck--check-app-mode-lines root)))
