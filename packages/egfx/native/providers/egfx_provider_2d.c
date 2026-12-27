@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #define D2_ATLAS_SIZE           2048
 #define D2_ATLAS_HASH_CAP       4096
@@ -104,6 +105,7 @@ typedef struct {
 	int src_h;
 	int64_t mtime_sec;
 	int64_t file_size;
+	int64_t last_stat_sec;
 	uint32_t tex;
 	uint64_t lru_tick;
 	uint64_t last_frame;
@@ -882,14 +884,9 @@ d2_get_image_tex (d2_state_t *st, const d2_image_t *img)
 	if (img->is_rgba && (!img->rgba || img->src_w <= 0 || img->src_h <= 0)) return NULL;
 
 	int blur_q = img->blur >= 0.5f ? (int) lroundf(fminf(img->blur, 120.0f)) : 0;
+	int64_t now_sec = (int64_t) time(NULL);
 	int64_t cur_mtime = 0, cur_fsize = 0;
-	if (!img->is_rgba && img->path) {
-		struct stat sb;
-		if (stat(img->path, &sb) == 0) {
-			cur_mtime = (int64_t) sb.st_mtime;
-			cur_fsize = (int64_t) sb.st_size;
-		}
-	}
+	bool did_stat = false;
 
 	st->img_cache_clock++;
 	int victim = -1;
@@ -899,11 +896,27 @@ d2_get_image_tex (d2_state_t *st, const d2_image_t *img)
 		if (e->used) {
 			bool hit = false;
 			if (e->is_rgba == img->is_rgba && e->blur_q == blur_q && e->hash == img->hash) {
-				if (img->is_rgba)
+				if (img->is_rgba) {
 					hit = (e->src_w == img->src_w && e->src_h == img->src_h);
-				else
-					hit = (e->path && strcmp(e->path, img->path) == 0
-					       && e->mtime_sec == cur_mtime && e->file_size == cur_fsize);
+				} else if (e->path && strcmp(e->path, img->path) == 0) {
+					if ((now_sec - e->last_stat_sec) >= 0 &&
+					    (now_sec - e->last_stat_sec) < 2) {
+						hit = true;
+					} else {
+						if (!did_stat) {
+							struct stat sb;
+							if (stat(img->path, &sb) == 0) {
+								cur_mtime = (int64_t) sb.st_mtime;
+								cur_fsize = (int64_t) sb.st_size;
+							}
+							did_stat = true;
+						}
+						if (e->mtime_sec == cur_mtime && e->file_size == cur_fsize) {
+							e->last_stat_sec = now_sec;
+							hit = true;
+						}
+					}
+				}
 			}
 			if (hit) {
 				e->lru_tick = st->img_cache_clock;
@@ -922,6 +935,14 @@ d2_get_image_tex (d2_state_t *st, const d2_image_t *img)
 	}
 	if (victim < 0)
 		return NULL;
+
+	if (!did_stat && !img->is_rgba && img->path) {
+		struct stat sb;
+		if (stat(img->path, &sb) == 0) {
+			cur_mtime = (int64_t) sb.st_mtime;
+			cur_fsize = (int64_t) sb.st_size;
+		}
+	}
 
 	uint8_t *decoded = NULL;
 	const uint8_t *pixels = NULL;
@@ -974,6 +995,7 @@ d2_get_image_tex (d2_state_t *st, const d2_image_t *img)
 	slot->src_h = ih;
 	slot->mtime_sec = cur_mtime;
 	slot->file_size = cur_fsize;
+	slot->last_stat_sec = now_sec;
 	if (!img->is_rgba && img->path) {
 		size_t plen = strlen(img->path);
 		slot->path = malloc(plen + 1);

@@ -431,10 +431,23 @@ even on pre-0.2.14 `egfx-core.dll' binaries whose `GetClientRect' returned 0x0."
 (defconst egfx--unibyte-hi-re (unibyte-string ?\[ #x80 ?- #xff ?\])
   "Regexp matching any non-ASCII byte (`0x80..0xFF') in a unibyte string.")
 
+(defconst egfx--surrogate-char-re "[\xd800-\xdfff]"
+  "Regexp matching UTF-16 surrogate codepoints (`#xD800..#xDFFF').
+Kept to 2,048 codepoints so Emacs `search.c' compiles it in microseconds even
+when the 20-slot regexp cache turns over.")
+
 (defconst egfx--non-utf8-char-re "[^\x00-\xd7ff\xe000-\x10ffff]"
   "Regexp matching Emacs chars rejected or shrunk by UTF-8 FFI encoding.
-Covers UTF-16 surrogates (`#xD800..#xDFFF'), extended non-Unicode chars
-\(`#x110000..#x3FFF7F'), and raw eight-bit bytes (`#x3FFF80..#x3FFFFF').")
+Used only on the slow replacement path after `egfx--has-non-utf8-char-p' hits.")
+
+(defsubst egfx--has-non-utf8-char-p (str)
+  "Return non-nil when multibyte STR has surrogates, non-Unicode, or raw bytes.
+Short-circuits pure 7-bit ASCII in O(1) via `string-bytes' and scans multibyte
+strings in C via `unencodable-char-position' plus `egfx--surrogate-char-re'."
+  (and (> (string-bytes str) (length str))
+       (or (unencodable-char-position 0 (length str) 'utf-8 nil str)
+           (save-match-data
+             (string-match-p egfx--surrogate-char-re str)))))
 
 (defconst egfx--eight-bit-run-re (format "[%c-%c]+" #x3fff80 #x3fffff)
   "Regexp matching contiguous raw eight-bit byte runs in a multibyte string.")
@@ -447,7 +460,7 @@ replaces any undecodable bytes with U+FFFD so `(string-bytes RESULT)' always
 equals the exact byte length copied across FFI by `copy_string_contents'."
   (save-match-data
     (let ((utf8 (decode-coding-string bytes 'utf-8-unix)))
-      (if (not (string-match-p egfx--non-utf8-char-re utf8))
+      (if (not (egfx--has-non-utf8-char-p utf8))
           (substring-no-properties utf8)
         (let* ((w32-cp (let ((cp (bound-and-true-p w32-ansi-code-page)))
                          (and (integerp cp) (> cp 0)
@@ -470,7 +483,7 @@ equals the exact byte length copied across FFI by `copy_string_contents'."
                            (cand (ignore-errors
                                    (decode-coding-string bytes cs-unix))))
                       (when (and (stringp cand)
-                                 (not (string-match-p egfx--non-utf8-char-re cand)))
+                                 (not (egfx--has-non-utf8-char-p cand)))
                         (setq decoded (substring-no-properties cand)))))))))
           (or decoded
               (substring-no-properties
@@ -483,7 +496,8 @@ Recovers contiguous raw eight-bit byte runs (such as Windows `w32' ANSI font
 names concatenated into a multibyte string) via `egfx--decode-unibyte-utf8',
 then replaces any remaining surrogates or non-Unicode chars with U+FFFD."
   (save-match-data
-    (let ((s (if (string-match-p egfx--eight-bit-run-re str)
+    (let ((s (if (and (unencodable-char-position 0 (length str) 'utf-8 nil str)
+                      (string-match-p egfx--eight-bit-run-re str))
                  (replace-regexp-in-string
                   egfx--eight-bit-run-re
                   (lambda (run)
@@ -492,7 +506,7 @@ then replaces any remaining surrogates or non-Unicode chars with U+FFFD."
                             (mapcar (lambda (c) (logand c #xff)) run))))
                   str t t)
                str)))
-      (if (string-match-p egfx--non-utf8-char-re s)
+      (if (egfx--has-non-utf8-char-p s)
           (substring-no-properties
            (replace-regexp-in-string egfx--non-utf8-char-re "\ufffd" s t t))
         (substring-no-properties s)))))
@@ -507,8 +521,9 @@ strings; decodes locale-encoded unibyte or raw eight-bit bytes safely so
                  (t (format "%s" raw)))))
     (cond
      ((= (length s) 0) "")
+     ((= (string-bytes s) (length s)) s)
      ((multibyte-string-p s)
-      (if (string-match-p egfx--non-utf8-char-re s)
+      (if (egfx--has-non-utf8-char-p s)
           (egfx--sanitize-utf8-str s)
         s))
      ((string-match-p egfx--unibyte-hi-re s)

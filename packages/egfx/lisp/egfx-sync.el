@@ -516,7 +516,11 @@ descendant views currently holds OS focus, so this never steals Emacs focus."
 
 (defun egfx--hook-after-change (&rest _args)
   "Auto-close inline overlay surfaces whose placeholder was deleted in buffer."
-  (when egfx--surfaces
+  (when (and egfx--surfaces
+             (cl-some (lambda (s)
+                        (let ((a (egfx-surface-anchor s)))
+                          (and a (eq (egfx--anchor-kind a) 'overlay))))
+                      egfx--surfaces))
     (dolist (s (copy-sequence egfx--surfaces))
       (when (and (egfx-surface-live-p s)
                  (egfx--overlay-evaporated-p s))

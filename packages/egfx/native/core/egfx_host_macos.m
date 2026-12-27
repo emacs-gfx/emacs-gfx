@@ -2344,17 +2344,24 @@ egfx_macos_init_metal (egfx_host_t *h, egfx_surface_t *surf)
 }
 
 static int g_sync_batch_depth = 0;
-static bool g_sync_batch_needs_flush = false;
 static NSMutableArray<CAMetalLayer *> *g_sync_batch_tx_layers = nil;
+
+static void
+egfx_macos_schedule_tx_layers_reset (NSArray<CAMetalLayer *> *layers)
+{
+	if (!layers || layers.count == 0)
+		return;
+	NSArray<CAMetalLayer *> *snap = [layers copy];
+	dispatch_async(dispatch_get_main_queue(), ^{
+		for (CAMetalLayer *ml in snap)
+			ml.presentsWithTransaction = NO;
+	});
+}
 
 void
 egfx_host_sync_batch_begin (void)
 {
-	if (g_sync_batch_depth++ == 0) {
-		g_sync_batch_needs_flush = false;
-		[CATransaction begin];
-		[CATransaction setDisableActions:YES];
-	}
+	g_sync_batch_depth++;
 }
 
 void
@@ -2363,15 +2370,11 @@ egfx_host_sync_batch_end (void)
 	if (g_sync_batch_depth <= 0)
 		return;
 	if (--g_sync_batch_depth == 0) {
-		[CATransaction commit];
-		if (g_sync_batch_needs_flush) {
-			[CATransaction flush];
-			g_sync_batch_needs_flush = false;
-		}
-		if (g_sync_batch_tx_layers && g_sync_batch_tx_layers.count > 0) {
-			for (CAMetalLayer *ml in g_sync_batch_tx_layers)
-				ml.presentsWithTransaction = NO;
-			[g_sync_batch_tx_layers removeAllObjects];
+		@autoreleasepool {
+			if (g_sync_batch_tx_layers && g_sync_batch_tx_layers.count > 0) {
+				egfx_macos_schedule_tx_layers_reset(g_sync_batch_tx_layers);
+				[g_sync_batch_tx_layers removeAllObjects];
+			}
 		}
 	}
 }
@@ -2467,10 +2470,6 @@ egfx_host_configure (egfx_host_t *h,
 				[CATransaction setDisableActions:YES];
 				clip_view.hidden = YES;
 				[CATransaction commit];
-				if (g_sync_batch_depth > 0)
-					g_sync_batch_needs_flush = true;
-				else
-					[CATransaction flush];
 			}
 			if (was_shown && prev_win)
 				egfx_macos_invalidate_emacs_cursor_rects(prev_win);
@@ -2632,21 +2631,13 @@ egfx_host_configure (egfx_host_t *h,
 				egfx_macos_present_visible(h);
 			}
 			[CATransaction commit];
-			if (g_sync_batch_depth > 0) {
-				if (sync_tx_present) {
-					g_sync_batch_needs_flush = true;
+			if (sync_tx_present) {
+				if (g_sync_batch_depth > 0) {
 					if (!g_sync_batch_tx_layers)
 						g_sync_batch_tx_layers = [[NSMutableArray alloc] init];
 					[g_sync_batch_tx_layers addObject:ml];
-				} else if (h->native_container) {
-					g_sync_batch_needs_flush = true;
-				}
-			} else {
-				if (sync_tx_present) {
-					[CATransaction flush];
-					ml.presentsWithTransaction = NO;
-				} else if (h->native_container) {
-					[CATransaction flush];
+				} else {
+					egfx_macos_schedule_tx_layers_reset(@[ml]);
 				}
 			}
 
@@ -2856,8 +2847,6 @@ egfx_host_destroy (egfx_host_t *h)
 		if (clip_view)
 			egfx_macos_restore_emacs_focus(clip_view);
 		NSWindow *old_win = clip_view ? clip_view.window : nil;
-		bool was_vis = (clip_view && !clip_view.isHidden)
-			|| (view && !view.isHidden);
 		if (clip_view || view) {
 			[CATransaction begin];
 			[CATransaction setDisableActions:YES];
@@ -2892,12 +2881,6 @@ egfx_host_destroy (egfx_host_t *h)
 				[view removeFromSuperview];
 			}
 			[CATransaction commit];
-			if (was_vis) {
-				if (g_sync_batch_depth > 0)
-					g_sync_batch_needs_flush = true;
-				else
-					[CATransaction flush];
-			}
 		}
 		if (old_win)
 			egfx_macos_invalidate_emacs_cursor_rects(old_win);
