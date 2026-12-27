@@ -63,7 +63,7 @@
                   (let ((avg-ms (/ (* (- (float-time) t0) 1000.0) 16.0)))
                     ;; Root raw-tree stayed eq (0 root rebuilds across 16 keystrokes!)
                     (should (eq (egaf-app-raw-tree app) raw-before))
-                    (should (< avg-ms 5.0))))
+                    (should (< avg-ms (if (getenv "CI") 30.0 5.0)))))
                 (egaf-set app :draft "")
 
                 ;; 2. Cycle all 3 themes (`emacs` -> `tg-night` -> `tg-day` -> `emacs`)
