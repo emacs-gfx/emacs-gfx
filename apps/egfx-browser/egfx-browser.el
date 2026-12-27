@@ -150,7 +150,10 @@
 ;; When non-nil, open `target="_blank"' links in background browser buffers.
 ;;
 ;; Variable: egfx-browser-file-chooser-style
-;; Dialog style (`native' or `emacs') used for web file uploads.
+;; Dialog style (`auto', `native', or `emacs') used for web file uploads.
+;;
+;; Variable: egfx-browser-omnibar-style
+;; Prompt interface (`popup' or `minibuffer') used by `egfx-browser-goto' (`o'), `egfx-browser-open' (`O'), and `egfx-browser-edit-url'.
 ;;
 ;; Variable: egfx-browser-permission-policy
 ;; Default policy (`ask', `deny', or `allow') for web site permission requests.

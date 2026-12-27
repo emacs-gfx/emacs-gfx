@@ -2554,5 +2554,27 @@ Each entry in DIRTY-ROWS is `(ROW-IDX . CELLS)', where each cell is
       (egfx-set-ime-cursor-rect cv nil)
       (should (null (plist-get (egfx-canvas-info cv) :ime-rect))))))
 
+(ert-deftest egfx-test-to-utf8-str-w32-cp936-and-mixed-concat-invariants ()
+  "Verify `egfx--to-utf8-str' guarantees exact UTF-8 byte lengths across CP936/raw/surrogate strings."
+  (let* ((w32-ansi-code-page 936)
+         (cp936-font (encode-coding-string "宋体" 'cp936))
+         (mixed-font (concat "13px " (string-as-multibyte cp936-font) ", sans-serif"))
+         (surrogate (string #xd800 ?A #xdfff))
+         (bad-raw (unibyte-string #xff #xfe ?X))
+         (s1 (egfx--to-utf8-str "JetBrains Mono"))
+         (s2 (egfx--to-utf8-str cp936-font))
+         (s3 (egfx--to-utf8-str mixed-font))
+         (s4 (egfx--to-utf8-str surrogate))
+         (s5 (egfx--to-utf8-str bad-raw))
+         (combined (concat s1 s2 s3 s4 s5)))
+    (should (equal s2 "宋体"))
+    (should (equal s3 "13px 宋体, sans-serif"))
+    (dolist (s (list s1 s2 s3 s4 s5 combined))
+      (should (= (string-bytes s)
+                 (length (encode-coding-string s 'utf-8)))))
+    (should (= (string-bytes combined)
+               (+ (string-bytes s1) (string-bytes s2) (string-bytes s3)
+                  (string-bytes s4) (string-bytes s5))))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

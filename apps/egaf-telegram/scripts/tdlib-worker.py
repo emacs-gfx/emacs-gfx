@@ -458,11 +458,20 @@ def discover_tdjson_library(explicit: Optional[str] = None) -> Optional[str]:
         cands.extend(
             [
                 str(home / "td/tdlib/bin/tdjson.dll"),
+                str(home / "td/tdlib/bin/libtdjson.dll"),
+                str(home / "scoop/apps/tdlib/current/bin/tdjson.dll"),
+                str(home / "scoop/apps/tdlib/current/bin/libtdjson.dll"),
+                "C:/Program Files/tdlib/bin/tdjson.dll",
                 "C:/msys64/ucrt64/bin/libtdjson.dll",
+                "C:/msys64/ucrt64/bin/tdjson.dll",
                 "C:/msys64/mingw64/bin/libtdjson.dll",
-                "tdjson.dll",
+                "C:/msys64/mingw64/bin/tdjson.dll",
             ]
         )
+        for path_dir in os.environ.get("PATH", "").split(os.pathsep):
+            if path_dir:
+                cands.append(os.path.join(path_dir, "tdjson.dll"))
+                cands.append(os.path.join(path_dir, "libtdjson.dll"))
     else:
         cands.extend(
             [
@@ -498,18 +507,6 @@ def discover_api_credentials(state_dir: Path) -> Tuple[int, str, str]:
     if env_id.isdigit() and int(env_id) > 0 and env_hash:
         return int(env_id), env_hash, "env"
 
-    # Local skill credential reuse if present on machine (read-only)
-    skill_cfg = Path.home() / ".pi/agent/local/skills/telegram/config.json"
-    if skill_cfg.is_file():
-        try:
-            data = json.loads(skill_cfg.read_text(encoding="utf-8"))
-            aid = int(data.get("apiId") or data.get("api_id") or 0)
-            ahash = str(data.get("apiHash") or data.get("api_hash") or "").strip()
-            if aid > 0 and ahash:
-                return aid, ahash, "local-skill"
-        except Exception:
-            pass
-
     # Open-source Emacs telega community default fallback
     return 72239, "bbf972f94cc6f0ee5da969d8d42a6c76", "community-default"
 
@@ -519,6 +516,14 @@ class TdJsonBinding:
 
     def __init__(self, lib_path: str) -> None:
         self.lib_path = lib_path
+        self._dll_dir_handle: Any = None
+        if hasattr(os, "add_dll_directory") and os.path.isabs(lib_path):
+            lib_dir = os.path.dirname(lib_path)
+            if os.path.isdir(lib_dir):
+                try:
+                    self._dll_dir_handle = os.add_dll_directory(lib_dir)
+                except OSError:
+                    pass
         self._lib = ctypes.CDLL(lib_path)
 
         self._create = self._lib.td_create_client_id
@@ -602,6 +607,7 @@ class TelegramWorker:
         self.folders: List[Dict[str, Any]] = []
         self.chat_actions: Dict[int, str] = {}
         self.messages_by_chat: Dict[int, Dict[int, Dict[str, Any]]] = {}
+        self.active_chat_id: int = 0
 
         self._td_seq = 0
         self._td_waiters: Dict[str, Callable[[Dict[str, Any]], None]] = {}
@@ -845,9 +851,14 @@ class TelegramWorker:
                 return False, time.strftime("last seen %b %d", time.localtime(was))
         return False, "offline"
 
-    def _sender_info(self, sender: Optional[Dict[str, Any]]) -> Tuple[int, str, str]:
+    def _sender_info(
+        self,
+        sender: Optional[Dict[str, Any]],
+        auto_media: bool = True,
+    ) -> Tuple[int, str, str]:
         if not isinstance(sender, dict):
             return 0, "", ""
+        dl_lim = 2097152 if auto_media else 0
         st = sender.get("@type")
         if st == "messageSenderUser":
             uid = int(sender.get("user_id") or 0)
@@ -857,7 +868,7 @@ class TelegramWorker:
                 u = self.users.get(uid)
             if u and isinstance(u.get("profile_photo"), dict):
                 small = u["profile_photo"].get("small")
-                finfo = self._register_file(small, auto_dl_limit=2097152, priority=20)
+                finfo = self._register_file(small, auto_dl_limit=dl_lim, priority=20)
                 if finfo:
                     avatar = finfo["path"]
             return uid, name, avatar
@@ -868,7 +879,7 @@ class TelegramWorker:
             title = str((ch or {}).get("title") or f"Chat {cid}")
             avatar = ""
             if ch and isinstance(ch.get("photo"), dict):
-                finfo = self._register_file(ch["photo"].get("small"), auto_dl_limit=2097152, priority=20)
+                finfo = self._register_file(ch["photo"].get("small"), auto_dl_limit=dl_lim, priority=20)
                 if finfo:
                     avatar = finfo["path"]
             return cid, title, avatar
@@ -952,7 +963,11 @@ class TelegramWorker:
         spans.sort(key=lambda x: (x["start"], -x["end"]))
         return text, spans
 
-    def _summarize_content(self, content: Optional[Dict[str, Any]]) -> Tuple[str, Dict[str, Any]]:
+    def _summarize_content(
+        self,
+        content: Optional[Dict[str, Any]],
+        auto_media: bool = True,
+    ) -> Tuple[str, Dict[str, Any]]:
         """Extract `(short_preview, normalized_content_dict)` from TDLib MessageContent."""
         if not isinstance(content, dict):
             return "", {"kind": "text", "text": "", "entities": []}
@@ -985,7 +1000,7 @@ class TelegramWorker:
                         lp_h = int(chosen_lp.get("height") or 0)
                         lp_thumb = self._register_file(
                             chosen_lp.get("photo"),
-                            auto_dl_limit=1048576,
+                            auto_dl_limit=1048576 if auto_media else 0,
                         )
                 lp = {
                     "url": str(preview_obj.get("url") or ""),
@@ -1021,8 +1036,13 @@ class TelegramWorker:
                         mid = cand
                 w = int(big.get("width") or 320)
                 h = int(big.get("height") or 240)
-                thumb_f = self._register_file(mid.get("photo"), auto_dl_limit=2097152)
-                full_f = self._register_file(big.get("photo"), auto_dl_limit=10485760)
+                # Auto-download only the lightweight bubble preview (`320..960px`) in the
+                # active chat; full-resolution `big` downloads on demand in Media Gallery.
+                thumb_f = self._register_file(
+                    mid.get("photo"),
+                    auto_dl_limit=2097152 if auto_media else 0,
+                )
+                full_f = self._register_file(big.get("photo"), auto_dl_limit=0)
             label = cap.replace("\n", " ").strip() if cap else "Photo"
             return label, {
                 "kind": "photo",
@@ -1042,7 +1062,7 @@ class TelegramWorker:
             is_static = fmt in ("stickerFormatWebp", "")
             finfo = self._register_file(
                 st.get("sticker") if is_static else (st.get("thumbnail") or {}).get("file"),
-                auto_dl_limit=524288,
+                auto_dl_limit=524288 if auto_media else 0,
             )
             return f"{emoji} Sticker", {
                 "kind": "sticker",
@@ -1058,7 +1078,7 @@ class TelegramWorker:
             vn = content.get("voice_note") or {}
             dur = int(vn.get("duration") or 0)
             wf = decode_tdlib_waveform(str(vn.get("waveform") or ""), 36)
-            finfo = self._register_file(vn.get("voice"), auto_dl_limit=2097152)
+            finfo = self._register_file(vn.get("voice"), auto_dl_limit=0)
             return f"Voice message ({dur}s)", {
                 "kind": "voice",
                 "text": cap,
@@ -1093,10 +1113,13 @@ class TelegramWorker:
             vid = content.get("animation" if is_anim else "video") or {}
             dur = int(vid.get("duration") or 0)
             thumb_obj = vid.get("thumbnail") or {}
-            thumb_f = self._register_file(thumb_obj.get("file"), auto_dl_limit=1048576)
+            thumb_f = self._register_file(
+                thumb_obj.get("file"),
+                auto_dl_limit=1048576 if auto_media else 0,
+            )
             full_f = self._register_file(
                 vid.get("animation" if is_anim else "video"),
-                auto_dl_limit=4194304 if is_anim else 0,
+                auto_dl_limit=0,
             )
             tag = "GIF" if is_anim else "Video"
             clean_cap = cap.replace("\n", " ").strip()
@@ -1118,8 +1141,11 @@ class TelegramWorker:
             dur = int(vn.get("duration") or 0)
             length = int(vn.get("length") or 240)
             thumb_obj = vn.get("thumbnail") or {}
-            thumb_f = self._register_file(thumb_obj.get("file"), auto_dl_limit=1048576)
-            full_f = self._register_file(vn.get("video"), auto_dl_limit=4194304)
+            thumb_f = self._register_file(
+                thumb_obj.get("file"),
+                auto_dl_limit=1048576 if auto_media else 0,
+            )
+            full_f = self._register_file(vn.get("video"), auto_dl_limit=0)
             return f"Video message ({dur}s)", {
                 "kind": "video_note",
                 "text": "",
@@ -1140,7 +1166,7 @@ class TelegramWorker:
             is_static = fmt in ("stickerFormatWebp", "")
             finfo = self._register_file(
                 st.get("sticker") if is_static else (st.get("thumbnail") or {}).get("file"),
-                auto_dl_limit=1048576,
+                auto_dl_limit=1048576 if auto_media else 0,
             )
             return emoji, {
                 "kind": "animated_emoji",
@@ -1263,7 +1289,12 @@ class TelegramWorker:
         svc_text = service_map.get(ctype, ctype.replace("message", ""))
         return svc_text, {"kind": "service", "text": svc_text, "entities": []}
 
-    def _normalize_message(self, msg: Dict[str, Any], chat: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def _normalize_message(
+        self,
+        msg: Dict[str, Any],
+        chat: Optional[Dict[str, Any]] = None,
+        auto_media: bool = True,
+    ) -> Dict[str, Any]:
         mid = int(msg.get("id") or 0)
         cid = int(msg.get("chat_id") or 0)
         if chat is None:
@@ -1280,7 +1311,10 @@ class TelegramWorker:
         else:
             delivery = "incoming"
 
-        sender_id, sender_name, sender_avatar = self._sender_info(msg.get("sender_id"))
+        sender_id, sender_name, sender_avatar = self._sender_info(
+            msg.get("sender_id"),
+            auto_media=auto_media,
+        )
         sender_short = sender_name
         raw_sender = msg.get("sender_id")
         if isinstance(raw_sender, dict) and raw_sender.get("@type") == "messageSenderUser":
@@ -1289,7 +1323,7 @@ class TelegramWorker:
         if not sender_rank and sender_id > 0:
             with self._state_lock:
                 sender_rank = (self.chat_admins.get(cid) or {}).get(sender_id, "")
-        preview, norm_content = self._summarize_content(msg.get("content"))
+        preview, norm_content = self._summarize_content(msg.get("content"), auto_media=auto_media)
 
         # Reply reference (with peer_id, forward source, and optional mini thumbnail)
         reply_info: Optional[Dict[str, Any]] = None
@@ -1308,7 +1342,10 @@ class TelegramWorker:
             with self._state_lock:
                 target = (self.messages_by_chat.get(rcid) or {}).get(rmid)
             if target:
-                r_peer_id, r_author, _ = self._sender_info(target.get("sender_id"))
+                r_peer_id, r_author, _ = self._sender_info(
+                    target.get("sender_id"),
+                    auto_media=False,
+                )
                 tfwd = target.get("forward_info")
                 if isinstance(tfwd, dict):
                     torig = tfwd.get("origin") or {}
@@ -1322,7 +1359,7 @@ class TelegramWorker:
                         with self._state_lock:
                             och = self.chats.get(ocid)
                         r_fwd = str((och or {}).get("title") or torig.get("author_signature") or "")
-                t_prev, t_norm = self._summarize_content(target.get("content"))
+                t_prev, t_norm = self._summarize_content(target.get("content"), auto_media=auto_media)
                 if not r_text:
                     r_text = t_prev
                 t_aid = str(target.get("media_album_id") or "")
@@ -1331,7 +1368,7 @@ class TelegramWorker:
                         tbucket = list((self.messages_by_chat.get(rcid) or {}).values())
                     for tsm in sorted(tbucket, key=lambda x: int(x.get("id") or 0)):
                         if str(tsm.get("media_album_id") or "") == t_aid:
-                            _, tscnt = self._summarize_content(tsm.get("content"))
+                            _, tscnt = self._summarize_content(tsm.get("content"), auto_media=False)
                             if tscnt.get("text"):
                                 r_text = str(tscnt["text"]).replace("\n", " ").strip()
                                 break
@@ -1339,13 +1376,13 @@ class TelegramWorker:
                 if isinstance(t_f, dict) and t_norm.get("kind") in ("photo", "video", "animation", "sticker"):
                     r_thumb = str(t_f.get("path") or "")
             elif isinstance(rep.get("content"), dict):
-                t_prev, t_norm = self._summarize_content(rep.get("content"))
+                t_prev, t_norm = self._summarize_content(rep.get("content"), auto_media=auto_media)
                 if not r_text:
                     r_text = t_prev
                 t_f = t_norm.get("thumb") or t_norm.get("file")
                 if isinstance(t_f, dict) and t_norm.get("kind") in ("photo", "video", "animation", "sticker"):
                     r_thumb = str(t_f.get("path") or "")
-            else:
+            elif auto_media:
                 self._maybe_hydrate_replied_message(cid, mid, rcid, rmid)
             reply_info = {
                 "chat_id": rcid,
@@ -1527,6 +1564,25 @@ class TelegramWorker:
                 grouped.append(m)
         return grouped
 
+    def _chat_is_listed(self, chat: Optional[Dict[str, Any]]) -> bool:
+        """Return True iff CHAT belongs to any user chat list (main, archive, or folder)."""
+        if not isinstance(chat, dict):
+            return False
+        for pos in chat.get("positions") or []:
+            if int(pos.get("order") or 0) > 0:
+                return True
+        return False
+
+    def _should_track_chat(self, cid: int, chat: Optional[Dict[str, Any]] = None) -> bool:
+        """Return True iff CID is in the user's chat lists or is the currently open chat."""
+        if cid == 0:
+            return False
+        with self._state_lock:
+            if cid == self.active_chat_id:
+                return True
+            ch = chat if chat is not None else self.chats.get(cid)
+            return self._chat_is_listed(ch)
+
     def _chat_position_in(self, chat: Dict[str, Any], list_spec: str) -> Tuple[int, bool]:
         for pos in chat.get("positions") or []:
             cl = pos.get("list") or {}
@@ -1601,7 +1657,8 @@ class TelegramWorker:
         avatar_path = ""
         photo = chat.get("photo")
         if isinstance(photo, dict):
-            finfo = self._register_file(photo.get("small"), auto_dl_limit=2097152, priority=24)
+            av_lim = 2097152 if self._should_track_chat(cid, chat) else 0
+            finfo = self._register_file(photo.get("small"), auto_dl_limit=av_lim, priority=24)
             if finfo:
                 avatar_path = finfo["path"]
 
@@ -1620,7 +1677,9 @@ class TelegramWorker:
         last_forwarded = False
         last_thumbs: List[str] = []
         if isinstance(last_msg, dict):
-            norm_m = self._normalize_message(last_msg, chat)
+            # Sidebar 1-line summary must NEVER trigger background media downloads
+            # across unopened chats; reuse already-cached local thumbnails if present.
+            norm_m = self._normalize_message(last_msg, chat, auto_media=False)
             last_preview = norm_m["preview"]
             last_date = norm_m["date"]
             last_out = norm_m["is_outgoing"]
@@ -1652,7 +1711,7 @@ class TelegramWorker:
                     sibs.sort(key=lambda x: int(x.get("id") or 0))
                     album_thumbs: List[str] = []
                     for sm in sibs:
-                        _, scnt = self._summarize_content(sm.get("content"))
+                        _, scnt = self._summarize_content(sm.get("content"), auto_media=False)
                         if not album_cap and scnt.get("text"):
                             album_cap = str(scnt["text"]).replace("\n", " ").strip()
                         stf = scnt.get("thumb") or scnt.get("file")
@@ -1970,7 +2029,7 @@ class TelegramWorker:
                     if self.me and int(self.me.get("id") or 0) == uid:
                         self.me = u
                     pcid = self._private_chat_by_uid.get(uid)
-                    if pcid is not None:
+                    if pcid is not None and self._should_track_chat(pcid):
                         self._patched_chats[pcid] = True
             return
 
@@ -1980,7 +2039,7 @@ class TelegramWorker:
                 if uid in self.users:
                     self.users[uid]["status"] = obj.get("status")
                 pcid = self._private_chat_by_uid.get(uid)
-                if pcid is not None:
+                if pcid is not None and self._should_track_chat(pcid):
                     self._status_patched_chats[pcid] = True
             return
 
@@ -1991,7 +2050,7 @@ class TelegramWorker:
                 with self._state_lock:
                     self.basic_groups[gid] = bg
                     gcid = self._group_chat_by_gid.get(gid)
-                    if gcid is not None:
+                    if gcid is not None and self._should_track_chat(gcid):
                         self._patched_chats[gcid] = True
             return
 
@@ -2002,7 +2061,7 @@ class TelegramWorker:
                 with self._state_lock:
                     self.supergroups[sgid] = sg
                     scid = self._sgroup_chat_by_sgid.get(sgid)
-                    if scid is not None:
+                    if scid is not None and self._should_track_chat(scid):
                         self._patched_chats[scid] = True
             return
 
@@ -2036,6 +2095,7 @@ class TelegramWorker:
             if cid != 0:
                 ct_obj = ch.get("type") or {}
                 ct = str(ct_obj.get("@type") or "")
+                listed = self._chat_is_listed(ch)
                 with self._state_lock:
                     self.chats[cid] = ch
                     if ct == "chatTypePrivate":
@@ -2050,8 +2110,11 @@ class TelegramWorker:
                         sgid = int(ct_obj.get("supergroup_id") or 0)
                         if sgid > 0:
                             self._sgroup_chat_by_sgid[sgid] = cid
-                self._maybe_hydrate_album_preview(cid, ch.get("last_message"))
-                self._chats_dirty = True
+                # Unlisted chats (e.g. unsubscribed forwarded-source channels) are kept
+                # only for title lookup and must NEVER hydrate albums or trigger pushes.
+                if listed:
+                    self._maybe_hydrate_album_preview(cid, ch.get("last_message"))
+                    self._chats_dirty = True
             return
 
         if otype in (
@@ -2072,6 +2135,7 @@ class TelegramWorker:
             with self._state_lock:
                 ch = self.chats.get(cid)
                 if ch is not None:
+                    was_listed = self._chat_is_listed(ch)
                     if otype == "updateChatTitle":
                         ch["title"] = obj.get("title")
                     elif otype == "updateChatPhoto":
@@ -2081,7 +2145,8 @@ class TelegramWorker:
                         pos_list = obj.get("positions")
                         if isinstance(pos_list, list):
                             ch["positions"] = pos_list
-                        self._maybe_hydrate_album_preview(cid, obj.get("last_message"))
+                        if self._chat_is_listed(ch):
+                            self._maybe_hydrate_album_preview(cid, obj.get("last_message"))
                     elif otype == "updateChatPosition":
                         new_pos = obj.get("position") or {}
                         new_lt = (new_pos.get("list") or {})
@@ -2112,11 +2177,14 @@ class TelegramWorker:
                         ch["unread_reaction_count"] = obj.get("unread_reaction_count")
                     elif otype == "updateChatIsMarkedAsUnread":
                         ch["is_marked_as_unread"] = obj.get("is_marked_as_unread")
+                    now_listed = self._chat_is_listed(ch)
+                    if was_listed != now_listed:
+                        list_changed = True
                     if list_changed:
                         self._chats_dirty = True
-                    else:
+                    elif now_listed or cid == self.active_chat_id:
                         self._patched_chats[cid] = True
-            if otype == "updateChatReadOutbox":
+            if otype == "updateChatReadOutbox" and self._should_track_chat(cid):
                 self.emit_event(
                     "chat_read_outbox",
                     {
@@ -2128,8 +2196,10 @@ class TelegramWorker:
 
         if otype == "updateChatAction":
             cid = int(obj.get("chat_id") or 0)
+            if not self._should_track_chat(cid):
+                return
             act = (obj.get("action") or {}).get("@type", "")
-            _, sname, _ = self._sender_info(obj.get("sender_id"))
+            _, sname, _ = self._sender_info(obj.get("sender_id"), auto_media=False)
             short = sname.split(" ")[0] if sname else ""
             if act == "chatActionCancel" or not act:
                 self.chat_actions.pop(cid, None)
@@ -2145,7 +2215,7 @@ class TelegramWorker:
                     verb = "uploading file…"
                 self.chat_actions[cid] = f"{short + ' is ' if short else ''}{verb}"
             with self._state_lock:
-                if cid in self.chats:
+                if cid in self.chats and self._should_track_chat(cid):
                     self._patched_chats[cid] = True
             return
 
@@ -2160,11 +2230,15 @@ class TelegramWorker:
                     with self._state_lock:
                         self._dirty_files[fid] = True
                 if finfo["completed"]:
-                    # Check if this completed file belongs to any chat avatar
+                    # Check if this completed file belongs to any tracked chat avatar
                     with self._state_lock:
                         for ccid, cch in self.chats.items():
                             cph = cch.get("photo")
-                            if isinstance(cph, dict) and int((cph.get("small") or {}).get("id") or 0) == fid:
+                            if (
+                                isinstance(cph, dict)
+                                and int((cph.get("small") or {}).get("id") or 0) == fid
+                                and self._should_track_chat(ccid, cch)
+                            ):
                                 self._patched_chats[ccid] = True
             return
 
@@ -2174,8 +2248,15 @@ class TelegramWorker:
             mid = int(msg.get("id") or 0)
             if cid != 0 and mid != 0:
                 with self._state_lock:
-                    self.messages_by_chat.setdefault(cid, {})[mid] = msg
-                self.emit_event("new_message", {"message": self._normalize_message(msg)})
+                    is_active = cid == self.active_chat_id
+                    tracked = is_active or self._chat_is_listed(self.chats.get(cid))
+                    if tracked:
+                        self.messages_by_chat.setdefault(cid, {})[mid] = msg
+                if tracked:
+                    self.emit_event(
+                        "new_message",
+                        {"message": self._normalize_message(msg, auto_media=is_active)},
+                    )
             return
 
         if otype == "updateMessageSendSucceeded":
@@ -2184,12 +2265,13 @@ class TelegramWorker:
             cid = int(msg.get("chat_id") or 0)
             mid = int(msg.get("id") or 0)
             with self._state_lock:
+                is_active = cid == self.active_chat_id
                 bucket = self.messages_by_chat.setdefault(cid, {})
                 bucket.pop(old_id, None)
                 bucket[mid] = msg
             self.emit_event(
                 "message_replaced",
-                {"chat_id": cid, "old_id": old_id, "message": self._normalize_message(msg)},
+                {"chat_id": cid, "old_id": old_id, "message": self._normalize_message(msg, auto_media=is_active)},
             )
             return
 
@@ -2198,6 +2280,7 @@ class TelegramWorker:
             mid = int(obj.get("message_id") or 0)
             norm_msg: Optional[Dict[str, Any]] = None
             with self._state_lock:
+                is_active = cid == self.active_chat_id
                 existing = (self.messages_by_chat.get(cid) or {}).get(mid)
                 if existing is not None:
                     if otype == "updateMessageContent":
@@ -2206,7 +2289,7 @@ class TelegramWorker:
                         existing["edit_date"] = obj.get("edit_date")
                     elif otype == "updateMessageInteractionInfo":
                         existing["interaction_info"] = obj.get("interaction_info")
-                    norm_msg = self._normalize_message(existing)
+                    norm_msg = self._normalize_message(existing, auto_media=is_active)
             if norm_msg is not None:
                 self.emit_event("message_updated", {"message": norm_msg})
             return
@@ -2287,11 +2370,12 @@ class TelegramWorker:
             tmid = int(res.get("id") or rmid)
             norm_child: Optional[Dict[str, Any]] = None
             with self._state_lock:
+                is_active = cid == self.active_chat_id
                 if tcid != 0 and tmid != 0:
                     self.messages_by_chat.setdefault(tcid, {})[tmid] = res
                 child_raw = (self.messages_by_chat.get(cid) or {}).get(mid)
                 if child_raw is not None:
-                    norm_child = self._normalize_message(child_raw)
+                    norm_child = self._normalize_message(child_raw, auto_media=is_active)
             if norm_child is not None:
                 self.emit_event("message_updated", {"message": norm_child})
 
@@ -2463,7 +2547,11 @@ class TelegramWorker:
                         self._patched_chats.clear()
                         for cid in cids:
                             self._status_patched_chats.pop(cid, None)
-                        raw_list = [self.chats.get(cid) for cid in cids if cid in self.chats]
+                        raw_list = [
+                            self.chats.get(cid)
+                            for cid in cids
+                            if cid in self.chats and self._should_track_chat(cid)
+                        ]
                     self._last_patch_push = now
                     patched = [self._normalize_chat(c, "main") for c in raw_list if c is not None]
                     if patched:
@@ -2481,7 +2569,11 @@ class TelegramWorker:
                     with self._state_lock:
                         scids = list(self._status_patched_chats.keys())
                         self._status_patched_chats.clear()
-                        raw_s = [self.chats.get(cid) for cid in scids if cid in self.chats]
+                        raw_s = [
+                            self.chats.get(cid)
+                            for cid in scids
+                            if cid in self.chats and self._should_track_chat(cid)
+                        ]
                     self._last_status_push = now
                     spatched = [self._normalize_chat(c, "main") for c in raw_s if c is not None]
                     if spatched:
@@ -2804,6 +2896,11 @@ class TelegramWorker:
             pre_read_inbox_id = int(ch_cached.get("last_read_inbox_message_id") or 0)
             pre_unread_count = int(ch_cached.get("unread_count") or 0)
 
+            with self._state_lock:
+                prev_cid = self.active_chat_id
+                self.active_chat_id = cid
+            if prev_cid != 0 and prev_cid != cid:
+                self.td_call({"@type": "closeChat", "chat_id": prev_cid})
             self.td_call({"@type": "openChat", "chat_id": cid})
             # Phase 1: Strictly instant (< 3 ms) memory / local SQLite read — ZERO network stalls!
             init_msgs = self._fetch_history_batch(cid, topic_id, 0, limit, only_local=True)
@@ -2849,7 +2946,7 @@ class TelegramWorker:
                 pinned_msg: Optional[Dict[str, Any]] = None
                 pin_res = self.td_call_sync({"@type": "getChatPinnedMessage", "chat_id": cid}, timeout=4.0)
                 if pin_res.get("@type") == "message":
-                    pinned_msg = self._normalize_message(pin_res, ch_cached)
+                    pinned_msg = self._normalize_message(pin_res, ch_cached, auto_media=False)
                 topics: List[Dict[str, Any]] = []
                 if norm_chat.get("is_forum"):
                     tres = self.td_call_sync(
@@ -3470,7 +3567,7 @@ class TelegramWorker:
                         with self._state_lock:
                             self.chats[cid] = cres
                         ch = cres
-                nm = self._normalize_message(m, ch)
+                nm = self._normalize_message(m, ch, auto_media=False)
                 nch = self._normalize_chat(ch, "main") if ch else {}
                 nm["chat_title"] = str(nch.get("title") or nm.get("sender_name") or "Chat")
                 nm["chat_avatar"] = str(nch.get("avatar") or nm.get("sender_avatar") or "")
@@ -3645,7 +3742,7 @@ class TelegramWorker:
                 if afid <= 0:
                     continue
                 th = self._register_file((anim.get("thumbnail") or {}).get("file"), auto_dl_limit=1048576, priority=22)
-                ff = self._register_file(af, auto_dl_limit=2097152, priority=16)
+                ff = self._register_file(af, auto_dl_limit=0)
                 gifs_out.append(
                     {
                         "file_id": afid,

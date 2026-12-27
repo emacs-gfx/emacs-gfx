@@ -98,6 +98,19 @@
 
 ;;;; Paths & Node Discovery
 
+(defconst egaf-market-api--package-root
+  (let* ((here (or (bound-and-true-p byte-compile-current-file)
+                   (and load-file-name
+                        (not (string-suffix-p ".eln" load-file-name))
+                        load-file-name)
+                   buffer-file-name))
+         (dir (and (stringp here) (file-name-directory (file-truename here)))))
+    (and dir
+         (if (equal (file-name-nondirectory (directory-file-name dir)) "lisp")
+             (file-name-directory (directory-file-name dir))
+           dir)))
+  "Load-time package root directory for `egaf-market'.")
+
 (defun egaf-market-api--state-dir ()
   "Return expanded local state directory for `egaf-market'."
   (expand-file-name
@@ -109,36 +122,74 @@
 
 (defun egaf-market-api--worker-script ()
   "Locate `scripts/market-worker.mjs' adjacent to this package."
-  (let* ((here (or (bound-and-true-p byte-compile-current-file)
-                   (and load-file-name
-                        (not (string-suffix-p ".eln" load-file-name))
-                        (file-truename load-file-name))
-                   (locate-library "egaf-market-api")
-                   (locate-library "egaf-market")
-                   default-directory))
-         (dir (file-name-directory (expand-file-name here)))
-         (root (if (equal (file-name-nondirectory (directory-file-name dir)) "lisp")
-                   (file-name-directory (directory-file-name dir))
-                 dir)))
-    (expand-file-name "scripts/market-worker.mjs" root)))
+  (let ((cands (list (locate-library "egaf-market")
+                     (locate-library "egaf-market-api")
+                     (and (stringp egaf-market-api--package-root)
+                          (expand-file-name "egaf-market.el"
+                                            egaf-market-api--package-root))
+                     (and load-file-name
+                          (not (string-suffix-p ".eln" load-file-name))
+                          load-file-name)
+                     buffer-file-name)))
+    (or (cl-loop for lib in cands
+                 when (stringp lib)
+                 for dir = (file-name-directory (file-truename lib))
+                 for root = (if (equal (file-name-nondirectory
+                                        (directory-file-name dir))
+                                       "lisp")
+                                (file-name-directory (directory-file-name dir))
+                              dir)
+                 for script = (expand-file-name "scripts/market-worker.mjs" root)
+                 when (file-readable-p script)
+                 return script)
+        (expand-file-name "scripts/market-worker.mjs"
+                          (or egaf-market-api--package-root default-directory)))))
 
 (defun egaf-market-api--node-executable ()
   "Locate Node.js 18+ executable across variable `exec-path' and standard paths."
   (let* ((prog (or (and (boundp 'egaf-market-node-program) egaf-market-node-program)
                    "node"))
-         (extra (append '("/opt/homebrew/bin"
+         (nvm-sym (getenv "NVM_SYMLINK"))
+         (volta-home (getenv "VOLTA_HOME"))
+         (extra
+          (delq nil
+                (append '("/opt/homebrew/bin"
                           "/usr/local/bin"
                           "~/.volta/bin"
                           "~/.local/bin"
                           "~/.fnm/current/bin"
-                          "~/.asdf/shims")
+                          "~/.asdf/shims"
+                          "/snap/bin")
+                        (list (and (stringp nvm-sym) (not (string-empty-p nvm-sym)) nvm-sym)
+                              (and (stringp volta-home) (not (string-empty-p volta-home))
+                                   (expand-file-name "bin" volta-home)))
                         (nreverse (ignore-errors
-                                    (file-expand-wildcards "~/.nvm/versions/node/*/bin")))))
+                                    (file-expand-wildcards "~/.nvm/versions/node/*/bin")))
+                        (when (eq system-type 'windows-nt)
+                          (append
+                           (list "C:/Program Files/nodejs"
+                                 "C:/Program Files (x86)/nodejs"
+                                 "D:/Apps/nodejs"
+                                 "C:/msys64/ucrt64/bin"
+                                 "C:/msys64/mingw64/bin"
+                                 (expand-file-name "scoop/shims" "~")
+                                 (expand-file-name "scoop/apps/nodejs/current" "~")
+                                 (expand-file-name "scoop/apps/nodejs-lts/current" "~")
+                                 (expand-file-name "AppData/Local/Programs/nodejs" "~")
+                                 (expand-file-name "AppData/Local/Microsoft/WinGet/Links" "~")
+                                 (expand-file-name "AppData/Local/Volta/bin" "~"))
+                           (nreverse
+                            (ignore-errors
+                              (file-expand-wildcards
+                               (expand-file-name "AppData/Roaming/nvm/v*" "~")))))))))
          (exec-path (append (mapcar #'expand-file-name extra) exec-path)))
-    (if (and (file-name-directory prog)
-             (file-executable-p (expand-file-name prog)))
-        (expand-file-name prog)
-      (executable-find prog))))
+    (cond
+     ((not (and (stringp prog) (not (string-empty-p prog)))) nil)
+     ((file-name-directory prog)
+      (or (executable-find (expand-file-name prog))
+          (and (file-executable-p (expand-file-name prog))
+               (expand-file-name prog))))
+     (t (executable-find prog)))))
 
 (defvar egaf-market-api--node-info-cache nil
   "Cached plist `(:ok BOOL :path STR :version STR :major INT)' for Node.js.")

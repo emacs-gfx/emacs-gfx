@@ -307,5 +307,175 @@
                   (should (consp (directory-files ring-dir t "\\.jpg\\'"))))))
           (ignore-errors (delete-directory tmp-dir t)))))))
 
+(ert-deftest egaf-telegram-test-tdlib-worker-media-and-unlisted-chat-isolation ()
+  "Verify `tdlib-worker.py' never downloads unlisted/sidebar/full-res media unprompted."
+  (let ((py (executable-find "python3"))
+        (script (egaf-telegram-api--worker-script)))
+    (should py)
+    (should (and script (file-exists-p script)))
+    (let ((tmp-dir (make-temp-file "egaf-tg-isotest-" t)))
+      (unwind-protect
+          (with-temp-buffer
+            (let ((code
+                   (call-process
+                    py nil (current-buffer) nil
+                    "-c"
+                    "
+import importlib.util, io, json, sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location('tdw', sys.argv[1])
+tdw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tdw)
+
+class FakeTd:
+    def __init__(self):
+        self.sent = []
+    def send(self, q):
+        self.sent.append(q)
+
+w = tdw.TelegramWorker(Path(sys.argv[2]), tdjson_lib='/nonexistent/libtdjson.dylib')
+fake = FakeTd()
+w.td = fake
+w.auth_state = 'ready'
+out_buf = io.StringIO()
+sys.stdout = out_buf
+
+def mk_file(fid, size=200000):
+    return {
+        '@type': 'file',
+        'id': fid,
+        'size': size,
+        'expected_size': size,
+        'local': {'path': '', 'is_downloading_active': False, 'is_downloading_completed': False, 'downloaded_size': 0},
+        'remote': {'id': f'rem_{fid}'},
+    }
+
+def mk_photo_msg(mid, cid, mid_fid, big_fid, sender_uid=0):
+    return {
+        '@type': 'message',
+        'id': mid,
+        'chat_id': cid,
+        'date': 1798300000,
+        'sender_id': {'@type': 'messageSenderUser', 'user_id': sender_uid} if sender_uid else {'@type': 'messageSenderChat', 'chat_id': cid},
+        'content': {
+            '@type': 'messagePhoto',
+            'caption': {'@type': 'formattedText', 'text': 'cat', 'entities': []},
+            'photo': {
+                'sizes': [
+                    {'type': 'x', 'width': 800, 'height': 600, 'photo': mk_file(mid_fid, 120000)},
+                    {'type': 'w', 'width': 2560, 'height': 1920, 'photo': mk_file(big_fid, 900000)},
+                ]
+            },
+        },
+    }
+
+# 1. Unlisted forwarded-source channel (positions=[] like @Cup_cats) must trigger ZERO downloads & ZERO patches!
+w._process_td_object({
+    '@type': 'updateNewChat',
+    'chat': {
+        'id': -100999,
+        'title': 'Cup_cats',
+        'type': {'@type': 'chatTypeSupergroup', 'supergroup_id': 999, 'is_channel': True},
+        'positions': [],
+        'photo': {'small': mk_file(101, 8000)},
+        'last_message': mk_photo_msg(724, -100999, 102, 103),
+    },
+})
+w._process_td_object({
+    '@type': 'updateChatLastMessage',
+    'chat_id': -100999,
+    'positions': [],
+    'last_message': mk_photo_msg(724, -100999, 102, 103),
+})
+w._process_td_object({
+    '@type': 'updateNewMessage',
+    'message': mk_photo_msg(725, -100999, 104, 105),
+})
+assert not w._chats_dirty, 'unlisted chat marked _chats_dirty'
+assert -100999 not in w._patched_chats, 'unlisted chat leaked into _patched_chats'
+assert [q for q in fake.sent if q.get('@type') == 'downloadFile'] == [], f'unlisted leaked downloads: {fake.sent}'
+
+# 2. Listed sidebar chat (unopened) downloads ONLY its small chat avatar (201), NEVER last_message photo or background updateNewMessage media!
+w._process_td_object({'@type': 'updateUser', 'user': {'id': 42, 'first_name': 'Bob', 'profile_photo': {'small': mk_file(299, 8000)}}})
+w._process_td_object({
+    '@type': 'updateNewChat',
+    'chat': {
+        'id': -100100,
+        'title': 'Limisay',
+        'type': {'@type': 'chatTypeSupergroup', 'supergroup_id': 100, 'is_channel': True},
+        'positions': [{'list': {'@type': 'chatListMain'}, 'order': '9000', 'is_pinned': False}],
+        'photo': {'small': mk_file(201, 8000)},
+        'last_message': mk_photo_msg(10, -100100, 202, 203, sender_uid=42),
+    },
+})
+snap = w.snapshot_chats('main')
+assert len(snap['chats']) == 1
+dl_ids = [q['file_id'] for q in fake.sent if q.get('@type') == 'downloadFile']
+assert dl_ids == [201], f'sidebar snapshot downloaded non-avatar files: {dl_ids}'
+
+fake.sent.clear()
+w._process_td_object({
+    '@type': 'updateNewMessage',
+    'message': mk_photo_msg(11, -100100, 204, 205, sender_uid=42),
+})
+dl_ids = [q['file_id'] for q in fake.sent if q.get('@type') == 'downloadFile']
+assert dl_ids == [], f'background inactive chat message downloaded files: {dl_ids}'
+
+# 3. Active open chat downloads ONLY inline bubble preview (302 + sender avatar 299), NEVER full-res 303, GIF mp4 305, video_note mp4 307, or voice ogg 308!
+w.active_chat_id = -100100
+fake.sent.clear()
+w._normalize_message(mk_photo_msg(12, -100100, 302, 303, sender_uid=42))
+w._normalize_message({
+    '@type': 'message', 'id': 13, 'chat_id': -100100, 'date': 1798300001,
+    'sender_id': {'@type': 'messageSenderUser', 'user_id': 42},
+    'content': {'@type': 'messageAnimation', 'animation': {'duration': 3, 'width': 320, 'height': 240, 'thumbnail': {'file': mk_file(304, 15000)}, 'animation': mk_file(305, 1500000)}},
+})
+w._normalize_message({
+    '@type': 'message', 'id': 14, 'chat_id': -100100, 'date': 1798300002,
+    'sender_id': {'@type': 'messageSenderUser', 'user_id': 42},
+    'content': {'@type': 'messageVideoNote', 'video_note': {'duration': 5, 'length': 240, 'thumbnail': {'file': mk_file(306, 15000)}, 'video': mk_file(307, 1800000)}},
+})
+w._normalize_message({
+    '@type': 'message', 'id': 15, 'chat_id': -100100, 'date': 1798300003,
+    'sender_id': {'@type': 'messageSenderUser', 'user_id': 42},
+    'content': {'@type': 'messageVoiceNote', 'voice_note': {'duration': 6, 'waveform': '', 'voice': mk_file(308, 90000)}},
+})
+dl_ids = sorted(q['file_id'] for q in fake.sent if q.get('@type') == 'downloadFile')
+assert dl_ids == [299, 302, 304, 306], f'active chat downloaded full-res/audio/video unprompted: {dl_ids}'
+sys.stderr.write('ISOLATION_OK\\n')
+"
+                    script tmp-dir)))
+              (should (zerop code))))
+        (ignore-errors (delete-directory tmp-dir t))))))
+
+(ert-deftest egaf-telegram-test-windows-store-python-stub-filter ()
+  "Verify Windows 0-byte `WindowsApps/python3.exe' Store stubs are skipped in favor of real `python.exe'."
+  (let ((tmp-dir (make-temp-file "egaf-tg-winpy-" t)))
+    (unwind-protect
+        (let* ((stub-dir (expand-file-name "Microsoft/WindowsApps" tmp-dir))
+               (real-dir (expand-file-name "Python312" tmp-dir))
+               (stub-py3 (expand-file-name "python3.exe" stub-dir))
+               (real-py  (expand-file-name "python.exe" real-dir)))
+          (make-directory stub-dir t)
+          (make-directory real-dir t)
+          (with-temp-file stub-py3)
+          (with-temp-file real-py (insert "#!/bin/sh\nexit 0\n"))
+          (set-file-modes stub-py3 #o755)
+          (set-file-modes real-py #o755)
+          (let ((found nil))
+            (let ((system-type 'windows-nt)
+                  (exec-suffixes '(".exe"))
+                  (exec-path (list stub-dir real-dir))
+                  (egaf-telegram-python-program "python3"))
+              (should (egaf-telegram-api--windows-store-stub-p stub-py3))
+              (should-not (egaf-telegram-api--windows-store-stub-p real-py))
+              (setq found (egaf-telegram-api--python-executable)))
+            (should (stringp found))
+            (should (equal (file-truename found) (file-truename real-py))))
+          (let ((load-file-name (expand-file-name "outer-init.el" tmp-dir)))
+            (should (file-readable-p (egaf-telegram-api--worker-script)))))
+      (ignore-errors (delete-directory tmp-dir t)))))
+
 (provide 'egaf-telegram-tests)
 ;;; egaf-telegram-tests.el ends here

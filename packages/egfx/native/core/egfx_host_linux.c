@@ -299,6 +299,8 @@ typedef struct {
 	int (*XDefineCursor)(Display *, Window, XID);
 	int (*XUndefineCursor)(Display *, Window);
 	int (*XFreeCursor)(Display *, XID);
+	unsigned long (*XInternAtom)(Display *, const char *, int);
+	Window (*XGetSelectionOwner)(Display *, unsigned long);
 
 	void (*XShapeCombineRectangles)(Display *, Window, int, int, int,
 	                                XRectangle *, int, int, int);
@@ -311,6 +313,8 @@ typedef struct {
 	int (*gtk_window_is_active)(void *);
 	const char *(*g_type_name)(uintptr_t);
 	void (*g_object_unref)(void *);
+	void *(*gdk_display_get_default)(void);
+	int (*gdk_display_is_composited)(void *);
 	struct wl_display *(*gdk_wayland_display_get_wl_display)(void *);
 
 	/* GTK3 / GDK3 symbols */
@@ -354,7 +358,6 @@ typedef struct {
 	void (*g_signal_handler_disconnect)(void *, unsigned long);
 	unsigned int (*g_idle_add)(int (*)(void *), void *);
 	int (*g_source_remove)(unsigned int);
-	void *(*gdk_display_get_default)(void);
 	void *(*gdk_keymap_get_for_display)(void *);
 	unsigned int (*gdk_keymap_get_modifier_state)(void *);
 	void *(*gdk_window_get_parent)(void *);
@@ -606,6 +609,8 @@ lx_ensure_libs (void)
 	SYM(g_lx.x11, XDefineCursor, "XDefineCursor");
 	SYM(g_lx.x11, XUndefineCursor, "XUndefineCursor");
 	SYM(g_lx.x11, XFreeCursor, "XFreeCursor");
+	SYM(g_lx.x11, XInternAtom, "XInternAtom");
+	SYM(g_lx.x11, XGetSelectionOwner, "XGetSelectionOwner");
 	SYM(g_lx.xext, XShapeCombineRectangles, "XShapeCombineRectangles");
 	SYM(g_lx.vulkan, vkGetInstanceProcAddr, "vkGetInstanceProcAddr");
 
@@ -616,6 +621,8 @@ lx_ensure_libs (void)
 	PSYM(gtk_active, gtk_window_is_active, "gtk_window_is_active");
 	PSYM(g_lx.gobject, g_type_name, "g_type_name");
 	PSYM(g_lx.gobject, g_object_unref, "g_object_unref");
+	PSYM(gdk_active, gdk_display_get_default, "gdk_display_get_default");
+	PSYM(gdk_active, gdk_display_is_composited, "gdk_display_is_composited");
 	PSYM(gdk_active, gdk_wayland_display_get_wl_display, "gdk_wayland_display_get_wl_display");
 
 	if (g_lx.is_gtk4) {
@@ -669,7 +676,6 @@ lx_ensure_libs (void)
 		PSYM(g_lx.gobject, g_signal_handler_disconnect, "g_signal_handler_disconnect");
 		PSYM(g_lx.glib, g_idle_add, "g_idle_add");
 		PSYM(g_lx.glib, g_source_remove, "g_source_remove");
-		PSYM(g_lx.gdk, gdk_display_get_default, "gdk_display_get_default");
 		PSYM(g_lx.gdk, gdk_keymap_get_for_display, "gdk_keymap_get_for_display");
 		PSYM(g_lx.gdk, gdk_keymap_get_modifier_state, "gdk_keymap_get_modifier_state");
 		PSYM(g_lx.gdk, gdk_window_get_parent, "gdk_window_get_parent");
@@ -726,6 +732,8 @@ lx_ensure_libs (void)
 /* -------------------------------------------------------------------------
    Process-wide shared Vulkan 1.0 Instance & Device setup
    ------------------------------------------------------------------------- */
+
+static bool lx_is_wayland (void);
 
 static bool
 lx_ensure_vulkan (void)
@@ -849,8 +857,27 @@ lx_ensure_vulkan (void)
 
 	Display *probe_dpy = NULL;
 	unsigned long probe_visid = 0;
-	if (get_xlib_present && g_lx.XOpenDisplay && g_lx.XDefaultScreen
-	    && g_lx.XDefaultVisual && getenv("DISPLAY")) {
+	int probe_depth = 0;
+	XVisual *probe_vis = NULL;
+	Window probe_win = 0;
+	Colormap probe_cmap = 0;
+	VkSurfaceKHR probe_surf = VK_NULL_HANDLE;
+	PFN_vkCreateXlibSurfaceKHR create_xlib_surf =
+		has_xlib ? (PFN_vkCreateXlibSurfaceKHR) gipa(inst, "vkCreateXlibSurfaceKHR") : NULL;
+	PFN_vkDestroySurfaceKHR destroy_surf =
+		(PFN_vkDestroySurfaceKHR) gipa(inst, "vkDestroySurfaceKHR");
+	PFN_vkGetPhysicalDeviceSurfaceSupportKHR get_surf_sup =
+		(PFN_vkGetPhysicalDeviceSurfaceSupportKHR)
+		gipa(inst, "vkGetPhysicalDeviceSurfaceSupportKHR");
+	PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR get_surf_caps =
+		(PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)
+		gipa(inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+	PFN_vkGetPhysicalDeviceSurfaceFormatsKHR get_surf_fmts =
+		(PFN_vkGetPhysicalDeviceSurfaceFormatsKHR)
+		gipa(inst, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+
+	if (!lx_is_wayland() && get_xlib_present && g_lx.XOpenDisplay
+	    && g_lx.XDefaultScreen && g_lx.XDefaultVisual && getenv("DISPLAY")) {
 		probe_dpy = g_lx.XOpenDisplay(NULL);
 		if (probe_dpy) {
 			lx_register_dpy(probe_dpy);
@@ -860,18 +887,55 @@ lx_ensure_vulkan (void)
 			if (g_lx.XMatchVisualInfo
 			    && g_lx.XMatchVisualInfo(probe_dpy, pscr, 32, LX_TRUE_COLOR, &pvi)) {
 				probe_visid = pvi.visualid;
+				probe_depth = pvi.depth;
+				probe_vis = pvi.visual;
 			} else {
 				XVisual *pv = g_lx.XDefaultVisual(probe_dpy, pscr);
-				if (pv) probe_visid = pv->visualid;
+				if (pv) {
+					probe_visid = pv->visualid;
+					probe_vis = pv;
+					probe_depth = g_lx.XDefaultDepth ? g_lx.XDefaultDepth(probe_dpy, pscr) : 24;
+				}
+			}
+			/* Create a 2x2 unmapped probe surface so we test actual X11 swapchain
+			   creation: hardware ICDs (anv/radv) report Xlib visual support even on
+			   DRI3-less software X servers (Xvfb, VNC, XRDP, SSH -X) where only
+			   software ICDs (Mesa lavapipe over MIT-SHM) can create swapchains. */
+			if (probe_vis && probe_depth > 0 && create_xlib_surf && destroy_surf
+			    && g_lx.XRootWindow && g_lx.XCreateColormap && g_lx.XCreateWindow) {
+				Window proot = g_lx.XRootWindow(probe_dpy, pscr);
+				probe_cmap = g_lx.XCreateColormap(probe_dpy, proot, probe_vis, LX_ALLOC_NONE);
+				XSetWindowAttributes swa;
+				memset(&swa, 0, sizeof swa);
+				swa.background_pixmap = LX_NONE;
+				swa.border_pixel = 0;
+				swa.colormap = probe_cmap;
+				probe_win = g_lx.XCreateWindow(
+					probe_dpy, proot, 0, 0, 2, 2, 0, probe_depth, LX_INPUT_OUTPUT,
+					probe_vis, LX_CW_BACK_PIXMAP | LX_CW_BORDER_PIX | LX_CW_COLORMAP, &swa);
+				if (probe_win) {
+					if (g_lx.XFlush) g_lx.XFlush(probe_dpy);
+					VkXlibSurfaceCreateInfoKHR xsci;
+					memset(&xsci, 0, sizeof xsci);
+					xsci.sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR;
+					xsci.dpy = probe_dpy;
+					xsci.window = probe_win;
+					if (create_xlib_surf(inst, &xsci, NULL, &probe_surf) != VK_SUCCESS)
+						probe_surf = VK_NULL_HANDLE;
+				}
 			}
 		}
 	}
 
-	VkPhysicalDevice best_pd = NULL;
-	uint32_t best_qfam = 0;
-	int best_score = -1;
+	typedef struct {
+		VkPhysicalDevice pd;
+		uint32_t qfam;
+		int score;
+	} lx_vk_cand_t;
+	lx_vk_cand_t *cands = calloc(npdev, sizeof *cands);
+	uint32_t ncand = 0;
 
-	for (uint32_t i = 0; i < npdev; i++) {
+	for (uint32_t i = 0; cands && i < npdev; i++) {
 		/* Must support VK_KHR_swapchain. */
 		uint32_t dext_cnt = 0;
 		enum_dev_ext(pdevs[i], NULL, &dext_cnt, NULL);
@@ -907,6 +971,11 @@ lx_ensure_vulkan (void)
 					bool pres = (probe_dpy && probe_visid && get_xlib_present)
 						? (get_xlib_present(pdevs[i], q, probe_dpy, probe_visid) == VK_TRUE)
 						: false;
+					if (pres && probe_surf && get_surf_sup) {
+						VkBool32 ssup = VK_FALSE;
+						if (get_surf_sup(pdevs[i], q, probe_surf, &ssup) != VK_SUCCESS || !ssup)
+							pres = false;
+					}
 					if (qfam < 0 || (pres && !q_can_present)) {
 						qfam = (int) q;
 						q_can_present = pres;
@@ -935,53 +1004,151 @@ lx_ensure_vulkan (void)
 		}
 		if (q_can_present)
 			score += 2000;
-		if (score > best_score) {
-			best_score = score;
-			best_pd = pdevs[i];
-			best_qfam = (uint32_t) qfam;
-		}
+		cands[ncand].pd = pdevs[i];
+		cands[ncand].qfam = (uint32_t) qfam;
+		cands[ncand].score = score;
+		ncand++;
 	}
+
+	/* Sort candidates descending by score. */
+	for (uint32_t i = 1; i < ncand; i++) {
+		lx_vk_cand_t cur = cands[i];
+		uint32_t j = i;
+		while (j > 0 && cands[j - 1].score < cur.score) {
+			cands[j] = cands[j - 1];
+			j--;
+		}
+		cands[j] = cur;
+	}
+
+	VkPhysicalDevice best_pd = NULL;
+	uint32_t best_qfam = 0;
+	VkDevice dev = NULL;
+	VkQueue queue = NULL;
+	static const char *const dev_exts[] = { "VK_KHR_swapchain" };
+
+	for (uint32_t i = 0; i < ncand; i++) {
+		float qprio = 1.0f;
+		VkDeviceQueueCreateInfo dqci;
+		memset(&dqci, 0, sizeof dqci);
+		dqci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+		dqci.queueFamilyIndex = cands[i].qfam;
+		dqci.queueCount = 1;
+		dqci.pQueuePriorities = &qprio;
+
+		VkDeviceCreateInfo dci;
+		memset(&dci, 0, sizeof dci);
+		dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+		dci.queueCreateInfoCount = 1;
+		dci.pQueueCreateInfos = &dqci;
+		dci.enabledExtensionCount = 1;
+		dci.ppEnabledExtensionNames = dev_exts;
+
+		VkDevice cand_dev = NULL;
+		if (create_dev(cands[i].pd, &dci, NULL, &cand_dev) != VK_SUCCESS || !cand_dev)
+			continue;
+		PFN_vkDestroyDevice destroy_dev =
+			(PFN_vkDestroyDevice) gdpa(cand_dev, "vkDestroyDevice");
+		VkQueue cand_q = NULL;
+		get_queue(cand_dev, cands[i].qfam, 0, &cand_q);
+		if (!cand_q) {
+			if (destroy_dev) destroy_dev(cand_dev, NULL);
+			continue;
+		}
+
+		if (probe_surf && get_surf_sup && get_surf_caps && get_surf_fmts) {
+			bool sc_ok = false;
+			VkBool32 ssup = VK_FALSE;
+			VkSurfaceCapabilitiesKHR caps;
+			memset(&caps, 0, sizeof caps);
+			PFN_vkCreateSwapchainKHR c_sc =
+				(PFN_vkCreateSwapchainKHR) gdpa(cand_dev, "vkCreateSwapchainKHR");
+			PFN_vkDestroySwapchainKHR d_sc =
+				(PFN_vkDestroySwapchainKHR) gdpa(cand_dev, "vkDestroySwapchainKHR");
+			if (c_sc && d_sc
+			    && get_surf_sup(cands[i].pd, cands[i].qfam, probe_surf, &ssup) == VK_SUCCESS
+			    && ssup
+			    && get_surf_caps(cands[i].pd, probe_surf, &caps) == VK_SUCCESS) {
+				uint32_t nfmt = 0;
+				VkFormat fmt = VK_FORMAT_B8G8R8A8_UNORM;
+				VkColorSpaceKHR cs = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+				if (get_surf_fmts(cands[i].pd, probe_surf, &nfmt, NULL) == VK_SUCCESS
+				    && nfmt > 0) {
+					VkSurfaceFormatKHR *fmts = calloc(nfmt, sizeof *fmts);
+					if (fmts && get_surf_fmts(cands[i].pd, probe_surf, &nfmt, fmts) == VK_SUCCESS
+					    && fmts[0].format != VK_FORMAT_UNDEFINED) {
+						fmt = fmts[0].format;
+						cs = fmts[0].colorSpace;
+					}
+					free(fmts);
+				}
+				uint32_t ew = (caps.currentExtent.width != 0xFFFFFFFFu
+				               && caps.currentExtent.width > 0)
+					? caps.currentExtent.width : 2u;
+				uint32_t eh = (caps.currentExtent.height != 0xFFFFFFFFu
+				               && caps.currentExtent.height > 0)
+					? caps.currentExtent.height : 2u;
+				if (ew < caps.minImageExtent.width)  ew = caps.minImageExtent.width;
+				if (eh < caps.minImageExtent.height) eh = caps.minImageExtent.height;
+				uint32_t icnt = caps.minImageCount < 2u ? 2u : caps.minImageCount;
+				if (caps.maxImageCount > 0 && icnt > caps.maxImageCount)
+					icnt = caps.maxImageCount;
+				VkFlags calpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+				if (!(caps.supportedCompositeAlpha & calpha) && caps.supportedCompositeAlpha) {
+					calpha = caps.supportedCompositeAlpha
+						& (uint32_t) (-(int32_t) caps.supportedCompositeAlpha);
+				}
+				VkSwapchainCreateInfoKHR scci;
+				memset(&scci, 0, sizeof scci);
+				scci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+				scci.surface = probe_surf;
+				scci.minImageCount = icnt;
+				scci.imageFormat = fmt;
+				scci.imageColorSpace = cs;
+				scci.imageExtent.width = ew;
+				scci.imageExtent.height = eh;
+				scci.imageArrayLayers = 1;
+				scci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+				scci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+				scci.preTransform = caps.currentTransform;
+				scci.compositeAlpha = calpha;
+				scci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+				scci.clipped = VK_TRUE;
+				VkSwapchainKHR test_sc = VK_NULL_HANDLE;
+				if (c_sc(cand_dev, &scci, NULL, &test_sc) == VK_SUCCESS && test_sc) {
+					d_sc(cand_dev, test_sc, NULL);
+					sc_ok = true;
+				}
+			}
+			if (!sc_ok) {
+				if (destroy_dev) destroy_dev(cand_dev, NULL);
+				continue;
+			}
+		}
+
+		best_pd = cands[i].pd;
+		best_qfam = cands[i].qfam;
+		dev = cand_dev;
+		queue = cand_q;
+		break;
+	}
+
+	if (probe_surf && destroy_surf)
+		destroy_surf(inst, probe_surf, NULL);
 	if (probe_dpy) {
+		if (probe_win && g_lx.XDestroyWindow)
+			g_lx.XDestroyWindow(probe_dpy, probe_win);
+		if (probe_cmap && g_lx.XFreeColormap)
+			g_lx.XFreeColormap(probe_dpy, probe_cmap);
+		if (g_lx.XFlush)
+			g_lx.XFlush(probe_dpy);
 		lx_unregister_dpy(probe_dpy);
 		g_lx.XCloseDisplay(probe_dpy);
 	}
+	free(cands);
 	free(pdevs);
 
-	if (!best_pd) {
-		if (destroy_inst) destroy_inst(inst, NULL);
-		pthread_mutex_unlock(&g_vk_mu);
-		return false;
-	}
-
-	float qprio = 1.0f;
-	VkDeviceQueueCreateInfo dqci;
-	memset(&dqci, 0, sizeof dqci);
-	dqci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-	dqci.queueFamilyIndex = best_qfam;
-	dqci.queueCount = 1;
-	dqci.pQueuePriorities = &qprio;
-
-	static const char *const dev_exts[] = { "VK_KHR_swapchain" };
-	VkDeviceCreateInfo dci;
-	memset(&dci, 0, sizeof dci);
-	dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-	dci.queueCreateInfoCount = 1;
-	dci.pQueueCreateInfos = &dqci;
-	dci.enabledExtensionCount = 1;
-	dci.ppEnabledExtensionNames = dev_exts;
-
-	VkDevice dev = NULL;
-	if (create_dev(best_pd, &dci, NULL, &dev) != VK_SUCCESS || !dev) {
-		if (destroy_inst) destroy_inst(inst, NULL);
-		pthread_mutex_unlock(&g_vk_mu);
-		return false;
-	}
-
-	VkQueue queue = NULL;
-	get_queue(dev, best_qfam, 0, &queue);
-	if (!queue) {
-		PFN_vkDestroyDevice destroy_dev = (PFN_vkDestroyDevice) gdpa(dev, "vkDestroyDevice");
-		if (destroy_dev) destroy_dev(dev, NULL);
+	if (!best_pd || !dev || !queue) {
 		if (destroy_inst) destroy_inst(inst, NULL);
 		pthread_mutex_unlock(&g_vk_mu);
 		return false;
@@ -2865,6 +3032,36 @@ cleanup:
 	return NULL;
 }
 
+static bool
+lx_x11_is_composited (void)
+{
+	if (g_lx.gdk_display_get_default && g_lx.gdk_display_is_composited) {
+		void *gd = g_lx.gdk_display_get_default();
+		if (gd)
+			return g_lx.gdk_display_is_composited(gd) != 0;
+	}
+	const char *d = getenv("DISPLAY");
+	if (!d || !d[0] || !g_lx.XOpenDisplay || !g_lx.XCloseDisplay
+	    || !g_lx.XDefaultScreen || !g_lx.XInternAtom || !g_lx.XGetSelectionOwner)
+		return false;
+	Display *dpy = g_lx.XOpenDisplay(NULL);
+	if (!dpy)
+		return false;
+	int scr = g_lx.XDefaultScreen(dpy);
+	char atom_name[32];
+	snprintf(atom_name, sizeof atom_name, "_NET_WM_CM_S%d", scr);
+	unsigned long cm_atom = g_lx.XInternAtom(dpy, atom_name, 1);
+	bool comp = (cm_atom != 0 && g_lx.XGetSelectionOwner(dpy, cm_atom) != 0);
+	if (comp && g_lx.XMatchVisualInfo) {
+		XVisualInfo vi;
+		memset(&vi, 0, sizeof vi);
+		if (!g_lx.XMatchVisualInfo(dpy, scr, 32, LX_TRUE_COLOR, &vi))
+			comp = false;
+	}
+	g_lx.XCloseDisplay(dpy);
+	return comp;
+}
+
 void
 egfx_host_get_caps (egfx_platform_caps_t *out)
 {
@@ -2875,7 +3072,7 @@ egfx_host_get_caps (egfx_platform_caps_t *out)
 	out->platform_name = "linux";
 	out->display_name = wl ? "wayland" : "x11";
 	out->gpu_api_name = "vulkan";
-	out->supports_transparent = true;
+	out->supports_transparent = wl ? true : lx_x11_is_composited();
 	out->supports_region_mask = wl ? true : (g_lx.XShapeCombineRectangles != NULL);
 	out->supports_gestures = false;
 	out->supports_capture_keys = !wl && (g_lx.XSelectInput != NULL);

@@ -55,6 +55,8 @@
   video-tmp-dir
   video-file-path
   video-pending-fid
+  voice-pending-fid
+  voice-pending-msg
   draft-timer
   scroll-watch-timer
   (last-scroll-y 1e9))
@@ -227,53 +229,121 @@
             egaf-telegram-state-dir)
        (locate-user-emacs-file "egaf-telegram"))))
 
-(defun egaf-telegram-api--find-executable (prog &optional extra-dirs)
-  "Locate executable PROG across `exec-path' and EXTRA-DIRS."
-  (cond
-   ((not (and (stringp prog) (not (string-empty-p prog)))) nil)
-   ((and (file-name-directory prog)
-         (file-executable-p (expand-file-name prog)))
-    (expand-file-name prog))
-   ((executable-find prog))
-   (t
-    (let* ((dirs (append '("/opt/homebrew/bin"
-                           "/usr/local/bin"
-                           "/usr/bin"
-                           "~/.local/bin")
-                         (when (eq system-type 'windows-nt)
-                           '("C:/msys64/ucrt64/bin" "C:/msys64/mingw64/bin"))
-                         extra-dirs))
-           (exec-path (append (mapcar #'expand-file-name dirs) exec-path)))
-      (executable-find prog)))))
+(defconst egaf-telegram-api--package-root
+  (let* ((here (or (bound-and-true-p byte-compile-current-file)
+                   (and load-file-name
+                        (not (string-suffix-p ".eln" load-file-name))
+                        load-file-name)
+                   buffer-file-name))
+         (dir (and (stringp here) (file-name-directory (file-truename here)))))
+    (and dir
+         (if (equal (file-name-nondirectory (directory-file-name dir)) "lisp")
+             (file-name-directory (directory-file-name dir))
+           dir)))
+  "Load-time package root directory for `egaf-telegram'.")
+
+(defun egaf-telegram-api--windows-store-stub-p (path)
+  "Return non-nil when PATH is a 0-byte Windows `WindowsApps' Store stub."
+  (and (eq system-type 'windows-nt)
+       (stringp path)
+       (string-match-p "[/\\\\]WindowsApps[/\\\\]" path)
+       (let ((attrs (file-attributes path)))
+         (or (null attrs)
+             (eql 0 (file-attribute-size attrs))))))
+
+(defun egaf-telegram-api--find-executable (prog &optional extra-dirs reject-fn)
+  "Locate executable PROG across `exec-path' and EXTRA-DIRS.
+Optional REJECT-FN filters out unusable matches (such as 0-byte Windows Store
+`WindowsApps/python3.exe' execution aliases)."
+  (when (and (stringp prog) (not (string-empty-p prog)))
+    (if (file-name-directory prog)
+        (let ((exp (or (executable-find (expand-file-name prog))
+                       (and (file-executable-p (expand-file-name prog))
+                            (expand-file-name prog)))))
+          (and exp (not (and reject-fn (funcall reject-fn exp))) exp))
+      (let* ((dirs (append '("/opt/homebrew/bin"
+                             "/usr/local/bin"
+                             "/usr/bin"
+                             "~/.local/bin")
+                           (when (eq system-type 'windows-nt)
+                             (list "C:/msys64/ucrt64/bin"
+                                   "C:/msys64/mingw64/bin"
+                                   "C:/ProgramData/chocolatey/bin"
+                                   (expand-file-name "scoop/shims" "~")
+                                   (expand-file-name "AppData/Local/Microsoft/WinGet/Links" "~")))
+                           extra-dirs))
+             (search-path (append exec-path (mapcar #'expand-file-name dirs))))
+        (if (not reject-fn)
+            (let ((exec-path search-path))
+              (executable-find prog))
+          (locate-file prog search-path exec-suffixes
+                       (lambda (f)
+                         (and (file-regular-p f)
+                              (file-executable-p f)
+                              (not (funcall reject-fn f))))))))))
 
 (defun egaf-telegram-api--python-executable ()
-  "Locate Python 3 executable."
-  (egaf-telegram-api--find-executable
-   (or (and (boundp 'egaf-telegram-python-program) egaf-telegram-python-program)
-       "python3")
-   (when (eq system-type 'windows-nt)
-     '("C:/Python312" "C:/Python311"))))
+  "Locate Python 3 executable, skipping Windows Store `WindowsApps' 0-byte stubs."
+  (let* ((raw (and (boundp 'egaf-telegram-python-program)
+                   egaf-telegram-python-program))
+         (prog (if (and (stringp raw) (not (string-empty-p raw))) raw "python3"))
+         (win-dirs
+          (when (eq system-type 'windows-nt)
+            (append
+             (nreverse (ignore-errors
+                         (file-expand-wildcards
+                          (expand-file-name "AppData/Local/Programs/Python/Python3*" "~"))))
+             (nreverse (ignore-errors
+                         (file-expand-wildcards
+                          (expand-file-name "Apps/Python3*" "~"))))
+             (nreverse (ignore-errors (file-expand-wildcards "C:/Python3*")))
+             (nreverse (ignore-errors (file-expand-wildcards "C:/Program Files/Python3*")))
+             (list (expand-file-name "scoop/apps/python/current" "~")))))
+         (names (if (and (eq system-type 'windows-nt) (equal prog "python3"))
+                    '("python3" "python")
+                  (list prog))))
+    (cl-loop for name in names
+             for hit = (egaf-telegram-api--find-executable
+                        name win-dirs #'egaf-telegram-api--windows-store-stub-p)
+             when hit return hit)))
 
 (defun egaf-telegram-api--mpv-executable ()
   "Locate `mpv' executable for voice & video audio playback."
   (egaf-telegram-api--find-executable
    (or (and (boundp 'egaf-telegram-mpv-program) egaf-telegram-mpv-program) "mpv")
-   '("/Applications/mpv.app/Contents/MacOS")))
+   (append '("/Applications/mpv.app/Contents/MacOS")
+           (when (eq system-type 'windows-nt)
+             (append
+              (list "C:/Program Files/mpv"
+                    (expand-file-name "scoop/apps/mpv/current" "~"))
+              (ignore-errors
+                (file-expand-wildcards
+                 (expand-file-name "AppData/Local/Microsoft/WinGet/Packages/*mpv*" "~"))))))))
 
 (defun egaf-telegram-api--ffplay-executable ()
   "Locate `ffplay' executable as fallback audio player when `mpv' is absent."
-  (egaf-telegram-api--find-executable "ffplay"))
+  (egaf-telegram-api--find-executable
+   "ffplay"
+   (when (eq system-type 'windows-nt)
+     (list "C:/Program Files/ffmpeg/bin"
+           (expand-file-name "scoop/apps/ffmpeg/current/bin" "~")))))
 
 (defun egaf-telegram-api--ffmpeg-executable ()
   "Locate `ffmpeg' executable for 24 FPS GPU video & GIF frame decoding."
   (egaf-telegram-api--find-executable
    (or (and (boundp 'egaf-telegram-ffmpeg-program) egaf-telegram-ffmpeg-program)
-       "ffmpeg")))
+       "ffmpeg")
+   (when (eq system-type 'windows-nt)
+     (list "C:/Program Files/ffmpeg/bin"
+           (expand-file-name "scoop/apps/ffmpeg/current/bin" "~")))))
 
 (defun egaf-telegram-api--script-path (rel-script)
   "Locate REL-SCRIPT (`scripts/tdlib-worker.py' etc.) inside package root."
   (let ((cands (list (locate-library "egaf-telegram")
                      (locate-library "egaf-telegram-api")
+                     (and (stringp egaf-telegram-api--package-root)
+                          (expand-file-name "egaf-telegram.el"
+                                            egaf-telegram-api--package-root))
                      (and load-file-name
                           (not (string-suffix-p ".eln" load-file-name))
                           load-file-name)
@@ -1360,17 +1430,7 @@
                      (consp (egaf-untracked (egaf-get app :chats))))
             (let ((first-cid (plist-get (car (egaf-untracked (egaf-get app :chats))) :id)))
               (when first-cid
-                (egaf-telegram-api-select-chat cl app first-cid))))
-          ;; Pre-warm recent stickers & saved GIFs asynchronously so `☺' opens in 0 ms
-          (when (and (not noninteractive)
-                     (not (eq egfx-default-backend 'mock))
-                     (null (egaf-untracked (egaf-get app :picker-stickers))))
-            (run-at-time
-             0.8 nil
-             (lambda ()
-               (when (and (egaf-live-p app)
-                          (null (egaf-untracked (egaf-get app :picker-stickers))))
-                 (egaf-telegram-api-load-picker-media cl app))))))))))
+                (egaf-telegram-api-select-chat cl app first-cid)))))))))
 
 (defun egaf-telegram-api--patch-file-entry (fobj file-ht)
   "Return updated copy of file plist FOBJ if its `:file_id' is in FILE-HT."
@@ -1498,7 +1558,25 @@
                 (egaf-telegram-api-start-video
                  client app (plist-get upd :path)
                  :start 0.0
-                 :loop (member kind '("animation" "video_note")))))))))))
+                 :loop (member kind '("animation" "video_note"))))))))
+      ;; Auto-start pending voice/audio message playback the moment download completes!
+      (let* ((v-fid (egaf-telegram-client-voice-pending-fid client))
+             (v-upd (and v-fid (gethash v-fid fht))))
+        (when (and v-upd
+                   (egaf-telegram-api--json-bool (plist-get v-upd :completed))
+                   (stringp (plist-get v-upd :path))
+                   (not (string-empty-p (plist-get v-upd :path))))
+          (let* ((v-msg (egaf-telegram-client-voice-pending-msg client))
+                 (v-mid (and v-msg (plist-get v-msg :id)))
+                 (live-m (or (and v-mid
+                                  (cl-find v-mid (egaf-untracked (egaf-get app :messages))
+                                           :key (lambda (m) (plist-get m :id))
+                                           :test #'eql))
+                             (and v-msg (egaf-telegram-api--patch-files-in-msg v-msg fht)))))
+            (setf (egaf-telegram-client-voice-pending-fid client) nil
+                  (egaf-telegram-client-voice-pending-msg client) nil)
+            (when live-m
+              (egaf-telegram-api-toggle-voice client app live-m))))))))
 
 (defun egaf-telegram-api--on-worker-event (client payload)
   "Handle unsolicited NDJSON push PAYLOAD from TDLib worker on CLIENT."
@@ -3129,6 +3207,8 @@
                 (and (stringp fpath) (not (string-empty-p fpath)) (file-exists-p fpath)))
             (egaf-telegram-api-toggle-voice client app msg)
           (when (and (integerp fid) (> fid 0))
+            (setf (egaf-telegram-client-voice-pending-fid client) fid
+                  (egaf-telegram-client-voice-pending-msg client) msg)
             (egaf-telegram-api-notify app "Downloading voice message…" 'info 1.4)
             (egaf-telegram-api-call client "download_file" (list :file_id fid) nil)))))
      (t

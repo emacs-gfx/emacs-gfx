@@ -307,6 +307,8 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
                                    (and (integerp cfg-arity) (>= cfg-arity 34))))
                        (has-33 (or has-34
                                    (and (integerp cfg-arity) (>= cfg-arity 33))))
+                       (has-32 (or has-33
+                                   (and (integerp cfg-arity) (>= cfg-arity 32))))
                        (cfg-key (list fg x y w h cx cy cw ch
                                       trans opac cr zi pm km pac fps bg holes fit flt rhi gp-on)))
                   (unless (equal cfg-key (egfx-surface-last-configure-key surface))
@@ -339,6 +341,15 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
                              t trans opac cr zi pm km pac fps
                              (nth 0 bg) (nth 1 bg) (nth 2 bg) (nth 3 bg)
                              holes fit flt rhi))
+                           (has-32
+                            (egfx--native-surface-configure
+                             handle
+                             (nth 0 fg) (nth 1 fg) (nth 2 fg) (nth 3 fg)
+                             (nth 4 fg) (nth 5 fg) (nth 6 fg)
+                             x y w h cx cy cw ch
+                             t trans opac cr zi pm km pac fps
+                             (nth 0 bg) (nth 1 bg) (nth 2 bg) (nth 3 bg)
+                             holes fit flt))
                            (t
                             (egfx--native-surface-configure
                              handle
@@ -347,7 +358,7 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
                              x y w h cx cy cw ch
                              t trans opac cr zi pm km pac fps
                              (nth 0 bg) (nth 1 bg) (nth 2 bg) (nth 3 bg)
-                             holes fit flt)))
+                             holes)))
                       (setf (egfx-surface-last-configure-key surface) cfg-key)))
                   (egfx--sync-surface-ime-spot surface geom fg)))))
           (unless (egfx--native-backend-p backend)

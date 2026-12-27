@@ -492,6 +492,23 @@ buffer switch."
     (cons (min fw (round (* (float dp-w) sc)))
           (min fh (round (* (float dp-h) sc))))))
 
+(defun egfx-browser--shell-sync-child-canvas-size (frame app w h)
+  "Resize child FRAME to W x H and match APP and its canvas to inner client edges."
+  (let ((frame-resize-pixelwise t))
+    (set-frame-size frame w h t)
+    (let* ((ie (ignore-errors (frame-edges frame 'inner-edges)))
+           (cw (if (and ie (> (- (nth 2 ie) (nth 0 ie)) 0))
+                   (- (nth 2 ie) (nth 0 ie))
+                 w))
+           (ch (if (and ie (> (- (nth 3 ie) (nth 1 ie)) 0))
+                   (- (nth 3 ie) (nth 1 ie))
+                 h)))
+      (when (egaf-live-p app)
+        (setf (egaf-app-width app) (float cw)
+              (egaf-app-height app) (float ch))
+        (when-let* ((cv (egaf-canvas-of app)))
+          (egfx-configure cv :width cw :height ch))))))
+
 (defun egfx-browser--shell-effective-topbar-height (&optional frame win-h)
   "Return effective top-bar pixel height honoring `egfx-browser-topbar-height'."
   (let* ((classic-p (and (eq (egfx-browser--effective-chrome-layout) 'classic)
@@ -738,10 +755,8 @@ and rasterizes glyphs natively at `dp * ui-scale * OS-DPI'."
                       egfx-browser--omni-source-window
                     (selected-window)))
              (msz (egfx-browser--shell-modal-size 780 496 parent)))
-        (set-frame-size egfx-browser--omni-frame (car msz) (cdr msz) t)
-        (when-let* ((cv (and (egaf-live-p egfx-browser--omni-app)
-                             (egaf-canvas-of egfx-browser--omni-app))))
-          (egfx-configure cv :width (car msz) :height (cdr msz)))
+        (egfx-browser--shell-sync-child-canvas-size
+         egfx-browser--omni-frame egfx-browser--omni-app (car msz) (cdr msz))
         (egfx-browser--popup-center-frame egfx-browser--omni-frame win)
         (when (fboundp 'egfx-refresh) (egfx-refresh))
         (when (egaf-live-p egfx-browser--omni-app)
@@ -4616,6 +4631,18 @@ clicks on visible tabs (0.0px layout jitter)."
 ;; Persistent EGAF Shell & Narrow `< 900px' Floating Drawer Lifecycle
 ;; ---------------------------------------------------------------------------
 
+(defun egfx-browser--modal-scrim-supported-p (&optional parent)
+  "Return non-nil when PARENT supports a translucent GPU backdrop scrim."
+  (or egfx-browser--force-egaf-shell
+      (let ((f (or (and (framep parent) (frame-live-p parent) parent)
+                   (selected-frame))))
+        (and (not noninteractive)
+             (framep f)
+             (frame-live-p f)
+             (display-graphic-p f)
+             (egfx-available-p 'native-gpu f)
+             (plist-get (egfx-capabilities f) :transparent)))))
+
 (defun egfx-browser--shell-ensure-app ()
   "Ensure the persistent EGAF browser chrome app is mounted and return it."
   (if (and (egaf-live-p egfx-browser--shell-app)
@@ -4650,7 +4677,8 @@ clicks on visible tabs (0.0px layout jitter)."
                  (not noninteractive)
                  (display-graphic-p)
                  (egfx-available-p 'native-gpu))
-        (ignore-errors (egfx-browser--modal-scrim-ensure))
+        (when (egfx-browser--modal-scrim-supported-p)
+          (ignore-errors (egfx-browser--modal-scrim-ensure)))
         (when (eq system-type 'windows-nt)
           (run-with-idle-timer
            0.45 nil
@@ -5010,6 +5038,7 @@ before `egfx--detect-child-frame-occlusion' can punch its hole."
     (when (and (framep parent)
                (frame-live-p parent)
                (display-graphic-p parent)
+               (egfx-browser--modal-scrim-supported-p parent)
                (framep cf)
                (frame-live-p cf)
                (eq (frame-visible-p cf) t))
@@ -5144,14 +5173,7 @@ modal child frame calls `make-frame-visible' in the same synchronous turn."
   "Show, repaint, or hide the translucent GPU modal backdrop scrim."
   (egfx-browser--modal-enforce-closed-frames)
   (let ((tgt (egfx-browser--modal-scrim-active-target)))
-    (if (and tgt
-             (or egfx-browser--force-egaf-shell
-                 (let ((parent (plist-get tgt :parent)))
-                   (and (not noninteractive)
-                        (framep parent)
-                        (frame-live-p parent)
-                        (display-graphic-p parent)
-                        (egfx-available-p 'native-gpu parent)))))
+    (if (and tgt (egfx-browser--modal-scrim-supported-p (plist-get tgt :parent)))
         (let ((cv (egfx-browser--modal-scrim-ensure)))
           (egfx-browser--modal-scrim-paint cv tgt)
           (when (and (not egfx-browser--force-egaf-shell)
@@ -5705,7 +5727,7 @@ When IN-EMACS is non-nil on a download item, opens directly in Emacs."
             (in-cur (egfx-browser-goto q))
             (t (egfx-browser-open q))))))))))
 
-(defun egfx-browser--omni-render (app st _vw vh)
+(defun egfx-browser--omni-render (app st vw vh)
   "Render unified 6-section two-pane EGAF Browser Hub with direct in-card input."
   (let* ((_rev (egaf-get app :rev 0))
          (base-px (float (or (egaf-style-get st :shell-base-px) 13.5)))
@@ -5903,84 +5925,134 @@ When IN-EMACS is non-nil on a download item, opens directly in Emacs."
                                 (egaf-box :width 5.5 :height 5.5 :radius 99.0 :bg bcol :flex-shrink 0.0))
                               (egaf-text (or (plist-get it :badge) "")
                                          :size (- base-px 2.5) :weight 'semibold :color fg-sec)))))))
-        ;; Right live snapshot & quick-actions preview pane
-        (egaf-vstack :width 268.0 :height 'fill :padding 12.0 :gap 10.0
-                     :bg in-bg :border-left (list 1.0 bdr-sub) :flex-shrink 0.0
-          (if (null sel-item)
-              (egaf-spacer)
-            (let ((thumb (plist-get sel-item :thumb))
-                  (preview-h (max 72.0 (min 140.0 (- (float (or vh 496.0)) 280.0))))
-                  (ttl (or (plist-get sel-item :title) ""))
-                  (sub (or (plist-get sel-item :subtitle) ""))
-                  (iurl (or (plist-get sel-item :url) ""))
-                  (ikind (plist-get sel-item :kind))
-                  (snip (plist-get sel-item :snippet)))
-              (list
-               (if (and (stringp thumb) (file-readable-p thumb))
-                   (egaf-box :width 'fill :height preview-h :radius 6.0 :overflow 'hidden
-                             :bg surf2 :border (list 1.0 bdr-sub)
-                     (egaf-image thumb :width 244.0 :height preview-h :radius 6.0))
-                 (egaf-vstack :width 'fill :height preview-h :radius 6.0
-                              :align 'center :justify 'center :gap 8.0
-                              :bg surf2 :border (list 1.0 bdr-sub)
-                   (if (memq ikind '(folder download))
-                       (egfx-browser--vec-doc accent 26.0)
-                     (egfx-browser--shell-favicon iurl st (plist-get sel-item :private)
-                                                  (plist-get sel-item :buffer) 26.0))
-                   (egaf-text (or (plist-get sel-item :badge) "Preview")
-                              :size (- base-px 1.5) :color fg-sec)))
-               (egaf-vstack :width 'fill :gap 4.0
-                 (egaf-text ttl :size base-px :weight 'bold :color fg
-                            :max-lines 2 :ellipsis t)
-                 (egaf-text sub :size (- base-px 2.0) :color fg-mut :ellipsis t)
-                 (when (and (stringp snip) (not (string-empty-p snip)))
-                   (egaf-box :width 'fill :padding 8.0 :radius 5.0 :bg surf2
-                     (egaf-text snip :size (- base-px 2.0) :color fg-sec
-                                :max-lines 3 :ellipsis t))))
-               (egaf-spacer)
-               (egaf-vstack :width 'fill :gap 6.0 :flex-shrink 0.0
-                 (egaf-hstack :width 'fill :gap 8.0
-                   (egaf-box :id 'omni-btn-open :height 32.0 :flex 1.0 :radius 7.0
-                             :align 'center :justify 'center :cursor 'pointer
-                             :bg cta-bg :border (list 1.0 bdr)
-                             :hover (list :bg cta-hov)
-                             :on-click (lambda (_e)
-                                         (egfx-browser--omni-activate-item sel-item))
-                     (egaf-text (if (eq ikind 'folder) "Open Group" "Open")
-                                :size (- base-px 1.0) :weight 'semibold
-                                :color cta-fg :ellipsis nil))
-                   (unless (eq ikind 'folder)
-                     (egaf-box :id (if (eq ikind 'download) 'omni-btn-reveal 'omni-btn-split)
-                               :height 32.0 :flex 1.0 :radius 7.0
-                               :align 'center :justify 'center :cursor 'pointer
-                               :bg surf2 :border (list 1.0 bdr-sub)
-                               :hover (list :bg hov-bg)
-                               :on-click (lambda (_e)
-                                           (egfx-browser--omni-activate-item sel-item t))
-                       (egaf-text (if (eq ikind 'download)
-                                      (if (fboundp 'egfx-browser--download-reveal-label)
-                                          (egfx-browser--download-reveal-label
-                                           (plist-get sel-item :download))
-                                        "Show in Folder")
-                                    "Split View")
-                                  :size (- base-px 1.0) :weight 'semibold
-                                  :color fg-sec :ellipsis nil))))
-                 (unless (eq ikind 'folder)
-                   (egaf-hstack :width 'fill :gap 8.0
-                     (egaf-box :id 'omni-btn-copy :height 26.0 :flex 1.0 :radius 6.0
-                               :align 'center :justify 'center :cursor 'pointer
-                               :bg surf2 :hover (list :bg hov-bg)
-                               :on-click (lambda (_e)
-                                           (egfx-browser--omni-copy-item sel-item))
-                       (egaf-text "Copy (M-w)" :size (- base-px 2.0) :color fg-sec))
-                     (when (memq ikind '(tab earlier bookmark history download))
-                       (egaf-box :id 'omni-btn-delete :height 26.0 :flex 1.0 :radius 6.0
+        ;; Right live snapshot & quick-actions preview pane (collapsed below 500 dp)
+        (when (>= (float (or vw 780.0)) 500.0)
+          (let* ((wide-pane-p (>= (float (or vw 780.0)) 640.0))
+                 (pane-w (if wide-pane-p 268.0 204.0))
+                 (img-w (- pane-w 24.0)))
+            (egaf-vstack :width pane-w :height 'fill :padding 12.0 :gap 10.0
+                         :bg in-bg :border-left (list 1.0 bdr-sub) :flex-shrink 0.0
+              (if (null sel-item)
+                  (egaf-spacer)
+                (let ((thumb (plist-get sel-item :thumb))
+                      (preview-h (max 72.0 (min 140.0 (- (float (or vh 496.0)) 280.0))))
+                      (ttl (or (plist-get sel-item :title) ""))
+                      (sub (or (plist-get sel-item :subtitle) ""))
+                      (iurl (or (plist-get sel-item :url) ""))
+                      (ikind (plist-get sel-item :kind))
+                      (snip (plist-get sel-item :snippet)))
+                  (list
+                   (if (and (stringp thumb) (file-readable-p thumb))
+                       (egaf-box :width 'fill :height preview-h :radius 6.0 :overflow 'hidden
+                                 :bg surf2 :border (list 1.0 bdr-sub)
+                         (egaf-image thumb :width img-w :height preview-h :radius 6.0))
+                     (egaf-vstack :width 'fill :height preview-h :radius 6.0
+                                  :align 'center :justify 'center :gap 8.0
+                                  :bg surf2 :border (list 1.0 bdr-sub)
+                       (if (memq ikind '(folder download))
+                           (egfx-browser--vec-doc accent 26.0)
+                         (egfx-browser--shell-favicon iurl st (plist-get sel-item :private)
+                                                      (plist-get sel-item :buffer) 26.0))
+                       (egaf-text (or (plist-get sel-item :badge) "Preview")
+                                  :size (- base-px 1.5) :color fg-sec)))
+                   (egaf-vstack :width 'fill :gap 4.0
+                     (egaf-text ttl :size base-px :weight 'bold :color fg
+                                :max-lines 2 :ellipsis t)
+                     (egaf-text sub :size (- base-px 2.0) :color fg-mut :ellipsis t)
+                     (when (and (stringp snip) (not (string-empty-p snip)))
+                       (egaf-box :width 'fill :padding 8.0 :radius 5.0 :bg surf2
+                         (egaf-text snip :size (- base-px 2.0) :color fg-sec
+                                    :max-lines 3 :ellipsis t))))
+                   (egaf-spacer)
+                   (egaf-vstack :width 'fill :gap 6.0 :flex-shrink 0.0
+                     (egaf-hstack :width 'fill :gap 8.0
+                       (egaf-box :id 'omni-btn-open :height 32.0 :flex 1.0 :radius 7.0
                                  :align 'center :justify 'center :cursor 'pointer
-                                 :bg surf2 :hover (list :bg (egaf-color-alpha danger 0.18))
+                                 :bg cta-bg :border (list 1.0 bdr)
+                                 :hover (list :bg cta-hov)
                                  :on-click (lambda (_e)
-                                             (egfx-browser--omni-delete-item sel-item))
-                         (egaf-text (if (memq ikind '(tab earlier)) "Close (M-d)" "Delete (M-d)")
-                                    :size (- base-px 2.0) :color fg-sec)))))))))))
+                                             (egfx-browser--omni-activate-item sel-item))
+                         (egaf-text (if (eq ikind 'folder) "Open Group" "Open")
+                                    :size (- base-px 1.0) :weight 'semibold
+                                    :color cta-fg :ellipsis nil))
+                       (unless (eq ikind 'folder)
+                         (egaf-box :id (if (eq ikind 'download) 'omni-btn-reveal 'omni-btn-split)
+                                   :height 32.0 :flex 1.0 :radius 7.0
+                                   :align 'center :justify 'center :cursor 'pointer
+                                   :bg surf2 :border (list 1.0 bdr-sub)
+                                   :hover (list :bg hov-bg)
+                                   :on-click (lambda (_e)
+                                               (egfx-browser--omni-activate-item sel-item t))
+                           (egaf-text (if (eq ikind 'download)
+                                          (if (fboundp 'egfx-browser--download-reveal-label)
+                                              (egfx-browser--download-reveal-label
+                                               (plist-get sel-item :download))
+                                            "Show in Folder")
+                                        "Split View")
+                                      :size (- base-px 1.0) :weight 'semibold
+                                      :color fg-sec :ellipsis t))))
+                     (unless (eq ikind 'folder)
+                       (egaf-hstack :width 'fill :gap 8.0
+                         (egaf-box :id 'omni-btn-copy :height 26.0 :flex 1.0 :radius 6.0
+                                   :align 'center :justify 'center :cursor 'pointer
+                                   :bg surf2 :hover (list :bg hov-bg)
+                                   :on-click (lambda (_e)
+                                               (egfx-browser--omni-copy-item sel-item))
+                           (egaf-text "Copy (M-w)" :size (- base-px 2.0) :color fg-sec))
+                         (when (memq ikind '(tab earlier bookmark history download))
+                           (egaf-box :id 'omni-btn-delete :height 26.0 :flex 1.0 :radius 6.0
+                                     :align 'center :justify 'center :cursor 'pointer
+                                     :bg surf2 :hover (list :bg (egaf-color-alpha danger 0.18))
+                                     :on-click (lambda (_e)
+                                                 (egfx-browser--omni-delete-item sel-item))
+                             (egaf-text (if (memq ikind '(tab earlier)) "Close (M-d)" "Delete (M-d)")
+                                        :size (- base-px 2.0) :color fg-sec)))))))))))))
+      ;; Compact bottom quick-actions bar when narrow (< 500 dp, e.g. HiDPI narrow frame)
+      (when (and (< (float (or vw 780.0)) 500.0) sel-item)
+        (let ((ikind (plist-get sel-item :kind)))
+          (egaf-hstack :width 'fill :height 36.0 :padding '(0 10) :gap 6.0
+                       :align 'center :bg in-bg :border-top (list 1.0 bdr-sub)
+                       :flex-shrink 0.0
+            (egaf-box :id 'omni-btn-open :height 26.0 :flex 1.0 :radius 6.0
+                      :align 'center :justify 'center :cursor 'pointer
+                      :bg cta-bg :border (list 1.0 bdr)
+                      :hover (list :bg cta-hov)
+                      :on-click (lambda (_e)
+                                  (egfx-browser--omni-activate-item sel-item))
+              (egaf-text (if (eq ikind 'folder) "Open Group" "Open")
+                         :size (- base-px 1.5) :weight 'semibold :color cta-fg))
+            (unless (eq ikind 'folder)
+              (egaf-box :id (if (eq ikind 'download) 'omni-btn-reveal 'omni-btn-split)
+                        :height 26.0 :flex 1.0 :radius 6.0
+                        :align 'center :justify 'center :cursor 'pointer
+                        :bg surf2 :border (list 1.0 bdr-sub)
+                        :hover (list :bg hov-bg)
+                        :on-click (lambda (_e)
+                                    (egfx-browser--omni-activate-item sel-item t))
+                (egaf-text (if (eq ikind 'download)
+                               (if (fboundp 'egfx-browser--download-reveal-label)
+                                   (egfx-browser--download-reveal-label
+                                    (plist-get sel-item :download))
+                                 "Show in Folder")
+                             "Split View")
+                           :size (- base-px 1.5) :weight 'semibold
+                           :color fg-sec :ellipsis t)))
+            (unless (eq ikind 'folder)
+              (egaf-box :id 'omni-btn-copy :height 26.0 :padding '(0 8) :radius 6.0
+                        :align 'center :justify 'center :cursor 'pointer
+                        :bg surf2 :hover (list :bg hov-bg) :flex-shrink 0.0
+                        :on-click (lambda (_e)
+                                    (egfx-browser--omni-copy-item sel-item))
+                (egaf-text "Copy" :size (- base-px 2.0) :color fg-sec)))
+            (when (memq ikind '(tab earlier bookmark history download))
+              (egaf-box :id 'omni-btn-delete :height 26.0 :padding '(0 8) :radius 6.0
+                        :align 'center :justify 'center :cursor 'pointer
+                        :bg surf2 :hover (list :bg (egaf-color-alpha danger 0.18))
+                        :flex-shrink 0.0
+                        :on-click (lambda (_e)
+                                    (egfx-browser--omni-delete-item sel-item))
+                (egaf-text (if (memq ikind '(tab earlier)) "Close" "Delete")
+                           :size (- base-px 2.0) :color fg-sec))))))
       ;; Row 4: Bottom shortcut hint bar
       (egaf-hstack :width 'fill :height 28.0 :padding '(0 12) :gap 10.0 :align 'center
                    :border-top (list 1.0 bdr-sub)
@@ -6329,11 +6401,9 @@ SECTION is one of `all', `tabs', `bookmarks', `history', `downloads', `memory'."
                 (egaf-dispatch-key app "s-a"))
               (egfx-browser--modal-scrim-sync))
           (egfx-with-sync-inhibited
-            (let* ((frame-resize-pixelwise t)
-                   (msz (egfx-browser--shell-modal-size 780 496 parent)))
-              (set-frame-size egfx-browser--omni-frame (car msz) (cdr msz) t)
-              (when-let* ((cv (egaf-canvas-of app)))
-                (egfx-configure cv :width (car msz) :height (cdr msz)))
+            (let ((msz (egfx-browser--shell-modal-size 780 496 parent)))
+              (egfx-browser--shell-sync-child-canvas-size
+               egfx-browser--omni-frame app (car msz) (cdr msz))
               (egfx-browser--popup-center-frame egfx-browser--omni-frame win))
             (egaf-batch
               (ignore-errors (egaf-scroll-to app 'omni-list-scroll 0.0))
@@ -6348,7 +6418,7 @@ SECTION is one of `all', `tabs', `bookmarks', `history', `downloads', `memory'."
             (when (and edit-url (not (string-empty-p init-q)))
               (egaf-dispatch-key app "s-a"))
             (make-frame-visible egfx-browser--omni-frame)
-            (when (egfx-available-p 'native-gpu parent)
+            (when (egfx-browser--modal-scrim-supported-p parent)
               (egfx-browser--modal-scrim-paint
                (egfx-browser--modal-scrim-ensure)
                (egfx-browser--modal-scrim-active-target)))
@@ -6646,10 +6716,9 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
               (egaf-refresh app))
             (egfx-browser--modal-scrim-sync))
         (egfx-with-sync-inhibited
-          (let ((frame-resize-pixelwise t))
-            (set-frame-size egfx-browser--info-egaf-frame card-w card-h t)
-            (when-let* ((cv (egaf-canvas-of app)))
-              (egfx-configure cv :width card-w :height card-h))
+          (progn
+            (egfx-browser--shell-sync-child-canvas-size
+             egfx-browser--info-egaf-frame app card-w card-h)
             (egfx-browser--popup-center-frame egfx-browser--info-egaf-frame win))
           (egaf-batch
             (egaf-set app :title title)
@@ -6660,7 +6729,7 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
             (egaf-update app :rev #'1+)
             (egaf-refresh app))
           (make-frame-visible egfx-browser--info-egaf-frame)
-          (when (egfx-available-p 'native-gpu parent)
+          (when (egfx-browser--modal-scrim-supported-p parent)
             (egfx-browser--modal-scrim-paint
              (egfx-browser--modal-scrim-ensure)
              (egfx-browser--modal-scrim-active-target)))
@@ -7730,14 +7799,11 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
                   (or (egfx-browser--primary-browser-window) (selected-window))))
            (frame-resize-pixelwise t))
       (egfx-with-sync-inhibited
-        (set-frame-size egfx-browser--cmd-egaf-frame cw ch t)
-        (when-let* ((cv (egaf-canvas-of app)))
-          (egfx-configure cv :width cw :height ch))
+        (egfx-browser--shell-sync-child-canvas-size
+         egfx-browser--cmd-egaf-frame app cw ch)
         (egfx-browser--popup-center-frame egfx-browser--cmd-egaf-frame win)
         (egaf-refresh app)
-        (when (and (framep egfx-browser--cmd-egaf-parent)
-                   (frame-live-p egfx-browser--cmd-egaf-parent)
-                   (egfx-available-p 'native-gpu egfx-browser--cmd-egaf-parent))
+        (when (egfx-browser--modal-scrim-supported-p egfx-browser--cmd-egaf-parent)
           (egfx-browser--modal-scrim-paint
            (egfx-browser--modal-scrim-ensure)
            (egfx-browser--modal-scrim-active-target))))
@@ -8405,7 +8471,7 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
               (egaf-update egfx-browser--cmd-egaf-app :rev #'1+)
               (egfx-browser--cmd-egaf-sync-geometry target nil))
             (make-frame-visible egfx-browser--cmd-egaf-frame)
-            (when (egfx-available-p 'native-gpu parent)
+            (when (egfx-browser--modal-scrim-supported-p parent)
               (egfx-browser--modal-scrim-paint
                (egfx-browser--modal-scrim-ensure)
                (egfx-browser--modal-scrim-active-target)))

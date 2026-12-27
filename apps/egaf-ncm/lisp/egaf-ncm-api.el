@@ -135,6 +135,19 @@
             egaf-ncm-state-dir)
        (locate-user-emacs-file "egaf-ncm"))))
 
+(defconst egaf-ncm-api--package-root
+  (let* ((here (or (bound-and-true-p byte-compile-current-file)
+                   (and load-file-name
+                        (not (string-suffix-p ".eln" load-file-name))
+                        load-file-name)
+                   buffer-file-name))
+         (dir (and (stringp here) (file-name-directory (file-truename here)))))
+    (and dir
+         (if (equal (file-name-nondirectory (directory-file-name dir)) "lisp")
+             (file-name-directory (directory-file-name dir))
+           dir)))
+  "Load-time package root directory for `egaf-ncm'.")
+
 (defun egaf-ncm-api--mpv-sock-path ()
   "Return IPC socket or named-pipe path shared between Emacs and `mpv'."
   (if (eq system-type 'windows-nt)
@@ -175,14 +188,33 @@ version managers are missing from `exec-path'."
 
 (defun egaf-ncm-api--node-executable ()
   "Locate Node.js 18+ executable across `exec-path', Homebrew, nvm, and Windows."
-  (egaf-ncm-api--find-executable
-   (or (and (boundp 'egaf-ncm-node-program) egaf-ncm-node-program) "node")
-   (append
-    (nreverse (ignore-errors (file-expand-wildcards "~/.nvm/versions/node/*/bin")))
-    (when (eq system-type 'windows-nt)
-      (list "C:/Program Files/nodejs"
-            (expand-file-name "scoop/shims" "~")
-            (expand-file-name "AppData/Local/Programs/nodejs" "~"))))))
+  (let ((nvm-sym (getenv "NVM_SYMLINK"))
+        (volta-home (getenv "VOLTA_HOME")))
+    (egaf-ncm-api--find-executable
+     (or (and (boundp 'egaf-ncm-node-program) egaf-ncm-node-program) "node")
+     (delq nil
+           (append
+            (list (and (stringp nvm-sym) (not (string-empty-p nvm-sym)) nvm-sym)
+                  (and (stringp volta-home) (not (string-empty-p volta-home))
+                       (expand-file-name "bin" volta-home)))
+            (nreverse (ignore-errors (file-expand-wildcards "~/.nvm/versions/node/*/bin")))
+            (when (eq system-type 'windows-nt)
+              (append
+               (list "C:/Program Files/nodejs"
+                     "C:/Program Files (x86)/nodejs"
+                     "D:/Apps/nodejs"
+                     "C:/msys64/ucrt64/bin"
+                     "C:/msys64/mingw64/bin"
+                     (expand-file-name "scoop/shims" "~")
+                     (expand-file-name "scoop/apps/nodejs/current" "~")
+                     (expand-file-name "scoop/apps/nodejs-lts/current" "~")
+                     (expand-file-name "AppData/Local/Programs/nodejs" "~")
+                     (expand-file-name "AppData/Local/Microsoft/WinGet/Links" "~")
+                     (expand-file-name "AppData/Local/Volta/bin" "~"))
+               (nreverse
+                (ignore-errors
+                  (file-expand-wildcards
+                   (expand-file-name "AppData/Roaming/nvm/v*" "~")))))))))))
 
 (defun egaf-ncm-api--mpv-executable ()
   "Locate `mpv' executable across `exec-path', Homebrew, MacPorts, and Windows."
@@ -246,10 +278,26 @@ Optional MODES sets Unix file permissions (`#o600' default for `config.json')."
 
 (defun egaf-ncm-api--worker-path ()
   "Return absolute path to the persistent `netease-worker.mjs' Keep-Alive bridge."
-  (when-let* ((lib (or (locate-library "egaf-ncm") load-file-name))
-              (dir (file-name-directory (file-truename lib)))
-              (p (expand-file-name "scripts/netease-worker.mjs" dir)))
-    (and (file-readable-p p) p)))
+  (let ((cands (list (locate-library "egaf-ncm")
+                     (locate-library "egaf-ncm-api")
+                     (and (stringp egaf-ncm-api--package-root)
+                          (expand-file-name "egaf-ncm.el"
+                                            egaf-ncm-api--package-root))
+                     (and load-file-name
+                          (not (string-suffix-p ".eln" load-file-name))
+                          load-file-name)
+                     buffer-file-name)))
+    (cl-loop for lib in cands
+             when (stringp lib)
+             for dir = (file-name-directory (file-truename lib))
+             for root = (if (string= (file-name-nondirectory
+                                      (directory-file-name dir))
+                                     "lisp")
+                            (file-name-directory (directory-file-name dir))
+                          dir)
+             for p = (expand-file-name "scripts/netease-worker.mjs" root)
+             when (file-readable-p p)
+             return p)))
 
 (defun egaf-ncm-api--read-cookie ()
   "Read stored `cookie' from local `egaf-ncm' config (mtime-cached), or nil."

@@ -241,6 +241,7 @@ struct egfx_host {
 	bool is_popup;
 	HWND hwnd;
 	HWND parent_hwnd;
+	HWND popup_owner_hwnd;
 	IDXGISwapChain1 *swapchain;
 	egfx_dcomp_target_t *dcomp_target;
 	egfx_dcomp_visual_t *dcomp_visual;
@@ -1153,6 +1154,15 @@ w32_update_container_bg (egfx_host_t *h, const float bg_rgba[4])
 		InvalidateRect(h->hwnd, NULL, FALSE);
 }
 
+static HWND
+w32_popup_owner (HWND parent)
+{
+	if (!parent || !IsWindow(parent))
+		return NULL;
+	HWND root = GetAncestor(parent, GA_ROOT);
+	return (root && IsWindow(root)) ? root : parent;
+}
+
 egfx_host_t *
 egfx_host_create (egfx_surface_t *surf)
 {
@@ -1186,8 +1196,11 @@ egfx_host_create (egfx_surface_t *surf)
 	/* Transparent DirectComposition overlays use an owned WS_POPUP with
 	   WS_EX_NOREDIRECTIONBITMAP so DWM alpha-blends cleanly over BOTH Emacs
 	   GDI and sibling WS_CHILD native containers (such as Edge WebView2),
-	   avoiding Win32 WS_CLIPSIBLINGS black-void clipping. */
+	   avoiding Win32 WS_CLIPSIBLINGS black-void clipping.  Win32 requires a
+	   top-level WS_POPUP owner (`GA_ROOT'), never a `WS_CHILD' child-frame. */
 	h->is_popup = (!h->native_container && surf->cfg.transparent && g_dcomp_dev != NULL);
+	HWND create_parent = h->is_popup ? w32_popup_owner(owner) : owner;
+	h->popup_owner_hwnd = h->is_popup ? create_parent : NULL;
 	DWORD ex_style = h->native_container ? 0u
 		: (h->is_popup
 		   ? (WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
@@ -1197,7 +1210,7 @@ egfx_host_create (egfx_surface_t *surf)
 		: (h->is_popup ? WS_POPUP : (WS_CHILD | WS_CLIPSIBLINGS));
 	h->hwnd = CreateWindowExW(
 		ex_style, EGFX_WIN32_CLASS, L"", style,
-		0, 0, 2, 2, owner, NULL, GetModuleHandleW(NULL), NULL);
+		0, 0, 2, 2, create_parent, NULL, GetModuleHandleW(NULL), NULL);
 	if (!h->hwnd) goto fail;
 	SetWindowLongPtrW(h->hwnd, GWLP_USERDATA, (LONG_PTR) h);
 
@@ -1269,15 +1282,55 @@ w32_is_emacs_child_frame (HWND hwnd)
 	return n == 5 && wcscmp(cls, L"Emacs") == 0;
 }
 
-/* Compute sibling Z-order insertion target inside PARENT so `native_container`
-   surfaces (e.g. Edge WebView2) stay strictly below visible Emacs `WS_CHILD`
-   child-frames (Browser Hub, Command Palette, Page Info, Corfu, Posframe) and
-   higher-Z direct GPU overlays (topbar chrome, sidebar). */
+/* Compute Z-order insertion target for `SetWindowPos':
+   - For `WS_POPUP' DirectComposition overlays (`h->is_popup'), walk upward from
+     the top-level Emacs root owner (`GA_ROOT') so overlays stay ordered by
+     `(is_child_frame, z_index)' above their owner Emacs frame while NEVER
+     jumping in front of external desktop windows (e.g. Telegram Desktop) or
+     native Win32 dialogs above Emacs, and NEVER passing a `WS_EX_TOPMOST' HWND.
+   - For `WS_CHILD' surfaces inside PARENT, keep `native_container' surfaces
+     (Edge WebView2) below visible Emacs `WS_CHILD' child-frames and higher-Z
+     sibling surfaces. */
 static HWND
 w32_insert_after_for_host (egfx_host_t *h, HWND parent)
 {
-	if (!h || h->is_popup || !parent || !IsWindow(parent)
-	    || w32_is_emacs_child_frame(parent))
+	if (!h || !parent || !IsWindow(parent))
+		return HWND_TOP;
+	if (h->is_popup) {
+		HWND root_owner = w32_popup_owner(parent);
+		if (!root_owner || !IsWindow(root_owner))
+			return HWND_TOP;
+		int my_tier = w32_is_emacs_child_frame(parent) ? 1 : 0;
+		int my_z = h->last_z_index;
+		for (HWND c = GetWindow(root_owner, GW_HWNDPREV);
+		     c != NULL;
+		     c = GetWindow(c, GW_HWNDPREV)) {
+			if (c == h->hwnd)
+				continue;
+			if ((GetWindowLongPtrW(c, GWL_STYLE) & WS_VISIBLE) == 0)
+				continue;
+			if ((GetWindowLongPtrW(c, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0)
+				return HWND_TOP;
+			WCHAR cls[32] = { 0 };
+			if (GetClassNameW(c, cls, 31) > 0 && wcscmp(cls, EGFX_WIN32_CLASS) == 0) {
+				egfx_host_t *other = (egfx_host_t *) GetWindowLongPtrW(c, GWLP_USERDATA);
+				if (other && other != h && other->is_popup
+				    && w32_popup_owner(other->parent_hwnd) == root_owner) {
+					int other_tier = w32_is_emacs_child_frame(other->parent_hwnd) ? 1 : 0;
+					if (other_tier > my_tier
+					    || (other_tier == my_tier && other->last_z_index > my_z))
+						return c;
+					continue;
+				}
+			}
+			/* First visible non-topmost external window (or native dialog) above
+			   `root_owner': insert immediately below it so background sync passes
+			   never float Emacs GPU overlays over other applications. */
+			return c;
+		}
+		return HWND_TOP;
+	}
+	if (w32_is_emacs_child_frame(parent))
 		return HWND_TOP;
 	HWND above_me = NULL;
 	for (HWND c = GetWindow(parent, GW_CHILD); c != NULL; c = GetWindow(c, GW_HWNDNEXT)) {
@@ -1512,6 +1565,7 @@ egfx_host_configure (egfx_host_t *h,
 		rt.lookup_window_id, rt.lookup_title,
 		rt.lookup_content_w, rt.lookup_content_h);
 	if (!parent) return false;
+	HWND root_owner = w32_popup_owner(parent);
 
 	/* Recover cleanly if a previous parent Emacs frame was deleted and Windows
 	   destroyed our child HWND underneath us (`DestroyWindow' is recursive). */
@@ -1520,6 +1574,7 @@ egfx_host_configure (egfx_host_t *h,
 		if (h->native_container) {
 			h->hwnd = NULL;
 			h->parent_hwnd = NULL;
+			h->popup_owner_hwnd = NULL;
 			h->has_last_cfg = false;
 			return false;
 		}
@@ -1527,14 +1582,16 @@ egfx_host_configure (egfx_host_t *h,
 			? (WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
 			: WS_EX_NOPARENTNOTIFY;
 		DWORD style = h->is_popup ? WS_POPUP : (WS_CHILD | WS_CLIPSIBLINGS);
+		HWND create_parent = h->is_popup ? root_owner : parent;
 		HWND nh = CreateWindowExW(
 			ex_style, EGFX_WIN32_CLASS, L"", style,
-			0, 0, 2, 2, parent, NULL, GetModuleHandleW(NULL), NULL);
+			0, 0, 2, 2, create_parent, NULL, GetModuleHandleW(NULL), NULL);
 		if (!nh)
 			return false;
 		SetWindowLongPtrW(nh, GWLP_USERDATA, (LONG_PTR) h);
 		h->hwnd = nh;
 		h->parent_hwnd = parent;
+		h->popup_owner_hwnd = h->is_popup ? create_parent : NULL;
 		h->has_last_cfg = false;
 		if (h->using_dcomp && g_dcomp_dev && h->dcomp_visual && g_dcomp_mu_init) {
 			EnterCriticalSection(&g_dcomp_mu);
@@ -1553,24 +1610,25 @@ egfx_host_configure (egfx_host_t *h,
 		}
 	}
 
-	RECT cr; double sx = 1.0, sy = 1.0;
-	double dpi_scale = 0.0;
-	if (g_get_dpi_for_window) {
-		UINT dpi = g_get_dpi_for_window(parent);
-		if (dpi >= 96u)
-			dpi_scale = (double) dpi / 96.0;
-	}
-	if (!IsIconic(parent) && GetClientRect(parent, &cr)
-	    && rt.lookup_content_w > 16.0 && rt.lookup_content_h > 16.0) {
-		double rx = (double) (cr.right - cr.left) / rt.lookup_content_w;
-		double ry = (double) (cr.bottom - cr.top) / rt.lookup_content_h;
-		if (fabs(rx - 1.0) >= 0.08 && rx >= 0.5 && rx <= 4.0) sx = rx;
-		if (fabs(ry - 1.0) >= 0.08 && ry >= 0.5 && ry <= 4.0) sy = ry;
-		if (dpi_scale > 1.05) {
-			if (fabs(sx - dpi_scale) < 0.05) sx = dpi_scale;
-			if (fabs(sy - dpi_scale) < 0.05) sy = dpi_scale;
+	/* Never map or re-show a top-level `WS_POPUP' overlay while the root Emacs
+	   window is minimized to the taskbar (`IsIconic'). */
+	if (h->is_popup && root_owner && IsIconic(root_owner)) {
+		if ((GetWindowLongPtrW(h->hwnd, GWL_STYLE) & WS_VISIBLE) != 0) {
+			ShowWindow(h->hwnd, SW_HIDE);
+			if (h->using_dcomp)
+				w32_commit_dcomp_now();
 		}
+		h->has_last_cfg = false;
+		egfx_host_fsm_invalidate_parent(&h->fsm);
+		return true;
 	}
+
+	/* GNU Emacs `w32' reports `window-inside-pixel-edges' directly in 1:1 Win32
+	   client pixels (unlike macOS Cocoa 1x NSView points vs 2x backing pixels).
+	   Never divide `GetClientRect' by `frame-pixel-width'/`height' (`lookup_content_w'/`h'),
+	   which include menu/tool/scroll bars and outer frame chrome and would distort
+	   both surface dimensions and `d2_vs' aspect ratios (`sx != sy'). */
+	double sx = 1.0, sy = 1.0;
 
 	egfx_host_fsm_evaluate(
 		&h->fsm, cfg, rt.offset_x, rt.offset_y,
@@ -1596,8 +1654,10 @@ egfx_host_configure (egfx_host_t *h,
 	bool parent_vis_ok = !parent_child_frame
 		|| (((GetWindowLongPtrW(parent, GWL_STYLE) & WS_VISIBLE) != 0)
 		    && !w32_child_frame_needs_raise(parent));
+	bool popup_owner_changed = h->is_popup && root_owner && root_owner != h->popup_owner_hwnd;
 	bool popup_pos_changed = h->is_popup
-		&& (!h->has_last_cfg || h->last_sx != sx_pos || h->last_sy != sy_pos);
+		&& (!h->has_last_cfg || popup_owner_changed
+		    || h->last_sx != sx_pos || h->last_sy != sy_pos);
 	bool rgn_box_changed = !h->has_last_cfg
 		|| h->last_rx1 != rx1 || h->last_ry1 != ry1
 		|| h->last_rx2 != rx2 || h->last_ry2 != ry2
@@ -1614,11 +1674,14 @@ egfx_host_configure (egfx_host_t *h,
 		if (!(ps & WS_CLIPCHILDREN))
 			SetWindowLongPtrW(parent, GWL_STYLE, ps | WS_CLIPCHILDREN);
 	}
-	if (parent != h->parent_hwnd) {
-		if (h->is_popup)
-			SetWindowLongPtrW(h->hwnd, GWLP_HWNDPARENT, (LONG_PTR) parent);
-		else
-			SetParent(h->hwnd, parent);
+	if (h->is_popup) {
+		if (root_owner && root_owner != h->popup_owner_hwnd) {
+			SetWindowLongPtrW(h->hwnd, GWLP_HWNDPARENT, (LONG_PTR) root_owner);
+			h->popup_owner_hwnd = root_owner;
+		}
+		h->parent_hwnd = parent;
+	} else if (parent != h->parent_hwnd) {
+		SetParent(h->hwnd, parent);
 		h->parent_hwnd = parent;
 	}
 

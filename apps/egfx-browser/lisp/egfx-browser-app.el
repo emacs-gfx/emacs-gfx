@@ -110,6 +110,17 @@ the OS file panel on local tabs; `native' always uses the OS file panel;
                  (const :tag "Emacs minibuffer" emacs))
   :group 'egfx-browser)
 
+(defcustom egfx-browser-omnibar-style 'popup
+  "Prompt interface used by `egfx-browser-goto' (`o'), `egfx-browser-open' (`O'),
+and `egfx-browser-edit-url'.
+- `popup': Open the floating EGAF Browser Hub card when the GPU shell is active
+  (default).
+- `minibuffer': Prompt in Emacs's native minibuffer via `completing-read'
+  (compatible with Vertico, Ivy, Helm, and built-in completion)."
+  :type '(choice (const :tag "Floating EGAF Browser Hub popup (default)" popup)
+                 (const :tag "Native Emacs minibuffer (completing-read)" minibuffer))
+  :group 'egfx-browser)
+
 (defcustom egfx-browser-remote-notify-new-ports t
   "When non-nil, notify in echo area when a connected remote opens a dev port."
   :type 'boolean
@@ -5298,14 +5309,24 @@ directly.  When URL-OR-QUERY is nil or empty, opens `egfx-browser-home-url'."
             (not current-prefix-arg)
             (fboundp 'egfx-browser--shell-active-p)
             (egfx-browser--shell-active-p))
-       (if (and (eq egfx-browser-keymap-style 'vimium)
-                (eq last-command-event ?O)
-                (fboundp 'egfx-browser--hub-egaf-open))
-           (progn
-             (egfx-browser--hub-egaf-open 'all)
-             (list 'hub-opened nil))
-         (list egfx-browser-home-url nil)))
+       (cond
+        ((and (eq egfx-browser-keymap-style 'vimium)
+              (eq last-command-event ?O))
+         (if (and (not (eq egfx-browser-omnibar-style 'minibuffer))
+                  (fboundp 'egfx-browser--hub-egaf-open))
+             (progn
+               (egfx-browser--hub-egaf-open 'all)
+               (list 'hub-opened nil))
+           (when (and (derived-mode-p 'egfx-browser-mode) egfx-browser--web-focused)
+             (egfx-browser-focus-emacs))
+           (list (egfx-browser--omnibar-read "Open URL, bookmark, history, or search: "
+                                             nil t egfx-browser-home-url)
+                 nil)))
+        (t
+         (list egfx-browser-home-url nil))))
       (t
+       (when (and (derived-mode-p 'egfx-browser-mode) egfx-browser--web-focused)
+         (egfx-browser-focus-emacs))
        (list (egfx-browser--omnibar-read "Open URL, bookmark, history, or search: "
                                          nil t egfx-browser-home-url)
              current-prefix-arg)))))
@@ -5398,10 +5419,13 @@ assets, and OTHER-WINDOW displays in another window."
      (egfx-browser--ensure-buffer)
      (if (and (not noninteractive)
               (not current-prefix-arg)
+              (not (eq egfx-browser-omnibar-style 'minibuffer))
               (fboundp 'egfx-browser--shell-active-p)
               (egfx-browser--shell-active-p)
               (fboundp 'egfx-browser--hub-egaf-open))
          (list 'hub-goto)
+       (when (and (derived-mode-p 'egfx-browser-mode) egfx-browser--web-focused)
+         (egfx-browser-focus-emacs))
        (let ((history-add-new-input (not egfx-browser--private)))
          (list (egfx-browser--omnibar-read "Go to URL, bookmark, history, or search: "
                                            nil t))))))
@@ -5477,10 +5501,13 @@ assets, and OTHER-WINDOW displays in another window."
                 egfx-browser--url)))
     (if (and (not noninteractive)
              (not current-prefix-arg)
+             (not (eq egfx-browser-omnibar-style 'minibuffer))
              (fboundp 'egfx-browser--shell-active-p)
              (egfx-browser--shell-active-p)
              (fboundp 'egfx-browser--hub-egaf-open))
         (egfx-browser--hub-egaf-open 'all :initial-query init :in-current-tab t :edit-url t)
+      (when (and (derived-mode-p 'egfx-browser-mode) egfx-browser--web-focused)
+        (egfx-browser-focus-emacs))
       (let* ((egfx-browser--editing-url (current-buffer))
              (history-add-new-input (not egfx-browser--private))
              (next (read-string "URL: " init

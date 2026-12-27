@@ -692,5 +692,13 @@
               (when (buffer-live-p buf) (kill-buffer buf)))))
       (ignore-errors (delete-directory tmp-dir t)))))
 
+(ert-deftest egaf-market-test-worker-script-immune-to-outer-load-file-name ()
+  "Verify `egaf-market' resolves `scripts/market-worker.mjs' even when an outer `load' binds `load-file-name'."
+  (let* ((load-file-name (expand-file-name "fake-init.el" temporary-file-directory))
+         (script (egaf-market-api--worker-script)))
+    (should (stringp script))
+    (should (string-suffix-p "scripts/market-worker.mjs" script))
+    (should (file-readable-p script))))
+
 (provide 'egaf-market-tests)
 ;;; egaf-market-tests.el ends here

@@ -77,6 +77,19 @@
 
 ;;;; Paths, Executables & Persistence
 
+(defconst egaf-xyz-api--package-root
+  (let* ((here (or (bound-and-true-p byte-compile-current-file)
+                   (and load-file-name
+                        (not (string-suffix-p ".eln" load-file-name))
+                        load-file-name)
+                   buffer-file-name))
+         (dir (and (stringp here) (file-name-directory (file-truename here)))))
+    (and dir
+         (if (equal (file-name-nondirectory (directory-file-name dir)) "lisp")
+             (file-name-directory (directory-file-name dir))
+           dir)))
+  "Load-time package root directory for `egaf-xyz'.")
+
 (defun egaf-xyz-api--local-dir ()
   "Return expanded local state directory (`egaf-xyz-state-dir')."
   (expand-file-name
@@ -134,16 +147,33 @@
 
 (defun egaf-xyz-api--node-executable ()
   "Locate Node.js 18+ executable across variable `exec-path' and toolchains."
-  (egaf-xyz-api--find-executable
-   (or (and (boundp 'egaf-xyz-node-program) egaf-xyz-node-program) "node")
-   (append
-    (nreverse (ignore-errors (file-expand-wildcards "~/.nvm/versions/node/*/bin")))
-    (when (eq system-type 'windows-nt)
-      (list "C:/Program Files/nodejs"
-            "D:/Apps/nodejs"
-            (expand-file-name "scoop/shims" "~")
-            (expand-file-name "AppData/Local/Programs/nodejs" "~")
-            (expand-file-name "AppData/Local/Microsoft/WinGet/Links" "~"))))))
+  (let ((nvm-sym (getenv "NVM_SYMLINK"))
+        (volta-home (getenv "VOLTA_HOME")))
+    (egaf-xyz-api--find-executable
+     (or (and (boundp 'egaf-xyz-node-program) egaf-xyz-node-program) "node")
+     (delq nil
+           (append
+            (list (and (stringp nvm-sym) (not (string-empty-p nvm-sym)) nvm-sym)
+                  (and (stringp volta-home) (not (string-empty-p volta-home))
+                       (expand-file-name "bin" volta-home)))
+            (nreverse (ignore-errors (file-expand-wildcards "~/.nvm/versions/node/*/bin")))
+            (when (eq system-type 'windows-nt)
+              (append
+               (list "C:/Program Files/nodejs"
+                     "C:/Program Files (x86)/nodejs"
+                     "D:/Apps/nodejs"
+                     "C:/msys64/ucrt64/bin"
+                     "C:/msys64/mingw64/bin"
+                     (expand-file-name "scoop/shims" "~")
+                     (expand-file-name "scoop/apps/nodejs/current" "~")
+                     (expand-file-name "scoop/apps/nodejs-lts/current" "~")
+                     (expand-file-name "AppData/Local/Programs/nodejs" "~")
+                     (expand-file-name "AppData/Local/Microsoft/WinGet/Links" "~")
+                     (expand-file-name "AppData/Local/Volta/bin" "~"))
+               (nreverse
+                (ignore-errors
+                  (file-expand-wildcards
+                   (expand-file-name "AppData/Roaming/nvm/v*" "~")))))))))))
 
 (defun egaf-xyz-api--mpv-executable ()
   "Locate `mpv' executable across variable `exec-path' and platform dirs."
@@ -180,7 +210,12 @@
   "Return absolute path to `scripts/xyz-worker.mjs'."
   (let ((cands (list (locate-library "egaf-xyz")
                      (locate-library "egaf-xyz-api")
-                     load-file-name
+                     (and (stringp egaf-xyz-api--package-root)
+                          (expand-file-name "egaf-xyz.el"
+                                            egaf-xyz-api--package-root))
+                     (and load-file-name
+                          (not (string-suffix-p ".eln" load-file-name))
+                          load-file-name)
                      buffer-file-name)))
     (cl-loop for lib in cands
              when (stringp lib)
