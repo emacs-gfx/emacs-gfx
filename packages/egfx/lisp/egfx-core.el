@@ -521,7 +521,6 @@ strings; decodes locale-encoded unibyte or raw eight-bit bytes safely so
                  (t (format "%s" raw)))))
     (cond
      ((= (length s) 0) "")
-     ((= (string-bytes s) (length s)) s)
      ((multibyte-string-p s)
       (if (egfx--has-non-utf8-char-p s)
           (egfx--sanitize-utf8-str s)
