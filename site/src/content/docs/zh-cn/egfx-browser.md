@@ -51,8 +51,8 @@ make -C /path/to/emacs-gfx/apps/egfx-browser native
 日常布局收敛为 4 个核心正交变量（完整清单见包内 [manual.zh-CN.md](https://github.com/emacs-gfx/egfx-browser/blob/main/docs/manual.zh-CN.md)）：
 
 ```elisp
-(setopt egaf-ui-scale 'auto                         ; 全局 EGAF 缩放：'auto（随 DPI/字号）| 倍率（如 1.25）| '(:fixed . N)
-        egfx-browser-ui-scale 'inherit              ; 浏览器单独覆写：默认 'inherit 继承 egaf-ui-scale
+(setopt egaf-scale 'auto                         ; 全局 EGAF 缩放：'auto（随 DPI/字号）| 倍率（如 1.25）| '(:fixed . N)
+        egfx-browser-ui-scale 'inherit              ; 浏览器单独覆写：默认 'inherit 继承 egaf-scale
         egfx-browser-chrome-layout 'topbar          ; 'topbar | 'classic | 'sidebar | 'minimal
         egfx-browser-topbar-height 'auto            ; 'auto | 行数整数（2）| em（2.2）| '(dp . 40) | '(px . 40)
         egfx-browser-sidebar-width 'auto            ; 'auto | 列数整数（30）| 比例（0.2）| '(dp . 260) | '(px . 260)

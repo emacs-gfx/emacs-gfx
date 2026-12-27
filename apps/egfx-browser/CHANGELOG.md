@@ -4,6 +4,12 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.29] - 2026-12-27
+
+### Fixed
+
+- **EGAF shell & modal `:scale` mount keyword (`lisp/egfx-browser-shell.el`)**: Pass `:scale` across all 15 `egaf-mount` entry points (top bar / sidebar shell, narrow floating drawer, tab hover preview, Omni-Switcher, Page Info, Session Toast, Find-in-Page bar, Context Menu, and Command Palette) to match `egaf` 0.1.18+.
+
 ## [0.8.27] - 2026-12-27
 
 ### Added

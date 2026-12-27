@@ -1984,7 +1984,7 @@ Schedules automatic echo-area cleanup for any notification emitted by FN."
                               :in egfx-browser--preview-frame
                               :palette 'emacs
                               :style-overrides toks
-                              :ui-scale (egfx-browser--shell-ui-scale-override)
+                              :scale (egfx-browser--shell-ui-scale-override)
                               :width card-w :height card-h
                               :state (list :title title :host host :url url
                                            :status status :thumb thumb :rev 0)
@@ -4585,7 +4585,7 @@ clicks on visible tabs (0.0px layout jitter)."
              :backend (when egfx-browser--force-egaf-shell 'mock)
              :palette 'emacs
              :style-overrides toks
-             :ui-scale (egfx-browser--shell-ui-scale-override)
+             :scale (egfx-browser--shell-ui-scale-override)
              :width 1200 :height (egfx-browser--shell-effective-topbar-height)
              :state '(:rev 0)
              :render #'egfx-browser--render-shell))
@@ -4668,7 +4668,7 @@ clicks on visible tabs (0.0px layout jitter)."
                    :in egfx-browser--drawer-frame
                    :palette 'emacs
                    :style-overrides toks
-                   :ui-scale (egfx-browser--shell-ui-scale-override)
+                   :scale (egfx-browser--shell-ui-scale-override)
                    :width dw :height dh
                    :state '(:rev 0)
                    :render (lambda (a s w h)
@@ -6108,7 +6108,7 @@ while the parent Emacs frame keeps rock-solid OS keyboard & IME focus."
                 (egaf-mount :name 'egfx-browser-omni
                             :buffer obuf :in 'detached :backend 'mock
                             :palette 'emacs :style-overrides toks
-                            :ui-scale (egfx-browser--shell-ui-scale-override)
+                            :scale (egfx-browser--shell-ui-scale-override)
                             :width card-w :height card-h
                             :state '(:rev 0 :query "" :scope all :selected-idx 0)
                             :render #'egfx-browser--omni-render))))
@@ -6143,7 +6143,7 @@ while the parent Emacs frame keeps rock-solid OS keyboard & IME focus."
                   (egaf-mount :name 'egfx-browser-omni
                               :buffer obuf :in egfx-browser--omni-frame
                               :palette 'emacs :style-overrides toks
-                              :ui-scale (egfx-browser--shell-ui-scale-override)
+                              :scale (egfx-browser--shell-ui-scale-override)
                               :width card-w :height card-h
                               :state '(:rev 0 :query "" :scope all :selected-idx 0)
                               :render #'egfx-browser--omni-render))))
@@ -6465,7 +6465,7 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
                 (egaf-mount :name 'egfx-browser-info
                             :buffer ibuf :in 'detached :backend 'mock
                             :palette 'emacs :style-overrides toks
-                            :ui-scale (egfx-browser--shell-ui-scale-override)
+                            :scale (egfx-browser--shell-ui-scale-override)
                             :width card-w :height card-h
                             :state '(:rev 0)
                             :render #'egfx-browser--info-egaf-render)))))
@@ -6498,7 +6498,7 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
                 (egaf-mount :name 'egfx-browser-info
                             :buffer ibuf :in egfx-browser--info-egaf-frame
                             :palette 'emacs :style-overrides toks
-                            :ui-scale (egfx-browser--shell-ui-scale-override)
+                            :scale (egfx-browser--shell-ui-scale-override)
                             :width card-w :height card-h
                             :state '(:rev 0)
                             :render #'egfx-browser--info-egaf-render))))))
@@ -6810,7 +6810,7 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
                 (egaf-mount :name 'egfx-browser-toast
                             :buffer tbuf :in 'detached :backend 'mock
                             :palette 'emacs :style-overrides toks
-                            :ui-scale (egfx-browser--shell-ui-scale-override)
+                            :scale (egfx-browser--shell-ui-scale-override)
                             :width card-w :height card-h
                             :state '(:rev 0 :kind session :count 0)
                             :render #'egfx-browser--toast-egaf-render)))))
@@ -6843,7 +6843,7 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
                 (egaf-mount :name 'egfx-browser-toast
                             :buffer tbuf :in egfx-browser--toast-egaf-frame
                             :palette 'emacs :style-overrides toks
-                            :ui-scale (egfx-browser--shell-ui-scale-override)
+                            :scale (egfx-browser--shell-ui-scale-override)
                             :width card-w :height card-h
                             :state '(:rev 0 :kind session :count 0)
                             :render #'egfx-browser--toast-egaf-render))))))
@@ -7209,7 +7209,7 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
                 (egaf-mount :name 'egfx-browser-find
                             :buffer fbuf :in 'detached :backend 'mock
                             :palette 'emacs :style-overrides toks
-                            :ui-scale (egfx-browser--shell-ui-scale-override)
+                            :scale (egfx-browser--shell-ui-scale-override)
                             :width card-w :height card-h
                             :state '(:rev 0 :query "" :backward nil)
                             :render #'egfx-browser--find-egaf-render)))))
@@ -7245,7 +7245,7 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
                 (egaf-mount :name 'egfx-browser-find
                             :buffer fbuf :in egfx-browser--find-egaf-frame
                             :palette 'emacs :style-overrides toks
-                            :ui-scale (egfx-browser--shell-ui-scale-override)
+                            :scale (egfx-browser--shell-ui-scale-override)
                             :width card-w :height card-h
                             :state '(:rev 0 :query "" :backward nil)
                             :render #'egfx-browser--find-egaf-render))))))
@@ -7438,7 +7438,7 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
                 (egaf-mount :name 'egfx-browser-ctx-menu
                             :buffer mbuf :in 'detached :backend 'mock
                             :palette 'emacs :style-overrides toks
-                            :ui-scale (egfx-browser--shell-ui-scale-override)
+                            :scale (egfx-browser--shell-ui-scale-override)
                             :width card-w :height card-h
                             :state '(:rev 0 :title nil :items nil :selected-idx 0)
                             :render #'egfx-browser--ctx-menu-egaf-render)))))
@@ -7471,7 +7471,7 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
                 (egaf-mount :name 'egfx-browser-ctx-menu
                             :buffer mbuf :in egfx-browser--ctx-menu-frame
                             :palette 'emacs :style-overrides toks
-                            :ui-scale (egfx-browser--shell-ui-scale-override)
+                            :scale (egfx-browser--shell-ui-scale-override)
                             :width card-w :height card-h
                             :state '(:rev 0 :title nil :items nil :selected-idx 0)
                             :render #'egfx-browser--ctx-menu-egaf-render))))))
@@ -8255,7 +8255,7 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
                     (egaf-mount :name 'egfx-browser-cmd
                                 :buffer cbuf :in 'detached :backend 'mock
                                 :palette 'emacs :style-overrides toks
-                                :ui-scale (egfx-browser--shell-ui-scale-override)
+                                :scale (egfx-browser--shell-ui-scale-override)
                                 :width card-w :height card-h
                                 :state '(:rev 0 :view main :prefix-arg nil
                                               :key-prefix "" :search-mode nil
@@ -8290,7 +8290,7 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
                     (egaf-mount :name 'egfx-browser-cmd
                                 :buffer cbuf :in egfx-browser--cmd-egaf-frame
                                 :palette 'emacs :style-overrides toks
-                                :ui-scale (egfx-browser--shell-ui-scale-override)
+                                :scale (egfx-browser--shell-ui-scale-override)
                                 :width card-w :height card-h
                                 :state '(:rev 0 :view main :prefix-arg nil
                                               :key-prefix "" :search-mode nil

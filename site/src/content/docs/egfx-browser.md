@@ -50,7 +50,7 @@ Run `M-x egfx-browser-doctor` to inspect engine readiness, SQLite storage, activ
 
 ```elisp
 ;; Global UI scale & browser chrome layout (take effect immediately on setopt)
-(setopt egaf-ui-scale 'auto                       ; 'auto (OS DPI & font) | multiplier (e.g. 1.25) | '(:fixed . N)
+(setopt egaf-scale 'auto                       ; 'auto (OS DPI & font) | multiplier (e.g. 1.25) | '(:fixed . N)
         egfx-browser-ui-scale 'inherit            ; 'inherit (default) | 'auto | multiplier | '(:fixed . N)
         egfx-browser-chrome-layout 'topbar        ; 'topbar | 'classic | 'sidebar | 'minimal
         egfx-browser-chrome-theme 'auto           ; 'auto | 'chrome | 'light | 'dark
