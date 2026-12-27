@@ -12,40 +12,40 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-darwin-arm64.dylib"
           ],
-          "sha256": "cb63b09ceb92900c55b69ee24252311d6ad2515b4e7e5b782f4cbed872bb690b",
-          "size": 332544
+          "sha256": "553c90df652674fbe6fb3af8160e86f93d61beddf64d2cf94ddf493a314e73af",
+          "size": 332688
         },
         "darwin-x86_64": {
           "file": "egfx-core-v3-darwin-x86_64.dylib",
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-darwin-x86_64.dylib"
           ],
-          "sha256": "6bd4029c3d24973d9185f85d59e686600f5aa8f86af5f1063d4af551f5e9873b",
-          "size": 339088
+          "sha256": "4166f356d80561367d808938ceb2b47220937afdd0ec30b02e69d76e2e380986",
+          "size": 339264
         },
         "linux-arm64": {
           "file": "egfx-core-v3-linux-arm64.so",
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-linux-arm64.so"
           ],
-          "sha256": "99ed1baf00a55fb1cb867f7320b18e0e0c0cbb2d30cfd76e5bac5b7a2aed4535",
-          "size": 359696
+          "sha256": "1c6fc1031dfc9b749fb5125a20d6506252dd86437d3b8d1e95c4636a4c95bd54",
+          "size": 359720
         },
         "linux-x86_64": {
           "file": "egfx-core-v3-linux-x86_64.so",
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-linux-x86_64.so"
           ],
-          "sha256": "821a7ca380ce9e631229658d2434ccb1028f1a2c438511510976b739b4a58b06",
-          "size": 372696
+          "sha256": "3273077f5497cae3630e6d3834f4625f2050e346504d3ada2128370ebb9c2776",
+          "size": 372736
         },
         "windows-x86_64": {
           "file": "egfx-core-v3-windows-x86_64.dll",
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-windows-x86_64.dll"
           ],
-          "sha256": "eb695c4307aeb1b2477057b35252eb916b15afc584f6fa9e0716c7563af9db03",
-          "size": 374818
+          "sha256": "9fb21c47d8b7c9cd7efd4b5738f7fc4d09b6baebfca0f31986b27a64d963a7a4",
+          "size": 376136
         }
       }
     }

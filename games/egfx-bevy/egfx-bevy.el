@@ -3,8 +3,8 @@
 ;; Copyright (C) 2026 ETAF contributors
 
 ;; Author: ETAF contributors
-;; Version: 0.1.28
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.23") (egfx-wgpu "0.1.28") (egfx-game "0.1.1"))
+;; Version: 0.1.29
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.26") (egfx-wgpu "0.1.29") (egfx-game "0.1.1"))
 ;; Keywords: games, multimedia, gpu
 ;; URL: https://github.com/emacs-gfx/egfx-games
 

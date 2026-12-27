@@ -5,7 +5,7 @@
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Version: 0.1.0
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.23") (egaf "0.1.17"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.26") (egaf "0.1.19"))
 ;; Keywords: comm, chat, telegram, applications, gui, egaf
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
