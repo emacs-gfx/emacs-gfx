@@ -1127,20 +1127,25 @@ def verify_clean_install(out_dir: Path, emacs: str) -> None:
         byte-compile-error-on-warn nil)
   (package-initialize)
   (package-refresh-contents)
-  (dolist (pkg '(egfx-browser egaf-monitor egaf-mesh egaf-ncm egfx-arcade egfx-bevy))
+  (dolist (pkg '(egfx-browser egaf-monitor egaf-mesh egaf-ncm egaf-xyz egfx-arcade egfx-bevy))
     (package-install pkg))
-  (dolist (feat '(egfx egaf egfx-mesh egfx-audio egfx-wgpu egfx-browser egaf-monitor egaf-mesh egaf-ncm egfx-game egfx-retro egfx-doom egfx-tyrian egfx-bevy egfx-arcade))
+  (dolist (feat '(egfx egaf egfx-mesh egfx-audio egfx-wgpu egfx-browser egaf-monitor egaf-mesh egaf-ncm egaf-xyz egfx-game egfx-retro egfx-doom egfx-tyrian egfx-bevy egfx-arcade))
     (require feat))
-  ;; Verify packaged runtime worker exists inside installed `egaf-ncm' tarball
+  ;; Verify packaged runtime workers exist inside installed `egaf-ncm' & `egaf-xyz' tarballs
   (let* ((ncm-lib (locate-library "egaf-ncm"))
          (ncm-dir (and ncm-lib (file-name-directory (file-truename ncm-lib))))
          (worker (and ncm-dir (expand-file-name "scripts/netease-worker.mjs" ncm-dir))))
     (unless (and worker (file-readable-p worker))
       (error "Installed egaf-ncm tarball missing scripts/netease-worker.mjs: %S" worker)))
+  (let* ((xyz-lib (locate-library "egaf-xyz"))
+         (xyz-dir (and xyz-lib (file-name-directory (file-truename xyz-lib))))
+         (xyz-worker (and xyz-dir (expand-file-name "scripts/xyz-worker.mjs" xyz-dir))))
+    (unless (and xyz-worker (file-readable-p xyz-worker))
+      (error "Installed egaf-xyz tarball missing scripts/xyz-worker.mjs: %S" xyz-worker)))
   ;; Verify first-run mock mount of every EGAF app & arcade inside empty HOME (zero ~/.pi)
   (let ((egfx-default-backend 'mock)
         (egaf-motion-enabled nil))
-    (dolist (fn '(egaf-ncm egaf-monitor egaf-mesh egfx-arcade))
+    (dolist (fn '(egaf-ncm egaf-xyz egaf-monitor egaf-mesh egfx-arcade))
       (let ((buf (funcall fn)))
         (unless (buffer-live-p buf)
           (error "First-run mount failed for %S in clean HOME" fn))
@@ -1186,6 +1191,21 @@ def verify_clean_install(out_dir: Path, emacs: str) -> None:
             if wproc.returncode != 0 or '"ok":true' not in wproc.stdout:
                 raise RuntimeError(
                     f"Installed netease-worker.mjs handshake failed: rc={wproc.returncode} out={wproc.stdout!r} err={wproc.stderr!r}"
+                )
+            xyz_workers = list(elpa_dir.glob("egaf-xyz-*/scripts/xyz-worker.mjs"))
+            if not xyz_workers:
+                raise RuntimeError("Installed elpa/egaf-xyz-*/scripts/xyz-worker.mjs not found")
+            xproc = subprocess.run(
+                [node_bin, str(xyz_workers[0]), "--state-dir", str(clean_home / ".emacs.d" / "egaf-xyz")],
+                input=json.dumps({"id": 1, "args": ["auth-status"]}) + "\n",
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                timeout=15,
+            )
+            if xproc.returncode != 0 or '"ok":true' not in xproc.stdout:
+                raise RuntimeError(
+                    f"Installed xyz-worker.mjs handshake failed: rc={xproc.returncode} out={xproc.stdout!r} err={xproc.stderr!r}"
                 )
         print(proc.stdout.strip())
 

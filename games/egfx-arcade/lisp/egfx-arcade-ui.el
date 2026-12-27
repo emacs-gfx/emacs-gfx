@@ -295,25 +295,25 @@
                  :bg (egaf-style-get style :bg-subtle) :z 20
       (egfx-arcade--render-brand)
       (when (>= vw 800.0)
-        (egaf-segmented seg-items egfx-arcade--filter
+        (egaf-ui-segmented seg-items egfx-arcade--filter
                         :key 'filter-seg :item-width seg-w :height 34.0
                         :on-change (lambda (sym) (egfx-arcade-set-filter sym))))
       (egaf-hstack :gap 8.0 :align 'center
-        (egaf-search-bar
+        (egaf-ui-search-bar
          egfx-arcade--query
          :key 'search-bar :id 'arcade-search :width search-w :height 34.0
          :placeholder (egfx-game-t "Search games…" "搜索游戏…")
          :on-search (lambda (_ev) (call-interactively #'egfx-arcade-search))
          :on-clear (lambda (_ev) (egfx-arcade-search "")))
-        (egaf-button (egfx-game-t "Keys" "按键")
+        (egaf-ui-button (egfx-game-t "Keys" "按键")
                      :key 'btn-keys :id 'arcade-keys :variant 'secondary
                      :width btn-w :focusable nil
                      :on-click (lambda (_ev) (egfx-arcade--open-keys)))
-        (egaf-button (egfx-game-t "Hide" "隐藏")
+        (egaf-ui-button (egfx-game-t "Hide" "隐藏")
                      :key 'btn-hide :id 'arcade-hide :variant 'secondary
                      :width btn-w :focusable nil
                      :on-click (lambda (_ev) (egfx-arcade-boss-key)))
-        (egaf-button (egfx-game-t "Quit" "退出")
+        (egaf-ui-button (egfx-game-t "Quit" "退出")
                      :key 'btn-quit :id 'arcade-quit :variant 'secondary
                      :width btn-w :focusable nil
                      :on-click (lambda (_ev) (egfx-arcade-quit)))))))
@@ -344,7 +344,7 @@
                     (is-demo "#7dd3fc")
                     (t "#5c6b82")))
          (card-idx idx))
-    (egaf-card
+    (egaf-ui-card
      :key (format "card-%s" gid) :id (cons 'card idx)
      :selected selected :padding 6.0 :gap 0.0 :radius 10.0
      :on-click (lambda (_ev)
@@ -377,13 +377,13 @@
   (egaf-scroll :key 'arcade-scroll :id 'arcade-scroll :scroll-id 'arcade-scroll
                :flex 1.0 :width 'fill :padding '(24 28) :center-if-fits t
     (if (null items)
-        (egaf-empty-state
+        (egaf-ui-empty-state
          (egfx-game-t "No matching games" "没有匹配的游戏")
          :key 'empty-arcade :icon 'search
          :subtitle (egfx-game-t
                     "Press a to show all, or / to clear search"
                     "按 a 返回全部列表，或按 / 清除搜索")
-         :action (egaf-button (egfx-game-t "Show All Games" "显示全部游戏")
+         :action (egaf-ui-button (egfx-game-t "Show All Games" "显示全部游戏")
                               :variant 'secondary
                               :on-click (lambda (_ev)
                                           (setq egfx-arcade--query "")
@@ -434,12 +434,12 @@
            (egaf-text ctrl :size 11.0 :color "#64748b" :ellipsis t))
          ;; Right Action Buttons: Favorite + Keybindings/Controls + Primary CTA
          (egaf-hstack :key 'dock-actions :gap 10.0 :align 'center
-           (egaf-icon-button
+           (egaf-ui-icon-button
             (if fav 'star-filled 'star)
             :key 'dock-fav :id 'arcade-fav :size 38.0
             :active fav :active-color "#facc15" :focusable nil
             :on-click (lambda (_ev) (egfx-arcade-favorite-selected)))
-           (egaf-button
+           (egaf-ui-button
             (if prof
                 (egfx-game-t "Keybindings" "按键设置")
               (egfx-game-t "Controls" "操作说明"))
@@ -449,7 +449,7 @@
                         (if prof
                             (egfx-arcade--open-keys)
                           (egfx-arcade--show-selected-guide))))
-           (egaf-button
+           (egaf-ui-button
             (cond
              ((not inst) (egfx-game-t "Install" "安装并运行"))
              (is-demo (egfx-game-t "Play Demo" "打开试玩"))

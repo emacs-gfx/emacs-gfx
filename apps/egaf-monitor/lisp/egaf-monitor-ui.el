@@ -25,6 +25,29 @@
 (defvar egaf-monitor-confirm-destructive t
   "When non-nil, prompt before signaling processes from Text-DOM edits.")
 
+(defvar egaf-monitor--pid-index-cache (make-hash-table :test #'eq :weakness 'key)
+  "Weak cache mapping `:processes' list identity to `PID -> PROC' hash table.")
+
+(defvar egaf-monitor--cached-login-name nil
+  "Cached `(user-login-name)' for `egaf-monitor--mine-proc-p'.")
+
+(defun egaf-monitor--find-proc (pid procs)
+  "Look up process PID in PROCS in O(1) via weak list-identity hash index."
+  (when (and pid procs)
+    (let ((ht (or (gethash procs egaf-monitor--pid-index-cache)
+                  (let ((fresh (make-hash-table :test #'eql :size (length procs))))
+                    (dolist (p procs)
+                      (when-let* ((id (plist-get p :pid)))
+                        (puthash id p fresh)))
+                    (puthash procs fresh egaf-monitor--pid-index-cache)))))
+      (gethash pid ht))))
+
+(defun egaf-monitor--mine-proc-p (proc)
+  "Return non-nil when PROC belongs to the current OS user."
+  (equal (plist-get proc :user)
+         (or egaf-monitor--cached-login-name
+             (setq egaf-monitor--cached-login-name (user-login-name)))))
+
 (defun egaf-monitor--signal-pid (app pid sig)
   "Send SIG to PID on APP's target host (local `signal-process' or remote Mesh)."
   (let ((rnode (egaf-app-node app)))
@@ -38,7 +61,7 @@
              (when (egaf-live-p app)
                (if (eq (plist-get res :exit-code) 0)
                    (egaf-monitor-refresh (egaf-app-buffer app))
-                 (egaf-notify app (string-trim (or (plist-get res :output)
+                 (egaf-ui-notify app (string-trim (or (plist-get res :output)
                                                    "Remote kill failed"))
                               :variant 'danger))))))
       (funcall egaf-monitor-signal-fn pid sig))))
@@ -55,17 +78,17 @@
     (cond
      ((null targets)
       (when deleted
-        (egaf-notify app "Protected system/Emacs PIDs were skipped" :variant 'warning)))
+        (egaf-ui-notify app "Protected system/Emacs PIDs were skipped" :variant 'warning)))
      ((or noninteractive (not egaf-monitor-confirm-destructive))
       (dolist (p targets)
         (egaf-monitor--signal-pid app (plist-get p :pid) 'SIGTERM))
-      (egaf-notify app (format "Sent SIGTERM to %d process(es)" (length targets))
+      (egaf-ui-notify app (format "Sent SIGTERM to %d process(es)" (length targets))
                    :variant 'success))
      (t
       (let ((names (mapconcat (lambda (p)
                                 (format "%s (%d)" (plist-get p :name) (plist-get p :pid)))
                               (seq-take targets 4) ", ")))
-        (egaf-confirm
+        (egaf-ui-confirm
          app
          :title (format "Send SIGTERM to %d process(es)?" (length targets))
          :subtitle names
@@ -75,9 +98,9 @@
            (dolist (p targets)
              (condition-case err
                  (egaf-monitor--signal-pid app (plist-get p :pid) 'SIGTERM)
-               (error (egaf-notify app (error-message-string err) :variant 'danger))))
+               (error (egaf-ui-notify app (error-message-string err) :variant 'danger))))
            (egaf-monitor-refresh (egaf-app-buffer app))
-           (egaf-notify app (format "Sent SIGTERM to %d process(es)" (length targets))
+           (egaf-ui-notify app (format "Sent SIGTERM to %d process(es)" (length targets))
                         :variant 'success))))))))
 
 (defun egaf-monitor--commit-buffers-dom (app diff _rollback)
@@ -94,7 +117,7 @@
             (setq killed (1+ killed))))))
     (when (> killed 0)
       (egaf-monitor-refresh own-buf)
-      (egaf-notify app (format "Killed %d buffer(s)" killed) :variant 'success))))
+      (egaf-ui-notify app (format "Killed %d buffer(s)" killed) :variant 'success))))
 
 (defun egaf-monitor--prompt-quit-process (app proc)
   "Open confirmation modal to send SIGTERM or SIGKILL to PROC."
@@ -104,9 +127,9 @@
            (send (lambda (sig)
                    (condition-case err
                        (progn (egaf-monitor--signal-pid app pid sig)
-                              (egaf-notify app (format "Sent %s to %s (%d)" sig nm pid)))
-                     (error (egaf-notify app (error-message-string err) :variant 'danger))))))
-      (egaf-confirm
+                              (egaf-ui-notify app (format "Sent %s to %s (%d)" sig nm pid)))
+                     (error (egaf-ui-notify app (error-message-string err) :variant 'danger))))))
+      (egaf-ui-confirm
        app :title (format "Quit \"%s\"?" nm)
        :subtitle (format "PID %d (%s) · %.1f MB" pid (plist-get proc :user)
                          (or (plist-get proc :mem-mb) 0.0))
@@ -119,8 +142,8 @@
   (let* ((pid (or (plist-get proc :pid) 0))
          (nm (or (plist-get proc :name) ""))
          (prot (or (<= pid 1) (plist-get proc :is-emacs)))
-         (copy (lambda (s msg) (kill-new s) (egaf-notify app msg :variant 'success))))
-    (egaf-popup-menu
+         (copy (lambda (s msg) (kill-new s) (egaf-ui-notify app msg :variant 'success))))
+    (egaf-ui-popup-menu
      app ev
      `((,(format "Inspect %s (%d)" nm pid)
         ,(lambda (_e) (egaf-batch (egaf-set app :selected-pid pid)
@@ -152,7 +175,7 @@
                              (egaf-monitor--switch-host app h))
                            :icon (if act 'check 'server))))
                  hosts)))
-    (egaf-popup-menu app ev items)))
+    (egaf-ui-popup-menu app ev items)))
 
 (defun egaf-monitor--render-toolbar (app snap st vw)
   "Render responsive desktop toolbar (1-row >= 920px, 2-row compact < 920px)."
@@ -163,17 +186,18 @@
                           (egfx-mesh-live-nodes)))
          (show-node-p (or (not (equal node "local"))
                           (> (length live-nodes) 1)))
-         (sel-proc (cl-find (egaf-get app :selected-pid nil) (plist-get snap :processes)
-                            :key (lambda (p) (plist-get p :pid))))
+         (sel-proc (egaf-monitor--find-proc
+                    (egaf-get app :selected-pid nil)
+                    (plist-get snap :processes)))
          (can-quit (and (memq tab '(cpu memory)) sel-proc
                         (> (plist-get sel-proc :pid) 1)
                         (not (plist-get sel-proc :is-emacs)))))
-    (egaf-toolbar
+    (egaf-ui-toolbar
      :id 'mon-toolbar :height 44.0 :breakpoint 920.0
      :left
      (append
       (when show-node-p
-        (list (egaf-button
+        (list (egaf-ui-button
                (if (equal node "local") "This Mac ▾" (format "%s ▾" node))
                :key 'mon-node-badge :id 'mon-btn-node
                :variant (if (equal node "local") 'ghost 'secondary)
@@ -181,34 +205,34 @@
                :dot-color (egaf-style-get st (if (equal node "local") :success :accent))
                :tooltip "Switch monitored machine across local & Mesh hosts"
                :on-click (lambda (ev) (egaf-monitor--open-node-menu app ev)))))
-      (list (egaf-button "Inspector" :key 'btn-info :id 'mon-btn-info
+      (list (egaf-ui-button "Inspector" :key 'btn-info :id 'mon-btn-info
                         :variant 'ghost :size 'xs :icon 'info
                         :active (egaf-get app :inspector-open nil)
                         :tooltip "Toggle process inspector (i)"
                         :on-click (lambda (_e) (egaf-update app :inspector-open #'not)))
-           (egaf-button "Quit" :key 'btn-quit :id 'mon-btn-quit
+           (egaf-ui-button "Quit" :key 'btn-quit :id 'mon-btn-quit
                         :variant (if can-quit 'danger 'ghost) :size 'xs :icon 'close
                         :disabled (not can-quit) :tooltip "Quit selected process"
                         :on-click (lambda (_e)
                                     (when can-quit
                                       (egaf-monitor--prompt-quit-process app sel-proc))))))
      :center
-     (egaf-segmented '((cpu "CPU") (memory "Memory") (disk "Disk")
+     (egaf-ui-segmented '((cpu "CPU") (memory "Memory") (disk "Disk")
                        (network "Network") (emacs "Emacs"))
                      :bind :tab :key 'mon-main-tabs :id 'mon-seg-main
                      :item-width 74.0 :height 28.0)
      :right
-     (list (egaf-button (if paused "Paused" "Live") :key 'btn-pause :id 'mon-btn-pause
+     (list (egaf-ui-button (if paused "Paused" "Live") :key 'btn-pause :id 'mon-btn-pause
                         :variant 'ghost :size 'xs :active paused :dot t
                         :dot-color (egaf-style-get st (if paused :warning :success))
                         :tooltip "Pause or resume sampling (SPC)"
                         :on-click (lambda (_e) (egaf-update app :paused #'not)))
-           (egaf-button (pcase (egaf-get app :theme 'emacs)
+           (egaf-ui-button (pcase (egaf-get app :theme 'emacs)
                           ('light "Light") ('dark "Dark") (_ "Emacs"))
                         :key 'btn-theme :id 'mon-btn-theme :variant 'ghost :size 'xs
                         :tooltip "Cycle Dark / Light / Emacs theme (t)"
                         :on-click (lambda (_e) (egaf-cycle-palette app)))
-           (egaf-search-bar :bind :query :key 'mon-search-bar :input-id 'mon-search
+           (egaf-ui-search-bar :bind :query :key 'mon-search-bar :input-id 'mon-search
                             :width (cond ((< vw 560.0) 124.0)
                                          ((< vw 1020.0) 136.0)
                                          (t 172.0))
@@ -222,12 +246,12 @@
   (let ((tab (egaf-get app :tab 'cpu))
         (muted (egaf-style-get st :text-muted))
         (sec (egaf-style-get st :text-secondary)))
-    (egaf-scope-bar
+    (egaf-ui-scope-bar
      :id 'mon-scope-bar :height 32.0
      :left
      (pcase tab
        ((or 'cpu 'memory)
-        (egaf-segmented
+        (egaf-ui-segmented
          (if (< vw 520.0)
              '((all "All") (mine "Mine") (tree "Tree"))
            '((all "All Processes") (mine "My Processes") (tree "Hierarchy")))
@@ -240,7 +264,7 @@
         (egaf-text (format "Network Interfaces (%d)" (length (plist-get snap :interfaces)))
                    :size 11.5 :weight 'medium :color sec))
        (_
-        (egaf-segmented
+        (egaf-ui-segmented
          `((buffers "Buffers" ,(cl-count-if-not (lambda (b) (plist-get b :hidden))
                                                 (plist-get snap :buffers)))
            (timers "Timers" ,(or (plist-get snap :timer-count) 0))
@@ -256,12 +280,12 @@
                                    (egaf-monitor--format-bytes (plist-get snap :heap-bytes))
                                    (or (plist-get snap :gcs-done) 0))
                            :size 11.5 :font "tabular" :color muted :ellipsis nil))
-              (egaf-button "Collect GC" :key 'btn-gc :id 'mon-btn-gc :size 'xs
+              (egaf-ui-button "Collect GC" :key 'btn-gc :id 'mon-btn-gc :size 'xs
                            :on-click (lambda (_e)
                                        (let ((t0 (float-time)))
                                          (garbage-collect)
                                          (egaf-monitor-refresh (egaf-app-buffer app))
-                                         (egaf-notify app (format "GC in %.1f ms"
+                                         (egaf-ui-notify app (format "GC in %.1f ms"
                                                                   (* 1000.0 (- (float-time) t0)))
                                                       :variant 'success))))))
        ('network
@@ -286,25 +310,25 @@
      :bg (egaf-style-get st :surface) :border-top bd
      (when (>= vw 560.0)
        (egaf-box :height 'fill :padding '(10 13) :border-right bd
-         (egaf-kv-list left-pairs :row-height 24.0 :font-size 11.5)))
-     (apply #'egaf-chart :height h chart-args)
+         (egaf-ui-kv-list left-pairs :row-height 24.0 :font-size 11.5)))
+     (apply #'egaf-ui-chart :height h chart-args)
      (when (>= vw 820.0)
        (egaf-box :height 'fill :padding '(10 14) :border-left bd
          (if (egaf-node-p right-spec)
              right-spec
-           (egaf-kv-list right-spec :row-height 24.0 :font-size 11.5)))))))
+           (egaf-ui-kv-list right-spec :row-height 24.0 :font-size 11.5)))))))
 
 (defun egaf-monitor--render-inspector (app snap st)
   "Render collapsible process detail inspector sheet."
   (let* ((pid (egaf-get app :selected-pid (emacs-pid)))
-         (p (cl-find pid (plist-get snap :processes) :key (lambda (x) (plist-get x :pid))))
+         (p (egaf-monitor--find-proc pid (plist-get snap :processes)))
          (prot (or (not p) (<= pid 1) (plist-get p :is-emacs))))
     (egaf-vstack :width 'fill :height 'fill :padding 14.0 :gap 10.0
                  :bg (egaf-style-get st :bg-subtle)
       (egaf-hstack :width 'fill :justify 'between :align 'center
         (egaf-text "Inspector" :size 12.0 :weight 'bold
                    :color (egaf-style-get st :text-secondary))
-        (egaf-icon-button 'close :size 24.0 :variant 'ghost
+        (egaf-ui-icon-button 'close :size 24.0 :variant 'ghost
                           :on-click (lambda (_e) (egaf-set app :inspector-open nil))))
       (egaf-divider)
       (if (null p)
@@ -312,7 +336,7 @@
                      :size 12.0 :color (egaf-style-get st :text-muted))
         (list
          (egaf-text (plist-get p :name) :size 14.5 :weight 'bold :ellipsis t)
-         (egaf-kv-list
+         (egaf-ui-kv-list
           `(("PID / PPID" ,(format "%d / %d" pid (plist-get p :ppid)))
             ("State / User" ,(format "%s (%s)" (plist-get p :state-label) (plist-get p :user)))
             ("% CPU" ,(format "%.1f%%" (plist-get p :cpu)))
@@ -324,24 +348,34 @@
                            :color (egaf-style-get st :text-secondary) (plist-get p :command)))
          (egaf-spacer)
          (egaf-hstack :width 'fill :gap 8.0
-           (egaf-button "Copy PID" :size 'xs
+           (egaf-ui-button "Copy PID" :size 'xs
                         :on-click (lambda (_e)
                                     (kill-new (number-to-string pid))
-                                    (egaf-notify app (format "Copied PID %d" pid) :variant 'success)))
-           (egaf-button "Quit…" :size 'xs :variant 'danger :disabled prot
+                                    (egaf-ui-notify app (format "Copied PID %d" pid) :variant 'success)))
+           (egaf-ui-button "Quit…" :size 'xs :variant 'danger :disabled prot
                         :on-click (lambda (_e)
                                     (unless prot
                                       (egaf-monitor--prompt-quit-process app p))))))))))
 
+(defun egaf-monitor--cpu-cell-color (v _r s)
+  "Return semantic warning/danger color for process `% CPU' value V."
+  (cond ((>= (or v 0.0) 50.0) (egaf-style-get s :danger))
+        ((>= (or v 0.0) 15.0) (egaf-style-get s :warning))))
+
+(defun egaf-monitor--fmt-pct-1 (v)
+  "Format numeric percentage V with 1 decimal place."
+  (format "%.1f%%" (or v 0.0)))
+
+(defun egaf-monitor--fmt-bytes-cell (v _r)
+  "Format byte count V for `egaf-ui-data-table' column `:format'."
+  (egaf-monitor--format-bytes v))
+
 (defun egaf-monitor--render-process-tab (app snap st vw mem-mode)
-  "Render `CPU' or `Memory' tab via responsive `egaf-data-table' + telemetry dock."
+  "Render `CPU' or `Memory' tab via `egaf-ui-data-table' and telemetry dock."
   (let* ((view (egaf-get app :proc-view 'all))
-         (me (user-login-name))
-         (cpu-col `(:key :cpu :sort-key cpu :title "% CPU" :width 80.0 :align right
+         (cpu-col '(:key :cpu :sort-key cpu :title "% CPU" :width 80.0 :align right
                     :header-id mon-sort-cpu :format "%.1f"
-                    :color ,(lambda (v _r s)
-                              (cond ((>= (or v 0.0) 50.0) (egaf-style-get s :danger))
-                                    ((>= (or v 0.0) 15.0) (egaf-style-get s :warning))))))
+                    :color egaf-monitor--cpu-cell-color))
          (mem-col '(:key :mem-mb :sort-key mem :title "Memory" :width 98.0
                     :align right :header-id mon-sort-mem :format "%.1f MB"))
          (cols
@@ -359,7 +393,7 @@
             (:key :user :sort-key user :title "User" :width 106.0 :hide-below 760
              :header-id mon-sort-user))))
     (egaf-vstack :width 'fill :height 'fill :flex 1.0
-      (egaf-data-table
+      (egaf-ui-data-table
        :key 'proc-dt :id 'mon-proc-table :scroll-id 'mon-proc-vlist
        :dom-collection 'processes :dom-title "OS Processes"
        :dom-editable '(:delete t :insert nil :reorder nil)
@@ -367,7 +401,7 @@
                         (egaf-monitor--commit-processes-dom app diff rb))
        :flex 1.0 :row-id :pid :tree-parent :ppid :bind :selected-pid
        :filter :query :filter-keys '(:name :user :pid)
-       :where (when (eq view 'mine) (lambda (p) (equal (plist-get p :user) me)))
+       :where (when (eq view 'mine) #'egaf-monitor--mine-proc-p)
        :sort-by (if mem-mode 'mem 'cpu)
        :rows (plist-get snap :processes) :columns cols
        :on-activate (lambda (_r rid _i)
@@ -380,15 +414,15 @@
                                                 ((>= mp 70.0) :warning) (t :success))))
                  (fb #'egaf-monitor--format-bytes))
             (egaf-monitor--dock
-             'dock-mem
+             'dock-proc
              `(("Physical" ,(funcall fb (plist-get snap :mem-total)))
                ("Used" ,(funcall fb (plist-get snap :mem-used)) ,pcol)
                ("Cached" ,(funcall fb (plist-get snap :mem-cached)))
                ("Available" ,(funcall fb (plist-get snap :mem-free)))
                ("Emacs RSS" ,(format "%.1f MB" (or (plist-get snap :emacs-rss-mb) 0.0))))
-             `(:key chart-mem :id mon-graph-mem :title "Memory Pressure (60s)"
+             `(:key chart-proc :id mon-graph-mem :title "Memory Pressure (60s)"
                :right-label ,(format "%.1f%% (%s)" mp (funcall fb (plist-get snap :mem-used)))
-               :y-max 100.0 :format-y ,(lambda (v) (format "%.1f%%" v))
+               :y-max 100.0 :format-y egaf-monitor--fmt-pct-1
                :series ((:label "Used" :values ,(plist-get snap :mem-history) :color ,pcol)))
              `(("App Memory" ,(funcall fb (plist-get snap :mem-active)) ,(egaf-style-get st :accent))
                ("Wired" ,(funcall fb (plist-get snap :mem-wired)) ,(egaf-style-get st :warning))
@@ -397,7 +431,7 @@
         (let ((cp (or (plist-get snap :cpu-pct) 0.0))
               (cores (seq-take (or (plist-get snap :core-bars) '(8.0 5.0 12.0 4.0)) 6)))
           (egaf-monitor--dock
-           'dock-cpu
+           'dock-proc
            `(("Total Load" ,(format "%.1f%%" cp) ,(egaf-style-get st :accent))
              ("Idle" ,(format "%.1f%%" (or (plist-get snap :cpu-idle) (- 100.0 cp))))
              ("Load Avg" ,(format "%.2f %.2f %.2f" (or (plist-get snap :load-1) 0.0)
@@ -405,9 +439,9 @@
              ("Processes" ,(format "%d (%d active)" (or (plist-get snap :process-count) 0)
                                    (or (plist-get snap :running-count) 0)))
              ("Emacs CPU" ,(format "%.1f%%" (or (plist-get snap :emacs-cpu-pct) 0.0))))
-           `(:key chart-cpu :id mon-graph-cpu :title "CPU Load (60s)"
+           `(:key chart-proc :id mon-graph-cpu :title "CPU Load (60s)"
              :right-label ,(format "%.1f%% · Load %.2f" cp (or (plist-get snap :load-1) 0.0))
-             :y-max 100.0 :format-y ,(lambda (v) (format "%.1f%%" v))
+             :y-max 100.0 :format-y egaf-monitor--fmt-pct-1
              :series ((:label "CPU" :values ,(plist-get snap :cpu-history)
                        :color ,(egaf-style-get st :accent))))
            (egaf-vstack :width 'fill :gap 5.0
@@ -415,14 +449,14 @@
                         :size 11.0 :weight 'bold :color (egaf-style-get st :text-secondary))
              (egaf-grid :cols 2 :gap 6.0 :width 'fill
                (cl-loop for i from 1 for v in cores
-                        collect (egaf-progress (/ (min 100.0 (max 0.0 v)) 100.0)
+                        collect (egaf-ui-progress (/ (min 100.0 (max 0.0 v)) 100.0)
                                                :label (format "C%d" i) :show-pct t :height 5.5))))
            st vw))))))
 
 (defun egaf-monitor--render-disk-tab (app snap st)
   "Render `Disk' tab (`RET' or double-click opens mount point in `dired')."
   (let* ((vols (plist-get snap :volumes))
-         (fmt (lambda (v _r) (egaf-monitor--format-bytes v)))
+         (fmt #'egaf-monitor--fmt-bytes-cell)
          (svol (or (cl-find (egaf-get app :disk-sel "/") vols
                             :key (lambda (v) (plist-get v :mount)) :test #'equal)
                    (car vols)))
@@ -436,7 +470,7 @@
                 (when (file-directory-p target)
                   (dired-other-window target)))))))
     (egaf-vstack :width 'fill :height 'fill :flex 1.0
-      (egaf-data-table
+      (egaf-ui-data-table
        :key 'disk-dt :id 'mon-tbl-disk :scroll-id 'sc-disk
        :flex 1.0 :row-id :mount :row-height 30.0 :bind :disk-sel :filter :query :rows vols
        :on-activate (lambda (r _rid _i) (funcall open-mnt (plist-get r :mount)))
@@ -450,7 +484,7 @@
           :render ,(lambda (v _r _sel s)
                      (let ((pct (min 100.0 (max 0.0 (float (or v 0.0))))))
                        (egaf-hstack :width 'fill :height 30.0 :padding '(0 8) :gap 8.0 :align 'center
-                         (egaf-progress (/ pct 100.0) :height 6.0
+                         (egaf-ui-progress (/ pct 100.0) :height 6.0
                                         :color (egaf-style-get s (if (>= pct 85.0) :danger :accent)))
                          (egaf-text (format "%3.0f%%" pct) :width 36.0 :size 11.5
                                     :font "tabular" :align 'right :ellipsis nil)))))))
@@ -466,17 +500,17 @@
                        :color (egaf-style-get st :text-secondary) :ellipsis t)
           (egaf-spacer))
         (when svol
-          (egaf-button "Open in Dired" :id 'mon-open-dired :size 'sm :icon 'folder
+          (egaf-ui-button "Open in Dired" :id 'mon-open-dired :size 'sm :icon 'folder
                        :on-click (lambda (_e) (funcall open-mnt (plist-get svol :mount)))))))))
 
 (defun egaf-monitor--render-network-tab (app snap st vw)
-  "Render `Network' tab via `egaf-data-table' + dual RX/TX `egaf-chart' dock."
+  "Render `Network' tab via `egaf-ui-data-table' + dual RX/TX `egaf-ui-chart' dock."
   (let* ((ifaces (plist-get snap :interfaces))
          (sif (or (cl-find (egaf-get app :net-sel "en0") ifaces
                            :key (lambda (x) (plist-get x :name)) :test #'equal)
                   (car ifaces))))
     (egaf-vstack :width 'fill :height 'fill :flex 1.0
-      (egaf-data-table
+      (egaf-ui-data-table
        :key 'net-dt :id 'mon-tbl-net :scroll-id 'sc-net
        :flex 1.0 :row-id :name :bind :net-sel :filter :query :rows ifaces
        :columns
@@ -518,7 +552,7 @@
        st vw))))
 
 (defun egaf-monitor--render-emacs-tab (app snap st vw)
-  "Render `Emacs' tab (`Buffers', `Timers', `Subprocesses') via `egaf-data-table'."
+  "Render `Emacs' tab (`Buffers', `Timers', `Subprocesses') via data table."
   (let* ((sub (egaf-get app :emacs-sub 'buffers))
          (cols (pcase sub
                  ('timers '((:key :label :title "Function / Callback" :width (:minmax 140.0 (:fr 1)) :mono t)
@@ -536,7 +570,7 @@
                             (:key :state :title "State" :width 86.0 :hide-below 640)
                             (:key :location :title "File / Location" :width (:fr 1) :hide-below 760 :mono t))))))
     (egaf-vstack :width 'fill :height 'fill :flex 1.0
-      (egaf-data-table
+      (egaf-ui-data-table
        :key (format "em-dt-%s" sub) :id 'mon-tbl-emacs :scroll-id 'sc-emacs
        :dom-collection (pcase sub ('timers 'timers) ('eprocs 'subprocesses) (_ 'buffers))
        :dom-title (pcase sub ('timers "Emacs Timers") ('eprocs "Emacs Subprocesses") (_ "Emacs Buffers"))
@@ -554,7 +588,7 @@
              (let ((sym (plist-get it :symbol)))
                (if (and sym (fboundp sym))
                    (find-function-other-window sym)
-                 (egaf-notify app "Timer callback is an anonymous closure")))
+                 (egaf-ui-notify app "Timer callback is an anonymous closure")))
            (when-let* ((b (plist-get it (if (eq sub 'eprocs) :buf-obj :buf))))
              (when (buffer-live-p b) (pop-to-buffer b))))))
       (let ((fb #'egaf-monitor--format-bytes))
@@ -581,23 +615,26 @@
 (defun egaf-monitor--render (app st vw _vh)
   "Render adaptive Activity Monitor window at any split or full-frame width VW."
   (let* ((snap (or (egaf-get app :snapshot) (egaf-monitor--fallback-os-raw)))
+         (insp-open (egaf-get app :inspector-open nil))
+         (pane-w (if (and insp-open (>= vw 720.0)) (* vw 0.74) vw))
          (main (pcase (egaf-get app :tab 'cpu)
-                 ('memory  (egaf-monitor--render-process-tab app snap st vw t))
+                 ('memory  (egaf-monitor--render-process-tab app snap st pane-w t))
                  ('disk    (egaf-monitor--render-disk-tab app snap st))
-                 ('network (egaf-monitor--render-network-tab app snap st vw))
-                 ('emacs   (egaf-monitor--render-emacs-tab app snap st vw))
-                 (_        (egaf-monitor--render-process-tab app snap st vw nil)))))
+                 ('network (egaf-monitor--render-network-tab app snap st pane-w))
+                 ('emacs   (egaf-monitor--render-emacs-tab app snap st pane-w))
+                 (_        (egaf-monitor--render-process-tab app snap st pane-w nil)))))
     (egaf-vstack :width 'fill :height 'fill :bg (egaf-style-get st :bg)
       (egaf-monitor--render-toolbar app snap st vw)
       (egaf-monitor--render-scope-bar app snap st vw)
       (egaf-box :key 'mon-body :flex 1.0 :width 'fill :height 'fill
-        (if (egaf-get app :inspector-open nil)
-            (egaf-split-pane main (egaf-monitor--render-inspector app snap st)
-                             :key 'mon-split :id 'mon-procs-split
-                             :orientation (if (< vw 720.0) 'vertical 'horizontal)
-                             :ratio (if (< vw 720.0) 0.58 0.74))
-          main))
-      (egaf-statusbar
+        (egaf-ui-split-pane
+         main
+         (when insp-open
+           (egaf-monitor--render-inspector app snap st))
+         :key 'mon-split :id 'mon-procs-split
+         :orientation (if (< vw 720.0) 'vertical 'horizontal)
+         :ratio (if (< vw 720.0) 0.58 0.74)))
+      (egaf-ui-statusbar
        :left (egaf-text "1-5 Tabs · j/k/g/G Select · i Inspector · h Tree · / Filter · SPC Pause · t Theme"
                         :size 11.0 :color (egaf-style-get st :text-muted) :ellipsis t)
        :right (egaf-text (format "CPU %.1f%% · Mem %.1f%%"
@@ -614,10 +651,10 @@
                    :bg (egaf-style-get st :surface)
                    :border-bottom (list 1.0 (egaf-style-get st :border))
         (egaf-text "System Resources" :size 12.0 :weight 'bold)
-        (egaf-button "Expand" :size 'xs :variant 'ghost
+        (egaf-ui-button "Expand" :size 'xs :variant 'ghost
                      :on-click (lambda (_e) (when (fboundp 'egaf-monitor)
                                               (call-interactively #'egaf-monitor)))))
-      (egaf-chart :key 'side-cpu :height 96.0 :title "CPU"
+      (egaf-ui-chart :key 'side-cpu :height 96.0 :title "CPU"
                   :right-label (format "%.1f%%" (or (plist-get snap :cpu-pct) 0.0))
                   :y-max 100.0 :format-y (lambda (v) (format "%.0f%%" v))
                   :series `((:label "CPU" :values ,(plist-get snap :cpu-history)
@@ -625,10 +662,10 @@
       (egaf-box :width 'fill :padding '(8 12)
                 :border-top (list 1.0 (egaf-style-get st :border))
                 :border-bottom (list 1.0 (egaf-style-get st :border))
-        (egaf-progress (/ (min 100.0 (max 0.0 (or (plist-get snap :mem-pct) 0.0))) 100.0)
+        (egaf-ui-progress (/ (min 100.0 (max 0.0 (or (plist-get snap :mem-pct) 0.0))) 100.0)
                        :label (format "Memory %s" (egaf-monitor--format-bytes (plist-get snap :mem-used)))
                        :show-pct t :height 6.0 :color (egaf-style-get st :success)))
-      (egaf-data-table
+      (egaf-ui-data-table
        :key 'side-dt :flex 1.0 :row-id :pid :resizable nil :sort-by :cpu
        :rows (plist-get snap :processes)
        :columns '((:key :name :title "Process" :width (:minmax 90.0 (:fr 1)))

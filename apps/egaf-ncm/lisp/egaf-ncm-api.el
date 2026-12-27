@@ -87,7 +87,7 @@
 
 (defun egaf-ncm-api-notify (app msg &optional variant duration)
   "Show a non-blocking top-center toast MSG on APP clear of the bottom bar."
-  (egaf-notify app msg
+  (egaf-ui-notify app msg
                :variant (or variant 'info)
                :duration (or duration 2.2)
                :placement 'top-center))

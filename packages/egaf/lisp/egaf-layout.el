@@ -45,26 +45,43 @@ Defaults to `elisp'; may also be a custom function `(NODE W H OPTS) -> LBOX'.")
   clip-rect
   sticky-offset
   virtual-range
-  virtual-idx)
+  virtual-idx
+  auto-clip)
 
 (defvar egaf--layout-memo-table (make-hash-table :test #'eq :weakness 'key)
   "Weak layout memoization cache keyed by immutable `egaf-node' identity.")
 
 (defvar egaf--layout-dyn-cache (make-hash-table :test #'eq :weakness 'key)
-  "Weak cache `NODE -> BOOL' for subtrees with portals or virtual scroll.")
+  "Weak cache `NODE -> BOOL' for subtrees with hoisted portals.")
+
+(defvar egaf--layout-nested-scroll-cache (make-hash-table :test #'eq :weakness 'key)
+  "Weak cache `NODE -> BOOL' for nodes wrapping a descendant `scroll' node.")
+
+(defvar egaf--lbox-index-cache (make-hash-table :test #'eq :weakness 'key)
+  "Weak cache `LBOX -> (ID-HT . KEY-HT)' for O(1) ID and path-key lookup.")
 
 (defvar egaf--virtual-row-prepare-fn nil
   "Optional `(lambda (node) -> concrete-node)' hook for virtual scroll items.")
 
+(defvar egaf--virtual-row-prepare-sig nil
+  "Identity signature `(STYLE . VW)' of active `egaf--virtual-row-prepare-fn'.")
+
 (defvar egaf--text-width-cache (make-hash-table :test #'equal :size 2048)
   "Bounded in-memory glyph width cache `(TEXT SIZE FONT WEIGHT ITALIC) -> PX'.")
 
-(defvar egaf--text-width-cache-sig nil
-  "Signature `(MEASURE-FN . BACKEND)' validating `egaf--text-width-cache'.")
+(defvar egaf--truncate-text-cache (make-hash-table :test #'equal :size 1024)
+  "Bounded cache `(TEXT MAX-W-Q SIZE FONT WEIGHT ITALIC) -> TRUNCATED-STR'.")
+
+(defvar egaf--text-width-cache-fn nil
+  "Cached `egfx-measure-text' function validating `egaf--text-width-cache'.")
+
+(defvar egaf--text-width-cache-backend nil
+  "Cached `egfx-default-backend' validating `egaf--text-width-cache'.")
 
 (defun egaf-layout-clear-memo ()
   "Clear the subtree layout memoization cache."
-  (clrhash egaf--layout-memo-table))
+  (clrhash egaf--layout-memo-table)
+  (clrhash egaf--lbox-index-cache))
 
 ;;;; Box Spacing, Algebraic Dimensions & Native Typography Measurement
 
@@ -205,18 +222,27 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
       text
     text))
 
+(defvar egaf--bench-sink)
+
 (defun egaf--measure-text-width (text size font weight italic &optional letter-spacing)
   "Return native logical pixel width of TEXT (plus optional LETTER-SPACING)."
   (if (or (null text) (string-empty-p text))
       0.0
-    (let* ((sig (cons (symbol-function 'egfx-measure-text) egfx-default-backend))
-           (_ (unless (equal sig egaf--text-width-cache-sig)
-                (clrhash egaf--text-width-cache)
-                (setq egaf--text-width-cache-sig sig)))
-           (ckey (list text size font weight italic))
+    (when egaf--bench-sink
+      (aset egaf--bench-sink 13 (1+ (aref egaf--bench-sink 13))))
+    (let ((mfn (symbol-function 'egfx-measure-text)))
+      (unless (and (eq mfn egaf--text-width-cache-fn)
+                   (eq egfx-default-backend egaf--text-width-cache-backend))
+        (clrhash egaf--text-width-cache)
+        (clrhash egaf--truncate-text-cache)
+        (setq egaf--text-width-cache-fn mfn
+              egaf--text-width-cache-backend egfx-default-backend)))
+    (let* ((ckey (list text size font weight italic))
            (cached (gethash ckey egaf--text-width-cache))
            (w (if (numberp cached)
                   cached
+                (when egaf--bench-sink
+                  (aset egaf--bench-sink 14 (1+ (aref egaf--bench-sink 14))))
                 (let* ((m (egfx-measure-text text :size size :font font
                                              :weight weight :italic italic))
                        (mw (float (or (plist-get m :width) 0.0))))
@@ -234,64 +260,93 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
   (cond
    ((or (null max-w) (string-empty-p text)) text)
    ((<= max-w 1.0) "")
+   ;; Upper-bound glyph width check: avoids FFI/hash lookup on short cells
+   ((<= (* (float (length text)) size 1.15) max-w) text)
    (t
     (let ((full-w (egaf--measure-text-width text size font weight italic)))
       (if (<= full-w (+ max-w 0.5))
           text
-        (let* ((ell "…")
-               (ell-w (egaf--measure-text-width ell size font weight italic)))
-          (if (<= max-w ell-w)
-              ""
-            (let ((lo 0)
-                  (hi (length text))
-                  (best 0))
-              (while (<= lo hi)
-                (let* ((mid (/ (+ lo hi) 2))
-                       (sub (concat (substring text 0 mid) ell))
-                       (w (egaf--measure-text-width sub size font weight italic)))
-                  (if (<= w (+ max-w 0.5))
-                      (setq best mid lo (1+ mid))
-                    (setq hi (1- mid)))))
-              (concat (substring text 0 best) ell)))))))))
+        (let* ((wq (round (* max-w 2.0)))
+               (tkey (list text wq size font weight italic))
+               (thit (gethash tkey egaf--truncate-text-cache)))
+          (or thit
+              (let* ((ell "…")
+                     (ell-w (egaf--measure-text-width ell size font weight italic))
+                     (res
+                      (if (<= max-w ell-w)
+                          ""
+                        (let ((lo 0)
+                              (hi (length text))
+                              (best 0))
+                          (while (<= lo hi)
+                            (let* ((mid (/ (+ lo hi) 2))
+                                   (sub (concat (substring text 0 mid) ell))
+                                   (w (egaf--measure-text-width sub size font weight italic)))
+                              (if (<= w (+ max-w 0.5))
+                                  (setq best mid lo (1+ mid))
+                                (setq hi (1- mid)))))
+                          (concat (substring text 0 best) ell)))))
+                (when (> (hash-table-count egaf--truncate-text-cache) 4096)
+                  (clrhash egaf--truncate-text-cache))
+                (puthash tkey res egaf--truncate-text-cache)))))))))
+
+(defun egaf--cjk-breakable-char-p (ch)
+  "Return non-nil when character CH allows a CJK line break alongside it."
+  (>= ch #x2e80))
 
 (defun egaf--wrap-line-px (line max-w size font weight italic)
   "Greedy word-and-CJK wrap LINE into strings fitting within MAX-W."
-  (if (or (null max-w) (<= max-w 4.0) (string-empty-p line))
-      (list line)
-    (if (<= (egaf--measure-text-width line size font weight italic) (+ max-w 0.5))
+  ;; Reserve 3.0dp when MAX-W > 12dp for `egfx_provider_2d' left atlas padding
+  ;; so wrapped glyphs on 1x displays never graze `:overflow' clip edges.
+  (let ((fit-w (and max-w (if (> max-w 12.0) (- max-w 3.0) (+ max-w 0.5)))))
+    (if (or (null fit-w) (<= fit-w 4.0) (string-empty-p line))
         (list line)
-      (let ((out nil)
-            (pos 0)
-            (len (length line)))
-        (while (< pos len)
-          (while (and (< pos len) (eq (aref line pos) ?\s))
-            (setq pos (1+ pos)))
-          (when (< pos len)
-            (let* ((rem (substring line pos))
-                   (rem-w (egaf--measure-text-width rem size font weight italic)))
-              (if (<= rem-w (+ max-w 0.5))
-                  (progn (push rem out) (setq pos len))
-                (let ((lo 1)
-                      (hi (length rem))
-                      (fit 1))
-                  (while (<= lo hi)
-                    (let* ((mid (/ (+ lo hi) 2))
-                           (sub (substring rem 0 mid))
-                           (w (egaf--measure-text-width sub size font weight italic)))
-                      (if (<= w (+ max-w 0.5))
-                          (setq fit mid lo (1+ mid))
-                        (setq hi (1- mid)))))
-                  (let ((brk fit))
-                    (when (> fit 1)
-                      (let ((sp (cl-position ?\s rem :from-end t :end fit)))
-                        (when (and sp (> sp 0))
-                          (setq brk sp))))
-                    (push (string-trim-right (substring rem 0 brk)) out)
-                    (setq pos (+ pos (max 1 brk)))))))))
-        (or (nreverse out) (list ""))))))
+      (if (<= (egaf--measure-text-width line size font weight italic) fit-w)
+          (list line)
+        (let ((out nil)
+              (pos 0)
+              (len (length line)))
+          (while (< pos len)
+            (while (and (< pos len) (eq (aref line pos) ?\s))
+              (setq pos (1+ pos)))
+            (when (< pos len)
+              (let* ((rem (substring line pos))
+                     (rem-w (egaf--measure-text-width rem size font weight italic)))
+                (if (<= rem-w fit-w)
+                    (progn (push rem out) (setq pos len))
+                  (let ((lo 1)
+                        (hi (length rem))
+                        (fit 1))
+                    (while (<= lo hi)
+                      (let* ((mid (/ (+ lo hi) 2))
+                             (sub (substring rem 0 mid))
+                             (w (egaf--measure-text-width sub size font weight italic)))
+                        (if (<= w fit-w)
+                            (setq fit mid lo (1+ mid))
+                          (setq hi (1- mid)))))
+                    (let ((brk fit))
+                      (when (and (> fit 1)
+                                 (< fit (length rem))
+                                 (not (eq (aref rem (1- fit)) ?\s))
+                                 (not (eq (aref rem fit) ?\s))
+                                 (not (egaf--cjk-breakable-char-p (aref rem (1- fit))))
+                                 (not (egaf--cjk-breakable-char-p (aref rem fit))))
+                        (let ((back (1- fit)))
+                          (while (and (> back 0)
+                                      (let ((c (aref rem (1- back))))
+                                        (and (not (eq c ?\s))
+                                             (not (egaf--cjk-breakable-char-p c)))))
+                            (setq back (1- back)))
+                          (when (> back 0)
+                            (setq brk back))))
+                      (push (string-trim-right (substring rem 0 brk)) out)
+                      (setq pos (+ pos (max 1 brk)))))))))
+          (or (nreverse out) (list "")))))))
 
-(defun egaf--layout-text-lines (props max-w)
-  "Compute `(LINES MAX-LINE-W TOTAL-H LINE-H)' for text node PROPS."
+(defun egaf--layout-text-lines (props max-w &optional skip-width-p)
+  "Compute `(LINES MAX-LINE-W TOTAL-H LINE-H)' for text node PROPS.
+When SKIP-WIDTH-P is non-nil (caller already has an explicit `:width'),
+omits the final `MAX-LINE-W' measurement pass."
   (let* ((raw (or (plist-get props :text) ""))
          (size (float (or (plist-get props :size) 13.0)))
          (font (plist-get props :font))
@@ -305,7 +360,9 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
          (ellipsis (if (plist-member props :ellipsis)
                        (plist-get props :ellipsis)
                      t))
-         (paras (split-string raw "\n" nil))
+         (paras (if (string-search "\n" raw)
+                    (split-string raw "\n" nil)
+                  (list raw)))
          (lines nil))
     (if wrap
         (dolist (p paras)
@@ -330,42 +387,102 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
                             (egaf--truncate-text-px ln max-w size font weight italic))
                           lines)))
     (let ((max-lw 0.0))
-      (dolist (ln lines)
-        (let ((w (egaf--measure-text-width ln size font weight italic ls)))
-          (when (> w max-lw) (setq max-lw w))))
+      (unless skip-width-p
+        (dolist (ln lines)
+          (let ((w (egaf--measure-text-width ln size font weight italic ls)))
+            (when (> w max-lw) (setq max-lw w)))))
       (list lines max-lw (* (max 1 (length lines)) line-h) line-h))))
 
 ;;;; Rich Inline Multi-Span Flow Layout (`egaf-rich-text')
 
+(defun egaf--split-long-ascii-token (seg)
+  "Split long ASCII token SEG (> 20 chars, e.g. URL/path) at natural break chars."
+  (let ((len (length seg)))
+    (if (<= len 20)
+        (list seg)
+      (let ((parts nil)
+            (start 0)
+            (k 0))
+        (while (< k len)
+          (let ((ch (aref seg k)))
+            ;; Keep `://' protocol prefix together with host; allow wrap after
+            ;; URL/identifier delimiters `/', `?', `&', `=', `_', `-', `#'.
+            (if (and (> (- k start) 2)
+                     (< (1+ k) len)
+                     (memq ch '(?/ ?? ?& ?= ?_ ?- ?#))
+                     (not (and (eq ch ?/)
+                               (or (and (> k 0) (eq (aref seg (1- k)) ?:))
+                                   (and (< (1+ k) len) (eq (aref seg (1+ k)) ?/))))))
+                (progn
+                  (push (substring seg start (1+ k)) parts)
+                  (setq start (1+ k)
+                        k (1+ k)))
+              (setq k (1+ k)))))
+        (when (< start len)
+          (push (substring seg start len) parts))
+        (nreverse parts)))))
+
+(defun egaf--split-rich-word-px (tok max-w sz fnt wt it)
+  "Split single oversized word token TOK into pieces fitting within MAX-W."
+  (if (or (null max-w) (<= max-w 8.0) (<= (length tok) 1))
+      (list tok)
+    (let ((out nil)
+          (pos 0)
+          (len (length tok)))
+      (while (< pos len)
+        (let* ((rem (substring tok pos))
+               (rw (egaf--measure-text-width rem sz fnt wt it)))
+          (if (<= rw (+ max-w 0.5))
+              (progn
+                (push rem out)
+                (setq pos len))
+            (let ((lo 1)
+                  (hi (length rem))
+                  (fit 1))
+              (while (<= lo hi)
+                (let* ((mid (/ (+ lo hi) 2))
+                       (sub (substring rem 0 mid))
+                       (w (egaf--measure-text-width sub sz fnt wt it)))
+                  (if (<= w (+ max-w 0.5))
+                      (setq fit mid lo (1+ mid))
+                    (setq hi (1- mid)))))
+              (push (substring rem 0 (max 1 fit)) out)
+              (setq pos (+ pos (max 1 fit)))))))
+      (nreverse out))))
+
 (defun egaf--tokenize-rich-span (text)
-  "Split TEXT into wrappable word + CJK inline tokens preserving spaces."
+  "Split TEXT into wrappable word + URL-segment + CJK inline tokens."
   (let ((tokens nil)
         (len (length text))
         (i 0))
     (while (< i len)
       (let ((ch (aref text i)))
         (cond
+         ((eq ch ?\n)
+          (push "\n" tokens)
+          (setq i (1+ i)))
          ;; CJK character wraps individually
          ((>= ch #x2e80)
           (push (substring text i (1+ i)) tokens)
           (setq i (1+ i)))
-         ;; Whitespace attaches to preceding token or forms a space token
+         ;; Whitespace forms a space token
          ((eq ch ?\s)
           (let ((j (1+ i)))
             (while (and (< j len) (eq (aref text j) ?\s))
               (setq j (1+ j)))
             (push (substring text i j) tokens)
             (setq i j)))
-         ;; ASCII/Latin word + trailing single space
+         ;; ASCII/Latin word (with soft break points for long URLs/identifiers)
          (t
           (let ((j (1+ i)))
             (while (and (< j len)
-                        (not (eq (aref text j) ?\s))
+                        (not (memq (aref text j) '(?\s ?\n)))
                         (< (aref text j) #x2e80))
               (setq j (1+ j)))
             (when (and (< j len) (eq (aref text j) ?\s))
               (setq j (1+ j)))
-            (push (substring text i j) tokens)
+            (dolist (sub (egaf--split-long-ascii-token (substring text i j)))
+              (push sub tokens))
             (setq i j))))))
     (nreverse tokens)))
 
@@ -439,30 +556,33 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
               (push (list :kind 'lbox :lbox plb :w pw :h ph :trailing-gap 2.0)
                     atoms)))
            (t
-            (let ((sid (plist-get sp :id))
-                  (id-used nil))
-              (dolist (tok (egaf--tokenize-rich-span txt))
-                (if (string= tok "\n")
+            (let* ((sid (plist-get sp :id))
+                   (eff-ul (or ul (and sclick t)))
+                   (wstyle (list sz fnt col wt it eff-ul st sclick shov))
+                   (id-used nil))
+              (dolist (raw-tok (egaf--tokenize-rich-span txt))
+                (if (string= raw-tok "\n")
                     (push (list :kind 'newline) atoms)
-                  (let* ((ak (format "%s/w%d" path-key (cl-incf atom-idx)))
-                         (blank-p (string-blank-p tok))
-                         (this-id (when (and sid (not id-used) (not blank-p))
-                                    (setq id-used t)
-                                    sid))
-                         (tw (egaf--measure-text-width tok sz fnt wt it))
-                         (th (* sz 1.28))
-                         (tnode (egaf-box
-                                 :key ak :id this-id :width tw :height th
-                                 :cursor (when sclick 'hand)
-                                 :hover shov :on-click sclick
-                                 (egaf-text tok :size sz :font fnt :color col
-                                            :weight wt :italic it
-                                            :underline (or ul (and sclick t))
-                                            :strike st :ellipsis nil)))
-                         (tlb (egaf--layout-node tnode tw th ak ctx)))
-                    (push (list :kind 'lbox :lbox tlb :w tw :h th
-                                :space-only blank-p)
-                          atoms)))))))))))
+                  (let* ((raw-w (egaf--measure-text-width raw-tok sz fnt wt it))
+                         (pieces (if (and (< eff-max-w 9000.0)
+                                          (> eff-max-w 8.0)
+                                          (> raw-w (+ eff-max-w 0.5)))
+                                     (egaf--split-rich-word-px
+                                      raw-tok eff-max-w sz fnt wt it)
+                                   (list raw-tok))))
+                    (dolist (tok pieces)
+                      (let* ((blank-p (string-blank-p tok))
+                             (this-id (when (and sid (not id-used) (not blank-p))
+                                        (setq id-used t)
+                                        sid))
+                             (tw (if (eq tok raw-tok)
+                                     raw-w
+                                   (egaf--measure-text-width tok sz fnt wt it)))
+                             (th (* sz 1.28)))
+                        (push (list :kind 'word :tok tok :id this-id
+                                    :style wstyle :w tw :h th
+                                    :space-only blank-p)
+                              atoms)))))))))))))
     (setq atoms (nreverse atoms))
     ;; Step 2: Greedy line packing with baseline-friendly vertical centering.
     (let ((lines nil)
@@ -498,23 +618,76 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
         (let* ((box-w (egaf--clamp-dim (or spec-w (+ max-lw pl pr)) min-w max-w))
                (box-h (max 0.0 (or spec-h (+ tot-h pt pb))))
                (inner-w (max 0.0 (- box-w pl pr)))
-               (cy pt))
+               (cy pt)
+               (run-idx 0))
           (dolist (ln lines)
             (let* ((lw (nth 0 ln))
                    (lh (nth 1 ln))
                    (cx (+ pl (pcase align
                                ('center (max 0.0 (/ (- inner-w lw) 2.0)))
                                ('right  (max 0.0 (- inner-w lw)))
-                               (_ 0.0)))))
-              (dolist (at (nth 2 ln))
-                (let* ((lb (plist-get at :lbox))
-                       (aw (plist-get at :w))
-                       (ah (plist-get at :h))
-                       (gap (or (plist-get at :trailing-gap) 0.0)))
-                  (setf (egaf-lbox-x lb) cx
-                        (egaf-lbox-y lb) (+ cy (/ (- lh ah) 2.0)))
-                  (push lb placed)
-                  (setq cx (+ cx aw gap))))
+                               (_ 0.0))))
+                   (rem-atoms (nth 2 ln)))
+              (while rem-atoms
+                (let ((at (pop rem-atoms)))
+                  (if (not (eq (plist-get at :kind) 'word))
+                      (let* ((lb (plist-get at :lbox))
+                             (aw (plist-get at :w))
+                             (ah (plist-get at :h))
+                             (gap (or (plist-get at :trailing-gap) 0.0)))
+                        (setf (egaf-lbox-x lb) cx
+                              (egaf-lbox-y lb) (+ cy (/ (- lh ah) 2.0)))
+                        (push lb placed)
+                        (setq cx (+ cx aw gap)))
+                    ;; Coalesce contiguous same-style word tokens on the same line
+                    ;; into a single direct `egaf-lbox', eliminating per-character
+                    ;; flex subtrees and cutting GPU scene ops by 10x-50x.
+                    (let* ((ws (plist-get at :style))
+                           (rid (plist-get at :id))
+                           (chunks (list (plist-get at :tok)))
+                           (rw (plist-get at :w))
+                           (rh (plist-get at :h)))
+                      (while (and rem-atoms
+                                  (eq (plist-get (car rem-atoms) :kind) 'word)
+                                  (null (plist-get (car rem-atoms) :id))
+                                  (equal (plist-get (car rem-atoms) :style) ws))
+                        (let ((nxt (pop rem-atoms)))
+                          (push (plist-get nxt :tok) chunks)
+                          (setq rw (+ rw (plist-get nxt :w))
+                                rh (max rh (plist-get nxt :h)))))
+                      (let* ((rtxt (if (cdr chunks)
+                                       (apply #'concat (nreverse chunks))
+                                     (car chunks)))
+                             (rk (format "%s/r%d" path-key (cl-incf run-idx)))
+                             (sz (nth 0 ws)) (fnt (nth 1 ws)) (col (nth 2 ws))
+                             (wt (nth 3 ws)) (it (nth 4 ws)) (ul (nth 5 ws))
+                             (st (nth 6 ws)) (sclick (nth 7 ws)) (shov (nth 8 ws))
+                             (ry (+ cy (/ (- lh rh) 2.0)))
+                             (tnode (egaf-text rtxt :size sz :font fnt :color col
+                                               :weight wt :italic it :underline ul
+                                               :strike st :ellipsis nil))
+                             (tlb (egaf--lbox-make
+                                   :node tnode
+                                   :key (if (or sclick shov) (concat rk "/t") rk)
+                                   :id (unless (or sclick shov) rid)
+                                   :x (if (or sclick shov) 0.0 cx)
+                                   :y (if (or sclick shov) 0.0 ry)
+                                   :w rw :h rh
+                                   :lines (list rtxt) :line-h rh)))
+                        (if (or sclick shov)
+                            (let ((bnode (egaf--node-make
+                                          :type 'box :key rk :id rid
+                                          :props (list :width rw :height rh
+                                                       :cursor (when sclick 'hand)
+                                                       :hover shov :on-click sclick)
+                                          :children (list tnode))))
+                              (push (egaf--lbox-make
+                                     :node bnode :key rk :id rid
+                                     :x cx :y ry :w rw :h rh
+                                     :children (list tlb))
+                                    placed))
+                          (push tlb placed))
+                        (setq cx (+ cx rw)))))))
               (setq cy (+ cy lh))))
           (egaf--lbox-make :node node :key path-key :id (egaf-node-id node)
                            :x 0.0 :y 0.0 :w box-w :h box-h
@@ -540,7 +713,7 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
               (pad-y (+ (nth 0 pad) (nth 2 pad)))
               (eff-max-w (let ((mw (or spec-w max-w avail-w)))
                            (and mw (max 0.0 (- mw pad-x)))))
-              (res (egaf--layout-text-lines props eff-max-w))
+              (res (egaf--layout-text-lines props eff-max-w (not (null spec-w))))
               (lines (nth 0 res))
               (nat-w (+ (nth 1 res) pad-x))
               (nat-h (+ (nth 2 res) pad-y))
@@ -728,6 +901,227 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
                          :x 0.0 :y 0.0 :w box-w :h box-h
                          :children (nconc child-lboxes abs-lboxes))))))
 
+(defun egaf--dim-rel-p (v)
+  "Return non-nil when dimension spec V depends on parent container size."
+  (or (eq v 'fill)
+      (and (consp v) (eq (car v) :pct))))
+
+(defun egaf--try-fast-stretch-h (lb target-h)
+  "Stretch `box' LBox LB's height to TARGET-H in O(children) when layout-invariant."
+  (let* ((node (egaf-lbox-node lb))
+         (props (egaf-node-props node))
+         (dir (or (plist-get props :direction) 'column)))
+    (when (and (eq (egaf-node-type node) 'box)
+               (not (eq dir 'z))
+               (not (plist-get props :wrap))
+               (null (plist-get props :max-height))
+               (null (plist-get props :aspect-ratio)))
+      (let* ((is-row (memq dir '(row row-reverse)))
+             (align (or (plist-get props :align) (if is-row 'center 'stretch)))
+             (justify (or (plist-get props :justify) 'start))
+             (chs (egaf-lbox-children lb))
+             (delta (- target-h (egaf-lbox-h lb))))
+        (cond
+         ((and (not is-row)
+               (memq justify '(start center end))
+               (cl-every
+                (lambda (clb)
+                  (let* ((cn (egaf-lbox-node clb))
+                         (cp (egaf-node-props cn))
+                         (cm (egaf--norm-margin cp)))
+                    (and (not (eq (egaf-node-type cn) 'portal))
+                         (not (memq (plist-get cp :position) '(absolute portal)))
+                         (<= (float (or (plist-get cp :flex) 0.0)) 0.0)
+                         (not (egaf--dim-rel-p (plist-get cp :height)))
+                         (not (egaf--dim-rel-p (plist-get cp :min-height)))
+                         (not (egaf--dim-rel-p (plist-get cp :max-height)))
+                         (not (egaf--dim-rel-p (plist-get cp :flex-basis)))
+                         (not (eq (nth 0 cm) 'auto))
+                         (not (eq (nth 2 cm) 'auto)))))
+                chs))
+          (let ((dy (pcase justify
+                      ('center (* 0.5 delta))
+                      ('end delta)
+                      (_ 0.0))))
+            (when (/= dy 0.0)
+              (dolist (clb chs)
+                (cl-incf (egaf-lbox-y clb) dy))))
+          (setf (egaf-lbox-h lb) target-h)
+          t)
+         ((and is-row
+               (memq align '(start center end))
+               (cl-every
+                (lambda (clb)
+                  (let* ((cn (egaf-lbox-node clb))
+                         (ct (egaf-node-type cn))
+                         (cp (egaf-node-props cn))
+                         (cm (egaf--norm-margin cp))
+                         (ca (or (plist-get cp :align-self) align)))
+                    (and (not (eq ct 'portal))
+                         (not (memq (plist-get cp :position) '(absolute portal)))
+                         (not (eq ca 'stretch))
+                         (or (memq ct '(text icon shape spacer editable))
+                             (numberp (plist-get cp :height)))
+                         (not (eq (nth 0 cm) 'auto))
+                         (not (eq (nth 2 cm) 'auto)))))
+                chs))
+          (dolist (clb chs)
+            (let* ((cp (egaf-node-props (egaf-lbox-node clb)))
+                   (ca (or (plist-get cp :align-self) align))
+                   (dy (pcase ca
+                         ('center (* 0.5 delta))
+                         ('end delta)
+                         (_ 0.0))))
+              (when (/= dy 0.0)
+                (cl-incf (egaf-lbox-y clb) dy))))
+          (setf (egaf-lbox-h lb) target-h)
+          t))))))
+
+(defun egaf--text-lbox-single-untruncated-p (clb)
+  "Return non-nil if text LBox CLB fit on <=1 untruncated line during Pass 1."
+  (let ((lines (egaf-lbox-lines clb)))
+    (and (<= (length lines) 1)
+         (or (null lines)
+             (not (string-suffix-p "…" (car lines)))))))
+
+(defun egaf--can-fast-stretch-w-p (lb target-w)
+  "Return non-nil if `box' LB can stretch to TARGET-W without full re-layout."
+  (and (> target-w (+ (egaf-lbox-w lb) 0.001))
+       (let* ((node (egaf-lbox-node lb))
+              (props (egaf-node-props node))
+              (dir (or (plist-get props :direction) 'column)))
+         (and (eq (egaf-node-type node) 'box)
+              (not (eq dir 'z))
+              (not (plist-get props :wrap))
+              (null (plist-get props :max-width))
+              (null (plist-get props :aspect-ratio))
+              (let* ((is-row (memq dir '(row row-reverse)))
+                     (pad (egaf--norm-padding (plist-get props :padding)))
+                     (inner-tw (max 0.0 (- target-w (nth 1 pad) (nth 3 pad))))
+                     (align (or (plist-get props :align)
+                                (if is-row 'center 'stretch)))
+                     (justify (or (plist-get props :justify) 'start))
+                     (chs (egaf-lbox-children lb)))
+                (if is-row
+                    (and (or (memq justify '(start center end))
+                             (and (eq justify 'between) (= (length chs) 2)))
+                         (cl-every
+                          (lambda (clb)
+                            (let* ((cn (egaf-lbox-node clb))
+                                   (cp (egaf-node-props cn))
+                                   (cm (egaf--norm-margin cp)))
+                              (and (not (eq (egaf-node-type cn) 'portal))
+                                   (not (memq (plist-get cp :position) '(absolute portal)))
+                                   (<= (float (or (plist-get cp :flex) 0.0)) 0.0)
+                                   (not (egaf--dim-rel-p (plist-get cp :width)))
+                                   (not (egaf--dim-rel-p (plist-get cp :min-width)))
+                                   (not (egaf--dim-rel-p (plist-get cp :max-width)))
+                                   (not (egaf--dim-rel-p (plist-get cp :flex-basis)))
+                                   (not (eq (nth 1 cm) 'auto))
+                                   (not (eq (nth 3 cm) 'auto)))))
+                          chs))
+                  (and (memq align '(stretch start center end))
+                       (cl-every
+                        (lambda (clb)
+                          (let* ((cn (egaf-lbox-node clb))
+                                 (ct (egaf-node-type cn))
+                                 (cp (egaf-node-props cn))
+                                 (cm (egaf--norm-margin cp))
+                                 (cw-spec (plist-get cp :width))
+                                 (ca (or (plist-get cp :align-self) align))
+                                 (mc (+ (egaf--mnum (nth 1 cm))
+                                        (egaf--mnum (nth 3 cm))))
+                                 (c-tw (max 0.0 (- inner-tw mc))))
+                            (and (not (eq ct 'portal))
+                                 (not (memq (plist-get cp :position) '(absolute portal)))
+                                 (null (plist-get cp :aspect-ratio))
+                                 (not (and (consp cw-spec) (eq (car cw-spec) :pct)))
+                                 (not (egaf--dim-rel-p (plist-get cp :min-width)))
+                                 (not (egaf--dim-rel-p (plist-get cp :max-width)))
+                                 (not (eq (nth 1 cm) 'auto))
+                                 (not (eq (nth 3 cm) 'auto))
+                                 (cond
+                                  ((eq ct 'text)
+                                   (and (null cw-spec)
+                                        (egaf--text-lbox-single-untruncated-p clb)))
+                                  ((memq ct '(icon spacer))
+                                   (not (eq cw-spec 'fill)))
+                                  ((numberp cw-spec) t)
+                                  ((or (eq cw-spec 'fill)
+                                       (and (null cw-spec)
+                                            (eq ca 'stretch)
+                                            (not (plist-get cp :no-stretch))))
+                                   (cond
+                                    ((memq ct '(shape divider)) t)
+                                    ((eq ct 'box)
+                                     (or (<= c-tw (+ (egaf-lbox-w clb) 0.5))
+                                         (egaf--can-fast-stretch-w-p clb c-tw)))
+                                    (t nil)))
+                                  (t
+                                   (or (memq ct '(shape divider editable))
+                                       (and (eq ct 'box)
+                                            (null (plist-get cp :wrap)))))))))
+                        chs))))))))
+
+(defun egaf--apply-fast-stretch-w (lb target-w)
+  "Mutate verified `box' LB and eligible descendants to width TARGET-W."
+  (let* ((node (egaf-lbox-node lb))
+         (props (egaf-node-props node))
+         (dir (or (plist-get props :direction) 'column))
+         (is-row (memq dir '(row row-reverse)))
+         (pad (egaf--norm-padding (plist-get props :padding)))
+         (pl (nth 3 pad))
+         (pr (nth 1 pad))
+         (inner-tw (max 0.0 (- target-w pl pr)))
+         (align (or (plist-get props :align) (if is-row 'center 'stretch)))
+         (justify (or (plist-get props :justify) 'start))
+         (chs (egaf-lbox-children lb))
+         (delta (- target-w (egaf-lbox-w lb))))
+    (if is-row
+        (if (eq justify 'between)
+            (when (= (length chs) 2)
+              (cl-incf (egaf-lbox-x (cadr chs)) delta))
+          (let ((dx (pcase justify
+                      ('center (* 0.5 delta))
+                      ('end delta)
+                      (_ 0.0))))
+            (when (/= dx 0.0)
+              (dolist (clb chs)
+                (cl-incf (egaf-lbox-x clb) dx)))))
+      (dolist (clb chs)
+        (let* ((cn (egaf-lbox-node clb))
+               (ct (egaf-node-type cn))
+               (cp (egaf-node-props cn))
+               (cm (egaf--norm-margin cp))
+               (m-left (egaf--mnum (nth 3 cm)))
+               (m-right (egaf--mnum (nth 1 cm)))
+               (mc (+ m-left m-right))
+               (cw-spec (plist-get cp :width))
+               (ca (or (plist-get cp :align-self) align))
+               (c-tw (max 0.0 (- inner-tw mc))))
+          (when (and (or (eq cw-spec 'fill)
+                         (and (null cw-spec)
+                              (eq ca 'stretch)
+                              (not (plist-get cp :no-stretch))
+                              (not (memq ct '(text icon spacer)))))
+                     (> c-tw (+ (egaf-lbox-w clb) 0.5)))
+            (if (eq ct 'box)
+                (egaf--apply-fast-stretch-w clb c-tw)
+              (setf (egaf-lbox-w clb) c-tw)))
+          (let ((cw (egaf-lbox-w clb)))
+            (setf (egaf-lbox-x clb)
+                  (pcase ca
+                    ('center (+ pl (/ (- inner-tw cw mc) 2.0) m-left))
+                    ('end    (+ pl (- inner-tw cw m-right)))
+                    (_       (+ pl m-left))))))))
+    (setf (egaf-lbox-w lb) target-w)
+    t))
+
+(defun egaf--try-fast-stretch-w (lb target-w)
+  "Stretch `box' LBox LB's width to TARGET-W in O(children) when layout-invariant."
+  (when (egaf--can-fast-stretch-w-p lb target-w)
+    (egaf--apply-fast-stretch-w lb target-w)))
+
 (defun egaf--layout-flex (node flow-pairs abs-pairs is-row is-rev
                                spec-w spec-h min-w max-w min-h max-h
                                inner-avail-w inner-avail-h
@@ -817,6 +1211,10 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
                             (unless is-row new-m)))
                   (if is-row (setf (egaf-lbox-w lb) new-m)
                     (setf (egaf-lbox-h lb) new-m))
+                  (when (and (< new-m (- cur-m 0.5))
+                             (memq ctype '(box grid))
+                             (not (eq (plist-get cprops :overflow) 'visible)))
+                    (setf (egaf-lbox-auto-clip lb) t))
                   (setcar (nthcdr 4 ent) lb))
                 (setq fixed-sum (+ fixed-sum m-main
                                    (if is-row (egaf-lbox-w lb) (egaf-lbox-h lb))))))))))
@@ -928,17 +1326,23 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
               (let ((avail-c (max 0.0 (- final-cross m-cross))))
                 (if is-row
                     (when (> avail-c (+ (egaf-lbox-h lb) 0.5))
-                      (if (and (eq (egaf-node-type ch) 'box) (egaf-node-children ch))
-                          (setq lb (egaf--layout-node ch (egaf-lbox-w lb) avail-c
-                                                      (egaf-lbox-key lb) ctx
-                                                      (egaf-lbox-w lb) avail-c))
+                      (if (and (memq (egaf-node-type ch) '(box grid scroll))
+                               (or (egaf-node-children ch)
+                                   (eq (egaf-node-type ch) 'scroll)))
+                          (unless (egaf--try-fast-stretch-h lb avail-c)
+                            (setq lb (egaf--layout-node ch (egaf-lbox-w lb) avail-c
+                                                        (egaf-lbox-key lb) ctx
+                                                        (egaf-lbox-w lb) avail-c)))
                         (setf (egaf-lbox-h lb) avail-c)))
                   (when (and (> avail-c (+ (egaf-lbox-w lb) 0.5))
                              (not (eq (egaf-node-type ch) 'text)))
-                    (if (and (eq (egaf-node-type ch) 'box) (egaf-node-children ch))
-                        (setq lb (egaf--layout-node ch avail-c (egaf-lbox-h lb)
-                                                    (egaf-lbox-key lb) ctx
-                                                    avail-c nil))
+                    (if (and (memq (egaf-node-type ch) '(box grid scroll))
+                             (or (egaf-node-children ch)
+                                   (eq (egaf-node-type ch) 'scroll)))
+                        (unless (egaf--try-fast-stretch-w lb avail-c)
+                          (setq lb (egaf--layout-node ch avail-c (egaf-lbox-h lb)
+                                                      (egaf-lbox-key lb) ctx
+                                                      avail-c nil)))
                       (setf (egaf-lbox-w lb) avail-c))))))
             (let* ((cs (if is-row (egaf-lbox-h lb) (egaf-lbox-w lb)))
                    (rem-c (max 0.0 (- final-cross cs)))
@@ -966,16 +1370,22 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
                                 step-gap))))
             (push lb lboxes)))
         (let ((abs-lboxes (egaf--position-absolute-children
-                           abs-pairs box-w box-h path-key ctx)))
+                           abs-pairs box-w box-h path-key ctx))
+              (need-clip (and (null abs-pairs)
+                              (not (eq (plist-get (egaf-node-props node) :overflow) 'visible))
+                              (if is-row
+                                  (< box-w (- (+ used-main total-gap pl pr) 0.5))
+                                (< box-h (- (+ used-main total-gap pt pb) 0.5))))))
           (egaf--lbox-make :node node :key path-key :id (egaf-node-id node)
                            :x 0.0 :y 0.0 :w box-w :h box-h
+                           :auto-clip need-clip
                            :children (nconc (nreverse lboxes) abs-lboxes)))))))
 
 (defun egaf--layout-row-wrap (node flow-pairs abs-pairs
                                    spec-w spec-h min-w max-w min-h max-h
                                    inner-avail-w _inner-avail-h
-                                   pt pr pb pl gap align _justify path-key ctx)
-  "Flex-wrap horizontal row layout for NODE."
+                                   pt pr pb pl gap align justify path-key ctx)
+  "Multi-line Flex-wrap row layout for NODE (`:flex', `spacer', `:justify')."
   (let* ((props (egaf-node-props node))
          (row-gap (float (or (plist-get props :row-gap) gap)))
          (rows nil)
@@ -985,15 +1395,49 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
     (dolist (pair flow-pairs)
       (let* ((idx (car pair))
              (ch (cdr pair))
+             (ctype (egaf-node-type ch))
+             (cprops (egaf-node-props ch))
              (ckey (egaf--child-path-key path-key idx ch))
-             (lb (egaf--layout-node ch inner-avail-w nil ckey ctx))
-             (cw (egaf-lbox-w lb))
-             (ch-h (egaf-lbox-h lb))
-             (needed (if cur-row (+ cur-w gap cw) cw)))
+             (marg (egaf--norm-margin cprops))
+             (ml (egaf--mnum (nth 3 marg)))
+             (mr (egaf--mnum (nth 1 marg)))
+             (mt (egaf--mnum (nth 0 marg)))
+             (mb (egaf--mnum (nth 2 marg)))
+             (m-main (+ ml mr))
+             (m-cross (+ mt mb))
+             (fl (float (or (plist-get cprops :flex)
+                            (if (eq ctype 'spacer) 1.0 0.0))))
+             (basis (egaf--resolve-dim (plist-get cprops :flex-basis) inner-avail-w ctx))
+             (c-min-w (egaf--resolve-dim (plist-get cprops :min-width) inner-avail-w ctx))
+             (c-max-w (egaf--resolve-dim (plist-get cprops :max-width) inner-avail-w ctx))
+             (lb (cond
+                  ((eq ctype 'spacer)
+                   (egaf--layout-node ch 0.0 nil ckey ctx))
+                  ((and (> fl 0.0) (or basis c-min-w))
+                   (let* ((bw (egaf--clamp-dim (or basis c-min-w 0.0) c-min-w c-max-w))
+                          (b-lb (egaf--layout-node ch bw nil ckey ctx bw nil)))
+                     (setf (egaf-lbox-w b-lb) bw)
+                     b-lb))
+                  (t
+                   (egaf--layout-node ch inner-avail-w nil ckey ctx))))
+             (cw (if (eq ctype 'spacer) 0.0 (egaf-lbox-w lb)))
+             (_ (when (and inner-avail-w
+                           (> (+ cw m-main) (+ inner-avail-w 0.5))
+                           (not (eq ctype 'spacer)))
+                  (let ((clamped-w (max 0.0 (- inner-avail-w m-main))))
+                    (setq lb (egaf--layout-node ch clamped-w nil ckey ctx clamped-w nil)
+                          cw clamped-w)
+                    (setf (egaf-lbox-w lb) clamped-w)
+                    (when (and (memq ctype '(box grid))
+                               (not (eq (plist-get cprops :overflow) 'visible)))
+                      (setf (egaf-lbox-auto-clip lb) t)))))
+             (ch-h (+ (egaf-lbox-h lb) m-cross))
+             (item-span (+ cw m-main))
+             (needed (if cur-row (+ cur-w gap item-span) item-span)))
         (when (and cur-row inner-avail-w (> needed (+ inner-avail-w 0.5)))
           (push (list cur-w cur-h (nreverse cur-row)) rows)
-          (setq cur-row nil cur-w 0.0 cur-h 0.0 needed cw))
-        (push lb cur-row)
+          (setq cur-row nil cur-w 0.0 cur-h 0.0 needed item-span))
+        (push (list lb ch ckey fl marg m-main m-cross c-min-w c-max-w) cur-row)
         (setq cur-w needed
               cur-h (max cur-h ch-h))))
     (when cur-row
@@ -1002,31 +1446,104 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
     (let ((max-rw 0.0)
           (tot-rh 0.0)
           (placed nil))
-      (cl-loop for r in rows
-               for ridx from 0 do
-               (when (> (nth 0 r) max-rw) (setq max-rw (nth 0 r)))
-               (setq tot-rh (+ tot-rh (nth 1 r) (if (> ridx 0) row-gap 0.0))))
-      (let* ((box-w (egaf--clamp-dim (or spec-w (+ max-rw pl pr)) min-w max-w))
-             (box-h (egaf--clamp-dim (or spec-h (+ tot-rh pt pb)) min-h max-h))
-             (cy pt))
-        (dolist (r rows)
-          (let ((rh (nth 1 r))
-                (cx pl))
-            (dolist (lb (nth 2 r))
-              (setf (egaf-lbox-x lb) cx
-                    (egaf-lbox-y lb)
-                    (pcase align
-                      ('center (+ cy (/ (- rh (egaf-lbox-h lb)) 2.0)))
-                      ('end    (+ cy (- rh (egaf-lbox-h lb))))
-                      (_       cy)))
-              (push lb placed)
-              (setq cx (+ cx (egaf-lbox-w lb) gap)))
-            (setq cy (+ cy rh row-gap))))
-        (let ((abs-lboxes (egaf--position-absolute-children
-                           abs-pairs box-w box-h path-key ctx)))
-          (egaf--lbox-make :node node :key path-key :id (egaf-node-id node)
-                           :x 0.0 :y 0.0 :w box-w :h box-h
-                           :children (nconc (nreverse placed) abs-lboxes)))))))
+      (dolist (r rows)
+        (when (> (nth 0 r) max-rw) (setq max-rw (nth 0 r))))
+      (let* ((nat-w (if (and (null spec-w) inner-avail-w
+                             (or (memq justify '(between around evenly))
+                                 (cl-some (lambda (r)
+                                            (cl-some (lambda (it) (> (nth 3 it) 0.0))
+                                                     (nth 2 r)))
+                                          rows)))
+                        (+ inner-avail-w pl pr)
+                      (+ max-rw pl pr)))
+             (box-w (egaf--clamp-dim (or spec-w nat-w) min-w max-w))
+             (inner-w (max 0.0 (- box-w pl pr)))
+             (resolved-rows nil))
+        ;; Per-row flex-grow distribution & row cross-height recalculation.
+        (cl-loop
+         for r in rows
+         for ridx from 0 do
+         (let* ((ritems (nth 2 r))
+                (rn (length ritems))
+                (rgaps (if (> rn 1) (* gap (1- rn)) 0.0))
+                (r-used (+ rgaps (cl-loop for it in ritems
+                                          sum (+ (egaf-lbox-w (nth 0 it)) (nth 5 it)))))
+                (r-flex (cl-loop for it in ritems sum (nth 3 it)))
+                (free0 (max 0.0 (- inner-w r-used)))
+                (rh 0.0))
+           (when (and (> r-flex 0.0) (> free0 0.5))
+             (dolist (it ritems)
+               (let ((fl (nth 3 it)))
+                 (when (> fl 0.0)
+                   (let* ((lb (nth 0 it))
+                          (ch (nth 1 it))
+                          (ckey (nth 2 it))
+                          (c-min-w (nth 7 it))
+                          (c-max-w (nth 8 it))
+                          (target-w (egaf--clamp-dim
+                                     (+ (egaf-lbox-w lb) (* free0 (/ fl r-flex)))
+                                     c-min-w c-max-w)))
+                     (if (eq (egaf-node-type ch) 'spacer)
+                         (setf (egaf-lbox-w lb) target-w)
+                       (let ((nlb (egaf--layout-node ch target-w nil ckey ctx target-w nil)))
+                         (setf (egaf-lbox-w nlb) target-w)
+                         (setcar it nlb))))))))
+           (dolist (it ritems)
+             (let ((h (+ (egaf-lbox-h (nth 0 it)) (nth 6 it))))
+               (when (> h rh) (setq rh h))))
+           (setq tot-rh (+ tot-rh rh (if (> ridx 0) row-gap 0.0)))
+           (push (list rh ritems) resolved-rows)))
+        (setq resolved-rows (nreverse resolved-rows))
+        (let ((box-h (egaf--clamp-dim (or spec-h (+ tot-rh pt pb)) min-h max-h))
+              (cy pt))
+          (dolist (rr resolved-rows)
+            (let* ((rh (nth 0 rr))
+                   (ritems (nth 1 rr))
+                   (rn (length ritems))
+                   (rgaps (if (> rn 1) (* gap (1- rn)) 0.0))
+                   (r-used (+ rgaps (cl-loop for it in ritems
+                                             sum (+ (egaf-lbox-w (nth 0 it)) (nth 5 it)))))
+                   (free-w (max 0.0 (- inner-w r-used)))
+                   (step-gap gap)
+                   (cx pl))
+              (pcase justify
+                ('center  (setq cx (+ cx (/ free-w 2.0))))
+                ('end     (setq cx (+ cx free-w)))
+                ('between (when (> rn 1)
+                            (setq step-gap (+ gap (/ free-w (float (1- rn)))))))
+                ('around  (when (> rn 0)
+                            (let ((pg (/ free-w (float rn))))
+                              (setq cx (+ cx (/ pg 2.0))
+                                    step-gap (+ gap pg)))))
+                ('evenly  (when (> rn 0)
+                            (let ((pg (/ free-w (float (1+ rn)))))
+                              (setq cx (+ cx pg)
+                                    step-gap (+ gap pg))))))
+              (dolist (it ritems)
+                (let* ((lb (nth 0 it))
+                       (ch (nth 1 it))
+                       (cprops (egaf-node-props ch))
+                       (marg (nth 4 it))
+                       (mt (egaf--mnum (nth 0 marg)))
+                       (mr (egaf--mnum (nth 1 marg)))
+                       (mb (egaf--mnum (nth 2 marg)))
+                       (ml (egaf--mnum (nth 3 marg)))
+                       (c-align (or (plist-get cprops :align-self) align)))
+                  (setq cx (+ cx ml))
+                  (setf (egaf-lbox-x lb) cx
+                        (egaf-lbox-y lb)
+                        (pcase c-align
+                          ('center (+ cy mt (/ (- rh (egaf-lbox-h lb) mt mb) 2.0)))
+                          ('end    (+ cy (- rh (egaf-lbox-h lb) mb)))
+                          (_       (+ cy mt))))
+                  (push lb placed)
+                  (setq cx (+ cx (egaf-lbox-w lb) mr step-gap))))
+              (setq cy (+ cy rh row-gap))))
+          (let ((abs-lboxes (egaf--position-absolute-children
+                             abs-pairs box-w box-h path-key ctx)))
+            (egaf--lbox-make :node node :key path-key :id (egaf-node-id node)
+                             :x 0.0 :y 0.0 :w box-w :h box-h
+                             :children (nconc (nreverse placed) abs-lboxes))))))))
 
 ;;;; Full 2D CSS Track Grid (`fr` / `px` / `pct` / `minmax` + `col-span` / `row-span`)
 
@@ -1145,7 +1662,14 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
                       cols-spec props inner-w col-gap flow-pairs path-key ctx))
          (ncols (length col-widths))
          (col-xs (make-vector ncols 0.0))
-         (occupied (make-hash-table :test #'equal))
+         (simple-flow
+          (not (cl-some (lambda (pair)
+                          (let ((cp (egaf-node-props (cdr pair))))
+                            (or (plist-get cp :col)
+                                (plist-get cp :row)
+                                (plist-get cp :col-span)
+                                (plist-get cp :row-span))))
+                        flow-pairs)))
          (placements nil)
          (max-row 0))
     ;; Precompute column X offsets.
@@ -1153,49 +1677,16 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
       (dotimes (ci ncols)
         (aset col-xs ci cx)
         (setq cx (+ cx (aref col-widths ci) col-gap))))
-    ;; Auto-place & measure every grid child respecting :col, :row, :col-span, :row-span.
-    (let ((auto-r 0)
-          (auto-c 0))
-      (dolist (pair flow-pairs)
-        (let* ((idx (car pair))
-               (ch (cdr pair))
-               (cprops (egaf-node-props ch))
-               (cspan (max 1 (min ncols (or (plist-get cprops :col-span) 1))))
-               (rspan (max 1 (or (plist-get cprops :row-span) 1)))
-               (exp-c (plist-get cprops :col))
-               (exp-r (plist-get cprops :row))
-               (r (if (integerp exp-r) (max 0 (1- exp-r)) auto-r))
-               (c (if (integerp exp-c) (min (- ncols cspan) (max 0 (1- exp-c))) auto-c))
-               (placed-p nil))
-          (while (not placed-p)
-            (when (> (+ c cspan) ncols)
-              (setq c 0 r (1+ r)))
-            (if (and (integerp exp-c) (> (+ c cspan) ncols))
-                (setq c (max 0 (- ncols cspan))))
-            (let ((conflict nil))
-              (cl-loop for dr from 0 below rspan until conflict do
-                       (cl-loop for dc from 0 below cspan until conflict do
-                                (when (gethash (cons (+ r dr) (+ c dc)) occupied)
-                                  (setq conflict t))))
-              (if conflict
-                  (if (integerp exp-c)
-                      (setq r (1+ r))
-                    (setq c (1+ c)))
-                (setq placed-p t))))
-          ;; Mark cells occupied.
-          (dotimes (dr rspan)
-            (dotimes (dc cspan)
-              (puthash (cons (+ r dr) (+ c dc)) t occupied)))
-          (when (and (null exp-r) (null exp-c))
-            (setq auto-r r auto-c (+ c cspan))
-            (when (>= auto-c ncols)
-              (setq auto-c 0 auto-r (1+ auto-r))))
-          (setq max-row (max max-row (+ r rspan)))
-          ;; Span width across c..c+cspan-1
-          (let ((span-w (* col-gap (1- cspan))))
-            (dotimes (dc cspan)
-              (setq span-w (+ span-w (aref col-widths (+ c dc)))))
-            (let* ((ckey (egaf--child-path-key path-key idx ch))
+    ;; Auto-place & measure every grid child (O(N) zero-hash fast path for 1x1 rows).
+    (if simple-flow
+        (let ((r 0)
+              (c 0))
+          (dolist (pair flow-pairs)
+            (let* ((idx (car pair))
+                   (ch (cdr pair))
+                   (cprops (egaf-node-props ch))
+                   (span-w (aref col-widths c))
+                   (ckey (egaf--child-path-key path-key idx ch))
                    (stretch-w (unless (or (plist-get cprops :width)
                                           (plist-get cprops :no-stretch)
                                           (memq (egaf-node-type ch) '(icon spacer)))
@@ -1203,7 +1694,60 @@ Unlike `egaf--resolve-dim', negative offsets (e.g. `:top -26.0') are preserved."
                    (lb (egaf--layout-node ch span-w nil ckey ctx stretch-w nil)))
               (when stretch-w
                 (setf (egaf-lbox-w lb) span-w))
-              (push (list lb r c rspan cspan span-w) placements))))))
+              (setq max-row (1+ r))
+              (push (list lb r c 1 1 span-w) placements)
+              (setq c (1+ c))
+              (when (>= c ncols)
+                (setq c 0 r (1+ r))))))
+      (let ((occupied (make-hash-table :test #'equal))
+            (auto-r 0)
+            (auto-c 0))
+        (dolist (pair flow-pairs)
+          (let* ((idx (car pair))
+                 (ch (cdr pair))
+                 (cprops (egaf-node-props ch))
+                 (cspan (max 1 (min ncols (or (plist-get cprops :col-span) 1))))
+                 (rspan (max 1 (or (plist-get cprops :row-span) 1)))
+                 (exp-c (plist-get cprops :col))
+                 (exp-r (plist-get cprops :row))
+                 (r (if (integerp exp-r) (max 0 (1- exp-r)) auto-r))
+                 (c (if (integerp exp-c) (min (- ncols cspan) (max 0 (1- exp-c))) auto-c))
+                 (placed-p nil))
+            (while (not placed-p)
+              (when (> (+ c cspan) ncols)
+                (setq c 0 r (1+ r)))
+              (if (and (integerp exp-c) (> (+ c cspan) ncols))
+                  (setq c (max 0 (- ncols cspan))))
+              (let ((conflict nil))
+                (cl-loop for dr from 0 below rspan until conflict do
+                         (cl-loop for dc from 0 below cspan until conflict do
+                                  (when (gethash (cons (+ r dr) (+ c dc)) occupied)
+                                    (setq conflict t))))
+                (if conflict
+                    (if (integerp exp-c)
+                        (setq r (1+ r))
+                      (setq c (1+ c)))
+                  (setq placed-p t))))
+            (dotimes (dr rspan)
+              (dotimes (dc cspan)
+                (puthash (cons (+ r dr) (+ c dc)) t occupied)))
+            (when (and (null exp-r) (null exp-c))
+              (setq auto-r r auto-c (+ c cspan))
+              (when (>= auto-c ncols)
+                (setq auto-c 0 auto-r (1+ auto-r))))
+            (setq max-row (max max-row (+ r rspan)))
+            (let ((span-w (* col-gap (1- cspan))))
+              (dotimes (dc cspan)
+                (setq span-w (+ span-w (aref col-widths (+ c dc)))))
+              (let* ((ckey (egaf--child-path-key path-key idx ch))
+                     (stretch-w (unless (or (plist-get cprops :width)
+                                            (plist-get cprops :no-stretch)
+                                            (memq (egaf-node-type ch) '(icon spacer)))
+                                  span-w))
+                     (lb (egaf--layout-node ch span-w nil ckey ctx stretch-w nil)))
+                (when stretch-w
+                  (setf (egaf-lbox-w lb) span-w))
+                (push (list lb r c rspan cspan span-w) placements)))))))
     (setq placements (nreverse placements))
     ;; Compute row heights (single-row items first, then multi-row spans).
     (let* ((nrows (max 0 max-row))
@@ -1364,6 +1908,7 @@ rest of the application tree.  Returns non-nil on success."
          (- (egaf-lbox-abs-x slb) (egaf-lbox-x slb))
          (- (egaf-lbox-abs-y slb) (egaf-lbox-y slb))
          (egaf-lbox-clip-rect slb))
+        (clrhash egaf--lbox-index-cache)
         t))))
 
 (defun egaf--layout-scroll (node avail-w avail-h path-key ctx &optional force-w force-h)
@@ -1432,25 +1977,33 @@ rest of the application tree.  Returns non-nil on success."
                                    :pad-top pt :pad-right pr :pad-bottom pb :pad-left pl
                                    :vvec vvec)
                              :children (list content-lb))))
-      (let* ((inner-node (egaf--node-make
+      (let* ((dir (or (plist-get props :direction) 'column))
+             (row-p (memq dir '(row row-reverse)))
+             (inner-node (egaf--node-make
                           :type 'box
                           :key (format "%s:content" path-key)
-                          :props (list :direction (or (plist-get props :direction) 'column)
-                                       :width (if horiz-scroll nil box-w)
-                                       :padding (list pt pr pb pl)
-                                       :gap gap
-                                       :align (or (plist-get props :align) 'stretch))
+                          :props (append
+                                  (list :direction dir
+                                        :width (if horiz-scroll nil box-w)
+                                        :padding (list pt pr pb pl)
+                                        :gap gap
+                                        :align (or (plist-get props :align) 'stretch))
+                                  (when horiz-scroll (list :min-width box-w)))
                           :children (egaf-node-children node)))
              (content-lb (egaf--layout-node inner-node
-                                            (if horiz-scroll nil box-w)
+                                            (if (and horiz-scroll row-p) nil box-w)
                                             nil
                                             (format "%s/content" path-key) ctx))
-             (content-w (egaf-lbox-w content-lb))
+             (raw-cw (egaf-lbox-w content-lb))
+             (content-w (if horiz-scroll (max box-w raw-cw) box-w))
              (content-h (egaf-lbox-h content-lb))
-             (max-sx (max 0.0 (- content-w box-w)))
+             (max-sx (if horiz-scroll (max 0.0 (- content-w box-w)) 0.0))
              (max-sy (max 0.0 (- content-h box-h)))
              (sx (max 0.0 (min max-sx raw-sx)))
              (sy (max 0.0 (min max-sy raw-sy))))
+        (when (and (hash-table-p offsets)
+                   (or (/= sx raw-sx) (/= sy raw-sy)))
+          (puthash sid (cons sx sy) offsets))
         (when (and (plist-get props :center-if-fits) (< content-h box-h))
           (setf (egaf-lbox-y content-lb) (/ (- box-h content-h) 2.0)))
         (egaf--lbox-make :node node :key path-key :id (egaf-node-id node)
@@ -1475,6 +2028,7 @@ rest of the application tree.  Returns non-nil on success."
    :max-scroll-x (egaf-lbox-max-scroll-x lb) :max-scroll-y (egaf-lbox-max-scroll-y lb)
    :cols (egaf-lbox-cols lb)
    :lines (egaf-lbox-lines lb) :line-h (egaf-lbox-line-h lb)
+   :auto-clip (egaf-lbox-auto-clip lb)
    :sticky-offset (egaf-lbox-sticky-offset lb)
    :virtual-range (egaf-lbox-virtual-range lb)
    :virtual-idx (egaf-lbox-virtual-idx lb)
@@ -1533,7 +2087,7 @@ rest of the application tree.  Returns non-nil on success."
                          pt pr pb pl gap align justify path-key ctx)))))
 
 (defun egaf--subtree-non-memoizable-p (node)
-  "Return non-nil when NODE's subtree contains portals or nested dynamic scrolls."
+  "Return non-nil when NODE's subtree contains hoisted viewport portals."
   (when node
     (let ((hit (gethash node egaf--layout-dyn-cache 'miss)))
       (if (not (eq hit 'miss))
@@ -1542,22 +2096,71 @@ rest of the application tree.  Returns non-nil on success."
                (pr (egaf-node-props node))
                (res (or (eq ty 'portal)
                         (eq (plist-get pr :position) 'portal)
-                        (and (eq ty 'scroll) (plist-member pr :virtual-items))
                         (cl-some #'egaf--subtree-non-memoizable-p (egaf-node-children node)))))
           (puthash node res egaf--layout-dyn-cache)
           res)))))
 
 (defun egaf--subtree-has-nested-scroll-p (node)
   "Return non-nil if any proper descendant of NODE is a `scroll' node."
-  (cl-some (lambda (ch)
-             (or (eq (egaf-node-type ch) 'scroll)
-                 (egaf--subtree-has-nested-scroll-p ch)))
-           (egaf-node-children node)))
+  (when node
+    (let ((hit (gethash node egaf--layout-nested-scroll-cache 'miss)))
+      (if (not (eq hit 'miss))
+          hit
+        (let ((res (cl-some (lambda (ch)
+                              (or (eq (egaf-node-type ch) 'scroll)
+                                  (egaf--subtree-has-nested-scroll-p ch)))
+                            (egaf-node-children node))))
+          (puthash node res egaf--layout-nested-scroll-cache)
+          res)))))
+
+(defvar egaf--layout-vp-unit-cache (make-hash-table :test #'eq :weakness 'key)
+  "Weak cache `NODE -> BOOL' indicating whether subtree uses `:vw'/`:vh' units.")
+
+(defun egaf--form-has-vp-unit-p (form)
+  "Return non-nil when dimension/track FORM references `:vw' or `:vh'."
+  (and (consp form)
+       (not (functionp form))
+       (or (memq (car form) '(:vw :vh))
+           (let ((cur form)
+                 (hit nil))
+             (while (and (consp cur) (not hit))
+               (when (consp (car cur))
+                 (setq hit (egaf--form-has-vp-unit-p (car cur))))
+               (setq cur (cdr cur)))
+             hit))))
+
+(defun egaf--props-have-vp-unit-p (props)
+  "Return non-nil when node PROPS contain any `:vw' or `:vh' dimension unit."
+  (let ((p props)
+        (hit nil))
+    (while (and p (not hit))
+      (let ((k (car p))
+            (v (cadr p)))
+        (when (and (consp v)
+                   (memq k '(:width :height :min-width :max-width
+                             :min-height :max-height :flex-basis
+                             :left :right :top :bottom :cols)))
+          (setq hit (egaf--form-has-vp-unit-p v))))
+      (setq p (cddr p)))
+    hit))
+
+(defun egaf--subtree-uses-vp-units-p (node)
+  "Return non-nil when NODE or any descendant uses `:vw' or `:vh' units."
+  (when node
+    (let ((hit (gethash node egaf--layout-vp-unit-cache 'miss)))
+      (if (not (eq hit 'miss))
+          hit
+        (let ((res (or (egaf--props-have-vp-unit-p (egaf-node-props node))
+                       (cl-some #'egaf--subtree-uses-vp-units-p
+                                (egaf-node-children node)))))
+          (puthash node res egaf--layout-vp-unit-cache)
+          res)))))
 
 (defun egaf--subtree-memoizable-p (node)
   "Return non-nil if NODE's subtree can be memoized safely.
-Allows non-virtual `scroll' containers (keyed on their own scroll offset) while
-excluding portals, virtual slices, and containers wrapping nested scrolls."
+Allows both regular and virtual `scroll' containers (keyed on their own scroll
+offset and prepare signature) while excluding portals and ancestors of nested
+scroll containers."
   (and (not (egaf--subtree-non-memoizable-p node))
        (not (egaf--subtree-has-nested-scroll-p node))))
 
@@ -1568,6 +2171,8 @@ parents so inner `:align' / `:justify' / `fill' resolve in a single pass."
   (let* ((vw (plist-get ctx :vw))
          (vh (plist-get ctx :vh))
          (ntype (egaf-node-type node))
+         (is-vscroll (and (eq ntype 'scroll)
+                          (plist-member (egaf-node-props node) :virtual-items)))
          (scroll-off
           (when (eq ntype 'scroll)
             (let* ((pr (egaf-node-props node))
@@ -1575,12 +2180,26 @@ parents so inner `:align' / `:justify' / `fill' resolve in a single pass."
                    (offs (plist-get ctx :scroll-offsets)))
               (cond ((hash-table-p offs) (gethash sid offs))
                     ((listp offs) (cdr (assoc sid offs)))))))
-         (constraint (if (eq ntype 'scroll)
-                         (list avail-w avail-h force-w force-h path-key vw vh scroll-off)
-                       (list avail-w avail-h force-w force-h path-key vw vh)))
+         (vp-p (or is-vscroll (egaf--subtree-uses-vp-units-p node)))
+         (eff-vw (and vp-p vw))
+         (eff-vh (and vp-p vh))
+         (constraint (cond
+                      (is-vscroll
+                       (list avail-w avail-h force-w force-h path-key eff-vw eff-vh
+                             scroll-off egaf--virtual-row-prepare-sig))
+                      ((eq ntype 'scroll)
+                       (list avail-w avail-h force-w force-h path-key eff-vw eff-vh
+                             scroll-off))
+                      (t
+                       (list avail-w avail-h force-w force-h path-key eff-vw eff-vh))))
          (cached (gethash node egaf--layout-memo-table)))
+    (when egaf--bench-sink
+      (aset egaf--bench-sink 11 (1+ (aref egaf--bench-sink 11))))
     (if (and cached (equal (car cached) constraint))
-        (egaf--clone-lbox (cdr cached))
+        (progn
+          (when egaf--bench-sink
+            (aset egaf--bench-sink 12 (1+ (aref egaf--bench-sink 12))))
+          (egaf--clone-lbox (cdr cached)))
       (let ((res
              (pcase ntype
                ('box       (egaf--layout-box node avail-w avail-h path-key ctx force-w force-h))
@@ -1590,7 +2209,8 @@ parents so inner `:align' / `:justify' / `fill' resolve in a single pass."
                ('portal    (egaf--lbox-make :node node :key path-key :id (egaf-node-id node)
                                             :x 0.0 :y 0.0 :w 0.0 :h 0.0))
                (_          (egaf--layout-leaf node avail-w avail-h path-key ctx)))))
-        (when (and (egaf-node-children node) (egaf--subtree-memoizable-p node))
+        (when (and (or (egaf-node-children node) is-vscroll)
+                   (egaf--subtree-memoizable-p node))
           (puthash node (cons constraint (egaf--clone-lbox res)) egaf--layout-memo-table))
         res))))
 
@@ -1624,6 +2244,7 @@ parents so inner `:align' / `:justify' / `fill' resolve in a single pass."
           (setq ay min-ay))))
     (let* ((is-scroll (eq (egaf-node-type node) 'scroll))
            (clips-p (or is-scroll (plist-get props :clip)
+                        (egaf-lbox-auto-clip lbox)
                         (eq (plist-get props :overflow) 'hidden)))
            (child-clip (if clips-p
                            (egaf--intersect-clip clip (list ax ay w h))
@@ -1736,7 +2357,9 @@ on top and receive pointer hit-testing and ESC dismissal first."
                                            :bg (and (stringp backdrop) backdrop)
                                            :on-click (lambda (ev)
                                                        (when (functionp dismiss-fn)
-                                                         (funcall dismiss-fn ev))))))
+                                                         (if (eql (cdr (func-arity dismiss-fn)) 0)
+                                                             (funcall dismiss-fn)
+                                                           (funcall dismiss-fn ev)))))))
                       (bd-lb (when bd-node
                                (egaf--lbox-make :node bd-node
                                                 :key (format "%s:bd" pkey)
@@ -1767,34 +2390,64 @@ on top and receive pointer hit-testing and ESC dismissal first."
 (cl-defun egaf-layout (root width height &key scroll-offsets)
   "Lay out concrete tree ROOT within logical viewport WIDTH x HEIGHT.
 Returns a pure `egaf-lbox' tree with resolved screen coords and hoisted portals."
-  (if (functionp egaf-layout-engine)
-      (funcall egaf-layout-engine root width height
-               (list :scroll-offsets scroll-offsets))
-    (let* ((vw (max 1.0 (float width)))
-           (vh (max 1.0 (float height)))
-           (portals-cell (list nil))
-           (ctx (list :vw vw :vh vh
-                      :scroll-offsets scroll-offsets
-                      :portals-cell portals-cell))
-           (rkey (or (egaf-node-key root) "root"))
-           (lbox (egaf--layout-node root vw vh (format "%s" rkey) ctx)))
-      (setf (egaf-lbox-w lbox) vw
-            (egaf-lbox-h lbox) vh)
-      (egaf--resolve-screen-coords lbox 0.0 0.0 (list 0.0 0.0 vw vh))
-      (when (car portals-cell)
-        (let ((overlays (egaf--layout-portals lbox (car portals-cell) vw vh ctx)))
-          (setf (egaf-lbox-children lbox)
-                (nconc (egaf-lbox-children lbox) overlays))))
-      lbox)))
+  (let ((t0 (and egaf--bench-sink (float-time))))
+    (prog1
+        (if (functionp egaf-layout-engine)
+            (funcall egaf-layout-engine root width height
+                     (list :scroll-offsets scroll-offsets))
+          (let* ((vw (max 1.0 (float width)))
+                 (vh (max 1.0 (float height)))
+                 (portals-cell (list nil))
+                 (ctx (list :vw vw :vh vh
+                            :scroll-offsets scroll-offsets
+                            :portals-cell portals-cell))
+                 (rkey (or (egaf-node-key root) "root"))
+                 (lbox (egaf--layout-node root vw vh (format "%s" rkey) ctx)))
+            (setf (egaf-lbox-w lbox) vw
+                  (egaf-lbox-h lbox) vh)
+            (egaf--resolve-screen-coords lbox 0.0 0.0 (list 0.0 0.0 vw vh))
+            (when (car portals-cell)
+              (let ((overlays (egaf--layout-portals lbox (car portals-cell) vw vh ctx)))
+                (setf (egaf-lbox-children lbox)
+                      (nconc (egaf-lbox-children lbox) overlays))
+                (remhash lbox egaf--lbox-index-cache)))
+            lbox))
+      (when t0
+        (aset egaf--bench-sink 2
+              (+ (aref egaf--bench-sink 2) (* 1000.0 (- (float-time) t0))))))))
+
+(defun egaf--lbox-ensure-index (lbox)
+  "Return cached `(ID-HT . KEY-HT)' index pair for LBOX subtree."
+  (or (gethash lbox egaf--lbox-index-cache)
+      (let ((id-ht (make-hash-table :test #'equal :size 64))
+            (key-ht (make-hash-table :test #'equal :size 128)))
+        (cl-labels
+            ((walk (lb)
+               (when lb
+                 (let ((id (egaf-lbox-id lb))
+                       (k (egaf-lbox-key lb)))
+                   (when (and id (not (gethash id id-ht)))
+                     (puthash id lb id-ht))
+                   (when (and k (not (gethash k key-ht)))
+                     (puthash k lb key-ht)))
+                 (dolist (ch (egaf-lbox-children lb))
+                   (walk ch)))))
+          (walk lbox))
+        (puthash lbox (cons id-ht key-ht) egaf--lbox-index-cache))))
 
 (defun egaf-lbox-find (lbox id)
   "Find first `egaf-lbox' with semantic `:id' equal to ID in LBOX tree."
-  (when lbox
-    (if (equal (egaf-lbox-id lbox) id)
-        lbox
-      (cl-loop for ch in (egaf-lbox-children lbox)
-               for found = (egaf-lbox-find ch id)
-               when found return found))))
+  (when (and lbox id)
+    (if (egaf-lbox-children lbox)
+        (gethash id (car (egaf--lbox-ensure-index lbox)))
+      (and (equal (egaf-lbox-id lbox) id) lbox))))
+
+(defun egaf--lbox-find-by-key (lbox key)
+  "Find first `egaf-lbox' with exact path KEY in LBOX tree."
+  (when (and lbox key)
+    (if (egaf-lbox-children lbox)
+        (gethash key (cdr (egaf--lbox-ensure-index lbox)))
+      (and (equal (egaf-lbox-key lbox) key) lbox))))
 
 (provide 'egaf-layout)
 ;;; egaf-layout.el ends here

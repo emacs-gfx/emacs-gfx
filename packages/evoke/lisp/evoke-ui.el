@@ -504,7 +504,7 @@
            (cond
             ((eq rich 'loading)
              (egaf-vstack :width 'fill :gap 8.0 :padding '(4 0)
-               (egaf-skeleton :width 'fill :height 12.0 :lines 4 :gap 8.0 :animate nil)))
+               (egaf-ui-skeleton :width 'fill :height 12.0 :lines 4 :gap 8.0 :animate nil)))
             ((egaf-node-p rich) rich)
             (t (egaf-spacer))))
           (evoke--ui-render-action-buttons session item st base-px))))))))

@@ -37,24 +37,28 @@
 (require 'egaf-runtime)
 
 (defvar isearch-mode)
+(defvar isearch-mode-end-hook-quit)
 
 (defcustom egaf-dom-enabled t
   "When non-nil, synchronize mounted EGAF canvases with their Spatial Buffer."
   :type 'boolean
   :group 'egaf)
 
-(defcustom egaf-visual-caret 'window
+(defcustom egaf-visual-caret 'auto
   "Visibility policy for the in-GUI GPU text cursor.
-`window' (default) mirrors native Emacs pure-text buffers: the GPU cursor is
-visible whenever the EGAF buffer's window is selected (or targeted by an active
-minibuffer command such as `swiper' or `consult-line') and no in-canvas
-`egaf-editable' owns input focus.
-`auto' hides the cursor after pure button clicks until keyboard navigation,
-search, or selection occurs (`ESC' / `C-g' dismisses).
+`auto' (default) drives EGAF's four-state interaction model (`navigation',
+`text', `input', `dom-edit'): applications open in cursorless `navigation'
+state so single-key `:shortcuts' and widget navigation own the keyboard;
+clicking pure non-interactive text, dragging across any text, starting
+mark/search (`C-SPC', `C-s'), or pressing `C-c v' (`egaf-dom-toggle-caret')
+reveals the GPU cursor and locks motion/selection to the active pane (`ESC' /
+`C-g' or clicking blank space/controls dismisses back to `navigation').
+`window' displays the GPU cursor whenever the EGAF buffer's window is selected
+and no in-canvas `egaf-editable' owns input focus.
 `always' keeps the GPU cursor visible even in unfocused windows; nil hides it
 outside active selections, search, and `egaf-edit-mode'."
-  :type '(choice (const :tag "Active window (pure-text parity)" window)
-                 (const :tag "Auto-reveal on text navigation" auto)
+  :type '(choice (const :tag "Four-state on-demand text cursor" auto)
+                 (const :tag "Active window (always visible when focused)" window)
                  (const :tag "Always visible" always)
                  (const :tag "Hidden in browse mode" nil))
   :group 'egaf)
@@ -109,11 +113,20 @@ outside active selections, search, and `egaf-edit-mode'."
   "Face for active navigation items or currently playing rows in Spatial Buffers."
   :group 'egaf)
 
+(defconst egaf--dom-align-space-vec
+  (let ((v (make-vector 96 nil)))
+    (dotimes (c 96)
+      (aset v c (concat " " (propertize " " 'display (list 'space :align-to c)))))
+    v)
+  "Pre-allocated propertized column-alignment separators for columns `0..95'.")
+
 (defun egaf-dom-align-space (column)
   "Return a 2-space separator aligning display visually to COLUMN.
 Preserves plain `\"  \"' in `buffer-substring-no-properties' while aligning
 columns cleanly in `swiper', `consult-line', `occur', and Emacs windows."
-  (concat " " (propertize " " 'display (list 'space :align-to column))))
+  (if (and (integerp column) (>= column 0) (< column 96))
+      (aref egaf--dom-align-space-vec column)
+    (concat " " (propertize " " 'display (list 'space :align-to column)))))
 
 ;;;; Per-App Spatial DOM State
 
@@ -131,6 +144,9 @@ columns cleanly in `swiper', `consult-line', `occur', and Emacs windows."
   ;;   kind = `live'    -> target is `run' vector from `egaf-scene'
   ;;   kind = `virtual' -> target is `(:scroll-id SID :index IDX :y Y :item-h H)'
   (span-vec [])
+  (live-span-vec [])
+  (col-cache (make-hash-table :test #'equal))
+  (cache-hit-cols (make-hash-table :test #'equal))
   ;; `(COL-ID . ITEM-ID) -> line-beg-pos' and `COL-ID -> vector of (BEG . END)'
   (item-pos (make-hash-table :test #'equal))
   (col-lines (make-hash-table :test #'equal))
@@ -139,8 +155,10 @@ columns cleanly in `swiper', `consult-line', `occur', and Emacs windows."
   (field-bounds (make-hash-table :test #'equal))
   ;; Remembered external selection state `COL-ID -> SELECTED-ID'
   (last-sel (make-hash-table :test #'equal))
-  ;; Visual compositor short-circuit signature & auto-caret state
+  ;; Visual compositor short-circuit signature & four-state pane-locked caret
   (caret-visible nil)
+  (pane-lock nil)
+  (pre-isearch-state nil)
   (last-point 1)
   visual-sig
   (scene-flush-seen -1)
@@ -259,47 +277,104 @@ occupying any visual layout space or emitting GPU primitives."
 
 ;;;; Semantic Descriptor Extraction from Concrete Node Tree
 
-(defun egaf--dom-default-format-item (item idx &optional columns)
-  "Format domain ITEM at IDX into a single propertized, aligned text line."
+(defvar egaf--dom-default-row-cache (make-hash-table :test #'eq :weakness 'key)
+  "Weak cache `ITEM -> ((COL-KEYS . FORMATTED-STR) ...)' for default rows.")
+
+(defun egaf--dom-extract-live-spans (svec)
+  "Return compact vector containing strictly the `live' GPU spans in SVEC."
+  (let ((acc nil)
+        (n (length svec)))
+    (dotimes (i n)
+      (let ((sp (aref svec i)))
+        (when (eq (aref sp 2) 'live)
+          (push sp acc))))
+    (vconcat (nreverse acc))))
+
+(defun egaf--dom-set-spans (st svec)
+  "Install sorted SVEC and its compact `live-span-vec' projection onto ST."
+  (setf (egaf--dom-state-span-vec st) svec
+        (egaf--dom-state-live-span-vec st) (egaf--dom-extract-live-spans svec)))
+
+(defun egaf--dom-columns-pure-keys (columns)
+  "Return deterministic `(KEY . FORMAT-SPEC)' signature when COLUMNS is pure."
+  (when (and (consp columns)
+             (cl-every (lambda (c)
+                         (let ((fmt (plist-get c :format)))
+                           (or (null fmt) (stringp fmt) (symbolp fmt))))
+                       columns))
+    (mapcar (lambda (c) (cons (plist-get c :key) (plist-get c :format)))
+            columns)))
+
+(defun egaf--dom-clean-line-str (s)
+  "Trim S and collapse CR/LF without regex overhead on clean single-line strings."
+  (let* ((len (length s))
+         (b 0)
+         (e len))
+    (while (and (< b e) (<= (aref s b) 32))
+      (setq b (1+ b)))
+    (while (and (> e b) (<= (aref s (1- e)) 32))
+      (setq e (1- e)))
+    (if (= b e)
+        ""
+      (let ((sub (if (and (= b 0) (= e len)) s (substring s b e))))
+        (if (or (string-search "\n" sub) (string-search "\r" sub))
+            (replace-regexp-in-string "[\r\n]+" " " sub)
+          sub)))))
+
+(defun egaf--dom-compile-col-specs (columns)
+  "Pre-extract `(KEY . FORMAT)' pairs from COLUMNS to avoid per-row plist scans."
+  (mapcar (lambda (col)
+            (cons (plist-get col :key) (plist-get col :format)))
+          columns))
+
+(defun egaf--dom-format-compiled-cols (item idx col-specs)
+  "Fast single-pass formatter for plist ITEM at IDX using compiled COL-SPECS."
+  (let ((head nil)
+        (tail-parts nil))
+    (dolist (spec col-specs)
+      (let* ((k (car spec))
+             (fmt (cdr spec))
+             (raw (and k (plist-get item k)))
+             (num-clean nil)
+             (s (cond ((functionp fmt) (funcall fmt raw item))
+                      ((stringp fmt)
+                       (setq num-clean (numberp raw))
+                       (format fmt (or raw 0.0)))
+                      ((null raw) nil)
+                      ((stringp raw) raw)
+                      ((numberp raw)
+                       (setq num-clean t)
+                       (number-to-string raw))
+                      (t (format "%s" raw)))))
+        (when (and (stringp s) (> (length s) 0))
+          (let ((clean (if num-clean s (egaf--dom-clean-line-str s))))
+            (when (> (length clean) 0)
+              (if (null head)
+                  (setq head clean)
+                (push clean tail-parts)))))))
+    (cond
+     ((and head tail-parts)
+      (let* ((hlen (length head))
+             (full (concat head "  " (mapconcat #'identity (nreverse tail-parts) "  "))))
+        (put-text-property 0 hlen 'face 'egaf-dom-primary-face full)
+        (put-text-property (+ hlen 2) (length full) 'face 'egaf-dom-muted-face full)
+        full))
+     (head
+      (propertize head 'face 'egaf-dom-primary-face))
+     (t
+      (propertize (format "Item %d" (1+ idx)) 'face 'egaf-dom-primary-face)))))
+
+(defun egaf--dom-default-format-item-uncached (item idx &optional columns col-specs)
+  "Compute uncached formatted Spatial Buffer line for ITEM at IDX."
   (cond
    ((stringp item)
-    (propertize (replace-regexp-in-string "[\r\n]+" " " item)
+    (propertize (if (or (string-search "\n" item) (string-search "\r" item))
+                    (replace-regexp-in-string "[\r\n]+" " " item)
+                  item)
                 'face 'egaf-dom-primary-face))
-   ((and (consp columns) (consp item))
-    (let ((parts nil)
-          (ci 0))
-      (dolist (col columns)
-        (let* ((k (plist-get col :key))
-               (fmt (plist-get col :format))
-               (raw (and k (plist-get item k)))
-               (s (cond ((functionp fmt) (funcall fmt raw item))
-                        ((null raw) nil)
-                        ((stringp raw) raw)
-                        (t (format "%s" raw)))))
-          (when (and (stringp s) (not (string-empty-p (string-trim s))))
-            (let* ((clean (replace-regexp-in-string "[\r\n]+" " " (string-trim s)))
-                   (num-p (string-match-p
-                           "\\`[0-9]+\\(?:\\.[0-9]+%?\\|:[0-9][0-9]\\|[[:space:]]*[KMGTP]B\\)?\\'"
-                           clean))
-                   (fc (cond ((= ci 0) 'egaf-dom-primary-face)
-                             (num-p 'egaf-dom-muted-face)
-                             ((= ci 1) 'egaf-dom-secondary-face)
-                             (t 'egaf-dom-muted-face))))
-              (push (cons ci (propertize clean 'face fc)) parts)
-              (setq ci (1+ ci))))))
-      (if parts
-          (let ((ordered (nreverse parts))
-                (acc ""))
-            (dolist (p ordered)
-              (let ((i (car p))
-                    (seg (cdr p)))
-                (setq acc (if (= i 0)
-                              seg
-                            (concat acc
-                                    (egaf-dom-align-space (min 84 (+ 10 (* i 22))))
-                                    seg)))))
-            acc)
-        (propertize (format "Item %d" (1+ idx)) 'face 'egaf-dom-primary-face))))
+   ((and (or col-specs (consp columns)) (consp item))
+    (egaf--dom-format-compiled-cols
+     item idx (or col-specs (egaf--dom-compile-col-specs columns))))
    ((and (consp item) (keywordp (car item)))
     (let ((nm (or (plist-get item :name)
                   (plist-get item :title)
@@ -307,10 +382,41 @@ occupying any visual layout space or emitting GPU primitives."
                   (plist-get item :text)
                   (plist-get item :content))))
       (if nm
-          (propertize (replace-regexp-in-string "[\r\n]+" " " (format "%s" nm))
-                      'face 'egaf-dom-primary-face)
+          (let ((s (if (stringp nm) nm (format "%s" nm))))
+            (propertize (if (or (string-search "\n" s) (string-search "\r" s))
+                            (replace-regexp-in-string "[\r\n]+" " " s)
+                          s)
+                        'face 'egaf-dom-primary-face))
         (format "%S" item))))
    (t (format "%s" item))))
+
+(defun egaf--dom-default-format-item (item idx &optional columns pre-pure-keys col-specs)
+  "Format domain ITEM at IDX into a single propertized, aligned text line."
+  (if (not (consp item))
+      (egaf--dom-default-format-item-uncached item idx columns col-specs)
+    (let ((pure-keys (cond
+                      ((not (eq pre-pure-keys 'egaf--uncomputed))
+                       (or pre-pure-keys
+                           (if (consp columns)
+                               (egaf--dom-columns-pure-keys columns)
+                             'egaf--no-cols)))
+                      ((consp columns)
+                       (egaf--dom-columns-pure-keys columns))
+                      (t 'egaf--no-cols))))
+      (if (null pure-keys)
+          (egaf--dom-default-format-item-uncached item idx columns col-specs)
+        (let* ((existing (gethash item egaf--dom-default-row-cache))
+               (hit (assoc pure-keys existing)))
+          (if hit
+              (cdr hit)
+            (let ((res (egaf--dom-default-format-item-uncached item idx columns col-specs)))
+              (puthash item
+                       (cons (cons pure-keys res)
+                             (if (>= (length existing) 3)
+                                 (list (car existing))
+                               existing))
+                       egaf--dom-default-row-cache)
+              res)))))))
 
 (defun egaf--dom-extract-descriptors (node st)
   "Extract `collections' and `fields' descriptors on ST from concrete NODE."
@@ -327,17 +433,34 @@ occupying any visual layout space or emitting GPU primitives."
                                     ((listp raw-items) (vconcat raw-items))
                                     (t [])))
                         (cols (plist-get dom :columns))
+                        (col-specs (and (consp cols)
+                                        (egaf--dom-compile-col-specs cols)))
+                        (pure-keys (and (consp cols)
+                                        (egaf--dom-columns-pure-keys cols)))
+                        (custom-fmt (plist-get dom :format-item))
+                        (fmt-sig
+                         (cond
+                          (custom-fmt (cons 'custom custom-fmt))
+                          ((null cols) '(default))
+                          (pure-keys (cons 'default pure-keys))
+                          (t nil)))
                         (get-id (or (plist-get dom :get-id)
                                     (lambda (it i)
                                       (or (and (consp it) (plist-get it :id)) i))))
-                        (fmt-fn (or (plist-get dom :format-item)
-                                    (lambda (it i)
-                                      (egaf--dom-default-format-item it i cols))))
+                        (fmt-fn (or custom-fmt
+                                    (let ((pk (or pure-keys
+                                                  (and (null cols) 'egaf--no-cols)))
+                                          (cs col-specs))
+                                      (lambda (it i)
+                                        (if pk
+                                            (egaf--dom-default-format-item it i cols pk cs)
+                                          (egaf--dom-default-format-item-uncached it i cols cs))))))
                         (sid (plist-get dom :scroll-id))
                         (desc (append (list :id cid
                                             :item-vec ivec
                                             :eff-get-id get-id
                                             :eff-format fmt-fn
+                                            :fmt-sig fmt-sig
                                             :zero-layout (plist-get props :dom-zero-layout))
                                       dom)))
                    (puthash cid desc (egaf--dom-state-collections st))
@@ -373,8 +496,11 @@ occupying any visual layout space or emitting GPU primitives."
                         (or (egaf-lbox-h lb) 0.0))))
         (lambda ()
           (let ((egaf--current-app app))
-            (funcall cb (list :app app :type 'activate
-                              :id id :key key :data data :rect rect))))))
+            (egaf-batch
+              (if (eql (cdr (func-arity cb)) 0)
+                  (funcall cb)
+                (funcall cb (list :app app :type 'activate
+                                  :id id :key key :data data :rect rect))))))))
      ((and (eq (egaf-node-type node) 'editable)
            (not (plist-get props :disabled)))
       (let ((eid (or (egaf-lbox-id lb) (egaf-lbox-key lb))))
@@ -404,6 +530,15 @@ occupying any visual layout space or emitting GPU primitives."
             (egaf--dom-collect-subtree-runs
              app ch lbox-runs act out-cell ditem)))))))
 
+(defun egaf--dom-child-multiline-p (lb)
+  "Return non-nil when child LB stacks multiple vertical lines internally."
+  (let ((chs (and (egaf-lbox-p lb) (egaf-lbox-children lb))))
+    (and (consp chs)
+         (cdr chs)
+         (let ((ys (delq nil (mapcar #'egaf-lbox-abs-y chs))))
+           (and (cdr ys)
+                (> (- (apply #'max ys) (apply #'min ys)) 16.0))))))
+
 (defun egaf--dom-inline-row-p (lb)
   "Return non-nil when container LB represents a single horizontal visual row."
   (let* ((node (egaf-lbox-node lb))
@@ -413,11 +548,14 @@ occupying any visual layout space or emitting GPU primitives."
          (h (float (or (egaf-lbox-h lb) 0.0)))
          (chs (egaf-lbox-children lb)))
     (and (not (eq type 'scroll))
+         (not (plist-get props :dom-pane))
          (<= h 88.0)
          (not (cl-some (lambda (c)
                          (let ((cn (egaf-lbox-node c)))
                            (or (eq (egaf-node-type cn) 'scroll)
-                               (plist-get (egaf-node-props cn) :dom-item))))
+                               (plist-get (egaf-node-props cn) :dom-pane)
+                               (plist-get (egaf-node-props cn) :dom-item)
+                               (egaf--dom-child-multiline-p c))))
                        chs))
          (or (memq dir '(row row-reverse))
              (and (eq type 'grid)
@@ -539,7 +677,8 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
   (egaf--dom-ensure-bol)
   (let* ((line-beg (point))
          (spans-added nil)
-         (plain-fb (and (stringp fallback-str)
+         (plain-fb (and (consp live-entries)
+                        (stringp fallback-str)
                         (not (string-empty-p fallback-str))
                         (substring-no-properties fallback-str))))
     (cond
@@ -561,7 +700,8 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
               (let ((cbeg (+ line-beg pos))
                     (cend (+ line-beg pos (length txt))))
                 (setq off (+ pos (length txt)))
-                (when cact
+                (when (and (functionp cact)
+                           (not (eq act-fn 'egaf--row-act)))
                   (put-text-property cbeg cend 'egaf-on-activate cact))
                 (when cfid
                   (put-text-property cbeg cend 'egaf-field cfid)
@@ -590,7 +730,8 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
                        (fc (egaf--dom-infer-run-face app run clb ci)))
                    (insert (if fc (propertize txt 'face fc) txt))
                    (let ((cend (point)))
-                     (when cact
+                     (when (and (functionp cact)
+                                (not (eq act-fn 'egaf--row-act)))
                        (put-text-property cbeg cend 'egaf-on-activate cact))
                      (when cfid
                        (put-text-property cbeg cend 'egaf-field cfid)
@@ -610,11 +751,26 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
                'egaf-item-id rid
                'egaf-item-index idx
                'egaf-object obj))
-        (when act-fn
+        (when (functionp act-fn)
           (put-text-property line-beg line-end 'egaf-on-activate act-fn))
         (puthash (cons col-id rid) line-beg (egaf--dom-state-item-pos st)))
       (insert "\n")
       (cons (cons line-beg line-end) (nreverse spans-added)))))
+
+(defun egaf--dom-items-same-refs-p (a b)
+  "Return non-nil if A and B are `eq' or equal-length vectors of `eq' items."
+  (or (eq a b)
+      (and (vectorp a)
+           (vectorp b)
+           (= (length a) (length b))
+           (let ((n (length a))
+                 (i 0)
+                 (ok t))
+             (while (and ok (< i n))
+               (unless (eq (aref a i) (aref b i))
+                 (setq ok nil))
+               (setq i (1+ i)))
+             ok))))
 
 (defun egaf--dom-project-virtual-scroll (app st slb lbox-runs inh-col-id)
   "Project virtual scroll SLB (off-screen rows + mounted GPU slice)."
@@ -627,6 +783,7 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
          (vvec (plist-get vr :vvec))
          (snode (egaf-lbox-node slb))
          (sprops (egaf-node-props snode))
+         (raw-items (or (plist-get sprops :virtual-items) vvec))
          (scroll-id (or (plist-get sprops :scroll-id)
                         (egaf-node-key snode)
                         (egaf-lbox-id slb)
@@ -635,6 +792,8 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
                      (gethash scroll-id (egaf--dom-state-scroll-to-col st))
                      scroll-id))
          (desc (gethash col-id (egaf--dom-state-collections st)))
+         (fmt-sig (or (plist-get desc :fmt-sig)
+                      (and (null desc) '(raw-default))))
          (get-id (or (plist-get desc :eff-get-id)
                      (lambda (it i) (or (and (consp it) (plist-get it :id)) i))))
          (fmt-fn (or (plist-get desc :eff-format)
@@ -643,6 +802,13 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
                       (plist-get desc :on-select)))
          (vcontent (car (egaf-lbox-children slb)))
          (mounted-ht (make-hash-table :test #'eql))
+         (prev-blk (and fmt-sig (> total 0)
+                        (gethash col-id (egaf--dom-state-col-cache st))))
+         (blk-hit (and prev-blk
+                       (= total (plist-get prev-blk :total))
+                       (equal fmt-sig (plist-get prev-blk :fmt-sig))
+                       (egaf--dom-items-same-refs-p
+                        raw-items (plist-get prev-blk :raw-items))))
          (row-bounds (make-vector total nil))
          (out-spans nil))
     (when vcontent
@@ -651,43 +817,203 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
           (puthash ridx rlb mounted-ht))))
     (egaf--dom-ensure-bol)
     (let ((col-beg (point)))
-      (dotimes (i total)
-        (let* ((obj (and (< i (length vvec)) (aref vvec i)))
-               (rid (funcall get-id obj i))
-               (rlb (gethash i mounted-ht))
-               (act-fn (or (when (functionp col-act)
-                             (let ((o obj) (id rid) (ix i))
-                               (lambda ()
-                                 (let ((egaf--current-app app))
-                                   (funcall col-act o id ix)))))
-                           (and rlb (egaf--dom-lbox-activate-fn app rlb))))
-               (live-cell (list nil)))
-          (when (and rlb (>= i vfirst) (< i vlast))
-            (dolist (ch (egaf-lbox-children rlb))
-              (egaf--dom-collect-subtree-runs app ch lbox-runs act-fn live-cell)))
-          (let* ((entries (nreverse (car live-cell)))
-                 (fstr (funcall fmt-fn obj i))
-                 (res (egaf--dom-emit-item-line
-                       app st col-id rid i obj act-fn entries fstr))
-                 (bpair (car res))
-                 (lspans (cdr res)))
-            (aset row-bounds i bpair)
-            (if lspans
-                (dolist (sp lspans) (push sp out-spans))
-              (when (> (cdr bpair) (car bpair))
-                (push (vector (car bpair) (cdr bpair) 'virtual
-                              (list :scroll-id scroll-id
-                                    :index i
-                                    :y (+ pt (* (float i) item-h))
-                                    :item-h item-h)
-                              col-id rid nil)
-                      out-spans))))))
+      (if blk-hit
+          ;; Fast O(1) collection block reuse: single C `insert' + live slice bind!
+          (let* ((delta (- col-beg (plist-get prev-blk :col-beg)))
+                 (prev-bounds (plist-get prev-blk :row-bounds))
+                 (prev-rids (plist-get prev-blk :rids))
+                 (prev-vspans (and (= delta 0)
+                                   (= item-h (or (plist-get prev-blk :item-h) -1.0))
+                                   (= pt (or (plist-get prev-blk :pt) -1.0))
+                                   (plist-get prev-blk :vspans)))
+                 (item-pos-ht (egaf--dom-state-item-pos st))
+                 (any-mounted-cact nil))
+            (insert (plist-get prev-blk :text))
+            (dotimes (i total)
+              (let* ((pb (aref prev-bounds i))
+                     (lbeg (+ (car pb) delta))
+                     (lend (+ (cdr pb) delta))
+                     (rid (aref prev-rids i))
+                     (rlb (and (>= i vfirst) (< i vlast) (gethash i mounted-ht))))
+                (aset row-bounds i (if (= delta 0) pb (cons lbeg lend)))
+                (when (> lend lbeg)
+                  (puthash (cons col-id rid) lbeg item-pos-ht))
+                (if (null rlb)
+                    (when (> lend lbeg)
+                      (push (or (and prev-vspans (aref prev-vspans i))
+                                (vector lbeg lend 'virtual
+                                        (list :scroll-id scroll-id
+                                              :index i
+                                              :y (+ pt (* (float i) item-h))
+                                              :item-h item-h)
+                                        col-id rid nil))
+                            out-spans))
+                  (let* ((row-act (if (functionp col-act)
+                                      'egaf--row-act
+                                    (egaf--dom-lbox-activate-fn app rlb)))
+                         (cell (list nil))
+                         (line-str (buffer-substring-no-properties lbeg lend))
+                         (off 0)
+                         (matched nil))
+                    (when (functionp row-act)
+                      (setq any-mounted-cact t)
+                      (put-text-property lbeg lend 'egaf-on-activate row-act))
+                    (dolist (ch (egaf-lbox-children rlb))
+                      (egaf--dom-collect-subtree-runs
+                       app ch lbox-runs row-act cell))
+                    (dolist (entry (nreverse (car cell)))
+                      (let* ((run (nth 0 entry))
+                             (cact (nth 1 entry))
+                             (cfid (nth 2 entry))
+                             (clb (nth 3 entry))
+                             (rtxt (aref run 2))
+                             (pos (and (stringp rtxt) (> (length rtxt) 0)
+                                       (string-search rtxt line-str off))))
+                        (when pos
+                          (let ((cbeg (+ lbeg pos))
+                                (cend (+ lbeg pos (length rtxt))))
+                            (setq matched t
+                                  off (+ pos (length rtxt)))
+                            (when (and (functionp cact)
+                                       (not (eq row-act 'egaf--row-act)))
+                              (setq any-mounted-cact t)
+                              (put-text-property cbeg cend 'egaf-on-activate cact))
+                            (when cfid
+                              (put-text-property cbeg cend 'egaf-field cfid)
+                              (puthash cfid (cons cbeg cend)
+                                       (egaf--dom-state-field-bounds st)))
+                            (push (vector cbeg cend 'live run col-id rid cfid
+                                          (egaf--dom-lbox-ident (or clb (aref run 0))))
+                                  out-spans)))))
+                    (unless matched
+                      (when (> lend lbeg)
+                        (push (vector lbeg lend 'virtual
+                                      (list :scroll-id scroll-id
+                                            :index i
+                                            :y (+ pt (* (float i) item-h))
+                                            :item-h item-h)
+                                      col-id rid nil)
+                              out-spans)))))))
+            (puthash col-id (if any-mounted-cact (cons vfirst vlast) 'uniform)
+                     (egaf--dom-state-cache-hit-cols st)))
+        (let ((rids-vec (make-vector total nil))
+              (vspans-vec (make-vector total nil))
+              (item-pos-ht (egaf--dom-state-item-pos st))
+              (off-chunks nil)
+              (off-cursor 0))
+          (cl-flet ((flush-off-chunks ()
+                      (when off-chunks
+                        (insert (apply #'concat (nreverse off-chunks)))
+                        (setq off-chunks nil))))
+            (dotimes (i total)
+              (let* ((obj (and (< i (length vvec)) (aref vvec i)))
+                     (rid (funcall get-id obj i))
+                     (rlb (and (>= i vfirst) (< i vlast) (gethash i mounted-ht))))
+                (aset rids-vec i rid)
+                (if (null rlb)
+                    ;; Batched off-screen row emission: builds 1 contiguous string
+                    ;; per off-screen run instead of 2*N per-row buffer inserts!
+                    (let* ((lbeg (if off-chunks off-cursor (setq off-cursor (point))))
+                           (raw-s (or (funcall fmt-fn obj i) ""))
+                           (slen (length raw-s))
+                           (lend (+ lbeg slen))
+                           (bpair (cons lbeg lend))
+                           (vsp (when (> slen 0)
+                                  (let ((s (copy-sequence raw-s)))
+                                    (add-text-properties
+                                     0 slen
+                                     (list 'egaf-collection col-id
+                                           'egaf-item-id rid
+                                           'egaf-item-index i
+                                           'egaf-object obj)
+                                     s)
+                                    (push s off-chunks))
+                                  (puthash (cons col-id rid) lbeg item-pos-ht)
+                                  (vector lbeg lend 'virtual
+                                          (list :scroll-id scroll-id
+                                                :index i
+                                                :y (+ pt (* (float i) item-h))
+                                                :item-h item-h)
+                                          col-id rid nil))))
+                      (push "\n" off-chunks)
+                      (setq off-cursor (1+ lend))
+                      (aset row-bounds i bpair)
+                      (aset vspans-vec i vsp)
+                      (when vsp
+                        (push vsp out-spans)))
+                  (flush-off-chunks)
+                  (let* ((row-act-sentinel
+                          (if (functionp col-act)
+                              'egaf--row-act
+                            (egaf--dom-lbox-activate-fn app rlb)))
+                         (live-cell (list nil)))
+                    (dolist (ch (egaf-lbox-children rlb))
+                      (egaf--dom-collect-subtree-runs
+                       app ch lbox-runs row-act-sentinel live-cell))
+                    (let* ((entries (nreverse (car live-cell)))
+                           (fstr (funcall fmt-fn obj i))
+                           (res (egaf--dom-emit-item-line
+                                 app st col-id rid i obj row-act-sentinel entries fstr))
+                           (bpair (car res))
+                           (lspans (cdr res))
+                           (vsp (when (> (cdr bpair) (car bpair))
+                                  (vector (car bpair) (cdr bpair) 'virtual
+                                          (list :scroll-id scroll-id
+                                                :index i
+                                                :y (+ pt (* (float i) item-h))
+                                                :item-h item-h)
+                                          col-id rid nil))))
+                      (aset row-bounds i bpair)
+                      (aset vspans-vec i vsp)
+                      (if lspans
+                          (dolist (sp lspans) (push sp out-spans))
+                        (when vsp
+                          (push vsp out-spans))))))))
+            (flush-off-chunks))
+          (when (and fmt-sig (> total 0))
+            (let ((blk-txt (buffer-substring col-beg (point))))
+              ;; Strip transient mounted cell `egaf-on-activate' closures from cached template
+              (remove-list-of-text-properties 0 (length blk-txt) '(egaf-on-activate) blk-txt)
+              (puthash col-id
+                       (list :raw-items raw-items
+                             :total total
+                             :fmt-sig fmt-sig
+                             :col-beg col-beg
+                             :item-h item-h
+                             :pt pt
+                             :text blk-txt
+                             :row-bounds (copy-sequence row-bounds)
+                             :rids rids-vec
+                             :vspans vspans-vec)
+                       (egaf--dom-state-col-cache st))))))
       (let ((col-end (point)))
         (puthash col-id row-bounds (egaf--dom-state-col-lines st))
         (puthash col-id (cons col-beg col-end) (egaf--dom-state-col-bounds st))))
     (nreverse out-spans)))
 
-(defun egaf--dom-walk-lbox (app st lb lbox-runs spans-cell inh-col inh-act seen-fields)
+(defun egaf--dom-resolve-lbox-pane (lb inh-pane)
+  "Resolve semantic pane identifier for LB inheriting INH-PANE."
+  (let* ((node (egaf-lbox-node lb))
+         (type (egaf-node-type node))
+         (props (egaf-node-props node))
+         (explicit (plist-get props :dom-pane))
+         (lkey (egaf-lbox-key lb)))
+    (cond
+     ((and explicit (not (eq explicit t))) explicit)
+     ((eq explicit t)
+      (or (egaf-lbox-id lb) lkey inh-pane))
+     ((and (stringp lkey) (string-suffix-p ":layer" lkey))
+      lkey)
+     ((eq type 'scroll)
+      (or (plist-get props :scroll-id)
+          (egaf-node-key node)
+          (egaf-lbox-id lb)
+          lkey
+          inh-pane))
+     (t (or inh-pane 'egaf-root-pane)))))
+
+(defun egaf--dom-walk-lbox (app st lb lbox-runs spans-cell inh-col inh-act seen-fields
+                                &optional inh-pane)
   "Recursively emit Spatial Buffer text and live/virtual spans for LB."
   (when (egaf-lbox-p lb)
     (let* ((node (egaf-lbox-node lb))
@@ -700,16 +1026,21 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
                (col-id (or (and (eq dom-role 'collection) (plist-get dom :collection))
                            (plist-get (plist-get props :dom-item) :collection)
                            inh-col))
+               (pane-id (egaf--dom-resolve-lbox-pane lb inh-pane))
                (fid (and (eq dom-role 'field) (plist-get dom :field)))
                (act (or (egaf--dom-lbox-activate-fn app lb) inh-act))
                (ditem (plist-get props :dom-item)))
           (when fid
             (puthash fid t seen-fields))
           (cond
-           ;; 1. Virtualized scroll container (`egaf-data-table', `egaf-virtual-list')
+           ;; 1. Virtualized scroll container (`egaf-ui-data-table', `egaf-ui-virtual-list')
            ((and (eq type 'scroll) (egaf-lbox-virtual-range lb))
-            (dolist (sp (egaf--dom-project-virtual-scroll app st lb lbox-runs col-id))
-              (push sp (car spans-cell))))
+            (egaf--dom-ensure-bol)
+            (let ((pbeg (point)))
+              (dolist (sp (egaf--dom-project-virtual-scroll app st lb lbox-runs col-id))
+                (push sp (car spans-cell)))
+              (when (> (point) pbeg)
+                (put-text-property pbeg (point) 'egaf-pane pane-id))))
 
            ;; 2. Explicit `:dom-item' row/card (non-virtual list row, lyric line, comment, reorder row)
            (ditem
@@ -725,19 +1056,23 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
                              act))
                    (live-cell (list nil)))
               (egaf--dom-collect-subtree-runs app lb lbox-runs iact live-cell)
-              (let* ((entries (nreverse (car live-cell)))
-                     (res (when entries
-                            (egaf--dom-emit-item-line
-                             app st icid rid idx obj iact entries nil)))
-                     (bpair (car res)))
-                (when bpair
-                  (let ((prev (gethash icid (egaf--dom-state-col-bounds st))))
-                    (puthash icid
-                             (cons (if prev (min (car prev) (car bpair)) (car bpair))
-                                   (point))
-                             (egaf--dom-state-col-bounds st))))
-                (dolist (sp (cdr res))
-                  (push sp (car spans-cell))))))
+              (let ((entries (nreverse (car live-cell))))
+                (when entries
+                  (egaf--dom-ensure-bol)
+                  (let* ((pbeg (point))
+                         (res (egaf--dom-emit-item-line
+                               app st icid rid idx obj iact entries nil))
+                         (bpair (car res)))
+                    (when (> (point) pbeg)
+                      (put-text-property pbeg (point) 'egaf-pane pane-id))
+                    (when bpair
+                      (let ((prev (gethash icid (egaf--dom-state-col-bounds st))))
+                        (puthash icid
+                                 (cons (if prev (min (car prev) (car bpair)) (car bpair))
+                                       (point))
+                                 (egaf--dom-state-col-bounds st))))
+                    (dolist (sp (cdr res))
+                      (push sp (car spans-cell))))))))
 
            ;; 3. Leaf `text' or `editable' node with recorded GPU runs
            ((memq type '(text editable))
@@ -771,7 +1106,9 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
                     (setq prev-ln ln)))
                 (when fid
                   (puthash fid (cons f-beg (point)) (egaf--dom-state-field-bounds st)))
-                (insert "\n"))))
+                (insert "\n")
+                (when (> (point) f-beg)
+                  (put-text-property f-beg (point) 'egaf-pane pane-id)))))
 
            ;; 4. Single-line horizontal row strip (toolbar, segmented tabs, table header, player bar)
            ((egaf--dom-inline-row-p lb)
@@ -780,7 +1117,8 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
               (let ((entries (nreverse (car live-cell))))
                 (when entries
                   (egaf--dom-ensure-bol)
-                  (let* ((first-lb (or (nth 3 (car entries))
+                  (let* ((pbeg (point))
+                         (first-lb (or (nth 3 (car entries))
                                        (aref (nth 0 (car entries)) 0)))
                          (row-x0 (or (egaf-lbox-abs-x lb)
                                      (and (egaf-lbox-p first-lb)
@@ -824,26 +1162,39 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
                                                cfid
                                                (egaf--dom-lbox-ident clb))
                                        (car spans-cell))))
-                             (setq prev-lb clb)))
-                  (insert "\n")))))
+                             (setq prev-lb clb))
+                    (insert "\n")
+                    (when (> (point) pbeg)
+                      (put-text-property pbeg (point) 'egaf-pane pane-id)))))))
 
            ;; 5. Multi-row / multi-column block container: walk portals first at root, else in order
            (t
             (let* ((chs (egaf-lbox-children lb))
+                   (dir (or (plist-get props :direction) 'column))
                    (portals (cl-remove-if-not
                              (lambda (c)
                                (and (stringp (egaf-lbox-key c))
                                     (string-suffix-p ":layer" (egaf-lbox-key c))))
                              chs))
+                   (non-portals (if portals
+                                    (cl-remove-if (lambda (c) (memq c portals)) chs)
+                                  chs))
+                   (multi-col-p (and (>= (length non-portals) 2)
+                                     (or (memq dir '(row row-reverse))
+                                         (eq type 'grid))))
                    (ordered (if portals
-                                (append (reverse portals)
-                                        (cl-remove-if
-                                         (lambda (c) (memq c portals))
-                                         chs))
+                                (append (reverse portals) non-portals)
                               chs)))
-              (dolist (ch ordered)
-                (egaf--dom-walk-lbox app st ch lbox-runs spans-cell
-                                     col-id act seen-fields))))))))))
+              (cl-loop for ch in ordered
+                       for ci from 0
+                       for ch-pane = (if (and multi-col-p (not (memq ch portals)))
+                                         (or (egaf-lbox-id ch)
+                                             (egaf-lbox-key ch)
+                                             (format "%s:col:%d" pane-id ci))
+                                       pane-id)
+                       do
+                       (egaf--dom-walk-lbox app st ch lbox-runs spans-cell
+                                            col-id act seen-fields ch-pane))))))))))
 
 ;;;; Logical Content Signature (Invariant Under Scroll & Selection Ticks!)
 
@@ -878,10 +1229,11 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
             (when (and (stringp s) (not (string-empty-p s)))
               (push s (car acc)))))
          ((and (eq type 'scroll) (plist-member props :virtual-items))
-          ;; Virtual items already captured via enclosing `:dom' or vector ref
-          (let ((vi (plist-get props :virtual-items)))
-            (push (list 'vitems (plist-get props :scroll-id) (length vi) vi)
-                  (car acc))))
+          ;; Skip duplicate vector token when enclosing `:dom' already pushed `'col'
+          (unless (eq (plist-get (plist-get props :dom) :role) 'collection)
+            (let ((vi (plist-get props :virtual-items)))
+              (push (list 'vitems (plist-get props :scroll-id) (length vi) vi)
+                    (car acc)))))
          (t
           (dolist (ch (egaf-node-children node))
             (egaf--dom-tree-content-digest ch acc))))))))
@@ -1075,7 +1427,7 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
                                          new-spans))))
                            (push sp new-spans))))))
           (let ((sorted (sort new-spans (lambda (a b) (< (aref a 0) (aref b 0))))))
-            (setf (egaf--dom-state-span-vec st) (vconcat sorted))))))))
+            (egaf--dom-set-spans st (vconcat sorted))))))))
 
 (defun egaf--dom-mark-active-p ()
   "Return non-nil when `mark-active' is set (including 0-length `C-SPC' anchor)."
@@ -1120,17 +1472,64 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
 
 ;;;; Main Spatial Buffer Projection
 
-(defun egaf--dom-copy-props-from-string (rich-str)
-  "Copy all text properties from RICH-STR onto current buffer `[1, 1+LEN)'."
-  (let ((len (length rich-str))
-        (pos 0))
-    (set-text-properties (point-min) (point-max) nil)
-    (while (< pos len)
-      (let ((props (text-properties-at pos rich-str))
-            (next (next-property-change pos rich-str len)))
-        (when props
-          (set-text-properties (1+ pos) (1+ next) props))
-        (setq pos next)))))
+(defun egaf--dom-copy-props-range (rich-str beg-idx end-idx)
+  "Copy text properties from RICH-STR `[BEG-IDX, END-IDX)' onto current buffer."
+  (when (< beg-idx end-idx)
+    (set-text-properties (1+ beg-idx) (1+ end-idx) nil)
+    (let ((pos beg-idx))
+      (while (< pos end-idx)
+        (let ((props (text-properties-at pos rich-str))
+              (next (next-property-change pos rich-str end-idx)))
+          (when props
+            (set-text-properties (1+ pos) (1+ next) props))
+          (setq pos next))))))
+
+(defun egaf--dom-sync-props-range (rich-str beg-idx end-idx st)
+  "Sync text properties on `[BEG-IDX, END-IDX)', skipping cached virtual blocks."
+  (when (< beg-idx end-idx)
+    (let ((hit-cols (and st (egaf--dom-state-cache-hit-cols st)))
+          (col-bounds (and st (egaf--dom-state-col-bounds st)))
+          (col-lines (and st (egaf--dom-state-col-lines st))))
+      (if (or (null hit-cols) (= (hash-table-count hit-cols) 0) (null col-bounds))
+          (egaf--dom-copy-props-range rich-str beg-idx end-idx)
+        ;; Build sorted 0-indexed `[skip-beg . skip-end)' intervals directly from
+        ;; `col-bounds' in O(collections) so we never scan across 2,000 rows or
+        ;; un-propped trailing newlines on large propertized strings.
+        (let ((skips nil))
+          (maphash
+           (lambda (cid slice)
+             (when-let* ((cb (gethash cid col-bounds)))
+               (let ((c0 (max beg-idx (1- (car cb))))
+                     (c1 (min end-idx (1- (cdr cb)))))
+                 (when (< c0 c1)
+                   (if (not (consp slice))
+                       (push (cons c0 c1) skips)
+                     (let* ((rbounds (and col-lines (gethash cid col-lines)))
+                            (vf (max 0 (car slice)))
+                            (vl (and (vectorp rbounds)
+                                     (min (length rbounds) (cdr slice))))
+                            (b0 (and vl (< vf vl) (aref rbounds vf)))
+                            (b1 (and vl (< vf vl) (aref rbounds (1- vl)))))
+                       (if (and b0 b1)
+                           (let ((m0 (max c0 (1- (car b0))))
+                                 (m1 (min c1 (cdr b1))))
+                             (when (< c0 m0) (push (cons c0 m0) skips))
+                             (when (< m1 c1) (push (cons m1 c1) skips)))
+                         (push (cons c0 c1) skips))))))))
+           hit-cols)
+          (if (null skips)
+              (egaf--dom-copy-props-range rich-str beg-idx end-idx)
+            (setq skips (sort skips (lambda (a b) (< (car a) (car b)))))
+            (let ((cur beg-idx))
+              (dolist (sk skips)
+                (let ((s0 (car sk))
+                      (s1 (cdr sk)))
+                  (when (< cur s0)
+                    (egaf--dom-copy-props-range rich-str cur s0))
+                  (when (> s1 cur)
+                    (setq cur s1))))
+              (when (< cur end-idx)
+                (egaf--dom-copy-props-range rich-str cur end-idx)))))))))
 
 (defun egaf--dom-find-line-by-head (head-str preferred-line)
   "Find position of line starting with HEAD-STR (preferring PREFERRED-LINE)."
@@ -1155,6 +1554,86 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
               (forward-line 1))
             found))))))
 
+(defun egaf--dom-line-diff-bounds (old-plain new-plain pre)
+  "Return `(LPRE . LSUF)' for line-aligned surgical diff without multibyte `aref'.
+Uses C `compare-strings' forward fast path for localized 1..12 line ticks,
+falling back to C `split-string' vector line comparison in O(lines)."
+  (let* ((old-len (length old-plain))
+         (new-len (length new-plain))
+         (lpre (let ((nl nil)
+                     (off 0)
+                     (lim (min pre old-len new-len)))
+                 (while (let ((p (string-search "\n" old-plain off)))
+                          (and p (< p lim)
+                               (setq nl (1+ p)
+                                     off (1+ p)))))
+                 (or nl 0)))
+         ;; Fast path: advance up to 12 line breaks from `pre' in both strings
+         ;; and verify the entire remaining suffix in one C `compare-strings'!
+         (fast-lsuf
+          (let ((p1 pre)
+                (p2 pre)
+                (steps 0)
+                (hit nil))
+            (while (and (< steps 12) (null hit))
+              (setq steps (1+ steps))
+              (let ((e1 (string-search "\n" old-plain p1))
+                    (e2 (string-search "\n" new-plain p2)))
+                (if (not (and e1 e2))
+                    (setq steps 99)
+                  (let ((rem1 (- old-len (1+ e1)))
+                        (rem2 (- new-len (1+ e2))))
+                    (cond
+                     ((/= rem1 rem2)
+                      ;; Line count shifted: fall back to general line-vector diff
+                      (setq steps 99))
+                     ((eq (compare-strings old-plain (1+ e1) old-len
+                                           new-plain (1+ e2) new-len)
+                          t)
+                      (setq hit rem1))
+                     (t
+                      (let ((c2 (compare-strings old-plain (1+ e1) old-len
+                                                 new-plain (1+ e2) new-len)))
+                        (let ((off (1- (abs c2))))
+                          (setq p1 (+ (1+ e1) off)
+                                p2 (+ (1+ e2) off))))))))))
+            hit)))
+    (if fast-lsuf
+        (cons lpre (min fast-lsuf (- (min old-len new-len) lpre)))
+      ;; O(1) tail probe: our caller only uses surgical patch when
+      ;; `(+ lpre lsuf) > (/ (min old-len new-len) 2)'.  If even the final
+      ;; `tail-chk' chars differ, `lsuf < tail-chk <= need', so skip splitting!
+      (let* ((min-len (min old-len new-len))
+             (need (- (/ min-len 2) lpre))
+             (tail-chk (min 64 (max 0 need))))
+        (if (and (> tail-chk 0)
+                 (not (eq (compare-strings old-plain (- old-len tail-chk) old-len
+                                           new-plain (- new-len tail-chk) new-len)
+                          t)))
+            (cons lpre 0)
+          ;; General fallback (line insertion/deletion): C `split-string' + vector scan
+          (let* ((ov (vconcat (split-string old-plain "\n")))
+                 (nv (vconcat (split-string new-plain "\n")))
+                 (no (length ov))
+                 (nn (length nv))
+                 (p 0)
+                 (p-lim (min no nn))
+                 (lpre2 0))
+            (while (and (< p p-lim)
+                        (string= (aref ov p) (aref nv p)))
+              (setq lpre2 (+ lpre2 (length (aref ov p)) (if (< (1+ p) no) 1 0))
+                    p (1+ p)))
+            (let ((s 0)
+                  (s-lim (- p-lim p))
+                  (lsuf2 0))
+              (while (and (< s s-lim)
+                          (string= (aref ov (- no 1 s)) (aref nv (- nn 1 s))))
+                (let ((ln (aref ov (- no 1 s))))
+                  (setq lsuf2 (+ lsuf2 (length ln) (if (> s 0) 1 0))
+                        s (1+ s))))
+              (cons (min lpre2 old-len new-len)
+                    (min lsuf2 (- (min old-len new-len) lpre2))))))))))
+
 (defun egaf--dom-project (app)
   "Synchronize APP's concrete tree & GPU scene runs into its Spatial Buffer."
   (when (and egaf-dom-enabled
@@ -1163,8 +1642,13 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
              (not (egaf-app-inline app))
              (egaf-app-lbox app)
              (egaf-app-concrete-tree app))
-    (let* ((st (egaf--dom-ensure-state app))
+    (let* ((t-dom0 (and egaf--bench-sink (not egaf--bench-in-dom) (float-time)))
+           (egaf--bench-in-dom t)
+           (st (egaf--dom-ensure-state app))
            (buf (egaf-app-buffer app)))
+      (when egaf--bench-sink
+        (aset egaf--bench-sink 17 (1+ (aref egaf--bench-sink 17))))
+      (unwind-protect
       (when (and (buffer-live-p buf)
                  (not (egaf--dom-state-syncing st)))
         (setf (egaf--dom-state-dirty st) nil)
@@ -1217,6 +1701,8 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
                           (egaf--dom-sync-external-selection app st)
                           (egaf-dom--sync-visuals app nil))
                       ;; Build clean 2D Spatial Buffer snapshot in scratch buffer first
+                      (when egaf--bench-sink
+                        (aset egaf--bench-sink 18 (1+ (aref egaf--bench-sink 18))))
                       (setf (egaf--dom-state-content-sig st) sig)
                       (let ((lbox-runs (egaf--scene-lbox-runs (egaf-app-scene app)))
                             (spans-cell (list nil))
@@ -1226,32 +1712,49 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
                         (clrhash (egaf--dom-state-col-lines st))
                         (clrhash (egaf--dom-state-col-bounds st))
                         (clrhash (egaf--dom-state-field-bounds st))
+                        (clrhash (egaf--dom-state-cache-hit-cols st))
                         (with-temp-buffer
-                          (egaf--dom-walk-lbox app st (egaf-app-lbox app)
-                                               lbox-runs spans-cell nil nil seen-fields)
-                          (maphash
-                           (lambda (fid fdesc)
-                             (when (and (not (gethash fid seen-fields))
-                                        (plist-get fdesc :editable))
-                               (egaf--dom-ensure-bol)
-                               (let* ((lbl (or (plist-get fdesc :label)
-                                               (substring (symbol-name fid) 1)))
-                                      (val (format "%s" (or (plist-get fdesc :value) "")))
-                                      (lbeg (point)))
-                                 (insert lbl ": ")
-                                 (put-text-property lbeg (point) 'egaf-field-label fid)
-                                 (let ((vbeg (point)))
-                                   (insert val)
-                                   (put-text-property vbeg (point) 'egaf-field fid)
-                                   (puthash fid (cons vbeg (point))
-                                            (egaf--dom-state-field-bounds st)))
-                                 (insert "\n"))))
-                           (egaf--dom-state-fields st))
-                          (setq new-rich (buffer-string)))
-                        (let ((svec (vconcat (sort (nreverse (car spans-cell))
-                                                   (lambda (a b) (< (aref a 0) (aref b 0))))))
-                              (new-plain (substring-no-properties new-rich)))
-                          (setf (egaf--dom-state-span-vec st) svec)
+                          (let ((inhibit-modification-hooks t)
+                                (buffer-undo-list t))
+                            (egaf--dom-walk-lbox app st (egaf-app-lbox app)
+                                                 lbox-runs spans-cell nil nil seen-fields)
+                            (maphash
+                             (lambda (fid fdesc)
+                               (when (and (not (gethash fid seen-fields))
+                                          (plist-get fdesc :editable))
+                                 (egaf--dom-ensure-bol)
+                                 (let* ((lbl (or (plist-get fdesc :label)
+                                                 (substring (symbol-name fid) 1)))
+                                        (val (format "%s" (or (plist-get fdesc :value) "")))
+                                        (lbeg (point)))
+                                   (insert lbl ": ")
+                                   (put-text-property lbeg (point) 'egaf-field-label fid)
+                                   (let ((vbeg (point)))
+                                     (insert val)
+                                     (put-text-property vbeg (point) 'egaf-field fid)
+                                     (puthash fid (cons vbeg (point))
+                                              (egaf--dom-state-field-bounds st)))
+                                   (insert "\n"))))
+                             (egaf--dom-state-fields st))
+                            (setq new-rich (buffer-string))))
+                        (let* ((rev-spans (nreverse (car spans-cell)))
+                               (already-sorted
+                                (let ((cur rev-spans)
+                                      (prev -1)
+                                      (ok t))
+                                  (while (and cur ok)
+                                    (let ((b (aref (car cur) 0)))
+                                      (if (< b prev)
+                                          (setq ok nil)
+                                        (setq prev b cur (cdr cur)))))
+                                  ok))
+                               (svec (vconcat
+                                      (if already-sorted
+                                          rev-spans
+                                        (sort rev-spans
+                                              (lambda (a b) (< (aref a 0) (aref b 0)))))))
+                               (new-plain (substring-no-properties new-rich)))
+                          (egaf--dom-set-spans st svec)
                           (with-current-buffer buf
                             (egaf--dom-install-buffer-hooks buf)
                             (setq-local cursor-type nil)
@@ -1273,35 +1776,14 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
                                                  (get-text-property probe-p 'egaf-collection)))
                                    (old-id (and (> old-len 0)
                                                 (get-text-property probe-p 'egaf-item-id)))
-                                   (old-line (if (> old-len 0)
-                                                 (line-number-at-pos old-pt t)
-                                               1))
-                                   (old-col-off (if (> old-len 0)
-                                                    (save-excursion
-                                                      (goto-char old-pt)
-                                                      (current-column))
-                                                  0))
-                                   (old-line-head
-                                    (when (> old-len 0)
-                                      (save-excursion
-                                        (goto-char old-pt)
-                                        (let ((lt (string-trim
-                                                   (buffer-substring-no-properties
-                                                    (line-beginning-position)
-                                                    (line-end-position)))))
-                                          (car (split-string lt "  "))))))
                                    (cmp (compare-strings old-plain 0 old-len
                                                          new-plain 0 new-len))
                                    (pre (if (eq cmp t) old-len (1- (abs cmp))))
-                                   (suf (if (eq cmp t)
-                                            0
-                                          (let ((i 0)
-                                                (lim (- (min old-len new-len) pre)))
-                                            (while (and (< i lim)
-                                                        (= (aref old-plain (- old-len 1 i))
-                                                           (aref new-plain (- new-len 1 i))))
-                                              (setq i (1+ i)))
-                                            i)))
+                                   (lbounds (unless (or was-empty (eq cmp t))
+                                              (egaf--dom-line-diff-bounds
+                                               old-plain new-plain pre)))
+                                   (lpre (if lbounds (car lbounds) 0))
+                                   (lsuf (if lbounds (cdr lbounds) 0))
                                    (inhibit-read-only t)
                                    (inhibit-modification-hooks t)
                                    (buffer-undo-list t))
@@ -1321,7 +1803,7 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
                                 (cond
                                  ;; 1. Identical characters: refresh props only (0 marker drift!)
                                  ((eq cmp t)
-                                  (egaf--dom-copy-props-from-string new-rich)
+                                  (egaf--dom-sync-props-range new-rich 0 new-len st)
                                   (egaf--dom-set-point buf old-pt)
                                   (when old-mark
                                     (set-marker (mark-marker)
@@ -1329,23 +1811,27 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
                                   (when was-mark
                                     (setq deactivate-mark nil
                                           mark-active t)))
-                                 ;; 2. Localized tick (`01:25 -> 01:26`, badge, CPU%): surgical diff!
+                                 ;; 2. Localized tick (`01:25 -> 01:26`, badge, CPU%): surgical line diff!
                                  ((and (not was-empty)
-                                       (> (+ pre suf) (/ (min old-len new-len) 2)))
-                                  (let* ((delta (- new-len old-len))
-                                         (edit-end-old (- (1+ old-len) suf))
-                                         (edit-end-new (- (1+ new-len) suf))
+                                       (> (+ lpre lsuf) (/ (min old-len new-len) 2)))
+                                  (let* ((old-col-off (save-excursion
+                                                        (goto-char old-pt)
+                                                        (current-column)))
+                                         (delta (- new-len old-len))
+                                         (edit-end-old (- (1+ old-len) lsuf))
+                                         (edit-end-new (- (1+ new-len) lsuf))
                                          (adj-pos
                                           (lambda (p)
-                                            (cond ((<= p (1+ pre)) p)
+                                            (cond ((<= p (1+ lpre)) p)
                                                   ((>= p edit-end-old) (+ p delta))
                                                   (t (min edit-end-new p)))))
                                          (raw-next-pt (funcall adj-pos old-pt))
                                          (next-mk (and old-mark (funcall adj-pos old-mark))))
-                                    (goto-char (1+ pre))
-                                    (delete-region (1+ pre) edit-end-old)
-                                    (insert (substring new-rich pre (- new-len suf)))
-                                    (egaf--dom-copy-props-from-string new-rich)
+                                    (goto-char (1+ lpre))
+                                    (delete-region (1+ lpre) edit-end-old)
+                                    (insert (substring new-rich lpre (- new-len lsuf)))
+                                    (egaf--dom-sync-props-range new-rich 0 lpre st)
+                                    (egaf--dom-sync-props-range new-rich (- new-len lsuf) new-len st)
                                     (let* ((sem-pos (and (not was-mark)
                                                          old-col old-id
                                                          (gethash (cons old-col old-id)
@@ -1376,35 +1862,52 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
                                             mark-active t))))
                                  ;; 3. Major view switch or initial mount
                                  (t
-                                  (erase-buffer)
-                                  (insert new-rich)
-                                  (let ((target-pt
-                                         (cond
-                                          (was-empty
-                                           (or sel-restore-pos (point-min)))
-                                          ((and old-col old-id
-                                                (gethash (cons old-col old-id)
-                                                         (egaf--dom-state-item-pos st)))
+                                  (let ((old-line (if (> old-len 0)
+                                                      (line-number-at-pos old-pt t)
+                                                    1))
+                                        (old-col-off (if (> old-len 0)
+                                                         (save-excursion
+                                                           (goto-char old-pt)
+                                                           (current-column))
+                                                       0))
+                                        (old-line-head
+                                         (when (> old-len 0)
                                            (save-excursion
-                                             (goto-char (gethash (cons old-col old-id)
-                                                                 (egaf--dom-state-item-pos st)))
-                                             (move-to-column old-col-off)
-                                             (point)))
-                                          ((let ((lpos (egaf--dom-find-line-by-head
-                                                        old-line-head old-line)))
-                                             (when lpos
-                                               (save-excursion
-                                                 (goto-char lpos)
-                                                 (move-to-column old-col-off)
-                                                 (point)))))
-                                          (t
-                                           (save-excursion
-                                             (goto-char (point-min))
-                                             (when (> old-line 1)
-                                               (forward-line (1- old-line)))
-                                             (move-to-column old-col-off)
-                                             (point))))))
-                                    (egaf--dom-set-point buf target-pt)))))
+                                             (goto-char old-pt)
+                                             (let ((lt (string-trim
+                                                        (buffer-substring-no-properties
+                                                         (line-beginning-position)
+                                                         (line-end-position)))))
+                                               (car (split-string lt "  ")))))))
+                                    (erase-buffer)
+                                    (insert new-rich)
+                                    (let ((target-pt
+                                           (cond
+                                            (was-empty
+                                             (or sel-restore-pos (point-min)))
+                                            ((and old-col old-id
+                                                  (gethash (cons old-col old-id)
+                                                           (egaf--dom-state-item-pos st)))
+                                             (save-excursion
+                                               (goto-char (gethash (cons old-col old-id)
+                                                                   (egaf--dom-state-item-pos st)))
+                                               (move-to-column old-col-off)
+                                               (point)))
+                                            ((let ((lpos (egaf--dom-find-line-by-head
+                                                          old-line-head old-line)))
+                                               (when lpos
+                                                 (save-excursion
+                                                   (goto-char lpos)
+                                                   (move-to-column old-col-off)
+                                                   (point)))))
+                                            (t
+                                             (save-excursion
+                                               (goto-char (point-min))
+                                               (when (> old-line 1)
+                                                 (forward-line (1- old-line)))
+                                               (move-to-column old-col-off)
+                                               (point))))))
+                                      (egaf--dom-set-point buf target-pt))))))
                               (set-buffer-modified-p nil)
                               (setq-local buffer-read-only t
                                           buffer-undo-list t)
@@ -1412,7 +1915,10 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
                                     (egaf--dom-effective-point buf))
                               (run-hooks 'egaf-dom-after-project-hook))))
                         (egaf-dom--sync-visuals app t))))))
-            (setf (egaf--dom-state-syncing st) nil))))))))
+            (setf (egaf--dom-state-syncing st) nil)))))
+        (when t-dom0
+          (aset egaf--bench-sink 5
+                (+ (aref egaf--bench-sink 5) (* 1000.0 (- (float-time) t-dom0)))))))))
 
 ;;;; O(log N) Span Lookup & Virtual Auto-Scroll Reveal
 
@@ -1666,11 +2172,14 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
 (defun egaf--dom-collect-buffer-overlays (buf span-vec &optional eff-pt)
   "Scan Emacs overlays in BUF; return `(SIGNATURE HIGHLIGHTS . BADGES)'."
   (with-current-buffer buf
-    (let ((pt (or eff-pt (point)))
-          (ovs (overlays-in (point-min) (point-max)))
-          (sig-acc nil)
-          (highlights nil)
-          (badges nil))
+    (let ((ol (overlay-lists)))
+      (if (and (null (car ol)) (null (cdr ol)))
+          (cons nil (cons nil nil))
+        (let ((pt (or eff-pt (point)))
+              (ovs (overlays-in (point-min) (point-max)))
+              (sig-acc nil)
+              (highlights nil)
+              (badges nil))
       (when ovs
         (setq ovs (sort (copy-sequence ovs)
                         (lambda (a b)
@@ -1779,9 +2288,17 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
                           (pcase-let ((`(,gid ,rx ,ry ,rw ,rh ,clip) r))
                             (push (list gid rx ry rw rh kind nil clip)
                                   highlights))))))))))))
-      (cons sig-acc (cons (nreverse highlights) (nreverse badges))))))
+      (cons sig-acc (cons (nreverse highlights) (nreverse badges))))))))
 
-;;;; Real-Time Visual Compositor Sync (`pre-redisplay-functions' & `post-command-hook')
+(defun egaf--dom-pos-actionable-p (st pos)
+  "Return non-nil if buffer POS carries an explicit or collection-level action."
+  (and (>= pos (point-min))
+       (< pos (point-max))
+       (or (functionp (get-text-property pos 'egaf-on-activate))
+           (when-let* ((cid (get-text-property pos 'egaf-collection))
+                       (desc (and st (gethash cid (egaf--dom-state-collections st)))))
+             (or (functionp (plist-get desc :on-activate))
+                 (functionp (plist-get desc :on-select)))))))
 
 (defun egaf--dom-region-active-p (&optional eff-pt)
   "Return non-nil when a non-empty selection region exists in current buffer."
@@ -1797,21 +2314,276 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
              (egaf--dom-mark-active-p)
              (egaf--dom-region-active-p eff-pt)
              isearch-mode
+             (egaf--dom-minibuffer-targeting-p buf)
              (eq egaf-visual-caret 'always)
              (and (eq egaf-visual-caret 'window)
                   (egaf--dom-window-active-p buf))
              (and (eq egaf-visual-caret 'auto)
                   (egaf--dom-state-caret-visible st))))))
 
+(defun egaf--dom-text-state-p (app)
+  "Return non-nil when APP is in read-only `text' cursor state."
+  (when-let* ((st (and egaf-dom-enabled (egaf-app-p app) (egaf-app-dom app)))
+              (buf (egaf-app-buffer app)))
+    (and (buffer-live-p buf)
+         (not (egaf--dom-state-editing st))
+         (not (and (fboundp 'egaf--focused-editable-entry)
+                   (egaf--focused-editable-entry app)))
+         (with-current-buffer buf
+           (or (egaf--dom-state-caret-visible st)
+               (egaf--dom-mark-active-p))))))
+
+(defun egaf-interaction-state (&optional app-or-name)
+  "Return active interaction state symbol for APP-OR-NAME.
+Returns one of four mutually exclusive states:
+  `dom-edit'   - live `C-x C-q' Spatial Buffer editing (`egaf-edit-mode');
+  `input'      - in-canvas `egaf-editable' widget owns keyboard focus;
+  `text'       - read-only GPU text cursor active and locked to its pane;
+  `navigation' - cursorless navigation mode (100% app shortcuts)."
+  (let ((app (cond ((egaf-app-p app-or-name) app-or-name)
+                   ((null app-or-name) (egaf-buffer-app))
+                   (t (egaf-app-find app-or-name)))))
+    (cond
+     ((null app) 'navigation)
+     ((let ((st (egaf-app-dom app)))
+        (and st (egaf--dom-state-editing st)))
+      'dom-edit)
+     ((and (fboundp 'egaf--focused-editable-entry)
+           (egaf--focused-editable-entry app))
+      'input)
+     ((egaf--dom-text-state-p app)
+      'text)
+     (t 'navigation))))
+
+(defun egaf-dom-pane-at (&optional pos buffer)
+  "Return semantic pane identifier (`'egaf-pane') at POS in BUFFER, or nil."
+  (with-current-buffer (or buffer (current-buffer))
+    (when-let* ((app (egaf-buffer-app)))
+      (egaf-dom-ensure-synced app))
+    (when (> (point-max) (point-min))
+      (let* ((raw (or pos (point)))
+             (p (max (point-min) (min (1- (point-max)) raw))))
+        (or (get-text-property p 'egaf-pane)
+            (and (> p (point-min))
+                 (eq (char-after p) ?\n)
+                 (get-text-property (1- p) 'egaf-pane))
+            (save-excursion
+              (goto-char p)
+              (get-text-property (line-beginning-position) 'egaf-pane)))))))
+
+(defun egaf--dom-pane-segment (buf pane-id &optional hint-pos)
+  "Return contiguous `(PANE-MIN . PANE-MAX)' in BUF for PANE-ID, or nil.
+PANE-MAX excludes the trailing newline separating PANE-ID from the next pane
+so cursor motion wraps lines within PANE-ID without crossing into neighbors."
+  (when (and pane-id (buffer-live-p buf))
+    (with-current-buffer buf
+      (when (> (point-max) (point-min))
+        (let* ((pmax-buf (point-max))
+               (pmin-buf (point-min))
+               (h0 (max pmin-buf (min (1- pmax-buf) (or hint-pos (point)))))
+               (seed
+                (cond
+                 ((equal (get-text-property h0 'egaf-pane) pane-id) h0)
+                 ((and (> h0 pmin-buf)
+                       (equal (get-text-property (1- h0) 'egaf-pane) pane-id))
+                  (1- h0))
+                 (t
+                  (let ((scan pmin-buf)
+                        (hit nil))
+                    (while (and (< scan pmax-buf) (null hit))
+                      (if (equal (get-text-property scan 'egaf-pane) pane-id)
+                          (setq hit scan)
+                        (setq scan (next-single-property-change
+                                    scan 'egaf-pane nil pmax-buf))))
+                    hit)))))
+          (when seed
+            (let ((rbeg seed)
+                  (rend (next-single-property-change
+                         seed 'egaf-pane nil pmax-buf)))
+              (while (and (> rbeg pmin-buf)
+                          (equal (get-text-property (1- rbeg) 'egaf-pane) pane-id))
+                (setq rbeg (previous-single-property-change
+                            rbeg 'egaf-pane nil pmin-buf)))
+              (let ((eff-end (if (and (> rend rbeg)
+                                      (eq (char-before rend) ?\n))
+                                 (1- rend)
+                               rend)))
+                (cons rbeg (max rbeg eff-end))))))))))
+
+(defun egaf--dom-clamp-pos-to-pane (buf st pos &optional prev-pos vertical-p)
+  "Clamp POS into ST's locked `pane-lock' segment in BUF.
+When VERTICAL-P is non-nil, preserves PREV-POS's horizontal column on the
+top/bottom line of the locked pane instead of snapping to BOL/EOL."
+  (let ((pid (and st (egaf--dom-state-pane-lock st))))
+    (if (null pid)
+        pos
+      (if-let* ((seg (egaf--dom-pane-segment buf pid (or prev-pos pos))))
+          (let ((pmin (car seg))
+                (pmax (cdr seg)))
+            (cond
+             ((< pos pmin)
+              (if (and vertical-p prev-pos)
+                  (let ((col (save-excursion
+                               (goto-char (max (point-min) (min (point-max) prev-pos)))
+                               (current-column))))
+                    (save-excursion
+                      (goto-char pmin)
+                      (move-to-column col)
+                      (min pmax (point))))
+                pmin))
+             ((> pos pmax)
+              (if (and vertical-p prev-pos)
+                  (let ((col (save-excursion
+                               (goto-char (max (point-min) (min (point-max) prev-pos)))
+                               (current-column))))
+                    (save-excursion
+                      (goto-char pmax)
+                      (beginning-of-line)
+                      (move-to-column col)
+                      (max pmin (min pmax (point)))))
+                pmax))
+             (t pos)))
+        ;; Locked pane vanished after a view switch: re-lock to POS's pane.
+        (setf (egaf--dom-state-pane-lock st) (egaf-dom-pane-at pos buf))
+        pos))))
+
+(defun egaf--dom-enter-text-state (app &optional pos pane-id)
+  "Enter read-only `text' state on APP at POS, locking PANE-ID."
+  (when (and egaf-dom-enabled (egaf-live-p app) (not (egaf-app-inline app)))
+    (egaf-dom-ensure-synced app)
+    (let ((buf (egaf-app-buffer app))
+          (st (egaf--dom-ensure-state app)))
+      (when (and (buffer-live-p buf) (not (egaf--dom-state-editing st)))
+        (when (and (fboundp 'egaf--focused-editable-entry)
+                   (egaf--focused-editable-entry app))
+          (egaf-focus app nil))
+        (with-current-buffer buf
+          (when pos
+            (egaf--dom-set-point buf pos))
+          (let* ((eff (egaf--dom-effective-point buf))
+                 (pid (or pane-id (egaf-dom-pane-at eff buf))))
+            (setf (egaf--dom-state-last-point st) eff
+                  (egaf--dom-state-caret-visible st) t
+                  (egaf--dom-state-pane-lock st) pid)
+            (egaf--dom-ensure-point-visible-on-gpu app st eff)
+            (egaf--sync-emulation-keymaps app)
+            (egaf-dom--sync-visuals app t)
+            eff))))))
+
+(defun egaf--dom-exit-text-state (app)
+  "Exit read-only `text' state on APP back to cursorless `navigation' state."
+  (when-let* ((st (and (egaf-app-p app) (egaf-app-dom app)))
+              (buf (egaf-app-buffer app)))
+    (when (and (buffer-live-p buf) (not (egaf--dom-state-editing st)))
+      (with-current-buffer buf
+        (let ((was-text (or (egaf--dom-state-caret-visible st)
+                            (egaf--dom-state-pane-lock st)
+                            (egaf--dom-mark-active-p))))
+          (when (egaf--dom-mark-active-p)
+            (deactivate-mark))
+          (setf (egaf--dom-state-caret-visible st) nil
+                (egaf--dom-state-pane-lock st) nil)
+          (when was-text
+            (egaf--sync-emulation-keymaps app)
+            (egaf-dom--sync-visuals app t))
+          was-text)))))
+
+(defun egaf--dom-pick-visible-text-pos (app st buf)
+  "Pick initial visible character position in BUF for `C-c v' (`text' state)."
+  (with-current-buffer buf
+    (egaf--sync-scroll-coords app)
+    (let* ((pt (egaf--dom-effective-point buf))
+           (svec (egaf--dom-state-span-vec st))
+           (n (length svec))
+           (idx (and (> n 0) (egaf--dom-find-span-index svec pt)))
+           (cur-sp (and idx (aref svec idx)))
+           (cur-live-vis
+            (and cur-sp
+                 (eq (aref cur-sp 2) 'live)
+                 (egaf--scene-run-screen-rect (aref cur-sp 3)))))
+      (cond
+       ;; 1. User already moved `point' onto a currently visible text run.
+       ((and cur-live-vis (> pt (point-min)))
+        pt)
+       ;; 2. `point' sits inside a scrolled pane whose row is currently off-screen:
+       ;;    snap to the first currently visible `'live' run in that same pane!
+       ((and (> pt (point-min))
+             (let* ((pid (egaf-dom-pane-at pt buf))
+                    (seg (and pid (egaf--dom-pane-segment buf pid pt))))
+               (when seg
+                 (let ((k (or (egaf--dom-find-span-index svec (car seg)) 0))
+                       (hit nil))
+                   (while (and (< k n) (null hit)
+                               (<= (aref (aref svec k) 0) (cdr seg)))
+                     (let ((sp (aref svec k)))
+                       (when (and (>= (aref sp 0) (car seg))
+                                  (eq (aref sp 2) 'live)
+                                  (egaf--scene-run-screen-rect (aref sp 3)))
+                         (setq hit (aref sp 0))))
+                     (setq k (1+ k)))
+                   hit)))))
+       ;; 3. At initial `(point-min)': prefer the widest main content pane
+       ;;    (skipping narrow `<= 260px' sidebars and `<= 56px' chrome bars),
+       ;;    preferring pure non-control prose inside that pane when present.
+       (t
+        (let ((best-prose nil)
+              (best-prose-w -1.0)
+              (best-main nil)
+              (best-main-w -1.0)
+              (best-any nil))
+          (dotimes (i n)
+            (let* ((sp (aref svec i))
+                   (sbeg (aref sp 0))
+                   (run (and (eq (aref sp 2) 'live) (aref sp 3)))
+                   (sr (and run (egaf--scene-run-screen-rect run))))
+              (when sr
+                (unless best-any (setq best-any sbeg))
+                (let* ((lb (aref run 0))
+                       (sc (egaf--dom-find-enclosing-scroll (egaf-app-lbox app) lb))
+                       (box (or (cdr sc) lb))
+                       (bw (float (or (egaf-lbox-w box) 0.0)))
+                       (bh (float (or (egaf-lbox-h box) 0.0)))
+                       (ry (nth 1 sr))
+                       (main-p (and (> bw 260.0)
+                                    (or (cdr sc)
+                                        (> bh 56.0)
+                                        (> ry 52.0))))
+                       (prose-p (not (egaf--dom-pos-actionable-p st sbeg))))
+                  (when (and main-p prose-p (> bw best-prose-w))
+                    (setq best-prose sbeg
+                          best-prose-w bw))
+                  (when (and main-p (> bw best-main-w))
+                    (setq best-main sbeg
+                          best-main-w bw))))))
+          (or best-prose best-main best-any (point-min))))))))
+
+(defun egaf-dom-toggle-caret (&optional app-or-name)
+  "Toggle read-only `text' cursor state in the active pane (`C-c v')."
+  (interactive)
+  (let* ((buf (egaf-dom-ensure-synced app-or-name))
+         (app (and buf (egaf-buffer-app buf))))
+    (unless (and app (buffer-live-p buf))
+      (user-error "Current buffer does not host a live EGAF application"))
+    (if (egaf--dom-text-state-p app)
+        (progn
+          (egaf--dom-exit-text-state app)
+          nil)
+      (let* ((st (egaf--dom-ensure-state app))
+             (pos (egaf--dom-pick-visible-text-pos app st buf)))
+        (egaf--dom-enter-text-state app pos)))))
+
 (defun egaf-dom--sync-visuals (app &optional force win)
   "Project `point', `region', `overlays', and edit pill onto APP's GPU view."
   (when (and egaf-dom-enabled
              (egaf-live-p app)
              (not (egaf-app-headless app)))
-    (let* ((st (egaf-app-dom app))
+    (let* ((t-dom0 (and egaf--bench-sink (not egaf--bench-in-dom) (float-time)))
+           (egaf--bench-in-dom t)
+           (st (egaf-app-dom app))
            (buf (egaf-app-buffer app))
            (cv (egaf-app-canvas app))
            (scene (egaf-app-scene app)))
+      (unwind-protect
       (when (and st (buffer-live-p buf) cv (egfx-live-p cv) scene)
         (with-current-buffer buf
           (let* ((pt (egaf--dom-effective-point buf win))
@@ -1857,7 +2629,10 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
                          :edit-pill pill-text)
                    (egaf-app-style app)
                    (egaf-app-width app)
-                   (egaf-app-height app)))))))))))
+                   (egaf-app-height app))))))))
+        (when t-dom0
+          (aset egaf--bench-sink 5
+                (+ (aref egaf--bench-sink 5) (* 1000.0 (- (float-time) t-dom0)))))))))
 
 (defun egaf-dom--sync-point-selection-to-app (app st &optional eff-pt)
   "Sync buffer `point' and `region' back to collection `:on-select'."
@@ -1909,45 +2684,83 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
               (let ((egaf--current-app app))
                 (funcall on-multi ids)))))))))
 
+(defun egaf--dom-vertical-command-p (cmd)
+  "Return non-nil when CMD is a vertical line/page motion command."
+  (memq cmd '(next-line previous-line
+              egaf-dom-next-line egaf-dom-prev-line
+              egaf-dom-scroll-up egaf-dom-scroll-down
+              scroll-up-command scroll-down-command)))
+
 (defun egaf-dom--post-command ()
-  "Buffer-local `post-command-hook' driving caret, virtual scroll & visuals."
+  "Buffer-local `post-command-hook' driving caret, pane lock & GPU visuals."
   (when-let* ((app (egaf-buffer-app))
               (st (egaf-app-dom app)))
     (when (and egaf-dom-enabled (egaf-live-p app))
       (when cursor-type
         (setq-local cursor-type nil))
       (let* ((buf (egaf-app-buffer app))
+             (prev-pt (egaf--dom-state-last-point st))
+             (was-text (egaf--dom-text-state-p app))
              (pt0 (egaf--dom-effective-point buf))
-             (moved (/= pt0 (egaf--dom-state-last-point st)))
-             (mouse-p (and last-command-event
-                           (or (mouse-event-p last-command-event)
-                               (memq (event-basic-type last-command-event)
-                                     '(mouse-1 mouse-2 mouse-3 wheel-up wheel-down))))))
-        ;; 1. Commit user's authoritative `point' motion BEFORE any pending
-        ;;    projection so external `:selected-id' never yanks `point' back,
-        ;;    and post-minibuffer projection preserves `(old-col . old-id)'!
-        (when moved
-          (goto-char (max (point-min) (min (point-max) pt0)))
-          (setf (egaf--dom-state-last-point st) pt0)
-          (egaf--dom-ensure-point-visible-on-gpu app st pt0)
-          (unless (egaf--dom-mark-active-p)
-            (egaf-dom--sync-point-selection-to-app app st pt0)))
-        (when (egaf--dom-state-dirty st)
-          (egaf--dom-project app)
+             (mark-now (egaf--dom-mark-active-p))
+             (vert-p (egaf--dom-vertical-command-p this-command)))
+        ;; Auto-enter `text' state when mark/shift-selection starts in `navigation'.
+        (when (and mark-now
+                   (not (egaf--dom-state-editing st))
+                   (not (egaf--dom-state-caret-visible st)))
+          (let ((anchor (or (mark t) prev-pt pt0)))
+            (setf (egaf--dom-state-caret-visible st) t
+                  (egaf--dom-state-pane-lock st)
+                  (or (egaf--dom-state-pane-lock st)
+                      (egaf-dom-pane-at anchor buf)))))
+        ;; Enforce pane boundary lock during active `text' state (except live search).
+        (when (and (egaf--dom-state-caret-visible st)
+                   (egaf--dom-state-pane-lock st)
+                   (not (egaf--dom-state-editing st))
+                   (not isearch-mode)
+                   (not (egaf--dom-minibuffer-targeting-p buf)))
+          (let ((clamped (egaf--dom-clamp-pos-to-pane
+                          buf st pt0 prev-pt vert-p)))
+            (unless (= clamped pt0)
+              (let ((keep-mark mark-active))
+                (egaf--dom-set-point buf clamped)
+                (when keep-mark
+                  (setq deactivate-mark nil
+                        mark-active t))
+                (setq pt0 clamped))))
+          (when (and mark-now (mark t))
+            (let* ((mk (mark t))
+                   (cmk (egaf--dom-clamp-pos-to-pane buf st mk prev-pt nil)))
+              (unless (= cmk mk)
+                (set-marker (mark-marker) cmk buf)))))
+        (let ((moved (/= pt0 prev-pt)))
+          ;; 1. Commit authoritative `point' motion BEFORE any pending projection
+          ;;    so external `:selected-id' never yanks `point' back, and
+          ;;    post-minibuffer projection preserves `(old-col . old-id)'.
           (when moved
-            (let ((pt1 (egaf--dom-effective-point buf)))
-              (setf (egaf--dom-state-last-point st) pt1)
-              (egaf--dom-ensure-point-visible-on-gpu app st pt1)
-              (unless (egaf--dom-mark-active-p)
-                (egaf-dom--sync-point-selection-to-app app st pt1)))))
-        (when (and (eq egaf-visual-caret 'auto)
-                   (not mouse-p)
-                   (or moved
-                       isearch-mode
-                       (egaf--dom-mark-active-p)
-                       (memq this-command '(set-mark-command
-                                            exchange-point-and-mark))))
-          (setf (egaf--dom-state-caret-visible st) t))
+            (goto-char (max (point-min) (min (point-max) pt0)))
+            (setf (egaf--dom-state-last-point st) pt0)
+            (egaf--dom-ensure-point-visible-on-gpu app st pt0)
+            (unless (egaf--dom-mark-active-p)
+              (egaf-dom--sync-point-selection-to-app app st pt0)))
+          (when (and (egaf--dom-state-dirty st)
+                     (or moved
+                         noninteractive
+                         (<= egaf-dom-sync-delay 0.0)
+                         (null (egaf--dom-state-content-sig st))
+                         (egaf--dom-state-editing st)
+                         (egaf--dom-text-state-p app)
+                         isearch-mode
+                         (egaf--dom-minibuffer-targeting-p buf)))
+            (egaf--dom-project app)
+            (when moved
+              (let ((pt1 (egaf--dom-effective-point buf)))
+                (setf (egaf--dom-state-last-point st) pt1)
+                (egaf--dom-ensure-point-visible-on-gpu app st pt1)
+                (unless (egaf--dom-mark-active-p)
+                  (egaf-dom--sync-point-selection-to-app app st pt1))))))
+        (unless (eq was-text (egaf--dom-text-state-p app))
+          (egaf--sync-emulation-keymaps app))
         (egaf-dom--sync-visuals app nil)))))
 
 (defun egaf-dom--pre-redisplay (&optional win)
@@ -1968,18 +2781,40 @@ move `(window-point WIN)' without running buffer-local `post-command-hook'."
                    (/= pt (egaf--dom-state-last-point st)))
           (goto-char (max (point-min) (min (point-max) pt)))
           (setf (egaf--dom-state-last-point st) pt)
-          (when (eq egaf-visual-caret 'auto)
-            (setf (egaf--dom-state-caret-visible st) t))
           (egaf--dom-ensure-point-visible-on-gpu app st pt)
           (unless (egaf--dom-mark-active-p)
             (egaf-dom--sync-point-selection-to-app app st pt)))
         (egaf-dom--sync-visuals app nil win)))))
 
+(defun egaf-dom--on-isearch-start ()
+  "Snapshot pre-search `text' cursor state on `isearch-mode-hook'."
+  (when-let* ((app (egaf-buffer-app))
+              (st (egaf-app-dom app)))
+    (setf (egaf--dom-state-pre-isearch-state st)
+          (cons (egaf--dom-state-caret-visible st)
+                (egaf--dom-state-pane-lock st)))))
+
+(defun egaf-dom--on-isearch-end ()
+  "Enter pane-locked `text' state on `isearch' match, or restore on quit."
+  (when-let* ((app (egaf-buffer-app))
+              (st (egaf-app-dom app))
+              (buf (egaf-app-buffer app)))
+    (unless (egaf--dom-state-editing st)
+      (if (bound-and-true-p isearch-mode-end-hook-quit)
+          (let ((saved (egaf--dom-state-pre-isearch-state st)))
+            (setf (egaf--dom-state-caret-visible st) (car-safe saved)
+                  (egaf--dom-state-pane-lock st) (cdr-safe saved))
+            (egaf--sync-emulation-keymaps app)
+            (egaf-dom--sync-visuals app t))
+        (egaf--dom-enter-text-state app (egaf--dom-effective-point buf))))))
+
 (defun egaf--dom-install-buffer-hooks (buf)
-  "Install `post-command-hook' and `pre-redisplay-functions' in BUF."
+  "Install `egaf-dom' command, redisplay, and `isearch' hooks in BUF."
   (with-current-buffer buf
     (add-hook 'post-command-hook #'egaf-dom--post-command nil t)
-    (add-hook 'pre-redisplay-functions #'egaf-dom--pre-redisplay nil t)))
+    (add-hook 'pre-redisplay-functions #'egaf-dom--pre-redisplay nil t)
+    (add-hook 'isearch-mode-hook #'egaf-dom--on-isearch-start nil t)
+    (add-hook 'isearch-mode-end-hook #'egaf-dom--on-isearch-end nil t)))
 
 ;;;; Runtime Flush Notification, Mouse Text Hit-Test & Drag-to-Select
 
@@ -2035,130 +2870,250 @@ move `(window-point WIN)' without running buffer-local `post-command-hook'."
         (with-current-buffer buf
           (remove-hook 'post-command-hook #'egaf-dom--post-command t)
           (remove-hook 'pre-redisplay-functions #'egaf-dom--pre-redisplay t)
+          (remove-hook 'isearch-mode-hook #'egaf-dom--on-isearch-start t)
+          (remove-hook 'isearch-mode-end-hook #'egaf-dom--on-isearch-end t)
           (remove-hook 'after-change-functions #'egaf-dom--after-change t))))))
 
-(defun egaf--dom-xy-to-pos (app screen-x screen-y &optional max-dist)
-  "Map GPU `(SCREEN-X, SCREEN-Y)' to Spatial Buffer character position in APP."
+(defun egaf--dom-xy-to-pos (app screen-x screen-y &optional max-dist pane-bounds
+                                pure-text-only no-sync skip-char-offset)
+  "Map GPU `(SCREEN-X, SCREEN-Y)' to Spatial Buffer character position in APP.
+When PANE-BOUNDS `(PMIN . PMAX)' is given, restricts candidate spans to that
+pane segment so drag selection never bleeds across sidebars or toolbars.
+When PURE-TEXT-ONLY is non-nil, skips actionable `egaf-on-activate' spans.
+When NO-SYNC is non-nil, queries existing live spans without forcing DOM sync.
+When SKIP-CHAR-OFFSET is non-nil, returns span start without binary-searching
+per-character glyph widths."
   (when (and egaf-dom-enabled (egaf-live-p app) (not (egaf-app-inline app)))
-    (egaf-dom-ensure-synced app)
+    (let ((t-dom0 (and egaf--bench-sink (not egaf--bench-in-dom) (float-time)))
+          (egaf--bench-in-dom t))
+      (when egaf--bench-sink
+        (aset egaf--bench-sink 19 (1+ (aref egaf--bench-sink 19))))
+      (unwind-protect
+          (progn
+    (unless no-sync
+      (egaf-dom-ensure-synced app))
+    (egaf--sync-scroll-coords app)
     (when-let* ((st (egaf-app-dom app))
-                (scene (egaf-app-scene app))
-                (hit (egaf--scene-xy-to-run-char scene screen-x screen-y max-dist))
-                (target-run (car hit))
-                (char-off (cdr hit))
-                (svec (egaf--dom-state-span-vec st)))
-      (let ((n (length svec))
-            (i 0)
-            (found nil))
-        (while (and (< i n) (null found))
-          (let* ((sp (aref svec i))
-                 (r (and (eq (aref sp 2) 'live) (aref sp 3))))
-            (when (and r
-                       (or (eq r target-run)
-                           (and (eq (aref r 0) (aref target-run 0))
-                                (eql (aref r 1) (aref target-run 1)))))
-              (setq found (min (aref sp 1) (+ (aref sp 0) char-off)))))
-          (setq i (1+ i)))
-        found))))
+                (buf (egaf-app-buffer app))
+                (svec (if pane-bounds
+                          (egaf--dom-state-span-vec st)
+                        (egaf--dom-state-live-span-vec st))))
+      (with-current-buffer buf
+        (let* ((n (length svec))
+               (pmin (and pane-bounds (car pane-bounds)))
+               (pmax (and pane-bounds (cdr pane-bounds)))
+               (start (if pmin (or (egaf--dom-find-span-index svec pmin) 0) 0))
+               (limit (float (or max-dist 0.0)))
+               (x-limit (if pane-bounds (* limit 8.0) (* limit 2.5)))
+               (best-sp nil)
+               (best-score 1e12)
+               (i start))
+          (while (and (< i n)
+                      (or (null pmax)
+                          (<= (aref (aref svec i) 0) pmax)))
+            (let* ((sp (aref svec i))
+                   (sbeg (aref sp 0))
+                   (send (aref sp 1))
+                   (run (and (eq (aref sp 2) 'live) (aref sp 3))))
+              (when (and run
+                         (or (null pmin) (>= send pmin))
+                         (or (not pure-text-only)
+                             (not (egaf--dom-pos-actionable-p st sbeg))))
+                (when-let* ((sr (egaf--scene-run-screen-rect run)))
+                  (let* ((rx (nth 0 sr))
+                         (ry (nth 1 sr))
+                         (rw (nth 2 sr))
+                         (rh (nth 3 sr))
+                         (dx (cond ((< screen-x rx) (- rx screen-x))
+                                   ((> screen-x (+ rx rw)) (- screen-x (+ rx rw)))
+                                   (t 0.0)))
+                         (dy (cond ((< screen-y ry) (- ry screen-y))
+                                   ((> screen-y (+ ry rh)) (- screen-y (+ ry rh)))
+                                   (t 0.0))))
+                    ;; `span-vec' lists topmost portals before background panes:
+                    ;; keep the first exact hit so drawers/modals win over occluded text.
+                    (if (and (= dx 0.0) (= dy 0.0))
+                        (when (> best-score 0.0)
+                          (setq best-sp sp
+                                best-score -1.0))
+                      (when (and (> best-score 0.0)
+                                 (<= dy limit)
+                                 (<= dx x-limit))
+                        (let ((score (+ (* dy 4.0) dx)))
+                          (when (< score best-score)
+                            (setq best-score score
+                                  best-sp sp)))))))))
+            (setq i (1+ i)))
+          (when best-sp
+            (let* ((run (aref best-sp 3))
+                   (off (if skip-char-offset
+                            0
+                          (egaf--scene-run-x-to-char run screen-x)))
+                   (raw (+ (aref best-sp 0) off)))
+              (max (or pmin (aref best-sp 0))
+                   (min (or pmax (aref best-sp 1))
+                        (min (aref best-sp 1) raw)))))))))
+        (when t-dom0
+          (aset egaf--bench-sink 5
+                (+ (aref egaf--bench-sink 5) (* 1000.0 (- (float-time) t-dom0)))))))))
 
 (defun egaf--dom-place-point-at-xy (app screen-x screen-y reveal-caret)
-  "Place `(point)' & `window-point' at `(SCREEN-X, SCREEN-Y)'."
+  "Place `(point)' at `(SCREEN-X, SCREEN-Y)' following four-state rules.
+When REVEAL-CARET is non-nil (non-control hit), enters pane-locked `text' state
+only on real non-interactive text glyphs, and exits `text' state on blank areas.
+When REVEAL-CARET is nil (control click), exits `text' state while silently
+tracking `(point)' on the clicked control/row."
   (when (and egaf-dom-enabled (egaf-live-p app) (not (egaf-app-inline app)))
     (let ((buf (egaf-app-buffer app)))
       (when (buffer-live-p buf)
         (with-current-buffer buf
           (when-let* ((st (egaf-app-dom app)))
-            (if-let* ((pos (egaf--dom-xy-to-pos app screen-x screen-y
-                                                (if reveal-caret 14.0 22.0))))
-                (progn
-                  (deactivate-mark)
-                  (egaf--dom-set-point buf pos)
-                  (setf (egaf--dom-state-last-point st) pos
-                        (egaf--dom-state-caret-visible st)
-                        (or (egaf--dom-state-editing st)
-                            (and reveal-caret t)))
-                  (egaf-dom--sync-visuals app nil)
-                  pos)
-              (when (and (not reveal-caret)
-                         (not (egaf--dom-state-editing st)))
+            (cond
+             ;; 1. Live `C-x C-q' visual edit mode (`dom-edit'): move point directly.
+             ((egaf--dom-state-editing st)
+              (when-let* ((pos (egaf--dom-xy-to-pos app screen-x screen-y 14.0)))
                 (deactivate-mark)
-                (setf (egaf--dom-state-caret-visible st) nil)
+                (egaf--dom-set-point buf pos)
+                (setf (egaf--dom-state-last-point st) pos
+                      (egaf--dom-state-caret-visible st) t)
                 (egaf-dom--sync-visuals app nil)
-                nil))))))))
+                pos))
+             ;; 2. Non-control click: hit pure text -> enter `text' state; blank -> exit.
+             (reveal-caret
+              (if (and (egaf--scene-xy-to-run-char
+                        (egaf-app-scene app) screen-x screen-y 4.0)
+                       (let ((pos (egaf--dom-xy-to-pos app screen-x screen-y 4.0 nil t)))
+                         (when pos
+                           (deactivate-mark)
+                           (egaf--dom-enter-text-state app pos)
+                           t)))
+                  (egaf--dom-effective-point buf)
+                (egaf--dom-exit-text-state app)
+                nil))
+             ;; 3. Interactive control/row click: exit `text' state, track point silently
+             ;;    against live visible spans without blocking on a pending DOM rebuild.
+             (t
+              (egaf--dom-exit-text-state app)
+              (when (and (egaf--dom-state-content-sig st)
+                         (not (egaf--dom-state-dirty st)))
+                (when-let* ((pos (egaf--dom-xy-to-pos
+                                  app screen-x screen-y 18.0 nil nil t t)))
+                  (egaf--dom-set-point buf pos)
+                  (setf (egaf--dom-state-last-point st) pos)
+                  pos))))))))))
 
 (defun egaf--dom-drag-select-to-xy (app anchor-pos screen-x screen-y)
-  "Extend active buffer `region' from ANCHOR-POS to `(SCREEN-X, SCREEN-Y)'."
+  "Extend active buffer `region' from ANCHOR-POS to `(SCREEN-X, SCREEN-Y)'.
+Locks selection strictly to ANCHOR-POS's pane and auto-scrolls that pane when
+dragging past its top or bottom viewport edge."
   (when (and egaf-dom-enabled (egaf-live-p app) (integerp anchor-pos))
     (let ((buf (egaf-app-buffer app)))
       (when (buffer-live-p buf)
         (with-current-buffer buf
-          (when-let* ((st (egaf-app-dom app))
-                      (pos (egaf--dom-xy-to-pos app screen-x screen-y 42.0)))
-            (unless (and (egaf--dom-mark-active-p) (= (mark t) anchor-pos))
-              (push-mark anchor-pos t t))
-            (egaf--dom-set-point buf pos)
-            (setq deactivate-mark nil
-                  mark-active t)
-            (setf (egaf--dom-state-last-point st) pos
-                  (egaf--dom-state-caret-visible st) t)
-            (egaf-dom--sync-point-selection-to-app app st pos)
-            (egaf-dom--sync-visuals app nil)
-            pos))))))
+          (when-let* ((st (egaf-app-dom app)))
+            (let* ((was-text (egaf--dom-text-state-p app))
+                   (pid (or (and (equal (egaf-dom-pane-at anchor-pos buf)
+                                        (egaf--dom-state-pane-lock st))
+                                 (egaf--dom-state-pane-lock st))
+                            (egaf-dom-pane-at anchor-pos buf)))
+                   (slb (and pid (egaf--find-scroll-lbox (egaf-app-lbox app) pid))))
+              (setf (egaf--dom-state-pane-lock st) pid)
+              ;; Auto-scroll the locked pane when dragging past its viewport top/bottom.
+              (when slb
+                (let* ((sy0 (or (egaf-lbox-abs-y slb) 0.0))
+                       (sy1 (+ sy0 (or (egaf-lbox-h slb) 0.0)))
+                       (cur-sy (cdr (egaf-scroll-offset app pid)))
+                       (delta (cond
+                               ((< screen-y (+ sy0 6.0))
+                                (- (min 28.0 (+ 8.0 (- (+ sy0 6.0) screen-y)))))
+                               ((> screen-y (- sy1 6.0))
+                                (min 28.0 (+ 8.0 (- screen-y (- sy1 6.0)))))
+                               (t 0.0))))
+                  (when (/= delta 0.0)
+                    (let ((next-sy (max 0.0 (+ cur-sy delta))))
+                      (when (> (abs (- next-sy cur-sy)) 0.5)
+                        (egaf-scroll-to app pid next-sy nil)
+                        (egaf--sync-scroll-coords app)
+                        (egaf--dom-rebind-virtual-and-live-runs app st))))))
+              (let* ((seg (and pid (egaf--dom-pane-segment buf pid anchor-pos)))
+                     (pos (egaf--dom-xy-to-pos app screen-x screen-y
+                                               (if seg 4000.0 42.0) seg)))
+                (when pos
+                  (unless (and (egaf--dom-mark-active-p) (= (mark t) anchor-pos))
+                    (push-mark anchor-pos t t))
+                  (egaf--dom-set-point buf pos)
+                  (setq deactivate-mark nil
+                        mark-active t)
+                  (setf (egaf--dom-state-last-point st) pos
+                        (egaf--dom-state-caret-visible st) t)
+                  (unless was-text
+                    (egaf--sync-emulation-keymaps app))
+                  (egaf-dom--sync-point-selection-to-app app st pos)
+                  (egaf-dom--sync-visuals app nil)
+                  pos)))))))))
 
 (defun egaf--dom-dismiss-visuals (app)
-  "Dismiss active mark/selection or auto-revealed browse caret on `ESC' / `C-g'."
+  "Dismiss active selection first, then exit `text' caret state on `ESC' / `C-g'."
   (when-let* ((st (and (egaf-app-p app) (egaf-app-dom app)))
               (buf (egaf-app-buffer app)))
     (when (and (buffer-live-p buf) (not (egaf--dom-state-editing st)))
       (with-current-buffer buf
         (cond
+         ;; 1. Region/mark active: cancel selection first while keeping `text' caret!
          ((egaf--dom-mark-active-p)
           (deactivate-mark)
+          (unless (egaf--dom-state-caret-visible st)
+            (egaf--sync-emulation-keymaps app))
           (egaf-dom--sync-visuals app t)
           t)
-         ((and (eq egaf-visual-caret 'auto)
-               (egaf--dom-state-caret-visible st))
-          (setf (egaf--dom-state-caret-visible st) nil)
-          (egaf-dom--sync-visuals app t)
+         ;; 2. No active selection: hide `text' caret and return to `navigation' state.
+         ((egaf--dom-state-caret-visible st)
+          (egaf--dom-exit-text-state app)
           t)
          (t nil))))))
 
 ;;;; Table / Widget Keymap Cooperation Helpers
 
-(defun egaf--dom-resolve-action-pos (pos)
+(defun egaf--dom-resolve-action-pos (pos &optional st)
   "Resolve nearest actionable character position on POS's line.
-Checks POS, then `(1- POS)' (handling `(match-end 0)' after `swiper' and
-`isearch'), then scans outward within `[BOL, EOL)' on the same line."
-  (let* ((p (max (point-min) (min (point-max) pos)))
+Prefers explicit `'egaf-on-activate' cell actions first, falling back to
+collection-level row actions on `[BOL, EOL)'."
+  (let* ((eff-st (or st (when-let* ((a (egaf-buffer-app))) (egaf-app-dom a))))
+         (p (max (point-min) (min (point-max) pos)))
          (bounds (save-excursion
                    (goto-char p)
                    (cons (line-beginning-position) (line-end-position))))
          (bol (car bounds))
          (eol (cdr bounds)))
-    (cond
-     ((and (< p eol)
-           (functionp (get-text-property p 'egaf-on-activate)))
-      p)
-     ((and (> p bol)
-           (< (1- p) (point-max))
-           (functionp (get-text-property (1- p) 'egaf-on-activate)))
-      (1- p))
-     (t
-      (let ((max-d (max (- p bol) (- eol p)))
-            (d 1)
-            (found nil))
-        (while (and (<= d max-d) (null found))
-          (let ((r (+ p d))
-                (l (- p d)))
-            (cond
-             ((and (< r eol)
-                   (functionp (get-text-property r 'egaf-on-activate)))
-              (setq found r))
-             ((and (>= l bol) (< l eol)
-                   (functionp (get-text-property l 'egaf-on-activate)))
-              (setq found l))))
-          (setq d (1+ d)))
-        found)))))
+    (or
+     (cond
+      ((and (< p eol)
+            (functionp (get-text-property p 'egaf-on-activate)))
+       p)
+      ((and (> p bol)
+            (< (1- p) (point-max))
+            (functionp (get-text-property (1- p) 'egaf-on-activate)))
+       (1- p))
+      (t
+       (let ((max-d (max (- p bol) (- eol p)))
+             (d 1)
+             (found nil))
+         (while (and (<= d max-d) (null found))
+           (let ((r (+ p d))
+                 (l (- p d)))
+             (cond
+              ((and (< r eol)
+                    (functionp (get-text-property r 'egaf-on-activate)))
+               (setq found r))
+              ((and (>= l bol) (< l eol)
+                    (functionp (get-text-property l 'egaf-on-activate)))
+               (setq found l))))
+           (setq d (1+ d)))
+         found)))
+     (cond
+      ((and (< p eol) (egaf--dom-pos-actionable-p eff-st p)) p)
+      ((and (< bol eol) (egaf--dom-pos-actionable-p eff-st bol)) bol)
+      (t nil)))))
 
 (defun egaf-dom-has-action-at-point-p ()
   "Return non-nil if current `window-point' line carries an `'egaf-on-activate'."
@@ -2182,7 +3137,7 @@ Checks POS, then `(1- POS)' (handling `(match-end 0)' after `swiper' and
                     collection-or-scroll-id))))))
 
 (defun egaf-dom-should-delegate-motion-p (collection-id step cur-idx nrows)
-  "Return non-nil when `egaf-data-table' should delegate vertical motion.
+  "Return non-nil when `egaf-ui-data-table' should delegate vertical motion.
 Delegates when:
   1. `mark-active' is non-nil (including 0-length `C-SPC' anchor!),
   2. Visual caret is shown and `window-point' sits outside COLLECTION-ID
@@ -2208,23 +3163,28 @@ Delegates when:
                        (and (= step 1) (numberp cur-idx) (>= cur-idx (1- nrows)))))))))))
 
 (defun egaf-dom-step-line (delta)
-  "Move `(point)' & `window-point' by DELTA lines, preserving active mark."
+  "Move `(point)' and `window-point' by DELTA lines in active state."
   (when-let* ((app (egaf-buffer-app))
               (buf (egaf-app-buffer app)))
     (egaf-dom-ensure-synced app)
     (with-current-buffer buf
-      (goto-char (egaf--dom-effective-point buf))
-      (let ((was-mark mark-active)
-            (col (current-column)))
-        (forward-line delta)
-        (move-to-column col)
-        (egaf--dom-set-point buf (point))
-        (when was-mark
-          (setq deactivate-mark nil
-                mark-active t))
-        (when-let* ((st (egaf-app-dom app)))
-          (setf (egaf--dom-state-caret-visible st) t))
-        (egaf-dom--post-command)))))
+      (let* ((st (egaf-app-dom app))
+             (pt0 (egaf--dom-effective-point buf)))
+        (goto-char pt0)
+        (let ((was-mark mark-active)
+              (col (current-column)))
+          (forward-line delta)
+          (move-to-column col)
+          (let ((target (if (and st (egaf--dom-state-caret-visible st)
+                                 (egaf--dom-state-pane-lock st))
+                            (egaf--dom-clamp-pos-to-pane buf st (point) pt0 t)
+                          (point))))
+            (egaf--dom-set-point buf target))
+          (when was-mark
+            (setq deactivate-mark nil
+                  mark-active t))
+          (let ((this-command 'egaf-dom-next-line))
+            (egaf-dom--post-command)))))))
 
 (defvar-local egaf--dom-recenter-step 0
   "Cycle counter (`0' center, `1' top, `2' bottom) for `egaf-dom-recenter'.")
@@ -2295,7 +3255,6 @@ Delegates when:
       (if col-pos
           (with-current-buffer buf
             (egaf--dom-set-point buf col-pos)
-            (setf (egaf--dom-state-caret-visible st) t)
             (egaf-dom--post-command))
         (egaf-dom-step-line n)))))
 
@@ -2382,7 +3341,6 @@ Delegates when:
                    (egaf-scroll-to app sid next-sy nil)))))))
         (egaf--sync-scroll-coords app)
         (egaf--dom-rebind-virtual-and-live-runs app st)
-        (setf (egaf--dom-state-caret-visible st) t)
         (egaf-dom--sync-visuals app t)))))
 
 (defun egaf--dom-action-token-at (pos)
@@ -2451,7 +3409,9 @@ Delegates when:
         (when found
           (egaf--dom-set-point buf found)
           (when-let* ((st (egaf-app-dom app)))
-            (setf (egaf--dom-state-caret-visible st) t))
+            (when (egaf--dom-state-caret-visible st)
+              (setf (egaf--dom-state-pane-lock st)
+                    (egaf-dom-pane-at found buf))))
           (egaf-dom--post-command)
           found)))))
 
@@ -2542,7 +3502,9 @@ Delegates when:
     (when (and buf target-pos)
       (with-current-buffer buf
         (egaf--dom-set-point buf target-pos)
-        (setf (egaf--dom-state-caret-visible st) t)
+        (when (and st (egaf--dom-state-caret-visible st))
+          (setf (egaf--dom-state-pane-lock st)
+                (egaf-dom-pane-at target-pos buf)))
         (egaf-dom--post-command)
         (point)))))
 
@@ -2558,9 +3520,24 @@ Delegates when:
         (egaf--dom-set-point buf pt)
         (when st
           (egaf-dom--sync-point-selection-to-app app st pt))
-        (if-let* ((apos (egaf--dom-resolve-action-pos pt))
-                  (fn (get-text-property apos 'egaf-on-activate)))
-            (progn (funcall fn) t)
+        (if-let* ((apos (egaf--dom-resolve-action-pos pt st)))
+            (let ((fn (get-text-property apos 'egaf-on-activate)))
+              (cond
+               ((functionp fn)
+                (funcall fn)
+                t)
+               ((when-let* ((cid (get-text-property apos 'egaf-collection))
+                            (desc (and st (gethash cid (egaf--dom-state-collections st))))
+                            (col-act (or (plist-get desc :on-activate)
+                                         (plist-get desc :on-select))))
+                  (let ((egaf--current-app app))
+                    (funcall col-act
+                             (get-text-property apos 'egaf-object)
+                             (get-text-property apos 'egaf-item-id)
+                             (or (get-text-property apos 'egaf-item-index) 0)))
+                  t))
+               (t
+                (egaf-activate-focused app))))
           (egaf-activate-focused app))))))
 
 (defun egaf-dom-copy (&optional beg end)
@@ -2787,13 +3764,127 @@ Emacs text properties, with zero ugly inline ID tags in the buffer."
                  out)))))
     (nreverse out)))
 
-;;;; In-GUI Live `C-x C-q' Visual Edit Mode (`egaf-edit-mode')
+;;;; Read-Only `text' State Emulation Keymap & In-GUI `C-x C-q' Edit Mode
 
-(defvar-keymap egaf-edit-mode-map
-  :doc "Keymap active during in-GUI live `C-x C-q' visual editing."
-  "C-c C-c" #'egaf-dom-commit
-  "C-c C-k" #'egaf-dom-abort
-  "C-x C-q" #'egaf-dom-commit)
+(defvar egaf--dom-text-keymap
+  (let ((km (make-sparse-keymap)))
+    ;; Suppress app single-key printable `:shortcuts' (`1..8', `SPC', `n', `p',
+    ;; `c', `t', `g', `/', `[', `]', `=') while the read-only text cursor is on
+    ;; screen so 100% of keys behave like a native Emacs read-only text buffer.
+    (cl-loop for ch from 33 to 126 do
+             (define-key km (vector ch) #'ignore))
+    (cl-loop for ch from ?0 to ?9 do
+             (define-key km (vector ch) #'digit-argument))
+    (define-key km "-" #'negative-argument)
+    ;; Character, word, line & intra-pane boundary motion (with Shift-selection).
+    (dolist (k '("<left>" "C-b" "S-<left>" "C-S-b"))
+      (define-key km (kbd k) #'backward-char))
+    (dolist (k '("<right>" "C-f" "S-<right>" "C-S-f"))
+      (define-key km (kbd k) #'forward-char))
+    (dolist (k '("<up>" "C-p" "S-<up>" "C-S-p"))
+      (define-key km (kbd k) #'previous-line))
+    (dolist (k '("<down>" "C-n" "S-<down>" "C-S-n"))
+      (define-key km (kbd k) #'next-line))
+    (dolist (k '("M-b" "M-<left>" "M-S-b" "M-S-<left>"))
+      (define-key km (kbd k) #'backward-word))
+    (dolist (k '("M-f" "M-<right>" "M-S-f" "M-S-<right>"))
+      (define-key km (kbd k) #'forward-word))
+    (dolist (k '("C-a" "<home>" "S-<home>" "C-S-a"))
+      (define-key km (kbd k) #'move-beginning-of-line))
+    (dolist (k '("C-e" "<end>" "S-<end>" "C-S-e"))
+      (define-key km (kbd k) #'move-end-of-line))
+    (dolist (k '("M-<" "C-<home>" "M-S-<" "C-S-<home>"))
+      (define-key km (kbd k)
+                  (lambda ()
+                    (interactive "^")
+                    (when-let* ((app (egaf-buffer-app))
+                                (st (egaf-app-dom app))
+                                (buf (egaf-app-buffer app)))
+                      (let* ((pid (egaf--dom-state-pane-lock st))
+                             (seg (and pid (egaf--dom-pane-segment buf pid (point))))
+                             (target (if seg (car seg) (point-min)))
+                             (keep-mark mark-active))
+                        (egaf--dom-set-point buf target)
+                        (when keep-mark
+                          (setq deactivate-mark nil mark-active t)))))))
+    (dolist (k '("M->" "C-<end>" "M-S->" "C-S-<end>"))
+      (define-key km (kbd k)
+                  (lambda ()
+                    (interactive "^")
+                    (when-let* ((app (egaf-buffer-app))
+                                (st (egaf-app-dom app))
+                                (buf (egaf-app-buffer app)))
+                      (let* ((pid (egaf--dom-state-pane-lock st))
+                             (seg (and pid (egaf--dom-pane-segment buf pid (point))))
+                             (target (if seg (cdr seg) (point-max)))
+                             (keep-mark mark-active))
+                        (egaf--dom-set-point buf target)
+                        (when keep-mark
+                          (setq deactivate-mark nil mark-active t)))))))
+    ;; Viewport paging, recentering, selection & clipboard within locked pane.
+    (dolist (k '("C-v" "<next>" "SPC"))
+      (define-key km (kbd k) #'egaf-dom-scroll-up))
+    (dolist (k '("M-v" "<prior>" "S-SPC" "DEL" "<backspace>"))
+      (define-key km (kbd k) #'egaf-dom-scroll-down))
+    (define-key km (kbd "C-l") #'egaf-dom-recenter)
+    (define-key km (kbd "C-SPC") #'set-mark-command)
+    (define-key km (kbd "C-@") #'set-mark-command)
+    (define-key km (kbd "C-x C-x") #'exchange-point-and-mark)
+    (dolist (k '("C-x h" "s-a"))
+      (define-key km (kbd k)
+                  (lambda ()
+                    (interactive)
+                    (when-let* ((app (egaf-buffer-app))
+                                (st (egaf-app-dom app))
+                                (buf (egaf-app-buffer app)))
+                      (let* ((pid (or (egaf--dom-state-pane-lock st)
+                                      (egaf-dom-pane-at (point) buf)))
+                             (seg (and pid (egaf--dom-pane-segment buf pid (point))))
+                             (pbeg (if seg (car seg) (point-min)))
+                             (pend (if seg (cdr seg) (point-max))))
+                        (push-mark pend t t)
+                        (egaf--dom-set-point buf pbeg)
+                        (setq deactivate-mark nil
+                              mark-active t))))))
+    (dolist (k '("M-w" "s-c"))
+      (define-key km (kbd k) #'egaf-dom-copy))
+    (dolist (k '("RET" "<return>"))
+      (define-key km (kbd k) #'egaf-dom-activate-at-point))
+    (define-key km (kbd "C-c v") #'egaf-dom-toggle-caret)
+    (define-key km (kbd "C-x C-q") #'egaf-dom-toggle-edit)
+    (dolist (k '("<escape>" "q"))
+      (define-key km (kbd k)
+                  (lambda ()
+                    (interactive)
+                    (when egaf--buffer-app
+                      (egaf-dismiss-or-escape egaf--buffer-app)))))
+    (define-key km (kbd "C-g")
+                (lambda ()
+                  (interactive)
+                  (unless (and egaf--buffer-app
+                               (egaf-dismiss-or-escape egaf--buffer-app))
+                    (keyboard-quit))))
+    km)
+  "Emulation keymap active exclusively while EGAF is in read-only `text' state.")
+
+(defvar egaf-edit-mode-map
+  (let ((km (make-sparse-keymap)))
+    ;; Bind printable ASCII and `self-insert-command' above `special-mode' and
+    ;; app `:shortcuts' so live `C-x C-q' buffer typing never triggers shortcuts.
+    (cl-loop for ch from 32 to 126 do
+             (define-key km (vector ch) #'self-insert-command))
+    (define-key km [remap self-insert-command] #'self-insert-command)
+    (define-key km (kbd "DEL") #'delete-backward-char)
+    (define-key km (kbd "<backspace>") #'delete-backward-char)
+    (define-key km (kbd "RET") #'newline)
+    (define-key km (kbd "<return>") #'newline)
+    (define-key km (kbd "C-y") #'yank)
+    (define-key km (kbd "M-w") #'kill-ring-save)
+    (define-key km (kbd "C-c C-c") #'egaf-dom-commit)
+    (define-key km (kbd "C-c C-k") #'egaf-dom-abort)
+    (define-key km (kbd "C-x C-q") #'egaf-dom-commit)
+    km)
+  "Keymap active during in-GUI live `C-x C-q' visual editing.")
 
 (define-minor-mode egaf-edit-mode
   "In-GUI live visual editing mode for EGAF Spatial Buffers (`C-x C-q').
@@ -2880,8 +3971,8 @@ deletions, reordering, yanks, and `C-/' undo directly onto the GPU scene."
                             (setq off (length lstr))))))))
                 (forward-line 1))))
           ;; Deduplicate & sort spans
-          (setf (egaf--dom-state-span-vec st)
-                (vconcat (sort spans (lambda (a b) (< (aref a 0) (aref b 0)))))))))))
+          (egaf--dom-set-spans
+           st (vconcat (sort spans (lambda (a b) (< (aref a 0) (aref b 0)))))))))))
 
 (defun egaf-dom--after-change (&optional _beg _end _old-len)
   "Stream buffer edits in `egaf-edit-mode' directly onto the 60 FPS GPU view."
@@ -2937,7 +4028,9 @@ deletions, reordering, yanks, and `C-/' undo directly onto the GPU scene."
     (when (markerp (plist-get ec :end)) (set-marker (plist-get ec :end) nil)))
   (setf (egaf--dom-state-edit-fields st) nil
         (egaf--dom-state-edit-cols st) nil
-        (egaf--dom-state-editing st) nil)
+        (egaf--dom-state-editing st) nil
+        (egaf--dom-state-caret-visible st) nil
+        (egaf--dom-state-pane-lock st) nil)
   (when (buffer-live-p buf)
     (with-current-buffer buf
       (remove-hook 'after-change-functions #'egaf-dom--after-change t)

@@ -3,8 +3,8 @@
 ;; Copyright (C) 2026 ETAF contributors
 
 ;; Author: ETAF contributors
-;; Version: 0.8.27
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.23") (egaf "0.1.17"))
+;; Version: 0.8.28
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.24") (egaf "0.1.18"))
 ;; Keywords: hypermedia, web, tools
 ;; URL: https://github.com/emacs-gfx/egfx-browser
 
@@ -156,7 +156,7 @@
 ;; Chrome rendering engine (`egaf' 120 FPS GPU fluid shell on GUI, or `text' fallback).
 ;;
 ;; Variable: egfx-browser-ui-scale
-;; Per-browser UI scale override (`inherit' default follows `egaf-ui-scale', `auto', multiplier, or `(:fixed . N)').
+;; Per-browser UI scale override (`inherit' default follows `egaf-scale', `auto', multiplier, or `(:fixed . N)').
 ;;
 ;; Variable: egfx-browser-topbar-height
 ;; Height of the single-row top bar (`auto' default, lines int, em/ratio float, `(dp . N)', `(px . N)', or nil).

@@ -23,7 +23,7 @@
 (require 'egaf-layout)
 (require 'egaf-runtime)
 (require 'egaf-headless)
-(require 'egaf-widgets)
+(require 'egaf-ui)
 (require 'egaf-emacs)
 
 ;;;; Reusable User-Land `egaf-defstyle' Stylesheets (L2 Proof!)
@@ -233,11 +233,11 @@
           :direction 'row :gap 8.0 :align 'center :justify 'center
           :radius 12.0 :cursor 'hand :focusable t
           :bg (if boost
-                  '(:linear 135 "#10b981" "#0ea5e9")
-                '(:linear 135 "#38bdf8" "#6366f1"))
+                  '(:linear 135 "#6366f1" "#ec4899")
+                '(:linear 135 "#3b82f6" "#6366f1"))
           :border-top '(1.0 "#ffffff66")
           :shadow (list (list :x 0.0 :y 8.0 :blur 24.0
-                              :color (if boost "#10b98166" "#38bdf866")))
+                              :color (if boost "#ec489966" "#3b82f666")))
           :transition '(:transform 0.12)
           :hover '(:transform (:ty -2.0 :scale 1.02))
           :active '(:transform (:ty 1.0 :scale 0.97))
@@ -259,9 +259,9 @@
             (egaf-text "Retained SDF + Vector `<svg viewBox>' Area Curve"
                        :size 14.0 :weight 'bold :color "#f8fafc"))
           (egaf-box :no-stretch t :padding '(3 10) :radius 999.0
-                    :bg "#064e3b88" :border '(1.0 "#10b98166")
+                    :bg "#1e293bcc" :border '(1.0 "#38bdf855")
             (egaf-text (if boost "120 Hz · 0.18 ms" "60 Hz · 0.31 ms")
-                       :size 11.0 :font "Menlo" :color "#6ee7b7" :ellipsis nil)))
+                       :size 11.0 :font "Menlo" :color "#93c5fd" :ellipsis nil)))
         (egaf-vector
          :key 'aur-vec :width 'fill :height 108.0 :view-box '(300 90)
          '(:line :x1 0 :y1 22 :x2 300 :y2 22 :stroke "#1e293b" :line-width 1.0)
@@ -485,7 +485,7 @@
          (bars (if vinyl '(32 68 48 86 58 92 40 74) '(54 24 76 42 88 30 64 50))))
     (egaf-scroll
      :key 'sc-bento :scroll-id 'sc-bento :flex 1.0 :width 'fill
-     :bg (if acid "#d9f99d" "#f4efe4")
+     :bg (if acid "#fef3c7" "#f4efe4")
      (egaf-vstack
       :width 'fill :max-width 1040.0 :margin '(0 auto) :padding '(30 32 46 32) :gap 20.0
       ;; Asymmetric 3-Column Bento Grid (`col-span 2` & `row-span 2`!)
@@ -521,7 +521,7 @@
              (let ((act (plist-get st :active))
                    (hov (plist-get st :hovered)))
                (egaf-box :padding '(10 20) :direction 'row :gap 8.0 :align 'center
-                         :bg (if hov "#22c55e" "#86efac")
+                         :bg (if hov "#38bdf8" "#7dd3fc")
                          :border '(2.5 "#09090b")
                          :radius 999.0
                          :shadow (if act
@@ -574,15 +574,15 @@
         :radius '(24.0 8.0 24.0 8.0)
         :bg "#ffffff" :justify 'between :gap 12.0
         (egaf-vstack :gap 6.0
-          (egaf-box :no-stretch t :padding '(3 9) :bg "#86efac"
+          (egaf-box :no-stretch t :padding '(3 9) :bg "#bae6fd"
                     :border '(1.5 "#09090b")
             (egaf-text "HEADLESS PRIMITIVE" :size 10.0 :weight 'bold :font "Menlo"
                        :color "#09090b" :ellipsis nil))
           (egaf-text "Custom Mechanical Switch" :size 16.0 :weight 'bold :color "#09090b")
-          (egaf-text "Zero `egaf-toggle` code — custom markup driven by `egaf-headless-switch`."
+          (egaf-text "Zero `egaf-ui-toggle` code — custom markup driven by `egaf-headless-switch`."
                      :size 12.0 :color "#3f3f46" :wrap t))
         (egaf-hstack :width 'fill :justify 'between :align 'center
-          (egaf-text (if acid "ACID LIME CANVAS" "WARM PAPER CANVAS")
+          (egaf-text (if acid "WARM AMBER CANVAS" "WARM PAPER CANVAS")
                      :size 11.0 :weight 'bold :font "Menlo" :color "#09090b")
           (egaf-headless-switch
            :key 'acid-sw :checked acid
@@ -593,7 +593,7 @@
                    (act (plist-get st :active)))
                (egaf-box
                 :width 66.0 :height 34.0 :padding 3.0 :direction 'row :align 'center
-                :bg (if on "#86efac" "#e4e4e7")
+                :bg (if on "#7dd3fc" "#e4e4e7")
                 :border '(2.5 "#09090b")
                 :shadow (if act
                             '((:x 1.0 :y 1.0 :blur 0.0 :color "#09090b"))
@@ -630,38 +630,38 @@
                                             (t "LIVE"))))))
     (egaf-box
      :key 'cockpit-root :flex 1.0 :width 'fill :height 'fill :bg "#070b10"
-     (egaf-split-pane
+     (egaf-ui-split-pane
       ;; Left Pane: Dense Emacs Command Deck & Live Sparkline Monitor
       (egaf-vstack
        :width 'fill :height 'fill :padding 14.0 :gap 12.0 :bg "#0a1017"
        (egaf-hstack :width 'fill :justify 'between :align 'center
-         (egaf-text "EMACS WORKBENCH" :size 11.0 :weight 'bold :font "Menlo" :color "#10b981")
+         (egaf-text "EMACS WORKBENCH" :size 11.0 :weight 'bold :font "Menlo" :color "#4c8dff")
          (egaf-text "DRAG BORDER ->" :size 10.0 :font "Menlo" :color "#64748b"))
        (egaf-box :width 'fill :padding 12.0 :gap 8.0 :bg "#0d1520"
                  :border '(1.0 "#1e293b") :radius 4.0
          (egaf-text "LIVE COMMAND BRIDGES" :size 10.0 :weight 'bold :font "Menlo" :color "#94a3b8")
          (egaf-vstack :width 'fill :gap 6.0
-           (egaf-button "Toggle GPU Workspace Sidebar" :variant 'primary :size 'sm
-                        :width 'fill :icon 'sidebar
-                        :on-click (lambda (_ev) (egaf-workspace-sidebar)))
-           (egaf-command-button #'find-file :label "Find File" :size 'sm :width 'fill :icon 'folder)
-           (egaf-command-button #'switch-to-buffer :label "Switch Buffer" :size 'sm :width 'fill :icon 'list)
-           (egaf-command-button #'describe-function :label "Describe Function" :size 'sm :width 'fill :icon 'info)))
+           (egaf-ui-button "Toggle GPU Workspace Sidebar" :variant 'primary :size 'sm
+                           :width 'fill :icon 'sidebar
+                           :on-click (lambda (_ev) (egaf-workspace-sidebar)))
+           (egaf-ui-command-button #'find-file :label "Find File" :size 'sm :width 'fill :icon 'folder)
+           (egaf-ui-command-button #'switch-to-buffer :label "Switch Buffer" :size 'sm :width 'fill :icon 'list)
+           (egaf-ui-command-button #'describe-function :label "Describe Function" :size 'sm :width 'fill :icon 'info)))
        (egaf-box :width 'fill :padding 12.0 :gap 8.0 :bg "#0d1520"
                  :border '(1.0 "#1e293b") :radius 4.0
          (egaf-hstack :width 'fill :justify 'between
            (egaf-text "GC & SCENE DELTA" :size 10.0 :weight 'bold :font "Menlo" :color "#94a3b8")
            (egaf-text (format "%d ops" (or (plist-get (egaf-app-stats app) :last-ops) 0))
-                      :size 10.5 :font "Menlo" :color "#34d399"))
+                      :size 10.5 :font "Menlo" :color "#60a5fa"))
          (egaf-vector :width 'fill :height 58.0 :view-box '(200 50)
            '(:polyline :points ((0 42) (25 36) (50 39) (75 20) (100 28) (125 16) (150 24) (175 12) (200 18))
-             :stroke "#10b981" :line-width 1.8 :fill-under "#10b98122")))
+             :stroke "#4c8dff" :line-width 1.8 :fill-under "#4c8dff22")))
        (egaf-spacer)
-       (egaf-box :width 'fill :padding 10.0 :bg "#071a14" :border '(1.0 "#065f46") :radius 4.0
+       (egaf-box :width 'fill :padding 10.0 :bg "#0d1524" :border '(1.0 "#1e3a5f") :radius 4.0
          (egaf-text "Tip: Drag the vertical splitter handle! Click the table and press j / k to move rows via focus-scoped Emacs :keymap."
-                    :size 11.0 :line-height 1.45 :color "#a7f3d0" :wrap t)))
+                    :size 11.0 :line-height 1.45 :color "#bfdbfe" :wrap t)))
 
-      ;; Right Pane: Live In-Canvas Filter + Sticky-Header Data Table (`egaf-table')
+      ;; Right Pane: Live In-Canvas Filter + Sticky-Header Data Table (`egaf-ui-table')
       (egaf-vstack
        :width 'fill :height 'fill :padding 16.0 :gap 12.0 :bg "#070b10"
        (egaf-hstack :width 'fill :justify 'between :align 'center :gap 12.0
@@ -671,12 +671,12 @@
            (egaf-text (format "%d active buffers · Sticky header + scoped j/k/RET keymap"
                               (length rows))
                       :size 11.0 :font "Menlo" :color "#64748b"))
-         (egaf-search-bar
+         (egaf-ui-search-bar
           (egaf-get app :cockpit-filter "")
           :key 'cockpit-q :id 'cockpit-search :width 250.0 :height 32.0
           :placeholder "Filter buffers in-canvas…"
           :on-change (lambda (txt) (egaf-set app :cockpit-filter txt))))
-       (egaf-table
+       (egaf-ui-table
         :key 'buf-table :id 'cockpit-table :height 470.0
         :columns '((:key :name   :title "BUFFER NAME" :width (:fr 1.8) :mono t)
                    (:key :mode   :title "MAJOR MODE"  :width (:fr 1.3) :mono t)
@@ -763,27 +763,27 @@
                              (egaf-set app :ctx-open t)))
         (egaf-text "In-Canvas Text Editor, Unclipped Portals & Compact Switches"
                    :size 13.0 :weight 'bold :color "#f8fafc")
-        (egaf-input app :workspace-title
-                    :key 'lab-inp :id 'lab-title-input
-                    :label "Project Title (type directly in-canvas; supports drag-select, C-a, C-k, C-y)"
-                    :placeholder "Type title in GPU canvas…")
+        (egaf-ui-input app :workspace-title
+                       :key 'lab-inp :id 'lab-title-input
+                       :label "Project Title (type directly in-canvas; supports drag-select, C-a, C-k, C-y)"
+                       :placeholder "Type title in GPU canvas…")
         (egaf-hstack :gap 10.0 :align 'center :wrap t
-          (egaf-dropdown
+          (egaf-ui-dropdown
            :key 'backend-dd :id 'backend-dd :width 196.0
            :value backend
            :items '((metal  "Metal (macOS)"      "CAMetalLayer + CoreText")
                     (d3d11  "Direct3D 11 (Win)"  "DXGI Flip + DirectWrite")
                     (vulkan "Vulkan (Linux)"     "WSI + Pango/Cairo"))
            :on-change (lambda (v) (egaf-set app :lab-backend v)))
-          (egaf-button "Focus-Trap Modal (m)" :variant 'secondary :size 'sm
-                       :on-click (lambda (_ev) (egaf-set app :modal-open t)))
+          (egaf-ui-button "Focus-Trap Modal (m)" :variant 'secondary :size 'sm
+                          :on-click (lambda (_ev) (egaf-set app :modal-open t)))
           (egaf-text "Right-click card for Portal menu"
                      :size 11.0 :color "#64748b"))
         (egaf-hstack :gap 18.0 :align 'center
-          (egaf-toggle tog-a :key 'lab-tog :id 'tog-motion :label "60fps Transitions"
-                       :on-change (lambda (v) (egaf-set app :tog-motion v)))
-          (egaf-checkbox chk-a :key 'lab-chk :label "Emacs Keymap Bubble"
-                         :on-change (lambda (v) (egaf-set app :chk-ime v))))))
+          (egaf-ui-toggle tog-a :key 'lab-tog :id 'tog-motion :label "60fps Transitions"
+                          :on-change (lambda (v) (egaf-set app :tog-motion v)))
+          (egaf-ui-checkbox chk-a :key 'lab-chk :label "Emacs Keymap Bubble"
+                            :on-change (lambda (v) (egaf-set app :chk-ime v))))))
 
       ;; 3. 10,000-Row Virtualizer Benchmark
       (egaf-vstack :width 'fill :gap 8.0
@@ -791,11 +791,11 @@
           (egaf-text "L4 10,000-Row Windowed Virtualizer — O(1) GPU Group Transform Scroll"
                      :size 13.0 :weight 'bold :color "#f8fafc")
           (egaf-hstack :gap 8.0
-            (egaf-button "Top" :size 'sm :variant 'ghost
-                         :on-click (lambda (_ev) (egaf-scroll-to app 'lab-vlist 0.0 t)))
-            (egaf-button "Row 5,000" :size 'sm :variant 'secondary
-                         :on-click (lambda (_ev) (egaf-scroll-to app 'lab-vlist (* 4999 36.0) t)))))
-        (egaf-virtual-list
+            (egaf-ui-button "Top" :size 'sm :variant 'ghost
+                            :on-click (lambda (_ev) (egaf-scroll-to app 'lab-vlist 0.0 t)))
+            (egaf-ui-button "Row 5,000" :size 'sm :variant 'secondary
+                            :on-click (lambda (_ev) (egaf-scroll-to app 'lab-vlist (* 4999 36.0) t)))))
+        (egaf-ui-virtual-list
          app vitems :scroll-id 'lab-vlist :height 220.0 :item-height 36.0
          :style st
          :render-item
@@ -815,7 +815,7 @@
   '((aurora     "1 · Aurora Glass"     "#38bdf8")
     (chronicle  "2 · Editorial Paper"  "#e07a5f")
     (bento      "3 · Neo-Brutalist"    "#facc15")
-    (cockpit    "4 · Quant & IDE"      "#10b981")
+    (cockpit    "4 · Quant & IDE"      "#4c8dff")
     (primitives "5 · Primitives Lab"   "#a78bfa"))
   "Five structurally distinct worlds showcased in `egaf-gallery'.")
 
@@ -901,7 +901,7 @@
         (_           (egaf--render-world-aurora app))))
 
      ;; Global Focus-Trapped Portal Modal
-     (egaf-modal
+     (egaf-ui-modal
       modal-open
       :title "Focus-Trapped Portal Dialog"
       :subtitle "Press TAB inside this dialog — focus stays trapped inside until closed."
@@ -911,19 +911,19 @@
                "Hoisted via `egaf-portal' above all clips, transforms, and scroll containers with automatic focus restoration."
                :size 12.5 :color "#cbd5e1" :wrap t)
               (egaf-hstack :gap 8.0
-                (egaf-badge "L0 4-Corner SDF" :variant 'accent)
-                (egaf-badge "L2 Transitions" :variant 'success)
-                (egaf-badge "L4 Headless" :variant 'warning)))
+                (egaf-ui-badge "L0 4-Corner SDF" :variant 'accent)
+                (egaf-ui-badge "L2 Transitions" :variant 'success)
+                (egaf-ui-badge "L4 Headless" :variant 'warning)))
       :footer (list
-               (egaf-button "Cancel" :key 'm-cancel :variant 'ghost
-                            :on-click (lambda (_ev) (egaf-set app :modal-open nil)))
-               (egaf-button "Confirm" :key 'm-ok :variant 'cta
-                            :on-click (lambda (_ev)
-                                        (egaf-set app :modal-open nil)
-                                        (egaf--gallery-show-toast app "Portal dialog confirmed" 'success)))))
+               (egaf-ui-button "Cancel" :key 'm-cancel :variant 'ghost
+                               :on-click (lambda (_ev) (egaf-set app :modal-open nil)))
+               (egaf-ui-button "Confirm" :key 'm-ok :variant 'cta
+                               :on-click (lambda (_ev)
+                                           (egaf-set app :modal-open nil)
+                                           (egaf--gallery-show-toast app "Portal dialog confirmed" 'success)))))
 
      ;; Right-Click Portal Context Menu
-     (egaf-context-menu
+     (egaf-ui-context-menu
       ctx-open (egaf-get app :ctx-x 300.0) (egaf-get app :ctx-y 300.0)
       (list (list "Jump to Aurora Glass"
                   (lambda (_ev) (egaf-set app :world 'aurora)) :icon 'sparkles)
@@ -938,8 +938,8 @@
       :on-close (lambda () (egaf-set app :ctx-open nil)))
 
      ;; Floating Toast
-     (egaf-toast toast-vis toast-msg :variant toast-var
-                 :on-dismiss (lambda () (egaf-set app :toast-visible nil))))))
+     (egaf-ui-toast toast-vis toast-msg :variant toast-var
+                    :on-dismiss (lambda () (egaf-set app :toast-visible nil))))))
 
 (defvar-keymap egaf--gallery-mode-map
   :doc "Keymap for `egaf--gallery-mode'."
@@ -965,6 +965,7 @@
 (defun egaf-gallery ()
   "Open EGAF Studio showcasing 5 Web-class visual worlds and L0-L4 primitives."
   (interactive)
+  (egaf--gallery-vlist-items)
   (let* ((buf (get-buffer-create "*egaf-gallery*"))
          (win (progn (pop-to-buffer-same-window buf) (selected-window))))
     (with-current-buffer buf

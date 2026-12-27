@@ -622,7 +622,7 @@
         (egaf-popup-finish (evoke-session-popup session) val))
        (t
         (when-let* ((app (evoke--session-app session)))
-          (egaf-notify app "No match" :variant 'warning :duration 1.2))))))
+          (egaf-ui-notify app "No match" :variant 'warning :duration 1.2))))))
    ;; Standard `'act' outcome runs primary action on selected item.
    (t
     (evoke-history-push (or (evoke-session-profile session)
@@ -679,7 +679,7 @@
           ('stay
            (setf (evoke-session-action-menu-p session) nil)
            (when-let* ((app (evoke--session-app session)))
-             (egaf-notify app (format "%s (%d)"
+             (egaf-ui-notify app (format "%s (%d)"
                                       (evoke--action-def-label action)
                                       (length targets))
                           :variant 'info :duration 1.6))

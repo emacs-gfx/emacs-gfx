@@ -112,7 +112,7 @@
                                        mon-seg-main-emacs))))
                         (should (equal cur-rects base-rects))))))
 
-                ;; 2. Hover-move across CPU `egaf-chart' -> component-isolated scrub.
+                ;; 2. Hover-move across CPU `egaf-ui-chart' -> component-isolated scrub.
                 (let ((gr (egaf-layout-rect app 'mon-graph-cpu))
                       (renders-before (plist-get (egaf-app-stats app) :renders)))
                   (should gr)
@@ -133,7 +133,7 @@
                 (should (egaf-dispatch-key app "C-k"))
                 (should (equal (egaf-get app :query) ""))
 
-                ;; Click `Memory' column header -> `egaf-data-table' sorts internally.
+                ;; Click `Memory' column header -> `egaf-ui-data-table' sorts internally.
                 (let ((mr (egaf-layout-rect app 'mon-sort-mem)))
                   (should mr)
                   (let ((cx (+ (nth 0 mr) 10.0)) (cy (+ (nth 1 mr) 8.0)))
@@ -163,7 +163,7 @@
                     (funcall cap-drag (list :type 'drag-end :x (- hx 80.0) :y hy))))
                 (egaf-set app :inspector-open nil)
 
-                ;; 5. Right-click process row -> `egaf-popup-menu'; `egaf-confirm' + `ESC`.
+                ;; 5. Right-click process row -> `egaf-ui-popup-menu'; `egaf-ui-confirm' + `ESC`.
                 (let ((tr (egaf-layout-rect app 'mon-proc-table)))
                   (funcall cap-down (list :type 'pointer-down :button 'right
                                           :x (+ (nth 0 tr) 40.0)
@@ -174,7 +174,7 @@
                 (should (> (plist-get (egaf-app-stats app) :portal-count) 0))
                 (should (egaf-dismiss-or-escape app))
 
-                (egaf-confirm app :title "Quit sample-worker?" :danger t)
+                (egaf-ui-confirm app :title "Quit sample-worker?" :danger t)
                 (should (eq (plist-get (egaf-app-stats app) :focus-trap) t))
                 (should (egaf-dismiss-or-escape app))
                 (should-not (plist-get (egaf-app-stats app) :focus-trap))

@@ -23,21 +23,21 @@ EGAF establishes an architectural isomorphism between modern 2D desktop graphics
 - **L0 — Hardware 2D Paint & Vector Substrate**: Solid, linear-gradient, and radial-gradient fills, independent 4-corner radii and 4-side borders, outer `:ring`, multi-layer `:shadow`, GPU `:transform`, `<svg viewBox>` / pixel-exact `egaf-vector`, and `:draw` procedural rendering.
 - **L1 — 2D Grid Layout & Elastic Virtualization**: Algebraic units (`px`, `:pct`, `:vw`, `:vh`, `fill`, `auto`, `:calc`), Flexbox (`row`/`column`/wrap), 2D CSS Track Grid (`:cols` with `:fr`, `:minmax`, `:col-span`, `:row-span`), layout-time elastic scroll virtualization (`:virtual-items`), multi-span `egaf-rich-text`, `sticky` / `egaf-portal`, and subtree memoization.
 - **L2 — ECSS Cascade, OKLCH Host Theme & Physics Motion**: Selector specificity cascade (`egaf-stylesheet`), reusable styles (`egaf-defstyle`), design variables (`egaf-vars`), automatic WCAG AA OKLCH host-face palette synthesis (`:theme 'emacs` default), pseudo-states (`:hover`, `:active`, `:focus`, `:selected`), `:container` queries, and demand-driven 60/120 FPS `egaf-spring` / `egaf-transition`.
-- **L3 — Reactive State, Non-Blocking Async & Canvas Editor**: Fine-grained `egaf-ref`, `egaf-computed`, `egaf-watch`, `egaf-batch`, `egaf-store-create`, non-blocking `egaf-process-run`, component-scoped `egaf-defcomponent` (`egaf-use-signal`, visibility-paused `egaf-use-poll`), two-way `:bind`, `egaf-defapp`, skin-agnostic overlay slots (`egaf-overlay-set`), and GPU-rendered `egaf-editable` / `egaf-textarea` with native OS IME.
-- **L4 — Adaptive Desktop Widgets & Emacs Ecosystem Isomorphism**: Responsive `egaf-toolbar` (`:breakpoint`), `egaf-segmented`, virtualized `egaf-data-table` (sorting, filtering, `:tree-parent` hierarchies, `:hide-below` responsive columns), `egaf-chart`, `egaf-notify`, `egaf-confirm`, `egaf-popup-menu`, `egaf-mount-sidebar`, and bidirectional Emacs bridges (`egaf-dom`, `egaf-emacs`).
+- **L3 — Reactive State, Non-Blocking Async & Canvas Editor**: Fine-grained `egaf-ref`, `egaf-computed`, `egaf-watch`, `egaf-batch`, `egaf-store-create`, non-blocking `egaf-process-run`, component-scoped `egaf-defcomponent` (`egaf-use-signal`, visibility-paused `egaf-use-poll`), two-way `:bind`, `egaf-defapp`, skin-agnostic overlay slots (`egaf-overlay-set`), and GPU-rendered `egaf-editable` / `egaf-ui-textarea` with native OS IME.
+- **L4 — Adaptive Desktop Widgets & Emacs Ecosystem Isomorphism**: Responsive `egaf-ui-toolbar` (`:breakpoint`), `egaf-ui-segmented`, virtualized `egaf-ui-data-table` (sorting, filtering, `:tree-parent` hierarchies, `:hide-below` responsive columns), `egaf-ui-chart`, `egaf-ui-notify`, `egaf-ui-confirm`, `egaf-ui-popup-menu`, `egaf-mount-sidebar`, and bidirectional Emacs bridges (`egaf-dom`, `egaf-emacs`).
 
 ## 2. Two Core Emacs Fusion Pillars
 
 ### 1. Spatial Text-Canvas Isomorphism (`egaf-dom`)
 Maintains an `O(log N)` bidirectional sub-pixel mapping between 2D GPU glyph geometry (including unclipped off-screen rows in virtualized collections) and Emacs's four C-kernel primitives (`Buffer Text`, `point`, `region`, `overlays`), unlocking four universal zero-adapter capability classes:
-- **Spatial Cursor Motion & Viewport Alignment**: Native motion, paging, mark selection, and mouse text drag traverse the 2D GPU text stream directly, scrolling off-screen virtual rows into view in `< 1 ms`;
+- **Four-State Pane-Locked Cursor & Viewport Alignment**: Opens in cursorless `navigation` mode so single-key app `:shortcuts` and table navigation work conflict-free; clicking pure text, dragging text, `C-SPC`, `C-s`, or `C-c v` (`egaf-dom-toggle-caret`) enters pane-locked `text` mode (`egaf-interaction-state`) where native Emacs motion, `digit-argument`, `C-x h`, and mouse drag stay strictly inside the active pane (`ESC` / `C-g` or blank/control click dismisses) while scrolling off-screen virtual rows into view in `< 1 ms`;
 - **Full-Text Search & Live Overlay Composition**: `isearch`, `swiper`, `consult-line`, `avy`, `ace-window`, `symbol-overlay`, and `iedit` composite highlight capsules, active regions, and jump badges straight onto the 120 FPS GPU surface;
 - **Bimodal Structured Clipboard**: `M-w` copies human-readable text together with typed `'egaf-object` domain plists; `C-y` yanks structured entities seamlessly across queues, playlists, and editable lists;
 - **In-GUI Live Buffer Reconciliation (`C-x C-q`)**: `egaf-edit-mode` keeps the live GPU canvas visible while standard buffer editing commands (`flush-lines`, `sort-lines`, `C-/` undo) preview changes live on screen, reconciling back to domain state on `C-c C-c` (or rolling back on `C-c C-k`).
 
 ### 2. View-Decoupled Headless Programmability (`egaf-emacs`)
 - **Headless Service Lifecycle**: Run any app without a window (`egaf-app-ensure`), read structured state (`egaf-app-query`), trigger commands (`egaf-app-call`), and open or close the GPU view at any time with zero state loss;
-- **Unified Command & Bookmark Surfaces**: App actions and user extensions registered in `init.el` (`egaf-register-action`, `egaf-register-query`) populate `C-c C-a` (`egaf-app-execute-action`) and Magit-style `?` `transient` panels (`egaf-define-transient`) automatically, alongside native `bookmark.el` state persistence (`C-x r m`).
+- **Unified Command & Bookmark Surfaces**: App actions and user extensions registered in `init.el` (`egaf-register-action`, `egaf-register-query`) populate `C-c C-a` (`egaf-app-execute-action`) and centered EGAF GPU `?` command & shortcut panels (`egaf-ui-define-transient`) automatically, alongside native `bookmark.el` state persistence (`C-x r m`).
 
 ## 3. Production Application Matrix
 
@@ -96,13 +96,13 @@ make -C egfx/native
   (lambda (app st vw _vh)
     (let ((tab (egaf-get app :tab 'all)))
       (egaf-vstack :width 'fill :height 'fill :bg (egaf-style-get st :bg)
-        (egaf-toolbar
+        (egaf-ui-toolbar
          :breakpoint 760.0
-         :center (egaf-segmented '((all "All") (core "Core") (ui "UI"))
+         :center (egaf-ui-segmented '((all "All") (core "Core") (ui "UI"))
                                  :bind :tab :item-width 68.0)
-         :right (egaf-search-bar :bind :query :input-id 'tasks-search
+         :right (egaf-ui-search-bar :bind :query :input-id 'tasks-search
                                  :width (if (< vw 560.0) 132.0 176.0)))
-        (egaf-data-table
+        (egaf-ui-data-table
          :key 'tbl :flex 1.0
          :row-id :id :bind :selected :filter :query :sort-by :ms
          :where (unless (eq tab 'all)

@@ -73,8 +73,8 @@
     :ui-checkbox-enabled-fg "#252A2E"
     :ui-checkbox-disabled-fg "#6B7280"
     :ui-table-border "#687386"
-    :ui-table-selected-fg "#2F6B43"
-    :ui-table-selected-bg "#DCEBDD"
+    :ui-table-selected-fg "#1F4FB0"
+    :ui-table-selected-bg "#DCE7FA"
     :ui-data-grid-error-fg "#FF6B6B"
     :ui-pagination-muted-fg "#526174"
     :ui-panel-fg "#252A2E"
@@ -715,13 +715,60 @@ theme faces become comfortable accents that still pass MIN-RATIO over SURFACE."
            (>= r (* 0.85 g))
            (> (- (min r g) b) 0.16)))))
 
+(defun egaf-host-theme--disallowed-ui-accent-p (hex)
+  "Return non-nil when HEX is achromatic or falls in yellow/green/teal hues.
+Prevents Emacs syntax faces (`#84ffff', `#22c55e', `#a7c080', `#fff59d', etc.)
+from turning EGAF primary buttons, selection pills, or headers swampy green."
+  (let ((norm (egaf-host-theme--hex hex)))
+    (or (not norm)
+        (when-let* ((ch (egaf--color-channels norm)))
+          (let* ((r (/ (nth 0 ch) 255.0))
+                 (g (/ (nth 1 ch) 255.0))
+                 (b (/ (nth 2 ch) 255.0))
+                 (hsl (color-rgb-to-hsl r g b))
+                 (h (nth 0 hsl))
+                 (s (nth 1 hsl)))
+            (or (< s 0.18)
+                (and (>= h 0.105) (<= h 0.536))))))))
+
+(defun egaf-host-theme--pick-accent-seed (frame dark-p)
+  "Pick a clean UI accent color from FRAME, rejecting green/teal/yellow faces."
+  (let ((cands (list (egaf-host-theme--face 'link :foreground frame)
+                     (egaf-host-theme--face 'button :foreground frame))))
+    (or (cl-find-if-not #'egaf-host-theme--disallowed-ui-accent-p cands)
+        (if dark-p "#4C8DFF" "#2563EB"))))
+
+(defvar egaf-host-theme--solid-btn-cache (make-hash-table :test #'equal :size 64)
+  "Bounded cache for `egaf-host-theme--solid-button-bg'.")
+
+(defun egaf-host-theme--solid-button-bg (accent dark-p)
+  "Derive a calm, rich solid button fill from ACCENT guaranteeing `#FFFFFF' fg."
+  (let ((ckey (cons accent (and dark-p t))))
+    (or (gethash ckey egaf-host-theme--solid-btn-cache)
+        (let* ((hex (or (egaf-host-theme--hex accent) "#2563EB"))
+               (ok (egaf-host-theme--hex-to-oklch hex))
+               (stepped (if ok
+                            (cl-destructuring-bind (L C H) ok
+                              (egaf-host-theme--oklch-to-hex
+                               (min L (if dark-p 0.56 0.54))
+                               (min (max C 0.12) 0.18)
+                               H))
+                          hex))
+               (res (if (>= (egaf-color-contrast "#FFFFFF" stepped) 4.5)
+                        stepped
+                      (egaf-color-legible stepped "#FFFFFF" 4.5))))
+          (when (> (hash-table-count egaf-host-theme--solid-btn-cache) 512)
+            (clrhash egaf-host-theme--solid-btn-cache))
+          (puthash ckey res egaf-host-theme--solid-btn-cache)))))
+
 (defun egaf-host-theme--pick-info-seed (frame dark-p accent warn)
-  "Pick a cool info color from FRAME distinct from WARN."
+  "Pick a cool blue info color from FRAME distinct from WARN and never green."
   (let* ((type-c (egaf-host-theme--face 'font-lock-type-face :foreground frame))
          (built-c (egaf-host-theme--face 'font-lock-builtin-face :foreground frame))
-         (fallback (if dark-p "#68C4D8" "#0C6A7D"))
+         (fallback (if dark-p "#60A5FA" "#2563EB"))
          (bad-p (lambda (c)
                   (or (not c)
+                      (egaf-host-theme--disallowed-ui-accent-p c)
                       (and (not dark-p) (egaf-host-theme--warm-yellow-p c))
                       (< (egaf-host-theme--rgb-distance c warn) 0.22)))))
     (cond
@@ -845,14 +892,9 @@ theme faces become comfortable accents that still pass MIN-RATIO over SURFACE."
                              base (list surface-0 surface-1 soft) pill-floor))))
               (list final soft bdr))))
          (accent-seed (or (funcall opt-hex :accent)
-                          (and sample-host
-                               (or (egaf-host-theme--face 'link :foreground frame)
-                                   (egaf-host-theme--face 'button :foreground frame)
-                                   (egaf-host-theme--face
-                                    'font-lock-function-name-face :foreground frame)
-                                   (egaf-host-theme--face
-                                    'font-lock-keyword-face :foreground frame)))
-                          (if dark-p "#58A6FF" "#0969DA")))
+                          (if sample-host
+                              (egaf-host-theme--pick-accent-seed frame dark-p)
+                            (if dark-p "#4C8DFF" "#2563EB"))))
          (accent-trio (funcall derive-role :accent :accent-soft :accent-border accent-seed))
          (accent (nth 0 accent-trio))
          (accent-fg (or (funcall opt-hex :accent-fg)

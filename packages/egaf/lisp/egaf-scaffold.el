@@ -124,15 +124,15 @@
    "      (egaf-hstack :width 'fill :justify 'between :align 'center\n"
    "        (egaf-text \"Inspector\" :size 12.0 :weight 'bold\n"
    "                   :color (egaf-style-get st :text-secondary))\n"
-   "        (egaf-icon-button 'close :size 24.0 :variant 'ghost\n"
-   "                          :on-click (lambda (_e) (egaf-set app :inspector-open nil))))\n"
+   "        (egaf-ui-icon-button 'close :size 24.0 :variant 'ghost\n"
+   "                             :on-click (lambda (_e) (egaf-set app :inspector-open nil))))\n"
    "      (egaf-divider)\n"
    "      (if (null item)\n"
    "          (egaf-text \"Select a row to inspect.\"\n"
    "                     :size 12.0 :color (egaf-style-get st :text-muted))\n"
    "        (list\n"
    "         (egaf-text (plist-get item :title) :size 14.0 :weight 'bold :ellipsis t)\n"
-   "         (egaf-kv-list\n"
+   "         (egaf-ui-kv-list\n"
    "          `((\"ID\"       ,(number-to-string (plist-get item :id)))\n"
    "            (\"Category\" ,(plist-get item :category))\n"
    "            (\"Status\"   ,(plist-get item :status))\n"
@@ -142,7 +142,7 @@
    "  (let* ((tab (egaf-get app :tab 'all))\n"
    "         (items (egaf-get app :items))\n"
    "         (table\n"
-   "          (egaf-data-table\n"
+   "          (egaf-ui-data-table\n"
    (format "           :key 'main-dt :id '%s-table :scroll-id '%s-vlist :flex 1.0\n" slug slug)
    "           :row-id :id :bind :selected-id\n"
    "           :filter :query :filter-keys '(:title :category :status)\n"
@@ -152,44 +152,44 @@
    "           :rows items\n"
    "           :on-activate\n"
    "           (lambda (row _id _idx)\n"
-   "             (egaf-notify app (format \"Selected: %s\" (plist-get row :title))\n"
-   "                          :variant 'success))\n"
+   "             (egaf-ui-notify app (format \"Selected: %s\" (plist-get row :title))\n"
+   "                             :variant 'success))\n"
    "           :columns\n"
    (format "           `((:key :title    :title \"Title\"    :width (:minmax 120.0 (:fr 1))\n              :header-id %s-col-title)\n" slug)
    (format "             (:key :category :title \"Category\" :width 92.0 :hide-below 580 :mono t\n              :header-id %s-col-cat)\n" slug)
    "             (:key :status   :title \"Status\"   :width 88.0 :hide-below 680)\n"
    (format "             (:key :score    :title \"Score\"    :width 80.0 :align right :format \"%%d\"\n              :header-id %s-col-score)))))\n" slug)
    "    (egaf-vstack :width 'fill :height 'fill :bg (egaf-style-get st :bg)\n"
-   "      (egaf-toolbar\n"
+   "      (egaf-ui-toolbar\n"
    (format "       :id '%s-toolbar :breakpoint 760.0\n" slug)
    "       :left\n"
-   (format "       (egaf-button \"Inspector\" :id '%s-btn-info :variant 'ghost :size 'xs\n" slug)
-   "                    :icon 'info :active (egaf-get app :inspector-open)\n"
-   "                    :on-click (lambda (_e) (egaf-update app :inspector-open #'not)))\n"
+   (format "       (egaf-ui-button \"Inspector\" :id '%s-btn-info :variant 'ghost :size 'xs\n" slug)
+   "                       :icon 'info :active (egaf-get app :inspector-open)\n"
+   "                       :on-click (lambda (_e) (egaf-update app :inspector-open #'not)))\n"
    "       :center\n"
-   "       (egaf-segmented '((all \"All\") (core \"Core\") (ui \"UI\"))\n"
-   (format "                       :bind :tab :id '%s-tabs :item-width 72.0)\n" slug)
+   "       (egaf-ui-segmented '((all \"All\") (core \"Core\") (ui \"UI\"))\n"
+   (format "                          :bind :tab :id '%s-tabs :item-width 72.0)\n" slug)
    "       :right\n"
-   "       (list (egaf-button (pcase (egaf-get app :theme 'emacs)\n"
-   "                            ('light \"Light\") ('dark \"Dark\") (_ \"Emacs\"))\n"
-   (format "                          :id '%s-btn-theme :variant 'ghost :size 'xs\n" slug)
-   "                          :on-click (lambda (_e) (egaf-cycle-palette app)))\n"
-   (format "             (egaf-search-bar :bind :query :id '%s-search\n" slug)
-   (format "                              :input-id '%s-search-input\n" slug)
-   "                              :width (if (< vw 560.0) 128.0 172.0)\n"
-   "                              :placeholder \"Filter\")))\n"
+   "       (list (egaf-ui-button (pcase (egaf-get app :theme 'emacs)\n"
+   "                               ('light \"Light\") ('dark \"Dark\") (_ \"Emacs\"))\n"
+   (format "                             :id '%s-btn-theme :variant 'ghost :size 'xs\n" slug)
+   "                             :on-click (lambda (_e) (egaf-cycle-palette app)))\n"
+   (format "             (egaf-ui-search-bar :bind :query :id '%s-search\n" slug)
+   (format "                                 :input-id '%s-search-input\n" slug)
+   "                                 :width (if (< vw 560.0) 128.0 172.0)\n"
+   "                                 :placeholder \"Filter\")))\n"
    "      (egaf-box :flex 1.0 :width 'fill :height 'fill\n"
    "        (if (egaf-get app :inspector-open)\n"
-   (format "            (egaf-split-pane table (%s--render-inspector app st)\n" slug)
-   (format "                             :id '%s-split\n" slug)
-   "                             :orientation (if (< vw 720.0) 'vertical 'horizontal)\n"
-   "                             :ratio (if (< vw 720.0) 0.58 0.72))\n"
+   (format "            (egaf-ui-split-pane table (%s--render-inspector app st)\n" slug)
+   (format "                                :id '%s-split\n" slug)
+   "                                :orientation (if (< vw 720.0) 'vertical 'horizontal)\n"
+   "                                :ratio (if (< vw 720.0) 0.58 0.72))\n"
    "          table))\n"
-   "      (egaf-statusbar\n"
+   "      (egaf-ui-statusbar\n"
    "       :left (egaf-text \"1-3 Tabs · j/k/g/G Select · i Inspector · / Filter · t Theme\"\n"
    "                        :size 11.0 :color (egaf-style-get st :text-muted) :ellipsis t)\n"
    "       :right (egaf-text (format \"%d items\" (length items))\n"
-   "                         :size 11.0 :font \"tabular\" :ellipsis nil\n"
+   "                         :size 11.0 :font (egaf-style-get st :font-num \"tabular\") :ellipsis nil\n"
    "                         :color (egaf-style-get st :text-secondary))))))\n\n"
    (format "(defun %s--render-sidebar (app st _vw _vh)\n" slug)
    (format "  \"Render compact docked sidebar for `%s-sidebar'.\"\n" slug)
@@ -199,10 +199,10 @@
    "                 :bg (egaf-style-get st :surface)\n"
    "                 :border-bottom (list 1.0 (egaf-style-get st :border))\n"
    (format "      (egaf-text %S :size 12.0 :weight 'bold)\n" title)
-   "      (egaf-button \"Expand\" :size 'xs :variant 'ghost\n"
-   (format "                   :on-click (lambda (_e) (when (fboundp '%s)\n" slug)
-   (format "                                            (call-interactively #'%s)))))\n" slug)
-   "    (egaf-data-table\n"
+   "      (egaf-ui-button \"Expand\" :size 'xs :variant 'ghost\n"
+   (format "                      :on-click (lambda (_e) (when (fboundp '%s)\n" slug)
+   (format "                                               (call-interactively #'%s)))))\n" slug)
+   "    (egaf-ui-data-table\n"
    "     :key 'side-dt :flex 1.0 :row-id :id :resizable nil\n"
    "     :bind :selected-id :sort-by :score\n"
    "     :rows (egaf-get app :items)\n"
@@ -314,7 +314,7 @@
    "        (cons \"2\" (lambda (a) (egaf-set a :tab 'core)))\n"
    "        (cons \"3\" (lambda (a) (egaf-set a :tab 'ui)))\n"
    (format "        (cons \"/\" (lambda (a) (egaf-focus a '%s-search-input)))))\n\n" slug)
-   (format "(egaf-define-transient %s-dispatch %s\n" slug slug)
+   (format "(egaf-ui-define-transient %s-dispatch %s\n" slug slug)
    (format "  \"Interactive command panel for `%s'.\"\n" slug)
    "  ((\"Tabs\"\n"
    "    (\"1\" \"All\"  :action :tab :args (all))\n"
@@ -380,6 +380,7 @@
    "                              (funcall cap-up (list :type 'pointer-up :button 'left :x cx :y cy))\n"
    "                              (funcall cap-click (list :type 'click :button 'left :x cx :y cy))))))\n"
    "                (should (egaf-live-p app))\n"
+   "                (should (buffer-local-value 'mode-line-format buf))\n"
    "                (should (eq (egaf-get app :theme) 'emacs))\n"
    "                (should (eq (egaf-style-get (egaf-style app) :palette) 'emacs))\n"
    "                (should (stringp (egaf-style-get (egaf-style app) :surface-chrome)))\n"

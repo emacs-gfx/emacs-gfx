@@ -39,17 +39,23 @@
 (declare-function egaf--dom-notify-flush "egaf-dom" (app))
 (declare-function egaf--dom-reset-visuals "egaf-dom" (app))
 (declare-function egaf--dom-cleanup "egaf-dom" (app))
-(declare-function egaf--dom-xy-to-pos "egaf-dom" (app screen-x screen-y &optional max-dist))
+(declare-function egaf--dom-xy-to-pos "egaf-dom" (app screen-x screen-y &optional max-dist pane-bounds pure-text-only))
 (declare-function egaf--dom-place-point-at-xy "egaf-dom" (app screen-x screen-y reveal-caret))
 (declare-function egaf--dom-drag-select-to-xy "egaf-dom" (app anchor-pos screen-x screen-y))
 (declare-function egaf--dom-dismiss-visuals "egaf-dom" (app))
+(declare-function egaf--dom-text-state-p "egaf-dom" (app))
+(declare-function egaf--dom-exit-text-state "egaf-dom" (app))
+(declare-function egaf-dom-toggle-caret "egaf-dom" (&optional app-or-name))
 (declare-function egaf-dom-activate-at-point "egaf-dom" ())
+(defvar egaf--dom-text-keymap)
+(defvar egaf-edit-mode-map)
 (declare-function egaf-dom-copy "egaf-dom" (&optional beg end))
 (declare-function egaf-dom-yank "egaf-dom" (&optional collection))
 (declare-function egaf-dom-toggle-edit "egaf-dom" ())
 (declare-function egaf-dom-goto-collection "egaf-dom" (collection &optional app-or-name))
 (declare-function egaf-dom-object-at "egaf-dom" (&optional pos buffer))
 (declare-function egaf-dom-collection-at "egaf-dom" (&optional pos buffer))
+(declare-function egaf-popup-dismiss-outside "egaf-popup" (&optional target-app event))
 
 (defvar egaf-state-sync-function nil
   "Optional hook `(ACTION APP KEY &optional VALUE)' syncing `:sync-keys'.")
@@ -93,7 +99,9 @@
   action-table action-order
   query-table query-order
   bookmark-make bookmark-jump
-  palette-spec palette-source aesthetic-spec style-overrides style
+  palette-spec palette-source aesthetic-spec
+  typography-spec typography-source
+  style-overrides style
   face-cookie     ; buffer-local `default' background face-remap cookie
   styles          ; optional `egaf-css-stylesheet' or rule list
   store           ; optional `egaf-store'
@@ -101,6 +109,7 @@
   instances       ; hash-table: path-key -> `egaf-instance'
   scroll-offsets  ; hash-table: scroll-id -> (SX . SY)
   (scroll-end-marks (make-hash-table :test #'equal)) ; scroll-id -> max-sy
+  (scroll-ensure-marks (make-hash-table :test #'equal)) ; scroll-id -> last target-id
   editable-map    ; hash-table: id-or-key -> (:text :caret :mark :focused :node :lbox :undo)
   scene           ; `egaf--scene'
   motion          ; `egaf--motion'
@@ -151,8 +160,14 @@
   (render-count 0)
   (width 1000.0)
   (height 680.0)
-  (ui-scale 'inherit)
-  (effective-scale 1.0)
+  (scale-spec 'inherit)
+  (cached-scale 1.0)
+  (bottom-inset 0.0)
+  persist-keys
+  persist-file
+  persist-timer
+  on-image-ready-fn
+  cached-root-ctx
   dom
   on-gamepad
   on-key
@@ -350,10 +365,11 @@ Skipped for inline widgets (`egaf-mount-inline') sharing a host prose buffer."
                   (face-remap-add-relative 'default :background bg))))))))
 
 (defun egaf--apply-style (app)
-  "Recompute resolved style from APP's palette/aesthetic/overrides and flush."
+  "Recompute resolved style from APP's palette/aesthetic/typography/overrides."
   (let* ((resolved (egaf-style-resolve (egaf-app-palette-spec app)
                                        (egaf-app-aesthetic-spec app)
-                                       (egaf-app-style-overrides app)))
+                                       (egaf-app-style-overrides app)
+                                       (egaf-app-typography-spec app)))
          (bg (plist-get resolved :bg)))
     (setf (egaf-app-style app) resolved)
     (egaf-layout-clear-memo)
@@ -392,12 +408,50 @@ Skipped for inline widgets (`egaf-mount-inline') sharing a host prose buffer."
   (setf (egaf-app-aesthetic-spec app) aesthetic)
   (egaf--apply-style app))
 
-(cl-defun egaf-set-style (app &key palette aesthetic overrides)
-  "Update APP's PALETTE, AESTHETIC, and/or OVERRIDES in a single refresh."
-  (when palette (setf (egaf-app-palette-spec app) palette))
-  (when aesthetic (setf (egaf-app-aesthetic-spec app) aesthetic))
-  (when overrides (setf (egaf-app-style-overrides app) overrides))
+(defun egaf-set-typography (app typography)
+  "Switch APP's TYPOGRAPHY preset (symbol, stack string, or plist) and refresh."
+  (setf (egaf-app-typography-spec app) typography)
   (egaf--apply-style app))
+
+(defun egaf-cycle-typography (&optional app presets)
+  "Cycle APP's active typography preset across PRESETS."
+  (interactive)
+  (when-let* ((a (or app (egaf-buffer-app))))
+    (let* ((ring (or presets (mapcar #'car egaf-typography-presets)))
+           (cur (or (plist-get (egaf-app-style a) :typography)
+                    (egaf-app-typography-spec a)
+                    'system))
+           (tail (cdr (memq cur ring)))
+           (next (or (car tail) (car ring)))
+           (src (egaf-app-typography-source a)))
+      (cond
+       ((keywordp src)
+        (egaf-set a src next))
+       ((egaf-ref-p src)
+        (egaf-set-value src next))
+       (t
+        (egaf-set-typography a next)))
+      next)))
+
+(cl-defun egaf-set-style (app &rest args &key palette aesthetic typography overrides)
+  "Update APP's PALETTE, AESTHETIC, TYPOGRAPHY, and/or OVERRIDES in one refresh.
+Passing `:overrides nil' explicitly clears prior style overrides cleanly."
+  (when (plist-member args :palette)
+    (setf (egaf-app-palette-spec app) palette))
+  (when (plist-member args :aesthetic)
+    (setf (egaf-app-aesthetic-spec app) aesthetic))
+  (when (plist-member args :typography)
+    (setf (egaf-app-typography-spec app) typography))
+  (when (plist-member args :overrides)
+    (setf (egaf-app-style-overrides app) overrides))
+  (egaf--apply-style app))
+
+(defun egaf-set-bottom-inset (app inset)
+  "Raise APP's bottom overlay safe-area INSET (in `1x dp') to at least INSET."
+  (when (egaf-app-p app)
+    (setf (egaf-app-bottom-inset app)
+          (max (float (or (egaf-app-bottom-inset app) 0.0))
+               (float (or inset 0.0))))))
 
 (defun egaf-canvas-of (app)
   "Return the underlying `egfx-canvas' owned by APP."
@@ -542,12 +596,7 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
 
 (defun egaf--find-lbox-by-key (lbox key)
   "Find `egaf-lbox' with exact path KEY in LBOX tree."
-  (when lbox
-    (if (equal (egaf-lbox-key lbox) key)
-        lbox
-      (cl-loop for ch in (egaf-lbox-children lbox)
-               for found = (egaf--find-lbox-by-key ch key)
-               when found return found))))
+  (egaf--lbox-find-by-key lbox key))
 
 (defun egaf--lbox-ancestor-chain (root target-id-or-key)
   "Return `(TARGET PARENT ... ROOT)' chain matching TARGET-ID-OR-KEY in ROOT."
@@ -662,11 +711,14 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                                     :preedit nil :preedit-caret nil)
                               entry)))
         (egaf--editable-store-entry app updated)
-        (when (and m-sig (egaf-signal-p m-sig))
-          (egaf-sig-set m-sig new-text))
-        (when (functionp on-ch)
-          (funcall on-ch new-text))
-        (egaf--recommit-scene app)
+        (let ((prev-rc (egaf-app-render-count app)))
+          (egaf-batch
+            (when (and m-sig (egaf-signal-p m-sig))
+              (egaf-sig-set m-sig new-text))
+            (when (functionp on-ch)
+              (funcall on-ch new-text)))
+          (when (= prev-rc (egaf-app-render-count app))
+            (egaf--recommit-scene app)))
         new-text))))
 
 (defun egaf--editable-xy-to-index (entry screen-x screen-y style)
@@ -815,7 +867,9 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                         (egaf--sync-scroll-coords app)
                         (egaf--editable-caret-rect entry (egaf-app-style app))))))
       (if rect
-          (let ((sc (max 0.1 (float (or (egaf-app-effective-scale app) 1.0)))))
+          (let ((sc (max 0.1 (float (or (egaf-app-cached-scale app)
+                                        (egaf-app-effective-scale app)
+                                        1.0)))))
             (egfx-set-ime-cursor-rect
              cv
              (* (nth 0 rect) sc)
@@ -1277,13 +1331,16 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                  when found return found)))))
 
 (defun egaf--sync-emulation-keymaps (app)
-  "Sync buffer-local `emulation-mode-map-alists' for editable & scoped `:keymap'."
+  "Sync buffer-local `emulation-mode-map-alists' across interaction states."
   (when (and app (buffer-live-p (egaf-app-buffer app)))
     (with-current-buffer (egaf-app-buffer app)
-      (if (bound-and-true-p egaf-edit-mode)
-          (setq egaf--emulation-maps nil
-                emulation-mode-map-alists
-                (delq 'egaf--emulation-maps emulation-mode-map-alists))
+      (if (and (bound-and-true-p egaf-edit-mode)
+               (boundp 'egaf-edit-mode-map)
+               (keymapp egaf-edit-mode-map))
+          (let ((rest (delq 'egaf--emulation-maps emulation-mode-map-alists)))
+            (setq egaf--emulation-maps (list (cons t egaf-edit-mode-map))
+                  emulation-mode-map-alists
+                  (cons 'egaf--emulation-maps rest)))
         (let* ((ed-entry (egaf--focused-editable-entry app))
                (fid (egaf-app-focused-id app))
                (chain (and fid (egaf--lbox-ancestor-chain (egaf-app-lbox app) fid)))
@@ -1302,22 +1359,29 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                              (puthash k cp (egaf-app-editable-map app)))))))
                    (egaf-app-editable-map app))
           (setq ed-entry (egaf--focused-editable-entry app))
-          (let ((override-maps nil))
+          (let ((override-maps nil)
+                (text-state-p (and (null ed-entry)
+                                   (fboundp 'egaf--dom-text-state-p)
+                                   (egaf--dom-text-state-p app)
+                                   (boundp 'egaf--dom-text-keymap)
+                                   (keymapp egaf--dom-text-keymap))))
             (dolist (lb chain)
               (when-let* ((okm (plist-get (egaf-node-props (egaf-lbox-node lb))
                                           :override-keymap)))
                 (when (keymapp okm)
                   (push okm override-maps))))
             (setq override-maps (nreverse override-maps))
-            (when (or (not (bound-and-true-p egaf-dom-enabled))
-                      (egaf-app-focus-trap-active app)
-                      (and fid (egaf-app-focus-visible app)))
+            (when (and (not text-state-p)
+                       (or (not (bound-and-true-p egaf-dom-enabled))
+                           (egaf-app-focus-trap-active app)
+                           (and fid (egaf-app-focus-visible app))))
               (dolist (lb chain)
                 (when-let* ((km (plist-get (egaf-node-props (egaf-lbox-node lb)) :keymap)))
                   (when (keymapp km)
                     (push km scoped-maps))))
               (setq scoped-maps (nreverse scoped-maps)))
-            (when (and (not (bound-and-true-p egaf-dom-enabled))
+            (when (and (not text-state-p)
+                       (not (bound-and-true-p egaf-dom-enabled))
                        (null ed-entry)
                        (null scoped-maps)
                        (not (egaf-app-focus-visible app))
@@ -1329,6 +1393,8 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                                 (car scoped-maps)
                               (make-composed-keymap scoped-maps)))
                     entries))
+            (when text-state-p
+              (push (cons t egaf--dom-text-keymap) entries))
             (when ed-entry
               (push (cons t egaf--editable-keymap) entries))
             (when override-maps
@@ -1374,6 +1440,7 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
          ((commandp cmd)
           (let ((last-command-event (aref vec (1- (length vec))))
                 (this-command cmd))
+            (run-hooks 'pre-command-hook)
             (call-interactively cmd)
             (when (and (bound-and-true-p egaf-dom-enabled)
                        (fboundp 'egaf-dom--post-command))
@@ -1386,35 +1453,46 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
 
 ;;;; Focus & Copy Commands
 
+(defsubst egaf--call-event-cb (cb ev)
+  "Invoke event callback CB with EV, tolerating 0-arg `(lambda () ...)'."
+  (if (eql (cdr (func-arity cb)) 0)
+      (funcall cb)
+    (funcall cb ev)))
+
 (defun egaf--notify-focus-change (app old-id new-id)
   "Invoke `:on-blur' on OLD-ID and `:on-focus' on NEW-ID when focus changes."
   (when (and app (not (equal old-id new-id)) (egaf-app-lbox app))
     (let ((egaf--current-app app))
-      (when old-id
-        (when-let* ((olb (or (egaf-lbox-find (egaf-app-lbox app) old-id)
-                             (egaf--find-lbox-by-key (egaf-app-lbox app) old-id)))
-                    (bcb (plist-get (egaf-node-props (egaf-lbox-node olb)) :on-blur)))
-          (when (functionp bcb)
-            (funcall bcb (list :app app :type 'blur :id old-id)))))
-      (when new-id
-        (when-let* ((nlb (or (egaf-lbox-find (egaf-app-lbox app) new-id)
-                             (egaf--find-lbox-by-key (egaf-app-lbox app) new-id)))
-                    (fcb (plist-get (egaf-node-props (egaf-lbox-node nlb)) :on-focus)))
-          (when (functionp fcb)
-            (funcall fcb (list :app app :type 'focus :id new-id))))))))
+      (egaf-batch
+        (when old-id
+          (when-let* ((olb (or (egaf-lbox-find (egaf-app-lbox app) old-id)
+                               (egaf--find-lbox-by-key (egaf-app-lbox app) old-id)))
+                      (bcb (plist-get (egaf-node-props (egaf-lbox-node olb)) :on-blur)))
+            (when (functionp bcb)
+              (egaf--call-event-cb bcb (list :app app :type 'blur :id old-id)))))
+        (when new-id
+          (when-let* ((nlb (or (egaf-lbox-find (egaf-app-lbox app) new-id)
+                               (egaf--find-lbox-by-key (egaf-app-lbox app) new-id)))
+                      (fcb (plist-get (egaf-node-props (egaf-lbox-node nlb)) :on-focus)))
+            (when (functionp fcb)
+              (egaf--call-event-cb fcb (list :app app :type 'focus :id new-id)))))))))
 
 (defun egaf-focus (app id)
   "Set keyboard focus in APP to node ID (or nil to blur)."
+  (when (and id (fboundp 'egaf--dom-exit-text-state))
+    (egaf--dom-exit-text-state app))
   (let ((old-id (egaf-app-focused-id app))
         (old-vis (egaf-app-focus-visible app))
         (vis (and id t)))
     (if (and (equal old-id id) (eq old-vis vis))
         (egaf--sync-emulation-keymaps app)
-      (setf (egaf-app-focused-id app) id
-            (egaf-app-focus-visible app) vis)
-      (egaf--sync-emulation-keymaps app)
-      (egaf--notify-focus-change app old-id id)
-      (egaf--recommit-scene app)))
+      (let ((prev-rc (egaf-app-render-count app)))
+        (setf (egaf-app-focused-id app) id
+              (egaf-app-focus-visible app) vis)
+        (egaf--sync-emulation-keymaps app)
+        (egaf--notify-focus-change app old-id id)
+        (when (= prev-rc (egaf-app-render-count app))
+          (egaf--recommit-scene app)))))
   id)
 
 (defun egaf-focus-next (app &optional backward)
@@ -1540,6 +1618,7 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                   :styles (egaf-app-styles app)
                   :palette (plist-get style :palette)
                   :aesthetic (plist-get style :aesthetic)))
+           (egaf--virtual-row-prepare-sig (cons style vw))
            (egaf--virtual-row-prepare-fn
             (lambda (n) (egaf--prepare-virtual-node n style vw))))
       (egaf--reslice-virtual-scroll
@@ -1766,6 +1845,79 @@ into view seamlessly."
                            :stiffness stiffness :damping damping
                            :on-update updater :on-done on-done))))
 
+(defun egaf--sync-ensure-visible (app lbox)
+  "Auto-scroll any `scroll' container in LBOX whose `:ensure-visible' changed.
+Runs synchronously after `egaf-layout' and before `egaf--scene-flush' so
+keyboard list navigation scrolls into view in the same frame without fighting
+manual mouse-wheel or trackpad scrolling."
+  (when (and (egaf-app-p app) (egaf-lbox-p lbox))
+    (let ((marks (egaf-app-scroll-ensure-marks app))
+          (offsets (egaf-app-scroll-offsets app)))
+      (cl-labels
+          ((walk (lb)
+             (when lb
+               (let* ((node (egaf-lbox-node lb))
+                      (props (egaf-node-props node)))
+                 (when (eq (egaf-node-type node) 'scroll)
+                   (let* ((sid (or (plist-get props :scroll-id)
+                                   (egaf-node-key node)
+                                   (egaf-lbox-id lb)
+                                   (egaf-lbox-key lb)))
+                          (target (plist-get props :ensure-visible))
+                          (prev (gethash sid marks 'egaf--none)))
+                     (cond
+                      ((null target)
+                       (remhash sid marks))
+                      ((not (equal target prev))
+                       (puthash sid target marks)
+                       (let* ((pad-m (float (or (plist-get props :ensure-margin) 8.0)))
+                              (vh (egaf-lbox-h lb))
+                              (max-sy (max 0.0 (float (or (egaf-lbox-max-scroll-y lb) 0.0))))
+                              (cur-sx (float (or (egaf-lbox-scroll-x lb) 0.0)))
+                              (cur-sy (float (or (egaf-lbox-scroll-y lb) 0.0)))
+                              (next-sy cur-sy))
+                         (cond
+                          ((numberp target)
+                           (let* ((spad (egaf--norm-padding (plist-get props :padding)))
+                                  (pt (nth 0 spad))
+                                  (pb (nth 2 spad))
+                                  (rh (float (or (plist-get props :item-height) 28.0)))
+                                  (rel-top (+ pt (* (float target) rh)))
+                                  (rel-bot (+ rel-top rh)))
+                             (cond
+                              ((< (- rel-top pt) cur-sy)
+                               (setq next-sy (max 0.0 (- rel-top pt))))
+                              ((> (+ rel-bot pb) (+ cur-sy vh))
+                               (setq next-sy (min max-sy (max 0.0 (- (+ rel-bot pb) vh))))))))
+                          (t
+                           (when-let* ((tlb (or (egaf-lbox-find lb target)
+                                                (egaf--find-lbox-by-key lb target))))
+                             (let* ((vy (egaf-lbox-abs-y lb))
+                                    (ty (egaf-lbox-abs-y tlb))
+                                    (th (egaf-lbox-h tlb))
+                                    (rel-top (+ (- ty vy) cur-sy))
+                                    (rel-bot (+ rel-top th)))
+                               (cond
+                                ((< (- rel-top cur-sy) pad-m)
+                                 (setq next-sy (max 0.0 (- rel-top pad-m))))
+                                ((> (- rel-bot cur-sy) (- vh pad-m))
+                                 (setq next-sy (min max-sy (max 0.0 (- rel-bot (- vh pad-m)))))))))))
+                         (when (> (abs (- next-sy cur-sy)) 0.5)
+                           (puthash sid (cons cur-sx next-sy) offsets)
+                           (setf (egaf-lbox-scroll-y lb) next-sy)
+                           (if (and (plist-member props :virtual-items)
+                                    (not (egaf--virtual-scroll-in-window-p lb next-sy)))
+                               (egaf--reslice-virtual-scroll-in-place app lb next-sy)
+                             (egaf--resolve-screen-coords
+                              lb
+                              (- (egaf-lbox-abs-x lb) (egaf-lbox-x lb))
+                              (- (egaf-lbox-abs-y lb) (egaf-lbox-y lb))
+                              (egaf-lbox-clip-rect lb)))
+                           (egaf--scrollbar-wake app sid)))))))
+                 (dolist (ch (egaf-lbox-children lb))
+                   (walk ch))))))
+        (walk lbox)))))
+
 ;;;; Hit-Testing, Capture/Bubble Dispatch & Pointer Routing
 
 (defun egaf--point-in-rect-p (x y rx ry rw rh)
@@ -1916,27 +2068,45 @@ areas of transparent overlay wrappers to underlying widgets."
           :stop-cell stop-cell)))
 
 (defun egaf--dispatch-chain (app chain type capture-prop bubble-prop raw-ev stop-on-first)
-  "Dispatch TYPE across CHAIN: root->target CAPTURE-PROP, target->root BUBBLE-PROP."
+  "Dispatch TYPE across CHAIN: root->target CAPTURE-PROP, target->root BUBBLE-PROP.
+Wraps callbacks in an automatic `egaf-batch' transaction so multi-signal updates
+inside a single event handler coalesce into one render/layout/GPU commit."
   (let ((egaf--current-app app)
         (stop-cell (list nil))
         (handled nil))
-    (when capture-prop
-      (dolist (lb (reverse chain))
-        (unless (car stop-cell)
-          (let ((cb (plist-get (egaf-node-props (egaf-lbox-node lb)) capture-prop)))
-            (when (functionp cb)
-              (setq handled t)
-              (funcall cb (egaf--make-pointer-event app type lb raw-ev stop-cell)))))))
-    (when bubble-prop
-      (dolist (lb chain)
-        (unless (car stop-cell)
-          (let ((cb (plist-get (egaf-node-props (egaf-lbox-node lb)) bubble-prop)))
-            (when (functionp cb)
-              (setq handled t)
-              (funcall cb (egaf--make-pointer-event app type lb raw-ev stop-cell))
-              (when stop-on-first
-                (setcar stop-cell t)))))))
+    (egaf-batch
+      (when capture-prop
+        (dolist (lb (reverse chain))
+          (unless (car stop-cell)
+            (let ((cb (plist-get (egaf-node-props (egaf-lbox-node lb)) capture-prop)))
+              (when (functionp cb)
+                (setq handled t)
+                (egaf--call-event-cb
+                 cb (egaf--make-pointer-event app type lb raw-ev stop-cell)))))))
+      (when bubble-prop
+        (dolist (lb chain)
+          (unless (car stop-cell)
+            (let ((cb (plist-get (egaf-node-props (egaf-lbox-node lb)) bubble-prop)))
+              (when (functionp cb)
+                (setq handled t)
+                (egaf--call-event-cb
+                 cb (egaf--make-pointer-event app type lb raw-ev stop-cell))
+                (when stop-on-first
+                  (setcar stop-cell t))))))))
     handled))
+
+(defun egaf--pointer-control-p (lbox)
+  "Return non-nil when LBOX handles pointer press, click, drag, or focus."
+  (let* ((node (egaf-lbox-node lbox))
+         (props (egaf-node-props node)))
+    (and (not (plist-get props :disabled))
+         (or (eq (egaf-node-type node) 'editable)
+             (functionp (plist-get props :on-click))
+             (functionp (plist-get props :on-click-capture))
+             (functionp (plist-get props :on-double-click))
+             (functionp (plist-get props :on-drag))
+             (functionp (plist-get props :on-pointer-down))
+             (plist-get props :focusable)))))
 
 (defun egaf--clickable-p (lbox)
   "Return non-nil when LBOX declares an active click handler."
@@ -1979,94 +2149,110 @@ KIND is `hover' or `active'."
 (defun egaf--handle-pointer-down (app ev)
   "Handle `pointer-down' EV for `:active', editable caret, and right-click."
   (when (egaf-live-p app)
-    (let ((buf (egaf-app-buffer app)))
-      (when (buffer-live-p buf)
-        (when-let* ((win (get-buffer-window buf (selected-frame))))
-          (unless (eq win (selected-window))
-            (select-window win)))
-        (with-current-buffer buf
-          (egaf--sync-scroll-coords app)
-          (egaf--clear-tooltip app t)
-          (let* ((x (float (or (plist-get ev :x) -1.0)))
-                 (y (float (or (plist-get ev :y) -1.0)))
-                 (btn (or (plist-get ev :button) 'left))
-                 (chain (egaf--hit-chain (egaf-app-lbox app) x y)))
-            (setf (egaf-app-last-pointer-x app) x
-                  (egaf-app-last-pointer-y app) y)
-            (if (eq btn 'right)
-                (egaf--dispatch-chain app chain 'context-menu nil :on-context-menu ev t)
-              (let* ((ed-lb (cl-find-if
-                             (lambda (lb)
-                               (and (eq (egaf-node-type (egaf-lbox-node lb)) 'editable)
-                                    (not (plist-get (egaf-node-props (egaf-lbox-node lb)) :disabled))))
-                             chain))
-                     (target (cl-find-if #'egaf--interactive-p chain))
-                     (click-targets (mapcar #'egaf--lbox-ident-pair
-                                            (cl-remove-if-not #'egaf--clickable-p chain))))
-                (let ((old-vis (egaf-app-focus-visible app))
-                      (old-fid (egaf-app-focused-id app))
-                      (old-act (egaf-app-active-key app))
-                      (new-act (and target (egaf-lbox-key target))))
-                  (setf (egaf-app-focus-visible app) nil
-                        (egaf-app-press-down-x app) x
-                        (egaf-app-press-down-y app) y
-                        (egaf-app-drag-text-anchor app) nil
-                        (egaf-app-press-target-key app) new-act
-                        (egaf-app-press-click-targets app) click-targets)
-                  (if ed-lb
-                      (let* ((ident (egaf--editable-ident ed-lb))
-                             (entry (gethash ident (egaf-app-editable-map app))))
-                        (setf (egaf-app-focused-id app) ident
-                              (egaf-app-drag-editable app) ident)
-                        (when entry
-                          (let ((idx (egaf--editable-xy-to-index entry x y (egaf-app-style app))))
-                            (egaf--editable-store-entry
-                             app (append (list :caret idx :mark idx :focused t) entry))))
+    (if (and (fboundp 'egaf-popup-dismiss-outside)
+             (egaf-popup-dismiss-outside app ev))
+        (setf (egaf-app-active-key app) nil
+              (egaf-app-drag-editable app) nil
+              (egaf-app-press-target-key app) 'egaf--popup-dismissed
+              (egaf-app-press-click-targets app) nil)
+      (let ((buf (egaf-app-buffer app)))
+        (when (buffer-live-p buf)
+          (when-let* ((win (get-buffer-window buf (selected-frame))))
+            (unless (eq win (selected-window))
+              (select-window win)))
+          (with-current-buffer buf
+            (egaf--sync-scroll-coords app)
+            (egaf--clear-tooltip app t)
+            (let* ((x (float (or (plist-get ev :x) -1.0)))
+                   (y (float (or (plist-get ev :y) -1.0)))
+                   (btn (or (plist-get ev :button) 'left))
+                   (chain (egaf--hit-chain (egaf-app-lbox app) x y)))
+              (setf (egaf-app-last-pointer-x app) x
+                    (egaf-app-last-pointer-y app) y)
+              (if (eq btn 'right)
+                  (egaf--dispatch-chain app chain 'context-menu nil :on-context-menu ev t)
+                (let* ((ed-lb (cl-find-if
+                               (lambda (lb)
+                                 (and (eq (egaf-node-type (egaf-lbox-node lb)) 'editable)
+                                      (not (plist-get (egaf-node-props (egaf-lbox-node lb)) :disabled))))
+                               chain))
+                       (target (cl-find-if #'egaf--interactive-p chain))
+                       (click-targets (mapcar #'egaf--lbox-ident-pair
+                                              (cl-remove-if-not #'egaf--clickable-p chain))))
+                  (let ((old-vis (egaf-app-focus-visible app))
+                        (old-fid (egaf-app-focused-id app))
+                        (old-act (egaf-app-active-key app))
+                        (new-act (and target (egaf-lbox-key target))))
+                    (setf (egaf-app-focus-visible app) nil
+                          (egaf-app-press-down-x app) x
+                          (egaf-app-press-down-y app) y
+                          (egaf-app-drag-text-anchor app) nil
+                          (egaf-app-press-target-key app) new-act
+                          (egaf-app-press-click-targets app) click-targets)
+                    (if ed-lb
+                        (let* ((ident (egaf--editable-ident ed-lb))
+                               (entry (gethash ident (egaf-app-editable-map app))))
+                          (when (fboundp 'egaf--dom-exit-text-state)
+                            (egaf--dom-exit-text-state app))
+                          (setf (egaf-app-focused-id app) ident
+                                (egaf-app-drag-editable app) ident)
+                          (when entry
+                            (let ((idx (egaf--editable-xy-to-index entry x y (egaf-app-style app))))
+                              (egaf--editable-store-entry
+                               app (append (list :caret idx :mark idx :focused t) entry))))
+                          (egaf--sync-emulation-keymaps app)
+                          (egaf--notify-focus-change app old-fid ident))
+                      (setf (egaf-app-drag-editable app) nil)
+                      (when (egaf--focused-editable-entry app)
+                        (setf (egaf-app-focused-id app) nil)
                         (egaf--sync-emulation-keymaps app)
-                        (egaf--notify-focus-change app old-fid ident))
-                    (setf (egaf-app-drag-editable app) nil)
-                    (when (egaf--focused-editable-entry app)
-                      (setf (egaf-app-focused-id app) nil)
-                      (egaf--sync-emulation-keymaps app)
-                      (egaf--notify-focus-change app old-fid nil))
-                    (when (fboundp 'egaf--dom-place-point-at-xy)
-                      (egaf--dom-place-point-at-xy
-                       app x y (or (bound-and-true-p egaf-edit-mode)
-                                   (null click-targets)))))
-                  (setf (egaf-app-active-key app) new-act)
-                  (when (or old-vis ed-lb
-                            (not (equal old-fid (egaf-app-focused-id app)))
-                            (and (not (equal old-act new-act))
-                                 (or (egaf--lbox-has-pseudo-p target 'active)
-                                     (and old-act
-                                          (egaf--lbox-has-pseudo-p
-                                           (egaf--find-lbox-by-key (egaf-app-lbox app) old-act)
-                                           'active)))))
-                    (egaf--recommit-scene app)))
-                (egaf--dispatch-chain app chain 'pointer-down nil :on-pointer-down ev nil)))))))))
+                        (egaf--notify-focus-change app old-fid nil))
+                      (when (fboundp 'egaf--dom-place-point-at-xy)
+                        (egaf--dom-place-point-at-xy
+                         app x y (or (bound-and-true-p egaf-edit-mode)
+                                     (and (null click-targets)
+                                          (not (cl-some #'egaf--pointer-control-p chain)))))))
+                    (setf (egaf-app-active-key app) new-act)
+                    (cond
+                     ((or old-vis ed-lb
+                          (not (equal old-fid (egaf-app-focused-id app))))
+                      (egaf--recommit-scene app))
+                     ((and (not (equal old-act new-act))
+                           (or (egaf--lbox-has-pseudo-p target 'active)
+                               (and old-act
+                                    (egaf--lbox-has-pseudo-p
+                                     (egaf--find-lbox-by-key (egaf-app-lbox app) old-act)
+                                     'active))))
+                      (egaf--schedule-recommit app))))
+                  (egaf--dispatch-chain app chain 'pointer-down nil :on-pointer-down ev nil))))))))))
 
 (defun egaf--handle-pointer-up (app ev)
   "Release `:active' press visual on `pointer-up' EV."
   (when (egaf-live-p app)
-    (let ((buf (egaf-app-buffer app)))
-      (when (buffer-live-p buf)
-        (with-current-buffer buf
-          (egaf--sync-scroll-coords app)
-          (when-let* ((old-act (egaf-app-active-key app)))
-            (setf (egaf-app-active-key app) nil)
-            (when (egaf--lbox-has-pseudo-p
-                   (egaf--find-lbox-by-key (egaf-app-lbox app) old-act)
-                   'active)
-              (egaf--recommit-scene app)))
-          (let* ((x (float (or (plist-get ev :x) -1.0)))
-                 (y (float (or (plist-get ev :y) -1.0)))
-                 (chain (egaf--hit-chain (egaf-app-lbox app) x y)))
-            (egaf--dispatch-chain app chain 'pointer-up nil :on-pointer-up ev nil)))))))
+    (unless (eq (egaf-app-press-target-key app) 'egaf--popup-dismissed)
+      (let ((buf (egaf-app-buffer app)))
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (egaf--sync-scroll-coords app)
+            (when-let* ((old-act (egaf-app-active-key app)))
+              (setf (egaf-app-active-key app) nil)
+              (when (egaf--lbox-has-pseudo-p
+                     (egaf--find-lbox-by-key (egaf-app-lbox app) old-act)
+                     'active)
+                (egaf--schedule-recommit app)))
+            (let* ((x (float (or (plist-get ev :x) -1.0)))
+                   (y (float (or (plist-get ev :y) -1.0)))
+                   (chain (egaf--hit-chain (egaf-app-lbox app) x y)))
+              (egaf--dispatch-chain app chain 'pointer-up nil :on-pointer-up ev nil))))))))
 
 (defun egaf--handle-click (app ev)
   "Route native click EV through Capture -> Target -> Bubble hit chain."
   (when (egaf-live-p app)
-    (let ((buf (egaf-app-buffer app)))
+    (if (eq (egaf-app-press-target-key app) 'egaf--popup-dismissed)
+        (setf (egaf-app-drag-editable app) nil
+              (egaf-app-press-target-key app) nil
+              (egaf-app-press-click-targets app) nil)
+      (let ((buf (egaf-app-buffer app)))
       (when (buffer-live-p buf)
         (when-let* ((win (get-buffer-window buf (selected-frame))))
           (unless (eq win (selected-window))
@@ -2122,7 +2308,7 @@ KIND is `hover' or `active'."
                        chain)
                       (t nil))))
                 (when eff-chain
-                  (egaf--dispatch-chain app eff-chain 'click :on-click-capture :on-click ev nil))))))))))
+                  (egaf--dispatch-chain app eff-chain 'click :on-click-capture :on-click ev nil)))))))))))
 
 (defun egaf--handle-double-click (app ev)
   "Route native double-click EV (and select-all inside `egaf-editable')."
@@ -2222,7 +2408,11 @@ When a small pointer drag occurs on a non-draggable button (`:on-drag' absent),
 releasing over the pressed target still dispatches a clean `click' instead of
 silently dropping the user's click."
   (when (egaf-live-p app)
-    (let ((buf (egaf-app-buffer app)))
+    (if (eq (egaf-app-press-target-key app) 'egaf--popup-dismissed)
+        (when (eq (plist-get ev :type) 'drag-end)
+          (setf (egaf-app-press-target-key app) nil
+                (egaf-app-press-click-targets app) nil))
+      (let ((buf (egaf-app-buffer app)))
       (when (buffer-live-p buf)
         (with-current-buffer buf
           (egaf--sync-scroll-coords app)
@@ -2321,7 +2511,7 @@ silently dropping the user's click."
                             app (append (list :type 'click :clicks clks) ev))
                            (when (>= clks 2)
                              (egaf--handle-double-click
-                              app (append (list :type 'double-click :clicks clks) ev))))))))))))))))))
+                              app (append (list :type 'double-click :clicks clks) ev)))))))))))))))))))
 
 (defun egaf--handle-wheel (app ev)
   "Route 2D wheel EV (`:dx', `:dy', Shift+wheel) to deepest scroll container."
@@ -2349,7 +2539,9 @@ silently dropping the user's click."
             (if custom-target
                 (let ((cb (plist-get (egaf-node-props (egaf-lbox-node custom-target)) :on-wheel)))
                   (funcall cb (append (egaf--make-pointer-event app 'wheel custom-target ev (list nil))
-                                      (list :dx dx :dy dy))))
+                                      (list :dx dx :dy dy
+                                            :code (plist-get ev :code)
+                                            :precise precise))))
               (let ((sc-lb (or (cl-find-if
                                 (lambda (lb)
                                   (and (eq (egaf-node-type (egaf-lbox-node lb)) 'scroll)
@@ -2380,7 +2572,7 @@ silently dropping the user's click."
                                        (+ (or (egaf-lbox-scroll-y sc-lb) 0.0) step-y)
                                        nil sc-lb)))))))))))
 
-;;;; Minimal Skin-Agnostic Overlay Slot Host (Styled Overlays Live in `egaf-widgets')
+;;;; Minimal Skin-Agnostic Overlay Slot Host (Styled Overlays Live in `egaf-ui')
 
 (defvar egaf-tooltip-render-function nil
   "Optional `(lambda (text rect style vw vh) -> egaf-node)' tooltip renderer.")
@@ -2480,14 +2672,27 @@ silently dropping the user's click."
                             (egaf-text txt :size 11.5)))))))))))))))
 
 (defun egaf--build-runtime-overlay-nodes (app style vw vh)
-  "Evaluate active overlay slot entries on APP into concrete `egaf-node's."
-  (let ((nodes nil))
+  "Evaluate active overlay slot entries on APP into concrete `egaf-node's.
+Memoizes functional overlay nodes by `(STYLE VW VH)' so active toasts and
+dialogs reuse their exact `eq' vnode across frames."
+  (let ((nodes nil)
+        (sig (list style vw vh)))
     (dolist (entry (egaf-app-overlays app))
       (let* ((spec (cdr entry))
              (n-or-fn (plist-get spec :node))
-             (built (if (functionp n-or-fn)
-                        (funcall n-or-fn style vw vh)
-                      n-or-fn)))
+             (built (cond
+                     ((not (functionp n-or-fn)) n-or-fn)
+                     ((and (equal (plist-get spec :cached-sig) sig)
+                           (egaf-node-p (plist-get spec :cached-node)))
+                      (plist-get spec :cached-node))
+                     (t
+                      (let ((res (funcall n-or-fn style vw vh)))
+                        (when (egaf-node-p res)
+                          (setcdr entry
+                                  (plist-put
+                                   (plist-put spec :cached-sig sig)
+                                   :cached-node res)))
+                        res)))))
         (when (egaf-node-p built)
           (push built nodes))))
     (nreverse nodes)))
@@ -2523,17 +2728,17 @@ silently dropping the user's click."
           (egaf-overlay-clear a (car modal))
           (when (functionp cb) (funcall cb)))
         t)
-       ((functionp portal-dismiss)
-        (funcall portal-dismiss nil)
-        t)
        ((egaf--focused-editable-entry a)
         (egaf-focus a nil)
         t)
-       ((assq :tooltip ovs)
-        (egaf--clear-tooltip a t)
-        t)
        ((and (fboundp 'egaf--dom-dismiss-visuals)
              (egaf--dom-dismiss-visuals a))
+        t)
+       ((functionp portal-dismiss)
+        (egaf--call-event-cb portal-dismiss nil)
+        t)
+       ((assq :tooltip ovs)
+        (egaf--clear-tooltip a t)
         t)
        ((functionp (egaf-app-on-escape a))
         (not (null (funcall (egaf-app-on-escape a) a))))
@@ -2564,22 +2769,44 @@ silently dropping the user's click."
 
 (defun egaf--on-image-ready-for (app)
   "Return coalesced callback re-committing APP's scene when a remote image arrives."
-  (lambda (local-path)
-    (when (and local-path (egaf-live-p app))
-      (when (hash-table-p (egaf-app-file-cache app))
-        (puthash local-path t (egaf-app-file-cache app)))
-      (cl-pushnew app egaf--image-recommit-apps :test #'eq)
-      (unless (timerp egaf--image-recommit-timer)
-        (setq egaf--image-recommit-timer
-              (run-at-time
-               0.025 nil
-               (lambda ()
-                 (setq egaf--image-recommit-timer nil)
-                 (let ((apps (nreverse egaf--image-recommit-apps)))
-                   (setq egaf--image-recommit-apps nil)
-                   (dolist (a apps)
-                     (when (egaf-live-p a)
-                       (egaf--recommit-scene a)))))))))))
+  (or (egaf-app-on-image-ready-fn app)
+      (setf (egaf-app-on-image-ready-fn app)
+            (lambda (local-path)
+              (when (and local-path (egaf-live-p app))
+                (when (hash-table-p (egaf-app-file-cache app))
+                  (puthash local-path t (egaf-app-file-cache app)))
+                (cl-pushnew app egaf--image-recommit-apps :test #'eq)
+                (unless (timerp egaf--image-recommit-timer)
+                  (setq egaf--image-recommit-timer
+                        (run-at-time
+                         0.025 nil
+                         (lambda ()
+                           (setq egaf--image-recommit-timer nil)
+                           (let ((apps (nreverse egaf--image-recommit-apps)))
+                             (setq egaf--image-recommit-apps nil)
+                             (dolist (a apps)
+                               (when (egaf-live-p a)
+                                 (egaf--recommit-scene a)))))))))))))
+
+(defun egaf--app-root-context (app vw vh sc style)
+  "Return canonical `eq'-stable root Context plist for APP."
+  (let ((prev (egaf-app-cached-root-ctx app))
+        (styles (egaf-app-styles app)))
+    (if (and prev
+             (equal (plist-get prev :vw) vw)
+             (equal (plist-get prev :vh) vh)
+             (equal (plist-get prev :ui-scale) sc)
+             (eq (plist-get prev :style) style)
+             (eq (plist-get prev :styles) styles))
+        prev
+      (setf (egaf-app-cached-root-ctx app)
+            (list :app app
+                  :vw vw :vh vh
+                  :ui-scale sc
+                  :style style
+                  :styles styles
+                  :palette (plist-get style :palette)
+                  :aesthetic (plist-get style :aesthetic))))))
 
 (defun egaf--cancel-recommit-timer (app)
   "Cancel any pending frame-coalesced hover recommit timer on APP."
@@ -2611,15 +2838,15 @@ silently dropping the user's click."
     (when (and (framep f) (frame-live-p f))
       (or (frame-parent f) f))))
 
-(defun egaf-app-effective-ui-scale (app)
+(defun egaf-app-effective-scale (app)
   "Return resolved UI scale factor currently active for EGAF APP."
   (if (egaf-app-p app)
-      (egaf-ui-scale (egaf--app-frame app) (egaf-app-ui-scale app))
-    (egaf-ui-scale)))
+      (egaf-scale (egaf--app-frame app) (egaf-app-scale-spec app))
+    (egaf-scale)))
 
 (defun egaf--scale-pointer-event (app ev &optional wheel-p)
   "Convert raw canvas pointer coordinates in EV into logical `dp' for APP."
-  (let ((sc (if (egaf-app-p app) (float (or (egaf-app-effective-scale app) 1.0)) 1.0)))
+  (let ((sc (if (egaf-app-p app) (float (or (egaf-app-cached-scale app) 1.0)) 1.0)))
     (if (or (not (listp ev)) (<= (abs (- sc 1.0)) 0.001))
         ev
       (let ((copy (copy-sequence ev)))
@@ -2638,18 +2865,18 @@ silently dropping the user's click."
             (setq copy (plist-put copy :dy (/ (float (plist-get copy :dy)) sc)))))
         copy))))
 
-(defun egaf-set-ui-scale (app scale)
+(defun egaf-set-scale (app scale)
   "Set per-app UI scale override SCALE on APP and refresh immediately.
-SCALE may be `inherit' (follow global `egaf-ui-scale'), `auto', a positive
+SCALE may be `inherit' (follow global `egaf-scale'), `auto', a positive
 relative multiplier (e.g. 1.2), or `(:fixed . N)'."
   (when (egaf-app-p app)
-    (unless (equal (egaf-app-ui-scale app) scale)
-      (setf (egaf-app-ui-scale app) scale)
+    (unless (equal (egaf-app-scale-spec app) scale)
+      (setf (egaf-app-scale-spec app) scale)
       (when (egaf-live-p app)
         (egaf-refresh app)))
-    (egaf-app-effective-ui-scale app)))
+    (egaf-app-effective-scale app)))
 
-(defun egaf--refresh-all-ui-scales ()
+(defun egaf--refresh-all-scales ()
   "Recompute UI scale and refresh all live mounted EGAF applications."
   (let ((seen (make-hash-table :test #'eq)))
     (maphash (lambda (_k app)
@@ -2669,46 +2896,46 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
             (egaf-refresh iapp)))))))
 
 (defun egaf-zoom-in (&optional app)
-  "Increase UI scale by +10% for current EGAF APP (or global `egaf-ui-scale')."
+  "Increase UI scale by +10% for current EGAF APP (or global `egaf-scale')."
   (interactive)
   (let* ((target (or app (egaf-buffer-app)))
-         (cur-spec (if (egaf-app-p target) (egaf-app-ui-scale target) egaf-ui-scale))
+         (cur-spec (if (egaf-app-p target) (egaf-app-scale-spec target) egaf-scale))
          (cur-mult (if (and (numberp cur-spec) (> cur-spec 0)) (float cur-spec) 1.0))
          (next (min 2.5 (/ (float (round (* (+ cur-mult 0.1) 10.0))) 10.0))))
     (if (egaf-app-p target)
         (progn
-          (egaf-set-ui-scale target next)
-          (message "EGAF UI scale: %d%%"
-                   (round (* (egaf-app-effective-ui-scale target) 100.0))))
-      (setopt egaf-ui-scale next)
-      (message "Global EGAF UI scale: %d%%" (round (* next 100.0))))))
+          (egaf-set-scale target next)
+          (message "EGAF scale: %d%%"
+                   (round (* (egaf-app-effective-scale target) 100.0))))
+      (setopt egaf-scale next)
+      (message "Global EGAF scale: %d%%" (round (* next 100.0))))))
 
 (defun egaf-zoom-out (&optional app)
-  "Decrease UI scale by -10% for current EGAF APP (or global `egaf-ui-scale')."
+  "Decrease UI scale by -10% for current EGAF APP (or global `egaf-scale')."
   (interactive)
   (let* ((target (or app (egaf-buffer-app)))
-         (cur-spec (if (egaf-app-p target) (egaf-app-ui-scale target) egaf-ui-scale))
+         (cur-spec (if (egaf-app-p target) (egaf-app-scale-spec target) egaf-scale))
          (cur-mult (if (and (numberp cur-spec) (> cur-spec 0)) (float cur-spec) 1.0))
          (next (max 0.6 (/ (float (round (* (- cur-mult 0.1) 10.0))) 10.0))))
     (if (egaf-app-p target)
         (progn
-          (egaf-set-ui-scale target next)
-          (message "EGAF UI scale: %d%%"
-                   (round (* (egaf-app-effective-ui-scale target) 100.0))))
-      (setopt egaf-ui-scale next)
-      (message "Global EGAF UI scale: %d%%" (round (* next 100.0))))))
+          (egaf-set-scale target next)
+          (message "EGAF scale: %d%%"
+                   (round (* (egaf-app-effective-scale target) 100.0))))
+      (setopt egaf-scale next)
+      (message "Global EGAF scale: %d%%" (round (* next 100.0))))))
 
 (defun egaf-zoom-reset (&optional app)
-  "Reset UI scale for current EGAF APP to `inherit' (or global `egaf-ui-scale')."
+  "Reset UI scale for current EGAF APP to `inherit' (or global `egaf-scale')."
   (interactive)
   (let ((target (or app (egaf-buffer-app))))
     (if (egaf-app-p target)
         (progn
-          (egaf-set-ui-scale target 'inherit)
-          (message "EGAF UI scale reset (%d%%)"
-                   (round (* (egaf-app-effective-ui-scale target) 100.0))))
-      (setopt egaf-ui-scale 'auto)
-      (message "Global EGAF UI scale reset (auto)"))))
+          (egaf-set-scale target 'inherit)
+          (message "EGAF scale reset (%d%%)"
+                   (round (* (egaf-app-effective-scale target) 100.0))))
+      (setopt egaf-scale 'auto)
+      (message "Global EGAF scale reset (auto)"))))
 
 (defun egaf--recommit-scene (app)
   "Re-flush APP's existing laid-out `lbox' (hover/active/focus/transition)."
@@ -2733,7 +2960,7 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                :motion (egaf-app-motion app)
                :editable-map (egaf-app-editable-map app)
                :style st
-               :ui-scale (egaf-app-effective-scale app)
+               :ui-scale (egaf-app-cached-scale app)
                :inspector (egaf--inspector-state app)
                :file-cache (egaf-app-file-cache app)
                :on-image-ready (egaf--on-image-ready-for app)))
@@ -2813,10 +3040,8 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
              (style (egaf-app-style app))
              (egaf--current-app app)
              (egaf--current-context
-              (list :app app :vw vw :vh vh :style style
-                    :styles (egaf-app-styles app)
-                    :palette (plist-get style :palette)
-                    :aesthetic (plist-get style :aesthetic)))
+              (egaf--app-root-context app vw vh (egaf-app-cached-scale app) style))
+             (egaf--virtual-row-prepare-sig (cons style vw))
              (egaf--virtual-row-prepare-fn
               (lambda (n) (egaf--prepare-virtual-node n style vw)))
              (lbox (egaf-layout (egaf-app-concrete-tree app) vw vh
@@ -2844,12 +3069,8 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
            (vw (max min-dim (float (or (egaf-app-width app) 1000.0))))
            (vh (max min-dim (float (or (egaf-app-height app) 680.0))))
            (style (egaf-app-style app))
-           (root-ctx (list :app app
-                           :vw vw :vh vh
-                           :style style
-                           :styles (egaf-app-styles app)
-                           :palette (plist-get style :palette)
-                           :aesthetic (plist-get style :aesthetic)))
+           (sc (float (or (egaf-app-cached-scale app) 1.0)))
+           (root-ctx (egaf--app-root-context app vw vh sc style))
            (egaf--current-context root-ctx)
            (egaf--current-app app)
            (reff (or (egaf-app-root-effect app)
@@ -2860,11 +3081,16 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                             :scope nil))))
            (base-tree
             (if (or (egaf-app-root-dirty app) (null (egaf-app-raw-tree app)))
-                (let ((built (progn
-                               (setf (egaf-app-root-dirty app) nil
-                                     (egaf-effect-state reff) 0)
-                               (egaf--with-observer reff
-                                 (funcall (egaf-app-render-fn app) app style vw vh)))))
+                (let* ((t-ren0 (and egaf--bench-sink (float-time)))
+                       (built (progn
+                                (setf (egaf-app-root-dirty app) nil
+                                      (egaf-effect-state reff) 0)
+                                (egaf--with-observer reff
+                                  (funcall (egaf-app-render-fn app) app style vw vh)))))
+                  (when t-ren0
+                    (aset egaf--bench-sink 0
+                          (+ (aref egaf--bench-sink 0) (* 1000.0 (- (float-time) t-ren0))))
+                    (aset egaf--bench-sink 7 (1+ (aref egaf--bench-sink 7))))
                   (setf (egaf-app-raw-tree app) built)
                   built)
               (egaf-app-raw-tree app)))
@@ -2885,6 +3111,7 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                           (egaf--reconcile-root
                            full-raw root-ctx app (egaf-app-instances app)
                            (lambda (_inst) (egaf--mark-dirty app)))))
+           (egaf--virtual-row-prepare-sig (cons style vw))
            (egaf--virtual-row-prepare-fn
             (lambda (n) (egaf--prepare-virtual-node n style vw)))
            (lbox (and concrete
@@ -2893,6 +3120,7 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
       (setf (egaf-app-concrete-tree app) concrete)
       (when lbox
         (setf (egaf-app-lbox app) lbox)
+        (egaf--sync-ensure-visible app lbox)
         (egaf--sync-editables app lbox)
         (egaf--sync-emulation-keymaps app))
       lbox)))
@@ -2911,8 +3139,8 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
           (egaf-app-last-flush-time app) (float-time))
     (let* ((cv (egaf-app-canvas app))
            (min-dim (egaf--min-viewport-dim app))
-           (sc (egaf-app-effective-ui-scale app))
-           (prev-sc (float (or (egaf-app-effective-scale app) 1.0)))
+           (sc (egaf-app-effective-scale app))
+           (prev-sc (float (or (egaf-app-cached-scale app) 1.0)))
            (sz (or (egfx-canvas-size cv)
                    (cons (* (egaf-app-width app) prev-sc)
                          (* (egaf-app-height app) prev-sc))))
@@ -2925,16 +3153,10 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                              (> (abs (- vw (egaf-app-width app))) 0.05)
                              (> (abs (- vh (egaf-app-height app))) 0.05)))
            (style (egaf-app-style app))
-           (root-ctx (list :app app
-                           :vw vw :vh vh
-                           :ui-scale sc
-                           :style style
-                           :styles (egaf-app-styles app)
-                           :palette (plist-get style :palette)
-                           :aesthetic (plist-get style :aesthetic)))
+           (root-ctx (egaf--app-root-context app vw vh sc style))
            (egaf--current-context root-ctx)
            (egaf--current-app app))
-      (setf (egaf-app-effective-scale app) sc
+      (setf (egaf-app-cached-scale app) sc
             (egaf-app-width app) vw
             (egaf-app-height app) vh)
       (cl-incf (egaf-app-render-count app))
@@ -2949,11 +3171,16 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                               :scope nil))))
              (base-tree
               (if need-root
-                  (let ((built (progn
-                                 (setf (egaf-app-root-dirty app) nil
-                                       (egaf-effect-state reff) 0)
-                                 (egaf--with-observer reff
-                                   (funcall (egaf-app-render-fn app) app style vw vh)))))
+                  (let* ((t-ren0 (and egaf--bench-sink (float-time)))
+                         (built (progn
+                                  (setf (egaf-app-root-dirty app) nil
+                                        (egaf-effect-state reff) 0)
+                                  (egaf--with-observer reff
+                                    (funcall (egaf-app-render-fn app) app style vw vh)))))
+                    (when t-ren0
+                      (aset egaf--bench-sink 0
+                            (+ (aref egaf--bench-sink 0) (* 1000.0 (- (float-time) t-ren0))))
+                      (aset egaf--bench-sink 7 (1+ (aref egaf--bench-sink 7))))
                     (setf (egaf-app-raw-tree app) built)
                     built)
                 (egaf-app-raw-tree app)))
@@ -2974,6 +3201,7 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                             (egaf--reconcile-root
                              full-raw root-ctx app (egaf-app-instances app)
                              (lambda (_inst) (egaf--mark-dirty app)))))
+             (egaf--virtual-row-prepare-sig (cons style vw))
              (egaf--virtual-row-prepare-fn
               (lambda (n) (egaf--prepare-virtual-node n style vw)))
              (lbox (and concrete
@@ -2982,6 +3210,7 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
         (setf (egaf-app-concrete-tree app) concrete)
         (when lbox
           (setf (egaf-app-lbox app) lbox)
+          (egaf--sync-ensure-visible app lbox)
           (egaf--sync-editables app lbox)
           ;; Reconcile stale hover keys and cursor when navigation, scroll, or portals shift geometry.
           (when (or (egaf-app-hovered-keys app)
@@ -3046,6 +3275,168 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
           (when (fboundp 'egaf--dom-notify-flush)
             (egaf--dom-notify-flush app))))))))
 
+(defun egaf--audit-visible-rect (lb)
+  "Return screen-clipped visible `(X Y W H)' rect for LB, or nil if 0-sized."
+  (let ((ax (egaf-lbox-abs-x lb))
+        (ay (egaf-lbox-abs-y lb))
+        (w (egaf-lbox-w lb))
+        (h (egaf-lbox-h lb)))
+    (when (and (numberp ax) (numberp ay) (numberp w) (numberp h)
+               (> w 0.5) (> h 0.5))
+      (let ((vr (egaf--intersect-clip (egaf-lbox-clip-rect lb) (list ax ay w h))))
+        (when (and (> (nth 2 vr) 0.5) (> (nth 3 vr) 0.5))
+          vr)))))
+
+(defun egaf--audit-painted-bounds (lb)
+  "Return union `(X Y W H)' of visible painted bounds for LB and flow descendants."
+  (let* ((node (egaf-lbox-node lb))
+         (props (and node (egaf-node-props node)))
+         (opac (if (and props (plist-member props :opacity))
+                   (float (or (plist-get props :opacity) 1.0))
+                 1.0)))
+    (when (> opac 0.01)
+      (let* ((self-vr (egaf--audit-visible-rect lb))
+             (x0 (and self-vr (nth 0 self-vr)))
+             (y0 (and self-vr (nth 1 self-vr)))
+             (x1 (and self-vr (+ (nth 0 self-vr) (nth 2 self-vr))))
+             (y1 (and self-vr (+ (nth 1 self-vr) (nth 3 self-vr)))))
+        (dolist (ch (egaf-lbox-children lb))
+          (let* ((cn (egaf-lbox-node ch))
+                 (cp (and cn (egaf-node-props cn))))
+            (unless (memq (plist-get cp :position) '(absolute portal))
+              (when-let* ((cr (egaf--audit-painted-bounds ch)))
+                (let ((cx0 (nth 0 cr))
+                      (cy0 (nth 1 cr))
+                      (cx1 (+ (nth 0 cr) (nth 2 cr)))
+                      (cy1 (+ (nth 1 cr) (nth 3 cr))))
+                  (setq x0 (if x0 (min x0 cx0) cx0)
+                        y0 (if y0 (min y0 cy0) cy0)
+                        x1 (if x1 (max x1 cx1) cx1)
+                        y1 (if y1 (max y1 cy1) cy1)))))))
+        (when (and x0 y0 x1 y1 (> (- x1 x0) 0.5) (> (- y1 y0) 0.5))
+          (list x0 y0 (- x1 x0) (- y1 y0)))))))
+
+(defun egaf-layout-audit (app-or-lbox)
+  "Audit APP-OR-LBOX for flow sibling overlaps, text bleed, or clipped controls.
+Returns nil when the layout is clean, or a list of diagnostic violation plists
+with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
+  (let* ((root
+          (cond
+           ((egaf-lbox-p app-or-lbox) app-or-lbox)
+           (t
+            (when-let* ((app (egaf-app-find app-or-lbox)))
+              (when (egaf-app-root-dirty app)
+                (egaf--flush-app app))
+              (egaf-app-lbox app)))))
+         (issues nil))
+    (when root
+      (cl-labels
+          ((label-of (lb)
+             (or (egaf-lbox-id lb) (egaf-lbox-key lb)
+                 (and (egaf-lbox-node lb) (egaf-node-type (egaf-lbox-node lb)))))
+           (walk (lb in-h-scroll in-v-scroll)
+             (let* ((node (egaf-lbox-node lb))
+                    (ntype (and node (egaf-node-type node)))
+                    (props (and node (egaf-node-props node)))
+                    (opac (if (and props (plist-member props :opacity))
+                              (float (or (plist-get props :opacity) 1.0))
+                            1.0)))
+               (when (and node (> opac 0.01) (not (eq ntype 'portal)))
+                 (let* ((is-z (eq (plist-get props :direction) 'z))
+                        (is-scroll (eq ntype 'scroll))
+                        (next-hs (or in-h-scroll
+                                     (and is-scroll
+                                          (memq (plist-get props :overflow-x)
+                                                '(scroll auto)))))
+                        (next-vs (or in-v-scroll
+                                     (and is-scroll
+                                          (not (eq (plist-get props :overflow-y)
+                                                   'hidden)))))
+                        (w (egaf-lbox-w lb))
+                        (h (egaf-lbox-h lb))
+                        (is-ctrl (and (or (functionp (plist-get props :on-click))
+                                          (eq ntype 'editable))
+                                      (> w 2.0) (> h 2.0))))
+                   ;; 1. Detect clipped interactive controls outside scroll axes.
+                   (when (and is-ctrl (not (and next-hs next-vs)))
+                     (let* ((ax (egaf-lbox-abs-x lb))
+                            (ay (egaf-lbox-abs-y lb))
+                            (vr (and (numberp ax) (numberp ay)
+                                     (egaf--intersect-clip
+                                      (egaf-lbox-clip-rect lb)
+                                      (list ax ay w h))))
+                            (vw (if vr (nth 2 vr) 0.0))
+                            (vh (if vr (nth 3 vr) 0.0)))
+                       (when (or (and (not next-hs) (< vw (- w 2.5)))
+                                 (and (not next-vs) (< vh (- h 2.5))))
+                         (push (list :kind 'control-clipped
+                                     :node (label-of lb)
+                                     :rect (list (round ax) (round ay) (round w) (round h))
+                                     :visible (and vr (mapcar #'round vr)))
+                               issues))))
+                   ;; 2. Detect flow sibling overlaps & unclipped content bleed.
+                   (unless is-z
+                     (let* ((flow-kids
+                             (cl-loop
+                              for ch in (egaf-lbox-children lb)
+                              for cn = (egaf-lbox-node ch)
+                              for cp = (and cn (egaf-node-props cn))
+                              when (and cn
+                                        (not (eq (egaf-node-type cn) 'portal))
+                                        (not (memq (plist-get cp :position)
+                                                   '(absolute portal)))
+                                        (> (egaf-lbox-w ch) 0.5)
+                                        (> (egaf-lbox-h ch) 0.5))
+                              collect (list ch
+                                            (egaf--audit-visible-rect ch)
+                                            (egaf--audit-painted-bounds ch))))
+                            (tail flow-kids))
+                       (while tail
+                         (let* ((a-rec (car tail))
+                                (a (nth 0 a-rec))
+                                (avr (nth 1 a-rec))
+                                (apb (nth 2 a-rec)))
+                           (dolist (b-rec (cdr tail))
+                             (let* ((b (nth 0 b-rec))
+                                    (bvr (nth 1 b-rec))
+                                    (bpb (nth 2 b-rec)))
+                               (cond
+                                ((and avr bvr
+                                      (let ((ix (- (min (+ (nth 0 avr) (nth 2 avr))
+                                                        (+ (nth 0 bvr) (nth 2 bvr)))
+                                                   (max (nth 0 avr) (nth 0 bvr))))
+                                            (iy (- (min (+ (nth 1 avr) (nth 3 avr))
+                                                        (+ (nth 1 bvr) (nth 3 bvr)))
+                                                   (max (nth 1 avr) (nth 1 bvr)))))
+                                        (when (and (> ix 1.5) (> iy 1.5))
+                                          (push (list :kind 'sibling-overlap
+                                                      :parent (label-of lb)
+                                                      :a (label-of a)
+                                                      :b (label-of b)
+                                                      :overlap (list (round ix) (round iy)))
+                                                issues)
+                                          t))))
+                                ((and apb bpb
+                                      (let ((ix (- (min (+ (nth 0 apb) (nth 2 apb))
+                                                        (+ (nth 0 bpb) (nth 2 bpb)))
+                                                   (max (nth 0 apb) (nth 0 bpb))))
+                                            (iy (- (min (+ (nth 1 apb) (nth 3 apb))
+                                                        (+ (nth 1 bpb) (nth 3 bpb)))
+                                                   (max (nth 1 apb) (nth 1 bpb)))))
+                                        (when (and (> ix 2.0) (> iy 2.0))
+                                          (push (list :kind 'content-bleed
+                                                      :parent (label-of lb)
+                                                      :a (label-of a)
+                                                      :b (label-of b)
+                                                      :overlap (list (round ix) (round iy)))
+                                                issues)
+                                          t))))))))
+                           (setq tail (cdr tail)))))
+                   (dolist (ch (egaf-lbox-children lb))
+                     (walk ch next-hs next-vs)))))))
+        (walk root nil nil)))
+    (nreverse issues)))
+
 (defun egaf-refresh (app)
   "Force full root render -> keyed component reconcile -> layout -> GPU commit."
   (when (egaf-live-p app)
@@ -3082,6 +3473,10 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
       (setf (egaf-app-tooltip-timer app) nil))
     (egaf--cancel-recommit-timer app)
     (egaf--cancel-flush-timer app)
+    (when (timerp (egaf-app-persist-timer app))
+      (ignore-errors (cancel-timer (egaf-app-persist-timer app)))
+      (setf (egaf-app-persist-timer app) nil)
+      (egaf--persist-save-now app))
     (when (fboundp 'egaf--dom-cleanup)
       (egaf--dom-cleanup app))
     (setf (egaf-app-dirty-scroll-coords app) nil)
@@ -3262,6 +3657,9 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
               (lambda () (interactive)
                 (when (fboundp 'egaf-dom-toggle-edit)
                   (call-interactively #'egaf-dom-toggle-edit)))
+  "C-c v"     (lambda () (interactive)
+                (when (fboundp 'egaf-dom-toggle-caret)
+                  (call-interactively #'egaf-dom-toggle-caret)))
   "C-c C-j"   (lambda () (interactive)
                 (when (fboundp 'egaf-dom-goto-collection)
                   (call-interactively #'egaf-dom-goto-collection)))
@@ -3283,8 +3681,22 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
   "C-x C--"   #'egaf-zoom-out
   "C-x C-0"   #'egaf-zoom-reset)
 
+(defun egaf--sync-window-chrome (buf)
+  "Suppress fringes and scroll-bars on windows showing BUF."
+  (when (buffer-live-p buf)
+    (dolist (w (get-buffer-window-list buf nil t))
+      (when (window-live-p w)
+        (set-window-fringes w 0 0)
+        (when (fboundp 'set-window-scroll-bars)
+          (set-window-scroll-bars w 0 nil 0 nil))))))
+
+(defun egaf--sync-current-buffer-chrome ()
+  "Sync zero-fringe chrome for current `egaf-mode' buffer."
+  (when (derived-mode-p 'egaf-mode)
+    (egaf--sync-window-chrome (current-buffer))))
+
 (defun egaf--disable-modal ()
-  "Keep modal prose and line-wrap minor modes off in GPU EGAF buffers."
+  "Keep modal prose, line-wrap, and fringes off in EGAF buffers."
   (when (derived-mode-p 'egaf-mode)
     (when (and (bound-and-true-p auto-modal-mode)
                (fboundp 'auto-modal-mode))
@@ -3294,7 +3706,14 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
       (visual-line-mode -1))
     (setq-local cursor-type nil
                 truncate-lines t
-                word-wrap nil)))
+                word-wrap nil
+                left-fringe-width 0
+                right-fringe-width 0
+                fringe-indicator-alist nil
+                fringe-cursor-alist nil
+                vertical-scroll-bar nil
+                horizontal-scroll-bar nil)
+    (egaf--sync-window-chrome (current-buffer))))
 
 (define-derived-mode egaf-mode special-mode "EGAF"
   "Base major mode for GPU-rendered EGAF applications."
@@ -3304,10 +3723,17 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
               cursor-type nil
               truncate-lines t
               word-wrap nil
+              left-fringe-width 0
+              right-fringe-width 0
+              fringe-indicator-alist nil
+              fringe-cursor-alist nil
+              vertical-scroll-bar nil
+              horizontal-scroll-bar nil
               show-trailing-whitespace nil
               header-line-format nil
               bookmark-make-record-function #'egaf--bookmark-make-record)
   (add-hook 'after-change-major-mode-hook #'egaf--disable-modal 95 t)
+  (add-hook 'window-configuration-change-hook #'egaf--sync-current-buffer-chrome nil t)
   (add-hook 'kill-buffer-hook #'egaf--buffer-cleanup nil t))
 
 (defun egaf-buffer-app (&optional buffer)
@@ -3340,6 +3766,10 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
     ;; and visual-text overlays on its first flush.
     (egaf--cancel-recommit-timer app)
     (egaf--cancel-flush-timer app)
+    (when (timerp (egaf-app-persist-timer app))
+      (ignore-errors (cancel-timer (egaf-app-persist-timer app)))
+      (setf (egaf-app-persist-timer app) nil)
+      (egaf--persist-save-now app))
     (when (egaf-app-motion app)
       (egaf--motion-clear (egaf-app-motion app))
       (setf (egaf-app-motion app) nil))
@@ -3359,6 +3789,8 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
           (egaf-app-press-click-targets app) nil
           (egaf-app-last-cursor app) 'default)
     (with-current-buffer buf
+      (unless (egaf-app-inline app)
+        (egaf--sync-window-chrome buf))
       (add-hook 'kill-buffer-hook #'egaf--buffer-cleanup nil t)
       (let ((cv (egfx-canvas
                  :in target-in
@@ -3379,8 +3811,8 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                  :on-wheel (lambda (ev) (egaf--with-frame-gc (egaf--handle-wheel app (egaf--scale-pointer-event app ev t))))
                  :on-resize (lambda (_cv w h)
                               (when (and (egaf-app-p app) (> w 0) (> h 0))
-                                (let ((sc (egaf-app-effective-ui-scale app)))
-                                  (setf (egaf-app-effective-scale app) sc
+                                (let ((sc (egaf-app-effective-scale app)))
+                                  (setf (egaf-app-cached-scale app) sc
                                         (egaf-app-width app) (/ (float w) sc)
                                         (egaf-app-height app) (/ (float h) sc)))
                                 (when (egaf-live-p app)
@@ -3398,8 +3830,8 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
         (when-let* ((sz (egfx-canvas-size cv)))
           (when (and (numberp (car sz)) (> (car sz) 0)
                      (numberp (cdr sz)) (> (cdr sz) 0))
-            (let ((sc (egaf-app-effective-ui-scale app)))
-              (setf (egaf-app-effective-scale app) sc
+            (let ((sc (egaf-app-effective-scale app)))
+              (setf (egaf-app-cached-scale app) sc
                     (egaf-app-width app) (/ (float (car sz)) sc)
                     (egaf-app-height app) (/ (float (cdr sz)) sc)))))
         (setf (egaf-app-canvas app) cv
@@ -3422,10 +3854,10 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
     app))
 
 (cl-defun egaf-mount (&key name buffer window in render state store styles
-                           palette aesthetic style-overrides
+                           palette aesthetic typography style-overrides
                            backend fallback headless
                            node sync-keys
-                           (ui-scale 'inherit)
+                           (scale 'inherit)
                            (width 1000) (height 680)
                            (columns 60) (rows 14)
                            (multi-window 'active-only) (occlusion t)
@@ -3445,9 +3877,17 @@ RENDER is `(lambda (app style width height) -> egaf-node)'."
                     ((egaf-signal-p palette)
                      (or (egaf-untracked (egaf-value palette)) egaf-default-palette))
                     (t (or palette egaf-default-palette))))
+         (typo-source typography)
+         (init-typo (cond
+                     ((keywordp typography)
+                      (or (plist-get state typography) egaf-default-typography))
+                     ((egaf-signal-p typography)
+                      (or (egaf-untracked (egaf-value typography)) egaf-default-typography))
+                     (t typography)))
          (pal-spec init-pal)
          (aes-spec (or aesthetic egaf-default-aesthetic))
-         (resolved-style (egaf-style-resolve pal-spec aes-spec style-overrides))
+         (typo-spec init-typo)
+         (resolved-style (egaf-style-resolve pal-spec aes-spec style-overrides typo-spec))
          (compiled-styles (and styles
                                (if (egaf-css-stylesheet-p styles)
                                    styles
@@ -3466,6 +3906,8 @@ RENDER is `(lambda (app style width height) -> egaf-node)'."
                :palette-spec pal-spec
                :palette-source pal-source
                :aesthetic-spec aes-spec
+               :typography-spec typo-spec
+               :typography-source typo-source
                :style-overrides style-overrides
                :style resolved-style
                :styles compiled-styles
@@ -3479,8 +3921,8 @@ RENDER is `(lambda (app style width height) -> egaf-node)'."
                :file-cache (make-hash-table :test #'equal)
                :width (float width)
                :height (float height)
-               :ui-scale ui-scale
-               :effective-scale (egaf-ui-scale nil ui-scale)
+               :scale-spec scale
+               :cached-scale (egaf-scale nil scale)
                :node (if (or (null node) (equal node "local")) nil node)
                :sync-keys sync-keys
                :on-escape on-escape
@@ -3505,6 +3947,17 @@ RENDER is `(lambda (app style width height) -> egaf-node)'."
             pal-source)
           (lambda (th _old)
             (when th (egaf-set-palette app th)))))))
+    (when (or (keywordp typo-source)
+              (egaf-signal-p typo-source))
+      (egaf-scope-run
+       (egaf-app-scope app)
+       (lambda ()
+         (egaf-watch
+          (if (keywordp typo-source)
+              (lambda () (egaf-get app typo-source))
+            typo-source)
+          (lambda (tp _old)
+            (when tp (egaf-set-typography app tp)))))))
     (egaf--sync-buffer-bg app (plist-get resolved-style :bg))
     (with-current-buffer buf
       (when (and (not inline-p) egaf--buffer-app)
@@ -4021,7 +4474,114 @@ When SUBMIT is non-nil, also invokes `:on-submit' on INPUT-ID."
           (funcall cb str)))
       str)))
 
-;;;; Declarative Application Shell (`egaf-app-open` & `egaf-defapp`)
+;;;; Declarative State Persistence & Application Shell (`egaf-app-open` & `egaf-defapp`)
+
+(defun egaf--persist-parse-spec (persist name use-mock)
+  "Resolve `:persist' spec PERSIST for app NAME into `(KEYS . FILE-OR-NIL)'."
+  (when persist
+    (let* ((plist-p (and (consp persist)
+                         (keywordp (car persist))
+                         (or (plist-member persist :keys)
+                             (plist-member persist :file))))
+           (keys (if plist-p (plist-get persist :keys) persist))
+           (raw-file (and plist-p (plist-get persist :file)))
+           (explicit-file (cond ((functionp raw-file) (funcall raw-file))
+                                ((stringp raw-file) raw-file)
+                                (t nil)))
+           (file (cond
+                  (explicit-file (expand-file-name explicit-file))
+                  ((or noninteractive use-mock) nil)
+                  (t (locate-user-emacs-file
+                      (format "egaf/%s-state.el" (or name "app")))))))
+      (when (and (consp keys) file)
+        (cons keys file)))))
+
+(defun egaf--persist-hydrate (state-plist keys file)
+  "Overlay persisted KEYS from FILE onto initial STATE-PLIST."
+  (if (not (and file (file-readable-p file)))
+      state-plist
+    (let ((saved (condition-case nil
+                     (with-temp-buffer
+                       (insert-file-contents file)
+                       (goto-char (point-min))
+                       (read (current-buffer)))
+                   (error nil))))
+      (if (not (and (consp saved) (keywordp (car saved))))
+          state-plist
+        (let ((out (copy-sequence state-plist)))
+          (dolist (k keys)
+            (when (plist-member saved k)
+              (setq out (plist-put out k (plist-get saved k)))))
+          out)))))
+
+(defun egaf--persist-save-now (app)
+  "Write APP's persisted `:persist' state keys atomically (`0600') to disk."
+  (when (and (egaf-app-p app)
+             (egaf-app-persist-keys app)
+             (stringp (egaf-app-persist-file app)))
+    (let* ((file (egaf-app-persist-file app))
+           (dir (file-name-directory file))
+           (tmp (format "%s.tmp.%d" file (emacs-pid)))
+           (snap nil))
+      (dolist (k (egaf-app-persist-keys app))
+        (let ((v (egaf-untracked (egaf-get app k 'egaf--missing))))
+          (unless (eq v 'egaf--missing)
+            (setq snap (cons v (cons k snap))))))
+      (setq snap (nreverse snap))
+      (condition-case nil
+          (progn
+            (when dir (make-directory dir t))
+            (let ((coding-system-for-write 'utf-8-unix)
+                  (print-length nil)
+                  (print-level nil))
+              (with-temp-buffer
+                (insert ";; EGAF persisted application state -*- lexical-binding: t; -*-\n")
+                (prin1 snap (current-buffer))
+                (insert "\n")
+                (write-region (point-min) (point-max) tmp nil 'silent)))
+            (ignore-errors (set-file-modes tmp #o600))
+            (rename-file tmp file t))
+        (error
+         (ignore-errors (delete-file tmp)))))))
+
+(defun egaf--persist-flush-all-on-exit ()
+  "Flush any pending debounced `:persist' writes across live apps on Emacs exit."
+  (maphash (lambda (_k app)
+             (when (and (egaf-app-p app)
+                        (timerp (egaf-app-persist-timer app)))
+               (ignore-errors (cancel-timer (egaf-app-persist-timer app)))
+               (setf (egaf-app-persist-timer app) nil)
+               (egaf--persist-save-now app)))
+           egaf--live-apps))
+
+(add-hook 'kill-emacs-hook #'egaf--persist-flush-all-on-exit)
+
+(defun egaf--persist-install-watchers (app keys file)
+  "Watch persisted state KEYS on APP and debounce writes to FILE."
+  (when (and keys (stringp file))
+    (setf (egaf-app-persist-keys app) keys
+          (egaf-app-persist-file app) file)
+    (let ((schedule-save
+           (lambda (&rest _)
+             (when (egaf-app-p app)
+               (when (timerp (egaf-app-persist-timer app))
+                 (ignore-errors (cancel-timer (egaf-app-persist-timer app))))
+               (if noninteractive
+                   (egaf--persist-save-now app)
+                 (setf (egaf-app-persist-timer app)
+                       (run-at-time
+                        0.20 nil
+                        (lambda ()
+                          (when (egaf-app-p app)
+                            (setf (egaf-app-persist-timer app) nil)
+                            (egaf--persist-save-now app))))))))))
+      (egaf-scope-run
+       (egaf-app-scope app)
+       (lambda ()
+         (dolist (k keys)
+           (let ((key k))
+             (egaf-watch (lambda () (egaf-get app key))
+                         schedule-save))))))))
 
 (defun egaf--start-app-poll (app poll-spec)
   "Start periodic poller POLL-SPEC on APP.
@@ -4073,10 +4633,10 @@ when APP's buffer is not displayed in a visible window."
                     (run-at-time sec sec tick)))))))))
 
 (cl-defun egaf-app-open (&key name buffer render state store styles
-                              palette aesthetic style-overrides
+                              palette aesthetic typography style-overrides
                               keymap shortcuts actions queries
                               bookmark-make bookmark-jump
-                              poll on-mount on-unmount on-escape
+                              poll persist on-mount on-unmount on-escape
                               node sync-keys
                               side (side-width 42) toggle headless
                               (width 1080) (height 720)
@@ -4149,7 +4709,11 @@ a subsequent non-headless `egaf-app-open' upgrades that instance in place."
           (with-current-buffer buf
             (unless (derived-mode-p 'egaf-mode)
               (egaf-mode)))
-          (let* ((st-init (if (functionp state) (funcall state) state))
+          (let* ((raw-init (if (functionp state) (funcall state) state))
+                 (p-spec (egaf--persist-parse-spec persist name use-mock))
+                 (st-init (if p-spec
+                              (egaf--persist-hydrate raw-init (car p-spec) (cdr p-spec))
+                            raw-init))
                  (act-list (if (functionp actions) (funcall actions) actions))
                  (qry-list (if (functionp queries) (funcall queries) queries))
                  (app (egaf-mount
@@ -4162,6 +4726,7 @@ a subsequent non-headless `egaf-app-open' upgrades that instance in place."
                        :height height
                        :palette palette
                        :aesthetic aesthetic
+                       :typography typography
                        :style-overrides style-overrides
                        :styles styles
                        :state st-init
@@ -4171,6 +4736,8 @@ a subsequent non-headless `egaf-app-open' upgrades that instance in place."
                        :on-escape on-escape
                        :on-unmount on-unmount
                        :render render)))
+            (when p-spec
+              (egaf--persist-install-watchers app (car p-spec) (cdr p-spec)))
             (setf (egaf-app-keymap app) keymap
                   (egaf-app-shortcuts app) shortcuts
                   (egaf-app-bookmark-make app) bookmark-make

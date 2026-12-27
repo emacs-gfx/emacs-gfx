@@ -58,6 +58,9 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
     (egaf-ncm
      :group application :native nil :open egaf-ncm :doctor nil :deps (egfx egaf)
      :summary "Declarative GPU NetEase Cloud Music desktop player")
+    (egaf-xyz
+     :group application :native nil :open egaf-xyz :doctor nil :deps (egfx egaf)
+     :summary "Xiaoyuzhou FM native GPU desktop podcast client & mini-player")
     (egfx-retro
      :group engine :native t :open egfx-retro-demo :doctor egfx-retro-doctor :deps (egfx egfx-game)
      :summary "Native libretro multi-system emulator host")

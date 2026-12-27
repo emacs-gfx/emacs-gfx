@@ -3,10 +3,10 @@
 ;; Copyright (C) 2026 Kinney Zhang
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.1.1
+;; Version: 0.1.2
 ;; URL: https://github.com/emacs-gfx/evoke
 ;; Keywords: convenience, matching, tools, gui
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.18") (egaf "0.1.14"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.24") (egaf "0.1.18"))
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;;; Commentary:

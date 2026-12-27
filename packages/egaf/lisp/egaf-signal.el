@@ -117,6 +117,12 @@ It returns non-nil when it took ownership of the condition.")
   "Non-nil when a pre or render effect failed since the last drain commit.
 The commit function reads and clears it to discard that work.")
 
+(defvar egaf--bench-sink nil
+  "Active 20-slot `egaf-bench' accumulator vector, or nil for zero overhead.")
+
+(defvar egaf--bench-in-dom nil
+  "Non-nil while timing an outer `egaf-dom' phase in `egaf-bench'.")
+
 (defvar egaf--run-log nil
   "When non-nil, a cons whose car collects every effect that runs.")
 

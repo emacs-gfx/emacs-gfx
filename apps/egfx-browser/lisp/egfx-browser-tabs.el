@@ -189,14 +189,14 @@ Honors `egfx-browser-chrome-layout' and dynamic bindings of obsolete
 
 (defcustom egfx-browser-ui-scale 'inherit
   "UI density & HiDPI scale override for `egfx-browser' GPU chrome and popups.
-- `inherit' (or nil, default): Follow global `egaf-ui-scale' (which defaults to
+- `inherit' (or nil, default): Follow global `egaf-scale' (which defaults to
   `auto', harmonizing macOS Retina, Windows 150%/200% DPI-aware frames, Linux
   Wayland/X11 `Xft.dpi', and custom Emacs font sizes across all EGAF apps).
-- `auto': Use pure automatic frame DPI/font scaling, ignoring `egaf-ui-scale'.
-- Positive number (e.g. 0.9, 1.15): Multiply global `egaf-ui-scale' for
+- `auto': Use pure automatic frame DPI/font scaling, ignoring `egaf-scale'.
+- Positive number (e.g. 0.9, 1.15): Multiply global `egaf-scale' for
   `egfx-browser' only.
 - `(:fixed . N)' or `(fixed . N)': Lock exact raw scale factor N (0.5-3.5)."
-  :type '(choice (const :tag "Inherit global egaf-ui-scale (default)" inherit)
+  :type '(choice (const :tag "Inherit global egaf-scale (default)" inherit)
                  (const :tag "Automatic (match frame DPI & font)" auto)
                  (number :tag "Relative scale multiplier (e.g. 0.9, 1.15)")
                  (cons :tag "Fixed raw scale" (const :fixed) (number :tag "Scale")))
@@ -212,9 +212,9 @@ Honors `egfx-browser-chrome-layout' and dynamic bindings of obsolete
 
 (defun egfx-browser--ui-scale (&optional frame)
   "Return effective UI scale factor for `egfx-browser' on FRAME.
-Delegates to EGAF's `egaf-ui-scale' composed with `egfx-browser-ui-scale'."
-  (egaf-ui-scale frame (and (boundp 'egfx-browser-ui-scale)
-                            egfx-browser-ui-scale)))
+Delegates to EGAF's `egaf-scale' composed with `egfx-browser-ui-scale'."
+  (egaf-scale frame (and (boundp 'egfx-browser-ui-scale)
+                         egfx-browser-ui-scale)))
 
 (defun egfx-browser--frame-char-w (&optional frame)
   "Return character column width in FRAME coordinate pixels."

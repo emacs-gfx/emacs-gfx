@@ -342,7 +342,7 @@ objects or typing `+ 歌名' triggers lossless batch downloads!"
 
 (defun egaf-ncm-dom-table-props (app &optional owned-playlist-id dl-mode
                                          kind title)
-  "Build `egaf-data-table' Text-DOM keyword arguments for a NetEase song table."
+  "Build `egaf-ui-data-table' Text-DOM keyword arguments for a NetEase song table."
   (let* ((cl (egaf-untracked (egaf-get app :client)))
          (cur (egaf-untracked (egaf-get app :current-song)))
          (cur-id (and cur (plist-get cur :id)))

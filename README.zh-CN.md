@@ -22,7 +22,7 @@
 | --- | --- | --- | --- |
 | **1. 原生硬件微内核层** | `egfx`、`egfx-audio`、`egfx-wgpu` | 如何在原版 Emacs 窗口内获得零拷贝、低延迟的跨平台图形、系统子视图容器与音频底座 | Metal / Direct3D 11 / Vulkan 保留式场景合成、`< 1 ms` 管道唤醒、系统输入法光标锚定、浮动子 frame 遮挡透出、静息 0% CPU 与按需 60/120 FPS 驱动 |
 | **2. 核心运行时框架层** | `egaf`、`egfx-mesh` | 如何用纯 Elisp 声明式构建融合宿主生态的桌面 GUI，并将跨主机计算资源统一为持久会话 | **空间文本画布同构（`egaf-dom`）** 实现文本生态零适配通吃；**无头可编程总线（`egaf-emacs`）** 解耦界面与状态；**持久会话内核（`egfx-meshd`）** 统一多机终端、文件与网络服务 |
-| **3. 原生应用与游戏生态层** | `apps/*`、`games/*` | 如何在统一底座上交付开箱即用的日常生产力工具与高性能交互体验 | 多机持久工作台 `egaf-mesh`、跨主机活动监视器 `egaf-monitor`、原生 WebView 浏览器 `egfx-browser`、桌面音乐客户端 `egaf-ncm`、26 款作品 GPU 游戏大厅 `egfx-arcade` |
+| **3. 原生应用与游戏生态层** | `apps/*`、`games/*` | 如何在统一底座上交付开箱即用的日常生产力工具与高性能交互体验 | 多机持久工作台 `egaf-mesh`、跨主机活动监视器 `egaf-monitor`、原生 WebView 浏览器 `egfx-browser`、桌面音乐客户端 `egaf-ncm`、小宇宙播客客户端 `egaf-xyz`、26 款作品 GPU 游戏大厅 `egfx-arcade` |
 
 三端底层图形、字体、容器与音频均直接调用操作系统现代原生接口：
 
@@ -82,6 +82,7 @@
 | **`egaf-mesh`** | [`apps/egaf-mesh`](apps/egaf-mesh) | [emacs-gfx/egaf-mesh](https://github.com/emacs-gfx/egaf-mesh) | 左右可停靠的多机工作区侧边栏（`M-x egaf-mesh-sidebar`）与全窗工作台（`M-x egaf-mesh`）：图形化一键接入远程主机、管理持久 120 FPS 终端、一键打开 `/mesh:` 远程 Dired、自动发现远端 Web 服务并在右侧内置浏览器打开 |
 | **`egaf-monitor`** | [`apps/egaf-monitor`](apps/egaf-monitor) | [emacs-gfx/egaf-monitor](https://github.com/emacs-gfx/egaf-monitor) | 跨主机自适应桌面系统与 Emacs 活动监视器（`M-x egaf-monitor` 与侧栏 `M-x egaf-monitor-sidebar`），覆盖本机与远端进程树、内存、磁盘、网络吞吐与 Emacs 内部状态，支持 `C-s` 跨屏搜索与 `C-x C-q` 像 `proced`/`ibuffer` 一样直接编辑杀进程或关 buffer |
 | **`egaf-ncm`** | [`apps/egaf-ncm`](apps/egaf-ncm) | [emacs-gfx/egaf-ncm](https://github.com/emacs-gfx/egaf-ncm) | 长在 Emacs 里的网易云音乐 3.x 原生 GPU 桌面端（`M-x egaf-ncm`）与迷你侧边栏（`M-x egaf-ncm-sidebar`），支持无损 `mpv` 播放、黑胶同步歌词、无头后台 Elisp API、Magit 风格 `transient` 面板、`mode-line` 实时歌词与 Org 时间戳链接 |
+| **`egaf-xyz`** | [`apps/egaf-xyz`](apps/egaf-xyz) | [emacs-gfx/egaf-xyz](https://github.com/emacs-gfx/egaf-xyz) | 长在 Emacs 里的小宇宙 FM 原生 GPU 播客桌面端（`M-x egaf-xyz`）与迷你播放侧栏（`M-x egaf-xyz-sidebar`），支持网页扫码登录、订阅时间流、52px 高能鼓掌波形条、Shownotes 章节跳秒、逐字稿与 Org 时间戳笔记链接 |
 | **`egfx-browser`** | [`apps/egfx-browser`](apps/egfx-browser) | [emacs-gfx/egfx-browser](https://github.com/emacs-gfx/egfx-browser) | 基于 `egfx` 原生系统子视图容器的跨平台 GUI 浏览器（`WKWebView` / `WebKitGTK` / `WebView2`），内置紧凑标签管理、Link Hints、Edit with Emacs、阅读模式、SQLite 历史与书签、广告拦截与多 Profile 隔离 |
 
 ### 游戏生态层（`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games)）
@@ -112,6 +113,7 @@
 ;; M-x package-install RET egaf-mesh RET      ;; 多机持久工作区（自动拉取 egfx / egaf / egfx-mesh）
 ;; M-x package-install RET egaf-monitor RET   ;; 跨主机 GPU 活动监视器
 ;; M-x package-install RET egaf-ncm RET       ;; 网易云音乐原生 GPU 客户端
+;; M-x package-install RET egaf-xyz RET       ;; 小宇宙 FM 原生 GPU 播客客户端
 ;; M-x package-install RET egfx-browser RET   ;; 原生系统 WebView 浏览器
 ;; M-x package-install RET egfx-arcade RET    ;; 完整 60 FPS 游戏套件
 ;; M-x egfx-install-all-native RET            ;; 一键下载全部经 SHA-256 校验的预编译产物
@@ -133,6 +135,7 @@ make check
 ;; M-x egaf-mesh-sidebar  ;; 多机持久工作区侧边栏
 ;; M-x egaf-monitor       ;; 跨主机活动监视器
 ;; M-x egaf-ncm           ;; 网易云音乐 GPU 客户端
+;; M-x egaf-xyz           ;; 小宇宙 FM 播客 GPU 客户端
 ;; M-x egfx-browser-open  ;; 原生 WebView 浏览器
 ;; M-x egfx-arcade        ;; 26 款作品 GPU 游戏大厅
 ```

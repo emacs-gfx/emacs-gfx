@@ -984,7 +984,7 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
              (format "   ♪ %s" (egaf-ncm--truncate-str ltxt 34))
            ""))))))
 
-(egaf-define-transient egaf-ncm-dispatch egaf-ncm
+(egaf-ui-define-transient egaf-ncm-dispatch egaf-ncm
   "Open the Magit-style NetEase Cloud Music control panel from any buffer."
   :banner #'egaf-ncm--transient-banner
   (("播放控制"

@@ -112,6 +112,7 @@
   "Return non-nil when `egaf-*' token NAME is an app slug, ID, or file stem."
   (or (string-prefix-p "egaf-monitor" name)
       (string-prefix-p "egaf-ncm" name)
+      (string-prefix-p "egaf-xyz" name)
       (string-prefix-p "egaf-mesh" name)
       (string-prefix-p "egaf-notes" name)
       (string-prefix-p "egaf-sample" name)
@@ -125,7 +126,8 @@
                      "egaf-toolbar" "egaf-scope-bar" "egaf-statusbar"
                      "egaf-data-table" "egaf-chart"
                      "egaf-object" "egaf-collection" "egaf-item-id"
-                     "egaf-on-activate" "egaf-role" "egaf-field" "egaf-dom"))))
+                     "egaf-on-activate" "egaf-role" "egaf-field" "egaf-pane"
+                     "egaf-dom"))))
 
 (defun egaf-doccheck--check-inline-symbols (md-file pub-tbl)
   "Verify every backticked `egaf-*' symbol in MD-FILE against PUB-TBL."
@@ -159,7 +161,7 @@
                           (string-suffix-p "-" tok)
                           (egaf-doccheck--ignored-sym-name-p tok))
                 (let ((sym (intern tok)))
-                  (if (string-prefix-p "egaf--" tok)
+                  (if (string-match-p "--" tok)
                       (unless (or (fboundp sym) (boundp sym))
                         (error "%s: backticked internal symbol `%s' does not exist"
                                (file-name-nondirectory md-file) tok))
@@ -234,6 +236,56 @@
                      src (format "%s (%s)" (file-name-nondirectory file) (cadr app-form)))))
                 (setq p (cddr p))))))))
     checked))
+
+(defun egaf-doccheck--form-clears-mode-line-p (form)
+  "Return offending subform if FORM clears `mode-line-format' on an app buffer."
+  (when (consp form)
+    (let ((head (car form)))
+      (cond
+       ((memq head '(setq setq-local))
+        (let ((pairs (cdr form))
+              (hit nil))
+          (while (and (consp pairs) (consp (cdr pairs)) (not hit))
+            (when (and (eq (car pairs) 'mode-line-format)
+                       (null (cadr pairs)))
+              (setq hit form))
+            (setq pairs (cddr pairs)))
+          hit))
+       ((and (eq head 'set-window-parameter)
+             (equal (nth 2 form) ''mode-line-format)
+             (equal (nth 3 form) ''none))
+        form)
+       ((eq head 'quote) nil)
+       (t
+        (let ((tail (cdr form))
+              (hit nil))
+          (while (and (consp tail) (not hit))
+            (setq hit (egaf-doccheck--form-clears-mode-line-p (car tail)))
+            (setq tail (cdr tail)))
+          hit))))))
+
+(defun egaf-doccheck--check-app-mode-lines (root)
+  "Enforce that all EGAF applications preserve Emacs `mode-line-format'."
+  (let ((sources (append
+                  (file-expand-wildcards (expand-file-name "apps/egaf-*/*.el" root))
+                  (file-expand-wildcards (expand-file-name "apps/egaf-*/lisp/*.el" root))
+                  (file-expand-wildcards (expand-file-name "games/egfx-arcade/*.el" root))
+                  (file-expand-wildcards (expand-file-name "games/egfx-arcade/lisp/*.el" root))))
+        (checked-files 0))
+    (dolist (file sources)
+      (setq checked-files (1+ checked-files))
+      (with-temp-buffer
+        (insert-file-contents file)
+        (goto-char (point-min))
+        (condition-case nil
+            (while t
+              (let* ((f (read (current-buffer)))
+                     (bad (egaf-doccheck--form-clears-mode-line-p f)))
+                (when bad
+                  (error "%s: clears `mode-line-format' (`%S'); all EGAF app buffers must preserve native Emacs mode-line"
+                         (file-relative-name file root) bad))))
+          (end-of-file nil))))
+    checked-files))
 
 (defun egaf-doccheck--walk-ast (form md-file pub-tbl local-defs)
   "Recursively validate `egaf-*' calls and `&key' keywords in FORM."
@@ -378,20 +430,28 @@
     (length blocks)))
 
 (let* ((root (egaf-doccheck--repo-root))
+       (_ (dolist (dir (append (file-expand-wildcards (expand-file-name "packages/*" root))
+                               (file-expand-wildcards (expand-file-name "apps/egaf-*" root))))
+            (when (file-directory-p dir)
+              (add-to-list 'load-path dir))))
        (egaf-entry (expand-file-name "packages/egaf/egaf.el" root))
        (pub-tbl (egaf-doccheck--public-symbols egaf-entry))
        (guide-md (expand-file-name "docs/building-egaf-apps.md" root))
        (egaf-md (expand-file-name "packages/egaf/README.md" root))
        (mon-md (expand-file-name "apps/egaf-monitor/README.md" root))
        (ncm-md (expand-file-name "apps/egaf-ncm/README.md" root))
+       (xyz-md (expand-file-name "apps/egaf-xyz/README.md" root))
        (mesh-md (expand-file-name "apps/egaf-mesh/README.md" root))
+       (doc-files (cl-remove-if-not #'file-readable-p
+                                    (list guide-md egaf-md mon-md ncm-md xyz-md mesh-md)))
        (total-blocks 0))
-  (let ((app-count (egaf-doccheck--check-app-shortcuts root)))
+  (let ((app-count (egaf-doccheck--check-app-shortcuts root))
+        (ml-files (egaf-doccheck--check-app-mode-lines root)))
     (egaf-doccheck--check-shell-keyword-table guide-md)
-    (dolist (f (list guide-md egaf-md mon-md ncm-md mesh-md))
+    (dolist (f doc-files)
       (egaf-doccheck--check-inline-symbols f pub-tbl)
       (setq total-blocks (+ total-blocks (egaf-doccheck--check-code-blocks f pub-tbl))))
-    (princ (format "EGAF docs verified: 5 files, %d elisp blocks, %d app shortcuts, shell keywords 1:1\n"
-                   total-blocks app-count))))
+    (princ (format "EGAF docs verified: %d files, %d elisp blocks, %d app shortcuts, %d files mode-line preserved, shell keywords 1:1\n"
+                   (length doc-files) total-blocks app-count ml-files))))
 
 ;;; check-egaf-docs.el ends here

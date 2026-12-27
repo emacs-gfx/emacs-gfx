@@ -61,6 +61,87 @@ custom styles registered via `egaf-register-style' are also accepted."
                  (string :tag "Monospace Font Family"))
   :group 'egaf)
 
+(defcustom egaf-typography-presets
+  '((system
+     :label "系统黑体"
+     :hint "SF Pro + 苹方 (平台原生清晰)"
+     :font-sans nil
+     :font-num "tabular"
+     :font-mono nil)
+    (wenkai
+     :label "霞鹜文楷"
+     :hint "PragmataPro + 霞鹜文楷 (温润人文)"
+     :font-sans "PragmataPro, LXGW WenKai, 霞鹜文楷, PingFang SC"
+     :font-num "PragmataPro, LXGW WenKai Mono, 霞鹜文楷等宽, PingFang SC"
+     :font-mono "PragmataPro, LXGW WenKai Mono, 霞鹜文楷等宽, Menlo")
+    (editorial
+     :label "人文宋体"
+     :hint "Charter + 思源/宋刻衬线 (纸书杂志感)"
+     :font-sans "Charter, Georgia, Source Han Serif SC, Songti SC, STSong, Noto Serif CJK SC, PingFang SC"
+     :font-num "Charter, Georgia, Source Han Serif SC, Songti SC, PingFang SC"
+     :font-mono "PragmataPro, Menlo, Songti SC")
+    (modern-round
+     :label "几何圆体"
+     :hint "Avenir Next + 苹方 (通透现代)"
+     :font-sans "Avenir Next, Helvetica Neue, PingFang SC, Hiragino Sans GB"
+     :font-num "Avenir Next, SF Mono, PingFang SC"
+     :font-mono "SF Mono, Menlo, PingFang SC")
+    (classic-kai
+     :label "书卷楷体"
+     :hint "Palatino + 楷体 (书斋慢读)"
+     :font-sans "Palatino, Baskerville, Kaiti SC, STKaiti, LXGW WenKai, PingFang SC"
+     :font-num "Palatino, Menlo, Kaiti SC, PingFang SC"
+     :font-mono "PragmataPro, Menlo, Kaiti SC")
+    (sarasa-geek
+     :label "更纱极客"
+     :hint "PragmataPro / JetBrains + 更纱黑体 (等高对齐)"
+     :font-sans "PragmataPro, JetBrains Mono, Sarasa UI SC, Sarasa Gothic SC, PingFang SC"
+     :font-num "PragmataPro, JetBrains Mono, Sarasa Mono SC, Menlo"
+     :font-mono "PragmataPro, JetBrains Mono, Sarasa Mono SC, Menlo"))
+  "Curated CJK x Latin typography presets available across all EGAF apps.
+Each entry is `(ID :label STR :hint STR :font-sans STACK :font-num STACK
+:font-mono STACK)'.  Native CoreText, DirectWrite, and Pango backends cascade
+across comma-separated font families per glyph."
+  :type '(alist :key-type symbol :value-type plist)
+  :group 'egaf)
+
+(defcustom egaf-default-typography 'system
+  "Default typography preset for EGAF applications.
+May be a symbol key from `egaf-typography-presets' (default `system'), a font
+family stack string, or a plist with `:font-sans', `:font-num', `:font-mono'."
+  :type '(choice (const :tag "System Sans (SF Pro + PingFang)" system)
+                 (const :tag "LXGW WenKai (PragmataPro + WenKai)" wenkai)
+                 (const :tag "Editorial Serif (Charter + Songti)" editorial)
+                 (const :tag "Modern Geometric (Avenir Next + PingFang)" modern-round)
+                 (const :tag "Classic Kai (Palatino + Kaiti)" classic-kai)
+                 (const :tag "Sarasa Geek (JetBrains/Pragmata + Sarasa)" sarasa-geek)
+                 (string :tag "Custom Font Family Stack")
+                 (plist :tag "Custom Typography Plist"))
+  :group 'egaf)
+
+(defun egaf-typography-preset (spec)
+  "Resolve typography SPEC (preset symbol, stack string, or plist) to a plist."
+  (cond
+   ((and (stringp spec) (not (string-empty-p spec)))
+    (list :typography 'custom
+          :label spec
+          :hint "自定义字体栈"
+          :font-sans spec
+          :font-num spec
+          :font-mono nil))
+   ((and (consp spec) (keywordp (car spec)))
+    (append (list :typography (or (plist-get spec :typography) 'custom)
+                  :label (or (plist-get spec :label) "自定义排版"))
+            spec))
+   (t
+    (let* ((sym (if (symbolp spec) spec egaf-default-typography))
+           (hit (or (assq sym egaf-typography-presets)
+                    (assq 'system egaf-typography-presets))))
+      (if hit
+          (append (list :typography (car hit)) (cdr hit))
+        (list :typography 'system :label "系统黑体"
+              :font-sans nil :font-num "tabular" :font-mono nil))))))
+
 (defcustom egaf-motion-enabled t
   "When non-nil, enable smooth 60 FPS spring and declarative transitions."
   :type 'boolean
@@ -68,37 +149,50 @@ custom styles registered via `egaf-register-style' are also accepted."
 
 ;;;; RGBA Color Math & Smooth Color Interpolation
 
+(defvar egaf--hex-rgba-cache (make-hash-table :test #'equal :size 256)
+  "Bounded cache mapping color strings to `(R G B A)' float lists.")
+
+(defvar egaf--color-alpha-cache (make-hash-table :test #'equal :size 256)
+  "Bounded cache mapping `(COLOR . ALPHA-Q)' to `#RRGGBBAA' strings.")
+
+(defvar egaf--color-mix-cache (make-hash-table :test #'equal :size 256)
+  "Bounded cache mapping `(COLOR-A COLOR-B RATIO-Q)' to `#RRGGBB' strings.")
+
 (defun egaf--parse-hex-rgba (color)
   "Convert COLOR (hex `#RGB', `#RRGGBB', `#RRGGBBAA', or name) to `(R G B A)'."
-  (cond
-   ((and (stringp color)
-         (string-match
-          "\\`#\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\'"
-          color))
-    (list (/ (float (string-to-number (match-string 1 color) 16)) 255.0)
-          (/ (float (string-to-number (match-string 2 color) 16)) 255.0)
-          (/ (float (string-to-number (match-string 3 color) 16)) 255.0)
-          (/ (float (string-to-number (match-string 4 color) 16)) 255.0)))
-   ((and (stringp color)
-         (string-match
-          "\\`#\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\'"
-          color))
-    (list (/ (float (string-to-number (match-string 1 color) 16)) 255.0)
-          (/ (float (string-to-number (match-string 2 color) 16)) 255.0)
-          (/ (float (string-to-number (match-string 3 color) 16)) 255.0)
-          1.0))
-   ((and (stringp color)
-         (string-match
-          "\\`#\\([0-9a-fA-F]\\)\\([0-9a-fA-F]\\)\\([0-9a-fA-F]\\)\\'"
-          color))
-    (list (/ (float (string-to-number (match-string 1 color) 16)) 15.0)
-          (/ (float (string-to-number (match-string 2 color) 16)) 15.0)
-          (/ (float (string-to-number (match-string 3 color) 16)) 15.0)
-          1.0))
-   ((stringp color)
-    (let ((rgb (or (ignore-errors (color-name-to-rgb color)) '(0.5 0.5 0.5))))
-      (list (nth 0 rgb) (nth 1 rgb) (nth 2 rgb) 1.0)))
-   (t '(0.5 0.5 0.5 1.0))))
+  (if (not (stringp color))
+      '(0.5 0.5 0.5 1.0)
+    (or (gethash color egaf--hex-rgba-cache)
+        (let ((res
+               (cond
+                ((string-match
+                  "\\`#\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\'"
+                  color)
+                 (list (/ (float (string-to-number (match-string 1 color) 16)) 255.0)
+                       (/ (float (string-to-number (match-string 2 color) 16)) 255.0)
+                       (/ (float (string-to-number (match-string 3 color) 16)) 255.0)
+                       (/ (float (string-to-number (match-string 4 color) 16)) 255.0)))
+                ((string-match
+                  "\\`#\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\([0-9a-fA-F]\\{2\\}\\)\\'"
+                  color)
+                 (list (/ (float (string-to-number (match-string 1 color) 16)) 255.0)
+                       (/ (float (string-to-number (match-string 2 color) 16)) 255.0)
+                       (/ (float (string-to-number (match-string 3 color) 16)) 255.0)
+                       1.0))
+                ((string-match
+                  "\\`#\\([0-9a-fA-F]\\)\\([0-9a-fA-F]\\)\\([0-9a-fA-F]\\)\\'"
+                  color)
+                 (list (/ (float (string-to-number (match-string 1 color) 16)) 15.0)
+                       (/ (float (string-to-number (match-string 2 color) 16)) 15.0)
+                       (/ (float (string-to-number (match-string 3 color) 16)) 15.0)
+                       1.0))
+                (t
+                 (let ((rgb (or (ignore-errors (color-name-to-rgb color))
+                                '(0.5 0.5 0.5))))
+                   (list (nth 0 rgb) (nth 1 rgb) (nth 2 rgb) 1.0))))))
+          (when (> (hash-table-count egaf--hex-rgba-cache) 4096)
+            (clrhash egaf--hex-rgba-cache))
+          (puthash color res egaf--hex-rgba-cache)))))
 
 (defun egaf--rgb-to-hex (r g b &optional alpha)
   "Format R, G, B (and optional ALPHA) in 0..1 as `#RRGGBB' or `#RRGGBBAA'."
@@ -115,18 +209,35 @@ custom styles registered via `egaf-register-style' are also accepted."
 
 (defun egaf-color-alpha (color alpha)
   "Return COLOR with opacity ALPHA (0.0..1.0) encoded as `#RRGGBBAA'."
-  (let ((rgba (egaf--parse-hex-rgba color)))
-    (egaf--rgb-to-hex (nth 0 rgba) (nth 1 rgba) (nth 2 rgba) alpha)))
+  (let* ((ai (round (* (max 0.0 (min 1.0 (float alpha))) 255.0)))
+         (ckey (and (stringp color) (cons color ai))))
+    (or (and ckey (gethash ckey egaf--color-alpha-cache))
+        (let* ((rgba (egaf--parse-hex-rgba color))
+               (res (egaf--rgb-to-hex (nth 0 rgba) (nth 1 rgba) (nth 2 rgba) alpha)))
+          (when ckey
+            (when (> (hash-table-count egaf--color-alpha-cache) 4096)
+              (clrhash egaf--color-alpha-cache))
+            (puthash ckey res egaf--color-alpha-cache))
+          res))))
 
 (defun egaf-color-mix (color-a color-b ratio)
   "Linearly interpolate RGB between COLOR-A and COLOR-B by RATIO (0.0..1.0)."
   (let* ((t0 (max 0.0 (min 1.0 (float ratio))))
-         (a (egaf--parse-hex-rgba color-a))
-         (b (egaf--parse-hex-rgba color-b)))
-    (egaf--rgb-to-hex
-     (+ (* (nth 0 a) (- 1.0 t0)) (* (nth 0 b) t0))
-     (+ (* (nth 1 a) (- 1.0 t0)) (* (nth 1 b) t0))
-     (+ (* (nth 2 a) (- 1.0 t0)) (* (nth 2 b) t0)))))
+         (rq (round (* t0 1000.0)))
+         (ckey (and (stringp color-a) (stringp color-b)
+                    (list color-a color-b rq))))
+    (or (and ckey (gethash ckey egaf--color-mix-cache))
+        (let* ((a (egaf--parse-hex-rgba color-a))
+               (b (egaf--parse-hex-rgba color-b))
+               (res (egaf--rgb-to-hex
+                     (+ (* (nth 0 a) (- 1.0 t0)) (* (nth 0 b) t0))
+                     (+ (* (nth 1 a) (- 1.0 t0)) (* (nth 1 b) t0))
+                     (+ (* (nth 2 a) (- 1.0 t0)) (* (nth 2 b) t0)))))
+          (when ckey
+            (when (> (hash-table-count egaf--color-mix-cache) 4096)
+              (clrhash egaf--color-mix-cache))
+            (puthash ckey res egaf--color-mix-cache))
+          res))))
 
 (defun egaf-color-lerp (color-a color-b ratio)
   "Interpolate RGBA (including alpha) between COLOR-A and COLOR-B by RATIO."
@@ -247,8 +358,35 @@ references, `:hover', `:active', `:focus', `:focus-visible', `:disabled',
     :focus-visible :disabled-style :selected-style :checked-style)
   "Pseudo-state plist keys merged (rather than overwritten) across classes.")
 
+(defvar egaf--tracking-viewport-read nil
+  "Dynamically set non-nil when render/style expansion reads viewport size.")
+
+(defconst egaf--non-var-prop-keys
+  '(:on-click :on-double-click :on-context-menu
+    :on-pointer-down :on-pointer-up :on-hover
+    :on-pointer-move :on-drag :on-wheel :on-key
+    :on-click-capture :on-change :on-submit
+    :draw :render :render-item :keymap :model :bind
+    :dom :dom-item :virtual-items :items :data :columns :rows :groups)
+  "Node property keys skipped during `($ :var)' style token resolution.")
+
+(defun egaf--contains-var-ref-p (form)
+  "Return non-nil if FORM contains any `($ ...)' variable reference.
+Zero heap allocations."
+  (and (consp form)
+       (not (functionp form))
+       (or (eq (car form) '$)
+           (let ((cur form)
+                 (hit nil))
+             (while (and (consp cur) (not hit))
+               (when (consp (car cur))
+                 (setq hit (egaf--contains-var-ref-p (car cur))))
+               (setq cur (cdr cur)))
+             hit))))
+
 (defun egaf--eval-container-rules (rules avail-w)
   "Evaluate `:container' breakpoint RULES against width AVAIL-W."
+  (setq egaf--tracking-viewport-read t)
   (let ((acc nil)
         (w (float (or avail-w 1000.0))))
     (dolist (rule rules)
@@ -295,25 +433,34 @@ references, `:hover', `:active', `:focus', `:focus-visible', `:disabled',
         (when-let* ((cmatched (egaf--eval-container-rules crules avail-w)))
           (setq eff (egaf--merge-plists eff cmatched))))
       ;; Resolve scoped `($ :var)' references across non-callback attributes.
-      (if vars
-          (let ((out nil)
-                (p eff)
-                (any-changed nil))
-            (while p
-              (let* ((k (car p))
-                     (v (cadr p))
-                     (rv (if (memq k '(:on-click :on-double-click :on-context-menu
-                                       :on-pointer-down :on-pointer-up :on-hover
-                                       :on-pointer-move :on-drag :on-wheel :on-key
-                                       :on-click-capture :on-change :on-submit
-                                       :draw :render :render-item :keymap :model :bind))
-                             v
-                           (egaf-resolve-vars v vars))))
-                (unless (eq rv v) (setq any-changed t))
-                (setq out (cons rv (cons k out))))
-              (setq p (cddr p)))
-            (if any-changed (nreverse out) eff))
-        eff))))
+      ;; Fast-path the >99.9% of nodes without `($ :var)' with zero allocations.
+      (if (not vars)
+          eff
+        (let ((p eff)
+              (has-var nil))
+          (while (and p (not has-var))
+            (let ((v (cadr p)))
+              (when (and (consp v)
+                         (not (memq (car p) egaf--non-var-prop-keys))
+                         (egaf--contains-var-ref-p v))
+                (setq has-var t)))
+            (setq p (cddr p)))
+          (if (not has-var)
+              eff
+            (let ((out nil)
+                  (cur eff)
+                  (any-changed nil))
+              (while cur
+                (let* ((k (car cur))
+                       (v (cadr cur))
+                       (rv (if (or (not (consp v))
+                                   (memq k egaf--non-var-prop-keys))
+                               v
+                             (egaf-resolve-vars v vars))))
+                  (unless (eq rv v) (setq any-changed t))
+                  (setq out (cons rv (cons k out))))
+                (setq cur (cddr cur)))
+              (if any-changed (nreverse out) eff))))))))
 
 ;;;; Built-in Palettes, Aesthetics & Custom Style Presets
 
@@ -460,7 +607,7 @@ references, `:hover', `:active', `:focus', `:focus-visible', `:disabled',
          (bg (or (plist-get hp :surface-0) (plist-get base :bg)))
          (fg (or (plist-get hp :ink-1) (plist-get base :text)))
          (accent (or (plist-get hp :accent) (plist-get base :accent)))
-         (accent-fg (or (plist-get hp :accent-fg) "#ffffff")))
+         (btn-bg (egaf-host-theme--solid-button-bg accent dark-p)))
     (egaf--merge-plists
      base
      (append
@@ -491,13 +638,13 @@ references, `:hover', `:active', `:focus', `:focus-visible', `:disabled',
             :text-inverse bg
             :accent accent
             :accent-hover (egaf-color-mix accent (if dark-p "#ffffff" "#000000") 0.14)
-            :accent-soft (plist-get hp :accent-soft)
-            :accent-border (plist-get hp :accent-border)
-            :accent-text accent-fg
-            :cta-bg accent
-            :cta-hover (egaf-color-mix accent (if dark-p "#ffffff" "#000000") 0.12)
-            :cta-active (egaf-color-mix accent "#000000" 0.16)
-            :cta-text accent-fg
+            :accent-soft (egaf-color-alpha accent (if dark-p 0.14 0.10))
+            :accent-border (egaf-color-alpha accent (if dark-p 0.32 0.24))
+            :accent-text "#FFFFFF"
+            :cta-bg btn-bg
+            :cta-hover (egaf-color-mix btn-bg "#ffffff" 0.12)
+            :cta-active (egaf-color-mix btn-bg "#000000" 0.16)
+            :cta-text "#FFFFFF"
             :success (plist-get hp :ok)
             :success-soft (plist-get hp :ok-soft)
             :warning (plist-get hp :warn)
@@ -591,31 +738,31 @@ references, `:hover', `:active', `:focus', `:focus-visible', `:disabled',
      (let ((mfont (or mono-font "Menlo")))
        (list :aesthetic 'terminal
              :font-sans mfont :font-mono mfont :mono-all t
-             :bg (if dark-p "#050a08" "#f2f7f4")
-             :bg-subtle (if dark-p "#08120e" "#e4efe9")
-             :surface (if dark-p "#0a1611" "#ffffff")
-             :surface-2 (if dark-p "#10241b" "#d9ebe1")
-             :surface-hover (if dark-p "#163326" "#c6e2d3")
-             :surface-active (if dark-p "#1e4635" "#b0d5c1")
-             :surface-elevated (if dark-p "#0d1d16" "#ffffff")
-             :input-bg (if dark-p "#030705" "#ffffff")
-             :border (if dark-p "#1d4a36" "#7fa893")
-             :border-subtle (if dark-p "#122e22" "#b7d1c3")
-             :border-strong (if dark-p "#22c55e" "#15803d")
-             :border-focus (if dark-p "#4ade80" "#15803d")
-             :text (if dark-p "#d1fae5" "#062c1b")
-             :text-secondary (if dark-p "#86efac" "#14532d")
-             :text-muted (if dark-p "#4d9c70" "#3f7a5a")
-             :text-subtle (if dark-p "#2e6b49" "#6ea186")
-             :accent (if dark-p "#22c55e" "#15803d")
-             :accent-hover (if dark-p "#4ade80" "#166534")
-             :accent-soft (if dark-p "#0d2e1e" "#dcfce7")
-             :accent-border (if dark-p "#22c55e" "#15803d")
-             :accent-text (if dark-p "#050a08" "#ffffff")
-             :cta-bg (if dark-p "#22c55e" "#15803d")
-             :cta-hover (if dark-p "#4ade80" "#166534")
-             :cta-active (if dark-p "#16a34a" "#14532d")
-             :cta-text (if dark-p "#050a08" "#ffffff")
+             :bg (if dark-p "#0b0e14" "#f4f6f9")
+             :bg-subtle (if dark-p "#10151f" "#ebeef4")
+             :surface (if dark-p "#131924" "#ffffff")
+             :surface-2 (if dark-p "#1b2332" "#e2e7f0")
+             :surface-hover (if dark-p "#232d40" "#d5dce8")
+             :surface-active (if dark-p "#2c384f" "#c5cfdf")
+             :surface-elevated (if dark-p "#171e2b" "#ffffff")
+             :input-bg (if dark-p "#080b10" "#ffffff")
+             :border (if dark-p "#263246" "#cbd5e1")
+             :border-subtle (if dark-p "#1b2434" "#e2e8f0")
+             :border-strong (if dark-p "#475569" "#64748b")
+             :border-focus (if dark-p "#4c8dff" "#2563eb")
+             :text (if dark-p "#e2e8f0" "#0f172a")
+             :text-secondary (if dark-p "#cbd5e1" "#334155")
+             :text-muted (if dark-p "#94a3b8" "#64748b")
+             :text-subtle (if dark-p "#64748b" "#94a3b8")
+             :accent (if dark-p "#4c8dff" "#2563eb")
+             :accent-hover (if dark-p "#669eff" "#1d4ed8")
+             :accent-soft (if dark-p "#4c8dff22" "#2563eb16")
+             :accent-border (if dark-p "#4c8dff52" "#2563eb45")
+             :accent-text "#ffffff"
+             :cta-bg (if dark-p "#2563eb" "#1e293b")
+             :cta-hover (if dark-p "#3b82f6" "#334155")
+             :cta-active (if dark-p "#1d4ed8" "#0f172a")
+             :cta-text "#ffffff"
              :radius-xs 0.0 :radius-sm 0.0 :radius-md 0.0 :radius-lg 0.0 :radius-xl 0.0
              :radius-control 0.0 :radius-card 0.0 :radius-badge 0.0 :radius-toggle 0.0
              :border-width 1.0 :card-border-width 1.0
@@ -639,10 +786,12 @@ RENDER-OVERRIDES is a plist of widget render override functions (e.g.
            egaf--style-registry)
   name)
 
-(defun egaf-style-resolve (&optional palette aesthetic overrides)
-  "Resolve PALETTE x AESTHETIC x OVERRIDES into a complete EGAF style plist.
+(defun egaf-style-resolve (&optional palette aesthetic overrides typography)
+  "Resolve PALETTE x AESTHETIC x TYPOGRAPHY x OVERRIDES into a style plist.
 PALETTE is `dark', `light', `emacs', or a color plist.
-AESTHETIC is `modern', `editorial', `brutalist', `terminal', or registered."
+AESTHETIC is `modern', `editorial', `brutalist', `terminal', or registered.
+TYPOGRAPHY is a preset symbol from `egaf-typography-presets', a font stack
+string, or a plist with `:font-sans', `:font-num', and `:font-mono'."
   (let* ((aes-spec (or aesthetic egaf-default-aesthetic 'modern))
          (custom-reg (and (symbolp aes-spec) (gethash aes-spec egaf--style-registry)))
          (base-aes (if custom-reg (or (plist-get custom-reg :extends) 'modern) aes-spec))
@@ -650,6 +799,9 @@ AESTHETIC is `modern', `editorial', `brutalist', `terminal', or registered."
                        (and custom-reg (plist-get custom-reg :palette))
                        egaf-default-palette
                        'emacs))
+         (typo-explicit-p (not (null typography)))
+         (typo-pl (egaf-typography-preset (or typography egaf-default-typography 'system)))
+         (typo-id (plist-get typo-pl :typography))
          (pal-pl
           (cond
            ((eq pal-spec 'light) egaf--light-palette)
@@ -687,7 +839,10 @@ AESTHETIC is `modern', `editorial', `brutalist', `terminal', or registered."
                      (and (stringp f) (not (string-empty-p f)) f))))
          (merged (egaf--merge-plists
                   (append egaf--base-scale
-                          (list :font-sans egaf-font-family
+                          (list :typography typo-id
+                                :typography-label (plist-get typo-pl :label)
+                                :font-sans egaf-font-family
+                                :font-num "tabular"
                                 :font-mono mono))
                   pal-pl))
          (aes-toks (egaf--aesthetic-tokens base-aes dark-p mono)))
@@ -713,6 +868,23 @@ AESTHETIC is `modern', `editorial', `brutalist', `terminal', or registered."
         (setq merged (plist-put merged :render-overrides
                                 (egaf--merge-plists
                                  (plist-get merged :render-overrides) ro)))))
+    ;; Apply typography axis (`system' explicitly clears non-terminal sans to OS default
+    ;; when requested directly; named CJKxLatin presets supply `:font-sans'/`:font-num'/`:font-mono').
+    (setq merged (plist-put merged :typography typo-id)
+          merged (plist-put merged :typography-label (plist-get typo-pl :label)))
+    (cond
+     ((not (eq typo-id 'system))
+      (when-let* ((fs (plist-get typo-pl :font-sans)))
+        (setq merged (plist-put merged :font-sans fs)))
+      (when-let* ((fnm (plist-get typo-pl :font-num)))
+        (setq merged (plist-put merged :font-num fnm)))
+      (when-let* ((fm (plist-get typo-pl :font-mono)))
+        (setq merged (plist-put merged :font-mono fm))))
+     (typo-explicit-p
+      (unless (plist-get merged :mono-all)
+        (setq merged (plist-put merged :font-sans egaf-font-family)))
+      (setq merged (plist-put merged :font-num "tabular")
+            merged (plist-put merged :font-mono mono))))
     (if overrides
         (egaf--merge-plists merged overrides)
       merged)))
@@ -741,6 +913,8 @@ Tier thresholds:
   `md' 640..899 px (tablet / half split)
   `lg' 900..1199 px (desktop)
   `xl' >= 1200 px (wide desktop)."
+  (unless width
+    (setq egaf--tracking-viewport-read t))
   (let ((w (float (or width
                       (and (boundp 'egaf--current-context)
                            (plist-get egaf--current-context :vw))
@@ -778,11 +952,11 @@ nearest smaller defined tier, falling back to the first defined tier."
 
 ;;;; Cross-Platform UI Scaling & Emacs-Idiomatic Dimension Resolution
 
-(defvar egaf-ui-scale-change-hook nil
-  "Normal hook run after `egaf-ui-scale' changes via `setopt' / Customize.")
+(defvar egaf-scale-change-hook nil
+  "Normal hook run after `egaf-scale' changes via `setopt' / Customize.")
 
-(defcustom egaf-ui-scale 'auto
-  "Global UI scale for all EGAF applications (`egaf-ncm', `egfx-browser', etc.).
+(defcustom egaf-scale 'auto
+  "Global UI density & HiDPI scale for all EGAF applications.
 - `auto' (or nil, default): Automatically scale to match the host Emacs frame's
   OS DPI and base font height (16 px `1rem' baseline = 1.0x), harmonizing macOS
   Retina, Windows 150%/200% DPI-aware frames, Linux Wayland/X11 `Xft.dpi', and
@@ -796,9 +970,9 @@ nearest smaller defined tier, falling back to the first defined tier."
                  (cons :tag "Fixed raw scale" (const :fixed) (number :tag "Scale")))
   :set (lambda (sym val)
          (set-default sym val)
-         (when (fboundp 'egaf--refresh-all-ui-scales)
-           (egaf--refresh-all-ui-scales))
-         (run-hooks 'egaf-ui-scale-change-hook))
+         (when (fboundp 'egaf--refresh-all-scales)
+           (egaf--refresh-all-scales))
+         (run-hooks 'egaf-scale-change-hook))
   :group 'egaf)
 
 (defun egaf--frame-em-px (&optional frame)
@@ -837,12 +1011,12 @@ for deterministic 1.0x headless layout and tests."
       (max 0.5 (min 3.5 (* auto-sc (float spec)))))
      (t auto-sc))))
 
-(defun egaf-ui-scale (&optional frame override)
-  "Return effective UI scale factor for FRAME (1.0 at standard 18 px baseline).
+(defun egaf-scale (&optional frame override)
+  "Return effective UI scale factor for FRAME (1.0 at standard 16 px baseline).
 When OVERRIDE is provided (and not nil/`inherit'), composes it on top of
-`egaf-ui-scale': a positive number multiplies the global scale, `(:fixed . N)'
+`egaf-scale': a positive number multiplies the global scale, `(:fixed . N)'
 locks an exact raw scale, and `auto' uses pure frame DPI/font scaling."
-  (let ((global-sc (egaf--resolve-scale-spec egaf-ui-scale frame)))
+  (let ((global-sc (egaf--resolve-scale-spec egaf-scale frame)))
     (cond
      ((or (null override) (eq override 'inherit))
       global-sc)
@@ -857,7 +1031,7 @@ locks an exact raw scale, and `auto' uses pure frame DPI/font scaling."
 
 (defun egaf-dp->px (dp &optional frame override)
   "Convert density-independent logical pixels DP to FRAME pixels."
-  (* (float dp) (egaf-ui-scale frame override)))
+  (* (float dp) (egaf-scale frame override)))
 
 (defun egaf--frame-char-w (&optional frame override)
   "Return effective character column width in FRAME coordinate pixels."
@@ -865,7 +1039,7 @@ locks an exact raw scale, and `auto' uses pure frame DPI/font scaling."
                      (or (frame-parent frame) frame))
                 (let ((sf (selected-frame)))
                   (and (frame-live-p sf) (or (frame-parent sf) sf)))))
-         (sc (egaf-ui-scale f override)))
+         (sc (egaf-scale f override)))
     (if (and f (display-graphic-p f))
         (float (max 4 (or (ignore-errors (frame-char-width f)) 9)))
       (* 9.0 sc))))
@@ -876,7 +1050,7 @@ locks an exact raw scale, and `auto' uses pure frame DPI/font scaling."
                      (or (frame-parent frame) frame))
                 (let ((sf (selected-frame)))
                   (and (frame-live-p sf) (or (frame-parent sf) sf)))))
-         (sc (egaf-ui-scale f override)))
+         (sc (egaf-scale f override)))
     (if (and f (display-graphic-p f))
         (float (max 8 (or (ignore-errors (frame-char-height f)) 16)))
       (* 16.0 sc))))
@@ -885,18 +1059,18 @@ locks an exact raw scale, and `auto' uses pure frame DPI/font scaling."
     (spec &key (axis 'x) default-dp container-px min-dp max-dp frame scale-override)
   "Resolve Emacs-idiomatic dimension SPEC into FRAME coordinate pixels.
 SPEC may be:
-- `auto' or nil: DEFAULT-DP scaled by `egaf-ui-scale'.
+- `auto' or nil: DEFAULT-DP scaled by `egaf-scale'.
 - integer N (> 0): Emacs character columns (AXIS `x') or text lines (AXIS `y').
 - float F (0.0 < F < 1.0): fraction of CONTAINER-PX (or FRAME pixel dimension).
 - float F (>= 1.0): multiple of frame base font height (`em').
-- `(dp . N)': density-independent logical pixels (scaled by `egaf-ui-scale').
+- `(dp . N)': density-independent logical pixels (scaled by `egaf-scale').
 - `(px . N)' or `(text-pixels . N)': raw unscaled frame pixels.
 Clamps to `[MIN-DP * scale, MAX-DP * scale]' when bounds are provided."
   (let* ((f (or (and (framep frame) (frame-live-p frame)
                      (or (frame-parent frame) frame))
                 (let ((sf (selected-frame)))
                   (and (frame-live-p sf) (or (frame-parent sf) sf)))))
-         (sc (egaf-ui-scale f scale-override))
+         (sc (egaf-scale f scale-override))
          (fallback-box
           (float
            (or container-px

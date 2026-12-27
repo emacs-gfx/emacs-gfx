@@ -508,7 +508,7 @@ buffer switch."
                    (egfx-browser--primary-browser-window)))
          (frame (and (window-live-p win) (window-frame win)))
          (sc (max 0.5 (if (egaf-app-p app)
-                          (egaf-app-effective-ui-scale app)
+                          (egaf-app-effective-scale app)
                         (egfx-browser--ui-scale frame)))))
     (/ (float (egfx-browser--shell-effective-topbar-height frame)) sc)))
 
@@ -705,7 +705,7 @@ and rasterizes glyphs natively at `dp * ui-scale * OS-DPI'."
         (egfx-browser--modal-scrim-sync)))))
 
 (defun egfx-browser--shell-on-ui-scale-change ()
-  "Propagate `egaf-ui-scale' or `egfx-browser-ui-scale' to browser EGAF apps."
+  "Propagate `egaf-scale' or `egfx-browser-ui-scale' to browser EGAF apps."
   (let ((ov (egfx-browser--shell-ui-scale-override)))
     (dolist (a (list egfx-browser--shell-app
                      egfx-browser--drawer-app
@@ -717,7 +717,7 @@ and rasterizes glyphs natively at `dp * ui-scale * OS-DPI'."
                      egfx-browser--find-egaf-app
                      egfx-browser--ctx-menu-app))
       (when (egaf-live-p a)
-        (egaf-set-ui-scale a ov)))
+        (egaf-set-scale a ov)))
     (when (and egfx-browser--find-egaf-open-p
                (fboundp 'egfx-browser--find-egaf-sync-geometry))
       (egfx-browser--find-egaf-sync-geometry))
@@ -750,7 +750,7 @@ and rasterizes glyphs natively at `dp * ui-scale * OS-DPI'."
       (when (fboundp 'egfx-refresh)
         (run-at-time 0 nil #'egfx-refresh)))))
 
-(add-hook 'egaf-ui-scale-change-hook #'egfx-browser--shell-on-ui-scale-change)
+(add-hook 'egaf-scale-change-hook #'egfx-browser--shell-on-ui-scale-change)
 
 ;; ---------------------------------------------------------------------------
 ;; Pure 3-State Shell & Dual-WebView Split Geometry Engine
@@ -1646,7 +1646,7 @@ Schedules automatic echo-area cleanup for any notification emitted by FN."
                                     (intern (format "shell-pin-%s" tid)))
                   (egaf-layout-rect egfx-browser--shell-app
                                     (intern (format "sb-tab-%s" tid)))))
-           (sc (max 0.5 (egaf-app-effective-ui-scale egfx-browser--shell-app)))
+           (sc (max 0.5 (egaf-app-effective-scale egfx-browser--shell-app)))
            (crect (egfx-browser--shell-chrome-rect))
            (ox (or (plist-get crect :x) 0))
            (oy (or (plist-get crect :y) 0)))
@@ -2029,7 +2029,7 @@ Schedules automatic echo-area cleanup for any notification emitted by FN."
                               (nth 0 (window-inside-pixel-edges win))
                             0))
                       (r (egaf-layout-rect app item-id))
-                      (sc (egaf-app-effective-ui-scale app))
+                      (sc (egaf-app-effective-scale app))
                       (ax (+ wx (if r (* (nth 0 r) sc) (* 40.0 sc)))))
                  (egfx-browser--shell-show-hover-preview buf ax))))))))
 
@@ -2808,14 +2808,14 @@ Falls back to `egfx-browser-edit-url' when the EGAF shell is inactive."
         target-app))))
 
 (defun egfx-browser--render-inline-url-bar (_app st height-dp _base-px)
-  "Render the active in-place inline URL `egaf-search-bar' of HEIGHT-DP."
+  "Render the active in-place inline URL `egaf-ui-search-bar' of HEIGHT-DP."
   (let ((fg-sec (egaf-style-get st :text-secondary))
         (surf2 (egaf-style-get st :surface-2))
         (hov-bg (egaf-style-get st :surface-hover))
         (bdr-foc (or (egaf-style-get st :border-focus) (egaf-style-get st :accent))))
     (egaf-hstack :key 'shell-addr-bar :id 'shell-addr-bar
                  :flex 1.0 :height height-dp :gap 4.0 :align 'center
-      (egaf-search-bar
+      (egaf-ui-search-bar
        :bind :inline-url :id 'shell-inline-url-box :input-id 'shell-inline-url-input
        :keycap nil :height height-dp :radius 4.0 :flex 1.0
        :placeholder "Enter URL or search query (RET to open, ESC to cancel)…"
@@ -4784,7 +4784,7 @@ Emacs `mode-line' whenever a window switches to any non-browser buffer."
           (egfx-refresh))
         (when (egaf-live-p app)
           (let* ((crect (egfx-browser--shell-chrome-rect))
-                 (sc (max 0.5 (egaf-app-effective-ui-scale app)))
+                 (sc (max 0.5 (egaf-app-effective-scale app)))
                  (cw (and crect (plist-get crect :w)))
                  (ch (and crect (plist-get crect :h)))
                  (lw (and (numberp cw) (> cw 0) (/ (float cw) sc)))
@@ -5718,7 +5718,7 @@ When IN-EMACS is non-nil on a download item, opens directly in Emacs."
       ;; Row 2: Full-width in-card direct-typing search bar
       (egaf-hstack :width 'fill :height 46.0 :padding '(0 12) :gap 8.0 :align 'center
                    :border-bottom (list 1.0 bdr-sub)
-        (egaf-search-bar
+        (egaf-ui-search-bar
          :bind :query :id 'omni-search :input-id 'omni-search-input
          :placeholder ph
          :flex 1.0
@@ -6151,7 +6151,7 @@ while the parent Emacs frame keeps rock-solid OS keyboard & IME focus."
     (when (egaf-live-p egfx-browser--omni-app)
       (when-let* ((cv (egaf-canvas-of egfx-browser--omni-app)))
         (egfx-configure cv :width card-w :height card-h))
-      (egaf-set-ui-scale egfx-browser--omni-app
+      (egaf-set-scale egfx-browser--omni-app
                          (egfx-browser--shell-ui-scale-override)))
     egfx-browser--omni-app))
 
@@ -6507,7 +6507,7 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
       (when (egaf-live-p app)
         (when-let* ((cv (egaf-canvas-of app)))
           (egfx-configure cv :width card-w :height card-h))
-        (egaf-set-ui-scale app (egfx-browser--shell-ui-scale-override)))
+        (egaf-set-scale app (egfx-browser--shell-ui-scale-override)))
       (define-key km (kbd "j") (lambda () (interactive) (egfx-browser--info-egaf-scroll 48)))
       (define-key km (kbd "n") (lambda () (interactive) (egfx-browser--info-egaf-scroll 48)))
       (define-key km (kbd "C-n") (lambda () (interactive) (egfx-browser--info-egaf-scroll 48)))
@@ -6851,7 +6851,7 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
     (when (egaf-live-p egfx-browser--toast-egaf-app)
       (when-let* ((cv (egaf-canvas-of egfx-browser--toast-egaf-app)))
         (egfx-configure cv :width card-w :height card-h))
-      (egaf-set-ui-scale egfx-browser--toast-egaf-app
+      (egaf-set-scale egfx-browser--toast-egaf-app
                          (egfx-browser--shell-ui-scale-override)))
     (egfx-browser--shell-sync-app-styles parent)
     (when (functionp setup-fn)
@@ -7138,7 +7138,7 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
          (no-hit-p (and has-q (null f-found) (= f-cnt 0))))
     (egaf-hstack :width 'fill :height 'fill :padding '(0 8) :gap 5.0 :align 'center
                  :bg surf :border (list 1.0 bdr) :radius 7.0
-      (egaf-search-bar
+      (egaf-ui-search-bar
        :bind :query :id 'find-bar-search :input-id 'find-bar-input
        :keycap nil :height 28.0 :radius 4.0 :flex 1.0
        :placeholder "Find in page…"
@@ -7262,7 +7262,7 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
                       emulation-mode-map-alists)))
     (egfx-browser--shell-sync-app-styles parent)
     (when (egaf-live-p egfx-browser--find-egaf-app)
-      (egaf-set-ui-scale egfx-browser--find-egaf-app
+      (egaf-set-scale egfx-browser--find-egaf-app
                          (egfx-browser--shell-ui-scale-override))
       (egaf-batch
         (egaf-set egfx-browser--find-egaf-app :query init-q)
@@ -7489,7 +7489,7 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
     (when (egaf-live-p egfx-browser--ctx-menu-app)
       (when-let* ((cv (egaf-canvas-of egfx-browser--ctx-menu-app)))
         (egfx-configure cv :width card-w :height card-h))
-      (egaf-set-ui-scale egfx-browser--ctx-menu-app
+      (egaf-set-scale egfx-browser--ctx-menu-app
                          (egfx-browser--shell-ui-scale-override))
       (egaf-batch
         (egaf-set egfx-browser--ctx-menu-app :title title)
@@ -7992,7 +7992,7 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
                      :border-bottom (list 1.0 bdr-sub)
           (if search-p
               (list
-               (egaf-search-bar
+               (egaf-ui-search-bar
                 :bind :query :id 'cmd-search :input-id 'cmd-search-input
                 :keycap nil :height 28.0 :radius 3.0 :flex 1.0
                 :placeholder "Filter all 65+ browser commands (key, name, or section)…"
@@ -8303,7 +8303,7 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
         (when (egaf-live-p egfx-browser--cmd-egaf-app)
           (when-let* ((cv (egaf-canvas-of egfx-browser--cmd-egaf-app)))
             (egfx-configure cv :width card-w :height card-h))
-          (egaf-set-ui-scale egfx-browser--cmd-egaf-app
+          (egaf-set-scale egfx-browser--cmd-egaf-app
                              (egfx-browser--shell-ui-scale-override)))
         (egfx-browser--shell-sync-app-styles parent)
         (if (or egfx-browser--force-egaf-shell

@@ -311,7 +311,7 @@
     (quit nil)
     (error
      (when (egaf-live-p app)
-       (egaf-notify app (error-message-string err) :variant 'danger)))))
+       (egaf-ui-notify app (error-message-string err) :variant 'danger)))))
 
 (defun egaf-mesh--active-work-context (app)
   "Inspect visible windows beside APP to highlight active terminal/tab rows."
@@ -325,10 +325,10 @@
          (pty-cwds nil)
          (dired-nodes nil))
     (dolist (b (buffer-list))
-      (when (buffer-live-p b)
+      (when (and (buffer-live-p b)
+                 (eq (buffer-local-value 'major-mode b) 'egfx-mesh-term-mode))
         (with-current-buffer b
-          (when (and (derived-mode-p 'egfx-mesh-term-mode)
-                     (bound-and-true-p egfx-mesh-term--node)
+          (when (and (bound-and-true-p egfx-mesh-term--node)
                      (bound-and-true-p egfx-mesh-term--pty-id)
                      (stringp (bound-and-true-p egfx-mesh-term--cwd))
                      (not (string-empty-p egfx-mesh-term--cwd)))
@@ -478,7 +478,7 @@
         (egaf-set app :add-open nil)
         (egaf-set app :add-host "")
         (egaf-set app :fleet-open nil))
-      (egaf-notify
+      (egaf-ui-notify
        app (format "Connecting %s (auto-deploying Mesh peer)..." host)
        :variant 'info)
       (egfx-mesh-connect-async
@@ -489,13 +489,13 @@
              (egaf-set app :connecting-host nil)
              (egaf-set app :selected-node real-host))
            (egaf-mesh-refresh)
-           (egaf-notify app (format "Connected to %s" real-host)
+           (egaf-ui-notify app (format "Connected to %s" real-host)
                         :variant 'success)))
        (lambda (err-msg)
          (when (egaf-live-p app)
            (egaf-set app :connecting-host nil)
            (egaf-mesh-refresh)
-           (egaf-notify app (format "%s: %s" host err-msg)
+           (egaf-ui-notify app (format "%s: %s" host err-msg)
                         :variant 'danger)))))))
 
 (defun egaf-mesh--submit-add-form (app)
@@ -507,7 +507,7 @@
          (target (egaf-mesh--assemble-connect-target h u p ents)))
     (if (null target)
         (progn
-          (egaf-notify app "Enter a host name or IP address" :variant 'warning)
+          (egaf-ui-notify app "Enter a host name or IP address" :variant 'warning)
           (ignore-errors (egaf-focus app 'mesh-add-host)))
       (egaf-mesh--connect-target app target))))
 
@@ -518,7 +518,7 @@
 (defun egaf-mesh--reconnect-machine (app host)
   "Reconnect remote HOST asynchronously."
   (egaf-set app :connecting-host host)
-  (egaf-notify app (format "Reconnecting %s..." host) :variant 'info)
+  (egaf-ui-notify app (format "Reconnecting %s..." host) :variant 'info)
   (egfx-mesh-connect-async
    host "split"
    (lambda (real-host _res)
@@ -527,12 +527,12 @@
          (egaf-set app :connecting-host nil)
          (egaf-set app :selected-node real-host))
        (egaf-mesh-refresh)
-       (egaf-notify app (format "Connected to %s" real-host) :variant 'success)))
+       (egaf-ui-notify app (format "Connected to %s" real-host) :variant 'success)))
    (lambda (err-msg)
      (when (egaf-live-p app)
        (egaf-set app :connecting-host nil)
        (egaf-mesh-refresh)
-       (egaf-notify app (format "%s: %s" host err-msg) :variant 'danger)))))
+       (egaf-ui-notify app (format "%s: %s" host err-msg) :variant 'danger)))))
 
 (defun egaf-mesh--disconnect-machine (app host)
   "Disconnect remote HOST cleanly and switch back to `local'."
@@ -542,7 +542,7 @@
      (when (egaf-live-p app)
        (egaf-set app :selected-node "local")
        (egaf-mesh-refresh)
-       (egaf-notify app (format "Disconnected %s" host) :variant 'info)))))
+       (egaf-ui-notify app (format "Disconnected %s" host) :variant 'info)))))
 
 (defun egaf-mesh--next-pty-name (prefix host-ptys)
   "Pick next unused `<PREFIX>-N' identifier on HOST-PTYS."
@@ -1069,7 +1069,7 @@
                      (lambda (_r) (egaf-mesh-refresh))
                      (lambda (err)
                        (when (egaf-live-p app)
-                         (egaf-notify app err :variant 'danger))))))))))
+                         (egaf-ui-notify app err :variant 'danger))))))))))
 
 (defun egaf-mesh--render-page-row (app hkey wt active-tids active-urls tk compact-p)
   "Render one `1:1'-synced live browser tab row."
@@ -1275,7 +1275,7 @@
         (lambda (_e) (egaf-mesh--toggle-add-form app 'close))
         "Close (ESC)"))
      ;; Field 1: Host or IP
-     (egaf-input
+     (egaf-ui-input
       app :add-host
       :key 'mesh-add-host-in :id 'mesh-add-host
       :label "Host or IP" :width 'fill
@@ -1285,13 +1285,13 @@
      (egaf-grid
       :key 'mesh-add-user-port :width 'fill :gap 6.0
       :cols '((:fr 1) 66)
-      (egaf-input
+      (egaf-ui-input
        app :add-user
        :key 'mesh-add-user-in :id 'mesh-add-user
        :label "User" :width 'fill
        :placeholder "ubuntu"
        :on-submit (lambda (_v) (egaf-mesh--submit-add-form app)))
-      (egaf-input
+      (egaf-ui-input
        app :add-port
        :key 'mesh-add-port-in :id 'mesh-add-port
        :label "Port" :width 'fill

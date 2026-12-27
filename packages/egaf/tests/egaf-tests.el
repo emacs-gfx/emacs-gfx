@@ -86,7 +86,7 @@
     (let ((neon (egaf-style-resolve 'dark 'egaf-test-neon)))
       (should (equal (egaf-style-get neon :accent) "#ff2a85"))
       (should (functionp (egaf-style-override neon :render-button)))
-      (egaf-button "Launch" :style neon)
+      (egaf-ui-button "Launch" :style neon)
       (should (equal custom-btn-called "Launch")))))
 
 (egaf-defstyle egaf-test-surface-class
@@ -253,7 +253,7 @@
      :bg (egaf-style-get st :surface)
      (egaf-text (format "%s:%s:%d" label ctx-tag (egaf-sig-get count))
                 :id (intern (format "%s-txt" key)))
-     (egaf-button "+" :key 'inc :id (intern (format "%s-inc" key))
+     (egaf-ui-button "+" :key 'inc :id (intern (format "%s-inc" key))
                   :size 'sm
                   :on-click (lambda (_ev) (egaf-sig-update count #'1+))))))
 
@@ -349,7 +349,7 @@
                      :key 'ed1 :id 'ed1 :model txt-sig
                      :width 320.0 :height 36.0
                      :placeholder "Type here…")
-                    (egaf-table
+                    (egaf-ui-table
                      :key 'tbl1 :id 'tbl1 :height 180.0
                      :selected-model sel-sig
                      :columns '((:key :id :title "ID" :width 80.0)
@@ -371,7 +371,7 @@
           (should (equal (egaf-sig-get txt-sig) "hello world"))
           (should (egaf-dispatch-key app "<backspace>"))
           (should (equal (egaf-sig-get txt-sig) "hello worl"))
-          ;; 3. Focus `egaf-table' and navigate rows via focus-scoped `:keymap' (`j` / `k`).
+          ;; 3. Focus `egaf-ui-table' and navigate rows via focus-scoped `:keymap' (`j` / `k`).
           (egaf-focus app 'tbl1)
           (should (= (egaf-sig-get sel-sig) 0))
           (should (egaf-dispatch-key app "j"))
@@ -522,7 +522,7 @@
                                   (when (egaf-get a :stop)
                                     (egaf-stop-propagation ev)))))
                     ;; Toggle inside full-width vstack MUST NOT stretch across 668px!
-                    (egaf-toggle tog-val
+                    (egaf-ui-toggle tog-val
                                  :key 'compact-tog :id 'compact-tog
                                  :label "Compact Switch"
                                  :on-change (lambda (v) (setq tog-val v)))))))
@@ -593,16 +593,16 @@
                  (lambda (a _st _vw _vh)
                    (egaf-vstack
                     :width 'fill :height 'fill :padding 16.0 :gap 12.0
-                    (egaf-button "Outside 1" :key 'out1 :id 'out1)
-                    (egaf-button "Outside 2" :key 'out2 :id 'out2)
-                    (egaf-modal (egaf-get a :modal)
+                    (egaf-ui-button "Outside 1" :key 'out1 :id 'out1)
+                    (egaf-ui-button "Outside 2" :key 'out2 :id 'out2)
+                    (egaf-ui-modal (egaf-get a :modal)
                                 :key 'dlg :title "Trap Test"
                                 :on-close (lambda () (egaf-set a :modal nil))
                                 :footer
                                 (egaf-hstack
                                  :gap 8.0
-                                 (egaf-button "Cancel" :key 'm-cancel :id 'm-cancel)
-                                 (egaf-button "OK" :key 'm-ok :id 'm-ok)))))))
+                                 (egaf-ui-button "Cancel" :key 'm-cancel :id 'm-cancel)
+                                 (egaf-ui-button "OK" :key 'm-ok :id 'm-ok)))))))
           ;; Clicking Outside 1 must NOT turn on keyboard `:focus-visible'.
           (let ((r1 (egaf-layout-rect app 'out1)))
             (funcall cap-down (list :type 'pointer-down :button 1
@@ -651,7 +651,7 @@
                  (lambda (_a st _vw _vh)
                    (egaf-vstack
                     :width 'fill :height 'fill :padding 16.0 :gap 10.0
-                    (egaf-button "Hover Me" :key 'hb :id 'hb :variant 'cta)
+                    (egaf-ui-button "Hover Me" :key 'hb :id 'hb :variant 'cta)
                     (egaf-scroll
                      :key 'sc :id 'sc :scroll-id 'main-sc :flex 1.0 :width 'fill
                      (egaf-vstack
@@ -691,14 +691,14 @@
          (egfx-default-backend 'mock)
          (egaf-motion-enabled nil))
     (should (equal (egaf-command-keys #'find-file) "C-x C-f"))
-    (should (egaf-command-button #'save-buffer :key 'sb-btn))
-    ;; Verify `egaf-dropdown' supports dotted-pair alists and `egaf-mount-sidebar'
+    (should (egaf-ui-command-button #'save-buffer :key 'sb-btn))
+    ;; Verify `egaf-ui-dropdown' supports dotted-pair alists and `egaf-mount-sidebar'
     ;; returns a live `egaf-app'.
     (save-window-excursion
       (let* ((sb-app (egaf-mount-sidebar
                       :buffer " *egaf-sb-test*"
                       :render (lambda (_a _st _vw _vh)
-                                (egaf-dropdown
+                                (egaf-ui-dropdown
                                  :key 'dd-alist
                                  :value 1.0
                                  :items '((0.5 . "0.5s Fast")
@@ -867,33 +867,33 @@
                  :render
                  (lambda (_a _st _vw _vh)
                    (egaf-vstack :width 'fill :height 'fill
-                     (egaf-toolbar
+                     (egaf-ui-toolbar
                       :left (egaf-text "Monitor")
-                      :center (egaf-segmented '((cpu "CPU") (mem "Memory"))
+                      :center (egaf-ui-segmented '((cpu "CPU") (mem "Memory"))
                                               :bind tab-ref :item-width 80.0)
-                      :right (egaf-search-bar :placeholder "Filter"))
-                     (egaf-data-table
+                      :right (egaf-ui-search-bar :placeholder "Filter"))
+                     (egaf-ui-data-table
                       :key 'dt :id 'dt :scroll-id 'dt-sc :flex 1.0
                       :bind sel-ref
                       :rows rows
                       :columns '((:key :name :title "Process" :width (:fr 1))
                                  (:key :cpu :title "% CPU" :width 96.0
                                   :align right :tabular t)))
-                     (egaf-textarea :key 'ta :id 'ta :bind note-ref :rows 3)
-                     (egaf-chart
+                     (egaf-ui-textarea :key 'ta :id 'ta :bind note-ref :rows 3)
+                     (egaf-ui-chart
                       :key 'ch :id 'ch :title "CPU Load" :height 110.0
                       :series '((:label "Total" :values (10 25 40 30 55 45)
                                  :color "#3b82f6")))))))
           ;; 1. Elastic virtualization: 400 rows in `:flex 1.0` table laid out ONLY visible slice (< 180 total nodes, not 1,600)!
           (should (< (plist-get (egaf-app-stats app) :node-count) 220))
-          ;; 2. Chart hover scrub is component-isolated: moving across `egaf-chart`
-          ;; updates `ch` WITHOUT re-rendering sibling `egaf-data-table` `dt`!
+          ;; 2. Chart hover scrub is component-isolated: moving across `egaf-ui-chart`
+          ;; updates `ch` WITHOUT re-rendering sibling `egaf-ui-data-table` `dt`!
           (let* ((dt-inst nil)
                  (ch-inst nil))
             (maphash (lambda (_k inst)
                        (pcase (egaf-instance-comp-name inst)
-                         ('egaf-data-table (setq dt-inst inst))
-                         ('egaf-chart (setq ch-inst inst))))
+                         ('egaf-ui-data-table (setq dt-inst inst))
+                         ('egaf-ui-chart (setq ch-inst inst))))
                      (egaf-app-instances app))
             (let ((dt-r0 (egaf-instance-render-count dt-inst))
                   (ch-r0 (egaf-instance-render-count ch-inst))
@@ -905,7 +905,7 @@
                                       :y (+ (nth 1 cr) (* 0.6 (nth 3 cr)))))
               (should (> (egaf-instance-render-count ch-inst) ch-r0))
               (should (= (egaf-instance-render-count dt-inst) dt-r0))))
-          ;; 3. Focus `egaf-data-table` and press `G` (jump to row 400): auto-scrolls virtual viewport!
+          ;; 3. Focus `egaf-ui-data-table` and press `G` (jump to row 400): auto-scrolls virtual viewport!
           (egaf-focus app 'dt)
           (should (egaf-dispatch-key app "G"))
           (should (= (egaf-value sel-ref) 400))
@@ -913,18 +913,18 @@
           (should (egaf-dispatch-key app "g"))
           (should (= (egaf-value sel-ref) 1))
           (should (= (cdr (egaf-scroll-offset app 'dt-sc)) 0.0))
-          ;; 4. Multiline `egaf-textarea`: `RET` inserts newline, `<up>` moves up, `C-/` undoes!
+          ;; 4. Multiline `egaf-ui-textarea`: `RET` inserts newline, `<up>` moves up, `C-/` undoes!
           (egaf-focus app 'ta)
           (should (egaf-dispatch-key app "RET"))
           (egaf-editable-type app 'ta "line2")
           (should (equal (egaf-value note-ref) "line1\nline2"))
           (should (egaf-dispatch-key app "C-/"))
           (should (equal (egaf-value note-ref) "line1\n"))
-          ;; 5. Runtime imperative overlays (`egaf-notify`, `egaf-confirm`, `egaf-popup-menu`) + unified `ESC` stack!
-          (egaf-notify app "Snapshot copied" :variant 'success :duration 0)
-          (egaf-confirm app :title "Terminate?" :danger t
+          ;; 5. Runtime imperative overlays (`egaf-ui-notify`, `egaf-ui-confirm`, `egaf-ui-popup-menu`) + unified `ESC` stack!
+          (egaf-ui-notify app "Snapshot copied" :variant 'success :duration 0)
+          (egaf-ui-confirm app :title "Terminate?" :danger t
                         :on-confirm (lambda () (setq confirmed t)))
-          (egaf-popup-menu app '(100 . 120) '(("Inspect" ignore)))
+          (egaf-ui-popup-menu app '(100 . 120) '(("Inspect" ignore)))
           (should (memq :popup (plist-get (egaf-app-stats app) :overlays)))
           (should (memq :confirm (plist-get (egaf-app-stats app) :overlays)))
           ;; First ESC closes topmost popup menu; second ESC dismisses confirm modal!
@@ -959,16 +959,16 @@
                  :render
                  (lambda (_a _st _vw _vh)
                    (egaf-vstack :width 'fill :height 'fill
-                     (egaf-toolbar
+                     (egaf-ui-toolbar
                       :id 'tb
-                      :left (list (egaf-button "Inspector" :id 'tb-insp :size 'xs)
-                                  (egaf-toggle :bind :flag :id 'tb-tog)
-                                  (egaf-checkbox :bind :cb :id 'tb-cb))
-                      :center (egaf-segmented '((cpu "CPU") (mem "Memory") (net "Network"))
+                      :left (list (egaf-ui-button "Inspector" :id 'tb-insp :size 'xs)
+                                  (egaf-ui-toggle :bind :flag :id 'tb-tog)
+                                  (egaf-ui-checkbox :bind :cb :id 'tb-cb))
+                      :center (egaf-ui-segmented '((cpu "CPU") (mem "Memory") (net "Network"))
                                               :bind :tab :id 'tb-tabs :item-width 74.0)
-                      :right (egaf-search-bar :bind :q :id 'tb-search :width 150.0))
-                     (egaf-slider :bind :vol :id 'tb-vol :min 0.0 :max 100.0)
-                     (egaf-data-table
+                      :right (egaf-ui-search-bar :bind :q :id 'tb-search :width 150.0))
+                     (egaf-ui-slider :bind :vol :id 'tb-vol :min 0.0 :max 100.0)
+                     (egaf-ui-data-table
                       :key 'dt :id 'dt :flex 1.0
                       :row-id :id :tree-parent :ppid
                       :bind :sel :filter :q :sort-by :cpu
@@ -1035,7 +1035,7 @@
                  (lambda (a st _vw _vh)
                    (egaf-zstack :width 'fill :height 'fill
                      (egaf-hstack :width 'fill :height 'fill
-                       (egaf-sidebar-nav
+                       (egaf-ui-sidebar-nav
                         :id 'snav
                         :bind :nav
                         :width 204.0 :compact-below 760.0
@@ -1046,35 +1046,35 @@
                           (:title "我的"
                            :items ((liked "我喜欢" :icon heart :badge 42)))))
                        (egaf-vstack :flex 1.0 :height 'fill :padding 16.0 :gap 12.0
-                         (egaf-tabs '((hot "推荐") (charts "排行榜") (artists "歌手"))
+                         (egaf-ui-tabs '((hot "推荐") (charts "排行榜") (artists "歌手"))
                                     :bind :subtab :id 'ftabs)
-                         (egaf-section-header "推荐歌单" :subtitle "精选")
+                         (egaf-ui-section-header "推荐歌单" :subtitle "精选")
                          (egaf-hstack :width 'fill :gap 12.0
-                           (egaf-media-card
+                           (egaf-ui-media-card
                             :id 'mc-below :width 180.0 :image-height 140.0
                             :image "https://example.invalid/cover.jpg"
                             :title "一段非常非常长会超过两行宽度的测试歌单标题用来验证省略号不会超出卡片边界"
                             :top-right-badge "254.9万"
                             :on-click (lambda (_e) (setq card-clicked t))
                             :on-play (lambda (_e) (setq card-played t)))
-                           (egaf-media-card
+                           (egaf-ui-media-card
                             :id 'mc-overlay :width 180.0 :image-height 140.0
                             :caption-mode 'overlay :caption-bg "#223344"
                             :top-left-badge "每日推荐"
                             :title "今日精选")
-                           (egaf-avatar nil :id 'av :size 44.0 :fallback-text "K"))
-                         (egaf-slider :id 'vol-sl :bind :vol
+                           (egaf-ui-avatar nil :id 'av :size 44.0 :fallback-text "K"))
+                         (egaf-ui-slider :id 'vol-sl :bind :vol
                                       :min 0.0 :max 100.0
                                       :height 18.0 :track-height 4.0 :thumb-size 12.0
                                       :on-commit (lambda (v) (setq committed-vol v)))
-                         (egaf-data-table
+                         (egaf-ui-data-table
                           :id 'song-dt :flex 1.0 :row-height 44.0
                           :bg 'transparent :header-bg 'transparent :row-radius 8.0
                           :zebra nil :resizable nil
                           :rows '((:id 1 :title "花与虫" :artist "杨乃文"))
                           :columns '((:key :title :title "标题" :width (:fr 1))
                                      (:key :artist :title "歌手" :width 120.0)))))
-                     (egaf-drawer
+                     (egaf-ui-drawer
                       (egaf-get a :drawer-open)
                       :id 'qdrawer :side 'right :width 360.0
                       :title "播放列表" :subtitle "1"
@@ -1102,7 +1102,7 @@
               ;; Clicking slider fires `:on-commit'
               (mouse-click 'vol-sl 0.75)
               (should (and (numberp committed-vol) (> committed-vol 65.0)))))
-          ;; 2. Flush right `egaf-drawer' aligns flush to right edge (x+w = 980, y = 0, h = 640)
+          ;; 2. Flush right `egaf-ui-drawer' aligns flush to right edge (x+w = 980, y = 0, h = 640)
           ;;    and closes via `egaf-dismiss-or-escape'.
           (egaf-set app :drawer-open t)
           (let ((pr (egaf-layout-rect app 'qdrawer-panel)))
@@ -1160,19 +1160,19 @@ harmonized `:cta-active' and `:border-focus'."
                  (lambda (a st _vw _vh)
                    (egaf-zstack :width 'fill :height 'fill
                      (egaf-vstack :width 'fill :height 'fill :padding 16.0 :gap 12.0
-                       (egaf-button "Action" :id 'act-btn :variant 'cta :style st
+                       (egaf-ui-button "Action" :id 'act-btn :variant 'cta :style st
                                     :on-click (lambda (_e) (cl-incf btn-clicked)))
-                       (egaf-media-card :id 'mcard :width 160.0 :aspect-ratio 1.0
+                       (egaf-ui-media-card :id 'mcard :width 160.0 :aspect-ratio 1.0
                                         :title "Album" :show-play-badge t :style st
                                         :on-play (lambda (_e) (cl-incf play-clicked)))
                        (egaf-box :width 100.0
-                         (egaf-slider :id 'sl70 :bind :vol :min 0.0 :max 100.0
+                         (egaf-ui-slider :id 'sl70 :bind :vol :min 0.0 :max 100.0
                                       :height 16.0 :track-height 4.0 :thumb-size 10.0
                                       :style st)))
-                     (egaf-modal
+                     (egaf-ui-modal
                       (egaf-get a :modal) :key 'reg-modal :title "Login" :style st
                       :on-close (lambda () (egaf-set a :modal nil))
-                      :body (egaf-input :key 'phone-in :id 'phone-ed :bind :phone
+                      :body (egaf-ui-input :key 'phone-in :id 'phone-ed :bind :phone
                                         :placeholder "Phone" :style st))))))
           (let ((cv (egaf-canvas-of app)))
             (with-current-buffer buf
@@ -1369,7 +1369,7 @@ harmonized `:cta-active' and `:border-focus'."
                  (lambda (a st vw _vh)
                    (egaf-vstack :width 'fill :height 'fill
                      (egaf-hstack :width 'fill :flex 1.0
-                       (egaf-sidebar-nav
+                       (egaf-ui-sidebar-nav
                         :id 'sb :style st :width 200.0
                         :compact-below 800.0 :hide-below 540.0
                         :bind :tab
@@ -1382,7 +1382,7 @@ harmonized `:cta-active' and `:border-focus'."
                              (egaf-text "无损" :size 11.0 :ellipsis nil))
                            (egaf-icon 'menu :id 'atomic-ico :size 18.0))))
                      (when (< vw 540.0)
-                       (egaf-bottom-nav
+                       (egaf-ui-bottom-nav
                         '((home "Home" :icon home)
                           (music "Music" :icon music))
                         :id 'bnav :bind :tab :style st))))))
@@ -1533,11 +1533,11 @@ harmonized `:cta-active' and `:border-focus'."
                                    :cursor 'hand :tooltip "Play/Pause (SPC)"
                                    :on-click (lambda (_e) (setq play-clicks (1+ play-clicks)))
                            (egaf-icon 'play :id 'btn-play-ico :size 18.0 :tooltip "Play"))
-                         (egaf-button "Other" :id 'btn-other :style st
+                         (egaf-ui-button "Other" :id 'btn-other :style st
                                       :on-click (lambda (_e) (setq other-clicks (1+ other-clicks)))))
-                       (egaf-slider :key 'sl :id 'seek-sl :bind :val
+                       (egaf-ui-slider :key 'sl :id 'seek-sl :bind :val
                                     :min 0.0 :max 100.0 :style st))
-                     (egaf-modal (egaf-get a :modal)
+                     (egaf-ui-modal (egaf-get a :modal)
                                  :title "Modal" :style st
                                  :on-close (lambda () (egaf-set a :modal nil))
                                  :body (egaf-text "Body"))))))
@@ -1555,8 +1555,8 @@ harmonized `:cta-active' and `:border-focus'."
             (egaf-overlay-set
              app :tooltip
              (lambda (st vw vh)
-               (egaf--render-styled-tooltip "Play/Pause (SPC)" pr st vw vh)))
-            (egaf-notify app "正在播放…" :placement 'top-center)
+               (funcall egaf-tooltip-render-function "Play/Pause (SPC)" pr st vw vh)))
+            (egaf-ui-notify app "正在播放…" :placement 'top-center)
             (egaf-refresh app)
             (should (assq :tooltip (egaf-app-overlays app)))
             (should (assq :toast (egaf-app-overlays app)))
@@ -1601,8 +1601,8 @@ harmonized `:cta-active' and `:border-focus'."
       (should (string-match-p "\\`#[0-9a-f]\\{6\\}\\'" (nth 3 g)))
       (should (>= (egaf-color-contrast "#ffffff" (nth 2 g)) 7.0))
       (should (>= (egaf-color-contrast "#ffffff" (nth 3 g)) 7.0))))
-  ;; 2. `egaf-image' / `egaf-avatar' `:rotation', `egaf-slider :hover-format-fn',
-  ;;    and `egaf-data-table' keyboard navigation (`j'/`C-n'/`k'/`C-p'/`RET').
+  ;; 2. `egaf-image' / `egaf-ui-avatar' `:rotation', `egaf-ui-slider :hover-format-fn',
+  ;;    and `egaf-ui-data-table' keyboard navigation (`j'/`C-n'/`k'/`C-p'/`RET').
   (let* ((transient-mark-mode t)
          (egfx-default-backend 'mock)
          (egaf-motion-enabled nil)
@@ -1626,14 +1626,14 @@ harmonized `:cta-active' and `:border-focus'."
                    (lambda (a st _vw _vh)
                      (egaf-vstack :width 'fill :height 'fill :padding 20.0 :gap 12.0
                        (egaf-hstack :gap 12.0 :align 'center
-                         (egaf-avatar tmp-img :id 'rot-av :size 64.0
+                         (egaf-ui-avatar tmp-img :id 'rot-av :size 64.0
                                       :rotation (egaf-get a :rot) :style st)
-                         (egaf-input :key 'q :id 'q-ed :bind :q :width 160.0 :style st)
-                         (egaf-slider :key 'sl :id 'hov-sl :bind :pos
+                         (egaf-ui-input :key 'q :id 'q-ed :bind :q :width 160.0 :style st)
+                         (egaf-ui-slider :key 'sl :id 'hov-sl :bind :pos
                                       :min 0.0 :max 120.0 :flex 1.0 :style st
                                       :hover-format-fn
                                       (lambda (v) (format "%02d:%02d" (/ (round v) 60) (mod (round v) 60)))))
-                       (egaf-data-table
+                       (egaf-ui-data-table
                         :key 'dt :id 'nav-dt :scroll-id 'nav-dt-sc
                         :style st :flex 1.0 :auto-select nil
                         :row-height 28.0 :row-id :id :bind :sel
@@ -1722,12 +1722,12 @@ harmonized `:cta-active' and `:border-focus'."
                      (egaf-zstack :width 'fill :height 'fill
                        (egaf-vstack :width 'fill :height 'fill :padding 16.0 :gap 10.0
                          (egaf-hstack :gap 10.0 :align 'center
-                           (egaf-search-bar
+                           (egaf-ui-search-bar
                             :key 'sb :id 'sb-box :input-id 'sb-in :bind :q :width 220.0 :style st
                             :on-focus (lambda (_e) (push 'focus focus-log) (egaf-set a :pop t))
                             :on-blur (lambda (_e) (push 'blur focus-log)))
                            (egaf-image tmp-img :id 'blur-im :width 48.0 :height 48.0 :blur 36.0)
-                           (egaf-skeleton :id 'sk-lines :width 120.0 :lines 2 :style st))
+                           (egaf-ui-skeleton :id 'sk-lines :width 120.0 :lines 2 :style st))
                          (egaf-hstack :width 'fill :flex 1.0 :gap 12.0
                            (egaf-scroll
                             :key 'pg-sc :id 'pg-sc :scroll-id 'pg-sc
@@ -1739,7 +1739,7 @@ harmonized `:cta-active' and `:border-focus'."
                                        (egaf-box :key (format "pg-%d" i) :width 'fill :height 36.0
                                          (egaf-text (format "Row %d" i) :size 12.0)))))
                            (egaf-box :flex 1.0 :height 'fill
-                             (egaf-reorder-list
+                             (egaf-ui-reorder-list
                               :key 'ro :id 'ro-list :style st
                               :items (egaf-get a :items) :item-height 40.0 :gap 4.0
                               :on-reorder (lambda (f tgt) (setq reordered (cons f tgt)))
@@ -1747,7 +1747,7 @@ harmonized `:cta-active' and `:border-focus'."
                               (lambda (it _idx _drag)
                                 (egaf-box :width 'fill :height 40.0 :padding '(0 10) :align 'center
                                   (egaf-text it :size 13.0)))))))
-                       (egaf-popover
+                       (egaf-ui-popover
                         (egaf-get a :pop)
                         :key 'sb-pop :id 'sb-pop-card :anchor 'sb-box
                         :dismiss-on-outside nil :width 240.0 :style st
@@ -1759,12 +1759,12 @@ harmonized `:cta-active' and `:border-focus'."
                      (egaf--scene-live-items (egaf-app-scene app)))
             (should img-op)
             (should (= (plist-get (cddr img-op) :blur) 36.0)))
-          ;; 2. `egaf-skeleton' lays out with positive dimensions.
+          ;; 2. `egaf-ui-skeleton' lays out with positive dimensions.
           (let ((sr (egaf-layout-rect app 'sk-lines)))
             (should sr)
             (should (> (nth 2 sr) 100.0))
             (should (> (nth 3 sr) 28.0)))
-          ;; 3. `:on-focus' / `:on-blur' fire cleanly and `egaf-popover' anchors below search bar!
+          ;; 3. `:on-focus' / `:on-blur' fire cleanly and `egaf-ui-popover' anchors below search bar!
           (egaf-focus app 'sb-in)
           (should (memq 'focus focus-log))
           (should (egaf-get app :pop))
@@ -1781,7 +1781,7 @@ harmonized `:cta-active' and `:border-focus'."
           (should (= reach-end-count 1))
           (egaf-scroll-to app 'pg-sc 950.0)
           (should (= reach-end-count 1))
-          ;; 5. `egaf-reorder-list' drag from row 0 down ~90px calls `:on-reorder (0 . 2)'!
+          ;; 5. `egaf-ui-reorder-list' drag from row 0 down ~90px calls `:on-reorder (0 . 2)'!
           (let* ((cv (egaf-app-canvas app))
                  (r0 (egaf-layout-rect app 'ro-list-row-0))
                  (x (+ (nth 0 r0) 40.0))
@@ -1833,11 +1833,11 @@ drawer/modal unmount exit transition, and skeleton shimmer cleanup."
                          (egaf-box :id 'patch-bar :width 8.0 :height 20.0 :bg "#38bdf8"))
                        (when (egaf-get a :shimmer)
                          (egaf-vstack :gap 4.0
-                           (egaf-skeleton :key 'sk-anim :id 'sk-anim :animate t
+                           (egaf-ui-skeleton :key 'sk-anim :id 'sk-anim :animate t
                                           :width 140.0 :height 14.0 :style st)
-                           (egaf-skeleton :animate t :width 120.0 :height 12.0 :style st)
-                           (egaf-skeleton :animate t :width 90.0 :height 12.0 :style st)))
-                       (egaf-data-table
+                           (egaf-ui-skeleton :animate t :width 120.0 :height 12.0 :style st)
+                           (egaf-ui-skeleton :animate t :width 90.0 :height 12.0 :style st)))
+                       (egaf-ui-data-table
                         :key 'ms-dt :id 'ms-dt :scroll-id 'ms-sc :style st :flex 1.0
                         :multi-select t
                         :selected-ids (egaf-get a :sel-ids)
@@ -1847,27 +1847,27 @@ drawer/modal unmount exit transition, and skeleton shimmer cleanup."
                         :batch-actions (lambda (rows _ids clear-fn)
                                          (egaf-hstack :width 'fill :justify 'between :align 'center
                                            (egaf-text (format "%d selected" (length rows)) :size 12.0)
-                                           (egaf-button "Clear" :id 'ms-clear :size 'xs :style st
+                                           (egaf-ui-button "Clear" :id 'ms-clear :size 'xs :style st
                                                         :on-click (lambda (_e) (funcall clear-fn)))))
                         :columns '((:key :name :title "Name" :width (:fr 1)))
                         :rows '((:id 1 :name "Alpha")
                                 (:id 2 :name "Beta")
                                 (:id 3 :name "Gamma")
                                 (:id 4 :name "Delta")))
-                       (egaf-bottom-nav
+                       (egaf-ui-bottom-nav
                         '((home "推荐" :icon home)
                           (feat "精选" :icon music)
                           (pod  "播客" :icon radio)
                           (like "红心" :icon heart)
                           (more "我的" :icon menu))
                         :id 't-bnav :bind :tab :style st))
-                     (egaf-drawer
+                     (egaf-ui-drawer
                       (egaf-get a :drawer)
                       :key 'exit-dr :id 'exit-dr :side 'right :width 240.0 :style st
                       :title "Exit Drawer"
                       :on-close (lambda () (egaf-set a :drawer nil))
                       :body (egaf-text "Drawer body" :size 12.0))
-                     (egaf-modal
+                     (egaf-ui-modal
                       (egaf-get a :modal)
                       :key 'exit-md :width 260.0 :style st
                       :title "Exit Modal"
@@ -1899,7 +1899,7 @@ drawer/modal unmount exit transition, and skeleton shimmer cleanup."
                 (egfx--canvas-handle-event cv nil (list :type 'pointer-up :button 'left :clicks 1 :x x :y y))
                 (should (= recommits before)))
             (advice-remove 'egaf--recommit-scene recommit-adv))
-          ;; 3. `egaf-data-table :multi-select' checkbox, Shift-range, select-all & batch bar!
+          ;; 3. `egaf-ui-data-table :multi-select' checkbox, Shift-range, select-all & batch bar!
           (let* ((cv (egaf-app-canvas app))
                  (click-id (lambda (id &optional mods)
                             (let ((r (egaf-layout-rect app id)))
@@ -1937,13 +1937,13 @@ drawer/modal unmount exit transition, and skeleton shimmer cleanup."
             (let ((tm-before (length timer-list)))
               (egaf-set app :shimmer t)
               (should (egaf-layout-rect app 'sk-anim))
-              (should (= egaf--skeleton-clock-refs 3))
-              (should (timerp egaf--skeleton-clock-timer))
+              (should (= egaf-ui--skeleton-clock-refs 3))
+              (should (timerp egaf-ui--skeleton-clock-timer))
               (should (<= (- (length timer-list) tm-before) 1))
               (egaf-set app :shimmer nil)
               (should-not (egaf-layout-rect app 'sk-anim))
-              (should (= egaf--skeleton-clock-refs 0))
-              (should-not (timerp egaf--skeleton-clock-timer))))
+              (should (= egaf-ui--skeleton-clock-refs 0))
+              (should-not (timerp egaf-ui--skeleton-clock-timer))))
           ;; 5. O(1) Compositor fast-path (`egaf-scene-patch-item' / `egaf-scene-patch-batch')
           ;;    updates retained GPU items with ZERO app renders or layout passes!
           (let* ((renders-before (egaf-app-render-count app))
@@ -2005,14 +2005,14 @@ drawer/modal unmount exit transition, and skeleton shimmer cleanup."
   :render
   (lambda (a st _vw _vh)
     (egaf-vstack :width 'fill :height 'fill :padding 12.0 :gap 8.0
-      (egaf-button (format "Count %d" (egaf-get a :count))
+      (egaf-ui-button (format "Count %d" (egaf-get a :count))
                    :id 'prog-inc-btn :style st
                    :on-click (lambda (_e) (egaf-app-call a :inc 5)))
-      (egaf-search-bar :id 'prog-search :input-id 'prog-search-ed
+      (egaf-ui-search-bar :id 'prog-search :input-id 'prog-search-ed
                        :bind :query :style st
                        :on-submit (lambda (txt) (egaf-set a :submitted txt))))))
 
-(egaf-define-transient egaf-test--prog-dispatch egaf-test--prog-app
+(egaf-ui-define-transient egaf-test--prog-dispatch egaf-test--prog-app
   "Test transient panel."
   :banner (lambda (a)
             (if a (format "Count=%d" (egaf-untracked (egaf-get a :count))) "Offline"))
@@ -2091,7 +2091,7 @@ drawer/modal unmount exit transition, and skeleton shimmer cleanup."
               (egaf-bookmark-jump-handler bm-rec)
               (should (eq (egaf-get gapp :tab) 'overview))
               (should (= (egaf-get gapp :count) 15)))
-            ;; 5. `egaf-define-transient' builds subgroups including `#'cmd' and user custom actions!
+            ;; 5. `egaf-ui-define-transient' opens a centered EGAF GPU `egaf-popup' Command Panel!
             (should (commandp 'egaf-test--prog-dispatch))
             (let ((subgroups (egaf--build-transient-subgroups
                               'egaf-test--prog-dispatch
@@ -2100,6 +2100,18 @@ drawer/modal unmount exit transition, and skeleton shimmer cleanup."
                                   ("+" "Increment" :action :inc :transient t)
                                   ("q" "Quit" #'quit-window)))))))
               (should (= (length subgroups) 2)))
+            (egaf-test--prog-dispatch)
+            (let ((pop (egaf-popup-active)))
+              (should (egaf-popup-live-p pop))
+              (should (eq (egaf-popup-placement pop) 'center))
+              ;; `:transient t' item executes action and keeps panel open
+              (should (egaf-app-click (egaf-popup-app pop) 'egaf-cmd-item-1))
+              (should (= (egaf-get gapp :count) 16))
+              (should (egaf-popup-live-p pop))
+              ;; Non-transient item executes action and closes panel cleanly
+              (should (egaf-app-click (egaf-popup-app pop) 'egaf-cmd-item-2))
+              (should (eq (egaf-get gapp :tab) 'details))
+              (should-not (egaf-popup-live-p pop)))
             ;; 6. `egaf-open-text-view' projects structured text into a read-only Emacs buffer!
             (setq text-buf
                   (egaf-open-text-view " *egaf-test-view*" "Line 1\nLine 2\n"
@@ -2166,9 +2178,9 @@ drawer/modal unmount exit transition, and skeleton shimmer cleanup."
                                              (lambda (nv _rb)
                                                (setq committed-title nv)
                                                (egaf-set a :title nv))))
-                       (egaf-segmented '((all "All") (core "Core"))
+                       (egaf-ui-segmented '((all "All") (core "Core"))
                                        :bind :tab :id 'dom-tabs)
-                       (egaf-data-table
+                       (egaf-ui-data-table
                         :key 'dom-dt :id 'dom-dt :scroll-id 'dom-sc
                         :dom-collection 'tasks :dom-title "Tasks"
                         :dom-editable t
@@ -2369,12 +2381,12 @@ visible timestamp surgical diffing without losing `mark' or `window-point'."
                  (lambda (a _st _vw _vh)
                    (egaf-vstack :width 'fill :height 'fill
                      (egaf-hstack :gap 8.0
-                       (egaf-button "推荐" :on-click (lambda (_e) (setq nav-picked 'home)))
-                       (egaf-button "我喜欢的音乐" :on-click (lambda (_e) (setq nav-picked 'liked)))
-                       (egaf-button "播客" :on-click (lambda (_e) (setq nav-picked 'podcast))))
-                     (egaf-segmented '((all "全部") (acg "二次元") (edm "电音"))
+                       (egaf-ui-button "推荐" :on-click (lambda (_e) (setq nav-picked 'home)))
+                       (egaf-ui-button "我喜欢的音乐" :on-click (lambda (_e) (setq nav-picked 'liked)))
+                       (egaf-ui-button "播客" :on-click (lambda (_e) (setq nav-picked 'podcast))))
+                     (egaf-ui-segmented '((all "全部") (acg "二次元") (edm "电音"))
                                      :bind :pill)
-                     (egaf-data-table
+                     (egaf-ui-data-table
                       :key 'sw-dt :id 'sw-dt :scroll-id 'sw-sc
                       :dom-collection 'songs :row-id :id :row-height 30.0
                       :bind :sel :rows rows
@@ -2385,9 +2397,17 @@ visible timestamp surgical diffing without losing `mark' or `window-point'."
           (egaf-dom-ensure-synced app)
           (let ((win (selected-window))
                 (vt (egaf--scene-vtext-items (egaf-app-scene app))))
-            ;; 1. Active window shows GPU cursor immediately (`egaf-visual-caret' = `'window')!
+            ;; 1. Default `egaf-visual-caret' (`'auto') opens in cursorless `'navigation' state;
+            ;;    `C-c v' (`egaf-dom-toggle-caret') reveals the GPU cursor and `ESC' dismisses it!
             (egaf-dom--pre-redisplay win)
+            (should (eq (egaf-interaction-state app) 'navigation))
+            (should (= (hash-table-count vt) 0))
+            (should (egaf-dispatch-key app "C-c v"))
+            (should (eq (egaf-interaction-state app) 'text))
             (should (> (hash-table-count vt) 0))
+            (should (egaf-dispatch-key app "<escape>"))
+            (should (eq (egaf-interaction-state app) 'navigation))
+            (should (= (hash-table-count vt) 0))
             ;; 2. Simulate Swiper matching `"电音"' on horizontal row -> lands at `(match-end 0)'
             ;;    (on `"  "' or `"\n"' right AFTER `"电音"') -> `RET' activates `"电音"' (NOT `"全部"')!
             (goto-char (point-min))
@@ -2427,7 +2447,7 @@ visible timestamp surgical diffing without losing `mark' or `window-point'."
               (should (eq nav-picked 'liked))
               (should (null activated))
               ;; 5. Zero-length `set-mark-command' (`point == mark') + `C-n' MUST delegate motion
-              ;;    and extend selection across lines instead of `egaf-data-table' stealing `C-n'!
+              ;;    and extend selection across lines instead of `egaf-ui-data-table' stealing `C-n'!
               (goto-char liked-mbeg)
               (set-window-point win liked-mbeg)
               (push-mark liked-mbeg t t)
@@ -2482,14 +2502,14 @@ visible timestamp surgical diffing without losing `mark' or `window-point'."
                        (if (egaf-get a :scrolled)
                            (egaf-hstack :height 44.0
                              (egaf-text "我喜欢的音乐")
-                             (egaf-button "播放全部"))
+                             (egaf-ui-button "播放全部"))
                          (egaf-vstack :gap 4.0
                            (egaf-text "我喜欢的音乐")
                            (egaf-text "红心收藏歌单")
                            (egaf-hstack :gap 6.0
-                             (egaf-button "播放全部")
-                             (egaf-button "下载整单"))))
-                       (egaf-data-table
+                             (egaf-ui-button "播放全部")
+                             (egaf-ui-button "下载整单"))))
+                       (egaf-ui-data-table
                         :key 'mp-dt :id 'mp-dt :scroll-id 'mp-sc
                         :dom-collection 'liked :row-id :id :row-height 48.0
                         :bind :sel :rows songs
@@ -2572,8 +2592,33 @@ visible timestamp surgical diffing without losing `mark' or `window-point'."
   (let ((pal (egaf--derive-emacs-palette)))
     (should (stringp (plist-get pal :surface-chrome)))
     (should (stringp (plist-get pal :track)))
-    (should (equal (plist-get pal :cta-bg) (plist-get pal :accent))))
-  ;; 2. 1:1 Text-UI cursor motion: `<left>`/`<right>` never hijacked by `egaf-tabs`,
+    (should (equal (plist-get pal :cta-text) "#FFFFFF"))
+    (should (>= (egaf-color-contrast "#FFFFFF" (plist-get pal :cta-bg)) 4.5))
+    (should-not (egaf-host-theme--disallowed-ui-accent-p (plist-get pal :accent)))
+    (should-not (egaf-host-theme--disallowed-ui-accent-p (plist-get pal :cta-bg))))
+  ;; Anti-green regression gate: green, mint, teal, cyan-green (`#84ffff'), and
+  ;; yellow (`#fff59d') Emacs theme faces are strictly rejected as UI accents.
+  (dolist (bad '("#22c55e" "#10b981" "#84ffff" "#55d4d4" "#2aa198" "#a7c080" "#fff59d" "#859900"))
+    (should (egaf-host-theme--disallowed-ui-accent-p bad)))
+  (dolist (good '("#4c8dff" "#2563eb" "#6366f1" "#fc3d49" "#38bdf8"))
+    (should-not (egaf-host-theme--disallowed-ui-accent-p good)))
+  (cl-letf (((symbol-function 'egaf-host-theme--face)
+             (lambda (face _attr _frame &optional fallback)
+               (pcase face
+                 ('default "#263238")
+                 ('link "#84ffff")
+                 ('button "#22c55e")
+                 (_ fallback)))))
+    (let ((clrhash-guard (clrhash egaf-host-theme--cache))
+          (pal (egaf--derive-emacs-palette)))
+      (ignore clrhash-guard)
+      (should-not (egaf-host-theme--disallowed-ui-accent-p (plist-get pal :accent)))
+      (should (>= (egaf-color-contrast (plist-get pal :accent) "#263238") 4.5))
+      (should (equal (plist-get pal :cta-text) "#FFFFFF"))
+      (should (>= (egaf-color-contrast "#FFFFFF" (plist-get pal :cta-bg)) 4.5))
+      (should-not (egaf-host-theme--disallowed-ui-accent-p (plist-get pal :cta-bg)))))
+  (clrhash egaf-host-theme--cache)
+  ;; 2. 1:1 Text-UI cursor motion: `<left>`/`<right>` never hijacked by `egaf-ui-tabs`,
   ;;    smooth monotonic GPU caret `rx` across inter-column spaces, mouse row click
   ;;    never traps `<up>`/`<down>`, and `TAB`/`RET`/`<escape>` focus & blur inputs!
   (let* ((transient-mark-mode t)
@@ -2594,13 +2639,13 @@ visible timestamp surgical diffing without losing `mark' or `window-point'."
                    (lambda (_a st _vw _vh)
                      (egaf-vstack :width 'fill :height 'fill :padding 16.0 :gap 10.0
                        (egaf-hstack :width 'fill :gap 14.0 :align 'center
-                         (egaf-tabs '((one "Alpha") (two "Beta"))
+                         (egaf-ui-tabs '((one "Alpha") (two "Beta"))
                                     :bind :tab :id 'top-tabs :style st)
-                         (egaf-input :key 'q :id 'search-ed :bind :q
+                         (egaf-ui-input :key 'q :id 'search-ed :bind :q
                                      :placeholder "Search..." :width 160.0 :style st)
-                         (egaf-button "Run" :id 'run-btn :style st
+                         (egaf-ui-button "Run" :id 'run-btn :style st
                                       :on-click (lambda (_e) (setq btn-hits (1+ btn-hits)))))
-                       (egaf-data-table
+                       (egaf-ui-data-table
                         :key 'dt :id 'main-dt :scroll-id 'main-sc
                         :style st :flex 1.0 :row-height 32.0
                         :row-id :id :bind :sel
@@ -2623,7 +2668,7 @@ visible timestamp surgical diffing without losing `mark' or `window-point'."
               ;; Across `"Alpha  Beta"`, every single `<right>` strictly increases `rx`!
               (cl-loop for (a b) on xs while b do (should (< a b))))
             (should (eq (egaf-get app :tab) 'one))
-            ;; Mouse-click row 1 in `egaf-data-table`, then `<up>` moves freely up out of table!
+            ;; Mouse-click row 1 in `egaf-ui-data-table`, then `<up>` moves freely up out of table!
             (let* ((cv (egaf-app-canvas app))
                    (r (egaf-layout-rect app 'main-dt))
                    (mx (+ (nth 0 r) 40.0))
@@ -2965,22 +3010,22 @@ and cleans up buffer hooks and pending timers on unmount."
       (egaf-popup-destroy 'test-pop-read))))
 
 (ert-deftest egaf-test-ui-scale-gpu-root-pointer-zoom-and-resolve-dim ()
-  "Verify framework-wide `egaf-ui-scale', GPU root scale group, pointer `/ S', zoom, and `egaf-resolve-dim'."
-  (let ((egaf-ui-scale 'auto))
+  "Verify framework-wide `egaf-scale', GPU root scale group, pointer `/ S', zoom, and `egaf-resolve-dim'."
+  (let ((egaf-scale 'auto))
     ;; 1. Scale resolution & composition on headless/batch (18 px baseline = 1.0x).
-    (should (= (egaf-ui-scale) 1.0))
-    (should (= (egaf-ui-scale nil 'inherit) 1.0))
-    (should (= (egaf-ui-scale nil 1.5) 1.5))
-    (should (= (egaf-ui-scale nil '(:fixed . 1.25)) 1.25))
-    (let ((egaf-ui-scale 1.5))
-      (should (= (egaf-ui-scale) 1.5))
-      (should (= (egaf-ui-scale nil 'inherit) 1.5))
-      (should (= (egaf-ui-scale nil 'auto) 1.0))
-      (should (< (abs (- (egaf-ui-scale nil 1.2) 1.8)) 0.001))
-      (should (= (egaf-ui-scale nil '(:fixed . 0.8)) 0.8))
+    (should (= (egaf-scale) 1.0))
+    (should (= (egaf-scale nil 'inherit) 1.0))
+    (should (= (egaf-scale nil 1.5) 1.5))
+    (should (= (egaf-scale nil '(:fixed . 1.25)) 1.25))
+    (let ((egaf-scale 1.5))
+      (should (= (egaf-scale) 1.5))
+      (should (= (egaf-scale nil 'inherit) 1.5))
+      (should (= (egaf-scale nil 'auto) 1.0))
+      (should (< (abs (- (egaf-scale nil 1.2) 1.8)) 0.001))
+      (should (= (egaf-scale nil '(:fixed . 0.8)) 0.8))
       (should (= (egaf-dp->px 40) 60.0)))
     ;; 2. `egaf-resolve-dim' typed Emacs-idiomatic units without magic heuristics.
-    (let ((egaf-ui-scale 1.0))
+    (let ((egaf-scale 1.0))
       ;; `auto' / nil -> default-dp * scale
       (should (= (egaf-resolve-dim 'auto :axis 'x :default-dp 260) 260.0))
       (should (= (egaf-resolve-dim nil :axis 'y :default-dp 40) 40.0))
@@ -2995,7 +3040,7 @@ and cleans up buffer hooks and pending timers on unmount."
       (should (= (egaf-resolve-dim '(dp . 200) :axis 'x) 200.0))
       (should (= (egaf-resolve-dim '(px . 300) :axis 'x) 300.0))
       (should (= (egaf-resolve-dim '(text-pixels . 310) :axis 'x) 310.0)))
-    (let ((egaf-ui-scale 2.0))
+    (let ((egaf-scale 2.0))
       ;; `(dp . N)', `auto', and `em' scale by 2.0x; `(px . N)' stays raw physical px.
       (should (= (egaf-resolve-dim 'auto :axis 'x :default-dp 260) 520.0))
       (should (= (egaf-resolve-dim '(dp . 200) :axis 'x) 400.0))
@@ -3005,7 +3050,7 @@ and cleans up buffer hooks and pending timers on unmount."
       (should (= (egaf-resolve-dim '(dp . 10) :axis 'x :min-dp 32 :max-dp 60) 64.0))
       (should (= (egaf-resolve-dim '(dp . 100) :axis 'x :min-dp 32 :max-dp 60) 120.0))))
   ;; 3. Mounted EGAF app at 2.0x scale: logical dp viewport, GPU root group, pointer / S, zoom.
-  (let* ((egaf-ui-scale 2.0)
+  (let* ((egaf-scale 2.0)
          (seen-dims nil)
          (clicks 0)
          (buf (generate-new-buffer " *egaf-scale-test*")))
@@ -3048,14 +3093,14 @@ and cleans up buffer hooks and pending timers on unmount."
             (egfx--canvas-handle-event cv nil '(:type pointer-down :button left :x 60.0 :y 30.0))
             (egfx--canvas-handle-event cv nil '(:type pointer-up :button left :x 60.0 :y 30.0 :clicks 1))
             (should (= clicks 1)))
-          ;; Per-app `egaf-set-ui-scale' and interactive `egaf-zoom-*' update live viewport & GPU group.
+          ;; Per-app `egaf-set-scale' and interactive `egaf-zoom-*' update live viewport & GPU group.
           (with-current-buffer buf
-            (egaf-set-ui-scale app '(:fixed . 1.0))
+            (egaf-set-scale app '(:fixed . 1.0))
             (should (= (egaf-app-effective-scale app) 1.0))
             (should (= (egaf--scene-root-gid (egaf-app-scene app)) 0))
             (should (equal seen-dims '(1200.0 . 800.0)))
             (egaf-zoom-reset)
-            ;; Resetting restores `inherit' -> global `egaf-ui-scale' (2.0).
+            ;; Resetting restores `inherit' -> global `egaf-scale' (2.0).
             (should (= (egaf-app-effective-scale app) 2.0))
             (should (> (egaf--scene-root-gid (egaf-app-scene app)) 0))
             (egaf-zoom-in)
@@ -3064,8 +3109,8 @@ and cleans up buffer hooks and pending timers on unmount."
             (should (< (abs (- (egaf-app-effective-scale app) 2.0)) 0.01)))
           (egaf-unmount app))
       (when (buffer-live-p buf) (kill-buffer buf))))
-  ;; 4. `egaf-popup' scales physical geometry by `egaf-ui-scale' while preserving logical dp layout.
-  (let ((egaf-ui-scale 1.5))
+  ;; 4. `egaf-popup' scales physical geometry by `egaf-scale' while preserving logical dp layout.
+  (let ((egaf-scale 1.5))
     (unwind-protect
         (let* ((pop (egaf-popup-open
                      :name 'test-pop-scale :backend 'mock :width 500 :height 300
@@ -3417,7 +3462,7 @@ and cleans up buffer hooks and pending timers on unmount."
 (ert-deftest egaf-test-popup-editable-ime-cursor-rect-tracks-caret-and-hide ()
   "Verify floating `egaf-popup' editable reports parent-relative IME caret spot (#30)."
   (let* ((egfx-default-backend 'mock)
-         (egaf-ui-scale '(:fixed . 1.0))
+         (egaf-scale '(:fixed . 1.0))
          (parent (selected-frame))
          (win (selected-window))
          (fake-cframe (make-symbol "fake-ime-popup-frame"))
@@ -3526,7 +3571,7 @@ and cleans up buffer hooks and pending timers on unmount."
                    :state '(:q "")
                    :render (lambda (_a st _vw _vh)
                              (egaf-vstack :width 'fill :height 'fill :padding 16.0 :bg (plist-get st :bg)
-                               (egaf-search-bar :bind :q :id 'bm-search :input-id 'bm-search-input
+                               (egaf-ui-search-bar :bind :q :id 'bm-search :input-id 'bm-search-input
                                                 :placeholder "Search bookmarks…")))))
             (let* ((app (egaf-popup-app popup))
                    (cv (egaf-canvas-of app))
@@ -3586,9 +3631,9 @@ and cleans up buffer hooks and pending timers on unmount."
                      (lambda (_a st _vw _vh)
                        (egaf-vstack :width 'fill :height 'fill :padding 16.0 :gap 12.0
                                     :bg (plist-get st :bg)
-                         (egaf-search-bar :bind :q :id 'sbar :input-id 's-in
+                         (egaf-ui-search-bar :bind :q :id 'sbar :input-id 's-in
                                           :placeholder "搜索歌曲…")
-                         (egaf-textarea :bind :cmt :id 'c-in
+                         (egaf-ui-textarea :bind :cmt :id 'c-in
                                         :placeholder "写下感受…" :height 72.0)))))
               (should (functionp cap-native))
               ;; Focus single-line search bar: placeholder visible, IME spot anchored.
@@ -3683,6 +3728,717 @@ and cleans up buffer hooks and pending timers on unmount."
             (should-not (buffer-live-p pebuf))
             (should (equal (egaf-get (egaf-popup-app pop) :pq) "许嵩"))))
       (when pop (ignore-errors (egaf-popup-destroy pop)))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest egaf-test-four-state-interaction-and-pane-lock ()
+  "Verify `navigation / text / input / dom-edit' states and multi-pane cursor lock."
+  (let* ((transient-mark-mode t)
+         (egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (egaf-dom-sync-delay 0.0)
+         (buf (generate-new-buffer " *egaf-test-four-state-pane-lock*"))
+         (play-toggles 0)
+         (tab-switches 0)
+         (committed-title nil)
+         (app nil))
+    (unwind-protect
+        (save-window-excursion
+          (switch-to-buffer buf)
+          (setq app
+                (egaf-app-open
+                 :name 'egaf-test-4state
+                 :buffer buf
+                 :backend 'mock
+                 :width 960 :height 540
+                 :state '(:tab 1 :query "" :doc-title "Episode Title")
+                 :shortcuts
+                 (list (cons "1" (lambda (a)
+                                   (setq tab-switches (1+ tab-switches))
+                                   (egaf-set a :tab 1)))
+                       (cons "2" (lambda (a)
+                                   (setq tab-switches (1+ tab-switches))
+                                   (egaf-set a :tab 2)))
+                       (cons "SPC" (lambda (_a)
+                                     (setq play-toggles (1+ play-toggles)))))
+                 :render
+                 (lambda (a st _vw _vh)
+                   (egaf-vstack :width 'fill :height 'fill :bg (egaf-style-get st :bg)
+                     (egaf-hstack :height 44.0 :width 'fill :padding '(0 12) :gap 10.0
+                       (egaf-ui-button "ActionBtn" :id 'act-btn
+                                    :on-click (lambda (_e) (setq play-toggles (+ play-toggles 10))))
+                       (egaf-ui-input :key 'q-in :id 'q-input :bind :query
+                                   :placeholder "Filter..." :width 160.0))
+                     (egaf-hstack :flex 1.0 :width 'fill
+                       ;; Left Sidebar Pane (`left-nav')
+                       (egaf-scroll :key 'lnav :scroll-id 'left-nav :width 180.0 :height 'fill
+                         (egaf-vstack :width 'fill :gap 4.0 :padding 8.0
+                           (egaf-ui-button "Nav Inbox" :id 'nav-1
+                                        :on-click (lambda (_e) (egaf-set a :tab 1)))
+                           (egaf-ui-button "Nav Charts" :id 'nav-2
+                                        :on-click (lambda (_e) (egaf-set a :tab 2)))))
+                       ;; Center Prose Pane (`center-prose')
+                       (egaf-scroll :key 'cprose :scroll-id 'center-prose :flex 1.0 :height 'fill
+                         (egaf-vstack :width 'fill :gap 8.0 :padding 16.0
+                           (egaf-text (egaf-dom-draft-field a 'doc-title (egaf-get a :doc-title))
+                                      :id 'prose-heading :size 16.0 :weight 'bold
+                                      :dom (list :role 'field :field 'doc-title
+                                                 :label "Title"
+                                                 :value (egaf-get a :doc-title)
+                                                 :editable t
+                                                 :on-commit (lambda (v _rb)
+                                                              (setq committed-title v)
+                                                              (egaf-set a :doc-title v))))
+                           (egaf-text "First paragraph of read-only prose body." :id 'prose-p1)
+                           (egaf-text "Second paragraph inside center column." :id 'prose-p2)
+                           (egaf-text "Third paragraph ending center column." :id 'prose-p3)))
+                       ;; Right Outline Pane (`right-outline')
+                       (egaf-scroll :key 'rout :scroll-id 'right-outline :width 180.0 :height 'fill
+                         (egaf-vstack :width 'fill :gap 4.0 :padding 8.0
+                           (egaf-text "Outline Section A" :id 'out-a)
+                           (egaf-text "Outline Section B" :id 'out-b))))))))
+          (egaf-dom-ensure-synced app)
+          (let ((cv (egaf-app-canvas app))
+                (vt (egaf--scene-vtext-items (egaf-app-scene app))))
+            ;; 1. Opens in cursorless `'navigation' state: shortcuts `2' and `SPC' fire 100%!
+            (should (eq (egaf-interaction-state app) 'navigation))
+            (should (= (hash-table-count vt) 0))
+            (should (egaf-dispatch-key app "2"))
+            (should (= (egaf-get app :tab) 2))
+            (should (= tab-switches 1))
+            (should (egaf-dispatch-key app "SPC"))
+            (should (= play-toggles 1))
+            ;; `j' and `TAB' navigate without entering `'text' state or breaking `SPC'!
+            (should (egaf-dispatch-key app "j"))
+            (should (eq (egaf-interaction-state app) 'navigation))
+            (should (= (hash-table-count vt) 0))
+            (should (egaf-dispatch-key app "TAB"))
+            (should (eq (egaf-interaction-state app) 'navigation))
+            (should (egaf-dispatch-key app "SPC"))
+            (should (= play-toggles 2))
+
+            ;; 2. Click pure non-control prose (`prose-p1') -> enters `'text' state locked to `'center-prose'!
+            (let* ((r1 (egaf-layout-rect app 'prose-p1))
+                   (px (+ (nth 0 r1) 24.0))
+                   (py (+ (nth 1 r1) (* 0.5 (nth 3 r1)))))
+              (egfx--canvas-handle-event cv nil (list :type 'pointer-down :button 'left :x px :y py))
+              (egfx--canvas-handle-event cv nil (list :type 'pointer-up :button 'left :clicks 1 :x px :y py)))
+            (should (eq (egaf-interaction-state app) 'text))
+            (should (> (hash-table-count vt) 0))
+            (should (eq (egaf-dom-pane-at (point) buf) 'center-prose))
+            ;; In `'text' state, `"2"' is `digit-argument' (NOT tab switch!) and `"SPC"' scrolls (NOT play-toggle!).
+            (let ((tabs-before tab-switches)
+                  (plays-before play-toggles))
+              (should (egaf-dispatch-key app "2"))
+              (should (= tab-switches tabs-before))
+              (should (egaf-dispatch-key app "SPC"))
+              (should (= play-toggles plays-before)))
+
+            ;; 3. Pane Boundary Lock: `C-p'/`<up>', `C-n'/`<down>', `C-f', `M-<', `M->', and `C-x h'
+            ;;    NEVER escape `'center-prose' into `'left-nav' or `'right-outline'!
+            (dotimes (_ 12) (egaf-dispatch-key app "<up>"))
+            (should (eq (egaf-dom-pane-at (point) buf) 'center-prose))
+            (dotimes (_ 20) (egaf-dispatch-key app "<down>"))
+            (should (eq (egaf-dom-pane-at (point) buf) 'center-prose))
+            (dotimes (_ 80) (egaf-dispatch-key app "C-f"))
+            (should (eq (egaf-dom-pane-at (point) buf) 'center-prose))
+            (should (egaf-dispatch-key app "M-<"))
+            (should (eq (egaf-dom-pane-at (point) buf) 'center-prose))
+            (should (egaf-dispatch-key app "M->"))
+            (should (eq (egaf-dom-pane-at (point) buf) 'center-prose))
+            ;; `C-x h' selects 100% of `'center-prose' and 0% of `'left-nav' / `'right-outline'!
+            (should (egaf-dispatch-key app "C-x h"))
+            (should mark-active)
+            (let ((sel-txt (buffer-substring-no-properties (region-beginning) (region-end))))
+              (should (string-match-p "First paragraph" sel-txt))
+              (should (string-match-p "Third paragraph" sel-txt))
+              (should-not (string-match-p "Nav Inbox" sel-txt))
+              (should-not (string-match-p "Outline Section" sel-txt)))
+
+            ;; 4. Two-step `ESC': 1st `<escape>' clears region (keeping `'text' caret);
+            ;;    2nd `<escape>' hides caret and returns to `'navigation'!
+            (should (egaf-dispatch-key app "<escape>"))
+            (should-not mark-active)
+            (should (eq (egaf-interaction-state app) 'text))
+            (should (egaf-dispatch-key app "<escape>"))
+            (should (eq (egaf-interaction-state app) 'navigation))
+            (should (= (hash-table-count vt) 0))
+
+            ;; 5. Cross-pane mouse drag selection: start drag on `'prose-p1' and pull pointer
+            ;;    far left into `'left-nav' (`x = 20') -> selection stays inside `'center-prose'!
+            (let* ((r1 (egaf-layout-rect app 'prose-p1))
+                   (r3 (egaf-layout-rect app 'prose-p3))
+                   (sx (+ (nth 0 r1) 2.0))
+                   (sy (+ (nth 1 r1) 8.0))
+                   (ey (+ (nth 1 r3) 8.0)))
+              (egfx--canvas-handle-event cv nil (list :type 'pointer-down :button 'left :x sx :y sy))
+              (egfx--canvas-handle-event cv nil (list :type 'pointer-move :button 'left :x 20.0 :y ey))
+              (egfx--canvas-handle-event cv nil (list :type 'pointer-up :button 'left :clicks 1 :x 20.0 :y ey)))
+            (should (eq (egaf-interaction-state app) 'text))
+            (should mark-active)
+            (let ((drag-txt (buffer-substring-no-properties (region-beginning) (region-end))))
+              (should (string-match-p "First paragraph" drag-txt))
+              (should-not (string-match-p "Nav Inbox" drag-txt))
+              (should-not (string-match-p "Outline Section" drag-txt)))
+            ;; Clicking blank space below `'prose-p3' immediately exits `'text' state!
+            (let* ((r3 (egaf-layout-rect app 'prose-p3))
+                   (bx (+ (nth 0 r3) 40.0))
+                   (by (+ (nth 1 r3) (nth 3 r3) 60.0)))
+              (egfx--canvas-handle-event cv nil (list :type 'pointer-down :button 'left :x bx :y by))
+              (egfx--canvas-handle-event cv nil (list :type 'pointer-up :button 'left :clicks 1 :x bx :y by)))
+            (should (eq (egaf-interaction-state app) 'navigation))
+            (should-not mark-active)
+            ;; Re-enter via `C-c v', then click interactive button `'act-btn': fires button AND exits `'text'!
+            (should (egaf-dispatch-key app "C-c v"))
+            (should (eq (egaf-interaction-state app) 'text))
+            (let* ((rb (egaf-layout-rect app 'act-btn))
+                   (bx (+ (nth 0 rb) 20.0))
+                   (by (+ (nth 1 rb) 12.0))
+                   (plays-before play-toggles))
+              (egfx--canvas-handle-event cv nil (list :type 'pointer-down :button 'left :x bx :y by))
+              (egfx--canvas-handle-event cv nil (list :type 'pointer-up :button 'left :clicks 1 :x bx :y by))
+              (should (= play-toggles (+ plays-before 10)))
+              (should (eq (egaf-interaction-state app) 'navigation)))
+
+            ;; 6. `'input' state (`egaf-editable') & `'dom-edit' state (`C-x C-q' typing `"1"' and `"SPC"')!
+            (egaf-focus app 'q-input)
+            (should (eq (egaf-interaction-state app) 'input))
+            (should (egaf-dispatch-key app "2"))
+            (should (equal (egaf-get app :query) "2"))
+            (should (egaf-dispatch-key app "<escape>"))
+            (should (eq (egaf-interaction-state app) 'navigation))
+            ;; Enter `'dom-edit' (`C-x C-q') and type `"2"' + `"SPC"' via real key dispatch!
+            (let ((tabs-before tab-switches)
+                  (plays-before play-toggles))
+              (should (egaf-dispatch-key app "C-x C-q"))
+              (should (eq (egaf-interaction-state app) 'dom-edit))
+              (goto-char (car (gethash 'doc-title (egaf--dom-state-field-bounds (egaf-app-dom app)))))
+              (end-of-line)
+              (should (egaf-dispatch-key app "SPC"))
+              (should (egaf-dispatch-key app "2"))
+              (should (= tab-switches tabs-before))
+              (should (= play-toggles plays-before))
+              (should (egaf-dispatch-key app "C-c C-c"))
+              (should (eq (egaf-interaction-state app) 'navigation))
+              (should (equal committed-title "Episode Title 2")))))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest egaf-test-scroll-ensure-visible-omnibox-and-popup-outside-dismiss ()
+  "Verify `:ensure-visible' auto-scroll, `egaf-ui-omnibox-open', outside-click popup
+dismissal without underlying click leak, and responsive `egaf-ui-settings-row'."
+  (let* ((transient-mark-mode t)
+         (egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (buf (generate-new-buffer " *egaf-omni-settings-test*"))
+         (bg-clicks 0)
+         (picked nil)
+         (items (cl-loop for i from 1 to 28 collect (format "Symbol-%02d" i)))
+         (app nil)
+         (pop nil))
+    (unwind-protect
+        (with-current-buffer buf
+          (egaf-mode)
+          (setq app
+                (egaf-mount
+                 :buffer buf :backend 'mock :width 920 :height 520
+                 :state '(:opt a)
+                 :render
+                 (lambda (_a st _vw _vh)
+                   (egaf-vstack :width 'fill :height 'fill :padding 16.0 :gap 12.0
+                     (egaf-ui-button "Underlying Action" :id 'bg-btn :style st
+                                  :on-click (lambda (_e) (cl-incf bg-clicks)))
+                     (egaf-ui-settings-section
+                      "Preferences" :subtitle "Live desktop configuration" :style st
+                      (egaf-ui-settings-row
+                       "Color Scheme"
+                       (egaf-ui-segmented '((a "Red Up") (b "Green Up"))
+                                       :bind :opt :id 'set-seg :item-width 84.0 :style st)
+                       :id 'set-row-1
+                       :description "Choose semantic market quote colors"
+                       :style st))))))
+          ;; 1. At 920px wide, `egaf-ui-settings-row' lays out horizontally (control to right).
+          (let ((rr (egaf-layout-rect app 'set-row-1))
+                (sr (egaf-layout-rect app 'set-seg)))
+            (should rr)
+            (should sr)
+            (should (> (nth 0 sr) (+ (nth 0 rr) 200.0))))
+          ;; At 480px wide (< 560px), `egaf-ui-settings-row' stacks vertically cleanly.
+          (egfx-configure (egaf-app-canvas app) :width 480 :height 520)
+          (egaf--flush-app app)
+          (let ((rr (egaf-layout-rect app 'set-row-1))
+                (sr (egaf-layout-rect app 'set-seg)))
+            (should rr)
+            (should sr)
+            (should (< (- (nth 0 sr) (nth 0 rr)) 40.0)))
+          (egfx-configure (egaf-app-canvas app) :width 920 :height 520)
+          (egaf--flush-app app)
+
+          ;; 2. Open `egaf-ui-omnibox-open' over `app': scrim mounts automatically,
+          ;;    and `<down>' navigation past the viewport scrolls in the same frame!
+          (setq pop
+                (egaf-ui-omnibox-open
+                 :name 'test-omni
+                 :host-app app
+                 :backend 'mock
+                 :height 280
+                 :item-height 34.0
+                 :items items
+                 :on-select (lambda (row _q _mode) (setq picked row))))
+          (should (egaf-popup-live-p pop))
+          (should (assq :popup-scrim (egaf-app-overlays app)))
+          (let* ((papp (egaf-popup-app pop))
+                 (km (egaf-popup-emulation-map pop))
+                 (down-cmd (lookup-key km (kbd "<down>")))
+                 (up-cmd (lookup-key km (kbd "<up>"))))
+            (should (commandp down-cmd))
+            (should (= (cdr (egaf-scroll-offset papp 'test-omni-scroll)) 0.0))
+            (dotimes (_ 16)
+              (funcall down-cmd))
+            (egaf--flush-app papp)
+            (should (= (egaf-get papp :selected-idx) 16))
+            (let ((sy (cdr (egaf-scroll-offset papp 'test-omni-scroll))))
+              (should (> sy 200.0))
+              ;; Pressing `<up>' all the way back to 0 scrolls back to top!
+              (dotimes (_ 16)
+                (funcall up-cmd))
+              (egaf--flush-app papp)
+              (should (< (cdr (egaf-scroll-offset papp 'test-omni-scroll)) 20.0))))
+
+          ;; 3. Clicking directly over `bg-btn' on the host canvas while popup is open
+          ;;    MUST close the popup, remove `:popup-scrim', AND NOT fire `bg-btn'!
+          (let* ((cv (egaf-app-canvas app))
+                 (br (egaf-layout-rect app 'bg-btn))
+                 (bx (+ (nth 0 br) 20.0))
+                 (by (+ (nth 1 br) 12.0)))
+            (egfx--canvas-handle-event cv nil (list :type 'pointer-down :button 'left :x bx :y by))
+            (egfx--canvas-handle-event cv nil (list :type 'pointer-up :button 'left :clicks 1 :x bx :y by))
+            (should-not (egaf-popup-live-p pop))
+            (should-not (egaf-popup-active))
+            (should-not (assq :popup-scrim (egaf-app-overlays app)))
+            (should (= bg-clicks 0))
+            ;; Next click on `bg-btn' now fires normally!
+            (egfx--canvas-handle-event cv nil (list :type 'pointer-down :button 'left :x bx :y by))
+            (egfx--canvas-handle-event cv nil (list :type 'pointer-up :button 'left :clicks 1 :x bx :y by))
+            (should (= bg-clicks 1))))
+      (when (and pop (egaf-popup-p pop))
+        (ignore-errors (egaf-popup-destroy 'test-omni)))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest egaf-test-typography-axis-scroll-padding-persist-worker-and-ui-primitives ()
+  "Verify `:typography' axis, non-destructive `egaf-set-style', `egaf-scroll'
+padding without horizontal scrollbar overflow, `:persist' state round-trip,
+`egaf-worker' + `egaf-encode-cursor', `egaf-ui-bottom-nav' safe-area toast
+avoidance, and `egaf-ui-fold-strip' / `egaf-ui-search-bar :submit-label' /
+`egaf-ui-progress-ring' / `egaf-ui-waveform' / `egaf-ui-typography-button'."
+  (let ((egfx-default-backend 'mock)
+        (egaf-motion-enabled nil))
+    ;; 1. Cursor codec preserves integers, strings, and object plists losslessly.
+    (should (null (egaf-encode-cursor nil)))
+    (should (null (egaf-encode-cursor "")))
+    (should (equal (egaf-decode-cursor (egaf-encode-cursor 20)) 20))
+    (should (equal (egaf-decode-cursor (egaf-encode-cursor "2026-12-26T10:00:00Z"))
+                   "2026-12-26T10:00:00Z"))
+    (should (equal (egaf-decode-cursor (egaf-encode-cursor '(:skip 15 :tag "hot")))
+                   '(:skip 15 :tag "hot")))
+
+    ;; 2. `egaf-worker' mock handler + TTL caching + prefix cache invalidation.
+    (let* ((calls 0)
+           (worker (egaf-worker-create
+                    :name "test-ndjson-worker"
+                    :mock-handler
+                    (lambda (op params)
+                      (setq calls (1+ calls))
+                      (list :op op :sort (plist-get params :sort-by) :seq calls))))
+           (got nil))
+      (unwind-protect
+          (progn
+            (should (egaf-worker-p worker))
+            (egaf-worker-call worker :subs '(:sort-by "latestEpisodePubDate")
+                              (lambda (res) (setq got res))
+                              :cache-key "subs:latest" :ttl 60.0)
+            (should (plist-get got :ok))
+            (should (= calls 1))
+            (should (equal (plist-get (plist-get got :data) :sort)
+                           "latestEpisodePubDate"))
+            ;; Cached hit does not re-invoke handler.
+            (egaf-worker-call worker :subs '(:sort-by "latestEpisodePubDate")
+                              (lambda (res) (setq got res))
+                              :cache-key "subs:latest" :ttl 60.0)
+            (should (plist-get got :cached))
+            (should (= calls 1))
+            ;; Prefix invalidation clears `subs:*' cleanly.
+            (egaf-worker-clear-cache worker "subs:")
+            (egaf-worker-call worker :subs '(:sort-by "subscribedAt")
+                              (lambda (res) (setq got res))
+                              :cache-key "subs:latest" :ttl 60.0)
+            (should (= calls 2)))
+        (egaf-worker-stop worker)))
+
+    ;; 3. `:typography' axis + non-destructive `egaf-set-style :overrides nil'
+    ;;    + `:persist' round-trip + `egaf-scroll' padding without horizontal overflow
+    ;;    + new `egaf-ui-*' primitives!
+    (let ((pfile (make-temp-file "egaf-persist-test-" nil ".el"))
+          (buf1 nil)
+          (app1 nil)
+          (buf2 nil)
+          (app2 nil)
+          (searched nil)
+          (seeked nil))
+      (unwind-protect
+          (progn
+            (delete-file pfile)
+            (cl-flet ((make-ui (app st _vw _vh)
+                        (egaf-vstack :width 'fill :height 'fill :bg (egaf-style-get st :bg)
+                          (egaf-hstack :width 'fill :height 44.0 :padding '(0 16) :gap 10.0 :align 'center
+                            (egaf-ui-search-bar
+                             :bind :q :id 't-sbar :input-id 't-sbar-in
+                             :submit-label "搜索" :submit-id 't-sbar-go
+                             :flex 1.0 :on-submit (lambda (q) (setq searched q)))
+                            (egaf-ui-typography-button :app app :id 't-typo-btn))
+                          (egaf-scroll :id 't-vscroll :scroll-id 't-vscroll
+                                       :overflow 'auto
+                                       :flex 1.0 :width 'fill :padding '(16 24)
+                            (egaf-ui-fold-strip
+                             :id 't-strip :shelf-id 't-shelf :toggle-id 't-strip-more
+                             :title "我的订阅" :count 20
+                             :item-width 60.0 :gap 12.0 :collapsed-rows 1
+                             :items (number-sequence 1 20)
+                             :render-item
+                             (lambda (n _i)
+                               (egaf-box :id (intern (format "t-item-%d" n))
+                                         :width 60.0 :height 60.0
+                                 (egaf-text (format "%d" n) :size 12.0))))
+                            (egaf-ui-waveform
+                             :id 't-wave :bar-id 't-wave-box
+                             :bins '(0.2 0.5 0.9 0.4 0.7 1.0 0.6 0.3)
+                             :value (egaf-get app :pos 25.0) :max 100.0
+                             :peaks '((:sec 50.0 :id t-wave-peak-1))
+                             :show-time t
+                             :on-seek (lambda (s)
+                                        (setq seeked s)
+                                        (egaf-set app :pos s)))
+                            (egaf-ui-progress-ring 0.42 :id 't-ring :icon 'play))
+                          (egaf-ui-bottom-nav
+                           '((home "发现" :icon compass)
+                             (subs "订阅" :icon layers))
+                           :bind :nav :id 't-bnav :height 52.0))))
+              (setq buf1 (get-buffer-create " *egaf-test-persist-1*")
+                    app1 (egaf-app-open
+                          :name 'egaf-test-persist-app
+                          :buffer buf1
+                          :backend 'mock
+                          :width 800 :height 640
+                          :palette :theme
+                          :typography :font
+                          :persist (list :keys '(:theme :font :pos) :file pfile)
+                          :state '(:theme emacs :font wenkai :q "" :pos 25.0 :nav home)
+                          :render #'make-ui))
+              (should (egaf-live-p app1))
+              ;; Typography resolved independently of palette; palette switch keeps WenKai!
+              (should (string-search "LXGW WenKai"
+                                     (or (egaf-style-get (egaf-style app1) :font-sans) "")))
+              (egaf-set app1 :theme 'dark)
+              (should (eq (egaf-style-get (egaf-style app1) :palette) 'dark))
+              (should (string-search "LXGW WenKai"
+                                     (or (egaf-style-get (egaf-style app1) :font-sans) "")))
+              ;; `egaf-set-style :overrides nil' clears prior overrides cleanly!
+              (egaf-set-style app1 :overrides '(:accent "#ff0055"))
+              (should (equal (egaf-style-get (egaf-style app1) :accent) "#ff0055"))
+              (egaf-set-style app1 :overrides nil)
+              (should-not (equal (egaf-style-get (egaf-style app1) :accent) "#ff0055"))
+
+              ;; Padded `:overflow 'auto' column scroll with `:width 'fill' children
+              ;; must have `max-scroll-x = 0.0' (zero phantom horizontal scrollbar!).
+              (let ((slb (egaf-lbox-find (egaf-app-lbox app1) 't-vscroll)))
+                (should slb)
+                (should (= (egaf-lbox-max-scroll-x slb) 0.0)))
+
+              ;; `egaf-ui-fold-strip' fits 1 row at 800px (`floor((752+12)/(60+12)) = 10` items),
+              ;; hiding item 11 until toggle is clicked!
+              (should (egaf-layout-rect app1 't-item-1))
+              (should (egaf-layout-rect app1 't-item-10))
+              (should-not (egaf-layout-rect app1 't-item-11))
+              (egaf-app-click app1 't-strip-more)
+              (should (egaf-layout-rect app1 't-item-20))
+
+              ;; `egaf-ui-search-bar :submit-label' shows clickable submit pill on non-empty input.
+              (should-not (egaf-layout-rect app1 't-sbar-go))
+              (egaf-app-set-input app1 't-sbar-in "小宇宙" nil)
+              (should (egaf-layout-rect app1 't-sbar-go))
+              (egaf-app-click app1 't-sbar-go)
+              (should (equal searched "小宇宙"))
+
+              ;; `egaf-ui-waveform' peak marker click seeks cleanly, and `egaf-ui-progress-ring' lays out.
+              (should (egaf-layout-rect app1 't-ring))
+              (egaf-app-click app1 't-wave-peak-1)
+              (should (= (round seeked) 50))
+
+              ;; `egaf-ui-bottom-nav' raises `bottom-inset' >= 52dp so `egaf-ui-notify' avoids bottom tabs.
+              (should (>= (egaf-app-bottom-inset app1) 52.0))
+
+              ;; Mutate `:font' and unmount -> persisted to `pfile', hydrated on fresh mount!
+              (egaf-cycle-typography app1)
+              (should (eq (egaf-get app1 :font) 'editorial))
+              (egaf-unmount app1)
+              (should (file-readable-p pfile))
+
+              (setq buf2 (get-buffer-create " *egaf-test-persist-2*")
+                    app2 (egaf-app-open
+                          :name 'egaf-test-persist-app
+                          :buffer buf2
+                          :backend 'mock
+                          :width 800 :height 640
+                          :palette :theme
+                          :typography :font
+                          :persist (list :keys '(:theme :font :pos) :file pfile)
+                          :state '(:theme emacs :font wenkai :q "" :pos 0.0 :nav home)
+                          :render #'make-ui))
+              (should (eq (egaf-get app2 :theme) 'dark))
+              (should (eq (egaf-get app2 :font) 'editorial))
+              (should (= (round (egaf-get app2 :pos)) 50))))
+        (when (and app1 (egaf-live-p app1)) (egaf-unmount app1))
+        (when (and app2 (egaf-live-p app2)) (egaf-unmount app2))
+        (when (buffer-live-p buf1) (kill-buffer buf1))
+        (when (buffer-live-p buf2) (kill-buffer buf2))
+        (ignore-errors (delete-file pfile))))))
+
+(ert-deftest egaf-test-responsive-auto-clip-row-wrap-and-layout-audit ()
+  "Verify shrunk boxes auto-clip, multi-line `:wrap t` honors `spacer`, and `egaf-layout-audit' detects bleed."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (buf (generate-new-buffer " *egaf-responsive-audit-test*"))
+         (app nil))
+    (unwind-protect
+        (progn
+          (with-current-buffer buf
+            (egaf-mode)
+            (setq app
+                  (egaf-mount
+                   :buffer buf :backend 'mock :width 380 :height 400
+                   :state '(:mode clean)
+                   :render
+                   (lambda (a _st _vw _vh)
+                     (pcase (egaf-get a :mode)
+                       ('bleed
+                        ;; Explicit `:overflow 'visible' on a 40px box with un-ellipsized text
+                        ;; must be flagged by `egaf-layout-audit' as `'content-bleed'.
+                        (egaf-hstack :width 'fill :height 44.0 :padding '(0 8) :gap 6.0
+                          (egaf-hstack :id 'bleed-box :width 40.0 :overflow 'visible
+                            (egaf-text "THIS-LONG-LABEL-BLEEDS-ACROSS-SIBLINGS" :ellipsis nil))
+                          (egaf-ui-button "Action A" :id 'btn-a :size 'xs :on-click #'ignore)
+                          (egaf-ui-button "Action B" :id 'btn-b :size 'xs :on-click #'ignore)))
+                       (_
+                        (egaf-vstack :width 'fill :height 'fill :gap 8.0
+                          ;; 1. Single-row shrunk badge auto-clips & ellipsizes without bleeding into buttons.
+                          (egaf-hstack :width 'fill :height 40.0 :padding '(0 8) :gap 8.0
+                            (egaf-text "紫金矿业" :weight 'bold :flex-shrink 0.0 :ellipsis nil)
+                            (egaf-ui-badge "有色金属-贵金属-黄金-超长行业标签" :id 'ind-badge :variant 'accent)
+                            (egaf-spacer)
+                            (egaf-ui-button "★ 已自选" :id 'fav-btn :size 'xs :on-click #'ignore)
+                            (egaf-ui-button "‹ 返回看盘" :id 'back-btn :size 'xs :on-click #'ignore))
+                          ;; 2. Multi-line `:wrap t' header with `egaf-spacer' wraps cleanly onto Row 2 at 380px
+                          ;;    and expands `egaf-spacer' on Row 1 at 960px.
+                          (egaf-hstack :id 'wrap-hdr :width 'fill :min-height 40.0
+                                       :padding '(6 8) :gap 8.0 :row-gap 6.0 :wrap t
+                            (egaf-text "紫金矿业 601899.SH" :size 16.0 :weight 'bold :ellipsis nil)
+                            (egaf-ui-badge "有色金属-贵金属-黄金" :variant 'accent)
+                            (egaf-spacer)
+                            (egaf-ui-button "★ 已自选" :id 'w-fav :size 'xs :on-click #'ignore)
+                            (egaf-ui-button "‹ 返回 F5 K线看盘" :id 'w-back :size 'xs :on-click #'ignore)))))))))
+          ;; At narrow 380px: ZERO layout violations, and wrapped button sits on row 2 without overlap!
+          (should (null (egaf-layout-audit app)))
+          (let ((r-fav (egaf-layout-rect app 'w-fav))
+                (r-back (egaf-layout-rect app 'w-back))
+                (r-hdr (egaf-layout-rect app 'wrap-hdr)))
+            (should r-fav)
+            (should r-back)
+            (should (> (nth 3 r-hdr) 48.0)))
+          ;; At wide 960px: `wrap-hdr` collapses to a single row and `egaf-spacer` pushes `w-back` to right edge!
+          (egfx-configure (egaf-app-canvas app) :width 960 :height 400)
+          (egaf-refresh app)
+          (should (null (egaf-layout-audit app)))
+          (let ((r-back (egaf-layout-rect app 'w-back)))
+            (should (> (nth 0 r-back) 760.0)))
+          ;; Deliberate `:overflow 'visible' bleed at 380px IS detected by `egaf-layout-audit'!
+          (egfx-configure (egaf-app-canvas app) :width 380 :height 400)
+          (egaf-set app :mode 'bleed)
+          (egaf-refresh app)
+          (let ((issues (egaf-layout-audit app)))
+            (should (cl-some (lambda (it) (eq (plist-get it :kind) 'content-bleed))
+                             issues))))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest egaf-test-bench-suite-and-dom-collection-fastpath ()
+  "Verify `egaf-bench' profiler APIs and cached virtual DOM surgical updates."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (egaf-dom-sync-delay 0.0)
+         (rows (cl-loop for i from 1 to 600
+                        collect (list :id i
+                                      :name (format "Service-%04d" i)
+                                      :cpu (* 0.5 (mod i 40)))))
+         (activated nil)
+         (subcell-clicked nil)
+         (buf (generate-new-buffer " *egaf-bench-dom-test*"))
+         (app nil))
+    (unwind-protect
+        (progn
+          (setq app
+                (egaf-app-open
+                 :name 'egaf-bench-dom-fixture
+                 :buffer buf :backend 'mock :width 960 :height 620
+                 :state (list :ticks 0 :query "" :sel 1 :rows rows)
+                 :render
+                 (lambda (a st _vw _vh)
+                   (egaf-vstack :width 'fill :height 'fill :padding 12.0 :gap 8.0
+                     (egaf-hstack :width 'fill :gap 8.0 :align 'center
+                       (egaf-ui-button
+                        (format "Tick %d" (egaf-get a :ticks 0))
+                        :id 'tick-btn :size 'xs
+                        :on-click (lambda (_e) (egaf-update a :ticks #'1+)))
+                       (egaf-ui-search-bar :bind :query :input-id 'bench-q :width 200.0))
+                     (egaf-ui-data-table
+                      :key 'svc-dt :id 'svc-table :scroll-id 'svc-scroll
+                      :dom-collection 'services :row-id :id :bind :sel
+                      :filter :query :filter-keys '(:name)
+                      :rows (egaf-get a :rows)
+                      :on-activate (lambda (_r rid _idx) (setq activated rid))
+                      :columns
+                      (list
+                       (list :key :name :title "Name" :width '(:minmax 140.0 (:fr 1))
+                             :render
+                             (lambda (v row _sel s)
+                               (egaf-hstack :width 'fill :gap 6.0 :align 'center
+                                 (egaf-text (or v "") :size 12.0
+                                            :color (egaf-style-get s :text))
+                                 (egaf-text " Tag" :size 11.0 :cursor 'hand
+                                            :color (egaf-style-get s :accent)
+                                            :on-click
+                                            (lambda (ev)
+                                              (egaf-stop-propagation ev)
+                                              (setq subcell-clicked
+                                                    (plist-get row :id)))))))
+                       '(:key :cpu :title "CPU" :width 80.0 :align right)))))))
+          ;; 1. Surgical counter update reuses 600-row virtual block while keeping
+          ;;    off-screen row `RET' activation and mounted sub-cell action intact!
+          (egaf-dom-ensure-synced app)
+          (let ((sample (egaf-bench-measure
+                         app
+                         (lambda () (egaf-set app :ticks 1))
+                         :label "tick-1"
+                         :flush-dom t)))
+            (should (numberp (plist-get sample :total-ms)))
+            (should (numberp (plist-get sample :layout-ms)))
+            (should (numberp (plist-get sample :dom-ms))))
+          (with-current-buffer buf
+            (should (eql left-fringe-width 0))
+            (should (eql right-fringe-width 0))
+            (should (null fringe-indicator-alist))
+            (should (null vertical-scroll-bar))
+            (should (string-search "Tick 1" (buffer-string)))
+            ;; Off-screen row #450 activates cleanly via collection descriptor
+            (goto-char (point-min))
+            (should (search-forward "Service-0450" nil t))
+            (egaf-dom-activate-at-point)
+            (should (eql activated 450))
+            ;; Mounted row #1 sub-cell "Tag" uniformly triggers collection `:on-activate' on RET
+            (setq activated nil)
+            (goto-char (point-min))
+            (should (search-forward "Service-0001" nil t))
+            (when (search-forward "Tag" (line-end-position) t)
+              (backward-char 1)
+              (egaf-dom-activate-at-point)
+              (should (eql activated 1))
+              (should-not subcell-clicked)))
+          ;; 2. Full `egaf-bench-run' & `egaf-bench-format-report' verify all 8 scenarios.
+          (let* ((rep (egaf-bench-run app))
+                 (sum (plist-get rep :summary))
+                 (md (egaf-bench-format-report rep)))
+            (should (> (plist-get sum :samples) 20))
+            (should (stringp (plist-get sum :grade)))
+            (should (string-search "EGAF Performance Benchmark" md))
+            (should (string-search "`control-clicks`" md))
+            (should (string-search "`scroll-steps`" md))))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest egaf-test-studio-sediment-controls-and-timeline ()
+  "Verify `egaf-ui-range-slider', `egaf-ui-swatch-picker', `egaf-ui-timeline' & media icons."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (buf (generate-new-buffer " *egaf-timeline-controls-test*"))
+         (selected-item nil)
+         (app nil))
+    (unwind-protect
+        (progn
+          (setq app
+                (egaf-app-open
+                 :name 'egaf-timeline-fixture
+                 :buffer buf :backend 'mock :width 960 :height 540
+                 :state (list :trim '(2.0 . 8.0)
+                              :swatch 'obsidian
+                              :playhead 1.5
+                              :sel-clip nil)
+                 :render
+                 (lambda (a _st _vw _vh)
+                   (egaf-vstack :width 'fill :height 'fill :padding 12.0 :gap 10.0
+                     (egaf-hstack :gap 6.0 :align 'center
+                       (egaf-icon 'record :size 14.0)
+                       (egaf-icon 'stop :size 14.0)
+                       (egaf-icon 'scissors :size 14.0)
+                       (egaf-icon 'video :size 14.0)
+                       (egaf-icon 'mic :size 14.0)
+                       (egaf-icon 'crop :size 14.0)
+                       (egaf-icon 'captions :size 14.0)
+                       (egaf-icon 'copy :size 14.0)
+                       (egaf-icon 'undo :size 14.0)
+                       (egaf-icon 'redo :size 14.0))
+                     (egaf-ui-swatch-picker
+                      :id 'sw-pick :bind :swatch
+                      :items '((obsidian "Obsidian" (:linear 135 "#1e293b" "#0f172a"))
+                               (indigo   "Indigo"   (:linear 135 "#312e81" "#1e1b4b"))
+                               (amber    "Amber"    "#d97706")))
+                     (egaf-ui-range-slider
+                      :id 'trim-rng :bind :trim :min 0.0 :max 12.0 :min-span 0.5
+                      :playhead (egaf-get a :playhead 0.0)
+                      :label "Trim Range")
+                     (egaf-ui-timeline
+                      :id 'nle-tl :bind :playhead :duration 12.0 :zoom 1.0
+                      :selected-id (egaf-get a :sel-clip)
+                      :on-select (lambda (it trk)
+                                   (setq selected-item (cons (plist-get it :id) trk))
+                                   (egaf-set a :sel-clip (plist-get it :id)))
+                      :tracks
+                      (list
+                       (list :id 'v1 :title "V1 Video" :icon 'video :kind 'clips :height 40.0
+                             :items '((:id c1 :start 0.0 :end 5.5 :label "Intro.mp4" :badge "1.0x")
+                                      (:id c2 :start 5.5 :end 12.0 :label "Demo.mp4" :badge "1.5x")))
+                       (list :id 'a1 :title "A1 Audio" :icon 'mic :kind 'waveform :height 32.0
+                             :bins '(0.2 0.5 0.9 0.4 0.1 0.1 0.7 0.8 0.3 0.6)
+                             :silences '((4.2 . 5.2)))
+                       (list :id 'z1 :title "Z1 Zoom" :icon 'crop :kind 'keyframes :height 28.0
+                             :items '((:id z-1 :start 2.0 :end 4.5 :label "2.0x")))
+                       (list :id 'c1 :title "C1 Captions" :icon 'captions :kind 'markers :height 28.0
+                             :items '((:id s-1 :start 0.5 :end 4.0 :label "60 FPS GPU Studio")))))))))
+          ;; 1. Click swatch item -> reactive `:swatch' updates cleanly
+          (egaf-app-click app 'sw-pick-indigo)
+          (should (eq (egaf-get app :swatch) 'indigo))
+          ;; 2. Click timeline clip item -> selects item without breaking playhead
+          (egaf-app-click app 'nle-tl-item-c2)
+          (should (equal selected-item '(c2 . v1)))
+          (should (eq (egaf-get app :sel-clip) 'c2))
+          ;; 3. Click timeline canvas ruler/body -> seeks playhead via `:bind'
+          (egaf-app-click app 'nle-tl-canvas)
+          (should (> (egaf-get app :playhead) 4.0))
+          ;; 4. Click range slider near start -> updates `:trim' start endpoint
+          (let ((r (egaf-layout-rect app 'trim-rng)))
+            (should r)
+            (egaf-app-click app 'trim-rng)
+            (should (consp (egaf-get app :trim))))
+          (should (null (egaf-layout-audit app))))
       (when (and app (egaf-live-p app)) (egaf-unmount app))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 

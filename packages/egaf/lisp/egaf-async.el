@@ -10,6 +10,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'json)
 (require 'subr-x)
 (require 'egaf-signal)
 
@@ -613,11 +614,20 @@ swallowed by this boundary."
 (defvar egaf--image-queue nil
   "FIFO list of remote URLs waiting for a free download slot.")
 
+(defvar egaf--image-queued-set (make-hash-table :test #'equal)
+  "Set of URLs currently waiting in `egaf--image-queue' for O(1) dedup.")
+
+(defvar egaf--image-pump-timer nil
+  "Coalesced background timer draining `egaf--image-queue' off the frame path.")
+
 (defvar egaf--image-in-flight 0
   "Number of active concurrent remote image downloads.")
 
 (defconst egaf--image-max-concurrent 6
   "Maximum concurrent background image fetches.")
+
+(defconst egaf--image-spawns-per-tick 2
+  "Maximum `curl' subprocesses forked per timer slice to avoid main-thread spikes.")
 
 (defun egaf--image-cache-path (url)
   "Compute deterministic cache file path under `egaf-image-cache-dir' for URL."
@@ -635,78 +645,466 @@ swallowed by this boundary."
       (when (functionp cb)
         (ignore-errors (funcall cb path))))))
 
+(defun egaf--image-schedule-pump ()
+  "Schedule `egaf--image-pump-queue' off the critical GPU scene commit path."
+  (when (and egaf--image-queue
+             (< egaf--image-in-flight egaf--image-max-concurrent)
+             (not (timerp egaf--image-pump-timer)))
+    (setq egaf--image-pump-timer
+          (run-at-time 0.012 nil
+                       (lambda ()
+                         (setq egaf--image-pump-timer nil)
+                         (egaf--image-pump-queue))))))
+
 (defun egaf--image-pump-queue ()
-  "Launch queued remote image fetches up to `egaf--image-max-concurrent'."
-  (while (and egaf--image-queue
-              (< egaf--image-in-flight egaf--image-max-concurrent))
-    (let* ((url (pop egaf--image-queue))
-           (dest (egaf--image-cache-path url))
-           (tmp (format "%s.part.%d" dest (random 1000000))))
-      (make-directory egaf-image-cache-dir t)
-      (cl-incf egaf--image-in-flight)
-      (let ((cur-url url)
-            (cur-dest dest)
-            (cur-tmp tmp))
-        (egaf-process-run
-         (list "curl" "-fsSL" "--max-time" "15" "--noproxy" "*" "-o" cur-tmp cur-url)
-         :timeout 18.0
-         :name "egaf-img-fetch"
-         :callback
-         (lambda (res)
-           (setq egaf--image-in-flight (max 0 (1- egaf--image-in-flight)))
-           (let ((ok (and (eq (plist-get res :status) 'exit)
-                          (eql (plist-get res :exit) 0)
-                          (file-readable-p cur-tmp)
-                          (> (or (file-attribute-size (file-attributes cur-tmp)) 0) 64))))
-             (if ok
-                 (progn
-                   (ignore-errors (rename-file cur-tmp cur-dest t))
-                   (puthash cur-url cur-dest egaf--image-resolved)
-                   (remhash cur-url egaf--image-failed)
-                   (egaf--image-notify-waiters cur-url cur-dest))
-               (ignore-errors (delete-file cur-tmp))
-               (puthash cur-url (+ (float-time) 30.0) egaf--image-failed)
-               (egaf--image-notify-waiters cur-url nil)))
-           (egaf--image-pump-queue)))))))
+  "Launch up to `egaf--image-spawns-per-tick' queued image fetches off-frame."
+  (let ((spawned 0)
+        (dir-ensured nil))
+    (while (and egaf--image-queue
+                (< egaf--image-in-flight egaf--image-max-concurrent)
+                (< spawned egaf--image-spawns-per-tick))
+      (let* ((url (pop egaf--image-queue))
+             (_ (remhash url egaf--image-queued-set))
+             (dest (egaf--image-cached-dest url))
+             (tmp (format "%s.part.%d" dest (random 1000000))))
+        (unless dir-ensured
+          (make-directory egaf-image-cache-dir t)
+          (setq dir-ensured t))
+        (setq spawned (1+ spawned))
+        (cl-incf egaf--image-in-flight)
+        (let ((cur-url url)
+              (cur-dest dest)
+              (cur-tmp tmp))
+          (egaf-process-run
+           (list "curl" "-fsSL" "--max-time" "15" "--noproxy" "*" "-o" cur-tmp cur-url)
+           :timeout 18.0
+           :name "egaf-img-fetch"
+           :callback
+           (lambda (res)
+             (setq egaf--image-in-flight (max 0 (1- egaf--image-in-flight)))
+             (let ((ok (and (eq (plist-get res :status) 'exit)
+                            (eql (plist-get res :exit) 0)
+                            (file-readable-p cur-tmp)
+                            (> (or (file-attribute-size (file-attributes cur-tmp)) 0) 64))))
+               (if ok
+                   (progn
+                     (ignore-errors (rename-file cur-tmp cur-dest t))
+                     (puthash cur-url cur-dest egaf--image-resolved)
+                     (remhash cur-url egaf--image-failed)
+                     (egaf--image-notify-waiters cur-url cur-dest))
+                 (ignore-errors (delete-file cur-tmp))
+                 (puthash cur-url (+ (float-time) 30.0) egaf--image-failed)
+                 (egaf--image-notify-waiters cur-url nil)))
+             (egaf--image-schedule-pump))))))
+    (when (and egaf--image-queue
+               (< egaf--image-in-flight egaf--image-max-concurrent))
+      (egaf--image-schedule-pump))))
+
+(defvar egaf--bench-sink)
+
+(defvar egaf--image-path-cache (make-hash-table :test #'equal :size 256)
+  "Bounded cache mapping remote image URL strings to local disk cache paths.")
+
+(defvar egaf--image-miss-until (make-hash-table :test #'equal :size 256)
+  "Short-TTL negative disk-probe cache for unfetched mock/offline URLs.")
+
+(defun egaf--image-cached-dest (url)
+  "Return deterministic disk cache path for URL without repeated SHA-256."
+  (or (gethash url egaf--image-path-cache)
+      (progn
+        (when (> (hash-table-count egaf--image-path-cache) 4096)
+          (clrhash egaf--image-path-cache))
+        (puthash url (egaf--image-cache-path url) egaf--image-path-cache))))
 
 (defun egaf-image-resolve-url (url &optional on-ready)
   "Resolve remote HTTP(S) image URL to a cached local file path, or nil.
 When not yet cached locally, starts a non-blocking background fetch (skipped
 in batch/noninteractive mode) and invokes ON-READY `(lambda (local-path))'
 when the image becomes readable on disk."
+  (when egaf--bench-sink
+    (aset egaf--bench-sink 16 (1+ (aref egaf--bench-sink 16))))
   (when (and (stringp url)
              (or (string-prefix-p "http://" url)
                  (string-prefix-p "https://" url)))
-    (let ((hit (gethash url egaf--image-resolved)))
-      (cond
-       ((and hit (file-readable-p hit))
-        hit)
-       (t
-        (when hit (remhash url egaf--image-resolved))
-        (let ((dest (egaf--image-cache-path url)))
-          (if (and (file-readable-p dest)
-                   (> (or (file-attribute-size (file-attributes dest)) 0) 64))
-              (puthash url dest egaf--image-resolved)
-            (unless (or noninteractive
+    (or (gethash url egaf--image-resolved)
+        (let ((existing (gethash url egaf--image-waiters 'none)))
+          (cond
+           ;; 1. Already downloading in background: attach waiter in O(1), zero disk/crypto!
+           ((not (eq existing 'none))
+            (when (and (functionp on-ready) (not (memq on-ready existing)))
+              (puthash url (cons on-ready existing) egaf--image-waiters))
+            nil)
+           ;; 2. Recent download failure backoff: skip disk/crypto!
+           ((let ((until (gethash url egaf--image-failed)))
+              (and until (< (float-time) until)))
+            nil)
+           ;; 3. Short negative probe TTL in mock/noninteractive mode: skip repeated `stat'!
+           ((let ((m-until (gethash url egaf--image-miss-until)))
+              (and m-until (< (float-time) m-until)))
+            nil)
+           (t
+            (let ((dest (egaf--image-cached-dest url)))
+              (if (and (file-readable-p dest)
+                       (> (or (file-attribute-size (file-attributes dest)) 0) 64))
+                  (progn
+                    (remhash url egaf--image-miss-until)
+                    (puthash url dest egaf--image-resolved))
+                (if (or noninteractive
                         (and (boundp 'egfx-default-backend)
                              (eq egfx-default-backend 'mock))
-                        (let ((until (gethash url egaf--image-failed)))
-                          (and until (< (float-time) until))))
-              (let ((existing (gethash url egaf--image-waiters 'none)))
-                (if (not (eq existing 'none))
-                    (when (and (functionp on-ready) (not (memq on-ready existing)))
-                      (puthash url (cons on-ready existing) egaf--image-waiters))
+                        ;; RFC 2606 `.invalid' fixture URLs never resolve over HTTP
+                        (string-match-p "\\`https?://[^/]*\\.invalid\\(?:/\\|:\\|\\'\\)" url))
+                    (progn
+                      (when (> (hash-table-count egaf--image-miss-until) 4096)
+                        (clrhash egaf--image-miss-until))
+                      (puthash url (+ (float-time) 60.0) egaf--image-miss-until))
                   (puthash url (if (functionp on-ready) (list on-ready) nil)
                            egaf--image-waiters)
-                  (setq egaf--image-queue (nconc egaf--image-queue (list url)))
-                  (egaf--image-pump-queue))))
-            nil)))))))
+                  (unless (gethash url egaf--image-queued-set)
+                    (puthash url t egaf--image-queued-set)
+                    (setq egaf--image-queue (nconc egaf--image-queue (list url))))
+                  (egaf--image-schedule-pump))
+                nil))))))))
 
 (defun egaf-image-cache-clear ()
   "Clear in-memory remote image cache tables."
   (interactive)
   (clrhash egaf--image-resolved)
   (clrhash egaf--image-failed)
+  (clrhash egaf--image-path-cache)
+  (clrhash egaf--image-miss-until)
+  t)
+
+;;;; Opaque Pagination Cursor Codec & Keep-Alive NDJSON Worker RPC Pool
+
+(defconst egaf--cursor-prefix "__egaf_cursor__:"
+  "Prefix marking type-preserving serialized pagination cursor tokens.")
+
+(defun egaf--plist-to-json-hash (val)
+  "Convert Elisp plists/lists in VAL into `json-serialize'-friendly objects."
+  (cond
+   ((or (null val) (eq val :false) (numberp val) (stringp val) (hash-table-p val))
+    val)
+   ((eq val t) t)
+   ((symbolp val) (symbol-name val))
+   ((vectorp val)
+    (vconcat (mapcar #'egaf--plist-to-json-hash val)))
+   ((and (consp val) (keywordp (car val)))
+    (let ((ht (make-hash-table :test #'equal))
+          (p val))
+      (while p
+        (let ((k (car p))
+              (v (cadr p)))
+          (when (keywordp k)
+            (puthash (substring (symbol-name k) 1)
+                     (if (null v) :null (egaf--plist-to-json-hash v))
+                     ht)))
+        (setq p (cddr p)))
+      ht))
+   ((consp val)
+    (vconcat (mapcar #'egaf--plist-to-json-hash val)))
+   (t val)))
+
+(defun egaf-encode-cursor (value)
+  "Encode heterogeneous pagination cursor VALUE as an opaque string token.
+Preserves integer, string, array, and object cursors (`{\"skip\": 15}') losslessly
+across Elisp state and NDJSON boundaries.  Returns nil for nil or empty string."
+  (cond
+   ((or (null value) (equal value "")) nil)
+   ((and (stringp value) (string-prefix-p egaf--cursor-prefix value)) value)
+   (t (concat egaf--cursor-prefix
+              (json-serialize (egaf--plist-to-json-hash value)
+                              :null-object :null
+                              :false-object :false)))))
+
+(defun egaf-decode-cursor (token)
+  "Decode an opaque pagination cursor TOKEN produced by `egaf-encode-cursor'."
+  (cond
+   ((or (null token) (equal token "")) nil)
+   ((and (stringp token) (string-prefix-p egaf--cursor-prefix token))
+    (let ((raw (substring token (length egaf--cursor-prefix))))
+      (condition-case nil
+          (json-parse-string raw
+                             :object-type 'plist
+                             :array-type 'list
+                             :null-object nil
+                             :false-object :false)
+        (error raw))))
+   (t token)))
+
+(cl-defstruct (egaf-worker (:constructor egaf--worker-make) (:copier nil))
+  "Managed keep-alive NDJSON worker RPC client with TTL cache and mock mode."
+  name
+  command
+  environment
+  directory
+  (default-timeout 25.0)
+  mock-handler
+  on-event
+  process
+  buffer
+  stderr-buffer
+  (seq 0)
+  (pending (make-hash-table :test #'eql))
+  (cache (make-hash-table :test #'equal)))
+
+(defun egaf--worker-deliver (callback payload)
+  "Invoke worker RPC CALLBACK with PAYLOAD safely outside render/observer pass."
+  (when (functionp callback)
+    (if (or (bound-and-true-p egaf--render-phase-p)
+            (bound-and-true-p egaf--observer))
+        (run-at-time 0 nil (lambda () (funcall callback payload)))
+      (funcall callback payload))))
+
+(defun egaf--worker-fail-all (worker reason)
+  "Reject all pending RPC requests on WORKER with error string REASON."
+  (let ((entries nil)
+        (tbl (egaf-worker-pending worker)))
+    (maphash (lambda (_id rec) (push rec entries)) tbl)
+    (clrhash tbl)
+    (dolist (rec (nreverse entries))
+      (when-let* ((tm (plist-get rec :timer)))
+        (when (timerp tm) (ignore-errors (cancel-timer tm))))
+      (egaf--worker-deliver (plist-get rec :callback)
+                            (list :ok nil :error reason)))))
+
+(defun egaf--worker-handle-line (worker line)
+  "Parse and dispatch one complete NDJSON response or event LINE for WORKER."
+  (let ((trimmed (string-trim line)))
+    (unless (string-empty-p trimmed)
+      (let ((msg (condition-case nil
+                     (json-parse-string trimmed
+                                        :object-type 'plist
+                                        :array-type 'list
+                                        :null-object nil
+                                        :false-object :false)
+                   (error nil))))
+        (when (consp msg)
+          (let ((id (plist-get msg :id))
+                (ev (plist-get msg :event)))
+            (cond
+             ((integerp id)
+              (when-let* ((rec (gethash id (egaf-worker-pending worker))))
+                (remhash id (egaf-worker-pending worker))
+                (when-let* ((tm (plist-get rec :timer)))
+                  (when (timerp tm) (ignore-errors (cancel-timer tm))))
+                (let* ((ok (not (memq (plist-get msg :ok) '(nil :false))))
+                       (data (plist-get msg :data))
+                       (err (plist-get msg :error))
+                       (ck (plist-get rec :cache-key))
+                       (ttl (plist-get rec :ttl)))
+                  (when (and ok ck (numberp ttl) (> ttl 0))
+                    (puthash ck (cons (+ (float-time) (float ttl)) data)
+                             (egaf-worker-cache worker)))
+                  (egaf--worker-deliver
+                   (plist-get rec :callback)
+                   (if ok
+                       (list :ok t :data data)
+                     (list :ok nil :error (or err "Worker request failed")))))))
+             ((and ev (functionp (egaf-worker-on-event worker)))
+              (egaf--worker-deliver (egaf-worker-on-event worker) msg)))))))))
+
+(defun egaf--worker-filter (worker proc chunk)
+  "Accumulate stdout CHUNK from PROC and drain complete NDJSON lines."
+  (let ((buf (egaf-worker-buffer worker)))
+    (when (buffer-live-p buf)
+      (let (lines)
+        (with-current-buffer buf
+          (goto-char (point-max))
+          (insert chunk)
+          (goto-char (point-min))
+          (while (search-forward "\n" nil t)
+            (push (buffer-substring-no-properties (point-min) (1- (point))) lines)
+            (delete-region (point-min) (point))))
+        (dolist (ln (nreverse lines))
+          (ignore-errors (egaf--worker-handle-line worker ln))))
+      (ignore proc))))
+
+(defun egaf--worker-ensure-process (worker)
+  "Ensure WORKER has a live NDJSON subprocess, spawning or restarting it."
+  (let ((proc (egaf-worker-process worker)))
+    (if (process-live-p proc)
+        proc
+      (let* ((raw-cmd (egaf-worker-command worker))
+             (cmd (if (functionp raw-cmd) (funcall raw-cmd) raw-cmd)))
+        (unless (and (consp cmd) (cl-every #'stringp cmd))
+          (error "egaf-worker `%s' command unavailable: %S"
+                 (egaf-worker-name worker) cmd))
+        (dolist (b (list (egaf-worker-buffer worker)
+                         (egaf-worker-stderr-buffer worker)))
+          (when (buffer-live-p b)
+            (let ((kill-buffer-query-functions nil)) (kill-buffer b))))
+        (let* ((nm (format "%s" (or (egaf-worker-name worker) "egaf-worker")))
+               (out-buf (generate-new-buffer (format " *%s*" nm) t))
+               (err-buf (generate-new-buffer (format " *%s stderr*" nm) t))
+               (raw-dir (egaf-worker-directory worker))
+               (dir (if (functionp raw-dir) (funcall raw-dir) raw-dir))
+               (raw-env (egaf-worker-environment worker))
+               (env (if (functionp raw-env) (funcall raw-env) raw-env))
+               (default-directory (if dir
+                                      (file-name-as-directory (expand-file-name dir))
+                                    default-directory))
+               (process-environment (append env process-environment))
+               (fresh
+                (make-process
+                 :name nm
+                 :buffer out-buf
+                 :stderr err-buf
+                 :command cmd
+                 :connection-type 'pipe
+                 :noquery t
+                 :coding 'utf-8-unix
+                 :filter (lambda (p chunk) (egaf--worker-filter worker p chunk))
+                 :sentinel (lambda (p _ev)
+                             (when (and (eq p (egaf-worker-process worker))
+                                        (memq (process-status p) '(exit signal failed)))
+                               (let ((err-txt
+                                      (string-trim
+                                       (if (buffer-live-p err-buf)
+                                           (with-current-buffer err-buf
+                                             (buffer-substring-no-properties
+                                              (max (point-min) (- (point-max) 512))
+                                              (point-max)))
+                                         ""))))
+                                 (setf (egaf-worker-process worker) nil)
+                                 (egaf--worker-fail-all
+                                  worker
+                                  (if (string-empty-p err-txt)
+                                      (format "%s exited (%s)" nm (process-exit-status p))
+                                    err-txt))))))))
+          (when-let* ((ep (get-buffer-process err-buf)))
+            (set-process-sentinel ep #'ignore))
+          (setf (egaf-worker-buffer worker) out-buf
+                (egaf-worker-stderr-buffer worker) err-buf
+                (egaf-worker-process worker) fresh)
+          fresh)))))
+
+(cl-defun egaf-worker-create (&key (name "egaf-worker") command environment
+                                   directory (timeout 25.0) mock-handler on-event)
+  "Create a managed keep-alive NDJSON worker RPC client.
+COMMAND is a list of strings (or zero-arg function returning one) spawned on
+demand over a pipe.  Each request sends `{id, op, params}\\n' and resolves
+against `{id, ok, data, error}\\n'; unsolicited `{event, ...}\\n' lines invoke
+ON-EVENT.  When MOCK-HANDLER `(lambda (op params) -> data)' is provided,
+batch/noninteractive and `'mock'-backend runs resolve deterministically in
+memory with zero subprocess or network I/O."
+  (egaf--worker-make
+   :name name
+   :command command
+   :environment environment
+   :directory directory
+   :default-timeout timeout
+   :mock-handler mock-handler
+   :on-event on-event))
+
+(cl-defun egaf-worker-call (worker op &optional params callback
+                                   &key cache-key ttl force timeout)
+  "Send RPC request OP with PARAMS plist to keep-alive NDJSON WORKER.
+Invokes CALLBACK with `(:ok t :data DATA)' or `(:ok nil :error MSG)'.
+When CACHE-KEY and positive TTL (seconds) are given and FORCE is nil, serves
+unexpired cached responses immediately.  Returns a zero-arg cancel function."
+  (unless (egaf-worker-p worker)
+    (signal 'wrong-type-argument (list 'egaf-worker-p worker)))
+  (let* ((op-str (cond ((keywordp op) (substring (symbol-name op) 1))
+                       ((symbolp op) (symbol-name op))
+                       (t (format "%s" op))))
+         (hit (and cache-key (not force)
+                   (gethash cache-key (egaf-worker-cache worker)))))
+    (cond
+     ((and hit (> (car hit) (float-time)))
+      (egaf--worker-deliver callback (list :ok t :data (cdr hit) :cached t))
+      #'ignore)
+     ((and (functionp (egaf-worker-mock-handler worker))
+           (or noninteractive
+               (and (boundp 'egfx-default-backend)
+                    (eq egfx-default-backend 'mock))))
+      (condition-case err
+          (let ((data (funcall (egaf-worker-mock-handler worker) op-str params)))
+            (when (and cache-key (numberp ttl) (> ttl 0))
+              (puthash cache-key (cons (+ (float-time) (float ttl)) data)
+                       (egaf-worker-cache worker)))
+            (egaf--worker-deliver callback (list :ok t :data data :mock t)))
+        (error
+         (egaf--worker-deliver callback
+                               (list :ok nil :error (error-message-string err)))))
+      #'ignore)
+     (t
+      (condition-case err
+          (let* ((proc (egaf--worker-ensure-process worker))
+                 (req-id (cl-incf (egaf-worker-seq worker)))
+                 (tsec (or timeout (egaf-worker-default-timeout worker)))
+                 (payload (make-hash-table :test #'equal))
+                 (tm (when (and (numberp tsec) (> tsec 0))
+                       (run-at-time
+                        tsec nil
+                        (lambda ()
+                          (when-let* ((rec (gethash req-id (egaf-worker-pending worker))))
+                            (remhash req-id (egaf-worker-pending worker))
+                            (egaf--worker-deliver
+                             (plist-get rec :callback)
+                             (list :ok nil
+                                   :error (format "%s `%s' timed out after %ss"
+                                                  (egaf-worker-name worker)
+                                                  op-str tsec)))))))))
+            (puthash "id" req-id payload)
+            (puthash "op" op-str payload)
+            (puthash "params"
+                     (if params
+                         (egaf--plist-to-json-hash params)
+                       (make-hash-table :test #'equal))
+                     payload)
+            (puthash req-id
+                     (list :callback callback
+                           :cache-key cache-key
+                           :ttl ttl
+                           :timer tm)
+                     (egaf-worker-pending worker))
+            (process-send-string
+             proc
+             (concat (json-serialize payload
+                                     :null-object :null
+                                     :false-object :false)
+                     "\n"))
+            (lambda ()
+              (when-let* ((rec (gethash req-id (egaf-worker-pending worker))))
+                (remhash req-id (egaf-worker-pending worker))
+                (when-let* ((rtm (plist-get rec :timer)))
+                  (when (timerp rtm) (ignore-errors (cancel-timer rtm))))
+                t)))
+        (error
+         (egaf--worker-deliver callback
+                               (list :ok nil :error (error-message-string err)))
+         #'ignore))))))
+
+(defun egaf-worker-clear-cache (worker &optional prefix)
+  "Clear cached RPC responses on WORKER (optionally matching string PREFIX)."
+  (when (egaf-worker-p worker)
+    (let ((tbl (egaf-worker-cache worker)))
+      (if (and (stringp prefix) (not (string-empty-p prefix)))
+          (let (drop)
+            (maphash (lambda (k _v)
+                       (when (and (stringp k) (string-prefix-p prefix k))
+                         (push k drop)))
+                     tbl)
+            (dolist (k drop) (remhash k tbl)))
+        (clrhash tbl))))
+  t)
+
+(defun egaf-worker-stop (worker)
+  "Terminate WORKER's subprocess, buffers, and pending requests cleanly."
+  (when (egaf-worker-p worker)
+    (egaf--worker-fail-all worker "Worker stopped")
+    (let ((proc (egaf-worker-process worker)))
+      (setf (egaf-worker-process worker) nil)
+      (when (process-live-p proc)
+        (ignore-errors (delete-process proc))))
+    (dolist (b (list (egaf-worker-buffer worker)
+                     (egaf-worker-stderr-buffer worker)))
+      (when (buffer-live-p b)
+        (let ((kill-buffer-query-functions nil))
+          (ignore-errors (kill-buffer b)))))
+    (setf (egaf-worker-buffer worker) nil
+          (egaf-worker-stderr-buffer worker) nil))
   t)
 
 (provide 'egaf-async)

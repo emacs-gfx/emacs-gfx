@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "note": "Emacs GFX Monorepo: packages/ holds core infrastructure (egfx, egaf, egfx-audio, egfx-wgpu, egfx-mesh — each projected to emacs-gfx/<pkg>); apps/ holds native GUI apps (egfx-browser, egaf-monitor, egaf-mesh, egaf-ncm — each projected to emacs-gfx/<app>); games/ holds the layered game ecosystem (egfx-game, egfx-retro, egfx-doom, egfx-tyrian, egfx-bevy, egfx-arcade — projected together to emacs-gfx/egfx-games).",
+  "note": "Emacs GFX Monorepo: packages/ holds core infrastructure (egfx, egaf, evoke, egfx-audio, egfx-wgpu, egfx-mesh — each projected to emacs-gfx/<pkg>); apps/ holds native GUI apps (egfx-browser, egaf-monitor, egaf-mesh, egaf-ncm, egaf-xyz — each projected to emacs-gfx/<app>); games/ holds the layered game ecosystem (egfx-game, egfx-retro, egfx-doom, egfx-tyrian, egfx-bevy, egfx-arcade — projected together to emacs-gfx/egfx-games).",
   "projections": {
     "egfx-games": {
       "prefix": "games",
@@ -87,6 +87,14 @@
       "branch": "main",
       "repo": "emacs-gfx/egaf-ncm",
       "url": "https://github.com/emacs-gfx/egaf-ncm.git",
+      "project": true
+    },
+    "egaf-xyz": {
+      "path": "apps/egaf-xyz",
+      "role": "application",
+      "branch": "main",
+      "repo": "emacs-gfx/egaf-xyz",
+      "url": "https://github.com/emacs-gfx/egaf-xyz.git",
       "project": true
     },
     "egfx-game": {

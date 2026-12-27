@@ -4,10 +4,10 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.2.4
+;; Version: 0.2.5
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: processes, tools, gui, graphics, hardware
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.11") (egaf "0.1.11"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.24") (egaf "0.1.18"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -15,8 +15,8 @@
 
 ;; Desktop-grade graphical Activity Monitor (`M-x egaf-monitor') for host OS
 ;; resources and Emacs internals, built declaratively on `egaf' (`egaf-defapp',
-;; `egaf-toolbar', `egaf-scope-bar', `egaf-data-table', `egaf-chart',
-;; `egaf-kv-list', and `egaf-notify' / `egaf-confirm' / `egaf-popup-menu').
+;; `egaf-ui-toolbar', `egaf-ui-scope-bar', `egaf-ui-data-table', `egaf-ui-chart',
+;; `egaf-ui-kv-list', and `egaf-ui-notify' / `egaf-ui-confirm' / `egaf-ui-popup-menu').
 ;;
 ;; Public API
 ;;
@@ -300,7 +300,7 @@
         (cons "5" (lambda (a) (egaf-set a :tab 'emacs)))
         (cons "/" (lambda (a) (egaf-focus a 'mon-search)))))
 
-(egaf-define-transient egaf-monitor-dispatch egaf-monitor
+(egaf-ui-define-transient egaf-monitor-dispatch egaf-monitor
   "Interactive Magit-style command panel for `egaf-monitor'."
   :banner
   (lambda (a)

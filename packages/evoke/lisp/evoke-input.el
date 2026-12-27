@@ -37,7 +37,7 @@ shortcuts execute their matching action immediately."
       (let ((kstr (char-to-string ch)))
         (unless (evoke--input-run-by-key session kstr)
           (when-let* ((app (evoke--session-app session)))
-            (egaf-notify app (format "No action bound to %s" kstr)
+            (egaf-ui-notify app (format "No action bound to %s" kstr)
                          :variant 'info :duration 1.0))))
     (when-let* ((app (evoke--session-app session)))
       (egaf-focus app 'evoke-search-input)

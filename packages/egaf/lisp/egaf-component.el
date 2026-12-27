@@ -47,6 +47,7 @@
   (raw-tree nil)
   (cached-tree nil)
   (child-keys nil)
+  (uses-viewport nil)
   (render-count 0)
   notify-fn)
 
@@ -63,6 +64,8 @@
 
 (defun egaf-use-context (key &optional default)
   "Read KEY from the nearest enclosing `egaf-provide' Context, or DEFAULT."
+  (when (memq key '(:vw :vh))
+    (setq egaf--tracking-viewport-read t))
   (if (plist-member egaf--current-context key)
       (plist-get egaf--current-context key)
     default))
@@ -373,6 +376,7 @@ If FN returns a cleanup function, it runs before re-execution and on unmount."
 
 (defun egaf-use-viewport ()
   "Return active logical viewport dimensions `(WIDTH . HEIGHT)' in context."
+  (setq egaf--tracking-viewport-read t)
   (cons (float (or (plist-get egaf--current-context :vw) 1000.0))
         (float (or (plist-get egaf--current-context :vh) 680.0))))
 
@@ -475,6 +479,33 @@ optional `:children' bound automatically.  Inside BODY, use `egaf-slot',
   `(egaf-provide (list :vars ,vars-plist) ,@body))
 
 ;;;; Instance Tree Reconciliation, Style Expansion & Lifecycle Teardown
+
+(defun egaf--context-same-p (old-ctx new-ctx check-viewport)
+  "Return non-nil when OLD-CTX and NEW-CTX match.
+When CHECK-VIEWPORT is nil, `:vw' and `:vh' changes are ignored so components
+and static subtrees that do not read viewport dimensions remain O(1) cached
+across window resizes."
+  (cond
+   ((eq old-ctx new-ctx) t)
+   (check-viewport (equal old-ctx new-ctx))
+   (t
+    (let ((same t)
+          (p old-ctx))
+      (while (and same p)
+        (let ((k (car p))
+              (v (cadr p)))
+          (unless (memq k '(:vw :vh))
+            (setq same (and (plist-member new-ctx k)
+                            (equal v (plist-get new-ctx k))))))
+        (setq p (cddr p)))
+      (when same
+        (setq p new-ctx)
+        (while (and same p)
+          (let ((k (car p)))
+            (unless (memq k '(:vw :vh))
+              (setq same (plist-member old-ctx k))))
+          (setq p (cddr p))))
+      same))))
 
 (defun egaf--props-same-p (old-props new-props)
   "Return non-nil when component props OLD-PROPS and NEW-PROPS are unchanged.
@@ -634,130 +665,162 @@ functions by identity so closures capturing app state never trigger deep walks."
                                 (egaf-instance-cached-tree inst)
                                 (egaf--props-same-p (egaf-instance-props inst) cprops)
                                 (equal (egaf-instance-children inst) cchildren)
-                                (equal (egaf-instance-context inst) context))))
+                                (egaf--context-same-p
+                                 (egaf-instance-context inst) context
+                                 (egaf-instance-uses-viewport inst)))))
            (if (and self-clean
                     (not (egaf--subtree-has-dirty-child-p inst-table inst)))
                (progn
+                 (when (egaf-instance-uses-viewport inst)
+                   (setq egaf--tracking-viewport-read t))
+                 (when egaf--bench-sink
+                   (aset egaf--bench-sink 9 (1+ (aref egaf--bench-sink 9))))
                  (egaf--mark-cached-subtree-live inst-table inst visited)
                  (egaf-instance-cached-tree inst))
-             (let* ((this-inst inst)
-                    (sub-visited (make-hash-table :test #'equal))
-                    (egaf--current-context context)
-                    (egaf--current-app app)
-                    (styled-raw
-                     (if (and self-clean (egaf-node-p (egaf-instance-raw-tree inst)))
-                         (egaf-instance-raw-tree inst)
-                       (setf (egaf-instance-props inst) cprops
-                             (egaf-instance-children inst) cchildren
-                             (egaf-instance-context inst) context)
-                       (let* ((sc (or (egaf-instance-scope inst)
-                                      (setf (egaf-instance-scope inst)
-                                            (egaf-effect-scope :detached t))))
-                              (reff (or (egaf-instance-render-effect inst)
-                                        (setf (egaf-instance-render-effect inst)
-                                              (egaf-reactive-effect-create
-                                               (lambda ()
-                                                 (setf (egaf-instance-dirty this-inst) t)
-                                                 (when (functionp (egaf-instance-notify-fn this-inst))
-                                                   (funcall (egaf-instance-notify-fn this-inst) this-inst)))
-                                               :phase 1
-                                               :scope nil))))
-                              (egaf--current-instance inst)
-                              (raw (progn
-                                     (ignore sc)
-                                     (setf (egaf-effect-state reff) 0)
-                                     (egaf--with-observer reff
-                                       (funcall cfn cprops cchildren))))
-                              (casc (if-let* ((sheet (or (plist-get cprops :styles)
-                                                         (plist-get context :styles))))
-                                        (and (egaf-node-p raw)
-                                             (egaf-css-cascade-tree
-                                              raw sheet (plist-get context :css-vars)))
-                                      raw)))
-                         (cl-incf (egaf-instance-render-count inst))
-                         (setf (egaf-instance-dirty inst) nil
-                               (egaf-instance-raw-tree inst) casc)
-                         casc)))
-                    (expanded (and (egaf-node-p styled-raw)
-                                   (egaf--reconcile-node styled-raw ckey context app
-                                                         inst-table sub-visited on-dirty)))
-                    (child-keys nil))
-               (maphash (lambda (k _v)
-                          (puthash k t visited)
-                          (push k child-keys))
-                        sub-visited)
-               (setf (egaf-instance-child-keys inst) child-keys
-                     (egaf-instance-cached-tree inst) expanded)
-               expanded)))))
+             (let ((saved-vp egaf--tracking-viewport-read)
+                   (inst-vp (and self-clean (egaf-instance-uses-viewport inst))))
+               (unwind-protect
+                   (progn
+                     (setq egaf--tracking-viewport-read inst-vp)
+                     (let* ((this-inst inst)
+                            (sub-visited (make-hash-table :test #'equal))
+                            (egaf--current-context context)
+                            (egaf--current-app app)
+                            (styled-raw
+                             (if (and self-clean (egaf-node-p (egaf-instance-raw-tree inst)))
+                                 (egaf-instance-raw-tree inst)
+                               (setf (egaf-instance-props inst) cprops
+                                     (egaf-instance-children inst) cchildren
+                                     (egaf-instance-context inst) context)
+                               (let* ((sc (or (egaf-instance-scope inst)
+                                              (setf (egaf-instance-scope inst)
+                                                    (egaf-effect-scope :detached t))))
+                                      (reff (or (egaf-instance-render-effect inst)
+                                                (setf (egaf-instance-render-effect inst)
+                                                      (egaf-reactive-effect-create
+                                                       (lambda ()
+                                                         (setf (egaf-instance-dirty this-inst) t)
+                                                         (when (functionp (egaf-instance-notify-fn this-inst))
+                                                           (funcall (egaf-instance-notify-fn this-inst) this-inst)))
+                                                       :phase 1
+                                                       :scope nil))))
+                                      (egaf--current-instance inst)
+                                      (raw (progn
+                                             (ignore sc)
+                                             (setf (egaf-effect-state reff) 0)
+                                             (egaf--with-observer reff
+                                               (funcall cfn cprops cchildren))))
+                                      (casc (if-let* ((sheet (or (plist-get cprops :styles)
+                                                                 (plist-get context :styles))))
+                                                (and (egaf-node-p raw)
+                                                     (egaf-css-cascade-tree
+                                                      raw sheet (plist-get context :css-vars)))
+                                              raw)))
+                                 (when egaf--bench-sink
+                                   (aset egaf--bench-sink 8 (1+ (aref egaf--bench-sink 8))))
+                                 (cl-incf (egaf-instance-render-count inst))
+                                 (setf (egaf-instance-dirty inst) nil
+                                       (egaf-instance-raw-tree inst) casc)
+                                 casc)))
+                            (expanded (and (egaf-node-p styled-raw)
+                                           (egaf--reconcile-node styled-raw ckey context app
+                                                                 inst-table sub-visited on-dirty)))
+                            (child-keys nil))
+                       (maphash (lambda (k _v)
+                                  (puthash k t visited)
+                                  (push k child-keys))
+                                sub-visited)
+                       (setq inst-vp egaf--tracking-viewport-read)
+                       (setf (egaf-instance-uses-viewport inst) inst-vp
+                             (egaf-instance-child-keys inst) child-keys
+                             (egaf-instance-cached-tree inst) expanded)
+                       expanded))
+                 (setq egaf--tracking-viewport-read (or saved-vp inst-vp))))))))
       (_
        (let* ((static-p (not (egaf--subtree-has-component-p node)))
               (sc-hit (and static-p (gethash node egaf--reconcile-static-cache))))
-         (if (and sc-hit (equal (car sc-hit) context))
-             (cdr sc-hit)
-           (let* ((raw-pl (egaf-node-props node))
-                  (node-vars (plist-get raw-pl :vars))
-                  (eff-ctx (if node-vars
-                               (egaf--context-extend context (list :vars node-vars))
-                             context))
-                  (vars (egaf--effective-vars eff-ctx))
-                  (vw (plist-get eff-ctx :vw))
-                  (exp-pl (egaf-expand-node-style raw-pl vars vw))
-                  (st (plist-get eff-ctx :style))
-                  (ntype (egaf-node-type node)))
-             ;; Inherit scoped `:color' and `:font' onto typography & editable nodes.
-             (when (and st (memq ntype '(text rich-text editable)))
-               (let ((need-col (null (plist-get exp-pl :color)))
-                     (need-fnt (null (plist-get exp-pl :font)))
-                     (scoped-font (if (egaf-style-get st :mono-all)
-                                      (egaf-style-get st :font-mono)
-                                    (egaf-style-get st :font-sans))))
-                 (when (or need-col (and need-fnt scoped-font))
-                   (setq exp-pl (copy-sequence exp-pl))
-                   (when need-col
-                     (setq exp-pl (plist-put exp-pl :color (egaf-style-get st :text))))
-                   (when (and need-fnt scoped-font)
-                     (setq exp-pl (plist-put exp-pl :font scoped-font))))))
-             ;; Re-infer container type if `:class' set `:display 'grid' or `:overflow 'scroll'!
-             (let* ((eff-type (if (eq ntype 'box)
-                                  (egaf--infer-box-type 'box exp-pl)
-                                ntype))
-                    (children (egaf-node-children node))
-                    (res-node
-                     (if (null children)
-                         (if (and (eq exp-pl raw-pl) (eq eff-type ntype))
-                             node
-                           (egaf--node-make :type eff-type
-                                            :key (egaf-node-key node)
-                                            :id (egaf-node-id node)
-                                            :props exp-pl
-                                            :children nil))
-                       (let* ((egaf--current-context eff-ctx)
-                              (ch-changed nil)
-                              (new-ch (cl-loop for idx from 0
-                                               for ch in children
-                                               for ckey = (if (egaf-node-key ch)
-                                                              (format "%s/%s" path-key (egaf-node-key ch))
-                                                            (format "%s/#%d" path-key idx))
-                                               for res = (egaf--reconcile-node
-                                                          ch ckey eff-ctx app
-                                                          inst-table visited on-dirty)
-                                               do (unless (eq res ch) (setq ch-changed t))
-                                               when res collect res)))
-                         (if (and (eq exp-pl raw-pl) (eq eff-type ntype)
-                                  (not ch-changed) (= (length new-ch) (length children)))
-                             node
-                           (egaf--node-make :type eff-type
-                                            :key (egaf-node-key node)
-                                            :id (egaf-node-id node)
-                                            :props exp-pl
-                                            :children new-ch))))))
+         (if (and sc-hit (egaf--context-same-p (car sc-hit) context (cadr sc-hit)))
+             (progn
+               (when (cadr sc-hit)
+                 (setq egaf--tracking-viewport-read t))
+               (when egaf--bench-sink
+                 (aset egaf--bench-sink 10 (1+ (aref egaf--bench-sink 10))))
+               (cddr sc-hit))
+           (let ((saved-vp egaf--tracking-viewport-read)
+                 (sub-vp nil))
+             (unwind-protect
+                 (progn
+                   (when static-p
+                     (setq egaf--tracking-viewport-read nil))
+                   (let* ((raw-pl (egaf-node-props node))
+                          (node-vars (plist-get raw-pl :vars))
+                          (eff-ctx (if node-vars
+                                       (egaf--context-extend context (list :vars node-vars))
+                                     context))
+                          (vars (egaf--effective-vars eff-ctx))
+                          (vw (plist-get eff-ctx :vw))
+                          (exp-pl (egaf-expand-node-style raw-pl vars vw))
+                          (st (plist-get eff-ctx :style))
+                          (ntype (egaf-node-type node)))
+                     ;; Inherit scoped `:color' and `:font' onto typography & editable nodes.
+                     (when (and st (memq ntype '(text rich-text editable)))
+                       (let ((need-col (null (plist-get exp-pl :color)))
+                             (need-fnt (null (plist-get exp-pl :font)))
+                             (scoped-font (if (egaf-style-get st :mono-all)
+                                              (egaf-style-get st :font-mono)
+                                            (egaf-style-get st :font-sans))))
+                         (when (or need-col (and need-fnt scoped-font))
+                           (setq exp-pl (copy-sequence exp-pl))
+                           (when need-col
+                             (setq exp-pl (plist-put exp-pl :color (egaf-style-get st :text))))
+                           (when (and need-fnt scoped-font)
+                             (setq exp-pl (plist-put exp-pl :font scoped-font))))))
+                     ;; Re-infer container type if `:class' set `:display 'grid' or `:overflow 'scroll'!
+                     (let* ((eff-type (if (eq ntype 'box)
+                                          (egaf--infer-box-type 'box exp-pl)
+                                        ntype))
+                            (children (egaf-node-children node))
+                            (res-node
+                             (if (null children)
+                                 (if (and (eq exp-pl raw-pl) (eq eff-type ntype))
+                                     node
+                                   (egaf--node-make :type eff-type
+                                                    :key (egaf-node-key node)
+                                                    :id (egaf-node-id node)
+                                                    :props exp-pl
+                                                    :children nil))
+                               (let* ((egaf--current-context eff-ctx)
+                                      (ch-changed nil)
+                                      (new-ch (cl-loop for idx from 0
+                                                       for ch in children
+                                                       for ckey = (if (egaf-node-key ch)
+                                                                      (format "%s/%s" path-key (egaf-node-key ch))
+                                                                    (format "%s/#%d" path-key idx))
+                                                       for res = (egaf--reconcile-node
+                                                                  ch ckey eff-ctx app
+                                                                  inst-table visited on-dirty)
+                                                       do (unless (eq res ch) (setq ch-changed t))
+                                                       when res collect res)))
+                                 (if (and (eq exp-pl raw-pl) (eq eff-type ntype)
+                                          (not ch-changed) (= (length new-ch) (length children)))
+                                     node
+                                   (egaf--node-make :type eff-type
+                                                    :key (egaf-node-key node)
+                                                    :id (egaf-node-id node)
+                                                    :props exp-pl
+                                                    :children new-ch))))))
+                       (when static-p
+                         (setq sub-vp egaf--tracking-viewport-read)
+                         (puthash node (cons context (cons sub-vp res-node))
+                                  egaf--reconcile-static-cache))
+                       res-node)))
                (when static-p
-                 (puthash node (cons context res-node) egaf--reconcile-static-cache))
-               res-node))))))))
+                 (setq egaf--tracking-viewport-read (or saved-vp sub-vp)))))))))))
 
 (defun egaf--reconcile-root (raw-tree root-context app inst-table on-dirty)
   "Reconcile RAW-TREE against INST-TABLE and unmount any removed components."
-  (let* ((visited (make-hash-table :test #'equal))
+  (let* ((t0 (and egaf--bench-sink (float-time)))
+         (visited (make-hash-table :test #'equal))
          (concrete (egaf--reconcile-node raw-tree "root" root-context app
                                          inst-table visited on-dirty))
          (stale nil))
@@ -768,6 +831,9 @@ functions by identity so closures capturing app state never trigger deep walks."
     (dolist (pair stale)
       (remhash (car pair) inst-table)
       (egaf--instance-unmount (cdr pair)))
+    (when t0
+      (aset egaf--bench-sink 1
+            (+ (aref egaf--bench-sink 1) (* 1000.0 (- (float-time) t0)))))
     concrete))
 
 (provide 'egaf-component)

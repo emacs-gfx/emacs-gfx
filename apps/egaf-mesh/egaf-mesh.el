@@ -4,10 +4,10 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.3.5
+;; Version: 0.3.6
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: processes, terminals, comm, gui, graphics
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.18") (egaf "0.1.14") (egfx-mesh "0.1.20"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.24") (egaf "0.1.18") (egfx-mesh "0.1.24"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -101,8 +101,6 @@
   :type 'integer
   :group 'egaf-mesh)
 
-(defvar egaf-visual-caret)
-
 (defvar egaf-mesh--event-refresh-timer nil
   "Coalesced `50 ms' timer refreshing Mesh GUI views on live kernel events.")
 
@@ -169,14 +167,21 @@
                (setq egaf-mesh--event-refresh-timer nil)
                (egaf-mesh-refresh)))))))
 
+(defvar egaf-mesh--last-work-ctx (make-hash-table :test #'eq :weakness 'key)
+  "Weak map caching last active work highlight context per live `egaf-mesh' app.")
+
 (defun egaf-mesh--sync-active-highlights (&rest _)
-  "Redraw visible Mesh views when adjacent window buffer changes."
+  "Redraw visible Mesh views only when active terminal/browser highlight changes."
   (dolist (bname '("*egaf-mesh-sidebar*" "*egaf-mesh*"))
     (when-let* ((buf (get-buffer bname))
                 ((get-buffer-window buf t))
                 (app (egaf-buffer-app buf)))
       (when (egaf-live-p app)
-        (ignore-errors (egaf-refresh app))))))
+        (let ((ctx (ignore-errors (egaf-mesh--active-work-context app)))
+              (prev (gethash app egaf-mesh--last-work-ctx 'egaf--unset)))
+          (unless (equal ctx prev)
+            (puthash app ctx egaf-mesh--last-work-ctx)
+            (ignore-errors (egaf-refresh app))))))))
 
 (add-hook 'egfx-mesh-event-hook #'egaf-mesh--on-kernel-event)
 (add-hook 'window-buffer-change-functions #'egaf-mesh--sync-active-highlights)
@@ -236,8 +241,6 @@
   :state #'egaf-mesh--initial-state
   :render #'egaf-mesh--render
   :on-mount (lambda (a)
-              (with-current-buffer (egaf-app-buffer a)
-                (setq-local egaf-visual-caret nil))
               (egfx-mesh-ensure-connected t)
               (egaf-mesh-refresh (egaf-app-buffer a)))
   :on-unmount #'egaf-mesh--cleanup
@@ -266,8 +269,6 @@
   :state #'egaf-mesh--initial-state
   :render #'egaf-mesh--render-sidebar
   :on-mount (lambda (a)
-              (with-current-buffer (egaf-app-buffer a)
-                (setq-local egaf-visual-caret nil))
               (egfx-mesh-ensure-connected t)
               (egaf-mesh-refresh (egaf-app-buffer a)))
   :on-unmount #'egaf-mesh--cleanup

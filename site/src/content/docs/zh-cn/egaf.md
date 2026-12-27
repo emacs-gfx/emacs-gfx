@@ -52,7 +52,7 @@ EGAF 由五个职责正交的层级递进组成：下四层负责硬件绘制、
 
 ## 四、生产级应用生态矩阵
 
-围绕 EGAF 的通用架构，官方仓库提供覆盖系统观测、分布式工作区、桌面多媒体与游戏交互大厅的四款正式应用：
+围绕 EGAF 的通用架构，官方仓库提供覆盖系统观测、分布式工作区、桌面音乐与播客多媒体、游戏交互大厅的五款正式应用：
 
 ### 1. `egaf-monitor`：跨主机原生 GPU 活动监视器
 提供全窗工作台（`M-x egaf-monitor`）与紧凑停靠侧栏（`M-x egaf-monitor-sidebar`），统一观测本机与 [`egfx-mesh`](/zh-cn/egfx-mesh/) 已连接远程 Linux 主机的五大运行时维度：
@@ -68,7 +68,12 @@ EGAF 由五个职责正交的层级递进组成：下四层负责硬件绘制、
 - **完整曲库与无损音频管线**：自适应折叠导航栏、联想搜索、推荐/歌单/榜单/歌手/播客/私人漫游、本地无损 FLAC 下载、60 FPS 黑胶唱片动效与 YRC 逐字双语歌词，底层通过非阻塞 `mpv.sock` IPC 驱动播放、均衡器与倍速控制。
 - **深度 Emacs 工作流协同**：支持无窗口后台播放、`C-x C-q` 与 `egaf-dom-apply-edit` 批量重排播放队列、`L` 打开交互式 `*NetEase Lyrics*` 歌词 buffer（按 `RET` 跳至对应秒数）与 `[[netease:song:<id>@<sec>]]` Org 时间戳链接（`egaf-ncm-org-insert-link`）。
 
-### 3. `egaf-mesh` 与 `egfx-arcade`
+### 3. `egaf-xyz`：小宇宙 FM 原生 GPU 桌面播客客户端
+提供三栏桌面播客端（`M-x egaf-xyz`）、迷你播放侧栏（`M-x egaf-xyz-sidebar`）、居中 GPU 命令面板（`M-x egaf-xyz-dispatch`）与 `mode-line` 播放进度（`M-x egaf-xyz-mode-line-mode`）：
+- **原汁原味小宇宙体验与 52px 高能鼓掌波形条**：覆盖 19 类发现频道与三榜单、对齐官方三种排序（`最近更新` / `订阅时间` / `星标置顶`）的可折叠订阅封面架、收听时长星球自转卡片与贴纸墙、封面氛围色播放页、52px 高能时间点波形柱状图、`mpv` 倍速播放与 6 套跨平台中英文精选字体组合。
+- **零验证码扫码登录与 Emacs 笔记联动**：支持网页扫码登录、云端待播列表与秒级播放进度双向同步、交互式 `*Xiaoyuzhou Shownotes*`（`N`）与 `*Xiaoyuzhou Transcript*`（`L`）原生 Buffer（按 `RET` 跳秒）、`[[xyz:episode:<eid>@<sec>]]` Org 时间戳笔记链接（`egaf-xyz-org-insert-link`）与 `C-x C-q` 原位编辑待播队列。
+
+### 4. `egaf-mesh` 与 `egfx-arcade`
 - **[`egaf-mesh`](/zh-cn/egfx-mesh/)**：多机持久工作区可翻转停靠侧边栏与全窗工作台，统一调度本机与远程 120 FPS 持久终端、`/mesh:` 原生 `Dired` 与远端 Web 服务。
 - **[`EGFX ARCADE`](/zh-cn/game-ecosystem/)**：26 款双语精选作品的 GPU 封面墙游戏大厅。
 
@@ -80,6 +85,7 @@ EGAF 由五个职责正交的层级递进组成：下四层负责硬件绘制、
 ;; 将 ("egfx" . "https://emacs-gfx.github.io/packages/") 加入 package-archives 后：
 M-x package-install RET egaf-monitor RET   ;; 自动安装 egfx + egaf + egaf-monitor
 M-x package-install RET egaf-ncm RET       ;; 自动安装 egfx + egaf + egaf-ncm
+M-x package-install RET egaf-xyz RET       ;; 自动安装 egfx + egaf + egaf-xyz
 M-x egfx-install-all-native RET            ;; 一键下载预编译 egfx GPU 引擎
 ```
 

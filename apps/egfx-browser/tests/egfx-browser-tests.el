@@ -7367,7 +7367,7 @@ many tabs with zero horizontal scroll and 0.0px click jitter."
           (when (buffer-live-p buf) (kill-buffer buf)))))))
 
 (ert-deftest egfx-browser-test-egaf-ui-scale-and-idiomatic-dimensions ()
-  "Verify `egfx-browser' inherits `egaf-ui-scale' with zero double-scaling and
+  "Verify `egfx-browser' inherits `egaf-scale' with zero double-scaling and
 resolves all 5 `'auto' Emacs-idiomatic dimension variables cleanly."
   ;; 1. Canonical defaults are `'inherit' / `'auto' (zero hardcoded bare pixels).
   (should (eq (default-value 'egfx-browser-ui-scale) 'inherit))
@@ -7376,8 +7376,8 @@ resolves all 5 `'auto' Emacs-idiomatic dimension variables cleanly."
   (should (eq (default-value 'egfx-browser-tab-max-width) 'auto))
   (should (eq (default-value 'egfx-browser-narrow-drawer-threshold) 'auto))
   (should (eq (default-value 'egfx-browser-pip-frame-size) 'auto))
-  ;; 2. Global `egaf-ui-scale' scales all boundary pixel geometry 1.5x automatically.
-  (let ((egaf-ui-scale 1.5)
+  ;; 2. Global `egaf-scale' scales all boundary pixel geometry 1.5x automatically.
+  (let ((egaf-scale 1.5)
         (egfx-browser-ui-scale 'inherit)
         (egfx-browser-topbar-height 'auto)
         (egfx-browser-sidebar-width 'auto)
@@ -7397,7 +7397,7 @@ resolves all 5 `'auto' Emacs-idiomatic dimension variables cleanly."
     ;; Strip ratio `0.25' resolves to exact 25% of logical strip width!
     (let ((egfx-browser-tab-max-width 0.25))
       (should (< (abs (- (egfx-browser--shell-effective-tab-max-width 800.0 1200.0) 200.0)) 0.1)))
-    ;; Per-browser override composes on top of `egaf-ui-scale', or locks via `(:fixed . N)'.
+    ;; Per-browser override composes on top of `egaf-scale', or locks via `(:fixed . N)'.
     (let ((egfx-browser-ui-scale 1.2))
       (should (< (abs (- (egfx-browser--ui-scale) 1.8)) 0.001)))
     (let ((egfx-browser-ui-scale '(:fixed . 1.0)))
@@ -7405,7 +7405,7 @@ resolves all 5 `'auto' Emacs-idiomatic dimension variables cleanly."
       (should (= (egfx-browser--shell-effective-topbar-height) 40))))
   ;; 3. Mounted EGAF shell, Omni-Switcher, and Command Palette inherit 1.5x GPU root scale!
   (egfx-browser-test--with-profile
-    (let* ((egaf-ui-scale 1.5)
+    (let* ((egaf-scale 1.5)
            (egfx-browser-ui-scale 'inherit)
            (egfx-browser-chrome-engine 'egaf)
            (egfx-browser--force-egaf-shell t)
@@ -7431,14 +7431,14 @@ resolves all 5 `'auto' Emacs-idiomatic dimension variables cleanly."
               (let* ((app egfx-browser--shell-app)
                      (tid1 (egfx-browser--ensure-tab-id b1))
                      (r1 (egaf-layout-rect app (intern (format "shell-tab-%s" tid1)))))
-                (should (= (egaf-app-effective-ui-scale app) 1.5))
+                (should (= (egaf-app-effective-scale app) 1.5))
                 (should (> (egaf--scene-root-gid (egaf-app-scene app)) 0))
                 (should r1)
                 (should (< (abs (- (nth 2 r1) 188.0)) 0.5)))
               ;; Omni-Switcher (`V`) mounted at 1.5x GPU scale with scaled physical canvas (1170x744)
               ;; and exact logical 780x496 dp interior!
               (let ((omni (egfx-browser-omni-switcher)))
-                (should (= (egaf-app-effective-ui-scale omni) 1.5))
+                (should (= (egaf-app-effective-scale omni) 1.5))
                 (should (> (egaf--scene-root-gid (egaf-app-scene omni)) 0))
                 (should (= (round (car (egfx-canvas-size (egaf-canvas-of omni)))) 1170))
                 (should (= (round (egaf-app-width omni)) 780))
@@ -7446,7 +7446,7 @@ resolves all 5 `'auto' Emacs-idiomatic dimension variables cleanly."
               ;; Command Palette (`?`) mounted at 1.5x GPU scale with scaled physical canvas (1152x714)
               ;; and exact logical 768x476 dp interior!
               (let ((cmd (egfx-browser--cmd-egaf-open 'main)))
-                (should (= (egaf-app-effective-ui-scale cmd) 1.5))
+                (should (= (egaf-app-effective-scale cmd) 1.5))
                 (should (> (egaf--scene-root-gid (egaf-app-scene cmd)) 0))
                 (should (= (round (car (egfx-canvas-size (egaf-canvas-of cmd)))) 1152))
                 (should (= (round (egaf-app-width cmd)) 768))
@@ -7481,7 +7481,7 @@ resolves all 5 `'auto' Emacs-idiomatic dimension variables cleanly."
   ;; Verify `egfx-browser--shell-sync' at 1.5x DPI keeps `egaf-app-width'/`height'
   ;; in logical `dp' (1200x40), never clobbering them with raw pixels (1800x60).
   (egfx-browser-test--with-profile
-    (let* ((egaf-ui-scale '(:fixed . 1.5))
+    (let* ((egaf-scale '(:fixed . 1.5))
            (egfx-browser-ui-scale 'inherit)
            (egfx-browser-chrome-engine 'egaf)
            (egfx-browser--force-egaf-shell t)
