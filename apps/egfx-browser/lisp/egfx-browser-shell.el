@@ -111,6 +111,12 @@
 (declare-function egfx-browser-back "egfx-browser-app" ())
 (declare-function egfx-browser-forward "egfx-browser-app" ())
 (declare-function egfx-browser-caret-exit "egfx-browser-caret" ())
+(declare-function egfx-browser--pw-chrome-badge-state "egfx-browser-passwords" (buf))
+(declare-function egfx-browser--pw-dismiss-pending "egfx-browser-passwords" (&optional never-for-site buf))
+(declare-function egfx-browser-password-fill "egfx-browser-passwords" (&optional choose))
+(declare-function egfx-browser-password-save "egfx-browser-passwords" (&optional url username password totp))
+(declare-function egfx-browser-password-generate "egfx-browser-passwords" (&optional passphrase length))
+(declare-function egfx-browser--sync-peer-tabs-fast "egfx-browser-sync" ())
 (declare-function egfx-browser-reload "egfx-browser-app" (&optional bypass-cache))
 (declare-function egfx-browser-stop "egfx-browser-app" ())
 (declare-function egfx-browser-close "egfx-browser-app" (&optional force))
@@ -2177,6 +2183,23 @@ when the sidebar renders the padlock inline inside the address box)."
                  'shell-badge-font "Aa" surf2 fg base-px
                  #'egfx-browser-font-toggle)
                 out))
+        (when-let* ((pw-st (and (not start-p)
+                                (fboundp 'egfx-browser--pw-chrome-badge-state)
+                                (egfx-browser--pw-chrome-badge-state active))))
+          (let ((pkind (plist-get pw-st :kind))
+                (plbl (plist-get pw-st :label)))
+            (push (egfx-browser--shell-chip
+                   'shell-badge-pw plbl
+                   (if (eq pkind 'save) acc surf2)
+                   (if (eq pkind 'save) acc-fg acc)
+                   base-px
+                   (pcase pkind
+                     ('save #'egfx-browser-password-save)
+                     ('gen #'egfx-browser-password-generate)
+                     (_ #'egfx-browser-password-fill))
+                   (when (eq pkind 'save)
+                     (lambda () (egfx-browser--pw-dismiss-pending nil active))))
+                  out)))
         ;; 3. TLS / Security status indicator
         (cond
          ((and egfx-browser--last-error (plist-get egfx-browser--last-error :tls))
@@ -2376,6 +2399,23 @@ tab-strip layout width (0.0px tab jitter)."
                    surf2 fcol base-px
                    #'egfx-browser-find-next #'egfx-browser-find-clear)
                   out)))
+        (when-let* ((pw-st (and (fboundp 'egfx-browser--pw-chrome-badge-state)
+                                (egfx-browser--pw-chrome-badge-state active))))
+          (let ((pkind (plist-get pw-st :kind))
+                (plbl (plist-get pw-st :label))
+                (acc-fg (egaf-style-get st :accent-text)))
+            (push (egfx-browser--shell-chip
+                   'shell-btn-pw plbl
+                   (if (eq pkind 'save) acc surf2)
+                   (if (eq pkind 'save) acc-fg acc)
+                   base-px
+                   (pcase pkind
+                     ('save #'egfx-browser-password-save)
+                     ('gen #'egfx-browser-password-generate)
+                     (_ #'egfx-browser-password-fill))
+                   (when (eq pkind 'save)
+                     (lambda () (egfx-browser--pw-dismiss-pending nil active))))
+                  out)))
         (nreverse out)))))
 
 (defun egfx-browser--shell-right-dynamic-nodes (active st vw base-px)
@@ -2451,6 +2491,23 @@ tab-strip layout width (0.0px tab jitter)."
                    'shell-btn-find (format "/%s%s" qshort cnt)
                    surf2 fcol base-px
                    #'egfx-browser-find-next #'egfx-browser-find-clear)
+                  out)))
+        (when-let* ((pw-st (and (fboundp 'egfx-browser--pw-chrome-badge-state)
+                                (egfx-browser--pw-chrome-badge-state active))))
+          (let ((pkind (plist-get pw-st :kind))
+                (plbl (plist-get pw-st :label))
+                (acc-fg (egaf-style-get st :accent-text)))
+            (push (egfx-browser--shell-chip
+                   'shell-btn-pw plbl
+                   (if (eq pkind 'save) acc surf2)
+                   (if (eq pkind 'save) acc-fg acc)
+                   base-px
+                   (pcase pkind
+                     ('save #'egfx-browser-password-save)
+                     ('gen #'egfx-browser-password-generate)
+                     (_ #'egfx-browser-password-fill))
+                   (when (eq pkind 'save)
+                     (lambda () (egfx-browser--pw-dismiss-pending nil active))))
                   out)))
         ;; 5. Active Download progress pill (`↓ 42%')
         (let ((dls (and (fboundp 'egfx-browser--downloads-active-summary)
@@ -5340,7 +5397,24 @@ SCOPE is `all', `tabs', `bookmarks', `history', `downloads', or `memory'."
                             :badge-color (and grp (plist-get grp :color))
                             :thumb (unless (plist-get st :private)
                                      (egfx-browser--shell-existing-thumb tid)))
-                      items)))))
+                      items))))
+          ;; 1b. Synced Peer Device Open Tabs (`Other Devices' via E2EE Sync)
+          (when (fboundp 'egfx-browser--sync-peer-tabs-fast)
+            (dolist (pt (ignore-errors (egfx-browser--sync-peer-tabs-fast)))
+              (let* ((u (or (plist-get pt :url) ""))
+                     (ttl (or (plist-get pt :title) u))
+                     (dname (or (plist-get pt :device-name) "Device"))
+                     (hay (concat ttl " " u " " dname))
+                     (sc (egfx-browser--popover-fuzzy-score q hay)))
+                (when (and sc (not (gethash u seen-urls)))
+                  (puthash u t seen-urls)
+                  (push (list :kind 'peer-tab
+                              :score (+ sc 22)
+                              :title ttl
+                              :subtitle (format "%s · %s" dname (or (egfx-browser--short-host u) u))
+                              :url u
+                              :badge (format "Device · %s" dname))
+                        items))))))
         ;; 2. Hierarchical Bookmark Folders & Individual Bookmarks (single SQLite pass!)
         (when (memq scope '(all bookmarks))
           (pcase-let ((`(,fld-alist . ,bms) (egfx-browser--omni-bookmarks-data)))

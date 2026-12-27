@@ -334,6 +334,66 @@ Each entry is `(KEY SYM TYPE CHOICES LABEL)'.")
       payload_json TEXT NOT NULL,
       created_at REAL NOT NULL
     )")
+  ;; Cross-device E2EE sync tombstones & peer device tables
+  (sqlite-execute
+   db
+   "CREATE TABLE IF NOT EXISTS sync_bookmark_tombstones (
+      url TEXT PRIMARY KEY,
+      deleted_at REAL NOT NULL
+    )")
+  (sqlite-execute
+   db
+   "CREATE TRIGGER IF NOT EXISTS trg_bookmarks_after_delete
+    AFTER DELETE ON bookmarks
+    BEGIN
+      INSERT OR REPLACE INTO sync_bookmark_tombstones (url, deleted_at)
+      VALUES (OLD.url, CAST((julianday('now') - 2440587.5) * 86400.0 AS REAL));
+    END")
+  (sqlite-execute
+   db
+   "CREATE TRIGGER IF NOT EXISTS trg_bookmarks_after_insert
+    AFTER INSERT ON bookmarks
+    BEGIN
+      DELETE FROM sync_bookmark_tombstones WHERE url = NEW.url;
+    END")
+  (sqlite-execute
+   db
+   "CREATE TABLE IF NOT EXISTS sync_site_pref_tombstones (
+      origin TEXT PRIMARY KEY,
+      deleted_at REAL NOT NULL
+    )")
+  (sqlite-execute
+   db
+   "CREATE TRIGGER IF NOT EXISTS trg_site_prefs_after_delete
+    AFTER DELETE ON site_prefs
+    BEGIN
+      INSERT OR REPLACE INTO sync_site_pref_tombstones (origin, deleted_at)
+      VALUES (OLD.origin, CAST((julianday('now') - 2440587.5) * 86400.0 AS REAL));
+    END")
+  (sqlite-execute
+   db
+   "CREATE TRIGGER IF NOT EXISTS trg_site_prefs_after_insert
+    AFTER INSERT ON site_prefs
+    BEGIN
+      DELETE FROM sync_site_pref_tombstones WHERE origin = NEW.origin;
+    END")
+  (sqlite-execute
+   db
+   "CREATE TABLE IF NOT EXISTS sync_forget_tombstones (
+      domain TEXT PRIMARY KEY,
+      deleted_at REAL NOT NULL,
+      device_id TEXT NOT NULL DEFAULT ''
+    )")
+  (sqlite-execute
+   db
+   "CREATE TABLE IF NOT EXISTS sync_peer_devices (
+      device_id TEXT PRIMARY KEY,
+      device_name TEXT NOT NULL DEFAULT '',
+      platform TEXT NOT NULL DEFAULT '',
+      last_seq INTEGER NOT NULL DEFAULT 0,
+      last_seen_at REAL NOT NULL DEFAULT 0.0,
+      open_tabs_json TEXT NOT NULL DEFAULT '[]'
+    )")
   (egfx-browser--store-migrate-v3-sessions db)
   (sqlite-execute
    db "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)"
@@ -708,6 +768,8 @@ last N days; string DOMAIN clears entries whose URL contains DOMAIN."
                            :notes nts :created-at created :updated-at now)
                  ht)))
     (puthash url t (egfx-browser--store-bm-url-set))
+    (when (fboundp 'egfx-browser--sync-schedule-debounced)
+      (egfx-browser--sync-schedule-debounced))
     (egfx-browser--store-bookmark-get url)))
 
 (defun egfx-browser--store-bookmark-delete (url)
@@ -717,6 +779,8 @@ last N days; string DOMAIN clears entries whose URL contains DOMAIN."
         (sqlite-execute db "DELETE FROM bookmarks WHERE url = ?" (list url))
       (remhash url (plist-get (egfx-browser--store-mem-state (egfx-browser--store-path)) :bookmarks))))
   (remhash url (egfx-browser--store-bm-url-set))
+  (when (fboundp 'egfx-browser--sync-schedule-debounced)
+    (egfx-browser--sync-schedule-debounced))
   t)
 
 (defun egfx-browser--store-bookmark-list (&optional query folder tag)
@@ -1052,7 +1116,12 @@ Return the number of imported bookmarks."
             (let ((str (format "%s" value)))
               (sqlite-execute db "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)"
                               (list key str))
-              (puthash key str ht))))
+              (puthash key str ht)
+              (when (equal key "global_prefs")
+                (let ((ts (format "%.3f" (float-time))))
+                  (sqlite-execute db "INSERT OR REPLACE INTO meta (key, value) VALUES ('global_prefs_updated_at', ?)"
+                                  (list ts))
+                  (puthash "global_prefs_updated_at" ts ht))))))
       (let* ((st (egfx-browser--store-mem-state path))
              (meta (or (plist-get st :meta)
                        (let ((ht (make-hash-table :test #'equal)))
@@ -2675,6 +2744,34 @@ tabs into local sessions) and never steals a `tab_id' owned by another session."
              (ignore-errors (sqlite-rollback db))
              (signal (car err) (cdr err)))))
       nil)))
+
+(defun egfx-browser--store-invalidate-caches (&optional path)
+  "Drop O(1) in-memory SQLite caches for PATH (or all open stores when nil).
+Forces bookmarks, meta, site overrides, and dark-mode overrides to reload
+cleanly on next read after an external `egfx-meshd' CRDT sync commit."
+  (if (and (stringp path) (not (string-empty-p path)))
+      (let ((exp (expand-file-name path)))
+        (remhash exp egfx-browser--store-bm-cache)
+        (remhash exp egfx-browser--store-meta-cache)
+        (remhash exp egfx-browser--store-site-cache)
+        (remhash exp egfx-browser--store-dark-overrides-cache))
+    (clrhash egfx-browser--store-bm-cache)
+    (clrhash egfx-browser--store-meta-cache)
+    (clrhash egfx-browser--store-site-cache)
+    (clrhash egfx-browser--store-dark-overrides-cache))
+  t)
+
+(defun egfx-browser--store-record-forget-tombstone (domain)
+  "Record a cross-device `Forget Site' tombstone for registrable DOMAIN."
+  (let ((d (egfx-browser--store-host-of-url domain))
+        (db (egfx-browser--store-db)))
+    (when (and db (stringp d) (not (string-empty-p d)))
+      (ignore-errors
+        (sqlite-execute
+         db
+         "INSERT OR REPLACE INTO sync_forget_tombstones (domain, deleted_at, device_id)
+          VALUES (?, ?, '')"
+         (list d (float-time)))))))
 
 (provide 'egfx-browser-store)
 ;;; egfx-browser-store.el ends here

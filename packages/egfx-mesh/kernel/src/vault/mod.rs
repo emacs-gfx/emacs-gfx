@@ -6,7 +6,10 @@
 //!   3. Fast-path server HTTP executors (`ureq` / downloader).
 
 pub mod cookie_http;
+pub mod credentials;
+pub mod crypto;
 pub mod schema;
+pub mod sync_engine;
 
 pub use cookie_http::{
     build_storage_hydration_js, cookie_matches_host, cookie_matches_path, domains_overlap,
@@ -14,10 +17,22 @@ pub use cookie_http::{
     parse_set_cookie_headers, synthesize_cookie_header, CookieKey, UrlParts, VaultCookie,
     SESSION_STORAGE_KEY_PREFIX, STORAGE_EXTRACTION_JS,
 };
+pub use credentials::{
+    deterministic_cred_id, normalize_credential_origin, registrable_root_domain, CredentialMeta,
+    CredentialSecretPayload, CredentialVault,
+};
+pub use crypto::{
+    aead_open, aead_seal, generate_strong_password, generate_totp, hkdf_sha256, MasterKey,
+    TotpCode,
+};
 pub use schema::{
     bool_field, clean_canonicalize, f64_field, gen_id, generate_token, i64_field, local_hostname,
     normalize_session_id, now_sec, pid_alive, str_field, BrowserDb, OriginBundle, TabUpdateFields,
     VaultCommitSummary, KERNEL_SCHEMA_VERSION, STORE_SCHEMA_VERSION,
+};
+pub use sync_engine::{
+    handle_blind_relay_get, handle_blind_relay_list, handle_blind_relay_put,
+    pack_encrypted_bundle, unpack_encrypted_bundle, BundleHeader, SyncConfig, SyncEngine,
 };
 
 #[cfg(test)]

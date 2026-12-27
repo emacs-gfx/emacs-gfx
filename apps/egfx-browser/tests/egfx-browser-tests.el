@@ -8966,6 +8966,7 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
                       (egaf-refresh egfx-browser--toast-egaf-app)
                       (click-id egfx-browser--toast-egaf-app 'toast-btn-dl-open)
                       (should (equal os-opened-file (expand-file-name dl-path)))
+                      ;; Re-show download toast to verify `Show in Finder/Folder' button
                       (egfx-browser--toast-egaf-show-download
                        (car (egfx-browser-download-list)))
                       (egaf-refresh egfx-browser--toast-egaf-app)
@@ -9404,10 +9405,196 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
                            "[[https://example.org/docs_(v1)][(FEAT) Smart Copy & Clip]]")))
         (when (buffer-live-p buf) (kill-buffer buf))))))
 
+(ert-deftest egfx-browser-test-password-vault-autofill-and-phishing-gates ()
+  "Verify `auth-source'/`pass' web port filtering, anti-downgrade, lazy autofill
+asset injection, cross-origin `pw-submit' rejection, private-tab isolation,
+and post-login redirect survival of the non-blocking `SAVE KEY?' prompt."
+  (dolist (kmap (list egfx-browser-default-mode-map egfx-browser-vimium-mode-map))
+    (should (eq (lookup-key kmap (kbd "C-c C-p")) #'egfx-browser-password-fill)))
+  ;; 1. `auth-source' bridge offers HTTPS web entries, blocks SSH (:port 22)
+  ;;    and DB (:port 5432) secrets, and refuses plain HTTP non-loopback pages.
+  (cl-letf (((symbol-function 'auth-source-search)
+             (lambda (&rest _plist)
+               (list (list :host "github.com" :port 22 :user "git" :secret "ssh-secret")
+                     (list :host "github.com" :port 5432 :user "db" :secret "db-secret")
+                     (list :host "github.com" :port 443 :user "alice"
+                           :secret (lambda () "web-pw-42"))))))
+    (let ((egfx-browser-password-sources '((auth-source :read t :write nil))))
+      (should (null (egfx-browser--pw-auth-source-candidates "http://github.com/login")))
+      (let ((cands (egfx-browser--pw-auth-source-candidates "https://github.com/login")))
+        (should (= (length cands) 1))
+        (should (equal (plist-get (car cands) :username) "alice"))
+        (should (equal (funcall (plist-get (car cands) :secret-fn)) "web-pw-42")))))
+  ;; 2. Lazy `autofill-engine' bundle injection + anti-phishing `egfx:pw-submit' gate.
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness calls emit
+      (let ((egfx-browser-password-sources '((auth-source :read t :write nil)
+                                             (vault :read nil :write t)))
+            (egfx-browser-server-policy 'disabled)
+            (buf (egfx-browser-open "https://github.com/login"))
+            (pbuf (egfx-browser-open-private "https://github.com/login")))
+        (unwind-protect
+            (progn
+              ;; Private tab never stages `SAVE KEY?' on `egfx:pw-submit'.
+              (egfx-browser--pw-on-web-message
+               pbuf "egfx:pw-submit:{\"origin\":\"https://github.com\",\"username\":\"priv\",\"password\":\"sec\"}")
+              (should-not (buffer-local-value 'egfx-browser--pw-pending-save pbuf))
+
+              ;; Spoofed cross-origin `egfx:pw-submit' on normal tab is rejected!
+              (egfx-browser--pw-on-web-message
+               buf "egfx:pw-submit:{\"origin\":\"https://evil.example\",\"username\":\"alice\",\"password\":\"stolen\"}")
+              (should-not (buffer-local-value 'egfx-browser--pw-pending-save buf))
+
+              ;; Legitimate same-origin submission stages `SAVE KEY?' and survives redirect to `/dashboard'!
+              (egfx-browser--pw-on-web-message
+               buf "egfx:pw-submit:{\"origin\":\"https://github.com\",\"username\":\"alice\",\"password\":\"new-pw\"}")
+              (should (equal (plist-get (buffer-local-value 'egfx-browser--pw-pending-save buf) :username)
+                             "alice"))
+              (should (equal (plist-get (egfx-browser--pw-chrome-badge-state buf) :label)
+                             "SAVE KEY?"))
+              (egfx-browser--handle-native-event
+               buf '(:type nav-changed :url "https://github.com/dashboard" :loading nil :progress 1.0))
+              (egfx-browser--pw-on-page-loaded buf)
+              (should (egfx-browser--pw-pending-live-p buf))
+
+              ;; Dismiss pending save and test explicit user-gesture autofill via `auth-source'!
+              (egfx-browser--pw-dismiss-pending nil buf)
+              (should-not (egfx-browser--pw-pending-live-p buf))
+              (cl-letf (((symbol-function 'auth-source-search)
+                         (lambda (&rest _)
+                           (list (list :host "github.com" :port "https" :user "alice"
+                                       :secret (lambda () "s3cr3t!"))))))
+                (setq calls nil)
+                (with-current-buffer buf
+                  (setq egfx-browser--url "https://github.com/login")
+                  (egfx-browser-password-fill))
+                ;; First eval probes sentinel; answering with sentinel injects `assets/egfx-autofill.js' + `af.fill(...)'!
+                (let* ((ev1 (cl-find-if (lambda (c) (eq (nth 1 c) 'eval-js)) calls))
+                       (id1 (car (nth 2 ev1))))
+                  (should ev1)
+                  (setq calls nil)
+                  (funcall emit buf (list :type 'js-result :id id1 :ok t
+                                          :value "__EGFX_NEED_AUTOFILL__"))
+                  (let* ((ev2 (cl-find-if (lambda (c) (eq (nth 1 c) 'eval-js)) calls))
+                         (script2 (nth 1 (nth 2 ev2))))
+                    (should ev2)
+                    (should (string-match-p "window\\.__egfxAutofill" script2))
+                    (should (string-match-p "\"expectedOrigin\":\"https://github.com\"" script2))
+                    (should (string-match-p "\"password\":\"s3cr3t!\"" script2))))))
+          (when (buffer-live-p buf) (kill-buffer buf))
+          (when (buffer-live-p pbuf) (kill-buffer pbuf)))))))
+
+(ert-deftest egfx-browser-test-e2ee-account-sync-and-peer-device-handoff ()
+  "Verify live `egfx-meshd' AEAD Vault + 2-device lock-free `.egfxsync' roundtrip,
+SQLite bookmark deletion tombstones, Omni-Switcher `Other Devices' recall,
+`Send Tab to Device', and hard isolation of `remote:*' workspaces."
+  (let ((rust-bin (egfx-browser--client-rust-daemon-bin nil nil)))
+    (skip-unless (and rust-bin (file-executable-p rust-bin)
+                      (fboundp 'sqlite-available-p) (sqlite-available-p)))
+    (let* ((tmp-root (make-temp-file "egfx-elisp-sync-" t))
+           (sync-dir (expand-file-name "cloud-folder" tmp-root))
+           (rt-a (expand-file-name "rt-a" tmp-root))
+           (st-a (expand-file-name "prof-a" tmp-root))
+           (rt-b (expand-file-name "rt-b" tmp-root))
+           (st-b (expand-file-name "prof-b" tmp-root))
+           (process-environment
+            (append (list "EGFX_BROWSER_KEYRING_BACKEND=file")
+                    process-environment)))
+      (make-directory sync-dir t)
+      (cl-flet ((stop-rt (rt st)
+                  (ignore-errors
+                    (call-process rust-bin nil nil nil
+                                  "ctl" "--runtime-dir" rt "--store-dir" st "--json" "stop"))))
+        (unwind-protect
+            (let ((sync-key nil))
+              ;; 1. Machine A: set up E2EE Sync, save password + TOTP, bookmark, and open tab
+              (let ((process-environment (cons (concat "EGFX_BROWSER_RUNTIME_DIR=" rt-a)
+                                               process-environment))
+                    (egfx-browser-profile-directory st-a)
+                    (egfx-browser-profiles-root (expand-file-name "profiles-a" tmp-root))
+                    (egfx-browser-server-policy 'on-demand))
+                (egfx-browser-server-disconnect)
+                (let* ((setup (egfx-browser-sync-setup "folder" sync-dir "Mac-Studio"))
+                       (tseed "JBSWY3DPEHPK3PXP"))
+                  (setq sync-key (alist-get 'sync_key setup))
+                  (should (and (stringp sync-key) (string-prefix-p "egfx-sync-v1:" sync-key)))
+                  (egfx-browser-password-save
+                   "https://emacs-china.org/login" "maple" "vault-pass-99" tseed)
+                  (egfx-browser--store-bookmark-put
+                   "https://emacs-china.org/t/32244" "egfx-browser thread" "Emacs/Web" "browser" "")
+                  (let ((b (egfx-browser-open "https://emacs-china.org/t/32244")))
+                    (with-current-buffer b
+                      (setq egfx-browser--title "egfx-browser thread"))
+                    (egfx-browser--session-flush-now "default" t)
+                    (kill-buffer b))
+                  (egfx-browser-sync-now)
+                  (egfx-browser-server-disconnect)))
+
+              ;; 2. Machine B: join with same Sync Key, verify password + TOTP + bookmark + Omni-Switcher `Other Devices'!
+              (let ((process-environment (cons (concat "EGFX_BROWSER_RUNTIME_DIR=" rt-b)
+                                               process-environment))
+                    (egfx-browser-profile-directory st-b)
+                    (egfx-browser-profiles-root (expand-file-name "profiles-b" tmp-root))
+                    (egfx-browser-server-policy 'on-demand))
+                (egfx-browser-server-disconnect)
+                (egfx-browser-sync-join sync-key "folder" sync-dir "ThinkPad-Linux")
+                ;; Bookmark arrived into Machine B's SQLite & O(1) cache!
+                (should (egfx-browser--store-bookmark-get "https://emacs-china.org/t/32244"))
+                ;; Password + 6-digit TOTP arrived and decrypts cleanly on Machine B!
+                (let* ((cands (egfx-browser--pw-vault-match-candidates "https://emacs-china.org/login"))
+                       (cid (plist-get (car cands) :cred-id))
+                       (rev (egfx-browser--client-rpc-sync
+                             "vault.reveal"
+                             `(("cred_id" . ,cid)
+                               ("top_frame_url" . "https://emacs-china.org/login"))
+                             3.0)))
+                  (should (= (length cands) 1))
+                  (should (equal (alist-get 'password rev) "vault-pass-99"))
+                  (should (= (length (alist-get 'totp_code rev)) 6)))
+                ;; Machine A's open tab appears in Machine B's fast SQLite `Other Devices' reader & Omni-Switcher!
+                (egfx-browser--sync-invalidate-peer-cache)
+                (let ((ptabs (egfx-browser--sync-peer-tabs-fast)))
+                  (should (= (length ptabs) 1))
+                  (should (equal (plist-get (car ptabs) :device-name) "Mac-Studio"))
+                  (should (equal (plist-get (car ptabs) :url) "https://emacs-china.org/t/32244")))
+                (let ((omni-hits (egfx-browser--omni-collect-candidates "Mac-Studio" 'tabs)))
+                  (should (cl-some (lambda (it)
+                                     (and (eq (plist-get it :kind) 'peer-tab)
+                                          (equal (plist-get it :url) "https://emacs-china.org/t/32244")))
+                                   omni-hits)))
+                ;; Machine B deletes bookmark (SQLite trigger records tombstone!) & sends a tab back to Machine A!
+                (egfx-browser--store-bookmark-delete "https://emacs-china.org/t/32244")
+                (egfx-browser-send-tab-to-device "Mac-Studio" "https://gnu.org/software/emacs/" "GNU Emacs")
+                (egfx-browser-server-disconnect))
+
+              ;; 3. Machine A syncs -> bookmark deleted via tombstone & sent tab opens automatically!
+              (let ((process-environment (cons (concat "EGFX_BROWSER_RUNTIME_DIR=" rt-a)
+                                               process-environment))
+                    (egfx-browser-profile-directory st-a)
+                    (egfx-browser-profiles-root (expand-file-name "profiles-a" tmp-root))
+                    (egfx-browser-server-policy 'on-demand))
+                (unwind-protect
+                    (progn
+                      (egfx-browser-sync-now)
+                      (should-not (egfx-browser--store-bookmark-get "https://emacs-china.org/t/32244"))
+                      (should (cl-some (lambda (b)
+                                         (equal (buffer-local-value 'egfx-browser--url b)
+                                                "https://gnu.org/software/emacs/"))
+                                       (egfx-browser--all-buffers))))
+                  (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers)))
+                  (egfx-browser-server-disconnect))))
+          (egfx-browser-server-disconnect)
+          (stop-rt rt-a st-a)
+          (stop-rt rt-b st-b)
+          (egfx-browser--store-invalidate-caches)
+          (ignore-errors (delete-directory tmp-root t)))))))
+
 (ert-deftest egfx-browser-test-download-os-open-reveal-hub-and-manager ()
   "Verify OS file open, Finder/Explorer/Folder reveal, smart routing, and Hub UI."
   (skip-unless (and (fboundp 'sqlite-available-p) (sqlite-available-p)))
+  ;; Default open policy uses the OS default application (`'system').
   (should (eq (default-value 'egfx-browser-download-open-action) 'system))
+  ;; 1. Cross-platform OS command specs (macOS `open'/`open -R', Windows, Linux D-Bus/xdg-open)
   (let ((sample "/tmp/繁花 (金宇澄).dmg"))
     (let ((system-type 'darwin))
       (cl-letf (((symbol-function 'executable-find)
@@ -9420,6 +9607,8 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
                        (list "/usr/bin/open" "/tmp/")))
         (should (equal (egfx-browser--download-reveal-label '(:path "/tmp/dfcf.dmg"))
                        "Show in Finder"))))
+    ;; Real GNU Emacs `convert-standard-filename' on `windows-nt' preserves `/',
+    ;; which `explorer.exe /select,' rejects; verify `/' -> `\' normalization!
     (let ((system-type 'windows-nt))
       (cl-letf (((symbol-function 'convert-standard-filename) #'identity))
         (if (fboundp 'w32-shell-execute)
@@ -9454,6 +9643,7 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
     (should (equal (egfx-browser--download-reveal-label
                     '(:remote-host "lightos" :remote-path "/tmp/model.bin"))
                    "Show in Dired")))
+  ;; 2. End-to-end Manager (`RET'/`C-u RET'/`o'/`e'/`d'), policies, guards & EGAF Hub buttons
   (egfx-browser-test--with-profile
     (egfx-browser-test--with-native-harness _calls emit
       (let* ((egfx-browser--force-egaf-shell t)
@@ -9498,6 +9688,7 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
                 (delete-other-windows)
                 (set-window-buffer (selected-window) b1)
                 (egfx-browser--shell-sync t)
+                ;; Seed completed DMG, completed CSV, remote TRAMP file, and active download
                 (funcall emit b1 (list :type 'download-updated :id 101 :state 'completed
                                        :url "https://dl.example/dfcf.dmg"
                                        :filename "dfcf.dmg" :path dmg-path
@@ -9519,6 +9710,7 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
                                        :url "https://dl.example/quark.dmg"
                                        :filename "quark.dmg" :path part-path
                                        :received 100 :total 4000))
+                ;; A. `*Browser Downloads*' buffer keybindings & policies
                 (let ((dl-buf (egfx-browser-downloads t)))
                   (with-current-buffer dl-buf
                     (should (eq (lookup-key egfx-browser-downloads-mode-map (kbd "RET"))
@@ -9529,17 +9721,21 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
                                 #'egfx-browser-download-open-emacs))
                     (should (eq (lookup-key egfx-browser-downloads-mode-map (kbd "d"))
                                 #'egfx-browser-download-dired))
+                    ;; Row 1 (`quark.dmg', in progress): `RET' refuses to open half-written DMG,
+                    ;; while `o' still reveals the live partial file in Finder/Folder!
                     (goto-char (point-min))
                     (should-error (egfx-browser-download-open) :type 'user-error)
                     (should-not os-opened)
                     (should-not emacs-opened)
                     (egfx-browser-download-reveal)
                     (should (equal (car os-revealed) (cons (expand-file-name part-path) t)))
+                    ;; Row 2 (`model.bin', remote `/ssh:lightos:/tmp/model.bin'): falls back to TRAMP
                     (forward-line 1)
                     (egfx-browser-download-open)
                     (should (equal (car emacs-opened) "/ssh:lightos:/tmp/model.bin"))
                     (egfx-browser-download-reveal)
                     (should (equal (car dired-opened) "/ssh:lightos:/tmp/"))
+                    ;; Row 3 (`report.csv'): `'system' opens via OS; `'smart' opens CSV in Emacs
                     (forward-line 1)
                     (setq os-opened nil emacs-opened nil)
                     (let ((egfx-browser-download-open-action 'system))
@@ -9551,6 +9747,8 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
                       (egfx-browser-download-open))
                     (should-not os-opened)
                     (should (equal emacs-opened (list csv-path)))
+                    ;; Row 4 (`dfcf.dmg'): `'smart' & `'system' open via OS; `e' / `C-u RET' open in Emacs;
+                    ;; `'reveal' policy delegates `RET' to OS file-manager reveal
                     (forward-line 1)
                     (setq os-opened nil emacs-opened nil os-revealed nil)
                     (let ((egfx-browser-download-open-action 'smart))
@@ -9565,6 +9763,7 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
                     (let ((egfx-browser-download-open-action 'reveal))
                       (egfx-browser-download-open))
                     (should (equal (car os-revealed) (cons (expand-file-name dmg-path) t)))))
+                ;; B. EGAF Browser Hub (`Downloads' tab) real pointer clicks & 500px resize
                 (cl-flet
                     ((click-omni (id)
                        (let* ((a egfx-browser--omni-app)
@@ -9585,6 +9784,7 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
                   (egfx-browser--hub-egaf-open 'downloads)
                   (should egfx-browser--omni-open-p)
                   (egaf-refresh egfx-browser--omni-app)
+                  ;; Verify narrow 500px resize keeps both `omni-btn-open' and `omni-btn-reveal' laid out
                   (egfx-configure (egaf-canvas-of egfx-browser--omni-app) :width 500 :height 440)
                   (setf (egaf-app-width egfx-browser--omni-app) 500.0
                         (egaf-app-height egfx-browser--omni-app) 440.0)
@@ -9592,15 +9792,18 @@ attached to `egfx-browser--modal-scrim-buffer-name' before creating a new one."
                   (egaf-refresh egfx-browser--omni-app)
                   (should (egaf-layout-rect egfx-browser--omni-app 'omni-btn-open))
                   (should (egaf-layout-rect egfx-browser--omni-app 'omni-btn-reveal))
+                  ;; Selected idx 0 is `quark.dmg' (in progress): clicking `Open' keeps Hub open!
                   (click-omni 'omni-btn-open)
                   (should egfx-browser--omni-open-p)
                   (should-not os-opened)
+                  ;; Filter to `dfcf.dmg' and click `Open' -> launches via OS & closes Hub
                   (egaf-set egfx-browser--omni-app :query "dfcf.dmg")
                   (egaf-set egfx-browser--omni-app :selected-idx 0)
                   (egaf-refresh egfx-browser--omni-app)
                   (click-omni 'omni-btn-open)
                   (should-not egfx-browser--omni-open-p)
                   (should (equal os-opened (list (expand-file-name dmg-path))))
+                  ;; Re-open Hub on `dfcf.dmg' and click `Show in Finder/Folder' -> reveals via OS!
                   (egfx-browser--hub-egaf-open 'downloads)
                   (egaf-set egfx-browser--omni-app :query "dfcf.dmg")
                   (egaf-set egfx-browser--omni-app :selected-idx 0)

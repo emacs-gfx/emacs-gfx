@@ -101,6 +101,24 @@
 ;; Variable: egfx-browser-import-browser-directories
 ;; Optional alist `(BROWSER . DIRECTORY)' overriding external browser data or portable profile paths.
 ;;
+;; Variable: egfx-browser-password-sources
+;; Ordered credential sources (`vault' and `auth-source') consulted by `egfx-browser-password-fill'.
+;;
+;; Variable: egfx-browser-password-offer-save
+;; When non-nil, offer a non-blocking Save/Update prompt on web login submissions.
+;;
+;; Variable: egfx-browser-password-clipboard-clear-seconds
+;; Seconds before copied passwords or TOTP codes are scrubbed from clipboard (or nil).
+;;
+;; Variable: egfx-browser-password-default-length
+;; Default character length used by `egfx-browser-password-generate'.
+;;
+;; Variable: egfx-browser-sync-auto-interval
+;; Seconds between background E2EE cross-device sync cycles when enabled (or nil).
+;;
+;; Variable: egfx-browser-sync-cookie-domains
+;; Optional list of root domains whose `OriginVault' login cookies roam via E2EE Sync.
+;;
 ;; Variable: egfx-browser-adblock-enabled
 ;; When non-nil, enable native content blocking for ads and trackers.
 ;;
@@ -410,6 +428,9 @@
 ;; Variable: egfx-browser-caret-mode-map
 ;; Keymap of `egfx-browser-caret-mode', the same in both key styles.
 ;;
+;; Variable: egfx-browser-passwords-mode-map
+;; Keymap active in `egfx-browser-passwords-mode' buffers.
+;;
 ;; Hook: egfx-browser-mode-hook
 ;; Normal hook run after entering `egfx-browser-mode' (e.g., to hide `mode-line-format').
 ;;;###autoload (defvar egfx-browser-mode-hook nil "Normal hook run after entering `egfx-browser-mode'.")
@@ -478,6 +499,10 @@
 ;; Function: egfx-browser-console-mode ()
 ;; Major mode for inspecting web console output and evaluating JavaScript.
 ;;;###autoload (autoload 'egfx-browser-console-mode "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-passwords-mode ()
+;; Major mode for inspecting and managing encrypted browser credentials.
+;;;###autoload (autoload 'egfx-browser-passwords-mode "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-edit-mode (&optional arg)
 ;; Minor mode for editing a web page input field inside an Emacs buffer.
@@ -1112,6 +1137,54 @@
 ;; Import bookmarks from a desktop Chromium browser into the active profile.
 ;;;###autoload (autoload 'egfx-browser-import-browser-bookmarks "egfx-browser" nil t)
 ;;
+;; Function: egfx-browser-passwords (&optional query)
+;; Open `*Browser Passwords*' manager for `egfx-browser''s encrypted vault.
+;;;###autoload (autoload 'egfx-browser-passwords "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-password-fill (&optional choose)
+;; Autofill login credentials (and optional TOTP 2FA) into the active web page.
+;;;###autoload (autoload 'egfx-browser-password-fill "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-password-save (&optional url username password totp)
+;; Save or update a credential in `egfx-browser''s encrypted password vault.
+;;;###autoload (autoload 'egfx-browser-password-save "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-password-generate (&optional passphrase length)
+;; Generate a strong CSPRNG password, fill visible password fields, and copy it.
+;;;###autoload (autoload 'egfx-browser-password-generate "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-import-passwords-csv (file)
+;; Import saved passwords from browser/password-manager CSV FILE into the AEAD vault.
+;;;###autoload (autoload 'egfx-browser-import-passwords-csv "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-vault-lock ()
+;; Lock the in-memory MasterKey of `egfx-browser''s encrypted password vault.
+;;;###autoload (autoload 'egfx-browser-vault-lock "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-vault-unlock ()
+;; Unlock `egfx-browser''s encrypted password vault from OS keyring / keyfile.
+;;;###autoload (autoload 'egfx-browser-vault-unlock "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-sync-setup (&optional backend target device-name)
+;; Set up 256-bit `Sync Key' E2EE cross-device sync on this machine.
+;;;###autoload (autoload 'egfx-browser-sync-setup "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-sync-join (sync-key &optional backend target device-name)
+;; Pair this machine to an existing `egfx-browser' Sync account using SYNC-KEY.
+;;;###autoload (autoload 'egfx-browser-sync-join "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-sync-now ()
+;; Run an immediate E2EE cross-device pull, CRDT merge, and push (`A y').
+;;;###autoload (autoload 'egfx-browser-sync-now "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-sync-status ()
+;; Display E2EE Sync account status, peer devices, and open peer tabs (`A Y').
+;;;###autoload (autoload 'egfx-browser-sync-status "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-send-tab-to-device (&optional target-device url title)
+;; Send the current browser tab (or URL) to another synced device (`M T').
+;;;###autoload (autoload 'egfx-browser-send-tab-to-device "egfx-browser" nil t)
+;;
 ;; Function: egfx-browser-set-user-agent (user-agent &optional global)
 ;; Set USER-AGENT for the current `egfx-browser' buffer, site (`C-u C-u'), or globally (`C-u').
 ;;;###autoload (autoload 'egfx-browser-set-user-agent "egfx-browser" nil t)
@@ -1529,6 +1602,8 @@
 (require 'egfx-browser-favicon)
 (require 'egfx-browser-session)
 (require 'egfx-browser-client)
+(require 'egfx-browser-passwords)
+(require 'egfx-browser-sync)
 (require 'egfx-browser-tabs)
 (require 'egfx-browser-hub)
 (require 'egfx-browser-hints)

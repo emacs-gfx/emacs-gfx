@@ -658,7 +658,8 @@ Logs to `*Messages*' as normal and clears the echo area automatically after
       '("assets/manifest.json"
         "assets/egfx-clip-engine.js"
         "assets/egfx-io-bus.js"
-        "assets/egfx-caret-engine.js")))
+        "assets/egfx-caret-engine.js"
+        "assets/egfx-autofill.js")))
 
 (defun egfx-browser--asset-spec (id &optional root)
   "Return manifest entry alist for script ID (string or symbol)."

@@ -35,6 +35,14 @@ GUI frames with EGAF active use the built-in EGAF GPU Command Palette."
 (declare-function egfx-browser--cmd-egaf-open "egfx-browser-shell" (&optional view))
 (declare-function egfx-browser--effective-chrome-layout "egfx-browser-tabs" ())
 (declare-function egfx-browser-chrome-layout-set "egfx-browser-tabs" (layout))
+(declare-function egfx-browser-password-fill "egfx-browser-passwords" (&optional choose))
+(declare-function egfx-browser-password-generate "egfx-browser-passwords" (&optional passphrase length))
+(declare-function egfx-browser-passwords "egfx-browser-passwords" (&optional query))
+(declare-function egfx-browser-import-passwords-csv "egfx-browser-passwords" (file))
+(declare-function egfx-browser-sync-status "egfx-browser-sync" ())
+(declare-function egfx-browser-sync-now "egfx-browser-sync" ())
+(declare-function egfx-browser-sync-join "egfx-browser-sync" (sync-key &optional backend target device-name))
+(declare-function egfx-browser-send-tab-to-device "egfx-browser-sync" (&optional target-device url title))
 
 (declare-function egfx-mesh "egfx-mesh" ())
 (declare-function egfx-mesh-shell "egfx-mesh" (&optional node name cwd))
@@ -561,6 +569,16 @@ centering, and revealing it in a single atomic paint."
   (and (fboundp 'egfx-browser--client-ui-capability-p)
        (egfx-browser--client-ui-capability-p "watch")))
 
+(defun egfx-browser--menu-cap-vault-p ()
+  "Return non-nil when `vault' Encrypted Password Vault capability is available."
+  (and (fboundp 'egfx-browser--client-ui-capability-p)
+       (egfx-browser--client-ui-capability-p "vault")))
+
+(defun egfx-browser--menu-cap-sync-p ()
+  "Return non-nil when `sync' E2EE Cross-Device Sync capability is available."
+  (and (fboundp 'egfx-browser--client-ui-capability-p)
+       (egfx-browser--client-ui-capability-p "sync")))
+
 (defun egfx-browser--menu-cap-syscall-p ()
   "Return non-nil when `syscall' Quick Actions capability is available."
   (and (fboundp 'egfx-browser--client-ui-capability-p)
@@ -615,7 +633,9 @@ centering, and revealing it in a single atomic paint."
     ("X" "Delete Space" egfx-browser-session-delete)
     ("r" "Restore previous session" egfx-browser-session-restore)
     ("v" "Save snapshot" egfx-browser-session-save)
-    ("l" "Saved snapshots" egfx-browser-session-list)]
+    ("l" "Saved snapshots" egfx-browser-session-list)
+    ("T" "Send tab to other device" egfx-browser-send-tab-to-device
+     :if egfx-browser--menu-cap-sync-p)]
    ["Remote Hosts"
     ("c" egfx-browser-remote-connect
      :description egfx-browser--menu-remote-label)
@@ -679,7 +699,21 @@ centering, and revealing it in a single atomic paint."
     ("N" "Create new profile" egfx-browser-profile-create)
     ("L" "List profiles" egfx-browser-profile-list)
     ("K" "Delete profile" egfx-browser-profile-delete)]]
-  [["Logins, Cookies & Bookmarks"
+  [["Passwords & Account Sync"
+    ("f" "Autofill password / 2FA (C-c C-p)" egfx-browser-password-fill)
+    ("g" "Generate strong password" egfx-browser-password-generate
+     :if egfx-browser--menu-cap-vault-p)
+    ("w" "Saved passwords vault" egfx-browser-passwords
+     :if egfx-browser--menu-cap-vault-p)
+    ("V" "Import passwords CSV" egfx-browser-import-passwords-csv
+     :if egfx-browser--menu-cap-vault-p)
+    ("Y" "Account Sync & devices..." egfx-browser-sync-status
+     :if egfx-browser--menu-cap-sync-p)
+    ("y" "Sync across devices now" egfx-browser-sync-now
+     :if egfx-browser--menu-cap-sync-p)
+    ("J" "Join Sync with Sync Key..." egfx-browser-sync-join
+     :if egfx-browser--menu-cap-sync-p)]
+   ["Logins, Cookies & Bookmarks"
     ("E" "Export cookies / storageState" egfx-browser-export-cookies)
     ("I" "Import current site cookies (Chrome...)" egfx-browser-import-site-cookies)
     ("B" "Import browser cookies (Chrome/Arc/...)" egfx-browser-import-browser-cookies)
@@ -1187,7 +1221,9 @@ overrides via `egfx-browser-keybindings' or `keymap-set').  Automatically opens
      ("X" "Delete Space" egfx-browser-session-delete)
      ("r" "Restore previous session" egfx-browser-session-restore)
      ("v" "Save snapshot" egfx-browser-session-save)
-     ("l" "Saved snapshots" egfx-browser-session-list))
+     ("l" "Saved snapshots" egfx-browser-session-list)
+     ("T" "Send tab to other device" egfx-browser-send-tab-to-device
+      :if egfx-browser--menu-cap-sync-p))
     ("Remote, Memory & Actions"
      ("c" egfx-browser-remote-connect :description egfx-browser--menu-remote-label)
      ("e" egfx-browser-remote-egress-toggle :description egfx-browser--menu-remote-route-label
@@ -1233,7 +1269,20 @@ overrides via `egfx-browser-keybindings' or `keymap-set').  Automatically opens
      ("L" "List profiles" egfx-browser-profile-list)
      ("K" "Delete profile" egfx-browser-profile-delete)
      ("X" "Clear profile browsing data" egfx-browser-clear-data))
-    ("Logins, Adblock & Network"
+    ("Passwords, Sync & Logins"
+     ("f" "Autofill password / 2FA" egfx-browser-password-fill)
+     ("g" "Generate strong password" egfx-browser-password-generate
+      :if egfx-browser--menu-cap-vault-p)
+     ("w" "Saved passwords vault" egfx-browser-passwords
+      :if egfx-browser--menu-cap-vault-p)
+     ("V" "Import passwords CSV" egfx-browser-import-passwords-csv
+      :if egfx-browser--menu-cap-vault-p)
+     ("Y" "Account Sync & devices" egfx-browser-sync-status
+      :if egfx-browser--menu-cap-sync-p)
+     ("y" "Sync across devices now" egfx-browser-sync-now
+      :if egfx-browser--menu-cap-sync-p)
+     ("J" "Join Sync with Sync Key" egfx-browser-sync-join
+      :if egfx-browser--menu-cap-sync-p)
      ("I" "Import current site cookies" egfx-browser-import-site-cookies)
      ("B" "Import browser cookies" egfx-browser-import-browser-cookies)
      ("S" "Sync domain cookies" egfx-browser-sync-domain-cookies)

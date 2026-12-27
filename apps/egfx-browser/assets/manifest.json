@@ -4,7 +4,8 @@
     "assets/manifest.json",
     "assets/egfx-clip-engine.js",
     "assets/egfx-io-bus.js",
-    "assets/egfx-caret-engine.js"
+    "assets/egfx-caret-engine.js",
+    "assets/egfx-autofill.js"
   ],
   "scripts": {
     "darkreader": {
@@ -37,6 +38,12 @@
       "global": "__egfxCaret",
       "version": 2,
       "sentinel": "__EGFX_NEED_CARET__"
+    },
+    "autofill-engine": {
+      "path": "assets/egfx-autofill.js",
+      "global": "__egfxAutofill",
+      "version": 1,
+      "sentinel": "__EGFX_NEED_AUTOFILL__"
     }
   }
 }

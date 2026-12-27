@@ -31,6 +31,8 @@ RUST_KERNEL_ONLY_RPC_PREFIXES: tuple[str, ...] = (
     "route.",
     "telemetry.",
     "node.",
+    "vault.",
+    "sync.",
 )
 RUST_KERNEL_INSTALL_HINT = (
     "Install the prebuilt Rust kernel via `M-x egfx-install-native RET egfx-mesh` "
@@ -43,6 +45,7 @@ _DEFAULT_FINGERPRINT_FILES = (
     "assets/egfx-clip-engine.js",
     "assets/egfx-io-bus.js",
     "assets/egfx-caret-engine.js",
+    "assets/egfx-autofill.js",
 )
 
 

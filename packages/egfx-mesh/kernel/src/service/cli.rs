@@ -54,6 +54,12 @@ egfx-mesh / egfx-browser-ctl — Emacs 跨机全栈节点内核 CLI (Rust Mesh K
   syscall <start|stop|list|show|run|remove> [NAME] [--arg k=v]... [--force-browser]
                                        将网页点击查询一键编译成 Unix CLI / JSON 接口 (极速 HTTP + 真页面签名兜底)
 
+加密密码库与跨设备无锁同步 (L0 Vault & Sync):
+  vault <status|list|match|save|delete|generate|totp|import-csv|export-key|lock|unlock> ...
+                                       AEAD 加密密码库、防钓鱼域名匹配、强密码生成、TOTP 动态码与 CSV 迁移
+  sync <status|setup|join|now|send-tab|pause|resume> ...
+                                       无中心服务器 256-bit Sync Key 跨设备加密同步 (folder/git/webdav/s3/mesh)
+
 远程与活页控制:
   remote [<HOST>|connect|status|ports|egress|sync|disconnect] [--egress split|full] [--transport auto|p2p|ssh]
   extract [<TAB>] [--format md|org|text|reader]
@@ -1005,6 +1011,226 @@ pub fn run_ctl_cli(raw_args: &[String]) -> i32 {
                     _ => Err(RpcFail::usage(
                         "用法: syscall <start|stop|list|show|run|remove> [参数]",
                     )),
+                }
+            }
+
+            // ---------------------------------------------------------------
+            // L0 Vault & E2EE Sync Commands
+            // ---------------------------------------------------------------
+
+            "vault" => {
+                let sub = pos.get(1).map(|s| s.as_str()).unwrap_or("status");
+                match sub {
+                    "status" => client.call("vault.status", json!({})),
+                    "lock" => client.call("vault.lock", json!({})),
+                    "unlock" => {
+                        let k = pos.get(2).cloned().unwrap_or_default();
+                        client.call("vault.unlock", json!({ "sync_key": k }))
+                    }
+                    "export-key" => client.call("vault.export_key", json!({})),
+                    "list" => {
+                        let q = pos.get(2).cloned().unwrap_or_default();
+                        client.call("vault.list", json!({ "query": q }))
+                    }
+                    "match" => {
+                        let u = pos
+                            .get(2)
+                            .ok_or_else(|| RpcFail::usage("vault match 缺少 URL"))?;
+                        client.call("vault.match", json!({ "url": u }))
+                    }
+                    "generate" => {
+                        let mut len = 20i64;
+                        let mut passphrase = false;
+                        let mut symbols = true;
+                        let mut idx = 2usize;
+                        while idx < pos.len() {
+                            match pos[idx].as_str() {
+                                "--length" if idx + 1 < pos.len() => {
+                                    idx += 1;
+                                    len = pos[idx].parse::<i64>().unwrap_or(20);
+                                }
+                                "--passphrase" => passphrase = true,
+                                "--no-symbols" => symbols = false,
+                                _ => {}
+                            }
+                            idx += 1;
+                        }
+                        client.call(
+                            "vault.generate_password",
+                            json!({
+                                "length": len,
+                                "symbols": symbols,
+                                "passphrase": passphrase,
+                            }),
+                        )
+                    }
+                    "totp" => {
+                        let sec = pos
+                            .get(2)
+                            .ok_or_else(|| RpcFail::usage("vault totp 缺少 secret 或 otpauth:// URI"))?;
+                        client.call("vault.totp", json!({ "secret": sec }))
+                    }
+                    "save" => {
+                        let url = pos
+                            .get(2)
+                            .ok_or_else(|| RpcFail::usage("vault save 用法: vault save <URL> <USERNAME> <PASSWORD> [--totp <SECRET>]"))?;
+                        let username = pos
+                            .get(3)
+                            .ok_or_else(|| RpcFail::usage("vault save 缺少 USERNAME"))?;
+                        let password = pos
+                            .get(4)
+                            .ok_or_else(|| RpcFail::usage("vault save 缺少 PASSWORD"))?;
+                        let mut totp: Option<String> = None;
+                        let mut idx = 5usize;
+                        while idx < pos.len() {
+                            if pos[idx] == "--totp" && idx + 1 < pos.len() {
+                                idx += 1;
+                                totp = Some(pos[idx].clone());
+                            }
+                            idx += 1;
+                        }
+                        client.call(
+                            "vault.save",
+                            json!({
+                                "url": url,
+                                "username": username,
+                                "password": password,
+                                "totp": totp,
+                            }),
+                        )
+                    }
+                    "delete" | "rm" => {
+                        let cid = pos
+                            .get(2)
+                            .ok_or_else(|| RpcFail::usage("vault delete 缺少 cred_id"))?;
+                        client.call("vault.delete", json!({ "cred_id": cid }))
+                    }
+                    "import-csv" => {
+                        let file = pos
+                            .get(2)
+                            .ok_or_else(|| RpcFail::usage("vault import-csv 缺少 CSV 文件路径"))?;
+                        client.call("vault.import_csv", json!({ "file": file }))
+                    }
+                    other => Err(RpcFail::usage(format!("未知 vault 子命令: {other}"))),
+                }
+            }
+
+            "sync" => {
+                let sub = pos.get(1).map(|s| s.as_str()).unwrap_or("status");
+                match sub {
+                    "status" => client.call("sync.status", json!({})),
+                    "now" => client.call("sync.now", json!({})),
+                    "pause" => client.call("sync.configure", json!({ "enabled": false })),
+                    "resume" => client.call("sync.configure", json!({ "enabled": true })),
+                    "setup" | "join" => {
+                        let mut backend = "folder".to_string();
+                        let mut target = String::new();
+                        let mut sync_key = String::new();
+                        let mut device_name = String::new();
+                        let mut auth_user = String::new();
+                        let mut auth_secret = String::new();
+                        let mut s3_region = String::new();
+                        let mut git_branch = String::new();
+                        let mut idx = 2usize;
+                        while idx < pos.len() {
+                            match pos[idx].as_str() {
+                                "--backend" if idx + 1 < pos.len() => {
+                                    idx += 1;
+                                    backend = pos[idx].clone();
+                                }
+                                "--target" if idx + 1 < pos.len() => {
+                                    idx += 1;
+                                    target = pos[idx].clone();
+                                }
+                                "--key" if idx + 1 < pos.len() => {
+                                    idx += 1;
+                                    sync_key = pos[idx].clone();
+                                }
+                                "--device-name" if idx + 1 < pos.len() => {
+                                    idx += 1;
+                                    device_name = pos[idx].clone();
+                                }
+                                "--user" if idx + 1 < pos.len() => {
+                                    idx += 1;
+                                    auth_user = pos[idx].clone();
+                                }
+                                "--secret" if idx + 1 < pos.len() => {
+                                    idx += 1;
+                                    auth_secret = pos[idx].clone();
+                                }
+                                "--region" if idx + 1 < pos.len() => {
+                                    idx += 1;
+                                    s3_region = pos[idx].clone();
+                                }
+                                "--branch" if idx + 1 < pos.len() => {
+                                    idx += 1;
+                                    git_branch = pos[idx].clone();
+                                }
+                                x if !x.starts_with('-') && target.is_empty() => {
+                                    target = x.to_string();
+                                }
+                                _ => {}
+                            }
+                            idx += 1;
+                        }
+                        let method = if sub == "join" { "sync.join" } else { "sync.setup" };
+                        let mut params = json!({
+                            "backend": backend,
+                            "target": target,
+                        });
+                        if let Some(obj) = params.as_object_mut() {
+                            if !sync_key.is_empty() {
+                                obj.insert("sync_key".into(), json!(sync_key));
+                            }
+                            if !device_name.is_empty() {
+                                obj.insert("device_name".into(), json!(device_name));
+                            }
+                            if !auth_user.is_empty() {
+                                obj.insert("auth_user".into(), json!(auth_user));
+                            }
+                            if !auth_secret.is_empty() {
+                                obj.insert("auth_secret".into(), json!(auth_secret));
+                            }
+                            if !s3_region.is_empty() {
+                                obj.insert("s3_region".into(), json!(s3_region));
+                            }
+                            if !git_branch.is_empty() {
+                                obj.insert("git_branch".into(), json!(git_branch));
+                            }
+                        }
+                        client.call(method, params)
+                    }
+                    "send-tab" => {
+                        let url = pos
+                            .get(2)
+                            .ok_or_else(|| RpcFail::usage("sync send-tab 用法: sync send-tab <URL> [--to <DEVICE>] [--title <TITLE>]"))?;
+                        let mut to = "*".to_string();
+                        let mut title = String::new();
+                        let mut idx = 3usize;
+                        while idx < pos.len() {
+                            match pos[idx].as_str() {
+                                "--to" if idx + 1 < pos.len() => {
+                                    idx += 1;
+                                    to = pos[idx].clone();
+                                }
+                                "--title" if idx + 1 < pos.len() => {
+                                    idx += 1;
+                                    title = pos[idx].clone();
+                                }
+                                _ => {}
+                            }
+                            idx += 1;
+                        }
+                        client.call(
+                            "sync.send_tab",
+                            json!({
+                                "url": url,
+                                "target_device": to,
+                                "title": title,
+                            }),
+                        )
+                    }
+                    other => Err(RpcFail::usage(format!("未知 sync 子命令: {other}"))),
                 }
             }
 

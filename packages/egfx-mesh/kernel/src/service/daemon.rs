@@ -25,8 +25,10 @@ use crate::service::protocol::{
     BROKER_PROTOCOL_REV, ERR_AUTH, ERR_METHOD_NOT_FOUND, SERVER_VERSION,
 };
 use crate::vault::{
-    bool_field, f64_field, gen_id, generate_token, i64_field, local_hostname, normalize_session_id,
-    now_sec, str_field, BrowserDb, TabUpdateFields,
+    bool_field, f64_field, gen_id, generate_strong_password, generate_token, generate_totp,
+    handle_blind_relay_get, handle_blind_relay_list, handle_blind_relay_put, i64_field,
+    local_hostname, normalize_session_id, now_sec, str_field, BrowserDb, CredentialVault,
+    MasterKey, SyncConfig, SyncEngine, TabUpdateFields,
 };
 use crate::pty::vt_grid::pack_legacy_screen_json_b64;
 use crate::vfs::{
@@ -90,6 +92,8 @@ pub struct KernelDaemon {
     pub started_at: f64,
     pub code_fingerprint: String,
     pub db: BrowserDb,
+    pub vault: Arc<CredentialVault>,
+    pub sync: Arc<SyncEngine>,
     pub kernel: Arc<WebProcessKernel>,
     pub io_bus: Arc<WebIoBus>,
     pub memory: TemporalMemoryStore,
@@ -122,6 +126,8 @@ impl KernelDaemon {
         let db = BrowserDb::open(&store_dir).map_err(|e| format!("打开 SQLite 失败: {e}"))?;
         let _ = db.reset_orphaned_worker_tabs();
         let _ = db.import_legacy_runtime_vaults(&runtime_dir);
+        let vault = CredentialVault::new(db.clone());
+        let sync = SyncEngine::new(db.clone(), Arc::clone(&vault));
 
         let memory =
             TemporalMemoryStore::new(db.clone()).map_err(|e| format!("初始化 L3 Memory 失败: {e}"))?;
@@ -178,6 +184,8 @@ impl KernelDaemon {
             token: generate_token(),
             started_at: now_sec(),
             db,
+            vault,
+            sync,
             kernel,
             io_bus,
             memory,
@@ -3813,6 +3821,398 @@ impl KernelDaemon {
                     "watchers": watchers,
                     "syscalls": syscalls,
                 }))
+            }
+
+            // ---------------------------------------------------------------
+            // L0 AEAD Credential Vault (`vault.*`)
+            // ---------------------------------------------------------------
+
+            "vault.status" => self.vault.status().map_err(RpcFail::internal),
+
+            "vault.lock" => {
+                self.vault.lock();
+                self.publish_event("vault.changed", json!({ "action": "locked" }), None)
+                    .await;
+                self.vault.status().map_err(RpcFail::internal)
+            }
+
+            "vault.unlock" => {
+                let key_opt = p
+                    .get("sync_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                let st = self.vault.unlock(key_opt).map_err(RpcFail::usage)?;
+                self.publish_event("vault.changed", json!({ "action": "unlocked" }), None)
+                    .await;
+                Ok(st)
+            }
+
+            "vault.export_key" => {
+                let encoded = self
+                    .vault
+                    .export_sync_key_string()
+                    .map_err(RpcFail::internal)?;
+                let st = self.vault.status().map_err(RpcFail::internal)?;
+                Ok(json!({
+                    "ok": true,
+                    "sync_key": encoded,
+                    "account_id": st["account_id"],
+                }))
+            }
+
+            "vault.list" => {
+                let q = p.get("query").and_then(Value::as_str);
+                let items = self.vault.list_credentials(q).map_err(RpcFail::internal)?;
+                Ok(json!({ "ok": true, "credentials": items }))
+            }
+
+            "vault.match" => {
+                let url = str_field(&p, "url", "");
+                if url.trim().is_empty() {
+                    return Ok(json!({
+                        "ok": true,
+                        "never_save": false,
+                        "credentials": [],
+                    }));
+                }
+                let allow_sub = p
+                    .get("allow_subdomain")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let never = self.vault.is_never_save(&url);
+                let items = self
+                    .vault
+                    .match_for_url(&url, allow_sub)
+                    .map_err(RpcFail::internal)?;
+                Ok(json!({
+                    "ok": true,
+                    "never_save": never,
+                    "credentials": items,
+                }))
+            }
+
+            "vault.reveal" => {
+                let cid = str_field(&p, "cred_id", "");
+                if cid.is_empty() {
+                    return Err(RpcFail::usage("vault.reveal 缺少 cred_id"));
+                }
+                let top_url = p
+                    .get("top_frame_url")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                let frame_orig = p
+                    .get("frame_origin")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                let allow_sub = p
+                    .get("allow_subdomain")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.vault
+                    .reveal_secret(&cid, top_url, frame_orig, allow_sub)
+                    .map_err(RpcFail::usage)
+            }
+
+            "vault.save" => {
+                let url = str_field(&p, "url", &str_field(&p, "origin", ""));
+                let username = str_field(&p, "username", "");
+                let password = str_field(&p, "password", "");
+                let totp_opt = p.get("totp").and_then(Value::as_str);
+                let notes_opt = p.get("notes").and_then(Value::as_str);
+                let meta = self
+                    .vault
+                    .save_credential(&url, &username, &password, totp_opt, notes_opt)
+                    .map_err(RpcFail::usage)?;
+                self.publish_event(
+                    "vault.changed",
+                    json!({ "action": "saved", "cred_id": meta.cred_id, "origin": meta.origin }),
+                    None,
+                )
+                .await;
+                Ok(json!({ "ok": true, "credential": meta }))
+            }
+
+            "vault.delete" => {
+                let cid = str_field(&p, "cred_id", "");
+                if cid.is_empty() {
+                    return Err(RpcFail::usage("vault.delete 缺少 cred_id"));
+                }
+                let deleted = self.vault.delete_credential(&cid).map_err(RpcFail::internal)?;
+                self.publish_event(
+                    "vault.changed",
+                    json!({ "action": "deleted", "cred_id": cid }),
+                    None,
+                )
+                .await;
+                Ok(json!({ "ok": true, "deleted": deleted, "cred_id": cid }))
+            }
+
+            "vault.never_save" => {
+                let url = str_field(&p, "url", &str_field(&p, "origin", ""));
+                let never = p.get("never").and_then(Value::as_bool).unwrap_or(true);
+                let orig = self
+                    .vault
+                    .set_never_save(&url, never)
+                    .map_err(RpcFail::usage)?;
+                Ok(json!({ "ok": true, "origin": orig, "never": never }))
+            }
+
+            "vault.generate_password" => {
+                let len = i64_field(&p, "length", 20).clamp(4, 64) as usize;
+                let symbols = p.get("symbols").and_then(Value::as_bool).unwrap_or(true);
+                let passphrase = bool_field(&p, "passphrase");
+                let pwd = generate_strong_password(len, symbols, passphrase);
+                Ok(json!({
+                    "ok": true,
+                    "password": pwd,
+                    "length": pwd.len(),
+                    "passphrase": passphrase,
+                }))
+            }
+
+            "vault.totp" => {
+                let secret = str_field(&p, "secret", "");
+                let code = generate_totp(&secret, now_sec() as u64).map_err(RpcFail::usage)?;
+                Ok(json!({
+                    "ok": true,
+                    "code": code.code,
+                    "digits": code.digits,
+                    "period": code.period,
+                    "remaining_sec": code.remaining_sec,
+                }))
+            }
+
+            "vault.import_csv" => {
+                let csv_text = if let Some(fp) = p
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let exp = expand_tilde(fp);
+                    fs::read_to_string(&exp)
+                        .map_err(|e| RpcFail::usage(format!("读取 CSV 文件失败 ({fp}): {e}")))?
+                } else {
+                    str_field(&p, "csv", "")
+                };
+                let res = self.vault.import_csv(&csv_text).map_err(RpcFail::usage)?;
+                self.publish_event("vault.changed", json!({ "action": "imported" }), None)
+                    .await;
+                Ok(res)
+            }
+
+            // ---------------------------------------------------------------
+            // Per-Device Lock-Free E2EE CRDT Sync (`sync.*`)
+            // ---------------------------------------------------------------
+
+            "sync.status" => self.sync.status().map_err(RpcFail::internal),
+
+            "sync.setup" | "sync.join" => {
+                let is_join = method == "sync.join";
+                if is_join {
+                    let raw_key = str_field(&p, "sync_key", "");
+                    if raw_key.trim().is_empty() {
+                        return Err(RpcFail::usage("sync.join 需要提供 sync_key"));
+                    }
+                    let parsed = MasterKey::decode(&raw_key).map_err(RpcFail::usage)?;
+                    self.vault
+                        .adopt_master_key(&parsed)
+                        .map_err(RpcFail::internal)?;
+                } else if let Some(raw_key) = p
+                    .get("sync_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let parsed = MasterKey::decode(raw_key).map_err(RpcFail::usage)?;
+                    self.vault
+                        .adopt_master_key(&parsed)
+                        .map_err(RpcFail::internal)?;
+                } else {
+                    let _ = self.vault.ensure_key(true).map_err(RpcFail::internal)?;
+                }
+
+                let prev_cfg = self.sync.load_config().ok().flatten().unwrap_or_default();
+                let backend = str_field(&p, "backend", &prev_cfg.backend);
+                if !matches!(backend.as_str(), "folder" | "git" | "webdav" | "s3" | "mesh") {
+                    return Err(RpcFail::usage(format!(
+                        "不支持的同步后端 `{backend}` (可选: folder, git, webdav, s3, mesh)"
+                    )));
+                }
+                let target = str_field(&p, "target", &prev_cfg.target);
+                if target.trim().is_empty() && backend != "mesh" {
+                    return Err(RpcFail::usage("同步配置缺少 target (目录路径 / Git 地址 / URL)"));
+                }
+
+                let cookie_domains: Vec<String> = p
+                    .get("cookie_domains")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or(prev_cfg.cookie_domains);
+
+                let fallback_host = local_hostname();
+                let def_dev_name = if prev_cfg.device_name.is_empty() {
+                    fallback_host.as_str()
+                } else {
+                    prev_cfg.device_name.as_str()
+                };
+                let cfg = SyncConfig {
+                    enabled: p.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                    backend,
+                    target: if target.trim().is_empty() {
+                        "auto".to_string()
+                    } else {
+                        target.trim().to_string()
+                    },
+                    device_name: str_field(&p, "device_name", def_dev_name),
+                    sync_history: p
+                        .get("sync_history")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(prev_cfg.sync_history),
+                    sync_tabs: p
+                        .get("sync_tabs")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(prev_cfg.sync_tabs),
+                    sync_userscripts: p
+                        .get("sync_userscripts")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(prev_cfg.sync_userscripts),
+                    cookie_domains,
+                    auth_user: str_field(&p, "auth_user", &prev_cfg.auth_user),
+                    auth_secret: str_field(&p, "auth_secret", &prev_cfg.auth_secret),
+                    s3_region: str_field(&p, "s3_region", &prev_cfg.s3_region),
+                    git_branch: str_field(&p, "git_branch", &prev_cfg.git_branch),
+                };
+                self.sync.save_config(&cfg).map_err(RpcFail::internal)?;
+
+                let sync_immediately = p.get("sync_now").and_then(Value::as_bool).unwrap_or(true);
+                let sync_res = if sync_immediately && cfg.enabled {
+                    let gws: Vec<Arc<ManagedRemoteGateway>> =
+                        self.remotes.lock().await.values().cloned().collect();
+                    let us_dir = p
+                        .get("userscripts_dir")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(expand_tilde);
+                    let res = self
+                        .sync
+                        .sync_now(Some(gws), us_dir.as_deref())
+                        .await
+                        .map_err(RpcFail::internal)?;
+                    self.publish_event("sync.completed", res.clone(), None).await;
+                    Some(res)
+                } else {
+                    None
+                };
+
+                let sync_key_out = if !is_join {
+                    self.vault.export_sync_key_string().ok()
+                } else {
+                    None
+                };
+                let st = self.sync.status().map_err(RpcFail::internal)?;
+                Ok(json!({
+                    "ok": true,
+                    "mode": if is_join { "joined" } else { "setup" },
+                    "sync_key": sync_key_out,
+                    "status": st,
+                    "sync_result": sync_res,
+                }))
+            }
+
+            "sync.configure" => {
+                let mut cfg = self.sync.load_config().ok().flatten().unwrap_or_default();
+                if let Some(en) = p.get("enabled").and_then(Value::as_bool) {
+                    cfg.enabled = en;
+                }
+                if let Some(dn) = p.get("device_name").and_then(Value::as_str) {
+                    if !dn.trim().is_empty() {
+                        cfg.device_name = dn.trim().to_string();
+                    }
+                }
+                if let Some(sh) = p.get("sync_history").and_then(Value::as_bool) {
+                    cfg.sync_history = sh;
+                }
+                if let Some(st) = p.get("sync_tabs").and_then(Value::as_bool) {
+                    cfg.sync_tabs = st;
+                }
+                if let Some(su) = p.get("sync_userscripts").and_then(Value::as_bool) {
+                    cfg.sync_userscripts = su;
+                }
+                if let Some(arr) = p.get("cookie_domains").and_then(Value::as_array) {
+                    cfg.cookie_domains = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+                self.sync.save_config(&cfg).map_err(RpcFail::internal)?;
+                self.sync.status().map_err(RpcFail::internal)
+            }
+
+            "sync.now" => {
+                let gws: Vec<Arc<ManagedRemoteGateway>> =
+                    self.remotes.lock().await.values().cloned().collect();
+                let us_dir = p
+                    .get("userscripts_dir")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(expand_tilde);
+                let res = self
+                    .sync
+                    .sync_now(Some(gws), us_dir.as_deref())
+                    .await
+                    .map_err(RpcFail::internal)?;
+                self.publish_event("sync.completed", res.clone(), None).await;
+                Ok(res)
+            }
+
+            "sync.send_tab" => {
+                let target = str_field(&p, "target_device", "*");
+                let url = str_field(&p, "url", "");
+                let title = str_field(&p, "title", "");
+                let queued = self
+                    .sync
+                    .queue_send_tab(&target, &url, &title)
+                    .map_err(RpcFail::usage)?;
+                if p.get("sync_now").and_then(Value::as_bool).unwrap_or(true) {
+                    let gws: Vec<Arc<ManagedRemoteGateway>> =
+                        self.remotes.lock().await.values().cloned().collect();
+                    if let Ok(sr) = self.sync.sync_now(Some(gws), None).await {
+                        self.publish_event("sync.completed", sr, None).await;
+                    }
+                }
+                Ok(queued)
+            }
+
+            "sync.forget_domain" => {
+                let dom = str_field(&p, "domain", "");
+                self.sync
+                    .record_forget_domain(&dom)
+                    .map_err(RpcFail::internal)?;
+                Ok(json!({ "ok": true, "domain": dom }))
+            }
+
+            "sync.relay_put" => {
+                let acct = str_field(&p, "account_id", "");
+                let dev = str_field(&p, "device_id", "");
+                let hex = str_field(&p, "bundle_hex", "");
+                handle_blind_relay_put(&self.db.store_dir(), &acct, &dev, &hex)
+                    .map_err(RpcFail::usage)
+            }
+
+            "sync.relay_list" => {
+                let acct = str_field(&p, "account_id", "");
+                handle_blind_relay_list(&self.db.store_dir(), &acct).map_err(RpcFail::usage)
+            }
+
+            "sync.relay_get" => {
+                let acct = str_field(&p, "account_id", "");
+                let dev = str_field(&p, "device_id", "");
+                handle_blind_relay_get(&self.db.store_dir(), &acct, &dev).map_err(RpcFail::usage)
             }
 
             _ => Err(RpcFail::new(

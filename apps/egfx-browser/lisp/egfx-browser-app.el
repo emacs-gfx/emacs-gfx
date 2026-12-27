@@ -2289,6 +2289,11 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
      (lambda ()
        (egfx-browser--call egfx-browser--canvas 'file-chooser-respond req-id nil)))))
 
+(declare-function egfx-browser--pw-on-page-loaded "egfx-browser-passwords"
+                  (&optional buffer))
+(declare-function egfx-browser--pw-refresh-match-count-async "egfx-browser-passwords"
+                  (buf))
+
 (defun egfx-browser--handle-web-message (msg)
   "Dispatch a JS `web-message' string MSG in the current browser buffer."
   (cond
@@ -2602,6 +2607,8 @@ Edge WebView2 reports `data:text/html;charset=utf-8;base64,...' during
                          (plist-put (car egfx-browser--tab-history) :url u)))
                    (egfx-browser--record-navigation u egfx-browser--title))))))
            (when (and loading (not was-loading))
+             (when (boundp 'egfx-browser--pw-form-info)
+               (setq egfx-browser--pw-form-info nil))
              (setq egfx-browser--clip-engine-ready nil
                    egfx-browser--io-bus-ready nil))
            (when (and (not loading)
@@ -2634,6 +2641,8 @@ Edge WebView2 reports `data:text/html;charset=utf-8;base64,...' during
                       (not in-doc-spa-p)
                       (or was-loading url-changed))
              (egfx-browser--enhance-sync-buffer (current-buffer) t)
+             (when (fboundp 'egfx-browser--pw-on-page-loaded)
+               (egfx-browser--pw-on-page-loaded (current-buffer)))
              (let ((hydrating
                     (egfx-browser--import-maybe-hydrate-origin
                      (current-buffer) egfx-browser--url)))
@@ -2649,6 +2658,12 @@ Edge WebView2 reports `data:text/html;charset=utf-8;base64,...' during
                   (current-buffer)))
                (unless hydrating
                  (egfx-browser--schedule-remote-cookie-push (current-buffer)))))
+           (when (and (not loading) egfx-browser--canvas
+                      (not egfx-browser--error-page-active)
+                      in-doc-spa-p
+                      url-changed
+                      (fboundp 'egfx-browser--pw-refresh-match-count-async))
+             (egfx-browser--pw-refresh-match-count-async (current-buffer)))
            (when (and (not loading) egfx-browser--canvas
                       (not egfx-browser--error-page-active)
                       (if in-doc-spa-p
@@ -2856,6 +2871,9 @@ Edge WebView2 reports `data:text/html;charset=utf-8;base64,...' during
 (declare-function egfx-browser-group-menu "egfx-browser-menu" ())
 (declare-function egfx-browser-session-menu "egfx-browser-menu" ())
 (declare-function egfx-browser-privacy-menu "egfx-browser-menu" ())
+(declare-function egfx-browser-password-fill "egfx-browser-passwords" (&optional choose))
+(declare-function egfx-browser--pw-install-buffer-hooks "egfx-browser-passwords" ())
+(declare-function egfx-browser--sync-ensure-periodic-timer "egfx-browser-sync" ())
 (declare-function egfx-browser-tools-menu "egfx-browser-menu" ())
 (declare-function egfx-browser--on-first-tab-opened "egfx-browser-tabs" (buf))
 (declare-function egfx-browser--session-toast-close "egfx-browser-popup" ())
@@ -3032,6 +3050,7 @@ reserved for native focus release and cannot be bound here."
     (define-key map (kbd "C-c C-l") #'egfx-browser-org-store-link)
     (define-key map (kbd "<f12>") #'egfx-browser-devtools)
     (define-key map (kbd "w") #'egfx-browser-copy-url)
+    (define-key map (kbd "C-c C-p") #'egfx-browser-password-fill)
     (define-key map [remap kill-ring-save] #'egfx-browser-copy-selection)
     (define-key map (kbd "&") #'egfx-browser-open-external)
     (define-key map (kbd "|") #'egfx-browser-split-toggle)
@@ -3212,6 +3231,7 @@ reserved for native focus release and cannot be bound here."
     (define-key map (kbd "C-c C-o") #'egfx-browser-clip-org)
     (define-key map (kbd "C-c C-l") #'egfx-browser-org-store-link)
     (define-key map (kbd "<f12>") #'egfx-browser-devtools)
+    (define-key map (kbd "C-c C-p") #'egfx-browser-password-fill)
     (define-key map [remap kill-ring-save] #'egfx-browser-copy-selection)
     (define-key map (kbd "&") #'egfx-browser-open-external)
     (define-key map (kbd "|") #'egfx-browser-split-toggle)
@@ -4333,6 +4353,10 @@ raw-key passthrough."
   (add-hook 'after-change-major-mode-hook #'egfx-browser--disable-modal 95 t)
   (add-hook 'after-change-major-mode-hook #'egfx-browser--enforce-no-cursor 95 t)
   (add-hook 'pre-redisplay-functions #'egfx-browser--enforce-no-cursor nil t)
+  (when (fboundp 'egfx-browser--pw-install-buffer-hooks)
+    (egfx-browser--pw-install-buffer-hooks))
+  (when (fboundp 'egfx-browser--sync-ensure-periodic-timer)
+    (egfx-browser--sync-ensure-periodic-timer))
   (setq-local truncate-lines t)
   (setq-local egfx-browser--show-header-line (and egfx-browser-show-chrome t))
   (setq-local header-line-format
@@ -5428,6 +5452,8 @@ assets, and OTHER-WINDOW displays in another window."
             egfx-browser--find-found nil
             egfx-browser--find-index 0
             egfx-browser--find-count 0)
+      (when (boundp 'egfx-browser--pw-form-info)
+        (setq egfx-browser--pw-form-info nil))
       (egfx-browser--update-buffer-name)
       (when (and egfx-browser--pending-load (get-buffer-window (current-buffer)))
         (egfx-browser--mount-in-window (current-buffer)

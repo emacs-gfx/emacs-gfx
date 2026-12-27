@@ -53,6 +53,8 @@
 (declare-function egfx-browser--enhance-sync-all "egfx-browser-enhance" (&optional apply-live force))
 (declare-function egfx-browser--enhance-sync-origin "egfx-browser-enhance"
                   (origin profile-dir &optional skip-buffer force))
+(declare-function egfx-browser--store-record-forget-tombstone "egfx-browser-store" (domain))
+(declare-function egfx-browser--sync-schedule-debounced "egfx-browser-sync" (&optional delay))
 (declare-function egfx-browser--history-refresh-buffer "egfx-browser-library" ())
 (declare-function egfx-browser--client-remote-entry-for "egfx-browser-client"
                   (&optional profile session-id))
@@ -1116,6 +1118,9 @@ Returns a summary plist."
          (cleared-origins (egfx-browser--store-site-reset-domain dom))
          (ab-n (egfx-browser--adblock-site-reset-domain dom pdir))
          (ov-n (length cleared-origins)))
+    (egfx-browser--store-record-forget-tombstone dom)
+    (when (fboundp 'egfx-browser--sync-schedule-debounced)
+      (egfx-browser--sync-schedule-debounced 4.0))
     (when (fboundp 'egfx-browser--history-refresh-buffer)
       (egfx-browser--history-refresh-buffer))
     ;; Live-sync zoom, dark mode, and fonts on open tabs matching DOMAIN.

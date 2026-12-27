@@ -214,7 +214,7 @@ Honors `egfx-browser-chrome-layout' and dynamic bindings of obsolete
   "Return effective UI scale factor for `egfx-browser' on FRAME.
 Delegates to EGAF's `egaf-scale' composed with `egfx-browser-ui-scale'."
   (egaf-scale frame (and (boundp 'egfx-browser-ui-scale)
-                         egfx-browser-ui-scale)))
+                            egfx-browser-ui-scale)))
 
 (defun egfx-browser--frame-char-w (&optional frame)
   "Return character column width in FRAME coordinate pixels."
@@ -735,6 +735,17 @@ Parses 6-digit hex literals directly so daemon/TTY/batch frames never quantize
         (egfx-browser--color-hex raw (if dark-p dark-default light-default))
       (if dark-p dark-default light-default))))
 
+(defun egfx-browser--pick-accent-color (raw dark-p dark-default light-default)
+  "Return UI accent `#rrggbb' for RAW, rejecting yellow/green/teal syntax hues."
+  (let* ((cand (egfx-browser--pick-semantic-color raw dark-p dark-default light-default))
+         (rgb (egfx-browser--parse-rgb cand))
+         (hsl (and rgb (color-rgb-to-hsl (nth 0 rgb) (nth 1 rgb) (nth 2 rgb))))
+         (h (and hsl (nth 0 hsl)))
+         (s (and hsl (nth 1 hsl))))
+    (if (or (not hsl) (< s 0.18) (and (>= h 0.105) (<= h 0.536)))
+        (if dark-p dark-default light-default)
+      cand)))
+
 (defun egfx-browser--header-metrics ()
   "Return derived pixel metrics plist for the top `header-line' toolbar.
 Honors `egfx-browser-topbar-height' as a single source of truth so buttons,
@@ -792,7 +803,7 @@ render with crisp contrast across all themes."
          (fixed-chrome-p (memq mode '(chrome light dark)))
          (raw-acc (unless fixed-chrome-p
                     (or (face-foreground 'link frame t)
-                        (face-foreground 'font-lock-keyword-face frame t))))
+                        (face-foreground 'button frame t))))
          (raw-warn (unless fixed-chrome-p (face-foreground 'warning frame t)))
          (raw-ok   (unless fixed-chrome-p (face-foreground 'success frame t)))
          (raw-err  (unless fixed-chrome-p (face-foreground 'error frame t)))
@@ -848,7 +859,7 @@ render with crisp contrast across all themes."
                              ((and dark-p fgl (< fgl 0.72))
                               (egfx-browser--color-blend fg0 "#f1f3f4" 0.45))
                              (t fg0)))
-                      (acc  (egfx-browser--pick-semantic-color raw-acc  dark-p "#60a5fa" "#2563eb"))
+                      (acc  (egfx-browser--pick-accent-color raw-acc dark-p "#60a5fa" "#2563eb"))
                       (warn (egfx-browser--pick-semantic-color raw-warn dark-p "#fbbf24" "#d97706"))
                       (ok   (egfx-browser--pick-semantic-color raw-ok   dark-p "#4ade80" "#15803d"))
                       (err  (egfx-browser--pick-semantic-color raw-err  dark-p "#f87171" "#dc2626"))

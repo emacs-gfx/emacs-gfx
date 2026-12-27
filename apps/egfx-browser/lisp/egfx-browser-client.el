@@ -43,6 +43,9 @@
 (declare-function egfx-browser--session-toast-active-p "egfx-browser-popup" ())
 (declare-function egfx-browser--on-remote-ports-changed "egfx-browser-app" (rem added))
 (declare-function egfx-browser--downloads-record-remote "egfx-browser-downloads" (data))
+(declare-function egfx-browser--sync-apply-result "egfx-browser-sync" (res &optional interactive-p))
+(declare-function egfx-browser--pw-refresh-manager-buffer "egfx-browser-passwords" ())
+(declare-function egfx-browser--pw-refresh-match-count-async "egfx-browser-passwords" (buf))
 (declare-function egfx-native-find-module "egfx" (package &optional explicit-file root-dir))
 (declare-function egfx-install-native "egfx" (package &optional force expected-sha256))
 (declare-function egfx-native-cache-dir "egfx" ())
@@ -89,7 +92,7 @@
 
 (defconst egfx-browser--client-rust-base-capabilities
   '("sessions" "tabs" "remote" "proc" "memory" "watch" "syscall"
-    "eye" "show" "pty" "vfs" "inbox" "route")
+    "eye" "show" "pty" "vfs" "inbox" "route" "vault" "sync")
   "Base capabilities provided by the native Rust `egfx-meshd' kernel.")
 
 (defconst egfx-browser--client-fallback-base-capabilities
@@ -821,6 +824,17 @@ Signals `egfx-browser-error' on failure or timeout."
       ("remote.storage"
        (when (fboundp 'egfx-browser--apply-remote-storage-event)
          (egfx-browser--apply-remote-storage-event data)))
+      ("sync.completed"
+       (when (fboundp 'egfx-browser--sync-apply-result)
+         (egfx-browser--sync-apply-result data nil)))
+      ("vault.changed"
+       (when (fboundp 'egfx-browser--pw-refresh-manager-buffer)
+         (egfx-browser--pw-refresh-manager-buffer))
+       (when (and (fboundp 'egfx-browser--all-buffers)
+                  (fboundp 'egfx-browser--pw-refresh-match-count-async))
+         (dolist (b (egfx-browser--all-buffers))
+           (when (buffer-live-p b)
+             (egfx-browser--pw-refresh-match-count-async b)))))
       ("watch.fired"
        (let ((wid (or (alist-get 'watch_id data) ""))
              (url (or (alist-get 'url data) ""))

@@ -709,8 +709,8 @@ def check_js_manifest_parity(root: Path) -> List[str]:
         browser_root / "server",
         root / "packages/egfx-mesh/kernel/src",
     ]
-    hardcoded_ver_re = re.compile(r"__egfx(?:ClipEngine|IoBus|Caret)\.version\s*!==\s*\d+")
-    hardcoded_sent_re = re.compile(r"__EGFX_NEED_(?:CLIP_ENGINE|IO_BUS|CARET)__")
+    hardcoded_ver_re = re.compile(r"__egfx(?:ClipEngine|IoBus|Caret|Autofill)\.version\s*!==\s*\d+")
+    hardcoded_sent_re = re.compile(r"__EGFX_NEED_(?:CLIP_ENGINE|IO_BUS|CARET|AUTOFILL)__")
     for sdir in scan_dirs:
         if not sdir.is_dir():
             continue

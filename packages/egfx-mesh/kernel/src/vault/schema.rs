@@ -1782,7 +1782,95 @@ fn init_connection_schema(conn: &Connection) -> rusqlite::Result<()> {
            PRIMARY KEY (session_id, origin, key)
          );
          CREATE INDEX IF NOT EXISTS idx_vault_storage_sid_orig
-           ON vault_storage(session_id, origin);",
+           ON vault_storage(session_id, origin);
+
+         -- L0 AEAD Credential Vault & Per-Device Lock-Free Sync Tables
+         CREATE TABLE IF NOT EXISTS vault_credentials (
+           cred_id TEXT PRIMARY KEY,
+           origin TEXT NOT NULL,
+           host TEXT NOT NULL,
+           username TEXT NOT NULL DEFAULT '',
+           secret_blob BLOB NOT NULL,
+           has_totp INTEGER NOT NULL DEFAULT 0,
+           created_at REAL NOT NULL,
+           updated_at REAL NOT NULL,
+           last_used_at REAL NOT NULL DEFAULT 0.0,
+           deleted_at REAL NOT NULL DEFAULT 0.0,
+           device_id TEXT NOT NULL DEFAULT ''
+         );
+         CREATE INDEX IF NOT EXISTS idx_vault_creds_origin
+           ON vault_credentials(origin);
+         CREATE INDEX IF NOT EXISTS idx_vault_creds_host
+           ON vault_credentials(host);
+
+         CREATE TABLE IF NOT EXISTS vault_never_save (
+           origin TEXT PRIMARY KEY,
+           updated_at REAL NOT NULL,
+           deleted_at REAL NOT NULL DEFAULT 0.0,
+           device_id TEXT NOT NULL DEFAULT ''
+         );
+
+         CREATE TABLE IF NOT EXISTS sync_bookmark_tombstones (
+           url TEXT PRIMARY KEY,
+           deleted_at REAL NOT NULL
+         );
+         CREATE TRIGGER IF NOT EXISTS trg_bookmarks_after_delete
+         AFTER DELETE ON bookmarks
+         BEGIN
+           INSERT OR REPLACE INTO sync_bookmark_tombstones (url, deleted_at)
+           VALUES (OLD.url, CAST((julianday('now') - 2440587.5) * 86400.0 AS REAL));
+         END;
+         CREATE TRIGGER IF NOT EXISTS trg_bookmarks_after_insert
+         AFTER INSERT ON bookmarks
+         BEGIN
+           DELETE FROM sync_bookmark_tombstones WHERE url = NEW.url;
+         END;
+
+         CREATE TABLE IF NOT EXISTS sync_site_pref_tombstones (
+           origin TEXT PRIMARY KEY,
+           deleted_at REAL NOT NULL
+         );
+         CREATE TRIGGER IF NOT EXISTS trg_site_prefs_after_delete
+         AFTER DELETE ON site_prefs
+         BEGIN
+           INSERT OR REPLACE INTO sync_site_pref_tombstones (origin, deleted_at)
+           VALUES (OLD.origin, CAST((julianday('now') - 2440587.5) * 86400.0 AS REAL));
+         END;
+         CREATE TRIGGER IF NOT EXISTS trg_site_prefs_after_insert
+         AFTER INSERT ON site_prefs
+         BEGIN
+           DELETE FROM sync_site_pref_tombstones WHERE origin = NEW.origin;
+         END;
+
+         CREATE TABLE IF NOT EXISTS sync_forget_tombstones (
+           domain TEXT PRIMARY KEY,
+           deleted_at REAL NOT NULL,
+           device_id TEXT NOT NULL DEFAULT ''
+         );
+
+         CREATE TABLE IF NOT EXISTS sync_history_vectors (
+           url TEXT PRIMARY KEY,
+           vector_json TEXT NOT NULL DEFAULT '{}'
+         );
+
+         CREATE TABLE IF NOT EXISTS sync_peer_devices (
+           device_id TEXT PRIMARY KEY,
+           device_name TEXT NOT NULL DEFAULT '',
+           platform TEXT NOT NULL DEFAULT '',
+           last_seq INTEGER NOT NULL DEFAULT 0,
+           last_seen_at REAL NOT NULL DEFAULT 0.0,
+           open_tabs_json TEXT NOT NULL DEFAULT '[]'
+         );
+
+         CREATE TABLE IF NOT EXISTS sync_tab_inbox (
+           item_id TEXT PRIMARY KEY,
+           target_device TEXT NOT NULL DEFAULT '*',
+           from_device TEXT NOT NULL DEFAULT '',
+           url TEXT NOT NULL,
+           title TEXT NOT NULL DEFAULT '',
+           created_at REAL NOT NULL,
+           consumed_at REAL NOT NULL DEFAULT 0.0
+         );",
     )?;
     conn.execute(
         "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",

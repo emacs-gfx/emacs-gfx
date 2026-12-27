@@ -16,7 +16,7 @@ pub const BROKER_PROTOCOL_REV: i64 = 14;
 
 pub const KERNEL_BASE_CAPABILITIES: &[&str] = &[
     "sessions", "tabs", "remote", "proc", "memory", "watch", "syscall", "eye", "show", "pty",
-    "vfs", "inbox", "route",
+    "vfs", "inbox", "route", "vault", "sync",
 ];
 
 pub fn kernel_capabilities(worker_available: bool) -> Vec<&'static str> {
