@@ -83,7 +83,7 @@ Build prerequisites:
 Run `M-x egfx-browser-doctor` to inspect native module, engine, SQLite, and capability readiness.
 
 - Profiles & SQLite history/bookmarks: `~/.emacs.d/egfx-browser/profile/` (`egfx-browser-profile-directory`)
-- Downloads: `~/Downloads/` (`egfx-browser-download-directory`)
+- Downloads: `~/Downloads/` (`egfx-browser-download-directory`, opened with OS default app via `egfx-browser-download-open-action`)
 - UserScripts & UserStyles: `~/.emacs.d/egfx-browser/userscripts/` (`egfx-browser-userscripts-directory`)
 - Prebuilt native modules: `~/.cache/emacs-gfx/native/`
 - Custom external browser paths (portable / Scoop installs for cookie & bookmark import):
@@ -95,7 +95,7 @@ Run `M-x egfx-browser-doctor` to inspect native module, engine, SQLite, and capa
   ```elisp
   ;; Global EGAF UI scale (applies to egfx-browser chrome, Omni-Switcher,
   ;; Command Palette, egaf-ncm, egaf-monitor, and all EGAF popups):
-  (setopt egaf-ui-scale 'auto                          ; 'auto (OS DPI & font), multiplier (e.g. 1.25), or '(:fixed . 1.2)
+  (setopt egaf-scale 'auto                          ; 'auto (OS DPI & font), multiplier (e.g. 1.25), or '(:fixed . 1.2)
           egfx-browser-ui-scale 'inherit               ; 'inherit (default), 'auto, multiplier, or '(:fixed . N)
           egfx-browser-chrome-layout 'topbar           ; 'topbar, 'classic, 'sidebar, or 'minimal
           egfx-browser-show-mode-line t                ; t keeps Emacs mode-line visible (auto-hides in <f11>/HTML5 fullscreen; nil hides on EGAF windows)

@@ -149,7 +149,11 @@
 (declare-function egfx-browser--downloads-active-summary "egfx-browser-downloads" ())
 (declare-function egfx-browser--downloads-progress-text "egfx-browser-downloads" (rec))
 (declare-function egfx-browser--downloads-tramp-or-local-path "egfx-browser-downloads" (rec))
-(declare-function egfx-browser--download-open-record "egfx-browser-downloads" (rec))
+(declare-function egfx-browser--download-in-progress-p "egfx-browser-downloads" (rec))
+(declare-function egfx-browser--download-reveal-label "egfx-browser-downloads" (&optional rec))
+(declare-function egfx-browser--download-reveal-short-noun "egfx-browser-downloads" ())
+(declare-function egfx-browser--download-open-record "egfx-browser-downloads" (rec &optional action))
+(declare-function egfx-browser--download-reveal-record "egfx-browser-downloads" (rec))
 (declare-function egfx-browser--download-dired-record "egfx-browser-downloads" (rec))
 (declare-function egfx-browser-bookmarks "egfx-browser-library" (&optional full-buffer))
 (declare-function egfx-browser-history "egfx-browser-library" (&optional full-buffer))
@@ -5404,11 +5408,11 @@ SCOPE is `all', `tabs', `bookmarks', `history', `downloads', or `memory'."
                               :url u
                               :badge "History")
                         items))))))
-        ;; 4. Downloads
+        ;; 4. Downloads (preserve newest-first order when pushing onto `items')
         (when (or (eq scope 'downloads)
                   (and (eq scope 'all) (not (string-empty-p q))))
-          (dolist (dl (and (fboundp 'egfx-browser-download-list)
-                           (ignore-errors (egfx-browser-download-list))))
+          (dolist (dl (nreverse (and (fboundp 'egfx-browser-download-list)
+                                     (ignore-errors (egfx-browser-download-list)))))
             (let* ((fname (or (plist-get dl :filename)
                               (and (stringp (plist-get dl :path))
                                    (file-name-nondirectory (plist-get dl :path)))
@@ -5427,7 +5431,10 @@ SCOPE is `all', `tabs', `bookmarks', `history', `downloads', or `memory'."
                    (sc (egfx-browser--popover-fuzzy-score q hay)))
               (when sc
                 (push (list :kind 'download
-                            :score (+ sc (if (eq state 'started) 30 12))
+                            :score (+ sc (if (and (fboundp 'egfx-browser--download-in-progress-p)
+                                                  (egfx-browser--download-in-progress-p dl))
+                                             30
+                                           12))
                             :download dl
                             :download-id (plist-get dl :id)
                             :path dpath
@@ -5479,41 +5486,56 @@ SCOPE is `all', `tabs', `bookmarks', `history', `downloads', or `memory'."
            (idx (or (egaf-untracked (egaf-get app :selected-idx 0)) 0)))
       (and cands (>= idx 0) (nth (min (1- (length cands)) idx) cands)))))
 
-(defun egfx-browser--omni-activate-item (item &optional in-split)
-  "Execute primary action (or Split View when IN-SPLIT) for Browser Hub ITEM."
+(defun egfx-browser--omni-activate-item (item &optional in-split in-emacs)
+  "Execute primary action (or Split View / Reveal when IN-SPLIT) for Hub ITEM.
+When IN-EMACS is non-nil on a download item, opens directly in Emacs."
   (when item
-    (let ((kind (plist-get item :kind))
-          (buf (plist-get item :buffer))
-          (url (plist-get item :url))
-          (fld (plist-get item :folder))
-          (dpath (plist-get item :path))
-          (in-cur (and (egaf-live-p egfx-browser--omni-app)
-                       (egaf-untracked
-                        (egaf-get egfx-browser--omni-app :in-current-tab)))))
-      (egfx-browser--omni-close)
-      (egfx-browser--shell-call-in-browser
-       (lambda ()
-         (cond
-          ((eq kind 'download)
+    (let* ((kind (plist-get item :kind))
+           (buf (plist-get item :buffer))
+           (url (plist-get item :url))
+           (fld (plist-get item :folder))
+           (dpath (plist-get item :path))
+           (dl (or (plist-get item :download)
+                   (and (eq kind 'download)
+                        (list :path dpath :url url :filename (plist-get item :title)
+                              :state 'completed))))
+           (in-cur (and (egaf-live-p egfx-browser--omni-app)
+                        (egaf-untracked
+                         (egaf-get egfx-browser--omni-app :in-current-tab)))))
+      (if (and (eq kind 'download)
+               (not in-split)
+               (fboundp 'egfx-browser--download-in-progress-p)
+               (egfx-browser--download-in-progress-p dl))
+          (egfx-browser--notify "Download is still in progress: %s"
+                                (or (plist-get item :title) "download"))
+        (egfx-browser--omni-close)
+        (egfx-browser--shell-call-in-browser
+         (lambda ()
            (cond
-            ((and (stringp dpath) (not (string-empty-p dpath)) (file-exists-p dpath))
-             (find-file dpath))
+            ((eq kind 'download)
+             (cond
+              (in-split
+               (egfx-browser--download-reveal-record dl))
+              (in-emacs
+               (egfx-browser--download-open-record dl 'emacs))
+              ((and (stringp dpath) (not (string-empty-p dpath)))
+               (egfx-browser--download-open-record dl))
+              ((and (stringp url) (not (string-empty-p url)))
+               (if in-cur (egfx-browser-goto url) (egfx-browser-open url)))))
+            (in-split
+             (cond
+              ((and (bufferp buf) (buffer-live-p buf))
+               (egfx-browser-split-view buf))
+              ((and (stringp url) (not (string-empty-p url)))
+               (egfx-browser-split-view url))))
+            ((and (memq kind '(tab earlier)) (buffer-live-p buf))
+             (egfx-browser--switch-browser-window-to buf))
+            ((eq kind 'folder)
+             (egfx-browser-bookmark-open-folder-as-group fld))
             ((and (stringp url) (not (string-empty-p url)))
-             (if in-cur (egfx-browser-goto url) (egfx-browser-open url)))))
-          (in-split
-           (cond
-            ((and (bufferp buf) (buffer-live-p buf))
-             (egfx-browser-split-view buf))
-            ((and (stringp url) (not (string-empty-p url)))
-             (egfx-browser-split-view url))))
-          ((and (memq kind '(tab earlier)) (buffer-live-p buf))
-           (egfx-browser--switch-browser-window-to buf))
-          ((eq kind 'folder)
-           (egfx-browser-bookmark-open-folder-as-group fld))
-          ((and (stringp url) (not (string-empty-p url)))
-           (if in-cur
-               (egfx-browser-goto url)
-             (egfx-browser-open url)))))))))
+             (if in-cur
+                 (egfx-browser-goto url)
+               (egfx-browser-open url))))))))))
 
 (defun egfx-browser--omni-copy-item (item)
   "Copy URL or file path of Browser Hub ITEM to the kill ring."
@@ -5609,7 +5631,7 @@ SCOPE is `all', `tabs', `bookmarks', `history', `downloads', or `memory'."
             (in-cur (egfx-browser-goto q))
             (t (egfx-browser-open q))))))))))
 
-(defun egfx-browser--omni-render (app st _vw _vh)
+(defun egfx-browser--omni-render (app st _vw vh)
   "Render unified 6-section two-pane EGAF Browser Hub with direct in-card input."
   (let* ((_rev (egaf-get app :rev 0))
          (base-px (float (or (egaf-style-get st :shell-base-px) 13.5)))
@@ -5813,6 +5835,7 @@ SCOPE is `all', `tabs', `bookmarks', `history', `downloads', or `memory'."
           (if (null sel-item)
               (egaf-spacer)
             (let ((thumb (plist-get sel-item :thumb))
+                  (preview-h (max 72.0 (min 140.0 (- (float (or vh 496.0)) 280.0))))
                   (ttl (or (plist-get sel-item :title) ""))
                   (sub (or (plist-get sel-item :subtitle) ""))
                   (iurl (or (plist-get sel-item :url) ""))
@@ -5820,10 +5843,10 @@ SCOPE is `all', `tabs', `bookmarks', `history', `downloads', or `memory'."
                   (snip (plist-get sel-item :snippet)))
               (list
                (if (and (stringp thumb) (file-readable-p thumb))
-                   (egaf-box :width 'fill :height 140.0 :radius 6.0 :overflow 'hidden
+                   (egaf-box :width 'fill :height preview-h :radius 6.0 :overflow 'hidden
                              :bg surf2 :border (list 1.0 bdr-sub)
-                     (egaf-image thumb :width 244.0 :height 140.0 :radius 6.0))
-                 (egaf-vstack :width 'fill :height 140.0 :radius 6.0
+                     (egaf-image thumb :width 244.0 :height preview-h :radius 6.0))
+                 (egaf-vstack :width 'fill :height preview-h :radius 6.0
                               :align 'center :justify 'center :gap 8.0
                               :bg surf2 :border (list 1.0 bdr-sub)
                    (if (memq ikind '(folder download))
@@ -5841,7 +5864,7 @@ SCOPE is `all', `tabs', `bookmarks', `history', `downloads', or `memory'."
                      (egaf-text snip :size (- base-px 2.0) :color fg-sec
                                 :max-lines 3 :ellipsis t))))
                (egaf-spacer)
-               (egaf-vstack :width 'fill :gap 6.0
+               (egaf-vstack :width 'fill :gap 6.0 :flex-shrink 0.0
                  (egaf-hstack :width 'fill :gap 8.0
                    (egaf-box :id 'omni-btn-open :height 32.0 :flex 1.0 :radius 7.0
                              :align 'center :justify 'center :cursor 'pointer
@@ -5852,14 +5875,21 @@ SCOPE is `all', `tabs', `bookmarks', `history', `downloads', or `memory'."
                      (egaf-text (if (eq ikind 'folder) "Open Group" "Open")
                                 :size (- base-px 1.0) :weight 'semibold
                                 :color cta-fg :ellipsis nil))
-                   (unless (memq ikind '(folder download))
-                     (egaf-box :id 'omni-btn-split :height 32.0 :flex 1.0 :radius 7.0
+                   (unless (eq ikind 'folder)
+                     (egaf-box :id (if (eq ikind 'download) 'omni-btn-reveal 'omni-btn-split)
+                               :height 32.0 :flex 1.0 :radius 7.0
                                :align 'center :justify 'center :cursor 'pointer
                                :bg surf2 :border (list 1.0 bdr-sub)
                                :hover (list :bg hov-bg)
                                :on-click (lambda (_e)
                                            (egfx-browser--omni-activate-item sel-item t))
-                       (egaf-text "Split View" :size (- base-px 1.0) :weight 'semibold
+                       (egaf-text (if (eq ikind 'download)
+                                      (if (fboundp 'egfx-browser--download-reveal-label)
+                                          (egfx-browser--download-reveal-label
+                                           (plist-get sel-item :download))
+                                        "Show in Folder")
+                                    "Split View")
+                                  :size (- base-px 1.0) :weight 'semibold
                                   :color fg-sec :ellipsis nil))))
                  (unless (eq ikind 'folder)
                    (egaf-hstack :width 'fill :gap 8.0
@@ -5878,12 +5908,19 @@ SCOPE is `all', `tabs', `bookmarks', `history', `downloads', or `memory'."
                          (egaf-text (if (memq ikind '(tab earlier)) "Close (M-d)" "Delete (M-d)")
                                     :size (- base-px 2.0) :color fg-sec)))))))))))
       ;; Row 4: Bottom shortcut hint bar
-      (egaf-hstack :width 'fill :height 28.0 :padding '(0 12) :justify 'between :align 'center
+      (egaf-hstack :width 'fill :height 28.0 :padding '(0 12) :gap 10.0 :align 'center
                    :border-top (list 1.0 bdr-sub)
-        (egaf-text "Type to filter · ↑/↓ PgUp/PgDn · TAB Section · RET Open · C-j Split · M-w Copy · M-d Remove · ESC Close"
-                   :size (- base-px 2.5) :color fg-mut :ellipsis t)
+        (egaf-vstack :flex 1.0 :overflow 'hidden
+          (egaf-text (if (or (eq scope 'downloads)
+                             (eq (plist-get sel-item :kind) 'download))
+                         (format "Type to filter · ↑/↓ PgUp/PgDn · TAB Section · RET Open · C-j %s · M-e Buffer · M-w Copy · ESC Close"
+                                 (if (fboundp 'egfx-browser--download-reveal-short-noun)
+                                     (egfx-browser--download-reveal-short-noun)
+                                   "Folder"))
+                       "Type to filter · ↑/↓ PgUp/PgDn · TAB Section · RET Open · C-j Split · M-w Copy · M-d Remove · ESC Close")
+                     :size (- base-px 2.5) :color fg-mut :ellipsis t))
         (egaf-text (format "%d %s" n (if (= n 1) "item" "items"))
-                   :size (- base-px 2.0) :color fg-sec)))))
+                   :size (- base-px 2.0) :color fg-sec :flex-shrink 0.0 :ellipsis nil)))))
 
 (defvar egfx-browser--omni-emulation-map nil
   "Top-priority keymap active while the EGAF Browser Hub is open.")
@@ -5968,6 +6005,20 @@ SCOPE is `all', `tabs', `bookmarks', `history', `downloads', or `memory'."
     (define-key km (kbd "C-S-<tab>") (lambda () (interactive) (egfx-browser--omni-cycle-scope -1)))
     (define-key km (kbd "RET") (lambda () (interactive) (egfx-browser--omni-submit-current nil)))
     (define-key km (kbd "<return>") (lambda () (interactive) (egfx-browser--omni-submit-current nil)))
+    (define-key km (kbd "C-<return>")
+                (lambda ()
+                  (interactive)
+                  (let ((it (egfx-browser--omni-selected-item)))
+                    (if (eq (plist-get it :kind) 'download)
+                        (egfx-browser--omni-activate-item it nil t)
+                      (egfx-browser--omni-submit-current t)))))
+    (define-key km (kbd "M-<return>")
+                (lambda ()
+                  (interactive)
+                  (let ((it (egfx-browser--omni-selected-item)))
+                    (if (eq (plist-get it :kind) 'download)
+                        (egfx-browser--omni-activate-item it nil t)
+                      (egfx-browser--omni-submit-current t)))))
     (define-key km (kbd "C-j") (lambda () (interactive) (egfx-browser--omni-submit-current t)))
     (define-key km (kbd "M-o") (lambda () (interactive) (egfx-browser--omni-submit-current t)))
     (define-key km (kbd "M-w") (lambda () (interactive)
@@ -6682,10 +6733,16 @@ typing, arrows, PageUp/PageDown, TAB, RET, C-j, M-w/M-d/M-e, and ESC directly."
                        :bg surf2 :border (list 1.0 bdr-sub) :hover (list :bg hov)
                        :on-click (lambda (_e)
                                    (egfx-browser--toast-egaf-close)
-                                   (when (and rec (fboundp 'egfx-browser--download-dired-record))
+                                   (when rec
                                      (egfx-browser--shell-call-in-browser
-                                      (lambda () (egfx-browser--download-dired-record rec)))))
-               (egaf-text "Show in Folder" :size (- base-px 1.5) :color fg-sec))
+                                      (lambda ()
+                                        (if (fboundp 'egfx-browser--download-reveal-record)
+                                            (egfx-browser--download-reveal-record rec)
+                                          (egfx-browser--download-dired-record rec))))))
+               (egaf-text (if (fboundp 'egfx-browser--download-reveal-label)
+                              (egfx-browser--download-reveal-label rec)
+                            "Show in Folder")
+                          :size (- base-px 1.5) :color fg-sec))
              (egaf-box :id 'toast-btn-dl-list :height 28.0 :padding '(0 10) :radius 5.0
                        :align 'center :justify 'center :cursor 'pointer
                        :bg surf2 :border (list 1.0 bdr-sub) :hover (list :bg hov)

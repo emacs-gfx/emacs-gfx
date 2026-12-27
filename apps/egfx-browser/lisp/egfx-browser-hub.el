@@ -377,15 +377,24 @@ filtering so the card never flickers.")
     (`(add-bookmark)
      (when (window-live-p sw) (select-window sw))
      (call-interactively #'egfx-browser-bookmark-add))
-    (`(open-file . ,path)
-     (cond
-      ((or (not (stringp path)) (string-empty-p path))
-       (user-error "No downloaded file path available"))
-      ((not (file-exists-p path))
-       (user-error "Downloaded file no longer exists: %s" path))
-      (t
+    (`(open-file . ,target)
+     (let ((rec (if (listp target)
+                    target
+                  (list :path target :state 'completed))))
        (when (window-live-p sw) (select-window sw))
-       (find-file path))))
+       (egfx-browser--download-open-record rec)))
+    (`(open-emacs . ,target)
+     (let ((rec (if (listp target)
+                    target
+                  (list :path target :state 'completed))))
+       (when (window-live-p sw) (select-window sw))
+       (egfx-browser--download-open-record rec 'emacs)))
+    (`(reveal-file . ,target)
+     (let ((rec (if (listp target)
+                    target
+                  (list :path target :state 'completed))))
+       (when (window-live-p sw) (select-window sw))
+       (egfx-browser--download-reveal-record rec)))
     (`(open-dired . ,path)
      (let ((dir (and (stringp path) (file-name-directory path))))
        (unless (and dir (file-directory-p dir))
@@ -409,7 +418,7 @@ filtering so the card never flickers.")
       ('tabs      (cons 'switch-tab item))
       ('bookmarks (cons 'open-url (plist-get item :url)))
       ('history   (cons 'open-url (plist-get item :url)))
-      ('downloads (cons 'open-file (plist-get item :path))))))
+      ('downloads (cons 'open-file item)))))
 
 (defun egfx-browser--hub-secondary-action (section item)
   "Return secondary (`o' / `M-o') ACTION pair for ITEM in SECTION, or nil."
@@ -418,7 +427,7 @@ filtering so the card never flickers.")
       ('tabs      (cons 'switch-tab item))
       ('bookmarks (cons 'open-bg (plist-get item :url)))
       ('history   (cons 'open-bg (plist-get item :url)))
-      ('downloads (cons 'open-dired (plist-get item :path))))))
+      ('downloads (cons 'reveal-file item)))))
 
 (defun egfx-browser--hub-item-url (section item)
   "Extract URL string from ITEM in SECTION, or nil."
@@ -700,12 +709,12 @@ filtering so the card never flickers.")
         ('tabs      " ↑↓ move · TAB view · RET open · M-1..9 · M-d close · M-p pin")
         ('bookmarks " ↑↓ move · TAB view · RET open · M-o bg · M-d del · M-e full")
         ('history   " ↑↓ move · TAB view · RET open · M-o bg · M-d del · M-e full")
-        ('downloads " ↑↓ move · TAB view · RET file · M-o dir · M-d stop · M-e full"))
+        ('downloads " ↑↓ move · TAB view · RET open · M-o reveal · M-d stop · M-e full"))
     (pcase section
       ('tabs      " 1-9/jk RET · TAB view · / search · d close · x pin · t new")
       ('bookmarks " 1-9/jk RET · TAB view · / search · o bg · e edit · d del · E full")
       ('history   " 1-9/jk RET · TAB view · / search · o bg · w copy · d del · E full")
-      ('downloads " 1-9/jk RET · TAB · / search · o dir · d stop · C clear · E full"))))
+      ('downloads " 1-9/jk RET · TAB · / search · o reveal · e emacs · d stop · C clear · E full"))))
 
 (defun egfx-browser--popover-render (&optional refit)
   "Render the active Browser Hub view inside the floating child-frame buffer.
@@ -1288,11 +1297,17 @@ enabled, enters live minibuffer fuzzy search immediately."
               (define-key kmap (kbd "e")
                           (lambda ()
                             (interactive)
-                            (when (eq egfx-browser--hub-section 'bookmarks)
-                              (let ((bm (nth egfx-browser--popover-index
-                                             (egfx-browser--hub-visible-items 'bookmarks))))
-                                (when bm
-                                  (egfx-browser--hub-dispatch (cons 'edit-bookmark bm)))))))
+                            (pcase egfx-browser--hub-section
+                              ('bookmarks
+                               (let ((bm (nth egfx-browser--popover-index
+                                              (egfx-browser--hub-visible-items 'bookmarks))))
+                                 (when bm
+                                   (egfx-browser--hub-dispatch (cons 'edit-bookmark bm)))))
+                              ('downloads
+                               (let ((dl (nth egfx-browser--popover-index
+                                              (egfx-browser--hub-visible-items 'downloads))))
+                                 (when dl
+                                   (egfx-browser--hub-dispatch (cons 'open-emacs dl))))))))
               (define-key kmap (kbd "a")
                           (lambda ()
                             (interactive)

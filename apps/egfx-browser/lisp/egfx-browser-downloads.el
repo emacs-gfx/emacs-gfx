@@ -14,6 +14,7 @@
 (require 'dired)
 (require 'subr-x)
 (require 'tabulated-list)
+(require 'url-util)
 (require 'egfx-browser-backend)
 (require 'egfx-browser-store)
 (require 'egfx-browser-popup)
@@ -33,6 +34,36 @@
 
 (defconst egfx-browser--downloads-buffer-name "*Browser Downloads*"
   "Name of the interactive downloads manager buffer.")
+
+(defcustom egfx-browser-download-open-action 'system
+  "Default action when opening a downloaded file (`RET' or `Open' button).
+`system' opens local files with the OS default application (`open' on
+macOS, `xdg-open' on Linux/BSD, `w32-shell-execute' on Windows; remote
+TRAMP files fall back to `find-file').
+`smart' opens plain-text and source-code files in Emacs via `find-file'
+and hands binary, archive, installer, media, and document files to the
+OS default application.
+`reveal' reveals and highlights the file in the OS file manager (`Finder',
+`Explorer', or desktop file manager, falling back to `dired' remotely).
+`emacs' always opens the file in Emacs via `find-file'."
+  :type '(choice (const :tag "System default application" system)
+                 (const :tag "Smart (text/code in Emacs, binary via OS)" smart)
+                 (const :tag "Reveal in OS file manager" reveal)
+                 (const :tag "Always open in Emacs" emacs))
+  :group 'egfx-browser)
+
+(defconst egfx-browser--download-text-extensions
+  '("txt" "md" "markdown" "org" "rst" "adoc" "tex" "bib"
+    "csv" "tsv" "json" "jsonl" "ndjson" "yaml" "yml" "toml"
+    "ini" "cfg" "conf" "env" "xml" "svg" "html" "htm" "css" "scss" "less"
+    "js" "mjs" "cjs" "ts" "tsx" "jsx" "el" "lisp" "cl" "scm"
+    "py" "rb" "rs" "c" "h" "cc" "cpp" "hpp" "m" "mm" "go" "java" "kt" "swift"
+    "sh" "bash" "zsh" "fish" "ps1" "bat" "sql" "graphql" "patch" "diff" "log")
+  "Lowercase file extensions treated as Emacs-editable text in `smart' open.")
+
+(defconst egfx-browser--download-text-basenames
+  '("README" "LICENSE" "COPYING" "Makefile" "GNUmakefile" "Dockerfile" "CHANGELOG")
+  "Extensionless file basenames treated as Emacs-editable text in `smart' open.")
 
 (defvar egfx-browser--download-seq 0
   "Monotonic global ID counter for tracked downloads.")
@@ -329,7 +360,8 @@
 (defvar egfx-browser-downloads-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "RET") #'egfx-browser-download-open)
-    (define-key map (kbd "o") #'egfx-browser-download-open)
+    (define-key map (kbd "o") #'egfx-browser-download-reveal)
+    (define-key map (kbd "e") #'egfx-browser-download-open-emacs)
     (define-key map (kbd "j") #'next-line)
     (define-key map (kbd "k") #'previous-line)
     (define-key map (kbd "d") #'egfx-browser-download-dired)
@@ -404,19 +436,237 @@ Return non-nil when the cancel request was delivered."
            (stringp rpath) (not (string-empty-p rpath)))
       (format "/ssh:%s:%s" rhost rpath))
      ((and (stringp path)
-           (string-match "\\`\\([A-Za-z0-9._-]+\\):\\(/.*\\)\\'" path)
+           (string-match "\\`\\([A-Za-z0-9._-]\\{2,\\}\\):\\(/.*\\)\\'" path)
            (not (file-exists-p path)))
       (format "/ssh:%s:%s" (match-string 1 path) (match-string 2 path)))
      (t path))))
 
-(defun egfx-browser--download-open-record (rec)
-  "Open downloaded file for download record plist REC in Emacs."
+(defun egfx-browser--download-in-progress-p (rec)
+  "Return non-nil when download plist REC is still actively transferring."
+  (and rec (memq (plist-get rec :state) '(started progress in-progress)) t))
+
+(defun egfx-browser--download-text-file-p (path)
+  "Return non-nil when PATH looks like a plain-text or source-code file."
+  (when (and (stringp path) (not (string-empty-p path)))
+    (let* ((base (file-name-nondirectory path))
+           (ext (file-name-extension base)))
+      (if (and (stringp ext) (not (string-empty-p ext)))
+          (and (member (downcase ext) egfx-browser--download-text-extensions) t)
+        (and (member base egfx-browser--download-text-basenames) t)))))
+
+(defun egfx-browser--download-reveal-label (&optional rec)
+  "Return platform-appropriate reveal button label for download plist REC."
   (let ((path (and rec (egfx-browser--downloads-tramp-or-local-path rec))))
-    (unless (and (stringp path) (not (string-empty-p path)))
-      (user-error "No downloaded file path available"))
-    (when (and (not (file-remote-p path)) (not (file-exists-p path)))
-      (user-error "Downloaded file no longer exists: %s" path))
-    (find-file path)))
+    (cond
+     ((and (stringp path) (not (string-empty-p path)) (file-remote-p path))
+      "Show in Dired")
+     ((eq system-type 'darwin) "Show in Finder")
+     ((eq system-type 'windows-nt) "Show in Explorer")
+     (t "Show in Folder"))))
+
+(defun egfx-browser--download-reveal-short-noun ()
+  "Return short destination noun (`Finder', `Explorer', or `Folder') for hints."
+  (pcase system-type
+    ('darwin "Finder")
+    ('windows-nt "Explorer")
+    (_ "Folder")))
+
+(defun egfx-browser--os-desktop-available-p ()
+  "Return non-nil when an OS desktop launcher/file-manager is available."
+  (pcase system-type
+    ('darwin
+     (and (or (executable-find "open")
+              (file-executable-p "/usr/bin/open"))
+          t))
+    ('windows-nt t)
+    (_
+     (and (or (display-graphic-p)
+              (getenv "WAYLAND_DISPLAY")
+              (getenv "DISPLAY"))
+          (or (executable-find "xdg-open")
+              (executable-find "gio")
+              (executable-find "dbus-send")
+              (executable-find "gdbus"))
+          t))))
+
+(defun egfx-browser--os-file-uri (file)
+  "Encode local FILE path as a valid `file://' URI."
+  (let ((norm (if (and (not (eq system-type 'windows-nt))
+                       (string-prefix-p "/" file))
+                  file
+                (expand-file-name file))))
+    (concat "file://"
+            (if (string-prefix-p "/" norm) "" "/")
+            (mapconcat #'url-hexify-string (split-string norm "/") "/"))))
+
+(defun egfx-browser--os-win32-path (file)
+  "Normalize FILE into a native backslash-separated Windows path.
+GNU Emacs `convert-standard-filename' on `windows-nt' preserves forward
+slashes, which `explorer.exe /select,' rejects."
+  (replace-regexp-in-string
+   "/" "\\\\"
+   (convert-standard-filename file)))
+
+(defun egfx-browser--os-open-command (file)
+  "Build OS launch command spec for local expanded FILE, or nil."
+  (pcase system-type
+    ('darwin
+     (let ((prog (or (executable-find "open")
+                     (and (file-executable-p "/usr/bin/open") "/usr/bin/open"))))
+       (when prog (list prog file))))
+    ('windows-nt
+     (let ((win-path (egfx-browser--os-win32-path file)))
+       (if (fboundp 'w32-shell-execute)
+           (cons :w32-open win-path)
+         (list "explorer.exe" win-path))))
+    (_
+     (cond
+      ((executable-find "xdg-open")
+       (list (executable-find "xdg-open") file))
+      ((executable-find "gio")
+       (list (executable-find "gio") "open" file))))))
+
+(defun egfx-browser--os-reveal-command (file &optional exists-p)
+  "Build OS file-manager reveal command spec for local expanded FILE, or nil.
+When EXISTS-P is non-nil, highlights FILE itself; otherwise opens its folder."
+  (let ((dir (or (file-name-directory file) file)))
+    (pcase system-type
+      ('darwin
+       (let ((prog (or (executable-find "open")
+                       (and (file-executable-p "/usr/bin/open") "/usr/bin/open"))))
+         (when prog
+           (if exists-p
+               (list prog "-R" file)
+             (list prog dir)))))
+      ('windows-nt
+       (let ((target (egfx-browser--os-win32-path (if exists-p file dir))))
+         (if (fboundp 'w32-shell-execute)
+             (if exists-p
+                 (cons :w32-select target)
+               (cons :w32-open target))
+           (if exists-p
+               (list "explorer.exe" (concat "/select," target))
+             (list "explorer.exe" target)))))
+      (_
+       (cond
+        ((and exists-p (executable-find "dbus-send"))
+         ;; Prefer `dbus-send' over `gdbus call': `gdbus call' issues an
+         ;; untimed 25s `Introspect' call before applying `--timeout'.
+         (list (executable-find "dbus-send")
+               "--session" "--print-reply" "--reply-timeout=1500"
+               "--dest=org.freedesktop.FileManager1"
+               "/org/freedesktop/FileManager1"
+               "org.freedesktop.FileManager1.ShowItems"
+               (concat "array:string:" (egfx-browser--os-file-uri file))
+               "string:"))
+        ((and exists-p (executable-find "gdbus"))
+         (list (executable-find "gdbus")
+               "call" "--session" "--timeout" "2"
+               "--dest" "org.freedesktop.FileManager1"
+               "--object-path" "/org/freedesktop/FileManager1"
+               "--method" "org.freedesktop.FileManager1.ShowItems"
+               (format "['%s']" (egfx-browser--os-file-uri file))
+               ""))
+        ((executable-find "xdg-open")
+         (list (executable-find "xdg-open") dir))
+        ((executable-find "gio")
+         (list (executable-find "gio") "open" dir)))))))
+
+(defun egfx-browser--os-open-file (file)
+  "Launch local FILE asynchronously via the OS default application.
+Return non-nil when handed off to the OS, or nil if no OS launcher is available."
+  (when (egfx-browser--os-desktop-available-p)
+    (let* ((expanded (expand-file-name file))
+           (spec (egfx-browser--os-open-command expanded)))
+      (pcase spec
+        (`(:w32-open . ,win-path)
+         (when (fboundp 'w32-shell-execute)
+           (w32-shell-execute "open" win-path)
+           t))
+        (`(,prog . ,args)
+         (let ((process-connection-type nil))
+           (apply #'start-process "egfx-browser-os-open" nil prog args))
+         t)))))
+
+(defun egfx-browser--os-reveal-file (file &optional exists-p)
+  "Reveal and highlight local FILE asynchronously in the OS file manager.
+When EXISTS-P is nil, opens FILE's parent folder.  Return non-nil when handed
+off to the OS, or nil if no OS file manager is available."
+  (when (egfx-browser--os-desktop-available-p)
+    (let* ((expanded (expand-file-name file))
+           (present (if exists-p t (file-exists-p expanded)))
+           (dir (or (file-name-directory expanded) expanded))
+           (spec (egfx-browser--os-reveal-command expanded present)))
+      (pcase spec
+        (`(:w32-select . ,win-path)
+         (when (fboundp 'w32-shell-execute)
+           (w32-shell-execute "open" "explorer.exe"
+                              (format "/select,\"%s\"" win-path))
+           t))
+        (`(:w32-open . ,win-dir)
+         (when (fboundp 'w32-shell-execute)
+           (w32-shell-execute "open" win-dir)
+           t))
+        (`(,prog . ,args)
+         (let* ((process-connection-type nil)
+                (proc (apply #'start-process "egfx-browser-os-reveal" nil prog args))
+                (dired-fallback
+                 (lambda ()
+                   (when (file-directory-p dir)
+                     (dired dir)
+                     (when (file-exists-p expanded)
+                       (ignore-errors (dired-goto-file expanded)))))))
+           (when (processp proc)
+             (let ((prog-base (file-name-nondirectory prog)))
+               (if (or (string-suffix-p "dbus-send" prog-base)
+                       (string-suffix-p "gdbus" prog-base))
+                   (let ((handled nil))
+                     (cl-labels
+                         ((run-dir-fallback ()
+                            (unless handled
+                              (setq handled t)
+                              (let ((fallback (cond
+                                               ((executable-find "xdg-open")
+                                                (list (executable-find "xdg-open") dir))
+                                               ((executable-find "gio")
+                                                (list (executable-find "gio") "open" dir)))))
+                                (if fallback
+                                    (let* ((process-connection-type nil)
+                                           (fp (apply #'start-process
+                                                      "egfx-browser-os-reveal-fallback"
+                                                      nil (car fallback) (cdr fallback))))
+                                      (when (processp fp)
+                                        (set-process-sentinel
+                                         fp
+                                         (lambda (p2 _m2)
+                                           (when (and (eq (process-status p2) 'exit)
+                                                      (/= (process-exit-status p2) 0))
+                                             (funcall dired-fallback))))))
+                                  (funcall dired-fallback))))))
+                       (set-process-sentinel
+                        proc
+                        (lambda (p _msg)
+                          (cond
+                           ((and (eq (process-status p) 'exit)
+                                 (= (process-exit-status p) 0))
+                            (setq handled t))
+                           ((memq (process-status p) '(exit signal))
+                            (run-dir-fallback)))))
+                       ;; Watchdog against `gdbus call''s untimed 25s Introspect step.
+                       (run-at-time
+                        2.0 nil
+                        (lambda ()
+                          (when (process-live-p proc)
+                            (ignore-errors (delete-process proc))
+                            (run-dir-fallback))))))
+                 (when (not (memq system-type '(darwin windows-nt)))
+                   (set-process-sentinel
+                    proc
+                    (lambda (p _msg)
+                      (when (and (eq (process-status p) 'exit)
+                                 (/= (process-exit-status p) 0))
+                        (funcall dired-fallback))))))))
+           t))))))
 
 (defun egfx-browser--download-dired-record (rec)
   "Open Dired on the containing directory of download record plist REC."
@@ -429,16 +679,84 @@ Return non-nil when the cancel request was delivered."
         (user-error "Directory does not exist: %s" (or dir path)))
       (dired dir)
       (when (or (file-remote-p path) (file-exists-p path))
-        (ignore-errors (dired-goto-file path))))))
+        (ignore-errors (dired-goto-file (expand-file-name path)))))))
 
-(defun egfx-browser-download-open ()
-  "Open the downloaded file on the current line in Emacs (supports remote TRAMP)."
+(defun egfx-browser--download-reveal-record (rec)
+  "Reveal download record plist REC in the OS file manager (or Dired remotely)."
+  (let ((path (and rec (egfx-browser--downloads-tramp-or-local-path rec))))
+    (unless (and (stringp path) (not (string-empty-p path)))
+      (user-error "No downloaded file path available"))
+    (if (file-remote-p path)
+        (egfx-browser--download-dired-record rec)
+      (let* ((expanded (expand-file-name path))
+             (exists (file-exists-p expanded))
+             (dir (file-name-directory expanded))
+             (in-prog (egfx-browser--download-in-progress-p rec)))
+        (unless (or exists (and in-prog dir (file-directory-p dir)))
+          (user-error "Downloaded file no longer exists: %s" path))
+        (if (egfx-browser--os-reveal-file expanded exists)
+            (egfx-browser--notify "%s: %s"
+                                  (egfx-browser--download-reveal-label rec)
+                                  (file-name-nondirectory expanded))
+          (egfx-browser--download-dired-record rec))))))
+
+(defun egfx-browser--download-open-record (rec &optional action)
+  "Open downloaded file for download record plist REC using ACTION.
+ACTION defaults to `egfx-browser-download-open-action' (`system', `smart',
+`reveal', or `emacs')."
+  (when (egfx-browser--download-in-progress-p rec)
+    (user-error "Download is still in progress: %s"
+                (or (let ((f (plist-get rec :filename)))
+                      (and (stringp f) (not (string-empty-p f)) f))
+                    (plist-get rec :url)
+                    "download")))
+  (let ((act (or action egfx-browser-download-open-action))
+        (path (and rec (egfx-browser--downloads-tramp-or-local-path rec))))
+    (unless (and (stringp path) (not (string-empty-p path)))
+      (user-error "No downloaded file path available"))
+    (if (eq act 'reveal)
+        (egfx-browser--download-reveal-record rec)
+      (when (and (not (file-remote-p path)) (not (file-exists-p path)))
+        (user-error "Downloaded file no longer exists: %s" path))
+      (if (or (file-remote-p path)
+              (eq act 'emacs)
+              (and (eq act 'smart) (egfx-browser--download-text-file-p path)))
+          (find-file path)
+        (let ((expanded (expand-file-name path)))
+          (if (egfx-browser--os-open-file expanded)
+              (egfx-browser--notify "Opened with system app: %s"
+                                    (file-name-nondirectory expanded))
+            (find-file expanded)))))))
+
+(defun egfx-browser-download-open (&optional in-emacs)
+  "Open the downloaded file on the current line.
+Follows `egfx-browser-download-open-action' (`system' OS default application
+by default).  With prefix argument IN-EMACS (`C-u'), opens directly in Emacs."
+  (interactive "P")
+  (let* ((id (tabulated-list-get-id))
+         (rec (and id (egfx-browser--downloads-find id))))
+    (unless rec
+      (user-error "No downloaded file on this line"))
+    (egfx-browser--download-open-record rec (when in-emacs 'emacs))))
+
+(defun egfx-browser-download-open-emacs ()
+  "Open the downloaded file on the current line directly in Emacs (`find-file')."
   (interactive)
   (let* ((id (tabulated-list-get-id))
          (rec (and id (egfx-browser--downloads-find id))))
     (unless rec
       (user-error "No downloaded file on this line"))
-    (egfx-browser--download-open-record rec)))
+    (egfx-browser--download-open-record rec 'emacs)))
+
+(defun egfx-browser-download-reveal ()
+  "Reveal and highlight the downloaded file on the current line in OS folder.
+Falls back to `dired' when the file lives on a remote host or headless TTY."
+  (interactive)
+  (let* ((id (tabulated-list-get-id))
+         (rec (and id (egfx-browser--downloads-find id))))
+    (unless rec
+      (user-error "No downloaded file on this line"))
+    (egfx-browser--download-reveal-record rec)))
 
 (defun egfx-browser-download-dired ()
   "Open Dired on the containing directory of the downloaded file at point."

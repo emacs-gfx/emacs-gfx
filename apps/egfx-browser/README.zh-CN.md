@@ -78,7 +78,7 @@ make -C egfx-browser/native
 运行 `M-x egfx-browser-doctor` 检查当前平台的原生引擎、SQLite 存储、能力清单与模块加载状态。
 
 - Profile 与 SQLite 书签/历史：`~/.emacs.d/egfx-browser/profile/`（`egfx-browser-profile-directory`）
-- 下载目录：`~/Downloads/`（`egfx-browser-download-directory`）
+- 下载目录：`~/Downloads/`（`egfx-browser-download-directory`，默认通过 `egfx-browser-download-open-action` 调用系统应用打开或 Finder 定位）
 - UserScripts 与 UserStyles 目录：`~/.emacs.d/egfx-browser/userscripts/`（`egfx-browser-userscripts-directory`）
 - 预编译原生模块缓存：`~/.cache/emacs-gfx/native/`
 - 自定义桌面浏览器目录（适配 Scoop / 便携版浏览器导入 Cookie 与书签）：
@@ -89,8 +89,8 @@ make -C egfx-browser/native
 - 全局缩放、顶栏布局、Vimium 键位、自定义快捷键覆盖与重启会话恢复：
   ```elisp
   ;; 全局 EGAF 缩放（统一作用于 egfx-browser 壳层、Omni-Switcher、GPU 命令面板、egaf-ncm 等全部 EGAF 应用）：
-  (setopt egaf-ui-scale 'auto                          ; 'auto（随系统 DPI 与字体高度）、倍率（如 1.25）或 '(:fixed . 1.2)
-          egfx-browser-ui-scale 'inherit               ; 'inherit（默认继承 egaf-ui-scale）、'auto、倍率或 '(:fixed . N)
+  (setopt egaf-scale 'auto                          ; 'auto（随系统 DPI 与字体高度）、倍率（如 1.25）或 '(:fixed . 1.2)
+          egfx-browser-ui-scale 'inherit               ; 'inherit（默认继承 egaf-scale）、'auto、倍率或 '(:fixed . N)
           egfx-browser-chrome-layout 'topbar           ; 'topbar、'classic、'sidebar 或 'minimal
           egfx-browser-show-mode-line t                ; 默认 t 保留 Emacs 底部 mode-line（<f11>/HTML5 全屏时自动隐藏；设 nil 可在 EGAF 窗口隐藏）
           egfx-browser-topbar-height 'auto             ; 'auto、行数整数（2）、em（2.2）、'(dp . 40) 或 '(px . 40)

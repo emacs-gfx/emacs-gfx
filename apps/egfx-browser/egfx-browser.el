@@ -3,7 +3,7 @@
 ;; Copyright (C) 2026 ETAF contributors
 
 ;; Author: ETAF contributors
-;; Version: 0.8.26
+;; Version: 0.8.27
 ;; Package-Requires: ((emacs "29.1") (egfx "0.2.23") (egaf "0.1.17"))
 ;; Keywords: hypermedia, web, tools
 ;; URL: https://github.com/emacs-gfx/egfx-browser
@@ -124,6 +124,9 @@
 ;;
 ;; Variable: egfx-browser-download-directory
 ;; Default directory where `egfx-browser' saves downloaded files.
+;;
+;; Variable: egfx-browser-download-open-action
+;; Default action when opening a downloaded file (`system', `smart', `reveal', or `emacs').
 ;;
 ;; Variable: egfx-browser-new-window-in-background
 ;; When non-nil, open `target="_blank"' links in background browser buffers.
@@ -999,9 +1002,17 @@
 ;; Cancel the active `egfx-browser' download identified by global ID.
 ;;;###autoload (autoload 'egfx-browser-download-cancel "egfx-browser" nil t)
 ;;
-;; Function: egfx-browser-download-open ()
-;; Open the downloaded file on the current line in Emacs.
+;; Function: egfx-browser-download-open (&optional in-emacs)
+;; Open the downloaded file on the current line via `egfx-browser-download-open-action' (or Emacs with `C-u').
 ;;;###autoload (autoload 'egfx-browser-download-open "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-download-open-emacs ()
+;; Open the downloaded file on the current line directly in Emacs.
+;;;###autoload (autoload 'egfx-browser-download-open-emacs "egfx-browser" nil t)
+;;
+;; Function: egfx-browser-download-reveal ()
+;; Reveal and highlight the downloaded file at point in the OS file manager (or Dired remotely).
+;;;###autoload (autoload 'egfx-browser-download-reveal "egfx-browser" nil t)
 ;;
 ;; Function: egfx-browser-download-dired ()
 ;; Open Dired on the containing directory of the downloaded file at point.

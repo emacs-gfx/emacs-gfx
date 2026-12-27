@@ -4,6 +4,12 @@ All notable changes to `egfx-browser` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.27] - 2026-12-27
+
+### Added
+
+- **Cross-platform OS file open & folder reveal for downloads (`egfx-browser-download-open-action`, `egfx-browser-download-reveal`, `egfx-browser-download-open-emacs`)**: Open completed local downloads with the OS default application by default (`open` on macOS, `w32-shell-execute` on Windows, `xdg-open` / `gio` on Linux; configurable to `'smart`, `'reveal`, or `'emacs`, with `C-u RET` / `e` / `C-RET` opening directly in Emacs and remote TRAMP downloads falling back to `find-file`), and add 1-click file-manager reveal & highlight (`Show in Finder` via `open -R`, `Show in Explorer` via backslash-normalized `explorer.exe /select,`, and `Show in Folder` via bounded `dbus-send --reply-timeout=1500` `org.freedesktop.FileManager1.ShowItems` chaining to `xdg-open` and `dired`) across the EGAF Browser Hub `Downloads` preview pane (`Open` + `Show in Finder/Explorer/Folder`, newest-first ordering, and HiDPI-adaptive vertical sizing), download-complete toasts, fallback text Hub, and `*Browser Downloads*` (`o`).
+
 ## [0.8.26] - 2026-12-26
 
 ### Improved
