@@ -613,15 +613,35 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
   "Find `egaf-lbox' with exact path KEY in LBOX tree."
   (egaf--lbox-find-by-key lbox key))
 
-(defun egaf--lbox-ancestor-chain (root target-id-or-key)
-  "Return `(TARGET PARENT ... ROOT)' chain matching TARGET-ID-OR-KEY in ROOT."
+(defun egaf--lbox-ancestor-chain-slow (root target-id-or-key)
+  "Recursive fallback returning `(TARGET PARENT ... ROOT)' inside ROOT."
   (when (and root target-id-or-key)
     (if (or (equal (egaf-lbox-id root) target-id-or-key)
             (equal (egaf-lbox-key root) target-id-or-key))
         (list root)
       (cl-loop for ch in (egaf-lbox-children root)
-               for sub = (egaf--lbox-ancestor-chain ch target-id-or-key)
+               for sub = (egaf--lbox-ancestor-chain-slow ch target-id-or-key)
                when sub return (nconc sub (list root))))))
+
+(defun egaf--lbox-ancestor-chain (root target-id-or-key)
+  "Return `(TARGET PARENT ... ROOT)' chain matching TARGET-ID-OR-KEY in ROOT."
+  (when (and root target-id-or-key)
+    (if-let* ((target (or (egaf-lbox-find root target-id-or-key)
+                          (egaf--lbox-find-by-key root target-id-or-key))))
+        (if (eq target root)
+            (list root)
+          (let ((rev (list target))
+                (cur target)
+                (hit-root nil))
+            (while (and (not hit-root)
+                        (setq cur (gethash cur egaf--lbox-parent-cache)))
+              (push cur rev)
+              (when (eq cur root)
+                (setq hit-root t)))
+            (if hit-root
+                (nreverse rev)
+              (egaf--lbox-ancestor-chain-slow root target-id-or-key))))
+      nil)))
 
 ;;;; Native In-Canvas Text Editor (`egaf-editable') Engine
 
@@ -1610,9 +1630,65 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
 
 (defun egaf--lbox-has-sticky-p (lbox)
   "Return non-nil if LBOX subtree contains any `:position sticky' child."
-  (when lbox
-    (or (numberp (egaf-lbox-sticky-offset lbox))
-        (cl-some #'egaf--lbox-has-sticky-p (egaf-lbox-children lbox)))))
+  (and lbox
+       (or (numberp (egaf-lbox-sticky-offset lbox))
+           (gethash lbox egaf--lbox-sticky-cache))))
+
+(defun egaf--resolve-scroll-lbox-fast (app scroll-id)
+  "Resolve laid-out `scroll' lbox for SCROLL-ID in APP in O(1) when mounted."
+  (when (and (egaf-app-p app) scroll-id)
+    (or (when-let* ((sc (egaf-app-scene app))
+                    (info (gethash scroll-id (egaf--scene-scroll-groups sc))))
+          (plist-get info :lbox))
+        (egaf--find-scroll-lbox (egaf-app-lbox app) scroll-id))))
+
+(defun egaf-scroll-metrics (app scroll-id)
+  "Return scroll geometry plist for SCROLL-ID in APP, or nil if unmounted."
+  (when-let* ((slb (egaf--resolve-scroll-lbox-fast app scroll-id)))
+    (list :scroll-x (float (or (egaf-lbox-scroll-x slb) 0.0))
+          :scroll-y (float (or (egaf-lbox-scroll-y slb) 0.0))
+          :max-scroll-x (float (or (egaf-lbox-max-scroll-x slb) 0.0))
+          :max-scroll-y (float (or (egaf-lbox-max-scroll-y slb) 0.0))
+          :viewport-w (float (or (egaf-lbox-w slb) 0.0))
+          :viewport-h (float (or (egaf-lbox-h slb) 0.0))
+          :content-w (float (or (egaf-lbox-content-w slb) 0.0))
+          :content-h (float (or (egaf-lbox-content-h slb) 0.0)))))
+
+(defun egaf-scroll-children-geometry (app scroll-id)
+  "Return `((ID Y H) ...)' for direct flow children inside SCROLL-ID in APP."
+  (when-let* ((slb (egaf--resolve-scroll-lbox-fast app scroll-id))
+              (content-lb (car (egaf-lbox-children slb))))
+    (let ((chs (egaf-lbox-children content-lb))
+          (off-y (float (or (egaf-lbox-y content-lb) 0.0)))
+          (out nil))
+      (while (and (= (length chs) 1)
+                  (null (egaf-lbox-id (car chs)))
+                  (egaf-lbox-children (car chs)))
+        (setq off-y (+ off-y (float (or (egaf-lbox-y (car chs)) 0.0)))
+              chs (egaf-lbox-children (car chs))))
+      (dolist (lb chs)
+        (push (list (egaf-lbox-id lb)
+                    (+ off-y (float (or (egaf-lbox-y lb) 0.0)))
+                    (float (or (egaf-lbox-h lb) 0.0)))
+              out))
+      (nreverse out))))
+
+(defun egaf-preserve-scroll-anchor (app scroll-id)
+  "Preserve bottom-relative scroll position of SCROLL-ID across the next prepend.
+Records `(- content-h scroll-y)' on APP so that prepending items above the
+viewport updates `scroll-y' atomically inside `egaf-layout' before GPU paint."
+  (when (and (egaf-app-p app) scroll-id (hash-table-p (egaf-app-scroll-offsets app)))
+    (when-let* ((slb (egaf--resolve-scroll-lbox-fast app scroll-id))
+                (ch (egaf-lbox-content-h slb)))
+      (let* ((offs (egaf-app-scroll-offsets app))
+             (sy (float (or (egaf-lbox-scroll-y slb) 0.0)))
+             (dist (- (float ch) sy))
+             (existing (assq-delete-all scroll-id
+                                        (copy-sequence
+                                         (gethash offs egaf--scroll-anchor-table)))))
+        (puthash offs (cons (cons scroll-id dist) existing)
+                 egaf--scroll-anchor-table)
+        dist))))
 
 (defun egaf-scroll-offset (app scroll-id)
   "Return `(SX . SY)' scroll offset for SCROLL-ID in APP."
@@ -1720,23 +1796,26 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
               scroll-id tx ty (egaf-app-style app) t))
         (setq did-fast t))
        ((and slb (egaf--reslice-virtual-scroll-in-place app slb ty))
-        (egaf--recommit-scene app))
+        (unless (egaf--scene-flush-virtual-scroll
+                 sc (egaf-app-canvas app) scroll-id slb
+                 (egaf--scene-state-for app))
+          (egaf--recommit-scene app)))
        (t
         (egaf--relayout-only app)))
       (when (functionp on-sc) (funcall on-sc tx ty)))
-     ((functionp on-sc)
-      (when slb
-        (cl-pushnew slb (egaf-app-dirty-scroll-coords app) :test #'eq))
-      (funcall on-sc tx ty))
-     (has-sticky
-      (egaf--sync-scroll-coords app)
-      (egaf--recommit-scene app))
-     ((egaf--scene-scroll-fast
-       sc (egaf-app-canvas app)
-       scroll-id tx ty (egaf-app-style app) t)
-      (setq did-fast t))
      (t
-      (egaf-refresh app)))
+      (cond
+       (has-sticky
+        (egaf--sync-scroll-coords app)
+        (egaf--recommit-scene app))
+       ((egaf--scene-scroll-fast
+         sc (egaf-app-canvas app)
+         scroll-id tx ty (egaf-app-style app) t)
+        (setq did-fast t))
+       (t
+        (egaf-refresh app)))
+      (when (functionp on-sc)
+        (funcall on-sc tx ty))))
     (when (and did-fast slb)
       (cl-pushnew slb (egaf-app-dirty-scroll-coords app) :test #'eq)
       (when (egaf--focused-editable-entry app)
@@ -2402,6 +2481,7 @@ KIND is `hover' or `active'."
             (if (not (equal new-keys old-keys))
                 (let ((sc (list nil))
                       (need-recommit insp-changed)
+                      (changed-hover-lbs nil)
                       (flush-before (egaf--scene-flush-count (egaf-app-scene app))))
                   (setf (egaf-app-hovered-keys app) new-keys
                         (egaf-app-hovered-key app) new-key
@@ -2411,20 +2491,30 @@ KIND is `hover' or `active'."
                     (unless (member ok new-keys)
                       (when-let* ((olb (egaf--find-lbox-by-key (egaf-app-lbox app) ok)))
                         (when (egaf--lbox-has-pseudo-p olb 'hover)
-                          (setq need-recommit t))
+                          (setq need-recommit t)
+                          (cl-pushnew olb changed-hover-lbs :test #'eq))
                         (when-let* ((cb (plist-get (egaf-node-props (egaf-lbox-node olb)) :on-hover)))
                           (funcall cb (egaf--make-pointer-event app 'hover-leave olb ev sc))))))
                   ;; Fire `hover-enter' only for newly entered ancestors.
                   (dolist (nlb inter-chain)
                     (unless (member (egaf-lbox-key nlb) old-keys)
                       (when (egaf--lbox-has-pseudo-p nlb 'hover)
-                        (setq need-recommit t))
+                        (setq need-recommit t)
+                        (cl-pushnew nlb changed-hover-lbs :test #'eq))
                       (when-let* ((cb (plist-get (egaf-node-props (egaf-lbox-node nlb)) :on-hover)))
                         (funcall cb (egaf--make-pointer-event app 'hover-enter nlb ev sc)))))
                   (egaf--schedule-tooltip app chain)
                   (when (and need-recommit
                              (= flush-before (egaf--scene-flush-count (egaf-app-scene app))))
-                    (egaf--schedule-recommit app)))
+                    (unless (and (not insp-changed)
+                                 (not (egaf-app-inspector-enabled app))
+                                 changed-hover-lbs
+                                 (egaf--scene-patch-hover
+                                  (egaf-app-scene app)
+                                  (egaf-app-canvas app)
+                                  (nreverse changed-hover-lbs)
+                                  (egaf--scene-state-for app)))
+                      (egaf--schedule-recommit app))))
               (when leave-p
                 (egaf--clear-tooltip app t))
               (when insp-changed
@@ -2974,6 +3064,22 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
       (setopt egaf-scale 'auto)
       (message "Global EGAF scale reset (auto)"))))
 
+(defun egaf--scene-state-for (app &optional style-override scale-override)
+  "Build current scene state plist for APP."
+  (let ((st (or style-override (egaf-app-style app))))
+    (list :hovered-key (egaf-app-hovered-key app)
+          :hovered-keys (egaf-app-hovered-keys app)
+          :active-key (egaf-app-active-key app)
+          :focused-id (egaf-app-focused-id app)
+          :focus-visible (egaf-app-focus-visible app)
+          :motion (egaf-app-motion app)
+          :editable-map (egaf-app-editable-map app)
+          :style st
+          :ui-scale (or scale-override (egaf-app-cached-scale app))
+          :inspector (egaf--inspector-state app)
+          :file-cache (egaf-app-file-cache app)
+          :on-image-ready (egaf--on-image-ready-for app))))
+
 (defun egaf--recommit-scene (app)
   "Re-flush APP's existing laid-out `lbox' (hover/active/focus/transition)."
   (egaf--with-frame-gc
@@ -2989,18 +3095,7 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
          (egaf-app-canvas app)
          (egaf-app-lbox app)
          (plist-get st :bg)
-         (list :hovered-key (egaf-app-hovered-key app)
-               :hovered-keys (egaf-app-hovered-keys app)
-               :active-key (egaf-app-active-key app)
-               :focused-id (egaf-app-focused-id app)
-               :focus-visible (egaf-app-focus-visible app)
-               :motion (egaf-app-motion app)
-               :editable-map (egaf-app-editable-map app)
-               :style st
-               :ui-scale (egaf-app-cached-scale app)
-               :inspector (egaf--inspector-state app)
-               :file-cache (egaf-app-file-cache app)
-               :on-image-ready (egaf--on-image-ready-for app)))
+         (egaf--scene-state-for app st))
         (egaf--sync-ime-cursor-spot app)))))
 
 (defun egaf--prepare-virtual-node (node style vw)

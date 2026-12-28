@@ -1103,6 +1103,18 @@
 ;; Ensure node TARGET-ID is visible inside scroll container SCROLL-ID in APP.
 ;;;###autoload (autoload 'egaf-scroll-into-view "egaf" nil nil)
 ;;
+;; Function: egaf-preserve-scroll-anchor (app scroll-id)
+;; Preserve bottom-relative scroll offset of SCROLL-ID across the next prepend.
+;;;###autoload (autoload 'egaf-preserve-scroll-anchor "egaf" nil nil)
+;;
+;; Function: egaf-scroll-metrics (app scroll-id)
+;; Return scroll geometry plist (`:scroll-y', `:max-scroll-y', `:content-h', etc.).
+;;;###autoload (autoload 'egaf-scroll-metrics "egaf" nil nil)
+;;
+;; Function: egaf-scroll-children-geometry (app scroll-id)
+;; Return `((ID Y H) ...)' for direct flow children inside SCROLL-ID in APP.
+;;;###autoload (autoload 'egaf-scroll-children-geometry "egaf" nil nil)
+;;
 ;; Function: egaf-animate-signal (app sig target &key (kind 'spring) (duration 0.2) (ease 'ease-out) (stiffness 260.0) (damping 28.0) on-done)
 ;; Smoothly animate numeric signal SIG on APP toward TARGET at 60 FPS.
 ;;;###autoload (autoload 'egaf-animate-signal "egaf" nil nil)

@@ -70,6 +70,44 @@ visible whenever content overflows; `never' disables scrollbars."
 (defvar egaf--scene-runs-acc nil
   "Accumulator `(RUNS-LIST . LBOX-HT)' bound during `egaf--scene-flush'.")
 
+(defvar egaf--scene-lbox-meta (make-hash-table :test #'eq :weakness 'key)
+  "Weak map `LBOX -> [scene gid off-x off-y stack-z depth pin opac own-ids]'.")
+
+(defvar egaf--scene-own-ids nil
+  "Optional `(LIST-OF-ITEM-IDS)' cons bound during single-lbox scene emission.")
+
+(defvar egaf--scene-shallow-walk-p nil
+  "When non-nil, `egaf--scene-walk' emits LBOX itself without recursing.")
+
+(defvar egaf--scene-subcache-map (make-hash-table :test #'eq :weakness 'key)
+  "Weak map `SCENE -> (list LAST-STYLE PREV-HT NEXT-HT)' for clean subtree skip.")
+
+(defvar egaf--scene-sub-ctx nil
+  "Active `[PREV-HT NEXT-HT DIRTY-HT ITEMS-C GRPS-C IDS-C DYN-C]' during flush.")
+
+(defun egaf--list-prefix-until (cur stop-tail)
+  "Return newly prepended elements from CUR down to STOP-TAIL in forward order."
+  (let ((acc nil))
+    (while (and cur (not (eq cur stop-tail)))
+      (push (car cur) acc)
+      (setq cur (cdr cur)))
+    acc))
+
+(defsubst egaf--scene-record-id-sym (scene id-sym item-id)
+  "Bind semantic ID-SYM to GPU ITEM-ID in SCENE and active subtree cache."
+  (puthash id-sym item-id (egaf--scene-id-to-item scene))
+  (when egaf--scene-sub-ctx
+    (push (cons id-sym item-id) (car (aref egaf--scene-sub-ctx 5)))))
+
+(defun egaf--scene-invalidate-subcache-ancestors (scene lb)
+  "Invalidate cached scene subtree records for LB and its layout ancestors."
+  (when-let* ((entry (and scene (gethash scene egaf--scene-subcache-map)))
+              (prev-ht (nth 1 entry)))
+    (let ((cur lb))
+      (while cur
+        (remhash cur prev-ht)
+        (setq cur (gethash cur egaf--lbox-parent-cache))))))
+
 (defun egaf--scene-record-run (lbox line-idx text gid lx ly ix iy iw ih
                                     ty lh sz font wt it align valign &optional clip)
   "Record spatial glyph run metadata for LBOX during `egaf--scene-flush'."
@@ -140,6 +178,10 @@ whose declarative baseline changed since the patch was recorded yields to OP."
          (eff-op (egaf--scene-reapply-patch scene id op))
          (live (egaf--scene-live-items scene))
          (prev (gethash id live)))
+    (when egaf--scene-own-ids
+      (push id (car egaf--scene-own-ids)))
+    (when egaf--scene-sub-ctx
+      (push id (car (aref egaf--scene-sub-ctx 3))))
     (puthash id t visited-items)
     (unless (equal prev eff-op)
       (puthash id eff-op live)
@@ -150,6 +192,8 @@ whose declarative baseline changed since the patch was recorded yields to OP."
   (let* ((gid (cadr op))
          (live (egaf--scene-live-groups scene))
          (prev (gethash gid live)))
+    (when egaf--scene-sub-ctx
+      (push gid (car (aref egaf--scene-sub-ctx 4))))
     (puthash gid t visited-groups)
     (unless (equal prev op)
       (puthash gid op live)
@@ -841,8 +885,13 @@ and legacy `(:dir v|h :from C1 :to C2)'."
         (let ((id-map (egaf--scene-id-to-item scene)))
           (dolist (pair (nth 3 prev-vec))
             (puthash (car pair) t visited-items)
+            (when egaf--scene-sub-ctx
+              (push (car pair) (car (aref egaf--scene-sub-ctx 3))))
             (when (cdr pair)
-              (puthash (cdr pair) (car pair) id-map))))
+              (puthash (cdr pair) (car pair) id-map)
+              (when egaf--scene-sub-ctx
+                (push (cons (cdr pair) (car pair))
+                      (car (aref egaf--scene-sub-ctx 5)))))))
       (let* ((dyn-cmds (and raw-dyn (egaf--flatten-vector-cmds raw-dyn)))
              (cmds (if static-cmds (append static-cmds dyn-cmds) dyn-cmds))
              (id-pool (or (and prev-vec (vectorp (nth 4 prev-vec)) (nth 4 prev-vec))
@@ -859,6 +908,8 @@ and legacy `(:dir v|h :from C1 :to C2)'."
                 (if cur-cid
                     (let ((nid (egaf--scene-intern-id scene (cons key-prefix cur-cid))))
                       (puthash cur-cid nid id-to-item)
+                      (when egaf--scene-sub-ctx
+                        (push (cons cur-cid nid) (car (aref egaf--scene-sub-ctx 5))))
                       nid)
                   (when (>= pool-idx pool-cap)
                     (let* ((add (max 64 pool-cap))
@@ -1467,8 +1518,9 @@ and legacy `(:dir v|h :from C1 :to C2)'."
 
 (defun egaf--lbox-has-sticky-p (lbox)
   "Return non-nil if LBOX subtree contains a `:position sticky' descendant."
-  (or (numberp (egaf-lbox-sticky-offset lbox))
-      (cl-some #'egaf--lbox-has-sticky-p (egaf-lbox-children lbox))))
+  (and lbox
+       (or (numberp (egaf-lbox-sticky-offset lbox))
+           (gethash lbox egaf--lbox-sticky-cache))))
 
 (defvar egaf--image-size-cache (make-hash-table :test #'equal)
   "Cache mapping local image paths to `(WIDTH . HEIGHT)' natural pixel sizes.")
@@ -1493,12 +1545,12 @@ and legacy `(:dir v|h :from C1 :to C2)'."
   (when (and (stringp file) (not (string-empty-p file)))
     (let ((hit (gethash file egaf--image-size-cache 'miss)))
       (if (not (eq hit 'miss))
-          hit
+          (and (consp hit) hit)
         (let ((res
                (condition-case nil
                    (with-temp-buffer
                      (set-buffer-multibyte nil)
-                     (insert-file-contents-literally file nil 0 32768)
+                     (insert-file-contents-literally file nil 0 65536)
                      (let* ((s (buffer-string))
                             (n (length s)))
                        (cond
@@ -1553,9 +1605,16 @@ and legacy `(:dir v|h :from C1 :to C2)'."
                                        (setq pos (+ pos len)))))))))
                            found)))))
                  (error nil))))
-          (when (and (consp res) (> (car res) 0) (> (cdr res) 0))
-            (puthash file res egaf--image-size-cache))
-          res)))))
+          (when (> (hash-table-count egaf--image-size-cache) 4096)
+            (clrhash egaf--image-size-cache))
+          (cond
+           ((and (consp res) (> (car res) 0) (> (cdr res) 0))
+            (puthash file res egaf--image-size-cache)
+            res)
+           ((file-readable-p file)
+            (puthash file :unknown egaf--image-size-cache)
+            nil)
+           (t nil)))))))
 
 (defun egaf--image-fit-geometry (fit lx ly w h nat-size rad)
   "Compute `(DX DY DW DH EFF-RAD CLIP)' preserving image aspect ratio per FIT.
@@ -1584,66 +1643,134 @@ FIT is `'cover' (default), `'contain', or `'fill'."
                  (dy (+ ly (* 0.5 (- h dh)))))
             (list dx dy dw dh 0.0 (list lx ly w h))))))))
 
+(defun egaf--scene-replay-subtree (scene rec sub-ctx visited-items visited-groups texts-cell)
+  "Replay memoized clean subtree REC into SCENE scratch tables in O(k_items)."
+  (let* ((item-vec (aref rec 1))
+         (n-items (length item-vec))
+         (grp-list (aref rec 2))
+         (id-list (aref rec 3))
+         (run-list (aref rec 4))
+         (txt-list (aref rec 5))
+         (items-c (aref sub-ctx 3))
+         (grps-c (aref sub-ctx 4))
+         (ids-c (aref sub-ctx 5))
+         (id-map (egaf--scene-id-to-item scene)))
+    (dotimes (i n-items)
+      (let ((id (aref item-vec i)))
+        (puthash id t visited-items)
+        (push id (car items-c))))
+    (dolist (g grp-list)
+      (puthash g t visited-groups)
+      (push g (car grps-c)))
+    (dolist (pair id-list)
+      (puthash (car pair) (cdr pair) id-map)
+      (push pair (car ids-c)))
+    (when (and egaf--scene-runs-acc run-list)
+      (let ((ht (cdr egaf--scene-runs-acc)))
+        (dolist (r run-list)
+          (push r (car egaf--scene-runs-acc))
+          (let ((rlb (aref r 0)))
+            (puthash rlb (nconc (gethash rlb ht) (list r)) ht)))))
+    (dolist (tx txt-list)
+      (push tx (car texts-cell)))))
+
 (defun egaf--scene-walk (scene lbox gid off-x off-y stack-z depth
                                ops-cell visited-items visited-groups
                                texts-cell state &optional scroll-pin parent-opac)
   "Walk laid-out LBOX emitting minimal retained GPU scene ops."
   (let* ((node (egaf-lbox-node lbox))
          (type (egaf-node-type node))
-         (key (egaf-lbox-key lbox))
-         (id-sym (egaf-lbox-id lbox))
-         (raw-props (egaf-node-props node))
-         (hovered-key (plist-get state :hovered-key))
-         (hovered-keys (plist-get state :hovered-keys))
-         (active-key (plist-get state :active-key))
-         (focused-id (plist-get state :focused-id))
-         (focus-visible (plist-get state :focus-visible))
-         (motion (plist-get state :motion))
-         (style (plist-get state :style))
-         (edit-map (plist-get state :editable-map))
-         (is-hovered (or (and hovered-keys (member key hovered-keys))
-                         (and hovered-key (equal key hovered-key))))
-         (is-active (and active-key (equal key active-key)))
-         (is-focused-any (and focused-id
-                              (or (and id-sym (equal id-sym focused-id))
-                                  (equal key focused-id))))
-         (is-focus-vis (and focus-visible is-focused-any))
-         (eff0 (egaf--resolve-effective-props
-                node is-hovered is-active is-focused-any is-focus-vis))
-         (props (egaf--apply-transitions scene motion key eff0))
-         (w (egaf-lbox-w lbox))
-         (h (egaf-lbox-h lbox))
-         (sticky-off (egaf-lbox-sticky-offset lbox))
-         (lx (+ off-x (egaf-lbox-x lbox)))
-         (ly0 (+ off-y (egaf-lbox-y lbox)))
-         ;; Inside a translated scroll group (`-sy'), sticky elements counter-shift by
-         ;; `(max 0 (- (+ scroll-top sy sticky-off) ly0))' and raise their z-order!
-         (sticky-pinned (and sticky-off scroll-pin
-                             (> (+ (car scroll-pin) (cdr scroll-pin) sticky-off) ly0)))
-         (ly (if sticky-pinned
-                 (+ (car scroll-pin) (cdr scroll-pin) sticky-off)
-               ly0))
-         (explicit-z (or (plist-get props :z) (and sticky-pinned 30)))
-         (my-stack-z (if (numberp explicit-z) (+ stack-z (* explicit-z 100)) stack-z))
-         (my-depth (if (numberp explicit-z) 0 depth))
-         (z0 (+ my-stack-z (* my-depth 2)))
-         (z1 (1+ z0))
-         (own-opac (float (if (plist-member props :opacity)
-                              (or (plist-get props :opacity) 1.0)
-                            1.0)))
-         (opac (* (float (or parent-opac 1.0)) own-opac))
-         (clip-self (or (plist-get props :clip)
-                        (egaf-lbox-auto-clip lbox)
-                        (eq (plist-get props :overflow) 'hidden)))
-         ;; Optional center-origin hardware GPU `:transform' group!
-         (xf (plist-get props :transform))
-         (xf-tx (float (or (plist-get xf :tx) 0.0)))
-         (xf-ty (float (or (plist-get xf :ty) 0.0)))
-         (xf-sc (float (or (plist-get xf :scale) 1.0)))
-         (has-xf (or (/= xf-tx 0.0) (/= xf-ty 0.0) (/= xf-sc 1.0)))
-         (eff-gid gid))
-    (when (> opac 0.001)
-      (when has-xf
+         (sub-ctx (and (not egaf--scene-shallow-walk-p) egaf--scene-sub-ctx))
+         (sub-cand-p (and sub-ctx
+                          (egaf-lbox-children lbox)
+                          (not (eq type 'scroll))))
+         (sub-sig (and sub-cand-p
+                       (list gid off-x off-y stack-z depth
+                             (and (egaf--lbox-has-sticky-p lbox) scroll-pin)
+                             (float (or parent-opac 1.0)))))
+         (sub-hit (and sub-cand-p
+                       (not (gethash lbox (aref sub-ctx 2)))
+                       (let ((r (gethash lbox (aref sub-ctx 0))))
+                         (and r (equal sub-sig (aref r 0)) r)))))
+    (if sub-hit
+        (progn
+          (egaf--scene-replay-subtree
+           scene sub-hit sub-ctx visited-items visited-groups texts-cell)
+          (puthash lbox sub-hit (aref sub-ctx 1)))
+      (let* ((s-items (and sub-cand-p (car (aref sub-ctx 3))))
+             (s-grps  (and sub-cand-p (car (aref sub-ctx 4))))
+             (s-ids   (and sub-cand-p (car (aref sub-ctx 5))))
+             (s-runs  (and sub-cand-p egaf--scene-runs-acc (car egaf--scene-runs-acc)))
+             (s-txts  (and sub-cand-p (car texts-cell)))
+             (s-dyn   (and sub-ctx (car (aref sub-ctx 6))))
+             (key (egaf-lbox-key lbox))
+             (id-sym (egaf-lbox-id lbox))
+             (raw-props (egaf-node-props node))
+             (hovered-key (plist-get state :hovered-key))
+             (hovered-keys (plist-get state :hovered-keys))
+             (active-key (plist-get state :active-key))
+             (focused-id (plist-get state :focused-id))
+             (focus-visible (plist-get state :focus-visible))
+             (motion (plist-get state :motion))
+             (style (plist-get state :style))
+             (edit-map (plist-get state :editable-map))
+             (is-hovered (or (and hovered-keys (member key hovered-keys))
+                             (and hovered-key (equal key hovered-key))))
+             (is-active (and active-key (equal key active-key)))
+             (is-focused-any (and focused-id
+                                  (or (and id-sym (equal id-sym focused-id))
+                                      (equal key focused-id))))
+             (is-focus-vis (and focus-visible is-focused-any))
+             (eff0 (egaf--resolve-effective-props
+                    node is-hovered is-active is-focused-any is-focus-vis))
+             (props (egaf--apply-transitions scene motion key eff0))
+             (w (egaf-lbox-w lbox))
+             (h (egaf-lbox-h lbox))
+             (sticky-off (egaf-lbox-sticky-offset lbox))
+             (lx (+ off-x (egaf-lbox-x lbox)))
+             (ly0 (+ off-y (egaf-lbox-y lbox)))
+             ;; Inside a translated scroll group (`-sy'), sticky elements counter-shift by
+             ;; `(max 0 (- (+ scroll-top sy sticky-off) ly0))' and raise their z-order!
+             (sticky-pinned (and sticky-off scroll-pin
+                                 (> (+ (car scroll-pin) (cdr scroll-pin) sticky-off) ly0)))
+             (ly (if sticky-pinned
+                     (+ (car scroll-pin) (cdr scroll-pin) sticky-off)
+                   ly0))
+             (explicit-z (or (plist-get props :z) (and sticky-pinned 30)))
+             (my-stack-z (if (numberp explicit-z) (+ stack-z (* explicit-z 100)) stack-z))
+             (my-depth (if (numberp explicit-z) 0 depth))
+             (z0 (+ my-stack-z (* my-depth 2)))
+             (z1 (1+ z0))
+             (own-opac (float (if (plist-member props :opacity)
+                                  (or (plist-get props :opacity) 1.0)
+                                1.0)))
+             (opac (* (float (or parent-opac 1.0)) own-opac))
+             (clip-self (or (plist-get props :clip)
+                            (egaf-lbox-auto-clip lbox)
+                            (eq (plist-get props :overflow) 'hidden)))
+             ;; Optional center-origin hardware GPU `:transform' group!
+             (xf (plist-get props :transform))
+             (xf-tx (float (or (plist-get xf :tx) 0.0)))
+             (xf-ty (float (or (plist-get xf :ty) 0.0)))
+             (xf-sc (float (or (plist-get xf :scale) 1.0)))
+             (has-xf (or (/= xf-tx 0.0) (/= xf-ty 0.0) (/= xf-sc 1.0)))
+             (eff-gid gid)
+             (own-cell (list nil)))
+        (when (and sub-ctx
+                   (or (gethash lbox (aref sub-ctx 2))
+                       (memq type '(scroll editable))
+                       (plist-get raw-props :transition)
+                       (plist-get props :transition)
+                       (plist-get props :draw)))
+          (cl-incf (car (aref sub-ctx 6))))
+    (if (<= opac 0.001)
+        (puthash lbox
+                 (vector scene gid off-x off-y stack-z depth
+                         scroll-pin parent-opac nil)
+                 egaf--scene-lbox-meta)
+      (progn
+        (let ((egaf--scene-own-ids own-cell))
+          (when has-xf
       (let* ((xgid (egaf--scene-intern-gid scene (format "xf:%s" key)))
              (cx (+ lx (* 0.5 w)))
              (cy (+ ly (* 0.5 h)))
@@ -1732,7 +1859,7 @@ FIT is `'cover' (default), `'contain', or `'fill'."
           (when bg (setq tail (cons :fill (cons bg tail))))
           (when rad-spec (setq tail (cons :radius (cons rad-spec tail))))
           (when id-sym
-            (puthash id-sym bid (egaf--scene-id-to-item scene)))
+            (egaf--scene-record-id-sym scene id-sym bid))
           (egaf--scene-emit-item
            scene ops-cell visited-items
            (nconc (list :box bid :group eff-gid :z z0 :order 1
@@ -1840,7 +1967,7 @@ FIT is `'cover' (default), `'contain', or `'fill'."
                       (when wt   (setq tail (cons :weight (cons wt tail))))
                       (when font (setq tail (cons :font (cons font tail))))
                       (when (and id-sym (= i 0))
-                        (puthash id-sym tid (egaf--scene-id-to-item scene)))
+                        (egaf--scene-record-id-sym scene id-sym tid))
                       (egaf--scene-emit-item
                        scene ops-cell visited-items
                        (nconc (list :text tid :group eff-gid :z z1 :order (+ 10 i)
@@ -1897,7 +2024,7 @@ FIT is `'cover' (default), `'contain', or `'fill'."
                (when (and (numberp blur) (> blur 0))
                  (setq op (append op (list :blur (float blur)))))
                (when id-sym
-                 (puthash id-sym iid (egaf--scene-id-to-item scene)))
+                 (egaf--scene-record-id-sym scene id-sym iid))
                (egaf--scene-emit-item scene ops-cell visited-items op)
                (when-let* ((ibd (egaf--parse-border-spec (plist-get props :border)
                                                          (plist-get props :border-width))))
@@ -1909,6 +2036,8 @@ FIT is `'cover' (default), `'contain', or `'fill'."
                           :x lx :y ly :w w :h h :radius rad
                           :stroke (cdr ibd) :line-width (car ibd)
                           :opacity (* opac ibop))))))
+           (when sub-ctx
+             (cl-incf (car (aref sub-ctx 6))))
            (let* ((fbg (or (plist-get props :fallback-bg) (plist-get style :surface-2) "#1e293b"))
                   (fgrad (plist-get props :fallback-gradient))
                   (ficon (plist-get props :fallback-icon))
@@ -1983,11 +2112,16 @@ FIT is `'cover' (default), `'contain', or `'fill'."
          (when fill (setq op (append op (list :fill fill))))
          (when stroke (setq op (append op (list :stroke stroke :line-width lw))))
          (when id-sym
-           (puthash id-sym sid (egaf--scene-id-to-item scene)))
+           (egaf--scene-record-id-sym scene id-sym sid))
          (egaf--scene-emit-item scene ops-cell visited-items op)))
-      (_ nil))
+      (_ nil)))
+    (puthash lbox
+             (vector scene gid off-x off-y stack-z depth
+                     scroll-pin parent-opac (car own-cell))
+             egaf--scene-lbox-meta)
     ;; 5. Recurse into children
-    (let ((children (egaf-lbox-children lbox)))
+    (let ((children (and (not egaf--scene-shallow-walk-p)
+                         (egaf-lbox-children lbox))))
       (when children
         (cond
          ((eq type 'scroll)
@@ -2006,7 +2140,9 @@ FIT is `'cover' (default), `'contain', or `'fill'."
             (egaf--scene-emit-group scene ops-cell visited-groups gop)
             (puthash scroll-id
                      (list :gid sgid :parent eff-gid :clip clip :lbox lbox
-                           :has-sticky has-sticky :sb-z (+ my-stack-z 80))
+                           :has-sticky has-sticky :sb-z (+ my-stack-z 80)
+                           :lx lx :ly ly :stack-z my-stack-z
+                           :depth my-depth :opac opac)
                      (egaf--scene-scroll-groups scene))
             (dolist (ch children)
               (egaf--scene-walk scene ch sgid lx ly my-stack-z (1+ my-depth)
@@ -2037,7 +2173,17 @@ FIT is `'cover' (default), `'contain', or `'fill'."
                                        (if is-z (+ z1 1 (* idx 20)) my-stack-z)
                                        (if is-z 0 (1+ my-depth))
                                        ops-cell visited-items visited-groups
-                                       texts-cell state scroll-pin opac))))))))))
+                                       texts-cell state scroll-pin opac))))))))
+        (when (and sub-cand-p (= (car (aref sub-ctx 6)) s-dyn))
+          (puthash lbox
+                   (vector sub-sig
+                           (vconcat (egaf--list-prefix-until (car (aref sub-ctx 3)) s-items))
+                           (egaf--list-prefix-until (car (aref sub-ctx 4)) s-grps)
+                           (egaf--list-prefix-until (car (aref sub-ctx 5)) s-ids)
+                           (and egaf--scene-runs-acc
+                                (egaf--list-prefix-until (car egaf--scene-runs-acc) s-runs))
+                           (egaf--list-prefix-until (car texts-cell) s-txts))
+                   (aref sub-ctx 1))))))))
 
 ;;;; Spatial Text Geometry & Top-Level GPU Visual Text Compositor
 
@@ -2500,6 +2646,7 @@ commits the full scene cleanly to the new `egfx-canvas'."
     (clrhash (egaf--scene-lbox-runs scene))
     (clrhash (egaf--scene-vtext-items scene))
     (clrhash (egaf--scene-vec-cache scene))
+    (remhash scene egaf--scene-subcache-map)
     (setf (egaf--scene-last-bg scene) nil
           (egaf--scene-last-canvas scene) nil
           (egaf--scene-last-op-count scene) 0
@@ -2527,7 +2674,19 @@ commits the full scene cleanly to the new `egfx-canvas'."
         (clrhash (egaf--scene-scroll-groups scene))
         (clrhash (egaf--scene-id-to-item scene))
         (clrhash lbox-runs-ht)
+        (when (> (hash-table-count egaf--scene-lbox-meta) 8192)
+          (clrhash egaf--scene-lbox-meta))
         (let* ((ui-sc (float (or (plist-get state :ui-scale) 1.0)))
+               (insp (plist-get state :inspector))
+               (sub-entry (or (gethash scene egaf--scene-subcache-map)
+                              (puthash scene
+                                       (list nil
+                                             (make-hash-table :test #'eq :size 1024)
+                                             (make-hash-table :test #'eq :size 1024))
+                                       egaf--scene-subcache-map)))
+               (prev-sub-ht (nth 1 sub-entry))
+               (next-sub-ht (nth 2 sub-entry))
+               (dirty-ht (unless insp (make-hash-table :test #'eq :size 32)))
                (root-gid (if (> (abs (- ui-sc 1.0)) 0.001)
                              (let ((rg (egaf--scene-intern-gid scene "__egaf_ui_scale_root__")))
                                (egaf--scene-emit-group
@@ -2537,13 +2696,38 @@ commits the full scene cleanly to the new `egfx-canvas'."
                                rg)
                            0))
                (egaf--scene-runs-acc (cons nil lbox-runs-ht)))
+          (clrhash next-sub-ht)
+          (when (or insp (not (eq (car sub-entry) (plist-get state :style))))
+            (clrhash prev-sub-ht)
+            (setcar sub-entry (plist-get state :style)))
+          (when dirty-ht
+            (cl-labels ((mark-lb (lb)
+                          (while (and lb (not (gethash lb dirty-ht)))
+                            (puthash lb t dirty-ht)
+                            (setq lb (gethash lb egaf--lbox-parent-cache)))))
+              (dolist (hk (plist-get state :hovered-keys))
+                (mark-lb (egaf--lbox-find-by-key lbox hk)))
+              (when-let* ((hk1 (plist-get state :hovered-key)))
+                (mark-lb (egaf--lbox-find-by-key lbox hk1)))
+              (when-let* ((ak (plist-get state :active-key)))
+                (mark-lb (egaf--lbox-find-by-key lbox ak)))
+              (when-let* ((fid (plist-get state :focused-id)))
+                (mark-lb (or (egaf-lbox-find lbox fid)
+                             (egaf--lbox-find-by-key lbox fid))))))
           (setf (egaf--scene-root-gid scene) root-gid)
           (when (and bg (not (equal bg (egaf--scene-last-bg scene))))
             (setf (egaf--scene-last-bg scene) bg)
             (push (list :bg bg) (car ops-cell)))
-          (egaf--scene-walk scene lbox root-gid 0.0 0.0 0 0
-                            ops-cell visited-items visited-groups
-                            texts-cell state nil)
+          (let ((egaf--scene-sub-ctx
+                 (and dirty-ht
+                      (vector prev-sub-ht next-sub-ht dirty-ht
+                              (list nil) (list nil) (list nil) (list 0)))))
+            (egaf--scene-walk scene lbox root-gid 0.0 0.0 0 0
+                              ops-cell visited-items visited-groups
+                              texts-cell state nil))
+          (unless insp
+            (setcar (cdr sub-entry) next-sub-ht)
+            (setcar (cddr sub-entry) prev-sub-ht))
           (setf (egaf--scene-text-runs scene)
                 (vconcat (nreverse (car egaf--scene-runs-acc))))
           (egaf--scene-emit-inspector scene ops-cell visited-items state root-gid))
@@ -2711,6 +2895,190 @@ is non-nil, defers child screen-coord recalculation for lazy pointer sync."
           (cl-incf (egaf--scene-flush-count scene))
           (setf (egaf--scene-last-op-count scene) (length ops)
                 (egaf--scene-last-scroll-only scene) t)
+          (let ((t-app0 (and egaf--bench-sink (float-time))))
+            (condition-case err
+                (egfx-scene-apply canvas ops)
+              (error
+               (egaf--scene-reset scene)
+               (ignore-errors (egfx-scene-apply canvas '((:clear))))
+               (signal (car err) (cdr err))))
+            (when t-app0
+              (aset egaf--bench-sink 4
+                    (+ (aref egaf--bench-sink 4) (* 1000.0 (- (float-time) t-app0)))))))
+        t))))
+
+(defun egaf--scene-collect-descendant-gids (live-groups root-gid)
+  "Return hash table containing ROOT-GID and any descendant group in LIVE-GROUPS."
+  (let ((sub (make-hash-table :test #'eql :size 8)))
+    (puthash root-gid t sub)
+    (maphash
+     (lambda (gid gop)
+       (unless (gethash gid sub)
+         (let ((cur (plist-get (cddr gop) :parent))
+               (hops 0))
+           (while (and (integerp cur) (> cur 0) (< hops 16))
+             (if (or (= cur root-gid) (gethash cur sub))
+                 (progn
+                   (puthash gid t sub)
+                   (setq cur 0))
+               (let ((pop (gethash cur live-groups)))
+                 (setq cur (and pop (plist-get (cddr pop) :parent))
+                       hops (1+ hops))))))))
+     live-groups)
+    sub))
+
+(defun egaf--scene-flush-virtual-scroll (scene canvas scroll-id slb state)
+  "Reconcile strictly virtual scroll subtree SLB in O(k) without full app walk."
+  (when-let* ((canvas (and canvas (egfx-live-p canvas) canvas))
+              ((not (plist-get state :inspector)))
+              (info (gethash scroll-id (egaf--scene-scroll-groups scene)))
+              ((not (plist-get info :has-sticky)))
+              (sgid (plist-get info :gid))
+              (parent-gid (plist-get info :parent))
+              (clip (plist-get info :clip))
+              (lx (plist-get info :lx))
+              (ly (plist-get info :ly))
+              (my-stack-z (plist-get info :stack-z))
+              (my-depth (plist-get info :depth))
+              (opac (plist-get info :opac))
+              (sb-z (plist-get info :sb-z)))
+    (let* ((t-walk0 (and egaf--bench-sink (float-time)))
+           (sx (float (or (egaf-lbox-scroll-x slb) 0.0)))
+           (sy (float (or (egaf-lbox-scroll-y slb) 0.0)))
+           (style (plist-get state :style))
+           (live-items (egaf--scene-live-items scene))
+           (live-groups (egaf--scene-live-groups scene))
+           (old-sub-gids (egaf--scene-collect-descendant-gids live-groups sgid))
+           (ops-cell (list nil))
+           (visited-items (egaf--scene-visited-items-scratch scene))
+           (visited-groups (egaf--scene-visited-groups-scratch scene))
+           (texts-cell (list nil))
+           (lbox-runs-ht (egaf--scene-lbox-runs scene))
+           (old-runs (egaf--scene-text-runs scene))
+           (kept-runs nil)
+           (gop (list :group sgid :parent parent-gid :z 0 :visible t
+                      :tx (- sx) :ty (- sy) :scale 1.0 :opacity 1.0
+                      :clip clip)))
+      (clrhash visited-items)
+      (clrhash visited-groups)
+      (when (vectorp old-runs)
+        (dotimes (i (length old-runs))
+          (let ((r (aref old-runs i)))
+            (if (gethash (aref r 3) old-sub-gids)
+                (remhash (aref r 0) lbox-runs-ht)
+              (push r kept-runs)))))
+      (puthash scroll-id (plist-put (copy-sequence info) :lbox slb)
+               (egaf--scene-scroll-groups scene))
+      (egaf--scene-invalidate-subcache-ancestors scene slb)
+      (dolist (ch (egaf-lbox-children slb))
+        (egaf--scene-invalidate-subcache-ancestors scene ch))
+      (let ((egaf--scene-runs-acc (cons nil lbox-runs-ht))
+            (egaf--scene-sub-ctx nil))
+        (egaf--scene-emit-group scene ops-cell visited-groups gop)
+        (dolist (ch (egaf-lbox-children slb))
+          (egaf--scene-walk scene ch sgid lx ly my-stack-z (1+ my-depth)
+                            ops-cell visited-items visited-groups
+                            texts-cell state (cons ly sy) opac))
+        (egaf--scene-emit-scrollbar scene ops-cell visited-items slb parent-gid
+                                    sb-z style scroll-id sx sy)
+        (setf (egaf--scene-text-runs scene)
+              (vconcat (nreverse kept-runs)
+                       (nreverse (car egaf--scene-runs-acc)))))
+      (let ((stale-items nil)
+            (stale-groups nil))
+        (maphash (lambda (id op)
+                   (when (and (gethash (plist-get (cddr op) :group) old-sub-gids)
+                              (not (gethash id visited-items)))
+                     (push id stale-items)))
+                 live-items)
+        (dolist (id stale-items)
+          (remhash id live-items)
+          (remhash id (egaf--scene-patched-items scene))
+          (push (list :remove id) (car ops-cell)))
+        (maphash (lambda (gid _)
+                   (unless (gethash gid visited-groups)
+                     (push gid stale-groups)))
+                 old-sub-gids)
+        (dolist (gid stale-groups)
+          (remhash gid live-groups)
+          (push (list :remove-group gid) (car ops-cell))))
+      (let ((ops (nreverse (car ops-cell))))
+        (when t-walk0
+          (aset egaf--bench-sink 3
+                (+ (aref egaf--bench-sink 3) (* 1000.0 (- (float-time) t-walk0))))
+          (aset egaf--bench-sink 15
+                (+ (aref egaf--bench-sink 15) (length ops))))
+        (cl-incf (egaf--scene-flush-count scene))
+        (setf (egaf--scene-last-op-count scene) (length ops)
+              (egaf--scene-last-scroll-only scene) nil)
+        (when ops
+          (let ((t-app0 (and egaf--bench-sink (float-time))))
+            (condition-case err
+                (egfx-scene-apply canvas ops)
+              (error
+               (egaf--scene-reset scene)
+               (ignore-errors (egfx-scene-apply canvas '((:clear))))
+               (signal (car err) (cdr err))))
+            (when t-app0
+              (aset egaf--bench-sink 4
+                    (+ (aref egaf--bench-sink 4) (* 1000.0 (- (float-time) t-app0)))))))
+        t))))
+
+(defun egaf--scene-hover-fast-eligible-p (scene lb)
+  "Return non-nil if LB's `:hover' delta can be patched without child walk."
+  (when-let* ((meta (and (egaf-lbox-p lb) (gethash lb egaf--scene-lbox-meta)))
+              ((eq (aref meta 0) scene))
+              (node (egaf-lbox-node lb))
+              (props (egaf-node-props node)))
+    (and (not (eq (egaf-node-type node) 'editable))
+         (null (egaf-lbox-sticky-offset lb))
+         (null (plist-get props :transition))
+         (null (plist-get props :transform))
+         (let ((hov (or (plist-get props :hover) (plist-get props :hover-style))))
+           (and (listp hov)
+                (not (plist-member hov :opacity))
+                (not (plist-member hov :transform))
+                (not (plist-member hov :transition)))))))
+
+(defun egaf--scene-patch-hover (scene canvas lbs state)
+  "Patch `:hover' pseudo-styles for LBS in O(1) without walking full scene tree."
+  (when (and scene canvas (egfx-live-p canvas) lbs
+             (not (plist-get state :inspector))
+             (cl-every (lambda (lb) (egaf--scene-hover-fast-eligible-p scene lb))
+                       lbs))
+    (let ((ops-cell (list nil))
+          (visited-items (egaf--scene-visited-items-scratch scene))
+          (visited-groups (egaf--scene-visited-groups-scratch scene))
+          (texts-cell (list nil))
+          (egaf--scene-shallow-walk-p t)
+          (egaf--scene-sub-ctx nil)
+          (egaf--scene-runs-acc nil))
+      (clrhash visited-items)
+      (clrhash visited-groups)
+      (dolist (lb lbs)
+        (egaf--scene-invalidate-subcache-ancestors scene lb)
+        (let* ((meta (gethash lb egaf--scene-lbox-meta))
+               (old-ids (aref meta 8)))
+          (egaf--scene-walk scene lb
+                            (aref meta 1) (aref meta 2) (aref meta 3)
+                            (aref meta 4) (aref meta 5)
+                            ops-cell visited-items visited-groups
+                            texts-cell state
+                            (aref meta 6) (aref meta 7))
+          (let* ((new-meta (gethash lb egaf--scene-lbox-meta))
+                 (new-ids (and new-meta (aref new-meta 8))))
+            (dolist (oid old-ids)
+              (unless (memql oid new-ids)
+                (remhash oid (egaf--scene-live-items scene))
+                (remhash oid (egaf--scene-patched-items scene))
+                (push (list :remove oid) (car ops-cell)))))))
+      (let ((ops (nreverse (car ops-cell))))
+        (cl-incf (egaf--scene-flush-count scene))
+        (setf (egaf--scene-last-op-count scene) (length ops)
+              (egaf--scene-last-scroll-only scene) nil)
+        (when ops
+          (when egaf--bench-sink
+            (aset egaf--bench-sink 15 (+ (aref egaf--bench-sink 15) (length ops))))
           (let ((t-app0 (and egaf--bench-sink (float-time))))
             (condition-case err
                 (egfx-scene-apply canvas ops)
