@@ -9862,5 +9862,67 @@ SQLite bookmark deletion tombstones, Omni-Switcher `Other Devices' recall,
       (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers t)))
       (egfx-browser--shell-teardown-if-idle))))
 
+(ert-deftest egfx-browser-test-window-chrome-zeroing-and-full-bleed-shell ()
+  "Verify `egfx-browser-mode' clears fringes/margins/scrollbars and bleeds shell to frame edges."
+  (let ((egfx-default-backend 'mock)
+        (egfx-browser--force-egaf-shell t)
+        (egfx-browser-chrome-engine 'egaf)
+        (orig-buf (current-buffer))
+        (win (selected-window))
+        (plain (generate-new-buffer " *egfx-browser-plain*"))
+        (b1 nil))
+    (unwind-protect
+        (progn
+          (with-current-buffer plain
+            (setq-local left-margin-width 8
+                        right-margin-width 8))
+          (set-window-buffer win plain)
+          (set-window-margins win 8 8)
+          (should (equal (window-margins win) '(8 . 8)))
+          (setq b1 (egfx-browser-open "https://edge-bleed.example/"))
+          (set-window-buffer win b1)
+          (egfx-browser--on-window-buffer-change win)
+          (with-current-buffer b1
+            (should (eql left-fringe-width 0))
+            (should (eql right-fringe-width 0))
+            (should (eql left-margin-width 0))
+            (should (eql right-margin-width 0))
+            (should (null vertical-scroll-bar))
+            (should (null horizontal-scroll-bar))
+            (should (null tab-line-format)))
+          (should (equal (window-margins win) '(nil)))
+          ;; Simulated GUI frame with `internal-border-width = 10' + fringes/scrollbars:
+          ;; both browser chrome topbar and primary WebView bleed flush to `(0 .. 1440)'.
+          (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _f) t))
+                    ((symbol-function 'frame-parent) (lambda (_f) nil))
+                    ((symbol-function 'frame-parameter) (lambda (_f _k) nil))
+                    ((symbol-function 'window-inside-pixel-edges) (lambda (_w) '(26 10 1407 803)))
+                    ((symbol-function 'window-pixel-edges) (lambda (_w) '(10 10 1428 819)))
+                    ((symbol-function 'frame-internal-border-width) (lambda (_f) 10))
+                    ((symbol-function 'frame-native-width) (lambda (_f) 1440))
+                    ((symbol-function 'frame-native-height) (lambda (_f) 847))
+                    ((symbol-function 'frame-char-width) (lambda (_f) 7))
+                    ((symbol-function 'frame-char-height) (lambda (_f) 16))
+                    ((symbol-function 'window-mode-line-height) (lambda (_w) 16))
+                    ((symbol-function 'window-bottom-divider-width) (lambda (_w) 0))
+                    ((symbol-function 'window-right-divider-width) (lambda (_w) 0))
+                    ((symbol-function 'window-at-side-p)
+                     (lambda (_w side) (memq side '(left right top)))))
+            (let* ((geom (egfx-browser--window-shell-geometry win))
+                   (cr (plist-get geom :chrome-rect))
+                   (pr (plist-get geom :primary-rect)))
+              (should (equal (list (nth 0 cr) (nth 1 cr) (nth 2 cr)) '(0 0 1440)))
+              (should (= (nth 0 pr) 0))
+              (should (= (nth 2 pr) 1440))
+              (should (= (+ (nth 1 pr) (nth 3 pr)) 803))))
+          ;; Switching back to `plain' restores its 8-column margins automatically.
+          (set-window-buffer win plain)
+          (should (equal (window-margins win) '(8 . 8))))
+      (when (window-live-p win)
+        (set-window-buffer win orig-buf))
+      (when (buffer-live-p plain) (kill-buffer plain))
+      (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers t)))
+      (egfx-browser--shell-teardown-if-idle))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

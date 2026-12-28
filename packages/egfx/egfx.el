@@ -128,6 +128,10 @@
 ;; Synchronize geometry and floating-panel occlusion holes for TARGET.
 ;;;###autoload (autoload 'egfx-refresh "egfx" nil nil)
 ;;
+;; Function: egfx-window-viewport (window)
+;; Return full-bleed pixel viewport plist for Emacs WINDOW, or nil.
+;;;###autoload (autoload 'egfx-window-viewport "egfx" nil nil)
+;;
 ;; Macro: egfx-with-sync-inhibited (&rest body)
 ;; Execute BODY while coalescing geometry sync triggers into a single pass.
 ;;

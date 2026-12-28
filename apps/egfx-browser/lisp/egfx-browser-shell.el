@@ -794,22 +794,35 @@ and rasterizes glyphs natively at `dp * ui-scale * OS-DPI'."
   (or egfx-browser--shell-sidebar-expanded
       (eq (egfx-browser--effective-chrome-layout) 'sidebar)))
 
+(defun egfx-browser--window-viewport (win)
+  "Resolve full-bleed viewport plist for live browser window WIN."
+  (when (window-live-p win)
+    (if (fboundp 'egfx-window-viewport)
+        (egfx-window-viewport win)
+      (let* ((frame (window-frame win))
+             (edges (window-inside-pixel-edges win))
+             (p-edges (window-pixel-edges win))
+             (out-r (max 0 (- (nth 2 p-edges) (nth 2 edges))))
+             (has-right-neighbor (not (window-at-side-p win 'right)))
+             (cw (max 4 (or (ignore-errors (frame-char-width frame)) 7)))
+             (need-div (and has-right-neighbor (< out-r 5)))
+             (div-r (if (and need-div (= out-r 0)) 1 0))
+             (hit-r (if need-div
+                        (float (min (1- cw) (max 0 (- 6 out-r div-r))))
+                      0.0)))
+        (list :x (nth 0 edges)
+              :y (nth 1 edges)
+              :w (max 0 (- (nth 2 edges) (nth 0 edges)))
+              :h (max 0 (- (nth 3 edges) (nth 1 edges)))
+              :right-div div-r
+              :right-hit-inset hit-r)))))
+
 (defun egfx-browser--window-divider-insets (win)
   "Return `(DIV-VIS-R . HIT-R)' preserving Emacs right-neighbor resize border."
-  (if (not (window-live-p win))
-      (cons 0 0.0)
-    (let* ((frame (window-frame win))
-           (edges (window-inside-pixel-edges win))
-           (p-edges (window-pixel-edges win))
-           (out-r (max 0 (- (nth 2 p-edges) (nth 2 edges))))
-           (has-right-neighbor (not (window-at-side-p win 'right)))
-           (cw (max 4 (or (ignore-errors (frame-char-width frame)) 7)))
-           (need-div (and has-right-neighbor (< out-r 5)))
-           (div-r (if (and need-div (= out-r 0)) 1 0))
-           (hit-r (if need-div
-                      (float (min (1- cw) (max 0 (- 6 out-r div-r))))
-                    0.0)))
-      (cons div-r hit-r))))
+  (if-let* ((vp (egfx-browser--window-viewport win)))
+      (cons (or (plist-get vp :right-div) 0)
+            (float (or (plist-get vp :right-hit-inset) 0.0)))
+    (cons 0 0.0)))
 
 (cl-defun egfx-browser--compute-shell-geometry
     (win-x win-y win-w win-h
@@ -1016,14 +1029,12 @@ original host window closes or switches to a different buffer."
 
 (defun egfx-browser--window-shell-geometry (win)
   "Resolve live 3-state shell geometry plist for Emacs browser window WIN."
-  (when (window-live-p win)
+  (when-let* ((vp (egfx-browser--window-viewport win)))
     (let* ((buf (window-buffer win))
-           (edges (window-inside-pixel-edges win))
-           (wx (nth 0 edges))
-           (wy (nth 1 edges))
-           (ww (max 1 (- (nth 2 edges) wx)))
-           (wh (max 1 (- (nth 3 edges) wy)))
-           (insets (egfx-browser--window-divider-insets win))
+           (wx (plist-get vp :x))
+           (wy (plist-get vp :y))
+           (ww (max 1 (plist-get vp :w)))
+           (wh (max 1 (plist-get vp :h)))
            (fs-active (plist-get (frame-parameter (window-frame win)
                                                   'egfx-browser-fullscreen-state)
                                  :active))
@@ -1038,8 +1049,8 @@ original host window closes or switches to a different buffer."
        :sidebar-open (egfx-browser--shell-sidebar-open-p)
        :split-active (and sec t)
        :split-ratio egfx-browser--split-ratio
-       :right-div (car insets)
-       :right-hit (cdr insets)
+       :right-div (or (plist-get vp :right-div) 0)
+       :right-hit (float (or (plist-get vp :right-hit-inset) 0.0))
        :frame (window-frame win)))))
 
 (defun egfx-browser--shell-strip-stale-header-line (win)
@@ -1074,18 +1085,18 @@ original host window closes or switches to a different buffer."
                     :right-hit-inset hit-r
                     :visible (and (> rw 0) (> rh 0)
                                   (eq (frame-visible-p frame) t) t))))
-        (let* ((edges (window-inside-pixel-edges win))
-               (insets (egfx-browser--window-divider-insets win))
-               (rx (nth 0 edges))
-               (ry (nth 1 edges))
-               (rw (max 0 (- (nth 2 edges) rx (car insets))))
-               (rh (max 0 (- (nth 3 edges) ry))))
-          (list :frame frame :window win :buffer buffer
-                :x rx :y ry :w rw :h rh
-                :clip (list rx ry rw rh)
-                :right-hit-inset (cdr insets)
-                :visible (and (> rw 0) (> rh 0)
-                              (eq (frame-visible-p frame) t) t)))))))
+        (when-let* ((vp (egfx-browser--window-viewport win)))
+          (let* ((rx (plist-get vp :x))
+                 (ry (plist-get vp :y))
+                 (rw (max 0 (- (plist-get vp :w) (or (plist-get vp :right-div) 0))))
+                 (rh (max 0 (plist-get vp :h)))
+                 (hit-r (float (or (plist-get vp :right-hit-inset) 0.0))))
+            (list :frame frame :window win :buffer buffer
+                  :x rx :y ry :w rw :h rh
+                  :clip (list rx ry rw rh)
+                  :right-hit-inset hit-r
+                  :visible (and (> rw 0) (> rh 0)
+                                (eq (frame-visible-p frame) t) t))))))))
 
 (defun egfx-browser--shell-webview-rect (buffer)
   "Custom `egfx' `:rect-fn' positioning BUFFER's native WebView container."
@@ -4758,12 +4769,15 @@ clicks on visible tabs (0.0px layout jitter)."
                    :state '(:rev 0)
                    :render (lambda (a s w h)
                              (egfx-browser--render-sidebar a s w h t))))))
-        (let ((frame-resize-pixelwise t))
+        (let ((frame-resize-pixelwise t)
+              (ibw (max 0 (or (ignore-errors (frame-internal-border-width parent)) 0))))
           (set-frame-size egfx-browser--drawer-frame dw dh t)
           (when-let* ((cv (and (egaf-live-p egfx-browser--drawer-app)
                                (egaf-canvas-of egfx-browser--drawer-app))))
             (egfx-configure cv :width dw :height dh))
-          (set-frame-position egfx-browser--drawer-frame dx dy))
+          (set-frame-position egfx-browser--drawer-frame
+                              (max 0 (- dx ibw))
+                              (max 0 (- dy ibw))))
         (when (egaf-live-p egfx-browser--drawer-app)
           (egaf-update egfx-browser--drawer-app :rev #'1+))
         (unless (frame-visible-p egfx-browser--drawer-frame)

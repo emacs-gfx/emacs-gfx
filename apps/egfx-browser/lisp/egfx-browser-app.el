@@ -4180,6 +4180,7 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
         (when (window-live-p w)
           (let ((buf (window-buffer w)))
             (when (memq buf egfx-browser--live-buffers)
+              (egfx-browser--sync-window-chrome buf)
               (let ((host (buffer-local-value 'egfx-browser--host-window buf)))
                 (when (and (eq w (selected-window))
                            (not (and (window-live-p egfx-browser--last-browser-window)
@@ -4316,8 +4317,23 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
                          (egfx-browser--refresh-all-chrome)
                          (egfx-browser--tabs-refresh-buffer))))))
 
+(defun egfx-browser--sync-window-chrome (buf)
+  "Suppress text fringes, margins, and Emacs scroll-bars on windows showing BUF."
+  (when (buffer-live-p buf)
+    (dolist (w (get-buffer-window-list buf nil t))
+      (when (window-live-p w)
+        (set-window-fringes w 0 0)
+        (set-window-margins w nil nil)
+        (when (fboundp 'set-window-scroll-bars)
+          (set-window-scroll-bars w 0 nil 0 nil))))))
+
+(defun egfx-browser--sync-current-buffer-chrome (&optional _win)
+  "Sync zero-fringe/margin/scrollbar chrome for current `egfx-browser-mode' buffer."
+  (when (derived-mode-p 'egfx-browser-mode)
+    (egfx-browser--sync-window-chrome (current-buffer))))
+
 (defun egfx-browser--disable-modal ()
-  "Keep modal prose and line-wrap minor modes off in `egfx-browser-mode' buffers."
+  "Keep modal prose, line-wrap, fringes, and margins off in `egfx-browser-mode'."
   (when (derived-mode-p 'egfx-browser-mode)
     (when (and (bound-and-true-p auto-modal-mode)
                (fboundp 'auto-modal-mode))
@@ -4328,7 +4344,18 @@ When BACKGROUND is non-nil, keep it lazy until first displayed."
     (setq-local cursor-type nil
                 cursor-in-non-selected-windows nil
                 truncate-lines t
-                word-wrap nil)))
+                word-wrap nil
+                left-fringe-width 0
+                right-fringe-width 0
+                left-margin-width 0
+                right-margin-width 0
+                fringe-indicator-alist nil
+                fringe-cursor-alist nil
+                vertical-scroll-bar nil
+                horizontal-scroll-bar nil
+                show-trailing-whitespace nil
+                tab-line-format nil)
+    (egfx-browser--sync-window-chrome (current-buffer))))
 
 (defun egfx-browser--enforce-no-cursor (&optional _win)
   "Keep Emacs buffer cursor hidden behind WebView even if modal modes override it."
@@ -4360,9 +4387,20 @@ raw-key passthrough."
   (setq-local buffer-read-only t)
   (use-local-map (egfx-browser--active-mode-map))
   (setq-local cursor-type nil
-              cursor-in-non-selected-windows nil)
+              cursor-in-non-selected-windows nil
+              left-fringe-width 0
+              right-fringe-width 0
+              left-margin-width 0
+              right-margin-width 0
+              fringe-indicator-alist nil
+              fringe-cursor-alist nil
+              vertical-scroll-bar nil
+              horizontal-scroll-bar nil
+              show-trailing-whitespace nil
+              tab-line-format nil)
   (add-hook 'after-change-major-mode-hook #'egfx-browser--disable-modal 95 t)
   (add-hook 'after-change-major-mode-hook #'egfx-browser--enforce-no-cursor 95 t)
+  (add-hook 'window-configuration-change-hook #'egfx-browser--sync-current-buffer-chrome nil t)
   (add-hook 'pre-redisplay-functions #'egfx-browser--enforce-no-cursor nil t)
   (when (fboundp 'egfx-browser--pw-install-buffer-hooks)
     (egfx-browser--pw-install-buffer-hooks))
@@ -6447,6 +6485,7 @@ Call again (or run `egfx-browser-pip-close') to dock the tab back."
                      (left-fringe . 0)
                      (right-fringe . 0)
                      (internal-border-width . 1)
+                     (egfx-preserve-internal-border . t)
                      (background-color . "#111318"))))))
         (with-current-buffer buf
           (when egfx-browser--web-focused

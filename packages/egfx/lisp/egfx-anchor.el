@@ -315,6 +315,100 @@ where `TVEC' is `[EMBEDDED-P REL-X REL-Y TOP-WID TOP-TITLE TOP-W TOP-H]'."
                     :clip (list clip-x clip-y clip-w clip-h)
                     :visible (and in-view (eq (frame-visible-p frame) t) t)))))))))
 
+(defun egfx-window-viewport (window)
+  "Return full-bleed pixel viewport plist for Emacs WINDOW, or nil.
+Resolves `(:x X :y Y :w W :h H :right-div DIV-R :right-hit-inset HIT-R)'
+spanning WINDOW's full pixel allocation (ignoring text fringes, margins, and
+Emacs scroll-bars) and bleeding outer top-level GUI frame edges across
+`frame-internal-border-width' to `0' / `frame-native-width' /
+`frame-native-height' while preserving Emacs `header-line', `tab-line',
+`tab-bar', `mode-line', `window-divider', and the 1px `vertical-border'
+with a 5px drag-resize hit zone."
+  (when (and (windowp window) (window-live-p window))
+    (let* ((frame (window-frame window))
+           (gui-p (and (framep frame)
+                       (frame-live-p frame)
+                       (display-graphic-p frame)
+                       t))
+           (bleed-frame-p
+            (and gui-p
+                 (null (frame-parent frame))
+                 (not (frame-parameter frame 'egfx-preserve-internal-border))))
+           (i-edges (window-inside-pixel-edges window))
+           (p-edges (window-pixel-edges window))
+           (il (nth 0 i-edges)) (it (nth 1 i-edges))
+           (ir (nth 2 i-edges)) (ib (nth 3 i-edges))
+           (pl (nth 0 p-edges)) (pt (nth 1 p-edges))
+           (pr (nth 2 p-edges)) (pb (nth 3 p-edges))
+           (ibw (if bleed-frame-p
+                    (max 0 (or (ignore-errors (frame-internal-border-width frame)) 0))
+                  0))
+           (fw (if bleed-frame-p
+                   (or (ignore-errors (frame-native-width frame))
+                       (frame-pixel-width frame))
+                 0))
+           (fh (if bleed-frame-p
+                   (or (ignore-errors (frame-native-height frame))
+                       (frame-pixel-height frame))
+                 0))
+           (cw (max 4 (or (ignore-errors (frame-char-width frame)) 7)))
+           (ch (max 8 (or (ignore-errors (frame-char-height frame)) 16)))
+           (has-left-neighbor (not (window-at-side-p window 'left)))
+           (has-right-neighbor (not (window-at-side-p window 'right)))
+           (at-left (and bleed-frame-p (not has-left-neighbor)
+                         (<= pl (+ ibw 1))))
+           (at-right (and bleed-frame-p (not has-right-neighbor)
+                          (>= fw pr)
+                          (<= (- fw pr) (+ ibw (* 2 cw)))))
+           (has-top-bars (> it pt))
+           (at-top (and bleed-frame-p (not has-top-bars)
+                        (window-at-side-p window 'top)
+                        (<= pt (+ ibw 1))))
+           (ml-h (max 0 (or (ignore-errors (window-mode-line-height window)) 0)))
+           (bdiv (max 0 (or (ignore-errors (window-bottom-divider-width window)) 0)))
+           (rdiv (if gui-p
+                     (max 0 (or (ignore-errors (window-right-divider-width window)) 0))
+                   (max 0 (- pr ir))))
+           (raw-bot (if gui-p (- pb ml-h bdiv) ib))
+           (at-bottom (and bleed-frame-p (= ml-h 0) (= bdiv 0)
+                           (window-at-side-p window 'bottom)
+                           (>= fh pb)
+                           (<= (- fh pb) (+ ibw (* 2 ch)))))
+           (native-hit-inset-p
+            (and (fboundp 'egfx--native-surface-configure)
+                 (let ((mx (cdr-safe (func-arity #'egfx--native-surface-configure))))
+                   (or (eq mx 'many) (and (integerp mx) (>= mx 33))))))
+           (out-r rdiv)
+           (need-div-zone (and has-right-neighbor (< out-r 5)))
+           ;; Preserve Emacs's 1px `vertical-border' visually, and expose a
+           ;; 5px drag-resize hit zone (via invisible native hit-passthrough
+           ;; when supported, or fallback right inset on older binaries).
+           (div-vis-r (cond ((not need-div-zone) 0)
+                            (native-hit-inset-p (if (= out-r 0) 1 0))
+                            (t (min (1- cw) (max 1 (- 5 out-r))))))
+           (hit-r (if (and need-div-zone native-hit-inset-p)
+                      (float (min (1- cw) (max 0 (- 6 out-r div-vis-r))))
+                    0.0))
+           (eff-l (cond (at-left 0)
+                        (gui-p pl)
+                        (t il)))
+           (eff-t (cond (at-top 0)
+                        (has-top-bars it)
+                        (gui-p pt)
+                        (t it)))
+           (eff-r (cond (at-right (max fw (- pr rdiv)))
+                        (gui-p (- pr rdiv))
+                        (t ir)))
+           (eff-b (cond (at-bottom (max fh raw-bot))
+                        (gui-p (max ib raw-bot))
+                        (t ib))))
+      (list :x eff-l
+            :y eff-t
+            :w (max 0 (- eff-r eff-l))
+            :h (max 0 (- eff-b eff-t))
+            :right-div div-vis-r
+            :right-hit-inset hit-r))))
+
 (defun egfx--anchor-resolve (anchor surface)
   "Resolve ANCHOR for SURFACE into a normalized geometry plist or nil."
   (when anchor
@@ -344,37 +438,22 @@ where `TVEC' is `[EMBEDDED-P REL-X REL-Y TOP-WID TOP-TITLE TOP-W TOP-H]'."
                      orig-win)
                     ((and (bufferp owner-buf) (buffer-live-p owner-buf))
                      (get-buffer-window owner-buf t))
-                    (t nil))))
-         (when (and (windowp win) (window-live-p win))
+                    (t nil)))
+              (vp (and (windowp win) (window-live-p win)
+                       (egfx-window-viewport win))))
+         (when vp
            (let* ((frame (window-frame win))
-                  (edges (window-inside-pixel-edges win))
-                  (p-edges (window-pixel-edges win))
-                  (out-r (max 0 (- (nth 2 p-edges) (nth 2 edges))))
-                  (has-right-neighbor (not (window-at-side-p win 'right)))
-                  (cw (max 4 (or (ignore-errors (frame-char-width frame)) 7)))
-                  (native-hit-inset-p
-                   (and (fboundp 'egfx--native-surface-configure)
-                        (let ((mx (cdr-safe (func-arity #'egfx--native-surface-configure))))
-                          (or (eq mx 'many) (and (integerp mx) (>= mx 33))))))
-                  (need-div-zone (and has-right-neighbor (< out-r 5)))
-                  ;; Preserve Emacs's 1px `vertical-border' visually, and expose a
-                  ;; 5px drag-resize hit zone (via invisible native hit-passthrough
-                  ;; when supported, or fallback right inset on older binaries).
-                  (div-vis-r (cond ((not need-div-zone) 0)
-                                   (native-hit-inset-p (if (= out-r 0) 1 0))
-                                   (t (min (1- cw) (max 1 (- 5 out-r))))))
-                  (hit-r (if (and need-div-zone native-hit-inset-p)
-                             (float (min (1- cw) (max 0 (- 6 out-r div-vis-r))))
-                           0.0))
+                  (div-vis-r (plist-get vp :right-div))
+                  (hit-r (plist-get vp :right-hit-inset))
                   (m (or (egfx--anchor-margins anchor) '(0 0 0 0)))
                   (mt (nth 0 m))
                   (mr (+ (nth 1 m) div-vis-r))
                   (mb (nth 2 m))
                   (ml (nth 3 m))
-                  (x (+ (nth 0 edges) ml))
-                  (y (+ (nth 1 edges) mt))
-                  (w (max 0 (- (nth 2 edges) (nth 0 edges) ml mr)))
-                  (h (max 0 (- (nth 3 edges) (nth 1 edges) mt mb))))
+                  (x (+ (plist-get vp :x) ml))
+                  (y (+ (plist-get vp :y) mt))
+                  (w (max 0 (- (plist-get vp :w) ml mr)))
+                  (h (max 0 (- (plist-get vp :h) mt mb))))
              (list :frame frame
                    :window win
                    :buffer (window-buffer win)
