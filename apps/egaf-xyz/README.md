@@ -24,10 +24,10 @@
 
 ## 2. Installation
 
-Requires **Node.js 18+** (`node`) for the built-in zero-dependency Xiaoyuzhou worker and **`mpv`** on `PATH` for background podcast audio playback:
-- **macOS**: `brew install node mpv`
-- **Linux**: `sudo apt install nodejs mpv` (or distro equivalent)
-- **Windows**: `winget install OpenJS.NodeJS.LTS mpv` (or `scoop install nodejs-lts mpv`)
+Requires **`mpv`** on `PATH` for background podcast audio playback. **Node.js 18+** is auto-detected across Windows, macOS, and Linux, or installed in one click via the in-app banner (`M-x egaf-nodejs-install`):
+- **macOS**: `brew install mpv` (optional: `node`)
+- **Linux**: `sudo apt install mpv` (or distro equivalent)
+- **Windows**: `winget install mpv` (or `scoop install mpv`)
 
 ### Option 1: egfx Package Archive (Recommended)
 

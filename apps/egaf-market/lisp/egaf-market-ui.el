@@ -33,6 +33,7 @@
 (declare-function egaf-market-dom-format-real-holding "egaf-market-dom" (row idx))
 (declare-function egaf-market-dom-commit-real-holdings "egaf-market-dom" (app diff &optional rollback))
 (declare-function egaf-market-configure-broker "egaf-market" ())
+(declare-function egaf-market--bootstrap "egaf-market" (app &optional force-probe))
 (declare-function egaf-market-export-report "egaf-market-emacs" (&optional buffer))
 (declare-function egaf-market-open-note "egaf-market-emacs" (&optional symbol date-anchor))
 
@@ -1011,11 +1012,27 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
            (preset (egaf-untracked (egaf-get app :font-preset 'quant)))
            (ovr (egaf-market-ui-style-overrides
                  preset (egaf-market-ui--dark-palette-p app pal)))
-           (ninfo (egaf-market-api-node-info t))
+           (init-ninfo (egaf-market-api-node-info t))
            (cv-info (and (egaf-canvas-of app) (egfx-live-p (egaf-canvas-of app))
                          (egfx-canvas-info (egaf-canvas-of app))))
            (gpu-b (or (plist-get cv-info :backend) egfx-default-backend 'native-gpu))
            (src-win (get-buffer-window (egaf-app-buffer app) (selected-frame)))
+           (run-probe
+            (lambda (papp)
+              (let ((fresh (egaf-market-api-node-info t)))
+                (when (egaf-live-p papp)
+                  (egaf-set papp :ninfo fresh))
+                (if (and (not mock-p) (not (plist-get fresh :ok)))
+                    (when (egaf-live-p papp)
+                      (egaf-set papp :probing nil))
+                  (when (egaf-live-p papp)
+                    (egaf-set papp :probing t))
+                  (egaf-market-api-health-check
+                   app (lambda (ok data _err)
+                         (when (egaf-live-p papp)
+                           (egaf-batch
+                             (egaf-set papp :probing nil)
+                             (when ok (egaf-set papp :report data))))))))))
            (pop
             (egaf-popup-open
              :name 'egaf-market-env-check
@@ -1027,9 +1044,10 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
              :backend (when mock-p 'mock)
              :headless (egaf-headless-p app)
              :placement 'center
-             :width 580
-             :height 392
-             :state (list :probing t :report nil)
+             :width 600
+             :height 412
+             :state (list :probing t :report nil :ninfo init-ninfo
+                          :install-state (egaf-nodejs-install-state))
              :keymap
              (lambda (_papp popup)
                (let ((km (make-sparse-keymap)))
@@ -1040,8 +1058,12 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
        (lambda (papp st _vw _vh)
          (let* ((probing (egaf-get papp :probing))
                 (rep (egaf-get papp :report))
+                (ninfo (egaf-get papp :ninfo init-ninfo))
+                (istate (egaf-get papp :install-state (egaf-nodejs-install-state)))
+                (inst-busy (plist-get istate :busy))
                 (nfont (egaf-market-ui--num-font st))
                 (node-ok (or mock-p (plist-get ninfo :ok)))
+                (nsrc (plist-get ninfo :source))
                 (srcs (plist-get rep :sources)))
            (egaf-vstack :width 'fill :height 'fill
                         :bg (egaf-style-get st :surface)
@@ -1053,21 +1075,18 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
                (egaf-hstack :gap 8.0 :align 'center
                  (egaf-text "运行环境与多源行情通道体检" :size 13.0 :weight 'bold
                             :color (egaf-style-get st :text))
-                 (egaf-ui-badge (if node-ok "环境就绪" "需安装 Node 18+")
-                             :variant (if node-ok 'success 'danger) :size 'xs :style st))
+                 (egaf-ui-badge (cond (node-ok "环境就绪")
+                                      (inst-busy "安装中…")
+                                      (t "需 Node 18+"))
+                                :variant (cond (node-ok 'success)
+                                               (inst-busy 'info)
+                                               (t 'danger))
+                                :size 'xs :style st))
                (egaf-hstack :gap 6.0 :align 'center
-                 (egaf-ui-button (if probing "测速中…" "重新测速")
+                 (egaf-ui-button (if probing "测速中…" "重新检测")
                               :id 'mkt-env-reprobe :variant 'secondary :size 'xs
-                              :on-click
-                              (lambda (_e)
-                                (when node-ok
-                                  (egaf-set papp :probing t)
-                                  (egaf-market-api-health-check
-                                   app (lambda (ok data _err)
-                                         (when (egaf-live-p papp)
-                                           (egaf-batch
-                                             (egaf-set papp :probing nil)
-                                             (when ok (egaf-set papp :report data)))))))))
+                              :disabled inst-busy
+                              :on-click (lambda (_e) (funcall run-probe papp)))
                  (egaf-ui-button "关闭 ESC" :id 'mkt-env-close :variant 'ghost :size 'xs
                               :on-click (lambda (_e)
                                           (when-let* ((pop (egaf-popup-active)))
@@ -1075,23 +1094,73 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
              (egaf-vstack :width 'fill :flex 1.0 :padding '(12 16) :gap 10.0
                (egaf-ui-kv-list
                 `(("EGFX 硬件图形后端" . ,(format "%s (Emacs %s)" gpu-b emacs-version))
-                  ("Node.js 守护运行时" . ,(if node-ok
-                                               (format "%s (%s)"
-                                                       (or (plist-get rep :node_version)
-                                                           (plist-get ninfo :version)
-                                                           "v18+")
-                                                       (or (plist-get ninfo :path) "builtin"))
-                                             "未检测到 Node.js 18+ (请执行 brew install node)"))
+                  ("Node.js 守护运行时"
+                   . ,(if node-ok
+                          (format "%s%s (%s)"
+                                  (or (plist-get rep :node_version)
+                                      (plist-get ninfo :version)
+                                      "v18+")
+                                  (pcase nsrc
+                                    ('managed " · 内置便携")
+                                    ('saved   " · 已选本地")
+                                    (_ ""))
+                                  (or (plist-get ninfo :path) "builtin"))
+                        (or (and inst-busy (plist-get istate :message))
+                            (plist-get ninfo :detail)
+                            "未检测到 Node.js 18+ 运行时")))
                   ("本地状态与快照目录" . ,(abbreviate-file-name (egaf-market-api--state-dir))))
                 :row-height 23.0 :font-size 11.0)
+               (unless node-ok
+                 (egaf-hstack :width 'fill :gap 8.0 :align 'center :wrap t
+                   (egaf-ui-button (if inst-busy "安装中…" "一键安装内置 Node 22")
+                                   :id 'mkt-env-install-node :variant 'primary :size 'xs
+                                   :disabled inst-busy :style st
+                                   :on-click
+                                   (lambda (_e)
+                                     (egaf-nodejs-install-async
+                                      :program-var 'egaf-market-node-program
+                                      :on-progress
+                                      (lambda (s)
+                                        (when (egaf-live-p papp)
+                                          (egaf-set papp :install-state s)))
+                                      :callback
+                                      (lambda (ok _info err)
+                                        (when (egaf-live-p papp)
+                                          (egaf-set papp :install-state (egaf-nodejs-install-state))
+                                          (if ok
+                                              (funcall run-probe papp)
+                                            (egaf-ui-notify
+                                             app (format "内置 Node 安装失败: %s" (or err ""))
+                                             :variant 'danger :duration 4.0 :placement 'top-center)))))))
+                   (egaf-ui-button (if (eq system-type 'windows-nt) "选择本地 node.exe" "选择本地 node")
+                                   :id 'mkt-env-pick-node :variant 'secondary :size 'xs
+                                   :disabled inst-busy :style st
+                                   :on-click
+                                   (lambda (_e)
+                                     (run-at-time
+                                      0 nil
+                                      (lambda ()
+                                        (condition-case err
+                                            (progn
+                                              (egaf-nodejs-select-executable 'egaf-market-node-program)
+                                              (when (egaf-live-p papp)
+                                                (funcall run-probe papp)))
+                                          (error
+                                           (when (egaf-live-p app)
+                                             (egaf-ui-notify
+                                              app (error-message-string err)
+                                              :variant 'warning :duration 4.0 :placement 'top-center))))))))))
                (egaf-divider)
                (egaf-text "全球多源容灾行情接口延迟实测" :size 11.5 :weight 'bold
                           :color (egaf-style-get st :text))
                (if (null srcs)
                    (egaf-box :width 'fill :flex 1.0 :align 'center :justify 'center
-                     (egaf-text (if probing "正在并发探测新浪、东财、腾讯与美股接口往返延迟…"
-                                  "安装 Node.js 18+ 后可自动探测全部行情源延迟")
-                                :size 11.5 :color (egaf-style-get st :text-muted)))
+                     (egaf-text (cond
+                                 (inst-busy (or (plist-get istate :message) "正在安装内置 Node.js…"))
+                                 (probing "正在并发探测新浪、东财、腾讯与美股接口往返延迟…")
+                                 (t (or (plist-get ninfo :install-hint)
+                                        "安装 Node.js 18+ 后可自动探测全部行情源延迟")))
+                                :size 11.5 :color (egaf-style-get st :text-muted) :wrap t))
                  (egaf-vstack :width 'fill :gap 6.0
                    (mapcar
                     (lambda (s)
@@ -1112,15 +1181,7 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
                                         :variant (if sok 'success 'danger) :size 'xs :style st)))))
                     srcs))))))))))
       (when-let* ((papp (and pop (egaf-popup-app pop))))
-        (if (and (not mock-p) (not (plist-get ninfo :ok)))
-            (egaf-set papp :probing nil)
-          (egaf-market-api-health-check
-           app
-           (lambda (ok data _err)
-             (when (egaf-live-p papp)
-               (egaf-batch
-                 (egaf-set papp :probing nil)
-                 (when ok (egaf-set papp :report data))))))))
+        (funcall run-probe papp))
       pop)))
 
 (defun egaf-market-ui-toggle-settings (app)
@@ -2968,10 +3029,14 @@ fractional zoom state so 1-bar adjustments feel smooth without jumpy steps."
          (s-ind (if intra-p 'vol (or sub-ind 'vol)))
          (bg-col (egaf-style-get st :bg)))
     (if (= nbars 0)
-        (egaf-box :key (or key 'kline-empty) :width 'fill :height height :flex flex
-                  :align 'center :justify 'center :bg bg-col
-          (egaf-text (format "正在加载 %s 行情序列…" (or symbol ""))
-                     :size 12.0 :color (egaf-style-get st :text-muted)))
+        (let ((node-missing (and (not (eq egfx-default-backend 'mock))
+                                 (not (plist-get (egaf-market-api-node-info) :ok)))))
+          (egaf-box :key (or key 'kline-empty) :width 'fill :height height :flex flex
+                    :align 'center :justify 'center :bg bg-col
+            (egaf-text (if node-missing
+                           "等待 Node.js 18+ 运行时就绪后加载行情（请点击上方「一键安装内置 Node」或选择本地路径）"
+                         (format "正在加载 %s 行情序列…" (or symbol "")))
+                       :size 12.0 :color (egaf-style-get st :text-muted))))
       (egaf-vstack
        :key (or key id 'kline-root) :id (or id 'mkt-kline-chart)
        :width 'fill :height (or height 'fill) :flex (or flex 1.0) :bg bg-col
@@ -8035,13 +8100,19 @@ unreadable skinny slivers."
            :badge (if broker-ok "已连接" "模拟盘模式")
            :description "可选接入长桥证券实盘接口，凭据以 0600 权限独立保存在本地 broker.json"
            :style st)
-          (egaf-ui-settings-row
-           "运行环境与多源行情连通体检"
-           (egaf-ui-button "诊断环境与行情源延迟…" :id 'mkt-set-env-check :variant 'secondary :size 'xs
-                        :on-click (lambda (_e) (egaf-market-ui-open-env-check app)))
-           :description (format "存储目录: %s (settings / watchlist / real_holdings / snapshot.json)"
-                                (abbreviate-file-name (egaf-market-api--state-dir)))
-           :style st)))))))
+          (let ((ninfo (unless (eq egfx-default-backend 'mock)
+                         (egaf-market-api-node-info))))
+            (egaf-ui-settings-row
+             "运行环境与多源行情连通体检"
+             (egaf-ui-button "诊断环境与行情源延迟…" :id 'mkt-set-env-check :variant 'secondary :size 'xs
+                          :on-click (lambda (_e) (egaf-market-ui-open-env-check app)))
+             :badge (cond ((eq egfx-default-backend 'mock) "Mock")
+                          ((plist-get ninfo :ok)
+                           (format "Node %s" (or (plist-get ninfo :version) "18+")))
+                          (t "需 Node 18+"))
+             :description (format "存储目录: %s (settings / watchlist / real_holdings / snapshot.json)"
+                                  (abbreviate-file-name (egaf-market-api--state-dir)))
+             :style st))))))))
 
 ;;;; Root Workstation Renderer & Compact Docked Sidebar Renderer
 
@@ -8055,24 +8126,20 @@ unreadable skinny slivers."
                              (eq (egaf-get app :paper-mode 'real) 'sim)
                              (< vw 920.0)
                              (egaf-get app :ticket-drawer-open nil)))
-         (node-missing-p (and (not (eq egfx-default-backend 'mock))
-                              (not (plist-get (egaf-market-api-node-info) :ok))))
          (updated (or (egaf-get app :updated-at) "—"))
          (kl (egaf-get app :kline))
          (q (plist-get kl :quote)))
     (egaf-vstack :width 'fill :height 'fill :bg (egaf-style-get st :bg)
       (egaf-market-ui--render-pulse-tape app st vw)
       (egaf-market-ui--render-toolbar app st vw)
-      (when node-missing-p
-        (egaf-hstack :id 'mkt-node-missing-banner
-                     :width 'fill :min-height 34.0 :padding '(6 14) :gap 10.0 :wrap t
-                     :align 'center :justify 'between
-                     :bg (egaf-color-alpha (egaf-style-get st :warning) 0.14)
-                     :border-bottom (list 1.0 (egaf-color-alpha (egaf-style-get st :warning) 0.45))
-          (egaf-text "未检测到 Node.js 18+ 运行时，实时行情守护进程暂未启动 (可执行 brew install node 或设置 egaf-market-node-program)"
-                     :size 11.0 :weight 'medium :color (egaf-style-get st :warning) :wrap t)
-          (egaf-ui-button "环境诊断" :id 'mkt-banner-env :variant 'secondary :size 'xs
-                       :on-click (lambda (_e) (egaf-market-ui-open-env-check app)))))
+      (egaf-ui-nodejs-banner
+       :key 'mkt-node-banner :id 'mkt-node-missing-banner
+       :program-var 'egaf-market-node-program
+       :extra-label "环境诊断"
+       :on-extra (lambda () (egaf-market-ui-open-env-check app))
+       :on-ready (lambda (_info)
+                   (when (and (egaf-live-p app) (fboundp 'egaf-market--bootstrap))
+                     (egaf-market--bootstrap app t))))
       (egaf-vstack :width 'fill :height 'fill :flex 1.0 :overflow 'hidden
         (pcase tab
           ('screener (egaf-market-ui--render-screener-tab app st vw))

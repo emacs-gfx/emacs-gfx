@@ -24,10 +24,10 @@
 
 ## 2. 安装指南
 
-运行需要 **Node.js 18+**（驱动内置零外部 npm 依赖的小宇宙通讯进程）与 **`mpv`**（驱动后台音频流与倍速播放）：
-- **macOS**：`brew install node mpv`
-- **Linux**：`sudo apt install nodejs mpv`（或对应发行版包管理器）
-- **Windows**：`winget install OpenJS.NodeJS.LTS mpv`（或 `scoop install nodejs-lts mpv`）
+后台音频流与倍速播放需安装 **`mpv`**；**Node.js 18+** 运行时自动探测，本机未安装时可在应用内点击「一键安装内置 Node」（或 `M-x egaf-nodejs-install`）自动安装共享便携版：
+- **macOS**：`brew install mpv`（`node` 可选）
+- **Linux**：`sudo apt install mpv`（或对应发行版包管理器）
+- **Windows**：`winget install mpv`（或 `scoop install mpv`）
 
 ### 方式一：通过 egfx 归档源安装（推荐）
 

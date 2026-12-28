@@ -2637,6 +2637,12 @@
           (egaf-xyz-ui--render-episode-player app st vw)
         (egaf-vstack :width 'fill :flex 1.0 :overflow 'hidden
           (egaf-xyz-ui--top-search-header app st vw)
+          (egaf-ui-nodejs-banner
+           :key 'xyz-node-banner :id 'xyz-node-missing-banner
+           :program-var 'egaf-xyz-node-program
+           :on-ready (lambda (_info)
+                       (when (egaf-live-p app)
+                         (egaf-xyz-api-load-home (egaf-xyz-ui--client app) app))))
           (pcase nav
             ('subscriptions  (egaf-xyz-ui--render-subscriptions app st vw))
             ('profile        (egaf-xyz-ui--render-profile app st vw))

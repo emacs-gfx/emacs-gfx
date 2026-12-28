@@ -3,9 +3,9 @@
 ;; Copyright (C) 2026 Kinney Zhang
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.1.1
+;; Version: 0.1.2
 ;; URL: https://github.com/emacs-gfx/egaf-xyz
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.27") (egaf "0.1.20"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.28") (egaf "0.1.22"))
 ;; Keywords: multimedia, applications, podcast, ui, egaf
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -323,7 +323,9 @@ Each entry is `(SYMBOL :label NAME :short SHORT :desc DESC :sans STACK
   :group 'egaf-xyz)
 
 (defcustom egaf-xyz-node-program "node"
-  "Node.js 18+ executable name or path for the built-in Xiaoyuzhou worker."
+  "Optional Node.js 18+ executable path (e.g. `node.exe' or `node').
+Leave as `\"node\"' for zero-config discovery or EGAF's managed portable
+runtime (`M-x egaf-nodejs-install')."
   :type 'string
   :group 'egaf-xyz)
 

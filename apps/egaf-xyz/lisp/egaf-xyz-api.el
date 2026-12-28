@@ -146,34 +146,10 @@
       (executable-find prog)))))
 
 (defun egaf-xyz-api--node-executable ()
-  "Locate Node.js 18+ executable across variable `exec-path' and toolchains."
-  (let ((nvm-sym (getenv "NVM_SYMLINK"))
-        (volta-home (getenv "VOLTA_HOME")))
-    (egaf-xyz-api--find-executable
-     (or (and (boundp 'egaf-xyz-node-program) egaf-xyz-node-program) "node")
-     (delq nil
-           (append
-            (list (and (stringp nvm-sym) (not (string-empty-p nvm-sym)) nvm-sym)
-                  (and (stringp volta-home) (not (string-empty-p volta-home))
-                       (expand-file-name "bin" volta-home)))
-            (nreverse (ignore-errors (file-expand-wildcards "~/.nvm/versions/node/*/bin")))
-            (when (eq system-type 'windows-nt)
-              (append
-               (list "C:/Program Files/nodejs"
-                     "C:/Program Files (x86)/nodejs"
-                     "D:/Apps/nodejs"
-                     "C:/msys64/ucrt64/bin"
-                     "C:/msys64/mingw64/bin"
-                     (expand-file-name "scoop/shims" "~")
-                     (expand-file-name "scoop/apps/nodejs/current" "~")
-                     (expand-file-name "scoop/apps/nodejs-lts/current" "~")
-                     (expand-file-name "AppData/Local/Programs/nodejs" "~")
-                     (expand-file-name "AppData/Local/Microsoft/WinGet/Links" "~")
-                     (expand-file-name "AppData/Local/Volta/bin" "~"))
-               (nreverse
-                (ignore-errors
-                  (file-expand-wildcards
-                   (expand-file-name "AppData/Roaming/nvm/v*" "~")))))))))))
+  "Locate verified Node.js 18+ executable via shared `egaf-nodejs' runtime."
+  (egaf-nodejs-executable
+   (and (boundp 'egaf-xyz-node-program) egaf-xyz-node-program)
+   18))
 
 (defun egaf-xyz-api--mpv-executable ()
   "Locate `mpv' executable across variable `exec-path' and platform dirs."
@@ -208,26 +184,8 @@
 
 (defun egaf-xyz-api--worker-path ()
   "Return absolute path to `scripts/xyz-worker.mjs'."
-  (let ((cands (list (locate-library "egaf-xyz")
-                     (locate-library "egaf-xyz-api")
-                     (and (stringp egaf-xyz-api--package-root)
-                          (expand-file-name "egaf-xyz.el"
-                                            egaf-xyz-api--package-root))
-                     (and load-file-name
-                          (not (string-suffix-p ".eln" load-file-name))
-                          load-file-name)
-                     buffer-file-name)))
-    (cl-loop for lib in cands
-             when (stringp lib)
-             for true-dir = (file-name-directory (file-truename lib))
-             for root-dir = (if (string= (file-name-nondirectory
-                                          (directory-file-name true-dir))
-                                         "lisp")
-                                (file-name-directory (directory-file-name true-dir))
-                              true-dir)
-             for p = (expand-file-name "scripts/xyz-worker.mjs" root-dir)
-             when (file-readable-p p)
-             return p)))
+  (egaf-nodejs-locate-script 'egaf-xyz "scripts/xyz-worker.mjs"
+                             egaf-xyz-api--package-root))
 
 (defun egaf-xyz-api--write-json-file (path obj &optional modes)
   "Atomically write OBJ as UTF-8 JSON to PATH with optional Unix MODES."
@@ -995,7 +953,11 @@ Each element in SEGMENTS is `(SEC . TEXT)'."
                    (funcall finish nil (error-message-string err)))))
             (funcall finish nil
                      (if (null (egaf-xyz-api--node-executable))
-                         "未检测到 Node.js（需 >= 18），请安装 Node.js 后重试"
+                         (let ((ninfo (egaf-nodejs-info
+                                       (and (boundp 'egaf-xyz-node-program) egaf-xyz-node-program)
+                                       18)))
+                           (format "%s（可运行 M-x egaf-nodejs-install 一键安装内置运行时）"
+                                   (or (plist-get ninfo :detail) "未检测到 Node.js 18+ 运行时")))
                        "小宇宙后台服务启动失败")))))))))
 
 ;;;; Local Queue Persistence & Emacs Hooks

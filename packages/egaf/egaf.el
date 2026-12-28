@@ -4,7 +4,7 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.1.21
+;; Version: 0.1.22
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: gui, graphics, gpu, framework, tools
 ;; Package-Requires: ((emacs "29.1") (egfx "0.2.28"))
@@ -309,6 +309,63 @@
 ;; Function: egaf-worker-stop (worker)
 ;; Terminate WORKER's subprocess, buffers, and pending requests cleanly.
 ;;;###autoload (autoload 'egaf-worker-stop "egaf" nil nil)
+;;
+;; --- Cross-Platform Node.js Runtime Discovery & Managed Installer (`egaf-nodejs') ---
+;;
+;; Variable: egaf-nodejs-program
+;; Optional global Node.js 18+ executable path shared across EGAF applications.
+;;
+;; Variable: egaf-nodejs-runtime-dir
+;; Optional directory storing EGAF's shared managed portable Node.js runtime.
+;;
+;; Variable: egaf-nodejs-mirror-urls
+;; Ordered mirror base URLs tried when downloading portable Node.js 22 LTS.
+;;
+;; Hook: egaf-nodejs-ready-hook
+;; Normal hook run with `(INFO)' when a Node.js 18+ runtime becomes available.
+;;
+;; Hook: egaf-nodejs-state-hook
+;; Normal hook run with `(STATE)' when managed Node.js install state changes.
+;;
+;; Function: egaf-nodejs-cache-dir ()
+;; Return directory storing EGAF's shared managed portable Node.js runtime.
+;;;###autoload (autoload 'egaf-nodejs-cache-dir "egaf" nil nil)
+;;
+;; Function: egaf-nodejs-managed-executable (&optional platform)
+;; Return path to cached managed portable Node.js if installed, or nil.
+;;;###autoload (autoload 'egaf-nodejs-managed-executable "egaf" nil nil)
+;;
+;; Function: egaf-nodejs-info (&optional program min-major force)
+;; Probe Node.js >= MIN-MAJOR (default 18) availability and return diagnostic plist.
+;;;###autoload (autoload 'egaf-nodejs-info "egaf" nil nil)
+;;
+;; Function: egaf-nodejs-executable (&optional program min-major force)
+;; Return verified Node.js >= MIN-MAJOR executable path for PROGRAM, or nil.
+;;;###autoload (autoload 'egaf-nodejs-executable "egaf" nil nil)
+;;
+;; Function: egaf-nodejs-invalidate-cache ()
+;; Clear cached Node.js probe results so subsequent calls re-probe immediately.
+;;;###autoload (autoload 'egaf-nodejs-invalidate-cache "egaf" nil nil)
+;;
+;; Function: egaf-nodejs-install-state ()
+;; Return a copy of the current managed Node.js install state plist.
+;;;###autoload (autoload 'egaf-nodejs-install-state "egaf" nil nil)
+;;
+;; Function: egaf-nodejs-install-async (&key callback on-progress force program-var)
+;; Asynchronously download and verify EGAF's shared portable Node.js 22 LTS.
+;;;###autoload (autoload 'egaf-nodejs-install-async "egaf" nil nil)
+;;
+;; Function: egaf-nodejs-install (&optional force)
+;; Install EGAF's shared portable Node.js 22 LTS runtime (non-blocking in GUI).
+;;;###autoload (autoload 'egaf-nodejs-install "egaf" nil t)
+;;
+;; Function: egaf-nodejs-select-executable (&optional program-var)
+;; Prompt for a local Node.js 18+ executable (or directory), persist and activate it.
+;;;###autoload (autoload 'egaf-nodejs-select-executable "egaf" nil t)
+;;
+;; Function: egaf-nodejs-locate-script (package rel-path &optional package-root)
+;; Locate bundled worker script REL-PATH for PACKAGE across ELPA, dev, and straight/elpaca.
+;;;###autoload (autoload 'egaf-nodejs-locate-script "egaf" nil nil)
 ;;
 ;; Function: egaf-animation-interpolate (from to progress)
 ;; Interpolate numbers, `#RRGGBB' colors, plists, or lists between FROM and TO.
@@ -1195,6 +1252,10 @@
 ;; Open or toggle a centered GPU searchable picker (`egaf-popup') with auto-scroll.
 ;;;###autoload (autoload 'egaf-ui-omnibox-open "egaf" nil nil)
 ;;
+;; Function: egaf-ui-nodejs-banner (&rest args)
+;; Self-contained Node.js 18+ setup banner with 1-click portable runtime installer.
+;;;###autoload (autoload 'egaf-ui-nodejs-banner "egaf" nil nil)
+;;
 ;; Function: egaf-ui-table (&rest args)
 ;; Create a sticky-header, sortable, `j'/`k'-navigable data table component.
 ;;;###autoload (autoload 'egaf-ui-table "egaf" nil nil)
@@ -1496,7 +1557,7 @@
                             (or (file-exists-p (expand-file-name "egaf.el" dir))
                                 (file-exists-p (expand-file-name "egaf.elc" dir))))
                    (throw 'found sub)))))))
-        (mods '(egaf-signal egaf-store egaf-async egaf-animation egaf-theme
+        (mods '(egaf-signal egaf-store egaf-async egaf-nodejs egaf-animation egaf-theme
                 egaf-css-selector egaf-css-cascade egaf-css egaf-style
                 egaf-node egaf-component egaf-layout egaf-motion egaf-scene
                 egaf-runtime egaf-popup egaf-headless
@@ -1547,6 +1608,7 @@
 (require 'egaf-signal)
 (require 'egaf-store)
 (require 'egaf-async)
+(require 'egaf-nodejs)
 (require 'egaf-animation)
 (require 'egaf-theme)
 (require 'egaf-css-selector)

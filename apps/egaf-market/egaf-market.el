@@ -4,10 +4,10 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.2.1
+;; Version: 0.2.2
 ;; URL: https://github.com/emacs-gfx/egaf-market
 ;; Keywords: convenience, tools, financial, gui, graphics
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.27") (egaf "0.1.20"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.28") (egaf "0.1.22"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -180,7 +180,9 @@
   :group 'egaf-market)
 
 (defcustom egaf-market-node-program "node"
-  "Node.js 18+ executable name or path for `scripts/market-worker.mjs'."
+  "Optional Node.js 18+ executable path (e.g. `node.exe' or `node').
+Leave as `\"node\"' for zero-config discovery or EGAF's managed portable
+runtime (`M-x egaf-nodejs-install')."
   :type 'string
   :group 'egaf-market)
 
@@ -358,6 +360,34 @@
           :ticket-target ""
           :ticket-reason "")))
 
+(defun egaf-market--bootstrap (app &optional force-probe)
+  "Start or recover live market bootstrap on APP once Node.js 18+ is ready."
+  (when (egaf-live-p app)
+    (let ((client (egaf-untracked (egaf-get app :client)))
+          (bms (or (egaf-untracked (egaf-get app :benchmark-symbols))
+                   egaf-market-api-default-benchmarks)))
+      (unless (and client (egaf-market-client-mock-p client))
+        (if (not (plist-get (egaf-market-api-node-info force-probe) :ok))
+            (egaf-set app :loading nil)
+          (when (and client (not (process-live-p (egaf-market-client-proc client))))
+            (egaf-market-api-stop client))
+          (egaf-set app :loading t)
+          (egaf-market-api-call
+           client "bootstrap"
+           (list :symbol (egaf-untracked (egaf-get app :selected-symbol))
+                 :period (egaf-untracked (egaf-get app :period))
+                 :adj (egaf-untracked (egaf-get app :adj))
+                 :benchmarks (vconcat bms)
+                 :days 360
+                 :include_sectors t)
+           (lambda (ok data err)
+             (when (egaf-live-p app)
+               (if ok
+                   (egaf-market-api-apply-dashboard app data)
+                 (egaf-set app :loading nil)
+                 (egaf-ui-notify app (format "行情初始化失败: %s" err)
+                              :variant 'danger :placement 'top-center))))))))))
+
 (defun egaf-market--on-mount (app)
   "Apply configured palette, typography, and start non-blocking bootstrap."
   (let ((th (egaf-untracked (egaf-get app :theme 'emacs))))
@@ -365,27 +395,7 @@
       (egaf-set-palette app th)))
   (egaf-market-ui-apply-font-preset
    app (egaf-untracked (egaf-get app :font-preset egaf-market-font-preset)) t)
-  (let ((client (egaf-untracked (egaf-get app :client)))
-        (bms (or (egaf-untracked (egaf-get app :benchmark-symbols))
-                 egaf-market-api-default-benchmarks)))
-    (unless (egaf-market-client-mock-p client)
-      (if (not (plist-get (egaf-market-api-node-info) :ok))
-          (egaf-set app :loading nil)
-        (egaf-market-api-call
-         client "bootstrap"
-         (list :symbol (egaf-untracked (egaf-get app :selected-symbol))
-               :period (egaf-untracked (egaf-get app :period))
-               :adj (egaf-untracked (egaf-get app :adj))
-               :benchmarks (vconcat bms)
-               :days 360
-               :include_sectors t)
-         (lambda (ok data err)
-           (when (egaf-live-p app)
-             (if ok
-                 (egaf-market-api-apply-dashboard app data)
-               (egaf-set app :loading nil)
-               (egaf-ui-notify app (format "行情初始化失败: %s" err)
-                            :variant 'danger :placement 'top-center)))))))))
+  (egaf-market--bootstrap app))
 
 (defun egaf-market--cleanup (app)
   "Flush snapshot and stop `market-worker.mjs' when exclusively owned by APP."
@@ -396,38 +406,41 @@
 
 (defun egaf-market--poll-step (app done)
   "Run one non-blocking market refresh tick for APP when unpaused and idle."
-  (if (or (egaf-untracked (egaf-get app :paused))
-          (< (- (float-time)
-                (float (or (egaf-untracked (egaf-get app :last-interact-ts)) 0.0)))
-             2.2))
-      (funcall done (egaf-untracked (egaf-get app :updated-at)))
-    (let ((client (egaf-untracked (egaf-get app :client)))
-          (tab (egaf-untracked (egaf-get app :tab)))
-          (sym (egaf-untracked (egaf-get app :selected-symbol)))
-          (per (egaf-untracked (egaf-get app :period)))
-          (adj (egaf-untracked (egaf-get app :adj)))
-          (bms (or (egaf-untracked (egaf-get app :benchmark-symbols))
-                   egaf-market-api-default-benchmarks))
-          (bkind (egaf-untracked (egaf-get app :board-kind))))
-      (egaf-market-api-call
-       client "poll"
-       (list :symbol sym :period per :adj adj :days 360
-             :benchmarks (vconcat bms)
-             :board_kind bkind
-             :include_sectors (eq tab 'boards))
-       (lambda (ok data _err)
-         (when (and ok (egaf-live-p app))
-           (egaf-market-api-apply-dashboard app data t))
-         (funcall done (egaf-untracked (egaf-get app :updated-at)))))
-      (when (and (eq tab 'screener)
-                 (null (egaf-untracked (egaf-get app :scr-data)))
-                 (not (egaf-untracked (egaf-get app :scr-loading))))
-        (egaf-market-api-load-screener app))
-      (when (and (eq tab 'terminal)
-                 (eq (egaf-untracked (egaf-get app :f5-sub)) 'radar))
-        (egaf-market-api-load-radar app))
-      (when (eq tab 'options)
-        (egaf-market-api-load-options app)))))
+  (let ((client (egaf-untracked (egaf-get app :client))))
+    (if (or (egaf-untracked (egaf-get app :paused))
+            (and client
+                 (not (egaf-market-client-mock-p client))
+                 (not (plist-get (egaf-market-api-node-info) :ok)))
+            (< (- (float-time)
+                  (float (or (egaf-untracked (egaf-get app :last-interact-ts)) 0.0)))
+               2.2))
+        (funcall done (egaf-untracked (egaf-get app :updated-at)))
+      (let ((tab (egaf-untracked (egaf-get app :tab)))
+            (sym (egaf-untracked (egaf-get app :selected-symbol)))
+            (per (egaf-untracked (egaf-get app :period)))
+            (adj (egaf-untracked (egaf-get app :adj)))
+            (bms (or (egaf-untracked (egaf-get app :benchmark-symbols))
+                     egaf-market-api-default-benchmarks))
+            (bkind (egaf-untracked (egaf-get app :board-kind))))
+        (egaf-market-api-call
+         client "poll"
+         (list :symbol sym :period per :adj adj :days 360
+               :benchmarks (vconcat bms)
+               :board_kind bkind
+               :include_sectors (eq tab 'boards))
+         (lambda (ok data _err)
+           (when (and ok (egaf-live-p app))
+             (egaf-market-api-apply-dashboard app data t))
+           (funcall done (egaf-untracked (egaf-get app :updated-at)))))
+        (when (and (eq tab 'screener)
+                   (null (egaf-untracked (egaf-get app :scr-data)))
+                   (not (egaf-untracked (egaf-get app :scr-loading))))
+          (egaf-market-api-load-screener app))
+        (when (and (eq tab 'terminal)
+                   (eq (egaf-untracked (egaf-get app :f5-sub)) 'radar))
+          (egaf-market-api-load-radar app))
+        (when (eq tab 'options)
+          (egaf-market-api-load-options app))))))
 
 (defun egaf-market--step-watchlist (app delta)
   "Step active symbol on APP by DELTA rows across `:watchlist'."
@@ -480,6 +493,8 @@
           (adj (egaf-untracked (egaf-get app :adj)))
           (bms (or (egaf-untracked (egaf-get app :benchmark-symbols))
                    egaf-market-api-default-benchmarks)))
+      (unless (and client (egaf-market-client-mock-p client))
+        (egaf-market-api-node-info t))
       (egaf-market-api-call
        client "poll"
        (list :symbol sym :period per :adj adj :days 360

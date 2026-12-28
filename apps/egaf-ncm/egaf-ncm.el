@@ -2,8 +2,8 @@
 
 ;; Copyright (C) 2026 Kinney Zhang
 ;; Author: Kinney Zhang <kinneyzhang666@gmail.com>
-;; Version: 0.1.11
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.27") (egaf "0.1.20"))
+;; Version: 0.1.12
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.28") (egaf "0.1.22"))
 ;; Keywords: multimedia, applications, ui, egaf
 
 ;;; Commentary:
@@ -255,7 +255,9 @@ Defaults to `emacs' (follow active Emacs theme); also supports
   :group 'egaf-ncm)
 
 (defcustom egaf-ncm-node-program "node"
-  "Node.js 18+ executable name or path for the built-in NetEase worker."
+  "Optional Node.js 18+ executable path (e.g. `node.exe' or `node').
+Leave as `\"node\"' for zero-config discovery or EGAF's managed portable
+runtime (`M-x egaf-nodejs-install')."
   :type 'string
   :group 'egaf-ncm)
 

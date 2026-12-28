@@ -122,96 +122,22 @@
 
 (defun egaf-market-api--worker-script ()
   "Locate `scripts/market-worker.mjs' adjacent to this package."
-  (let ((cands (list (locate-library "egaf-market")
-                     (locate-library "egaf-market-api")
-                     (and (stringp egaf-market-api--package-root)
-                          (expand-file-name "egaf-market.el"
-                                            egaf-market-api--package-root))
-                     (and load-file-name
-                          (not (string-suffix-p ".eln" load-file-name))
-                          load-file-name)
-                     buffer-file-name)))
-    (or (cl-loop for lib in cands
-                 when (stringp lib)
-                 for dir = (file-name-directory (file-truename lib))
-                 for root = (if (equal (file-name-nondirectory
-                                        (directory-file-name dir))
-                                       "lisp")
-                                (file-name-directory (directory-file-name dir))
-                              dir)
-                 for script = (expand-file-name "scripts/market-worker.mjs" root)
-                 when (file-readable-p script)
-                 return script)
-        (expand-file-name "scripts/market-worker.mjs"
-                          (or egaf-market-api--package-root default-directory)))))
+  (or (egaf-nodejs-locate-script 'egaf-market "scripts/market-worker.mjs"
+                                 egaf-market-api--package-root)
+      (expand-file-name "scripts/market-worker.mjs"
+                        (or egaf-market-api--package-root default-directory))))
 
 (defun egaf-market-api--node-executable ()
-  "Locate Node.js 18+ executable across variable `exec-path' and standard paths."
-  (let* ((prog (or (and (boundp 'egaf-market-node-program) egaf-market-node-program)
-                   "node"))
-         (nvm-sym (getenv "NVM_SYMLINK"))
-         (volta-home (getenv "VOLTA_HOME"))
-         (extra
-          (delq nil
-                (append '("/opt/homebrew/bin"
-                          "/usr/local/bin"
-                          "~/.volta/bin"
-                          "~/.local/bin"
-                          "~/.fnm/current/bin"
-                          "~/.asdf/shims"
-                          "/snap/bin")
-                        (list (and (stringp nvm-sym) (not (string-empty-p nvm-sym)) nvm-sym)
-                              (and (stringp volta-home) (not (string-empty-p volta-home))
-                                   (expand-file-name "bin" volta-home)))
-                        (nreverse (ignore-errors
-                                    (file-expand-wildcards "~/.nvm/versions/node/*/bin")))
-                        (when (eq system-type 'windows-nt)
-                          (append
-                           (list "C:/Program Files/nodejs"
-                                 "C:/Program Files (x86)/nodejs"
-                                 "D:/Apps/nodejs"
-                                 "C:/msys64/ucrt64/bin"
-                                 "C:/msys64/mingw64/bin"
-                                 (expand-file-name "scoop/shims" "~")
-                                 (expand-file-name "scoop/apps/nodejs/current" "~")
-                                 (expand-file-name "scoop/apps/nodejs-lts/current" "~")
-                                 (expand-file-name "AppData/Local/Programs/nodejs" "~")
-                                 (expand-file-name "AppData/Local/Microsoft/WinGet/Links" "~")
-                                 (expand-file-name "AppData/Local/Volta/bin" "~"))
-                           (nreverse
-                            (ignore-errors
-                              (file-expand-wildcards
-                               (expand-file-name "AppData/Roaming/nvm/v*" "~")))))))))
-         (exec-path (append (mapcar #'expand-file-name extra) exec-path)))
-    (cond
-     ((not (and (stringp prog) (not (string-empty-p prog)))) nil)
-     ((file-name-directory prog)
-      (or (executable-find (expand-file-name prog))
-          (and (file-executable-p (expand-file-name prog))
-               (expand-file-name prog))))
-     (t (executable-find prog)))))
-
-(defvar egaf-market-api--node-info-cache nil
-  "Cached plist `(:ok BOOL :path STR :version STR :major INT)' for Node.js.")
+  "Locate verified Node.js 18+ executable via shared `egaf-nodejs' runtime."
+  (egaf-nodejs-executable
+   (and (boundp 'egaf-market-node-program) egaf-market-node-program)
+   18))
 
 (defun egaf-market-api-node-info (&optional force)
   "Probe Node.js 18+ executable availability (re-probing when FORCE is non-nil)."
-  (if (and egaf-market-api--node-info-cache (not force))
-      egaf-market-api--node-info-cache
-    (let ((bin (egaf-market-api--node-executable)))
-      (setq egaf-market-api--node-info-cache
-            (if (not (and bin (file-executable-p bin)))
-                (list :ok nil :path nil :version "" :major 0)
-              (let* ((ver (string-trim
-                           (or (ignore-errors
-                                 (with-temp-buffer
-                                   (when (zerop (call-process bin nil t nil "--version"))
-                                     (buffer-string))))
-                               "")))
-                     (maj (if (string-match "\\`v?\\([0-9]+\\)" ver)
-                              (string-to-number (match-string 1 ver))
-                            0)))
-                (list :ok (>= maj 18) :path bin :version ver :major maj)))))))
+  (egaf-nodejs-info
+   (and (boundp 'egaf-market-node-program) egaf-market-node-program)
+   18 force))
 
 (defun egaf-market-api--snapshot-file ()
   "Return absolute path to `snapshot.json' for `0 ms' cold-boot hydration."
@@ -826,10 +752,14 @@
   "Ensure Keep-Alive `market-worker.mjs' process is running for CLIENT."
   (if (process-live-p (egaf-market-client-proc client))
       (egaf-market-client-proc client)
-    (let ((node (egaf-market-api--node-executable))
-          (script (egaf-market-api--worker-script)))
-      (unless (and node (file-exists-p script))
-        (error "egaf-market: Node.js 18+ or market-worker.mjs not found"))
+    (let* ((ninfo (egaf-market-api-node-info))
+           (node (and (plist-get ninfo :ok) (plist-get ninfo :path)))
+           (script (egaf-market-api--worker-script)))
+      (unless node
+        (error "egaf-market: %s"
+               (or (plist-get ninfo :detail) "未检测到 Node.js 18+ 运行时")))
+      (unless (and (stringp script) (file-exists-p script))
+        (error "egaf-market: scripts/market-worker.mjs not found (%S)" script))
       (let* ((buf (generate-new-buffer " *egaf-market-worker*"))
              (process-connection-type nil)
              (proc (make-process

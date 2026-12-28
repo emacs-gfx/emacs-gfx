@@ -34,7 +34,7 @@
 
 ### Option 1: egfx Package Archive (Recommended)
 
-Requires `node` (Node.js 18+) on `PATH` for the multi-source market data worker (`M-x egaf-market-check-env` verifies runtime & source latency):
+Auto-detects any installed **Node.js 18+** runtime across Windows, macOS, and Linux; if none is installed, click the in-app **1-click portable Node.js 22 LTS** button (or run `M-x egaf-nodejs-install`) to install a shared zero-config runtime automatically (`M-x egaf-market-check-env` verifies runtime & source latency):
 
 ```elisp
 (require 'package)

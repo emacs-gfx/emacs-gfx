@@ -28,7 +28,7 @@
 
 ### Option 1: egfx Package Archive (Recommended)
 
-Requires `mpv` and `node` on `PATH` for audio playback and NetEase API worker requests:
+Requires `mpv` on `PATH` for audio playback. Auto-detects **Node.js 18+** across Windows, macOS, and Linux, or installs a shared managed portable runtime in one click via the in-app banner (`M-x egaf-nodejs-install`):
 
 ```elisp
 (require 'package)

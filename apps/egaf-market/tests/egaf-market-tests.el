@@ -700,5 +700,35 @@
     (should (string-suffix-p "scripts/market-worker.mjs" script))
     (should (file-readable-p script))))
 
+(ert-deftest egaf-market-test-nodejs-diagnostics-and-cache-invalidation ()
+  "Verify `egaf-market' Node.js diagnostics handle bad paths, cache changes, and Windows UX."
+  (let* ((tmp (make-temp-file "egaf-mkt-node-" t))
+         (fake-node (expand-file-name "node" tmp)))
+    (unwind-protect
+        (progn
+          (with-temp-file fake-node
+            (insert "#!/bin/sh\necho v22.24.0\n"))
+          (set-file-modes fake-node #o755)
+          (egaf-nodejs-invalidate-cache)
+          ;; 1. Setting `.mjs' path reports clear error, then updating to valid
+          ;;    directory immediately succeeds without stale negative cache.
+          (let ((egaf-market-node-program "/tmp/scripts/market-worker.mjs"))
+            (let ((bad (egaf-market-api-node-info)))
+              (should-not (plist-get bad :ok))
+              (should (eq (plist-get bad :reason) 'script-path)))
+            (setq egaf-market-node-program tmp)
+            (let ((good (egaf-market-api-node-info)))
+              (should (plist-get good :ok))
+              (should (= (plist-get good :major) 22))))
+          ;; 2. Windows install hint never tells Windows users to run `brew install node'.
+          (let ((system-type 'windows-nt)
+                (egaf-market-node-program "/tmp/scripts/market-worker.mjs"))
+            (let ((win-hint (plist-get (egaf-market-api-node-info t) :install-hint)))
+              (should (stringp win-hint))
+              (should-not (string-match-p "brew install" win-hint))
+              (should (string-match-p "winget" win-hint)))))
+      (egaf-nodejs-invalidate-cache)
+      (ignore-errors (delete-directory tmp t)))))
+
 (provide 'egaf-market-tests)
 ;;; egaf-market-tests.el ends here

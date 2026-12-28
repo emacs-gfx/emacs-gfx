@@ -34,7 +34,7 @@
 
 ### 方式一：egfx 归档源一键安装（推荐）
 
-运行时需本机 `PATH` 中装有 Node.js 18+（可通过 `M-x egaf-market-check-env` 一键诊断 GPU 后端与多源行情延迟）：
+支持自动探测 Windows / macOS / Linux 本机已安装的 **Node.js 18+**；若本机未安装，可直接在应用内点击「一键安装内置 Node」（或运行 `M-x egaf-nodejs-install`）自动下载共享便携运行时，无需手动配置 `PATH` 或重启 Emacs（`M-x egaf-market-check-env` 可一键诊断 GPU 后端与多源行情延迟）：
 
 ```elisp
 (require 'package)

@@ -4544,5 +4544,155 @@ avoidance, and `egaf-ui-fold-strip' / `egaf-ui-search-bar :submit-label' /
             (should (eq (plist-get res :rect) t))))
       (ignore-errors (delete-directory tmp t)))))
 
+(ert-deftest egaf-test-nodejs-discovery-sanitization-install-and-banner ()
+  "Verify `egaf-nodejs' sanitization, Windows discovery, offline install & banner."
+  (let* ((tmp (make-temp-file "egaf-nodejs-test-" t))
+         (cache-dir (expand-file-name "cache" tmp))
+         (mirror-dir (expand-file-name "mirror" tmp))
+         (bin-dir (expand-file-name "fake-node-dir" tmp))
+         (old-dir (expand-file-name "old-node-dir" tmp))
+         (straight-build (expand-file-name "straight/build/egaf-demo" tmp))
+         (straight-repo (expand-file-name "straight/repos/egaf-demo/scripts" tmp))
+         (good-node (expand-file-name "node" bin-dir))
+         (old-node (expand-file-name "node" old-dir)))
+    (unwind-protect
+        (progn
+          (make-directory cache-dir t)
+          (make-directory bin-dir t)
+          (make-directory old-dir t)
+          (make-directory straight-build t)
+          (make-directory straight-repo t)
+          (with-temp-file good-node
+            (insert "#!/bin/sh\necho v22.24.0\n"))
+          (set-file-modes good-node #o755)
+          (with-temp-file old-node
+            (insert "#!/bin/sh\necho v16.20.0\n"))
+          (set-file-modes old-node #o755)
+          (with-temp-file (expand-file-name "demo-worker.mjs" straight-repo)
+            (insert "// demo\n"))
+
+          (let ((egaf-nodejs-runtime-dir cache-dir)
+                (egaf-nodejs-program nil)
+                (egaf-nodejs-ready-hook nil)
+                (egaf-nodejs-state-hook nil))
+            (egaf-nodejs-invalidate-cache)
+
+            ;; 1. Unescaped Windows backslash (\n -> LF) detected clearly.
+            (let ((res (egaf-nodejs-info "C:\Program Files\nodejs\node.exe" 18 t)))
+              (should-not (plist-get res :ok))
+              (should (eq (plist-get res :reason) 'unescaped-backslash)))
+
+            ;; 2. Accidental .mjs script path detected clearly.
+            (let ((res (egaf-nodejs-info "/tmp/scripts/market-worker.mjs" 18 t)))
+              (should-not (plist-get res :ok))
+              (should (eq (plist-get res :reason) 'script-path)))
+
+            ;; 3. Quoted directory path auto-resolves to inner executable, and
+            ;;    changing program immediately bypasses prior negative cache.
+            (let ((res (egaf-nodejs-info (format "\"%s\"" bin-dir) 18)))
+              (should (plist-get res :ok))
+              (should (= (plist-get res :major) 22))
+              (should (equal (plist-get res :version) "v22.24.0"))
+              (should (equal (file-truename (plist-get res :path))
+                             (file-truename good-node))))
+
+            ;; 4. Outdated Node (< 18) reports explicit `too-old' diagnostic.
+            (let ((res (egaf-nodejs-info old-node 18)))
+              (should-not (plist-get res :ok))
+              (should (eq (plist-get res :reason) 'too-old))
+              (should (= (plist-get res :major) 16)))
+
+            ;; 5. Semver descending sort puts v22 ahead of v8 (not lexicographical).
+            (let ((sorted (egaf-nodejs--sort-versions-desc
+                           '("/nvm/v8.9.0/bin" "/nvm/v20.2.0/bin"
+                             "/nvm/v22.11.0/bin" "/nvm/v18.20.0/bin"))))
+              (should (equal (car sorted) "/nvm/v22.11.0/bin"))
+              (should (equal (car (last sorted)) "/nvm/v8.9.0/bin")))
+
+            ;; 6. Windows search dirs use USERPROFILE/LOCALAPPDATA, never HOME/AppData.
+            (let ((process-environment
+                   (append '("USERPROFILE=C:\\Users\\demo"
+                             "LOCALAPPDATA=C:\\Users\\demo\\AppData\\Local"
+                             "APPDATA=C:\\Users\\demo\\AppData\\Roaming"
+                             "HOME=C:\\Users\\demo\\AppData\\Roaming")
+                           process-environment)))
+              (let ((wdirs (egaf-nodejs--windows-search-dirs)))
+                (should (member "C:/Users/demo/AppData/Local/Programs/nodejs" wdirs))
+                (should (member "C:/Users/demo/scoop/shims" wdirs))
+                (should-not (cl-some (lambda (d)
+                                       (string-match-p "AppData/Roaming/AppData/" d))
+                                     wdirs))))
+
+            ;; 7. straight.el Windows copy-mode script locator resolves repo script.
+            (let ((found (egaf-nodejs-locate-script
+                          'egaf-demo "scripts/demo-worker.mjs" straight-build)))
+              (should (stringp found))
+              (should (file-readable-p found))
+              (should (string-suffix-p "straight/repos/egaf-demo/scripts/demo-worker.mjs"
+                                       found)))
+
+            ;; 8. Offline file:// mirror install + SHA-256 verification + banner click recovery.
+            (when (and (not (eq system-type 'windows-nt)) (executable-find "tar"))
+              (let* ((plat (egfx-native-platform))
+                     (ver egaf-nodejs--managed-version)
+                     (arc-name (format "node-v%s-test.tar.gz" ver))
+                     (entry (format "node-v%s-test/bin/node" ver))
+                     (stage-src (expand-file-name "tar-src" tmp))
+                     (src-bin (expand-file-name entry stage-src))
+                     (ver-mirror (expand-file-name (concat "v" ver) mirror-dir))
+                     (arc-path (expand-file-name arc-name ver-mirror)))
+                (make-directory (file-name-directory src-bin) t)
+                (make-directory ver-mirror t)
+                (copy-file good-node src-bin t)
+                (should (zerop (call-process "tar" nil nil nil "-czf" arc-path
+                                             "-C" stage-src entry)))
+                (let* ((sha (egaf-nodejs--file-sha256 arc-path))
+                       (egaf-nodejs--release-table
+                        (list (list plat :archive arc-name :entry entry
+                                    :bin "bin/node" :sha256 sha)))
+                       (egaf-nodejs-mirror-urls
+                        (list (concat "file://" mirror-dir)))
+                       (egaf-nodejs--install-state
+                        (list :busy nil :stage 'idle :message "" :error nil))
+                       (egaf-nodejs--install-waiters nil)
+                       (ready-info nil)
+                       (buf (generate-new-buffer " *egaf-nodejs-banner-test*"))
+                       (app nil))
+                  (defvar egaf-test--tmp-node-prog)
+                  (let ((egaf-test--tmp-node-prog "/tmp/wrong/market-worker.mjs"))
+                    (unwind-protect
+                        (progn
+                          (setq app
+                                (egaf-mount
+                                 :name 'egaf-nodejs-banner-test
+                                 :buffer buf :headless t :width 900.0 :height 400.0
+                                 :render
+                                 (lambda (_a _s _w _h)
+                                   (egaf-vstack :width 'fill :height 'fill
+                                     (egaf-ui-nodejs-banner
+                                      :key 'nb :id 'test-nodejs-banner
+                                      :program-var 'egaf-test--tmp-node-prog
+                                      :show-in-mock t
+                                      :on-ready (lambda (info) (setq ready-info info)))))))
+                          (should (egaf-layout-rect app 'test-nodejs-banner))
+                          (should (egaf-layout-rect app 'egaf-nodejs-install-btn))
+                          ;; Click 1-click install button -> downloads from file:// mirror,
+                          ;; resets broken override, fires ready hook, dismisses banner!
+                          (egaf-app-click app 'egaf-nodejs-install-btn)
+                          (let ((deadline (+ (float-time) 5.0)))
+                            (while (and (null ready-info) (< (float-time) deadline))
+                              (accept-process-output egaf-nodejs--active-proc 0.05)))
+                          (should ready-info)
+                          (should (plist-get ready-info :ok))
+                          (should (eq (plist-get ready-info :source) 'managed))
+                          (should (equal egaf-test--tmp-node-prog "node"))
+                          (should (file-executable-p (egaf-nodejs-managed-executable plat)))
+                          (egaf-refresh app)
+                          (should-not (egaf-layout-rect app 'test-nodejs-banner)))
+                      (when (and app (egaf-live-p app)) (egaf-unmount app))
+                      (when (buffer-live-p buf) (kill-buffer buf)))))))))
+      (egaf-nodejs-invalidate-cache)
+      (ignore-errors (delete-directory tmp t)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

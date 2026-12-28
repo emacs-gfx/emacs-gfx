@@ -4651,6 +4651,13 @@ out the occluded main workspace underneath to cut DOM & GPU scene work by >50%."
                           ((< cw 480.0) 440.0)
                           ((< cw 700.0) 600.0)
                           (t 1000.0)))
+               (egaf-ui-nodejs-banner
+                :key 'ncm-node-banner :id 'ncm-node-missing-banner
+                :program-var 'egaf-ncm-node-program
+                :on-ready (lambda (_info)
+                            (when (egaf-live-p app)
+                              (egaf-ncm-api-load-home
+                               (egaf-untracked (egaf-get app :client)) app))))
                (pcase nav
                  ('home        (egaf-ncm-ui--render-home app st cw))
                  ('featured    (egaf-ncm-ui--render-featured app st cw))

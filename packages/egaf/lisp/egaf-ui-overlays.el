@@ -12,6 +12,7 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'egaf-signal)
+(require 'egaf-nodejs)
 (require 'egaf-style)
 (require 'egaf-node)
 (require 'egaf-component)
@@ -1238,6 +1239,137 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
           (unless (string-empty-p init-q)
             (funcall run-query init-q))
           pop)))))
+
+;;;; Zero-Config Node.js Runtime Setup Banner (`egaf-ui-nodejs-banner')
+
+(egaf-defcomponent egaf-ui-nodejs-banner (&key program program-var (min-major 18)
+                                               on-ready extra-label on-extra
+                                               mock show-in-mock id style)
+  "Self-contained setup banner when Node.js >= MIN-MAJOR is unavailable.
+Renders nil with zero layout cost once Node.js is available (or in mock mode
+unless SHOW-IN-MOCK is non-nil).  Offers 1-click managed portable Node.js 22
+LTS installation, interactive local `node.exe'/`node' picker, and live re-probe;
+automatically dismisses itself and calls ON-READY `(INFO)' upon recovery."
+  (let* ((app (egaf-use-app))
+         (st (egaf-ui--st style))
+         (rev-sig (egaf-use-signal :rev 0))
+         (on-ready-cell (egaf-use-memo :on-ready-cell nil (lambda () (list nil))))
+         (prog-var-cell (egaf-use-memo :prog-var-cell nil (lambda () (list nil)))))
+    (setcar on-ready-cell on-ready)
+    (setcar prog-var-cell program-var)
+    (egaf-use-subscribe
+     :nodejs-state 'egaf-nodejs-state-hook
+     (lambda (_state)
+       (when (and app (egaf-live-p app))
+         (egaf-sig-update rev-sig #'1+))))
+    (egaf-use-subscribe
+     :nodejs-ready 'egaf-nodejs-ready-hook
+     (lambda (info)
+       (when (and app (egaf-live-p app))
+         (egaf-sig-update rev-sig #'1+)
+         (when (functionp (car on-ready-cell))
+           (funcall (car on-ready-cell) info)))))
+    ;; Read reactive revision so install/ready hooks trigger targeted re-render.
+    (ignore (egaf-sig-get rev-sig))
+    (let* ((skip-p (and (not show-in-mock)
+                        (or mock (eq egfx-default-backend 'mock))))
+           (eff-prog (or (and (symbolp program-var) (boundp program-var)
+                              (symbol-value program-var))
+                         program))
+           (info (unless skip-p (egaf-nodejs-info eff-prog min-major)))
+           (istate (egaf-nodejs-install-state))
+           (busy (plist-get istate :busy))
+           (inst-err (and (eq (plist-get istate :stage) 'error)
+                          (plist-get istate :error)))
+           (show-p (and (not skip-p)
+                        (or busy (not (plist-get info :ok))))))
+      (when show-p
+        (let* ((tone-col (if busy (egaf-ui--tok st :accent)
+                           (egaf-ui--tok st :warning)))
+               (msg (cond
+                     (busy (or (plist-get istate :message) "正在安装内置 Node.js…"))
+                     (inst-err (format "内置运行时安装失败: %s（可重试或选择本地 %s）"
+                                       inst-err
+                                       (if (eq system-type 'windows-nt) "node.exe" "node")))
+                     (t (format "%s（%s）"
+                                (or (plist-get info :detail)
+                                    (format "未检测到 Node.js %d+ 运行时" min-major))
+                                (or (plist-get info :install-hint)
+                                    "可点击右侧一键安装内置运行时")))))
+               (pick-lbl (if (eq system-type 'windows-nt) "选择 node.exe" "选择本地 node")))
+          (egaf-hstack
+           :id (or id 'egaf-nodejs-banner)
+           :width 'fill :min-height 36.0 :padding '(6 14) :gap 10.0 :wrap t
+           :align 'center :justify 'between
+           :bg (egaf-color-alpha tone-col 0.12)
+           :border-bottom (list 1.0 (egaf-color-alpha tone-col 0.36))
+           (egaf-text msg :flex 1.0 :min-width 200.0
+                      :size 11.0 :weight 'medium :color tone-col :wrap t)
+           (egaf-hstack :gap 6.0 :align 'center :flex-shrink 0.0
+             (egaf-ui-button
+              (if busy "安装中…" "一键安装内置 Node")
+              :id 'egaf-nodejs-install-btn
+              :variant 'primary :size 'xs :disabled busy :style st
+              :on-click
+              (lambda (_e)
+                (egaf-nodejs-install-async
+                 :program-var (car prog-var-cell)
+                 :callback
+                 (lambda (ok ninfo err)
+                   (when (and app (egaf-live-p app))
+                     (if ok
+                         (egaf-ui-notify
+                          app (format "内置 Node.js %s 已就绪"
+                                      (or (plist-get ninfo :version) ""))
+                          :variant 'success :duration 3.0 :placement 'top-center)
+                       (egaf-ui-notify
+                        app (format "内置 Node.js 安装失败: %s" (or err "未知错误"))
+                        :variant 'danger :duration 4.5 :placement 'top-center)))))))
+             (egaf-ui-button
+              pick-lbl
+              :id 'egaf-nodejs-select-btn
+              :variant 'secondary :size 'xs :disabled busy :style st
+              :on-click
+              (lambda (_e)
+                (let ((pvar (car prog-var-cell)))
+                  (run-at-time
+                   0 nil
+                   (lambda ()
+                     (condition-case err
+                         (egaf-nodejs-select-executable pvar)
+                       (error
+                        (when (and app (egaf-live-p app))
+                          (egaf-ui-notify
+                           app (error-message-string err)
+                           :variant 'warning :duration 4.0 :placement 'top-center)))))))))
+             (egaf-ui-button
+              "重新检测"
+              :id 'egaf-nodejs-reprobe-btn
+              :variant 'ghost :size 'xs :disabled busy :style st
+              :on-click
+              (lambda (_e)
+                (let* ((pvar (car prog-var-cell))
+                       (cur-p (or (and (symbolp pvar) (boundp pvar) (symbol-value pvar))
+                                  program))
+                       (fresh (egaf-nodejs-info cur-p min-major t)))
+                  (if (plist-get fresh :ok)
+                      (progn
+                        (run-hook-with-args 'egaf-nodejs-ready-hook fresh)
+                        (when (and app (egaf-live-p app))
+                          (egaf-ui-notify
+                           app (format "已检测到 Node.js %s" (plist-get fresh :version))
+                           :variant 'success :duration 2.6 :placement 'top-center)))
+                    (egaf-sig-update rev-sig #'1+)
+                    (when (and app (egaf-live-p app))
+                      (egaf-ui-notify
+                       app (or (plist-get fresh :detail) "仍未检测到 Node.js 18+")
+                       :variant 'warning :duration 3.5 :placement 'top-center))))))
+             (when (and (stringp extra-label) (functionp on-extra))
+               (egaf-ui-button
+                extra-label
+                :id 'egaf-nodejs-extra-btn
+                :variant 'secondary :size 'xs :style st
+                :on-click (lambda (_e) (funcall on-extra)))))))))))
 
 (provide 'egaf-ui-overlays)
 ;;; egaf-ui-overlays.el ends here

@@ -28,7 +28,7 @@
 
 ### 方式一：egfx 归档源一键安装（推荐）
 
-运行时需本机 `PATH` 中装有 `mpv` 与 `node`：
+音频播放需本机安装 `mpv`；Node.js 18+ 运行时自动探测，本机未安装时可在应用内点击「一键安装内置 Node」（或 `M-x egaf-nodejs-install`）零配置安装共享便携版：
 
 ```elisp
 (require 'package)
